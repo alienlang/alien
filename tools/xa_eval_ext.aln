@@ -260,16 +260,15 @@
     (xae-raise "Expected string")))
 
 (def xae-expect-vec (v name)
-  (if (vecp v)
-    v
-    (cond
-      ((or (equal name "vec-ref") (equal name "vec-set"))
-       (xae-raise (cat name " expects vec, got " (xae-type-name v))))
-      ((equal name "vec-len")
-       (xae-raise "Index out of bounds"))
-      ((equal name "pmap-vec")
-       (xae-raise "Runtime type error"))
-      (t (xae-raise "Expected vector")))))
+  (cond
+    ((vecp v) v)
+    ((or (equal name "vec-ref") (equal name "vec-set"))
+     (xae-raise (cat name " expects vec, got " (xae-type-name v))))
+    ((equal name "vec-len")
+     (xae-raise "Index out of bounds"))
+    ((equal name "pmap-vec")
+     (xae-raise "Runtime type error"))
+    (t (xae-raise "Expected vector"))))
 
 (def xae-expect-map (v name)
   (if (mapp v)
@@ -287,11 +286,11 @@
     (xae-raise "Expected slice")))
 
 (def xae-expect-f64num (v name)
-  (if (or (f64p v) (numberp v))
-    v
-    (if (or (equal name "f64-vec-from-list") (equal name "f64-vec-set"))
-      (xae-raise (cat "expected an f64 value, got " (xae-type-name v)))
-      (xae-raise "Expected integer"))))
+  (cond
+    ((or (f64p v) (numberp v)) v)
+    ((or (equal name "f64-vec-from-list") (equal name "f64-vec-set"))
+     (xae-raise (cat "expected an f64 value, got " (xae-type-name v))))
+    (t (xae-raise "Expected integer"))))
 
 (def xae-check-str-list (xs who)
   (cond
@@ -4316,7 +4315,6 @@
 
 (def xae-mod-tpl-root (form mlex env)
   (xae-mtp-expr form (xae-mtp-def-names (list form) (map)) mlex env))
-
 
 (def xae-mod-rw-qq-vec (v i n depth lex env acc)
   (if (fx>= i n)

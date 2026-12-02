@@ -153,26 +153,10 @@
       (let ((nls (xar-count-lines-loop s 0 n 0)))
         (if (fx= (at s (fx- n 1)) 10) nls (fx+ nls 1))))))
 
-(def xar-match-at-loop (hay pos needle j nlen)
-  (cond
-    ((fx>= j nlen) t)
-    ((fx= (at hay (fx+ pos j)) (at needle j))
-     (xar-match-at-loop hay pos needle (fx+ j 1) nlen))
-    (t nil)))
-
-(def xar-str-contains-loop (hay pos maxpos needle nlen)
-  (cond
-    ((fx> pos maxpos) nil)
-    ((xar-match-at-loop hay pos needle 0 nlen) t)
-    (t (xar-str-contains-loop hay (fx+ pos 1) maxpos needle nlen))))
-
 (def xar-str-contains-p (hay needle)
-  (let ((hlen (len hay))
-        (nlen (len needle)))
-    (cond
-      ((fx= nlen 0) t)
-      ((fx< hlen nlen) nil)
-      (t (xar-str-contains-loop hay 0 (fx- hlen nlen) needle nlen)))))
+  (if (fx= (len needle) 0)
+    t
+    (fx>= (string-find hay needle 0) 0)))
 
 (def xar-spaces-loop (n acc)
   (cond
@@ -264,18 +248,44 @@
     "\\u{FFFD}"
     (cat "\\udc" (xar-hex-nibble (fxand (fxshr c 4) 15)) (xar-hex-nibble (fxand c 15)))))
 
+(def xar-ascii-scan4 (s i lim)
+  (cond
+    ((fx> i lim) i)
+    ((fx= (fxand (bytes-u32-at s i) 2155905152) 0)
+     (xar-ascii-scan4 s (fx+ i 4) lim))
+    (t i)))
+
+(def xar-find-non-ascii (s i n)
+  (let ((i0 (xar-ascii-scan4 s i (fx- n 4))))
+    (xar-find-non-ascii-tail s i0 n)))
+
+(def xar-find-non-ascii-tail (s i n)
+  (cond
+    ((fx>= i n) n)
+    ((fx>= (at s i) 128) i)
+    (t (xar-find-non-ascii-tail s (fx+ i 1) n))))
+
 (def xar-fix-bytes-loop (s i n seg lang acc)
   (if (fx>= i n)
-    (bytes-concat (reverse (if (fx> n seg) (cons (sub s seg n) acc) acc)))
-    (let ((k (xar-utf8-seq-len s i n)))
-      (if (fx> k 0)
-        (xar-fix-bytes-loop s (fx+ i k) n seg lang acc)
-        (xar-fix-bytes-loop s (fx+ i 1) n (fx+ i 1) lang
-          (cons (xar-bad-byte-esc (at s i) lang)
-                (if (fx> i seg) (cons (sub s seg i) acc) acc)))))))
+    (if (and (null acc) (fx= seg 0))
+      s
+      (bytes-concat (reverse (if (fx> n seg) (cons (sub s seg n) acc) acc))))
+    (let ((c (at s i)))
+      (if (fx< c 128)
+        (xar-fix-bytes-loop s (xar-find-non-ascii s (fx+ i 1) n) n seg lang acc)
+        (let ((k (xar-utf8-seq-len s i n)))
+          (if (fx> k 0)
+            (xar-fix-bytes-loop s (fx+ i k) n seg lang acc)
+            (xar-fix-bytes-loop s (fx+ i 1) n (fx+ i 1) lang
+              (cons (xar-bad-byte-esc c lang)
+                    (if (fx> i seg) (cons (sub s seg i) acc) acc)))))))))
 
 (def xar-fix-bytes (s lang)
-  (xar-fix-bytes-loop s 0 (len s) 0 lang nil))
+  (let* ((n (len s))
+         (p (xar-find-non-ascii s 0 n)))
+    (if (fx>= p n)
+      s
+      (xar-fix-bytes-loop s p n 0 lang nil))))
 
 (def xar-list-to-set-loop (xs (m !map)) -> !map
   (if (null xs)
@@ -293,9 +303,10 @@
 (def xar-vec-to-list (v)
   (xar-vec-to-list-loop v (fx- (len v) 1) nil))
 
-(def xar-compact-str-loop (s i n acc last-ws)
+(def xar-compact-str-loop (s i n seg acc last-ws)
   (if (or (fx>= i n) (fx>= i 120))
-    (let ((out (bytes-concat (reverse acc))))
+    (let* ((acc2 (if (fx> i seg) (cons (sub s seg i) acc) acc))
+           (out (if (and (null acc) (fx= seg 0) (fx>= i n)) s (bytes-concat (reverse acc2)))))
       (if (fx< i n) (cat out "...") out))
     (let ((cc (at s i)))
       (cond
@@ -303,35 +314,42 @@
               (fx< (fx+ i 2) n)
               (fx= (at s (fx+ i 1)) 128)
               (or (fx= (at s (fx+ i 2)) 168) (fx= (at s (fx+ i 2)) 169)))
-         (if last-ws
-           (xar-compact-str-loop s (fx+ i 3) n acc t)
-           (xar-compact-str-loop s (fx+ i 3) n (cons " " acc) t)))
+         (let ((acc2 (if (fx> i seg) (cons (sub s seg i) acc) acc)))
+           (if last-ws
+             (xar-compact-str-loop s (fx+ i 3) n (fx+ i 3) acc2 t)
+             (xar-compact-str-loop s (fx+ i 3) n (fx+ i 3) (cons " " acc2) t))))
         ((or (fx= cc 10) (fx= cc 13) (fx= cc 9) (fx= cc 32))
-         (if last-ws
-           (xar-compact-str-loop s (fx+ i 1) n acc t)
-           (xar-compact-str-loop s (fx+ i 1) n (cons " " acc) t)))
+         (let ((acc2 (if (fx> i seg) (cons (sub s seg i) acc) acc)))
+           (if last-ws
+             (xar-compact-str-loop s (fx+ i 1) n (fx+ i 1) acc2 t)
+             (xar-compact-str-loop s (fx+ i 1) n (fx+ i 1) (cons " " acc2) t))))
         (t
-         (xar-compact-str-loop s (fx+ i 1) n (cons (bytes-byte cc) acc) nil))))))
+         (xar-compact-str-loop s (fx+ i 1) n seg acc nil))))))
 
-(def xar-sanitize-comment-loop (s i n is-block acc)
+(def xar-sanitize-comment-loop (s i n seg is-block acc)
   (if (fx>= i n)
-    (bytes-concat (reverse acc))
+    (if (and (null acc) (fx= seg 0))
+      s
+      (bytes-concat (reverse (if (fx> i seg) (cons (sub s seg i) acc) acc))))
     (let ((cc (at s i)))
       (cond
         ((or (fx= cc 10) (fx= cc 13))
-         (xar-sanitize-comment-loop s (fx+ i 1) n is-block (cons " " acc)))
+         (let ((acc2 (if (fx> i seg) (cons (sub s seg i) acc) acc)))
+           (xar-sanitize-comment-loop s (fx+ i 1) n (fx+ i 1) is-block (cons " " acc2))))
         ((and (fx= cc 226)
               (fx< (fx+ i 2) n)
               (fx= (at s (fx+ i 1)) 128)
               (or (fx= (at s (fx+ i 2)) 168) (fx= (at s (fx+ i 2)) 169)))
-         (xar-sanitize-comment-loop s (fx+ i 3) n is-block (cons " " acc)))
+         (let ((acc2 (if (fx> i seg) (cons (sub s seg i) acc) acc)))
+           (xar-sanitize-comment-loop s (fx+ i 3) n (fx+ i 3) is-block (cons " " acc2))))
         ((and is-block (fx= cc 42) (fx< (fx+ i 1) n) (fx= (at s (fx+ i 1)) 47))
-         (xar-sanitize-comment-loop s (fx+ i 2) n is-block (cons "* /" acc)))
+         (let ((acc2 (if (fx> i seg) (cons (sub s seg i) acc) acc)))
+           (xar-sanitize-comment-loop s (fx+ i 2) n (fx+ i 2) is-block (cons "* /" acc2))))
         (t
-         (xar-sanitize-comment-loop s (fx+ i 1) n is-block (cons (bytes-byte cc) acc)))))))
+         (xar-sanitize-comment-loop s (fx+ i 1) n seg is-block acc))))))
 
 (def xar-sanitize-comment (s is-block)
-  (xar-sanitize-comment-loop s 0 (len s) is-block nil))
+  (xar-sanitize-comment-loop s 0 (len s) 0 is-block nil))
 
 (def xar-annotate-line (form lang)
   (let* ((pfx (cond
@@ -339,7 +357,7 @@
                 ((equal lang "compact") "; Alien: ")
                 (t "// Alien: ")))
          (raw (format-sexp form))
-         (cmp (xar-compact-str-loop raw 0 (len raw) nil nil)))
+         (cmp (xar-compact-str-loop raw 0 (len raw) 0 nil nil)))
     (cat pfx cmp "\n")))
 
 ;;; ============================================================================
@@ -437,10 +455,24 @@
     (cat (string-downcase (sub msg 0 1)) (sub msg 1 (len msg)))
     msg))
 
+;; Zero-allocation check: does parsed AST contain any vector literal #( ... )?
+(def xar-has-vec-loop (stk)
+  (if (null stk)
+    nil
+    (let ((x (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((vecp x) t)
+        ((pairp x) (xar-has-vec-loop (cons (car x) (cons (cdr x) rem))))
+        (t (xar-has-vec-loop rem))))))
+
 (def xar-parse-lisp (src) !try
   (let ((r (xa-try (lambda () (parse-lisp src)))))
     (if (eq (at r 0) 'ok)
-      (cons t (xar-vl (at r 1)))
+      (let ((ast (at r 1)))
+        (cons t (if (or (fx< (string-find src "#(" 0) 0) (not (xar-has-vec-loop (list ast))))
+                  ast
+                  (xar-vl ast))))
       (cons nil (xar-lc-first (at r 1))))))
 
 ;;; ============================================================================
@@ -508,26 +540,31 @@
     (58 "_")
     (else (if has-out "_" "_"))))
 
-(def xar-san-loop (s i n camel cap-next acc)
+(def xar-san-loop (s i n seg camel cap-next acc)
   (if (fx>= i n)
-    (bytes-concat (reverse acc))
+    (if (and (null acc) (fx= seg 0))
+      s
+      (bytes-concat (reverse (if (fx> i seg) (cons (sub s seg i) acc) acc))))
     (let ((cc (at s i)))
       (cond
         ((and (fx= cc 45) (fx< (fx+ i 1) n) (fx= (at s (fx+ i 1)) 62))
-         (let ((tok (if camel (if (null acc) "to" "To") "_to_")))
-           (xar-san-loop s (fx+ i 2) n camel camel (cons tok acc))))
+         (let* ((acc2 (if (fx> i seg) (cons (sub s seg i) acc) acc))
+                (tok (if camel (if (null acc2) "to" "To") "_to_")))
+           (xar-san-loop s (fx+ i 2) n (fx+ i 2) camel camel (cons tok acc2))))
         ((fx= cc 45)
-         (if camel
-           (xar-san-loop s (fx+ i 1) n camel (not (null acc)) (if (null acc) (cons "_" acc) acc))
-           (xar-san-loop s (fx+ i 1) n camel nil (cons "_" acc))))
+         (let ((acc2 (if (fx> i seg) (cons (sub s seg i) acc) acc)))
+           (if camel
+             (xar-san-loop s (fx+ i 1) n (fx+ i 1) camel (not (null acc2)) (if (null acc2) (cons "_" acc2) acc2))
+             (xar-san-loop s (fx+ i 1) n (fx+ i 1) camel nil (cons "_" acc2)))))
         ((xar-is-alnum-or-under cc)
-         (let ((ch (if (and cap-next (fx>= cc 97) (fx<= cc 122))
-                     (xar-cap-cc cc)
-                     (bytes-byte cc))))
-           (xar-san-loop s (fx+ i 1) n camel nil (cons ch acc))))
+         (if (and cap-next (fx>= cc 97) (fx<= cc 122))
+           (let ((acc2 (if (fx> i seg) (cons (sub s seg i) acc) acc)))
+             (xar-san-loop s (fx+ i 1) n (fx+ i 1) camel nil (cons (xar-cap-cc cc) acc2)))
+           (xar-san-loop s (fx+ i 1) n seg camel nil acc)))
         (t
-         (let ((tok (xar-san-special cc camel (not (null acc)))))
-           (xar-san-loop s (fx+ i 1) n camel nil (cons tok acc))))))))
+         (let* ((acc2 (if (fx> i seg) (cons (sub s seg i) acc) acc))
+                (tok (xar-san-special cc camel (not (null acc2)))))
+           (xar-san-loop s (fx+ i 1) n (fx+ i 1) camel nil (cons tok acc2))))))))
 
 (def xar-fix-ident-head (s kw)
   (let* ((s1 (if (fx= (len s) 0) "_" s))
@@ -566,10 +603,16 @@
     (t "ts")))
 
 (def xar-sanitize-ident (raw lang kw)
-  (cond
-    ((equal raw "_") "_")
-    ((not (null (get kw (cat "mg: " raw)))) (get kw (cat "mg: " raw)))
-    (t (xar-sanitize-ident-base raw lang kw))))
+  (if (equal raw "_")
+    "_"
+    (let* ((sc (get kw 'scache))
+           (hit (if (null sc) nil (get sc raw))))
+      (if (not (null hit))
+        hit
+        (let ((mg (get kw (cat "mg: " raw))))
+          (if (not (null mg))
+            mg
+            (xar-sanitize-ident-base raw lang kw)))))))
 
 ;; `p/m` is a module-qualified reference only when p names a module or import alias declared by the program
 ;; (the keyword map built by xar-build-mangle carries "qm: <lowercase name>"). Any other name containing `/`
@@ -583,7 +626,8 @@
   (if (equal raw "_")
     "_"
     (let* ((n (len raw))
-           (sl (if (or (equal raw "/") (equal raw "fx/") (equal raw "f64/"))
+           (sl (if (or (equal raw "/") (equal raw "fx/") (equal raw "f64/")
+                       (fx< (bytes-find-byte raw 0 47) 0))
                  -1
                  (xar-last-slash-loop raw 0 n -1))))
       (if (and (fx> sl 0) (fx< (fx+ sl 1) n) (xar-qual-prefix-ok (sub raw 0 sl) kw))
@@ -592,7 +636,7 @@
                (sep (if (equal lang "rust") "::" ".")))
           (cat (xar-fmt-mod-path pfx lang kw) sep (xar-sanitize-ident mem lang kw)))
         (let* ((camel (xar-is-camel lang))
-               (base (xar-san-loop raw 0 n camel nil nil)))
+               (base (xar-san-loop raw 0 n 0 camel nil nil)))
           (xar-fix-ident-head base kw))))))
 
 (def xar-pascal-loop (s i n cap-next acc)
@@ -890,17 +934,27 @@
     kw
     (xar-mangle-marks-pfx (cdr ks) pfx (put kw (cat pfx (car ks)) t))))
 
-(def xar-mangle-assign2 (names lang kw bases taken ov udefs inames)
+(def xar-mangle-bases-and-map (names lang kw bases bmap)
   (if (null names)
-    (values taken ov)
+    (values bases bmap)
     (let* ((raw (car names))
-           (b (xar-sanitize-ident-base raw lang kw))
-           (owner-ok (and (equal (get taken b) 'internal) (null (get udefs raw)))))
+           (b (xar-sanitize-ident-base raw lang kw)))
+      (xar-mangle-bases-and-map (cdr names) lang kw (put bases b t) (put bmap raw b)))))
+
+(def xar-mangle-assign2 (names lang kw bases bmap taken ov scache udefs inames)
+  (if (null names)
+    (values taken ov scache)
+    (let* ((raw (car names))
+           (b (get bmap raw))
+           (owner-ok (and (equal (get taken b) 'internal) (null (get udefs raw))))
+           (cacheable (fx< (bytes-find-byte raw 0 47) 0)))
       (if (or (equal raw "_") (not (has taken b)) owner-ok)
-        (xar-mangle-assign2 (cdr names) lang kw bases (put taken b raw) ov udefs inames)
+        (xar-mangle-assign2 (cdr names) lang kw bases bmap (put taken b raw) ov
+          (if cacheable (put scache raw b) scache) udefs inames)
         (let ((cand (xar-mangle-fresh b 2 taken bases)))
-          (xar-mangle-assign2 (cdr names) lang kw bases (put taken cand raw)
-            (put ov (cat "mg: " raw) cand) udefs inames))))))
+          (xar-mangle-assign2 (cdr names) lang kw bases bmap (put taken cand raw)
+            (put ov (cat "mg: " raw) cand)
+            (if cacheable (put scache raw cand) scache) udefs inames))))))
 
 (def xar-mark-internal (ks taken)
   (if (null ks)
@@ -911,13 +965,13 @@
   (let* ((kw00 (put (xar-kw-map lang) "qm-on" t))
          (kw0 (xar-merge-map kw00 (xar-qual-mods-loop forms (map))))
          (names (xar-collect-syms-loop (list forms) (map) nil))
-         (bases (xar-mangle-bases names lang kw0 (map)))
          (udefs (xar-user-defs-loop forms (map)))
          (inames (xar-internal-names))
          (taken0 (xar-mark-internal (map-keys inames) (xar-mangle-reserved lang)))
          (kw1 (xar-mangle-marks-pfx (map-keys inames) "int: " kw0)))
-    (bind (taken ov) (xar-mangle-assign2 names lang kw0 bases taken0 (map) udefs inames)
-      (xar-mangle-marks (map-keys taken) (xar-merge-map kw1 ov)))))
+    (bind (bases bmap) (xar-mangle-bases-and-map names lang kw0 (map) (map))
+      (bind (taken ov scache) (xar-mangle-assign2 names lang kw0 bases bmap taken0 (map) (map) udefs inames)
+        (put (xar-mangle-marks (map-keys taken) (xar-merge-map kw1 ov)) 'scache scache)))))
 
 (def xar-merge-map (m extra)
   (xar-merge-keys m extra (map-keys extra)))
@@ -1919,12 +1973,27 @@
 ;;; reads the real Alien semantics instead of the host language's look-alike.
 ;;; ---------------------------------------------------------------------------
 
-(def xar-bool-heads ()
-  (xar-list-to-set
-    (list "<" "<=" ">" ">=" "=" "fx<" "fx<=" "fx>" "fx>=" "fx=" "f64<" "f64>"
-          "f64<=" "f64>=" "f64=" "eq" "equal" "null" "not" "pairp" "symbolp"
-          "numberp" "stringp" "vecp" "f64p" "mapp" "has" "map-has"
-          "i64-vecp" "f64-vecp" "f32-vecp" "i32-vecp" "u8-vecp")))
+(def xar-bool-head-p (hn)
+  (let ((n (len hn)))
+    (if (fx= n 0)
+      nil
+      (case (at hn 0)
+        (60 (or (equal hn "<") (equal hn "<=")))
+        (62 (or (equal hn ">") (equal hn ">=")))
+        (61 (equal hn "="))
+        (102 (or (equal hn "fx<") (equal hn "fx<=") (equal hn "fx>") (equal hn "fx>=") (equal hn "fx=")
+                 (equal hn "f64<") (equal hn "f64>") (equal hn "f64<=") (equal hn "f64>=") (equal hn "f64=")
+                 (equal hn "f64p") (equal hn "f64-vecp") (equal hn "f32-vecp")))
+        (101 (or (equal hn "eq") (equal hn "equal")))
+        (110 (or (equal hn "null") (equal hn "not") (equal hn "numberp")))
+        (112 (equal hn "pairp"))
+        (115 (or (equal hn "symbolp") (equal hn "stringp")))
+        (118 (equal hn "vecp"))
+        (109 (or (equal hn "mapp") (equal hn "map-has")))
+        (104 (equal hn "has"))
+        (105 (or (equal hn "i64-vecp") (equal hn "i32-vecp")))
+        (117 (equal hn "u8-vecp"))
+        (else nil)))))
 
 ;; True when EXPR statically yields t/nil only (so host truthiness is faithful).
 (def xar-static-bool-p (expr env)
@@ -1938,7 +2007,7 @@
          ((not (null (get (xar-env-rmap env) hn))) nil)
          ((xar-str-eq2 hn "and" "or")
           (and (xar-proper-list-p (cdr expr)) (xar-all-static-bool-p (cdr expr) env)))
-         (t (has (xar-bool-heads) hn)))))))
+         (t (xar-bool-head-p hn)))))))
 
 (def xar-truthy-call (s lang)
   (cat "al_truthy(" s ")"))
@@ -2018,16 +2087,26 @@
        (cat "al_or(" first-s ", || " rest-s ")")))))
 
 ;; `and` / `or` in value position: Alien returns the deciding operand, nil is the only false.
+(def xar-render-andor-tail (hn args env stbl lang)
+  (let* ((first (car args))
+         (rest (cdr args)))
+    (if (null rest)
+      (values (xar-render-expr first env stbl lang) (xar-static-bool-p first env))
+      (let ((first-s (xar-render-expr first env stbl lang))
+            (first-bool (xar-static-bool-p first env)))
+        (bind (rest-s rest-bool) (xar-render-andor-tail hn rest env stbl lang)
+          (let ((all-bool (and first-bool rest-bool)))
+            (values (xar-andor-value-str hn first rest-s first-s first-bool all-bool env stbl lang)
+                    all-bool)))))))
+
 (def xar-render-andor (hn args env stbl lang)
   (let ((n (xar-proper-list-len args)))
     (cond
       ((fx= n 0) (if (equal hn "and") (xar-lit-true lang) (xar-lit-nil lang)))
       ((fx= n 1) (xar-render-expr (car args) env stbl lang))
       (t
-       (let* ((first (car args))
-              (first-s (xar-render-expr first env stbl lang))
-              (rest-s (xar-render-andor hn (cdr args) env stbl lang)))
-         (xar-andor-value-str hn first rest-s first-s (xar-static-bool-p first env) (xar-all-static-bool-p args env) env stbl lang))))))
+       (bind (s _b) (xar-render-andor-tail hn args env stbl lang)
+         s)))))
 
 ;; Wrap a rendered integer expression to the 61-bit fixnum range.
 (def xar-fx-wrap (s) (cat "al_wrap(" s ")"))
@@ -2187,21 +2266,20 @@
 (def xar-render-prelude (body lang)
   (let* ((names0 (xar-helpers-used-loop (xar-helper-names) body nil))
          ;; Rust output is a view over the host's `Val` type: it supplies `sym` itself
-         (names (if (equal lang "rust") (xar-drop-name names0 "sym") names0))
-         (used0 (if (has (xar-list-to-set names) "al_or")
-                  (put (xar-list-to-set names) "al_truthy" t)
-                  (xar-list-to-set names)))
-         (used (if (or (has used0 "al_at") (has used0 "al_sub") (has used0 "al_vec_ref"))
-                 (put used0 "al_idx" t)
-                 used0)))
+         (names (if (equal lang "rust") (xar-drop-name names0 "sym") names0)))
     (if (null names)
       ""
-      (let ((cmt (if (equal lang "py") "# " "// "))
-            (code (cond
-                    ((equal lang "py") (xar-prelude-py used))
-                    ((equal lang "js") (xar-prelude-js used nil))
-                    ((equal lang "ts") (xar-prelude-js used t))
-                    (t (xar-prelude-rust used)))))
+      (let* ((nset (xar-list-to-set names))
+             (used0 (if (has nset "al_or") (put nset "al_truthy" t) nset))
+             (used (if (or (has used0 "al_at") (has used0 "al_sub") (has used0 "al_vec_ref"))
+                     (put used0 "al_idx" t)
+                     used0))
+             (cmt (if (equal lang "py") "# " "// "))
+             (code (cond
+                     ((equal lang "py") (xar-prelude-py used))
+                     ((equal lang "js") (xar-prelude-js used nil))
+                     ((equal lang "ts") (xar-prelude-js used t))
+                     (t (xar-prelude-rust used)))))
         (cat cmt "Alien semantics helpers used below\n" code)))))
 
 (def xar-wrap-recv (s)
@@ -4664,7 +4742,7 @@
     (bind (pnames ptypes param-reqs uniq-ps env1-raw)
         (xar-bind-typed-params-ex params param-env0 stbl lang nil nil nil nil)
       (let ((env1 (xar-env-with-used env1-raw
-                    (xar-merge-used-loop (map-keys top-used) (xar-env-used env1-raw)))))
+                    (xar-merge-used-loop pnames top-used))))
         (values pnames ptypes param-reqs uniq-ps env1)))))
 
 (def xar-render-defun-env (form is-local env0 stbl lang)
@@ -6221,14 +6299,25 @@
     ok))
 
 ;; ---- Optional-tool preflight (python3/node are OPTIONAL; missing => explicit [SKIP]) ----
-;; sys-exec resolves bare names only in /usr/bin:/bin:/usr/local/bin: probe those dirs plus
-;; validated $HOME/.local/bin and exec by absolute path. Skips are appended to <td>/skips.log.
+;; sys-exec resolves bare names only in /usr/bin:/bin:/usr/local/bin: probe those dirs in that
+;; exact order (preferring Python >= 3.10 for PEP 634 match/case checks) plus validated
+;; $HOME/.local/bin and exec by absolute path. Skips are appended to <td>/skips.log.
+(def xar-exec-file-p (p) !fs-ro
+  (let ((st (sys-stat p)))
+    (and (not (null st)) (not (nth 3 st)) (not (fx= (fxand (nth 2 st) 73) 0)))))
+
+;; Check that a system directory/binary (e.g. /usr/local/bin/python3) is not world-writable and
+;; (if group-writable) is owned by root or current user's group.
+(def xar-trusted-sys-path-p (p) !exec
+  (let* ((sh-cmd "chk() { m=$(ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; ?????w*) set -- \"$1\" $m; [ \"$4\" = root ] || [ -O \"$1\" ] || return 1;; esac; return 0; }; d=$(dirname -- \"$1\"); [ -f \"$1\" ] && [ -x \"$1\" ] && chk \"$d\" && chk \"$1\"")
+         (ex (sys-exec (list "/bin/sh" "-c" sh-cmd "_" p) "")))
+    (fx= (car ex) 0)))
+
 (def xar-which-loop (name dirs) !fs-ro
   (if (null dirs)
     ""
-    (let* ((p (cat (car dirs) "/" name))
-           (st (sys-stat p)))
-      (if (and (not (null st)) (not (nth 3 st)) (not (fx= (fxand (nth 2 st) 73) 0)))
+    (let ((p (cat (car dirs) "/" name)))
+      (if (xar-exec-file-p p)
         p
         (xar-which-loop name (cdr dirs))))))
 
@@ -6237,9 +6326,78 @@
          (ex (sys-exec (list "/bin/sh" "-c" sh-cmd "_" name) "")))
     (if (fx= (car ex) 0) (cadr ex) "")))
 
+(def xar-py310-ok-p (p) !exec
+  (let ((ex (sys-exec (list p "-c" "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)") "")))
+    (fx= (car ex) 0)))
+
+(def xar-which-py-loop (cands first-any check-trust) (!fs-ro !exec)
+  (if (null cands)
+    (values nil first-any)
+    (let ((p (car cands)))
+      (if (and (fx> (len p) 0)
+               (xar-exec-file-p p)
+               (or (not check-trust)
+                   (not (string-eq-at p 0 "/usr/local/"))
+                   (xar-trusted-sys-path-p p)))
+        (if (xar-py310-ok-p p)
+          (values t p)
+          (xar-which-py-loop (cdr cands) (if (equal first-any "") p first-any) check-trust))
+        (xar-which-py-loop (cdr cands) first-any check-trust)))))
+
+(def xar-which-py () (!fs-ro !exec)
+  (bind (ok0 p0) (xar-which-py-loop (list "/usr/bin/python3" "/bin/python3" "/usr/local/bin/python3") "" t)
+    (if ok0
+      p0
+      (let ((loc-cands (list (xar-which-local "python3")
+                             (xar-which-local "python3.12")
+                             (xar-which-local "python3.11")
+                             (xar-which-local "python3.10"))))
+        (bind (_ok1 p1) (xar-which-py-loop loc-cands p0 nil)
+          p1)))))
+
 (def xar-which (name) (!fs-ro !exec)
-  (let ((p (xar-which-loop name (list "/usr/bin" "/bin" "/usr/local/bin"))))
-    (if (equal p "") (xar-which-local name) p)))
+  (if (equal name "python3")
+    (xar-which-py)
+    (let ((p (xar-which-loop name (list "/usr/bin" "/bin" "/usr/local/bin"))))
+      (if (equal p "") (xar-which-local name) p))))
+
+(def xar-trusted-cached-tool-p (name p) (!fs-ro !exec)
+  (cond
+    ((equal p "") t)
+    ((or (equal p (cat "/usr/bin/" name)) (equal p (cat "/bin/" name)))
+     (xar-exec-file-p p))
+    ((equal p (cat "/usr/local/bin/" name))
+     (and (xar-exec-file-p p) (xar-trusted-sys-path-p p)))
+    ((equal name "python3")
+     (or (equal p (xar-which-local "python3"))
+         (equal p (xar-which-local "python3.12"))
+         (equal p (xar-which-local "python3.11"))
+         (equal p (xar-which-local "python3.10"))))
+    (t (equal p (xar-which-local name)))))
+
+(def xar-cache-dir-safe-p (td) !exec
+  (let* ((sh-cmd "[ -d \"$1\" ] && [ ! -L \"$1\" ] && [ -O \"$1\" ] && [ \"$(stat -c '%a' -- \"$1\" 2>/dev/null)\" = 700 ]")
+         (ex (sys-exec (list "/bin/sh" "-c" sh-cmd "_" td) "")))
+    (fx= (car ex) 0)))
+
+(def xar-write-tool-cache (td name p) !exec
+  (let ((sh-cmd "t=$(mktemp \"$1/.tmp.tool.XXXXXX\") || exit 1; printf '%s' \"$3\" > \"$t\" && chmod 600 -- \"$t\" && mv -f -- \"$t\" \"$1/tool_$2.path\" || { rm -f -- \"$t\"; exit 1; }"))
+    (sys-exec (list "/bin/sh" "-c" sh-cmd "_" td name p) "")))
+
+;; Read-only cached lookup inside self-test temp dir (written atomically by xar-preflight-td before
+;; spawning workers). Strictly validates both td ownership/mode and the cached executable against
+;; the trusted system/$HOME/.local/bin allowlist; refuses any untrusted path.
+(def xar-which-cached (name ref-path) (!fs !exec)
+  (let* ((td (xar-td-of ref-path))
+         (cf (if (equal td "") "" (cat td "/tool_" name ".path"))))
+    (if (and (fx> (len cf) 0)
+             (not (null (sys-stat cf)))
+             (xar-cache-dir-safe-p td))
+      (let ((p (read-file cf)))
+        (if (xar-trusted-cached-tool-p name p)
+          p
+          (xar-which name)))
+      (xar-which name))))
 
 (def xar-td-of (path)
   (let ((pos (string-find path "xa_render_st_" 0)))
@@ -6248,8 +6406,21 @@
       (let ((sl (string-find path "/" pos)))
         (if (fx< sl 0) path (sub path 0 sl))))))
 
+(def xar-skip-td-of (path)
+  (let ((pos (string-find path "xa_render_st_" 0)))
+    (if (fx< pos 0)
+      ""
+      (let ((sl (string-find path "/" pos)))
+        (if (fx< sl 0)
+          path
+          (let ((nxt (fx+ sl 1)))
+            (if (string-eq-at path nxt "c_")
+              (let ((sl2 (string-find path "/" nxt)))
+                (if (fx< sl2 0) path (sub path 0 sl2)))
+              (sub path 0 sl))))))))
+
 (def xar-skip (tool label ref-path) (!io !fs)
-  (let ((td (xar-td-of ref-path)))
+  (let ((td (xar-skip-td-of ref-path)))
     (print (cat "[SKIP] " label ": " tool " not found"))
     (if (equal td "")
       nil
@@ -6274,6 +6445,16 @@
     (ok "t")
     (t "nil")))
 
+(def xar-preflight-td (td) (!io !fs !exec)
+  (print "--- dependency preflight (python3/node are optional; checks needing them [SKIP] when missing) ---")
+  (let ((py (xar-which "python3"))
+        (nd (xar-which "node")))
+    (xar-write-tool-cache td "python3" py)
+    (xar-write-tool-cache td "node" nd)
+    (print (cat "  python3: " (if (equal py "") "MISSING" py)))
+    (print (cat "  node: " (if (equal nd "") "MISSING" nd))))
+  (print "--- end preflight ---"))
+
 (def xar-preflight () (!io !fs-ro !exec)
   (print "--- dependency preflight (python3/node are optional; checks needing them [SKIP] when missing) ---")
   (let ((py (xar-which "python3"))
@@ -6283,7 +6464,7 @@
   (print "--- end preflight ---"))
 
 (def xar-validate-py (path) (!io !fs !exec)
-  (let ((py (xar-which "python3")))
+  (let ((py (xar-which-cached "python3" path)))
     (if (equal py "")
       (progn (xar-skip "python3" (cat "python syntax check " path) path) (values t "SKIPPED"))
       (let ((res (sys-exec (list py "-c"
@@ -6293,7 +6474,7 @@
         (values (fx= (car res) 0) (nth 2 res))))))
 
 (def xar-validate-js (path) (!io !fs !exec)
-  (let ((node (xar-which "node")))
+  (let ((node (xar-which-cached "node" path)))
     (if (equal node "")
       (progn (xar-skip "node" (cat "javascript syntax check " path) path) (values t "SKIPPED"))
       (let ((res (sys-exec (list node "--check" path) "")))
@@ -6353,8 +6534,7 @@
 
 (def xar-rm-temp-dir (td) (!fs-rw !exec)
   (if (not (null td))
-    (progn (sys-unlink (cat td "/skips.log"))
-           (sys-exec (list "/bin/rmdir" td) ""))
+    (sys-exec (list "/bin/rm" "-rf" "--" td) "")
     nil))
 
 (def xar-st-synthetic (td) (!io !fs !exec !try)
@@ -7007,8 +7187,8 @@
       (write-file jsp js)
       (bind (py-ok py-err) (xar-validate-py pyp)
         (bind (js-ok js-err) (xar-validate-js jsp)
-          (let* ((pyb (xar-which "python3"))
-                 (nodeb (xar-which "node"))
+          (let* ((pyb (xar-which-cached "python3" td))
+                 (nodeb (xar-which-cached "node" td))
                  (pr (if (equal pyb "") (progn (xar-skip "python3" "float-literals python execution" pyp) (list 0 "[1.5, 1e+22, 5e-324, 0.1, 100000.0, 0.25]" "")) (sys-exec (list pyb "-") (cat py "\nprint(plain())\n"))))
                  (jr (if (equal nodeb "") (progn (xar-skip "node" "float-literals node execution" jsp) (list 0 "1.5,1e+22,5e-324,0.1,100000,0.25" "")) (sys-exec (list nodeb "-") (cat js "\nconsole.log(plain().join(\",\"));\n"))))
                  (txt-ok (and (xar-str-contains-p py "(3.14159 * (r * r))")
@@ -7052,7 +7232,7 @@
       (let ((forms (cdr pres)))
         (bind (js _a _b _c _d) (xar-render-program forms "js" nil)
           (bind (ts _a2 _b2 _c2 _d2) (xar-render-program forms "ts" nil)
-            (let* ((nodeb (xar-which "node"))
+            (let* ((nodeb (xar-which-cached "node" td))
                    (want "15511210043330985984000000,9007199254740994,-4,1,-4,-1,20,98,6,9007199254740989,12,3,-1152921504606846976,0,1,9999999999800000000001,5,5,5,5,0,1,other,two TypeError 30")
                    (jr (if (equal nodeb "")
                          (progn (xar-skip "node" "js-integers execution" (cat td "/x")) (list 0 want ""))
@@ -7077,8 +7257,8 @@
       (bind (py _a _b _c _d) (xar-render-program forms "py" nil)
         (bind (js _a2 _b2 _c2 _d2) (xar-render-program forms "js" nil)
           (bind (rs _a3 _b3 _c3 _d3) (xar-render-program forms "rust" nil)
-            (let* ((pyb (xar-which "python3"))
-                   (nodeb (xar-which "node"))
+            (let* ((pyb (xar-which-cached "python3" td))
+                   (nodeb (xar-which-cached "node" td))
                    (pr (if (equal pyb "")
                          (progn (xar-skip "python3" "bytes-and-nil-case python execution" (cat td "/x")) (list 0 "[6, 195, 195, 3] 9 3 1 1 9" ""))
                          (sys-exec (list pyb "-") (cat py "\nprint(main(), cs(None), cm(None), cs(1), cs(2), cs(5))\n"))))
@@ -7161,7 +7341,7 @@
             (let* ((cmp-out (xar-compact-src-rewrite src forms))
                    (py-p (xar-path-join td "th.py"))
                    (_w (write-file py-p py-out))
-                   (pyb (xar-which "python3"))
+                   (pyb (xar-which-cached "python3" td))
                    (pr (if (equal pyb "")
                          (progn (xar-skip "python3" "thread-last-render python execution" (cat td "/x")) (list 0 "15\n1\n2\n3\n85" ""))
                          (sys-exec (list pyb py-p) "")))
@@ -7301,7 +7481,7 @@
             (cons t (list py js rs))))))))
 
 (def xar-st-run-py (td label py tail want) (!io !fs !exec)
-  (let ((pyb (xar-which "python3")))
+  (let ((pyb (xar-which-cached "python3" td)))
     (if (equal pyb "")
       (progn (xar-skip "python3" label (cat td "/x")) t)
       (let ((r (sys-exec (list pyb "-") (cat py "\n" tail "\n"))))
@@ -7365,8 +7545,8 @@
           (bind (js _a2 _b2 _c2 _d2) (xar-render-program forms "js" nil)
             (bind (ts _a3 _b3 _c3 _d3) (xar-render-program forms "ts" nil)
               (bind (rs _a4 _b4 _c4 _d4) (xar-render-program forms "rust" nil)
-                (let* ((pyb (xar-which "python3"))
-                       (nodeb (xar-which "node"))
+                (let* ((pyb (xar-which-cached "python3" td))
+                       (nodeb (xar-which-cached "node" td))
                        (pr (if (equal pyb "")
                              (progn (xar-skip "python3" "symbol-case-keys python execution" (cat td "/x")) (list 0 want ""))
                              (sys-exec (list pyb "-") (cat py "\nprint(\",\".join(map(str, main())))\n"))))
@@ -7384,42 +7564,131 @@
                       "symbol case keys (single and list) and a non-last t/else default behave as in Alien under python3/node; js int skips only space/tab/CR/LF (VT, FF, leading NUL give 0; embedded NUL stops the number)"
                       (cat "py=" (xar-trim (cadr pr)) " " (xar-trim (nth 2 pr)) " js=" (xar-trim (cadr jr)) " " (xar-trim (nth 2 jr))))))))))))))
 
-(def xar-run-self-test () (!io !fs !exec !try)
-  (let* ((_pf (xar-preflight))
-         (t0 (sys-time-ns))
-         (td (xar-make-temp-dir)))
+(def xar-st-run-one (idx td) (!io !fs !exec !try)
+  (case idx
+    (1 (xar-st-synthetic td))
+    (2 (xar-st-effects-pure-by-default td))
+    (3 (xar-st-mini-alien td))
+    (4 (xar-st-typed-hints td))
+    (5 (xar-st-compact))
+    (6 (xar-st-contracts td))
+    (7 (xar-st-adt-and-decreases td))
+    (8 (xar-st-security-fixes td))
+    (9 (xar-st-sprint234 td))
+    (10 (xar-st-fidelity td))
+    (11 (xar-st-compact-fidelity))
+    (12 (xar-st-mod-scope-and-refinements td))
+    (13 (xar-st-bytes-case td))
+    (14 (xar-st-shadowing td))
+    (15 (xar-st-float-literals td))
+    (16 (xar-st-reader-parity td))
+    (17 (xar-st-fix3 td))
+    (18 (xar-st-thread-last td))
+    (19 (xar-st-js-ints td))
+    (20 (xar-st-sym-case td))
+    (else nil)))
+
+(def xar-st-worker (parent self-exe td) (!actors !fs !exec !try)
+  (let ((idx (recv)))
+    (if (null idx)
+      nil
+      (let* ((subd (cat td "/c_" (str idx)))
+             (_mk (sys-mkdir subd))
+             (tr (xa-try (lambda () (sys-exec (list self-exe "--st-case" (str idx) subd) ""))))
+             (res (if (and (vecp tr) (eq (at tr 0) 'ok))
+                    (at tr 1)
+                    (list -1 "" (cat "self-test worker exception: " (str (at tr 1)))))))
+        (send parent (vec 'ok (self) idx (car res) (cadr res) (nth 2 res)))
+        (xar-st-worker parent self-exe td)))))
+
+(def xar-st-spawn-workers (parent self-exe td n acc) (!actors !fs !exec !try)
+  (if (fx<= n 0)
+    acc
+    (let ((pid (spawn xar-st-worker (list parent self-exe td))))
+      (monitor pid)
+      (xar-st-spawn-workers parent self-exe td (fx- n 1) (cons pid acc)))))
+
+(def xar-st-dispatch-init (pids jobs pend active) !actors
+  (cond
+    ((null pids) (values jobs pend active))
+    ((null jobs)
+     (progn (send (car pids) nil) (xar-st-dispatch-init (cdr pids) nil pend active)))
+    (t
+     (progn
+       (send (car pids) (car jobs))
+       (xar-st-dispatch-init (cdr pids) (cdr jobs) (fx+ pend 1) (put active (car pids) (car jobs)))))))
+
+(def xar-st-pool-loop (rem pend alive rmap active) !actors
+  (if (and (fx<= pend 0) (fx<= alive 0))
+    rmap
+    (let ((msg (recv)))
+      (cond
+        ((and (pairp msg) (eq (car msg) 'down))
+         (let* ((wpid (nth 1 msg))
+                (cur (get active wpid))
+                (nalive (fx- alive 1)))
+           (if (null cur)
+             (xar-st-pool-loop rem pend nalive rmap active)
+             (xar-st-pool-loop rem (fx- pend 1) nalive
+               (put rmap cur (vec 'ok nil cur -1 "" (cat "[FAIL] self-test case " (str cur) " crashed")))
+               (del active wpid)))))
+        ((and (vecp msg) (fx= (len msg) 6) (eq (at msg 0) 'ok))
+         (let* ((wpid (at msg 1))
+                (idx (at msg 2))
+                (nmap (put rmap idx msg))
+                (nact (if (has active wpid) (del active wpid) active)))
+           (if (null rem)
+             (progn (send wpid nil) (xar-st-pool-loop nil (fx- pend 1) alive nmap nact))
+             (progn (send wpid (car rem)) (xar-st-pool-loop (cdr rem) pend alive nmap (put nact wpid (car rem)))))))
+        (t (xar-st-pool-loop rem pend alive rmap active))))))
+
+(def xar-strip-nl1 (s)
+  (let ((n (len s)))
+    (if (and (fx> n 0) (fx= (at s (fx- n 1)) 10)) (sub s 0 (fx- n 1)) s)))
+
+(def xar-st-collect (i n td rmap all-ok nskip) (!io !fs)
+  (if (fx> i n)
+    (values all-ok nskip)
+    (let* ((m (get rmap i))
+           (subd (cat td "/c_" (str i)))
+           (skp (xar-skip-count subd)))
+      (if (null m)
+        (progn
+          (print (cat "[FAIL] self-test case " (str i) " missing result"))
+          (xar-st-collect (fx+ i 1) n td rmap nil (fx+ nskip skp)))
+        (let ((rc (at m 3))
+              (out (at m 4))
+              (err (at m 5)))
+          (if (fx> (len out) 0) (print (xar-strip-nl1 out)) nil)
+          (if (fx> (len err) 0) (print (xar-strip-nl1 err)) nil)
+          (if (and (not (fx= rc 0)) (fx= (len out) 0) (fx= (len err) 0))
+            (print (cat "[FAIL] self-test case " (str i) " exited rc=" (str rc)))
+            nil)
+          (xar-st-collect (fx+ i 1) n td rmap (and all-ok (fx= rc 0)) (fx+ nskip skp)))))))
+
+(def xar-run-self-test () (!io !fs !exec !actors !try)
+  (let ((td (xar-make-temp-dir)))
     (if (null td)
       (progn
+        (xar-preflight)
         (xar-st-report "mktemp-dir" nil "failed to create private temp dir")
         1)
-      (let* ((k1 (xar-st-synthetic td))
-             (k2 (xar-st-effects-pure-by-default td))
-             (k3 (xar-st-mini-alien td))
-             (k4 (xar-st-typed-hints td))
-             (k5 (xar-st-compact))
-             (k6 (xar-st-contracts td))
-             (k7 (xar-st-adt-and-decreases td))
-             (k8 (xar-st-security-fixes td))
-             (k9 (xar-st-sprint234 td))
-             (k10 (xar-st-fidelity td))
-             (k11 (xar-st-compact-fidelity))
-             (k12 (xar-st-mod-scope-and-refinements td))
-             (k13 (xar-st-bytes-case td))
-             (k14 (xar-st-shadowing td))
-             (k15 (xar-st-float-literals td))
-             (k16 (xar-st-reader-parity td))
-             (k17 (xar-st-fix3 td))
-             (k18 (xar-st-thread-last td))
-             (k19 (xar-st-js-ints td))
-             (k20 (xar-st-sym-case td))
-             (all-ok (and k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15 k16 k17 k18 k19 k20))
-             (ms (xar-format-ms (- (sys-time-ns) t0))))
-        (progn
-          (print (cat "SUMMARY: " (if all-ok "all checks PASS" "FAIL present")
-                      "; SKIP=" (str (xar-skip-count td)) " optional-tool checks skipped (not counted as PASS)"))
-          (xar-rm-temp-dir td)
-          (print (cat "SELF-TEST " (if all-ok "ALL PASSED" "FAILED") " in " ms " ms"))
-          (if all-ok 0 1))))))
+      (let* ((_pf (xar-preflight-td td))
+             (t0 (sys-time-ns))
+             (argv0 (car (sys-argv)))
+             (self-exe (if (and (stringp argv0) (fx>= (string-find argv0 "/" 0) 0)) argv0 "/proc/self/exe"))
+             ;; LPT order: float-literals (15) first, then node+py tests, then instant tests
+             (order (list 15 6 10 12 16 3 2 20 14 8 9 4 19 1 7 13 17 18 5 11))
+             (pids (xar-st-spawn-workers (self) self-exe td 6 nil)))
+        (bind (rem pend active) (xar-st-dispatch-init pids order 0 (map))
+          (let ((rmap (xar-st-pool-loop rem pend 6 (map) active)))
+            (bind (all-ok nskip) (xar-st-collect 1 20 td rmap t 0)
+              (let ((ms (xar-format-ms (- (sys-time-ns) t0))))
+                (print (cat "SUMMARY: " (if all-ok "all checks PASS" "FAIL present")
+                            "; SKIP=" (str nskip) " optional-tool checks skipped (not counted as PASS)"))
+                (xar-rm-temp-dir td)
+                (print (cat "SELF-TEST " (if all-ok "ALL PASSED" "FAILED") " in " ms " ms"))
+                (if all-ok 0 1)))))))))
 
 ;;; ============================================================================
 ;;; Section 10: CLI Argument Parsing & Exported Entrypoint (xa-cli-main)
@@ -7539,16 +7808,34 @@
                          nil)))
                    0))))))))))
 
-(def xa-cli-main () (!io !fs !exec !try)
+(def xar-digits-only-p (s i n)
+  (cond
+    ((fx= n 0) nil)
+    ((fx>= i n) t)
+    ((and (fx>= (at s i) 48) (fx<= (at s i) 57)) (xar-digits-only-p s (fx+ i 1) n))
+    (t nil)))
+
+(def xa-cli-main () (!io !fs !exec !actors !try)
   (let* ((argv (sys-argv))
          (args (if (null argv) nil (cdr argv))))
-    (if (null args)
-      (xar-err "no arguments given (use --help for usage)")
-      (let ((pres (xar-parse-args-loop args (xar-default-opts))))
-        (if (null (car pres))
-          (xar-err (cdr pres))
-          (let ((opts (cdr pres)))
-            (cond
-              ((get opts "help") (xar-print-help))
-              ((get opts "self-test") (xar-run-self-test))
-              (t (xar-run-render-file opts)))))))))
+    (cond
+      ((null args) (xar-err "no arguments given (use --help for usage)"))
+      ((and (equal (car args) "--st-case") (pairp (cdr args)) (pairp (cddr args)))
+       (let ((sidx (cadr args)))
+         (if (not (xar-digits-only-p sidx 0 (len sidx)))
+           (xar-err (cat "invalid --st-case index: " sidx))
+           (let ((idx (int sidx)))
+             (cond
+               ((or (fx< idx 1) (fx> idx 20))
+                (xar-err (cat "invalid --st-case index (expected 1..20): " sidx)))
+               ((xar-st-run-one idx (nth 2 args)) 0)
+               (t 1))))))
+      (t
+       (let ((pres (xar-parse-args-loop args (xar-default-opts))))
+         (if (null (car pres))
+           (xar-err (cdr pres))
+           (let ((opts (cdr pres)))
+             (cond
+               ((get opts "help") (xar-print-help))
+               ((get opts "self-test") (xar-run-self-test))
+               (t (xar-run-render-file opts))))))))))

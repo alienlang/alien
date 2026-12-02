@@ -28,97 +28,111 @@ from pathlib import Path
 from typing import Any
 
 
+_C_STRIP_RE = re.compile(
+    r'//[^\n]*|/\*(?:[^*]|\*(?!/))*(?:\*/|$)|"(?:\\.|[^"\\])*(?:"|\\?$)|\'(?:\\.|[^\'\\])\'',
+    re.DOTALL,
+)
+_LISP_STRIP_RE = re.compile(
+    r';[^\n]*|"(?:\\.|[^"\\])*(?:"|\\?$)',
+    re.DOTALL,
+)
+_LISP_PARENS_RE = re.compile(r"[()]")
+_C_STRUCT_TOK_RE = re.compile(r"[{};]")
+_C_CONST_RE = re.compile(r"\bconst\b")
+_C_ATOMIC_RE = re.compile(r"\b_Atomic\b")
+_C_ARROW_RE = re.compile(r"->")
+_C_ALLOC_RE = re.compile(r"\b(?:malloc|calloc|realloc|free)\s*\(")
+_C_FFI_RE = re.compile(r"\b(?:dlopen|dlsym|dlclose)\s*\(")
+_C_PTHREAD_RE = re.compile(r"\bpthread_\w+\s*\(")
+_C_LOOP_RE = re.compile(r"\b(?:for|while)\s*\(")
+_C_I64_DECL_RE = re.compile(r"\bint64_t\b")
+_C_I64_VAR_RE = re.compile(r"\bint64_t\s+([A-Za-z_][A-Za-z0-9_]*)")
+_C_ARITH_RE = re.compile(r"(?:\+=|-=|\*=|(?<![+\-=<>&|])(?:\+|-|\*|/|%)(?![+=><-]))")
+
+_LISP_DEFUN_RE = re.compile(r"\(\s*(?:defun(?:-local)?|def-?)(?=\s)")
+_LISP_DEFVAR_RE = re.compile(r"\(\s*defvar\b")
+_LISP_SETQ_RE = re.compile(r"\(\s*setq\b")
+_LISP_WHILE_RE = re.compile(r"\(\s*while\b")
+_LISP_VEC_SET_RE = re.compile(r"\(\s*vec-set\b")
+_LISP_JIT_RE = re.compile(r"\(\s*xa-jit-call\b")
+
+_RUST_FN_RE = re.compile(r"\bfn\s+[A-Za-z_][A-Za-z0-9_]*")
+_RUST_TOP_RE = re.compile(r"^\s*(?:pub\s+)?(?:struct|enum|impl|fn|const|type|static)\b", re.M)
+_RUST_STATIC_RE = re.compile(r"\bstatic\s+(?:mut\s+)?[A-Za-z_]")
+_RUST_UNSAFE_BLK_RE = re.compile(r"\bunsafe\s*\{")
+_RUST_UNSAFE_FN_RE = re.compile(r"\bunsafe\s+fn\b")
+_RUST_REFCELL_RE = re.compile(r"\bRefCell\b")
+_RUST_MUT_RE = re.compile(r"\bmut\b")
+_RUST_RAW_DEREF_RE = re.compile(r"\bunsafe\s*\{[^}]*\*[A-Za-z_]", re.S)
+_RUST_EXTERN_C_RE = re.compile(r'\bextern\s+"C"')
+_RUST_DL_RE = re.compile(r"\b(?:dlopen|dlsym|dlclose)\b")
+_RUST_LOOP_RE = re.compile(r"\b(?:for|while|loop)\b")
+
+_PY_MUT_METHODS = frozenset({
+    "append", "extend", "pop", "clear", "update",
+    "setdefault", "insert", "remove", "add",
+})
+
+
+def _unescaped_newlines(tok: str) -> str:
+    """Count unescaped newlines inside a quoted string literal."""
+    if "\n" not in tok:
+        return ""
+    if "\\" not in tok:
+        return "\n" * tok.count("\n")
+    n = 0
+    i = 1
+    end = len(tok) - (1 if len(tok) > 1 and tok[-1] == '"' else 0)
+    while i < end:
+        c = tok[i]
+        if c == "\\" and i + 1 < end:
+            i += 2
+        else:
+            if c == "\n":
+                n += 1
+            i += 1
+    return "\n" * n
+
+
+def _c_strip_repl(m: re.Match[str]) -> str:
+    tok = m.group(0)
+    c0 = tok[0]
+    if c0 == "/":
+        if tok[1] == "/":
+            return ""
+        return "\n" * tok.count("\n")
+    if c0 == '"':
+        return " " + _unescaped_newlines(tok)
+    return " "
+
+
 def strip_c_like_comments_and_strings(src: str) -> str:
     """Replace // comments, /* */ comments, and string/char literals with spaces."""
-    out: list[str] = []
-    i = 0
-    n = len(src)
-    while i < n:
-        ch = src[i]
-        nxt = src[i + 1] if i + 1 < n else ""
-        if ch == "/" and nxt == "/":
-            while i < n and src[i] != "\n":
-                i += 1
-        elif ch == "/" and nxt == "*":
-            i += 2
-            while i + 1 < n and not (src[i] == "*" and src[i + 1] == "/"):
-                if src[i] == "\n":
-                    out.append("\n")
-                i += 1
-            i += 2
-        elif ch == '"':
-            out.append(" ")
-            i += 1
-            while i < n:
-                if src[i] == "\\" and i + 1 < n:
-                    i += 2
-                elif src[i] == '"':
-                    i += 1
-                    break
-                else:
-                    if src[i] == "\n":
-                        out.append("\n")
-                    i += 1
-        elif ch == "'":
-            # In Rust, 'a can be a lifetime; only strip single-char literals 'x' / '\n'
-            if i + 2 < n and src[i + 1] != "\\" and src[i + 2] == "'":
-                out.append(" ")
-                i += 3
-            elif i + 3 < n and src[i + 1] == "\\" and src[i + 3] == "'":
-                out.append(" ")
-                i += 4
-            else:
-                out.append(ch)
-                i += 1
-        else:
-            out.append(ch)
-            i += 1
-    return "".join(out)
+    return _C_STRIP_RE.sub(_c_strip_repl, src)
+
+
+def _lisp_strip_repl(m: re.Match[str]) -> str:
+    tok = m.group(0)
+    if tok[0] == ";":
+        return ""
+    return " " + _unescaped_newlines(tok)
 
 
 def strip_lisp_comments_and_strings(src: str) -> str:
     """Replace ; comments and string literals with spaces."""
-    out: list[str] = []
-    i = 0
-    n = len(src)
-    while i < n:
-        ch = src[i]
-        if ch == ";":
-            while i < n and src[i] != "\n":
-                i += 1
-        elif ch == '"':
-            out.append(" ")
-            i += 1
-            while i < n:
-                if src[i] == "\\" and i + 1 < n:
-                    i += 2
-                elif src[i] == '"':
-                    i += 1
-                    break
-                else:
-                    if src[i] == "\n":
-                        out.append("\n")
-                    i += 1
-        else:
-            out.append(ch)
-            i += 1
-    return "".join(out)
+    return _LISP_STRIP_RE.sub(_lisp_strip_repl, src)
 
 
 def count_lisp_top_forms(code: str) -> int:
     depth = 0
     forms = 0
-    i = 0
-    n = len(code)
-    while i < n:
-        ch = code[i]
+    for ch in _LISP_PARENS_RE.findall(code):
         if ch == "(":
             if depth == 0:
                 forms += 1
             depth += 1
-        elif ch == ")":
-            depth = max(0, depth - 1)
-        i += 1
+        elif depth > 0:
+            depth -= 1
     return forms
 
 
@@ -127,13 +141,13 @@ def audit_alien_lisp(path: Path) -> dict[str, Any]:
     lines = raw.splitlines()
     code = strip_lisp_comments_and_strings(raw)
     nonblank = sum(1 for ln in code.splitlines() if ln.strip())
-    defuns = len(re.findall(r"\(\s*(?:defun(?:-local)?|def-?)(?=\s)", code))
+    defuns = len(_LISP_DEFUN_RE.findall(code))
     top_forms = count_lisp_top_forms(code)
-    defvars = len(re.findall(r"\(\s*defvar\b", code))
-    setqs = len(re.findall(r"\(\s*setq\b", code))
-    whiles = len(re.findall(r"\(\s*while\b", code))
-    vec_sets = len(re.findall(r"\(\s*vec-set\b", code))
-    jit_calls = len(re.findall(r"\(\s*xa-jit-call\b", code))
+    defvars = len(_LISP_DEFVAR_RE.findall(code))
+    setqs = len(_LISP_SETQ_RE.findall(code))
+    whiles = len(_LISP_WHILE_RE.findall(code))
+    vec_sets = len(_LISP_VEC_SET_RE.findall(code))
+    jit_calls = len(_LISP_JIT_RE.findall(code))
     return {
         "file": path.name,
         "language": "Alien (--pure)",
@@ -165,10 +179,6 @@ def audit_python(path: Path) -> dict[str, Any]:
     nonblank = sum(
         1 for ln in lines if ln.strip() and not ln.strip().startswith("#")
     )
-    funcs = sum(
-        1 for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
-    )
-    classes = sum(1 for n in ast.walk(tree) if isinstance(n, ast.ClassDef))
 
     # Mutable module-level globals (dict/list/set containers + `global` stmts)
     mutable_globals = 0
@@ -181,43 +191,78 @@ def audit_python(path: Path) -> dict[str, Any]:
             node.value, (ast.Dict, ast.List, ast.Set)
         ):
             mutable_globals += 1
-    global_stmts = sum(1 for n in ast.walk(tree) if isinstance(n, ast.Global))
 
-    # In-place mutations (attr/subscript assignment, list/dict mutator calls)
+    # Single-pass AST traversal (replaces 5 separate ast.walk passes)
+    funcs = 0
+    classes = 0
+    global_stmts = 0
     mut_assigns = 0
     exec_eval = 0
     ctypes_refs = 0
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assign):
+    loops = 0
+    stack: list[ast.AST] = [tree]
+    pop = stack.pop
+    append = stack.append
+    _Assign = ast.Assign
+    _AugAssign = ast.AugAssign
+    _Call = ast.Call
+    _Name = ast.Name
+    _Attribute = ast.Attribute
+    _Subscript = ast.Subscript
+    _Import = ast.Import
+    _ImportFrom = ast.ImportFrom
+    _FunctionDef = ast.FunctionDef
+    _AsyncFunctionDef = ast.AsyncFunctionDef
+    _ClassDef = ast.ClassDef
+    _Global = ast.Global
+    _For = ast.For
+    _While = ast.While
+    _AST = ast.AST
+    mut_methods = _PY_MUT_METHODS
+
+    while stack:
+        node = pop()
+        nt = type(node)
+        if nt is _Assign:
             for t in node.targets:
-                if isinstance(t, (ast.Attribute, ast.Subscript)):
+                tt = type(t)
+                if tt is _Attribute or tt is _Subscript:
                     mut_assigns += 1
-        elif isinstance(node, ast.AugAssign):
+        elif nt is _AugAssign:
             mut_assigns += 1
-        elif isinstance(node, ast.Call):
-            if isinstance(node.func, ast.Name) and node.func.id in ("exec", "eval"):
-                exec_eval += 1
-            elif isinstance(node.func, ast.Attribute) and node.func.attr in (
-                "append",
-                "extend",
-                "pop",
-                "clear",
-                "update",
-                "setdefault",
-                "insert",
-                "remove",
-                "add",
-            ):
+        elif nt is _Call:
+            fn = node.func
+            ft = type(fn)
+            if ft is _Name:
+                if fn.id == "exec" or fn.id == "eval":
+                    exec_eval += 1
+            elif ft is _Attribute and fn.attr in mut_methods:
                 mut_assigns += 1
-        elif isinstance(node, (ast.Import, ast.ImportFrom)):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    if alias.name == "ctypes":
-                        ctypes_refs += 1
-            elif node.module and node.module.startswith("ctypes"):
+        elif nt is _FunctionDef or nt is _AsyncFunctionDef:
+            funcs += 1
+        elif nt is _For or nt is _While:
+            loops += 1
+        elif nt is _ClassDef:
+            classes += 1
+        elif nt is _Global:
+            global_stmts += 1
+        elif nt is _Import:
+            for alias in node.names:
+                if alias.name == "ctypes":
+                    ctypes_refs += 1
+        elif nt is _ImportFrom:
+            if node.module and node.module.startswith("ctypes"):
                 ctypes_refs += 1
 
-    loops = sum(1 for n in ast.walk(tree) if isinstance(n, (ast.For, ast.While)))
+        for field in node._fields:
+            val = getattr(node, field, None)
+            if isinstance(val, _AST):
+                append(val)
+            elif type(val) is list:
+                for item in val:
+                    if isinstance(item, _AST):
+                        append(item)
+
     return {
         "file": path.name,
         "language": "Python 3.12",
@@ -246,23 +291,26 @@ def audit_c(path: Path) -> dict[str, Any]:
     raw = path.read_text(encoding="utf-8")
     lines = raw.splitlines()
     code = strip_c_like_comments_and_strings(raw)
-    nonblank = sum(1 for ln in code.splitlines() if ln.strip())
+    code_lines = code.splitlines()
+    nonblank = sum(1 for ln in code_lines if ln.strip())
 
     # Count top-level function definitions and true mutable file-scope globals
     # (ignoring `typedef struct { ... } Name;` and `static const` lookup tables)
     code_no_pp = "\n".join(
-        "" if ln.lstrip().startswith("#") else ln for ln in code.splitlines()
+        "" if ln.lstrip().startswith("#") else ln for ln in code_lines
     )
     depth = 0
     funcs = 0
     mutable_globals = 0
     top_decls = 0
     in_type_decl = False
-    stmt_buf: list[str] = []
-    for ch in code_no_pp:
+    seg_start = 0
+    for m in _C_STRUCT_TOK_RE.finditer(code_no_pp):
+        ch = m.group(0)
+        pos = m.start()
         if ch == "{":
             if depth == 0:
-                hdr = " ".join("".join(stmt_buf).split())
+                hdr = " ".join(code_no_pp[seg_start:pos].split())
                 if hdr.startswith(("typedef ", "struct ", "enum ", "union ")):
                     in_type_decl = True
                 elif ")" in hdr:
@@ -271,14 +319,14 @@ def audit_c(path: Path) -> dict[str, Any]:
                 else:
                     in_type_decl = False
                 top_decls += 1
-                stmt_buf = []
             depth += 1
         elif ch == "}":
-            depth = max(0, depth - 1)
+            if depth > 0:
+                depth -= 1
             if depth == 0:
-                stmt_buf = []
-        elif ch == ";" and depth == 0:
-            stmt = " ".join("".join(stmt_buf).split())
+                seg_start = pos + 1
+        elif depth == 0:  # ';' at depth 0
+            stmt = " ".join(code_no_pp[seg_start:pos].split())
             if in_type_decl:
                 in_type_decl = False
             elif stmt:
@@ -286,34 +334,32 @@ def audit_c(path: Path) -> dict[str, Any]:
                 if (
                     "(" not in stmt
                     and not stmt.startswith(("typedef ", "struct ", "enum ", "union "))
-                    and not re.search(r"\bconst\b", stmt)
+                    and not _C_CONST_RE.search(stmt)
                     and len(stmt.split()) >= 2
                 ):
                     mutable_globals += 1
-            stmt_buf = []
-        elif depth == 0:
-            stmt_buf.append(ch)
+            seg_start = pos + 1
 
-    atomic_sites = len(re.findall(r"\b_Atomic\b", code_no_pp))
-    arrow_derefs = len(re.findall(r"->", code_no_pp))
-    alloc_free = len(re.findall(r"\b(?:malloc|calloc|realloc|free)\s*\(", code_no_pp))
-    ffi_sites = len(re.findall(r"\b(?:dlopen|dlsym|dlclose)\s*\(", code_no_pp))
-    pthread_sites = len(re.findall(r"\bpthread_\w+\s*\(", code_no_pp))
-    loops = len(re.findall(r"\b(?:for|while)\s*\(", code_no_pp))
+    atomic_sites = len(_C_ATOMIC_RE.findall(code_no_pp))
+    arrow_derefs = len(_C_ARROW_RE.findall(code_no_pp))
+    alloc_free = len(_C_ALLOC_RE.findall(code_no_pp))
+    ffi_sites = len(_C_FFI_RE.findall(code_no_pp))
+    pthread_sites = len(_C_PTHREAD_RE.findall(code_no_pp))
+    loops = len(_C_LOOP_RE.findall(code_no_pp))
 
     # Potential signed int64_t arithmetic UB sites (lines involving int64_t or arithmetic in int64_t ops)
-    i64_decls = len(re.findall(r"\bint64_t\b", code_no_pp))
+    i64_decls = len(_C_I64_DECL_RE.findall(code_no_pp))
     # Count binary signed arithmetic ops on lines that declare/operate on int64_t values
-    i64_vars: set[str] = set()
-    for m in re.finditer(r"\bint64_t\s+([A-Za-z_][A-Za-z0-9_]*)", code_no_pp):
-        i64_vars.add(m.group(1))
+    i64_vars = {m.group(1) for m in _C_I64_VAR_RE.finditer(code_no_pp)}
     i64_arith_sites = 0
     if i64_vars:
         var_pat = re.compile(r"\b(?:" + "|".join(sorted(i64_vars)) + r")\b")
-        arith_pat = re.compile(r"(?:\+=|-=|\*=|(?<![+\-=<>&|])(?:\+|-|\*|/|%)(?![+=><-]))")
+        arith_pat = _C_ARITH_RE
         for ln in code_no_pp.splitlines():
-            if var_pat.search(ln) and arith_pat.search(ln):
-                i64_arith_sites += len(arith_pat.findall(ln))
+            if var_pat.search(ln):
+                hits = arith_pat.findall(ln)
+                if hits:
+                    i64_arith_sites += len(hits)
 
     return {
         "file": path.name,
@@ -346,19 +392,17 @@ def audit_rust(path: Path) -> dict[str, Any]:
     code = strip_c_like_comments_and_strings(raw)
     nonblank = sum(1 for ln in code.splitlines() if ln.strip())
 
-    funcs = len(re.findall(r"\bfn\s+[A-Za-z_][A-Za-z0-9_]*", code))
-    top_structs_enums = len(
-        re.findall(r"^\s*(?:pub\s+)?(?:struct|enum|impl|fn|const|type|static)\b", code, re.M)
-    )
-    static_globals = len(re.findall(r"\bstatic\s+(?:mut\s+)?[A-Za-z_]", code))
-    unsafe_blocks = len(re.findall(r"\bunsafe\s*\{", code))
-    unsafe_fns = len(re.findall(r"\bunsafe\s+fn\b", code))
-    refcell_sites = len(re.findall(r"\bRefCell\b", code))
-    mut_bindings = len(re.findall(r"\bmut\b", code))
-    raw_ptr_derefs = len(re.findall(r"\bunsafe\s*\{[^}]*\*[A-Za-z_]", code, re.S))
-    extern_c = len(re.findall(r'\bextern\s+"C"', raw))
-    dl_calls = len(re.findall(r"\b(?:dlopen|dlsym|dlclose)\b", code))
-    loops = len(re.findall(r"\b(?:for|while|loop)\b", code))
+    funcs = len(_RUST_FN_RE.findall(code))
+    top_structs_enums = len(_RUST_TOP_RE.findall(code))
+    static_globals = len(_RUST_STATIC_RE.findall(code))
+    unsafe_blocks = len(_RUST_UNSAFE_BLK_RE.findall(code))
+    unsafe_fns = len(_RUST_UNSAFE_FN_RE.findall(code))
+    refcell_sites = len(_RUST_REFCELL_RE.findall(code))
+    mut_bindings = len(_RUST_MUT_RE.findall(code))
+    raw_ptr_derefs = len(_RUST_RAW_DEREF_RE.findall(code))
+    extern_c = len(_RUST_EXTERN_C_RE.findall(raw))
+    dl_calls = len(_RUST_DL_RE.findall(code))
+    loops = len(_RUST_LOOP_RE.findall(code))
 
     return {
         "file": path.name,
@@ -408,9 +452,8 @@ def extract_top_level_binders(header: str) -> list[str]:
     return binders
 
 
-def count_lean_theorem_hypotheses(lean_path: Path, theorem_names: list[str]) -> dict[str, int]:
+def count_lean_theorem_hypotheses_text(src: str, theorem_names: list[str]) -> dict[str, int]:
     """Count explicit proposition/precondition hypotheses in Lean 4 theorem headers."""
-    src = lean_path.read_text(encoding="utf-8")
     counts: dict[str, int] = {}
     prop_markers = (
         "≠",
@@ -448,21 +491,30 @@ def count_lean_theorem_hypotheses(lean_path: Path, theorem_names: list[str]) -> 
     return counts
 
 
+def count_lean_theorem_hypotheses(lean_path: Path, theorem_names: list[str]) -> dict[str, int]:
+    """Count explicit proposition/precondition hypotheses in Lean 4 theorem headers."""
+    return count_lean_theorem_hypotheses_text(lean_path.read_text(encoding="utf-8"), theorem_names)
+
+
+def count_nonblank_lean_loc_text(src: str) -> tuple[int, int]:
+    lines = src.splitlines()
+    code_lines = sum(
+        1 for ln in lines if (s := ln.strip()) and not s.startswith("--")
+    )
+    return len(lines), code_lines
+
+
 def count_nonblank_lean_loc(path: Path) -> tuple[int, int]:
-    lines = path.read_text(encoding="utf-8").splitlines()
-    code_lines = [
-        ln for ln in lines if ln.strip() and not ln.strip().startswith("--")
-    ]
-    return len(lines), len(code_lines)
+    return count_nonblank_lean_loc_text(path.read_text(encoding="utf-8"))
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Workload 5 Formal Verifiability Auditor")
     ap.add_argument("--root", default="/home/yariv/alien")
     ap.add_argument("--timings-json", default=None)
     ap.add_argument("--extracted-lean", type=Path)
     ap.add_argument("--out", default=None)
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     root = Path(args.root).resolve()
     bench_dir = root / "bench"
@@ -477,15 +529,17 @@ def main() -> int:
         "rust": audit_rust(bench_dir / "mini_alien.rs"),
     }
 
-    # 2. Lean 4 Formal Proof & Model Overhead Analysis
+    # 2. Lean 4 Formal Proof & Model Overhead Analysis (read each file once)
     extracted_p = args.extracted_lean or verify_dir / "alien_extracted.lean"
     alien_proofs_p = verify_dir / "alien_proofs.lean"
     c_proofs_p = verify_dir / "c_model_proofs.lean"
     verif_targets_p = verify_dir / "verif_targets.aln"
 
+    ap_src = alien_proofs_p.read_text(encoding="utf-8")
+    cp_src = c_proofs_p.read_text(encoding="utf-8")
     ext_loc, ext_code_loc = count_nonblank_lean_loc(extracted_p)
-    ap_loc, ap_code_loc = count_nonblank_lean_loc(alien_proofs_p)
-    cp_loc, cp_code_loc = count_nonblank_lean_loc(c_proofs_p)
+    ap_loc, ap_code_loc = count_nonblank_lean_loc_text(ap_src)
+    cp_loc, cp_code_loc = count_nonblank_lean_loc_text(cp_src)
     vt_loc = len(verif_targets_p.read_text(encoding="utf-8").splitlines())
 
     alien_core_thms = [
@@ -506,8 +560,8 @@ def main() -> int:
         "c_pure_audit_rejects_setq",
         "c_list_rev_acc_spec",
     ]
-    alien_hyps = count_lean_theorem_hypotheses(alien_proofs_p, alien_core_thms)
-    c_hyps = count_lean_theorem_hypotheses(c_proofs_p, c_core_thms)
+    alien_hyps = count_lean_theorem_hypotheses_text(ap_src, alien_core_thms)
+    c_hyps = count_lean_theorem_hypotheses_text(cp_src, c_core_thms)
 
     timings: dict[str, Any] = {}
     if args.timings_json and os.path.exists(args.timings_json):

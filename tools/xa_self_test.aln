@@ -196,7 +196,13 @@
     (if (fx< pos 0)
       ""
       (let ((sl (string-find path "/" pos)))
-        (if (fx< sl 0) path (sub path 0 sl))))))
+        (if (fx< sl 0)
+          path
+          (let ((nxt (fx+ sl 1)))
+            (if (string-eq-at path nxt "c_")
+              (let ((sl2 (string-find path "/" nxt)))
+                (if (fx< sl2 0) path (sub path 0 sl2)))
+              (sub path 0 sl))))))))
 
 (def xat-skip (tool label ref-path) (!io !fs)
   (let ((td (xat-td-of ref-path)))
@@ -341,6 +347,162 @@
   (bind (ok out err)
     (xat-exec-check (list comp "--call" entry "--aln-file-arg" src-path "--out-elf" out-bin) "" label)
     (if ok nil out)))
+
+;;; ---- Warm Compiler Daemon Pool Helpers (precomputes xa-rt-stream-prefix once) ----
+;;; Handle layout: nil (cold fallback) or #(sock-path pid-str fp cwd pid-file).
+;;; Used only for exact -O1 (pure=t, o2=nil) and -O2 (pure=nil, o2=t) single-file builds;
+;;; any transport/protocol glitch transparently falls back to cold `comp`.
+
+(def xat-dm-path-safe-loop (s i n)
+  (cond
+    ((fx>= i n) t)
+    ((fx< (at s i) 32) nil)
+    (t (xat-dm-path-safe-loop s (fx+ i 1) n))))
+
+(def xat-dm-path-safe-p (s)
+  (and (stringp s) (fx> (len s) 0) (xat-dm-path-safe-loop s 0 (len s))))
+
+(def xat-dm-escape-loop (s i n seg acc)
+  (if (fx>= i n)
+    (let ((acc2 (if (fx> i seg) (cons (sub s seg i) acc) acc)))
+      (bytes-concat (reverse acc2)))
+    (let ((c (at s i)))
+      (if (or (fx= c 34) (fx= c 92))
+        (let ((acc2 (if (fx> i seg) (cons (sub s seg i) acc) acc)))
+          (xat-dm-escape-loop s (fx+ i 1) n (fx+ i 1)
+            (cons (if (fx= c 34) "\\\"" "\\\\") acc2)))
+        (xat-dm-escape-loop s (fx+ i 1) n seg acc)))))
+
+(def xat-dm-escape (s)
+  (xat-dm-escape-loop s 0 (len s) 0 nil))
+
+(def xat-dm-abs (p cwd)
+  (if (and (fx> (len p) 0) (fx= (at p 0) 47)) p (xat-path-join cwd p)))
+
+(def xat-dm-rpc (sock req timeout-ms) !net
+  (let ((fd (unix-connect sock)))
+    (if (null fd)
+      nil
+      (let* ((wok (unix-write-bounded fd req 5000))
+             (line (if wok (unix-read-line-bounded fd 65535 timeout-ms) nil))
+             (_cl (unix-close fd)))
+        line))))
+
+(def xat-dm-kill-pid (pid sock pidf) (!fs !exec)
+  (if (and (stringp pid) (fx> (len pid) 0))
+    (sys-exec (list "/bin/sh" "-c"
+                    "kill -TERM \"$1\" 2>/dev/null || true; i=0; while kill -0 \"$1\" 2>/dev/null && [ \"$i\" -lt 25 ]; do sleep 0.02; i=$((i+1)); done; kill -0 \"$1\" 2>/dev/null && kill -KILL \"$1\" 2>/dev/null || true"
+                    "_" pid) "")
+    nil)
+  (if (and (stringp sock) (fx> (len sock) 0) (xat-stat-exists sock)) (sys-unlink sock) nil)
+  (if (and (stringp pidf) (fx> (len pidf) 0) (xat-stat-exists pidf)) (sys-unlink pidf) nil)
+  nil)
+
+(def xat-dm-start (comp td tag) (!fs !net !exec)
+  (let ((sock (xat-path-join td (cat "dm_" tag ".sock")))
+        (pidf (xat-path-join td (cat "dm_" tag ".pid"))))
+    (if (or (fx> (len sock) 100) (not (xat-dm-path-safe-p sock)))
+      nil
+      (let* ((sh-cmd "set -eu; c=$(readlink -f -- \"$1\" 2>/dev/null || printf '%s' \"$1\"); fp=$(stat -Lc '%d:%i:%s:%Y:%Z' -- \"$c\" 2>/dev/null); cwd=$(pwd -P); \"$c\" --call xa-unix-daemon-serve --arg \"$2\" </dev/null >/dev/null 2>&1 & pid=$!; printf '%s\\n' \"$pid\" > \"$3\"; i=0; while [ ! -S \"$2\" ] && [ \"$i\" -lt 200 ]; do kill -0 \"$pid\" 2>/dev/null || { rm -f -- \"$3\"; exit 1; }; sleep 0.01; i=$((i+1)); done; if [ ! -S \"$2\" ]; then kill -TERM \"$pid\" 2>/dev/null || true; sleep 0.05; kill -KILL \"$pid\" 2>/dev/null || true; rm -f -- \"$2\" \"$3\"; exit 1; fi; printf '%s\\n%s\\n%s\\n' \"$pid\" \"$fp\" \"$cwd\"")
+             (ex (sys-exec (list "/bin/sh" "-c" sh-cmd "_" comp sock pidf) "")))
+        (if (not (fx= (car ex) 0))
+          nil
+          (let* ((lines (xat-split-lines-loop (cadr ex) 0 (len (cadr ex)) nil))
+                 (pid (if (pairp lines) (xat-trim (nth 0 lines)) ""))
+                 (fp (if (and (pairp lines) (pairp (cdr lines))) (xat-trim (nth 1 lines)) ""))
+                 (cwd (if (and (pairp lines) (pairp (cdr lines)) (pairp (cddr lines))) (xat-trim (nth 2 lines)) "")))
+            (if (or (equal pid "") (equal fp "") (equal cwd ""))
+              (progn (xat-dm-kill-pid pid sock pidf) nil)
+              (let ((pong (xat-dm-rpc sock "(ping)\n" 5000)))
+                (if (and (stringp pong) (equal (xat-trim pong) "PONG"))
+                  (vec sock pid fp cwd pidf)
+                  (progn (xat-dm-kill-pid pid sock pidf) nil))))))))))
+
+(def xat-dm-stop (dm) (!fs !net !exec)
+  (if (null dm)
+    nil
+    (let* ((sock (at dm 0))
+           (pid (at dm 1))
+           (pidf (at dm 4))
+           (bye (xat-dm-rpc sock "(quit)\n" 2000)))
+      (if (and (stringp bye) (equal (xat-trim bye) "BYE"))
+        (progn
+          (if (xat-stat-exists sock) (sys-unlink sock) nil)
+          (if (xat-stat-exists pidf) (sys-unlink pidf) nil)
+          nil)
+        (xat-dm-kill-pid pid sock pidf)))))
+
+(def xat-dm-kill-leftovers (td) !exec
+  (sys-exec (list "/bin/sh" "-c"
+                  "pids=''; for f in \"$1\"/dm_*.pid \"$1\"/c_*/dm_*.pid; do [ -f \"$f\" ] || continue; p=$(cat -- \"$f\" 2>/dev/null || true); case \"$p\" in ''|*[!0-9]*) ;; *) kill -TERM \"$p\" 2>/dev/null || true; pids=\"$pids $p\" ;; esac; rm -f -- \"$f\"; done; if [ -n \"$pids\" ]; then i=0; while [ \"$i\" -lt 25 ]; do alive=0; for p in $pids; do kill -0 \"$p\" 2>/dev/null && alive=1; done; [ \"$alive\" = 0 ] && break; sleep 0.02; i=$((i+1)); done; for p in $pids; do kill -0 \"$p\" 2>/dev/null && kill -KILL \"$p\" 2>/dev/null || true; done; fi"
+                  "_" td) "")
+  nil)
+
+(def xat-dm-cold-compile (comp lp bp o2) !exec
+  (let* ((entry (if o2 "xa-compile-to-elf-o2" "xa-compile-to-elf-packed"))
+         (r (sys-exec (list comp "--call" entry "--aln-file-arg" lp "--out-elf" bp) "")))
+    (values (fx= (car r) 0) (cat (cadr r) (nth 2 r)))))
+
+;; Compile via warm daemon if live; returns (values ok msg dm-still-healthy).
+;; On transport failure / 60s timeout, immediately stops the wedged daemon and returns dm-healthy=nil
+;; so callers drop it and avoid cascading 60s stalls.
+(def xat-dm-compile-ex (dm comp lp bp o2) (!fs !net !exec)
+  (if (null dm)
+    (bind (ok msg) (xat-dm-cold-compile comp lp bp o2)
+      (values ok msg nil))
+    (let* ((sock (at dm 0))
+           (fp (at dm 2))
+           (cwd (at dm 3))
+           (alp (xat-dm-abs lp cwd))
+           (abp (xat-dm-abs bp cwd)))
+      (if (not (and (xat-dm-path-safe-p alp) (xat-dm-path-safe-p abp) (xat-dm-path-safe-p cwd)))
+        (bind (ok msg) (xat-dm-cold-compile comp lp bp o2)
+          (values ok msg t))
+        (let* ((req (cat "(compile-v2 \"" (xat-dm-escape alp) "\" \"" (xat-dm-escape abp)
+                         "\" nil nil " (if o2 "nil t" "t nil")
+                         " nil nil nil nil \"" fp "\" \"" (xat-dm-escape cwd) "\")\n"))
+               (reply (xat-dm-rpc sock req 60000)))
+          (cond
+            ((and (stringp reply) (xat-startswith reply "OK "))
+             (values t (sub reply 3 (len reply)) t))
+            ((and (stringp reply) (xat-startswith reply "ERR "))
+             (values nil (sub reply 4 (len reply)) t))
+            (t
+             (xat-dm-stop dm)
+             (bind (ok msg) (xat-dm-cold-compile comp lp bp o2)
+               (values ok msg nil)))))))))
+
+(def xat-dm-compile (dm comp lp bp o2) (!fs !net !exec)
+  (bind (ok msg _h) (xat-dm-compile-ex dm comp lp bp o2)
+    (values ok msg)))
+
+(def xat-dm-compile-elf (dm comp lp bp o2 label) (!fs !net !exec)
+  (bind (ok out) (xat-dm-compile dm comp lp bp o2)
+    (if ok
+      nil
+      (cat label " failed: " (xat-trunc out 240)))))
+
+(def xat-dm-expect-fail-tokens (dm comp lp bp o2 toks label) (!fs !net !exec)
+  (bind (ok comb _h) (xat-dm-compile-ex dm comp lp bp o2)
+    (if ok
+      (cat label " expected non-zero rc, got 0 (out=" (xat-trunc comb 180) ")")
+      (let ((miss (xat-check-all-tokens comb toks)))
+        (cond
+          ((null miss) nil)
+          ;; Daemon ERR messages strip LispError:/Macro expansion error: prefixes and flatten newlines;
+          ;; verify against cold compile before failing so cold error format is always matched exactly.
+          ((null dm) (cat label " " miss " in: " (xat-trunc comb 200)))
+          (t
+           (bind (ok2 comb2) (xat-dm-cold-compile comp lp bp o2)
+             (if ok2
+               (cat label " expected non-zero rc, got 0 (out=" (xat-trunc comb2 180) ")")
+               (let ((miss2 (xat-check-all-tokens comb2 toks)))
+                 (if (null miss2) nil (cat label " " miss2 " in: " (xat-trunc comb2 200))))))))))))
+
+(def xat-safe-unlink (path) !fs
+  (if (and (stringp path) (fx> (len path) 0) (xat-stat-exists path))
+    (sys-unlink path)
+    nil))
 
 (def xat-gas-available () (!fs-ro !exec)
   (and (not (equal (xat-which "as") "")) (not (equal (xat-which "ld") ""))))
@@ -3986,7 +4148,7 @@
            (cat "Phase9 " lbl " missing 'Type error' in output: " (xat-trunc comb 200)))
           (t (xat-check-p9-type-errs comp td (cdr cases))))))))
 
-(def xat-run-phase9 (cfg td) (!io !fs !exec)
+(def xat-run-phase9 (cfg td) (!io !fs !net !exec !try)
   (let* ((t0 (sys-time-ns))
          (comp (get cfg "compiler"))
          (lp (xat-path-join td "p9_types.aln"))
@@ -4131,31 +4293,34 @@
          (res (sys-exec argv "")))
     (cat "rc=" (str (car res)) " out=" (xat-trim (cadr res)) " err=" (xat-sec-cut-bt (xat-trim (nth 2 res))))))
 
-(def xat-sec-compile (comp td tag src o2) (!fs !exec)
+(def xat-sec-compile (dm comp td tag src o2) (!fs !net !exec)
   (let* ((lp (xat-path-join td (cat "sec_" tag ".aln")))
          (bp (xat-path-join td (cat "sec_" tag (if o2 "_o2" "_o1"))))
          (e (progn
               (write-file lp src)
-              (xat-compile-elf comp (if o2 "xa-compile-to-elf-o2" "xa-compile-to-elf-packed") lp bp
-                               (cat "SecTypes " tag (if o2 " -O2" " -O1"))))))
+              (xat-dm-compile-elf dm comp lp bp o2
+                (cat "SecTypes " tag (if o2 " -O2" " -O1"))))))
     (values e bp)))
 
-(def xat-sec-d1-one (comp td o2) (!fs !exec)
+(def xat-sec-d1-one (dm comp td o2) (!fs !net !exec)
   (let ((label (if o2 "SecD1 -O2" "SecD1 -O1"))
         (cases (xat-sec-d1-bad-cases)))
-    (bind (e bp) (xat-sec-compile comp td (if o2 "d1o2" "d1o1")
+    (bind (e bp) (xat-sec-compile dm comp td (if o2 "d1o2" "d1o1")
                                   (cat (xat-sec-hide) (xat-sec-fn-defs cases 0 nil) "\n") o2)
       (if (not (null e))
         e
-        (xat-sec-run-bad bp cases 0 label)))))
+        (let ((r (xat-sec-run-bad bp cases 0 label)))
+          (xat-safe-unlink bp)
+          r)))))
 
-(def xat-sec-d1-ok-one (comp td o2 exp) (!fs !exec)
+(def xat-sec-d1-ok-one (dm comp td o2 exp) (!fs !net !exec)
   (bind (e bp)
-    (xat-sec-compile comp td (if o2 "d1ko2" "d1ko1") (xat-sec-ok-src) o2)
+    (xat-sec-compile dm comp td (if o2 "d1ko2" "d1ko1") (xat-sec-ok-src) o2)
     (if (not (null e))
       e
-      (let ((got (xat-sec-run1 bp "ok1" nil))
-            (gotg (xat-sec-run1 bp "ok1" t)))
+      (let* ((got (xat-sec-run1 bp "ok1" nil))
+             (gotg (xat-sec-run1 bp "ok1" t))
+             (_u (xat-safe-unlink bp)))
         (cond
           ((not (equal got exp))
            (cat "SecD1 valid-string results " (if o2 "-O2" "-O1") " mismatch got=" got " exp=" exp))
@@ -4177,20 +4342,20 @@
 (def xat-sec-d2-names ()
   (list "undefined-zzz" "undefined-zzz" "undefined-fn-zzz" "nope-zzz" "undefined6" "undefined9" "undefined13"))
 
-(def xat-sec-d2-bad-loop (comp td cases names idx) (!fs !exec)
+(def xat-sec-d2-bad-loop (dm comp td cases names idx) (!fs !net !exec)
   (if (null cases)
     nil
     (let* ((c (car cases))
            (lp (xat-path-join td (cat "sec_unb" (str idx) ".aln")))
            (bp (xat-path-join td (cat "sec_unb" (str idx) "_elf"))))
       (write-file lp (nth 1 c))
-      (let* ((e2 (xat-expect-fail-tokens (list comp "--call" "xa-compile-to-elf-packed" "--aln-file-arg" lp "--out-elf" bp)
-                                         (list (cat "Unbound variable: " (car names))) (cat "SecD2 -O1 " (car c))))
-             (e3 (xat-expect-fail-tokens (list comp "--call" "xa-compile-to-elf-o2" "--aln-file-arg" lp "--out-elf" bp)
-                                         (list (cat "Unbound variable: " (car names))) (cat "SecD2 -O2 " (car c))))
+      (let* ((e2 (xat-dm-expect-fail-tokens dm comp lp bp nil
+                                            (list (cat "Unbound variable: " (car names))) (cat "SecD2 -O1 " (car c))))
+             (e3 (xat-dm-expect-fail-tokens dm comp lp bp t
+                                            (list (cat "Unbound variable: " (car names))) (cat "SecD2 -O2 " (car c))))
              (e (xat-first-err (list e2 e3))))
         (if (null e)
-          (xat-sec-d2-bad-loop comp td (cdr cases) (cdr names) (fx+ idx 1))
+          (xat-sec-d2-bad-loop dm comp td (cdr cases) (cdr names) (fx+ idx 1))
           e)))))
 
 (def xat-sec-d2-ok-src ()
@@ -4209,29 +4374,29 @@
     (list "setq" "(def f () (let ((x 1)) (setq x 2) x))\n")
     (list "while" "(def f () (while t 1))\n")))
 
-(def xat-sec-d2-pure-rej-loop (comp td cases o2) (!fs !exec)
+(def xat-sec-d2-pure-rej-loop (dm comp td cases o2) (!fs !net !exec)
   (if (null cases)
     nil
     (let* ((c (car cases))
            (lp (xat-path-join td (cat "sec_prej_" (car c) ".aln")))
-           (bp (xat-path-join td (cat "sec_prej_" (car c) "_elf")))
-           (ep (if o2 "xa-compile-to-elf-o2" "xa-compile-to-elf-packed")))
+           (bp (xat-path-join td (cat "sec_prej_" (car c) "_elf"))))
       (write-file lp (nth 1 c))
-      (let ((e (xat-expect-fail-tokens (list comp "--call" ep "--aln-file-arg" lp "--out-elf" bp)
-                                       (list "Pure error")
-                                       (cat "SecD2 pure-reject " (car c) (if o2 " -O2" " -O1")))))
+      (let ((e (xat-dm-expect-fail-tokens dm comp lp bp o2
+                                          (list "Pure error")
+                                          (cat "SecD2 pure-reject " (car c) (if o2 " -O2" " -O1")))))
         (if (null e)
-          (xat-sec-d2-pure-rej-loop comp td (cdr cases) o2)
+          (xat-sec-d2-pure-rej-loop dm comp td (cdr cases) o2)
           e)))))
 
-(def xat-sec-d2-ok-one (comp td o2) (!fs !exec)
-  (bind (e bp) (xat-sec-compile comp td (if o2 "d2o2" "d2o1") (xat-sec-d2-ok-src) o2)
+(def xat-sec-d2-ok-one (dm comp td o2) (!fs !net !exec)
+  (bind (e bp) (xat-sec-compile dm comp td (if o2 "d2o2" "d2o1") (xat-sec-d2-ok-src) o2)
     (if (not (null e))
       e
-      (let ((got (xat-sec-run1 bp "sec-ok" nil)))
+      (let* ((got (xat-sec-run1 bp "sec-ok" nil))
+             (_u (xat-safe-unlink bp)))
         (if (not (equal got "rc=0 out=(11 41 t 11 b c) err="))
           (cat "SecD2 valid forward refs/mutual-rec " (if o2 "-O2" "-O1") " got " got)
-          (xat-sec-d2-pure-rej-loop comp td (xat-sec-d2-pure-rej-src) o2))))))
+          (xat-sec-d2-pure-rej-loop dm comp td (xat-sec-d2-pure-rej-src) o2))))))
 
 (def xat-sec-d2-sandbox (comp td) (!fs !exec)
   (let ((lp (xat-path-join td "sec_sbx.aln")))
@@ -4312,21 +4477,24 @@
          (cat "SecD3 slice bounds error must precede later side effects: " (xat-trunc r1 120)))
         (t (xat-sec-d3-cmp b1 b2 (cdr cases) (fx+ idx 1)))))))
 
-(def xat-sec-par-caps (comp td tag prefix force-caps cases) (!fs !exec)
+(def xat-sec-par-caps (dm comp td tag prefix force-caps cases) (!fs !net !exec)
   (let ((src (cat prefix (xat-sec-fn-defs-caps cases 0 force-caps nil) "\n")))
-    (bind (e1 b1) (xat-sec-compile comp td (cat tag "o1") src nil)
+    (bind (e1 b1) (xat-sec-compile dm comp td (cat tag "o1") src nil)
       (if (not (null e1))
         e1
-        (bind (e2 b2) (xat-sec-compile comp td (cat tag "o2") src t)
+        (bind (e2 b2) (xat-sec-compile dm comp td (cat tag "o2") src t)
           (if (not (null e2))
-            e2
-            (xat-sec-d3-cmp b1 b2 cases 0)))))))
+            (progn (xat-safe-unlink b1) e2)
+            (let ((r (xat-sec-d3-cmp b1 b2 cases 0)))
+              (xat-safe-unlink b1)
+              (xat-safe-unlink b2)
+              r)))))))
 
-(def xat-sec-par (comp td tag prefix cases) (!fs !exec)
-  (xat-sec-par-caps comp td tag prefix "" cases))
+(def xat-sec-par (dm comp td tag prefix cases) (!fs !net !exec)
+  (xat-sec-par-caps dm comp td tag prefix "" cases))
 
-(def xat-sec-d3 (comp td) (!fs !exec)
-  (xat-sec-par comp td "d3" (cat (xat-sec-hide) (xat-sec-d3-extra-defs)) (xat-sec-d3-cases)))
+(def xat-sec-d3 (dm comp td) (!fs !net !exec)
+  (xat-sec-par dm comp td "d3" (cat (xat-sec-hide) (xat-sec-d3-extra-defs)) (xat-sec-d3-cases)))
 
 ;; -O1 == -O2 for sunk slices with plain lexical atoms (the let-sink / __xa_slice_chk path), shadowed
 ;; slice consumers, trapping siblings, and non-foldable traps the optimizer must not delete/move.
@@ -4407,15 +4575,15 @@
     (list "param-else-nil" "(c3 nil)" "out=2 ")
     (list "param-else-true" "(c3 5)" "out=1 ")))
 
-(def xat-sec-par-extra (comp td) (!fs !exec)
+(def xat-sec-par-extra (dm comp td) (!fs !net !exec)
   (or
-    (xat-sec-par comp td "sk" (cat (xat-sec-hide) (xat-sec-sink-defs)) (xat-sec-sink-cases))
-    (xat-sec-par-caps comp td "gr" (cat (xat-sec-hide) (xat-sec-gread-defs)) " !io" (xat-sec-gread-cases))
-    (xat-sec-par comp td "el" (xat-sec-else-defs) (xat-sec-else-cases))))
+    (xat-sec-par dm comp td "sk" (cat (xat-sec-hide) (xat-sec-sink-defs)) (xat-sec-sink-cases))
+    (xat-sec-par-caps dm comp td "gr" (cat (xat-sec-hide) (xat-sec-gread-defs)) " !io" (xat-sec-gread-cases))
+    (xat-sec-par dm comp td "el" (xat-sec-else-defs) (xat-sec-else-cases))))
 
 ;; user-defined slice / consumer functions must not be rewritten away at -O2
-(def xat-sec-slice-user-fn (comp td) (!fs !exec)
-  (xat-sec-par comp td "usl"
+(def xat-sec-slice-user-fn (dm comp td) (!fs !net !exec)
+  (xat-sec-par dm comp td "usl"
     (cat "(def slice (a b c) (cat \"U\" a))\n"
          "(def f1 (s) (str (slice s 1 2)))\n"
          "(def f2 (s) (let ((v (slice s 1 2))) (str v)))\n")
@@ -4451,7 +4619,7 @@
     (list "lambda-body" "(def p () (lambda (x) (cons x)))" "Arity mismatch: cons expects 2 arguments, got 1")
     (list "top-level" "(print (cons 1))\n(def p () 1)" "Arity mismatch: cons expects 2 arguments, got 1")))
 
-(def xat-sec-ar-loop (comp td cases idx) (!fs !exec)
+(def xat-sec-ar-loop (dm comp td cases idx) (!fs !net !exec)
   (if (null cases)
     nil
     (let* ((c (car cases))
@@ -4459,17 +4627,17 @@
            (bp (xat-path-join td (cat "sec_ar" (str idx) "_elf"))))
       (write-file lp (nth 1 c))
       (let ((e (xat-first-err
-                 (list (xat-expect-fail-tokens (list comp "--call" "xa-compile-to-elf-packed" "--aln-file-arg" lp "--out-elf" bp)
-                                               (list (nth 2 c)) (cat "SecArity -O1 " (car c)))
-                       (xat-expect-fail-tokens (list comp "--call" "xa-compile-to-elf-o2" "--aln-file-arg" lp "--out-elf" bp)
-                                               (list (nth 2 c)) (cat "SecArity -O2 " (car c)))))))
+                 (list (xat-dm-expect-fail-tokens dm comp lp bp nil
+                                                  (list (nth 2 c)) (cat "SecArity -O1 " (car c)))
+                       (xat-dm-expect-fail-tokens dm comp lp bp t
+                                                  (list (nth 2 c)) (cat "SecArity -O2 " (car c)))))))
         (if (null e)
-          (xat-sec-ar-loop comp td (cdr cases) (fx+ idx 1))
+          (xat-sec-ar-loop dm comp td (cdr cases) (fx+ idx 1))
           e)))))
 
 ;; valid variadic / optional-looking calls keep working at -O1 and -O2
-(def xat-sec-ar-ok (comp td) (!fs !exec)
-  (xat-sec-par comp td "arok"
+(def xat-sec-ar-ok (dm comp td) (!fs !net !exec)
+  (xat-sec-par dm comp td "arok"
     "(def f (a b) (list a b))\n"
     (list (list "variadics" "(list (+) (*) (- 5) (- 10 1 2) (list) (vec) (cat) (string-append \"a\" \"b\" \"c\") (append) (fx- 5) (fx- 5 1))" "(0 1 -5 7 nil #() \"\" \"abc\" nil -5 4)")
           (list "user-exact" "(f 1 2)" "(1 2)")
@@ -4659,9 +4827,9 @@
                         "SecAuth symlinked cache entry was accepted"
                         nil))))))))))))
 
-(def xat-sec-arity (cfg comp td) (!io !fs !exec)
-  (or (xat-sec-ar-loop comp td (xat-sec-ar-cases) 0)
-    (xat-sec-ar-ok comp td)
+(def xat-sec-arity (dm cfg comp td) (!io !fs !net !exec)
+  (or (xat-sec-ar-loop dm comp td (xat-sec-ar-cases) 0)
+    (xat-sec-ar-ok dm comp td)
     (xat-sec-ar-sandbox comp td)
     (xat-sec-ar-xao (get cfg "linker") comp td)
     (xat-sec-xao-auth (get cfg "linker") comp td)))
@@ -4703,44 +4871,121 @@
 (def xat-sec-sh-lam (k)
   (cat "(lambda (" (xat-sec-sh-plist k 0 nil) ") (print \"S\") 77)"))
 
-;; cases for one (name, expr): let / let* / lambda-param / mv-let binder shapes (expression-only) + a param shape
-(def xat-sec-sh-binder-cases (name lam expr)
-  (list
-    (list (cat name " let") (cat "(let ((" name " " lam ")) (let ((x 3)) " expr "))") "S")
-    (list (cat name " let*") (cat "(let* ((" name " " lam ")) (let ((x 3)) " expr "))") "S")
-    (list (cat name " lambda") (cat "(funcall (lambda (" name ") (let ((x 3)) " expr ")) " lam ")") "S")
-    (list (cat name " mv-let") (cat "(mv-let (" name ") (values " lam ") (let ((x 3)) " expr "))") "S")
-    (list (cat name " param") (cat "(shp-" name " " lam ")") "S")))
+;; cases for one (name, expr): let / let* / lambda-param / mv-let binder shapes + a param shape
+(def xat-sec-sh-binder-cases (name idx lam expr)
+  (let ((pfn (cat "shp-" (str idx))))
+    (list
+      (list (cat name " let") (cat "(let ((" name " " lam ")) (let ((x 3)) " expr "))") "S")
+      (list (cat name " let*") (cat "(let* ((" name " " lam ")) (let ((x 3)) " expr "))") "S")
+      (list (cat name " lambda") (cat "(funcall (lambda (" name ") (let ((x 3)) " expr ")) " lam ")") "S")
+      (list (cat name " mv-let") (cat "(mv-let (" name ") (values " lam ") (let ((x 3)) " expr "))") "S")
+      (list (cat name " param") (cat "(" pfn " " lam ")") "S"))))
 
-(def xat-sec-sh-par-def (name expr)
-  (cat "(def shp-" name " (" name ") !dyn (let ((x 3)) " expr "))\n"))
+(def xat-sec-sh-par-def (name idx expr)
+  (cat "(def shp-" (str idx) " (" name ") !dyn (let ((x 3)) " expr "))\n"))
 
-(def xat-sec-sh-one (comp td name k exprs) (!fs !exec)
+;; Batch all binder-shadowing entries (only local bindings, zero top-level shadowing) into one O1/O2 pair.
+(def xat-sec-sh-batch-exprs (name k exprs idx pdefs cases-rev)
   (if (null exprs)
-    nil
+    (values idx pdefs cases-rev)
     (let* ((lam (xat-sec-sh-lam k))
            (expr (car exprs))
-           (e1 (xat-sec-par comp td (cat "sh" name) (xat-sec-sh-par-def name expr) (xat-sec-sh-binder-cases name lam expr))))
-      (if (not (null e1))
-        e1
-        (let ((e2 (if (or (equal name "list") (equal name "vec"))
-                    nil
-                    (xat-sec-par-caps comp td (cat "su" name)
-                                      (cat "(def " name " (" (xat-sec-sh-plist k 0 nil) ") (error \"USHAD\"))\n")
-                                      ""
-                                      (list (list (cat name " user-def") (cat "(let ((x 3)) " expr ")") "USHAD"))))))
-          (if (not (null e2))
-            e2
-            (xat-sec-sh-one comp td name k (cdr exprs))))))))
+           (pd (xat-sec-sh-par-def name idx expr))
+           (cs (xat-sec-sh-binder-cases name idx lam expr)))
+      (xat-sec-sh-batch-exprs name k (cdr exprs) (fx+ idx 1)
+        (cons pd pdefs) (xat-rev-prepend cs cases-rev)))))
 
-(def xat-sec-sh-loop (comp td entries) (!fs !exec)
+(def xat-sec-sh-batch-entries (entries idx pdefs cases-rev)
+  (if (null entries)
+    (values (string-join (reverse pdefs) "") (reverse cases-rev))
+    (let ((ent (car entries)))
+      (bind (idx2 pdefs2 cases2)
+        (xat-sec-sh-batch-exprs (car ent) (nth 1 ent) (nth 2 ent) idx pdefs cases-rev)
+        (xat-sec-sh-batch-entries (cdr entries) idx2 pdefs2 cases2)))))
+
+;; Group top-level user-def shadow cases per shadowed builtin name (one O1/O2 pair per builtin).
+(def xat-sec-sh-udef-cases (name exprs acc)
+  (if (null exprs)
+    (reverse acc)
+    (xat-sec-sh-udef-cases name (cdr exprs)
+      (cons (list (cat name " user-def") (cat "(let ((x 3)) " (car exprs) ")") "USHAD") acc))))
+
+(def xat-sec-sh-udef-loop (dm comp td entries) (!fs !net !exec)
   (if (null entries)
     nil
-    (let ((e (xat-sec-sh-one comp td (car (car entries)) (nth 1 (car entries)) (nth 2 (car entries)))))
-      (if (null e) (xat-sec-sh-loop comp td (cdr entries)) e))))
+    (let* ((ent (car entries))
+           (name (car ent))
+           (k (nth 1 ent))
+           (exprs (nth 2 ent)))
+      (if (or (equal name "list") (equal name "vec"))
+        (xat-sec-sh-udef-loop dm comp td (cdr entries))
+        (let ((e (xat-sec-par-caps dm comp td (cat "su" name)
+                   (cat "(def " name " (" (xat-sec-sh-plist k 0 nil) ") (error \"USHAD\"))\n")
+                   ""
+                   (xat-sec-sh-udef-cases name exprs nil))))
+          (if (null e) (xat-sec-sh-udef-loop dm comp td (cdr entries)) e))))))
 
-(def xat-sec-shadow (comp td) (!fs !exec)
-  (xat-sec-sh-loop comp td (xat-sec-sh-entries)))
+(def xat-sec-sh-driver-calls (i n acc)
+  (if (fx>= i n)
+    (cat "(def sh-run-all () (!io !dyn !try) (list " (string-join (reverse acc) " ") "))\n")
+    (xat-sec-sh-driver-calls (fx+ i 1) n (cons (cat "(progn (print \"B\") (xa-try (lambda () (s" (str i) "))))") acc))))
+
+(def xat-count-sub-loop (s sub-s pos nsub acc)
+  (let ((hit (string-find s sub-s pos)))
+    (if (fx< hit 0)
+      acc
+      (xat-count-sub-loop s sub-s (fx+ hit nsub) nsub (fx+ acc 1)))))
+
+(def xat-first-diff-idx (a b i na nb)
+  (cond
+    ((or (fx>= i na) (fx>= i nb)) i)
+    ((fx= (at a i) (at b i)) (xat-first-diff-idx a b (fx+ i 1) na nb))
+    (t i)))
+
+(def xat-diff-snippet (a b)
+  (let* ((na (len a))
+         (nb (len b))
+         (di (xat-first-diff-idx a b 0 na nb))
+         (st (if (fx> di 20) (fx- di 20) 0))
+         (ea (if (fx< (fx+ di 120) na) (fx+ di 120) na))
+         (eb (if (fx< (fx+ di 120) nb) (fx+ di 120) nb)))
+    (cat "diff@" (str di) " A=" (sub a st ea) " B=" (sub b st eb))))
+
+(def xat-sec-sh-run-batch (dm comp td pdefs cases) (!fs !net !exec)
+  (let* ((nc (xat-list-len cases))
+         (src (cat pdefs (xat-sec-fn-defs-caps cases 0 "" nil) "\n" (xat-sec-sh-driver-calls 0 nc nil))))
+    (bind (e1 b1) (xat-sec-compile dm comp td "sh_allo1" src nil)
+      (if (not (null e1))
+        e1
+        (bind (e2 b2) (xat-sec-compile dm comp td "sh_allo2" src t)
+          (if (not (null e2))
+            (progn (xat-safe-unlink b1) e2)
+            (let* ((r1 (xat-sec-run1 b1 "sh-run-all" nil))
+                   (r2 (xat-sec-run1 b2 "sh-run-all" nil))
+                   (r2g (xat-sec-run1 b2 "sh-run-all" t))
+                   (_u1 (xat-safe-unlink b1))
+                   (_u2 (xat-safe-unlink b2))
+                   (nbs (xat-count-sub-loop r1 "B\nS\n" 0 4 0)))
+              (cond
+                ((not (equal r1 r2))
+                 (cat "SecShadow -O1 != -O2: " (xat-diff-snippet r1 r2)))
+                ((not (equal r1 r2g))
+                 (cat "SecShadow -O1 != -O2 GC64K: " (xat-diff-snippet r1 r2g)))
+                ((or (not (xat-startswith r1 "rc=0 out=B\nS\n"))
+                     (not (xat-endswith r1 " err="))
+                     (not (fx= nbs nc))
+                     (xat-contains r1 "B\nB\n")
+                     (xat-contains r1 "B\n("))
+                 (let ((nl (len r1)))
+                   (cat "SecShadow binder case mismatch (expected " (str nc) " B/S pairs, got " (str nbs)
+                        "): tail=" (sub r1 (if (fx> nl 240) (fx- nl 240) 0) nl))))
+                (t nil)))))))))
+
+(def xat-sec-shadow (dm comp td) (!fs !net !exec)
+  (let ((entries (xat-sec-sh-entries)))
+    (bind (pdefs cases) (xat-sec-sh-batch-entries entries 0 nil nil)
+      (or (xat-sec-sh-run-batch dm comp td pdefs cases)
+          (xat-sec-sh-udef-loop dm comp td entries)))))
 
 ;;; capability checks must hold at every -O level (let/param aliases of gated builtin names are locals, Lisp-1)
 (def xat-sec-cap-src (dir)
@@ -4863,59 +5108,62 @@
       "    (list (at r 0) (at r 1))))")
     "\n"))
 
-(def xat-rtfix-dot (comp td) (!fs !exec)
+(def xat-rtfix-dot (dm comp td) (!fs !net !exec)
   (let ((src (xat-rtfix-dot-src))
         (lp (xat-path-join td "rtfix_dot.aln")))
-    (bind (e1 b1) (xat-sec-compile comp td "rfd1" src nil)
+    (bind (e1 b1) (xat-sec-compile dm comp td "rfd1" src nil)
       (if (not (null e1))
         e1
-        (bind (e2 b2) (xat-sec-compile comp td "rfd2" src t)
+        (bind (e2 b2) (xat-sec-compile dm comp td "rfd2" src t)
           (if (not (null e2))
-            e2
+            (progn (xat-safe-unlink b1) e2)
             (progn
               (write-file lp src)
-              (xat-first-err
-                (list
-                  (xat-call-ok b1
-                    "rf-dot-ext"
-                    (xat-rtfix-dot-ext-exp)
-                    "RtFix i32-vec-dot exact extremes -O1")
-                  (xat-call-ok b2
-                    "rf-dot-ext"
-                    (xat-rtfix-dot-ext-exp)
-                    "RtFix i32-vec-dot exact extremes -O2")
-                  (xat-cmd-call-ok b1
-                    "--gc-size"
-                    "65536"
-                    "rf-dot-ext"
-                    (xat-rtfix-dot-ext-exp)
-                    "RtFix i32-vec-dot exact extremes GC64K")
-                  (xat-cmd-call-ok comp
-                    "--jit-aln"
-                    lp
-                    "rf-dot-ext"
-                    (xat-rtfix-dot-ext-exp)
-                    "RtFix i32-vec-dot exact extremes JIT")
-                  (xat-call-ok b1
-                    "rf-dot-fuzz"
-                    "0"
-                    "RtFix i32-vec-dot lengths 0..1025 vs exact reference -O1")
-                  (xat-call-ok b2
-                    "rf-dot-fuzz"
-                    "0"
-                    "RtFix i32-vec-dot lengths 0..1025 vs exact reference -O2")
-                  (xat-cmd-call-ok b2
-                    "--gc-size"
-                    "65536"
-                    "rf-dot-fuzz"
-                    "0"
-                    "RtFix i32-vec-dot lengths 0..1025 GC64K")
-                  (xat-cmd-call-ok comp
-                    "--jit-aln"
-                    lp
-                    "rf-dot-fuzz"
-                    "0"
-                    "RtFix i32-vec-dot lengths 0..1025 JIT"))))))))))
+              (let ((r (xat-first-err
+                         (list
+                           (xat-call-ok b1
+                             "rf-dot-ext"
+                             (xat-rtfix-dot-ext-exp)
+                             "RtFix i32-vec-dot exact extremes -O1")
+                           (xat-call-ok b2
+                             "rf-dot-ext"
+                             (xat-rtfix-dot-ext-exp)
+                             "RtFix i32-vec-dot exact extremes -O2")
+                           (xat-cmd-call-ok b1
+                             "--gc-size"
+                             "65536"
+                             "rf-dot-ext"
+                             (xat-rtfix-dot-ext-exp)
+                             "RtFix i32-vec-dot exact extremes GC64K")
+                           (xat-cmd-call-ok comp
+                             "--jit-aln"
+                             lp
+                             "rf-dot-ext"
+                             (xat-rtfix-dot-ext-exp)
+                             "RtFix i32-vec-dot exact extremes JIT")
+                           (xat-call-ok b1
+                             "rf-dot-fuzz"
+                             "0"
+                             "RtFix i32-vec-dot lengths 0..1025 vs exact reference -O1")
+                           (xat-call-ok b2
+                             "rf-dot-fuzz"
+                             "0"
+                             "RtFix i32-vec-dot lengths 0..1025 vs exact reference -O2")
+                           (xat-cmd-call-ok b2
+                             "--gc-size"
+                             "65536"
+                             "rf-dot-fuzz"
+                             "0"
+                             "RtFix i32-vec-dot lengths 0..1025 GC64K")
+                           (xat-cmd-call-ok comp
+                             "--jit-aln"
+                             lp
+                             "rf-dot-fuzz"
+                             "0"
+                             "RtFix i32-vec-dot lengths 0..1025 JIT")))))
+                (xat-safe-unlink b1)
+                (xat-safe-unlink b2)
+                r))))))))
 
 (def xat-rtfix-dot-sandbox (comp td) (!fs !exec)
   (let ((lp (xat-path-join td "rtfix_dot_sb.aln")))
@@ -4959,56 +5207,59 @@
       "(def rf-apply-small () (list (apply + (list 1 2 3)) (apply list 1 2 (list 3)) (apply + (rf-iota 1030 nil)) (len (apply append (rf-pairs 515 nil)))))")
     "\n"))
 
-(def xat-rtfix-apply (comp td) (!fs !exec)
+(def xat-rtfix-apply (dm comp td) (!fs !net !exec)
   (let ((src (xat-rtfix-apply-src))
         (lp (xat-path-join td "rtfix_apply.aln"))
         (exp-big (cat "(5000050000 5000050003 t 100000 100000 7 8000 -2 10893 "
                       "2001000000000000000000000000 1031 t t 529938)"))
         (exp-small "(6 (1 2 3) 530965 1030)"))
-    (bind (e1 b1) (xat-sec-compile comp td "rfa1" src nil)
+    (bind (e1 b1) (xat-sec-compile dm comp td "rfa1" src nil)
       (if (not (null e1))
         e1
-        (bind (e2 b2) (xat-sec-compile comp td "rfa2" src t)
+        (bind (e2 b2) (xat-sec-compile dm comp td "rfa2" src t)
           (if (not (null e2))
-            e2
+            (progn (xat-safe-unlink b1) e2)
             (progn
               (write-file lp src)
-              (xat-first-err
-                (list
-                  (xat-call-ok b1
-                    "rf-apply-big"
-                    exp-big
-                    "RtFix apply long lists -O1")
-                  (xat-call-ok b2
-                    "rf-apply-big"
-                    exp-big
-                    "RtFix apply long lists -O2")
-                  (xat-cmd-call-ok b1
-                    "--gc-size"
-                    "65536"
-                    "rf-apply-big"
-                    exp-big
-                    "RtFix apply long lists GC64K")
-                  (xat-cmd-call-ok b2
-                    "--gc-size"
-                    "65536"
-                    "rf-apply-big"
-                    exp-big
-                    "RtFix apply long lists -O2 GC64K")
-                  (xat-cmd-call-ok comp
-                    "--jit-aln"
-                    lp
-                    "rf-apply-big"
-                    exp-big
-                    "RtFix apply long lists JIT")
-                  (xat-call-ok b1
-                    "rf-apply-small"
-                    exp-small
-                    "RtFix apply short lists unchanged -O1")
-                  (xat-call-ok b2
-                    "rf-apply-small"
-                    exp-small
-                    "RtFix apply short lists unchanged -O2"))))))))))
+              (let ((r (xat-first-err
+                         (list
+                           (xat-call-ok b1
+                             "rf-apply-big"
+                             exp-big
+                             "RtFix apply long lists -O1")
+                           (xat-call-ok b2
+                             "rf-apply-big"
+                             exp-big
+                             "RtFix apply long lists -O2")
+                           (xat-cmd-call-ok b1
+                             "--gc-size"
+                             "65536"
+                             "rf-apply-big"
+                             exp-big
+                             "RtFix apply long lists GC64K")
+                           (xat-cmd-call-ok b2
+                             "--gc-size"
+                             "65536"
+                             "rf-apply-big"
+                             exp-big
+                             "RtFix apply long lists -O2 GC64K")
+                           (xat-cmd-call-ok comp
+                             "--jit-aln"
+                             lp
+                             "rf-apply-big"
+                             exp-big
+                             "RtFix apply long lists JIT")
+                           (xat-call-ok b1
+                             "rf-apply-small"
+                             exp-small
+                             "RtFix apply short lists unchanged -O1")
+                           (xat-call-ok b2
+                             "rf-apply-small"
+                             exp-small
+                             "RtFix apply short lists unchanged -O2")))))
+                (xat-safe-unlink b1)
+                (xat-safe-unlink b2)
+                r))))))))
 
 (def xat-rtfix-prefix ()
   (cat (xat-sec-hide)
@@ -5051,24 +5302,28 @@
     (list "apply-limit-user" "(apply (hide sq) (rf-iota 2000 nil))" "Arity mismatch: apply of sq with more than 1030 arguments")
     (list "apply-improper" "(apply + (cons 1 (hide 5)))" "apply expects a proper list as its last argument, got integer")))
 
-(def xat-rtfix-errs-one (comp td o2) (!fs !exec)
+(def xat-rtfix-errs-one (dm comp td o2) (!fs !net !exec)
   (let ((cases (xat-rtfix-err-cases)))
-    (bind (e bp) (xat-sec-compile comp td (if o2 "rfe2" "rfe1")
+    (bind (e bp) (xat-sec-compile dm comp td (if o2 "rfe2" "rfe1")
                                   (cat (xat-rtfix-prefix) (xat-sec-fn-defs cases 0 nil) "\n") o2)
       (if (not (null e))
         e
-        (xat-sec-run-bad bp cases 0 (if o2 "RtFix errors -O2" "RtFix errors -O1"))))))
+        (let ((r (xat-sec-run-bad bp cases 0 (if o2 "RtFix errors -O2" "RtFix errors -O1"))))
+          (xat-safe-unlink bp)
+          r)))))
 
-(def xat-rtfix-try (comp td) (!fs !exec)
+(def xat-rtfix-try (dm comp td) (!fs !net !exec)
   (bind (e bp)
-    (xat-sec-compile comp td "rfe3"
+    (xat-sec-compile dm comp td "rfe3"
                      (cat (xat-sec-hide) "(def rf-try () !try (xa-try (lambda () (len (hide 5)))))\n") nil)
     (if (not (null e))
       e
-      (xat-call-ok bp
-        "rf-try"
-        "#(err \"len expects str, vec, map, slice, or list, got integer\\n\")"
-        "RtFix xa-try carries the new error text"))))
+      (let ((r (xat-call-ok bp
+                 "rf-try"
+                 "#(err \"len expects str, vec, map, slice, or list, got integer\\n\")"
+                 "RtFix xa-try carries the new error text")))
+        (xat-safe-unlink bp)
+        r))))
 
 (def xat-f64v-src ()
   (cat (xat-sec-hide)
@@ -5102,59 +5357,61 @@
        "(def fvt-par20k () (fvt-par-body 20000))\n"
        "(def fvt-par20k-ws () !actors (let* ((s (sym (cat \"fvt_dyn_\" (str 42)))) (r (fvt-par-body 20000)) (p (pmap (lambda (x) (+ x 1)) '(1 2 3)))) (list s r p)))\n"))
 
-(def xat-f64v-one (comp td o2) (!fs !exec)
-  (bind (e bp) (xat-sec-compile comp td (if o2 "fvt2" "fvt1") (xat-f64v-src) o2)
+(def xat-f64v-one (dm comp td o2) (!fs !net !exec)
+  (bind (e bp) (xat-sec-compile dm comp td (if o2 "fvt2" "fvt1") (xat-f64v-src) o2)
     (if (not (null e))
       e
-      (or
-        (xat-call-ok bp
-          "fvt-all"
-          "(nil t nil \"#<f64-vec:3>\" 3 t 7 \"2.0\" \"15.0\" \"6.0\")"
-          "f64-vec distinct type: predicates/print/equal/hash/at/put")
-        (xat-call-ok bp
-          "fvt-send"
-          "(t nil \"6.0\")"
-          "f64-vec send/recv round trip")
-        (xat-call-ok bp "fvt-fbip" "\"8994.0\"" "f64-vec FBIP set loop")
-        (xat-cmd-call-ok bp
-          "--gc-size"
-          "65536"
-          "fvt-arena"
-          "(338350 6 3)"
-          "f64-vec in with-arena GC64K (dot, escaping vec in pair)")
-        (xat-cmd-call-ok bp
-          "--gc-size"
-          "65536"
-          "fvt-arena2"
-          "(10100 100)"
-          "f64-vec in with-arena GC64K (add, escaping vec in map)")
-        (xat-cmd-call-ok bp
-          "--gc-size"
-          "65536"
-          "fvt-arena-reg"
-          "(42 16384 255)"
-          "with-arena dead callee-saved regs GC64K")
-        (xat-call-ok bp
-          "fvt-par20k"
-          "(20000 20000 40000 60000 120000 40000 100000 60000)"
-          "f64-vec 20k parallel AVX2+FBIP")
-        (xat-cmd-call-ok bp
-          "--gc-size"
-          "65536"
-          "fvt-par20k-ws"
-          "(fvt_dyn_42 (20000 20000 40000 60000 120000 40000 100000 60000) (2 3 4))"
-          "f64-vec 20k parallel AVX2 with weak sym + pmap GC64K")
-        (xat-f64v-keys bp)
-        (xat-call-ok bp
-          "fvt-gc"
-          "\"37520002500.0\""
-          "f64-vec GC torture O-tier")
-        (xat-cmd-call-ok bp
-          "--gc-size"
-          "65536"
-          "fvt-gc"
-          "\"37520002500.0\""
-          "f64-vec GC64K")))))
+      (let ((r (or
+                 (xat-call-ok bp
+                   "fvt-all"
+                   "(nil t nil \"#<f64-vec:3>\" 3 t 7 \"2.0\" \"15.0\" \"6.0\")"
+                   "f64-vec distinct type: predicates/print/equal/hash/at/put")
+                 (xat-call-ok bp
+                   "fvt-send"
+                   "(t nil \"6.0\")"
+                   "f64-vec send/recv round trip")
+                 (xat-call-ok bp "fvt-fbip" "\"8994.0\"" "f64-vec FBIP set loop")
+                 (xat-cmd-call-ok bp
+                   "--gc-size"
+                   "65536"
+                   "fvt-arena"
+                   "(338350 6 3)"
+                   "f64-vec in with-arena GC64K (dot, escaping vec in pair)")
+                 (xat-cmd-call-ok bp
+                   "--gc-size"
+                   "65536"
+                   "fvt-arena2"
+                   "(10100 100)"
+                   "f64-vec in with-arena GC64K (add, escaping vec in map)")
+                 (xat-cmd-call-ok bp
+                   "--gc-size"
+                   "65536"
+                   "fvt-arena-reg"
+                   "(42 16384 255)"
+                   "with-arena dead callee-saved regs GC64K")
+                 (xat-call-ok bp
+                   "fvt-par20k"
+                   "(20000 20000 40000 60000 120000 40000 100000 60000)"
+                   "f64-vec 20k parallel AVX2+FBIP")
+                 (xat-cmd-call-ok bp
+                   "--gc-size"
+                   "65536"
+                   "fvt-par20k-ws"
+                   "(fvt_dyn_42 (20000 20000 40000 60000 120000 40000 100000 60000) (2 3 4))"
+                   "f64-vec 20k parallel AVX2 with weak sym + pmap GC64K")
+                 (xat-f64v-keys bp)
+                 (xat-call-ok bp
+                   "fvt-gc"
+                   "\"37520002500.0\""
+                   "f64-vec GC torture O-tier")
+                 (xat-cmd-call-ok bp
+                   "--gc-size"
+                   "65536"
+                   "fvt-gc"
+                   "\"37520002500.0\""
+                   "f64-vec GC64K"))))
+        (xat-safe-unlink bp)
+        r))))
 
 (def xat-f64v-keys (bp) (!fs !exec)
   (let ((exp "(120 211 212 231)")
@@ -5181,36 +5438,42 @@
         exp
         "f64-vec map-keys canonical order run 3"))))
 
-(def xat-f64v-run (comp td) (!fs !exec)
-  (or (xat-f64v-one comp td nil) (xat-f64v-one comp td t)))
+(def xat-f64v-run (dm comp td) (!fs !net !exec)
+  (or (xat-f64v-one dm comp td nil) (xat-f64v-one dm comp td t)))
 
-(def xat-rtfix-run (comp td) (!fs !exec)
-  (or (xat-rtfix-dot comp td)
+(def xat-rtfix-run (dm comp td) (!fs !net !exec)
+  (or (xat-rtfix-dot dm comp td)
     (xat-rtfix-dot-sandbox comp td)
-    (xat-rtfix-apply comp td)
-    (xat-rtfix-errs-one comp td nil)
-    (xat-rtfix-errs-one comp td t)
-    (xat-rtfix-try comp td)
-    (xat-f64v-run comp td)))
+    (xat-rtfix-apply dm comp td)
+    (xat-rtfix-errs-one dm comp td nil)
+    (xat-rtfix-errs-one dm comp td t)
+    (xat-rtfix-try dm comp td)
+    (xat-f64v-run dm comp td)))
 
-(def xat-sec-types-run (cfg td) (!io !fs !exec)
-  (let ((comp (get cfg "compiler")))
-    (or (xat-sec-d1-one comp td nil)
-      (xat-sec-d1-one comp td t)
-      (xat-sec-d1-ok-one comp td nil "rc=0 out=(3 65 \"b\" \"c\" \"abc\" \"x\" \"bc\" \"foo\" \"nil\" \"abc\" q 42 t 2 121 \"c\" 4) err=")
-      (xat-sec-d1-ok-one comp td t "rc=0 out=(3 65 \"b\" \"c\" \"abc\" \"x\" \"bc\" \"foo\" \"nil\" \"abc\" q 42 t 2 121 \"c\" 4) err=")
-      (xat-sec-d2-bad-loop comp td (xat-sec-d2-unbound-cases) (xat-sec-d2-names) 0)
-      (xat-sec-d2-ok-one comp td nil)
-      (xat-sec-d2-ok-one comp td t)
-      (xat-sec-d2-sandbox comp td)
-      (xat-sec-d2-xao (get cfg "linker") comp td)
-      (xat-sec-d3 comp td)
-      (xat-sec-par-extra comp td)
-      (xat-sec-slice-user-fn comp td)
-      (xat-sec-cap (get cfg "cli") comp td)
-      (xat-sec-arity cfg comp td)
-      (xat-sec-shadow comp td)
-      (xat-rtfix-run comp td))))
+(def xat-sec-types-run (cfg td) (!io !fs !net !exec !try)
+  (let* ((comp (get cfg "compiler"))
+         (dm (xat-dm-start comp td "p9"))
+         (tr (xa-try (lambda ()
+                       (or (xat-sec-d1-one dm comp td nil)
+                           (xat-sec-d1-one dm comp td t)
+                           (xat-sec-d1-ok-one dm comp td nil "rc=0 out=(3 65 \"b\" \"c\" \"abc\" \"x\" \"bc\" \"foo\" \"nil\" \"abc\" q 42 t 2 121 \"c\" 4) err=")
+                           (xat-sec-d1-ok-one dm comp td t "rc=0 out=(3 65 \"b\" \"c\" \"abc\" \"x\" \"bc\" \"foo\" \"nil\" \"abc\" q 42 t 2 121 \"c\" 4) err=")
+                           (xat-sec-d2-bad-loop dm comp td (xat-sec-d2-unbound-cases) (xat-sec-d2-names) 0)
+                           (xat-sec-d2-ok-one dm comp td nil)
+                           (xat-sec-d2-ok-one dm comp td t)
+                           (xat-sec-d2-sandbox comp td)
+                           (xat-sec-d2-xao (get cfg "linker") comp td)
+                           (xat-sec-d3 dm comp td)
+                           (xat-sec-par-extra dm comp td)
+                           (xat-sec-slice-user-fn dm comp td)
+                           (xat-sec-cap (get cfg "cli") comp td)
+                           (xat-sec-arity dm cfg comp td)
+                           (xat-sec-shadow dm comp td)
+                           (xat-rtfix-run dm comp td))))))
+    (xat-dm-stop dm)
+    (if (and (vecp tr) (eq (at tr 0) 'ok))
+      (at tr 1)
+      (cat "Phase9 exception: " (str (at tr 1))))))
 
 ;;; ============================================================================
 ;;; Section 13: Phase 10 -- Proposals 1-5 + -O2 TCO Register-Reclaim Fix
@@ -12335,7 +12598,7 @@
     (list "p21t-cond-kw" "(2 3 2 2)")
     (list "p21t-bce-shadow" "(10 t)")))
 
-(def xat-p21-thread-run (comp eval-bin td) (!fs-rw !exec)
+(def xat-p21-thread-run (dm comp eval-bin td) (!fs !net !exec)
   (let* ((lp (xat-path-join td "p21_th.aln"))
          (bp1 (xat-path-join td "p21_th_o1"))
          (bp2 (xat-path-join td "p21_th_o2"))
@@ -12354,35 +12617,35 @@
          (_w5 (write-file bad5 "(def f () (->> 1 (nil 2)))\n"))
          (_w6 (write-file bad6 "(def f () (->> 1 (42 2)))\n"))
          (ce (xat-first-err
-               (list (xat-compile-elf comp "xa-compile-to-elf-packed" lp bp1 "Phase21 thread -O1")
-                     (xat-compile-elf comp "xa-compile-to-elf-o2" lp bp2 "Phase21 thread -O2")))))
+               (list (xat-dm-compile-elf dm comp lp bp1 nil "Phase21 thread -O1")
+                     (xat-dm-compile-elf dm comp lp bp2 t "Phase21 thread -O2")))))
     (if (not (null ce))
       ce
       (xat-first-err
         (list
           (xat-p19-run-calls comp bp1 bp2 lp (xat-p21-thread-calls))
           (if (equal eval-bin "") nil (xat-p21-eval-calls eval-bin lp (xat-p21-thread-calls)))
-          (xat-expect-fail-tokens (list comp "--call" "xa-compile-to-elf-packed" "--aln-file-arg" bad1 "--out-elf" bad-out)
+          (xat-dm-expect-fail-tokens dm comp bad1 bad-out nil
             (list "->>") "Phase21 reject empty ->>")
-          (xat-expect-fail-tokens (list comp "--call" "xa-compile-to-elf-packed" "--aln-file-arg" bad2 "--out-elf" bad-out)
+          (xat-dm-expect-fail-tokens dm comp bad2 bad-out nil
             (list "Invalid ->> step") "Phase21 reject special-form ->> step")
-          (xat-expect-fail-tokens (list comp "--call" "xa-compile-to-elf-packed" "--aln-file-arg" bad3 "--out-elf" bad-out)
+          (xat-dm-expect-fail-tokens dm comp bad3 bad-out nil
             (list "Invalid ->> step") "Phase21 reject numeric ->> step")
-          (xat-expect-fail-tokens (list comp "--call" "xa-compile-to-elf-packed" "--aln-file-arg" bad4 "--out-elf" bad-out)
+          (xat-dm-expect-fail-tokens dm comp bad4 bad-out nil
             (list "Module error") "Phase21 reject private module call in ->>")
-          (xat-expect-fail-tokens (list comp "--call" "xa-compile-to-elf-packed" "--aln-file-arg" bad5 "--out-elf" bad-out)
+          (xat-dm-expect-fail-tokens dm comp bad5 bad-out nil
             (list "Invalid ->> step") "Phase21 reject (nil ...) ->> step")
-          (xat-expect-fail-tokens (list comp "--call" "xa-compile-to-elf-packed" "--aln-file-arg" bad6 "--out-elf" bad-out)
+          (xat-dm-expect-fail-tokens dm comp bad6 bad-out nil
             (list "Invalid ->> step") "Phase21 reject (42 ...) ->> step"))))))
 
-(def xat-p21-shadow-run (comp td) (!fs-rw !exec)
+(def xat-p21-shadow-run (dm comp td) (!fs !net !exec)
   (let* ((lp (xat-path-join td "p21_s.aln"))
          (bp1 (xat-path-join td "p21_s_o1"))
          (bp2 (xat-path-join td "p21_s_o2"))
          (_w (write-file lp (xat-p21-shadow-src)))
          (ce (xat-first-err
-               (list (xat-compile-elf comp "xa-compile-to-elf-packed" lp bp1 "Phase21 shadow -O1")
-                     (xat-compile-elf comp "xa-compile-to-elf-o2" lp bp2 "Phase21 shadow -O2")))))
+               (list (xat-dm-compile-elf dm comp lp bp1 nil "Phase21 shadow -O1")
+                     (xat-dm-compile-elf dm comp lp bp2 t "Phase21 shadow -O2")))))
     (if (not (null ce))
       ce
       (xat-p19-run-calls comp bp1 bp2 lp (xat-p21-shadow-calls)))))
@@ -12531,7 +12794,7 @@
     (list "p21m-qq" "((1 5 6 7 8) (quasiquote (a (unquote b) (unquote 9) (unquote-splicing (10 11)))) (a 3 . 4) (1 2) #(1 9 10 11 12) #(20 30))")
     (list "p21m-all" "(42 15 77 (t 6 8 999 777 55) (nil . \"div0\") 42 (15 50) (42 42) 42 (42) ((9) 1 7) 12 (1 2))")))
 
-(def xat-p21-defmacro-run (cfg td) (!fs-rw !exec)
+(def xat-p21-defmacro-run (dm cfg td) (!fs !net !exec)
   (let* ((comp (get cfg "compiler"))
          (eval-bin (get cfg "eval"))
          (cli (get cfg "cli"))
@@ -12569,8 +12832,8 @@
          (_wimp (write-file b-imp "(defmacro m (x) x)\n(def main () (m 1 . 2))\n"))
          (_wvbad (write-file b-vbad "(def f ((x i64)) -> i64 (let 123 456))\n"))
          (ce (xat-first-err
-               (list (xat-compile-elf comp "xa-compile-to-elf-packed" lp bp1 "Phase21 defmacro -O1")
-                     (xat-compile-elf comp "xa-compile-to-elf-o2" lp bp2 "Phase21 defmacro -O2")))))
+               (list (xat-dm-compile-elf dm comp lp bp1 nil "Phase21 defmacro -O1")
+                     (xat-dm-compile-elf dm comp lp bp2 t "Phase21 defmacro -O2")))))
     (if (not (null ce))
       ce
       (xat-first-err
@@ -12618,34 +12881,34 @@
                   (list "reserved") "Phase21 eval rejects reserved defmacro")
                 (xat-expect-fail-tokens (list eval-bin "--eval-file" b-imp "--call" "main")
                   (list "improper") "Phase21 eval rejects improper macro call"))))
-          (xat-expect-fail-tokens (list comp "--call" "xa-compile-to-elf-packed" "--aln-file-arg" b-io "--out-elf" bout)
+          (xat-dm-expect-fail-tokens dm comp b-io bout nil
             (list "Capability error") "Phase21 reject impure !io defmacro")
-          (xat-expect-fail-tokens (list comp "--call" "xa-compile-to-elf-packed" "--aln-file-arg" b-inf "--out-elf" bout)
+          (xat-dm-expect-fail-tokens dm comp b-inf bout nil
             (list "depth limit exceeded") "Phase21 reject infinite defmacro recursion")
-          (xat-expect-fail-tokens (list comp "--call" "xa-compile-to-elf-packed" "--aln-file-arg" b-cyc "--out-elf" bout)
+          (xat-dm-expect-fail-tokens dm comp b-cyc bout nil
             (list "dependency cycle") "Phase21 reject defmacro dependency cycle")
-          (xat-expect-fail-tokens (list comp "--call" "xa-compile-to-elf-packed" "--aln-file-arg" b-priv "--out-elf" bout)
+          (xat-dm-expect-fail-tokens dm comp b-priv bout nil
             (list "Module error") "Phase21 reject private module defmacro")
-          (xat-expect-fail-tokens (list comp "--call" "xa-compile-to-elf-packed" "--aln-file-arg" b-dup "--out-elf" bout)
+          (xat-dm-expect-fail-tokens dm comp b-dup bout nil
             (list "Duplicate defmacro") "Phase21 reject duplicate defmacro")
-          (xat-expect-fail-tokens (list comp "--call" "xa-compile-to-elf-packed" "--aln-file-arg" b-res "--out-elf" bout)
+          (xat-dm-expect-fail-tokens dm comp b-res bout nil
             (list "reserved") "Phase21 reject reserved-name defmacro")
-          (xat-expect-fail-tokens (list comp "--call" "xa-compile-to-elf-packed" "--aln-file-arg" b-c1 "--out-elf" bout)
+          (xat-dm-expect-fail-tokens dm comp b-c1 bout nil
             (list "internal symbol") "Phase21 reject forged __xa_mod_top (C1)")
-          (xat-expect-fail-tokens (list comp "--call" "xa-compile-to-elf-packed" "--aln-file-arg" b-h1 "--out-elf" bout)
+          (xat-dm-expect-fail-tokens dm comp b-h1 bout nil
             (list "quote") "Phase21 reject quote tail bypass (H1)")
-          (xat-expect-fail-tokens (list comp "--call" "xa-compile-to-elf-packed" "--aln-file-arg" b-h3 "--out-elf" bout)
+          (xat-dm-expect-fail-tokens dm comp b-h3 bout nil
             (list "top level") "Phase21 reject unquoted module (H3)")
-          (xat-expect-fail-tokens (list comp "--call" "xa-compile-to-elf-packed" "--aln-file-arg" b-h6 "--out-elf" bout)
+          (xat-dm-expect-fail-tokens dm comp b-h6 bout nil
             (list "__xam_") "Phase21 reject __xam_mid in macro (H6)")
-          (xat-expect-fail-tokens (list comp "--call" "xa-compile-to-elf-packed" "--aln-file-arg" b-m2 "--out-elf" bout)
+          (xat-dm-expect-fail-tokens dm comp b-m2 bout nil
             (list "module") "Phase21 reject macro emitting module (M2)")
-          (xat-expect-fail-tokens (list comp "--call" "xa-compile-to-elf-packed" "--aln-file-arg" b-imp "--out-elf" bout)
+          (xat-dm-expect-fail-tokens dm comp b-imp bout nil
             (list "improper") "Phase21 reject improper macro call")
           (xat-p21-xao-body-labels cfg td)
           (xat-p21-xao-and-lib-macros-run cfg td)
-          (xat-p21-audit-regressions-run cfg td)
-          (xat-p21-audit2-regressions-run cfg td))))))
+          (xat-p21-audit-regressions-run dm cfg td)
+          (xat-p21-audit2-regressions-run dm cfg td))))))
 
 (def xat-p21-xao-body-labels (cfg td) (!fs-rw !exec)
   (let ((linker (get cfg "linker")))
@@ -12831,7 +13094,7 @@
                                           (xat-expect-fail-tokens (list linker "--manifest" xdm "--out-elf" xelf-d "--compiler" comp "--cache-dir" xcache "--workers" "2")
                                             (list "Duplicate defmacro") "Phase21 XAO duplicate cross-file defmacro rejected"))))))))))))))))))))))
 
-(def xat-p21-audit-regressions-run (cfg td) (!fs-rw !exec)
+(def xat-p21-audit-regressions-run (dm cfg td) (!fs !net !exec)
   (let* ((comp (get cfg "compiler"))
          (linker (get cfg "linker"))
          (lc1 (xat-path-join td "p21_lc1.aln"))
@@ -12932,16 +13195,16 @@
          (_wpmm (write-file pm-man (cat pm-u0 "\n" pm-u1 "\n"))))
     (xat-first-err
       (list
-        (let ((ec1 (xat-compile-elf comp "xa-compile-to-elf-packed" lc1 lc1-bin "Phase21 Lean C1 10^15 hygiene compile")))
+        (let ((ec1 (xat-dm-compile-elf dm comp lc1 lc1-bin nil "Phase21 Lean C1 10^15 hygiene compile")))
           (if ec1
             ec1
             (xat-call-ok lc1-bin
               "test"
               "42"
               "Phase21 Lean C1 10^15 hygiene run")))
-        (xat-expect-fail-tokens (list comp "--call" "xa-compile-to-elf-packed" "--aln-file-arg" lc3a "--out-elf" lc3-out)
+        (xat-dm-expect-fail-tokens dm comp lc3a lc3-out nil
           (list "internal symbol") "Phase21 Lean C3a reject vec __xa_mod_top")
-        (xat-expect-fail-tokens (list comp "--call" "xa-compile-to-elf-packed" "--aln-file-arg" lc3b "--out-elf" lc3-out)
+        (xat-dm-expect-fail-tokens dm comp lc3b lc3-out nil
           (list "internal symbol") "Phase21 Lean C3b reject vec __xa_vec_lit")
         (if (equal linker "")
           nil
@@ -12984,7 +13247,7 @@
               (xat-expect-fail-tokens (list linker "--manifest" pm-man "--out-elf" pm-elf "--compiler" comp "--cache-dir" acache "--workers" "2")
                 (list "Unbound" "secm/secret") "Phase21 XAO module-private alias blocked"))))))))
 
-(def xat-p21-audit2-regressions-run (cfg td) (!fs-rw !exec)
+(def xat-p21-audit2-regressions-run (dm cfg td) (!fs !net !exec)
   (let* ((comp (get cfg "compiler"))
          (cli (get cfg "cli"))
          (linker (get cfg "linker"))
@@ -13093,21 +13356,21 @@
                 (list "Verification failed") "Phase21 refined macro helper NOT pruned (--verify-native)")
               (xat-expect-fail-tokens (list cli "--compiler" comp "--verify-native" "--file" f-badlr)
                 (list "Verification failed") "Phase21 list-refined macro helper NOT pruned (--verify-native)"))))
-        (let ((eng (xat-compile-elf comp "xa-compile-to-elf-packed" f-ngen b-ngen "Phase21 nested generic return type compile")))
+        (let ((eng (xat-dm-compile-elf dm comp f-ngen b-ngen nil "Phase21 nested generic return type compile")))
           (if eng
             eng
             (xat-call-ok b-ngen
               "main"
               "42"
               "Phase21 nested generic return type run")))
-        (let ((et (xat-compile-elf comp "xa-compile-to-elf-packed" f-tcol b-tcol "Phase21 $t: type/val separation compile")))
+        (let ((et (xat-dm-compile-elf dm comp f-tcol b-tcol nil "Phase21 $t: type/val separation compile")))
           (if et
             et
             (xat-call-ok b-tcol
               "main"
               "(40 2 4)"
               "Phase21 $t: type/val separation run")))
-        (xat-expect-fail-tokens (list comp "--call" "xa-compile-to-elf-packed" "--aln-file-arg" f-xamp "--out-elf" b-xamp)
+        (xat-dm-expect-fail-tokens dm comp f-xamp b-xamp nil
           (list "__xam_") "Phase21 reject __xam_push_vec walker prefix")
         (if (equal linker "")
           nil
@@ -13144,102 +13407,109 @@
                     "(15)"
                     "Phase21 XAO helper-only mod priv-mac run"))))))))))
 
-(def xat-run-phase21 (cfg td) (!io !fs !exec)
-  (let* ((t0 (sys-time-ns))
-         (comp (get cfg "compiler"))
+(def xat-run-phase21-body (dm cfg td) (!io !fs !net !exec)
+  (let* ((comp (get cfg "compiler"))
          (eval-bin (get cfg "eval"))
          (lp (xat-path-join td "p21_a.aln"))
          (bp1 (xat-path-join td "p21_a_o1"))
          (bp2 (xat-path-join td "p21_a_o2"))
          (_w (write-file lp (xat-p21-src)))
          (ce (xat-first-err
-               (list (xat-compile-elf comp "xa-compile-to-elf-packed" lp bp1 "Phase21 -O1")
-                     (xat-compile-elf comp "xa-compile-to-elf-o2" lp bp2 "Phase21 -O2")))))
+               (list (xat-dm-compile-elf dm comp lp bp1 nil "Phase21 -O1")
+                     (xat-dm-compile-elf dm comp lp bp2 t "Phase21 -O2")))))
     (if (not (null ce))
       ce
-      (let ((e
-              (xat-first-err
-                (list (xat-p19-run-calls comp bp1 bp2 lp (xat-p21-calls))
-                  (xat-p21-repeat bp1 (xat-p21-calls) 3)
-                  (if (equal eval-bin "") nil (xat-p21-eval-calls eval-bin lp (xat-p21-calls)))
-                  (xat-cmd-call-ok comp
-                    "--jit-aln"
-                    lp
-                    "p21-sb"
-                    "#(ok (-7 10 \"a\" \"b\" \"c\" q))"
-                    "Phase21 sandbox map-keys order")
-                  (xat-cmd-call-ok comp
-                    "--jit-aln"
-                    lp
-                    "p21-fuel-len"
-                    "#(ok 300)"
-                    "Phase21 sandbox fuel baseline")
-                  (xat-cmd-call-ok comp
-                    "--jit-aln"
-                    lp
-                    "p21-fuel-keys"
-                    "#(err \"Sandbox fuel limit exceeded\")"
-                    "Phase21 sandbox map-keys sort is fuel-metered")
-                  (xat-cmd-call-ok comp
-                    "--jit-aln"
-                    lp
-                    "p21-mem-len"
-                    "#(ok 300)"
-                    "Phase21 sandbox memory baseline")
-                  (xat-cmd-call-ok comp
-                    "--jit-aln"
-                    lp
-                    "p21-mem-keys"
-                    "#(err \"Sandbox memory limit exceeded\")"
-                    "Phase21 sandbox map-keys sort is memory-metered")
-                  (xat-cmd-call-ok "/usr/bin/timeout"
-                    "120"
-                    bp1
-                    "p21-big"
-                    "(100000 t t)"
-                    "Phase21 100k keys -O1")
-                  (xat-cmd-call-ok "/usr/bin/timeout"
-                    "120"
-                    bp2
-                    "p21-big"
-                    "(100000 t t)"
-                    "Phase21 100k keys -O2")
-                  (xat-cmd-call-ok comp
-                    "--jit-aln"
-                    lp
-                    "p21-sb-shadow"
-                    "#(ok (\"a\" \"b\" \"c\"))"
-                    "Phase21 sandbox map-keys with user-shadowed reverse/get")
-                  (xat-cmd-call-ok comp
-                    "--jit-aln"
-                    lp
-                    "p21-fuel-sort"
-                    "#(err \"Sandbox fuel limit exceeded\")"
-                    "Phase21 sandbox sort charges fuel")
-                  (xat-cmd-call-ok comp
-                    "--jit-aln"
-                    lp
-                    "p21-fuel-sort-ok"
-                    "#(ok 300)"
-                    "Phase21 sandbox sort within fuel")
-                  (xat-cmd-call-ok comp
-                    "--jit-aln"
-                    lp
-                    "p21-fuel-str-bypass"
-                    "#(err \"Sandbox fuel limit exceeded\")"
-                    "Phase21 sandbox shared-prefix string sort is fuel-metered")
-                  (xat-p21-shadow-run comp td)
-                  (xat-p21-thread-run comp eval-bin td)
-                  (xat-p21-fmt-cli-run (get cfg "cli") td)
-                  (xat-p21-defmacro-run cfg td)
-                  (xat-p21-seed-check bp1)))))
-        (if (not (null e))
-          e
-          (progn
-            (print (cat "  [PASS] Phase 21 (" (str (xat-ms-since t0)) " ms): "
-                        "canonical map-keys order (mixed/nested/map keys, 200000-deep lists, 20000-deep maps)+builtin-shadowing immunity+slice/f64 key speed+3 repeated runs+-O1/-O2/GC64K/JIT/evaluator parity+"
-                        "sandbox order/fuel/memory metering+100k keys+per-process random hash seed OK"))
-            nil))))))
+      (xat-first-err
+        (list (xat-p19-run-calls comp bp1 bp2 lp (xat-p21-calls))
+          (xat-p21-repeat bp1 (xat-p21-calls) 3)
+          (if (equal eval-bin "") nil (xat-p21-eval-calls eval-bin lp (xat-p21-calls)))
+          (xat-cmd-call-ok comp
+            "--jit-aln"
+            lp
+            "p21-sb"
+            "#(ok (-7 10 \"a\" \"b\" \"c\" q))"
+            "Phase21 sandbox map-keys order")
+          (xat-cmd-call-ok comp
+            "--jit-aln"
+            lp
+            "p21-fuel-len"
+            "#(ok 300)"
+            "Phase21 sandbox fuel baseline")
+          (xat-cmd-call-ok comp
+            "--jit-aln"
+            lp
+            "p21-fuel-keys"
+            "#(err \"Sandbox fuel limit exceeded\")"
+            "Phase21 sandbox map-keys sort is fuel-metered")
+          (xat-cmd-call-ok comp
+            "--jit-aln"
+            lp
+            "p21-mem-len"
+            "#(ok 300)"
+            "Phase21 sandbox memory baseline")
+          (xat-cmd-call-ok comp
+            "--jit-aln"
+            lp
+            "p21-mem-keys"
+            "#(err \"Sandbox memory limit exceeded\")"
+            "Phase21 sandbox map-keys sort is memory-metered")
+          (xat-cmd-call-ok "/usr/bin/timeout"
+            "120"
+            bp1
+            "p21-big"
+            "(100000 t t)"
+            "Phase21 100k keys -O1")
+          (xat-cmd-call-ok "/usr/bin/timeout"
+            "120"
+            bp2
+            "p21-big"
+            "(100000 t t)"
+            "Phase21 100k keys -O2")
+          (xat-cmd-call-ok comp
+            "--jit-aln"
+            lp
+            "p21-sb-shadow"
+            "#(ok (\"a\" \"b\" \"c\"))"
+            "Phase21 sandbox map-keys with user-shadowed reverse/get")
+          (xat-cmd-call-ok comp
+            "--jit-aln"
+            lp
+            "p21-fuel-sort"
+            "#(err \"Sandbox fuel limit exceeded\")"
+            "Phase21 sandbox sort charges fuel")
+          (xat-cmd-call-ok comp
+            "--jit-aln"
+            lp
+            "p21-fuel-sort-ok"
+            "#(ok 300)"
+            "Phase21 sandbox sort within fuel")
+          (xat-cmd-call-ok comp
+            "--jit-aln"
+            lp
+            "p21-fuel-str-bypass"
+            "#(err \"Sandbox fuel limit exceeded\")"
+            "Phase21 sandbox shared-prefix string sort is fuel-metered")
+          (xat-p21-shadow-run dm comp td)
+          (xat-p21-thread-run dm comp eval-bin td)
+          (xat-p21-fmt-cli-run (get cfg "cli") td)
+          (xat-p21-defmacro-run dm cfg td)
+          (xat-p21-seed-check bp1))))))
+
+(def xat-run-phase21 (cfg td) (!io !fs !net !exec !try)
+  (let* ((t0 (sys-time-ns))
+         (dm (xat-dm-start (get cfg "compiler") td "p21"))
+         (tr (xa-try (lambda () (xat-run-phase21-body dm cfg td))))
+         (_st (xat-dm-stop dm))
+         (e (if (and (vecp tr) (eq (at tr 0) 'ok))
+              (at tr 1)
+              (cat "Phase21 exception: " (str (at tr 1))))))
+    (if (not (null e))
+      e
+      (progn
+        (print (cat "  [PASS] Phase 21 (" (str (xat-ms-since t0)) " ms): "
+                    "canonical map-keys order (mixed/nested/map keys, 200000-deep lists, 20000-deep maps)+builtin-shadowing immunity+slice/f64 key speed+3 repeated runs+-O1/-O2/GC64K/JIT/evaluator parity+"
+                    "sandbox order/fuel/memory metering+100k keys+per-process random hash seed OK"))
+        nil))))
 
 ;;; ============================================================================
 ;;; Section 14b: Regression corpus (tests/regress/*.aln + NAME.expected)
@@ -13418,27 +13688,30 @@
   (cons "/usr/bin/timeout" (cons "-k" (cons "5" (cons secs argv)))))
 
 ;; One AIR-mode run: compile via the same compiler entry the CLI uses for that backend, then run
-;; (a64: under qemu-aarch64). Returns nil on success, else an error string.
-(def xat-rg-run-air (comp qemu mode name lp bp exp cerr sub) !exec
+;; (a64: under qemu-aarch64). Unlinks bp immediately after execution. Returns nil on success, else an error string.
+(def xat-rg-run-air (comp qemu mode name lp bp exp cerr sub) (!fs !exec)
   (let* ((label (cat "regress " name " [" mode "]"))
          (r (sys-exec (xat-rg-timeout "300" (xat-rg-air-argv comp mode lp bp)) ""))
-         (comb (cat (cadr r) (nth 2 r))))
-    (cond
-      (cerr
-       (cond
-         ((fx= (car r) 0)
-          (cat label " expected compile failure containing '" sub "' but compilation succeeded"))
-         ((xat-contains comb sub) nil)
-         (t (cat label " compile failed without '" sub "': " (xat-trunc comb 200)))))
-      ((not (fx= (car r) 0))
-       (cat label " compile failed rc=" (str (car r)) ": " (xat-trunc comb 200)))
-      (t
-       (xat-rg-expect-line
-         (xat-rg-timeout "120" (if (equal mode "a64") (list qemu bp "--call" "main") (list bp "--call" "main")))
-         exp label)))))
+         (comb (cat (cadr r) (nth 2 r)))
+         (err
+           (cond
+             (cerr
+              (cond
+                ((fx= (car r) 0)
+                 (cat label " expected compile failure containing '" sub "' but compilation succeeded"))
+                ((xat-contains comb sub) nil)
+                (t (cat label " compile failed without '" sub "': " (xat-trunc comb 200)))))
+             ((not (fx= (car r) 0))
+              (cat label " compile failed rc=" (str (car r)) ": " (xat-trunc comb 200)))
+             (t
+              (xat-rg-expect-line
+                (xat-rg-timeout "120" (if (equal mode "a64") (list qemu bp "--call" "main") (list bp "--call" "main")))
+                exp label)))))
+    (xat-safe-unlink bp)
+    err))
 
 ;; (err . log-line) for one AIR mode, applying the known-divergence list. nil = not run.
-(def xat-rg-air-result (comp qemu mode name lp bp exp cerr sub known) !exec
+(def xat-rg-air-result (comp qemu mode name lp bp exp cerr sub known) (!fs !exec)
   (if (and (equal mode "a64") (equal qemu ""))
     nil
     (let ((e (xat-rg-run-air comp qemu mode name lp bp exp cerr sub))
@@ -13456,14 +13729,6 @@
     ((null modes) (reverse acc))
     ((xat-rg-air-mode-p (car modes)) (xat-rg-air-filter (cdr modes) (cons (car modes) acc)))
     (t (xat-rg-air-filter (cdr modes) acc))))
-
-(def xat-rg-air-loop (modes comp qemu name lp td exp cerr sub known acc) !exec
-  (if (null modes)
-    (reverse acc)
-    (let* ((m (car modes))
-           (bp (xat-path-join td (cat "rg_" name "_" m)))
-           (r (xat-rg-air-result comp qemu m name lp bp exp cerr sub known)))
-      (xat-rg-air-loop (cdr modes) comp qemu name lp td exp cerr sub known (cons r acc)))))
 
 ;; Count "[KNOWN]" lines while printing.
 (def xat-rg-print-lines (lines kn) !io
@@ -13518,89 +13783,6 @@
     ((equal (car modes) m) t)
     (t (xat-rg-has (cdr modes) m))))
 
-;; Runs all enabled modes for one case sequentially and returns (cons err log-lines).
-(def xat-rg-case (comp eval-bin td name lp modes exp known) (!fs !exec)
-  (let* ((cerr (xat-startswith exp "COMPILE-ERROR:"))
-         (sub (if cerr (xat-trim (sub exp 14 (len exp))) ""))
-         (b1 (xat-path-join td (cat "rg_" name "_o1")))
-         (b2 (xat-path-join td (cat "rg_" name "_o2")))
-         (m-o1 (xat-rg-has modes "o1"))
-         (m-o2 (xat-rg-has modes "o2"))
-         (m-gc (xat-rg-has modes "gc64k"))
-         (m-ev (xat-rg-has modes "eval"))
-         (r1 (if m-o1
-               (xat-rg-note-line name "O1"
-                 (if cerr
-                   (xat-rg-expect-cerr comp "xa-compile-to-elf-packed" lp b1 sub (cat "regress " name " -O1"))
-                   (xat-rg-run-compiled comp b1 "xa-compile-to-elf-packed" lp b1 exp (cat "regress " name " -O1") nil)))
-               nil))
-         (r2 (if m-o2
-               (xat-rg-note-line name "O2"
-                 (if cerr
-                   (xat-rg-expect-cerr comp "xa-compile-to-elf-o2" lp b2 sub (cat "regress " name " -O2"))
-                   (xat-rg-run-compiled comp b2 "xa-compile-to-elf-o2" lp b2 exp (cat "regress " name " -O2") nil)))
-               nil))
-         (r3 (if m-gc
-               (xat-rg-note-line name "GC64K"
-                 (if cerr
-                   (xat-rg-expect-cerr comp "xa-compile-to-elf-packed" lp b1 sub (cat "regress " name " GC64K"))
-                   (xat-rg-run-compiled comp b1 "xa-compile-to-elf-packed" lp (xat-path-join td (cat "rg_" name "_gc")) exp (cat "regress " name " GC64K") t)))
-               nil))
-         (r4 (if m-ev
-               (xat-rg-note-line name "eval"
-                 (cond
-                   ((or (equal eval-bin "") (null (xat-stat-exists eval-bin)))
-                    (cat "regress " name " eval: alien-eval binary '" eval-bin "' not found (part of the toolchain; cannot skip)"))
-                   (cerr
-                    (xat-rg-expect-eval-cerr (list eval-bin "--eval-file" lp "--call" "main") sub (cat "regress " name " eval")))
-                   (t
-                    (xat-rg-expect-line (list eval-bin "--eval-file" lp "--call" "main") exp (cat "regress " name " eval")))))
-               nil))
-         (qemu (if (xat-rg-has modes "a64") (xat-which "qemu-aarch64") ""))
-         (ra (xat-rg-air-loop (xat-rg-air-filter modes nil) comp qemu name lp td exp cerr sub known nil)))
-    (xat-rg-collect-loop (cons r1 (cons r2 (cons r3 (cons r4 ra)))) nil nil)))
-
-(def xat-rg-one (comp eval-bin td dir f) (!fs !exec)
-  (let* ((name (sub f 0 (fx- (len f) 4)))
-         (lp (xat-path-join dir f))
-         (ep (xat-path-join dir (cat name ".expected")))
-         (src (read-file lp))
-         (hdr (xat-first-line src)))
-    (cond
-      ((not (xat-startswith hdr ";; regress:"))
-       (cons (cat "regress " name ": first line must be ';; regress: modes=o1,o2,gc64k,eval' (got '" (xat-trunc hdr 80) "')") nil))
-      ((not (xat-stat-exists ep))
-       (cons (cat "regress " name ": missing " name ".expected") nil))
-      (t
-       (let* ((mpos (string-find hdr "modes=" 0))
-              (mres (xat-rg-modes-loop (if (fx< mpos 0) "o1,o2,gc64k,eval" (sub hdr (fx+ mpos 6) (len hdr))) nil))
-              (exp (xat-first-line (read-file ep))))
-         (cond
-           ((not (null (car mres)))
-            (cons (cat "regress " name ": bad header modes: " (car mres)) nil))
-           ((null (cdr mres))
-            (cons (cat "regress " name ": no modes would execute") nil))
-           (t
-            (let* ((modes (xat-rg-effective-modes (cdr mres)))
-                   (known (xat-rg-known-for (xat-rg-known-all dir) name nil))
-                   (stale (xat-rg-known-stale known modes name)))
-              (if (null stale)
-                (xat-rg-case comp eval-bin td name lp modes exp known)
-                (cons stale nil))))))))))
-
-(def xat-rg-loop (comp eval-bin td dir files npass errs kn) (!io !fs !exec)
-  (if (null files)
-    (list npass errs kn)
-    (let ((f (car files)))
-      (if (not (and (xat-endswith f ".aln") (fx> (len f) 4)))
-        (xat-rg-loop comp eval-bin td dir (cdr files) npass errs kn)
-        (let* ((res (xat-rg-one comp eval-bin td dir f))
-               (e (car res))
-               (kn2 (xat-rg-print-lines (cdr res) kn)))
-          (if (null e)
-            (xat-rg-loop comp eval-bin td dir (cdr files) (fx+ npass 1) errs kn2)
-            (xat-rg-loop comp eval-bin td dir (cdr files) npass (cat errs (if (equal errs "") "" "\n") e) kn2)))))))
-
 (def xat-rg-collect-files (files acc)
   (if (null files)
     (reverse acc)
@@ -13609,26 +13791,292 @@
         (xat-rg-collect-files (cdr files) (cons f acc))
         (xat-rg-collect-files (cdr files) acc)))))
 
-(def xat-rg-worker (parent comp eval-bin td dir) (!actors !fs !exec !try)
-  (let ((cont (recv-match
-                (nil nil)
-                (f (let* ((tr (xa-try (lambda () (xat-rg-one comp eval-bin td dir f))))
-                          (res (if (and (vecp tr) (eq (at tr 0) 'ok))
-                                 (at tr 1)
-                                 (cons (cat "regress " f ": worker exception: " (str (at tr 1))) nil))))
-                     (send parent (vec 'ok (self) f res))
-                     t)))))
-    (if cont (xat-rg-worker parent comp eval-bin td dir) nil)))
+;; Index KNOWN_AIR_DIVERGENCES once into a HAMT map: case-name -> list of (mode . id).
+(def xat-rg-known-index-loop (all m)
+  (if (null all)
+    m
+    (let* ((ent (car all))
+           (cname (car ent))
+           (pair (cons (nth 1 ent) (nth 2 ent)))
+           (prev (get m cname)))
+      (xat-rg-known-index-loop (cdr all) (put m cname (cons pair (if (null prev) nil prev)))))))
 
-;; Workers are monitored: a worker that dies without replying yields a (down pid reason)
-;; message, its in-flight case is recorded as a failure, and the loop can never hang.
-(def xat-rg-spawn-workers (parent comp eval-bin td dir n acc) (!actors !fs !exec !try)
+(def xat-rg-known-rev-map (ks m)
+  (if (null ks)
+    m
+    (let ((k (car ks)))
+      (xat-rg-known-rev-map (cdr ks) (put m k (reverse (get m k)))))))
+
+(def xat-rg-known-map (all)
+  (let ((m0 (xat-rg-known-index-loop all (map))))
+    (xat-rg-known-rev-map (map-keys m0) m0)))
+
+;; The corpus is a required in-repo test input: missing dir or zero cases is a FAIL.
+;; Known-divergence list sanity: every entry must name an existing case.
+(def xat-rg-known-check-loop (all dir acc) !fs
+  (cond
+    ((null all) acc)
+    ((xat-stat-exists (xat-path-join dir (cat (car (car all)) ".aln"))) (xat-rg-known-check-loop (cdr all) dir acc))
+    (t (xat-rg-known-check-loop (cdr all) dir
+         (cat acc (if (equal acc "") "" "\n") "KNOWN_AIR_DIVERGENCES: unknown case '" (xat-trunc (car (car all)) 60) "'")))))
+
+(def xat-rg-known-check-list (all dir) !fs
+  (let ((r (xat-rg-known-check-loop all dir "")))
+    (if (equal r "") nil r)))
+
+;; Build work units for one case across LPT priority buckets: m4b, air, air-o2, a64, o2, leg(o1+gc64k+eval).
+;; Unit vector layout: #(rg uid kind name lp exp cerr sub modes known)
+(def xat-rg-prepare-loop (files dir kmap qemu specs-rev u-m4b u-air u-airo2 u-a64 u-o2 u-leg) !fs
+  (if (null files)
+    (let* ((u0 (xat-rev-prepend u-leg nil))
+           (u1 (xat-rev-prepend u-o2 u0))
+           (u2 (xat-rev-prepend u-a64 u1))
+           (u3 (xat-rev-prepend u-airo2 u2))
+           (u4 (xat-rev-prepend u-air u3))
+           (u5 (xat-rev-prepend u-m4b u4)))
+      (values (reverse specs-rev) u5))
+    (let* ((f (car files))
+           (name (sub f 0 (fx- (len f) 4)))
+           (lp (xat-path-join dir f))
+           (ep (xat-path-join dir (cat name ".expected")))
+           (src (read-file lp))
+           (hdr (xat-first-line src)))
+      (cond
+        ((not (xat-startswith hdr ";; regress:"))
+         (let ((pe (cat "regress " name ": first line must be ';; regress: modes=o1,o2,gc64k,eval' (got '" (xat-trunc hdr 80) "')")))
+           (xat-rg-prepare-loop (cdr files) dir kmap qemu
+             (cons (vec f name lp nil "" nil "" nil pe) specs-rev)
+             u-m4b u-air u-airo2 u-a64 u-o2 u-leg)))
+        ((not (xat-stat-exists ep))
+         (let ((pe (cat "regress " name ": missing " name ".expected")))
+           (xat-rg-prepare-loop (cdr files) dir kmap qemu
+             (cons (vec f name lp nil "" nil "" nil pe) specs-rev)
+             u-m4b u-air u-airo2 u-a64 u-o2 u-leg)))
+        (t
+         (let* ((mpos (string-find hdr "modes=" 0))
+                (mres (xat-rg-modes-loop (if (fx< mpos 0) "o1,o2,gc64k,eval" (sub hdr (fx+ mpos 6) (len hdr))) nil))
+                (exp (xat-first-line (read-file ep))))
+           (cond
+             ((not (null (car mres)))
+              (let ((pe (cat "regress " name ": bad header modes: " (car mres))))
+                (xat-rg-prepare-loop (cdr files) dir kmap qemu
+                  (cons (vec f name lp nil exp nil "" nil pe) specs-rev)
+                  u-m4b u-air u-airo2 u-a64 u-o2 u-leg)))
+             ((null (cdr mres))
+              (let ((pe (cat "regress " name ": no modes would execute")))
+                (xat-rg-prepare-loop (cdr files) dir kmap qemu
+                  (cons (vec f name lp nil exp nil "" nil pe) specs-rev)
+                  u-m4b u-air u-airo2 u-a64 u-o2 u-leg)))
+             (t
+              (let* ((modes (xat-rg-effective-modes (cdr mres)))
+                     (known (let ((kv (get kmap name))) (if (null kv) nil kv)))
+                     (stale (xat-rg-known-stale known modes name))
+                     (cerr (xat-startswith exp "COMPILE-ERROR:"))
+                     (sub (if cerr (xat-trim (sub exp 14 (len exp))) "")))
+                (if (not (null stale))
+                  (xat-rg-prepare-loop (cdr files) dir kmap qemu
+                    (cons (vec f name lp modes exp cerr sub known stale) specs-rev)
+                    u-m4b u-air u-airo2 u-a64 u-o2 u-leg)
+                  (let* ((spec (vec f name lp modes exp cerr sub known nil))
+                         (has-leg (or (xat-rg-has modes "o1") (xat-rg-has modes "gc64k") (xat-rg-has modes "eval")))
+                         (n-m4b (if (xat-rg-has modes "m4b")
+                                  (cons (vec 'rg (cat name ":m4b") 'm4b name lp exp cerr sub modes known) u-m4b)
+                                  u-m4b))
+                         (n-air (if (xat-rg-has modes "air")
+                                  (cons (vec 'rg (cat name ":air") 'air name lp exp cerr sub modes known) u-air)
+                                  u-air))
+                         (n-ao2 (if (xat-rg-has modes "air-o2")
+                                  (cons (vec 'rg (cat name ":air-o2") 'air-o2 name lp exp cerr sub modes known) u-airo2)
+                                  u-airo2))
+                         (n-a64 (if (and (xat-rg-has modes "a64") (not (equal qemu "")))
+                                  (cons (vec 'rg (cat name ":a64") 'a64 name lp exp cerr sub modes known) u-a64)
+                                  u-a64))
+                         (n-o2 (if (xat-rg-has modes "o2")
+                                 (cons (vec 'rg (cat name ":o2") 'o2 name lp exp cerr sub modes known) u-o2)
+                                 u-o2))
+                         (n-leg (if has-leg
+                                  (cons (vec 'rg (cat name ":leg") 'leg name lp exp cerr sub modes known) u-leg)
+                                  u-leg)))
+                    (xat-rg-prepare-loop (cdr files) dir kmap qemu
+                      (cons spec specs-rev)
+                      n-m4b n-air n-ao2 n-a64 n-o2 n-leg))))))))))))
+
+;; Prepare Phase 23 corpus once: returns #(err msg) or #(ok case-specs units qemu kerr).
+(def xat-rg-prepare (cfg td) (!fs !exec)
+  (let ((dir (get cfg "regress-dir")))
+    (if (null (sys-stat dir))
+      (vec 'err (cat "Regress: corpus directory '" dir "' missing (required in-repo test input)"))
+      (let* ((qemu (xat-which "qemu-aarch64"))
+             (known-all (xat-rg-known-all dir))
+             (kerr (xat-rg-known-check-list known-all dir))
+             (kmap (xat-rg-known-map known-all))
+             (entries (sys-readdir dir))
+             (sorted (xat-sort-strs (xat-rg-collect-files entries nil))))
+        (if (null sorted)
+          (vec 'err (if (null kerr)
+                      (cat "Regress: 0 cases found in '" dir "' (empty corpus is a failure)")
+                      kerr))
+          (bind (specs units) (xat-rg-prepare-loop sorted dir kmap qemu nil nil nil nil nil nil nil)
+            (vec 'ok specs units qemu kerr)))))))
+
+(def xat-rg-check-cerr-res (ok comb sub label)
+  (cond
+    (ok (cat label " expected compile failure containing '" sub "' but compilation succeeded"))
+    ((xat-contains comb sub) nil)
+    (t (cat label " compile failed without '" sub "': " (xat-trunc comb 200)))))
+
+;; Execute the legacy unit (o1 + gc64k sharing ONE O1 compile, plus eval).
+;; Returns (values pairs dm-healthy).
+(def xat-rg-exec-leg (dm comp eval-bin td name lp exp cerr sub modes) (!fs !net !exec)
+  (let* ((m-o1 (xat-rg-has modes "o1"))
+         (m-gc (xat-rg-has modes "gc64k"))
+         (m-ev (xat-rg-has modes "eval"))
+         (b1 (xat-path-join td (cat "rg_" name "_o1"))))
+    (bind (res-o1-gc h1)
+      (if (or m-o1 m-gc)
+        (bind (ok0 comb0 dmh) (xat-dm-compile-ex dm comp lp b1 nil)
+          ;; If COMPILE-ERROR substring missed daemon's stripped error text, re-verify via cold compile.
+          (bind (ok1 comb1)
+            (if (and cerr (not ok0) (not (null dm)) (not (xat-contains comb0 sub)))
+              (xat-dm-cold-compile comp lp b1 nil)
+              (values ok0 comb0))
+            (let* ((r-o1
+                     (if m-o1
+                       (cons "o1"
+                         (xat-rg-note-line name "O1"
+                           (cond
+                             (cerr (xat-rg-check-cerr-res ok1 comb1 sub (cat "regress " name " -O1")))
+                             ((not ok1) (cat "regress " name " -O1 failed: " (xat-trunc comb1 240)))
+                             (t (xat-rg-expect-line (list b1 "--call" "main") exp (cat "regress " name " -O1"))))))
+                       nil))
+                   (r-gc
+                     (if m-gc
+                       (cons "gc64k"
+                         (xat-rg-note-line name "GC64K"
+                           (cond
+                             (cerr (xat-rg-check-cerr-res ok1 comb1 sub (cat "regress " name " GC64K")))
+                             ((not ok1) (cat "regress " name " GC64K failed: " (xat-trunc comb1 240)))
+                             (t (xat-rg-expect-line (list b1 "--gc-size" "65536" "--call" "main") exp (cat "regress " name " GC64K"))))))
+                       nil)))
+              (xat-safe-unlink b1)
+              (let ((acc1 (if (null r-gc) nil (list r-gc))))
+                (values (if (null r-o1) acc1 (cons r-o1 acc1)) dmh)))))
+        (values nil (not (null dm))))
+      (let ((r-ev
+              (if m-ev
+                (cons "eval"
+                  (xat-rg-note-line name "eval"
+                    (cond
+                      ((or (equal eval-bin "") (null (xat-stat-exists eval-bin)))
+                       (cat "regress " name " eval: alien-eval binary '" eval-bin "' not found (part of the toolchain; cannot skip)"))
+                      (cerr
+                       (xat-rg-expect-eval-cerr (list eval-bin "--eval-file" lp "--call" "main") sub (cat "regress " name " eval")))
+                      (t
+                       (xat-rg-expect-line (list eval-bin "--eval-file" lp "--call" "main") exp (cat "regress " name " eval"))))))
+                nil)))
+        (values (if (null r-ev) res-o1-gc (xat-append-list res-o1-gc (list r-ev))) h1)))))
+
+(def xat-rg-exec-o2 (dm comp td name lp exp cerr sub) (!fs !net !exec)
+  (let ((b2 (xat-path-join td (cat "rg_" name "_o2"))))
+    (bind (ok0 comb0 dmh) (xat-dm-compile-ex dm comp lp b2 t)
+      (bind (ok2 comb2)
+        (if (and cerr (not ok0) (not (null dm)) (not (xat-contains comb0 sub)))
+          (xat-dm-cold-compile comp lp b2 t)
+          (values ok0 comb0))
+        (let ((e2 (cond
+                    (cerr (xat-rg-check-cerr-res ok2 comb2 sub (cat "regress " name " -O2")))
+                    ((not ok2) (cat "regress " name " -O2 failed: " (xat-trunc comb2 240)))
+                    (t (xat-rg-expect-line (list b2 "--call" "main") exp (cat "regress " name " -O2"))))))
+          (xat-safe-unlink b2)
+          (values (list (cons "o2" (xat-rg-note-line name "O2" e2))) dmh))))))
+
+(def xat-rg-kind-to-air-mode (kind)
+  (cond
+    ((eq kind 'air) "air")
+    ((eq kind 'air-o2) "air-o2")
+    ((eq kind 'm4b) "m4b")
+    (t "a64")))
+
+(def xat-rg-unit-needs-dm-p (unit)
+  (let ((k (at unit 2)))
+    (or (eq k 'leg) (eq k 'o2))))
+
+;; Execute one regress work unit; returns (cons pairs dm-healthy).
+(def xat-rg-exec-unit (dm comp eval-bin qemu td unit) (!fs !net !exec)
+  (let ((kind (at unit 2))
+        (name (at unit 3))
+        (lp (at unit 4))
+        (exp (at unit 5))
+        (cerr (at unit 6))
+        (sub (at unit 7))
+        (modes (at unit 8))
+        (known (at unit 9)))
+    (cond
+      ((eq kind 'leg)
+       (bind (ps h) (xat-rg-exec-leg dm comp eval-bin td name lp exp cerr sub modes)
+         (cons ps h)))
+      ((eq kind 'o2)
+       (bind (ps h) (xat-rg-exec-o2 dm comp td name lp exp cerr sub)
+         (cons ps h)))
+      (t
+       (let* ((m (xat-rg-kind-to-air-mode kind))
+              (bp (xat-path-join td (cat "rg_" name "_" m)))
+              (r (xat-rg-air-result comp qemu m name lp bp exp cerr sub known)))
+         (cons (if (null r) nil (list (cons m r))) (not (null dm))))))))
+
+(def xat-rg-store-pairs (res-map name pairs)
+  (if (null pairs)
+    res-map
+    (let ((p (car pairs)))
+      (xat-rg-store-pairs (put res-map (cat name ":" (car p)) (cdr p)) name (cdr pairs)))))
+
+(def xat-rg-unit-fail-pairs (unit msg)
+  (let ((kind (at unit 2))
+        (modes (at unit 8)))
+    (cond
+      ((eq kind 'leg)
+       (let* ((a (if (xat-rg-has modes "eval") (list (cons "eval" (cons msg nil))) nil))
+              (b (if (xat-rg-has modes "gc64k") (cons (cons "gc64k" (cons msg nil)) a) a)))
+         (if (xat-rg-has modes "o1") (cons (cons "o1" (cons msg nil)) b) b)))
+      ((eq kind 'o2) (list (cons "o2" (cons msg nil))))
+      (t (list (cons (xat-rg-kind-to-air-mode kind) (cons msg nil)))))))
+
+;; Serial execution of all regress units with one warm daemon.
+(def xat-rg-serial-loop (units dm comp eval-bin qemu td res-map) (!fs !net !exec)
+  (if (null units)
+    (progn (xat-dm-stop dm) res-map)
+    (let* ((u (car units))
+           (r (xat-rg-exec-unit dm comp eval-bin qemu td u))
+           (dm2 (if (cdr r) dm nil)))
+      (xat-rg-serial-loop (cdr units) dm2 comp eval-bin qemu td
+        (xat-rg-store-pairs res-map (at u 3) (car r))))))
+
+;; Parallel worker for standalone Phase 23 (`--only 23` / `--phases 23`).
+;; Lazily starts one private warm compiler daemon on its first legacy/o2 unit and stops it on nil.
+(def xat-rg-worker (parent wid comp eval-bin qemu td dm dm-tried) (!actors !fs !net !exec !try)
+  (let ((msg (recv)))
+    (if (null msg)
+      (progn (xat-dm-stop dm) nil)
+      (let* ((need-dm (and (null dm) (not dm-tried) (xat-rg-unit-needs-dm-p msg)))
+             (dm2 (if need-dm (xat-dm-start comp td (cat "rg" (str wid))) dm))
+             (tried2 (if need-dm t dm-tried))
+             (name (at msg 3))
+             (tr (xa-try (lambda () (xat-rg-exec-unit dm2 comp eval-bin qemu td msg))))
+             (ok-p (and (vecp tr) (eq (at tr 0) 'ok)))
+             (pairs (if ok-p
+                      (car (at tr 1))
+                      (xat-rg-unit-fail-pairs msg (cat "regress " name ": worker exception: " (str (at tr 1))))))
+             (dm3 (if (and ok-p (cdr (at tr 1))) dm2 (progn (if (not ok-p) (xat-dm-stop dm2) nil) nil))))
+        (send parent (vec 'rg-ok (self) name pairs))
+        (xat-rg-worker parent wid comp eval-bin qemu td dm3 tried2)))))
+
+(def xat-rg-spawn-workers (parent comp eval-bin qemu td n acc) (!actors !fs !net !exec !try)
   (if (fx<= n 0)
     acc
-    (let ((pid (spawn xat-rg-worker (list parent comp eval-bin td dir))))
+    (let ((pid (spawn xat-rg-worker (list parent n comp eval-bin qemu td nil nil))))
       (progn
         (monitor pid)
-        (xat-rg-spawn-workers parent comp eval-bin td dir (fx- n 1) (cons pid acc))))))
+        (xat-rg-spawn-workers parent comp eval-bin qemu td (fx- n 1) (cons pid acc))))))
 
 (def xat-rg-dispatch-init (pids jobs pend active) !actors
   (cond
@@ -13642,107 +14090,140 @@
        (send (car pids) (car jobs))
        (xat-rg-dispatch-init (cdr pids) (cdr jobs) (fx+ pend 1) (put active (car pids) (car jobs)))))))
 
-(def xat-rg-fail-queued (rem-jobs reason res-map)
+(def xat-rg-fail-queued-units (rem-jobs reason res-map)
   (if (null rem-jobs)
     res-map
-    (xat-rg-fail-queued (cdr rem-jobs) reason
-      (put res-map (car rem-jobs)
-        (cons (cat "regress " (car rem-jobs) ": not run (all pool workers crashed: " (str reason) ")") nil)))))
+    (let* ((u (car rem-jobs))
+           (name (at u 3))
+           (msg (cat "regress " name ": not run (all pool workers crashed: " (str reason) ")")))
+      (xat-rg-fail-queued-units (cdr rem-jobs) reason
+        (xat-rg-store-pairs res-map name (xat-rg-unit-fail-pairs u msg))))))
 
-(def xat-rg-pool-loop (rem-jobs pending res-map active) !actors
-  (if (fx<= pending 0)
+;; Waits until both pending == 0 AND alive == 0 (every worker completed xat-dm-stop and exited).
+(def xat-rg-pool-loop (rem-jobs pending alive res-map active) !actors
+  (if (and (fx<= pending 0) (fx<= alive 0))
     res-map
     (let ((msg (recv)))
       (cond
         ((and (pairp msg) (eq (car msg) 'down))
          (let* ((wpid (nth 1 msg))
                 (reason (nth 2 msg))
-                (cur (get active wpid)))
+                (cur (get active wpid))
+                (nalive (fx- alive 1)))
            (if (null cur)
-             (xat-rg-pool-loop rem-jobs pending res-map active)
+             (xat-rg-pool-loop rem-jobs pending nalive res-map active)
              (let* ((nactive (del active wpid))
-                    (nmap (put res-map cur (cons (cat "regress " cur ": worker crashed (" (str reason) ")") nil)))
+                    (name (at cur 3))
+                    (cmsg (cat "regress " name ": worker crashed (" (str reason) ")"))
+                    (nmap (xat-rg-store-pairs res-map name (xat-rg-unit-fail-pairs cur cmsg)))
                     (npend (fx- pending 1)))
                (if (and (fx<= npend 0) (pairp rem-jobs))
-                 (xat-rg-pool-loop nil 0 (xat-rg-fail-queued rem-jobs reason nmap) nactive)
-                 (xat-rg-pool-loop rem-jobs npend nmap nactive))))))
-        ((and (vecp msg) (fx= (len msg) 4) (eq (at msg 0) 'ok))
+                 (xat-rg-pool-loop nil 0 nalive (xat-rg-fail-queued-units rem-jobs reason nmap) nactive)
+                 (xat-rg-pool-loop rem-jobs npend nalive nmap nactive))))))
+        ((and (vecp msg) (fx= (len msg) 4) (eq (at msg 0) 'rg-ok))
          (let* ((wpid (at msg 1))
-                (f (at msg 2))
-                (nmap (put res-map f (at msg 3)))
+                (name (at msg 2))
+                (nmap (xat-rg-store-pairs res-map name (at msg 3)))
                 (nactive (if (has active wpid) (del active wpid) active)))
            (if (null rem-jobs)
              (progn
                (send wpid nil)
-               (xat-rg-pool-loop nil (fx- pending 1) nmap nactive))
+               (xat-rg-pool-loop nil (fx- pending 1) alive nmap nactive))
              (progn
                (send wpid (car rem-jobs))
-               (xat-rg-pool-loop (cdr rem-jobs) pending nmap (put nactive wpid (car rem-jobs)))))))
-        (t (xat-rg-pool-loop rem-jobs pending res-map active))))))
+               (xat-rg-pool-loop (cdr rem-jobs) pending alive nmap (put nactive wpid (car rem-jobs)))))))
+        (t (xat-rg-pool-loop rem-jobs pending alive res-map active))))))
 
-(def xat-rg-finish-sorted (sorted res-map npass errs kn) !io
-  (if (null sorted)
-    (list npass errs kn)
-    (let* ((f (car sorted))
-           (res (get res-map f))
-           (e (if (null res) (cat "regress " f ": missing worker result") (car res)))
-           (kn2 (if (not (null res)) (xat-rg-print-lines (cdr res) kn) kn)))
-      (if (null e)
-        (xat-rg-finish-sorted (cdr sorted) res-map (fx+ npass 1) errs kn2)
-        (xat-rg-finish-sorted (cdr sorted) res-map npass (cat errs (if (equal errs "") "" "\n") e) kn2)))))
-
-(def xat-rg-run-parallel (comp eval-bin td dir cases jobs) (!io !fs !exec !actors !try)
-  (let* ((sorted (xat-sort-strs cases))
-         (nc (xat-list-len sorted))
-         (nw (if (fx< jobs nc) jobs nc))
-         (pids (xat-rg-spawn-workers (self) comp eval-bin td dir nw nil)))
-    (bind (rem pend active) (xat-rg-dispatch-init pids sorted 0 (map))
-      (let ((res-map (xat-rg-pool-loop rem pend (map) active)))
-        (xat-rg-finish-sorted sorted res-map 0 "" 0)))))
-
-;; The corpus is a required in-repo test input: missing dir or zero cases is a FAIL.
-;; Known-divergence list sanity: every entry must name an existing case.
-(def xat-rg-known-check-loop (all dir acc) !fs
+;; Canonical display mode order for one case: o1, o2, gc64k, eval, then AIR modes in header order (omitting a64 when qemu is missing).
+(def xat-rg-filter-air-run (modes qemu acc)
   (cond
-    ((null all) acc)
-    ((xat-stat-exists (xat-path-join dir (cat (car (car all)) ".aln"))) (xat-rg-known-check-loop (cdr all) dir acc))
-    (t (xat-rg-known-check-loop (cdr all) dir
-         (cat acc (if (equal acc "") "" "\n") "KNOWN_AIR_DIVERGENCES: unknown case '" (xat-trunc (car (car all)) 60) "'")))))
+    ((null modes) (reverse acc))
+    ((and (equal (car modes) "a64") (equal qemu "")) (xat-rg-filter-air-run (cdr modes) qemu acc))
+    ((xat-rg-air-mode-p (car modes)) (xat-rg-filter-air-run (cdr modes) qemu (cons (car modes) acc)))
+    (t (xat-rg-filter-air-run (cdr modes) qemu acc))))
 
-(def xat-rg-known-check (dir) !fs
-  (let ((r (xat-rg-known-check-loop (xat-rg-known-all dir) dir "")))
-    (if (equal r "") nil r)))
+(def xat-rg-display-modes (modes qemu)
+  (let* ((tail (xat-rg-filter-air-run modes qemu nil))
+         (a (if (xat-rg-has modes "eval") (cons "eval" tail) tail))
+         (b (if (xat-rg-has modes "gc64k") (cons "gc64k" a) a))
+         (c (if (xat-rg-has modes "o2") (cons "o2" b) b)))
+    (if (xat-rg-has modes "o1") (cons "o1" c) c)))
 
-(def xat-run-regress (cfg td) (!io !fs !exec !actors !try)
+(def xat-rg-collect-case-modes (name dmodes res-map errs logs)
+  (if (null dmodes)
+    (cons (xat-first-err (reverse errs)) (reverse logs))
+    (let* ((m (car dmodes))
+           (r (get res-map (cat name ":" m))))
+      (if (null r)
+        (let ((me (cat "regress " name " [" m "]: missing worker result")))
+          (xat-rg-collect-case-modes name (cdr dmodes) res-map (cons me errs) logs))
+        (xat-rg-collect-case-modes name (cdr dmodes) res-map
+          (cons (car r) errs)
+          (if (null (cdr r)) logs (cons (cdr r) logs)))))))
+
+(def xat-rg-finish-specs (specs res-map qemu npass errs kn) !io
+  (if (null specs)
+    (list npass errs kn)
+    (let* ((sp (car specs))
+           (name (at sp 1))
+           (modes (at sp 3))
+           (prep-err (at sp 8)))
+      (if (not (null prep-err))
+        (xat-rg-finish-specs (cdr specs) res-map qemu npass
+          (cat errs (if (equal errs "") "" "\n") prep-err) kn)
+        (let* ((dmodes (xat-rg-display-modes modes qemu))
+               (res (xat-rg-collect-case-modes name dmodes res-map nil nil))
+               (e (car res))
+               (kn2 (xat-rg-print-lines (cdr res) kn)))
+          (if (null e)
+            (xat-rg-finish-specs (cdr specs) res-map qemu (fx+ npass 1) errs kn2)
+            (xat-rg-finish-specs (cdr specs) res-map qemu npass
+              (cat errs (if (equal errs "") "" "\n") e) kn2)))))))
+
+;; Aggregate Phase 23 results in deterministic sorted order, printing [SKIP] / lines / [PASS].
+(def xat-rg-aggregate (prep res-map td t0) (!io !fs)
+  (let* ((specs (at prep 1))
+         (qemu (at prep 3))
+         (kerr (at prep 4))
+         (_qsk (if (equal qemu "") (xat-skip "qemu-aarch64" "regress a64" td) nil))
+         (res (xat-rg-finish-specs specs res-map qemu 0 "" 0))
+         (n (car res))
+         (kn (nth 2 res))
+         (errs0 (nth 1 res))
+         (errs (if (null kerr) errs0 (cat errs0 (if (equal errs0 "") "" "\n") kerr))))
+    (cond
+      ((not (equal errs "")) errs)
+      ((fx= n 0) "Regress: 0 cases passed")
+      (t
+       (progn
+         (print (cat "  [PASS] Regress (" (str (xat-ms-since t0)) " ms): "
+                     (str n) " tests/regress cases (-O1/-O2/GC64K/eval + AIR modes air,air-o2,m4b,a64 per header) OK; "
+                     (str kn) " KNOWN AIR divergences (not PASS, see KNOWN_AIR_DIVERGENCES)"))
+         nil)))))
+
+(def xat-run-regress (cfg td) (!io !fs !net !exec !actors !try)
   (let* ((t0 (sys-time-ns))
-         (dir (get cfg "regress-dir"))
          (comp (get cfg "compiler"))
          (eval-bin (get cfg "eval"))
-         (jobs (get cfg "jobs")))
-    (if (null (sys-stat dir))
-      (cat "Regress: corpus directory '" dir "' missing (required in-repo test input)")
-      (let* ((qsk (if (equal (xat-which "qemu-aarch64") "") (xat-skip "qemu-aarch64" "regress a64" td) nil))
-             (entries (sys-readdir dir))
-             (cases (if (fx> jobs 1) (xat-rg-collect-files entries nil) nil))
-             (res (cond
-                    ((fx<= jobs 1) (xat-rg-loop comp eval-bin td dir entries 0 "" 0))
-                    ((null cases) (list 0 "" 0))
-                    (t (xat-rg-run-parallel comp eval-bin td dir cases jobs))))
-             (n (car res))
-             (kn (nth 2 res))
-             (kerr (xat-rg-known-check dir))
-             (errs0 (nth 1 res))
-             (errs (if (null kerr) errs0 (cat errs0 (if (equal errs0 "") "" "\n") kerr))))
-        (cond
-          ((not (equal errs "")) errs)
-          ((fx= n 0)
-           (cat "Regress: 0 cases found in '" dir "' (empty corpus is a failure)"))
-          (t
-           (progn
-             (print (cat "  [PASS] Regress (" (str (xat-ms-since t0)) " ms): "
-                         (str n) " tests/regress cases (-O1/-O2/GC64K/eval + AIR modes air,air-o2,m4b,a64 per header) OK; "
-                         (str kn) " KNOWN AIR divergences (not PASS, see KNOWN_AIR_DIVERGENCES)"))
-             nil)))))))
+         (jobs (get cfg "jobs"))
+         (prep (xat-rg-prepare cfg td)))
+    (if (eq (at prep 0) 'err)
+      (at prep 1)
+      (let* ((units (at prep 2))
+             (qemu (at prep 3))
+             (nu (xat-list-len units))
+             (res-map
+               (cond
+                 ((fx= nu 0) (map))
+                 ((fx<= jobs 1)
+                  (let ((dm (xat-dm-start comp td "rg0")))
+                    (xat-rg-serial-loop units dm comp eval-bin qemu td (map))))
+                 (t
+                  (let* ((nw (if (fx< jobs nu) jobs nu))
+                         (pids (xat-rg-spawn-workers (self) comp eval-bin qemu td nw nil)))
+                    (bind (rem pend active) (xat-rg-dispatch-init pids units 0 (map))
+                      (xat-rg-pool-loop rem pend nw (map) active)))))))
+        (xat-rg-aggregate prep res-map td t0)))))
 
 ;;; ============================================================================
 ;;; Section 15: CLI Argument Parser & Exported Standalone Entry Point
@@ -13871,7 +14352,7 @@
       (cons t td)
       (cons nil (cat "Could not create private temp dir: " (xat-trim (nth 2 ex)))))))
 
-(def xat-run-phase-n (n cfg td pexp) (!io !fs !exec !actors !try)
+(def xat-run-phase-n (n cfg td pexp) (!io !fs !net !exec !actors !try)
   (cond
     ((fx= n 0) (values (xat-run-phase0 cfg) pexp))
     ((fx= n 1) (xat-run-phase1 cfg td))
@@ -13930,7 +14411,7 @@
   (let ((sk (xat-read-skips td)))
     (xat-count-lines-loop sk 0 (len sk) 0)))
 
-(def xat-run-phase-list (phases cfg td pexp npass fails nws nps) (!io !fs !exec !actors !try)
+(def xat-run-phase-list (phases cfg td pexp npass fails nws nps) (!io !fs !net !exec !actors !try)
   (if (null phases)
     (list npass (reverse fails) nws nps)
     (let* ((n (car phases))
@@ -13950,7 +14431,7 @@
                (print (cat "  [FAIL] " e))
                (xat-run-phase-list (cdr phases) cfg td pexp2 npass (cons e fails) nws nps)))))))))
 
-(def xat-run-all (n cfg td pexp npass fails nws nps) (!io !fs !exec !actors !try)
+(def xat-run-all (n cfg td pexp npass fails nws nps) (!io !fs !net !exec !actors !try)
   (cond
     ((fx>= n (xat-total-phases)) (list npass (reverse fails) nws nps))
     ((and (fx>= (get cfg "only") 0) (not (fx= n (get cfg "only"))))
@@ -14039,6 +14520,7 @@
           (progn (print "Failed phases:") (xat-print-fails fails))
           nil))
       nil)
+    (xat-dm-kill-leftovers td)
     (sys-exec (list "/bin/rm" "-rf" "--" td) "")
     (cond
       ((fx= (fx+ npass nfail) 0)
@@ -14079,102 +14561,134 @@
                     "--regress-dir" (get cfg "regress-dir"))))
     base))
 
-;; Canonical indices 0..22 correspond to display order:
-;; 0, 1+3, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23.
+;; Canonical indices 0..21 correspond to Phases 0..22 display order:
+;; 0, 1+3, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22.
+;; Phase 23 (Regress) work units are scheduled in the SAME unified worker pool right behind them!
 ;; Dispatch queue is ordered LPT (longest-processing-time-first) to minimize tail latency.
-(def xat-lpt-buckets ()
-  (list (list 8 "9") (list 11 "12") (list 22 "23") (list 4 "5")
-        (list 10 "11") (list 13 "14") (list 2 "2") (list 1 "1,3")
-        (list 20 "21") (list 15 "16") (list 16 "17") (list 17 "18")
-        (list 21 "22") (list 3 "4") (list 5 "6") (list 6 "7")
-        (list 7 "8") (list 9 "10") (list 12 "13") (list 14 "15")
-        (list 18 "19") (list 19 "20") (list 0 "0")))
+(def xat-lpt-phase-buckets ()
+  (list (vec 'phase 2 "2") (vec 'phase 16 "17") (vec 'phase 17 "18") (vec 'phase 4 "5")
+        (vec 'phase 20 "21") (vec 'phase 21 "22") (vec 'phase 13 "14") (vec 'phase 14 "15")
+        (vec 'phase 5 "6") (vec 'phase 9 "10") (vec 'phase 8 "9") (vec 'phase 11 "12")
+        (vec 'phase 18 "19") (vec 'phase 15 "16") (vec 'phase 10 "11") (vec 'phase 0 "0")
+        (vec 'phase 12 "13") (vec 'phase 3 "4") (vec 'phase 1 "1,3") (vec 'phase 19 "20")
+        (vec 'phase 7 "8") (vec 'phase 6 "7")))
 
-(def xat-canonical-specs ()
+(def xat-canonical-specs-22 ()
   (list "0" "1,3" "2" "4" "5" "6" "7" "8" "9" "10" "11" "12"
-        "13" "14" "15" "16" "17" "18" "19" "20" "21" "22" "23"))
+        "13" "14" "15" "16" "17" "18" "19" "20" "21" "22"))
 
-(def xat-phase-worker (parent self-exe base-args td jobs) (!actors !exec !try)
-  (let ((cont (recv-match
-                (nil nil)
-                (job
-                 (let* ((idx (car job))
-                        (spec (cadr job))
-                        (cjobs (if (and (equal spec "23") (fx>= jobs 4)) "2" "1"))
-                        (skip-p (cat td "/w_" (str idx) ".skips"))
-                        (sum-p (cat td "/w_" (str idx) ".sum"))
-                        (w-args (list "--phases" spec "--jobs" cjobs "--worker"
-                                      "--work-dir" (cat td "/c_" (str idx))
-                                      "--skip-out" skip-p "--summary-out" sum-p))
-                        (argv (cons self-exe (xat-append-list base-args w-args)))
-                        (tr (xa-try (lambda () (sys-exec argv ""))))
-                        (res (if (and (vecp tr) (eq (at tr 0) 'ok))
-                               (at tr 1)
-                               (list -1 "" (cat "phase worker exception: " (str (at tr 1)))))))
-                   (send parent (list (self) idx spec (car res) (cadr res) (nth 2 res)))
-                   t)))))
-    (if cont (xat-phase-worker parent self-exe base-args td jobs) nil)))
+;; Unified worker actor: handles both Phase 0..22 subprocess buckets and Phase 23 regress units
+;; in the same pool of `jobs` workers so zero cores sit idle on the tail!
+(def xat-unified-worker (parent wid self-exe base-args comp eval-bin qemu td dm dm-tried) (!actors !fs !net !exec !try)
+  (let ((job (recv)))
+    (cond
+      ((null job) (progn (xat-dm-stop dm) nil))
+      ((eq (at job 0) 'phase)
+       (let* ((idx (at job 1))
+              (spec (at job 2))
+              (skip-p (cat td "/w_" (str idx) ".skips"))
+              (sum-p (cat td "/w_" (str idx) ".sum"))
+              (w-args (list "--phases" spec "--jobs" "1" "--worker"
+                            "--work-dir" (cat td "/c_" (str idx))
+                            "--skip-out" skip-p "--summary-out" sum-p))
+              (argv (cons self-exe (xat-append-list base-args w-args)))
+              (tr (xa-try (lambda () (sys-exec argv ""))))
+              (res (if (and (vecp tr) (eq (at tr 0) 'ok))
+                     (at tr 1)
+                     (list -1 "" (cat "phase worker exception: " (str (at tr 1)))))))
+         (send parent (vec 'ph-ok (self) idx spec (car res) (cadr res) (nth 2 res)))
+         (xat-unified-worker parent wid self-exe base-args comp eval-bin qemu td dm dm-tried)))
+      (t
+       (let* ((need-dm (and (null dm) (not dm-tried) (xat-rg-unit-needs-dm-p job)))
+              (dm2 (if need-dm (xat-dm-start comp td (cat "u" (str wid))) dm))
+              (tried2 (if need-dm t dm-tried))
+              (name (at job 3))
+              (tr (xa-try (lambda () (xat-rg-exec-unit dm2 comp eval-bin qemu td job))))
+              (ok-p (and (vecp tr) (eq (at tr 0) 'ok)))
+              (pairs (if ok-p
+                       (car (at tr 1))
+                       (xat-rg-unit-fail-pairs job (cat "regress " name ": worker exception: " (str (at tr 1))))))
+              (dm3 (if (and ok-p (cdr (at tr 1))) dm2 (progn (if (not ok-p) (xat-dm-stop dm2) nil) nil))))
+         (send parent (vec 'rg-ok (self) name pairs))
+         (xat-unified-worker parent wid self-exe base-args comp eval-bin qemu td dm3 tried2))))))
 
-(def xat-phase-spawn-workers (parent self-exe base-args td jobs n acc) (!actors !exec !try)
+(def xat-unified-spawn-workers (parent self-exe base-args comp eval-bin qemu td n acc) (!actors !fs !net !exec !try)
   (if (fx<= n 0)
     acc
-    (let ((pid (spawn xat-phase-worker (list parent self-exe base-args td jobs))))
+    (let ((pid (spawn xat-unified-worker (list parent n self-exe base-args comp eval-bin qemu td nil nil))))
       (progn
         (monitor pid)
-        (xat-phase-spawn-workers parent self-exe base-args td jobs (fx- n 1) (cons pid acc))))))
-
-(def xat-phase-dispatch-init (pids jobs pend active) !actors
-  (cond
-    ((null pids) (values jobs pend active))
-    ((null jobs)
-     (progn
-       (send (car pids) nil)
-       (xat-phase-dispatch-init (cdr pids) nil pend active)))
-    (t
-     (progn
-       (send (car pids) (car jobs))
-       (xat-phase-dispatch-init (cdr pids) (cdr jobs) (fx+ pend 1) (put active (car pids) (car jobs)))))))
+        (xat-unified-spawn-workers parent self-exe base-args comp eval-bin qemu td (fx- n 1) (cons pid acc))))))
 
 (def xat-phase-crash-msg (job reason)
-  (list nil (car job) (cadr job) -1 "" (cat "phase worker crashed (" (str reason) ")")))
+  (vec 'ph-ok nil (at job 1) (at job 2) -1 "" (cat "phase worker crashed (" (str reason) ")")))
 
-(def xat-phase-fail-queued (rem-jobs reason res-map)
+(def xat-unified-fail-queued (rem-jobs reason ph-map rg-map)
   (if (null rem-jobs)
-    res-map
-    (xat-phase-fail-queued (cdr rem-jobs) reason
-      (put res-map (car (car rem-jobs)) (xat-phase-crash-msg (car rem-jobs) reason)))))
+    (values ph-map rg-map)
+    (let ((job (car rem-jobs)))
+      (if (eq (at job 0) 'phase)
+        (xat-unified-fail-queued (cdr rem-jobs) reason
+          (put ph-map (at job 1) (xat-phase-crash-msg job reason)) rg-map)
+        (let* ((name (at job 3))
+               (msg (cat "regress " name ": not run (all pool workers crashed: " (str reason) ")")))
+          (xat-unified-fail-queued (cdr rem-jobs) reason ph-map
+            (xat-rg-store-pairs rg-map name (xat-rg-unit-fail-pairs job msg))))))))
 
 ;; Workers are monitored: a worker that dies without replying yields a (down pid reason)
-;; message, its bucket is recorded as failed (rc=-1), and the loop can never hang.
-(def xat-phase-pool-loop (rem-jobs pending res-map active) !actors
-  (if (fx<= pending 0)
-    res-map
+;; message, its active job is recorded as failed, and the loop waits until both pending == 0
+;; and alive == 0 so every worker finishes xat-dm-stop before parent cleans up td.
+(def xat-unified-pool-loop (rem-jobs pending alive ph-map rg-map active) !actors
+  (if (and (fx<= pending 0) (fx<= alive 0))
+    (values ph-map rg-map)
     (let ((msg (recv)))
       (cond
         ((and (pairp msg) (eq (car msg) 'down))
          (let* ((wpid (nth 1 msg))
                 (reason (nth 2 msg))
-                (cur (get active wpid)))
+                (cur (get active wpid))
+                (nalive (fx- alive 1)))
            (if (null cur)
-             (xat-phase-pool-loop rem-jobs pending res-map active)
+             (xat-unified-pool-loop rem-jobs pending nalive ph-map rg-map active)
              (let* ((nactive (del active wpid))
-                    (nmap (put res-map (car cur) (xat-phase-crash-msg cur reason)))
                     (npend (fx- pending 1)))
-               (if (and (fx<= npend 0) (pairp rem-jobs))
-                 (xat-phase-pool-loop nil 0 (xat-phase-fail-queued rem-jobs reason nmap) nactive)
-                 (xat-phase-pool-loop rem-jobs npend nmap nactive))))))
-        ((and (pairp msg) (fx= (xat-list-len msg) 6) (pidp (car msg)))
-         (let* ((wpid (car msg))
-                (nmap (put res-map (nth 1 msg) msg))
+               (if (eq (at cur 0) 'phase)
+                 (let ((nph (put ph-map (at cur 1) (xat-phase-crash-msg cur reason))))
+                   (if (and (fx<= npend 0) (pairp rem-jobs))
+                     (bind (fph frg) (xat-unified-fail-queued rem-jobs reason nph rg-map)
+                       (xat-unified-pool-loop nil 0 nalive fph frg nactive))
+                     (xat-unified-pool-loop rem-jobs npend nalive nph rg-map nactive)))
+                 (let* ((name (at cur 3))
+                        (cmsg (cat "regress " name ": worker crashed (" (str reason) ")"))
+                        (nrg (xat-rg-store-pairs rg-map name (xat-rg-unit-fail-pairs cur cmsg))))
+                   (if (and (fx<= npend 0) (pairp rem-jobs))
+                     (bind (fph frg) (xat-unified-fail-queued rem-jobs reason ph-map nrg)
+                       (xat-unified-pool-loop nil 0 nalive fph frg nactive))
+                     (xat-unified-pool-loop rem-jobs npend nalive ph-map nrg nactive))))))))
+        ((and (vecp msg) (fx= (len msg) 7) (eq (at msg 0) 'ph-ok))
+         (let* ((wpid (at msg 1))
+                (nph (put ph-map (at msg 2) msg))
                 (nactive (if (has active wpid) (del active wpid) active)))
            (if (null rem-jobs)
              (progn
                (send wpid nil)
-               (xat-phase-pool-loop nil (fx- pending 1) nmap nactive))
+               (xat-unified-pool-loop nil (fx- pending 1) alive nph rg-map nactive))
              (progn
                (send wpid (car rem-jobs))
-               (xat-phase-pool-loop (cdr rem-jobs) pending nmap (put nactive wpid (car rem-jobs)))))))
-        (t (xat-phase-pool-loop rem-jobs pending res-map active))))))
+               (xat-unified-pool-loop (cdr rem-jobs) pending alive nph rg-map (put nactive wpid (car rem-jobs)))))))
+        ((and (vecp msg) (fx= (len msg) 4) (eq (at msg 0) 'rg-ok))
+         (let* ((wpid (at msg 1))
+                (name (at msg 2))
+                (nrg (xat-rg-store-pairs rg-map name (at msg 3)))
+                (nactive (if (has active wpid) (del active wpid) active)))
+           (if (null rem-jobs)
+             (progn
+               (send wpid nil)
+               (xat-unified-pool-loop nil (fx- pending 1) alive ph-map nrg nactive))
+             (progn
+               (send wpid (car rem-jobs))
+               (xat-unified-pool-loop (cdr rem-jobs) pending alive ph-map nrg (put nactive wpid (car rem-jobs)))))))
+        (t (xat-unified-pool-loop rem-jobs pending alive ph-map rg-map active))))))
 
 (def xat-strip-one-nl (s)
   (let ((n (len s)))
@@ -14235,9 +14749,9 @@
         (let ((syn (cat "Phase bucket " spec " failed unexpectedly (rc=-1)")))
           (print (cat "  [FAIL] " syn))
           (xat-aggregate-buckets (fx+ idx 1) (cdr specs) td res-map npass (cons syn fails-rev) nws nps))
-        (let* ((rc (nth 3 msg))
-               (out (nth 4 msg))
-               (err (nth 5 msg))
+        (let* ((rc (at msg 4))
+               (out (at msg 5))
+               (err (at msg 6))
                (skip-p (cat td "/w_" (str idx) ".skips"))
                (sum-p (cat td "/w_" (str idx) ".sum"))
                (_po (if (equal out "") nil (print (xat-strip-one-nl out))))
@@ -14262,23 +14776,41 @@
               (xat-aggregate-buckets (fx+ idx 1) (cdr specs) td res-map
                                      (fx+ npass c-npass) nfails (fx+ nws c-nws) (fx+ nps c-nps)))))))))
 
-(def xat-run-parallel-phases (cfg td) (!io !fs !exec !actors !try)
-  (let* ((argv0 (car (sys-argv)))
+(def xat-run-parallel-phases (cfg td) (!io !fs !net !exec !actors !try)
+  (let* ((t0-rg (sys-time-ns))
+         (argv0 (car (sys-argv)))
          (self-exe (if (and (stringp argv0) (fx>= (string-find argv0 "/" 0) 0)) argv0 "/proc/self/exe"))
          (base-args (xat-build-worker-base-args cfg))
+         (comp (get cfg "compiler"))
+         (eval-bin (get cfg "eval"))
          (jobs (get cfg "jobs"))
-         (buckets (xat-lpt-buckets))
-         (nb (xat-list-len buckets))
-         (nw (if (fx< jobs nb) jobs nb))
-         (pids (xat-phase-spawn-workers (self) self-exe base-args td jobs nw nil)))
-    (bind (rem pend active) (xat-phase-dispatch-init pids buckets 0 (map))
-      (let ((res-map (xat-phase-pool-loop rem pend (map) active)))
-        (xat-aggregate-buckets 0 (xat-canonical-specs) td res-map 0 nil 0 0)))))
+         (prep (xat-rg-prepare cfg td))
+         (rg-ok (eq (at prep 0) 'ok))
+         (rg-units (if rg-ok (at prep 2) nil))
+         (rg-qemu (if rg-ok (at prep 3) ""))
+         (all-jobs (xat-append-list (xat-lpt-phase-buckets) rg-units))
+         (nj (xat-list-len all-jobs))
+         (nw (if (fx< jobs nj) jobs nj))
+         (pids (xat-unified-spawn-workers (self) self-exe base-args comp eval-bin rg-qemu td nw nil)))
+    (bind (rem pend active) (xat-rg-dispatch-init pids all-jobs 0 (map))
+      (bind (ph-map rg-map) (xat-unified-pool-loop rem pend nw (map) (map) active)
+        (let* ((base-res (xat-aggregate-buckets 0 (xat-canonical-specs-22) td ph-map 0 nil 0 0))
+               (npass0 (car base-res))
+               (fails0 (cadr base-res))
+               (nws0 (nth 2 base-res))
+               (nps0 (nth 3 base-res))
+               (sk0 (xat-skip-count td))
+               (rg-err (if rg-ok (xat-rg-aggregate prep rg-map td t0-rg) (at prep 1))))
+          (if (null rg-err)
+            (list (fx+ npass0 1) fails0 (if (fx> (xat-skip-count td) sk0) (fx+ nws0 1) nws0) nps0)
+            (progn
+              (print (cat "  [FAIL] " rg-err))
+              (list npass0 (xat-append-list fails0 (list rg-err)) nws0 nps0))))))))
 
 (def xat-usage-line ()
   "usage: alien-test [--dir D] [--compiler P] [--eval P] [--linker P] [--cli P] [--regress-dir D] [--only N(0..23)] [--phases LIST] [--jobs N(1..16)] [--work-dir ABS] [--help|-h]\n  defaults: --dir/--regress-dir/tool paths resolve next to this executable (build/ -> repo root) when they exist, else relative to CWD.\n  phase 6 (actors/TCP) needs ALIEN_NODE_COOKIE (16..256 bytes) in the environment; make/run_tests.sh set it, e.g. ALIEN_NODE_COOKIE=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \\n') alien-test")
 
-(def xat-main-run (t0 cfg) (!io !fs !exec !actors !try)
+(def xat-main-run (t0 cfg) (!io !fs !net !exec !actors !try)
   (let ((worker-p (not (null (get cfg "worker")))))
     (if (not worker-p)
       (progn
@@ -14369,7 +14901,7 @@
 (def xat-selected-has-6 (cfg)
   (xat-int-in-list 6 (xat-selected-phases cfg)))
 
-(def xa-cli-main () (!io !fs !exec !actors !try)
+(def xa-cli-main () (!io !fs !net !exec !actors !try)
   (let* ((t0 (sys-time-ns))
          (cfg0 (xat-parse-args (cdr (sys-argv))))
          (cfg (if (null (get cfg0 "bad-arg")) (xat-resolve-defaults cfg0) cfg0)))
