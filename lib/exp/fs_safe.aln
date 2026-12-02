@@ -1,0 +1,132 @@
+;;; lib/exp/fs_safe.aln — Syscall-backed canonical filesystem confinement helpers
+;;;
+;;; Ready for integration once Worker 1 merges fundamental syscalls:
+;;;   sys-lstat, sys-readlink, sys-getcwd (capability: !fs-ro)
+;;;
+;;; Complements pure lexical helpers in `exp.path` with canonical symlink resolution
+;;; across all intermediate directory components and safe directory traversal.
+
+(module exp.fs_safe
+  (import exp.path :as path)
+  (export symlink-p
+          realpath-m
+          resolve-canonical
+          walk-files-safe)
+
+  ;; Tests whether string begins with exact prefix string without copying characters.
+  (def- starts-with ((s str) (prefix str)) -> bool
+    (let ((ns (len s))
+          (np (len prefix)))
+      (if (fx> np ns)
+        nil
+        (equal (sub s 0 np) prefix))))
+
+  ;; Queries file metadata via sys-lstat and checks S_IFLNK bitmask to identify symlinks.
+  (def symlink-p ((p str)) !fs-ro
+    (let ((st (sys-lstat p)))
+      (if (null st)
+        nil
+        ;; S_IFLNK is octal 0120000 = 40960 in decimal; mode is (nth 2 st)
+        (let ((mode (nth 2 st)))
+          (fx= (fxand mode 61440) 40960)))))
+
+  ;; Resolves path segments step-by-step through symlinks from root '/', bounded to 40 hops.
+  (def- realpath-loop ((cur str) (segs list) (hops i64)) !fs-ro
+    (if (fx> hops 40)
+      (cons nil (cat "too many levels of symbolic links: " cur))
+      (if (null segs)
+        (cons t cur)
+        (let* ((seg (car segs))
+               (rem (cdr segs)))
+          (cond
+            ((or (equal seg "") (equal seg "."))
+             (realpath-loop cur rem hops))
+            ((equal seg "..")
+             (let* ((cur-segs (path/split-segments cur))
+                    (parent (if (null (cdr cur-segs)) "/" (cat "/" (string-join (reverse (cdr (reverse cur-segs))) "/")))))
+               (realpath-loop parent rem hops)))
+            (t
+             (let ((next-p (if (equal cur "/") (cat "/" seg) (cat cur "/" seg))))
+               (if (symlink-p next-p)
+                 (let ((target (sys-readlink next-p)))
+                   (if (null target)
+                     (cons nil (cat "cannot readlink: " next-p))
+                     (let ((is-target-abs (and (fx> (len target) 0) (fx= (char-code-at target 0) 47)))
+                           (target-segs (path/split-segments target)))
+                       (if is-target-abs
+                         (realpath-loop "/" (append target-segs rem) (fx+ hops 1))
+                         (realpath-loop cur (append target-segs rem) (fx+ hops 1))))))
+                 (realpath-loop next-p rem hops)))))))))
+
+  ;; Canonicalizes an absolute or relative path, resolving all intermediate symlinks to root.
+  (def realpath-m ((p str)) !fs-ro
+    (let* ((abs-p (if (and (fx> (len p) 0) (fx= (char-code-at p 0) 47))
+                    p
+                    (cat (sys-getcwd) "/" p)))
+           (segs (path/split-segments abs-p)))
+      (realpath-loop "/" segs 0)))
+
+  ;; Validates path confinement against workspace root, resolving symlinks to prevent escapes.
+  (def resolve-canonical ((workspace str) (raw-path str)) !fs-ro
+    (let ((lex (path/resolve-lexical workspace raw-path)))
+      (if (null (car lex))
+        lex
+        (let ((ws-c (realpath-m workspace)))
+          (if (null (car ws-c))
+            ws-c
+            (let ((tgt-c (realpath-m (cdr lex))))
+              (if (null (car tgt-c))
+                tgt-c
+                (let* ((cws (path/strip-trailing-slash (cdr ws-c)))
+                       (ctgt (path/strip-trailing-slash (cdr tgt-c)))
+                       (prefix (if (equal cws "/") "/" (cat cws "/"))))
+                  (if (or (equal ctgt cws) (starts-with ctgt prefix))
+                    (cons t ctgt)
+                    (cons nil (cat "symlink escapes workspace: " raw-path)))))))))))
+
+  ;; Reads directory entries via sys-readdir and initiates traversal loop over non-hidden entries.
+  (def- walk-dir-loop ((cur-dir str) (workspace str) (acc list)) !fs-ro
+    (let ((entries (sys-readdir cur-dir)))
+      (if (null entries)
+        acc
+        (walk-entries-loop entries cur-dir workspace acc))))
+
+  ;; Iterates directory entry list, recursing into confined subdirectories and accumulating files.
+  (def- walk-entries-loop ((entries list) (cur-dir str) (workspace str) (acc list)) !fs-ro
+    (if (null entries)
+      acc
+      (let* ((ent (car entries))
+             (full (if (equal cur-dir "/") (cat "/" ent) (cat cur-dir "/" ent))))
+        (cond
+          ((or (equal ent ".") (equal ent ".."))
+           (walk-entries-loop (cdr entries) cur-dir workspace acc))
+          ((symlink-p full)
+           ;; Verify symlink target stays strictly within workspace
+           (let ((res (resolve-canonical workspace full)))
+             (if (null (car res))
+               (walk-entries-loop (cdr entries) cur-dir workspace acc)
+               (let ((st (sys-stat (cdr res))))
+                 (if (and (not (null st)) (not (null (nth 3 st))))
+                   ;; Directory symlink inside workspace: recurse
+                   (let ((sub-acc (walk-dir-loop full workspace acc)))
+                     (walk-entries-loop (cdr entries) cur-dir workspace sub-acc))
+                   ;; File symlink inside workspace
+                   (walk-entries-loop (cdr entries) cur-dir workspace (cons full acc)))))))
+          (t
+           (let ((st (sys-stat full)))
+             (if (and (not (null st)) (not (null (nth 3 st))))
+               ;; Directory: recurse
+               (let ((sub-acc (walk-dir-loop full workspace acc)))
+                 (walk-entries-loop (cdr entries) cur-dir workspace sub-acc))
+               ;; Regular file
+               (walk-entries-loop (cdr entries) cur-dir workspace (cons full acc)))))))))
+
+  ;; Traverses directory hierarchy collecting regular files while ignoring escaping symlinks.
+  (def walk-files-safe ((dir str) (workspace str)) !fs-ro
+    (let ((canon-dir (resolve-canonical workspace dir))
+          (canon-ws (realpath-m workspace)))
+      (if (null (car canon-dir))
+        canon-dir
+        (if (null (car canon-ws))
+          canon-ws
+          (cons t (walk-dir-loop (cdr canon-dir) (cdr canon-ws) nil)))))))

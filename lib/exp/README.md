@@ -1,0 +1,58 @@
+# Alien Experimental Library Tier (`lib/exp/`)
+
+Per Yariv's guidance (*"be wary of adding too many apis to stdlib. maybe add new apis that aren't super fundamental to some experimental package"*), `lib/exp/` provides an **opt-in experimental package tier** for Alien projects (starting with `muse-alien`).
+
+## Core Invariants
+
+1. **Zero Runtime Bloat**: Code in `lib/exp/` adds ZERO bytes to embedded standard library images, runtime binaries, compiler builtins, or runtime primitives.
+2. **Opt-in via `--lib-dir lib`**: Modules are only loaded when explicitly imported using `(import exp.<name>)` or `(import exp.<name> :as <alias>)` with compiler flag `--lib-dir lib`. Unimported modules are never parsed or compiled.
+3. **Pure & Static Capabilities**: Packages are pure by default, strictly capability-checked (`--caps none` compatible where stated), and extractable to Lean 4 via `alien --lean`.
+4. **Evolving Surface**: APIs in `lib/exp/` may evolve as patterns harden across practical Alien applications before any eventual graduation.
+
+## Available Modules
+
+### `exp.json` (`lib/exp/json.aln`)
+Hardened, pure RFC 8259 JSON parser and serializer:
+- **Capabilities**: Pure, `--caps none` compatible.
+- **Strict RFC 8259 Compliance**:
+  - Rejects leading zeros in integers (`01`, `-01`, `00`).
+  - Rejects digitless exponents (`1e+`, `1e-`, `1e`).
+  - Rejects non-finite floats (`1.2e+999`, `inf`, `nan`).
+  - Rejects unpaired UTF-16 surrogates (`\uD800`, `\uDC00`) while properly decoding valid surrogate pairs (e.g. `\uD83D\uDE00` -> `😀`).
+  - Rejects unescaped control characters (< ASCII 32) in string literals.
+  - Guards against deeply nested structures (> 128 levels).
+- **Safe Field Accessors**:
+  - `get-str`: `(get-str m key fallback) -> str`
+  - `get-int`: `(get-int m key fallback) -> i64` (strictly guards 61-bit fixnum range `[-1152921504606846976, 1152921504606846975]` so arbitrary-precision bignums never trigger `-> i64` runtime overflow).
+  - `get-bool`: `(get-bool m key fallback) -> bool`
+- **Safe Serializer**:
+  - `stringify`: serializes maps, vectors, strings, numbers, booleans, and nulls. Safely converts non-finite floats to `null` per standard JSON practice.
+- **Value Helpers**:
+  - `json-null`, `json-true`, `json-false`
+  - `json-null-p`, `json-true-p`, `json-false-p`, `json-bool-p`
+
+### `exp.path` (`lib/exp/path.aln`)
+Pure lexical path manipulation and workspace confinement:
+- **Capabilities**: 100% pure, `--caps none` compatible, mechanically extractable to Lean 4 via `alien --lean`.
+- **Pure Lexical Helpers**:
+  - `strip-trailing-slash`: strips trailing `/` characters (preserves root `/` cleanly).
+  - `split-segments`: splits path into non-empty segment strings.
+  - `normalize-lexical`: canonicalizes `.`, `..`, and repeated slashes without filesystem access.
+  - `segs-safe-p`: verifies relative segments never escape starting depth.
+  - `segs-safe-root-p`: checks segments against root depth 0.
+  - `resolve-lexical`: resolves path against workspace; rejects empty workspace, empty path, embedded NUL bytes, and `..` directory traversal escapes. Handles root `/` workspace cleanly.
+
+### `exp.jsonl` (`lib/exp/jsonl.aln`)
+Pure JSON Lines (JSONL) parser and formatter:
+- **Capabilities**: Pure, `--caps none` compatible.
+- **Features**:
+  - `parse-lines`: parses multi-line JSONL string into a list of parsed JSON values with 1-based line numbers in error messages.
+  - `parse-lines-recover`: lenient parser for streaming / append-only logs (e.g. agent turn logs). If an unexpected process termination causes a truncated tail on the final non-empty line, preceding valid records are recovered and the truncated tail string is returned via `(values (cons t records) tail-str)`. Corruption on interior lines returns standard 1-based line errors.
+  - `encode-line`: serializes value to JSON and appends `\n`.
+  - `encode-lines`: serializes list of values into multi-line JSONL string.
+
+### `exp.fs_safe` (`lib/exp/fs_safe.aln`)
+Syscall-backed confinement and traversal companion:
+- **Status**: Ready for integration once Worker 1 merges `sys-lstat`, `sys-readlink`, and `sys-getcwd`.
+- **Capabilities**: `!fs-ro`.
+- **Functions**: `symlink-p`, `realpath-m`, `resolve-canonical`, `walk-files-safe`.

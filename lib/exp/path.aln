@@ -1,0 +1,176 @@
+;;; lib/exp/path.aln — Pure lexical path manipulation and workspace confinement
+;;;
+;;; 100% pure, --caps none compatible, mechanically extractable to Lean 4.
+;;; All path resolution is lexical: no filesystem access, no symlink resolution,
+;;; no syscalls. Guaranteed safe under static capability restrictions.
+
+(module exp.path
+  (export strip-trailing-slash
+          split-segments
+          normalize-lexical
+          segs-safe-p
+          segs-safe-root-p
+          resolve-lexical
+          starts-with-p)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Internal character and string helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Checks byte-by-byte for ASCII NUL (0), returning true if found or nil at end of string.
+  (def- has-nul-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      nil
+      (if (fx= (char-code-at s i) 0)
+        t
+        (has-nul-loop s (fx+ i 1) n))))
+
+  ;; Scans string for embedded NUL characters to prevent path truncation attacks.
+  (def- has-nul-p ((s str)) -> bool
+    (has-nul-loop s 0 (len s)))
+
+  ;; Tests whether string begins with exact prefix string without copying characters.
+  (def starts-with-p ((s str) (prefix str)) -> bool
+    (let ((ns (len s))
+          (np (len prefix)))
+      (if (fx> np ns)
+        nil
+        (equal (sub s 0 np) prefix))))
+
+  ;; Accumulates remaining list items separated by delimiter into target string.
+  (def- join-loop ((parts list) (sep str) (acc str)) -> str
+    (if (null parts)
+      acc
+      (join-loop (cdr parts) sep (cat acc sep (car parts)))))
+
+  ;; Joins a list of path segment strings using a delimiter string without trailing separator.
+  (def- join-parts ((parts list) (sep str)) -> str
+    (if (null parts)
+      ""
+      (join-loop (cdr parts) sep (car parts))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pure lexical path operations
+  ;; ---------------------------------------------------------------------------
+
+  ;; Trims trailing slash characters from string length n, preserving root "/" unchanged.
+  (def- strip-slash-loop ((p str) (n i64)) -> str
+    (if (and (fx> n 1) (fx= (char-code-at p (fx- n 1)) 47))
+      (strip-slash-loop p (fx- n 1))
+      (if (fx= n (len p))
+        p
+        (sub p 0 n))))
+
+  ;; Strips trailing slashes from path string, preserving root "/" or returning empty string.
+  (def strip-trailing-slash ((p str)) -> str
+    (let ((n (len p)))
+      (if (fx= n 0)
+        ""
+        (strip-slash-loop p n))))
+
+  ;; Scans path string and accumulates non-empty segment substrings separated by '/'.
+  (def- split-segs-loop ((s str) (i i64) (n i64) (start i64) (acc list)) -> list
+    (if (fx>= i n)
+      (if (fx> i start)
+        (reverse (cons (sub s start i) acc))
+        (reverse acc))
+      (if (fx= (char-code-at s i) 47)
+        (let ((nacc (if (fx> i start) (cons (sub s start i) acc) acc)))
+          (split-segs-loop s (fx+ i 1) n (fx+ i 1) nacc))
+        (split-segs-loop s (fx+ i 1) n start acc))))
+
+  ;; Splits a path string into a list of non-empty segment strings separated by slashes.
+  (def split-segments ((p str)) -> list
+    (split-segs-loop p 0 (len p) 0 nil))
+
+  ;; Collapses '.' and '..' components against segment stack, preventing absolute root escapes.
+  (def- norm-loop ((segs list) (is-abs bool) (stack list)) -> list
+    (if (null segs)
+      (reverse stack)
+      (let ((seg (car segs)))
+        (cond
+          ((or (equal seg "") (equal seg "."))
+           (norm-loop (cdr segs) is-abs stack))
+          ((equal seg "..")
+           (if is-abs
+             (if (null stack)
+               (norm-loop (cdr segs) is-abs stack)
+               (norm-loop (cdr segs) is-abs (cdr stack)))
+             (if (and (not (null stack)) (not (equal (car stack) "..")))
+               (norm-loop (cdr segs) is-abs (cdr stack))
+               (norm-loop (cdr segs) is-abs (cons ".." stack)))))
+          (t
+           (norm-loop (cdr segs) is-abs (cons seg stack)))))))
+
+  ;; Lexically canonicalizes a path, collapsing '.', '..', and duplicate slashes without I/O.
+  (def normalize-lexical ((p str)) -> str
+    (let ((n (len p)))
+      (if (fx= n 0)
+        "."
+        (let* ((is-abs (fx= (char-code-at p 0) 47))
+               (segs (split-segments p))
+               (res-segs (norm-loop segs is-abs nil)))
+          (if is-abs
+            (if (null res-segs)
+              "/"
+              (cat "/" (join-parts res-segs "/")))
+            (if (null res-segs)
+              "."
+              (join-parts res-segs "/")))))))
+
+  ;; Validates that relative path segments never traverse above starting directory depth.
+  (def segs-safe-p ((segs list) (depth i64)) -> bool
+    (if (null segs)
+      t
+      (let ((seg (car segs)))
+        (cond
+          ((or (equal seg "") (equal seg "."))
+           (segs-safe-p (cdr segs) depth))
+          ((equal seg "..")
+           (if (fx<= depth 0)
+             nil
+             (segs-safe-p (cdr segs) (fx- depth 1))))
+          (t
+           (segs-safe-p (cdr segs) (fx+ depth 1)))))))
+
+  ;; Verifies that relative path segments never escape root level starting from depth 0.
+  (def segs-safe-root-p ((segs list)) -> bool
+    (segs-safe-p segs 0))
+
+  ;; Confines path strictly within workspace root lexically, rejecting escapes and NUL bytes.
+  (def resolve-lexical (workspace raw-path)
+    (let ((ws-stripped (strip-trailing-slash workspace))
+          (n (len raw-path)))
+      (cond
+        ((fx= (len ws-stripped) 0)
+         (cons nil "workspace path must not be empty"))
+        ((has-nul-p ws-stripped)
+         (cons nil "workspace path contains NUL byte"))
+        ((fx= n 0)
+         (cons nil "path must not be empty"))
+        ((has-nul-p raw-path)
+         (cons nil "path contains NUL byte"))
+        (t
+         (let* ((ws (normalize-lexical ws-stripped))
+                (prefix (if (equal ws "/") "/" (cat ws "/"))))
+           (cond
+             ;; Absolute raw-path: must reside under workspace prefix
+             ((fx= (char-code-at raw-path 0) 47)
+              (cond
+                ((equal raw-path ws)
+                 (cons t ws))
+                ((starts-with-p raw-path prefix)
+                 (let* ((rel (sub raw-path (len prefix) n))
+                        (segs (split-segments rel)))
+                   (if (segs-safe-p segs 0)
+                     (cons t (normalize-lexical raw-path))
+                     (cons nil (cat "path escapes workspace: " raw-path)))))
+                (t
+                 (cons nil (cat "path outside workspace: " raw-path)))))
+             ;; Relative raw-path: check segments and join with workspace
+             (t
+              (let ((segs (split-segments raw-path)))
+                (if (segs-safe-p segs 0)
+                  (let ((joined (if (equal ws "/") (cat "/" raw-path) (cat ws "/" raw-path))))
+                    (cons t (normalize-lexical joined)))
+                  (cons nil (cat "path escapes workspace: " raw-path))))))))))))
