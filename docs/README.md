@@ -18,5 +18,6 @@ Start with the [README](../README.md) for highlights, runnable examples, quickst
 
 - **[Benchmarks & Charts](benchmarks.md)** — Auto-updated SVG charts and tables for Edit-Compile-Run latency, steady-state execution, Lean 4 formal verifiability, code/binary footprint, and additional x86-64 performance measurements.
 - **[Benchmark Methodology](../bench/BENCHMARK.md)** — 4-language Mini-Alien benchmark methodology, optimization history, and full records ([`bench/SPEC.md`](../bench/SPEC.md)).
+- **[Rendered Source Views](../src_rendered/)** — Auto-generated human-readable views of the Alien compiler, tools, stdlib, and examples in Python, JavaScript, TypeScript, Rust, Go, and Erlang (`make render-src`).
 - **[Examples](../examples/)** — Runnable `.aln` demos (`hello_pure.aln`, `macros_demo.aln`, `multicore_actors.aln`, `tcp_actors.aln`, `remote_jit_tcp.aln`).
 - **[Bootstrap Guide](../bootstrap/README.md)** — One-time cold Stage-0 C11 bootstrap instructions.

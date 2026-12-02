@@ -26,7 +26,8 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 
 | Target | What it does |
 |---|---|
-| `make all` | Builds `build/alien-compiler` (Stage-2 == Stage-3 fixed point) and all 12 native tools (`build/alien*`). |
+| `make all` | Builds `build/alien-compiler` (Stage-2 == Stage-3 fixed point), all 12 native tools (`build/alien*`), and incrementally re-renders any changed `.aln` source files into `src_rendered/` (pass `NO_RENDER=1` to skip rendering). |
+| `make render-src` | Incrementally re-renders changed modular `.aln` files (`src/xa_*.aln` excluding `xa_compiler_all.aln`, `tools/xa_*.aln`, `lib/*.aln`, `examples/*.aln`) into `src_rendered/{py,js,ts,rust,go,erlang}/` via `scripts/render-src.sh` (`RENDER_JOBS=4` default). |
 | `make compiler` | Builds `build/alien-compiler` from `src/xa_compiler_all.aln`, verifying exact byte-for-byte **Stage-2 == Stage-3**. Uses a SHA-256-checked `.build_cache` entry when present; pass `NO_CACHE=1` to bypass the cache and re-verify the fixed point. |
 | `make compiler-fast` | Incremental per-module `.xao` developer build (`build/alien-compiler-fast`) via `build/alien-link`. Uses `XAO_CACHE_DIR` (default `~/.cache/alien-xao`) and `XAO_WORKERS` (default `4`). |
 | `make tools` | Builds all 12 self-hosted native tools: `alien`, `alien-link`, `alien-eval`, `alien-air-eval`, `alien-opt`, `alien-test`, `alien-lean`, `alien-verify`, `alien-render`, `alien-fuzz`, `alien-ir-verify`, `alien-fmt`. |
@@ -184,14 +185,14 @@ The unified driver (`tools/xa_cli.aln`) wraps compilation, JIT, sandboxing, opti
 | `--verify-native` | Verify pure compilation + zero-dependency native certifying verifier (`alien-verify`). |
 | `--native` | Use native verifier backend with `--verify` (alias for `--verify-native`). |
 | `--lean` | Extract pure Alien `--file` to Lean 4 via `alien-lean`. |
-| `--render <py\|js\|ts\|rust\|compact>` | Render `--file` to human-readable Python/JS/TS/Rust or compact 1-token Alien via `alien-render`. |
+| `--render <py\|js\|ts\|rust\|go\|erl\|compact>` | Render `--file` to human-readable Python/JS/TS/Rust/Go/Erlang (with `;;` docblocks preserved) or compact 1-token Alien via `alien-render`. |
 | `--fmt` | Format/flatten `--file` (`let`->`let*`, `->>`, `cond`, `and`/`or`) via `alien-fmt`. |
 | `--fmt-in-place`, `-i` | Format `--file` in place (implies `--fmt`; requires a regular file). |
 | `--fmt-check` | Check if `--file` needs formatting (implies `--fmt`; exits non-zero on diff). |
 | `--expand-macros`, `--macroexpand` | Expand pure `defmacro` forms in `--file` via native sandbox (stdout or `--out <path>`). |
 | `--emit-air` | Emit verified AIR-H IR for `--file` (stdout or `--out <path>`). |
 | `--emit-air-l` | Emit verified AIR-L IR for `--file` (stdout or `--out <path>`). |
-| `--setup-git-diff <py\|js\|ts\|rust>` | Configure Git `diff.alien.textconv` + `.gitattributes` atomically. |
+| `--setup-git-diff <py\|js\|ts\|rust\|go\|erl>` | Configure Git `diff.alien.textconv` + `.gitattributes` atomically. |
 
 ### Backend, Optimization, Verification & Output Flags
 
@@ -422,28 +423,44 @@ build/alien-render --file app.aln --lang rust --annotate --out app_review.rs --s
   - `js` (`javascript`) — JSDoc JavaScript
   - `ts` (`typescript`) — TypeScript
   - `rust` (`rs`) — Rust-style view
+  - `go` (`golang`) — `gofmt`-clean Go with sealed-interface ADTs, generics, and multi-value returns
+  - `erl` (`erlang`) — Idiomatic Erlang with `-module`/`-export`/`-record`, tagged-tuple ADTs, single-assignment scoping, and native `spawn`/`!`/`receive ... after` actors
   - `compact` (`alien`) — Canonical 1-token Alien (`--render compact` only canonicalizes provably identical aliases)
-- **Options**: `--annotate` emits original Alien signature comments (`# Alien:` / `// Alien:` / `; Alien:`) above top-level definitions; `--stats` prints renderer statistics; `--self-test` runs Python `ast.parse`, Node `--check`, and compact round-trip checks (skipping missing optional runtimes with `[SKIP]`).
+- **Docblock preservation**: All six human targets automatically preserve contiguous Alien `;;` docblock comments directly above top-level and module-level declarations as native doc comments (`#` in Python, `/** ... */` in JS/TS, `///` in Rust, `//` in Go, `%%` in Erlang), while ignoring file banners and `;;; ====` section dividers.
+- **Options**: `--annotate` emits original Alien signature comments (`# Alien:` / `// Alien:` / `% Alien:` / `; Alien:`) above top-level definitions; `--stats` prints renderer statistics; `--self-test` runs Python `ast.parse`, Node `--check`, `gofmt -e`, `erlc` (when present), structural Erlang, docblock, and compact round-trip checks (skipping missing optional tools with `[SKIP]`).
 
 ### Semantics-Preserving Review Helpers
 
-Rendered Python/JS/TS/Rust preserves Alien's exact evaluation semantics for code review (including generic `data`/`struct`, inline modules, `par-let`/`future`/`pmap-vec`/`pfold`, `!caps`/`!dyn`/`!unique`, inline refinements, and contracts):
+Rendered Python/JS/TS/Rust/Go/Erlang preserves Alien's exact evaluation semantics for code review (including generic `data`/`struct`, inline modules, `par-let`/`future`/`pmap-vec`/`pfold`, `!caps`/`!dyn`/`!unique`, inline refinements, and contracts):
 
-- **Truthiness (`al_truthy`)**: Only `nil` is falsy (`0`, `""`, and empty containers are truthy).
+- **Truthiness (`al_truthy` / `alTruthy`)**: Only `nil` is falsy (`0`, `""`, and empty containers are truthy).
 - **Floored integer division (`al_div`, `al_mod`)**: `/` and `mod` match Alien's floored division semantics rather than host truncation.
 - **Structural equality (`al_equal`)**: Preserves structural `equal` comparisons.
 - **Negative indexing**: `at` and `vec-ref` preserve negative-index access.
 - **61-bit fixnum wrap (`al_wrap`)**: `fx+`, `fx-`, `fx*`, and `fxshl` wrap at 61 bits.
 - **Collision-free identifiers**: Distinct Alien identifiers never collapse under sanitization (e.g. `foo-bar` and `foo_bar` render as `foo_bar` and `foo_bar_2`).
-- **Float literals**: Rendered as native host float literals in `py`/`js`/`ts`/`rust` and preserved verbatim in `compact`.
+- **Float literals**: Rendered as native host float literals in `py`/`js`/`ts`/`rust`/`go`/`erl` (with helper constants for non-finite values where required) and preserved verbatim in `compact`.
+
+### Incremental `src_rendered/` Multi-Language Views (`make render-src`)
+
+`scripts/render-src.sh` (pure POSIX `sh`, invoked automatically by `make all` unless `NO_RENDER=1`, or directly via `make render-src`) keeps `src_rendered/{py,js,ts,rust,go,erlang}/` synchronized with every modular `.aln` source file (`src/xa_*.aln` excluding assembled `src/xa_compiler_all.aln`, `tools/xa_*.aln`, `lib/*.aln`, and `examples/*.aln`):
+
+```bash
+make render-src                                            # incremental rerender (RENDER_JOBS=4)
+sh scripts/render-src.sh --force -j 8                      # force full rerender across all 6 languages
+sh scripts/render-src.sh --langs "py go erlang"            # render a subset of languages
+NO_RENDER=1 make all                                       # skip src_rendered/ during build
+```
+
+Change detection hashes both the source `.aln` file and `build/alien-render` into `.build_cache/render-stamps/`, skipping unchanged files and atomically rewriting only modified ones.
 
 ### Git Human-Readable Diffs (`--setup-git-diff`)
 
-Configure Git so `git diff` renders `.aln` changes in Python, JS, TS, or Rust automatically:
+Configure Git so `git diff` renders `.aln` changes in Python, JS, TS, Rust, Go, or Erlang automatically:
 
 ```bash
 build/alien --setup-git-diff py --dry-run   # preview config + .gitattributes changes
-build/alien --setup-git-diff py             # apply atomically (also accepts js, ts, rust)
+build/alien --setup-git-diff py             # apply atomically (also accepts js, ts, rust, go, erl)
 ```
 
 `--setup-git-diff` updates Git `diff.alien.textconv` and `.gitattributes` atomically in one command, recording the **canonical absolute path** of `alien-render`.
@@ -513,7 +530,7 @@ All 12 native tools are written in pure-by-default Alien, compile to zero-libc s
 | `alien-opt` | `tools/xa_opt.aln` | Proof-carrying parallel E-Graph AST optimizer: `--file <in.aln>`, `--out <out.aln>`, `--emit-lean-proof <out.lean>`, `--laws <laws.aln>`, `--iters <N>` (default `4`), `--node-cap <N>` (default `250`), `--stats`, `--list-builtin-laws`, `--list-builtin-law-definitions`, `--self-test`. |
 | `alien-lean` | `tools/xa_lean.aln` | Mechanized pure Alien -> Lean 4 extractor: `--file <in.aln>`, `--out <out.lean>`, `--module <Name>` (default `AlienExtracted`), `--lean <path>`, `--jobs <1..16>` (default `6`), `--stats`, `--self-test`. |
 | `alien-verify` | `tools/xa_verify.aln` | Zero-dependency native certifying formal verifier (0 Lean, 0 Python, 0 libc): `--file <path>`, `--equiv-orig <orig.aln>`, `--json`, `--stats`, `--self-test`. |
-| `alien-render` | `tools/xa_render.aln` | Code-review & compact Alien renderer: `--file <in.aln>` (or positional), `--lang py\|python\|js\|javascript\|ts\|typescript\|rust\|rs\|compact\|alien`, `--out <file>`, `--annotate`, `--stats`, `--self-test`. |
+| `alien-render` | `tools/xa_render.aln` | Code-review & compact Alien renderer (with `;;` docblock preservation): `--file <in.aln>` (or positional), `--lang py\|python\|js\|javascript\|ts\|typescript\|rust\|rs\|go\|golang\|erl\|erlang\|compact\|alien`, `--out <file>`, `--annotate`, `--stats`, `--self-test`. |
 | `alien-fmt` | `tools/xa_fmt.aln` | Comment-preserving formatter, macro folder & discoverer: `-i`/`--in-place`, `--check`, `--no-letstar`, `--no-thread`, `--no-cond`, `--no-and`, `--fold-macros`, `--fold-discovered`, `--discover-macros`, `--discover-higher-order`, `--discover-prefix <pfx>`, `--discover-min-gain <n>`, `--discover-max <n>`, `--self-test`. |
 | `alien-eval` | `tools/xa_eval_ext.aln` | Self-hosted reference evaluator/interpreter: `--eval-file <path>` (`--call <fn>`, `--args <sexp>`, `--raw`), `--eval <expr>`, `--self-test`. |
 | `alien-ir-verify` | `tools/xa_ir_verify.aln` | Live IR + AIR/MIR CFG verifier & exhaustive opcode (`0..139 + R5 140..150`) encoder cross-checker: `--file <aln>`, `--o1`, `--o2`, `--air`, `--air-file <dump>`, `--ir-file <ir>`, `--check-encoder`, `--compiler <path>`, `--verbose`/`-v`, `--self-test`. |

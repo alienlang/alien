@@ -30,11 +30,11 @@ comp_sha() { _cid=$$(stat -Lc '%d.%i.%s.%y.%z' -- "$$1" 2>/dev/null | tr ' :+/' 
 .PHONY: all check deps compiler compiler-fast tools render-src test fuzz verify examples bench update-bench-docs bootstrap assemble air-m2-selftest air-m3-selftest air-m4a-selftest air-m4b-selftest air-m5a-selftest air-m5b-selftest check-deps setup-deps clean clean-cache
 
 all: build/alien-compiler tools
-	@if [ "$(NO_RENDER)" = "0" ]; then RENDER_BIN=build/alien-render sh scripts/render-src.sh -j "$(RENDER_JOBS)"; fi
+	@if [ "$(NO_RENDER)" = "0" ]; then RENDER_BIN=build/alien-render STAMP_DIR="$(BUILD_CACHE_DIR)/render-stamps" sh scripts/render-src.sh -j "$(RENDER_JOBS)"; fi
 
 # Incrementally render all modular .aln sources to py/js/ts/rust/go/erlang under src_rendered/
 render-src: build/alien-render
-	@RENDER_BIN=build/alien-render sh scripts/render-src.sh -j "$(RENDER_JOBS)"
+	@RENDER_BIN=build/alien-render STAMP_DIR="$(BUILD_CACHE_DIR)/render-stamps" sh scripts/render-src.sh -j "$(RENDER_JOBS)"
 
 build:
 	@mkdir -p build

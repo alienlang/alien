@@ -1841,16 +1841,19 @@
 
 ;; ---- Source Docblock Scanner (depth 0 top-level + depth 1 inside top-level modules) ----
 
+;; Advance past leading `;` comment delimiters so extracted docblock text begins at the comment body.
 (def xar-doc-strip-semi (s i end)
   (if (and (fx< i end) (fx= (at s i) 59))
     (xar-doc-strip-semi s (fx+ i 1) end)
     i))
 
+;; Trim trailing CR bytes from CRLF comment lines so scanned docblocks stay LF-normalized.
 (def xar-doc-strip-cr (s i end)
   (if (and (fx> end i) (fx= (at s (fx- end 1)) 13))
     (xar-doc-strip-cr s i (fx- end 1))
     end))
 
+;; Detect decorative divider lines (`===`, `---`, `***`, etc.) so section rules never attach as docblocks.
 (def xar-doc-divider-loop (s i n cnt)
   (if (fx>= i n)
     (fx>= cnt 3)
@@ -1862,15 +1865,17 @@
          (xar-doc-divider-loop s (fx+ i 1) n (fx+ cnt 1)))
         (t nil)))))
 
+;; Strip comment delimiters and one optional space from a comment line, resetting pending lines on divider banners.
 (def xar-doc-add-comment-line (src i end pending)
   (let* ((e (xar-doc-strip-cr src i end))
          (s0 (xar-doc-strip-semi src i e))
          (s1 (if (and (fx< s0 e) (fx= (at src s0) 32)) (fx+ s0 1) s0))
          (line (sub src s1 e)))
     (if (xar-doc-divider-loop line 0 (len line) 0)
-      pending
+      nil
       (cons line pending))))
 
+;; Tail-recursively check whether a slice contains only spaces, tabs, or CR bytes for docblock trimming.
 (def xar-doc-blank-loop (s i n)
   (if (fx>= i n)
     t
@@ -1879,27 +1884,32 @@
         (xar-doc-blank-loop s (fx+ i 1) n)
         nil))))
 
+;; Check whether a scanned docblock line is whitespace-only so outer blank lines can be stripped.
 (def xar-doc-blank-line-p (s)
   (xar-doc-blank-loop s 0 (len s)))
 
+;; Drop leading blank lines from an accumulated docblock line list before finalizing it.
 (def xar-doc-trim-head (xs)
   (cond
     ((null xs) nil)
     ((xar-doc-blank-line-p (car xs)) (xar-doc-trim-head (cdr xs)))
     (t xs)))
 
+;; Trim outer blank lines and restore top-to-bottom order for a collected docblock, returning nil if empty.
 (def xar-doc-finalize (pending)
   (let ((t1 (xar-doc-trim-head pending)))
     (if (null t1)
       nil
       (xar-doc-trim-head (reverse t1)))))
 
+;; Finalize pending docblock lines and store them under a form's positional key when non-empty.
 (def xar-doc-put (docmap key pending)
   (let ((lines (xar-doc-finalize pending)))
     (if (null lines)
       docmap
       (put docmap key lines))))
 
+;; Advance past whitespace and comments at docblock-eligible depths, collecting contiguous comment lines and resetting on blank lines.
 (def xar-doc-skip-ws (src i n at-bol pending)
   (if (fx>= i n)
     (values n pending)
@@ -1920,6 +1930,8 @@
         (t
          (values i pending))))))
 
+;; Walk raw Alien source tracking paren depth and top-level `(module ...)` state to index contiguous docblocks
+;; under `t:<idx>` (top-level) and `m:<mod>:<subidx>` (module-level) positional keys.
 (def xar-scan-docblocks-loop (src idx n depth mod-st top-idx sub-idx quoted at-bol pending docmap)
   (let ((collect-p (and (not quoted)
                         (or (fx= depth 0)
@@ -1991,6 +2003,7 @@
                  (t
                   (xar-scan-docblocks-loop src end n depth mod-st top-idx sub-idx nil nil nil docmap)))))))))))
 
+;; Build a positional docblock map from raw Alien source text, returning an empty map for non-string or nil input.
 (def xar-scan-docblocks (src)
   (if (or (null src) (not (stringp src)))
     (map)
@@ -6003,6 +6016,7 @@
          (rm (xar-seed-def-names-loop forms (xar-env-rmap env) lang kw (xar-env-curmod env))))
     (vec rm u1 kw (xar-env-curmod env) (xar-env-aliases env) (xar-env-unqual env))))
 
+;; Decide whether a parsed declaration form accepts an attached docblock (`def*`, `struct`, `defstruct`, `data`, `module`, `defmacro`).
 (def xar-docblock-form-p (f)
   (if (and (pairp f) (symbolp (car f)))
     (let ((hn (str (car f))))
@@ -6017,6 +6031,7 @@
           (equal hn "defmacro")))
     nil))
 
+;; Format sanitized docblock lines with a line-comment prefix (`# ` or `/// `), emitting bare prefixes on blank interior lines.
 (def xar-render-doc-prefix-loop (lines pfx empty-line acc)
   (if (null lines)
     (bytes-concat (reverse acc))
@@ -6026,6 +6041,7 @@
                  (cat pfx clean "\n"))))
       (xar-render-doc-prefix-loop (cdr lines) pfx empty-line (cons ln acc)))))
 
+;; Format interior lines of a multi-line JSDoc comment with ` * ` prefixes while escaping embedded `*/` sequences.
 (def xar-render-doc-jsdoc-body (lines acc)
   (if (null lines)
     (bytes-concat (reverse acc))
@@ -6035,6 +6051,7 @@
                  (cat " * " clean "\n"))))
       (xar-render-doc-jsdoc-body (cdr lines) (cons ln acc)))))
 
+;; Render extracted docblock lines into native comment syntax for Python (`#`), JS/TS (`/** ... */`), Rust (`///`), Go (`//`), or Erlang (`%%`).
 (def xar-render-docblock-lines (lines lang)
   (cond
     ((null lines) "")
@@ -6046,8 +6063,13 @@
        (cat "/**\n" (xar-render-doc-jsdoc-body lines nil) " */\n")))
     ((equal lang "rust")
      (xar-render-doc-prefix-loop lines "/// " "///\n" nil))
+    ((equal lang "go")
+     (xar-render-doc-prefix-loop lines "// " "//\n" nil))
+    ((equal lang "erl")
+     (xar-render-doc-prefix-loop lines "%% " "%%\n" nil))
     (t "")))
 
+;; Look up and render the scanned docblock for an indexed top-level or module-level declaration when present.
 (def xar-render-docblock-for (f docmap doc-pfx idx lang)
   (if (or (null docmap) (fx= (len doc-pfx) 0) (not (xar-docblock-form-p f)))
     ""
@@ -7195,13 +7217,11 @@
        (values (at r 0) (at r 1) (at r 2) (at r 3) (at r 4))))))
 
 ;; Render a parsed program while scanning raw source text first to preserve original type/variant
-;; casing.
+;; casing and positional docblocks across all rendered target languages.
 (def xar-render-program-src (src forms lang annotate)
-  (let ((docmap (cond
-                  ((equal lang "go") (xar-go-scan-docblocks src))
-                  ((equal lang "erl") (xar-erl-scan-docblocks src))
-                  ((equal lang "compact") (map))
-                  (t (xar-scan-docblocks src)))))
+  (let ((docmap (if (equal lang "compact")
+                  (map)
+                  (xar-scan-docblocks src))))
     (xar-render-program-with-cases forms lang annotate (xar-scan-decl-cases src) docmap)))
 
 ;; Render a parsed program without raw source casing metadata.
@@ -7214,12 +7234,14 @@
 
 ;; ---- Indentation, Go String Escaping & UTF-8 Hygiene ----
 
+;; Build tab indentation strings in 4-tab chunks for Go nesting depths beyond the fast-path cache.
 (def xar-go-tabs-loop (n acc)
   (cond
     ((fx<= n 0) (bytes-concat acc))
     ((fx>= n 4) (xar-go-tabs-loop (fx- n 4) (cons "\t\t\t\t" acc)))
     (t (xar-go-tabs-loop (fx- n 1) (cons "\t" acc)))))
 
+;; Return gofmt-style tab indentation for a Go nesting level, fast-pathing depths 0..6.
 (def xar-go-indent (lvl)
   (case lvl
     (0 "")
@@ -7231,11 +7253,13 @@
     (6 "\t\t\t\t\t\t")
     (else (xar-go-tabs-loop lvl nil))))
 
+;; Format a byte as a two-digit Go `\xNN` escape for ASCII control bytes or invalid UTF-8 sequences.
 (def xar-go-hex-byte (cc)
   (cat "\\x"
     (xar-hex-nibble (fxand (fxshr cc 4) 15))
     (xar-hex-nibble (fxand cc 15))))
 
+;; Map ASCII control characters, quotes, and backslashes to canonical Go double-quoted string escapes.
 (def xar-go-esc-ascii (cc)
   (case cc
     (10 "\\n")
@@ -7265,6 +7289,7 @@
               (xar-go-escape-str-loop s (fx+ i 1) n (fx+ i 1)
                 (cons (xar-go-hex-byte cc) acc2)))))))))
 
+;; Wrap a byte string in a lossless Go double-quoted literal, preserving valid UTF-8 and escaping raw bytes.
 (def xar-go-escape-str (s)
   (xar-go-escape-str-loop s 0 (len s) 0 nil))
 
@@ -7287,26 +7312,30 @@
              (xar-go-fix-utf8-loop s (fx+ i 1) n (fx+ i 1)
                (cons "?" (if (fx> i seg) (cons (sub s seg i) acc) acc))))))))))
 
+;; Replace NUL and invalid UTF-8 bytes in rendered Go output with `?` so `gofmt` accepts comments and annotations.
 (def xar-go-fix-utf8 (s)
   (xar-go-fix-utf8-loop s 0 (len s) 0 nil))
 
 ;; ---- Go Keywords, Helper Registry & Injective Identifier Mangling ----
 
+;; Return the set of Go reserved keywords that mangled identifiers must avoid colliding with.
 (def xar-go-kw-map ()
   (xar-list-to-set
     (list "break" "case" "chan" "const" "continue" "default" "defer" "else"
           "fallthrough" "for" "func" "go" "goto" "if" "import" "interface"
           "map" "package" "range" "return" "select" "struct" "switch" "type" "var")))
 
+;; List all `al*` runtime helper functions that the selective Go prelude can emit on demand.
 (def xar-go-helper-names ()
   (list "alSym" "alTruthy" "alAnd" "alOr" "alEq" "alEqual" "alDiv" "alMod" "alWrap"
         "alAt" "alVecRef" "alLen" "alSub" "alInt" "alStr" "alCat"
-        "alCons" "alHead" "alTail" "alIsPair" "alIsVec" "alIsStruct" "alList"
+        "alCons" "alHead" "alTail" "alIsPair" "alIsVec" "alList"
         "alGet" "alPut" "alHas" "alDel" "alApply" "alAssert"
         "alBigInt" "alNaN" "alInf" "alCatchReturn" "alReturnVal"
         "alFuture" "alForce" "alRecv" "alRecvTimeout"
         "alQuasiquote" "alUnquote" "alUnquoteSplice" "alValues"))
 
+;; Return Go predeclared types, constants, builtins, and renderer helpers that user definitions must not shadow.
 (def xar-go-internal-names ()
   (xar-list-to-set
     (xar-append-fast
@@ -7319,6 +7348,7 @@
             "len" "make" "max" "min" "new" "panic" "print" "println" "real" "recover")
       (xar-go-helper-names))))
 
+;; Map Lisp punctuation (`?`, `!`, `+`, `/`, etc.) to readable camelCase tokens for Go identifiers.
 (def xar-go-san-special (cc)
   (case cc
     (63 "P")
@@ -7334,6 +7364,7 @@
     (58 "_")
     (else "_")))
 
+;; Convert raw Alien symbol bytes into lowerCamelCase Go identifier chunks, translating `->` to `to`/`To`.
 (def xar-go-san-loop (s i n cap-next acc)
   (if (fx>= i n)
     (bytes-concat (reverse acc))
@@ -7352,22 +7383,33 @@
         (t
          (xar-go-san-loop s (fx+ i 1) n nil (cons (xar-go-san-special cc) acc)))))))
 
+;; Check whether every byte of a Go identifier candidate is `_` so non-wildcard symbols never collapse to `_`.
+(def xar-go-all-under-p (s i n)
+  (cond
+    ((fx>= i n) t)
+    ((fx= (at s i) 95) (xar-go-all-under-p s (fx+ i 1) n))
+    (t nil)))
+
+;; Ensure a Go identifier is non-empty, not underscore-only, does not start with a digit, and appends `_` on keyword collisions.
 (def xar-go-fix-head (s kw)
-  (let* ((s1 (if (fx= (len s) 0) "_" s))
+  (let* ((s1 (if (or (fx= (len s) 0) (xar-go-all-under-p s 0 (len s))) "v_" s))
          (c0 (at s1 0))
          (s2 (if (and (fx>= c0 48) (fx<= c0 57)) (cat "_" s1) s1)))
     (if (has kw s2) (cat s2 "_") s2)))
 
+;; Sanitize each dot-separated segment of an Alien module path for Go selector formatting.
 (def xar-go-fmt-mod-segs (segs kw acc)
   (if (null segs)
     (reverse acc)
     (xar-go-fmt-mod-segs (cdr segs) kw (cons (xar-go-sanitize-ident (car segs) kw) acc))))
 
+;; Format a dotted Alien module path as a dot-joined sequence of sanitized Go identifiers.
 (def xar-go-fmt-mod-path (modraw kw)
   (let* ((segs (xar-split-dot-loop modraw 0 (len modraw) 0 nil))
          (fsegs (xar-go-fmt-mod-segs segs kw nil)))
     (string-join fsegs ".")))
 
+;; Compute the base lowerCamelCase Go identifier for a raw symbol, preserving qualified `mod/member` paths when valid.
 (def xar-go-sanitize-ident-base (raw kw)
   (if (equal raw "_")
     "_"
@@ -7381,16 +7423,19 @@
           (cat (xar-go-fmt-mod-path pfx kw) "." (xar-go-sanitize-ident mem kw)))
         (xar-go-fix-head (xar-go-san-loop raw 0 n nil nil) kw)))))
 
+;; Look up the injective mangled Go identifier for a symbol, falling back to base sanitization when uncollided.
 (def xar-go-sanitize-ident (raw kw)
   (cond
     ((equal raw "_") "_")
     ((not (null (get kw (cat "mg: " raw)))) (get kw (cat "mg: " raw)))
     (t (xar-go-sanitize-ident-base raw kw))))
 
+;; Convert a raw Alien name to a keyword-safe PascalCase Go identifier for types and generic parameters.
 (def xar-go-pascal-ident (raw kw)
   (let ((base (xar-pascal-loop raw 0 (len raw) t nil)))
     (xar-go-fix-head base kw)))
 
+;; Uppercase an ASCII leading lowercase letter so Go struct fields are exported.
 (def xar-go-ucfirst (s)
   (if (fx= (len s) 0)
     "_"
@@ -7399,12 +7444,14 @@
         (cat (bytes-byte (fx- c0 32)) (sub s 1 (len s)))
         s))))
 
+;; Format an Alien struct or ADT variant field name as an exported PascalCase Go field identifier.
 (def xar-go-field-name (raw kw)
   (let ((base (xar-go-sanitize-ident raw kw)))
     (if (equal base "_")
       "_"
       (xar-go-fix-head (xar-go-ucfirst base) kw))))
 
+;; Collect user-defined function and macro names across top-level and module forms to guard Go predeclared/helper names.
 (def xar-go-user-defs-loop (stk acc)
   (if (null stk)
     acc
@@ -7419,12 +7466,14 @@
          (xar-go-user-defs-loop (xar-append-fast (cddr f) rest) acc))
         (t (xar-go-user-defs-loop rest acc))))))
 
+;; Precompute the set of base Go identifiers in a program so collision suffixes never clash with existing symbols.
 (def xar-go-mangle-bases (names kw acc)
   (if (null names)
     acc
     (xar-go-mangle-bases (cdr names) kw
       (put acc (xar-go-sanitize-ident-base (car names) kw) t))))
 
+;; Assign unique Go identifiers across all symbols, suffixing collisions while allowing unshadowed internal references.
 (def xar-go-mangle-assign (names kw bases taken ov udefs)
   (if (null names)
     (values taken ov)
@@ -7437,6 +7486,7 @@
           (xar-go-mangle-assign (cdr names) kw bases (put taken cand raw)
             (put ov (cat "mg: " raw) cand) udefs))))))
 
+;; Build the per-program Go keyword and injective mangling map preventing symbol, builtin, and helper collisions.
 (def xar-go-build-mangle (forms)
   (let* ((kw00 (put (xar-go-kw-map) "qm-on" t))
          (kw0 (xar-merge-map kw00 (xar-qual-mods-loop forms (map))))
@@ -7444,18 +7494,20 @@
          (bases (xar-go-mangle-bases names kw0 (map)))
          (udefs (xar-go-user-defs-loop forms (map)))
          (inames (xar-go-internal-names))
-         (res0 (xar-list-to-set (xar-go-helper-names)))
+         (res0 (put (xar-list-to-set (xar-go-helper-names)) "_" t))
          (taken0 (xar-mark-internal (map-keys inames) res0))
          (kw1 (xar-mangle-marks-pfx (map-keys inames) "int: " kw0)))
     (bind (taken ov) (xar-go-mangle-assign names kw0 bases taken0 (map) udefs)
       (xar-mangle-marks (map-keys taken) (xar-merge-map kw1 ov)))))
 
+;; Fetch the prebuilt Go mangling/keyword table from the symbol table, falling back to the base keyword set.
 (def xar-go-stbl-kw (stbl)
   (let ((k (if (null stbl) nil (get stbl "__kw_go"))))
     (if (null k) (xar-go-kw-map) k)))
 
 ;; ---- Module Prefixing, Sole-Module Package Name & Env ----
 
+;; Detect when a file consists of a single top-level `(module ...)` form so its name can drive the Go `package` clause.
 (def xar-go-detect-sole-mod (forms)
   (if (and (pairp forms) (null (cdr forms))
            (pairp (car forms)) (symbolp (car (car forms)))
@@ -7464,9 +7516,11 @@
     (string-downcase (str (cadr (car forms))))
     nil))
 
+;; Return the final segment of a dot-split module name list.
 (def xar-go-last-dot-seg (segs)
   (if (null (cdr segs)) (car segs) (xar-go-last-dot-seg (cdr segs))))
 
+;; Filter a module segment down to lowercase ASCII letters, digits, and underscores for a valid Go package name.
 (def xar-go-pkg-clean-loop (s i n acc)
   (if (fx>= i n)
     (bytes-concat (reverse acc))
@@ -7482,6 +7536,7 @@
          (xar-go-pkg-clean-loop s (fx+ i 1) n (cons "_" acc)))
         (t (xar-go-pkg-clean-loop s (fx+ i 1) n acc))))))
 
+;; Derive a valid Go `package` identifier from a sole top-level module, defaulting to `alien` when absent or invalid.
 (def xar-go-pkg-name (sole-mod kw)
   (if (null sole-mod)
     "alien"
@@ -7495,28 +7550,35 @@
         "alien"
         clean))))
 
+;; Check whether a module name is the file's sole top-level module so its declarations omit redundant prefixes.
 (def xar-go-sole-mod-p (mlow stbl)
   (and (not (null mlow)) (not (null stbl)) (equal mlow (get stbl "__go_sole_mod"))))
 
+;; Join sanitized dot-separated module segments with `_` for flattened multi-module Go function prefixes.
 (def xar-go-mod-flat-segs (segs kw acc)
   (if (null segs)
     (string-join (reverse acc) "_")
     (xar-go-mod-flat-segs (cdr segs) kw (cons (xar-go-sanitize-ident (car segs) kw) acc))))
 
+;; Compute the flattened lowercase module prefix placed before `__` for Go functions outside a sole module.
 (def xar-go-mod-flat-pfx (mlow kw)
   (xar-go-mod-flat-segs (xar-split-dot-loop mlow 0 (len mlow) 0 nil) kw nil))
 
+;; Concatenate PascalCase segments of a module path for flattened Go type prefixes.
 (def xar-go-mod-pascal-segs (segs kw acc)
   (if (null segs)
     (bytes-concat (reverse acc))
     (xar-go-mod-pascal-segs (cdr segs) kw (cons (xar-go-pascal-ident (car segs) kw) acc))))
 
+;; Compute the flattened PascalCase module prefix placed before `__` for Go structs and ADTs outside a sole module.
 (def xar-go-mod-pascal-pfx (mlow kw)
   (xar-go-mod-pascal-segs (xar-split-dot-loop mlow 0 (len mlow) 0 nil) kw nil))
 
+;; Create a fresh Go lexical scope environment backed by the symbol table's mangling map.
 (def xar-go-env-empty (stbl)
   (vec (map) (map) (xar-go-stbl-kw stbl) nil (map) (map)))
 
+;; Allocate a collision-free Go local variable name, appending numeric suffixes when shadowing an in-scope or internal name.
 (def xar-go-env-alloc (raw-sym env)
   (let* ((raw (if (symbolp raw-sym) (str raw-sym) "_v"))
          (kw (xar-env-kw env))
@@ -7529,12 +7591,14 @@
          (nused (put used chosen t)))
     (values chosen (vec nrmap nused kw (xar-env-curmod env) (xar-env-aliases env) (xar-env-unqual env)))))
 
+;; Allocate a fresh Go local variable name while keeping `_` intact as Go's blank identifier.
 (def xar-go-env-alloc-wild (raw-sym env)
   (let ((raw (if (symbolp raw-sym) (str raw-sym) "_")))
     (if (equal raw "_")
       (values "_" env)
       (xar-go-env-alloc raw-sym env))))
 
+;; Resolve a type or ADT variant name to its Go PascalCase identifier, applying module prefixes and scanned source casing.
 (def xar-go-lookup-pascal (raw env stbl kw)
   (bind (tmod mem) (xar-resolve-mod-sym raw t env stbl)
     (if (not (null tmod))
@@ -7560,6 +7624,7 @@
                  (base (if (null hit) (xar-pascal-loop raw 0 (len raw) t nil) hit)))
             (xar-go-fix-head base kw)))))))
 
+;; Resolve a symbol reference in Go by checking local bindings, module-qualified targets, and injective mangling in order.
 (def xar-go-env-lookup (raw env stbl)
   (let ((hit (get (xar-env-rmap env) raw)))
     (if hit
@@ -7572,11 +7637,13 @@
               (xar-go-fix-head (cat (xar-go-mod-flat-pfx tmod kw) "__" (xar-go-sanitize-ident mem kw)) kw))
             (xar-go-sanitize-ident raw kw)))))))
 
+;; Mark sanitized imported symbol names as used in the Go scope environment to prevent local shadowing collisions.
 (def xar-go-add-used-idents (ks kw used)
   (if (null ks)
     used
     (xar-go-add-used-idents (cdr ks) kw (put used (xar-go-sanitize-ident (car ks) kw) t))))
 
+;; Update Go scope aliases, unqualified imports, and reserved names from an `(import ...)` form.
 (def xar-go-env-apply-import (env f stbl)
   (if (not (and (pairp (cdr f)) (symbolp (cadr f))))
     env
@@ -7604,6 +7671,7 @@
                (u2 (put u1 (xar-go-sanitize-ident apfx kw) t)))
           (xar-env-with-mod (xar-env-with-used env u2) (xar-env-curmod env) al1 uq1))))))
 
+;; Record flattened Go function names inside a `(module ...)` body as used identifiers so locals never shadow them.
 (def xar-go-collect-mod-flat-defs (forms kw mlow stbl used)
   (if (null forms)
     used
@@ -7621,6 +7689,7 @@
           (xar-go-collect-mod-flat-defs rem kw mlow stbl (put used flat-fn t)))
         (xar-go-collect-mod-flat-defs rem kw mlow stbl used)))))
 
+;; Pre-register top-level and nested module function names in the Go used-identifier set before rendering bodies.
 (def xar-go-collect-top-defs (forms kw curmod stbl used)
   (if (null forms)
     used
@@ -7647,6 +7716,7 @@
                (xar-go-collect-top-defs rem kw curmod stbl u1)))
             (t (xar-go-collect-top-defs rem kw curmod stbl used))))))))
 
+;; Populate the Go lexical rename map with top-level function and macro bindings for calls within the current scope.
 (def xar-go-seed-def-names (forms rmap kw curmod stbl)
   (if (null forms)
     rmap
@@ -7664,6 +7734,7 @@
           (xar-go-seed-def-names (cdr forms) (put rmap raw nm) kw curmod stbl))
         (xar-go-seed-def-names (cdr forms) rmap kw curmod stbl)))))
 
+;; Seed a Go scope environment with top-level definition names and used-identifier reservations before rendering.
 (def xar-go-env-seed-top-defs (forms env stbl)
   (let* ((kw (xar-env-kw env))
          (cm (xar-env-curmod env))
@@ -7671,177 +7742,16 @@
          (rm (xar-go-seed-def-names forms (xar-env-rmap env) kw cm stbl)))
     (vec rm u1 kw cm (xar-env-aliases env) (xar-env-unqual env))))
 
-;; ---- Docblock Extraction (contiguous `;;` comments before top/module decls) ----
-
-(def xar-go-skip-semis (s i n)
-  (if (and (fx< i n) (fx= (at s i) 59))
-    (xar-go-skip-semis s (fx+ i 1) n)
-    i))
-
-(def xar-go-skip-hws (s i n)
-  (if (and (fx< i n) (or (fx= (at s i) 32) (fx= (at s i) 9)))
-    (xar-go-skip-hws s (fx+ i 1) n)
-    i))
-
-(def xar-go-trim-cr (s)
-  (let ((n (len s)))
-    (if (and (fx> n 0) (fx= (at s (fx- n 1)) 13))
-      (sub s 0 (fx- n 1))
-      s)))
-
-;; Detect section banner lines such as `;;; ====` or `;; ----` (3+ = or 4+ - after trim).
-(def xar-go-banner-text-p (txt)
-  (let* ((n (len txt))
-         (p (xar-go-skip-hws txt 0 n)))
-    (or (and (fx<= (fx+ p 3) n)
-             (fx= (at txt p) 61) (fx= (at txt (fx+ p 1)) 61) (fx= (at txt (fx+ p 2)) 61))
-        (and (fx<= (fx+ p 4) n)
-             (fx= (at txt p) 45) (fx= (at txt (fx+ p 1)) 45)
-             (fx= (at txt (fx+ p 2)) 45) (fx= (at txt (fx+ p 3)) 45)))))
-
-(def xar-go-doc-consume-line (line pending)
-  (let* ((ln (xar-go-trim-cr line))
-         (n (len ln))
-         (p (xar-go-skip-semis ln 0 n)))
-    (if (fx< p 2)
-      ;; Single `;` comment does not form a `;;` docblock.
-      nil
-      (let* ((p1 (if (and (fx< p n) (fx= (at ln p) 32)) (fx+ p 1) p))
-             (txt (sub ln p1 n)))
-        (if (xar-go-banner-text-p txt)
-          nil
-          (cons txt pending))))))
-
-(def xar-go-peek-atom (src i n)
-  (let ((p (xar-skip-ws src i n)))
-    (if (fx>= p n)
-      (values "" p)
-      (let ((cc (at src p)))
-        (if (or (fx= cc 40) (fx= cc 41) (fx= cc 34) (fx= cc 39) (fx= cc 96) (fx= cc 44))
-          (values "" p)
-          (let* ((e0 (xar-atom-end src p n p))
-                 (end (if (fx<= e0 p) (fx+ p 1) e0)))
-            (values (sub src p end) end)))))))
-
-(def xar-go-peek-decl-name (src i n)
-  (let ((p (xar-skip-ws src i n)))
-    (cond
-      ((fx>= p n) (values "" p))
-      ((fx= (at src p) 40) (xar-go-peek-atom src (fx+ p 1) n))
-      (t (xar-go-peek-atom src p n)))))
-
-(def xar-go-decl-kind (hlow)
-  (cond
-    ((or (equal hlow "def") (equal hlow "def-") (equal hlow "defun")
-         (equal hlow "defun-local") (equal hlow "defmacro"))
-     "def")
-    ((or (equal hlow "struct") (equal hlow "defstruct")) "struct")
-    ((equal hlow "data") "data")
-    (t nil)))
-
-(def xar-go-scan-docblocks-loop (src i n depth inmod curmod bol pending docs)
-  (if (fx>= i n)
-    docs
-    (let ((cc (at src i))
-          (at-decl-lvl (or (fx= depth 0) (and inmod (fx= depth 1)))))
-      (cond
-        ((or (fx= cc 32) (fx= cc 9) (fx= cc 13))
-         (xar-go-scan-docblocks-loop src (fx+ i 1) n depth inmod curmod bol pending docs))
-        ((fx= cc 10)
-         (let ((npend (if (and bol at-decl-lvl) nil pending)))
-           (xar-go-scan-docblocks-loop src (fx+ i 1) n depth inmod curmod t npend docs)))
-        ((fx= cc 59)
-         (let* ((nl (bytes-find-byte src (fx+ i 1) 10))
-                (eol (if (fx< nl 0) n nl))
-                (nxt (if (fx< nl 0) n (fx+ nl 1)))
-                (npend (if (and bol at-decl-lvl)
-                         (xar-go-doc-consume-line (sub src i eol) pending)
-                         pending)))
-           (xar-go-scan-docblocks-loop src nxt n depth inmod curmod t npend docs)))
-        ((fx= cc 34)
-         (let ((sr (xar-scan-str-fast src (fx+ i 1) n)))
-           (if (null (car sr))
-             docs
-             (xar-go-scan-docblocks-loop src (cadr sr) n depth inmod curmod nil
-               (if at-decl-lvl nil pending) docs))))
-        ((or (fx= cc 39) (fx= cc 96) (fx= cc 44))
-         (let ((step (if (and (fx= cc 44) (fx< (fx+ i 1) n) (fx= (at src (fx+ i 1)) 64)) 2 1)))
-           (xar-go-scan-docblocks-loop src (fx+ i step) n depth inmod curmod nil
-             (if at-decl-lvl nil pending) docs)))
-        ((and (fx= cc 35) (fx< (fx+ i 1) n) (fx= (at src (fx+ i 1)) 40))
-         (xar-go-scan-docblocks-loop src (fx+ i 2) n (fx+ depth 1) inmod curmod nil
-           (if at-decl-lvl nil pending) docs))
-        ((fx= cc 41)
-         (let* ((nd (if (fx<= depth 0) 0 (fx- depth 1)))
-                (ninmod (if (fx= nd 0) nil inmod))
-                (ncurmod (if (fx= nd 0) nil curmod)))
-           (xar-go-scan-docblocks-loop src (fx+ i 1) n nd ninmod ncurmod nil
-             (if (or (fx= nd 0) (and ninmod (fx= nd 1))) nil pending) docs)))
-        ((fx= cc 40)
-         (if (not at-decl-lvl)
-           (xar-go-scan-docblocks-loop src (fx+ i 1) n (fx+ depth 1) inmod curmod nil pending docs)
-           (bind (hd h-end) (xar-go-peek-atom src (fx+ i 1) n)
-             (let ((hlow (string-downcase hd)))
-               (cond
-                 ((and (fx= depth 0) (equal hlow "module"))
-                  (bind (mraw m-end) (xar-go-peek-atom src h-end n)
-                    (let* ((mlow (string-downcase mraw))
-                           (ndocs (if (and (not (null pending)) (fx> (len mlow) 0))
-                                    (put docs (cat "mod:" mlow) (reverse pending))
-                                    docs)))
-                      (xar-go-scan-docblocks-loop src m-end n 1 t mlow nil nil ndocs))))
-                 ((not (null (xar-go-decl-kind hlow)))
-                  (bind (nraw _n-end) (xar-go-peek-decl-name src h-end n)
-                    (let* ((kind (xar-go-decl-kind hlow))
-                           (nlow (string-downcase nraw))
-                           (dkey (if (null curmod)
-                                   (cat "decl:" kind ":" nlow)
-                                   (cat "decl:" curmod "/" kind ":" nlow)))
-                           (ndocs (if (and (not (null pending)) (fx> (len nlow) 0))
-                                    (put docs dkey (reverse pending))
-                                    docs)))
-                      (xar-go-scan-docblocks-loop src (fx+ i 1) n (fx+ depth 1) inmod curmod nil nil ndocs))))
-                 (t
-                  (xar-go-scan-docblocks-loop src (fx+ i 1) n (fx+ depth 1) inmod curmod nil nil docs)))))))
-        (t
-         (let* ((e0 (xar-atom-end src i n i))
-                (end (if (fx<= e0 i) (fx+ i 1) e0)))
-           (xar-go-scan-docblocks-loop src end n depth inmod curmod nil
-             (if at-decl-lvl nil pending) docs)))))))
-
-(def xar-go-scan-docblocks (src)
-  (if (or (null src) (not (stringp src)))
-    (map)
-    (xar-go-scan-docblocks-loop src 0 (len src) 0 nil nil t nil (map))))
-
-(def xar-go-render-doc-lines-loop (lines acc)
-  (if (null lines)
-    (bytes-concat (reverse acc))
-    (let* ((raw (xar-sanitize-comment (car lines) nil))
-           (line (if (fx= (len raw) 0) "//\n" (cat "// " raw "\n"))))
-      (xar-go-render-doc-lines-loop (cdr lines) (cons line acc)))))
-
-(def xar-go-lookup-docblock (stbl curmod kind raw-name)
-  (let ((docs (if (null stbl) nil (get stbl "__go_docs"))))
-    (if (null docs)
-      ""
-      (let* ((nlow (string-downcase raw-name))
-             (key
-               (cond
-                 ((equal kind "mod") (cat "mod:" nlow))
-                 ((null curmod) (cat "decl:" kind ":" nlow))
-                 (t (cat "decl:" curmod "/" kind ":" nlow))))
-             (lines (get docs key)))
-        (if (null lines) "" (xar-go-render-doc-lines-loop lines nil))))))
-
 ;; ---- Go Gradual Type Translation ----
 
+;; Translate a list of Alien type expressions into Go type strings while respecting generic type parameters in scope.
 (def xar-go-render-type-list (tys kw env stbl tpset acc)
   (if (null tys)
     (reverse acc)
     (xar-go-render-type-list (cdr tys) kw env stbl tpset
       (cons (xar-go-render-type-tp (car tys) kw env stbl tpset) acc))))
 
+;; Translate an Alien gradual type (primitives, slices, maps, pairs, funcs, generic ADTs) into Go type syntax.
 (def xar-go-render-type-tp (ty kw env stbl tpset)
   (cond
     ((symbolp ty)
@@ -7906,9 +7816,11 @@
               (cat cname "[" (string-join ts ", ") "]")))))))
     (t "any")))
 
+;; Translate an Alien type expression into Go syntax without active generic type parameters.
 (def xar-go-render-type (ty kw env stbl)
   (xar-go-render-type-tp ty kw env stbl nil))
 
+;; Format a Go function return type, mapping `(values ...)` annotations to native Go multi-return tuple syntax.
 (def xar-go-render-ret-type-tp (ty kw env stbl tpset)
   (if (and (pairp ty) (symbolp (car ty)) (equal (string-downcase (str (car ty))) "values"))
     (let* ((ts (xar-go-render-type-list (cdr ty) kw env stbl tpset nil))
@@ -7919,14 +7831,17 @@
         (t (cat "(" (string-join ts ", ") ")"))))
     (xar-go-render-type-tp ty kw env stbl tpset)))
 
+;; Format a Go function return type without active generic type parameters.
 (def xar-go-render-ret-type (ty kw env stbl)
   (xar-go-render-ret-type-tp ty kw env stbl nil))
 
+;; Check whether a return type annotation is a multi-value `(values ...)` of arity >= 2 for native Go multi-return.
 (def xar-go-multi-ret-ty-p (ty)
   (and (pairp ty) (symbolp (car ty))
        (equal (string-downcase (str (car ty))) "values")
        (fx>= (xar-proper-list-len (cdr ty)) 2)))
 
+;; Build a parenthesized Go multi-return tuple type of `any` slots for unannotated multi-value functions.
 (def xar-go-any-tuple (n acc)
   (if (fx<= n 0)
     (cat "(" (string-join acc ", ") ")")
@@ -7960,6 +7875,7 @@
              (t 0))))
         (t 0)))))
 
+;; Inspect a function body's tail expression to infer multi-return `(values ...)` arity when unannotated.
 (def xar-go-body-values-arity (body)
   (cond
     ((null body) 0)
@@ -7968,11 +7884,13 @@
 
 ;; ---- Go Literals, Quotes, Quasiquote, Conditions & Expressions ----
 
+;; Render an integer literal for Go, wrapping values outside signed 64-bit range in `alBigInt("...")`.
 (def xar-go-int-lit (q)
   (if (or (> q 9223372036854775807) (< q -9223372036854775808))
     (cat "alBigInt(\"" (str q) "\")")
     (str q)))
 
+;; Render an f64 literal for Go, mapping NaN and +/-Inf to zero-import `alNaN()` and `alInf` helpers.
 (def xar-go-f64-lit (x)
   (let ((t0 (str x)))
     (cond
@@ -7981,14 +7899,17 @@
       ((equal t0 "-inf") "alInf(-1)")
       (t t0))))
 
+;; Dispatch numeric literals to the Go integer or floating-point literal renderer.
 (def xar-go-num-lit (x)
   (if (f64p x) (xar-go-f64-lit x) (xar-go-int-lit x)))
 
+;; Fold reversed element expressions into nested `alCons(...)` calls to preserve dotted list tails in Go.
 (def xar-go-fold-cons (ritems tail-str)
   (if (null ritems)
     tail-str
     (xar-go-fold-cons (cdr ritems) (cat "alCons(" (car ritems) ", " tail-str ")"))))
 
+;; Render a quoted list as a Go `[]any{...}` slice literal, falling back to `alCons` chains for dotted tails.
 (def xar-go-render-quote-list (xs acc)
   (cond
     ((null xs)
@@ -7998,6 +7919,7 @@
     (t
      (xar-go-fold-cons acc (xar-go-render-quote xs)))))
 
+;; Render quoted Alien data into Go literals (`nil`, `true`, `alSym`, slices, or dotted `alCons` pairs).
 (def xar-go-render-quote (q)
   (cond
     ((null q) "nil")
@@ -8013,6 +7935,7 @@
        (xar-go-render-quote-list q nil)))
     (t (xar-go-escape-str (format-sexp q)))))
 
+;; Render a quasiquoted list via `alList(...)` or `alCons` chains so embedded unquotes evaluate dynamically.
 (def xar-go-render-qq-list (xs env stbl acc)
   (cond
     ((null xs)
@@ -8023,6 +7946,7 @@
     (t
      (xar-go-fold-cons acc (xar-go-render-qq xs env stbl)))))
 
+;; Render a quasiquoted template into Go expressions, translating unquote and splicing forms to `alUnquote*` helpers.
 (def xar-go-render-qq (q env stbl)
   (cond
     ((null q) "nil")
@@ -8043,6 +7967,7 @@
        (t (xar-go-render-qq-list q env stbl nil))))
     (t (xar-go-escape-str (format-sexp q)))))
 
+;; Parenthesize a Go subexpression when needed so unary operators or calls bind safely.
 (def xar-go-wrap-recv (s)
   (let ((n (len s)))
     (if (fx= n 0)
@@ -8056,12 +7981,14 @@
           (cat "(" s ")")
           s)))))
 
+;; Render each operand of a boolean `and`/`or` condition into Go boolean expressions.
 (def xar-go-render-cond-list (xs env stbl acc)
   (if (null xs)
     (reverse acc)
     (xar-go-render-cond-list (cdr xs) env stbl
       (cons (xar-go-render-cond (car xs) env stbl) acc))))
 
+;; Render an expression in Go boolean context using native `!`/`&&`/`||` and wrapping non-booleans in `alTruthy(...)`.
 (def xar-go-render-cond (expr env stbl)
   (let* ((hn (if (and (pairp expr) (symbolp (car expr))) (str (car expr)) ""))
          (local (not (null (get (xar-env-rmap env) hn))))
@@ -8077,6 +8004,7 @@
        (let ((s (xar-go-render-expr expr env stbl)))
          (if (xar-static-bool-p expr env) s (cat "alTruthy(" s ")")))))))
 
+;; Render value-producing `and`/`or` in Go, using native `&&`/`||` when statically boolean and lazy `alAnd`/`alOr` thunks otherwise.
 (def xar-go-render-andor (hn args env stbl)
   (let ((n (xar-proper-list-len args)))
     (cond
@@ -8090,6 +8018,7 @@
              (rest-s (xar-go-render-andor hn (cdr args) env stbl)))
          (cat (if (equal hn "and") "alAnd(" "alOr(") first-s ", func() any { return " rest-s " })"))))))
 
+;; Map Alien arithmetic, bitwise, and comparison primitives to their corresponding Go infix operator tokens.
 (def xar-go-infix-op (hn)
   (cond
     ((or (equal hn "+") (equal hn "fx+") (equal hn "f64+")) "+")
@@ -8108,15 +8037,18 @@
     ((or (equal hn "=") (equal hn "fx=") (equal hn "f64=")) "==")
     (t nil)))
 
+;; Check whether a Go infix operator is a comparison requiring chained `&&` expansion for 3+ operands.
 (def xar-go-cmp-op-p (op)
   (or (equal op "<") (equal op "<=") (equal op ">") (equal op ">=") (equal op "==")))
 
+;; Expand variadic Alien comparisons into pairwise Go `&&` conjunctions.
 (def xar-go-render-cmp-chain (op vals acc)
   (if (or (null vals) (null (cdr vals)))
     (cat "(" (string-join (reverse acc) " && ") ")")
     (xar-go-render-cmp-chain op (cdr vals)
       (cons (cat "(" (car vals) " " op " " (cadr vals) ")") acc))))
 
+;; Render an Alien infix call in Go, handling 0-ary identities, unary negation, and variadic comparison chains.
 (def xar-go-render-infix-raw (hn args env stbl)
   (let ((op (xar-go-infix-op hn))
         (n (xar-proper-list-len args)))
@@ -8141,12 +8073,14 @@
        (let ((vals (xar-go-render-expr-list args env stbl nil)))
          (cat "(" (string-join vals (cat " " op " ")) ")"))))))
 
+;; Render a Go infix expression, wrapping fixnum arithmetic ops in `alWrap(...)` to preserve 61-bit wrap semantics.
 (def xar-go-render-infix (hn args env stbl)
   (let ((s (xar-go-render-infix-raw hn args env stbl)))
     (if (and (xar-fx-wrap-op-p hn) (fx>= (xar-proper-list-len args) 1))
       (cat "alWrap(" s ")")
       s)))
 
+;; Render a list of argument expressions into Go expression strings, tolerating improper tails.
 (def xar-go-render-expr-list (xs env stbl acc)
   (cond
     ((null xs) (reverse acc))
@@ -8155,6 +8089,7 @@
        (cons (xar-go-render-expr (car xs) env stbl) acc)))
     (t (reverse (cons (xar-go-render-expr xs env stbl) acc)))))
 
+;; Pair alternating key/value Go expressions into `k: v` entries for a Go map literal.
 (def xar-go-render-map-pairs (vals acc)
   (if (null vals)
     (reverse acc)
@@ -8163,6 +8098,7 @@
            (rem (if (pairp (cdr vals)) (cddr vals) nil)))
       (xar-go-render-map-pairs rem (cons (cat k ": " v) acc)))))
 
+;; Render `(map k1 v1 ...)` as a Go `map[any]any{...}` composite literal.
 (def xar-go-render-map-expr (args env stbl)
   (if (null args)
     "map[any]any{}"
@@ -8170,6 +8106,7 @@
            (pairs (xar-go-render-map-pairs vals nil)))
       (cat "map[any]any{" (string-join pairs ", ") "}"))))
 
+;; Format struct or ADT variant constructor arguments as exported `Field: val` Go composite-literal entries.
 (def xar-go-struct-lit-fields (fnames vals kw acc)
   (if (or (null fnames) (null vals))
     (string-join (reverse acc) ", ")
@@ -8177,6 +8114,7 @@
       (xar-go-struct-lit-fields (cdr fnames) (cdr vals) kw
         (cons (cat fnm ": " (car vals)) acc)))))
 
+;; Render an ADT variant constructor call as a Go composite struct literal, naming fields when arity matches.
 (def xar-go-render-adt-lit (hn args env stbl)
   (bind (_ak bk _m _tm) (xar-resolve-adt-var hn env stbl)
     (let* ((kw (xar-env-kw env))
@@ -8191,11 +8129,13 @@
          (cat vname "{" (xar-go-struct-lit-fields fnames vals kw nil) "}"))
         (t (cat vname "{" (string-join vals ", ") "}"))))))
 
+;; Identify special form heads that local variables must not shadow as ordinary Go function calls.
 (def xar-go-special-head-p (hn)
   (or (xar-special-head-p hn)
       (equal hn "quasiquote") (equal hn "unquote") (equal hn "unquote-splicing")
       (equal hn "catch-return") (equal hn "return-val") (equal hn "values")))
 
+;; Detect statement-like compound forms so postcondition wrappers know when to use an IIFE instead of a simple binding.
 (def xar-go-compound-form-p (e)
   (and (pairp e) (symbolp (car e))
        (let ((hn (str (car e))))
@@ -8206,10 +8146,12 @@
              (equal hn "error") (equal hn "catch-return") (equal hn "return-val")
              (equal hn "setq") (equal hn "while") (equal hn "->>")))))
 
+;; Wrap a statement-oriented Alien form in an immediately invoked Go `func() any { ... }()` expression.
 (def xar-go-render-iife (expr env stbl)
   (let ((bstr (xar-go-render-stmts (list expr) "ret" 1 env stbl nil nil)))
     (cat "func() any {\n" bstr "}()")))
 
+;; Render a `(lambda ...)` form as a Go anonymous `func(...) any { ... }` literal with freshly bound parameters.
 (def xar-go-render-lambda-expr (params body env stbl)
   (bind (pnames ptypes has-rest _preqs _uniqs env2) (xar-go-bind-params params env stbl)
     (let* ((pstr (xar-go-fmt-params pnames ptypes has-rest nil))
@@ -8217,6 +8159,7 @@
            (bstr (xar-go-render-stmts b1 "ret" 1 env2 stbl nil nil)))
       (cat "func(" pstr ") any {\n" bstr "}"))))
 
+;; Dispatch symbol-headed call expressions to Go special forms, runtime helpers, ADT constructors, or ordinary function calls.
 (def xar-go-render-builtin-expr (expr env stbl)
   (let* ((hd (car expr))
          (args (cdr expr))
@@ -8353,6 +8296,7 @@
              (vals (xar-go-render-expr-list args env stbl nil)))
          (cat fn "(" (string-join vals ", ") ")"))))))
 
+;; Render any Alien expression in value position to a Go expression string, handling atoms, zero-field ADTs, vectors, and calls.
 (def xar-go-render-expr (expr env stbl)
   (cond
     ((null expr) "nil")
@@ -8378,12 +8322,14 @@
 
 ;; ---- Go Pattern Matching (match / recv-match) ----
 
+;; Compile an `(or p1 p2 ...)` match pattern into a parenthesized Go `||` disjunction of sub-pattern predicates.
 (def xar-go-pat-or (pats scrut env stbl acc)
   (if (null pats)
     (if (null acc) "false" (cat "(" (string-join (reverse acc) " || ") ")"))
     (xar-go-pat-or (cdr pats) scrut env stbl
       (cons (xar-go-pat-cond (car pats) scrut env stbl) acc))))
 
+;; Compile a fixed-length `(list ...)` match pattern into nested Go `alIsPair`/`alHead`/`alTail` checks ending in `== nil`.
 (def xar-go-pat-list (pats scrut env stbl)
   (if (null pats)
     (cat "(" scrut " == nil)")
@@ -8393,6 +8339,7 @@
       (xar-go-pat-list (cdr pats) (cat "alTail(" scrut ")") env stbl)
       ")")))
 
+;; Compile a `(vec ...)` match pattern into a Go `alIsVec` + length check conjoined with indexed element predicates.
 (def xar-go-pat-vec (pats idx n scrut env stbl acc)
   (if (null pats)
     (let ((hdr (cat "alIsVec(" scrut ") && (alLen(" scrut ") == " (str n) ")")))
@@ -8400,6 +8347,7 @@
     (xar-go-pat-vec (cdr pats) (fx+ idx 1) n scrut env stbl
       (cons (xar-go-pat-cond (car pats) (cat "alAt(" scrut ", " (str idx) ")") env stbl) acc))))
 
+;; Compile struct or ADT pattern sub-patterns into type-asserted Go field predicates, eliding trivially true wildcards.
 (def xar-go-pat-struct-fields (sname fields args scrut env stbl acc)
   (if (or (null fields) (null args))
     (reverse acc)
@@ -8408,15 +8356,17 @@
       (xar-go-pat-struct-fields sname (cdr fields) (cdr args) scrut env stbl
         (if (equal sub "true") acc (cons sub acc))))))
 
+;; Compile a struct or ADT variant pattern into a zero-import Go type-assertion check conjoined with any non-trivial field predicates.
 (def xar-go-pat-struct (hn fields args scrut env stbl)
   (let* ((kw (xar-go-stbl-kw stbl))
          (sname (xar-go-lookup-pascal hn env stbl kw))
-         (hdr (cat "alIsStruct(" scrut ", " (xar-go-escape-str sname) ")"))
+         (hdr (cat "func() bool { _, ok := " scrut ".(" sname "); return ok }()"))
          (subs (xar-go-pat-struct-fields sname fields args scrut env stbl nil)))
     (if (null subs)
       hdr
       (cat "(" (string-join (cons hdr subs) " && ") ")"))))
 
+;; Compile a quoted literal pattern into a Go `==` test for scalars/symbols or `alEqual` for compound values.
 (def xar-go-pat-quote-eq (q scrut)
   (cond
     ((null q) (cat "(" scrut " == nil)"))
@@ -8425,6 +8375,7 @@
      (cat "(" scrut " == " (xar-go-render-quote q) ")"))
     (t (cat "alEqual(" scrut ", " (xar-go-render-quote q) ")"))))
 
+;; Compile a single Alien `match` pattern into a Go boolean predicate expression over the scrutinee.
 (def xar-go-pat-cond (pat scrut env stbl)
   (cond
     ((null pat) (cat "(" scrut " == nil)"))
@@ -8468,18 +8419,21 @@
          (t "false"))))
     (t "false")))
 
+;; Collect pattern variable bindings from a `(list ...)` pattern by walking nested `alHead`/`alTail` accessors.
 (def xar-go-pat-collect-list-binds (pats access env stbl acc)
   (if (null pats)
     acc
     (xar-go-pat-collect-list-binds (cdr pats) (cat "alTail(" access ")") env stbl
       (xar-go-pat-collect-binds (car pats) (cat "alHead(" access ")") env stbl acc))))
 
+;; Collect pattern variable bindings from a `(vec ...)` pattern using indexed `alAt(scrut, i)` accessors.
 (def xar-go-pat-collect-vec-binds (pats idx access env stbl acc)
   (if (null pats)
     acc
     (xar-go-pat-collect-vec-binds (cdr pats) (fx+ idx 1) access env stbl
       (xar-go-pat-collect-binds (car pats) (cat "alAt(" access ", " (str idx) ")") env stbl acc))))
 
+;; Collect pattern variable bindings from struct or ADT pattern fields via Go type-asserted field selectors.
 (def xar-go-pat-collect-struct-binds (sname fields args access env stbl acc)
   (if (or (null fields) (null args))
     acc
@@ -8488,6 +8442,7 @@
       (xar-go-pat-collect-struct-binds sname (cdr fields) (cdr args) access env stbl
         (xar-go-pat-collect-binds (car args) facc env stbl acc)))))
 
+;; Walk a `match` pattern and accumulate `(var . access-expr)` pairs for every non-wildcard pattern variable.
 (def xar-go-pat-collect-binds (pat access env stbl acc)
   (cond
     ((or (null pat) (eq pat t) (numberp pat) (f64p pat) (stringp pat)) acc)
@@ -8517,6 +8472,7 @@
          (t acc))))
     (t acc)))
 
+;; Emit Go `:=` (or `_ =`) binding statements for collected pattern variables and return the extended lexical scope.
 (def xar-go-emit-pat-binds (bnds lvl env acc)
   (if (null bnds)
     (values env (bytes-concat (reverse acc)))
@@ -8529,6 +8485,7 @@
                       (cat pad nm " := " aexpr "\n"))))
           (xar-go-emit-pat-binds (cdr bnds) lvl env2 (cons line acc)))))))
 
+;; Pair bound pattern variable names with their accessor expressions to build a Go guard closure's parameter and argument lists.
 (def xar-go-guard-bind-parts (bnds env2 acc-p acc-a)
   (if (null bnds)
     (values (reverse acc-p) (reverse acc-a))
@@ -8537,6 +8494,7 @@
            (ax (cdr b)))
       (xar-go-guard-bind-parts (cdr bnds) env2 (cons (cat nm " any") acc-p) (cons ax acc-a)))))
 
+;; Render a `:when` match guard in Go, wrapping it in an inline `func(...) bool` closure when pattern variables are in scope.
 (def xar-go-render-guard-with-binds (guard bnds env2 stbl)
   (let ((gstr (xar-go-render-cond guard env2 stbl)))
     (if (null bnds)
@@ -8544,6 +8502,7 @@
       (bind (ps as) (xar-go-guard-bind-parts bnds env2 nil nil)
         (cat "func(" (string-join ps ", ") ") bool { return " gstr " }(" (string-join as ", ") ")")))))
 
+;; Emit an `if` / `else if` / `else` chain for Alien `match` clauses with pattern predicates, bindings, and `:when` guards.
 (def xar-go-render-match-clauses (scrut clauses mode lvl env stbl first is-adt multi-ret acc)
   (if (null clauses)
     (if (not (equal mode "void"))
@@ -8600,6 +8559,7 @@
          (let ((p (string-find s "(" 0)))
            (and (fx> p 0) (not (xar-str-contains-p (sub s 0 p) " ")))))))
 
+;; Emit a rendered Go expression as a `return` statement in return mode or a bare call / `_ =` statement in void mode.
 (def xar-go-emit-ret-str (s mode lvl _multi-ret)
   (let ((pad (xar-go-indent lvl)))
     (if (equal mode "void")
@@ -8608,11 +8568,13 @@
         (cat pad "_ = " s "\n"))
       (cat pad "return " s "\n"))))
 
+;; Emit a fallback `return nil` statement for empty return-mode blocks, or empty text in void mode.
 (def xar-go-emit-pass (mode lvl multi-ret)
   (if (equal mode "void")
     ""
     (xar-go-emit-ret-str "nil" mode lvl multi-ret)))
 
+;; Format a single Go local binding as `_ =`, typed `var`, or short `:=` declaration with optional `// !unique` marker.
 (def xar-go-emit-let-line (nm rstr ty-s is-u pad)
   (let ((ucmt (if is-u " // !unique" "")))
     (cond
@@ -8620,6 +8582,7 @@
       ((not (null ty-s)) (cat pad "var " nm " " ty-s " = " rstr ucmt "\n"))
       (t (cat pad nm " := " rstr ucmt "\n")))))
 
+;; Evaluate parallel `let`/`par-let` RHS expressions in the outer scope before allocating fresh Go names for the LHS bindings.
 (def xar-go-let-prep-loop (bnds outer-env env stbl acc)
   (if (null bnds)
     (values (reverse acc) env)
@@ -8634,6 +8597,7 @@
             (xar-go-let-prep-loop (cdr bnds) outer-env env2 stbl
               (cons (vec nm rstr ty-s is-u) acc))))))))
 
+;; Emit prepared `let`/`par-let` variable declarations at the requested Go indentation level.
 (def xar-go-emit-let-bnds (pbnds lvl acc)
   (if (null pbnds)
     (bytes-concat (reverse acc))
@@ -8641,6 +8605,7 @@
            (line (xar-go-emit-let-line (at b 0) (at b 1) (at b 2) (at b 3) (xar-go-indent lvl))))
       (xar-go-emit-let-bnds (cdr pbnds) lvl (cons line acc)))))
 
+;; Emit sequential `let*` bindings in Go, extending the lexical scope after each binding so later RHS forms see earlier names.
 (def xar-go-letstar-emit-loop (bnds lvl env stbl acc)
   (if (null bnds)
     (values env (bytes-concat (reverse acc)))
@@ -8655,6 +8620,7 @@
             (let ((line (xar-go-emit-let-line nm rstr ty-s is-u (xar-go-indent lvl))))
               (xar-go-letstar-emit-loop (cdr bnds) lvl env2 stbl (cons line acc)))))))))
 
+;; Allocate Go target variable names for `mv-let`/`bind` and track whether at least one non-blank variable requires `:=`.
 (def xar-go-mvlet-bind-loop (vars env acc has-nonwild)
   (if (null vars)
     (values (reverse acc) env has-nonwild)
@@ -8663,6 +8629,7 @@
         (xar-go-mvlet-bind-loop (cdr vars) env2 (cons nm acc)
           (or has-nonwild (not (equal nm "_"))))))))
 
+;; Emit a Go multi-value destructuring assignment for `mv-let`/`bind`, unpacking direct `(values ...)` producers cleanly.
 (def xar-go-emit-mvlet (vars prod lvl env stbl)
   (let ((pad (xar-go-indent lvl)))
     (if (or (null vars) (not (xar-proper-list-p vars)))
@@ -8675,6 +8642,7 @@
                       (xar-go-render-expr prod env stbl))))
           (values env2 (cat pad (string-join nms ", ") op rhs "\n")))))))
 
+;; Render nested `(if ...)` trees as flat Go `if` / `else if` / `else` chains, omitting empty `else` blocks in void mode.
 (def xar-go-render-if-chain (tst thn els mode lvl env stbl is-first multi-ret acc)
   (let* ((pad (xar-go-indent lvl))
          (cstr (xar-go-render-cond tst env stbl))
@@ -8695,6 +8663,7 @@
               (els-s (xar-go-render-stmts (list els) mode (fx+ lvl 1) env stbl multi-ret nil)))
          (bytes-concat (reverse (cons (cat pad "}\n") (cons els-s (cons ehdr acc1))))))))))
 
+;; Render `(cond ...)` clauses as Go `if` / `else if` / `else` statements, preserving single-eval test-only clauses.
 (def xar-go-render-cond-chain (clauses mode lvl env stbl is-first multi-ret acc)
   (if (null clauses)
     (cond
@@ -8735,11 +8704,13 @@
                (xar-go-render-cond-chain rem mode lvl env stbl nil multi-ret
                  (cons bstr (cons hdr acc)))))))))))
 
+;; Render a list of `(case ...)` datum keys as comma-separated Go `case` literal expressions.
 (def xar-go-switch-keys-list (ks acc)
   (if (null ks)
     (string-join (reverse acc) ", ")
     (xar-go-switch-keys-list (cdr ks) (cons (xar-go-render-quote (car ks)) acc))))
 
+;; Emit Go `switch` `case`/`default` arms, dropping unreachable clauses after the first `t`/`else` default and filling missing returns.
 (def xar-go-render-switch-clauses (clauses mode lvl env stbl has-def multi-ret acc)
   (if (null clauses)
     (let ((acc2 (if (and (not has-def) (not (equal mode "void")))
@@ -8771,6 +8742,7 @@
                (xar-go-render-switch-clauses (if is-else nil rem) mode lvl env stbl (or has-def is-else) multi-ret
                  (cons bstr (cons lbl acc)))))))))))
 
+;; Render `(case ...)` as a Go `switch`, binding the key to a local variable first so composite literals cannot collide with `{`.
 (def xar-go-render-case-stmt (key clauses mode lvl env stbl multi-ret)
   (let ((kstr (xar-go-render-expr key env stbl))
         (pad (xar-go-indent lvl)))
@@ -8781,6 +8753,7 @@
         (xar-go-render-switch-clauses clauses mode lvl env2 stbl nil multi-ret nil)
         pad "}\n"))))
 
+;; Render `(match ...)` in Go by binding the scrutinee once and emitting the clause `if`/`else if` chain.
 (def xar-go-render-match-stmt (scrut clauses mode lvl env stbl multi-ret)
   (let* ((sstr (xar-go-render-expr scrut env stbl))
          (pad (xar-go-indent lvl))
@@ -8789,6 +8762,7 @@
       (cat pad mv " := " sstr "\n"
         (xar-go-render-match-clauses mv clauses mode lvl env2 stbl t is-adt multi-ret nil)))))
 
+;; Render `(recv-match ...)` in Go using `alRecv()` or `alRecvTimeout(...)` with timeout and message-matching branches.
 (def xar-go-render-recv-match-stmt (clauses mode lvl env stbl multi-ret)
   (bind (pcls has-after to-e abody) (xar-split-recv-clauses clauses nil)
     (let ((pad (xar-go-indent lvl))
@@ -8815,6 +8789,7 @@
                 mstr
                 pad "}\n"))))))))
 
+;; Render a sequence of Alien body forms into Go statements in either `ret` or `void` mode, handling all control and binding forms.
 (def xar-go-render-stmts (stmts mode lvl env stbl multi-ret acc)
   (if (null stmts)
     (bytes-concat (reverse (cons (xar-go-emit-pass mode lvl multi-ret) acc)))
@@ -8934,6 +8909,7 @@
 
 ;; ---- Go Top-Level Forms (def/defun/defmacro, struct/defstruct, data, module, import, export) ----
 
+;; Bind function or lambda parameters into Go scope, collecting Go types, `&rest`/dotted variadic flags, refinements, and `!unique` notes.
 (def xar-go-bind-params-loop (ps env stbl acc-n acc-t acc-p acc-u)
   (let ((kw (xar-env-kw env)))
     (cond
@@ -8966,6 +8942,7 @@
       (t
        (values (reverse acc-n) (reverse acc-t) nil (reverse acc-p) (reverse acc-u) env)))))
 
+;; Bind a parameter list in a fresh local used-set before merging top-level reservations so parameters shadow globals cleanly.
 (def xar-go-bind-params (params env0 stbl)
   (let* ((top-used (xar-env-used env0))
          (param-env0 (xar-env-with-used env0 (map))))
@@ -8975,6 +8952,7 @@
                     (xar-merge-used-loop (map-keys top-used) (xar-env-used env1-raw)))))
         (values pnames ptypes has-rest preqs uniq-ps env1)))))
 
+;; Format bound parameter names and Go types into a parameter list, emitting `...T` for variadic `&rest` parameters.
 (def xar-go-fmt-params (pnames ptypes has-rest acc)
   (if (null pnames)
     (string-join (reverse acc) ", ")
@@ -8986,6 +8964,7 @@
                     (cat nm " " ty))))
       (xar-go-fmt-params (cdr pnames) (cdr ptypes) has-rest (cons entry acc)))))
 
+;; Emit `alAssert(..., kind)` statements for function `requires` preconditions or `ensures` postconditions in Go.
 (def xar-go-render-contract-asserts (exprs kind env stbl acc)
   (if (null exprs)
     (bytes-concat (reverse acc))
@@ -8993,6 +8972,7 @@
            (line (cat "\talAssert(" es ", \"" kind "\")\n")))
       (xar-go-render-contract-asserts (cdr exprs) kind env stbl (cons line acc)))))
 
+;; Emit Go `// kind: expr` comments for `decreases` measures or multi-return `ensures` contracts.
 (def xar-go-render-contract-comments (exprs kind env stbl acc)
   (if (null exprs)
     (bytes-concat (reverse acc))
@@ -9000,20 +8980,20 @@
            (line (cat "\t// " kind ": " es "\n")))
       (xar-go-render-contract-comments (cdr exprs) kind env stbl (cons line acc)))))
 
+;; Render a top-level or module `def`/`defun`/`def-`/`defmacro` as a Go `func` (or `var` constant) with docblocks, contracts, and multi-return.
 (def xar-go-render-defun-env (form kind-tag env0 stbl)
   (let* ((fn-sym (cadr form))
          (params (car (cddr form)))
          (rest (cdr (cddr form)))
          (kw (xar-env-kw env0))
          (cm (xar-env-curmod env0))
-         (doc (xar-go-lookup-docblock stbl cm "def" (str fn-sym)))
          (base-fn (xar-go-sanitize-ident (str fn-sym) kw))
          (fn-name (if (and (not (null cm)) (not (xar-go-sole-mod-p cm stbl)))
                     (xar-go-fix-head (cat (xar-go-mod-flat-pfx cm kw) "__" base-fn) kw)
                     base-fn))
          (mod-ctx (xar-env-to-mod-ctx env0)))
     (if (not (or (null params) (pairp params) (symbolp params)))
-      (cat doc "var " fn-name " = " (xar-go-render-expr params env0 stbl) "\n\n")
+      (cat "var " fn-name " = " (xar-go-render-expr params env0 stbl) "\n\n")
       (bind (has-ret raw-ret has-cap cap-spec reqs0 ens0 decs body)
         (xar-split-defun-parts-ex rest)
         (bind (ret-ty-expr has-rpred rpred)
@@ -9061,23 +9041,27 @@
                             (cat res-bind
                               (xar-go-render-contract-asserts ens "ensures" env-ens stbl nil)
                               "\treturn " res-nm "\n")))))))
-              (cat doc kind-cmt cap-cmt uniq-cmt
+              (cat kind-cmt cap-cmt uniq-cmt
                 "func " fn-name "(" pstr ")" ret-sp " {\n"
                 dec-s req-s bstr "}\n\n"))))))))
 
+;; Convert generic type parameter names to PascalCase Go type parameter identifiers.
 (def xar-go-pascal-tparams (tparams kw acc)
   (if (null tparams)
     (reverse acc)
     (xar-go-pascal-tparams (cdr tparams) kw (cons (xar-go-pascal-ident (car tparams) kw) acc))))
 
+;; Format Go generic type parameter declarations as `[T any, U any]` when non-empty.
 (def xar-go-fmt-tparams-decl (tvars acc)
   (if (null tvars)
     (if (null acc) "" (cat "[" (string-join (reverse acc) ", ") "]"))
     (xar-go-fmt-tparams-decl (cdr tvars) (cons (cat (car tvars) " any") acc))))
 
+;; Format Go generic type argument applications as `[T, U]` when non-empty.
 (def xar-go-fmt-tparams-use (tvars)
   (if (null tvars) "" (cat "[" (string-join tvars ", ") "]")))
 
+;; Prepare deduplicated exported Go field names, constructor param names, and field types, adding `*` on direct self-recursive fields.
 (def xar-go-prep-struct-fields (fields env stbl kw slow tpset acc-fn acc-pn acc-t seen-f)
   (if (null fields)
     (values (reverse acc-fn) (reverse acc-pn) (reverse acc-t))
@@ -9093,30 +9077,33 @@
         (xar-go-prep-struct-fields (cdr fields) env stbl kw slow tpset
           (cons fnm acc-fn) (cons pnm acc-pn) (cons fty acc-t) (put seen-f fnm t))))))
 
+;; Format Go struct field declarations as tab-indented `Field Type` lines.
 (def xar-go-struct-field-lines (fnames ftypes acc)
   (if (null fnames)
     (bytes-concat (reverse acc))
     (xar-go-struct-field-lines (cdr fnames) (cdr ftypes)
       (cons (cat "\t" (car fnames) " " (car ftypes) "\n") acc))))
 
+;; Format constructor parameter declarations as comma-separated `name Type` pairs for Go `make<Struct>` helpers.
 (def xar-go-ctor-params (pnames ftypes acc)
   (if (null pnames)
     (string-join (reverse acc) ", ")
     (xar-go-ctor-params (cdr pnames) (cdr ftypes)
       (cons (cat (car pnames) " " (car ftypes)) acc))))
 
+;; Format struct literal field initializers as comma-separated `Field: param` pairs for Go constructors.
 (def xar-go-ctor-inits (fnames pnames acc)
   (if (null fnames)
     (string-join (reverse acc) ", ")
     (xar-go-ctor-inits (cdr fnames) (cdr pnames)
       (cons (cat (car fnames) ": " (car pnames)) acc))))
 
+;; Render `(struct ...)` / `(defstruct ...)` as a Go `type ... struct` declaration plus a `make*` constructor unless user-defined.
 (def xar-go-render-defstruct-env (form env stbl)
   (bind (_ssym sname-raw tparams) (xar-split-type-hdr (cadr form))
     (let* ((kw (xar-env-kw env))
            (cm (xar-env-curmod env))
            (slow (string-downcase sname-raw))
-           (doc (xar-go-lookup-docblock stbl cm "struct" sname-raw))
            (cname (xar-go-lookup-pascal sname-raw env stbl kw))
            (tvars (xar-go-pascal-tparams tparams kw nil))
            (tdecl (xar-go-fmt-tparams-decl tvars nil))
@@ -9126,8 +9113,8 @@
       (bind (fnames pnames ftypes)
         (xar-go-prep-struct-fields fields env stbl kw slow tpset nil nil nil (map))
         (let* ((tdef (if (null fnames)
-                       (cat doc "type " cname tdecl " struct{}\n\n")
-                       (cat doc "type " cname tdecl " struct {\n"
+                       (cat "type " cname tdecl " struct{}\n\n")
+                       (cat "type " cname tdecl " struct {\n"
                          (xar-go-struct-field-lines fnames ftypes nil)
                          "}\n\n")))
                (make-raw (cat "make-" sname-raw))
@@ -9143,6 +9130,7 @@
                          "}\n\n"))))
           (cat tdef ctor))))))
 
+;; Render each `(data ...)` ADT variant as a Go struct type implementing the parent sum type's unexported marker method.
 (def xar-go-render-data-variants (variants env tname tvars tpset stbl kw acc)
   (if (null variants)
     (bytes-concat (reverse acc))
@@ -9164,19 +9152,19 @@
                         "func (" vname tuse ") " marker " {}\n\n"))))
           (xar-go-render-data-variants (cdr variants) env tname tvars tpset stbl kw (cons vdef acc)))))))
 
+;; Render an algebraic `(data ...)` type as a Go sealed marker interface followed by concrete variant struct types.
 (def xar-go-render-data-env (form env stbl)
   (bind (_tsym tname-raw tparams) (xar-split-type-hdr (cadr form))
     (let* ((kw (xar-env-kw env))
-           (cm (xar-env-curmod env))
-           (doc (xar-go-lookup-docblock stbl cm "data" tname-raw))
            (tname (xar-go-lookup-pascal tname-raw env stbl kw))
            (tvars (xar-go-pascal-tparams tparams kw nil))
            (tpset (xar-tparam-strs-to-set tparams (map)))
            (tdecl (xar-go-fmt-tparams-decl tvars nil))
-           (iface (cat doc "type " tname tdecl " interface {\n\tis" tname "()\n}\n\n"))
+           (iface (cat "type " tname tdecl " interface {\n\tis" tname "()\n}\n\n"))
            (vdefs (xar-go-render-data-variants (cddr form) env tname tvars tpset stbl kw nil)))
       (cat iface vdefs))))
 
+;; Render external `(import ...)` forms as Go comments while eliding imports of inline modules defined in the same file.
 (def xar-go-render-import (args stbl)
   (if (or (null args) (not (symbolp (car args))))
     ""
@@ -9192,17 +9180,18 @@
                        "")))
             (cat "// import " (xar-sanitize-comment (cat mraw ap op) nil) "\n\n")))))))
 
-(def xar-go-render-module-env (form env stbl annotate)
+;; Render a `(module ...)` block in Go by seeding a module-scoped environment and emitting its comment header and flattened body.
+(def xar-go-render-module-env (form env stbl annotate docmap doc-pfx)
   (let* ((mname (str (cadr form)))
          (mlow (string-downcase mname))
          (body (cddr form))
-         (doc (xar-go-lookup-docblock stbl nil "mod" mname))
          (menv0 (xar-env-with-mod (xar-env-with-used (xar-go-env-empty stbl) (xar-env-used env)) mlow (map) (map)))
          (menv (xar-go-env-seed-top-defs body menv0 stbl))
-         (bstr (xar-go-render-top-loop body stbl annotate menv nil)))
-    (cat doc "// module " (xar-sanitize-comment mname nil) "\n\n" bstr)))
+         (bstr (xar-go-render-top-loop body stbl annotate menv docmap doc-pfx 0 nil)))
+    (cat "// module " (xar-sanitize-comment mname nil) "\n\n" bstr)))
 
-(def xar-go-render-top-form (f env stbl annotate)
+;; Dispatch a top-level or module form to its Go renderer, wrapping bare expressions in `func init()` blocks.
+(def xar-go-render-top-form (f env stbl annotate docmap doc-pfx idx)
   (if (and (pairp f) (symbolp (car f)))
     (let* ((hn (str (car f)))
            (flen (xar-proper-list-len f)))
@@ -9231,26 +9220,30 @@
          (cat "// export: " (xar-sanitize-comment (string-join (xar-export-names (cdr f) nil) ", ") nil) "\n\n"))
         ((equal hn "import") (xar-go-render-import (cdr f) stbl))
         ((and (equal hn "module") (fx>= flen 2) (symbolp (cadr f)))
-         (xar-go-render-module-env f env stbl annotate))
+         (let ((cpfx (if (equal doc-pfx "t:") (cat "m:" (str idx) ":") "")))
+           (xar-go-render-module-env f env stbl annotate docmap cpfx)))
         (t
          (cat "func init() {\n" (xar-go-render-stmts (list f) "void" 1 env stbl nil nil) "}\n\n"))))
     (cat "func init() {\n" (xar-go-render-stmts (list f) "void" 1 env stbl nil nil) "}\n\n")))
 
-(def xar-go-render-top-loop (forms stbl annotate env acc)
+;; Walk top-level or module forms in order, applying imports to the scope and prepending positional docblocks and optional `--annotate` lines.
+(def xar-go-render-top-loop (forms stbl annotate env docmap doc-pfx idx acc)
   (if (null forms)
     (bytes-concat (reverse acc))
     (let* ((f (car forms))
            (is-imp (and (pairp f) (symbolp (car f)) (equal (str (car f)) "import")))
            (env2 (if is-imp (xar-go-env-apply-import env f stbl) env))
-           (code (xar-go-render-top-form f env stbl annotate)))
+           (code (xar-go-render-top-form f env stbl annotate docmap doc-pfx idx)))
       (if (and is-imp (fx= (len code) 0))
-        (xar-go-render-top-loop (cdr forms) stbl annotate env2 acc)
-        (let ((ann (if annotate (xar-annotate-line f "go") "")))
-          (xar-go-render-top-loop (cdr forms) stbl annotate env2
-            (cons code (cons ann acc))))))))
+        (xar-go-render-top-loop (cdr forms) stbl annotate env2 docmap doc-pfx (fx+ idx 1) acc)
+        (let ((ann (if annotate (xar-annotate-line f "go") ""))
+              (doc (xar-render-docblock-for f docmap doc-pfx idx "go")))
+          (xar-go-render-top-loop (cdr forms) stbl annotate env2 docmap doc-pfx (fx+ idx 1)
+            (cons code (cons doc (cons ann acc)))))))))
 
 ;; ---- Selective Zero-Import Go Prelude ----
 
+;; Emit Go source definitions for only the `Al*` types and `al*` runtime helper functions present in the used set.
 (def xar-go-prelude-code (used)
   (cat
     (if (or (has used "AlSym") (has used "alSym"))
@@ -9268,9 +9261,48 @@
     (if (has used "alOr")
       "func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }\n" "")
     (if (has used "alEq")
-      "func alEq(a, b any) bool { return a == b }\n" "")
+      (cat "func alEq(a, b any) (eq bool) {\n"
+           "\tswitch a.(type) {\n"
+           "\tcase []any, map[any]any:\n"
+           "\t\treturn false\n"
+           "\t}\n"
+           "\tdefer func() {\n"
+           "\t\tif recover() != nil {\n"
+           "\t\t\teq = false\n"
+           "\t\t}\n"
+           "\t}()\n"
+           "\treturn a == b\n"
+           "}\n") "")
     (if (has used "alEqual")
-      "func alEqual(a, b any) bool { return a == b } // structural equality\n" "")
+      (cat "func alEqual(a, b any) bool { // structural equality\n"
+           "\tswitch x := a.(type) {\n"
+           "\tcase []any:\n"
+           "\t\ty, ok := b.([]any)\n"
+           "\t\tif !ok || len(x) != len(y) {\n"
+           "\t\t\treturn false\n"
+           "\t\t}\n"
+           "\t\tfor i := range x {\n"
+           "\t\t\tif !alEqual(x[i], y[i]) {\n"
+           "\t\t\t\treturn false\n"
+           "\t\t\t}\n"
+           "\t\t}\n"
+           "\t\treturn true\n"
+           "\tcase map[any]any:\n"
+           "\t\ty, ok := b.(map[any]any)\n"
+           "\t\tif !ok || len(x) != len(y) {\n"
+           "\t\t\treturn false\n"
+           "\t\t}\n"
+           "\t\tfor k, v := range x {\n"
+           "\t\t\tyv, exists := y[k]\n"
+           "\t\t\tif !exists || !alEqual(v, yv) {\n"
+           "\t\t\t\treturn false\n"
+           "\t\t\t}\n"
+           "\t\t}\n"
+           "\t\treturn true\n"
+           "\tdefault:\n"
+           "\t\treturn alEq(a, b)\n"
+           "\t}\n"
+           "}\n") "")
     (if (has used "alDiv")
       "func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored\n" "")
     (if (has used "alMod")
@@ -9341,8 +9373,6 @@
       "func alIsPair(x any) bool { _, ok := x.(AlPair); return ok }\n" "")
     (if (has used "alIsVec")
       "func alIsVec(x any) bool { _, ok := x.([]any); return ok }\n" "")
-    (if (has used "alIsStruct")
-      "func alIsStruct(x any, name string) bool { return x != nil && name != \"\" }\n" "")
     (if (has used "alList")
       "func alList(xs ...any) []any { return xs }\n" "")
     (if (has used "alGet")
@@ -9376,7 +9406,14 @@
     (if (has used "alInf")
       "func alInf(sign float64) float64 { var z float64; return sign / z }\n" "")
     (if (has used "alCatchReturn")
-      "func alCatchReturn(fn func() any) any { return fn() }\n" "")
+      (cat "func alCatchReturn(fn func() any) (res any) {\n"
+           "\tdefer func() {\n"
+           "\t\tif r := recover(); r != nil {\n"
+           "\t\t\tres = r\n"
+           "\t\t}\n"
+           "\t}()\n"
+           "\treturn fn()\n"
+           "}\n") "")
     (if (has used "alReturnVal")
       "func alReturnVal(v any) any { panic(v) }\n" "")
     (if (has used "alFuture")
@@ -9396,18 +9433,21 @@
     (if (has used "alValues")
       "func alValues(xs ...any) []any { return xs }\n" "")))
 
+;; Scan rendered Go body text for referenced helpers and types, closing transitive dependencies before emitting the zero-import prelude.
 (def xar-go-render-prelude (body)
   (let* ((names (xar-helpers-used-loop (xar-go-helper-names) body nil))
          (u0 (xar-list-to-set names))
          (u1 (if (or (has u0 "alAnd") (has u0 "alOr")) (put u0 "alTruthy" t) u0))
          (u2 (if (has u1 "alVecRef") (put u1 "alAt" t) u1))
-         (u3 (if (xar-str-contains-p body "AlSym") (put u2 "AlSym" t) u2))
+         (u2b (if (has u2 "alEqual") (put u2 "alEq" t) u2))
+         (u3 (if (xar-str-contains-p body "AlSym") (put u2b "AlSym" t) u2b))
          (u4 (if (xar-str-contains-p body "AlPid") (put u3 "AlPid" t) u3))
          (u5 (if (xar-str-contains-p body "AlPair") (put u4 "AlPair" t) u4)))
     (if (fx= (len (map-keys u5)) 0)
       ""
       (cat "// Alien semantics helpers used below\n" (xar-go-prelude-code u5) "\n"))))
 
+;; Emit the Go view summary header comment, optional effect list, and `package <name>` declaration.
 (def xar-go-render-banner (stats pkg-name)
   (let* ((df (at stats 0))
          (st (at stats 1))
@@ -9420,6 +9460,7 @@
          (eff-line (if (null eff) "" (cat "// effects: " eff "\n"))))
     (cat head eff-line "package " pkg-name "\n\n")))
 
+;; Full Go rendering pipeline combining prescan, injective mangling, sole-module package detection, selective prelude, and UTF-8 sanitization.
 (def xar-render-go-program-full (forms annotate cases docs)
   (let ((r (with-arena
              (let* ((stats (xar-prescan-with-cases forms cases))
@@ -9427,11 +9468,10 @@
                     (sole-mod (xar-go-detect-sole-mod forms))
                     (pkg-name (xar-go-pkg-name sole-mod kw))
                     (stbl0 (xar-fix-pascal-collisions (put (at stats 7) "__kw_go" kw)))
-                    (stbl1 (if (null sole-mod) stbl0 (put stbl0 "__go_sole_mod" sole-mod)))
-                    (stbl (put stbl1 "__go_docs" docs))
+                    (stbl (if (null sole-mod) stbl0 (put stbl0 "__go_sole_mod" sole-mod)))
                     (banner (xar-go-render-banner stats pkg-name))
                     (env0 (xar-go-env-seed-top-defs forms (xar-go-env-empty stbl) stbl))
-                    (body (xar-go-render-top-loop forms stbl annotate env0 nil))
+                    (body (xar-go-render-top-loop forms stbl annotate env0 docs "t:" 0 nil))
                     (prelude (xar-go-render-prelude body))
                     (out (xar-go-fix-utf8
                            (if (fx= (len body) 0)
@@ -9440,11 +9480,13 @@
                (vec out (at stats 0) (at stats 1) (at stats 2) (xar-count-lines out))))))
     (values (at r 0) (at r 1) (at r 2) (at r 3) (at r 4))))
 
+;; Render parsed Alien forms to Go without raw-source docblocks.
 (def xar-render-go-program (forms annotate cases)
   (xar-render-go-program-full forms annotate cases (map)))
 
+;; Render an Alien file to Go using raw source text to preserve declaration casing and `;;` docblocks.
 (def xar-render-go-program-src (src forms annotate)
-  (xar-render-go-program-full forms annotate (xar-scan-decl-cases src) (xar-go-scan-docblocks src)))
+  (xar-render-go-program-full forms annotate (xar-scan-decl-cases src) (xar-scan-docblocks src)))
 
 ;;; ============================================================================
 ;;; Section 8d: Erlang Renderer (--lang erl / erlang)
@@ -9490,15 +9532,20 @@
         "al_force" "al_try" "al_while" "al_pairp" "al_null" "al_vecp" "al_futurep"
         "al_toplevel"))
 
+;; Check whether an ASCII byte is a lowercase letter `a`..`z` for Erlang atom/variable classification.
 (def xar-erl-is-lower (cc) (and (fx>= cc 97) (fx<= cc 122)))
+;; Check whether an ASCII byte is an uppercase letter `A`..`Z` for Erlang variable classification.
 (def xar-erl-is-upper (cc) (and (fx>= cc 65) (fx<= cc 90)))
+;; Check whether an ASCII byte is an ASCII digit `0`..`9`.
 (def xar-erl-is-digit (cc) (and (fx>= cc 48) (fx<= cc 57)))
 
+;; Lowercase an ASCII uppercase byte and return it as a 1-byte string for Erlang atom sanitization.
 (def xar-erl-low-cc (cc)
   (if (xar-erl-is-upper cc)
     (bytes-byte (fx+ cc 32))
     (bytes-byte cc)))
 
+;; Format a byte as an Erlang `\x{NN}` escape for control characters or non-UTF-8 raw bytes.
 (def xar-erl-hex-esc (cc)
   (cat "\\x{"
        (xar-hex-nibble (fxand (fxshr cc 4) 15))
@@ -9533,9 +9580,11 @@
                  (cons (xar-erl-hex-esc cc) acc2))))))
         (t (xar-erl-escape-quoted-loop s (fx+ i 1) n qcc seg acc))))))
 
+;; Wrap a byte string as a double-quoted Erlang string literal with lossless UTF-8 and raw-byte escaping.
 (def xar-erl-escape-str (s)
   (xar-erl-escape-quoted-loop s 0 (len s) 34 0 nil))
 
+;; Wrap a raw symbol string as a single-quoted Erlang atom literal with lossless escaping.
 (def xar-erl-escape-atom-q (s)
   (xar-erl-escape-quoted-loop s 0 (len s) 39 0 nil))
 
@@ -9548,6 +9597,7 @@
         (xar-erl-bare-atom-chars-p s (fx+ i 1) n)
         nil))))
 
+;; Check whether a raw string is a valid unquoted Erlang atom that does not collide with Erlang keywords.
 (def xar-erl-bare-atom-p (s kw)
   (let ((n (len s)))
     (and (fx> n 0)
@@ -9555,6 +9605,7 @@
          (xar-erl-bare-atom-chars-p s 1 n)
          (not (has kw s)))))
 
+;; Render an Alien symbol as a bare Erlang atom when valid, or a single-quoted Erlang atom otherwise.
 (def xar-erl-atom-lit (raw kw)
   (if (xar-erl-bare-atom-p raw kw)
     raw
@@ -9578,23 +9629,27 @@
          (let ((tok (xar-san-special cc nil (not (null acc)))))
            (xar-erl-san-atom-loop s (fx+ i 1) n (cons tok acc))))))))
 
+;; Ensure a sanitized Erlang atom starts with a lowercase letter (prefixing `a_`) and avoids Erlang keywords by appending `_`.
 (def xar-erl-fix-atom-head (s kw)
   (let* ((s1 (if (fx= (len s) 0) "a_sym" s))
          (c0 (at s1 0))
          (s2 (if (xar-erl-is-lower c0) s1 (cat "a_" s1))))
     (if (has kw s2) (cat s2 "_") s2)))
 
+;; Compute the base lowercase unquoted Erlang atom name for an Alien identifier, mapping `_` to `a_wild`.
 (def xar-erl-san-atom-base (raw kw)
   (if (equal raw "_")
     "a_wild"
     (xar-erl-fix-atom-head (xar-erl-san-atom-loop raw 0 (len raw) nil) kw)))
 
+;; Sanitize and `_`-join dot-separated module path segments into a single lowercase Erlang atom.
 (def xar-erl-mod-segs-loop (segs kw acc)
   (if (null segs)
     (xar-erl-fix-atom-head (string-join (reverse acc) "_") kw)
     (xar-erl-mod-segs-loop (cdr segs) kw
       (cons (xar-erl-san-atom-base (car segs) kw) acc))))
 
+;; Convert a dotted Alien module name into a valid unquoted Erlang module atom.
 (def xar-erl-mod-atom (mraw kw)
   (let ((segs (xar-split-dot-loop mraw 0 (len mraw) 0 nil)))
     (xar-erl-mod-segs-loop segs kw nil)))
@@ -9606,6 +9661,7 @@
     (xar-erl-mangle-bases (cdr names) kw
       (put acc (xar-erl-san-atom-base (car names) kw) t))))
 
+;; Assign unique Erlang atom identifiers across all program symbols, suffixing collisions while leaving unshadowed BIFs intact.
 (def xar-erl-mangle-assign (names kw bases taken ov udefs)
   (if (null names)
     (values taken ov)
@@ -9619,11 +9675,13 @@
           (xar-erl-mangle-assign (cdr names) kw bases (put taken cand raw)
             (put ov (cat "mg: " raw) cand) udefs))))))
 
+;; Seed the Erlang mangling table with auto-imported BIF names marked `'bif` so only user-defined functions of the same name get suffixed.
 (def xar-erl-mark-bifs (ks taken)
   (if (null ks)
     taken
     (xar-erl-mark-bifs (cdr ks) (put taken (car ks) 'bif))))
 
+;; Collect user-defined function, macro, and `defvar` names across top-level and module forms to protect Erlang BIFs and helpers.
 (def xar-erl-collect-all-udefs (stk acc)
   (if (null stk)
     acc
@@ -9638,6 +9696,7 @@
          (xar-erl-collect-all-udefs (xar-append-fast (cddr f) rest) acc))
         (t (xar-erl-collect-all-udefs rest acc))))))
 
+;; Build the per-program Erlang keyword and injective atom mangling map preventing symbol, BIF, and `al_*` helper collisions.
 (def xar-erl-build-mangle (forms)
   (let* ((kw00 (put (xar-erl-kw) "qm-on" t))
          (kw0 (xar-merge-map kw00 (xar-qual-mods-loop forms (map))))
@@ -9649,6 +9708,7 @@
     (bind (taken ov) (xar-erl-mangle-assign names kw0 bases taken0 (map) udefs)
       (xar-mangle-marks (map-keys taken) (xar-merge-map kw0 ov)))))
 
+;; Look up the injective mangled Erlang atom for a symbol, falling back to base atom sanitization when uncollided.
 (def xar-erl-atom-ident (raw kw)
   (let ((hit (get kw (cat "mg: " raw))))
     (if (not (null hit))
@@ -9674,13 +9734,14 @@
          (let ((tok (xar-san-special cc t (not (null acc)))))
            (xar-erl-var-loop s (fx+ i 1) n t (cons tok acc))))))))
 
+;; Convert an Alien variable name into a valid Erlang variable base matching `[A-Z_][A-Za-z0-9_]*`.
 (def xar-erl-var-base (raw)
   (cond
     ((equal raw "_") "_")
     ((fx= (len raw) 0) "V")
     ((fx= (at raw 0) 95)
      (let ((rest (xar-erl-var-loop raw 1 (len raw) t nil)))
-       (if (fx= (len rest) 0) "_" (cat "_" rest))))
+       (if (fx= (len rest) 0) "_V" (cat "_" rest))))
     (t
      (let ((b (xar-erl-var-loop raw 0 (len raw) t nil)))
        (cond
@@ -9693,30 +9754,42 @@
 (def xar-erl-env-make (rmap used kw curmod aliases unqual funs vars)
   (vec rmap used kw curmod aliases unqual funs vars))
 
+;; Read the local variable rename map slot from an Erlang renderer environment vector.
 (def xar-erl-env-rmap (e) (at e 0))
+;; Read the set of already-allocated Erlang variable names from an Erlang environment vector.
 (def xar-erl-env-used (e) (at e 1))
+;; Read the keyword and injective mangling map slot from an Erlang environment vector.
 (def xar-erl-env-kw (e) (at e 2))
+;; Read the enclosing lowercase module name (or nil at top level) from an Erlang environment vector.
 (def xar-erl-env-curmod (e) (at e 3))
+;; Read the imported module alias map slot from an Erlang environment vector.
 (def xar-erl-env-aliases (e) (at e 4))
+;; Read the unqualified-import lookup map slot from an Erlang environment vector.
 (def xar-erl-env-unqual (e) (at e 5))
+;; Read the prescanned function name/arity table slot from an Erlang environment vector.
 (def xar-erl-env-funs (e) (at e 6))
+;; Read the prescanned zero-arity `defvar` thunk table slot from an Erlang environment vector.
 (def xar-erl-env-vars (e) (at e 7))
 
+;; Return a copy of an Erlang environment with an updated set of allocated variable names.
 (def xar-erl-env-with-used (e used)
   (xar-erl-env-make (xar-erl-env-rmap e) used (xar-erl-env-kw e)
     (xar-erl-env-curmod e) (xar-erl-env-aliases e) (xar-erl-env-unqual e)
     (xar-erl-env-funs e) (xar-erl-env-vars e)))
 
+;; Return a copy of an Erlang environment with updated current module, import aliases, and unqualified imports.
 (def xar-erl-env-with-mod (e curmod aliases unqual)
   (xar-erl-env-make (xar-erl-env-rmap e) (xar-erl-env-used e) (xar-erl-env-kw e)
     curmod aliases unqual (xar-erl-env-funs e) (xar-erl-env-vars e)))
 
+;; Probe `Base_1`, `Base_2`, ... until finding an unused Erlang variable name to preserve single-assignment semantics.
 (def xar-erl-fresh-var-loop (base k used)
   (let ((cand (cat base "_" (str k))))
     (if (has used cand)
       (xar-erl-fresh-var-loop base (fx+ k 1) used)
       cand)))
 
+;; Allocate a fresh single-assignment Erlang variable for a binding (keeping `_` blank) and record it in the scope.
 (def xar-erl-alloc-var (raw-sym env)
   (let ((raw (if (symbolp raw-sym) (str raw-sym) "_v")))
     (if (equal raw "_")
@@ -9731,6 +9804,7 @@
             (xar-erl-env-curmod env) (xar-erl-env-aliases env) (xar-erl-env-unqual env)
             (xar-erl-env-funs env) (xar-erl-env-vars env)))))))
 
+;; Allocate a fresh synthetic Erlang temporary variable (e.g. `AlCond_1`, `Result_1`) and mark it used.
 (def xar-erl-fresh-tmp (pfx env)
   (let* ((used (xar-erl-env-used env))
          (chosen (xar-erl-fresh-var-loop pfx 1 used)))
@@ -9743,6 +9817,7 @@
     ((fx= (at s i) cc) i)
     (t (xar-erl-find-char-loop s (fx+ i 1) n cc))))
 
+;; Normalize numeric string syntax to satisfy Erlang's strict float grammar requiring digits on both sides of `.`.
 (def xar-erl-fix-float-str (s)
   (let* ((n (len s))
          (dot (xar-erl-find-char-loop s 0 n 46))
@@ -9764,6 +9839,7 @@
        (cat (sub s 0 (fx+ dot 1)) "0" (sub s epos n)))
       (t s))))
 
+;; Render an f64 literal for Erlang, mapping NaN and +/-Inf to atoms (`al_nan`, `al_inf`, `al_neg_inf`) since BEAM rejects non-finite floats.
 (def xar-erl-f64-lit (x)
   (let ((t0 (str x)))
     (cond
@@ -9772,170 +9848,11 @@
       ((equal t0 "-inf") "al_neg_inf")
       (t (xar-erl-fix-float-str t0)))))
 
+;; Dispatch numeric literals to Erlang's float normalizer or exact arbitrary-precision integer printing.
 (def xar-erl-num-lit (x)
   (if (f64p x) (xar-erl-f64-lit x) (str x)))
 
-;; ---- Docblock extractor for ;; comments immediately preceding top/module defs ----
-
-(def xar-erl-skip-hws (s i n)
-  (if (and (fx< i n) (or (fx= (at s i) 32) (fx= (at s i) 9)))
-    (xar-erl-skip-hws s (fx+ i 1) n)
-    i))
-
-(def xar-erl-skip-semis (s i n)
-  (if (and (fx< i n) (fx= (at s i) 59))
-    (xar-erl-skip-semis s (fx+ i 1) n)
-    i))
-
-(def xar-erl-find-eol (s i n)
-  (let ((hit (bytes-find-byte s i 10)))
-    (if (fx< hit 0) n hit)))
-
-(def xar-erl-banner-line-p (txt)
-  (let* ((n (len txt))
-         (p (xar-erl-skip-hws txt 0 n)))
-    (and (fx<= (fx+ p 3) n)
-         (or (and (fx= (at txt p) 61) (fx= (at txt (fx+ p 1)) 61) (fx= (at txt (fx+ p 2)) 61))
-             (and (fx= (at txt p) 45) (fx= (at txt (fx+ p 1)) 45) (fx= (at txt (fx+ p 2)) 45))))))
-
-(def xar-erl-strip-cr (s)
-  (let ((n (len s)))
-    (if (and (fx> n 0) (fx= (at s (fx- n 1)) 13))
-      (sub s 0 (fx- n 1))
-      s)))
-
-(def xar-erl-skip-sexp-loop (s i n depth)
-  (let ((p (xar-skip-ws s i n)))
-    (if (fx>= p n)
-      n
-      (let ((cc (at s p)))
-        (cond
-          ((fx= cc 34)
-           (let ((sr (xar-scan-str-fast s (fx+ p 1) n)))
-             (if (null (car sr)) n (xar-erl-skip-sexp-loop s (cadr sr) n depth))))
-          ((fx= cc 40)
-           (xar-erl-skip-sexp-loop s (fx+ p 1) n (fx+ depth 1)))
-          ((and (fx= cc 35) (fx< (fx+ p 1) n) (fx= (at s (fx+ p 1)) 40))
-           (xar-erl-skip-sexp-loop s (fx+ p 2) n (fx+ depth 1)))
-          ((fx= cc 41)
-           (if (fx<= depth 1)
-             (fx+ p 1)
-             (xar-erl-skip-sexp-loop s (fx+ p 1) n (fx- depth 1))))
-          ((or (fx= cc 39) (fx= cc 96) (fx= cc 44))
-           (xar-erl-skip-sexp-loop s (fx+ p 1) n depth))
-          (t
-           (let* ((e0 (xar-atom-end s p n p))
-                  (e1 (if (fx<= e0 p) (fx+ p 1) e0)))
-             (if (fx<= depth 0) e1 (xar-erl-skip-sexp-loop s e1 n depth)))))))))
-
-(def xar-erl-doc-kind (hlow)
-  (cond
-    ((or (equal hlow "def") (equal hlow "def-") (equal hlow "defun")
-         (equal hlow "defun-local") (equal hlow "defmacro"))
-     "fn")
-    ((xar-str-eq2 hlow "struct" "defstruct") "struct")
-    ((equal hlow "data") "data")
-    ((equal hlow "module") "module")
-    (t nil)))
-
-;; Peek (head name) or (head (name ...)) starting just after '(' at idx
-(def xar-erl-peek-decl-hdr (s idx n)
-  (let ((p1 (xar-skip-ws s idx n)))
-    (if (fx>= p1 n)
-      (values nil nil p1)
-      (let ((c1 (at s p1)))
-        (if (or (fx= c1 40) (fx= c1 41) (fx= c1 34) (fx= c1 39))
-          (values nil nil p1)
-          (let* ((e1 (xar-atom-end s p1 n p1))
-                 (hlow (string-downcase (sub s p1 e1)))
-                 (p2 (xar-skip-ws s e1 n)))
-            (if (fx>= p2 n)
-              (values hlow nil e1)
-              (let ((c2 (at s p2)))
-                (cond
-                  ((fx= c2 40)
-                   (let ((p3 (xar-skip-ws s (fx+ p2 1) n)))
-                     (if (or (fx>= p3 n) (fx= (at s p3) 40) (fx= (at s p3) 41) (fx= (at s p3) 34))
-                       (values hlow nil e1)
-                       (let ((e3 (xar-atom-end s p3 n p3)))
-                         (values hlow (string-downcase (sub s p3 e3)) e3)))))
-                  ((or (fx= c2 41) (fx= c2 34) (fx= c2 39))
-                   (values hlow nil e1))
-                  (t
-                   (let ((e2 (xar-atom-end s p2 n p2)))
-                     (values hlow (string-downcase (sub s p2 e2)) e2))))))))))))
-
-(def xar-erl-doc-key (inmod kind name)
-  (cat (if (null inmod) "" (cat inmod "/")) kind ":" name))
-
-(def xar-erl-scan-doc-loop (s i n inmod pending docs)
-  (let ((p (xar-erl-skip-hws s i n)))
-    (if (fx>= p n)
-      docs
-      (let ((cc (at s p)))
-        (cond
-          ;; Blank line breaks docblock attachment
-          ((or (fx= cc 10) (fx= cc 13))
-           (let ((eol (xar-erl-find-eol s p n)))
-             (xar-erl-scan-doc-loop s (if (fx< eol n) (fx+ eol 1) n) n inmod nil docs)))
-          ;; Comment line
-          ((fx= cc 59)
-           (let* ((eol (xar-erl-find-eol s p n))
-                  (nxt (if (fx< eol n) (fx+ eol 1) n))
-                  (after-s (xar-erl-skip-semis s p eol))
-                  (scount (fx- after-s p)))
-             (if (fx< scount 2)
-               ;; Single-; comment is not a docblock
-               (xar-erl-scan-doc-loop s nxt n inmod nil docs)
-               (let* ((raw-txt (xar-erl-strip-cr (sub s after-s eol)))
-                      (txt (if (and (fx> (len raw-txt) 0) (fx= (at raw-txt 0) 32))
-                             (sub raw-txt 1 (len raw-txt))
-                             raw-txt)))
-                 (if (xar-erl-banner-line-p raw-txt)
-                   (xar-erl-scan-doc-loop s nxt n inmod nil docs)
-                   (xar-erl-scan-doc-loop s nxt n inmod (cons txt pending) docs))))))
-          ;; Closing paren of current (module ...)
-          ((fx= cc 41)
-           (xar-erl-scan-doc-loop s (fx+ p 1) n nil nil docs))
-          ;; Opening paren of a top-level or module-level form
-          ((fx= cc 40)
-           (bind (hlow nlow after-hdr) (xar-erl-peek-decl-hdr s (fx+ p 1) n)
-             (let* ((kind (if (null hlow) nil (xar-erl-doc-kind hlow)))
-                    (docs1 (if (and (not (null pending)) (not (null kind)) (not (null nlow)))
-                             (let ((k (if (equal kind "module")
-                                        (cat "module:" nlow)
-                                        (xar-erl-doc-key inmod kind nlow))))
-                               (put docs k (reverse pending)))
-                             docs)))
-               (if (and (null inmod) (equal hlow "module") (not (null nlow)))
-                 (xar-erl-scan-doc-loop s after-hdr n nlow nil docs1)
-                 (let ((endp (xar-erl-skip-sexp-loop s (fx+ p 1) n 1)))
-                   (xar-erl-scan-doc-loop s endp n inmod nil docs1))))))
-          (t
-           (let ((endp (xar-erl-skip-sexp-loop s p n 0)))
-             (xar-erl-scan-doc-loop s (if (fx<= endp p) (fx+ p 1) endp) n inmod nil docs))))))))
-
-(def xar-erl-scan-docblocks (src)
-  (if (or (null src) (not (stringp src)))
-    (map)
-    (xar-erl-scan-doc-loop src 0 (len src) nil nil (map))))
-
-(def xar-erl-fmt-doc-lines (lines acc)
-  (if (null lines)
-    (bytes-concat (reverse acc))
-    (let* ((l (xar-sanitize-comment (car lines) nil))
-           (out (if (fx= (len l) 0) "%%\n" (cat "%% " l "\n"))))
-      (xar-erl-fmt-doc-lines (cdr lines) (cons out acc)))))
-
-(def xar-erl-lookup-doc (docs curmod kind raw-name)
-  (if (null docs)
-    ""
-    (let* ((k (if (equal kind "module")
-                (cat "module:" (string-downcase raw-name))
-                (xar-erl-doc-key curmod kind (string-downcase raw-name))))
-           (lines (get docs k)))
-      (if (null lines) "" (xar-erl-fmt-doc-lines lines nil)))))
-
+;; Render a compacted single-line `% Alien: (...)` source annotation comment for `--annotate` mode.
 (def xar-erl-annotate-line (form)
   (let* ((raw (format-sexp form))
          (cmp (xar-compact-str-loop raw 0 (len raw) 0 nil nil)))
@@ -9943,6 +9860,7 @@
 
 ;; ---- Single-module detection & module-name selection ----
 
+;; Verify whether a file contains exactly one top-level `(module ...)` form and no sibling top-level forms.
 (def xar-erl-detect-single-mod-loop (forms found)
   (if (null forms)
     found
@@ -9956,12 +9874,15 @@
         (xar-erl-detect-single-mod-loop (cdr forms) (string-downcase (str (cadr f))))
         nil))))
 
+;; Return the lowercased name of the sole top-level `(module ...)` form, or nil if the file has multiple/other top-level forms.
 (def xar-erl-single-mod (forms)
   (xar-erl-detect-single-mod-loop forms nil))
 
+;; Check whether a module name is the file's sole top-level module so its definitions omit redundant `mod__` prefixes.
 (def xar-erl-is-single-mod-p (mlow stbl)
   (and (not (null mlow)) (not (null stbl)) (equal (get stbl "__erl_single_mod") mlow)))
 
+;; Compute a function or record's Erlang atom name, prefixing `mod__` when multiple modules share one Erlang module.
 (def xar-erl-flat-fn-name (raw curmod kw stbl)
   (let ((base (xar-erl-atom-ident raw kw)))
     (if (or (null curmod) (xar-erl-is-single-mod-p curmod stbl))
@@ -9970,6 +9891,7 @@
 
 ;; ---- Parameter arity & binding (supports typed params, refinements, &rest, dotted) ----
 
+;; Compute a function's Erlang arity from its parameter list, ignoring the `&rest` marker while counting rest/dotted params.
 (def xar-erl-count-params-loop (ps acc)
   (cond
     ((null ps) acc)
@@ -9980,6 +9902,7 @@
     ((symbolp ps) (fx+ acc 1))
     (t acc)))
 
+;; Bind function or lambda parameters to fresh Erlang variables while collecting `-spec` types, refinement predicates, and `!unique` notes.
 (def xar-erl-bind-params-ex (ps env stbl acc-n acc-t acc-p acc-u)
   (cond
     ((null ps)
@@ -10004,12 +9927,14 @@
 
 ;; ---- Type renderer for Erlang -type / -spec comments ----
 
+;; Render a list of Alien type expressions into Erlang `-type`/`-spec` syntax strings.
 (def xar-erl-render-type-list (tys env stbl tpset acc)
   (if (null tys)
     (reverse acc)
     (xar-erl-render-type-list (cdr tys) env stbl tpset
       (cons (xar-erl-render-type (car tys) env stbl tpset) acc))))
 
+;; Translate an Alien gradual type expression into idiomatic Erlang Dialyzer type syntax (`integer()`, `list(...)`, `fun(...)`, etc.).
 (def xar-erl-render-type (ty env stbl tpset)
   (let ((kw (xar-erl-env-kw env)))
     (cond
@@ -10067,6 +9992,7 @@
 
 ;; ---- Prescan functions, exports, defvars ----
 
+;; Prescan all top-level and module declarations to build function arity tables, `defvar` thunk tables, and the deduplicated `-export([...])` list.
 (def xar-erl-collect-funs-loop (forms curmod kw stbl funs vars exps exp-seen)
   (if (null forms)
     (values funs vars (reverse exps))
@@ -10109,11 +10035,13 @@
                (xar-erl-collect-funs-loop rem curmod kw stbl funs1 vars1 exps exp-seen)))
             (t (xar-erl-collect-funs-loop rem curmod kw stbl funs vars exps exp-seen))))))))
 
+;; Insert a list of exported `name/arity` keys into the export deduplication map.
 (def xar-erl-add-seen-list (xs m)
   (if (null xs) m (xar-erl-add-seen-list (cdr xs) (put m (car xs) t))))
 
 ;; ---- Module symbol & call target resolution ----
 
+;; Resolve a symbol call target to an Erlang local function, flattened inline-module function, or remote `mod:fn` call.
 (def xar-erl-resolve-call-target (raw env stbl)
   (let* ((kw (xar-erl-env-kw env))
          (n (len raw))
@@ -10139,6 +10067,7 @@
            (xar-erl-flat-fn-name raw (get (xar-erl-env-unqual env) low) kw stbl))
           (t (xar-erl-atom-ident raw kw)))))))
 
+;; Look up a function's prescanned `(erlang-name . arity)` pair so bare function-value references emit `fun name/arity`.
 (def xar-erl-lookup-fun-entry (raw env stbl)
   (let* ((funs (xar-erl-env-funs env))
          (kw (xar-erl-env-kw env))
@@ -10163,6 +10092,7 @@
                  (hit-uq (if (null tm) nil (get funs (cat tm "/" low)))))
             (if (not (null hit-uq)) hit-uq (get funs low))))))))
 
+;; Look up a `defvar` binding in scope so value references emit a zero-arity thunk call `var()`.
 (def xar-erl-lookup-var-def (raw env)
   (let* ((vars (xar-erl-env-vars env))
          (low (string-downcase raw))
@@ -10189,6 +10119,7 @@
 
 ;; ---- Quoted data & quasiquote rendering ----
 
+;; Render a quoted list as an Erlang `[...]` list literal, using `[... | Tail]` syntax on improper/dotted tails.
 (def xar-erl-quote-list (xs kw acc)
   (cond
     ((null xs) (cat "[" (string-join (reverse acc) ", ") "]"))
@@ -10198,6 +10129,7 @@
      (let ((tail-s (xar-erl-render-quote xs kw)))
        (cat "[" (string-join (reverse acc) ", ") " | " tail-s "]")))))
 
+;; Render quoted Alien data into Erlang literals (`nil`, `true`, atoms, strings, `{al_vec, [...]}` tuples, or lists).
 (def xar-erl-render-quote (q kw)
   (cond
     ((null q) "nil")
@@ -10220,6 +10152,7 @@
     ((and (pairp (car xs)) (symbolp (car (car xs))) (eq (car (car xs)) 'unquote-splicing)) t)
     (t (xar-erl-qq-list-has-splice-p (cdr xs)))))
 
+;; Render a splice-free quasiquoted list as an Erlang `[...]` (or `[... | Tail]`) list expression.
 (def xar-erl-qq-plain-list (xs env stbl acc)
   (cond
     ((null xs) (values (cat "[" (string-join (reverse acc) ", ") "]") (xar-erl-env-used env)))
@@ -10230,6 +10163,7 @@
      (bind (ts u1) (xar-erl-render-qq xs env stbl)
        (values (cat "[" (string-join (reverse acc) ", ") " | " ts "]") u1)))))
 
+;; Render a quasiquoted list containing `unquote-splicing` by concatenating singleton lists and spliced subexpressions with `++`.
 (def xar-erl-qq-splice-parts (xs env stbl acc)
   (cond
     ((null xs)
@@ -10245,6 +10179,7 @@
      (bind (ts u1) (xar-erl-render-qq xs env stbl)
        (values (cat "(" (string-join (reverse (cons ts acc)) " ++ ") ")") u1)))))
 
+;; Render a quasiquoted template into Erlang expressions, evaluating unquoted forms directly and splicing with `++`.
 (def xar-erl-render-qq (q env stbl)
   (let ((kw (xar-erl-env-kw env))
         (u (xar-erl-env-used env)))
@@ -10271,6 +10206,7 @@
 
 ;; ---- Static boolean & Erlang guard-safety analysis ----
 
+;; Return the set of Alien comparison and type-predicate heads guaranteed to evaluate to Erlang `true`/`false`.
 (def xar-erl-bool-heads ()
   (xar-list-to-set
     (list "<" "<=" ">" ">=" "=" "fx<" "fx<=" "fx>" "fx>=" "fx=" "f64<" "f64>"
@@ -10278,6 +10214,7 @@
           "numberp" "stringp" "vecp" "f64p" "mapp" "pidp" "has" "map-has"
           "futurep" "i64-vecp" "f64-vecp" "f32-vecp" "i32-vecp" "u8-vecp")))
 
+;; Determine whether an expression statically produces an Erlang boolean so `al_truthy(...)` wrapping can be omitted.
 (def xar-erl-static-bool-p (expr env)
   (cond
     ((eq expr t) t)
@@ -10291,12 +10228,14 @@
           (and (xar-proper-list-p (cdr expr)) (xar-erl-all-static-bool-p (cdr expr) env)))
          (t (has (xar-erl-bool-heads) hn)))))))
 
+;; Check that every operand in an `and`/`or` argument list is statically boolean so Erlang `andalso`/`orelse` suffices.
 (def xar-erl-all-static-bool-p (xs env)
   (cond
     ((null xs) t)
     ((xar-erl-static-bool-p (car xs) env) (xar-erl-all-static-bool-p (cdr xs) env))
     (t nil)))
 
+;; Return the set of Alien operators and predicates that translate to legal Erlang `when` guard expressions.
 (def xar-erl-guard-ops ()
   (xar-list-to-set
     (list "<" "<=" ">" ">=" "=" "fx<" "fx<=" "fx>" "fx>=" "fx=" "f64<" "f64>"
@@ -10304,12 +10243,14 @@
           "not" "and" "or" "null" "numberp" "f64p" "pairp" "symbolp" "mapp"
           "pidp" "vecp" "stringp")))
 
+;; Recursively verify that every argument to a candidate Erlang guard operation is itself guard-safe.
 (def xar-erl-guard-args-safe-p (xs env)
   (cond
     ((null xs) t)
     ((pairp xs) (and (xar-erl-guard-safe-p (car xs) env) (xar-erl-guard-args-safe-p (cdr xs) env)))
     (t nil)))
 
+;; Check whether a `:when` guard expression can be emitted directly in an Erlang `when` clause without violating BEAM guard restrictions.
 (def xar-erl-guard-safe-p (expr env)
   (cond
     ((or (null expr) (eq expr t) (numberp expr) (f64p expr) (stringp expr)) t)
@@ -10336,6 +10277,7 @@
     (bind (s u1) (xar-erl-cond (car xs) env stbl)
       (xar-erl-cond-list (cdr xs) (xar-erl-env-with-used env u1) stbl (cons s acc)))))
 
+;; Render an expression in Erlang boolean context using `not`/`andalso`/`orelse` and wrapping non-booleans in `al_truthy(...)`.
 (def xar-erl-cond (expr env stbl)
   (let* ((hn (if (and (pairp expr) (symbolp (car expr))) (str (car expr)) ""))
          (local (not (null (get (xar-erl-env-rmap env) hn))))
@@ -10355,25 +10297,63 @@
            (values s u1)
            (values (cat "al_truthy(" s ")") u1)))))))
 
+;; Render each operand of an `and`/`or` guard list in BEAM-legal Erlang `when` guard context.
+(def xar-erl-guard-expr-list (xs env stbl acc)
+  (if (null xs)
+    (values (reverse acc) (xar-erl-env-used env))
+    (bind (s u1) (xar-erl-guard-expr (car xs) env stbl)
+      (xar-erl-guard-expr-list (cdr xs) (xar-erl-env-with-used env u1) stbl (cons s acc)))))
+
+;; Render a guard-safe expression in Erlang `when` context without ever calling local `al_truthy(...)`,
+;; using inline `((X =/= nil) andalso (X =/= false))` for non-statically-boolean subexpressions.
+(def xar-erl-guard-expr (expr env stbl)
+  (let* ((hn (if (and (pairp expr) (symbolp (car expr))) (str (car expr)) ""))
+         (local (not (null (get (xar-erl-env-rmap env) hn))))
+         (args (if (pairp expr) (cdr expr) nil))
+         (n (xar-proper-list-len args)))
+    (cond
+      ((and (not local) (equal hn "not") (fx= n 1))
+       (bind (s u1) (xar-erl-guard-expr (car args) env stbl)
+         (values (cat "(not " s ")") u1)))
+      ((and (not local) (equal hn "and") (fx= n 0))
+       (values "true" (xar-erl-env-used env)))
+      ((and (not local) (equal hn "or") (fx= n 0))
+       (values "false" (xar-erl-env-used env)))
+      ((and (not local) (xar-str-eq2 hn "and" "or") (fx= n 1))
+       (xar-erl-guard-expr (car args) env stbl))
+      ((and (not local) (xar-str-eq2 hn "and" "or") (fx>= n 2))
+       (bind (parts u1) (xar-erl-guard-expr-list args env stbl nil)
+         (let ((op (if (equal hn "and") " andalso " " orelse ")))
+           (values (cat "(" (string-join parts op) ")") u1))))
+      (t
+       (bind (s u1) (xar-erl-expr expr env stbl nil 0)
+         (if (xar-erl-static-bool-p expr env)
+           (values s u1)
+           (values (cat "((" s " =/= nil) andalso (" s " =/= false))") u1)))))))
+
 ;; ---- Pattern expansion (for or-patterns) & Erlang pattern rendering ----
 
+;; Compute the Cartesian expansion of a pattern argument list so nested `(or ...)` patterns flatten into separate Erlang clauses.
 (def xar-erl-pat-expand-list (pats acc)
   (if (null pats)
     (list (reverse acc))
     (let ((alts (xar-erl-expand-or-pat (car pats))))
       (xar-erl-pat-expand-list-alts alts (cdr pats) acc nil))))
 
+;; Helper folding each alternative of a head sub-pattern across the expanded tails of the remaining pattern arguments.
 (def xar-erl-pat-expand-list-alts (alts rem acc out)
   (if (null alts)
     out
     (let ((sub (xar-erl-pat-expand-list rem (cons (car alts) acc))))
       (xar-erl-pat-expand-list-alts (cdr alts) rem acc (xar-append-fast out sub)))))
 
+;; Flatten all branches of an `(or p1 p2 ...)` pattern into a single list of expanded alternative patterns.
 (def xar-erl-expand-or-list (xs acc)
   (if (null xs)
     acc
     (xar-erl-expand-or-list (cdr xs) (xar-append-fast acc (xar-erl-expand-or-pat (car xs))))))
 
+;; Expand any `(or ...)` sub-patterns inside an Alien pattern into a list of concrete patterns Erlang `case`/`receive` accepts.
 (def xar-erl-expand-or-pat (pat)
   (cond
     ((not (pairp pat)) (list pat))
@@ -10386,17 +10366,20 @@
        (xar-erl-prepend-head (car pat) arg-lists nil)))
     (t (list pat))))
 
+;; Re-attach a constructor head symbol to each expanded argument tuple produced by `(or ...)` pattern expansion.
 (def xar-erl-prepend-head (hd arg-lists acc)
   (if (null arg-lists)
     (reverse acc)
     (xar-erl-prepend-head hd (cdr arg-lists) (cons (cons hd (car arg-lists)) acc))))
 
+;; Render a sequence of sub-patterns into Erlang patterns while threading pattern-local variable bindings for non-linear checks.
 (def xar-erl-pat-list (pats env stbl is-adt pvars acc)
   (if (null pats)
     (values (reverse acc) env pvars)
     (bind (ps env1 pv1) (xar-erl-render-pat (car pats) env stbl is-adt pvars)
       (xar-erl-pat-list (cdr pats) env1 stbl is-adt pv1 (cons ps acc)))))
 
+;; Render struct pattern fields as Erlang `#rec{field = Pat}` matches, omitting wildcard `_` slots.
 (def xar-erl-pat-struct-fields (fields args env stbl is-adt pvars kw acc)
   (if (or (null fields) (null args))
     (values (reverse acc) env pvars)
@@ -10408,6 +10391,7 @@
           (xar-erl-pat-struct-fields (cdr fields) (cdr args) env1 stbl is-adt pv1 kw
             (cons (cat fname " = " ps) acc)))))))
 
+;; Render an Alien pattern (literals, variables, cons/list/vec, ADT tagged tuples, or `#record{}`) into native Erlang pattern syntax.
 (def xar-erl-render-pat (pat env stbl is-adt pvars)
   (let ((kw (xar-erl-env-kw env)))
     (cond
@@ -10467,6 +10451,7 @@
 
 ;; ---- Infix, arithmetic, comparisons, and expressions ----
 
+;; Render a list of argument expressions into Erlang expression strings while threading the used-variable set.
 (def xar-erl-expr-list (xs env stbl acc)
   (cond
     ((null xs) (values (reverse acc) (xar-erl-env-used env)))
@@ -10477,11 +10462,13 @@
      (bind (s u1) (xar-erl-expr xs env stbl nil 0)
        (values (reverse (cons s acc)) u1)))))
 
+;; Left-fold rendered operands with an Erlang binary infix operator, parenthesizing each step to preserve Lisp precedence.
 (def xar-erl-fold-bin (op vals acc)
   (if (null vals)
     acc
     (xar-erl-fold-bin op (cdr vals) (cat "(" acc " " op " " (car vals) ")"))))
 
+;; Expand 2+ comparison operands into pairwise Erlang `andalso`-chained comparisons.
 (def xar-erl-fold-cmp (op vals acc)
   (if (or (null vals) (null (cdr vals)))
     (cond
@@ -10491,6 +10478,7 @@
     (xar-erl-fold-cmp op (cdr vals)
       (cons (cat "(" (car vals) " " op " " (cadr vals) ")") acc))))
 
+;; Map Alien arithmetic and bitwise primitives to Erlang infix operators (`+`, `-`, `*`, `/`, `band`, `bor`, `bxor`, `bsl`, `bsr`).
 (def xar-erl-infix-op (hn)
   (cond
     ((or (equal hn "+") (equal hn "fx+") (equal hn "f64+")) "+")
@@ -10504,6 +10492,7 @@
     ((equal hn "fxshr") "bsr")
     (t nil)))
 
+;; Map Alien ordering and equality primitives to Erlang comparison operators (`<`, `=<`, `>`, `>=`, `==`, `=:=`).
 (def xar-erl-cmp-op (hn)
   (cond
     ((or (equal hn "<") (equal hn "fx<") (equal hn "f64<")) "<")
@@ -10522,6 +10511,7 @@
       (bind (s u1) (xar-erl-expr (car exprs) env stbl is-last lvl)
         (xar-erl-render-seq-items (cdr exprs) (xar-erl-env-with-used env u1) stbl lvl (cons s acc))))))
 
+;; Render a sequence of expressions as comma-separated Erlang statements, wrapping multi-expression bodies in `begin ... end` when needed.
 (def xar-erl-render-body (exprs env stbl in-seq lvl)
   (let ((pad (xar-indent lvl)))
     (cond
@@ -10547,6 +10537,7 @@
             (bind (nm benv2) (xar-erl-alloc-var sym benv1)
               (xar-erl-let-prep (cdr bnds) outer-env benv2 stbl lvl (cons (cat nm " = " rstr) acc)))))))))
 
+;; Render `(let ...)` / `(par-let ...)` in Erlang by evaluating RHS forms in the outer scope before binding fresh LHS variables.
 (def xar-erl-render-let (bnds body is-par env stbl in-seq lvl)
   (if (or (null bnds) (not (xar-proper-list-p bnds)))
     (xar-erl-render-body body env stbl in-seq lvl)
@@ -10574,6 +10565,7 @@
             (bind (nm env2) (xar-erl-alloc-var sym env1)
               (xar-erl-letstar-loop (cdr bnds) env2 stbl lvl (cons (cat nm " = " rstr) acc)))))))))
 
+;; Render sequential `(let* ...)` bindings in Erlang, wrapping in `begin ... end` when outside a statement sequence.
 (def xar-erl-render-letstar (bnds body env stbl in-seq lvl)
   (if (or (null bnds) (not (xar-proper-list-p bnds)))
     (xar-erl-render-body body env stbl in-seq lvl)
@@ -10595,6 +10587,7 @@
       (bind (nm env1) (xar-erl-alloc-var sym env)
         (xar-erl-bind-vars-loop (cdr vars) env1 (cons nm acc))))))
 
+;; Render `(mv-let ...)` / `(bind ...)` in Erlang by pattern-matching single results or `{values, ...}` tuples.
 (def xar-erl-render-mvlet (vars prod body env stbl in-seq lvl)
   (let ((ilvl (if in-seq lvl (fx+ lvl 1))))
     (bind (pstr u1) (xar-erl-expr prod env stbl nil ilvl)
@@ -10623,6 +10616,7 @@
     (cat cpad head " ->\n" (xar-indent blvl) bstr)
     (cat cpad head " -> " bstr)))
 
+;; Render `(if ...)` as an Erlang `case <cond> of true -> ...; false -> ... end` so arbitrary expressions work in test position.
 (def xar-erl-render-if (tst thn els env stbl lvl)
   (bind (cstr u1) (xar-erl-cond tst env stbl)
     (let ((env1 (xar-erl-env-with-used env u1))
@@ -10638,6 +10632,7 @@
                        pad "end")
                   u3))))))
 
+;; Render `(cond ...)` clauses as nested Erlang `case` expressions, preserving single-eval test-only clauses and `t`/`else` defaults.
 (def xar-erl-render-cond-loop (clauses env stbl lvl)
   (if (null clauses)
     (values "nil" (xar-erl-env-used env))
@@ -10706,6 +10701,7 @@
     (xar-erl-case-guard-list vnm (cdr keys) kw
       (cons (cat vnm " =:= " (xar-erl-render-quote (car keys) kw)) acc))))
 
+;; Render `(case ...)` datum arms into Erlang `case` clauses, using `when V =:= ...` guards for multi-key clauses and stopping at defaults.
 (def xar-erl-render-case-clauses (clauses env stbl lvl has-def acc)
   (if (or (null clauses) has-def)
     (let* ((cpad (xar-indent (fx+ lvl 1)))
@@ -10739,6 +10735,7 @@
                        (xar-erl-render-case-clauses rem (xar-erl-env-with-used env1 u1) stbl lvl nil
                          (cons (cat cpad vnm " when " grd " -> " bstr) acc))))))))))))))
 
+;; Render `(case ...)` as an Erlang `case <scrut> of ... end` expression, falling back to `nil` when clauses are empty.
 (def xar-erl-render-case (scrut clauses env stbl lvl)
   (bind (sstr u1) (xar-erl-expr scrut env stbl nil 0)
     (let ((env1 (xar-erl-env-with-used env u1))
@@ -10761,6 +10758,7 @@
             (not (xar-adt-zero-field-in-p pat env stbl)))))
     (t nil)))
 
+;; Emit Erlang `case` clauses for each expanded pattern alternative, placing guard-safe `:when` tests in `when` and user-call guards in body fallbacks.
 (def xar-erl-render-match-alts (alts has-g guard body rem-clauses env stbl is-adt lvl acc)
   (if (null alts)
     (values acc (xar-erl-env-used env))
@@ -10774,7 +10772,7 @@
                (xar-erl-env-with-used env u2) stbl is-adt lvl
                (cons (cat cpad pstr " -> " bstr) acc))))
           ((xar-erl-guard-safe-p guard env1)
-           (bind (gstr u2) (xar-erl-cond guard env1 stbl)
+           (bind (gstr u2) (xar-erl-guard-expr guard env1 stbl)
              (bind (bstr u3) (xar-erl-render-body body (xar-erl-env-with-used env1 u2) stbl t (fx+ lvl 1))
                (xar-erl-render-match-alts (cdr alts) has-g guard body rem-clauses
                  (xar-erl-env-with-used env u3) stbl is-adt lvl
@@ -10799,6 +10797,7 @@
                          (xar-erl-env-with-used env u4) stbl is-adt lvl
                          (cons cl-s acc))))))))))))))
 
+;; Walk `(match ...)` clauses expanding `(or ...)` patterns, stopping after an unguarded wildcard, and appending `_ -> nil` if non-exhaustive.
 (def xar-erl-render-match-clauses (clauses env stbl is-adt lvl has-wild acc)
   (if (or (null clauses) has-wild)
     (let* ((cpad (xar-indent (fx+ lvl 1)))
@@ -10817,11 +10816,13 @@
               (xar-erl-render-match-clauses (if wild-now nil rem)
                 (xar-erl-env-with-used env u1) stbl is-adt lvl wild-now acc1))))))))
 
+;; Emit a fallback `case Var of ... end` over remaining match clauses when a non-guard-safe `:when` predicate evaluates false.
 (def xar-erl-render-match-on-var (vnm clauses env stbl is-adt lvl)
   (let ((pad (xar-indent lvl)))
     (bind (cls u1) (xar-erl-render-match-clauses clauses env stbl is-adt lvl nil nil)
       (values (cat "case " vnm " of\n" (string-join cls ";\n") "\n" pad "end") u1))))
 
+;; Render `(match ...)` as a native Erlang `case` expression with ADT-aware pattern matching and `:when` guards.
 (def xar-erl-render-match (scrut clauses env stbl lvl)
   (bind (sstr u1) (xar-erl-expr scrut env stbl nil 0)
     (let ((env1 (xar-erl-env-with-used env u1))
@@ -10844,6 +10845,7 @@
             (xar-erl-find-wild-clause (cdr clauses) env stbl is-adt)))
         (xar-erl-find-wild-clause (cdr clauses) env stbl is-adt)))))
 
+;; Emit Erlang `receive` clauses for expanded `recv-match` patterns, falling back to a body check when a `:when` guard calls user functions.
 (def xar-erl-render-recv-alts (alts has-g guard body wild-body env stbl is-adt lvl acc)
   (if (null alts)
     (values acc (xar-erl-env-used env))
@@ -10857,7 +10859,7 @@
                (xar-erl-env-with-used env u2) stbl is-adt lvl
                (cons (cat cpad pstr " -> " bstr) acc))))
           ((xar-erl-guard-safe-p guard env1)
-           (bind (gstr u2) (xar-erl-cond guard env1 stbl)
+           (bind (gstr u2) (xar-erl-guard-expr guard env1 stbl)
              (bind (bstr u3) (xar-erl-render-body body (xar-erl-env-with-used env1 u2) stbl t (fx+ lvl 1))
                (xar-erl-render-recv-alts (cdr alts) has-g guard body wild-body
                  (xar-erl-env-with-used env u3) stbl is-adt lvl
@@ -10880,6 +10882,7 @@
                        (xar-erl-env-with-used env u4) stbl is-adt lvl
                        (cons cl-s acc)))))))))))))
 
+;; Walk `recv-match` pattern clauses, expanding `(or ...)` patterns and rendering each into Erlang `receive` arms.
 (def xar-erl-render-recv-clauses (clauses wild-body env stbl is-adt lvl acc)
   (if (null clauses)
     (values (reverse acc) (xar-erl-env-used env))
@@ -10894,6 +10897,7 @@
               (xar-erl-render-recv-clauses rem wild-body
                 (xar-erl-env-with-used env u1) stbl is-adt lvl acc1))))))))
 
+;; Render `(recv-match ...)` as a native Erlang `receive ... [after Timeout -> ...] end` block.
 (def xar-erl-render-recv-match (args env stbl lvl)
   (bind (pcls has-after to-e abody) (xar-split-recv-clauses args nil)
     (if (and (null pcls) (not has-after))
@@ -10913,6 +10917,7 @@
 
 ;; ---- Map literal & spawn ----
 
+;; Pair alternating key/value expressions into `K => V` entries for an Erlang `#{...}` map literal.
 (def xar-erl-map-pairs (vals acc)
   (if (null vals)
     (reverse acc)
@@ -10921,6 +10926,7 @@
           (rem (if (pairp (cdr vals)) (cddr vals) nil)))
       (xar-erl-map-pairs rem (cons (cat k " => " v) acc)))))
 
+;; Render `(spawn fn [args])` as an Erlang `spawn(fun() -> ... end)` expression, unboxing literal `(list ...)` arg lists directly.
 (def xar-erl-render-spawn (args env stbl)
   (let ((n (xar-proper-list-len args)))
     (cond
@@ -10949,6 +10955,7 @@
 
 ;; ---- Main Erlang expression renderer (returns (values str new-used)) ----
 
+;; Render any Alien expression to Erlang syntax (atoms, vars, zero-field ADTs, `defvar` thunks, `fun f/n` refs, higher-order calls) threading used vars.
 (def xar-erl-expr (expr env stbl in-seq lvl)
   (let ((kw (xar-erl-env-kw env))
         (u (xar-erl-env-used env)))
@@ -10984,6 +10991,7 @@
       (t
        (xar-erl-call-expr expr env stbl in-seq lvl)))))
 
+;; Dispatch symbol-headed call expressions to Erlang special forms, actors, arithmetic, type predicates, collections, ADTs, or function calls.
 (def xar-erl-call-expr (expr env stbl in-seq lvl)
   (let* ((hd (car expr))
          (args (cdr expr))
@@ -11350,6 +11358,7 @@
 
 ;; ---- Top-level declaration renderers (records, data types, defuns, macros, defvars) ----
 
+;; Render `requires` or `ensures` contract predicates as indented `al_assert(..., kind)` Erlang expressions.
 (def xar-erl-render-asserts (exprs kind env stbl acc)
   (if (null exprs)
     (values (reverse acc) (xar-erl-env-used env))
@@ -11357,6 +11366,7 @@
       (xar-erl-render-asserts (cdr exprs) kind (xar-erl-env-with-used env u1) stbl
         (cons (cat "    al_assert(" cs ", \"" kind "\")") acc)))))
 
+;; Render termination `(decreases ...)` measures as indented `% decreases:` comments inside Erlang function bodies.
 (def xar-erl-render-decreases (decs env stbl acc)
   (if (null decs)
     (bytes-concat (reverse acc))
@@ -11364,19 +11374,22 @@
       (xar-erl-render-decreases (cdr decs) env stbl
         (cons (cat "    % decreases: " (xar-sanitize-comment es nil) "\n") acc)))))
 
+;; Format parameter type annotations into a comma-separated Erlang `-spec` argument list, defaulting untyped slots to `any()`.
 (def xar-erl-fmt-spec-params (ptypes acc)
   (if (null ptypes)
     (string-join (reverse acc) ", ")
     (xar-erl-fmt-spec-params (cdr ptypes)
       (cons (if (null (car ptypes)) "any()" (car ptypes)) acc))))
 
+;; Check whether at least one parameter carries a type annotation so `-spec` comments are emitted only when typed.
 (def xar-erl-has-any-type-p (ptypes)
   (cond
     ((null ptypes) nil)
     ((not (null (car ptypes))) t)
     (t (xar-erl-has-any-type-p (cdr ptypes)))))
 
-(def xar-erl-render-defun (form is-local is-macro env0 stbl docs annotate)
+;; Render a `def`/`defun`/`def-`/`defmacro` as an Erlang function clause with docblocks, `-spec` comments, contracts, and `Result` postcondition checks.
+(def xar-erl-render-defun (form is-local is-macro env0 stbl doc annotate)
   (let* ((fn-sym (cadr form))
          (raw-fn (str fn-sym))
          (params (car (cddr form)))
@@ -11385,8 +11398,7 @@
          (cm (xar-erl-env-curmod env0))
          (fn-name (xar-erl-flat-fn-name raw-fn cm kw stbl))
          (mod-ctx (xar-env-to-mod-ctx (xar-env-with-mod (xar-env-empty "py") cm (xar-erl-env-aliases env0) (xar-erl-env-unqual env0))))
-         (ann (if annotate (xar-erl-annotate-line form) ""))
-         (doc (xar-erl-lookup-doc docs cm "fn" raw-fn)))
+         (ann (if annotate (xar-erl-annotate-line form) "")))
     (bind (has-ret raw-ret has-cap cap-spec reqs0 ens0 decs body)
         (xar-split-defun-parts-ex rest)
       (bind (ret-ty-expr has-rpred rpred)
@@ -11441,6 +11453,7 @@
     (bind (fsym _ht _ty) (xar-split-typed-item (car fields))
       (xar-erl-struct-field-atoms (cdr fields) kw (cons (xar-erl-atom-ident (str fsym) kw) acc)))))
 
+;; Build Erlang constructor variable names and `field = Var` record initializer pairs from a struct's field atoms.
 (def xar-erl-struct-ctor-args (fatoms acc-v acc-p)
   (if (null fatoms)
     (values (reverse acc-v) (reverse acc-p))
@@ -11448,6 +11461,7 @@
            (vn (xar-erl-var-base fa)))
       (xar-erl-struct-ctor-args (cdr fatoms) (cons vn acc-v) (cons (cat fa " = " vn) acc-p)))))
 
+;; Emit non-colliding per-field record getter and functional-update (`with_`) helper functions for an Erlang `-record`.
 (def xar-erl-struct-field-helpers (rname sraw curmod fatoms kw stbl funs acc)
   (if (null fatoms)
     (bytes-concat (reverse acc))
@@ -11463,7 +11477,8 @@
       (xar-erl-struct-field-helpers rname sraw curmod (cdr fatoms) kw stbl funs
         (cons (cat gline wline) acc)))))
 
-(def xar-erl-render-struct (form env stbl docs annotate)
+;; Render `(struct ...)` / `(defstruct ...)` as an Erlang `-record(...)` declaration plus non-colliding `make_*`, `*_p`, getter, and updater helpers.
+(def xar-erl-render-struct (form env stbl doc annotate)
   (bind (_ssym sname-raw tparams) (xar-split-type-hdr (cadr form))
     (let* ((kw (xar-erl-env-kw env))
            (cm (xar-erl-env-curmod env))
@@ -11472,7 +11487,6 @@
            (fields (xar-struct-fields-ctx form stbl (xar-tparam-strs-to-set tparams (map)) mod-ctx))
            (fatoms (xar-erl-struct-field-atoms fields kw nil))
            (ann (if annotate (xar-erl-annotate-line form) ""))
-           (doc (xar-erl-lookup-doc docs cm "struct" sname-raw))
            (rec-decl (cat ann doc "-record(" rname ", {" (string-join fatoms ", ") "}).\n\n"))
            (funs (xar-erl-env-funs env))
            (nfields (xar-proper-list-len fatoms))
@@ -11501,6 +11515,7 @@
           (cat "{" tag "}")
           (cat "{" tag ", " (string-join ftys ", ") "}"))))))
 
+;; Render the field types of an ADT variant into Erlang Dialyzer type strings, defaulting untyped fields to `any()`.
 (def xar-erl-data-field-types (fields env stbl tpset acc)
   (if (null fields)
     (reverse acc)
@@ -11508,18 +11523,21 @@
       (xar-erl-data-field-types (cdr fields) env stbl tpset
         (cons (if has-ty (xar-erl-render-type ty env stbl tpset) "any()") acc)))))
 
+;; Render all variants of a `(data ...)` sum type into `{tag, ...}` Erlang tagged-tuple type expressions.
 (def xar-erl-data-variants-types (vs env stbl tpset acc)
   (if (null vs)
     (reverse acc)
     (xar-erl-data-variants-types (cdr vs) env stbl tpset
       (cons (xar-erl-data-var-type (car vs) env stbl tpset) acc))))
 
+;; Convert generic type parameter names into Erlang capitalized type variables for `%% -type` comments.
 (def xar-erl-tparams-vars (tps acc)
   (if (null tps)
     (reverse acc)
     (xar-erl-tparams-vars (cdr tps) (cons (xar-erl-var-base (car tps)) acc))))
 
-(def xar-erl-render-data (form env stbl docs annotate)
+;; Render an algebraic `(data ...)` type as a `%% -type name(Params) :: {tag, ...} | ...` tagged-tuple specification comment.
+(def xar-erl-render-data (form env stbl doc annotate)
   (bind (_tsym tname-raw tparams) (xar-split-type-hdr (cadr form))
     (let* ((kw (xar-erl-env-kw env))
            (cm (xar-erl-env-curmod env))
@@ -11528,7 +11546,6 @@
            (tvars (xar-erl-tparams-vars tparams nil))
            (vstrs (xar-erl-data-variants-types (cddr form) env stbl tpset nil))
            (ann (if annotate (xar-erl-annotate-line form) ""))
-           (doc (xar-erl-lookup-doc docs cm "data" tname-raw))
            (rhs (if (null vstrs) "none()" (string-join vstrs " | "))))
       (cat ann doc "%% -type " tatom "(" (string-join tvars ", ") ") :: " rhs ".\n\n"))))
 
@@ -11555,15 +11572,18 @@
                              (if (null defs) uq0 (xar-env-add-keys uq0 tm (map-keys defs))))))))))
           (xar-erl-env-with-mod env (xar-erl-env-curmod env) al1 uq1))))))
 
-;; Top-level walk collecting records, type specs, functions, and stray expressions
-(def xar-erl-render-forms-loop (forms env stbl docs annotate rec-acc type-acc fn-acc top-acc)
+;; Top-level walk collecting records, type specs, functions, and stray expressions with positional docblocks
+(def xar-erl-render-forms-loop (forms env stbl docs doc-pfx idx annotate rec-acc type-acc fn-acc top-acc)
   (if (null forms)
     (values rec-acc type-acc fn-acc top-acc)
-    (let ((f (car forms)) (rem (cdr forms)))
+    (let ((f (car forms))
+          (rem (cdr forms))
+          (nidx (fx+ idx 1)))
       (if (not (and (pairp f) (symbolp (car f))))
-        (xar-erl-render-forms-loop rem env stbl docs annotate rec-acc type-acc fn-acc (cons f top-acc))
+        (xar-erl-render-forms-loop rem env stbl docs doc-pfx nidx annotate rec-acc type-acc fn-acc (cons f top-acc))
         (let ((hn (str (car f)))
-              (flen (xar-proper-list-len f)))
+              (flen (xar-proper-list-len f))
+              (doc (xar-render-docblock-for f docs doc-pfx idx "erl")))
           (cond
             ((and (or (equal hn "def") (equal hn "defun") (equal hn "def-")
                       (equal hn "defun-local") (equal hn "defmacro"))
@@ -11571,20 +11591,20 @@
              (let ((code (xar-erl-render-defun f
                            (xar-str-eq2 hn "def-" "defun-local")
                            (equal hn "defmacro")
-                           env stbl docs annotate)))
-               (xar-erl-render-forms-loop rem env stbl docs annotate rec-acc type-acc (cons code fn-acc) top-acc)))
+                           env stbl doc annotate)))
+               (xar-erl-render-forms-loop rem env stbl docs doc-pfx nidx annotate rec-acc type-acc (cons code fn-acc) top-acc)))
             ((and (xar-str-eq2 hn "struct" "defstruct")
                   (fx>= flen 2)
                   (or (symbolp (cadr f)) (and (pairp (cadr f)) (symbolp (car (cadr f))))))
-             (bind (rdecl hcode) (xar-erl-render-struct f env stbl docs annotate)
-               (xar-erl-render-forms-loop rem env stbl docs annotate
+             (bind (rdecl hcode) (xar-erl-render-struct f env stbl doc annotate)
+               (xar-erl-render-forms-loop rem env stbl docs doc-pfx nidx annotate
                  (cons rdecl rec-acc) type-acc
                  (if (fx= (len hcode) 0) fn-acc (cons hcode fn-acc))
                  top-acc)))
             ((and (equal hn "data") (fx>= flen 2)
                   (or (symbolp (cadr f)) (and (pairp (cadr f)) (symbolp (car (cadr f))))))
-             (let ((tdecl (xar-erl-render-data f env stbl docs annotate)))
-               (xar-erl-render-forms-loop rem env stbl docs annotate rec-acc (cons tdecl type-acc) fn-acc top-acc)))
+             (let ((tdecl (xar-erl-render-data f env stbl doc annotate)))
+               (xar-erl-render-forms-loop rem env stbl docs doc-pfx nidx annotate rec-acc (cons tdecl type-acc) fn-acc top-acc)))
             ((and (equal hn "defvar") (fx>= flen 2) (symbolp (cadr f)))
              (let* ((raw (str (cadr f)))
                     (kw (xar-erl-env-kw env))
@@ -11594,33 +11614,35 @@
                     (ann (if annotate (xar-erl-annotate-line f) "")))
                (bind (istr _u) (xar-erl-expr init env stbl t 1)
                  (let ((code (cat ann vfn "() ->\n    " istr ".\n\n")))
-                   (xar-erl-render-forms-loop rem env stbl docs annotate rec-acc type-acc (cons code fn-acc) top-acc)))))
+                   (xar-erl-render-forms-loop rem env stbl docs doc-pfx nidx annotate rec-acc type-acc (cons code fn-acc) top-acc)))))
             ((equal hn "export")
-             (xar-erl-render-forms-loop rem env stbl docs annotate rec-acc type-acc fn-acc top-acc))
+             (xar-erl-render-forms-loop rem env stbl docs doc-pfx nidx annotate rec-acc type-acc fn-acc top-acc))
             ((equal hn "import")
              (let ((env2 (xar-erl-env-apply-import env f stbl)))
-               (xar-erl-render-forms-loop rem env2 stbl docs annotate rec-acc type-acc fn-acc top-acc)))
+               (xar-erl-render-forms-loop rem env2 stbl docs doc-pfx nidx annotate rec-acc type-acc fn-acc top-acc)))
             ((and (equal hn "module") (fx>= flen 2) (symbolp (cadr f)))
              (let* ((mraw (str (cadr f)))
                     (mlow (string-downcase mraw))
-                    (mdoc (xar-erl-lookup-doc docs nil "module" mraw))
-                    (mhdr (cat mdoc "% module " (xar-sanitize-comment mraw nil) "\n\n"))
+                    (cpfx (if (equal doc-pfx "t:") (cat "m:" (str idx) ":") ""))
+                    (mhdr (cat doc "% module " (xar-sanitize-comment mraw nil) "\n\n"))
                     (menv (xar-erl-env-with-mod env mlow (map) (map))))
                (bind (r1 t1 f1 top1)
-                   (xar-erl-render-forms-loop (cddr f) menv stbl docs annotate
+                   (xar-erl-render-forms-loop (cddr f) menv stbl docs cpfx 0 annotate
                      rec-acc type-acc (cons mhdr fn-acc) top-acc)
-                 (xar-erl-render-forms-loop rem env stbl docs annotate r1 t1 f1 top1))))
+                 (xar-erl-render-forms-loop rem env stbl docs doc-pfx nidx annotate r1 t1 f1 top1))))
             (t
-             (xar-erl-render-forms-loop rem env stbl docs annotate rec-acc type-acc fn-acc (cons f top-acc)))))))))
+             (xar-erl-render-forms-loop rem env stbl docs doc-pfx nidx annotate rec-acc type-acc fn-acc (cons f top-acc)))))))))
 
 ;; ---- Minimal al_* Erlang runtime helpers (emitted ONLY when referenced) ----
 
+;; Scan rendered Erlang code for referenced `al_*` helpers and close transitive helper dependencies (`al_assert` -> `al_truthy`, `al_f64` -> `al_int`).
 (def xar-erl-helpers-used (body)
   (let* ((u0 (xar-list-to-set (xar-helpers-used-loop (xar-erl-helper-names) body nil)))
          (u1 (if (has u0 "al_assert") (put u0 "al_truthy" t) u0))
          (u2 (if (has u1 "al_f64") (put u1 "al_int" t) u1)))
     u2))
 
+;; Emit minimal Erlang definitions for only the `al_*` Alien semantics helper functions referenced in the rendered module.
 (def xar-erl-render-helpers (body)
   (let ((used (xar-erl-helpers-used body)))
     (if (null (map-keys used))
@@ -11764,6 +11786,7 @@
 
 ;; ---- Erlang program entrypoints ----
 
+;; Full Erlang rendering pipeline combining prescan, injective mangling, single-module naming, records, functions, `al_toplevel/0`, and selective helpers.
 (def xar-render-erl-program-docs (forms annotate cases docs)
   (let ((r (with-arena
              (let* ((stats (xar-prescan-with-cases forms cases))
@@ -11784,7 +11807,7 @@
                (bind (funs vars exps) (xar-erl-collect-funs-loop forms nil kw stbl (map) (map) nil (map))
                  (let ((env0 (xar-erl-env-make (map) (map) kw nil (map) (map) funs vars)))
                    (bind (rec-acc type-acc fn-acc top-acc)
-                       (xar-erl-render-forms-loop forms env0 stbl docs annotate nil nil nil nil)
+                       (xar-erl-render-forms-loop forms env0 stbl docs "t:" 0 annotate nil nil nil nil)
                      (let* ((top-exprs (reverse top-acc))
                             (top-fn (if (null top-exprs)
                                       ""
@@ -11803,6 +11826,7 @@
                        (vec out df st ef (xar-count-lines out))))))))))
     (values (at r 0) (at r 1) (at r 2) (at r 3) (at r 4))))
 
+;; Render parsed Alien forms to Erlang without raw-source docblocks.
 (def xar-render-erl-program (forms annotate cases)
   (xar-render-erl-program-docs forms annotate cases (map)))
 
@@ -12037,6 +12061,7 @@
       (let ((res (sys-exec (list node "--check" path) "")))
         (values (fx= (car res) 0) (nth 2 res))))))
 
+;; Validate rendered Go output syntax via `gofmt -e`, reporting an explicit `[SKIP]` when `gofmt` is absent.
 (def xar-validate-go (path) (!io !fs !exec)
   (let ((gf (xar-which-cached "gofmt" path)))
     (if (equal gf "")
@@ -12044,6 +12069,7 @@
       (let ((res (sys-exec (list gf "-e" path) "")))
         (values (fx= (car res) 0) (nth 2 res))))))
 
+;; Validate rendered Erlang output by compiling with `erlc` into a temp directory, reporting an explicit `[SKIP]` when `erlc` is absent.
 (def xar-validate-erl (path td) (!io !fs !exec)
   (let ((erlc (xar-which-cached "erlc" path)))
     (if (equal erlc "")
@@ -13198,14 +13224,15 @@
                       "symbol case keys (single and list) and a non-last t/else default behave as in Alien under python3/node; js int skips only space/tab/CR/LF (VT, FF, leading NUL give 0; embedded NUL stops the number)"
                       (cat "py=" (xar-trim (cadr pr)) " " (xar-trim (nth 2 pr)) " js=" (xar-trim (cadr jr)) " " (xar-trim (nth 2 jr))))))))))))))
 
+;; Self-test verifying `;;` docblock preservation, escaping, indentation, `--annotate` interplay, and banner/header filtering across py/js/ts/rust.
 (def xar-st-docblocks (td) (!io !fs !exec !try)
   (let ((src (cat
                ";;; FILE-HEADER-MUST-NOT-ATTACH\n"
                ";;; Second file header line\n"
                "\n"
                ";;; ========\n"
-               ";; Core math module.\r\n"
                ";; --------\n"
+               ";; Core math module.\r\n"
                "(module doc.math\n"
                "  (export Box make-box Val ok-p add-safe)\n"
                "  ;; Tagged value ADT.\n"
@@ -13225,7 +13252,12 @@
                "  (dm/add-safe n n))\n"
                "\n"
                ";;; ========\n"
+               ";;; SECTION-BANNER-MUST-NOT-ATTACH\n"
+               ";;; ========\n"
                "(def no-doc-after-divider ((n i64)) -> i64 n)\n"
+               "\n"
+               ";; Pipe-escaped function docblock.\n"
+               "(def |pipe-fn| ((x i64)) -> i64 x)\n"
                "\n"
                ";; Macro docblock.\n"
                "(defmacro id-mac (x) x)\n")))
@@ -13234,62 +13266,85 @@
         (bind (js-out _d2 _s2 _i2 _l2) (xar-render-program-src src forms "js" nil)
           (bind (ts-out _d3 _s3 _i3 _l3) (xar-render-program-src src forms "ts" nil)
             (bind (rs-out _d4 _s4 _i4 _l4) (xar-render-program-src src forms "rust" nil)
-              (bind (py-ann _d5 _s5 _i5 _l5) (xar-render-program-src src forms "py" t)
-                (bind (js-ann _d6 _s6 _i6 _l6) (xar-render-program-src src forms "js" t)
-                  (bind (rs-ann _d7 _s7 _i7 _l7) (xar-render-program-src src forms "rust" t)
-                    (xar-with-py-js-check td "doc" py-out js-out py-ok py-err js-ok js-err
-                      (xar-with-py-js-check td "docann" py-ann js-ann pya-ok pya-err jsa-ok jsa-err
-                        (let* ((py-chk (and (xar-has-all py-out
-                                              "# Core math module.\n# module doc.math"
-                                              "# Tagged value ADT.\n"
-                                              "# Adds x and y; handles tricky chars: */ alert(1), \"\"\"triple\"\"\", 'q', \\bs, λ.\n#\n#   - preserves extra leading space\n"
-                                              "# Private helper after elided inline import.\n# local\ndef helper_double"
-                                              "# Macro docblock.\n")
-                                            (xar-has-all py-ann "# Alien: " "# Private helper after elided inline import.")
-                                            (not (xar-str-contains-p py-out "FILE-HEADER-MUST-NOT-ATTACH"))
-                                            (not (xar-str-contains-p py-out "TRAILING-MUST-NOT-ATTACH"))
-                                            (not (xar-str-contains-p py-out "========"))
-                                            (not (xar-str-contains-p py-out "--------"))
-                                            (not (xar-str-contains-p py-out "\r"))))
-                               (js-chk (and (xar-has-all js-out
-                                              "/** Core math module. */\n// module doc.math"
-                                              "/** Tagged value ADT. */\n"
-                                              "/**\n * Adds x and y; handles tricky chars: * / alert(1), \"\"\"triple\"\"\", 'q', \\bs, λ.\n *\n *   - preserves extra leading space\n */\n"
-                                              "/** Private helper after elided inline import. */\n// local\n"
-                                              "/** Macro docblock. */\n")
-                                            (xar-has-all js-ann "// Alien: " "/** Private helper after elided inline import. */")
-                                            (not (xar-str-contains-p js-out "*/ alert(1)"))
-                                            (not (xar-str-contains-p js-out "FILE-HEADER-MUST-NOT-ATTACH"))
-                                            (not (xar-str-contains-p js-out "TRAILING-MUST-NOT-ATTACH"))
-                                            (not (xar-str-contains-p js-out "========"))))
-                               (ts-chk (and (xar-has-all ts-out
-                                              "/** Core math module. */\nexport namespace doc.math"
-                                              "  /** Tagged value ADT. */\n"
-                                              "  /**\n   * Adds x and y; handles tricky chars: * / alert(1), \"\"\"triple\"\"\", 'q', \\bs, λ.\n   *\n   *   - preserves extra leading space\n   */\n"
-                                              "/** Private helper after elided inline import. */\n")
-                                            (not (xar-str-contains-p ts-out "*/ alert(1)"))
-                                            (not (xar-str-contains-p ts-out "FILE-HEADER-MUST-NOT-ATTACH"))
-                                            (not (xar-str-contains-p ts-out "TRAILING-MUST-NOT-ATTACH"))))
-                               (rs-chk (and (xar-has-all rs-out
-                                              "/// Core math module.\npub mod doc {"
-                                              "        /// Tagged value ADT.\n"
-                                              "        /// Adds x and y; handles tricky chars: */ alert(1), \"\"\"triple\"\"\", 'q', \\bs, λ.\n        ///\n        ///   - preserves extra leading space\n        pub fn add_safe"
-                                              "/// Private helper after elided inline import.\n// local\nfn helper_double"
-                                              "/// Macro docblock.\n")
-                                            (xar-has-all rs-ann "// Alien: " "/// Private helper after elided inline import.")
-                                            (not (xar-str-contains-p rs-out "FILE-HEADER-MUST-NOT-ATTACH"))
-                                            (not (xar-str-contains-p rs-out "TRAILING-MUST-NOT-ATTACH"))
-                                            (not (xar-str-contains-p rs-out "========"))))
-                               (ok (and py-ok js-ok pya-ok jsa-ok py-chk js-chk ts-chk rs-chk)))
-                          (xar-st-report "docblocks" ok
-                            (if ok
-                              "docblocks preserved in py/js/ts/rust (nested module indent, */ escape, --annotate, headers/dividers/trailing skipped)"
-                              (cat "py_ok=" (xar-okstr py-ok py-err) " js_ok=" (xar-okstr js-ok js-err)
-                                   " pya_ok=" (xar-okstr pya-ok pya-err) " jsa_ok=" (xar-okstr jsa-ok jsa-err)
-                                   " py_chk=" (if py-chk "t" "nil") " js_chk=" (if js-chk "t" "nil")
-                                   " ts_chk=" (if ts-chk "t" "nil") " rs_chk=" (if rs-chk "t" "nil")
-                                   " py_err=" py-err " js_err=" js-err))))))))))))))))
+              (bind (go-out _dg _sg _ig _lg) (xar-render-program-src src forms "go" nil)
+                (bind (erl-out _de _se _ie _le) (xar-render-program-src src forms "erl" nil)
+                  (bind (py-ann _d5 _s5 _i5 _l5) (xar-render-program-src src forms "py" t)
+                    (bind (js-ann _d6 _s6 _i6 _l6) (xar-render-program-src src forms "js" t)
+                      (bind (rs-ann _d7 _s7 _i7 _l7) (xar-render-program-src src forms "rust" t)
+                        (xar-with-py-js-check td "doc" py-out js-out py-ok py-err js-ok js-err
+                          (xar-with-py-js-check td "docann" py-ann js-ann pya-ok pya-err jsa-ok jsa-err
+                            (let* ((py-chk (and (xar-has-all py-out
+                                                  "# Core math module.\n# module doc.math"
+                                                  "# Tagged value ADT.\n"
+                                                  "# Adds x and y; handles tricky chars: */ alert(1), \"\"\"triple\"\"\", 'q', \\bs, λ.\n#\n#   - preserves extra leading space\n"
+                                                  "# Private helper after elided inline import.\n# local\ndef helper_double"
+                                                  "# Pipe-escaped function docblock.\n"
+                                                  "# Macro docblock.\n")
+                                                (xar-has-all py-ann "# Alien: " "# Private helper after elided inline import.")
+                                                (not (xar-str-contains-p py-out "FILE-HEADER-MUST-NOT-ATTACH"))
+                                                (not (xar-str-contains-p py-out "SECTION-BANNER-MUST-NOT-ATTACH"))
+                                                (not (xar-str-contains-p py-out "TRAILING-MUST-NOT-ATTACH"))
+                                                (not (xar-str-contains-p py-out "========"))
+                                                (not (xar-str-contains-p py-out "--------"))
+                                                (not (xar-str-contains-p py-out "\r"))))
+                                   (js-chk (and (xar-has-all js-out
+                                                  "/** Core math module. */\n// module doc.math"
+                                                  "/** Tagged value ADT. */\n"
+                                                  "/**\n * Adds x and y; handles tricky chars: * / alert(1), \"\"\"triple\"\"\", 'q', \\bs, λ.\n *\n *   - preserves extra leading space\n */\n"
+                                                  "/** Private helper after elided inline import. */\n// local\n"
+                                                  "/** Macro docblock. */\n")
+                                                (xar-has-all js-ann "// Alien: " "/** Private helper after elided inline import. */")
+                                                (not (xar-str-contains-p js-out "*/ alert(1)"))
+                                                (not (xar-str-contains-p js-out "FILE-HEADER-MUST-NOT-ATTACH"))
+                                                (not (xar-str-contains-p js-out "SECTION-BANNER-MUST-NOT-ATTACH"))
+                                                (not (xar-str-contains-p js-out "TRAILING-MUST-NOT-ATTACH"))
+                                                (not (xar-str-contains-p js-out "========"))))
+                                   (ts-chk (and (xar-has-all ts-out
+                                                  "/** Core math module. */\nexport namespace doc.math"
+                                                  "  /** Tagged value ADT. */\n"
+                                                  "  /**\n   * Adds x and y; handles tricky chars: * / alert(1), \"\"\"triple\"\"\", 'q', \\bs, λ.\n   *\n   *   - preserves extra leading space\n   */\n"
+                                                  "/** Private helper after elided inline import. */\n")
+                                                (not (xar-str-contains-p ts-out "*/ alert(1)"))
+                                                (not (xar-str-contains-p ts-out "FILE-HEADER-MUST-NOT-ATTACH"))
+                                                (not (xar-str-contains-p ts-out "SECTION-BANNER-MUST-NOT-ATTACH"))
+                                                (not (xar-str-contains-p ts-out "TRAILING-MUST-NOT-ATTACH"))))
+                                   (rs-chk (and (xar-has-all rs-out
+                                                  "/// Core math module.\npub mod doc {"
+                                                  "        /// Tagged value ADT.\n"
+                                                  "        /// Adds x and y; handles tricky chars: */ alert(1), \"\"\"triple\"\"\", 'q', \\bs, λ.\n        ///\n        ///   - preserves extra leading space\n        pub fn add_safe"
+                                                  "/// Private helper after elided inline import.\n// local\nfn helper_double"
+                                                  "/// Macro docblock.\n")
+                                                (xar-has-all rs-ann "// Alien: " "/// Private helper after elided inline import.")
+                                                (not (xar-str-contains-p rs-out "FILE-HEADER-MUST-NOT-ATTACH"))
+                                                (not (xar-str-contains-p rs-out "SECTION-BANNER-MUST-NOT-ATTACH"))
+                                                (not (xar-str-contains-p rs-out "TRAILING-MUST-NOT-ATTACH"))
+                                                (not (xar-str-contains-p rs-out "========"))))
+                                   (go-chk (and (xar-has-all go-out
+                                                  "// Core math module.\n// module doc.math"
+                                                  "// Pipe-escaped function docblock.\nfunc pipeFn"
+                                                  "// Private helper after elided inline import.\n// local\nfunc helperDouble")
+                                                (not (xar-str-contains-p go-out "FILE-HEADER-MUST-NOT-ATTACH"))
+                                                (not (xar-str-contains-p go-out "SECTION-BANNER-MUST-NOT-ATTACH"))
+                                                (not (xar-str-contains-p go-out "TRAILING-MUST-NOT-ATTACH"))))
+                                   (erl-chk (and (xar-has-all erl-out
+                                                   "%% Core math module.\n% module doc.math"
+                                                   "%% Pipe-escaped function docblock.\n% -spec pipe_fn("
+                                                   "%% Private helper after elided inline import.\n% local\n")
+                                                 (not (xar-str-contains-p erl-out "FILE-HEADER-MUST-NOT-ATTACH"))
+                                                 (not (xar-str-contains-p erl-out "SECTION-BANNER-MUST-NOT-ATTACH"))
+                                                 (not (xar-str-contains-p erl-out "TRAILING-MUST-NOT-ATTACH"))))
+                                   (ok (and py-ok js-ok pya-ok jsa-ok py-chk js-chk ts-chk rs-chk go-chk erl-chk)))
+                              (xar-st-report "docblocks" ok
+                                (if ok
+                                  "docblocks preserved in py/js/ts/rust/go/erl (nested module indent, */ escape, |pipe-fn|, --annotate, banners/dividers/trailing skipped)"
+                                  (cat "py_ok=" (xar-okstr py-ok py-err) " js_ok=" (xar-okstr js-ok js-err)
+                                       " pya_ok=" (xar-okstr pya-ok pya-err) " jsa_ok=" (xar-okstr jsa-ok jsa-err)
+                                       " py_chk=" (if py-chk "t" "nil") " js_chk=" (if js-chk "t" "nil")
+                                       " ts_chk=" (if ts-chk "t" "nil") " rs_chk=" (if rs-chk "t" "nil")
+                                       " go_chk=" (if go-chk "t" "nil") " erl_chk=" (if erl-chk "t" "nil")
+                                       " py_err=" py-err " js_err=" js-err))))))))))))))))))
 
+;; Write one rendered Go test program to a temporary `.go` file, syntax-check it via `gofmt`, and unlink it.
 (def xar-st-go-check-one (td stem src-go) (!io !fs !exec)
   (let ((gp (xar-path-join td (cat stem ".go"))))
     (write-file gp src-go)
@@ -13297,6 +13352,7 @@
       (xar-safe-unlink gp)
       (values ok err))))
 
+;; Self-test verifying the Go renderer across `go`/`golang` aliases, ADTs, generics, injective mangling, docblocks, actors, contracts, and `gofmt`.
 (def xar-st-go (td) (!io !fs !exec !try)
   (let* ((norm-ok (and (equal (xar-norm-lang "go") "go")
                        (equal (xar-norm-lang "golang") "go")
@@ -13347,7 +13403,8 @@
              "      (catch-return\n"
              "        (if (> res 0)\n"
              "          (return-val (list big inf ninf nan raw fut rm chan defer go (get map 'k)))\n"
-             "          (foo-bar 1 2 3 4))))))\n"))
+             "          (foo-bar 1 2 3 4))))))\n"
+             "(def punct-arg (|-|) (+ |-| 1))\n"))
          (pres1 (xar-parse-lisp (xar-st-synthetic-src)))
          (pres2 (xar-parse-lisp rich-src)))
     (if (or (null (car pres1)) (null (car pres2)))
@@ -13392,7 +13449,12 @@
                                           "alFuture("
                                           "alRecvTimeout("
                                           "alCatchReturn("
-                                          "alQuasiquote(")
+                                          "alQuasiquote("
+                                          "_, ok := __xar_m.(AdtCore__None)"
+                                          "_, ok := __xar_m.(AdtCore__Some)"
+                                          "if r := recover(); r != nil")
+                                        (not (xar-str-contains-p go-rich "alIsStruct"))
+                                        (not (xar-str-contains-p go-rich "func punctArg(_ "))
                                         (not (xar-str-contains-p go-rich "import \""))))
                          (doc-chk (and (xar-has-all go-rich
                                          "// Core ADT module.\n// module adt.core\n"
@@ -13416,6 +13478,7 @@
                              " syn=" (if syn-chk "t" "nil") " rich=" (if rich-chk "t" "nil") " doc=" (if doc-chk "t" "nil")
                              " e1=" err1 " e2=" err2 " e3=" err3)))))))))))))
 
+;; Self-test verifying the Erlang renderer across `-module`/`-export`, records, ADTs, shadowing, actors, injective mangling, docblocks, and `erlc`.
 (def xar-st-erl (td) (!io !fs !exec !try)
   (let* ((src
            (cat
@@ -13452,7 +13515,9 @@
              "      (list (f64 \"nan\") (f64 \"inf\") (f64 \"-inf\") #(1 2) (map 'k 1)))))\n"
              "(def foo-bar (x) x)\n"
              "(def foo_bar (x) (+ x 1))\n"
-             "(def case (after) (if after 1 2))\n"))
+             "(def case (after) (if after 1 2))\n"
+             "(def guard-truthy (v) (match v (x :when x 1) (x :when (and x (> x 0)) 2) (_ 0)))\n"
+             "(def under-arg (__) (+ __ 1))\n"))
          (pres (xar-parse-lisp src)))
     (if (null (car pres))
       (xar-st-report "erlang-renderer" nil (cdr pres))
@@ -13466,9 +13531,9 @@
                   (xar-safe-unlink ep)
                   (xar-safe-unlink (xar-path-join td "alien_mod.beam"))
                   (let* ((ok-hdr (xar-has-all out
-                                   "% [Alien pure view (erlang) | 5 fns, 2 structs | 1 effectful]"
+                                   "% [Alien pure view (erlang) | 7 fns, 2 structs | 1 effectful]"
                                    "-module(alien_mod)."
-                                   "-export([actor_demo/1, foo_bar/1, foo_bar_2/1, case_/1])."))
+                                   "-export([actor_demo/1, foo_bar/1, foo_bar_2/1, case_/1, guard_truthy/1, under_arg/1])."))
                          (ok-no-priv (not (xar-str-contains-p out "helper_inc/1")))
                          (ok-structs (xar-has-all out
                                        "-record(pt, {x, y})."
@@ -13482,16 +13547,22 @@
                                       "receive"
                                       "{some, M} when (M > 0) -> M"
                                       "after 100 ->"))
-                         (ok-exprs (xar-has-all out
-                                     "case "
-                                     "true -> "
-                                     "false -> "
-                                     "1000000000000000000000000000000"
-                                     "al_vec([1, 2])"
-                                     "#{k => 1}"
-                                     "al_wrap("
-                                     "al_truthy("
-                                     "case_(After) ->"))
+                         (ok-exprs (and (xar-has-all out
+                                          "case "
+                                          "true -> "
+                                          "false -> "
+                                          "1000000000000000000000000000000"
+                                          "al_vec([1, 2])"
+                                          "#{k => 1}"
+                                          "al_wrap("
+                                          "al_truthy("
+                                          "case_(After) ->"
+                                          "when ((X =/= nil) andalso (X =/= false)) -> 1"
+                                          "when (((X_1 =/= nil) andalso (X_1 =/= false)) andalso (X_1 > 0)) -> 2"
+                                          "under_arg(_V) ->")
+                                        (not (xar-str-contains-p out "when al_truthy("))
+                                        (not (xar-str-contains-p out "when (al_truthy("))
+                                        (not (xar-str-contains-p out "under_arg(_)"))))
                          (ok-no-unused-helpers (not (xar-str-contains-p out "al_div(")))
                          (ok-docs (and (xar-has-all out
                                          "%% Option ADT for testing tagged tuples.\n%% -type option(A)"
@@ -13503,7 +13574,7 @@
                                        (xar-has-all out-ann "% Alien: (def actor-demo" "%% Actor demo with spawn")
                                        (not (xar-str-contains-p out-nodoc "%% Actor demo with spawn"))
                                        (xar-str-contains-p out-nodoc "-module(alien_mod).")))
-                         (ok-counts (and (fx= df 5) (fx= st 2) (fx= ef 1)))
+                         (ok-counts (and (fx= df 7) (fx= st 2) (fx= ef 1)))
                          (ok (and erlc-ok ok-hdr ok-no-priv ok-structs ok-shadow ok-actors
                                   ok-exprs ok-no-unused-helpers ok-docs ok-counts)))
                     (xar-st-report "erlang-renderer" ok
