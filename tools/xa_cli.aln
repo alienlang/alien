@@ -746,7 +746,7 @@
     (print "  --verify-native           Verify pure compilation + zero-dep native certifying verifier (alien-verify)")
     (print "  --native                  Use native verifier backend with --verify (alias for --verify-native)")
     (print "  --lean                    Extract pure Alien --file to Lean 4 via alien-lean")
-    (print "  --render <py|js|ts|rust|compact>")
+    (print "  --render <py|js|ts|rust|go|erl|compact>")
     (print "                            Render Alien --file to human-readable or compact Alien syntax via alien-render")
     (print "  --fmt                     Format/flatten Alien --file (let->let*, ->>, cond, and/or) via alien-fmt")
     (print "  --fmt-in-place, -i        Format --file in place (implies --fmt; requires regular file)")
@@ -755,7 +755,7 @@
     (print "  --macroexpand             Alias for --expand-macros")
     (print "  --emit-air                Emit verified AIR-H IR for --file (stdout or --out <path>)")
     (print "  --emit-air-l              Emit verified AIR-L IR for --file (stdout or --out <path>)")
-    (print "  --setup-git-diff <py|js|ts|rust>")
+    (print "  --setup-git-diff <py|js|ts|rust|go|erl>")
     (print "                            Configure git diff.alien.textconv + .gitattributes for Alien files")
     (print "")
     (print "Backend & Output:")
@@ -877,16 +877,18 @@
         (equal low "js") (equal low "javascript")
         (equal low "ts") (equal low "typescript")
         (equal low "rust") (equal low "rs")
+        (equal low "go") (equal low "golang")
+        (equal low "erl") (equal low "erlang")
         (equal low "compact") (equal low "alien"))))
 
 ;; Consume and validate the --render language option.
 (def xac-take-render (rest opts)
   (if (null rest)
-    (cons nil "missing value for --render (expected py, js, ts, rust, or compact)")
+    (cons nil "missing value for --render (expected py, js, ts, rust, go, erl, or compact)")
     (let ((lang (car rest)))
       (if (xac-valid-render-lang-p lang)
         (xac-parse-args-loop (cdr rest) (put opts "render" lang))
-        (cons nil (cat "invalid --render value: " lang " (expected py, js, ts, rust, or compact)"))))))
+        (cons nil (cat "invalid --render value: " lang " (expected py, js, ts, rust, go, erl, or compact)"))))))
 
 ;; Normalize a --setup-git-diff language alias to its canonical short name (py, js, ts, rust).
 (def xac-normalize-git-diff-lang (raw)
@@ -896,16 +898,18 @@
       ((or (equal low "js") (equal low "javascript")) "js")
       ((or (equal low "ts") (equal low "typescript")) "ts")
       ((or (equal low "rust") (equal low "rs")) "rust")
+      ((or (equal low "go") (equal low "golang")) "go")
+      ((or (equal low "erl") (equal low "erlang")) "erl")
       (t nil))))
 
 ;; Consume and validate the --setup-git-diff language option.
 (def xac-take-git-diff (rest opts)
   (if (null rest)
-    (cons nil "missing value for --setup-git-diff (expected py, js, ts, or rust)")
+    (cons nil "missing value for --setup-git-diff (expected py, js, ts, rust, go, or erl)")
     (let* ((raw (car rest))
            (norm (xac-normalize-git-diff-lang raw)))
       (if (null norm)
-        (cons nil (cat "invalid --setup-git-diff value: " raw " (expected py, js, ts, or rust)"))
+        (cons nil (cat "invalid --setup-git-diff value: " raw " (expected py, js, ts, rust, go, or erl)"))
         (xac-parse-args-loop (cdr rest) (put opts "setup-git-diff" norm))))))
 
 ;; Check whether a single capability token is one of the 9 supported static capability names.
@@ -1577,7 +1581,7 @@
             0))))))
 
 ;; ---------------------------------------------------------------------------
-;; Mode 2b: --setup-git-diff <py|js|ts|rust> [--dry-run]
+;; Mode 2b: --setup-git-diff <py|js|ts|rust|go|erl> [--dry-run]
 ;; ---------------------------------------------------------------------------
 
 ;; True when .gitattributes exists but is a symlink (write-file would follow it and
