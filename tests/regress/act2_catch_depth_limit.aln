@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; catch-return nesting: depth 1709 works, 1710 raises the clean depth error (the actor error hook slot used to live inside the record table).
+(def crec ((n i64)) (if (= n 0) 7 (catch-return (+ 1 (crec (- n 1))))))
+(def main () (crec 1710))

@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k
+(def find-rss (s i) (if (>= (+ i 6) (len s)) i (if (equal (sub s i (+ i 6)) "VmRSS:") (+ i 6) (find-rss s (+ i 1)))))
+(def digits (s i acc) (let ((c (at s i))) (if (and (>= c 48) (<= c 57)) (digits s (+ i 1) (+ (* acc 10) (- c 48))) (if (and (= c 32) (= acc 0)) (digits s (+ i 1) acc) (if (and (= c 9) (= acc 0)) (digits s (+ i 1) acc) acc)))))
+(def rss-kb () !fs-ro (let ((s (read-file "/proc/self/status"))) (digits s (find-rss s 0) 0)))
+(def loop (i acc) (if (>= i 40000) acc (loop (+ i 1) (+ acc (force (future (+ i 1)))))))
+(def twice (i acc) (if (>= i 2000) acc (let ((f (future (* i 2)))) (twice (+ i 1) (+ acc (force f) (force f))))))
+(def main () !fs-ro (let* ((a (loop 0 0)) (b (twice 0 0)) (kb (rss-kb))) (list a b (< kb 40000))))

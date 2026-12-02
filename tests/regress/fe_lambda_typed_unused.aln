@@ -1,0 +1,3 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; typed lambda params are rejected statically, even in a never-applied lambda
+(def main () (let ((f (lambda ((x i64)) x))) 1))

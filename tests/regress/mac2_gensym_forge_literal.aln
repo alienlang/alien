@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; a macro that is not handed another expansion's gensym must still not conjure it from a literal (id 1 = first expansion)
+(defmacro mkbind (body) `(let ((tmp# 42)) ,body))
+(defmacro peek () (sym (cat "__mg_" "1" "_tmp")))
+(def main () (mkbind (peek)))

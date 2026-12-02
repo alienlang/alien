@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,eval
+(defstruct pt (a any) (b any))
+(def getb ((p pt) vecp) (pt-b p))
+(def dyn (n) (cond ((fx= n 0) (make-pt 1 2)) ((fx= n 1) (vec 'x 5 6)) ((fx= n 2) (vec 'x)) (t 42)))
+(def tag (th) !try (vec-ref (xa-try th) 0))
+(def main () !try (list (getb (dyn 0) 0)
+  (tag (lambda () (getb (dyn 1) 0)))
+  (tag (lambda () (getb (dyn 2) (lambda (z) t))))
+  (tag (lambda () (getb (dyn 3) (lambda (z) t))))
+  (tag (lambda () (getb (dyn 1) (lambda (z) t))))))

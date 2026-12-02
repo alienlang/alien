@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; FRONT-3/DF-15: funcall / apply of a literal (list ...) in tail position are guaranteed tail calls
+(def lp (f n) (if (= n 0) 'ok (apply f (list f (- n 1)))))
+(def cps (n k) (if (= n 0) (funcall k 'ok) (cps (- n 1) (lambda (v) (funcall k v)))))
+(def a1 (n) (if (= n 0) 'done (apply a2 (list (- n 1)))))
+(def a2 (n) (a1 n))
+(def main () (list
+  (let ((f (lambda (g m) (if (= m 0) 'ok (funcall g g (- m 1)))))) (funcall f f 3000000))
+  (lp (lambda (g m) (lp g m)) 3000000)
+  (cps 1000000 (lambda (v) v))
+  (a1 3000000)))

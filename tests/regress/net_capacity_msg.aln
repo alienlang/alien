@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k
+;; Authenticated-connection budget (128) exhausted: the 129th node-connect must fail with the explicit "listener at capacity"
+;; diagnostic (not "truncated handshake greeting").  Needs ALIEN_NODE_COOKIE (alien-test / tools/run_tests.sh set it).
+(def connect-n ((i i64) (stop i64)) (!io !net !actors)
+  (if (equal i stop)
+    0
+    (let ((c (node-connect i "127.0.0.1" 28903))) (connect-n (+ i 1) stop))))
+(def main () (!io !net !actors)
+  (node-listen 1 28903)
+  (connect-n 2 130)
+  (node-connect 200 "127.0.0.1" 28903))

@@ -1,0 +1,996 @@
+;;; xa_stdlib.aln -- 100% tail-recursive Lisp parser, recursive format-sexp & 88-column format-program
+;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
+
+(def xa-std-lparen () (string-ref (format-sexp (list 1)) 0))
+
+(def xa-std-rparen () (string-ref (format-sexp (list 1)) 2))
+
+(def xa-std-join-pass (xs acc)
+  (cond
+    ((null xs) (reverse acc))
+    ((null (cdr xs)) (reverse (cons (car xs) acc)))
+    (t
+     (let ((m (cat (car xs) (nth 1 xs))))
+       (xa-std-join-pass (cdr (cdr xs)) (cons m acc))))))
+
+(def xa-std-join-chunks (xs)
+  (cond
+    ((null xs) "")
+    ((null (cdr xs)) (car xs))
+    (t (xa-std-join-chunks (xa-std-join-pass xs nil)))))
+
+(def xa-std-join-rev (rxs) (xa-std-join-chunks (reverse rxs)))
+
+(def xa-std-spaces-loop (n acc)
+  (cond
+    ((<= n 0) (xa-std-join-rev acc))
+    ((>= n 8) (xa-std-spaces-loop (- n 8) (cons "        " acc)))
+    (t (xa-std-spaces-loop (- n 1) (cons " " acc)))))
+
+(def xa-std-spaces (n) (xa-std-spaces-loop n nil))
+
+(def xa-std-list-len-loop (xs acc)
+  (if (null xs) acc (xa-std-list-len-loop (cdr xs) (+ acc 1))))
+
+(def xa-std-proper-list-p (v)
+  (cond
+    ((null v) t)
+    ((pairp v) (xa-std-proper-list-p (cdr v)))
+    (t nil)))
+
+(def xa-std-esc-char (cc ch)
+  (cond
+    ((equal cc 92) "\\\\")
+    ((equal cc 34) "\\\"")
+    ((equal cc 10) "\\n")
+    ((equal cc 9) "\\t")
+    ((equal cc 13) "\\r")
+    (t ch)))
+
+(def xa-std-esc-run (s idx lim)
+  (if (>= idx lim)
+    idx
+    (let ((cc (char-code-at s idx)))
+      (if (or (equal cc 92)
+            (equal cc 34)
+            (equal cc 10)
+            (equal cc 9)
+            (equal cc 13))
+        idx
+        (xa-std-esc-run s (+ idx 1) lim)))))
+
+(def xa-std-esc-loop (s idx lim acc)
+  (let* ((e (xa-std-esc-run s idx lim))
+         (acc2 (if (> e idx) (cons (sub s idx e) acc) acc)))
+    (if (>= e lim)
+      (xa-std-join-rev (cons "\"" acc2))
+      (xa-std-esc-loop s (+ e 1) lim (cons (xa-std-esc-char (char-code-at s e) (sub s e (+ e 1))) acc2)))))
+
+(def xa-std-escape-str (s) (xa-std-esc-loop s 0 (len s) (list "\"")))
+
+(def xa-std-is-quote-form (v)
+  (if (null (pairp v))
+    nil
+    (let ((hd (car v)))
+      (if (not (equal hd 'quote))
+        nil
+        (let ((tl (cdr v))) (if (null (pairp tl)) nil (null (cdr tl))))))))
+
+(def xa-std-collect-list (cur acc)
+  (if (pairp cur) (xa-std-collect-list (cdr cur) (cons (car cur) acc)) (cons acc cur)))
+
+(def xa-std-push-rev-elems (relems stk)
+  (if (null relems)
+    stk
+    (let* ((itm (car relems))
+           (nxt (cdr relems))
+           (s1 (cons (cons 1 itm) stk)))
+      (if (null nxt)
+        s1
+        (let ((s2 (cons (cons 0 " ") s1))) (xa-std-push-rev-elems nxt s2))))))
+
+(def xa-std-fmt-pair (item stk out lp rp)
+  (if (xa-std-is-quote-form item)
+    (xa-std-fmt-loop (cons (cons 1 (nth 1 item)) stk) (cons "'" out) lp rp)
+    (let* ((col (xa-std-collect-list item nil))
+           (relems (car col))
+           (tail (cdr col))
+           (s1 (cons (cons 0 rp) stk))
+           (s2 (xa-std-fmt-pair-tail tail s1))
+           (s3 (xa-std-push-rev-elems relems s2)))
+      (xa-std-fmt-loop s3 (cons lp out) lp rp))))
+
+(def xa-std-fmt-pair-tail (tail stk)
+  (if (null tail) stk (let ((s1 (cons (cons 1 tail) stk))) (cons (cons 0 " . ") s1))))
+
+(def xa-std-fmt-loop (stk out lp rp)
+  (if (null stk)
+    (xa-std-join-rev out)
+    (let* ((top (car stk))
+           (rem (cdr stk))
+           (tag (car top))
+           (item (cdr top)))
+      (cond
+        ((equal tag 0) (xa-std-fmt-loop rem (cons item out) lp rp))
+        ((null item) (xa-std-fmt-loop rem (cons "nil" out) lp rp))
+        ((symbolp item)
+         (xa-std-fmt-loop rem (cons (xa-std-sym-repr (str item)) out) lp rp))
+        ((numberp item) (xa-std-fmt-loop rem (cons (str item) out) lp rp))
+        ((stringp item)
+         (xa-std-fmt-loop rem (cons (xa-std-escape-str item) out) lp rp))
+        ((pairp item) (xa-std-fmt-pair item rem out lp rp))
+        (t (xa-std-fmt-loop rem (cons (format-sexp item) out) lp rp))))))
+
+(def xa-std-format-sexp (val)
+  (let* ((lp (xa-std-lparen))
+         (rp (xa-std-rparen))
+         (job (cons 1 val)))
+    (xa-std-fmt-loop (list job) nil lp rp)))
+
+(def xa-std-push-pretty-rev (ritems ind sep stk)
+  (if (null ritems)
+    stk
+    (let ((itm (car ritems)))
+      (->> stk
+        (cons (list 1 itm ind))
+        (cons (list 0 sep 0))
+        (xa-std-push-pretty-rev (cdr ritems) ind sep)))))
+
+(def xa-std-fmt-defun-flat (xs acc)
+  (if (null xs)
+    (xa-std-join-rev acc)
+    (let* ((s (xa-std-format-sexp (car xs)))
+           (nxt (cdr xs)))
+      (if (null nxt)
+        (xa-std-join-rev (cons s acc))
+        (xa-std-fmt-defun-flat nxt (cons " " (cons s acc)))))))
+
+(def xa-std-pr-defun (val ind stk out lp rp)
+  (let* ((nm (xa-std-format-sexp (nth 1 val)))
+         (ps (nth 2 val))
+         (body (cdr (cdr (cdr val))))
+         (pstr (xa-std-pr-params ps lp rp))
+         (hdr (cat lp (cat "defun " (cat nm (cat " " pstr)))))
+         (bflat (xa-std-fmt-defun-flat body nil))
+         (flat (cat hdr (cat " " (cat bflat rp))))
+         (totlen (+ (len flat) ind)))
+    (if (<= totlen 88)
+      (xa-std-pr-loop stk (cons flat out) lp rp)
+      (let* ((nind (+ ind 2))
+             (pad (cat "\n" (xa-std-spaces nind)))
+             (s1 (cons (list 0 rp 0) stk))
+             (s2 (xa-std-push-pretty-rev (reverse body) nind pad s1)))
+        (xa-std-pr-loop s2 (cons hdr out) lp rp)))))
+
+(def xa-std-pr-params (ps lp rp)
+  (if (null ps) (cat lp rp) (xa-std-format-sexp ps)))
+
+(def xa-std-pr-let (val ind stk out lp rp)
+  (let* ((bnds (nth 1 val))
+         (body (cdr (cdr val)))
+         (bindind (+ ind 6))
+         (bodyind (+ ind 2))
+         (bpad (cat "\n" (xa-std-spaces bindind)))
+         (pad (cat "\n" (xa-std-spaces bodyind)))
+         (s1 (cons (list 0 rp 0) stk))
+         (s2 (xa-std-push-pretty-rev (reverse body) bodyind pad s1))
+         (s3 (cons (list 0 rp 0) s2))
+         (s4 (xa-std-push-pretty-rev (reverse (cdr bnds)) bindind bpad s3))
+         (s5 (cons (list 1 (car bnds) bindind) s4))
+         (open (cat lp (cat "let " lp))))
+    (xa-std-pr-loop s5 (cons open out) lp rp)))
+
+(def xa-std-pr-if (val ind stk out lp rp)
+  (let* ((tst (nth 1 val))
+         (thn (nth 2 val))
+         (r3 (cdr (cdr (cdr val))))
+         (pad (cat "\n" (xa-std-spaces (+ ind 2))))
+         (s1 (cons (list 0 rp 0) stk))
+         (s2 (xa-std-pr-if-alt r3 (+ ind 2) pad s1))
+         (s3 (cons (list 1 thn (+ ind 2)) s2))
+         (s4 (cons (list 0 pad 0) s3))
+         (s5 (cons (list 1 tst (+ ind 4)) s4))
+         (open (cat lp "if ")))
+    (xa-std-pr-loop s5 (cons open out) lp rp)))
+
+(def xa-std-pr-if-alt (r3 ind pad stk)
+  (if (null r3)
+    stk
+    (let ((s1 (cons (list 1 (car r3) ind) stk))) (cons (list 0 pad 0) s1))))
+
+(def xa-std-pr-block (name items ind stk out lp rp)
+  (let* ((nind (+ ind 2))
+         (pad (cat "\n" (xa-std-spaces nind)))
+         (s1 (cons (list 0 rp 0) stk))
+         (s2 (xa-std-push-pretty-rev (reverse items) nind pad s1))
+         (open (cat lp name)))
+    (xa-std-pr-loop s2 (cons open out) lp rp)))
+
+(def xa-std-pr-while (val ind stk out lp rp)
+  (let* ((cond (nth 1 val))
+         (body (cdr (cdr val)))
+         (nind (+ ind 2))
+         (pad (cat "\n" (xa-std-spaces nind)))
+         (s1 (cons (list 0 rp 0) stk))
+         (s2 (xa-std-push-pretty-rev (reverse body) nind pad s1))
+         (s3 (cons (list 1 cond (+ ind 7)) s2))
+         (open (cat lp "while ")))
+    (xa-std-pr-loop s3 (cons open out) lp rp)))
+
+(def xa-std-pr-dispatch (val ind stk out lp rp)
+  (let* ((hd (car val))
+         (n (xa-std-list-len-loop val 0)))
+    (if (and (equal hd 'defun) (>= n 4))
+      (xa-std-pr-defun val ind stk out lp rp)
+      (let* ((flat (xa-std-format-sexp val))
+             (totlen (+ (len flat) ind)))
+        (cond
+          ((<= totlen 88) (xa-std-pr-loop stk (cons flat out) lp rp))
+          ((and (equal hd 'let) (>= n 3) (pairp (nth 1 val)))
+           (xa-std-pr-let val ind stk out lp rp))
+          ((and (equal hd 'if) (equal n 3))
+           (xa-std-pr-if val ind stk out lp rp))
+          ((and (equal hd 'if) (equal n 4))
+           (xa-std-pr-if val ind stk out lp rp))
+          ((and (equal hd 'list) (>= n 4))
+           (xa-std-pr-block "list" (cdr val) ind stk out lp rp))
+          ((and (equal hd 'catch-return) (>= n 2))
+           (xa-std-pr-block "catch-return" (cdr val) ind stk out lp rp))
+          ((and (equal hd 'while) (>= n 3))
+           (xa-std-pr-while val ind stk out lp rp))
+          ((and (equal hd 'progn) (>= n 2))
+           (xa-std-pr-block "progn" (cdr val) ind stk out lp rp))
+          ((and (equal hd 'and) (>= n 3))
+           (xa-std-pr-block "and" (cdr val) ind stk out lp rp))
+          ((and (equal hd 'or) (>= n 3))
+           (xa-std-pr-block "or" (cdr val) ind stk out lp rp))
+          (t (xa-std-pr-loop stk (cons flat out) lp rp)))))))
+
+(def xa-std-pr-loop (stk out lp rp)
+  (if (null stk)
+    (xa-std-join-rev out)
+    (let* ((top (car stk))
+           (rem (cdr stk))
+           (tag (car top))
+           (val (nth 1 top))
+           (ind (nth 2 top)))
+      (cond
+        ((equal tag 0) (xa-std-pr-loop rem (cons val out) lp rp))
+        ((null (pairp val))
+         (xa-std-pr-loop rem (cons (xa-std-format-sexp val) out) lp rp))
+        ((null (xa-std-proper-list-p val))
+         (xa-std-pr-loop rem (cons (xa-std-format-sexp val) out) lp rp))
+        (t (xa-std-pr-dispatch val ind rem out lp rp))))))
+
+(def xa-std-format-prog-loop (forms acc lp rp)
+  (if (null forms)
+    (xa-std-join-rev (cons "\n" acc))
+    (let* ((job (list 1 (car forms) 0))
+           (fstr (xa-std-pr-loop (list job) nil lp rp))
+           (nxt (cdr forms)))
+      (if (null nxt)
+        (xa-std-format-prog-loop nxt (cons fstr acc) lp rp)
+        (xa-std-format-prog-loop nxt (cons "\n\n" (cons fstr acc)) lp rp)))))
+
+(def xa-std-format-program (forms)
+  (if (null forms)
+    ""
+    (let* ((lp (xa-std-lparen))
+           (rp (xa-std-rparen)))
+      (xa-std-format-prog-loop forms nil lp rp))))
+
+(def xa-std-is-ws (cc)
+  (or (equal cc 32) (equal cc 9) (equal cc 10) (equal cc 13)))
+
+(def xa-std-is-delim (cc)
+  (if (xa-std-is-ws cc)
+    t
+    (or (equal cc 40) (equal cc 41) (equal cc 59) (equal cc 34) (equal cc 39) (equal cc 44) (equal cc 96))))
+
+(def xa-std-skip-comment (s idx n)
+  (if (>= idx n)
+    idx
+    (let ((cc (char-code (string-ref s idx))))
+      (if (equal cc 10) idx (xa-std-skip-comment s (+ idx 1) n)))))
+
+(def xa-std-scan-atom (s idx n)
+  (if (>= idx n)
+    idx
+    (let ((cc (char-code (string-ref s idx))))
+      (if (xa-std-is-delim cc) idx (xa-std-scan-atom s (+ idx 1) n)))))
+
+(def xa-std-unesc (ch)
+  (cond
+    ((equal ch "n") "\n")
+    ((equal ch "t") "\t")
+    ((equal ch "r") "\r")
+    ((equal ch "\"") "\"")
+    ((equal ch "\\") "\\")
+    (t ch)))
+
+(def xa-std-scan-run (s idx n term)
+  (if (>= idx n)
+    idx
+    (let ((cc (char-code-at s idx)))
+      (if (or (equal cc term) (equal cc 92)) idx (xa-std-scan-run s (+ idx 1) n term)))))
+
+(def xa-std-scan-str (s idx n acc term)
+  (let* ((e (xa-std-scan-run s idx n term))
+         (acc2 (if (> e idx) (cons (sub s idx e) acc) acc)))
+    (cond
+      ((>= (+ e 1) n)
+       (if (and (< e n) (equal (char-code-at s e) term))
+         (cons (+ e 1) (xa-std-join-rev acc2))
+         (error (if (equal term 34) "Unterminated string literal" "Unterminated |symbol|"))))
+      ((equal (char-code-at s e) term) (cons (+ e 1) (xa-std-join-rev acc2)))
+      (t (xa-std-scan-str-esc s e n acc2 term)))))
+
+(def xa-std-scan-str-esc (s idx n acc term)
+  (let* ((nxtch (string-ref s (+ idx 1)))
+         (rep (xa-std-unesc nxtch)))
+    (xa-std-scan-str s (+ idx 2) n (cons rep acc) term)))
+
+(def xa-std-tok-loop (s idx n acc)
+  (if (>= idx n)
+    (reverse acc)
+    (let ((cc (char-code (string-ref s idx))))
+      (cond
+        ((xa-std-is-ws cc) (xa-std-tok-loop s (+ idx 1) n acc))
+        ((equal cc 59) (xa-std-tok-comment s (+ idx 1) n acc))
+        ((and (equal cc 35)
+           (< (+ idx 1) n)
+           (equal (char-code (string-ref s (+ idx 1))) 40))
+         (xa-std-tok-loop s (+ idx 2) n (cons (cons 6 nil) acc)))
+        ((equal cc 40)
+         (xa-std-tok-loop s (+ idx 1) n (cons (cons 1 nil) acc)))
+        ((equal cc 41)
+         (xa-std-tok-loop s (+ idx 1) n (cons (cons 2 nil) acc)))
+        ((equal cc 39)
+         (xa-std-tok-loop s (+ idx 1) n (cons (cons 3 'quote) acc)))
+        ((equal cc 96)
+         (xa-std-tok-loop s (+ idx 1) n (cons (cons 3 'quasiquote) acc)))
+        ((equal cc 44)
+         (if (and (< (+ idx 1) n) (equal (char-code (string-ref s (+ idx 1))) 64))
+           (xa-std-tok-loop s (+ idx 2) n (cons (cons 3 'unquote-splicing) acc))
+           (xa-std-tok-loop s (+ idx 1) n (cons (cons 3 'unquote) acc))))
+        ((equal cc 34) (xa-std-tok-str s (+ idx 1) n acc))
+        ((equal cc 124) (xa-std-tok-bar s (+ idx 1) n acc))
+        (t
+         (let* ((end (xa-std-scan-atom s idx n))
+                (atm (sub s idx end)))
+           (xa-std-tok-loop s end n (cons (cons 5 atm) acc))))))))
+
+(def xa-std-tok-comment (s idx n acc)
+  (let ((endc (xa-std-skip-comment s idx n))) (xa-std-tok-loop s endc n acc)))
+
+(def xa-std-tok-str (s idx n acc)
+  (let* ((res (xa-std-scan-str s idx n nil 34))
+         (nidx (car res))
+         (sv (cdr res)))
+    (xa-std-tok-loop s nidx n (cons (cons 4 sv) acc))))
+
+;; |name| symbol literal (token kind 7): same escapes as a string, terminated by an unescaped bar.
+(def xa-std-tok-bar (s idx n acc)
+  (let* ((res (xa-std-scan-str s idx n nil 124))
+         (nidx (car res))
+         (sv (cdr res)))
+    (xa-std-tok-loop s nidx n (cons (cons 7 sv) acc))))
+
+(def xa-std-all-digits (s idx n)
+  (if (>= idx n)
+    t
+    (let ((cc (char-code (string-ref s idx))))
+      (if (or (< cc 48) (> cc 57)) nil (xa-std-all-digits s (+ idx 1) n)))))
+
+(def xa-std-is-int-str (s)
+  (let ((n (len s)))
+    (if (equal n 0)
+      nil
+      (let ((c0 (char-code (string-ref s 0))))
+        (if (and (equal c0 45) (> n 1))
+          (xa-std-all-digits s 1 n)
+          (xa-std-all-digits s 0 n))))))
+
+;; ---- f64 literal syntax ----
+;; An atom token is an f64 literal iff it is  [+-]? DIGITS ( "." DIGITS )? ( [eE] [+-]? DIGITS )?  with at least one of
+;; the fraction / the exponent present and nothing left over (1.5  -0.5  1e5  1.0e+22  2E-3).  "1." ".5" "1e" "e5"
+;; "1.2.3" "0x1f" "a.b" "1/2" stay symbols; inf / nan have no literal.  Value: xa-std-f64-parse (correctly rounded).
+(def xa-std-fl-exp-end (s i n)
+  (if (and (< i n) (or (equal (char-code-at s i) 101) (equal (char-code-at s i) 69)))
+    (let* ((j (if (and (< (+ i 1) n) (or (equal (char-code-at s (+ i 1)) 45) (equal (char-code-at s (+ i 1)) 43))) (+ i 2) (+ i 1)))
+           (k (xa-std-f64-scan-digits s j n)))
+      (if (equal k j) -1 k))
+    i))
+
+(def xa-std-fl-lit-p (s)
+  (let* ((n (len s))
+         (c0 (if (> n 0) (char-code-at s 0) 0))
+         (i1 (if (or (equal c0 45) (equal c0 43)) 1 0))
+         (e1 (xa-std-f64-scan-digits s i1 n)))
+    (if (equal e1 i1)
+      nil
+      (let* ((dot (and (< e1 n) (equal (char-code-at s e1) 46)))
+             (e2 (if dot (xa-std-f64-scan-digits s (+ e1 1) n) e1)))
+        (if (and dot (equal e2 (+ e1 1)))
+          nil
+          (let ((e3 (xa-std-fl-exp-end s e2 n)))
+            (and (equal e3 n) (or dot (> e3 e2)))))))))
+
+(def xa-std-parse-atom (s)
+  (let ((low (string-downcase s)))
+    (cond
+      ((equal low "nil") nil)
+      ((equal low "t") t)
+      ((xa-std-is-int-str s) (int s))
+      ((xa-std-fl-lit-p s) (xa-std-f64-parse s))
+      ((equal s ".") (xa-std-dot-marker))
+      (t (sym s)))))
+
+(def xa-std-wrap-quotes (val pfxs)
+  (if (null pfxs) val (xa-std-wrap-quotes (list (car pfxs) val) (cdr pfxs))))
+
+;; A bare unescaped "." token is read as the dotted-pair marker: an f64 NaN, a value no other token can produce (there is
+;; no NaN literal). Where it is not the penultimate item of a list it turns back into the symbol '.; the quoted token
+;; |.| and (quote .) are ordinary symbols and never mark a dot.
+(def xa-std-dot-marker () (f64/ (f64 0) (f64 0)))
+
+(def xa-std-dot-p (x) (if (f64p x) (not (f64= x x)) nil))
+
+(def xa-std-undot (x) (if (xa-std-dot-p x) '. x))
+
+(def xa-std-fix-dots (ritems acc)
+  (if (null ritems) acc (xa-std-fix-dots (cdr ritems) (cons (xa-std-undot (car ritems)) acc))))
+
+(def xa-std-build-list-rev (ritems acc)
+  (if (null ritems) acc (xa-std-build-list-rev (cdr ritems) (cons (xa-std-undot (car ritems)) acc))))
+
+(def xa-std-dot-penult-p (ritems)
+  (and (pairp ritems)
+    (pairp (cdr ritems))
+    (pairp (cdr (cdr ritems)))
+    (xa-std-dot-p (nth 1 ritems))))
+
+(def xa-std-close-list (ritems)
+  (if (xa-std-dot-penult-p ritems)
+    (xa-std-build-list-rev (cdr (cdr ritems)) (xa-std-undot (car ritems)))
+    (xa-std-fix-dots ritems nil)))
+
+(def xa-std-close-vec (ritems)
+  (if (xa-std-dot-penult-p ritems)
+    (error "Dotted pair syntax not allowed inside vector literal")
+    (apply vec (xa-std-fix-dots ritems nil))))
+
+(def xa-std-close-frame (fkind ritems)
+  (if (equal fkind 2) (xa-std-close-vec ritems) (xa-std-close-list ritems)))
+
+(def xa-std-attach (val stk kstk qstk toks)
+  (let* ((qc (car qstk))
+         (w (xa-std-wrap-quotes (if (null qc) val (xa-std-undot val)) qc))
+         (nstk (cons (cons w (car stk)) (cdr stk)))
+         (nqstk (cons nil (cdr qstk))))
+    (xa-std-parse-loop toks nstk kstk nqstk)))
+
+(def xa-std-parse-end (stk qstk)
+  (if (or (pairp (cdr stk)) (not (null (car qstk))))
+    (error "Unclosed '(' or '#(' or dangling quote")
+    (xa-std-fix-dots (car stk) nil)))
+
+(def xa-std-parse-loop (toks stk kstk qstk)
+  (if (null toks)
+    (xa-std-parse-end stk qstk)
+    (let* ((tok (car toks))
+           (rem (cdr toks))
+           (kind (car tok))
+           (val (cdr tok)))
+      (cond
+        ((equal kind 3)
+         (xa-std-parse-loop rem stk kstk (cons (cons val (car qstk)) (cdr qstk))))
+        ((equal kind 1)
+         (xa-std-parse-loop rem (cons nil stk) (cons 1 kstk) (cons nil qstk)))
+        ((equal kind 6)
+         (xa-std-parse-loop rem (cons nil stk) (cons 2 kstk) (cons nil qstk)))
+        ((equal kind 2) (xa-std-parse-rparen rem stk kstk qstk))
+        ((equal kind 4) (xa-std-attach val stk kstk qstk rem))
+        ((equal kind 7) (xa-std-attach (sym val) stk kstk qstk rem))
+        (t
+         (let ((atom (xa-std-parse-atom val)))
+           (xa-std-attach atom stk kstk qstk rem)))))))
+
+(def xa-std-parse-rparen (rem stk kstk qstk)
+  (cond
+    ((null (cdr stk)) (error "Unexpected ')'"))
+    ((not (null (car qstk))) (error "Dangling quote before ')'"))
+    (t
+     (let ((closed (xa-std-close-frame (car kstk) (car stk))))
+       (xa-std-attach closed (cdr stk) (cdr kstk) (cdr qstk) rem)))))
+
+(def xa-std-parse-lisp (src)
+  (let ((toks (xa-std-tok-loop src 0 (len src) nil)))
+    (xa-std-parse-loop toks (list nil) (list 0) (list nil))))
+
+;; ---- Symbol printing: |bars| only when the plain name would not read back as the same symbol ----
+;; A plain symbol prints as its name. A name that is empty, "nil", integer-like (xa-std-is-int-str), float-like (xa-std-fl-lit-p), ".",
+;; starts with "#", or contains whitespace / ( ) ; ' " ` , | \ prints as |name| with "|" and "\" escaped
+;; as \| and \\ (every other byte raw). Both readers read |...| (at the start of a token) as that symbol.
+(def xa-std-sym-bad-char (cc)
+  (or (equal cc 32)
+    (equal cc 9)
+    (equal cc 10)
+    (equal cc 13)
+    (equal cc 40)
+    (equal cc 41)
+    (equal cc 59)
+    (equal cc 39)
+    (equal cc 34)
+    (equal cc 96)
+    (equal cc 44)
+    (equal cc 124)
+    (equal cc 92)))
+
+(def xa-std-sym-scan (s i n)
+  (cond
+    ((>= i n) nil)
+    ((xa-std-sym-bad-char (char-code-at s i)) t)
+    (t (xa-std-sym-scan s (+ i 1) n))))
+
+(def xa-std-sym-needs-bar (s)
+  (let ((n (len s)))
+    (cond
+      ((equal n 0) t)
+      ((equal s "nil") t)
+      ((equal s ".") t)
+      ((equal (char-code-at s 0) 35) t)
+      ((xa-std-is-int-str s) t)
+      ((xa-std-fl-lit-p s) t)
+      (t (xa-std-sym-scan s 0 n)))))
+
+(def xa-std-sym-bar-run (s i n)
+  (if (>= i n)
+    i
+    (let ((cc (char-code-at s i)))
+      (if (or (equal cc 124) (equal cc 92)) i (xa-std-sym-bar-run s (+ i 1) n)))))
+
+(def xa-std-sym-bar-esc (s i n acc)
+  (let* ((e (xa-std-sym-bar-run s i n))
+         (acc2 (if (> e i) (cons (sub s i e) acc) acc)))
+    (if (>= e n)
+      (xa-std-join-rev (cons "|" acc2))
+      (xa-std-sym-bar-esc s (+ e 1) n (cons (if (equal (char-code-at s e) 124) "\\|" "\\\\") acc2)))))
+
+(def xa-std-sym-repr (s)
+  (if (xa-std-sym-needs-bar s) (xa-std-sym-bar-esc s 0 (len s) (list "|")) s))
+
+;; ---- exact big-integer helper for the f64 parser fallback (f64 -> text is native: Ryu in the runtime, rt_ryu) ----
+(def xa-std-pow (b n acc)
+  (cond
+    ((<= n 0) acc)
+    ((equal (mod n 2) 1) (xa-std-pow (* b b) (/ n 2) (* acc b)))
+    (t (xa-std-pow (* b b) (/ n 2) acc))))
+
+(def xa-std-f-two64 () (f64* (f64 4294967296) (f64 4294967296)))
+
+;; ---- string -> f64, correctly rounded (nearest, ties to even): the exact fallback of the f64 parser. The runtime's fast
+;; path handles <= 15 digits with |exponent| <= 22; everything else goes to the native Eisel-Lemire (rt_el_scan), which
+;; hands the rare undecided cases (subnormals, values within rounding distance of a halfway point) here through the
+;; hook xfn___xa_f64_parse ----
+(def xa-std-bitlen-lo (n acc)
+  (if (< n 1) acc (xa-std-bitlen-lo (/ n 2) (+ acc 1))))
+
+(def xa-std-bitlen (n acc p64)
+  (if (>= n p64) (xa-std-bitlen (/ n p64) (+ acc 64) p64) (xa-std-bitlen-lo n acc)))
+
+(def xa-std-nd-scaled (num den k)
+  (if (>= k 0)
+    (cons (* num (xa-std-pow 2 k 1)) den)
+    (cons num (* den (xa-std-pow 2 (- 0 k) 1)))))
+
+(def xa-std-f64-ldexp (x k)
+  (cond
+    ((>= k 64) (xa-std-f64-ldexp (f64/ x (xa-std-f-two64)) (- k 64)))
+    ((>= k 1) (xa-std-f64-ldexp (f64/ x (f64 2)) (- k 1)))
+    ((<= k -64) (xa-std-f64-ldexp (f64* x (xa-std-f-two64)) (+ k 64)))
+    ((<= k -1) (xa-std-f64-ldexp (f64* x (f64 2)) (+ k 1)))
+    (t x)))
+
+(def xa-std-f64-build (q k neg)
+  (let ((x (if (> (- (xa-std-bitlen-lo q 0) k) 1024) (f64 "inf") (xa-std-f64-ldexp (f64 q) k))))
+    (if neg (f64* x (f64 -1)) x)))
+
+(def xa-std-f64-round (num den k neg)
+  (let* ((nd (xa-std-nd-scaled num den k))
+         (nn (car nd))
+         (dd (cdr nd))
+         (q (/ nn dd))
+         (r2 (* (mod nn dd) 2)))
+    (xa-std-f64-build
+      (cond
+        ((> r2 dd) (+ q 1))
+        ((< r2 dd) q)
+        ((equal (mod q 2) 1) (+ q 1))
+        (t q))
+      k
+      neg)))
+
+(def xa-std-f64-from-ratio (num den neg)
+  (let* ((p64 (xa-std-pow 2 64 1))
+         (k0 (- 52 (- (xa-std-bitlen num 0 p64) (xa-std-bitlen den 0 p64))))
+         (nd (xa-std-nd-scaled num den k0))
+         (k1 (if (< (/ (car nd) (cdr nd)) 4503599627370496) (+ k0 1) k0)))
+    (xa-std-f64-round num den (if (> k1 1074) 1074 k1) neg)))
+
+(def xa-std-f64-conv (d e l neg)
+  (cond
+    ((>= (+ (- l 1) e) 309) (if neg (f64 "-inf") (f64 "inf")))
+    ((<= (+ l e) -326) (if neg (f64* (f64 0) (f64 -1)) (f64 0)))
+    ((>= e 0) (xa-std-f64-from-ratio (* d (xa-std-pow 10 e 1)) 1 neg))
+    (t (xa-std-f64-from-ratio d (xa-std-pow 10 (- 0 e) 1) neg))))
+
+(def xa-std-f64-skipws (s i n)
+  (if (>= i n)
+    i
+    (let ((c (char-code-at s i)))
+      (if (or (equal c 32) (equal c 9) (equal c 10) (equal c 13))
+        (xa-std-f64-skipws s (+ i 1) n)
+        i))))
+
+(def xa-std-f64-scan-digits (s i n)
+  (if (>= i n)
+    i
+    (let ((c (char-code-at s i)))
+      (if (and (>= c 48) (<= c 57)) (xa-std-f64-scan-digits s (+ i 1) n) i))))
+
+(def xa-std-f64-exp-val (s i n acc)
+  (if (>= i n)
+    acc
+    (let ((c (char-code-at s i)))
+      (if (and (>= c 48) (<= c 57))
+        (xa-std-f64-exp-val s (+ i 1) n (if (> acc 1000000) acc (+ (* acc 10) (- c 48))))
+        acc))))
+
+(def xa-std-f64-exp (s i n)
+  (if (and (< i n) (or (equal (char-code-at s i) 101) (equal (char-code-at s i) 69)))
+    (let ((c (if (< (+ i 1) n) (char-code-at s (+ i 1)) 0)))
+      (cond
+        ((equal c 45) (- 0 (xa-std-f64-exp-val s (+ i 2) n 0)))
+        ((equal c 43) (xa-std-f64-exp-val s (+ i 2) n 0))
+        (t (xa-std-f64-exp-val s (+ i 1) n 0))))
+    0))
+
+(def xa-std-f64-lead0 (s i n)
+  (if (and (< i n) (equal (char-code-at s i) 48)) (xa-std-f64-lead0 s (+ i 1) n) i))
+
+(def xa-std-f64-any-nz (s i n)
+  (cond
+    ((>= i n) nil)
+    ((equal (char-code-at s i) 48) (xa-std-f64-any-nz s (+ i 1) n))
+    (t t)))
+
+(def xa-std-f64-from-digits (all f ex neg)
+  (let* ((nl (len all))
+         (z (xa-std-f64-lead0 all 0 nl)))
+    (if (>= z nl)
+      (if neg (f64* (f64 0) (f64 -1)) (f64 0))
+      (let ((sig (- nl z)))
+        (if (> sig 800)
+          (let ((d (int (cat (sub all z (+ z 800)) (if (xa-std-f64-any-nz all (+ z 800) nl) "1" "0")))))
+            (xa-std-f64-conv d (+ (- ex f) (- sig 801)) 801 neg))
+          (xa-std-f64-conv (int (sub all z nl)) (- ex f) sig neg))))))
+
+(def xa-std-f64-parse (s)
+  (let* ((n (len s))
+         (i0 (xa-std-f64-skipws s 0 n))
+         (c0 (if (< i0 n) (char-code-at s i0) 0))
+         (i1 (if (or (equal c0 45) (equal c0 43)) (+ i0 1) i0))
+         (e1 (xa-std-f64-scan-digits s i1 n))
+         (dot (and (< e1 n) (equal (char-code-at s e1) 46)))
+         (e2 (if dot (xa-std-f64-scan-digits s (+ e1 1) n) e1))
+         (fs (if dot (sub s (+ e1 1) e2) "")))
+    (xa-std-f64-from-digits
+      (cat (sub s i1 e1) fs)
+      (len fs)
+      (xa-std-f64-exp s e2 n)
+      (and (equal c0 45) (or (> e1 i1) (> e2 (+ e1 1)))))))
+
+(def xa-std-jx-hex (d) (substring "0123456789abcdef" d (fx+ d 1)))
+
+(def xa-std-jx-u00 (c) (string-append "\\u00" (string-append (xa-std-jx-hex (fxshr c 4)) (xa-std-jx-hex (fxand c 15)))))
+
+(def xa-std-jx-cont (s i n)
+  (if (fx< i n) (let ((b (char-code-at s i))) (and (fx>= b 128) (fx< b 192))) nil))
+
+(def xa-std-jx-in (s i n lo hi)
+  (if (fx< i n) (let ((b (char-code-at s i))) (and (fx>= b lo) (fx<= b hi))) nil))
+
+(def xa-std-jx-seq4 (s i n c)
+  (and
+    (cond
+      ((fx= c 240) (xa-std-jx-in s (fx+ i 1) n 144 191))
+      ((fx= c 244) (xa-std-jx-in s (fx+ i 1) n 128 143))
+      (t (xa-std-jx-cont s (fx+ i 1) n)))
+    (xa-std-jx-cont s (fx+ i 2) n)
+    (xa-std-jx-cont s (fx+ i 3) n)))
+
+(def xa-std-jx-seq3 (s i n c)
+  (cond
+    ((fx= c 224)
+     (and (xa-std-jx-in s (fx+ i 1) n 160 191) (xa-std-jx-cont s (fx+ i 2) n)))
+    ((fx= c 237)
+     (and (xa-std-jx-in s (fx+ i 1) n 128 159) (xa-std-jx-cont s (fx+ i 2) n)))
+    (t (and (xa-std-jx-cont s (fx+ i 1) n) (xa-std-jx-cont s (fx+ i 2) n)))))
+
+(def xa-std-jx-seq (s i n c)
+  (cond
+    ((and (fx>= c 194) (fx<= c 223)) (if (xa-std-jx-cont s (fx+ i 1) n) 2 0))
+    ((and (fx>= c 224) (fx<= c 239)) (if (xa-std-jx-seq3 s i n c) 3 0))
+    ((and (fx>= c 240) (fx<= c 244) (xa-std-jx-seq4 s i n c)) 4)
+    (t 0)))
+
+(def xa-std-jx-ascii (s i c)
+  (cond
+    ((fx= c 34) "\\\"")
+    ((fx= c 92) "\\\\")
+    ((fx= c 10) "\\n")
+    ((fx= c 13) "\\r")
+    ((fx= c 9) "\\t")
+    ((fx< c 32) (xa-std-jx-u00 c))
+    (t (substring s i (fx+ i 1)))))
+
+(def xa-std-jx-loop (s i n acc)
+  (if (fx>= i n)
+    (xa-std-join-rev acc)
+    (let ((c (char-code-at s i)))
+      (if (fx< c 128)
+        (xa-std-jx-loop s (fx+ i 1) n (cons (xa-std-jx-ascii s i c) acc))
+        (let ((k (xa-std-jx-seq s i n c)))
+          (if (fx> k 0)
+            (xa-std-jx-loop s (fx+ i k) n (cons (substring s i (fx+ i k)) acc))
+            (xa-std-jx-loop s (fx+ i 1) n (cons (xa-std-jx-u00 c) acc))))))))
+
+(def xa-std-json-str (s)
+  (string-append "\"" (string-append (xa-std-jx-loop s 0 (string-length s) nil) "\"")))
+
+;; --- map-keys canonical order -------------------------------------------------------------------------------------
+;; (map-keys m) hands the raw HAMT key list (whose order depends on the per-process hash seed) to xa-std-sort-keys
+;; through the runtime hook xfn___xa_sort_keys. Canonical order: integers (fixnum/BigInt, numeric), f64 (numeric,
+;; -0.0 before +0.0, NaN last), strings (bytewise), symbols (by name, bytewise), nil, pairs (car then cdr), vectors
+;; (length, then elements), maps (size, then sorted key list, then values in that key order), slices (bytes), i64-vecs
+;; (length, then elements), f64-vecs (11), f32-vecs (12), i32-vecs (13), u8-vecs (14) by kind rank, length, then
+;; elements, and every other handle (pids, futures, closures) at rank 10 by printed form. Note: pure Lisp here has no
+;; f64->bits builtin, so distinct NaN payloads and closures with identical printed forms tie; Stage-0 VM orders f64/NaN
+;; ties by raw IEEE bits and handle ties by stable per-object ID.
+(def xa-std-f64v-name-p (s)
+  (if (>= (len s) 10) (equal (substring s 0 10) "#<f64-vec:") nil))
+
+(def xa-std-kr-tail (v)
+  (let* ((s (format-sexp v))
+         (c (char-code-at s 0))
+         (n (len s)))
+    (cond
+      ((equal c 34) 8)
+      ((equal c 35)
+       (cond
+         ((xa-std-f64v-name-p s) 11)
+         ((and (>= n 10) (equal (substring s 0 10) "#<f32-vec:")) 12)
+         ((and (>= n 10) (equal (substring s 0 10) "#<i32-vec:")) 13)
+         ((and (>= n 9) (equal (substring s 0 9) "#<u8-vec:")) 14)
+         (t 10)))
+      (t 1))))
+
+(def xa-std-kr (v)
+  (cond
+    ((numberp v) 0)
+    ((stringp v) 2)
+    ((symbolp v) 3)
+    ((null v) 4)
+    ((pairp v) 5)
+    ((vecp v) 6)
+    ((mapp v) 7)
+    ((i64-vecp v) 9)
+    (t (xa-std-kr-tail v))))
+
+(def xa-std-cmp-num (a b)
+  (cond
+    ((< a b) -1)
+    ((> a b) 1)
+    (t 0)))
+
+(def xa-std-cmp-f64 (a b)
+  (cond
+    ((< a b) -1)
+    ((> a b) 1)
+    ((= a b)
+     (if (f64= a (f64 0))
+       (let ((ra (f64/ (f64 1) a))
+             (rb (f64/ (f64 1) b)))
+         (cond
+           ((f64< ra rb) -1)
+           ((f64> ra rb) 1)
+           (t 0)))
+       0))
+    ((= a a) -1)
+    ((= b b) 1)
+    (t 0)))
+
+(def xa-std-cmp-str-loop (a b i n m)
+  (cond
+    ((>= i n) (if (>= i m) 0 -1))
+    ((>= i m) 1)
+    (t
+     (let* ((x (char-code-at a i))
+            (y (char-code-at b i)))
+       (cond
+         ((< x y) -1)
+         ((> x y) 1)
+         (t (xa-std-cmp-str-loop a b (+ i 1) n m)))))))
+
+(def xa-std-cmp-str (a b) (xa-std-cmp-str-loop a b 0 (len a) (len b)))
+
+(def xa-std-pk-loop (r a b i n)
+  (if (>= i n)
+    0
+    (let* ((va (if (equal r 9) (i64-vec-ref a i) (at a i)))
+           (vb (if (equal r 9) (i64-vec-ref b i) (at b i)))
+           (c (xa-std-cmp-num va vb)))
+      (if (equal c 0) (xa-std-pk-loop r a b (+ i 1) n) c))))
+
+(def xa-std-pk-cmp (r a b)
+  (let* ((la (if (equal r 9) (i64-vec-len a) (len a)))
+         (lb (if (equal r 9) (i64-vec-len b) (len b))))
+    (cond
+      ((< la lb) -1)
+      ((> la lb) 1)
+      (t (xa-std-pk-loop r a b 0 la)))))
+
+(def xa-std-atom-cmp (r a b)
+  (cond
+    ((equal r 0) (xa-std-cmp-num a b))
+    ((equal r 1) (xa-std-cmp-f64 a b))
+    ((equal r 2) (xa-std-cmp-str a b))
+    ((equal r 3) (xa-std-cmp-str (str a) (str b)))
+    (t 0)))
+
+(def xa-std-push-elems (a b i acc)
+  (if (< i 0)
+    acc
+    (xa-std-push-elems a b (- i 1) (cons (cons (vec-ref a i) (vec-ref b i)) acc))))
+
+(def xa-std-map-vals (m ks acc)
+  (if (null ks) (reverse acc) (xa-std-map-vals m (cdr ks) (cons (get m (car ks)) acc))))
+
+(def xa-std-kcmp-vec (a b la lb rest)
+  (cond
+    ((< la lb) -1)
+    ((> la lb) 1)
+    (t (xa-std-kcmp-loop (xa-std-push-elems a b (- la 1) rest)))))
+
+(def xa-std-kcmp-map (a b rest)
+  (let* ((la (len a))
+         (lb (len b)))
+    (cond
+      ((< la lb) -1)
+      ((> la lb) 1)
+      (t
+       (let* ((ka (map-keys a))
+              (kb (map-keys b)))
+         (xa-std-kcmp-loop
+           (cons (cons ka kb)
+                 (cons (cons (xa-std-map-vals a ka nil) (xa-std-map-vals b kb nil)) rest))))))))
+
+(def xa-std-fv-loop (r a b i n)
+  (if (>= i n)
+    0
+    (let* ((va (if (equal r 11) (f64-vec-ref a i) (at a i)))
+           (vb (if (equal r 11) (f64-vec-ref b i) (at b i)))
+           (c (xa-std-cmp-f64 va vb)))
+      (if (equal c 0) (xa-std-fv-loop r a b (+ i 1) n) c))))
+
+(def xa-std-fv-cmp (r a b)
+  (let* ((la (if (equal r 11) (f64-vec-len a) (len a)))
+         (lb (if (equal r 11) (f64-vec-len b) (len b))))
+    (cond
+      ((< la lb) -1)
+      ((> la lb) 1)
+      (t (xa-std-fv-loop r a b 0 la)))))
+
+(def xa-std-kcmp-raw (r a b rest)
+  (let ((c
+          (cond
+            ((or (equal r 9) (equal r 13) (equal r 14)) (xa-std-pk-cmp r a b))
+            ((or (equal r 11) (equal r 12)) (xa-std-fv-cmp r a b))
+            (t (xa-std-cmp-str (str a) (str b))))))
+    (if (equal c 0) (xa-std-kcmp-loop rest) c)))
+
+(def xa-std-kcmp-step (r a b rest)
+  (cond
+    ((equal r 5)
+     (xa-std-kcmp-loop (cons (cons (car a) (car b)) (cons (cons (cdr a) (cdr b)) rest))))
+    ((equal r 6) (xa-std-kcmp-vec a b (vec-len a) (vec-len b) rest))
+    ((equal r 7) (xa-std-kcmp-map a b rest))
+    (t (xa-std-kcmp-raw r a b rest))))
+
+(def xa-std-kcmp-loop (stk)
+  (if (null stk)
+    0
+    (let* ((pr (car stk))
+           (a (car pr))
+           (b (cdr pr))
+           (ra (xa-std-kr a))
+           (rb (xa-std-kr b)))
+      (cond
+        ((< ra rb) -1)
+        ((> ra rb) 1)
+        ((< ra 5)
+         (let ((c (xa-std-atom-cmp ra a b)))
+           (if (equal c 0) (xa-std-kcmp-loop (cdr stk)) c)))
+        (t (xa-std-kcmp-step ra a b (cdr stk)))))))
+
+;; Each key is classified once (decorated as (rank aux . key), aux = the printed/raw bytes or the number to compare) so the
+;; merge sort never re-classifies or re-prints a key; only nested elements of compound keys go through xa-std-kr.
+(def xa-std-deco (k)
+  (let ((r (xa-std-kr k)))
+    (cons r
+      (cons
+        (cond
+          ((equal r 3) (str k))
+          ((equal r 8) (str k))
+          ((equal r 10) (str k))
+          (t k))
+        k))))
+
+(def xa-std-dcmp-aux (r x y)
+  (let* ((a (car (cdr x)))
+         (b (car (cdr y))))
+    (cond
+      ((equal r 0) (xa-std-cmp-num a b))
+      ((equal r 2) (xa-std-cmp-str a b))
+      ((equal r 1) (xa-std-cmp-f64 a b))
+      ((equal r 4) 0)
+      ((equal r 3) (xa-std-cmp-str a b))
+      ((equal r 8) (xa-std-cmp-str a b))
+      ((equal r 10) (xa-std-cmp-str a b))
+      (t (xa-std-kcmp-loop (list (cons (cdr (cdr x)) (cdr (cdr y)))))))))
+
+(def xa-std-dcmp (x y)
+  (let* ((rx (car x))
+         (ry (car y)))
+    (cond
+      ((< rx ry) -1)
+      ((> rx ry) 1)
+      (t (xa-std-dcmp-aux rx x y)))))
+
+;; Bottom-up merge sort over runs. Runs alternate direction every pass: merging ascending runs while consing yields
+;; descending runs and vice versa, so no per-pass reverse is needed (dir is 1 for ascending runs, -1 for descending).
+(def xa-std-ms-rev-onto (xs acc)
+  (if (null xs) acc (xa-std-ms-rev-onto (cdr xs) (cons (car xs) acc))))
+
+(def xa-std-ms-merge (a b acc dir)
+  (cond
+    ((null a) (xa-std-ms-rev-onto b acc))
+    ((null b) (xa-std-ms-rev-onto a acc))
+    ((<= (* (xa-std-dcmp (car a) (car b)) dir) 0)
+     (xa-std-ms-merge (cdr a) b (cons (car a) acc) dir))
+    (t (xa-std-ms-merge a (cdr b) (cons (car b) acc) dir))))
+
+(def xa-std-ms-pass (runs dir acc)
+  (cond
+    ((null runs) acc)
+    ((null (cdr runs)) (cons (reverse (car runs)) acc))
+    (t
+     (xa-std-ms-pass (cdr (cdr runs)) dir (cons (xa-std-ms-merge (car runs) (car (cdr runs)) nil dir) acc)))))
+
+(def xa-std-undeco-rev (xs acc)
+  (if (null xs) acc (xa-std-undeco-rev (cdr xs) (cons (cdr (cdr (car xs))) acc))))
+
+(def xa-std-ms-loop (runs dir)
+  (if (null (cdr runs))
+    (xa-std-undeco-rev (if (equal dir 1) (reverse (car runs)) (car runs)) nil)
+    (xa-std-ms-loop (xa-std-ms-pass runs dir nil) (- 0 dir))))
+
+(def xa-std-ms-singles (ks acc)
+  (if (null ks) acc (xa-std-ms-singles (cdr ks) (cons (cons (xa-std-deco (car ks)) nil) acc))))
+
+(def xa-std-sort-keys (ks)
+  (cond
+    ((null ks) nil)
+    ((null (cdr ks)) ks)
+    (t (xa-std-ms-loop (xa-std-ms-singles ks nil) 1))))

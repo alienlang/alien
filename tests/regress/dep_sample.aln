@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Sample regression: a pure tail-recursive sum plus a string, exercised in every mode.
+(def sum-to (n acc) (if (<= n 0) acc (sum-to (- n 1) (+ acc n))))
+(def main () (cat "sum=" (str (sum-to 1000 0))))

@@ -1,0 +1,17 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; (return-val ...) inside a pmap / pmap-vec / pfold / future / par-let task cannot unwind into the caller's catch-return: it is
+;; the same error as across xa-try, whatever the collection size or thread that runs the task. The caller's records survive.
+(def kind (r) (if (equal (vec-ref r 0) 'err) 'err (vec-ref r 1)))
+(def rv (x) (return-val x))
+(def iota ((i i64) acc) (if (= i 0) acc (iota (- i 1) (cons i acc))))
+(def big () (apply vec (iota 300 nil)))
+(def e1 () (!actors !try) (kind (xa-try (lambda () (catch-return (pmap rv (list 1 2 3)))))))
+(def e2 () (!actors !try) (kind (xa-try (lambda () (catch-return (pmap rv (list 1)))))))
+(def e3 () (!actors !try) (kind (xa-try (lambda () (catch-return (pmap-vec rv (vec 1 2 3)))))))
+(def e4 () (!actors !try) (kind (xa-try (lambda () (catch-return (pmap-vec rv (big)))))))
+(def e5 () (!actors !try) (kind (xa-try (lambda () (catch-return (pfold rv (lambda (a b) (+ a b)) 0 (vec 1 2 3)))))))
+(def e6 () (!actors !try) (kind (xa-try (lambda () (catch-return (pfold (lambda (x) x) (lambda (a b) (return-val 1)) 0 (big)))))))
+(def e7 () (!actors !try) (kind (xa-try (lambda () (catch-return (force (future (return-val 5))))))))
+(def e8 () (!actors !try) (kind (xa-try (lambda () (catch-return (par-let ((a (return-val 1)) (b 2)) (+ a b)))))))
+(def main () (!actors !try)
+  (list (catch-return (let ((a (e1)) (b (e2)) (c (e3)) (d (e4)) (e (e5)) (f (e6)) (g (e7)) (h (e8))) (return-val (list a b c d e f g h))))))

@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; bind-bound names shadow only inside the bind body; the module function is still reached outside it
+(module mm
+  (export m f1)
+  (def f1 (x) (+ x 10))
+  (defmacro m (a) `(list (bind (f1 y) (values 1 2) (list f1 y)) (f1 ,a))))
+(import mm)
+(def main () (m 5))

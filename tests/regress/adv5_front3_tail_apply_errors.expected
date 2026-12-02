@@ -1,0 +1,1 @@
+(#(err "Not callable\n") #(err "Arity mismatch: function expects 1 argument, got 2\n") #(err "Arity mismatch: function expects 2 arguments, got 1\n") #(err "apply expects a proper list as its last argument, got integer\n") #(err "apply expects a proper list as its last argument, got integer\n"))

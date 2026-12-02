@@ -1,0 +1,39 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; sys-exec (pipe2/fork/execve, path search, exit codes, signals, stdin/stdout/stderr pumping, buffer growth), the cold
+;; syscall wrappers ported to Alien-S (rt_b_sys_exec, rt_os_mmap_buf, rt_os_grow_buf, rt_sexec_try_pfx, rt_os_close_gt2).
+;; Result per case: (rc stdout-len stderr-len) or a marker string.
+(def ex-sum (r) (list (car r) (len (cadr r)) (len (nth 2 r))))
+
+(def ex-true () !exec (ex-sum (sys-exec (list "/bin/true") "")))
+(def ex-false () !exec (ex-sum (sys-exec (list "/bin/false") "")))
+(def ex-bare () !exec (ex-sum (sys-exec (list "true") "")))
+(def ex-verbatim-missing () !exec (car (sys-exec (list "/nonexistent/alien-no-such-binary") "")))
+(def ex-bare-missing () !exec (car (sys-exec (list "alien-no-such-binary-xyz") "")))
+(def ex-echo () !exec (cadr (sys-exec (list "/bin/echo" "hello" "world") "")))
+(def ex-cat () !exec (cadr (sys-exec (list "/bin/cat") "round trip")))
+(def ex-stderr () !exec (let* ((r (sys-exec (list "/bin/sh" "-c" "echo out; echo err 1>&2; exit 3") ""))) (list (car r) (cadr r) (nth 2 r))))
+(def ex-signal () !exec (car (sys-exec (list "/bin/sh" "-c" "kill -9 $$") "")))
+
+(def rep-str (s n acc) (if (= n 0) acc (rep-str s (- n 1) (cat acc s))))
+
+;; 200000 bytes through cat: the stdin pump, both pipes and the output buffer growth (64 KiB initial map, doubled)
+(def ex-big-cat () !exec
+  (let* ((blk (rep-str "0123456789abcdef" 64 ""))
+         (inp (rep-str blk 195 ""))
+         (r (sys-exec (list "/bin/cat") inp)))
+    (list (car r) (len inp) (len (cadr r)) (equal inp (cadr r)))))
+
+;; big stderr and stdout at once
+(def ex-big-both () !exec
+  (let* ((r (sys-exec (list "/bin/sh" "-c" "head -c 300000 /dev/zero; head -c 150000 /dev/zero 1>&2") "")))
+    (list (car r) (len (cadr r)) (len (nth 2 r)))))
+
+;; 255 argument words
+(def ex-many-args-loop (n acc) (if (= n 0) acc (ex-many-args-loop (- n 1) (cons "x" acc))))
+(def ex-many-args () !exec
+  (let* ((r (sys-exec (cons "/bin/echo" (ex-many-args-loop 200 nil)) "")))
+    (list (car r) (len (cadr r)))))
+
+(def main () !exec
+  (list (ex-true) (ex-false) (ex-bare) (ex-verbatim-missing) (ex-bare-missing) (ex-echo) (ex-cat) (ex-stderr) (ex-signal)
+        (ex-big-cat) (ex-big-both) (ex-many-args)))
