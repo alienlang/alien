@@ -501,12 +501,14 @@
 (def xal-authentic-p (key path) (!fs-ro !try)
   (not (null (xal-read-authentic key path))))
 
-;; Return true only if every cached artifact path in the list passes HMAC-SHA256 verification.
-(def xal-all-authentic-p (key paths) (!fs-ro !try)
-  (cond
-    ((null paths) t)
-    ((xal-authentic-p key (car paths)) (xal-all-authentic-p key (cdr paths)))
-    (t nil)))
+;; Keep the authenticated object bytes for decoding after the entire plan has passed validation.
+(def xal-read-plan-objects (key paths acc) (!fs-ro !try)
+  (if (null paths)
+    (values (reverse acc) t)
+    (let ((raw (xal-read-authentic key (car paths))))
+      (if (null raw)
+        (values nil nil)
+        (xal-read-plan-objects key (cdr paths) (cons raw acc))))))
 
 ;; Atomically write a cached artifact and its mode-0600 HMAC-SHA256 sidecar tag.
 (def xal-atomic-write-auth-ts (key data path mode tag ts) (!io !fs)
@@ -4385,14 +4387,16 @@
          (xal-comp-pool-loop rem pend nil))))))
 
 ;;; 8c. Fast Zero-Copy Direct XAO2 Loading (O(1) per file, zero actor msg copy overhead!)
-;; Sequentially authenticate and decode all cached .xao2 objects directly on the main thread without actor copy overhead.
-(def xal-load-xao2-seq (key paths acc) (!fs-ro !try)
+;; Decode cached objects in manifest order, reusing the authenticated bytes when a plan hit supplied them.
+(def xal-load-xao2-seq (key paths verified-raws acc) (!fs-ro !try)
   (if (null paths)
     (values (reverse acc) nil)
-    (bind (obj err) (xal-load-xao2-file key (car paths))
+    (bind (obj err) (if verified-raws
+                       (xal-decode-xao2 (car verified-raws))
+                       (xal-load-xao2-file key (car paths)))
       (if err
         (values nil err)
-        (xal-load-xao2-seq key (cdr paths) (cons obj acc))))))
+        (xal-load-xao2-seq key (cdr paths) (cdr verified-raws) (cons obj acc))))))
 
 ;;; ============================================================================
 ;;; 9. Incremental Multi-File Build Pipeline + Manifest Fast-Path Plan Cache (_plan_v2.bin)
@@ -4507,23 +4511,26 @@
 (def xal-try-load-plan (key plan-path mkey cache-dir) (!fs-ro !try)
   (let ((buf (xal-read-authentic key plan-path)))
     (cond
-      ((null buf) (values nil nil nil))
+      ((null buf) (values nil nil nil nil))
       ((fx< (len buf) 76) (error "Truncated _plan_v2.bin header"))
       (t
        (let ((st nil))
          (cond
            ((or (fx< (len buf) 76) (not (string-eq-at buf 0 "XPL2")))
             (error "Invalid _plan_v2.bin header"))
-           ((not (string-eq-at buf 4 mkey)) (values nil nil nil))
+           ((not (string-eq-at buf 4 mkey)) (values nil nil nil nil))
            (t
             (let ((inc-std (not (fx= (xal-read-u32-at buf 68) 0)))
                   (cnt (xal-read-u32-at buf 72)))
               (if (or (fx< cnt 0) (fx> cnt 1000000))
                 (error "Invalid _plan_v2.bin entry count")
                 (bind (paths ok) (xal-dec-plan-paths buf 76 (len buf) cnt cache-dir nil)
-                  (if (and ok (xal-all-authentic-p key paths))
-                    (values t inc-std paths)
-                    (values nil nil nil))))))))))))
+                  (if (not ok)
+                    (values nil nil nil nil)
+                    (bind (raws authentic) (xal-read-plan-objects key paths nil)
+                      (if authentic
+                        (values t inc-std paths raws)
+                        (values nil nil nil nil))))))))))))))
 
 ;;; Stage 1 helper: check precomputed (idx, read-path, sz, mt, h16) against sig cache keyed by orig-path
 (def xal-prep-sources (orig-paths fstats sig-cache hashes-rev sizes-rev hits-map misses-rev)
@@ -5285,7 +5292,7 @@
   (cat (str (fx/ ms10 10)) "." (str (fxmod ms10 10))))
 
 ;;; Shared load+link tail for both plan-hit fast path and full incremental build path
-(def xal-finish-build (all-x2s meta t-tot0 scan-ns comp-ns) (!io !fs !exec !actors !try)
+(def xal-finish-build (all-x2s verified-raws meta t-tot0 scan-ns comp-ns) (!io !fs !exec !actors !try)
   (let* ((out-elf (at meta 0))
          (manifest-path (at meta 1))
          (compiler-bin (at meta 2))
@@ -5301,7 +5308,7 @@
          (nw (at meta 12))
          (bss-size (at meta 13))
          (t-load0 (sys-time-ns)))
-    (bind (loaded lerr) (xal-load-xao2-seq (at meta 14) all-x2s nil)
+    (bind (loaded lerr) (xal-load-xao2-seq (at meta 14) all-x2s verified-raws nil)
       (if lerr
         (values nil lerr)
         (let* ((rt-obj (put (car loaded) 2 t))
@@ -5432,6 +5439,16 @@
     (bind (batch remaining) (xal-split-prefix inputs batch-size nil)
       (let* ((check (cat "out=$1; shift; "
                          (xal-sh-resolve-out-script)
+                         ;; Use a sentinel to retain the final LF in command substitution. If a
+                         ;; resolved name contains LF, the record count fails and we retry per path.
+                         (if (pairp (cdr batch))
+                           (cat "check_batch() { resolved=$(/usr/bin/realpath -m -- \"$@\" && printf .) || return; "
+                                "nl='\n'; alias=; for input do case $resolved in *\"$nl\"*) ;; *) return;; esac; "
+                                "in_r=${resolved%%\"$nl\"*}; resolved=${resolved#*\"$nl\"}; "
+                                "if [ -z \"$alias\" ] && { [ \"$out\" -ef \"$input\" ] || [ \"$out_r\" = \"$in_r\" ] || [ \"$out_d\" = \"$in_r\" ]; }; then alias=$input; fi; "
+                                "done; [ \"$resolved\" = . ] || return; [ -n \"$alias\" ] || exit 1; printf %s \"$alias\" || exit 2; exit 0; }; "
+                                "check_batch \"$@\"; ")
+                           "")
                          "for input do "
                          "if [ \"$out\" -ef \"$input\" ]; then printf %s \"$input\" || exit 2; exit 0; fi; "
                          "in_r=$(/usr/bin/realpath -m -- \"$input\") || exit 2; "
@@ -5633,13 +5650,13 @@
                          (let* ((n-user (xal-list-len user-paths))
                                 (mkey (xal-manifest-key comp-key fstats)))
                            ;; Fast path: manifest-level content-verified plan cache hit!
-                           (bind (plan-ok p-inc-std p-x2s) (xal-try-load-plan secret plan-path mkey cache-dir)
+                           (bind (plan-ok p-inc-std p-x2s p-raws) (xal-try-load-plan secret plan-path mkey cache-dir)
                              (if plan-ok
                                (let* ((scan-ns (fx- (sys-time-ns) t-scan0))
                                       (n-all (xal-list-len p-x2s))
                                       (meta (vec out-elf manifest-path compiler-label cache-dir
                                                  n-user p-inc-std n-all 0 n-user 0 t t nw bss-size secret)))
-                                 (xal-finish-build p-x2s meta t-tot0 scan-ns 0))
+                                 (xal-finish-build p-x2s p-raws meta t-tot0 scan-ns 0))
                                ;; Pipeline _runtime compilation concurrently with mexp / sig-scan / _stdlib / iface / user-xao
                                (let* ((rt-x2 (xal-path-join cache-dir (cat "_runtime_" comp-key ".xao2")))
                                       (rt-hit (xal-authentic-p secret rt-x2))
@@ -5666,7 +5683,7 @@
                                            (scan-ns (at pres 2))
                                            (comp-ns (fx- (sys-time-ns) (at pres 3)))
                                            (_sp (xal-save-plan secret plan-path mkey (at meta 5) all-x2s)))
-                                      (xal-finish-build all-x2s meta t-tot0 scan-ns comp-ns)))))))))))))))))))))))
+                                      (xal-finish-build all-x2s nil meta t-tot0 scan-ns comp-ns)))))))))))))))))))))))
 
 ;;; ============================================================================
 ;;; 10. Built-in Self-Test (--self-test: XAO1 + XAO2 + ELF64 + rc==42 + Sig Scan)
@@ -6686,6 +6703,11 @@
                   ((or e3 (not (equal a3 src))) "cache-alias self-test: symlinked-dir path to input was not caught")
                   ((or e4 a4) "cache-alias self-test: non-existent non-aliasing output falsely flagged")
                   (t nil))))))
+        (let ((lf-path (xal-path-join td "line\nbreak.aln")))
+          (bind (alias err) (xal-output-input-alias lf-path (list comp lf-path src))
+            (if (or err (not (equal alias lf-path)))
+              "cache-alias self-test: input with a newline was not caught"
+              nil)))
         ;; Direct xal-build-manifest-private rejects non-existent plan/cache/key/staging aliases
         (let ((fake-comp (vec comp "ck" comp "0123456789abcdef0123456789abcdef" "x86_64-linux" kfile sdir)))
           (bind (_s1 b1) (xal-build-manifest-private man plan fake-comp cdir (cons 1 65536))

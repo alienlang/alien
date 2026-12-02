@@ -182,14 +182,16 @@
         ent
         (xae-lenv-find sym (cdr lenv))))))
 
-;; Resolves a symbol through lexical scope, global bindings, or self-evaluating t, raising on unbound.
+;; Resolves lexical bindings first and uses one HAMT lookup for non-nil globals.
 (def xae-env-lookup (sym lenv genv)
   (let ((ent (xae-lenv-find sym lenv)))
     (if ent
       (cdr ent)
-      (let ((bm (xae-genv-bindings genv)))
+      (let* ((bm (xae-genv-bindings genv))
+             (v (get bm sym)))
         (cond
-          ((has bm sym) (get bm sym))
+          (v v)
+          ((has bm sym) nil)
           ((eq sym 't) t)
           (t (xae-raise (cat "Unbound symbol: " (str sym)))))))))
 
@@ -1125,14 +1127,19 @@
     (let ((d (xae-genv-depth genv)))
       (if (fx>= d (xae-max-depth genv))
         (xae-raise "Maximum recursion depth exceeded")
-        (bind (v ng) (xae-eval-raw expr lenv (xae-genv-with-depth genv (fx+ d 1)))
-          (values v (xae-genv-with-depth ng d)))))
+        (let ((deeper (xae-genv-with-depth genv (fx+ d 1))))
+          (bind (v ng) (xae-eval-raw expr lenv deeper)
+            (values v (if (eq ng deeper) genv (xae-genv-with-depth ng d)))))))
     (xae-eval-raw expr lenv genv)))
 
-;; Evaluates an expression in non-tail position and truncates any multi-value result to its first value.
+;; Evaluates atoms directly and truncates any multi-value expression result to its first value.
 (def xae-eval-nt (expr lenv genv) (!io !fs !net !exec !actors !jit !try)
-  (bind (v ng) (xae-eval-nt-raw expr lenv genv)
-    (values (xae-single v) ng)))
+  (cond
+    ((symbolp expr) (values (xae-single (xae-env-lookup expr lenv genv)) genv))
+    ((pairp expr)
+     (bind (v ng) (xae-eval-nt-raw expr lenv genv)
+       (values (xae-single v) ng)))
+    (t (values expr genv))))
 
 ;; Non-tail closure application from a builtin (pmap, xa-try, ...).
 (def xae-apply-nt (fn args genv) (!io !fs !net !exec !actors !jit !try)
@@ -1175,6 +1182,24 @@
     ((pairp exprs)
      (bind (v ng) (xae-eval-nt (car exprs) lenv genv)
        (xae-eval-args-loop (cdr exprs) lenv ng (cons v acc))))
+    (t (xae-raise "Malformed argument list"))))
+
+;; Builds short call argument lists directly while preserving left-to-right effects and errors.
+(def xae-eval-args (exprs lenv genv) (!io !fs !net !exec !actors !jit !try)
+  (cond
+    ((null exprs) (values nil genv))
+    ((pairp exprs)
+     (bind (a ng1) (xae-eval-nt (car exprs) lenv genv)
+       (let ((rest (cdr exprs)))
+         (cond
+           ((null rest) (values (list a) ng1))
+           ((pairp rest)
+            (bind (b ng2) (xae-eval-nt (car rest) lenv ng1)
+              (let ((more (cdr rest)))
+                (if (null more)
+                  (values (list a b) ng2)
+                  (xae-eval-args-loop more lenv ng2 (list b a))))))
+           (t (xae-raise "Malformed argument list"))))))
     (t (xae-raise "Malformed argument list"))))
 
 ;; Parses a let/let* binding LHS (bare symbol or typed pair), validating any ! uniqueness annotation.
@@ -2614,7 +2639,7 @@
     ((eq hd 'unquote-splicing)
      (xae-raise "unquote-splicing (,@) outside quasiquote"))
     ((eq hd 'values)
-     (bind (vals ng1) (xae-eval-args-loop args lenv genv nil)
+     (bind (vals ng1) (xae-eval-args args lenv genv)
        (cond
          ((null vals) (values nil ng1))
          ((null (cdr vals)) (values (car vals) ng1))
@@ -2739,7 +2764,7 @@
      (xae-eval-raw (list hd (car args) (mod (cadr args) 64)) lenv genv))
     (t
      (let ((fn (xae-env-lookup hd lenv genv)))
-       (bind (arg-vals ng1) (xae-eval-args-loop args lenv genv nil)
+       (bind (arg-vals ng1) (xae-eval-args args lenv genv)
          (xae-apply-tail fn arg-vals ng1))))))
 
 ;; Evaluates quasiquoted vector elements at nesting depth, handling ,@ splicing at depth 0.
@@ -2879,7 +2904,7 @@
        (if (symbolp hd)
          (xae-eval-special hd args lenv genv)
          (bind (fn ng1) (xae-eval-nt hd lenv genv)
-           (bind (arg-vals ng2) (xae-eval-args-loop args lenv ng1 nil)
+           (bind (arg-vals ng2) (xae-eval-args args lenv ng1)
              (xae-apply-tail fn arg-vals ng2))))))))
 
 ;; Top-level single-value expression evaluator in an empty lexical environment.
