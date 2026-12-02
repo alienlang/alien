@@ -520,6 +520,7 @@
   (cond
     ((equal name "at") (list 2 "rt_b_at" "rt_clo_at"))
     ((equal name "append") (list -1 "rt_b_append" "rt_clo_append"))
+    ((equal name "append-file") (list 2 "rt_b_append_file" "rt_clo_append_file"))
     ((equal name "assoc") (list 2 "rt_b_assoc" "rt_clo_assoc"))
     ((equal name "apply") (list -1 "rt_b_apply" "rt_clo_apply"))
     (t nil)))
@@ -778,6 +779,9 @@
      (list 1 "rt_b_symbol_to_string" "rt_clo_symbol_to_string"))
     ((equal name "sys-argv") (list 0 "rt_b_sys_argv" "rt_clo_sys_argv"))
     ((equal name "sys-stat") (list 1 "rt_b_sys_stat" "rt_clo_sys_stat"))
+    ((equal name "sys-lstat") (list 1 "rt_b_sys_lstat" "rt_clo_sys_lstat"))
+    ((equal name "sys-readlink") (list 1 "rt_b_sys_readlink" "rt_clo_sys_readlink"))
+    ((equal name "sys-getcwd") (list 0 "rt_b_sys_getcwd" "rt_clo_sys_getcwd"))
     ((equal name "sys-mkdir") (list 1 "rt_b_sys_mkdir" "rt_clo_sys_mkdir"))
     ((equal name "sys-rename") (list 2 "rt_b_sys_rename" "rt_clo_sys_rename"))
     ((equal name "sys-unlink") (list 1 "rt_b_sys_unlink" "rt_clo_sys_unlink"))
@@ -9846,6 +9850,7 @@
                (equal nm "__xa_recv_deadline") (equal nm "__xa_recv_mbox_raw"))
            "actors"
            nil))
+        (97 (if (equal nm "append-file") "fs-rw" nil))
         (98 (if (equal nm "bytes-write-file") "fs-rw" nil))
         (99 (if (equal nm "cli-args") "io" nil))
         (109
@@ -9870,7 +9875,7 @@
         (115
          (cond
            ((or (equal nm "sys-argv") (equal nm "sys-time-ns")) "io")
-           ((or (equal nm "sys-stat") (equal nm "sys-readdir")) "fs-ro")
+           ((or (equal nm "sys-stat") (equal nm "sys-readdir") (equal nm "sys-lstat") (equal nm "sys-readlink") (equal nm "sys-getcwd")) "fs-ro")
            ((or (equal nm "sys-mkdir") (equal nm "sys-rename") (equal nm "sys-unlink")) "fs-rw")
            ((equal nm "sys-exec") "exec")
            ((or (equal nm "spawn") (equal nm "self") (equal nm "send")) "actors")
@@ -16972,11 +16977,11 @@
 (def xa-o2-rw-fixpt-chg (body params fseed funs mset globs ctxinfo tenv0 sfenv0 iter chg)
   (let* ((nshad (xa-o2-bshad-loop body (xa-o2-bshad-names params (xa-sym-set-add-list params fseed))))
          (nbody (xa-o2-rw-list body nshad tenv0 sfenv0 nil mset globs ctxinfo)))
-    (if (equal nbody body)
-      (cons nbody chg)
-      (if (>= iter 4)
-        (cons nbody t)
-        (xa-o2-rw-fixpt-chg nbody params fseed funs mset globs ctxinfo tenv0 sfenv0 (+ iter 1) t)))))
+    (cond
+      ((equal nbody body) (cons nbody chg))
+      ((>= iter 4) (cons nbody t))
+      (t
+       (xa-o2-rw-fixpt-chg nbody params fseed funs mset globs ctxinfo tenv0 sfenv0 (+ iter 1) t)))))
 
 ;; Iterates `-O2` bottom-up AST simplification to a fixed point (capped at 4 passes) per function.
 (def xa-o2-rw-fixpt (body params fseed funs mset globs ctxinfo tenv0 sfenv0 iter)
@@ -19174,12 +19179,12 @@
 
 ;; Removes a key from a BCE fact map if present and collapses an empty result back to `nil` to keep empty tables canonical.
 (def xa-o2-bce-del-key (m nm)
-  (if (null m)
-    nil
-    (if (has m nm)
-      (let ((m2 (del m nm)))
-        (if (fx= (len m2) 0) nil m2))
-      m)))
+  (cond
+    ((null m) nil)
+    ((has m nm)
+     (let ((m2 (del m nm)))
+       (if (fx= (len m2) 0) nil m2)))
+    (t m)))
 
 ;; Extracts the shadowed-names AVL set from slot 0 of a BCE refinement environment (`benv`).
 (def xa-o2-bce-env-shad (benv) (nth 0 benv))

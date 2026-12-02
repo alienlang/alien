@@ -3826,6 +3826,7 @@
       (equal sname "getppid") (equal sname "arch_prctl") (equal sname "gettid") (equal sname "futex")
       (equal sname "getdents64") (equal sname "clock_gettime") (equal sname "exit_group")
       (equal sname "openat") (equal sname "mkdirat") (equal sname "newfstatat") (equal sname "unlinkat")
+      (equal sname "readlinkat")
       (equal sname "renameat") (equal sname "fchmodat") (equal sname "ppoll") (equal sname "dup3")
       (equal sname "pipe2") (equal sname "renameat2") (equal sname "getrandom") (equal sname "statx")
       (equal sname "prctl") (equal sname "accept4") (equal sname "prlimit64") (equal sname "seccomp")

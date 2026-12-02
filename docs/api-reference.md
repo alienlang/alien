@@ -155,6 +155,7 @@ Integers use tagged 61-bit fixnums on the fast path and automatically promote to
 | `format-program` | `(format-program forms)` | `pure` | Pretty-print a list of top-level S-expression forms into formatted Alien source. |
 | `read-file` | `(read-file path)` | `!fs-ro` | Read file contents as a string. Reads pipes, devices, and `/proc` files until EOF (**64 MiB** cap for non-regular/unsized files, **256 MiB** cap for regular files; exceeding raises `LispError`). |
 | `write-file` | `(write-file path str)` | `!fs` | Write string `str` to `path` (creates/truncates file). |
+| `append-file` | `(append-file path str)` | `!fs` | Append string `str` to `path` (`O_WRONLY \| O_CREAT \| O_APPEND \| O_NOFOLLOW`, mode `0644`), returning `t` or raising `LispError`. |
 | `read-line` | `(read-line)` | `!io` | Read one line from stdin (or `nil` on EOF). |
 | `print` | `(print x ...)` | `!io` | Print formatted value(s) to stdout. |
 | `print-err` | `(print-err x ...)` | `!io` | Print formatted value(s) to stderr. |
@@ -446,6 +447,9 @@ All `xa-jit-*` builtins require the **`!jit`** capability and the embedded compi
 | `sys-argv` | `(sys-argv)` | `!io` | Raw process `argv` vector from the Linux kernel as a list of strings. |
 | `sys-time-ns` | `(sys-time-ns)` | `!io` | Current monotonic/system timestamp in nanoseconds. |
 | `sys-stat` | `(sys-stat path)` | `!fs-ro` | `stat(2)` metadata for `path`, or `nil` if absent. |
+| `sys-lstat` | `(sys-lstat path)` | `!fs-ro` | `lstat(2)` metadata for `path` without following symlinks, returning `(list size mtime mode is-dir)` or `nil` if absent. |
+| `sys-readlink` | `(sys-readlink path)` | `!fs-ro` | `readlink(2)` target string for symlink `path`, or `nil` if not a symlink or absent. |
+| `sys-getcwd` | `(sys-getcwd)` | `!fs-ro` | `getcwd(2)` current working directory absolute path string. |
 | `sys-readdir` | `(sys-readdir dir)` | `!fs-ro` | List of entry names in directory `dir`. |
 | `sys-mkdir` | `(sys-mkdir path)` | `!fs` | Create directory `path`. |
 | `sys-rename` | `(sys-rename old new)` | `!fs` | Atomically rename `old` to `new`. |

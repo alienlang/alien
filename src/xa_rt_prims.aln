@@ -10186,7 +10186,9 @@
     ("fx_sub" -1 "rt_b_fx_sub_v") ("fx_mul" 2) ("fx_div" 2) ("fx_mod" 2)
     ("fx_lt" 2) ("fx_gt" 2) ("fx_le" 2) ("fx_ge" 2) ("fx_eq" 2) ("fxand" 2)
     ("fxor" 2) ("fxxor" 2) ("fxshl" 2) ("fxshr" 2) ("sys_argv" 0)
-    ("sys_stat" 1) ("sys_mkdir" 1) ("sys_rename" 2) ("sys_unlink" 1)
+    ("sys_stat" 1) ("sys_lstat" 1) ("sys_readlink" 1) ("sys_getcwd" 0)
+    ("append_file" 2)
+    ("sys_mkdir" 1) ("sys_rename" 2) ("sys_unlink" 1)
     ("sys_time_ns" 0) ("sys_readdir" 1) ("sys_exec" 2) ("bytes_u32_at" 2)
     ("bytes_u64_at" 2) ("mmap_file" 1) ("f64_vec_axpy" 3)
     ("xa_jit_sandbox_stats" -1) ("unix_listen" 1) ("unix_accept" 1)
@@ -10336,6 +10338,7 @@
   "string_join" "xa_jit_call" "xa_jit_sandbox" "fx_add" "fx_sub"
   (:b "fx_sub_v") "fx_mul" "fx_div" "fx_mod" "fx_lt" "fx_gt" "fx_le" "fx_ge"
   "fx_eq" "fxand" "fxor" "fxxor" "fxshl" "fxshr" "sys_argv" "sys_stat"
+  "sys_lstat" "sys_readlink" "sys_getcwd" "append_file"
   "sys_mkdir" "sys_rename" "sys_unlink" "sys_time_ns" "sys_readdir" "sys_exec"
   "bytes_u32_at" "bytes_u64_at")
 
