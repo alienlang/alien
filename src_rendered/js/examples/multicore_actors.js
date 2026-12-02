@@ -1,0 +1,166 @@
+// [Alien pure view (js) | 7 fns, 1 structs | 5 effectful]
+// effects: spawn=6
+// integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
+// mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+// Alien semantics helpers used below
+const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_eq = (a, b) => a === b; // eq: identity (numbers by value; string identity is not observable here)
+function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
+  const out = [];
+  for (const ch of s) {
+    const c = ch.codePointAt(0);
+    if (c >= 0xDC80 && c <= 0xDCFF) out.push(c - 0xDC00);
+    else for (const b of new TextEncoder().encode(ch)) out.push(b);
+  }
+  return Uint8Array.from(out);
+}
+function al_idx(i) { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
+  if (typeof i !== "bigint") throw new TypeError("index must be an integer");
+  return Number(i);
+}
+function al_at(v, i) { // at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+  if (v === null) return null;
+  const b = typeof v === "string" ? al_bytes(v) : v; // strings are byte strings (UTF-8)
+  const k = i < 0 ? b.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
+  return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+
+/** @typedef {{ tag: "WorkResult", id: bigint, val: bigint } | { tag: "BinBatch", buf: string, f32s: Float32Array, u8s: Uint8Array } | { tag: "EchoReply", nbytes: bigint, b0: bigint, buf: string, f32s: Float32Array, u8s: Uint8Array }} ActorMsg */
+/** @param {bigint} id @param {bigint} val @returns {ActorMsg} */
+function WorkResult(id, val) { return { tag: "WorkResult", id, val }; }
+/** @param {string} buf @param {Float32Array} f32s @param {Uint8Array} u8s @returns {ActorMsg} */
+function BinBatch(buf, f32s, u8s) { return { tag: "BinBatch", buf, f32s, u8s }; }
+/** @param {bigint} nbytes @param {bigint} b0 @param {string} buf @param {Float32Array} f32s @param {Uint8Array} u8s @returns {ActorMsg} */
+function EchoReply(nbytes, b0, buf, f32s, u8s) { return { tag: "EchoReply", nbytes, b0, buf, f32s, u8s }; }
+
+/**
+ * Pure 0-tag compute helpers
+ * Tail-recursive Fibonacci accumulator run concurrently across OS-thread worker actors.
+ */
+// local
+/** @param {bigint} n @param {bigint} a @param {bigint} b @returns {bigint} */
+function fib(n, a, b) {
+  if ((n <= 0n)) {
+    return a;
+  } else {
+    return fib((n - 1n), b, (a + b));
+  }
+}
+
+/** Repeatedly self-concatenates a string k times to construct the 1 MiB zero-copy binary payload. */
+// local
+/** @param {string} s @param {bigint} k @returns {string} */
+function dblStr(s, k) {
+  if ((k <= 0n)) {
+    return s;
+  } else {
+    return dblStr((s + s), (k - 1n));
+  }
+}
+
+/**
+ * Actor shell functions (!actors)
+ * Actor entry point that computes fib(n) on its own thread and sends WorkResult to parent.
+ */
+// local
+/** @param {Pid} parent @param {bigint} id @param {bigint} n @caps !actors */
+function worker(parent, id, n) {
+  return send(parent, WorkResult(id, fib(n, 0n, 1n)));
+}
+
+/** Selectively receives k positive-id WorkResult messages into a sum, erroring on a 5-second timeout. */
+// local
+/** @param {bigint} k @param {bigint} acc @caps !actors @returns {bigint} */
+function collectResults(k, acc) {
+  if ((k <= 0n)) {
+    return acc;
+  } else {
+    const __xar_msg = recvTimeout(5000n); // recv-match
+    if (__xar_msg === null) {
+      throw new Error("Timed out waiting for actor worker result");
+    } else {
+      const __xar_m = __xar_msg[1];
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "WorkResult") && ((id, val) => (id > 0n))(__xar_m.id, __xar_m.val)) {
+        const id = __xar_m.id;
+        const val = __xar_m.val;
+        return collectResults((k - 1n), (acc + val));
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
+/** Receives a BinBatch and echoes its byte length, first byte, and handles back without copying buffers. */
+// local
+/** @param {Pid} parent @caps !actors */
+function echoBin(parent) {
+  const __xar_msg = recvTimeout(5000n); // recv-match
+  if (__xar_msg === null) {
+    throw new Error("Timed out waiting for BinBatch");
+  } else {
+    const __xar_m = __xar_msg[1];
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "BinBatch")) {
+      const b = __xar_m.buf;
+      const fv = __xar_m.f32s;
+      const uv = __xar_m.u8s;
+      return send(parent, EchoReply(al_len(b), al_at(b, 0n), b, fv, uv));
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Awaits a non-empty EchoReply (5-second timeout) and unpacks its fields for identity and sum checks. */
+// local
+/** @caps !actors */
+function recvEcho() {
+  const __xar_msg = recvTimeout(5000n); // recv-match
+  if (__xar_msg === null) {
+    throw new Error("Timed out waiting for EchoReply");
+  } else {
+    const __xar_m = __xar_msg[1];
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "EchoReply") && ((nb, b0, buf, fv, uv) => (nb > 0n))(__xar_m.nbytes, __xar_m.b0, __xar_m.buf, __xar_m.f32s, __xar_m.u8s)) {
+      const nb = __xar_m.nbytes;
+      const b0 = __xar_m.b0;
+      const buf = __xar_m.buf;
+      const fv = __xar_m.f32s;
+      const uv = __xar_m.u8s;
+      return [nb, b0, buf, fv, uv];
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Runs 4 parallel Fibonacci workers and a 2-actor zero-copy 1 MiB SHARED_BIN + SIMD fan-out check. */
+/** @caps !actors */
+function demo() {
+  const me = self();
+  const _p1 = spawn(worker, [me, 1n, 30n]);
+  const _p2 = spawn(worker, [me, 2n, 30n]);
+  const _p3 = spawn(worker, [me, 3n, 30n]);
+  const _p4 = spawn(worker, [me, 4n, 30n]);
+  const total = collectResults(4n, 0n);
+  const big = dblStr("ALIEN001", 17n);
+  const _p = send(me, big);
+  const sb = recv();
+  const fv = new Float32Array([f64(1n), f64(2n), f64(3n), f64(4n)]);
+  const uv = Uint8Array.from([65n, 76n, 73n, 69n, 78n], Number);
+  const w1 = spawn(echoBin, [me]);
+  const w2 = spawn(echoBin, [me]);
+  send(w1, BinBatch(sb, fv, uv));
+  send(w2, BinBatch(sb, fv, uv));
+  const r1 = recvEcho();
+  const r2 = recvEcho();
+  const b1 = nth(2n, r1);
+  const b2 = nth(2n, r2);
+  const fv1 = nth(3n, r1);
+  const uv1 = nth(4n, r1);
+  return [sym("actors-ok"), [sym("workers"), 4n, sym("fib30x4"), total], [sym("zerocopy-bytes"), nth(0n, r1), sym("ptr-eq-1"), al_eq(sb, b1), sym("ptr-eq-2"), al_eq(b1, b2), sym("f32-sum"), f64ToInt(fv1.reduce((a, b) => a + b, 0)), sym("u8-sum"), uv1.reduce((a, b) => a + BigInt(b), 0n)]];
+}
+

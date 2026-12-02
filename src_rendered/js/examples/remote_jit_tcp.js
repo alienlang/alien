@@ -1,0 +1,280 @@
+// [Alien pure view (js) | 13 fns, 1 structs | 7 effectful]
+// effects: sys-exec=4, xa-jit-call=1, spawn=1
+// integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
+// mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+// Alien semantics helpers used below
+const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+const al_eq = (a, b) => a === b; // eq: identity (numbers by value; string identity is not observable here)
+function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
+  const out = [];
+  for (const ch of s) {
+    const c = ch.codePointAt(0);
+    if (c >= 0xDC80 && c <= 0xDCFF) out.push(c - 0xDC00);
+    else for (const b of new TextEncoder().encode(ch)) out.push(b);
+  }
+  return Uint8Array.from(out);
+}
+function al_idx(i) { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
+  if (typeof i !== "bigint") throw new TypeError("index must be an integer");
+  return Number(i);
+}
+function al_at(v, i) { // at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+  if (v === null) return null;
+  const b = typeof v === "string" ? al_bytes(v) : v; // strings are byte strings (UTF-8)
+  const k = i < 0 ? b.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
+  return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
+  if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
+  return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
+}
+function al_int(x) { // int: integers unchanged, f64 truncated toward zero, strings parsed leniently (leading space/tab/CR/LF skipped; "12abc" -> 12, "abc" -> 0)
+  if (typeof x === "bigint") return x;
+  if (typeof x === "number") { if (!Number.isFinite(x)) throw new RangeError("int of a non-finite float"); return BigInt(Math.trunc(x)); }
+  if (typeof x === "string") { const m = /^[ \t\n\r]*([+-]?[0-9]+)/.exec(x); return m ? BigInt(m[1]) : 0n; }
+  throw new TypeError("int: unsupported operand");
+}
+const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
+
+/** @typedef {{ _tag: "JitReq", replyPid: Pid, replyPort: bigint, code: readonly unknown[], fnName: string, payload: ReadonlyMap<unknown, unknown> } | { _tag: "JitResp", tag: string, worker: Pid, ans: unknown } | { _tag: "JitBye" }} JitMsg */
+/** @param {Pid} replyPid @param {bigint} replyPort @param {readonly unknown[]} code @param {string} fnName @param {ReadonlyMap<unknown, unknown>} payload @returns {JitMsg} */
+function JitReq(replyPid, replyPort, code, fnName, payload) { return { _tag: "JitReq", replyPid, replyPort, code, fnName, payload }; }
+/** @param {string} tag @param {Pid} worker @param {unknown} ans @returns {JitMsg} */
+function JitResp(tag, worker, ans) { return { _tag: "JitResp", tag, worker, ans }; }
+/** @returns {JitMsg} */
+function JitBye() { return { _tag: "JitBye" }; }
+
+/**
+ * Pure 0-tag helpers
+ * Pushes vector elements paired with depth d onto the explicit traversal stack for ast-bounded-loop.
+ */
+// local
+function astPushVec(v, i, n, d, stk) {
+  if ((i >= n)) {
+    return stk;
+  } else {
+    return astPushVec(v, al_wrap((i + 1n)), n, d, cons(cons(al_at(v, i), d), stk));
+  }
+}
+
+/** Iterative worklist validator rejecting remote ASTs exceeding node budget, nesting depth, or 64 KiB strings. */
+// local
+function astBoundedLoop(stk, rem, maxDepth) {
+  if ((rem < 0n)) {
+    return null;
+  } else if ((stk === null)) {
+    return true;
+  } else {
+    const item = head(stk);
+    const rest = tail(stk);
+    const node = head(item);
+    const d = tail(item);
+    if ((d > maxDepth)) {
+      return null;
+    } else if (pairp(node)) {
+      return astBoundedLoop(cons(cons(head(node), al_wrap((d + 1n))), cons(cons(tail(node), d), rest)), al_wrap((rem - 1n)), maxDepth);
+    } else if (vecp(node)) {
+      const n = al_len(node);
+      if ((n > rem)) {
+        return null;
+      } else {
+        return astBoundedLoop(astPushVec(node, 0n, n, al_wrap((d + 1n)), rest), al_wrap((rem - 1n)), maxDepth);
+      }
+    } else if (stringp(node)) {
+      if ((al_len(node) > 65536n)) {
+        return null;
+      } else {
+        return astBoundedLoop(rest, al_wrap((rem - 1n)), maxDepth);
+      }
+    } else {
+      return astBoundedLoop(rest, al_wrap((rem - 1n)), maxDepth);
+    }
+  }
+}
+
+/** Checks that an untrusted remote AST obeys strict node-count, depth, and string-length bounds. */
+// local
+function astBoundedP(form, maxNodes, maxDepth) {
+  return astBoundedLoop([cons(form, 0n)], maxNodes, maxDepth);
+}
+
+/**
+ * Validates incoming JitReq fields (unprivileged reply port, bounded AST, and entry name <= 128 bytes)
+ * so malformed requests are dropped before reaching the JIT sandbox.
+ */
+// local
+/** @returns {boolean} */
+function validReqFieldsP(replyPid, replyPort, code, fnName) {
+  return (al_truthy(pidp(replyPid)) ? (numberp(replyPort) ? ((replyPort >= 1024n) ? ((replyPort <= 65535n) ? (pairp(code) ? (al_truthy(astBoundedP(code, 4096n, 64n)) ? (stringp(fnName) && ((al_len(fnName) > 0n) && (al_len(fnName) <= 128n))) : null) : null) : null) : null) : null) : null);
+}
+
+/** Strips trailing CR/LF characters from sys-exec stdout strings such as mktemp paths and ports. */
+// local
+/** @param {string} s @param {bigint} end @returns {string} */
+function rstripNlLoop(s, end) {
+  if ((end <= 0n)) {
+    return "";
+  } else {
+    const cc = al_at(s, al_wrap((end - 1n)));
+    if (((cc === 10n) || (cc === 13n))) {
+      return rstripNlLoop(s, al_wrap((end - 1n)));
+    } else {
+      return al_sub(s, 0n, end);
+    }
+  }
+}
+
+/** Ensures the client port differs from server port p1 by stepping colliding random draws in 20000..31999. */
+// local
+/** @param {bigint} p1 @param {bigint} p2Raw @returns {bigint} */
+function parsePortPair(p1, p2Raw) {
+  if ((p2Raw === p1)) {
+    if ((p1 < 31999n)) {
+      return al_wrap((p1 + 1n));
+    } else {
+      return 20000n;
+    }
+  } else {
+    return p2Raw;
+  }
+}
+
+/**
+ * Server & Client shell functions with explicit minimal effect tags
+ * Receives validated JitReq messages, executes their AST inside a zero-cap sandbox (1 MiB / 100k steps),
+ * and replies with JitResp until JitBye or a 5-second idle timeout.
+ */
+/** @caps (!actors !net !jit !try) */
+function srvLoop() {
+  const __xar_msg = recvTimeout(5000n); // recv-match
+  if (__xar_msg === null) {
+    return sym("timeout");
+  } else {
+    const __xar_m = __xar_msg[1];
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "JitBye")) {
+      return sym("bye");
+    } else if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "JitReq") && ((replyPid, replyPort, code, fnName, payload) => al_truthy(validReqFieldsP(replyPid, replyPort, code, fnName)))(__xar_m.replyPid, __xar_m.replyPort, __xar_m.code, __xar_m.fnName, __xar_m.payload)) {
+      const replyPid = __xar_m.replyPid;
+      const replyPort = __xar_m.replyPort;
+      const code = __xar_m.code;
+      const fnName = __xar_m.fnName;
+      const payload = __xar_m.payload;
+      const sbRes = xaJitSandbox(code, fnName, [payload], "none", 1048576n, 100000n);
+      const jitAns = ((vecp(sbRes) && al_eq(al_at(sbRes, 0n), sym("ok"))) ? al_at(sbRes, 1n) : [sym("sandbox-err"), sbRes]);
+      xaTry((() => {
+  nodeConnect(2n, "127.0.0.1", replyPort);
+  return send(replyPid, JitResp(sym("remote-jit-ok"), self(), jitAns));
+}));
+      return srvLoop();
+    } else {
+      return srvLoop();
+    }
+  }
+}
+
+/** Starts authenticated TCP node 1 on port and enters the sandboxed remote-JIT server loop. */
+/** @param {bigint} port @caps (!actors !net !jit !try) */
+function runServer(port) {
+  nodeListen(1n, port);
+  return srvLoop();
+}
+
+/** Connects to node 1, ships a sample AST and payload in JitReq, awaits JitResp, and sends JitBye. */
+/** @param {bigint} srvPort @param {bigint} cliPort @caps (!actors !net) */
+function runClient(srvPort, cliPort) {
+  nodeConnect(1n, "127.0.0.1", srvPort);
+  const remoteMain = makePid(1n, 1n);
+  const code = [[sym("def"), sym("agent-task"), [sym("m")], [sym("list"), [sym("get"), sym("m"), [sym("quote"), sym("kind")]], [sym("*"), [sym("get"), sym("m"), [sym("quote"), sym("n")]], 2n], [sym("len"), [sym("get"), sym("m"), [sym("quote"), sym("v")]]]]]];
+  const m = new Map([[sym("kind"), sym("shipped-ast")], [sym("n"), 1000000000000000000000000000000n], [sym("v"), [10n, 20n, 30n, 40n]]]);
+  const _s = send(remoteMain, JitReq(self(), cliPort, code, "agent-task", m));
+  const ans = (() => {
+  const __xar_msg = recvTimeout(5000n); // recv-match
+  if (__xar_msg === null) {
+    throw new Error("Remote JIT client timed out");
+  } else {
+    const __xar_m = __xar_msg[1];
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "JitResp")) {
+      const tag = __xar_m.tag;
+      const worker = __xar_m.worker;
+      const res = __xar_m.ans;
+      return [tag, worker, res];
+    } else {
+      return null;
+    }
+  }
+})();
+  send(remoteMain, JitBye());
+  return ans;
+}
+
+/** Background actor that launches the separate JIT server process via sys-exec and reports its exit tuple. */
+/** @param {Pid} parent @param {string} comp @param {string} srvLp @param {bigint} port @caps (!actors !exec) */
+function spawnSrv(parent, comp, srvLp, port) {
+  return send(parent, sysExec([comp, "--jit-aln", srvLp, "--call", "run-server", "--args", ("(" + String(port) + ")")], ""));
+}
+
+/** Creates a private 0700 temp directory (umask 077) for staging the server script, failing on bad output. */
+// local
+/** @caps !exec @returns {string} */
+function mkPrivDir() {
+  const ex = sysExec(["/bin/sh", "-c", "PATH=/usr/bin:/bin; umask 077; mktemp -d \"${TMPDIR:-/tmp}/alien_tcp_srv.XXXXXXXX\""], "");
+  const rc = nth(0n, ex);
+  const td = rstripNlLoop(nth(1n, ex), al_len(nth(1n, ex)));
+  if (((rc === 0n) && (al_len(td) > 0n) && (al_at(td, 0n) === 47n))) {
+    return td;
+  } else {
+    throw new Error("failed to create private temp dir");
+  }
+}
+
+/** Random port in 20000..31999 from the kernel CSPRNG (not predictable from the clock). */
+// local
+/** @caps !exec @returns {bigint} */
+function randomPort() {
+  const r = sysExec(["/bin/sh", "-c", "PATH=/usr/bin:/bin; echo $((20000 + $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 12000))"], "");
+  const out = rstripNlLoop(nth(1n, r), al_len(nth(1n, r)));
+  if (((nth(0n, r) === 0n) && (al_len(out) > 0n))) {
+    return al_int(out);
+  } else {
+    throw new Error("no random port");
+  }
+}
+
+/** Orchestrates the 2-process remote JIT demo on random loopback ports and cleans up the private temp dir. */
+/** @param {string} compilerBin @caps (!actors !net !fs !exec) */
+function demo(compilerBin) {
+  const p1 = randomPort();
+  const p2 = parsePortPair(p1, randomPort());
+  const td = mkPrivDir();
+  const srvLp = (td + "/srv.aln");
+  const _w = writeFile(srvLp, readFile("examples/remote_jit_tcp.aln"));
+  const _l = nodeListen(2n, p2);
+  const me = self();
+  const _bg = spawn(spawnSrv, [me, compilerBin, srvLp, p1]);
+  const _wait = recvTimeout(400n);
+  const res = runClient(p1, p2);
+  const _srvDone = (() => {
+  const __xar_msg = recvTimeout(2000n); // recv-match
+  if (__xar_msg === null) {
+    return null;
+  } else {
+    const __xar_m = __xar_msg[1];
+    if ((isPair(__xar_m) && true && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
+      const _rc = head(__xar_m);
+      const _out = head(tail(__xar_m));
+      const _err = head(tail(tail(__xar_m)));
+      return true;
+    } else {
+      return null;
+    }
+  }
+})();
+  const _rm = sysExec(["/bin/rm", "-rf", "--", td], "");
+  return res;
+}
+

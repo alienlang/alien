@@ -1,0 +1,7530 @@
+// [Alien pure view (rust) | 464 fns, 0 structs | 0 effectful]
+// Alien semantics helpers used below
+// al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
+// al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
+// al_vec_ref(v, i): negative i counts from the end, out of range is an error
+fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
+fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
+fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
+
+/// Construct an ELF emission result bundling hex text, byte size, code/data sizes, and resolved label map.
+pub fn make_xa_elfres(xaerhex: Val, xaerbytes: Val, xaercode: Val, xaerdata: Val, xaerlabels: Val) -> Val {
+    vec![xaerhex, xaerbytes, xaercode, xaerdata, xaerlabels]
+}
+
+/// Extract the hex-encoded ELF image string from an ELF emission result.
+pub fn xa_elfres_xaerhex(item: Val) -> Val {
+    nth(0, item)
+}
+
+/// Extract the total ELF file byte length from an ELF emission result.
+pub fn xa_elfres_xaerbytes(item: Val) -> Val {
+    nth(1, item)
+}
+
+/// Extract the .text machine-code byte length from an ELF emission result.
+pub fn xa_elfres_xaercode(item: Val) -> Val {
+    nth(2, item)
+}
+
+/// Extract the .data section byte length from an ELF emission result.
+pub fn xa_elfres_xaerdata(item: Val) -> Val {
+    nth(3, item)
+}
+
+/// Extract the final label-to-vaddr map from an ELF emission result.
+pub fn xa_elfres_xaerlabels(item: Val) -> Val {
+    nth(4, item)
+}
+
+/// Concatenate two strings using Stage-0-safe fixed-arity cat.
+pub fn xa_cat2(s1: Val, s2: Val) -> Val {
+    concat(s1, s2)
+}
+
+/// Concatenate three strings using Stage-0-safe fixed-arity cat.
+pub fn xa_cat3(s1: Val, s2: Val, s3: Val) -> Val {
+    concat(s1, s2, s3)
+}
+
+/// Concatenate four strings without variadic cat overhead in Stage-0.
+pub fn xa_cat4(s1: Val, s2: Val, s3: Val, s4: Val) -> Val {
+    concat(s1, concat(s2, s3, s4))
+}
+
+/// Concatenate five strings via nested fixed-arity cat calls for Stage-0 compatibility.
+pub fn xa_cat5(s1: Val, s2: Val, s3: Val, s4: Val, s5: Val) -> Val {
+    concat(s1, xa_cat4(s2, s3, s4, s5))
+}
+
+/// Pairwise-merge adjacent strings in one O(n) pass so tree-joining avoids quadratic copying.
+pub fn xa_join_pass(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else if tail(xs).is_none() {
+        reverse(cons(head(xs), acc))
+    } else {
+        let merged = concat(head(xs), nth(1, xs));
+        xa_join_pass(tail(tail(xs)), cons(merged, acc))
+    }
+}
+
+/// Concatenate a list of string chunks in O(n log n) via repeated pairwise merges.
+pub fn xa_join_chunks(xs: Val) -> Val {
+    if xs.is_none() {
+        ""
+    } else if tail(xs).is_none() {
+        head(xs)
+    } else {
+        xa_join_chunks(xa_join_pass(xs, None))
+    }
+}
+
+/// Reverse an accumulated string-chunk list and join it via balanced pairwise concatenation.
+pub fn xa_join_rev(revxs: Val) -> Val {
+    xa_join_chunks(reverse(revxs))
+}
+
+/// Tail-recursively prepend elements of a list in reverse order onto an accumulator.
+pub fn xa_rev_prepend(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        acc
+    } else {
+        xa_rev_prepend(tail(xs), cons(head(xs), acc))
+    }
+}
+
+/// Append two lists tail-recursively without non-tail recursion under Stage-0.
+pub fn xa_append_fast(xs: Val, ys: Val) -> Val {
+    xa_rev_prepend(reverse(xs), ys)
+}
+
+/// Tail-recursive list-length counter used by IR and Alien-S validation.
+pub fn xa_list_len_loop(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        acc
+    } else {
+        xa_list_len_loop(tail(xs), al_wrap((acc + 1)))
+    }
+}
+
+/// Compute the length of a proper list in O(n) without risking Stage-0 stack overflow.
+pub fn xa_list_len(xs: Val) -> Val {
+    xa_list_len_loop(xs, 0)
+}
+
+/// Abort compilation with an explicit diagnostic when an unknown x86-64 IR mnemonic is encountered.
+pub fn xa_op_id_bad(op: Val) -> Val {
+    panic!("{}", concat("Unknown IR opcode: ", op));
+}
+
+/// Map 'a'-prefixed x86-64 IR mnemonics (add/and/adc/ascii/align/SSE add) to dense integer opcode IDs.
+pub fn xa_op_id_a(op: Val) -> Val {
+    if (op == "add-ri") {
+        11
+    } else if (op == "add-rr") {
+        23
+    } else if (op == "and-ri") {
+        31
+    } else if (op == "and-rr") {
+        26
+    } else if (op == "adc-rr") {
+        29
+    } else if (op == "ascii") {
+        48
+    } else if (op == "align8") {
+        50
+    } else if (op == "align16") {
+        51
+    } else if (op == "addsd-xx") {
+        86
+    } else if (op == "addpd-xx") {
+        99
+    } else if (op == "addss-xx") {
+        118
+    } else {
+        xa_op_id_bad(op)
+    }
+}
+
+/// Map 'c'-prefixed x86-64 IR mnemonics (cmp/call/cpuid/cqo/cmovcc/FP conversions) to opcode IDs.
+pub fn xa_op_id_c(op: Val) -> Val {
+    if (op == "cmp-ri") {
+        10
+    } else if (op == "cmp-rr") {
+        22
+    } else if (op == "call") {
+        9
+    } else if (op == "call-r") {
+        59
+    } else if (op == "cpuid") {
+        103
+    } else if (op == "cqo") {
+        52
+    } else if (op == "cmovcc") {
+        76
+    } else if (op == "cvtsi2sd-xr") {
+        92
+    } else if (op == "cvttsd2si-rx") {
+        93
+    } else if (op == "cvtss2sd-xx") {
+        116
+    } else if (op == "cvtsd2ss-xx") {
+        117
+    } else {
+        xa_op_id_bad(op)
+    }
+}
+
+/// Map the primary 'm'-prefixed x86-64 IR mov/movzx mnemonics to dense integer opcode IDs.
+pub fn xa_op_id_m(op: Val) -> Val {
+    if (op == "mov-rr") {
+        1
+    } else if (op == "mov-rm") {
+        2
+    } else if (op == "mov-mr") {
+        3
+    } else if (op == "mov-ri") {
+        4
+    } else if (op == "mov-rrip") {
+        16
+    } else if (op == "mov-ripr") {
+        17
+    } else if (op == "mov-mr8") {
+        39
+    } else if (op == "movzx-rm8") {
+        38
+    } else if (op == "movzx-rx8") {
+        40
+    } else if (op == "mov-xr8") {
+        41
+    } else if (op == "mov-rx32") {
+        42
+    } else {
+        xa_op_id_m2(op)
+    }
+}
+
+/// Map extended 'm'-prefixed IR mnemonics (indexed/32-bit/16-bit/TLS/SSE/mul) to opcode IDs.
+pub fn xa_op_id_m2(op: Val) -> Val {
+    if (op == "mov-xr32") {
+        43
+    } else if (op == "mov-rx64") {
+        44
+    } else if (op == "mov-xr64") {
+        45
+    } else if (op == "mov-rr32") {
+        56
+    } else if (op == "mov-rgs") {
+        70
+    } else if (op == "mov-gsr") {
+        71
+    } else if (op == "mul-r") {
+        63
+    } else if (op == "movq-xr") {
+        79
+    } else if (op == "movq-rx") {
+        80
+    } else if (op == "movdqu-xm") {
+        81
+    } else if (op == "mulsd-xx") {
+        88
+    } else if (op == "mulpd-xx") {
+        100
+    } else if (op == "movsd-xx") {
+        94
+    } else if (op == "movsd-xm") {
+        95
+    } else if (op == "movsd-mx") {
+        96
+    } else if (op == "movupd-xm") {
+        97
+    } else if (op == "movupd-mx") {
+        98
+    } else if (op == "movss-xm") {
+        114
+    } else if (op == "movss-mx") {
+        115
+    } else if (op == "mulss-xx") {
+        119
+    } else if (op == "movsxd-rx32") {
+        120
+    } else if (op == "mov-rm32") {
+        135
+    } else if (op == "mov-mr32") {
+        136
+    } else if (op == "movzx-rb") {
+        141
+    } else if (op == "mov-mi64") {
+        142
+    } else if (op == "movsx-rm16") {
+        143
+    } else if (op == "mov-mr16") {
+        144
+    } else if (op == "movsx-rr") {
+        145
+    } else if (op == "mov-gsi64") {
+        150
+    } else {
+        xa_op_id_bad(op)
+    }
+}
+
+/// Map 'p'-prefixed IR mnemonics (push/pop/popcnt/pause/SSE packed ops) to dense opcode IDs.
+pub fn xa_op_id_p(op: Val) -> Val {
+    if (op == "push") {
+        18
+    } else if (op == "pop") {
+        19
+    } else if (op == "push-i") {
+        20
+    } else if (op == "popcnt-rr") {
+        69
+    } else if (op == "pause") {
+        75
+    } else if (op == "pcmpeqb-xx") {
+        82
+    } else if (op == "por-xx") {
+        83
+    } else if (op == "pmovmskb-rx") {
+        84
+    } else if (op == "punpcklqdq-xx") {
+        85
+    } else {
+        xa_op_id_bad(op)
+    }
+}
+
+/// Map 's'-prefixed IR mnemonics (sub/sbb/shifts/syscall/SSE scalar/setcc) to opcode IDs.
+pub fn xa_op_id_s(op: Val) -> Val {
+    if (op == "sub-ri") {
+        12
+    } else if (op == "sub-rr") {
+        24
+    } else if (op == "sbb-rr") {
+        30
+    } else if (op == "shl-ri") {
+        34
+    } else if (op == "shr-ri") {
+        35
+    } else if (op == "sar-ri") {
+        36
+    } else if (op == "syscall") {
+        53
+    } else if (op == "shl-rcl") {
+        57
+    } else if (op == "shr-rcl") {
+        58
+    } else if (op == "sar-rcl") {
+        67
+    } else if (op == "subsd-xx") {
+        87
+    } else if (op == "sqrtsd-xx") {
+        90
+    } else if (op == "setcc") {
+        140
+    } else {
+        xa_op_id_bad(op)
+    }
+}
+
+/// Map primary AVX/AVX2/FMA 'v'-prefixed f64 and vzeroupper IR mnemonics to opcode IDs.
+pub fn xa_op_id_v(op: Val) -> Val {
+    if (op == "vzeroupper") {
+        105
+    } else if (op == "vmovupd-ym") {
+        106
+    } else if (op == "vmovupd-my") {
+        107
+    } else if (op == "vaddpd-yyy") {
+        108
+    } else if (op == "vmulpd-yyy") {
+        109
+    } else if (op == "vfmadd231pd-yyy") {
+        110
+    } else if (op == "vbroadcastsd-ym") {
+        111
+    } else if (op == "vextractf128-xyi") {
+        112
+    } else if (op == "vpxor-yyy") {
+        113
+    } else {
+        xa_op_id_v2(op)
+    }
+}
+
+/// Map secondary AVX/AVX2/FMA 'v'-prefixed f32 and packed-integer IR mnemonics to opcode IDs.
+pub fn xa_op_id_v2(op: Val) -> Val {
+    if (op == "vmovups-ym") {
+        121
+    } else if (op == "vmovups-my") {
+        122
+    } else if (op == "vaddps-yyy") {
+        123
+    } else if (op == "vmulps-yyy") {
+        124
+    } else if (op == "vfmadd231ps-yyy") {
+        125
+    } else if (op == "vbroadcastss-ym") {
+        126
+    } else if (op == "vmovdqu-ym") {
+        127
+    } else if (op == "vmovdqu-my") {
+        128
+    } else if (op == "vpaddd-yyy") {
+        129
+    } else if (op == "vpmulld-yyy") {
+        130
+    } else if (op == "vpcmpeqb-yyy") {
+        131
+    } else if (op == "vpmovmskb-ry") {
+        132
+    } else if (op == "vpbroadcastb-yx") {
+        133
+    } else if (op == "vcvtps2pd-ym") {
+        134
+    } else {
+        xa_op_id_bad(op)
+    }
+}
+
+/// Dispatch an IR mnemonic string (or passthrough integer ID) by first byte to its numeric opcode 0..150.
+pub fn xa_op_id(op: Val) -> Val {
+    if numberp(op) {
+        op
+    } else if (op.len() == 0) {
+        panic!("{}", "Empty IR opcode");
+    } else {
+        match al_at(op, 0) {
+            97 => {
+                xa_op_id_a(op)
+            }
+            98 => {
+                if (op == "bsf-rr") {
+                    78
+                } else if (op == "bsr-rr") {
+                    139
+                } else if (op == "bswap32") {
+                    138
+                } else {
+                    xa_op_id_bad(op)
+                }
+            }
+            99 => {
+                xa_op_id_c(op)
+            }
+            100 => {
+                if (op == "div-r") {
+                    65
+                } else if (op == "divsd-xx") {
+                    89
+                } else {
+                    xa_op_id_bad(op)
+                }
+            }
+            105 => {
+                if (op == "imul-rr") {
+                    37
+                } else if (op == "imul-r") {
+                    64
+                } else if (op == "idiv-r") {
+                    66
+                } else if (op == "imul-rri") {
+                    77
+                } else {
+                    xa_op_id_bad(op)
+                }
+            }
+            106 => {
+                if (op == "jcc") {
+                    5
+                } else if (op == "jcc-s") {
+                    6
+                } else if (op == "jmp") {
+                    7
+                } else if (op == "jmp-s") {
+                    8
+                } else if (op == "jmp-r") {
+                    60
+                } else {
+                    xa_op_id_bad(op)
+                }
+            }
+            108 => {
+                if (op == "label") {
+                    0
+                } else if (op == "lea-rm") {
+                    14
+                } else if (op == "lea-rip") {
+                    15
+                } else if (op == "lea-sib") {
+                    148
+                } else if (op == "lock-xadd-mr") {
+                    72
+                } else if (op == "lock-xchg-mr") {
+                    73
+                } else if (op == "lock-cmpxchg-mr") {
+                    74
+                } else {
+                    xa_op_id_bad(op)
+                }
+            }
+            109 => {
+                xa_op_id_m(op)
+            }
+            110 => {
+                if (op == "neg-r") {
+                    61
+                } else if (op == "not-r") {
+                    62
+                } else {
+                    xa_op_id_bad(op)
+                }
+            }
+            111 => {
+                if (op == "or-rr") {
+                    25
+                } else if (op == "or-ri") {
+                    32
+                } else {
+                    xa_op_id_bad(op)
+                }
+            }
+            112 => {
+                xa_op_id_p(op)
+            }
+            113 => {
+                if (op == "quad-data") {
+                    46
+                } else if (op == "quad-label") {
+                    47
+                } else {
+                    xa_op_id_bad(op)
+                }
+            }
+            114 => {
+                if (op == "ret") {
+                    21
+                } else if (op == "rep-movsb") {
+                    54
+                } else if (op == "rep-movsq") {
+                    55
+                } else if (op == "rdtsc") {
+                    68
+                } else if (op == "ror-ri32") {
+                    137
+                } else {
+                    xa_op_id_bad(op)
+                }
+            }
+            115 => {
+                xa_op_id_s(op)
+            }
+            116 => {
+                if (op == "test-ri") {
+                    13
+                } else if (op == "test-rr") {
+                    28
+                } else {
+                    xa_op_id_bad(op)
+                }
+            }
+            117 => {
+                if (op == "ucomisd-xx") {
+                    91
+                } else if (op == "unpcklpd-xx") {
+                    101
+                } else if (op == "unpckhpd-xx") {
+                    102
+                } else {
+                    xa_op_id_bad(op)
+                }
+            }
+            118 => {
+                xa_op_id_v(op)
+            }
+            120 => {
+                if (op == "xor-rr") {
+                    27
+                } else if (op == "xor-ri") {
+                    33
+                } else if (op == "xgetbv") {
+                    104
+                } else {
+                    xa_op_id_bad(op)
+                }
+            }
+            122 => {
+                if (op == "zero-bytes") {
+                    49
+                } else {
+                    xa_op_id_bad(op)
+                }
+            }
+            _ => {
+                xa_op_id_bad(op)
+            }
+        }
+    }
+}
+
+/// Tail-recursively convert any string-head IR instructions into dense numeric-opcode form.
+pub fn xa_norm_insts_loop(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if numberp(op) {
+            xa_norm_insts_loop(tail(xs), cons(ins, acc))
+        } else {
+            let nins = cons(xa_op_id(op), tail(ins));
+            xa_norm_insts_loop(tail(xs), cons(nins, acc))
+        }
+    }
+}
+
+/// Fast-path scan checking whether an instruction list still contains string mnemonics needing normalization.
+pub fn xa_has_str_op_p(xs: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else if numberp(head(head(xs))).is_none() {
+        true
+    } else {
+        xa_has_str_op_p(tail(xs))
+    }
+}
+
+/// Normalize an IR stream to numeric opcodes only if any string mnemonics are present.
+pub fn xa_norm_insts(xs: Val) -> Val {
+    if xa_has_str_op_p(xs).is_none() {
+        xs
+    } else {
+        xa_norm_insts_loop(xs, None)
+    }
+}
+
+/// Prepend a zero-operand x86-64 IR instruction onto a reverse instruction accumulator.
+pub fn xa_op0(op: Val, acc: Val) -> Val {
+    cons(vec![xa_op_id(op)], acc)
+}
+
+/// Prepend a one-operand x86-64 IR instruction onto a reverse instruction accumulator.
+pub fn xa_op1(op: Val, x: Val, acc: Val) -> Val {
+    cons(vec![xa_op_id(op), x], acc)
+}
+
+/// Prepend a two-operand x86-64 IR instruction onto a reverse instruction accumulator.
+pub fn xa_op2(op: Val, x: Val, y: Val, acc: Val) -> Val {
+    cons(vec![xa_op_id(op), x, y], acc)
+}
+
+/// Prepend a three-operand x86-64 IR instruction onto a reverse instruction accumulator.
+pub fn xa_op3(op: Val, x: Val, y: Val, z: Val, acc: Val) -> Val {
+    cons(vec![xa_op_id(op), x, y, z], acc)
+}
+
+/// Detect symbols with the 'xa-' prefix so xa-asm/xa-emit pass helper calls through unchanged.
+pub fn xa_asm_is_xa_sym_p(s: Val) -> Val {
+    if symbolp(s).is_none() {
+        None
+    } else {
+        let st = string_downcase(s.to_string());
+        ((st.len() >= 3) && ((&st[0..3] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-"))
+    }
+}
+
+/// Reject nested xa-asm/xa-emit/xa-cmod-upd/xa-fnctx-upd macros inside instruction pipelines.
+pub fn xa_asm_forbid_nested_p(s: Val) -> Val {
+    if symbolp(s).is_none() {
+        None
+    } else {
+        let st = string_downcase(s.to_string());
+        ((st == "xa-asm") || ((st == "xa-emit") || ((st == "xa-cmod-upd") || (st == "xa-fnctx-upd"))))
+    }
+}
+
+/// Verify an S-expression operand list is nil-terminated before macro-expanding IR steps.
+pub fn xa_asm_proper_list_p(xs: Val) -> Val {
+    if xs.is_none() {
+        true
+    } else if pairp(xs) {
+        xa_asm_proper_list_p(tail(xs))
+    } else {
+        None
+    }
+}
+
+/// Lower one xa-asm step into a threaded xa-op0..3 call or pass through a valid xa-* helper.
+pub fn xa_asm_step(op: Val) -> Val {
+    if (symbolp(op) && (!op.is_none()) && (!(al_eq(op, true)))) {
+        if al_truthy(xa_asm_forbid_nested_p(op)) {
+            panic!("{}", concat("xa-asm: nested macro step not allowed: ", op.to_string()));
+        } else {
+            op
+        }
+    } else if (pairp(op) && al_truthy(xa_asm_is_xa_sym_p(head(op)))) {
+        if al_truthy(xa_asm_forbid_nested_p(head(op))) {
+            panic!("{}", concat("xa-asm: nested macro step not allowed: ", head(op).to_string()));
+        } else {
+            op
+        }
+    } else if (pairp(op) && symbolp(head(op)) && al_truthy(xa_asm_proper_list_p(tail(op)))) {
+        let mn = string_downcase(head(op).to_string());
+        let id = xa_op_id(mn);
+        let args = tail(op);
+        let n = xa_list_len(args);
+        if (n == 0) {
+            vec![sym("xa-op0"), id]
+        } else if (n == 1) {
+            vec![sym("xa-op1"), id, nth(0, args)]
+        } else if (n == 2) {
+            vec![sym("xa-op2"), id, nth(0, args), nth(1, args)]
+        } else if (n == 3) {
+            vec![sym("xa-op3"), id, nth(0, args), nth(1, args), nth(2, args)]
+        } else {
+            panic!("{}", concat("xa-asm: invalid operand count for ", mn));
+        }
+    } else {
+        panic!("{}", "xa-asm: invalid instruction form");
+    }
+}
+
+/// Tail-recursively expand every step in an xa-asm body into a list of ->> pipeline forms.
+pub fn xa_asm_steps_loop(ops: Val, acc: Val) -> Val {
+    if ops.is_none() {
+        reverse(acc)
+    } else {
+        xa_asm_steps_loop(tail(ops), cons(xa_asm_step(head(ops)), acc))
+    }
+}
+
+/// Compile-time macro threading x86-64 IR instructions onto a reverse accumulator via ->>.
+defmacro(xa_asm, acc(_rest, ops), cons(sym("->>"), cons(acc, xa_asm_steps_loop(ops, None))));
+
+/// Lower one xa-emit step into an xa-cmod-emit call or pass through a valid xa-* module helper.
+pub fn xa_emit_step(op: Val) -> Val {
+    if (symbolp(op) && (!op.is_none()) && (!(al_eq(op, true)))) {
+        if al_truthy(xa_asm_forbid_nested_p(op)) {
+            panic!("{}", concat("xa-emit: nested macro step not allowed: ", op.to_string()));
+        } else {
+            op
+        }
+    } else if (pairp(op) && al_truthy(xa_asm_is_xa_sym_p(head(op)))) {
+        if al_truthy(xa_asm_forbid_nested_p(head(op))) {
+            panic!("{}", concat("xa-emit: nested macro step not allowed: ", head(op).to_string()));
+        } else {
+            op
+        }
+    } else if (pairp(op) && symbolp(head(op)) && al_truthy(xa_asm_proper_list_p(tail(op)))) {
+        let mn = string_downcase(head(op).to_string());
+        let id = xa_op_id(mn);
+        let args = tail(op);
+        let n = xa_list_len(args);
+        if (n > 4) {
+            panic!("{}", concat("xa-emit: invalid operand count for ", mn));
+        } else {
+            vec![sym("xa-cmod-emit"), cons(sym("list"), cons(id, args))]
+        }
+    } else {
+        panic!("{}", "xa-emit: invalid instruction form");
+    }
+}
+
+/// Tail-recursively expand every step in an xa-emit body into a list of ->> pipeline forms.
+pub fn xa_emit_steps_loop(ops: Val, acc: Val) -> Val {
+    if ops.is_none() {
+        reverse(acc)
+    } else {
+        xa_emit_steps_loop(tail(ops), cons(xa_emit_step(head(ops)), acc))
+    }
+}
+
+/// Compile-time macro threading x86-64 IR instructions directly onto a compiler module state via ->>.
+defmacro(xa_emit, al_mod(_rest, ops), cons(sym("->>"), cons(mod_, xa_emit_steps_loop(ops, None))));
+
+/// (xa-sys-fn-onto NAME PARAMS BODY ACC) lowers a routine body (the registry-gated public entry point; the ungated
+/// emitter xa-sys-emit-routine is for the registry path and the frontend selftest only) to the SAME instruction list `xa-asm` builds (same
+/// opcodes, same labels), so it can replace hand-written (xa-asm acc (mov-rr ..) ...) lists byte for byte. ACC is the
+/// LAST argument, so it also works as a step inside (xa-asm acc ...) / (->> acc ...). PARAMS and BODY are quoted data
+/// (quasiquote for computed label names); BODY = ATTR... STMT...
+///   NAME    "label" (no '.')               PARAMS  ((local reg) ...)  locals are bound to EXPLICIT registers
+///   ATTR    (result reg) (clobbers reg...) (may-gc)   -- no register allocator: the programmer names registers
+/// Statements: (set D E) E = reg|int|(load64 p off)|(load8 p off)|(lea p off)|(tls off)|(sym "l")|(sym-val "l");
+///   (store64 p off v) (store8 p off v) (tls-store off v); (add|sub|and|or|xor|shl|shr|sar|mul D X); (cmp A B) (test A B);
+///   32-bit: (set D (load32 P OFF)) = zero-extending mov r32,[m]; (store32 P OFF V); (ror32 D N<32); (bswap32 D)
+///   atomics: (lock-xadd P OFF V) (lock-xchg P OFF V) (lock-cmpxchg P OFF V)  [lock xadd/xchg/cmpxchg qword [P+OFF], V; xadd/xchg write V, cmpxchg compares with and writes rax, flags are usable by jump-if]
+///   (neg r) (not r) (shl-cl r) (shr-cl r) (sar-cl r) (mul-wide r) (imul-wide r) (div r) (idiv r) (cqo) (cmov CC D S)
+///   (mul3 D S IMM32) (adc D S) (sbb D S) (rep-movsb) (jump-if sign|nosign T) (sign flag after test/arith)
+///   (mov32 D S) (syscall) (push r) (pop r) (call-r r [nogc]) (jump-r r [nogc]);
+///   indexed memory: (set D (load64x B I)) (set D (load8x B I)) (set D (load32x B I)) (store64x B I V) (store8x B I V) (store32x B I V)  [B + I*8 / B + I / B + I*4];
+///   leaf frame: (frame-enter N) ... (frame-leave)  (push rbp; mov rbp,rsp; sub rsp,N ; rbp-relative -N..-8);
+///   (alloca N D) scratch below the frame, address in D; (falls-into "next") continue into the next registered routine;
+///   (jump T) (jump-if CC T) (call T) (tail-call T) (label L) (entry "global-alias") (ret) (prologue N RAW) (epilogue)
+///   (epilogue-tail T) (reg local rN) (extern "name" gc|nogc|fatal) (raw (ir-op operand...));  T = "name" strings
+///   (if (CC A B) (then S...) [(else S...)]) (while (CC A B) S...) (loop S...) (break) (continue) (break-if (CC A B))
+/// CC = eq ne ult uge ule ugt lt ge le gt ovf (jcc o).  (jump-r r fatal): unchecked noreturn indirect jump, allowed in a frame.  Registers: rax rcx rdx rbx rsp rbp rsi rdi r8..r15, heap-ptr=r12, heap-limit=r13.
+/// WHAT THIS IS: an authoring discipline for TRUSTED compiler source, i.e. a lint that catches the classes of mistakes
+/// found in review. It is NOT a security boundary and makes no claim against hostile input (its input is the
+/// compiler's own runtime source), and it is not a verifier of the emitted machine code.
+/// ENFORCED (each item has regression tests in xa-sys-selftest; nothing else is claimed):
+///  * shapes and operand ranges for every op, raw included: register operands 0..15, shift counts 0..63,
+///    displacements / compare / arithmetic immediates 32-bit, mov-ri constants in [-2^63, 2^64), no floats;
+///  * targets: every call/jump target is a known runtime ABI (xa-sys-abi-*, or an (extern ...) declared at the top
+///    level BEFORE its first use) or a label of this routine (labels must start with NAME. ; generated labels cannot
+///    be jumped to); unknown targets are rejected;
+///  * may-gc: a call/jump to a GC-capable routine (table, any rt_alloc*/rt_gc*/*_alloc* global name, extern gc, and
+///    every indirect call-r/jump-r unless written (... nogc), which is an ASSERTION nobody checks) is rejected unless
+///    the routine is marked (may-gc). The nogc/fatal ABI entries (tables, and the externs of every routine in
+///    xa-sys-ported-routines; xa-sys-fn-onto refuses unregistered routines) are machine-checked by xa-sys-selftest
+///    against the emitted runtime call graph, where call-r/jmp-r count as reaching the allocator. rt_fatal and
+///    rt_sb_unwind_cstr are axiomatic noreturn roots. NOT checked: that a (may-gc) routine spills and reloads its
+///    live pointers, and that caller-saved registers are not live across a call;
+///  * clobbers: a written callee-saved register (rbx rsp rbp r12-r15) must be listed in (clobbers ...) (caller-saved
+///    ones are rejected in the list). Implicit effects (mul/div/cqo write rax/rdx, syscall rax/rcx/r11, shifts read
+///    cl, div reads rdx:rax) are recorded but have NO effect on any check: implicit reads and writes are unchecked;
+///  * structured stack discipline: push/pop depth is tracked per path (unreachable paths do not contribute), pop
+///    needs a push, depth must be 0 at ret/external jumps/tail-calls/epilogues (local jumps and labels carry a recorded depth, all paths must agree), if arms and loop exits must agree and
+///    loop bodies must balance. rsp (and rbp in a prologued routine) may appear only as a destination, a memory base
+///    or a compare operand: copying or combining it into another register is rejected for EVERY op, stores with base
+///    rsp and lea of rsp are rejected. A routine that writes rsp directly needs (clobbers rsp) and is then on its own;
+///  * reachability: a statement after a terminator (ret/jump/tail-call/epilogue/epilogue-tail/jump-r/break/continue/
+///    call to a fatal routine) is rejected until the next label, and a routine whose end is reachable is rejected;
+///  * frames: (prologue N RAW) appears once at the top level (never inside if/while/loop, never after an (entry) or
+///    (frame-enter)); only straight-line FRAMELESS code may precede it (no label/entry, empty push stack, no jump/call/
+///    address-of a label of this routine, no write to a callee-saved register without (clobbers ...), no memory access
+///    through rbp, which would be the caller's frame); a jump to a machine-checked fatal ABI routine is allowed from
+///    inside a frame; (jump-r r fatal) is an UNCHECKED author assertion that every target never returns; N in 3..4096, RAW a multiple of 8
+///    (existing hand asm does not 16-byte align frames); rbp is never written; DIRECT rbp-relative accesses (sys and
+///    raw) must hit the local slots -40 .. -(8*(N+1)+RAW); ret and any jump/tail-call to a non-local target are
+///    rejected in a prologued routine (use (epilogue) / (epilogue-tail T), T outside the routine); the epilogue must
+///    be present, and code after it is unreachable. (frame-enter N) is the same discipline for the plain leaf frame
+///    (window -N .. -8, left by frame-leave); indexed accesses with an rbp base inside a frame are rejected, and the
+///    address (alloca N D) returns is NOT tracked. NOT checked: pointers derived with (lea rbp ..) and then moved or
+///    offset through another register;
+///  * labels: local labels start with NAME. , no duplicates, no NAME.L<digits>; entry aliases are global, unique and
+///    never after a prologue; a routine may not redefine a label already in ACC; routine names may not contain '.'.
+///    A collision with a label of a hand-written routine emitted LATER is detected only by the selftest (duplicate
+///    labels in the emitted runtime).
+/// NOT checked: the PARAMS registers and (result r) are documentation plus local-name aliases (distinct registers
+/// required); `raw` accepts only the same whitelist of straight-line ops as the statements; stack depth, memory
+/// safety and machine-code correctness are otherwise the author's responsibility.
+/// Generated labels are NAME.L<n> with a per-routine counter (deterministic).
+/// Map Alien-S register names (rax..r15 plus heap-ptr=r12, heap-limit=r13) to hardware numbers 0..15.
+pub fn xa_sys_reg_num(nm: Val) -> Val {
+    if (nm == "rax") {
+        0
+    } else if (nm == "rcx") {
+        1
+    } else if (nm == "rdx") {
+        2
+    } else if (nm == "rbx") {
+        3
+    } else if (nm == "rsp") {
+        4
+    } else if (nm == "rbp") {
+        5
+    } else if (nm == "rsi") {
+        6
+    } else if (nm == "rdi") {
+        7
+    } else if (nm == "r8") {
+        8
+    } else if (nm == "r9") {
+        9
+    } else if (nm == "r10") {
+        10
+    } else if (nm == "r11") {
+        11
+    } else if (nm == "r12") {
+        12
+    } else if (nm == "r13") {
+        13
+    } else if (nm == "r14") {
+        14
+    } else if (nm == "r15") {
+        15
+    } else if (nm == "heap-ptr") {
+        12
+    } else if (nm == "heap-limit") {
+        13
+    } else {
+        None
+    }
+}
+
+/// Convert a non-boolean symbol into its lowercased Alien-S identifier string, or nil otherwise.
+pub fn xa_sys_sym_name(x: Val) -> Val {
+    if (symbolp(x) && (!x.is_none()) && (!(al_eq(x, true)))) {
+        string_downcase(x.to_string())
+    } else {
+        None
+    }
+}
+
+/// Check that an Alien-S numeric literal is a non-float fixnum within the 63-bit signed range.
+pub fn xa_sys_int_p(v: Val) -> Val {
+    (numberp(v) && ((!f64p(v)) && ((v >= -4611686018427387904) && (v <= 4611686018427387903))))
+}
+
+/// Validate that an Alien-S immediate or displacement fits in a signed 32-bit x86-64 encoding.
+pub fn xa_sys_i32_p(v: Val) -> Val {
+    (if al_truthy(xa_sys_int_p(v)) { ((v >= -2147483648) && (v <= 2147483647)) } else { None })
+}
+
+/// Validate that an Alien-S 64-bit shift count is an integer in 0..63.
+pub fn xa_sys_shift_p(v: Val) -> Val {
+    (if al_truthy(xa_sys_int_p(v)) { ((v >= 0) && (v <= 63)) } else { None })
+}
+
+/// Validate that an integer register operand is a valid x86-64 GPR index 0..15.
+pub fn xa_sys_reg_p(v: Val) -> Val {
+    (if al_truthy(xa_sys_int_p(v)) { ((v >= 0) && (v <= 15)) } else { None })
+}
+
+/// Validate that an Alien-S 64-bit immediate fits in [-2^63, 2^64) and is not an f64.
+pub fn xa_sys_i64_p(v: Val) -> Val {
+    (numberp(v) && ((!f64p(v)) && ((v >= (0 - (2147483648 * 4294967296))) && (v < (4294967296 * 4294967296)))))
+}
+
+/// Test whether a string begins with a given prefix without allocating slices when too short.
+pub fn xa_sys_prefix_p(str1: Val, pfx: Val) -> Val {
+    ((str1.len() >= pfx.len()) && ((&str1[0..pfx.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == pfx))
+}
+
+/// Linear substring search used to classify Alien-S label names and allocator patterns.
+pub fn xa_sys_contains_loop(str1: Val, pat: Val, i: Val) -> Val {
+    if ((i + pat.len()) > str1.len()) {
+        None
+    } else if ((&str1[i..(i + pat.len())] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == pat) {
+        true
+    } else {
+        xa_sys_contains_loop(str1, pat, (i + 1))
+    }
+}
+
+/// Verify that a label suffix consists solely of ASCII decimal digits (for NAME.L<n> reservation).
+pub fn xa_sys_digits_p(str1: Val, i: Val) -> Val {
+    if (i >= str1.len()) {
+        true
+    } else if ((al_at(str1, i) >= 48) && (al_at(str1, i) <= 57)) {
+        xa_sys_digits_p(str1, (i + 1))
+    } else {
+        None
+    }
+}
+
+/// Detect labels matching the compiler-reserved NAME.L<digits> pattern so user labels cannot collide.
+pub fn xa_sys_gen_name_p(nm: Val, pfx: Val) -> Val {
+    (if al_truthy(xa_sys_prefix_p(nm, concat(pfx, ".L"))) { (if (nm.len() > (pfx.len() + 2)) { xa_sys_digits_p(nm, (pfx.len() + 2)) } else { None }) } else { None })
+}
+
+/// Look up a local register alias in the Alien-S parameter/reg association list.
+pub fn xa_sys_env_find(env: Val, nm: Val) -> Val {
+    if env.is_none() {
+        None
+    } else if (head(head(env)) == nm) {
+        nth(1, head(env))
+    } else {
+        xa_sys_env_find(tail(env), nm)
+    }
+}
+
+/// Resolve an Alien-S register symbol through local aliases first, then hardware register names.
+pub fn xa_sys_reg_of(x: Val, env: Val) -> Val {
+    let nm = xa_sys_sym_name(x);
+    if nm.is_none() {
+        None
+    } else {
+        let b = xa_sys_env_find(env, nm);
+        if b.is_none() {
+            xa_sys_reg_num(nm)
+        } else {
+            b
+        }
+    }
+}
+
+/// Linear membership test over Alien-S keyword, ABI, register, and label lists.
+pub fn xa_sys_memq(x: Val, xs: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else if (head(xs) == x) {
+        true
+    } else {
+        xa_sys_memq(x, tail(xs))
+    }
+}
+
+/// Tail-recursively reverse-append a prefix list onto a tail list for Alien-S state updates.
+pub fn xa_sys_revapp(acc: Val, tail_2: Val) -> Val {
+    if acc.is_none() {
+        tail_2
+    } else {
+        xa_sys_revapp(tail(acc), cons(head(acc), tail_2))
+    }
+}
+
+/// compile state: (steps ctr err env written may-gc loops used defined pro prefix clobbers externs epilogue
+///                 frame-bytes depth reachable nest window-top falls-into label-depth-table rbp-unframed-use)   [slots 0..21]
+/// Slots added after the original layout are NAMED (never a bare literal, so two features cannot silently share one):
+/// xa-sys-slot-falls = 19, xa-sys-slot-ldepth = 20, xa-sys-slot-rbpuse = 21 (set when memory is addressed through rbp with no frame yet); xa-sys-state-size is the length of the initial state in xa-sys-compile.
+/// tests/alien_s_selftest.aln asserts the names are distinct, in range, and that no bare 19/20 slot index appears here.
+/// Named index (19) of the falls-into target slot in the 22-element Alien-S compile state.
+pub fn xa_sys_slot_falls() -> Val {
+    19
+}
+
+/// Named index (20) of the local-label push-depth table in the Alien-S compile state.
+pub fn xa_sys_slot_ldepth() -> Val {
+    20
+}
+
+/// Named index (21) recording unframed rbp memory reads so a later prologue rejects them.
+pub fn xa_sys_slot_rbpuse() -> Val {
+    21
+}
+
+/// Expected tuple length (22) of the Alien-S compile state vector, verified by selftest.
+pub fn xa_sys_state_size() -> Val {
+    22
+}
+
+/// Tail-recursively rebuild the Alien-S compile state list with one slot replaced.
+pub fn xa_sys_st_set_loop(xs: Val, i: Val, v: Val, k: Val, acc: Val) -> Val {
+    if (k == i) {
+        xa_sys_revapp(acc, cons(v, tail(xs)))
+    } else {
+        xa_sys_st_set_loop(tail(xs), i, v, (k + 1), cons(head(xs), acc))
+    }
+}
+
+/// Functionally update a single numbered slot in the immutable Alien-S compile state.
+pub fn xa_sys_st_set(st: Val, i: Val, v: Val) -> Val {
+    xa_sys_st_set_loop(st, i, v, 0, None)
+}
+
+/// Record the first Alien-S lint/compile error in state slot 2 while preserving earlier errors.
+pub fn xa_sys_err(st: Val, msg: Val) -> Val {
+    if (nth(2, st)).is_none() {
+        xa_sys_st_set(st, 2, msg)
+    } else {
+        st
+    }
+}
+
+/// Prepend one lowered IR step or frame marker onto the Alien-S state's step list.
+pub fn xa_sys_emit(st: Val, step: Val) -> Val {
+    xa_sys_st_set(st, 0, cons(step, nth(0, st)))
+}
+
+/// Build a zero-operand numeric-opcode IR instruction list for Alien-S emission.
+pub fn xa_sys_op0(mn: Val) -> Val {
+    vec![xa_op_id(mn)]
+}
+
+/// Build a one-operand numeric-opcode IR instruction list for Alien-S emission.
+pub fn xa_sys_op1(mn: Val, a: Val) -> Val {
+    vec![xa_op_id(mn), a]
+}
+
+/// Build a two-operand numeric-opcode IR instruction list for Alien-S emission.
+pub fn xa_sys_op2(mn: Val, a: Val, b: Val) -> Val {
+    vec![xa_op_id(mn), a, b]
+}
+
+/// Build a three-operand numeric-opcode IR instruction list for Alien-S emission.
+pub fn xa_sys_op3(mn: Val, a: Val, b: Val, c: Val) -> Val {
+    vec![xa_op_id(mn), a, b, c]
+}
+
+/// Verify an Alien-S form is a proper nil-terminated list before inspecting its head or length.
+pub fn xa_sys_proper_p(f: Val) -> Val {
+    xa_asm_proper_list_p(f)
+}
+
+/// Extract the lowercased operator name of a well-formed Alien-S S-expression statement.
+pub fn xa_sys_head(f: Val) -> Val {
+    if (pairp(f) && al_truthy(xa_sys_proper_p(f))) {
+        xa_sys_sym_name(head(f))
+    } else {
+        None
+    }
+}
+
+/// label operand: a string (build computed names with quasiquote/cat in the calling emitter), else nil
+pub fn xa_sys_lbl_op(x: Val) -> Val {
+    if stringp(x) {
+        x
+    } else {
+        None
+    }
+}
+
+/// Format a deterministic per-routine generated control-flow label NAME.L<n>.
+pub fn xa_sys_gen_label(st: Val, n: Val) -> Val {
+    concat(nth(10, st), ".L", n.to_string())
+}
+
+/// ---- known routine ABIs ----
+/// "gc" = may allocate / collect; "nogc" = never reaches rt_alloc/rt_gc; "fatal" = never returns to its caller
+/// (error exit). Every nogc and fatal entry is machine-checked against the emitted runtime by xa-sys-selftest;
+/// the two roots are axioms (rt_fatal prints and exit_group(1)s or unwinds to a catch frame; rt_sb_unwind_cstr
+/// restores the sandbox host context). A routine may also declare (extern "x" nogc|fatal|gc) in its own body: the
+/// selftest verifies the registered routines' nogc/fatal externs the same way.
+/// Return the built-in table of runtime routines known to allocate or trigger GC.
+pub fn xa_sys_abi_gc_names() -> Val {
+    vec!["rt_alloc", "rt_alloc_big", "rt_alloc_cell", "rt_alloc_clo", "rt_alloc_large", "rt_alloc_retry", "rt_alloc_slow", "rt_gc", "rt_gc_copy", "rt_gc_chkmin", "rt_gc_major", "rt_gc_msz", "rt_b_cons", "rt_cons_slow"]
+}
+
+/// Return the built-in table of runtime helpers machine-checked to never reach GC.
+pub fn xa_sys_abi_nogc_names() -> Val {
+    vec!["rt_b_car", "rt_b_cdr", "rt_b_cadr", "rt_b_cddr", "rt_b_caar", "rt_b_cdar", "rt_ret_nil", "rt_ret_t"]
+}
+
+/// Return the axiomatic noreturn fatal error roots (rt_fatal and rt_sb_unwind_cstr).
+pub fn xa_sys_abi_fatal_roots() -> Val {
+    vec!["rt_fatal", "rt_sb_unwind_cstr"]
+}
+
+/// Return built-in error helper routines machine-checked to never return to callers.
+pub fn xa_sys_abi_fatal_helpers() -> Val {
+    vec!["rt_err_pair", "rt_sandbox_fuel_err", "rt_bytes_notstr", "rt_prim_oob", "rt_io_err", "rt_os_notstr", "rt_sandbox_mem_err", "rt_ux_notnum"]
+}
+
+/// Heuristically classify any rt_alloc*, rt_gc*, or *_alloc* runtime label as GC-capable.
+pub fn xa_sys_gc_by_name_p(nm: Val) -> Val {
+    al_or(xa_sys_prefix_p(nm, "rt_alloc"), || al_or(xa_sys_prefix_p(nm, "rt_gc"), || xa_sys_contains_loop(nm, "_alloc", 0)))
+}
+
+/// Look up a routine's static GC/nogc/fatal ABI classification from the built-in tables.
+pub fn xa_sys_abi_static(nm: Val) -> Val {
+    if al_truthy(xa_sys_memq(nm, xa_sys_abi_gc_names())) {
+        "gc"
+    } else if al_truthy(xa_sys_memq(nm, xa_sys_abi_fatal_roots())) {
+        "fatal"
+    } else if al_truthy(xa_sys_gc_by_name_p(nm)) {
+        "gc"
+    } else if al_truthy(xa_sys_memq(nm, xa_sys_abi_nogc_names())) {
+        "nogc"
+    } else if al_truthy(xa_sys_memq(nm, xa_sys_abi_fatal_helpers())) {
+        "fatal"
+    } else {
+        None
+    }
+}
+
+/// Look up a routine's ABI classification from per-routine (extern ...) declarations.
+pub fn xa_sys_abi_extern(nm: Val, xs: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else if (head(head(xs)) == nm) {
+        nth(1, head(xs))
+    } else {
+        xa_sys_abi_extern(nm, tail(xs))
+    }
+}
+
+/// Resolve a target label's effective ABI class (static tables first, then local externs).
+pub fn xa_sys_abi_of(nm: Val, st: Val) -> Val {
+    let g = xa_sys_abi_static(nm);
+    if g.is_none() {
+        xa_sys_abi_extern(nm, nth(12, st))
+    } else {
+        g
+    }
+}
+
+/// Reject calls or jumps to GC-capable routines unless the enclosing Alien-S routine declares (may-gc).
+pub fn xa_sys_check_gc(st: Val, g: Val, what: Val) -> Val {
+    if ((g == "gc") && (nth(5, st)).is_none()) {
+        xa_sys_err(st, concat("call to GC-capable routine ", what, " from a routine not marked (may-gc)"))
+    } else {
+        st
+    }
+}
+
+/// Test whether a label string belongs to the current Alien-S routine (prefixed with NAME.).
+pub fn xa_sys_local_p(x: Val, st: Val) -> Val {
+    xa_sys_prefix_p(x, concat(nth(10, st), "."))
+}
+
+/// register a call/jump target (local labels are never classified by name)
+pub fn xa_sys_target_st(x: Val, st: Val) -> Val {
+    if (!stringp(x)) {
+        xa_sys_err(st, "bad call/jump target")
+    } else if al_truthy(xa_sys_local_p(x, st)) {
+        xa_sys_st_set(st, 7, cons(x, nth(7, st)))
+    } else {
+        let g = xa_sys_abi_of(x, st);
+        if g.is_none() {
+            xa_sys_st_set(st, 7, cons(x, nth(7, st)))
+        } else {
+            xa_sys_check_gc(st, g, x)
+        }
+    }
+}
+
+/// Validate and return a call/jump target operand string for Alien-S emission.
+pub fn xa_sys_target_op(x: Val) -> Val {
+    xa_sys_lbl_op(x)
+}
+
+/// ---- condition codes ----
+/// Translate an Alien-S condition keyword (eq/ult/lt/ovf/...) to the x86-64 IR condition code.
+pub fn xa_sys_cc(nm: Val) -> Val {
+    if (nm == "eq") {
+        "e"
+    } else if (nm == "ne") {
+        "ne"
+    } else if (nm == "ult") {
+        "b"
+    } else if (nm == "uge") {
+        "ae"
+    } else if (nm == "ule") {
+        "be"
+    } else if (nm == "ugt") {
+        "a"
+    } else if (nm == "lt") {
+        "l"
+    } else if (nm == "ge") {
+        "ge"
+    } else if (nm == "le") {
+        "le"
+    } else if (nm == "gt") {
+        "g"
+    } else if (nm == "ovf") {
+        "o"
+    } else {
+        None
+    }
+}
+
+/// Translate an Alien-S condition keyword to its negated x86-64 IR condition code for branch inversion.
+pub fn xa_sys_cc_inv(nm: Val) -> Val {
+    if (nm == "eq") {
+        "ne"
+    } else if (nm == "ne") {
+        "e"
+    } else if (nm == "ult") {
+        "ae"
+    } else if (nm == "uge") {
+        "b"
+    } else if (nm == "ule") {
+        "a"
+    } else if (nm == "ugt") {
+        "be"
+    } else if (nm == "lt") {
+        "ge"
+    } else if (nm == "ge") {
+        "l"
+    } else if (nm == "le") {
+        "g"
+    } else if (nm == "gt") {
+        "le"
+    } else if (nm == "ovf") {
+        "no"
+    } else {
+        None
+    }
+}
+
+/// Validate that a raw condition-code string is one of the 14 supported x86-64 Jcc/CMOVcc codes.
+pub fn xa_sys_cc_raw_p(c: Val) -> Val {
+    xa_sys_memq(c, vec!["o", "no", "b", "ae", "e", "ne", "be", "a", "s", "ns", "l", "ge", "le", "g"])
+}
+
+/// ---- the single checked instruction emitter (statements and raw both go through it) ----
+/// operand roles: r register, i 32-bit imm, I 64-bit imm, d 32-bit displacement, s shift 0..63, t 32-bit tls offset,
+/// l label string, c condition-code string
+pub fn xa_sys_spec(mn: Val) -> Val {
+    if (mn == "mov-rr") {
+        "rr"
+    } else if (mn == "mov-ri") {
+        "rI"
+    } else if (mn == "mov-rm") {
+        "rrd"
+    } else if (mn == "mov-mr") {
+        "rdr"
+    } else if (mn == "mov-mr8") {
+        "rdr"
+    } else if (mn == "movzx-rm8") {
+        "rrd"
+    } else if (mn == "lea-rm") {
+        "rrd"
+    } else if (mn == "lea-rip") {
+        "rl"
+    } else if (mn == "mov-rrip") {
+        "rl"
+    } else if (mn == "mov-rgs") {
+        "rt"
+    } else if (mn == "mov-gsr") {
+        "tr"
+    } else if (mn == "mov-rm32") {
+        "rrd"
+    } else if (mn == "mov-mr32") {
+        "rdr"
+    } else if al_truthy(xa_sys_memq(mn, vec!["lock-xadd-mr", "lock-xchg-mr", "lock-cmpxchg-mr"])) {
+        "rdr"
+    } else if (mn == "ror-ri32") {
+        "rk"
+    } else if (mn == "bswap32") {
+        "r"
+    } else if al_truthy(xa_sys_memq(mn, vec!["mov-rx64", "mov-xr64", "movzx-rx8", "mov-xr8", "mov-rx32", "mov-xr32"])) {
+        "rrr"
+    } else {
+        xa_sys_spec2(mn)
+    }
+}
+
+/// Return the operand-role format string for ALU, shift, unary, and zero-operand Alien-S ops.
+pub fn xa_sys_spec2(mn: Val) -> Val {
+    if al_truthy(xa_sys_memq(mn, vec!["add-ri", "sub-ri", "and-ri", "or-ri", "xor-ri", "cmp-ri", "test-ri"])) {
+        "ri"
+    } else if al_truthy(xa_sys_memq(mn, vec!["add-rr", "sub-rr", "and-rr", "or-rr", "xor-rr", "cmp-rr", "test-rr", "imul-rr", "mov-rr32", "popcnt-rr", "bsf-rr", "bsr-rr", "adc-rr", "sbb-rr"])) {
+        "rr"
+    } else if al_truthy(xa_sys_memq(mn, vec!["shl-ri", "shr-ri", "sar-ri"])) {
+        "rs"
+    } else if (mn == "imul-rri") {
+        "rri"
+    } else if (mn == "cmovcc") {
+        "crr"
+    } else if al_truthy(xa_sys_memq(mn, vec!["neg-r", "not-r", "push", "pop", "shl-rcl", "shr-rcl", "sar-rcl", "mul-r", "imul-r", "div-r", "idiv-r", "call-r", "jmp-r"])) {
+        "r"
+    } else if al_truthy(xa_sys_memq(mn, vec!["cqo", "syscall", "rep-movsb"])) {
+        ""
+    } else {
+        None
+    }
+}
+
+/// Validate one lowered operand against its single-character role code (r/i/I/d/s/k/t/l/c).
+pub fn xa_sys_arg_bad(c: Val, a: Val) -> Val {
+    if (c == "r") {
+        (!al_truthy(xa_sys_reg_p(a)))
+    } else if (c == "i") {
+        (!al_truthy(xa_sys_i32_p(a)))
+    } else if (c == "I") {
+        (!al_truthy(xa_sys_i64_p(a)))
+    } else if (c == "d") {
+        (!al_truthy(xa_sys_i32_p(a)))
+    } else if (c == "s") {
+        (!al_truthy(xa_sys_shift_p(a)))
+    } else if (c == "k") {
+        (!(al_truthy(xa_sys_shift_p(a)) && (a <= 31)))
+    } else if (c == "t") {
+        (!al_truthy(xa_sys_i32_p(a)))
+    } else if (c == "l") {
+        (!stringp(a))
+    } else if (c == "c") {
+        (!(stringp(a) && al_truthy(xa_sys_cc_raw_p(a))))
+    } else {
+        true
+    }
+}
+
+/// Scan lowered operands against an op's spec string, returning the first failing index or nil.
+pub fn xa_sys_args_bad_at(spec: Val, args: Val, i: Val) -> Val {
+    if args.is_none() {
+        if (i == spec.len()) {
+            None
+        } else {
+            i
+        }
+    } else if (i >= spec.len()) {
+        i
+    } else if al_truthy(xa_sys_arg_bad((&spec[i..(i + 1)] /* approximate: byte-string sub, panics off a UTF-8 boundary */), head(args))) {
+        i
+    } else {
+        xa_sys_args_bad_at(spec, tail(args), (i + 1))
+    }
+}
+
+/// write class: which registers an op writes
+pub fn xa_sys_first_write_ops() -> Val {
+    vec!["mov-rr", "mov-ri", "mov-rm", "movzx-rm8", "lea-rm", "lea-rip", "mov-rrip", "mov-rgs", "add-ri", "add-rr", "sub-ri", "sub-rr", "and-ri", "and-rr", "or-ri", "or-rr", "xor-ri", "xor-rr", "shl-ri", "shr-ri", "sar-ri", "imul-rr", "imul-rri", "neg-r", "not-r", "pop", "shl-rcl", "shr-rcl", "sar-rcl", "mov-rr32", "popcnt-rr", "bsf-rr", "bsr-rr", "mov-rx64", "movzx-rx8", "mov-rx32", "mov-rm32", "ror-ri32", "bswap32", "adc-rr", "sbb-rr"]
+}
+
+/// Return the list of hardware register indices (explicit and implicit) modified by an IR instruction.
+pub fn xa_sys_writes(mn: Val, args: Val) -> Val {
+    if al_truthy(xa_sys_memq(mn, xa_sys_first_write_ops())) {
+        vec![head(args)]
+    } else if (mn == "cmovcc") {
+        vec![nth(1, args)]
+    } else if al_truthy(xa_sys_memq(mn, vec!["lock-xadd-mr", "lock-xchg-mr"])) {
+        vec![nth(2, args)]
+    } else if (mn == "lock-cmpxchg-mr") {
+        vec![0]
+    } else if al_truthy(xa_sys_memq(mn, vec!["mul-r", "imul-r", "div-r", "idiv-r"])) {
+        vec![0, 2]
+    } else if (mn == "cqo") {
+        vec![2]
+    } else if (mn == "rep-movsb") {
+        vec![1, 6, 7]
+    } else if (mn == "syscall") {
+        vec![0, 1, 11]
+    } else {
+        None
+    }
+}
+
+/// Mark every register in a write list as modified in the Alien-S compile state.
+pub fn xa_sys_written_all(st: Val, rs: Val) -> Val {
+    if rs.is_none() {
+        st
+    } else {
+        xa_sys_written_all(xa_sys_written(st, head(rs)), tail(rs))
+    }
+}
+
+/// Record a modified register and reject writes to rbp once a prologue/frame is active.
+pub fn xa_sys_written(st: Val, r: Val) -> Val {
+    if ((r == 5) && al_truthy(nth(9, st))) {
+        xa_sys_err(st, "writes rbp inside a routine with a prologue (the frame pointer is fixed)")
+    } else if al_truthy(xa_sys_memq(r, nth(4, st))) {
+        st
+    } else {
+        xa_sys_st_set(st, 4, cons(r, nth(4, st)))
+    }
+}
+
+/// memory roles: (base-index off-index kind)
+pub fn xa_sys_memrole(mn: Val) -> Val {
+    if (mn == "mov-rm") {
+        vec![1, 2, "load"]
+    } else if (mn == "movzx-rm8") {
+        vec![1, 2, "load"]
+    } else if (mn == "mov-mr") {
+        vec![0, 1, "store"]
+    } else if (mn == "mov-mr8") {
+        vec![0, 1, "store"]
+    } else if (mn == "lea-rm") {
+        vec![1, 2, "lea"]
+    } else if (mn == "mov-rm32") {
+        vec![1, 2, "load"]
+    } else if (mn == "mov-mr32") {
+        vec![0, 1, "store"]
+    } else if al_truthy(xa_sys_memq(mn, vec!["lock-xadd-mr", "lock-xchg-mr", "lock-cmpxchg-mr"])) {
+        vec![0, 1, "store"]
+    } else if (mn == "mov-rx64") {
+        vec![1, None, "load"]
+    } else if (mn == "movzx-rx8") {
+        vec![1, None, "load"]
+    } else if (mn == "mov-xr64") {
+        vec![0, None, "store"]
+    } else if (mn == "mov-xr8") {
+        vec![0, None, "store"]
+    } else if (mn == "mov-rx32") {
+        vec![1, None, "load"]
+    } else if (mn == "mov-xr32") {
+        vec![0, None, "store"]
+    } else {
+        None
+    }
+}
+
+/// index of a register operand whose VALUE is copied into another register / pushed
+/// Enforce Alien-S memory safety rules: forbid rsp stores/lea and out-of-window or indexed rbp accesses.
+pub fn xa_sys_mem_err(what: Val, mn: Val, args: Val, st: Val) -> Val {
+    let r = xa_sys_memrole(mn);
+    if r.is_none() {
+        None
+    } else {
+        let b = nth(nth(0, r), args);
+        let off = (if (nth(1, r)).is_none() { None } else { nth(nth(1, r), args) });
+        let k = nth(2, r);
+        if ((b == 4) && (k == "store")) {
+            concat(what, ": stores through rsp are rejected (the return address lives there)")
+        } else if ((b == 4) && (k == "lea")) {
+            concat(what, ": lea of rsp is rejected (stack aliasing)")
+        } else if ((b == 5) && al_truthy(nth(9, st)) && off.is_none()) {
+            concat(what, ": an indexed access with an rbp base inside a frame cannot be window-checked (rejected)")
+        } else if ((b == 5) && al_truthy(nth(9, st)) && (!((off <= nth(18, st)) && (off >= (0 - nth(14, st)))))) {
+            concat(what, ": rbp offset outside the prologue's local slots (-40 .. -frame)")
+        } else {
+            None
+        }
+    }
+}
+
+/// a memory operand based on rbp while no frame exists addresses the CALLER's frame: remember it (a later prologue rejects it)
+pub fn xa_sys_note_rbp(mn: Val, args: Val, st: Val) -> Val {
+    let r = xa_sys_memrole(mn);
+    if ((!r.is_none()) && (nth(nth(0, r), args) == 5) && (nth(9, st)).is_none()) {
+        xa_sys_st_set(st, xa_sys_slot_rbpuse(), true)
+    } else {
+        st
+    }
+}
+
+/// operand index that is the destination register of OP (nil: none; implicit destinations are not operands)
+pub fn xa_sys_dest_idx(mn: Val) -> Val {
+    if al_truthy(xa_sys_memq(mn, xa_sys_first_write_ops())) {
+        0
+    } else if (mn == "cmovcc") {
+        1
+    } else {
+        None
+    }
+}
+
+/// Recognize flag-only compare/test ops whose register reads do not copy rsp/rbp values.
+pub fn xa_sys_compare_op_p(mn: Val) -> Val {
+    xa_sys_memq(mn, vec!["cmp-ri", "cmp-rr", "test-ri", "test-rr"])
+}
+
+/// STRUCTURAL rule: rsp (and rbp in a prologued routine) may appear as a register operand only as the destination,
+/// as a memory base (the memory checks above then apply) or in a compare; every other read of it is rejected, so no
+/// op can copy or combine it into another register (this covers imul-rri, mul/div, cmov, push, call-r, ...).
+pub fn xa_sys_copy_scan(spec: Val, args: Val, i: Val, mn: Val, st: Val) -> Val {
+    if args.is_none() {
+        None
+    } else if (((&spec[i..(i + 1)] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "r") && ((head(args) == 4) || ((head(args) == 5) && al_truthy(nth(9, st)))) && (!(i == xa_sys_dest_idx(mn))) && (!(al_truthy(xa_sys_memrole(mn)) && (i == nth(0, xa_sys_memrole(mn))))) && (!al_truthy(xa_sys_compare_op_p(mn)))) {
+        true
+    } else {
+        xa_sys_copy_scan(spec, tail(args), (i + 1), mn, st)
+    }
+}
+
+/// Return an error message if an instruction leaks rsp (or framed rbp) into another register.
+pub fn xa_sys_copy_err(what: Val, mn: Val, args: Val, st: Val) -> Val {
+    if al_truthy(xa_sys_copy_scan(xa_sys_spec(mn), args, 0, mn, st)) {
+        concat(what, ": copying rsp (or rbp in a prologued routine) into another register is rejected")
+    } else {
+        None
+    }
+}
+
+/// Update the tracked push/pop stack depth for push/pop ops and reject stack underflow.
+pub fn xa_sys_depth_st(mn: Val, st: Val) -> Val {
+    if (mn == "push") {
+        xa_sys_st_set(st, 15, (nth(15, st) + 1))
+    } else if (mn == "pop") {
+        if (nth(15, st) <= 0) {
+            xa_sys_err(st, "pop without a matching push")
+        } else {
+            xa_sys_st_set(st, 15, (nth(15, st) - 1))
+        }
+    } else {
+        st
+    }
+}
+
+/// Single checked Alien-S instruction gateway enforcing spec, ranges, memory, copy, write, and push rules.
+pub fn xa_sys_emit_op(what: Val, mn: Val, args: Val, st: Val) -> Val {
+    let spec = xa_sys_spec(mn);
+    let bad = (if spec.is_none() { None } else { xa_sys_args_bad_at(spec, args, 0) });
+    if spec.is_none() {
+        xa_sys_err(st, concat(what, ": op ", mn, " is not supported"))
+    } else if (!bad.is_none()) {
+        xa_sys_err(st, concat(what, ": operand ", bad.to_string(), " of ", mn, " is missing, out of range or has the wrong type"))
+    } else if (!(xa_sys_mem_err(what, mn, args, st)).is_none()) {
+        xa_sys_err(st, xa_sys_mem_err(what, mn, args, st))
+    } else if (!(xa_sys_copy_err(what, mn, args, st)).is_none()) {
+        xa_sys_err(st, xa_sys_copy_err(what, mn, args, st))
+    } else {
+        xa_sys_emit(xa_sys_depth_st(mn, xa_sys_written_all(xa_sys_note_rbp(mn, args, st), xa_sys_writes(mn, args))), cons(xa_op_id(mn), args))
+    }
+}
+
+/// ---- statements ----
+/// Verify that the tracked push/pop stack depth is zero before a frame exit or external transfer.
+pub fn xa_sys_need_depth0(st: Val, what: Val) -> Val {
+    if (nth(15, st) == 0) {
+        None
+    } else {
+        xa_sys_err(st, concat(what, ": needs an empty push stack (control flow must not depend on stack contents)"))
+    }
+}
+
+/// Resolve a register or local-alias token against the current Alien-S state environment.
+pub fn xa_sys_r(x: Val, st: Val) -> Val {
+    xa_sys_reg_of(x, nth(3, st))
+}
+
+/// Lower (set D (load64|load32|load8|lea P OFF)) with 32-bit displacement validation.
+pub fn xa_sys_h_set_mem(d: Val, mn: Val, e: Val, st: Val) -> Val {
+    let p = xa_sys_r(nth(1, e), st);
+    let off = nth(2, e);
+    if ((xa_list_len(e) == 3) && (!p.is_none()) && numberp(off)) {
+        if al_truthy(xa_sys_i32_p(off)) {
+            xa_sys_emit_op(xa_sys_head(e), mn, vec![d, p, off], st)
+        } else {
+            xa_sys_err(st, concat(xa_sys_head(e), ": displacement is not a 32-bit integer"))
+        }
+    } else {
+        xa_sys_err(st, concat(xa_sys_head(e), ": expected (", xa_sys_head(e), " <reg> <int offset>)"))
+    }
+}
+
+/// Lower indexed memory loads (load64x/load32x/load8x) into scaled SIB IR instructions.
+pub fn xa_sys_h_set_idx(d: Val, mn: Val, e: Val, st: Val) -> Val {
+    let b = xa_sys_r(nth(1, e), st);
+    let i = xa_sys_r(nth(2, e), st);
+    if ((xa_list_len(e) == 3) && (!b.is_none()) && (!i.is_none())) {
+        xa_sys_emit_op(xa_sys_head(e), mn, vec![d, b, i], st)
+    } else {
+        xa_sys_err(st, concat(xa_sys_head(e), ": expected (", xa_sys_head(e), " <base reg> <index reg>)"))
+    }
+}
+
+/// Lower RIP-relative symbol address/value loads (sym/sym-val) into lea-rip or mov-rrip.
+pub fn xa_sys_h_set_lbl(d: Val, mn: Val, e: Val, st: Val) -> Val {
+    let l = xa_sys_lbl_op(nth(1, e));
+    if ((xa_list_len(e) == 2) && (!l.is_none())) {
+        xa_sys_emit_op(xa_sys_head(e), mn, vec![d, l], st)
+    } else {
+        xa_sys_err(st, concat(xa_sys_head(e), ": expected a label"))
+    }
+}
+
+/// Dispatch compound RHS expressions of (set D ...) covering loads, lea, RIP symbols, and TLS.
+pub fn xa_sys_h_set_pair(d: Val, e: Val, st: Val) -> Val {
+    let h = xa_sys_head(e);
+    if (h == "load64") {
+        xa_sys_h_set_mem(d, "mov-rm", e, st)
+    } else if (h == "load8") {
+        xa_sys_h_set_mem(d, "movzx-rm8", e, st)
+    } else if (h == "lea") {
+        xa_sys_h_set_mem(d, "lea-rm", e, st)
+    } else if (h == "load64x") {
+        xa_sys_h_set_idx(d, "mov-rx64", e, st)
+    } else if (h == "load8x") {
+        xa_sys_h_set_idx(d, "movzx-rx8", e, st)
+    } else if (h == "load32x") {
+        xa_sys_h_set_idx(d, "mov-rx32", e, st)
+    } else if (h == "sym") {
+        xa_sys_h_set_lbl(d, "lea-rip", e, st)
+    } else if (h == "sym-val") {
+        xa_sys_h_set_lbl(d, "mov-rrip", e, st)
+    } else if ((h == "tls") && (xa_list_len(e) == 2) && al_truthy(xa_sys_i32_p(nth(1, e)))) {
+        xa_sys_emit_op("tls", "mov-rgs", vec![d, nth(1, e)], st)
+    } else if (h == "tls") {
+        xa_sys_err(st, "tls: expected (tls <32-bit integer offset>)")
+    } else if (h == "load32") {
+        xa_sys_h_set_mem(d, "mov-rm32", e, st)
+    } else {
+        xa_sys_err(st, "set: unknown expression op")
+    }
+}
+
+/// Lower the RHS of (set D E) across 64-bit immediates, compound memory/TLS ops, and registers.
+pub fn xa_sys_h_set_expr(d: Val, e: Val, st: Val) -> Val {
+    if (numberp(e) || f64p(e)) {
+        if al_truthy(xa_sys_i64_p(e)) {
+            xa_sys_emit_op("set", "mov-ri", vec![d, e], st)
+        } else {
+            xa_sys_err(st, "set: immediate must be an integer in [-2^63, 2^64)")
+        }
+    } else if pairp(e) {
+        xa_sys_h_set_pair(d, e, st)
+    } else {
+        let s = xa_sys_r(e, st);
+        if s.is_none() {
+            xa_sys_err(st, "set: bad register name")
+        } else {
+            xa_sys_emit_op("set", "mov-rr", vec![d, s], st)
+        }
+    }
+}
+
+/// Validate and lower an Alien-S (set <reg> <expr>) assignment statement.
+pub fn xa_sys_h_set(f: Val, st: Val) -> Val {
+    let d = xa_sys_r(nth(1, f), st);
+    if (!(xa_list_len(f) == 3)) {
+        xa_sys_err(st, "set: expected (set <reg> <expr>)")
+    } else if d.is_none() {
+        xa_sys_err(st, "set: bad register name")
+    } else {
+        xa_sys_h_set_expr(d, nth(2, f), st)
+    }
+}
+
+/// Validate and lower base+disp32 stores and LOCK atomic memory updates (store64/32/8, lock-*).
+pub fn xa_sys_h_store(mn: Val, f: Val, st: Val) -> Val {
+    let p = xa_sys_r(nth(1, f), st);
+    let v = xa_sys_r(nth(3, f), st);
+    if (!((xa_list_len(f) == 4) && (!p.is_none()) && numberp(nth(2, f)) && (!v.is_none()))) {
+        xa_sys_err(st, concat(xa_sys_head(f), ": expected (", xa_sys_head(f), " <reg> <int offset> <reg>)"))
+    } else if (!(al_truthy(xa_sys_i32_p(nth(2, f))))) {
+        xa_sys_err(st, concat(xa_sys_head(f), ": displacement is not a 32-bit integer"))
+    } else {
+        xa_sys_emit_op(xa_sys_head(f), mn, vec![p, nth(2, f), v], st)
+    }
+}
+
+/// Validate and lower indexed stores (store64x/store32x/store8x) using base and index registers.
+pub fn xa_sys_h_store_idx(mn: Val, f: Val, st: Val) -> Val {
+    let b = xa_sys_r(nth(1, f), st);
+    let i = xa_sys_r(nth(2, f), st);
+    let v = xa_sys_r(nth(3, f), st);
+    if ((xa_list_len(f) == 4) && (!b.is_none()) && (!i.is_none()) && (!v.is_none())) {
+        xa_sys_emit_op(xa_sys_head(f), mn, vec![b, i, v], st)
+    } else {
+        xa_sys_err(st, concat(xa_sys_head(f), ": expected (", xa_sys_head(f), " <base reg> <index reg> <reg>)"))
+    }
+}
+
+/// Validate and lower a GS-segment TLS store (tls-store <disp32> <reg>).
+pub fn xa_sys_h_tls_store(f: Val, st: Val) -> Val {
+    let v = xa_sys_r(nth(2, f), st);
+    if ((xa_list_len(f) == 3) && al_truthy(xa_sys_i32_p(nth(1, f))) && (!v.is_none())) {
+        xa_sys_emit_op("tls-store", "mov-gsr", vec![nth(1, f), v], st)
+    } else {
+        xa_sys_err(st, "tls-store: expected (tls-store <32-bit integer offset> <reg>)")
+    }
+}
+
+/// two-operand arithmetic / compare (A op= X) with a register or immediate X
+pub fn xa_sys_h_arith(mn_rr: Val, mn_ri: Val, write: Val, f: Val, st: Val) -> Val {
+    let d = xa_sys_r(nth(1, f), st);
+    let x = nth(2, f);
+    let rx = xa_sys_r(x, st);
+    let what = mn_rr;
+    if ((!(xa_list_len(f) == 3)) || d.is_none()) {
+        xa_sys_err(st, concat(xa_sys_head(f), ": expected (", xa_sys_head(f), " <reg> <reg|int>) with a valid register"))
+    } else if numberp(x) {
+        if al_truthy(xa_sys_i32_p(x)) {
+            xa_sys_emit_op(what, mn_ri, vec![d, x], st)
+        } else {
+            xa_sys_err(st, concat(what, ": immediate is not a 32-bit integer"))
+        }
+    } else if rx.is_none() {
+        xa_sys_err(st, concat(what, ": bad register name"))
+    } else {
+        xa_sys_emit_op(what, mn_rr, vec![d, rx], st)
+    }
+}
+
+/// Validate and lower constant-count 64-bit shift statements (shl/shr/sar) with shift in 0..63.
+pub fn xa_sys_h_shift(mn: Val, f: Val, st: Val) -> Val {
+    let d = xa_sys_r(nth(1, f), st);
+    if (!((xa_list_len(f) == 3) && (!d.is_none()))) {
+        xa_sys_err(st, concat(xa_sys_head(f), ": expected (", xa_sys_head(f), " <reg> <int 0..63>)"))
+    } else if (!(al_truthy(xa_sys_shift_p(nth(2, f))))) {
+        xa_sys_err(st, concat(xa_sys_head(f), ": shift count must be an integer in 0..63"))
+    } else {
+        xa_sys_emit_op(xa_sys_head(f), mn, vec![d, nth(2, f)], st)
+    }
+}
+
+/// Validate and lower 32-bit immediate rotate-right (ror32) with count in 0..31.
+pub fn xa_sys_h_ror32(f: Val, st: Val) -> Val {
+    let d = xa_sys_r(nth(1, f), st);
+    if (!((xa_list_len(f) == 3) && (!d.is_none()))) {
+        xa_sys_err(st, "ror32: expected (ror32 <reg> <int 0..31>)")
+    } else if (!(al_truthy(xa_sys_shift_p(nth(2, f))) && (nth(2, f) <= 31))) {
+        xa_sys_err(st, "ror32: rotate count must be an integer in 0..31")
+    } else {
+        xa_sys_emit_op("ror32", "ror-ri32", vec![d, nth(2, f)], st)
+    }
+}
+
+/// Validate and lower two-operand signed multiply into imul-rr or imul-rri (D = D * imm32).
+pub fn xa_sys_h_mul(f: Val, st: Val) -> Val {
+    let d = xa_sys_r(nth(1, f), st);
+    let x = nth(2, f);
+    let rx = xa_sys_r(x, st);
+    if ((!(xa_list_len(f) == 3)) || d.is_none()) {
+        xa_sys_err(st, "mul: expected (mul <reg> <reg|int>)")
+    } else if (numberp(x) && (!al_truthy(xa_sys_i32_p(x)))) {
+        xa_sys_err(st, "mul: immediate is not a 32-bit integer")
+    } else if numberp(x) {
+        xa_sys_emit_op("mul", "imul-rri", vec![d, d, x], st)
+    } else if rx.is_none() {
+        xa_sys_err(st, "mul: bad register name")
+    } else {
+        xa_sys_emit_op("mul", "imul-rr", vec![d, rx], st)
+    }
+}
+
+/// (mul3 D S IMM): D = S * IMM (imul r64, r/m64, imm32)
+pub fn xa_sys_h_mul3(f: Val, st: Val) -> Val {
+    let d = xa_sys_r(nth(1, f), st);
+    let sr = xa_sys_r(nth(2, f), st);
+    let x = nth(3, f);
+    if ((xa_list_len(f) == 4) && (!d.is_none()) && (!sr.is_none()) && al_truthy(xa_sys_i32_p(x))) {
+        xa_sys_emit_op("mul3", "imul-rri", vec![d, sr, x], st)
+    } else {
+        xa_sys_err(st, "mul3: expected (mul3 <reg> <reg> <32-bit integer>)")
+    }
+}
+
+/// one-register statements: (neg r) (not r) (shl-cl r) ... (mul-wide r) (div r)
+pub fn xa_sys_h_reg1(mn: Val, f: Val, st: Val) -> Val {
+    let r = xa_sys_r(nth(1, f), st);
+    if ((xa_list_len(f) == 2) && (!r.is_none())) {
+        xa_sys_emit_op(xa_sys_head(f), mn, vec![r], st)
+    } else {
+        xa_sys_err(st, concat(xa_sys_head(f), ": expected (", xa_sys_head(f), " <reg>)"))
+    }
+}
+
+/// Validate and lower zero-operand Alien-S statements (cqo, syscall, rep-movsb).
+pub fn xa_sys_h_reg0(mn: Val, f: Val, st: Val) -> Val {
+    if (xa_list_len(f) == 1) {
+        xa_sys_emit_op(xa_sys_head(f), mn, None, st)
+    } else {
+        xa_sys_err(st, concat(xa_sys_head(f), ": takes no operands"))
+    }
+}
+
+/// Validate and lower two-register Alien-S statements (adc, sbb, mov32).
+pub fn xa_sys_h_reg2(mn: Val, f: Val, st: Val) -> Val {
+    let d = xa_sys_r(nth(1, f), st);
+    let s = xa_sys_r(nth(2, f), st);
+    if ((xa_list_len(f) == 3) && (!d.is_none()) && (!s.is_none())) {
+        xa_sys_emit_op(xa_sys_head(f), mn, vec![d, s], st)
+    } else {
+        xa_sys_err(st, concat(xa_sys_head(f), ": expected (", xa_sys_head(f), " <reg> <reg>)"))
+    }
+}
+
+/// Validate and lower conditional register move (cmov <cc> D S), rejecting ovf.
+pub fn xa_sys_h_cmov(f: Val, st: Val) -> Val {
+    let cc = xa_sys_cc(xa_sys_sym_name(nth(1, f)));
+    let d = xa_sys_r(nth(2, f), st);
+    let s = xa_sys_r(nth(3, f), st);
+    if ((xa_list_len(f) == 4) && (!cc.is_none()) && (!(xa_sys_sym_name(nth(1, f)) == "ovf")) && (!d.is_none()) && (!s.is_none())) {
+        xa_sys_emit_op("cmov", "cmovcc", vec![cc, d, s], st)
+    } else {
+        xa_sys_err(st, "cmov: expected (cmov <cc> <reg> <reg>)")
+    }
+}
+
+/// Validate and lower (push r) and (pop r) through the depth-tracked checked emitter.
+pub fn xa_sys_h_pushpop(mn: Val, f: Val, st: Val) -> Val {
+    let r = xa_sys_r(nth(1, f), st);
+    if ((xa_list_len(f) == 2) && (!r.is_none())) {
+        xa_sys_emit_op(xa_sys_head(f), mn, vec![r], st)
+    } else {
+        xa_sys_err(st, concat(xa_sys_head(f), ": expected a register"))
+    }
+}
+
+/// Check whether an indirect call/jump form carries the trailing nogc assertion flag.
+pub fn xa_sys_flag_nogc_p(f: Val, n: Val) -> Val {
+    ((xa_list_len(f) == n) && (xa_sys_sym_name(nth((n - 1), f)) == "nogc"))
+}
+
+/// indirect (call-r r [nogc]) / (jump-r r [nogc|fatal]): the target is unknown, so it counts as GC-capable unless nogc
+/// Check whether an indirect jump form carries the trailing unchecked fatal assertion flag.
+pub fn xa_sys_flag_fatal_p(f: Val) -> Val {
+    ((xa_list_len(f) == 3) && (xa_sys_sym_name(nth(2, f)) == "fatal"))
+}
+
+/// (jump-r r fatal): an indirect jump the author ASSERTS never returns (every target is a fatal routine); unlike the
+/// machine-checked fatal ABI entries this claim is NOT verified. It is the only indirect jump allowed in a frame.
+pub fn xa_sys_h_indirect(mn: Val, f: Val, st: Val) -> Val {
+    let r = xa_sys_r(nth(1, f), st);
+    if (!((!r.is_none()) && ((xa_list_len(f) == 2) || al_truthy(xa_sys_flag_nogc_p(f, 3)) || ((mn == "jmp-r") && al_truthy(xa_sys_flag_fatal_p(f)))))) {
+        xa_sys_err(st, concat(xa_sys_head(f), ": expected (", xa_sys_head(f), " <reg> [nogc])"))
+    } else if ((mn == "jmp-r") && al_truthy(nth(9, st)) && (!al_truthy(xa_sys_flag_fatal_p(f)))) {
+        xa_sys_err(st, "jump-r in a routine with a prologue (use (epilogue) first, or (jump-r r fatal))")
+    } else if ((mn == "jmp-r") && (!(xa_sys_need_depth0(st, "jump-r")).is_none())) {
+        xa_sys_need_depth0(st, "jump-r")
+    } else {
+        let st2 = xa_sys_emit_op(xa_sys_head(f), mn, vec![r], (if (al_truthy(xa_sys_flag_nogc_p(f, 3)) || al_truthy(xa_sys_flag_fatal_p(f))) { st } else { xa_sys_check_gc(st, "gc", concat("(", xa_sys_head(f), " ...) indirect target")) }));
+        if (mn == "jmp-r") {
+            xa_sys_dead(st2)
+        } else {
+            st2
+        }
+    }
+}
+
+/// a jump to an external (known-ABI) routine from a prologued routine would leave the frame without the epilogue
+/// a jump to ANY non-local target (an external routine, the routine's own name, an entry alias) from a prologued
+/// routine would leave or restart the frame without the epilogue
+pub fn xa_sys_leaves_frame_p(x: Val, st: Val) -> Val {
+    (if al_truthy(nth(9, st)) { (stringp(x) && ((!(al_truthy(xa_sys_local_p(x, st)))) && (!(xa_sys_abi_of(x, st) == "fatal")))) } else { None })
+}
+
+/// Mark subsequent straight-line Alien-S statements unreachable until the next label or entry.
+pub fn xa_sys_dead(st: Val) -> Val {
+    xa_sys_st_set(st, 16, None)
+}
+
+/// Validate and lower direct (call T) and (jump T), checking GC ABI, frame exit, depth, and reachability.
+pub fn xa_sys_h_call(mn: Val, f: Val, st: Val) -> Val {
+    let st0 = xa_sys_target_st(nth(1, f), st);
+    let o = xa_sys_target_op(nth(1, f));
+    let st1 = (if ((mn == "jmp") && (!o.is_none()) && (xa_list_len(f) == 2)) { xa_sys_jump_depth(st0, o, xa_sys_head(f)) } else { st0 });
+    if ((!(xa_list_len(f) == 2)) || o.is_none()) {
+        xa_sys_err(st1, concat(xa_sys_head(f), ": expected (", xa_sys_head(f), " <target>)"))
+    } else if (!(nth(2, st1)).is_none()) {
+        st1
+    } else if ((mn == "jmp") && al_truthy(xa_sys_leaves_frame_p(o, st))) {
+        xa_sys_err(st1, "jump to an external routine from a routine with a prologue (use (epilogue) first)")
+    } else if (mn == "jmp") {
+        xa_sys_dead(xa_sys_emit(st1, xa_sys_op1(mn, o)))
+    } else if (xa_sys_abi_of(o, st1) == "fatal") {
+        xa_sys_dead(xa_sys_emit(st1, xa_sys_op1(mn, o)))
+    } else {
+        xa_sys_emit(st1, xa_sys_op1(mn, o))
+    }
+}
+
+/// Lower (tail-call T) as a direct jump while rejecting it inside framed routines.
+pub fn xa_sys_h_tail_call(f: Val, st: Val) -> Val {
+    if al_truthy(nth(9, st)) {
+        xa_sys_err(st, "tail-call in a routine with a prologue (use (epilogue) first)")
+    } else {
+        xa_sys_h_call("jmp", f, st)
+    }
+}
+
+/// Extend Alien-S condition codes with sign/nosign flag tests for (jump-if ...) statements.
+pub fn xa_sys_jcc(nm: Val) -> Val {
+    if (nm == "sign") {
+        "s"
+    } else if (nm == "nosign") {
+        "ns"
+    } else {
+        xa_sys_cc(nm)
+    }
+}
+
+/// Validate and lower conditional (jump-if <cc> T) with target ABI, depth-merge, and frame-exit checks.
+pub fn xa_sys_h_jump_if(f: Val, st: Val) -> Val {
+    let cc = xa_sys_jcc(xa_sys_sym_name(nth(1, f)));
+    let st0 = xa_sys_target_st(nth(2, f), st);
+    let o = xa_sys_target_op(nth(2, f));
+    let st1 = (if ((!o.is_none()) && (xa_list_len(f) == 3)) { xa_sys_jump_depth(st0, o, "jump-if") } else { st0 });
+    if (!(xa_list_len(f) == 3)) {
+        xa_sys_err(st, "jump-if: expected (jump-if <cc> <target>)")
+    } else if cc.is_none() {
+        xa_sys_err(st, "jump-if: bad condition code")
+    } else if o.is_none() {
+        xa_sys_err(st1, "jump-if: bad target")
+    } else if (!(nth(2, st1)).is_none()) {
+        st1
+    } else if al_truthy(xa_sys_leaves_frame_p(o, st)) {
+        xa_sys_err(st1, "jump to an external routine from a routine with a prologue (use (epilogue) first)")
+    } else {
+        xa_sys_emit(st1, xa_sys_op2("jcc", cc, o))
+    }
+}
+
+/// Validate and lower frameless (ret), requiring empty push stack and marking subsequent code dead.
+pub fn xa_sys_h_ret(f: Val, st: Val) -> Val {
+    if (!(xa_list_len(f) == 1)) {
+        xa_sys_err(st, "ret: takes no operands")
+    } else if al_truthy(nth(9, st)) {
+        xa_sys_err(st, "ret in a routine with a prologue (use (epilogue))")
+    } else if (!(xa_sys_need_depth0(st, "ret")).is_none()) {
+        xa_sys_need_depth0(st, "ret")
+    } else {
+        xa_sys_dead(xa_sys_emit(st, xa_sys_op0("ret")))
+    }
+}
+
+/// Validate and lower (epilogue) for prologued GC frames, recording epilogue presence and ending reachability.
+pub fn xa_sys_h_epilogue(f: Val, st: Val) -> Val {
+    if (!(xa_list_len(f) == 1)) {
+        xa_sys_err(st, "epilogue: takes no operands")
+    } else if (nth(9, st)).is_none() {
+        xa_sys_err(st, "epilogue without a prologue")
+    } else if (!(nth(18, st) == -40)) {
+        xa_sys_err(st, "epilogue after frame-enter (use frame-leave)")
+    } else if (!(xa_sys_need_depth0(st, "epilogue")).is_none()) {
+        xa_sys_need_depth0(st, "epilogue")
+    } else {
+        xa_sys_dead(xa_sys_emit(xa_sys_st_set(st, 13, true), vec![sym("epi")]))
+    }
+}
+
+/// (epilogue-tail T): pop the frame and jump to T (the frame-pop-then-tail-jump idiom)
+pub fn xa_sys_h_epilogue_tail(f: Val, st: Val) -> Val {
+    let st1 = xa_sys_target_st(nth(1, f), st);
+    let o = xa_sys_target_op(nth(1, f));
+    if (!((xa_list_len(f) == 2) && (!o.is_none()))) {
+        xa_sys_err(st1, "epilogue-tail: expected (epilogue-tail <target>)")
+    } else if (nth(9, st)).is_none() {
+        xa_sys_err(st1, "epilogue-tail without a prologue")
+    } else if (!(nth(18, st) == -40)) {
+        xa_sys_err(st1, "epilogue-tail after frame-enter (use frame-leave)")
+    } else if al_truthy(xa_sys_local_p(o, st)) {
+        xa_sys_err(st1, "epilogue-tail: the target must be outside the routine (frame code after the pop would run without a frame)")
+    } else if (!(xa_sys_need_depth0(st1, "epilogue-tail")).is_none()) {
+        xa_sys_need_depth0(st1, "epilogue-tail")
+    } else {
+        xa_sys_dead(xa_sys_emit(xa_sys_emit(xa_sys_st_set(st1, 13, true), vec![sym("epinr")]), xa_sys_op1("jmp", o)))
+    }
+}
+
+/// Reset Alien-S control-flow state to reachable at push depth 0 for a new global entry point.
+pub fn xa_sys_label_live(st: Val) -> Val {
+    xa_sys_st_set(xa_sys_st_set(st, 16, true), 15, 0)
+}
+
+/// Stack depth across LOCAL jumps (slot (xa-sys-slot-ldepth) = ((label depth) ...)): a jump or jump-if to a local label records the push
+/// depth it arrives with (or must equal the depth another path recorded); the label then continues at that depth, so a
+/// value pushed on one path may be popped after the merge. Every path into a label must agree; any other transfer
+/// (external jump, tail-call, ret, epilogue, ...) still needs an empty push stack.
+/// Look up a local label's recorded incoming push-stack depth in the label-depth table.
+pub fn xa_sys_ld_find(tbl: Val, l: Val) -> Val {
+    if tbl.is_none() {
+        None
+    } else if (nth(0, head(tbl)) == l) {
+        head(tbl)
+    } else {
+        xa_sys_ld_find(tail(tbl), l)
+    }
+}
+
+/// Record or verify the incoming push-stack depth for local jumps, or require depth 0 externally.
+pub fn xa_sys_jump_depth(st: Val, o: Val, what: Val) -> Val {
+    if (!(stringp(o) && al_truthy(xa_sys_local_p(o, st)))) {
+        let d0 = xa_sys_need_depth0(st, what);
+        if d0.is_none() {
+            st
+        } else {
+            d0
+        }
+    } else {
+        let e = xa_sys_ld_find(nth(xa_sys_slot_ldepth(), st), o);
+        if e.is_none() {
+            xa_sys_st_set(st, xa_sys_slot_ldepth(), cons(vec![o, nth(15, st)], nth(xa_sys_slot_ldepth(), st)))
+        } else if (nth(1, e) == nth(15, st)) {
+            st
+        } else {
+            xa_sys_err(st, concat(what, ": push depth differs from another path into ", o))
+        }
+    }
+}
+
+/// Reconcile fallthrough and branch-target push-stack depths when defining a local label.
+pub fn xa_sys_label_depth(st: Val, l: Val) -> Val {
+    let e = xa_sys_ld_find(nth(xa_sys_slot_ldepth(), st), l);
+    if e.is_none() {
+        if al_truthy(nth(16, st)) {
+            xa_sys_st_set(st, xa_sys_slot_ldepth(), cons(vec![l, nth(15, st)], nth(xa_sys_slot_ldepth(), st)))
+        } else {
+            xa_sys_st_set(xa_sys_st_set(st, 15, 0), xa_sys_slot_ldepth(), cons(vec![l, 0], nth(xa_sys_slot_ldepth(), st)))
+        }
+    } else if (!(al_truthy(nth(16, st)))) {
+        xa_sys_st_set(st, 15, nth(1, e))
+    } else if (nth(1, e) == nth(15, st)) {
+        st
+    } else {
+        xa_sys_err(st, concat("label ", l, ": push depth differs from another path into it"))
+    }
+}
+
+/// Validate and define a routine-local NAME.* label, enforcing uniqueness, naming, and depth agreement.
+pub fn xa_sys_h_label(f: Val, st: Val) -> Val {
+    let l = xa_sys_lbl_op(nth(1, f));
+    let pfx = concat(nth(10, st), ".");
+    if (!((xa_list_len(f) == 2) && (!l.is_none()))) {
+        xa_sys_err(st, "label: expected (label \"name\")")
+    } else if (!(al_truthy(xa_sys_prefix_p(l, pfx)))) {
+        xa_sys_err(st, concat("label: local labels must start with ", pfx))
+    } else if al_truthy(xa_sys_gen_name_p(l, nth(10, st))) {
+        xa_sys_err(st, concat("label: ", l, " is reserved for generated labels (NAME.L<digits>)"))
+    } else if al_truthy(xa_sys_memq(l, nth(8, st))) {
+        xa_sys_err(st, concat("label: duplicate label ", l))
+    } else {
+        let st2 = xa_sys_label_depth(st, l);
+        if (nth(2, st2)).is_none() {
+            xa_sys_emit(xa_sys_st_set(xa_sys_st_set(st2, 8, cons(l, nth(8, st2))), 16, true), xa_sys_op1("label", l))
+        } else {
+            st2
+        }
+    }
+}
+
+/// (entry "name"): a second GLOBAL label at the current address (e.g. rt_b_null / rt_b_not share one body)
+pub fn xa_sys_h_entry(f: Val, st: Val) -> Val {
+    let l = xa_sys_lbl_op(nth(1, f));
+    if (!((xa_list_len(f) == 2) && (!l.is_none()))) {
+        xa_sys_err(st, "entry: expected (entry \"name\")")
+    } else if (l.len() == 0) {
+        xa_sys_err(st, "entry: the name may not be empty")
+    } else if al_truthy(nth(9, st)) {
+        xa_sys_err(st, "entry after a prologue is rejected (an alias would enter the frame code without a frame)")
+    } else if al_truthy(xa_sys_contains_loop(l, ".", 0)) {
+        xa_sys_err(st, "entry: a global entry name may not contain '.'")
+    } else if al_truthy(xa_sys_memq(l, nth(8, st))) {
+        xa_sys_err(st, concat("entry: duplicate label ", l))
+    } else if (al_truthy(nth(16, st)) && (!(xa_sys_need_depth0(st, "entry")).is_none())) {
+        xa_sys_need_depth0(st, "entry")
+    } else {
+        xa_sys_emit(xa_sys_label_live(xa_sys_st_set(st, 8, cons(l, nth(8, st)))), xa_sys_op1("label", l))
+    }
+}
+
+/// steps (newest first) that name a label of this routine in ANY operand (jmp, jcc, call, lea-rip, mov-rrip, ...); used to keep
+/// frameless code before a prologue free of references into the framed region
+pub fn xa_sys_step_names_local_p(args: Val, nm: Val) -> Val {
+    if args.is_none() {
+        None
+    } else if (stringp(head(args)) && al_truthy(xa_sys_prefix_p(head(args), concat(nm, ".")))) {
+        true
+    } else {
+        xa_sys_step_names_local_p(tail(args), nm)
+    }
+}
+
+/// Detect any pre-prologue step referencing a local label so frameless prefixes stay straight-line.
+pub fn xa_sys_local_jump_before_p(steps: Val, nm: Val) -> Val {
+    if steps.is_none() {
+        None
+    } else if (pairp(head(steps)) && al_truthy(xa_sys_step_names_local_p(tail(head(steps)), nm))) {
+        true
+    } else {
+        xa_sys_local_jump_before_p(tail(steps), nm)
+    }
+}
+
+/// Validate and emit a GC-safe (prologue N RAW) frame setup, rejecting unsafe pre-prologue prefixes.
+pub fn xa_sys_h_prologue(f: Val, st: Val) -> Val {
+    let n = nth(1, f);
+    let raw = nth(2, f);
+    if (!((xa_list_len(f) == 3) && al_truthy(xa_sys_int_p(n)) && al_truthy(xa_sys_int_p(raw)))) {
+        xa_sys_err(st, "prologue: expected (prologue <nslots> <rawbytes>)")
+    } else if (!(nth(17, st) == 0)) {
+        xa_sys_err(st, "prologue: only valid at the top level of a routine (not inside if/while/loop)")
+    } else if (!(nth(9, st)).is_none()) {
+        xa_sys_err(st, "prologue must appear once (and not after frame-enter)")
+    } else if (!(tail(nth(8, st))).is_none()) {
+        xa_sys_err(st, "prologue: no label or entry may precede it (frameless code before the prologue must be straight-line)")
+    } else if (!(nth(15, st) == 0)) {
+        xa_sys_err(st, "prologue: needs an empty push stack")
+    } else if al_truthy(xa_sys_local_jump_before_p(nth(0, st), nth(10, st))) {
+        xa_sys_err(st, "prologue: a jump, call or address-of a local label before the prologue could skip it")
+    } else if (!(xa_sys_clobber_bad(nth(4, st), st)).is_none()) {
+        xa_sys_err(st, "prologue: the frameless prefix writes a callee-saved register without (clobbers ...) (the prologue would save the modified value)")
+    } else if al_truthy(nth(xa_sys_slot_rbpuse(), st)) {
+        xa_sys_err(st, "prologue: the frameless prefix addresses memory through rbp (the caller's frame; unchecked)")
+    } else if ((n < 3) || (n > 4096)) {
+        xa_sys_err(st, "prologue: nslots must be in 3..4096")
+    } else if ((raw < 0) || (raw > 1048576) || (!(al_mod(raw, 8) == 0))) {
+        xa_sys_err(st, "prologue: rawbytes must be a multiple of 8 in 0..1048576")
+    } else {
+        xa_sys_emit(xa_sys_st_set(xa_sys_st_set(xa_sys_st_set(st, 9, true), 14, ((8 * (n + 1)) + raw)), 18, -40), vec![sym("pro"), n, raw])
+    }
+}
+
+/// (frame-enter N): the leaf frame  push rbp; mov rbp,rsp; sub rsp,N  (no saved registers, no GC marker);
+/// rbp-relative accesses must hit -N .. -8. Left with (frame-leave).
+pub fn xa_sys_h_frame_enter(f: Val, st: Val) -> Val {
+    let n = nth(1, f);
+    if (!((xa_list_len(f) == 2) && al_truthy(xa_sys_int_p(n)))) {
+        xa_sys_err(st, "frame-enter: expected (frame-enter <bytes>)")
+    } else if (!(xa_list_len(nth(0, st)) == 1)) {
+        xa_sys_err(st, "frame-enter must be the first statement (and appear once)")
+    } else if ((n < 8) || (n > 1048576) || (!(al_mod(n, 8) == 0))) {
+        xa_sys_err(st, "frame-enter: bytes must be a multiple of 8 in 8..1048576")
+    } else {
+        xa_sys_emit(xa_sys_emit(xa_sys_emit(xa_sys_st_set(xa_sys_st_set(xa_sys_st_set(st, 9, true), 14, n), 18, -8), xa_sys_op1("push", 5)), xa_sys_op2("mov-rr", 5, 4)), xa_sys_op2("sub-ri", 4, n))
+    }
+}
+
+/// Validate and emit the leaf-frame teardown (mov rsp,rbp; pop rbp; ret) matching frame-enter.
+pub fn xa_sys_h_frame_leave(f: Val, st: Val) -> Val {
+    if (!(xa_list_len(f) == 1)) {
+        xa_sys_err(st, "frame-leave: takes no operands")
+    } else if (!(nth(18, st) == -8)) {
+        xa_sys_err(st, "frame-leave without a frame-enter")
+    } else if (!(xa_sys_need_depth0(st, "frame-leave")).is_none()) {
+        xa_sys_need_depth0(st, "frame-leave")
+    } else {
+        xa_sys_dead(xa_sys_emit(xa_sys_emit(xa_sys_emit(xa_sys_st_set(st, 13, true), xa_sys_op2("mov-rr", 4, 5)), xa_sys_op1("pop", 5)), xa_sys_op0("ret")))
+    }
+}
+
+/// (alloca N dst): reserve N bytes of scratch below the frame and put its address in dst (the only way to take a
+/// stack address; the pointer's later use is NOT checked)
+pub fn xa_sys_h_alloca(f: Val, st: Val) -> Val {
+    let n = nth(1, f);
+    let d = xa_sys_r(nth(2, f), st);
+    if (!((xa_list_len(f) == 3) && al_truthy(xa_sys_int_p(n)) && (!d.is_none()))) {
+        xa_sys_err(st, "alloca: expected (alloca <bytes> <reg>)")
+    } else if (nth(9, st)).is_none() {
+        xa_sys_err(st, "alloca: only inside a frame (prologue / frame-enter)")
+    } else if ((d == 4) || (d == 5)) {
+        xa_sys_err(st, "alloca: the destination may not be rsp/rbp")
+    } else if ((n < 8) || (n > 1048576) || (!(al_mod(n, 8) == 0))) {
+        xa_sys_err(st, "alloca: bytes must be a multiple of 8 in 8..1048576")
+    } else {
+        xa_sys_emit(xa_sys_emit(xa_sys_written(st, d), xa_sys_op2("sub-ri", 4, n)), xa_sys_op2("mov-rr", d, 4))
+    }
+}
+
+/// (falls-into "name"): the routine intentionally continues into the next registered routine (no code emitted)
+pub fn xa_sys_h_falls_into(f: Val, st: Val) -> Val {
+    if (!((xa_list_len(f) == 2) && stringp(nth(1, f)))) {
+        xa_sys_err(st, "falls-into: expected (falls-into \"name\")")
+    } else if al_truthy(nth(9, st)) {
+        xa_sys_err(st, "falls-into in a routine with a frame")
+    } else if (!(xa_sys_need_depth0(st, "falls-into")).is_none()) {
+        xa_sys_need_depth0(st, "falls-into")
+    } else {
+        xa_sys_dead(xa_sys_st_set(xa_sys_emit(st, vec![sym("falls"), nth(1, f)]), xa_sys_slot_falls(), nth(1, f)))
+    }
+}
+
+/// Bind a fresh local alias name to an existing hardware register in the Alien-S environment.
+pub fn xa_sys_h_reg(f: Val, st: Val) -> Val {
+    let nm = xa_sys_sym_name(nth(1, f));
+    let r = xa_sys_r(nth(2, f), st);
+    if ((xa_list_len(f) == 3) && (!nm.is_none()) && xa_sys_reg_num(nm).is_none() && (!r.is_none()) && (xa_sys_env_find(nth(3, st), nm)).is_none()) {
+        xa_sys_st_set(st, 3, cons(vec![nm, r], nth(3, st)))
+    } else {
+        xa_sys_err(st, "reg: expected (reg <new-name> <register>)")
+    }
+}
+
+/// (extern "name" gc|nogc|fatal): declare an external routine's ABI BEFORE its first use. gc is conservative;
+/// nogc/fatal are claims that xa-sys-selftest verifies against the emitted runtime for every registered routine.
+pub fn xa_sys_h_extern(f: Val, st: Val) -> Val {
+    let g = xa_sys_sym_name(nth(2, f));
+    if (!(nth(17, st) == 0)) {
+        xa_sys_err(st, "extern: only valid at the top level of a routine (not inside if/while/loop)")
+    } else if (!((xa_list_len(f) == 3) && stringp(nth(1, f)) && al_truthy(xa_sys_memq(g, vec!["gc", "nogc", "fatal"])))) {
+        xa_sys_err(st, "extern: expected (extern \"name\" gc|nogc|fatal)")
+    } else if (!(xa_sys_abi_static(nth(1, f))).is_none()) {
+        xa_sys_err(st, concat("extern: ", nth(1, f), " already has a known ABI"))
+    } else if al_truthy(xa_sys_local_p(nth(1, f), st)) {
+        xa_sys_err(st, "extern: a local label cannot be declared extern")
+    } else if (!(xa_sys_abi_extern(nth(1, f), nth(12, st))).is_none()) {
+        xa_sys_err(st, concat("extern: ", nth(1, f), " is already declared"))
+    } else if al_truthy(xa_sys_memq(nth(1, f), nth(7, st))) {
+        xa_sys_err(st, concat("extern: ", nth(1, f), " must be declared before its first use"))
+    } else {
+        xa_sys_st_set(st, 12, cons(vec![nth(1, f), g], nth(12, st)))
+    }
+}
+
+/// Escape hatch emitting a whitelisted straight-line IR op through the full Alien-S safety checker.
+pub fn xa_sys_h_raw(f: Val, st: Val) -> Val {
+    let r = nth(1, f);
+    let mn = (if (xa_list_len(f) == 2) { xa_sys_head(r) } else { None });
+    if mn.is_none() {
+        xa_sys_err(st, "raw: expected (raw (<ir-op> operand...))")
+    } else if (xa_sys_spec(mn).is_none() || (mn == "call-r") || (mn == "jmp-r")) {
+        xa_sys_err(st, concat("raw: op ", mn, " is not allowed (control flow, labels and ops the checker cannot analyse are rejected)"))
+    } else {
+        xa_sys_emit_op("raw", mn, tail(r), st)
+    }
+}
+
+/// ---- structured control flow (mutually recursive with xa-sys-forms) ----
+/// Emit an unconditional internal jump used when lowering structured Alien-S control flow.
+pub fn xa_sys_jmp_to(l: Val, st: Val) -> Val {
+    xa_sys_emit(st, xa_sys_op1("jmp", l))
+}
+
+/// Emit a compiler-generated label used when lowering structured Alien-S if/while/loop constructs.
+pub fn xa_sys_lbl_at(l: Val, st: Val) -> Val {
+    xa_sys_emit(st, xa_sys_op1("label", l))
+}
+
+/// Emit an inverted conditional branch to skip an Alien-S if-arm or exit a while-loop.
+pub fn xa_sys_jcc_inv(c: Val, l: Val, st: Val) -> Val {
+    xa_sys_emit(st, xa_sys_op2("jcc", xa_sys_cc_inv(xa_sys_head(c)), l))
+}
+
+/// Validate structured control-flow comparison shapes (cc A B), rejecting flag-only ovf.
+pub fn xa_sys_cond_ok_p(c: Val) -> Val {
+    ((xa_list_len(c) == 3) && ((!xa_sys_cc(xa_sys_head(c)).is_none()) && (!(xa_sys_head(c) == "ovf"))))
+}
+
+/// Lower a structured (cc A B) comparison condition into cmp-rr or cmp-ri.
+pub fn xa_sys_emit_cond(c: Val, st: Val) -> Val {
+    if al_truthy(xa_sys_cond_ok_p(c)) {
+        xa_sys_h_arith("cmp-rr", "cmp-ri", None, cons(sym("cmp"), tail(c)), st)
+    } else {
+        xa_sys_err(st, "bad condition: expected (eq|ne|ult|uge|ule|ugt|lt|ge|le|gt A B)")
+    }
+}
+
+/// Validate that an Alien-S (if cond (then ...) [(else ...)]) form has well-formed arm wrappers.
+pub fn xa_sys_if_shape_ok_p(f: Val) -> Val {
+    let th = nth(2, f);
+    let el = nth(3, f);
+    let n = xa_list_len(f);
+    ((n >= 3) && ((n <= 4) && ((xa_sys_head(th) == "then") && ((n == 3) || (xa_sys_head(el) == "else")))))
+}
+
+/// merge the two arms of an if: unreachable arms do not contribute a depth
+pub fn xa_sys_if_merge(st: Val, r1: Val, d1: Val, r2: Val, d2: Val, d0: Val) -> Val {
+    if (al_truthy(r1) && al_truthy(r2)) {
+        if (d1 == d2) {
+            xa_sys_st_set(xa_sys_st_set(st, 16, true), 15, d1)
+        } else {
+            xa_sys_err(st, "if: the arms leave different push depths")
+        }
+    } else if al_truthy(r1) {
+        xa_sys_st_set(xa_sys_st_set(st, 16, true), 15, d1)
+    } else if al_truthy(r2) {
+        xa_sys_st_set(xa_sys_st_set(st, 16, true), 15, d2)
+    } else {
+        xa_sys_st_set(xa_sys_st_set(st, 16, None), 15, d0)
+    }
+}
+
+/// Lower a nested statement block while incrementing/restoring nesting depth to guard top-level-only ops.
+pub fn xa_sys_arm(forms: Val, st: Val) -> Val {
+    let n0 = nth(17, st);
+    xa_sys_st_set(xa_sys_forms(forms, xa_sys_st_set(st, 17, (n0 + 1))), 17, n0)
+}
+
+/// Lower structured Alien-S (if ...) with generated labels and merged push-depth/reachability tracking.
+pub fn xa_sys_h_if(f: Val, st0: Val) -> Val {
+    if (xa_sys_if_shape_ok_p(f).is_none() || (xa_sys_cond_ok_p(nth(1, f))).is_none()) {
+        xa_sys_err(st0, "if: expected (if (cc a b) (then stmt...) [(else stmt...)])")
+    } else {
+        let c = nth(1, f);
+        let n = nth(1, st0);
+        let d0 = nth(15, st0);
+        let lend = xa_sys_gen_label(st0, n);
+        let lelse = xa_sys_gen_label(st0, (n + 1));
+        let has_else = (xa_list_len(f) == 4);
+        let st1 = xa_sys_st_set(st0, 1, (n + 2));
+        let st2 = xa_sys_emit_cond(c, st1);
+        let st3 = xa_sys_jcc_inv(c, (if al_truthy(has_else) { lelse } else { lend }), st2);
+        let st4 = xa_sys_arm(tail(nth(2, f)), st3);
+        if al_truthy(has_else) {
+            let r1 = nth(16, st4);
+            let d1 = nth(15, st4);
+            let st5 = xa_sys_st_set(xa_sys_st_set((if al_truthy(r1) { xa_sys_jmp_to(lend, st4) } else { st4 }), 15, d0), 16, true);
+            let st6 = xa_sys_lbl_at(lelse, st5);
+            let st7 = xa_sys_arm(tail(nth(3, f)), st6);
+            xa_sys_if_merge(xa_sys_lbl_at(lend, st7), r1, d1, nth(16, st7), nth(15, st7), d0)
+        } else {
+            xa_sys_if_merge(xa_sys_lbl_at(lend, st4), nth(16, st4), nth(15, st4), true, d0, d0)
+        }
+    }
+}
+
+/// loop stack entry: (break-label continue-label entry-depth exit-depth broke)
+pub fn xa_sys_push_loop(st: Val, brk: Val, cont: Val, exit0: Val) -> Val {
+    xa_sys_st_set(st, 6, cons(vec![brk, cont, nth(15, st), exit0, None], nth(6, st)))
+}
+
+/// Tail-recursively replace one field in the active loop descriptor tuple.
+pub fn xa_sys_loop_upd_loop(xs: Val, i: Val, v: Val, k: Val, acc: Val) -> Val {
+    if (k == i) {
+        xa_sys_revapp(acc, cons(v, tail(xs)))
+    } else {
+        xa_sys_loop_upd_loop(tail(xs), i, v, (k + 1), cons(head(xs), acc))
+    }
+}
+
+/// Update one field of the innermost active loop descriptor on the Alien-S loop stack.
+pub fn xa_sys_loop_upd(st: Val, i: Val, v: Val) -> Val {
+    xa_sys_st_set(st, 6, cons(xa_sys_loop_upd_loop(head(nth(6, st)), i, v, 0, None), tail(nth(6, st))))
+}
+
+/// leave a loop: the body end (if reachable) must be balanced; the state after the loop is its exit state
+pub fn xa_sys_pop_loop(st: Val, kind: Val) -> Val {
+    let top = head(nth(6, st));
+    let entry = nth(2, top);
+    let st1 = (if (al_truthy(nth(16, st)) && (!(nth(15, st) == entry))) { xa_sys_err(st, "loop body leaves a net push/pop") } else { st });
+    let st2 = xa_sys_st_set(st1, 6, tail(nth(6, st1)));
+    if (kind == "while") {
+        xa_sys_st_set(xa_sys_st_set(st2, 16, true), 15, entry)
+    } else {
+        xa_sys_st_set(xa_sys_st_set(st2, 16, nth(4, top)), 15, (if al_truthy(nth(4, top)) { nth(3, top) } else { entry }))
+    }
+}
+
+/// Lower structured Alien-S (while (cc A B) ...) with balanced push-depth checking.
+pub fn xa_sys_h_while(f: Val, st0: Val) -> Val {
+    if ((xa_list_len(f) < 2) || (xa_sys_cond_ok_p(nth(1, f))).is_none()) {
+        xa_sys_err(st0, "while: expected (while (cc a b) stmt...)")
+    } else {
+        let c = nth(1, f);
+        let n = nth(1, st0);
+        let ltop = xa_sys_gen_label(st0, n);
+        let lend = xa_sys_gen_label(st0, (n + 1));
+        let st1 = xa_sys_lbl_at(ltop, xa_sys_st_set(st0, 1, (n + 2)));
+        let st2 = xa_sys_jcc_inv(c, lend, xa_sys_emit_cond(c, st1));
+        let st3 = xa_sys_arm(tail(tail(f)), xa_sys_push_loop(st2, lend, ltop, nth(15, st2)));
+        let st4 = xa_sys_lbl_at(lend, xa_sys_jmp_to(ltop, st3));
+        xa_sys_pop_loop(st4, "while")
+    }
+}
+
+/// Lower infinite Alien-S (loop ...) whose post-loop reachability depends on break/break-if exits.
+pub fn xa_sys_h_loop(f: Val, st0: Val) -> Val {
+    let n = nth(1, st0);
+    let ltop = xa_sys_gen_label(st0, n);
+    let lend = xa_sys_gen_label(st0, (n + 1));
+    let st1 = xa_sys_lbl_at(ltop, xa_sys_st_set(st0, 1, (n + 2)));
+    let st2 = xa_sys_arm(tail(f), xa_sys_push_loop(st1, lend, ltop, None));
+    let st3 = xa_sys_lbl_at(lend, xa_sys_jmp_to(ltop, st2));
+    xa_sys_pop_loop(st3, "loop")
+}
+
+/// record a loop exit at the current depth; all exits of one loop must agree
+pub fn xa_sys_note_exit(st: Val, what: Val) -> Val {
+    let top = head(nth(6, st));
+    let ex = nth(3, top);
+    if (al_truthy(ex) && (!(ex == nth(15, st)))) {
+        xa_sys_err(st, concat(what, ": push depth differs from the other exits of the loop"))
+    } else {
+        xa_sys_loop_upd(xa_sys_loop_upd(st, 3, nth(15, st)), 4, true)
+    }
+}
+
+/// Lower (break) and (continue) against the innermost loop while enforcing consistent exit/entry push depths.
+pub fn xa_sys_h_break(idx: Val, f: Val, st: Val) -> Val {
+    if (!(xa_list_len(f) == 1)) {
+        xa_sys_err(st, concat(xa_sys_head(f), ": takes no operands"))
+    } else if (nth(6, st)).is_none() {
+        xa_sys_err(st, concat(xa_sys_head(f), ": outside of a loop"))
+    } else if ((idx == 1) && (!(nth(15, st) == nth(2, head(nth(6, st)))))) {
+        xa_sys_err(st, "continue: push depth differs from the loop entry")
+    } else if (idx == 1) {
+        xa_sys_dead(xa_sys_jmp_to(nth(1, head(nth(6, st))), st))
+    } else {
+        let st1 = xa_sys_note_exit(st, "break");
+        xa_sys_dead(xa_sys_jmp_to(nth(0, head(nth(6, st))), st1))
+    }
+}
+
+/// Lower conditional loop exit (break-if (cc A B)) and record its push depth on the loop descriptor.
+pub fn xa_sys_h_break_if(f: Val, st: Val) -> Val {
+    if ((!(xa_list_len(f) == 2)) || (xa_sys_cond_ok_p(nth(1, f))).is_none()) {
+        xa_sys_err(st, "break-if: expected (break-if (cc a b))")
+    } else if (nth(6, st)).is_none() {
+        xa_sys_err(st, "break-if: outside of a loop")
+    } else {
+        let st1 = xa_sys_note_exit(st, "break-if");
+        xa_sys_emit(xa_sys_emit_cond(nth(1, f), st1), xa_sys_op2("jcc", xa_sys_cc(xa_sys_head(nth(1, f))), nth(0, head(nth(6, st)))))
+    }
+}
+
+/// Primary Alien-S statement dispatcher covering assignments, stores, atomics, ALU, shifts, and multiplies.
+pub fn xa_sys_form_a(h: Val, f: Val, st: Val) -> Val {
+    if (h == "set") {
+        xa_sys_h_set(f, st)
+    } else if (h == "store64") {
+        xa_sys_h_store("mov-mr", f, st)
+    } else if (h == "store8") {
+        xa_sys_h_store("mov-mr8", f, st)
+    } else if (h == "store32") {
+        xa_sys_h_store("mov-mr32", f, st)
+    } else if (h == "lock-xadd") {
+        xa_sys_h_store("lock-xadd-mr", f, st)
+    } else if (h == "lock-xchg") {
+        xa_sys_h_store("lock-xchg-mr", f, st)
+    } else if (h == "lock-cmpxchg") {
+        xa_sys_h_store("lock-cmpxchg-mr", f, st)
+    } else if (h == "tls-store") {
+        xa_sys_h_tls_store(f, st)
+    } else if (h == "store64x") {
+        xa_sys_h_store_idx("mov-xr64", f, st)
+    } else if (h == "store8x") {
+        xa_sys_h_store_idx("mov-xr8", f, st)
+    } else if (h == "store32x") {
+        xa_sys_h_store_idx("mov-xr32", f, st)
+    } else if (h == "add") {
+        xa_sys_h_arith("add-rr", "add-ri", true, f, st)
+    } else if (h == "sub") {
+        xa_sys_h_arith("sub-rr", "sub-ri", true, f, st)
+    } else if (h == "and") {
+        xa_sys_h_arith("and-rr", "and-ri", true, f, st)
+    } else if (h == "or") {
+        xa_sys_h_arith("or-rr", "or-ri", true, f, st)
+    } else if (h == "xor") {
+        xa_sys_h_arith("xor-rr", "xor-ri", true, f, st)
+    } else if (h == "cmp") {
+        xa_sys_h_arith("cmp-rr", "cmp-ri", None, f, st)
+    } else if (h == "test") {
+        xa_sys_h_arith("test-rr", "test-ri", None, f, st)
+    } else if (h == "shl") {
+        xa_sys_h_shift("shl-ri", f, st)
+    } else if (h == "shr") {
+        xa_sys_h_shift("shr-ri", f, st)
+    } else if (h == "sar") {
+        xa_sys_h_shift("sar-ri", f, st)
+    } else if (h == "mul") {
+        xa_sys_h_mul(f, st)
+    } else if (h == "mul3") {
+        xa_sys_h_mul3(f, st)
+    } else {
+        xa_sys_form_b(h, f, st)
+    }
+}
+
+/// Secondary Alien-S statement dispatcher covering unary ops, wide mul/div, syscall, cmov, stack, and indirect calls.
+pub fn xa_sys_form_b(h: Val, f: Val, st: Val) -> Val {
+    if (h == "bswap32") {
+        xa_sys_h_reg1("bswap32", f, st)
+    } else if (h == "ror32") {
+        xa_sys_h_ror32(f, st)
+    } else if (h == "neg") {
+        xa_sys_h_reg1("neg-r", f, st)
+    } else if (h == "not") {
+        xa_sys_h_reg1("not-r", f, st)
+    } else if (h == "shl-cl") {
+        xa_sys_h_reg1("shl-rcl", f, st)
+    } else if (h == "shr-cl") {
+        xa_sys_h_reg1("shr-rcl", f, st)
+    } else if (h == "sar-cl") {
+        xa_sys_h_reg1("sar-rcl", f, st)
+    } else if (h == "mul-wide") {
+        xa_sys_h_reg1("mul-r", f, st)
+    } else if (h == "imul-wide") {
+        xa_sys_h_reg1("imul-r", f, st)
+    } else if (h == "div") {
+        xa_sys_h_reg1("div-r", f, st)
+    } else if (h == "idiv") {
+        xa_sys_h_reg1("idiv-r", f, st)
+    } else if (h == "cqo") {
+        xa_sys_h_reg0("cqo", f, st)
+    } else if (h == "rep-movsb") {
+        xa_sys_h_reg0("rep-movsb", f, st)
+    } else if (h == "adc") {
+        xa_sys_h_reg2("adc-rr", f, st)
+    } else if (h == "sbb") {
+        xa_sys_h_reg2("sbb-rr", f, st)
+    } else if (h == "syscall") {
+        xa_sys_h_reg0("syscall", f, st)
+    } else if (h == "mov32") {
+        xa_sys_h_reg2("mov-rr32", f, st)
+    } else if (h == "cmov") {
+        xa_sys_h_cmov(f, st)
+    } else if (h == "push") {
+        xa_sys_h_pushpop("push", f, st)
+    } else if (h == "pop") {
+        xa_sys_h_pushpop("pop", f, st)
+    } else if (h == "call-r") {
+        xa_sys_h_indirect("call-r", f, st)
+    } else if (h == "jump-r") {
+        xa_sys_h_indirect("jmp-r", f, st)
+    } else {
+        xa_sys_form_c(h, f, st)
+    }
+}
+
+/// Tertiary Alien-S statement dispatcher covering direct calls/jumps, labels, frames, externs, and raw ops.
+pub fn xa_sys_form_c(h: Val, f: Val, st: Val) -> Val {
+    if (h == "jump") {
+        xa_sys_h_call("jmp", f, st)
+    } else if (h == "tail-call") {
+        xa_sys_h_tail_call(f, st)
+    } else if (h == "call") {
+        xa_sys_h_call("call", f, st)
+    } else if (h == "jump-if") {
+        xa_sys_h_jump_if(f, st)
+    } else if (h == "label") {
+        xa_sys_h_label(f, st)
+    } else if (h == "entry") {
+        xa_sys_h_entry(f, st)
+    } else if (h == "ret") {
+        xa_sys_h_ret(f, st)
+    } else if (h == "prologue") {
+        xa_sys_h_prologue(f, st)
+    } else if (h == "epilogue") {
+        xa_sys_h_epilogue(f, st)
+    } else if (h == "frame-enter") {
+        xa_sys_h_frame_enter(f, st)
+    } else if (h == "frame-leave") {
+        xa_sys_h_frame_leave(f, st)
+    } else if (h == "alloca") {
+        xa_sys_h_alloca(f, st)
+    } else if (h == "falls-into") {
+        xa_sys_h_falls_into(f, st)
+    } else if (h == "epilogue-tail") {
+        xa_sys_h_epilogue_tail(f, st)
+    } else if (h == "reg") {
+        xa_sys_h_reg(f, st)
+    } else if (h == "extern") {
+        xa_sys_h_extern(f, st)
+    } else if (h == "raw") {
+        xa_sys_h_raw(f, st)
+    } else {
+        xa_sys_form_d(h, f, st)
+    }
+}
+
+/// Structured control-flow dispatcher for Alien-S if, while, loop, break, continue, and break-if.
+pub fn xa_sys_form_d(h: Val, f: Val, st: Val) -> Val {
+    if (h == "if") {
+        xa_sys_h_if(f, st)
+    } else if (h == "while") {
+        xa_sys_h_while(f, st)
+    } else if (h == "loop") {
+        xa_sys_h_loop(f, st)
+    } else if (h == "break") {
+        xa_sys_h_break(0, f, st)
+    } else if (h == "continue") {
+        xa_sys_h_break(1, f, st)
+    } else if (h == "break-if") {
+        xa_sys_h_break_if(f, st)
+    } else {
+        xa_sys_err(st, concat("unknown Alien-S op: ", (if h.is_none() { "?" } else { h })))
+    }
+}
+
+/// Validate statement shape and reachability before dispatching an Alien-S form.
+pub fn xa_sys_form(f: Val, st: Val) -> Val {
+    let h = xa_sys_head(f);
+    if h.is_none() {
+        xa_sys_err(st, "bad statement: expected (op args...)")
+    } else if ((nth(16, st)).is_none() && (!(h == "label")) && (!(h == "entry"))) {
+        xa_sys_err(st, "unreachable statement after a terminator (ret/jump/tail-call/epilogue/break/continue/fatal call)")
+    } else {
+        xa_sys_form_a(h, f, st)
+    }
+}
+
+/// Sequentially lower a list of Alien-S statements, short-circuiting on the first recorded error.
+pub fn xa_sys_forms(fs: Val, st: Val) -> Val {
+    if (fs.is_none() || (!(nth(2, st)).is_none())) {
+        st
+    } else {
+        xa_sys_forms(tail(fs), xa_sys_form(head(fs), st))
+    }
+}
+
+/// ---- routine header + finalisation ----
+/// Check whether a hardware register is already bound to an earlier Alien-S parameter alias.
+pub fn xa_sys_params_reg_used(env: Val, r: Val) -> Val {
+    if env.is_none() {
+        None
+    } else if (nth(1, head(env)) == r) {
+        true
+    } else {
+        xa_sys_params_reg_used(tail(env), r)
+    }
+}
+
+/// Validate and build the initial parameter-to-register alias map with distinct registers and names.
+pub fn xa_sys_params(ps: Val, env: Val) -> Val {
+    if ps.is_none() {
+        env
+    } else if stringp(env) {
+        env
+    } else {
+        let p = head(ps);
+        let nm = (if (pairp(p) && (xa_list_len(p) == 2)) { xa_sys_sym_name(nth(0, p)) } else { None });
+        let r = (if nm.is_none() { None } else { xa_sys_reg_num(xa_sys_sym_name(nth(1, p))) });
+        if (nm.is_none() || r.is_none()) {
+            "params: expected ((name reg) ...) with a valid register name"
+        } else if (!xa_sys_reg_num(nm).is_none()) {
+            concat("params: local name shadows a machine register: ", nm)
+        } else if (!(xa_sys_env_find(env, nm)).is_none()) {
+            concat("params: duplicate local ", nm)
+        } else if al_truthy(xa_sys_params_reg_used(env, r)) {
+            concat("params: two locals are bound to the same register (", nm, ")")
+        } else {
+            xa_sys_params(tail(ps), cons(vec![nm, r], env))
+        }
+    }
+}
+
+/// Convert a list of register symbols in (clobbers ...) into validated hardware register numbers.
+pub fn xa_sys_reg_list(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else if xa_sys_reg_num(xa_sys_sym_name(head(xs))).is_none() {
+        None
+    } else {
+        xa_sys_reg_list(tail(xs), cons(xa_sys_reg_num(xa_sys_sym_name(head(xs))), acc))
+    }
+}
+
+/// Identify x86-64 callee-saved / runtime-pinned registers (rbx, rsp, rbp, r12-r15).
+pub fn xa_sys_callee_saved_p(r: Val) -> Val {
+    ((r == 3) || ((r == 4) || ((r == 5) || ((r >= 12) && (r <= 15)))))
+}
+
+/// Detect whether a (clobbers ...) register list mistakenly names caller-saved registers.
+pub fn xa_sys_caller_saved_any(rs: Val) -> Val {
+    if rs.is_none() {
+        None
+    } else if al_truthy(xa_sys_callee_saved_p(head(rs))) {
+        xa_sys_caller_saved_any(tail(rs))
+    } else {
+        true
+    }
+}
+
+/// leading attribute forms (result r) (clobbers r...) (may-gc); returns (state body), or (message) on error
+pub fn xa_sys_attrs(fs: Val, st: Val) -> Val {
+    let h = (if fs.is_none() { None } else { xa_sys_head(head(fs)) });
+    if (h == "may-gc") {
+        xa_sys_attrs(tail(fs), xa_sys_st_set(st, 5, true))
+    } else if (h == "result") {
+        if ((xa_list_len(head(fs)) == 2) && (!(xa_sys_reg_num(xa_sys_sym_name(nth(1, head(fs))))).is_none())) {
+            xa_sys_attrs(tail(fs), st)
+        } else {
+            cons("result: bad register name", None)
+        }
+    } else if (h == "clobbers") {
+        let rs = xa_sys_reg_list(tail(head(fs)), None);
+        if (rs.is_none() && pairp(tail(head(fs)))) {
+            cons("clobbers: bad register name", None)
+        } else if al_truthy(xa_sys_caller_saved_any(rs)) {
+            cons("clobbers: caller-saved registers are always writable; list only rbx rsp rbp r12-r15", None)
+        } else {
+            xa_sys_attrs(tail(fs), xa_sys_st_set(st, 11, xa_sys_revapp(rs, nth(11, st))))
+        }
+    } else {
+        vec![st, fs]
+    }
+}
+
+/// Find the first modified callee-saved register not permitted by (clobbers ...) or a GC prologue.
+pub fn xa_sys_clobber_bad(ws: Val, st: Val) -> Val {
+    if ws.is_none() {
+        None
+    } else if (al_truthy(xa_sys_callee_saved_p(head(ws))) && (!(al_truthy(xa_sys_memq(head(ws), nth(11, st))))) && (!(al_truthy(nth(9, st)) && ((head(ws) == 3) || (head(ws) == 14) || (head(ws) == 15))))) {
+        head(ws)
+    } else {
+        xa_sys_clobber_bad(tail(ws), st)
+    }
+}
+
+/// Find the first referenced target label neither defined locally nor declared via ABI/extern.
+pub fn xa_sys_undef_target(us: Val, defs: Val) -> Val {
+    if us.is_none() {
+        None
+    } else if al_truthy(xa_sys_memq(head(us), defs)) {
+        xa_sys_undef_target(tail(us), defs)
+    } else {
+        head(us)
+    }
+}
+
+/// Run end-of-routine Alien-S checks (clobbers, targets, epilogue, push depth, non-falloff) and return steps.
+pub fn xa_sys_finish(st: Val) -> Val {
+    let bad = xa_sys_clobber_bad(nth(4, st), st);
+    let und = xa_sys_undef_target(nth(7, st), nth(8, st));
+    if (!(nth(2, st)).is_none()) {
+        vec!["err", nth(2, st)]
+    } else if (!bad.is_none()) {
+        vec!["err", concat("writes callee-saved register ", bad.to_string(), " without (clobbers ...)")]
+    } else if (!und.is_none()) {
+        vec!["err", concat("unknown call/jump target (declare it with (extern ...)): ", und)]
+    } else if (al_truthy(nth(9, st)) && (nth(13, st)).is_none()) {
+        vec!["err", "prologue without a matching (epilogue)"]
+    } else if (!(nth(15, st) == 0)) {
+        vec!["err", "unbalanced push/pop at the end of the routine"]
+    } else if al_truthy(nth(16, st)) {
+        vec!["err", "the routine can fall off its end (finish with ret/jump/tail-call/epilogue/epilogue-tail/jump-r or a fatal call)"]
+    } else {
+        vec!["ok", reverse(nth(0, st))]
+    }
+}
+
+/// Emit the routine entry label, lower the body statements, and finalize Alien-S validation.
+pub fn xa_sys_run(name_op: Val, attrs_res: Val) -> Val {
+    if stringp(head(attrs_res)) {
+        vec!["err", head(attrs_res)]
+    } else {
+        let st = head(attrs_res);
+        let st1 = xa_sys_emit(xa_sys_st_set(st, 8, vec![name_op]), xa_sys_op1("label", name_op));
+        xa_sys_finish(xa_sys_forms(nth(1, attrs_res), st1))
+    }
+}
+
+/// Reject empty routine names or names containing '.' which would confuse local-label prefixing.
+pub fn xa_sys_name_bad_p(nm: Val) -> Val {
+    al_or(xa_sys_contains_loop(nm, ".", 0), || (nm.len() == 0))
+}
+
+/// (xa-sys-compile name params forms) -> ("ok" steps) | ("err" message)
+/// the initial compile state; its length must equal xa-sys-state-size (asserted by the selftest)
+pub fn xa_sys_st0(name_op: Val, env: Val) -> Val {
+    vec![None, 0, None, (if stringp(env) { None } else { env }), None, None, None, None, None, None, name_op, None, None, None, None, 0, true, 0, None, None, None, None]
+}
+
+/// Compile and lint one Alien-S routine into ("ok" steps) or ("err" message) without touching accumulators.
+pub fn xa_sys_compile(name: Val, params: Val, forms: Val) -> Val {
+    let name_op = xa_sys_lbl_op(name);
+    let env = xa_sys_params(params, None);
+    let st0 = xa_sys_st0(name_op, env);
+    if name_op.is_none() {
+        vec!["err", "sys-fn: name must be a string"]
+    } else if al_truthy(xa_sys_name_bad_p(name_op)) {
+        vec!["err", "sys-fn: a routine name may not be empty or contain '.'"]
+    } else if stringp(env) {
+        vec!["err", env]
+    } else if (!al_truthy(xa_sys_proper_p(forms))) {
+        vec!["err", "sys-fn: malformed body"]
+    } else {
+        xa_sys_run(name_op, xa_sys_attrs(forms, st0))
+    }
+}
+
+/// Expand one Alien-S marker (pro/epi/epinr/falls) or raw IR step onto an xa-asm accumulator.
+pub fn xa_sys_apply_one(s: Val, acc: Val) -> Val {
+    if (head(s) == sym("pro")) {
+        xa_rt_pro_with(nth(1, s), nth(2, s), acc)
+    } else if (head(s) == sym("epi")) {
+        xa_rt_epi_onto(acc)
+    } else if (head(s) == sym("falls")) {
+        acc
+    } else if (head(s) == sym("epinr")) {
+        xa_asm(acc, mov_rm(15, 5, -32), mov_rm(14, 5, -24), mov_rm(3, 5, -16), mov_rr(4, 5), pop(5))
+    } else {
+        cons(s, acc)
+    }
+}
+
+/// Apply a validated list of lowered Alien-S steps onto an xa-asm instruction accumulator.
+pub fn xa_sys_apply(steps: Val, acc: Val) -> Val {
+    if steps.is_none() {
+        acc
+    } else {
+        xa_sys_apply(tail(steps), xa_sys_apply_one(head(steps), acc))
+    }
+}
+
+/// labels this routine defines must not already exist in ACC (second definition of the same routine name etc.)
+pub fn xa_sys_acc_dup(acc: Val, defs: Val) -> Val {
+    if acc.is_none() {
+        None
+    } else if ((head(head(acc)) == 0) && al_truthy(xa_sys_memq(nth(1, head(acc)), defs))) {
+        nth(1, head(acc))
+    } else {
+        xa_sys_acc_dup(tail(acc), defs)
+    }
+}
+
+/// Collect every label string defined in a lowered Alien-S step list for duplicate detection.
+pub fn xa_sys_step_labels(steps: Val, acc: Val) -> Val {
+    if steps.is_none() {
+        acc
+    } else if (head(head(steps)) == 0) {
+        xa_sys_step_labels(tail(steps), cons(nth(1, head(steps)), acc))
+    } else {
+        xa_sys_step_labels(tail(steps), acc)
+    }
+}
+
+/// (xa-sys-fn-onto NAME PARAMS BODY ACC): emit one Alien-S routine onto ACC (an `xa-asm` accumulator), so it is usable
+/// as a step inside (xa-asm acc ...). PARAMS/BODY are DATA ('(...) or quasiquote for computed names); a malformed
+/// routine raises a compile error naming the routine. (A function, not a macro: macro helper sets are capped at 10000
+/// source elements by the compiler's sandbox guard.)
+pub fn xa_sys_emit_routine(name: Val, params: Val, body: Val, acc: Val) -> Val {
+    let r = xa_sys_compile(name, params, body);
+    if (head(r) == "ok") {
+        let dup = xa_sys_acc_dup(acc, xa_sys_step_labels(nth(1, r), None));
+        if dup.is_none() {
+            xa_sys_apply(nth(1, r), acc)
+        } else {
+            panic!("{}", concat("xa-sys-fn ", name.to_string(), ": label already defined earlier: ", dup));
+        }
+    } else {
+        panic!("{}", concat("xa-sys-fn ", name.to_string(), ": ", nth(1, r)));
+    }
+}
+
+/// Emit cnt pushes of rax (= tag 7 nil) to zero-initialize large GC root frames.
+pub fn xa_rt_pro_loop(cnt: Val, acc: Val) -> Val {
+    if (cnt <= 0) {
+        acc
+    } else {
+        let buf = xa_asm(acc, push(0));
+        xa_rt_pro_loop((cnt - 1), buf)
+    }
+}
+
+/// Emit cnt compact push-imm 7 instructions to initialize small GC root slots to nil.
+pub fn xa_rt_pro_push7_loop(cnt: Val, acc: Val) -> Val {
+    if (cnt <= 0) {
+        acc
+    } else {
+        let buf = xa_asm(acc, push_i(7));
+        xa_rt_pro_push7_loop((cnt - 1), buf)
+    }
+}
+
+/// Initialize extra GC-traced stack frame slots with tagged nil (7) using inline pushes or rax.
+pub fn xa_rt_pro_slots(extra: Val, acc: Val) -> Val {
+    if (extra <= 0) {
+        acc
+    } else if (extra <= 4) {
+        xa_rt_pro_push7_loop(extra, acc)
+    } else {
+        let buf = xa_asm(acc, mov_ri(0, 7));
+        xa_rt_pro_loop(extra, buf)
+    }
+}
+
+/// Emit the standard Alien runtime GC-scannable frame prologue: push rbp, nslots tag, rbx/r14/r15, nil slots, and raw scratch.
+pub fn xa_rt_pro_with(nslots: Val, rawb: Val, acc: Val) -> Val {
+    let buf = xa_asm(acc, push(5));
+    let buf_2 = xa_asm(buf, mov_rr(5, 4));
+    let buf_3 = xa_asm(buf_2, push_i(nslots));
+    let buf_4 = xa_asm(buf_3, push(3));
+    let buf_5 = xa_asm(buf_4, push(14));
+    let buf_6 = xa_asm(buf_5, push(15));
+    let extra = (nslots - 3);
+    let buf_7 = xa_rt_pro_slots(extra, buf_6);
+    if (rawb > 0) {
+        xa_asm(buf_7, sub_ri(4, rawb))
+    } else {
+        buf_7
+    }
+}
+
+/// Emit the standard Alien runtime frame epilogue restoring r15/r14/rbx/rsp/rbp and returning.
+pub fn xa_rt_epi_onto(acc: Val) -> Val {
+    xa_asm(acc, mov_rm(15, 5, -32), mov_rm(14, 5, -24), mov_rm(3, 5, -16), mov_rr(4, 5), pop(5), ret())
+}
+
+/// Compare two equal-length strings right-to-left so label suffixes (e.g. .L123) diverge immediately.
+pub fn xa_str_cmp_rev(s1: Val, s2: Val, idx: Val) -> Val {
+    if (idx < 0) {
+        0
+    } else {
+        let c1 = al_at(s1, idx);
+        let c2 = al_at(s2, idx);
+        if (c1 < c2) {
+            -1
+        } else if (c1 > c2) {
+            1
+        } else {
+            xa_str_cmp_rev(s1, s2, al_wrap((idx - 1)))
+        }
+    }
+}
+
+/// Fast length-first, reverse-byte string comparator providing a total order for AVL symbol trees.
+pub fn xa_str_cmp(s1: Val, s2: Val) -> Val {
+    if (s1 == s2) {
+        0
+    } else {
+        let l1 = s1.len();
+        let l2 = s2.len();
+        if (l1 < l2) {
+            -1
+        } else if (l1 > l2) {
+            1
+        } else {
+            xa_str_cmp_rev(s1, s2, al_wrap((l1 - 1)))
+        }
+    }
+}
+
+/// Return the greater of two numbers (used for AVL subtree height maintenance).
+pub fn xa_max2(x: Val, y: Val) -> Val {
+    if (x > y) {
+        x
+    } else {
+        y
+    }
+}
+
+/// Insert or update a key-value entry in an immutable Stage-0 AVL map.
+pub fn xa_avl_put(k: Val, v: Val, tr: Val) -> Val {
+    map_put((if tr.is_none() { HashMap::new() } else { tr }), k, v)
+}
+
+/// Look up a string key in an AVL tree, returning (t . val) if present or nil if absent.
+pub fn xa_avl_get(k: Val, tr: Val) -> Val {
+    if tr.is_none() {
+        None
+    } else {
+        let v = tr.get(k);
+        if v.is_none() {
+            if tr.contains_key(k) {
+                cons(true, None)
+            } else {
+                None
+            }
+        } else {
+            cons(true, v)
+        }
+    }
+}
+
+/// Look up a key in a hash-map symbol table, returning (t . val) to disambiguate stored nil from absent.
+pub fn xa_sb_get(s: Val, sb: Val) -> Val {
+    if sb.is_none() {
+        None
+    } else {
+        let v = sb.get(s);
+        if v.is_none() {
+            if sb.contains_key(s) {
+                cons(true, None)
+            } else {
+                None
+            }
+        } else {
+            cons(true, v)
+        }
+    }
+}
+
+/// Insert or update a key in a hash-map symbol table, lazily allocating the map when nil.
+pub fn xa_sb_put(s: Val, v: Val, sb: Val) -> Val {
+    map_put((if sb.is_none() { HashMap::new() } else { sb }), s, v)
+}
+
+/// Non-consing lookup: returns the stored value directly (nil if absent).
+/// ONLY use on maps whose stored values are never nil (else absent vs nil is ambiguous).
+pub fn xa_sb_get_val(s: Val, sb: Val) -> Val {
+    if sb.is_none() {
+        None
+    } else {
+        sb.get(s)
+    }
+}
+
+/// Non-consing membership test.
+pub fn xa_sb_has_p(s: Val, sb: Val) -> Val {
+    if sb.is_none() {
+        None
+    } else {
+        sb.contains_key(s)
+    }
+}
+
+/// Look up a label's address/entry in the assembler label map, returning (t . val) or nil.
+pub fn xa_lbl_get(lbl: Val, ltbl: Val) -> Val {
+    if ltbl.is_none() {
+        None
+    } else {
+        let v = ltbl.get(lbl);
+        if v.is_none() {
+            if ltbl.contains_key(lbl) {
+                cons(true, None)
+            } else {
+                None
+            }
+        } else {
+            cons(true, v)
+        }
+    }
+}
+
+/// Record a label's address/entry in the assembler label map, lazily creating the map if nil.
+pub fn xa_lbl_put(lbl: Val, v: Val, ltbl: Val) -> Val {
+    map_put((if ltbl.is_none() { HashMap::new() } else { ltbl }), lbl, v)
+}
+
+/// Map x86-64 GPR number 0..15 to its 64-bit Intel/GAS register name (rax..r15).
+pub fn xa_reg_name(r: Val) -> Val {
+    match r {
+        0 => {
+            "rax"
+        }
+        1 => {
+            "rcx"
+        }
+        2 => {
+            "rdx"
+        }
+        3 => {
+            "rbx"
+        }
+        4 => {
+            "rsp"
+        }
+        5 => {
+            "rbp"
+        }
+        6 => {
+            "rsi"
+        }
+        7 => {
+            "rdi"
+        }
+        8 => {
+            "r8"
+        }
+        9 => {
+            "r9"
+        }
+        10 => {
+            "r10"
+        }
+        11 => {
+            "r11"
+        }
+        12 => {
+            "r12"
+        }
+        13 => {
+            "r13"
+        }
+        14 => {
+            "r14"
+        }
+        _ => {
+            "r15"
+        }
+    }
+}
+
+/// Map x86-64 GPR number 0..15 to its low 8-bit register name (al..r15b).
+pub fn xa_reg8_name(r: Val) -> Val {
+    match r {
+        0 => {
+            "al"
+        }
+        1 => {
+            "cl"
+        }
+        2 => {
+            "dl"
+        }
+        3 => {
+            "bl"
+        }
+        4 => {
+            "spl"
+        }
+        5 => {
+            "bpl"
+        }
+        6 => {
+            "sil"
+        }
+        7 => {
+            "dil"
+        }
+        8 => {
+            "r8b"
+        }
+        9 => {
+            "r9b"
+        }
+        10 => {
+            "r10b"
+        }
+        11 => {
+            "r11b"
+        }
+        12 => {
+            "r12b"
+        }
+        13 => {
+            "r13b"
+        }
+        14 => {
+            "r14b"
+        }
+        _ => {
+            "r15b"
+        }
+    }
+}
+
+/// Map x86-64 GPR number 0..15 to its 32-bit register name (eax..r15d).
+pub fn xa_reg32_name(r: Val) -> Val {
+    match r {
+        0 => {
+            "eax"
+        }
+        1 => {
+            "ecx"
+        }
+        2 => {
+            "edx"
+        }
+        3 => {
+            "ebx"
+        }
+        4 => {
+            "esp"
+        }
+        5 => {
+            "ebp"
+        }
+        6 => {
+            "esi"
+        }
+        7 => {
+            "edi"
+        }
+        8 => {
+            "r8d"
+        }
+        9 => {
+            "r9d"
+        }
+        10 => {
+            "r10d"
+        }
+        11 => {
+            "r11d"
+        }
+        12 => {
+            "r12d"
+        }
+        13 => {
+            "r13d"
+        }
+        14 => {
+            "r14d"
+        }
+        _ => {
+            "r15d"
+        }
+    }
+}
+
+/// Map x86-64 GPR number 0..15 to its 16-bit register name (ax..r15w).
+pub fn xa_reg16_name(r: Val) -> Val {
+    match r {
+        0 => {
+            "ax"
+        }
+        1 => {
+            "cx"
+        }
+        2 => {
+            "dx"
+        }
+        3 => {
+            "bx"
+        }
+        4 => {
+            "sp"
+        }
+        5 => {
+            "bp"
+        }
+        6 => {
+            "si"
+        }
+        7 => {
+            "di"
+        }
+        8 => {
+            "r8w"
+        }
+        9 => {
+            "r9w"
+        }
+        10 => {
+            "r10w"
+        }
+        11 => {
+            "r11w"
+        }
+        12 => {
+            "r12w"
+        }
+        13 => {
+            "r13w"
+        }
+        14 => {
+            "r14w"
+        }
+        _ => {
+            "r15w"
+        }
+    }
+}
+
+/// Format an XMM vector register index as its Intel/GAS name (xmm0..xmm15).
+pub fn xa_xmm_name(r: Val) -> Val {
+    concat("xmm", r.to_string())
+}
+
+/// Format a YMM AVX register index as its Intel/GAS name (ymm0..ymm15).
+pub fn xa_ymm_name(r: Val) -> Val {
+    concat("ymm", r.to_string())
+}
+
+/// Map a condition-code mnemonic string (o/b/e/l/g/...) to its 4-bit x86-64 opcode nibble 0..15.
+pub fn xa_cc_code(cc: Val) -> Val {
+    if (cc == "o") {
+        0
+    } else if (cc == "no") {
+        1
+    } else if (cc == "b") {
+        2
+    } else if (cc == "ae") {
+        3
+    } else if (cc == "e") {
+        4
+    } else if (cc == "ne") {
+        5
+    } else if (cc == "be") {
+        6
+    } else if (cc == "a") {
+        7
+    } else if (cc == "s") {
+        8
+    } else if (cc == "ns") {
+        9
+    } else if (cc == "l") {
+        12
+    } else if (cc == "ge") {
+        13
+    } else if (cc == "le") {
+        14
+    } else {
+        15
+    }
+}
+
+/// Format the low 8 bits of an integer as a two-character lowercase hex string via table slice.
+pub fn xa_hex_byte(b: Val) -> Val {
+    let u = (b & 255);
+    let off = al_wrap((u << 1));
+    (&"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff"[off..al_wrap((off + 2))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+}
+
+/// Format a 16-bit integer as four little-endian lowercase hex characters.
+pub fn xa_hex_u16(n: Val) -> Val {
+    let u = (n & 65535);
+    let b0 = (u & 255);
+    let b1 = (u >> 8);
+    concat(xa_hex_byte(b0), xa_hex_byte(b1))
+}
+
+/// Format a 32-bit integer as eight little-endian lowercase hex characters.
+pub fn xa_hex_u32(n: Val) -> Val {
+    let u = (n & 4294967295);
+    let lo = (u & 65535);
+    let hi = (u >> 16);
+    concat(xa_hex_u16(lo), xa_hex_u16(hi))
+}
+
+/// Format a 64-bit integer as sixteen little-endian lowercase hex characters.
+pub fn xa_hex_u64(n: Val) -> Val {
+    let lo = al_mod(n, 4294967296);
+    let diff = (n - lo);
+    let q = al_div(diff, 4294967296);
+    let hi = al_mod(q, 4294967296);
+    concat(xa_hex_u32(lo), xa_hex_u32(hi))
+}
+
+/// Build a hex string of cnt zero bytes using 8-byte chunks for fast padding.
+pub fn xa_hex_zeros_loop(cnt: Val, acc: Val) -> Val {
+    if (cnt <= 0) {
+        xa_join_rev(acc)
+    } else if (cnt >= 8) {
+        xa_hex_zeros_loop(al_wrap((cnt - 8)), cons("0000000000000000", acc))
+    } else {
+        xa_hex_zeros_loop(al_wrap((cnt - 1)), cons("00", acc))
+    }
+}
+
+/// Tail-recursively hex-encode bytes of an ASCII/raw string slice into a chunk accumulator.
+pub fn xa_hex_str_loop(s: Val, idx: Val, lim: Val, acc: Val) -> Val {
+    if (idx >= lim) {
+        xa_join_rev(acc)
+    } else {
+        let cc = al_at(s, idx);
+        xa_hex_str_loop(s, al_wrap((idx + 1)), lim, cons(xa_hex_byte(cc), acc))
+    }
+}
+
+/// Encode a raw byte string into lowercase hex for ELF hex output.
+pub fn xa_hex_ascii(s: Val) -> Val {
+    xa_hex_str_loop(s, 0, s.len(), None)
+}
+
+/// Pack 1 machine-code byte into a tagged fixnum chunk (byte count 1 in bits 56..63).
+pub fn xa_pk1(b0: Val) -> Val {
+    (72057594037927936 | (b0 & 255))
+}
+
+/// Pack 2 machine-code bytes little-endian into a single fixnum chunk (length 2 in high byte).
+pub fn xa_pk2(b0: Val, b1: Val) -> Val {
+    (144115188075855872 | ((b0 & 255) | al_wrap(((b1 & 255) << 8))))
+}
+
+/// Pack 3 machine-code bytes little-endian into a single fixnum chunk (length 3 in high byte).
+pub fn xa_pk3(b0: Val, b1: Val, b2: Val) -> Val {
+    (216172782113783808 | ((b0 & 255) | (al_wrap(((b1 & 255) << 8)) | al_wrap(((b2 & 255) << 16)))))
+}
+
+/// Pack 4 machine-code bytes little-endian into a single fixnum chunk (length 4 in high byte).
+pub fn xa_pk4(b0: Val, b1: Val, b2: Val, b3: Val) -> Val {
+    (288230376151711744 | ((b0 & 255) | (al_wrap(((b1 & 255) << 8)) | (al_wrap(((b2 & 255) << 16)) | al_wrap(((b3 & 255) << 24))))))
+}
+
+/// Pack 5 machine-code bytes little-endian into a single fixnum chunk (length 5 in high byte).
+pub fn xa_pk5(b0: Val, b1: Val, b2: Val, b3: Val, b4: Val) -> Val {
+    (360287970189639680 | ((b0 & 255) | (al_wrap(((b1 & 255) << 8)) | (al_wrap(((b2 & 255) << 16)) | (al_wrap(((b3 & 255) << 24)) | al_wrap(((b4 & 255) << 32)))))))
+}
+
+/// Pack 6 machine-code bytes little-endian into a single fixnum chunk (length 6 in high byte).
+pub fn xa_pk6(b0: Val, b1: Val, b2: Val, b3: Val, b4: Val, b5: Val) -> Val {
+    (432345564227567616 | ((b0 & 255) | (al_wrap(((b1 & 255) << 8)) | (al_wrap(((b2 & 255) << 16)) | (al_wrap(((b3 & 255) << 24)) | (al_wrap(((b4 & 255) << 32)) | al_wrap(((b5 & 255) << 40))))))))
+}
+
+/// Pack a little-endian 32-bit word into a 4-byte fixnum chunk (length 4 in bits 56..63).
+pub fn xa_pk_u32(n: Val) -> Val {
+    (288230376151711744 | (n & 4294967295))
+}
+
+/// Pack 1 prefix/opcode byte followed by a little-endian 32-bit word into a 5-byte fixnum chunk.
+pub fn xa_pk1_u32(b0: Val, n: Val) -> Val {
+    (360287970189639680 | ((b0 & 255) | al_wrap(((n & 4294967295) << 8))))
+}
+
+/// Pack 2 prefix/opcode bytes followed by a little-endian 32-bit word into a 6-byte fixnum chunk.
+pub fn xa_pk2_u32(b0: Val, b1: Val, n: Val) -> Val {
+    (432345564227567616 | ((b0 & 255) | (al_wrap(((b1 & 255) << 8)) | al_wrap(((n & 4294967295) << 16)))))
+}
+
+/// Pack 3 prefix/opcode/ModRM bytes followed by a little-endian 32-bit word into a 7-byte fixnum chunk.
+pub fn xa_pk3_u32(b0: Val, b1: Val, b2: Val, n: Val) -> Val {
+    (504403158265495552 | ((b0 & 255) | (al_wrap(((b1 & 255) << 8)) | (al_wrap(((b2 & 255) << 16)) | al_wrap(((n & 4294967295) << 24))))))
+}
+
+/// Emit a 64-bit little-endian integer as two 4-byte packed chunks onto the raw byte stream.
+pub fn xa_push_u64_raw(n: Val, acc: Val) -> Val {
+    if ((n >= 0) && (n <= 1152921504606846975)) {
+        let lo = (n & 4294967295);
+        let hi = (n >> 32);
+        cons(xa_pk_u32(hi), cons(xa_pk_u32(lo), acc))
+    } else {
+        let lo = al_mod(n, 4294967296);
+        let diff = (n - lo);
+        let q = al_div(diff, 4294967296);
+        let hi = al_mod(q, 4294967296);
+        let a1 = cons(xa_pk_u32(lo), acc);
+        cons(xa_pk_u32(hi), a1)
+    }
+}
+
+/// Emit cnt bytes of 0x90 NOP alignment padding using pre-packed 1..7-byte fixnum chunks.
+pub fn xa_push_nops_raw(cnt: Val, acc: Val) -> Val {
+    if (cnt <= 0) {
+        acc
+    } else if (cnt >= 7) {
+        xa_push_nops_raw(al_wrap((cnt - 7)), cons(545094505486913680, acc))
+    } else {
+        match cnt {
+            6 => {
+                cons(432504514802651280, acc)
+            }
+            5 => {
+                cons(360288591090323600, acc)
+            }
+            4 => {
+                cons(288230378577105040, acc)
+            }
+            3 => {
+                cons(216172782123258000, acc)
+            }
+            2 => {
+                cons(144115188075892880, acc)
+            }
+            _ => {
+                cons(72057594037928080, acc)
+            }
+        }
+    }
+}
+
+/// Test whether an integer fits in unsigned 32-bit range [0, 2^32 - 1] (enables shorter mov r32, imm32).
+pub fn xa_u32_fits(n: Val) -> Val {
+    ((n >= 0) && (n <= 4294967295))
+}
+
+/// Test whether an integer fits in signed 32-bit range [-2^31, 2^31 - 1].
+pub fn xa_i32_fits(n: Val) -> Val {
+    ((n >= -2147483648) && (n <= 2147483647))
+}
+
+/// Assert that a displacement, immediate, or branch offset fits in signed 32-bit range.
+pub fn xa_chk_i32(n: Val, ctx: Val) -> Val {
+    if al_truthy(xa_i32_fits(n)) {
+        n
+    } else {
+        panic!("{}", concat("32-bit immediate/disp/rel out of range: ", ctx));
+    }
+}
+
+/// Verifies a signed 32-bit relocation fits in `i32`, formatting the label name only on overflow to keep the hot path allocation-free.
+pub fn xa_chk_i32_lbl(n: Val, lbl: Val) -> Val {
+    if ((n >= -2147483648) && (n <= 2147483647)) {
+        n
+    } else {
+        panic!("{}", concat("32-bit immediate/disp/rel out of range: ", xa_gas_lbl(lbl)));
+    }
+}
+
+/// Test whether a displacement, immediate, or short-branch offset fits in signed 8-bit [-128, 127].
+pub fn xa_i8_fits(n: Val) -> Val {
+    ((n >= -128) && (n <= 127))
+}
+
+/// Return 1 if register index is extended (r8..r15 / xmm8..xmm15), else 0 for REX/VEX encoding.
+pub fn xa_reg_hi(r: Val) -> Val {
+    if (r >= 8) {
+        1
+    } else {
+        0
+    }
+}
+
+/// Extract the low 3-bit hardware register encoding field (0..7).
+pub fn xa_reg_lo(r: Val) -> Val {
+    (r & 7)
+}
+
+/// Compose an x86-64 REX prefix byte (0x40 | W<<3 | R<<2 | X<<1 | B).
+pub fn xa_rex(w: Val, r: Val, x: Val, b: Val) -> Val {
+    (64 | (al_wrap((w << 3)) | (al_wrap((r << 2)) | (al_wrap((x << 1)) | b))))
+}
+
+/// Encodes a 64-bit x86-64 REX.W (`0x48`) prefix byte with `R` and `B` high-register bits and `X=0`.
+pub fn xa_rex_w1(rhi: Val, bhi: Val) -> Val {
+    (72 | (al_wrap((rhi << 2)) | bhi))
+}
+
+/// Encodes an x86-64 REX prefix byte with configurable `W`, `R`, and `B` bits and `X=0`.
+pub fn xa_rex_rb(w: Val, rhi: Val, bhi: Val) -> Val {
+    ((64 | al_wrap((w << 3))) | (al_wrap((rhi << 2)) | bhi))
+}
+
+/// Encodes a 64-bit REX.W (`0x48`) prefix byte with only the `B` register-extension bit set.
+pub fn xa_rex_b(bhi: Val) -> Val {
+    (72 | bhi)
+}
+
+/// Compose an x86-64 ModR/M byte (mod<<6 | reg<<3 | rm).
+pub fn xa_modrm(m: Val, reg: Val, rm: Val) -> Val {
+    (al_wrap((m << 6)) | (al_wrap((reg << 3)) | rm))
+}
+
+/// O1 streaming peephole emitter: folds push/pop, jmp-to-next-label, redundant movs, and dead imm loads.
+pub fn xa_peep_emit(ins: Val, acc: Val) -> Val {
+    let op2 = head(ins);
+    if acc.is_none() {
+        match op2 {
+            1 | 94 => {
+                if (nth(1, ins) == nth(2, ins)) {
+                    acc
+                } else {
+                    cons(ins, acc)
+                }
+            }
+            11 | 12 | 32 | 33 | 34 | 35 | 36 => {
+                if (nth(2, ins) == 0) {
+                    acc
+                } else {
+                    cons(ins, acc)
+                }
+            }
+            _ => {
+                cons(ins, acc)
+            }
+        }
+    } else {
+        let prev = head(acc);
+        let op1 = head(prev);
+        match op2 {
+            0 => {
+                if (((op1 == 7) || (op1 == 8)) && (nth(1, prev) == nth(1, ins))) {
+                    cons(ins, tail(acc))
+                } else {
+                    cons(ins, acc)
+                }
+            }
+            1 => {
+                if (nth(1, ins) == nth(2, ins)) {
+                    acc
+                } else if (op1 == 1) {
+                    xa_peep_fold_movmov(prev, ins, acc)
+                } else if ((op1 == 4) && (nth(1, prev) == nth(1, ins))) {
+                    xa_peep_emit(ins, tail(acc))
+                } else {
+                    cons(ins, acc)
+                }
+            }
+            2 => {
+                if ((op1 == 3) && (nth(1, prev) == 5) && (nth(2, ins) == 5) && (nth(2, prev) == nth(3, ins))) {
+                    xa_peep_fold_storeload(nth(3, prev), nth(1, ins), acc)
+                } else if ((op1 == 2) && (nth(1, prev) == nth(1, ins)) && (nth(2, prev) == nth(2, ins)) && (nth(3, prev) == nth(3, ins)) && (!(nth(1, prev) == nth(2, prev)))) {
+                    acc
+                } else {
+                    cons(ins, acc)
+                }
+            }
+            4 => {
+                if (((op1 == 4) || (op1 == 1)) && (nth(1, prev) == nth(1, ins))) {
+                    xa_peep_emit(ins, tail(acc))
+                } else {
+                    cons(ins, acc)
+                }
+            }
+            11 | 12 | 32 | 33 | 34 | 35 | 36 => {
+                if (nth(2, ins) == 0) {
+                    acc
+                } else {
+                    cons(ins, acc)
+                }
+            }
+            19 => {
+                if (op1 == 18) {
+                    xa_peep_fold_pp(nth(1, prev), nth(1, ins), tail(acc))
+                } else {
+                    cons(ins, acc)
+                }
+            }
+            79 => {
+                if ((op1 == 79) && (nth(1, prev) == nth(1, ins)) && (nth(2, prev) == nth(2, ins))) {
+                    acc
+                } else {
+                    cons(ins, acc)
+                }
+            }
+            80 => {
+                if (((op1 == 79) && (nth(1, prev) == nth(2, ins)) && (nth(2, prev) == nth(1, ins))) || ((op1 == 80) && (nth(1, prev) == nth(1, ins)) && (nth(2, prev) == nth(2, ins)))) {
+                    acc
+                } else {
+                    cons(ins, acc)
+                }
+            }
+            94 => {
+                if (nth(1, ins) == nth(2, ins)) {
+                    acc
+                } else if ((op1 == 94) && (((nth(1, prev) == nth(2, ins)) && (nth(2, prev) == nth(1, ins))) || ((nth(1, prev) == nth(1, ins)) && (nth(2, prev) == nth(2, ins))))) {
+                    acc
+                } else {
+                    cons(ins, acc)
+                }
+            }
+            _ => {
+                cons(ins, acc)
+            }
+        }
+    }
+}
+
+/// O1 peephole rule canceling back-to-back inverse or overwritten mov-rr pairs.
+pub fn xa_peep_fold_movmov(prev: Val, ins: Val, acc: Val) -> Val {
+    let p1 = nth(1, prev);
+    let p2 = nth(2, prev);
+    let i1 = nth(1, ins);
+    let i2 = nth(2, ins);
+    if ((p1 == i2) && (p2 == i1)) {
+        acc
+    } else if (p1 == i1) {
+        if (p2 == i2) {
+            acc
+        } else if (!(i2 == i1)) {
+            xa_peep_emit(ins, tail(acc))
+        } else {
+            cons(ins, acc)
+        }
+    } else {
+        cons(ins, acc)
+    }
+}
+
+/// Fold push src; pop dst into nothing (same reg) or mov-rr dst, src during O1 peephole.
+pub fn xa_peep_fold_pp(src: Val, dst: Val, acc: Val) -> Val {
+    if (src == dst) {
+        acc
+    } else {
+        xa_peep_emit(vec![1, dst, src], acc)
+    }
+}
+
+/// Forward a value stored to [rbp+off] directly into an immediate reload from the same stack slot.
+pub fn xa_peep_fold_storeload(sreg: Val, dreg: Val, acc: Val) -> Val {
+    if (sreg == dreg) {
+        acc
+    } else {
+        xa_peep_emit(vec![1, dreg, sreg], acc)
+    }
+}
+
+/// Detect no-op IR instructions (self-moves and zero-immediate add/sub/or/xor/shifts) to drop.
+pub fn xa_peep_nop_p(ins: Val) -> Val {
+    let op = head(ins);
+    match op {
+        1 | 94 => {
+            (nth(1, ins) == nth(2, ins))
+        }
+        11 | 12 | 32 | 33 | 34 | 35 | 36 => {
+            (nth(2, ins) == 0)
+        }
+        _ => {
+            None
+        }
+    }
+}
+
+/// Tail-recursively drive the O1 peephole pass over a normalized IR instruction stream.
+pub fn xa_peep_loop(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let i1 = head(xs);
+        let r1 = tail(xs);
+        let op = head(i1);
+        match op {
+            0 | 1 | 2 | 4 | 19 | 79 | 80 | 94 => {
+                xa_peep_loop(r1, xa_peep_emit(i1, acc))
+            }
+            11 | 12 | 32 | 33 | 34 | 35 | 36 => {
+                if (nth(2, i1) == 0) {
+                    xa_peep_loop(r1, acc)
+                } else {
+                    xa_peep_loop(r1, cons(i1, acc))
+                }
+            }
+            _ => {
+                xa_peep_loop(r1, cons(i1, acc))
+            }
+        }
+    }
+}
+
+/// Run the O1 peephole optimizer over an instruction list, normalizing opcodes first.
+pub fn xa_peephole(insts: Val) -> Val {
+    let n = xa_norm_insts(insts);
+    xa_peep_loop(n, None)
+}
+
+/// Identify data/alignment pseudo-ops (opcodes 46..51) that must survive dead-code stripping at O2.
+pub fn xa_o2_pseudo_p(op: Val) -> Val {
+    ((op >= 46) && (op <= 51))
+}
+
+/// Identify unconditional control-flow terminators (jmp, jmp-s, ret, jmp-r) that start dead-code regions at O2.
+pub fn xa_o2_term_p(op: Val) -> Val {
+    ((op == 7) || ((op == 8) || ((op == 21) || (op == 60))))
+}
+
+/// Test whether an instruction is a direct jmp or jcc targeting a specific label.
+pub fn xa_o2_branch_to_p(ins: Val, lbl: Val) -> Val {
+    let op = head(ins);
+    if ((op == 7) || (op == 8)) {
+        (nth(1, ins) == lbl)
+    } else if ((op == 5) || (op == 6)) {
+        (nth(2, ins) == lbl)
+    } else {
+        None
+    }
+}
+
+/// Test whether an instruction unconditionally overwrites a register without reading it first.
+pub fn xa_o2_overwrites_reg_p(ins: Val, reg: Val) -> Val {
+    let op = head(ins);
+    match op {
+        4 | 16 => {
+            (nth(1, ins) == reg)
+        }
+        1 | 2 | 14 => {
+            ((nth(1, ins) == reg) && (!(nth(2, ins) == reg)))
+        }
+        _ => {
+            None
+        }
+    }
+}
+
+/// Advance past consecutive label definitions to inspect the first real instruction at that address.
+pub fn xa_o2_skip_labels(xs: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else if (head(head(xs)) == 0) {
+        xa_o2_skip_labels(tail(xs))
+    } else {
+        xs
+    }
+}
+
+/// Build the O2 jump-threading table mapping labels that land directly on jmp or ret to their targets.
+pub fn xa_o2_build_fwd_loop(xs: Val, tbl: Val) -> Val {
+    if xs.is_none() {
+        tbl
+    } else {
+        let ins = head(xs);
+        if (head(ins) == 0) {
+            let nxt = xa_o2_skip_labels(tail(xs));
+            if nxt.is_none() {
+                xa_o2_build_fwd_loop(tail(xs), tbl)
+            } else {
+                let lbl = nth(1, ins);
+                let ni = head(nxt);
+                let nop = head(ni);
+                if ((nop == 7) || (nop == 8)) {
+                    let dst = nth(1, ni);
+                    if (!(lbl == dst)) {
+                        xa_o2_build_fwd_loop(tail(xs), xa_lbl_put(lbl, cons(1, dst), tbl))
+                    } else {
+                        xa_o2_build_fwd_loop(tail(xs), tbl)
+                    }
+                } else if (nop == 21) {
+                    xa_o2_build_fwd_loop(tail(xs), xa_lbl_put(lbl, cons(2, true), tbl))
+                } else {
+                    xa_o2_build_fwd_loop(tail(xs), tbl)
+                }
+            }
+        } else {
+            xa_o2_build_fwd_loop(tail(xs), tbl)
+        }
+    }
+}
+
+/// Chase up to hops entries in the O2 jump-threading table, collapsing jump chains and jmp-to-ret.
+pub fn xa_o2_resolve_lbl(lbl: Val, ftbl: Val, hops: Val, isjmp: Val) -> Val {
+    if (hops <= 0) {
+        cons(1, lbl)
+    } else {
+        let ent = xa_sb_get_val(lbl, ftbl);
+        if ent.is_none() {
+            cons(1, lbl)
+        } else if (head(ent) == 2) {
+            if al_truthy(isjmp) {
+                cons(2, true)
+            } else {
+                cons(1, lbl)
+            }
+        } else {
+            let dst = tail(ent);
+            if (dst == lbl) {
+                cons(1, lbl)
+            } else {
+                xa_o2_resolve_lbl(dst, ftbl, al_wrap((hops - 1)), isjmp)
+            }
+        }
+    }
+}
+
+/// Rewrite jmp/jcc targets through the O2 jump-threading table (converting jmp-to-ret into ret).
+pub fn xa_o2_thread_inst(ins: Val, ftbl: Val) -> Val {
+    if ftbl.is_none() {
+        ins
+    } else {
+        let op = head(ins);
+        if ((op == 7) || (op == 8)) {
+            let lbl = nth(1, ins);
+            let res = xa_o2_resolve_lbl(lbl, ftbl, 4, true);
+            if (head(res) == 2) {
+                vec![21]
+            } else if (!(tail(res) == lbl)) {
+                vec![7, tail(res)]
+            } else {
+                ins
+            }
+        } else if ((op == 5) || (op == 6)) {
+            let lbl = nth(2, ins);
+            let res = xa_o2_resolve_lbl(lbl, ftbl, 4, None);
+            if (!(tail(res) == lbl)) {
+                vec![5, nth(1, ins), tail(res)]
+            } else {
+                ins
+            }
+        } else {
+            ins
+        }
+    }
+}
+
+/// O2 peephole rule folding dead lea overwrites and combining lea + mov-rm/lea displacements within i32.
+pub fn xa_peep_o2_fold_lea(prev: Val, ins: Val, op2: Val, acc: Val) -> Val {
+    if (nth(1, prev) == nth(1, ins)) {
+        if (op2 == 4) {
+            xa_peep_o2_emit(ins, tail(acc))
+        } else if ((op2 == 1) && (!(nth(2, ins) == nth(1, ins)))) {
+            xa_peep_o2_emit(ins, tail(acc))
+        } else if (((op2 == 2) || (op2 == 14)) && (nth(1, prev) == nth(2, ins))) {
+            let sum_2 = (nth(3, prev) + nth(3, ins));
+            if al_truthy(xa_i32_fits(sum_2)) {
+                xa_peep_o2_emit(vec![op2, nth(1, ins), nth(2, prev), sum_2], tail(acc))
+            } else {
+                cons(ins, acc)
+            }
+        } else {
+            cons(ins, acc)
+        }
+    } else {
+        cons(ins, acc)
+    }
+}
+
+/// Primary O2 streaming peephole emitter adding label branch-fallthrough elimination, base forwarding, and lea folding.
+pub fn xa_peep_o2_emit(ins: Val, acc: Val) -> Val {
+    if acc.is_none() {
+        cons(ins, acc)
+    } else {
+        let prev = head(acc);
+        let op1 = head(prev);
+        let op2 = head(ins);
+        match op2 {
+            0 => {
+                xa_peep_o2_emit_lbl(ins, acc)
+            }
+            1 => {
+                if (op1 == 1) {
+                    xa_peep_o2_fold_movmov(prev, ins, acc)
+                } else if (op1 == 14) {
+                    xa_peep_o2_fold_lea(prev, ins, 1, acc)
+                } else if ((op1 == 4) && (nth(1, prev) == nth(1, ins)) && (!(nth(2, ins) == nth(1, ins)))) {
+                    xa_peep_o2_emit(ins, tail(acc))
+                } else if ((op1 == 2) && (nth(2, prev) == 5) && (nth(1, prev) == nth(1, ins)) && (!(nth(2, ins) == nth(1, ins)))) {
+                    xa_peep_o2_emit(ins, tail(acc))
+                } else {
+                    cons(ins, acc)
+                }
+            }
+            2 => {
+                if (op1 == 1) {
+                    if ((nth(1, prev) == nth(1, ins)) && (nth(1, prev) == nth(2, ins))) {
+                        xa_peep_o2_emit(vec![2, nth(1, ins), nth(2, prev), nth(3, ins)], tail(acc))
+                    } else {
+                        xa_peep_o2_emit_copy3(prev, ins, acc)
+                    }
+                } else if (op1 == 14) {
+                    xa_peep_o2_fold_lea(prev, ins, 2, acc)
+                } else if ((op1 == 3) && (nth(1, prev) == 5) && (nth(2, ins) == 5) && (nth(2, prev) == nth(3, ins))) {
+                    xa_peep_o2_fold_storeload(nth(3, prev), nth(1, ins), acc)
+                } else if ((op1 == 2) && (nth(1, prev) == nth(1, ins)) && (nth(2, prev) == nth(2, ins)) && (nth(3, prev) == nth(3, ins)) && (!(nth(1, prev) == nth(2, prev)))) {
+                    acc
+                } else {
+                    cons(ins, acc)
+                }
+            }
+            3 => {
+                if ((op1 == 2) && (nth(2, prev) == 5) && (nth(1, ins) == 5) && (nth(1, prev) == nth(3, ins)) && (nth(3, prev) == nth(2, ins)) && (!(nth(1, prev) == 5))) {
+                    acc
+                } else if ((op1 == 3) && (nth(1, prev) == 5) && (nth(1, ins) == 5) && (nth(2, prev) == nth(2, ins))) {
+                    xa_peep_o2_emit(ins, tail(acc))
+                } else {
+                    cons(ins, acc)
+                }
+            }
+            4 => {
+                if (op1 == 14) {
+                    xa_peep_o2_fold_lea(prev, ins, 4, acc)
+                } else if ((op1 == 4) && (nth(1, prev) == nth(1, ins))) {
+                    xa_peep_o2_emit(ins, tail(acc))
+                } else if (op1 == 1) {
+                    if (nth(1, prev) == nth(1, ins)) {
+                        xa_peep_o2_emit(ins, tail(acc))
+                    } else {
+                        xa_peep_o2_emit_copy3(prev, ins, acc)
+                    }
+                } else if ((op1 == 2) && (nth(2, prev) == 5) && (nth(1, prev) == nth(1, ins))) {
+                    xa_peep_o2_emit(ins, tail(acc))
+                } else {
+                    cons(ins, acc)
+                }
+            }
+            14 => {
+                if (op1 == 1) {
+                    if ((nth(1, prev) == nth(1, ins)) && (nth(1, prev) == nth(2, ins))) {
+                        xa_peep_o2_emit(vec![14, nth(1, ins), nth(2, prev), nth(3, ins)], tail(acc))
+                    } else {
+                        xa_peep_o2_emit_copy3(prev, ins, acc)
+                    }
+                } else if (op1 == 14) {
+                    xa_peep_o2_fold_lea(prev, ins, 14, acc)
+                } else {
+                    cons(ins, acc)
+                }
+            }
+            16 => {
+                if (op1 == 1) {
+                    xa_peep_o2_emit_copy3(prev, ins, acc)
+                } else {
+                    cons(ins, acc)
+                }
+            }
+            19 => {
+                if (op1 == 18) {
+                    xa_peep_o2_fold_pp(nth(1, prev), nth(1, ins), tail(acc))
+                } else {
+                    cons(ins, acc)
+                }
+            }
+            79 => {
+                if ((op1 == 79) && (nth(1, prev) == nth(1, ins)) && (nth(2, prev) == nth(2, ins))) {
+                    acc
+                } else {
+                    cons(ins, acc)
+                }
+            }
+            80 => {
+                if (((op1 == 79) && (nth(1, prev) == nth(2, ins)) && (nth(2, prev) == nth(1, ins))) || ((op1 == 80) && (nth(1, prev) == nth(1, ins)) && (nth(2, prev) == nth(2, ins)))) {
+                    acc
+                } else {
+                    cons(ins, acc)
+                }
+            }
+            94 => {
+                if ((op1 == 94) && (((nth(1, prev) == nth(2, ins)) && (nth(2, prev) == nth(1, ins))) || ((nth(1, prev) == nth(1, ins)) && (nth(2, prev) == nth(2, ins))))) {
+                    acc
+                } else {
+                    cons(ins, acc)
+                }
+            }
+            _ => {
+                cons(ins, acc)
+            }
+        }
+    }
+}
+
+/// Drop redundant jumps/conditional branches immediately preceding their target label (even across align16).
+pub fn xa_peep_o2_emit_lbl(ins: Val, acc: Val) -> Val {
+    let lbl = nth(1, ins);
+    let prev = head(acc);
+    if al_truthy(xa_o2_branch_to_p(prev, lbl)) {
+        xa_peep_o2_emit(ins, tail(acc))
+    } else if ((head(prev) == 51) && (!tail(acc).is_none()) && al_truthy(xa_o2_branch_to_p(head(tail(acc)), lbl))) {
+        xa_peep_o2_emit(ins, cons(prev, tail(tail(acc))))
+    } else {
+        cons(ins, acc)
+    }
+}
+
+/// Identify single-destination producer ops (mov/lea/mov-rrip) eligible for O2 3-instruction copy retargeting.
+pub fn xa_peep_o2_copy3_src_p(op: Val) -> Val {
+    ((op == 1) || ((op == 2) || ((op == 14) || ((op == 4) || (op == 16)))))
+}
+
+/// Retarget a producer instruction directly to the final destination register in O2 copy3 folding.
+pub fn xa_peep_o2_copy3_rewrite(prev2: Val, rc: Val) -> Val {
+    let op2a = head(prev2);
+    if ((op2a == 2) || (op2a == 14)) {
+        vec![op2a, rc, nth(2, prev2), nth(3, prev2)]
+    } else {
+        vec![op2a, rc, nth(2, prev2)]
+    }
+}
+
+/// O2 3-instruction window collapsing prod rB; mov rC, rB; kill rB directly into prod rC.
+pub fn xa_peep_o2_emit_copy3(prev: Val, ins: Val, acc: Val) -> Val {
+    if ((!tail(acc).is_none()) && (head(prev) == 1)) {
+        let prev2 = head(tail(acc));
+        let op2a = head(prev2);
+        if (al_truthy(xa_peep_o2_copy3_src_p(op2a)) && (nth(2, prev) == nth(1, prev2)) && (!(nth(1, prev) == nth(2, prev))) && al_truthy(xa_o2_overwrites_reg_p(ins, nth(1, prev2)))) {
+            let rc = nth(1, prev);
+            if ((op2a == 1) && (rc == nth(2, prev2))) {
+                xa_peep_o2_emit(ins, tail(tail(acc)))
+            } else {
+                xa_peep_o2_emit(ins, cons(xa_peep_o2_copy3_rewrite(prev2, rc), tail(tail(acc))))
+            }
+        } else {
+            cons(ins, acc)
+        }
+    } else {
+        cons(ins, acc)
+    }
+}
+
+/// O2 peephole rule canceling redundant/inverse mov-rr pairs or delegating to 3-instruction copy folding.
+pub fn xa_peep_o2_fold_movmov(prev: Val, ins: Val, acc: Val) -> Val {
+    let p1 = nth(1, prev);
+    let p2 = nth(2, prev);
+    let i1 = nth(1, ins);
+    let i2 = nth(2, ins);
+    if ((p1 == i2) && (p2 == i1)) {
+        acc
+    } else if (p1 == i1) {
+        if (p2 == i2) {
+            acc
+        } else if (!(i2 == i1)) {
+            xa_peep_o2_emit(ins, tail(acc))
+        } else {
+            cons(ins, acc)
+        }
+    } else {
+        xa_peep_o2_emit_copy3(prev, ins, acc)
+    }
+}
+
+/// Fold push src; pop dst into nothing or mov-rr dst, src during O2 peephole.
+pub fn xa_peep_o2_fold_pp(src: Val, dst: Val, acc: Val) -> Val {
+    if (src == dst) {
+        acc
+    } else {
+        xa_peep_o2_emit(vec![1, dst, src], acc)
+    }
+}
+
+/// Forward a stored rbp stack value directly into a subsequent reload during O2 peephole.
+pub fn xa_peep_o2_fold_storeload(sreg: Val, dreg: Val, acc: Val) -> Val {
+    if (sreg == dreg) {
+        acc
+    } else {
+        xa_peep_o2_emit(vec![1, dreg, sreg], acc)
+    }
+}
+
+/// Canonicalize zero-offset (lea-rm dst src 0) into (mov-rr dst src) so O2 copy folds apply.
+pub fn xa_peep_o2_norm_lea(ins: Val) -> Val {
+    if ((head(ins) == 14) && (nth(3, ins) == 0)) {
+        vec![1, nth(1, ins), nth(2, ins)]
+    } else {
+        ins
+    }
+}
+
+/// Tail-recursively run one O2 pass combining dead-code elimination, jump threading, and peephole folding.
+pub fn xa_peep_o2_loop(xs: Val, acc: Val, ftbl: Val, dead: Val, chg: Val) -> Val {
+    if xs.is_none() {
+        cons(reverse(acc), chg)
+    } else {
+        let orig = head(xs);
+        let i0 = xa_peep_o2_norm_lea(orig);
+        let r1 = tail(xs);
+        let op0 = head(i0);
+        if al_truthy(dead) {
+            if (op0 == 0) {
+                let a1 = xa_peep_o2_emit(i0, acc);
+                xa_peep_o2_loop(r1, a1, ftbl, None, (if al_truthy(chg) { chg } else { (!(al_eq(i0, orig) && pairp(a1) && al_eq(head(a1), orig) && al_eq(tail(a1), acc))) }))
+            } else if al_truthy(xa_o2_pseudo_p(op0)) {
+                let a1 = xa_peep_o2_emit(i0, acc);
+                xa_peep_o2_loop(r1, a1, ftbl, true, (if al_truthy(chg) { chg } else { (!(al_eq(i0, orig) && pairp(a1) && al_eq(head(a1), orig) && al_eq(tail(a1), acc))) }))
+            } else {
+                xa_peep_o2_loop(r1, acc, ftbl, true, true)
+            }
+        } else if al_truthy(xa_peep_nop_p(i0)) {
+            xa_peep_o2_loop(r1, acc, ftbl, None, true)
+        } else {
+            let ti = (if ((!ftbl.is_none()) && ((op0 == 7) || (op0 == 8) || (op0 == 5) || (op0 == 6))) { xa_o2_thread_inst(i0, ftbl) } else { i0 });
+            let top = head(ti);
+            let a1 = xa_peep_o2_emit(ti, acc);
+            let nchg = (if al_truthy(chg) { chg } else { (!(al_eq(ti, orig) && pairp(a1) && al_eq(head(a1), orig) && al_eq(tail(a1), acc))) });
+            xa_peep_o2_loop(r1, a1, ftbl, xa_o2_term_p(top), nchg)
+        }
+    }
+}
+
+/// Runs one `-O2` IR peephole/jump-threading/DCE pass and returns `(insts . changed-p)` so `xa-peephole-o2` skips redundant passes.
+pub fn xa_peep_o2_pass_chg(insts: Val) -> Val {
+    let ftbl = xa_o2_build_fwd_loop(insts, None);
+    xa_peep_o2_loop(insts, None, ftbl, None, None)
+}
+
+/// Build the jump-threading table and execute one full O2 optimization pass over an IR stream.
+pub fn xa_peep_o2_pass(insts: Val) -> Val {
+    head(xa_peep_o2_pass_chg(insts))
+}
+
+/// Run two consecutive O2 peephole/threading/DCE passes so secondary simplifications converge.
+pub fn xa_peephole_o2(insts: Val) -> Val {
+    let p1 = xa_peep_o2_pass_chg(xa_norm_insts(insts));
+    if al_truthy(tail(p1)) {
+        xa_peep_o2_pass(head(p1))
+    } else {
+        head(p1)
+    }
+}
+
+/// Format a [base +/- disp] memory operand in Intel-syntax GAS assembly.
+pub fn xa_gas_mem(base: Val, disp: Val) -> Val {
+    let bn = xa_reg_name(base);
+    if (disp == 0) {
+        xa_cat3("[", bn, "]")
+    } else if (disp > 0) {
+        xa_cat5("[", bn, " + ", disp.to_string(), "]")
+    } else {
+        let negd = (0 - disp);
+        xa_cat5("[", bn, " - ", negd.to_string(), "]")
+    }
+}
+
+/// Format a scaled SIB [base + idx*scale +/- disp] memory operand in Intel-syntax GAS assembly.
+pub fn xa_gas_idxmem_disp(base: Val, idx: Val, scale: Val, disp: Val) -> Val {
+    let bn = xa_reg_name(base);
+    let iname = xa_reg_name(idx);
+    let idxpart = (if (scale == 1) { iname } else { concat(iname, concat("*", scale.to_string())) });
+    let dpart = (if (disp == 0) { "" } else { (if (disp > 0) { concat(" + ", disp.to_string()) } else { concat(" - ", (0 - disp).to_string()) }) });
+    concat("[", concat(bn, concat(" + ", concat(idxpart, concat(dpart, "]")))))
+}
+
+/// Format a zero-displacement scaled SIB [base + idx*scale] operand in Intel-syntax GAS assembly.
+pub fn xa_gas_idxmem(base: Val, idx: Val, scale: Val) -> Val {
+    xa_gas_idxmem_disp(base, idx, scale, 0)
+}
+
+/// Format a raw string's bytes as a comma-separated decimal list for GAS .byte directives.
+pub fn xa_gas_bytes_loop(s: Val, idx: Val, lim: Val, acc: Val) -> Val {
+    if (idx >= lim) {
+        xa_join_rev(acc)
+    } else {
+        let cc = al_at(s, idx);
+        let piece = cc.to_string();
+        if acc.is_none() {
+            xa_gas_bytes_loop(s, al_wrap((idx + 1)), lim, vec![piece])
+        } else {
+            xa_gas_bytes_loop(s, al_wrap((idx + 1)), lim, cons(piece, cons(", ", acc)))
+        }
+    }
+}
+
+/// Map numeric ALU/shift/compare IR opcodes to their GAS Intel mnemonic strings.
+pub fn xa_gas_alu_op(op: Val) -> Val {
+    match op {
+        23 | 11 => {
+            "add"
+        }
+        24 | 12 => {
+            "sub"
+        }
+        26 | 31 => {
+            "and"
+        }
+        25 | 32 => {
+            "or"
+        }
+        27 | 33 => {
+            "xor"
+        }
+        29 => {
+            "adc"
+        }
+        30 => {
+            "sbb"
+        }
+        22 | 10 => {
+            "cmp"
+        }
+        28 | 13 => {
+            "test"
+        }
+        34 => {
+            "shl"
+        }
+        35 => {
+            "shr"
+        }
+        36 => {
+            "sar"
+        }
+        _ => {
+            "imul"
+        }
+    }
+}
+
+/// Render a raw byte string as a GAS .byte directive line (or empty string if length 0).
+pub fn xa_gas_ascii(s: Val) -> Val {
+    if (s.len() == 0) {
+        ""
+    } else {
+        let body = xa_gas_bytes_loop(s, 0, s.len(), None);
+        xa_cat3("  .byte ", body, "\n")
+    }
+}
+
+/// Format a label ID as a GAS symbol name, prefixing numeric local labels with '.L'.
+pub fn xa_gas_lbl(lbl: Val) -> Val {
+    if numberp(lbl) {
+        concat(".L", lbl.to_string())
+    } else {
+        lbl
+    }
+}
+
+/// Render one normalized x86-64 IR instruction (opcodes 0..150) as an Intel-syntax GAS assembly line.
+pub fn xa_gas_inst(ins: Val) -> Val {
+    let op = head(ins);
+    match op {
+        0 => {
+            concat(xa_gas_lbl(nth(1, ins)), ":\n")
+        }
+        1 => {
+            xa_cat5("  mov ", xa_reg_name(nth(1, ins)), ", ", xa_reg_name(nth(2, ins)), "\n")
+        }
+        2 => {
+            xa_gas_rm("  mov ", nth(1, ins), nth(2, ins), nth(3, ins))
+        }
+        3 => {
+            xa_gas_mr("  mov qword ptr ", nth(1, ins), nth(2, ins), xa_reg_name(nth(3, ins)))
+        }
+        4 => {
+            xa_cat5("  mov ", xa_reg_name(nth(1, ins)), ", ", (nth(2, ins)).to_string(), "\n")
+        }
+        5 | 6 => {
+            xa_cat5("  j", nth(1, ins), " ", xa_gas_lbl(nth(2, ins)), "\n")
+        }
+        7 | 8 => {
+            xa_cat3("  jmp ", xa_gas_lbl(nth(1, ins)), "\n")
+        }
+        9 => {
+            xa_cat3("  call ", xa_gas_lbl(nth(1, ins)), "\n")
+        }
+        10 | 11 | 12 | 13 | 31 | 32 | 33 | 34 | 35 | 36 => {
+            xa_gas_alu_line(concat("  ", xa_gas_alu_op(op)), xa_reg_name(nth(1, ins)), (nth(2, ins)).to_string())
+        }
+        14 => {
+            xa_gas_learm(nth(1, ins), nth(2, ins), nth(3, ins))
+        }
+        15 => {
+            xa_cat5("  lea ", xa_reg_name(nth(1, ins)), ", [rip + ", xa_gas_lbl(nth(2, ins)), "]\n")
+        }
+        16 => {
+            xa_cat5("  mov ", xa_reg_name(nth(1, ins)), ", qword ptr [rip + ", xa_gas_lbl(nth(2, ins)), "]\n")
+        }
+        17 => {
+            xa_cat5("  mov qword ptr [rip + ", xa_gas_lbl(nth(1, ins)), "], ", xa_reg_name(nth(2, ins)), "\n")
+        }
+        18 => {
+            xa_cat3("  push ", xa_reg_name(nth(1, ins)), "\n")
+        }
+        19 => {
+            xa_cat3("  pop ", xa_reg_name(nth(1, ins)), "\n")
+        }
+        20 => {
+            xa_cat3("  push ", (nth(1, ins)).to_string(), "\n")
+        }
+        21 => {
+            "  ret\n"
+        }
+        38 => {
+            xa_gas_movzxrm(nth(1, ins), nth(2, ins), nth(3, ins))
+        }
+        39 => {
+            xa_gas_mr("  mov byte ptr ", nth(1, ins), nth(2, ins), xa_reg8_name(nth(3, ins)))
+        }
+        40 => {
+            xa_gas_rx_disp("  movzx ", xa_reg_name(nth(1, ins)), ", byte ptr ", nth(2, ins), nth(3, ins), 1, xa_idx_disp(ins))
+        }
+        41 => {
+            xa_gas_xr_disp("  mov byte ptr ", nth(1, ins), nth(2, ins), 1, xa_idx_disp(ins), xa_reg8_name(nth(3, ins)))
+        }
+        42 => {
+            xa_gas_rx_disp("  mov ", xa_reg32_name(nth(1, ins)), ", dword ptr ", nth(2, ins), nth(3, ins), 4, xa_idx_disp(ins))
+        }
+        43 => {
+            xa_gas_xr_disp("  mov dword ptr ", nth(1, ins), nth(2, ins), 4, xa_idx_disp(ins), xa_reg32_name(nth(3, ins)))
+        }
+        44 => {
+            xa_gas_rx_disp("  mov ", xa_reg_name(nth(1, ins)), ", qword ptr ", nth(2, ins), nth(3, ins), 8, xa_idx_disp(ins))
+        }
+        45 => {
+            xa_gas_xr_disp("  mov qword ptr ", nth(1, ins), nth(2, ins), 8, xa_idx_disp(ins), xa_reg_name(nth(3, ins)))
+        }
+        46 => {
+            xa_cat3("  .quad ", (nth(1, ins)).to_string(), "\n")
+        }
+        47 => {
+            xa_cat3("  .quad ", xa_gas_lbl(nth(1, ins)), "\n")
+        }
+        48 => {
+            xa_gas_ascii(nth(1, ins))
+        }
+        49 => {
+            xa_cat3("  .zero ", (nth(1, ins)).to_string(), "\n")
+        }
+        50 => {
+            "  .p2align 3\n"
+        }
+        51 => {
+            "  .p2align 4\n"
+        }
+        52 => {
+            "  cqo\n"
+        }
+        53 => {
+            "  syscall\n"
+        }
+        54 => {
+            "  rep movsb\n"
+        }
+        55 => {
+            "  rep movsq\n"
+        }
+        56 => {
+            xa_cat5("  mov ", xa_reg32_name(nth(1, ins)), ", ", xa_reg32_name(nth(2, ins)), "\n")
+        }
+        135 => {
+            xa_cat5("  mov ", xa_reg32_name(nth(1, ins)), ", dword ptr ", xa_gas_mem(nth(2, ins), nth(3, ins)), "\n")
+        }
+        136 => {
+            xa_cat5("  mov dword ptr ", xa_gas_mem(nth(1, ins), nth(2, ins)), ", ", xa_reg32_name(nth(3, ins)), "\n")
+        }
+        137 => {
+            xa_cat5("  ror ", xa_reg32_name(nth(1, ins)), ", ", (nth(2, ins)).to_string(), "\n")
+        }
+        138 => {
+            xa_cat3("  bswap ", xa_reg32_name(nth(1, ins)), "\n")
+        }
+        57 => {
+            xa_cat3("  shl ", xa_reg_name(nth(1, ins)), ", cl\n")
+        }
+        58 => {
+            xa_cat3("  shr ", xa_reg_name(nth(1, ins)), ", cl\n")
+        }
+        59 => {
+            xa_cat3("  call ", xa_reg_name(nth(1, ins)), "\n")
+        }
+        60 => {
+            xa_cat3("  jmp ", xa_reg_name(nth(1, ins)), "\n")
+        }
+        61 => {
+            xa_cat3("  neg ", xa_reg_name(nth(1, ins)), "\n")
+        }
+        62 => {
+            xa_cat3("  not ", xa_reg_name(nth(1, ins)), "\n")
+        }
+        63 => {
+            xa_cat3("  mul ", xa_reg_name(nth(1, ins)), "\n")
+        }
+        64 => {
+            xa_cat3("  imul ", xa_reg_name(nth(1, ins)), "\n")
+        }
+        65 => {
+            xa_cat3("  div ", xa_reg_name(nth(1, ins)), "\n")
+        }
+        66 => {
+            xa_cat3("  idiv ", xa_reg_name(nth(1, ins)), "\n")
+        }
+        67 => {
+            xa_cat3("  sar ", xa_reg_name(nth(1, ins)), ", cl\n")
+        }
+        68 => {
+            "  rdtsc\n"
+        }
+        69 => {
+            xa_cat5("  popcnt ", xa_reg_name(nth(1, ins)), ", ", xa_reg_name(nth(2, ins)), "\n")
+        }
+        70 => {
+            xa_cat5("  mov ", xa_reg_name(nth(1, ins)), ", qword ptr gs:[", (nth(2, ins)).to_string(), "]\n")
+        }
+        71 => {
+            xa_cat5("  mov qword ptr gs:[", (nth(1, ins)).to_string(), "], ", xa_reg_name(nth(2, ins)), "\n")
+        }
+        72 => {
+            xa_gas_mr("  lock xadd qword ptr ", nth(1, ins), nth(2, ins), xa_reg_name(nth(3, ins)))
+        }
+        73 => {
+            xa_gas_mr("  lock xchg qword ptr ", nth(1, ins), nth(2, ins), xa_reg_name(nth(3, ins)))
+        }
+        74 => {
+            xa_gas_mr("  lock cmpxchg qword ptr ", nth(1, ins), nth(2, ins), xa_reg_name(nth(3, ins)))
+        }
+        75 => {
+            "  pause\n"
+        }
+        76 => {
+            xa_cat5("  cmov", nth(1, ins), " ", xa_reg_name(nth(2, ins)), xa_cat3(", ", xa_reg_name(nth(3, ins)), "\n"))
+        }
+        77 => {
+            xa_cat5("  imul ", xa_reg_name(nth(1, ins)), ", ", xa_reg_name(nth(2, ins)), xa_cat3(", ", (nth(3, ins)).to_string(), "\n"))
+        }
+        78 => {
+            xa_cat5("  bsf ", xa_reg_name(nth(1, ins)), ", ", xa_reg_name(nth(2, ins)), "\n")
+        }
+        139 => {
+            xa_cat5("  bsr ", xa_reg_name(nth(1, ins)), ", ", xa_reg_name(nth(2, ins)), "\n")
+        }
+        79 => {
+            xa_cat5("  movq ", xa_xmm_name(nth(1, ins)), ", ", xa_reg_name(nth(2, ins)), "\n")
+        }
+        80 => {
+            xa_cat5("  movq ", xa_reg_name(nth(1, ins)), ", ", xa_xmm_name(nth(2, ins)), "\n")
+        }
+        81 => {
+            xa_gas_movdquxm(nth(1, ins), nth(2, ins), nth(3, ins))
+        }
+        82 => {
+            xa_gas_xx("  pcmpeqb ", nth(1, ins), nth(2, ins))
+        }
+        83 => {
+            xa_gas_xx("  por ", nth(1, ins), nth(2, ins))
+        }
+        84 => {
+            xa_cat5("  pmovmskb ", xa_reg32_name(nth(1, ins)), ", ", xa_xmm_name(nth(2, ins)), "\n")
+        }
+        85 => {
+            xa_gas_xx("  punpcklqdq ", nth(1, ins), nth(2, ins))
+        }
+        86 => {
+            xa_gas_xx("  addsd ", nth(1, ins), nth(2, ins))
+        }
+        87 => {
+            xa_gas_xx("  subsd ", nth(1, ins), nth(2, ins))
+        }
+        88 => {
+            xa_gas_xx("  mulsd ", nth(1, ins), nth(2, ins))
+        }
+        89 => {
+            xa_gas_xx("  divsd ", nth(1, ins), nth(2, ins))
+        }
+        90 => {
+            xa_gas_xx("  sqrtsd ", nth(1, ins), nth(2, ins))
+        }
+        91 => {
+            xa_gas_xx("  ucomisd ", nth(1, ins), nth(2, ins))
+        }
+        92 => {
+            xa_cat5("  cvtsi2sd ", xa_xmm_name(nth(1, ins)), ", ", xa_reg_name(nth(2, ins)), "\n")
+        }
+        93 => {
+            xa_cat5("  cvttsd2si ", xa_reg_name(nth(1, ins)), ", ", xa_xmm_name(nth(2, ins)), "\n")
+        }
+        94 => {
+            xa_gas_xx("  movsd ", nth(1, ins), nth(2, ins))
+        }
+        95 => {
+            xa_gas_movsdxm(nth(1, ins), nth(2, ins), nth(3, ins))
+        }
+        96 => {
+            xa_gas_mr("  movsd qword ptr ", nth(1, ins), nth(2, ins), xa_xmm_name(nth(3, ins)))
+        }
+        97 => {
+            xa_gas_xm("  movupd ", "xmmword ptr ", nth(1, ins), nth(2, ins), nth(3, ins))
+        }
+        98 => {
+            xa_gas_mr("  movupd xmmword ptr ", nth(1, ins), nth(2, ins), xa_xmm_name(nth(3, ins)))
+        }
+        99 => {
+            xa_gas_xx("  addpd ", nth(1, ins), nth(2, ins))
+        }
+        100 => {
+            xa_gas_xx("  mulpd ", nth(1, ins), nth(2, ins))
+        }
+        101 => {
+            xa_gas_xx("  unpcklpd ", nth(1, ins), nth(2, ins))
+        }
+        102 => {
+            xa_gas_xx("  unpckhpd ", nth(1, ins), nth(2, ins))
+        }
+        103 => {
+            "  cpuid\n"
+        }
+        104 => {
+            "  xgetbv\n"
+        }
+        105 => {
+            "  vzeroupper\n"
+        }
+        106 => {
+            xa_gas_ym("  vmovupd ", "ymmword ptr ", nth(1, ins), nth(2, ins), nth(3, ins))
+        }
+        107 => {
+            xa_gas_mr("  vmovupd ymmword ptr ", nth(1, ins), nth(2, ins), xa_ymm_name(nth(3, ins)))
+        }
+        108 => {
+            xa_gas_yyy("  vaddpd ", nth(1, ins), nth(2, ins), nth(3, ins))
+        }
+        109 => {
+            xa_gas_yyy("  vmulpd ", nth(1, ins), nth(2, ins), nth(3, ins))
+        }
+        110 => {
+            xa_gas_yyy("  vfmadd231pd ", nth(1, ins), nth(2, ins), nth(3, ins))
+        }
+        111 => {
+            xa_gas_ym("  vbroadcastsd ", "qword ptr ", nth(1, ins), nth(2, ins), nth(3, ins))
+        }
+        112 => {
+            xa_cat5("  vextractf128 ", xa_xmm_name(nth(1, ins)), ", ", xa_ymm_name(nth(2, ins)), xa_cat3(", ", (nth(3, ins)).to_string(), "\n"))
+        }
+        113 => {
+            xa_gas_yyy("  vpxor ", nth(1, ins), nth(2, ins), nth(3, ins))
+        }
+        114 => {
+            xa_gas_xm("  movss ", "dword ptr ", nth(1, ins), nth(2, ins), nth(3, ins))
+        }
+        115 => {
+            xa_gas_mr("  movss dword ptr ", nth(1, ins), nth(2, ins), xa_xmm_name(nth(3, ins)))
+        }
+        116 => {
+            xa_gas_xx("  cvtss2sd ", nth(1, ins), nth(2, ins))
+        }
+        117 => {
+            xa_gas_xx("  cvtsd2ss ", nth(1, ins), nth(2, ins))
+        }
+        118 => {
+            xa_gas_xx("  addss ", nth(1, ins), nth(2, ins))
+        }
+        119 => {
+            xa_gas_xx("  mulss ", nth(1, ins), nth(2, ins))
+        }
+        120 => {
+            xa_gas_rx_disp("  movsxd ", xa_reg_name(nth(1, ins)), ", dword ptr ", nth(2, ins), nth(3, ins), 4, xa_idx_disp(ins))
+        }
+        121 => {
+            xa_gas_ym("  vmovups ", "ymmword ptr ", nth(1, ins), nth(2, ins), nth(3, ins))
+        }
+        134 => {
+            xa_gas_ym("  vcvtps2pd ", "xmmword ptr ", nth(1, ins), nth(2, ins), nth(3, ins))
+        }
+        122 => {
+            xa_gas_mr("  vmovups ymmword ptr ", nth(1, ins), nth(2, ins), xa_ymm_name(nth(3, ins)))
+        }
+        123 => {
+            xa_gas_yyy("  vaddps ", nth(1, ins), nth(2, ins), nth(3, ins))
+        }
+        124 => {
+            xa_gas_yyy("  vmulps ", nth(1, ins), nth(2, ins), nth(3, ins))
+        }
+        125 => {
+            xa_gas_yyy("  vfmadd231ps ", nth(1, ins), nth(2, ins), nth(3, ins))
+        }
+        126 => {
+            xa_gas_ym("  vbroadcastss ", "dword ptr ", nth(1, ins), nth(2, ins), nth(3, ins))
+        }
+        127 => {
+            xa_gas_ym("  vmovdqu ", "ymmword ptr ", nth(1, ins), nth(2, ins), nth(3, ins))
+        }
+        128 => {
+            xa_gas_mr("  vmovdqu ymmword ptr ", nth(1, ins), nth(2, ins), xa_ymm_name(nth(3, ins)))
+        }
+        129 => {
+            xa_gas_yyy("  vpaddd ", nth(1, ins), nth(2, ins), nth(3, ins))
+        }
+        130 => {
+            xa_gas_yyy("  vpmulld ", nth(1, ins), nth(2, ins), nth(3, ins))
+        }
+        131 => {
+            xa_gas_yyy("  vpcmpeqb ", nth(1, ins), nth(2, ins), nth(3, ins))
+        }
+        132 => {
+            xa_cat5("  vpmovmskb ", xa_reg32_name(nth(1, ins)), ", ", xa_ymm_name(nth(2, ins)), "\n")
+        }
+        133 => {
+            xa_cat5("  vpbroadcastb ", xa_ymm_name(nth(1, ins)), ", ", xa_xmm_name(nth(2, ins)), "\n")
+        }
+        140 => {
+            xa_cat5("  set", nth(1, ins), " ", xa_reg8_name(nth(2, ins)), "\n")
+        }
+        141 => {
+            xa_cat5("  movzx ", xa_reg32_name(nth(1, ins)), ", ", xa_reg8_name(nth(1, ins)), "\n")
+        }
+        142 => {
+            xa_gas_mr("  mov qword ptr ", nth(1, ins), nth(2, ins), (nth(3, ins)).to_string())
+        }
+        143 => {
+            xa_cat5("  movsx ", xa_reg_name(nth(1, ins)), ", word ptr ", xa_gas_mem(nth(2, ins), nth(3, ins)), "\n")
+        }
+        144 => {
+            xa_gas_mr("  mov word ptr ", nth(1, ins), nth(2, ins), xa_reg16_name(nth(3, ins)))
+        }
+        145 => {
+            xa_gas_movsx_rr(nth(1, ins), nth(2, ins), nth(3, ins))
+        }
+        148 => {
+            xa_cat5("  lea ", xa_reg_name(nth(1, ins)), ", ", xa_gas_idxmem_disp(nth(2, ins), nth(3, ins), al_wrap((1 << nth(4, ins))), nth(5, ins)), "\n")
+        }
+        150 => {
+            xa_cat5("  mov qword ptr gs:[", (nth(1, ins)).to_string(), "], ", (nth(2, ins)).to_string(), "\n")
+        }
+        _ => {
+            xa_gas_alu_line(concat("  ", xa_gas_alu_op(op)), xa_reg_name(nth(1, ins)), xa_reg_name(nth(2, ins)))
+        }
+    }
+}
+
+/// Render a register-to-register sign-extension (8/16/32 -> 64) in Intel-syntax GAS.
+pub fn xa_gas_movsx_rr(wty: Val, rd: Val, rs: Val) -> Val {
+    let dn = xa_reg_name(rd);
+    match wty {
+        32 => {
+            xa_cat5("  movsxd ", dn, ", ", xa_reg32_name(rs), "\n")
+        }
+        16 => {
+            xa_cat5("  movsx ", dn, ", ", xa_reg16_name(rs), "\n")
+        }
+        _ => {
+            xa_cat5("  movsx ", dn, ", ", xa_reg8_name(rs), "\n")
+        }
+    }
+}
+
+/// Render a 64-bit memory-to-register load instruction line in Intel-syntax GAS.
+pub fn xa_gas_rm(pfx: Val, dst: Val, base: Val, disp: Val) -> Val {
+    let m = xa_gas_mem(base, disp);
+    xa_cat5(pfx, xa_reg_name(dst), ", qword ptr ", m, "\n")
+}
+
+/// Render a base+disp lea instruction line in Intel-syntax GAS.
+pub fn xa_gas_learm(dst: Val, base: Val, disp: Val) -> Val {
+    let m = xa_gas_mem(base, disp);
+    xa_cat5("  lea ", xa_reg_name(dst), ", ", m, "\n")
+}
+
+/// Render a register/immediate-to-memory store instruction line in Intel-syntax GAS.
+pub fn xa_gas_mr(pfx: Val, base: Val, disp: Val, rname: Val) -> Val {
+    let m = xa_gas_mem(base, disp);
+    xa_cat5(pfx, m, ", ", rname, "\n")
+}
+
+/// Render an indexed SIB memory-to-register load with optional displacement in GAS.
+pub fn xa_gas_rx_disp(pfx: Val, rname: Val, mid: Val, base: Val, idx: Val, sc: Val, disp: Val) -> Val {
+    let m = xa_gas_idxmem_disp(base, idx, sc, disp);
+    xa_cat5(pfx, rname, mid, m, "\n")
+}
+
+/// Render an indexed SIB register-to-memory store with optional displacement in GAS.
+pub fn xa_gas_xr_disp(pfx: Val, base: Val, idx: Val, sc: Val, disp: Val, rname: Val) -> Val {
+    let m = xa_gas_idxmem_disp(base, idx, sc, disp);
+    xa_cat5(pfx, m, ", ", rname, "\n")
+}
+
+/// Render a zero-displacement indexed SIB memory load in Intel-syntax GAS.
+pub fn xa_gas_rx(pfx: Val, rname: Val, mid: Val, base: Val, idx: Val, sc: Val) -> Val {
+    xa_gas_rx_disp(pfx, rname, mid, base, idx, sc, 0)
+}
+
+/// Render a zero-displacement indexed SIB memory store in Intel-syntax GAS.
+pub fn xa_gas_xr(pfx: Val, base: Val, idx: Val, sc: Val, rname: Val) -> Val {
+    xa_gas_xr_disp(pfx, base, idx, sc, 0, rname)
+}
+
+/// Render a zero-extending byte memory load (movzx r64, byte ptr [base+disp]) in GAS.
+pub fn xa_gas_movzxrm(dst: Val, base: Val, disp: Val) -> Val {
+    let m = xa_gas_mem(base, disp);
+    xa_cat5("  movzx ", xa_reg_name(dst), ", byte ptr ", m, "\n")
+}
+
+/// Render an XMM memory-load instruction line with explicit pointer width in GAS.
+pub fn xa_gas_xm(pfx: Val, ptr: Val, xmm: Val, base: Val, disp: Val) -> Val {
+    let m = xa_gas_mem(base, disp);
+    xa_cat5(pfx, xa_xmm_name(xmm), concat(", ", ptr), m, "\n")
+}
+
+/// Render an unaligned 128-bit movdqu XMM load in Intel-syntax GAS.
+pub fn xa_gas_movdquxm(xmm: Val, base: Val, disp: Val) -> Val {
+    xa_gas_xm("  movdqu ", "xmmword ptr ", xmm, base, disp)
+}
+
+/// Render a scalar 64-bit movsd XMM load in Intel-syntax GAS.
+pub fn xa_gas_movsdxm(xmm: Val, base: Val, disp: Val) -> Val {
+    xa_gas_xm("  movsd ", "qword ptr ", xmm, base, disp)
+}
+
+/// Render a two-operand XMM-to-XMM SSE instruction line in Intel-syntax GAS.
+pub fn xa_gas_xx(pfx: Val, xdst: Val, xsrc: Val) -> Val {
+    xa_cat5(pfx, xa_xmm_name(xdst), ", ", xa_xmm_name(xsrc), "\n")
+}
+
+/// Render a YMM memory-load/broadcast AVX instruction line in Intel-syntax GAS.
+pub fn xa_gas_ym(pfx: Val, ptr: Val, ymm: Val, base: Val, disp: Val) -> Val {
+    let m = xa_gas_mem(base, disp);
+    xa_cat5(pfx, xa_ymm_name(ymm), concat(", ", ptr), m, "\n")
+}
+
+/// Render a three-operand YMM AVX/AVX2/FMA instruction line in Intel-syntax GAS.
+pub fn xa_gas_yyy(pfx: Val, ydst: Val, ysrc1: Val, ysrc2: Val) -> Val {
+    xa_cat5(pfx, xa_ymm_name(ydst), ", ", xa_ymm_name(ysrc1), xa_cat3(", ", xa_ymm_name(ysrc2), "\n"))
+}
+
+/// Format a generic two-operand Intel-syntax GAS ALU instruction line.
+pub fn xa_gas_alu_line(pfx: Val, lhs: Val, rhs: Val) -> Val {
+    let head_2 = concat(pfx, " ");
+    let tail_2 = concat(", ", rhs);
+    xa_cat4(head_2, lhs, tail_2, "\n")
+}
+
+/// Tail-recursively render an entire normalized IR list into Intel-syntax GAS text.
+pub fn xa_emit_gas_loop(insts: Val, acc: Val) -> Val {
+    if insts.is_none() {
+        xa_join_rev(acc)
+    } else {
+        xa_emit_gas_loop(tail(insts), cons(xa_gas_inst(head(insts)), acc))
+    }
+}
+
+/// Emit a complete Linux x86-64 .s assembly file (.text, .data, .bss) for optional GAS cross-checks.
+pub fn xa_emit_gas(codeinsts: Val, datainsts: Val, bsssize: Val) -> Val {
+    let hdr = ".intel_syntax noprefix\n.text\n.global _start\n";
+    let ctxt = xa_emit_gas_loop(xa_norm_insts(codeinsts), None);
+    let dhdr = "\n.data\n.p2align 3\n";
+    let dtxt = xa_emit_gas_loop(xa_norm_insts(datainsts), None);
+    let btxt = xa_cat3("\n.bss\n.p2align 3\nxa_bss_base:\n  .zero ", bsssize.to_string(), "\n");
+    xa_cat5(hdr, ctxt, dhdr, dtxt, btxt)
+}
+
+/// Compute the encoded byte length of ModR/M + optional SIB (rsp/r12) + disp0/8/32 tail.
+pub fn xa_mem_tail_len(base: Val, disp: Val) -> Val {
+    let bl = (base & 7);
+    let sib = (if (bl == 4) { 1 } else { 0 });
+    if ((disp == 0) && (!(bl == 5))) {
+        al_wrap((1 + sib))
+    } else if ((disp >= -128) && (disp <= 127)) {
+        al_wrap((2 + sib))
+    } else {
+        al_wrap((5 + sib))
+    }
+}
+
+/// Extract the optional 5th-element displacement from an indexed SIB IR instruction (default 0).
+pub fn xa_idx_disp(ins: Val) -> Val {
+    let t4 = tail(tail(tail(tail(ins))));
+    if pairp(t4) {
+        head(t4)
+    } else {
+        0
+    }
+}
+
+/// Compute ModR/M + SIB + disp0/8/32 tail length for indexed SIB instructions (handling rbp/r13 disp0).
+pub fn xa_idx_disp_tail_len(base: Val, disp: Val) -> Val {
+    let bl = (base & 7);
+    if ((disp == 0) && (!(bl == 5))) {
+        2
+    } else if ((disp >= -128) && (disp <= 127)) {
+        3
+    } else {
+        6
+    }
+}
+
+/// Compute the zero-displacement indexed SIB ModR/M+SIB(+disp8 for rbp/r13) byte length.
+pub fn xa_idx_tail_len(base: Val) -> Val {
+    xa_idx_disp_tail_len(base, 0)
+}
+
+/// Compute bytes (0..7) needed to align an offset or vaddr up to an 8-byte boundary.
+pub fn xa_align8_pad(n: Val) -> Val {
+    let rem = (n & 7);
+    if (rem == 0) {
+        0
+    } else {
+        al_wrap((8 - rem))
+    }
+}
+
+/// Compute bytes (0..15) needed to align an offset or vaddr up to a 16-byte boundary.
+pub fn xa_align16_pad(n: Val) -> Val {
+    let rem = (n & 15);
+    if (rem == 0) {
+        0
+    } else {
+        al_wrap((16 - rem))
+    }
+}
+
+/// Return exact encoded x86-64 machine-code byte length of any IR instruction (must match xa-enc-inst-raw).
+pub fn xa_inst_size(ins: Val, pos: Val) -> Val {
+    match head(ins) {
+        0 => {
+            0
+        }
+        2 | 14 => {
+            al_wrap((2 + xa_mem_tail_len(nth(2, ins), nth(3, ins))))
+        }
+        3 | 39 => {
+            al_wrap((2 + xa_mem_tail_len(nth(1, ins), nth(2, ins))))
+        }
+        135 => {
+            al_wrap(((if ((nth(1, ins) >= 8) || (nth(2, ins) >= 8)) { 2 } else { 1 }) + xa_mem_tail_len(nth(2, ins), nth(3, ins))))
+        }
+        136 => {
+            al_wrap(((if ((nth(3, ins) >= 8) || (nth(1, ins) >= 8)) { 2 } else { 1 }) + xa_mem_tail_len(nth(1, ins), nth(2, ins))))
+        }
+        137 => {
+            if (nth(1, ins) >= 8) {
+                4
+            } else {
+                3
+            }
+        }
+        138 => {
+            if (nth(1, ins) >= 8) {
+                3
+            } else {
+                2
+            }
+        }
+        4 => {
+            xa_movri_size(nth(1, ins), nth(2, ins))
+        }
+        5 => {
+            6
+        }
+        6 | 8 | 52 | 53 | 54 | 68 | 75 => {
+            2
+        }
+        7 | 9 | 69 | 79 | 80 | 92 | 93 => {
+            5
+        }
+        10 | 11 | 12 | 31 | 32 | 33 => {
+            xa_aluri_size(nth(2, ins))
+        }
+        13 => {
+            xa_testri_size(nth(1, ins), nth(2, ins))
+        }
+        15 | 16 | 17 => {
+            7
+        }
+        18 | 19 => {
+            al_wrap((1 + xa_reg_hi(nth(1, ins))))
+        }
+        20 => {
+            xa_pushi_size(nth(1, ins))
+        }
+        21 => {
+            1
+        }
+        34 | 35 | 36 | 37 | 76 | 78 | 139 => {
+            4
+        }
+        38 => {
+            al_wrap((3 + xa_mem_tail_len(nth(2, ins), nth(3, ins))))
+        }
+        40 => {
+            al_wrap((3 + xa_idx_disp_tail_len(nth(2, ins), xa_idx_disp(ins))))
+        }
+        41 | 43 | 45 => {
+            al_wrap((2 + xa_idx_disp_tail_len(nth(1, ins), xa_idx_disp(ins))))
+        }
+        42 | 44 => {
+            al_wrap((2 + xa_idx_disp_tail_len(nth(2, ins), xa_idx_disp(ins))))
+        }
+        46 | 47 => {
+            8
+        }
+        48 => {
+            (nth(1, ins)).len()
+        }
+        49 => {
+            nth(1, ins)
+        }
+        50 => {
+            xa_align8_pad(pos)
+        }
+        51 => {
+            xa_align16_pad(pos)
+        }
+        59 | 60 => {
+            al_wrap((2 + xa_reg_hi(nth(1, ins))))
+        }
+        70 | 71 => {
+            9
+        }
+        72 | 74 => {
+            al_wrap((4 + xa_mem_tail_len(nth(1, ins), nth(2, ins))))
+        }
+        73 => {
+            al_wrap((3 + xa_mem_tail_len(nth(1, ins), nth(2, ins))))
+        }
+        77 => {
+            xa_aluri_size(nth(3, ins))
+        }
+        81 => {
+            let tl = xa_mem_tail_len(nth(2, ins), nth(3, ins));
+            if ((nth(1, ins) >= 8) || (nth(2, ins) >= 8)) {
+                al_wrap((4 + tl))
+            } else {
+                al_wrap((3 + tl))
+            }
+        }
+        82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 94 | 99 | 100 | 101 | 102 | 116 | 117 | 118 | 119 => {
+            if ((nth(1, ins) >= 8) || (nth(2, ins) >= 8)) {
+                5
+            } else {
+                4
+            }
+        }
+        84 => {
+            if ((nth(1, ins) >= 8) || (nth(2, ins) >= 8)) {
+                5
+            } else {
+                4
+            }
+        }
+        95 | 97 | 114 => {
+            let tl = xa_mem_tail_len(nth(2, ins), nth(3, ins));
+            if ((nth(1, ins) >= 8) || (nth(2, ins) >= 8)) {
+                al_wrap((4 + tl))
+            } else {
+                al_wrap((3 + tl))
+            }
+        }
+        96 | 98 | 115 => {
+            let tl = xa_mem_tail_len(nth(1, ins), nth(2, ins));
+            if ((nth(1, ins) >= 8) || (nth(3, ins) >= 8)) {
+                al_wrap((4 + tl))
+            } else {
+                al_wrap((3 + tl))
+            }
+        }
+        103 => {
+            2
+        }
+        104 | 105 => {
+            3
+        }
+        106 | 111 | 121 | 126 | 127 | 134 => {
+            al_wrap((4 + xa_mem_tail_len(nth(2, ins), nth(3, ins))))
+        }
+        107 | 122 | 128 => {
+            al_wrap((4 + xa_mem_tail_len(nth(1, ins), nth(2, ins))))
+        }
+        108 | 109 | 110 | 113 | 123 | 124 | 125 | 129 | 130 | 131 | 132 | 133 => {
+            5
+        }
+        112 => {
+            6
+        }
+        120 => {
+            al_wrap((2 + xa_idx_disp_tail_len(nth(2, ins), xa_idx_disp(ins))))
+        }
+        140 => {
+            if (nth(2, ins) >= 4) {
+                4
+            } else {
+                3
+            }
+        }
+        141 => {
+            if (nth(1, ins) >= 4) {
+                4
+            } else {
+                3
+            }
+        }
+        142 => {
+            al_wrap((6 + xa_mem_tail_len(nth(1, ins), nth(2, ins))))
+        }
+        143 => {
+            al_wrap((3 + xa_mem_tail_len(nth(2, ins), nth(3, ins))))
+        }
+        144 => {
+            al_wrap(((if ((nth(1, ins) >= 8) || (nth(3, ins) >= 8)) { 3 } else { 2 }) + xa_mem_tail_len(nth(1, ins), nth(2, ins))))
+        }
+        145 => {
+            if (nth(1, ins) == 32) {
+                3
+            } else {
+                4
+            }
+        }
+        148 => {
+            al_wrap((2 + xa_idx_disp_tail_len(nth(2, ins), nth(5, ins))))
+        }
+        150 => {
+            13
+        }
+        _ => {
+            3
+        }
+    }
+}
+
+/// Add 1 to an instruction tail size (Stage-0 sizing helper).
+pub fn xa_sz_plus1(n: Val) -> Val {
+    al_wrap((1 + n))
+}
+
+/// Add 2 to an instruction tail size (Stage-0 sizing helper).
+pub fn xa_sz_plus2(n: Val) -> Val {
+    al_wrap((2 + n))
+}
+
+/// Add 3 to an instruction tail size (Stage-0 sizing helper).
+pub fn xa_sz_plus3(n: Val) -> Val {
+    al_wrap((3 + n))
+}
+
+/// Add 4 to an instruction tail size (Stage-0 sizing helper).
+pub fn xa_sz_plus4(n: Val) -> Val {
+    al_wrap((4 + n))
+}
+
+/// Return encoded byte size of push imm (2 bytes for i8, 5 bytes for i32).
+pub fn xa_pushi_size(imm: Val) -> Val {
+    if al_truthy(xa_i8_fits(imm)) {
+        2
+    } else {
+        5
+    }
+}
+
+/// Test whether an indexed IR opcode is a store (41/43/45) rather than a load.
+pub fn xa_op_is_xr(op: Val) -> Val {
+    ((op == 41) || ((op == 43) || (op == 45)))
+}
+
+/// Compute zero-displacement indexed load/store byte size by selecting the base register operand.
+pub fn xa_idx_size_pick(ins: Val, op: Val) -> Val {
+    if al_truthy(xa_op_is_xr(op)) {
+        al_wrap((2 + xa_idx_tail_len(nth(1, ins))))
+    } else {
+        al_wrap((2 + xa_idx_tail_len(nth(2, ins))))
+    }
+}
+
+/// Return exact byte size of mov-ri: 5/6 (u32 zero-ext), 7 (sign-ext i32), or 10 (full movabs i64).
+pub fn xa_movri_size(dst: Val, imm: Val) -> Val {
+    if al_truthy(xa_u32_fits(imm)) {
+        al_wrap((5 + xa_reg_hi(dst)))
+    } else if al_truthy(xa_i32_fits(imm)) {
+        7
+    } else {
+        10
+    }
+}
+
+/// Return exact byte size of test-ri: compact 8-bit test for 0..127, else 7-byte REX.W test imm32.
+pub fn xa_testri_size(dst: Val, imm: Val) -> Val {
+    if ((imm >= 0) && (imm <= 127)) {
+        xa_testri8_size(dst)
+    } else {
+        7
+    }
+}
+
+/// Return exact byte size of compact 8-bit test r8, imm8 (2 for al, 3 for cl/dl/bl, 4 with REX).
+pub fn xa_testri8_size(dst: Val) -> Val {
+    if (dst == 0) {
+        2
+    } else if (dst <= 3) {
+        3
+    } else {
+        4
+    }
+}
+
+/// Return exact byte size of REX.W ALU r64, imm (4 bytes for sign-extended i8, else 7 for i32).
+pub fn xa_aluri_size(imm: Val) -> Val {
+    if al_truthy(xa_i8_fits(imm)) {
+        4
+    } else {
+        7
+    }
+}
+
+/// Alias delegating to xa-inst-size for exact instruction sizing.
+pub fn xa_inst_size_clean(ins: Val, pos: Val) -> Val {
+    xa_inst_size(ins, pos)
+}
+
+/// Map register-register ALU/compare/test IR opcodes to their primary x86-64 opcode byte.
+pub fn xa_alu_rr_opcode(op: Val) -> Val {
+    match op {
+        23 => {
+            1
+        }
+        25 => {
+            9
+        }
+        29 => {
+            17
+        }
+        30 => {
+            25
+        }
+        26 => {
+            33
+        }
+        24 => {
+            41
+        }
+        27 => {
+            49
+        }
+        22 => {
+            57
+        }
+        28 => {
+            133
+        }
+        _ => {
+            137
+        }
+    }
+}
+
+/// Map register-immediate ALU IR opcodes to their ModR/M /reg opcode extension (0..7).
+pub fn xa_alu_ri_ext(op: Val) -> Val {
+    match op {
+        11 => {
+            0
+        }
+        32 => {
+            1
+        }
+        31 => {
+            4
+        }
+        12 => {
+            5
+        }
+        33 => {
+            6
+        }
+        _ => {
+            7
+        }
+    }
+}
+
+/// Map unary/wide-mul/div IR opcodes (61..66) to their 0xF7 ModR/M /reg extension (2..7).
+pub fn xa_unary_ext(op: Val) -> Val {
+    match op {
+        62 => {
+            2
+        }
+        61 => {
+            3
+        }
+        63 => {
+            4
+        }
+        64 => {
+            5
+        }
+        65 => {
+            6
+        }
+        _ => {
+            7
+        }
+    }
+}
+
+/// Map shift IR opcodes (shl/shr/sar) to their 0xC1/0xD3 ModR/M /reg extension (4/5/7).
+pub fn xa_shift_ext(op: Val) -> Val {
+    match op {
+        34 => {
+            4
+        }
+        35 => {
+            5
+        }
+        _ => {
+            7
+        }
+    }
+}
+
+/// Linearly looks up a key in a small `(key . val)` alist (returning `nil` if absent) so small functions avoid hash-map allocation.
+pub fn xa_alist_get_val(k: Val, xs: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else {
+        let e = head(xs);
+        if (head(e) == k) {
+            tail(e)
+        } else {
+            xa_alist_get_val(k, tail(xs))
+        }
+    }
+}
+
+/// Looks up a label in a polymorphic table (`nil`, small alist, or hash map), returning its bound value or `nil`.
+pub fn xa_lbl_get_val(lbl: Val, tbl: Val) -> Val {
+    if tbl.is_none() {
+        None
+    } else if pairp(tbl) {
+        xa_alist_get_val(lbl, tbl)
+    } else {
+        tbl.get(lbl)
+    }
+}
+
+/// Resolve a label's virtual address from the symbol table or abort on an undefined label.
+pub fn xa_lookup_label(lbl: Val, tbl: Val) -> Val {
+    let dst = xa_lbl_get_val(lbl, tbl);
+    if dst.is_none() {
+        panic!("{}", concat("Unknown x86 label: ", xa_gas_lbl(lbl)));
+    } else {
+        dst
+    }
+}
+
+/// Represent cnt zero-padding bytes compactly as a negative integer run-length chunk.
+pub fn xa_push_zeros_raw(cnt: Val, acc: Val) -> Val {
+    if (cnt <= 0) {
+        acc
+    } else {
+        cons(al_wrap((0 - cnt)), acc)
+    }
+}
+
+/// Push a non-empty raw byte string directly onto the packed machine-code chunk list.
+pub fn xa_push_ascii_raw(s: Val, acc: Val) -> Val {
+    if (s.len() == 0) {
+        acc
+    } else {
+        cons(s, acc)
+    }
+}
+
+/// Encode 64-bit register-to-register mov (REX.W 0x89 ModRM) into a packed 3-byte chunk.
+pub fn xa_enc_movrr_raw(dst: Val, src: Val, acc: Val) -> Val {
+    let rex = xa_rex_w1(xa_reg_hi(src), xa_reg_hi(dst));
+    let mrm = xa_modrm(3, xa_reg_lo(src), xa_reg_lo(dst));
+    cons(xa_pk3(rex, 137, mrm), acc)
+}
+
+/// Direct x86-64/SSE/AVX2 binary encoder emitting packed byte chunks for IR opcodes 0..150.
+pub fn xa_enc_inst_raw(ins: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
+    let op = head(ins);
+    match op {
+        0 => {
+            acc
+        }
+        1 => {
+            xa_enc_movrr_raw(nth(1, ins), nth(2, ins), acc)
+        }
+        2 => {
+            xa_enc_memop_raw(1, 139, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+        }
+        135 => {
+            xa_enc_memop32_raw(139, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+        }
+        136 => {
+            xa_enc_memop32_raw(137, nth(3, ins), nth(1, ins), nth(2, ins), acc)
+        }
+        137 => {
+            xa_enc_ror32_raw(nth(1, ins), nth(2, ins), acc)
+        }
+        138 => {
+            xa_enc_bswap32_raw(nth(1, ins), acc)
+        }
+        3 => {
+            xa_enc_memop_raw(1, 137, nth(3, ins), nth(1, ins), nth(2, ins), acc)
+        }
+        4 => {
+            xa_enc_movri_raw(nth(1, ins), nth(2, ins), acc)
+        }
+        5 => {
+            xa_enc_jcc_raw(nth(1, ins), nth(2, ins), vaddr, lbls, acc)
+        }
+        6 => {
+            xa_enc_jccs_raw(nth(1, ins), nth(2, ins), vaddr, lbls, acc)
+        }
+        7 => {
+            xa_enc_rel5_raw(233, nth(1, ins), vaddr, lbls, acc)
+        }
+        8 => {
+            xa_enc_jmps_raw_to(nth(1, ins), vaddr, lbls, acc)
+        }
+        9 => {
+            xa_enc_rel5_raw(232, nth(1, ins), vaddr, lbls, acc)
+        }
+        10 | 11 | 12 | 31 | 32 | 33 => {
+            xa_enc_aluri_raw(op, nth(1, ins), nth(2, ins), acc)
+        }
+        13 => {
+            xa_enc_testri_raw(nth(1, ins), nth(2, ins), acc)
+        }
+        14 => {
+            xa_enc_memop_raw(1, 141, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+        }
+        15 => {
+            xa_enc_ripop_raw(141, nth(1, ins), nth(2, ins), vaddr, lbls, acc)
+        }
+        16 => {
+            xa_enc_ripop_raw(139, nth(1, ins), nth(2, ins), vaddr, lbls, acc)
+        }
+        17 => {
+            xa_enc_ripop_raw(137, nth(2, ins), nth(1, ins), vaddr, lbls, acc)
+        }
+        18 => {
+            xa_enc_pushpop_raw(80, nth(1, ins), acc)
+        }
+        19 => {
+            xa_enc_pushpop_raw(88, nth(1, ins), acc)
+        }
+        20 => {
+            xa_enc_pushi_raw(nth(1, ins), acc)
+        }
+        21 => {
+            cons(xa_pk1(195), acc)
+        }
+        22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 => {
+            xa_enc_alurr_raw(ins, op, acc)
+        }
+        34 | 35 | 36 => {
+            xa_enc_shiftr_raw(op, nth(1, ins), nth(2, ins), acc)
+        }
+        37 => {
+            xa_enc_imulrr_raw(nth(1, ins), nth(2, ins), acc)
+        }
+        38 => {
+            xa_enc_movzx_mem_raw(nth(1, ins), nth(2, ins), nth(3, ins), acc)
+        }
+        39 => {
+            xa_enc_memop_raw(0, 136, nth(3, ins), nth(1, ins), nth(2, ins), acc)
+        }
+        40 => {
+            xa_enc_movzx_idx_disp_raw(nth(1, ins), nth(2, ins), nth(3, ins), xa_idx_disp(ins), acc)
+        }
+        41 => {
+            xa_enc_idxop_disp_raw(0, 136, nth(3, ins), nth(1, ins), nth(2, ins), 0, xa_idx_disp(ins), acc)
+        }
+        42 => {
+            xa_enc_idxop_disp_raw(0, 139, nth(1, ins), nth(2, ins), nth(3, ins), 2, xa_idx_disp(ins), acc)
+        }
+        43 => {
+            xa_enc_idxop_disp_raw(0, 137, nth(3, ins), nth(1, ins), nth(2, ins), 2, xa_idx_disp(ins), acc)
+        }
+        44 => {
+            xa_enc_idxop_disp_raw(1, 139, nth(1, ins), nth(2, ins), nth(3, ins), 3, xa_idx_disp(ins), acc)
+        }
+        45 => {
+            xa_enc_idxop_disp_raw(1, 137, nth(3, ins), nth(1, ins), nth(2, ins), 3, xa_idx_disp(ins), acc)
+        }
+        46 => {
+            xa_push_u64_raw(nth(1, ins), acc)
+        }
+        47 => {
+            xa_push_u64_raw(xa_lookup_label(nth(1, ins), lbls), acc)
+        }
+        48 => {
+            xa_push_ascii_raw(nth(1, ins), acc)
+        }
+        49 => {
+            xa_push_zeros_raw(nth(1, ins), acc)
+        }
+        50 => {
+            xa_push_zeros_raw(xa_align8_pad(vaddr), acc)
+        }
+        51 => {
+            xa_push_nops_raw(xa_align16_pad(vaddr), acc)
+        }
+        52 => {
+            cons(xa_pk2(72, 153), acc)
+        }
+        53 => {
+            cons(xa_pk2(15, 5), acc)
+        }
+        54 => {
+            cons(xa_pk2(243, 164), acc)
+        }
+        55 => {
+            cons(xa_pk3(243, 72, 165), acc)
+        }
+        56 => {
+            xa_enc_movrr32_raw(nth(1, ins), nth(2, ins), acc)
+        }
+        57 => {
+            xa_enc_shiftcl_raw(4, nth(1, ins), acc)
+        }
+        58 => {
+            xa_enc_shiftcl_raw(5, nth(1, ins), acc)
+        }
+        59 => {
+            xa_enc_regff_raw(2, nth(1, ins), acc)
+        }
+        60 => {
+            xa_enc_regff_raw(4, nth(1, ins), acc)
+        }
+        67 => {
+            xa_enc_shiftcl_raw(7, nth(1, ins), acc)
+        }
+        68 => {
+            cons(xa_pk2(15, 49), acc)
+        }
+        69 => {
+            xa_enc_popcnt_raw(nth(1, ins), nth(2, ins), acc)
+        }
+        70 => {
+            xa_enc_gsop_raw(139, nth(1, ins), nth(2, ins), acc)
+        }
+        71 => {
+            xa_enc_gsop_raw(137, nth(2, ins), nth(1, ins), acc)
+        }
+        72 => {
+            xa_enc_lock0f_raw(193, nth(3, ins), nth(1, ins), nth(2, ins), acc)
+        }
+        73 => {
+            xa_enc_lockxchg_raw(nth(3, ins), nth(1, ins), nth(2, ins), acc)
+        }
+        74 => {
+            xa_enc_lock0f_raw(177, nth(3, ins), nth(1, ins), nth(2, ins), acc)
+        }
+        75 => {
+            cons(xa_pk2(243, 144), acc)
+        }
+        76 => {
+            xa_enc_cmovcc_raw(nth(1, ins), nth(2, ins), nth(3, ins), acc)
+        }
+        77 => {
+            xa_enc_imulrri_raw(nth(1, ins), nth(2, ins), nth(3, ins), acc)
+        }
+        78 => {
+            xa_enc_bsf_raw(nth(1, ins), nth(2, ins), acc)
+        }
+        139 => {
+            xa_enc_bsr_raw(nth(1, ins), nth(2, ins), acc)
+        }
+        79 => {
+            xa_enc_pfx_rexw_xr_raw(102, 110, nth(1, ins), nth(2, ins), acc)
+        }
+        80 => {
+            xa_enc_pfx_rexw_xr_raw(102, 126, nth(2, ins), nth(1, ins), acc)
+        }
+        81 => {
+            xa_enc_movdquxm_raw(nth(1, ins), nth(2, ins), nth(3, ins), acc)
+        }
+        82 => {
+            xa_enc_xx_raw(102, 116, nth(1, ins), nth(2, ins), acc)
+        }
+        83 => {
+            xa_enc_xx_raw(102, 235, nth(1, ins), nth(2, ins), acc)
+        }
+        84 => {
+            xa_enc_pmovmskb_raw(nth(1, ins), nth(2, ins), acc)
+        }
+        85 => {
+            xa_enc_xx_raw(102, 108, nth(1, ins), nth(2, ins), acc)
+        }
+        86 => {
+            xa_enc_xx_raw(242, 88, nth(1, ins), nth(2, ins), acc)
+        }
+        87 => {
+            xa_enc_xx_raw(242, 92, nth(1, ins), nth(2, ins), acc)
+        }
+        88 => {
+            xa_enc_xx_raw(242, 89, nth(1, ins), nth(2, ins), acc)
+        }
+        89 => {
+            xa_enc_xx_raw(242, 94, nth(1, ins), nth(2, ins), acc)
+        }
+        90 => {
+            xa_enc_xx_raw(242, 81, nth(1, ins), nth(2, ins), acc)
+        }
+        91 => {
+            xa_enc_xx_raw(102, 46, nth(1, ins), nth(2, ins), acc)
+        }
+        92 => {
+            xa_enc_pfx_rexw_xr_raw(242, 42, nth(1, ins), nth(2, ins), acc)
+        }
+        93 => {
+            xa_enc_cvttsd2si_raw(nth(1, ins), nth(2, ins), acc)
+        }
+        94 => {
+            xa_enc_xx_raw(242, 16, nth(1, ins), nth(2, ins), acc)
+        }
+        95 => {
+            xa_enc_pfx_xmem_raw(242, 16, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+        }
+        96 => {
+            xa_enc_pfx_xmem_raw(242, 17, nth(3, ins), nth(1, ins), nth(2, ins), acc)
+        }
+        97 => {
+            xa_enc_pfx_xmem_raw(102, 16, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+        }
+        98 => {
+            xa_enc_pfx_xmem_raw(102, 17, nth(3, ins), nth(1, ins), nth(2, ins), acc)
+        }
+        99 => {
+            xa_enc_xx_raw(102, 88, nth(1, ins), nth(2, ins), acc)
+        }
+        100 => {
+            xa_enc_xx_raw(102, 89, nth(1, ins), nth(2, ins), acc)
+        }
+        101 => {
+            xa_enc_xx_raw(102, 20, nth(1, ins), nth(2, ins), acc)
+        }
+        102 => {
+            xa_enc_xx_raw(102, 21, nth(1, ins), nth(2, ins), acc)
+        }
+        103 => {
+            cons(xa_pk2(15, 162), acc)
+        }
+        104 => {
+            cons(xa_pk3(15, 1, 208), acc)
+        }
+        105 => {
+            cons(xa_pk3(197, 248, 119), acc)
+        }
+        106 => {
+            xa_enc_vex_ymem_raw(1, 16, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+        }
+        107 => {
+            xa_enc_vex_ymem_raw(1, 17, nth(3, ins), nth(1, ins), nth(2, ins), acc)
+        }
+        108 => {
+            xa_enc_vex_yyy_raw(1, 0, 88, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+        }
+        109 => {
+            xa_enc_vex_yyy_raw(1, 0, 89, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+        }
+        110 => {
+            xa_enc_vex_yyy_raw(2, 1, 184, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+        }
+        111 => {
+            xa_enc_vex_ymem_raw(2, 25, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+        }
+        112 => {
+            xa_enc_vextractf128_raw(nth(1, ins), nth(2, ins), nth(3, ins), acc)
+        }
+        113 => {
+            xa_enc_vex_yyy_raw(1, 0, 239, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+        }
+        114 => {
+            xa_enc_pfx_xmem_raw(243, 16, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+        }
+        115 => {
+            xa_enc_pfx_xmem_raw(243, 17, nth(3, ins), nth(1, ins), nth(2, ins), acc)
+        }
+        116 => {
+            xa_enc_xx_raw(243, 90, nth(1, ins), nth(2, ins), acc)
+        }
+        117 => {
+            xa_enc_xx_raw(242, 90, nth(1, ins), nth(2, ins), acc)
+        }
+        118 => {
+            xa_enc_xx_raw(243, 88, nth(1, ins), nth(2, ins), acc)
+        }
+        119 => {
+            xa_enc_xx_raw(243, 89, nth(1, ins), nth(2, ins), acc)
+        }
+        120 => {
+            xa_enc_idxop_disp_raw(1, 99, nth(1, ins), nth(2, ins), nth(3, ins), 2, xa_idx_disp(ins), acc)
+        }
+        121 => {
+            xa_enc_vex_ymem_pp_raw(1, 0, 16, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+        }
+        134 => {
+            xa_enc_vex_ymem_pp_raw(1, 0, 90, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+        }
+        122 => {
+            xa_enc_vex_ymem_pp_raw(1, 0, 17, nth(3, ins), nth(1, ins), nth(2, ins), acc)
+        }
+        123 => {
+            xa_enc_vex_yyy_pp_raw(1, 0, 0, 88, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+        }
+        124 => {
+            xa_enc_vex_yyy_pp_raw(1, 0, 0, 89, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+        }
+        125 => {
+            xa_enc_vex_yyy_pp_raw(2, 1, 0, 184, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+        }
+        126 => {
+            xa_enc_vex_ymem_pp_raw(2, 1, 24, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+        }
+        127 => {
+            xa_enc_vex_ymem_pp_raw(1, 2, 111, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+        }
+        128 => {
+            xa_enc_vex_ymem_pp_raw(1, 2, 127, nth(3, ins), nth(1, ins), nth(2, ins), acc)
+        }
+        129 => {
+            xa_enc_vex_yyy_pp_raw(1, 1, 0, 254, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+        }
+        130 => {
+            xa_enc_vex_yyy_pp_raw(2, 1, 0, 64, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+        }
+        131 => {
+            xa_enc_vex_yyy_pp_raw(1, 1, 0, 116, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+        }
+        132 => {
+            xa_enc_vex_yy_pp_raw(1, 1, 215, nth(1, ins), nth(2, ins), acc)
+        }
+        133 => {
+            xa_enc_vex_yy_pp_raw(2, 1, 120, nth(1, ins), nth(2, ins), acc)
+        }
+        140 => {
+            xa_enc_setcc_raw(nth(1, ins), nth(2, ins), acc)
+        }
+        141 => {
+            xa_enc_movzx_rb_raw(nth(1, ins), acc)
+        }
+        142 => {
+            xa_enc_mov_mi64_raw(nth(1, ins), nth(2, ins), nth(3, ins), acc)
+        }
+        143 => {
+            xa_enc_movsx_rm16_raw(nth(1, ins), nth(2, ins), nth(3, ins), acc)
+        }
+        144 => {
+            xa_enc_mov_mr16_raw(nth(1, ins), nth(2, ins), nth(3, ins), acc)
+        }
+        145 => {
+            xa_enc_movsx_rr_raw(nth(1, ins), nth(2, ins), nth(3, ins), acc)
+        }
+        148 => {
+            xa_enc_idxop_disp_raw(1, 141, nth(1, ins), nth(2, ins), nth(3, ins), nth(4, ins), nth(5, ins), acc)
+        }
+        150 => {
+            xa_enc_mov_gsi64_raw(nth(1, ins), nth(2, ins), acc)
+        }
+        _ => {
+            xa_enc_unary_raw(op, nth(1, ins), acc)
+        }
+    }
+}
+
+/// Encode a 2-byte short unconditional jump (0xEB rel8), failing closed if target exceeds i8.
+pub fn xa_enc_jmps_raw_to(lbl: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
+    let dst = xa_lookup_label(lbl, lbls);
+    let nxt = al_wrap((vaddr + 2));
+    let rel = al_wrap((dst - nxt));
+    if xa_i8_fits(rel).is_none() {
+        panic!("{}", concat("Short jmp out of range: ", xa_gas_lbl(lbl)));
+    } else {
+        cons(xa_pk2(235, rel), acc)
+    }
+}
+
+/// Encode a 2-byte short conditional jump (0x70+cc rel8), failing closed if target exceeds i8.
+pub fn xa_enc_jccs_raw(cc: Val, lbl: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
+    let ccnum = xa_cc_code(cc);
+    let dst = xa_lookup_label(lbl, lbls);
+    let nxt = al_wrap((vaddr + 2));
+    let rel = al_wrap((dst - nxt));
+    if xa_i8_fits(rel).is_none() {
+        panic!("{}", concat("Short jcc out of range: ", xa_gas_lbl(lbl)));
+    } else {
+        let opc = al_wrap((112 + ccnum));
+        cons(xa_pk2(opc, rel), acc)
+    }
+}
+
+/// Encodes a 5-byte PC-relative `jmp`/`call` (`opc` + checked `rel32` from `vaddr+5`) using a pre-resolved target address.
+pub fn xa_enc_rel5_dst(opc: Val, lbl: Val, dst: Val, vaddr: Val, acc: Val) -> Val {
+    let nxt = al_wrap((vaddr + 5));
+    let rel = xa_chk_i32_lbl(al_wrap((dst - nxt)), lbl);
+    cons(xa_pk1_u32(opc, rel), acc)
+}
+
+/// Encode a 5-byte rel32 direct jmp (0xE9) or call (0xE8) relative to the next instruction vaddr.
+pub fn xa_enc_rel5_raw(opc: Val, lbl: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
+    xa_enc_rel5_dst(opc, lbl, xa_lookup_label(lbl, lbls), vaddr, acc)
+}
+
+/// Encodes a 6-byte near `jcc` (`0F 80+cc` + checked `rel32` from `vaddr+6`) using a pre-resolved target address.
+pub fn xa_enc_jcc_dst(cc: Val, lbl: Val, dst: Val, vaddr: Val, acc: Val) -> Val {
+    let ccnum = xa_cc_code(cc);
+    let nxt = al_wrap((vaddr + 6));
+    let rel = xa_chk_i32_lbl(al_wrap((dst - nxt)), lbl);
+    cons(xa_pk2_u32(15, al_wrap((128 + ccnum)), rel), acc)
+}
+
+/// Encode a 6-byte near conditional jump (0x0F 0x80+cc rel32) relative to the next instruction vaddr.
+pub fn xa_enc_jcc_raw(cc: Val, lbl: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
+    xa_enc_jcc_dst(cc, lbl, xa_lookup_label(lbl, lbls), vaddr, acc)
+}
+
+/// Encode a 32-bit zero-extending mov r32, r32 (REX 0x89 ModRM).
+pub fn xa_enc_movrr32_raw(dst: Val, src: Val, acc: Val) -> Val {
+    let rex = xa_rex(0, xa_reg_hi(src), 0, xa_reg_hi(dst));
+    let mrm = xa_modrm(3, xa_reg_lo(src), xa_reg_lo(dst));
+    cons(xa_pk3(rex, 137, mrm), acc)
+}
+
+/// Assert that a register number lies in 0..15 before emitting REX/ModRM bits.
+pub fn xa_chk_reg16(r: Val, what: Val) -> Val {
+    if ((r >= 0) && (r <= 15)) {
+        r
+    } else {
+        panic!("{}", concat(what, ": register out of range 0..15: ", r.to_string()));
+    }
+}
+
+/// 32-bit forms: the REX prefix (0x40|R<<2|B) is emitted only when an extension bit is needed
+/// Encode 32-bit immediate rotate-right (optional REX.B 0xC1 /1 imm8) with range checks.
+pub fn xa_enc_ror32_raw(dst: Val, cnt: Val, acc: Val) -> Val {
+    let d = xa_chk_reg16(dst, "ror-ri32");
+    let mrm = xa_modrm(3, 1, xa_reg_lo(d));
+    let c = xa_chk_shift(cnt);
+    if (xa_reg_hi(d) == 1) {
+        cons(xa_pk4(65, 193, mrm, c), acc)
+    } else {
+        cons(xa_pk3(193, mrm, c), acc)
+    }
+}
+
+/// Encode 32-bit byte-swap (optional REX.B 0x0F 0xC8+rd) for big-endian/hash conversions.
+pub fn xa_enc_bswap32_raw(dst: Val, acc: Val) -> Val {
+    let d = xa_chk_reg16(dst, "bswap32");
+    if (xa_reg_hi(d) == 1) {
+        cons(xa_pk3(65, 15, al_wrap((200 + xa_reg_lo(d)))), acc)
+    } else {
+        cons(xa_pk2(15, al_wrap((200 + xa_reg_lo(d)))), acc)
+    }
+}
+
+/// mov r32,[m] (opc 139) / mov [m],r32 (opc 137): REX only for r8-r15
+pub fn xa_enc_memop32_raw(opc: Val, r: Val, base: Val, disp: Val, acc: Val) -> Val {
+    let rr = xa_chk_reg16(r, "mov r32,[m]");
+    let bb = xa_chk_reg16(base, "mov r32,[m]");
+    if ((xa_reg_hi(rr) == 0) && (xa_reg_hi(bb) == 0)) {
+        xa_enc_memop32_nr(opc, rr, bb, disp, acc)
+    } else {
+        xa_enc_memop_raw(0, opc, rr, bb, disp, acc)
+    }
+}
+
+/// Encode 32-bit memory load/store without a REX prefix when both registers are in rax..rdi.
+pub fn xa_enc_memop32_nr(opc: Val, r: Val, base: Val, disp: Val, acc: Val) -> Val {
+    let rl = xa_reg_lo(r);
+    let bl = xa_reg_lo(base);
+    let hassib = (bl == 4);
+    if ((disp == 0) && (!(bl == 5))) {
+        if al_truthy(hassib) {
+            cons(xa_pk3(opc, xa_modrm(0, rl, bl), 36), acc)
+        } else {
+            cons(xa_pk2(opc, xa_modrm(0, rl, bl)), acc)
+        }
+    } else if al_truthy(xa_i8_fits(disp)) {
+        if al_truthy(hassib) {
+            cons(xa_pk4(opc, xa_modrm(1, rl, bl), 36, disp), acc)
+        } else {
+            cons(xa_pk3(opc, xa_modrm(1, rl, bl), disp), acc)
+        }
+    } else {
+        let d32 = xa_chk_i32(disp, "mem32");
+        if al_truthy(hassib) {
+            cons(xa_pk1_u32(36, d32), cons(xa_pk2(opc, xa_modrm(2, rl, bl)), acc))
+        } else {
+            cons(xa_pk2_u32(opc, xa_modrm(2, rl, bl), d32), acc)
+        }
+    }
+}
+
+/// Validate that a 32-bit rotate immediate lies in 0..31 before encoding.
+pub fn xa_chk_shift(n: Val) -> Val {
+    if ((n >= 0) && (n <= 31)) {
+        n
+    } else {
+        panic!("{}", concat("ror-ri32: rotate count out of range 0..31: ", n.to_string()));
+    }
+}
+
+/// Encode 64-bit variable shift by cl (REX.W 0xD3 /ext).
+pub fn xa_enc_shiftcl_raw(ext: Val, dst: Val, acc: Val) -> Val {
+    let rex = xa_rex(1, 0, 0, xa_reg_hi(dst));
+    let mrm = xa_modrm(3, ext, xa_reg_lo(dst));
+    cons(xa_pk3(rex, 211, mrm), acc)
+}
+
+/// Encode 64-bit push (0x50+rd) or pop (0x58+rd), prepending REX.B (0x41) for r8..r15.
+pub fn xa_enc_pushpop_raw(baseop: Val, r: Val, acc: Val) -> Val {
+    let opb = al_wrap((baseop + xa_reg_lo(r)));
+    if (xa_reg_hi(r) == 1) {
+        cons(xa_pk2(65, opb), acc)
+    } else {
+        cons(xa_pk1(opb), acc)
+    }
+}
+
+/// Encode push immediate using 2-byte sign-extended 0x6A for i8 or 5-byte 0x68 for i32.
+pub fn xa_enc_pushi_raw(imm: Val, acc: Val) -> Val {
+    if al_truthy(xa_i8_fits(imm)) {
+        cons(xa_pk2(106, imm), acc)
+    } else {
+        cons(xa_pk1_u32(104, xa_chk_i32(imm, "push-i")), acc)
+    }
+}
+
+/// Encode indirect register call (0xFF /2) or jmp (0xFF /4) with optional REX.B for r8..r15.
+pub fn xa_enc_regff_raw(ext: Val, r: Val, acc: Val) -> Val {
+    let mrm = xa_modrm(3, ext, xa_reg_lo(r));
+    if (xa_reg_hi(r) == 1) {
+        cons(xa_pk3(65, 255, mrm), acc)
+    } else {
+        cons(xa_pk2(255, mrm), acc)
+    }
+}
+
+/// Encode 64-bit conditional move (REX.W 0x0F 0x40+cc ModRM).
+pub fn xa_enc_cmovcc_raw(cc: Val, dst: Val, src: Val, acc: Val) -> Val {
+    let rex = xa_rex(1, xa_reg_hi(dst), 0, xa_reg_hi(src));
+    let opc2 = (64 + xa_cc_code(cc));
+    let mrm = xa_modrm(3, xa_reg_lo(dst), xa_reg_lo(src));
+    cons(xa_pk4(rex, 15, opc2, mrm), acc)
+}
+
+/// Encode 3-operand 64-bit imul r64, r64, imm using 0x6B (i8) or 0x69 (i32).
+pub fn xa_enc_imulrri_raw(dst: Val, src: Val, imm: Val, acc: Val) -> Val {
+    let rex = xa_rex(1, xa_reg_hi(dst), 0, xa_reg_hi(src));
+    let mrm = xa_modrm(3, xa_reg_lo(dst), xa_reg_lo(src));
+    if al_truthy(xa_i8_fits(imm)) {
+        cons(xa_pk4(rex, 107, mrm, imm), acc)
+    } else {
+        cons(xa_pk3_u32(rex, 105, mrm, xa_chk_i32(imm, "imul-rri")), acc)
+    }
+}
+
+/// Encode 64-bit bit-scan-forward (REX.W 0x0F 0xBC ModRM) for trailing-zero counts.
+pub fn xa_enc_bsf_raw(dst: Val, src: Val, acc: Val) -> Val {
+    let rex = xa_rex(1, xa_reg_hi(dst), 0, xa_reg_hi(src));
+    let mrm = xa_modrm(3, xa_reg_lo(dst), xa_reg_lo(src));
+    cons(xa_pk4(rex, 15, 188, mrm), acc)
+}
+
+/// Encode 64-bit bit-scan-reverse (REX.W 0x0F 0xBD ModRM) for highest-set-bit/CLZ.
+pub fn xa_enc_bsr_raw(dst: Val, src: Val, acc: Val) -> Val {
+    let rex = xa_rex(1, xa_reg_hi(dst), 0, xa_reg_hi(src));
+    let mrm = xa_modrm(3, xa_reg_lo(dst), xa_reg_lo(src));
+    cons(xa_pk4(rex, 15, 189, mrm), acc)
+}
+
+/// Encode prefixed REX.W 0x0F XMM/GPR transfer or conversion ops (movq, cvtsi2sd).
+pub fn xa_enc_pfx_rexw_xr_raw(pfx: Val, opc2: Val, xmm: Val, gpr: Val, acc: Val) -> Val {
+    let rex = xa_rex(1, xa_reg_hi(xmm), 0, xa_reg_hi(gpr));
+    let mrm = xa_modrm(3, xa_reg_lo(xmm), xa_reg_lo(gpr));
+    cons(xa_pk5(pfx, rex, 15, opc2, mrm), acc)
+}
+
+/// Encode prefixed 0x0F XMM memory load/store (movsd/movss/movupd/movdqu) with optional REX.
+pub fn xa_enc_pfx_xmem_raw(pfx: Val, opc2: Val, xmm: Val, base: Val, disp: Val, acc: Val) -> Val {
+    let xhi = xa_reg_hi(xmm);
+    let bhi = xa_reg_hi(base);
+    let xlo = xa_reg_lo(xmm);
+    let blo = xa_reg_lo(base);
+    let a1 = (if ((xhi == 1) || (bhi == 1)) { cons(xa_pk4(pfx, xa_rex(0, xhi, 0, bhi), 15, opc2), acc) } else { cons(xa_pk3(pfx, 15, opc2), acc) });
+    xa_enc_mem_tail_raw(xlo, blo, disp, a1)
+}
+
+/// Encode unaligned 128-bit XMM load (0xF3 [REX] 0x0F 0x6F [base+disp]).
+pub fn xa_enc_movdquxm_raw(xmm: Val, base: Val, disp: Val, acc: Val) -> Val {
+    xa_enc_pfx_xmem_raw(243, 111, xmm, base, disp, acc)
+}
+
+/// Encode prefixed 0x0F XMM-to-XMM SSE2 ops (arithmetic, compare, unpack, move) with optional REX.
+pub fn xa_enc_xx_raw(pfx: Val, opc2: Val, xdst: Val, xsrc: Val, acc: Val) -> Val {
+    let dhi = xa_reg_hi(xdst);
+    let shi = xa_reg_hi(xsrc);
+    let mrm = xa_modrm(3, xa_reg_lo(xdst), xa_reg_lo(xsrc));
+    if ((dhi == 1) || (shi == 1)) {
+        cons(xa_pk5(pfx, xa_rex(0, dhi, 0, shi), 15, opc2, mrm), acc)
+    } else {
+        cons(xa_pk4(pfx, 15, opc2, mrm), acc)
+    }
+}
+
+/// Encode scalar f64 movsd memory load or store with 0xF2 prefix.
+pub fn xa_enc_movsdmem_raw(opc2: Val, xmm: Val, base: Val, disp: Val, acc: Val) -> Val {
+    xa_enc_pfx_xmem_raw(242, opc2, xmm, base, disp, acc)
+}
+
+/// Encode SSE2 pmovmskb r32, xmm (0x66 [REX] 0x0F 0xD7) extracting 16 byte sign bits.
+pub fn xa_enc_pmovmskb_raw(gpr: Val, xsrc: Val, acc: Val) -> Val {
+    let ghi = xa_reg_hi(gpr);
+    let xhi = xa_reg_hi(xsrc);
+    let mrm = xa_modrm(3, xa_reg_lo(gpr), xa_reg_lo(xsrc));
+    if ((ghi == 1) || (xhi == 1)) {
+        cons(xa_pk5(102, xa_rex(0, ghi, 0, xhi), 15, 215, mrm), acc)
+    } else {
+        cons(xa_pk4(102, 15, 215, mrm), acc)
+    }
+}
+
+/// Encode truncating f64-to-i64 conversion (0xF2 REX.W 0x0F 0x2C ModRM).
+pub fn xa_enc_cvttsd2si_raw(gpr: Val, xmm: Val, acc: Val) -> Val {
+    let rex = xa_rex(1, xa_reg_hi(gpr), 0, xa_reg_hi(xmm));
+    let mrm = xa_modrm(3, xa_reg_lo(gpr), xa_reg_lo(xmm));
+    cons(xa_pk5(242, rex, 15, 44, mrm), acc)
+}
+
+/// Compose 3-byte VEX byte 1 (~R<<7 | ~X=1<<6 | ~B<<5 | mmmmm) with no SIB index extension.
+pub fn xa_vex_b1(r: Val, b: Val, m5: Val) -> Val {
+    ((al_wrap((al_wrap((1 - r)) << 7)) | 64) | (al_wrap((al_wrap((1 - b)) << 5)) | m5))
+}
+
+/// Compose 3-byte VEX byte 2 (W<<7 | ~vvvv<<3 | L=1(256-bit)<<2 | pp) for AVX/AVX2/FMA.
+pub fn xa_vex_b2_pp(w: Val, vreg: Val, pp: Val) -> Val {
+    (al_wrap((w << 7)) | (al_wrap((al_wrap((15 - (vreg & 15))) << 3)) | (4 | pp)))
+}
+
+/// Compose 3-byte VEX byte 2 with fixed pp=0x66 (1) for double-precision AVX/FMA ops.
+pub fn xa_vex_b2(w: Val, vreg: Val) -> Val {
+    xa_vex_b2_pp(w, vreg, 1)
+}
+
+/// Encode a 3-operand 256-bit VEX register-register instruction (0xC4 b1 b2 opc ModRM).
+pub fn xa_enc_vex_yyy_pp_raw(m5: Val, pp: Val, w: Val, opc: Val, ydst: Val, ysrc1: Val, ysrc2: Val, acc: Val) -> Val {
+    let b1 = xa_vex_b1(xa_reg_hi(ydst), xa_reg_hi(ysrc2), m5);
+    let b2 = xa_vex_b2_pp(w, ysrc1, pp);
+    let mrm = xa_modrm(3, xa_reg_lo(ydst), xa_reg_lo(ysrc2));
+    cons(xa_pk5(196, b1, b2, opc, mrm), acc)
+}
+
+/// Encode a 3-operand 256-bit VEX instruction with mandatory 0x66 prefix (pp=1).
+pub fn xa_enc_vex_yyy_raw(m5: Val, w: Val, opc: Val, ydst: Val, ysrc1: Val, ysrc2: Val, acc: Val) -> Val {
+    xa_enc_vex_yyy_pp_raw(m5, 1, w, opc, ydst, ysrc1, ysrc2, acc)
+}
+
+/// Encode a 256-bit VEX YMM memory load/store/broadcast with base+disp tail.
+pub fn xa_enc_vex_ymem_pp_raw(m5: Val, pp: Val, opc: Val, yreg: Val, base: Val, disp: Val, acc: Val) -> Val {
+    let b1 = xa_vex_b1(xa_reg_hi(yreg), xa_reg_hi(base), m5);
+    let b2 = xa_vex_b2_pp(0, 0, pp);
+    let a1 = cons(xa_pk4(196, b1, b2, opc), acc);
+    xa_enc_mem_tail_raw(xa_reg_lo(yreg), xa_reg_lo(base), disp, a1)
+}
+
+/// Encode a 256-bit VEX YMM memory op with mandatory 0x66 prefix (pp=1).
+pub fn xa_enc_vex_ymem_raw(m5: Val, opc: Val, yreg: Val, base: Val, disp: Val, acc: Val) -> Val {
+    xa_enc_vex_ymem_pp_raw(m5, 1, opc, yreg, base, disp, acc)
+}
+
+/// Encode a 2-operand 256-bit VEX register-register op (vpmovmskb, vpbroadcastb) with vvvv=0.
+pub fn xa_enc_vex_yy_pp_raw(m5: Val, pp: Val, opc: Val, dst: Val, src: Val, acc: Val) -> Val {
+    let b1 = xa_vex_b1(xa_reg_hi(dst), xa_reg_hi(src), m5);
+    let b2 = xa_vex_b2_pp(0, 0, pp);
+    let mrm = xa_modrm(3, xa_reg_lo(dst), xa_reg_lo(src));
+    cons(xa_pk5(196, b1, b2, opc, mrm), acc)
+}
+
+/// Encode AVX vextractf128 xmm, ymm, imm8 (3-byte VEX map 0F3A, opcode 0x19).
+pub fn xa_enc_vextractf128_raw(xdst: Val, ysrc: Val, imm8: Val, acc: Val) -> Val {
+    let b1 = xa_vex_b1(xa_reg_hi(ysrc), xa_reg_hi(xdst), 3);
+    let b2 = xa_vex_b2(0, 0);
+    let mrm = xa_modrm(3, xa_reg_lo(ysrc), xa_reg_lo(xdst));
+    cons(xa_pk6(196, b1, b2, 25, mrm, (imm8 & 255)), acc)
+}
+
+/// Encode 64-bit register-register ALU/cmp/test instruction (REX.W opc ModRM).
+pub fn xa_enc_alurr_raw(ins: Val, op: Val, acc: Val) -> Val {
+    let opc = xa_alu_rr_opcode(op);
+    let dst = nth(1, ins);
+    let src = nth(2, ins);
+    let rex = xa_rex_w1(xa_reg_hi(src), xa_reg_hi(dst));
+    let mrm = xa_modrm(3, xa_reg_lo(src), xa_reg_lo(dst));
+    cons(xa_pk3(rex, opc, mrm), acc)
+}
+
+/// Encodes a 7-byte REX.W RIP-relative instruction (`lea`/`mov` from `vaddr+7`) using a pre-resolved target address.
+pub fn xa_enc_ripop_dst(opc: Val, r: Val, lbl: Val, dst: Val, vaddr: Val, acc: Val) -> Val {
+    let rex = xa_rex_w1(xa_reg_hi(r), 0);
+    let mrm = xa_modrm(0, xa_reg_lo(r), 5);
+    let nxt = al_wrap((vaddr + 7));
+    let rel = xa_chk_i32_lbl(al_wrap((dst - nxt)), lbl);
+    cons(xa_pk3_u32(rex, opc, mrm, rel), acc)
+}
+
+/// Encode a 7-byte RIP-relative 64-bit lea/load/store (REX.W opc ModRM(0,r,5) rel32).
+pub fn xa_enc_ripop_raw(opc: Val, r: Val, lbl: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
+    xa_enc_ripop_dst(opc, r, lbl, xa_lookup_label(lbl, lbls), vaddr, acc)
+}
+
+/// Encode 64-bit immediate load using shortest form: 32-bit zero-ext, sign-ext i32, or 10-byte movabs.
+pub fn xa_enc_movri_raw(dst: Val, imm: Val, acc: Val) -> Val {
+    let hi = xa_reg_hi(dst);
+    let dlo = xa_reg_lo(dst);
+    if al_truthy(xa_u32_fits(imm)) {
+        xa_enc_movri_u32(hi, dlo, imm, acc)
+    } else {
+        let rex = xa_rex(1, 0, 0, hi);
+        if al_truthy(xa_i32_fits(imm)) {
+            cons(xa_pk3_u32(rex, 199, xa_modrm(3, 0, dlo), imm), acc)
+        } else {
+            let opb = (184 + dlo);
+            let a1 = cons(xa_pk2(rex, opb), acc);
+            xa_push_u64_raw(imm, a1)
+        }
+    }
+}
+
+/// Encode 32-bit xor r32, r32 zero-idiom helper (currently unused by movri-raw to keep sizing simple).
+pub fn xa_enc_movri_zero(hi: Val, dlo: Val, acc: Val) -> Val {
+    let mrm = xa_modrm(3, dlo, dlo);
+    if (hi == 1) {
+        cons(xa_pk3(69, 49, mrm), acc)
+    } else {
+        cons(xa_pk2(49, mrm), acc)
+    }
+}
+
+/// Encode 5/6-byte mov r32, imm32 which implicitly zero-extends to the full 64-bit GPR.
+pub fn xa_enc_movri_u32(hi: Val, dlo: Val, imm: Val, acc: Val) -> Val {
+    let opb = (184 + dlo);
+    if (hi == 1) {
+        cons(xa_pk2_u32(65, opb, imm), acc)
+    } else {
+        cons(xa_pk1_u32(opb, imm), acc)
+    }
+}
+
+/// Encode base+disp memory load/store/lea with REX and automatic rsp/r12 SIB and rbp/r13 disp8 handling.
+pub fn xa_enc_memop_raw(w: Val, opc: Val, r: Val, base: Val, disp: Val, acc: Val) -> Val {
+    let rex = xa_rex(w, xa_reg_hi(r), 0, xa_reg_hi(base));
+    let rl = xa_reg_lo(r);
+    let bl = xa_reg_lo(base);
+    let hassib = (bl == 4);
+    if ((disp == 0) && (!(bl == 5))) {
+        xa_enc_mem0_raw(rex, opc, xa_modrm(0, rl, bl), hassib, acc)
+    } else if al_truthy(xa_i8_fits(disp)) {
+        xa_enc_mem8_raw(rex, opc, xa_modrm(1, rl, bl), hassib, disp, acc)
+    } else {
+        xa_enc_mem32_raw(rex, opc, xa_modrm(2, rl, bl), hassib, disp, acc)
+    }
+}
+
+/// Emit mod=00 memory encoding bytes with optional 0x24 SIB byte when base is rsp/r12.
+pub fn xa_enc_mem0_raw(rex: Val, opc: Val, mrm: Val, hassib: Val, acc: Val) -> Val {
+    if al_truthy(hassib) {
+        cons(xa_pk4(rex, opc, mrm, 36), acc)
+    } else {
+        cons(xa_pk3(rex, opc, mrm), acc)
+    }
+}
+
+/// Emit mod=01 disp8 memory encoding bytes with optional 0x24 SIB byte.
+pub fn xa_enc_mem8_raw(rex: Val, opc: Val, mrm: Val, hassib: Val, disp: Val, acc: Val) -> Val {
+    if al_truthy(hassib) {
+        cons(xa_pk5(rex, opc, mrm, 36, disp), acc)
+    } else {
+        cons(xa_pk4(rex, opc, mrm, disp), acc)
+    }
+}
+
+/// Emit mod=10 disp32 memory encoding bytes with optional 0x24 SIB byte.
+pub fn xa_enc_mem32_raw(rex: Val, opc: Val, mrm: Val, hassib: Val, disp: Val, acc: Val) -> Val {
+    let d32 = xa_chk_i32(disp, "mem32");
+    if al_truthy(hassib) {
+        cons(xa_pk1_u32(36, d32), cons(xa_pk3(rex, opc, mrm), acc))
+    } else {
+        cons(xa_pk3_u32(rex, opc, mrm, d32), acc)
+    }
+}
+
+/// Encode 64-bit population count (0xF3 REX.W 0x0F 0xB8 ModRM).
+pub fn xa_enc_popcnt_raw(dst: Val, src: Val, acc: Val) -> Val {
+    let rex = xa_rex(1, xa_reg_hi(dst), 0, xa_reg_hi(src));
+    let mrm = xa_modrm(3, xa_reg_lo(dst), xa_reg_lo(src));
+    cons(xa_pk5(243, rex, 15, 184, mrm), acc)
+}
+
+/// Encode 9-byte GS-segment TLS load/store (0x65 REX.W opc ModRM(0,r,4) SIB(0x25) disp32).
+pub fn xa_enc_gsop_raw(opc: Val, r: Val, off: Val, acc: Val) -> Val {
+    let rex = xa_rex(1, xa_reg_hi(r), 0, 0);
+    let mrm = xa_modrm(0, xa_reg_lo(r), 4);
+    let a1 = cons(xa_pk5(101, rex, opc, mrm, 37), acc);
+    cons(xa_pk_u32(xa_chk_i32(off, "gs-offset")), a1)
+}
+
+/// Emit mod=00 ModRM(+SIB) tail bytes after a multi-byte prefix/opcode.
+pub fn xa_enc_mem_tail0_raw(rl: Val, bl: Val, hassib: Val, acc: Val) -> Val {
+    let mrm = xa_modrm(0, rl, bl);
+    if al_truthy(hassib) {
+        cons(xa_pk2(mrm, 36), acc)
+    } else {
+        cons(xa_pk1(mrm), acc)
+    }
+}
+
+/// Emit mod=01 ModRM(+SIB)+disp8 tail bytes after a multi-byte prefix/opcode.
+pub fn xa_enc_mem_tail8_raw(rl: Val, bl: Val, hassib: Val, disp: Val, acc: Val) -> Val {
+    let mrm = xa_modrm(1, rl, bl);
+    if al_truthy(hassib) {
+        cons(xa_pk3(mrm, 36, disp), acc)
+    } else {
+        cons(xa_pk2(mrm, disp), acc)
+    }
+}
+
+/// Emit mod=10 ModRM(+SIB)+disp32 tail bytes after a multi-byte prefix/opcode.
+pub fn xa_enc_mem_tail32_raw(rl: Val, bl: Val, hassib: Val, disp: Val, acc: Val) -> Val {
+    let d32 = xa_chk_i32(disp, "mem-tail32");
+    let mrm = xa_modrm(2, rl, bl);
+    if al_truthy(hassib) {
+        cons(xa_pk2_u32(mrm, 36, d32), acc)
+    } else {
+        cons(xa_pk1_u32(mrm, d32), acc)
+    }
+}
+
+/// Emit ModRM + optional rsp/r12 SIB + disp0/8/32 tail for SSE, VEX, LOCK, and 16-bit memory ops.
+pub fn xa_enc_mem_tail_raw(rl: Val, bl: Val, disp: Val, acc: Val) -> Val {
+    let hassib = (bl == 4);
+    if ((disp == 0) && (!(bl == 5))) {
+        xa_enc_mem_tail0_raw(rl, bl, hassib, acc)
+    } else if al_truthy(xa_i8_fits(disp)) {
+        xa_enc_mem_tail8_raw(rl, bl, hassib, disp, acc)
+    } else {
+        xa_enc_mem_tail32_raw(rl, bl, hassib, disp, acc)
+    }
+}
+
+/// Encode 64-bit LOCK 0x0F atomic memory ops (lock xadd 0xC1, lock cmpxchg 0xB1).
+pub fn xa_enc_lock0f_raw(opc2: Val, r: Val, base: Val, disp: Val, acc: Val) -> Val {
+    let rex = xa_rex(1, xa_reg_hi(r), 0, xa_reg_hi(base));
+    let rl = xa_reg_lo(r);
+    let bl = xa_reg_lo(base);
+    let a1 = cons(xa_pk4(240, rex, 15, opc2), acc);
+    xa_enc_mem_tail_raw(rl, bl, disp, a1)
+}
+
+/// Encode 64-bit LOCK XCHG [base+disp], r64 (0xF0 REX.W 0x87 + memory tail).
+pub fn xa_enc_lockxchg_raw(r: Val, base: Val, disp: Val, acc: Val) -> Val {
+    let rex = xa_rex(1, xa_reg_hi(r), 0, xa_reg_hi(base));
+    let rl = xa_reg_lo(r);
+    let bl = xa_reg_lo(base);
+    let a1 = cons(xa_pk3(240, rex, 135), acc);
+    xa_enc_mem_tail_raw(rl, bl, disp, a1)
+}
+
+/// Encode 64-bit zero-extending byte memory load (REX.W 0x0F 0xB6 [base+disp]).
+pub fn xa_enc_movzx_mem_raw(r: Val, base: Val, disp: Val, acc: Val) -> Val {
+    let rex = xa_rex(1, xa_reg_hi(r), 0, xa_reg_hi(base));
+    let rl = xa_reg_lo(r);
+    let bl = xa_reg_lo(base);
+    let hassib = (bl == 4);
+    if ((disp == 0) && (!(bl == 5))) {
+        xa_enc_mz0_raw(rex, xa_modrm(0, rl, bl), hassib, acc)
+    } else if al_truthy(xa_i8_fits(disp)) {
+        xa_enc_mz8_raw(rex, xa_modrm(1, rl, bl), hassib, disp, acc)
+    } else {
+        xa_enc_mz32_raw(rex, xa_modrm(2, rl, bl), hassib, disp, acc)
+    }
+}
+
+/// Emit mod=00 encoding for movzx r64, byte ptr [base] with optional rsp/r12 SIB.
+pub fn xa_enc_mz0_raw(rex: Val, mrm: Val, hassib: Val, acc: Val) -> Val {
+    if al_truthy(hassib) {
+        cons(xa_pk5(rex, 15, 182, mrm, 36), acc)
+    } else {
+        cons(xa_pk4(rex, 15, 182, mrm), acc)
+    }
+}
+
+/// Emit mod=01 disp8 encoding for movzx r64, byte ptr [base+disp8] with optional SIB.
+pub fn xa_enc_mz8_raw(rex: Val, mrm: Val, hassib: Val, disp: Val, acc: Val) -> Val {
+    if al_truthy(hassib) {
+        cons(xa_pk3(mrm, 36, disp), cons(xa_pk3(rex, 15, 182), acc))
+    } else {
+        cons(xa_pk5(rex, 15, 182, mrm, disp), acc)
+    }
+}
+
+/// Emit mod=10 disp32 encoding for movzx r64, byte ptr [base+disp32] with optional SIB.
+pub fn xa_enc_mz32_raw(rex: Val, mrm: Val, hassib: Val, disp: Val, acc: Val) -> Val {
+    let d32 = xa_chk_i32(disp, "mz32");
+    let a1 = cons(xa_pk3(rex, 15, 182), acc);
+    if al_truthy(hassib) {
+        cons(xa_pk2_u32(mrm, 36, d32), a1)
+    } else {
+        cons(xa_pk1_u32(mrm, d32), a1)
+    }
+}
+
+/// Encode indexed byte load movzx r64, byte ptr [base + idx + disp], rejecting rsp as SIB index.
+pub fn xa_enc_movzx_idx_disp_raw(r: Val, base: Val, idx: Val, disp: Val, acc: Val) -> Val {
+    if (idx == 4) {
+        panic!("{}", "x86-64 SIB index cannot be rsp (reg 4)");
+    } else {
+        let rex = xa_rex(1, xa_reg_hi(r), xa_reg_hi(idx), xa_reg_hi(base));
+        let rl = xa_reg_lo(r);
+        let bl = xa_reg_lo(base);
+        let il = xa_reg_lo(idx);
+        let sib = ((il * 8) + bl);
+        if ((disp == 0) && (!(bl == 5))) {
+            cons(xa_pk5(rex, 15, 182, xa_modrm(0, rl, 4), sib), acc)
+        } else if al_truthy(xa_i8_fits(disp)) {
+            cons(xa_pk3(xa_modrm(1, rl, 4), sib, disp), cons(xa_pk3(rex, 15, 182), acc))
+        } else {
+            let d32 = xa_chk_i32(disp, "mz-idx32");
+            cons(xa_pk_u32(d32), cons(xa_pk5(rex, 15, 182, xa_modrm(2, rl, 4), sib), acc))
+        }
+    }
+}
+
+/// Encode zero-displacement indexed byte load movzx r64, byte ptr [base + idx].
+pub fn xa_enc_movzx_idx_raw(r: Val, base: Val, idx: Val, acc: Val) -> Val {
+    xa_enc_movzx_idx_disp_raw(r, base, idx, 0, acc)
+}
+
+/// Encode scaled SIB indexed load/store/lea [base + idx*(1<<sc) + disp], validating index != rsp and scale 0..3.
+pub fn xa_enc_idxop_disp_raw(w: Val, opc: Val, r: Val, base: Val, idx: Val, sc: Val, disp: Val, acc: Val) -> Val {
+    if (idx == 4) {
+        panic!("{}", "x86-64 SIB index cannot be rsp (reg 4)");
+    } else {
+        let _sc = (if ((sc >= 0) && (sc <= 3)) { sc } else { panic!("{}", concat("Invalid SIB scale log2: ", sc.to_string())) });
+        let rex = xa_rex(w, xa_reg_hi(r), xa_reg_hi(idx), xa_reg_hi(base));
+        let rl = xa_reg_lo(r);
+        let bl = xa_reg_lo(base);
+        let il = xa_reg_lo(idx);
+        let sib = (((_sc * 64) + (il * 8)) + bl);
+        if ((disp == 0) && (!(bl == 5))) {
+            cons(xa_pk4(rex, opc, xa_modrm(0, rl, 4), sib), acc)
+        } else if al_truthy(xa_i8_fits(disp)) {
+            cons(xa_pk5(rex, opc, xa_modrm(1, rl, 4), sib, disp), acc)
+        } else {
+            let d32 = xa_chk_i32(disp, "idxop-disp32");
+            cons(xa_pk_u32(d32), cons(xa_pk4(rex, opc, xa_modrm(2, rl, 4), sib), acc))
+        }
+    }
+}
+
+/// Encode zero-displacement scaled SIB indexed load/store/lea.
+pub fn xa_enc_idxop_raw(w: Val, opc: Val, r: Val, base: Val, idx: Val, sc: Val, acc: Val) -> Val {
+    xa_enc_idxop_disp_raw(w, opc, r, base, idx, sc, 0, acc)
+}
+
+/// Encode byte conditional set (0x0F 0x90+cc r8), inserting REX=0x40 for spl/bpl/sil/dil and 0x41 for r8b..r15b.
+pub fn xa_enc_setcc_raw(cc: Val, dst: Val, acc: Val) -> Val {
+    let d = xa_chk_reg16(dst, "setcc");
+    let opc2 = al_wrap((144 + xa_cc_code(cc)));
+    let mrm = xa_modrm(3, 0, xa_reg_lo(d));
+    if (d <= 3) {
+        cons(xa_pk3(15, opc2, mrm), acc)
+    } else if (d <= 7) {
+        cons(xa_pk4(64, 15, opc2, mrm), acc)
+    } else {
+        cons(xa_pk4(65, 15, opc2, mrm), acc)
+    }
+}
+
+/// Encode in-place byte-to-64-bit zero-extension movzx r32, r8 with proper REX for regs 4..15.
+pub fn xa_enc_movzx_rb_raw(dst: Val, acc: Val) -> Val {
+    let d = xa_chk_reg16(dst, "movzx-rb");
+    let dl = xa_reg_lo(d);
+    let mrm = xa_modrm(3, dl, dl);
+    if (d <= 3) {
+        cons(xa_pk3(15, 182, mrm), acc)
+    } else if (d <= 7) {
+        cons(xa_pk4(64, 15, 182, mrm), acc)
+    } else {
+        cons(xa_pk4(69, 15, 182, mrm), acc)
+    }
+}
+
+/// Encode sign-extended 32-bit immediate store to 64-bit memory (REX.W 0xC7 /0 [base+disp], imm32).
+pub fn xa_enc_mov_mi64_raw(base: Val, disp: Val, imm: Val, acc: Val) -> Val {
+    let b = xa_chk_reg16(base, "mov-mi64");
+    let i32 = xa_chk_i32(imm, "mov-mi64");
+    let rex = xa_rex(1, 0, 0, xa_reg_hi(b));
+    let __th_1 = acc;
+    let __th_2 = cons(xa_pk2(rex, 199), __th_1);
+    let __th_3 = xa_enc_mem_tail_raw(0, xa_reg_lo(b), disp, __th_2);
+    cons(xa_pk_u32(i32), __th_3)
+}
+
+/// Encode sign-extending 16-bit memory load (REX.W 0x0F 0xBF [base+disp]).
+pub fn xa_enc_movsx_rm16_raw(rd: Val, base: Val, disp: Val, acc: Val) -> Val {
+    let r = xa_chk_reg16(rd, "movsx-rm16");
+    let b = xa_chk_reg16(base, "movsx-rm16");
+    let rex = xa_rex(1, xa_reg_hi(r), 0, xa_reg_hi(b));
+    let a1 = cons(xa_pk3(rex, 15, 191), acc);
+    xa_enc_mem_tail_raw(xa_reg_lo(r), xa_reg_lo(b), disp, a1)
+}
+
+/// Encode 16-bit register store to memory (0x66 [REX] 0x89 [base+disp], r16).
+pub fn xa_enc_mov_mr16_raw(base: Val, disp: Val, rs: Val, acc: Val) -> Val {
+    let b = xa_chk_reg16(base, "mov-mr16");
+    let r = xa_chk_reg16(rs, "mov-mr16");
+    let rhi = xa_reg_hi(r);
+    let bhi = xa_reg_hi(b);
+    let a1 = (if ((rhi == 1) || (bhi == 1)) { cons(xa_pk3(102, xa_rex(0, rhi, 0, bhi), 137), acc) } else { cons(xa_pk2(102, 137), acc) });
+    xa_enc_mem_tail_raw(xa_reg_lo(r), xa_reg_lo(b), disp, a1)
+}
+
+/// Encode 8/16/32-to-64-bit sign-extending register move (0x0F 0xBE / 0x0F 0xBF / 0x63).
+pub fn xa_enc_movsx_rr_raw(wty: Val, rd: Val, rs: Val, acc: Val) -> Val {
+    let r = xa_chk_reg16(rd, "movsx-rr");
+    let s = xa_chk_reg16(rs, "movsx-rr");
+    let rex = xa_rex(1, xa_reg_hi(r), 0, xa_reg_hi(s));
+    let mrm = xa_modrm(3, xa_reg_lo(r), xa_reg_lo(s));
+    match wty {
+        32 => {
+            cons(xa_pk3(rex, 99, mrm), acc)
+        }
+        16 => {
+            cons(xa_pk4(rex, 15, 191, mrm), acc)
+        }
+        8 => {
+            cons(xa_pk4(rex, 15, 190, mrm), acc)
+        }
+        _ => {
+            panic!("{}", concat("movsx-rr: invalid width: ", wty.to_string()));
+        }
+    }
+}
+
+/// Encode 13-byte GS-segment 64-bit immediate store (0x65 0x48 0xC7 0x04 0x25 off32 imm32).
+pub fn xa_enc_mov_gsi64_raw(off: Val, imm: Val, acc: Val) -> Val {
+    let o32 = xa_chk_i32(off, "mov-gsi64-off");
+    let i32 = xa_chk_i32(imm, "mov-gsi64-imm");
+    let __th_1 = acc;
+    let __th_2 = cons(xa_pk5(101, 72, 199, 4, 37), __th_1);
+    let __th_3 = cons(xa_pk_u32(o32), __th_2);
+    cons(xa_pk_u32(i32), __th_3)
+}
+
+/// Encode 2-operand 64-bit signed multiply (REX.W 0x0F 0xAF ModRM).
+pub fn xa_enc_imulrr_raw(dst: Val, src: Val, acc: Val) -> Val {
+    let rex = xa_rex(1, xa_reg_hi(dst), 0, xa_reg_hi(src));
+    let mrm = xa_modrm(3, xa_reg_lo(dst), xa_reg_lo(src));
+    cons(xa_pk4(rex, 15, 175, mrm), acc)
+}
+
+/// Encode 64-bit immediate shift (REX.W 0xC1 /ext imm8).
+pub fn xa_enc_shiftr_raw(op: Val, dst: Val, cnt: Val, acc: Val) -> Val {
+    let rex = xa_rex(1, 0, 0, xa_reg_hi(dst));
+    let mrm = xa_modrm(3, xa_shift_ext(op), xa_reg_lo(dst));
+    cons(xa_pk4(rex, 193, mrm, cnt), acc)
+}
+
+/// Encode 64-bit 0xF7 unary/wide-mul/div ops (not, neg, mul, imul, div, idiv).
+pub fn xa_enc_unary_raw(op: Val, dst: Val, acc: Val) -> Val {
+    let rex = xa_rex(1, 0, 0, xa_reg_hi(dst));
+    let mrm = xa_modrm(3, xa_unary_ext(op), xa_reg_lo(dst));
+    cons(xa_pk3(rex, 247, mrm), acc)
+}
+
+/// Encode test r64, imm using compact 8-bit test for 0..127 or REX.W 0xF7 /0 imm32 otherwise.
+pub fn xa_enc_testri_raw(dst: Val, imm: Val, acc: Val) -> Val {
+    if ((imm >= 0) && (imm <= 127)) {
+        xa_enc_testri8_raw(dst, imm, acc)
+    } else {
+        let rex = xa_rex(1, 0, 0, xa_reg_hi(dst));
+        let mrm = xa_modrm(3, 0, xa_reg_lo(dst));
+        cons(xa_pk3_u32(rex, 247, mrm, xa_chk_i32(imm, "test-ri")), acc)
+    }
+}
+
+/// Encode compact 8-bit test r8, imm8 (0xA8 for al, 0xF6 /0 with REX for spl..r15b).
+pub fn xa_enc_testri8_raw(dst: Val, imm: Val, acc: Val) -> Val {
+    if (dst == 0) {
+        cons(xa_pk2(168, imm), acc)
+    } else if (dst <= 3) {
+        cons(xa_pk3(246, xa_modrm(3, 0, dst), imm), acc)
+    } else if (dst <= 7) {
+        cons(xa_pk4(64, 246, xa_modrm(3, 0, dst), imm), acc)
+    } else {
+        cons(xa_pk4(65, 246, xa_modrm(3, 0, xa_reg_lo(dst)), imm), acc)
+    }
+}
+
+/// Encode 64-bit ALU/cmp r64, imm using 0x83 (sign-extended i8) or 0x81 (i32).
+pub fn xa_enc_aluri_raw(op: Val, dst: Val, imm: Val, acc: Val) -> Val {
+    let rex = xa_rex(1, 0, 0, xa_reg_hi(dst));
+    let mrm = xa_modrm(3, xa_alu_ri_ext(op), xa_reg_lo(dst));
+    if al_truthy(xa_i8_fits(imm)) {
+        cons(xa_pk4(rex, 131, mrm, imm), acc)
+    } else {
+        cons(xa_pk3_u32(rex, 129, mrm, xa_chk_i32(imm, "alu-ri")), acc)
+    }
+}
+
+/// Assembler pass 1: walk an IR stream computing exact section size and recording label virtual addresses.
+pub fn xa_pass1_loop(insts: Val, pos: Val, vbase: Val, tbl: Val) -> Val {
+    if insts.is_none() {
+        cons(pos, tbl)
+    } else {
+        let ins = head(insts);
+        let op = head(ins);
+        match op {
+            0 => {
+                xa_pass1_loop(tail(insts), pos, vbase, xa_lbl_put(nth(1, ins), al_wrap((vbase + pos)), tbl))
+            }
+            46 | 47 => {
+                xa_pass1_loop(tail(insts), al_wrap((pos + 8)), vbase, tbl)
+            }
+            48 => {
+                xa_pass1_loop(tail(insts), al_wrap((pos + (nth(1, ins)).len())), vbase, tbl)
+            }
+            49 => {
+                xa_pass1_loop(tail(insts), al_wrap((pos + nth(1, ins))), vbase, tbl)
+            }
+            50 => {
+                xa_pass1_loop(tail(insts), al_wrap((pos + xa_align8_pad(pos))), vbase, tbl)
+            }
+            _ => {
+                xa_pass1_loop(tail(insts), al_wrap((pos + xa_inst_size(ins, pos))), vbase, tbl)
+            }
+        }
+    }
+}
+
+/// Assembler pass 2: encode every IR instruction at its resolved vaddr into packed byte chunks.
+pub fn xa_pass2_raw_loop(insts: Val, pos: Val, vbase: Val, lbls: Val, acc: Val) -> Val {
+    if insts.is_none() {
+        acc
+    } else {
+        let ins = head(insts);
+        let op = head(ins);
+        match op {
+            0 => {
+                xa_pass2_raw_loop(tail(insts), pos, vbase, lbls, acc)
+            }
+            46 => {
+                xa_pass2_raw_loop(tail(insts), al_wrap((pos + 8)), vbase, lbls, xa_push_u64_raw(nth(1, ins), acc))
+            }
+            47 => {
+                xa_pass2_raw_loop(tail(insts), al_wrap((pos + 8)), vbase, lbls, xa_push_u64_raw(xa_lookup_label(nth(1, ins), lbls), acc))
+            }
+            48 => {
+                let s = nth(1, ins);
+                xa_pass2_raw_loop(tail(insts), al_wrap((pos + s.len())), vbase, lbls, xa_push_ascii_raw(s, acc))
+            }
+            49 => {
+                let n = nth(1, ins);
+                xa_pass2_raw_loop(tail(insts), al_wrap((pos + n)), vbase, lbls, xa_push_zeros_raw(n, acc))
+            }
+            50 => {
+                let pad = xa_align8_pad(pos);
+                xa_pass2_raw_loop(tail(insts), al_wrap((pos + pad)), vbase, lbls, xa_push_zeros_raw(xa_align8_pad(al_wrap((vbase + pos))), acc))
+            }
+            _ => {
+                let sz = xa_inst_size(ins, pos);
+                let va = al_wrap((vbase + pos));
+                let nacc = xa_enc_inst_raw(ins, va, lbls, acc);
+                xa_pass2_raw_loop(tail(insts), al_wrap((pos + sz)), vbase, lbls, nacc)
+            }
+        }
+    }
+}
+
+/// Round a byte offset up to the next 4096-byte Linux ELF page boundary.
+pub fn xa_page_align(n: Val) -> Val {
+    let rem = al_mod(n, 4096);
+    if (rem == 0) {
+        n
+    } else {
+        let diff = (4096 - rem);
+        (n + diff)
+    }
+}
+
+/// Emit the 64-byte static Linux x86-64 ELF64 executable header (ET_EXEC, EM_X86_64, 2 PHDRs).
+pub fn xa_push_elf_ehdr_raw(entry: Val, acc: Val) -> Val {
+    let __th_1 = acc;
+    let __th_2 = cons(xa_pk4(127, 69, 76, 70), __th_1);
+    let __th_3 = cons(xa_pk4(2, 1, 1, 0), __th_2);
+    let __th_4 = cons(-8, __th_3);
+    let __th_5 = cons(xa_pk4(2, 0, 62, 0), __th_4);
+    let __th_6 = cons(xa_pk4(1, 0, 0, 0), __th_5);
+    let __th_7 = xa_push_u64_raw(entry, __th_6);
+    let __th_8 = xa_push_u64_raw(64, __th_7);
+    let __th_9 = cons(-12, __th_8);
+    let __th_10 = cons(xa_pk4(64, 0, 56, 0), __th_9);
+    let __th_11 = cons(xa_pk4(2, 0, 0, 0), __th_10);
+    cons(-4, __th_11)
+}
+
+/// Emit one 56-byte PT_LOAD ELF64 program header with 4096-byte page alignment.
+pub fn xa_push_elf_phdr_raw(flags: Val, off: Val, vaddr: Val, filesz: Val, memsz: Val, acc: Val) -> Val {
+    let __th_1 = acc;
+    let __th_2 = cons(xa_pk_u32(1), __th_1);
+    let __th_3 = cons(xa_pk_u32(flags), __th_2);
+    let __th_4 = xa_push_u64_raw(off, __th_3);
+    let __th_5 = xa_push_u64_raw(vaddr, __th_4);
+    let __th_6 = xa_push_u64_raw(vaddr, __th_5);
+    let __th_7 = xa_push_u64_raw(filesz, __th_6);
+    let __th_8 = xa_push_u64_raw(memsz, __th_7);
+    xa_push_u64_raw(4096, __th_8)
+}
+
+/// Return the non-negative magnitude of an integer for branch-relaxation distance bounds.
+pub fn xa_abs_val(n: Val) -> Val {
+    if (n < 0) {
+        (0 - n)
+    } else {
+        n
+    }
+}
+
+/// Pre-relaxation pass recording each label's initial vaddr and cumulative alignment-directive count.
+pub fn xa_pass1_align_loop(insts: Val, pos: Val, vbase: Val, acnt: Val, tbl: Val) -> Val {
+    if insts.is_none() {
+        cons(pos, tbl)
+    } else {
+        let ins = head(insts);
+        let op = head(ins);
+        if (op == 0) {
+            xa_pass1_align_loop(tail(insts), pos, vbase, acnt, xa_lbl_put(nth(1, ins), cons(al_wrap((vbase + pos)), acnt), tbl))
+        } else {
+            let sz = xa_inst_size(ins, pos);
+            if ((op == 51) || (op == 50)) {
+                xa_pass1_align_loop(tail(insts), al_wrap((pos + sz)), vbase, al_wrap((acnt + 1)), tbl)
+            } else {
+                xa_pass1_align_loop(tail(insts), al_wrap((pos + sz)), vbase, acnt, tbl)
+            }
+        }
+    }
+}
+
+/// Conservatively prove a branch fits in rel8 even if intervening align directives add up to 15 bytes each.
+pub fn xa_can_short_br_p(lbl: Val, va: Val, acnt: Val, tbl: Val) -> Val {
+    let info = xa_sb_get_val(lbl, tbl);
+    if info.is_none() {
+        None
+    } else {
+        let dstva = head(info);
+        let dstac = tail(info);
+        let delta = al_wrap((al_wrap((dstva - va)) - 2));
+        let dist = xa_abs_val(delta);
+        let ddelta = al_wrap((dstac - acnt));
+        let dac = xa_abs_val(ddelta);
+        let pad = al_wrap((dac * 15));
+        (al_wrap((dist + pad)) <= 120)
+    }
+}
+
+/// Single-pass branch relaxation: shrink qualifying jmp/jcc to 2-byte short forms while recording final label vaddrs.
+pub fn xa_relax_pass1_loop(insts: Val, oldp: Val, newp: Val, vbase: Val, acnt: Val, tbla: Val, tbl1: Val, acc: Val) -> Val {
+    if insts.is_none() {
+        vec![newp, tbl1, reverse(acc)]
+    } else {
+        let ins = head(insts);
+        let op = head(ins);
+        if (op == 0) {
+            xa_relax_pass1_loop(tail(insts), oldp, newp, vbase, acnt, tbla, xa_lbl_put(nth(1, ins), al_wrap((vbase + newp)), tbl1), cons(ins, acc))
+        } else if (op == 51) {
+            xa_relax_p1_align16(ins, tail(insts), oldp, newp, vbase, acnt, tbla, tbl1, acc)
+        } else if (op == 50) {
+            xa_relax_p1_align8(ins, tail(insts), oldp, newp, vbase, acnt, tbla, tbl1, acc)
+        } else {
+            let va = al_wrap((vbase + oldp));
+            if ((op == 5) && al_truthy(xa_can_short_br_p(nth(2, ins), va, acnt, tbla))) {
+                xa_relax_pass1_loop(tail(insts), al_wrap((oldp + 6)), al_wrap((newp + 2)), vbase, acnt, tbla, tbl1, cons(vec![6, nth(1, ins), nth(2, ins)], acc))
+            } else if ((op == 7) && al_truthy(xa_can_short_br_p(nth(1, ins), va, acnt, tbla))) {
+                xa_relax_pass1_loop(tail(insts), al_wrap((oldp + 5)), al_wrap((newp + 2)), vbase, acnt, tbla, tbl1, cons(vec![8, nth(1, ins)], acc))
+            } else {
+                let sz = xa_inst_size(ins, oldp);
+                xa_relax_pass1_loop(tail(insts), al_wrap((oldp + sz)), al_wrap((newp + sz)), vbase, acnt, tbla, tbl1, cons(ins, acc))
+            }
+        }
+    }
+}
+
+/// Track old vs relaxed 16-byte alignment padding deltas during branch relaxation.
+pub fn xa_relax_p1_align16(ins: Val, rem: Val, oldp: Val, newp: Val, vbase: Val, acnt: Val, tbla: Val, tbl1: Val, acc: Val) -> Val {
+    let osz = xa_align16_pad(oldp);
+    let nsz = xa_align16_pad(newp);
+    xa_relax_pass1_loop(rem, al_wrap((oldp + osz)), al_wrap((newp + nsz)), vbase, al_wrap((acnt + 1)), tbla, tbl1, cons(ins, acc))
+}
+
+/// Track old vs relaxed 8-byte alignment padding deltas during branch relaxation.
+pub fn xa_relax_p1_align8(ins: Val, rem: Val, oldp: Val, newp: Val, vbase: Val, acnt: Val, tbla: Val, tbl1: Val, acc: Val) -> Val {
+    let osz = xa_align8_pad(oldp);
+    let nsz = xa_align8_pad(newp);
+    xa_relax_pass1_loop(rem, al_wrap((oldp + osz)), al_wrap((newp + nsz)), vbase, al_wrap((acnt + 1)), tbla, tbl1, cons(ins, acc))
+}
+
+/// Normalize, pre-measure, and relax a code IR chunk into final size, label table, and shrunk IR.
+pub fn xa_relax_code_chunk(insts: Val, startpos: Val, vbase: Val, seedtbl: Val) -> Val {
+    let ninsts = xa_norm_insts(insts);
+    let p1a = xa_pass1_align_loop(ninsts, startpos, vbase, 0, None);
+    xa_relax_pass1_loop(ninsts, startpos, startpos, vbase, 0, tail(p1a), seedtbl, None)
+}
+
+/// Assemble code/data/bss into a 2-segment (RX text + RW data/bss) static ELF64 image at vbase 0x400000.
+pub fn xa_emit_elf_core(codeinsts: Val, datainsts: Val, bsssize: Val) -> Val {
+    let vbase = 4194304;
+    let codeoff = 176;
+    let rel = xa_relax_code_chunk(codeinsts, codeoff, vbase, None);
+    let codeend = head(rel);
+    let tbl1 = nth(1, rel);
+    let rcode = nth(2, rel);
+    let dnorm = xa_norm_insts(datainsts);
+    let dataoff = xa_page_align(codeend);
+    let datavaddr = (vbase + dataoff);
+    let p1d = xa_pass1_loop(dnorm, 0, datavaddr, tbl1);
+    let datasz = head(p1d);
+    let tbl2 = tail(p1d);
+    let bsspad = xa_align8_pad(datasz);
+    let bssvaddr = ((datavaddr + datasz) + bsspad);
+    let tbl3 = xa_lbl_put("xa_bss_base", bssvaddr, tbl2);
+    let entry = xa_lookup_label("_start", tbl3);
+    let dmemsz = ((datasz + bsspad) + bsssize);
+    let r0 = xa_push_elf_ehdr_raw(entry, None);
+    let r1 = xa_push_elf_phdr_raw(5, 0, vbase, codeend, codeend, r0);
+    let r2 = xa_push_elf_phdr_raw(6, dataoff, datavaddr, datasz, dmemsz, r1);
+    let r3 = xa_pass2_raw_loop(rcode, codeoff, vbase, tbl3, r2);
+    let padlen = (dataoff - codeend);
+    let r4 = xa_push_zeros_raw(padlen, r3);
+    let r5 = xa_pass2_raw_loop(dnorm, 0, datavaddr, tbl3, r4);
+    let chunks = reverse(r5);
+    let totbytes = (dataoff + datasz);
+    let codesz = (codeend - codeoff);
+    vec![chunks, totbytes, codesz, datasz, tbl3]
+}
+
+/// Assemble a static ELF64 binary by reusing a pre-relaxed runtime prefix chunk for fast incremental builds.
+pub fn xa_emit_elf_pfx(pfx: Val, ucode: Val, udata: Val, bsssize: Val) -> Val {
+    let vbase = 4194304;
+    let codeoff = 176;
+    let rtrcode = head(pfx);
+    let rtend = nth(1, pfx);
+    let rttbl = nth(2, pfx);
+    let rtdata = nth(3, pfx);
+    let urel = xa_relax_code_chunk(ucode, rtend, vbase, rttbl);
+    let codeend = head(urel);
+    let tbl1 = nth(1, urel);
+    let urcode = nth(2, urel);
+    let dataoff = xa_page_align(codeend);
+    let datavaddr = (vbase + dataoff);
+    let p1rd = xa_pass1_loop(rtdata, 0, datavaddr, tbl1);
+    let rtdsz = head(p1rd);
+    let p1ud = xa_pass1_loop(udata, rtdsz, datavaddr, tail(p1rd));
+    let datasz = head(p1ud);
+    let tbl2 = tail(p1ud);
+    let bsspad = xa_align8_pad(datasz);
+    let bssvaddr = ((datavaddr + datasz) + bsspad);
+    let tbl3 = xa_lbl_put("xa_bss_base", bssvaddr, tbl2);
+    let entry = xa_lookup_label("_start", tbl3);
+    let dmemsz = ((datasz + bsspad) + bsssize);
+    let r0 = xa_push_elf_ehdr_raw(entry, None);
+    let r1 = xa_push_elf_phdr_raw(5, 0, vbase, codeend, codeend, r0);
+    let r2 = xa_push_elf_phdr_raw(6, dataoff, datavaddr, datasz, dmemsz, r1);
+    let r3a = xa_pass2_raw_loop(rtrcode, codeoff, vbase, tbl3, r2);
+    let r3 = xa_pass2_raw_loop(urcode, rtend, vbase, tbl3, r3a);
+    let padlen = (dataoff - codeend);
+    let r4 = xa_push_zeros_raw(padlen, r3);
+    let r5a = xa_pass2_raw_loop(rtdata, 0, datavaddr, tbl3, r4);
+    let r5 = xa_pass2_raw_loop(udata, rtdsz, datavaddr, tbl3, r5a);
+    let chunks = reverse(r5);
+    let totbytes = (dataoff + datasz);
+    cons(totbytes, chunks)
+}
+
+/// Assemble code/data/bss into (totbytes . packed-chunks) ready for direct binary ELF output.
+pub fn xa_emit_elf_packed(codeinsts: Val, datainsts: Val, bsssize: Val) -> Val {
+    let core = xa_emit_elf_core(codeinsts, datainsts, bsssize);
+    cons(nth(1, core), head(core))
+}
+
+/// Seed an assembler label map from an association list of host runtime symbol addresses for JIT linking.
+pub fn xa_build_sym_tbl_loop(alist: Val, tbl: Val) -> Val {
+    if alist.is_none() {
+        tbl
+    } else {
+        let ent = head(alist);
+        xa_build_sym_tbl_loop(tail(alist), xa_lbl_put(head(ent), tail(ent), tbl))
+    }
+}
+
+/// Assemble W^X JIT code+page-aligned data at jitvbase against host symbols, returning entry/globals addresses.
+pub fn xa_emit_jit_packed(ucode: Val, udata: Val, symalist: Val, jitvbase: Val) -> Val {
+    let seedtbl = xa_build_sym_tbl_loop(symalist, None);
+    let urel = xa_relax_code_chunk(ucode, 0, jitvbase, seedtbl);
+    let codeend = head(urel);
+    let tbl1 = nth(1, urel);
+    let urcode = nth(2, urel);
+    let dnorm = xa_norm_insts(udata);
+    let dataoff = xa_page_align(codeend);
+    let datavaddr = (jitvbase + dataoff);
+    let p1d = xa_pass1_loop(dnorm, 0, datavaddr, tbl1);
+    let datasz = head(p1d);
+    let tbl2 = tail(p1d);
+    let initaddr = xa_lookup_label("xa_init_program", tbl2);
+    let expaddr = xa_lookup_label("xa_exports_table", tbl2);
+    let gsaddr = xa_lookup_label("xa_user_globals_start", tbl2);
+    let geaddr = xa_lookup_label("xa_user_globals_end", tbl2);
+    let r1 = xa_pass2_raw_loop(urcode, 0, jitvbase, tbl2, None);
+    let padlen = (dataoff - codeend);
+    let r2 = xa_push_zeros_raw(padlen, r1);
+    let r3 = xa_pass2_raw_loop(dnorm, 0, datavaddr, tbl2, r2);
+    let chunks = reverse(r3);
+    let totbytes = (dataoff + datasz);
+    vec![totbytes, dataoff, initaddr, expaddr, gsaddr, geaddr, chunks]
+}
+
+/// Initialize a streaming incremental assembler state (current-pos global-label-map reverse-chunk-acc).
+pub fn xa_stream_new(startpos: Val, seedtbl: Val) -> Val {
+    vec![startpos, seedtbl, None]
+}
+
+/// Emit a rel32 jmp/call opcode byte plus an unresolved (label . next-vaddr) patch placeholder.
+pub fn xa_stream_push_rel5(opc: Val, lbl: Val, vaddr: Val, acc: Val) -> Val {
+    let pfx = xa_pk1(opc);
+    let a1 = cons(pfx, acc);
+    let nxt = al_wrap((vaddr + 5));
+    let ref_ = cons(lbl, nxt);
+    cons(ref_, a1)
+}
+
+/// Emit a resolved rel32 jmp/call immediately if target is known, else emit a streaming patch ref.
+pub fn xa_stream_enc_rel5(opc: Val, lbl: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
+    let dst = xa_lbl_get_val(lbl, lbls);
+    if dst.is_none() {
+        xa_stream_push_rel5(opc, lbl, vaddr, acc)
+    } else {
+        xa_enc_rel5_dst(opc, lbl, dst, vaddr, acc)
+    }
+}
+
+/// Emit a near jcc 2-byte opcode plus an unresolved (label . next-vaddr) patch placeholder.
+pub fn xa_stream_push_jcc(cc: Val, lbl: Val, vaddr: Val, acc: Val) -> Val {
+    let ccnum = xa_cc_code(cc);
+    let opc2 = al_wrap((128 + ccnum));
+    let pfx = xa_pk2(15, opc2);
+    let a1 = cons(pfx, acc);
+    let nxt = al_wrap((vaddr + 6));
+    let ref_ = cons(lbl, nxt);
+    cons(ref_, a1)
+}
+
+/// Emit a resolved near jcc immediately if target is known, else emit a streaming patch ref.
+pub fn xa_stream_enc_jcc(cc: Val, lbl: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
+    let dst = xa_lbl_get_val(lbl, lbls);
+    if dst.is_none() {
+        xa_stream_push_jcc(cc, lbl, vaddr, acc)
+    } else {
+        xa_enc_jcc_dst(cc, lbl, dst, vaddr, acc)
+    }
+}
+
+/// Emit a RIP-relative op's REX+opcode+ModRM prefix plus an unresolved (label . next-vaddr) placeholder.
+pub fn xa_stream_push_ripop(opc: Val, r: Val, lbl: Val, vaddr: Val, acc: Val) -> Val {
+    let rex = xa_rex_w1(xa_reg_hi(r), 0);
+    let mrm = xa_modrm(0, xa_reg_lo(r), 5);
+    let pfx = xa_pk3(rex, opc, mrm);
+    let a1 = cons(pfx, acc);
+    let nxt = al_wrap((vaddr + 7));
+    let ref_ = cons(lbl, nxt);
+    cons(ref_, a1)
+}
+
+/// Emit a resolved RIP-relative op immediately if target is known, else emit a streaming patch ref.
+pub fn xa_stream_enc_ripop(opc: Val, r: Val, lbl: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
+    let dst = xa_lbl_get_val(lbl, lbls);
+    if dst.is_none() {
+        xa_stream_push_ripop(opc, r, lbl, vaddr, acc)
+    } else {
+        xa_enc_ripop_dst(opc, r, lbl, dst, vaddr, acc)
+    }
+}
+
+/// Streaming pass-2 instruction encoder deferring forward rel32/RIP references as patch pairs.
+pub fn xa_stream_enc_inst(ins: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
+    let op = head(ins);
+    match op {
+        7 => {
+            xa_stream_enc_rel5(233, nth(1, ins), vaddr, lbls, acc)
+        }
+        9 => {
+            xa_stream_enc_rel5(232, nth(1, ins), vaddr, lbls, acc)
+        }
+        5 => {
+            xa_stream_enc_jcc(nth(1, ins), nth(2, ins), vaddr, lbls, acc)
+        }
+        15 => {
+            xa_stream_enc_ripop(141, nth(1, ins), nth(2, ins), vaddr, lbls, acc)
+        }
+        16 => {
+            xa_stream_enc_ripop(139, nth(1, ins), nth(2, ins), vaddr, lbls, acc)
+        }
+        17 => {
+            xa_stream_enc_ripop(137, nth(2, ins), nth(1, ins), vaddr, lbls, acc)
+        }
+        _ => {
+            xa_enc_inst_raw(ins, vaddr, lbls, acc)
+        }
+    }
+}
+
+/// Tail-recursively encode one relaxed IR chunk in streaming mode onto the shared chunk accumulator.
+pub fn xa_stream_pass2_loop(insts: Val, pos: Val, vbase: Val, lbls: Val, acc: Val) -> Val {
+    if insts.is_none() {
+        acc
+    } else {
+        let ins = head(insts);
+        let sz = xa_inst_size(ins, pos);
+        let va = al_wrap((vbase + pos));
+        let nacc = xa_stream_enc_inst(ins, va, lbls, acc);
+        xa_stream_pass2_loop(tail(insts), al_wrap((pos + sz)), vbase, lbls, nacc)
+    }
+}
+
+/// Packs a pass-1 byte offset and alignment count into one fixnum `(pos << 20) | acnt` (falling back to a
+/// cons pair) for allocation-free short-branch checks.
+pub fn xa_pack_pos_acnt(pos: Val, acnt: Val) -> Val {
+    if ((pos >= 0) && (pos < 1099511627776) && (acnt >= 0) && (acnt < 1048576)) {
+        (al_wrap((pos << 20)) | acnt)
+    } else {
+        cons(pos, acnt)
+    }
+}
+
+/// Conservatively tests whether a branch can relax to a 2-byte `rel8` encoding, adding 15 bytes per
+/// intervening align directive and requiring total distance <= 120.
+pub fn xa_can_short_br_pos_p(lbl: Val, pos: Val, acnt: Val, tbl: Val) -> Val {
+    let info = xa_lbl_get_val(lbl, tbl);
+    if info.is_none() {
+        None
+    } else {
+        let dstp = (if pairp(info) { head(info) } else { (info >> 20) });
+        let dstac = (if pairp(info) { tail(info) } else { (info & 1048575) });
+        let delta = al_wrap((al_wrap((dstp - pos)) - 2));
+        let dist = (if (delta < 0) { al_wrap((0 - delta)) } else { delta });
+        let ddelta = al_wrap((dstac - acnt));
+        let dac = (if (ddelta < 0) { al_wrap((0 - ddelta)) } else { ddelta });
+        let pad = al_wrap((dac * 15));
+        (al_wrap((dist + pad)) <= 120)
+    }
+}
+
+/// Fused pass-1 scan over one function's numeric IR that sizes instructions and records label, relaxable-branch,
+/// and align events; returns `nil` if symbolic opcodes require normalization.
+pub fn xa_stream_pass1_align_fn(insts: Val, pos: Val, vbase: Val, acnt: Val, run: Val, evts: Val, nlbls: Val, hasbr: Val) -> Val {
+    if insts.is_none() {
+        vec![pos, run, evts, nlbls, hasbr]
+    } else {
+        let ins = head(insts);
+        let rest = tail(insts);
+        let op = head(ins);
+        match op {
+            0 => {
+                let lbl = head(tail(ins));
+                xa_stream_pass1_align_fn(rest, pos, vbase, acnt, 0, cons(vec![0, run, pos, acnt, lbl], evts), al_wrap((nlbls + 1)), hasbr)
+            }
+            1 => {
+                xa_stream_pass1_align_fn(rest, al_wrap((pos + 3)), vbase, acnt, al_wrap((run + 3)), evts, nlbls, hasbr)
+            }
+            2 | 14 => {
+                let t1 = tail(ins);
+                let t2 = tail(t1);
+                let sz = al_wrap((2 + xa_mem_tail_len(head(t2), head(tail(t2)))));
+                xa_stream_pass1_align_fn(rest, al_wrap((pos + sz)), vbase, acnt, al_wrap((run + sz)), evts, nlbls, hasbr)
+            }
+            3 | 39 => {
+                let t1 = tail(ins);
+                let sz = al_wrap((2 + xa_mem_tail_len(head(t1), head(tail(t1)))));
+                xa_stream_pass1_align_fn(rest, al_wrap((pos + sz)), vbase, acnt, al_wrap((run + sz)), evts, nlbls, hasbr)
+            }
+            4 => {
+                let t1 = tail(ins);
+                let sz = xa_movri_size(head(t1), head(tail(t1)));
+                xa_stream_pass1_align_fn(rest, al_wrap((pos + sz)), vbase, acnt, al_wrap((run + sz)), evts, nlbls, hasbr)
+            }
+            5 => {
+                let lbl = head(tail(tail(ins)));
+                xa_stream_pass1_align_fn(rest, al_wrap((pos + 6)), vbase, acnt, 0, cons(vec![5, run, pos, acnt, lbl], evts), nlbls, true)
+            }
+            6 | 8 | 52 | 53 | 54 | 68 | 75 => {
+                xa_stream_pass1_align_fn(rest, al_wrap((pos + 2)), vbase, acnt, al_wrap((run + 2)), evts, nlbls, hasbr)
+            }
+            7 => {
+                let lbl = head(tail(ins));
+                xa_stream_pass1_align_fn(rest, al_wrap((pos + 5)), vbase, acnt, 0, cons(vec![7, run, pos, acnt, lbl], evts), nlbls, true)
+            }
+            9 | 69 | 79 | 80 | 92 | 93 => {
+                xa_stream_pass1_align_fn(rest, al_wrap((pos + 5)), vbase, acnt, al_wrap((run + 5)), evts, nlbls, hasbr)
+            }
+            10 | 11 | 12 | 31 | 32 | 33 => {
+                let imm = head(tail(tail(ins)));
+                let sz = (if ((imm >= -128) && (imm <= 127)) { 4 } else { 7 });
+                xa_stream_pass1_align_fn(rest, al_wrap((pos + sz)), vbase, acnt, al_wrap((run + sz)), evts, nlbls, hasbr)
+            }
+            13 => {
+                let t1 = tail(ins);
+                let sz = xa_testri_size(head(t1), head(tail(t1)));
+                xa_stream_pass1_align_fn(rest, al_wrap((pos + sz)), vbase, acnt, al_wrap((run + sz)), evts, nlbls, hasbr)
+            }
+            15 | 16 | 17 => {
+                xa_stream_pass1_align_fn(rest, al_wrap((pos + 7)), vbase, acnt, al_wrap((run + 7)), evts, nlbls, hasbr)
+            }
+            18 | 19 => {
+                let sz = (if (head(tail(ins)) >= 8) { 2 } else { 1 });
+                xa_stream_pass1_align_fn(rest, al_wrap((pos + sz)), vbase, acnt, al_wrap((run + sz)), evts, nlbls, hasbr)
+            }
+            21 => {
+                xa_stream_pass1_align_fn(rest, al_wrap((pos + 1)), vbase, acnt, al_wrap((run + 1)), evts, nlbls, hasbr)
+            }
+            22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 => {
+                xa_stream_pass1_align_fn(rest, al_wrap((pos + 3)), vbase, acnt, al_wrap((run + 3)), evts, nlbls, hasbr)
+            }
+            34 | 35 | 36 | 37 | 76 | 78 | 139 => {
+                xa_stream_pass1_align_fn(rest, al_wrap((pos + 4)), vbase, acnt, al_wrap((run + 4)), evts, nlbls, hasbr)
+            }
+            51 => {
+                xa_stream_pass1_align_fn(rest, al_wrap((pos + xa_align16_pad(pos))), vbase, al_wrap((acnt + 1)), 0, cons(vec![51, run], evts), nlbls, hasbr)
+            }
+            50 => {
+                xa_stream_pass1_align_fn(rest, al_wrap((pos + xa_align8_pad(pos))), vbase, al_wrap((acnt + 1)), 0, cons(vec![50, run], evts), nlbls, hasbr)
+            }
+            _ => {
+                if numberp(op) {
+                    let sz = xa_inst_size(ins, pos);
+                    xa_stream_pass1_align_fn(rest, al_wrap((pos + sz)), vbase, acnt, al_wrap((run + sz)), evts, nlbls, hasbr)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// Populates a hash map of label -> packed `(pos, acnt)` from pass-1 events for branch-relaxation lookup in functions with >8 labels.
+pub fn xa_build_tbla_map(fevts: Val, tbl: Val) -> Val {
+    if fevts.is_none() {
+        tbl
+    } else {
+        let ev = head(fevts);
+        if (head(ev) == 0) {
+            let r2 = tail(tail(ev));
+            let pos = head(r2);
+            let r3 = tail(r2);
+            let acnt = head(r3);
+            let lbl = head(tail(r3));
+            xa_build_tbla_map(tail(fevts), map_put(tbl, lbl, xa_pack_pos_acnt(pos, acnt)))
+        } else {
+            xa_build_tbla_map(tail(fevts), tbl)
+        }
+    }
+}
+
+/// Builds an alist of `(lbl . packed (pos, acnt))` from pass-1 events for allocation-light branch relaxation in functions with <=8 labels.
+pub fn xa_build_tbla_alist(fevts: Val, tbl: Val) -> Val {
+    if fevts.is_none() {
+        tbl
+    } else {
+        let ev = head(fevts);
+        if (head(ev) == 0) {
+            let r2 = tail(tail(ev));
+            let pos = head(r2);
+            let r3 = tail(r2);
+            let acnt = head(r3);
+            let lbl = head(tail(r3));
+            xa_build_tbla_alist(tail(fevts), cons(cons(lbl, xa_pack_pos_acnt(pos, acnt)), tbl))
+        } else {
+            xa_build_tbla_alist(tail(fevts), tbl)
+        }
+    }
+}
+
+/// Commits final global and local label virtual addresses directly from pass-1 events when a function has no relaxable branches.
+pub fn xa_apply_evts_nobr(fevts: Val, vbase: Val, usemap: Val, gtbl: Val, ltbl: Val) -> Val {
+    if fevts.is_none() {
+        cons(gtbl, ltbl)
+    } else {
+        let ev = head(fevts);
+        if (head(ev) == 0) {
+            let r2 = tail(tail(ev));
+            let pos = head(r2);
+            let lbl = head(tail(tail(r2)));
+            let addr = al_wrap((vbase + pos));
+            if numberp(lbl) {
+                xa_apply_evts_nobr(tail(fevts), vbase, usemap, gtbl, (if al_truthy(usemap) { map_put(ltbl, lbl, addr) } else { cons(cons(lbl, addr), ltbl) }))
+            } else {
+                xa_apply_evts_nobr(tail(fevts), vbase, usemap, map_put((if gtbl.is_none() { HashMap::new() } else { gtbl }), lbl, addr), ltbl)
+            }
+        } else {
+            xa_apply_evts_nobr(tail(fevts), vbase, usemap, gtbl, ltbl)
+        }
+    }
+}
+
+/// Relax and stream-encode a top-level IR chunk, updating position, global labels, and chunk accumulator.
+pub fn xa_stream_add_ir(insts: Val, vbase: Val, sst: Val) -> Val {
+    xa_stream_add_fn_ir(insts, vbase, sst)
+}
+
+/// Walks pass-1 events in one pass to relax eligible `jcc`/`jmp` branches to 2-byte `rel8` form, recompute
+/// align padding and label addresses, and record per-branch short flags.
+pub fn xa_relax_fn_events(evts: Val, newp: Val, vbase: Val, tbla: Val, usemap: Val, gtbl: Val, ltbl: Val, brflags: Val) -> Val {
+    if evts.is_none() {
+        vec![newp, gtbl, ltbl, reverse(brflags)]
+    } else {
+        let ev = head(evts);
+        let rest = tail(evts);
+        let op = head(ev);
+        let r1 = tail(ev);
+        let p0 = al_wrap((newp + head(r1)));
+        match op {
+            0 => {
+                let lbl = head(tail(tail(tail(r1))));
+                let addr = al_wrap((vbase + p0));
+                if numberp(lbl) {
+                    xa_relax_fn_events(rest, p0, vbase, tbla, usemap, gtbl, (if al_truthy(usemap) { map_put(ltbl, lbl, addr) } else { cons(cons(lbl, addr), ltbl) }), brflags)
+                } else {
+                    xa_relax_fn_events(rest, p0, vbase, tbla, usemap, map_put((if gtbl.is_none() { HashMap::new() } else { gtbl }), lbl, addr), ltbl, brflags)
+                }
+            }
+            5 => {
+                let r2 = tail(r1);
+                let oldp = head(r2);
+                let r3 = tail(r2);
+                let acnt = head(r3);
+                let lbl = head(tail(r3));
+                if al_truthy(xa_can_short_br_pos_p(lbl, oldp, acnt, tbla)) {
+                    xa_relax_fn_events(rest, al_wrap((p0 + 2)), vbase, tbla, usemap, gtbl, ltbl, cons(true, brflags))
+                } else {
+                    xa_relax_fn_events(rest, al_wrap((p0 + 6)), vbase, tbla, usemap, gtbl, ltbl, cons(None, brflags))
+                }
+            }
+            7 => {
+                let r2 = tail(r1);
+                let oldp = head(r2);
+                let r3 = tail(r2);
+                let acnt = head(r3);
+                let lbl = head(tail(r3));
+                if al_truthy(xa_can_short_br_pos_p(lbl, oldp, acnt, tbla)) {
+                    xa_relax_fn_events(rest, al_wrap((p0 + 2)), vbase, tbla, usemap, gtbl, ltbl, cons(true, brflags))
+                } else {
+                    xa_relax_fn_events(rest, al_wrap((p0 + 5)), vbase, tbla, usemap, gtbl, ltbl, cons(None, brflags))
+                }
+            }
+            51 => {
+                xa_relax_fn_events(rest, al_wrap((p0 + xa_align16_pad(p0))), vbase, tbla, usemap, gtbl, ltbl, brflags)
+            }
+            _ => {
+                xa_relax_fn_events(rest, al_wrap((p0 + xa_align8_pad(p0))), vbase, tbla, usemap, gtbl, ltbl, brflags)
+            }
+        }
+    }
+}
+
+/// Per-function streaming encoder routing numeric local labels to ltbl and named labels to gtbl.
+pub fn xa_stream_fn_enc_inst(ins: Val, vaddr: Val, gtbl: Val, ltbl: Val, acc: Val) -> Val {
+    let op = head(ins);
+    match op {
+        7 => {
+            let lbl = nth(1, ins);
+            xa_stream_enc_rel5(233, lbl, vaddr, (if numberp(lbl) { ltbl } else { gtbl }), acc)
+        }
+        9 => {
+            let lbl = nth(1, ins);
+            xa_stream_enc_rel5(232, lbl, vaddr, (if numberp(lbl) { ltbl } else { gtbl }), acc)
+        }
+        5 => {
+            let lbl = nth(2, ins);
+            xa_stream_enc_jcc(nth(1, ins), lbl, vaddr, (if numberp(lbl) { ltbl } else { gtbl }), acc)
+        }
+        15 => {
+            let lbl = nth(2, ins);
+            xa_stream_enc_ripop(141, nth(1, ins), lbl, vaddr, (if numberp(lbl) { ltbl } else { gtbl }), acc)
+        }
+        16 => {
+            let lbl = nth(2, ins);
+            xa_stream_enc_ripop(139, nth(1, ins), lbl, vaddr, (if numberp(lbl) { ltbl } else { gtbl }), acc)
+        }
+        17 => {
+            let lbl = nth(1, ins);
+            xa_stream_enc_ripop(137, nth(2, ins), lbl, vaddr, (if numberp(lbl) { ltbl } else { gtbl }), acc)
+        }
+        6 => {
+            let lbl = nth(2, ins);
+            xa_enc_jccs_raw(nth(1, ins), lbl, vaddr, (if numberp(lbl) { ltbl } else { gtbl }), acc)
+        }
+        8 => {
+            let lbl = nth(1, ins);
+            xa_enc_jmps_raw_to(lbl, vaddr, (if numberp(lbl) { ltbl } else { gtbl }), acc)
+        }
+        47 => {
+            let lbl = nth(1, ins);
+            xa_enc_inst_raw(ins, vaddr, (if numberp(lbl) { ltbl } else { gtbl }), acc)
+        }
+        _ => {
+            xa_enc_inst_raw(ins, vaddr, gtbl, acc)
+        }
+    }
+}
+
+/// Pass-2 fast-path encoder for `[base + disp]` memory ops (handling `rbp`/`r13` zero-disp and `rsp`/`r12` SIB
+/// rules) that tail-continues `xa-stream-fn-pass2-loop`.
+pub fn xa_stream_fn_p2_memop(w: Val, opc: Val, r: Val, base: Val, disp: Val, rest: Val, pos: Val, vbase: Val, gtbl: Val, ltbl: Val, brflags: Val, acc: Val) -> Val {
+    let rex = xa_rex_rb(w, xa_reg_hi(r), xa_reg_hi(base));
+    let rl = xa_reg_lo(r);
+    let bl = xa_reg_lo(base);
+    let hassib = (bl == 4);
+    if ((disp == 0) && (!(bl == 5))) {
+        if al_truthy(hassib) {
+            xa_stream_fn_pass2_loop(rest, al_wrap((pos + 4)), vbase, gtbl, ltbl, brflags, cons(xa_pk4(rex, opc, xa_modrm(0, rl, bl), 36), acc))
+        } else {
+            xa_stream_fn_pass2_loop(rest, al_wrap((pos + 3)), vbase, gtbl, ltbl, brflags, cons(xa_pk3(rex, opc, xa_modrm(0, rl, bl)), acc))
+        }
+    } else if ((disp >= -128) && (disp <= 127)) {
+        if al_truthy(hassib) {
+            xa_stream_fn_pass2_loop(rest, al_wrap((pos + 5)), vbase, gtbl, ltbl, brflags, cons(xa_pk5(rex, opc, xa_modrm(1, rl, bl), 36, disp), acc))
+        } else {
+            xa_stream_fn_pass2_loop(rest, al_wrap((pos + 4)), vbase, gtbl, ltbl, brflags, cons(xa_pk4(rex, opc, xa_modrm(1, rl, bl), disp), acc))
+        }
+    } else {
+        let d32 = xa_chk_i32(disp, "mem32");
+        let mrm = xa_modrm(2, rl, bl);
+        if al_truthy(hassib) {
+            xa_stream_fn_pass2_loop(rest, al_wrap((pos + 8)), vbase, gtbl, ltbl, brflags, cons(xa_pk1_u32(36, d32), cons(xa_pk3(rex, opc, mrm), acc)))
+        } else {
+            xa_stream_fn_pass2_loop(rest, al_wrap((pos + 7)), vbase, gtbl, ltbl, brflags, cons(xa_pk3_u32(rex, opc, mrm, d32), acc))
+        }
+    }
+}
+
+/// Pass-2 fast-path encoder for `mov reg, imm` choosing the shortest `u32`/`i32`/`u64` encoding and tail-continuing `xa-stream-fn-pass2-loop`.
+pub fn xa_stream_fn_p2_movri(dst: Val, imm: Val, rest: Val, pos: Val, vbase: Val, gtbl: Val, ltbl: Val, brflags: Val, acc: Val) -> Val {
+    let hi = xa_reg_hi(dst);
+    let dlo = xa_reg_lo(dst);
+    if al_truthy(xa_u32_fits(imm)) {
+        let opb = al_wrap((184 + dlo));
+        if (hi == 1) {
+            xa_stream_fn_pass2_loop(rest, al_wrap((pos + 6)), vbase, gtbl, ltbl, brflags, cons(xa_pk2_u32(65, opb, imm), acc))
+        } else {
+            xa_stream_fn_pass2_loop(rest, al_wrap((pos + 5)), vbase, gtbl, ltbl, brflags, cons(xa_pk1_u32(opb, imm), acc))
+        }
+    } else {
+        let rex = xa_rex_b(hi);
+        if al_truthy(xa_i32_fits(imm)) {
+            xa_stream_fn_pass2_loop(rest, al_wrap((pos + 7)), vbase, gtbl, ltbl, brflags, cons(xa_pk3_u32(rex, 199, xa_modrm(3, 0, dlo), imm), acc))
+        } else {
+            xa_stream_fn_pass2_loop(rest, al_wrap((pos + 10)), vbase, gtbl, ltbl, brflags, xa_push_u64_raw(imm, cons(xa_pk2(rex, al_wrap((184 + dlo))), acc)))
+        }
+    }
+}
+
+/// Pass-2 fast-path encoder for 64-bit register-immediate ALU ops (`0x83` `imm8` vs `0x81` `imm32`) that tail-continues `xa-stream-fn-pass2-loop`.
+pub fn xa_stream_fn_p2_aluri(op: Val, dst: Val, imm: Val, rest: Val, pos: Val, vbase: Val, gtbl: Val, ltbl: Val, brflags: Val, acc: Val) -> Val {
+    let rex = xa_rex_b(xa_reg_hi(dst));
+    let mrm = xa_modrm(3, xa_alu_ri_ext(op), xa_reg_lo(dst));
+    if ((imm >= -128) && (imm <= 127)) {
+        xa_stream_fn_pass2_loop(rest, al_wrap((pos + 4)), vbase, gtbl, ltbl, brflags, cons(xa_pk4(rex, 131, mrm, imm), acc))
+    } else {
+        xa_stream_fn_pass2_loop(rest, al_wrap((pos + 7)), vbase, gtbl, ltbl, brflags, cons(xa_pk3_u32(rex, 129, mrm, xa_chk_i32(imm, "alu-ri")), acc))
+    }
+}
+
+/// Pass-2 fast-path encoder for `test reg, imm` using compact `0xA8`/`0xF6` forms for `[0,127]` or 7-byte `0xF7` `imm32`,
+/// tail-continuing `xa-stream-fn-pass2-loop`.
+pub fn xa_stream_fn_p2_testri(dst: Val, imm: Val, rest: Val, pos: Val, vbase: Val, gtbl: Val, ltbl: Val, brflags: Val, acc: Val) -> Val {
+    if ((imm >= 0) && (imm <= 127)) {
+        if (dst == 0) {
+            xa_stream_fn_pass2_loop(rest, al_wrap((pos + 2)), vbase, gtbl, ltbl, brflags, cons(xa_pk2(168, imm), acc))
+        } else if (dst <= 3) {
+            xa_stream_fn_pass2_loop(rest, al_wrap((pos + 3)), vbase, gtbl, ltbl, brflags, cons(xa_pk3(246, xa_modrm(3, 0, dst), imm), acc))
+        } else if (dst <= 7) {
+            xa_stream_fn_pass2_loop(rest, al_wrap((pos + 4)), vbase, gtbl, ltbl, brflags, cons(xa_pk4(64, 246, xa_modrm(3, 0, dst), imm), acc))
+        } else {
+            xa_stream_fn_pass2_loop(rest, al_wrap((pos + 4)), vbase, gtbl, ltbl, brflags, cons(xa_pk4(65, 246, xa_modrm(3, 0, xa_reg_lo(dst)), imm), acc))
+        }
+    } else {
+        let rex = xa_rex_b(xa_reg_hi(dst));
+        let mrm = xa_modrm(3, 0, xa_reg_lo(dst));
+        xa_stream_fn_pass2_loop(rest, al_wrap((pos + 7)), vbase, gtbl, ltbl, brflags, cons(xa_pk3_u32(rex, 247, mrm, xa_chk_i32(imm, "test-ri")), acc))
+    }
+}
+
+/// Tail-recursively encode one function's relaxed IR using separate global and function-local label maps.
+pub fn xa_stream_fn_pass2_loop(insts: Val, pos: Val, vbase: Val, gtbl: Val, ltbl: Val, brflags: Val, acc: Val) -> Val {
+    if insts.is_none() {
+        acc
+    } else {
+        let ins = head(insts);
+        let rest = tail(insts);
+        let op = head(ins);
+        match op {
+            0 => {
+                xa_stream_fn_pass2_loop(rest, pos, vbase, gtbl, ltbl, brflags, acc)
+            }
+            1 => {
+                let t1 = tail(ins);
+                xa_stream_fn_pass2_loop(rest, al_wrap((pos + 3)), vbase, gtbl, ltbl, brflags, xa_enc_movrr_raw(head(t1), head(tail(t1)), acc))
+            }
+            2 => {
+                let t1 = tail(ins);
+                let t2 = tail(t1);
+                xa_stream_fn_p2_memop(1, 139, head(t1), head(t2), head(tail(t2)), rest, pos, vbase, gtbl, ltbl, brflags, acc)
+            }
+            3 => {
+                let t1 = tail(ins);
+                let t2 = tail(t1);
+                xa_stream_fn_p2_memop(1, 137, head(tail(t2)), head(t1), head(t2), rest, pos, vbase, gtbl, ltbl, brflags, acc)
+            }
+            4 => {
+                let t1 = tail(ins);
+                xa_stream_fn_p2_movri(head(t1), head(tail(t1)), rest, pos, vbase, gtbl, ltbl, brflags, acc)
+            }
+            5 => {
+                let t1 = tail(ins);
+                let cc = head(t1);
+                let lbl = head(tail(t1));
+                let issh = (if pairp(brflags) { head(brflags) } else { None });
+                let nbr = (if pairp(brflags) { tail(brflags) } else { None });
+                if al_truthy(issh) {
+                    xa_stream_fn_pass2_loop(rest, al_wrap((pos + 2)), vbase, gtbl, ltbl, nbr, xa_enc_jccs_raw(cc, lbl, al_wrap((vbase + pos)), (if numberp(lbl) { ltbl } else { gtbl }), acc))
+                } else {
+                    xa_stream_fn_pass2_loop(rest, al_wrap((pos + 6)), vbase, gtbl, ltbl, nbr, xa_stream_enc_jcc(cc, lbl, al_wrap((vbase + pos)), (if numberp(lbl) { ltbl } else { gtbl }), acc))
+                }
+            }
+            6 => {
+                let t1 = tail(ins);
+                let cc = head(t1);
+                let lbl = head(tail(t1));
+                xa_stream_fn_pass2_loop(rest, al_wrap((pos + 2)), vbase, gtbl, ltbl, brflags, xa_enc_jccs_raw(cc, lbl, al_wrap((vbase + pos)), (if numberp(lbl) { ltbl } else { gtbl }), acc))
+            }
+            7 => {
+                let lbl = head(tail(ins));
+                let issh = (if pairp(brflags) { head(brflags) } else { None });
+                let nbr = (if pairp(brflags) { tail(brflags) } else { None });
+                if al_truthy(issh) {
+                    xa_stream_fn_pass2_loop(rest, al_wrap((pos + 2)), vbase, gtbl, ltbl, nbr, xa_enc_jmps_raw_to(lbl, al_wrap((vbase + pos)), (if numberp(lbl) { ltbl } else { gtbl }), acc))
+                } else {
+                    xa_stream_fn_pass2_loop(rest, al_wrap((pos + 5)), vbase, gtbl, ltbl, nbr, xa_stream_enc_rel5(233, lbl, al_wrap((vbase + pos)), (if numberp(lbl) { ltbl } else { gtbl }), acc))
+                }
+            }
+            8 => {
+                let lbl = head(tail(ins));
+                xa_stream_fn_pass2_loop(rest, al_wrap((pos + 2)), vbase, gtbl, ltbl, brflags, xa_enc_jmps_raw_to(lbl, al_wrap((vbase + pos)), (if numberp(lbl) { ltbl } else { gtbl }), acc))
+            }
+            9 => {
+                let lbl = head(tail(ins));
+                xa_stream_fn_pass2_loop(rest, al_wrap((pos + 5)), vbase, gtbl, ltbl, brflags, xa_stream_enc_rel5(232, lbl, al_wrap((vbase + pos)), (if numberp(lbl) { ltbl } else { gtbl }), acc))
+            }
+            10 | 11 | 12 | 31 | 32 | 33 => {
+                let t1 = tail(ins);
+                xa_stream_fn_p2_aluri(op, head(t1), head(tail(t1)), rest, pos, vbase, gtbl, ltbl, brflags, acc)
+            }
+            13 => {
+                let t1 = tail(ins);
+                xa_stream_fn_p2_testri(head(t1), head(tail(t1)), rest, pos, vbase, gtbl, ltbl, brflags, acc)
+            }
+            14 => {
+                let t1 = tail(ins);
+                let t2 = tail(t1);
+                xa_stream_fn_p2_memop(1, 141, head(t1), head(t2), head(tail(t2)), rest, pos, vbase, gtbl, ltbl, brflags, acc)
+            }
+            15 => {
+                let t1 = tail(ins);
+                let r = head(t1);
+                let lbl = head(tail(t1));
+                xa_stream_fn_pass2_loop(rest, al_wrap((pos + 7)), vbase, gtbl, ltbl, brflags, xa_stream_enc_ripop(141, r, lbl, al_wrap((vbase + pos)), (if numberp(lbl) { ltbl } else { gtbl }), acc))
+            }
+            16 => {
+                let t1 = tail(ins);
+                let r = head(t1);
+                let lbl = head(tail(t1));
+                xa_stream_fn_pass2_loop(rest, al_wrap((pos + 7)), vbase, gtbl, ltbl, brflags, xa_stream_enc_ripop(139, r, lbl, al_wrap((vbase + pos)), (if numberp(lbl) { ltbl } else { gtbl }), acc))
+            }
+            17 => {
+                let t1 = tail(ins);
+                let lbl = head(t1);
+                let r = head(tail(t1));
+                xa_stream_fn_pass2_loop(rest, al_wrap((pos + 7)), vbase, gtbl, ltbl, brflags, xa_stream_enc_ripop(137, r, lbl, al_wrap((vbase + pos)), (if numberp(lbl) { ltbl } else { gtbl }), acc))
+            }
+            18 => {
+                let r = head(tail(ins));
+                xa_stream_fn_pass2_loop(rest, al_wrap((pos + al_wrap((1 + xa_reg_hi(r))))), vbase, gtbl, ltbl, brflags, xa_enc_pushpop_raw(80, r, acc))
+            }
+            19 => {
+                let r = head(tail(ins));
+                xa_stream_fn_pass2_loop(rest, al_wrap((pos + al_wrap((1 + xa_reg_hi(r))))), vbase, gtbl, ltbl, brflags, xa_enc_pushpop_raw(88, r, acc))
+            }
+            21 => {
+                xa_stream_fn_pass2_loop(rest, al_wrap((pos + 1)), vbase, gtbl, ltbl, brflags, cons(xa_pk1(195), acc))
+            }
+            22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 => {
+                xa_stream_fn_pass2_loop(rest, al_wrap((pos + 3)), vbase, gtbl, ltbl, brflags, xa_enc_alurr_raw(ins, op, acc))
+            }
+            34 | 35 | 36 => {
+                let t1 = tail(ins);
+                xa_stream_fn_pass2_loop(rest, al_wrap((pos + 4)), vbase, gtbl, ltbl, brflags, xa_enc_shiftr_raw(op, head(t1), head(tail(t1)), acc))
+            }
+            37 => {
+                let t1 = tail(ins);
+                xa_stream_fn_pass2_loop(rest, al_wrap((pos + 4)), vbase, gtbl, ltbl, brflags, xa_enc_imulrr_raw(head(t1), head(tail(t1)), acc))
+            }
+            39 => {
+                let t1 = tail(ins);
+                let t2 = tail(t1);
+                xa_stream_fn_p2_memop(0, 136, head(tail(t2)), head(t1), head(t2), rest, pos, vbase, gtbl, ltbl, brflags, acc)
+            }
+            _ => {
+                let sz = xa_inst_size(ins, pos);
+                let va = al_wrap((vbase + pos));
+                let nacc = xa_stream_fn_enc_inst(ins, va, gtbl, ltbl, acc);
+                xa_stream_fn_pass2_loop(rest, al_wrap((pos + sz)), vbase, gtbl, ltbl, brflags, nacc)
+            }
+        }
+    }
+}
+
+/// Per-function streaming assembler: runs pass-1 sizing (normalizing symbolic IR on demand), applies fast-path
+/// or relaxed label layout, and encodes pass-2 bytes.
+pub fn xa_stream_add_fn_ir_norm(ninsts: Val, pos: Val, vbase: Val, gtbl: Val, acc: Val) -> Val {
+    let p1 = xa_stream_pass1_align_fn(ninsts, pos, vbase, 0, 0, None, 0, None);
+    if p1.is_none() {
+        xa_stream_add_fn_ir_norm(xa_norm_insts_loop(ninsts, None), pos, vbase, gtbl, acc)
+    } else {
+        let endpos = nth(0, p1);
+        let tailrun = nth(1, p1);
+        let evts = nth(2, p1);
+        let nlbls = nth(3, p1);
+        let hasbr = nth(4, p1);
+        if (nlbls == 0) {
+            vec![endpos, gtbl, xa_stream_fn_pass2_loop(ninsts, pos, vbase, gtbl, None, None, acc)]
+        } else if hasbr.is_none() {
+            let fevts = reverse(evts);
+            let usemap = (nlbls > 8);
+            let tp = xa_apply_evts_nobr(fevts, vbase, usemap, gtbl, (if al_truthy(usemap) { HashMap::new() } else { None }));
+            let gtbl1 = head(tp);
+            let ltbl1 = tail(tp);
+            let nacc = xa_stream_fn_pass2_loop(ninsts, pos, vbase, gtbl1, ltbl1, None, acc);
+            vec![endpos, gtbl1, nacc]
+        } else {
+            let fevts = reverse(evts);
+            let usemap = (nlbls > 8);
+            let tbla = (if al_truthy(usemap) { xa_build_tbla_map(fevts, HashMap::new()) } else { xa_build_tbla_alist(fevts, None) });
+            let rel = xa_relax_fn_events(fevts, pos, vbase, tbla, usemap, gtbl, (if al_truthy(usemap) { HashMap::new() } else { None }), None);
+            let newpos = al_wrap((head(rel) + tailrun));
+            let gtbl1 = nth(1, rel);
+            let ltbl1 = nth(2, rel);
+            let brflags = nth(3, rel);
+            let nacc = xa_stream_fn_pass2_loop(ninsts, pos, vbase, gtbl1, ltbl1, brflags, acc);
+            vec![newpos, gtbl1, nacc]
+        }
+    }
+}
+
+/// Relax and stream-encode one function's IR without polluting the global label table with numeric local labels.
+pub fn xa_stream_add_fn_ir(insts: Val, vbase: Val, sst: Val) -> Val {
+    xa_stream_add_fn_ir_norm(insts, head(sst), vbase, nth(1, sst), nth(2, sst))
+}
+
+/// Resolves reversed XAO chunk relocations against the final label table into an `i64-vec` of
+/// `(fwd-idx, packed-rel32)` patches, failing on unknown labels or `i32` overflow.
+pub fn xa_stream_resolve_rels_rev(rrels: Val, last: Val, cvbase: Val, tbl: Val, acc: Val) -> Val {
+    if rrels.is_none() {
+        acc.clone()
+    } else {
+        let rent = head(rrels);
+        let fwd_idx = al_wrap((last - head(rent)));
+        let el = tail(rent);
+        let lbl = head(el);
+        let dst = tbl.get(lbl);
+        if dst.is_none() {
+            panic!("{}", concat("Unknown x86 label: ", xa_gas_lbl(lbl)));
+        } else {
+            let nxt = al_wrap((cvbase + tail(el)));
+            let rel = al_wrap((dst - nxt));
+            if ((rel >= -2147483648) && (rel <= 2147483647)) {
+                let pk = (288230376151711744 | (rel & 4294967295));
+                xa_stream_resolve_rels_rev(tail(rrels), last, cvbase, tbl, cons(fwd_idx, cons(pk, acc)))
+            } else {
+                panic!("{}", concat("32-bit immediate/disp/rel out of range: ", xa_gas_lbl(lbl)));
+            }
+        }
+    }
+}
+
+/// Resolve deferred relocations for a pre-assembled XAO cache chunk into an i64-vec of (idx, packed-rel32) patches.
+pub fn xa_stream_resolve_rels(rels: Val, last: Val, cvbase: Val, tbl: Val, acc: Val) -> Val {
+    if rels.is_none() {
+        None.clone()
+    } else if tbl.is_none() {
+        panic!("{}", concat("Unknown x86 label: ", xa_gas_lbl(head(tail(head(rels))))));
+    } else {
+        xa_stream_resolve_rels_rev(reverse(rels), last, cvbase, tbl, None)
+    }
+}
+
+/// Produce a patched (pvec rvec) pair for an XAO cached code chunk against the final global label map.
+pub fn xa_stream_resolve_chunk(el: Val, tbl: Val) -> Val {
+    let pvec = al_at(el, 0);
+    let plen = al_at(el, 1);
+    let rels = al_at(el, 2);
+    let cvbase = al_at(el, 3);
+    let rvec = xa_stream_resolve_rels(rels, al_wrap((plen - 1)), cvbase, tbl, None);
+    vec![pvec, rvec]
+}
+
+/// Resolve one deferred streaming (label . next-vaddr) pair into a packed 4-byte rel32 chunk.
+pub fn xa_stream_resolve_ref(el: Val, rem: Val, tbl: Val, out: Val) -> Val {
+    let lbl = head(el);
+    let dst = xa_lookup_label(lbl, tbl);
+    let nxt = tail(el);
+    let rel = xa_chk_i32_lbl(al_wrap((dst - nxt)), lbl);
+    let pk = xa_pk_u32(rel);
+    xa_stream_resolve_loop(rem, tbl, cons(pk, out))
+}
+
+/// Reverse the streaming chunk accumulator while patching every deferred relocation and XAO chunk vector.
+pub fn xa_stream_resolve_loop(revacc: Val, tbl: Val, out: Val) -> Val {
+    if revacc.is_none() {
+        out
+    } else {
+        let el = head(revacc);
+        if pairp(el) {
+            xa_stream_resolve_ref(el, tail(revacc), tbl, out)
+        } else if vecp(el) {
+            xa_stream_resolve_loop(tail(revacc), tbl, cons(xa_stream_resolve_chunk(el, tbl), out))
+        } else {
+            xa_stream_resolve_loop(tail(revacc), tbl, cons(el, out))
+        }
+    }
+}
+
+/// Finalize a streaming assembler session with .data/.bss layout, ELF64 headers, and relocation patching.
+pub fn xa_stream_finish_elf(sst: Val, rtdata: Val, udata: Val, bsssize: Val) -> Val {
+    let vbase = 4194304;
+    let codeend = head(sst);
+    let tbl1 = nth(1, sst);
+    let codeacc = nth(2, sst);
+    let rtnorm = xa_norm_insts(rtdata);
+    let unorm = xa_norm_insts(udata);
+    let dataoff = xa_page_align(codeend);
+    let datavaddr = (vbase + dataoff);
+    let p1rd = xa_pass1_loop(rtnorm, 0, datavaddr, tbl1);
+    let rtdsz = head(p1rd);
+    let p1ud = xa_pass1_loop(unorm, rtdsz, datavaddr, tail(p1rd));
+    let datasz = head(p1ud);
+    let tbl2 = tail(p1ud);
+    let bsspad = xa_align8_pad(datasz);
+    let bssvaddr = ((datavaddr + datasz) + bsspad);
+    let tbl3 = xa_lbl_put("xa_bss_base", bssvaddr, tbl2);
+    let entry = xa_lookup_label("_start", tbl3);
+    let dmemsz = ((datasz + bsspad) + bsssize);
+    let padlen = (dataoff - codeend);
+    let r4 = xa_push_zeros_raw(padlen, codeacc);
+    let r5a = xa_pass2_raw_loop(rtnorm, 0, datavaddr, tbl3, r4);
+    let r5 = xa_pass2_raw_loop(unorm, rtdsz, datavaddr, tbl3, r5a);
+    let bodychunks = xa_stream_resolve_loop(r5, tbl3, None);
+    let h0 = xa_push_elf_ehdr_raw(entry, None);
+    let h1 = xa_push_elf_phdr_raw(5, 0, vbase, codeend, codeend, h0);
+    let h2 = xa_push_elf_phdr_raw(6, dataoff, datavaddr, datasz, dmemsz, h1);
+    let chunks = xa_rev_prepend(h2, bodychunks);
+    let totbytes = (dataoff + datasz);
+    cons(totbytes, chunks)
+}
+
+/// Finalize a streaming W^X JIT session with page-aligned user data, relocation patching, and export addresses.
+pub fn xa_stream_finish_jit(sst: Val, udata: Val, jitvbase: Val) -> Val {
+    let codeend = head(sst);
+    let tbl1 = nth(1, sst);
+    let codeacc = nth(2, sst);
+    let dnorm = xa_norm_insts(udata);
+    let dataoff = xa_page_align(codeend);
+    let datavaddr = (jitvbase + dataoff);
+    let p1d = xa_pass1_loop(dnorm, 0, datavaddr, tbl1);
+    let datasz = head(p1d);
+    let tbl2 = tail(p1d);
+    let initaddr = xa_lookup_label("xa_init_program", tbl2);
+    let expaddr = xa_lookup_label("xa_exports_table", tbl2);
+    let gsaddr = xa_lookup_label("xa_user_globals_start", tbl2);
+    let geaddr = xa_lookup_label("xa_user_globals_end", tbl2);
+    let padlen = (dataoff - codeend);
+    let r2 = xa_push_zeros_raw(padlen, codeacc);
+    let r3 = xa_pass2_raw_loop(dnorm, 0, datavaddr, tbl2, r2);
+    let chunks = xa_stream_resolve_loop(r3, tbl2, None);
+    let totbytes = (dataoff + datasz);
+    vec![totbytes, dataoff, initaddr, expaddr, gsaddr, geaddr, chunks]
+}
+
+/// Decode cnt packed little-endian bytes from a fixnum chunk into lowercase hex text.
+pub fn xa_pk_hex_loop(val: Val, cnt: Val, acc: Val) -> Val {
+    if (cnt <= 0) {
+        xa_join_rev(acc)
+    } else {
+        let b = (val & 255);
+        let nxt = (val >> 8);
+        xa_pk_hex_loop(nxt, al_wrap((cnt - 1)), cons(xa_hex_byte(b), acc))
+    }
+}
+
+/// Hex-render an XAO i64-vec chunk while splicing patched relocation words from rvec in index order.
+pub fn xa_pvec_chunk_hex_loop(pvec: Val, plen: Val, rvec: Val, rlen: Val, pi: Val, ri: Val, acc: Val) -> Val {
+    if (pi >= plen) {
+        xa_join_rev(acc)
+    } else {
+        let has_rel = ((ri < rlen) && (pi == al_vec_ref(rvec, ri)));
+        let v = (if al_truthy(has_rel) { al_vec_ref(rvec, al_wrap((ri + 1))) } else { al_vec_ref(pvec, pi) });
+        let nri = (if al_truthy(has_rel) { al_wrap((ri + 2)) } else { ri });
+        let h = (if (v < 0) { xa_hex_zeros_loop((0 - v), None) } else { xa_pk_hex_loop(v, (v >> 56), None) });
+        xa_pvec_chunk_hex_loop(pvec, plen, rvec, rlen, al_wrap((pi + 1)), nri, cons(h, acc))
+    }
+}
+
+/// Convert any emitted chunk form (string, XAO patch vector, negative zero-run, or packed fixnum) to hex.
+pub fn xa_chunk_to_hex(ch: Val) -> Val {
+    if stringp(ch) {
+        xa_hex_ascii(ch)
+    } else if vecp(ch) {
+        let pvec = al_at(ch, 0);
+        let rvec = al_at(ch, 1);
+        xa_pvec_chunk_hex_loop(pvec, pvec.len(), rvec, rvec.len(), 0, 0, None)
+    } else if (ch < 0) {
+        xa_hex_zeros_loop((0 - ch), None)
+    } else {
+        let cnt = (ch >> 56);
+        xa_pk_hex_loop(ch, cnt, None)
+    }
+}
+
+/// Tail-recursively convert an entire packed ELF chunk list into one hex string.
+pub fn xa_chunks_to_hex_loop(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        xa_join_rev(acc)
+    } else {
+        xa_chunks_to_hex_loop(tail(xs), cons(xa_chunk_to_hex(head(xs)), acc))
+    }
+}
+
+/// Assemble code/data/bss into an xa-elfres record containing the full hex-encoded ELF64 image.
+pub fn xa_emit_elf_hex(codeinsts: Val, datainsts: Val, bsssize: Val) -> Val {
+    let core = xa_emit_elf_core(codeinsts, datainsts, bsssize);
+    let fullhex = xa_chunks_to_hex_loop(head(core), None);
+    make_xa_elfres(fullhex, nth(1, core), nth(2, core), nth(3, core), nth(4, core))
+}
+

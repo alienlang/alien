@@ -1,0 +1,1659 @@
+// [Alien pure view (rust) | 128 fns, 0 structs | 0 effectful]
+// Alien semantics helpers used below
+// al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
+// al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
+// al_vec_ref(v, i): negative i counts from the end, out of range is an error
+fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
+fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
+fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
+
+/// Derives a literal "(" without embedding raw unbalanced parens in Stage-0 source strings.
+pub fn xa_std_lparen() -> Val {
+    string_ref(format_sexp(vec![1]), 0)
+}
+
+/// Derives a literal ")" without embedding raw unbalanced parens in Stage-0 source strings.
+pub fn xa_std_rparen() -> Val {
+    string_ref(format_sexp(vec![1]), 2)
+}
+
+/// Merges adjacent string pairs in one pass for O(N log N) balanced-tree string concatenation.
+pub fn xa_std_join_pass(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else if tail(xs).is_none() {
+        reverse(cons(head(xs), acc))
+    } else {
+        let m = concat(head(xs), nth(1, xs));
+        xa_std_join_pass(tail(tail(xs)), cons(m, acc))
+    }
+}
+
+/// Repeatedly pairs and concatenates string chunks into one string without quadratic copying.
+pub fn xa_std_join_chunks(xs: Val) -> Val {
+    if xs.is_none() {
+        ""
+    } else if tail(xs).is_none() {
+        head(xs)
+    } else {
+        xa_std_join_chunks(xa_std_join_pass(xs, None))
+    }
+}
+
+/// Reverses an accumulated chunk list and joins it via balanced-tree concatenation.
+pub fn xa_std_join_rev(rxs: Val) -> Val {
+    xa_std_join_chunks(reverse(rxs))
+}
+
+/// Builds an indentation string in 8-space chunks then single spaces to minimize conses.
+pub fn xa_std_spaces_loop(n: Val, acc: Val) -> Val {
+    if (n <= 0) {
+        xa_std_join_rev(acc)
+    } else if (n >= 8) {
+        xa_std_spaces_loop((n - 8), cons("        ", acc))
+    } else {
+        xa_std_spaces_loop((n - 1), cons(" ", acc))
+    }
+}
+
+/// Returns a string of n ASCII spaces for pretty-printer indentation.
+pub fn xa_std_spaces(n: Val) -> Val {
+    xa_std_spaces_loop(n, None)
+}
+
+/// Tail-recursively counts list elements for pretty-printer arity dispatch.
+pub fn xa_std_list_len_loop(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        acc
+    } else {
+        xa_std_list_len_loop(tail(xs), (acc + 1))
+    }
+}
+
+/// Checks whether a value is nil-terminated so dotted pairs are formatted flat instead of as special forms.
+pub fn xa_std_proper_list_p(v: Val) -> Val {
+    if v.is_none() {
+        true
+    } else if pairp(v) {
+        xa_std_proper_list_p(tail(v))
+    } else {
+        None
+    }
+}
+
+/// Maps backslash, quote, newline, tab, and CR byte codes to Lisp string escapes; passes others through.
+pub fn xa_std_esc_char(cc: Val, ch: Val) -> Val {
+    if (cc == 92) {
+        "\\\\"
+    } else if (cc == 34) {
+        "\\\""
+    } else if (cc == 10) {
+        "\\n"
+    } else if (cc == 9) {
+        "\\t"
+    } else if (cc == 13) {
+        "\\r"
+    } else {
+        ch
+    }
+}
+
+/// Scans ahead to the next byte needing string escaping so plain runs can be sliced verbatim.
+pub fn xa_std_esc_run(s: Val, idx: Val, lim: Val) -> Val {
+    if (idx >= lim) {
+        idx
+    } else {
+        let cc = al_at(s, idx);
+        if ((cc == 92) || (cc == 34) || (cc == 10) || (cc == 9) || (cc == 13)) {
+            idx
+        } else {
+            xa_std_esc_run(s, (idx + 1), lim)
+        }
+    }
+}
+
+/// Alternates raw string slices with escaped characters and appends the closing quote at lim.
+pub fn xa_std_esc_loop(s: Val, idx: Val, lim: Val, acc: Val) -> Val {
+    let e = xa_std_esc_run(s, idx, lim);
+    let acc2 = (if (e > idx) { cons((&s[idx..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc) } else { acc });
+    if (e >= lim) {
+        xa_std_join_rev(cons("\"", acc2))
+    } else {
+        xa_std_esc_loop(s, (e + 1), lim, cons(xa_std_esc_char(al_at(s, e), (&s[e..(e + 1)] /* approximate: byte-string sub, panics off a UTF-8 boundary */)), acc2))
+    }
+}
+
+/// Formats a string as a double-quoted, backslash-escaped Lisp literal.
+pub fn xa_std_escape_str(s: Val) -> Val {
+    xa_std_esc_loop(s, 0, s.len(), vec!["\""])
+}
+
+/// Recognizes 2-element (quote x) lists so the formatter prints them concisely as 'x.
+pub fn xa_std_is_quote_form(v: Val) -> Val {
+    if pairp(v).is_none() {
+        None
+    } else {
+        let hd = head(v);
+        if (!(hd == sym("quote"))) {
+            None
+        } else {
+            let tl = tail(v);
+            if pairp(tl).is_none() {
+                None
+            } else {
+                tail(tl).is_none()
+            }
+        }
+    }
+}
+
+/// Splits a proper or improper list into (reversed-elements . final-tail) iteratively.
+pub fn xa_std_collect_list(cur: Val, acc: Val) -> Val {
+    if pairp(cur) {
+        xa_std_collect_list(tail(cur), cons(head(cur), acc))
+    } else {
+        cons(acc, cur)
+    }
+}
+
+/// Pushes reversed list elements interleaved with spaces onto the formatter worklist so they emit in order.
+pub fn xa_std_push_rev_elems(relems: Val, stk: Val) -> Val {
+    if relems.is_none() {
+        stk
+    } else {
+        let itm = head(relems);
+        let nxt = tail(relems);
+        let s1 = cons(cons(1, itm), stk);
+        if nxt.is_none() {
+            s1
+        } else {
+            let s2 = cons(cons(0, " "), s1);
+            xa_std_push_rev_elems(nxt, s2)
+        }
+    }
+}
+
+/// Formats a cons cell as 'x for quote forms or schedules its parenthesized/dotted elements on the worklist.
+pub fn xa_std_fmt_pair(item: Val, stk: Val, out: Val, lp: Val, rp: Val) -> Val {
+    if al_truthy(xa_std_is_quote_form(item)) {
+        xa_std_fmt_loop(cons(cons(1, nth(1, item)), stk), cons("'", out), lp, rp)
+    } else {
+        let col = xa_std_collect_list(item, None);
+        let relems = head(col);
+        let tail_2 = tail(col);
+        let s1 = cons(cons(0, rp), stk);
+        let s2 = xa_std_fmt_pair_tail(tail_2, s1);
+        let s3 = xa_std_push_rev_elems(relems, s2);
+        xa_std_fmt_loop(s3, cons(lp, out), lp, rp)
+    }
+}
+
+/// Pushes " . " and a non-nil dotted tail onto the formatter worklist before the closing paren.
+pub fn xa_std_fmt_pair_tail(tail_2: Val, stk: Val) -> Val {
+    if tail_2.is_none() {
+        stk
+    } else {
+        let s1 = cons(cons(1, tail_2), stk);
+        cons(cons(0, " . "), s1)
+    }
+}
+
+/// Iterative stack machine (tag 0 = raw text, tag 1 = datum) that formats nested S-expressions
+/// without call-stack recursion, delegating unknown runtime handles to builtin format-sexp.
+pub fn xa_std_fmt_loop(stk: Val, out: Val, lp: Val, rp: Val) -> Val {
+    if stk.is_none() {
+        xa_std_join_rev(out)
+    } else {
+        let top = head(stk);
+        let rem = tail(stk);
+        let tag = head(top);
+        let item = tail(top);
+        if (tag == 0) {
+            xa_std_fmt_loop(rem, cons(item, out), lp, rp)
+        } else if item.is_none() {
+            xa_std_fmt_loop(rem, cons("nil", out), lp, rp)
+        } else if symbolp(item) {
+            xa_std_fmt_loop(rem, cons(xa_std_sym_repr(item.to_string()), out), lp, rp)
+        } else if numberp(item) {
+            xa_std_fmt_loop(rem, cons(item.to_string(), out), lp, rp)
+        } else if stringp(item) {
+            xa_std_fmt_loop(rem, cons(xa_std_escape_str(item), out), lp, rp)
+        } else if pairp(item) {
+            xa_std_fmt_pair(item, rem, out, lp, rp)
+        } else {
+            xa_std_fmt_loop(rem, cons(format_sexp(item), out), lp, rp)
+        }
+    }
+}
+
+/// Tail-recursive single-line S-expression serializer safe on arbitrarily deep structures.
+pub fn xa_std_format_sexp(val: Val) -> Val {
+    let lp = xa_std_lparen();
+    let rp = xa_std_rparen();
+    let job = cons(1, val);
+    xa_std_fmt_loop(vec![job], None, lp, rp)
+}
+
+/// Pushes reversed subforms onto the pretty-printer stack with a shared column indent and separator.
+pub fn xa_std_push_pretty_rev(ritems: Val, ind: Val, sep: Val, stk: Val) -> Val {
+    if ritems.is_none() {
+        stk
+    } else {
+        let itm = head(ritems);
+        let __th_1 = stk;
+        let __th_2 = cons(vec![1, itm, ind], __th_1);
+        let __th_3 = cons(vec![0, sep, 0], __th_2);
+        xa_std_push_pretty_rev(tail(ritems), ind, sep, __th_3)
+    }
+}
+
+/// Joins single-line representations of a defun body with spaces to test whether it fits in 88 columns.
+pub fn xa_std_fmt_defun_flat(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        xa_std_join_rev(acc)
+    } else {
+        let s = xa_std_format_sexp(head(xs));
+        let nxt = tail(xs);
+        if nxt.is_none() {
+            xa_std_join_rev(cons(s, acc))
+        } else {
+            xa_std_fmt_defun_flat(nxt, cons(" ", cons(s, acc)))
+        }
+    }
+}
+
+/// Formats (defun ...) flat when within 88 columns, otherwise breaks body forms at ind + 2.
+pub fn xa_std_pr_defun(val: Val, ind: Val, stk: Val, out: Val, lp: Val, rp: Val) -> Val {
+    let nm = xa_std_format_sexp(nth(1, val));
+    let ps = nth(2, val);
+    let body = tail(tail(tail(val)));
+    let pstr = xa_std_pr_params(ps, lp, rp);
+    let hdr = concat(lp, concat("defun ", concat(nm, concat(" ", pstr))));
+    let bflat = xa_std_fmt_defun_flat(body, None);
+    let flat = concat(hdr, concat(" ", concat(bflat, rp)));
+    let totlen = (flat.len() + ind);
+    if (totlen <= 88) {
+        xa_std_pr_loop(stk, cons(flat, out), lp, rp)
+    } else {
+        let nind = (ind + 2);
+        let pad = concat("\n", xa_std_spaces(nind));
+        let s1 = cons(vec![0, rp, 0], stk);
+        let s2 = xa_std_push_pretty_rev(reverse(body), nind, pad, s1);
+        xa_std_pr_loop(s2, cons(hdr, out), lp, rp)
+    }
+}
+
+/// Formats a defun parameter list as () when empty instead of nil.
+pub fn xa_std_pr_params(ps: Val, lp: Val, rp: Val) -> Val {
+    if ps.is_none() {
+        concat(lp, rp)
+    } else {
+        xa_std_format_sexp(ps)
+    }
+}
+
+/// Multi-line layout for let aligning bindings at ind + 6 and body forms at ind + 2.
+pub fn xa_std_pr_let(val: Val, ind: Val, stk: Val, out: Val, lp: Val, rp: Val) -> Val {
+    let bnds = nth(1, val);
+    let body = tail(tail(val));
+    let bindind = (ind + 6);
+    let bodyind = (ind + 2);
+    let bpad = concat("\n", xa_std_spaces(bindind));
+    let pad = concat("\n", xa_std_spaces(bodyind));
+    let s1 = cons(vec![0, rp, 0], stk);
+    let s2 = xa_std_push_pretty_rev(reverse(body), bodyind, pad, s1);
+    let s3 = cons(vec![0, rp, 0], s2);
+    let s4 = xa_std_push_pretty_rev(reverse(tail(bnds)), bindind, bpad, s3);
+    let s5 = cons(vec![1, head(bnds), bindind], s4);
+    let open = concat(lp, concat("let ", lp));
+    xa_std_pr_loop(s5, cons(open, out), lp, rp)
+}
+
+/// Multi-line layout for if placing the test at ind + 4 and then/else branches at ind + 2.
+pub fn xa_std_pr_if(val: Val, ind: Val, stk: Val, out: Val, lp: Val, rp: Val) -> Val {
+    let tst = nth(1, val);
+    let thn = nth(2, val);
+    let r3 = tail(tail(tail(val)));
+    let pad = concat("\n", xa_std_spaces((ind + 2)));
+    let s1 = cons(vec![0, rp, 0], stk);
+    let s2 = xa_std_pr_if_alt(r3, (ind + 2), pad, s1);
+    let s3 = cons(vec![1, thn, (ind + 2)], s2);
+    let s4 = cons(vec![0, pad, 0], s3);
+    let s5 = cons(vec![1, tst, (ind + 4)], s4);
+    let open = concat(lp, "if ");
+    xa_std_pr_loop(s5, cons(open, out), lp, rp)
+}
+
+/// Pushes the optional else branch of an if form onto the pretty-printer worklist when present.
+pub fn xa_std_pr_if_alt(r3: Val, ind: Val, pad: Val, stk: Val) -> Val {
+    if r3.is_none() {
+        stk
+    } else {
+        let s1 = cons(vec![1, head(r3), ind], stk);
+        cons(vec![0, pad, 0], s1)
+    }
+}
+
+/// Generic multi-line layout placing each argument of a head form (progn/list/and/or/catch-return) at ind + 2.
+pub fn xa_std_pr_block(name: Val, items: Val, ind: Val, stk: Val, out: Val, lp: Val, rp: Val) -> Val {
+    let nind = (ind + 2);
+    let pad = concat("\n", xa_std_spaces(nind));
+    let s1 = cons(vec![0, rp, 0], stk);
+    let s2 = xa_std_push_pretty_rev(reverse(items), nind, pad, s1);
+    let open = concat(lp, name);
+    xa_std_pr_loop(s2, cons(open, out), lp, rp)
+}
+
+/// Multi-line layout for while keeping the condition inline at ind + 7 and indenting body forms at ind + 2.
+pub fn xa_std_pr_while(val: Val, ind: Val, stk: Val, out: Val, lp: Val, rp: Val) -> Val {
+    let cond = nth(1, val);
+    let body = tail(tail(val));
+    let nind = (ind + 2);
+    let pad = concat("\n", xa_std_spaces(nind));
+    let s1 = cons(vec![0, rp, 0], stk);
+    let s2 = xa_std_push_pretty_rev(reverse(body), nind, pad, s1);
+    let s3 = cons(vec![1, cond, (ind + 7)], s2);
+    let open = concat(lp, "while ");
+    xa_std_pr_loop(s3, cons(open, out), lp, rp)
+}
+
+/// Chooses between 88-column single-line output and form-specific multi-line layouts.
+pub fn xa_std_pr_dispatch(val: Val, ind: Val, stk: Val, out: Val, lp: Val, rp: Val) -> Val {
+    let hd = head(val);
+    let n = xa_std_list_len_loop(val, 0);
+    if ((hd == sym("defun")) && (n >= 4)) {
+        xa_std_pr_defun(val, ind, stk, out, lp, rp)
+    } else {
+        let flat = xa_std_format_sexp(val);
+        let totlen = (flat.len() + ind);
+        if (totlen <= 88) {
+            xa_std_pr_loop(stk, cons(flat, out), lp, rp)
+        } else if ((hd == sym("let")) && (n >= 3) && pairp(nth(1, val))) {
+            xa_std_pr_let(val, ind, stk, out, lp, rp)
+        } else if ((hd == sym("if")) && (n == 3)) {
+            xa_std_pr_if(val, ind, stk, out, lp, rp)
+        } else if ((hd == sym("if")) && (n == 4)) {
+            xa_std_pr_if(val, ind, stk, out, lp, rp)
+        } else if ((hd == sym("list")) && (n >= 4)) {
+            xa_std_pr_block("list", tail(val), ind, stk, out, lp, rp)
+        } else if ((hd == sym("catch-return")) && (n >= 2)) {
+            xa_std_pr_block("catch-return", tail(val), ind, stk, out, lp, rp)
+        } else if ((hd == sym("while")) && (n >= 3)) {
+            xa_std_pr_while(val, ind, stk, out, lp, rp)
+        } else if ((hd == sym("progn")) && (n >= 2)) {
+            xa_std_pr_block("progn", tail(val), ind, stk, out, lp, rp)
+        } else if ((hd == sym("and")) && (n >= 3)) {
+            xa_std_pr_block("and", tail(val), ind, stk, out, lp, rp)
+        } else if ((hd == sym("or")) && (n >= 3)) {
+            xa_std_pr_block("or", tail(val), ind, stk, out, lp, rp)
+        } else {
+            xa_std_pr_loop(stk, cons(flat, out), lp, rp)
+        }
+    }
+}
+
+/// Iterative worklist driver (tag 0 = raw text, tag 1 = form + indent) for 88-column pretty-printing.
+pub fn xa_std_pr_loop(stk: Val, out: Val, lp: Val, rp: Val) -> Val {
+    if stk.is_none() {
+        xa_std_join_rev(out)
+    } else {
+        let top = head(stk);
+        let rem = tail(stk);
+        let tag = head(top);
+        let val = nth(1, top);
+        let ind = nth(2, top);
+        if (tag == 0) {
+            xa_std_pr_loop(rem, cons(val, out), lp, rp)
+        } else if pairp(val).is_none() {
+            xa_std_pr_loop(rem, cons(xa_std_format_sexp(val), out), lp, rp)
+        } else if xa_std_proper_list_p(val).is_none() {
+            xa_std_pr_loop(rem, cons(xa_std_format_sexp(val), out), lp, rp)
+        } else {
+            xa_std_pr_dispatch(val, ind, rem, out, lp, rp)
+        }
+    }
+}
+
+/// Pretty-prints top-level forms separated by blank lines with a single trailing newline.
+pub fn xa_std_format_prog_loop(forms: Val, acc: Val, lp: Val, rp: Val) -> Val {
+    if forms.is_none() {
+        xa_std_join_rev(cons("\n", acc))
+    } else {
+        let job = vec![1, head(forms), 0];
+        let fstr = xa_std_pr_loop(vec![job], None, lp, rp);
+        let nxt = tail(forms);
+        if nxt.is_none() {
+            xa_std_format_prog_loop(nxt, cons(fstr, acc), lp, rp)
+        } else {
+            xa_std_format_prog_loop(nxt, cons("\n\n", cons(fstr, acc)), lp, rp)
+        }
+    }
+}
+
+/// Formats a list of top-level forms into an 88-column program string, or "" when empty.
+pub fn xa_std_format_program(forms: Val) -> Val {
+    if forms.is_none() {
+        ""
+    } else {
+        let lp = xa_std_lparen();
+        let rp = xa_std_rparen();
+        xa_std_format_prog_loop(forms, None, lp, rp)
+    }
+}
+
+/// Recognizes ASCII whitespace bytes (space, tab, LF, CR) for the Lisp tokenizer.
+pub fn xa_std_is_ws(cc: Val) -> Val {
+    ((cc == 32) || ((cc == 9) || ((cc == 10) || (cc == 13))))
+}
+
+/// Recognizes bytes that terminate an unquoted atom (whitespace, parens, ';', quotes, ',', '`').
+pub fn xa_std_is_delim(cc: Val) -> Val {
+    if al_truthy(xa_std_is_ws(cc)) {
+        true
+    } else {
+        ((cc == 40) || ((cc == 41) || ((cc == 59) || ((cc == 34) || ((cc == 39) || ((cc == 44) || (cc == 96)))))))
+    }
+}
+
+/// Advances past a ';' line comment up to (without consuming) the terminating LF or EOF.
+pub fn xa_std_skip_comment(s: Val, idx: Val, n: Val) -> Val {
+    if (idx >= n) {
+        idx
+    } else {
+        let cc = char_code(string_ref(s, idx));
+        if (cc == 10) {
+            idx
+        } else {
+            xa_std_skip_comment(s, (idx + 1), n)
+        }
+    }
+}
+
+/// Scans forward to the next delimiter or EOF to bound an unquoted atom token.
+pub fn xa_std_scan_atom(s: Val, idx: Val, n: Val) -> Val {
+    if (idx >= n) {
+        idx
+    } else {
+        let cc = char_code(string_ref(s, idx));
+        if al_truthy(xa_std_is_delim(cc)) {
+            idx
+        } else {
+            xa_std_scan_atom(s, (idx + 1), n)
+        }
+    }
+}
+
+/// Decodes single-character escape codes (n, t, r, ", \), passing unrecognized escaped chars literally.
+pub fn xa_std_unesc(ch: Val) -> Val {
+    if (ch == "n") {
+        "\n"
+    } else if (ch == "t") {
+        "\t"
+    } else if (ch == "r") {
+        "\r"
+    } else if (ch == "\"") {
+        "\""
+    } else if (ch == "\\") {
+        "\\"
+    } else {
+        ch
+    }
+}
+
+/// Scans a string or |symbol| body up to its closing delimiter or backslash so plain spans slice in bulk.
+pub fn xa_std_scan_run(s: Val, idx: Val, n: Val, term: Val) -> Val {
+    if (idx >= n) {
+        idx
+    } else {
+        let cc = al_at(s, idx);
+        if ((cc == term) || (cc == 92)) {
+            idx
+        } else {
+            xa_std_scan_run(s, (idx + 1), n, term)
+        }
+    }
+}
+
+/// Scans a delimited string (34) or |symbol| (124) into (next-idx . text), erroring if unterminated.
+pub fn xa_std_scan_str(s: Val, idx: Val, n: Val, acc: Val, term: Val) -> Val {
+    let e = xa_std_scan_run(s, idx, n, term);
+    let acc2 = (if (e > idx) { cons((&s[idx..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc) } else { acc });
+    if ((e + 1) >= n) {
+        if ((e < n) && (al_at(s, e) == term)) {
+            cons((e + 1), xa_std_join_rev(acc2))
+        } else {
+            panic!("{}", (if (term == 34) { "Unterminated string literal" } else { "Unterminated |symbol|" }));
+        }
+    } else if (al_at(s, e) == term) {
+        cons((e + 1), xa_std_join_rev(acc2))
+    } else {
+        xa_std_scan_str_esc(s, e, n, acc2, term)
+    }
+}
+
+/// Consumes one backslash-escaped character inside a string or |symbol| and resumes scanning.
+pub fn xa_std_scan_str_esc(s: Val, idx: Val, n: Val, acc: Val, term: Val) -> Val {
+    let nxtch = string_ref(s, (idx + 1));
+    let rep = xa_std_unesc(nxtch);
+    xa_std_scan_str(s, (idx + 2), n, cons(rep, acc), term)
+}
+
+/// Tail-recursive lexer emitting (kind . val) tokens: 1=(, 2=), 3=quote prefix, 4=str, 5=atom, 6=#(, 7=|sym|.
+pub fn xa_std_tok_loop(s: Val, idx: Val, n: Val, acc: Val) -> Val {
+    if (idx >= n) {
+        reverse(acc)
+    } else {
+        let cc = char_code(string_ref(s, idx));
+        if al_truthy(xa_std_is_ws(cc)) {
+            xa_std_tok_loop(s, (idx + 1), n, acc)
+        } else if (cc == 59) {
+            xa_std_tok_comment(s, (idx + 1), n, acc)
+        } else if ((cc == 35) && ((idx + 1) < n) && (char_code(string_ref(s, (idx + 1))) == 40)) {
+            xa_std_tok_loop(s, (idx + 2), n, cons(cons(6, None), acc))
+        } else if (cc == 40) {
+            xa_std_tok_loop(s, (idx + 1), n, cons(cons(1, None), acc))
+        } else if (cc == 41) {
+            xa_std_tok_loop(s, (idx + 1), n, cons(cons(2, None), acc))
+        } else if (cc == 39) {
+            xa_std_tok_loop(s, (idx + 1), n, cons(cons(3, sym("quote")), acc))
+        } else if (cc == 96) {
+            xa_std_tok_loop(s, (idx + 1), n, cons(cons(3, sym("quasiquote")), acc))
+        } else if (cc == 44) {
+            if (((idx + 1) < n) && (char_code(string_ref(s, (idx + 1))) == 64)) {
+                xa_std_tok_loop(s, (idx + 2), n, cons(cons(3, sym("unquote-splicing")), acc))
+            } else {
+                xa_std_tok_loop(s, (idx + 1), n, cons(cons(3, sym("unquote")), acc))
+            }
+        } else if (cc == 34) {
+            xa_std_tok_str(s, (idx + 1), n, acc)
+        } else if (cc == 124) {
+            xa_std_tok_bar(s, (idx + 1), n, acc)
+        } else {
+            let end = xa_std_scan_atom(s, idx, n);
+            let atm = (&s[idx..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+            xa_std_tok_loop(s, end, n, cons(cons(5, atm), acc))
+        }
+    }
+}
+
+/// Skips a ';' comment line and tail-calls back into the tokenizer loop.
+pub fn xa_std_tok_comment(s: Val, idx: Val, n: Val, acc: Val) -> Val {
+    let endc = xa_std_skip_comment(s, idx, n);
+    xa_std_tok_loop(s, endc, n, acc)
+}
+
+/// Reads a double-quoted string literal into a kind-4 token and resumes tokenization.
+pub fn xa_std_tok_str(s: Val, idx: Val, n: Val, acc: Val) -> Val {
+    let res = xa_std_scan_str(s, idx, n, None, 34);
+    let nidx = head(res);
+    let sv = tail(res);
+    xa_std_tok_loop(s, nidx, n, cons(cons(4, sv), acc))
+}
+
+/// |name| symbol literal (token kind 7): same escapes as a string, terminated by an unescaped bar.
+pub fn xa_std_tok_bar(s: Val, idx: Val, n: Val, acc: Val) -> Val {
+    let res = xa_std_scan_str(s, idx, n, None, 124);
+    let nidx = head(res);
+    let sv = tail(res);
+    xa_std_tok_loop(s, nidx, n, cons(cons(7, sv), acc))
+}
+
+/// Checks that every byte in [idx, n) is an ASCII decimal digit '0'..'9'.
+pub fn xa_std_all_digits(s: Val, idx: Val, n: Val) -> Val {
+    if (idx >= n) {
+        true
+    } else {
+        let cc = char_code(string_ref(s, idx));
+        if ((cc < 48) || (cc > 57)) {
+            None
+        } else {
+            xa_std_all_digits(s, (idx + 1), n)
+        }
+    }
+}
+
+/// Recognizes base-10 integer literals (optional leading '-' followed by one or more digits).
+pub fn xa_std_is_int_str(s: Val) -> Val {
+    let n = s.len();
+    if (n == 0) {
+        None
+    } else {
+        let c0 = char_code(string_ref(s, 0));
+        if ((c0 == 45) && (n > 1)) {
+            xa_std_all_digits(s, 1, n)
+        } else {
+            xa_std_all_digits(s, 0, n)
+        }
+    }
+}
+
+/// ---- f64 literal syntax ----
+/// An atom token is an f64 literal iff it is  [+-]? DIGITS ( "." DIGITS )? ( [eE] [+-]? DIGITS )?  with at least one of
+/// the fraction / the exponent present and nothing left over (1.5  -0.5  1e5  1.0e+22  2E-3).  "1." ".5" "1e" "e5"
+/// "1.2.3" "0x1f" "a.b" "1/2" stay symbols; inf / nan have no literal.  Value: xa-std-f64-parse (correctly rounded).
+/// Validates an optional [eE][+-]?DIGITS exponent suffix, returning -1 if malformed or i unchanged if absent.
+pub fn xa_std_fl_exp_end(s: Val, i: Val, n: Val) -> Val {
+    if ((i < n) && ((al_at(s, i) == 101) || (al_at(s, i) == 69))) {
+        let j = (if (((i + 1) < n) && ((al_at(s, (i + 1)) == 45) || (al_at(s, (i + 1)) == 43))) { (i + 2) } else { (i + 1) });
+        let k = xa_std_f64_scan_digits(s, j, n);
+        if (k == j) {
+            -1
+        } else {
+            k
+        }
+    } else {
+        i
+    }
+}
+
+/// Tests whether an atom matches the exact f64 literal grammar (digits with fraction and/or exponent).
+pub fn xa_std_fl_lit_p(s: Val) -> Val {
+    let n = s.len();
+    let c0 = (if (n > 0) { al_at(s, 0) } else { 0 });
+    let i1 = (if ((c0 == 45) || (c0 == 43)) { 1 } else { 0 });
+    let e1 = xa_std_f64_scan_digits(s, i1, n);
+    if (e1 == i1) {
+        None
+    } else {
+        let dot = ((e1 < n) && (al_at(s, e1) == 46));
+        let e2 = (if al_truthy(dot) { xa_std_f64_scan_digits(s, (e1 + 1), n) } else { e1 });
+        if (al_truthy(dot) && (e2 == (e1 + 1))) {
+            None
+        } else {
+            let e3 = xa_std_fl_exp_end(s, e2, n);
+            (if (e3 == n) { (if al_truthy(dot) { dot } else { (e3 > e2) }) } else { None })
+        }
+    }
+}
+
+/// Converts an atom token into nil, t, integer, f64, the bare '.' dot sentinel, or an interned symbol.
+pub fn xa_std_parse_atom(s: Val) -> Val {
+    let low = string_downcase(s);
+    if (low == "nil") {
+        None
+    } else if (low == "t") {
+        true
+    } else if al_truthy(xa_std_is_int_str(s)) {
+        (s as i64)
+    } else if al_truthy(xa_std_fl_lit_p(s)) {
+        xa_std_f64_parse(s)
+    } else if (s == ".") {
+        xa_std_dot_marker()
+    } else {
+        string_to_symbol(s)
+    }
+}
+
+/// Wraps a datum in accumulated reader-prefix symbols (quote/quasiquote/unquote*) from innermost out.
+pub fn xa_std_wrap_quotes(val: Val, pfxs: Val) -> Val {
+    if pfxs.is_none() {
+        val
+    } else {
+        xa_std_wrap_quotes(vec![head(pfxs), val], tail(pfxs))
+    }
+}
+
+/// A bare unescaped "." token is read as the dotted-pair marker: an f64 NaN, a value no other token can produce (there is
+/// no NaN literal). Where it is not the penultimate item of a list it turns back into the symbol '.; the quoted token
+/// |.| and (quote .) are ordinary symbols and never mark a dot.
+pub fn xa_std_dot_marker() -> Val {
+    (f64(0) / f64(0))
+}
+
+/// Identifies the NaN dotted-pair sentinel via x != x (unique because NaN has no reader literal).
+pub fn xa_std_dot_p(x: Val) -> Val {
+    if f64p(x) {
+        (!(x == x))
+    } else {
+        None
+    }
+}
+
+/// Restores a dotted-pair sentinel to the ordinary symbol '. when not acting as a cons separator.
+pub fn xa_std_undot(x: Val) -> Val {
+    if al_truthy(xa_std_dot_p(x)) {
+        sym(".")
+    } else {
+        x
+    }
+}
+
+/// Reverses accumulated frame elements into forward order while turning any stray dot sentinels into '.
+pub fn xa_std_fix_dots(ritems: Val, acc: Val) -> Val {
+    if ritems.is_none() {
+        acc
+    } else {
+        xa_std_fix_dots(tail(ritems), cons(xa_std_undot(head(ritems)), acc))
+    }
+}
+
+/// Folds reversed head items onto an explicit dotted tail while normalizing any stray dot sentinels.
+pub fn xa_std_build_list_rev(ritems: Val, acc: Val) -> Val {
+    if ritems.is_none() {
+        acc
+    } else {
+        xa_std_build_list_rev(tail(ritems), cons(xa_std_undot(head(ritems)), acc))
+    }
+}
+
+/// Checks whether a reversed frame has >= 3 items with a bare dot sentinel in penultimate position.
+pub fn xa_std_dot_penult_p(ritems: Val) -> Val {
+    (if pairp(ritems) { (if pairp(tail(ritems)) { (if pairp(tail(tail(ritems))) { xa_std_dot_p(nth(1, ritems)) } else { None }) } else { None }) } else { None })
+}
+
+/// Closes a (...) frame into a dotted pair list when penultimate is a bare dot, else a proper list.
+pub fn xa_std_close_list(ritems: Val) -> Val {
+    if al_truthy(xa_std_dot_penult_p(ritems)) {
+        xa_std_build_list_rev(tail(tail(ritems)), xa_std_undot(head(ritems)))
+    } else {
+        xa_std_fix_dots(ritems, None)
+    }
+}
+
+/// Closes a #(...) frame into a vector, rejecting dotted-pair syntax inside vector literals.
+pub fn xa_std_close_vec(ritems: Val) -> Val {
+    if al_truthy(xa_std_dot_penult_p(ritems)) {
+        panic!("{}", "Dotted pair syntax not allowed inside vector literal");
+    } else {
+        apply(vec, xa_std_fix_dots(ritems, None))
+    }
+}
+
+/// Dispatches closing of a completed delimiter frame to vector (fkind 2) or list construction.
+pub fn xa_std_close_frame(fkind: Val, ritems: Val) -> Val {
+    if (fkind == 2) {
+        xa_std_close_vec(ritems)
+    } else {
+        xa_std_close_list(ritems)
+    }
+}
+
+/// Applies pending quote prefixes (neutralizing a quoted dot), pushes the datum onto the top frame, and clears quotes.
+pub fn xa_std_attach(val: Val, stk: Val, kstk: Val, qstk: Val, toks: Val) -> Val {
+    let qc = head(qstk);
+    let w = xa_std_wrap_quotes((if qc.is_none() { val } else { xa_std_undot(val) }), qc);
+    let nstk = cons(cons(w, head(stk)), tail(stk));
+    let nqstk = cons(None, tail(qstk));
+    xa_std_parse_loop(toks, nstk, kstk, nqstk)
+}
+
+/// Finalizes parsing at EOF, erroring on unclosed delimiters or dangling quotes and returning top-level forms.
+pub fn xa_std_parse_end(stk: Val, qstk: Val) -> Val {
+    if (pairp(tail(stk)) || (!head(qstk).is_none())) {
+        panic!("{}", "Unclosed '(' or '#(' or dangling quote");
+    } else {
+        xa_std_fix_dots(head(stk), None)
+    }
+}
+
+/// Iterative shift-reduce parser tracking nested frames (stk), frame kinds (kstk), and quote stacks (qstk).
+pub fn xa_std_parse_loop(toks: Val, stk: Val, kstk: Val, qstk: Val) -> Val {
+    if toks.is_none() {
+        xa_std_parse_end(stk, qstk)
+    } else {
+        let tok = head(toks);
+        let rem = tail(toks);
+        let kind = head(tok);
+        let val = tail(tok);
+        if (kind == 3) {
+            xa_std_parse_loop(rem, stk, kstk, cons(cons(val, head(qstk)), tail(qstk)))
+        } else if (kind == 1) {
+            xa_std_parse_loop(rem, cons(None, stk), cons(1, kstk), cons(None, qstk))
+        } else if (kind == 6) {
+            xa_std_parse_loop(rem, cons(None, stk), cons(2, kstk), cons(None, qstk))
+        } else if (kind == 2) {
+            xa_std_parse_rparen(rem, stk, kstk, qstk)
+        } else if (kind == 4) {
+            xa_std_attach(val, stk, kstk, qstk, rem)
+        } else if (kind == 7) {
+            xa_std_attach(string_to_symbol(val), stk, kstk, qstk, rem)
+        } else {
+            let atom = xa_std_parse_atom(val);
+            xa_std_attach(atom, stk, kstk, qstk, rem)
+        }
+    }
+}
+
+/// Closes the innermost list/vector frame on ')', erroring on unmatched ')' or dangling quote prefixes.
+pub fn xa_std_parse_rparen(rem: Val, stk: Val, kstk: Val, qstk: Val) -> Val {
+    if tail(stk).is_none() {
+        panic!("{}", "Unexpected ')'");
+    } else if (!head(qstk).is_none()) {
+        panic!("{}", "Dangling quote before ')'");
+    } else {
+        let closed = xa_std_close_frame(head(kstk), head(stk));
+        xa_std_attach(closed, tail(stk), tail(kstk), tail(qstk), rem)
+    }
+}
+
+/// Tail-recursive Lisp reader entry point lexing and parsing source text into a list of S-expressions.
+pub fn xa_std_parse_lisp(src: Val) -> Val {
+    let toks = xa_std_tok_loop(src, 0, src.len(), None);
+    xa_std_parse_loop(toks, vec![None], vec![0], vec![None])
+}
+
+/// ---- Symbol printing: |bars| only when the plain name would not read back as the same symbol ----
+/// A plain symbol prints as its name. A name that is empty, "nil", integer-like (xa-std-is-int-str), float-like (xa-std-fl-lit-p), ".",
+/// starts with "#", or contains whitespace / ( ) ; ' " ` , | \ prints as |name| with "|" and "\" escaped
+/// as \| and \\ (every other byte raw). Both readers read |...| (at the start of a token) as that symbol.
+/// Tests whether a byte code cannot appear unescaped in a bare symbol (whitespace, delimiters, '|', '\').
+pub fn xa_std_sym_bad_char(cc: Val) -> Val {
+    ((cc == 32) || ((cc == 9) || ((cc == 10) || ((cc == 13) || ((cc == 40) || ((cc == 41) || ((cc == 59) || ((cc == 39) || ((cc == 34) || ((cc == 96) || ((cc == 44) || ((cc == 124) || (cc == 92)))))))))))))
+}
+
+/// Scans a symbol's bytes to detect any character that forces |...| bar-quoting.
+pub fn xa_std_sym_scan(s: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        None
+    } else if al_truthy(xa_std_sym_bad_char(al_at(s, i))) {
+        true
+    } else {
+        xa_std_sym_scan(s, (i + 1), n)
+    }
+}
+
+/// Decides whether a symbol must print with |...| so parse-lisp reads it back as the same symbol.
+pub fn xa_std_sym_needs_bar(s: Val) -> Val {
+    let n = s.len();
+    if (n == 0) {
+        true
+    } else if (s == "nil") {
+        true
+    } else if (s == ".") {
+        true
+    } else if (al_at(s, 0) == 35) {
+        true
+    } else if al_truthy(xa_std_is_int_str(s)) {
+        true
+    } else if al_truthy(xa_std_fl_lit_p(s)) {
+        true
+    } else {
+        xa_std_sym_scan(s, 0, n)
+    }
+}
+
+/// Scans ahead inside a bar-quoted symbol name to the next '|' or '\' requiring a backslash escape.
+pub fn xa_std_sym_bar_run(s: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        i
+    } else {
+        let cc = al_at(s, i);
+        if ((cc == 124) || (cc == 92)) {
+            i
+        } else {
+            xa_std_sym_bar_run(s, (i + 1), n)
+        }
+    }
+}
+
+/// Wraps a symbol name in |...| while escaping only '|' and '\' and slicing plain spans verbatim.
+pub fn xa_std_sym_bar_esc(s: Val, i: Val, n: Val, acc: Val) -> Val {
+    let e = xa_std_sym_bar_run(s, i, n);
+    let acc2 = (if (e > i) { cons((&s[i..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc) } else { acc });
+    if (e >= n) {
+        xa_std_join_rev(cons("|", acc2))
+    } else {
+        xa_std_sym_bar_esc(s, (e + 1), n, cons((if (al_at(s, e) == 124) { "\\|" } else { "\\\\" }), acc2))
+    }
+}
+
+/// Returns a symbol's round-trip-safe printed form, bar-quoting only when plain syntax would misparse.
+pub fn xa_std_sym_repr(s: Val) -> Val {
+    if al_truthy(xa_std_sym_needs_bar(s)) {
+        xa_std_sym_bar_esc(s, 0, s.len(), vec!["|"])
+    } else {
+        s
+    }
+}
+
+/// ---- exact big-integer helper for the f64 parser fallback (f64 -> text is native: Ryu in the runtime, rt_ryu) ----
+/// Tail-recursive exponentiation by squaring for exact BigInt powers of 2 and 10.
+pub fn xa_std_pow(b: Val, n: Val, acc: Val) -> Val {
+    if (n <= 0) {
+        acc
+    } else if (al_mod(n, 2) == 1) {
+        xa_std_pow((b * b), al_div(n, 2), (acc * b))
+    } else {
+        xa_std_pow((b * b), al_div(n, 2), acc)
+    }
+}
+
+/// Returns exact 2^64 as an f64 for 64-bit exponent steps in xa-std-f64-ldexp.
+pub fn xa_std_f_two64() -> Val {
+    (f64(4294967296) * f64(4294967296))
+}
+
+/// ---- string -> f64, correctly rounded (nearest, ties to even): the exact fallback of the f64 parser. The runtime's fast
+/// path handles <= 15 digits with |exponent| <= 22; everything else goes to the native Eisel-Lemire (rt_el_scan), which
+/// hands the rare undecided cases (subnormals, values within rounding distance of a halfway point) here through the
+/// hook xfn___xa_f64_parse ----
+/// Computes the bit-length of a positive integer one bit at a time once below 2^64.
+pub fn xa_std_bitlen_lo(n: Val, acc: Val) -> Val {
+    if (n < 1) {
+        acc
+    } else {
+        xa_std_bitlen_lo(al_div(n, 2), (acc + 1))
+    }
+}
+
+/// Computes exact BigInt bit-length in 64-bit chunks before falling through to xa-std-bitlen-lo.
+pub fn xa_std_bitlen(n: Val, acc: Val, p64: Val) -> Val {
+    if (n >= p64) {
+        xa_std_bitlen(al_div(n, p64), (acc + 64), p64)
+    } else {
+        xa_std_bitlen_lo(n, acc)
+    }
+}
+
+/// Scales an exact ratio (num/den) by 2^k, shifting numerator for k >= 0 or denominator for k < 0.
+pub fn xa_std_nd_scaled(num: Val, den: Val, k: Val) -> Val {
+    if (k >= 0) {
+        cons((num * xa_std_pow(2, k, 1)), den)
+    } else {
+        cons(num, (den * xa_std_pow(2, (0 - k), 1)))
+    }
+}
+
+/// Multiplies an f64 by 2^(-k) using exact power-of-two steps (2^64 and 2) without introducing rounding error.
+pub fn xa_std_f64_ldexp(x: Val, k: Val) -> Val {
+    if (k >= 64) {
+        xa_std_f64_ldexp((x / xa_std_f_two64()), (k - 64))
+    } else if (k >= 1) {
+        xa_std_f64_ldexp((x / f64(2)), (k - 1))
+    } else if (k <= -64) {
+        xa_std_f64_ldexp((x * xa_std_f_two64()), (k + 64))
+    } else if (k <= -1) {
+        xa_std_f64_ldexp((x * f64(2)), (k + 1))
+    } else {
+        x
+    }
+}
+
+/// Scales the rounded 53-bit significand q by 2^(-k) and applies sign, overflowing to +-inf past 2^1024.
+pub fn xa_std_f64_build(q: Val, k: Val, neg: Val) -> Val {
+    let x = (if ((xa_std_bitlen_lo(q, 0) - k) > 1024) { f64("inf") } else { xa_std_f64_ldexp(f64(q), k) });
+    if al_truthy(neg) {
+        (x * f64(-1))
+    } else {
+        x
+    }
+}
+
+/// Rounds exact scaled ratio (num/den)*2^k via IEEE-754 nearest-even before assembling the f64.
+pub fn xa_std_f64_round(num: Val, den: Val, k: Val, neg: Val) -> Val {
+    let nd = xa_std_nd_scaled(num, den, k);
+    let nn = head(nd);
+    let dd = tail(nd);
+    let q = al_div(nn, dd);
+    let r2 = (al_mod(nn, dd) * 2);
+    xa_std_f64_build((if (r2 > dd) { (q + 1) } else { (if (r2 < dd) { q } else { (if (al_mod(q, 2) == 1) { (q + 1) } else { q }) }) }), k, neg)
+}
+
+/// Picks the binary shift placing num/den into the 53-bit normal significand band (clamping at subnormal 1074).
+pub fn xa_std_f64_from_ratio(num: Val, den: Val, neg: Val) -> Val {
+    let p64 = xa_std_pow(2, 64, 1);
+    let k0 = (52 - (xa_std_bitlen(num, 0, p64) - xa_std_bitlen(den, 0, p64)));
+    let nd = xa_std_nd_scaled(num, den, k0);
+    let k1 = (if (al_div(head(nd), tail(nd)) < 4503599627370496) { (k0 + 1) } else { k0 });
+    xa_std_f64_round(num, den, (if (k1 > 1074) { 1074 } else { k1 }), neg)
+}
+
+/// Converts decimal d * 10^e to f64, short-circuiting guaranteed overflow/underflow before exact BigInt scaling.
+pub fn xa_std_f64_conv(d: Val, e: Val, l: Val, neg: Val) -> Val {
+    if (((l - 1) + e) >= 309) {
+        if al_truthy(neg) {
+            f64("-inf")
+        } else {
+            f64("inf")
+        }
+    } else if ((l + e) <= -326) {
+        if al_truthy(neg) {
+            (f64(0) * f64(-1))
+        } else {
+            f64(0)
+        }
+    } else if (e >= 0) {
+        xa_std_f64_from_ratio((d * xa_std_pow(10, e, 1)), 1, neg)
+    } else {
+        xa_std_f64_from_ratio(d, xa_std_pow(10, (0 - e), 1), neg)
+    }
+}
+
+/// Advances past leading ASCII whitespace before parsing an f64 string.
+pub fn xa_std_f64_skipws(s: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        i
+    } else {
+        let c = al_at(s, i);
+        if ((c == 32) || (c == 9) || (c == 10) || (c == 13)) {
+            xa_std_f64_skipws(s, (i + 1), n)
+        } else {
+            i
+        }
+    }
+}
+
+/// Scans a maximal contiguous run of ASCII decimal digits and returns the stopping index.
+pub fn xa_std_f64_scan_digits(s: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        i
+    } else {
+        let c = al_at(s, i);
+        if ((c >= 48) && (c <= 57)) {
+            xa_std_f64_scan_digits(s, (i + 1), n)
+        } else {
+            i
+        }
+    }
+}
+
+/// Parses an unsigned exponent, saturating past 10^6 to avoid huge BigInt exponents while preserving overflow/underflow.
+pub fn xa_std_f64_exp_val(s: Val, i: Val, n: Val, acc: Val) -> Val {
+    if (i >= n) {
+        acc
+    } else {
+        let c = al_at(s, i);
+        if ((c >= 48) && (c <= 57)) {
+            xa_std_f64_exp_val(s, (i + 1), n, (if (acc > 1000000) { acc } else { ((acc * 10) + (c - 48)) }))
+        } else {
+            acc
+        }
+    }
+}
+
+/// Parses an optional signed [eE][+-]?DIGITS exponent suffix, returning 0 if absent.
+pub fn xa_std_f64_exp(s: Val, i: Val, n: Val) -> Val {
+    if ((i < n) && ((al_at(s, i) == 101) || (al_at(s, i) == 69))) {
+        let c = (if ((i + 1) < n) { al_at(s, (i + 1)) } else { 0 });
+        if (c == 45) {
+            (0 - xa_std_f64_exp_val(s, (i + 2), n, 0))
+        } else if (c == 43) {
+            xa_std_f64_exp_val(s, (i + 2), n, 0)
+        } else {
+            xa_std_f64_exp_val(s, (i + 1), n, 0)
+        }
+    } else {
+        0
+    }
+}
+
+/// Advances past leading '0' characters in the concatenated decimal significand.
+pub fn xa_std_f64_lead0(s: Val, i: Val, n: Val) -> Val {
+    if ((i < n) && (al_at(s, i) == 48)) {
+        xa_std_f64_lead0(s, (i + 1), n)
+    } else {
+        i
+    }
+}
+
+/// Checks whether any truncated trailing digit is nonzero to compute the sticky rounding digit.
+pub fn xa_std_f64_any_nz(s: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        None
+    } else if (al_at(s, i) == 48) {
+        xa_std_f64_any_nz(s, (i + 1), n)
+    } else {
+        true
+    }
+}
+
+/// Normalizes decimal significand digits (preserving -0.0) and truncates past 800 digits with a sticky digit.
+pub fn xa_std_f64_from_digits(all: Val, f: Val, ex: Val, neg: Val) -> Val {
+    let nl = all.len();
+    let z = xa_std_f64_lead0(all, 0, nl);
+    if (z >= nl) {
+        if al_truthy(neg) {
+            (f64(0) * f64(-1))
+        } else {
+            f64(0)
+        }
+    } else {
+        let sig = (nl - z);
+        if (sig > 800) {
+            let d = ((concat((&all[z..(z + 800)] /* approximate: byte-string sub, panics off a UTF-8 boundary */), (if al_truthy(xa_std_f64_any_nz(all, (z + 800), nl)) { "1" } else { "0" }))) as i64);
+            xa_std_f64_conv(d, ((ex - f) + (sig - 801)), 801, neg)
+        } else {
+            xa_std_f64_conv(((&all[z..nl] /* approximate: byte-string sub, panics off a UTF-8 boundary */) as i64), (ex - f), sig, neg)
+        }
+    }
+}
+
+/// Exact round-to-nearest-even decimal string to f64 parser backing parse-lisp and runtime hook xfn___xa_f64_parse.
+pub fn xa_std_f64_parse(s: Val) -> Val {
+    let n = s.len();
+    let i0 = xa_std_f64_skipws(s, 0, n);
+    let c0 = (if (i0 < n) { al_at(s, i0) } else { 0 });
+    let i1 = (if ((c0 == 45) || (c0 == 43)) { (i0 + 1) } else { i0 });
+    let e1 = xa_std_f64_scan_digits(s, i1, n);
+    let dot = ((e1 < n) && (al_at(s, e1) == 46));
+    let e2 = (if al_truthy(dot) { xa_std_f64_scan_digits(s, (e1 + 1), n) } else { e1 });
+    let fs = (if al_truthy(dot) { (&s[(e1 + 1)..e2] /* approximate: byte-string sub, panics off a UTF-8 boundary */) } else { "" });
+    xa_std_f64_from_digits(concat((&s[i1..e1] /* approximate: byte-string sub, panics off a UTF-8 boundary */), fs), fs.len(), xa_std_f64_exp(s, e2, n), ((c0 == 45) && ((e1 > i1) || (e2 > (e1 + 1)))))
+}
+
+/// Maps a 4-bit nibble (0..15) to its lowercase hex digit for JSON \u00xx escapes.
+pub fn xa_std_jx_hex(d: Val) -> Val {
+    (&"0123456789abcdef"[d..al_wrap((d + 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+}
+
+/// Encodes a single byte as a JSON \u00xx escape sequence.
+pub fn xa_std_jx_u00(c: Val) -> Val {
+    concat("\\u00", concat(xa_std_jx_hex((c >> 4)), xa_std_jx_hex((c & 15))))
+}
+
+/// Tests whether byte i is a valid UTF-8 continuation byte (0x80..0xBF).
+pub fn xa_std_jx_cont(s: Val, i: Val, n: Val) -> Val {
+    if (i < n) {
+        let b = al_at(s, i);
+        ((b >= 128) && (b < 192))
+    } else {
+        None
+    }
+}
+
+/// Checks that byte i is in bounds and within [lo, hi] for UTF-8 boundary validation.
+pub fn xa_std_jx_in(s: Val, i: Val, n: Val, lo: Val, hi: Val) -> Val {
+    if (i < n) {
+        let b = al_at(s, i);
+        ((b >= lo) && (b <= hi))
+    } else {
+        None
+    }
+}
+
+/// Validates a 4-byte UTF-8 sequence (0xF0..0xF4), rejecting overlong encodings and > U+10FFFF.
+pub fn xa_std_jx_seq4(s: Val, i: Val, n: Val, c: Val) -> Val {
+    (if al_truthy((if (c == 240) { xa_std_jx_in(s, al_wrap((i + 1)), n, 144, 191) } else { (if (c == 244) { xa_std_jx_in(s, al_wrap((i + 1)), n, 128, 143) } else { xa_std_jx_cont(s, al_wrap((i + 1)), n) }) })) { (if al_truthy(xa_std_jx_cont(s, al_wrap((i + 2)), n)) { xa_std_jx_cont(s, al_wrap((i + 3)), n) } else { None }) } else { None })
+}
+
+/// Validates a 3-byte UTF-8 sequence (0xE0..0xEF), rejecting overlong encodings and UTF-16 surrogates.
+pub fn xa_std_jx_seq3(s: Val, i: Val, n: Val, c: Val) -> Val {
+    if (c == 224) {
+        (if al_truthy(xa_std_jx_in(s, al_wrap((i + 1)), n, 160, 191)) { xa_std_jx_cont(s, al_wrap((i + 2)), n) } else { None })
+    } else if (c == 237) {
+        (if al_truthy(xa_std_jx_in(s, al_wrap((i + 1)), n, 128, 159)) { xa_std_jx_cont(s, al_wrap((i + 2)), n) } else { None })
+    } else {
+        (if al_truthy(xa_std_jx_cont(s, al_wrap((i + 1)), n)) { xa_std_jx_cont(s, al_wrap((i + 2)), n) } else { None })
+    }
+}
+
+/// Returns the byte width (2, 3, or 4) of a valid multi-byte UTF-8 sequence at i, or 0 if invalid.
+pub fn xa_std_jx_seq(s: Val, i: Val, n: Val, c: Val) -> Val {
+    if ((c >= 194) && (c <= 223)) {
+        if al_truthy(xa_std_jx_cont(s, al_wrap((i + 1)), n)) {
+            2
+        } else {
+            0
+        }
+    } else if ((c >= 224) && (c <= 239)) {
+        if al_truthy(xa_std_jx_seq3(s, i, n, c)) {
+            3
+        } else {
+            0
+        }
+    } else if ((c >= 240) && (c <= 244) && al_truthy(xa_std_jx_seq4(s, i, n, c))) {
+        4
+    } else {
+        0
+    }
+}
+
+/// Escapes JSON-special ASCII bytes and control characters (< 0x20) while passing printable ASCII raw.
+pub fn xa_std_jx_ascii(s: Val, i: Val, c: Val) -> Val {
+    if (c == 34) {
+        "\\\""
+    } else if (c == 92) {
+        "\\\\"
+    } else if (c == 10) {
+        "\\n"
+    } else if (c == 13) {
+        "\\r"
+    } else if (c == 9) {
+        "\\t"
+    } else if (c < 32) {
+        xa_std_jx_u00(c)
+    } else {
+        (&s[i..al_wrap((i + 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    }
+}
+
+/// Walks string bytes, preserving valid multi-byte UTF-8 verbatim and escaping control or invalid bytes as \u00xx.
+pub fn xa_std_jx_loop(s: Val, i: Val, n: Val, acc: Val) -> Val {
+    if (i >= n) {
+        xa_std_join_rev(acc)
+    } else {
+        let c = al_at(s, i);
+        if (c < 128) {
+            xa_std_jx_loop(s, al_wrap((i + 1)), n, cons(xa_std_jx_ascii(s, i, c), acc))
+        } else {
+            let k = xa_std_jx_seq(s, i, n, c);
+            if (k > 0) {
+                xa_std_jx_loop(s, al_wrap((i + k)), n, cons((&s[i..al_wrap((i + k))] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc))
+            } else {
+                xa_std_jx_loop(s, al_wrap((i + 1)), n, cons(xa_std_jx_u00(c), acc))
+            }
+        }
+    }
+}
+
+/// Serializes an Alien string as a double-quoted, UTF-8-safe JSON string literal.
+pub fn xa_std_json_str(s: Val) -> Val {
+    concat("\"", concat(xa_std_jx_loop(s, 0, s.len(), None), "\""))
+}
+
+/// --- map-keys canonical order -------------------------------------------------------------------------------------
+/// (map-keys m) hands the raw HAMT key list (whose order depends on the per-process hash seed) to xa-std-sort-keys
+/// through the runtime hook xfn___xa_sort_keys. Canonical order: integers (fixnum/BigInt, numeric), f64 (numeric,
+/// -0.0 before +0.0, NaN last), strings (bytewise), symbols (by name, bytewise), nil, pairs (car then cdr), vectors
+/// (length, then elements), maps (size, then sorted key list, then values in that key order), slices (bytes), i64-vecs
+/// (length, then elements), f64-vecs (11), f32-vecs (12), i32-vecs (13), u8-vecs (14) by kind rank, length, then
+/// elements, and every other handle (pids, futures, closures) at rank 10 by printed form. Note: pure Lisp here has no
+/// f64->bits builtin, so distinct NaN payloads and closures with identical printed forms tie; Stage-0 VM orders f64/NaN
+/// ties by raw IEEE bits and handle ties by stable per-object ID.
+/// Identifies an f64-vec by its "#<f64-vec:" printed prefix where no dedicated Lisp predicate exists.
+pub fn xa_std_f64v_name_p(s: Val) -> Val {
+    if (s.len() >= 10) {
+        ((&s[0..10] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "#<f64-vec:")
+    } else {
+        None
+    }
+}
+
+/// Classifies remaining types without fast predicates (slices, packed typed vectors, handles, f64) via format-sexp.
+pub fn xa_std_kr_tail(v: Val) -> Val {
+    let s = format_sexp(v);
+    let c = al_at(s, 0);
+    let n = s.len();
+    if (c == 34) {
+        8
+    } else if (c == 35) {
+        if al_truthy(xa_std_f64v_name_p(s)) {
+            11
+        } else if ((n >= 10) && ((&s[0..10] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "#<f32-vec:")) {
+            12
+        } else if ((n >= 10) && ((&s[0..10] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "#<i32-vec:")) {
+            13
+        } else if ((n >= 9) && ((&s[0..9] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "#<u8-vec:")) {
+            14
+        } else {
+            10
+        }
+    } else {
+        1
+    }
+}
+
+/// Assigns each Alien value its canonical type rank (0..14) for deterministic map-keys ordering.
+pub fn xa_std_kr(v: Val) -> Val {
+    if numberp(v) {
+        0
+    } else if stringp(v) {
+        2
+    } else if symbolp(v) {
+        3
+    } else if v.is_none() {
+        4
+    } else if pairp(v) {
+        5
+    } else if vecp(v) {
+        6
+    } else if mapp(v) {
+        7
+    } else if i64_vecp(v) {
+        9
+    } else {
+        xa_std_kr_tail(v)
+    }
+}
+
+/// Three-way numeric comparator (-1, 0, 1) for exact integers (fixnums and BigInts).
+pub fn xa_std_cmp_num(a: Val, b: Val) -> Val {
+    if (a < b) {
+        -1
+    } else if (a > b) {
+        1
+    } else {
+        0
+    }
+}
+
+/// Total three-way f64 order placing -0.0 before +0.0 (via reciprocal sign) and NaN last.
+pub fn xa_std_cmp_f64(a: Val, b: Val) -> Val {
+    if (a < b) {
+        -1
+    } else if (a > b) {
+        1
+    } else if (a == b) {
+        if (a == f64(0)) {
+            let ra = (f64(1) / a);
+            let rb = (f64(1) / b);
+            if (ra < rb) {
+                -1
+            } else if (ra > rb) {
+                1
+            } else {
+                0
+            }
+        } else {
+            0
+        }
+    } else if (a == a) {
+        -1
+    } else if (b == b) {
+        1
+    } else {
+        0
+    }
+}
+
+/// Tail-recursive unsigned bytewise lexicographical comparison over two strings.
+pub fn xa_std_cmp_str_loop(a: Val, b: Val, i: Val, n: Val, m: Val) -> Val {
+    if (i >= n) {
+        if (i >= m) {
+            0
+        } else {
+            -1
+        }
+    } else if (i >= m) {
+        1
+    } else {
+        let x = al_at(a, i);
+        let y = al_at(b, i);
+        if (x < y) {
+            -1
+        } else if (x > y) {
+            1
+        } else {
+            xa_std_cmp_str_loop(a, b, (i + 1), n, m)
+        }
+    }
+}
+
+/// Unsigned bytewise three-way string comparator.
+pub fn xa_std_cmp_str(a: Val, b: Val) -> Val {
+    xa_std_cmp_str_loop(a, b, 0, a.len(), b.len())
+}
+
+/// Element-wise integer comparator for equal-length packed integer vectors (i64/i32/u8-vec).
+pub fn xa_std_pk_loop(r: Val, a: Val, b: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        0
+    } else {
+        let va = (if (r == 9) { al_vec_ref(a, i) } else { al_at(a, i) });
+        let vb = (if (r == 9) { al_vec_ref(b, i) } else { al_at(b, i) });
+        let c = xa_std_cmp_num(va, vb);
+        if (c == 0) {
+            xa_std_pk_loop(r, a, b, (i + 1), n)
+        } else {
+            c
+        }
+    }
+}
+
+/// Compares packed integer vectors by length first, then element-wise.
+pub fn xa_std_pk_cmp(r: Val, a: Val, b: Val) -> Val {
+    let la = (if (r == 9) { a.len() } else { a.len() });
+    let lb = (if (r == 9) { b.len() } else { b.len() });
+    if (la < lb) {
+        -1
+    } else if (la > lb) {
+        1
+    } else {
+        xa_std_pk_loop(r, a, b, 0, la)
+    }
+}
+
+/// Dispatches same-rank comparisons for atomic ranks (int, f64, str, symbol name, nil).
+pub fn xa_std_atom_cmp(r: Val, a: Val, b: Val) -> Val {
+    if (r == 0) {
+        xa_std_cmp_num(a, b)
+    } else if (r == 1) {
+        xa_std_cmp_f64(a, b)
+    } else if (r == 2) {
+        xa_std_cmp_str(a, b)
+    } else if (r == 3) {
+        xa_std_cmp_str(a.to_string(), b.to_string())
+    } else {
+        0
+    }
+}
+
+/// Pushes paired vector elements in reverse index order onto the worklist so index 0 compares first.
+pub fn xa_std_push_elems(a: Val, b: Val, i: Val, acc: Val) -> Val {
+    if (i < 0) {
+        acc
+    } else {
+        xa_std_push_elems(a, b, (i - 1), cons(cons(al_vec_ref(a, i), al_vec_ref(b, i)), acc))
+    }
+}
+
+/// Collects map values aligned with its sorted key list for canonical map-to-map comparison.
+pub fn xa_std_map_vals(m: Val, ks: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        reverse(acc)
+    } else {
+        xa_std_map_vals(m, tail(ks), cons(m.get(head(ks)), acc))
+    }
+}
+
+/// Compares two vectors by length first, then schedules element pairs on the comparison stack.
+pub fn xa_std_kcmp_vec(a: Val, b: Val, la: Val, lb: Val, rest: Val) -> Val {
+    if (la < lb) {
+        -1
+    } else if (la > lb) {
+        1
+    } else {
+        xa_std_kcmp_loop(xa_std_push_elems(a, b, (la - 1), rest))
+    }
+}
+
+/// Compares two maps by size, then by sorted key lists, then by values in that canonical key order.
+pub fn xa_std_kcmp_map(a: Val, b: Val, rest: Val) -> Val {
+    let la = a.len();
+    let lb = b.len();
+    if (la < lb) {
+        -1
+    } else if (la > lb) {
+        1
+    } else {
+        let ka = map_keys(a);
+        let kb = map_keys(b);
+        xa_std_kcmp_loop(cons(cons(ka, kb), cons(cons(xa_std_map_vals(a, ka, None), xa_std_map_vals(b, kb, None)), rest)))
+    }
+}
+
+/// Element-wise total f64 comparator for equal-length packed float vectors (f64/f32-vec).
+pub fn xa_std_fv_loop(r: Val, a: Val, b: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        0
+    } else {
+        let va = (if (r == 11) { f64_vec_ref(a, i) } else { al_at(a, i) });
+        let vb = (if (r == 11) { f64_vec_ref(b, i) } else { al_at(b, i) });
+        let c = xa_std_cmp_f64(va, vb);
+        if (c == 0) {
+            xa_std_fv_loop(r, a, b, (i + 1), n)
+        } else {
+            c
+        }
+    }
+}
+
+/// Compares packed float vectors by length first, then element-wise via xa-std-cmp-f64.
+pub fn xa_std_fv_cmp(r: Val, a: Val, b: Val) -> Val {
+    let la = (if (r == 11) { f64_vec_len(a) } else { a.len() });
+    let lb = (if (r == 11) { f64_vec_len(b) } else { b.len() });
+    if (la < lb) {
+        -1
+    } else if (la > lb) {
+        1
+    } else {
+        xa_std_fv_loop(r, a, b, 0, la)
+    }
+}
+
+/// Compares packed numeric vectors, slices, and opaque handles, continuing the stack on ties.
+pub fn xa_std_kcmp_raw(r: Val, a: Val, b: Val, rest: Val) -> Val {
+    let c = (if ((r == 9) || (r == 13) || (r == 14)) { xa_std_pk_cmp(r, a, b) } else { (if ((r == 11) || (r == 12)) { xa_std_fv_cmp(r, a, b) } else { xa_std_cmp_str(a.to_string(), b.to_string()) }) });
+    if (c == 0) {
+        xa_std_kcmp_loop(rest)
+    } else {
+        c
+    }
+}
+
+/// Expands same-rank compound keys (pair, vec, map) onto the worklist or delegates to xa-std-kcmp-raw.
+pub fn xa_std_kcmp_step(r: Val, a: Val, b: Val, rest: Val) -> Val {
+    if (r == 5) {
+        xa_std_kcmp_loop(cons(cons(head(a), head(b)), cons(cons(tail(a), tail(b)), rest)))
+    } else if (r == 6) {
+        xa_std_kcmp_vec(a, b, a.len(), b.len(), rest)
+    } else if (r == 7) {
+        xa_std_kcmp_map(a, b, rest)
+    } else {
+        xa_std_kcmp_raw(r, a, b, rest)
+    }
+}
+
+/// Iterative worklist comparator over (a . b) pairs preventing stack overflow on deeply nested keys.
+pub fn xa_std_kcmp_loop(stk: Val) -> Val {
+    if stk.is_none() {
+        0
+    } else {
+        let pr = head(stk);
+        let a = head(pr);
+        let b = tail(pr);
+        let ra = xa_std_kr(a);
+        let rb = xa_std_kr(b);
+        if (ra < rb) {
+            -1
+        } else if (ra > rb) {
+            1
+        } else if (ra < 5) {
+            let c = xa_std_atom_cmp(ra, a, b);
+            if (c == 0) {
+                xa_std_kcmp_loop(tail(stk))
+            } else {
+                c
+            }
+        } else {
+            xa_std_kcmp_step(ra, a, b, tail(stk))
+        }
+    }
+}
+
+/// Each key is classified once (decorated as (rank aux . key), aux = the printed/raw bytes or the number to compare) so the
+/// merge sort never re-classifies or re-prints a key; only nested elements of compound keys go through xa-std-kr.
+pub fn xa_std_deco(k: Val) -> Val {
+    let r = xa_std_kr(k);
+    cons(r, cons((if (r == 3) { k.to_string() } else { (if (r == 8) { k.to_string() } else { (if (r == 10) { k.to_string() } else { k }) }) }), k))
+}
+
+/// Compares same-rank decorated keys using cached aux values for fast atoms/handles, else xa-std-kcmp-loop.
+pub fn xa_std_dcmp_aux(r: Val, x: Val, y: Val) -> Val {
+    let a = head(tail(x));
+    let b = head(tail(y));
+    if (r == 0) {
+        xa_std_cmp_num(a, b)
+    } else if (r == 2) {
+        xa_std_cmp_str(a, b)
+    } else if (r == 1) {
+        xa_std_cmp_f64(a, b)
+    } else if (r == 4) {
+        0
+    } else if (r == 3) {
+        xa_std_cmp_str(a, b)
+    } else if (r == 8) {
+        xa_std_cmp_str(a, b)
+    } else if (r == 10) {
+        xa_std_cmp_str(a, b)
+    } else {
+        xa_std_kcmp_loop(vec![cons(tail(tail(x)), tail(tail(y)))])
+    }
+}
+
+/// Three-way comparator on (rank aux . key) tuples comparing rank before delegating to xa-std-dcmp-aux.
+pub fn xa_std_dcmp(x: Val, y: Val) -> Val {
+    let rx = head(x);
+    let ry = head(y);
+    if (rx < ry) {
+        -1
+    } else if (rx > ry) {
+        1
+    } else {
+        xa_std_dcmp_aux(rx, x, y)
+    }
+}
+
+/// Bottom-up merge sort over runs. Runs alternate direction every pass: merging ascending runs while consing yields
+/// descending runs and vice versa, so no per-pass reverse is needed (dir is 1 for ascending runs, -1 for descending).
+/// Tail-recursively reverses the remaining elements of a merge run onto the accumulator.
+pub fn xa_std_ms_rev_onto(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        acc
+    } else {
+        xa_std_ms_rev_onto(tail(xs), cons(head(xs), acc))
+    }
+}
+
+/// Merges two sorted runs of direction dir (1 asc / -1 desc) into one reversed-direction run without extra reversing.
+pub fn xa_std_ms_merge(a: Val, b: Val, acc: Val, dir: Val) -> Val {
+    if a.is_none() {
+        xa_std_ms_rev_onto(b, acc)
+    } else if b.is_none() {
+        xa_std_ms_rev_onto(a, acc)
+    } else if ((xa_std_dcmp(head(a), head(b)) * dir) <= 0) {
+        xa_std_ms_merge(tail(a), b, cons(head(a), acc), dir)
+    } else {
+        xa_std_ms_merge(a, tail(b), cons(head(b), acc), dir)
+    }
+}
+
+/// Merges adjacent pairs of runs in one bottom-up pass, reversing any odd trailing run to match the flipped direction.
+pub fn xa_std_ms_pass(runs: Val, dir: Val, acc: Val) -> Val {
+    if runs.is_none() {
+        acc
+    } else if tail(runs).is_none() {
+        cons(reverse(head(runs)), acc)
+    } else {
+        xa_std_ms_pass(tail(tail(runs)), dir, cons(xa_std_ms_merge(head(runs), head(tail(runs)), None, dir), acc))
+    }
+}
+
+/// Strips (rank aux . key) decoration while reversing a descending run into final ascending order.
+pub fn xa_std_undeco_rev(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        acc
+    } else {
+        xa_std_undeco_rev(tail(xs), cons(tail(tail(head(xs))), acc))
+    }
+}
+
+/// Iterates alternating-direction bottom-up merge passes until one run remains, then undecorates to ascending order.
+pub fn xa_std_ms_loop(runs: Val, dir: Val) -> Val {
+    if tail(runs).is_none() {
+        xa_std_undeco_rev((if (dir == 1) { reverse(head(runs)) } else { head(runs) }), None)
+    } else {
+        xa_std_ms_loop(xa_std_ms_pass(runs, dir, None), (0 - dir))
+    }
+}
+
+/// Decorates each key once and wraps it as a singleton run to initialize bottom-up merge sort.
+pub fn xa_std_ms_singles(ks: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        acc
+    } else {
+        xa_std_ms_singles(tail(ks), cons(cons(xa_std_deco(head(ks)), None), acc))
+    }
+}
+
+/// Runtime hook (xfn___xa_sort_keys) sorting raw HAMT map-keys into deterministic canonical order.
+pub fn xa_std_sort_keys(ks: Val) -> Val {
+    if ks.is_none() {
+        None
+    } else if tail(ks).is_none() {
+        ks
+    } else {
+        xa_std_ms_loop(xa_std_ms_singles(ks, None), 1)
+    }
+}
+

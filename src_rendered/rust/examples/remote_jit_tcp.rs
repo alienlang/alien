@@ -1,0 +1,237 @@
+// [Alien pure view (rust) | 13 fns, 1 structs | 7 effectful]
+// effects: sys-exec=4, xa-jit-call=1, spawn=1
+// Alien semantics helpers used below
+// al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
+// al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
+// al_vec_ref(v, i): negative i counts from the end, out of range is an error
+fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum JitMsg {
+    JitReq(Pid, i64, Vec<Val>, String, HashMap<Val, Val>),
+    JitResp(Symbol, Pid, Val),
+    JitBye,
+}
+
+/// Pure 0-tag helpers
+/// Pushes vector elements paired with depth d onto the explicit traversal stack for ast-bounded-loop.
+// local
+fn ast_push_vec(v: Val, i: Val, n: Val, d: Val, stk: Val) -> Val {
+    if (i >= n) {
+        stk
+    } else {
+        ast_push_vec(v, al_wrap((i + 1)), n, d, cons(cons(al_at(v, i), d), stk))
+    }
+}
+
+/// Iterative worklist validator rejecting remote ASTs exceeding node budget, nesting depth, or 64 KiB strings.
+// local
+fn ast_bounded_loop(stk: Val, rem: Val, max_depth: Val) -> Val {
+    if (rem < 0) {
+        None
+    } else if stk.is_none() {
+        true
+    } else {
+        let item = head(stk);
+        let rest = tail(stk);
+        let node = head(item);
+        let d = tail(item);
+        if (d > max_depth) {
+            None
+        } else if pairp(node) {
+            ast_bounded_loop(cons(cons(head(node), al_wrap((d + 1))), cons(cons(tail(node), d), rest)), al_wrap((rem - 1)), max_depth)
+        } else if vecp(node) {
+            let n = node.len();
+            if (n > rem) {
+                None
+            } else {
+                ast_bounded_loop(ast_push_vec(node, 0, n, al_wrap((d + 1)), rest), al_wrap((rem - 1)), max_depth)
+            }
+        } else if stringp(node) {
+            if (node.len() > 65536) {
+                None
+            } else {
+                ast_bounded_loop(rest, al_wrap((rem - 1)), max_depth)
+            }
+        } else {
+            ast_bounded_loop(rest, al_wrap((rem - 1)), max_depth)
+        }
+    }
+}
+
+/// Checks that an untrusted remote AST obeys strict node-count, depth, and string-length bounds.
+// local
+fn ast_bounded_p(form: Val, max_nodes: Val, max_depth: Val) -> Val {
+    ast_bounded_loop(vec![cons(form, 0)], max_nodes, max_depth)
+}
+
+/// Validates incoming JitReq fields (unprivileged reply port, bounded AST, and entry name <= 128 bytes)
+/// so malformed requests are dropped before reaching the JIT sandbox.
+// local
+fn valid_req_fields_p(reply_pid: Val, reply_port: Val, code: Val, fn_name: Val) -> bool {
+    (if al_truthy(pidp(reply_pid)) { (if numberp(reply_port) { (if (reply_port >= 1024) { (if (reply_port <= 65535) { (if pairp(code) { (if al_truthy(ast_bounded_p(code, 4096, 64)) { (stringp(fn_name) && ((fn_name.len() > 0) && (fn_name.len() <= 128))) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None })
+}
+
+/// Strips trailing CR/LF characters from sys-exec stdout strings such as mktemp paths and ports.
+// local
+fn rstrip_nl_loop(s: String, end: i64) -> String {
+    if (end <= 0) {
+        ""
+    } else {
+        let cc = al_at(s, al_wrap((end - 1)));
+        if ((cc == 10) || (cc == 13)) {
+            rstrip_nl_loop(s, al_wrap((end - 1)))
+        } else {
+            (&s[0..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        }
+    }
+}
+
+/// Ensures the client port differs from server port p1 by stepping colliding random draws in 20000..31999.
+// local
+fn parse_port_pair(p1: i64, p2_raw: i64) -> i64 {
+    if (p2_raw == p1) {
+        if (p1 < 31999) {
+            al_wrap((p1 + 1))
+        } else {
+            20000
+        }
+    } else {
+        p2_raw
+    }
+}
+
+/// Server & Client shell functions with explicit minimal effect tags
+/// Receives validated JitReq messages, executes their AST inside a zero-cap sandbox (1 MiB / 100k steps),
+/// and replies with JitResp until JitBye or a 5-second idle timeout.
+// !caps: (!actors !net !jit !try)
+pub fn srv_loop() -> Val {
+    let __xar_msg = recv_timeout(5000); // recv-match
+    match __xar_msg {
+        None => {
+            sym("timeout")
+        }
+        Some(__xar_m) => {
+            match __xar_m {
+                JitMsg::JitBye => {
+                    sym("bye")
+                }
+                JitMsg::JitReq(reply_pid, reply_port, code, fn_name, payload) if al_truthy(valid_req_fields_p(reply_pid, reply_port, code, fn_name)) => {
+                    let sb_res = xa_jit_sandbox(code, fn_name, vec![payload], "none", 1048576, 100000);
+                    let jit_ans = (if (vecp(sb_res) && al_eq(al_at(sb_res, 0), sym("ok"))) { al_at(sb_res, 1) } else { vec![sym("sandbox-err"), sb_res] });
+                    xa_try((|| {
+    node_connect(2, "127.0.0.1", reply_port);
+    send(reply_pid, JitMsg::JitResp(sym("remote-jit-ok"), self_(), jit_ans))
+}));
+                    srv_loop()
+                }
+                _ => {
+                    srv_loop()
+                }
+            }
+        }
+    }
+}
+
+/// Starts authenticated TCP node 1 on port and enters the sandboxed remote-JIT server loop.
+// !caps: (!actors !net !jit !try)
+pub fn run_server(port: i64) -> Val {
+    node_listen(1, port);
+    srv_loop()
+}
+
+/// Connects to node 1, ships a sample AST and payload in JitReq, awaits JitResp, and sends JitBye.
+// !caps: (!actors !net)
+pub fn run_client(srv_port: i64, cli_port: i64) -> Val {
+    node_connect(1, "127.0.0.1", srv_port);
+    let remote_main = make_pid(1, 1);
+    let code = vec![vec![sym("def"), sym("agent-task"), vec![sym("m")], vec![sym("list"), vec![sym("get"), sym("m"), vec![sym("quote"), sym("kind")]], vec![sym("*"), vec![sym("get"), sym("m"), vec![sym("quote"), sym("n")]], 2], vec![sym("len"), vec![sym("get"), sym("m"), vec![sym("quote"), sym("v")]]]]]];
+    let m = HashMap::from([(sym("kind"), sym("shipped-ast")), (sym("n"), bigint("1000000000000000000000000000000")), (sym("v"), vec![10, 20, 30, 40])]);
+    let _s = send(remote_main, JitMsg::JitReq(self_(), cli_port, code, "agent-task", m));
+    let ans = {
+    let __xar_msg = recv_timeout(5000); // recv-match
+    match __xar_msg {
+        None => {
+            panic!("{}", "Remote JIT client timed out");
+        }
+        Some(__xar_m) => {
+            match __xar_m {
+                JitMsg::JitResp(tag, worker, res) => {
+                    vec![tag, worker, res]
+                }
+            }
+        }
+    }
+};
+    send(remote_main, JitMsg::JitBye);
+    ans
+}
+
+/// Background actor that launches the separate JIT server process via sys-exec and reports its exit tuple.
+// !caps: (!actors !exec)
+pub fn spawn_srv(parent: Pid, comp: String, srv_lp: String, port: i64) -> Val {
+    send(parent, sys_exec(vec![comp, "--jit-aln", srv_lp, "--call", "run-server", "--args", concat("(", port.to_string(), ")")], ""))
+}
+
+/// Creates a private 0700 temp directory (umask 077) for staging the server script, failing on bad output.
+// local
+// !caps: !exec
+fn mk_priv_dir() -> String {
+    let ex = sys_exec(vec!["/bin/sh", "-c", "PATH=/usr/bin:/bin; umask 077; mktemp -d \"${TMPDIR:-/tmp}/alien_tcp_srv.XXXXXXXX\""], "");
+    let rc = nth(0, ex);
+    let td = rstrip_nl_loop(nth(1, ex), (nth(1, ex)).len());
+    if ((rc == 0) && (td.len() > 0) && (al_at(td, 0) == 47)) {
+        td
+    } else {
+        panic!("{}", "failed to create private temp dir");
+    }
+}
+
+/// Random port in 20000..31999 from the kernel CSPRNG (not predictable from the clock).
+// local
+// !caps: !exec
+fn random_port() -> i64 {
+    let r = sys_exec(vec!["/bin/sh", "-c", "PATH=/usr/bin:/bin; echo $((20000 + $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 12000))"], "");
+    let out = rstrip_nl_loop(nth(1, r), (nth(1, r)).len());
+    if ((nth(0, r) == 0) && (out.len() > 0)) {
+        (out as i64)
+    } else {
+        panic!("{}", "no random port");
+    }
+}
+
+/// Orchestrates the 2-process remote JIT demo on random loopback ports and cleans up the private temp dir.
+// !caps: (!actors !net !fs !exec)
+pub fn demo(compiler_bin: String) -> Val {
+    let p1 = random_port();
+    let p2 = parse_port_pair(p1, random_port());
+    let td = mk_priv_dir();
+    let srv_lp = concat(td, "/srv.aln");
+    let _w = write_file(srv_lp, read_file("examples/remote_jit_tcp.aln"));
+    let _l = node_listen(2, p2);
+    let me = self_();
+    let _bg = spawn(spawn_srv, vec![me, compiler_bin, srv_lp, p1]);
+    let _wait = recv_timeout(400);
+    let res = run_client(p1, p2);
+    let _srv_done = {
+    let __xar_msg = recv_timeout(2000); // recv-match
+    match __xar_msg {
+        None => {
+            None
+        }
+        Some(__xar_m) => {
+            if (isPair(__xar_m) && true && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null)))) {
+                let _rc = head(__xar_m);
+                let _out = head(tail(__xar_m));
+                let _err = head(tail(tail(__xar_m)));
+                true
+            } else {
+                None
+            }
+        }
+    }
+};
+    let _rm = sys_exec(vec!["/bin/rm", "-rf", "--", td], "");
+    res
+}
+

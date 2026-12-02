@@ -1,0 +1,1798 @@
+// [Alien pure view (go) | 128 fns, 0 structs | 0 effectful]
+package alien
+
+// Alien semantics helpers used below
+type AlSym string
+
+type AlPair struct {
+	Head any
+	Tail any
+}
+
+func alSym(s string) AlSym { return AlSym(s) }
+func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
+func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
+func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }
+func alEq(a, b any) (eq bool) {
+	switch a.(type) {
+	case []any, map[any]any:
+		return false
+	}
+	defer func() {
+		if recover() != nil {
+			eq = false
+		}
+	}()
+	return a == b
+}
+func alEqual(a, b any) bool { // structural equality
+	switch x := a.(type) {
+	case []any:
+		y, ok := b.([]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for i := range x {
+			if !alEqual(x[i], y[i]) {
+				return false
+			}
+		}
+		return true
+	case map[any]any:
+		y, ok := b.(map[any]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for k, v := range x {
+			yv, exists := y[k]
+			if !exists || !alEqual(v, yv) {
+				return false
+			}
+		}
+		return true
+	default:
+		return alEq(a, b)
+	}
+}
+func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
+func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
+func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alAt(v any, i int64) any {
+	switch x := v.(type) {
+	case string:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []any:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	default:
+		return nil
+	}
+}
+func alVecRef(v any, i int64) any { return alAt(v, i) }
+func alLen(v any) int64 {
+	switch x := v.(type) {
+	case string:
+		return int64(len(x))
+	case []any:
+		return int64(len(x))
+	case map[any]any:
+		return int64(len(x))
+	default:
+		return 0
+	}
+}
+func alSub(s any, i, j int64) any {
+	switch x := s.(type) {
+	case string:
+		return x[i:j]
+	case []any:
+		return x[i:j]
+	default:
+		return nil
+	}
+}
+func alInt(x any) int64 {
+	switch v := x.(type) {
+	case int64:
+		return v
+	case float64:
+		return int64(v)
+	default:
+		return 0
+	}
+}
+func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
+func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
+func alHead(x any) any { return x.(AlPair).Head }
+func alTail(x any) any { return x.(AlPair).Tail }
+func alGet(m map[any]any, k any) any { return m[k] }
+func alApply(fn any, args any) any { _ = args; return fn }
+
+// Derives a literal "(" without embedding raw unbalanced parens in Stage-0 source strings.
+func xaStdLparen() any {
+	return stringRef(formatSexp([]any{1}), 0)
+}
+
+// Derives a literal ")" without embedding raw unbalanced parens in Stage-0 source strings.
+func xaStdRparen() any {
+	return stringRef(formatSexp([]any{1}), 2)
+}
+
+// Merges adjacent string pairs in one pass for O(N log N) balanced-tree string concatenation.
+func xaStdJoinPass(xs any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else if (alTail(xs) == nil) {
+		return reverse(alCons(alHead(xs), acc))
+	} else {
+		m := alCat(alHead(xs), nth(1, xs))
+		return xaStdJoinPass(alTail(alTail(xs)), alCons(m, acc))
+	}
+}
+
+// Repeatedly pairs and concatenates string chunks into one string without quadratic copying.
+func xaStdJoinChunks(xs any) any {
+	if (xs == nil) {
+		return ""
+	} else if (alTail(xs) == nil) {
+		return alHead(xs)
+	} else {
+		return xaStdJoinChunks(xaStdJoinPass(xs, nil))
+	}
+}
+
+// Reverses an accumulated chunk list and joins it via balanced-tree concatenation.
+func xaStdJoinRev(rxs any) any {
+	return xaStdJoinChunks(reverse(rxs))
+}
+
+// Builds an indentation string in 8-space chunks then single spaces to minimize conses.
+func xaStdSpacesLoop(n any, acc any) any {
+	if (n <= 0) {
+		return xaStdJoinRev(acc)
+	} else if (n >= 8) {
+		return xaStdSpacesLoop((n - 8), alCons("        ", acc))
+	} else {
+		return xaStdSpacesLoop((n - 1), alCons(" ", acc))
+	}
+}
+
+// Returns a string of n ASCII spaces for pretty-printer indentation.
+func xaStdSpaces(n any) any {
+	return xaStdSpacesLoop(n, nil)
+}
+
+// Tail-recursively counts list elements for pretty-printer arity dispatch.
+func xaStdListLenLoop(xs any, acc any) any {
+	if (xs == nil) {
+		return acc
+	} else {
+		return xaStdListLenLoop(alTail(xs), (acc + 1))
+	}
+}
+
+// Checks whether a value is nil-terminated so dotted pairs are formatted flat instead of as special forms.
+func xaStdProperListP(v any) any {
+	if (v == nil) {
+		return true
+	} else if pairp(v) {
+		return xaStdProperListP(alTail(v))
+	} else {
+		return nil
+	}
+}
+
+// Maps backslash, quote, newline, tab, and CR byte codes to Lisp string escapes; passes others through.
+func xaStdEscChar(cc any, ch any) any {
+	if alEqual(cc, 92) {
+		return "\\\\"
+	} else if alEqual(cc, 34) {
+		return "\\\""
+	} else if alEqual(cc, 10) {
+		return "\\n"
+	} else if alEqual(cc, 9) {
+		return "\\t"
+	} else if alEqual(cc, 13) {
+		return "\\r"
+	} else {
+		return ch
+	}
+}
+
+// Scans ahead to the next byte needing string escaping so plain runs can be sliced verbatim.
+func xaStdEscRun(s any, idx any, lim any) any {
+	if (idx >= lim) {
+		return idx
+	} else {
+		cc := alAt(s, idx)
+		if (alEqual(cc, 92) || alEqual(cc, 34) || alEqual(cc, 10) || alEqual(cc, 9) || alEqual(cc, 13)) {
+			return idx
+		} else {
+			return xaStdEscRun(s, (idx + 1), lim)
+		}
+	}
+}
+
+// Alternates raw string slices with escaped characters and appends the closing quote at lim.
+func xaStdEscLoop(s any, idx any, lim any, acc any) any {
+	e := xaStdEscRun(s, idx, lim)
+	acc2 := func() any { if (e > idx) { return alCons(alSub(s, idx, e), acc) }; return acc }()
+	if (e >= lim) {
+		return xaStdJoinRev(alCons("\"", acc2))
+	} else {
+		return xaStdEscLoop(s, (e + 1), lim, alCons(xaStdEscChar(alAt(s, e), alSub(s, e, (e + 1))), acc2))
+	}
+}
+
+// Formats a string as a double-quoted, backslash-escaped Lisp literal.
+func xaStdEscapeStr(s any) any {
+	return xaStdEscLoop(s, 0, alLen(s), []any{"\""})
+}
+
+// Recognizes 2-element (quote x) lists so the formatter prints them concisely as 'x.
+func xaStdIsQuoteForm(v any) any {
+	if (pairp(v) == nil) {
+		return nil
+	} else {
+		hd := alHead(v)
+		if (!(alEqual(hd, alSym("quote")))) {
+			return nil
+		} else {
+			tl := alTail(v)
+			if (pairp(tl) == nil) {
+				return nil
+			} else {
+				return (alTail(tl) == nil)
+			}
+		}
+	}
+}
+
+// Splits a proper or improper list into (reversed-elements . final-tail) iteratively.
+func xaStdCollectList(cur any, acc any) any {
+	if pairp(cur) {
+		return xaStdCollectList(alTail(cur), alCons(alHead(cur), acc))
+	} else {
+		return alCons(acc, cur)
+	}
+}
+
+// Pushes reversed list elements interleaved with spaces onto the formatter worklist so they emit in order.
+func xaStdPushRevElems(relems any, stk any) any {
+	if (relems == nil) {
+		return stk
+	} else {
+		itm := alHead(relems)
+		nxt := alTail(relems)
+		s1 := alCons(alCons(1, itm), stk)
+		if (nxt == nil) {
+			return s1
+		} else {
+			s2 := alCons(alCons(0, " "), s1)
+			return xaStdPushRevElems(nxt, s2)
+		}
+	}
+}
+
+// Formats a cons cell as 'x for quote forms or schedules its parenthesized/dotted elements on the worklist.
+func xaStdFmtPair(item any, stk any, out any, lp any, rp any) any {
+	if alTruthy(xaStdIsQuoteForm(item)) {
+		return xaStdFmtLoop(alCons(alCons(1, nth(1, item)), stk), alCons("'", out), lp, rp)
+	} else {
+		col := xaStdCollectList(item, nil)
+		relems := alHead(col)
+		tail := alTail(col)
+		s1 := alCons(alCons(0, rp), stk)
+		s2 := xaStdFmtPairTail(tail, s1)
+		s3 := xaStdPushRevElems(relems, s2)
+		return xaStdFmtLoop(s3, alCons(lp, out), lp, rp)
+	}
+}
+
+// Pushes " . " and a non-nil dotted tail onto the formatter worklist before the closing paren.
+func xaStdFmtPairTail(tail any, stk any) any {
+	if (tail == nil) {
+		return stk
+	} else {
+		s1 := alCons(alCons(1, tail), stk)
+		return alCons(alCons(0, " . "), s1)
+	}
+}
+
+// Iterative stack machine (tag 0 = raw text, tag 1 = datum) that formats nested S-expressions
+// without call-stack recursion, delegating unknown runtime handles to builtin format-sexp.
+func xaStdFmtLoop(stk any, out any, lp any, rp any) any {
+	if (stk == nil) {
+		return xaStdJoinRev(out)
+	} else {
+		top := alHead(stk)
+		rem := alTail(stk)
+		tag := alHead(top)
+		item := alTail(top)
+		if alEqual(tag, 0) {
+			return xaStdFmtLoop(rem, alCons(item, out), lp, rp)
+		} else if (item == nil) {
+			return xaStdFmtLoop(rem, alCons("nil", out), lp, rp)
+		} else if symbolp(item) {
+			return xaStdFmtLoop(rem, alCons(xaStdSymRepr(alStr(item)), out), lp, rp)
+		} else if numberp(item) {
+			return xaStdFmtLoop(rem, alCons(alStr(item), out), lp, rp)
+		} else if stringp(item) {
+			return xaStdFmtLoop(rem, alCons(xaStdEscapeStr(item), out), lp, rp)
+		} else if pairp(item) {
+			return xaStdFmtPair(item, rem, out, lp, rp)
+		} else {
+			return xaStdFmtLoop(rem, alCons(formatSexp(item), out), lp, rp)
+		}
+	}
+}
+
+// Tail-recursive single-line S-expression serializer safe on arbitrarily deep structures.
+func xaStdFormatSexp(val any) any {
+	lp := xaStdLparen()
+	rp := xaStdRparen()
+	job := alCons(1, val)
+	return xaStdFmtLoop([]any{job}, nil, lp, rp)
+}
+
+// Pushes reversed subforms onto the pretty-printer stack with a shared column indent and separator.
+func xaStdPushPrettyRev(ritems any, ind any, sep any, stk any) any {
+	if (ritems == nil) {
+		return stk
+	} else {
+		itm := alHead(ritems)
+		__th_1 := stk
+		__th_2 := alCons([]any{1, itm, ind}, __th_1)
+		__th_3 := alCons([]any{0, sep, 0}, __th_2)
+		return xaStdPushPrettyRev(alTail(ritems), ind, sep, __th_3)
+	}
+}
+
+// Joins single-line representations of a defun body with spaces to test whether it fits in 88 columns.
+func xaStdFmtDefunFlat(xs any, acc any) any {
+	if (xs == nil) {
+		return xaStdJoinRev(acc)
+	} else {
+		s := xaStdFormatSexp(alHead(xs))
+		nxt := alTail(xs)
+		if (nxt == nil) {
+			return xaStdJoinRev(alCons(s, acc))
+		} else {
+			return xaStdFmtDefunFlat(nxt, alCons(" ", alCons(s, acc)))
+		}
+	}
+}
+
+// Formats (defun ...) flat when within 88 columns, otherwise breaks body forms at ind + 2.
+func xaStdPrDefun(val any, ind any, stk any, out any, lp any, rp any) any {
+	nm := xaStdFormatSexp(nth(1, val))
+	ps := nth(2, val)
+	body := alTail(alTail(alTail(val)))
+	pstr := xaStdPrParams(ps, lp, rp)
+	hdr := alCat(lp, alCat("defun ", alCat(nm, alCat(" ", pstr))))
+	bflat := xaStdFmtDefunFlat(body, nil)
+	flat := alCat(hdr, alCat(" ", alCat(bflat, rp)))
+	totlen := (alLen(flat) + ind)
+	if (totlen <= 88) {
+		return xaStdPrLoop(stk, alCons(flat, out), lp, rp)
+	} else {
+		nind := (ind + 2)
+		pad := alCat("\n", xaStdSpaces(nind))
+		s1 := alCons([]any{0, rp, 0}, stk)
+		s2 := xaStdPushPrettyRev(reverse(body), nind, pad, s1)
+		return xaStdPrLoop(s2, alCons(hdr, out), lp, rp)
+	}
+}
+
+// Formats a defun parameter list as () when empty instead of nil.
+func xaStdPrParams(ps any, lp any, rp any) any {
+	if (ps == nil) {
+		return alCat(lp, rp)
+	} else {
+		return xaStdFormatSexp(ps)
+	}
+}
+
+// Multi-line layout for let aligning bindings at ind + 6 and body forms at ind + 2.
+func xaStdPrLet(val any, ind any, stk any, out any, lp any, rp any) any {
+	bnds := nth(1, val)
+	body := alTail(alTail(val))
+	bindind := (ind + 6)
+	bodyind := (ind + 2)
+	bpad := alCat("\n", xaStdSpaces(bindind))
+	pad := alCat("\n", xaStdSpaces(bodyind))
+	s1 := alCons([]any{0, rp, 0}, stk)
+	s2 := xaStdPushPrettyRev(reverse(body), bodyind, pad, s1)
+	s3 := alCons([]any{0, rp, 0}, s2)
+	s4 := xaStdPushPrettyRev(reverse(alTail(bnds)), bindind, bpad, s3)
+	s5 := alCons([]any{1, alHead(bnds), bindind}, s4)
+	open := alCat(lp, alCat("let ", lp))
+	return xaStdPrLoop(s5, alCons(open, out), lp, rp)
+}
+
+// Multi-line layout for if placing the test at ind + 4 and then/else branches at ind + 2.
+func xaStdPrIf(val any, ind any, stk any, out any, lp any, rp any) any {
+	tst := nth(1, val)
+	thn := nth(2, val)
+	r3 := alTail(alTail(alTail(val)))
+	pad := alCat("\n", xaStdSpaces((ind + 2)))
+	s1 := alCons([]any{0, rp, 0}, stk)
+	s2 := xaStdPrIfAlt(r3, (ind + 2), pad, s1)
+	s3 := alCons([]any{1, thn, (ind + 2)}, s2)
+	s4 := alCons([]any{0, pad, 0}, s3)
+	s5 := alCons([]any{1, tst, (ind + 4)}, s4)
+	open := alCat(lp, "if ")
+	return xaStdPrLoop(s5, alCons(open, out), lp, rp)
+}
+
+// Pushes the optional else branch of an if form onto the pretty-printer worklist when present.
+func xaStdPrIfAlt(r3 any, ind any, pad any, stk any) any {
+	if (r3 == nil) {
+		return stk
+	} else {
+		s1 := alCons([]any{1, alHead(r3), ind}, stk)
+		return alCons([]any{0, pad, 0}, s1)
+	}
+}
+
+// Generic multi-line layout placing each argument of a head form (progn/list/and/or/catch-return) at ind + 2.
+func xaStdPrBlock(name any, items any, ind any, stk any, out any, lp any, rp any) any {
+	nind := (ind + 2)
+	pad := alCat("\n", xaStdSpaces(nind))
+	s1 := alCons([]any{0, rp, 0}, stk)
+	s2 := xaStdPushPrettyRev(reverse(items), nind, pad, s1)
+	open := alCat(lp, name)
+	return xaStdPrLoop(s2, alCons(open, out), lp, rp)
+}
+
+// Multi-line layout for while keeping the condition inline at ind + 7 and indenting body forms at ind + 2.
+func xaStdPrWhile(val any, ind any, stk any, out any, lp any, rp any) any {
+	cond := nth(1, val)
+	body := alTail(alTail(val))
+	nind := (ind + 2)
+	pad := alCat("\n", xaStdSpaces(nind))
+	s1 := alCons([]any{0, rp, 0}, stk)
+	s2 := xaStdPushPrettyRev(reverse(body), nind, pad, s1)
+	s3 := alCons([]any{1, cond, (ind + 7)}, s2)
+	open := alCat(lp, "while ")
+	return xaStdPrLoop(s3, alCons(open, out), lp, rp)
+}
+
+// Chooses between 88-column single-line output and form-specific multi-line layouts.
+func xaStdPrDispatch(val any, ind any, stk any, out any, lp any, rp any) any {
+	hd := alHead(val)
+	n := xaStdListLenLoop(val, 0)
+	if (alEqual(hd, alSym("defun")) && (n >= 4)) {
+		return xaStdPrDefun(val, ind, stk, out, lp, rp)
+	} else {
+		flat := xaStdFormatSexp(val)
+		totlen := (alLen(flat) + ind)
+		if (totlen <= 88) {
+			return xaStdPrLoop(stk, alCons(flat, out), lp, rp)
+		} else if (alEqual(hd, alSym("let")) && (n >= 3) && pairp(nth(1, val))) {
+			return xaStdPrLet(val, ind, stk, out, lp, rp)
+		} else if (alEqual(hd, alSym("if")) && alEqual(n, 3)) {
+			return xaStdPrIf(val, ind, stk, out, lp, rp)
+		} else if (alEqual(hd, alSym("if")) && alEqual(n, 4)) {
+			return xaStdPrIf(val, ind, stk, out, lp, rp)
+		} else if (alEqual(hd, alSym("list")) && (n >= 4)) {
+			return xaStdPrBlock("list", alTail(val), ind, stk, out, lp, rp)
+		} else if (alEqual(hd, alSym("catch-return")) && (n >= 2)) {
+			return xaStdPrBlock("catch-return", alTail(val), ind, stk, out, lp, rp)
+		} else if (alEqual(hd, alSym("while")) && (n >= 3)) {
+			return xaStdPrWhile(val, ind, stk, out, lp, rp)
+		} else if (alEqual(hd, alSym("progn")) && (n >= 2)) {
+			return xaStdPrBlock("progn", alTail(val), ind, stk, out, lp, rp)
+		} else if (alEqual(hd, alSym("and")) && (n >= 3)) {
+			return xaStdPrBlock("and", alTail(val), ind, stk, out, lp, rp)
+		} else if (alEqual(hd, alSym("or")) && (n >= 3)) {
+			return xaStdPrBlock("or", alTail(val), ind, stk, out, lp, rp)
+		} else {
+			return xaStdPrLoop(stk, alCons(flat, out), lp, rp)
+		}
+	}
+}
+
+// Iterative worklist driver (tag 0 = raw text, tag 1 = form + indent) for 88-column pretty-printing.
+func xaStdPrLoop(stk any, out any, lp any, rp any) any {
+	if (stk == nil) {
+		return xaStdJoinRev(out)
+	} else {
+		top := alHead(stk)
+		rem := alTail(stk)
+		tag := alHead(top)
+		val := nth(1, top)
+		ind := nth(2, top)
+		if alEqual(tag, 0) {
+			return xaStdPrLoop(rem, alCons(val, out), lp, rp)
+		} else if (pairp(val) == nil) {
+			return xaStdPrLoop(rem, alCons(xaStdFormatSexp(val), out), lp, rp)
+		} else if (xaStdProperListP(val) == nil) {
+			return xaStdPrLoop(rem, alCons(xaStdFormatSexp(val), out), lp, rp)
+		} else {
+			return xaStdPrDispatch(val, ind, rem, out, lp, rp)
+		}
+	}
+}
+
+// Pretty-prints top-level forms separated by blank lines with a single trailing newline.
+func xaStdFormatProgLoop(forms any, acc any, lp any, rp any) any {
+	if (forms == nil) {
+		return xaStdJoinRev(alCons("\n", acc))
+	} else {
+		job := []any{1, alHead(forms), 0}
+		fstr := xaStdPrLoop([]any{job}, nil, lp, rp)
+		nxt := alTail(forms)
+		if (nxt == nil) {
+			return xaStdFormatProgLoop(nxt, alCons(fstr, acc), lp, rp)
+		} else {
+			return xaStdFormatProgLoop(nxt, alCons("\n\n", alCons(fstr, acc)), lp, rp)
+		}
+	}
+}
+
+// Formats a list of top-level forms into an 88-column program string, or "" when empty.
+func xaStdFormatProgram(forms any) any {
+	if (forms == nil) {
+		return ""
+	} else {
+		lp := xaStdLparen()
+		rp := xaStdRparen()
+		return xaStdFormatProgLoop(forms, nil, lp, rp)
+	}
+}
+
+// Recognizes ASCII whitespace bytes (space, tab, LF, CR) for the Lisp tokenizer.
+func xaStdIsWs(cc any) any {
+	return (alEqual(cc, 32) || alEqual(cc, 9) || alEqual(cc, 10) || alEqual(cc, 13))
+}
+
+// Recognizes bytes that terminate an unquoted atom (whitespace, parens, ';', quotes, ',', '`').
+func xaStdIsDelim(cc any) any {
+	if alTruthy(xaStdIsWs(cc)) {
+		return true
+	} else {
+		return (alEqual(cc, 40) || alEqual(cc, 41) || alEqual(cc, 59) || alEqual(cc, 34) || alEqual(cc, 39) || alEqual(cc, 44) || alEqual(cc, 96))
+	}
+}
+
+// Advances past a ';' line comment up to (without consuming) the terminating LF or EOF.
+func xaStdSkipComment(s any, idx any, n any) any {
+	if (idx >= n) {
+		return idx
+	} else {
+		cc := charCode(stringRef(s, idx))
+		if alEqual(cc, 10) {
+			return idx
+		} else {
+			return xaStdSkipComment(s, (idx + 1), n)
+		}
+	}
+}
+
+// Scans forward to the next delimiter or EOF to bound an unquoted atom token.
+func xaStdScanAtom(s any, idx any, n any) any {
+	if (idx >= n) {
+		return idx
+	} else {
+		cc := charCode(stringRef(s, idx))
+		if alTruthy(xaStdIsDelim(cc)) {
+			return idx
+		} else {
+			return xaStdScanAtom(s, (idx + 1), n)
+		}
+	}
+}
+
+// Decodes single-character escape codes (n, t, r, ", \), passing unrecognized escaped chars literally.
+func xaStdUnesc(ch any) any {
+	if alEqual(ch, "n") {
+		return "\n"
+	} else if alEqual(ch, "t") {
+		return "\t"
+	} else if alEqual(ch, "r") {
+		return "\r"
+	} else if alEqual(ch, "\"") {
+		return "\""
+	} else if alEqual(ch, "\\") {
+		return "\\"
+	} else {
+		return ch
+	}
+}
+
+// Scans a string or |symbol| body up to its closing delimiter or backslash so plain spans slice in bulk.
+func xaStdScanRun(s any, idx any, n any, term any) any {
+	if (idx >= n) {
+		return idx
+	} else {
+		cc := alAt(s, idx)
+		if (alEqual(cc, term) || alEqual(cc, 92)) {
+			return idx
+		} else {
+			return xaStdScanRun(s, (idx + 1), n, term)
+		}
+	}
+}
+
+// Scans a delimited string (34) or |symbol| (124) into (next-idx . text), erroring if unterminated.
+func xaStdScanStr(s any, idx any, n any, acc any, term any) any {
+	e := xaStdScanRun(s, idx, n, term)
+	acc2 := func() any { if (e > idx) { return alCons(alSub(s, idx, e), acc) }; return acc }()
+	if ((e + 1) >= n) {
+		if ((e < n) && alEqual(alAt(s, e), term)) {
+			return alCons((e + 1), xaStdJoinRev(acc2))
+		} else {
+			panic(func() any { if alEqual(term, 34) { return "Unterminated string literal" }; return "Unterminated |symbol|" }())
+		}
+	} else if alEqual(alAt(s, e), term) {
+		return alCons((e + 1), xaStdJoinRev(acc2))
+	} else {
+		return xaStdScanStrEsc(s, e, n, acc2, term)
+	}
+}
+
+// Consumes one backslash-escaped character inside a string or |symbol| and resumes scanning.
+func xaStdScanStrEsc(s any, idx any, n any, acc any, term any) any {
+	nxtch := stringRef(s, (idx + 1))
+	rep := xaStdUnesc(nxtch)
+	return xaStdScanStr(s, (idx + 2), n, alCons(rep, acc), term)
+}
+
+// Tail-recursive lexer emitting (kind . val) tokens: 1=(, 2=), 3=quote prefix, 4=str, 5=atom, 6=#(, 7=|sym|.
+func xaStdTokLoop(s any, idx any, n any, acc any) any {
+	if (idx >= n) {
+		return reverse(acc)
+	} else {
+		cc := charCode(stringRef(s, idx))
+		if alTruthy(xaStdIsWs(cc)) {
+			return xaStdTokLoop(s, (idx + 1), n, acc)
+		} else if alEqual(cc, 59) {
+			return xaStdTokComment(s, (idx + 1), n, acc)
+		} else if (alEqual(cc, 35) && ((idx + 1) < n) && alEqual(charCode(stringRef(s, (idx + 1))), 40)) {
+			return xaStdTokLoop(s, (idx + 2), n, alCons(alCons(6, nil), acc))
+		} else if alEqual(cc, 40) {
+			return xaStdTokLoop(s, (idx + 1), n, alCons(alCons(1, nil), acc))
+		} else if alEqual(cc, 41) {
+			return xaStdTokLoop(s, (idx + 1), n, alCons(alCons(2, nil), acc))
+		} else if alEqual(cc, 39) {
+			return xaStdTokLoop(s, (idx + 1), n, alCons(alCons(3, alSym("quote")), acc))
+		} else if alEqual(cc, 96) {
+			return xaStdTokLoop(s, (idx + 1), n, alCons(alCons(3, alSym("quasiquote")), acc))
+		} else if alEqual(cc, 44) {
+			if (((idx + 1) < n) && alEqual(charCode(stringRef(s, (idx + 1))), 64)) {
+				return xaStdTokLoop(s, (idx + 2), n, alCons(alCons(3, alSym("unquote-splicing")), acc))
+			} else {
+				return xaStdTokLoop(s, (idx + 1), n, alCons(alCons(3, alSym("unquote")), acc))
+			}
+		} else if alEqual(cc, 34) {
+			return xaStdTokStr(s, (idx + 1), n, acc)
+		} else if alEqual(cc, 124) {
+			return xaStdTokBar(s, (idx + 1), n, acc)
+		} else {
+			end := xaStdScanAtom(s, idx, n)
+			atm := alSub(s, idx, end)
+			return xaStdTokLoop(s, end, n, alCons(alCons(5, atm), acc))
+		}
+	}
+}
+
+// Skips a ';' comment line and tail-calls back into the tokenizer loop.
+func xaStdTokComment(s any, idx any, n any, acc any) any {
+	endc := xaStdSkipComment(s, idx, n)
+	return xaStdTokLoop(s, endc, n, acc)
+}
+
+// Reads a double-quoted string literal into a kind-4 token and resumes tokenization.
+func xaStdTokStr(s any, idx any, n any, acc any) any {
+	res := xaStdScanStr(s, idx, n, nil, 34)
+	nidx := alHead(res)
+	sv := alTail(res)
+	return xaStdTokLoop(s, nidx, n, alCons(alCons(4, sv), acc))
+}
+
+// |name| symbol literal (token kind 7): same escapes as a string, terminated by an unescaped bar.
+func xaStdTokBar(s any, idx any, n any, acc any) any {
+	res := xaStdScanStr(s, idx, n, nil, 124)
+	nidx := alHead(res)
+	sv := alTail(res)
+	return xaStdTokLoop(s, nidx, n, alCons(alCons(7, sv), acc))
+}
+
+// Checks that every byte in [idx, n) is an ASCII decimal digit '0'..'9'.
+func xaStdAllDigits(s any, idx any, n any) any {
+	if (idx >= n) {
+		return true
+	} else {
+		cc := charCode(stringRef(s, idx))
+		if ((cc < 48) || (cc > 57)) {
+			return nil
+		} else {
+			return xaStdAllDigits(s, (idx + 1), n)
+		}
+	}
+}
+
+// Recognizes base-10 integer literals (optional leading '-' followed by one or more digits).
+func xaStdIsIntStr(s any) any {
+	n := alLen(s)
+	if alEqual(n, 0) {
+		return nil
+	} else {
+		c0 := charCode(stringRef(s, 0))
+		if (alEqual(c0, 45) && (n > 1)) {
+			return xaStdAllDigits(s, 1, n)
+		} else {
+			return xaStdAllDigits(s, 0, n)
+		}
+	}
+}
+
+// ---- f64 literal syntax ----
+// An atom token is an f64 literal iff it is  [+-]? DIGITS ( "." DIGITS )? ( [eE] [+-]? DIGITS )?  with at least one of
+// the fraction / the exponent present and nothing left over (1.5  -0.5  1e5  1.0e+22  2E-3).  "1." ".5" "1e" "e5"
+// "1.2.3" "0x1f" "a.b" "1/2" stay symbols; inf / nan have no literal.  Value: xa-std-f64-parse (correctly rounded).
+// Validates an optional [eE][+-]?DIGITS exponent suffix, returning -1 if malformed or i unchanged if absent.
+func xaStdFlExpEnd(s any, i any, n any) any {
+	if ((i < n) && (alEqual(alAt(s, i), 101) || alEqual(alAt(s, i), 69))) {
+		j := func() any { if (((i + 1) < n) && (alEqual(alAt(s, (i + 1)), 45) || alEqual(alAt(s, (i + 1)), 43))) { return (i + 2) }; return (i + 1) }()
+		k := xaStdF64ScanDigits(s, j, n)
+		if alEqual(k, j) {
+			return -1
+		} else {
+			return k
+		}
+	} else {
+		return i
+	}
+}
+
+// Tests whether an atom matches the exact f64 literal grammar (digits with fraction and/or exponent).
+func xaStdFlLitP(s any) any {
+	n := alLen(s)
+	c0 := func() any { if (n > 0) { return alAt(s, 0) }; return 0 }()
+	i1 := func() any { if (alEqual(c0, 45) || alEqual(c0, 43)) { return 1 }; return 0 }()
+	e1 := xaStdF64ScanDigits(s, i1, n)
+	if alEqual(e1, i1) {
+		return nil
+	} else {
+		dot := ((e1 < n) && alEqual(alAt(s, e1), 46))
+		e2 := func() any { if alTruthy(dot) { return xaStdF64ScanDigits(s, (e1 + 1), n) }; return e1 }()
+		if (alTruthy(dot) && alEqual(e2, (e1 + 1))) {
+			return nil
+		} else {
+			e3 := xaStdFlExpEnd(s, e2, n)
+			return alAnd(alEqual(e3, n), func() any { return alOr(dot, func() any { return (e3 > e2) }) })
+		}
+	}
+}
+
+// Converts an atom token into nil, t, integer, f64, the bare '.' dot sentinel, or an interned symbol.
+func xaStdParseAtom(s any) any {
+	low := stringDowncase(s)
+	if alEqual(low, "nil") {
+		return nil
+	} else if alEqual(low, "t") {
+		return true
+	} else if alTruthy(xaStdIsIntStr(s)) {
+		return alInt(s)
+	} else if alTruthy(xaStdFlLitP(s)) {
+		return xaStdF64Parse(s)
+	} else if alEqual(s, ".") {
+		return xaStdDotMarker()
+	} else {
+		return alSym(s)
+	}
+}
+
+// Wraps a datum in accumulated reader-prefix symbols (quote/quasiquote/unquote*) from innermost out.
+func xaStdWrapQuotes(val any, pfxs any) any {
+	if (pfxs == nil) {
+		return val
+	} else {
+		return xaStdWrapQuotes([]any{alHead(pfxs), val}, alTail(pfxs))
+	}
+}
+
+// A bare unescaped "." token is read as the dotted-pair marker: an f64 NaN, a value no other token can produce (there is
+// no NaN literal). Where it is not the penultimate item of a list it turns back into the symbol '.; the quoted token
+// |.| and (quote .) are ordinary symbols and never mark a dot.
+func xaStdDotMarker() any {
+	return (f64(0) / f64(0))
+}
+
+// Identifies the NaN dotted-pair sentinel via x != x (unique because NaN has no reader literal).
+func xaStdDotP(x any) any {
+	if f64p(x) {
+		return (!(x == x))
+	} else {
+		return nil
+	}
+}
+
+// Restores a dotted-pair sentinel to the ordinary symbol '. when not acting as a cons separator.
+func xaStdUndot(x any) any {
+	if alTruthy(xaStdDotP(x)) {
+		return alSym(".")
+	} else {
+		return x
+	}
+}
+
+// Reverses accumulated frame elements into forward order while turning any stray dot sentinels into '.
+func xaStdFixDots(ritems any, acc any) any {
+	if (ritems == nil) {
+		return acc
+	} else {
+		return xaStdFixDots(alTail(ritems), alCons(xaStdUndot(alHead(ritems)), acc))
+	}
+}
+
+// Folds reversed head items onto an explicit dotted tail while normalizing any stray dot sentinels.
+func xaStdBuildListRev(ritems any, acc any) any {
+	if (ritems == nil) {
+		return acc
+	} else {
+		return xaStdBuildListRev(alTail(ritems), alCons(xaStdUndot(alHead(ritems)), acc))
+	}
+}
+
+// Checks whether a reversed frame has >= 3 items with a bare dot sentinel in penultimate position.
+func xaStdDotPenultP(ritems any) any {
+	return alAnd(pairp(ritems), func() any { return alAnd(pairp(alTail(ritems)), func() any { return alAnd(pairp(alTail(alTail(ritems))), func() any { return xaStdDotP(nth(1, ritems)) }) }) })
+}
+
+// Closes a (...) frame into a dotted pair list when penultimate is a bare dot, else a proper list.
+func xaStdCloseList(ritems any) any {
+	if alTruthy(xaStdDotPenultP(ritems)) {
+		return xaStdBuildListRev(alTail(alTail(ritems)), xaStdUndot(alHead(ritems)))
+	} else {
+		return xaStdFixDots(ritems, nil)
+	}
+}
+
+// Closes a #(...) frame into a vector, rejecting dotted-pair syntax inside vector literals.
+func xaStdCloseVec(ritems any) any {
+	if alTruthy(xaStdDotPenultP(ritems)) {
+		panic("Dotted pair syntax not allowed inside vector literal")
+	} else {
+		return alApply(vec, xaStdFixDots(ritems, nil))
+	}
+}
+
+// Dispatches closing of a completed delimiter frame to vector (fkind 2) or list construction.
+func xaStdCloseFrame(fkind any, ritems any) any {
+	if alEqual(fkind, 2) {
+		return xaStdCloseVec(ritems)
+	} else {
+		return xaStdCloseList(ritems)
+	}
+}
+
+// Applies pending quote prefixes (neutralizing a quoted dot), pushes the datum onto the top frame, and clears quotes.
+func xaStdAttach(val any, stk any, kstk any, qstk any, toks any) any {
+	qc := alHead(qstk)
+	w := xaStdWrapQuotes(func() any { if (qc == nil) { return val }; return xaStdUndot(val) }(), qc)
+	nstk := alCons(alCons(w, alHead(stk)), alTail(stk))
+	nqstk := alCons(nil, alTail(qstk))
+	return xaStdParseLoop(toks, nstk, kstk, nqstk)
+}
+
+// Finalizes parsing at EOF, erroring on unclosed delimiters or dangling quotes and returning top-level forms.
+func xaStdParseEnd(stk any, qstk any) any {
+	if (pairp(alTail(stk)) || (!(alHead(qstk) == nil))) {
+		panic("Unclosed '(' or '#(' or dangling quote")
+	} else {
+		return xaStdFixDots(alHead(stk), nil)
+	}
+}
+
+// Iterative shift-reduce parser tracking nested frames (stk), frame kinds (kstk), and quote stacks (qstk).
+func xaStdParseLoop(toks any, stk any, kstk any, qstk any) any {
+	if (toks == nil) {
+		return xaStdParseEnd(stk, qstk)
+	} else {
+		tok := alHead(toks)
+		rem := alTail(toks)
+		kind := alHead(tok)
+		val := alTail(tok)
+		if alEqual(kind, 3) {
+			return xaStdParseLoop(rem, stk, kstk, alCons(alCons(val, alHead(qstk)), alTail(qstk)))
+		} else if alEqual(kind, 1) {
+			return xaStdParseLoop(rem, alCons(nil, stk), alCons(1, kstk), alCons(nil, qstk))
+		} else if alEqual(kind, 6) {
+			return xaStdParseLoop(rem, alCons(nil, stk), alCons(2, kstk), alCons(nil, qstk))
+		} else if alEqual(kind, 2) {
+			return xaStdParseRparen(rem, stk, kstk, qstk)
+		} else if alEqual(kind, 4) {
+			return xaStdAttach(val, stk, kstk, qstk, rem)
+		} else if alEqual(kind, 7) {
+			return xaStdAttach(alSym(val), stk, kstk, qstk, rem)
+		} else {
+			atom := xaStdParseAtom(val)
+			return xaStdAttach(atom, stk, kstk, qstk, rem)
+		}
+	}
+}
+
+// Closes the innermost list/vector frame on ')', erroring on unmatched ')' or dangling quote prefixes.
+func xaStdParseRparen(rem any, stk any, kstk any, qstk any) any {
+	if (alTail(stk) == nil) {
+		panic("Unexpected ')'")
+	} else if (!(alHead(qstk) == nil)) {
+		panic("Dangling quote before ')'")
+	} else {
+		closed := xaStdCloseFrame(alHead(kstk), alHead(stk))
+		return xaStdAttach(closed, alTail(stk), alTail(kstk), alTail(qstk), rem)
+	}
+}
+
+// Tail-recursive Lisp reader entry point lexing and parsing source text into a list of S-expressions.
+func xaStdParseLisp(src any) any {
+	toks := xaStdTokLoop(src, 0, alLen(src), nil)
+	return xaStdParseLoop(toks, []any{nil}, []any{0}, []any{nil})
+}
+
+// ---- Symbol printing: |bars| only when the plain name would not read back as the same symbol ----
+// A plain symbol prints as its name. A name that is empty, "nil", integer-like (xa-std-is-int-str), float-like (xa-std-fl-lit-p), ".",
+// starts with "#", or contains whitespace / ( ) ; ' " ` , | \ prints as |name| with "|" and "\" escaped
+// as \| and \\ (every other byte raw). Both readers read |...| (at the start of a token) as that symbol.
+// Tests whether a byte code cannot appear unescaped in a bare symbol (whitespace, delimiters, '|', '\').
+func xaStdSymBadChar(cc any) any {
+	return (alEqual(cc, 32) || alEqual(cc, 9) || alEqual(cc, 10) || alEqual(cc, 13) || alEqual(cc, 40) || alEqual(cc, 41) || alEqual(cc, 59) || alEqual(cc, 39) || alEqual(cc, 34) || alEqual(cc, 96) || alEqual(cc, 44) || alEqual(cc, 124) || alEqual(cc, 92))
+}
+
+// Scans a symbol's bytes to detect any character that forces |...| bar-quoting.
+func xaStdSymScan(s any, i any, n any) any {
+	if (i >= n) {
+		return nil
+	} else if alTruthy(xaStdSymBadChar(alAt(s, i))) {
+		return true
+	} else {
+		return xaStdSymScan(s, (i + 1), n)
+	}
+}
+
+// Decides whether a symbol must print with |...| so parse-lisp reads it back as the same symbol.
+func xaStdSymNeedsBar(s any) any {
+	n := alLen(s)
+	if alEqual(n, 0) {
+		return true
+	} else if alEqual(s, "nil") {
+		return true
+	} else if alEqual(s, ".") {
+		return true
+	} else if alEqual(alAt(s, 0), 35) {
+		return true
+	} else if alTruthy(xaStdIsIntStr(s)) {
+		return true
+	} else if alTruthy(xaStdFlLitP(s)) {
+		return true
+	} else {
+		return xaStdSymScan(s, 0, n)
+	}
+}
+
+// Scans ahead inside a bar-quoted symbol name to the next '|' or '\' requiring a backslash escape.
+func xaStdSymBarRun(s any, i any, n any) any {
+	if (i >= n) {
+		return i
+	} else {
+		cc := alAt(s, i)
+		if (alEqual(cc, 124) || alEqual(cc, 92)) {
+			return i
+		} else {
+			return xaStdSymBarRun(s, (i + 1), n)
+		}
+	}
+}
+
+// Wraps a symbol name in |...| while escaping only '|' and '\' and slicing plain spans verbatim.
+func xaStdSymBarEsc(s any, i any, n any, acc any) any {
+	e := xaStdSymBarRun(s, i, n)
+	acc2 := func() any { if (e > i) { return alCons(alSub(s, i, e), acc) }; return acc }()
+	if (e >= n) {
+		return xaStdJoinRev(alCons("|", acc2))
+	} else {
+		return xaStdSymBarEsc(s, (e + 1), n, alCons(func() any { if alEqual(alAt(s, e), 124) { return "\\|" }; return "\\\\" }(), acc2))
+	}
+}
+
+// Returns a symbol's round-trip-safe printed form, bar-quoting only when plain syntax would misparse.
+func xaStdSymRepr(s any) any {
+	if alTruthy(xaStdSymNeedsBar(s)) {
+		return xaStdSymBarEsc(s, 0, alLen(s), []any{"|"})
+	} else {
+		return s
+	}
+}
+
+// ---- exact big-integer helper for the f64 parser fallback (f64 -> text is native: Ryu in the runtime, rt_ryu) ----
+// Tail-recursive exponentiation by squaring for exact BigInt powers of 2 and 10.
+func xaStdPow(b any, n any, acc any) any {
+	if (n <= 0) {
+		return acc
+	} else if alEqual(alMod(n, 2), 1) {
+		return xaStdPow((b * b), alDiv(n, 2), (acc * b))
+	} else {
+		return xaStdPow((b * b), alDiv(n, 2), acc)
+	}
+}
+
+// Returns exact 2^64 as an f64 for 64-bit exponent steps in xa-std-f64-ldexp.
+func xaStdFTwo64() any {
+	return (f64(4294967296) * f64(4294967296))
+}
+
+// ---- string -> f64, correctly rounded (nearest, ties to even): the exact fallback of the f64 parser. The runtime's fast
+// path handles <= 15 digits with |exponent| <= 22; everything else goes to the native Eisel-Lemire (rt_el_scan), which
+// hands the rare undecided cases (subnormals, values within rounding distance of a halfway point) here through the
+// hook xfn___xa_f64_parse ----
+// Computes the bit-length of a positive integer one bit at a time once below 2^64.
+func xaStdBitlenLo(n any, acc any) any {
+	if (n < 1) {
+		return acc
+	} else {
+		return xaStdBitlenLo(alDiv(n, 2), (acc + 1))
+	}
+}
+
+// Computes exact BigInt bit-length in 64-bit chunks before falling through to xa-std-bitlen-lo.
+func xaStdBitlen(n any, acc any, p64 any) any {
+	if (n >= p64) {
+		return xaStdBitlen(alDiv(n, p64), (acc + 64), p64)
+	} else {
+		return xaStdBitlenLo(n, acc)
+	}
+}
+
+// Scales an exact ratio (num/den) by 2^k, shifting numerator for k >= 0 or denominator for k < 0.
+func xaStdNdScaled(num any, den any, k any) any {
+	if (k >= 0) {
+		return alCons((num * xaStdPow(2, k, 1)), den)
+	} else {
+		return alCons(num, (den * xaStdPow(2, (0 - k), 1)))
+	}
+}
+
+// Multiplies an f64 by 2^(-k) using exact power-of-two steps (2^64 and 2) without introducing rounding error.
+func xaStdF64Ldexp(x any, k any) any {
+	if (k >= 64) {
+		return xaStdF64Ldexp((x / xaStdFTwo64()), (k - 64))
+	} else if (k >= 1) {
+		return xaStdF64Ldexp((x / f64(2)), (k - 1))
+	} else if (k <= -64) {
+		return xaStdF64Ldexp((x * xaStdFTwo64()), (k + 64))
+	} else if (k <= -1) {
+		return xaStdF64Ldexp((x * f64(2)), (k + 1))
+	} else {
+		return x
+	}
+}
+
+// Scales the rounded 53-bit significand q by 2^(-k) and applies sign, overflowing to +-inf past 2^1024.
+func xaStdF64Build(q any, k any, neg any) any {
+	x := func() any { if ((xaStdBitlenLo(q, 0) - k) > 1024) { return f64("inf") }; return xaStdF64Ldexp(f64(q), k) }()
+	if alTruthy(neg) {
+		return (x * f64(-1))
+	} else {
+		return x
+	}
+}
+
+// Rounds exact scaled ratio (num/den)*2^k via IEEE-754 nearest-even before assembling the f64.
+func xaStdF64Round(num any, den any, k any, neg any) any {
+	nd := xaStdNdScaled(num, den, k)
+	nn := alHead(nd)
+	dd := alTail(nd)
+	q := alDiv(nn, dd)
+	r2 := (alMod(nn, dd) * 2)
+	return xaStdF64Build(func() any {
+	if (r2 > dd) {
+		return (q + 1)
+	} else if (r2 < dd) {
+		return q
+	} else if alEqual(alMod(q, 2), 1) {
+		return (q + 1)
+	} else {
+		return q
+	}
+}(), k, neg)
+}
+
+// Picks the binary shift placing num/den into the 53-bit normal significand band (clamping at subnormal 1074).
+func xaStdF64FromRatio(num any, den any, neg any) any {
+	p64 := xaStdPow(2, 64, 1)
+	k0 := (52 - (xaStdBitlen(num, 0, p64) - xaStdBitlen(den, 0, p64)))
+	nd := xaStdNdScaled(num, den, k0)
+	k1 := func() any { if (alDiv(alHead(nd), alTail(nd)) < 4503599627370496) { return (k0 + 1) }; return k0 }()
+	return xaStdF64Round(num, den, func() any { if (k1 > 1074) { return 1074 }; return k1 }(), neg)
+}
+
+// Converts decimal d * 10^e to f64, short-circuiting guaranteed overflow/underflow before exact BigInt scaling.
+func xaStdF64Conv(d any, e any, l any, neg any) any {
+	if (((l - 1) + e) >= 309) {
+		if alTruthy(neg) {
+			return f64("-inf")
+		} else {
+			return f64("inf")
+		}
+	} else if ((l + e) <= -326) {
+		if alTruthy(neg) {
+			return (f64(0) * f64(-1))
+		} else {
+			return f64(0)
+		}
+	} else if (e >= 0) {
+		return xaStdF64FromRatio((d * xaStdPow(10, e, 1)), 1, neg)
+	} else {
+		return xaStdF64FromRatio(d, xaStdPow(10, (0 - e), 1), neg)
+	}
+}
+
+// Advances past leading ASCII whitespace before parsing an f64 string.
+func xaStdF64Skipws(s any, i any, n any) any {
+	if (i >= n) {
+		return i
+	} else {
+		c := alAt(s, i)
+		if (alEqual(c, 32) || alEqual(c, 9) || alEqual(c, 10) || alEqual(c, 13)) {
+			return xaStdF64Skipws(s, (i + 1), n)
+		} else {
+			return i
+		}
+	}
+}
+
+// Scans a maximal contiguous run of ASCII decimal digits and returns the stopping index.
+func xaStdF64ScanDigits(s any, i any, n any) any {
+	if (i >= n) {
+		return i
+	} else {
+		c := alAt(s, i)
+		if ((c >= 48) && (c <= 57)) {
+			return xaStdF64ScanDigits(s, (i + 1), n)
+		} else {
+			return i
+		}
+	}
+}
+
+// Parses an unsigned exponent, saturating past 10^6 to avoid huge BigInt exponents while preserving overflow/underflow.
+func xaStdF64ExpVal(s any, i any, n any, acc any) any {
+	if (i >= n) {
+		return acc
+	} else {
+		c := alAt(s, i)
+		if ((c >= 48) && (c <= 57)) {
+			return xaStdF64ExpVal(s, (i + 1), n, func() any { if (acc > 1000000) { return acc }; return ((acc * 10) + (c - 48)) }())
+		} else {
+			return acc
+		}
+	}
+}
+
+// Parses an optional signed [eE][+-]?DIGITS exponent suffix, returning 0 if absent.
+func xaStdF64Exp(s any, i any, n any) any {
+	if ((i < n) && (alEqual(alAt(s, i), 101) || alEqual(alAt(s, i), 69))) {
+		c := func() any { if ((i + 1) < n) { return alAt(s, (i + 1)) }; return 0 }()
+		if alEqual(c, 45) {
+			return (0 - xaStdF64ExpVal(s, (i + 2), n, 0))
+		} else if alEqual(c, 43) {
+			return xaStdF64ExpVal(s, (i + 2), n, 0)
+		} else {
+			return xaStdF64ExpVal(s, (i + 1), n, 0)
+		}
+	} else {
+		return 0
+	}
+}
+
+// Advances past leading '0' characters in the concatenated decimal significand.
+func xaStdF64Lead0(s any, i any, n any) any {
+	if ((i < n) && alEqual(alAt(s, i), 48)) {
+		return xaStdF64Lead0(s, (i + 1), n)
+	} else {
+		return i
+	}
+}
+
+// Checks whether any truncated trailing digit is nonzero to compute the sticky rounding digit.
+func xaStdF64AnyNz(s any, i any, n any) any {
+	if (i >= n) {
+		return nil
+	} else if alEqual(alAt(s, i), 48) {
+		return xaStdF64AnyNz(s, (i + 1), n)
+	} else {
+		return true
+	}
+}
+
+// Normalizes decimal significand digits (preserving -0.0) and truncates past 800 digits with a sticky digit.
+func xaStdF64FromDigits(all any, f any, ex any, neg any) any {
+	nl := alLen(all)
+	z := xaStdF64Lead0(all, 0, nl)
+	if (z >= nl) {
+		if alTruthy(neg) {
+			return (f64(0) * f64(-1))
+		} else {
+			return f64(0)
+		}
+	} else {
+		sig := (nl - z)
+		if (sig > 800) {
+			d := alInt(alCat(alSub(all, z, (z + 800)), func() any { if alTruthy(xaStdF64AnyNz(all, (z + 800), nl)) { return "1" }; return "0" }()))
+			return xaStdF64Conv(d, ((ex - f) + (sig - 801)), 801, neg)
+		} else {
+			return xaStdF64Conv(alInt(alSub(all, z, nl)), (ex - f), sig, neg)
+		}
+	}
+}
+
+// Exact round-to-nearest-even decimal string to f64 parser backing parse-lisp and runtime hook xfn___xa_f64_parse.
+func xaStdF64Parse(s any) any {
+	n := alLen(s)
+	i0 := xaStdF64Skipws(s, 0, n)
+	c0 := func() any { if (i0 < n) { return alAt(s, i0) }; return 0 }()
+	i1 := func() any { if (alEqual(c0, 45) || alEqual(c0, 43)) { return (i0 + 1) }; return i0 }()
+	e1 := xaStdF64ScanDigits(s, i1, n)
+	dot := ((e1 < n) && alEqual(alAt(s, e1), 46))
+	e2 := func() any { if alTruthy(dot) { return xaStdF64ScanDigits(s, (e1 + 1), n) }; return e1 }()
+	fs := func() any { if alTruthy(dot) { return alSub(s, (e1 + 1), e2) }; return "" }()
+	return xaStdF64FromDigits(alCat(alSub(s, i1, e1), fs), alLen(fs), xaStdF64Exp(s, e2, n), (alEqual(c0, 45) && ((e1 > i1) || (e2 > (e1 + 1)))))
+}
+
+// Maps a 4-bit nibble (0..15) to its lowercase hex digit for JSON \u00xx escapes.
+func xaStdJxHex(d any) any {
+	return alSub("0123456789abcdef", d, alWrap((d + 1)))
+}
+
+// Encodes a single byte as a JSON \u00xx escape sequence.
+func xaStdJxU00(c any) any {
+	return alCat("\\u00", alCat(xaStdJxHex((c >> 4)), xaStdJxHex((c & 15))))
+}
+
+// Tests whether byte i is a valid UTF-8 continuation byte (0x80..0xBF).
+func xaStdJxCont(s any, i any, n any) any {
+	if (i < n) {
+		b := alAt(s, i)
+		return ((b >= 128) && (b < 192))
+	} else {
+		return nil
+	}
+}
+
+// Checks that byte i is in bounds and within [lo, hi] for UTF-8 boundary validation.
+func xaStdJxIn(s any, i any, n any, lo any, hi any) any {
+	if (i < n) {
+		b := alAt(s, i)
+		return ((b >= lo) && (b <= hi))
+	} else {
+		return nil
+	}
+}
+
+// Validates a 4-byte UTF-8 sequence (0xF0..0xF4), rejecting overlong encodings and > U+10FFFF.
+func xaStdJxSeq4(s any, i any, n any, c any) any {
+	return alAnd(func() any {
+	if (c == 240) {
+		return xaStdJxIn(s, alWrap((i + 1)), n, 144, 191)
+	} else if (c == 244) {
+		return xaStdJxIn(s, alWrap((i + 1)), n, 128, 143)
+	} else {
+		return xaStdJxCont(s, alWrap((i + 1)), n)
+	}
+}(), func() any { return alAnd(xaStdJxCont(s, alWrap((i + 2)), n), func() any { return xaStdJxCont(s, alWrap((i + 3)), n) }) })
+}
+
+// Validates a 3-byte UTF-8 sequence (0xE0..0xEF), rejecting overlong encodings and UTF-16 surrogates.
+func xaStdJxSeq3(s any, i any, n any, c any) any {
+	if (c == 224) {
+		return alAnd(xaStdJxIn(s, alWrap((i + 1)), n, 160, 191), func() any { return xaStdJxCont(s, alWrap((i + 2)), n) })
+	} else if (c == 237) {
+		return alAnd(xaStdJxIn(s, alWrap((i + 1)), n, 128, 159), func() any { return xaStdJxCont(s, alWrap((i + 2)), n) })
+	} else {
+		return alAnd(xaStdJxCont(s, alWrap((i + 1)), n), func() any { return xaStdJxCont(s, alWrap((i + 2)), n) })
+	}
+}
+
+// Returns the byte width (2, 3, or 4) of a valid multi-byte UTF-8 sequence at i, or 0 if invalid.
+func xaStdJxSeq(s any, i any, n any, c any) any {
+	if ((c >= 194) && (c <= 223)) {
+		if alTruthy(xaStdJxCont(s, alWrap((i + 1)), n)) {
+			return 2
+		} else {
+			return 0
+		}
+	} else if ((c >= 224) && (c <= 239)) {
+		if alTruthy(xaStdJxSeq3(s, i, n, c)) {
+			return 3
+		} else {
+			return 0
+		}
+	} else if ((c >= 240) && (c <= 244) && alTruthy(xaStdJxSeq4(s, i, n, c))) {
+		return 4
+	} else {
+		return 0
+	}
+}
+
+// Escapes JSON-special ASCII bytes and control characters (< 0x20) while passing printable ASCII raw.
+func xaStdJxAscii(s any, i any, c any) any {
+	if (c == 34) {
+		return "\\\""
+	} else if (c == 92) {
+		return "\\\\"
+	} else if (c == 10) {
+		return "\\n"
+	} else if (c == 13) {
+		return "\\r"
+	} else if (c == 9) {
+		return "\\t"
+	} else if (c < 32) {
+		return xaStdJxU00(c)
+	} else {
+		return alSub(s, i, alWrap((i + 1)))
+	}
+}
+
+// Walks string bytes, preserving valid multi-byte UTF-8 verbatim and escaping control or invalid bytes as \u00xx.
+func xaStdJxLoop(s any, i any, n any, acc any) any {
+	if (i >= n) {
+		return xaStdJoinRev(acc)
+	} else {
+		c := alAt(s, i)
+		if (c < 128) {
+			return xaStdJxLoop(s, alWrap((i + 1)), n, alCons(xaStdJxAscii(s, i, c), acc))
+		} else {
+			k := xaStdJxSeq(s, i, n, c)
+			if (k > 0) {
+				return xaStdJxLoop(s, alWrap((i + k)), n, alCons(alSub(s, i, alWrap((i + k))), acc))
+			} else {
+				return xaStdJxLoop(s, alWrap((i + 1)), n, alCons(xaStdJxU00(c), acc))
+			}
+		}
+	}
+}
+
+// Serializes an Alien string as a double-quoted, UTF-8-safe JSON string literal.
+func xaStdJsonStr(s any) any {
+	return alCat("\"", alCat(xaStdJxLoop(s, 0, alLen(s), nil), "\""))
+}
+
+// --- map-keys canonical order -------------------------------------------------------------------------------------
+// (map-keys m) hands the raw HAMT key list (whose order depends on the per-process hash seed) to xa-std-sort-keys
+// through the runtime hook xfn___xa_sort_keys. Canonical order: integers (fixnum/BigInt, numeric), f64 (numeric,
+// -0.0 before +0.0, NaN last), strings (bytewise), symbols (by name, bytewise), nil, pairs (car then cdr), vectors
+// (length, then elements), maps (size, then sorted key list, then values in that key order), slices (bytes), i64-vecs
+// (length, then elements), f64-vecs (11), f32-vecs (12), i32-vecs (13), u8-vecs (14) by kind rank, length, then
+// elements, and every other handle (pids, futures, closures) at rank 10 by printed form. Note: pure Lisp here has no
+// f64->bits builtin, so distinct NaN payloads and closures with identical printed forms tie; Stage-0 VM orders f64/NaN
+// ties by raw IEEE bits and handle ties by stable per-object ID.
+// Identifies an f64-vec by its "#<f64-vec:" printed prefix where no dedicated Lisp predicate exists.
+func xaStdF64vNameP(s any) any {
+	if (alLen(s) >= 10) {
+		return alEqual(alSub(s, 0, 10), "#<f64-vec:")
+	} else {
+		return nil
+	}
+}
+
+// Classifies remaining types without fast predicates (slices, packed typed vectors, handles, f64) via format-sexp.
+func xaStdKrTail(v any) any {
+	s := formatSexp(v)
+	c := alAt(s, 0)
+	n := alLen(s)
+	if alEqual(c, 34) {
+		return 8
+	} else if alEqual(c, 35) {
+		if alTruthy(xaStdF64vNameP(s)) {
+			return 11
+		} else if ((n >= 10) && alEqual(alSub(s, 0, 10), "#<f32-vec:")) {
+			return 12
+		} else if ((n >= 10) && alEqual(alSub(s, 0, 10), "#<i32-vec:")) {
+			return 13
+		} else if ((n >= 9) && alEqual(alSub(s, 0, 9), "#<u8-vec:")) {
+			return 14
+		} else {
+			return 10
+		}
+	} else {
+		return 1
+	}
+}
+
+// Assigns each Alien value its canonical type rank (0..14) for deterministic map-keys ordering.
+func xaStdKr(v any) any {
+	if numberp(v) {
+		return 0
+	} else if stringp(v) {
+		return 2
+	} else if symbolp(v) {
+		return 3
+	} else if (v == nil) {
+		return 4
+	} else if pairp(v) {
+		return 5
+	} else if vecp(v) {
+		return 6
+	} else if mapp(v) {
+		return 7
+	} else if i64Vecp(v) {
+		return 9
+	} else {
+		return xaStdKrTail(v)
+	}
+}
+
+// Three-way numeric comparator (-1, 0, 1) for exact integers (fixnums and BigInts).
+func xaStdCmpNum(a any, b any) any {
+	if (a < b) {
+		return -1
+	} else if (a > b) {
+		return 1
+	} else {
+		return 0
+	}
+}
+
+// Total three-way f64 order placing -0.0 before +0.0 (via reciprocal sign) and NaN last.
+func xaStdCmpF64(a any, b any) any {
+	if (a < b) {
+		return -1
+	} else if (a > b) {
+		return 1
+	} else if (a == b) {
+		if (a == f64(0)) {
+			ra := (f64(1) / a)
+			rb := (f64(1) / b)
+			if (ra < rb) {
+				return -1
+			} else if (ra > rb) {
+				return 1
+			} else {
+				return 0
+			}
+		} else {
+			return 0
+		}
+	} else if (a == a) {
+		return -1
+	} else if (b == b) {
+		return 1
+	} else {
+		return 0
+	}
+}
+
+// Tail-recursive unsigned bytewise lexicographical comparison over two strings.
+func xaStdCmpStrLoop(a any, b any, i any, n any, m any) any {
+	if (i >= n) {
+		if (i >= m) {
+			return 0
+		} else {
+			return -1
+		}
+	} else if (i >= m) {
+		return 1
+	} else {
+		x := alAt(a, i)
+		y := alAt(b, i)
+		if (x < y) {
+			return -1
+		} else if (x > y) {
+			return 1
+		} else {
+			return xaStdCmpStrLoop(a, b, (i + 1), n, m)
+		}
+	}
+}
+
+// Unsigned bytewise three-way string comparator.
+func xaStdCmpStr(a any, b any) any {
+	return xaStdCmpStrLoop(a, b, 0, alLen(a), alLen(b))
+}
+
+// Element-wise integer comparator for equal-length packed integer vectors (i64/i32/u8-vec).
+func xaStdPkLoop(r any, a any, b any, i any, n any) any {
+	if (i >= n) {
+		return 0
+	} else {
+		va := func() any { if alEqual(r, 9) { return alVecRef(a, i) }; return alAt(a, i) }()
+		vb := func() any { if alEqual(r, 9) { return alVecRef(b, i) }; return alAt(b, i) }()
+		c := xaStdCmpNum(va, vb)
+		if alEqual(c, 0) {
+			return xaStdPkLoop(r, a, b, (i + 1), n)
+		} else {
+			return c
+		}
+	}
+}
+
+// Compares packed integer vectors by length first, then element-wise.
+func xaStdPkCmp(r any, a any, b any) any {
+	la := func() any { if alEqual(r, 9) { return alLen(a) }; return alLen(a) }()
+	lb := func() any { if alEqual(r, 9) { return alLen(b) }; return alLen(b) }()
+	if (la < lb) {
+		return -1
+	} else if (la > lb) {
+		return 1
+	} else {
+		return xaStdPkLoop(r, a, b, 0, la)
+	}
+}
+
+// Dispatches same-rank comparisons for atomic ranks (int, f64, str, symbol name, nil).
+func xaStdAtomCmp(r any, a any, b any) any {
+	if alEqual(r, 0) {
+		return xaStdCmpNum(a, b)
+	} else if alEqual(r, 1) {
+		return xaStdCmpF64(a, b)
+	} else if alEqual(r, 2) {
+		return xaStdCmpStr(a, b)
+	} else if alEqual(r, 3) {
+		return xaStdCmpStr(alStr(a), alStr(b))
+	} else {
+		return 0
+	}
+}
+
+// Pushes paired vector elements in reverse index order onto the worklist so index 0 compares first.
+func xaStdPushElems(a any, b any, i any, acc any) any {
+	if (i < 0) {
+		return acc
+	} else {
+		return xaStdPushElems(a, b, (i - 1), alCons(alCons(alVecRef(a, i), alVecRef(b, i)), acc))
+	}
+}
+
+// Collects map values aligned with its sorted key list for canonical map-to-map comparison.
+func xaStdMapVals(m any, ks any, acc any) any {
+	if (ks == nil) {
+		return reverse(acc)
+	} else {
+		return xaStdMapVals(m, alTail(ks), alCons(alGet(m, alHead(ks)), acc))
+	}
+}
+
+// Compares two vectors by length first, then schedules element pairs on the comparison stack.
+func xaStdKcmpVec(a any, b any, la any, lb any, rest any) any {
+	if (la < lb) {
+		return -1
+	} else if (la > lb) {
+		return 1
+	} else {
+		return xaStdKcmpLoop(xaStdPushElems(a, b, (la - 1), rest))
+	}
+}
+
+// Compares two maps by size, then by sorted key lists, then by values in that canonical key order.
+func xaStdKcmpMap(a any, b any, rest any) any {
+	la := alLen(a)
+	lb := alLen(b)
+	if (la < lb) {
+		return -1
+	} else if (la > lb) {
+		return 1
+	} else {
+		ka := mapKeys(a)
+		kb := mapKeys(b)
+		return xaStdKcmpLoop(alCons(alCons(ka, kb), alCons(alCons(xaStdMapVals(a, ka, nil), xaStdMapVals(b, kb, nil)), rest)))
+	}
+}
+
+// Element-wise total f64 comparator for equal-length packed float vectors (f64/f32-vec).
+func xaStdFvLoop(r any, a any, b any, i any, n any) any {
+	if (i >= n) {
+		return 0
+	} else {
+		va := func() any { if alEqual(r, 11) { return f64VecRef(a, i) }; return alAt(a, i) }()
+		vb := func() any { if alEqual(r, 11) { return f64VecRef(b, i) }; return alAt(b, i) }()
+		c := xaStdCmpF64(va, vb)
+		if alEqual(c, 0) {
+			return xaStdFvLoop(r, a, b, (i + 1), n)
+		} else {
+			return c
+		}
+	}
+}
+
+// Compares packed float vectors by length first, then element-wise via xa-std-cmp-f64.
+func xaStdFvCmp(r any, a any, b any) any {
+	la := func() any { if alEqual(r, 11) { return f64VecLen(a) }; return alLen(a) }()
+	lb := func() any { if alEqual(r, 11) { return f64VecLen(b) }; return alLen(b) }()
+	if (la < lb) {
+		return -1
+	} else if (la > lb) {
+		return 1
+	} else {
+		return xaStdFvLoop(r, a, b, 0, la)
+	}
+}
+
+// Compares packed numeric vectors, slices, and opaque handles, continuing the stack on ties.
+func xaStdKcmpRaw(r any, a any, b any, rest any) any {
+	c := func() any {
+	if (alEqual(r, 9) || alEqual(r, 13) || alEqual(r, 14)) {
+		return xaStdPkCmp(r, a, b)
+	} else if (alEqual(r, 11) || alEqual(r, 12)) {
+		return xaStdFvCmp(r, a, b)
+	} else {
+		return xaStdCmpStr(alStr(a), alStr(b))
+	}
+}()
+	if alEqual(c, 0) {
+		return xaStdKcmpLoop(rest)
+	} else {
+		return c
+	}
+}
+
+// Expands same-rank compound keys (pair, vec, map) onto the worklist or delegates to xa-std-kcmp-raw.
+func xaStdKcmpStep(r any, a any, b any, rest any) any {
+	if alEqual(r, 5) {
+		return xaStdKcmpLoop(alCons(alCons(alHead(a), alHead(b)), alCons(alCons(alTail(a), alTail(b)), rest)))
+	} else if alEqual(r, 6) {
+		return xaStdKcmpVec(a, b, alLen(a), alLen(b), rest)
+	} else if alEqual(r, 7) {
+		return xaStdKcmpMap(a, b, rest)
+	} else {
+		return xaStdKcmpRaw(r, a, b, rest)
+	}
+}
+
+// Iterative worklist comparator over (a . b) pairs preventing stack overflow on deeply nested keys.
+func xaStdKcmpLoop(stk any) any {
+	if (stk == nil) {
+		return 0
+	} else {
+		pr := alHead(stk)
+		a := alHead(pr)
+		b := alTail(pr)
+		ra := xaStdKr(a)
+		rb := xaStdKr(b)
+		if (ra < rb) {
+			return -1
+		} else if (ra > rb) {
+			return 1
+		} else if (ra < 5) {
+			c := xaStdAtomCmp(ra, a, b)
+			if alEqual(c, 0) {
+				return xaStdKcmpLoop(alTail(stk))
+			} else {
+				return c
+			}
+		} else {
+			return xaStdKcmpStep(ra, a, b, alTail(stk))
+		}
+	}
+}
+
+// Each key is classified once (decorated as (rank aux . key), aux = the printed/raw bytes or the number to compare) so the
+// merge sort never re-classifies or re-prints a key; only nested elements of compound keys go through xa-std-kr.
+func xaStdDeco(k any) any {
+	r := xaStdKr(k)
+	return alCons(r, alCons(func() any {
+	if alEqual(r, 3) {
+		return alStr(k)
+	} else if alEqual(r, 8) {
+		return alStr(k)
+	} else if alEqual(r, 10) {
+		return alStr(k)
+	} else {
+		return k
+	}
+}(), k))
+}
+
+// Compares same-rank decorated keys using cached aux values for fast atoms/handles, else xa-std-kcmp-loop.
+func xaStdDcmpAux(r any, x any, y any) any {
+	a := alHead(alTail(x))
+	b := alHead(alTail(y))
+	if alEqual(r, 0) {
+		return xaStdCmpNum(a, b)
+	} else if alEqual(r, 2) {
+		return xaStdCmpStr(a, b)
+	} else if alEqual(r, 1) {
+		return xaStdCmpF64(a, b)
+	} else if alEqual(r, 4) {
+		return 0
+	} else if alEqual(r, 3) {
+		return xaStdCmpStr(a, b)
+	} else if alEqual(r, 8) {
+		return xaStdCmpStr(a, b)
+	} else if alEqual(r, 10) {
+		return xaStdCmpStr(a, b)
+	} else {
+		return xaStdKcmpLoop([]any{alCons(alTail(alTail(x)), alTail(alTail(y)))})
+	}
+}
+
+// Three-way comparator on (rank aux . key) tuples comparing rank before delegating to xa-std-dcmp-aux.
+func xaStdDcmp(x any, y any) any {
+	rx := alHead(x)
+	ry := alHead(y)
+	if (rx < ry) {
+		return -1
+	} else if (rx > ry) {
+		return 1
+	} else {
+		return xaStdDcmpAux(rx, x, y)
+	}
+}
+
+// Bottom-up merge sort over runs. Runs alternate direction every pass: merging ascending runs while consing yields
+// descending runs and vice versa, so no per-pass reverse is needed (dir is 1 for ascending runs, -1 for descending).
+// Tail-recursively reverses the remaining elements of a merge run onto the accumulator.
+func xaStdMsRevOnto(xs any, acc any) any {
+	if (xs == nil) {
+		return acc
+	} else {
+		return xaStdMsRevOnto(alTail(xs), alCons(alHead(xs), acc))
+	}
+}
+
+// Merges two sorted runs of direction dir (1 asc / -1 desc) into one reversed-direction run without extra reversing.
+func xaStdMsMerge(a any, b any, acc any, dir any) any {
+	if (a == nil) {
+		return xaStdMsRevOnto(b, acc)
+	} else if (b == nil) {
+		return xaStdMsRevOnto(a, acc)
+	} else if ((xaStdDcmp(alHead(a), alHead(b)) * dir) <= 0) {
+		return xaStdMsMerge(alTail(a), b, alCons(alHead(a), acc), dir)
+	} else {
+		return xaStdMsMerge(a, alTail(b), alCons(alHead(b), acc), dir)
+	}
+}
+
+// Merges adjacent pairs of runs in one bottom-up pass, reversing any odd trailing run to match the flipped direction.
+func xaStdMsPass(runs any, dir any, acc any) any {
+	if (runs == nil) {
+		return acc
+	} else if (alTail(runs) == nil) {
+		return alCons(reverse(alHead(runs)), acc)
+	} else {
+		return xaStdMsPass(alTail(alTail(runs)), dir, alCons(xaStdMsMerge(alHead(runs), alHead(alTail(runs)), nil, dir), acc))
+	}
+}
+
+// Strips (rank aux . key) decoration while reversing a descending run into final ascending order.
+func xaStdUndecoRev(xs any, acc any) any {
+	if (xs == nil) {
+		return acc
+	} else {
+		return xaStdUndecoRev(alTail(xs), alCons(alTail(alTail(alHead(xs))), acc))
+	}
+}
+
+// Iterates alternating-direction bottom-up merge passes until one run remains, then undecorates to ascending order.
+func xaStdMsLoop(runs any, dir any) any {
+	if (alTail(runs) == nil) {
+		return xaStdUndecoRev(func() any { if alEqual(dir, 1) { return reverse(alHead(runs)) }; return alHead(runs) }(), nil)
+	} else {
+		return xaStdMsLoop(xaStdMsPass(runs, dir, nil), (0 - dir))
+	}
+}
+
+// Decorates each key once and wraps it as a singleton run to initialize bottom-up merge sort.
+func xaStdMsSingles(ks any, acc any) any {
+	if (ks == nil) {
+		return acc
+	} else {
+		return xaStdMsSingles(alTail(ks), alCons(alCons(xaStdDeco(alHead(ks)), nil), acc))
+	}
+}
+
+// Runtime hook (xfn___xa_sort_keys) sorting raw HAMT map-keys into deterministic canonical order.
+func xaStdSortKeys(ks any) any {
+	if (ks == nil) {
+		return nil
+	} else if (alTail(ks) == nil) {
+		return ks
+	} else {
+		return xaStdMsLoop(xaStdMsSingles(ks, nil), 1)
+	}
+}
+

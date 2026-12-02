@@ -1,0 +1,3943 @@
+# [Alien pure view (python) | 353 fns, 0 structs | 0 effectful]
+# Alien semantics helpers used below
+class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
+    __slots__ = ("name",)
+    def __init__(self, name): self.name = name
+    def __repr__(self): return self.name
+_al_syms = {}
+def sym(s): return _al_syms.setdefault(s, _AlSym(s))
+def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
+def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
+def al_eq(a, b): return a is b or (isinstance(a, int) and isinstance(b, int) and a == b)  # eq: identity (numbers by value)
+def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+    if v is None: return None
+    return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
+def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
+    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
+    if not isinstance(s, str): return s[i:j]
+    return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
+def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
+def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
+
+# Normalizes a list or vector into a vector for O(1) indexed access in RA passes.
+def xa_air_ra_to_vec(xs):
+    if vecp(xs):
+        return xs
+    else:
+        return xa_air_list_to_vec(xs)
+
+# Returns the element count of either a vector or a plain list.
+def xa_air_ra_vlen(v):
+    if vecp(v):
+        return al_len(v)
+    else:
+        return xa_list_len(v)
+
+# Indexed element lookup that works uniformly over vectors and lists.
+def xa_air_ra_vref(v, i):
+    if vecp(v):
+        return al_vec_ref(v, i)
+    else:
+        return nth(i, v)
+
+# Structural membership predicate over a list using `equal`.
+def xa_air_ra_in_list_p(x, xs):
+    if (xs is None):
+        return None
+    elif (x == head(xs)):
+        return True
+    else:
+        return xa_air_ra_in_list_p(x, tail(xs))
+
+# Prepends an element to a list only if an `equal` entry is not already present.
+def xa_air_ra_add_unique(x, xs):
+    if al_truthy(xa_air_ra_in_list_p(x, xs)):
+        return xs
+    else:
+        return cons(x, xs)
+
+# Tail-recursively drops all elements `equal` to the target while preserving order.
+def xa_air_ra_filter_neq(x, xs, acc):
+    if (xs is None):
+        return reverse(acc)
+    elif (x == head(xs)):
+        return xa_air_ra_filter_neq(x, tail(xs), acc)
+    else:
+        return xa_air_ra_filter_neq(x, tail(xs), cons(head(xs), acc))
+
+# Accumulator loop indexing list elements to their 0-based positions for O(1) class lookup.
+def xa_air_ra_map_from_list_loop(xs, idx, m):
+    if (xs is None):
+        return m
+    else:
+        return xa_air_ra_map_from_list_loop(tail(xs), al_wrap((idx + 1)), xa_sb_put(head(xs), idx, m))
+
+# Builds an element-to-index map from a register or symbol list for fast membership tests.
+def xa_air_ra_map_from_list(xs):
+    return xa_air_ra_map_from_list_loop(xs, 0, {})
+
+# Inserts every item of a list into a boolean set map used by worklists and checks.
+def xa_air_ra_wl_set_loop(xs, m):
+    if (xs is None):
+        return m
+    else:
+        return xa_air_ra_wl_set_loop(tail(xs), xa_sb_put(head(xs), True, m))
+
+# Rounds a byte size up to the next multiple of the required stack alignment boundary.
+def xa_air_ra_align_up(n, align):
+    if ((align <= 1) or (n <= 0)):
+        if (n < 0):
+            return 0
+        else:
+            return n
+    else:
+        rem = (n % align)
+        if (rem == 0):
+            return n
+        else:
+            return al_wrap((n + al_wrap((align - rem))))
+
+# Fixnum maximum used for extending live-interval endpoints and frame alignment.
+def xa_air_ra_max2(a, b):
+    if (a >= b):
+        return a
+    else:
+        return b
+
+# Fixnum minimum used for tracking earliest live-interval start positions.
+def xa_air_ra_min2(a, b):
+    if (a <= b):
+        return a
+    else:
+        return b
+
+# Two-list FIFO queue: (cons front back)
+# Returns true when both front and back stacks of the amortized-O(1) FIFO queue are empty.
+def xa_air_ra_q_empty_p(q):
+    return ((head(q) is None) and (tail(q) is None))
+
+# Enqueues an item at the back of the two-list FIFO worklist queue in O(1).
+def xa_air_ra_q_push(x, q):
+    return cons(head(q), cons(x, tail(q)))
+
+# Enqueues every element of a list in order onto the FIFO worklist queue.
+def xa_air_ra_q_push_list(xs, q):
+    if (xs is None):
+        return q
+    else:
+        return xa_air_ra_q_push_list(tail(xs), xa_air_ra_q_push(head(xs), q))
+
+# Dequeues the head item and returns `(cons item next-queue)`, reversing the back stack when needed.
+def xa_air_ra_q_pop(q):
+    front = head(q)
+    back = tail(q)
+    if (not (front is None)):
+        return cons(head(front), cons(tail(front), back))
+    else:
+        nf = reverse(back)
+        return cons(head(nf), cons(tail(nf), None))
+
+# Sorted ascending integer lists (deduplicated)
+# Two-pointer merge loop computing the deduplicated union of two sorted integer sets.
+def xa_air_ra_iset_union_loop(a, b, acc):
+    if (a is None):
+        return xa_rev_prepend(acc, b)
+    elif (b is None):
+        return xa_rev_prepend(acc, a)
+    else:
+        x = head(a)
+        y = head(b)
+        if (x < y):
+            return xa_air_ra_iset_union_loop(tail(a), b, cons(x, acc))
+        elif (x > y):
+            return xa_air_ra_iset_union_loop(a, tail(b), cons(y, acc))
+        else:
+            return xa_air_ra_iset_union_loop(tail(a), tail(b), cons(x, acc))
+
+# Computes the sorted set union of two deduplicated integer lists for dataflow liveness.
+def xa_air_ra_iset_union(a, b):
+    if (a is None):
+        return b
+    elif (b is None):
+        return a
+    else:
+        return xa_air_ra_iset_union_loop(a, b, None)
+
+# Two-pointer merge loop subtracting sorted integer set `b` from `a`.
+def xa_air_ra_iset_diff_loop(a, b, acc):
+    if (a is None):
+        return reverse(acc)
+    elif (b is None):
+        return xa_rev_prepend(acc, a)
+    else:
+        x = head(a)
+        y = head(b)
+        if (x < y):
+            return xa_air_ra_iset_diff_loop(tail(a), b, cons(x, acc))
+        elif (x > y):
+            return xa_air_ra_iset_diff_loop(a, tail(b), acc)
+        else:
+            return xa_air_ra_iset_diff_loop(tail(a), tail(b), acc)
+
+# Computes the sorted set difference `a \ b` used for live-out minus block defs/params.
+def xa_air_ra_iset_diff(a, b):
+    if (a is None):
+        return None
+    elif (b is None):
+        return a
+    else:
+        return xa_air_ra_iset_diff_loop(a, b, None)
+
+# Linear equality check on canonical sorted integer sets for liveness fixpoint detection.
+def xa_air_ra_iset_eq_p(a, b):
+    if ((a is None) and (b is None)):
+        return True
+    elif ((a is None) or (b is None)):
+        return None
+    elif (head(a) == head(b)):
+        return xa_air_ra_iset_eq_p(tail(a), tail(b))
+    else:
+        return None
+
+# Early-exit membership test on a sorted ascending integer set.
+def xa_air_ra_iset_has_p(a, x):
+    if (a is None):
+        return None
+    elif (head(a) == x):
+        return True
+    elif (head(a) > x):
+        return None
+    else:
+        return xa_air_ra_iset_has_p(tail(a), x)
+
+# 60-bit fixnum bitmask helpers (valid for element IDs in 0..59)
+# Computes bitwise `a & ~b` on 60-bit fixnum bitmasks for fast small-CFG liveness.
+def xa_air_ra_bm_andnot(a, b):
+    return (a ^ (a & b))
+
+# Encodes integer IDs into a 60-bit bitmask, returning `-1` if any ID falls outside `0..59`.
+def xa_air_ra_bm_from_list_loop(xs, acc):
+    if (xs is None):
+        return acc
+    else:
+        x = head(xs)
+        if ((not numberp(x)) or (x < 0) or (x >= 60)):
+            return -1
+        else:
+            return xa_air_ra_bm_from_list_loop(tail(xs), (acc | al_wrap((1 << x))))
+
+# Extracts set bit indices from a bitmask into an ascending integer list.
+def xa_air_ra_bm_to_list_loop(m, v, acc):
+    if (m == 0):
+        return reverse(acc)
+    else:
+        nacc = (cons(v, acc) if (not ((m & 1) == 0)) else acc)
+        return xa_air_ra_bm_to_list_loop((m >> 1), al_wrap((v + 1)), nacc)
+
+# Converts a 60-bit liveness bitmask back into the canonical sorted integer-set list.
+def xa_air_ra_bm_to_list(m):
+    if ((m is None) or (m == 0)):
+        return None
+    else:
+        return xa_air_ra_bm_to_list_loop(m, 0, None)
+
+# Tail-recursive bottom-up merge sort
+# Dispatches strict-less-than comparison for merge sort across ints, interval starts, pairs, and strings.
+def xa_air_ra_cmp_lt(cmp_kind, a, b):
+    if al_eq(cmp_kind, sym("int")):
+        return (a < b)
+    elif al_eq(cmp_kind, sym("iv-start")):
+        sa = nth(2, a)
+        sb = nth(2, b)
+        if (sa == sb):
+            return (nth(0, a) < nth(0, b))
+        else:
+            return (sa < sb)
+    elif al_eq(cmp_kind, sym("pair-car-int")):
+        return (head(a) < head(b))
+    elif al_eq(cmp_kind, sym("str")):
+        return (xa_str_cmp(a, b) < 0)
+    else:
+        return None
+
+# Tail-recursive stable merge of two sorted runs under the selected comparator.
+def xa_air_ra_msort_merge(a, b, cmp_kind, acc):
+    if (a is None):
+        return xa_rev_prepend(acc, b)
+    elif (b is None):
+        return xa_rev_prepend(acc, a)
+    elif al_truthy(xa_air_ra_cmp_lt(cmp_kind, head(b), head(a))):
+        return xa_air_ra_msort_merge(a, tail(b), cmp_kind, cons(head(b), acc))
+    else:
+        return xa_air_ra_msort_merge(tail(a), b, cmp_kind, cons(head(a), acc))
+
+# Wraps each input element into a singleton run to seed bottom-up merge sort.
+def xa_air_ra_msort_wrap(xs, acc):
+    if (xs is None):
+        return reverse(acc)
+    else:
+        return xa_air_ra_msort_wrap(tail(xs), cons([head(xs)], acc))
+
+# Merges adjacent pairs of sorted runs for one bottom-up merge-sort level.
+def xa_air_ra_msort_pass(runs, cmp_kind, acc):
+    if (runs is None):
+        return reverse(acc)
+    elif (tail(runs) is None):
+        return reverse(cons(head(runs), acc))
+    else:
+        return xa_air_ra_msort_pass(tail(tail(runs)), cmp_kind, cons(xa_air_ra_msort_merge(head(runs), head(tail(runs)), cmp_kind, None), acc))
+
+# Repeatedly merges runs until a single fully sorted list remains.
+def xa_air_ra_msort_outer(runs, cmp_kind):
+    if (runs is None):
+        return None
+    elif (tail(runs) is None):
+        return head(runs)
+    else:
+        return xa_air_ra_msort_outer(xa_air_ra_msort_pass(runs, cmp_kind, None), cmp_kind)
+
+# Stable, tail-recursive bottom-up merge sort used to order intervals and integer sets.
+def xa_air_ra_sort(xs, cmp_kind):
+    if ((xs is None) or (tail(xs) is None)):
+        return xs
+    else:
+        return xa_air_ra_msort_outer(xa_air_ra_msort_wrap(xs, None), cmp_kind)
+
+# Collapses adjacent duplicate integers in an already-sorted list.
+def xa_air_ra_dedup_sorted_int_loop(xs, prev, has_prev, acc):
+    if (xs is None):
+        return reverse(acc)
+    else:
+        x = head(xs)
+        if (al_truthy(has_prev) and (x == prev)):
+            return xa_air_ra_dedup_sorted_int_loop(tail(xs), prev, has_prev, acc)
+        else:
+            return xa_air_ra_dedup_sorted_int_loop(tail(xs), x, True, cons(x, acc))
+
+# Canonicalizes an arbitrary integer list into a sorted, deduplicated integer set.
+def xa_air_ra_iset_from_list(xs):
+    if (xs is None):
+        return None
+    else:
+        return xa_air_ra_dedup_sorted_int_loop(xa_air_ra_sort(xs, sym("int")), 0, None, None)
+
+# Iterative tail-recursive skew min-heap: node = (list key val left right)
+# Min-heap ordering comparator breaking key ties deterministically on numeric values.
+def xa_air_ra_heap_lt(k1, v1, k2, v2):
+    if (k1 == k2):
+        if (numberp(v1) and numberp(v2)):
+            return (v1 < v2)
+        else:
+            return None
+    else:
+        return (k1 < k2)
+
+# Rebuilds skew-heap nodes along the merge spine while swapping children to preserve amortized balance.
+def xa_air_ra_heap_up(acc, stk):
+    if (stk is None):
+        return acc
+    else:
+        fr = head(stk)
+        return xa_air_ra_heap_up([nth(0, fr), nth(1, fr), acc, nth(2, fr)], tail(stk))
+
+# Iteratively descends the right spines of two skew heaps onto an explicit continuation stack.
+def xa_air_ra_heap_down(h1, h2, stk):
+    if (h1 is None):
+        return xa_air_ra_heap_up(h2, stk)
+    elif (h2 is None):
+        return xa_air_ra_heap_up(h1, stk)
+    elif al_truthy(xa_air_ra_heap_lt(nth(0, h1), nth(1, h1), nth(0, h2), nth(1, h2))):
+        return xa_air_ra_heap_down(nth(3, h1), h2, cons([nth(0, h1), nth(1, h1), nth(2, h1)], stk))
+    else:
+        return xa_air_ra_heap_down(h1, nth(3, h2), cons([nth(0, h2), nth(1, h2), nth(2, h2)], stk))
+
+# Merges two skew min-heaps in amortized O(log n) for spill-slot expiration and recycling.
+def xa_air_ra_heap_merge(h1, h2):
+    if (h1 is None):
+        return h2
+    elif (h2 is None):
+        return h1
+    else:
+        return xa_air_ra_heap_down(h1, h2, None)
+
+# Inserts a `(key, val)` entry into the skew min-heap by merging a singleton node.
+def xa_air_ra_heap_push(h, k, v):
+    return xa_air_ra_heap_merge(h, [k, v, None, None])
+
+# Reads the minimum key at the root of a non-empty skew min-heap.
+def xa_air_ra_heap_min_key(h):
+    return nth(0, h)
+
+# Reads the payload value associated with the root of a non-empty skew min-heap.
+def xa_air_ra_heap_min_val(h):
+    return nth(1, h)
+
+# Removes the minimum root node by merging its left and right sub-heaps.
+def xa_air_ra_heap_pop(h):
+    return xa_air_ra_heap_merge(nth(2, h), nth(3, h))
+
+# Binary search on sorted int vector: returns t iff any x in v satisfies lo < x < hi
+def xa_air_ra_vec_any_between_loop(v, lo, hi, l, r):
+    if (l > r):
+        return None
+    else:
+        mid = (al_wrap((l + r)) >> 1)
+        x = al_vec_ref(v, mid)
+        if (x <= lo):
+            return xa_air_ra_vec_any_between_loop(v, lo, hi, al_wrap((mid + 1)), r)
+        elif (x >= hi):
+            return xa_air_ra_vec_any_between_loop(v, lo, hi, l, al_wrap((mid - 1)))
+        else:
+            return True
+
+# Entry point checking via binary search whether any sorted position lies strictly inside `(lo, hi)`.
+# Used to detect safepoint, call, and register-clobber crossings over a live interval.
+def xa_air_ra_vec_any_between_p(v, lo, hi):
+    if ((v is None) or (al_len(v) == 0) or (al_wrap((lo + 1)) >= hi)):
+        return None
+    else:
+        return xa_air_ra_vec_any_between_loop(v, lo, hi, 0, al_wrap((al_len(v) - 1)))
+
+# Constructs a target register descriptor with pre-indexed class maps and combined unprotected pools.
+def xa_air_ra_mk_target(name, root, rawsave, scratch, fp, fpsave, pinned, reserved, stack_align, args, rets):
+    return [sym("ra-target"), name, root, rawsave, scratch, fp, fpsave, pinned, reserved, stack_align, args, rets, xa_air_ra_map_from_list(root), xa_air_ra_map_from_list(rawsave), xa_air_ra_map_from_list(scratch), xa_air_ra_map_from_list(fp), xa_air_ra_map_from_list(fpsave), xa_air_ra_map_from_list(pinned), xa_air_ra_map_from_list(reserved), xa_append_fast(scratch, root), xa_append_fast(scratch, rawsave), xa_append_fast(fp, fpsave), xa_append_fast(scratch, fp)]
+
+# Accessor for the target architecture name (e.g. `"x86-64"` or `"aarch64"`).
+def xa_air_ra_tgt_name(t):
+    return nth(1, True)
+
+# Accessor for callee-saved GPRs scanned as GC roots across safepoints.
+def xa_air_ra_tgt_root(t):
+    return nth(2, True)
+
+# Accessor for callee-saved GPRs reserved for raw non-GC integers across calls/safepoints.
+def xa_air_ra_tgt_rawsave(t):
+    return nth(3, True)
+
+# Accessor for caller-saved GPRs clobbered across calls and safepoints.
+def xa_air_ra_tgt_scratch(t):
+    return nth(4, True)
+
+# Accessor for caller-saved FP/SIMD registers clobbered across calls and safepoints.
+def xa_air_ra_tgt_fp(t):
+    return nth(5, True)
+
+# Accessor for callee-saved FP registers preserved across calls and safepoints.
+def xa_air_ra_tgt_fpsave(t):
+    return nth(6, True)
+
+# Accessor for ABI/runtime-pinned registers (e.g. heap/frame/stack pointers) never allocatable.
+def xa_air_ra_tgt_pinned(t):
+    return nth(7, True)
+
+# Accessor for dedicated scratch registers reserved for parallel-copy cycle breaking and fixups.
+def xa_air_ra_tgt_reserved(t):
+    return nth(8, True)
+
+# Accessor for the target's minimum stack frame alignment in bytes (8 on x86-64, 16 on AArch64).
+def xa_air_ra_tgt_stack_align(t):
+    return nth(9, True)
+
+# Accessor for the ordered integer ABI argument registers used when lowering call uses.
+def xa_air_ra_tgt_args(t):
+    return nth(10, True)
+
+# Accessor for the ordered integer ABI return registers used when lowering call/ret defs.
+def xa_air_ra_tgt_rets(t):
+    return nth(11, True)
+
+# Accessor for the pre-concatenated `scratch + root` register pool for non-crossing GC values.
+def xa_air_ra_tgt_val_unprot(t):
+    return nth(19, True)
+
+# Accessor for the pre-concatenated `scratch + rawsave` register pool for non-crossing raw ints.
+def xa_air_ra_tgt_raw_unprot(t):
+    return nth(20, True)
+
+# Accessor for the pre-concatenated `fp + fpsave` register pool for non-crossing FP values.
+def xa_air_ra_tgt_fp_unprot(t):
+    return nth(21, True)
+
+def xa_air_ra_tgt_all_caller(t):
+    return nth(22, True)
+
+# O(1) predicate testing whether a physical register belongs to the target's GC root class.
+def xa_air_ra_tgt_is_root_p(tgt, r):
+    return xa_sb_has_p(r, nth(12, tgt))
+
+# O(1) predicate testing whether a physical register belongs to the callee-saved raw GPR class.
+def xa_air_ra_tgt_is_rawsave_p(tgt, r):
+    return xa_sb_has_p(r, nth(13, tgt))
+
+# O(1) predicate testing whether a physical register belongs to the caller-saved GPR class.
+def xa_air_ra_tgt_is_scratch_p(tgt, r):
+    return xa_sb_has_p(r, nth(14, tgt))
+
+# O(1) predicate testing whether a physical register belongs to the caller-saved FP/SIMD class.
+def xa_air_ra_tgt_is_fp_p(tgt, r):
+    return xa_sb_has_p(r, nth(15, tgt))
+
+# O(1) predicate testing whether a physical register belongs to the callee-saved FP class.
+def xa_air_ra_tgt_is_fpsave_p(tgt, r):
+    return xa_sb_has_p(r, nth(16, tgt))
+
+# O(1) predicate testing whether a physical register is runtime-pinned and forbidden to RA.
+def xa_air_ra_tgt_is_pinned_p(tgt, r):
+    return xa_sb_has_p(r, nth(17, tgt))
+
+# O(1) predicate testing whether a physical register is reserved for lowering temporaries.
+def xa_air_ra_tgt_is_reserved_p(tgt, r):
+    return xa_sb_has_p(r, nth(18, tgt))
+
+# Classifies a physical register name into its target register class symbol for legality checks.
+def xa_air_ra_tgt_reg_class(tgt, r):
+    if al_truthy(xa_air_ra_tgt_is_root_p(tgt, r)):
+        return sym("root")
+    elif al_truthy(xa_air_ra_tgt_is_rawsave_p(tgt, r)):
+        return sym("rawsave")
+    elif al_truthy(xa_air_ra_tgt_is_scratch_p(tgt, r)):
+        return sym("scratch")
+    elif al_truthy(xa_air_ra_tgt_is_fp_p(tgt, r)):
+        return sym("fp")
+    elif al_truthy(xa_air_ra_tgt_is_fpsave_p(tgt, r)):
+        return sym("fpsave")
+    elif al_truthy(xa_air_ra_tgt_is_pinned_p(tgt, r)):
+        return sym("pinned")
+    elif al_truthy(xa_air_ra_tgt_is_reserved_p(tgt, r)):
+        return sym("reserved")
+    else:
+        return sym("unknown")
+
+# Defines the x86-64 target register descriptor (root `rbx/r14/r15`, pinned `r12/r13/rbp/rsp`, reserved `r11`).
+def xa_air_ra_target_x64():
+    return xa_air_ra_mk_target("x86-64", ["rbx", "r14", "r15"], None, ["rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10"], ["xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15"], None, ["r12", "r13", "rbp", "rsp"], ["r11"], 8, ["rdi", "rsi", "rdx", "rcx", "r8", "r9"], ["rax", "rdx", "rcx", "r8"])
+
+# Defines the AArch64 target register descriptor (root `x19..x22`, rawsave `x23..x25`, fpsave `d8..d15`, reserved `x16/x17`).
+def xa_air_ra_target_a64():
+    return xa_air_ra_mk_target("aarch64", ["x19", "x20", "x21", "x22"], ["x23", "x24", "x25"], ["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15"], ["d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "d16", "d17", "d18", "d19", "d20", "d21", "d22", "d23", "d24", "d25", "d26", "d27", "d28", "d29"], ["d8", "d9", "d10", "d11", "d12", "d13", "d14", "d15"], ["x26", "x27", "x28", "x29", "x30", "sp", "x18"], ["x16", "x17"], 16, ["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"], ["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"])
+
+# vreg: (list vid name rep-type)
+# Constructs a virtual register record after normalizing its AIR representation type.
+def xa_air_ra_mk_vreg(vid, name, rep_type):
+    return [vid, name, xa_air_ra_norm_rep(rep_type)]
+
+# Accessor for the dense integer virtual register ID.
+def xa_air_ra_vreg_id(v):
+    return nth(0, v)
+
+# Accessor for the source AIR variable name associated with a vreg.
+def xa_air_ra_vreg_name(v):
+    return nth(1, v)
+
+# Accessor for the normalized representation string (`"val"`, `"i64"`, `"f64"`, `"ptr"`, `"b1"`, `"simd"`).
+def xa_air_ra_vreg_rep(v):
+    return nth(2, v)
+
+# use / def operands
+# Constructs an instruction use operand pairing a vreg ID with its register constraint.
+def xa_air_ra_mk_use(vid, constraint):
+    return [sym("use"), vid, constraint]
+
+# Constructs an instruction def operand pairing a vreg ID with its register/tied/early constraint.
+def xa_air_ra_mk_def(vid, constraint):
+    return [sym("def"), vid, constraint]
+
+# Accessor for the vreg ID inside a MIR use or def operand.
+def xa_air_ra_opnd_vid(o):
+    return nth(1, o)
+
+# Accessor for the allocation constraint (`'any`, `'fp`, `'scratch`, `'early`, `(fixed r)`, `(tied i)`) on an operand.
+def xa_air_ra_opnd_con(o):
+    return nth(2, o)
+
+# minst: (list op uses defs clobbers flags)
+# flags bitmask: 1=safepoint, 2=call, 4=flag-def, 8=flag-use,
+#                16=arena-enter, 32=arena-exit, 64=catch-enter, 128=catch-exit
+def xa_air_ra_mk_minst(op, uses, defs, clobbers, flags):
+    return [op, uses, defs, clobbers, flags]
+
+# Accessor for the MIR instruction opcode string.
+def xa_air_ra_minst_op(mi):
+    return nth(0, mi)
+
+# Accessor for the MIR instruction's list of use operands.
+def xa_air_ra_minst_uses(mi):
+    return nth(1, mi)
+
+# Accessor for the MIR instruction's list of def operands.
+def xa_air_ra_minst_defs(mi):
+    return nth(2, mi)
+
+# Accessor for the list of physical registers explicitly clobbered by a MIR instruction.
+def xa_air_ra_minst_clobbers(mi):
+    return nth(3, mi)
+
+# Accessor for the MIR instruction's effect/control bitmask (safepoint, call, flags, arena, catch).
+def xa_air_ra_minst_flags(mi):
+    return nth(4, mi)
+
+# mblk: (list bid name cold-p params minsts succs edge-copies [handler-p])
+# Constructs a standard (non-handler) MIR basic block with its instructions stored as a vector.
+def xa_air_ra_mk_mblk(bid, name, cold_p, params, minsts, succs, edge_copies):
+    return [bid, name, cold_p, params, xa_air_ra_to_vec(minsts), succs, edge_copies]
+
+# Constructs a MIR basic block with an explicit catch-handler flag for must-spill enforcement.
+def xa_air_ra_mk_mblk_h(bid, name, cold_p, handler_p, params, minsts, succs, edge_copies):
+    return [bid, name, cold_p, params, xa_air_ra_to_vec(minsts), succs, edge_copies, handler_p]
+
+# Accessor for the dense integer block ID.
+def xa_air_ra_mblk_id(b):
+    return nth(0, b)
+
+# Accessor for the symbolic/string block label name.
+def xa_air_ra_mblk_name(b):
+    return nth(1, b)
+
+# Accessor for the cold-block attribute used to push slow paths to the end of RPO layout.
+def xa_air_ra_mblk_cold_p(b):
+    return nth(2, b)
+
+# Accessor for the block's SSA parameter vreg IDs.
+def xa_air_ra_mblk_params(b):
+    return nth(3, b)
+
+# Accessor for the block's vector of MIR instructions (including its lowered terminator).
+def xa_air_ra_mblk_minsts(b):
+    return nth(4, b)
+
+# Accessor for the block's sorted successor block IDs (including abnormal catch edges).
+def xa_air_ra_mblk_succs(b):
+    return nth(5, b)
+
+# Accessor for outgoing SSA block-argument parallel copies `((succ-bid ((dst . src) ...)) ...)`.
+def xa_air_ra_mblk_edge_copies(b):
+    return nth(6, b)
+
+# Returns true if the block carries the optional catch-handler flag at index 7.
+def xa_air_ra_mblk_handler_p(b):
+    t7 = tail(tail(tail(tail(tail(tail(tail(b)))))))
+    if pairp(t7):
+        return (not (head(t7) is None))
+    else:
+        return None
+
+# mfn: (list 'ra-mfn name vregs blks has-safepoint has-catch attrs)
+# Constructs a MIR function record with vreg and block vectors plus safepoint/catch summary flags.
+def xa_air_ra_mk_mfn(name, vregs, blks, has_safepoint, has_catch, attrs):
+    return [sym("ra-mfn"), name, xa_air_ra_to_vec(vregs), xa_air_ra_to_vec(blks), has_safepoint, has_catch, attrs]
+
+# Accessor for the MIR function name.
+def xa_air_ra_mfn_name(f):
+    return nth(1, f)
+
+# Accessor for the MIR function's vreg descriptor vector.
+def xa_air_ra_mfn_vregs(f):
+    return nth(2, f)
+
+# Accessor for the MIR function's MIR basic block vector.
+def xa_air_ra_mfn_blks(f):
+    return nth(3, f)
+
+# Accessor for whether the function contains any safepoint (forcing a GC-counted frame).
+def xa_air_ra_mfn_has_safepoint(f):
+    return nth(4, f)
+
+# Accessor for whether the function uses exception catching (forcing full callee-saved preservation).
+def xa_air_ra_mfn_has_catch(f):
+    return nth(5, f)
+
+# Accessor for the function-level AIR attributes propagated onto the MIR function.
+def xa_air_ra_mfn_attrs(f):
+    return nth(6, f)
+
+# Canonicalizes AIR value types (including narrow ints, f32/f64, and vector forms) to allocator rep strings.
+def xa_air_ra_norm_rep(ty):
+    if symbolp(ty):
+        return xa_air_ra_norm_rep(string_downcase(symbol_to_string(ty)))
+    elif stringp(ty):
+        s = string_downcase(ty)
+        if (s == "val"):
+            return "val"
+        elif ((s == "i64") or (s == "i32") or (s == "i16") or (s == "i8")):
+            return "i64"
+        elif ((s == "f64") or (s == "f32")):
+            return "f64"
+        elif (s == "ptr"):
+            return "ptr"
+        elif (s == "b1"):
+            return "b1"
+        elif (s == "simd"):
+            return "simd"
+        else:
+            return "val"
+    elif (pairp(ty) and ((head(ty) == sym("vec")) or (head(ty) == sym("v")))):
+        return "simd"
+    else:
+        return "val"
+
+# Maps a normalized rep string into the allocator's four register/spill classes: `val`, `fp`, `simd`, or `raw-int`.
+def xa_air_ra_rep_kind(rep):
+    nr = xa_air_ra_norm_rep(rep)
+    if (nr == "val"):
+        return sym("val")
+    elif (nr == "f64"):
+        return sym("fp")
+    elif (nr == "simd"):
+        return sym("simd")
+    else:
+        return sym("raw-int")
+
+# AIR -> Mock-MIR Bridge (xa-air-ra-from-air-fn)
+# Assigns dense sequential vreg IDs to ordered AIR variables and builds name-to-vid and vid-to-rep maps.
+def xa_air_ra_bridge_vregs_loop(vars, valtbl, vid, vmap, vrep_m, acc):
+    if (vars is None):
+        return [vmap, vrep_m, xa_air_list_to_vec(reverse(acc))]
+    else:
+        nm = head(vars)
+        ty = xa_air_v_val_type(nm, valtbl)
+        rep = xa_air_ra_norm_rep(("val" if (ty is None) else ty))
+        return xa_air_ra_bridge_vregs_loop(tail(vars), valtbl, al_wrap((vid + 1)), xa_sb_put(nm, vid, vmap), xa_sb_put(vid, rep, vrep_m), cons(xa_air_ra_mk_vreg(vid, nm, rep), acc))
+
+# Maps every AIR block label name to its dense integer block ID.
+def xa_air_ra_bridge_blk_map_loop(blocks, i, n, bmap):
+    if (i >= n):
+        return bmap
+    else:
+        blk = xa_air_v_blk_at(blocks, i)
+        bname = xa_air_blk_name(blk)
+        return xa_air_ra_bridge_blk_map_loop(blocks, al_wrap((i + 1)), n, xa_sb_put(bname, i, bmap))
+
+# Resolves an AIR block's formal parameter names to their assigned MIR vreg IDs.
+def xa_air_ra_bridge_param_vids(params, vmap, acc):
+    if (params is None):
+        return reverse(acc)
+    else:
+        nm = xa_air_v_param_name(head(params))
+        vid = xa_sb_get_val(nm, vmap)
+        return xa_air_ra_bridge_param_vids(tail(params), vmap, (acc if (vid is None) else cons(vid, acc)))
+
+# Builds a block-indexed vector of formal parameter vreg ID lists for edge-copy construction.
+def xa_air_ra_bridge_blk_param_vids_loop(blocks, i, n, vmap, acc):
+    if (i >= n):
+        return xa_air_list_to_vec(reverse(acc))
+    else:
+        blk = xa_air_v_blk_at(blocks, i)
+        return xa_air_ra_bridge_blk_param_vids_loop(blocks, al_wrap((i + 1)), n, vmap, cons(xa_air_ra_bridge_param_vids(xa_air_blk_params(blk), vmap, None), acc))
+
+# Classifies high-level AIR heap/runtime ops that may trigger GC and therefore act as safepoints.
+def xa_air_ra_bridge_is_h_gc_op_p(opstr):
+    return ((opstr == "h.cons") or ((opstr == "h.vec.new") or ((opstr == "h.vec.set") or ((opstr == "h.vec.set.reuse") or ((opstr == "h.map.put") or ((opstr == "h.map.put.reuse") or ((opstr == "h.rev.reuse") or ((opstr == "h.str.cat") or ((opstr == "h.struct.new") or ((opstr == "h.clo.new") or ((opstr == "h.f64.box") or ((opstr == "h.add") or ((opstr == "h.sub") or ((opstr == "h.mul") or ((opstr == "h.div") or ((opstr == "h.mod") or ((opstr == "h.equal") or ((opstr == "l.alloc") or ((opstr == "l.alloc.fill") or ((opstr == "h.car") or ((opstr == "h.cdr") or ((opstr == "h.vec.ref") or ((opstr == "h.map.get") or (opstr == "h.catch.exit"))))))))))))))))))))))))
+
+# Classifies AIR comparison and overflow-arithmetic ops that define hardware condition flags.
+def xa_air_ra_bridge_is_flag_def_op_p(opstr):
+    return ((opstr == "l.add.ovf") or ((opstr == "l.sub.ovf") or ((opstr == "l.mul.ovf") or ((opstr == "l.add.c") or ((opstr == "l.sub.c") or ((opstr == "l.eq") or ((opstr == "l.ne") or ((opstr == "l.lt") or ((opstr == "l.le") or ((opstr == "l.gt") or ((opstr == "l.ge") or ((opstr == "l.ult") or ((opstr == "l.ule") or ((opstr == "l.ugt") or ((opstr == "l.uge") or ((opstr == "l.fcmp") or ((opstr == "h.is") or ((opstr == "h.null?") or ((opstr == "h.lt") or ((opstr == "h.le") or ((opstr == "h.gt") or ((opstr == "h.ge") or ((opstr == "h.eq") or (opstr == "h.ne"))))))))))))))))))))))))
+
+# Classifies AIR binary ops lowered to destructive two-address x86-64 instructions needing a tied def.
+def xa_air_ra_bridge_is_x64_2addr_p(opstr):
+    return ((opstr == "l.add") or ((opstr == "l.sub") or ((opstr == "l.and") or ((opstr == "l.or") or ((opstr == "l.xor") or ((opstr == "l.shl") or ((opstr == "l.shr") or ((opstr == "l.sar") or ((opstr == "l.add.ovf") or ((opstr == "l.sub.ovf") or ((opstr == "h.fx.add") or ((opstr == "h.fx.sub") or ((opstr == "h.fx.and") or ((opstr == "h.fx.or") or ((opstr == "h.fx.xor") or ((opstr == "l.fadd") or ((opstr == "l.fsub") or ((opstr == "l.fmul") or (opstr == "l.fdiv")))))))))))))))))))
+
+# Resolves an AIR instruction's destination names to their MIR vreg IDs.
+def xa_air_ra_bridge_dst_vids(dsts, vmap, acc):
+    if (dsts is None):
+        return reverse(acc)
+    else:
+        vid = xa_sb_get_val(xa_air_v_dst_name(head(dsts)), vmap)
+        return xa_air_ra_bridge_dst_vids(tail(dsts), vmap, (acc if (vid is None) else cons(vid, acc)))
+
+# Build uses preserving raw argument positions!
+# For calls: handles closure arg0 (`clo-reg`) + separate GPR vs FP arg register indices.
+def xa_air_ra_bridge_build_uses_raw(raw_args, raw_idx, vmap, vrep_m, opstr, target, call_p, clo_call_p, x64_p, gidx, fidx, acc):
+    if (raw_args is None):
+        return reverse(acc)
+    else:
+        a = head(raw_args)
+        if (not al_eq(xa_air_v_op_tag(a), sym("var"))):
+            return xa_air_ra_bridge_build_uses_raw(tail(raw_args), al_wrap((raw_idx + 1)), vmap, vrep_m, opstr, target, call_p, clo_call_p, x64_p, gidx, fidx, acc)
+        else:
+            vid = xa_sb_get_val(xa_air_v_op_arg1(a), vmap)
+            if (vid is None):
+                return xa_air_ra_bridge_build_uses_raw(tail(raw_args), al_wrap((raw_idx + 1)), vmap, vrep_m, opstr, target, call_p, clo_call_p, x64_p, gidx, fidx, acc)
+            else:
+                rep0 = xa_sb_get_val(vid, vrep_m)
+                rep = ("val" if (rep0 is None) else rep0)
+                rk = xa_air_ra_rep_kind(rep)
+                targs = xa_air_ra_tgt_args(target)
+                tfp = xa_air_ra_tgt_fp(target)
+                clo_reg = ("r10" if al_truthy(x64_p) else "x9")
+                sdiv_p = ((opstr == "l.sdiv") or ((opstr == "l.udiv") or ((opstr == "l.srem") or (opstr == "l.urem"))))
+                mulh_p = ((opstr == "l.mulh") or (opstr == "l.umulh"))
+                shift_p = ((opstr == "l.shl") or ((opstr == "l.shr") or (opstr == "l.sar")))
+                con = ([sym("fixed"), clo_reg] if (al_truthy(clo_call_p) and (raw_idx == 0)) else ((([sym("fixed"), nth(fidx, tfp)] if (fidx < 8) else sym("fp")) if al_eq(rk, sym("fp")) else (sym("fp") if al_eq(rk, sym("simd")) else ([sym("fixed"), nth(gidx, targs)] if (gidx < xa_list_len(targs)) else sym("any")))) if al_truthy(call_p) else ([sym("fixed"), "rax"] if (al_truthy(x64_p) and (al_truthy(sdiv_p) or al_truthy(mulh_p)) and (raw_idx == 0)) else (sym("scratch") if (al_truthy(x64_p) and al_truthy(sdiv_p) and (raw_idx == 1)) else ([sym("fixed"), "rcx"] if (al_truthy(x64_p) and al_truthy(shift_p) and (raw_idx == 1)) else (sym("fp") if (al_eq(rk, sym("fp")) or al_eq(rk, sym("simd"))) else sym("any")))))))
+                gidx1 = (al_wrap((gidx + 1)) if (al_truthy(call_p) and (not (al_truthy(clo_call_p) and (raw_idx == 0))) and (not al_eq(rk, sym("fp"))) and (not al_eq(rk, sym("simd")))) else gidx)
+                fidx1 = (al_wrap((fidx + 1)) if (al_truthy(call_p) and al_eq(rk, sym("fp"))) else fidx)
+                return xa_air_ra_bridge_build_uses_raw(tail(raw_args), al_wrap((raw_idx + 1)), vmap, vrep_m, opstr, target, call_p, clo_call_p, x64_p, gidx1, fidx1, cons(xa_air_ra_mk_use(vid, con), acc))
+
+# Build defs separating GPR vs FP return regs and checking raw arg0 for tied0
+def xa_air_ra_bridge_build_defs(dvids, idx, vrep_m, opstr, target, call_p, ret_p, tied0_ok, x64_p, gidx, fidx, acc):
+    if (dvids is None):
+        return reverse(acc)
+    else:
+        vid = head(dvids)
+        rep0 = xa_sb_get_val(vid, vrep_m)
+        rep = ("val" if (rep0 is None) else rep0)
+        rk = xa_air_ra_rep_kind(rep)
+        trets = xa_air_ra_tgt_rets(target)
+        tfp = xa_air_ra_tgt_fp(target)
+        sdiv_p = ((opstr == "l.sdiv") or (opstr == "l.udiv"))
+        srem_p = ((opstr == "l.srem") or (opstr == "l.urem"))
+        mulh_p = ((opstr == "l.mulh") or (opstr == "l.umulh"))
+        con = ([sym("fixed"), "rax"] if ((idx == 0) and al_truthy(x64_p) and al_truthy(sdiv_p)) else ([sym("fixed"), "rdx"] if ((idx == 0) and al_truthy(x64_p) and (al_truthy(srem_p) or al_truthy(mulh_p))) else ([sym("tied"), 0] if ((idx == 0) and al_truthy(tied0_ok)) else ((([sym("fixed"), nth(fidx, tfp)] if (fidx < 8) else sym("fp")) if al_eq(rk, sym("fp")) else (sym("fp") if al_eq(rk, sym("simd")) else ([sym("fixed"), nth(gidx, trets)] if (gidx < xa_list_len(trets)) else sym("any")))) if (al_truthy(call_p) or al_truthy(ret_p)) else (sym("fp") if (al_eq(rk, sym("fp")) or al_eq(rk, sym("simd"))) else sym("any"))))))
+        gidx1 = (al_wrap((gidx + 1)) if ((al_truthy(call_p) or al_truthy(ret_p)) and (not al_eq(rk, sym("fp"))) and (not al_eq(rk, sym("simd")))) else gidx)
+        fidx1 = (al_wrap((fidx + 1)) if ((al_truthy(call_p) or al_truthy(ret_p)) and al_eq(rk, sym("fp"))) else fidx)
+        return xa_air_ra_bridge_build_defs(tail(dvids), al_wrap((idx + 1)), vrep_m, opstr, target, call_p, ret_p, tied0_ok, x64_p, gidx1, fidx1, cons(xa_air_ra_mk_def(vid, con), acc))
+
+# Checks whether raw argument 0 is a variable operand so x86-64 two-address ops can legally tie def0 to use0.
+def xa_air_ra_bridge_raw_arg0_var_p(raw_args):
+    return (pairp(raw_args) and al_eq(xa_air_v_op_tag(head(raw_args)), sym("var")))
+
+# Lowers one AIR instruction into a MIR instruction with ABI constraints, clobber sets, and effect flags.
+def xa_air_ra_bridge_inst(ins, vmap, vrep_m, target):
+    op = xa_air_inst_op(ins)
+    opstr = str(op)
+    x64_p = (xa_air_ra_tgt_name(target) == "x86-64")
+    raw_args = xa_air_inst_args(ins)
+    def_vids = xa_air_ra_bridge_dst_vids(xa_air_inst_dsts(ins), vmap, None)
+    attrs = xa_air_inst_attrs(ins)
+    call_p = xa_air_v_any_call_op_p(opstr)
+    clo_call_p = ((opstr == "call.clo") or (opstr == "h.mv.call"))
+    ng_attr = xa_air_v_get_attr(attrs, "nogc")
+    aeres = xa_air_v_attr_eff_mask(attrs, 0, None)
+    nogc_call_p = ((opstr == "call.rt") and ((not (ng_attr is None)) and ((not (tail(ng_attr) is None)) and (((tail(aeres) & 28) == 0) and (xa_air_v_has_attr_p(attrs, "safepoint") is None)))))
+    arena_enter_p = (opstr == "h.arena.enter")
+    arena_exit_p = (opstr == "h.arena.exit")
+    catch_enter_p = (opstr == "h.catch.enter")
+    catch_exit_p = (opstr == "h.catch.exit")
+    safepoint_p = al_or(((not al_truthy(nogc_call_p)) if al_truthy(call_p) else None), lambda: (arena_exit_p if al_truthy(arena_exit_p) else (catch_enter_p if al_truthy(catch_enter_p) else (catch_exit_p if al_truthy(catch_exit_p) else xa_air_ra_bridge_is_h_gc_op_p(opstr)))))
+    flag_def_p = xa_air_ra_bridge_is_flag_def_op_p(opstr)
+    flag_use_p = (opstr == "l.select")
+    f0 = (1 if al_truthy(safepoint_p) else 0)
+    f1 = ((f0 | 2) if al_truthy(call_p) else f0)
+    f2 = ((f1 | 4) if al_truthy(flag_def_p) else f1)
+    f3 = ((f2 | 8) if al_truthy(flag_use_p) else f2)
+    f4 = ((f3 | 16) if al_truthy(arena_enter_p) else f3)
+    f5 = ((f4 | 32) if al_truthy(arena_exit_p) else f4)
+    f6 = ((f5 | 64) if al_truthy(catch_enter_p) else f5)
+    flags = ((f6 | 128) if al_truthy(catch_exit_p) else f6)
+    sdiv_p = ((opstr == "l.sdiv") or ((opstr == "l.udiv") or ((opstr == "l.srem") or (opstr == "l.urem"))))
+    mul_clob_p = ((opstr == "l.mulh") or ((opstr == "l.umulh") or ((opstr == "l.mul.ovf") or ((opstr == "h.fx.div") or (opstr == "h.fx.mod")))))
+    sys_p = (opstr == "l.sys")
+    clobbers = (xa_append_fast(xa_air_ra_tgt_scratch(target), xa_air_ra_tgt_fp(target)) if (al_truthy(call_p) or al_truthy(arena_exit_p) or al_truthy(safepoint_p) or al_truthy(arena_enter_p)) else (["rax", "rcx", "r11"] if (al_truthy(x64_p) and al_truthy(sys_p)) else (xa_air_ra_tgt_scratch(target) if al_truthy(sys_p) else (["rax", "rdx"] if (al_truthy(x64_p) and (al_truthy(sdiv_p) or al_truthy(mul_clob_p))) else None))))
+    uses = xa_air_ra_bridge_build_uses_raw(raw_args, 0, vmap, vrep_m, opstr, target, call_p, clo_call_p, x64_p, 0, 0, None)
+    tied0_ok = ((((pairp(uses) and pairp(def_vids)) if al_truthy(xa_air_ra_bridge_raw_arg0_var_p(raw_args)) else None) if al_truthy(xa_air_ra_bridge_is_x64_2addr_p(opstr)) else None) if al_truthy(x64_p) else None)
+    defs = xa_air_ra_bridge_build_defs(def_vids, 0, vrep_m, opstr, target, call_p, None, tied0_ok, x64_p, 0, 0, None)
+    return xa_air_ra_mk_minst(opstr, uses, defs, clobbers, flags)
+
+# Lowers all body instructions of an AIR block into an ordered list of MIR instructions.
+def xa_air_ra_bridge_insts_loop(insts, i, n, vmap, vrep_m, target, acc):
+    if (i >= n):
+        return reverse(acc)
+    else:
+        return xa_air_ra_bridge_insts_loop(insts, al_wrap((i + 1)), n, vmap, vrep_m, target, cons(xa_air_ra_bridge_inst(xa_air_v_inst_at(insts, i), vmap, vrep_m, target), acc))
+
+# Zips successor block parameter vregs with branch variable arguments to form `(dst . src)` edge-copy pairs.
+def xa_air_ra_bridge_edge_pairs(params, args, vmap, acc):
+    if ((params is None) or (args is None)):
+        return reverse(acc)
+    else:
+        pvid = head(params)
+        aop = head(args)
+        if al_eq(xa_air_v_op_tag(aop), sym("var")):
+            vid = xa_sb_get_val(xa_air_v_op_arg1(aop), vmap)
+            if (vid is None):
+                return xa_air_ra_bridge_edge_pairs(tail(params), tail(args), vmap, acc)
+            else:
+                return xa_air_ra_bridge_edge_pairs(tail(params), tail(args), vmap, cons(cons(pvid, vid), acc))
+        else:
+            return xa_air_ra_bridge_edge_pairs(tail(params), tail(args), vmap, acc)
+
+# Extracts successor block IDs and edge-copy lists from branch/switch target operands.
+def xa_air_ra_bridge_blk_refs_loop(xs, bmap, bpvids, vmap, succs_acc, ec_acc):
+    if (xs is None):
+        return cons(reverse(succs_acc), reverse(ec_acc))
+    else:
+        it = head(xs)
+        bref = (xa_air_v_op_arg2(it) if al_eq(xa_air_v_op_tag(it), sym("sw-arm")) else it)
+        if al_eq(xa_air_v_op_tag(bref), sym("blk-ref")):
+            bname = xa_air_v_op_arg1(bref)
+            bargs = xa_air_v_op_arg2(bref)
+            sbid = xa_sb_get_val(bname, bmap)
+            if (sbid is None):
+                return xa_air_ra_bridge_blk_refs_loop(tail(xs), bmap, bpvids, vmap, succs_acc, ec_acc)
+            else:
+                sparams = (al_vec_ref(bpvids, sbid) if (vecp(bpvids) and (sbid < al_len(bpvids))) else None)
+                pairs = xa_air_ra_bridge_edge_pairs(sparams, bargs, vmap, None)
+                return xa_air_ra_bridge_blk_refs_loop(tail(xs), bmap, bpvids, vmap, cons(sbid, succs_acc), (ec_acc if (pairs is None) else cons([sbid, pairs], ec_acc)))
+        else:
+            return xa_air_ra_bridge_blk_refs_loop(tail(xs), bmap, bpvids, vmap, succs_acc, ec_acc)
+
+# Scans block body instructions for `h.case` dispatch ops to collect their target successors and edge copies.
+def xa_air_ra_bridge_hcase_refs_insts(insts, i, n, bmap, bpvids, vmap, succs_acc, ec_acc):
+    if (i >= n):
+        return cons(succs_acc, ec_acc)
+    else:
+        ins = xa_air_v_inst_at(insts, i)
+        opstr = str(xa_air_inst_op(ins))
+        if (opstr == "h.case"):
+            refs = xa_air_ra_bridge_blk_refs_loop(xa_air_inst_args(ins), bmap, bpvids, vmap, None, None)
+            return xa_air_ra_bridge_hcase_refs_insts(insts, al_wrap((i + 1)), n, bmap, bpvids, vmap, xa_append_fast(succs_acc, head(refs)), xa_append_fast(ec_acc, tail(refs)))
+        else:
+            return xa_air_ra_bridge_hcase_refs_insts(insts, al_wrap((i + 1)), n, bmap, bpvids, vmap, succs_acc, ec_acc)
+
+# Compute catch handler targets & active catch stack per block on air-fn
+# Simulates `h.catch.enter`/`h.catch.exit` stack updates across a block and records abnormal edges to active handlers.
+def xa_air_ra_bridge_catch_step_insts(insts, i, n, bmap, cstk, abn_acc, htargets_acc, pushed_full):
+    if (i >= n):
+        return [cstk, abn_acc, htargets_acc]
+    else:
+        ins = xa_air_v_inst_at(insts, i)
+        opstr = str(xa_air_inst_op(ins))
+        if (opstr == "h.catch.enter"):
+            refs = xa_air_ra_bridge_blk_refs_loop(xa_air_inst_args(ins), bmap, [], {}, None, None)
+            hid = (head(head(refs)) if pairp(head(refs)) else None)
+            if (hid is None):
+                return xa_air_ra_bridge_catch_step_insts(insts, al_wrap((i + 1)), n, bmap, cstk, abn_acc, htargets_acc, pushed_full)
+            else:
+                return xa_air_ra_bridge_catch_step_insts(insts, al_wrap((i + 1)), n, bmap, cons(hid, cstk), cons(hid, abn_acc), cons([hid, cstk], htargets_acc), None)
+        elif (opstr == "h.catch.exit"):
+            return xa_air_ra_bridge_catch_step_insts(insts, al_wrap((i + 1)), n, bmap, (tail(cstk) if pairp(cstk) else None), abn_acc, htargets_acc, None)
+        else:
+            call_p = xa_air_v_any_call_op_p(opstr)
+            if (al_truthy(call_p) and pairp(cstk)):
+                if al_truthy(pushed_full):
+                    return xa_air_ra_bridge_catch_step_insts(insts, al_wrap((i + 1)), n, bmap, cstk, abn_acc, htargets_acc, True)
+                else:
+                    return xa_air_ra_bridge_catch_step_insts(insts, al_wrap((i + 1)), n, bmap, cstk, xa_append_fast(cstk, abn_acc), htargets_acc, True)
+            else:
+                return xa_air_ra_bridge_catch_step_insts(insts, al_wrap((i + 1)), n, bmap, cstk, abn_acc, htargets_acc, pushed_full)
+
+# Collects normal CFG successors of an AIR block for forward catch-stack propagation.
+def xa_air_ra_bridge_catch_succs(blocks, blk, bmap):
+    insts = xa_air_blk_insts(blk)
+    term = xa_air_blk_term(blk)
+    hr = xa_air_ra_bridge_hcase_refs_insts(insts, 0, xa_air_v_ninsts(insts), bmap, [], {}, None, None)
+    tr = (cons(None, None) if (term is None) else xa_air_ra_bridge_blk_refs_loop(xa_air_term_args(term), bmap, [], {}, None, None))
+    return xa_air_ra_iset_from_list(xa_append_fast(head(hr), head(tr)))
+
+# Seeds unvisited successor blocks onto the catch-stack BFS worklist with the outgoing catch stack.
+def xa_air_ra_bridge_catch_wl_push(targets, cstk, cstk_in, q, vis):
+    if (targets is None):
+        return [cstk_in, q, vis]
+    else:
+        tb = head(targets)
+        if (not al_truthy(xa_sb_has_p(tb, vis))):
+            return xa_air_ra_bridge_catch_wl_push(tail(targets), cstk, xa_sb_put(tb, cstk, cstk_in), xa_air_ra_q_push(tb, q), xa_sb_put(tb, True, vis))
+        else:
+            return xa_air_ra_bridge_catch_wl_push(tail(targets), cstk, cstk_in, q, vis)
+
+# Enqueues newly discovered catch handler blocks with the enclosing catch stack active before `h.catch.enter`.
+def xa_air_ra_bridge_catch_prop_handlers(htargets, cstk_in, q, vis):
+    if (htargets is None):
+        return [cstk_in, q, vis]
+    else:
+        h = head(htargets)
+        res = xa_air_ra_bridge_catch_wl_push([nth(0, h)], nth(1, h), cstk_in, q, vis)
+        return xa_air_ra_bridge_catch_prop_handlers(tail(htargets), nth(0, res), nth(1, res), nth(2, res))
+
+# Runs forward BFS over the AIR CFG to compute abnormal control-flow edges from throwing blocks to active handlers.
+def xa_air_ra_bridge_catch_wl(q, vis, blocks, bmap, cstk_in, abn_edges_m):
+    if al_truthy(xa_air_ra_q_empty_p(q)):
+        return abn_edges_m
+    else:
+        pop = xa_air_ra_q_pop(q)
+        bid = head(pop)
+        q1 = tail(pop)
+        blk = xa_air_v_blk_at(blocks, bid)
+        insts = xa_air_blk_insts(blk)
+        term = xa_air_blk_term(blk)
+        tm_op = ("" if (term is None) else str(xa_air_term_op(term)))
+        in_h = xa_sb_get(bid, cstk_in)
+        stk0 = (None if (in_h is None) else tail(in_h))
+        sr = xa_air_ra_bridge_catch_step_insts(insts, 0, xa_air_v_ninsts(insts), bmap, stk0, None, None, None)
+        stk1 = nth(0, sr)
+        abn0 = nth(1, sr)
+        htargets = nth(2, sr)
+        abn2 = (xa_append_fast(stk1, abn0) if (pairp(stk1) and (tm_op == "h.catch-ret")) else abn0)
+        abn_m1 = (abn_edges_m if (abn2 is None) else xa_sb_put(bid, xa_air_ra_iset_from_list(abn2), abn_edges_m))
+        succs = xa_air_ra_bridge_catch_succs(blocks, blk, bmap)
+        pr1 = xa_air_ra_bridge_catch_wl_push(succs, stk1, cstk_in, q1, vis)
+        pr2 = xa_air_ra_bridge_catch_prop_handlers(htargets, nth(0, pr1), nth(1, pr1), nth(2, pr1))
+        return xa_air_ra_bridge_catch_wl(nth(1, pr2), nth(2, pr2), blocks, bmap, nth(0, pr2), abn_m1)
+
+# Returns true if any MIR instruction in a list has at least one bit set from the given flags mask.
+def xa_air_ra_bridge_any_flag_p(minsts, mask):
+    if (minsts is None):
+        return None
+    elif (not ((xa_air_ra_minst_flags(head(minsts)) & mask) == 0)):
+        return True
+    else:
+        return xa_air_ra_bridge_any_flag_p(tail(minsts), mask)
+
+# Lowers every AIR block (body, terminator, normal/abnormal successors, edge copies) and tracks function-wide safepoint/catch flags.
+def xa_air_ra_bridge_blocks_loop(blocks, i, n, bmap, bpvids, vmap, vrep_m, abn_edges_m, target, blk_acc, sp_p, catch_p):
+    if (i >= n):
+        return [xa_air_list_to_vec(reverse(blk_acc)), sp_p, catch_p]
+    else:
+        blk = xa_air_v_blk_at(blocks, i)
+        bname = xa_air_blk_name(blk)
+        battrs = xa_air_blk_attrs(blk)
+        cold_p = xa_air_v_has_attr_p(battrs, "cold")
+        handler_p = xa_air_v_has_attr_p(battrs, "handler")
+        params = al_vec_ref(bpvids, i)
+        insts = xa_air_blk_insts(blk)
+        minsts_body = xa_air_ra_bridge_insts_loop(insts, 0, xa_air_v_ninsts(insts), vmap, vrep_m, target, None)
+        tm = xa_air_blk_term(blk)
+        tm_op = str(xa_air_term_op(tm))
+        tm_args = xa_air_term_args(tm)
+        tcall_p = xa_air_v_tailcall_op_p(tm_op)
+        clo_tcall_p = (tm_op == "tailcall.clo")
+        ret_p = (tm_op == "ret")
+        br_p = (tm_op == "br")
+        cret_p = (tm_op == "h.catch-ret")
+        x64_p = (xa_air_ra_tgt_name(target) == "x86-64")
+        tm_uses = xa_air_ra_bridge_build_uses_raw(tm_args, 0, vmap, vrep_m, tm_op, target, (ret_p if al_truthy(ret_p) else tcall_p), clo_tcall_p, x64_p, 0, 0, None)
+        tm_flags = ((8 if al_truthy(br_p) else 0) | (1 if al_truthy(cret_p) else 0))
+        tm_minst = xa_air_ra_mk_minst(tm_op, tm_uses, None, None, tm_flags)
+        minsts = xa_append_fast(minsts_body, [tm_minst])
+        hcase_refs = xa_air_ra_bridge_hcase_refs_insts(insts, 0, xa_air_v_ninsts(insts), bmap, bpvids, vmap, None, None)
+        trefs = xa_air_ra_bridge_blk_refs_loop(tm_args, bmap, bpvids, vmap, None, None)
+        abn_succs = xa_sb_get_val(i, abn_edges_m)
+        succs = xa_air_ra_iset_from_list(xa_append_fast(abn_succs, xa_append_fast(head(hcase_refs), head(trefs))))
+        ecs = xa_append_fast(tail(hcase_refs), tail(trefs))
+        blk_catch = (handler_p if al_truthy(handler_p) else al_or(xa_air_ra_bridge_any_flag_p(minsts, 64), lambda: al_or(xa_air_ra_bridge_any_flag_p(minsts, 128), lambda: cret_p)))
+        blk_sp = (blk_catch if al_truthy(blk_catch) else xa_air_ra_bridge_any_flag_p(minsts, 1))
+        mblk = xa_air_ra_mk_mblk_h(i, bname, cold_p, handler_p, params, minsts, succs, ecs)
+        return xa_air_ra_bridge_blocks_loop(blocks, al_wrap((i + 1)), n, bmap, bpvids, vmap, vrep_m, abn_edges_m, target, cons(mblk, blk_acc), (sp_p if al_truthy(sp_p) else blk_sp), (catch_p if al_truthy(catch_p) else blk_catch))
+
+# Fast pre-check detecting whether any AIR block has the `handler` attribute so non-catching functions skip catch BFS.
+def xa_air_ra_blocks_have_handler_p(blocks, i, n):
+    if (i >= n):
+        return None
+    elif al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(xa_air_v_blk_at(blocks, i)), "handler")):
+        return True
+    else:
+        return xa_air_ra_blocks_have_handler_p(blocks, al_wrap((i + 1)), n)
+
+# Top-level AIR-to-MIR bridge producing a complete `ra-mfn` ready for RPO, liveness, and register allocation.
+def xa_air_ra_from_air_fn(air_fn, target):
+    blocks = xa_air_fn_blocks(air_fn)
+    nblks = xa_air_v_nblks(blocks)
+    valtbl = xa_air_fn_valtbl(air_fn)
+    vars = xa_air_v_ordered_vars(air_fn)
+    vr = xa_air_ra_bridge_vregs_loop(vars, valtbl, 0, {}, {}, None)
+    vmap = nth(0, vr)
+    vrep_m = nth(1, vr)
+    vregs = nth(2, vr)
+    bmap = xa_air_ra_bridge_blk_map_loop(blocks, 0, nblks, {})
+    bpvids = xa_air_ra_bridge_blk_param_vids_loop(blocks, 0, nblks, vmap, None)
+    abn_edges_m = ({} if ((nblks == 0) or (not al_truthy(xa_air_ra_blocks_have_handler_p(blocks, 0, nblks)))) else xa_air_ra_bridge_catch_wl(xa_air_ra_q_push(0, cons(None, None)), xa_sb_put(0, True, {}), blocks, bmap, xa_sb_put(0, None, {}), {}))
+    bres = xa_air_ra_bridge_blocks_loop(blocks, 0, nblks, bmap, bpvids, vmap, vrep_m, abn_edges_m, target, None, None, None)
+    return xa_air_ra_mk_mfn(xa_air_fn_name(air_fn), vregs, nth(0, bres), nth(1, bres), nth(2, bres), xa_air_fn_attrs(air_fn))
+
+# Sliding-window substring search helper used to match cold block naming heuristics.
+def xa_air_ra_str_has_loop(hay, needle, i, lim, nl):
+    if (i > lim):
+        return None
+    elif (al_sub(hay, i, al_wrap((i + nl))) == needle):
+        return True
+    else:
+        return xa_air_ra_str_has_loop(hay, needle, al_wrap((i + 1)), lim, nl)
+
+# Returns true if `needle` occurs anywhere inside `hay`.
+def xa_air_ra_str_has_p(hay, needle):
+    lh = al_len(hay)
+    ln = al_len(needle)
+    if (lh < ln):
+        return None
+    else:
+        return xa_air_ra_str_has_loop(hay, needle, 0, al_wrap((lh - ln)), ln)
+
+# Heuristically identifies cold blocks (cold/handler attr, trap/tailcall terminator, or slow/err/oob label) to defer in layout.
+def xa_air_ra_rpo_cold_blk_p(blk):
+    return al_or(xa_air_ra_mblk_cold_p(blk), lambda: al_or(xa_air_ra_mblk_handler_p(blk), lambda: (lambda minsts: (lambda nm: (lambda tm_op: al_or(xa_air_v_tailcall_op_p(tm_op), lambda: (True if (tm_op == "trap") else (lambda low: al_or(xa_air_ra_str_has_p(low, "slow"), lambda: al_or(xa_air_ra_str_has_p(low, "err"), lambda: al_or(xa_air_ra_str_has_p(low, "trap"), lambda: al_or(xa_air_ra_str_has_p(low, "oob"), lambda: xa_air_ra_str_has_p(low, "fail"))))))(string_downcase(str(xa_air_ra_mblk_name(blk)))))))((xa_air_ra_minst_op(al_vec_ref(minsts, al_wrap((nm - 1)))) if (nm > 0) else "")))(al_len(minsts)))(xa_air_ra_mblk_minsts(blk))))
+
+# Orders DFS successors with cold blocks pushed first so reverse postorder places hot paths before cold paths.
+def xa_air_ra_rpo_split_succs(succs, blks, hot_acc, cold_acc):
+    if (succs is None):
+        return xa_append_fast(reverse(cold_acc), reverse(hot_acc))
+    else:
+        s = head(succs)
+        cold_p = ((xa_air_ra_rpo_cold_blk_p(al_vec_ref(blks, s)) if (s < al_len(blks)) else None) if (s >= 0) else None)
+        if al_truthy(cold_p):
+            return xa_air_ra_rpo_split_succs(tail(succs), blks, hot_acc, cons(s, cold_acc))
+        else:
+            return xa_air_ra_rpo_split_succs(tail(succs), blks, cons(s, hot_acc), cold_acc)
+
+# Iterative explicit-stack DFS building reverse postorder over reachable CFG blocks.
+def xa_air_ra_rpo_dfs_loop(stk, blks, nblks, vis, rpo):
+    if (stk is None):
+        return cons(vis, rpo)
+    else:
+        top = head(stk)
+        rem_stk = tail(stk)
+        bid = head(top)
+        rem_succs = tail(top)
+        if (rem_succs is None):
+            return xa_air_ra_rpo_dfs_loop(rem_stk, blks, nblks, vis, cons(bid, rpo))
+        else:
+            s = head(rem_succs)
+            nstk = cons(cons(bid, tail(rem_succs)), rem_stk)
+            if ((s >= 0) and (s < nblks) and (not al_truthy(xa_sb_has_p(s, vis)))):
+                ssuccs = xa_air_ra_rpo_split_succs(xa_air_ra_mblk_succs(al_vec_ref(blks, s)), blks, None, None)
+                return xa_air_ra_rpo_dfs_loop(cons(cons(s, ssuccs), nstk), blks, nblks, xa_sb_put(s, True, vis), rpo)
+            else:
+                return xa_air_ra_rpo_dfs_loop(nstk, blks, nblks, vis, rpo)
+
+# Appends RPO traversals of any unreachable blocks after reachable blocks so every block gets a linear span.
+def xa_air_ra_rpo_unreached_loop(i, nblks, blks, vis, acc):
+    if (i >= nblks):
+        return acc
+    elif (not al_truthy(xa_sb_has_p(i, vis))):
+        ssuccs = xa_air_ra_rpo_split_succs(xa_air_ra_mblk_succs(al_vec_ref(blks, i)), blks, None, None)
+        res = xa_air_ra_rpo_dfs_loop([cons(i, ssuccs)], blks, nblks, xa_sb_put(i, True, vis), None)
+        return xa_air_ra_rpo_unreached_loop(al_wrap((i + 1)), nblks, blks, head(res), xa_append_fast(acc, tail(res)))
+    else:
+        return xa_air_ra_rpo_unreached_loop(al_wrap((i + 1)), nblks, blks, vis, acc)
+
+# Stable partition separating non-cold blocks ahead of explicitly `cold`-marked blocks.
+def xa_air_ra_rpo_partition_cold(order, blks, hot_acc, cold_acc):
+    if (order is None):
+        return xa_append_fast(reverse(hot_acc), reverse(cold_acc))
+    else:
+        bid = head(order)
+        cold_p = xa_air_ra_mblk_cold_p(al_vec_ref(blks, bid))
+        if al_truthy(cold_p):
+            return xa_air_ra_rpo_partition_cold(tail(order), blks, hot_acc, cons(bid, cold_acc))
+        else:
+            return xa_air_ra_rpo_partition_cold(tail(order), blks, cons(bid, hot_acc), cold_acc)
+
+# Computes the linear block order for interval numbering with entry block 0 first and cold/unreachable blocks last.
+def xa_air_ra_rpo_order(mfn):
+    blks = xa_air_ra_mfn_blks(mfn)
+    nblks = al_len(blks)
+    if (nblks == 0):
+        return None
+    else:
+        s0 = xa_air_ra_rpo_split_succs(xa_air_ra_mblk_succs(blks[0]), blks, None, None)
+        res0 = xa_air_ra_rpo_dfs_loop([cons(0, s0)], blks, nblks, xa_sb_put(0, True, {}), None)
+        reach_rpo = tail(res0)
+        all_rpo = xa_air_ra_rpo_unreached_loop(1, nblks, blks, head(res0), reach_rpo)
+        return all_rpo
+
+# Extracts all vreg IDs from a MIR operand list for per-block use/def scanning.
+def xa_air_ra_liv_opnds_vids(opnds, acc):
+    if (opnds is None):
+        return acc
+    else:
+        return xa_air_ra_liv_opnds_vids(tail(opnds), cons(xa_air_ra_opnd_vid(head(opnds)), acc))
+
+# Records upward-exposed uses (vregs read before being defined earlier in the same block).
+def xa_air_ra_liv_scan_uses(uvids, def_m, use_m, use_acc):
+    if (uvids is None):
+        return cons(use_m, use_acc)
+    else:
+        v = head(uvids)
+        if ((not al_truthy(xa_sb_has_p(v, def_m))) and (not al_truthy(xa_sb_has_p(v, use_m)))):
+            return xa_air_ra_liv_scan_uses(tail(uvids), def_m, xa_sb_put(v, True, use_m), cons(v, use_acc))
+        else:
+            return xa_air_ra_liv_scan_uses(tail(uvids), def_m, use_m, use_acc)
+
+# Records vregs defined within a block so later uses in the block are not marked upward-exposed.
+def xa_air_ra_liv_scan_defs(dvids, def_m, def_acc):
+    if (dvids is None):
+        return cons(def_m, def_acc)
+    else:
+        v = head(dvids)
+        if (not al_truthy(xa_sb_has_p(v, def_m))):
+            return xa_air_ra_liv_scan_defs(tail(dvids), xa_sb_put(v, True, def_m), cons(v, def_acc))
+        else:
+            return xa_air_ra_liv_scan_defs(tail(dvids), def_m, def_acc)
+
+# Computes a block's sorted `(use-set . def-set)` summary by scanning its MIR instructions forward.
+def xa_air_ra_liv_blk_ud_insts(minsts, i, n, use_m, def_m, use_acc, def_acc):
+    if (i >= n):
+        return cons(xa_air_ra_iset_from_list(use_acc), xa_air_ra_iset_from_list(def_acc))
+    else:
+        mi = al_vec_ref(minsts, i)
+        uvids = xa_air_ra_liv_opnds_vids(xa_air_ra_minst_uses(mi), None)
+        dvids = xa_air_ra_liv_opnds_vids(xa_air_ra_minst_defs(mi), None)
+        r1 = xa_air_ra_liv_scan_uses(uvids, def_m, use_m, use_acc)
+        r2 = xa_air_ra_liv_scan_defs(dvids, def_m, def_acc)
+        return xa_air_ra_liv_blk_ud_insts(minsts, al_wrap((i + 1)), n, head(r1), head(r2), tail(r1), tail(r2))
+
+# Collects source vreg IDs read by outgoing SSA edge copies on a single CFG edge.
+def xa_air_ra_liv_ec_srcs(pairs, acc):
+    if (pairs is None):
+        return acc
+    else:
+        return xa_air_ra_liv_ec_srcs(tail(pairs), cons(tail(head(pairs)), acc))
+
+# Builds a per-successor map of sorted edge-copy source vreg sets for a block.
+def xa_air_ra_liv_ec_map_loop(ecs, ec_map):
+    if (ecs is None):
+        return ec_map
+    else:
+        e = head(ecs)
+        sbid = nth(0, e)
+        srcs = xa_air_ra_iset_from_list(xa_air_ra_liv_ec_srcs(nth(1, e), None))
+        prev = xa_sb_get_val(sbid, ec_map)
+        merged = (srcs if (prev is None) else xa_air_ra_iset_union(prev, srcs))
+        return xa_air_ra_liv_ec_map_loop(tail(ecs), xa_sb_put(sbid, merged, ec_map))
+
+# Populates reverse CFG predecessor lists so liveness changes propagate backward to predecessors.
+def xa_air_ra_liv_add_preds(succs, bid, nblks, preds_map):
+    if (succs is None):
+        return preds_map
+    else:
+        s = head(succs)
+        if ((s >= 0) and (s < nblks)):
+            cur = xa_sb_get_val(s, preds_map)
+            upd = (cur if al_truthy(xa_air_ra_in_list_p(bid, cur)) else cons(bid, cur))
+            return xa_air_ra_liv_add_preds(tail(succs), bid, nblks, xa_sb_put(s, upd, preds_map))
+        else:
+            return xa_air_ra_liv_add_preds(tail(succs), bid, nblks, preds_map)
+
+# Precomputes per-block use, def, param, edge-copy, and predecessor tables before the general liveness worklist.
+def xa_air_ra_liv_precompute_loop(blks, i, nblks, use_acc, def_acc, param_acc, ec_acc, preds_map):
+    if (i >= nblks):
+        return [xa_air_list_to_vec(reverse(use_acc)), xa_air_list_to_vec(reverse(def_acc)), xa_air_list_to_vec(reverse(param_acc)), xa_air_list_to_vec(reverse(ec_acc)), preds_map]
+    else:
+        blk = al_vec_ref(blks, i)
+        minsts = xa_air_ra_mblk_minsts(blk)
+        ud = xa_air_ra_liv_blk_ud_insts(minsts, 0, al_len(minsts), {}, {}, None, None)
+        p_iset = xa_air_ra_iset_from_list(xa_air_ra_mblk_params(blk))
+        ec_map = xa_air_ra_liv_ec_map_loop(xa_air_ra_mblk_edge_copies(blk), {})
+        pm1 = xa_air_ra_liv_add_preds(xa_air_ra_mblk_succs(blk), i, nblks, preds_map)
+        return xa_air_ra_liv_precompute_loop(blks, al_wrap((i + 1)), nblks, cons(head(ud), use_acc), cons(tail(ud), def_acc), cons(p_iset, param_acc), cons(ec_map, ec_acc), pm1)
+
+# Converts the predecessor adjacency map into a block-indexed vector for O(1) lookup during iteration.
+def xa_air_ra_liv_preds_vec_loop(i, nblks, preds_map, acc):
+    if (i >= nblks):
+        return xa_air_list_to_vec(reverse(acc))
+    else:
+        cur = xa_sb_get_val(i, preds_map)
+        return xa_air_ra_liv_preds_vec_loop(al_wrap((i + 1)), nblks, preds_map, cons((None if (cur is None) else reverse(cur)), acc))
+
+# Enqueues predecessor blocks onto the liveness FIFO queue while deduplicating via `in-wl`.
+def xa_air_ra_liv_q_push(bs, q, in_wl):
+    if (bs is None):
+        return cons(q, in_wl)
+    else:
+        b = head(bs)
+        if (not al_truthy(xa_sb_has_p(b, in_wl))):
+            return xa_air_ra_liv_q_push(tail(bs), xa_air_ra_q_push(b, q), xa_sb_put(b, True, in_wl))
+        else:
+            return xa_air_ra_liv_q_push(tail(bs), q, in_wl)
+
+# Evaluates `live-out(B) = U_{S in succs(B)} ((live-in(S) \ params(S)) U ec-srcs(B->S))` on sorted integer sets.
+def xa_air_ra_liv_compute_out(succs, nblks, live_in, param_vec, ec_map, acc):
+    if (succs is None):
+        return acc
+    else:
+        s = head(succs)
+        if ((s >= 0) and (s < nblks)):
+            s_in = xa_sb_get_val(s, live_in)
+            s_params = al_vec_ref(param_vec, s)
+            ec_srcs = xa_sb_get_val(s, ec_map)
+            edge_live = xa_air_ra_iset_union(xa_air_ra_iset_diff(s_in, s_params), ec_srcs)
+            return xa_air_ra_liv_compute_out(tail(succs), nblks, live_in, param_vec, ec_map, xa_air_ra_iset_union(acc, edge_live))
+        else:
+            return xa_air_ra_liv_compute_out(tail(succs), nblks, live_in, param_vec, ec_map, acc)
+
+# Backward chaotic worklist computing sorted-set `live-in`/`live-out` fixpoints with an iteration cap against DoS.
+def xa_air_ra_liv_wl_loop(q, in_wl, blks, nblks, use_vec, def_vec, param_vec, ec_vec, preds_vec, live_in, live_out, iters, max_iters):
+    if al_truthy(xa_air_ra_q_empty_p(q)):
+        return [live_in, live_out, iters, None]
+    elif ((max_iters > 0) and (iters >= max_iters)):
+        return [live_in, live_out, iters, True]
+    else:
+        pop = xa_air_ra_q_pop(q)
+        bid = head(pop)
+        q1 = tail(pop)
+        in_wl1 = map_del(in_wl, bid)
+        blk = al_vec_ref(blks, bid)
+        succs = xa_air_ra_mblk_succs(blk)
+        ec_map = al_vec_ref(ec_vec, bid)
+        new_out = xa_air_ra_liv_compute_out(succs, nblks, live_in, param_vec, ec_map, None)
+        new_in = xa_air_ra_iset_union(al_vec_ref(use_vec, bid), xa_air_ra_iset_diff(new_out, al_vec_ref(def_vec, bid)))
+        old_in = xa_sb_get_val(bid, live_in)
+        old_out = xa_sb_get_val(bid, live_out)
+        live_out1 = (live_out if al_truthy(xa_air_ra_iset_eq_p(old_out, new_out)) else xa_sb_put(bid, new_out, live_out))
+        if al_truthy(xa_air_ra_iset_eq_p(old_in, new_in)):
+            return xa_air_ra_liv_wl_loop(q1, in_wl1, blks, nblks, use_vec, def_vec, param_vec, ec_vec, preds_vec, live_in, live_out1, al_wrap((iters + 1)), max_iters)
+        else:
+            live_in1 = xa_sb_put(bid, new_in, live_in)
+            pr = xa_air_ra_liv_q_push(al_vec_ref(preds_vec, bid), q1, in_wl1)
+            return xa_air_ra_liv_wl_loop(head(pr), tail(pr), blks, nblks, use_vec, def_vec, param_vec, ec_vec, preds_vec, live_in1, live_out1, al_wrap((iters + 1)), max_iters)
+
+# Materializes a block-keyed liveness map into a dense vector indexed by block ID.
+def xa_air_ra_liv_map_to_vec_loop(i, n, m, acc):
+    if (i >= n):
+        return xa_air_list_to_vec(reverse(acc))
+    else:
+        return xa_air_ra_liv_map_to_vec_loop(al_wrap((i + 1)), n, m, cons(xa_sb_get_val(i, m), acc))
+
+# Checks whether every vreg ID fits in `0..59`, enabling the fast 60-bit fixnum bitmask liveness path.
+def xa_air_ra_liv_vregs_bm_ok_p(vregs, i, n):
+    if (i >= n):
+        return True
+    else:
+        vid = xa_air_ra_vreg_id(al_vec_ref(vregs, i))
+        if (numberp(vid) and (vid >= 0) and (vid < 60)):
+            return xa_air_ra_liv_vregs_bm_ok_p(vregs, al_wrap((i + 1)), n)
+        else:
+            return None
+
+# Accumulates upward-exposed uses into a 60-bit bitmask, returning `-1` on out-of-range vreg IDs.
+def xa_air_ra_liv_bm_scan_uses(opnds, def_bm, use_bm):
+    if (opnds is None):
+        return use_bm
+    elif (use_bm < 0):
+        return -1
+    else:
+        v = xa_air_ra_opnd_vid(head(opnds))
+        if ((not numberp(v)) or (v < 0) or (v >= 60)):
+            return -1
+        else:
+            bit = al_wrap((1 << v))
+            if ((def_bm & bit) == 0):
+                return xa_air_ra_liv_bm_scan_uses(tail(opnds), def_bm, (use_bm | bit))
+            else:
+                return xa_air_ra_liv_bm_scan_uses(tail(opnds), def_bm, use_bm)
+
+# Accumulates block definitions into a 60-bit bitmask, returning `-1` on out-of-range vreg IDs.
+def xa_air_ra_liv_bm_scan_defs(opnds, def_bm):
+    if (opnds is None):
+        return def_bm
+    else:
+        v = xa_air_ra_opnd_vid(head(opnds))
+        if ((not numberp(v)) or (v < 0) or (v >= 60)):
+            return -1
+        else:
+            return xa_air_ra_liv_bm_scan_defs(tail(opnds), (def_bm | al_wrap((1 << v))))
+
+# Computes a block's bitmask `(use-bm . def-bm)` pair, bailing out with `nil` if any vreg exceeds 59.
+def xa_air_ra_liv_bm_blk_ud_insts(minsts, i, n, use_bm, def_bm):
+    if (i >= n):
+        return cons(use_bm, def_bm)
+    else:
+        mi = al_vec_ref(minsts, i)
+        ubm = xa_air_ra_liv_bm_scan_uses(xa_air_ra_minst_uses(mi), def_bm, use_bm)
+        if (ubm < 0):
+            return None
+        else:
+            dbm = xa_air_ra_liv_bm_scan_defs(xa_air_ra_minst_defs(mi), def_bm)
+            if (dbm < 0):
+                return None
+            else:
+                return xa_air_ra_liv_bm_blk_ud_insts(minsts, al_wrap((i + 1)), n, ubm, dbm)
+
+# Encodes outgoing edge-copy source vregs into a 60-bit bitmask for the fast liveness path.
+def xa_air_ra_liv_bm_ec_srcs(pairs, acc):
+    if (pairs is None):
+        return acc
+    else:
+        v = tail(head(pairs))
+        if ((not numberp(v)) or (v < 0) or (v >= 60)):
+            return -1
+        else:
+            return xa_air_ra_liv_bm_ec_srcs(tail(pairs), (acc | al_wrap((1 << v))))
+
+# Builds a per-successor map of edge-copy source bitmasks, returning `nil` if fallback to general sets is needed.
+def xa_air_ra_liv_bm_ec_map_loop(ecs, ec_map):
+    if (ecs is None):
+        return ec_map
+    else:
+        e = head(ecs)
+        sbid = nth(0, e)
+        srcs = xa_air_ra_liv_bm_ec_srcs(nth(1, e), 0)
+        if (srcs < 0):
+            return None
+        else:
+            prev = xa_sb_get_val(sbid, ec_map)
+            merged = (srcs if (prev is None) else (prev | srcs))
+            return xa_air_ra_liv_bm_ec_map_loop(tail(ecs), xa_sb_put(sbid, merged, ec_map))
+
+# Precomputes bitmask use/def/param/edge-copy tables and predecessor lists for small-vreg functions.
+def xa_air_ra_liv_bm_precompute_loop(blks, i, nblks, use_acc, def_acc, param_acc, ec_acc, preds_map):
+    if (i >= nblks):
+        return [xa_air_list_to_vec(reverse(use_acc)), xa_air_list_to_vec(reverse(def_acc)), xa_air_list_to_vec(reverse(param_acc)), xa_air_list_to_vec(reverse(ec_acc)), preds_map]
+    else:
+        blk = al_vec_ref(blks, i)
+        minsts = xa_air_ra_mblk_minsts(blk)
+        ud = xa_air_ra_liv_bm_blk_ud_insts(minsts, 0, al_len(minsts), 0, 0)
+        if (ud is None):
+            return None
+        else:
+            p_bm = xa_air_ra_bm_from_list_loop(xa_air_ra_mblk_params(blk), 0)
+            if (p_bm < 0):
+                return None
+            else:
+                ec_map = xa_air_ra_liv_bm_ec_map_loop(xa_air_ra_mblk_edge_copies(blk), {})
+                if (ec_map is None):
+                    return None
+                else:
+                    pm1 = xa_air_ra_liv_add_preds(xa_air_ra_mblk_succs(blk), i, nblks, preds_map)
+                    return xa_air_ra_liv_bm_precompute_loop(blks, al_wrap((i + 1)), nblks, cons(head(ud), use_acc), cons(tail(ud), def_acc), cons(p_bm, param_acc), cons(ec_map, ec_acc), pm1)
+
+# Evaluates `live-out(B)` via O(1) bitwise `andnot`/`or` operations over successor bitmasks.
+def xa_air_ra_liv_bm_compute_out(succs, nblks, live_in, param_vec, ec_map, acc):
+    if (succs is None):
+        return acc
+    else:
+        s = head(succs)
+        if ((s >= 0) and (s < nblks)):
+            s_in0 = xa_sb_get_val(s, live_in)
+            s_in = (0 if (s_in0 is None) else s_in0)
+            s_params = al_vec_ref(param_vec, s)
+            ec0 = xa_sb_get_val(s, ec_map)
+            ec_srcs = (0 if (ec0 is None) else ec0)
+            edge_live = (xa_air_ra_bm_andnot(s_in, s_params) | ec_srcs)
+            return xa_air_ra_liv_bm_compute_out(tail(succs), nblks, live_in, param_vec, ec_map, (acc | edge_live))
+        else:
+            return xa_air_ra_liv_bm_compute_out(tail(succs), nblks, live_in, param_vec, ec_map, acc)
+
+# Enqueues predecessor blocks onto the bitmask liveness queue using either a 60-bit or map worklist membership set.
+def xa_air_ra_liv_bm_q_push(bs, q, in_wl, bm_wl_p):
+    if (bs is None):
+        return cons(q, in_wl)
+    else:
+        b = head(bs)
+        if al_truthy(bm_wl_p):
+            bit = al_wrap((1 << b))
+            if ((in_wl & bit) == 0):
+                return xa_air_ra_liv_bm_q_push(tail(bs), xa_air_ra_q_push(b, q), (in_wl | bit), True)
+            else:
+                return xa_air_ra_liv_bm_q_push(tail(bs), q, in_wl, True)
+        elif (not al_truthy(xa_sb_has_p(b, in_wl))):
+            return xa_air_ra_liv_bm_q_push(tail(bs), xa_air_ra_q_push(b, q), xa_sb_put(b, True, in_wl), None)
+        else:
+            return xa_air_ra_liv_bm_q_push(tail(bs), q, in_wl, None)
+
+# Backward FIFO worklist solving liveness fixpoints using 60-bit integer bitmasks and bounded iterations.
+def xa_air_ra_liv_bm_wl_loop(q, in_wl, bm_wl_p, blks, nblks, use_vec, def_vec, param_vec, ec_vec, preds_vec, live_in, live_out, iters, max_iters):
+    if al_truthy(xa_air_ra_q_empty_p(q)):
+        return [live_in, live_out, iters, None]
+    elif ((max_iters > 0) and (iters >= max_iters)):
+        return [live_in, live_out, iters, True]
+    else:
+        pop = xa_air_ra_q_pop(q)
+        bid = head(pop)
+        q1 = tail(pop)
+        in_wl1 = (xa_air_ra_bm_andnot(in_wl, al_wrap((1 << bid))) if al_truthy(bm_wl_p) else map_del(in_wl, bid))
+        blk = al_vec_ref(blks, bid)
+        succs = xa_air_ra_mblk_succs(blk)
+        ec_map = al_vec_ref(ec_vec, bid)
+        new_out = xa_air_ra_liv_bm_compute_out(succs, nblks, live_in, param_vec, ec_map, 0)
+        new_in = (al_vec_ref(use_vec, bid) | xa_air_ra_bm_andnot(new_out, al_vec_ref(def_vec, bid)))
+        old_in0 = xa_sb_get_val(bid, live_in)
+        old_in = (0 if (old_in0 is None) else old_in0)
+        old_out0 = xa_sb_get_val(bid, live_out)
+        old_out = (0 if (old_out0 is None) else old_out0)
+        live_out1 = (live_out if (old_out == new_out) else xa_sb_put(bid, new_out, live_out))
+        if (old_in == new_in):
+            return xa_air_ra_liv_bm_wl_loop(q1, in_wl1, bm_wl_p, blks, nblks, use_vec, def_vec, param_vec, ec_vec, preds_vec, live_in, live_out1, al_wrap((iters + 1)), max_iters)
+        else:
+            live_in1 = xa_sb_put(bid, new_in, live_in)
+            pr = xa_air_ra_liv_bm_q_push(al_vec_ref(preds_vec, bid), q1, in_wl1, bm_wl_p)
+            return xa_air_ra_liv_bm_wl_loop(head(pr), tail(pr), bm_wl_p, blks, nblks, use_vec, def_vec, param_vec, ec_vec, preds_vec, live_in1, live_out1, al_wrap((iters + 1)), max_iters)
+
+# Decodes each block's converged bitmask back into a canonical sorted integer-set list vector.
+def xa_air_ra_liv_bm_map_to_vec_loop(i, n, m, acc):
+    if (i >= n):
+        return xa_air_list_to_vec(reverse(acc))
+    else:
+        return xa_air_ra_liv_bm_map_to_vec_loop(al_wrap((i + 1)), n, m, cons(xa_air_ra_bm_to_list(xa_sb_get_val(i, m)), acc))
+
+# General unbounded-vreg backward liveness solver using sorted integer sets and a bounded FIFO worklist.
+def xa_air_ra_liveness_general(mfn, order, max_iters):
+    blks = xa_air_ra_mfn_blks(mfn)
+    nblks = al_len(blks)
+    pre = xa_air_ra_liv_precompute_loop(blks, 0, nblks, None, None, None, None, {})
+    use_vec = nth(0, pre)
+    def_vec = nth(1, pre)
+    param_vec = nth(2, pre)
+    ec_vec = nth(3, pre)
+    preds_vec = xa_air_ra_liv_preds_vec_loop(0, nblks, nth(4, pre), None)
+    init_front = reverse(order)
+    init_q = cons(init_front, None)
+    init_in_wl = xa_air_ra_wl_set_loop(init_front, {})
+    eff_max = (max_iters if (numberp(max_iters) and (max_iters > 0)) else al_wrap((nblks * 32)))
+    res = xa_air_ra_liv_wl_loop(init_q, init_in_wl, blks, nblks, use_vec, def_vec, param_vec, ec_vec, preds_vec, {}, {}, 0, eff_max)
+    return [xa_air_ra_liv_map_to_vec_loop(0, nblks, nth(0, res), None), xa_air_ra_liv_map_to_vec_loop(0, nblks, nth(1, res), None), nth(2, res), nth(3, res)]
+
+# Top-level liveness entry point dispatching to the 60-bit bitmask solver when `<= 60` vregs else the general solver.
+def xa_air_ra_liveness(mfn, order, max_iters):
+    blks = xa_air_ra_mfn_blks(mfn)
+    nblks = al_len(blks)
+    vregs = xa_air_ra_mfn_vregs(mfn)
+    nv = al_len(vregs)
+    if (nblks == 0):
+        return [[], [], 0, None]
+    else:
+        bm_pre = (xa_air_ra_liv_bm_precompute_loop(blks, 0, nblks, None, None, None, None, {}) if ((nv <= 60) and al_truthy(xa_air_ra_liv_vregs_bm_ok_p(vregs, 0, nv))) else None)
+        if (bm_pre is None):
+            return xa_air_ra_liveness_general(mfn, order, max_iters)
+        else:
+            use_vec = nth(0, bm_pre)
+            def_vec = nth(1, bm_pre)
+            param_vec = nth(2, bm_pre)
+            ec_vec = nth(3, bm_pre)
+            preds_vec = xa_air_ra_liv_preds_vec_loop(0, nblks, nth(4, bm_pre), None)
+            init_front = reverse(order)
+            init_q = cons(init_front, None)
+            bm_wl_p = (nblks <= 60)
+            init_in_wl = ((lambda b0: (xa_air_ra_wl_set_loop(init_front, {}) if (b0 < 0) else b0))(xa_air_ra_bm_from_list_loop(init_front, 0)) if al_truthy(bm_wl_p) else xa_air_ra_wl_set_loop(init_front, {}))
+            eff_bm_wl_p = (numberp(init_in_wl) if al_truthy(bm_wl_p) else None)
+            eff_max = (max_iters if (numberp(max_iters) and (max_iters > 0)) else al_wrap((nblks * 32)))
+            res = xa_air_ra_liv_bm_wl_loop(init_q, init_in_wl, eff_bm_wl_p, blks, nblks, use_vec, def_vec, param_vec, ec_vec, preds_vec, {}, {}, 0, eff_max)
+            return [xa_air_ra_liv_bm_map_to_vec_loop(0, nblks, nth(0, res), None), xa_air_ra_liv_bm_map_to_vec_loop(0, nblks, nth(1, res), None), nth(2, res), nth(3, res)]
+
+# Accessor for the virtual register ID of a live interval.
+def xa_air_ra_iv_vid(iv):
+    return nth(0, iv)
+
+# Accessor for the normalized representation string of a live interval.
+def xa_air_ra_iv_rep(iv):
+    return nth(1, iv)
+
+# Accessor for the first linear program position where the interval is live (`-1` if unreferenced).
+def xa_air_ra_iv_start(iv):
+    return nth(2, iv)
+
+# Accessor for the last linear program position where the interval is live.
+def xa_air_ra_iv_end(iv):
+    return nth(3, iv)
+
+# Accessor for whether the interval strictly spans at least one GC safepoint position.
+def xa_air_ra_iv_crosses_sp(iv):
+    return nth(4, iv)
+
+# Accessor for whether the interval strictly spans at least one call position.
+def xa_air_ra_iv_crosses_call(iv):
+    return nth(5, iv)
+
+# Accessor for the interval's first fixed physical-register preference hint, or `nil`.
+def xa_air_ra_iv_fixed(iv):
+    return nth(6, iv)
+
+# Accessor for the source vreg ID that this interval prefers to coalesce with for two-address ops.
+def xa_air_ra_iv_tied(iv):
+    return nth(7, iv)
+
+# Accessor for the positive arena region ID where this vreg was defined, used for arena-exit scrubbing.
+def xa_air_ra_iv_arena_born(iv):
+    return nth(8, iv)
+
+# Accessor for whether this vreg must reside in a stack slot (e.g. catch-handler live-in).
+def xa_air_ra_iv_must_spill(iv):
+    return nth(9, iv)
+
+# Accessor for the list of all built live intervals inside an `ra-ivinfo` bundle.
+def xa_air_ra_ivinfo_ivs(info):
+    return nth(1, info)
+
+# Accessor for the list of `(start . end)` hardware condition-flag live ranges.
+def xa_air_ra_ivinfo_flag_ranges(info):
+    return nth(2, info)
+
+# Accessor for the ordered list of linear safepoint instruction positions.
+def xa_air_ra_ivinfo_safepoints(info):
+    return nth(3, info)
+
+# Accessor for the ordered list of linear non-tail call instruction positions.
+def xa_air_ra_ivinfo_calls(info):
+    return nth(4, info)
+
+# Accessor for explicit `(pos . reg-list)` clobber records collected during interval numbering.
+def xa_air_ra_ivinfo_clobbers(info):
+    return nth(5, info)
+
+# Accessor for `(ae-pos res-vids closing-rid)` descriptors driving arena-exit root scrubbing.
+def xa_air_ra_ivinfo_arena_exits(info):
+    return nth(6, info)
+
+# Accessor for the map from block ID to `(blk-start . blk-end)` linear position bounds.
+def xa_air_ra_ivinfo_blk_spans(info):
+    return nth(7, info)
+
+# Accessor for the set map of vregs forced to spill due to catch-handler live-in requirements.
+def xa_air_ra_ivinfo_must_spill_m(info):
+    return nth(8, info)
+
+# Accessor for linear positions where a MIR op illegally clobbers live hardware flags.
+def xa_air_ra_ivinfo_flag_clobs(info):
+    return nth(9, info)
+
+# Assign unique deterministic integer region IDs (1, 2, ...) to each arena-enter site (bid . idx)
+# Packs a `(bid, inst-idx)` arena-enter coordinate into a unique integer map key.
+def xa_air_ra_arena_id_key(bid, idx):
+    return al_wrap((al_wrap((bid * 65536)) + idx))
+
+# Scans one block's instructions and assigns sequential positive region IDs to each `h.arena.enter` site.
+def xa_air_ra_assign_arena_ids_insts(minsts, i, n, bid, next_rid, id_map):
+    if (i >= n):
+        return cons(next_rid, id_map)
+    else:
+        fl = xa_air_ra_minst_flags(al_vec_ref(minsts, i))
+        if (not ((fl & 16) == 0)):
+            return xa_air_ra_assign_arena_ids_insts(minsts, al_wrap((i + 1)), n, bid, al_wrap((next_rid + 1)), xa_sb_put(xa_air_ra_arena_id_key(bid, i), next_rid, id_map))
+        else:
+            return xa_air_ra_assign_arena_ids_insts(minsts, al_wrap((i + 1)), n, bid, next_rid, id_map)
+
+# Assigns deterministic integer arena region IDs across all blocks of a MIR function.
+def xa_air_ra_assign_arena_ids_blks(blks, i, n, next_rid, id_map):
+    if (i >= n):
+        return id_map
+    else:
+        blk = al_vec_ref(blks, i)
+        minsts = xa_air_ra_mblk_minsts(blk)
+        r = xa_air_ra_assign_arena_ids_insts(minsts, 0, al_len(minsts), i, next_rid, id_map)
+        return xa_air_ra_assign_arena_ids_blks(blks, al_wrap((i + 1)), n, head(r), tail(r))
+
+# Forward CFG propagation of explicit arena region stack (list of enclosing rid ints, innermost at car)
+# Steps the enclosing arena region stack through a block's `h.arena.enter` pushes and `h.arena.exit` pops.
+def xa_air_ra_arena_blk_delta_stk(minsts, i, n, bid, id_map, stk):
+    if (i >= n):
+        return stk
+    else:
+        fl = xa_air_ra_minst_flags(al_vec_ref(minsts, i))
+        if (not ((fl & 16) == 0)):
+            rid0 = xa_sb_get_val(xa_air_ra_arena_id_key(bid, i), id_map)
+            rid = (1 if (rid0 is None) else rid0)
+            return xa_air_ra_arena_blk_delta_stk(minsts, al_wrap((i + 1)), n, bid, id_map, cons(rid, stk))
+        elif (not ((fl & 32) == 0)):
+            return xa_air_ra_arena_blk_delta_stk(minsts, al_wrap((i + 1)), n, bid, id_map, (tail(stk) if pairp(stk) else None))
+        else:
+            return xa_air_ra_arena_blk_delta_stk(minsts, al_wrap((i + 1)), n, bid, id_map, stk)
+
+# Propagates a block's exit arena stack to unvisited CFG successors on the BFS queue.
+def xa_air_ra_arena_prop_succs(succs, out_stk, nblks, arena_in, q, vis):
+    if (succs is None):
+        return [arena_in, q, vis]
+    else:
+        s = head(succs)
+        if ((s >= 0) and (s < nblks) and (not al_truthy(xa_sb_has_p(s, vis)))):
+            return xa_air_ra_arena_prop_succs(tail(succs), out_stk, nblks, xa_sb_put(s, out_stk, arena_in), xa_air_ra_q_push(s, q), xa_sb_put(s, True, vis))
+        else:
+            return xa_air_ra_arena_prop_succs(tail(succs), out_stk, nblks, arena_in, q, vis)
+
+# Forward CFG BFS computing each reachable block's entry arena region stack.
+def xa_air_ra_arena_wl_loop(q, vis, blks, nblks, id_map, arena_in):
+    if al_truthy(xa_air_ra_q_empty_p(q)):
+        return arena_in
+    else:
+        pop = xa_air_ra_q_pop(q)
+        bid = head(pop)
+        q1 = tail(pop)
+        blk = al_vec_ref(blks, bid)
+        in_h = xa_sb_get(bid, arena_in)
+        in_stk = (None if (in_h is None) else tail(in_h))
+        minsts = xa_air_ra_mblk_minsts(blk)
+        out_stk = xa_air_ra_arena_blk_delta_stk(minsts, 0, al_len(minsts), bid, id_map, in_stk)
+        res = xa_air_ra_arena_prop_succs(xa_air_ra_mblk_succs(blk), out_stk, nblks, arena_in, q1, vis)
+        return xa_air_ra_arena_wl_loop(nth(1, res), nth(2, res), blks, nblks, id_map, nth(0, res))
+
+# Builds the `(id-map . arena-in)` arena region context needed to tag arena-born vregs and exit sites.
+def xa_air_ra_compute_arena_cfg(blks, order):
+    nblks = al_len(blks)
+    if (nblks == 0):
+        return cons({}, {})
+    else:
+        id_map = xa_air_ra_assign_arena_ids_blks(blks, 0, nblks, 1, {})
+        if (al_len(id_map) == 0):
+            return cons(id_map, {})
+        else:
+            init_q = xa_air_ra_q_push(0, cons(None, None))
+            init_vis = xa_sb_put(0, True, {})
+            arena_in = xa_air_ra_arena_wl_loop(init_q, init_vis, blks, nblks, id_map, xa_sb_put(0, None, {}))
+            return cons(id_map, arena_in)
+
+# Marks non-parameter vregs live-in to any catch handler block as must-spill so unwinding restores them safely.
+def xa_air_ra_compute_must_spill_loop(blks, ord, live_in, m):
+    if (ord is None):
+        return m
+    else:
+        bid = head(ord)
+        blk = al_vec_ref(blks, bid)
+        if al_truthy(xa_air_ra_mblk_handler_p(blk)):
+            lin = al_vec_ref(live_in, bid)
+            ps = xa_air_ra_iset_from_list(xa_air_ra_mblk_params(blk))
+            nonp = xa_air_ra_iset_diff(lin, ps)
+            return xa_air_ra_compute_must_spill_loop(blks, tail(ord), live_in, xa_air_ra_wl_set_loop(nonp, m))
+        else:
+            return xa_air_ra_compute_must_spill_loop(blks, tail(ord), live_in, m)
+
+# Widens a vreg's `[start, end]` linear span to include `pos`, initializing it if first seen.
+def xa_air_ra_iv_extend_span(vid, pos, spans):
+    sp = xa_sb_get_val(vid, spans)
+    if (sp is None):
+        return xa_sb_put(vid, cons(pos, pos), spans)
+    else:
+        s0 = head(sp)
+        e0 = tail(sp)
+        if ((pos >= s0) and (pos <= e0)):
+            return spans
+        else:
+            return xa_sb_put(vid, cons(xa_air_ra_min2(s0, pos), xa_air_ra_max2(e0, pos)), spans)
+
+def xa_air_ra_iv_extend_range(vid, lo, hi, spans):
+    sp = xa_sb_get_val(vid, spans)
+    if (sp is None):
+        return xa_sb_put(vid, cons(lo, hi), spans)
+    else:
+        s0 = head(sp)
+        e0 = tail(sp)
+        if ((s0 <= lo) and (e0 >= hi)):
+            return spans
+        else:
+            return xa_sb_put(vid, cons(xa_air_ra_min2(s0, lo), xa_air_ra_max2(e0, hi)), spans)
+
+def xa_air_ra_iv_extend_vids_range(vids, lo, hi, spans):
+    if (vids is None):
+        return spans
+    else:
+        return xa_air_ra_iv_extend_vids_range(tail(vids), lo, hi, xa_air_ra_iv_extend_range(head(vids), lo, hi, spans))
+
+# Extends linear spans at `pos` for every vreg ID in a list (such as block live-in or live-out sets).
+def xa_air_ra_iv_extend_vids_list(vids, pos, spans):
+    if (vids is None):
+        return spans
+    else:
+        return xa_air_ra_iv_extend_vids_list(tail(vids), pos, xa_air_ra_iv_extend_span(head(vids), pos, spans))
+
+# Extends spans for an instruction's use operands at `ipos` and records first fixed-register preferences.
+def xa_air_ra_iv_extend_uses(uses, ipos, spans, fixed_m):
+    if (uses is None):
+        return cons(spans, fixed_m)
+    else:
+        u = head(uses)
+        vid = xa_air_ra_opnd_vid(u)
+        con = xa_air_ra_opnd_con(u)
+        sp1 = xa_air_ra_iv_extend_span(vid, ipos, spans)
+        fm1 = (xa_sb_put(vid, nth(1, con), fixed_m) if (pairp(con) and al_eq(head(con), sym("fixed")) and (not al_truthy(xa_sb_has_p(vid, fixed_m)))) else fixed_m)
+        return xa_air_ra_iv_extend_uses(tail(uses), ipos, sp1, fm1)
+
+# Extends spans for def operands (at `ipos` for early-clobber, `ipos+1` otherwise) and records fixed, tied, and arena metadata.
+def xa_air_ra_iv_extend_defs(defs, uses, ipos, cur_rid, spans, fixed_m, tied_m, arena_m):
+    if (defs is None):
+        return [spans, fixed_m, tied_m, arena_m]
+    else:
+        d = head(defs)
+        vid = xa_air_ra_opnd_vid(d)
+        con = xa_air_ra_opnd_con(d)
+        dpos = (ipos if al_eq(con, sym("early")) else al_wrap((ipos + 1)))
+        sp1 = xa_air_ra_iv_extend_span(vid, dpos, spans)
+        fm1 = (xa_sb_put(vid, nth(1, con), fixed_m) if (pairp(con) and al_eq(head(con), sym("fixed")) and (not al_truthy(xa_sb_has_p(vid, fixed_m)))) else fixed_m)
+        tm1 = ((lambda uidx: (xa_sb_put(vid, xa_air_ra_opnd_vid(nth(uidx, uses)), tied_m) if (numberp(uidx) and (uidx >= 0) and (uidx < xa_list_len(uses))) else tied_m))(nth(1, con)) if (pairp(con) and al_eq(head(con), sym("tied")) and pairp(tail(con))) else tied_m)
+        am1 = (xa_sb_put(vid, cur_rid, arena_m) if (not (cur_rid is None)) else arena_m)
+        return xa_air_ra_iv_extend_defs(tail(defs), uses, ipos, cur_rid, sp1, fm1, tm1, am1)
+
+# Tags a block's formal parameter vregs with the innermost enclosing arena region ID active on block entry.
+def xa_air_ra_iv_mark_vids_arena(vids, rid, arena_m):
+    if ((vids is None) or (rid is None)):
+        return arena_m
+    else:
+        return xa_air_ra_iv_mark_vids_arena(tail(vids), rid, xa_sb_put(head(vids), rid, arena_m))
+
+# Linearly numbers one block's instructions (2 slots per inst) while tracking spans, flag ranges/clobbers, safepoints, calls, and arena exits.
+def xa_air_ra_iv_walk_insts(minsts, i, n, blk_start, bid, id_map, astk, spans, fixed_m, tied_m, arena_m, flag_open, fr_acc, sp_acc, call_acc, clob_acc, ae_acc, fclob_acc):
+    if (i >= n):
+        blk_end = al_wrap((blk_start + al_wrap((2 * al_wrap((n + 1))))))
+        fr_acc1 = (fr_acc if (flag_open is None) else cons(cons(flag_open, blk_end), fr_acc))
+        return [blk_end, spans, fixed_m, tied_m, arena_m, fr_acc1, sp_acc, call_acc, clob_acc, ae_acc, fclob_acc]
+    else:
+        ipos = al_wrap((blk_start + al_wrap((2 * al_wrap((i + 1))))))
+        mi = al_vec_ref(minsts, i)
+        uses = xa_air_ra_minst_uses(mi)
+        defs = xa_air_ra_minst_defs(mi)
+        clobs = xa_air_ra_minst_clobbers(mi)
+        fl = xa_air_ra_minst_flags(mi)
+        tcall_p = (None if ((fl & 3) == 0) else xa_air_v_tailcall_op_p(xa_air_ra_minst_op(mi)))
+        sp_p = ((not al_truthy(tcall_p)) and (not ((fl & 1) == 0)))
+        call_p = ((not al_truthy(tcall_p)) and (not ((fl & 2) == 0)))
+        fdef_p = (not ((fl & 4) == 0))
+        fuse_p = (not ((fl & 8) == 0))
+        aenter_p = (not ((fl & 16) == 0))
+        aexit_p = (not ((fl & 32) == 0))
+        fclob_acc1 = (cons(ipos, fclob_acc) if ((not (flag_open is None)) and (not al_truthy(fuse_p)) and (al_truthy(fdef_p) or al_truthy(call_p) or al_truthy(xa_air_ra_in_list_p("flags", clobs)))) else fclob_acc)
+        fr_acc1 = (cons(cons(flag_open, ipos), fr_acc) if (al_truthy(fuse_p) and (not (flag_open is None))) else fr_acc)
+        flag_open1 = (ipos if al_truthy(fdef_p) else (None if al_truthy(fuse_p) else flag_open))
+        closing_rid = (head(astk) if (al_truthy(aexit_p) and pairp(astk)) else None)
+        astk_after_exit = (tail(astk) if (al_truthy(aexit_p) and pairp(astk)) else astk)
+        def_rid = (head(astk_after_exit) if pairp(astk_after_exit) else None)
+        ur = xa_air_ra_iv_extend_uses(uses, ipos, spans, fixed_m)
+        sp1 = head(ur)
+        fm1 = tail(ur)
+        dr = xa_air_ra_iv_extend_defs(defs, uses, ipos, def_rid, sp1, fm1, tied_m, arena_m)
+        sp2 = nth(0, dr)
+        fm2 = nth(1, dr)
+        tm2 = nth(2, dr)
+        am2 = nth(3, dr)
+        astk_next = ((lambda rid0: (lambda rid: cons(rid, astk_after_exit))((1 if (rid0 is None) else rid0)))(xa_sb_get_val(xa_air_ra_arena_id_key(bid, i), id_map)) if al_truthy(aenter_p) else astk_after_exit)
+        sp_acc1 = (cons(ipos, sp_acc) if al_truthy(sp_p) else sp_acc)
+        call_acc1 = (cons(ipos, call_acc) if al_truthy(call_p) else call_acc)
+        clob_acc1 = (clob_acc if (clobs is None) else cons(cons(ipos, clobs), clob_acc))
+        ae_acc1 = (cons([ipos, xa_air_ra_liv_opnds_vids(defs, None), closing_rid], ae_acc) if al_truthy(aexit_p) else ae_acc)
+        return xa_air_ra_iv_walk_insts(minsts, al_wrap((i + 1)), n, blk_start, bid, id_map, astk_next, sp2, fm2, tm2, am2, flag_open1, fr_acc1, sp_acc1, call_acc1, clob_acc1, ae_acc1, fclob_acc1)
+
+# Extends each block parameter's span across `[blk-start, blk-start+1]` so parameters cover block entry.
+def xa_air_ra_iv_extend_params(params, blk_start, spans):
+    if (params is None):
+        return spans
+    else:
+        return xa_air_ra_iv_extend_params(tail(params), blk_start, xa_air_ra_iv_extend_range(head(params), blk_start, al_wrap((blk_start + 1)), spans))
+
+# Walks blocks in RPO order to assign linear positions and accumulate interval spans and instruction metadata.
+def xa_air_ra_iv_walk_blks(ord, blks, live_in, live_out, id_map, arena_in, cur_pos, spans, fixed_m, tied_m, arena_m, fr_acc, sp_acc, call_acc, clob_acc, ae_acc, fclob_acc, blk_spans):
+    if (ord is None):
+        return [spans, fixed_m, tied_m, arena_m, reverse(fr_acc), reverse(sp_acc), reverse(call_acc), reverse(clob_acc), reverse(ae_acc), reverse(fclob_acc), blk_spans]
+    else:
+        bid = head(ord)
+        blk = al_vec_ref(blks, bid)
+        blk_start = cur_pos
+        in_vids = al_vec_ref(live_in, bid)
+        out_vids = al_vec_ref(live_out, bid)
+        params = xa_air_ra_mblk_params(blk)
+        minsts = xa_air_ra_mblk_minsts(blk)
+        astk = xa_sb_get_val(bid, arena_in)
+        in_rid = (head(astk) if pairp(astk) else None)
+        sp0 = xa_air_ra_iv_extend_vids_list(in_vids, blk_start, spans)
+        sp1 = xa_air_ra_iv_extend_params(params, blk_start, sp0)
+        am0 = xa_air_ra_iv_mark_vids_arena(params, in_rid, arena_m)
+        wres = xa_air_ra_iv_walk_insts(minsts, 0, al_len(minsts), blk_start, bid, id_map, astk, sp1, fixed_m, tied_m, am0, None, fr_acc, sp_acc, call_acc, clob_acc, ae_acc, fclob_acc)
+        blk_end = nth(0, wres)
+        sp2 = xa_air_ra_iv_extend_vids_list(out_vids, blk_end, nth(1, wres))
+        bs1 = xa_sb_put(bid, cons(blk_start, blk_end), blk_spans)
+        return xa_air_ra_iv_walk_blks(tail(ord), blks, live_in, live_out, id_map, arena_in, blk_end, sp2, nth(2, wres), nth(3, wres), nth(4, wres), nth(5, wres), nth(6, wres), nth(7, wres), nth(8, wres), nth(9, wres), nth(10, wres), bs1)
+
+# Extends back-edge copy destination parameter spans to the loop latch end so loop-carried params stay live across the back-edge.
+def xa_air_ra_iv_extend_ec_dsts(pairs, end_pos, spans):
+    if (pairs is None):
+        return spans
+    else:
+        return xa_air_ra_iv_extend_ec_dsts(tail(pairs), end_pos, xa_air_ra_iv_extend_span(head(head(pairs)), end_pos, spans))
+
+# Handles edge-copy destinations on backward CFG edges (`succ-start <= src-end`) during loop lifetime extension.
+def xa_air_ra_iv_backedge_ecs(ecs, src_end, blk_spans, spans):
+    if (ecs is None):
+        return spans
+    else:
+        e = head(ecs)
+        sbid = nth(0, e)
+        sh = xa_sb_get_val(sbid, blk_spans)
+        if (sh is None):
+            return xa_air_ra_iv_backedge_ecs(tail(ecs), src_end, blk_spans, spans)
+        else:
+            s_start = head(sh)
+            if (s_start <= src_end):
+                return xa_air_ra_iv_backedge_ecs(tail(ecs), src_end, blk_spans, xa_air_ra_iv_extend_ec_dsts(nth(1, e), src_end, spans))
+            else:
+                return xa_air_ra_iv_backedge_ecs(tail(ecs), src_end, blk_spans, spans)
+
+# Extends all vregs live-in to a loop header across the entire linear span `[header-start, latch-end]`.
+def xa_air_ra_iv_backedge_succs(succs, src_end, blk_spans, live_in, spans):
+    if (succs is None):
+        return spans
+    else:
+        sbid = head(succs)
+        sh = xa_sb_get_val(sbid, blk_spans)
+        if (sh is None):
+            return xa_air_ra_iv_backedge_succs(tail(succs), src_end, blk_spans, live_in, spans)
+        else:
+            s_start = head(sh)
+            if (s_start <= src_end):
+                s_in = al_vec_ref(live_in, sbid)
+                return xa_air_ra_iv_backedge_succs(tail(succs), src_end, blk_spans, live_in, xa_air_ra_iv_extend_vids_range(s_in, s_start, src_end, spans))
+            else:
+                return xa_air_ra_iv_backedge_succs(tail(succs), src_end, blk_spans, live_in, spans)
+
+# Closes loop lifetime holes across all blocks in RPO order so linear scan never reuses a loop-live location.
+def xa_air_ra_iv_backedge_loop(ord, blks, blk_spans, live_in, spans):
+    if (ord is None):
+        return spans
+    else:
+        bid = head(ord)
+        blk = al_vec_ref(blks, bid)
+        bh = xa_sb_get_val(bid, blk_spans)
+        src_end = (0 if (bh is None) else tail(bh))
+        __th_1 = spans
+        __th_2 = xa_air_ra_iv_backedge_succs(xa_air_ra_mblk_succs(blk), src_end, blk_spans, live_in, __th_1)
+        __th_3 = xa_air_ra_iv_backedge_ecs(xa_air_ra_mblk_edge_copies(blk), src_end, blk_spans, __th_2)
+        return xa_air_ra_iv_backedge_loop(tail(ord), blks, blk_spans, live_in, __th_3)
+
+# Materializes the final list of interval records with safepoint/call crossing flags via binary search.
+def xa_air_ra_iv_build_list_loop(vregs, i, n, spans, fixed_m, tied_m, arena_m, must_spill_m, sp_vec, call_vec, has_sp, has_call, has_fixed, has_tied, has_arena, has_ms, acc):
+    if (i >= n):
+        return reverse(acc)
+    else:
+        vr = al_vec_ref(vregs, i)
+        vid = xa_air_ra_vreg_id(vr)
+        rep = xa_air_ra_vreg_rep(vr)
+        sph = xa_sb_get_val(vid, spans)
+        s = (-1 if (sph is None) else head(sph))
+        e = (-1 if (sph is None) else tail(sph))
+        cross_sp = (None if ((not al_truthy(has_sp)) or (s < 0)) else xa_air_ra_vec_any_between_p(sp_vec, s, e))
+        cross_call = (None if ((not al_truthy(has_call)) or (s < 0)) else xa_air_ra_vec_any_between_p(call_vec, s, e))
+        fh = (xa_sb_get_val(vid, fixed_m) if al_truthy(has_fixed) else None)
+        th = (xa_sb_get_val(vid, tied_m) if al_truthy(has_tied) else None)
+        ah = (xa_sb_get_val(vid, arena_m) if al_truthy(has_arena) else None)
+        msh = (xa_sb_has_p(vid, must_spill_m) if al_truthy(has_ms) else None)
+        return xa_air_ra_iv_build_list_loop(vregs, al_wrap((i + 1)), n, spans, fixed_m, tied_m, arena_m, must_spill_m, sp_vec, call_vec, has_sp, has_call, has_fixed, has_tied, has_arena, has_ms, cons([vid, rep, s, e, cross_sp, cross_call, fh, th, ah, msh], acc))
+
+# Builds full `ra-ivinfo` (intervals, flag ranges, safepoints, calls, clobbers, arena exits), with a fast single-block bypass.
+def xa_air_ra_build_intervals_core(mfn, order, live_in, live_out, single_blk_p):
+    vregs = xa_air_ra_mfn_vregs(mfn)
+    blks = xa_air_ra_mfn_blks(mfn)
+    acfg = ((lambda minsts0: cons(tail(xa_air_ra_assign_arena_ids_insts(minsts0, 0, al_len(minsts0), 0, 1, {})), {}))(xa_air_ra_mblk_minsts(blks[0])) if al_truthy(single_blk_p) else xa_air_ra_compute_arena_cfg(blks, order))
+    id_map = head(acfg)
+    arena_in = tail(acfg)
+    must_spill_m = ({} if (al_truthy(single_blk_p) or (xa_air_ra_mfn_has_catch(mfn) is None)) else xa_air_ra_compute_must_spill_loop(blks, order, live_in, {}))
+    wres = xa_air_ra_iv_walk_blks(order, blks, live_in, live_out, id_map, arena_in, 0, {}, {}, {}, {}, None, None, None, None, None, None, {})
+    spans0 = nth(0, wres)
+    fixed_m = nth(1, wres)
+    tied_m = nth(2, wres)
+    arena_m = nth(3, wres)
+    fr_list = nth(4, wres)
+    sp_list = nth(5, wres)
+    call_list = nth(6, wres)
+    clob_list = nth(7, wres)
+    ae_list = nth(8, wres)
+    fclob_list = nth(9, wres)
+    blk_spans = nth(10, wres)
+    spans1 = (spans0 if al_truthy(single_blk_p) else xa_air_ra_iv_backedge_loop(order, blks, blk_spans, live_in, spans0))
+    sp_vec = xa_air_list_to_vec(sp_list)
+    call_vec = xa_air_list_to_vec(call_list)
+    ivs = xa_air_ra_iv_build_list_loop(vregs, 0, al_len(vregs), spans1, fixed_m, tied_m, arena_m, must_spill_m, sp_vec, call_vec, (al_len(sp_vec) > 0), (al_len(call_vec) > 0), (al_len(fixed_m) > 0), (al_len(tied_m) > 0), (al_len(arena_m) > 0), (al_len(must_spill_m) > 0), None)
+    return [sym("ra-ivinfo"), ivs, fr_list, sp_list, call_list, clob_list, ae_list, blk_spans, must_spill_m, fclob_list]
+
+# Multi-block interval-construction entry point wrapping `xa-air-ra-build-intervals-core`.
+def xa_air_ra_build_intervals(mfn, order, live_in, live_out):
+    return xa_air_ra_build_intervals_core(mfn, order, live_in, live_out, None)
+
+# Returns true when a parallel-copy location is a stack/memory slot (`gc-slot`, `raw-slot`, `simd-slot`, or `scratch-slot`).
+def xa_air_ra_parcopy_slot_p(loc):
+    return (pairp(loc) and (al_eq(head(loc), sym("gc-slot")) or (al_eq(head(loc), sym("raw-slot")) or (al_eq(head(loc), sym("simd-slot")) or al_eq(head(loc), sym("scratch-slot"))))))
+
+# Prefix-matching helper used to classify FP and SIMD register names.
+def xa_air_ra_parcopy_starts_with_p(s, pfx):
+    ls = al_len(s)
+    lp = al_len(pfx)
+    return ((ls >= lp) and (al_sub(s, 0, lp) == pfx))
+
+# Checks whether an ASCII code point is a decimal digit `'0'..'9'`.
+def xa_air_ra_parcopy_digit_p(cc):
+    return ((cc >= 48) and (cc <= 57))
+
+# Identifies scalar/vector FP register names (`xmm*` on x86-64, `d<digit>*` on AArch64).
+def xa_air_ra_parcopy_fp_reg_p(loc):
+    return (al_or(xa_air_ra_parcopy_starts_with_p(loc, "xmm"), lambda: ((xa_air_ra_parcopy_digit_p(al_at(loc, 1)) if (al_at(loc, 0) == 100) else None) if (al_len(loc) >= 2) else None)) if stringp(loc) else None)
+
+# Identifies 128-bit+ SIMD locations (tagged SIMD slots, `ymm*`/`zmm*`, or AArch64 `q*`/`v*` regs).
+def xa_air_ra_parcopy_simd_loc_p(loc):
+    if pairp(loc):
+        return (al_eq(head(loc), sym("simd-slot")) or (al_eq(head(loc), sym("raw-slot")) and (pairp(tail(tail(loc))) and al_eq(nth(2, loc), sym("simd")))))
+    elif stringp(loc):
+        return al_or(xa_air_ra_parcopy_starts_with_p(loc, "ymm"), lambda: al_or(xa_air_ra_parcopy_starts_with_p(loc, "zmm"), lambda: ((xa_air_ra_parcopy_digit_p(al_at(loc, 1)) if ((al_at(loc, 0) == 113) or (al_at(loc, 0) == 118)) else None) if (al_len(loc) >= 2) else None)))
+    else:
+        return None
+
+# Rejects parallel copies that touch the reserved cycle-break temp register or assign the same destination twice.
+def xa_air_ra_parcopy_validate(copies, tmp_reg, dsts):
+    if (copies is None):
+        return None
+    else:
+        p = head(copies)
+        d = head(p)
+        s = tail(p)
+        if ((d == tmp_reg) or (s == tmp_reg)):
+            return [sym("err"), ("parcopy tmp-reg conflict: " + format_sexp(tmp_reg))]
+        elif al_truthy(xa_sb_has_p(d, dsts)):
+            return [sym("err"), ("parcopy duplicate destination: " + format_sexp(d))]
+        else:
+            return xa_air_ra_parcopy_validate(tail(copies), tmp_reg, xa_sb_put(d, True, dsts))
+
+# Drops trivial `dst == src` identity moves before parallel-copy scheduling.
+def xa_air_ra_parcopy_filter_self(copies, acc):
+    if (copies is None):
+        return reverse(acc)
+    else:
+        p = head(copies)
+        d = head(p)
+        s = tail(p)
+        if (d == s):
+            return xa_air_ra_parcopy_filter_self(tail(copies), acc)
+        else:
+            return xa_air_ra_parcopy_filter_self(tail(copies), cons(p, acc))
+
+# Classifies any location belonging to the unified FP/SIMD register-and-slot partition.
+def xa_air_ra_parcopy_fp_simd_p(loc):
+    return al_or(xa_air_ra_parcopy_simd_loc_p(loc), lambda: xa_air_ra_parcopy_fp_reg_p(loc))
+
+# Checks whether an FP/SIMD copy partition touches any 16-byte SIMD location to select wide scratch temporaries.
+def xa_air_ra_parcopy_has_simd_p(copies):
+    if (copies is None):
+        return None
+    elif (al_truthy(xa_air_ra_parcopy_simd_loc_p(head(head(copies)))) or al_truthy(xa_air_ra_parcopy_simd_loc_p(tail(head(copies))))):
+        return True
+    else:
+        return xa_air_ra_parcopy_has_simd_p(tail(copies))
+
+# Splits parallel copies into initial FP/SIMD and GPR buckets while seeding the set of FP/SIMD-touched locations.
+def xa_air_ra_parcopy_seed(copies, fp_locs, fp_simd_acc, gpr_acc):
+    if (copies is None):
+        return [fp_locs, fp_simd_acc, reverse(gpr_acc)]
+    else:
+        p = head(copies)
+        d = head(p)
+        s = tail(p)
+        if (al_truthy(xa_air_ra_parcopy_fp_simd_p(d)) or al_truthy(xa_air_ra_parcopy_fp_simd_p(s))):
+            return xa_air_ra_parcopy_seed(tail(copies), xa_sb_put(s, True, xa_sb_put(d, True, fp_locs)), cons(p, fp_simd_acc), gpr_acc)
+        else:
+            return xa_air_ra_parcopy_seed(tail(copies), fp_locs, fp_simd_acc, cons(p, gpr_acc))
+
+# Iterates transitive closure over shared slots so any move touching an FP/SIMD-connected slot stays in the FP/SIMD partition.
+def xa_air_ra_parcopy_expand(rem, fp_locs, fp_simd_acc, gpr_acc, changed):
+    if (rem is None):
+        if al_truthy(changed):
+            return xa_air_ra_parcopy_expand(reverse(gpr_acc), fp_locs, fp_simd_acc, None, None)
+        else:
+            return [reverse(gpr_acc), reverse(fp_simd_acc)]
+    else:
+        p = head(rem)
+        d = head(p)
+        s = tail(p)
+        if (al_truthy(xa_sb_has_p(d, fp_locs)) or al_truthy(xa_sb_has_p(s, fp_locs))):
+            return xa_air_ra_parcopy_expand(tail(rem), xa_sb_put(s, True, xa_sb_put(d, True, fp_locs)), cons(p, fp_simd_acc), gpr_acc, True)
+        else:
+            return xa_air_ra_parcopy_expand(tail(rem), fp_locs, fp_simd_acc, cons(p, gpr_acc), changed)
+
+# Partition GPR vs unified FP/SIMD moves (with transitive slot-closure so shared raw-slots stay together)
+def xa_air_ra_parcopy_partition(copies):
+    seeded = xa_air_ra_parcopy_seed(copies, {}, None, None)
+    return xa_air_ra_parcopy_expand(nth(2, seeded), nth(0, seeded), nth(1, seeded), None, None)
+
+# Counts how many pending parallel copies still read each source location to find safe overwrite targets.
+def xa_air_ra_parcopy_src_counts(rem, counts):
+    if (rem is None):
+        return counts
+    else:
+        s = tail(head(rem))
+        c0 = xa_sb_get_val(s, counts)
+        c = (0 if (c0 is None) else c0)
+        return xa_air_ra_parcopy_src_counts(tail(rem), xa_sb_put(s, al_wrap((c + 1)), counts))
+
+# Finds a pending copy whose destination has zero remaining readers so it can be emitted without clobbering live inputs.
+def xa_air_ra_parcopy_find_ready(rem, counts, prev_rev):
+    if (rem is None):
+        return None
+    else:
+        p = head(rem)
+        d = head(p)
+        c0 = xa_sb_get_val(d, counts)
+        c = (0 if (c0 is None) else c0)
+        if (c == 0):
+            return cons(p, xa_rev_prepend(prev_rev, tail(rem)))
+        else:
+            return xa_air_ra_parcopy_find_ready(tail(rem), counts, cons(p, prev_rev))
+
+# Picks a slot-targeted copy within a cycle so x86-64 can break memory cycles via `scratch-slot` instead of starving `r11`.
+def xa_air_ra_parcopy_find_slot_pair(rem):
+    if (rem is None):
+        return None
+    elif al_truthy(xa_air_ra_parcopy_slot_p(head(head(rem)))):
+        return head(rem)
+    else:
+        return xa_air_ra_parcopy_find_slot_pair(tail(rem))
+
+# Redirects all pending copies reading `old-src` to read from the cycle-break temporary `new-src`.
+def xa_air_ra_parcopy_rewrite_src(rem, old_src, new_src, acc):
+    if (rem is None):
+        return reverse(acc)
+    else:
+        p = head(rem)
+        if (tail(p) == old_src):
+            return xa_air_ra_parcopy_rewrite_src(tail(rem), old_src, new_src, cons(cons(head(p), new_src), acc))
+        else:
+            return xa_air_ra_parcopy_rewrite_src(tail(rem), old_src, new_src, cons(p, acc))
+
+# Emit move lowering mem-to-mem via `mem-tmp` (never emitting mem-to-mem directly!)
+def xa_air_ra_parcopy_emit_mov(dst, src, mem_tmp, acc):
+    if (al_truthy(xa_air_ra_parcopy_slot_p(dst)) and al_truthy(xa_air_ra_parcopy_slot_p(src))):
+        return cons([sym("mov"), dst, mem_tmp], cons([sym("mov"), mem_tmp, src], acc))
+    else:
+        return cons([sym("mov"), dst, src], acc)
+
+# Sequentializes a register-class copy partition by emitting ready moves and breaking remaining cycles with bounded steps.
+def xa_air_ra_parcopy_loop(rem, cycle_tmp, mem_tmp, slot_cycle_tmp, steps, max_steps, acc):
+    if (rem is None):
+        return reverse(acc)
+    elif (steps >= max_steps):
+        return [sym("err"), "parcopy iteration cap exceeded"]
+    else:
+        counts = xa_air_ra_parcopy_src_counts(rem, {})
+        ready = xa_air_ra_parcopy_find_ready(rem, counts, None)
+        if (not (ready is None)):
+            p = head(ready)
+            nrem = tail(ready)
+            return xa_air_ra_parcopy_loop(nrem, cycle_tmp, mem_tmp, slot_cycle_tmp, al_wrap((steps + 1)), max_steps, xa_air_ra_parcopy_emit_mov(head(p), tail(p), mem_tmp, acc))
+        else:
+            slot_p = xa_air_ra_parcopy_find_slot_pair(rem)
+            use_slot_break = ((not (slot_p is None)) and (not (slot_cycle_tmp is None)))
+            p0 = (slot_p if al_truthy(use_slot_break) else head(rem))
+            d0 = head(p0)
+            ctmp = (slot_cycle_tmp if al_truthy(use_slot_break) else cycle_tmp)
+            nrem = xa_air_ra_parcopy_rewrite_src(rem, d0, ctmp, None)
+            acc1 = xa_air_ra_parcopy_emit_mov(ctmp, d0, mem_tmp, acc)
+            return xa_air_ra_parcopy_loop(nrem, cycle_tmp, mem_tmp, slot_cycle_tmp, al_wrap((steps + 1)), max_steps, acc1)
+
+# Runs the parallel-copy scheduler on one non-empty class partition with a `4*(N+1)` step bound.
+def xa_air_ra_parcopy_run_part(part, cycle_tmp, mem_tmp, slot_cycle_tmp):
+    if (part is None):
+        return None
+    else:
+        return xa_air_ra_parcopy_loop(part, cycle_tmp, mem_tmp, slot_cycle_tmp, 0, al_wrap((4 * al_wrap((1 + xa_list_len(part))))), None)
+
+# Top-level parallel-copy resolver validating inputs, partitioning GPR vs FP/SIMD copies, and emitting mem-to-mem-free moves.
+def xa_air_ra_resolve_parcopy(copies, tmp_reg):
+    verr = xa_air_ra_parcopy_validate(copies, tmp_reg, {})
+    if (not (verr is None)):
+        return verr
+    else:
+        filtered = xa_air_ra_parcopy_filter_self(copies, None)
+        if (filtered is None):
+            return None
+        else:
+            parts = xa_air_ra_parcopy_partition(filtered)
+            gpr_part = nth(0, parts)
+            fp_simd_part = nth(1, parts)
+            is_a64 = (tmp_reg == "x16")
+            gpr_mem_tmp = ("x17" if al_truthy(is_a64) else tmp_reg)
+            gpr_slot_tmp = (None if al_truthy(is_a64) else [sym("scratch-slot")])
+            r_gpr = xa_air_ra_parcopy_run_part(gpr_part, tmp_reg, gpr_mem_tmp, gpr_slot_tmp)
+            if (pairp(r_gpr) and al_eq(head(r_gpr), sym("err"))):
+                return r_gpr
+            else:
+                has_simd = xa_air_ra_parcopy_has_simd_p(fp_simd_part)
+                fp_cycle_tmp = ([sym("simd-tmp")] if al_truthy(has_simd) else [sym("fp-tmp")])
+                fp_mem_tmp = ([sym("simd-tmp2")] if al_truthy(has_simd) else [sym("fp-tmp2")])
+                r_fp_simd = xa_air_ra_parcopy_run_part(fp_simd_part, fp_cycle_tmp, fp_mem_tmp, None)
+                if (pairp(r_fp_simd) and al_eq(head(r_fp_simd), sym("err"))):
+                    return r_fp_simd
+                else:
+                    return xa_append_fast(r_gpr, r_fp_simd)
+
+# Result record:
+# (list 'ra-result mode target-name loc-map loc-vec counted-p n-gc-slots
+#       saved-roots saved-rawsave saved-fpsave raw-bytes total-frame-bytes
+#       scrub-plan parcopies moves order ivinfo)
+# Accessor for the allocator mode (`'full` or `'fast`) recorded in an `ra-result`.
+def xa_air_ra_res_mode(r):
+    return nth(1, r)
+
+# Accessor for the target architecture name recorded in an `ra-result`.
+def xa_air_ra_res_target_name(r):
+    return nth(2, r)
+
+# Accessor for the vreg-ID-to-location map (physical register or stack slot) in an `ra-result`.
+def xa_air_ra_res_loc_map(r):
+    return nth(3, r)
+
+# Accessor for the dense vreg-index-ordered location vector in an `ra-result`.
+def xa_air_ra_res_loc_vec(r):
+    return nth(4, r)
+
+# Accessor for whether the function requires a GC-counted root frame.
+def xa_air_ra_res_counted_p(r):
+    return nth(5, r)
+
+# Accessor for the total number of GC root slots (saved roots plus GC spills and alignment padding).
+def xa_air_ra_res_n_gc_slots(r):
+    return nth(6, r)
+
+# Accessor for callee-saved root registers (paired with GC slot indices when counted, bare names otherwise).
+def xa_air_ra_res_saved_roots(r):
+    return nth(7, r)
+
+# Accessor for callee-saved raw GPRs that must be preserved in the raw frame area.
+def xa_air_ra_res_saved_rawsave(r):
+    return nth(8, r)
+
+# Accessor for callee-saved FP registers that must be preserved in the raw frame area.
+def xa_air_ra_res_saved_fpsave(r):
+    return nth(9, r)
+
+# Accessor for the aligned byte size of the non-GC raw spill and callee-save frame area.
+def xa_air_ra_res_raw_bytes(r):
+    return nth(10, r)
+
+# Accessor for the aligned total stack frame size (GC header + GC slots + raw area).
+def xa_air_ra_res_total_frame_bytes(r):
+    return nth(11, r)
+
+# Accessor for the per-`h.arena.exit` list of dead root locations to zero before releasing an arena.
+def xa_air_ra_res_scrub_plan(r):
+    return nth(12, r)
+
+# Accessor for the resolved per-edge sequentialized move lists for all CFG block arguments.
+def xa_air_ra_res_parcopies(r):
+    return nth(13, r)
+
+# Accessor for pre/post-instruction constraint fixup, reload, spill, and tied-copy move records.
+def xa_air_ra_res_moves(r):
+    return nth(14, r)
+
+# Accessor for the RPO block order used to linearize and allocate the function.
+def xa_air_ra_res_order(r):
+    return nth(15, r)
+
+# Accessor for the `ra-ivinfo` interval and instruction metadata bundle.
+def xa_air_ra_res_ivinfo(r):
+    return nth(16, r)
+
+# Returns true if a location is a GC-traced stack slot `(gc-slot idx)`.
+def xa_air_ra_gc_slot_p(loc):
+    return (pairp(loc) and al_eq(head(loc), sym("gc-slot")))
+
+# Returns true if a location is an untraced raw stack slot `(raw-slot idx)`.
+def xa_air_ra_raw_slot_p(loc):
+    return (pairp(loc) and al_eq(head(loc), sym("raw-slot")))
+
+# Returns true if a location is either a GC stack slot or a raw stack slot.
+def xa_air_ra_any_slot_p(loc):
+    return al_or(xa_air_ra_gc_slot_p(loc), lambda: xa_air_ra_raw_slot_p(loc))
+
+# Flag-liveness checks:
+# pre-inst moves (reload, fixup-in, tied-copy) at ipos: fstart < ipos <= fend
+# post-inst moves (spill, fixup-out) at dpos: fstart < dpos < fend
+def xa_air_ra_in_flag_pre_p(pos, flag_ranges):
+    if (flag_ranges is None):
+        return None
+    elif al_truthy((lambda fr: ((head(fr) < pos) and (pos <= tail(fr))))(head(flag_ranges))):
+        return True
+    else:
+        return xa_air_ra_in_flag_pre_p(pos, tail(flag_ranges))
+
+# Checks via linear scan whether a post-instruction move at `pos` lies strictly inside any live condition-flag range.
+def xa_air_ra_in_flag_post_p(pos, flag_ranges):
+    if (flag_ranges is None):
+        return None
+    elif al_truthy((lambda fr: ((head(fr) < pos) and (pos < tail(fr))))(head(flag_ranges))):
+        return True
+    else:
+        return xa_air_ra_in_flag_post_p(pos, tail(flag_ranges))
+
+# Advances a sorted flag-range cursor past ranges that ended strictly before `pos` for amortized-O(1) queries.
+def xa_air_ra_advance_fr(pos, frs):
+    if (pairp(frs) and (tail(head(frs)) < pos)):
+        return xa_air_ra_advance_fr(pos, tail(frs))
+    else:
+        return frs
+
+# Fast sorted-cursor flag-liveness test (`fstart < pos <= fend`) for pre-instruction moves.
+def xa_air_ra_in_flag_pre_sorted_p(pos, frs):
+    if (frs is None):
+        return None
+    else:
+        fr = head(frs)
+        if (head(fr) >= pos):
+            return None
+        elif (pos <= tail(fr)):
+            return True
+        else:
+            return xa_air_ra_in_flag_pre_sorted_p(pos, tail(frs))
+
+# Fast sorted-cursor flag-liveness test (`fstart < pos < fend`) for post-instruction moves.
+def xa_air_ra_in_flag_post_sorted_p(pos, frs):
+    if (frs is None):
+        return None
+    else:
+        fr = head(frs)
+        if (head(fr) >= pos):
+            return None
+        elif (pos < tail(fr)):
+            return True
+        else:
+            return xa_air_ra_in_flag_post_sorted_p(pos, tail(frs))
+
+# Build compact clobber structure: (list target call-sp-vec explicit-clob-map)
+# Calls and default safepoints (safepoints without explicit clobbers) share one sorted vector
+# for all scratch+fp regs instead of duplicating & sorting 24+ times per function.
+def xa_air_ra_clob_add_regs(regs, pos, cmap):
+    if (regs is None):
+        return cmap
+    else:
+        r = head(regs)
+        cur = xa_sb_get_val(r, cmap)
+        return xa_air_ra_clob_add_regs(tail(regs), pos, xa_sb_put(r, cons(pos, cur), cmap))
+
+# Records instruction-specific clobber lists and tracks which positions supplied explicit clobbers.
+def xa_air_ra_clob_add_explicit(clob_list, tgt_all, all_ptr, all_pos, cmap, pos_m):
+    if (clob_list is None):
+        return [cmap, pos_m, reverse(all_pos)]
+    else:
+        it = head(clob_list)
+        pos = head(it)
+        regs = tail(it)
+        if ((not (all_ptr is None)) and al_eq(regs, all_ptr)):
+            return xa_air_ra_clob_add_explicit(tail(clob_list), tgt_all, all_ptr, cons(pos, all_pos), cmap, xa_sb_put(pos, True, pos_m))
+        elif (regs == tgt_all):
+            return xa_air_ra_clob_add_explicit(tail(clob_list), tgt_all, regs, cons(pos, all_pos), cmap, xa_sb_put(pos, True, pos_m))
+        else:
+            return xa_air_ra_clob_add_explicit(tail(clob_list), tgt_all, all_ptr, all_pos, xa_air_ra_clob_add_regs(regs, pos, cmap), xa_sb_put(pos, True, pos_m))
+
+# Applies default caller-saved clobbers at safepoints that did not declare an explicit clobber list.
+def xa_air_ra_clob_filter_sps(sps, explicit_pos_m, acc):
+    if (sps is None):
+        return reverse(acc)
+    else:
+        p = head(sps)
+        if al_truthy(xa_sb_has_p(p, explicit_pos_m)):
+            return xa_air_ra_clob_filter_sps(tail(sps), explicit_pos_m, acc)
+        else:
+            return xa_air_ra_clob_filter_sps(tail(sps), explicit_pos_m, cons(p, acc))
+
+def xa_air_ra_strict_asc_loop(xs, prev):
+    if (xs is None):
+        return True
+    elif (head(xs) <= prev):
+        return None
+    else:
+        return xa_air_ra_strict_asc_loop(tail(xs), head(xs))
+
+def xa_air_ra_ensure_iset(xs):
+    if (xs is None):
+        return None
+    elif (tail(xs) is None):
+        return xs
+    elif al_truthy(xa_air_ra_strict_asc_loop(tail(xs), head(xs))):
+        return xs
+    else:
+        return xa_air_ra_iset_from_list(xs)
+
+# Sorts, deduplicates, and converts each register's clobber positions into a binary-searchable vector.
+def xa_air_ra_clob_finalize_regs(regs, cmap, out):
+    if (regs is None):
+        return out
+    else:
+        r = head(regs)
+        h = xa_sb_get_val(r, cmap)
+        if (h is None):
+            return xa_air_ra_clob_finalize_regs(tail(regs), cmap, out)
+        else:
+            sorted = xa_air_ra_iset_from_list(h)
+            return xa_air_ra_clob_finalize_regs(tail(regs), cmap, xa_sb_put(r, xa_air_list_to_vec(sorted), out))
+
+# Builds the per-physical-register sorted clobber position table from calls, safepoints, and explicit clobbers.
+def xa_air_ra_build_clob_map(target, safepoints, calls, clob_list):
+    has_exp = (not (clob_list is None))
+    tgt_all = xa_air_ra_tgt_all_caller(target)
+    er = (xa_air_ra_clob_add_explicit(clob_list, tgt_all, None, None, {}, {}) if al_truthy(has_exp) else [{}, {}, None])
+    exp_raw = nth(0, er)
+    exp_pos_m = nth(1, er)
+    all_pos = nth(2, er)
+    def_sps = (xa_air_ra_clob_filter_sps(safepoints, exp_pos_m, None) if al_truthy(has_exp) else safepoints)
+    csp0 = xa_air_ra_iset_union(xa_air_ra_ensure_iset(calls), xa_air_ra_ensure_iset(def_sps))
+    csp_list = (csp0 if (all_pos is None) else xa_air_ra_iset_union(csp0, xa_air_ra_ensure_iset(all_pos)))
+    csp_vec = (None if (csp_list is None) else xa_air_list_to_vec(csp_list))
+    exp_out = ({} if (al_len(exp_raw) == 0) else xa_air_ra_clob_finalize_regs(map_keys(exp_raw), exp_raw, {}))
+    return [target, csp_vec, exp_out]
+
+# Tests via binary search whether physical register `preg` is clobbered strictly inside live interval `(s, e)`.
+def xa_air_ra_reg_clobbered_p(preg, s, e, clob_map):
+    if (s < 0):
+        return None
+    else:
+        tgt = nth(0, clob_map)
+        csp_v = nth(1, clob_map)
+        exp_m = nth(2, clob_map)
+        if ((not (csp_v is None)) and (al_truthy(xa_air_ra_tgt_is_scratch_p(tgt, preg)) or al_truthy(xa_air_ra_tgt_is_fp_p(tgt, preg))) and al_truthy(xa_air_ra_vec_any_between_p(csp_v, s, e))):
+            return True
+        elif (al_len(exp_m) == 0):
+            return None
+        else:
+            v = xa_sb_get_val(preg, exp_m)
+            if (v is None):
+                return None
+            else:
+                return xa_air_ra_vec_any_between_p(v, s, e)
+
+# Allowed candidate register list for an interval (never pinned, never reserved)
+# Raw values crossing EITHER safepoint OR call cannot live in scratch / fp!
+# When allow-raw-root-p is true (zero safepoints & max-stage==0 guaranteed),
+# tgt-root (rbx/r14/r15 on x64) are saved/restored in raw area and unlocked for raw-int/ptr.
+def xa_air_ra_cand_regs_opt(iv, target, allow_raw_root_p):
+    rk = xa_air_ra_rep_kind(xa_air_ra_iv_rep(iv))
+    sp_p = xa_air_ra_iv_crosses_sp(iv)
+    call_p = xa_air_ra_iv_crosses_call(iv)
+    must_spill = xa_air_ra_iv_must_spill(iv)
+    if al_truthy(must_spill):
+        return None
+    else:
+        protected_p = (sp_p if al_truthy(sp_p) else call_p)
+        if al_eq(rk, sym("val")):
+            if al_truthy(protected_p):
+                return xa_air_ra_tgt_root(target)
+            else:
+                return xa_air_ra_tgt_val_unprot(target)
+        elif al_eq(rk, sym("raw-int")):
+            if al_truthy(protected_p):
+                if al_truthy(allow_raw_root_p):
+                    return xa_append_fast(xa_air_ra_tgt_rawsave(target), xa_air_ra_tgt_root(target))
+                else:
+                    return xa_air_ra_tgt_rawsave(target)
+            elif al_truthy(allow_raw_root_p):
+                return xa_append_fast(xa_air_ra_tgt_raw_unprot(target), xa_air_ra_tgt_root(target))
+            else:
+                return xa_air_ra_tgt_raw_unprot(target)
+        elif al_eq(rk, sym("fp")):
+            if al_truthy(protected_p):
+                return xa_air_ra_tgt_fpsave(target)
+            else:
+                return xa_air_ra_tgt_fp_unprot(target)
+        elif al_eq(rk, sym("simd")):
+            if al_truthy(protected_p):
+                return None
+            else:
+                return xa_air_ra_tgt_fp(target)
+        else:
+            return None
+
+# Returns candidate registers for an interval under default policy (root registers withheld from raw ints).
+def xa_air_ra_cand_regs(iv, target):
+    return xa_air_ra_cand_regs_opt(iv, target, None)
+
+# Returns true if physical register `preg` has no active interval overlapping start position `s`.
+def xa_air_ra_reg_free_at_p(preg, s, active_regs):
+    info = xa_sb_get_val(preg, active_regs)
+    if (info is None):
+        return True
+    else:
+        return (head(info) < s)
+
+# Selects the first candidate register that is both free at `s` and unclobbered across `(s, e)`.
+def xa_air_ra_pick_free_reg(cands, s, e, active_regs, clob_map):
+    if (cands is None):
+        return None
+    else:
+        r = head(cands)
+        if (al_truthy(xa_air_ra_reg_free_at_p(r, s, active_regs)) and (not al_truthy(xa_air_ra_reg_clobbered_p(r, s, e, clob_map)))):
+            return r
+        else:
+            return xa_air_ra_pick_free_reg(tail(cands), s, e, active_regs, clob_map)
+
+# Moves stack slots whose active intervals ended strictly before `s` from the active min-heap to the free-slot heap.
+def xa_air_ra_expire_slots(act_heap, free_heap, s):
+    if ((act_heap is None) or (xa_air_ra_heap_min_key(act_heap) >= s)):
+        return cons(act_heap, free_heap)
+    else:
+        slot = xa_air_ra_heap_min_val(act_heap)
+        return xa_air_ra_expire_slots(xa_air_ra_heap_pop(act_heap), xa_air_ra_heap_push(free_heap, slot, slot), s)
+
+# Allocates the lowest-indexed recycled stack slot available at `s`, or allocates a fresh slot index.
+def xa_air_ra_alloc_slot(act_heap, free_heap, next_idx, s, e):
+    exp = xa_air_ra_expire_slots(act_heap, free_heap, s)
+    act1 = head(exp)
+    free1 = tail(exp)
+    if (not (free1 is None)):
+        slot = xa_air_ra_heap_min_val(free1)
+        free2 = xa_air_ra_heap_pop(free1)
+        act2 = xa_air_ra_heap_push(act1, e, slot)
+        return [slot, act2, free2, next_idx]
+    else:
+        act2 = xa_air_ra_heap_push(act1, e, next_idx)
+        return [next_idx, act2, free1, al_wrap((next_idx + 1))]
+
+# State for linear scan:
+# (list loc-map active-regs gc-act gc-free gc-next raw-act raw-free raw-next raw-sizes)
+# Note: 16-byte SIMD raw slots are tracked separately in raw-sizes (sz=16) vs scalar (sz=8),
+# and we never share a 16-byte raw slot with an 8-byte slot unless sized >= 16; even cleaner:
+# separate raw-free / raw-simd or track max size in raw-sizes!
+# Assigns a GC or raw spill slot (tracking 16-byte SIMD slot sizes) to an interval in the linear-scan state.
+def xa_air_ra_ls_spill_iv(iv, allow_gc_p, st):
+    vid = xa_air_ra_iv_vid(iv)
+    rk = xa_air_ra_rep_kind(xa_air_ra_iv_rep(iv))
+    s = xa_air_ra_iv_start(iv)
+    e = xa_air_ra_iv_end(iv)
+    loc_map = nth(0, st)
+    active_regs = nth(1, st)
+    gc_act = nth(2, st)
+    gc_free = nth(3, st)
+    gc_next = nth(4, st)
+    raw_act = nth(5, st)
+    raw_free = nth(6, st)
+    raw_next = nth(7, st)
+    raw_sizes = nth(8, st)
+    if (al_truthy(allow_gc_p) and al_eq(rk, sym("val"))):
+        ar = xa_air_ra_alloc_slot(gc_act, gc_free, gc_next, s, e)
+        slot = nth(0, ar)
+        loc = [sym("gc-slot"), slot]
+        return [xa_sb_put(vid, loc, loc_map), active_regs, nth(1, ar), nth(2, ar), nth(3, ar), raw_act, raw_free, raw_next, raw_sizes]
+    else:
+        ar = xa_air_ra_alloc_slot(raw_act, raw_free, raw_next, s, e)
+        slot = nth(0, ar)
+        loc = [sym("raw-slot"), slot]
+        sz = (16 if al_eq(rk, sym("simd")) else 8)
+        prev_sz0 = xa_sb_get_val(slot, raw_sizes)
+        prev_sz = (0 if (prev_sz0 is None) else prev_sz0)
+        rs1 = (xa_sb_put(slot, sz, raw_sizes) if (sz > prev_sz) else raw_sizes)
+        return [xa_sb_put(vid, loc, loc_map), active_regs, gc_act, gc_free, gc_next, nth(1, ar), nth(2, ar), nth(3, ar), rs1]
+
+# Evicts the non-fixed interval currently holding `preg` to a fresh spill slot and assigns `preg` to `iv`.
+def xa_air_ra_ls_evict_and_take(iv, preg, allow_gc_p, st):
+    vid = xa_air_ra_iv_vid(iv)
+    e = xa_air_ra_iv_end(iv)
+    loc_map = nth(0, st)
+    active_regs = nth(1, st)
+    gc_act = nth(2, st)
+    gc_free = nth(3, st)
+    gc_next = nth(4, st)
+    raw_act = nth(5, st)
+    raw_free = nth(6, st)
+    raw_next = nth(7, st)
+    raw_sizes = nth(8, st)
+    ah = xa_sb_get_val(preg, active_regs)
+    other_end = head(ah)
+    other_iv = tail(ah)
+    other_vid = xa_air_ra_iv_vid(other_iv)
+    other_rk = xa_air_ra_rep_kind(xa_air_ra_iv_rep(other_iv))
+    if (not (xa_air_ra_iv_fixed(other_iv) is None)):
+        return None
+    elif (al_truthy(allow_gc_p) and al_eq(other_rk, sym("val"))):
+        slot = gc_next
+        oloc = [sym("gc-slot"), slot]
+        gc_act1 = xa_air_ra_heap_push(gc_act, other_end, slot)
+        lm1 = xa_sb_put(other_vid, oloc, xa_sb_put(vid, preg, loc_map))
+        ar1 = xa_sb_put(preg, cons(e, iv), active_regs)
+        return [lm1, ar1, gc_act1, gc_free, al_wrap((gc_next + 1)), raw_act, raw_free, raw_next, raw_sizes]
+    else:
+        slot = raw_next
+        oloc = [sym("raw-slot"), slot]
+        sz = (16 if al_eq(other_rk, sym("simd")) else 8)
+        rs1 = xa_sb_put(slot, sz, raw_sizes)
+        raw_act1 = xa_air_ra_heap_push(raw_act, other_end, slot)
+        lm1 = xa_sb_put(other_vid, oloc, xa_sb_put(vid, preg, loc_map))
+        ar1 = xa_sb_put(preg, cons(e, iv), active_regs)
+        return [lm1, ar1, gc_act, gc_free, gc_next, raw_act1, raw_free, al_wrap((raw_next + 1)), rs1]
+
+# Binds `iv` to physical register `preg` in `loc-map` and updates its active endpoint in `active-regs`.
+def xa_air_ra_ls_assign_reg(iv, preg, st):
+    vid = xa_air_ra_iv_vid(iv)
+    e = xa_air_ra_iv_end(iv)
+    lm1 = xa_sb_put(vid, preg, nth(0, st))
+    ar1 = xa_sb_put(preg, cons(e, iv), nth(1, st))
+    return [lm1, ar1, nth(2, st), nth(3, st), nth(4, st), nth(5, st), nth(6, st), nth(7, st), nth(8, st)]
+
+# Farthest-endpoint eviction heuristic picking the non-fixed, unclobbered active register ending farthest past `e`.
+def xa_air_ra_ls_find_evict_cand(cands, s, e, active_regs, clob_map, best_preg, best_end):
+    if (cands is None):
+        return best_preg
+    else:
+        r = head(cands)
+        info = xa_sb_get_val(r, active_regs)
+        if ((not (info is None)) and (not al_truthy(xa_air_ra_reg_clobbered_p(r, s, e, clob_map)))):
+            oend = head(info)
+            oiv = tail(info)
+            if ((xa_air_ra_iv_fixed(oiv) is None) and (oend > e) and (oend > best_end)):
+                return xa_air_ra_ls_find_evict_cand(tail(cands), s, e, active_regs, clob_map, r, oend)
+            else:
+                return xa_air_ra_ls_find_evict_cand(tail(cands), s, e, active_regs, clob_map, best_preg, best_end)
+        else:
+            return xa_air_ra_ls_find_evict_cand(tail(cands), s, e, active_regs, clob_map, best_preg, best_end)
+
+# Linear-scan allocation step honoring must-spill, fixed hints, tied coalescing, free regs, and farthest-end eviction.
+def xa_air_ra_ls_step(iv, target, clob_map, allow_gc_p, allow_raw_root_p, st):
+    s = xa_air_ra_iv_start(iv)
+    e = xa_air_ra_iv_end(iv)
+    cands = xa_air_ra_cand_regs_opt(iv, target, allow_raw_root_p)
+    fixed = xa_air_ra_iv_fixed(iv)
+    tied = xa_air_ra_iv_tied(iv)
+    must_spill = xa_air_ra_iv_must_spill(iv)
+    active_regs = nth(1, st)
+    loc_map = nth(0, st)
+    if (al_truthy(must_spill) or (cands is None)):
+        return xa_air_ra_ls_spill_iv(iv, allow_gc_p, st)
+    elif (s < 0):
+        return xa_air_ra_ls_assign_reg(iv, head(cands), st)
+    elif ((not (fixed is None)) and al_truthy(xa_air_ra_in_list_p(fixed, cands)) and (not al_truthy(xa_air_ra_reg_clobbered_p(fixed, s, e, clob_map)))):
+        if al_truthy(xa_air_ra_reg_free_at_p(fixed, s, active_regs)):
+            return xa_air_ra_ls_assign_reg(iv, fixed, st)
+        else:
+            alt = xa_air_ra_pick_free_reg(cands, s, e, active_regs, clob_map)
+            if (not (alt is None)):
+                return xa_air_ra_ls_assign_reg(iv, alt, st)
+            else:
+                ev = xa_air_ra_ls_evict_and_take(iv, fixed, allow_gc_p, st)
+                if (not (ev is None)):
+                    return ev
+                else:
+                    return xa_air_ra_ls_spill_iv(iv, allow_gc_p, st)
+    elif ((not (tied is None)) and al_truthy((lambda tloc: ((((not al_truthy(xa_air_ra_reg_clobbered_p(tloc, s, e, clob_map))) if al_truthy(xa_air_ra_reg_free_at_p(tloc, s, active_regs)) else None) if al_truthy(xa_air_ra_in_list_p(tloc, cands)) else None) if stringp(tloc) else None))(xa_sb_get_val(tied, loc_map)))):
+        return xa_air_ra_ls_assign_reg(iv, xa_sb_get_val(tied, loc_map), st)
+    else:
+        reg = xa_air_ra_pick_free_reg(cands, s, e, active_regs, clob_map)
+        if (not (reg is None)):
+            return xa_air_ra_ls_assign_reg(iv, reg, st)
+        else:
+            ev_reg = xa_air_ra_ls_find_evict_cand(cands, s, e, active_regs, clob_map, None, -1)
+            if (not (ev_reg is None)):
+                ev = xa_air_ra_ls_evict_and_take(iv, ev_reg, allow_gc_p, st)
+                if (not (ev is None)):
+                    return ev
+                else:
+                    return xa_air_ra_ls_spill_iv(iv, allow_gc_p, st)
+            else:
+                return xa_air_ra_ls_spill_iv(iv, allow_gc_p, st)
+
+# Drives the linear-scan allocator across all intervals sorted by start position.
+def xa_air_ra_ls_loop(sorted_ivs, target, clob_map, allow_gc_p, allow_raw_root_p, st):
+    if (sorted_ivs is None):
+        return st
+    else:
+        return xa_air_ra_ls_loop(tail(sorted_ivs), target, clob_map, allow_gc_p, allow_raw_root_p, xa_air_ra_ls_step(head(sorted_ivs), target, clob_map, allow_gc_p, allow_raw_root_p, st))
+
+# Collects the set of all physical registers actually assigned to at least one vreg.
+def xa_air_ra_collect_used_regs_map(vregs, i, n, loc_map, used_m):
+    if (i >= n):
+        return used_m
+    else:
+        vid = xa_air_ra_vreg_id(al_vec_ref(vregs, i))
+        loc = xa_sb_get_val(vid, loc_map)
+        if stringp(loc):
+            return xa_air_ra_collect_used_regs_map(vregs, al_wrap((i + 1)), n, loc_map, xa_sb_put(loc, True, used_m))
+        else:
+            return xa_air_ra_collect_used_regs_map(vregs, al_wrap((i + 1)), n, loc_map, used_m)
+
+# Filters a target callee-saved register list down to registers used by the allocation, preserving canonical ABI order.
+def xa_air_ra_filter_ordered_used(regs, used_m, acc):
+    if (regs is None):
+        return reverse(acc)
+    else:
+        r = head(regs)
+        if al_truthy(xa_sb_has_p(r, used_m)):
+            return xa_air_ra_filter_ordered_used(tail(regs), used_m, cons(r, acc))
+        else:
+            return xa_air_ra_filter_ordered_used(tail(regs), used_m, acc)
+
+# Shifts spilled `(gc-slot i)` indices up by `k` to reserve low GC slots `0..k-1` for callee-saved root registers.
+def xa_air_ra_offset_gc_loc_map(vregs, i, n, k, loc_map, acc_m, acc_list):
+    if (i >= n):
+        return cons(acc_m, xa_air_list_to_vec(reverse(acc_list)))
+    else:
+        vid = xa_air_ra_vreg_id(al_vec_ref(vregs, i))
+        loc = xa_sb_get_val(vid, loc_map)
+        nloc = ([sym("gc-slot"), al_wrap((k + nth(1, loc)))] if ((k > 0) and al_truthy(xa_air_ra_gc_slot_p(loc))) else loc)
+        return xa_air_ra_offset_gc_loc_map(vregs, al_wrap((i + 1)), n, k, loc_map, xa_sb_put(vid, nloc, acc_m), cons(nloc, acc_list))
+
+# Post-allocation constraint-lowering pass over every minst (shared by BOTH allocate and allocate-fast!):
+# - Pre-inst: (use vid (fixed preg)) where loc != preg -> (ipos, vid, 'fixup-in, preg, loc, in-fl-pre, 'mov-noflags)
+# - Pre-inst: (use vid any/...) where loc is a slot -> (ipos, vid, 'reload, 'scratch-tmp, loc, in-fl-pre, 'mov-noflags)
+# - Pre-inst: (def dvid (tied use-idx)) where loc(dvid) != loc(uvid) -> (ipos, dvid, 'tied-copy, loc(dvid), loc(uvid), in-fl-pre, 'mov-noflags)
+# - Post-inst: (def dvid (fixed preg)) where loc != preg -> (dpos, dvid, 'fixup-out, loc, preg, in-fl-post, 'mov-noflags)
+# - Post-inst: (def dvid non-fixed) where loc is a slot -> (dpos, dvid, 'spill, loc, 'scratch-tmp, in-fl-post, 'mov-noflags)
+def xa_air_ra_lower_uses(uses, ipos, loc_map, in_fl_pre, acc):
+    if (uses is None):
+        return acc
+    else:
+        u = head(uses)
+        vid = xa_air_ra_opnd_vid(u)
+        con = xa_air_ra_opnd_con(u)
+        loc = xa_sb_get_val(vid, loc_map)
+        if (pairp(con) and al_eq(head(con), sym("fixed"))):
+            preg = nth(1, con)
+            if (loc == preg):
+                return xa_air_ra_lower_uses(tail(uses), ipos, loc_map, in_fl_pre, acc)
+            else:
+                return xa_air_ra_lower_uses(tail(uses), ipos, loc_map, in_fl_pre, cons([ipos, vid, sym("fixup-in"), preg, loc, in_fl_pre, sym("mov-noflags")], acc))
+        elif al_truthy(xa_air_ra_any_slot_p(loc)):
+            return xa_air_ra_lower_uses(tail(uses), ipos, loc_map, in_fl_pre, cons([ipos, vid, sym("reload"), sym("scratch-tmp"), loc, in_fl_pre, sym("mov-noflags")], acc))
+        else:
+            return xa_air_ra_lower_uses(tail(uses), ipos, loc_map, in_fl_pre, acc)
+
+# Emits pre-inst `tied-copy` moves and post-inst `fixup-out`/`spill` moves for each instruction's def operands.
+def xa_air_ra_lower_defs(defs, uses, ipos, loc_map, fr_cur, in_fl_pre, acc):
+    if (defs is None):
+        return acc
+    else:
+        d = head(defs)
+        dvid = xa_air_ra_opnd_vid(d)
+        con = xa_air_ra_opnd_con(d)
+        dpos = (ipos if al_eq(con, sym("early")) else al_wrap((ipos + 1)))
+        dloc = xa_sb_get_val(dvid, loc_map)
+        in_fl_post = xa_air_ra_in_flag_post_sorted_p(dpos, fr_cur)
+        acc1 = ((lambda uidx: ((lambda uvid: (lambda uloc: (acc if (dloc == uloc) else cons([ipos, dvid, sym("tied-copy"), dloc, uloc, in_fl_pre, sym("mov-noflags")], acc)))(xa_sb_get_val(uvid, loc_map)))(xa_air_ra_opnd_vid(nth(uidx, uses))) if (numberp(uidx) and (uidx >= 0) and (uidx < xa_list_len(uses))) else acc))(nth(1, con)) if (pairp(con) and al_eq(head(con), sym("tied")) and pairp(tail(con))) else acc)
+        acc2 = ((lambda preg: (acc1 if (dloc == preg) else cons([dpos, dvid, sym("fixup-out"), dloc, preg, in_fl_post, sym("mov-noflags")], acc1)))(nth(1, con)) if (pairp(con) and al_eq(head(con), sym("fixed"))) else (cons([dpos, dvid, sym("spill"), dloc, sym("scratch-tmp"), in_fl_post, sym("mov-noflags")], acc1) if al_truthy(xa_air_ra_any_slot_p(dloc)) else acc1))
+        return xa_air_ra_lower_defs(tail(defs), uses, ipos, loc_map, fr_cur, in_fl_pre, acc2)
+
+# Walks one block's instructions in order to lower use and def operand constraints while tracking flag liveness.
+def xa_air_ra_lower_insts(minsts, i, n, bstart, loc_map, fr_cur, acc):
+    if (i >= n):
+        return cons(acc, fr_cur)
+    else:
+        ipos = al_wrap((bstart + al_wrap((2 * al_wrap((i + 1))))))
+        fr_cur1 = xa_air_ra_advance_fr(ipos, fr_cur)
+        mi = al_vec_ref(minsts, i)
+        uses = xa_air_ra_minst_uses(mi)
+        defs = xa_air_ra_minst_defs(mi)
+        in_fl_pre = xa_air_ra_in_flag_pre_sorted_p(ipos, fr_cur1)
+        __th_1 = acc
+        __th_2 = xa_air_ra_lower_uses(uses, ipos, loc_map, in_fl_pre, __th_1)
+        __th_3 = xa_air_ra_lower_defs(defs, uses, ipos, loc_map, fr_cur1, in_fl_pre, __th_2)
+        return xa_air_ra_lower_insts(minsts, al_wrap((i + 1)), n, bstart, loc_map, fr_cur1, __th_3)
+
+# Runs the post-allocation constraint-lowering pass across all blocks in RPO order.
+def xa_air_ra_lower_constraints_blks(blks, ord, blk_spans, loc_map, fr_cur, acc):
+    if (ord is None):
+        return reverse(acc)
+    else:
+        bid = head(ord)
+        blk = al_vec_ref(blks, bid)
+        bstart = head(xa_sb_get_val(bid, blk_spans))
+        minsts = xa_air_ra_mblk_minsts(blk)
+        ir = xa_air_ra_lower_insts(minsts, 0, al_len(minsts), bstart, loc_map, fr_cur, acc)
+        return xa_air_ra_lower_constraints_blks(blks, tail(ord), blk_spans, loc_map, tail(ir), head(ir))
+
+# Segregate 16-byte SIMD slots on 16-byte boundaries before 8-byte scalar slots
+def xa_air_ra_raw_layout_stats(i, raw_next, raw_sizes, n16, n8):
+    if (i >= raw_next):
+        return cons(n16, n8)
+    else:
+        sz0 = xa_sb_get_val(i, raw_sizes)
+        sz = (8 if (sz0 is None) else sz0)
+        if (sz > 8):
+            return xa_air_ra_raw_layout_stats(al_wrap((i + 1)), raw_next, raw_sizes, al_wrap((n16 + 1)), n8)
+        else:
+            return xa_air_ra_raw_layout_stats(al_wrap((i + 1)), raw_next, raw_sizes, n16, al_wrap((n8 + 1)))
+
+# Pairs each saved GC root register with its dedicated low GC slot index `0..k-1`.
+def xa_air_ra_mk_saved_root_slots(roots, idx, acc):
+    if (roots is None):
+        return reverse(acc)
+    else:
+        return xa_air_ra_mk_saved_root_slots(tail(roots), al_wrap((idx + 1)), cons(cons(idx, head(roots)), acc))
+
+# Region-based arena-exit scrub plan:
+# - live-locs: ONLY locations of vregs truly live ACROSS ae-pos (s < ae-pos < e) (NEVER res-vids!)
+# - scrub-locs: locations of ALL val vregs born in closing-rid (regardless of linear position!)
+#               not live across ae-pos.
+def xa_air_ra_live_across_ae_locs(ivs, ae_pos, loc_map, acc_m):
+    if (ivs is None):
+        return acc_m
+    else:
+        iv = head(ivs)
+        vid = xa_air_ra_iv_vid(iv)
+        rk = xa_air_ra_rep_kind(xa_air_ra_iv_rep(iv))
+        s = xa_air_ra_iv_start(iv)
+        e = xa_air_ra_iv_end(iv)
+        live_p = ((s >= 0) and ((s < ae_pos) and (ae_pos < e)))
+        if (al_truthy(live_p) and al_eq(rk, sym("val"))):
+            loc = xa_sb_get_val(vid, loc_map)
+            if (not (loc is None)):
+                return xa_air_ra_live_across_ae_locs(tail(ivs), ae_pos, loc_map, xa_sb_put(loc, True, acc_m))
+            else:
+                return xa_air_ra_live_across_ae_locs(tail(ivs), ae_pos, loc_map, acc_m)
+        else:
+            return xa_air_ra_live_across_ae_locs(tail(ivs), ae_pos, loc_map, acc_m)
+
+# Collects GC slots and root registers holding dead `val` vregs born in `closing-rid` that must be zeroed at arena exit.
+def xa_air_ra_scrub_locs_for_ae(ivs, closing_rid, res_vids, live_locs, loc_map, target, seen, acc):
+    if (ivs is None):
+        return reverse(acc)
+    else:
+        iv = head(ivs)
+        vid = xa_air_ra_iv_vid(iv)
+        rk = xa_air_ra_rep_kind(xa_air_ra_iv_rep(iv))
+        ab_rid = xa_air_ra_iv_arena_born(iv)
+        matches_region = ((not (ab_rid is None)) and ((closing_rid is None) or (ab_rid == closing_rid)))
+        if (al_truthy(matches_region) and al_eq(rk, sym("val")) and (not al_truthy(xa_air_ra_in_list_p(vid, res_vids)))):
+            loc = xa_sb_get_val(vid, loc_map)
+            if (loc is None):
+                return xa_air_ra_scrub_locs_for_ae(tail(ivs), closing_rid, res_vids, live_locs, loc_map, target, seen, acc)
+            else:
+                scrubbable = al_or(xa_air_ra_gc_slot_p(loc), lambda: (xa_air_ra_tgt_is_root_p(target, loc) if stringp(loc) else None))
+                if (al_truthy(scrubbable) and (not al_truthy(xa_sb_has_p(loc, live_locs))) and (not al_truthy(xa_sb_has_p(loc, seen)))):
+                    return xa_air_ra_scrub_locs_for_ae(tail(ivs), closing_rid, res_vids, live_locs, loc_map, target, xa_sb_put(loc, True, seen), cons(loc, acc))
+                else:
+                    return xa_air_ra_scrub_locs_for_ae(tail(ivs), closing_rid, res_vids, live_locs, loc_map, target, seen, acc)
+        else:
+            return xa_air_ra_scrub_locs_for_ae(tail(ivs), closing_rid, res_vids, live_locs, loc_map, target, seen, acc)
+
+# Builds the `(ae-pos scrub-locs)` scrub plan for every `h.arena.exit` instruction in the function.
+def xa_air_ra_build_scrub_plan(ae_list, ivs, loc_map, target, acc):
+    if (ae_list is None):
+        return reverse(acc)
+    else:
+        ae = head(ae_list)
+        ae_pos = nth(0, ae)
+        res_vids = nth(1, ae)
+        closing_rid = nth(2, ae)
+        live_locs = xa_air_ra_live_across_ae_locs(ivs, ae_pos, loc_map, {})
+        scrub_locs = xa_air_ra_scrub_locs_for_ae(ivs, closing_rid, res_vids, live_locs, loc_map, target, {}, None)
+        return xa_air_ra_build_scrub_plan(tail(ae_list), ivs, loc_map, target, cons([ae_pos, scrub_locs], acc))
+
+# Resolve edge-copies on all blocks using loc-map, tagging SIMD slots for class-safe cycle breaking
+# Re-tags raw stack slots belonging to `simd` vregs as `simd-slot` so parallel-copy resolution uses 16-byte temps.
+def xa_air_ra_parcopy_tag_loc(vid, loc, vrep_m):
+    rep = xa_sb_get_val(vid, vrep_m)
+    if ((not (rep is None)) and (rep == "simd") and al_truthy(xa_air_ra_raw_slot_p(loc))):
+        return [sym("simd-slot"), nth(1, loc)]
+    else:
+        return loc
+
+# Maps `(dst-vid . src-vid)` edge-copy pairs into allocated physical locations with SIMD slot tagging.
+def xa_air_ra_map_ec_pairs(pairs, loc_map, vrep_m, acc):
+    if (pairs is None):
+        return reverse(acc)
+    else:
+        p = head(pairs)
+        dvid = head(p)
+        svid = tail(p)
+        dloc = xa_sb_get_val(dvid, loc_map)
+        sloc = xa_sb_get_val(svid, loc_map)
+        if ((not (dloc is None)) and (not (sloc is None))):
+            return xa_air_ra_map_ec_pairs(tail(pairs), loc_map, vrep_m, cons(cons(xa_air_ra_parcopy_tag_loc(dvid, dloc, vrep_m), xa_air_ra_parcopy_tag_loc(svid, sloc, vrep_m)), acc))
+        else:
+            return xa_air_ra_map_ec_pairs(tail(pairs), loc_map, vrep_m, acc)
+
+# Resolves every outgoing SSA edge-copy list of one block into sequentialized move lists.
+def xa_air_ra_resolve_blk_ecs(ecs, bid, loc_map, vrep_m, tmp_reg, acc):
+    if (ecs is None):
+        return acc
+    else:
+        e = head(ecs)
+        sbid = nth(0, e)
+        loc_pairs = xa_air_ra_map_ec_pairs(nth(1, e), loc_map, vrep_m, None)
+        movs = xa_air_ra_resolve_parcopy(loc_pairs, tmp_reg)
+        return xa_air_ra_resolve_blk_ecs(tail(ecs), bid, loc_map, vrep_m, tmp_reg, cons([bid, sbid, movs], acc))
+
+# Resolves all CFG edge-copies across the function in RPO order using the target's reserved temp register.
+def xa_air_ra_resolve_all_parcopies(ord, blks, loc_map, vrep_m, tmp_reg, acc):
+    if (ord is None):
+        return reverse(acc)
+    else:
+        bid = head(ord)
+        blk = al_vec_ref(blks, bid)
+        acc1 = xa_air_ra_resolve_blk_ecs(xa_air_ra_mblk_edge_copies(blk), bid, loc_map, vrep_m, tmp_reg, acc)
+        return xa_air_ra_resolve_all_parcopies(tail(ord), blks, loc_map, vrep_m, tmp_reg, acc1)
+
+def xa_air_ra_offset_gc_loc_only(vregs, i, n, k, loc_map):
+    if (i >= n):
+        return loc_map
+    else:
+        vid = xa_air_ra_vreg_id(al_vec_ref(vregs, i))
+        loc = xa_sb_get_val(vid, loc_map)
+        if al_truthy(xa_air_ra_gc_slot_p(loc)):
+            return xa_air_ra_offset_gc_loc_only(vregs, al_wrap((i + 1)), n, k, xa_sb_put(vid, [sym("gc-slot"), al_wrap((k + nth(1, loc)))], loc_map))
+        else:
+            return xa_air_ra_offset_gc_loc_only(vregs, al_wrap((i + 1)), n, k, loc_map)
+
+def xa_air_ra_build_simd_vrep_map(vregs, i, n, m):
+    if (i >= n):
+        return m
+    else:
+        vr = al_vec_ref(vregs, i)
+        rep = xa_air_ra_vreg_rep(vr)
+        if (rep == "simd"):
+            return xa_air_ra_build_simd_vrep_map(vregs, al_wrap((i + 1)), n, xa_sb_put(xa_air_ra_vreg_id(vr), rep, m))
+        else:
+            return xa_air_ra_build_simd_vrep_map(vregs, al_wrap((i + 1)), n, m)
+
+def xa_air_ra_has_any_ecs_p(ord, blks):
+    if (ord is None):
+        return None
+    elif (not (xa_air_ra_mblk_edge_copies(al_vec_ref(blks, head(ord))) is None)):
+        return True
+    else:
+        return xa_air_ra_has_any_ecs_p(tail(ord), blks)
+
+# Indexes each vreg ID to its normalized rep string for SIMD slot tagging during edge-copy resolution.
+def xa_air_ra_build_vrep_map(vregs, i, n, m):
+    if (i >= n):
+        return m
+    else:
+        vr = al_vec_ref(vregs, i)
+        return xa_air_ra_build_vrep_map(vregs, al_wrap((i + 1)), n, xa_sb_put(xa_air_ra_vreg_id(vr), xa_air_ra_vreg_rep(vr), m))
+
+# Computes final GC/raw frame layout, shifts GC slots past saved roots, lowers constraints, and builds scrub/parcopy plans.
+def xa_air_ra_finalize_frame_and_res_opts(mode, mfn, target, order, ivinfo, ivs, loc_map, gc_next, raw_next, raw_sizes, skip_parcopy_p, need_moves_p):
+    vregs = xa_air_ra_mfn_vregs(mfn)
+    nv = al_len(vregs)
+    blks = xa_air_ra_mfn_blks(mfn)
+    has_catch = (not (xa_air_ra_mfn_has_catch(mfn) is None))
+    has_sp = (True if (not (xa_air_ra_mfn_has_safepoint(mfn) is None)) else (True if (not (xa_air_ra_ivinfo_safepoints(ivinfo) is None)) else (has_catch if al_truthy(has_catch) else (gc_next > 0))))
+    used_m = xa_air_ra_collect_used_regs_map(vregs, 0, nv, loc_map, {})
+    saved_root_names = (xa_air_ra_tgt_root(target) if al_truthy(has_catch) else xa_air_ra_filter_ordered_used(xa_air_ra_tgt_root(target), used_m, None))
+    saved_rawsave = (xa_air_ra_tgt_rawsave(target) if al_truthy(has_catch) else xa_air_ra_filter_ordered_used(xa_air_ra_tgt_rawsave(target), used_m, None))
+    saved_fpsave = (xa_air_ra_tgt_fpsave(target) if al_truthy(has_catch) else xa_air_ra_filter_ordered_used(xa_air_ra_tgt_fpsave(target), used_m, None))
+    k_roots = xa_list_len(saved_root_names)
+    counted_p = (not (has_sp is None))
+    k_shift = (k_roots if al_truthy(counted_p) else 0)
+    loc_pair = (xa_air_ra_offset_gc_loc_map(vregs, 0, nv, k_shift, loc_map, {}, None) if al_truthy(need_moves_p) else cons((xa_air_ra_offset_gc_loc_only(vregs, 0, nv, k_shift, loc_map) if ((k_shift > 0) and (gc_next > 0)) else loc_map), None))
+    final_loc_map = head(loc_pair)
+    final_loc_vec = tail(loc_pair)
+    align = xa_air_ra_tgt_stack_align(target)
+    n_gc_raw = (al_wrap((k_roots + gc_next)) if al_truthy(counted_p) else 0)
+    n_gc_slots = (al_wrap((n_gc_raw + 1)) if (al_truthy(counted_p) and (align == 16) and ((al_wrap((1 + n_gc_raw)) % 2) == 1)) else n_gc_raw)
+    saved_roots = (xa_air_ra_mk_saved_root_slots(saved_root_names, 0, None) if al_truthy(counted_p) else saved_root_names)
+    rlay = xa_air_ra_raw_layout_stats(0, raw_next, raw_sizes, 0, 0)
+    n16 = head(rlay)
+    n8 = tail(rlay)
+    eff_align = (xa_air_ra_max2(16, align) if (n16 > 0) else align)
+    spill_raw_bytes = al_wrap((al_wrap((16 * n16)) + al_wrap((8 * n8))))
+    save_raw_bytes = al_wrap((8 * al_wrap(((0 if al_truthy(counted_p) else k_roots) + al_wrap((xa_list_len(saved_rawsave) + xa_list_len(saved_fpsave)))))))
+    raw_bytes = xa_air_ra_align_up(al_wrap((spill_raw_bytes + save_raw_bytes)), eff_align)
+    hdr_gc_bytes = (al_wrap((8 * al_wrap((1 + n_gc_slots)))) if al_truthy(counted_p) else 0)
+    total_frame_bytes = xa_air_ra_align_up(al_wrap((hdr_gc_bytes + raw_bytes)), eff_align)
+    flag_ranges = xa_air_ra_ivinfo_flag_ranges(ivinfo)
+    blk_spans = xa_air_ra_ivinfo_blk_spans(ivinfo)
+    moves = (xa_air_ra_lower_constraints_blks(blks, order, blk_spans, final_loc_map, flag_ranges, None) if al_truthy(need_moves_p) else None)
+    ae_list = xa_air_ra_ivinfo_arena_exits(ivinfo)
+    scrub_plan = (None if (ae_list is None) else xa_air_ra_build_scrub_plan(ae_list, ivs, final_loc_map, target, None))
+    parcopies = (None if (al_truthy(skip_parcopy_p) or (not al_truthy(xa_air_ra_has_any_ecs_p(order, blks)))) else (lambda resv: (lambda tmp_reg: (lambda vrep_m: xa_air_ra_resolve_all_parcopies(order, blks, final_loc_map, vrep_m, tmp_reg, None))(xa_air_ra_build_simd_vrep_map(vregs, 0, nv, {})))(("r11" if (resv is None) else head(resv))))(xa_air_ra_tgt_reserved(target)))
+    return [sym("ra-result"), mode, xa_air_ra_tgt_name(target), final_loc_map, final_loc_vec, counted_p, n_gc_slots, saved_roots, saved_rawsave, saved_fpsave, raw_bytes, total_frame_bytes, scrub_plan, parcopies, moves, order, ivinfo]
+
+def xa_air_ra_finalize_frame_and_res_opt(mode, mfn, target, order, ivinfo, ivs, loc_map, gc_next, raw_next, raw_sizes, skip_parcopy_p):
+    return xa_air_ra_finalize_frame_and_res_opts(mode, mfn, target, order, ivinfo, ivs, loc_map, gc_next, raw_next, raw_sizes, skip_parcopy_p, True)
+
+# Standard frame-finalization entry point with full edge-copy resolution enabled.
+def xa_air_ra_finalize_frame_and_res(mode, mfn, target, order, ivinfo, ivs, loc_map, gc_next, raw_next, raw_sizes):
+    return xa_air_ra_finalize_frame_and_res_opts(mode, mfn, target, order, ivinfo, ivs, loc_map, gc_next, raw_next, raw_sizes, None, True)
+
+# Accumulates 16-byte-aligned stack offsets for constant-sized `l.alloca` instructions in one AIR block.
+def xa_air_ra_scan_allocas_insts(insts, i, n, tot, offs_m):
+    if (i >= n):
+        return cons(tot, offs_m)
+    else:
+        inst = xa_air_v_inst_at(insts, i)
+        opstr = str(xa_air_inst_op(inst))
+        if (opstr == "l.alloca"):
+            dsts = xa_air_inst_dsts(inst)
+            args = xa_air_inst_args(inst)
+            d0 = (xa_air_v_dst_name(head(dsts)) if pairp(dsts) else None)
+            a0 = (head(args) if pairp(args) else None)
+            sz = (xa_air_v_op_arg1(a0) if ((not (a0 is None)) and al_eq(xa_air_v_op_tag(a0), sym("imm-i"))) else 0)
+            asz = (xa_air_ra_align_up(sz, 16) if (sz > 0) else 0)
+            if ((not (d0 is None)) and (asz > 0)):
+                return xa_air_ra_scan_allocas_insts(insts, al_wrap((i + 1)), n, al_wrap((tot + asz)), xa_sb_put(d0, tot, offs_m))
+            else:
+                return xa_air_ra_scan_allocas_insts(insts, al_wrap((i + 1)), n, tot, offs_m)
+        else:
+            return xa_air_ra_scan_allocas_insts(insts, al_wrap((i + 1)), n, tot, offs_m)
+
+# Scans all AIR blocks to compute total static `l.alloca` bytes and per-destination stack offsets.
+def xa_air_ra_scan_allocas_blks(blocks, b, nb, tot, offs_m):
+    if (b >= nb):
+        return cons(tot, offs_m)
+    else:
+        blk = xa_air_v_blk_at(blocks, b)
+        insts = xa_air_blk_insts(blk)
+        res = xa_air_ra_scan_allocas_insts(insts, 0, xa_air_v_ninsts(insts), tot, offs_m)
+        return xa_air_ra_scan_allocas_blks(blocks, al_wrap((b + 1)), nb, head(res), tail(res))
+
+# Entry point computing `(total-bytes . dst-offset-map)` for fixed-size `l.alloca` buffers in an AIR function.
+def xa_air_ra_scan_allocas(fn):
+    blocks = xa_air_fn_blocks(fn)
+    return xa_air_ra_scan_allocas_blks(blocks, 0, xa_air_v_nblks(blocks), 0, {})
+
+# Detects trivial single-block functions (no edges, edge copies, or catch) that can bypass RPO and liveness.
+def xa_air_ra_single_blk_p(mfn):
+    blks = xa_air_ra_mfn_blks(mfn)
+    if (not (al_len(blks) == 1)):
+        return None
+    else:
+        blk0 = blks[0]
+        return ((xa_air_ra_mblk_succs(blk0) is None) and ((xa_air_ra_mblk_edge_copies(blk0) is None) and ((xa_air_ra_mfn_has_catch(mfn) is None) and (not al_truthy(xa_air_ra_mblk_handler_p(blk0))))))
+
+# Returns true if a call has any overflow/unfixed use operand requiring backend staging slots.
+def xa_air_ra_uses_has_unfixed_p(uses):
+    if (uses is None):
+        return None
+    else:
+        con = xa_air_ra_opnd_con(head(uses))
+        if (pairp(con) and al_eq(head(con), sym("fixed"))):
+            return xa_air_ra_uses_has_unfixed_p(tail(uses))
+        else:
+            return True
+
+# Checks whether any instruction in a block may need backend staging slots (which prevents unlocking root regs for raw ints).
+def xa_air_ra_insts_may_stage_p(minsts, i, n):
+    if (i >= n):
+        return None
+    else:
+        mi = al_vec_ref(minsts, i)
+        op = xa_air_ra_minst_op(mi)
+        if ((op == "tailcall.clo") or (op == "tailcall.rt") or (op == "trap") or (op == "call.clo") or ((op == "call.rt") and al_truthy(xa_air_ra_uses_has_unfixed_p(xa_air_ra_minst_uses(mi)))) or (op == "h.mv.call") or (op == "h.arena.exit") or (op == "h.clo.new") or (op == "l.alloc") or (op == "l.alloc.fill")):
+            return True
+        else:
+            return xa_air_ra_insts_may_stage_p(minsts, al_wrap((i + 1)), n)
+
+# Scans all MIR blocks to detect whether any instruction requires backend argument/call staging.
+def xa_air_ra_blks_may_stage_p(blks, i, n):
+    if (i >= n):
+        return None
+    else:
+        minsts = xa_air_ra_mblk_minsts(al_vec_ref(blks, i))
+        if al_truthy(xa_air_ra_insts_may_stage_p(minsts, 0, al_len(minsts))):
+            return True
+        else:
+            return xa_air_ra_blks_may_stage_p(blks, al_wrap((i + 1)), n)
+
+# Returns true if the MIR function contains ops that may stage through root-reserved areas.
+def xa_air_ra_mfn_may_stage_p(mfn):
+    blks = xa_air_ra_mfn_blks(mfn)
+    return xa_air_ra_blks_may_stage_p(blks, 0, al_len(blks))
+
+# Main full linear-scan register allocator: runs RPO, liveness (with fast-mode DoS fallback), intervals, allocation, and frame finalization.
+def xa_air_ra_allocate_opts(mfn, target, need_moves_p):
+    if al_truthy(xa_air_ra_single_blk_p(mfn)):
+        order = [0]
+        empty_v = xa_air_list_to_vec([None])
+        ivinfo = xa_air_ra_build_intervals_core(mfn, order, empty_v, empty_v, True)
+        ivs = xa_air_ra_ivinfo_ivs(ivinfo)
+        sorted_ivs = xa_air_ra_sort(ivs, sym("iv-start"))
+        clob_map = xa_air_ra_build_clob_map(target, xa_air_ra_ivinfo_safepoints(ivinfo), xa_air_ra_ivinfo_calls(ivinfo), xa_air_ra_ivinfo_clobbers(ivinfo))
+        allow_gc_p = ((not (xa_air_ra_mfn_has_safepoint(mfn) is None)) or (not (xa_air_ra_ivinfo_safepoints(ivinfo) is None)))
+        allow_raw_root_p = ((not al_truthy(allow_gc_p)) and (not al_truthy(xa_air_ra_mfn_may_stage_p(mfn))))
+        init_st = [{}, {}, None, None, 0, None, None, 0, {}]
+        st = xa_air_ra_ls_loop(sorted_ivs, target, clob_map, allow_gc_p, allow_raw_root_p, init_st)
+        return xa_air_ra_finalize_frame_and_res_opts(sym("full"), mfn, target, order, ivinfo, ivs, nth(0, st), nth(4, st), nth(7, st), nth(8, st), True, need_moves_p)
+    else:
+        order = xa_air_ra_rpo_order(mfn)
+        liv = xa_air_ra_liveness(mfn, order, 0)
+        if (not (nth(3, liv) is None)):
+            return xa_air_ra_allocate_fast_opts(mfn, target, need_moves_p)
+        else:
+            live_in = nth(0, liv)
+            live_out = nth(1, liv)
+            ivinfo = xa_air_ra_build_intervals_core(mfn, order, live_in, live_out, None)
+            ivs = xa_air_ra_ivinfo_ivs(ivinfo)
+            sorted_ivs = xa_air_ra_sort(ivs, sym("iv-start"))
+            clob_map = xa_air_ra_build_clob_map(target, xa_air_ra_ivinfo_safepoints(ivinfo), xa_air_ra_ivinfo_calls(ivinfo), xa_air_ra_ivinfo_clobbers(ivinfo))
+            allow_gc_p = ((not (xa_air_ra_mfn_has_safepoint(mfn) is None)) or ((not (xa_air_ra_mfn_has_catch(mfn) is None)) or (not (xa_air_ra_ivinfo_safepoints(ivinfo) is None))))
+            allow_raw_root_p = ((not al_truthy(allow_gc_p)) and (not al_truthy(xa_air_ra_mfn_may_stage_p(mfn))))
+            init_st = [{}, {}, None, None, 0, None, None, 0, {}]
+            st = xa_air_ra_ls_loop(sorted_ivs, target, clob_map, allow_gc_p, allow_raw_root_p, init_st)
+            return xa_air_ra_finalize_frame_and_res_opts(sym("full"), mfn, target, order, ivinfo, ivs, nth(0, st), nth(4, st), nth(7, st), nth(8, st), None, need_moves_p)
+
+def xa_air_ra_allocate(mfn, target):
+    return xa_air_ra_allocate_opts(mfn, target, True)
+
+# Marks all vregs participating in a block's edge copies as cross-block so the fast allocator assigns them slots.
+def xa_air_ra_fast_mark_ecs(ecs, cross_m):
+    if (ecs is None):
+        return cross_m
+    else:
+        pairs = nth(1, head(ecs))
+        return xa_air_ra_fast_mark_ecs(tail(ecs), xa_air_ra_fast_mark_ec_pairs(pairs, cross_m))
+
+# Adds both destination and source vregs of edge-copy pairs into the cross-block spill map.
+def xa_air_ra_fast_mark_ec_pairs(pairs, cross_m):
+    if (pairs is None):
+        return cross_m
+    else:
+        p = head(pairs)
+        cm1 = xa_sb_put(head(p), True, xa_sb_put(tail(p), True, cross_m))
+        return xa_air_ra_fast_mark_ec_pairs(tail(pairs), cm1)
+
+# Single-pass O(N) use scanner detecting cross-block, safepoint-crossing, and call-crossing vregs without liveness fixpoint.
+def xa_air_ra_fast_scan_uses(uses, ipos, bid, sp_cnt, call_cnt, def_blk, cross_m, sp_cross_m, call_cross_m, def_sp_m, def_call_m, fixed_m, spans):
+    if (uses is None):
+        return [cross_m, sp_cross_m, call_cross_m, fixed_m, spans]
+    else:
+        u = head(uses)
+        vid = xa_air_ra_opnd_vid(u)
+        con = xa_air_ra_opnd_con(u)
+        db = xa_sb_get_val(vid, def_blk)
+        cross_p = ((db is None) or (not (db == bid)))
+        cm1 = (xa_sb_put(vid, True, cross_m) if al_truthy(cross_p) else cross_m)
+        dsp = xa_sb_get_val(vid, def_sp_m)
+        dc = xa_sb_get_val(vid, def_call_m)
+        spm1 = (xa_sb_put(vid, True, sp_cross_m) if ((not (dsp is None)) and (sp_cnt > dsp)) else sp_cross_m)
+        clm1 = (xa_sb_put(vid, True, call_cross_m) if ((not (dc is None)) and (call_cnt > dc)) else call_cross_m)
+        fm1 = (xa_sb_put(vid, nth(1, con), fixed_m) if (pairp(con) and al_eq(head(con), sym("fixed")) and (not al_truthy(xa_sb_has_p(vid, fixed_m)))) else fixed_m)
+        sp1 = xa_air_ra_iv_extend_span(vid, ipos, spans)
+        return xa_air_ra_fast_scan_uses(tail(uses), ipos, bid, sp_cnt, call_cnt, def_blk, cm1, spm1, clm1, def_sp_m, def_call_m, fm1, sp1)
+
+# Single-pass O(N) def scanner recording defining block, safepoint/call counters, arena region, and non-SSA redefinitions.
+def xa_air_ra_fast_scan_defs(defs, ipos, bid, sp_cnt, call_cnt, cur_rid, def_blk, cross_m, def_sp_m, def_call_m, arena_m, fixed_m, spans):
+    if (defs is None):
+        return [def_blk, cross_m, def_sp_m, def_call_m, arena_m, fixed_m, spans]
+    else:
+        d = head(defs)
+        vid = xa_air_ra_opnd_vid(d)
+        con = xa_air_ra_opnd_con(d)
+        dpos = (ipos if al_eq(con, sym("early")) else al_wrap((ipos + 1)))
+        cm1 = (xa_sb_put(vid, True, cross_m) if al_truthy(xa_sb_has_p(vid, def_blk)) else cross_m)
+        db1 = xa_sb_put(vid, bid, def_blk)
+        dsp1 = xa_sb_put(vid, sp_cnt, def_sp_m)
+        dc1 = xa_sb_put(vid, call_cnt, def_call_m)
+        am1 = (xa_sb_put(vid, cur_rid, arena_m) if (not (cur_rid is None)) else arena_m)
+        fm1 = (xa_sb_put(vid, nth(1, con), fixed_m) if (pairp(con) and al_eq(head(con), sym("fixed")) and (not al_truthy(xa_sb_has_p(vid, fixed_m)))) else fixed_m)
+        sp1 = xa_air_ra_iv_extend_span(vid, dpos, spans)
+        return xa_air_ra_fast_scan_defs(tail(defs), ipos, bid, sp_cnt, call_cnt, cur_rid, db1, cm1, dsp1, dc1, am1, fm1, sp1)
+
+# Scans one block's instructions in O(N) to gather spans, crossing flags, flag ranges, safepoints, calls, and arena exits.
+def xa_air_ra_fast_scan_insts(minsts, i, n, blk_start, bid, id_map, sp_cnt, call_cnt, astk, flag_open, def_blk, cross_m, sp_cross_m, call_cross_m, def_sp_m, def_call_m, arena_m, fixed_m, spans, fr_acc, sp_acc, call_acc, clob_acc, ae_acc, fclob_acc):
+    if (i >= n):
+        blk_end = al_wrap((blk_start + al_wrap((2 * al_wrap((n + 1))))))
+        fr_acc1 = (fr_acc if (flag_open is None) else cons(cons(flag_open, blk_end), fr_acc))
+        return [blk_end, def_blk, cross_m, sp_cross_m, call_cross_m, def_sp_m, def_call_m, arena_m, fixed_m, spans, fr_acc1, sp_acc, call_acc, clob_acc, ae_acc, fclob_acc]
+    else:
+        ipos = al_wrap((blk_start + al_wrap((2 * al_wrap((i + 1))))))
+        mi = al_vec_ref(minsts, i)
+        uses = xa_air_ra_minst_uses(mi)
+        defs = xa_air_ra_minst_defs(mi)
+        clobs = xa_air_ra_minst_clobbers(mi)
+        fl = xa_air_ra_minst_flags(mi)
+        tcall_p = (None if ((fl & 3) == 0) else xa_air_v_tailcall_op_p(xa_air_ra_minst_op(mi)))
+        sp_p = ((not al_truthy(tcall_p)) and (not ((fl & 1) == 0)))
+        call_p = ((not al_truthy(tcall_p)) and (not ((fl & 2) == 0)))
+        fdef_p = (not ((fl & 4) == 0))
+        fuse_p = (not ((fl & 8) == 0))
+        aenter_p = (not ((fl & 16) == 0))
+        aexit_p = (not ((fl & 32) == 0))
+        fclob_acc1 = (cons(ipos, fclob_acc) if ((not (flag_open is None)) and (not al_truthy(fuse_p)) and (al_truthy(fdef_p) or al_truthy(call_p) or al_truthy(xa_air_ra_in_list_p("flags", clobs)))) else fclob_acc)
+        fr_acc1 = (cons(cons(flag_open, ipos), fr_acc) if (al_truthy(fuse_p) and (not (flag_open is None))) else fr_acc)
+        flag_open1 = (ipos if al_truthy(fdef_p) else (None if al_truthy(fuse_p) else flag_open))
+        ur = xa_air_ra_fast_scan_uses(uses, ipos, bid, sp_cnt, call_cnt, def_blk, cross_m, sp_cross_m, call_cross_m, def_sp_m, def_call_m, fixed_m, spans)
+        cross1 = nth(0, ur)
+        sp_cross1 = nth(1, ur)
+        call_cross1 = nth(2, ur)
+        fixed1 = nth(3, ur)
+        spans1 = nth(4, ur)
+        sp_cnt1 = (al_wrap((sp_cnt + 1)) if al_truthy(sp_p) else sp_cnt)
+        call_cnt1 = (al_wrap((call_cnt + 1)) if al_truthy(call_p) else call_cnt)
+        closing_rid = (head(astk) if (al_truthy(aexit_p) and pairp(astk)) else None)
+        astk_after_exit = (tail(astk) if (al_truthy(aexit_p) and pairp(astk)) else astk)
+        def_rid = (head(astk_after_exit) if pairp(astk_after_exit) else None)
+        dr = xa_air_ra_fast_scan_defs(defs, ipos, bid, sp_cnt1, call_cnt1, def_rid, def_blk, cross1, def_sp_m, def_call_m, arena_m, fixed1, spans1)
+        def_blk1 = nth(0, dr)
+        cross2 = nth(1, dr)
+        def_sp1 = nth(2, dr)
+        def_call1 = nth(3, dr)
+        arena1 = nth(4, dr)
+        fixed2 = nth(5, dr)
+        spans2 = nth(6, dr)
+        astk_next = ((lambda rid0: (lambda rid: cons(rid, astk_after_exit))((1 if (rid0 is None) else rid0)))(xa_sb_get_val(xa_air_ra_arena_id_key(bid, i), id_map)) if al_truthy(aenter_p) else astk_after_exit)
+        sp_acc1 = (cons(ipos, sp_acc) if al_truthy(sp_p) else sp_acc)
+        call_acc1 = (cons(ipos, call_acc) if al_truthy(call_p) else call_acc)
+        clob_acc1 = (clob_acc if (clobs is None) else cons(cons(ipos, clobs), clob_acc))
+        ae_acc1 = (cons([ipos, xa_air_ra_liv_opnds_vids(defs, None), closing_rid], ae_acc) if al_truthy(aexit_p) else ae_acc)
+        return xa_air_ra_fast_scan_insts(minsts, al_wrap((i + 1)), n, blk_start, bid, id_map, sp_cnt1, call_cnt1, astk_next, flag_open1, def_blk1, cross2, sp_cross1, call_cross1, def_sp1, def_call1, arena1, fixed2, spans2, fr_acc1, sp_acc1, call_acc1, clob_acc1, ae_acc1, fclob_acc1)
+
+# Marks block parameters as cross-block (forcing dedicated slots) and records their entry spans and arena region.
+def xa_air_ra_fast_scan_params(params, bid, sp_cnt, call_cnt, blk_start, in_rid, def_blk, cross_m, def_sp_m, def_call_m, arena_m, spans):
+    if (params is None):
+        return [def_blk, cross_m, def_sp_m, def_call_m, arena_m, spans]
+    else:
+        vid = head(params)
+        sp1 = xa_air_ra_iv_extend_span(vid, blk_start, xa_air_ra_iv_extend_span(vid, al_wrap((blk_start + 1)), spans))
+        return xa_air_ra_fast_scan_params(tail(params), bid, sp_cnt, call_cnt, blk_start, in_rid, xa_sb_put(vid, bid, def_blk), xa_sb_put(vid, True, cross_m), xa_sb_put(vid, sp_cnt, def_sp_m), xa_sb_put(vid, call_cnt, def_call_m), (xa_sb_put(vid, in_rid, arena_m) if (not (in_rid is None)) else arena_m), sp1)
+
+# Walks blocks in RPO order to collect all single-pass metadata needed by the O(N) fast allocator.
+def xa_air_ra_fast_scan_blks(blks, ord, id_map, arena_in, cur_pos, def_blk, cross_m, sp_cross_m, call_cross_m, def_sp_m, def_call_m, arena_m, fixed_m, spans, fr_acc, sp_acc, call_acc, clob_acc, ae_acc, fclob_acc, blk_spans):
+    if (ord is None):
+        return [def_blk, cross_m, sp_cross_m, call_cross_m, arena_m, fixed_m, spans, reverse(fr_acc), reverse(sp_acc), reverse(call_acc), reverse(clob_acc), reverse(ae_acc), reverse(fclob_acc), blk_spans]
+    else:
+        bid = head(ord)
+        blk = al_vec_ref(blks, bid)
+        blk_start = cur_pos
+        astk = xa_sb_get_val(bid, arena_in)
+        in_rid = (head(astk) if pairp(astk) else None)
+        pr = xa_air_ra_fast_scan_params(xa_air_ra_mblk_params(blk), bid, 0, 0, blk_start, in_rid, def_blk, cross_m, def_sp_m, def_call_m, arena_m, spans)
+        cm1 = xa_air_ra_fast_mark_ecs(xa_air_ra_mblk_edge_copies(blk), nth(1, pr))
+        minsts = xa_air_ra_mblk_minsts(blk)
+        ir = xa_air_ra_fast_scan_insts(minsts, 0, al_len(minsts), blk_start, bid, id_map, 0, 0, astk, None, nth(0, pr), cm1, sp_cross_m, call_cross_m, nth(2, pr), nth(3, pr), nth(4, pr), fixed_m, nth(5, pr), fr_acc, sp_acc, call_acc, clob_acc, ae_acc, fclob_acc)
+        blk_end = nth(0, ir)
+        bs1 = xa_sb_put(bid, cons(blk_start, blk_end), blk_spans)
+        return xa_air_ra_fast_scan_blks(blks, tail(ord), id_map, arena_in, blk_end, nth(1, ir), nth(2, ir), nth(3, ir), nth(4, ir), nth(5, ir), nth(6, ir), nth(7, ir), nth(8, ir), nth(9, ir), nth(10, ir), nth(11, ir), nth(12, ir), nth(13, ir), nth(14, ir), nth(15, ir), bs1)
+
+# Pops the next unclobbered local scratch/FP register from a block's per-block register pool.
+def xa_air_ra_fast_pick_local(pool, s, e, clob_map):
+    if (pool is None):
+        return None
+    else:
+        r = head(pool)
+        if al_truthy(xa_air_ra_reg_clobbered_p(r, s, e, clob_map)):
+            return xa_air_ra_fast_pick_local(tail(pool), s, e, clob_map)
+        else:
+            return cons(r, tail(pool))
+
+# Assigns dedicated spill slots to cross-block/safepoint/call vregs and unique per-block scratch/FP regs to block-local vregs.
+def xa_air_ra_fast_assign_safe(vregs, i, n, target, cross_m, sp_cross_m, call_cross_m, arena_m, fixed_m, spans, def_blk, clob_map, allow_gc_p, loc_map, gc_next, raw_next, raw_sizes, iv_acc, blk_pools):
+    if (i >= n):
+        return [loc_map, gc_next, raw_next, raw_sizes, reverse(iv_acc)]
+    else:
+        vr = al_vec_ref(vregs, i)
+        vid = xa_air_ra_vreg_id(vr)
+        rep = xa_air_ra_vreg_rep(vr)
+        rk = xa_air_ra_rep_kind(rep)
+        sph = xa_sb_get_val(vid, spans)
+        s = (-1 if (sph is None) else head(sph))
+        e = (-1 if (sph is None) else tail(sph))
+        cross_blk_p = xa_sb_has_p(vid, cross_m)
+        cross_sp_p = (cross_blk_p if al_truthy(cross_blk_p) else xa_sb_has_p(vid, sp_cross_m))
+        cross_call_p = (cross_blk_p if al_truthy(cross_blk_p) else xa_sb_has_p(vid, call_cross_m))
+        ab_rid = xa_sb_get_val(vid, arena_m)
+        fixed = xa_sb_get_val(vid, fixed_m)
+        iv = [vid, rep, s, e, cross_sp_p, cross_call_p, fixed, None, ab_rid, cross_blk_p]
+        my_blk0 = xa_sb_get_val(vid, def_blk)
+        my_blk = (-1 if (my_blk0 is None) else my_blk0)
+        ph = xa_sb_get_val(my_blk, blk_pools)
+        lscr = (xa_air_ra_tgt_scratch(target) if (ph is None) else head(ph))
+        lfp = (xa_air_ra_tgt_fp(target) if (ph is None) else tail(ph))
+        if (al_truthy(cross_blk_p) or al_truthy(cross_sp_p) or al_truthy(cross_call_p) or (s < 0)):
+            if (al_truthy(allow_gc_p) and al_eq(rk, sym("val"))):
+                return xa_air_ra_fast_assign_safe(vregs, al_wrap((i + 1)), n, target, cross_m, sp_cross_m, call_cross_m, arena_m, fixed_m, spans, def_blk, clob_map, allow_gc_p, xa_sb_put(vid, [sym("gc-slot"), gc_next], loc_map), al_wrap((gc_next + 1)), raw_next, raw_sizes, cons(iv, iv_acc), blk_pools)
+            else:
+                sz = (16 if al_eq(rk, sym("simd")) else 8)
+                return xa_air_ra_fast_assign_safe(vregs, al_wrap((i + 1)), n, target, cross_m, sp_cross_m, call_cross_m, arena_m, fixed_m, spans, def_blk, clob_map, allow_gc_p, xa_sb_put(vid, [sym("raw-slot"), raw_next], loc_map), gc_next, al_wrap((raw_next + 1)), xa_sb_put(raw_next, sz, raw_sizes), cons(iv, iv_acc), blk_pools)
+        elif (al_eq(rk, sym("fp")) or al_eq(rk, sym("simd"))):
+            pick = xa_air_ra_fast_pick_local(lfp, s, e, clob_map)
+            if (not (pick is None)):
+                return xa_air_ra_fast_assign_safe(vregs, al_wrap((i + 1)), n, target, cross_m, sp_cross_m, call_cross_m, arena_m, fixed_m, spans, def_blk, clob_map, allow_gc_p, xa_sb_put(vid, head(pick), loc_map), gc_next, raw_next, raw_sizes, cons(iv, iv_acc), xa_sb_put(my_blk, cons(lscr, tail(pick)), blk_pools))
+            else:
+                sz = (16 if al_eq(rk, sym("simd")) else 8)
+                return xa_air_ra_fast_assign_safe(vregs, al_wrap((i + 1)), n, target, cross_m, sp_cross_m, call_cross_m, arena_m, fixed_m, spans, def_blk, clob_map, allow_gc_p, xa_sb_put(vid, [sym("raw-slot"), raw_next], loc_map), gc_next, al_wrap((raw_next + 1)), xa_sb_put(raw_next, sz, raw_sizes), cons(iv, iv_acc), blk_pools)
+        else:
+            pick = xa_air_ra_fast_pick_local(lscr, s, e, clob_map)
+            if (not (pick is None)):
+                return xa_air_ra_fast_assign_safe(vregs, al_wrap((i + 1)), n, target, cross_m, sp_cross_m, call_cross_m, arena_m, fixed_m, spans, def_blk, clob_map, allow_gc_p, xa_sb_put(vid, head(pick), loc_map), gc_next, raw_next, raw_sizes, cons(iv, iv_acc), xa_sb_put(my_blk, cons(tail(pick), lfp), blk_pools))
+            elif (al_truthy(allow_gc_p) and al_eq(rk, sym("val"))):
+                return xa_air_ra_fast_assign_safe(vregs, al_wrap((i + 1)), n, target, cross_m, sp_cross_m, call_cross_m, arena_m, fixed_m, spans, def_blk, clob_map, allow_gc_p, xa_sb_put(vid, [sym("gc-slot"), gc_next], loc_map), al_wrap((gc_next + 1)), raw_next, raw_sizes, cons(iv, iv_acc), blk_pools)
+            else:
+                return xa_air_ra_fast_assign_safe(vregs, al_wrap((i + 1)), n, target, cross_m, sp_cross_m, call_cross_m, arena_m, fixed_m, spans, def_blk, clob_map, allow_gc_p, xa_sb_put(vid, [sym("raw-slot"), raw_next], loc_map), gc_next, al_wrap((raw_next + 1)), xa_sb_put(raw_next, 8, raw_sizes), cons(iv, iv_acc), blk_pools)
+
+# Strict O(N) fallback/sandbox register allocator requiring no backward liveness iteration while preserving all GC/ABI invariants.
+def xa_air_ra_allocate_fast_opts(mfn, target, need_moves_p):
+    blks = xa_air_ra_mfn_blks(mfn)
+    vregs = xa_air_ra_mfn_vregs(mfn)
+    order = xa_air_ra_rpo_order(mfn)
+    acfg = xa_air_ra_compute_arena_cfg(blks, order)
+    id_map = head(acfg)
+    arena_in = tail(acfg)
+    scan = xa_air_ra_fast_scan_blks(blks, order, id_map, arena_in, 0, {}, {}, {}, {}, {}, {}, {}, {}, {}, None, None, None, None, None, None, {})
+    def_blk = nth(0, scan)
+    cross_m = nth(1, scan)
+    sp_cross_m = nth(2, scan)
+    call_cross_m = nth(3, scan)
+    arena_m = nth(4, scan)
+    fixed_m = nth(5, scan)
+    spans = nth(6, scan)
+    fr_list = nth(7, scan)
+    sp_list = nth(8, scan)
+    call_list = nth(9, scan)
+    clob_list = nth(10, scan)
+    ae_list = nth(11, scan)
+    fclob_list = nth(12, scan)
+    blk_spans = nth(13, scan)
+    clob_map = xa_air_ra_build_clob_map(target, sp_list, call_list, clob_list)
+    allow_gc_p = ((not (xa_air_ra_mfn_has_safepoint(mfn) is None)) or ((not (xa_air_ra_mfn_has_catch(mfn) is None)) or (not (sp_list is None))))
+    ares = xa_air_ra_fast_assign_safe(vregs, 0, al_len(vregs), target, cross_m, sp_cross_m, call_cross_m, arena_m, fixed_m, spans, def_blk, clob_map, allow_gc_p, {}, 0, 0, {}, None, {})
+    ivs = nth(4, ares)
+    ivinfo = [sym("ra-ivinfo"), ivs, fr_list, sp_list, call_list, clob_list, ae_list, blk_spans, {}, fclob_list]
+    return xa_air_ra_finalize_frame_and_res_opts(sym("fast"), mfn, target, order, ivinfo, ivs, nth(0, ares), nth(1, ares), nth(2, ares), nth(3, ares), None, need_moves_p)
+
+def xa_air_ra_allocate_fast(mfn, target):
+    return xa_air_ra_allocate_fast_opts(mfn, target, True)
+
+# Note: val in raw-slot is ONLY permitted when (not counted-p) (leaf/noalloc with zero safepoints & zero catch)
+# Raw values (raw-int/fp/simd) crossing EITHER safepoint OR call may NEVER use scratch or fp!
+def xa_air_ra_chk_loc_allowed_p(rk, cross_sp, cross_call, counted_p, loc, target):
+    if al_eq(rk, sym("val")):
+        if al_truthy(xa_air_ra_gc_slot_p(loc)):
+            return counted_p
+        elif al_truthy(xa_air_ra_raw_slot_p(loc)):
+            return (not al_truthy(counted_p))
+        elif stringp(loc):
+            cls = xa_air_ra_tgt_reg_class(target, loc)
+            if al_eq(cls, sym("root")):
+                return True
+            elif al_eq(cls, sym("scratch")):
+                return ((not al_truthy(cross_sp)) and (not al_truthy(cross_call)))
+            else:
+                return None
+        else:
+            return None
+    elif al_eq(rk, sym("raw-int")):
+        if al_truthy(xa_air_ra_raw_slot_p(loc)):
+            return True
+        elif al_truthy(xa_air_ra_gc_slot_p(loc)):
+            return None
+        elif stringp(loc):
+            cls = xa_air_ra_tgt_reg_class(target, loc)
+            if al_eq(cls, sym("rawsave")):
+                return True
+            elif al_eq(cls, sym("root")):
+                return (not al_truthy(counted_p))
+            elif al_eq(cls, sym("scratch")):
+                return ((not al_truthy(cross_sp)) and (not al_truthy(cross_call)))
+            else:
+                return None
+        else:
+            return None
+    elif al_eq(rk, sym("fp")):
+        if al_truthy(xa_air_ra_raw_slot_p(loc)):
+            return True
+        elif al_truthy(xa_air_ra_gc_slot_p(loc)):
+            return None
+        elif stringp(loc):
+            cls = xa_air_ra_tgt_reg_class(target, loc)
+            if al_eq(cls, sym("fpsave")):
+                return True
+            elif al_eq(cls, sym("fp")):
+                return ((not al_truthy(cross_sp)) and (not al_truthy(cross_call)))
+            else:
+                return None
+        else:
+            return None
+    elif al_eq(rk, sym("simd")):
+        if al_truthy(xa_air_ra_raw_slot_p(loc)):
+            return True
+        elif al_truthy(xa_air_ra_gc_slot_p(loc)):
+            return None
+        elif stringp(loc):
+            cls = xa_air_ra_tgt_reg_class(target, loc)
+            return (al_eq(cls, sym("fp")) and ((not al_truthy(cross_sp)) and (not al_truthy(cross_call))))
+        else:
+            return None
+    else:
+        return None
+
+# Builds a set map of physical register names listed in `saved-roots` (unwrapping `(slot . reg)` pairs when counted).
+def xa_air_ra_chk_saved_roots_set(saved_roots, counted_p, m):
+    if (saved_roots is None):
+        return m
+    else:
+        it = head(saved_roots)
+        r = (tail(it) if (al_truthy(counted_p) and pairp(it)) else it)
+        return xa_air_ra_chk_saved_roots_set(tail(saved_roots), counted_p, xa_sb_put(r, True, m))
+
+# Verifies that every required callee-saved register (e.g. under `has-catch`) is present in the result's saved set.
+def xa_air_ra_chk_all_present(regs, saved_m, label, errs):
+    if (regs is None):
+        return errs
+    else:
+        r = head(regs)
+        if (not al_truthy(xa_sb_has_p(r, saved_m))):
+            return xa_air_ra_chk_all_present(tail(regs), saved_m, label, cons((label + (": missing saved reg " + r)), errs))
+        else:
+            return xa_air_ra_chk_all_present(tail(regs), saved_m, label, errs)
+
+# Verifies exact element-by-element agreement between the result's `loc-vec` and `loc-map`.
+def xa_air_ra_chk_loc_vec(vregs, i, n, loc_vec, loc_map, errs):
+    if (i >= n):
+        return errs
+    else:
+        vid = xa_air_ra_vreg_id(al_vec_ref(vregs, i))
+        mloc = xa_sb_get_val(vid, loc_map)
+        vloc = al_vec_ref(loc_vec, i)
+        if (mloc == vloc):
+            return xa_air_ra_chk_loc_vec(vregs, al_wrap((i + 1)), n, loc_vec, loc_map, errs)
+        else:
+            return xa_air_ra_chk_loc_vec(vregs, al_wrap((i + 1)), n, loc_vec, loc_map, cons(("loc-vec mismatch at index " + str(i)), errs))
+
+# Audits every interval for completeness, R1/R2 legality, must-spill, R4 callee-save/GC-slot bounds, clobbers, and overlap buckets.
+def xa_air_ra_chk_ivs_loop(ivs, loc_map, target, counted_p, k_roots, n_gc_slots, saved_root_m, saved_raw_m, saved_fp_m, clob_map, buckets, raw_sizes, errs):
+    if (ivs is None):
+        return [buckets, raw_sizes, errs]
+    else:
+        iv = head(ivs)
+        vid = xa_air_ra_iv_vid(iv)
+        rk = xa_air_ra_rep_kind(xa_air_ra_iv_rep(iv))
+        s = xa_air_ra_iv_start(iv)
+        e = xa_air_ra_iv_end(iv)
+        cross_sp = xa_air_ra_iv_crosses_sp(iv)
+        cross_call = xa_air_ra_iv_crosses_call(iv)
+        must_spill = xa_air_ra_iv_must_spill(iv)
+        loc = xa_sb_get_val(vid, loc_map)
+        if (loc is None):
+            return xa_air_ra_chk_ivs_loop(tail(ivs), loc_map, target, counted_p, k_roots, n_gc_slots, saved_root_m, saved_raw_m, saved_fp_m, clob_map, buckets, raw_sizes, cons(("missing allocation for vreg " + str(vid)), errs))
+        else:
+            errs1 = (cons(("pinned/reserved reg assigned to vreg " + (str(vid) + (": " + loc))), errs) if (stringp(loc) and (al_truthy(xa_air_ra_tgt_is_pinned_p(target, loc)) or al_truthy(xa_air_ra_tgt_is_reserved_p(target, loc)))) else errs)
+            errs2 = (cons(("R1/R2 violation on vreg " + (str(vid) + (" loc=" + format_sexp(loc)))), errs1) if (not al_truthy(xa_air_ra_chk_loc_allowed_p(rk, cross_sp, cross_call, counted_p, loc, target))) else errs1)
+            errs3 = (cons(("catch handler live-in not spilled for vreg " + str(vid)), errs2) if (al_truthy(must_spill) and (not al_truthy(xa_air_ra_any_slot_p(loc)))) else errs2)
+            errs4 = ((cons(("R4 violation: used root reg not in saved-roots: " + loc), errs3) if (al_truthy(xa_air_ra_tgt_is_root_p(target, loc)) and (not al_truthy(xa_sb_has_p(loc, saved_root_m)))) else (cons(("used rawsave reg not in saved-rawsave: " + loc), errs3) if (al_truthy(xa_air_ra_tgt_is_rawsave_p(target, loc)) and (not al_truthy(xa_sb_has_p(loc, saved_raw_m)))) else (cons(("used fpsave reg not in saved-fpsave: " + loc), errs3) if (al_truthy(xa_air_ra_tgt_is_fpsave_p(target, loc)) and (not al_truthy(xa_sb_has_p(loc, saved_fp_m)))) else errs3))) if stringp(loc) else errs3)
+            errs5 = (cons(("R4 violation: gc-slot out of range or collides with saved-roots: " + format_sexp(loc)), errs4) if (al_truthy(xa_air_ra_gc_slot_p(loc)) and ((not al_truthy(counted_p)) or (nth(1, loc) < k_roots) or (nth(1, loc) >= n_gc_slots))) else errs4)
+            errs6 = (cons(("clobber violation on vreg " + (str(vid) + (" reg=" + loc))), errs5) if (stringp(loc) and (s >= 0) and al_truthy(xa_air_ra_reg_clobbered_p(loc, s, e, clob_map))) else errs5)
+            raw_sizes1 = ((lambda slot: (lambda sz: (lambda prev_sz0: (lambda prev_sz: (xa_sb_put(slot, sz, raw_sizes) if (sz > prev_sz) else raw_sizes))((0 if (prev_sz0 is None) else prev_sz0)))(xa_sb_get_val(slot, raw_sizes)))((16 if al_eq(rk, sym("simd")) else 8)))(nth(1, loc)) if al_truthy(xa_air_ra_raw_slot_p(loc)) else raw_sizes)
+            buckets1 = ((lambda cur: xa_sb_put(loc, cons(iv, cur), buckets))(xa_sb_get_val(loc, buckets)) if (s >= 0) else buckets)
+            return xa_air_ra_chk_ivs_loop(tail(ivs), loc_map, target, counted_p, k_roots, n_gc_slots, saved_root_m, saved_raw_m, saved_fp_m, clob_map, buckets1, raw_sizes1, errs6)
+
+# Checks a location's start-sorted interval list for any overlapping live intervals assigned to the same register or slot.
+def xa_air_ra_chk_bucket_sorted(sorted_ivs, prev_iv, loc, errs):
+    if (sorted_ivs is None):
+        return errs
+    else:
+        cur = head(sorted_ivs)
+        if ((not (prev_iv is None)) and (xa_air_ra_iv_start(cur) <= xa_air_ra_iv_end(prev_iv))):
+            return xa_air_ra_chk_bucket_sorted(tail(sorted_ivs), (cur if (xa_air_ra_iv_end(cur) >= xa_air_ra_iv_end(prev_iv)) else prev_iv), loc, cons(("overlap at loc " + (format_sexp(loc) + (" between vregs " + (str(xa_air_ra_iv_vid(prev_iv)) + (" and " + str(xa_air_ra_iv_vid(cur))))))), errs))
+        else:
+            return xa_air_ra_chk_bucket_sorted(tail(sorted_ivs), cur, loc, errs)
+
+# Runs non-overlap verification across every physical register and stack slot bucket.
+def xa_air_ra_chk_all_buckets(keys, buckets, errs):
+    if (keys is None):
+        return errs
+    else:
+        loc = head(keys)
+        ivs = xa_sb_get_val(loc, buckets)
+        sorted = xa_air_ra_sort(ivs, sym("iv-start"))
+        errs1 = xa_air_ra_chk_bucket_sorted(sorted, None, loc, errs)
+        return xa_air_ra_chk_all_buckets(tail(keys), buckets, errs1)
+
+# Verifies that counted-frame `saved-roots` occupy contiguous GC slot indices `0..k-1` in order.
+def xa_air_ra_chk_saved_root_slots_order(saved_roots, idx, errs):
+    if (saved_roots is None):
+        return errs
+    else:
+        it = head(saved_roots)
+        if (pairp(it) and (head(it) == idx)):
+            return xa_air_ra_chk_saved_root_slots_order(tail(saved_roots), al_wrap((idx + 1)), errs)
+        else:
+            return xa_air_ra_chk_saved_root_slots_order(tail(saved_roots), al_wrap((idx + 1)), cons(("R4 violation: saved-root slot mismatch at index " + str(idx)), errs))
+
+# Verifies that every pre/post move emitted inside a live hardware condition-flag range is marked `mov-noflags`.
+def xa_air_ra_chk_moves_flags(moves, flag_ranges, errs):
+    if (moves is None):
+        return errs
+    else:
+        mv = head(moves)
+        pos = nth(0, mv)
+        kind = nth(2, mv)
+        in_fl_flag = nth(5, mv)
+        flav = nth(6, mv)
+        is_pre = (al_eq(kind, sym("reload")) or (al_eq(kind, sym("fixup-in")) or al_eq(kind, sym("tied-copy"))))
+        need_noflags = (xa_air_ra_in_flag_pre_p(pos, flag_ranges) if al_truthy(is_pre) else xa_air_ra_in_flag_post_p(pos, flag_ranges))
+        if (al_truthy(need_noflags) and ((not al_truthy(in_fl_flag)) or (not al_eq(flav, sym("mov-noflags"))))):
+            return xa_air_ra_chk_moves_flags(tail(moves), flag_ranges, cons(("flag-liveness violation at pos " + str(pos)), errs))
+        else:
+            return xa_air_ra_chk_moves_flags(tail(moves), flag_ranges, errs)
+
+# Reports any MIR instruction recorded as illegally clobbering hardware flags inside an open flag-live range.
+def xa_air_ra_chk_flag_clobs(fclobs, errs):
+    if (fclobs is None):
+        return errs
+    else:
+        return xa_air_ra_chk_flag_clobs(tail(fclobs), cons(("flag-clobbering MIR op inside flag-live range at pos " + str(head(fclobs))), errs))
+
+# Index moves by (list pos vid kind) for O(1) lookup of fixup-in / fixup-out / tied-copy
+def xa_air_ra_chk_index_moves(moves, m):
+    if (moves is None):
+        return m
+    else:
+        mv = head(moves)
+        k = [nth(0, mv), nth(1, mv), nth(2, mv)]
+        return xa_air_ra_chk_index_moves(tail(moves), xa_sb_put(k, mv, m))
+
+# Verifies that every fixed-register use constraint is either directly satisfied or backed by a matching `fixup-in` move.
+def xa_air_ra_chk_inst_uses_con(uses, ipos, loc_map, mv_map, errs):
+    if (uses is None):
+        return errs
+    else:
+        u = head(uses)
+        vid = xa_air_ra_opnd_vid(u)
+        con = xa_air_ra_opnd_con(u)
+        if (pairp(con) and al_eq(head(con), sym("fixed"))):
+            preg = nth(1, con)
+            loc = xa_sb_get_val(vid, loc_map)
+            if (loc == preg):
+                return xa_air_ra_chk_inst_uses_con(tail(uses), ipos, loc_map, mv_map, errs)
+            else:
+                mv = xa_sb_get_val([ipos, vid, sym("fixup-in")], mv_map)
+                if ((not (mv is None)) and (nth(3, mv) == preg) and (nth(4, mv) == loc)):
+                    return xa_air_ra_chk_inst_uses_con(tail(uses), ipos, loc_map, mv_map, errs)
+                else:
+                    return xa_air_ra_chk_inst_uses_con(tail(uses), ipos, loc_map, mv_map, cons(("fixed use constraint unlowered for vreg " + (str(vid) + (" at pos " + str(ipos)))), errs))
+        else:
+            return xa_air_ra_chk_inst_uses_con(tail(uses), ipos, loc_map, mv_map, errs)
+
+# Verifies that every fixed or tied def constraint is either directly satisfied or backed by a matching `fixup-out`/`tied-copy` move.
+def xa_air_ra_chk_inst_defs_con(defs, uses, ipos, loc_map, mv_map, errs):
+    if (defs is None):
+        return errs
+    else:
+        d = head(defs)
+        dvid = xa_air_ra_opnd_vid(d)
+        con = xa_air_ra_opnd_con(d)
+        dpos = (ipos if al_eq(con, sym("early")) else al_wrap((ipos + 1)))
+        dloc = xa_sb_get_val(dvid, loc_map)
+        if (pairp(con) and al_eq(head(con), sym("fixed"))):
+            preg = nth(1, con)
+            if (dloc == preg):
+                return xa_air_ra_chk_inst_defs_con(tail(defs), uses, ipos, loc_map, mv_map, errs)
+            else:
+                mv = xa_sb_get_val([dpos, dvid, sym("fixup-out")], mv_map)
+                if ((not (mv is None)) and (nth(3, mv) == dloc) and (nth(4, mv) == preg)):
+                    return xa_air_ra_chk_inst_defs_con(tail(defs), uses, ipos, loc_map, mv_map, errs)
+                else:
+                    return xa_air_ra_chk_inst_defs_con(tail(defs), uses, ipos, loc_map, mv_map, cons(("fixed def constraint unlowered for vreg " + (str(dvid) + (" at pos " + str(dpos)))), errs))
+        elif (pairp(con) and al_eq(head(con), sym("tied")) and pairp(tail(con))):
+            uidx = nth(1, con)
+            if (numberp(uidx) and (uidx >= 0) and (uidx < xa_list_len(uses))):
+                uvid = xa_air_ra_opnd_vid(nth(uidx, uses))
+                uloc = xa_sb_get_val(uvid, loc_map)
+                if (dloc == uloc):
+                    return xa_air_ra_chk_inst_defs_con(tail(defs), uses, ipos, loc_map, mv_map, errs)
+                else:
+                    mv = xa_sb_get_val([ipos, dvid, sym("tied-copy")], mv_map)
+                    if ((not (mv is None)) and (nth(3, mv) == dloc) and (nth(4, mv) == uloc)):
+                        return xa_air_ra_chk_inst_defs_con(tail(defs), uses, ipos, loc_map, mv_map, errs)
+                    else:
+                        return xa_air_ra_chk_inst_defs_con(tail(defs), uses, ipos, loc_map, mv_map, cons(("tied def constraint unlowered for vreg " + (str(dvid) + (" at pos " + str(ipos)))), errs))
+            else:
+                return xa_air_ra_chk_inst_defs_con(tail(defs), uses, ipos, loc_map, mv_map, errs)
+        else:
+            return xa_air_ra_chk_inst_defs_con(tail(defs), uses, ipos, loc_map, mv_map, errs)
+
+# Audits operand constraint satisfaction across every instruction in one basic block.
+def xa_air_ra_chk_constraints_insts(minsts, i, n, bstart, loc_map, mv_map, errs):
+    if (i >= n):
+        return errs
+    else:
+        ipos = al_wrap((bstart + al_wrap((2 * al_wrap((i + 1))))))
+        mi = al_vec_ref(minsts, i)
+        uses = xa_air_ra_minst_uses(mi)
+        defs = xa_air_ra_minst_defs(mi)
+        __th_1 = errs
+        __th_2 = xa_air_ra_chk_inst_uses_con(uses, ipos, loc_map, mv_map, __th_1)
+        __th_3 = xa_air_ra_chk_inst_defs_con(defs, uses, ipos, loc_map, mv_map, __th_2)
+        return xa_air_ra_chk_constraints_insts(minsts, al_wrap((i + 1)), n, bstart, loc_map, mv_map, __th_3)
+
+# Audits operand constraint lowering across all blocks in RPO order.
+def xa_air_ra_chk_constraints_blks(blks, ord, blk_spans, loc_map, mv_map, errs):
+    if (ord is None):
+        return errs
+    else:
+        bid = head(ord)
+        blk = al_vec_ref(blks, bid)
+        bh = xa_sb_get_val(bid, blk_spans)
+        bstart = (0 if (bh is None) else head(bh))
+        minsts = xa_air_ra_mblk_minsts(blk)
+        return xa_air_ra_chk_constraints_blks(blks, tail(ord), blk_spans, loc_map, mv_map, xa_air_ra_chk_constraints_insts(minsts, 0, al_len(minsts), bstart, loc_map, mv_map, errs))
+
+# Looks up the scrub-plan entry corresponding to an `h.arena.exit` linear position.
+def xa_air_ra_chk_ae_find(ae_pos, scrub_plan):
+    if (scrub_plan is None):
+        return None
+    elif (nth(0, head(scrub_plan)) == ae_pos):
+        return head(scrub_plan)
+    else:
+        return xa_air_ra_chk_ae_find(ae_pos, tail(scrub_plan))
+
+# Reports any dead arena-born root location omitted from an `h.arena.exit` scrub list.
+def xa_air_ra_chk_ae_missing(expected, scrub_m, ae_pos, errs):
+    if (expected is None):
+        return errs
+    else:
+        loc = head(expected)
+        if (not al_truthy(xa_sb_has_p(loc, scrub_m))):
+            return xa_air_ra_chk_ae_missing(tail(expected), scrub_m, ae_pos, cons(("arena-exit scrub missing loc " + (format_sexp(loc) + (" at pos " + str(ae_pos)))), errs))
+        else:
+            return xa_air_ra_chk_ae_missing(tail(expected), scrub_m, ae_pos, errs)
+
+# Reports any `h.arena.exit` scrub entry that would erroneously overwrite a value still live across the exit.
+def xa_air_ra_chk_ae_live(scrub_locs, live_locs, ae_pos, errs):
+    if (scrub_locs is None):
+        return errs
+    else:
+        loc = head(scrub_locs)
+        if al_truthy(xa_sb_has_p(loc, live_locs)):
+            return xa_air_ra_chk_ae_live(tail(scrub_locs), live_locs, ae_pos, cons(("arena-exit scrub overwrites live loc " + (format_sexp(loc) + (" at pos " + str(ae_pos)))), errs))
+        else:
+            return xa_air_ra_chk_ae_live(tail(scrub_locs), live_locs, ae_pos, errs)
+
+# Independent region-based scrub verification
+# Recomputes expected arena-exit scrub sets independently and checks every exit for missing scrubs and live-value clobbers.
+def xa_air_ra_chk_arena_exits(ae_list, scrub_plan, ivs, loc_map, target, errs):
+    if (ae_list is None):
+        return errs
+    else:
+        ae = head(ae_list)
+        ae_pos = nth(0, ae)
+        res_vids = nth(1, ae)
+        closing_rid = nth(2, ae)
+        live_locs = xa_air_ra_live_across_ae_locs(ivs, ae_pos, loc_map, {})
+        expected = xa_air_ra_scrub_locs_for_ae(ivs, closing_rid, res_vids, live_locs, loc_map, target, {}, None)
+        entry = xa_air_ra_chk_ae_find(ae_pos, scrub_plan)
+        if (entry is None):
+            return xa_air_ra_chk_arena_exits(tail(ae_list), scrub_plan, ivs, loc_map, target, cons(("missing scrub-plan entry for arena-exit at pos " + str(ae_pos)), errs))
+        else:
+            slocs = nth(1, entry)
+            sm = xa_air_ra_wl_set_loop(slocs, {})
+            __th_1 = errs
+            __th_2 = xa_air_ra_chk_ae_missing(expected, sm, ae_pos, __th_1)
+            __th_3 = xa_air_ra_chk_ae_live(slocs, live_locs, ae_pos, __th_2)
+            return xa_air_ra_chk_arena_exits(tail(ae_list), scrub_plan, ivs, loc_map, target, __th_3)
+
+# Verifies that a sequentialized parallel-copy move list contains zero illegal memory-to-memory moves.
+def xa_air_ra_chk_parcopy_movs(movs, errs):
+    if (movs is None):
+        return errs
+    else:
+        m = head(movs)
+        if (pairp(m) and al_eq(head(m), sym("mov")) and al_truthy(xa_air_ra_parcopy_slot_p(nth(1, m))) and al_truthy(xa_air_ra_parcopy_slot_p(nth(2, m)))):
+            return xa_air_ra_chk_parcopy_movs(tail(movs), cons("parcopy emitted illegal mem-to-mem mov", errs))
+        else:
+            return xa_air_ra_chk_parcopy_movs(tail(movs), errs)
+
+# Audits all resolved edge parallel copies for resolver errors and forbidden memory-to-memory moves.
+def xa_air_ra_chk_parcopies(pcs, errs):
+    if (pcs is None):
+        return errs
+    else:
+        movs = nth(2, head(pcs))
+        if (pairp(movs) and al_eq(head(movs), sym("err"))):
+            return xa_air_ra_chk_parcopies(tail(pcs), cons(("parcopy error: " + nth(1, movs)), errs))
+        else:
+            return xa_air_ra_chk_parcopies(tail(pcs), xa_air_ra_chk_parcopy_movs(movs, errs))
+
+# Tallies 16-byte SIMD vs 8-byte scalar raw slots observed by the checker to independently validate `raw-bytes`.
+def xa_air_ra_chk_sum_raw_sizes(keys, raw_sizes, n16, n8):
+    if (keys is None):
+        return cons(n16, n8)
+    else:
+        sz = xa_sb_get_val(head(keys), raw_sizes)
+        if (sz > 8):
+            return xa_air_ra_chk_sum_raw_sizes(tail(keys), raw_sizes, al_wrap((n16 + 1)), n8)
+        else:
+            return xa_air_ra_chk_sum_raw_sizes(tail(keys), raw_sizes, n16, al_wrap((n8 + 1)))
+
+# Independent post-allocation soundness verifier checking liveness, R1/R2/R4 invariants, overlaps, alignment, constraints, flags, parcopies, and scrubs.
+def xa_air_ra_check_result(mfn, target, res):
+    order = xa_air_ra_rpo_order(mfn)
+    liv = xa_air_ra_liveness(mfn, order, 0)
+    errs0 = (["liveness worklist truncated before fixpoint"] if (not (nth(3, liv) is None)) else None)
+    ivinfo = xa_air_ra_build_intervals(mfn, order, nth(0, liv), nth(1, liv))
+    ivs = xa_air_ra_ivinfo_ivs(ivinfo)
+    clob_map = xa_air_ra_build_clob_map(target, xa_air_ra_ivinfo_safepoints(ivinfo), xa_air_ra_ivinfo_calls(ivinfo), xa_air_ra_ivinfo_clobbers(ivinfo))
+    vregs = xa_air_ra_mfn_vregs(mfn)
+    nv = al_len(vregs)
+    loc_map = xa_air_ra_res_loc_map(res)
+    loc_vec = xa_air_ra_res_loc_vec(res)
+    counted_p = xa_air_ra_res_counted_p(res)
+    n_gc_slots = xa_air_ra_res_n_gc_slots(res)
+    saved_roots = xa_air_ra_res_saved_roots(res)
+    saved_rawsave = xa_air_ra_res_saved_rawsave(res)
+    saved_fpsave = xa_air_ra_res_saved_fpsave(res)
+    k_roots = xa_list_len(saved_roots)
+    saved_root_m = xa_air_ra_chk_saved_roots_set(saved_roots, counted_p, {})
+    saved_raw_m = xa_air_ra_wl_set_loop(saved_rawsave, {})
+    saved_fp_m = xa_air_ra_wl_set_loop(saved_fpsave, {})
+    raw_bytes = xa_air_ra_res_raw_bytes(res)
+    tot_bytes = xa_air_ra_res_total_frame_bytes(res)
+    align = xa_air_ra_tgt_stack_align(target)
+    has_catch = (not (xa_air_ra_mfn_has_catch(mfn) is None))
+    has_sp = (True if (not (xa_air_ra_mfn_has_safepoint(mfn) is None)) else (True if (not (xa_air_ra_ivinfo_safepoints(ivinfo) is None)) else has_catch))
+    errs1 = (xa_air_ra_chk_saved_root_slots_order(saved_roots, 0, errs0) if al_truthy(counted_p) else (cons("uncounted frame must have n-gc-slots = 0", errs0) if (not (n_gc_slots == 0)) else errs0))
+    errs2 = (cons("safepointing/catch function must have counted frame", errs1) if (al_truthy(has_sp) and (not al_truthy(counted_p))) else errs1)
+    errs3 = ((lambda __th_1: (lambda __th_2: (lambda __th_3: xa_air_ra_chk_all_present(xa_air_ra_tgt_fpsave(target), saved_fp_m, "has-catch fpsave", __th_3))(xa_air_ra_chk_all_present(xa_air_ra_tgt_rawsave(target), saved_raw_m, "has-catch rawsave", __th_2)))(xa_air_ra_chk_all_present(xa_air_ra_tgt_root(target), saved_root_m, "has-catch root", __th_1)))(errs2) if al_truthy(has_catch) else errs2)
+    errs4 = (cons("loc-vec length mismatch", errs3) if ((not vecp(loc_vec)) or (not (al_len(loc_vec) == nv))) else xa_air_ra_chk_loc_vec(vregs, 0, nv, loc_vec, loc_map, errs3))
+    chk = xa_air_ra_chk_ivs_loop(ivs, loc_map, target, counted_p, k_roots, n_gc_slots, saved_root_m, saved_raw_m, saved_fp_m, clob_map, {}, {}, errs4)
+    buckets = nth(0, chk)
+    raw_sizes = nth(1, chk)
+    errs5 = nth(2, chk)
+    rstats = xa_air_ra_chk_sum_raw_sizes(map_keys(raw_sizes), raw_sizes, 0, 0)
+    n16 = head(rstats)
+    n8 = tail(rstats)
+    eff_align = (xa_air_ra_max2(16, align) if (n16 > 0) else align)
+    save_raw_bytes = al_wrap((8 * al_wrap(((0 if al_truthy(counted_p) else k_roots) + al_wrap((xa_list_len(saved_rawsave) + xa_list_len(saved_fpsave)))))))
+    req_raw = xa_air_ra_align_up(al_wrap((al_wrap((16 * n16)) + al_wrap((al_wrap((8 * n8)) + save_raw_bytes)))), eff_align)
+    hdr_gc_bytes = (al_wrap((8 * al_wrap((1 + n_gc_slots)))) if al_truthy(counted_p) else 0)
+    errs6 = (cons(("raw-bytes not aligned to " + str(eff_align)), errs5) if (not ((raw_bytes % eff_align) == 0)) else errs5)
+    errs7 = (cons(("raw-bytes too small: " + (str(raw_bytes) + (" < " + str(req_raw)))), errs6) if (raw_bytes < req_raw) else errs6)
+    errs8 = (cons("total-frame-bytes smaller than hdr+gc+raw", errs7) if (tot_bytes < al_wrap((hdr_gc_bytes + raw_bytes))) else errs7)
+    errs9 = (cons("A64 total frame bytes not 16-byte aligned", errs8) if ((align == 16) and (not ((tot_bytes % 16) == 0))) else errs8)
+    errs10 = (cons("A64 counted GC area not 16-byte aligned", errs9) if ((align == 16) and al_truthy(counted_p) and (not ((hdr_gc_bytes % 16) == 0))) else errs9)
+    errs11 = xa_air_ra_chk_all_buckets(map_keys(buckets), buckets, errs10)
+    errs12 = xa_air_ra_chk_moves_flags(xa_air_ra_res_moves(res), xa_air_ra_ivinfo_flag_ranges(ivinfo), errs11)
+    errs13 = xa_air_ra_chk_flag_clobs(xa_air_ra_ivinfo_flag_clobs(ivinfo), errs12)
+    mv_map = xa_air_ra_chk_index_moves(xa_air_ra_res_moves(res), {})
+    errs14 = xa_air_ra_chk_constraints_blks(xa_air_ra_mfn_blks(mfn), order, xa_air_ra_ivinfo_blk_spans(ivinfo), loc_map, mv_map, errs13)
+    errs15 = xa_air_ra_chk_parcopies(xa_air_ra_res_parcopies(res), errs14)
+    errs16 = xa_air_ra_chk_arena_exits(xa_air_ra_ivinfo_arena_exits(ivinfo), xa_air_ra_res_scrub_plan(res), ivs, loc_map, target, errs15)
+    final_errs = reverse(errs16)
+    return [(final_errs is None), final_errs]
+
+# Deterministic 50% `val` / 30% `i64` / 10% `f64` / 10% `simd` rep selector for synthetic stress benchmarks.
+def xa_air_ra_gen_rep_for(idx):
+    m = (idx % 10)
+    if (m < 5):
+        return "val"
+    elif (m < 8):
+        return "i64"
+    elif (m == 8):
+        return "f64"
+    else:
+        return "simd"
+
+# Synthesizes a block's batch of typed virtual register descriptors for stress testing.
+def xa_air_ra_gen_blk_vregs(vid, count, base_idx, acc):
+    if (count <= 0):
+        return reverse(acc)
+    else:
+        rep = xa_air_ra_gen_rep_for(al_wrap((base_idx + count)))
+        vr = xa_air_ra_mk_vreg(vid, ("v" + str(vid)), rep)
+        return xa_air_ra_gen_blk_vregs(al_wrap((vid + 1)), al_wrap((count - 1)), base_idx, cons(vr, acc))
+
+# Synthesizes mixed GC, call, arithmetic, flag-def, FP, SIMD, and arena enter/exit instructions for one stress block.
+def xa_air_ra_gen_blk_insts(vids, live_val, live_i64, live_f64, live_simd, bid, in_arena, acc):
+    if (vids is None):
+        return reverse(acc)
+    else:
+        vid = head(vids)
+        rest = tail(vids)
+        idx = al_wrap((bid + vid))
+        rep = xa_air_ra_gen_rep_for(vid)
+        is_last = (rest is None)
+        if (al_truthy(in_arena) and al_truthy(is_last) and ((bid % 10) == 7)):
+            return xa_air_ra_gen_blk_insts(rest, vid, live_i64, live_f64, live_simd, bid, None, cons(xa_air_ra_mk_minst("h.arena.exit", [xa_air_ra_mk_use(live_val, sym("any"))], [xa_air_ra_mk_def(vid, sym("any"))], None, 33), acc))
+        elif ((not al_truthy(in_arena)) and (acc is None) and ((bid % 10) == 6)):
+            return xa_air_ra_gen_blk_insts(rest, vid, live_i64, live_f64, live_simd, bid, True, cons(xa_air_ra_mk_minst("h.cons", [xa_air_ra_mk_use(live_val, sym("any"))], [xa_air_ra_mk_def(vid, sym("any"))], None, 1), cons(xa_air_ra_mk_minst("h.arena.enter", None, None, None, 16), acc)))
+        elif (rep == "val"):
+            is_call = ((idx % 5) == 0)
+            is_sp = ((idx % 3) == 0)
+            return xa_air_ra_gen_blk_insts(rest, vid, live_i64, live_f64, live_simd, bid, in_arena, cons(xa_air_ra_mk_minst(("call" if al_truthy(is_call) else ("h.cons" if al_truthy(is_sp) else "h.car")), [xa_air_ra_mk_use(live_val, sym("any"))], [xa_air_ra_mk_def(vid, sym("any"))], None, (3 if al_truthy(is_call) else (1 if al_truthy(is_sp) else 0))), acc))
+        elif (rep == "i64"):
+            is_fdef = (((bid % 10) == 4) if al_truthy(is_last) else None)
+            return xa_air_ra_gen_blk_insts(rest, live_val, vid, live_f64, live_simd, bid, in_arena, cons(xa_air_ra_mk_minst(("l.add.ovf" if al_truthy(is_fdef) else "l.add"), [xa_air_ra_mk_use(live_i64, sym("any"))], [xa_air_ra_mk_def(vid, sym("any"))], None, (4 if al_truthy(is_fdef) else 0)), acc))
+        elif (rep == "f64"):
+            return xa_air_ra_gen_blk_insts(rest, live_val, live_i64, vid, live_simd, bid, in_arena, cons(xa_air_ra_mk_minst("l.fadd", [xa_air_ra_mk_use(live_f64, sym("fp"))], [xa_air_ra_mk_def(vid, sym("fp"))], None, 0), acc))
+        else:
+            return xa_air_ra_gen_blk_insts(rest, live_val, live_i64, live_f64, vid, bid, in_arena, cons(xa_air_ra_mk_minst("v.add", [xa_air_ra_mk_use(live_simd, sym("fp"))], [xa_air_ra_mk_def(vid, sym("fp"))], None, 0), acc))
+
+# Generates a contiguous list of sequential vreg IDs for stress-block parameters or body defs.
+def xa_air_ra_gen_vid_list(start, cnt, acc):
+    if (cnt <= 0):
+        return reverse(acc)
+    else:
+        return xa_air_ra_gen_vid_list(al_wrap((start + 1)), al_wrap((cnt - 1)), cons(start, acc))
+
+# Constructs a cyclic CFG with loops, diamonds, cold blocks, arena regions, and swapping edge copies for stress testing.
+def xa_air_ra_gen_stress_loop(bid, n_blks, vpb, next_vid, live_val, live_i64, live_f64, live_simd, vreg_acc, blk_acc):
+    if (bid >= n_blks):
+        return xa_air_ra_mk_mfn("stress_fn", xa_air_list_to_vec(reverse(vreg_acc)), xa_air_list_to_vec(reverse(blk_acc)), True, None, None)
+    else:
+        is_entry = (bid == 0)
+        rem_blks = al_wrap((n_blks - bid))
+        mod10 = (bid % 10)
+        is_loop_hdr = ((not al_truthy(is_entry)) and ((mod10 == 2) and (rem_blks >= 3)))
+        is_loop_body = ((not al_truthy(is_entry)) and ((mod10 == 3) and (bid >= 3)))
+        is_diamond_split = ((not al_truthy(is_entry)) and ((mod10 == 4) and (rem_blks >= 4)))
+        is_diamond_join = ((not al_truthy(is_entry)) and (mod10 == 7))
+        is_cold = ((not al_truthy(is_entry)) and ((mod10 == 9) and (al_wrap((bid + 1)) < n_blks)))
+        n_params = (4 if al_truthy(is_entry) else (2 if (al_truthy(is_loop_hdr) or al_truthy(is_diamond_join)) else 0))
+        n_body = xa_air_ra_max2(2, al_wrap((vpb - n_params)))
+        pvids = xa_air_ra_gen_vid_list(next_vid, n_params, None)
+        bvids = xa_air_ra_gen_vid_list(al_wrap((next_vid + n_params)), n_body, None)
+        p_vregs = ([xa_air_ra_mk_vreg(nth(0, pvids), "p_val", "val"), xa_air_ra_mk_vreg(nth(1, pvids), "p_i64", "i64"), xa_air_ra_mk_vreg(nth(2, pvids), "p_f64", "f64"), xa_air_ra_mk_vreg(nth(3, pvids), "p_simd", "simd")] if al_truthy(is_entry) else ([xa_air_ra_mk_vreg(nth(0, pvids), ("p" + str(nth(0, pvids))), "val"), xa_air_ra_mk_vreg(nth(1, pvids), ("p" + str(nth(1, pvids))), "val")] if (n_params == 2) else None))
+        b_vregs = xa_air_ra_gen_blk_vregs(al_wrap((next_vid + n_params)), n_body, bid, None)
+        lv0 = (nth(0, pvids) if al_truthy(is_entry) else (nth(0, pvids) if (n_params == 2) else live_val))
+        li0 = (nth(1, pvids) if al_truthy(is_entry) else live_i64)
+        lf0 = (nth(2, pvids) if al_truthy(is_entry) else live_f64)
+        ls0 = (nth(3, pvids) if al_truthy(is_entry) else live_simd)
+        in_arena0 = (mod10 == 7)
+        body_insts = xa_air_ra_gen_blk_insts(bvids, lv0, li0, lf0, ls0, bid, in_arena0, None)
+        last_bvid = nth(al_wrap((n_body - 1)), bvids)
+        ret_inst = ([xa_air_ra_mk_minst("ret", [xa_air_ra_mk_use(lv0, sym("any"))], None, None, 0)] if (al_wrap((bid + 1)) == n_blks) else [xa_air_ra_mk_minst(("br" if al_truthy(is_diamond_split) else "jump"), [xa_air_ra_mk_use(last_bvid, sym("any"))], None, None, (8 if al_truthy(is_diamond_split) else 0))])
+        minsts = xa_append_fast(body_insts, ret_inst)
+        next_bid = al_wrap((bid + 1))
+        succs = (None if (next_bid == n_blks) else ([al_wrap((bid - 1)), next_bid] if al_truthy(is_loop_body) else ([next_bid, al_wrap((bid + 2))] if al_truthy(is_diamond_split) else ([al_wrap((bid + 2))] if ((mod10 == 5) and (al_wrap((bid + 2)) < n_blks)) else [next_bid]))))
+        ecs = ((lambda hdr_p0: (lambda hdr_p1: [[al_wrap((bid - 1)), [cons(hdr_p0, hdr_p1), cons(hdr_p1, hdr_p0)]]])(al_wrap((hdr_p0 + 1))))(al_wrap((next_vid - vpb))) if al_truthy(is_loop_body) else ((lambda np0: (lambda np1: [[next_bid, [cons(np0, lv0), cons(np1, lv0)]]])(al_wrap((np0 + 1))))(al_wrap((next_vid + al_wrap((n_params + n_body))))) if (((next_bid % 10) == 2) and (al_wrap((next_bid + 3)) <= n_blks)) else ((lambda np0: (lambda np1: [[next_bid, [cons(np0, lv0), cons(np1, lv0)]]])(al_wrap((np0 + 1))))(al_wrap((next_vid + al_wrap((n_params + n_body))))) if (((next_bid % 10) == 7) and (next_bid < n_blks)) else ((lambda np0: (lambda np1: [[al_wrap((bid + 2)), [cons(np0, lv0), cons(np1, lv0)]]])(al_wrap((np0 + 1))))(al_wrap((next_vid + al_wrap((n_params + al_wrap((n_body + vpb))))))) if ((mod10 == 5) and (al_wrap((bid + 2)) < n_blks) and ((al_wrap((bid + 2)) % 10) == 7)) else None))))
+        blk = xa_air_ra_mk_mblk(bid, ("b" + str(bid)), is_cold, pvids, minsts, succs, ecs)
+        vreg_acc1 = xa_rev_prepend(b_vregs, xa_rev_prepend(p_vregs, vreg_acc))
+        return xa_air_ra_gen_stress_loop(al_wrap((bid + 1)), n_blks, vpb, al_wrap((next_vid + al_wrap((n_params + n_body)))), lv0, li0, lf0, ls0, vreg_acc1, cons(blk, blk_acc))
+
+# Builds a parameterized synthetic MIR stress function (minimum 6 blocks, 4 vregs/block) for benchmarking and verification.
+def xa_air_ra_gen_stress_mfn(n_blks, vregs_per_blk):
+    nb = xa_air_ra_max2(6, n_blks)
+    vpb = xa_air_ra_max2(4, vregs_per_blk)
+    return xa_air_ra_gen_stress_loop(0, nb, vpb, 0, 0, 1, 2, 3, None, None)
+
+# Pure benchmark runner & self-test suite (covers all 12 audit fixes!)
+# Sums the total sequentialized moves emitted across all resolved CFG edge parallel copies for benchmark stats.
+def xa_air_ra_count_parcopy_movs(pcs, acc):
+    if (pcs is None):
+        return acc
+    else:
+        return xa_air_ra_count_parcopy_movs(tail(pcs), al_wrap((acc + xa_list_len(nth(2, head(pcs))))))
+
+# Runs and verifies both `allocate` and `allocate-fast` on a MIR function and returns pass flags and frame metrics.
+def xa_air_ra_bench_run(mfn, target):
+    r_full = xa_air_ra_allocate(mfn, target)
+    c_full = xa_air_ra_check_result(mfn, target, r_full)
+    r_fast = xa_air_ra_allocate_fast(mfn, target)
+    c_fast = xa_air_ra_check_result(mfn, target, r_fast)
+    return [nth(0, c_full), nth(0, c_fast), al_len(xa_air_ra_mfn_vregs(mfn)), al_len(xa_air_ra_mfn_blks(mfn)), xa_air_ra_res_n_gc_slots(r_full), xa_air_ra_res_n_gc_slots(r_fast), xa_air_ra_res_raw_bytes(r_full), xa_air_ra_count_parcopy_movs(xa_air_ra_res_parcopies(r_full), 0), nth(1, c_full), nth(1, c_fast)]
+
+# Executes a resolved sequential move list against a symbolic register/slot environment for parallel-copy testing.
+def xa_air_ra_sim_parcopy_apply(movs, env):
+    if (movs is None):
+        return env
+    else:
+        m = head(movs)
+        dst = nth(1, m)
+        src = nth(2, m)
+        vh = xa_sb_get(src, env)
+        val = (src if (vh is None) else tail(vh))
+        return xa_air_ra_sim_parcopy_apply(tail(movs), xa_sb_put(dst, val, env))
+
+# Populates distinct symbolic initial values for every location referenced by a parallel-copy test case.
+def xa_air_ra_sim_init_env(copies, env):
+    if (copies is None):
+        return env
+    else:
+        p = head(copies)
+        d = head(p)
+        s = tail(p)
+        e1 = (xa_sb_put(d, ("V_" + format_sexp(d)), env) if (xa_sb_get(d, env) is None) else env)
+        e2 = (xa_sb_put(s, ("V_" + format_sexp(s)), e1) if (xa_sb_get(s, e1) is None) else e1)
+        return xa_air_ra_sim_init_env(tail(copies), e2)
+
+# Checks that each parallel-copy destination ends up holding the exact initial symbolic value of its source.
+def xa_air_ra_sim_verify_copies(copies, init_env, end_env):
+    if (copies is None):
+        return True
+    else:
+        p = head(copies)
+        d = head(p)
+        s = tail(p)
+        want = tail(xa_sb_get(s, init_env))
+        got = tail(xa_sb_get(d, end_env))
+        if (want == got):
+            return xa_air_ra_sim_verify_copies(tail(copies), init_env, end_env)
+        else:
+            return None
+
+# Predicate asserting that a simulated parallel-copy move sequence contains no direct slot-to-slot moves.
+def xa_air_ra_sim_no_mem2mem(movs):
+    if (movs is None):
+        return True
+    elif (pairp(head(movs)) and al_eq(head(head(movs)), sym("mov")) and al_truthy(xa_air_ra_parcopy_slot_p(nth(1, head(movs)))) and al_truthy(xa_air_ra_parcopy_slot_p(nth(2, head(movs))))):
+        return None
+    else:
+        return xa_air_ra_sim_no_mem2mem(tail(movs))
+
+# End-to-end oracle testing `xa-air-ra-resolve-parcopy` for error-free, mem-to-mem-free semantic equivalence.
+def xa_air_ra_sim_parcopy_check_p(copies, tmp_reg):
+    movs = xa_air_ra_resolve_parcopy(copies, tmp_reg)
+    if (pairp(movs) and al_eq(head(movs), sym("err"))):
+        return None
+    else:
+        init_env = xa_air_ra_sim_init_env(copies, {})
+        end_env = xa_air_ra_sim_parcopy_apply(movs, init_env)
+        return (xa_air_ra_sim_verify_copies(copies, init_env, end_env) if al_truthy(xa_air_ra_sim_no_mem2mem(movs)) else None)
+
+# Test helper retrieving the scrub-location list at a given `h.arena.exit` position from a scrub plan.
+def xa_air_ra_find_scrub_entry(ae_pos, plan):
+    if (plan is None):
+        return None
+    elif (nth(0, head(plan)) == ae_pos):
+        return nth(1, head(plan))
+    else:
+        return xa_air_ra_find_scrub_entry(ae_pos, tail(plan))
+
+# Test helper checking whether an allocation's move list contains at least one move of a given kind.
+def xa_air_ra_has_move_kind_p(moves, kind):
+    if (moves is None):
+        return None
+    elif al_eq(nth(2, head(moves)), kind):
+        return True
+    else:
+        return xa_air_ra_has_move_kind_p(tail(moves), kind)
+
+# Self-test and benchmark suite covering parallel copies, AIR bridging, nested arenas, catch handlers, raw safepoints, RPO, allocas, tailcalls, and 100-block stress.
+def xa_air_ra_bench_suite():
+    tx64 = xa_air_ra_target_x64()
+    ta64 = xa_air_ra_target_a64()
+    pc1 = xa_air_ra_sim_parcopy_check_p([cons("rax", "rbx"), cons("rbx", "rax"), cons("rcx", "rax"), cons("rdx", "rdx")], "r11")
+    pc2 = xa_air_ra_sim_parcopy_check_p([cons("x0", "x1"), cons("x1", "x2"), cons("x2", "x0"), cons([sym("gc-slot"), 0], [sym("gc-slot"), 1]), cons([sym("gc-slot"), 1], [sym("gc-slot"), 0])], "x16")
+    pc3 = xa_air_ra_sim_parcopy_check_p([cons([sym("gc-slot"), 0], [sym("gc-slot"), 1]), cons([sym("gc-slot"), 1], [sym("gc-slot"), 0]), cons("xmm0", "xmm1"), cons("xmm1", "xmm0"), cons([sym("simd-slot"), 0], [sym("simd-slot"), 1]), cons([sym("simd-slot"), 1], [sym("simd-slot"), 0])], "r11")
+    pc_a64_simd_fp_movs = xa_air_ra_resolve_parcopy([cons([sym("simd-slot"), 0], "d0"), cons("d0", "d1")], "x16")
+    pc_a64_simd_fp_ok = ((((xa_air_ra_resolve_parcopy([cons([sym("simd-slot"), 0], "xmm0"), cons("xmm0", "xmm1")], "r11") == [[sym("mov"), [sym("simd-slot"), 0], "xmm0"], [sym("mov"), "xmm0", "xmm1"]]) if al_truthy(xa_air_ra_sim_parcopy_check_p([cons("d0", [sym("raw-slot"), 0]), cons([sym("raw-slot"), 0], [sym("raw-slot"), 1])], "x16")) else None) if al_truthy(xa_air_ra_sim_parcopy_check_p([cons([sym("simd-slot"), 0], "d0"), cons("d0", "d1"), cons("d1", "d0")], "x16")) else None) if (pc_a64_simd_fp_movs == [[sym("mov"), [sym("simd-slot"), 0], "d0"], [sym("mov"), "d0", "d1"]]) else None)
+    pc_err_tmp = al_eq(head(xa_air_ra_resolve_parcopy([cons("rax", "r11")], "r11")), sym("err"))
+    pc_err_dup = al_eq(head(xa_air_ra_resolve_parcopy([cons("rax", "rbx"), cons("rax", "rcx")], "r11")), sym("err"))
+    air_src = "(func sum_loop ((xs val) (acc val)) -> (val)\n                     (attrs (effects alloc trap) (caps))\n                     (block entry ((xs val) (acc val))\n                       (= c (h.null? xs))\n                       (br c (done) (step)))\n                     (block done ()\n                       (ret acc))\n                     (block step ()\n                       (= hd (h.car xs))\n                       (= tl (h.cdr xs))\n                       (= s (h.add acc hd))\n                       (jump entry tl s)))"
+    air_fn = tail(xa_air_parse_func(head(xa_std_parse_lisp(air_src))))
+    mfn_x64 = xa_air_ra_from_air_fn(air_fn, tx64)
+    mfn_a64 = xa_air_ra_from_air_fn(air_fn, ta64)
+    b_air_x64 = xa_air_ra_bench_run(mfn_x64, tx64)
+    b_air_a64 = xa_air_ra_bench_run(mfn_a64, ta64)
+    avregs = xa_air_list_to_vec([xa_air_ra_mk_vreg(0, "v_outer", "val"), xa_air_ra_mk_vreg(1, "v_a1", "val"), xa_air_ra_mk_vreg(2, "v_a2_cold", "val"), xa_air_ra_mk_vreg(3, "v_res2", "val"), xa_air_ra_mk_vreg(4, "v_res1", "val")])
+    ab0 = xa_air_ra_mk_mblk(0, "entry", None, [0], [xa_air_ra_mk_minst("h.arena.enter", None, None, None, 16), xa_air_ra_mk_minst("h.cons", [xa_air_ra_mk_use(0, sym("any"))], [xa_air_ra_mk_def(1, sym("any"))], None, 1), xa_air_ra_mk_minst("h.arena.enter", None, None, None, 16), xa_air_ra_mk_minst("br", [xa_air_ra_mk_use(1, sym("any"))], None, None, 0)], [2, 1], None)
+    ab1 = xa_air_ra_mk_mblk(1, "inner_cold", True, None, [xa_air_ra_mk_minst("h.cons", [xa_air_ra_mk_use(1, sym("any"))], [xa_air_ra_mk_def(2, sym("any"))], None, 1), xa_air_ra_mk_minst("call", None, None, None, 3), xa_air_ra_mk_minst("h.car", [xa_air_ra_mk_use(2, sym("any"))], None, None, 0), xa_air_ra_mk_minst("jump", None, None, None, 0)], [2], None)
+    ab2 = xa_air_ra_mk_mblk(2, "exits", None, None, [xa_air_ra_mk_minst("h.arena.exit", [xa_air_ra_mk_use(1, sym("any"))], [xa_air_ra_mk_def(3, sym("any"))], None, 33), xa_air_ra_mk_minst("h.arena.exit", [xa_air_ra_mk_use(3, sym("any"))], [xa_air_ra_mk_def(4, sym("any"))], None, 33), xa_air_ra_mk_minst("h.cons", [xa_air_ra_mk_use(0, sym("any")), xa_air_ra_mk_use(4, sym("any"))], [xa_air_ra_mk_def(4, sym("any"))], None, 1), xa_air_ra_mk_minst("ret", [xa_air_ra_mk_use(0, sym("any")), xa_air_ra_mk_use(4, sym("any"))], None, None, 0)], None, None)
+    amfn = xa_air_ra_mk_mfn("nested_arena_cold", avregs, xa_air_list_to_vec([ab0, ab1, ab2]), True, None, None)
+    ar_x64 = xa_air_ra_allocate(amfn, tx64)
+    ac_x64 = xa_air_ra_check_result(amfn, tx64, ar_x64)
+    ar_fast = xa_air_ra_allocate_fast(amfn, tx64)
+    ac_fast = xa_air_ra_check_result(amfn, tx64, ar_fast)
+    v2_loc = tail(xa_sb_get(2, xa_air_ra_res_loc_map(ar_x64)))
+    v0_loc = tail(xa_sb_get(0, xa_air_ra_res_loc_map(ar_x64)))
+    v1_loc = tail(xa_sb_get(1, xa_air_ra_res_loc_map(ar_x64)))
+    ae0_scrubs = nth(1, nth(0, xa_air_ra_res_scrub_plan(ar_x64)))
+    arena_nested_ok = (((((not al_truthy(xa_air_ra_in_list_p(v0_loc, ae0_scrubs))) and (not al_truthy(xa_air_ra_in_list_p(v1_loc, ae0_scrubs)))) if al_truthy(xa_air_ra_in_list_p(v2_loc, ae0_scrubs)) else None) if al_truthy(nth(0, ac_fast)) else None) if al_truthy(nth(0, ac_x64)) else None)
+    air_catch = "(func catch_test ((x val) (n i64)) -> (val)\n                       (attrs (effects alloc trap) (caps))\n                       (block entry ((x val) (n i64))\n                         (h.catch.enter (blk hblk))\n                         (= (sh i64) (l.shl (i 1) n))\n                         (= y (call.clo x sh))\n                         (h.catch.exit)\n                         (ret y))\n                       (block hblk () (attrs handler)\n                         (= r (h.cons x x))\n                         (ret r)))"
+    af_catch = tail(xa_air_parse_func(head(xa_std_parse_lisp(air_catch))))
+    mc_x64 = xa_air_ra_from_air_fn(af_catch, tx64)
+    mc_a64 = xa_air_ra_from_air_fn(af_catch, ta64)
+    rc_x64 = xa_air_ra_allocate(mc_x64, tx64)
+    rc_a64 = xa_air_ra_allocate(mc_a64, ta64)
+    rc_fast = xa_air_ra_allocate_fast(mc_x64, tx64)
+    cc_x64 = xa_air_ra_check_result(mc_x64, tx64, rc_x64)
+    cc_a64 = xa_air_ra_check_result(mc_a64, ta64, rc_a64)
+    cc_fast = xa_air_ra_check_result(mc_x64, tx64, rc_fast)
+    catch_ok = (((((((xa_air_ra_gc_slot_p(tail(xa_sb_get(0, xa_air_ra_res_loc_map(rc_x64)))) if (xa_list_len(xa_air_ra_res_saved_fpsave(rc_a64)) == 8) else None) if (xa_list_len(xa_air_ra_res_saved_rawsave(rc_a64)) == 3) else None) if (xa_list_len(xa_air_ra_res_saved_roots(rc_a64)) == 4) else None) if al_truthy(xa_air_ra_res_counted_p(rc_x64)) else None) if al_truthy(nth(0, cc_fast)) else None) if al_truthy(nth(0, cc_a64)) else None) if al_truthy(nth(0, cc_x64)) else None)
+    lvregs = xa_air_list_to_vec([xa_air_ra_mk_vreg(0, "a", "val"), xa_air_ra_mk_vreg(1, "b", "i64"), xa_air_ra_mk_vreg(2, "c", "f64")])
+    linsts = xa_air_list_to_vec([xa_air_ra_mk_minst("h.cons", [xa_air_ra_mk_use(0, sym("any"))], [xa_air_ra_mk_def(0, sym("any"))], None, 1), xa_air_ra_mk_minst("ret", [xa_air_ra_mk_use(0, sym("any")), xa_air_ra_mk_use(1, sym("any")), xa_air_ra_mk_use(2, sym("fp"))], None, None, 0)])
+    raw_sp_mfn = xa_air_ra_mk_mfn("raw_across_sp", lvregs, xa_air_list_to_vec([xa_air_ra_mk_mblk(0, "entry", None, [0, 1, 2], linsts, None, None)]), True, None, None)
+    rsp_x64 = xa_air_ra_allocate(raw_sp_mfn, tx64)
+    rsp_a64 = xa_air_ra_allocate(raw_sp_mfn, ta64)
+    raw_sp_ok = (((xa_air_ra_raw_slot_p(tail(xa_sb_get(2, xa_air_ra_res_loc_map(rsp_x64)))) if al_truthy(xa_air_ra_raw_slot_p(tail(xa_sb_get(1, xa_air_ra_res_loc_map(rsp_x64))))) else None) if al_truthy(nth(0, xa_air_ra_check_result(raw_sp_mfn, ta64, rsp_a64))) else None) if al_truthy(nth(0, xa_air_ra_check_result(raw_sp_mfn, tx64, rsp_x64))) else None)
+    unr_mfn = xa_air_ra_mk_mfn("unreach", xa_air_list_to_vec([xa_air_ra_mk_vreg(0, "v0", "val")]), xa_air_list_to_vec([xa_air_ra_mk_mblk(0, "entry", None, [0], [xa_air_ra_mk_minst("jump", None, None, None, 0)], [2], None), xa_air_ra_mk_mblk(1, "dead", None, None, [xa_air_ra_mk_minst("ret", None, None, None, 0)], None, None), xa_air_ra_mk_mblk(2, "exit", None, None, [xa_air_ra_mk_minst("ret", [xa_air_ra_mk_use(0, sym("any"))], None, None, 0)], None, None)]), None, None, None)
+    unr_ord = xa_air_ra_rpo_order(unr_mfn)
+    rpo_ok = (unr_ord == [0, 2, 1])
+    r_x64 = xa_air_ra_allocate(mfn_x64, tx64)
+    bad_lm = xa_sb_put(1, "rax", xa_air_ra_res_loc_map(r_x64))
+    bad_res = [sym("ra-result"), sym("full"), "x86-64", bad_lm, xa_air_ra_res_loc_vec(r_x64), True, xa_air_ra_res_n_gc_slots(r_x64), xa_air_ra_res_saved_roots(r_x64), None, None, xa_air_ra_res_raw_bytes(r_x64), xa_air_ra_res_total_frame_bytes(r_x64), xa_air_ra_res_scrub_plan(r_x64), xa_air_ra_res_parcopies(r_x64), xa_air_ra_res_moves(r_x64), xa_air_ra_res_order(r_x64), xa_air_ra_res_ivinfo(r_x64)]
+    neg_chk = xa_air_ra_check_result(mfn_x64, tx64, bad_res)
+    air_alloca = "(func alloca_test ((n i64)) -> (i64)\n                        (attrs (effects sync) (caps))\n                        (block entry ((n i64))\n                          (= (b0 ptr) (l.alloca (i 24)))\n                          (= (b1 ptr) (l.alloca (i 8)))\n                          (= (a0 i64) (l.ptr.to.i64 b0))\n                          (l.icache.flush a0 n)\n                          (ret a0)))"
+    af_alloca = tail(xa_air_parse_func(head(xa_std_parse_lisp(air_alloca))))
+    al_scan = xa_air_ra_scan_allocas(af_alloca)
+    al_tot = head(al_scan)
+    al_m = tail(al_scan)
+    ma_x64 = xa_air_ra_from_air_fn(af_alloca, tx64)
+    ma_a64 = xa_air_ra_from_air_fn(af_alloca, ta64)
+    ba_x64 = xa_air_ra_bench_run(ma_x64, tx64)
+    ba_a64 = xa_air_ra_bench_run(ma_a64, ta64)
+    alloca_ok = ((((((nth(1, ba_a64) if al_truthy(nth(0, ba_a64)) else None) if al_truthy(nth(1, ba_x64)) else None) if al_truthy(nth(0, ba_x64)) else None) if (xa_sb_get("b1", al_m) == cons(True, 32)) else None) if (xa_sb_get("b0", al_m) == cons(True, 0)) else None) if (al_tot == 48) else None)
+    stress = xa_air_ra_gen_stress_mfn(100, 10)
+    b_stress_x64 = xa_air_ra_bench_run(stress, tx64)
+    b_stress_a64 = xa_air_ra_bench_run(stress, ta64)
+    air_tcall = "(func tcall_fast ((x i64) (y i64) (cond b1)) -> (i64)\n                       (attrs (effects) (caps))\n                       (block entry ((x i64) (y i64) (cond b1))\n                         (br cond slow fast))\n                       (block slow ()\n                         (tailcall \"rt_slow\" x))\n                       (block fast ()\n                         (= (s i64) (l.add x y))\n                         (ret s)))"
+    af_tc = tail(xa_air_parse_func(head(xa_std_parse_lisp(air_tcall))))
+    mtc_x64 = xa_air_ra_from_air_fn(af_tc, tx64)
+    rtc_x64 = xa_air_ra_allocate(mtc_x64, tx64)
+    ctc_x64 = xa_air_ra_check_result(mtc_x64, tx64, rtc_x64)
+    tc_ord = xa_air_ra_res_order(rtc_x64)
+    tc_ivs = xa_air_ra_ivinfo_ivs(xa_air_ra_res_ivinfo(rtc_x64))
+    tc_ok = (((tc_ord == [0, 2, 1]) and ((xa_air_ra_ivinfo_calls(xa_air_ra_res_ivinfo(rtc_x64)) is None) and (xa_air_ra_iv_crosses_call(nth(1, tc_ivs)) is None))) if al_truthy(nth(0, ctc_x64)) else None)
+    ng_vregs = xa_air_list_to_vec([xa_air_ra_mk_vreg(0, "a", "i64"), xa_air_ra_mk_vreg(1, "b", "i64")])
+    ng_insts = xa_air_list_to_vec([xa_air_ra_mk_minst("call.rt", [xa_air_ra_mk_use(0, [sym("fixed"), "rdi"])], [xa_air_ra_mk_def(0, [sym("fixed"), "rax"])], xa_append_fast(xa_air_ra_tgt_scratch(tx64), xa_air_ra_tgt_fp(tx64)), 2), xa_air_ra_mk_minst("l.add", [xa_air_ra_mk_use(0, sym("any")), xa_air_ra_mk_use(1, sym("any"))], [xa_air_ra_mk_def(0, sym("any"))], None, 0), xa_air_ra_mk_minst("ret", [xa_air_ra_mk_use(0, [sym("fixed"), "rax"])], None, None, 0)])
+    ng_mfn = xa_air_ra_mk_mfn("nogc_raw_root", ng_vregs, xa_air_list_to_vec([xa_air_ra_mk_mblk(0, "entry", None, [0, 1], ng_insts, None, None)]), None, None, None)
+    rng_x64 = xa_air_ra_allocate(ng_mfn, tx64)
+    cng_x64 = xa_air_ra_check_result(ng_mfn, tx64, rng_x64)
+    loc_b = xa_sb_get_val(1, xa_air_ra_res_loc_map(rng_x64))
+    bad_ng_res = [sym("ra-result"), sym("full"), "x86-64", xa_air_ra_res_loc_map(rng_x64), xa_air_ra_res_loc_vec(rng_x64), True, 1, [cons(0, loc_b)], None, None, 0, 16, None, None, None, xa_air_ra_res_order(rng_x64), xa_air_ra_res_ivinfo(rng_x64)]
+    neg_raw_root = xa_air_ra_check_result(ng_mfn, tx64, bad_ng_res)
+    raw_root_ok = ((((((nth(0, neg_raw_root) is None) if al_truthy(xa_air_ra_in_list_p(loc_b, xa_air_ra_res_saved_roots(rng_x64))) else None) if al_truthy(xa_air_ra_tgt_is_root_p(tx64, loc_b)) else None) if stringp(loc_b) else None) if (not al_truthy(xa_air_ra_res_counted_p(rng_x64))) else None) if al_truthy(nth(0, cng_x64)) else None)
+    liv_bm = xa_air_ra_liveness(mtc_x64, tc_ord, 0)
+    liv_gen = xa_air_ra_liveness_general(mtc_x64, tc_ord, 0)
+    liv_eq_ok = ((nth(0, liv_bm) == nth(0, liv_gen)) and (nth(1, liv_bm) == nth(1, liv_gen)))
+    return [((((((((((((((((((((((nth(1, b_stress_a64) if al_truthy(nth(0, b_stress_a64)) else None) if al_truthy(nth(1, b_stress_x64)) else None) if al_truthy(nth(0, b_stress_x64)) else None) if (nth(0, neg_chk) is None) else None) if al_truthy(liv_eq_ok) else None) if al_truthy(raw_root_ok) else None) if al_truthy(tc_ok) else None) if al_truthy(alloca_ok) else None) if al_truthy(rpo_ok) else None) if al_truthy(raw_sp_ok) else None) if al_truthy(catch_ok) else None) if al_truthy(arena_nested_ok) else None) if al_truthy(nth(1, b_air_a64)) else None) if al_truthy(nth(0, b_air_a64)) else None) if al_truthy(nth(1, b_air_x64)) else None) if al_truthy(nth(0, b_air_x64)) else None) if al_truthy(pc_err_dup) else None) if al_truthy(pc_err_tmp) else None) if al_truthy(pc_a64_simd_fp_ok) else None) if al_truthy(pc3) else None) if al_truthy(pc2) else None) if al_truthy(pc1) else None), [sym("parcopy"), pc1, pc2, pc3, pc_a64_simd_fp_ok, pc_err_tmp, pc_err_dup], [sym("air-x64"), nth(0, b_air_x64), nth(1, b_air_x64), nth(4, b_air_x64)], [sym("air-a64"), nth(0, b_air_a64), nth(1, b_air_a64), nth(4, b_air_a64)], [sym("nested-arena"), arena_nested_ok], [sym("catch"), catch_ok], [sym("raw-sp"), raw_sp_ok], [sym("rpo"), rpo_ok], [sym("alloca"), alloca_ok], [sym("tailcall-rpo"), tc_ok], [sym("raw-root"), raw_root_ok], [sym("liv-bm-eq"), liv_eq_ok], [sym("neg-caught"), (nth(0, neg_chk) is None)], [sym("stress-x64"), b_stress_x64], [sym("stress-a64"), b_stress_a64]]
+
