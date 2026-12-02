@@ -13,14 +13,17 @@ NO_CACHE ?= 0
 COMPILER_MODULES := $(addprefix src/xa_,ir_asm.aln rt_gc_io.aln rt_num.aln rt_prims.aln rt_actors.aln stdlib.aln stdlib_embed.aln air.aln air_lower.aln air_rt.aln air_rt_w1_num.aln air_rt_w1_data.aln air_rt_w1_sys.aln air_rt_w2_sb.aln air_rt_w2_par.aln air_opt.aln air_ra.aln be_x64.aln be_a64.aln comp_analysis.aln comp_expr.aln comp_mod.aln)
 
 # Shell helpers for the build/XAO caches (expanded at the top of each cache recipe).
-#  cache_mark DIR FRESH: drop the ownership marker .alien-cache-marker (mode 600 whatever the caller's umask, so
-#     alien-link accepts the cache dir) that `make clean-cache` requires, but only
-#     when the Makefile just created DIR (FRESH=1) or DIR is empty / holds nothing but cache-shaped entries.
-#  cache_store SRC DEST: atomically store DEST (mode 755) plus DEST.sha256; cache_fetch ENTRY DEST TMPL: copy ENTRY
-#     out of the cache only if its content matches ENTRY.sha256 (a corrupted/tampered entry is NOT used).
-CACHE_SH = cache_mark() { _d="$$1"; [ -f "$$_d/.alien-cache-marker" ] && return 0; if [ "$$2" != 1 ]; then for _e in "$$_d"/* "$$_d"/.[!.]*; do [ -e "$$_e" ] || continue; case "$${_e\#\#*/}" in compiler-*|tool-*|.tmp.*) ;; *) return 0;; esac; done; fi; ( umask 077; printf 'alien cache directory created by the Makefile; make clean-cache may delete it\n' > "$$_d/.alien-cache-marker" ) && chmod 600 -- "$$_d/.alien-cache-marker"; return 0; }; \
-cache_store() { ctmp=$$(mktemp "$$cache_dir/.tmp.XXXXXX"); if cp -p -- "$$1" "$$ctmp" && chmod 755 -- "$$ctmp" && mv -f -- "$$ctmp" "$$2"; then ctmp=$$(mktemp "$$cache_dir/.tmp.XXXXXX"); if sha256sum -- "$$2" | cut -d' ' -f1 > "$$ctmp" && mv -f -- "$$ctmp" "$$2.sha256"; then ctmp=""; else rm -f -- "$$ctmp" "$$2.sha256"; ctmp=""; fi; else rm -f -- "$$ctmp"; ctmp=""; fi; return 0; }; \
-cache_fetch() { tmp=$$(mktemp "$$3"); if cp -P -- "$$1" "$$tmp" 2>/dev/null && [ -f "$$1.sha256" ] && [ ! -L "$$1.sha256" ] && [ "$$(cat -- "$$1.sha256" 2>/dev/null)" = "$$(sha256sum -- "$$tmp" | cut -d' ' -f1)" ] && chmod 755 -- "$$tmp" && mv -f -- "$$tmp" "$$2"; then tmp=""; return 0; fi; rm -f -- "$$tmp"; tmp=""; echo "[CACHE] entry $$1 failed its sha256 check (missing/corrupt sidecar); rebuilding" >&2; return 1; }
+#  cache_mark DIR FRESH: atomically drop the ownership marker .alien-cache-marker (mode 600 whatever the caller's umask,
+#     so alien-link accepts the cache dir) that `make clean-cache` requires, only when the Makefile just created DIR
+#     (FRESH=1) or DIR is empty / holds nothing but cache-shaped entries.
+#  cache_store SRC DEST: atomically publish DEST.sha256 BEFORE DEST (mode 755) so concurrent `make -j` readers never see
+#     an entry without its verified sidecar.
+#  cache_fetch ENTRY DEST TMPL: copy ENTRY out of the cache only if its content matches ENTRY.sha256.
+#  comp_sha COMPILER CACHE_DIR: compute sha256 of COMPILER once per (dev,inode,size,ns-mtime,ns-ctime) across `make -j`.
+CACHE_SH = cache_mark() { _d="$$1"; [ -f "$$_d/.alien-cache-marker" ] && return 0; if [ "$$2" != 1 ]; then for _e in "$$_d"/* "$$_d"/.[!.]*; do [ -e "$$_e" ] || continue; case "$${_e\#\#*/}" in compiler-*|tool-*|.comp-sha*|.tmp.*) ;; *) return 0;; esac; done; fi; _mt=$$(mktemp "$$_d/.tmp.mark.XXXXXX") || return 0; if ( umask 077; printf 'alien cache directory created by the Makefile; make clean-cache may delete it\n' > "$$_mt" ) && chmod 600 -- "$$_mt" && mv -f -- "$$_mt" "$$_d/.alien-cache-marker"; then _mt=""; else rm -f -- "$$_mt"; _mt=""; fi; return 0; }; \
+cache_store() { ctmp=$$(mktemp "$$cache_dir/.tmp.XXXXXX") || return 1; stmp=$$(mktemp "$$cache_dir/.tmp.XXXXXX") || { rm -f -- "$$ctmp"; ctmp=""; return 1; }; if cp -p -- "$$1" "$$ctmp" && chmod 755 -- "$$ctmp" && sha256sum -- "$$ctmp" | cut -d' ' -f1 > "$$stmp" && mv -f -- "$$stmp" "$$2.sha256"; then stmp=""; if mv -f -- "$$ctmp" "$$2"; then ctmp=""; return 0; fi; rm -f -- "$$2.sha256"; fi; [ -z "$$ctmp" ] || rm -f -- "$$ctmp"; [ -z "$$stmp" ] || rm -f -- "$$stmp"; ctmp=""; stmp=""; return 1; }; \
+cache_fetch() { tmp=$$(mktemp "$$3"); if cp -P -- "$$1" "$$tmp" 2>/dev/null && [ -f "$$1.sha256" ] && [ ! -L "$$1.sha256" ] && [ "$$(cat -- "$$1.sha256" 2>/dev/null)" = "$$(sha256sum -- "$$tmp" | cut -d' ' -f1)" ] && chmod 755 -- "$$tmp" && mv -f -- "$$tmp" "$$2"; then tmp=""; return 0; fi; rm -f -- "$$tmp"; tmp=""; echo "[CACHE] entry $$1 failed its sha256 check (missing/corrupt sidecar); rebuilding" >&2; return 1; }; \
+comp_sha() { _cid=$$(stat -Lc '%d.%i.%s.%y.%z' -- "$$1" 2>/dev/null | tr ' :+/' '____'); _cf="$$2/.comp-sha.$$_cid"; if [ -n "$$_cid" ] && [ -f "$$_cf" ] && [ ! -L "$$_cf" ]; then _cs=$$(cat -- "$$_cf" 2>/dev/null || true); case "$$_cs" in *[!0-9a-f]*) ;; *) if [ "$${\#_cs}" = 64 ]; then printf '%s' "$$_cs"; return 0; fi ;; esac; fi; _cs=$$(sha256sum -- "$$1" | cut -d' ' -f1); if [ -n "$$_cid" ]; then _ct=$$(mktemp "$$2/.tmp.cs.XXXXXX" 2>/dev/null || true); if [ -n "$$_ct" ]; then if printf '%s\n' "$$_cs" > "$$_ct" && chmod 600 -- "$$_ct" && mv -f -- "$$_ct" "$$_cf" 2>/dev/null; then _ct=""; else rm -f -- "$$_ct"; _ct=""; fi; fi; fi; printf '%s' "$$_cs"; }
 
 .PHONY: all check deps compiler compiler-fast tools test fuzz verify examples bench bootstrap assemble air-m2-selftest air-m3-selftest air-m4a-selftest air-m4b-selftest air-m5a-selftest air-m5b-selftest check-deps setup-deps clean clean-cache
 
@@ -63,20 +66,20 @@ build/alien-compiler: src/xa_compiler_all.aln | build
 		exit 1; \
 	fi
 	@set -eu; cache_dir="$(BUILD_CACHE_DIR)"; hit=0; cpath=""; cache_ok=0; src_sha=""; \
-	tmp=""; ctmp=""; stages=""; $(CACHE_SH); \
-	trap '[ -z "$$tmp" ] || rm -f -- "$$tmp"; [ -z "$$ctmp" ] || rm -f -- "$$ctmp"; [ -z "$$stages" ] || rm -rf -- "$$stages"' EXIT; \
+	tmp=""; ctmp=""; stmp=""; _mt=""; _ct=""; stages=""; uid=""; $(CACHE_SH); \
+	trap '[ -z "$$tmp" ] || rm -f -- "$$tmp"; [ -z "$$ctmp" ] || rm -f -- "$$ctmp"; [ -z "$$stmp" ] || rm -f -- "$$stmp"; [ -z "$$_mt" ] || rm -f -- "$$_mt"; [ -z "$$_ct" ] || rm -f -- "$$_ct"; [ -z "$$stages" ] || rm -rf -- "$$stages"' EXIT; \
 	trap 'exit 1' HUP INT TERM; \
 	if [ "$(NO_CACHE)" = "0" ] && [ -n "$$cache_dir" ] && [ ! -L "$$cache_dir" ]; then \
-		fresh=0; [ -e "$$cache_dir" ] || fresh=1; \
+		uid=$$(id -u); fresh=0; [ -e "$$cache_dir" ] || fresh=1; \
 		if mkdir -p -m 700 -- "$$cache_dir" 2>/dev/null && \
 		   [ -d "$$cache_dir" ] && [ ! -L "$$cache_dir" ] && \
-		   [ "$$(stat -c %u -- "$$cache_dir" 2>/dev/null)" = "$$(id -u)" ] && \
-		   [ "$$(stat -c %a -- "$$cache_dir" 2>/dev/null)" = "700" ]; then \
+		   [ "$$(stat -c '%u:%a' -- "$$cache_dir" 2>/dev/null)" = "$$uid:700" ]; then \
 			cache_ok=1; cache_mark "$$cache_dir" "$$fresh"; \
 			src_sha=$$(sha256sum -- "$<" | cut -d' ' -f1); \
-			ckey=$$(printf 'compiler-v1\n%s\n%s\n' "$$(sha256sum -- "$(BOOTSTRAP_BIN)" | cut -d' ' -f1)" "$$src_sha" | sha256sum | cut -d' ' -f1); \
+			b_sha=$$(comp_sha "$(BOOTSTRAP_BIN)" "$$cache_dir"); \
+			ckey=$$(printf 'compiler-v1\n%s\n%s\n' "$$b_sha" "$$src_sha" | sha256sum | cut -d' ' -f1); \
 			cpath="$$cache_dir/compiler-$$ckey"; \
-			if [ -f "$$cpath" ] && [ ! -L "$$cpath" ] && [ -x "$$cpath" ] && [ "$$(stat -c %u -- "$$cpath" 2>/dev/null)" = "$$(id -u)" ]; then \
+			if [ -f "$$cpath" ] && [ ! -L "$$cpath" ] && [ -x "$$cpath" ] && [ "$$(stat -c %u -- "$$cpath" 2>/dev/null)" = "$$uid" ]; then \
 				if cache_fetch "$$cpath" "$@" build/.cached.XXXXXX; then hit=1; fi; \
 			fi; \
 		fi; \
@@ -91,13 +94,13 @@ build/alien-compiler: src/xa_compiler_all.aln | build
 		cmp "$$stages/stage2" "$$stages/stage3"; \
 		if [ "$$cache_ok" = "1" ] && [ -n "$$cpath" ] && \
 		   [ -d "$$cache_dir" ] && [ ! -L "$$cache_dir" ] && \
-		   [ "$$(stat -c %u -- "$$cache_dir" 2>/dev/null)" = "$$(id -u)" ] && \
-		   [ "$$(stat -c %a -- "$$cache_dir" 2>/dev/null)" = "700" ]; then \
-			cache_store "$$stages/stage2" "$$cpath"; \
-			ckey2=$$(printf 'compiler-v1\n%s\n%s\n' "$$(sha256sum -- "$$stages/stage2" | cut -d' ' -f1)" "$$src_sha" | sha256sum | cut -d' ' -f1); \
-			cpath2="$$cache_dir/compiler-$$ckey2"; \
-			if [ "$$cpath2" != "$$cpath" ]; then \
-				cache_store "$$stages/stage2" "$$cpath2"; \
+		   [ "$$(stat -c '%u:%a' -- "$$cache_dir" 2>/dev/null)" = "$$uid:700" ]; then \
+			if cache_store "$$stages/stage2" "$$cpath" && [ -f "$$cpath.sha256" ] && [ ! -L "$$cpath.sha256" ]; then \
+				ckey2=$$(printf 'compiler-v1\n%s\n%s\n' "$$(cat -- "$$cpath.sha256")" "$$src_sha" | sha256sum | cut -d' ' -f1); \
+				cpath2="$$cache_dir/compiler-$$ckey2"; \
+				if [ "$$cpath2" != "$$cpath" ]; then \
+					cache_store "$$stages/stage2" "$$cpath2" || true; \
+				fi; \
 			fi; \
 		fi; \
 		mv -- "$$stages/stage2" "$@"; \
@@ -106,19 +109,19 @@ build/alien-compiler: src/xa_compiler_all.aln | build
 
 define compile-native-tool
 set -eu; cache_dir="$(BUILD_CACHE_DIR)"; cpath=""; hit=0; cache_ok=0; \
-tmp=""; ctmp=""; staging=""; $(CACHE_SH); \
-trap '[ -z "$$tmp" ] || rm -f -- "$$tmp"; [ -z "$$ctmp" ] || rm -f -- "$$ctmp"; [ -z "$$staging" ] || rm -rf -- "$$staging"' EXIT; \
+tmp=""; ctmp=""; stmp=""; _mt=""; _ct=""; staging=""; uid=""; $(CACHE_SH); \
+trap '[ -z "$$tmp" ] || rm -f -- "$$tmp"; [ -z "$$ctmp" ] || rm -f -- "$$ctmp"; [ -z "$$stmp" ] || rm -f -- "$$stmp"; [ -z "$$_mt" ] || rm -f -- "$$_mt"; [ -z "$$_ct" ] || rm -f -- "$$_ct"; [ -z "$$staging" ] || rm -rf -- "$$staging"' EXIT; \
 trap 'exit 1' HUP INT TERM; \
 if [ "$(NO_CACHE)" = "0" ] && [ -n "$$cache_dir" ] && [ ! -L "$$cache_dir" ]; then \
-	fresh=0; [ -e "$$cache_dir" ] || fresh=1; \
+	uid=$$(id -u); fresh=0; [ -e "$$cache_dir" ] || fresh=1; \
 	if mkdir -p -m 700 -- "$$cache_dir" 2>/dev/null && \
 	   [ -d "$$cache_dir" ] && [ ! -L "$$cache_dir" ] && \
-	   [ "$$(stat -c %u -- "$$cache_dir" 2>/dev/null)" = "$$(id -u)" ] && \
-	   [ "$$(stat -c %a -- "$$cache_dir" 2>/dev/null)" = "700" ]; then \
+	   [ "$$(stat -c '%u:%a' -- "$$cache_dir" 2>/dev/null)" = "$$uid:700" ]; then \
 		cache_ok=1; cache_mark "$$cache_dir" "$$fresh"; \
-		ckey=$$(printf 'tool-v1\n%s\n%s\n%s\n' "$$(sha256sum -- "$(COMPILER)" | cut -d' ' -f1)" "$(1)" "$$(sha256sum -- "$<" | cut -d' ' -f1)" | sha256sum | cut -d' ' -f1); \
+		c_sha=$$(comp_sha "$(COMPILER)" "$$cache_dir"); \
+		ckey=$$(printf 'tool-v1\n%s\n%s\n%s\n' "$$c_sha" "$(1)" "$$(sha256sum -- "$<" | cut -d' ' -f1)" | sha256sum | cut -d' ' -f1); \
 		cpath="$$cache_dir/tool-$$ckey"; \
-		if [ -f "$$cpath" ] && [ ! -L "$$cpath" ] && [ -x "$$cpath" ] && [ "$$(stat -c %u -- "$$cpath" 2>/dev/null)" = "$$(id -u)" ]; then \
+		if [ -f "$$cpath" ] && [ ! -L "$$cpath" ] && [ -x "$$cpath" ] && [ "$$(stat -c %u -- "$$cpath" 2>/dev/null)" = "$$uid" ]; then \
 			if cache_fetch "$$cpath" "$@" build/.toolc.XXXXXX; then hit=1; fi; \
 		fi; \
 	fi; \
@@ -128,16 +131,15 @@ if [ "$$hit" = "0" ]; then \
 	"$(COMPILER)" --call "$(1)" --aln-file-arg "$<" --out-elf "$$staging/tool"; \
 	if [ "$$cache_ok" = "1" ] && [ -n "$$cpath" ] && \
 	   [ -d "$$cache_dir" ] && [ ! -L "$$cache_dir" ] && \
-	   [ "$$(stat -c %u -- "$$cache_dir" 2>/dev/null)" = "$$(id -u)" ] && \
-	   [ "$$(stat -c %a -- "$$cache_dir" 2>/dev/null)" = "700" ]; then \
-		cache_store "$$staging/tool" "$$cpath"; \
+	   [ "$$(stat -c '%u:%a' -- "$$cache_dir" 2>/dev/null)" = "$$uid:700" ]; then \
+		cache_store "$$staging/tool" "$$cpath" || true; \
 	fi; \
 	mv -- "$$staging/tool" "$@"; \
 fi
 endef
 
-# Build all 12 native Alien tools (self-hosted: no gcc/as/ld/libc/Python)
-tools: build/alien build/alien-link build/alien-eval build/alien-air-eval build/alien-opt build/alien-test build/alien-lean build/alien-verify build/alien-render build/alien-fuzz build/alien-ir-verify build/alien-fmt
+# Build all 12 native Alien tools (self-hosted: no gcc/as/ld/libc/Python; ordered LPT for optimal `make -j` scheduling)
+tools: build/alien-test build/alien build/alien-lean build/alien-air-eval build/alien-verify build/alien-eval build/alien-render build/alien-link build/alien-opt build/alien-fmt build/alien-ir-verify build/alien-fuzz
 
 build/alien: tools/xa_cli.aln $(COMPILER) | build
 	@$(call compile-native-tool,xa-compile-to-elf-packed)

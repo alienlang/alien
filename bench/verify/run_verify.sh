@@ -231,7 +231,20 @@ if [ "$DO_SUMMARY_SELFTEST" = 1 ]; then
 fi
 
 detect_verify_jobs() {
-  _vj=""
+  _vj="${VERIFY_JOBS:-}"
+  if [ -n "$_vj" ]; then
+    case "$_vj" in
+      *[!0-9]*) _vj="" ;;
+      *)
+        _vj="$(printf '%s' "$_vj" | sed 's/^0*//')"
+        if [ -n "$_vj" ] && [ "$_vj" -ge 1 ]; then
+          [ "$_vj" -le 16 ] || _vj=16
+          printf '%s\n' "$_vj"
+          return 0
+        fi
+        _vj="" ;;
+    esac
+  fi
   if command -v nproc >/dev/null 2>&1; then _vj="$(nproc 2>/dev/null || true)"; fi
   if [ -z "$_vj" ] && command -v getconf >/dev/null 2>&1; then _vj="$(getconf _NPROCESSORS_ONLN 2>/dev/null || true)"; fi
   case "$_vj" in ''|*[!0-9]*) _vj=4;; *) _vj="$(printf '%s' "$_vj" | sed 's/^0*//')";; esac
@@ -293,6 +306,19 @@ for tool in "$COMPILER" "$ALIEN_LEAN" "$ALIEN_OPT" "$ALIEN_IR_VERIFY"; do
   fi
 done
 
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/alien_verify_run.XXXXXXXX")"
+_VTC_PID=""
+trap '[ -z "${_VTC_PID:-}" ] || { kill "$_VTC_PID" 2>/dev/null || true; wait "$_VTC_PID" 2>/dev/null || true; }; rm -rf "$TMP_DIR"; rm -f -- "$PRE_SKIPS"' EXIT
+VERIFY_JOBS="$(detect_verify_jobs)"
+
+# Overlap Step 3 native pure-by-default compilation of verif_targets.aln with Step 2 self-test
+# (both are independent; Step 2 output is printed first, then Step 3's exit status is checked).
+_VTC_LOG="$TMP_DIR/verif_targets_compile.log"
+with_timeout "$COMPILER" --call xa-compile-to-elf-packed \
+  --aln-file-arg "$VERIFY_DIR/verif_targets.aln" \
+  --out-elf "$TMP_DIR/verif_targets.elf" >"$_VTC_LOG" 2>&1 &
+_VTC_PID=$!
+
 echo ""
 echo "--- Step 2: Run build/alien-lean --self-test ---"
 if [ -n "$LEAN_SELFTEST_LOG" ]; then
@@ -300,7 +326,6 @@ if [ -n "$LEAN_SELFTEST_LOG" ]; then
   SELF_TEST_OUT="$(cat -- "$LEAN_SELFTEST_LOG")"
   echo "[OK] Reused verified alien-lean --self-test output"
 else
-  VERIFY_JOBS="$(detect_verify_jobs)"
   if [ -n "$LEAN_BIN" ]; then
     SELF_TEST_OUT="$(with_timeout "$ALIEN_LEAN" --self-test --lean "$LEAN_BIN" --jobs "$VERIFY_JOBS")"
   else
@@ -311,12 +336,13 @@ fi
 
 echo ""
 echo "--- Step 3: Verify verif_targets.aln compiles cleanly & Extract Lean 4 ---"
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/alien_verify_run.XXXXXXXX")"
-trap 'rm -rf "$TMP_DIR"; rm -f -- "$PRE_SKIPS"' EXIT
-
-"$COMPILER" --call xa-compile-to-elf-packed \
-  --aln-file-arg "$VERIFY_DIR/verif_targets.aln" \
-  --out-elf "$TMP_DIR/verif_targets.elf"
+_VTC_RC=0
+wait "$_VTC_PID" || _VTC_RC=$?
+_VTC_PID=""
+if [ "$_VTC_RC" != 0 ]; then
+  cat "$_VTC_LOG" >&2
+  exit "$_VTC_RC"
+fi
 echo "[OK] bench/verify/verif_targets.aln passed native pure-by-default compilation"
 
 TIMINGS_JSON="$TMP_DIR/timings.json"
@@ -342,11 +368,12 @@ if [ "$FULL" != 1 ]; then
   exit 1
 fi
 
-with_timeout python3 - "$COMPILER" "$ALIEN_LEAN" "$ALIEN_OPT" "$ALIEN_IR_VERIFY" "$LEAN_BIN" "$LEAN_VER" "$VERIFY_DIR" "$TMP_DIR" "$TIMINGS_JSON" "$SELF_TEST_OUT" "$IR_VERIFY_LOG" <<'PYEOF'
-import concurrent.futures, json, os, re, subprocess, sys, time
+with_timeout python3 - "$COMPILER" "$ALIEN_LEAN" "$ALIEN_OPT" "$ALIEN_IR_VERIFY" "$LEAN_BIN" "$LEAN_VER" "$VERIFY_DIR" "$TMP_DIR" "$TIMINGS_JSON" "$SELF_TEST_OUT" "$IR_VERIFY_LOG" "$VERIFY_JOBS" "$ROOT" <<'PYEOF'
+import concurrent.futures, json, os, re, subprocess, sys, threading, time
 from pathlib import Path
 
-compiler, alien_lean, alien_opt, alien_ir_verify, lean_bin, lean_ver, verify_dir_s, tmp_dir_s, timings_json, st_out, ir_verify_log_s = sys.argv[1:12]
+compiler, alien_lean, alien_opt, alien_ir_verify, lean_bin, lean_ver, verify_dir_s, tmp_dir_s, timings_json, st_out, ir_verify_log_s, verify_jobs_s, root_s = sys.argv[1:14]
+verify_jobs = max(1, min(16, int(verify_jobs_s)))
 verify_dir = Path(verify_dir_s)
 tmp_dir = Path(tmp_dir_s)
 verif_targets = verify_dir / "verif_targets.aln"
@@ -359,11 +386,13 @@ c_proofs = verify_dir / "c_model_proofs.lean"
 
 sys.path.insert(0, str(verify_dir))
 from opt_law_obligations import emit_law_obligations
+import audit_verif
 
 # Each audited rule must match the preconditions and sides recorded with the proof model.
+opt_rules_src_text = (verify_dir / "alien_opt_rules.lean").read_text(encoding="utf-8")
 expected_defs = re.search(
     r"(?m)^BEGIN BUILTIN LAW DEFINITIONS\n(.*?)^END BUILTIN LAW DEFINITIONS$",
-    (verify_dir / "alien_opt_rules.lean").read_text(encoding="utf-8"),
+    opt_rules_src_text,
     flags=re.DOTALL,
 )
 if expected_defs is None:
@@ -375,7 +404,7 @@ if live_defs != expected_defs[1]:
     raise SystemExit("Builtin optimizer law definitions differ from the Lean proof inventory")
 opt_rules = tmp_dir / "alien_opt_rules.lean"
 opt_rules.write_text(
-    (verify_dir / "alien_opt_rules.lean").read_text(encoding="utf-8") + emit_law_obligations(live_defs),
+    opt_rules_src_text + emit_law_obligations(live_defs),
     encoding="utf-8",
 )
 
@@ -388,7 +417,7 @@ SECURITY_SUITES = [
     ("macro_proofs",        verify_dir / "alien_macro_proofs.lean",        86),
 ]
 
-# 1. Mechanical extraction timing (median of 5 runs)
+# 1. Mechanical extraction timing (median of 5 runs, measured before parallel kernel checks)
 ext_times = []
 ext_stats = ""
 for _ in range(5):
@@ -410,138 +439,197 @@ extract_ms = round(ext_times[len(ext_times) // 2], 2)
 print(f"  Extraction (median of 5): {extract_ms} ms | {ext_stats}")
 
 # Verify zero forbidden escape-hatch tokens in source files (stripping nested /- -/ & -- comments,
-# Char literals like '"', French-quoted idents, raw strings r#"..."#, and regular strings)
+# Char literals like '"', French-quoted idents, raw strings r#"..."#, and regular strings).
+# Regex-accelerated state machine + per-file cache avoids 3x redundant char-by-char stripping.
 CHAR_LIT_RE = re.compile(r"'(?:\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}|\\.|[^'\\\n])'")
+_LEAN_CODE_TRIG_RE = re.compile(r'/-|--|"|\'|«|»|!"|r#|[{}]')
+_LEAN_BLK_TRIG_RE = re.compile(r'/-|-/')
+_LEAN_STR_TRIG_RE = re.compile(r'[\\"]')
+_LEAN_ISTR_TRIG_RE = re.compile(r'[\\"{]')
 
 def strip_lean_comments_and_strings(txt: str) -> str:
-    out = []
+    out: list[str] = []
+    append = out.append
     i = 0
     n = len(txt)
     bdepth = 0
     in_str = False
     in_interp_str = False
     interp_stack: list[int] = []
+    code_search = _LEAN_CODE_TRIG_RE.search
+    blk_search = _LEAN_BLK_TRIG_RE.search
+    str_search = _LEAN_STR_TRIG_RE.search
+    istr_search = _LEAN_ISTR_TRIG_RE.search
     while i < n:
-        c = txt[i]
-        nxt = txt[i + 1] if i + 1 < n else ""
         if bdepth > 0:
-            if c == "/" and nxt == "-":
+            m = blk_search(txt, i)
+            if m is None:
+                nl = txt.count("\n", i)
+                if nl:
+                    append("\n" * nl)
+                break
+            pos = m.start()
+            if pos > i:
+                nl = txt.count("\n", i, pos)
+                if nl:
+                    append("\n" * nl)
+            if txt[pos] == "/":
                 bdepth += 1
-                i += 2
-            elif c == "-" and nxt == "/":
+            else:
                 bdepth -= 1
-                i += 2
-            else:
-                if c == "\n":
-                    out.append("\n")
-                i += 1
+            i = pos + 2
         elif in_str:
-            if c == "\\" and i + 1 < n:
-                if txt[i + 1] == "\n":
-                    out.append("\n")
-                i += 2
-            elif c == '"':
-                in_str = False
-                i += 1
+            m = str_search(txt, i)
+            if m is None:
+                nl = txt.count("\n", i)
+                if nl:
+                    append("\n" * nl)
+                break
+            pos = m.start()
+            if pos > i:
+                nl = txt.count("\n", i, pos)
+                if nl:
+                    append("\n" * nl)
+            if txt[pos] == "\\":
+                if pos + 1 < n:
+                    if txt[pos + 1] == "\n":
+                        append("\n")
+                    i = pos + 2
+                else:
+                    i = pos + 1
             else:
-                if c == "\n":
-                    out.append("\n")
-                i += 1
+                in_str = False
+                i = pos + 1
         elif in_interp_str:
-            if c == "\\" and i + 1 < n:
-                if txt[i + 1] == "\n":
-                    out.append("\n")
-                i += 2
-            elif c == '"':
+            m = istr_search(txt, i)
+            if m is None:
+                nl = txt.count("\n", i)
+                if nl:
+                    append("\n" * nl)
+                break
+            pos = m.start()
+            if pos > i:
+                nl = txt.count("\n", i, pos)
+                if nl:
+                    append("\n" * nl)
+            ch = txt[pos]
+            if ch == "\\":
+                if pos + 1 < n:
+                    if txt[pos + 1] == "\n":
+                        append("\n")
+                    i = pos + 2
+                else:
+                    i = pos + 1
+            elif ch == '"':
                 in_interp_str = False
-                out.append(" ")
-                i += 1
-            elif c == "{":
+                append(" ")
+                i = pos + 1
+            else:  # '{'
                 in_interp_str = False
                 interp_stack.append(0)
-                out.append(" ")
-                i += 1
-            else:
-                if c == "\n":
-                    out.append("\n")
-                i += 1
+                append(" ")
+                i = pos + 1
         else:
-            if c == "/" and nxt == "-":
+            m = code_search(txt, i)
+            if m is None:
+                append(txt[i:])
+                break
+            pos = m.start()
+            if pos > i:
+                append(txt[i:pos])
+            tok = m.group(0)
+            if tok == "/-":
                 bdepth = 1
-                i += 2
-            elif c == "-" and nxt == "-":
-                while i < n and txt[i] != "\n":
-                    i += 1
-            elif c == "{" and interp_stack:
-                interp_stack[-1] += 1
-                out.append(c)
-                i += 1
-            elif c == "}" and interp_stack:
-                if interp_stack[-1] == 0:
-                    interp_stack.pop()
-                    in_interp_str = True
-                    out.append(" ")
+                i = pos + 2
+            elif tok == "--":
+                nl_pos = txt.find("\n", pos + 2)
+                i = n if nl_pos == -1 else nl_pos
+            elif tok == "{":
+                if interp_stack:
+                    interp_stack[-1] += 1
+                append("{")
+                i = pos + 1
+            elif tok == "}":
+                if interp_stack:
+                    if interp_stack[-1] == 0:
+                        interp_stack.pop()
+                        in_interp_str = True
+                        append(" ")
+                    else:
+                        interp_stack[-1] -= 1
+                        append("}")
                 else:
-                    interp_stack[-1] -= 1
-                    out.append(c)
-                i += 1
-            elif c == "«":
-                j = txt.find("»", i + 1)
-                if j != -1 and "\n" not in txt[i:j]:
-                    out.append(" ")
-                    out.append(txt[i + 1 : j])
-                    out.append(" ")
+                    append("}")
+                i = pos + 1
+            elif tok == "«":
+                j = txt.find("»", pos + 1)
+                if j != -1 and "\n" not in txt[pos:j]:
+                    append(" ")
+                    append(txt[pos + 1 : j])
+                    append(" ")
                     i = j + 1
                 else:
-                    out.append(" ")
-                    i += 1
-            elif c == "»":
-                out.append(" ")
-                i += 1
-            elif c == "'":
-                prev = txt[i - 1] if i > 0 else ""
+                    append(" ")
+                    i = pos + 1
+            elif tok == "»":
+                append(" ")
+                i = pos + 1
+            elif tok == "'":
+                prev = txt[pos - 1] if pos > 0 else ""
                 if not (prev.isalnum() or prev in ("_", "'") or (prev and ord(prev) >= 128)):
-                    m = CHAR_LIT_RE.match(txt, i)
-                    if m:
-                        out.append(" ")
-                        i = m.end()
+                    cm = CHAR_LIT_RE.match(txt, pos)
+                    if cm:
+                        append(" ")
+                        i = cm.end()
                         continue
-                out.append(c)
-                i += 1
-            elif c == "!" and nxt == '"':
-                prev = txt[i - 1] if i > 0 else ""
+                append("'")
+                i = pos + 1
+            elif tok == '!"':
+                prev = txt[pos - 1] if pos > 0 else ""
                 if prev.isalnum() or prev in ("_", "'") or (prev and ord(prev) >= 128):
                     in_interp_str = True
-                    out.append(" ")
-                    i += 2
+                    append(" ")
+                    i = pos + 2
                     continue
-                out.append(c)
-                i += 1
-            elif c == "r" and nxt == "#":
-                prev = txt[i - 1] if i > 0 else ""
+                append("!")
+                i = pos + 1
+            elif tok == "r#":
+                prev = txt[pos - 1] if pos > 0 else ""
                 if not (prev.isalnum() or prev in ("_", "'") or (prev and ord(prev) >= 128)):
-                    j = i + 1
+                    j = pos + 1
                     while j < n and txt[j] == "#":
                         j += 1
                     if j < n and txt[j] == '"':
-                        hashes = j - (i + 1)
+                        hashes = j - (pos + 1)
                         close_tok = '"' + ("#" * hashes)
                         k = txt.find(close_tok, j + 1)
                         if k != -1:
-                            out.append("\n" * txt[i:k + len(close_tok)].count("\n"))
-                            out.append(" ")
+                            append("\n" * txt.count("\n", pos, k + len(close_tok)))
+                            append(" ")
                             i = k + len(close_tok)
                             continue
-                out.append(c)
-                i += 1
-            elif c == '"':
+                append("r")
+                i = pos + 1
+            else:  # '"'
                 in_str = True
-                out.append(" ")
-                i += 1
-            else:
-                out.append(c)
-                i += 1
+                append(" ")
+                i = pos + 1
     return "".join(out)
+
+_LEAN_TEXT_CACHE: dict[Path, tuple[int, int, str, str]] = {}
+_LEAN_CACHE_LOCK = threading.Lock()
+
+def read_and_strip_lean(path: Path) -> tuple[str, str]:
+    st = path.stat()
+    with _LEAN_CACHE_LOCK:
+        cached = _LEAN_TEXT_CACHE.get(path)
+    if cached is not None and cached[0] == st.st_size and cached[1] == st.st_mtime_ns:
+        return cached[2], cached[3]
+    raw = path.read_text(encoding="utf-8")
+    stripped = strip_lean_comments_and_strings(raw)
+    with _LEAN_CACHE_LOCK:
+        _LEAN_TEXT_CACHE[path] = (st.st_size, st.st_mtime_ns, raw, stripped)
+    return raw, stripped
 
 FORBIDDEN_TOKENS_RE = re.compile(
     r"\b(?:sorry|admit|sorryAx|axiom|opaque|partial|unsafe|native_decide|implemented_by|extern|csimp)\b|#eval\b"
@@ -551,9 +639,14 @@ FORBIDDEN_TOKENS_RE = re.compile(
 EXTRACTED_AUNMODELLED_RE = re.compile(
     r"(?m)^[ \t]*opaque[ \t]+aUnmodelled[ \t]+\(tag[ \t]*:[ \t]*String\)[ \t]+\(v[ \t]*:[ \t]*AVal\)[ \t]*:[ \t]*AVal[ \t]*$"
 )
+PUBLIC_THEOREM_RE = re.compile(
+    r"(?m)^[ \t]*(?:@\[[^\]]+\][ \t\r\n]*)*(?:(?:protected|scoped|noncomputable)[ \t]+)*theorem[ \t]+([^\s(:{]+)"
+)
+AXIOM_LINE_RE = re.compile(r"'([^']+)'\s+depends on axioms:\s*\[([^\]]*)\]")
+NO_AXIOM_LINE_RE = re.compile(r"'([^']+)'\s+does not depend on any axioms")
 
 def find_forbidden_tokens(path: Path, allow_extracted_aUnmodelled: bool = False) -> list[str]:
-    code = strip_lean_comments_and_strings(path.read_text(encoding="utf-8"))
+    _, code = read_and_strip_lean(path)
     if allow_extracted_aUnmodelled:
         code = EXTRACTED_AUNMODELLED_RE.sub("", code, count=1)
     return FORBIDDEN_TOKENS_RE.findall(code)
@@ -562,11 +655,8 @@ def count_sorry_tokens(path: Path, allow_extracted_aUnmodelled: bool = False) ->
     return len(find_forbidden_tokens(path, allow_extracted_aUnmodelled=allow_extracted_aUnmodelled))
 
 def list_public_theorems(path: Path) -> list[str]:
-    code = strip_lean_comments_and_strings(path.read_text(encoding="utf-8"))
-    return re.findall(
-        r"(?m)^[ \t]*(?:@\[[^\]]+\][ \t\r\n]*)*(?:(?:protected|scoped|noncomputable)[ \t]+)*theorem[ \t]+([^\s(:{]+)",
-        code,
-    )
+    _, code = read_and_strip_lean(path)
+    return PUBLIC_THEOREM_RE.findall(code)
 
 ALL_LEAN_FILES = [extracted_lean, alien_proofs, c_proofs] + [spath for _, spath, _ in SECURITY_SUITES]
 for lpath in ALL_LEAN_FILES:
@@ -581,58 +671,14 @@ if not (alien_sorry == 0):
 if not (c_sorry == 0):
     raise SystemExit(f"Found {c_sorry} forbidden tokens in C model Lean file!")
 
-# 2. Wave 1: Run alien_extracted.lean -> .olean in parallel with all 6 formal security suites + c_model_proofs.lean
-# (keeps bench/verify/ binary-free by emitting .olean artifacts into tmp_dir)
-SUITE_OLEANS = {
-    "opt_rules": opt_rules_olean,
-    "compiler_proofs": compiler_proofs_olean,
-}
-
-def run_extracted_lean() -> tuple[str, float]:
-    ts = time.perf_counter()
-    res = subprocess.run(
-        [lean_bin, "-o", str(extracted_olean), "alien_extracted.lean"],
-        cwd=str(tmp_dir),
-        capture_output=True, text=True, check=True, timeout=3600,
-    )
-    ms = round((time.perf_counter() - ts) * 1000.0, 2)
-    out = (res.stdout + "\n" + res.stderr).strip()
-    return out, ms
-
-def run_lean_file(path: Path, olean_out: Path | None = None) -> tuple[str, float]:
-    ts = time.perf_counter()
-    if olean_out is not None:
-        cmd = [lean_bin, "-R", str(path.parent), "-o", str(olean_out), str(path)]
-    else:
-        cmd = [lean_bin, str(path)]
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
-    if res.returncode:
-        raise SystemExit(f"Lean failed on {path.name} (exit {res.returncode})\n{res.stdout}{res.stderr}")
-    ms = round((time.perf_counter() - ts) * 1000.0, 2)
-    out = (res.stdout + "\n" + res.stderr).strip()
-    return out, ms
-
-with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-    fut_ext = pool.submit(run_extracted_lean)
-    fut_suites = {
-        sname: pool.submit(run_lean_file, spath, SUITE_OLEANS.get(sname))
-        for sname, spath, _ in SECURITY_SUITES
-    }
-    fut_c = pool.submit(run_lean_file, c_proofs)
-    ext_out, extract_lean_ms = fut_ext.result()
-    suite_results = {sname: fut.result() for sname, fut in fut_suites.items()}
-    cp_out, c_lean_ms = fut_c.result()
-
-print(f"  Lean 4 kernel check (alien_extracted.lean): {extract_lean_ms} ms | exit=0")
-
-# Strictly verify ZERO sorry, ZERO sorryAx, and ZERO custom axioms across Wave 1 files!
+# Strictly verify ZERO sorry, ZERO sorryAx, and ZERO custom axioms across all checked Lean files!
 ALLOWED_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
 
 def parse_and_verify_axioms(
     output: str, expected_min: int, label: str, expected_theorems: list[str] | None = None
 ) -> tuple[list[str], int, set[str]]:
-    ax_lines = re.findall(r"'([^']+)'\s+depends on axioms:\s*\[([^\]]*)\]", output)
-    no_ax_lines = re.findall(r"'([^']+)'\s+does not depend on any axioms", output)
+    ax_lines = AXIOM_LINE_RE.findall(output)
+    no_ax_lines = NO_AXIOM_LINE_RE.findall(output)
     proved_names = {thm for thm, _ in ax_lines} | set(no_ax_lines)
     total_reports = len(ax_lines) + len(no_ax_lines)
     if not (total_reports >= expected_min):
@@ -667,60 +713,15 @@ def parse_and_verify_axioms(
         raise SystemExit(f"{label}: Lean emitted warnings:\n{output}")
     return sorted(all_axs), sorry_ax_cnt, proved_names
 
-if not ("sorryAx" not in ext_out and "uses 'sorry'" not in ext_out and "uses `sorry`" not in ext_out):
-    raise SystemExit("alien_extracted.lean: sorry/sorryAx appeared in Lean output!")
-if not ("warning:" not in ext_out.lower()):
-    raise SystemExit(f"alien_extracted.lean: Lean emitted warnings:\n{ext_out}")
-
-c_axioms, c_sorry_ax, _ = parse_and_verify_axioms(cp_out, 7, "c_model_proofs.lean")
-
-formal_suites_summary = {}
-total_formal_theorems = 0
-opt_proved_names = set()
-for sname, spath, min_cnt in SECURITY_SUITES:
-    sout, sms = suite_results[sname]
-    pub_thms = list_public_theorems(spath)
-    s_axs, s_sax, s_names = parse_and_verify_axioms(
-        sout, min_cnt, spath.name, expected_theorems=pub_thms
-    )
-    if sname == "opt_rules":
-        opt_proved_names = s_names
-    total_formal_theorems += len(s_names)
-    formal_suites_summary[sname] = {
-        "file": spath.name,
-        "loc": len(spath.read_text(encoding="utf-8").splitlines()),
-        "theorems_verified": len(s_names),
-        "sorry_count": 0,
-        "sorry_axiom_count": s_sax,
-        "axioms_observed": s_axs,
-        "lean_check_ms": sms,
-    }
-    print(f"  Lean 4 kernel check ({spath.name}): {sms} ms | theorems={len(s_names)} | sorry=0 | sorryAx=0 | exit=0")
-
-print(f"  Lean 4 kernel check (c_model_proofs.lean):  {c_lean_ms} ms | exit=0")
-
-r_laws = subprocess.run([alien_opt, "--list-builtin-laws"], capture_output=True, text=True, check=True)
-builtin_laws = r_laws.stdout.splitlines()
-if len(builtin_laws) != 53 or len(builtin_laws) != len(live_defs.splitlines()) or len(set(builtin_laws)) != len(builtin_laws):
-    raise SystemExit(f"Expected 53 unique builtin opt laws matching definitions, got {len(builtin_laws)}")
-missing_laws = []
-for law in builtin_laws:
-    expected_thm = "AlienOptRules.law_" + law.replace("-", "_") + "_sound"
-    if expected_thm not in opt_proved_names:
-        missing_laws.append((law, expected_thm))
-if missing_laws:
-    raise SystemExit(f"Builtin E-graph laws missing proof reports: {missing_laws}")
-print(f"  [OK] {len(builtin_laws)} builtin E-graph laws match the audited Lean proof inventory")
-
-# 3. Wave 2: Run alien_proofs.lean, xa_live_ir_o1.lean, xa_live_ir_o2.lean, xa_opt_cert.lean,
-#    and Live seccomp-bpf + Pure-defmacro parity checks in parallel (reusing Wave 1 .olean files).
-if not extracted_olean.exists():
-    raise SystemExit("Missing precompiled alien_extracted.olean!")
-if not compiler_proofs_olean.exists():
-    raise SystemExit("Missing precompiled alien_compiler_proofs.olean!")
-if not opt_rules_olean.exists():
-    raise SystemExit("Missing precompiled alien_opt_rules.olean!")
-
+# 2. Dependency-pipelined parallel execution under bounded VERIFY_JOBS concurrency:
+#    - Precompiles alien_extracted.olean, alien_opt_rules.olean, alien_compiler_proofs.olean once
+#    - Launches Wave-2 dependents (alien_proofs, live_ir_o1/o2, opt_cert) the instant their specific
+#      .olean completes (no barrier waiting on slower unrelated suites!)
+#    - Overlaps non-Lean prep (IR dumps, opt cert emit, seccomp/macro parity probes, alien-ir-verify)
+SUITE_OLEANS = {
+    "opt_rules": opt_rules_olean,
+    "compiler_proofs": compiler_proofs_olean,
+}
 env = os.environ.copy()
 env["LEAN_PATH"] = str(tmp_dir) + (":" + env["LEAN_PATH"] if env.get("LEAN_PATH") else "")
 ir_env = os.environ.copy()
@@ -729,7 +730,33 @@ ir_check_re = re.compile(
     r"\.(?:movImm64|shiftImm|aluImm32|regReg|regMem|sibOp|vexOp|vexImm|branchRel8|branchRel|invalidOp)\b"
 )
 
+def run_extracted_lean() -> tuple[str, float]:
+    ts = time.perf_counter()
+    res = subprocess.run(
+        [lean_bin, "-o", str(extracted_olean), "alien_extracted.lean"],
+        cwd=str(tmp_dir),
+        capture_output=True, text=True, check=True, timeout=3600,
+    )
+    ms = round((time.perf_counter() - ts) * 1000.0, 2)
+    out = (res.stdout + "\n" + res.stderr).strip()
+    return out, ms
+
+def run_lean_file(path: Path, olean_out: Path | None = None) -> tuple[str, float]:
+    ts = time.perf_counter()
+    if olean_out is not None:
+        cmd = [lean_bin, "-R", str(path.parent), "-o", str(olean_out), str(path)]
+    else:
+        cmd = [lean_bin, str(path)]
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
+    if res.returncode:
+        raise SystemExit(f"Lean failed on {path.name} (exit {res.returncode})\n{res.stdout}{res.stderr}")
+    ms = round((time.perf_counter() - ts) * 1000.0, 2)
+    out = (res.stdout + "\n" + res.stderr).strip()
+    return out, ms
+
 def run_alien_proofs() -> tuple[str, float, list[str], int]:
+    if not extracted_olean.exists():
+        raise SystemExit("Missing precompiled alien_extracted.olean!")
     t0 = time.perf_counter()
     r_ap = subprocess.run(
         [lean_bin, "alien_proofs.lean"],
@@ -743,7 +770,7 @@ def run_alien_proofs() -> tuple[str, float, list[str], int]:
     )
     return out, ms, axs, sax
 
-def run_live_ir(ir_label: str, dump_fn: str) -> tuple[int, list[str], int, int, float]:
+def prep_live_ir(ir_label: str, dump_fn: str) -> tuple[Path, int, float]:
     ts = time.perf_counter()
     live_ir_lean = tmp_dir / f"xa_live_ir_{ir_label}.lean"
     subprocess.run(
@@ -760,6 +787,16 @@ def run_live_ir(ir_label: str, dump_fn: str) -> tuple[int, list[str], int, int, 
     ir_bad_toks = find_forbidden_tokens(live_ir_lean)
     if ir_bad_toks:
         raise SystemExit(f"Found forbidden tokens {sorted(set(ir_bad_toks))} in {live_ir_lean.name}!")
+    raw_ir, _ = read_and_strip_lean(live_ir_lean)
+    cnt_i = len(ir_check_re.findall(raw_ir))
+    if cnt_i <= 0:
+        raise SystemExit(f"{live_ir_lean.name} contained 0 RawEncCheck entries!")
+    return live_ir_lean, cnt_i, (time.perf_counter() - ts) * 1000.0
+
+def check_live_ir(ir_label: str, live_ir_lean: Path, cnt_i: int, prep_ms: float) -> tuple[int, list[str], int, int, float]:
+    if not compiler_proofs_olean.exists():
+        raise SystemExit("Missing precompiled alien_compiler_proofs.olean!")
+    ts = time.perf_counter()
     r_ir = subprocess.run(
         [lean_bin, str(live_ir_lean)],
         capture_output=True, text=True, check=True, env=ir_env,
@@ -770,13 +807,10 @@ def run_live_ir(ir_label: str, dump_fn: str) -> tuple[int, list[str], int, int, 
     )
     if "AlienLiveIR.live_ir_encoding_valid" not in ir_names_i:
         raise SystemExit(f"Live IR gate ({ir_label}) missing AlienLiveIR.live_ir_encoding_valid (got {sorted(ir_names_i)})")
-    cnt_i = len(ir_check_re.findall(live_ir_lean.read_text(encoding="utf-8")))
-    if cnt_i <= 0:
-        raise SystemExit(f"{live_ir_lean.name} contained 0 RawEncCheck entries!")
-    ms = round((time.perf_counter() - ts) * 1000.0, 2)
+    ms = round(prep_ms + (time.perf_counter() - ts) * 1000.0, 2)
     return cnt_i, ir_axs_i, ir_sax_i, len(ir_names_i), ms
 
-def run_opt_cert() -> tuple[float, list[str], int, set[str]]:
+def prep_opt_cert() -> tuple[Path, float]:
     opt_cert_in = tmp_dir / "xa_opt_cert_in.aln"
     opt_cert_out_lisp = tmp_dir / "xa_opt_cert_out.aln"
     opt_cert_lean = tmp_dir / "xa_opt_cert.lean"
@@ -815,11 +849,17 @@ def run_opt_cert() -> tuple[float, list[str], int, set[str]]:
     oc_bad_toks = find_forbidden_tokens(opt_cert_lean)
     if oc_bad_toks:
         raise SystemExit(f"Found forbidden tokens {sorted(set(oc_bad_toks))} in xa_opt_cert.lean!")
+    return opt_cert_lean, (time.perf_counter() - t0_oc) * 1000.0
+
+def check_opt_cert(opt_cert_lean: Path, prep_ms: float) -> tuple[float, list[str], int, set[str]]:
+    if not opt_rules_olean.exists():
+        raise SystemExit("Missing precompiled alien_opt_rules.olean!")
+    t0_oc = time.perf_counter()
     r_oc = subprocess.run(
         [lean_bin, str(opt_cert_lean)],
         capture_output=True, text=True, check=True, env=ir_env,
     )
-    ms = round((time.perf_counter() - t0_oc) * 1000.0, 2)
+    ms = round(prep_ms + (time.perf_counter() - t0_oc) * 1000.0, 2)
     oc_out = (r_oc.stdout + "\n" + r_oc.stderr).strip()
     oc_pub_thms = list_public_theorems(opt_cert_lean)
     axs, sax, names = parse_and_verify_axioms(
@@ -839,28 +879,10 @@ def run_opt_cert() -> tuple[float, list[str], int, set[str]]:
             raise SystemExit(f"Live opt-cert gate missing {req_thm} (got {sorted(names)})")
     return ms, axs, sax, names
 
+_LISP_CMT_RE = re.compile(r';[^\n]*|"(?:\\.|[^"\\])*(?:"|\\?$)', re.DOTALL)
+
 def _strip_lisp_line_comments(txt: str) -> str:
-    out_lines = []
-    for ln in txt.splitlines():
-        in_str = False
-        esc = False
-        cut = len(ln)
-        for idx, ch in enumerate(ln):
-            if in_str:
-                if esc:
-                    esc = False
-                elif ch == "\\":
-                    esc = True
-                elif ch == '"':
-                    in_str = False
-            else:
-                if ch == '"':
-                    in_str = True
-                elif ch == ";":
-                    cut = idx
-                    break
-        out_lines.append(ln[:cut])
-    return "\n".join(out_lines)
+    return _LISP_CMT_RE.sub(lambda m: "" if m.group(0)[0] == ";" else m.group(0), txt)
 
 def run_seccomp_and_macro_parity() -> tuple[int, int, float]:
     # 5d. Automated Live seccomp-bpf Bytecode Parity Gate (src/xa_rt_actors.aln <-> alien_security_invariants.lean)
@@ -874,9 +896,7 @@ def run_seccomp_and_macro_parity() -> tuple[int, int, float]:
         )
     ]
 
-    sec_inv_code = strip_lean_comments_and_strings(
-        (verify_dir / "alien_security_invariants.lean").read_text(encoding="utf-8")
-    )
+    _, sec_inv_code = read_and_strip_lean(verify_dir / "alien_security_invariants.lean")
     lean_nat_consts: dict[str, int] = {}
     for cname, cval in re.findall(
         r"(?m)^\s*abbrev\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*Nat\s*:=\s*(0x[0-9a-fA-F]+|\d+)\b",
@@ -934,9 +954,7 @@ def run_seccomp_and_macro_parity() -> tuple[int, int, float]:
     comp_mod_code = _strip_lisp_line_comments(comp_mod_path.read_text(encoding="utf-8"))
     linker_path = verify_dir.parent.parent / "tools" / "xa_xao_linker.aln"
     linker_code = _strip_lisp_line_comments(linker_path.read_text(encoding="utf-8"))
-    macro_proofs_code = strip_lean_comments_and_strings(
-        (verify_dir / "alien_macro_proofs.lean").read_text(encoding="utf-8")
-    )
+    _, macro_proofs_code = read_and_strip_lean(verify_dir / "alien_macro_proofs.lean")
 
     # Static constant & fix-parity checks between src/xa_comp_mod.aln, tools/xa_xao_linker.aln, and alien_macro_proofs.lean
     m_lean_waves = re.search(r"\babbrev\s+MAX_MACRO_WAVES\s*:\s*Nat\s*:=\s*(\d+)\b", macro_proofs_code)
@@ -984,7 +1002,7 @@ def run_seccomp_and_macro_parity() -> tuple[int, int, float]:
         if req_tok not in linker_code:
             raise SystemExit(f"Live macro parity gate (Part 5): missing {req_tok} in tools/xa_xao_linker.aln!")
 
-    # Live compiler probes via `build/alien-compiler --call xa-expand-program --aln-file-arg ...`
+    # Live compiler probes via `build/alien-compiler` (run all 11 independent probes concurrently)
     def _run_macro_expand(aln_src: str, tag: str) -> subprocess.CompletedProcess[str]:
         p = tmp_dir / f"macro_parity_{tag}.aln"
         p.write_text(aln_src, encoding="utf-8")
@@ -993,13 +1011,107 @@ def run_seccomp_and_macro_parity() -> tuple[int, int, float]:
             capture_output=True, text=True,
         )
 
+    def _run_probe_p5() -> subprocess.CompletedProcess[str]:
+        u5_path = tmp_dir / "macro_parity_p5_unit.aln"
+        p5_path = tmp_dir / "macro_parity_p5_pre.aln"
+        u5_path.write_text("(def f (x) x)\n", encoding="utf-8")
+        p5_path.write_text('(xao-pre-item "0" (def __xam_push_vec (x) x))\n', encoding="utf-8")
+        return subprocess.run(
+            [compiler, "--call", "xa-xao-expand-unit", "--aln-file-arg", str(u5_path),
+             "--aln-file-arg", str(p5_path), "--arg", "0"],
+            capture_output=True, text=True,
+        )
+
+    def _run_prelude_srcs(src_text: str, tag: str) -> subprocess.CompletedProcess[str]:
+        pp = tmp_dir / f"macro_parity_{tag}_srcs.aln"
+        pp.write_text(src_text, encoding="utf-8")
+        return subprocess.run(
+            [compiler, "--call", "xa-xao-macro-prelude-srcs", "--aln-file-arg", str(pp)],
+            capture_output=True, text=True,
+        )
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(verify_jobs, 4)) as mpool:
+        f_big_id = mpool.submit(
+            _run_macro_expand,
+            "(defmacro mk-inc (x) `(let ((a# ,x)) (+ a# 1)))\n"
+            "(def big-hygiene-test (__mg_999999999999999_a __mg_1000000000000000_a)\n"
+            "  (+ __mg_999999999999999_a (+ __mg_1000000000000000_a (mk-inc __mg_1000000000000000_a))))\n",
+            "big_id",
+        )
+        f_huge_id = mpool.submit(
+            _run_macro_expand,
+            "(defmacro mk-inc (x) `(let ((a# ,x)) (+ a# 1)))\n"
+            "(def huge-hygiene-test (__mg_1234567890123456789012345_a)\n"
+            "  (+ __mg_1234567890123456789012345_a (mk-inc __mg_1234567890123456789012345_a)))\n",
+            "huge_id",
+        )
+        f_vec_mtop = mpool.submit(
+            _run_macro_expand,
+            "(defmacro bad-vec-mtop () (vec (sym \"__xa_mod_top\")))\n"
+            "(def f () (bad-vec-mtop))\n",
+            "vec_mtop",
+        )
+        f_vec_vlit = mpool.submit(
+            _run_macro_expand,
+            "(defmacro bad-vec-vlit () (vec (sym \"__xa_vec_lit\")))\n"
+            "(def f () (bad-vec-vlit))\n",
+            "vec_vlit",
+        )
+        f_dag2 = mpool.submit(
+            _run_macro_expand,
+            "(defmacro m-base (e) `(list '+ ,e 1))\n"
+            "(defmacro m-top (x) `(let ((v# ,(m-base x))) (* v# 2)))\n"
+            "(def f (n) (m-top n))\n",
+            "dag2",
+        )
+        f_cyc2 = mpool.submit(
+            _run_macro_expand,
+            "(defmacro cyc-a (x) (cyc-b x))\n"
+            "(defmacro cyc-b (x) (cyc-a x))\n"
+            "(def f (n) (cyc-a n))\n",
+            "cyc2",
+        )
+        f_p5 = mpool.submit(_run_probe_p5)
+        f_p6a = mpool.submit(
+            _run_prelude_srcs,
+            '"(def- helper () 10)\\n(defmacro mg0 (nm) (list \'defmacro nm \'(x) (list \'list \'\'+ (list \'helper) \'x)))\\n"\n'
+            '"(def helper () 20)\\n"\n',
+            "p6a",
+        )
+        f_p6b = mpool.submit(
+            _run_prelude_srcs,
+            '"(def- secret () 42)\\n"\n'
+            '"(defmacro mg1 (nm) (list \'defmacro nm \'(x) (list \'list \'\'+ (list \'0:secret) \'x)))\\n"\n',
+            "p6b",
+        )
+        f_p7 = mpool.submit(
+            _run_prelude_srcs,
+            '"(def- shared () 10)\\n(defmacro mg0 (nm) (list \'defmacro nm \'(x) (list \'list \'\'+ (list \'shared) \'x)))\\n"\n'
+            '"(def- shared () 20)\\n(defmacro mg1 (nm) (list \'defmacro nm \'(x) (list \'list \'\'+ (list \'shared) \'x)))\\n"\n',
+            "p7",
+        )
+        f_p8 = mpool.submit(
+            _run_macro_expand,
+            "(def $t:foo (x) (+ x 99))\n"
+            "(struct foo (a i64))\n"
+            "(def h ((p foo)) -> i64 (foo-a p))\n"
+            "(defmacro use-h (n) (h (make-foo n)))\n"
+            "(def main () (use-h 7))\n",
+            "p8_val_type_sep",
+        )
+        r_big_id = f_big_id.result()
+        r_huge_id = f_huge_id.result()
+        r_vec_mtop = f_vec_mtop.result()
+        r_vec_vlit = f_vec_vlit.result()
+        r_dag2 = f_dag2.result()
+        r_cyc2 = f_cyc2.result()
+        r_p5 = f_p5.result()
+        r_p6a = f_p6a.result()
+        r_p6b = f_p6b.result()
+        r_p7 = f_p7.result()
+        r_p8 = f_p8.result()
+
     # Probe 1a: 10^14 cutoff boundary (__mg_999999999999999_a + __mg_1000000000000000_a -> __mg_1000000000000001_a, no capture!)
-    r_big_id = _run_macro_expand(
-        "(defmacro mk-inc (x) `(let ((a# ,x)) (+ a# 1)))\n"
-        "(def big-hygiene-test (__mg_999999999999999_a __mg_1000000000000000_a)\n"
-        "  (+ __mg_999999999999999_a (+ __mg_1000000000000000_a (mk-inc __mg_1000000000000000_a))))\n",
-        "big_id",
-    )
     if (
         r_big_id.returncode != 0
         or "__mg_1000000000000001_a" not in r_big_id.stdout
@@ -1011,12 +1123,6 @@ def run_seccomp_and_macro_parity() -> tuple[int, int, float]:
         )
 
     # Probe 1b: True >64-bit BigInt alpha-hygiene (__mg_1234567890123456789012345_a -> __mg_1234567890123456789012346_a)
-    r_huge_id = _run_macro_expand(
-        "(defmacro mk-inc (x) `(let ((a# ,x)) (+ a# 1)))\n"
-        "(def huge-hygiene-test (__mg_1234567890123456789012345_a)\n"
-        "  (+ __mg_1234567890123456789012345_a (mk-inc __mg_1234567890123456789012345_a)))\n",
-        "huge_id",
-    )
     if (
         r_huge_id.returncode != 0
         or "__mg_1234567890123456789012346_a" not in r_huge_id.stdout
@@ -1028,45 +1134,23 @@ def run_seccomp_and_macro_parity() -> tuple[int, int, float]:
         )
 
     # Probe 2: Runtime vector (vec (sym "__xa_mod_top")) rejected
-    r_vec_mtop = _run_macro_expand(
-        "(defmacro bad-vec-mtop () (vec (sym \"__xa_mod_top\")))\n"
-        "(def f () (bad-vec-mtop))\n",
-        "vec_mtop",
-    )
     if r_vec_mtop.returncode == 0:
         raise SystemExit(
             f"Live macro parity gate: runtime vector __xa_mod_top forgery was NOT rejected!\n{r_vec_mtop.stdout}"
         )
 
     # Probe 3: Runtime vector (vec (sym "__xa_vec_lit")) rejected
-    r_vec_vlit = _run_macro_expand(
-        "(defmacro bad-vec-vlit () (vec (sym \"__xa_vec_lit\")))\n"
-        "(def f () (bad-vec-vlit))\n",
-        "vec_vlit",
-    )
     if r_vec_vlit.returncode == 0:
         raise SystemExit(
             f"Live macro parity gate: runtime vector __xa_vec_lit forgery was NOT rejected!\n{r_vec_vlit.stdout}"
         )
 
     # Probe 4: 2-wave DAG converges cleanly; 2-macro cycle rejected with cycle error
-    r_dag2 = _run_macro_expand(
-        "(defmacro m-base (e) `(list '+ ,e 1))\n"
-        "(defmacro m-top (x) `(let ((v# ,(m-base x))) (* v# 2)))\n"
-        "(def f (n) (m-top n))\n",
-        "dag2",
-    )
     if r_dag2.returncode != 0 or "__mg_2_v" not in r_dag2.stdout or "(+ n 1)" not in r_dag2.stdout:
         raise SystemExit(
             f"Live macro parity gate: 2-wave DAG probe FAILED (exit={r_dag2.returncode}):\n"
             f"{r_dag2.stdout}{r_dag2.stderr}"
         )
-    r_cyc2 = _run_macro_expand(
-        "(defmacro cyc-a (x) (cyc-b x))\n"
-        "(defmacro cyc-b (x) (cyc-a x))\n"
-        "(def f (n) (cyc-a n))\n",
-        "cyc2",
-    )
     if r_cyc2.returncode == 0 or "Macro dependency cycle" not in (r_cyc2.stdout + r_cyc2.stderr):
         raise SystemExit(
             f"Live macro parity gate: 2-macro cycle probe was NOT rejected cleanly (exit={r_cyc2.returncode}):\n"
@@ -1074,15 +1158,6 @@ def run_seccomp_and_macro_parity() -> tuple[int, int, float]:
         )
 
     # Probe 5 (Part 5 / HIGH-1): xa-xao-expand-unit rejects walker helper `__xam_push_vec` in prelude (`allow-pre=t` confinement)
-    u5_path = tmp_dir / "macro_parity_p5_unit.aln"
-    p5_path = tmp_dir / "macro_parity_p5_pre.aln"
-    u5_path.write_text("(def f (x) x)\n", encoding="utf-8")
-    p5_path.write_text('(xao-pre-item "0" (def __xam_push_vec (x) x))\n', encoding="utf-8")
-    r_p5 = subprocess.run(
-        [compiler, "--call", "xa-xao-expand-unit", "--aln-file-arg", str(u5_path),
-         "--aln-file-arg", str(p5_path), "--arg", "0"],
-        capture_output=True, text=True,
-    )
     if r_p5.returncode == 0 or "__xam_push_vec" not in (r_p5.stdout + r_p5.stderr):
         raise SystemExit(
             f"Live macro parity gate (Part 5): __xam_push_vec walker-confinement probe was NOT rejected (exit={r_p5.returncode}):\n"
@@ -1090,16 +1165,6 @@ def run_seccomp_and_macro_parity() -> tuple[int, int, float]:
         )
 
     # Probe 6a (Part 5 / HIGH-2): public `def helper` in Unit 1 beats Unit 0's `def- helper` in macro-generator alias collection
-    p6a_path = tmp_dir / "macro_parity_p6a_srcs.aln"
-    p6a_path.write_text(
-        '"(def- helper () 10)\\n(defmacro mg0 (nm) (list \'defmacro nm \'(x) (list \'list \'\'+ (list \'helper) \'x)))\\n"\n'
-        '"(def helper () 20)\\n"\n',
-        encoding="utf-8",
-    )
-    r_p6a = subprocess.run(
-        [compiler, "--call", "xa-xao-macro-prelude-srcs", "--aln-file-arg", str(p6a_path)],
-        capture_output=True, text=True,
-    )
     if (
         r_p6a.returncode != 0
         or '(xao-pre-alias 1 "helper" (def helper nil (__xam_p1_helper)))' not in r_p6a.stdout
@@ -1111,16 +1176,6 @@ def run_seccomp_and_macro_parity() -> tuple[int, int, float]:
         )
 
     # Probe 6b (Part 5 / HIGH-2): colon injection (`0:secret` in Unit 1 macro-gen) never hits Unit 0's `def- secret`
-    p6b_path = tmp_dir / "macro_parity_p6b_srcs.aln"
-    p6b_path.write_text(
-        '"(def- secret () 42)\\n"\n'
-        '"(defmacro mg1 (nm) (list \'defmacro nm \'(x) (list \'list \'\'+ (list \'0:secret) \'x)))\\n"\n',
-        encoding="utf-8",
-    )
-    r_p6b = subprocess.run(
-        [compiler, "--call", "xa-xao-macro-prelude-srcs", "--aln-file-arg", str(p6b_path)],
-        capture_output=True, text=True,
-    )
     if r_p6b.returncode != 0 or "__xam_p0_secret" in r_p6b.stdout or "xao-pre-alias" in r_p6b.stdout:
         raise SystemExit(
             f"Live macro parity gate (Part 5): colon-injection isolation probe FAILED (exit={r_p6b.returncode}):\n"
@@ -1128,16 +1183,6 @@ def run_seccomp_and_macro_parity() -> tuple[int, int, float]:
         )
 
     # Probe 7 (Part 5 / HIGH-2): ambiguous cross-unit private `def- shared` in macro-generators fails closed
-    p7_path = tmp_dir / "macro_parity_p7_srcs.aln"
-    p7_path.write_text(
-        '"(def- shared () 10)\\n(defmacro mg0 (nm) (list \'defmacro nm \'(x) (list \'list \'\'+ (list \'shared) \'x)))\\n"\n'
-        '"(def- shared () 20)\\n(defmacro mg1 (nm) (list \'defmacro nm \'(x) (list \'list \'\'+ (list \'shared) \'x)))\\n"\n',
-        encoding="utf-8",
-    )
-    r_p7 = subprocess.run(
-        [compiler, "--call", "xa-xao-macro-prelude-srcs", "--aln-file-arg", str(p7_path)],
-        capture_output=True, text=True,
-    )
     if r_p7.returncode == 0 or "Ambiguous cross-unit private macro-generator helper" not in (r_p7.stdout + r_p7.stderr):
         raise SystemExit(
             f"Live macro parity gate (Part 5): ambiguous cross-unit private macro-gen probe was NOT rejected (exit={r_p7.returncode}):\n"
@@ -1145,14 +1190,6 @@ def run_seccomp_and_macro_parity() -> tuple[int, int, float]:
         )
 
     # Probe 8 (Part 5 / HIGH-3): value `(def $t:foo ...)` and type `(struct foo ...)` live in separate maps (no `$t:` collision)
-    r_p8 = _run_macro_expand(
-        "(def $t:foo (x) (+ x 99))\n"
-        "(struct foo (a i64))\n"
-        "(def h ((p foo)) -> i64 (foo-a p))\n"
-        "(defmacro use-h (n) (h (make-foo n)))\n"
-        "(def main () (use-h 7))\n",
-        "p8_val_type_sep",
-    )
     if r_p8.returncode != 0 or "(def main nil 7)" not in r_p8.stdout or "(def $t:foo (x) (+ x 99))" not in r_p8.stdout:
         raise SystemExit(
             f"Live macro parity gate (Part 5): separate vmap/tmap $t:foo probe FAILED (exit={r_p8.returncode}):\n"
@@ -1162,17 +1199,133 @@ def run_seccomp_and_macro_parity() -> tuple[int, int, float]:
     mac_ms = round((time.perf_counter() - t0_mac) * 1000.0, 2)
     return len(lean_bpf), len(rt_bpf), mac_ms
 
-with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool2:
-    fut_ap = pool2.submit(run_alien_proofs)
-    fut_ir_o1 = pool2.submit(run_live_ir, "o1", "xa-dump-ir-lean-to")
-    fut_ir_o2 = pool2.submit(run_live_ir, "o2", "xa-dump-ir-lean-o2-to")
-    fut_oc = pool2.submit(run_opt_cert)
-    fut_sec_mac = pool2.submit(run_seccomp_and_macro_parity)
+def run_ir_cfg_verifier() -> tuple[int, str, str, float]:
+    ir_verify_path = Path(alien_ir_verify)
+    if not (ir_verify_path.is_file() and os.access(ir_verify_path, os.X_OK)):
+        raise SystemExit(
+            f"Live IR CFG verifier gate: {ir_verify_path} is missing or not executable! Run make all first."
+        )
+    t0_cfg = time.perf_counter()
+    r_cfg = subprocess.run(
+        [str(ir_verify_path), "--self-test", "--compiler", compiler],
+        cwd=str(verify_dir.parent.parent),
+        capture_output=True, text=True,
+    )
+    ms = round((time.perf_counter() - t0_cfg) * 1000.0, 2)
+    return r_cfg.returncode, r_cfg.stdout, (r_cfg.stdout + "\n" + r_cfg.stderr).strip(), ms
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=verify_jobs) as pool:
+    fut_ext = pool.submit(run_extracted_lean)
+    fut_suites = {
+        sname: pool.submit(run_lean_file, spath, SUITE_OLEANS.get(sname))
+        for sname, spath, _ in SECURITY_SUITES
+    }
+    fut_c = pool.submit(run_lean_file, c_proofs)
+    fut_laws = pool.submit(
+        subprocess.run, [alien_opt, "--list-builtin-laws"],
+        capture_output=True, text=True, check=True,
+    )
+    fut_ir_o1_prep = pool.submit(prep_live_ir, "o1", "xa-dump-ir-lean-to")
+    fut_ir_o2_prep = pool.submit(prep_live_ir, "o2", "xa-dump-ir-lean-o2-to")
+    fut_oc_prep = pool.submit(prep_opt_cert)
+    fut_sec_mac = pool.submit(run_seccomp_and_macro_parity)
+    fut_ir_cfg = None if ir_verify_log_s else pool.submit(run_ir_cfg_verifier)
+
+    fut_ap = None
+    fut_ir_o1 = None
+    fut_ir_o2 = None
+    fut_oc = None
+
+    pending: set[concurrent.futures.Future] = {
+        fut_ext, fut_c, fut_laws, fut_ir_o1_prep, fut_ir_o2_prep, fut_oc_prep, fut_sec_mac,
+        *fut_suites.values(),
+    }
+    if fut_ir_cfg is not None:
+        pending.add(fut_ir_cfg)
+
+    try:
+        while pending:
+            done, pending = concurrent.futures.wait(pending, return_when=concurrent.futures.FIRST_COMPLETED)
+            for fut in done:
+                # Propagate failures eagerly (cancels remaining work on exit)
+                fut.result()
+            if fut_ap is None and fut_ext.done():
+                fut_ap = pool.submit(run_alien_proofs)
+                pending.add(fut_ap)
+            if fut_ir_o1 is None and fut_suites["compiler_proofs"].done() and fut_ir_o1_prep.done():
+                p1, c1, ms1 = fut_ir_o1_prep.result()
+                fut_ir_o1 = pool.submit(check_live_ir, "o1", p1, c1, ms1)
+                pending.add(fut_ir_o1)
+            if fut_ir_o2 is None and fut_suites["compiler_proofs"].done() and fut_ir_o2_prep.done():
+                p2, c2, ms2 = fut_ir_o2_prep.result()
+                fut_ir_o2 = pool.submit(check_live_ir, "o2", p2, c2, ms2)
+                pending.add(fut_ir_o2)
+            if fut_oc is None and fut_suites["opt_rules"].done() and fut_oc_prep.done():
+                oc_p, oc_ms = fut_oc_prep.result()
+                fut_oc = pool.submit(check_opt_cert, oc_p, oc_ms)
+                pending.add(fut_oc)
+    except BaseException:
+        for fut in pending:
+            fut.cancel()
+        raise
+
+    ext_out, extract_lean_ms = fut_ext.result()
+    suite_results = {sname: fut.result() for sname, fut in fut_suites.items()}
+    cp_out, c_lean_ms = fut_c.result()
+    r_laws = fut_laws.result()
     ap_out, proofs_lean_ms, alien_axioms, alien_sorry_ax = fut_ap.result()
     ir_o1_res = fut_ir_o1.result()
     ir_o2_res = fut_ir_o2.result()
     live_opt_cert_ms, oc_axs, oc_sax, oc_names = fut_oc.result()
     lean_bpf_len, rt_bpf_len, live_macro_parity_ms = fut_sec_mac.result()
+    ir_cfg_res = fut_ir_cfg.result() if fut_ir_cfg is not None else None
+
+print(f"  Lean 4 kernel check (alien_extracted.lean): {extract_lean_ms} ms | exit=0")
+
+if not ("sorryAx" not in ext_out and "uses 'sorry'" not in ext_out and "uses `sorry`" not in ext_out):
+    raise SystemExit("alien_extracted.lean: sorry/sorryAx appeared in Lean output!")
+if not ("warning:" not in ext_out.lower()):
+    raise SystemExit(f"alien_extracted.lean: Lean emitted warnings:\n{ext_out}")
+
+c_axioms, c_sorry_ax, _ = parse_and_verify_axioms(cp_out, 7, "c_model_proofs.lean")
+
+formal_suites_summary = {}
+total_formal_theorems = 0
+opt_proved_names = set()
+for sname, spath, min_cnt in SECURITY_SUITES:
+    sout, sms = suite_results[sname]
+    raw_suite, _ = read_and_strip_lean(spath)
+    pub_thms = list_public_theorems(spath)
+    s_axs, s_sax, s_names = parse_and_verify_axioms(
+        sout, min_cnt, spath.name, expected_theorems=pub_thms
+    )
+    if sname == "opt_rules":
+        opt_proved_names = s_names
+    total_formal_theorems += len(s_names)
+    formal_suites_summary[sname] = {
+        "file": spath.name,
+        "loc": len(raw_suite.splitlines()),
+        "theorems_verified": len(s_names),
+        "sorry_count": 0,
+        "sorry_axiom_count": s_sax,
+        "axioms_observed": s_axs,
+        "lean_check_ms": sms,
+    }
+    print(f"  Lean 4 kernel check ({spath.name}): {sms} ms | theorems={len(s_names)} | sorry=0 | sorryAx=0 | exit=0")
+
+print(f"  Lean 4 kernel check (c_model_proofs.lean):  {c_lean_ms} ms | exit=0")
+
+builtin_laws = r_laws.stdout.splitlines()
+if len(builtin_laws) != 53 or len(builtin_laws) != len(live_defs.splitlines()) or len(set(builtin_laws)) != len(builtin_laws):
+    raise SystemExit(f"Expected 53 unique builtin opt laws matching definitions, got {len(builtin_laws)}")
+missing_laws = []
+for law in builtin_laws:
+    expected_thm = "AlienOptRules.law_" + law.replace("-", "_") + "_sound"
+    if expected_thm not in opt_proved_names:
+        missing_laws.append((law, expected_thm))
+if missing_laws:
+    raise SystemExit(f"Builtin E-graph laws missing proof reports: {missing_laws}")
+print(f"  [OK] {len(builtin_laws)} builtin E-graph laws match the audited Lean proof inventory")
 
 print(f"  Lean 4 kernel check (alien_proofs.lean):    {proofs_lean_ms} ms | exit=0")
 for ln in ap_out.splitlines():
@@ -1218,23 +1371,11 @@ if ir_verify_log_s:
     live_ir_cfg_ms = 0.0
     reused_ir_log = True
 else:
-    ir_verify_path = Path(alien_ir_verify)
-    if not (ir_verify_path.is_file() and os.access(ir_verify_path, os.X_OK)):
+    assert ir_cfg_res is not None
+    cfg_rc, cfg_stdout, cfg_out, live_ir_cfg_ms = ir_cfg_res
+    if cfg_rc != 0:
         raise SystemExit(
-            f"Live IR CFG verifier gate: {ir_verify_path} is missing or not executable! Run make all first."
-        )
-    t0_cfg = time.perf_counter()
-    r_cfg = subprocess.run(
-        [str(ir_verify_path), "--self-test", "--compiler", compiler],
-        cwd=str(verify_dir.parent.parent),
-        capture_output=True, text=True,
-    )
-    live_ir_cfg_ms = round((time.perf_counter() - t0_cfg) * 1000.0, 2)
-    cfg_stdout = r_cfg.stdout
-    cfg_out = (r_cfg.stdout + "\n" + r_cfg.stderr).strip()
-    if r_cfg.returncode != 0:
-        raise SystemExit(
-            f"Live CFG/GC-Root IR Verifier gate FAILED (exit {r_cfg.returncode}):\n{cfg_out}"
+            f"Live CFG/GC-Root IR Verifier gate FAILED (exit {cfg_rc}):\n{cfg_out}"
         )
 
 # Summary format (all four as/objdump combinations), emitted by tools/xa_ir_verify.aln:
@@ -1368,15 +1509,17 @@ timings = {
     },
 }
 Path(timings_json).write_text(json.dumps(timings, indent=2) + "\n", encoding="utf-8")
-PYEOF
 
-echo ""
-echo "--- Step 4: Run Static Verification-Surface Auditor & Save JSON ---"
-with_timeout python3 "$VERIFY_DIR/audit_verif.py" \
-  --root "$ROOT" \
-  --timings-json "$TIMINGS_JSON" \
-  --extracted-lean "$TMP_DIR/alien_extracted.lean" \
-  --out "$VERIFY_DIR/verif_results.json"
+print("\n--- Step 4: Run Static Verification-Surface Auditor & Save JSON ---")
+rc_audit = audit_verif.main([
+    "--root", root_s,
+    "--timings-json", timings_json,
+    "--extracted-lean", str(extracted_lean),
+    "--out", str(verify_dir / "verif_results.json"),
+])
+if rc_audit != 0:
+    raise SystemExit(rc_audit)
+PYEOF
 
 echo ""
 touch "$TMP_DIR/skips.log"

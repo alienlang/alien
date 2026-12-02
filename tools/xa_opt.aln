@@ -217,7 +217,24 @@
 ;; prefix ("%f64" -> "%f64~", "%f64~" -> "%f64~~", "%f64x" -> "%f64~x"), so the bare symbol %f64 (and the print-time
 ;; sentinels %f64pinf / %f64ninf) can only ever come from the encoder itself. Escaping is injective and undone on decode.
 (def xao-f64-pfx-p (n k)
-  (and (stringp n) (fx>= (len n) k) (equal (sub n 0 k) (sub "%f64~" 0 k))))
+  (and (stringp n) (fx>= (len n) k)
+       (fx= (at n 0) 37) (fx= (at n 1) 102) (fx= (at n 2) 54) (fx= (at n 3) 52)
+       (or (fx= k 4) (fx= (at n 4) 126))))
+
+(def xao-str-has-f64-pfx-loop (s i n)
+  (if (fx> (fx+ i 4) n)
+    nil
+    (let ((hit (bytes-find-byte s i 37)))
+      (cond
+        ((or (fx< hit 0) (fx> (fx+ hit 4) n)) nil)
+        ((and (fx= (at s (fx+ hit 1)) 102)
+              (fx= (at s (fx+ hit 2)) 54)
+              (fx= (at s (fx+ hit 3)) 52))
+         t)
+        (t (xao-str-has-f64-pfx-loop s (fx+ hit 1) n))))))
+
+(def xao-str-has-f64-pfx-p (s)
+  (xao-str-has-f64-pfx-loop s 0 (len s)))
 
 (def xao-esc-sym (x)
   (let ((n (str x)))
@@ -236,24 +253,48 @@
     ((and (fx= mode 0) (equal text "-inf")) '%f64ninf)
     (t (f64 text))))
 
+(def xao-needs-dec-vec-p (v i mode)
+  (cond
+    ((fx< i 0) nil)
+    ((xao-needs-dec-loop (list (at v i)) mode) t)
+    (t (xao-needs-dec-vec-p v (fx- i 1) mode))))
+
+(def xao-needs-dec-loop (stk mode)
+  (if (null stk)
+    nil
+    (let ((x (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((xao-fl-form-p x) t)
+        ((pairp x) (xao-needs-dec-loop (cons (car x) (cons (cdr x) rem)) mode))
+        ((vecp x)
+         (if (xao-needs-dec-vec-p x (fx- (len x) 1) mode) t (xao-needs-dec-loop rem mode)))
+        ((and (fx= mode 1) (symbolp x) (xao-f64-pfx-p (str x) 5)) t)
+        (t (xao-needs-dec-loop rem mode))))))
+
 (def xao-fl-dec-list (x acc mode)
   (cond
     ((xao-fl-form-p x) (xao-rev-append acc (xao-fl-lit (cadr x) mode)))
-    ((pairp x) (xao-fl-dec-list (cdr x) (cons (xao-fl-dec-m (car x) mode) acc) mode))
-    (t (xao-rev-append acc (xao-fl-dec-m x mode)))))
+    ((pairp x) (xao-fl-dec-list (cdr x) (cons (xao-fl-dec-m-core (car x) mode) acc) mode))
+    (t (xao-rev-append acc (xao-fl-dec-m-core x mode)))))
 
 (def xao-fl-dec-vec (v i acc mode)
   (if (fx< i 0)
     (apply vec acc)
-    (xao-fl-dec-vec v (fx- i 1) (cons (xao-fl-dec-m (at v i) mode) acc) mode)))
+    (xao-fl-dec-vec v (fx- i 1) (cons (xao-fl-dec-m-core (at v i) mode) acc) mode)))
 
-(def xao-fl-dec-m (x mode)
+(def xao-fl-dec-m-core (x mode)
   (cond
     ((xao-fl-form-p x) (xao-fl-lit (cadr x) mode))
     ((pairp x) (xao-fl-dec-list x nil mode))
     ((vecp x) (xao-fl-dec-vec x (fx- (len x) 1) nil mode))
     ((and (fx= mode 1) (symbolp x)) (xao-unesc-sym x))
     (t x)))
+
+(def xao-fl-dec-m (x mode)
+  (if (xao-needs-dec-loop (list x) mode)
+    (xao-fl-dec-m-core x mode)
+    x))
 
 (def xao-fl-dec (x) (xao-fl-dec-m x 1))
 
@@ -283,50 +324,96 @@
     ((xao-f64-pfx-p tok 5) (cat "%f64" (sub tok 5 (len tok))))
     (t tok)))
 
-(def xao-fixup-loop (s i n acc)
+(def xao-fixup-flush (s start end repl acc)
+  (let ((acc1 (if (fx> end start) (cons (sub s start end) acc) acc)))
+    (cons repl acc1)))
+
+(def xao-fixup-loop (s i n start acc)
   (if (fx>= i n)
-    (apply cat (reverse acc))
+    (if (and (null acc) (fx= start 0))
+      s
+      (let ((acc1 (if (fx< start n) (cons (sub s start n) acc) acc)))
+        (bytes-concat (reverse acc1))))
     (let ((c (at s i)))
       (cond
         ((fx= c 34)
-         (let ((e (xao-str-end s (fx+ i 1) n)))
-           (xao-fixup-loop s e n (cons (sub s i e) acc))))
+         (xao-fixup-loop s (xao-str-end s (fx+ i 1) n) n start acc))
         ((fx= c 124)
          (let ((e (xao-bar-end s (fx+ i 1) n)))
-           (if (fx< e 0)
-             (xao-fixup-loop s n n (cons (sub s i n) acc))   ;; unterminated: copy verbatim, never invent a closing bar
-             (let* ((body (sub s (fx+ i 1) (fx- e 1)))
-                    (nb (if (xao-f64-pfx-p body 5) (cat "%f64" (sub body 5 (len body))) body)))
-               (xao-fixup-loop s e n (cons (cat "|" nb "|") acc))))))
+           (cond
+             ((fx< e 0) (xao-fixup-loop s n n start acc))
+             ((and (fx>= (fx- e i) 7)
+                   (fx= (at s (fx+ i 1)) 37) (fx= (at s (fx+ i 2)) 102)
+                   (fx= (at s (fx+ i 3)) 54) (fx= (at s (fx+ i 4)) 52)
+                   (fx= (at s (fx+ i 5)) 126))
+              (let ((repl (cat "|%f64" (sub s (fx+ i 6) (fx- e 1)) "|")))
+                (xao-fixup-loop s e n e (xao-fixup-flush s start i repl acc))))
+             (t (xao-fixup-loop s e n start acc)))))
         ((xao-tok-delim-p c)
-         (xao-fixup-loop s (fx+ i 1) n (cons (sub s i (fx+ i 1)) acc)))
+         (xao-fixup-loop s (fx+ i 1) n start acc))
+        ((fx= c 37)
+         (let* ((e (xao-tok-end s i n))
+                (tok (sub s i e))
+                (rtok (xao-rewrite-atom tok)))
+           (if (eq rtok tok)
+             (xao-fixup-loop s e n start acc)
+             (xao-fixup-loop s e n e (xao-fixup-flush s start i rtok acc)))))
         (t
-         (let ((e (xao-tok-end s i n)))
-           (xao-fixup-loop s e n (cons (xao-rewrite-atom (sub s i e)) acc))))))))
+         (xao-fixup-loop s (xao-tok-end s i n) n start acc))))))
 
 (def xao-format-out (forms)
   (let ((txt (format-program (xao-fl-dec-m forms 0))))
-    (xao-fixup-loop txt 0 (len txt) nil)))
+    (if (xao-str-has-f64-pfx-p txt)
+      (xao-fixup-loop txt 0 (len txt) 0 nil)
+      txt)))
 
 ;; Reader: the compiler's own builtin parse-lisp (authoritative: |...| symbols, strings, comments, #( ), quotes, dots and
 ;; f64 literals all tokenize exactly as the compiler does). f64 atoms are then carried as (%f64 "text") leaves (see above).
+(def xao-needs-enc-vec-p (v i check-sym)
+  (cond
+    ((fx< i 0) nil)
+    ((xao-needs-enc-loop (list (at v i)) check-sym) t)
+    (t (xao-needs-enc-vec-p v (fx- i 1) check-sym))))
+
+(def xao-needs-enc-loop (stk check-sym)
+  (if (null stk)
+    nil
+    (let ((x (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((pairp x) (xao-needs-enc-loop (cons (car x) (cons (cdr x) rem)) check-sym))
+        ((f64p x) t)
+        ((and check-sym (symbolp x))
+         (if (xao-f64-pfx-p (str x) 4) t (xao-needs-enc-loop rem check-sym)))
+        ((vecp x)
+         (if (xao-needs-enc-vec-p x (fx- (len x) 1) check-sym) t (xao-needs-enc-loop rem check-sym)))
+        (t (xao-needs-enc-loop rem check-sym))))))
+
 (def xao-enc-list (x acc)
   (if (pairp x)
-    (xao-enc-list (cdr x) (cons (xao-enc (car x)) acc))
-    (xao-rev-append acc (if (f64p x) (xao-fl-enc x) (xao-enc x)))))
+    (xao-enc-list (cdr x) (cons (xao-enc-core (car x)) acc))
+    (xao-rev-append acc (if (f64p x) (xao-fl-enc x) (xao-enc-core x)))))
 
 (def xao-enc-vec (v i acc)
   (if (fx< i 0)
     (apply vec acc)
-    (xao-enc-vec v (fx- i 1) (cons (xao-enc (at v i)) acc))))
+    (xao-enc-vec v (fx- i 1) (cons (xao-enc-core (at v i)) acc))))
 
-(def xao-enc (x)
+(def xao-enc-core (x)
   (cond
     ((pairp x) (xao-enc-list x nil))
     ((vecp x) (xao-enc-vec x (fx- (len x) 1) nil))
     ((f64p x) (list '%f64 (f64->str x)))
     ((symbolp x) (xao-esc-sym x))
     (t x)))
+
+(def xao-enc-with-hint (x check-sym)
+  (if (xao-needs-enc-loop (list x) check-sym)
+    (xao-enc-core x)
+    x))
+
+(def xao-enc (x)
+  (xao-enc-with-hint x t))
 
 ;; Unquoted dotted code (a . b) is not a program the optimizer can walk: return the first offending form, else nil.
 (def xao-proper-list-p (l)
@@ -339,13 +426,15 @@
       (cond
         ((not (pairp x)) (xao-improper-loop rest))
         ((eq (car x) 'quote) (if (xao-proper-list-p (cdr x)) (xao-improper-loop rest) x))
-        ((xao-fl-form-p x) (xao-improper-loop rest))
+        ((and (eq (car x) '%f64) (xao-fl-form-p x)) (xao-improper-loop rest))
         (t (xao-improper-walk x rest x))))))
 
 (def xao-improper-walk (l rest whole)
   (cond
-    ((xao-fl-form-p l) whole)
-    ((pairp l) (xao-improper-walk (cdr l) (cons (car l) rest) whole))
+    ((pairp l)
+     (if (and (eq (car l) '%f64) (xao-fl-form-p l))
+       whole
+       (xao-improper-walk (cdr l) (cons (car l) rest) whole)))
     ((null l) (xao-improper-loop rest))
     (t whole)))
 
@@ -360,7 +449,7 @@
 (def xao-parse-lisp (src) !try
   (let ((r (xa-try (lambda () (parse-lisp src)))))
     (if (eq (at r 0) 'ok)
-      (cons t (xao-enc (at r 1)))
+      (cons t (xao-enc-with-hint (at r 1) (fx>= (bytes-find-byte src 0 37) 0)))
       (cons nil (xao-lc-first (at r 1))))))
 
 ;; Program reader for the CLI: like xao-parse-lisp, but unquoted dotted code is a clean error, not an internal crash.
@@ -574,8 +663,6 @@
           (cond
             ((not (symbolp hd))
              (xao-collect-setq-vars-loop (xao-push-vec-or-pair e rem) acc))
-            ((eq hd 'quote)
-             (xao-collect-setq-vars-loop rem acc))
             ((and (eq hd 'setq) (pairp (cdr e)) (symbolp (cadr e)))
              (xao-collect-setq-vars-loop
                (xao-push-vec-or-pair (cddr e) rem)
@@ -1139,10 +1226,16 @@
 ;; operator or literal we cannot evaluate here are not checked (trusted; a per-law note is printed on stderr).
 ;; This is a sanity filter, NOT a proof.
 (def xao-ls-pow2 (k)
-  (if (fx<= k 0) 1 (* 2 (xao-ls-pow2 (fx- k 1)))))
+  (cond
+    ((fx<= k 0) 1)
+    ((fx< k 60) (fxshl 1 k))
+    ((fx= k 60) 1152921504606846976)
+    ((fx= k 61) 2305843009213693952)
+    ((fx= k 62) 4611686018427387904)
+    (t (* 2 (xao-ls-pow2 (fx- k 1))))))
 
 (def xao-ls-fix-wrap (v)
-  (- (mod (+ v (xao-ls-pow2 60)) (xao-ls-pow2 61)) (xao-ls-pow2 60)))
+  (- (mod (+ v 1152921504606846976) 2305843009213693952) 1152921504606846976))
 
 (def xao-ls-fix-op-p (op)
   (or (eq op 'fx+) (eq op 'fx-) (eq op 'fx*) (eq op 'fxand) (eq op 'fxor) (eq op 'fxxor)))
@@ -1222,15 +1315,15 @@
       ((fx= m 0) 0)
       ((fx= m 1) 1)
       ((fx= m 2) -1)
-      ((fx= m 3) (- (xao-ls-pow2 60) 1))
-      ((fx= m 4) (- 0 (xao-ls-pow2 60)))
-      ((fx= m 5) (- (xao-ls-pow2 60) 2))
-      ((fx= m 6) (+ (- 0 (xao-ls-pow2 60)) 1))
-      ((fx= m 7) (xao-ls-pow2 61))
-      ((fx= m 8) (xao-ls-pow2 62))
+      ((fx= m 3) 1152921504606846975)
+      ((fx= m 4) -1152921504606846976)
+      ((fx= m 5) 1152921504606846974)
+      ((fx= m 6) -1152921504606846975)
+      ((fx= m 7) 2305843009213693952)
+      ((fx= m 8) 4611686018427387904)
       ((fx= m 9) 2)
       ((fx= m 10) -2)
-      (t (xao-ls-pow2 30)))))
+      (t 1073741824))))
 
 (def xao-ls-sample (s2 s3)
   (let ((kind (mod (/ s2 16) 5))
@@ -1243,7 +1336,7 @@
               (d (- (mod (/ sel 64) 3) 1))
               (v (+ p d)))
          (if (fx= (mod (/ sel 256) 2) 0) v (- 0 v))))
-      ((fx= kind 3) (xao-ls-fix-wrap (+ (* s3 (xao-ls-pow2 30)) s2)))
+      ((fx= kind 3) (xao-ls-fix-wrap (+ (* s3 1073741824) s2)))
       (t (- (mod sel 9) 4)))))
 
 (def xao-ls-assign (vars seed env)
@@ -2244,6 +2337,20 @@
       cid
       (xao-find par uf))))
 
+(def xao-list-len-eq-fast (xs n)
+  (cond
+    ((fx= n 2) (and (pairp xs) (pairp (cdr xs)) (null (cddr xs))))
+    ((fx= n 1) (and (pairp xs) (null (cdr xs))))
+    ((fx= n 3) (and (pairp xs) (pairp (cdr xs)) (pairp (cddr xs)) (null (cdr (cddr xs)))))
+    ((fx= n 0) (null xs))
+    (t (xao-list-len-eq xs n))))
+
+(def xao-canon-args-same-p (args uf)
+  (cond
+    ((null args) t)
+    ((null (get uf (car args))) (xao-canon-args-same-p (cdr args) uf))
+    (t nil)))
+
 (def xao-canon-args-loop (args uf acc)
   (if (null args)
     (reverse acc)
@@ -2252,33 +2359,45 @@
 (def xao-canon-enode (enode uf)
   (if (eq (car enode) 'leaf)
     enode
-    (list 'app (nth 1 enode) (xao-canon-args-loop (nth 2 enode) uf nil))))
+    (let ((args (nth 2 enode)))
+      (if (xao-canon-args-same-p args uf)
+        enode
+        (list 'app (nth 1 enode) (xao-canon-args-loop args uf nil))))))
 
 (def xao-build-expr-args (cids rawtbl acc-exprs acc-sz all-pure)
   (if (null cids)
     (values (reverse acc-exprs) acc-sz all-pure)
-    (let ((nd (get rawtbl (car cids))))
+    (let* ((nd (get rawtbl (car cids)))
+           (nsz (xao-nd-size nd))
+           (np (xao-nd-pure nd))
+           (next-sz (if (or (fx< acc-sz 0) (fx< nsz 0)) -1 (fx+ acc-sz nsz)))
+           (next-p (cond
+                     ((or (null all-pure) (null np)) nil)
+                     ((or (eq all-pure 'lazy) (eq np 'lazy)) 'lazy)
+                     (t t))))
       (xao-build-expr-args (cdr cids) rawtbl
         (cons (xao-nd-expr nd) acc-exprs)
-        (fx+ acc-sz (xao-nd-size nd))
-        (and all-pure (xao-nd-pure nd))))))
+        next-sz next-p))))
 
 (def xao-enode-to-ndata (enode rawtbl impure-fns shadow)
   (if (eq (car enode) 'leaf)
     (let ((v (cdr enode)))
-      (vec enode v (xao-ast-size v) (xao-pure-expr-sh-p v shadow impure-fns)))
+      (if (not (pairp v))
+        (vec enode v 1 t)
+        (vec enode v -1 'lazy)))
     (let ((op (nth 1 enode))
           (cids (nth 2 enode)))
       (bind (aexprs asz apure) (xao-build-expr-args cids rawtbl nil 1 t)
         (let* ((expr (cons op aexprs))
-               (pure
-                 (and apure
+               (op-pure
+                 (and (not (null apure))
                    (not (has shadow op))
                    (not (and (not (null impure-fns)) (has impure-fns op)))
                    (or (xao-pure-op-p op)
                      (and (or (eq op '/) (eq op 'mod))
-                       (xao-list-len-eq aexprs 2)
-                       (xao-nonzero-int-lit-p (cadr aexprs)))))))
+                       (xao-list-len-eq-fast aexprs 2)
+                       (xao-nonzero-int-lit-p (cadr aexprs))))))
+               (pure (if op-pure apure nil)))
           (vec enode expr asz pure))))))
 
 (def xao-add-opnid (op nid op-nids)
@@ -2303,24 +2422,26 @@
     (values nid neg)))
 
 (def xao-intern-existing (enode oldnid eg impure-fns shadow)
-  (let* ((rawtbl (xao-eg-raw eg))
-         (oldnd (get rawtbl oldnid)))
-    (if (equal (xao-nd-enode oldnd) enode)
-      (values oldnid eg)
-      (let ((nd (xao-enode-to-ndata enode rawtbl impure-fns shadow)))
-        (if (equal (xao-nd-expr oldnd) (xao-nd-expr nd))
-          (values oldnid eg)
-          (let* ((nid (xao-eg-next eg))
-                 (uf (xao-eg-uf eg))
-                 (root (xao-find oldnid uf))
-                 (nuf (put uf nid root))
-                 (nraw (put rawtbl nid nd))
-                 (edge (vec nid oldnid 'cong nil nil))
-                 (npf (cons edge (xao-eg-pedges eg)))
-                 (neg (vec (fx+ nid 1) nuf nraw (xao-eg-hcons eg)
-                           (xao-eg-classes eg) npf (xao-eg-reduced eg)
-                           (xao-eg-opnids eg))))
-            (values nid neg)))))))
+  (if (eq (car enode) 'leaf)
+    (values oldnid eg)
+    (let* ((rawtbl (xao-eg-raw eg))
+           (oldnd (get rawtbl oldnid)))
+      (if (equal (xao-nd-enode oldnd) enode)
+        (values oldnid eg)
+        (let ((nd (xao-enode-to-ndata enode rawtbl impure-fns shadow)))
+          (if (equal (xao-nd-expr oldnd) (xao-nd-expr nd))
+            (values oldnid eg)
+            (let* ((nid (xao-eg-next eg))
+                   (uf (xao-eg-uf eg))
+                   (root (xao-find oldnid uf))
+                   (nuf (put uf nid root))
+                   (nraw (put rawtbl nid nd))
+                   (edge (vec nid oldnid 'cong nil nil))
+                   (npf (cons edge (xao-eg-pedges eg)))
+                   (neg (vec (fx+ nid 1) nuf nraw (xao-eg-hcons eg)
+                             (xao-eg-classes eg) npf (xao-eg-reduced eg)
+                             (xao-eg-opnids eg))))
+              (values nid neg))))))))
 
 (def xao-intern-raw (enode eg impure-fns shadow)
   (let* ((cn (xao-canon-enode enode (xao-eg-uf eg)))
@@ -2408,7 +2529,8 @@
     (let* ((k (car keys))
            (nid (get oldhc k))
            (nd (get rawtbl nid))
-           (cn (xao-canon-enode (xao-nd-enode nd) uf))
+           (en (xao-nd-enode nd))
+           (cn (if (eq (car en) 'leaf) en (xao-canon-enode en uf)))
            (hit (get newhc cn)))
       (cond
         ((null hit)
@@ -2489,6 +2611,30 @@
   (cond
     ((and (null pats) (null cids)) envs)
     ((or (null pats) (null cids) (null envs)) nil)
+    ((null (cdr envs))
+     (let* ((pat (car pats))
+            (tag (car pat))
+            (env (car envs))
+            (uf (xao-eg-uf eg))
+            (rc (xao-find (car cids) uf)))
+       (cond
+         ((eq tag 'pvar)
+          (let* ((v (cdr pat))
+                 (hit (get env v)))
+            (cond
+              ((null hit)
+               (xao-ematch-args (cdr pats) (cdr cids) (list (put env v rc)) eg))
+              ((fx= hit rc)
+               (xao-ematch-args (cdr pats) (cdr cids) envs eg))
+              (t nil))))
+         ((eq tag 'plit)
+          (let ((hit (get (xao-eg-hcons eg) (cons 'leaf (cdr pat)))))
+            (if (and (not (null hit)) (fx= (xao-find hit uf) rc))
+              (xao-ematch-args (cdr pats) (cdr cids) envs eg)
+              nil)))
+         (t
+          (let ((nenvs (xao-ematch-pat pat rc env eg)))
+            (xao-ematch-args (cdr pats) (cdr cids) nenvs eg))))))
     (t
      (let* ((rc (xao-find (car cids) (xao-eg-uf eg)))
             (nenvs (xao-ematch-arg-envs (car pats) rc envs eg nil)))
@@ -2501,7 +2647,7 @@
            (enode (xao-nd-enode (get (xao-eg-raw eg) nid))))
       (if (and (eq (car enode) 'app)
             (eq (nth 1 enode) op)
-            (xao-list-len-eq (nth 2 enode) parglen))
+            (xao-list-len-eq-fast (nth 2 enode) parglen))
         (let ((hits (xao-ematch-args pargs (nth 2 enode) (list env) eg)))
           (xao-ematch-app-nids op pargs parglen (cdr nids) env eg
                                (xao-rev-append hits acc)))
@@ -2555,19 +2701,19 @@
         (let ((m (vec cid env pat repl rname dir is-bidi pure-vars reqs)))
           (xao-queue-envs (cdr envs) cid pat repl rname dir is-bidi pure-vars reqs eg (cons m acc)))))))
 
-(def xao-ematch-root-nids (nids pargs parglen pat repl rname dir is-bidi pure-vars reqs eg acc)
+(def xao-ematch-root-nids (nids pargs parglen pat repl rname dir is-bidi pure-vars reqs empty-env eg acc)
   (if (null nids)
     acc
     (let* ((nid (car nids))
            (enode (xao-nd-enode (get (xao-eg-raw eg) nid))))
-      (if (xao-list-len-eq (nth 2 enode) parglen)
+      (if (xao-list-len-eq-fast (nth 2 enode) parglen)
         (let* ((cid (xao-find nid (xao-eg-uf eg)))
-               (envs (xao-ematch-args pargs (nth 2 enode) (list (map)) eg))
+               (envs (xao-ematch-args pargs (nth 2 enode) (list empty-env) eg))
                (nacc (xao-queue-envs envs cid pat repl rname dir is-bidi pure-vars reqs eg acc)))
-          (xao-ematch-root-nids (cdr nids) pargs parglen pat repl rname dir is-bidi pure-vars reqs eg nacc))
-        (xao-ematch-root-nids (cdr nids) pargs parglen pat repl rname dir is-bidi pure-vars reqs eg acc)))))
+          (xao-ematch-root-nids (cdr nids) pargs parglen pat repl rname dir is-bidi pure-vars reqs empty-env eg nacc))
+        (xao-ematch-root-nids (cdr nids) pargs parglen pat repl rname dir is-bidi pure-vars reqs empty-env eg acc)))))
 
-(def xao-ematch-rule-dir (pat repl rname dir is-bidi pure-vars reqs eg shadow)
+(def xao-ematch-rule-dir (pat repl rname dir is-bidi pure-vars reqs parglen empty-env eg shadow)
   (let ((tag (car pat)))
     (cond
       ((eq tag 'papp)
@@ -2576,14 +2722,14 @@
          (if (or (null nids) (xao-pat-uses-shadow-p pat shadow) (xao-pat-uses-shadow-p repl shadow))
            nil
            (let ((pargs (nth 2 pat)))
-             (xao-ematch-root-nids nids pargs (xao-proper-list-len pargs)
-                                   pat repl rname dir is-bidi pure-vars reqs eg nil)))))
+             (xao-ematch-root-nids nids pargs parglen
+                                   pat repl rname dir is-bidi pure-vars reqs empty-env eg nil)))))
       ((eq tag 'plit)
        (let ((hit (get (xao-eg-hcons eg) (cons 'leaf (cdr pat)))))
          (if (or (null hit) (xao-pat-uses-shadow-p pat shadow) (xao-pat-uses-shadow-p repl shadow))
            nil
            (let ((cid (xao-find hit (xao-eg-uf eg))))
-             (xao-queue-envs (list (map)) cid pat repl rname dir is-bidi pure-vars reqs eg nil)))))
+             (xao-queue-envs (list empty-env) cid pat repl rname dir is-bidi pure-vars reqs eg nil)))))
       (t nil))))
 
 (def xao-comm-swap-p (lhs rhs)
@@ -2592,23 +2738,51 @@
     nil
     (let ((la (nth 2 lhs))
           (ra (nth 2 rhs)))
-      (and (xao-list-len-eq la 2)
-        (xao-list-len-eq ra 2)
+      (and (xao-list-len-eq-fast la 2)
+        (xao-list-len-eq-fast ra 2)
         (eq (car (nth 0 la)) 'pvar)
         (eq (car (nth 1 la)) 'pvar)
         (equal (nth 0 la) (nth 1 ra))
         (equal (nth 1 la) (nth 0 ra))))))
 
-(def xao-route-tier (hits lsz rsz is-bidi t1 t2 t3)
+;; Pre-indexed law bundle (vec 'law-idx op-rules lit-rules rel-ops law-map empty-map):
+;; eliminates O(|laws|) scans per saturation iteration while preserving exact rule order.
+(def xao-rule-tier (is-bidi lsz rsz)
   (cond
-    ((null hits) (values t1 t2 t3))
-    ((not is-bidi) (values (xao-rev-append hits t1) t2 t3))
-    ((fx<= rsz lsz) (values t1 (xao-rev-append hits t2) t3))
-    (t (values t1 t2 (xao-rev-append hits t3)))))
+    ((not is-bidi) 1)
+    ((fx<= rsz lsz) 2)
+    (t 3)))
 
-(def xao-collect-matches-loop (laws eg shadow t1 t2 t3)
+(def xao-make-dir-rule (ridx tier pat repl rname dir is-bidi pure-vars reqs)
+  (let ((parglen (if (eq (car pat) 'papp) (xao-proper-list-len (nth 2 pat)) 0)))
+    (vec ridx tier pat repl rname dir is-bidi pure-vars reqs parglen)))
+
+(def xao-index-add-dr (dr op-rules lit-rules rel-ops)
+  (let* ((pat (at dr 2))
+         (tag (car pat)))
+    (cond
+      ((eq tag 'papp)
+       (let* ((op (nth 1 pat))
+              (old (get op-rules op)))
+         (values (put op-rules op (cons dr old)) lit-rules (put rel-ops op t))))
+      ((eq tag 'plit)
+       (values op-rules (cons dr lit-rules) rel-ops))
+      (t
+       (values op-rules lit-rules rel-ops)))))
+
+(def xao-reverse-map-lists (ks src (dst !map)) -> !map
+  (if (null ks)
+    dst
+    (let ((k (car ks)))
+      (xao-reverse-map-lists (cdr ks) src (put dst k (reverse (get src k)))))))
+
+(def xao-add-cf-ops (m)
+  (put (put (put (put (put (put m '+ t) '- t) '* t) 'fx+ t) 'fx- t) 'fx* t))
+
+(def xao-build-law-index-loop (laws ridx op-rules lit-rules rel-ops (law-map !map))
   (if (null laws)
-    (xao-append-fast (reverse t1) (xao-append-fast (reverse t2) (reverse t3)))
+    (let ((rev-op (xao-reverse-map-lists (map-keys op-rules) op-rules (map))))
+      (vec 'law-idx rev-op (reverse lit-rules) (xao-add-cf-ops rel-ops) law-map (map)))
     (let* ((law (car laws))
            (rname (xao-law-name law))
            (is-bidi (xao-law-bidi law))
@@ -2616,22 +2790,90 @@
            (rhs (xao-law-rhs law))
            (lsz (xao-law-lhs-sz law))
            (rsz (xao-law-rhs-sz law))
-           (fh (xao-ematch-rule-dir lhs rhs rname 'fwd is-bidi
-                                    (xao-law-fwd-pure law) (xao-law-fwd-reqs law) eg shadow)))
-      (bind (a1 a2 a3) (xao-route-tier fh lsz rsz is-bidi t1 t2 t3)
+           ((lm1 !map) (put law-map rname law))
+           (dr-fwd (xao-make-dir-rule ridx (xao-rule-tier is-bidi lsz rsz)
+                     lhs rhs rname 'fwd is-bidi (xao-law-fwd-pure law) (xao-law-fwd-reqs law))))
+      (bind (or1 lr1 ro1) (xao-index-add-dr dr-fwd op-rules lit-rules rel-ops)
         (if (and is-bidi (not (xao-comm-swap-p lhs rhs)))
-          (let ((bh (xao-ematch-rule-dir rhs lhs rname 'bwd t
-                                         (xao-law-bwd-pure law) (xao-law-bwd-reqs law) eg shadow)))
-            (bind (b1 b2 b3) (xao-route-tier bh rsz lsz t a1 a2 a3)
-              (xao-collect-matches-loop (cdr laws) eg shadow b1 b2 b3)))
-          (xao-collect-matches-loop (cdr laws) eg shadow a1 a2 a3))))))
+          (let ((dr-bwd (xao-make-dir-rule (fx+ ridx 1) (xao-rule-tier t rsz lsz)
+                          rhs lhs rname 'bwd t (xao-law-bwd-pure law) (xao-law-bwd-reqs law))))
+            (bind (or2 lr2 ro2) (xao-index-add-dr dr-bwd or1 lr1 ro1)
+              (xao-build-law-index-loop (cdr laws) (fx+ ridx 2) or2 lr2 ro2 lm1)))
+          (xao-build-law-index-loop (cdr laws) (fx+ ridx 2) or1 lr1 ro1 lm1))))))
+
+(def xao-build-law-index (laws)
+  (xao-build-law-index-loop laws 0 (map) nil (map) (map)))
+
+(def xao-ensure-law-index (laws)
+  (if (and (vecp laws) (eq (at laws 0) 'law-idx))
+    laws
+    (xao-build-law-index laws)))
+
+(def xao-merge-two-dr (a b acc)
+  (cond
+    ((null a) (xao-rev-append acc b))
+    ((null b) (xao-rev-append acc a))
+    ((fx< (at (car a) 0) (at (car b) 0))
+     (xao-merge-two-dr (cdr a) b (cons (car a) acc)))
+    (t
+     (xao-merge-two-dr a (cdr b) (cons (car b) acc)))))
+
+(def xao-merge-dr-lists (lists acc)
+  (if (null lists)
+    acc
+    (xao-merge-dr-lists (cdr lists) (xao-merge-two-dr acc (car lists) nil))))
+
+(def xao-collect-active-dr-lists (ops op-rules shadow acc)
+  (if (null ops)
+    acc
+    (let ((op (car ops)))
+      (if (has shadow op)
+        (xao-collect-active-dr-lists (cdr ops) op-rules shadow acc)
+        (let ((rs (get op-rules op)))
+          (if (null rs)
+            (xao-collect-active-dr-lists (cdr ops) op-rules shadow acc)
+            (xao-collect-active-dr-lists (cdr ops) op-rules shadow (cons rs acc))))))))
+
+(def xao-match-active-drs (drs empty-env eg shadow t1 t2 t3)
+  (if (null drs)
+    (if (and (null t1) (null t2) (null t3))
+      nil
+      (xao-append-fast (reverse t1) (xao-append-fast (reverse t2) (reverse t3))))
+    (let* ((dr (car drs))
+           (tier (at dr 1))
+           (hits (xao-ematch-rule-dir (at dr 2) (at dr 3) (at dr 4) (at dr 5)
+                                      (at dr 6) (at dr 7) (at dr 8) (at dr 9)
+                                      empty-env eg shadow)))
+      (cond
+        ((null hits) (xao-match-active-drs (cdr drs) empty-env eg shadow t1 t2 t3))
+        ((fx= tier 1) (xao-match-active-drs (cdr drs) empty-env eg shadow (xao-rev-append hits t1) t2 t3))
+        ((fx= tier 2) (xao-match-active-drs (cdr drs) empty-env eg shadow t1 (xao-rev-append hits t2) t3))
+        (t (xao-match-active-drs (cdr drs) empty-env eg shadow t1 t2 (xao-rev-append hits t3)))))))
+
+(def xao-collect-matches-indexed (law-idx eg shadow)
+  (let* ((op-rules (at law-idx 1))
+         (lit-rules (at law-idx 2))
+         (empty-env (at law-idx 5))
+         (rlists0 (if (null lit-rules) nil (list lit-rules)))
+         (rlists (xao-collect-active-dr-lists (map-keys (xao-eg-opnids eg)) op-rules shadow rlists0)))
+    (cond
+      ((null rlists) nil)
+      ((null (cdr rlists))
+       (xao-match-active-drs (car rlists) empty-env eg shadow nil nil nil))
+      (t
+       (let ((merged (xao-merge-dr-lists (cdr rlists) (car rlists))))
+         (xao-match-active-drs merged empty-env eg shadow nil nil nil))))))
 
 ;; Concretize matched env vars -> smallest AST-size nid in each e-class
+(def xao-nd-size-eval (nd)
+  (let ((sz (xao-nd-size nd)))
+    (if (fx>= sz 0) sz (xao-ast-size (xao-nd-expr nd)))))
+
 (def xao-scan-min-nid (nids bnid bsz rawtbl)
   (if (null nids)
     bnid
     (let* ((n (car nids))
-           (sz (xao-nd-size (get rawtbl n))))
+           (sz (xao-nd-size-eval (get rawtbl n))))
       (if (or (fx< sz bsz) (and (fx= sz bsz) (fx< n bnid)))
         (xao-scan-min-nid (cdr nids) n sz rawtbl)
         (xao-scan-min-nid (cdr nids) bnid bsz rawtbl)))))
@@ -2639,11 +2881,13 @@
 (def xao-pick-min-nid (cid eg)
   (let* ((rcid (xao-find cid (xao-eg-uf eg)))
          (nids (get (xao-eg-classes eg) rcid)))
-    (if (null nids)
-      rcid
-      (let* ((rawtbl (xao-eg-raw eg))
-             (n0 (car nids)))
-        (xao-scan-min-nid (cdr nids) n0 (xao-nd-size (get rawtbl n0)) rawtbl)))))
+    (cond
+      ((null nids) rcid)
+      ((null (cdr nids)) (car nids))
+      (t
+       (let* ((rawtbl (xao-eg-raw eg))
+              (n0 (car nids)))
+         (xao-scan-min-nid (cdr nids) n0 (xao-nd-size-eval (get rawtbl n0)) rawtbl))))))
 
 (def xao-concretize-env-loop (keys env eg (acc !map)) -> !map
   (if (null keys)
@@ -2653,16 +2897,21 @@
            (nid (xao-pick-min-nid cid eg)))
       (xao-concretize-env-loop (cdr keys) env eg (put acc v nid)))))
 
-(def xao-check-cenv-pure (pvars cenv rawtbl)
+(def xao-check-cenv-pure (pvars cenv rawtbl shadow impure-fns)
   (if (null pvars)
     t
     (let* ((v (car pvars))
            (nid (get cenv v)))
-      (cond
-        ((null nid) nil)
-        ((xao-nd-pure (get rawtbl nid))
-         (xao-check-cenv-pure (cdr pvars) cenv rawtbl))
-        (t nil)))))
+      (if (null nid)
+        nil
+        (let* ((nd (get rawtbl nid))
+               (p (xao-nd-pure nd)))
+          (cond
+            ((eq p t) (xao-check-cenv-pure (cdr pvars) cenv rawtbl shadow impure-fns))
+            ((null p) nil)
+            ((xao-pure-expr-sh-p (xao-nd-expr nd) shadow impure-fns)
+             (xao-check-cenv-pure (cdr pvars) cenv rawtbl shadow impure-fns))
+            (t nil)))))))
 
 (def xao-check-cenv-reqs (reqs cenv rawtbl shadow int-vars)
   (if (null reqs)
@@ -2720,15 +2969,13 @@
              (reqs (at m 8))
              (rcid (xao-rhs-resolve repl env eg)))
         (cond
-          ((or (xao-pat-uses-shadow-p pat shadow)
-               (xao-pat-uses-shadow-p repl shadow)
-               (and (not (null rcid)) (fx= rcid cid)))
+          ((and (not (null rcid)) (fx= rcid cid))
            (values nil eg))
           ((and (null rcid) (fx>= (len (xao-eg-hcons eg)) node-cap))
            (values nil eg))
           (t
            (let ((cenv (xao-concretize-env-loop (map-keys env) env eg (map))))
-             (if (not (and (xao-check-cenv-pure pvars cenv (xao-eg-raw eg))
+             (if (not (and (xao-check-cenv-pure pvars cenv (xao-eg-raw eg) shadow impure-fns)
                            (xao-check-cenv-reqs reqs cenv (xao-eg-raw eg) shadow int-vars)))
                (values nil eg)
                (bind (nidl eg1) (xao-intern-subst pat cenv eg impure-fns shadow)
@@ -2832,19 +3079,19 @@
          (nids (get (xao-eg-classes eg) rcid)))
     (xao-root-const-opt-loop nids (xao-eg-raw eg) (xao-eg-reduced eg))))
 
-(def xao-sat-loop (eg root-nid laws iter max-iters node-cap impure-fns shadow int-vars)
+(def xao-sat-loop (eg root-nid law-idx iter max-iters node-cap impure-fns shadow int-vars)
   (cond
     ((or (fx<= max-iters 0) (fx<= node-cap 0) (fx>= iter max-iters))
      (values iter eg))
     ((xao-root-optimal-p root-nid eg) (values iter eg))
     (t
-     (let ((matches (xao-collect-matches-loop laws eg shadow nil nil nil)))
+     (let ((matches (xao-collect-matches-indexed law-idx eg shadow)))
        (bind (fchg eg1) (xao-const-fold-pass node-cap eg impure-fns shadow)
          (bind (mchg eg2) (xao-apply-matches-loop matches node-cap eg1 impure-fns shadow int-vars nil)
            (if (not (or fchg mchg))
              (values iter eg2)
              (let ((eg3 (xao-rebuild eg2)))
-               (xao-sat-loop eg3 root-nid laws (fx+ iter 1) max-iters node-cap impure-fns shadow int-vars)))))))))
+               (xao-sat-loop eg3 root-nid law-idx (fx+ iter 1) max-iters node-cap impure-fns shadow int-vars)))))))))
 
 ;;; ============================================================================
 ;;; Section 7: Bellman-Ford Extraction & Spanning-Forest Proof Explanation
@@ -2898,42 +3145,47 @@
              (tot (xao-sum-child-costs (nth 2 enode) costs uf base)))
         tot))))
 
-(def xao-relax-nids (nids cid costs uf rawtbl red chg)
-  (if (null nids)
-    (values chg costs)
-    (let* ((nid (car nids))
-           (nc (xao-node-cost nid costs uf rawtbl red)))
-      (if (null nc)
-        (xao-relax-nids (cdr nids) cid costs uf rawtbl red chg)
-        (let ((cur (get costs cid)))
-          (if (or (null cur)
-                  (fx< nc (car cur))
-                  (and (fx= nc (car cur)) (fx< nid (cdr cur))))
-            (xao-relax-nids (cdr nids) cid (put costs cid (cons nc nid)) uf rawtbl red t)
-            (xao-relax-nids (cdr nids) cid costs uf rawtbl red chg)))))))
-
-(def xao-relax-classes (ckeys cls costs uf rawtbl red chg)
-  (if (null ckeys)
-    (values chg costs)
-    (let ((cid (car ckeys)))
-      (bind (nchg ncosts)
-        (xao-relax-nids (get cls cid) cid costs uf rawtbl red chg)
-        (xao-relax-classes (cdr ckeys) cls ncosts uf rawtbl red nchg)))))
-
-(def xao-cost-loop (eg ckeys costs lim)
-  (if (fx<= lim 0)
-    costs
-    (bind (chg ncosts)
-      (xao-relax-classes ckeys (xao-eg-classes eg) costs
-                         (xao-eg-uf eg) (xao-eg-raw eg) (xao-eg-reduced eg) nil)
-      (if (null chg)
-        ncosts
-        (xao-cost-loop eg ckeys ncosts (fx- lim 1))))))
+(def xao-cost-relax-all (all-ckeys ckeys nids cid cur-nid cur-args cur-acc cls (costs !map) uf rawtbl red chg lim) -> !map
+  (cond
+    ((not (null cur-args))
+     (let* ((rc (xao-find (car cur-args) uf))
+            (entry (get costs rc)))
+       (if (null entry)
+         (xao-cost-relax-all all-ckeys ckeys nids cid 0 nil -1 cls costs uf rawtbl red chg lim)
+         (xao-cost-relax-all all-ckeys ckeys nids cid cur-nid (cdr cur-args) (fx+ cur-acc (car entry))
+                             cls costs uf rawtbl red chg lim))))
+    ((fx>= cur-acc 0)
+     (let ((cur (get costs cid)))
+       (if (or (null cur)
+               (fx< cur-acc (car cur))
+               (and (fx= cur-acc (car cur)) (fx< cur-nid (cdr cur))))
+         (xao-cost-relax-all all-ckeys ckeys nids cid 0 nil -1 cls (put costs cid (cons cur-acc cur-nid))
+                             uf rawtbl red t lim)
+         (xao-cost-relax-all all-ckeys ckeys nids cid 0 nil -1 cls costs uf rawtbl red chg lim))))
+    ((not (null nids))
+     (let* ((nid (car nids))
+            (enode (xao-nd-enode (get rawtbl nid)))
+            (pen (if (has red nid) 1 0)))
+       (if (eq (car enode) 'leaf)
+         (xao-cost-relax-all all-ckeys ckeys (cdr nids) cid nid nil (fx+ 10 pen) cls costs uf rawtbl red chg lim)
+         (let ((base (fx+ (xao-op-cost (nth 1 enode)) pen)))
+           (xao-cost-relax-all all-ckeys ckeys (cdr nids) cid nid (nth 2 enode) base cls costs uf rawtbl red chg lim)))))
+    ((not (null ckeys))
+     (let ((ncid (car ckeys)))
+       (xao-cost-relax-all all-ckeys (cdr ckeys) (get cls ncid) ncid 0 nil -1 cls costs uf rawtbl red chg lim)))
+    ((or (null chg) (fx<= lim 1))
+     costs)
+    (t
+     (xao-cost-relax-all all-ckeys all-ckeys nil 0 0 nil -1 cls costs uf rawtbl red nil (fx- lim 1)))))
 
 (def xao-compute-costs (eg)
-  (let* ((ckeys (map-keys (xao-eg-classes eg)))
-         (lim (fx+ (len (xao-eg-classes eg)) 2)))
-    (xao-cost-loop eg ckeys (map) lim)))
+  (let* ((cls (xao-eg-classes eg))
+         (ckeys (map-keys cls))
+         (lim (fx+ (len cls) 2)))
+    (if (or (null ckeys) (fx<= lim 0))
+      (map)
+      (xao-cost-relax-all ckeys ckeys nil 0 0 nil -1 cls (map)
+                          (xao-eg-uf eg) (xao-eg-raw eg) (xao-eg-reduced eg) nil lim))))
 
 ;; Cycle-safe recursive extraction (interns best concrete node into eg for explanation)
 (def xao-extract-args-loop (args costs eg vis impure-fns shadow acc)
@@ -2987,38 +3239,32 @@
       acc
       (xao-trace-bfs (car hit) par (cons (cdr hit) acc)))))
 
-(def xao-bfs-expand (nbrs cur dst vis par qtail)
-  (if (null nbrs)
-    (values nil vis par qtail)
-    (let* ((rec (car nbrs))
-           (nb (at rec 0)))
-      (if (has vis nb)
-        (xao-bfs-expand (cdr nbrs) cur dst vis par qtail)
-        (let* ((nvis (put vis nb t))
-               (steprec (cons cur (cons (at rec 1) (at rec 2))))
-               (npar (put par nb steprec)))
-          (if (fx= nb dst)
-            (values t nvis npar qtail)
-            (xao-bfs-expand (cdr nbrs) cur dst nvis npar (cons nb qtail))))))))
-
-;; Amortized O(1) two-stack queue (front, back-rev) for BFS
-(def xao-bfs-loop (qfront qback dst adj vis par)
-  (if (null qfront)
-    (if (null qback)
-      nil
-      (xao-bfs-loop (reverse qback) nil dst adj vis par))
-    (let* ((cur (car qfront))
-           (nbrs (get adj cur)))
-      (bind (found nvis npar nback)
-        (xao-bfs-expand nbrs cur dst vis par qback)
-        (if found
-          (xao-trace-bfs dst npar nil)
-          (xao-bfs-loop (cdr qfront) nback dst adj nvis npar))))))
+(def xao-bfs-step (nbrs cur qfront qback dst adj (vis !map) (par !map))
+  (cond
+    ((not (null nbrs))
+     (let* ((rec (car nbrs))
+            (nb (at rec 0)))
+       (if (has vis nb)
+         (xao-bfs-step (cdr nbrs) cur qfront qback dst adj vis par)
+         (let* (((nvis !map) (put vis nb t))
+                (steprec (cons cur (cons (at rec 1) (at rec 2))))
+                ((npar !map) (put par nb steprec)))
+           (if (fx= nb dst)
+             (xao-trace-bfs dst npar nil)
+             (xao-bfs-step (cdr nbrs) cur qfront (cons nb qback) dst adj nvis npar))))))
+    ((not (null qfront))
+     (let ((ncur (car qfront)))
+       (xao-bfs-step (get adj ncur) ncur (cdr qfront) qback dst adj vis par)))
+    ((not (null qback))
+     (let ((nf (reverse qback)))
+       (xao-bfs-step (get adj (car nf)) (car nf) (cdr nf) nil dst adj vis par)))
+    (t nil)))
 
 (def xao-bfs-path (src dst adj)
   (if (fx= src dst)
     nil
-    (xao-bfs-loop (list src) nil dst adj (put (map) src t) (map))))
+    (let (((v0 !map) (put (map) src t)))
+      (xao-bfs-step (get adj src) src nil nil dst adj v0 (map)))))
 
 (def xao-exprs-of-nids (nids rawtbl acc)
   (if (null nids)
@@ -3128,6 +3374,22 @@
     laws
     (xao-filter-unshadowed-laws-loop laws shadow nil)))
 
+(def xao-expr-has-relevant-op-loop (stk rel-ops shadow)
+  (if (null stk)
+    nil
+    (let ((cur (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((or (not (pairp cur))
+             (not (symbolp (car cur)))
+             (not (xao-proper-list-p cur))
+             (xao-special-opaque-head-p (car cur))
+             (has shadow (car cur)))
+         (xao-expr-has-relevant-op-loop rem rel-ops shadow))
+        ((has rel-ops (car cur)) t)
+        (t
+         (xao-expr-has-relevant-op-loop (xao-rev-append (cdr cur) rem) rel-ops shadow))))))
+
 ;; Run proof-carrying e-graph saturation on a single expression (with opaque subforms already optimized)
 ;; Returns (values opt-expr steps verified-p changed-p)
 (def xao-egraph-optimize-single (expr laws max-iters node-cap impure-fns shadow int-vars)
@@ -3137,31 +3399,38 @@
           (xao-special-opaque-head-p (car expr))
           (has shadow (car expr)))
     (values expr nil t nil)
-    (let ((ares
-            (with-arena
-              (bind (root-nid eg1) (xao-add-expr expr (xao-eg-empty) impure-fns shadow)
-                (bind (_iters eg2) (xao-sat-loop eg1 root-nid laws 0 max-iters node-cap impure-fns shadow int-vars)
-                  ;; Every union records a proof edge. Singleton classes have no alternative to extract.
-                  (if (null (xao-eg-pedges eg2))
-                    nil
-                    (let* ((costs (xao-compute-costs eg2))
-                           (root-cid (xao-find root-nid (xao-eg-uf eg2))))
-                      (bind (best-nid eg3)
-                        (xao-extract-best root-cid costs eg2 (map) impure-fns shadow)
-                        (let ((nd (get (xao-eg-raw eg3) best-nid)))
-                          (if (null nd)
-                            nil
-                            (let ((cand (xao-nd-expr nd)))
-                              (if (equal cand expr)
+    (let* ((law-idx (xao-ensure-law-index laws))
+           (lit-rules (at law-idx 2))
+           (rel-ops (at law-idx 3)))
+      (if (and (null lit-rules)
+               (not (xao-expr-has-relevant-op-loop (list expr) rel-ops shadow)))
+        (values expr nil t nil)
+        (let ((ares
+                (with-arena
+                  (bind (root-nid eg1) (xao-add-expr expr (xao-eg-empty) impure-fns shadow)
+                    (bind (_iters eg2) (xao-sat-loop eg1 root-nid law-idx 0 max-iters node-cap impure-fns shadow int-vars)
+                      ;; Every union records a proof edge. Singleton classes have no alternative to extract.
+                      (if (null (xao-eg-pedges eg2))
+                        nil
+                        (let* ((costs (xao-compute-costs eg2))
+                               (root-cid (xao-find root-nid (xao-eg-uf eg2))))
+                          (bind (best-nid eg3)
+                            (xao-extract-best root-cid costs eg2 (map) impure-fns shadow)
+                            (let ((nd (get (xao-eg-raw eg3) best-nid)))
+                              (if (null nd)
                                 nil
-                                (let* ((steps (xao-explain root-nid best-nid eg3))
-                                       (alaws (xao-filter-unshadowed-laws laws shadow))
-                                       (ok (xao-verify-rewrite-ctx expr cand steps alaws impure-fns shadow int-vars)))
-                                  (if ok (vec cand steps) 0))))))))))))))
-      (cond
-        ((null ares) (values expr nil t nil))
-        ((vecp ares) (values (at ares 0) (at ares 1) t t))
-        (t (values expr nil nil nil))))))
+                                (let ((cand (xao-nd-expr nd)))
+                                  (if (equal cand expr)
+                                    nil
+                                    (let* ((steps (xao-explain root-nid best-nid eg3))
+                                           (ok (if (null steps)
+                                                 (equal expr cand)
+                                                 (xao-verify-chain-loop expr cand steps (at law-idx 4) impure-fns shadow int-vars))))
+                                      (if ok (vec cand steps) 0))))))))))))))
+          (cond
+            ((null ares) (values expr nil t nil))
+            ((vecp ares) (values (at ares 0) (at ares 1) t t))
+            (t (values expr nil nil nil))))))))
 
 ;; Recursive bottom-up optimizer preserving quote, let/let* bindings, lambda params,
 ;; mv-let vars, case keys, setq target, etc., while tracking lexical shadowing, types & proof certs.
@@ -3173,78 +3442,90 @@
         (xao-bcerts-pcerts (cdr bcerts) (cons (at bc 3) acc))
         (xao-bcerts-pcerts (cdr bcerts) acc)))))
 
-(def xao-opt-expr-list (exprs laws max-iters node-cap impure-fns shadow int-vars acc certs all-ok any-chg)
+(def xao-drop-setq-iv (expr has-setq iv)
+  (if (or (null has-setq) (fx= (len iv) 0))
+    iv
+    (xao-intvars-del-syms (xao-collect-setq-vars expr nil) iv)))
+
+(def xao-drop-setq-iv-list (exprs has-setq iv)
+  (if (or (null has-setq) (fx= (len iv) 0))
+    iv
+    (xao-intvars-del-syms (xao-collect-setq-vars-list exprs nil) iv)))
+
+(def xao-opt-expr-list (exprs laws max-iters node-cap impure-fns shadow int-vars has-setq acc certs all-ok any-chg)
   (if (null exprs)
     (values (reverse acc) all-ok any-chg (reverse certs))
-    (bind (oe steps ok chg pcert) (xao-optimize-expr-rec (car exprs) laws max-iters node-cap impure-fns shadow int-vars)
-      (let ((iv1 (xao-intvars-del-syms (xao-collect-setq-vars (car exprs) nil) int-vars)))
-        (xao-opt-expr-list (cdr exprs) laws max-iters node-cap impure-fns shadow iv1
+    (bind (oe steps ok chg pcert) (xao-optimize-expr-rec (car exprs) laws max-iters node-cap impure-fns shadow int-vars has-setq)
+      (let ((iv1 (xao-drop-setq-iv (car exprs) has-setq int-vars)))
+        (xao-opt-expr-list (cdr exprs) laws max-iters node-cap impure-fns shadow iv1 has-setq
                            (cons oe acc) (cons pcert certs) (and all-ok ok) (or any-chg chg))))))
 
-(def xao-opt-bindings (binds laws max-iters node-cap impure-fns shadow int-vars acc bcerts all-ok any-chg)
+(def xao-opt-bindings (binds laws max-iters node-cap impure-fns shadow int-vars has-setq acc bcerts all-ok any-chg)
   (if (null binds)
     (values (reverse acc) all-ok any-chg (reverse bcerts))
     (let ((b (car binds)))
-      (if (and (pairp b) (xao-list-len-eq b 2))
-        (bind (ov steps ok chg pcert) (xao-optimize-expr-rec (cadr b) laws max-iters node-cap impure-fns shadow int-vars)
-          (let ((iv1 (xao-intvars-del-syms (xao-collect-setq-vars (cadr b) nil) int-vars))
+      (if (and (pairp b) (xao-list-len-eq-fast b 2))
+        (bind (ov steps ok chg pcert) (xao-optimize-expr-rec (cadr b) laws max-iters node-cap impure-fns shadow int-vars has-setq)
+          (let ((iv1 (xao-drop-setq-iv (cadr b) has-setq int-vars))
                 (bc (vec (xao-bind-var-sym b) (cadr b) ov pcert)))
-            (xao-opt-bindings (cdr binds) laws max-iters node-cap impure-fns shadow iv1
+            (xao-opt-bindings (cdr binds) laws max-iters node-cap impure-fns shadow iv1 has-setq
                               (cons (list (car b) ov) acc) (cons bc bcerts) (and all-ok ok) (or any-chg chg))))
-        (xao-opt-bindings (cdr binds) laws max-iters node-cap impure-fns shadow int-vars
+        (xao-opt-bindings (cdr binds) laws max-iters node-cap impure-fns shadow int-vars has-setq
                           (cons b acc) (cons nil bcerts) all-ok any-chg)))))
 
-(def xao-opt-letstar-bindings (binds laws max-iters node-cap impure-fns shadow int-vars muts acc bcerts all-ok any-chg)
+(def xao-opt-letstar-bindings (binds laws max-iters node-cap impure-fns shadow int-vars has-setq muts acc bcerts all-ok any-chg)
   (if (null binds)
     (values (reverse acc) shadow int-vars (vec all-ok any-chg (reverse bcerts)))
     (let ((b (car binds)))
-      (if (and (pairp b) (xao-list-len-eq b 2))
-        (bind (ov steps ok chg pcert) (xao-optimize-expr-rec (cadr b) laws max-iters node-cap impure-fns shadow int-vars)
+      (if (and (pairp b) (xao-list-len-eq-fast b 2))
+        (bind (ov steps ok chg pcert) (xao-optimize-expr-rec (cadr b) laws max-iters node-cap impure-fns shadow int-vars has-setq)
           (let* ((nb (list (car b) ov))
                  (vs (xao-bind-var-sym nb))
                  (sh1 (if (null vs) shadow (put shadow vs t)))
-                 (iv0 (xao-intvars-del-syms (xao-collect-setq-vars (cadr b) nil) int-vars))
-                 (iv1 (xao-intvars-del-syms muts (xao-bind-update-intvars nb shadow iv0)))
+                 (iv0 (xao-drop-setq-iv (cadr b) has-setq int-vars))
+                 (iv1 (if (null muts)
+                        (xao-bind-update-intvars nb shadow iv0)
+                        (xao-intvars-del-syms muts (xao-bind-update-intvars nb shadow iv0))))
                  (bc (vec vs (cadr b) ov pcert)))
-            (xao-opt-letstar-bindings (cdr binds) laws max-iters node-cap impure-fns sh1 iv1 muts
+            (xao-opt-letstar-bindings (cdr binds) laws max-iters node-cap impure-fns sh1 iv1 has-setq muts
                                       (cons nb acc) (cons bc bcerts) (and all-ok ok) (or any-chg chg))))
-        (xao-opt-letstar-bindings (cdr binds) laws max-iters node-cap impure-fns shadow int-vars muts
+        (xao-opt-letstar-bindings (cdr binds) laws max-iters node-cap impure-fns shadow int-vars has-setq muts
                                   (cons b acc) (cons nil bcerts) all-ok any-chg)))))
 
-(def xao-opt-cond-clauses (clauses laws max-iters node-cap impure-fns shadow int-vars acc certs all-ok any-chg)
+(def xao-opt-cond-clauses (clauses laws max-iters node-cap impure-fns shadow int-vars has-setq acc certs all-ok any-chg)
   (if (null clauses)
     (values (reverse acc) all-ok any-chg (vec 'opaque certs))
     (let ((cl (car clauses)))
       (if (and (pairp cl) (xao-proper-list-p cl))
-        (let ((iv1 (xao-intvars-del-syms (xao-collect-setq-vars-list cl nil) int-vars)))
+        (let ((iv1 (xao-drop-setq-iv-list cl has-setq int-vars)))
           (if (and (pairp (cdr cl)) (or (eq (car cl) 'else) (eq (car cl) t)))
             (bind (obody ok chg bcerts)
-              (xao-opt-expr-list (cdr cl) laws max-iters node-cap impure-fns shadow int-vars nil nil t nil)
-              (xao-opt-cond-clauses (cdr clauses) laws max-iters node-cap impure-fns shadow iv1
+              (xao-opt-expr-list (cdr cl) laws max-iters node-cap impure-fns shadow int-vars has-setq nil nil t nil)
+              (xao-opt-cond-clauses (cdr clauses) laws max-iters node-cap impure-fns shadow iv1 has-setq
                                     (cons (cons (car cl) obody) acc)
                                     (xao-append-fast bcerts certs) (and all-ok ok) (or any-chg chg)))
             (bind (ocl ok chg ccerts)
-              (xao-opt-expr-list cl laws max-iters node-cap impure-fns shadow int-vars nil nil t nil)
-              (xao-opt-cond-clauses (cdr clauses) laws max-iters node-cap impure-fns shadow iv1
+              (xao-opt-expr-list cl laws max-iters node-cap impure-fns shadow int-vars has-setq nil nil t nil)
+              (xao-opt-cond-clauses (cdr clauses) laws max-iters node-cap impure-fns shadow iv1 has-setq
                                     (cons ocl acc)
                                     (xao-append-fast ccerts certs) (and all-ok ok) (or any-chg chg)))))
-        (xao-opt-cond-clauses (cdr clauses) laws max-iters node-cap impure-fns shadow int-vars
+        (xao-opt-cond-clauses (cdr clauses) laws max-iters node-cap impure-fns shadow int-vars has-setq
                               (cons cl acc) certs all-ok any-chg)))))
 
-(def xao-opt-case-clauses (clauses laws max-iters node-cap impure-fns shadow int-vars acc certs all-ok any-chg)
+(def xao-opt-case-clauses (clauses laws max-iters node-cap impure-fns shadow int-vars has-setq acc certs all-ok any-chg)
   (if (null clauses)
     (values (reverse acc) all-ok any-chg (vec 'opaque certs))
     (let ((cl (car clauses)))
       (if (and (pairp cl) (xao-proper-list-p cl) (pairp (cdr cl)))
         (bind (obody ok chg bcerts)
-          (xao-opt-expr-list (cdr cl) laws max-iters node-cap impure-fns shadow int-vars nil nil t nil)
-          (xao-opt-case-clauses (cdr clauses) laws max-iters node-cap impure-fns shadow int-vars
+          (xao-opt-expr-list (cdr cl) laws max-iters node-cap impure-fns shadow int-vars has-setq nil nil t nil)
+          (xao-opt-case-clauses (cdr clauses) laws max-iters node-cap impure-fns shadow int-vars has-setq
                                 (cons (cons (car cl) obody) acc)
                                 (xao-append-fast bcerts certs) (and all-ok ok) (or any-chg chg)))
-        (xao-opt-case-clauses (cdr clauses) laws max-iters node-cap impure-fns shadow int-vars
+        (xao-opt-case-clauses (cdr clauses) laws max-iters node-cap impure-fns shadow int-vars has-setq
                               (cons cl acc) certs all-ok any-chg)))))
 
-(def xao-opt-match-clauses (clauses laws max-iters node-cap impure-fns shadow int-vars acc certs all-ok any-chg)
+(def xao-opt-match-clauses (clauses laws max-iters node-cap impure-fns shadow int-vars has-setq acc certs all-ok any-chg)
   (if (null clauses)
     (values (reverse acc) all-ok any-chg (vec 'opaque certs))
     (let ((cl (car clauses)))
@@ -3255,10 +3536,10 @@
                  (civ (xao-intvars-del-syms pvars int-vars)))
             (if has-g
               (bind (og _gs ok1 chg1 gpc)
-                (xao-optimize-expr-rec guard laws max-iters node-cap impure-fns csh civ)
-                (let ((civ1 (xao-intvars-del-syms (xao-collect-setq-vars guard nil) civ)))
+                (xao-optimize-expr-rec guard laws max-iters node-cap impure-fns csh civ has-setq)
+                (let ((civ1 (xao-drop-setq-iv guard has-setq civ)))
                   (bind (obody ok2 chg2 bcerts)
-                    (xao-opt-expr-list body laws max-iters node-cap impure-fns csh civ1 nil nil t nil)
+                    (xao-opt-expr-list body laws max-iters node-cap impure-fns csh civ1 has-setq nil nil t nil)
                     (xao-opt-match-clauses (cdr clauses)
                       laws
                       max-iters
@@ -3266,19 +3547,20 @@
                       impure-fns
                       shadow
                       int-vars
+                      has-setq
                       (cons (cons pat (cons wkw (cons og obody))) acc)
                       (xao-append-fast (cons gpc bcerts) certs)
                       (and all-ok ok1 ok2)
                       (or any-chg chg1 chg2)))))
               (bind (obody ok chg bcerts)
-                (xao-opt-expr-list body laws max-iters node-cap impure-fns csh civ nil nil t nil)
-                (xao-opt-match-clauses (cdr clauses) laws max-iters node-cap impure-fns shadow int-vars
+                (xao-opt-expr-list body laws max-iters node-cap impure-fns csh civ has-setq nil nil t nil)
+                (xao-opt-match-clauses (cdr clauses) laws max-iters node-cap impure-fns shadow int-vars has-setq
                   (cons (cons pat obody) acc)
                   (xao-append-fast bcerts certs) (and all-ok ok) (or any-chg chg))))))
-        (xao-opt-match-clauses (cdr clauses) laws max-iters node-cap impure-fns shadow int-vars
+        (xao-opt-match-clauses (cdr clauses) laws max-iters node-cap impure-fns shadow int-vars has-setq
                                (cons cl acc) certs all-ok any-chg)))))
 
-(def xao-opt-recv-clauses (clauses laws max-iters node-cap impure-fns shadow int-vars acc certs all-ok any-chg)
+(def xao-opt-recv-clauses (clauses laws max-iters node-cap impure-fns shadow int-vars has-setq acc certs all-ok any-chg)
   (if (null clauses)
     (values (reverse acc) all-ok any-chg (vec 'opaque certs))
     (let ((cl (car clauses)))
@@ -3290,10 +3572,10 @@
                   (has-to (pairp (cdr a0))))
              (if has-to
                (bind (oto _ts ok1 chg1 tpc)
-                 (xao-optimize-expr-rec (cadr a0) laws max-iters node-cap impure-fns shadow int-vars)
-                 (let ((iv1 (xao-intvars-del-syms (xao-collect-setq-vars (cadr a0) nil) int-vars)))
+                 (xao-optimize-expr-rec (cadr a0) laws max-iters node-cap impure-fns shadow int-vars has-setq)
+                 (let ((iv1 (xao-drop-setq-iv (cadr a0) has-setq int-vars)))
                    (bind (obody ok2 chg2 bcerts)
-                     (xao-opt-expr-list (cdr cl) laws max-iters node-cap impure-fns shadow iv1 nil nil t nil)
+                     (xao-opt-expr-list (cdr cl) laws max-iters node-cap impure-fns shadow iv1 has-setq nil nil t nil)
                      (let ((na0 (cons (car a0) (cons oto (cddr a0)))))
                        (xao-opt-recv-clauses (cdr clauses)
                          laws
@@ -3302,13 +3584,14 @@
                          impure-fns
                          shadow
                          int-vars
+                         has-setq
                          (cons (cons na0 obody) acc)
                          (xao-append-fast (cons tpc bcerts) certs)
                          (and all-ok ok1 ok2)
                          (or any-chg chg1 chg2))))))
                (bind (obody ok chg bcerts)
-                 (xao-opt-expr-list (cdr cl) laws max-iters node-cap impure-fns shadow int-vars nil nil t nil)
-                 (xao-opt-recv-clauses (cdr clauses) laws max-iters node-cap impure-fns shadow int-vars
+                 (xao-opt-expr-list (cdr cl) laws max-iters node-cap impure-fns shadow int-vars has-setq nil nil t nil)
+                 (xao-opt-recv-clauses (cdr clauses) laws max-iters node-cap impure-fns shadow int-vars has-setq
                    (cons (cons a0 obody) acc)
                    (xao-append-fast bcerts certs) (and all-ok ok) (or any-chg chg))))))
           ((pairp (cdr cl))
@@ -3318,10 +3601,10 @@
                     (civ (xao-intvars-del-syms pvars int-vars)))
                (if has-g
                  (bind (og _gs ok1 chg1 gpc)
-                   (xao-optimize-expr-rec guard laws max-iters node-cap impure-fns csh civ)
-                   (let ((civ1 (xao-intvars-del-syms (xao-collect-setq-vars guard nil) civ)))
+                   (xao-optimize-expr-rec guard laws max-iters node-cap impure-fns csh civ has-setq)
+                   (let ((civ1 (xao-drop-setq-iv guard has-setq civ)))
                      (bind (obody ok2 chg2 bcerts)
-                       (xao-opt-expr-list body laws max-iters node-cap impure-fns csh civ1 nil nil t nil)
+                       (xao-opt-expr-list body laws max-iters node-cap impure-fns csh civ1 has-setq nil nil t nil)
                        (xao-opt-recv-clauses (cdr clauses)
                          laws
                          max-iters
@@ -3329,76 +3612,84 @@
                          impure-fns
                          shadow
                          int-vars
+                         has-setq
                          (cons (cons pat (cons wkw (cons og obody))) acc)
                          (xao-append-fast (cons gpc bcerts) certs)
                          (and all-ok ok1 ok2)
                          (or any-chg chg1 chg2)))))
                  (bind (obody ok chg bcerts)
-                   (xao-opt-expr-list body laws max-iters node-cap impure-fns csh civ nil nil t nil)
-                   (xao-opt-recv-clauses (cdr clauses) laws max-iters node-cap impure-fns shadow int-vars
+                   (xao-opt-expr-list body laws max-iters node-cap impure-fns csh civ has-setq nil nil t nil)
+                   (xao-opt-recv-clauses (cdr clauses) laws max-iters node-cap impure-fns shadow int-vars has-setq
                      (cons (cons pat obody) acc)
                      (xao-append-fast bcerts certs) (and all-ok ok) (or any-chg chg)))))))
           (t
-           (xao-opt-recv-clauses (cdr clauses) laws max-iters node-cap impure-fns shadow int-vars
+           (xao-opt-recv-clauses (cdr clauses) laws max-iters node-cap impure-fns shadow int-vars has-setq
              (cons cl acc) certs all-ok any-chg)))
-        (xao-opt-recv-clauses (cdr clauses) laws max-iters node-cap impure-fns shadow int-vars
+        (xao-opt-recv-clauses (cdr clauses) laws max-iters node-cap impure-fns shadow int-vars has-setq
           (cons cl acc) certs all-ok any-chg)))))
 
-(def xao-has-special-descendant-loop (stk shadow)
+;; Single-pass classification of a regular call's subexpressions:
+;;   0 = no special/shadowed descendant AND no relevant law/const-fold op (skip completely!)
+;;   1 = no special/shadowed descendant, HAS relevant op (run e-graph directly)
+;;   2 = HAS special/shadowed descendant (optimize children bottom-up first)
+(def xao-classify-expr-loop (stk rel-ops shadow has-rel)
   (if (null stk)
-    nil
+    (if has-rel 1 0)
     (let ((cur (car stk))
           (rem (cdr stk)))
       (if (not (pairp cur))
-        (xao-has-special-descendant-loop rem shadow)
+        (xao-classify-expr-loop rem rel-ops shadow has-rel)
         (let ((hd (car cur)))
           (cond
-            ((not (symbolp hd)) t)
-            ((eq hd 'quote) (xao-has-special-descendant-loop rem shadow))
-            ((or (xao-special-opaque-head-p hd) (has shadow hd)) t)
+            ((not (symbolp hd)) 2)
+            ((eq hd 'quote) (xao-classify-expr-loop rem rel-ops shadow has-rel))
+            ((or (xao-special-opaque-head-p hd) (has shadow hd)) 2)
             ((xao-proper-list-p (cdr cur))
-             (xao-has-special-descendant-loop (xao-rev-append (cdr cur) rem) shadow))
-            (t t)))))))
+             (xao-classify-expr-loop (xao-rev-append (cdr cur) rem) rel-ops shadow
+                                     (or has-rel (has rel-ops hd))))
+            (t 2)))))))
 
-(def xao-optimize-expr-rec (expr laws max-iters node-cap impure-fns shadow int-vars)
+(def xao-optimize-expr-rec (expr laws max-iters node-cap impure-fns shadow int-vars has-setq)
   (if (or (not (pairp expr)) (not (xao-proper-list-p expr)))
     (values expr nil t nil nil)
     (let ((hd (car expr)))
       (cond
         ((not (symbolp hd))
          ;; Dynamic call head: optimize head and args, keep call intact
-         (bind (oitems ok chg certs) (xao-opt-expr-list expr laws max-iters node-cap impure-fns shadow int-vars nil nil t nil)
+         (bind (oitems ok chg certs) (xao-opt-expr-list expr laws max-iters node-cap impure-fns shadow int-vars has-setq nil nil t nil)
            (values oitems nil ok chg (if chg (vec 'opaque certs) nil))))
         ((or (eq hd 'quote) (eq hd 'quasiquote) (eq hd 'unquote) (eq hd 'unquote-splicing))
          (values expr nil t nil nil))
         ((and (or (eq hd 'let) (eq hd 'par-let)) (fx>= (xao-proper-list-len expr) 3))
          (if (not (xao-proper-list-p (cadr expr)))
            (values expr nil t nil nil)
-           (let* ((muts (xao-collect-setq-vars-list (cddr expr) (xao-binds-rhs-setq-syms (cadr expr) nil)))
-                  (iv0 (xao-intvars-del-syms muts int-vars)))
+           (let* ((muts (if has-setq
+                          (xao-collect-setq-vars-list (cddr expr) (xao-binds-rhs-setq-syms (cadr expr) nil))
+                          nil))
+                  (iv0 (if (null muts) int-vars (xao-intvars-del-syms muts int-vars))))
              (bind (obinds ok1 chg1 bcerts)
-               (xao-opt-bindings (cadr expr) laws max-iters node-cap impure-fns shadow iv0 nil nil t nil)
+               (xao-opt-bindings (cadr expr) laws max-iters node-cap impure-fns shadow iv0 has-setq nil nil t nil)
                (bind (bsh biv0) (xao-let-update-envs obinds shadow iv0 shadow iv0)
-                 (let ((biv (xao-intvars-del-syms muts biv0)))
+                 (let ((biv (if (null muts) biv0 (xao-intvars-del-syms muts biv0))))
                    (bind (obody ok2 chg2 body-certs)
-                     (xao-opt-expr-list (cddr expr) laws max-iters node-cap impure-fns bsh biv nil nil t nil)
+                     (xao-opt-expr-list (cddr expr) laws max-iters node-cap impure-fns bsh biv has-setq nil nil t nil)
                      (let* ((anyc (or chg1 chg2))
                             (pc
                               (cond
                                 ((not anyc) nil)
                                 ((and (eq hd 'let)
-                                   (xao-list-len-eq obody 1)
+                                   (xao-list-len-eq-fast obody 1)
                                    (xao-valid-let-binds-p (cadr expr)))
                                  (vec 'let bcerts (car body-certs)))
                                 (t
                                  (vec 'opaque (xao-append-fast (xao-bcerts-pcerts bcerts nil) body-certs))))))
-                       (values (cons hd (cons obinds obody)) nil (and ok1 ok2) anyc pc)))))))))
+                       (values (if anyc (cons hd (cons obinds obody)) expr) nil (and ok1 ok2) anyc pc)))))))))
         ((eq hd 'par-let)
          (values expr nil t nil nil))
-        ((and (eq hd 'future) (xao-list-len-eq expr 2))
+        ((and (eq hd 'future) (xao-list-len-eq-fast expr 2))
          (bind (obody _fsteps ok chg fpc)
-           (xao-optimize-expr-rec (cadr expr) laws max-iters node-cap impure-fns shadow int-vars)
-           (values (list 'future obody) nil ok chg (if chg (vec 'opaque (list fpc)) nil))))
+           (xao-optimize-expr-rec (cadr expr) laws max-iters node-cap impure-fns shadow int-vars has-setq)
+           (values (if chg (list 'future obody) expr) nil ok chg (if chg (vec 'opaque (list fpc)) nil))))
         ((eq hd 'future)
          (values expr nil t nil nil))
         ((eq hd '->>)
@@ -3406,118 +3697,129 @@
         ((and (eq hd 'let*) (fx>= (xao-proper-list-len expr) 3))
          (if (not (xao-proper-list-p (cadr expr)))
            (values expr nil t nil nil)
-           (let* ((muts (xao-collect-setq-vars-list (cddr expr) (xao-binds-rhs-setq-syms (cadr expr) nil)))
-                  (iv0 (xao-intvars-del-syms muts int-vars)))
+           (let* ((muts (if has-setq
+                          (xao-collect-setq-vars-list (cddr expr) (xao-binds-rhs-setq-syms (cadr expr) nil))
+                          nil))
+                  (iv0 (if (null muts) int-vars (xao-intvars-del-syms muts int-vars))))
              (bind (obinds bsh biv binfo)
-               (xao-opt-letstar-bindings (cadr expr) laws max-iters node-cap impure-fns shadow iv0 muts nil nil t nil)
+               (xao-opt-letstar-bindings (cadr expr) laws max-iters node-cap impure-fns shadow iv0 has-setq muts nil nil t nil)
                (let ((ok1 (at binfo 0))
                      (chg1 (at binfo 1))
                      (bcerts (at binfo 2)))
                  (bind (obody ok2 chg2 body-certs)
-                   (xao-opt-expr-list (cddr expr) laws max-iters node-cap impure-fns bsh biv nil nil t nil)
+                   (xao-opt-expr-list (cddr expr) laws max-iters node-cap impure-fns bsh biv has-setq nil nil t nil)
                    (let* ((anyc (or chg1 chg2))
                           (pc
                             (cond
                               ((not anyc) nil)
-                              ((and (xao-list-len-eq obody 1)
+                              ((and (xao-list-len-eq-fast obody 1)
                                  (xao-valid-let-binds-p (cadr expr)))
                                (vec 'let* bcerts (car body-certs)))
                               (t
                                (vec 'opaque (xao-append-fast (xao-bcerts-pcerts bcerts nil) body-certs))))))
-                     (values (cons 'let* (cons obinds obody)) nil (and ok1 ok2) anyc pc))))))))
+                     (values (if anyc (cons 'let* (cons obinds obody)) expr) nil (and ok1 ok2) anyc pc))))))))
         ((and (eq hd 'lambda) (fx>= (xao-proper-list-len expr) 3))
          (if (not (xao-proper-list-p (cadr expr)))
            (values expr nil t nil nil)
            (let* ((psh (xao-shadow-add-params (cadr expr) shadow))
-                  (muts (xao-collect-setq-vars-list (cddr expr) nil))
-                  (piv (xao-intvars-del-syms muts (xao-intvars-del-params (cadr expr) int-vars))))
+                  (piv0 (xao-intvars-del-params (cadr expr) int-vars))
+                  (piv (xao-drop-setq-iv-list (cddr expr) has-setq piv0)))
              (bind (obody ok chg certs)
-               (xao-opt-expr-list (cddr expr) laws max-iters node-cap impure-fns psh piv nil nil t nil)
-               (values (cons 'lambda (cons (cadr expr) obody)) nil ok chg (if chg (vec 'opaque certs) nil))))))
+               (xao-opt-expr-list (cddr expr) laws max-iters node-cap impure-fns psh piv has-setq nil nil t nil)
+               (values (if chg (cons 'lambda (cons (cadr expr) obody)) expr) nil ok chg (if chg (vec 'opaque certs) nil))))))
         ((and (or (eq hd 'mv-let) (eq hd 'bind)) (fx>= (xao-proper-list-len expr) 4))
          (bind (orhs rsteps ok1 chg1 rpc)
-           (xao-optimize-expr-rec (nth 2 expr) laws max-iters node-cap impure-fns shadow int-vars)
+           (xao-optimize-expr-rec (nth 2 expr) laws max-iters node-cap impure-fns shadow int-vars has-setq)
            (let* ((bsh (if (xao-proper-list-p (cadr expr))
                          (xao-shadow-add-params (cadr expr) shadow)
                          shadow))
-                  (iv0 (xao-intvars-del-syms (xao-collect-setq-vars (nth 2 expr) nil) int-vars))
+                  (iv0 (xao-drop-setq-iv (nth 2 expr) has-setq int-vars))
                   (biv (if (xao-proper-list-p (cadr expr))
                          (xao-intvars-del-params (cadr expr) iv0)
                          iv0)))
              (bind (obody ok2 chg2 bcerts)
-               (xao-opt-expr-list (cdr (cddr expr)) laws max-iters node-cap impure-fns bsh biv nil nil t nil)
+               (xao-opt-expr-list (cdr (cddr expr)) laws max-iters node-cap impure-fns bsh biv has-setq nil nil t nil)
                (let ((anyc (or chg1 chg2)))
-                 (values (cons hd (cons (cadr expr) (cons orhs obody)))
+                 (values (if anyc (cons hd (cons (cadr expr) (cons orhs obody))) expr)
                          nil (and ok1 ok2) anyc (if anyc (vec 'opaque (cons rpc bcerts)) nil)))))))
         ((eq hd 'cond)
          (bind (ocl ok chg cpc)
-           (xao-opt-cond-clauses (cdr expr) laws max-iters node-cap impure-fns shadow int-vars nil nil t nil)
-           (values (cons 'cond ocl) nil ok chg (if chg cpc nil))))
+           (xao-opt-cond-clauses (cdr expr) laws max-iters node-cap impure-fns shadow int-vars has-setq nil nil t nil)
+           (values (if chg (cons 'cond ocl) expr) nil ok chg (if chg cpc nil))))
         ((and (eq hd 'case) (fx>= (xao-proper-list-len expr) 2))
          (bind (oscrut ssteps ok1 chg1 spc)
-           (xao-optimize-expr-rec (cadr expr) laws max-iters node-cap impure-fns shadow int-vars)
-           (let ((civ (xao-intvars-del-syms (xao-collect-setq-vars (cadr expr) nil) int-vars)))
+           (xao-optimize-expr-rec (cadr expr) laws max-iters node-cap impure-fns shadow int-vars has-setq)
+           (let ((civ (xao-drop-setq-iv (cadr expr) has-setq int-vars)))
              (bind (ocl ok2 chg2 cpc)
-               (xao-opt-case-clauses (cddr expr) laws max-iters node-cap impure-fns shadow civ nil nil t nil)
+               (xao-opt-case-clauses (cddr expr) laws max-iters node-cap impure-fns shadow civ has-setq nil nil t nil)
                (let ((anyc (or chg1 chg2)))
-                 (values (cons 'case (cons oscrut ocl)) nil (and ok1 ok2) anyc
+                 (values (if anyc (cons 'case (cons oscrut ocl)) expr) nil (and ok1 ok2) anyc
                          (if anyc (vec 'opaque (list spc cpc)) nil)))))))
         ((and (eq hd 'match) (fx>= (xao-proper-list-len expr) 2))
          (bind (oscrut ssteps ok1 chg1 spc)
-           (xao-optimize-expr-rec (cadr expr) laws max-iters node-cap impure-fns shadow int-vars)
-           (let ((iv0 (xao-intvars-del-syms (xao-collect-setq-vars (cadr expr) nil) int-vars)))
+           (xao-optimize-expr-rec (cadr expr) laws max-iters node-cap impure-fns shadow int-vars has-setq)
+           (let ((iv0 (xao-drop-setq-iv (cadr expr) has-setq int-vars)))
              (bind (ocl ok2 chg2 cpc)
-               (xao-opt-match-clauses (cddr expr) laws max-iters node-cap impure-fns shadow iv0 nil nil t nil)
+               (xao-opt-match-clauses (cddr expr) laws max-iters node-cap impure-fns shadow iv0 has-setq nil nil t nil)
                (let ((anyc (or chg1 chg2)))
-                 (values (cons 'match (cons oscrut ocl)) nil (and ok1 ok2) anyc
+                 (values (if anyc (cons 'match (cons oscrut ocl)) expr) nil (and ok1 ok2) anyc
                          (if anyc (vec 'opaque (list spc cpc)) nil)))))))
         ((and (eq hd 'recv-match) (fx>= (xao-proper-list-len expr) 1))
          (bind (ocl ok chg cpc)
-           (xao-opt-recv-clauses (cdr expr) laws max-iters node-cap impure-fns shadow int-vars nil nil t nil)
-           (values (cons 'recv-match ocl) nil ok chg (if chg cpc nil))))
+           (xao-opt-recv-clauses (cdr expr) laws max-iters node-cap impure-fns shadow int-vars has-setq nil nil t nil)
+           (values (if chg (cons 'recv-match ocl) expr) nil ok chg (if chg cpc nil))))
         ((or (eq hd 'module) (eq hd 'import))
          (values expr nil t nil nil))
         ((eq hd 'while)
-         (let ((iv-w (xao-intvars-del-syms (xao-collect-setq-vars-list (cdr expr) nil) int-vars)))
+         (let ((iv-w (xao-drop-setq-iv-list (cdr expr) has-setq int-vars)))
            (bind (oargs ok chg certs)
-             (xao-opt-expr-list (cdr expr) laws max-iters node-cap impure-fns shadow iv-w nil nil t nil)
-             (values (cons 'while oargs) nil ok chg (if chg (vec 'opaque certs) nil)))))
+             (xao-opt-expr-list (cdr expr) laws max-iters node-cap impure-fns shadow iv-w has-setq nil nil t nil)
+             (values (if chg (cons 'while oargs) expr) nil ok chg (if chg (vec 'opaque certs) nil)))))
         ((or (eq hd 'progn) (eq hd 'with-arena) (eq hd 'catch-return) (eq hd 'return-val))
          (bind (oargs ok chg certs)
-           (xao-opt-expr-list (cdr expr) laws max-iters node-cap impure-fns shadow int-vars nil nil t nil)
-           (values (cons hd oargs) nil ok chg (if chg (vec 'opaque certs) nil))))
-        ((and (eq hd 'setq) (xao-list-len-eq expr 3))
+           (xao-opt-expr-list (cdr expr) laws max-iters node-cap impure-fns shadow int-vars has-setq nil nil t nil)
+           (values (if chg (cons hd oargs) expr) nil ok chg (if chg (vec 'opaque certs) nil))))
+        ((and (eq hd 'setq) (xao-list-len-eq-fast expr 3))
          (bind (ov vsteps ok chg vpc)
-           (xao-optimize-expr-rec (nth 2 expr) laws max-iters node-cap impure-fns shadow int-vars)
-           (values (list 'setq (cadr expr) ov) nil ok chg (if chg (vec 'opaque (list vpc)) nil))))
+           (xao-optimize-expr-rec (nth 2 expr) laws max-iters node-cap impure-fns shadow int-vars has-setq)
+           (values (if chg (list 'setq (cadr expr) ov) expr) nil ok chg (if chg (vec 'opaque (list vpc)) nil))))
         ((eq hd 'defvar)
          (values expr nil t nil nil))
         ((has shadow hd)
          ;; Shadowed operator name: optimize args only, never rewrite as builtin!
          (bind (oargs ok chg certs)
-           (xao-opt-expr-list (cdr expr) laws max-iters node-cap impure-fns shadow int-vars nil nil t nil)
-           (values (cons hd oargs) nil ok chg (if chg (vec 'opaque certs) nil))))
+           (xao-opt-expr-list (cdr expr) laws max-iters node-cap impure-fns shadow int-vars has-setq nil nil t nil)
+           (values (if chg (cons hd oargs) expr) nil ok chg (if chg (vec 'opaque certs) nil))))
         (t
-         ;; Regular expression: if any descendant contains a scoping/control/shadowed form,
-         ;; first optimize children bottom-up, then run e-graph on the outer call!
-         (if (xao-has-special-descendant-loop (cdr expr) shadow)
-           (bind (oargs ok1 chg1 arg-certs)
-             (xao-opt-expr-list (cdr expr) laws max-iters node-cap impure-fns shadow int-vars nil nil t nil)
-             (let ((rebuilt (cons hd oargs))
-                   (iv-outer (xao-intvars-del-syms (xao-collect-setq-vars-list oargs nil) int-vars)))
-               (bind (opt2 steps2 ok2 chg2)
-                 (xao-egraph-optimize-single rebuilt laws max-iters node-cap impure-fns shadow iv-outer)
-                 (let ((anyc (or chg1 chg2)))
-                   (values opt2 steps2 (and ok1 ok2) anyc
-                           (if anyc (vec 'app hd (cdr expr) oargs arg-certs steps2) nil))))))
-           (bind (opt1 steps1 ok1 chg1)
-             (xao-egraph-optimize-single expr laws max-iters node-cap impure-fns shadow int-vars)
-             (values opt1 steps1 ok1 chg1 (if chg1 (vec 'steps steps1) nil)))))))))
+         ;; Regular expression: single-pass classify special descendants + relevant law ops.
+         (let* ((law-idx (xao-ensure-law-index laws))
+                (lit-rules (at law-idx 2))
+                (rel-ops (at law-idx 3))
+                (cls (xao-classify-expr-loop (cdr expr) rel-ops shadow (has rel-ops hd))))
+           (cond
+             ((and (fx= cls 0) (null lit-rules))
+              (values expr nil t nil nil))
+             ((fx= cls 2)
+              (bind (oargs ok1 chg1 arg-certs)
+                (xao-opt-expr-list (cdr expr) laws max-iters node-cap impure-fns shadow int-vars has-setq nil nil t nil)
+                (let ((rebuilt (if chg1 (cons hd oargs) expr))
+                      (iv-outer (xao-drop-setq-iv-list oargs has-setq int-vars)))
+                  (bind (opt2 steps2 ok2 chg2)
+                    (xao-egraph-optimize-single rebuilt law-idx max-iters node-cap impure-fns shadow iv-outer)
+                    (let ((anyc (or chg1 chg2)))
+                      (values opt2 steps2 (and ok1 ok2) anyc
+                              (if anyc (vec 'app hd (cdr expr) oargs arg-certs steps2) nil)))))))
+             (t
+              (bind (opt1 steps1 ok1 chg1)
+                (xao-egraph-optimize-single expr law-idx max-iters node-cap impure-fns shadow int-vars)
+                (values opt1 steps1 ok1 chg1 (if chg1 (vec 'steps steps1) nil)))))))))))
 
 ;; Public single-expression entry returning (values opt-expr steps verified-p)
 (def xao-optimize-expr (expr laws max-iters node-cap)
-  (bind (opt steps ok chg _pc) (xao-optimize-expr-rec expr laws max-iters node-cap nil (map) (map))
-    (values opt steps ok)))
+  (let ((law-idx (xao-ensure-law-index laws))
+        (has-setq (not (null (xao-collect-setq-vars expr nil)))))
+    (bind (opt steps ok chg _pc) (xao-optimize-expr-rec expr law-idx max-iters node-cap nil (map) (map) has-setq)
+      (values opt steps ok))))
 
 (def xao-put-sym-both ((acc !map) s) -> !map
   (if (not (symbolp s))
@@ -3762,6 +4064,28 @@
   (bind (lnames _snames) (xao-pcert-list-collect-rules certs nil nil)
     (xao-any-custom-name-p lnames bmap)))
 
+;; Filter a shadow map to ONLY symbols that Lean cert validation/proof emission can ever consult
+;; (the 34 ops in xao-cert-op-info plus list/let/let*/t/__xa_nil_sym and any builtin/law ops).
+;; Avoids copying O(N_defuns) top-shadow entries inside every cert record across pmap-vec workers!
+(def xao-cert-shadow-keys ()
+  '(+ - * fx+ fx- fx* fxand fxor fxxor fxshl fxshr fx< fx> fx<= fx>= fx=
+    < > <= >= = equal not null pairp numberp car cdr reverse cons append and or if
+    list let let* t __xa_nil_sym / mod eq stringp symbolp vecp mapp f64p f32-vecp f64-vecp
+    i32-vecp u8-vecp len length string-length vec-len map-len char-code vec quote lambda progn))
+
+(def xao-narrow-cert-shadow-loop (ks sh (acc !map)) -> !map
+  (if (null ks)
+    acc
+    (let ((k (car ks)))
+      (if (has sh k)
+        (xao-narrow-cert-shadow-loop (cdr ks) sh (put acc k t))
+        (xao-narrow-cert-shadow-loop (cdr ks) sh acc)))))
+
+(def xao-narrow-cert-shadow (sh)
+  (if (or (null sh) (fx= (len sh) 0))
+    (map)
+    (xao-narrow-cert-shadow-loop (xao-cert-shadow-keys) sh (map))))
+
 ;; Pure per-defun optimizer returning (values opt-form dcnt rcnt vcnt crecs-list)
 (def xao-opt-one-defun-form (f laws max-iters node-cap impure-fns top-shadow require-lean-cert bmap)
   (let ((kw (nth 0 f))
@@ -3771,23 +4095,26 @@
     (bind (prefix body) (xao-split-def-parts rest)
       (let ((allow-big (xao-user-struct-ret-p (xao-prefix-ret-type prefix))))
         (bind (psh piv0) (xao-split-param-info params top-shadow (map) allow-big)
-          (let ((piv (xao-intvars-del-syms (xao-collect-setq-vars-list body nil) piv0)))
+          (let* ((setq-vars (xao-collect-setq-vars-list body nil))
+                 (has-setq (not (null setq-vars)))
+                 (piv (if has-setq (xao-intvars-del-syms setq-vars piv0) piv0)))
             (bind (obody ok chg body-certs)
-              (xao-opt-expr-list body laws max-iters node-cap impure-fns psh piv nil nil t nil)
-              (let* ((revert-p (and require-lean-cert chg
-                                    (not (xao-defun-certifiable-p params allow-big body obody body-certs chg ok psh bmap))))
+              (xao-opt-expr-list body laws max-iters node-cap impure-fns psh piv has-setq nil nil t nil)
+              (let* ((cert-psh (if (and require-lean-cert chg) (xao-narrow-cert-shadow psh) nil))
+                     (revert-p (and require-lean-cert chg
+                                    (not (xao-defun-certifiable-p params allow-big body obody body-certs chg ok cert-psh bmap))))
                      (use-obody (if revert-p body obody))
                      (use-certs (if revert-p nil body-certs))
                      (use-chg (if revert-p nil chg))
                      (use-ok (if revert-p t ok))
-                     (nf (if revert-p f (cons kw (cons fname (cons params (xao-append-fast prefix use-obody))))))
+                     (nf (if (or revert-p (null chg)) f (cons kw (cons fname (cons params (xao-append-fast prefix use-obody))))))
                      (nrcnt (if use-chg 1 0))
                      (custom-p (and use-chg use-ok (xao-certs-use-custom-p body-certs bmap)))
                      (nvcnt (cond ((not (and use-chg use-ok)) 0)
                                   (custom-p 1000000)
                                   (t 1)))
                      (crecs (if (and require-lean-cert use-chg use-ok)
-                              (list (vec fname params allow-big body use-obody use-certs use-chg use-ok psh piv))
+                              (list (vec fname params allow-big body use-obody use-certs use-chg use-ok cert-psh piv))
                               nil)))
                 (values nf 1 nrcnt nvcnt crecs)))))))))
 
@@ -3837,7 +4164,7 @@
                                       (fx+ dcnt dd) (fx+ rcnt dr) (fx+ vcnt dv)))))))
 
 (def xao-opt-program-seq-loop (forms laws max-iters node-cap impure-fns top-shadow require-lean-cert bmap allow-par acc crecs dcnt rcnt vcnt)
-  (xao-opt-program-seq-loop-m forms laws max-iters node-cap impure-fns top-shadow
+  (xao-opt-program-seq-loop-m forms (xao-ensure-law-index laws) max-iters node-cap impure-fns top-shadow
                               (xao-collect-mod-exports forms (map))
                               require-lean-cert bmap allow-par acc crecs dcnt rcnt vcnt))
 
@@ -3936,35 +4263,81 @@
                     (xao-append-fast (at r2 2) (at r3 2))))))
     (values oforms (vec dcnt rcnt vcnt) crecs)))
 
+(def xao-has-top-import-p (forms)
+  (cond
+    ((null forms) nil)
+    ((and (pairp (car forms)) (eq (car (car forms)) 'import)) t)
+    (t (xao-has-top-import-p (cdr forms)))))
+
+(def xao-opt-forms-chunk-uniform (forms laws max-iters node-cap impure-fns top-shadow mod-exps require-lean-cert bmap)
+  (bind (oforms cnts crecs)
+    (xao-opt-program-seq-loop-m forms laws max-iters node-cap impure-fns top-shadow mod-exps
+                                require-lean-cert bmap nil nil nil 0 0 0)
+    (vec oforms cnts crecs)))
+
+(def xao-weigh-plain-forms-loop (forms tot acc)
+  (if (null forms)
+    (values tot (reverse acc))
+    (let* ((f (car forms))
+           (w (xao-form-opt-weight f)))
+      (xao-weigh-plain-forms-loop (cdr forms) (fx+ tot w) (cons (cons w f) acc)))))
+
+(def xao-split-4-chunks-plain (forms)
+  (bind (tot wforms0) (xao-weigh-plain-forms-loop forms 0 nil)
+    (let ((t0 (/ tot 4)))
+      (bind (ch0 rem1 w0) (xao-take-weight-chunk wforms0 t0 0 nil)
+        (let* ((remw1 (fx- tot w0))
+               (t1 (/ remw1 3)))
+          (bind (ch1 rem2 w1) (xao-take-weight-chunk rem1 t1 0 nil)
+            (let* ((remw2 (fx- remw1 w1))
+                   (t2 (/ remw2 2)))
+              (bind (ch2 rem3 _w2) (xao-take-weight-chunk rem2 t2 0 nil)
+                (let ((ch3 (xao-unwrap-wforms-loop rem3 nil)))
+                  (vec ch0 ch1 ch2 ch3))))))))))
+
 ;; Whole-program optimizer returning (values opt-forms (vec dcnt rcnt vcnt) cert-recs)
 (def xao-opt-program-loop-ex (forms laws max-iters node-cap impure-fns top-shadow mod-exps require-lean-cert bmap allow-par)
-  (if (or (null allow-par) (fx< (xao-proper-list-len forms) 8))
-    (xao-opt-program-seq-loop-m forms laws max-iters node-cap impure-fns top-shadow mod-exps
-                                require-lean-cert bmap allow-par nil nil 0 0 0)
-    (->> nil
-      (xao-pair-forms-with-shadow forms top-shadow mod-exps)
-      xao-split-4-chunks
-      (pmap-vec
-        (lambda (ch)
-          (xao-opt-program-chunk ch laws max-iters node-cap impure-fns mod-exps require-lean-cert bmap)))
-      xao-merge-chunk-results)))
+  (cond
+    ((or (null allow-par) (fx< (xao-proper-list-len forms) 8))
+     (xao-opt-program-seq-loop-m forms laws max-iters node-cap impure-fns top-shadow mod-exps
+                                 require-lean-cert bmap allow-par nil nil 0 0 0))
+    ((xao-has-top-import-p forms)
+     (->> nil
+       (xao-pair-forms-with-shadow forms top-shadow mod-exps)
+       xao-split-4-chunks
+       (pmap-vec
+         (lambda (ch)
+           (xao-opt-program-chunk ch laws max-iters node-cap impure-fns mod-exps require-lean-cert bmap)))
+       xao-merge-chunk-results))
+    (t
+     (->> forms
+       xao-split-4-chunks-plain
+       (pmap-vec
+         (lambda (ch)
+           (xao-opt-forms-chunk-uniform ch laws max-iters node-cap impure-fns top-shadow mod-exps require-lean-cert bmap)))
+       xao-merge-chunk-results))))
 
 (def xao-opt-program-loop (forms laws max-iters node-cap impure-fns top-shadow require-lean-cert bmap)
   (xao-opt-program-loop-ex forms laws max-iters node-cap impure-fns top-shadow
                            (xao-collect-mod-exports forms (map)) require-lean-cert bmap t))
 
-(def xao-optimize-program-cert-ex (forms laws max-iters node-cap require-lean-cert)
+(def xao-optimize-program-cert-with-shadow (forms laws max-iters node-cap require-lean-cert top-shadow)
   (let* ((orig-nodes (xao-prog-ast-size forms))
          (impure-fns (xao-find-impure-defuns forms))
-         (top-shadow (xao-collect-top-shadow forms (map)))
+         (law-idx (xao-ensure-law-index laws))
          (bmap (xao-builtin-law-names-map)))
     (bind (oforms cnts crecs)
-      (xao-opt-program-loop forms laws max-iters node-cap impure-fns top-shadow require-lean-cert bmap)
-      (let ((opt-nodes (xao-prog-ast-size oforms)))
+      (xao-opt-program-loop forms law-idx max-iters node-cap impure-fns top-shadow require-lean-cert bmap)
+      (let* ((rcnt (at cnts 1))
+             (opt-nodes (if (fx= rcnt 0) orig-nodes (xao-prog-ast-size oforms))))
         (values oforms
-                (vec (at cnts 0) (at cnts 1) (mod (at cnts 2) 1000000) orig-nodes opt-nodes
+                (vec (at cnts 0) rcnt (mod (at cnts 2) 1000000) orig-nodes opt-nodes
                      (/ (at cnts 2) 1000000))
                 crecs)))))
+
+(def xao-optimize-program-cert-ex (forms laws max-iters node-cap require-lean-cert)
+  (xao-optimize-program-cert-with-shadow forms laws max-iters node-cap require-lean-cert
+                                         (xao-collect-top-shadow forms (map))))
 
 (def xao-optimize-program-cert (forms laws max-iters node-cap)
   (xao-optimize-program-cert-ex forms laws max-iters node-cap t))
@@ -4053,16 +4426,21 @@
     ((fx= c 62) "_gt")
     (t (cat "_c" (str c) "_"))))
 
-(def xao-lean-san-loop (s i n acc)
+(def xao-lean-san-loop (s i n start acc)
   (if (fx>= i n)
-    (bytes-concat (reverse acc))
+    (if (and (null acc) (fx= start 0))
+      s
+      (let ((acc1 (if (fx< start n) (cons (sub s start n) acc) acc)))
+        (bytes-concat (reverse acc1))))
     (let ((c (at s i)))
-      (xao-lean-san-loop s (fx+ i 1) n
-        (cons (if (xao-lean-ident-char-p c) (string-ref s i) (xao-lean-san-char c)) acc)))))
+      (if (xao-lean-ident-char-p c)
+        (xao-lean-san-loop s (fx+ i 1) n start acc)
+        (let ((acc1 (if (fx> i start) (cons (sub s start i) acc) acc)))
+          (xao-lean-san-loop s (fx+ i 1) n (fx+ i 1) (cons (xao-lean-san-char c) acc1)))))))
 
 (def xao-lean-ident (sym)
   (let* ((raw (if (symbolp sym) (str sym) sym))
-         (san (xao-lean-san-loop raw 0 (len raw) nil))
+         (san (xao-lean-san-loop raw 0 (len raw) 0 nil))
          (san1 (if (fx= (len san) 0) "v_empty" san))
          (c0 (at san1 0))
          (san2 (if (and (fx>= c0 48) (fx<= c0 57)) (cat "v_" san1) san1))
@@ -4076,29 +4454,35 @@
       san3)))
 
 (def xao-lean-law-ident (sym)
-  (xao-lean-san-loop (str sym) 0 (len (str sym)) nil))
+  (let ((s (str sym)))
+    (xao-lean-san-loop s 0 (len s) 0 nil)))
 
 (def xao-lean-int (n)
   (if (< n 0)
     (cat "(" (str n) ")")
     (str n)))
 
-(def xao-lean-esc-loop (s i n acc)
+(def xao-lean-esc-loop (s i n start acc)
   (if (fx>= i n)
-    (bytes-concat (reverse acc))
-    (let ((c (at s i)))
-      (xao-lean-esc-loop s (fx+ i 1) n
-        (cons (case c
-                (34 "\\\"")
-                (92 "\\\\")
-                (10 "\\n")
-                (13 "\\r")
-                (9 "\\t")
-                (else (string-ref s i)))
-              acc)))))
+    (if (and (null acc) (fx= start 0))
+      s
+      (let ((acc1 (if (fx< start n) (cons (sub s start n) acc) acc)))
+        (bytes-concat (reverse acc1))))
+    (let* ((c (at s i))
+           (esc (case c
+                  (34 "\\\"")
+                  (92 "\\\\")
+                  (10 "\\n")
+                  (13 "\\r")
+                  (9 "\\t")
+                  (else nil))))
+      (if (null esc)
+        (xao-lean-esc-loop s (fx+ i 1) n start acc)
+        (let ((acc1 (if (fx> i start) (cons (sub s start i) acc) acc)))
+          (xao-lean-esc-loop s (fx+ i 1) n (fx+ i 1) (cons esc acc1)))))))
 
 (def xao-lean-str (s)
-  (cat "\"" (xao-lean-esc-loop s 0 (len s) nil) "\""))
+  (cat "\"" (xao-lean-esc-loop s 0 (len s) 0 nil) "\""))
 
 (def xao-add-uniq-str (s xs)
   (if (member s xs) xs (cons s xs)))
@@ -4707,6 +5091,17 @@
       (xao-pick-unique-thm-name-loop base (fx+ idx 1) seen)
       cand)))
 
+(def xao-emit-defun-cert-body (tname bstr e-orig e-opt pc vmap pmap psh piv law-map)
+  (with-arena
+    (bind (s-orig _c1) (xao-emit-cert-expr e-orig vmap 0)
+      (bind (s-opt _c2) (xao-emit-cert-expr e-opt vmap 0)
+        (bind (s-proof _c3) (xao-emit-cert-proof e-orig e-opt pc vmap pmap psh piv law-map 0)
+          (cat "theorem " tname bstr " :\n"
+               "    " s-orig " =\n"
+               "    " s-opt " := by\n"
+               "  " s-proof "\n"
+               "#print axioms " tname "\n\n"))))))
+
 (def xao-emit-defun-cert (rec law-map bmap seen-thms)
   (let ((fname (at rec 0))
         (params (at rec 1))
@@ -4720,9 +5115,9 @@
         (piv (at rec 9)))
     (if (or (null chg)
           (null ok)
-          (not (xao-list-len-eq orig-body 1))
-          (not (xao-list-len-eq opt-body 1))
-          (not (xao-list-len-eq body-certs 1)))
+          (not (xao-list-len-eq-fast orig-body 1))
+          (not (xao-list-len-eq-fast opt-body 1))
+          (not (xao-list-len-eq-fast body-certs 1)))
       (values "" seen-thms)
       (bind (pok binders vmap pmap) (xao-build-param-cert-envs params allow-big (map) nil (map) (map))
         (if (null pok)
@@ -4736,16 +5131,9 @@
               (let* ((base-thm (cat "opt_" (xao-lean-ident fname) "_sound"))
                      (tname (xao-pick-unique-thm-name-loop base-thm 0 seen-thms))
                      (bstr (if (null binders) "" (cat " " (xao-join binders " ")))))
-                (bind (s-orig _c1) (xao-emit-cert-expr e-orig vmap 0)
-                  (bind (s-opt _c2) (xao-emit-cert-expr e-opt vmap 0)
-                    (bind (s-proof _c3) (xao-emit-cert-proof e-orig e-opt pc vmap pmap psh piv law-map 0)
-                      (values
-                        (cat "theorem " tname bstr " :\n"
-                             "    " s-orig " =\n"
-                             "    " s-opt " := by\n"
-                             "  " s-proof "\n"
-                             "#print axioms " tname "\n\n")
-                        (put seen-thms tname t)))))))))))))
+                (values
+                  (xao-emit-defun-cert-body tname bstr e-orig e-opt pc vmap pmap psh piv law-map)
+                  (put seen-thms tname t))))))))))
 
 (def xao-emit-defun-certs-loop (crecs law-map bmap seen-thms acc)
   (if (null crecs)
@@ -4786,8 +5174,7 @@
             "end AlienOptCert\n"))))))
 
 (def xao-emit-lean-proof-text (crecs laws)
-  (with-arena
-    (xao-emit-lean-proof-text-core crecs laws)))
+  (xao-emit-lean-proof-text-core crecs laws))
 
 ;;; ============================================================================
 ;;; Section 9: Comprehensive Self-Test Suite (--self-test)
@@ -5549,6 +5936,12 @@
              (xao-st-check-prog "thread-last-nested-opaque"
                "(def f ((x int)) (+ 1 (->> x (+ 2 0)))) (def g ((x int)) (+ 1 (->> 5 (- x 0))))"
                '((def f ((x int)) (+ 1 (->> x (+ 2 0)))) (def g ((x int)) (+ 1 (->> 5 (- x 0))))) laws)
+             (xao-st-check-prog "setq-in-quote-clause-kept"
+               "(def s1 ((x i64) (k symbol)) (case k (quote (setq x \"boom\") (+ x 0)) (else 0))) (def s2 ((x i64)) (let ((quote (setq x \"boom\"))) (+ x 0))) (def s3 ((x i64)) (cond (quote (setq x \"boom\") (+ x 0)) (t 0))) (def s4 ((x i64) (k symbol)) (match k (quote (setq x \"boom\") (+ x 0))))"
+               '((def s1 ((x i64) (k symbol)) (case k (quote (setq x "boom") (+ x 0)) (else 0)))
+                 (def s2 ((x i64)) (let ((quote (setq x "boom"))) (+ x 0)))
+                 (def s3 ((x i64)) (cond (quote (setq x "boom") (+ x 0)) (t 0)))
+                 (def s4 ((x i64) (k symbol)) (match k (quote (setq x "boom") (+ x 0))))) laws)
              (xao-st-test-macro-guard-and-laws laws)
              (let ((bad-ver (xao-verify-one-step-ctx
                               '(->> 5 (- x 0)) '(->> 5 x)
@@ -5910,11 +6303,13 @@
          (macros (cdr sc))
          (strict (or (cdr ir) (car sc)))
          (shadow (xao-collect-top-shadow forms (map))))
-    (bind (pforms origs-rev n) (xao-mg-protect-loop forms macros strict shadow nil nil 0)
-      (if (fx= n 0)
-        (xao-optimize-program-cert-ex forms laws max-iters node-cap require-lean-cert)
-        (bind (oforms sv crecs) (xao-optimize-program-cert-ex pforms laws max-iters node-cap require-lean-cert)
-          (values (xao-mg-restore-loop oforms (reverse origs-rev) nil) sv crecs))))))
+    (if (and (null strict) (fx= (len macros) 0))
+      (xao-optimize-program-cert-with-shadow forms laws max-iters node-cap require-lean-cert shadow)
+      (bind (pforms origs-rev n) (xao-mg-protect-loop forms macros strict shadow nil nil 0)
+        (if (fx= n 0)
+          (xao-optimize-program-cert-with-shadow forms laws max-iters node-cap require-lean-cert shadow)
+          (bind (oforms sv crecs) (xao-optimize-program-cert-with-shadow pforms laws max-iters node-cap require-lean-cert shadow)
+            (values (xao-mg-restore-loop oforms (reverse origs-rev) nil) sv crecs)))))))
 
 ;; one stderr note per custom law (not a built-in) that the differential check cannot evaluate
 (def xao-law-notes-loop (laws bmap) (!io !fs)
