@@ -3426,39 +3426,44 @@
     (let ((p (car hyps-teq)))
       (xan-s-cc-init-hyps (cdr hyps-teq) (xan-s-adj-add adj (car p) (cdr p) (list 'hyp))))))
 
-;; BFS shortest path from src to dst in adj -> proof or nil
-(def xan-s-cc-bfs (queue dst adj visited)
-  (if (null queue)
-    nil
-    (let* ((item (car queue))
-           (cur (car item))
-           (pf (cdr item))
-           (rem (cdr queue)))
-      (if (fx= cur dst)
-        pf
-        (let ((edges (get adj cur)))
-          (xan-s-cc-bfs-expand edges cur pf dst adj visited rem))))))
-
-(def xan-s-cc-bfs-expand (edges cur pf dst adj visited rem)
-  (if (null edges)
-    (xan-s-cc-bfs rem dst adj visited)
-    (let* ((e (car edges))
-           (nxt (car e))
-           (epf (cdr e)))
-      (if (has visited nxt)
-        (xan-s-cc-bfs-expand (cdr edges) cur pf dst adj visited rem)
-        (let ((npf (if (eq (car pf) 'refl) epf (list 'trans cur pf epf))))
-          (if (fx= nxt dst)
-            npf
-            (xan-s-cc-bfs-expand (cdr edges) cur pf dst adj (put visited nxt t)
-              (xan-append-fast rem (list (cons nxt npf))))))))))
+;; O(1) amortized two-stack BFS shortest path from src to dst in adj -> proof or nil
+(def xan-s-cc-bfs-step (edges cur pf qfront qback dst adj (visited !map))
+  (cond
+    ((not (null edges))
+     (let* ((e (car edges))
+            (nxt (car e))
+            (epf (cdr e)))
+       (if (has visited nxt)
+         (xan-s-cc-bfs-step (cdr edges) cur pf qfront qback dst adj visited)
+         (let ((npf (if (eq (car pf) 'refl) epf (list 'trans cur pf epf))))
+           (if (fx= nxt dst)
+             npf
+             (xan-s-cc-bfs-step (cdr edges) cur pf qfront (cons (cons nxt npf) qback)
+                                dst adj (put visited nxt t)))))))
+    ((not (null qfront))
+     (let* ((item (car qfront))
+            (ncur (car item))
+            (npf (cdr item)))
+       (if (fx= ncur dst)
+         npf
+         (xan-s-cc-bfs-step (get adj ncur) ncur npf (cdr qfront) qback dst adj visited))))
+    ((not (null qback))
+     (let* ((nf (reverse qback))
+            (item (car nf))
+            (ncur (car item))
+            (npf (cdr item)))
+       (if (fx= ncur dst)
+         npf
+         (xan-s-cc-bfs-step (get adj ncur) ncur npf (cdr nf) nil dst adj visited))))
+    (t nil)))
 
 (def xan-s-cc-find-proof (adj src dst)
   (cond
     ((fx= src dst) (list 'refl src))
-    ((or (null (get adj src)) (null (get adj dst))) nil)
+    ((or (fx= (len adj) 0) (null (get adj src)) (null (get adj dst))) nil)
     (t
-     (xan-s-cc-bfs (list (cons src (list 'refl src))) dst adj (put (map) src t)))))
+     (let (((v0 !map) (put (map) src t)))
+       (xan-s-cc-bfs-step (get adj src) src (list 'refl src) nil nil dst adj v0)))))
 
 ;; Add struct-proj edges directly from terms table
 (def xan-s-cc-add-struct-projs (tids terms adj)
@@ -3481,6 +3486,31 @@
                 (xan-s-cc-add-struct-projs (cdr tids) terms adj)))
             (xan-s-cc-add-struct-projs (cdr tids) terms adj)))
         (xan-s-cc-add-struct-projs (cdr tids) terms adj)))))
+
+;; Group app terms by op, preserving deterministic first-seen tid order (bottom-up topological order)
+(def xan-s-cc-group-apps-loop (tids terms acc op-order)
+  (if (null tids)
+    (cons acc op-order)
+    (let* ((tid (car tids))
+           (td (get terms tid)))
+      (if (eq (at td 0) 'app)
+        (let* ((op (at td 1))
+               (old (get acc op))
+               (ord1 (if (null old) (cons op op-order) op-order)))
+          (xan-s-cc-group-apps-loop (cdr tids) terms (put acc op (cons tid old)) ord1))
+        (xan-s-cc-group-apps-loop (cdr tids) terms acc op-order)))))
+
+(def xan-s-cc-multi-buckets (ks opmap acc)
+  (if (null ks)
+    acc
+    (let ((b (get opmap (car ks))))
+      (if (and (pairp b) (pairp (cdr b)))
+        (xan-s-cc-multi-buckets (cdr ks) opmap (cons (reverse b) acc))
+        (xan-s-cc-multi-buckets (cdr ks) opmap acc)))))
+
+(def xan-s-cc-build-buckets (tids terms)
+  (let ((gr (xan-s-cc-group-apps-loop tids terms (map) nil)))
+    (xan-s-cc-multi-buckets (cdr gr) (car gr) nil)))
 
 ;; Congruence closure step over app terms
 (def xan-s-cc-args-proofs (a1 a2 adj acc)
@@ -3507,38 +3537,45 @@
   (if (null rest)
     (cons adj changed)
     (let* ((id2 (car rest))
-           (d2 (get terms id2)))
-      (if (and (eq (at d1 0) 'app) (eq (at d2 0) 'app) (equal (at d1 1) (at d2 1)))
-        (let ((existing (xan-s-cc-find-proof adj id1 id2)))
-          (if (not (null existing))
-            ;; If ctor and connected, propagate injectivity
-            (if (and (pairp (at d1 1)) (eq (car (at d1 1)) 'ctor))
-              (let ((ir (xan-s-cc-inj-fields id1 id2 (at d1 2) (at d2 2) 0 existing adj changed)))
-                (xan-s-cc-pair-step id1 d1 (cdr rest) terms (car ir) (cdr ir)))
-              (xan-s-cc-pair-step id1 d1 (cdr rest) terms adj changed))
-            ;; Otherwise check congruence
-            (let ((ar (xan-s-cc-args-proofs (at d1 2) (at d2 2) adj nil)))
-              (if (car ar)
-                (xan-s-cc-pair-step id1 d1 (cdr rest) terms
-                  (xan-s-adj-add adj id1 id2 (list 'congr (cdr ar))) t)
-                (xan-s-cc-pair-step id1 d1 (cdr rest) terms adj changed)))))
-        (xan-s-cc-pair-step id1 d1 (cdr rest) terms adj changed)))))
+           (d2 (get terms id2))
+           (existing (xan-s-cc-find-proof adj id1 id2)))
+      (if (not (null existing))
+        ;; If ctor and connected, propagate injectivity
+        (if (and (pairp (at d1 1)) (eq (car (at d1 1)) 'ctor))
+          (let ((ir (xan-s-cc-inj-fields id1 id2 (at d1 2) (at d2 2) 0 existing adj changed)))
+            (xan-s-cc-pair-step id1 d1 (cdr rest) terms (car ir) (cdr ir)))
+          (xan-s-cc-pair-step id1 d1 (cdr rest) terms adj changed))
+        ;; Otherwise check congruence
+        (let ((ar (xan-s-cc-args-proofs (at d1 2) (at d2 2) adj nil)))
+          (if (car ar)
+            (xan-s-cc-pair-step id1 d1 (cdr rest) terms
+              (xan-s-adj-add adj id1 id2 (list 'congr (cdr ar))) t)
+            (xan-s-cc-pair-step id1 d1 (cdr rest) terms adj changed)))))))
 
-(def xan-s-cc-round (tids terms adj changed)
-  (if (null tids)
+(def xan-s-cc-round-bucket (tids terms adj changed)
+  (if (or (null tids) (null (cdr tids)))
     (cons adj changed)
     (let* ((id1 (car tids))
            (d1 (get terms id1))
            (pr (xan-s-cc-pair-step id1 d1 (cdr tids) terms adj changed)))
-      (xan-s-cc-round (cdr tids) terms (car pr) (cdr pr)))))
+      (xan-s-cc-round-bucket (cdr tids) terms (car pr) (cdr pr)))))
 
-(def xan-s-cc-saturate (tids terms adj rounds)
-  (if (fx<= rounds 0)
+(def xan-s-cc-round-buckets (buckets terms adj changed)
+  (if (null buckets)
+    (cons adj changed)
+    (let ((br (xan-s-cc-round-bucket (car buckets) terms adj changed)))
+      (xan-s-cc-round-buckets (cdr buckets) terms (car br) (cdr br)))))
+
+(def xan-s-cc-saturate-buckets (buckets terms adj rounds)
+  (if (or (null buckets) (fx<= rounds 0))
     adj
-    (let ((r (xan-s-cc-round tids terms adj nil)))
+    (let ((r (xan-s-cc-round-buckets buckets terms adj nil)))
       (if (null (cdr r))
         (car r)
-        (xan-s-cc-saturate tids terms (car r) (fx- rounds 1))))))
+        (xan-s-cc-saturate-buckets buckets terms (car r) (fx- rounds 1))))))
+
+(def xan-s-cc-saturate (tids terms adj rounds)
+  (xan-s-cc-saturate-buckets (xan-s-cc-build-buckets tids terms) terms adj rounds))
 
 (def xan-s-cc-check-tne (hyps-tne adj)
   (if (null hyps-tne)
@@ -3560,11 +3597,16 @@
             (xan-s-cc-check-disjoint-inner id1 (cdr rest) terms adj)))
         (xan-s-cc-check-disjoint-inner id1 (cdr rest) terms adj)))))
 
-(def xan-s-cc-check-disjoint (tids terms adj)
-  (if (null tids)
+(def xan-s-cc-check-disjoint-list (tids terms adj)
+  (if (or (null tids) (null (cdr tids)))
     nil
     (let ((r (xan-s-cc-check-disjoint-inner (car tids) (cdr tids) terms adj)))
-      (if (not (null r)) r (xan-s-cc-check-disjoint (cdr tids) terms adj)))))
+      (if (not (null r)) r (xan-s-cc-check-disjoint-list (cdr tids) terms adj)))))
+
+(def xan-s-cc-check-disjoint (tids terms adj)
+  (if (fx= (len adj) 0)
+    nil
+    (xan-s-cc-check-disjoint-list (map-keys adj) terms adj)))
 
 ;; Collect connected int pairs from CC to bridge into LIA
 (def xan-s-cc-collect-int-eqs-inner (id1 rest terms adj acc)
@@ -3578,14 +3620,19 @@
             (xan-s-cc-collect-int-eqs-inner id1 (cdr rest) terms adj acc)))
         (xan-s-cc-collect-int-eqs-inner id1 (cdr rest) terms adj acc)))))
 
-(def xan-s-cc-collect-int-eqs (tids terms adj acc)
-  (if (null tids)
+(def xan-s-cc-collect-int-eqs-list (tids terms adj acc)
+  (if (or (null tids) (null (cdr tids)))
     acc
     (let ((id1 (car tids)))
       (if (xan-term-is-int-p id1 terms)
-        (xan-s-cc-collect-int-eqs (cdr tids) terms adj
+        (xan-s-cc-collect-int-eqs-list (cdr tids) terms adj
           (xan-s-cc-collect-int-eqs-inner id1 (cdr tids) terms adj acc))
-        (xan-s-cc-collect-int-eqs (cdr tids) terms adj acc)))))
+        (xan-s-cc-collect-int-eqs-list (cdr tids) terms adj acc)))))
+
+(def xan-s-cc-collect-int-eqs (tids terms adj acc)
+  (if (fx= (len adj) 0)
+    acc
+    (xan-s-cc-collect-int-eqs-list (map-keys adj) terms adj acc)))
 
 ;; --- 4b. Certifying CG / Fourier-Motzkin / McCormick / Fdiv / Poly / B&B LIA Solver ---
 
@@ -3599,7 +3646,7 @@
          (nbank (put bank bn lin)))
     (vec nbank (fx+ bn 1) (cons step srev) (cons (cons bn lin) act) lim)))
 
-(def xan-s-load-hyps (hyps idx bank act-rev)
+(def xan-s-load-hyps (hyps idx (bank !map) act-rev)
   (if (null hyps)
     (vec bank idx nil (reverse act-rev) 6000)
     (let ((h (car hyps)))
@@ -3703,24 +3750,29 @@
                     (cons (list 'div idx g) srev) (cons (cons bn nlin) out-act)))))
              (xan-s-gcd-norm-loop (cdr act) bank bn srev (cons item out-act)))))))))
 
-(def xan-s-coeffs-key-loop (cs acc)
+(def xan-lin-neg-coeffs (cs acc)
   (if (null cs)
-    (bytes-concat (reverse acc))
+    (reverse acc)
     (let ((p (car cs)))
-      (xan-s-coeffs-key-loop (cdr cs) (cons (cat (str (car p)) ":" (str (cdr p)) ";") acc)))))
+      (xan-lin-neg-coeffs (cdr cs) (cons (cons (car p) (- 0 (cdr p))) acc)))))
 
-(def xan-s-dedup-active-loop (act best-map key-order)
+;; Deduplicate by structural coeff-alist key + instant 1-step opposite-sign contradiction check
+(def xan-s-dedup-active-loop (act (best-map !map) key-order)
   (if (null act)
-    (xan-s-dedup-collect key-order best-map nil)
+    (cons nil (xan-s-dedup-collect key-order best-map nil))
     (let* ((item (car act))
            (lin (cdr item))
-           (k (xan-s-coeffs-key-loop (cdr lin) nil)))
-      (if (has best-map k)
-        (let ((prev (get best-map k)))
-          (if (> (car lin) (car (cdr prev)))
-            (xan-s-dedup-active-loop (cdr act) (put best-map k item) key-order)
-            (xan-s-dedup-active-loop (cdr act) best-map key-order)))
-        (xan-s-dedup-active-loop (cdr act) (put best-map k item) (cons k key-order))))))
+           (cs (cdr lin))
+           (neg-cs (xan-lin-neg-coeffs cs nil))
+           (opp (get best-map neg-cs)))
+      (if (and (not (null opp)) (> (+ (car lin) (car (cdr opp))) 0))
+        (cons (cons item opp) nil)
+        (let ((prev (get best-map cs)))
+          (if (not (null prev))
+            (if (> (car lin) (car (cdr prev)))
+              (xan-s-dedup-active-loop (cdr act) (put best-map cs item) key-order)
+              (xan-s-dedup-active-loop (cdr act) best-map key-order))
+            (xan-s-dedup-active-loop (cdr act) (put best-map cs item) (cons cs key-order))))))))
 
 (def xan-s-dedup-collect (keys best-map acc)
   (if (null keys)
@@ -3732,13 +3784,22 @@
   (let ((nr (xan-s-gcd-norm-loop (at st 3) (at st 0) (at st 1) (at st 2) nil)))
     (if (not (null (at nr 0)))
       (cons (at nr 0) (vec (at nr 1) (at nr 2) (at nr 3) nil (at st 4)))
-      (let ((dact (xan-s-dedup-active-loop (at nr 4) (map) nil)))
-        (cons nil (vec (at nr 1) (at nr 2) (at nr 3) dact (at st 4)))))))
+      (let ((dr (xan-s-dedup-active-loop (at nr 4) (map) nil)))
+        (if (not (null (car dr)))
+          (let* ((pair (car dr))
+                 (it1 (car pair))
+                 (it2 (cdr pair))
+                 (bn (at nr 2))
+                 (c-lin (xan-lin-const (+ (car (cdr it1)) (car (cdr it2)))))
+                 (step (list 'comb (list (cons (car it1) 1) (cons (car it2) 1))))
+                 (nbank (put (at nr 1) bn c-lin)))
+            (cons bn (vec nbank (fx+ bn 1) (cons step (at nr 3)) nil (at st 4))))
+          (cons nil (vec (at nr 1) (at nr 2) (at nr 3) (cdr dr) (at st 4))))))))
 
 ;; Collect tightest unit single-var bounds from active:
 ;; lo-map: v -> (cons k idx) meaning -v + k <= 0 (v >= k)
 ;; hi-map: v -> (cons k idx) meaning  v + k <= 0 (v <= -k)
-(def xan-s-collect-bounds (act lom him)
+(def xan-s-collect-bounds (act (lom !map) (him !map))
   (if (null act)
     (cons lom him)
     (let* ((item (car act))
@@ -3751,13 +3812,15 @@
               (k (car lin)))
           (cond
             ((= s -1)
-             (if (or (not (has lom v)) (> k (car (get lom v))))
-               (xan-s-collect-bounds (cdr act) (put lom v (cons k idx)) him)
-               (xan-s-collect-bounds (cdr act) lom him)))
+             (let ((old (get lom v)))
+               (if (or (null old) (> k (car old)))
+                 (xan-s-collect-bounds (cdr act) (put lom v (cons k idx)) him)
+                 (xan-s-collect-bounds (cdr act) lom him))))
             ((= s 1)
-             (if (or (not (has him v)) (> k (car (get him v))))
-               (xan-s-collect-bounds (cdr act) lom (put him v (cons k idx)))
-               (xan-s-collect-bounds (cdr act) lom him)))
+             (let ((old (get him v)))
+               (if (or (null old) (> k (car old)))
+                 (xan-s-collect-bounds (cdr act) lom (put him v (cons k idx)))
+                 (xan-s-collect-bounds (cdr act) lom him))))
             (t (xan-s-collect-bounds (cdr act) lom him))))
         (xan-s-collect-bounds (cdr act) lom him)))))
 
@@ -3855,22 +3918,21 @@
         (t
          (xan-s-enrich-nl (cdr tids) all-tids terms lom him st done))))))
 
-;; Polynomial equality shortcut over linear defs + mul terms
+;; Polynomial equality shortcut over linear defs + mul terms (structural HAMT keys, zero string allocs!)
 (def xan-s-find-lin-defs (act seen-map)
-  ;; Build map: opposite-lin-key -> (idx . lin) to find exact equalities
+  ;; Build map: opposite-lin -> (idx . lin) to find exact equalities
   (xan-s-find-eq-pairs act (map) nil))
 
-(def xan-s-find-eq-pairs (act tbl eqs)
+(def xan-s-find-eq-pairs (act (tbl !map) eqs)
   (if (null act)
     eqs
     (let* ((it (car act))
            (lin (cdr it))
            (neg-lin (xan-lin-neg lin))
-           (k (cat (str (car lin)) "|" (xan-s-coeffs-key-loop (cdr lin) nil)))
-           (nk (cat (str (car neg-lin)) "|" (xan-s-coeffs-key-loop (cdr neg-lin) nil))))
-      (if (has tbl nk)
-        (xan-s-find-eq-pairs (cdr act) tbl (cons (cons it (get tbl nk)) eqs))
-        (xan-s-find-eq-pairs (cdr act) (put tbl k it) eqs)))))
+           (hit (get tbl neg-lin)))
+      (if (not (null hit))
+        (xan-s-find-eq-pairs (cdr act) tbl (cons (cons it hit) eqs))
+        (xan-s-find-eq-pairs (cdr act) (put tbl lin it) eqs)))))
 
 (def xan-s-build-poly-defs (eq-pairs mul-tids terms pmap dsteps-rev rounds)
   (if (fx<= rounds 0)
@@ -4050,30 +4112,34 @@
                 (vec (car nr) (cdr nr) eq-trace)
                 (xan-s-elim-unit-eqs (cdr nr) nl-vars (cons (vec v (list pos-it) (list neg-it)) eq-trace) (fx- max-iters 1))))))))))
 
-;; Fourier-Motzkin variable selection (minimum fill-in |pos|*|neg|)
-(def xan-s-count-var-signs (act pcnt ncnt vlist seen)
-  (if (null act)
-    (vec pcnt ncnt vlist)
-    (xan-s-count-coeffs-signs (cdr (cdr (car act))) pcnt ncnt vlist seen (cdr act))))
-
-(def xan-s-count-coeffs-signs (cs pcnt ncnt vlist seen rest-act)
-  (if (null cs)
-    (xan-s-count-var-signs rest-act pcnt ncnt vlist seen)
-    (let* ((p (car cs))
-           (v (car p))
-           (c (cdr p))
-           (vlist1 (if (has seen v) vlist (cons v vlist)))
-           (seen1 (put seen v t))
-           (pcnt1 (if (> c 0) (put pcnt v (fx+ (if (has pcnt v) (get pcnt v) 0) 1)) pcnt))
-           (ncnt1 (if (< c 0) (put ncnt v (fx+ (if (has ncnt v) (get ncnt v) 0) 1)) ncnt)))
-      (xan-s-count-coeffs-signs (cdr cs) pcnt1 ncnt1 vlist1 seen1 rest-act))))
+;; Fourier-Motzkin variable selection (minimum fill-in |pos|*|neg|) with linear !map counters
+(def xan-s-count-signs-fused (act cs (pcnt !map) (ncnt !map) vlist (seen !map))
+  (cond
+    ((not (null cs))
+     (let* ((p (car cs))
+            (v (car p))
+            (c (cdr p))
+            (is-new (not (has seen v)))
+            (vlist1 (if is-new (cons v vlist) vlist))
+            ((seen1 !map) (if is-new (put seen v t) seen))
+            (old-p (if (> c 0) (get pcnt v) nil))
+            ((pcnt1 !map) (if (> c 0) (put pcnt v (fx+ (if (null old-p) 0 old-p) 1)) pcnt))
+            (old-n (if (< c 0) (get ncnt v) nil))
+            ((ncnt1 !map) (if (< c 0) (put ncnt v (fx+ (if (null old-n) 0 old-n) 1)) ncnt)))
+       (xan-s-count-signs-fused act (cdr cs) pcnt1 ncnt1 vlist1 seen1)))
+    ((not (null act))
+     (xan-s-count-signs-fused (cdr act) (cdr (cdr (car act))) pcnt ncnt vlist seen))
+    (t
+     (xan-s-pick-best-var vlist pcnt ncnt nil 0))))
 
 (def xan-s-pick-best-var (vlist pcnt ncnt best-v best-score)
   (if (null vlist)
     best-v
     (let* ((v (car vlist))
-           (pc (if (has pcnt v) (get pcnt v) 0))
-           (nc (if (has ncnt v) (get ncnt v) 0))
+           (pc0 (get pcnt v))
+           (nc0 (get ncnt v))
+           (pc (if (null pc0) 0 pc0))
+           (nc (if (null nc0) 0 nc0))
            (sc (* pc nc)))
       (if (or (null best-v) (< sc best-score))
         (xan-s-pick-best-var (cdr vlist) pcnt ncnt v sc)
@@ -4131,8 +4197,7 @@
       ((null act) (vec 'sat nil st trace))
       ((fx>= (at st 1) (at st 4)) (vec 'budget nil st trace))
       (t
-       (let* ((cv (xan-s-count-var-signs act (map) (map) nil (map)))
-              (v (xan-s-pick-best-var (at cv 2) (at cv 0) (at cv 1) nil 0)))
+       (let ((v (xan-s-count-signs-fused act nil (map) (map) nil (map))))
          (if (null v)
            (vec 'sat nil st trace)
            (let* ((pv (xan-s-part-by-var act v nil nil nil))
@@ -4234,36 +4299,157 @@
              ;; Integer gap! ilo > ihi; split at k = ihi (v <= ihi vs v >= ihi + 1)
              (cons 'gap (cons v ihi)))))))))
 
-;; Top-level certifying refutation search (with B&B split depth limit)
-(def xan-s-refute-lia (hyps-le hyps-teq all-tids terms cc-eqs bb-depth)
+;; Single-pass classification of nonlinear terms:
+;; (vec static-nl-tids dyn-nl-tids has-mul nl-vars)
+(def xan-s-classify-nl-loop (tids terms snl dnl has-mul (nlv !map))
+  (if (null tids)
+    (vec (reverse snl) (reverse dnl) has-mul nlv)
+    (let* ((tid (car tids))
+           (td (get terms tid))
+           (tag (at td 0)))
+      (cond
+        ((eq tag 'mul)
+         (let* ((a (at td 1))
+                (b (at td 2))
+                (snl1 (if (fx= a b) (cons tid snl) snl))
+                ((m1 !map) (put nlv tid t))
+                ((m2 !map) (put m1 a t))
+                ((m3 !map) (put m2 b t)))
+           (xan-s-classify-nl-loop (cdr tids) terms snl1 (cons tid dnl) t m3)))
+        ((eq tag 'fdiv)
+         (let* (((m1 !map) (put nlv tid t))
+                ((m2 !map) (put m1 (at td 1) t))
+                ((m3 !map) (put m2 (at td 2) t)))
+           (xan-s-classify-nl-loop (cdr tids) terms snl (cons tid dnl) has-mul m3)))
+        ((eq tag 'fmod)
+         (let* (((m1 !map) (put nlv tid t))
+                ((m2 !map) (put m1 (at td 1) t))
+                ((m3 !map) (put m2 (at td 2) t)))
+           (xan-s-classify-nl-loop (cdr tids) terms snl dnl has-mul m3)))
+        ((or (eq tag 'fdiv-c) (eq tag 'fmod-c))
+         (xan-s-classify-nl-loop (cdr tids) terms (cons tid snl) dnl has-mul nlv))
+        (t
+         (xan-s-classify-nl-loop (cdr tids) terms snl dnl has-mul nlv))))))
+
+(def xan-s-classify-nl (all-tids terms)
+  (xan-s-classify-nl-loop all-tids terms nil nil nil (map)))
+
+;; Certifying single-pass interval bound propagation for nonlinear terms:
+;; Given active inequalities and current single-var bounds (lom/him), derive tighter
+;; single-var bounds for variables (e.g. from y+z=w or q+r<=K) using exact CG comb/div steps.
+(def xan-s-try-bound-comb (cs target-v c-target lom him acc-w acc-lin)
+  (if (null cs)
+    (cons acc-w acc-lin)
+    (let* ((p (car cs))
+           (u (car p))
+           (cu (cdr p)))
+      (if (fx= u target-v)
+        (xan-s-try-bound-comb (cdr cs) target-v c-target lom him acc-w acc-lin)
+        (let ((b (if (> cu 0) (get lom u) (get him u))))
+          (if (null b)
+            nil
+            (let* ((w (xan-abs cu))
+                   (b-idx (cdr b))
+                   (b-k (car b))
+                   (b-lin (cons b-k (list (cons u (if (> cu 0) -1 1)))))
+                   (nlin (xan-lin-add acc-lin (xan-lin-scale b-lin w))))
+              (xan-s-try-bound-comb (cdr cs) target-v c-target lom him
+                (cons (cons b-idx w) acc-w) nlin))))))))
+
+(def xan-s-prop-one-ineq-vars (cs-rem idx lin lom him st chg)
+  (if (or (null cs-rem) (fx>= (at st 1) (at st 4)))
+    (vec lom him st chg)
+    (let* ((p (car cs-rem))
+           (v (car p))
+           (cv (cdr p))
+           (res (xan-s-try-bound-comb (cdr lin) v cv lom him (list (cons idx 1)) lin)))
+      (if (null res)
+        (xan-s-prop-one-ineq-vars (cdr cs-rem) idx lin lom him st chg)
+        (let* ((wlist (car res))
+               (raw-lin (cdr res))
+               (abs-cv (xan-abs cv))
+               (k-final (if (> abs-cv 1) (xan-ceil-div (car raw-lin) abs-cv) (car raw-lin)))
+               (is-lo (< cv 0))
+               (old-b (if is-lo (get lom v) (get him v))))
+          (if (and (not (null old-b)) (<= k-final (car old-b)))
+            (xan-s-prop-one-ineq-vars (cdr cs-rem) idx lin lom him st chg)
+            (let* ((st1 (xan-s-emit-step st (list 'comb wlist) raw-lin))
+                   (idx1 (fx- (at st1 1) 1))
+                   (st2 (if (> abs-cv 1)
+                          (xan-s-emit-step st1 (list 'div idx1 abs-cv)
+                            (cons k-final (list (cons v (if is-lo -1 1)))))
+                          st1))
+                   (b-idx (fx- (at st2 1) 1))
+                   (lom1 (if is-lo (put lom v (cons k-final b-idx)) lom))
+                   (him1 (if is-lo him (put him v (cons k-final b-idx)))))
+              (xan-s-prop-one-ineq-vars (cdr cs-rem) idx lin lom1 him1 st2 t))))))))
+
+(def xan-s-prop-bounds-pass (act lom him st chg)
+  (if (or (null act) (fx>= (at st 1) (at st 4)))
+    (vec lom him st chg)
+    (let* ((it (car act))
+           (idx (car it))
+           (lin (cdr it))
+           (cs (cdr lin)))
+      ;; Skip single-variable inequalities (already in lom/him) and overly dense inequalities (>32 vars)
+      (if (or (null cs) (null (cdr cs)) (fx> (xan-proper-list-len cs) 32))
+        (xan-s-prop-bounds-pass (cdr act) lom him st chg)
+        (let ((r (xan-s-prop-one-ineq-vars cs idx lin lom him st chg)))
+          (xan-s-prop-bounds-pass (cdr act) (at r 0) (at r 1) (at r 2) (at r 3)))))))
+
+(def xan-s-prop-bounds-rounds (act lom him st rounds)
+  (if (fx<= rounds 0)
+    (vec lom him st)
+    (let ((r (xan-s-prop-bounds-pass act lom him st nil)))
+      (if (null (at r 3))
+        (vec (at r 0) (at r 1) (at r 2))
+        (xan-s-prop-bounds-rounds (reverse act) (at r 0) (at r 1) (at r 2) (fx- rounds 1))))))
+
+;; Top-level certifying refutation search (with B&B split depth limit & preclassified NL info)
+(def xan-s-refute-lia-ex (hyps-le hyps-teq all-tids terms cc-eqs nl-info bb-depth)
   (let* ((st0 (xan-s-load-hyps hyps-le 0 (map) nil))
          (c0 (xan-s-find-contra (at st0 3))))
     (if (not (null c0))
       (list 'cg nil c0)
-      (let* ((st1 (xan-s-inject-cc-eqs cc-eqs st0))
-             (st2 (xan-s-inject-static-nl all-tids all-tids terms st1))
+      (let* ((static-nl (at nl-info 0))
+             (dyn-nl (at nl-info 1))
+             (has-mul (at nl-info 2))
+             (nl-vars (at nl-info 3))
+             (st1 (if (null cc-eqs) st0 (xan-s-inject-cc-eqs cc-eqs st0)))
+             (st2 (if (null static-nl) st1 (xan-s-inject-static-nl static-nl all-tids terms st1)))
              (nr0 (xan-s-norm-and-dedup st2)))
         (if (not (null (car nr0)))
           (list 'cg (reverse (at (cdr nr0) 2)) (car nr0))
-          ;; Round 1 NL enrichment + unit-eq elim + Round 2 NL enrichment
+          ;; Round 1 NL enrichment (only if dyn-nl terms exist) + poly (only if mul terms exist)
           (let* ((st3 (cdr nr0))
-                 (bs0 (xan-s-collect-bounds (at st3 3) (map) (map)))
-                 (er0 (xan-s-enrich-nl all-tids all-tids terms (car bs0) (cdr bs0) st3 (map)))
-                 (nr1 (xan-s-norm-and-dedup (car er0))))
+                 (er0 (if (null dyn-nl)
+                        (cons st3 (map))
+                        (let* ((bs0 (xan-s-collect-bounds (at st3 3) (map) (map)))
+                               (pb0 (xan-s-prop-bounds-rounds (at st3 3) (car bs0) (cdr bs0) st3 6)))
+                          (xan-s-enrich-nl dyn-nl all-tids terms (at pb0 0) (at pb0 1) (at pb0 2) (map)))))
+                 (nr1 (if (fx= (at (car er0) 1) (at st3 1))
+                        (cons nil (car er0))
+                        (xan-s-norm-and-dedup (car er0)))))
             (if (not (null (car nr1)))
               (list 'cg (reverse (at (cdr nr1) 2)) (car nr1))
-              (let ((poly-hit (xan-s-try-poly-contra (at (cdr nr1) 3) all-tids terms (cdr nr1))))
+              (let ((poly-hit (if (null has-mul)
+                                nil
+                                (xan-s-try-poly-contra (at (cdr nr1) 3) dyn-nl terms (cdr nr1)))))
                 (if (not (null poly-hit))
                   poly-hit
-                  (let* ((nl-vars (xan-s-collect-nl-vars all-tids terms (map)))
-                         (ue (xan-s-elim-unit-eqs (cdr nr1) nl-vars nil 40)))
+                  (let ((ue (xan-s-elim-unit-eqs (cdr nr1) nl-vars nil 40)))
                     (if (not (null (at ue 0)))
                       (list 'cg (reverse (at (at ue 1) 2)) (at ue 0))
                       (let* ((st4 (at ue 1))
                              (eq-trace (at ue 2))
-                             (bs1 (xan-s-collect-bounds (at st4 3) (map) (map)))
-                             (er1 (xan-s-enrich-nl all-tids all-tids terms (car bs1) (cdr bs1) st4 (cdr er0)))
-                             (nr2 (xan-s-norm-and-dedup (car er1))))
+                             (nr2 (if (null dyn-nl)
+                                    (cons nil st4)
+                                    (let* ((bs1 (xan-s-collect-bounds (at st4 3) (map) (map)))
+                                           (pb1 (xan-s-prop-bounds-rounds (at st4 3) (car bs1) (cdr bs1) st4 6))
+                                           (er1 (xan-s-enrich-nl dyn-nl all-tids terms (at pb1 0) (at pb1 1) (at pb1 2) (cdr er0))))
+                                      (if (fx= (at (car er1) 1) (at st4 1))
+                                        (cons nil (car er1))
+                                        (xan-s-norm-and-dedup (car er1)))))))
                         (if (not (null (car nr2)))
                           (list 'cg (reverse (at (cdr nr2) 2)) (car nr2))
                           (let ((fmr (xan-s-fm-loop (cdr nr2) eq-trace)))
@@ -4278,15 +4464,18 @@
                                           (lexpr (xan-lin-var gv))
                                           (left-le (xan-lin-add lexpr (xan-lin-const (- 0 gk))))
                                           (right-le (xan-lin-add (xan-lin-neg lexpr) (xan-lin-const (+ gk 1))))
-                                          (lcert (xan-s-refute-lia (cons left-le hyps-le) hyps-teq all-tids terms cc-eqs (fx+ bb-depth 1))))
+                                          (lcert (xan-s-refute-lia-ex (cons left-le hyps-le) hyps-teq all-tids terms cc-eqs nl-info (fx+ bb-depth 1))))
                                      (if (null lcert)
                                        nil
-                                       (let ((rcert (xan-s-refute-lia (cons right-le hyps-le) hyps-teq all-tids terms cc-eqs (fx+ bb-depth 1))))
+                                       (let ((rcert (xan-s-refute-lia-ex (cons right-le hyps-le) hyps-teq all-tids terms cc-eqs nl-info (fx+ bb-depth 1))))
                                          (if (null rcert)
                                            nil
                                            (list 'split lexpr gk lcert rcert)))))
                                    nil)))
                               (t nil))))))))))))))))
+
+(def xan-s-refute-lia (hyps-le hyps-teq all-tids terms cc-eqs bb-depth)
+  (xan-s-refute-lia-ex hyps-le hyps-teq all-tids terms cc-eqs (xan-s-classify-nl all-tids terms) bb-depth))
 
 ;; Full VC Refuter: CC + Vector Read-Over-Write + LIA + Mandatory Kernel Gate
 (def xan-s-collect-tids-loop (i n acc)
@@ -4294,11 +4483,14 @@
     (reverse acc)
     (xan-s-collect-tids-loop (fx+ i 1) n (cons i acc))))
 
-(def xan-s-prove-lia-only (hyps-le hyps-teq all-tids terms)
-  (let ((cert (xan-s-refute-lia hyps-le hyps-teq all-tids terms nil 0)))
+(def xan-s-prove-lia-only-ex (hyps-le hyps-teq all-tids terms nl-info)
+  (let ((cert (xan-s-refute-lia-ex hyps-le hyps-teq all-tids terms nil nl-info 0)))
     (if (and (not (null cert)) (xan-k-check-refutation hyps-le hyps-teq nil terms cert 0))
       cert
       nil)))
+
+(def xan-s-prove-lia-only (hyps-le hyps-teq all-tids terms)
+  (xan-s-prove-lia-only-ex hyps-le hyps-teq all-tids terms (xan-s-classify-nl all-tids terms)))
 
 (def xan-s-find-vlen-id (tids terms v)
   (if (null tids)
@@ -4356,39 +4548,85 @@
             (t (xan-s-cc-add-vec-axioms (cdr tids) all-tids hyps-le hyps-teq terms adj))))
         (xan-s-cc-add-vec-axioms (cdr tids) all-tids hyps-le hyps-teq terms adj)))))
 
-;; Propagate LIA-proved equalities between int terms into CC (for congruence on app args!)
-(def xan-s-cc-add-lia-eqs-inner (id1 rest hyps-le hyps-teq all-tids terms adj)
-  (if (null rest)
-    adj
-    (let ((id2 (car rest)))
-      (if (and (xan-term-is-int-p id2 terms) (null (xan-s-cc-find-proof adj id1 id2)))
-        (let ((clt (xan-s-prove-lia-only (cons (xan-lin-add (xan-lin-sub (xan-lin-var id1) (xan-lin-var id2)) (xan-lin-const 1)) hyps-le) hyps-teq all-tids terms)))
-          (if (null clt)
-            (xan-s-cc-add-lia-eqs-inner id1 (cdr rest) hyps-le hyps-teq all-tids terms adj)
-            (let ((cgt (xan-s-prove-lia-only (cons (xan-lin-add (xan-lin-sub (xan-lin-var id2) (xan-lin-var id1)) (xan-lin-const 1)) hyps-le) hyps-teq all-tids terms)))
-              (if (null cgt)
-                (xan-s-cc-add-lia-eqs-inner id1 (cdr rest) hyps-le hyps-teq all-tids terms adj)
-                (xan-s-cc-add-lia-eqs-inner id1 (cdr rest) hyps-le hyps-teq all-tids terms
-                  (xan-s-adj-add adj id1 id2 (list 'lia-eq clt cgt)))))))
-        (xan-s-cc-add-lia-eqs-inner id1 (cdr rest) hyps-le hyps-teq all-tids terms adj)))))
+;; Collect CC-relevant int terms (args of repeated-op app terms, hyps-tne int endpoints, or int nodes already in adj).
+;; Any int term outside this set has degree 0 in adj, no tne, and no repeated-op app parent, so Nelson-Oppen LIA->CC
+;; propagation on it can never trigger congr, ctor-inj, ctor-disjoint, or teq-contra.
+(def xan-s-add-int-args (args terms (m !map)) -> !map
+  (if (null args)
+    m
+    (let ((a (car args)))
+      (if (xan-term-is-int-p a terms)
+        (xan-s-add-int-args (cdr args) terms (put m a t))
+        (xan-s-add-int-args (cdr args) terms m)))))
 
-(def xan-s-cc-add-lia-eqs (tids all-tids hyps-le hyps-teq terms adj)
-  (if (or (null tids) (fx> (xan-proper-list-len all-tids) 48))
-    adj
-    (let ((id1 (car tids)))
-      (if (xan-term-is-int-p id1 terms)
-        (xan-s-cc-add-lia-eqs (cdr tids) all-tids hyps-le hyps-teq terms
-          (xan-s-cc-add-lia-eqs-inner id1 (cdr tids) hyps-le hyps-teq all-tids terms adj))
-        (xan-s-cc-add-lia-eqs (cdr tids) all-tids hyps-le hyps-teq terms adj)))))
+(def xan-s-add-bucket-int-args (tids terms (m !map)) -> !map
+  (if (null tids)
+    m
+    (let ((td (get terms (car tids))))
+      (xan-s-add-bucket-int-args (cdr tids) terms (xan-s-add-int-args (at td 2) terms m)))))
+
+(def xan-s-add-buckets-int-args (buckets terms (m !map)) -> !map
+  (if (null buckets)
+    m
+    (xan-s-add-buckets-int-args (cdr buckets) terms (xan-s-add-bucket-int-args (car buckets) terms m))))
+
+(def xan-s-add-tne-ints (hyps-tne terms (m !map)) -> !map
+  (if (null hyps-tne)
+    m
+    (let* ((p (car hyps-tne))
+           (a (car p))
+           (b (cdr p))
+           ((m1 !map) (if (xan-term-is-int-p a terms) (put m a t) m))
+           ((m2 !map) (if (xan-term-is-int-p b terms) (put m1 b t) m1)))
+      (xan-s-add-tne-ints (cdr hyps-tne) terms m2))))
+
+(def xan-s-add-adj-ints (ks terms (m !map)) -> !map
+  (if (null ks)
+    m
+    (let ((k (car ks)))
+      (if (xan-term-is-int-p k terms)
+        (xan-s-add-adj-ints (cdr ks) terms (put m k t))
+        (xan-s-add-adj-ints (cdr ks) terms m)))))
+
+(def xan-s-cc-relevant-ints (buckets hyps-tne adj terms)
+  (let* (((m0 !map) (xan-s-add-buckets-int-args buckets terms (map)))
+         ((m1 !map) (xan-s-add-tne-ints hyps-tne terms m0))
+         ((m2 !map) (if (fx= (len adj) 0) m1 (xan-s-add-adj-ints (map-keys adj) terms m1))))
+    (map-keys m2)))
+
+;; Propagate LIA-proved equalities between CC-relevant int terms into CC (for congruence on app args!)
+;; Returns (cons changed-p adj)
+(def xan-s-cc-add-lia-eqs-inner (id1 rest hyps-le hyps-teq all-tids terms nl-info adj chg)
+  (if (null rest)
+    (cons chg adj)
+    (let ((id2 (car rest)))
+      (if (null (xan-s-cc-find-proof adj id1 id2))
+        (let ((clt (xan-s-prove-lia-only-ex (cons (xan-lin-add (xan-lin-sub (xan-lin-var id1) (xan-lin-var id2)) (xan-lin-const 1)) hyps-le) hyps-teq all-tids terms nl-info)))
+          (if (null clt)
+            (xan-s-cc-add-lia-eqs-inner id1 (cdr rest) hyps-le hyps-teq all-tids terms nl-info adj chg)
+            (let ((cgt (xan-s-prove-lia-only-ex (cons (xan-lin-add (xan-lin-sub (xan-lin-var id2) (xan-lin-var id1)) (xan-lin-const 1)) hyps-le) hyps-teq all-tids terms nl-info)))
+              (if (null cgt)
+                (xan-s-cc-add-lia-eqs-inner id1 (cdr rest) hyps-le hyps-teq all-tids terms nl-info adj chg)
+                (xan-s-cc-add-lia-eqs-inner id1 (cdr rest) hyps-le hyps-teq all-tids terms nl-info
+                  (xan-s-adj-add adj id1 id2 (list 'lia-eq clt cgt)) t)))))
+        (xan-s-cc-add-lia-eqs-inner id1 (cdr rest) hyps-le hyps-teq all-tids terms nl-info adj chg)))))
+
+(def xan-s-cc-add-lia-eqs-loop (tids all-tids hyps-le hyps-teq terms nl-info adj chg)
+  (if (or (null tids) (null (cdr tids)))
+    (cons chg adj)
+    (let ((r (xan-s-cc-add-lia-eqs-inner (car tids) (cdr tids) hyps-le hyps-teq all-tids terms nl-info adj chg)))
+      (xan-s-cc-add-lia-eqs-loop (cdr tids) all-tids hyps-le hyps-teq terms nl-info (cdr r) (car r)))))
 
 ;; MANDATORY KERNEL-GATED REFUTATION ENTRYPOINT
 ;; Returns (cons 'ok cert) | (cons 'kernel-err msg) | (cons 'unproved nil)
-(def xan-prove-refutation (hyps-le hyps-teq hyps-tne next-id terms)
+(def xan-prove-refutation-core (hyps-le hyps-teq hyps-tne next-id terms)
   (let* ((all-tids (xan-s-collect-tids-loop 0 next-id nil))
+         (nl-info (xan-s-classify-nl all-tids terms))
+         (buckets (xan-s-cc-build-buckets all-tids terms))
          (adj0 (xan-s-cc-init-hyps hyps-teq (map)))
          (adj1 (xan-s-cc-add-struct-projs all-tids terms adj0))
          (adj2 (xan-s-cc-add-vec-axioms all-tids all-tids hyps-le hyps-teq terms adj1))
-         (adj3 (xan-s-cc-saturate all-tids terms adj2 5))
+         (adj3 (xan-s-cc-saturate-buckets buckets terms adj2 5))
          (cc-hit (or (xan-s-cc-check-tne hyps-tne adj3)
                      (xan-s-cc-check-disjoint all-tids terms adj3))))
     (if (not (null cc-hit))
@@ -4396,29 +4634,41 @@
         (cons 'ok cc-hit)
         (cons 'kernel-err "Internal kernel rejection on CC certificate"))
       (let* ((cc-eqs (xan-s-cc-collect-int-eqs all-tids terms adj3 nil))
-             (lia-cert (xan-s-refute-lia hyps-le hyps-teq all-tids terms cc-eqs 0)))
+             (lia-cert (xan-s-refute-lia-ex hyps-le hyps-teq all-tids terms cc-eqs nl-info 0)))
         (if (not (null lia-cert))
           (if (xan-k-check-refutation hyps-le hyps-teq hyps-tne terms lia-cert 0)
             (cons 'ok lia-cert)
             (cons 'kernel-err "Internal kernel rejection on LIA certificate"))
           ;; Nelson-Oppen LIA -> CC -> LIA equality propagation round (always kernel-checked!)
-          (let* ((adj4 (xan-s-cc-add-lia-eqs all-tids all-tids hyps-le hyps-teq terms adj3))
-                 (adj5 (xan-s-cc-saturate all-tids terms adj4 4))
-                 (cc-hit2 (or (xan-s-cc-check-tne hyps-tne adj5)
-                              (xan-s-cc-check-disjoint all-tids terms adj5))))
-            (if (not (null cc-hit2))
-              (if (xan-k-check-refutation hyps-le hyps-teq hyps-tne terms cc-hit2 0)
-                (cons 'ok cc-hit2)
-                (cons 'kernel-err "Internal kernel rejection on NO-CC certificate"))
-              (let* ((cc-eqs2 (xan-s-cc-collect-int-eqs all-tids terms adj5 nil))
-                     (lia-cert2 (if (null cc-eqs2) nil
-                                  (xan-s-refute-lia hyps-le hyps-teq all-tids terms cc-eqs2 0))))
-                (cond
-                  ((null lia-cert2) (cons 'unproved nil))
-                  ((xan-k-check-refutation hyps-le hyps-teq hyps-tne terms lia-cert2 0)
-                   (cons 'ok lia-cert2))
-                  (t
-                   (cons 'kernel-err "Internal kernel rejection on NO-LIA certificate")))))))))))
+          (let ((cc-ints (if (fx> next-id 48)
+                           nil
+                           (xan-s-cc-relevant-ints buckets hyps-tne adj3 terms))))
+            (if (or (null cc-ints) (null (cdr cc-ints)))
+              (cons 'unproved nil)
+              (let ((no-r (xan-s-cc-add-lia-eqs-loop cc-ints all-tids hyps-le hyps-teq terms nl-info adj3 nil)))
+                (if (null (car no-r))
+                  (cons 'unproved nil)
+                  (let* ((adj4 (cdr no-r))
+                         (adj5 (xan-s-cc-saturate-buckets buckets terms adj4 4))
+                         (cc-hit2 (or (xan-s-cc-check-tne hyps-tne adj5)
+                                      (xan-s-cc-check-disjoint all-tids terms adj5))))
+                    (if (not (null cc-hit2))
+                      (if (xan-k-check-refutation hyps-le hyps-teq hyps-tne terms cc-hit2 0)
+                        (cons 'ok cc-hit2)
+                        (cons 'kernel-err "Internal kernel rejection on NO-CC certificate"))
+                      (let* ((cc-eqs2 (xan-s-cc-collect-int-eqs all-tids terms adj5 nil))
+                             (lia-cert2 (if (null cc-eqs2) nil
+                                          (xan-s-refute-lia-ex hyps-le hyps-teq all-tids terms cc-eqs2 nl-info 0))))
+                        (cond
+                          ((null lia-cert2) (cons 'unproved nil))
+                          ((xan-k-check-refutation hyps-le hyps-teq hyps-tne terms lia-cert2 0)
+                           (cons 'ok lia-cert2))
+                          (t
+                           (cons 'kernel-err "Internal kernel rejection on NO-LIA certificate")))))))))))))))
+
+(def xan-prove-refutation (hyps-le hyps-teq hyps-tne next-id terms)
+  (with-arena
+    (xan-prove-refutation-core hyps-le hyps-teq hyps-tne next-id terms)))
 
 ;;; ============================================================================
 ;;; Section 5: Symbolic VC Generator (Contracts, Safety, Termination & Laws)
@@ -7474,7 +7724,21 @@
              "  (ensures (and (>= result 0) (<= result 1000000)))\n"
              "  (match a\n"
              "    (Z (match b (Z 0) ((S b1) (let ((r (+ 1 (nat-lex (Z) b1)))) (if (> r 1000000) 1000000 r)))))\n"
-             "    ((S a1) (let ((r (+ 1 (nat-lex a1 (S b))))) (if (> r 1000000) 1000000 r)))))\n"))
+             "    ((S a1) (let ((r (+ 1 (nat-lex a1 (S b))))) (if (> r 1000000) 1000000 r)))))\n"
+             "(data Wrap7 (WLeaf (v i64)) (W1 (x Wrap7)) (W2 (x Wrap7)) (W3 (x Wrap7))\n"
+             "            (W4 (x Wrap7)) (W5 (x Wrap7)) (W6 (x Wrap7)) (W7 (x Wrap7)))\n"
+             "(def deep-adt-congr ((a Wrap7) (b Wrap7)) -> i64\n"
+             "  (requires (equal a b))\n"
+             "  (ensures (equal (W7 (W6 (W5 (W4 (W3 (W2 (W1 a)))))))\n"
+             "                  (W7 (W6 (W5 (W4 (W3 (W2 (W1 b)))))))))\n"
+             "  0)\n"
+             "(def nl-rsum14 ((v1 i64) (v2 i64) (v3 i64) (v4 i64) (v5 i64) (v6 i64) (v7 i64)\n"
+             "                (v8 i64) (v9 i64) (v10 i64) (v11 i64) (v12 i64) (v13 i64) (v14 i64)) -> i64\n"
+             "  (requires (and (>= v1 0) (>= v2 0) (>= v3 0) (>= v4 0) (>= v5 0) (>= v6 0) (>= v7 0)\n"
+             "                 (>= v8 0) (>= v9 0) (>= v10 0) (>= v11 0) (>= v12 0) (>= v13 0) (>= v14 0)\n"
+             "                 (<= (+ v1 (+ v2 (+ v3 (+ v4 (+ v5 (+ v6 (+ v7 (+ v8 (+ v9 (+ v10 (+ v11 (+ v12 (+ v13 v14))))))))))))) 5)))\n"
+             "  (ensures (<= (* v1 v2) 25))\n"
+             "  (* v1 v2))\n"))
          (r (xan-verify-source src))
          (bad-recs
            (list

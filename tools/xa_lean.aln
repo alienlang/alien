@@ -215,11 +215,14 @@
      (xal-match-at-loop hay pos needle (fx+ j 1) nlen))
     (t nil)))
 
-(def xal-str-contains-loop (hay pos maxpos needle nlen)
-  (cond
-    ((fx> pos maxpos) nil)
-    ((xal-match-at-loop hay pos needle 0 nlen) t)
-    (t (xal-str-contains-loop hay (fx+ pos 1) maxpos needle nlen))))
+(def xal-str-contains-loop (hay pos maxpos needle nlen b0)
+  (if (fx> pos maxpos)
+    nil
+    (let ((hit (bytes-find-byte hay pos b0)))
+      (cond
+        ((or (fx< hit 0) (fx> hit maxpos)) nil)
+        ((xal-match-at-loop hay hit needle 1 nlen) t)
+        (t (xal-str-contains-loop hay (fx+ hit 1) maxpos needle nlen b0))))))
 
 (def xal-str-contains-p (hay needle)
   (let ((hlen (len hay))
@@ -227,7 +230,7 @@
     (cond
       ((fx= nlen 0) t)
       ((fx< hlen nlen) nil)
-      (t (xal-str-contains-loop hay 0 (fx- hlen nlen) needle nlen)))))
+      (t (xal-str-contains-loop hay 0 (fx- hlen nlen) needle nlen (at needle 0))))))
 
 (def xal-str-starts-with-p (s pfx)
   (let ((slen (len s))
@@ -1218,88 +1221,92 @@
     allowed
     (xal-allow-data-variants (cdr vs) (put allowed (at (car vs) 0) t))))
 
-(def xal-collect-allowed-ops-loop (forms tmap allowed effects)
+(def xal-collect-allowed-ops-loop (forms tmap allowed effects parsed)
   (if (null forms)
-    (cons allowed effects)
+    (vec allowed effects (reverse parsed))
     (let* ((f (car forms))
            (drec (xal-parse-defun-form-with f tmap))
            (srec (if (null drec) (xal-parse-defstruct-form-with f tmap) nil))
            (darec (if (and (null drec) (null srec)) (xal-parse-data-form f) nil)))
       (cond
         ((not (null drec))
-         (if (eq (at drec 9) 'effect)
-           (xal-collect-allowed-ops-loop (cdr forms) tmap allowed
-             (put effects (at drec 0) (at drec 11)))
-           (xal-collect-allowed-ops-loop (cdr forms) tmap
-             (put allowed (at drec 0) t) effects)))
+         (let ((pitem (vec 'defun f drec)))
+           (if (eq (at drec 9) 'effect)
+             (xal-collect-allowed-ops-loop (cdr forms) tmap allowed
+               (put effects (at drec 0) (at drec 11)) (cons pitem parsed))
+             (xal-collect-allowed-ops-loop (cdr forms) tmap
+               (put allowed (at drec 0) t) effects (cons pitem parsed)))))
         ((not (null srec))
          (let* ((sn (at srec 0))
                 (m1 (put allowed (xal-struct-op-sym-make sn) t))
                 (m2 (put m1 (xal-struct-op-sym-pred sn) t))
                 (m3 (xal-allow-struct-fields sn (at srec 1) m2)))
-           (xal-collect-allowed-ops-loop (cdr forms) tmap m3 effects)))
+           (xal-collect-allowed-ops-loop (cdr forms) tmap m3 effects (cons (vec 'struct f srec) parsed))))
         ((not (null darec))
          (xal-collect-allowed-ops-loop (cdr forms) tmap
-           (xal-allow-data-variants (at darec 1) allowed) effects))
+           (xal-allow-data-variants (at darec 1) allowed) effects (cons (vec 'data f darec) parsed)))
         (t
-         (xal-collect-allowed-ops-loop (cdr forms) tmap allowed effects))))))
+         (xal-collect-allowed-ops-loop (cdr forms) tmap allowed effects (cons (vec 'other f nil) parsed)))))))
 
-(def xal-collect-vmap-loop (forms (acc !map)) -> !map
-  (if (null forms)
+(def xal-collect-vmap-from-parsed (parsed (acc !map)) -> !map
+  (if (null parsed)
     acc
-    (let ((darec (xal-parse-data-form (car forms))))
-      (if (null darec)
-        (xal-collect-vmap-loop (cdr forms) acc)
-        (xal-collect-vmap-loop (cdr forms)
-          (xal-reg-variants-loop (at darec 0) (at darec 1) (at darec 2) acc))))))
+    (let ((it (car parsed)))
+      (if (eq (at it 0) 'data)
+        (let ((darec (at it 2)))
+          (xal-collect-vmap-from-parsed (cdr parsed)
+            (xal-reg-variants-loop (at darec 0) (at darec 1) (at darec 2) acc)))
+        (xal-collect-vmap-from-parsed (cdr parsed) acc)))))
 
-(def xal-verify-purity-with-allowed (forms tmap allowed effects vmap)
-  (if (null forms)
+(def xal-verify-purity-with-parsed (parsed tmap allowed effects vmap)
+  (if (null parsed)
     (cons t nil)
-    (let ((f (car forms)))
-      (if (not (pairp f))
-        (if (or (vecp f) (symbolp f))
-          (xal-let-ok ((res (xal-check-expr-pure-loop (list (cons f (map))) "top-level" allowed effects vmap tmap)))
-            (xal-verify-purity-with-allowed (cdr forms) tmap allowed effects vmap))
-          (xal-verify-purity-with-allowed (cdr forms) tmap allowed effects vmap))
-        (let ((hd (car f))
-              (drec (xal-parse-defun-form-with f tmap)))
-          (cond
-            ((xal-impure-op-p hd)
-             (cons nil (cat "purity violation at top level: forbidden impure form ("
-                            (str hd) " ...)")))
-            ((eq hd 'export)
-             (xal-verify-purity-with-allowed (cdr forms) tmap allowed effects vmap))
-            ((not (null drec))
-             (cond
-               ((not (null (at drec 10))) (cons nil (at drec 10)))
-               ((eq (at drec 9) 'effect)
-                (xal-verify-purity-with-allowed (cdr forms) tmap allowed effects vmap))
-               (t
-                (let* ((fname (str (at drec 0)))
-                       (bnd0 (xal-pure-add-syms (at drec 1) (map)))
-                       (ens-bnd (put bnd0 'result t))
-                       (stk0 (xal-pure-push (reverse (at drec 2)) bnd0 nil))
-                       (stk1 (xal-pure-push (reverse (at drec 8)) bnd0 stk0))
-                       (stk2 (xal-pure-push (reverse (at drec 7)) ens-bnd stk1))
-                       (stk3 (xal-pure-push (reverse (at drec 6)) bnd0 stk2)))
-                  (xal-let-ok ((res (xal-check-expr-pure-loop stk3 (cat "defun " fname) allowed effects vmap tmap)))
-                    (xal-verify-purity-with-allowed (cdr forms) tmap allowed effects vmap))))))
-            ((not (null (xal-parse-defstruct-form-with f tmap)))
-             (xal-verify-purity-with-allowed (cdr forms) tmap allowed effects vmap))
-            ((not (null (xal-parse-data-form f)))
-             (xal-verify-purity-with-allowed (cdr forms) tmap allowed effects vmap))
-            ((or (eq hd 'law) (eq hd 'bidi-law) (eq hd 'verify-theorem))
-             (if (xal-law-form-valid-p f)
-               (let* ((lname (str (cadr f)))
-                      (lbnd (xal-pure-add-syms (nth 2 f) (map)))
-                      (stk0 (xal-pure-push (list (nth 4 f) (nth 3 f)) lbnd nil)))
-                 (xal-let-ok ((res (xal-check-expr-pure-loop stk0 (cat "law " lname) allowed effects vmap tmap)))
-                   (xal-verify-purity-with-allowed (cdr forms) tmap allowed effects vmap)))
-               (xal-malformed-law f)))
-            (t
-             (xal-let-ok ((res (xal-check-expr-pure-loop (list (cons f (map))) "top-level" allowed effects vmap tmap)))
-               (xal-verify-purity-with-allowed (cdr forms) tmap allowed effects vmap)))))))))
+    (let* ((it (car parsed))
+           (tag (at it 0))
+           (f (at it 1)))
+      (cond
+        ((eq tag 'defun)
+         (let ((drec (at it 2)))
+           (cond
+             ((not (null (at drec 10))) (cons nil (at drec 10)))
+             ((eq (at drec 9) 'effect)
+              (xal-verify-purity-with-parsed (cdr parsed) tmap allowed effects vmap))
+             (t
+              (let* ((fname (str (at drec 0)))
+                     (bnd0 (xal-pure-add-syms (at drec 1) (map)))
+                     (ens-bnd (put bnd0 'result t))
+                     (stk0 (xal-pure-push (reverse (at drec 2)) bnd0 nil))
+                     (stk1 (xal-pure-push (reverse (at drec 8)) bnd0 stk0))
+                     (stk2 (xal-pure-push (reverse (at drec 7)) ens-bnd stk1))
+                     (stk3 (xal-pure-push (reverse (at drec 6)) bnd0 stk2)))
+                (xal-let-ok ((res (xal-check-expr-pure-loop stk3 (cat "defun " fname) allowed effects vmap tmap)))
+                  (xal-verify-purity-with-parsed (cdr parsed) tmap allowed effects vmap)))))))
+        ((or (eq tag 'struct) (eq tag 'data))
+         (xal-verify-purity-with-parsed (cdr parsed) tmap allowed effects vmap))
+        ((not (pairp f))
+         (if (or (vecp f) (symbolp f))
+           (xal-let-ok ((res (xal-check-expr-pure-loop (list (cons f (map))) "top-level" allowed effects vmap tmap)))
+             (xal-verify-purity-with-parsed (cdr parsed) tmap allowed effects vmap))
+           (xal-verify-purity-with-parsed (cdr parsed) tmap allowed effects vmap)))
+        (t
+         (let ((hd (car f)))
+           (cond
+             ((xal-impure-op-p hd)
+              (cons nil (cat "purity violation at top level: forbidden impure form ("
+                             (str hd) " ...)")))
+             ((eq hd 'export)
+              (xal-verify-purity-with-parsed (cdr parsed) tmap allowed effects vmap))
+             ((or (eq hd 'law) (eq hd 'bidi-law) (eq hd 'verify-theorem))
+              (if (xal-law-form-valid-p f)
+                (let* ((lname (str (cadr f)))
+                       (lbnd (xal-pure-add-syms (nth 2 f) (map)))
+                       (stk0 (xal-pure-push (list (nth 4 f) (nth 3 f)) lbnd nil)))
+                  (xal-let-ok ((res (xal-check-expr-pure-loop stk0 (cat "law " lname) allowed effects vmap tmap)))
+                    (xal-verify-purity-with-parsed (cdr parsed) tmap allowed effects vmap)))
+                (xal-malformed-law f)))
+             (t
+              (xal-let-ok ((res (xal-check-expr-pure-loop (list (cons f (map))) "top-level" allowed effects vmap tmap)))
+                (xal-verify-purity-with-parsed (cdr parsed) tmap allowed effects vmap))))))))))
 
 (def xal-modeled-name-conflict (names)
   (if (null names)
@@ -1309,18 +1316,25 @@
         name
         (xal-modeled-name-conflict (cdr names))))))
 
-(def xal-verify-purity-loop (forms)
+(def xal-verify-purity-and-parse (forms)
   (let* ((tmap (xal-collect-type-names-loop forms (map)))
-         (ae (xal-collect-allowed-ops-loop forms tmap (map) (map)))
-         (allowed (car ae))
-         (effects (cdr ae))
-         (vmap (xal-collect-vmap-loop forms (map)))
+         (ae (xal-collect-allowed-ops-loop forms tmap (map) (map) nil))
+         (allowed (at ae 0))
+         (effects (at ae 1))
+         (parsed (at ae 2))
+         (vmap (xal-collect-vmap-from-parsed parsed (map)))
          (conflict (or (xal-modeled-name-conflict (map-keys allowed))
                        (xal-modeled-name-conflict (map-keys effects)))))
     (if (null conflict)
-      (with-arena
-        (xal-verify-purity-with-allowed forms tmap allowed effects vmap))
+      (let ((ok-r (with-arena (xal-verify-purity-with-parsed parsed tmap allowed effects vmap))))
+        (if (null (car ok-r))
+          ok-r
+          (cons t (cons tmap parsed))))
       (cons nil (cat "Lean verify error: declaration shadows modeled operator " (str conflict))))))
+
+(def xal-verify-purity-loop (forms)
+  (let ((r (xal-verify-purity-and-parse forms)))
+    (if (null (car r)) r (cons t nil))))
 
 ;;; ============================================================================
 ;;; Section 4: Call Graph, Recursion / Fuel Analysis & Pure-Int Detection
@@ -1359,50 +1373,52 @@
            ((m1 !map) (put sop-map mksym (vec 'make sn fields ftypes tparams))))
       (xal-reg-struct-ops-fields sn fields ftypes tparams m1))))
 
-;; Defun record: (vec name params body ptypes ret-ty has-t reqs ens decs cap-mode cap-err cap-spec)
-;; Defstruct record: (vec sname fields ftypes has-t tparams)
-;; Data record: (vec tname variants tparams)
-(def xal-collect-forms-loop (forms tmap defuns tdecls laws (def-map !map) (struct-map !map) (data-map !map) (variant-map !map) (sop-map !map))
-  (if (null forms)
+(def xal-collect-parsed-loop (parsed defuns tdecls laws top-other (def-map !map) (struct-map !map) (data-map !map) (variant-map !map) (sop-map !map))
+  (if (null parsed)
     (values (reverse defuns) (reverse tdecls) (reverse laws) def-map
-            (vec struct-map data-map variant-map sop-map))
-    (let* ((f (car forms))
-           (drec (xal-parse-defun-form-with f tmap))
-           (srec (if (null drec) (xal-parse-defstruct-form-with f tmap) nil))
-           (darec (if (and (null drec) (null srec)) (xal-parse-data-form f) nil)))
+            (vec struct-map data-map variant-map sop-map) (reverse top-other))
+    (let* ((it (car parsed))
+           (tag (at it 0))
+           (f (at it 1)))
       (cond
-        ((not (null drec))
-         (if (eq (at drec 9) 'effect)
-           (xal-collect-forms-loop (cdr forms) tmap defuns tdecls laws
-                                   def-map struct-map data-map variant-map sop-map)
-           (let ((nm (at drec 0)))
-             (xal-collect-forms-loop (cdr forms) tmap (cons drec defuns) tdecls laws
-                                     (put def-map nm drec) struct-map data-map variant-map sop-map))))
-        ((not (null srec))
-         (let ((sn (at srec 0)))
-           (xal-collect-forms-loop (cdr forms) tmap defuns
-                                   (cons (cons 'struct srec) tdecls) laws
-                                   def-map (put struct-map sn srec) data-map variant-map
-                                   (xal-reg-struct-ops srec sop-map))))
-        ((not (null darec))
-         (let ((tn (at darec 0))
-               (vs (at darec 1))
-               (tps (at darec 2)))
-           (xal-collect-forms-loop (cdr forms) tmap defuns
-                                   (cons (cons 'data darec) tdecls) laws
-                                   def-map struct-map (put data-map tn darec)
-                                   (xal-reg-variants-loop tn vs tps variant-map) sop-map)))
+        ((eq tag 'defun)
+         (let ((drec (at it 2)))
+           (if (eq (at drec 9) 'effect)
+             (xal-collect-parsed-loop (cdr parsed) defuns tdecls laws top-other
+                                      def-map struct-map data-map variant-map sop-map)
+             (let ((nm (at drec 0)))
+               (xal-collect-parsed-loop (cdr parsed) (cons drec defuns) tdecls laws top-other
+                                        (put def-map nm drec) struct-map data-map variant-map sop-map)))))
+        ((eq tag 'struct)
+         (let* ((srec (at it 2))
+                (sn (at srec 0)))
+           (xal-collect-parsed-loop (cdr parsed) defuns
+                                    (cons (cons 'struct srec) tdecls) laws top-other
+                                    def-map (put struct-map sn srec) data-map variant-map
+                                    (xal-reg-struct-ops srec sop-map))))
+        ((eq tag 'data)
+         (let* ((darec (at it 2))
+                (tn (at darec 0))
+                (vs (at darec 1))
+                (tps (at darec 2)))
+           (xal-collect-parsed-loop (cdr parsed) defuns
+                                    (cons (cons 'data darec) tdecls) laws top-other
+                                    def-map struct-map (put data-map tn darec)
+                                    (xal-reg-variants-loop tn vs tps variant-map) sop-map)))
         ((and (pairp f)
            (or (xaln-tag-p f 'law)
              (xaln-tag-p f 'bidi-law)
              (xaln-tag-p f 'verify-theorem))
            (fx>= (xal-proper-list-len f) 5)
            (symbolp (cadr f)))
-         (xal-collect-forms-loop (cdr forms) tmap defuns tdecls (cons f laws)
-                                 def-map struct-map data-map variant-map sop-map))
+         (xal-collect-parsed-loop (cdr parsed) defuns tdecls (cons f laws) top-other
+                                  def-map struct-map data-map variant-map sop-map))
+        ((and (pairp f) (xaln-tag-p f 'export))
+         (xal-collect-parsed-loop (cdr parsed) defuns tdecls laws top-other
+                                  def-map struct-map data-map variant-map sop-map))
         (t
-         (xal-collect-forms-loop (cdr forms) tmap defuns tdecls laws
-                                 def-map struct-map data-map variant-map sop-map))))))
+         (xal-collect-parsed-loop (cdr parsed) defuns tdecls laws (cons f top-other)
+                                  def-map struct-map data-map variant-map sop-map))))))
 
 (def xal-add-uniq (x xs)
   (if (member x xs) xs (cons x xs)))
@@ -1610,13 +1626,17 @@
 (def xal-topo-sort-loop (rem allowed emitted cg acc)
   (if (null rem)
     (reverse acc)
-    (let ((pick (xal-topo-pick rem allowed emitted cg nil)))
-      (if (null (car pick))
-        ;; Fallback (should not happen on acyclic subset): emit remaining in source order
-        (xal-append-fast (reverse acc) rem)
-        (let* ((d (car pick))
-               (nm (at d 0)))
-          (xal-topo-sort-loop (cdr pick) allowed (put emitted nm t) cg (cons d acc)))))))
+    (let* ((d0 (car rem))
+           (nm0 (at d0 0)))
+      (if (xal-deps-ready-p (get cg nm0) allowed emitted)
+        (xal-topo-sort-loop (cdr rem) allowed (put emitted nm0 t) cg (cons d0 acc))
+        (let ((pick (xal-topo-pick (cdr rem) allowed emitted cg (list d0))))
+          (if (null (car pick))
+            ;; Fallback (should not happen on acyclic subset): emit remaining in source order
+            (xal-append-fast (reverse acc) rem)
+            (let* ((d (car pick))
+                   (nm (at d 0)))
+              (xal-topo-sort-loop (cdr pick) allowed (put emitted nm t) cg (cons d acc)))))))))
 
 (def xal-build-allowed-map (defuns (m !map)) -> !map
   (if (null defuns)
@@ -1844,25 +1864,30 @@
 ;;; ============================================================================
 
 (def xal-lean-keyword-p (s)
-  (or (equal s "def") (equal s "end") (equal s "if") (equal s "then")
-      (equal s "else") (equal s "match") (equal s "with") (equal s "let")
-      (equal s "in") (equal s "do") (equal s "fun") (equal s "by")
-      (equal s "where") (equal s "import") (equal s "namespace") (equal s "theorem")
-      (equal s "lemma") (equal s "inductive") (equal s "structure") (equal s "class")
-      (equal s "instance") (equal s "return") (equal s "for") (equal s "partial")
-      (equal s "mutual") (equal s "open") (equal s "variable") (equal s "section")
-      (equal s "private") (equal s "protected") (equal s "abbrev") (equal s "axiom")
-      (equal s "opaque") (equal s "example") (equal s "have") (equal s "show")
-      (equal s "from") (equal s "calc") (equal s "try") (equal s "deriving")
-      (equal s "extends") (equal s "fuel") (equal s "true") (equal s "false")
-      (equal s "type") (equal s "prop") (equal s "at")
-      (equal s "of") (equal s "to") (equal s "is") (equal s "as")
-      (equal s "noncomputable") (equal s "forall") (equal s "exists")
-      (equal s "rec") (equal s "casesOn") (equal s "noConfusion")
-      (equal s "universe") (equal s "macro") (equal s "syntax")
-      (equal s "set_option") (equal s "export") (equal s "using")
-      (equal s "hiding") (equal s "renaming")
-      (equal s "sorry") (equal s "admit") (equal s "sorryAx")))
+  (let ((n (len s)))
+    (if (or (fx< n 2) (fx> n 13))
+      nil
+      (case (at s 0)
+        (97 (or (equal s "abbrev") (equal s "axiom") (equal s "at") (equal s "as") (equal s "admit")))
+        (98 (equal s "by"))
+        (99 (or (equal s "class") (equal s "calc") (equal s "casesOn")))
+        (100 (or (equal s "def") (equal s "do") (equal s "deriving")))
+        (101 (or (equal s "end") (equal s "else") (equal s "example") (equal s "extends") (equal s "exists") (equal s "export")))
+        (102 (or (equal s "fun") (equal s "for") (equal s "from") (equal s "fuel") (equal s "false") (equal s "forall")))
+        (104 (or (equal s "have") (equal s "hiding")))
+        (105 (or (equal s "if") (equal s "in") (equal s "import") (equal s "inductive") (equal s "instance") (equal s "is")))
+        (108 (or (equal s "let") (equal s "lemma")))
+        (109 (or (equal s "match") (equal s "mutual") (equal s "macro")))
+        (110 (or (equal s "namespace") (equal s "noncomputable") (equal s "noConfusion")))
+        (111 (or (equal s "open") (equal s "opaque") (equal s "of")))
+        (112 (or (equal s "partial") (equal s "private") (equal s "protected") (equal s "prop")))
+        (114 (or (equal s "return") (equal s "rec") (equal s "renaming")))
+        (115 (or (equal s "structure") (equal s "section") (equal s "show") (equal s "syntax") (equal s "set_option") (equal s "sorry") (equal s "sorryAx")))
+        (116 (or (equal s "then") (equal s "theorem") (equal s "try") (equal s "true") (equal s "type") (equal s "to")))
+        (117 (or (equal s "universe") (equal s "using")))
+        (118 (equal s "variable"))
+        (119 (or (equal s "with") (equal s "where")))
+        (else nil)))))
 
 (def xal-is-ident-char (c)
   (or (and (fx>= c 97) (fx<= c 122))
@@ -1884,25 +1909,32 @@
     ((fx= c 62) "_gt")
     (t (cat "_c" (str c) "_"))))
 
-(def xal-san-loop (s i n acc)
+(def xal-san-loop (s i n start acc)
   (if (fx>= i n)
-    (bytes-concat (reverse acc))
+    (if (and (null acc) (fx= start 0))
+      s
+      (let ((acc1 (if (fx< start n) (cons (sub s start n) acc) acc)))
+        (bytes-concat (reverse acc1))))
     (let ((c (at s i)))
-      (xal-san-loop s (fx+ i 1) n
-        (cons (if (xal-is-ident-char c) (string-ref s i) (xal-san-char c)) acc)))))
+      (if (xal-is-ident-char c)
+        (xal-san-loop s (fx+ i 1) n start acc)
+        (let ((acc1 (if (fx> i start) (cons (sub s start i) acc) acc)))
+          (xal-san-loop s (fx+ i 1) n (fx+ i 1) (cons (xal-san-char c) acc1)))))))
 
 (def xal-lean-ident (sym)
   (let* ((raw (if (symbolp sym) (str sym) sym))
-         (san (xal-san-loop raw 0 (len raw) nil))
+         (san (xal-san-loop raw 0 (len raw) 0 nil))
          (san1 (if (fx= (len san) 0) "v_empty" san))
          (c0 (at san1 0))
          (san2 (if (and (fx>= c0 48) (fx<= c0 57)) (cat "v_" san1) san1))
-         (san3 (if (or (xal-str-starts-with-p san2 "__xal_")
-                       (xal-str-starts-with-p san2 "_xa_result")
-                       (xal-str-starts-with-p san2 "_h_req")
-                       (equal san2 "_h")
-                       (equal san2 "_"))
-                 (cat "u" san2)
+         (san3 (if (fx= (at san2 0) 95)
+                 (if (or (xal-str-starts-with-p san2 "__xal_")
+                         (xal-str-starts-with-p san2 "_xa_result")
+                         (xal-str-starts-with-p san2 "_h_req")
+                         (equal san2 "_h")
+                         (equal san2 "_"))
+                   (cat "u" san2)
+                   san2)
                  san2)))
     (if (xal-lean-keyword-p san3)
       (cat san3 "_v")
@@ -1910,35 +1942,43 @@
 
 ;; Encode lexical identifiers injectively in a namespace reserved by
 ;; xal-lean-ident. A local cannot capture a different local or an emitted helper.
-(def xal-var-encode-loop (raw i acc)
-  (if (fx>= i (len raw))
-    (bytes-concat (reverse acc))
+(def xal-var-encode-loop (raw i n start acc)
+  (if (fx>= i n)
+    (if (and (null acc) (fx= start 0))
+      raw
+      (let ((acc1 (if (fx< start n) (cons (sub raw start n) acc) acc)))
+        (bytes-concat (reverse acc1))))
     (let ((byte (at raw i)))
-      (xal-var-encode-loop raw (fx+ i 1)
-        (cons (if (and (xal-is-ident-char byte) (not (fx= byte 95)))
-                (string-ref raw i)
-                (cat "_" (str byte) "_"))
-              acc)))))
+      (if (and (xal-is-ident-char byte) (not (fx= byte 95)))
+        (xal-var-encode-loop raw (fx+ i 1) n start acc)
+        (let ((acc1 (if (fx> i start) (cons (sub raw start i) acc) acc)))
+          (xal-var-encode-loop raw (fx+ i 1) n (fx+ i 1) (cons (cat "_" (str byte) "_") acc1)))))))
 
 (def xal-lean-var (sym)
-  (cat "__xal_var_" (xal-var-encode-loop (str sym) 0 nil)))
+  (let ((raw (str sym)))
+    (cat "__xal_var_" (xal-var-encode-loop raw 0 (len raw) 0 nil))))
 
-(def xal-esc-loop (s i n acc)
+(def xal-esc-loop (s i n start acc)
   (if (fx>= i n)
-    (bytes-concat (reverse acc))
-    (let ((c (at s i)))
-      (xal-esc-loop s (fx+ i 1) n
-        (cons (case c
-                (34 "\\\"")
-                (92 "\\\\")
-                (10 "\\n")
-                (13 "\\r")
-                (9 "\\t")
-                (else (string-ref s i)))
-              acc)))))
+    (if (and (null acc) (fx= start 0))
+      s
+      (let ((acc1 (if (fx< start n) (cons (sub s start n) acc) acc)))
+        (bytes-concat (reverse acc1))))
+    (let* ((c (at s i))
+           (esc (case c
+                  (34 "\\\"")
+                  (92 "\\\\")
+                  (10 "\\n")
+                  (13 "\\r")
+                  (9 "\\t")
+                  (else nil))))
+      (if (null esc)
+        (xal-esc-loop s (fx+ i 1) n start acc)
+        (let ((acc1 (if (fx> i start) (cons (sub s start i) acc) acc)))
+          (xal-esc-loop s (fx+ i 1) n (fx+ i 1) (cons esc acc1)))))))
 
 (def xal-lean-str (s)
-  (cat "\"" (xal-esc-loop s 0 (len s) nil) "\""))
+  (cat "\"" (xal-esc-loop s 0 (len s) 0 nil) "\""))
 
 ;; Injective model tag of a data variant: the length-prefixed type name fixes the type/variant boundary, so
 ;; (data a_b (c)) and (data a (b_c)) get distinct tags (__data_3:a_b:c vs __data_1:a:b_c).  Only this prefix ever
@@ -7202,33 +7242,56 @@
                 (cat "(fuel : Nat) " pstr))))
     (cat doc "def " lname " " sig " : AVal :=\n  " bstr "\n\n")))
 
+(def xal-emit-nonfuel-defun-arena (d nf tsigs tenv cg)
+  (with-arena
+    (let ((res (xal-emit-nonfuel-defun d nf tsigs tenv cg)))
+      (if (null (at res 0))
+        (vec nil (at res 1) nil)
+        (let* ((nm (at d 0))
+               (ts2 (at res 2))
+               (sig (if (and (not (eq ts2 tsigs)) (has ts2 nm)) (cons nm (get ts2 nm)) nil)))
+          (vec t (at res 1) sig))))))
+
 (def xal-emit-nonfuel-defuns-loop (defuns nf tsigs tenv cg acc)
   (if (null defuns)
     (vec t (bytes-concat (reverse acc)) tsigs)
-    (let ((res (xal-emit-nonfuel-defun (car defuns) nf tsigs tenv cg)))
+    (let ((res (xal-emit-nonfuel-defun-arena (car defuns) nf tsigs tenv cg)))
       (if (null (at res 0))
-        res
-        (xal-emit-nonfuel-defuns-loop (cdr defuns) nf (at res 2) tenv cg (cons (at res 1) acc))))))
+        (vec nil (at res 1) tsigs)
+        (let* ((sig (at res 2))
+               (tsigs2 (if (null sig) tsigs (put tsigs (car sig) (cdr sig)))))
+          (xal-emit-nonfuel-defuns-loop (cdr defuns) nf tsigs2 tenv cg (cons (at res 1) acc)))))))
 
 (def xal-emit-defuns-loop (defuns kind nf tenv acc)
   (if (null defuns)
     (bytes-concat (reverse acc))
-    (let ((s (case kind
-               (2 (xal-emit-mutual-defun (car defuns) nf tenv))
-               (else (xal-emit-wrapper-defun (car defuns) nf tenv)))))
+    (let ((s (with-arena
+               (case kind
+                 (2 (xal-emit-mutual-defun (car defuns) nf tenv))
+                 (else (xal-emit-wrapper-defun (car defuns) nf tenv))))))
       (xal-emit-defuns-loop (cdr defuns) kind nf tenv (cons s acc)))))
 
-(def xal-emit-rec-typed-loop (defuns cyc cg nf tsigs tenv acc)
-  (if (null defuns)
-    (vec t (bytes-concat (reverse acc)) tsigs)
-    (let* ((d (car defuns))
-           (nm (at d 0))
+(def xal-emit-rec-typed-arena (d cyc cg nf tsigs tenv)
+  (with-arena
+    (let* ((nm (at d 0))
            (is-rec (has cyc nm))
            (in-mut (eq (get cyc nm) 'mutual))
            (res (xal-try-emit-typed-defun d tsigs tenv cg nf is-rec in-mut)))
       (if (null (at res 0))
-        res
-        (xal-emit-rec-typed-loop (cdr defuns) cyc cg nf (at res 2) tenv (cons (at res 1) acc))))))
+        (vec nil (at res 1) nil)
+        (let* ((ts2 (at res 2))
+               (sig (if (and (not (eq ts2 tsigs)) (has ts2 nm)) (cons nm (get ts2 nm)) nil)))
+          (vec t (at res 1) sig))))))
+
+(def xal-emit-rec-typed-loop (defuns cyc cg nf tsigs tenv acc)
+  (if (null defuns)
+    (vec t (bytes-concat (reverse acc)) tsigs)
+    (let ((res (xal-emit-rec-typed-arena (car defuns) cyc cg nf tsigs tenv)))
+      (if (null (at res 0))
+        (vec nil (at res 1) tsigs)
+        (let* ((sig (at res 2))
+               (tsigs2 (if (null sig) tsigs (put tsigs (car sig) (cdr sig)))))
+          (xal-emit-rec-typed-loop (cdr defuns) cyc cg nf tsigs2 tenv (cons (at res 1) acc)))))))
 
 ;; Law / verify-theorem emission
 (def xal-law-is-int-p (vars lhs rhs)
@@ -8002,26 +8065,75 @@
     (xal-let-ok ((r (xal-check-i64vec-expr (car reqs) vt fn-name vmap)))
       (xal-check-i64vec-reqs (cdr reqs) (xal-vt-add-nz-from-pred (car reqs) vt) fn-name vmap))))
 
+(def xal-has-vec-safe-op-loop (stk)
+  (if (null stk)
+    nil
+    (let ((expr (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((pairp expr)
+         (let ((hd (car expr))
+               (tl (cdr expr)))
+           (cond
+             ((symbolp hd)
+              (if (xal-vec-safe-op-p hd)
+                t
+                (xal-has-vec-safe-op-loop (if (null tl) rem (cons tl rem)))))
+             ((or (pairp hd) (vecp hd))
+              (xal-has-vec-safe-op-loop (if (null tl) (cons hd rem) (cons hd (cons tl rem)))))
+             (t
+              (xal-has-vec-safe-op-loop (if (null tl) rem (cons tl rem)))))))
+        ((vecp expr)
+         (xal-has-vec-safe-op-loop (xal-rev-append (xal-vec-to-list expr) rem)))
+        (t
+         (xal-has-vec-safe-op-loop rem))))))
+
 (def xal-check-i64vec-defuns (defuns smap dmap vmap)
   (if (null defuns)
     (cons t nil)
     (let* ((d (car defuns))
-           (nm (str (at d 0)))
-           (params (at d 1))
            (body (at d 2))
-           (ptypes (at d 3))
-           (ret-ty (at d 4))
            (reqs (at d 6))
            (ens (at d 7))
            (decs (at d 8))
-           (ret-k (xal-type-kind ret-ty smap dmap))
-           (allow-big (and (pairp ret-k) (xaln-tag-p ret-k 'struct)))
-           (vt0 (xal-bind-i64-params-only params ptypes (map) smap dmap allow-big)))
-      (xal-let-ok ((vt (xal-check-i64vec-reqs reqs vt0 nm vmap))
-                   (rb (xal-check-i64vec-list body vt nm vmap))
-                   (re (xal-check-i64vec-list ens vt nm vmap))
-                   (rd (xal-check-i64vec-list decs vt nm vmap)))
-        (xal-check-i64vec-defuns (cdr defuns) smap dmap vmap)))))
+           (stk (xal-rev-append reqs (xal-rev-append ens (xal-rev-append decs body)))))
+      (if (not (xal-has-vec-safe-op-loop stk))
+        (xal-check-i64vec-defuns (cdr defuns) smap dmap vmap)
+        (let* ((nm (str (at d 0)))
+               (params (at d 1))
+               (ptypes (at d 3))
+               (ret-ty (at d 4))
+               (ret-k (xal-type-kind ret-ty smap dmap))
+               (allow-big (and (pairp ret-k) (xaln-tag-p ret-k 'struct)))
+               (vt0 (xal-bind-i64-params-only params ptypes (map) smap dmap allow-big)))
+          (xal-let-ok ((vt (xal-check-i64vec-reqs reqs vt0 nm vmap))
+                       (rb (xal-check-i64vec-list body vt nm vmap))
+                       (re (xal-check-i64vec-list ens vt nm vmap))
+                       (rd (xal-check-i64vec-list decs vt nm vmap)))
+            (xal-check-i64vec-defuns (cdr defuns) smap dmap vmap)))))))
+
+(def xal-check-i64vec-laws (laws vmap)
+  (if (null laws)
+    (cons t nil)
+    (let ((f (car laws)))
+      (xal-let-ok ((r (xal-check-i64vec-list (list (nth 3 f) (nth 4 f)) (map) (cat "law " (str (cadr f))) vmap)))
+        (xal-check-i64vec-laws (cdr laws) vmap)))))
+
+(def xal-check-i64vec-top-other (top-other vmap)
+  (if (null top-other)
+    (cons t nil)
+    (xal-let-ok ((r (xal-check-i64vec-expr (car top-other) (map) "top-level" vmap)))
+      (xal-check-i64vec-top-other (cdr top-other) vmap))))
+
+(def xal-check-i64vec-parsed (defuns laws top-other tenv)
+  (let* ((smap (xal-tenv-smap tenv))
+         (dmap (xal-tenv-dmap tenv))
+         (vmap (xal-tenv-vmap tenv)))
+    (xal-let-ok ((rd (xal-check-i64vec-defuns defuns smap dmap vmap))
+                 (rl (if (null laws) (cons t nil) (xal-check-i64vec-laws laws vmap))))
+      (if (or (null top-other) (not (xal-has-vec-safe-op-loop top-other)))
+        (cons t nil)
+        (xal-check-i64vec-top-other top-other vmap)))))
 
 (def xal-check-i64vec-top-nondefuns (forms tmap vmap)
   (if (null forms)
@@ -9431,14 +9543,33 @@
 (def xal-fail-mv4 (msg) (values nil msg 0 0))
 (def xal-fail-vec4 (msg) (vec nil msg 0 0))
 
-(def xal-translate-validate (tdecls defuns laws forms tmap tenv)
-  (xal-let-ok
-      ((_dup (xal-check-dup-tdecls-loop tdecls (map) (map)))
-       (_col (xal-check-lean-collisions tdecls defuns laws tenv))
-       (_mat (xal-check-match-dups-forms forms tmap tenv))
-       (_dz (xal-check-div0-forms forms tmap))
-       (_iv (xal-check-i64vec-forms defuns forms tmap tenv)))
-    (xal-topo-sort-tdecls tdecls)))
+(def xal-collect-stk-from-defuns (defuns acc)
+  (if (null defuns)
+    acc
+    (let ((drec (car defuns)))
+      (xal-collect-stk-from-defuns (cdr defuns)
+        (xal-rev-append (at drec 6)
+          (xal-rev-append (at drec 7)
+            (xal-rev-append (at drec 8)
+              (xal-rev-append (at drec 2) acc))))))))
+
+(def xal-collect-stk-from-laws (laws acc)
+  (if (null laws)
+    acc
+    (let ((f (car laws)))
+      (xal-collect-stk-from-laws (cdr laws) (cons (nth 3 f) (cons (nth 4 f) acc))))))
+
+(def xal-translate-validate (tdecls defuns laws top-other tenv)
+  (let* ((stk0 (xal-rev-append top-other nil))
+         (stk1 (xal-collect-stk-from-laws laws stk0))
+         (stk2 (xal-collect-stk-from-defuns defuns stk1)))
+    (xal-let-ok
+        ((_dup (xal-check-dup-tdecls-loop tdecls (map) (map)))
+         (_col (xal-check-lean-collisions tdecls defuns laws tenv))
+         (_mat (xal-check-match-dups-loop stk2 tenv))
+         (_dz (xal-check-div0-loop stk2))
+         (_iv (xal-check-i64vec-parsed defuns laws top-other tenv)))
+      (xal-topo-sort-tdecls tdecls))))
 
 ;; PROOF-2: a function with `requires` carries a proof obligation at every call site, which only the
 ;; typed extraction generates (_h_req).  An untyped function (extracted to the AVal model) that calls
@@ -9525,16 +9656,15 @@
   (xal-let-ok-or xal-fail-mv4
       ((mforms (xal-expand-modules forms0))
        (forms (xal-expand-thread-forms mforms))
-       (_pure (xal-verify-purity-loop forms)))
-    (let ((tmap (xal-collect-type-names-loop forms (map))))
-      (bind (defuns tdecls laws def-map tenv)
-        (xal-collect-forms-loop forms tmap nil nil nil (map) (map) (map) (map) (map))
-        (let ((r
-                (with-arena
-                  (xal-let-ok-or xal-fail-vec4
-                      ((tdecls-ord (xal-translate-validate tdecls defuns laws forms tmap tenv)))
-                    (xal-translate-emit mod-name defuns tdecls-ord laws def-map tenv)))))
-          (values (at r 0) (at r 1) (at r 2) (at r 3)))))))
+       (pinfo (xal-verify-purity-and-parse forms)))
+    (let ((parsed (cdr pinfo)))
+      (bind (defuns tdecls laws def-map tenv top-other)
+        (xal-collect-parsed-loop parsed nil nil nil nil (map) (map) (map) (map) (map))
+        (let ((vres (with-arena (xal-translate-validate tdecls defuns laws top-other tenv))))
+          (if (null (car vres))
+            (values nil (cdr vres) 0 0)
+            (let ((r (xal-translate-emit mod-name defuns (cdr vres) laws def-map tenv)))
+              (values (at r 0) (at r 1) (at r 2) (at r 3)))))))))
 
 ;;; ============================================================================
 ;;; Section 7: Lean 4 Binary Resolution & Live Kernel Self-Test (--self-test)
@@ -9643,7 +9773,12 @@
              "(def bad-ar5 () (-))"
              "(def bad-ar6 (x) (fx- x 1 2))"
              "(def bad-ar7 (x) (put x 1))"
-             "(def bad-ar8 () (make-map 1))"))
+             "(def bad-ar8 () (make-map 1))"
+             "(def bad-case-vec ((v i64-vec) (k symbol)) -> i64 (case k (quote (i64-vec-ref v 999)) (else 0)))"
+             "(def bad-let-veclit ((v i64-vec)) -> i64 (let ((__xa_vec_lit (i64-vec-ref v 999))) __xa_vec_lit))"
+             "(def bad-match-vec ((v i64-vec) (k symbol)) -> i64 (match k (quote (i64-vec-ref v 999))))"
+             "(def bad-cond-vec ((v i64-vec) (quote bool)) -> i64 (cond (quote (i64-vec-ref v 999)) (t 0)))"
+             "(let ((__xa_vec_lit (i64-vec-ref (i64-vec-make 1 0) 999))) __xa_vec_lit)"))
          (all-bad-rej (xal-st-all-rejected-p bad-srcs))
          (p3 (xal-parse-lisp "(def ok-var (a) (list (+ a 1 2) (- a) (fx- a 1) (* a a a) (append a a a) (+) (list))) (def empty () nil) (def ok () (empty)) (def shadow (empty) empty) (defun ok-quote (op) (or (eq op 'defvar) (eq op 'setq)))"))
          (r3 (if (car p3) (xal-verify-purity-loop (cdr p3)) (cons nil "parse")))
