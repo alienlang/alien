@@ -362,7 +362,7 @@
       ((>= (+ e 1) n)
        (if (and (< e n) (equal (char-code-at s e) term))
          (cons (+ e 1) (xa-std-join-rev acc2))
-         (error (if (equal term 34) "Unterminated string literal" "Unterminated |symbol|"))))
+         (cons nil (if (equal term 34) "Unterminated string literal" "Unterminated |symbol|"))))
       ((equal (char-code-at s e) term) (cons (+ e 1) (xa-std-join-rev acc2)))
       (t (xa-std-scan-str-esc s e n acc2 term)))))
 
@@ -375,7 +375,7 @@
 ;; Tail-recursive lexer emitting (kind . val) tokens: 1=(, 2=), 3=quote prefix, 4=str, 5=atom, 6=#(, 7=|sym|.
 (def xa-std-tok-loop (s idx n acc)
   (if (>= idx n)
-    (reverse acc)
+    (cons t (reverse acc))
     (let ((cc (char-code (string-ref s idx))))
       (cond
         ((xa-std-is-ws cc) (xa-std-tok-loop s (+ idx 1) n acc))
@@ -412,14 +412,18 @@
   (let* ((res (xa-std-scan-str s idx n nil 34))
          (nidx (car res))
          (sv (cdr res)))
-    (xa-std-tok-loop s nidx n (cons (cons 4 sv) acc))))
+    (if (null nidx)
+      (cons nil sv)
+      (xa-std-tok-loop s nidx n (cons (cons 4 sv) acc)))))
 
 ;; |name| symbol literal (token kind 7): same escapes as a string, terminated by an unescaped bar.
 (def xa-std-tok-bar (s idx n acc)
   (let* ((res (xa-std-scan-str s idx n nil 124))
          (nidx (car res))
          (sv (cdr res)))
-    (xa-std-tok-loop s nidx n (cons (cons 7 sv) acc))))
+    (if (null nidx)
+      (cons nil sv)
+      (xa-std-tok-loop s nidx n (cons (cons 7 sv) acc)))))
 
 ;; Checks that every byte in [idx, n) is an ASCII decimal digit '0'..'9'.
 (def xa-std-all-digits (s idx n)
@@ -515,12 +519,14 @@
 ;; Closes a #(...) frame into a vector, rejecting dotted-pair syntax inside vector literals.
 (def xa-std-close-vec (ritems)
   (if (xa-std-dot-penult-p ritems)
-    (error "Dotted pair syntax not allowed inside vector literal")
-    (apply vec (xa-std-fix-dots ritems nil))))
+    (cons nil "Dotted pair syntax not allowed inside vector literal")
+    (cons t (apply vec (xa-std-fix-dots ritems nil)))))
 
 ;; Dispatches closing of a completed delimiter frame to vector (fkind 2) or list construction.
 (def xa-std-close-frame (fkind ritems)
-  (if (equal fkind 2) (xa-std-close-vec ritems) (xa-std-close-list ritems)))
+  (if (equal fkind 2)
+    (xa-std-close-vec ritems)
+    (cons t (xa-std-close-list ritems))))
 
 ;; Applies pending quote prefixes (neutralizing a quoted dot), pushes the datum onto the top frame, and clears quotes.
 (def xa-std-attach (val stk kstk qstk toks)
@@ -533,8 +539,8 @@
 ;; Finalizes parsing at EOF, erroring on unclosed delimiters or dangling quotes and returning top-level forms.
 (def xa-std-parse-end (stk qstk)
   (if (or (pairp (cdr stk)) (not (null (car qstk))))
-    (error "Unclosed '(' or '#(' or dangling quote")
-    (xa-std-fix-dots (car stk) nil)))
+    (vec 'err "Unclosed '(' or '#(' or dangling quote")
+    (vec 'ok (xa-std-fix-dots (car stk) nil))))
 
 ;; Iterative shift-reduce parser tracking nested frames (stk), frame kinds (kstk), and quote stacks (qstk).
 (def xa-std-parse-loop (toks stk kstk qstk)
@@ -561,16 +567,26 @@
 ;; Closes the innermost list/vector frame on ')', erroring on unmatched ')' or dangling quote prefixes.
 (def xa-std-parse-rparen (rem stk kstk qstk)
   (cond
-    ((null (cdr stk)) (error "Unexpected ')'"))
-    ((not (null (car qstk))) (error "Dangling quote before ')'"))
+    ((null (cdr stk)) (vec 'err "Unexpected ')'"))
+    ((not (null (car qstk))) (vec 'err "Dangling quote before ')'"))
     (t
      (let ((closed (xa-std-close-frame (car kstk) (car stk))))
-       (xa-std-attach closed (cdr stk) (cdr kstk) (cdr qstk) rem)))))
+       (if (null (car closed))
+         (vec 'err (cdr closed))
+         (xa-std-attach (cdr closed) (cdr stk) (cdr kstk) (cdr qstk) rem))))))
+
+(def xa-std-parse-lisp-try (src)
+  (let ((tres (xa-std-tok-loop src 0 (string-length src) nil)))
+    (if (null (car tres))
+      (vec 'err (cdr tres))
+      (xa-std-parse-loop (cdr tres) (list nil) (list 0) (list nil)))))
 
 ;; Tail-recursive Lisp reader entry point lexing and parsing source text into a list of S-expressions.
 (def xa-std-parse-lisp (src)
-  (let ((toks (xa-std-tok-loop src 0 (string-length src) nil)))
-    (xa-std-parse-loop toks (list nil) (list 0) (list nil))))
+  (let ((r (xa-std-parse-lisp-try src)))
+    (if (eq (vec-ref r 0) 'ok)
+      (vec-ref r 1)
+      (error (vec-ref r 1)))))
 
 ;; ---- Symbol printing: |bars| only when the plain name would not read back as the same symbol ----
 ;; A plain symbol prints as its name. A name that is empty, "nil", integer-like (xa-std-is-int-str), float-like (xa-std-fl-lit-p), ".",

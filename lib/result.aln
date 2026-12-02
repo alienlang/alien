@@ -1,0 +1,134 @@
+;;; lib/result.aln -- Standard Option and Result ADTs, pure combinators,
+;;; safe container Option lookups, and Result wrappers.
+;;; Usage:
+;;;   (import result)          ; unqualified: Option, None, Some, Result, Ok, Err, ...
+;;;   (import result :as res)  ; qualified:   (res/Some 1), (res/Ok 2), ...
+;;;   Compile with: build/alien --lib-dir lib --file app.aln ...
+
+(module result
+  (export Option None Some option-p none-p some-p some-val
+          Result Ok Err result-p ok-p err-p ok-val err-err
+          option-unwrap-or option-map option-and-then option-or
+          result-unwrap-or result-map result-map-err result-and-then
+          result-to-option option-to-result
+          map-get-opt vec-get-opt pvec-get-opt list-head-opt
+          from-try parse-lisp-result
+          try-result try-read-file try-mmap-file try-write-file try-sys-exec)
+
+  (data (Option a) (None) (Some (val a)))
+  (data (Result ok err) (Ok (val ok)) (Err (err err)))
+
+  ;; ---- Pure Option combinators ----
+
+  (def option-unwrap-or ((o (Option a)) (default a)) -> a
+    (match o
+      ((None) default)
+      ((Some v) v)))
+
+  (def option-map ((o (Option a)) f) -> (Option any)
+    (match o
+      ((None) (None))
+      ((Some v) (Some (f v)))))
+
+  (def option-and-then ((o (Option a)) f) -> (Option any)
+    (match o
+      ((None) (None))
+      ((Some v) (f v))))
+
+  (def option-or ((o (Option a)) (alt (Option a))) -> (Option a)
+    (match o
+      ((None) alt)
+      ((Some _) o)))
+
+  ;; ---- Pure Result combinators ----
+
+  (def result-unwrap-or ((r (Result ok err)) (default ok)) -> ok
+    (match r
+      ((Ok v) v)
+      ((Err _e) default)))
+
+  (def result-map ((r (Result ok err)) f) -> (Result any err)
+    (match r
+      ((Ok v) (Ok (f v)))
+      ((Err e) (Err e))))
+
+  (def result-map-err ((r (Result ok err)) f) -> (Result ok any)
+    (match r
+      ((Ok v) (Ok v))
+      ((Err e) (Err (f e)))))
+
+  (def result-and-then ((r (Result ok err)) f) -> (Result any err)
+    (match r
+      ((Ok v) (f v))
+      ((Err e) (Err e))))
+
+  (def result-to-option ((r (Result ok err))) -> (Option ok)
+    (match r
+      ((Ok v) (Some v))
+      ((Err _e) (None))))
+
+  (def option-to-result ((o (Option a)) (e err)) -> (Result a err)
+    (match o
+      ((None) (Err e))
+      ((Some v) (Ok v))))
+
+  ;; ---- Pure container Option lookups ----
+
+  (def map-get-opt ((m map) key) -> (Option any)
+    (if (map-has m key)
+      (Some (map-get m key))
+      (None)))
+
+  (def vec-get-opt ((v vec) (i i64)) -> (Option any)
+    (let* ((n (vec-len v))
+           (idx (if (< i 0) (+ i n) i)))
+      (if (or (< idx 0) (>= idx n))
+        (None)
+        (Some (vec-ref v idx)))))
+
+  (def pvec-get-opt (pv (i i64)) -> (Option any)
+    (if (null (pvecp pv))
+      (error "pvec-get-opt: expected pvec")
+      (let* ((n (pvec-len pv))
+             (idx (if (< i 0) (+ i n) i)))
+        (if (or (< idx 0) (>= idx n))
+          (None)
+          (Some (pvec-ref pv idx))))))
+
+  (def list-head-opt ((xs list)) -> (Option any)
+    (if (pairp xs)
+      (Some (car xs))
+      (if (null xs)
+        (None)
+        (error "list-head-opt: expected list"))))
+
+  ;; ---- Pure & boundary Result wrappers ----
+
+  (def from-try ((r vec)) -> (Result any str)
+    (if (and (vecp r) (= (vec-len r) 2))
+      (let ((tag (vec-ref r 0))
+            (payload (vec-ref r 1)))
+        (cond
+          ((eq tag 'ok) (Ok payload))
+          ((eq tag 'err)
+           (Err (if (stringp payload) payload (format-sexp payload))))
+          (t (Err "from-try: invalid try result"))))
+      (Err "from-try: invalid try result")))
+
+  (def parse-lisp-result ((src str)) -> (Result any str)
+    (from-try (try-parse-lisp src)))
+
+  (def try-result (thunk) -> (Result any str) !try
+    (from-try (xa-try thunk)))
+
+  (def try-read-file ((path str)) -> (Result str str) (!fs-ro !try)
+    (from-try (xa-try (lambda () (read-file path)))))
+
+  (def try-mmap-file ((path str)) -> (Result str str) (!fs-ro !try)
+    (from-try (xa-try (lambda () (mmap-file path)))))
+
+  (def try-write-file ((path str) (data str)) -> (Result bool str) (!fs-rw !try)
+    (from-try (xa-try (lambda () (write-file path data)))))
+
+  (def try-sys-exec ((argv list) (stdin-str str)) -> (Result list str) (!exec !try)
+    (from-try (xa-try (lambda () (sys-exec argv stdin-str))))))
