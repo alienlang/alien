@@ -1,0 +1,200 @@
+# [Alien pure view (python) | 13 fns, 1 structs | 7 effectful]
+# effects: sys-exec=4, xa-jit-call=1, spawn=1
+from __future__ import annotations
+from dataclasses import dataclass
+# Alien semantics helpers used below
+class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
+    __slots__ = ("name",)
+    def __init__(self, name): self.name = name
+    def __repr__(self): return self.name
+_al_syms = {}
+def sym(s): return _al_syms.setdefault(s, _AlSym(s))
+def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
+def al_eq(a, b): return a is b or (isinstance(a, int) and isinstance(b, int) and a == b)  # eq: identity (numbers by value)
+def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+    if v is None: return None
+    return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
+def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
+    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
+    if not isinstance(s, str): return s[i:j]
+    return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
+def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
+
+@dataclass(frozen=True)
+class JitReq:
+    reply_pid: Pid
+    reply_port: int
+    code: list[Any]
+    fn_name: str
+    payload: dict[Any, Any]
+
+@dataclass(frozen=True)
+class JitResp:
+    tag: str
+    worker: Pid
+    ans: Any
+
+@dataclass(frozen=True)
+class JitBye:
+    pass
+
+JitMsg = JitReq | JitResp | JitBye
+
+# Pure 0-tag helpers
+# Pushes vector elements paired with depth d onto the explicit traversal stack for ast-bounded-loop.
+# local
+def ast_push_vec(v, i, n, d, stk):
+    if (i >= n):
+        return stk
+    else:
+        return ast_push_vec(v, al_wrap((i + 1)), n, d, cons(cons(al_at(v, i), d), stk))
+
+# Iterative worklist validator rejecting remote ASTs exceeding node budget, nesting depth, or 64 KiB strings.
+# local
+def ast_bounded_loop(stk, rem, max_depth):
+    if (rem < 0):
+        return None
+    elif (stk is None):
+        return True
+    else:
+        item = head(stk)
+        rest = tail(stk)
+        node = head(item)
+        d = tail(item)
+        if (d > max_depth):
+            return None
+        elif pairp(node):
+            return ast_bounded_loop(cons(cons(head(node), al_wrap((d + 1))), cons(cons(tail(node), d), rest)), al_wrap((rem - 1)), max_depth)
+        elif vecp(node):
+            n = al_len(node)
+            if (n > rem):
+                return None
+            else:
+                return ast_bounded_loop(ast_push_vec(node, 0, n, al_wrap((d + 1)), rest), al_wrap((rem - 1)), max_depth)
+        elif stringp(node):
+            if (al_len(node) > 65536):
+                return None
+            else:
+                return ast_bounded_loop(rest, al_wrap((rem - 1)), max_depth)
+        else:
+            return ast_bounded_loop(rest, al_wrap((rem - 1)), max_depth)
+
+# Checks that an untrusted remote AST obeys strict node-count, depth, and string-length bounds.
+# local
+def ast_bounded_p(form, max_nodes, max_depth):
+    return ast_bounded_loop([cons(form, 0)], max_nodes, max_depth)
+
+# Validates incoming JitReq fields (unprivileged reply port, bounded AST, and entry name <= 128 bytes)
+# so malformed requests are dropped before reaching the JIT sandbox.
+# local
+def valid_req_fields_p(reply_pid, reply_port, code, fn_name) -> bool:
+    return (((((((stringp(fn_name) and ((al_len(fn_name) > 0) and (al_len(fn_name) <= 128))) if al_truthy(ast_bounded_p(code, 4096, 64)) else None) if pairp(code) else None) if (reply_port <= 65535) else None) if (reply_port >= 1024) else None) if numberp(reply_port) else None) if al_truthy(pidp(reply_pid)) else None)
+
+# Strips trailing CR/LF characters from sys-exec stdout strings such as mktemp paths and ports.
+# local
+def rstrip_nl_loop(s: str, end: int) -> str:
+    if (end <= 0):
+        return ""
+    else:
+        cc = al_at(s, al_wrap((end - 1)))
+        if ((cc == 10) or (cc == 13)):
+            return rstrip_nl_loop(s, al_wrap((end - 1)))
+        else:
+            return al_sub(s, 0, end)
+
+# Ensures the client port differs from server port p1 by stepping colliding random draws in 20000..31999.
+# local
+def parse_port_pair(p1: int, p2_raw: int) -> int:
+    if (p2_raw == p1):
+        if (p1 < 31999):
+            return al_wrap((p1 + 1))
+        else:
+            return 20000
+    else:
+        return p2_raw
+
+# Server & Client shell functions with explicit minimal effect tags
+# Receives validated JitReq messages, executes their AST inside a zero-cap sandbox (1 MiB / 100k steps),
+# and replies with JitResp until JitBye or a 5-second idle timeout.
+# !caps: (!actors !net !jit !try)
+def srv_loop():
+    __xar_msg = recv_timeout(5000)  # recv-match
+    if __xar_msg is None:
+        return sym("timeout")
+    else:
+        __xar_m = __xar_msg[1]
+        match __xar_m:
+            case JitBye():
+                return sym("bye")
+            case JitReq(reply_pid, reply_port, code, fn_name, payload) if al_truthy(valid_req_fields_p(reply_pid, reply_port, code, fn_name)):
+                sb_res = xa_jit_sandbox(code, fn_name, [payload], "none", 1048576, 100000)
+                jit_ans = (al_at(sb_res, 1) if (vecp(sb_res) and al_eq(al_at(sb_res, 0), sym("ok"))) else [sym("sandbox-err"), sb_res])
+                xa_try((lambda : (node_connect(2, "127.0.0.1", reply_port), send(reply_pid, JitResp(sym("remote-jit-ok"), self(), jit_ans)))[-1]))
+                return srv_loop()
+            case _:
+                return srv_loop()
+
+# Starts authenticated TCP node 1 on port and enters the sandboxed remote-JIT server loop.
+# !caps: (!actors !net !jit !try)
+def run_server(port: int):
+    node_listen(1, port)
+    return srv_loop()
+
+# Connects to node 1, ships a sample AST and payload in JitReq, awaits JitResp, and sends JitBye.
+# !caps: (!actors !net)
+def run_client(srv_port: int, cli_port: int):
+    node_connect(1, "127.0.0.1", srv_port)
+    remote_main = make_pid(1, 1)
+    code = [[sym("def"), sym("agent-task"), [sym("m")], [sym("list"), [sym("get"), sym("m"), [sym("quote"), sym("kind")]], [sym("*"), [sym("get"), sym("m"), [sym("quote"), sym("n")]], 2], [sym("len"), [sym("get"), sym("m"), [sym("quote"), sym("v")]]]]]]
+    m = {sym("kind"): sym("shipped-ast"), sym("n"): 1000000000000000000000000000000, sym("v"): [10, 20, 30, 40]}
+    _s = send(remote_main, JitReq(self(), cli_port, code, "agent-task", m))
+    ans = (lambda __xar_msg: (raise_err("Remote JIT client timed out") if (__xar_msg is None) else (lambda __xar_m: ((lambda tag, worker, res: [tag, worker, res])(__xar_m.tag, __xar_m.worker, __xar_m.ans) if isinstance(__xar_m, JitResp) else None))(__xar_msg[1])))(recv_timeout(5000))
+    send(remote_main, JitBye())
+    return ans
+
+# Background actor that launches the separate JIT server process via sys-exec and reports its exit tuple.
+# !caps: (!actors !exec)
+def spawn_srv(parent: Pid, comp: str, srv_lp: str, port: int):
+    return send(parent, sys_exec([comp, "--jit-aln", srv_lp, "--call", "run-server", "--args", ("(" + str(port) + ")")], ""))
+
+# Creates a private 0700 temp directory (umask 077) for staging the server script, failing on bad output.
+# local
+# !caps: !exec
+def mk_priv_dir() -> str:
+    ex = sys_exec(["/bin/sh", "-c", "PATH=/usr/bin:/bin; umask 077; mktemp -d \"${TMPDIR:-/tmp}/alien_tcp_srv.XXXXXXXX\""], "")
+    rc = nth(0, ex)
+    td = rstrip_nl_loop(nth(1, ex), al_len(nth(1, ex)))
+    if ((rc == 0) and (al_len(td) > 0) and (al_at(td, 0) == 47)):
+        return td
+    else:
+        raise RuntimeError("failed to create private temp dir")
+
+# Random port in 20000..31999 from the kernel CSPRNG (not predictable from the clock).
+# local
+# !caps: !exec
+def random_port() -> int:
+    r = sys_exec(["/bin/sh", "-c", "PATH=/usr/bin:/bin; echo $((20000 + $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 12000))"], "")
+    out = rstrip_nl_loop(nth(1, r), al_len(nth(1, r)))
+    if ((nth(0, r) == 0) and (al_len(out) > 0)):
+        return int(out)
+    else:
+        raise RuntimeError("no random port")
+
+# Orchestrates the 2-process remote JIT demo on random loopback ports and cleans up the private temp dir.
+# !caps: (!actors !net !fs !exec)
+def demo(compiler_bin: str):
+    p1 = random_port()
+    p2 = parse_port_pair(p1, random_port())
+    td = mk_priv_dir()
+    srv_lp = (td + "/srv.aln")
+    _w = write_file(srv_lp, read_file("examples/remote_jit_tcp.aln"))
+    _l = node_listen(2, p2)
+    me = self()
+    _bg = spawn(spawn_srv, [me, compiler_bin, srv_lp, p1])
+    _wait = recv_timeout(400)
+    res = run_client(p1, p2)
+    _srv_done = (lambda __xar_msg: (None if (__xar_msg is None) else (lambda __xar_m: ((lambda _rc, _out, _err: True)(head(__xar_m), head(tail(__xar_m)), head(tail(tail(__xar_m)))) if (is_pair(__xar_m) and True and (is_pair(tail(__xar_m)) and True and (is_pair(tail(tail(__xar_m))) and True and (tail(tail(tail(__xar_m))) is None)))) else None))(__xar_msg[1])))(recv_timeout(2000))
+    _rm = sys_exec(["/bin/rm", "-rf", "--", td], "")
+    return res
+

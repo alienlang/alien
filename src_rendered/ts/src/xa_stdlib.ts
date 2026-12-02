@@ -1,0 +1,1737 @@
+// [Alien pure view (ts) | 128 fns, 0 structs | 0 effectful]
+// integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
+// mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+// Alien semantics helpers used below
+const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+function al_equal(a: any, b: any): any { // equal: structural
+  if (a === b) return true;
+  if (a instanceof Map && b instanceof Map) return a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)));
+  if (a && b && typeof a === "object" && typeof b === "object") {
+    const ka = Object.keys(a), kb = Object.keys(b);
+    return ka.length === kb.length && ka.every((k) => al_equal(a[k], b[k]));
+  }
+  return false;
+}
+function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
+  const out: number[] = [];
+  for (const ch of s) {
+    const c = ch.codePointAt(0)!;
+    if (c >= 0xDC80 && c <= 0xDCFF) out.push(c - 0xDC00);
+    else for (const b of new TextEncoder().encode(ch)) out.push(b);
+  }
+  return Uint8Array.from(out);
+}
+function al_idx(i: any): number { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
+  if (typeof i !== "bigint") throw new TypeError("index must be an integer");
+  return Number(i);
+}
+function al_at(v: any, i: any): any { // at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+  if (v === null) return null;
+  const b = typeof v === "string" ? al_bytes(v) : v; // strings are byte strings (UTF-8)
+  const k = i < 0 ? b.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
+  return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
+  if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
+  return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
+}
+function al_vec_ref(v: any, i: any): any { // negative i counts from the end; out of range is an error
+  const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
+  return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+function al_int(x: any): any { // int: integers unchanged, f64 truncated toward zero, strings parsed leniently (leading space/tab/CR/LF skipped; "12abc" -> 12, "abc" -> 0)
+  if (typeof x === "bigint") return x;
+  if (typeof x === "number") { if (!Number.isFinite(x)) throw new RangeError("int of a non-finite float"); return BigInt(Math.trunc(x)); }
+  if (typeof x === "string") { const m = /^[ \t\n\r]*([+-]?[0-9]+)/.exec(x); return m ? BigInt(m[1]) : 0n; }
+  throw new TypeError("int: unsupported operand");
+}
+function al_div(a: any, b: any): any { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
+  if (typeof a === "bigint" && typeof b === "bigint") {
+    if (b === 0n) throw new Error("division by zero");
+    const q = a / b; return (a % b !== 0n && (a < 0n) !== (b < 0n)) ? q - 1n : q;
+  }
+  if (typeof a === "number" && typeof b === "number") return a / b;
+  throw new TypeError("Cannot mix integer and float operands");
+}
+function al_mod(a: any, b: any): any { // integer floored modulo: result has the sign of b
+  if (typeof a !== "bigint" || typeof b !== "bigint") throw new TypeError("mod expects integer operands");
+  if (b === 0n) throw new Error("division by zero");
+  const m = a % b;
+  return (m !== 0n && (m < 0n) !== (b < 0n)) ? m + b : m;
+}
+const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
+
+/** Derives a literal "(" without embedding raw unbalanced parens in Stage-0 source strings. */
+export function xaStdLparen(): unknown {
+  return stringRef(formatSexp([1n]), 0n);
+}
+
+/** Derives a literal ")" without embedding raw unbalanced parens in Stage-0 source strings. */
+export function xaStdRparen(): unknown {
+  return stringRef(formatSexp([1n]), 2n);
+}
+
+/** Merges adjacent string pairs in one pass for O(N log N) balanced-tree string concatenation. */
+export function xaStdJoinPass(xs: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else if ((tail(xs) === null)) {
+    return reverse(cons(head(xs), acc));
+  } else {
+    const m = (head(xs) + nth(1n, xs));
+    return xaStdJoinPass(tail(tail(xs)), cons(m, acc));
+  }
+}
+
+/** Repeatedly pairs and concatenates string chunks into one string without quadratic copying. */
+export function xaStdJoinChunks(xs: unknown): unknown {
+  if ((xs === null)) {
+    return "";
+  } else if ((tail(xs) === null)) {
+    return head(xs);
+  } else {
+    return xaStdJoinChunks(xaStdJoinPass(xs, null));
+  }
+}
+
+/** Reverses an accumulated chunk list and joins it via balanced-tree concatenation. */
+export function xaStdJoinRev(rxs: unknown): unknown {
+  return xaStdJoinChunks(reverse(rxs));
+}
+
+/** Builds an indentation string in 8-space chunks then single spaces to minimize conses. */
+export function xaStdSpacesLoop(n: unknown, acc: unknown): unknown {
+  if ((n <= 0n)) {
+    return xaStdJoinRev(acc);
+  } else if ((n >= 8n)) {
+    return xaStdSpacesLoop((n - 8n), cons("        ", acc));
+  } else {
+    return xaStdSpacesLoop((n - 1n), cons(" ", acc));
+  }
+}
+
+/** Returns a string of n ASCII spaces for pretty-printer indentation. */
+export function xaStdSpaces(n: unknown): unknown {
+  return xaStdSpacesLoop(n, null);
+}
+
+/** Tail-recursively counts list elements for pretty-printer arity dispatch. */
+export function xaStdListLenLoop(xs: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return acc;
+  } else {
+    return xaStdListLenLoop(tail(xs), (acc + 1n));
+  }
+}
+
+/** Checks whether a value is nil-terminated so dotted pairs are formatted flat instead of as special forms. */
+export function xaStdProperListP(v: unknown): unknown {
+  if ((v === null)) {
+    return true;
+  } else if (pairp(v)) {
+    return xaStdProperListP(tail(v));
+  } else {
+    return null;
+  }
+}
+
+/** Maps backslash, quote, newline, tab, and CR byte codes to Lisp string escapes; passes others through. */
+export function xaStdEscChar(cc: unknown, ch: unknown): unknown {
+  if (al_equal(cc, 92n)) {
+    return "\\\\";
+  } else if (al_equal(cc, 34n)) {
+    return "\\\"";
+  } else if (al_equal(cc, 10n)) {
+    return "\\n";
+  } else if (al_equal(cc, 9n)) {
+    return "\\t";
+  } else if (al_equal(cc, 13n)) {
+    return "\\r";
+  } else {
+    return ch;
+  }
+}
+
+/** Scans ahead to the next byte needing string escaping so plain runs can be sliced verbatim. */
+export function xaStdEscRun(s: unknown, idx: unknown, lim: unknown): unknown {
+  if ((idx >= lim)) {
+    return idx;
+  } else {
+    const cc = al_at(s, idx);
+    if ((al_equal(cc, 92n) || al_equal(cc, 34n) || al_equal(cc, 10n) || al_equal(cc, 9n) || al_equal(cc, 13n))) {
+      return idx;
+    } else {
+      return xaStdEscRun(s, (idx + 1n), lim);
+    }
+  }
+}
+
+/** Alternates raw string slices with escaped characters and appends the closing quote at lim. */
+export function xaStdEscLoop(s: unknown, idx: unknown, lim: unknown, acc: unknown): unknown {
+  const e = xaStdEscRun(s, idx, lim);
+  const acc2 = ((e > idx) ? cons(al_sub(s, idx, e), acc) : acc);
+  if ((e >= lim)) {
+    return xaStdJoinRev(cons("\"", acc2));
+  } else {
+    return xaStdEscLoop(s, (e + 1n), lim, cons(xaStdEscChar(al_at(s, e), al_sub(s, e, (e + 1n))), acc2));
+  }
+}
+
+/** Formats a string as a double-quoted, backslash-escaped Lisp literal. */
+export function xaStdEscapeStr(s: unknown): unknown {
+  return xaStdEscLoop(s, 0n, al_len(s), ["\""]);
+}
+
+/** Recognizes 2-element (quote x) lists so the formatter prints them concisely as 'x. */
+export function xaStdIsQuoteForm(v: unknown): unknown {
+  if ((pairp(v) === null)) {
+    return null;
+  } else {
+    const hd = head(v);
+    if ((!(al_equal(hd, sym("quote"))))) {
+      return null;
+    } else {
+      const tl = tail(v);
+      if ((pairp(tl) === null)) {
+        return null;
+      } else {
+        return (tail(tl) === null);
+      }
+    }
+  }
+}
+
+/** Splits a proper or improper list into (reversed-elements . final-tail) iteratively. */
+export function xaStdCollectList(cur: unknown, acc: unknown): unknown {
+  if (pairp(cur)) {
+    return xaStdCollectList(tail(cur), cons(head(cur), acc));
+  } else {
+    return cons(acc, cur);
+  }
+}
+
+/** Pushes reversed list elements interleaved with spaces onto the formatter worklist so they emit in order. */
+export function xaStdPushRevElems(relems: unknown, stk: unknown): unknown {
+  if ((relems === null)) {
+    return stk;
+  } else {
+    const itm = head(relems);
+    const nxt = tail(relems);
+    const s1 = cons(cons(1n, itm), stk);
+    if ((nxt === null)) {
+      return s1;
+    } else {
+      const s2 = cons(cons(0n, " "), s1);
+      return xaStdPushRevElems(nxt, s2);
+    }
+  }
+}
+
+/** Formats a cons cell as 'x for quote forms or schedules its parenthesized/dotted elements on the worklist. */
+export function xaStdFmtPair(item: unknown, stk: unknown, out: unknown, lp: unknown, rp: unknown): unknown {
+  if (al_truthy(xaStdIsQuoteForm(item))) {
+    return xaStdFmtLoop(cons(cons(1n, nth(1n, item)), stk), cons("'", out), lp, rp);
+  } else {
+    const col = xaStdCollectList(item, null);
+    const relems = head(col);
+    const tail_2 = tail(col);
+    const s1 = cons(cons(0n, rp), stk);
+    const s2 = xaStdFmtPairTail(tail_2, s1);
+    const s3 = xaStdPushRevElems(relems, s2);
+    return xaStdFmtLoop(s3, cons(lp, out), lp, rp);
+  }
+}
+
+/** Pushes " . " and a non-nil dotted tail onto the formatter worklist before the closing paren. */
+export function xaStdFmtPairTail(tail_2: unknown, stk: unknown): unknown {
+  if ((tail_2 === null)) {
+    return stk;
+  } else {
+    const s1 = cons(cons(1n, tail_2), stk);
+    return cons(cons(0n, " . "), s1);
+  }
+}
+
+/**
+ * Iterative stack machine (tag 0 = raw text, tag 1 = datum) that formats nested S-expressions
+ * without call-stack recursion, delegating unknown runtime handles to builtin format-sexp.
+ */
+export function xaStdFmtLoop(stk: unknown, out: unknown, lp: unknown, rp: unknown): unknown {
+  if ((stk === null)) {
+    return xaStdJoinRev(out);
+  } else {
+    const top = head(stk);
+    const rem = tail(stk);
+    const tag = head(top);
+    const item = tail(top);
+    if (al_equal(tag, 0n)) {
+      return xaStdFmtLoop(rem, cons(item, out), lp, rp);
+    } else if ((item === null)) {
+      return xaStdFmtLoop(rem, cons("nil", out), lp, rp);
+    } else if (symbolp(item)) {
+      return xaStdFmtLoop(rem, cons(xaStdSymRepr(String(item)), out), lp, rp);
+    } else if (numberp(item)) {
+      return xaStdFmtLoop(rem, cons(String(item), out), lp, rp);
+    } else if (stringp(item)) {
+      return xaStdFmtLoop(rem, cons(xaStdEscapeStr(item), out), lp, rp);
+    } else if (pairp(item)) {
+      return xaStdFmtPair(item, rem, out, lp, rp);
+    } else {
+      return xaStdFmtLoop(rem, cons(formatSexp(item), out), lp, rp);
+    }
+  }
+}
+
+/** Tail-recursive single-line S-expression serializer safe on arbitrarily deep structures. */
+export function xaStdFormatSexp(val: unknown): unknown {
+  const lp = xaStdLparen();
+  const rp = xaStdRparen();
+  const job = cons(1n, val);
+  return xaStdFmtLoop([job], null, lp, rp);
+}
+
+/** Pushes reversed subforms onto the pretty-printer stack with a shared column indent and separator. */
+export function xaStdPushPrettyRev(ritems: unknown, ind: unknown, sep: unknown, stk: unknown): unknown {
+  if ((ritems === null)) {
+    return stk;
+  } else {
+    const itm = head(ritems);
+    const __th_1 = stk;
+    const __th_2 = cons([1n, itm, ind], __th_1);
+    const __th_3 = cons([0n, sep, 0n], __th_2);
+    return xaStdPushPrettyRev(tail(ritems), ind, sep, __th_3);
+  }
+}
+
+/** Joins single-line representations of a defun body with spaces to test whether it fits in 88 columns. */
+export function xaStdFmtDefunFlat(xs: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return xaStdJoinRev(acc);
+  } else {
+    const s = xaStdFormatSexp(head(xs));
+    const nxt = tail(xs);
+    if ((nxt === null)) {
+      return xaStdJoinRev(cons(s, acc));
+    } else {
+      return xaStdFmtDefunFlat(nxt, cons(" ", cons(s, acc)));
+    }
+  }
+}
+
+/** Formats (defun ...) flat when within 88 columns, otherwise breaks body forms at ind + 2. */
+export function xaStdPrDefun(val: unknown, ind: unknown, stk: unknown, out: unknown, lp: unknown, rp: unknown): unknown {
+  const nm = xaStdFormatSexp(nth(1n, val));
+  const ps = nth(2n, val);
+  const body = tail(tail(tail(val)));
+  const pstr = xaStdPrParams(ps, lp, rp);
+  const hdr = (lp + ("defun " + (nm + (" " + pstr))));
+  const bflat = xaStdFmtDefunFlat(body, null);
+  const flat = (hdr + (" " + (bflat + rp)));
+  const totlen = (al_len(flat) + ind);
+  if ((totlen <= 88n)) {
+    return xaStdPrLoop(stk, cons(flat, out), lp, rp);
+  } else {
+    const nind = (ind + 2n);
+    const pad = ("\n" + xaStdSpaces(nind));
+    const s1 = cons([0n, rp, 0n], stk);
+    const s2 = xaStdPushPrettyRev(reverse(body), nind, pad, s1);
+    return xaStdPrLoop(s2, cons(hdr, out), lp, rp);
+  }
+}
+
+/** Formats a defun parameter list as () when empty instead of nil. */
+export function xaStdPrParams(ps: unknown, lp: unknown, rp: unknown): unknown {
+  if ((ps === null)) {
+    return (lp + rp);
+  } else {
+    return xaStdFormatSexp(ps);
+  }
+}
+
+/** Multi-line layout for let aligning bindings at ind + 6 and body forms at ind + 2. */
+export function xaStdPrLet(val: unknown, ind: unknown, stk: unknown, out: unknown, lp: unknown, rp: unknown): unknown {
+  const bnds = nth(1n, val);
+  const body = tail(tail(val));
+  const bindind = (ind + 6n);
+  const bodyind = (ind + 2n);
+  const bpad = ("\n" + xaStdSpaces(bindind));
+  const pad = ("\n" + xaStdSpaces(bodyind));
+  const s1 = cons([0n, rp, 0n], stk);
+  const s2 = xaStdPushPrettyRev(reverse(body), bodyind, pad, s1);
+  const s3 = cons([0n, rp, 0n], s2);
+  const s4 = xaStdPushPrettyRev(reverse(tail(bnds)), bindind, bpad, s3);
+  const s5 = cons([1n, head(bnds), bindind], s4);
+  const open = (lp + ("let " + lp));
+  return xaStdPrLoop(s5, cons(open, out), lp, rp);
+}
+
+/** Multi-line layout for if placing the test at ind + 4 and then/else branches at ind + 2. */
+export function xaStdPrIf(val: unknown, ind: unknown, stk: unknown, out: unknown, lp: unknown, rp: unknown): unknown {
+  const tst = nth(1n, val);
+  const thn = nth(2n, val);
+  const r3 = tail(tail(tail(val)));
+  const pad = ("\n" + xaStdSpaces((ind + 2n)));
+  const s1 = cons([0n, rp, 0n], stk);
+  const s2 = xaStdPrIfAlt(r3, (ind + 2n), pad, s1);
+  const s3 = cons([1n, thn, (ind + 2n)], s2);
+  const s4 = cons([0n, pad, 0n], s3);
+  const s5 = cons([1n, tst, (ind + 4n)], s4);
+  const open = (lp + "if ");
+  return xaStdPrLoop(s5, cons(open, out), lp, rp);
+}
+
+/** Pushes the optional else branch of an if form onto the pretty-printer worklist when present. */
+export function xaStdPrIfAlt(r3: unknown, ind: unknown, pad: unknown, stk: unknown): unknown {
+  if ((r3 === null)) {
+    return stk;
+  } else {
+    const s1 = cons([1n, head(r3), ind], stk);
+    return cons([0n, pad, 0n], s1);
+  }
+}
+
+/** Generic multi-line layout placing each argument of a head form (progn/list/and/or/catch-return) at ind + 2. */
+export function xaStdPrBlock(name: unknown, items: unknown, ind: unknown, stk: unknown, out: unknown, lp: unknown, rp: unknown): unknown {
+  const nind = (ind + 2n);
+  const pad = ("\n" + xaStdSpaces(nind));
+  const s1 = cons([0n, rp, 0n], stk);
+  const s2 = xaStdPushPrettyRev(reverse(items), nind, pad, s1);
+  const open = (lp + name);
+  return xaStdPrLoop(s2, cons(open, out), lp, rp);
+}
+
+/** Multi-line layout for while keeping the condition inline at ind + 7 and indenting body forms at ind + 2. */
+export function xaStdPrWhile(val: unknown, ind: unknown, stk: unknown, out: unknown, lp: unknown, rp: unknown): unknown {
+  const cond = nth(1n, val);
+  const body = tail(tail(val));
+  const nind = (ind + 2n);
+  const pad = ("\n" + xaStdSpaces(nind));
+  const s1 = cons([0n, rp, 0n], stk);
+  const s2 = xaStdPushPrettyRev(reverse(body), nind, pad, s1);
+  const s3 = cons([1n, cond, (ind + 7n)], s2);
+  const open = (lp + "while ");
+  return xaStdPrLoop(s3, cons(open, out), lp, rp);
+}
+
+/** Chooses between 88-column single-line output and form-specific multi-line layouts. */
+export function xaStdPrDispatch(val: unknown, ind: unknown, stk: unknown, out: unknown, lp: unknown, rp: unknown): unknown {
+  const hd = head(val);
+  const n = xaStdListLenLoop(val, 0n);
+  if ((al_equal(hd, sym("defun")) && (n >= 4n))) {
+    return xaStdPrDefun(val, ind, stk, out, lp, rp);
+  } else {
+    const flat = xaStdFormatSexp(val);
+    const totlen = (al_len(flat) + ind);
+    if ((totlen <= 88n)) {
+      return xaStdPrLoop(stk, cons(flat, out), lp, rp);
+    } else if ((al_equal(hd, sym("let")) && (n >= 3n) && pairp(nth(1n, val)))) {
+      return xaStdPrLet(val, ind, stk, out, lp, rp);
+    } else if ((al_equal(hd, sym("if")) && al_equal(n, 3n))) {
+      return xaStdPrIf(val, ind, stk, out, lp, rp);
+    } else if ((al_equal(hd, sym("if")) && al_equal(n, 4n))) {
+      return xaStdPrIf(val, ind, stk, out, lp, rp);
+    } else if ((al_equal(hd, sym("list")) && (n >= 4n))) {
+      return xaStdPrBlock("list", tail(val), ind, stk, out, lp, rp);
+    } else if ((al_equal(hd, sym("catch-return")) && (n >= 2n))) {
+      return xaStdPrBlock("catch-return", tail(val), ind, stk, out, lp, rp);
+    } else if ((al_equal(hd, sym("while")) && (n >= 3n))) {
+      return xaStdPrWhile(val, ind, stk, out, lp, rp);
+    } else if ((al_equal(hd, sym("progn")) && (n >= 2n))) {
+      return xaStdPrBlock("progn", tail(val), ind, stk, out, lp, rp);
+    } else if ((al_equal(hd, sym("and")) && (n >= 3n))) {
+      return xaStdPrBlock("and", tail(val), ind, stk, out, lp, rp);
+    } else if ((al_equal(hd, sym("or")) && (n >= 3n))) {
+      return xaStdPrBlock("or", tail(val), ind, stk, out, lp, rp);
+    } else {
+      return xaStdPrLoop(stk, cons(flat, out), lp, rp);
+    }
+  }
+}
+
+/** Iterative worklist driver (tag 0 = raw text, tag 1 = form + indent) for 88-column pretty-printing. */
+export function xaStdPrLoop(stk: unknown, out: unknown, lp: unknown, rp: unknown): unknown {
+  if ((stk === null)) {
+    return xaStdJoinRev(out);
+  } else {
+    const top = head(stk);
+    const rem = tail(stk);
+    const tag = head(top);
+    const val = nth(1n, top);
+    const ind = nth(2n, top);
+    if (al_equal(tag, 0n)) {
+      return xaStdPrLoop(rem, cons(val, out), lp, rp);
+    } else if ((pairp(val) === null)) {
+      return xaStdPrLoop(rem, cons(xaStdFormatSexp(val), out), lp, rp);
+    } else if ((xaStdProperListP(val) === null)) {
+      return xaStdPrLoop(rem, cons(xaStdFormatSexp(val), out), lp, rp);
+    } else {
+      return xaStdPrDispatch(val, ind, rem, out, lp, rp);
+    }
+  }
+}
+
+/** Pretty-prints top-level forms separated by blank lines with a single trailing newline. */
+export function xaStdFormatProgLoop(forms: unknown, acc: unknown, lp: unknown, rp: unknown): unknown {
+  if ((forms === null)) {
+    return xaStdJoinRev(cons("\n", acc));
+  } else {
+    const job = [1n, head(forms), 0n];
+    const fstr = xaStdPrLoop([job], null, lp, rp);
+    const nxt = tail(forms);
+    if ((nxt === null)) {
+      return xaStdFormatProgLoop(nxt, cons(fstr, acc), lp, rp);
+    } else {
+      return xaStdFormatProgLoop(nxt, cons("\n\n", cons(fstr, acc)), lp, rp);
+    }
+  }
+}
+
+/** Formats a list of top-level forms into an 88-column program string, or "" when empty. */
+export function xaStdFormatProgram(forms: unknown): unknown {
+  if ((forms === null)) {
+    return "";
+  } else {
+    const lp = xaStdLparen();
+    const rp = xaStdRparen();
+    return xaStdFormatProgLoop(forms, null, lp, rp);
+  }
+}
+
+/** Recognizes ASCII whitespace bytes (space, tab, LF, CR) for the Lisp tokenizer. */
+export function xaStdIsWs(cc: unknown): unknown {
+  return (al_equal(cc, 32n) || (al_equal(cc, 9n) || (al_equal(cc, 10n) || al_equal(cc, 13n))));
+}
+
+/** Recognizes bytes that terminate an unquoted atom (whitespace, parens, ';', quotes, ',', '`'). */
+export function xaStdIsDelim(cc: unknown): unknown {
+  if (al_truthy(xaStdIsWs(cc))) {
+    return true;
+  } else {
+    return (al_equal(cc, 40n) || (al_equal(cc, 41n) || (al_equal(cc, 59n) || (al_equal(cc, 34n) || (al_equal(cc, 39n) || (al_equal(cc, 44n) || al_equal(cc, 96n)))))));
+  }
+}
+
+/** Advances past a ';' line comment up to (without consuming) the terminating LF or EOF. */
+export function xaStdSkipComment(s: unknown, idx: unknown, n: unknown): unknown {
+  if ((idx >= n)) {
+    return idx;
+  } else {
+    const cc = charCode(stringRef(s, idx));
+    if (al_equal(cc, 10n)) {
+      return idx;
+    } else {
+      return xaStdSkipComment(s, (idx + 1n), n);
+    }
+  }
+}
+
+/** Scans forward to the next delimiter or EOF to bound an unquoted atom token. */
+export function xaStdScanAtom(s: unknown, idx: unknown, n: unknown): unknown {
+  if ((idx >= n)) {
+    return idx;
+  } else {
+    const cc = charCode(stringRef(s, idx));
+    if (al_truthy(xaStdIsDelim(cc))) {
+      return idx;
+    } else {
+      return xaStdScanAtom(s, (idx + 1n), n);
+    }
+  }
+}
+
+/** Decodes single-character escape codes (n, t, r, ", \), passing unrecognized escaped chars literally. */
+export function xaStdUnesc(ch: unknown): unknown {
+  if (al_equal(ch, "n")) {
+    return "\n";
+  } else if (al_equal(ch, "t")) {
+    return "\t";
+  } else if (al_equal(ch, "r")) {
+    return "\r";
+  } else if (al_equal(ch, "\"")) {
+    return "\"";
+  } else if (al_equal(ch, "\\")) {
+    return "\\";
+  } else {
+    return ch;
+  }
+}
+
+/** Scans a string or |symbol| body up to its closing delimiter or backslash so plain spans slice in bulk. */
+export function xaStdScanRun(s: unknown, idx: unknown, n: unknown, term: unknown): unknown {
+  if ((idx >= n)) {
+    return idx;
+  } else {
+    const cc = al_at(s, idx);
+    if ((al_equal(cc, term) || al_equal(cc, 92n))) {
+      return idx;
+    } else {
+      return xaStdScanRun(s, (idx + 1n), n, term);
+    }
+  }
+}
+
+/** Scans a delimited string (34) or |symbol| (124) into (next-idx . text), erroring if unterminated. */
+export function xaStdScanStr(s: unknown, idx: unknown, n: unknown, acc: unknown, term: unknown): unknown {
+  const e = xaStdScanRun(s, idx, n, term);
+  const acc2 = ((e > idx) ? cons(al_sub(s, idx, e), acc) : acc);
+  if (((e + 1n) >= n)) {
+    if (((e < n) && al_equal(al_at(s, e), term))) {
+      return cons((e + 1n), xaStdJoinRev(acc2));
+    } else {
+      throw new Error((al_equal(term, 34n) ? "Unterminated string literal" : "Unterminated |symbol|"));
+    }
+  } else if (al_equal(al_at(s, e), term)) {
+    return cons((e + 1n), xaStdJoinRev(acc2));
+  } else {
+    return xaStdScanStrEsc(s, e, n, acc2, term);
+  }
+}
+
+/** Consumes one backslash-escaped character inside a string or |symbol| and resumes scanning. */
+export function xaStdScanStrEsc(s: unknown, idx: unknown, n: unknown, acc: unknown, term: unknown): unknown {
+  const nxtch = stringRef(s, (idx + 1n));
+  const rep = xaStdUnesc(nxtch);
+  return xaStdScanStr(s, (idx + 2n), n, cons(rep, acc), term);
+}
+
+/** Tail-recursive lexer emitting (kind . val) tokens: 1=(, 2=), 3=quote prefix, 4=str, 5=atom, 6=#(, 7=|sym|. */
+export function xaStdTokLoop(s: unknown, idx: unknown, n: unknown, acc: unknown): unknown {
+  if ((idx >= n)) {
+    return reverse(acc);
+  } else {
+    const cc = charCode(stringRef(s, idx));
+    if (al_truthy(xaStdIsWs(cc))) {
+      return xaStdTokLoop(s, (idx + 1n), n, acc);
+    } else if (al_equal(cc, 59n)) {
+      return xaStdTokComment(s, (idx + 1n), n, acc);
+    } else if ((al_equal(cc, 35n) && ((idx + 1n) < n) && al_equal(charCode(stringRef(s, (idx + 1n))), 40n))) {
+      return xaStdTokLoop(s, (idx + 2n), n, cons(cons(6n, null), acc));
+    } else if (al_equal(cc, 40n)) {
+      return xaStdTokLoop(s, (idx + 1n), n, cons(cons(1n, null), acc));
+    } else if (al_equal(cc, 41n)) {
+      return xaStdTokLoop(s, (idx + 1n), n, cons(cons(2n, null), acc));
+    } else if (al_equal(cc, 39n)) {
+      return xaStdTokLoop(s, (idx + 1n), n, cons(cons(3n, sym("quote")), acc));
+    } else if (al_equal(cc, 96n)) {
+      return xaStdTokLoop(s, (idx + 1n), n, cons(cons(3n, sym("quasiquote")), acc));
+    } else if (al_equal(cc, 44n)) {
+      if ((((idx + 1n) < n) && al_equal(charCode(stringRef(s, (idx + 1n))), 64n))) {
+        return xaStdTokLoop(s, (idx + 2n), n, cons(cons(3n, sym("unquote-splicing")), acc));
+      } else {
+        return xaStdTokLoop(s, (idx + 1n), n, cons(cons(3n, sym("unquote")), acc));
+      }
+    } else if (al_equal(cc, 34n)) {
+      return xaStdTokStr(s, (idx + 1n), n, acc);
+    } else if (al_equal(cc, 124n)) {
+      return xaStdTokBar(s, (idx + 1n), n, acc);
+    } else {
+      const end = xaStdScanAtom(s, idx, n);
+      const atm = al_sub(s, idx, end);
+      return xaStdTokLoop(s, end, n, cons(cons(5n, atm), acc));
+    }
+  }
+}
+
+/** Skips a ';' comment line and tail-calls back into the tokenizer loop. */
+export function xaStdTokComment(s: unknown, idx: unknown, n: unknown, acc: unknown): unknown {
+  const endc = xaStdSkipComment(s, idx, n);
+  return xaStdTokLoop(s, endc, n, acc);
+}
+
+/** Reads a double-quoted string literal into a kind-4 token and resumes tokenization. */
+export function xaStdTokStr(s: unknown, idx: unknown, n: unknown, acc: unknown): unknown {
+  const res = xaStdScanStr(s, idx, n, null, 34n);
+  const nidx = head(res);
+  const sv = tail(res);
+  return xaStdTokLoop(s, nidx, n, cons(cons(4n, sv), acc));
+}
+
+/** |name| symbol literal (token kind 7): same escapes as a string, terminated by an unescaped bar. */
+export function xaStdTokBar(s: unknown, idx: unknown, n: unknown, acc: unknown): unknown {
+  const res = xaStdScanStr(s, idx, n, null, 124n);
+  const nidx = head(res);
+  const sv = tail(res);
+  return xaStdTokLoop(s, nidx, n, cons(cons(7n, sv), acc));
+}
+
+/** Checks that every byte in [idx, n) is an ASCII decimal digit '0'..'9'. */
+export function xaStdAllDigits(s: unknown, idx: unknown, n: unknown): unknown {
+  if ((idx >= n)) {
+    return true;
+  } else {
+    const cc = charCode(stringRef(s, idx));
+    if (((cc < 48n) || (cc > 57n))) {
+      return null;
+    } else {
+      return xaStdAllDigits(s, (idx + 1n), n);
+    }
+  }
+}
+
+/** Recognizes base-10 integer literals (optional leading '-' followed by one or more digits). */
+export function xaStdIsIntStr(s: unknown): unknown {
+  const n = al_len(s);
+  if (al_equal(n, 0n)) {
+    return null;
+  } else {
+    const c0 = charCode(stringRef(s, 0n));
+    if ((al_equal(c0, 45n) && (n > 1n))) {
+      return xaStdAllDigits(s, 1n, n);
+    } else {
+      return xaStdAllDigits(s, 0n, n);
+    }
+  }
+}
+
+/**
+ * ---- f64 literal syntax ----
+ * An atom token is an f64 literal iff it is  [+-]? DIGITS ( "." DIGITS )? ( [eE] [+-]? DIGITS )?  with at least one of
+ * the fraction / the exponent present and nothing left over (1.5  -0.5  1e5  1.0e+22  2E-3).  "1." ".5" "1e" "e5"
+ * "1.2.3" "0x1f" "a.b" "1/2" stay symbols; inf / nan have no literal.  Value: xa-std-f64-parse (correctly rounded).
+ * Validates an optional [eE][+-]?DIGITS exponent suffix, returning -1 if malformed or i unchanged if absent.
+ */
+export function xaStdFlExpEnd(s: unknown, i: unknown, n: unknown): unknown {
+  if (((i < n) && (al_equal(al_at(s, i), 101n) || al_equal(al_at(s, i), 69n)))) {
+    const j = ((((i + 1n) < n) && (al_equal(al_at(s, (i + 1n)), 45n) || al_equal(al_at(s, (i + 1n)), 43n))) ? (i + 2n) : (i + 1n));
+    const k = xaStdF64ScanDigits(s, j, n);
+    if (al_equal(k, j)) {
+      return -1n;
+    } else {
+      return k;
+    }
+  } else {
+    return i;
+  }
+}
+
+/** Tests whether an atom matches the exact f64 literal grammar (digits with fraction and/or exponent). */
+export function xaStdFlLitP(s: unknown): unknown {
+  const n = al_len(s);
+  const c0 = ((n > 0n) ? al_at(s, 0n) : 0n);
+  const i1 = ((al_equal(c0, 45n) || al_equal(c0, 43n)) ? 1n : 0n);
+  const e1 = xaStdF64ScanDigits(s, i1, n);
+  if (al_equal(e1, i1)) {
+    return null;
+  } else {
+    const dot = ((e1 < n) && al_equal(al_at(s, e1), 46n));
+    const e2 = (al_truthy(dot) ? xaStdF64ScanDigits(s, (e1 + 1n), n) : e1);
+    if ((al_truthy(dot) && al_equal(e2, (e1 + 1n)))) {
+      return null;
+    } else {
+      const e3 = xaStdFlExpEnd(s, e2, n);
+      return (al_equal(e3, n) ? (al_truthy(dot) ? dot : (e3 > e2)) : null);
+    }
+  }
+}
+
+/** Converts an atom token into nil, t, integer, f64, the bare '.' dot sentinel, or an interned symbol. */
+export function xaStdParseAtom(s: unknown): unknown {
+  const low = stringDowncase(s);
+  if (al_equal(low, "nil")) {
+    return null;
+  } else if (al_equal(low, "t")) {
+    return true;
+  } else if (al_truthy(xaStdIsIntStr(s))) {
+    return al_int(s);
+  } else if (al_truthy(xaStdFlLitP(s))) {
+    return xaStdF64Parse(s);
+  } else if (al_equal(s, ".")) {
+    return xaStdDotMarker();
+  } else {
+    return stringToSymbol(s);
+  }
+}
+
+/** Wraps a datum in accumulated reader-prefix symbols (quote/quasiquote/unquote*) from innermost out. */
+export function xaStdWrapQuotes(val: unknown, pfxs: unknown): unknown {
+  if ((pfxs === null)) {
+    return val;
+  } else {
+    return xaStdWrapQuotes([head(pfxs), val], tail(pfxs));
+  }
+}
+
+/**
+ * A bare unescaped "." token is read as the dotted-pair marker: an f64 NaN, a value no other token can produce (there is
+ * no NaN literal). Where it is not the penultimate item of a list it turns back into the symbol '.; the quoted token
+ * |.| and (quote .) are ordinary symbols and never mark a dot.
+ */
+export function xaStdDotMarker(): unknown {
+  return (f64(0n) / f64(0n));
+}
+
+/** Identifies the NaN dotted-pair sentinel via x != x (unique because NaN has no reader literal). */
+export function xaStdDotP(x: unknown): unknown {
+  if (f64p(x)) {
+    return (!(x === x));
+  } else {
+    return null;
+  }
+}
+
+/** Restores a dotted-pair sentinel to the ordinary symbol '. when not acting as a cons separator. */
+export function xaStdUndot(x: unknown): unknown {
+  if (al_truthy(xaStdDotP(x))) {
+    return sym(".");
+  } else {
+    return x;
+  }
+}
+
+/** Reverses accumulated frame elements into forward order while turning any stray dot sentinels into '. */
+export function xaStdFixDots(ritems: unknown, acc: unknown): unknown {
+  if ((ritems === null)) {
+    return acc;
+  } else {
+    return xaStdFixDots(tail(ritems), cons(xaStdUndot(head(ritems)), acc));
+  }
+}
+
+/** Folds reversed head items onto an explicit dotted tail while normalizing any stray dot sentinels. */
+export function xaStdBuildListRev(ritems: unknown, acc: unknown): unknown {
+  if ((ritems === null)) {
+    return acc;
+  } else {
+    return xaStdBuildListRev(tail(ritems), cons(xaStdUndot(head(ritems)), acc));
+  }
+}
+
+/** Checks whether a reversed frame has >= 3 items with a bare dot sentinel in penultimate position. */
+export function xaStdDotPenultP(ritems: unknown): unknown {
+  return (pairp(ritems) ? (pairp(tail(ritems)) ? (pairp(tail(tail(ritems))) ? xaStdDotP(nth(1n, ritems)) : null) : null) : null);
+}
+
+/** Closes a (...) frame into a dotted pair list when penultimate is a bare dot, else a proper list. */
+export function xaStdCloseList(ritems: unknown): unknown {
+  if (al_truthy(xaStdDotPenultP(ritems))) {
+    return xaStdBuildListRev(tail(tail(ritems)), xaStdUndot(head(ritems)));
+  } else {
+    return xaStdFixDots(ritems, null);
+  }
+}
+
+/** Closes a #(...) frame into a vector, rejecting dotted-pair syntax inside vector literals. */
+export function xaStdCloseVec(ritems: unknown): unknown {
+  if (al_truthy(xaStdDotPenultP(ritems))) {
+    throw new Error("Dotted pair syntax not allowed inside vector literal");
+  } else {
+    return vec(...(xaStdFixDots(ritems, null)));
+  }
+}
+
+/** Dispatches closing of a completed delimiter frame to vector (fkind 2) or list construction. */
+export function xaStdCloseFrame(fkind: unknown, ritems: unknown): unknown {
+  if (al_equal(fkind, 2n)) {
+    return xaStdCloseVec(ritems);
+  } else {
+    return xaStdCloseList(ritems);
+  }
+}
+
+/** Applies pending quote prefixes (neutralizing a quoted dot), pushes the datum onto the top frame, and clears quotes. */
+export function xaStdAttach(val: unknown, stk: unknown, kstk: unknown, qstk: unknown, toks: unknown): unknown {
+  const qc = head(qstk);
+  const w = xaStdWrapQuotes(((qc === null) ? val : xaStdUndot(val)), qc);
+  const nstk = cons(cons(w, head(stk)), tail(stk));
+  const nqstk = cons(null, tail(qstk));
+  return xaStdParseLoop(toks, nstk, kstk, nqstk);
+}
+
+/** Finalizes parsing at EOF, erroring on unclosed delimiters or dangling quotes and returning top-level forms. */
+export function xaStdParseEnd(stk: unknown, qstk: unknown): unknown {
+  if ((pairp(tail(stk)) || (!(head(qstk) === null)))) {
+    throw new Error("Unclosed '(' or '#(' or dangling quote");
+  } else {
+    return xaStdFixDots(head(stk), null);
+  }
+}
+
+/** Iterative shift-reduce parser tracking nested frames (stk), frame kinds (kstk), and quote stacks (qstk). */
+export function xaStdParseLoop(toks: unknown, stk: unknown, kstk: unknown, qstk: unknown): unknown {
+  if ((toks === null)) {
+    return xaStdParseEnd(stk, qstk);
+  } else {
+    const tok = head(toks);
+    const rem = tail(toks);
+    const kind = head(tok);
+    const val = tail(tok);
+    if (al_equal(kind, 3n)) {
+      return xaStdParseLoop(rem, stk, kstk, cons(cons(val, head(qstk)), tail(qstk)));
+    } else if (al_equal(kind, 1n)) {
+      return xaStdParseLoop(rem, cons(null, stk), cons(1n, kstk), cons(null, qstk));
+    } else if (al_equal(kind, 6n)) {
+      return xaStdParseLoop(rem, cons(null, stk), cons(2n, kstk), cons(null, qstk));
+    } else if (al_equal(kind, 2n)) {
+      return xaStdParseRparen(rem, stk, kstk, qstk);
+    } else if (al_equal(kind, 4n)) {
+      return xaStdAttach(val, stk, kstk, qstk, rem);
+    } else if (al_equal(kind, 7n)) {
+      return xaStdAttach(stringToSymbol(val), stk, kstk, qstk, rem);
+    } else {
+      const atom = xaStdParseAtom(val);
+      return xaStdAttach(atom, stk, kstk, qstk, rem);
+    }
+  }
+}
+
+/** Closes the innermost list/vector frame on ')', erroring on unmatched ')' or dangling quote prefixes. */
+export function xaStdParseRparen(rem: unknown, stk: unknown, kstk: unknown, qstk: unknown): unknown {
+  if ((tail(stk) === null)) {
+    throw new Error("Unexpected ')'");
+  } else if ((!(head(qstk) === null))) {
+    throw new Error("Dangling quote before ')'");
+  } else {
+    const closed = xaStdCloseFrame(head(kstk), head(stk));
+    return xaStdAttach(closed, tail(stk), tail(kstk), tail(qstk), rem);
+  }
+}
+
+/** Tail-recursive Lisp reader entry point lexing and parsing source text into a list of S-expressions. */
+export function xaStdParseLisp(src: unknown): unknown {
+  const toks = xaStdTokLoop(src, 0n, al_len(src), null);
+  return xaStdParseLoop(toks, [null], [0n], [null]);
+}
+
+/**
+ * ---- Symbol printing: |bars| only when the plain name would not read back as the same symbol ----
+ * A plain symbol prints as its name. A name that is empty, "nil", integer-like (xa-std-is-int-str), float-like (xa-std-fl-lit-p), ".",
+ * starts with "#", or contains whitespace / ( ) ; ' " ` , | \ prints as |name| with "|" and "\" escaped
+ * as \| and \\ (every other byte raw). Both readers read |...| (at the start of a token) as that symbol.
+ * Tests whether a byte code cannot appear unescaped in a bare symbol (whitespace, delimiters, '|', '\').
+ */
+export function xaStdSymBadChar(cc: unknown): unknown {
+  return (al_equal(cc, 32n) || (al_equal(cc, 9n) || (al_equal(cc, 10n) || (al_equal(cc, 13n) || (al_equal(cc, 40n) || (al_equal(cc, 41n) || (al_equal(cc, 59n) || (al_equal(cc, 39n) || (al_equal(cc, 34n) || (al_equal(cc, 96n) || (al_equal(cc, 44n) || (al_equal(cc, 124n) || al_equal(cc, 92n)))))))))))));
+}
+
+/** Scans a symbol's bytes to detect any character that forces |...| bar-quoting. */
+export function xaStdSymScan(s: unknown, i: unknown, n: unknown): unknown {
+  if ((i >= n)) {
+    return null;
+  } else if (al_truthy(xaStdSymBadChar(al_at(s, i)))) {
+    return true;
+  } else {
+    return xaStdSymScan(s, (i + 1n), n);
+  }
+}
+
+/** Decides whether a symbol must print with |...| so parse-lisp reads it back as the same symbol. */
+export function xaStdSymNeedsBar(s: unknown): unknown {
+  const n = al_len(s);
+  if (al_equal(n, 0n)) {
+    return true;
+  } else if (al_equal(s, "nil")) {
+    return true;
+  } else if (al_equal(s, ".")) {
+    return true;
+  } else if (al_equal(al_at(s, 0n), 35n)) {
+    return true;
+  } else if (al_truthy(xaStdIsIntStr(s))) {
+    return true;
+  } else if (al_truthy(xaStdFlLitP(s))) {
+    return true;
+  } else {
+    return xaStdSymScan(s, 0n, n);
+  }
+}
+
+/** Scans ahead inside a bar-quoted symbol name to the next '|' or '\' requiring a backslash escape. */
+export function xaStdSymBarRun(s: unknown, i: unknown, n: unknown): unknown {
+  if ((i >= n)) {
+    return i;
+  } else {
+    const cc = al_at(s, i);
+    if ((al_equal(cc, 124n) || al_equal(cc, 92n))) {
+      return i;
+    } else {
+      return xaStdSymBarRun(s, (i + 1n), n);
+    }
+  }
+}
+
+/** Wraps a symbol name in |...| while escaping only '|' and '\' and slicing plain spans verbatim. */
+export function xaStdSymBarEsc(s: unknown, i: unknown, n: unknown, acc: unknown): unknown {
+  const e = xaStdSymBarRun(s, i, n);
+  const acc2 = ((e > i) ? cons(al_sub(s, i, e), acc) : acc);
+  if ((e >= n)) {
+    return xaStdJoinRev(cons("|", acc2));
+  } else {
+    return xaStdSymBarEsc(s, (e + 1n), n, cons((al_equal(al_at(s, e), 124n) ? "\\|" : "\\\\"), acc2));
+  }
+}
+
+/** Returns a symbol's round-trip-safe printed form, bar-quoting only when plain syntax would misparse. */
+export function xaStdSymRepr(s: unknown): unknown {
+  if (al_truthy(xaStdSymNeedsBar(s))) {
+    return xaStdSymBarEsc(s, 0n, al_len(s), ["|"]);
+  } else {
+    return s;
+  }
+}
+
+/**
+ * ---- exact big-integer helper for the f64 parser fallback (f64 -> text is native: Ryu in the runtime, rt_ryu) ----
+ * Tail-recursive exponentiation by squaring for exact BigInt powers of 2 and 10.
+ */
+export function xaStdPow(b: unknown, n: unknown, acc: unknown): unknown {
+  if ((n <= 0n)) {
+    return acc;
+  } else if (al_equal(al_mod(n, 2n), 1n)) {
+    return xaStdPow((b * b), al_div(n, 2n), (acc * b));
+  } else {
+    return xaStdPow((b * b), al_div(n, 2n), acc);
+  }
+}
+
+/** Returns exact 2^64 as an f64 for 64-bit exponent steps in xa-std-f64-ldexp. */
+export function xaStdFTwo64(): unknown {
+  return (f64(4294967296n) * f64(4294967296n));
+}
+
+/**
+ * ---- string -> f64, correctly rounded (nearest, ties to even): the exact fallback of the f64 parser. The runtime's fast
+ * path handles <= 15 digits with |exponent| <= 22; everything else goes to the native Eisel-Lemire (rt_el_scan), which
+ * hands the rare undecided cases (subnormals, values within rounding distance of a halfway point) here through the
+ * hook xfn___xa_f64_parse ----
+ * Computes the bit-length of a positive integer one bit at a time once below 2^64.
+ */
+export function xaStdBitlenLo(n: unknown, acc: unknown): unknown {
+  if ((n < 1n)) {
+    return acc;
+  } else {
+    return xaStdBitlenLo(al_div(n, 2n), (acc + 1n));
+  }
+}
+
+/** Computes exact BigInt bit-length in 64-bit chunks before falling through to xa-std-bitlen-lo. */
+export function xaStdBitlen(n: unknown, acc: unknown, p64: unknown): unknown {
+  if ((n >= p64)) {
+    return xaStdBitlen(al_div(n, p64), (acc + 64n), p64);
+  } else {
+    return xaStdBitlenLo(n, acc);
+  }
+}
+
+/** Scales an exact ratio (num/den) by 2^k, shifting numerator for k >= 0 or denominator for k < 0. */
+export function xaStdNdScaled(num: unknown, den: unknown, k: unknown): unknown {
+  if ((k >= 0n)) {
+    return cons((num * xaStdPow(2n, k, 1n)), den);
+  } else {
+    return cons(num, (den * xaStdPow(2n, (0n - k), 1n)));
+  }
+}
+
+/** Multiplies an f64 by 2^(-k) using exact power-of-two steps (2^64 and 2) without introducing rounding error. */
+export function xaStdF64Ldexp(x: unknown, k: unknown): unknown {
+  if ((k >= 64n)) {
+    return xaStdF64Ldexp((x / xaStdFTwo64()), (k - 64n));
+  } else if ((k >= 1n)) {
+    return xaStdF64Ldexp((x / f64(2n)), (k - 1n));
+  } else if ((k <= -64n)) {
+    return xaStdF64Ldexp((x * xaStdFTwo64()), (k + 64n));
+  } else if ((k <= -1n)) {
+    return xaStdF64Ldexp((x * f64(2n)), (k + 1n));
+  } else {
+    return x;
+  }
+}
+
+/** Scales the rounded 53-bit significand q by 2^(-k) and applies sign, overflowing to +-inf past 2^1024. */
+export function xaStdF64Build(q: unknown, k: unknown, neg: unknown): unknown {
+  const x = (((xaStdBitlenLo(q, 0n) - k) > 1024n) ? f64("inf") : xaStdF64Ldexp(f64(q), k));
+  if (al_truthy(neg)) {
+    return (x * f64(-1n));
+  } else {
+    return x;
+  }
+}
+
+/** Rounds exact scaled ratio (num/den)*2^k via IEEE-754 nearest-even before assembling the f64. */
+export function xaStdF64Round(num: unknown, den: unknown, k: unknown, neg: unknown): unknown {
+  const nd = xaStdNdScaled(num, den, k);
+  const nn = head(nd);
+  const dd = tail(nd);
+  const q = al_div(nn, dd);
+  const r2 = (al_mod(nn, dd) * 2n);
+  return xaStdF64Build(((r2 > dd) ? (q + 1n) : ((r2 < dd) ? q : (al_equal(al_mod(q, 2n), 1n) ? (q + 1n) : q))), k, neg);
+}
+
+/** Picks the binary shift placing num/den into the 53-bit normal significand band (clamping at subnormal 1074). */
+export function xaStdF64FromRatio(num: unknown, den: unknown, neg: unknown): unknown {
+  const p64 = xaStdPow(2n, 64n, 1n);
+  const k0 = (52n - (xaStdBitlen(num, 0n, p64) - xaStdBitlen(den, 0n, p64)));
+  const nd = xaStdNdScaled(num, den, k0);
+  const k1 = ((al_div(head(nd), tail(nd)) < 4503599627370496n) ? (k0 + 1n) : k0);
+  return xaStdF64Round(num, den, ((k1 > 1074n) ? 1074n : k1), neg);
+}
+
+/** Converts decimal d * 10^e to f64, short-circuiting guaranteed overflow/underflow before exact BigInt scaling. */
+export function xaStdF64Conv(d: unknown, e: unknown, l: unknown, neg: unknown): unknown {
+  if ((((l - 1n) + e) >= 309n)) {
+    if (al_truthy(neg)) {
+      return f64("-inf");
+    } else {
+      return f64("inf");
+    }
+  } else if (((l + e) <= -326n)) {
+    if (al_truthy(neg)) {
+      return (f64(0n) * f64(-1n));
+    } else {
+      return f64(0n);
+    }
+  } else if ((e >= 0n)) {
+    return xaStdF64FromRatio((d * xaStdPow(10n, e, 1n)), 1n, neg);
+  } else {
+    return xaStdF64FromRatio(d, xaStdPow(10n, (0n - e), 1n), neg);
+  }
+}
+
+/** Advances past leading ASCII whitespace before parsing an f64 string. */
+export function xaStdF64Skipws(s: unknown, i: unknown, n: unknown): unknown {
+  if ((i >= n)) {
+    return i;
+  } else {
+    const c = al_at(s, i);
+    if ((al_equal(c, 32n) || al_equal(c, 9n) || al_equal(c, 10n) || al_equal(c, 13n))) {
+      return xaStdF64Skipws(s, (i + 1n), n);
+    } else {
+      return i;
+    }
+  }
+}
+
+/** Scans a maximal contiguous run of ASCII decimal digits and returns the stopping index. */
+export function xaStdF64ScanDigits(s: unknown, i: unknown, n: unknown): unknown {
+  if ((i >= n)) {
+    return i;
+  } else {
+    const c = al_at(s, i);
+    if (((c >= 48n) && (c <= 57n))) {
+      return xaStdF64ScanDigits(s, (i + 1n), n);
+    } else {
+      return i;
+    }
+  }
+}
+
+/** Parses an unsigned exponent, saturating past 10^6 to avoid huge BigInt exponents while preserving overflow/underflow. */
+export function xaStdF64ExpVal(s: unknown, i: unknown, n: unknown, acc: unknown): unknown {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    const c = al_at(s, i);
+    if (((c >= 48n) && (c <= 57n))) {
+      return xaStdF64ExpVal(s, (i + 1n), n, ((acc > 1000000n) ? acc : ((acc * 10n) + (c - 48n))));
+    } else {
+      return acc;
+    }
+  }
+}
+
+/** Parses an optional signed [eE][+-]?DIGITS exponent suffix, returning 0 if absent. */
+export function xaStdF64Exp(s: unknown, i: unknown, n: unknown): unknown {
+  if (((i < n) && (al_equal(al_at(s, i), 101n) || al_equal(al_at(s, i), 69n)))) {
+    const c = (((i + 1n) < n) ? al_at(s, (i + 1n)) : 0n);
+    if (al_equal(c, 45n)) {
+      return (0n - xaStdF64ExpVal(s, (i + 2n), n, 0n));
+    } else if (al_equal(c, 43n)) {
+      return xaStdF64ExpVal(s, (i + 2n), n, 0n);
+    } else {
+      return xaStdF64ExpVal(s, (i + 1n), n, 0n);
+    }
+  } else {
+    return 0n;
+  }
+}
+
+/** Advances past leading '0' characters in the concatenated decimal significand. */
+export function xaStdF64Lead0(s: unknown, i: unknown, n: unknown): unknown {
+  if (((i < n) && al_equal(al_at(s, i), 48n))) {
+    return xaStdF64Lead0(s, (i + 1n), n);
+  } else {
+    return i;
+  }
+}
+
+/** Checks whether any truncated trailing digit is nonzero to compute the sticky rounding digit. */
+export function xaStdF64AnyNz(s: unknown, i: unknown, n: unknown): unknown {
+  if ((i >= n)) {
+    return null;
+  } else if (al_equal(al_at(s, i), 48n)) {
+    return xaStdF64AnyNz(s, (i + 1n), n);
+  } else {
+    return true;
+  }
+}
+
+/** Normalizes decimal significand digits (preserving -0.0) and truncates past 800 digits with a sticky digit. */
+export function xaStdF64FromDigits(all: unknown, f: unknown, ex: unknown, neg: unknown): unknown {
+  const nl = al_len(all);
+  const z = xaStdF64Lead0(all, 0n, nl);
+  if ((z >= nl)) {
+    if (al_truthy(neg)) {
+      return (f64(0n) * f64(-1n));
+    } else {
+      return f64(0n);
+    }
+  } else {
+    const sig = (nl - z);
+    if ((sig > 800n)) {
+      const d = al_int((al_sub(all, z, (z + 800n)) + (al_truthy(xaStdF64AnyNz(all, (z + 800n), nl)) ? "1" : "0")));
+      return xaStdF64Conv(d, ((ex - f) + (sig - 801n)), 801n, neg);
+    } else {
+      return xaStdF64Conv(al_int(al_sub(all, z, nl)), (ex - f), sig, neg);
+    }
+  }
+}
+
+/** Exact round-to-nearest-even decimal string to f64 parser backing parse-lisp and runtime hook xfn___xa_f64_parse. */
+export function xaStdF64Parse(s: unknown): unknown {
+  const n = al_len(s);
+  const i0 = xaStdF64Skipws(s, 0n, n);
+  const c0 = ((i0 < n) ? al_at(s, i0) : 0n);
+  const i1 = ((al_equal(c0, 45n) || al_equal(c0, 43n)) ? (i0 + 1n) : i0);
+  const e1 = xaStdF64ScanDigits(s, i1, n);
+  const dot = ((e1 < n) && al_equal(al_at(s, e1), 46n));
+  const e2 = (al_truthy(dot) ? xaStdF64ScanDigits(s, (e1 + 1n), n) : e1);
+  const fs = (al_truthy(dot) ? al_sub(s, (e1 + 1n), e2) : "");
+  return xaStdF64FromDigits((al_sub(s, i1, e1) + fs), al_len(fs), xaStdF64Exp(s, e2, n), (al_equal(c0, 45n) && ((e1 > i1) || (e2 > (e1 + 1n)))));
+}
+
+/** Maps a 4-bit nibble (0..15) to its lowercase hex digit for JSON \u00xx escapes. */
+export function xaStdJxHex(d: unknown): unknown {
+  return al_sub("0123456789abcdef", d, al_wrap((d + 1n)));
+}
+
+/** Encodes a single byte as a JSON \u00xx escape sequence. */
+export function xaStdJxU00(c: unknown): unknown {
+  return ("\\u00" + (xaStdJxHex((c >> 4n)) + xaStdJxHex((c & 15n))));
+}
+
+/** Tests whether byte i is a valid UTF-8 continuation byte (0x80..0xBF). */
+export function xaStdJxCont(s: unknown, i: unknown, n: unknown): unknown {
+  if ((i < n)) {
+    const b = al_at(s, i);
+    return ((b >= 128n) && (b < 192n));
+  } else {
+    return null;
+  }
+}
+
+/** Checks that byte i is in bounds and within [lo, hi] for UTF-8 boundary validation. */
+export function xaStdJxIn(s: unknown, i: unknown, n: unknown, lo: unknown, hi: unknown): unknown {
+  if ((i < n)) {
+    const b = al_at(s, i);
+    return ((b >= lo) && (b <= hi));
+  } else {
+    return null;
+  }
+}
+
+/** Validates a 4-byte UTF-8 sequence (0xF0..0xF4), rejecting overlong encodings and > U+10FFFF. */
+export function xaStdJxSeq4(s: unknown, i: unknown, n: unknown, c: unknown): unknown {
+  return (al_truthy(((c === 240n) ? xaStdJxIn(s, al_wrap((i + 1n)), n, 144n, 191n) : ((c === 244n) ? xaStdJxIn(s, al_wrap((i + 1n)), n, 128n, 143n) : xaStdJxCont(s, al_wrap((i + 1n)), n)))) ? (al_truthy(xaStdJxCont(s, al_wrap((i + 2n)), n)) ? xaStdJxCont(s, al_wrap((i + 3n)), n) : null) : null);
+}
+
+/** Validates a 3-byte UTF-8 sequence (0xE0..0xEF), rejecting overlong encodings and UTF-16 surrogates. */
+export function xaStdJxSeq3(s: unknown, i: unknown, n: unknown, c: unknown): unknown {
+  if ((c === 224n)) {
+    return (al_truthy(xaStdJxIn(s, al_wrap((i + 1n)), n, 160n, 191n)) ? xaStdJxCont(s, al_wrap((i + 2n)), n) : null);
+  } else if ((c === 237n)) {
+    return (al_truthy(xaStdJxIn(s, al_wrap((i + 1n)), n, 128n, 159n)) ? xaStdJxCont(s, al_wrap((i + 2n)), n) : null);
+  } else {
+    return (al_truthy(xaStdJxCont(s, al_wrap((i + 1n)), n)) ? xaStdJxCont(s, al_wrap((i + 2n)), n) : null);
+  }
+}
+
+/** Returns the byte width (2, 3, or 4) of a valid multi-byte UTF-8 sequence at i, or 0 if invalid. */
+export function xaStdJxSeq(s: unknown, i: unknown, n: unknown, c: unknown): unknown {
+  if (((c >= 194n) && (c <= 223n))) {
+    if (al_truthy(xaStdJxCont(s, al_wrap((i + 1n)), n))) {
+      return 2n;
+    } else {
+      return 0n;
+    }
+  } else if (((c >= 224n) && (c <= 239n))) {
+    if (al_truthy(xaStdJxSeq3(s, i, n, c))) {
+      return 3n;
+    } else {
+      return 0n;
+    }
+  } else if (((c >= 240n) && (c <= 244n) && al_truthy(xaStdJxSeq4(s, i, n, c)))) {
+    return 4n;
+  } else {
+    return 0n;
+  }
+}
+
+/** Escapes JSON-special ASCII bytes and control characters (< 0x20) while passing printable ASCII raw. */
+export function xaStdJxAscii(s: unknown, i: unknown, c: unknown): unknown {
+  if ((c === 34n)) {
+    return "\\\"";
+  } else if ((c === 92n)) {
+    return "\\\\";
+  } else if ((c === 10n)) {
+    return "\\n";
+  } else if ((c === 13n)) {
+    return "\\r";
+  } else if ((c === 9n)) {
+    return "\\t";
+  } else if ((c < 32n)) {
+    return xaStdJxU00(c);
+  } else {
+    return al_sub(s, i, al_wrap((i + 1n)));
+  }
+}
+
+/** Walks string bytes, preserving valid multi-byte UTF-8 verbatim and escaping control or invalid bytes as \u00xx. */
+export function xaStdJxLoop(s: unknown, i: unknown, n: unknown, acc: unknown): unknown {
+  if ((i >= n)) {
+    return xaStdJoinRev(acc);
+  } else {
+    const c = al_at(s, i);
+    if ((c < 128n)) {
+      return xaStdJxLoop(s, al_wrap((i + 1n)), n, cons(xaStdJxAscii(s, i, c), acc));
+    } else {
+      const k = xaStdJxSeq(s, i, n, c);
+      if ((k > 0n)) {
+        return xaStdJxLoop(s, al_wrap((i + k)), n, cons(al_sub(s, i, al_wrap((i + k))), acc));
+      } else {
+        return xaStdJxLoop(s, al_wrap((i + 1n)), n, cons(xaStdJxU00(c), acc));
+      }
+    }
+  }
+}
+
+/** Serializes an Alien string as a double-quoted, UTF-8-safe JSON string literal. */
+export function xaStdJsonStr(s: unknown): unknown {
+  return ("\"" + (xaStdJxLoop(s, 0n, al_len(s), null) + "\""));
+}
+
+/**
+ * --- map-keys canonical order -------------------------------------------------------------------------------------
+ * (map-keys m) hands the raw HAMT key list (whose order depends on the per-process hash seed) to xa-std-sort-keys
+ * through the runtime hook xfn___xa_sort_keys. Canonical order: integers (fixnum/BigInt, numeric), f64 (numeric,
+ * -0.0 before +0.0, NaN last), strings (bytewise), symbols (by name, bytewise), nil, pairs (car then cdr), vectors
+ * (length, then elements), maps (size, then sorted key list, then values in that key order), slices (bytes), i64-vecs
+ * (length, then elements), f64-vecs (11), f32-vecs (12), i32-vecs (13), u8-vecs (14) by kind rank, length, then
+ * elements, and every other handle (pids, futures, closures) at rank 10 by printed form. Note: pure Lisp here has no
+ * f64->bits builtin, so distinct NaN payloads and closures with identical printed forms tie; Stage-0 VM orders f64/NaN
+ * ties by raw IEEE bits and handle ties by stable per-object ID.
+ * Identifies an f64-vec by its "#<f64-vec:" printed prefix where no dedicated Lisp predicate exists.
+ */
+export function xaStdF64vNameP(s: unknown): unknown {
+  if ((al_len(s) >= 10n)) {
+    return al_equal(al_sub(s, 0n, 10n), "#<f64-vec:");
+  } else {
+    return null;
+  }
+}
+
+/** Classifies remaining types without fast predicates (slices, packed typed vectors, handles, f64) via format-sexp. */
+export function xaStdKrTail(v: unknown): unknown {
+  const s = formatSexp(v);
+  const c = al_at(s, 0n);
+  const n = al_len(s);
+  if (al_equal(c, 34n)) {
+    return 8n;
+  } else if (al_equal(c, 35n)) {
+    if (al_truthy(xaStdF64vNameP(s))) {
+      return 11n;
+    } else if (((n >= 10n) && al_equal(al_sub(s, 0n, 10n), "#<f32-vec:"))) {
+      return 12n;
+    } else if (((n >= 10n) && al_equal(al_sub(s, 0n, 10n), "#<i32-vec:"))) {
+      return 13n;
+    } else if (((n >= 9n) && al_equal(al_sub(s, 0n, 9n), "#<u8-vec:"))) {
+      return 14n;
+    } else {
+      return 10n;
+    }
+  } else {
+    return 1n;
+  }
+}
+
+/** Assigns each Alien value its canonical type rank (0..14) for deterministic map-keys ordering. */
+export function xaStdKr(v: unknown): unknown {
+  if (numberp(v)) {
+    return 0n;
+  } else if (stringp(v)) {
+    return 2n;
+  } else if (symbolp(v)) {
+    return 3n;
+  } else if ((v === null)) {
+    return 4n;
+  } else if (pairp(v)) {
+    return 5n;
+  } else if (vecp(v)) {
+    return 6n;
+  } else if (mapp(v)) {
+    return 7n;
+  } else if (Array.isArray(v)) {
+    return 9n;
+  } else {
+    return xaStdKrTail(v);
+  }
+}
+
+/** Three-way numeric comparator (-1, 0, 1) for exact integers (fixnums and BigInts). */
+export function xaStdCmpNum(a: unknown, b: unknown): unknown {
+  if ((a < b)) {
+    return -1n;
+  } else if ((a > b)) {
+    return 1n;
+  } else {
+    return 0n;
+  }
+}
+
+/** Total three-way f64 order placing -0.0 before +0.0 (via reciprocal sign) and NaN last. */
+export function xaStdCmpF64(a: unknown, b: unknown): unknown {
+  if ((a < b)) {
+    return -1n;
+  } else if ((a > b)) {
+    return 1n;
+  } else if ((a === b)) {
+    if ((a === f64(0n))) {
+      const ra = (f64(1n) / a);
+      const rb = (f64(1n) / b);
+      if ((ra < rb)) {
+        return -1n;
+      } else if ((ra > rb)) {
+        return 1n;
+      } else {
+        return 0n;
+      }
+    } else {
+      return 0n;
+    }
+  } else if ((a === a)) {
+    return -1n;
+  } else if ((b === b)) {
+    return 1n;
+  } else {
+    return 0n;
+  }
+}
+
+/** Tail-recursive unsigned bytewise lexicographical comparison over two strings. */
+export function xaStdCmpStrLoop(a: unknown, b: unknown, i: unknown, n: unknown, m: unknown): unknown {
+  if ((i >= n)) {
+    if ((i >= m)) {
+      return 0n;
+    } else {
+      return -1n;
+    }
+  } else if ((i >= m)) {
+    return 1n;
+  } else {
+    const x = al_at(a, i);
+    const y = al_at(b, i);
+    if ((x < y)) {
+      return -1n;
+    } else if ((x > y)) {
+      return 1n;
+    } else {
+      return xaStdCmpStrLoop(a, b, (i + 1n), n, m);
+    }
+  }
+}
+
+/** Unsigned bytewise three-way string comparator. */
+export function xaStdCmpStr(a: unknown, b: unknown): unknown {
+  return xaStdCmpStrLoop(a, b, 0n, al_len(a), al_len(b));
+}
+
+/** Element-wise integer comparator for equal-length packed integer vectors (i64/i32/u8-vec). */
+export function xaStdPkLoop(r: unknown, a: unknown, b: unknown, i: unknown, n: unknown): unknown {
+  if ((i >= n)) {
+    return 0n;
+  } else {
+    const va = (al_equal(r, 9n) ? al_vec_ref(a, i) : al_at(a, i));
+    const vb = (al_equal(r, 9n) ? al_vec_ref(b, i) : al_at(b, i));
+    const c = xaStdCmpNum(va, vb);
+    if (al_equal(c, 0n)) {
+      return xaStdPkLoop(r, a, b, (i + 1n), n);
+    } else {
+      return c;
+    }
+  }
+}
+
+/** Compares packed integer vectors by length first, then element-wise. */
+export function xaStdPkCmp(r: unknown, a: unknown, b: unknown): unknown {
+  const la = (al_equal(r, 9n) ? al_len(a) : al_len(a));
+  const lb = (al_equal(r, 9n) ? al_len(b) : al_len(b));
+  if ((la < lb)) {
+    return -1n;
+  } else if ((la > lb)) {
+    return 1n;
+  } else {
+    return xaStdPkLoop(r, a, b, 0n, la);
+  }
+}
+
+/** Dispatches same-rank comparisons for atomic ranks (int, f64, str, symbol name, nil). */
+export function xaStdAtomCmp(r: unknown, a: unknown, b: unknown): unknown {
+  if (al_equal(r, 0n)) {
+    return xaStdCmpNum(a, b);
+  } else if (al_equal(r, 1n)) {
+    return xaStdCmpF64(a, b);
+  } else if (al_equal(r, 2n)) {
+    return xaStdCmpStr(a, b);
+  } else if (al_equal(r, 3n)) {
+    return xaStdCmpStr(String(a), String(b));
+  } else {
+    return 0n;
+  }
+}
+
+/** Pushes paired vector elements in reverse index order onto the worklist so index 0 compares first. */
+export function xaStdPushElems(a: unknown, b: unknown, i: unknown, acc: unknown): unknown {
+  if ((i < 0n)) {
+    return acc;
+  } else {
+    return xaStdPushElems(a, b, (i - 1n), cons(cons(al_vec_ref(a, i), al_vec_ref(b, i)), acc));
+  }
+}
+
+/** Collects map values aligned with its sorted key list for canonical map-to-map comparison. */
+export function xaStdMapVals(m: unknown, ks: unknown, acc: unknown): unknown {
+  if ((ks === null)) {
+    return reverse(acc);
+  } else {
+    return xaStdMapVals(m, tail(ks), cons(m.get(head(ks)), acc));
+  }
+}
+
+/** Compares two vectors by length first, then schedules element pairs on the comparison stack. */
+export function xaStdKcmpVec(a: unknown, b: unknown, la: unknown, lb: unknown, rest: unknown): unknown {
+  if ((la < lb)) {
+    return -1n;
+  } else if ((la > lb)) {
+    return 1n;
+  } else {
+    return xaStdKcmpLoop(xaStdPushElems(a, b, (la - 1n), rest));
+  }
+}
+
+/** Compares two maps by size, then by sorted key lists, then by values in that canonical key order. */
+export function xaStdKcmpMap(a: unknown, b: unknown, rest: unknown): unknown {
+  const la = al_len(a);
+  const lb = al_len(b);
+  if ((la < lb)) {
+    return -1n;
+  } else if ((la > lb)) {
+    return 1n;
+  } else {
+    const ka = mapKeys(a);
+    const kb = mapKeys(b);
+    return xaStdKcmpLoop(cons(cons(ka, kb), cons(cons(xaStdMapVals(a, ka, null), xaStdMapVals(b, kb, null)), rest)));
+  }
+}
+
+/** Element-wise total f64 comparator for equal-length packed float vectors (f64/f32-vec). */
+export function xaStdFvLoop(r: unknown, a: unknown, b: unknown, i: unknown, n: unknown): unknown {
+  if ((i >= n)) {
+    return 0n;
+  } else {
+    const va = (al_equal(r, 11n) ? f64VecRef(a, i) : al_at(a, i));
+    const vb = (al_equal(r, 11n) ? f64VecRef(b, i) : al_at(b, i));
+    const c = xaStdCmpF64(va, vb);
+    if (al_equal(c, 0n)) {
+      return xaStdFvLoop(r, a, b, (i + 1n), n);
+    } else {
+      return c;
+    }
+  }
+}
+
+/** Compares packed float vectors by length first, then element-wise via xa-std-cmp-f64. */
+export function xaStdFvCmp(r: unknown, a: unknown, b: unknown): unknown {
+  const la = (al_equal(r, 11n) ? f64VecLen(a) : al_len(a));
+  const lb = (al_equal(r, 11n) ? f64VecLen(b) : al_len(b));
+  if ((la < lb)) {
+    return -1n;
+  } else if ((la > lb)) {
+    return 1n;
+  } else {
+    return xaStdFvLoop(r, a, b, 0n, la);
+  }
+}
+
+/** Compares packed numeric vectors, slices, and opaque handles, continuing the stack on ties. */
+export function xaStdKcmpRaw(r: unknown, a: unknown, b: unknown, rest: unknown): unknown {
+  const c = ((al_equal(r, 9n) || al_equal(r, 13n) || al_equal(r, 14n)) ? xaStdPkCmp(r, a, b) : ((al_equal(r, 11n) || al_equal(r, 12n)) ? xaStdFvCmp(r, a, b) : xaStdCmpStr(String(a), String(b))));
+  if (al_equal(c, 0n)) {
+    return xaStdKcmpLoop(rest);
+  } else {
+    return c;
+  }
+}
+
+/** Expands same-rank compound keys (pair, vec, map) onto the worklist or delegates to xa-std-kcmp-raw. */
+export function xaStdKcmpStep(r: unknown, a: unknown, b: unknown, rest: unknown): unknown {
+  if (al_equal(r, 5n)) {
+    return xaStdKcmpLoop(cons(cons(head(a), head(b)), cons(cons(tail(a), tail(b)), rest)));
+  } else if (al_equal(r, 6n)) {
+    return xaStdKcmpVec(a, b, al_len(a), al_len(b), rest);
+  } else if (al_equal(r, 7n)) {
+    return xaStdKcmpMap(a, b, rest);
+  } else {
+    return xaStdKcmpRaw(r, a, b, rest);
+  }
+}
+
+/** Iterative worklist comparator over (a . b) pairs preventing stack overflow on deeply nested keys. */
+export function xaStdKcmpLoop(stk: unknown): unknown {
+  if ((stk === null)) {
+    return 0n;
+  } else {
+    const pr = head(stk);
+    const a = head(pr);
+    const b = tail(pr);
+    const ra = xaStdKr(a);
+    const rb = xaStdKr(b);
+    if ((ra < rb)) {
+      return -1n;
+    } else if ((ra > rb)) {
+      return 1n;
+    } else if ((ra < 5n)) {
+      const c = xaStdAtomCmp(ra, a, b);
+      if (al_equal(c, 0n)) {
+        return xaStdKcmpLoop(tail(stk));
+      } else {
+        return c;
+      }
+    } else {
+      return xaStdKcmpStep(ra, a, b, tail(stk));
+    }
+  }
+}
+
+/**
+ * Each key is classified once (decorated as (rank aux . key), aux = the printed/raw bytes or the number to compare) so the
+ * merge sort never re-classifies or re-prints a key; only nested elements of compound keys go through xa-std-kr.
+ */
+export function xaStdDeco(k: unknown): unknown {
+  const r = xaStdKr(k);
+  return cons(r, cons((al_equal(r, 3n) ? String(k) : (al_equal(r, 8n) ? String(k) : (al_equal(r, 10n) ? String(k) : k))), k));
+}
+
+/** Compares same-rank decorated keys using cached aux values for fast atoms/handles, else xa-std-kcmp-loop. */
+export function xaStdDcmpAux(r: unknown, x: unknown, y: unknown): unknown {
+  const a = head(tail(x));
+  const b = head(tail(y));
+  if (al_equal(r, 0n)) {
+    return xaStdCmpNum(a, b);
+  } else if (al_equal(r, 2n)) {
+    return xaStdCmpStr(a, b);
+  } else if (al_equal(r, 1n)) {
+    return xaStdCmpF64(a, b);
+  } else if (al_equal(r, 4n)) {
+    return 0n;
+  } else if (al_equal(r, 3n)) {
+    return xaStdCmpStr(a, b);
+  } else if (al_equal(r, 8n)) {
+    return xaStdCmpStr(a, b);
+  } else if (al_equal(r, 10n)) {
+    return xaStdCmpStr(a, b);
+  } else {
+    return xaStdKcmpLoop([cons(tail(tail(x)), tail(tail(y)))]);
+  }
+}
+
+/** Three-way comparator on (rank aux . key) tuples comparing rank before delegating to xa-std-dcmp-aux. */
+export function xaStdDcmp(x: unknown, y: unknown): unknown {
+  const rx = head(x);
+  const ry = head(y);
+  if ((rx < ry)) {
+    return -1n;
+  } else if ((rx > ry)) {
+    return 1n;
+  } else {
+    return xaStdDcmpAux(rx, x, y);
+  }
+}
+
+/**
+ * Bottom-up merge sort over runs. Runs alternate direction every pass: merging ascending runs while consing yields
+ * descending runs and vice versa, so no per-pass reverse is needed (dir is 1 for ascending runs, -1 for descending).
+ * Tail-recursively reverses the remaining elements of a merge run onto the accumulator.
+ */
+export function xaStdMsRevOnto(xs: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return acc;
+  } else {
+    return xaStdMsRevOnto(tail(xs), cons(head(xs), acc));
+  }
+}
+
+/** Merges two sorted runs of direction dir (1 asc / -1 desc) into one reversed-direction run without extra reversing. */
+export function xaStdMsMerge(a: unknown, b: unknown, acc: unknown, dir: unknown): unknown {
+  if ((a === null)) {
+    return xaStdMsRevOnto(b, acc);
+  } else if ((b === null)) {
+    return xaStdMsRevOnto(a, acc);
+  } else if (((xaStdDcmp(head(a), head(b)) * dir) <= 0n)) {
+    return xaStdMsMerge(tail(a), b, cons(head(a), acc), dir);
+  } else {
+    return xaStdMsMerge(a, tail(b), cons(head(b), acc), dir);
+  }
+}
+
+/** Merges adjacent pairs of runs in one bottom-up pass, reversing any odd trailing run to match the flipped direction. */
+export function xaStdMsPass(runs: unknown, dir: unknown, acc: unknown): unknown {
+  if ((runs === null)) {
+    return acc;
+  } else if ((tail(runs) === null)) {
+    return cons(reverse(head(runs)), acc);
+  } else {
+    return xaStdMsPass(tail(tail(runs)), dir, cons(xaStdMsMerge(head(runs), head(tail(runs)), null, dir), acc));
+  }
+}
+
+/** Strips (rank aux . key) decoration while reversing a descending run into final ascending order. */
+export function xaStdUndecoRev(xs: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return acc;
+  } else {
+    return xaStdUndecoRev(tail(xs), cons(tail(tail(head(xs))), acc));
+  }
+}
+
+/** Iterates alternating-direction bottom-up merge passes until one run remains, then undecorates to ascending order. */
+export function xaStdMsLoop(runs: unknown, dir: unknown): unknown {
+  if ((tail(runs) === null)) {
+    return xaStdUndecoRev((al_equal(dir, 1n) ? reverse(head(runs)) : head(runs)), null);
+  } else {
+    return xaStdMsLoop(xaStdMsPass(runs, dir, null), (0n - dir));
+  }
+}
+
+/** Decorates each key once and wraps it as a singleton run to initialize bottom-up merge sort. */
+export function xaStdMsSingles(ks: unknown, acc: unknown): unknown {
+  if ((ks === null)) {
+    return acc;
+  } else {
+    return xaStdMsSingles(tail(ks), cons(cons(xaStdDeco(head(ks)), null), acc));
+  }
+}
+
+/** Runtime hook (xfn___xa_sort_keys) sorting raw HAMT map-keys into deterministic canonical order. */
+export function xaStdSortKeys(ks: unknown): unknown {
+  if ((ks === null)) {
+    return null;
+  } else if ((tail(ks) === null)) {
+    return ks;
+  } else {
+    return xaStdMsLoop(xaStdMsSingles(ks, null), 1n);
+  }
+}
+

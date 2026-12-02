@@ -1,0 +1,9538 @@
+// [Alien pure view (rust) | 354 fns, 0 structs | 4 effectful]
+// Alien semantics helpers used below
+// al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
+// al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
+// al_vec_ref(v, i): negative i counts from the end, out of range is an error
+fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
+fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
+fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
+
+/// Minimum signed 61-bit Alien fixnum (-2^60), lower bound for unboxed fixnum arithmetic.
+pub fn xaire_fx_min() -> Val {
+    -1152921504606846976
+}
+
+/// Maximum signed 61-bit Alien fixnum (2^60 - 1), upper bound before BigInt promotion.
+pub fn xaire_fx_max() -> Val {
+    1152921504606846975
+}
+
+/// Half-modulus (2^60) used for two's-complement sign folding of 61-bit fixnums.
+pub fn xaire_fx_half() -> Val {
+    1152921504606846976
+}
+
+/// Full 61-bit wraparound modulus (2^61) for h.fx.* wrapping arithmetic.
+pub fn xaire_fx_mod() -> Val {
+    2305843009213693952
+}
+
+/// Signed 64-bit minimum (-2^63), also used as the IEEE-754 f64->i64 overflow/NaN sentinel.
+pub fn xaire_i64_min() -> Val {
+    -9223372036854775808
+}
+
+/// Signed 64-bit maximum (2^63 - 1) for AIR-L i64 bounds and overflow checks.
+pub fn xaire_i64_max() -> Val {
+    9223372036854775807
+}
+
+/// Unsigned 64-bit sign-bit threshold (2^63) for two's-complement wrapping and f64 sign bits.
+pub fn xaire_i64_half() -> Val {
+    bigint("9223372036854775808")
+}
+
+/// Full 64-bit modulus (2^64) for AIR-L unsigned wrapping and high-half multiply scaling.
+pub fn xaire_u64_mod() -> Val {
+    bigint("18446744073709551616")
+}
+
+/// Full 32-bit modulus (2^32) for splitting 64-bit bitwise ops into fixnum-safe halves.
+pub fn xaire_u32_mod() -> Val {
+    4294967296
+}
+
+/// Checks whether a runtime value is a non-float integer within the signed 61-bit fixnum range.
+pub fn xaire_fixnum_p(v: Val) -> Val {
+    (numberp(v) && ((!f64p(v)) && ((v >= xaire_fx_min()) && (v <= xaire_fx_max()))))
+}
+
+/// Wraps an arbitrary integer into signed 61-bit two's-complement range for h.fx.* ops.
+pub fn xaire_fx_wrap(n: Val) -> Val {
+    let r = al_mod(n, xaire_fx_mod());
+    if (r >= xaire_fx_half()) {
+        (r - xaire_fx_mod())
+    } else {
+        r
+    }
+}
+
+/// Wraps an arbitrary integer into signed 64-bit two's-complement range for AIR-L i64 ops.
+pub fn xaire_i64_wrap(n: Val) -> Val {
+    let r = al_mod(n, xaire_u64_mod());
+    if (r >= xaire_i64_half()) {
+        (r - xaire_u64_mod())
+    } else {
+        r
+    }
+}
+
+/// Tail-recursive accumulator for computing 2^k in chunked 16/4/1-bit steps.
+pub fn xaire_pow2_loop(k: Val, acc: Val) -> Val {
+    if (k <= 0) {
+        acc
+    } else if (k >= 16) {
+        xaire_pow2_loop((k - 16), (acc * 65536))
+    } else if (k >= 4) {
+        xaire_pow2_loop((k - 4), (acc * 16))
+    } else {
+        xaire_pow2_loop((k - 1), (acc * 2))
+    }
+}
+
+/// Computes exact integer 2^k (clamping non-positive exponents to 1) for bit-width masks and shifts.
+pub fn xaire_pow2(k: Val) -> Val {
+    if (k <= 0) {
+        1
+    } else {
+        xaire_pow2_loop(k, 1)
+    }
+}
+
+/// Maps an AIR scalar type name to its bit width (1..64) for integer wrapping and sign/zero extension.
+pub fn xaire_type_bits(ty: Val) -> Val {
+    if (ty == "i8") {
+        8
+    } else if (ty == "i16") {
+        16
+    } else if (ty == "i32") {
+        32
+    } else if (ty == "i64") {
+        64
+    } else if (ty == "f32") {
+        32
+    } else if (ty == "f64") {
+        64
+    } else if (ty == "ptr") {
+        64
+    } else if (ty == "val") {
+        64
+    } else if (ty == "b1") {
+        1
+    } else {
+        64
+    }
+}
+
+/// Computes byte size of an AIR scalar or SIMD vector type for memory alignment and stride calculations.
+pub fn xaire_type_bytes(ty: Val) -> Val {
+    if stringp(ty) {
+        if (ty == "i8") {
+            1
+        } else if (ty == "i16") {
+            2
+        } else if (ty == "i32") {
+            4
+        } else if (ty == "f32") {
+            4
+        } else if (ty == "b1") {
+            1
+        } else if ((ty == "i64") || (ty == "f64") || (ty == "ptr") || (ty == "val")) {
+            8
+        } else {
+            8
+        }
+    } else if (pairp(ty) && (head(ty) == sym("vec"))) {
+        (xaire_type_bytes(nth(1, ty)) * nth(2, ty))
+    } else {
+        8
+    }
+}
+
+/// Wraps an integer into signed two's-complement range for an arbitrary AIR integer bit width.
+pub fn xaire_int_wrap(n: Val, w: Val) -> Val {
+    if (w == 64) {
+        xaire_i64_wrap(n)
+    } else {
+        let m = xaire_pow2(w);
+        let h = xaire_pow2((w - 1));
+        let r = al_mod(n, m);
+        if (r >= h) {
+            (r - m)
+        } else {
+            r
+        }
+    }
+}
+
+/// Masks an integer into unsigned [0, 2^w) range for bitwise, shift, and unsigned AIR-L operations.
+pub fn xaire_uwrap(n: Val, w: Val) -> Val {
+    if (w == 64) {
+        al_mod(n, xaire_u64_mod())
+    } else {
+        al_mod(n, xaire_pow2(w))
+    }
+}
+
+/// Splits 64-bit values into 32-bit halves so bitwise AND/OR/XOR stay within 61-bit host fixnums.
+pub fn xaire_u64_binop(a: Val, b: Val, kind: Val) -> Val {
+    let ua = xaire_uwrap(a, 64);
+    let ub = xaire_uwrap(b, 64);
+    let m = xaire_u32_mod();
+    let alo = al_mod(ua, m);
+    let ahi = al_div(ua, m);
+    let blo = al_mod(ub, m);
+    let bhi = al_div(ub, m);
+    let rlo = {
+    match kind {
+        0 => {
+            (alo & blo)
+        }
+        1 => {
+            (alo | blo)
+        }
+        _ => {
+            (alo ^ blo)
+        }
+    }
+};
+    let rhi = {
+    match kind {
+        0 => {
+            (ahi & bhi)
+        }
+        1 => {
+            (ahi | bhi)
+        }
+        _ => {
+            (ahi ^ bhi)
+        }
+    }
+};
+    ((rhi * m) + rlo)
+}
+
+/// Exact 64-bit unsigned bitwise AND implemented via 32-bit fixnum half-words.
+pub fn xaire_u64_and(a: Val, b: Val) -> Val {
+    xaire_u64_binop(a, b, 0)
+}
+
+/// Exact 64-bit unsigned bitwise OR implemented via 32-bit fixnum half-words.
+pub fn xaire_u64_or(a: Val, b: Val) -> Val {
+    xaire_u64_binop(a, b, 1)
+}
+
+/// Exact 64-bit unsigned bitwise XOR implemented via 32-bit fixnum half-words.
+pub fn xaire_u64_xor(a: Val, b: Val) -> Val {
+    xaire_u64_binop(a, b, 2)
+}
+
+/// Computes width-masked bitwise complement by subtracting from 2^w - 1.
+pub fn xaire_u64_not(a: Val, w: Val) -> Val {
+    let u = xaire_uwrap(a, w);
+    let m = (if (w == 64) { xaire_u64_mod() } else { xaire_pow2(w) });
+    ((m - 1) - u)
+}
+
+/// Tail-recursive bit-counting loop over an unsigned integer for l.popcnt.
+pub fn xaire_popcnt_loop(u: Val, acc: Val) -> Val {
+    if (u <= 0) {
+        acc
+    } else {
+        xaire_popcnt_loop(al_div(u, 2), (acc + al_mod(u, 2)))
+    }
+}
+
+/// Counts set bits in a width-masked integer for the AIR-L l.popcnt instruction.
+pub fn xaire_popcnt(a: Val, w: Val) -> Val {
+    xaire_popcnt_loop(xaire_uwrap(a, w), 0)
+}
+
+/// Tail-recursive bit-length counter used by l.clz and dyadic float normalization.
+pub fn xaire_bitlen_loop(u: Val, acc: Val) -> Val {
+    if (u <= 0) {
+        acc
+    } else {
+        xaire_bitlen_loop(al_div(u, 2), (acc + 1))
+    }
+}
+
+/// Counts leading zeros in a 64-bit unsigned value, returning 64 for zero per AIR-L l.clz.
+pub fn xaire_clz64(a: Val) -> Val {
+    let u = xaire_uwrap(a, 64);
+    if (u == 0) {
+        64
+    } else {
+        (64 - xaire_bitlen_loop(u, 0))
+    }
+}
+
+/// Tail-recursive trailing-zero counter that halts at the lowest set bit.
+pub fn xaire_ctz_loop(u: Val, acc: Val) -> Val {
+    if ((u <= 0) || (al_mod(u, 2) == 1)) {
+        acc
+    } else {
+        xaire_ctz_loop(al_div(u, 2), (acc + 1))
+    }
+}
+
+/// Counts trailing zeros in a 64-bit unsigned value, returning 64 for zero per AIR-L l.ctz.
+pub fn xaire_ctz64(a: Val) -> Val {
+    let u = xaire_uwrap(a, 64);
+    if (u == 0) {
+        64
+    } else {
+        xaire_ctz_loop(u, 0)
+    }
+}
+
+/// Tail-recursive byte-reversal loop shifting one octet per step for l.bswap.
+pub fn xaire_bswap_loop(u: Val, nbytes: Val, acc: Val) -> Val {
+    if (nbytes <= 0) {
+        acc
+    } else {
+        xaire_bswap_loop(al_div(u, 256), (nbytes - 1), ((acc * 256) + al_mod(u, 256)))
+    }
+}
+
+/// Reverses byte order of a w-bit integer and re-wraps as signed for AIR-L l.bswap.
+pub fn xaire_bswap(a: Val, w: Val) -> Val {
+    let nb = al_div(w, 8);
+    xaire_int_wrap(xaire_bswap_loop(xaire_uwrap(a, w), nb, 0), w)
+}
+
+/// Performs 32-bit right rotation modulo 32, wrapping signed only when the destination width is i32.
+pub fn xaire_rotr32(a: Val, k: Val, w: Val) -> Val {
+    let u = xaire_uwrap(a, 32);
+    let r = al_mod(k, 32);
+    let res = (if (r == 0) { u } else { {
+    let p = xaire_pow2(r);
+    let p2 = xaire_pow2((32 - r));
+    let lo = al_mod(u, p);
+    let hi = al_div(u, p);
+    ((lo * p2) + hi)
+} });
+    if (w == 32) {
+        xaire_int_wrap(res, 32)
+    } else {
+        res
+    }
+}
+
+/// Truncated-toward-zero integer division matching x86-64 IDIV/AIR-L l.sdiv semantics.
+pub fn xaire_trunc_div(a: Val, b: Val) -> Val {
+    let neg = (!((a < 0) == (b < 0)));
+    let aa = (if (a < 0) { (0 - a) } else { a });
+    let bb = (if (b < 0) { (0 - b) } else { b });
+    let q = al_div(aa, bb);
+    if al_truthy(neg) {
+        (0 - q)
+    } else {
+        q
+    }
+}
+
+/// Truncated-toward-zero integer remainder whose sign matches the dividend for AIR-L l.srem.
+pub fn xaire_trunc_rem(a: Val, b: Val) -> Val {
+    (a - (xaire_trunc_div(a, b) * b))
+}
+
+/// Tail-recursive counter for computing proper-list length without host stack growth.
+pub fn xaire_list_len_loop(xs: Val, n: Val) -> Val {
+    if xs.is_none() {
+        n
+    } else {
+        xaire_list_len_loop(tail(xs), al_wrap((n + 1)))
+    }
+}
+
+/// Computes the length of a proper list in O(n) tail-recursively.
+pub fn xaire_list_len(xs: Val) -> Val {
+    xaire_list_len_loop(xs, 0)
+}
+
+/// Verifies that a host value is a nil-terminated proper list (rejecting dotted pairs).
+pub fn xaire_proper_list_p(xs: Val) -> Val {
+    if xs.is_none() {
+        true
+    } else if pairp(xs) {
+        xaire_proper_list_p(tail(xs))
+    } else {
+        None
+    }
+}
+
+/// Tail-recursively reverses a prefix list onto a tail list.
+pub fn xaire_rev_append(rxs: Val, tail_2: Val) -> Val {
+    if rxs.is_none() {
+        tail_2
+    } else {
+        xaire_rev_append(tail(rxs), cons(head(rxs), tail_2))
+    }
+}
+
+/// Tail-recursive list concatenation built on reverse and xaire-rev-append.
+pub fn xaire_append(a: Val, b: Val) -> Val {
+    xaire_rev_append(reverse(a), b)
+}
+
+/// Tail-recursive loop rebuilding a list with one indexed element replaced.
+pub fn xaire_list_set_loop(xs: Val, idx: Val, v: Val, i: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        xaire_list_set_loop(tail(xs), idx, v, (i + 1), cons((if (i == idx) { v } else { head(xs) }), acc))
+    }
+}
+
+/// Functional indexed update for struct field lists without mutating host state.
+pub fn xaire_list_set(xs: Val, idx: Val, v: Val) -> Val {
+    xaire_list_set_loop(xs, idx, v, 0, None)
+}
+
+/// Tail-recursive loop interspersing single spaces between string fragments.
+pub fn xaire_join_sp_loop(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        bytes_concat(reverse(acc))
+    } else {
+        let nxt = tail(xs);
+        if nxt.is_none() {
+            bytes_concat(reverse(cons(head(xs), acc)))
+        } else {
+            xaire_join_sp_loop(nxt, cons(" ", cons(head(xs), acc)))
+        }
+    }
+}
+
+/// Joins a list of formatted strings with spaces for multi-value and trap output.
+pub fn xaire_join_sp(xs: Val) -> Val {
+    if xs.is_none() {
+        ""
+    } else {
+        xaire_join_sp_loop(xs, None)
+    }
+}
+
+/// Decodes an ASCII hex digit code point to 0..15, returning -1 on invalid characters.
+pub fn xaire_hex_val(cc: Val) -> Val {
+    if ((cc >= 48) && (cc <= 57)) {
+        al_wrap((cc - 48))
+    } else if ((cc >= 97) && (cc <= 102)) {
+        al_wrap((cc - 87))
+    } else if ((cc >= 65) && (cc <= 70)) {
+        al_wrap((cc - 55))
+    } else {
+        -1
+    }
+}
+
+/// Tail-recursive hex accumulator returning nil if any character is non-hexadecimal.
+pub fn xaire_parse_hex_loop(s: Val, i: Val, n: Val, acc: Val) -> Val {
+    if (i >= n) {
+        acc
+    } else {
+        let d = xaire_hex_val(al_at(s, i));
+        if (d < 0) {
+            None
+        } else {
+            xaire_parse_hex_loop(s, al_wrap((i + 1)), n, ((acc * 16) + d))
+        }
+    }
+}
+
+/// Parses an unsigned hexadecimal string for #x... IEEE-754 bit-pattern float literals.
+pub fn xaire_parse_hex(s: Val) -> Val {
+    let n = s.len();
+    if (n == 0) {
+        None
+    } else {
+        xaire_parse_hex_loop(s, 0, n, 0)
+    }
+}
+
+/// Checks that every character in a string slice is an ASCII decimal digit.
+pub fn xaire_all_digits_p(s: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        true
+    } else {
+        let cc = al_at(s, i);
+        if ((cc >= 48) && (cc <= 57)) {
+            xaire_all_digits_p(s, al_wrap((i + 1)), n)
+        } else {
+            None
+        }
+    }
+}
+
+/// Safely parses an optional-sign decimal integer string (e.g., --fuel), returning nil on invalid text.
+pub fn xaire_parse_int_str(s: Val) -> Val {
+    let n = s.len();
+    if (n == 0) {
+        None
+    } else if ((n > 1) && (al_at(s, 0) == 45) && al_truthy(xaire_all_digits_p(s, 1, n))) {
+        (s as i64)
+    } else if al_truthy(xaire_all_digits_p(s, 0, n)) {
+        (s as i64)
+    } else {
+        None
+    }
+}
+
+/// Converts a nibble 0..15 to its lowercase ASCII hexadecimal single-byte string.
+pub fn xaire_hex_digit_ch(d: Val) -> Val {
+    if (d < 10) {
+        bytes_byte(al_wrap((48 + d)))
+    } else {
+        bytes_byte(al_wrap((87 + d)))
+    }
+}
+
+/// Tail-recursive unsigned integer to lowercase hex digit accumulator.
+pub fn xaire_to_hex_loop(u: Val, acc: Val) -> Val {
+    if (u == 0) {
+        if acc.is_none() {
+            "0"
+        } else {
+            bytes_concat(acc)
+        }
+    } else {
+        xaire_to_hex_loop(al_div(u, 16), cons(xaire_hex_digit_ch(al_mod(u, 16)), acc))
+    }
+}
+
+/// Formats a 64-bit unsigned address or value in lowercase hexadecimal for diagnostics and ptr printing.
+pub fn xaire_to_hex(u: Val) -> Val {
+    xaire_to_hex_loop(xaire_uwrap(u, 64), None)
+}
+
+/// Normalizes an AIR symbol or string token to a non-empty identifier string (lowercasing strings).
+pub fn xaire_ident_str(x: Val) -> Val {
+    if symbolp(x) {
+        let s = symbol_to_string(x);
+        if (s.len() > 0) {
+            s
+        } else {
+            None
+        }
+    } else if stringp(x) {
+        if (x.len() > 0) {
+            string_downcase(x)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Extracts a valid AIR SSA variable or parameter identifier, rejecting the reserved boolean symbol t.
+pub fn xaire_val_ident_str(x: Val) -> Val {
+    let s = xaire_ident_str(x);
+    if (s.is_none() || (s == "t")) {
+        None
+    } else {
+        s
+    }
+}
+
+/// Converts a host list to a host vector, handling the empty-list case cleanly.
+pub fn xaire_list_to_vec(xs: Val) -> Val {
+    if xs.is_none() {
+        vec![]
+    } else {
+        apply(vec, xs)
+    }
+}
+
+/// Tail-recursive reverse-index traversal converting a host vector into a list.
+pub fn xaire_vec_to_list_loop(v: Val, i: Val, acc: Val) -> Val {
+    if (i < 0) {
+        acc
+    } else {
+        xaire_vec_to_list_loop(v, al_wrap((i - 1)), cons(al_vec_ref(v, i), acc))
+    }
+}
+
+/// Materializes a host vector's elements as a list for uniform traversal and formatting.
+pub fn xaire_vec_to_list(v: Val) -> Val {
+    xaire_vec_to_list_loop(v, al_wrap((v.len() - 1)), None)
+}
+
+/// Constant f64 value 2^64 used to accelerate large-exponent ldexp scaling.
+pub fn xaire_f64_two64() -> Val {
+    (f64(4294967296) * f64(4294967296))
+}
+
+/// Constructs IEEE-754 negative zero (-0.0) to preserve signed-zero rounding rules.
+pub fn xaire_f64_neg_zero() -> Val {
+    (f64(0) * f64(-1))
+}
+
+/// Constructs a canonical IEEE-754 quiet NaN via 0.0 / 0.0.
+pub fn xaire_f64_nan() -> Val {
+    (f64(0) / f64(0))
+}
+
+/// Constructs IEEE-754 positive infinity (+inf).
+pub fn xaire_f64_inf() -> Val {
+    f64("inf")
+}
+
+/// Constructs IEEE-754 negative infinity (-inf).
+pub fn xaire_f64_ninf() -> Val {
+    f64("-inf")
+}
+
+/// Tests IEEE-754 NaN via reflexivity failure (x != x).
+pub fn xaire_f64_nan_p(x: Val) -> Val {
+    (!(x == x))
+}
+
+/// Distinguishes -0.0 from +0.0 using the sign of 1.0 / x.
+pub fn xaire_f64_neg_zero_p(x: Val) -> Val {
+    ((x == f64(0)) && ((f64(1) / x) < f64(0)))
+}
+
+/// Tail-recursive power-of-two scaling (x * 2^k) in 64-bit and 1-bit steps without libm.
+pub fn xaire_f64_ldexp(x: Val, k: Val) -> Val {
+    if (k == 0) {
+        x
+    } else if (k >= 64) {
+        xaire_f64_ldexp((x * xaire_f64_two64()), (k - 64))
+    } else if (k >= 1) {
+        xaire_f64_ldexp((x * f64(2)), (k - 1))
+    } else if (k <= -64) {
+        xaire_f64_ldexp((x / xaire_f64_two64()), (k + 64))
+    } else {
+        xaire_f64_ldexp((x / f64(2)), (k + 1))
+    }
+}
+
+/// Decodes a raw 64-bit IEEE-754 bit pattern (normals, subnormals, inf, NaN, -0.0) into an f64.
+pub fn xaire_bits_to_f64(u64: Val) -> Val {
+    let u = xaire_uwrap(u64, 64);
+    let sign = al_div(u, xaire_i64_half());
+    let rem1 = al_mod(u, xaire_i64_half());
+    let p52 = 4503599627370496;
+    let exp = al_div(rem1, p52);
+    let frac = al_mod(rem1, p52);
+    let mag = (if (exp == 2047) { (if (frac == 0) { xaire_f64_inf() } else { xaire_f64_nan() }) } else { (if (exp == 0) { (if (frac == 0) { f64(0) } else { xaire_f64_ldexp(f64(frac), -1074) }) } else { xaire_f64_ldexp(f64((p52 + frac)), (exp - 1075)) }) });
+    if al_truthy(xaire_f64_nan_p(mag)) {
+        mag
+    } else if (sign == 1) {
+        (mag * f64(-1))
+    } else {
+        mag
+    }
+}
+
+/// Normalizes a positive f64 into [2^52, 2^53) while tracking its biased IEEE-754 exponent.
+pub fn xaire_f64_scale_step(ax: Val, e: Val, lo: Val, hi: Val) -> Val {
+    if (ax < lo) {
+        xaire_f64_scale_step((ax * f64(2)), (e - 1), lo, hi)
+    } else if (!(ax < hi)) {
+        xaire_f64_scale_step((ax / f64(2)), (e + 1), lo, hi)
+    } else {
+        cons(ax, e)
+    }
+}
+
+/// Encodes an f64 into its exact 64-bit IEEE-754 bit pattern (canonical qNaN for NaN, preserving -0.0).
+pub fn xaire_f64_to_bits(x: Val) -> Val {
+    if al_truthy(xaire_f64_nan_p(x)) {
+        9221120237041090560
+    } else if (x == xaire_f64_inf()) {
+        9218868437227405312
+    } else if (x == xaire_f64_ninf()) {
+        bigint("18442240474082181120")
+    } else if (x == f64(0)) {
+        if al_truthy(xaire_f64_neg_zero_p(x)) {
+            xaire_i64_half()
+        } else {
+            0
+        }
+    } else {
+        let sign = (if (x < f64(0)) { 1 } else { 0 });
+        let ax = (if (sign == 1) { (x * f64(-1)) } else { x });
+        let p52 = 4503599627370496;
+        let min_norm = xaire_f64_ldexp(f64(1), -1022);
+        let sign_bit = (sign * xaire_i64_half());
+        if (ax < min_norm) {
+            let frac = f64_to_int(xaire_f64_ldexp(ax, 1074));
+            (sign_bit + frac)
+        } else {
+            let lo = f64(p52);
+            let hi = f64((p52 * 2));
+            let sc = xaire_f64_scale_step(ax, 1075, lo, hi);
+            let mant = f64_to_int(head(sc));
+            let exp = tail(sc);
+            let frac = (mant - p52);
+            (sign_bit + ((exp * p52) + frac))
+        }
+    }
+}
+
+/// Decodes a 32-bit IEEE-754 binary32 bit pattern into an exact f64 representation.
+pub fn xaire_bits32_to_f64(u32: Val) -> Val {
+    let u = xaire_uwrap(u32, 32);
+    let p31 = 2147483648;
+    let p23 = 8388608;
+    let sign = al_div(u, p31);
+    let rem1 = al_mod(u, p31);
+    let exp = al_div(rem1, p23);
+    let frac = al_mod(rem1, p23);
+    let mag = (if (exp == 255) { (if (frac == 0) { xaire_f64_inf() } else { xaire_f64_nan() }) } else { (if (exp == 0) { (if (frac == 0) { f64(0) } else { xaire_f64_ldexp(f64(frac), -149) }) } else { xaire_f64_ldexp(f64((p23 + frac)), (exp - 150)) }) });
+    if al_truthy(xaire_f64_nan_p(mag)) {
+        mag
+    } else if (sign == 1) {
+        (mag * f64(-1))
+    } else {
+        mag
+    }
+}
+
+/// Rounds an f64 to IEEE-754 binary32 bits using exact round-to-nearest-even across normal and subnormal ranges.
+pub fn xaire_f64_to_bits32(x: Val) -> Val {
+    if al_truthy(xaire_f64_nan_p(x)) {
+        2143289344
+    } else if (x == xaire_f64_inf()) {
+        2139095040
+    } else if (x == xaire_f64_ninf()) {
+        4286578688
+    } else if (x == f64(0)) {
+        if al_truthy(xaire_f64_neg_zero_p(x)) {
+            2147483648
+        } else {
+            0
+        }
+    } else {
+        let u64 = xaire_f64_to_bits(x);
+        let p52 = 4503599627370496;
+        let sign = al_div(u64, xaire_i64_half());
+        let rem1 = al_mod(u64, xaire_i64_half());
+        let exp64 = al_div(rem1, p52);
+        let frac64 = al_mod(rem1, p52);
+        let mant53 = (p52 + frac64);
+        let e64 = (exp64 - 1075);
+        let sb32 = (sign * 2147483648);
+        if (e64 <= -203) {
+            sb32
+        } else {
+            let shift = (-126 - (e64 + 52));
+            let total_r = (if (shift > 0) { (29 + shift) } else { 29 });
+            let den = xaire_pow2(total_r);
+            let q = al_div(mant53, den);
+            let rem = al_mod(mant53, den);
+            let half = al_div(den, 2);
+            let up = ((rem > half) || ((rem == half) && (al_mod(q, 2) == 1)));
+            let q1 = (if al_truthy(up) { (q + 1) } else { q });
+            if (shift > 0) {
+                if (q1 >= 8388608) {
+                    (sb32 + 8388608)
+                } else {
+                    (sb32 + q1)
+                }
+            } else {
+                let exp32 = ((exp64 - 896) + (if (q1 >= 16777216) { 1 } else { 0 }));
+                let q2 = (if (q1 >= 16777216) { al_div(q1, 2) } else { q1 });
+                if (exp32 >= 255) {
+                    (sb32 + 2139095040)
+                } else {
+                    (sb32 + ((exp32 * 8388608) + (q2 - 8388608)))
+                }
+            }
+        }
+    }
+}
+
+/// Rounds an f64 value to single-precision binary32 semantics via binary32 bit round-trip.
+pub fn xaire_round_f32(x: Val) -> Val {
+    xaire_bits32_to_f64(xaire_f64_to_bits32(x))
+}
+
+/// Implements AIR-L l.cvt.i64.f64 truncating toward zero and returning INT64_MIN on NaN, inf, or |x| >= 2^63.
+pub fn xaire_cvt_f64_to_i64(x: Val) -> Val {
+    let u = xaire_f64_to_bits(x);
+    let p52 = 4503599627370496;
+    let sign = al_div(u, xaire_i64_half());
+    let rem1 = al_mod(u, xaire_i64_half());
+    let exp = al_div(rem1, p52);
+    let frac = al_mod(rem1, p52);
+    if (exp == 2047) {
+        xaire_i64_min()
+    } else if (exp < 1023) {
+        0
+    } else {
+        let ub = (exp - 1023);
+        if (ub >= 63) {
+            xaire_i64_min()
+        } else {
+            let m = (p52 + frac);
+            let mag = (if (ub >= 52) { (m * xaire_pow2((ub - 52))) } else { al_div(m, xaire_pow2((52 - ub))) });
+            if (sign == 1) {
+                (0 - mag)
+            } else {
+                mag
+            }
+        }
+    }
+}
+
+/// Rounds an exact arbitrary-precision dyadic integer (sign, mag * 2^exp) to binary64 round-to-nearest-even.
+pub fn xaire_round_dyadic_f64(mag: Val, exp: Val, sign: Val) -> Val {
+    if (mag == 0) {
+        if (sign == 1) {
+            xaire_f64_neg_zero()
+        } else {
+            f64(0)
+        }
+    } else {
+        let bl = xaire_bitlen_loop(mag, 0);
+        let sh = (bl - 53);
+        let e_top = (exp + (bl - 1));
+        if (e_top > 1023) {
+            if (sign == 1) {
+                xaire_f64_ninf()
+            } else {
+                xaire_f64_inf()
+            }
+        } else if (e_top < -1075) {
+            if (sign == 1) {
+                xaire_f64_neg_zero()
+            } else {
+                f64(0)
+            }
+        } else {
+            let sh1 = (if (e_top < -1022) { (-1074 - exp) } else { sh });
+            let mant = (if (sh1 <= 0) { (mag * xaire_pow2((0 - sh1))) } else { {
+    let d = xaire_pow2(sh1);
+    let q = al_div(mag, d);
+    let rem = al_mod(mag, d);
+    let half = al_div(d, 2);
+    let up = ((rem > half) || ((rem == half) && (al_mod(q, 2) == 1)));
+    if al_truthy(up) {
+        (q + 1)
+    } else {
+        q
+    }
+} });
+            let exp1 = (exp + sh1);
+            let p52 = 4503599627370496;
+            let p53 = 9007199254740992;
+            let norm_mant = (if (mant >= p53) { al_div(mant, 2) } else { mant });
+            let norm_exp = (if (mant >= p53) { (exp1 + 1) } else { exp1 });
+            let top_e = (norm_exp + 52);
+            if (top_e > 1023) {
+                if (sign == 1) {
+                    xaire_f64_ninf()
+                } else {
+                    xaire_f64_inf()
+                }
+            } else if (norm_mant < p52) {
+                xaire_bits_to_f64(((sign * xaire_i64_half()) + norm_mant))
+            } else {
+                let biased = (top_e + 1023);
+                xaire_bits_to_f64(((sign * xaire_i64_half()) + ((biased * p52) + (norm_mant - p52))))
+            }
+        }
+    }
+}
+
+/// Rounds an exact arbitrary-precision dyadic integer (sign, mag * 2^exp) directly to binary32 without double rounding.
+pub fn xaire_round_dyadic_f32(mag: Val, exp: Val, sign: Val) -> Val {
+    if (mag == 0) {
+        if (sign == 1) {
+            xaire_f64_neg_zero()
+        } else {
+            f64(0)
+        }
+    } else {
+        let bl = xaire_bitlen_loop(mag, 0);
+        let sh = (bl - 24);
+        let e_top = (exp + (bl - 1));
+        if (e_top > 127) {
+            if (sign == 1) {
+                xaire_f64_ninf()
+            } else {
+                xaire_f64_inf()
+            }
+        } else if (e_top < -150) {
+            if (sign == 1) {
+                xaire_f64_neg_zero()
+            } else {
+                f64(0)
+            }
+        } else {
+            let sh1 = (if (e_top < -126) { (-149 - exp) } else { sh });
+            let mant = (if (sh1 <= 0) { (mag * xaire_pow2((0 - sh1))) } else { {
+    let d = xaire_pow2(sh1);
+    let q = al_div(mag, d);
+    let rem = al_mod(mag, d);
+    let half = al_div(d, 2);
+    let up = ((rem > half) || ((rem == half) && (al_mod(q, 2) == 1)));
+    if al_truthy(up) {
+        (q + 1)
+    } else {
+        q
+    }
+} });
+            let exp1 = (exp + sh1);
+            let p23 = 8388608;
+            let p24 = 16777216;
+            let norm_mant = (if (mant >= p24) { al_div(mant, 2) } else { mant });
+            let norm_exp = (if (mant >= p24) { (exp1 + 1) } else { exp1 });
+            let top_e = (norm_exp + 23);
+            if (top_e > 127) {
+                if (sign == 1) {
+                    xaire_f64_ninf()
+                } else {
+                    xaire_f64_inf()
+                }
+            } else if (norm_mant < p23) {
+                xaire_bits32_to_f64(((sign * 2147483648) + norm_mant))
+            } else {
+                let biased = (top_e + 127);
+                xaire_bits32_to_f64(((sign * 2147483648) + ((biased * p23) + (norm_mant - p23))))
+            }
+        }
+    }
+}
+
+/// Unpacks a finite f64 into exact integer components (list sign significand exponent) for software FMA.
+pub fn xaire_f64_unpack_fin(x: Val) -> Val {
+    let u = xaire_f64_to_bits(x);
+    let p52 = 4503599627370496;
+    let sign = al_div(u, xaire_i64_half());
+    let rem1 = al_mod(u, xaire_i64_half());
+    let exp = al_div(rem1, p52);
+    let frac = al_mod(rem1, p52);
+    if ((exp == 0) && (frac == 0)) {
+        vec![sign, 0, 0]
+    } else if (exp == 0) {
+        vec![sign, frac, -1074]
+    } else {
+        vec![sign, (p52 + frac), (exp - 1075)]
+    }
+}
+
+/// Computes single-rounding IEEE-754 fused multiply-add (a*b + c) for f64/f32 using exact BigInt arithmetic and sticky bits.
+pub fn xaire_fma_core(a: Val, b: Val, c: Val, is_f32: Val) -> Val {
+    if (al_truthy(xaire_f64_nan_p(a)) || al_truthy(xaire_f64_nan_p(b)) || al_truthy(xaire_f64_nan_p(c))) {
+        xaire_f64_nan()
+    } else if ((a == xaire_f64_inf()) || (a == xaire_f64_ninf()) || (b == xaire_f64_inf()) || (b == xaire_f64_ninf())) {
+        if ((a == f64(0)) || (b == f64(0))) {
+            xaire_f64_nan()
+        } else {
+            let p = (a * b);
+            let pneg = (p < f64(0));
+            if ((c == xaire_f64_inf()) && al_truthy(pneg)) {
+                xaire_f64_nan()
+            } else if ((c == xaire_f64_ninf()) && (!al_truthy(pneg))) {
+                xaire_f64_nan()
+            } else {
+                p
+            }
+        }
+    } else if ((c == xaire_f64_inf()) || (c == xaire_f64_ninf())) {
+        c
+    } else {
+        let ua = xaire_f64_unpack_fin(a);
+        let ub = xaire_f64_unpack_fin(b);
+        let uc = xaire_f64_unpack_fin(c);
+        let sa = nth(0, ua);
+        let ma = nth(1, ua);
+        let ea = nth(2, ua);
+        let sb = nth(0, ub);
+        let mb = nth(1, ub);
+        let eb = nth(2, ub);
+        let sc = nth(0, uc);
+        let mc = nth(1, uc);
+        let ec = nth(2, uc);
+        let psign = (if (sa == sb) { 0 } else { 1 });
+        let pmag = (ma * mb);
+        let pexp = (ea + eb);
+        if ((pmag == 0) && (mc == 0)) {
+            if ((psign == 1) && (sc == 1)) {
+                xaire_f64_neg_zero()
+            } else {
+                f64(0)
+            }
+        } else if (pmag == 0) {
+            if al_truthy(is_f32) {
+                xaire_round_f32(c)
+            } else {
+                c
+            }
+        } else if (mc == 0) {
+            if al_truthy(is_f32) {
+                xaire_round_dyadic_f32(pmag, pexp, psign)
+            } else {
+                xaire_round_dyadic_f64(pmag, pexp, psign)
+            }
+        } else {
+            let p_signed = (if (psign == 1) { (0 - pmag) } else { pmag });
+            let c_signed = (if (sc == 1) { (0 - mc) } else { mc });
+            let diff = (pexp - ec);
+            if (diff > 120) {
+                let sh = (diff - 120);
+                let d = xaire_pow2(sh);
+                let c_hi = xaire_trunc_div(c_signed, d);
+                let c_stk = (if (al_mod(c_signed, d) == 0) { 0 } else { (if (c_signed < 0) { -1 } else { 1 }) });
+                let p_sc = (p_signed * xaire_pow2(120));
+                let tot = (p_sc + (c_hi + c_stk));
+                let tsign = (if (tot < 0) { 1 } else { 0 });
+                let tmag = (if (tot < 0) { (0 - tot) } else { tot });
+                if (tot == 0) {
+                    f64(0)
+                } else if al_truthy(is_f32) {
+                    xaire_round_dyadic_f32(tmag, (pexp - 120), tsign)
+                } else {
+                    xaire_round_dyadic_f64(tmag, (pexp - 120), tsign)
+                }
+            } else if (diff < -120) {
+                let sh = (-120 - diff);
+                let d = xaire_pow2(sh);
+                let p_hi = xaire_trunc_div(p_signed, d);
+                let p_stk = (if (al_mod(p_signed, d) == 0) { 0 } else { (if (p_signed < 0) { -1 } else { 1 }) });
+                let c_sc = (c_signed * xaire_pow2(120));
+                let tot = (c_sc + (p_hi + p_stk));
+                let tsign = (if (tot < 0) { 1 } else { 0 });
+                let tmag = (if (tot < 0) { (0 - tot) } else { tot });
+                if (tot == 0) {
+                    f64(0)
+                } else if al_truthy(is_f32) {
+                    xaire_round_dyadic_f32(tmag, (ec - 120), tsign)
+                } else {
+                    xaire_round_dyadic_f64(tmag, (ec - 120), tsign)
+                }
+            } else {
+                let base_e = (if (pexp < ec) { pexp } else { ec });
+                let p_sc = (p_signed * xaire_pow2((pexp - base_e)));
+                let c_sc = (c_signed * xaire_pow2((ec - base_e)));
+                let tot = (p_sc + c_sc);
+                if (tot == 0) {
+                    f64(0)
+                } else {
+                    let tsign = (if (tot < 0) { 1 } else { 0 });
+                    let tmag = (if (tot < 0) { (0 - tot) } else { tot });
+                    if al_truthy(is_f32) {
+                        xaire_round_dyadic_f32(tmag, base_e, tsign)
+                    } else {
+                        xaire_round_dyadic_f64(tmag, base_e, tsign)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Double-precision single-rounding FMA wrapper for AIR-L l.fma and SIMD f64 v.fma.
+pub fn xaire_f64_fma(a: Val, b: Val, c: Val) -> Val {
+    xaire_fma_core(a, b, c, None)
+}
+
+/// Single-precision single-rounding FMA wrapper avoiding double rounding via direct binary32 rounding.
+pub fn xaire_f32_fma(a: Val, b: Val, c: Val) -> Val {
+    xaire_fma_core(a, b, c, true)
+}
+
+/// Evaluates ordered and unordered IEEE-754 floating-point comparison predicates for AIR-L l.fcmp.
+pub fn xaire_fcmp(pred: Val, a: Val, b: Val) -> Val {
+    let ord = ((a == a) && (b == b));
+    if ((pred == "eq") || (pred == "oeq") || (pred == "==")) {
+        (if al_truthy(ord) { (a == b) } else { None })
+    } else if ((pred == "ne") || (pred == "une") || (pred == "!=")) {
+        ((!al_truthy(ord)) || (!(a == b)))
+    } else if (pred == "one") {
+        (if al_truthy(ord) { (!(a == b)) } else { None })
+    } else if (pred == "ueq") {
+        ((!al_truthy(ord)) || (a == b))
+    } else if ((pred == "lt") || (pred == "olt") || (pred == "<")) {
+        (if al_truthy(ord) { (a < b) } else { None })
+    } else if ((pred == "le") || (pred == "ole") || (pred == "<=")) {
+        (if al_truthy(ord) { ((a < b) || (a == b)) } else { None })
+    } else if ((pred == "gt") || (pred == "ogt") || (pred == ">")) {
+        (if al_truthy(ord) { (a > b) } else { None })
+    } else if ((pred == "ge") || (pred == "oge") || (pred == ">=")) {
+        (if al_truthy(ord) { ((a > b) || (a == b)) } else { None })
+    } else if (pred == "ult") {
+        ((!al_truthy(ord)) || (a < b))
+    } else if (pred == "ule") {
+        ((!al_truthy(ord)) || ((a < b) || (a == b)))
+    } else if (pred == "ugt") {
+        ((!al_truthy(ord)) || (a > b))
+    } else if (pred == "uge") {
+        ((!al_truthy(ord)) || ((a > b) || (a == b)))
+    } else if (pred == "ord") {
+        ord
+    } else if (pred == "uno") {
+        (!al_truthy(ord))
+    } else {
+        (if al_truthy(ord) { (a == b) } else { None })
+    }
+}
+
+/// Wraps a signed 64-bit wrapped integer as a tagged AIR-L raw i64 runtime value.
+pub fn xaire_mk_i64(n: Val) -> Val {
+    vec![sym("xaire-i64"), xaire_i64_wrap(n)]
+}
+
+/// Wraps an integer masked to the signed bit width of an AIR integer type as a raw i64 value.
+pub fn xaire_mk_int_typed(n: Val, ty: Val) -> Val {
+    vec![sym("xaire-i64"), xaire_int_wrap(n, xaire_type_bits(ty))]
+}
+
+/// Wraps an unboxed host f64 as a tagged AIR-L raw float value.
+pub fn xaire_mk_f64(x: Val) -> Val {
+    vec![sym("xaire-f64"), x]
+}
+
+/// Wraps an unsigned 64-bit address as a tagged AIR-L raw pointer value.
+pub fn xaire_mk_ptr(addr: Val) -> Val {
+    vec![sym("xaire-ptr"), xaire_uwrap(addr, 64)]
+}
+
+/// Wraps a boolean condition as a tagged AIR b1 value (t or nil).
+pub fn xaire_mk_b1(b: Val) -> Val {
+    vec![sym("xaire-b1"), (if b.is_none() { None } else { true })]
+}
+
+/// Constructs a tagged SIMD vector value pairing its element type name with a list of raw lane values.
+pub fn xaire_mk_vec(ety: Val, elems: Val) -> Val {
+    vec![sym("xaire-vec"), ety, elems]
+}
+
+/// Constructs a tagged AIR-L heap reference pairing a 64-bit aligned base address with a 3-bit Alien value tag.
+pub fn xaire_mk_href(addr: Val, tag: Val) -> Val {
+    vec![sym("xaire-href"), xaire_uwrap(addr, 64), tag]
+}
+
+/// Constructs a tagged AIR-H closure value holding the target function name and captured environment list.
+pub fn xaire_mk_clo(fn_name: Val, caps: Val) -> Val {
+    vec![sym("xaire-clo"), fn_name, caps]
+}
+
+/// Constructs a tagged AIR-H struct value pairing its kind name with an ordered field list.
+pub fn xaire_mk_struct(kind: Val, fields: Val) -> Val {
+    vec![sym("xaire-struct"), kind, fields]
+}
+
+/// Wraps an arena-allocated value with its generation id so use-after-free can be detected after arena exit.
+pub fn xaire_mk_aobj(gen: Val, payload: Val) -> Val {
+    vec![sym("xaire-aobj"), gen, payload]
+}
+
+/// Checks whether a runtime value is an internal tagged record with a specific symbol head.
+pub fn xaire_tag_head_p(v: Val, tag: Val) -> Val {
+    (pairp(v) && al_eq(head(v), tag))
+}
+
+/// Recognizes unboxed AIR-L raw values (i64, f64, ptr, b1, SIMD vec) distinct from boxed val objects.
+pub fn xaire_raw_p(v: Val) -> Val {
+    (pairp(v) && (al_eq(head(v), sym("xaire-i64")) || (al_eq(head(v), sym("xaire-f64")) || (al_eq(head(v), sym("xaire-ptr")) || (al_eq(head(v), sym("xaire-b1")) || al_eq(head(v), sym("xaire-vec")))))))
+}
+
+/// Recognizes interpreter-internal boxed wrapper records that must not be treated as user cons pairs.
+pub fn xaire_special_val_p(v: Val) -> Val {
+    (pairp(v) && (al_eq(head(v), sym("xaire-href")) || (al_eq(head(v), sym("xaire-clo")) || (al_eq(head(v), sym("xaire-struct")) || (al_eq(head(v), sym("xaire-aobj")) || al_eq(head(v), sym("xaire-hamt-fallback")))))))
+}
+
+/// Extracts an integer from raw i64/ptr/b1 or boxed integer values for permissive AIR-L integer consumers.
+pub fn xaire_unwrap_int(v: Val) -> Val {
+    if al_truthy(xaire_tag_head_p(v, sym("xaire-i64"))) {
+        nth(1, v)
+    } else if al_truthy(xaire_tag_head_p(v, sym("xaire-ptr"))) {
+        nth(1, v)
+    } else if al_truthy(xaire_tag_head_p(v, sym("xaire-b1"))) {
+        if al_truthy(nth(1, v)) {
+            1
+        } else {
+            0
+        }
+    } else if numberp(v) {
+        v
+    } else {
+        None
+    }
+}
+
+/// Extracts an integer only from raw i64 or boxed integer values, rejecting pointers and b1 booleans.
+pub fn xaire_unwrap_strict_int(v: Val) -> Val {
+    if al_truthy(xaire_tag_head_p(v, sym("xaire-i64"))) {
+        nth(1, v)
+    } else if numberp(v) {
+        v
+    } else {
+        None
+    }
+}
+
+/// Extracts a host f64 from either a raw xaire-f64 wrapper or a boxed host f64.
+pub fn xaire_unwrap_f64(v: Val) -> Val {
+    if al_truthy(xaire_tag_head_p(v, sym("xaire-f64"))) {
+        nth(1, v)
+    } else if f64p(v) {
+        v
+    } else {
+        None
+    }
+}
+
+/// Interprets a b1, raw i64 (nonzero), or boxed val (non-nil) as a branch/select truth value.
+pub fn xaire_b1_true_p(v: Val) -> Val {
+    if al_truthy(xaire_tag_head_p(v, sym("xaire-b1"))) {
+        (!(nth(1, v)).is_none())
+    } else if al_truthy(xaire_tag_head_p(v, sym("xaire-i64"))) {
+        (!(nth(1, v) == 0))
+    } else {
+        (!v.is_none())
+    }
+}
+
+/// Dereference arena wrapper (checking dead_gens). Returns (values ok v-or-trap).
+pub fn xaire_deref(v: Val, dead_gens: Val) -> Val {
+    if al_truthy(xaire_tag_head_p(v, sym("xaire-aobj"))) {
+        let gen = nth(1, v);
+        let payload = nth(2, v);
+        if dead_gens.contains_key(gen) {
+            (None, vec![sym("trap"), "arena-use-after-free", concat("deref of dead arena generation ", gen.to_string())])
+        } else {
+            xaire_deref(payload, dead_gens)
+        }
+    } else {
+        (true, v)
+    }
+}
+
+/// Tags a newly allocated value with the innermost active arena generation, or leaves it bare outside arenas.
+pub fn xaire_wrap_arena(v: Val, arena_stack: Val) -> Val {
+    if arena_stack.is_none() {
+        v
+    } else {
+        xaire_mk_aobj(head(head(arena_stack)), v)
+    }
+}
+
+/// Tail-recursive deep check ensuring no nested dead arena objects exist
+/// Prepends a list of values onto the dead-arena traversal worklist.
+pub fn xaire_push_all_wl(xs: Val, wl: Val) -> Val {
+    if xs.is_none() {
+        wl
+    } else {
+        xaire_push_all_wl(tail(xs), cons(head(xs), wl))
+    }
+}
+
+/// Pushes all keys and values of a map onto the dead-arena traversal worklist.
+pub fn xaire_push_map_wl(ks: Val, m: Val, wl: Val) -> Val {
+    if ks.is_none() {
+        wl
+    } else {
+        let k = head(ks);
+        xaire_push_map_wl(tail(ks), m, cons(k, cons(m.get(k), wl)))
+    }
+}
+
+/// Iteratively walks nested values and hrefs via an explicit worklist, trapping on any dead arena generation.
+pub fn xaire_check_no_dead_wl(wl: Val, dead_gens: Val, agen: Val) -> Val {
+    if wl.is_none() {
+        (true, None)
+    } else {
+        let cur = head(wl);
+        let rem = tail(wl);
+        let (ok, dv) = xaire_deref(cur, dead_gens);
+        if ok.is_none() {
+            (None, dv)
+        } else if al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) {
+            let addr = nth(1, dv);
+            let g = agen.get(addr);
+            if (numberp(g) && dead_gens.contains_key(g)) {
+                (None, vec![sym("trap"), "arena-use-after-free", concat("dead arena href 0x", xaire_to_hex(addr))])
+            } else {
+                xaire_check_no_dead_wl(rem, dead_gens, agen)
+            }
+        } else if al_truthy(xaire_raw_p(dv)) {
+            xaire_check_no_dead_wl(rem, dead_gens, agen)
+        } else if al_truthy(xaire_tag_head_p(dv, sym("xaire-clo"))) {
+            xaire_check_no_dead_wl(xaire_push_all_wl(nth(2, dv), rem), dead_gens, agen)
+        } else if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) {
+            xaire_check_no_dead_wl(xaire_push_all_wl(nth(2, dv), rem), dead_gens, agen)
+        } else if pairp(dv) {
+            xaire_check_no_dead_wl(cons(head(dv), cons(tail(dv), rem)), dead_gens, agen)
+        } else if vecp(dv) {
+            xaire_check_no_dead_wl(xaire_push_all_wl(xaire_vec_to_list(dv), rem), dead_gens, agen)
+        } else if mapp(dv) {
+            xaire_check_no_dead_wl(xaire_push_map_wl(map_keys(dv), dv, rem), dead_gens, agen)
+        } else {
+            xaire_check_no_dead_wl(rem, dead_gens, agen)
+        }
+    }
+}
+
+/// Tail-recursive deep structural equality (checking dead-gens at every level; closures compared by eq)
+/// Pushes element-wise pairs from two lists onto the deep structural-equality worklist.
+pub fn xaire_push_zip_wl(xs: Val, ys: Val, wl: Val) -> Val {
+    if (xs.is_none() || ys.is_none()) {
+        wl
+    } else {
+        xaire_push_zip_wl(tail(xs), tail(ys), cons(cons(head(xs), head(ys)), wl))
+    }
+}
+
+/// Verifies matching map keys and pushes corresponding value pairs onto the deep equality worklist.
+pub fn xaire_push_map_cmp_wl(ks: Val, m1: Val, m2: Val, wl: Val) -> Val {
+    if ks.is_none() {
+        (true, wl)
+    } else {
+        let k = head(ks);
+        if (!m2.contains_key(k)) {
+            (None, None)
+        } else {
+            xaire_push_map_cmp_wl(tail(ks), m1, m2, cons(cons(m1.get(k), m2.get(k)), wl))
+        }
+    }
+}
+
+/// Dereferences arena wrappers and reifies single-level heap hrefs (pairs, vecs, boxed f64) from virtual memory.
+pub fn xaire_deref_mem(v: Val, dead_gens: Val, mem: Val) -> Val {
+    let (ok, dv) = xaire_deref(v, dead_gens);
+    if ok.is_none() {
+        (None, dv)
+    } else if (al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) && (!mem.is_none())) {
+        let addr = nth(1, dv);
+        let htag = nth(2, dv);
+        if (htag == 1) {
+            (true, cons(xaire_mem_load(mem, (addr + 8), "val"), xaire_mem_load(mem, (addr + 16), "val")))
+        } else if (htag == 5) {
+            let hk = xaire_href_hdr_kind(addr, mem);
+            if (numberp(hk) && (hk == 104)) {
+                let vlen = xaire_unwrap_int(xaire_mem_load(mem, (addr + 8), "i64"));
+                (true, xaire_list_to_vec(xaire_href_vec_to_list(mem, addr, 0, vlen, None)))
+            } else if (numberp(hk) && (hk == 216)) {
+                (true, xaire_unwrap_f64(xaire_mem_load(mem, (addr + 8), "f64")))
+            } else {
+                (true, dv)
+            }
+        } else {
+            (true, dv)
+        }
+    } else {
+        (true, dv)
+    }
+}
+
+/// Recursively materializes href-backed keys and values inside a map when returning top-level results.
+pub fn xaire_reify_map_kvs(ks: Val, m: Val, mem: Val, dgen: Val, depth: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        map_from_pairs(reverse(acc))
+    } else {
+        let k = head(ks);
+        let rk = xaire_reify_mem_val(k, mem, dgen, al_wrap((depth + 1)));
+        let rv = xaire_reify_mem_val(m.get(k), mem, dgen, al_wrap((depth + 1)));
+        xaire_reify_map_kvs(tail(ks), m, mem, dgen, depth, cons(cons(rk, rv), acc))
+    }
+}
+
+/// Materializes each element of a list through xaire-reify-mem-val for final result formatting.
+pub fn xaire_reify_list_items(xs: Val, mem: Val, dgen: Val, depth: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        xaire_reify_list_items(tail(xs), mem, dgen, depth, cons(xaire_reify_mem_val(head(xs), mem, dgen, al_wrap((depth + 1))), acc))
+    }
+}
+
+/// Converts AIR-L heap hrefs (pairs, vecs, boxed f64) and arena wrappers into host values (capped at depth 128).
+pub fn xaire_reify_mem_val(v: Val, mem: Val, dgen: Val, depth: Val) -> Val {
+    if (depth > 128) {
+        v
+    } else if al_truthy(xaire_tag_head_p(v, sym("xaire-aobj"))) {
+        xaire_reify_mem_val(nth(2, v), mem, dgen, depth)
+    } else if al_truthy(xaire_tag_head_p(v, sym("xaire-href"))) {
+        let addr = nth(1, v);
+        let htag = nth(2, v);
+        if (htag == 1) {
+            cons(xaire_reify_mem_val(xaire_mem_load(mem, (addr + 8), "val"), mem, dgen, al_wrap((depth + 1))), xaire_reify_mem_val(xaire_mem_load(mem, (addr + 16), "val"), mem, dgen, al_wrap((depth + 1))))
+        } else if (htag == 5) {
+            let hk = xaire_href_hdr_kind(addr, mem);
+            if (numberp(hk) && (hk == 104)) {
+                let vlen = xaire_unwrap_int(xaire_mem_load(mem, (addr + 8), "i64"));
+                xaire_list_to_vec(xaire_reify_list_items(xaire_href_vec_to_list(mem, addr, 0, vlen, None), mem, dgen, depth, None))
+            } else if (numberp(hk) && (hk == 216)) {
+                xaire_unwrap_f64(xaire_mem_load(mem, (addr + 8), "f64"))
+            } else {
+                v
+            }
+        } else {
+            v
+        }
+    } else if (pairp(v) && (!al_truthy(xaire_raw_p(v))) && (!al_truthy(xaire_special_val_p(v)))) {
+        cons(xaire_reify_mem_val(head(v), mem, dgen, al_wrap((depth + 1))), xaire_reify_mem_val(tail(v), mem, dgen, al_wrap((depth + 1))))
+    } else if vecp(v) {
+        xaire_list_to_vec(xaire_reify_list_items(xaire_vec_to_list(v), mem, dgen, depth, None))
+    } else if mapp(v) {
+        xaire_reify_map_kvs(map_keys(v), v, mem, dgen, depth, None)
+    } else {
+        v
+    }
+}
+
+/// Reifies a list of return values from virtual memory before finalizing interpreter output.
+pub fn xaire_reify_mem_list(vals: Val, mem: Val, dgen: Val, acc: Val) -> Val {
+    if vals.is_none() {
+        reverse(acc)
+    } else {
+        xaire_reify_mem_list(tail(vals), mem, dgen, cons(xaire_reify_mem_val(head(vals), mem, dgen, 0), acc))
+    }
+}
+
+/// Compares raw f64 or i64 payload words of two raw-struct heap objects word-by-word.
+pub fn xaire_href_raw_payload_eq(a1: Val, a2: Val, off: Val, totb: Val, is_f64: Val, mem: Val) -> Val {
+    if (off >= totb) {
+        true
+    } else if al_truthy(is_f64) {
+        let f1 = xaire_unwrap_f64(xaire_mem_load(mem, (a1 + off), "f64"));
+        let f2 = xaire_unwrap_f64(xaire_mem_load(mem, (a2 + off), "f64"));
+        if (f64p(f1) && f64p(f2) && (f1 == f2)) {
+            xaire_href_raw_payload_eq(a1, a2, (off + 8), totb, is_f64, mem)
+        } else {
+            None
+        }
+    } else {
+        let i1 = xaire_unwrap_int(xaire_mem_load(mem, (a1 + off), "i64"));
+        let i2 = xaire_unwrap_int(xaire_mem_load(mem, (a2 + off), "i64"));
+        if (numberp(i1) && numberp(i2) && (i1 == i2)) {
+            xaire_href_raw_payload_eq(a1, a2, (off + 8), totb, is_f64, mem)
+        } else {
+            None
+        }
+    }
+}
+
+/// Pushes element pairs of two heap-allocated vec hrefs onto the structural-equality worklist.
+pub fn xaire_href_vec_push_wl(a1: Val, a2: Val, i: Val, n: Val, wl: Val, mem: Val) -> Val {
+    if (i >= n) {
+        wl
+    } else {
+        let e1 = xaire_mem_load(mem, (a1 + 16 + (i * 8)), "val");
+        let e2 = xaire_mem_load(mem, (a2 + 16 + (i * 8)), "val");
+        xaire_href_vec_push_wl(a1, a2, (i + 1), n, cons(cons(e1, e2), wl), mem)
+    }
+}
+
+/// Compares raw-f64/raw-i64 heap struct payload fields against a host vector's boxed elements.
+pub fn xaire_href_raw_vs_vec_eq(a1: Val, v2: Val, i: Val, k: Val, is_f64: Val, dead_gens: Val, mem: Val) -> Val {
+    if (i > k) {
+        (true, true)
+    } else {
+        let (ok2, el2) = xaire_deref_mem(al_vec_ref(v2, i), dead_gens, mem);
+        if ok2.is_none() {
+            (None, el2)
+        } else if al_truthy(is_f64) {
+            let f1 = xaire_unwrap_f64(xaire_mem_load(mem, (a1 + 8 + (i * 8)), "f64"));
+            let f2 = xaire_unwrap_f64(el2);
+            if (f64p(f1) && f64p(f2) && (f1 == f2)) {
+                xaire_href_raw_vs_vec_eq(a1, v2, (i + 1), k, is_f64, dead_gens, mem)
+            } else {
+                (true, None)
+            }
+        } else {
+            let i1 = xaire_unwrap_int(xaire_mem_load(mem, (a1 + 8 + (i * 8)), "i64"));
+            let i2 = xaire_unwrap_strict_int(el2);
+            if (numberp(i1) && numberp(i2) && (i1 == i2)) {
+                xaire_href_raw_vs_vec_eq(a1, v2, (i + 1), k, is_f64, dead_gens, mem)
+            } else {
+                (true, None)
+            }
+        }
+    }
+}
+
+/// Tail-recursive structural equality across host values and heap hrefs, checking dead arenas and comparing closures by eq.
+pub fn xaire_deep_equal_wl(wl: Val, dead_gens: Val, mem: Val) -> Val {
+    if wl.is_none() {
+        (true, true)
+    } else {
+        let pr = head(wl);
+        let rem = tail(wl);
+        let (ok1, dx) = xaire_deref_mem(head(pr), dead_gens, mem);
+        if ok1.is_none() {
+            (None, dx)
+        } else {
+            let (ok2, dy) = xaire_deref_mem(tail(pr), dead_gens, mem);
+            if ok2.is_none() {
+                (None, dy)
+            } else if (al_truthy(xaire_tag_head_p(dx, sym("xaire-clo"))) && al_truthy(xaire_tag_head_p(dy, sym("xaire-clo")))) {
+                if al_eq(dx, dy) {
+                    xaire_deep_equal_wl(rem, dead_gens, mem)
+                } else {
+                    (true, None)
+                }
+            } else if (al_truthy(xaire_tag_head_p(dx, sym("xaire-clo"))) || al_truthy(xaire_tag_head_p(dy, sym("xaire-clo")))) {
+                (true, None)
+            } else if (al_truthy(xaire_tag_head_p(dx, sym("xaire-href"))) && al_truthy(xaire_tag_head_p(dy, sym("xaire-href")))) {
+                if ((nth(1, dx) == nth(1, dy)) && (nth(2, dx) == nth(2, dy))) {
+                    xaire_deep_equal_wl(rem, dead_gens, mem)
+                } else if ((nth(2, dx) == 5) && (nth(2, dy) == 5) && (!mem.is_none())) {
+                    let a1 = nth(1, dx);
+                    let a2 = nth(1, dy);
+                    let hk1 = xaire_href_hdr_kind(a1, mem);
+                    let hk2 = xaire_href_hdr_kind(a2, mem);
+                    let tb1 = xaire_href_totb(a1, mem);
+                    let tb2 = xaire_href_totb(a2, mem);
+                    if (numberp(hk1) && numberp(hk2) && (hk1 == hk2) && ((hk1 == 120) || (hk1 == 152)) && (tb1 == tb2) && (tb1 >= 16)) {
+                        if al_truthy(xaire_href_raw_payload_eq(a1, a2, 16, tb1, (hk1 == 120), mem)) {
+                            let t1 = xaire_mem_load(mem, (a1 + 8), "val");
+                            let t2 = xaire_mem_load(mem, (a2 + 8), "val");
+                            xaire_deep_equal_wl(cons(cons(t1, t2), rem), dead_gens, mem)
+                        } else {
+                            (true, None)
+                        }
+                    } else if (numberp(hk1) && numberp(hk2) && (hk1 == 104) && (hk2 == 104)) {
+                        let n1 = xaire_unwrap_int(xaire_mem_load(mem, (a1 + 8), "i64"));
+                        let n2 = xaire_unwrap_int(xaire_mem_load(mem, (a2 + 8), "i64"));
+                        if (numberp(n1) && numberp(n2) && (n1 == n2)) {
+                            xaire_deep_equal_wl(xaire_href_vec_push_wl(a1, a2, 0, n1, rem, mem), dead_gens, mem)
+                        } else {
+                            (true, None)
+                        }
+                    } else {
+                        (true, None)
+                    }
+                } else {
+                    (true, None)
+                }
+            } else if (((al_truthy(xaire_tag_head_p(dx, sym("xaire-href"))) && (nth(2, dx) == 5) && vecp(dy)) || (al_truthy(xaire_tag_head_p(dy, sym("xaire-href"))) && (nth(2, dy) == 5) && vecp(dx))) && (!mem.is_none())) {
+                let hv = (if al_truthy(xaire_tag_head_p(dx, sym("xaire-href"))) { dx } else { dy });
+                let vv = (if al_truthy(xaire_tag_head_p(dx, sym("xaire-href"))) { dy } else { dx });
+                let a1 = nth(1, hv);
+                let hk = xaire_href_hdr_kind(a1, mem);
+                let tb = xaire_href_totb(a1, mem);
+                if (numberp(hk) && ((hk == 120) || (hk == 152)) && (tb >= 16) && (vv.len() == al_div((tb - 8), 8))) {
+                    let k = al_div((tb - 16), 8);
+                    let (okc, eqp) = xaire_href_raw_vs_vec_eq(a1, vv, 1, k, (hk == 120), dead_gens, mem);
+                    if okc.is_none() {
+                        (None, eqp)
+                    } else if eqp.is_none() {
+                        (true, None)
+                    } else {
+                        let t1 = xaire_mem_load(mem, (a1 + 8), "val");
+                        xaire_deep_equal_wl(cons(cons(t1, vv[0]), rem), dead_gens, mem)
+                    }
+                } else {
+                    (true, None)
+                }
+            } else if (al_truthy(xaire_tag_head_p(dx, sym("xaire-struct"))) && al_truthy(xaire_tag_head_p(dy, sym("xaire-struct")))) {
+                let fx = nth(2, dx);
+                let fy = nth(2, dy);
+                if ((nth(1, dx) == nth(1, dy)) && (xaire_list_len(fx) == xaire_list_len(fy))) {
+                    xaire_deep_equal_wl(xaire_push_zip_wl(fx, fy, rem), dead_gens, mem)
+                } else {
+                    (true, None)
+                }
+            } else if (pairp(dx) && (!al_truthy(xaire_raw_p(dx))) && (!al_truthy(xaire_special_val_p(dx))) && pairp(dy) && (!al_truthy(xaire_raw_p(dy))) && (!al_truthy(xaire_special_val_p(dy)))) {
+                xaire_deep_equal_wl(cons(cons(head(dx), head(dy)), cons(cons(tail(dx), tail(dy)), rem)), dead_gens, mem)
+            } else if (vecp(dx) && vecp(dy)) {
+                if (dx.len() == dy.len()) {
+                    xaire_deep_equal_wl(xaire_push_zip_wl(xaire_vec_to_list(dx), xaire_vec_to_list(dy), rem), dead_gens, mem)
+                } else {
+                    (true, None)
+                }
+            } else if (mapp(dx) && mapp(dy)) {
+                if (!(dx.len() == dy.len())) {
+                    (true, None)
+                } else {
+                    let (okm, nwl) = xaire_push_map_cmp_wl(map_keys(dx), dx, dy, rem);
+                    if okm.is_none() {
+                        (true, None)
+                    } else {
+                        xaire_deep_equal_wl(nwl, dead_gens, mem)
+                    }
+                }
+            } else if (dx == dy) {
+                xaire_deep_equal_wl(rem, dead_gens, mem)
+            } else {
+                (true, None)
+            }
+        }
+    }
+}
+
+/// Computes proper-list length while dereferencing each cons link against dead-arena generations.
+pub fn xaire_list_len_deref(xs: Val, dead_gens: Val, n: Val) -> Val {
+    let (ok, dv) = xaire_deref(xs, dead_gens);
+    if ok.is_none() {
+        (None, dv)
+    } else if dv.is_none() {
+        (true, n)
+    } else if (pairp(dv) && (!al_truthy(xaire_raw_p(dv))) && (!al_truthy(xaire_special_val_p(dv)))) {
+        xaire_list_len_deref(tail(dv), dead_gens, al_wrap((n + 1)))
+    } else {
+        (true, None)
+    }
+}
+
+/// Computes runtime list length across both host cons lists and tag-1 heap pair hrefs for rt_b_length.
+pub fn xaire_rt_list_length(xs: Val, dead_gens: Val, mem: Val, n: Val) -> Val {
+    let (ok, dv) = xaire_deref(xs, dead_gens);
+    if ok.is_none() {
+        (None, dv)
+    } else if (al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) && (nth(2, dv) == 1)) {
+        xaire_rt_list_length(xaire_mem_load(mem, (nth(1, dv) + 16), "val"), dead_gens, mem, al_wrap((n + 1)))
+    } else if (pairp(dv) && (!al_truthy(xaire_raw_p(dv))) && (!al_truthy(xaire_special_val_p(dv)))) {
+        xaire_rt_list_length(tail(dv), dead_gens, mem, al_wrap((n + 1)))
+    } else {
+        (true, vec![n])
+    }
+}
+
+/// Reverses a list onto a tail while checking arena liveness at each cons cell; traps on improper lists.
+pub fn xaire_rev_append_deref(xs: Val, tail_2: Val, dead_gens: Val) -> Val {
+    let (ok, dv) = xaire_deref(xs, dead_gens);
+    if ok.is_none() {
+        (None, dv)
+    } else if dv.is_none() {
+        (true, tail_2)
+    } else if (pairp(dv) && (!al_truthy(xaire_raw_p(dv))) && (!al_truthy(xaire_special_val_p(dv)))) {
+        xaire_rev_append_deref(tail(dv), cons(head(dv), tail_2), dead_gens)
+    } else {
+        (None, vec![sym("trap"), "type", "h.rev.reuse expects proper list"])
+    }
+}
+
+/// Marks every 8-byte aligned word of a heap allocation with its owning arena generation for UAF checks.
+pub fn xaire_record_alloc_gen(agen: Val, base: Val, off: Val, limit: Val, gen: Val) -> Val {
+    if (off >= limit) {
+        agen
+    } else {
+        xaire_record_alloc_gen(map_put(agen, (base + off), gen), base, (off + 8), limit, gen)
+    }
+}
+
+/// Tail-recursive explicit-stack evacuator for h.arena.exit and h.catch-ret.
+/// evst = (list mem hp agen asize)
+pub fn xaire_evac_href_step(src_addr: Val, dst_base: Val, off: Val, limit: Val, tag: Val, stk: Val, dead_gens: Val, outer_gen: Val, evst: Val) -> Val {
+    if (off >= limit) {
+        xaire_evac_finish(xaire_mk_href(dst_base, tag), stk, dead_gens, outer_gen, evst)
+    } else {
+        let mem = nth(0, evst);
+        let sw = mem.get((src_addr + off));
+        if al_truthy(xaire_tag_head_p(sw, sym("wval"))) {
+            xaire_evac_push(nth(1, sw), cons(vec![sym("ev-href-slot"), src_addr, dst_base, off, limit, tag], stk), dead_gens, outer_gen, evst)
+        } else if sw.is_none() {
+            xaire_evac_href_step(src_addr, dst_base, (off + 8), limit, tag, stk, dead_gens, outer_gen, evst)
+        } else {
+            let nm = map_put(mem, (dst_base + off), sw);
+            xaire_evac_href_step(src_addr, dst_base, (off + 8), limit, tag, stk, dead_gens, outer_gen, vec![nm, nth(1, evst), nth(2, evst), nth(3, evst)])
+        }
+    }
+}
+
+/// Unwinds explicit evacuation continuation frames, rebuilding copied values in the surviving outer generation.
+pub fn xaire_evac_finish(val: Val, stk: Val, dead_gens: Val, outer_gen: Val, evst: Val) -> Val {
+    if stk.is_none() {
+        (true, cons(val, evst))
+    } else {
+        let fr = head(stk);
+        let rem = tail(stk);
+        let tag = nth(0, fr);
+        if al_eq(tag, sym("ev-aobj")) {
+            let og = nth(1, fr);
+            xaire_evac_finish((if (og == 0) { val } else { xaire_mk_aobj(og, val) }), rem, dead_gens, outer_gen, evst)
+        } else if al_eq(tag, sym("ev-href-slot")) {
+            let src_addr = nth(1, fr);
+            let dst_base = nth(2, fr);
+            let off = nth(3, fr);
+            let limit = nth(4, fr);
+            let htag = nth(5, fr);
+            let nm = map_put(nth(0, evst), (dst_base + off), vec![sym("wval"), val]);
+            let nev = vec![nm, nth(1, evst), nth(2, evst), nth(3, evst)];
+            xaire_evac_href_step(src_addr, dst_base, (off + 8), limit, htag, rem, dead_gens, outer_gen, nev)
+        } else if al_eq(tag, sym("ev-cons-l")) {
+            xaire_evac_push(nth(2, fr), cons(vec![sym("ev-cons-r"), nth(1, fr), val], rem), dead_gens, outer_gen, evst)
+        } else if al_eq(tag, sym("ev-cons-r")) {
+            let p = cons(nth(2, fr), val);
+            xaire_evac_finish(p, rem, dead_gens, outer_gen, evst)
+        } else if al_eq(tag, sym("ev-vec")) {
+            let done = cons(val, nth(2, fr));
+            let todo = nth(3, fr);
+            if todo.is_none() {
+                xaire_evac_finish(xaire_list_to_vec(reverse(done)), rem, dead_gens, outer_gen, evst)
+            } else {
+                xaire_evac_push(head(todo), cons(vec![sym("ev-vec"), nth(1, fr), done, tail(todo)], rem), dead_gens, outer_gen, evst)
+            }
+        } else if al_eq(tag, sym("ev-struct")) {
+            let done = cons(val, nth(3, fr));
+            let todo = nth(4, fr);
+            if todo.is_none() {
+                xaire_evac_finish(xaire_mk_struct(nth(2, fr), reverse(done)), rem, dead_gens, outer_gen, evst)
+            } else {
+                xaire_evac_push(head(todo), cons(vec![sym("ev-struct"), nth(1, fr), nth(2, fr), done, tail(todo)], rem), dead_gens, outer_gen, evst)
+            }
+        } else if al_eq(tag, sym("ev-clo")) {
+            let done = cons(val, nth(3, fr));
+            let todo = nth(4, fr);
+            if todo.is_none() {
+                xaire_evac_finish(xaire_mk_clo(nth(2, fr), reverse(done)), rem, dead_gens, outer_gen, evst)
+            } else {
+                xaire_evac_push(head(todo), cons(vec![sym("ev-clo"), nth(1, fr), nth(2, fr), done, tail(todo)], rem), dead_gens, outer_gen, evst)
+            }
+        } else if al_eq(tag, sym("ev-map-k")) {
+            let cur_pair = nth(1, fr);
+            xaire_evac_push(tail(cur_pair), cons(vec![sym("ev-map-v"), val, nth(2, fr), nth(3, fr)], rem), dead_gens, outer_gen, evst)
+        } else if al_eq(tag, sym("ev-map-v")) {
+            let done = cons(cons(nth(1, fr), val), nth(3, fr));
+            let todo = nth(2, fr);
+            if todo.is_none() {
+                xaire_evac_finish(map_from_pairs(reverse(done)), rem, dead_gens, outer_gen, evst)
+            } else {
+                xaire_evac_push(head(head(todo)), cons(vec![sym("ev-map-k"), head(todo), tail(todo), done], rem), dead_gens, outer_gen, evst)
+            }
+        } else {
+            xaire_evac_finish(val, rem, dead_gens, outer_gen, evst)
+        }
+    }
+}
+
+/// Extracts a map's entries into an explicit (key . val) list for tail-recursive evacuation and formatting.
+pub fn xaire_evac_map_pairs(ks: Val, m: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        reverse(acc)
+    } else {
+        let k = head(ks);
+        xaire_evac_map_pairs(tail(ks), m, cons(cons(k, m.get(k)), acc))
+    }
+}
+
+/// Inspects a value during arena evacuation, deep-copying younger-generation aobj/href allocations into outer-gen.
+pub fn xaire_evac_push(v: Val, stk: Val, dead_gens: Val, outer_gen: Val, evst: Val) -> Val {
+    if al_truthy(xaire_tag_head_p(v, sym("xaire-aobj"))) {
+        let gen = nth(1, v);
+        let pl = nth(2, v);
+        if dead_gens.contains_key(gen) {
+            (None, vec![sym("trap"), "arena-use-after-free", concat("evacuate dead arena generation ", gen.to_string())])
+        } else if (gen > outer_gen) {
+            xaire_evac_push(pl, cons(vec![sym("ev-aobj"), outer_gen], stk), dead_gens, outer_gen, evst)
+        } else {
+            xaire_evac_finish(v, stk, dead_gens, outer_gen, evst)
+        }
+    } else if al_truthy(xaire_raw_p(v)) {
+        xaire_evac_finish(v, stk, dead_gens, outer_gen, evst)
+    } else if al_truthy(xaire_tag_head_p(v, sym("xaire-href"))) {
+        let addr = nth(1, v);
+        let htag = nth(2, v);
+        let agen = nth(2, evst);
+        let g = agen.get(addr);
+        if (numberp(g) && dead_gens.contains_key(g)) {
+            (None, vec![sym("trap"), "arena-use-after-free", concat("evacuate dead arena href 0x", xaire_to_hex(addr))])
+        } else if (numberp(g) && (g > outer_gen)) {
+            let asize = nth(3, evst);
+            let asz0 = asize.get(addr);
+            let asz = (if numberp(asz0) { asz0 } else { 8 });
+            let hp = nth(1, evst);
+            let nhp = (hp + asz);
+            let agen1 = (if (outer_gen > 0) { xaire_record_alloc_gen(agen, hp, 0, asz, outer_gen) } else { agen });
+            let __th_1 = asz;
+            let __th_2 = map_put(asize, hp, __th_1);
+            let __th_3 = vec![nth(0, evst), nhp, agen1, __th_2];
+            xaire_evac_href_step(addr, hp, 0, asz, htag, stk, dead_gens, outer_gen, __th_3)
+        } else {
+            xaire_evac_finish(v, stk, dead_gens, outer_gen, evst)
+        }
+    } else if al_truthy(xaire_tag_head_p(v, sym("xaire-clo"))) {
+        let caps = nth(2, v);
+        if caps.is_none() {
+            xaire_evac_finish(v, stk, dead_gens, outer_gen, evst)
+        } else {
+            xaire_evac_push(head(caps), cons(vec![sym("ev-clo"), 0, nth(1, v), None, tail(caps)], stk), dead_gens, outer_gen, evst)
+        }
+    } else if al_truthy(xaire_tag_head_p(v, sym("xaire-struct"))) {
+        let fs = nth(2, v);
+        if fs.is_none() {
+            xaire_evac_finish(v, stk, dead_gens, outer_gen, evst)
+        } else {
+            xaire_evac_push(head(fs), cons(vec![sym("ev-struct"), 0, nth(1, v), None, tail(fs)], stk), dead_gens, outer_gen, evst)
+        }
+    } else if pairp(v) {
+        xaire_evac_push(head(v), cons(vec![sym("ev-cons-l"), 0, tail(v)], stk), dead_gens, outer_gen, evst)
+    } else if vecp(v) {
+        let xs = xaire_vec_to_list(v);
+        if xs.is_none() {
+            xaire_evac_finish(v, stk, dead_gens, outer_gen, evst)
+        } else {
+            xaire_evac_push(head(xs), cons(vec![sym("ev-vec"), 0, None, tail(xs)], stk), dead_gens, outer_gen, evst)
+        }
+    } else if mapp(v) {
+        let ks = map_keys(v);
+        if ks.is_none() {
+            xaire_evac_finish(v, stk, dead_gens, outer_gen, evst)
+        } else {
+            let kvs = xaire_evac_map_pairs(ks, v, None);
+            xaire_evac_push(head(head(kvs)), cons(vec![sym("ev-map-k"), head(kvs), tail(kvs), None], stk), dead_gens, outer_gen, evst)
+        }
+    } else {
+        xaire_evac_finish(v, stk, dead_gens, outer_gen, evst)
+    }
+}
+
+/// Evacuates a list of escaping values (from h.arena.exit or h.catch-ret) out of dying arena generations.
+pub fn xaire_evacuate_list(vals: Val, dead_gens: Val, outer_gen: Val, evst: Val, acc: Val) -> Val {
+    if vals.is_none() {
+        (true, cons(reverse(acc), evst))
+    } else {
+        let (ok, res) = xaire_evac_push(head(vals), None, dead_gens, outer_gen, evst);
+        if ok.is_none() {
+            (None, res)
+        } else {
+            xaire_evacuate_list(tail(vals), dead_gens, outer_gen, tail(res), cons(head(res), acc))
+        }
+    }
+}
+
+/// Canonical formatter (tail-recursive explicit stack)
+/// Formats a host f64 using canonical lowercase nan, inf, and -inf spellings for non-finite values.
+pub fn xaire_fmt_f64(x: Val) -> Val {
+    if al_truthy(xaire_f64_nan_p(x)) {
+        "nan"
+    } else if (x == xaire_f64_inf()) {
+        "inf"
+    } else if (x == xaire_f64_ninf()) {
+        "-inf"
+    } else {
+        f64_to_str(x)
+    }
+}
+
+/// Joins a list of strings with a separator string using tail-recursive accumulation.
+pub fn xaire_fmt_list_join(xs: Val, sep: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        bytes_concat(reverse(acc))
+    } else {
+        let nxt = tail(xs);
+        if nxt.is_none() {
+            bytes_concat(reverse(cons(head(xs), acc)))
+        } else {
+            xaire_fmt_list_join(nxt, sep, cons(sep, cons(head(xs), acc)))
+        }
+    }
+}
+
+/// Schedules reversed map key:value entries onto the explicit formatter stack.
+pub fn xaire_push_map_fmt_rev(rkvs: Val, stk: Val) -> Val {
+    if rkvs.is_none() {
+        stk
+    } else {
+        let kv = head(rkvs);
+        let nxt = tail(rkvs);
+        let s1 = cons(cons(1, head(kv)), cons(cons(0, ":"), cons(cons(1, tail(kv)), stk)));
+        if nxt.is_none() {
+            s1
+        } else {
+            xaire_push_map_fmt_rev(nxt, cons(cons(0, " "), s1))
+        }
+    }
+}
+
+/// Decodes raw f64/f32 bit lanes of a SIMD vector into printable floats before formatting.
+pub fn xaire_fmt_vec_elems(ety: Val, elems: Val, acc: Val) -> Val {
+    if elems.is_none() {
+        reverse(acc)
+    } else {
+        let el = head(elems);
+        xaire_fmt_vec_elems(ety, tail(elems), cons((if (ety == "f64") { xaire_bits_to_f64(el) } else { (if (ety == "f32") { xaire_bits32_to_f64(el) } else { el }) }), acc))
+    }
+}
+
+/// Tail-recursive explicit-stack value printer handling raw AIR values, hrefs, closures, structs, lists, vecs, and maps.
+pub fn xaire_fmt_loop(stk: Val, out: Val) -> Val {
+    if stk.is_none() {
+        bytes_concat(reverse(out))
+    } else {
+        let top = head(stk);
+        let rem = tail(stk);
+        let tag = head(top);
+        let item = tail(top);
+        if (tag == 0) {
+            xaire_fmt_loop(rem, cons(item, out))
+        } else if al_truthy(xaire_tag_head_p(item, sym("xaire-aobj"))) {
+            xaire_fmt_loop(cons(cons(1, nth(2, item)), rem), out)
+        } else if al_truthy(xaire_tag_head_p(item, sym("xaire-i64"))) {
+            xaire_fmt_loop(rem, cons((nth(1, item)).to_string(), out))
+        } else if al_truthy(xaire_tag_head_p(item, sym("xaire-f64"))) {
+            xaire_fmt_loop(rem, cons(xaire_fmt_f64(nth(1, item)), out))
+        } else if al_truthy(xaire_tag_head_p(item, sym("xaire-b1"))) {
+            xaire_fmt_loop(rem, cons((if al_truthy(nth(1, item)) { "t" } else { "nil" }), out))
+        } else if al_truthy(xaire_tag_head_p(item, sym("xaire-ptr"))) {
+            xaire_fmt_loop(rem, cons(concat("#<ptr 0x", concat(xaire_to_hex(nth(1, item)), ">")), out))
+        } else if al_truthy(xaire_tag_head_p(item, sym("xaire-href"))) {
+            xaire_fmt_loop(rem, cons(concat("#<href 0x", concat(xaire_to_hex((nth(1, item) + nth(2, item))), ">")), out))
+        } else if al_truthy(xaire_tag_head_p(item, sym("xaire-clo"))) {
+            xaire_fmt_loop(rem, cons(concat("#<closure ", concat(nth(1, item), ">")), out))
+        } else if al_truthy(xaire_tag_head_p(item, sym("xaire-hamt-fallback"))) {
+            xaire_fmt_loop(rem, cons("#<hamt-fallback>", out))
+        } else if al_truthy(xaire_tag_head_p(item, sym("xaire-struct"))) {
+            let fs = nth(2, item);
+            xaire_fmt_loop(xaire_push_sep_items(fs, cons(cons(0, ">"), rem)), cons(concat("#<struct ", concat(nth(1, item), " ")), out))
+        } else if al_truthy(xaire_tag_head_p(item, sym("xaire-vec"))) {
+            let es = xaire_fmt_vec_elems(nth(1, item), nth(2, item), None);
+            xaire_fmt_loop(xaire_push_sep_items(es, cons(cons(0, ")"), rem)), cons("#(", out))
+        } else if pairp(item) {
+            let col = xaire_collect_pair(item, None);
+            xaire_fmt_loop(xaire_push_sep_items(reverse(head(col)), (if tail(col).is_none() { cons(cons(0, ")"), rem) } else { cons(cons(0, " . "), cons(cons(1, tail(col)), cons(cons(0, ")"), rem))) })), cons("(", out))
+        } else if vecp(item) {
+            let es = xaire_vec_to_list(item);
+            xaire_fmt_loop(xaire_push_sep_items(es, cons(cons(0, ")"), rem)), cons("#(", out))
+        } else if mapp(item) {
+            let ks = map_keys(item);
+            if ks.is_none() {
+                xaire_fmt_loop(rem, cons("#{}", out))
+            } else {
+                let kvs = xaire_evac_map_pairs(ks, item, None);
+                xaire_fmt_loop(xaire_push_map_fmt_rev(reverse(kvs), cons(cons(0, "}"), rem)), cons("#{", out))
+            }
+        } else if f64p(item) {
+            xaire_fmt_loop(rem, cons(xaire_fmt_f64(item), out))
+        } else {
+            xaire_fmt_loop(rem, cons(format_sexp(item), out))
+        }
+    }
+}
+
+/// Walks a cons spine (unwrapping arena objects) to separate list elements from any non-nil dotted tail.
+pub fn xaire_collect_pair(p: Val, acc: Val) -> Val {
+    if al_truthy(xaire_tag_head_p(p, sym("xaire-aobj"))) {
+        xaire_collect_pair(nth(2, p), acc)
+    } else if (pairp(p) && (!al_truthy(xaire_raw_p(p))) && (!al_truthy(xaire_special_val_p(p)))) {
+        xaire_collect_pair(tail(p), cons(head(p), acc))
+    } else {
+        cons(acc, p)
+    }
+}
+
+/// Pushes reversed items separated by space tokens onto the explicit formatter stack.
+pub fn xaire_push_sep_items_rev(ritems: Val, stk: Val) -> Val {
+    if ritems.is_none() {
+        stk
+    } else {
+        let it = head(ritems);
+        let nxt = tail(ritems);
+        let s1 = cons(cons(1, it), stk);
+        if nxt.is_none() {
+            s1
+        } else {
+            xaire_push_sep_items_rev(nxt, cons(cons(0, " "), s1))
+        }
+    }
+}
+
+/// Schedules a sequence of values onto the formatter stack in forward order with space separators.
+pub fn xaire_push_sep_items(items: Val, stk: Val) -> Val {
+    xaire_push_sep_items_rev(reverse(items), stk)
+}
+
+/// Formats any interpreter runtime value into its canonical printable string representation.
+pub fn xaire_format_val(v: Val) -> Val {
+    xaire_fmt_loop(vec![cons(1, v)], None)
+}
+
+/// Kind info: (list kind-num tag)
+pub fn xaire_kind_info(name: Val) -> Val {
+    if (name == "pair") {
+        vec![8, 1]
+    } else if (name == "string") {
+        vec![16, 2]
+    } else if (name == "symbol") {
+        vec![24, 3]
+    } else if (name == "closure") {
+        vec![32, 4]
+    } else if (name == "cell") {
+        vec![40, 5]
+    } else if (name == "bigint") {
+        vec![48, 6]
+    } else if (name == "f64-vec") {
+        vec![56, 5]
+    } else if (name == "pid") {
+        vec![72, 5]
+    } else if (name == "f32-vec") {
+        vec![88, 5]
+    } else if (name == "vec") {
+        vec![104, 5]
+    } else if (name == "raw-f64-struct") {
+        vec![120, 5]
+    } else if (name == "i64-vec") {
+        vec![136, 5]
+    } else if (name == "raw-i64-struct") {
+        vec![152, 5]
+    } else if (name == "map") {
+        vec![168, 5]
+    } else if (name == "future") {
+        vec![176, 5]
+    } else if (name == "i32-vec") {
+        vec![184, 5]
+    } else if (name == "slice") {
+        vec![200, 5]
+    } else if (name == "f64") {
+        vec![216, 5]
+    } else if (name == "hnode") {
+        vec![232, 5]
+    } else if (name == "u8-vec") {
+        vec![248, 5]
+    } else {
+        None
+    }
+}
+
+/// Maps a Thread Context (TC) slot name to its byte offset and GC-root boolean flag per the Alien runtime ABI.
+pub fn xaire_tc_slot_info(name: Val) -> Val {
+    if (name == "base") {
+        vec![0, None]
+    } else if (name == "thread-kind") {
+        vec![8, None]
+    } else if (name == "nursery-start") {
+        vec![16, None]
+    } else if (name == "nursery-end") {
+        vec![24, None]
+    } else if (name == "nursery-size") {
+        vec![32, None]
+    } else if (name == "old-start") {
+        vec![40, None]
+    } else if (name == "old-end") {
+        vec![48, None]
+    } else if (name == "old-bump") {
+        vec![56, None]
+    } else if (name == "old-alt-start") {
+        vec![64, None]
+    } else if (name == "old-alt-end") {
+        vec![72, None]
+    } else if (name == "semi-size") {
+        vec![80, None]
+    } else if (name == "is-major") {
+        vec![96, None]
+    } else if (name == "weak-sym-head") {
+        vec![104, None]
+    } else if (name == "weak-sym-dirty") {
+        vec![112, None]
+    } else if (name == "remset-buf") {
+        vec![120, None]
+    } else if (name == "remset-count") {
+        vec![128, None]
+    } else if (name == "remset-cap") {
+        vec![136, None]
+    } else if (name == "gc-minor-cnt") {
+        vec![144, None]
+    } else if (name == "gc-major-cnt") {
+        vec![152, None]
+    } else if (name == "gc-bytes-alloc") {
+        vec![160, None]
+    } else if (name == "gc-bytes-live") {
+        vec![168, None]
+    } else if (name == "extra-argc") {
+        vec![200, None]
+    } else if (name == "catch-top") {
+        vec![208, None]
+    } else if (name == "mv-count") {
+        vec![216, None]
+    } else if (name == "mv-marker") {
+        vec![224, None]
+    } else if (name == "mv-roots") {
+        vec![232, true]
+    } else if (name == "non-main") {
+        vec![272, None]
+    } else if (name == "jit-roots") {
+        vec![280, true]
+    } else if (name == "sandbox") {
+        vec![320, None]
+    } else if (name == "jit-chain") {
+        vec![400, true]
+    } else if (name == "equal-depth") {
+        vec![440, None]
+    } else if (name == "fmt-depth") {
+        vec![448, None]
+    } else if (name == "caps-mask") {
+        vec![496, None]
+    } else if (name == "stack-limit") {
+        vec![504, None]
+    } else if (name == "extra-args") {
+        vec![512, true]
+    } else if (name == "catch-records") {
+        vec![8704, None]
+    } else if (name == "arena-stack") {
+        vec![63424, None]
+    } else if (name == "sb-stack-limit") {
+        vec![65472, None]
+    } else if (name == "root-stash") {
+        vec![65480, true]
+    } else if (name == "arena-base") {
+        vec![65488, None]
+    } else if (name == "arena-depth") {
+        vec![65496, None]
+    } else if (name == "errbuf") {
+        vec![65536, None]
+    } else if (name == "efw") {
+        vec![66560, None]
+    } else {
+        None
+    }
+}
+
+/// Returns the qword array capacity of a named TC slot for bounds-checking indexed l.tc.load/l.tc.store.
+pub fn xaire_tc_slot_qwords(name: Val) -> Val {
+    if (name == "mv-roots") {
+        4
+    } else if (name == "extra-args") {
+        1024
+    } else if (name == "jit-roots") {
+        2
+    } else if (name == "sandbox") {
+        10
+    } else if (name == "catch-records") {
+        6836
+    } else if (name == "arena-stack") {
+        256
+    } else if (name == "errbuf") {
+        128
+    } else if (name == "efw") {
+        8
+    } else if (!xaire_tc_slot_info(name).is_none()) {
+        1
+    } else {
+        0
+    }
+}
+
+/// Computes the 3-bit Alien runtime tag (0..7, or -1 for raw values) of a dereferenced value for (tag N) fact checks.
+pub fn xaire_val_tag(v: Val, dead_gens: Val, mem: Val) -> Val {
+    let (ok, dv) = xaire_deref(v, dead_gens);
+    if ok.is_none() {
+        (None, dv)
+    } else {
+        (true, (if al_truthy(xaire_raw_p(dv)) { -1 } else { (if al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) { nth(2, dv) } else { (if al_truthy(xaire_fixnum_p(dv)) { 0 } else { (if numberp(dv) { 6 } else { (if dv.is_none() { 7 } else { (if stringp(dv) { 2 } else { (if symbolp(dv) { 3 } else { (if al_truthy(xaire_tag_head_p(dv, sym("xaire-clo"))) { 4 } else { (if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) { 5 } else { (if al_truthy(xaire_tag_head_p(dv, sym("xaire-hamt-fallback"))) { 5 } else { (if pairp(dv) { 1 } else { (if (vecp(dv) || mapp(dv) || f64p(dv) || f64_vecp(dv) || f32_vecp(dv) || i64_vecp(dv) || i32_vecp(dv) || u8_vecp(dv) || al_truthy(slicep(dv)) || al_truthy(pidp(dv)) || al_truthy(futurep(dv))) { 5 } else { -1 }) }) }) }) }) }) }) }) }) }) }) }))
+    }
+}
+
+/// Reads the low-byte object-kind subtag from an AIR-L heap object's header word at its base address.
+pub fn xaire_href_hdr_kind(addr: Val, mem: Val) -> Val {
+    let w = mem.get(addr);
+    if w.is_none() {
+        None
+    } else if al_truthy(xaire_tag_head_p(w, sym("wraw"))) {
+        al_mod(nth(1, w), 256)
+    } else if numberp(w) {
+        al_mod(w, 256)
+    } else {
+        None
+    }
+}
+
+/// Checks whether a dereferenced value or heap href matches an AIR kind name (fix, number, list, pair, vec, etc.).
+pub fn xaire_val_is_kind_p(v: Val, kname: Val, dead_gens: Val, mem: Val) -> Val {
+    let (ok, dv) = xaire_deref(v, dead_gens);
+    if ok.is_none() {
+        (None, dv)
+    } else if (kname == "fix") {
+        (true, xaire_fixnum_p(dv))
+    } else if (kname == "number") {
+        (true, (if al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) { {
+    let tg = nth(2, dv);
+    let hk = xaire_href_hdr_kind(nth(1, dv), mem);
+    ((tg == 6) || ((tg == 5) && (numberp(hk) && (hk == 216))))
+} } else { (numberp(dv) || f64p(dv)) }))
+    } else if (kname == "list") {
+        (true, (if al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) { (nth(2, dv) == 1) } else { (dv.is_none() || (pairp(dv) && ((!al_truthy(xaire_raw_p(dv))) && (!al_truthy(xaire_special_val_p(dv)))))) }))
+    } else if al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) {
+        let ki = xaire_kind_info(kname);
+        let addr = nth(1, dv);
+        let tg = nth(2, dv);
+        let hk = xaire_href_hdr_kind(addr, mem);
+        (true, ((!ki.is_none()) && ((tg == nth(1, ki)) && (numberp(hk) && (hk == nth(0, ki))))))
+    } else {
+        (true, (if al_truthy(xaire_raw_p(dv)) { None } else { (if (kname == "pair") { (pairp(dv) && (!al_truthy(xaire_special_val_p(dv)))) } else { (if (kname == "string") { stringp(dv) } else { (if (kname == "symbol") { ((!dv.is_none()) && symbolp(dv)) } else { (if (kname == "closure") { xaire_tag_head_p(dv, sym("xaire-clo")) } else { (if (kname == "bigint") { (numberp(dv) && (!al_truthy(xaire_fixnum_p(dv)))) } else { (if (kname == "f64-vec") { f64_vecp(dv) } else { (if (kname == "pid") { pidp(dv) } else { (if (kname == "f32-vec") { f32_vecp(dv) } else { (if (kname == "vec") { (if vecp(dv) { true } else { (if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) { (nth(1, dv) == "vec") } else { None }) }) } else { (if (kname == "raw-f64-struct") { (if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) { (nth(1, dv) == "raw-f64-struct") } else { None }) } else { (if (kname == "i64-vec") { i64_vecp(dv) } else { (if (kname == "raw-i64-struct") { (if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) { (nth(1, dv) == "raw-i64-struct") } else { None }) } else { (if (kname == "map") { mapp(dv) } else { (if (kname == "future") { futurep(dv) } else { (if (kname == "i32-vec") { i32_vecp(dv) } else { (if (kname == "slice") { slicep(dv) } else { (if (kname == "f64") { f64p(dv) } else { (if (kname == "u8-vec") { u8_vecp(dv) } else { (if (kname == "cell") { (if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) { (nth(1, dv) == "cell") } else { None }) } else { (if (kname == "hnode") { (if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) { (nth(1, dv) == "hnode") } else { None }) } else { None }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }))
+    }
+}
+
+/// Computes logical length of a collection, string, struct, or list for dynamic (len-of ...) fact verification.
+pub fn xaire_val_len(v: Val, dead_gens: Val) -> Val {
+    let (ok, dv) = xaire_deref(v, dead_gens);
+    if ok.is_none() {
+        (None, dv)
+    } else if vecp(dv) {
+        (true, dv.len())
+    } else if stringp(dv) {
+        (true, dv.len())
+    } else if mapp(dv) {
+        (true, dv.len())
+    } else if f64_vecp(dv) {
+        (true, f64_vec_len(dv))
+    } else if f32_vecp(dv) {
+        (true, dv.len())
+    } else if i64_vecp(dv) {
+        (true, dv.len())
+    } else if i32_vecp(dv) {
+        (true, dv.len())
+    } else if u8_vecp(dv) {
+        (true, dv.len())
+    } else if al_truthy(slicep(dv)) {
+        (true, dv.len())
+    } else if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) {
+        (true, xaire_list_len(nth(2, dv)))
+    } else if (pairp(dv) && (!al_truthy(xaire_raw_p(dv))) && (!al_truthy(xaire_special_val_p(dv)))) {
+        xaire_list_len_deref(dv, dead_gens, 0)
+    } else if dv.is_none() {
+        (true, 0)
+    } else {
+        (true, None)
+    }
+}
+
+/// Dynamically verifies a single AIR §4.2 fact (fix, nonzero, kind, tag, range, len-of) under --check-facts.
+pub fn xaire_check_fact(v: Val, fact: Val, env: Val, dead_gens: Val, mem: Val, ctx: Val) -> Val {
+    let (ok0, dv) = xaire_deref(v, dead_gens);
+    if ok0.is_none() {
+        (None, dv)
+    } else if stringp(fact) {
+        if (fact == "fix") {
+            if al_truthy(xaire_fixnum_p(dv)) {
+                (true, None)
+            } else {
+                (None, vec![sym("fact-fail"), concat(ctx, ": expected fix, got ", xaire_format_val(v))])
+            }
+        } else if (fact == "nonzero") {
+            let nv = xaire_unwrap_strict_int(dv);
+            let fv = xaire_unwrap_f64(dv);
+            if numberp(nv) {
+                if (!(nv == 0)) {
+                    (true, None)
+                } else {
+                    (None, vec![sym("fact-fail"), concat(ctx, ": expected nonzero, got 0")])
+                }
+            } else if f64p(fv) {
+                if (!(fv == f64(0))) {
+                    (true, None)
+                } else {
+                    (None, vec![sym("fact-fail"), concat(ctx, ": expected nonzero f64, got 0.0")])
+                }
+            } else {
+                (None, vec![sym("fact-fail"), concat(ctx, ": nonzero on non-numeric ", xaire_format_val(v))])
+            }
+        } else {
+            (true, None)
+        }
+    } else if pairp(fact) {
+        let hd = head(fact);
+        if (hd == "kind") {
+            let k = nth(1, fact);
+            let (ok, res) = xaire_val_is_kind_p(dv, k, dead_gens, mem);
+            if ok.is_none() {
+                (None, res)
+            } else if al_truthy(res) {
+                (true, None)
+            } else {
+                (None, vec![sym("fact-fail"), concat(ctx, ": expected (kind ", concat(k, concat("), got ", xaire_format_val(v))))])
+            }
+        } else if (hd == "tag") {
+            let tg = nth(1, fact);
+            let (ok, actual) = xaire_val_tag(dv, dead_gens, mem);
+            if ok.is_none() {
+                (None, actual)
+            } else if (actual == tg) {
+                (true, None)
+            } else {
+                (None, vec![sym("fact-fail"), concat(ctx, ": expected (tag ", concat(tg.to_string(), concat("), got tag ", actual.to_string())))])
+            }
+        } else if (hd == "range") {
+            let lo = nth(1, fact);
+            let hi = nth(2, fact);
+            let nv = xaire_unwrap_strict_int(dv);
+            if (numberp(nv) && (nv >= lo) && (nv <= hi)) {
+                (true, None)
+            } else {
+                (None, vec![sym("fact-fail"), concat(ctx, ": expected (range ", concat(lo.to_string(), concat(" ", concat(hi.to_string(), concat("), got ", xaire_format_val(v))))))])
+            }
+        } else if (hd == "len-of") {
+            let tname = nth(1, fact);
+            let nv = xaire_unwrap_strict_int(dv);
+            let th = env.contains_key(tname);
+            if (!al_truthy(th)) {
+                (None, vec![sym("fact-fail"), concat(ctx, ": len-of target not in scope: ", tname)])
+            } else {
+                let (ok, tlen) = xaire_val_len(env.get(tname), dead_gens);
+                if ok.is_none() {
+                    (None, tlen)
+                } else if (numberp(nv) && numberp(tlen) && (nv == tlen)) {
+                    (true, None)
+                } else {
+                    (None, vec![sym("fact-fail"), concat(ctx, ": expected (len-of ", concat(tname, concat(")=", concat(tlen.to_string(), concat(", got ", xaire_format_val(v))))))])
+                }
+            }
+        } else {
+            (true, None)
+        }
+    } else {
+        (true, None)
+    }
+}
+
+/// Checks a list of AIR facts against a value, halting on the first fact-fail or dead-arena trap.
+pub fn xaire_check_facts_list(v: Val, facts: Val, env: Val, dead_gens: Val, mem: Val, ctx: Val) -> Val {
+    if facts.is_none() {
+        (true, None)
+    } else {
+        let (ok, err) = xaire_check_fact(v, head(facts), env, dead_gens, mem, ctx);
+        if ok.is_none() {
+            (None, err)
+        } else {
+            xaire_check_facts_list(v, tail(facts), env, dead_gens, mem, ctx)
+        }
+    }
+}
+
+/// Initial virtual heap bump pointer (0x10000000) above the raw data segment.
+pub fn xaire_hp_init() -> Val {
+    268435456
+}
+
+/// Initializes the simulated Thread Context map with nursery bounds, caps-mask, and virtual stack pointer.
+pub fn xaire_tc_init() -> Val {
+    let tc = HashMap::new();
+    let tc_2 = map_put(tc, 0, 0);
+    let tc_3 = map_put(tc_2, 16, 268435456);
+    let tc_4 = map_put(tc_3, 24, 268500992);
+    let tc_5 = map_put(tc_4, 32, 65536);
+    let tc_6 = map_put(tc_5, 200, 0);
+    let tc_7 = map_put(tc_6, 208, 0);
+    let tc_8 = map_put(tc_7, 216, 0);
+    let tc_9 = map_put(tc_8, 496, 511);
+    let tc_10 = map_put(tc_9, 65496, 0);
+    let tc_11 = map_put(tc_10, -1, 268500992);
+    let tc_12 = map_put(tc_11, -2, 536870912);
+    tc_12
+}
+
+/// Encodes a runtime value into its 64-bit tagged Alien machine word representation (nil=7, t=19, fixnum<<3, href|tag).
+pub fn xaire_val_to_word64(v: Val) -> Val {
+    if al_truthy(xaire_tag_head_p(v, sym("xaire-href"))) {
+        xaire_uwrap((nth(1, v) + nth(2, v)), 64)
+    } else if al_truthy(xaire_tag_head_p(v, sym("xaire-ptr"))) {
+        nth(1, v)
+    } else if al_truthy(xaire_tag_head_p(v, sym("xaire-i64"))) {
+        xaire_uwrap(nth(1, v), 64)
+    } else if al_truthy(xaire_tag_head_p(v, sym("xaire-f64"))) {
+        xaire_f64_to_bits(nth(1, v))
+    } else if al_truthy(xaire_tag_head_p(v, sym("xaire-b1"))) {
+        if al_truthy(nth(1, v)) {
+            1
+        } else {
+            0
+        }
+    } else if v.is_none() {
+        7
+    } else if al_eq(v, true) {
+        19
+    } else if al_truthy(xaire_fixnum_p(v)) {
+        xaire_uwrap((v * 8), 64)
+    } else if f64p(v) {
+        xaire_f64_to_bits(v)
+    } else {
+        0
+    }
+}
+
+/// Decodes a 64-bit tagged Alien machine word back into nil, t, a signed fixnum, or a tagged heap href.
+pub fn xaire_word64_to_val(u64: Val) -> Val {
+    let tg = al_mod(u64, 8);
+    if (u64 == 7) {
+        None
+    } else if (u64 == 19) {
+        true
+    } else if (tg == 0) {
+        al_div(xaire_i64_wrap(u64), 8)
+    } else {
+        xaire_mk_href((u64 - tg), tg)
+    }
+}
+
+/// Extracts a 64-bit unsigned integer from a virtual-memory word cell (wraw, wval, or bare int).
+pub fn xaire_word_as_u64(w: Val) -> Val {
+    if w.is_none() {
+        0
+    } else if al_truthy(xaire_tag_head_p(w, sym("wraw"))) {
+        nth(1, w)
+    } else if al_truthy(xaire_tag_head_p(w, sym("wval"))) {
+        xaire_val_to_word64(nth(1, w))
+    } else if numberp(w) {
+        xaire_uwrap(w, 64)
+    } else {
+        0
+    }
+}
+
+/// Extracts a boxed runtime value from a virtual-memory word cell, preserving host objects stored as wval.
+pub fn xaire_word_as_val(w: Val) -> Val {
+    if w.is_none() {
+        None
+    } else if al_truthy(xaire_tag_head_p(w, sym("wval"))) {
+        nth(1, w)
+    } else if al_truthy(xaire_tag_head_p(w, sym("wraw"))) {
+        xaire_word64_to_val(nth(1, w))
+    } else if numberp(w) {
+        xaire_word64_to_val(xaire_uwrap(w, 64))
+    } else {
+        w
+    }
+}
+
+/// Reads a single byte from an arbitrary byte address inside the 8-byte-aligned word memory map.
+pub fn xaire_read_byte(mem: Val, addr: Val) -> Val {
+    let off = al_mod(addr, 8);
+    let waddr = (addr - off);
+    let u = xaire_word_as_u64(mem.get(waddr));
+    al_mod(al_div(u, xaire_pow2((off * 8))), 256)
+}
+
+/// Updates a single byte inside an 8-byte word cell, converting the touched word into raw wraw bits.
+pub fn xaire_write_byte(mem: Val, addr: Val, b: Val) -> Val {
+    let off = al_mod(addr, 8);
+    let waddr = (addr - off);
+    let u = xaire_word_as_u64(mem.get(waddr));
+    let sh = xaire_pow2((off * 8));
+    let oldb = al_mod(al_div(u, sh), 256);
+    let nu = ((u - (oldb * sh)) + (al_mod(b, 256) * sh));
+    map_put(mem, waddr, vec![sym("wraw"), nu])
+}
+
+/// Tail-recursively reads n little-endian bytes from virtual memory into an unsigned integer.
+pub fn xaire_read_bytes_le_loop(mem: Val, addr: Val, i: Val, n: Val, acc: Val) -> Val {
+    if (i >= n) {
+        acc
+    } else {
+        let b = xaire_read_byte(mem, (addr + i));
+        xaire_read_bytes_le_loop(mem, addr, al_wrap((i + 1)), n, (acc + (b * xaire_pow2((i * 8)))))
+    }
+}
+
+/// Tail-recursively writes the low n little-endian bytes of an unsigned integer into virtual memory.
+pub fn xaire_write_bytes_le_loop(mem: Val, addr: Val, u: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        mem
+    } else {
+        xaire_write_bytes_le_loop(xaire_write_byte(mem, (addr + i), al_mod(u, 256)), addr, al_div(u, 256), al_wrap((i + 1)), n)
+    }
+}
+
+/// Loads a typed AIR value (val, ptr, f64, f32, b1, i64..i8) from virtual memory, preserving wval on aligned val loads.
+pub fn xaire_mem_load(mem: Val, addr: Val, ty: Val) -> Val {
+    if ((ty == "val") && (al_mod(addr, 8) == 0)) {
+        xaire_word_as_val(mem.get(addr))
+    } else if (ty == "val") {
+        xaire_word64_to_val(xaire_read_bytes_le_loop(mem, addr, 0, 8, 0))
+    } else if (ty == "ptr") {
+        let u = (if (al_mod(addr, 8) == 0) { xaire_word_as_u64(mem.get(addr)) } else { xaire_read_bytes_le_loop(mem, addr, 0, 8, 0) });
+        xaire_mk_ptr(u)
+    } else if (ty == "f64") {
+        let u = (if (al_mod(addr, 8) == 0) { xaire_word_as_u64(mem.get(addr)) } else { xaire_read_bytes_le_loop(mem, addr, 0, 8, 0) });
+        xaire_mk_f64(xaire_bits_to_f64(u))
+    } else if (ty == "f32") {
+        let u = xaire_read_bytes_le_loop(mem, addr, 0, 4, 0);
+        xaire_mk_f64(xaire_bits32_to_f64(u))
+    } else if (ty == "b1") {
+        let b = xaire_read_byte(mem, addr);
+        xaire_mk_b1((!(b == 0)))
+    } else if (ty == "i64") {
+        let u = (if (al_mod(addr, 8) == 0) { xaire_word_as_u64(mem.get(addr)) } else { xaire_read_bytes_le_loop(mem, addr, 0, 8, 0) });
+        xaire_mk_i64(u)
+    } else if ((ty == "i32") || (ty == "i16") || (ty == "i8")) {
+        let w = xaire_type_bits(ty);
+        let nb = al_div(w, 8);
+        let u = xaire_read_bytes_le_loop(mem, addr, 0, nb, 0);
+        xaire_mk_int_typed(u, ty)
+    } else {
+        xaire_mk_i64(xaire_read_bytes_le_loop(mem, addr, 0, 8, 0))
+    }
+}
+
+/// Stores a typed AIR value into virtual memory, using wval for aligned val stores and little-endian bytes otherwise.
+pub fn xaire_mem_store(mem: Val, addr: Val, ty: Val, v: Val) -> Val {
+    if ((ty == "val") && (al_mod(addr, 8) == 0)) {
+        map_put(mem, addr, vec![sym("wval"), v])
+    } else if (ty == "val") {
+        xaire_write_bytes_le_loop(mem, addr, xaire_val_to_word64(v), 0, 8)
+    } else if (ty == "ptr") {
+        let u = xaire_uwrap(xaire_unwrap_int(v), 64);
+        if (al_mod(addr, 8) == 0) {
+            map_put(mem, addr, vec![sym("wraw"), u])
+        } else {
+            xaire_write_bytes_le_loop(mem, addr, u, 0, 8)
+        }
+    } else if (ty == "f64") {
+        let u = xaire_f64_to_bits(xaire_unwrap_f64(v));
+        if (al_mod(addr, 8) == 0) {
+            map_put(mem, addr, vec![sym("wraw"), u])
+        } else {
+            xaire_write_bytes_le_loop(mem, addr, u, 0, 8)
+        }
+    } else if (ty == "f32") {
+        let u = xaire_f64_to_bits32(xaire_unwrap_f64(v));
+        xaire_write_bytes_le_loop(mem, addr, u, 0, 4)
+    } else if (ty == "b1") {
+        xaire_write_byte(mem, addr, (if al_truthy(xaire_b1_true_p(v)) { 1 } else { 0 }))
+    } else if (ty == "i64") {
+        let u = xaire_uwrap(xaire_unwrap_int(v), 64);
+        if (al_mod(addr, 8) == 0) {
+            map_put(mem, addr, vec![sym("wraw"), u])
+        } else {
+            xaire_write_bytes_le_loop(mem, addr, u, 0, 8)
+        }
+    } else if ((ty == "i32") || (ty == "i16") || (ty == "i8")) {
+        let w = xaire_type_bits(ty);
+        let nb = al_div(w, 8);
+        let u = xaire_uwrap(xaire_unwrap_int(v), w);
+        xaire_write_bytes_le_loop(mem, addr, u, 0, nb)
+    } else {
+        xaire_write_bytes_le_loop(mem, addr, xaire_uwrap(xaire_unwrap_int(v), 64), 0, 8)
+    }
+}
+
+/// Validates that the stored value matches the float or integer/pointer memory type before calling xaire-mem-store.
+pub fn xaire_mem_store_safe(mem: Val, addr: Val, ty: Val, v: Val, op: Val) -> Val {
+    if ((ty == "f64") || (ty == "f32")) {
+        let fv = xaire_unwrap_f64(v);
+        if f64p(fv) {
+            (true, xaire_mem_store(mem, addr, ty, v))
+        } else {
+            (None, vec![sym("trap"), "type", concat(op, ": expected f64 for ", concat(ty, " store"))])
+        }
+    } else if ((ty == "ptr") || (ty == "i64") || (ty == "i32") || (ty == "i16") || (ty == "i8")) {
+        let iv = xaire_unwrap_int(v);
+        if numberp(iv) {
+            (true, xaire_mem_store(mem, addr, ty, v))
+        } else {
+            (None, vec![sym("trap"), "type", concat(op, ": expected int/ptr for ", concat(ty, " store"))])
+        }
+    } else {
+        (true, xaire_mem_store(mem, addr, ty, v))
+    }
+}
+
+/// Checks whether the 8-byte word containing an address belongs to a dead arena generation, trapping on UAF.
+pub fn xaire_check_addr_live(addr: Val, dead_gens: Val, alloc_gens: Val) -> Val {
+    let aligned = (addr - al_mod(addr, 8));
+    let agen = alloc_gens.get(aligned);
+    if (numberp(agen) && dead_gens.contains_key(agen)) {
+        (None, vec![sym("trap"), "arena-use-after-free", concat("access to dead arena address 0x", xaire_to_hex(addr))])
+    } else {
+        (true, addr)
+    }
+}
+
+/// Extracts an effective base address from a ptr, tag-folded href (base + tag), or int and verifies arena liveness.
+pub fn xaire_base_addr(base: Val, dead_gens: Val, alloc_gens: Val) -> Val {
+    let (ok, dv) = xaire_deref(base, dead_gens);
+    if ok.is_none() {
+        (None, dv)
+    } else {
+        let addr = (if al_truthy(xaire_tag_head_p(dv, sym("xaire-ptr"))) { nth(1, dv) } else { (if al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) { (nth(1, dv) + nth(2, dv)) } else { (if numberp(dv) { dv } else { None }) }) });
+        if addr.is_none() {
+            (None, vec![sym("trap"), "type", concat("expected ptr/val address, got ", xaire_format_val(base))])
+        } else {
+            xaire_check_addr_live(addr, dead_gens, alloc_gens)
+        }
+    }
+}
+
+/// Forward word-granularity copy loop preserving wval boxed entries when src, dst, and length are 8-byte aligned.
+pub fn xaire_memcpy_words_loop(mem: Val, dst: Val, src: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        mem
+    } else {
+        let w = mem.get((src + i));
+        let nm = (if w.is_none() { map_del(mem, (dst + i)) } else { map_put(mem, (dst + i), w) });
+        xaire_memcpy_words_loop(nm, dst, src, (i + 8), n)
+    }
+}
+
+/// Zero-initializes 8-byte words across an allocated stack buffer for l.alloca.
+pub fn xaire_zero_mem_loop(mem: Val, base: Val, off: Val, limit: Val) -> Val {
+    if (off >= limit) {
+        mem
+    } else {
+        xaire_zero_mem_loop(map_put(mem, (base + off), vec![sym("wraw"), 0]), base, (off + 8), limit)
+    }
+}
+
+/// Backward word-granularity copy loop preserving wval entries for overlapping aligned regions.
+pub fn xaire_memcpy_words_rev_loop(mem: Val, dst: Val, src: Val, i: Val) -> Val {
+    if (i < 0) {
+        mem
+    } else {
+        let w = mem.get((src + i));
+        let nm = (if w.is_none() { map_del(mem, (dst + i)) } else { map_put(mem, (dst + i), w) });
+        xaire_memcpy_words_rev_loop(nm, dst, src, (i - 8))
+    }
+}
+
+/// Forward byte-by-byte memory copy loop for unaligned transfers.
+pub fn xaire_memcpy_loop(mem: Val, dst: Val, src: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        mem
+    } else {
+        let b = xaire_read_byte(mem, (src + i));
+        xaire_memcpy_loop(xaire_write_byte(mem, (dst + i), b), dst, src, (i + 1), n)
+    }
+}
+
+/// Backward byte-by-byte memory copy loop handling overlapping unaligned transfers safely.
+pub fn xaire_memcpy_rev_loop(mem: Val, dst: Val, src: Val, i: Val) -> Val {
+    if (i < 0) {
+        mem
+    } else {
+        let b = xaire_read_byte(mem, (src + i));
+        xaire_memcpy_rev_loop(xaire_write_byte(mem, (dst + i), b), dst, src, (i - 1))
+    }
+}
+
+/// Copies n bytes in virtual memory, preserving wval objects on aligned copies and handling overlap safely.
+pub fn xaire_memcpy(mem: Val, dst: Val, src: Val, n: Val) -> Val {
+    if (n <= 0) {
+        mem
+    } else if ((al_mod(dst, 8) == 0) && (al_mod(src, 8) == 0) && (al_mod(n, 8) == 0)) {
+        if ((dst > src) && (dst < (src + n))) {
+            xaire_memcpy_words_rev_loop(mem, dst, src, (n - 8))
+        } else {
+            xaire_memcpy_words_loop(mem, dst, src, 0, n)
+        }
+    } else if ((dst > src) && (dst < (src + n))) {
+        xaire_memcpy_rev_loop(mem, dst, src, (n - 1))
+    } else {
+        xaire_memcpy_loop(mem, dst, src, 0, n)
+    }
+}
+
+/// Tail-recursive byte fill loop implementing AIR-L l.memset.
+pub fn xaire_memset_loop(mem: Val, dst: Val, bytev: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        mem
+    } else {
+        xaire_memset_loop(xaire_write_byte(mem, (dst + i), bytev), dst, bytev, (i + 1), n)
+    }
+}
+
+/// Wraps a successful parser result as (t . value).
+pub fn xaire_ok(v: Val) -> Val {
+    cons(true, v)
+}
+
+/// Wraps a parser failure diagnostic as (nil . message).
+pub fn xaire_err(msg: Val) -> Val {
+    cons(None, msg)
+}
+
+/// Tests whether a parser result pair represents an error.
+pub fn xaire_err_p(r: Val) -> Val {
+    head(r).is_none()
+}
+
+/// Pre-check balanced parens/strings so invalid input fails cleanly before parse-lisp.
+/// Scans past a double-quoted string literal (respecting backslash escapes), returning nil if unterminated.
+pub fn xaire_scan_str_bal(s: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        None
+    } else {
+        let cc = al_at(s, i);
+        if (cc == 34) {
+            al_wrap((i + 1))
+        } else if (cc == 92) {
+            if (al_wrap((i + 1)) < n) {
+                xaire_scan_str_bal(s, al_wrap((i + 2)), n)
+            } else {
+                None
+            }
+        } else {
+            xaire_scan_str_bal(s, al_wrap((i + 1)), n)
+        }
+    }
+}
+
+/// Scans past a pipe-delimited |symbol| literal (respecting backslash escapes), returning nil if unterminated.
+pub fn xaire_scan_bar_bal(s: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        None
+    } else {
+        let cc = al_at(s, i);
+        if (cc == 124) {
+            al_wrap((i + 1))
+        } else if (cc == 92) {
+            if (al_wrap((i + 1)) < n) {
+                xaire_scan_bar_bal(s, al_wrap((i + 2)), n)
+            } else {
+                None
+            }
+        } else {
+            xaire_scan_bar_bal(s, al_wrap((i + 1)), n)
+        }
+    }
+}
+
+/// Advances past a `;` line comment to the next newline during delimiter pre-checking.
+pub fn xaire_skip_cmt_bal(s: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        n
+    } else if (al_at(s, i) == 10) {
+        al_wrap((i + 1))
+    } else {
+        xaire_skip_cmt_bal(s, al_wrap((i + 1)), n)
+    }
+}
+
+/// Checks whether an ASCII byte is horizontal or vertical whitespace (space, tab, LF, CR).
+pub fn xaire_ws_p(cc: Val) -> Val {
+    ((cc == 32) || ((cc == 9) || ((cc == 10) || (cc == 13))))
+}
+
+/// Pre-validates balanced parens, strings, |symbols|, and trailing quotes so malformed AIR
+/// fails with a clean parse trap instead of crashing host parse-lisp.
+pub fn xaire_check_bal_loop(s: Val, i: Val, n: Val, depth: Val, qpend: Val) -> Val {
+    if (i >= n) {
+        if (!(depth == 0)) {
+            xaire_err("unclosed '(' in input")
+        } else if al_truthy(qpend) {
+            xaire_err("dangling quote at end of input")
+        } else {
+            xaire_ok(true)
+        }
+    } else {
+        let cc = al_at(s, i);
+        if al_truthy(xaire_ws_p(cc)) {
+            xaire_check_bal_loop(s, al_wrap((i + 1)), n, depth, qpend)
+        } else if (cc == 59) {
+            xaire_check_bal_loop(s, xaire_skip_cmt_bal(s, al_wrap((i + 1)), n), n, depth, qpend)
+        } else if (cc == 34) {
+            let ni = xaire_scan_str_bal(s, al_wrap((i + 1)), n);
+            if ni.is_none() {
+                xaire_err("unterminated string literal")
+            } else {
+                xaire_check_bal_loop(s, ni, n, depth, None)
+            }
+        } else if (cc == 124) {
+            let ni = xaire_scan_bar_bal(s, al_wrap((i + 1)), n);
+            if ni.is_none() {
+                xaire_err("unterminated |symbol|")
+            } else {
+                xaire_check_bal_loop(s, ni, n, depth, None)
+            }
+        } else if ((cc == 39) || (cc == 96) || (cc == 44)) {
+            let ni = (if ((cc == 44) && (al_wrap((i + 1)) < n) && (al_at(s, al_wrap((i + 1))) == 64)) { al_wrap((i + 2)) } else { al_wrap((i + 1)) });
+            xaire_check_bal_loop(s, ni, n, depth, true)
+        } else if (cc == 40) {
+            xaire_check_bal_loop(s, al_wrap((i + 1)), n, al_wrap((depth + 1)), None)
+        } else if (cc == 41) {
+            if al_truthy(qpend) {
+                xaire_err("dangling quote before ')'")
+            } else if (depth <= 0) {
+                xaire_err("unexpected ')' in input")
+            } else {
+                xaire_check_bal_loop(s, al_wrap((i + 1)), n, al_wrap((depth - 1)), None)
+            }
+        } else {
+            xaire_check_bal_loop(s, al_wrap((i + 1)), n, depth, None)
+        }
+    }
+}
+
+/// Runs delimiter balance pre-checking before invoking host parse-lisp, returning a parse result pair.
+pub fn xaire_safe_parse_lisp(src: Val) -> Val {
+    let chk = xaire_check_bal_loop(src, 0, src.len(), 0, None);
+    if al_truthy(xaire_err_p(chk)) {
+        chk
+    } else {
+        xaire_ok(parse_lisp(src))
+    }
+}
+
+/// Recognizes valid AIR scalar type names (val, i64/i32/i16/i8, f64/f32, ptr, b1).
+pub fn xaire_scalar_type_p(ty: Val) -> Val {
+    ((ty == "val") || ((ty == "i64") || ((ty == "i32") || ((ty == "i16") || ((ty == "i8") || ((ty == "f64") || ((ty == "f32") || ((ty == "ptr") || (ty == "b1")))))))))
+}
+
+/// Recognizes valid SIMD vector lane element types (i64..i8, f64, f32).
+pub fn xaire_vec_elem_p(ty: Val) -> Val {
+    ((ty == "i64") || ((ty == "i32") || ((ty == "i16") || ((ty == "i8") || ((ty == "f64") || (ty == "f32"))))))
+}
+
+/// Parses an AIR scalar type name or SIMD vector type form `(v|vec ELEM LANES)`.
+pub fn xaire_parse_type(form: Val) -> Val {
+    if symbolp(form) {
+        let s = symbol_to_string(form);
+        if al_truthy(xaire_scalar_type_p(s)) {
+            xaire_ok(s)
+        } else {
+            xaire_err(concat("invalid type ", s))
+        }
+    } else if stringp(form) {
+        if al_truthy(xaire_scalar_type_p(form)) {
+            xaire_ok(form)
+        } else {
+            xaire_err(concat("invalid type ", form))
+        }
+    } else if (pairp(form) && al_truthy(xaire_proper_list_p(form)) && (xaire_list_len(form) == 3)) {
+        let hd = xaire_ident_str(head(form));
+        let el = xaire_ident_str(nth(1, form));
+        let lanes = nth(2, form);
+        if (((hd == "v") || (hd == "vec")) && stringp(el) && al_truthy(xaire_vec_elem_p(el)) && numberp(lanes) && (lanes >= 1) && (lanes <= 65536)) {
+            xaire_ok(vec![sym("vec"), el, lanes])
+        } else {
+            xaire_err("invalid vector type")
+        }
+    } else {
+        xaire_err("invalid type form")
+    }
+}
+
+/// Recognizes valid bare symbolic AIR §4.2 fact names (fix, nonzero, immutable, unique, young, noescape).
+pub fn xaire_fact_valid_str_p(s: Val) -> Val {
+    ((s == "fix") || ((s == "nonzero") || ((s == "immutable") || ((s == "unique") || ((s == "young") || (s == "noescape"))))))
+}
+
+/// Parses a single AIR fact annotation: bare fact name or structured `(kind K)`, `(tag N)`, `(range LO HI)`, `(len-of V)`.
+pub fn xaire_parse_fact(form: Val) -> Val {
+    if symbolp(form) {
+        let s = symbol_to_string(form);
+        if al_truthy(xaire_fact_valid_str_p(s)) {
+            xaire_ok(s)
+        } else {
+            xaire_err(concat("invalid fact ", s))
+        }
+    } else if stringp(form) {
+        if al_truthy(xaire_fact_valid_str_p(form)) {
+            xaire_ok(form)
+        } else {
+            xaire_err(concat("invalid fact ", form))
+        }
+    } else if (pairp(form) && al_truthy(xaire_proper_list_p(form))) {
+        let hd = xaire_ident_str(head(form));
+        let n = xaire_list_len(form);
+        if ((hd == "kind") && (n == 2)) {
+            let k = xaire_ident_str(nth(1, form));
+            if (stringp(k) && (!xaire_kind_info(k).is_none())) {
+                xaire_ok(vec!["kind", k])
+            } else {
+                xaire_err("invalid kind in fact")
+            }
+        } else if ((hd == "tag") && (n == 2)) {
+            let tg = nth(1, form);
+            if (numberp(tg) && (tg >= 0) && (tg <= 7)) {
+                xaire_ok(vec!["tag", tg])
+            } else {
+                xaire_err("invalid tag in fact")
+            }
+        } else if ((hd == "range") && (n == 3)) {
+            let lo = nth(1, form);
+            let hi = nth(2, form);
+            if (numberp(lo) && numberp(hi) && (lo <= hi)) {
+                xaire_ok(vec!["range", lo, hi])
+            } else {
+                xaire_err("invalid range in fact")
+            }
+        } else if ((hd == "len-of") && (n == 2)) {
+            let vn = xaire_val_ident_str(nth(1, form));
+            if stringp(vn) {
+                xaire_ok(vec!["len-of", vn])
+            } else {
+                xaire_err("invalid len-of in fact")
+            }
+        } else {
+            xaire_err("invalid fact form")
+        }
+    } else {
+        xaire_err("invalid fact form")
+    }
+}
+
+/// Tail-recursively parses a list of AIR fact annotations, short-circuiting on the first error.
+pub fn xaire_parse_facts_loop(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        xaire_ok(reverse(acc))
+    } else {
+        let fr = xaire_parse_fact(head(xs));
+        if al_truthy(xaire_err_p(fr)) {
+            fr
+        } else {
+            xaire_parse_facts_loop(tail(xs), cons(tail(fr), acc))
+        }
+    }
+}
+
+/// Parses a function or block parameter as bare `name` (default val) or `(name type [facts...])`.
+pub fn xaire_parse_param(form: Val) -> Val {
+    if symbolp(form) {
+        let nm = xaire_val_ident_str(form);
+        if nm.is_none() {
+            xaire_err("invalid param name")
+        } else {
+            xaire_ok(vec![nm, "val", None])
+        }
+    } else if (pairp(form) && al_truthy(xaire_proper_list_p(form)) && (xaire_list_len(form) >= 2)) {
+        let nm = xaire_val_ident_str(head(form));
+        if nm.is_none() {
+            xaire_err("invalid param name")
+        } else {
+            let tr = xaire_parse_type(nth(1, form));
+            if al_truthy(xaire_err_p(tr)) {
+                tr
+            } else {
+                let rest = tail(tail(form));
+                if rest.is_none() {
+                    xaire_ok(vec![nm, tail(tr), None])
+                } else if tail(rest).is_none() {
+                    let f1 = head(rest);
+                    if f1.is_none() {
+                        xaire_ok(vec![nm, tail(tr), None])
+                    } else {
+                        let sfr = xaire_parse_fact(f1);
+                        if (!al_truthy(xaire_err_p(sfr))) {
+                            xaire_ok(vec![nm, tail(tr), vec![tail(sfr)]])
+                        } else if (pairp(f1) && al_truthy(xaire_proper_list_p(f1))) {
+                            let lfr = xaire_parse_facts_loop(f1, None);
+                            if al_truthy(xaire_err_p(lfr)) {
+                                lfr
+                            } else {
+                                xaire_ok(vec![nm, tail(tr), tail(lfr)])
+                            }
+                        } else {
+                            sfr
+                        }
+                    }
+                } else {
+                    let fr = xaire_parse_facts_loop(rest, None);
+                    if al_truthy(xaire_err_p(fr)) {
+                        fr
+                    } else {
+                        xaire_ok(vec![nm, tail(tr), tail(fr)])
+                    }
+                }
+            }
+        }
+    } else {
+        xaire_err("malformed parameter")
+    }
+}
+
+/// Parses a parameter list into `(name type facts)` triples.
+pub fn xaire_parse_params_loop(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        xaire_ok(reverse(acc))
+    } else {
+        let pr = xaire_parse_param(head(xs));
+        if al_truthy(xaire_err_p(pr)) {
+            pr
+        } else {
+            xaire_parse_params_loop(tail(xs), cons(tail(pr), acc))
+        }
+    }
+}
+
+/// Parses the return type list following `->` in a function signature.
+pub fn xaire_parse_rets_loop(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        xaire_ok(reverse(acc))
+    } else {
+        let tr = xaire_parse_type(head(xs));
+        if al_truthy(xaire_err_p(tr)) {
+            tr
+        } else {
+            xaire_parse_rets_loop(tail(xs), cons(tail(tr), acc))
+        }
+    }
+}
+
+/// Checks whether a string uses the `#x...` / `#X...` 64-bit IEEE-754 hex float literal prefix.
+pub fn xaire_hex_imm_p(s: Val) -> Val {
+    let n = s.len();
+    if ((n < 3) || (n > 18)) {
+        None
+    } else {
+        ((al_at(s, 0) == 35) && ((al_at(s, 1) == 120) || (al_at(s, 1) == 88)))
+    }
+}
+
+/// Advances an index past contiguous ASCII decimal digits for float literal validation.
+pub fn xaire_scan_digits(s: Val, i: Val, n: Val) -> Val {
+    if ((i >= n) || (al_at(s, i) < 48) || (al_at(s, i) > 57)) {
+        i
+    } else {
+        xaire_scan_digits(s, al_wrap((i + 1)), n)
+    }
+}
+
+/// Validates decimal/scientific float literal syntax so invalid text traps cleanly before calling host `f64`.
+pub fn xaire_fl_lit_valid_p(s: Val) -> Val {
+    let n = s.len();
+    let c0 = (if (n > 0) { al_at(s, 0) } else { 0 });
+    let i1 = (if ((c0 == 45) || (c0 == 43)) { 1 } else { 0 });
+    let e1 = xaire_scan_digits(s, i1, n);
+    if (e1 == i1) {
+        None
+    } else {
+        let dot = ((e1 < n) && (al_at(s, e1) == 46));
+        let e2 = (if al_truthy(dot) { xaire_scan_digits(s, al_wrap((e1 + 1)), n) } else { e1 });
+        if (al_truthy(dot) && (e2 == al_wrap((e1 + 1)))) {
+            None
+        } else {
+            let e3 = (if ((e2 < n) && ((al_at(s, e2) == 101) || (al_at(s, e2) == 69))) { {
+    let j = (if ((al_wrap((e2 + 1)) < n) && ((al_at(s, al_wrap((e2 + 1))) == 45) || (al_at(s, al_wrap((e2 + 1))) == 43))) { al_wrap((e2 + 2)) } else { al_wrap((e2 + 1)) });
+    let k = xaire_scan_digits(s, j, n);
+    if (k == j) {
+        -1
+    } else {
+        k
+    }
+} } else { e2 });
+            (e3 == n)
+        }
+    }
+}
+
+/// Parses a float token string supporting `#x` IEEE-754 bit patterns, +/-inf, nan, and validated decimal literals.
+pub fn xaire_parse_f64_str(s: Val) -> Val {
+    let low = string_downcase(s);
+    if al_truthy(xaire_hex_imm_p(s)) {
+        let u = xaire_parse_hex((&s[2..s.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
+        if u.is_none() {
+            None
+        } else {
+            xaire_bits_to_f64(u)
+        }
+    } else if ((low == "inf") || (low == "+inf")) {
+        xaire_f64_inf()
+    } else if (low == "-inf") {
+        xaire_f64_ninf()
+    } else if (low == "nan") {
+        xaire_f64_nan()
+    } else if al_truthy(xaire_fl_lit_valid_p(s)) {
+        f64(s)
+    } else {
+        None
+    }
+}
+
+/// Parses the argument of an `(f ...)` immediate float operand into an `imm-f` AST node.
+pub fn xaire_parse_f_operand(v: Val) -> Val {
+    if f64p(v) {
+        xaire_ok(vec![sym("imm-f"), v])
+    } else if numberp(v) {
+        xaire_ok(vec![sym("imm-f"), f64(v)])
+    } else if (symbolp(v) || stringp(v)) {
+        let s = (if symbolp(v) { symbol_to_string(v) } else { v });
+        let fv = xaire_parse_f64_str(s);
+        if f64p(fv) {
+            xaire_ok(vec![sym("imm-f"), fv])
+        } else {
+            xaire_err(concat("invalid float literal ", s))
+        }
+    } else {
+        xaire_err("invalid (f ...) operand")
+    }
+}
+
+/// Parses a non-block AIR operand: variable, literal, or tagged form (quote, i, f, sym, str, data, type, kind, fact, vec).
+pub fn xaire_parse_simple_op(form: Val) -> Val {
+    if form.is_none() {
+        xaire_ok(vec![sym("imm-nil")])
+    } else if (form == true) {
+        xaire_ok(vec![sym("imm-t")])
+    } else if symbolp(form) {
+        let s = symbol_to_string(form);
+        if (s.len() > 0) {
+            xaire_ok(vec![sym("var"), s])
+        } else {
+            xaire_err("empty var name")
+        }
+    } else if numberp(form) {
+        xaire_ok(vec![sym("imm-i"), form])
+    } else if f64p(form) {
+        xaire_ok(vec![sym("imm-f"), form])
+    } else if stringp(form) {
+        xaire_ok(vec![sym("imm-str"), form])
+    } else if (pairp(form) && al_truthy(xaire_proper_list_p(form))) {
+        let hd = xaire_ident_str(head(form));
+        let n = xaire_list_len(form);
+        if ((hd == "quote") && (n == 2)) {
+            xaire_ok(vec![sym("imm-quote"), nth(1, form)])
+        } else if ((hd == "i") && (n == 2) && numberp(nth(1, form))) {
+            xaire_ok(vec![sym("imm-i"), nth(1, form)])
+        } else if ((hd == "f") && (n == 2)) {
+            xaire_parse_f_operand(nth(1, form))
+        } else if ((hd == "sym") && (n == 2)) {
+            let s = xaire_ident_str(nth(1, form));
+            if s.is_none() {
+                xaire_err("invalid (sym ...)")
+            } else {
+                xaire_ok(vec![sym("imm-sym"), s])
+            }
+        } else if ((hd == "str") && (n == 2) && stringp(nth(1, form))) {
+            xaire_ok(vec![sym("imm-str"), nth(1, form)])
+        } else if ((hd == "data") && (n == 2)) {
+            let lbl = xaire_ident_str(nth(1, form));
+            if lbl.is_none() {
+                xaire_err("invalid (data ...)")
+            } else {
+                xaire_ok(vec![sym("imm-data"), lbl])
+            }
+        } else if ((hd == "type") && (n == 2)) {
+            let tr = xaire_parse_type(nth(1, form));
+            if al_truthy(xaire_err_p(tr)) {
+                tr
+            } else {
+                xaire_ok(vec![sym("imm-type"), tail(tr)])
+            }
+        } else if ((hd == "kind") && (n == 2)) {
+            let k = xaire_ident_str(nth(1, form));
+            if (stringp(k) && ((!xaire_kind_info(k).is_none()) || (k == "fix") || (k == "number") || (k == "list"))) {
+                xaire_ok(vec![sym("imm-kind"), k])
+            } else {
+                xaire_err("unknown kind")
+            }
+        } else if ((hd == "fact") && (n == 2)) {
+            let fr = xaire_parse_fact(nth(1, form));
+            if al_truthy(xaire_err_p(fr)) {
+                fr
+            } else {
+                xaire_ok(vec![sym("imm-fact"), tail(fr)])
+            }
+        } else if ((hd == "v") || (hd == "vec")) {
+            let tr = xaire_parse_type(form);
+            if al_truthy(xaire_err_p(tr)) {
+                tr
+            } else {
+                xaire_ok(vec![sym("imm-type"), tail(tr)])
+            }
+        } else {
+            xaire_err("malformed operand form")
+        }
+    } else {
+        xaire_err("malformed operand")
+    }
+}
+
+/// Parses the edge-argument operand list of a block target reference.
+pub fn xaire_parse_blk_ref_args(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        xaire_ok(reverse(acc))
+    } else {
+        let or1 = xaire_parse_simple_op(head(xs));
+        if al_truthy(xaire_err_p(or1)) {
+            or1
+        } else {
+            xaire_parse_blk_ref_args(tail(xs), cons(tail(or1), acc))
+        }
+    }
+}
+
+/// Parses a block target reference `bname` or `(bname arg...)` into a `blk-ref` AST node.
+pub fn xaire_parse_blk_ref(form: Val) -> Val {
+    if (symbolp(form) || stringp(form)) {
+        let bn = xaire_ident_str(form);
+        if bn.is_none() {
+            xaire_err("empty block ref")
+        } else {
+            xaire_ok(vec![sym("blk-ref"), bn, None])
+        }
+    } else if (pairp(form) && al_truthy(xaire_proper_list_p(form))) {
+        let bn = xaire_ident_str(head(form));
+        if bn.is_none() {
+            xaire_err("empty block ref")
+        } else {
+            let ar = xaire_parse_blk_ref_args(tail(form), None);
+            if al_truthy(xaire_err_p(ar)) {
+                ar
+            } else {
+                xaire_ok(vec![sym("blk-ref"), bn, tail(ar)])
+            }
+        }
+    } else {
+        xaire_err("malformed block ref")
+    }
+}
+
+/// Parses a general AIR instruction operand, recognizing `(blk ...)` references in addition to simple operands.
+pub fn xaire_parse_operand(form: Val) -> Val {
+    if (pairp(form) && al_truthy(xaire_proper_list_p(form)) && (xaire_list_len(form) >= 2) && (xaire_ident_str(head(form)) == "blk")) {
+        xaire_parse_blk_ref(tail(form))
+    } else {
+        xaire_parse_simple_op(form)
+    }
+}
+
+/// Tail-recursively parses a sequence of general AIR operands.
+pub fn xaire_parse_op_list(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        xaire_ok(reverse(acc))
+    } else {
+        let or1 = xaire_parse_operand(head(xs));
+        if al_truthy(xaire_err_p(or1)) {
+            or1
+        } else {
+            xaire_parse_op_list(tail(xs), cons(tail(or1), acc))
+        }
+    }
+}
+
+/// Identifies memory, atomic, and SIMD load/store ops that accept an optional leading type operand.
+pub fn xaire_op_takes_type0_p(op: Val) -> Val {
+    ((op == "l.load") || ((op == "l.load.imm") || ((op == "l.load.vol") || ((op == "l.store") || ((op == "l.loadx") || ((op == "l.storex") || ((op == "l.load.acq") || ((op == "l.load.sc") || ((op == "l.store.rel") || ((op == "l.store.sc") || ((op == "l.cas") || ((op == "l.xchg") || ((op == "l.xadd") || ((op == "v.load") || (op == "v.store")))))))))))))))
+}
+
+/// Identifies call, closure, CPU, syscall, symbol-address, and trap ops whose first operand is a bare symbol name.
+pub fn xaire_op_takes_sym0_p(op: Val) -> Val {
+    ((op == "call") || ((op == "call.u") || ((op == "call.rt") || ((op == "tailcall") || ((op == "tailcall.u") || ((op == "tailcall.rt") || ((op == "h.clo.new") || ((op == "l.cpu.has") || ((op == "l.sys") || ((op == "l.sym.addr") || (op == "trap")))))))))))
+}
+
+/// Tests whether a raw S-expression form is an explicit `(type ...)` wrapper or valid bare AIR type.
+pub fn xaire_type_form_p(x: Val) -> Val {
+    al_or((if pairp(x) { (if al_truthy(xaire_proper_list_p(x)) { (xaire_ident_str(head(x)) == "type") } else { None }) } else { None }), || (!al_truthy(xaire_err_p(xaire_parse_type(x)))))
+}
+
+/// Parses a leading type operand (explicit `(type T)` or bare `T`) into an `imm-type` node.
+pub fn xaire_parse_type_arg0(a0: Val) -> Val {
+    if (pairp(a0) && al_truthy(xaire_proper_list_p(a0)) && (xaire_ident_str(head(a0)) == "type")) {
+        xaire_parse_simple_op(a0)
+    } else {
+        let tr = xaire_parse_type(a0);
+        if al_truthy(xaire_err_p(tr)) {
+            tr
+        } else {
+            xaire_ok(vec![sym("imm-type"), tail(tr)])
+        }
+    }
+}
+
+/// Parses a leading bare symbol or string name as an `imm-sym` node, falling back to general operand parsing.
+pub fn xaire_parse_sym_arg0(a0: Val) -> Val {
+    if (symbolp(a0) && (!(a0 == true))) {
+        let s = symbol_to_string(a0);
+        if (s.len() > 0) {
+            xaire_ok(vec![sym("imm-sym"), s])
+        } else {
+            xaire_err("empty sym arg0")
+        }
+    } else if stringp(a0) {
+        if (a0.len() > 0) {
+            xaire_ok(vec![sym("imm-sym"), a0])
+        } else {
+            xaire_err("empty str arg0")
+        }
+    } else {
+        xaire_parse_operand(a0)
+    }
+}
+
+/// Parses the kind operand of `h.is` / `h.check` (bare kind or `(kind K)`), including `fix`, `number`, and `list`.
+pub fn xaire_parse_kind_arg0(a0: Val) -> Val {
+    if (pairp(a0) && al_truthy(xaire_proper_list_p(a0)) && (xaire_ident_str(head(a0)) == "kind")) {
+        xaire_parse_simple_op(a0)
+    } else {
+        let k = xaire_ident_str(a0);
+        if (stringp(k) && ((!xaire_kind_info(k).is_none()) || (k == "fix") || (k == "number") || (k == "list"))) {
+            xaire_ok(vec![sym("imm-kind"), k])
+        } else {
+            xaire_err("unknown kind")
+        }
+    }
+}
+
+/// Parses the fact operand of `h.refine` (bare fact or `(fact F)`) into an `imm-fact` node.
+pub fn xaire_parse_fact_arg(a1: Val) -> Val {
+    if (pairp(a1) && al_truthy(xaire_proper_list_p(a1)) && (xaire_ident_str(head(a1)) == "fact")) {
+        xaire_parse_simple_op(a1)
+    } else {
+        let fr = xaire_parse_fact(a1);
+        if al_truthy(xaire_err_p(fr)) {
+            fr
+        } else {
+            xaire_ok(vec![sym("imm-fact"), tail(fr)])
+        }
+    }
+}
+
+/// Parses a `switch` / `h.case` dispatch key (nil, t, int, symbol, string, or tagged `(i|sym|str ...)`).
+pub fn xaire_parse_sw_key(k: Val) -> Val {
+    if k.is_none() {
+        xaire_ok(vec![sym("k-nil")])
+    } else if al_eq(k, true) {
+        xaire_ok(vec![sym("k-t")])
+    } else if numberp(k) {
+        xaire_ok(vec![sym("k-int"), k])
+    } else if symbolp(k) {
+        xaire_ok(vec![sym("k-sym"), symbol_to_string(k)])
+    } else if stringp(k) {
+        xaire_ok(vec![sym("k-str"), k])
+    } else if (pairp(k) && al_truthy(xaire_proper_list_p(k)) && (xaire_list_len(k) == 2)) {
+        let hd = xaire_ident_str(head(k));
+        if ((hd == "i") && numberp(nth(1, k))) {
+            xaire_ok(vec![sym("k-int"), nth(1, k)])
+        } else if (hd == "sym") {
+            let s = xaire_ident_str(nth(1, k));
+            if stringp(s) {
+                xaire_ok(vec![sym("k-sym"), s])
+            } else {
+                xaire_err("invalid switch key")
+            }
+        } else if ((hd == "str") && stringp(nth(1, k))) {
+            xaire_ok(vec![sym("k-str"), nth(1, k)])
+        } else {
+            xaire_err("invalid switch key")
+        }
+    } else {
+        xaire_err("invalid switch key")
+    }
+}
+
+/// Distinguishes a single tagged switch key `(i|sym|str V)` from a grouped list of multiple keys sharing one arm.
+pub fn xaire_sw_key_tag_list_p(k: Val) -> Val {
+    (if pairp(k) { (if al_truthy(xaire_proper_list_p(k)) { (if (xaire_list_len(k) == 2) { {
+    let hd = xaire_ident_str(head(k));
+    ((hd == "i") || ((hd == "sym") || (hd == "str")))
+} } else { None }) } else { None }) } else { None })
+}
+
+/// Expands a multi-key arm `((k1 k2 ...) target)` into individual `sw-arm` nodes targeting the same block.
+pub fn xaire_parse_sw_key_group(ks: Val, bref: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        xaire_ok(reverse(acc))
+    } else {
+        let kr = xaire_parse_sw_key(head(ks));
+        if al_truthy(xaire_err_p(kr)) {
+            kr
+        } else {
+            xaire_parse_sw_key_group(tail(ks), bref, cons(vec![sym("sw-arm"), tail(kr), bref], acc))
+        }
+    }
+}
+
+/// Parses a single `(key-or-keys target)` arm of a `switch` or `h.case` dispatch.
+pub fn xaire_parse_sw_arm(arm: Val) -> Val {
+    if (!(pairp(arm) && al_truthy(xaire_proper_list_p(arm)) && (xaire_list_len(arm) == 2))) {
+        xaire_err("malformed switch arm")
+    } else {
+        let kform = head(arm);
+        let br = xaire_parse_blk_ref(nth(1, arm));
+        if al_truthy(xaire_err_p(br)) {
+            br
+        } else if (pairp(kform) && al_truthy(xaire_proper_list_p(kform)) && (!al_truthy(xaire_sw_key_tag_list_p(kform)))) {
+            xaire_parse_sw_key_group(kform, tail(br), None)
+        } else {
+            let kr = xaire_parse_sw_key(kform);
+            if al_truthy(xaire_err_p(kr)) {
+                kr
+            } else {
+                xaire_ok(vec![vec![sym("sw-arm"), tail(kr), tail(br)]])
+            }
+        }
+    }
+}
+
+/// Parses a list of switch arms and flattens multi-key arms into a linear `sw-arm` sequence.
+pub fn xaire_parse_sw_arms(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        xaire_ok(acc)
+    } else {
+        let ar = xaire_parse_sw_arm(head(xs));
+        if al_truthy(xaire_err_p(ar)) {
+            ar
+        } else {
+            xaire_parse_sw_arms(tail(xs), xaire_append(acc, tail(ar)))
+        }
+    }
+}
+
+/// Checks whether every element of a list has the 2-element shape of a switch arm.
+pub fn xaire_all_sw_arms_p(xs: Val) -> Val {
+    if xs.is_none() {
+        true
+    } else if (pairp(head(xs)) && al_truthy(xaire_proper_list_p(head(xs))) && (xaire_list_len(head(xs)) == 2)) {
+        xaire_all_sw_arms_p(tail(xs))
+    } else {
+        None
+    }
+}
+
+/// Detects grouped `((k1 b1) (k2 b2) ...)` switch-arm syntax without misclassifying a tagged `(i|sym|str ...)` operand.
+pub fn xaire_grouped_sw_arms_p(r1: Val) -> Val {
+    if r1.is_none() {
+        true
+    } else if (pairp(r1) && al_truthy(xaire_proper_list_p(r1)) && al_truthy(xaire_all_sw_arms_p(r1))) {
+        let a0 = head(r1);
+        let hd = xaire_ident_str(head(a0));
+        (((!(hd == "i")) && ((!(hd == "sym")) && (!(hd == "str")))) || pairp(nth(1, a0)))
+    } else {
+        None
+    }
+}
+
+/// Recognizes a `(default target)` clause in `switch` and `h.case`.
+pub fn xaire_default_clause_p(x: Val) -> Val {
+    (if pairp(x) { (if al_truthy(xaire_proper_list_p(x)) { ((xaire_list_len(x) == 2) && (xaire_ident_str(head(x)) == "default")) } else { None }) } else { None })
+}
+
+/// Recognizes head tags of structured operands (i, f, sym, str, data, type, kind, fact, blk) to disambiguate flat `h.case` arms.
+pub fn xaire_op_tag_hd_p(hd: Val) -> Val {
+    ((hd == "i") || ((hd == "f") || ((hd == "sym") || ((hd == "str") || ((hd == "data") || ((hd == "type") || ((hd == "kind") || ((hd == "fact") || (hd == "blk")))))))))
+}
+
+/// Parses ungrouped `h.case` tail entries supporting `(default ...)`, `(key target)` arms, and bare trailing default targets.
+pub fn xaire_parse_hcase_flat(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        xaire_ok(acc)
+    } else {
+        let x = head(xs);
+        let rem = tail(xs);
+        if (pairp(x) && al_truthy(xaire_proper_list_p(x)) && (xaire_list_len(x) == 2)) {
+            let hd = xaire_ident_str(head(x));
+            let x1 = nth(1, x);
+            if (hd == "default") {
+                let dr = xaire_parse_blk_ref(x1);
+                if al_truthy(xaire_err_p(dr)) {
+                    dr
+                } else {
+                    xaire_parse_hcase_flat(rem, xaire_append(acc, vec![tail(dr)]))
+                }
+            } else if (al_truthy(xaire_op_tag_hd_p(hd)) && (!pairp(x1))) {
+                let or1 = xaire_parse_operand(x);
+                if al_truthy(xaire_err_p(or1)) {
+                    or1
+                } else {
+                    xaire_parse_hcase_flat(rem, xaire_append(acc, vec![tail(or1)]))
+                }
+            } else {
+                let ar = xaire_parse_sw_arm(x);
+                if al_truthy(xaire_err_p(ar)) {
+                    ar
+                } else {
+                    xaire_parse_hcase_flat(rem, xaire_append(acc, tail(ar)))
+                }
+            }
+        } else if (rem.is_none() && (symbolp(x) || stringp(x))) {
+            let dr = xaire_parse_blk_ref(x);
+            if al_truthy(xaire_err_p(dr)) {
+                dr
+            } else {
+                xaire_parse_hcase_flat(rem, xaire_append(acc, vec![tail(dr)]))
+            }
+        } else {
+            let or1 = xaire_parse_operand(x);
+            if al_truthy(xaire_err_p(or1)) {
+                or1
+            } else {
+                xaire_parse_hcase_flat(rem, xaire_append(acc, vec![tail(or1)]))
+            }
+        }
+    }
+}
+
+/// Parses the arm list and optional `(default ...)` clause of an `h.case` instruction or terminator.
+pub fn xaire_parse_hcase_tail(rest: Val) -> Val {
+    if rest.is_none() {
+        xaire_ok(None)
+    } else {
+        let r1 = head(rest);
+        let tail_2 = tail(rest);
+        if (al_truthy(xaire_grouped_sw_arms_p(r1)) && (tail_2.is_none() || al_truthy(xaire_default_clause_p(head(tail_2))))) {
+            let ar = xaire_parse_sw_arms(r1, None);
+            if al_truthy(xaire_err_p(ar)) {
+                ar
+            } else if tail_2.is_none() {
+                xaire_ok(tail(ar))
+            } else {
+                let dr = xaire_parse_blk_ref(nth(1, head(tail_2)));
+                let rr = xaire_parse_op_list(tail(tail_2), None);
+                if al_truthy(xaire_err_p(dr)) {
+                    dr
+                } else if al_truthy(xaire_err_p(rr)) {
+                    rr
+                } else {
+                    xaire_ok(xaire_append(tail(ar), cons(tail(dr), tail(rr))))
+                }
+            }
+        } else {
+            xaire_parse_hcase_flat(rest, None)
+        }
+    }
+}
+
+/// Parses a leading type operand followed by ordinary operands for typed AIR-L instructions.
+pub fn xaire_parse_typed0_rest(a0: Val, rest: Val) -> Val {
+    let r0 = xaire_parse_type_arg0(a0);
+    if al_truthy(xaire_err_p(r0)) {
+        r0
+    } else {
+        let rr = xaire_parse_op_list(rest, None);
+        if al_truthy(xaire_err_p(rr)) {
+            rr
+        } else {
+            xaire_ok(cons(tail(r0), tail(rr)))
+        }
+    }
+}
+
+/// Parses a leading symbol operand followed by ordinary operands for named-target instructions.
+pub fn xaire_parse_sym0_rest(a0: Val, rest: Val) -> Val {
+    let r0 = xaire_parse_sym_arg0(a0);
+    if al_truthy(xaire_err_p(r0)) {
+        r0
+    } else {
+        let rr = xaire_parse_op_list(rest, None);
+        if al_truthy(xaire_err_p(rr)) {
+            rr
+        } else {
+            xaire_ok(cons(tail(r0), tail(rr)))
+        }
+    }
+}
+
+/// Dispatches op-specific argument parsing rules (types, symbols, kinds, facts, TC slots, predicates, and `h.case`).
+pub fn xaire_parse_op_args(op: Val, raw_args: Val) -> Val {
+    if raw_args.is_none() {
+        xaire_ok(None)
+    } else {
+        let a0 = head(raw_args);
+        let rest = tail(raw_args);
+        let n = xaire_list_len(raw_args);
+        if al_truthy(xaire_op_takes_type0_p(op)) {
+            if al_truthy(xaire_type_form_p(a0)) {
+                xaire_parse_typed0_rest(a0, rest)
+            } else {
+                xaire_parse_op_list(raw_args, None)
+            }
+        } else if ((op == "l.tc.load") || (op == "l.tc.store")) {
+            if ((((op == "l.tc.load") && (n >= 2)) || ((op == "l.tc.store") && (n >= 3))) && al_truthy(xaire_type_form_p(a0))) {
+                let r0 = xaire_parse_type_arg0(a0);
+                let r1 = xaire_parse_sym_arg0(head(rest));
+                let rr = xaire_parse_op_list(tail(rest), None);
+                if al_truthy(xaire_err_p(r0)) {
+                    r0
+                } else if al_truthy(xaire_err_p(r1)) {
+                    r1
+                } else if al_truthy(xaire_err_p(rr)) {
+                    rr
+                } else {
+                    xaire_ok(cons(tail(r0), cons(tail(r1), tail(rr))))
+                }
+            } else {
+                xaire_parse_sym0_rest(a0, rest)
+            }
+        } else if ((op == "l.store.wb") && (n == 4) && al_truthy(xaire_type_form_p(a0))) {
+            xaire_parse_typed0_rest(a0, rest)
+        } else if (((op == "l.zext") || (op == "l.sext") || (op == "l.trunc") || (op == "l.bitcast") || (op == "v.broadcast")) && (n == 2) && al_truthy(xaire_type_form_p(a0))) {
+            xaire_parse_typed0_rest(a0, rest)
+        } else if al_truthy(xaire_op_takes_sym0_p(op)) {
+            xaire_parse_sym0_rest(a0, rest)
+        } else if ((op == "h.is") || (op == "h.check")) {
+            let r0 = xaire_parse_kind_arg0(a0);
+            let rr = xaire_parse_op_list(rest, None);
+            if al_truthy(xaire_err_p(r0)) {
+                r0
+            } else if al_truthy(xaire_err_p(rr)) {
+                rr
+            } else {
+                xaire_ok(cons(tail(r0), tail(rr)))
+            }
+        } else if ((op == "h.refine") && (n == 2)) {
+            let r0 = xaire_parse_operand(a0);
+            let r1 = xaire_parse_fact_arg(nth(1, raw_args));
+            if al_truthy(xaire_err_p(r0)) {
+                r0
+            } else if al_truthy(xaire_err_p(r1)) {
+                r1
+            } else {
+                xaire_ok(vec![tail(r0), tail(r1)])
+            }
+        } else if ((op == "h.catch.enter") && (n == 1)) {
+            let br1 = (if (pairp(a0) && al_truthy(xaire_proper_list_p(a0)) && (xaire_ident_str(head(a0)) == "blk")) { xaire_parse_blk_ref(tail(a0)) } else { xaire_parse_blk_ref(a0) });
+            if al_truthy(xaire_err_p(br1)) {
+                br1
+            } else {
+                xaire_ok(vec![tail(br1)])
+            }
+        } else if ((op == "l.fcmp") && (n == 3) && (symbolp(a0) || stringp(a0) || (pairp(a0) && al_truthy(xaire_proper_list_p(a0)) && (xaire_ident_str(head(a0)) == "sym")))) {
+            xaire_parse_sym0_rest(a0, rest)
+        } else if ((op == "v.reduce") && (n == 2) && (symbolp(a0) || stringp(a0) || (pairp(a0) && al_truthy(xaire_proper_list_p(a0)) && (xaire_ident_str(head(a0)) == "sym")))) {
+            xaire_parse_sym0_rest(a0, rest)
+        } else if ((op == "l.fence") && (n == 1) && symbolp(a0)) {
+            xaire_ok(vec![vec![sym("imm-sym"), symbol_to_string(a0)]])
+        } else if ((op == "h.struct.new") || ((op == "h.struct.get") && (n == 3))) {
+            let k0 = xaire_ident_str(a0);
+            if (stringp(k0) && (!xaire_kind_info(k0).is_none())) {
+                let rr = xaire_parse_op_list(rest, None);
+                if al_truthy(xaire_err_p(rr)) {
+                    rr
+                } else {
+                    xaire_ok(cons(vec![sym("imm-kind"), k0], tail(rr)))
+                }
+            } else {
+                xaire_parse_op_list(raw_args, None)
+            }
+        } else if (op == "h.case") {
+            let r0 = xaire_parse_operand(a0);
+            let rr = xaire_parse_hcase_tail(rest);
+            if al_truthy(xaire_err_p(r0)) {
+                r0
+            } else if al_truthy(xaire_err_p(rr)) {
+                rr
+            } else {
+                xaire_ok(cons(tail(r0), tail(rr)))
+            }
+        } else {
+            xaire_parse_op_list(raw_args, None)
+        }
+    }
+}
+
+/// Identifies trailing instruction metadata clauses: `facts`, `src`, `ord`, `reuse`, `cap`, `eff`, `attr`.
+pub fn xaire_clause_head_p(x: Val) -> Val {
+    if (pairp(x) && al_truthy(xaire_proper_list_p(x))) {
+        let hd = xaire_ident_str(head(x));
+        ((hd == "facts") || ((hd == "src") || ((hd == "ord") || ((hd == "reuse") || ((hd == "cap") || ((hd == "eff") || (hd == "attr")))))))
+    } else {
+        None
+    }
+}
+
+/// Peels recognized trailing metadata clauses off a reversed argument list, preserving operand order.
+pub fn xaire_split_tail_clauses(rev_xs: Val, clauses: Val) -> Val {
+    if (pairp(rev_xs) && al_truthy(xaire_clause_head_p(head(rev_xs)))) {
+        xaire_split_tail_clauses(tail(rev_xs), cons(head(rev_xs), clauses))
+    } else {
+        cons(reverse(rev_xs), clauses)
+    }
+}
+
+/// Parses trailing metadata clauses into `(facts src attrs)` for instructions and terminators.
+pub fn xaire_parse_clauses(xs: Val, facts: Val, src: Val, attrs: Val) -> Val {
+    if xs.is_none() {
+        xaire_ok(vec![facts, src, reverse(attrs)])
+    } else {
+        let cl = head(xs);
+        if (!(pairp(cl) && al_truthy(xaire_proper_list_p(cl)))) {
+            xaire_err("malformed trailing clause")
+        } else {
+            let hd = xaire_ident_str(head(cl));
+            if (hd == "facts") {
+                let fr = xaire_parse_facts_loop(tail(cl), None);
+                if al_truthy(xaire_err_p(fr)) {
+                    fr
+                } else {
+                    xaire_parse_clauses(tail(xs), xaire_append(facts, tail(fr)), src, attrs)
+                }
+            } else if (hd == "src") {
+                xaire_parse_clauses(tail(xs), facts, nth(1, cl), attrs)
+            } else if (hd == "ord") {
+                xaire_parse_clauses(tail(xs), facts, src, cons(vec!["ord", xaire_ident_str(nth(1, cl))], attrs))
+            } else if (hd == "reuse") {
+                let rv = (if (xaire_list_len(cl) == 2) { nth(1, cl) } else { true });
+                xaire_parse_clauses(tail(xs), facts, src, cons(vec!["reuse", (!rv.is_none())], attrs))
+            } else if (hd == "attr") {
+                xaire_parse_clauses(tail(xs), facts, src, cons(vec![xaire_ident_str(nth(1, cl)), nth(2, cl)], attrs))
+            } else {
+                xaire_parse_clauses(tail(xs), facts, src, attrs)
+            }
+        }
+    }
+}
+
+/// Parses one SSA destination binding as `name` (default val) or `(name type)`.
+pub fn xaire_parse_dst_spec(spec: Val) -> Val {
+    if (symbolp(spec) || stringp(spec)) {
+        let nm = xaire_val_ident_str(spec);
+        if nm.is_none() {
+            xaire_err("invalid dst name")
+        } else {
+            xaire_ok(vec![nm, "val"])
+        }
+    } else if (pairp(spec) && al_truthy(xaire_proper_list_p(spec)) && (xaire_list_len(spec) == 2)) {
+        let nm = xaire_val_ident_str(head(spec));
+        let tr = xaire_parse_type(nth(1, spec));
+        if nm.is_none() {
+            xaire_err("invalid dst name")
+        } else if al_truthy(xaire_err_p(tr)) {
+            tr
+        } else {
+            xaire_ok(vec![nm, tail(tr)])
+        }
+    } else {
+        xaire_err("malformed dst spec")
+    }
+}
+
+/// Parses a list of SSA destination specifications for multi-result instructions.
+pub fn xaire_parse_dsts_loop(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        xaire_ok(reverse(acc))
+    } else {
+        let dr = xaire_parse_dst_spec(head(xs));
+        if al_truthy(xaire_err_p(dr)) {
+            dr
+        } else {
+            xaire_parse_dsts_loop(tail(xs), cons(tail(dr), acc))
+        }
+    }
+}
+
+/// Disambiguates a single typed destination `(x i64)` from a 2-destination list `(x y)` where `y` is not a type.
+pub fn xaire_single_typed_dst_p(dst_form: Val) -> Val {
+    (if pairp(dst_form) { (if al_truthy(xaire_proper_list_p(dst_form)) { ((xaire_list_len(dst_form) == 2) && ((!xaire_val_ident_str(head(dst_form)).is_none()) && (!(al_truthy(xaire_err_p(xaire_parse_type(nth(1, dst_form)))))))) } else { None }) } else { None })
+}
+
+/// Parses the LHS destination specification of `(= dsts (op ...))` (empty, single bare/typed, or multi-result list).
+pub fn xaire_parse_dsts(dst_form: Val) -> Val {
+    if dst_form.is_none() {
+        xaire_ok(None)
+    } else if symbolp(dst_form) {
+        let nm = xaire_val_ident_str(dst_form);
+        if nm.is_none() {
+            xaire_err("invalid dst")
+        } else {
+            xaire_ok(vec![vec![nm, "val"]])
+        }
+    } else if al_truthy(xaire_single_typed_dst_p(dst_form)) {
+        let tr = xaire_parse_type(nth(1, dst_form));
+        xaire_ok(vec![vec![xaire_val_ident_str(head(dst_form)), tail(tr)]])
+    } else if (pairp(dst_form) && al_truthy(xaire_proper_list_p(dst_form))) {
+        xaire_parse_dsts_loop(dst_form, None)
+    } else {
+        xaire_err("malformed dst list")
+    }
+}
+
+/// Parses a non-terminator AIR instruction (`(= dsts (op ...))` or void `(op ...)`) with trailing clauses.
+pub fn xaire_parse_inst(form: Val) -> Val {
+    if (!(pairp(form) && al_truthy(xaire_proper_list_p(form)))) {
+        xaire_err("malformed instruction")
+    } else {
+        let hd = xaire_ident_str(head(form));
+        if (hd == "=") {
+            if (xaire_list_len(form) < 3) {
+                xaire_err("(= dst (op ...)) requires dst and op")
+            } else {
+                let dr = xaire_parse_dsts(nth(1, form));
+                let opform = nth(2, form);
+                let clauses = tail(tail(tail(form)));
+                if al_truthy(xaire_err_p(dr)) {
+                    dr
+                } else if (!(pairp(opform) && al_truthy(xaire_proper_list_p(opform)))) {
+                    xaire_err("expected (op ...) in =")
+                } else {
+                    let op = xaire_ident_str(head(opform));
+                    let ar = (if op.is_none() { xaire_err("empty op") } else { xaire_parse_op_args(op, tail(opform)) });
+                    let cr = xaire_parse_clauses(clauses, None, None, None);
+                    if al_truthy(xaire_err_p(ar)) {
+                        ar
+                    } else if al_truthy(xaire_err_p(cr)) {
+                        cr
+                    } else {
+                        let ci = tail(cr);
+                        xaire_ok(vec![sym("inst"), tail(dr), op, tail(ar), nth(0, ci), nth(1, ci), nth(2, ci)])
+                    }
+                }
+            }
+        } else {
+            let split = xaire_split_tail_clauses(reverse(tail(form)), None);
+            let raw_args = head(split);
+            let clauses = tail(split);
+            let ar = (if hd.is_none() { xaire_err("empty op") } else { xaire_parse_op_args(hd, raw_args) });
+            let cr = xaire_parse_clauses(clauses, None, None, None);
+            if al_truthy(xaire_err_p(ar)) {
+                ar
+            } else if al_truthy(xaire_err_p(cr)) {
+                cr
+            } else {
+                let ci = tail(cr);
+                xaire_ok(vec![sym("inst"), None, hd, tail(ar), nth(0, ci), nth(1, ci), nth(2, ci)])
+            }
+        }
+    }
+}
+
+/// Splits flat ungrouped `switch` arms from the mandatory `(default target)` clause.
+pub fn xaire_split_switch_flat(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        xaire_err("switch missing (default ...)")
+    } else if al_truthy(xaire_default_clause_p(head(xs))) {
+        xaire_ok(vec![reverse(acc), head(xs), tail(xs)])
+    } else {
+        xaire_split_switch_flat(tail(xs), cons(head(xs), acc))
+    }
+}
+
+/// Parses a block terminator (`br`, `jump`, `switch`, `ret`, `tailcall*`, `h.catch-ret`, `trap`, `h.case`, `unreachable`).
+pub fn xaire_parse_term(form: Val) -> Val {
+    if (!(pairp(form) && al_truthy(xaire_proper_list_p(form)))) {
+        xaire_err("malformed terminator")
+    } else {
+        let op = xaire_ident_str(head(form));
+        if op.is_none() {
+            xaire_err("empty terminator op")
+        } else if (op == "br") {
+            let raw = tail(form);
+            if (xaire_list_len(raw) < 3) {
+                xaire_err("br requires cond and 2 targets")
+            } else {
+                let cnd = xaire_parse_operand(nth(0, raw));
+                let b1 = xaire_parse_blk_ref(nth(1, raw));
+                let b2 = xaire_parse_blk_ref(nth(2, raw));
+                let cr = xaire_parse_clauses(tail(tail(tail(raw))), None, None, None);
+                if al_truthy(xaire_err_p(cnd)) {
+                    cnd
+                } else if al_truthy(xaire_err_p(b1)) {
+                    b1
+                } else if al_truthy(xaire_err_p(b2)) {
+                    b2
+                } else if al_truthy(xaire_err_p(cr)) {
+                    cr
+                } else {
+                    xaire_ok(vec![sym("term"), op, vec![tail(cnd), tail(b1), tail(b2)]])
+                }
+            }
+        } else if (op == "jump") {
+            let raw = tail(form);
+            if raw.is_none() {
+                xaire_err("jump requires target")
+            } else {
+                let split = xaire_split_tail_clauses(reverse(tail(raw)), None);
+                let ra = cons(head(raw), head(split));
+                let cr = xaire_parse_clauses(tail(split), None, None, None);
+                let br1 = (if ((xaire_list_len(ra) == 1) && pairp(head(ra))) { xaire_parse_blk_ref(head(ra)) } else { {
+    let bn = xaire_ident_str(head(ra));
+    let ar = xaire_parse_blk_ref_args(tail(ra), None);
+    if bn.is_none() {
+        xaire_err("invalid jump target")
+    } else if al_truthy(xaire_err_p(ar)) {
+        ar
+    } else {
+        xaire_ok(vec![sym("blk-ref"), bn, tail(ar)])
+    }
+} });
+                if al_truthy(xaire_err_p(br1)) {
+                    br1
+                } else if al_truthy(xaire_err_p(cr)) {
+                    cr
+                } else {
+                    xaire_ok(vec![sym("term"), op, vec![tail(br1)], nth(2, tail(cr))])
+                }
+            }
+        } else if (op == "switch") {
+            let raw = tail(form);
+            if (xaire_list_len(raw) < 2) {
+                xaire_err("switch requires value, arms, default")
+            } else {
+                let vr = xaire_parse_operand(head(raw));
+                let rest = tail(raw);
+                if al_truthy(xaire_err_p(vr)) {
+                    vr
+                } else {
+                    let r1 = head(rest);
+                    if (al_truthy(xaire_grouped_sw_arms_p(r1)) && (xaire_list_len(rest) >= 2) && al_truthy(xaire_default_clause_p(nth(1, rest)))) {
+                        let ar = xaire_parse_sw_arms(r1, None);
+                        let dr = xaire_parse_blk_ref(nth(1, nth(1, rest)));
+                        if al_truthy(xaire_err_p(ar)) {
+                            ar
+                        } else if al_truthy(xaire_err_p(dr)) {
+                            dr
+                        } else {
+                            xaire_ok(vec![sym("term"), op, cons(tail(vr), xaire_append(tail(ar), vec![tail(dr)]))])
+                        }
+                    } else {
+                        let sr = xaire_split_switch_flat(rest, None);
+                        if al_truthy(xaire_err_p(sr)) {
+                            sr
+                        } else {
+                            let si = tail(sr);
+                            let ar = xaire_parse_sw_arms(nth(0, si), None);
+                            let dr = xaire_parse_blk_ref(nth(1, nth(1, si)));
+                            if al_truthy(xaire_err_p(ar)) {
+                                ar
+                            } else if al_truthy(xaire_err_p(dr)) {
+                                dr
+                            } else {
+                                xaire_ok(vec![sym("term"), op, cons(tail(vr), xaire_append(tail(ar), vec![tail(dr)]))])
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let split = xaire_split_tail_clauses(reverse(tail(form)), None);
+            let ar = xaire_parse_op_args(op, head(split));
+            let cr = xaire_parse_clauses(tail(split), None, None, None);
+            if al_truthy(xaire_err_p(ar)) {
+                ar
+            } else if al_truthy(xaire_err_p(cr)) {
+                cr
+            } else {
+                xaire_ok(vec![sym("term"), op, tail(ar), nth(2, tail(cr))])
+            }
+        }
+    }
+}
+
+/// Parses a block's instruction sequence and final terminator, rejecting empty blocks without a terminator.
+pub fn xaire_parse_blk_body(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        xaire_err("block missing terminator")
+    } else if tail(xs).is_none() {
+        let tr = xaire_parse_term(head(xs));
+        if al_truthy(xaire_err_p(tr)) {
+            tr
+        } else {
+            xaire_ok(cons(reverse(acc), tail(tr)))
+        }
+    } else {
+        let ir = xaire_parse_inst(head(xs));
+        if al_truthy(xaire_err_p(ir)) {
+            ir
+        } else {
+            xaire_parse_blk_body(tail(xs), cons(tail(ir), acc))
+        }
+    }
+}
+
+/// Parses `(block name (params...) [(attrs ...)] insts... term)` into a `blk` record with a vector of instructions.
+pub fn xaire_parse_block(form: Val) -> Val {
+    if (!(pairp(form) && al_truthy(xaire_proper_list_p(form)) && (xaire_list_len(form) >= 4))) {
+        xaire_err("malformed block")
+    } else {
+        let hd = xaire_ident_str(head(form));
+        let bname = xaire_ident_str(nth(1, form));
+        let pforms = nth(2, form);
+        let rest = tail(tail(tail(form)));
+        if (!(hd == "block")) {
+            xaire_err("expected (block ...)")
+        } else if bname.is_none() {
+            xaire_err("invalid block name")
+        } else if (!al_truthy(xaire_proper_list_p(pforms))) {
+            xaire_err("block params must be list")
+        } else {
+            let pr = xaire_parse_params_loop(pforms, None);
+            if al_truthy(xaire_err_p(pr)) {
+                pr
+            } else {
+                let has_attrs = (if pairp(rest) { (if pairp(head(rest)) { (if al_truthy(xaire_proper_list_p(head(rest))) { (xaire_ident_str(head(head(rest))) == "attrs") } else { None }) } else { None }) } else { None });
+                let body = (if al_truthy(has_attrs) { tail(rest) } else { rest });
+                let br1 = xaire_parse_blk_body(body, None);
+                if al_truthy(xaire_err_p(br1)) {
+                    br1
+                } else {
+                    xaire_ok(vec![sym("blk"), bname, tail(pr), xaire_list_to_vec(head(tail(br1))), tail(tail(br1))])
+                }
+            }
+        }
+    }
+}
+
+/// Records declared parameter types into a function's `valtypes` map for width-sensitive AIR-L ops.
+pub fn xaire_reg_params_types(params: Val, valtypes: Val) -> Val {
+    if params.is_none() {
+        valtypes
+    } else {
+        let p = head(params);
+        xaire_reg_params_types(tail(params), map_put(valtypes, nth(0, p), nth(1, p)))
+    }
+}
+
+/// Records declared SSA destination types into a function's `valtypes` map.
+pub fn xaire_reg_dsts_types(dsts: Val, op: Val, args: Val, valtypes: Val) -> Val {
+    if dsts.is_none() {
+        valtypes
+    } else {
+        let d = head(dsts);
+        let dname = nth(0, d);
+        let __th_1 = d;
+        let __th_2 = nth(1, __th_1);
+        let __th_3 = map_put(valtypes, dname, __th_2);
+        xaire_reg_dsts_types(tail(dsts), op, args, __th_3)
+    }
+}
+
+/// Walks a block's instruction vector to register all SSA destination types in `valtypes`.
+pub fn xaire_reg_insts_types(insts: Val, i: Val, n: Val, valtypes: Val) -> Val {
+    if (i >= n) {
+        valtypes
+    } else {
+        let ins = al_vec_ref(insts, i);
+        xaire_reg_insts_types(insts, al_wrap((i + 1)), n, xaire_reg_dsts_types(nth(1, ins), nth(2, ins), nth(3, ins), valtypes))
+    }
+}
+
+/// Parses all basic blocks of a function into a block map, tracking the entry block name and accumulated `valtypes`.
+pub fn xaire_parse_blocks_loop(bforms: Val, blk_map: Val, first_blk: Val, valtypes: Val) -> Val {
+    if bforms.is_none() {
+        xaire_ok(vec![blk_map, first_blk, valtypes])
+    } else {
+        let br1 = xaire_parse_block(head(bforms));
+        if al_truthy(xaire_err_p(br1)) {
+            br1
+        } else {
+            let blk = tail(br1);
+            let bn = nth(1, blk);
+            let fb = (if first_blk.is_none() { bn } else { first_blk });
+            let vt1 = xaire_reg_params_types(nth(2, blk), valtypes);
+            let insts = nth(3, blk);
+            let vt2 = xaire_reg_insts_types(insts, 0, insts.len(), vt1);
+            xaire_parse_blocks_loop(tail(bforms), map_put(blk_map, bn, blk), fb, vt2)
+        }
+    }
+}
+
+/// Parses `(func name (params...) [-> (rets...)] [(attrs ...)] blocks...)` into an executable `fn` record.
+pub fn xaire_parse_func(form: Val) -> Val {
+    if (!(pairp(form) && al_truthy(xaire_proper_list_p(form)) && (xaire_list_len(form) >= 4))) {
+        xaire_err("malformed func")
+    } else {
+        let hd = xaire_ident_str(head(form));
+        let fname = xaire_ident_str(nth(1, form));
+        let pforms = nth(2, form);
+        let after_p = tail(tail(tail(form)));
+        if (!(hd == "func")) {
+            xaire_err("expected (func ...)")
+        } else if fname.is_none() {
+            xaire_err("invalid func name")
+        } else if (!al_truthy(xaire_proper_list_p(pforms))) {
+            xaire_err("func params must be list")
+        } else {
+            let pr = xaire_parse_params_loop(pforms, None);
+            if al_truthy(xaire_err_p(pr)) {
+                pr
+            } else {
+                let has_arrow = (pairp(after_p) && (xaire_ident_str(head(after_p)) == "->"));
+                let rr = (if al_truthy(has_arrow) { (if (pairp(tail(after_p)) && al_truthy(xaire_proper_list_p(nth(1, after_p)))) { xaire_parse_rets_loop(nth(1, after_p), None) } else { xaire_err("-> must be followed by return types") }) } else { xaire_ok(None) });
+                let body0 = (if al_truthy(has_arrow) { tail(tail(after_p)) } else { after_p });
+                if al_truthy(xaire_err_p(rr)) {
+                    rr
+                } else {
+                    let has_attrs = (if pairp(body0) { (if pairp(head(body0)) { (if al_truthy(xaire_proper_list_p(head(body0))) { (xaire_ident_str(head(head(body0))) == "attrs") } else { None }) } else { None }) } else { None });
+                    let bforms = (if al_truthy(has_attrs) { tail(body0) } else { body0 });
+                    if bforms.is_none() {
+                        xaire_err("func requires at least one block")
+                    } else {
+                        let br1 = xaire_parse_blocks_loop(bforms, HashMap::new(), None, xaire_reg_params_types(tail(pr), HashMap::new()));
+                        if al_truthy(xaire_err_p(br1)) {
+                            br1
+                        } else {
+                            let bi = tail(br1);
+                            xaire_ok(vec![sym("fn"), fname, tail(pr), tail(rr), nth(0, bi), nth(1, bi), nth(2, bi), (if al_truthy(has_attrs) { tail(head(body0)) } else { None })])
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Checks that a data payload element is an integer byte in 0..255.
+pub fn xaire_byte_int_p(x: Val) -> Val {
+    (numberp(x) && ((!f64p(x)) && ((x >= 0) && (x <= 255))))
+}
+
+/// Validates that a list contains only integer byte values 0..255.
+pub fn xaire_byte_list_ok_p(xs: Val) -> Val {
+    if xs.is_none() {
+        true
+    } else if pairp(xs) {
+        if al_truthy(xaire_byte_int_p(head(xs))) {
+            xaire_byte_list_ok_p(tail(xs))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Validates and extracts byte elements 0..255 from a vector data payload.
+pub fn xaire_byte_vec_to_list(v: Val, i: Val, n: Val, acc: Val) -> Val {
+    if (i >= n) {
+        (true, reverse(acc))
+    } else {
+        let b = al_vec_ref(v, i);
+        if al_truthy(xaire_byte_int_p(b)) {
+            xaire_byte_vec_to_list(v, al_wrap((i + 1)), n, cons(b, acc))
+        } else {
+            (None, "invalid byte in vector")
+        }
+    }
+}
+
+/// Accepts either a list or vector of bytes 0..255 for `bytes` and `raw` data declarations.
+pub fn xaire_extract_byte_list(payload: Val) -> Val {
+    if al_truthy(xaire_byte_list_ok_p(payload)) {
+        (true, payload)
+    } else if vecp(payload) {
+        xaire_byte_vec_to_list(payload, 0, payload.len(), None)
+    } else {
+        (None, "expected list or vector of bytes 0..255")
+    }
+}
+
+/// Converts a list of byte integers into a host byte-string.
+pub fn xaire_byte_list_to_str_loop(bs: Val, acc: Val) -> Val {
+    if bs.is_none() {
+        bytes_concat(reverse(acc))
+    } else {
+        xaire_byte_list_to_str_loop(tail(bs), cons(bytes_byte(head(bs)), acc))
+    }
+}
+
+/// Encodes a host string as a NUL-terminated list of byte integers for `raw` data materialization.
+pub fn xaire_str_to_cbytes_loop(s: Val, i: Val, n: Val, acc: Val) -> Val {
+    if (i >= n) {
+        reverse(cons(0, acc))
+    } else {
+        xaire_str_to_cbytes_loop(s, al_wrap((i + 1)), n, cons(al_at(s, i), acc))
+    }
+}
+
+/// Resolves a `(data label kind payload)` declaration into its runtime value or deferred `xaire-raw-bytes` buffer.
+pub fn xaire_resolve_data_val(kind: Val, payload: Val) -> Val {
+    if (kind == "string") {
+        (true, (if stringp(payload) { payload } else { payload.to_string() }))
+    } else if (kind == "bytes") {
+        if stringp(payload) {
+            (true, payload)
+        } else {
+            let (ok, bs) = xaire_extract_byte_list(payload);
+            if ok.is_none() {
+                (None, concat("invalid bytes payload: ", bs))
+            } else {
+                (true, xaire_byte_list_to_str_loop(bs, None))
+            }
+        }
+    } else if (kind == "raw") {
+        if (numberp(payload) && (!f64p(payload))) {
+            (true, xaire_mk_i64(payload))
+        } else if stringp(payload) {
+            (true, vec![sym("xaire-raw-bytes"), xaire_str_to_cbytes_loop(payload, 0, payload.len(), None)])
+        } else {
+            let (ok, bs) = xaire_extract_byte_list(payload);
+            if ok.is_none() {
+                (None, concat("invalid raw payload: ", bs))
+            } else {
+                (true, vec![sym("xaire-raw-bytes"), bs])
+            }
+        }
+    } else if (kind == "symbol") {
+        (true, (if symbolp(payload) { payload } else { string_to_symbol(payload.to_string()) }))
+    } else if (kind == "bigint") {
+        (true, (if numberp(payload) { payload } else { (if stringp(payload) { (payload as i64) } else { (payload.to_string() as i64) }) }))
+    } else if (kind == "f64") {
+        (true, (if f64p(payload) { payload } else { (if numberp(payload) { f64(payload) } else { (if stringp(payload) { {
+    let fv = xaire_parse_f64_str(payload);
+    if f64p(fv) {
+        fv
+    } else {
+        f64(0)
+    }
+} } else { f64(0) }) }) }))
+    } else if (kind == "vec") {
+        (true, (if vecp(payload) { payload } else { (if payload.is_none() { vec![] } else { (if al_truthy(xaire_proper_list_p(payload)) { xaire_list_to_vec(payload) } else { vec![payload] }) }) }))
+    } else if (kind == "pair") {
+        (true, payload)
+    } else {
+        (true, payload)
+    }
+}
+
+/// Parses top-level `(air-module ...)` items (`attrs`, `data`, `func`) into data/function maps and declaration order.
+pub fn xaire_parse_mod_items(items: Val, data_map: Val, fn_map: Val, fn_order: Val) -> Val {
+    if items.is_none() {
+        xaire_ok(vec![data_map, fn_map, reverse(fn_order)])
+    } else {
+        let it = head(items);
+        if (!(pairp(it) && al_truthy(xaire_proper_list_p(it)))) {
+            xaire_err("malformed module item")
+        } else {
+            let hd = xaire_ident_str(head(it));
+            if (hd == "attrs") {
+                xaire_parse_mod_items(tail(items), data_map, fn_map, fn_order)
+            } else if (hd == "data") {
+                if (!(xaire_list_len(it) == 4)) {
+                    xaire_err("(data LABEL KIND PAYLOAD) expects 3 args")
+                } else {
+                    let lbl = xaire_ident_str(nth(1, it));
+                    let kind = xaire_ident_str(nth(2, it));
+                    let pl = nth(3, it);
+                    if (lbl.is_none() || kind.is_none()) {
+                        xaire_err("invalid data label/kind")
+                    } else {
+                        let (ok, dv) = xaire_resolve_data_val(kind, pl);
+                        if ok.is_none() {
+                            xaire_err(dv)
+                        } else {
+                            xaire_parse_mod_items(tail(items), map_put(data_map, lbl, dv), fn_map, fn_order)
+                        }
+                    }
+                }
+            } else if (hd == "func") {
+                let fr = xaire_parse_func(it);
+                if al_truthy(xaire_err_p(fr)) {
+                    fr
+                } else {
+                    let fn_ = tail(fr);
+                    xaire_parse_mod_items(tail(items), data_map, map_put(fn_map, nth(1, fn_), fn_), cons(nth(1, fn_), fn_order))
+                }
+            } else {
+                xaire_err(concat("unknown module item ", (if stringp(hd) { hd } else { "" })))
+            }
+        }
+    }
+}
+
+/// Parses a full AIR-H/AIR-L module string into a `mod` record, reporting syntax or schema errors without crashing.
+pub fn xaire_parse_module(src: Val) -> Val {
+    if (!stringp(src)) {
+        xaire_err("expected string AIR source")
+    } else {
+        let pr = xaire_safe_parse_lisp(src);
+        if al_truthy(xaire_err_p(pr)) {
+            pr
+        } else {
+            let forms = tail(pr);
+            if forms.is_none() {
+                xaire_err("empty AIR source")
+            } else if pairp(tail(forms)) {
+                xaire_err("expected single (air-module ...) form")
+            } else {
+                let m = head(forms);
+                if (!(pairp(m) && al_truthy(xaire_proper_list_p(m)) && (xaire_list_len(m) >= 2) && (xaire_ident_str(head(m)) == "air-module"))) {
+                    xaire_err("expected (air-module NAME ...)")
+                } else {
+                    let ir = xaire_parse_mod_items(tail(tail(m)), HashMap::new(), HashMap::new(), None);
+                    if al_truthy(xaire_err_p(ir)) {
+                        ir
+                    } else {
+                        let info = tail(ir);
+                        xaire_ok(vec![sym("mod"), xaire_ident_str(nth(1, m)), nth(0, info), nth(1, info), nth(2, info)])
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Reads slot 0 of engine state: the currently executing function record.
+pub fn xaire_st_fn(st: Val) -> Val {
+    nth(0, st)
+}
+
+/// Reads slot 1 of engine state: the currently executing basic block record.
+pub fn xaire_st_blk(st: Val) -> Val {
+    nth(1, st)
+}
+
+/// Reads slot 2 of engine state: the instruction index within the current block.
+pub fn xaire_st_pc(st: Val) -> Val {
+    nth(2, st)
+}
+
+/// Reads slot 3 of engine state: the SSA variable environment map (plus symbol-keyed MV result-count tables).
+pub fn xaire_st_env(st: Val) -> Val {
+    nth(3, st)
+}
+
+/// Reads slot 4 of engine state: the explicit call-return frame stack.
+pub fn xaire_st_cstk(st: Val) -> Val {
+    nth(4, st)
+}
+
+/// Reads slot 5 of engine state: the dynamic `h.catch.enter` handler stack.
+pub fn xaire_st_kstk(st: Val) -> Val {
+    nth(5, st)
+}
+
+/// Reads slot 6 of engine state: the active arena stack of `(gen-id . owner-fid)` pairs.
+pub fn xaire_st_astk(st: Val) -> Val {
+    nth(6, st)
+}
+
+/// Reads slot 7 of engine state: the next monotonic arena generation counter.
+pub fn xaire_st_ngen(st: Val) -> Val {
+    nth(7, st)
+}
+
+/// Reads slot 8 of engine state: the map of exited/dead arena generations for UAF detection.
+pub fn xaire_st_dgen(st: Val) -> Val {
+    nth(8, st)
+}
+
+/// Reads slot 9 of engine state: the map from 8-byte aligned heap addresses to owning arena generations.
+pub fn xaire_st_agen(st: Val) -> Val {
+    nth(9, st)
+}
+
+/// Reads slot 10 of engine state: the virtual memory map of 8-byte aligned addresses to words.
+pub fn xaire_st_mem(st: Val) -> Val {
+    nth(10, st)
+}
+
+/// Reads slot 11 of engine state: the virtual heap bump pointer.
+pub fn xaire_st_hp(st: Val) -> Val {
+    nth(11, st)
+}
+
+/// Reads slot 12 of engine state: the simulated Thread Context slot map.
+pub fn xaire_st_tc(st: Val) -> Val {
+    nth(12, st)
+}
+
+/// Reads slot 13 of engine state: remaining execution fuel before trapping with `fuel`.
+pub fn xaire_st_fuel(st: Val) -> Val {
+    nth(13, st)
+}
+
+/// Reads slot 14 of engine state: the monotonic cycle counter returned by `l.cycles`.
+pub fn xaire_st_cyc(st: Val) -> Val {
+    nth(14, st)
+}
+
+/// Reads slot 15 of engine state: the module `(data ...)` label-to-value map.
+pub fn xaire_st_data(st: Val) -> Val {
+    nth(15, st)
+}
+
+/// Reads slot 16 of engine state: the module function-name-to-record map.
+pub fn xaire_st_fmap(st: Val) -> Val {
+    nth(16, st)
+}
+
+/// Reads slot 17 of engine state: the `--check-facts` dynamic verification toggle.
+pub fn xaire_st_chkf(st: Val) -> Val {
+    nth(17, st)
+}
+
+/// Reads slot 18 of engine state: the next monotonic call frame id counter.
+pub fn xaire_st_nfid(st: Val) -> Val {
+    nth(18, st)
+}
+
+/// Reads slot 19 of engine state: the current call frame id used to scope catch/arena frames and O(1) TCO.
+pub fn xaire_st_cfid(st: Val) -> Val {
+    nth(19, st)
+}
+
+/// Reads slot 20 of engine state: the map from heap allocation base addresses to byte sizes for evacuation.
+pub fn xaire_st_asize(st: Val) -> Val {
+    nth(20, st)
+}
+
+/// Reads slot 21 of engine state: the active closure value exposed by `l.clo.self`.
+pub fn xaire_st_cur_clo(st: Val) -> Val {
+    nth(21, st)
+}
+
+/// Advances engine state to the next block/PC/environment while decrementing fuel and incrementing cycles by 1.
+pub fn xaire_st_with_pc(st: Val, fn_: Val, blk: Val, pc: Val, env: Val) -> Val {
+    vec![fn_, blk, pc, env, nth(4, st), nth(5, st), nth(6, st), nth(7, st), nth(8, st), nth(9, st), nth(10, st), nth(11, st), nth(12, st), (nth(13, st) - 1), (nth(14, st) + 1), nth(15, st), nth(16, st), nth(17, st), nth(18, st), nth(19, st), nth(20, st), nth(21, st)]
+}
+
+/// Updates engine state after a memory, heap, or TC mutation while charging the operation's fuel cost.
+pub fn xaire_st_with_mem(st: Val, pc: Val, env: Val, agen: Val, mem: Val, hp: Val, tc: Val, fuel_cost: Val, asize: Val) -> Val {
+    vec![nth(0, st), nth(1, st), pc, env, nth(4, st), nth(5, st), nth(6, st), nth(7, st), nth(8, st), agen, mem, hp, tc, (nth(13, st) - fuel_cost), (nth(14, st) + fuel_cost), nth(15, st), nth(16, st), nth(17, st), nth(18, st), nth(19, st), asize, nth(21, st)]
+}
+
+/// Unwraps an integer/pointer operand or returns a `type` trap naming the instruction.
+pub fn xaire_req_int(v: Val, op: Val) -> Val {
+    let n = xaire_unwrap_int(v);
+    if numberp(n) {
+        (true, n)
+    } else {
+        (None, vec![sym("trap"), "type", concat(op, ": expected integer/ptr, got ", xaire_format_val(v))])
+    }
+}
+
+/// Unwraps an f64 operand or returns a `type` trap naming the instruction.
+pub fn xaire_req_f64(v: Val, op: Val) -> Val {
+    let x = xaire_unwrap_f64(v);
+    if f64p(x) {
+        (true, x)
+    } else {
+        (None, vec![sym("trap"), "type", concat(op, ": expected f64, got ", xaire_format_val(v))])
+    }
+}
+
+/// Evaluates a single parsed AIR operand (SSA var, immediate, or data label) in the current environment.
+pub fn xaire_eval_op(op: Val, env: Val, mod_data: Val, valtypes: Val) -> Val {
+    let tag = head(op);
+    if al_eq(tag, sym("var")) {
+        let nm = nth(1, op);
+        if env.contains_key(nm) {
+            (true, env.get(nm))
+        } else {
+            (None, vec![sym("trap"), "user", concat("undefined SSA variable: ", nm)])
+        }
+    } else if al_eq(tag, sym("imm-i")) {
+        (true, xaire_mk_i64(nth(1, op)))
+    } else if al_eq(tag, sym("imm-f")) {
+        (true, xaire_mk_f64(nth(1, op)))
+    } else if al_eq(tag, sym("imm-nil")) {
+        (true, None)
+    } else if al_eq(tag, sym("imm-t")) {
+        (true, true)
+    } else if al_eq(tag, sym("imm-sym")) {
+        (true, string_to_symbol(nth(1, op)))
+    } else if al_eq(tag, sym("imm-str")) {
+        (true, nth(1, op))
+    } else if al_eq(tag, sym("imm-quote")) {
+        (true, nth(1, op))
+    } else if al_eq(tag, sym("imm-data")) {
+        let lbl = nth(1, op);
+        if mod_data.contains_key(lbl) {
+            (true, mod_data.get(lbl))
+        } else {
+            (None, vec![sym("trap"), "user", concat("unknown data label: ", lbl)])
+        }
+    } else {
+        (None, vec![sym("trap"), "user", concat("cannot evaluate operand ", format_sexp(op))])
+    }
+}
+
+/// Evaluates a list of AIR operands left-to-right, short-circuiting on the first trap.
+pub fn xaire_eval_ops_loop(ops: Val, env: Val, mod_data: Val, valtypes: Val, acc: Val) -> Val {
+    if ops.is_none() {
+        (true, reverse(acc))
+    } else {
+        let (ok, v) = xaire_eval_op(head(ops), env, mod_data, valtypes);
+        if ok.is_none() {
+            (None, v)
+        } else {
+            xaire_eval_ops_loop(tail(ops), env, mod_data, valtypes, cons(v, acc))
+        }
+    }
+}
+
+/// Determines an operand's static AIR type from `valtypes` (or immediate tag) for width-sensitive ops like `l.sext`/`l.store`.
+pub fn xaire_op_val_type(op: Val, valtypes: Val) -> Val {
+    let tag = head(op);
+    if al_eq(tag, sym("var")) {
+        let t1 = valtypes.get(nth(1, op));
+        if t1.is_none() {
+            "val"
+        } else {
+            t1
+        }
+    } else if al_eq(tag, sym("imm-i")) {
+        "i64"
+    } else if al_eq(tag, sym("imm-f")) {
+        "f64"
+    } else {
+        "val"
+    }
+}
+
+/// Binds all parameter names to argument values in parallel before fact checks so cross-param `(len-of ...)` sees new bindings.
+pub fn xaire_bind_params_env(params: Val, vals: Val, env: Val, ctx: Val) -> Val {
+    if (params.is_none() && vals.is_none()) {
+        (true, env)
+    } else if (params.is_none() || vals.is_none()) {
+        (None, vec![sym("trap"), "arity", concat(ctx, ": parameter arity mismatch")])
+    } else {
+        xaire_bind_params_env(tail(params), tail(vals), map_put(env, nth(0, head(params)), head(vals)), ctx)
+    }
+}
+
+/// Runs `--check-facts` assertions on every parameter after the full parameter environment has been bound.
+pub fn xaire_check_params_facts(params: Val, env: Val, dead_gens: Val, mem: Val, ctx: Val) -> Val {
+    if params.is_none() {
+        (true, None)
+    } else {
+        let p = head(params);
+        let nm = nth(0, p);
+        let facts = nth(2, p);
+        if facts.is_none() {
+            xaire_check_params_facts(tail(params), env, dead_gens, mem, ctx)
+        } else {
+            let (ok, err) = xaire_check_facts_list(env.get(nm), facts, env, dead_gens, mem, concat(ctx, " param ", nm));
+            if ok.is_none() {
+                (None, err)
+            } else {
+                xaire_check_params_facts(tail(params), env, dead_gens, mem, ctx)
+            }
+        }
+    }
+}
+
+/// Binds function or block parameters with arity checking and optional `--check-facts` verification.
+pub fn xaire_bind_params_loop(params: Val, vals: Val, env: Val, chk_facts: Val, dead_gens: Val, mem: Val, ctx: Val) -> Val {
+    let (ok, nenv) = xaire_bind_params_env(params, vals, env, ctx);
+    if ok.is_none() {
+        (None, nenv)
+    } else if chk_facts.is_none() {
+        (true, nenv)
+    } else {
+        let (ok2, err) = xaire_check_params_facts(params, nenv, dead_gens, mem, ctx);
+        if ok2.is_none() {
+            (None, err)
+        } else {
+            (true, nenv)
+        }
+    }
+}
+
+/// Binds instruction SSA destinations to result values and checks trailing `(facts ...)` on dst0 only.
+pub fn xaire_bind_dsts_loop(dsts: Val, vals: Val, env: Val, facts: Val, chk_facts: Val, dead_gens: Val, mem: Val, ctx: Val) -> Val {
+    if dsts.is_none() {
+        (true, env)
+    } else if vals.is_none() {
+        (None, vec![sym("trap"), "arity", concat(ctx, ": missing return value")])
+    } else {
+        let d = head(dsts);
+        let nm = nth(0, d);
+        let v = head(vals);
+        let env1 = map_put(env, nm, v);
+        if (al_truthy(chk_facts) && (!facts.is_none())) {
+            let (ok, err) = xaire_check_facts_list(v, facts, env1, dead_gens, mem, concat(ctx, " dst ", nm));
+            if ok.is_none() {
+                (None, err)
+            } else {
+                xaire_bind_dsts_loop(tail(dsts), tail(vals), env1, None, chk_facts, dead_gens, mem, ctx)
+            }
+        } else {
+            xaire_bind_dsts_loop(tail(dsts), tail(vals), env1, None, chk_facts, dead_gens, mem, ctx)
+        }
+    }
+}
+
+/// Evaluates edge arguments, binds target block parameters (with parallel swap semantics), and transfers control.
+pub fn xaire_jump_to_blk(st: Val, fn_: Val, bname: Val, edge_arg_ops: Val) -> Val {
+    let blk_map = nth(4, fn_);
+    let tblk = blk_map.get(bname);
+    if tblk.is_none() {
+        (None, vec![sym("trap"), "user", concat("unknown block: ", bname)])
+    } else {
+        let env = xaire_st_env(st);
+        let vt = nth(6, fn_);
+        let mdata = xaire_st_data(st);
+        let (ok, eargs) = xaire_eval_ops_loop(edge_arg_ops, env, mdata, vt, None);
+        if ok.is_none() {
+            (None, eargs)
+        } else {
+            let (ok2, nenv) = xaire_bind_params_loop(nth(2, tblk), eargs, env, xaire_st_chkf(st), xaire_st_dgen(st), xaire_st_mem(st), concat(nth(1, fn_), ":", bname));
+            if ok2.is_none() {
+                (None, nenv)
+            } else {
+                (true, xaire_st_with_pc(st, fn_, tblk, 0, nenv))
+            }
+        }
+    }
+}
+
+/// Pops any stale `h.catch.enter` entries owned by frames deeper than the returning frame id.
+pub fn xaire_drop_catches_for_frame(kstk: Val, rfid: Val) -> Val {
+    if kstk.is_none() {
+        None
+    } else if (nth(0, head(kstk)) > rfid) {
+        xaire_drop_catches_for_frame(tail(kstk), rfid)
+    } else {
+        kstk
+    }
+}
+
+/// Unwinds the arena stack down to a saved catch depth, marking all unwound arena generations dead.
+pub fn xaire_unwind_arenas_to(astk: Val, target_depth: Val, dgen: Val) -> Val {
+    if (xaire_list_len(astk) <= target_depth) {
+        cons(astk, dgen)
+    } else {
+        xaire_unwind_arenas_to(tail(astk), target_depth, map_put(dgen, head(head(astk)), true))
+    }
+}
+
+/// Tail-recursive 56-bit polynomial hash loop used to synthesize non-aliasing pseudo-addresses.
+pub fn xaire_str_hash56_loop(s: Val, i: Val, n: Val, h: Val) -> Val {
+    if (i >= n) {
+        (1 + al_mod(h, 72057594037927935))
+    } else {
+        xaire_str_hash56_loop(s, al_wrap((i + 1)), n, al_mod(((h * 131) + (al_at(s, i) + 1)), 72057594037927936))
+    }
+}
+
+/// Computes a deterministic nonzero 56-bit hash for `l.val.bits` and `l.sym.addr` synthetic pointers.
+pub fn xaire_str_hash56(s: Val) -> Val {
+    xaire_str_hash56_loop(s, 0, s.len(), 2166136261)
+}
+
+/// Implements runtime numeric binary routines (`rt_add2`, `rt_b_add`, etc.) with BigInt arena wrapping and div0 traps.
+pub fn xaire_rt_num_binop(rname: Val, vals: Val, dgen: Val, astk: Val) -> Val {
+    if (!(xaire_list_len(vals) == 2)) {
+        (None, vec![sym("trap"), "arity", concat(rname, " expects 2 args")])
+    } else {
+        let (ok1, a) = xaire_deref(nth(0, vals), dgen);
+        if ok1.is_none() {
+            (None, a)
+        } else {
+            let (ok2, b) = xaire_deref(nth(1, vals), dgen);
+            if ok2.is_none() {
+                (None, b)
+            } else if (numberp(a) && numberp(b)) {
+                if (((rname == "rt_div2") || (rname == "rt_mod2")) && (b == 0)) {
+                    (None, vec![sym("trap"), "div0", concat(rname, ": division by zero")])
+                } else {
+                    let r = (if ((rname == "rt_add2") || (rname == "rt_b_add")) { (a + b) } else { (if ((rname == "rt_sub2") || (rname == "rt_b_sub")) { (a - b) } else { (if ((rname == "rt_mul2") || (rname == "rt_b_mul")) { (a * b) } else { (if (rname == "rt_div2") { al_div(a, b) } else { al_mod(a, b) }) }) }) });
+                    (true, vec![(if al_truthy(xaire_fixnum_p(r)) { r } else { xaire_wrap_arena(r, astk) })])
+                }
+            } else if (f64p(a) && f64p(b) && (!(rname == "rt_mod2"))) {
+                let r = (if ((rname == "rt_add2") || (rname == "rt_b_add")) { (a + b) } else { (if ((rname == "rt_sub2") || (rname == "rt_b_sub")) { (a - b) } else { (if ((rname == "rt_mul2") || (rname == "rt_b_mul")) { (a * b) } else { (a / b) }) }) });
+                (true, vec![xaire_wrap_arena(r, astk)])
+            } else {
+                (None, vec![sym("trap"), "type", concat(rname, " expects matching numbers")])
+            }
+        }
+    }
+}
+
+/// Implements runtime numeric comparisons (`rt_b_lt`..`rt_b_num_eq`) over matching integers or f64s.
+pub fn xaire_rt_num_cmp(rname: Val, vals: Val, dgen: Val) -> Val {
+    if (!(xaire_list_len(vals) == 2)) {
+        (None, vec![sym("trap"), "arity", concat(rname, " expects 2 args")])
+    } else {
+        let (ok1, a) = xaire_deref(nth(0, vals), dgen);
+        if ok1.is_none() {
+            (None, a)
+        } else {
+            let (ok2, b) = xaire_deref(nth(1, vals), dgen);
+            if ok2.is_none() {
+                (None, b)
+            } else if (numberp(a) && numberp(b)) {
+                let res = (if (rname == "rt_b_lt") { (a < b) } else { (if (rname == "rt_b_le") { (a <= b) } else { (if (rname == "rt_b_gt") { (a > b) } else { (if (rname == "rt_b_ge") { (a >= b) } else { (a == b) }) }) }) });
+                (true, vec![(if al_truthy(res) { true } else { None })])
+            } else if (f64p(a) && f64p(b)) {
+                let res = (if (rname == "rt_b_lt") { (a < b) } else { (if (rname == "rt_b_le") { ((a < b) || (a == b)) } else { (if (rname == "rt_b_gt") { (a > b) } else { (if (rname == "rt_b_ge") { ((a > b) || (a == b)) } else { (a == b) }) }) }) });
+                (true, vec![(if al_truthy(res) { true } else { None })])
+            } else {
+                (None, vec![sym("trap"), "type", concat(rname, " expects matching numbers")])
+            }
+        }
+    }
+}
+
+/// Dereferences and bounds-checks `(str/slice, i, j)` arguments for `rt_slice_chk` and `rt_str_range_*` routines.
+pub fn xaire_check_str_range(s_op: Val, i_op: Val, j_op: Val, dgen: Val, opname: Val) -> Val {
+    let (ok1, ds) = xaire_deref(s_op, dgen);
+    if ok1.is_none() {
+        (None, ds)
+    } else if (!(stringp(ds) || al_truthy(slicep(ds)))) {
+        (None, vec![sym("trap"), "type", concat(opname, ": expected string or slice")])
+    } else {
+        let s0 = (if al_truthy(slicep(ds)) { slice_to_string(ds) } else { ds });
+        let slen = s0.len();
+        let (ok2, di) = xaire_deref(i_op, dgen);
+        if ok2.is_none() {
+            (None, di)
+        } else {
+            let (ok3, dj) = xaire_deref(j_op, dgen);
+            if ok3.is_none() {
+                (None, dj)
+            } else if ((!al_truthy(xaire_fixnum_p(di))) || (!al_truthy(xaire_fixnum_p(dj))) || (di < 0) || (di > dj) || (dj > slen)) {
+                (None, vec![sym("trap"), "bounds", concat(opname, ": range out of bounds")])
+            } else {
+                (true, vec![s0, di, dj])
+            }
+        }
+    }
+}
+
+/// Extracts total allocation byte size from the upper bits of an AIR-L heap object's header word.
+pub fn xaire_href_totb(addr: Val, mem: Val) -> Val {
+    let w = mem.get(addr);
+    if al_truthy(xaire_tag_head_p(w, sym("wraw"))) {
+        al_div(nth(1, w), 256)
+    } else if numberp(w) {
+        al_div(w, 256)
+    } else {
+        0
+    }
+}
+
+/// Reads all boxed `val` elements of a tag-5 heap vector href (header kind 104) into a host list.
+pub fn xaire_href_vec_to_list(mem: Val, addr: Val, i: Val, n: Val, acc: Val) -> Val {
+    if (i >= n) {
+        reverse(acc)
+    } else {
+        xaire_href_vec_to_list(mem, addr, al_wrap((i + 1)), n, cons(xaire_mem_load(mem, (addr + 16 + (i * 8)), "val"), acc))
+    }
+}
+
+/// Unboxes an f64 from a host float, integer, or tag-5 kind-216 heap f64 href for `rt_f64_unbox` and `rt_b_f64_*`.
+pub fn xaire_rt_unbox_f64(v: Val, dgen: Val, mem: Val) -> Val {
+    let (okd, dv) = xaire_deref(v, dgen);
+    if okd.is_none() {
+        (None, dv)
+    } else if f64p(dv) {
+        (true, dv)
+    } else if numberp(dv) {
+        (true, f64(dv))
+    } else if (al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) && (nth(2, dv) == 5)) {
+        let hk = xaire_href_hdr_kind(nth(1, dv), mem);
+        if (numberp(hk) && (hk == 216)) {
+            (true, xaire_unwrap_f64(xaire_mem_load(mem, (nth(1, dv) + 8), "f64")))
+        } else {
+            (None, vec![sym("trap"), "type", "expected f64 or number"])
+        }
+    } else {
+        (None, vec![sym("trap"), "type", "expected f64 or number"])
+    }
+}
+
+/// Runtime routine fallback for call.rt / tailcall.rt
+pub fn xaire_call_rt(rname: Val, vals: Val, st: Val) -> Val {
+    let astk = xaire_st_astk(st);
+    let dgen = xaire_st_dgen(st);
+    let agen = xaire_st_agen(st);
+    let mem = xaire_st_mem(st);
+    if ((rname == "rt_cons_slow") || (rname == "rt_b_cons")) {
+        if (xaire_list_len(vals) == 2) {
+            (true, vec![xaire_wrap_arena(cons(nth(0, vals), nth(1, vals)), astk)])
+        } else {
+            (None, vec![sym("trap"), "arity", concat(rname, " expects 2 args")])
+        }
+    } else if (rname == "rt_f64_box") {
+        if (xaire_list_len(vals) == 1) {
+            let fv = xaire_unwrap_f64(nth(0, vals));
+            if f64p(fv) {
+                (true, vec![xaire_wrap_arena(fv, astk)])
+            } else {
+                (None, vec![sym("trap"), "type", "rt_f64_box expects f64"])
+            }
+        } else {
+            (None, vec![sym("trap"), "arity", "rt_f64_box expects 1 arg"])
+        }
+    } else if (rname == "rt_f64_unbox") {
+        if (xaire_list_len(vals) == 1) {
+            let (okf, fv) = xaire_rt_unbox_f64(nth(0, vals), dgen, mem);
+            if okf.is_none() {
+                (None, fv)
+            } else {
+                (true, vec![xaire_mk_f64(fv)])
+            }
+        } else {
+            (None, vec![sym("trap"), "arity", "rt_f64_unbox expects 1 arg"])
+        }
+    } else if (rname == "rt_val_to_i64") {
+        if (xaire_list_len(vals) == 1) {
+            let (okd, dv) = xaire_deref(nth(0, vals), dgen);
+            if okd.is_none() {
+                (None, dv)
+            } else if (!numberp(dv)) {
+                (None, vec![sym("trap"), "type", "rt_val_to_i64 expects integer"])
+            } else if ((dv < -9223372036854775808) || (dv > 9223372036854775807)) {
+                (None, vec![sym("trap"), "overflow", "rt_val_to_i64 integer out of i64 range"])
+            } else {
+                (true, vec![xaire_mk_i64(dv)])
+            }
+        } else {
+            (None, vec![sym("trap"), "arity", "rt_val_to_i64 expects 1 arg"])
+        }
+    } else if (rname == "rt_i64_to_val") {
+        if (xaire_list_len(vals) == 1) {
+            let iv = xaire_unwrap_int(nth(0, vals));
+            if numberp(iv) {
+                (true, vec![(if al_truthy(xaire_fixnum_p(iv)) { iv } else { xaire_wrap_arena(iv, astk) })])
+            } else {
+                (None, vec![sym("trap"), "type", "rt_i64_to_val expects i64"])
+            }
+        } else {
+            (None, vec![sym("trap"), "arity", "rt_i64_to_val expects 1 arg"])
+        }
+    } else if ((rname == "rt_b_f64_add") || (rname == "rt_b_f64_sub") || (rname == "rt_b_f64_mul") || (rname == "rt_b_f64_div")) {
+        if (xaire_list_len(vals) == 2) {
+            let (ok1, fa) = xaire_rt_unbox_f64(nth(0, vals), dgen, mem);
+            if ok1.is_none() {
+                (None, fa)
+            } else {
+                let (ok2, fb) = xaire_rt_unbox_f64(nth(1, vals), dgen, mem);
+                if ok2.is_none() {
+                    (None, fb)
+                } else {
+                    let r = (if (rname == "rt_b_f64_add") { (fa + fb) } else { (if (rname == "rt_b_f64_sub") { (fa - fb) } else { (if (rname == "rt_b_f64_mul") { (fa * fb) } else { (fa / fb) }) }) });
+                    (true, vec![xaire_wrap_arena(r, astk)])
+                }
+            }
+        } else {
+            (None, vec![sym("trap"), "arity", concat(rname, " expects 2 args")])
+        }
+    } else if (rname == "rt_b_f64_sqrt") {
+        if (xaire_list_len(vals) == 1) {
+            let (ok1, fa) = xaire_rt_unbox_f64(nth(0, vals), dgen, mem);
+            if ok1.is_none() {
+                (None, fa)
+            } else {
+                (true, vec![xaire_wrap_arena(f64sqrt(fa), astk)])
+            }
+        } else {
+            (None, vec![sym("trap"), "arity", "rt_b_f64_sqrt expects 1 arg"])
+        }
+    } else if ((rname == "rt_b_f64_lt") || (rname == "rt_b_f64_gt") || (rname == "rt_b_f64_eq")) {
+        if (xaire_list_len(vals) == 2) {
+            let (ok1, fa) = xaire_rt_unbox_f64(nth(0, vals), dgen, mem);
+            if ok1.is_none() {
+                (None, fa)
+            } else {
+                let (ok2, fb) = xaire_rt_unbox_f64(nth(1, vals), dgen, mem);
+                if ok2.is_none() {
+                    (None, fb)
+                } else {
+                    let res = (if (rname == "rt_b_f64_lt") { (fa < fb) } else { (if (rname == "rt_b_f64_gt") { (fa > fb) } else { (fa == fb) }) });
+                    (true, vec![(if al_truthy(res) { true } else { None })])
+                }
+            }
+        } else {
+            (None, vec![sym("trap"), "arity", concat(rname, " expects 2 args")])
+        }
+    } else if ((rname == "rt_add2") || (rname == "rt_sub2") || (rname == "rt_mul2") || (rname == "rt_div2") || (rname == "rt_mod2") || (rname == "rt_b_add") || (rname == "rt_b_sub") || (rname == "rt_b_mul")) {
+        xaire_rt_num_binop(rname, vals, dgen, astk)
+    } else if ((rname == "rt_b_lt") || (rname == "rt_b_le") || (rname == "rt_b_gt") || (rname == "rt_b_ge") || (rname == "rt_b_num_eq")) {
+        xaire_rt_num_cmp(rname, vals, dgen)
+    } else if (rname == "rt_b_equal") {
+        if (xaire_list_len(vals) == 2) {
+            let (oke, eqr) = xaire_deep_equal_wl(vec![cons(nth(0, vals), nth(1, vals))], dgen, mem);
+            if oke.is_none() {
+                (None, eqr)
+            } else {
+                (true, vec![(if al_truthy(eqr) { true } else { None })])
+            }
+        } else {
+            (None, vec![sym("trap"), "arity", "rt_b_equal expects 2 args"])
+        }
+    } else if (rname == "rt_b_numberp") {
+        if (xaire_list_len(vals) == 1) {
+            let (okd, dv) = xaire_deref_mem(nth(0, vals), dgen, mem);
+            if okd.is_none() {
+                (None, dv)
+            } else if al_truthy(xaire_raw_p(dv)) {
+                (true, vec![None])
+            } else {
+                (true, vec![(if numberp(dv) { true } else { None })])
+            }
+        } else {
+            (None, vec![sym("trap"), "arity", "rt_b_numberp expects 1 arg"])
+        }
+    } else if (rname == "rt_b_vec") {
+        (true, vec![xaire_wrap_arena(xaire_list_to_vec(vals), astk)])
+    } else if ((rname == "rt_b_vec_len") || (rname == "rt_b_length")) {
+        if (xaire_list_len(vals) == 1) {
+            let (okd, dv) = xaire_deref(nth(0, vals), dgen);
+            let is_length = (rname == "rt_b_length");
+            let is_heap_vec = (if al_truthy(okd) { (if al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) { (nth(2, dv) == 5) } else { None }) } else { None });
+            let addr = (if al_truthy(is_heap_vec) { nth(1, dv) } else { 0 });
+            let hk = (if al_truthy(is_heap_vec) { xaire_href_hdr_kind(addr, mem) } else { None });
+            if okd.is_none() {
+                (None, dv)
+            } else if vecp(dv) {
+                (true, vec![dv.len()])
+            } else if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) {
+                (true, vec![xaire_list_len(nth(2, dv))])
+            } else if (hk == 104) {
+                (true, vec![xaire_unwrap_int(xaire_mem_load(mem, (addr + 8), "i64"))])
+            } else if ((hk == 120) || (hk == 152)) {
+                (true, vec![al_div((xaire_href_totb(addr, mem) - 8), 8)])
+            } else if (al_truthy(is_length) && stringp(dv)) {
+                (true, vec![dv.len()])
+            } else if al_truthy(is_length) {
+                xaire_rt_list_length(dv, dgen, mem, 0)
+            } else {
+                (None, vec![sym("trap"), "type", "rt_b_vec_len expects vec or struct"])
+            }
+        } else {
+            (None, vec![sym("trap"), "arity", concat(rname, " expects 1 arg")])
+        }
+    } else if (rname == "rt_b_vec_ref") {
+        if (xaire_list_len(vals) == 2) {
+            let (okd, dv) = xaire_deref(nth(0, vals), dgen);
+            if okd.is_none() {
+                (None, dv)
+            } else if vecp(dv) {
+                let (oki, idx) = xaire_resolve_idx(nth(1, vals), dv.len(), "rt_b_vec_ref");
+                if oki.is_none() {
+                    (None, idx)
+                } else {
+                    (true, vec![al_vec_ref(dv, idx)])
+                }
+            } else if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) {
+                let fs = nth(2, dv);
+                let (oki, idx) = xaire_resolve_idx(nth(1, vals), xaire_list_len(fs), "rt_b_vec_ref");
+                if oki.is_none() {
+                    (None, idx)
+                } else {
+                    (true, vec![nth(idx, fs)])
+                }
+            } else if (al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) && (nth(2, dv) == 5)) {
+                let addr = nth(1, dv);
+                let hk = xaire_href_hdr_kind(addr, mem);
+                if (numberp(hk) && (hk == 104)) {
+                    let vlen = xaire_unwrap_int(xaire_mem_load(mem, (addr + 8), "i64"));
+                    let (oki, idx) = xaire_resolve_idx(nth(1, vals), vlen, "rt_b_vec_ref");
+                    if oki.is_none() {
+                        (None, idx)
+                    } else {
+                        (true, vec![xaire_mem_load(mem, (addr + 16 + (idx * 8)), "val")])
+                    }
+                } else if (numberp(hk) && ((hk == 120) || (hk == 152))) {
+                    let nfields = al_div((xaire_href_totb(addr, mem) - 8), 8);
+                    let (oki, idx) = xaire_resolve_idx(nth(1, vals), nfields, "rt_b_vec_ref");
+                    if oki.is_none() {
+                        (None, idx)
+                    } else if (idx == 0) {
+                        (true, vec![xaire_mem_load(mem, (addr + 8), "val")])
+                    } else if (hk == 120) {
+                        (true, vec![xaire_wrap_arena(xaire_unwrap_f64(xaire_mem_load(mem, (addr + 16 + ((idx - 1) * 8)), "f64")), astk)])
+                    } else {
+                        let iv = xaire_unwrap_int(xaire_mem_load(mem, (addr + 16 + ((idx - 1) * 8)), "i64"));
+                        (true, vec![(if al_truthy(xaire_fixnum_p(iv)) { iv } else { xaire_wrap_arena(iv, astk) })])
+                    }
+                } else {
+                    (None, vec![sym("trap"), "type", "rt_b_vec_ref expects vec or struct"])
+                }
+            } else {
+                (None, vec![sym("trap"), "type", "rt_b_vec_ref expects vec or struct"])
+            }
+        } else {
+            (None, vec![sym("trap"), "arity", "rt_b_vec_ref expects 2 args"])
+        }
+    } else if ((rname == "rt_b_vec_set") || (rname == "rt_fbip_vec_set")) {
+        if (xaire_list_len(vals) == 3) {
+            let (okd, dv) = xaire_deref(nth(0, vals), dgen);
+            if okd.is_none() {
+                (None, dv)
+            } else if vecp(dv) {
+                let (oki, idx) = xaire_resolve_idx(nth(1, vals), dv.len(), rname);
+                if oki.is_none() {
+                    (None, idx)
+                } else {
+                    (true, vec![xaire_wrap_arena(vec_set(dv, idx, nth(2, vals)), astk)])
+                }
+            } else if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) {
+                let fs = nth(2, dv);
+                let (oki, idx) = xaire_resolve_idx(nth(1, vals), xaire_list_len(fs), rname);
+                if oki.is_none() {
+                    (None, idx)
+                } else {
+                    (true, vec![xaire_wrap_arena(xaire_mk_struct(nth(1, dv), xaire_list_set(fs, idx, nth(2, vals))), astk)])
+                }
+            } else if (al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) && (nth(2, dv) == 5)) {
+                let addr = nth(1, dv);
+                let hk = xaire_href_hdr_kind(addr, mem);
+                if (numberp(hk) && (hk == 104)) {
+                    let vlen = xaire_unwrap_int(xaire_mem_load(mem, (addr + 8), "i64"));
+                    let (oki, idx) = xaire_resolve_idx(nth(1, vals), vlen, rname);
+                    if oki.is_none() {
+                        (None, idx)
+                    } else {
+                        let nv = xaire_list_to_vec(xaire_href_vec_to_list(mem, addr, 0, vlen, None));
+                        (true, vec![xaire_wrap_arena(vec_set(nv, idx, nth(2, vals)), astk)])
+                    }
+                } else {
+                    (None, vec![sym("trap"), "type", concat(rname, " expects vec or struct")])
+                }
+            } else {
+                (None, vec![sym("trap"), "type", concat(rname, " expects vec or struct")])
+            }
+        } else {
+            (None, vec![sym("trap"), "arity", concat(rname, " expects 3 args")])
+        }
+    } else if (rname == "rt_b_string_length") {
+        if (xaire_list_len(vals) == 1) {
+            let (okd, dv) = xaire_deref(nth(0, vals), dgen);
+            if okd.is_none() {
+                (None, dv)
+            } else if stringp(dv) {
+                (true, vec![dv.len()])
+            } else {
+                (None, vec![sym("trap"), "type", "rt_b_string_length expects string"])
+            }
+        } else {
+            (None, vec![sym("trap"), "arity", "rt_b_string_length expects 1 arg"])
+        }
+    } else if (rname == "rt_b_char_code_at") {
+        if (xaire_list_len(vals) == 2) {
+            let (okd, dv) = xaire_deref(nth(0, vals), dgen);
+            if okd.is_none() {
+                (None, dv)
+            } else if (!stringp(dv)) {
+                (None, vec![sym("trap"), "type", "rt_b_char_code_at expects string"])
+            } else {
+                let (oki, idx) = xaire_resolve_idx(nth(1, vals), dv.len(), "rt_b_char_code_at");
+                if oki.is_none() {
+                    (None, idx)
+                } else {
+                    (true, vec![al_at(dv, idx)])
+                }
+            }
+        } else {
+            (None, vec![sym("trap"), "arity", "rt_b_char_code_at expects 2 args"])
+        }
+    } else if ((rname == "rt_str_append2") || (rname == "rt_b_string_append")) {
+        if ((rname == "rt_str_append2") && (!(xaire_list_len(vals) == 2))) {
+            (None, vec![sym("trap"), "arity", "rt_str_append2 expects 2 args"])
+        } else {
+            let (okd, dvals) = xaire_deref_list(vals, dgen, None);
+            if okd.is_none() {
+                (None, dvals)
+            } else if (!al_truthy(xaire_all_strs_p(dvals))) {
+                (None, vec![sym("trap"), "type", concat(rname, " expects strings")])
+            } else {
+                (true, vec![xaire_wrap_arena(bytes_concat(dvals), astk)])
+            }
+        }
+    } else if (rname == "rt_b_make_map") {
+        if (xaire_list_len(vals) == 0) {
+            (true, vec![xaire_wrap_arena(HashMap::new(), astk)])
+        } else {
+            (None, vec![sym("trap"), "arity", "rt_b_make_map expects 0 args"])
+        }
+    } else if ((rname == "rt_b_map_get") || (rname == "rt_b_map_get_sym_raw") || (rname == "rt_b_map_get_raw")) {
+        if (xaire_list_len(vals) == 2) {
+            let (okd, dm) = xaire_deref(nth(0, vals), dgen);
+            if okd.is_none() {
+                (None, dm)
+            } else {
+                let (okc, err) = xaire_check_no_dead_wl(vec![nth(1, vals)], dgen, agen);
+                if okc.is_none() {
+                    (None, err)
+                } else {
+                    let (okd2, dk) = xaire_deref(nth(1, vals), dgen);
+                    if okd2.is_none() {
+                        (None, dk)
+                    } else if (!mapp(dm)) {
+                        (None, vec![sym("trap"), "type", concat(rname, " expects map")])
+                    } else {
+                        (true, vec![dm.get(dk)])
+                    }
+                }
+            }
+        } else {
+            (None, vec![sym("trap"), "arity", concat(rname, " expects 2 args")])
+        }
+    } else if ((rname == "rt_b_map_put") || (rname == "rt_fbip_map_put")) {
+        if (xaire_list_len(vals) == 3) {
+            let (okd, dm) = xaire_deref(nth(0, vals), dgen);
+            if okd.is_none() {
+                (None, dm)
+            } else {
+                let (okc, err) = xaire_check_no_dead_wl(vec![nth(1, vals)], dgen, agen);
+                if okc.is_none() {
+                    (None, err)
+                } else {
+                    let (okd2, dk) = xaire_deref(nth(1, vals), dgen);
+                    if okd2.is_none() {
+                        (None, dk)
+                    } else if (!mapp(dm)) {
+                        (None, vec![sym("trap"), "type", concat(rname, " expects map")])
+                    } else {
+                        (true, vec![xaire_wrap_arena(map_put(dm, dk, nth(2, vals)), astk)])
+                    }
+                }
+            }
+        } else {
+            (None, vec![sym("trap"), "arity", concat(rname, " expects 3 args")])
+        }
+    } else if (rname == "rt_fbip_reverse") {
+        if ((xaire_list_len(vals) < 1) || (xaire_list_len(vals) > 2)) {
+            (None, vec![sym("trap"), "arity", "rt_fbip_reverse expects 1 or 2 args"])
+        } else {
+            let tail_2 = (if (xaire_list_len(vals) >= 2) { nth(1, vals) } else { None });
+            let (okr, revl) = xaire_rev_append_deref(nth(0, vals), tail_2, dgen);
+            if okr.is_none() {
+                (None, revl)
+            } else {
+                (true, vec![xaire_wrap_arena(revl, astk)])
+            }
+        }
+    } else if (rname == "rt_slice_chk") {
+        if (xaire_list_len(vals) == 3) {
+            let (oks, rinfo) = xaire_check_str_range(nth(0, vals), nth(1, vals), nth(2, vals), dgen, rname);
+            if oks.is_none() {
+                (None, rinfo)
+            } else {
+                (true, vec![None])
+            }
+        } else {
+            (None, vec![sym("trap"), "arity", "rt_slice_chk expects 3 args"])
+        }
+    } else if (rname == "rt_str_range_to_str") {
+        if (xaire_list_len(vals) == 3) {
+            let (oks, rinfo) = xaire_check_str_range(nth(0, vals), nth(1, vals), nth(2, vals), dgen, rname);
+            if oks.is_none() {
+                (None, rinfo)
+            } else {
+                (true, vec![xaire_wrap_arena((&(nth(0, rinfo))[nth(1, rinfo)..nth(2, rinfo)] /* approximate: byte-string sub, panics off a UTF-8 boundary */), astk)])
+            }
+        } else {
+            (None, vec![sym("trap"), "arity", "rt_str_range_to_str expects 3 args"])
+        }
+    } else if (rname == "rt_str_range_to_sym") {
+        if (xaire_list_len(vals) == 3) {
+            let (oks, rinfo) = xaire_check_str_range(nth(0, vals), nth(1, vals), nth(2, vals), dgen, rname);
+            if oks.is_none() {
+                (None, rinfo)
+            } else {
+                (true, vec![string_to_symbol((&(nth(0, rinfo))[nth(1, rinfo)..nth(2, rinfo)] /* approximate: byte-string sub, panics off a UTF-8 boundary */))])
+            }
+        } else {
+            (None, vec![sym("trap"), "arity", "rt_str_range_to_sym expects 3 args"])
+        }
+    } else if (rname == "rt_map_get_str_range") {
+        if (xaire_list_len(vals) == 4) {
+            let (okm, dm) = xaire_deref(nth(0, vals), dgen);
+            if okm.is_none() {
+                (None, dm)
+            } else if (!mapp(dm)) {
+                (None, vec![sym("trap"), "type", "rt_map_get_str_range expects map"])
+            } else {
+                let (oks, rinfo) = xaire_check_str_range(nth(1, vals), nth(2, vals), nth(3, vals), dgen, rname);
+                if oks.is_none() {
+                    (None, rinfo)
+                } else {
+                    (true, vec![dm.get((&(nth(0, rinfo))[nth(1, rinfo)..nth(2, rinfo)] /* approximate: byte-string sub, panics off a UTF-8 boundary */))])
+                }
+            }
+        } else {
+            (None, vec![sym("trap"), "arity", "rt_map_get_str_range expects 4 args"])
+        }
+    } else if (rname == "rt_str_range_eq") {
+        if (xaire_list_len(vals) == 4) {
+            let (oks, rinfo) = xaire_check_str_range(nth(0, vals), nth(1, vals), nth(2, vals), dgen, rname);
+            if oks.is_none() {
+                (None, rinfo)
+            } else {
+                let (ok4, d4) = xaire_deref(nth(3, vals), dgen);
+                if ok4.is_none() {
+                    (None, d4)
+                } else if (stringp(d4) || al_truthy(slicep(d4))) {
+                    let s4 = (if al_truthy(slicep(d4)) { slice_to_string(d4) } else { d4 });
+                    (true, vec![(if ((&(nth(0, rinfo))[nth(1, rinfo)..nth(2, rinfo)] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == s4) { true } else { None })])
+                } else {
+                    (true, vec![None])
+                }
+            }
+        } else {
+            (None, vec![sym("trap"), "arity", "rt_str_range_eq expects 4 args"])
+        }
+    } else if (rname == "rt_b_put") {
+        if (xaire_list_len(vals) == 3) {
+            let (okd, coll) = xaire_deref(nth(0, vals), dgen);
+            if okd.is_none() {
+                (None, coll)
+            } else if mapp(coll) {
+                let (okc, err) = xaire_check_no_dead_wl(vec![nth(1, vals)], dgen, agen);
+                if okc.is_none() {
+                    (None, err)
+                } else {
+                    let (ok2, dk) = xaire_deref(nth(1, vals), dgen);
+                    if ok2.is_none() {
+                        (None, dk)
+                    } else {
+                        (true, vec![xaire_wrap_arena(map_put(coll, dk, nth(2, vals)), astk)])
+                    }
+                }
+            } else if vecp(coll) {
+                let (oki, idx) = xaire_resolve_idx(nth(1, vals), coll.len(), "rt_b_put");
+                if oki.is_none() {
+                    (None, idx)
+                } else {
+                    (true, vec![xaire_wrap_arena(vec_set(coll, idx, nth(2, vals)), astk)])
+                }
+            } else {
+                (None, vec![sym("trap"), "type", "rt_b_put expects map or vec"])
+            }
+        } else {
+            (None, vec![sym("trap"), "arity", "rt_b_put expects 3 args"])
+        }
+    } else {
+        (None, vec![sym("trap"), "user", concat("unknown runtime routine: ", rname)])
+    }
+}
+
+/// Checks that every element in a list is a host number.
+pub fn xaire_all_nums_p(xs: Val) -> Val {
+    if xs.is_none() {
+        true
+    } else if numberp(head(xs)) {
+        xaire_all_nums_p(tail(xs))
+    } else {
+        None
+    }
+}
+
+/// Checks that every element in a list is a host string for string concatenation routines.
+pub fn xaire_all_strs_p(xs: Val) -> Val {
+    if xs.is_none() {
+        true
+    } else if stringp(head(xs)) {
+        xaire_all_strs_p(tail(xs))
+    } else {
+        None
+    }
+}
+
+/// Dereferences every element of a list against `dead-gens`, trapping immediately on any dead arena object.
+pub fn xaire_deref_list(xs: Val, dead_gens: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        (true, reverse(acc))
+    } else {
+        let (ok, dv) = xaire_deref(head(xs), dead_gens);
+        if ok.is_none() {
+            (None, dv)
+        } else {
+            xaire_deref_list(tail(xs), dead_gens, cons(dv, acc))
+        }
+    }
+}
+
+/// Check integer index (raw i64 or val int) and support negative indexing
+pub fn xaire_resolve_idx(iv: Val, len_n: Val, opname: Val) -> Val {
+    let idx = xaire_unwrap_strict_int(iv);
+    if idx.is_none() {
+        (None, vec![sym("trap"), "type", concat(opname, ": index must be integer")])
+    } else {
+        let idx1 = (if (idx < 0) { (len_n + idx) } else { idx });
+        if ((idx1 < 0) || (idx1 >= len_n)) {
+            (None, vec![sym("trap"), "bounds", concat(opname, ": index ", concat(idx.to_string(), concat(" out of bounds [0..", concat(len_n.to_string(), ")"))))])
+        } else {
+            (true, idx1)
+        }
+    }
+}
+
+/// Evaluates arbitrary-precision AIR-H integer arithmetic (`h.add`..`h.mod`), arena-wrapping BigInt results and trapping on div0.
+pub fn xaire_eval_h_num_op(op: Val, a: Val, b: Val, astk: Val) -> Val {
+    if ((!numberp(a)) || (!numberp(b))) {
+        (None, vec![sym("trap"), "type", concat(op, ": expected integer operands")])
+    } else if (op == "h.add") {
+        let r = (a + b);
+        (true, (if al_truthy(xaire_fixnum_p(r)) { r } else { xaire_wrap_arena(r, astk) }))
+    } else if (op == "h.sub") {
+        let r = (a - b);
+        (true, (if al_truthy(xaire_fixnum_p(r)) { r } else { xaire_wrap_arena(r, astk) }))
+    } else if (op == "h.mul") {
+        let r = (a * b);
+        (true, (if al_truthy(xaire_fixnum_p(r)) { r } else { xaire_wrap_arena(r, astk) }))
+    } else if (op == "h.div") {
+        if (b == 0) {
+            (None, vec![sym("trap"), "div0", "h.div division by zero"])
+        } else {
+            let r = al_div(a, b);
+            (true, (if al_truthy(xaire_fixnum_p(r)) { r } else { xaire_wrap_arena(r, astk) }))
+        }
+    } else if (op == "h.mod") {
+        if (b == 0) {
+            (None, vec![sym("trap"), "div0", "h.mod division by zero"])
+        } else {
+            let r = al_mod(a, b);
+            (true, (if al_truthy(xaire_fixnum_p(r)) { r } else { xaire_wrap_arena(r, astk) }))
+        }
+    } else {
+        (None, vec![sym("trap"), "user", concat("unknown h num op ", op)])
+    }
+}
+
+/// Evaluates 61-bit wrapping fixnum arithmetic and bitwise/shift-mod-64 ops (`h.fx.*`), trapping on non-fixnums or div0.
+pub fn xaire_eval_h_fx_op(op: Val, a: Val, b: Val) -> Val {
+    if ((!al_truthy(xaire_fixnum_p(a))) || (!al_truthy(xaire_fixnum_p(b)))) {
+        (None, vec![sym("trap"), "type", concat(op, ": expected fixnum operands")])
+    } else if (op == "h.fx.add") {
+        (true, xaire_fx_wrap((a + b)))
+    } else if (op == "h.fx.sub") {
+        (true, xaire_fx_wrap((a - b)))
+    } else if (op == "h.fx.mul") {
+        (true, xaire_fx_wrap((a * b)))
+    } else if (op == "h.fx.div") {
+        if (b == 0) {
+            (None, vec![sym("trap"), "div0", "h.fx.div division by zero"])
+        } else {
+            (true, xaire_fx_wrap(al_div(a, b)))
+        }
+    } else if (op == "h.fx.mod") {
+        if (b == 0) {
+            (None, vec![sym("trap"), "div0", "h.fx.mod division by zero"])
+        } else {
+            (true, xaire_fx_wrap(al_mod(a, b)))
+        }
+    } else if (op == "h.fx.and") {
+        (true, (a & b))
+    } else if (op == "h.fx.or") {
+        (true, (a | b))
+    } else if (op == "h.fx.xor") {
+        (true, (a ^ b))
+    } else if (op == "h.fx.shl") {
+        (true, al_wrap((a << (b & 63))))
+    } else if (op == "h.fx.shr") {
+        (true, (a >> (b & 63)))
+    } else {
+        (None, vec![sym("trap"), "user", concat("unknown h.fx op ", op)])
+    }
+}
+
+/// Evaluates AIR-H identity (`h.eq`/`h.ne`), deep structural (`h.equal`), fixnum (`h.fx.*`), and integer comparisons.
+pub fn xaire_eval_h_cmp(op: Val, a: Val, b: Val, dead_gens: Val, mem: Val) -> Val {
+    if (op == "h.eq") {
+        let res = (if (al_truthy(xaire_tag_head_p(a, sym("xaire-href"))) && al_truthy(xaire_tag_head_p(b, sym("xaire-href")))) { ((nth(1, a) == nth(1, b)) && (nth(2, a) == nth(2, b))) } else { al_eq(a, b) });
+        (true, xaire_mk_b1(res))
+    } else if (op == "h.ne") {
+        let res = (if (al_truthy(xaire_tag_head_p(a, sym("xaire-href"))) && al_truthy(xaire_tag_head_p(b, sym("xaire-href")))) { ((nth(1, a) == nth(1, b)) && (nth(2, a) == nth(2, b))) } else { al_eq(a, b) });
+        (true, xaire_mk_b1((!al_truthy(res))))
+    } else if (op == "h.equal") {
+        let (oke, eqr) = xaire_deep_equal_wl(vec![cons(a, b)], dead_gens, mem);
+        if oke.is_none() {
+            (None, eqr)
+        } else {
+            (true, xaire_mk_b1(eqr))
+        }
+    } else if ((op == "h.fx.eq") || (op == "h.fx.lt") || (op == "h.fx.le") || (op == "h.fx.gt") || (op == "h.fx.ge")) {
+        if ((!al_truthy(xaire_fixnum_p(a))) || (!al_truthy(xaire_fixnum_p(b)))) {
+            (None, vec![sym("trap"), "type", concat(op, ": expected fixnum operands")])
+        } else {
+            (true, xaire_mk_b1((if (op == "h.fx.eq") { (a == b) } else { (if (op == "h.fx.lt") { (a < b) } else { (if (op == "h.fx.le") { (a <= b) } else { (if (op == "h.fx.gt") { (a > b) } else { (if (op == "h.fx.ge") { (a >= b) } else { None }) }) }) }) })))
+        }
+    } else {
+        if ((!numberp(a)) || (!numberp(b))) {
+            (None, vec![sym("trap"), "type", concat(op, ": expected integer operands")])
+        } else {
+            (true, xaire_mk_b1((if (op == "h.num.eq") { (a == b) } else { (if (op == "h.lt") { (a < b) } else { (if (op == "h.le") { (a <= b) } else { (if (op == "h.gt") { (a > b) } else { (if (op == "h.ge") { (a >= b) } else { None }) }) }) }) })))
+        }
+    }
+}
+
+/// Evaluates width-masked AIR-L binary integer ops, including `l.sdiv`/`l.srem` INT64_MIN/-1
+/// edge cases, 128-bit high-half multiplies (`l.mulh`/`l.umulh`), and `l.rotr32`.
+pub fn xaire_eval_l_int2(op: Val, a: Val, b: Val, w: Val) -> Val {
+    if (op == "l.add") {
+        (true, xaire_mk_int_typed((a + b), (if (w == 64) { "i64" } else { concat("i", w.to_string()) })))
+    } else if (op == "l.sub") {
+        (true, xaire_mk_int_typed((a - b), (if (w == 64) { "i64" } else { concat("i", w.to_string()) })))
+    } else if (op == "l.mul") {
+        (true, xaire_mk_int_typed((a * b), (if (w == 64) { "i64" } else { concat("i", w.to_string()) })))
+    } else if (op == "l.and") {
+        (true, xaire_mk_int_typed(xaire_u64_and(a, b), (if (w == 64) { "i64" } else { concat("i", w.to_string()) })))
+    } else if (op == "l.or") {
+        (true, xaire_mk_int_typed(xaire_u64_or(a, b), (if (w == 64) { "i64" } else { concat("i", w.to_string()) })))
+    } else if (op == "l.xor") {
+        (true, xaire_mk_int_typed(xaire_u64_xor(a, b), (if (w == 64) { "i64" } else { concat("i", w.to_string()) })))
+    } else if (op == "l.shl") {
+        let k = al_mod(b, 64);
+        let res = xaire_int_wrap((xaire_uwrap(a, w) * xaire_pow2(k)), w);
+        (true, xaire_mk_i64(res))
+    } else if (op == "l.shr") {
+        let k = al_mod(b, 64);
+        let res = xaire_int_wrap(al_div(xaire_uwrap(a, w), xaire_pow2(k)), w);
+        (true, xaire_mk_i64(res))
+    } else if (op == "l.sar") {
+        let k = al_mod(b, 64);
+        let res = xaire_int_wrap(al_div(xaire_int_wrap(a, w), xaire_pow2(k)), w);
+        (true, xaire_mk_i64(res))
+    } else if (op == "l.sdiv") {
+        let sa = xaire_int_wrap(a, w);
+        let sb = xaire_int_wrap(b, w);
+        let wmin = (0 - xaire_pow2((w - 1)));
+        if (sb == 0) {
+            (None, vec![sym("trap"), "div0", "l.sdiv division by zero"])
+        } else if ((sa == wmin) && (sb == -1)) {
+            (true, xaire_mk_i64(wmin))
+        } else {
+            (true, xaire_mk_i64(xaire_int_wrap(xaire_trunc_div(sa, sb), w)))
+        }
+    } else if (op == "l.srem") {
+        let sa = xaire_int_wrap(a, w);
+        let sb = xaire_int_wrap(b, w);
+        let wmin = (0 - xaire_pow2((w - 1)));
+        if (sb == 0) {
+            (None, vec![sym("trap"), "div0", "l.srem division by zero"])
+        } else if ((sa == wmin) && (sb == -1)) {
+            (true, xaire_mk_i64(0))
+        } else {
+            (true, xaire_mk_i64(xaire_int_wrap(xaire_trunc_rem(sa, sb), w)))
+        }
+    } else if (op == "l.udiv") {
+        let ua = xaire_uwrap(a, w);
+        let ub = xaire_uwrap(b, w);
+        if (ub == 0) {
+            (None, vec![sym("trap"), "div0", "l.udiv division by zero"])
+        } else {
+            (true, xaire_mk_i64(xaire_int_wrap(al_div(ua, ub), w)))
+        }
+    } else if (op == "l.urem") {
+        let ua = xaire_uwrap(a, w);
+        let ub = xaire_uwrap(b, w);
+        if (ub == 0) {
+            (None, vec![sym("trap"), "div0", "l.urem division by zero"])
+        } else {
+            (true, xaire_mk_i64(xaire_int_wrap(al_mod(ua, ub), w)))
+        }
+    } else if (op == "l.mulh") {
+        let prod = (xaire_i64_wrap(a) * xaire_i64_wrap(b));
+        (true, xaire_mk_i64(xaire_i64_wrap(al_div(prod, xaire_u64_mod()))))
+    } else if (op == "l.umulh") {
+        let prod = (xaire_uwrap(a, 64) * xaire_uwrap(b, 64));
+        (true, xaire_mk_i64(xaire_i64_wrap(al_div(prod, xaire_u64_mod()))))
+    } else if (op == "l.rotr32") {
+        (true, xaire_mk_i64(xaire_rotr32(a, b, w)))
+    } else {
+        (None, vec![sym("trap"), "user", concat("unknown l int2 op ", op)])
+    }
+}
+
+/// Maps a host boxed tag-5 value (vec, struct, map, f64, typed vecs, etc.) to its Alien heap header subtag byte.
+pub fn xaire_host_tag5_subtag(dv: Val) -> Val {
+    if vecp(dv) {
+        104
+    } else if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) {
+        let ki = xaire_kind_info(nth(1, dv));
+        if ki.is_none() {
+            104
+        } else {
+            nth(0, ki)
+        }
+    } else if mapp(dv) {
+        168
+    } else if f64p(dv) {
+        216
+    } else if al_truthy(slicep(dv)) {
+        200
+    } else if f64_vecp(dv) {
+        56
+    } else if f32_vecp(dv) {
+        88
+    } else if i64_vecp(dv) {
+        136
+    } else if i32_vecp(dv) {
+        184
+    } else if u8_vecp(dv) {
+        248
+    } else if al_truthy(pidp(dv)) {
+        72
+    } else if al_truthy(futurep(dv)) {
+        176
+    } else {
+        None
+    }
+}
+
+/// Fast-path `l.load*` over host-represented boxed values (pairs, closures, f64, vecs, strings, maps, headers at -5).
+pub fn xaire_host_load_shortcut(op: Val, mty: Val, base: Val, off: Val, dgen: Val) -> Val {
+    if (!((op == "l.load") || (op == "l.load.imm") || (op == "l.load.vol"))) {
+        (None, None)
+    } else {
+        let (okd, dv) = xaire_deref(base, dgen);
+        if okd.is_none() {
+            (sym("err"), dv)
+        } else if (pairp(dv) && (!al_truthy(xaire_raw_p(dv))) && (!al_truthy(xaire_special_val_p(dv)))) {
+            if (off == 7) {
+                (true, head(dv))
+            } else if (off == 15) {
+                (true, tail(dv))
+            } else {
+                (None, None)
+            }
+        } else if al_truthy(xaire_tag_head_p(dv, sym("xaire-clo"))) {
+            if ((off >= 36) && (al_mod((off - 36), 8) == 0)) {
+                let idx = al_div((off - 36), 8);
+                let caps = nth(2, dv);
+                if ((idx >= 0) && (idx < xaire_list_len(caps))) {
+                    (true, nth(idx, caps))
+                } else {
+                    (None, None)
+                }
+            } else {
+                (None, None)
+            }
+        } else if (f64p(dv) && (off == 3)) {
+            (true, xaire_mk_f64(dv))
+        } else if (vecp(dv) && (off == 3)) {
+            (true, xaire_mk_i64(dv.len()))
+        } else if (vecp(dv) && (off >= 11) && (al_mod((off - 11), 8) == 0)) {
+            let idx = al_div((off - 11), 8);
+            if ((idx >= 0) && (idx < dv.len())) {
+                (true, al_vec_ref(dv, idx))
+            } else {
+                (None, None)
+            }
+        } else if (stringp(dv) && (off == 6)) {
+            (true, xaire_mk_i64(dv.len()))
+        } else if (stringp(dv) && (mty == "i8") && (off >= 14)) {
+            let idx = (off - 14);
+            if ((idx >= 0) && (idx < dv.len())) {
+                (true, xaire_mk_int_typed(al_at(dv, idx), "i8"))
+            } else {
+                (None, None)
+            }
+        } else if (mapp(dv) && (off == 3)) {
+            (true, xaire_mk_i64(dv.len()))
+        } else if (mapp(dv) && (off == 11)) {
+            if (dv.len() == 0) {
+                (true, None)
+            } else {
+                (true, vec![sym("xaire-hamt-fallback")])
+            }
+        } else if (al_truthy(xaire_tag_head_p(dv, sym("xaire-hamt-fallback"))) && (off == 3)) {
+            (true, xaire_mk_i64(4294967296))
+        } else if ((!dv.is_none()) && symbolp(dv) && (off == 13)) {
+            (true, xaire_mk_i64(0))
+        } else if (off == -5) {
+            let st5 = xaire_host_tag5_subtag(dv);
+            if st5.is_none() {
+                (None, None)
+            } else {
+                let totb = (if vecp(dv) { (16 + (dv.len() * 8)) } else { (if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) { (if (nth(1, dv) == "vec") { (16 + (xaire_list_len(nth(2, dv)) * 8)) } else { ((1 + xaire_list_len(nth(2, dv))) * 8) }) } else { 16 }) });
+                (true, xaire_mk_i64(((totb * 256) + st5)))
+            }
+        } else {
+            (None, None)
+        }
+    }
+}
+
+/// Fast-path indexed `l.loadx` over host vectors (scale 8, disp 11) and strings (i8, scale 1, disp 14).
+pub fn xaire_host_loadx_shortcut(base: Val, idx: Val, scale: Val, disp: Val, mty: Val, dgen: Val) -> Val {
+    let (okd, dv) = xaire_deref(base, dgen);
+    if okd.is_none() {
+        (sym("err"), dv)
+    } else if (vecp(dv) && (mty == "val") && (scale == 8) && (disp == 11) && (idx >= 0) && (idx < dv.len())) {
+        (true, al_vec_ref(dv, idx))
+    } else if (stringp(dv) && (mty == "i8") && (scale == 1) && (disp == 14) && (idx >= 0) && (idx < dv.len())) {
+        (true, xaire_mk_int_typed(al_at(dv, idx), "i8"))
+    } else {
+        (None, None)
+    }
+}
+
+/// Evaluates 64-bit overflow- and carry/borrow-flagging ops (`l.add.ovf`, `l.sub.ovf`, `l.mul.ovf`, `l.add.c`, `l.sub.c`).
+pub fn xaire_eval_l_ovf(op: Val, a: Val, b: Val) -> Val {
+    let sa = xaire_i64_wrap(a);
+    let sb = xaire_i64_wrap(b);
+    if (op == "l.add.ovf") {
+        let sum_2 = (sa + sb);
+        let res = xaire_i64_wrap(sum_2);
+        (true, vec![xaire_mk_i64(res), xaire_mk_b1((!(sum_2 == res)))])
+    } else if (op == "l.sub.ovf") {
+        let diff = (sa - sb);
+        let res = xaire_i64_wrap(diff);
+        (true, vec![xaire_mk_i64(res), xaire_mk_b1((!(diff == res)))])
+    } else if (op == "l.mul.ovf") {
+        let prod = (sa * sb);
+        let res = xaire_i64_wrap(prod);
+        (true, vec![xaire_mk_i64(res), xaire_mk_b1((!(prod == res)))])
+    } else if (op == "l.add.c") {
+        let ua = xaire_uwrap(a, 64);
+        let ub = xaire_uwrap(b, 64);
+        let usum = (ua + ub);
+        let carry = (usum >= xaire_u64_mod());
+        (true, vec![xaire_mk_i64(xaire_i64_wrap(usum)), xaire_mk_b1(carry)])
+    } else if (op == "l.sub.c") {
+        let ua = xaire_uwrap(a, 64);
+        let ub = xaire_uwrap(b, 64);
+        let borrow = (ua < ub);
+        (true, vec![xaire_mk_i64(xaire_i64_wrap((ua - ub))), xaire_mk_b1(borrow)])
+    } else {
+        (None, vec![sym("trap"), "user", concat("unknown ovf op ", op)])
+    }
+}
+
+/// Evaluates signed and unsigned 64-bit AIR-L integer comparisons (`l.eq`..`l.uge`) returning a `b1`.
+pub fn xaire_eval_l_cmp(op: Val, a: Val, b: Val) -> Val {
+    let sa = xaire_i64_wrap(a);
+    let sb = xaire_i64_wrap(b);
+    let ua = xaire_uwrap(a, 64);
+    let ub = xaire_uwrap(b, 64);
+    xaire_mk_b1((if (op == "l.eq") { (ua == ub) } else { (if (op == "l.ne") { (!(ua == ub)) } else { (if (op == "l.lt") { (sa < sb) } else { (if (op == "l.le") { (sa <= sb) } else { (if (op == "l.gt") { (sa > sb) } else { (if (op == "l.ge") { (sa >= sb) } else { (if (op == "l.ult") { (ua < ub) } else { (if (op == "l.ule") { (ua <= ub) } else { (if (op == "l.ugt") { (ua > ub) } else { (if (op == "l.uge") { (ua >= ub) } else { None }) }) }) }) }) }) }) }) }) }))
+}
+
+/// Evaluates AIR-L scalar IEEE-754 f64/f32 arithmetic, sqrt, exact FMA, and float/int conversions with INT64_MIN sentinel.
+pub fn xaire_eval_l_float(op: Val, args: Val, d0ty: Val) -> Val {
+    let is_f32 = (d0ty == "f32");
+    if (op == "l.fadd") {
+        if (xaire_list_len(args) < 2) {
+            (None, vec![sym("trap"), "arity", "l.fadd expects 2 args"])
+        } else {
+            let (ok1, a) = xaire_req_f64(nth(0, args), op);
+            if ok1.is_none() {
+                (None, a)
+            } else {
+                let (ok2, b) = xaire_req_f64(nth(1, args), op);
+                if ok2.is_none() {
+                    (None, b)
+                } else {
+                    let r = (a + b);
+                    (true, xaire_mk_f64((if al_truthy(is_f32) { xaire_round_f32(r) } else { r })))
+                }
+            }
+        }
+    } else if (op == "l.fsub") {
+        if (xaire_list_len(args) < 2) {
+            (None, vec![sym("trap"), "arity", "l.fsub expects 2 args"])
+        } else {
+            let (ok1, a) = xaire_req_f64(nth(0, args), op);
+            if ok1.is_none() {
+                (None, a)
+            } else {
+                let (ok2, b) = xaire_req_f64(nth(1, args), op);
+                if ok2.is_none() {
+                    (None, b)
+                } else {
+                    let r = (a - b);
+                    (true, xaire_mk_f64((if al_truthy(is_f32) { xaire_round_f32(r) } else { r })))
+                }
+            }
+        }
+    } else if (op == "l.fmul") {
+        if (xaire_list_len(args) < 2) {
+            (None, vec![sym("trap"), "arity", "l.fmul expects 2 args"])
+        } else {
+            let (ok1, a) = xaire_req_f64(nth(0, args), op);
+            if ok1.is_none() {
+                (None, a)
+            } else {
+                let (ok2, b) = xaire_req_f64(nth(1, args), op);
+                if ok2.is_none() {
+                    (None, b)
+                } else {
+                    let r = (a * b);
+                    (true, xaire_mk_f64((if al_truthy(is_f32) { xaire_round_f32(r) } else { r })))
+                }
+            }
+        }
+    } else if (op == "l.fdiv") {
+        if (xaire_list_len(args) < 2) {
+            (None, vec![sym("trap"), "arity", "l.fdiv expects 2 args"])
+        } else {
+            let (ok1, a) = xaire_req_f64(nth(0, args), op);
+            if ok1.is_none() {
+                (None, a)
+            } else {
+                let (ok2, b) = xaire_req_f64(nth(1, args), op);
+                if ok2.is_none() {
+                    (None, b)
+                } else {
+                    let r = (a / b);
+                    (true, xaire_mk_f64((if al_truthy(is_f32) { xaire_round_f32(r) } else { r })))
+                }
+            }
+        }
+    } else if (op == "l.fsqrt") {
+        if (xaire_list_len(args) < 1) {
+            (None, vec![sym("trap"), "arity", "l.fsqrt expects 1 arg"])
+        } else {
+            let (ok1, a) = xaire_req_f64(nth(0, args), op);
+            if ok1.is_none() {
+                (None, a)
+            } else {
+                let r = f64sqrt(a);
+                (true, xaire_mk_f64((if al_truthy(is_f32) { xaire_round_f32(r) } else { r })))
+            }
+        }
+    } else if (op == "l.fma") {
+        if (xaire_list_len(args) < 3) {
+            (None, vec![sym("trap"), "arity", "l.fma expects 3 args"])
+        } else {
+            let (ok1, a) = xaire_req_f64(nth(0, args), op);
+            if ok1.is_none() {
+                (None, a)
+            } else {
+                let (ok2, b) = xaire_req_f64(nth(1, args), op);
+                if ok2.is_none() {
+                    (None, b)
+                } else {
+                    let (ok3, c) = xaire_req_f64(nth(2, args), op);
+                    if ok3.is_none() {
+                        (None, c)
+                    } else {
+                        let r = (if al_truthy(is_f32) { xaire_f32_fma(a, b, c) } else { xaire_f64_fma(a, b, c) });
+                        (true, xaire_mk_f64(r))
+                    }
+                }
+            }
+        }
+    } else if (op == "l.cvt.i64.f64") {
+        if (xaire_list_len(args) < 1) {
+            (None, vec![sym("trap"), "arity", "l.cvt.i64.f64 expects 1 arg"])
+        } else {
+            let (ok1, a) = xaire_req_f64(nth(0, args), op);
+            if ok1.is_none() {
+                (None, a)
+            } else {
+                (true, xaire_mk_i64(xaire_cvt_f64_to_i64(a)))
+            }
+        }
+    } else if (op == "l.cvt.f64.i64") {
+        if (xaire_list_len(args) < 1) {
+            (None, vec![sym("trap"), "arity", "l.cvt.f64.i64 expects 1 arg"])
+        } else {
+            let (ok1, a) = xaire_req_int(nth(0, args), op);
+            if ok1.is_none() {
+                (None, a)
+            } else {
+                (true, xaire_mk_f64(f64(xaire_i64_wrap(a))))
+            }
+        }
+    } else if (op == "l.cvt.f32.f64") {
+        if (xaire_list_len(args) < 1) {
+            (None, vec![sym("trap"), "arity", "l.cvt.f32.f64 expects 1 arg"])
+        } else {
+            let (ok1, a) = xaire_req_f64(nth(0, args), op);
+            if ok1.is_none() {
+                (None, a)
+            } else {
+                (true, xaire_mk_f64(xaire_round_f32(a)))
+            }
+        }
+    } else if (op == "l.cvt.f64.f32") {
+        if (xaire_list_len(args) < 1) {
+            (None, vec![sym("trap"), "arity", "l.cvt.f64.f32 expects 1 arg"])
+        } else {
+            let (ok1, a) = xaire_req_f64(nth(0, args), op);
+            if ok1.is_none() {
+                (None, a)
+            } else {
+                (true, xaire_mk_f64(a))
+            }
+        }
+    } else {
+        (None, vec![sym("trap"), "user", concat("unknown float op ", op)])
+    }
+}
+
+/// SIMD helpers (float lanes stored as raw bits u64/u32)
+/// Decodes a raw binary32 or binary64 SIMD lane bit pattern into a host f64.
+pub fn xaire_simd_lane_to_f64(ety: Val, bits: Val) -> Val {
+    if (ety == "f32") {
+        xaire_bits32_to_f64(bits)
+    } else {
+        xaire_bits_to_f64(bits)
+    }
+}
+
+/// Encodes a host f64 into a raw binary32 or binary64 SIMD lane bit pattern.
+pub fn xaire_simd_f64_to_lane(ety: Val, fv: Val) -> Val {
+    if (ety == "f32") {
+        xaire_f64_to_bits32(fv)
+    } else {
+        xaire_f64_to_bits(fv)
+    }
+}
+
+/// Computes single-lane SIMD addition with binary32/binary64 float rounding or width-masked integer wrap.
+pub fn xaire_simd_lane_add(ety: Val, a: Val, b: Val) -> Val {
+    if ((ety == "f64") || (ety == "f32")) {
+        let fa = xaire_simd_lane_to_f64(ety, a);
+        let fb = xaire_simd_lane_to_f64(ety, b);
+        xaire_simd_f64_to_lane(ety, {
+    let r = (fa + fb);
+    if (ety == "f32") {
+        xaire_round_f32(r)
+    } else {
+        r
+    }
+})
+    } else {
+        xaire_int_wrap((a + b), xaire_type_bits(ety))
+    }
+}
+
+/// Computes single-lane SIMD multiplication with binary32/binary64 float rounding or width-masked integer wrap.
+pub fn xaire_simd_lane_mul(ety: Val, a: Val, b: Val) -> Val {
+    if ((ety == "f64") || (ety == "f32")) {
+        let fa = xaire_simd_lane_to_f64(ety, a);
+        let fb = xaire_simd_lane_to_f64(ety, b);
+        xaire_simd_f64_to_lane(ety, {
+    let r = (fa * fb);
+    if (ety == "f32") {
+        xaire_round_f32(r)
+    } else {
+        r
+    }
+})
+    } else {
+        xaire_int_wrap((a * b), xaire_type_bits(ety))
+    }
+}
+
+/// Computes single-lane SIMD fused multiply-add using exact single-rounding FMA for floats or wrapped int math.
+pub fn xaire_simd_lane_fma(ety: Val, a: Val, b: Val, c: Val) -> Val {
+    if ((ety == "f64") || (ety == "f32")) {
+        let fa = xaire_simd_lane_to_f64(ety, a);
+        let fb = xaire_simd_lane_to_f64(ety, b);
+        let fc = xaire_simd_lane_to_f64(ety, c);
+        xaire_simd_f64_to_lane(ety, (if (ety == "f32") { xaire_f32_fma(fa, fb, fc) } else { xaire_f64_fma(fa, fb, fc) }))
+    } else {
+        xaire_int_wrap(((a * b) + c), xaire_type_bits(ety))
+    }
+}
+
+/// Computes single-lane SIMD equality mask (all-ones bitmask on equal non-NaN lanes, 0 otherwise).
+pub fn xaire_simd_lane_cmpeq(ety: Val, a: Val, b: Val) -> Val {
+    if ((ety == "f64") || (ety == "f32")) {
+        let fa = xaire_simd_lane_to_f64(ety, a);
+        let fb = xaire_simd_lane_to_f64(ety, b);
+        let eqp = ((fa == fa) && ((fb == fb) && (fa == fb)));
+        if al_truthy(eqp) {
+            if (ety == "f32") {
+                4294967295
+            } else {
+                bigint("18446744073709551615")
+            }
+        } else {
+            0
+        }
+    } else if (a == b) {
+        -1
+    } else {
+        0
+    }
+}
+
+/// Applies a binary lane op (`v.add`, `v.mul`, `v.cmpeq`) pairwise across two SIMD lane lists.
+pub fn xaire_simd_map2(op: Val, ety: Val, xs: Val, ys: Val, acc: Val) -> Val {
+    if (xs.is_none() || ys.is_none()) {
+        reverse(acc)
+    } else {
+        let a = head(xs);
+        let b = head(ys);
+        let r = (if (op == "v.add") { xaire_simd_lane_add(ety, a, b) } else { (if (op == "v.mul") { xaire_simd_lane_mul(ety, a, b) } else { xaire_simd_lane_cmpeq(ety, a, b) }) });
+        xaire_simd_map2(op, ety, tail(xs), tail(ys), cons(r, acc))
+    }
+}
+
+/// Applies `xaire-simd-lane-fma` element-wise across three SIMD lane lists for `v.fma`.
+pub fn xaire_simd_map3(ety: Val, xs: Val, ys: Val, zs: Val, acc: Val) -> Val {
+    if (xs.is_none() || ys.is_none() || zs.is_none()) {
+        reverse(acc)
+    } else {
+        xaire_simd_map3(ety, tail(xs), tail(ys), tail(zs), cons(xaire_simd_lane_fma(ety, head(xs), head(ys), head(zs)), acc))
+    }
+}
+
+/// Builds a lane list of length n filled with a single broadcast scalar value.
+pub fn xaire_simd_bcast_loop(n: Val, v: Val, acc: Val) -> Val {
+    if (n <= 0) {
+        acc
+    } else {
+        xaire_simd_bcast_loop((n - 1), v, cons(v, acc))
+    }
+}
+
+/// Loads n contiguous little-endian SIMD lanes from virtual memory (keeping float lanes as raw bits).
+pub fn xaire_simd_load_loop(mem: Val, addr: Val, ety: Val, eb: Val, i: Val, n: Val, acc: Val) -> Val {
+    if (i >= n) {
+        reverse(acc)
+    } else {
+        let raw = (if (ety == "f64") { xaire_read_bytes_le_loop(mem, (addr + (i * eb)), 0, 8, 0) } else { (if (ety == "f32") { xaire_read_bytes_le_loop(mem, (addr + (i * eb)), 0, 4, 0) } else { xaire_unwrap_int(xaire_mem_load(mem, (addr + (i * eb)), ety)) }) });
+        xaire_simd_load_loop(mem, addr, ety, eb, al_wrap((i + 1)), n, cons(raw, acc))
+    }
+}
+
+/// Stores SIMD lane values contiguously into virtual memory in little-endian element order.
+pub fn xaire_simd_store_loop(mem: Val, addr: Val, ety: Val, eb: Val, elems: Val, i: Val) -> Val {
+    if elems.is_none() {
+        mem
+    } else {
+        let nm = (if (ety == "f64") { xaire_write_bytes_le_loop(mem, (addr + (i * eb)), head(elems), 0, 8) } else { (if (ety == "f32") { xaire_write_bytes_le_loop(mem, (addr + (i * eb)), head(elems), 0, 4) } else { xaire_mem_store(mem, (addr + (i * eb)), ety, xaire_mk_i64(head(elems))) }) });
+        xaire_simd_store_loop(nm, addr, ety, eb, tail(elems), al_wrap((i + 1)))
+    }
+}
+
+/// Packs the sign/MSB bit of each SIMD lane into an integer bitmask for `v.movemask`.
+pub fn xaire_simd_movemask_loop(ety: Val, elems: Val, bit: Val, acc: Val) -> Val {
+    if elems.is_none() {
+        acc
+    } else {
+        let el = head(elems);
+        let msb = (if (ety == "f64") { (xaire_uwrap(el, 64) >= xaire_i64_half()) } else { (if (ety == "f32") { (xaire_uwrap(el, 32) >= 2147483648) } else { (xaire_int_wrap(el, xaire_type_bits(ety)) < 0) }) });
+        xaire_simd_movemask_loop(ety, tail(elems), (bit * 2), (if al_truthy(msb) { (acc + bit) } else { acc }))
+    }
+}
+
+/// Horizontally reduces SIMD lanes via add, mul, min, max, and, or, or xor for `v.reduce`.
+pub fn xaire_simd_reduce_loop(rop: Val, ety: Val, elems: Val, acc: Val) -> Val {
+    if elems.is_none() {
+        acc
+    } else {
+        let raw = head(elems);
+        let is_fl = ((ety == "f64") || (ety == "f32"));
+        let x = (if al_truthy(is_fl) { xaire_simd_lane_to_f64(ety, raw) } else { raw });
+        let nxt = (if (rop == "mul") { (if al_truthy(is_fl) { {
+    let r = (acc * x);
+    if (ety == "f32") {
+        xaire_round_f32(r)
+    } else {
+        r
+    }
+} } else { xaire_int_wrap((acc * x), xaire_type_bits(ety)) }) } else { (if (rop == "min") { (if al_truthy(is_fl) { (if (x < acc) { x } else { acc }) } else { (if (x < acc) { x } else { acc }) }) } else { (if (rop == "max") { (if al_truthy(is_fl) { (if (x > acc) { x } else { acc }) } else { (if (x > acc) { x } else { acc }) }) } else { (if (rop == "and") { xaire_int_wrap(xaire_u64_and(acc, x), xaire_type_bits(ety)) } else { (if (rop == "or") { xaire_int_wrap(xaire_u64_or(acc, x), xaire_type_bits(ety)) } else { (if (rop == "xor") { xaire_int_wrap(xaire_u64_xor(acc, x), xaire_type_bits(ety)) } else { (if al_truthy(is_fl) { {
+    let r = (acc + x);
+    if (ety == "f32") {
+        xaire_round_f32(r)
+    } else {
+        r
+    }
+} } else { xaire_int_wrap((acc + x), xaire_type_bits(ety)) }) }) }) }) }) }) });
+        xaire_simd_reduce_loop(rop, ety, tail(elems), nxt)
+    }
+}
+
+/// Models baseline x86-64 ISA capabilities reported by `l.cpu.has` (avx2, fma, sse2, sse4.2, lzcnt, tzcnt, popcnt, bmi1/2).
+pub fn xaire_cpu_has_p(feat: Val) -> Val {
+    let f = string_downcase(feat);
+    ((f == "avx2") || ((f == "fma") || ((f == "sse2") || ((f == "sse4.2") || ((f == "lzcnt") || ((f == "tzcnt") || ((f == "popcnt") || ((f == "bmi1") || (f == "bmi2")))))))))
+}
+
+/// Separates an optional leading `imm-type` operand from the remaining instruction operands.
+pub fn xaire_extract_mty_and_rest(args: Val, default_ty: Val) -> Val {
+    if (pairp(args) && al_eq(head(head(args)), sym("imm-type"))) {
+        cons(nth(1, head(args)), tail(args))
+    } else {
+        cons(default_ty, args)
+    }
+}
+
+/// Performs width- and representation-exact equality comparison for atomic `l.cas` (bitwise for floats, width-masked for ints).
+pub fn xaire_cas_eq_p(mty: Val, cur: Val, expv: Val) -> Val {
+    if (mty == "val") {
+        if (al_truthy(xaire_tag_head_p(cur, sym("xaire-href"))) && al_truthy(xaire_tag_head_p(expv, sym("xaire-href")))) {
+            ((nth(1, cur) == nth(1, expv)) && (nth(2, cur) == nth(2, expv)))
+        } else {
+            al_eq(cur, expv)
+        }
+    } else if (mty == "f64") {
+        let fc = xaire_unwrap_f64(cur);
+        let fe = xaire_unwrap_f64(expv);
+        (f64p(fc) && (f64p(fe) && (xaire_f64_to_bits(fc) == xaire_f64_to_bits(fe))))
+    } else if (mty == "f32") {
+        let fc = xaire_unwrap_f64(cur);
+        let fe = xaire_unwrap_f64(expv);
+        (f64p(fc) && (f64p(fe) && (xaire_f64_to_bits32(fc) == xaire_f64_to_bits32(fe))))
+    } else if (mty == "b1") {
+        (xaire_b1_true_p(cur) == xaire_b1_true_p(expv))
+    } else {
+        let w = xaire_type_bits(mty);
+        let ic = xaire_unwrap_int(cur);
+        let ie = xaire_unwrap_int(expv);
+        (numberp(ic) && (numberp(ie) && (xaire_uwrap(ic, w) == xaire_uwrap(ie, w))))
+    }
+}
+
+/// Executes AIR-L memory, heap allocation, tagging, atomic RMW/alignment, memcpy/memset (fuel-charged), and TC slot ops.
+pub fn xaire_eval_l_mem(inst: Val, st: Val) -> Val {
+    let op = nth(2, inst);
+    let args = nth(3, inst);
+    let dsts = nth(1, inst);
+    let facts = nth(4, inst);
+    let d0ty = (if pairp(dsts) { nth(1, head(dsts)) } else { "i64" });
+    let fn_ = xaire_st_fn(st);
+    let blk = xaire_st_blk(st);
+    let pc = xaire_st_pc(st);
+    let env = xaire_st_env(st);
+    let vt = nth(6, fn_);
+    let dgen = xaire_st_dgen(st);
+    let agen = xaire_st_agen(st);
+    let asize = xaire_st_asize(st);
+    let mem = xaire_st_mem(st);
+    let hp = xaire_st_hp(st);
+    let tc = xaire_st_tc(st);
+    let chkf = xaire_st_chkf(st);
+    let mdata = xaire_st_data(st);
+    if ((op == "l.alloc") || (op == "l.alloc.fill")) {
+        let need = (if (op == "l.alloc.fill") { 3 } else { 2 });
+        if (xaire_list_len(args) < need) {
+            (None, vec![sym("trap"), "arity", concat(op, " missing args")])
+        } else {
+            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let (ok1, sz) = xaire_req_int(nth(0, vals), op);
+                if ok1.is_none() {
+                    (None, sz)
+                } else {
+                    let (ok2, hdr) = xaire_req_int(nth(1, vals), op);
+                    if ok2.is_none() {
+                        (None, hdr)
+                    } else if (sz < 0) {
+                        (None, vec![sym("trap"), "bounds", "l.alloc negative size"])
+                    } else {
+                        let asz = {
+    let a = (al_div((sz + 7), 8) * 8);
+    if (a < 8) {
+        8
+    } else {
+        a
+    }
+};
+                        let words = al_div(asz, 8);
+                        let fcost = (if (op == "l.alloc.fill") { (1 + words) } else { 1 });
+                        if ((xaire_st_fuel(st) - fcost) < 0) {
+                            (None, vec![sym("trap"), "fuel", concat(op, " fuel limit exhausted")])
+                        } else {
+                            let base = hp;
+                            let nhp = (hp + asz);
+                            let m1 = xaire_mem_store(mem, base, "i64", xaire_mk_i64(hdr));
+                            let m2 = (if (op == "l.alloc.fill") { xaire_alloc_fill_loop(m1, base, 8, asz, nth(2, vals)) } else { m1 });
+                            let agen1 = (if xaire_st_astk(st).is_none() { agen } else { xaire_record_alloc_gen(agen, base, 0, asz, head(head(xaire_st_astk(st)))) });
+                            let asize1 = map_put(asize, base, asz);
+                            let res = xaire_mk_ptr(base);
+                            let (ok3, nenv) = xaire_bind_dsts_loop(dsts, vec![res], env, facts, chkf, dgen, m2, nth(1, fn_));
+                            if ok3.is_none() {
+                                (None, nenv)
+                            } else {
+                                (true, xaire_st_with_mem(st, al_wrap((pc + 1)), nenv, agen1, m2, nhp, tc, fcost, asize1))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if (op == "l.tag") {
+        if (xaire_list_len(args) < 2) {
+            (None, vec![sym("trap"), "arity", "l.tag expects 2 args"])
+        } else {
+            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let (okb, addr) = xaire_base_addr(nth(0, vals), dgen, agen);
+                if okb.is_none() {
+                    (None, addr)
+                } else {
+                    let tg = xaire_unwrap_int(nth(1, vals));
+                    if (tg.is_none() || (tg < 0) || (tg > 7)) {
+                        (None, vec![sym("trap"), "bounds", "l.tag invalid tag"])
+                    } else {
+                        let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![xaire_mk_href(addr, tg)], env, facts, chkf, dgen, mem, nth(1, fn_));
+                        if ok2.is_none() {
+                            (None, nenv)
+                        } else {
+                            (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                        }
+                    }
+                }
+            }
+        }
+    } else if (op == "l.addr") {
+        if (xaire_list_len(args) < 1) {
+            (None, vec![sym("trap"), "arity", "l.addr expects 1 arg"])
+        } else {
+            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let v0 = nth(0, vals);
+                let (okd, dv) = xaire_deref(v0, dgen);
+                if okd.is_none() {
+                    (None, dv)
+                } else {
+                    let addr = (if al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) { nth(1, dv) } else { (if al_truthy(xaire_tag_head_p(dv, sym("xaire-ptr"))) { {
+    let p = nth(1, dv);
+    (p - al_mod(p, 8))
+} } else { (if dv.is_none() { 0 } else { (if al_truthy(xaire_fixnum_p(dv)) { xaire_uwrap((dv * 8), 64) } else { 0 }) }) }) });
+                    let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![xaire_mk_ptr(addr)], env, facts, chkf, dgen, mem, nth(1, fn_));
+                    if ok2.is_none() {
+                        (None, nenv)
+                    } else {
+                        (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                    }
+                }
+            }
+        }
+    } else if ((op == "l.load") || (op == "l.load.imm") || (op == "l.load.vol") || (op == "l.load.acq") || (op == "l.load.sc")) {
+        let mr = xaire_extract_mty_and_rest(args, d0ty);
+        let mty = head(mr);
+        let rem = tail(mr);
+        if (xaire_list_len(rem) < 2) {
+            (None, vec![sym("trap"), "arity", concat(op, " expects base and off")])
+        } else {
+            let (ok, vals) = xaire_eval_ops_loop(rem, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let (oko, off) = xaire_req_int(nth(1, vals), op);
+                if oko.is_none() {
+                    (None, off)
+                } else {
+                    let (okh, hres) = xaire_host_load_shortcut(op, mty, nth(0, vals), off, dgen);
+                    if al_eq(okh, sym("err")) {
+                        (None, hres)
+                    } else if (!okh.is_none()) {
+                        let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![hres], env, facts, chkf, dgen, mem, nth(1, fn_));
+                        if ok2.is_none() {
+                            (None, nenv)
+                        } else {
+                            (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                        }
+                    } else {
+                        let (okb, baddr) = xaire_base_addr(nth(0, vals), dgen, agen);
+                        if okb.is_none() {
+                            (None, baddr)
+                        } else {
+                            let eff = (baddr + off);
+                            let w = xaire_type_bytes(mty);
+                            let is_atom = ((op == "l.load.acq") || (op == "l.load.sc"));
+                            let (okl, eff1) = xaire_check_addr_live(eff, dgen, agen);
+                            if okl.is_none() {
+                                (None, eff1)
+                            } else if (al_truthy(is_atom) && (!(al_mod(eff, w) == 0))) {
+                                (None, vec![sym("trap"), "bounds", concat(op, ": unaligned atomic access")])
+                            } else {
+                                let res = xaire_mem_load(mem, eff, mty);
+                                let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![res], env, facts, chkf, dgen, mem, nth(1, fn_));
+                                if ok2.is_none() {
+                                    (None, nenv)
+                                } else {
+                                    (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if ((op == "l.store") || (op == "l.store.rel") || (op == "l.store.sc") || (op == "l.store.wb")) {
+        let mr = xaire_extract_mty_and_rest(args, (if (op == "l.store.wb") { "val" } else { None }));
+        let mty0 = head(mr);
+        let rem = tail(mr);
+        if (xaire_list_len(rem) < 3) {
+            (None, vec![sym("trap"), "arity", concat(op, " expects base, off, val")])
+        } else {
+            let (ok, vals) = xaire_eval_ops_loop(rem, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let mty = (if mty0.is_none() { xaire_op_val_type(nth(2, rem), vt) } else { mty0 });
+                let (okb, baddr) = xaire_base_addr(nth(0, vals), dgen, agen);
+                if okb.is_none() {
+                    (None, baddr)
+                } else {
+                    let (oko, off) = xaire_req_int(nth(1, vals), op);
+                    if oko.is_none() {
+                        (None, off)
+                    } else {
+                        let eff = (baddr + off);
+                        let w = xaire_type_bytes(mty);
+                        let is_atom = ((op == "l.store.rel") || (op == "l.store.sc"));
+                        let (okl, eff1) = xaire_check_addr_live(eff, dgen, agen);
+                        if okl.is_none() {
+                            (None, eff1)
+                        } else if (al_truthy(is_atom) && (!(al_mod(eff, w) == 0))) {
+                            (None, vec![sym("trap"), "bounds", concat(op, ": unaligned atomic access")])
+                        } else {
+                            let (oks, nm) = xaire_mem_store_safe(mem, eff, mty, nth(2, vals), op);
+                            if oks.is_none() {
+                                (None, nm)
+                            } else {
+                                (true, xaire_st_with_mem(st, al_wrap((pc + 1)), env, agen, nm, hp, tc, 1, asize))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if (op == "l.loadx") {
+        let mr = xaire_extract_mty_and_rest(args, d0ty);
+        let mty = head(mr);
+        let rem = tail(mr);
+        if (xaire_list_len(rem) < 2) {
+            (None, vec![sym("trap"), "arity", "l.loadx expects base and idx"])
+        } else {
+            let (ok, vals) = xaire_eval_ops_loop(rem, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let (oki, idx) = xaire_req_int(nth(1, vals), op);
+                if oki.is_none() {
+                    (None, idx)
+                } else {
+                    let scale = (if (xaire_list_len(vals) >= 3) { xaire_unwrap_int(nth(2, vals)) } else { 8 });
+                    let disp = (if (xaire_list_len(vals) >= 4) { xaire_unwrap_int(nth(3, vals)) } else { 0 });
+                    if (scale.is_none() || disp.is_none()) {
+                        (None, vec![sym("trap"), "type", "l.loadx scale/disp must be integer"])
+                    } else {
+                        let (okh, hres) = xaire_host_loadx_shortcut(nth(0, vals), idx, scale, disp, mty, dgen);
+                        if al_eq(okh, sym("err")) {
+                            (None, hres)
+                        } else if (!okh.is_none()) {
+                            let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![hres], env, facts, chkf, dgen, mem, nth(1, fn_));
+                            if ok2.is_none() {
+                                (None, nenv)
+                            } else {
+                                (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                            }
+                        } else {
+                            let (okb, baddr) = xaire_base_addr(nth(0, vals), dgen, agen);
+                            if okb.is_none() {
+                                (None, baddr)
+                            } else {
+                                let eff = (baddr + ((idx * scale) + disp));
+                                let (okl, eff1) = xaire_check_addr_live(eff, dgen, agen);
+                                if okl.is_none() {
+                                    (None, eff1)
+                                } else {
+                                    let res = xaire_mem_load(mem, eff, mty);
+                                    let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![res], env, facts, chkf, dgen, mem, nth(1, fn_));
+                                    if ok2.is_none() {
+                                        (None, nenv)
+                                    } else {
+                                        (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if (op == "l.storex") {
+        let mr = xaire_extract_mty_and_rest(args, None);
+        let mty0 = head(mr);
+        let rem = tail(mr);
+        if (xaire_list_len(rem) < 3) {
+            (None, vec![sym("trap"), "arity", "l.storex expects base, idx, val"])
+        } else {
+            let (ok, vals) = xaire_eval_ops_loop(rem, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let (okb, baddr) = xaire_base_addr(nth(0, vals), dgen, agen);
+                if okb.is_none() {
+                    (None, baddr)
+                } else {
+                    let (oki, idx) = xaire_req_int(nth(1, vals), op);
+                    if oki.is_none() {
+                        (None, idx)
+                    } else {
+                        let nvals = xaire_list_len(vals);
+                        let scale = (if (nvals >= 4) { xaire_unwrap_int(nth(2, vals)) } else { 8 });
+                        let disp = (if (nvals >= 5) { xaire_unwrap_int(nth(3, vals)) } else { 0 });
+                        let sval = head(reverse(vals));
+                        let mty = (if mty0.is_none() { xaire_op_val_type(head(reverse(rem)), vt) } else { mty0 });
+                        if (scale.is_none() || disp.is_none()) {
+                            (None, vec![sym("trap"), "type", "l.storex scale/disp must be integer"])
+                        } else {
+                            let eff = (baddr + ((idx * scale) + disp));
+                            let (okl, eff1) = xaire_check_addr_live(eff, dgen, agen);
+                            if okl.is_none() {
+                                (None, eff1)
+                            } else {
+                                let (oks, nm) = xaire_mem_store_safe(mem, eff, mty, sval, op);
+                                if oks.is_none() {
+                                    (None, nm)
+                                } else {
+                                    (true, xaire_st_with_mem(st, al_wrap((pc + 1)), env, agen, nm, hp, tc, 1, asize))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if (op == "l.cas") {
+        let mr = xaire_extract_mty_and_rest(args, d0ty);
+        let mty = head(mr);
+        let rem = tail(mr);
+        if (xaire_list_len(rem) < 4) {
+            (None, vec![sym("trap"), "arity", "l.cas expects base, off, old, new"])
+        } else {
+            let (ok, vals) = xaire_eval_ops_loop(rem, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let (okb, baddr) = xaire_base_addr(nth(0, vals), dgen, agen);
+                if okb.is_none() {
+                    (None, baddr)
+                } else {
+                    let (oko, off) = xaire_req_int(nth(1, vals), op);
+                    if oko.is_none() {
+                        (None, off)
+                    } else {
+                        let eff = (baddr + off);
+                        let w = xaire_type_bytes(mty);
+                        let (okl, eff1) = xaire_check_addr_live(eff, dgen, agen);
+                        if okl.is_none() {
+                            (None, eff1)
+                        } else if (!(al_mod(eff, w) == 0)) {
+                            (None, vec![sym("trap"), "bounds", "l.cas: unaligned atomic access"])
+                        } else {
+                            let cur = xaire_mem_load(mem, eff, mty);
+                            let expv = nth(2, vals);
+                            let newv = nth(3, vals);
+                            let eqp = xaire_cas_eq_p(mty, cur, expv);
+                            let (oks, nm) = (if al_truthy(eqp) { xaire_mem_store_safe(mem, eff, mty, newv, op) } else { (true, mem) });
+                            if oks.is_none() {
+                                (None, nm)
+                            } else {
+                                let res = (if (xaire_list_len(dsts) == 2) { vec![cur, xaire_mk_b1(eqp)] } else { vec![cur] });
+                                let (ok2, nenv) = xaire_bind_dsts_loop(dsts, res, env, facts, chkf, dgen, nm, nth(1, fn_));
+                                if ok2.is_none() {
+                                    (None, nenv)
+                                } else {
+                                    (true, xaire_st_with_mem(st, al_wrap((pc + 1)), nenv, agen, nm, hp, tc, 1, asize))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if ((op == "l.xchg") || (op == "l.xadd")) {
+        let mr = xaire_extract_mty_and_rest(args, d0ty);
+        let mty = head(mr);
+        let rem = tail(mr);
+        if (xaire_list_len(rem) < 3) {
+            (None, vec![sym("trap"), "arity", concat(op, " expects base, off, val")])
+        } else {
+            let (ok, vals) = xaire_eval_ops_loop(rem, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let (okb, baddr) = xaire_base_addr(nth(0, vals), dgen, agen);
+                if okb.is_none() {
+                    (None, baddr)
+                } else {
+                    let (oko, off) = xaire_req_int(nth(1, vals), op);
+                    if oko.is_none() {
+                        (None, off)
+                    } else {
+                        let eff = (baddr + off);
+                        let w = xaire_type_bytes(mty);
+                        let (okl, eff1) = xaire_check_addr_live(eff, dgen, agen);
+                        if okl.is_none() {
+                            (None, eff1)
+                        } else if (!(al_mod(eff, w) == 0)) {
+                            (None, vec![sym("trap"), "bounds", concat(op, ": unaligned atomic access")])
+                        } else if (op == "l.xchg") {
+                            let cur = xaire_mem_load(mem, eff, mty);
+                            let arg = nth(2, vals);
+                            let (oks, nm) = xaire_mem_store_safe(mem, eff, mty, arg, op);
+                            if oks.is_none() {
+                                (None, nm)
+                            } else {
+                                let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![cur], env, facts, chkf, dgen, nm, nth(1, fn_));
+                                if ok2.is_none() {
+                                    (None, nenv)
+                                } else {
+                                    (true, xaire_st_with_mem(st, al_wrap((pc + 1)), nenv, agen, nm, hp, tc, 1, asize))
+                                }
+                            }
+                        } else {
+                            let cur = xaire_mem_load(mem, eff, mty);
+                            let arg = nth(2, vals);
+                            let (oka, ia) = xaire_req_int(arg, op);
+                            if oka.is_none() {
+                                (None, ia)
+                            } else {
+                                let ic = xaire_unwrap_int(cur);
+                                let newv = xaire_mk_int_typed(((if numberp(ic) { ic } else { 0 }) + ia), mty);
+                                let (oks, nm) = xaire_mem_store_safe(mem, eff, mty, newv, op);
+                                if oks.is_none() {
+                                    (None, nm)
+                                } else {
+                                    let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![cur], env, facts, chkf, dgen, nm, nth(1, fn_));
+                                    if ok2.is_none() {
+                                        (None, nenv)
+                                    } else {
+                                        (true, xaire_st_with_mem(st, al_wrap((pc + 1)), nenv, agen, nm, hp, tc, 1, asize))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if (op == "l.memcpy") {
+        if (xaire_list_len(args) < 3) {
+            (None, vec![sym("trap"), "arity", "l.memcpy expects 3 args"])
+        } else {
+            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let (ok1, daddr) = xaire_base_addr(nth(0, vals), dgen, agen);
+                if ok1.is_none() {
+                    (None, daddr)
+                } else {
+                    let (ok2, saddr) = xaire_base_addr(nth(1, vals), dgen, agen);
+                    if ok2.is_none() {
+                        (None, saddr)
+                    } else {
+                        let (okn, n) = xaire_req_int(nth(2, vals), op);
+                        if okn.is_none() {
+                            (None, n)
+                        } else if (n < 0) {
+                            (None, vec![sym("trap"), "bounds", "l.memcpy negative length"])
+                        } else if ((xaire_st_fuel(st) - (1 + n)) < 0) {
+                            (None, vec![sym("trap"), "fuel", "l.memcpy fuel limit exhausted"])
+                        } else {
+                            let nm = xaire_memcpy(mem, daddr, saddr, n);
+                            (true, xaire_st_with_mem(st, al_wrap((pc + 1)), env, agen, nm, hp, tc, (1 + n), asize))
+                        }
+                    }
+                }
+            }
+        }
+    } else if (op == "l.memset") {
+        if (xaire_list_len(args) < 3) {
+            (None, vec![sym("trap"), "arity", "l.memset expects 3 args"])
+        } else {
+            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let (ok1, daddr) = xaire_base_addr(nth(0, vals), dgen, agen);
+                if ok1.is_none() {
+                    (None, daddr)
+                } else {
+                    let (okb, bv) = xaire_req_int(nth(1, vals), op);
+                    if okb.is_none() {
+                        (None, bv)
+                    } else {
+                        let (okn, n) = xaire_req_int(nth(2, vals), op);
+                        if okn.is_none() {
+                            (None, n)
+                        } else if (n < 0) {
+                            (None, vec![sym("trap"), "bounds", "l.memset negative length"])
+                        } else if ((xaire_st_fuel(st) - (1 + n)) < 0) {
+                            (None, vec![sym("trap"), "fuel", "l.memset fuel limit exhausted"])
+                        } else {
+                            let nm = xaire_memset_loop(mem, daddr, bv, 0, n);
+                            (true, xaire_st_with_mem(st, al_wrap((pc + 1)), env, agen, nm, hp, tc, (1 + n), asize))
+                        }
+                    }
+                }
+            }
+        }
+    } else if (op == "l.tc.load") {
+        let mr = xaire_extract_mty_and_rest(args, d0ty);
+        let mty = head(mr);
+        let rem = tail(mr);
+        let nrem = xaire_list_len(rem);
+        let sname = (if (pairp(rem) && pairp(head(rem))) { nth(1, head(rem)) } else { "" });
+        let sinfo = xaire_tc_slot_info(sname);
+        let qw = xaire_tc_slot_qwords(sname);
+        if sinfo.is_none() {
+            (None, vec![sym("trap"), "user", concat("unknown TC slot: ", sname)])
+        } else if ((!(nrem == 1)) && (!(nrem == 2))) {
+            (None, vec![sym("trap"), "arity", "l.tc.load expects slot [idx]"])
+        } else {
+            let (ok, ivals) = xaire_eval_ops_loop(tail(rem), env, mdata, vt, None);
+            if ok.is_none() {
+                (None, ivals)
+            } else {
+                let (oki, idx) = (if pairp(ivals) { xaire_req_int(head(ivals), op) } else { (true, 0) });
+                if oki.is_none() {
+                    (None, idx)
+                } else if (pairp(ivals) && ((idx < 0) || (idx >= qw))) {
+                    (None, vec![sym("trap"), "bounds", concat("l.tc.load index out of bounds for ", sname)])
+                } else {
+                    let key = (nth(0, sinfo) + (idx * 8));
+                    let raw_v = tc.get(key);
+                    let res = (if (!raw_v.is_none()) { raw_v } else { (if al_truthy(nth(1, sinfo)) { None } else { (if (mty == "val") { None } else { (if (mty == "ptr") { xaire_mk_ptr(0) } else { (if (mty == "f64") { xaire_mk_f64(f64(0)) } else { xaire_mk_i64(0) }) }) }) }) });
+                    let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![res], env, facts, chkf, dgen, mem, nth(1, fn_));
+                    if ok2.is_none() {
+                        (None, nenv)
+                    } else {
+                        (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                    }
+                }
+            }
+        }
+    } else if (op == "l.tc.store") {
+        let mr = xaire_extract_mty_and_rest(args, None);
+        let rem = tail(mr);
+        let sname = (if (pairp(rem) && pairp(head(rem))) { nth(1, head(rem)) } else { "" });
+        let sinfo = xaire_tc_slot_info(sname);
+        let qw = xaire_tc_slot_qwords(sname);
+        if sinfo.is_none() {
+            (None, vec![sym("trap"), "user", concat("unknown TC slot: ", sname)])
+        } else {
+            let (ok, vals) = xaire_eval_ops_loop(tail(rem), env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else if ((xaire_list_len(vals) < 1) || (xaire_list_len(vals) > 2)) {
+                (None, vec![sym("trap"), "arity", "l.tc.store expects slot [idx] val"])
+            } else {
+                let (oki, idx) = (if (xaire_list_len(vals) == 2) { xaire_req_int(nth(0, vals), op) } else { (true, 0) });
+                if oki.is_none() {
+                    (None, idx)
+                } else if ((xaire_list_len(vals) == 2) && ((idx < 0) || (idx >= qw))) {
+                    (None, vec![sym("trap"), "bounds", concat("l.tc.store index out of bounds for ", sname)])
+                } else {
+                    let sv = (if (xaire_list_len(vals) == 2) { nth(1, vals) } else { nth(0, vals) });
+                    let key = (nth(0, sinfo) + (idx * 8));
+                    let ntc = map_put(tc, key, sv);
+                    (true, xaire_st_with_mem(st, al_wrap((pc + 1)), env, agen, mem, hp, ntc, 1, asize))
+                }
+            }
+        }
+    } else {
+        (None, vec![sym("trap"), "user", concat("unhandled mem op ", op)])
+    }
+}
+
+/// Initializes payload slots (from offset 8 to limit) of an `l.alloc.fill` allocation with a repeated fill value.
+pub fn xaire_alloc_fill_loop(mem: Val, base: Val, off: Val, limit: Val, v: Val) -> Val {
+    if (off >= limit) {
+        mem
+    } else {
+        xaire_alloc_fill_loop(xaire_mem_store(mem, (base + off), "val", v), base, (off + 8), limit, v)
+    }
+}
+
+/// Executes AIR-L SIMD vector instructions (`v.load`, `v.store`, `v.broadcast`, `v.add`,
+/// `v.mul`, `v.fma`, `v.cmpeq`, `v.movemask`, and `v.reduce`).
+pub fn xaire_eval_simd(inst: Val, st: Val) -> Val {
+    let op = nth(2, inst);
+    let args = nth(3, inst);
+    let dsts = nth(1, inst);
+    let facts = nth(4, inst);
+    let d0ty = (if pairp(dsts) { nth(1, head(dsts)) } else { None });
+    let fn_ = xaire_st_fn(st);
+    let blk = xaire_st_blk(st);
+    let pc = xaire_st_pc(st);
+    let env = xaire_st_env(st);
+    let vt = nth(6, fn_);
+    let dgen = xaire_st_dgen(st);
+    let agen = xaire_st_agen(st);
+    let mem = xaire_st_mem(st);
+    let chkf = xaire_st_chkf(st);
+    let mdata = xaire_st_data(st);
+    if (op == "v.load") {
+        let mr = xaire_extract_mty_and_rest(args, d0ty);
+        let vty = head(mr);
+        let rem = tail(mr);
+        if ((!(pairp(vty) && al_eq(head(vty), sym("vec")))) || (xaire_list_len(rem) < 2)) {
+            (None, vec![sym("trap"), "type", "v.load invalid vector type or args"])
+        } else {
+            let ety = nth(1, vty);
+            let lanes = nth(2, vty);
+            let eb = xaire_type_bytes(ety);
+            let (ok, vals) = xaire_eval_ops_loop(rem, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let (okb, baddr) = xaire_base_addr(nth(0, vals), dgen, agen);
+                if okb.is_none() {
+                    (None, baddr)
+                } else {
+                    let (oko, off) = xaire_req_int(nth(1, vals), op);
+                    if oko.is_none() {
+                        (None, off)
+                    } else {
+                        let eff = (baddr + off);
+                        let (okl, eff1) = xaire_check_addr_live(eff, dgen, agen);
+                        if okl.is_none() {
+                            (None, eff1)
+                        } else {
+                            let elems = xaire_simd_load_loop(mem, eff, ety, eb, 0, lanes, None);
+                            let res = xaire_mk_vec(ety, elems);
+                            let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![res], env, facts, chkf, dgen, mem, nth(1, fn_));
+                            if ok2.is_none() {
+                                (None, nenv)
+                            } else {
+                                (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if (op == "v.store") {
+        let mr = xaire_extract_mty_and_rest(args, None);
+        let rem = tail(mr);
+        if (xaire_list_len(rem) < 3) {
+            (None, vec![sym("trap"), "arity", "v.store expects base, off, vec"])
+        } else {
+            let (ok, vals) = xaire_eval_ops_loop(rem, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else if (!(al_truthy(xaire_tag_head_p(nth(2, vals), sym("xaire-vec"))))) {
+                (None, vec![sym("trap"), "type", "v.store expects vector value"])
+            } else {
+                let (okb, baddr) = xaire_base_addr(nth(0, vals), dgen, agen);
+                if okb.is_none() {
+                    (None, baddr)
+                } else {
+                    let (oko, off) = xaire_req_int(nth(1, vals), op);
+                    if oko.is_none() {
+                        (None, off)
+                    } else {
+                        let eff = (baddr + off);
+                        let vv = nth(2, vals);
+                        let ety = nth(1, vv);
+                        let elems = nth(2, vv);
+                        let (okl, eff1) = xaire_check_addr_live(eff, dgen, agen);
+                        if okl.is_none() {
+                            (None, eff1)
+                        } else {
+                            let nm = xaire_simd_store_loop(mem, eff, ety, xaire_type_bytes(ety), elems, 0);
+                            (true, xaire_st_with_mem(st, al_wrap((pc + 1)), env, agen, nm, nth(11, st), nth(12, st), 1, nth(20, st)))
+                        }
+                    }
+                }
+            }
+        }
+    } else if (op == "v.broadcast") {
+        let mr = xaire_extract_mty_and_rest(args, d0ty);
+        let vty = head(mr);
+        let rem = tail(mr);
+        if ((!(pairp(vty) && al_eq(head(vty), sym("vec")))) || (xaire_list_len(rem) < 1)) {
+            (None, vec![sym("trap"), "type", "v.broadcast invalid vector type or args"])
+        } else {
+            let ety = nth(1, vty);
+            let lanes = nth(2, vty);
+            let (ok, vals) = xaire_eval_ops_loop(rem, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else if ((ety == "f64") || (ety == "f32")) {
+                let (okf, fv) = xaire_req_f64(nth(0, vals), op);
+                if okf.is_none() {
+                    (None, fv)
+                } else {
+                    let sv = xaire_simd_f64_to_lane(ety, (if (ety == "f32") { xaire_round_f32(fv) } else { fv }));
+                    let res = xaire_mk_vec(ety, xaire_simd_bcast_loop(lanes, sv, None));
+                    let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![res], env, facts, chkf, dgen, mem, nth(1, fn_));
+                    if ok2.is_none() {
+                        (None, nenv)
+                    } else {
+                        (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                    }
+                }
+            } else {
+                let (oki, iv) = xaire_req_int(nth(0, vals), op);
+                if oki.is_none() {
+                    (None, iv)
+                } else {
+                    let sv = xaire_int_wrap(iv, xaire_type_bits(ety));
+                    let res = xaire_mk_vec(ety, xaire_simd_bcast_loop(lanes, sv, None));
+                    let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![res], env, facts, chkf, dgen, mem, nth(1, fn_));
+                    if ok2.is_none() {
+                        (None, nenv)
+                    } else {
+                        (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                    }
+                }
+            }
+        }
+    } else if ((op == "v.add") || (op == "v.mul") || (op == "v.cmpeq")) {
+        if (xaire_list_len(args) < 2) {
+            (None, vec![sym("trap"), "arity", concat(op, " expects 2 vectors")])
+        } else {
+            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let v0 = nth(0, vals);
+                let v1 = nth(1, vals);
+                if ((!(al_truthy(xaire_tag_head_p(v0, sym("xaire-vec"))))) || (!(al_truthy(xaire_tag_head_p(v1, sym("xaire-vec"))))) || (!(nth(1, v0) == nth(1, v1))) || (!(xaire_list_len(nth(2, v0)) == xaire_list_len(nth(2, v1))))) {
+                    (None, vec![sym("trap"), "type", concat(op, " expects matching xaire-vec operands")])
+                } else {
+                    let ety = nth(1, v0);
+                    let res = xaire_mk_vec(ety, xaire_simd_map2(op, ety, nth(2, v0), nth(2, v1), None));
+                    let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![res], env, facts, chkf, dgen, mem, nth(1, fn_));
+                    if ok2.is_none() {
+                        (None, nenv)
+                    } else {
+                        (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                    }
+                }
+            }
+        }
+    } else if (op == "v.fma") {
+        if (xaire_list_len(args) < 3) {
+            (None, vec![sym("trap"), "arity", "v.fma expects 3 vectors"])
+        } else {
+            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let v0 = nth(0, vals);
+                let v1 = nth(1, vals);
+                let v2 = nth(2, vals);
+                if ((!(al_truthy(xaire_tag_head_p(v0, sym("xaire-vec"))))) || (!(al_truthy(xaire_tag_head_p(v1, sym("xaire-vec"))))) || (!(al_truthy(xaire_tag_head_p(v2, sym("xaire-vec"))))) || (!(nth(1, v0) == nth(1, v1))) || (!(nth(1, v0) == nth(1, v2)))) {
+                    (None, vec![sym("trap"), "type", "v.fma expects matching xaire-vec operands"])
+                } else {
+                    let ety = nth(1, v0);
+                    let res = xaire_mk_vec(ety, xaire_simd_map3(ety, nth(2, v0), nth(2, v1), nth(2, v2), None));
+                    let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![res], env, facts, chkf, dgen, mem, nth(1, fn_));
+                    if ok2.is_none() {
+                        (None, nenv)
+                    } else {
+                        (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                    }
+                }
+            }
+        }
+    } else if (op == "v.movemask") {
+        if (xaire_list_len(args) < 1) {
+            (None, vec![sym("trap"), "arity", "v.movemask expects 1 vector"])
+        } else {
+            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let v0 = nth(0, vals);
+                if (!(al_truthy(xaire_tag_head_p(v0, sym("xaire-vec"))))) {
+                    (None, vec![sym("trap"), "type", "v.movemask expects xaire-vec"])
+                } else {
+                    let mask = xaire_simd_movemask_loop(nth(1, v0), nth(2, v0), 1, 0);
+                    let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![xaire_mk_i64(mask)], env, facts, chkf, dgen, mem, nth(1, fn_));
+                    if ok2.is_none() {
+                        (None, nenv)
+                    } else {
+                        (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                    }
+                }
+            }
+        }
+    } else if (op == "v.reduce") {
+        let has_rop = (pairp(args) && al_eq(head(head(args)), sym("imm-sym")));
+        let rop = (if al_truthy(has_rop) { nth(1, head(args)) } else { "add" });
+        let rem = (if al_truthy(has_rop) { tail(args) } else { args });
+        if (xaire_list_len(rem) < 1) {
+            (None, vec![sym("trap"), "arity", "v.reduce expects vector"])
+        } else {
+            let (ok, vals) = xaire_eval_ops_loop(rem, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let v0 = nth(0, vals);
+                if ((!(al_truthy(xaire_tag_head_p(v0, sym("xaire-vec"))))) || (nth(2, v0)).is_none()) {
+                    (None, vec![sym("trap"), "type", "v.reduce expects non-empty xaire-vec"])
+                } else {
+                    let ety = nth(1, v0);
+                    let es = nth(2, v0);
+                    let is_fl = ((ety == "f64") || (ety == "f32"));
+                    let init = (if al_truthy(is_fl) { xaire_simd_lane_to_f64(ety, head(es)) } else { head(es) });
+                    let red = xaire_simd_reduce_loop(rop, ety, tail(es), init);
+                    let res = (if al_truthy(is_fl) { xaire_mk_f64(red) } else { xaire_mk_int_typed(red, ety) });
+                    let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![res], env, facts, chkf, dgen, mem, nth(1, fn_));
+                    if ok2.is_none() {
+                        (None, nenv)
+                    } else {
+                        (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                    }
+                }
+            }
+        }
+    } else {
+        (None, vec![sym("trap"), "user", concat("unknown simd op ", op)])
+    }
+}
+
+/// Tests whether a dereferenced scrutinee matches a parsed `switch` / `h.case` key descriptor.
+pub fn xaire_match_sw_key_p(v: Val, kdesc: Val) -> Val {
+    let ktag = head(kdesc);
+    if al_eq(ktag, sym("k-int")) {
+        let nv = xaire_unwrap_strict_int(v);
+        (numberp(nv) && (nv == nth(1, kdesc)))
+    } else if al_eq(ktag, sym("k-sym")) {
+        ((!v.is_none()) && ((!(al_eq(v, true))) && (symbolp(v) && (symbol_to_string(v) == nth(1, kdesc)))))
+    } else if al_eq(ktag, sym("k-str")) {
+        (stringp(v) && (v == nth(1, kdesc)))
+    } else if al_eq(ktag, sym("k-nil")) {
+        v.is_none()
+    } else if al_eq(ktag, sym("k-t")) {
+        al_eq(v, true)
+    } else {
+        None
+    }
+}
+
+/// Scans `switch` / `h.case` arms in order, returning the first matching target block or trailing default `blk-ref`.
+pub fn xaire_match_case_arms(v: Val, arms: Val, dead_gens: Val) -> Val {
+    if arms.is_none() {
+        None
+    } else {
+        let arm = head(arms);
+        if al_eq(head(arm), sym("sw-arm")) {
+            if al_truthy(xaire_match_sw_key_p(v, nth(1, arm))) {
+                nth(2, arm)
+            } else {
+                xaire_match_case_arms(v, tail(arms), dead_gens)
+            }
+        } else if al_eq(head(arm), sym("blk-ref")) {
+            arm
+        } else {
+            xaire_match_case_arms(v, tail(arms), dead_gens)
+        }
+    }
+}
+
+/// Checks a function's attribute list for `var-results`, indicating variable-arity multi-value return padding.
+pub fn xaire_var_results_p(attrs: Val) -> Val {
+    if attrs.is_none() {
+        None
+    } else if (xaire_ident_str(head(attrs)) == "var-results") {
+        true
+    } else {
+        xaire_var_results_p(tail(attrs))
+    }
+}
+
+/// Determines whether a call site should pad/truncate multi-value returns (indirect/MV/builtin calls or `var-results` callees).
+pub fn xaire_call_fills_results_p(callee_fn: Val, st: Val) -> Val {
+    let ins = al_vec_ref(nth(3, xaire_st_blk(st)), xaire_st_pc(st));
+    let op = nth(2, ins);
+    let args = nth(3, ins);
+    let rname = (if ((op == "call.rt") && pairp(args)) { nth(1, head(args)) } else { None });
+    (if (op == "call.clo") { true } else { (if (op == "h.mv.call") { true } else { (if (rname == "rt_b_funcall") { true } else { (if (rname == "rt_b_apply") { true } else { xaire_var_results_p(nth(7, callee_fn)) }) }) }) })
+}
+
+/// Invokes an AIR function (with optional active closure), performing O(1) TCO frame replacement
+/// on tail calls and trapping if a tail call occurs inside an active catch or arena region.
+pub fn xaire_exec_call_clo(callee_fn: Val, arg_vals: Val, clo_v: Val, dsts: Val, is_tail: Val, st: Val) -> Val {
+    let cfid = xaire_st_cfid(st);
+    let kstk = xaire_st_kstk(st);
+    let astk = xaire_st_astk(st);
+    if (al_truthy(is_tail) && ((pairp(kstk) && (nth(0, head(kstk)) == cfid)) || (pairp(astk) && (tail(head(astk)) == cfid)))) {
+        (None, vec![sym("trap"), "user", "tailcall illegal inside active catch or arena region"])
+    } else {
+        let fparams = nth(2, callee_fn);
+        let bmap = nth(4, callee_fn);
+        let entry_name = nth(5, callee_fn);
+        let eblk = bmap.get(entry_name);
+        let (ok, env1) = xaire_bind_params_loop(fparams, arg_vals, HashMap::new(), xaire_st_chkf(st), xaire_st_dgen(st), xaire_st_mem(st), nth(1, callee_fn));
+        if ok.is_none() {
+            (None, env1)
+        } else {
+            let (ok2, env2) = xaire_bind_params_loop(nth(2, eblk), arg_vals, env1, xaire_st_chkf(st), xaire_st_dgen(st), xaire_st_mem(st), concat(nth(1, callee_fn), ":entry"));
+            if ok2.is_none() {
+                (None, env2)
+            } else if al_truthy(is_tail) {
+                (true, vec![callee_fn, eblk, 0, env2, nth(4, st), kstk, astk, nth(7, st), nth(8, st), nth(9, st), nth(10, st), nth(11, st), nth(12, st), (nth(13, st) - 1), (nth(14, st) + 1), nth(15, st), nth(16, st), nth(17, st), nth(18, st), cfid, nth(20, st), clo_v])
+            } else {
+                let nfid = nth(18, st);
+                let ret_frame = vec![xaire_st_fn(st), xaire_st_blk(st), al_wrap((xaire_st_pc(st) + 1)), xaire_st_env(st), dsts, cfid, xaire_st_cur_clo(st), xaire_call_fills_results_p(callee_fn, st)];
+                (true, vec![callee_fn, eblk, 0, env2, cons(ret_frame, nth(4, st)), kstk, astk, nth(7, st), nth(8, st), nth(9, st), nth(10, st), nth(11, st), nth(12, st), (nth(13, st) - 1), (nth(14, st) + 1), nth(15, st), nth(16, st), nth(17, st), (nfid + 1), nfid, nth(20, st), clo_v])
+            }
+        }
+    }
+}
+
+/// Direct non-closure wrapper around `xaire-exec-call-clo` for `call`, `call.u`, `tailcall`, and `tailcall.u`.
+pub fn xaire_exec_call(callee_fn: Val, arg_vals: Val, dsts: Val, is_tail: Val, st: Val) -> Val {
+    xaire_exec_call_clo(callee_fn, arg_vals, None, dsts, is_tail, st)
+}
+
+/// Left-folds variadic builtin arithmetic (`+`, `-`, `*`) through two-argument runtime routines.
+pub fn xaire_fold_rt_binop(rname: Val, acc: Val, rest: Val, st: Val) -> Val {
+    if rest.is_none() {
+        (true, vec![acc])
+    } else {
+        let (ok, r) = xaire_call_rt(rname, vec![acc, head(rest)], st);
+        if ok.is_none() {
+            (None, r)
+        } else {
+            xaire_fold_rt_binop(rname, head(r), tail(rest), st)
+        }
+    }
+}
+
+/// Dispatches `__xa_b_*` first-class builtin closures (arithmetic, predicates, pairs, vecs, strings, maps) inside `call.clo`.
+pub fn xaire_call_builtin_vals(bname: Val, vals: Val, st: Val) -> Val {
+    let dgen = xaire_st_dgen(st);
+    let astk = xaire_st_astk(st);
+    let mem = xaire_st_mem(st);
+    if (bname == "vec") {
+        xaire_call_rt("rt_b_vec", vals, st)
+    } else if (bname == "+") {
+        if vals.is_none() {
+            (true, vec![0])
+        } else if tail(vals).is_none() {
+            xaire_call_rt("rt_add2", vec![head(vals), 0], st)
+        } else {
+            xaire_fold_rt_binop("rt_add2", head(vals), tail(vals), st)
+        }
+    } else if (bname == "-") {
+        if vals.is_none() {
+            (None, vec![sym("trap"), "arity", "- expects at least 1 arg"])
+        } else if tail(vals).is_none() {
+            xaire_call_rt("rt_sub2", vec![0, head(vals)], st)
+        } else {
+            xaire_fold_rt_binop("rt_sub2", head(vals), tail(vals), st)
+        }
+    } else if (bname == "*") {
+        if vals.is_none() {
+            (true, vec![1])
+        } else if tail(vals).is_none() {
+            xaire_call_rt("rt_mul2", vec![head(vals), 1], st)
+        } else {
+            xaire_fold_rt_binop("rt_mul2", head(vals), tail(vals), st)
+        }
+    } else if (bname == "/") {
+        xaire_call_rt("rt_div2", vals, st)
+    } else if (bname == "mod") {
+        xaire_call_rt("rt_mod2", vals, st)
+    } else if (bname == "<") {
+        xaire_call_rt("rt_b_lt", vals, st)
+    } else if (bname == "<=") {
+        xaire_call_rt("rt_b_le", vals, st)
+    } else if (bname == ">") {
+        xaire_call_rt("rt_b_gt", vals, st)
+    } else if (bname == ">=") {
+        xaire_call_rt("rt_b_ge", vals, st)
+    } else if (bname == "=") {
+        xaire_call_rt("rt_b_num_eq", vals, st)
+    } else if (bname == "equal") {
+        xaire_call_rt("rt_b_equal", vals, st)
+    } else if (bname == "eq") {
+        if (xaire_list_len(vals) == 2) {
+            let (ok1, da) = xaire_deref(nth(0, vals), dgen);
+            if ok1.is_none() {
+                (None, da)
+            } else {
+                let (ok2, db) = xaire_deref(nth(1, vals), dgen);
+                if ok2.is_none() {
+                    (None, db)
+                } else {
+                    (true, vec![(if (al_truthy(xaire_tag_head_p(da, sym("xaire-href"))) && al_truthy(xaire_tag_head_p(db, sym("xaire-href")))) { (if ((nth(1, da) == nth(1, db)) && (nth(2, da) == nth(2, db))) { true } else { None }) } else { (if al_eq(da, db) { true } else { None }) })])
+                }
+            }
+        } else {
+            (None, vec![sym("trap"), "arity", "eq expects 2 args"])
+        }
+    } else if (bname == "cons") {
+        xaire_call_rt("rt_b_cons", vals, st)
+    } else if ((bname == "car") || (bname == "cdr")) {
+        if (xaire_list_len(vals) == 1) {
+            let (okd, dv) = xaire_deref(nth(0, vals), dgen);
+            if okd.is_none() {
+                (None, dv)
+            } else if dv.is_none() {
+                (true, vec![None])
+            } else if ((!pairp(dv)) || al_truthy(xaire_raw_p(dv)) || al_truthy(xaire_special_val_p(dv))) {
+                (None, vec![sym("trap"), "type", concat(bname, ": expected pair")])
+            } else {
+                (true, vec![(if (bname == "car") { head(dv) } else { tail(dv) })])
+            }
+        } else {
+            (None, vec![sym("trap"), "arity", concat(bname, " expects 1 arg")])
+        }
+    } else if (bname == "list") {
+        (true, vec![xaire_wrap_arena(vals, astk)])
+    } else if ((bname == "not") || (bname == "null")) {
+        if (xaire_list_len(vals) == 1) {
+            let (okd, dv) = xaire_deref(nth(0, vals), dgen);
+            if okd.is_none() {
+                (None, dv)
+            } else {
+                (true, vec![(if dv.is_none() { true } else { None })])
+            }
+        } else {
+            (None, vec![sym("trap"), "arity", concat(bname, " expects 1 arg")])
+        }
+    } else if (bname == "numberp") {
+        xaire_call_rt("rt_b_numberp", vals, st)
+    } else if ((bname == "pairp") || (bname == "stringp") || (bname == "symbolp") || (bname == "vecp") || (bname == "mapp") || (bname == "f64p") || (bname == "slicep") || (bname == "functionp")) {
+        if (xaire_list_len(vals) == 1) {
+            let k = (if (bname == "pairp") { "pair" } else { (if (bname == "stringp") { "string" } else { (if (bname == "symbolp") { "symbol" } else { (if (bname == "vecp") { "vec" } else { (if (bname == "mapp") { "map" } else { (if (bname == "f64p") { "f64" } else { (if (bname == "slicep") { "slice" } else { "closure" }) }) }) }) }) }) });
+            let (okk, res) = xaire_val_is_kind_p(nth(0, vals), k, dgen, mem);
+            if okk.is_none() {
+                (None, res)
+            } else {
+                (true, vec![(if al_truthy(res) { true } else { None })])
+            }
+        } else {
+            (None, vec![sym("trap"), "arity", concat(bname, " expects 1 arg")])
+        }
+    } else if (bname == "vec-len") {
+        xaire_call_rt("rt_b_vec_len", vals, st)
+    } else if (bname == "length") {
+        xaire_call_rt("rt_b_length", vals, st)
+    } else if (bname == "vec-ref") {
+        xaire_call_rt("rt_b_vec_ref", vals, st)
+    } else if (bname == "vec-set") {
+        xaire_call_rt("rt_b_vec_set", vals, st)
+    } else if (bname == "string-length") {
+        xaire_call_rt("rt_b_string_length", vals, st)
+    } else if ((bname == "char-code-at") || (bname == "byte")) {
+        xaire_call_rt("rt_b_char_code_at", vals, st)
+    } else if ((bname == "cat") || (bname == "string-append")) {
+        xaire_call_rt("rt_b_string_append", vals, st)
+    } else if (bname == "make-map") {
+        xaire_call_rt("rt_b_make_map", vals, st)
+    } else if ((bname == "get") || (bname == "map-get")) {
+        xaire_call_rt("rt_b_map_get", vals, st)
+    } else if (bname == "map-put") {
+        xaire_call_rt("rt_b_map_put", vals, st)
+    } else if (bname == "put") {
+        xaire_call_rt("rt_b_put", vals, st)
+    } else if (bname == "reverse") {
+        xaire_call_rt("rt_fbip_reverse", vals, st)
+    } else {
+        (sym("unknown"), None)
+    }
+}
+
+/// AIR SSA identifiers are strings. Symbol keys keep the result-count
+/// tables separate from every identifier the parser can introduce.
+pub fn xaire_save_result_count(env: Val, kind: Val, name: Val, count: Val) -> Val {
+    let counts = env.get(kind);
+    map_put(env, kind, map_put((if counts.is_none() { HashMap::new() } else { counts }), name, count))
+}
+
+/// Looks up a recorded dynamic multi-value result count from an environment's symbol-keyed table.
+pub fn xaire_read_result_count(env: Val, kind: Val, name: Val) -> Val {
+    let counts = env.get(kind);
+    if counts.is_none() {
+        None
+    } else {
+        counts.get(name)
+    }
+}
+
+/// Records the actual returned MV count for multi-destination calls so downstream `catch-result-count` attrs preserve arity.
+pub fn xaire_save_call_result_count(dsts: Val, rvals: Val, env: Val) -> Val {
+    if (dsts.is_none() || tail(dsts).is_none()) {
+        env
+    } else {
+        xaire_save_result_count(env, sym("xaire-call-results"), nth(0, head(dsts)), xaire_list_len(rvals))
+    }
+}
+
+/// Delivers runtime/builtin return values to the current call's destinations, or directly
+/// to the caller frame (popping stale catches) on tail calls.
+pub fn xaire_return_rvals(rvals: Val, dsts: Val, is_tail: Val, st: Val) -> Val {
+    let fn_ = xaire_st_fn(st);
+    let blk = xaire_st_blk(st);
+    let pc = xaire_st_pc(st);
+    let env = xaire_st_env(st);
+    let dgen = xaire_st_dgen(st);
+    let mem = xaire_st_mem(st);
+    let chkf = xaire_st_chkf(st);
+    if (!al_truthy(is_tail)) {
+        let ins = al_vec_ref(nth(3, blk), pc);
+        let facts = nth(4, ins);
+        let (ok2, nenv) = xaire_bind_dsts_loop(dsts, xaire_fit_mv_vals(rvals, xaire_list_len(dsts), None), xaire_save_call_result_count(dsts, rvals, env), facts, chkf, dgen, mem, nth(1, fn_));
+        if ok2.is_none() {
+            (None, nenv)
+        } else {
+            (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+        }
+    } else {
+        let cstk = xaire_st_cstk(st);
+        if cstk.is_none() {
+            (None, cons(sym("done"), xaire_reify_mem_list(rvals, mem, dgen, None)))
+        } else {
+            let fr = head(cstk);
+            let rfn = nth(0, fr);
+            let rblk = nth(1, fr);
+            let rpc = nth(2, fr);
+            let renv = nth(3, fr);
+            let rdsts = nth(4, fr);
+            let rfid = nth(5, fr);
+            let rclo = nth(6, fr);
+            let nkstk = xaire_drop_catches_for_frame(xaire_st_kstk(st), rfid);
+            let rins = al_vec_ref(nth(3, rblk), al_wrap((rpc - 1)));
+            let rfacts = nth(4, rins);
+            let (ok2, nenv) = (if rdsts.is_none() { (true, renv) } else { xaire_bind_dsts_loop(rdsts, (if al_truthy(nth(7, fr)) { xaire_fit_mv_vals(rvals, xaire_list_len(rdsts), None) } else { rvals }), xaire_save_call_result_count(rdsts, rvals, renv), rfacts, chkf, dgen, mem, nth(1, rfn)) });
+            if ok2.is_none() {
+                (None, nenv)
+            } else {
+                (true, vec![rfn, rblk, rpc, nenv, tail(cstk), nkstk, xaire_st_astk(st), xaire_st_ngen(st), dgen, xaire_st_agen(st), mem, xaire_st_hp(st), xaire_st_tc(st), (xaire_st_fuel(st) - 1), (xaire_st_cyc(st) + 1), xaire_st_data(st), xaire_st_fmap(st), chkf, nth(18, st), rfid, xaire_st_asize(st), rclo])
+            }
+        }
+    }
+}
+
+/// Dispatches closure calls to AIR module functions (matching explicit, captured, or self-passing
+/// arity) or to `__xa_b_*` builtin routines.
+pub fn xaire_exec_clo_call(clo_v: Val, call_args: Val, dsts: Val, is_tail: Val, st: Val) -> Val {
+    let (ok, dc) = xaire_deref(clo_v, xaire_st_dgen(st));
+    if ok.is_none() {
+        (None, dc)
+    } else if (!(al_truthy(xaire_tag_head_p(dc, sym("xaire-clo"))))) {
+        (None, vec![sym("trap"), "type", concat("call.clo: expected closure, got ", xaire_format_val(clo_v))])
+    } else {
+        let cname = nth(1, dc);
+        let caps = nth(2, dc);
+        let is_bclo = (pairp(tail(tail(tail(dc)))) && al_eq(nth(3, dc), sym("builtin")));
+        let callee = (if al_truthy(is_bclo) { None } else { xaire_st_fmap(st).get(cname) });
+        if (!callee.is_none()) {
+            let nparams = xaire_list_len(nth(2, callee));
+            let ncaps = xaire_list_len(caps);
+            let nargs = xaire_list_len(call_args);
+            if (nparams == nargs) {
+                xaire_exec_call_clo(callee, call_args, clo_v, dsts, is_tail, st)
+            } else if ((ncaps > 0) && (nparams == (ncaps + nargs))) {
+                xaire_exec_call_clo(callee, xaire_append(caps, call_args), clo_v, dsts, is_tail, st)
+            } else if (nparams == (1 + nargs)) {
+                xaire_exec_call_clo(callee, cons(dc, call_args), clo_v, dsts, is_tail, st)
+            } else {
+                (None, vec![sym("trap"), "arity", concat("call.clo arity mismatch to ", cname)])
+            }
+        } else {
+            let (okb, rvals) = xaire_call_builtin_vals(cname, xaire_append(caps, call_args), st);
+            if al_eq(okb, sym("unknown")) {
+                (None, vec![sym("trap"), "user", concat("call.clo: unknown closure target ", cname)])
+            } else if okb.is_none() {
+                (None, rvals)
+            } else {
+                xaire_return_rvals(rvals, dsts, is_tail, st)
+            }
+        }
+    }
+}
+
+/// Dereferences and flattens the trailing proper-list argument of `rt_b_apply` into individual call arguments.
+pub fn xaire_flatten_apply_tail(xs: Val, dgen: Val, mem: Val, acc: Val) -> Val {
+    let (ok, dv) = xaire_deref_mem(xs, dgen, mem);
+    if ok.is_none() {
+        (None, dv)
+    } else if dv.is_none() {
+        (true, reverse(acc))
+    } else if (pairp(dv) && (!al_truthy(xaire_raw_p(dv))) && (!al_truthy(xaire_special_val_p(dv)))) {
+        let (ok1, el) = xaire_deref(head(dv), dgen);
+        if ok1.is_none() {
+            (None, el)
+        } else {
+            xaire_flatten_apply_tail(tail(dv), dgen, mem, cons(el, acc))
+        }
+    } else {
+        (None, vec![sym("trap"), "type", "rt_b_apply expects proper list"])
+    }
+}
+
+/// Collects leading positional arguments and appends the flattened final list argument for `rt_b_apply`.
+pub fn xaire_flatten_apply_args(args: Val, dgen: Val, mem: Val, acc: Val) -> Val {
+    if args.is_none() {
+        (None, vec![sym("trap"), "arity", "rt_b_apply expects closure and list"])
+    } else if tail(args).is_none() {
+        xaire_flatten_apply_tail(head(args), dgen, mem, acc)
+    } else {
+        xaire_flatten_apply_args(tail(args), dgen, mem, cons(head(args), acc))
+    }
+}
+
+/// Main instruction dispatcher executing one AIR-H or AIR-L non-terminator instruction and returning updated state or a trap.
+pub fn xaire_exec_inst(inst: Val, st: Val) -> Val {
+    let dsts = nth(1, inst);
+    let op = nth(2, inst);
+    let args = nth(3, inst);
+    let facts = nth(4, inst);
+    let fn_ = xaire_st_fn(st);
+    let blk = xaire_st_blk(st);
+    let pc = xaire_st_pc(st);
+    let env = xaire_st_env(st);
+    let vt = nth(6, fn_);
+    let astk = xaire_st_astk(st);
+    let ngen = xaire_st_ngen(st);
+    let dgen = xaire_st_dgen(st);
+    let mem = xaire_st_mem(st);
+    let chkf = xaire_st_chkf(st);
+    let mdata = xaire_st_data(st);
+    let fmap = xaire_st_fmap(st);
+    if (op == "h.const") {
+        if args.is_none() {
+            (None, vec![sym("trap"), "arity", "h.const expects 1 arg"])
+        } else {
+            let op0 = nth(0, args);
+            let t0 = head(op0);
+            if al_eq(t0, sym("imm-i")) {
+                let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![nth(1, op0)], env, facts, chkf, dgen, mem, nth(1, fn_));
+                if ok2.is_none() {
+                    (None, nenv)
+                } else {
+                    (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                }
+            } else if al_eq(t0, sym("imm-f")) {
+                let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![nth(1, op0)], env, facts, chkf, dgen, mem, nth(1, fn_));
+                if ok2.is_none() {
+                    (None, nenv)
+                } else {
+                    (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                }
+            } else {
+                let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+                if ok.is_none() {
+                    (None, vals)
+                } else {
+                    let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vals, env, facts, chkf, dgen, mem, nth(1, fn_));
+                    if ok2.is_none() {
+                        (None, nenv)
+                    } else {
+                        (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                    }
+                }
+            }
+        }
+    } else if (op == "h.null?") {
+        if (xaire_list_len(args) < 1) {
+            (None, vec![sym("trap"), "arity", "h.null? expects 1 arg"])
+        } else {
+            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let (okd, dv) = xaire_deref(nth(0, vals), dgen);
+                if okd.is_none() {
+                    (None, dv)
+                } else {
+                    let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![xaire_mk_b1(dv.is_none())], env, facts, chkf, dgen, mem, nth(1, fn_));
+                    if ok2.is_none() {
+                        (None, nenv)
+                    } else {
+                        (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                    }
+                }
+            }
+        }
+    } else if (op == "h.is") {
+        if ((xaire_list_len(args) < 2) || (!(al_eq(head(nth(0, args)), sym("imm-kind"))))) {
+            (None, vec![sym("trap"), "arity", "h.is expects kind and val"])
+        } else {
+            let kname = nth(1, nth(0, args));
+            let (ok, vals) = xaire_eval_ops_loop(tail(args), env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let (okk, res) = xaire_val_is_kind_p(nth(0, vals), kname, dgen, mem);
+                if okk.is_none() {
+                    (None, res)
+                } else {
+                    let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![xaire_mk_b1(res)], env, facts, chkf, dgen, mem, nth(1, fn_));
+                    if ok2.is_none() {
+                        (None, nenv)
+                    } else {
+                        (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                    }
+                }
+            }
+        }
+    } else if (op == "h.check") {
+        if ((xaire_list_len(args) < 2) || (!(al_eq(head(nth(0, args)), sym("imm-kind"))))) {
+            (None, vec![sym("trap"), "arity", "h.check expects kind and val"])
+        } else {
+            let kname = nth(1, nth(0, args));
+            let (ok, vals) = xaire_eval_ops_loop(tail(args), env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let (okk, res) = xaire_val_is_kind_p(nth(0, vals), kname, dgen, mem);
+                if okk.is_none() {
+                    (None, res)
+                } else if res.is_none() {
+                    (None, vec![sym("trap"), "type", concat("h.check failed: expected ", kname)])
+                } else {
+                    let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vals, env, facts, chkf, dgen, mem, nth(1, fn_));
+                    if ok2.is_none() {
+                        (None, nenv)
+                    } else {
+                        (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                    }
+                }
+            }
+        }
+    } else if (op == "h.refine") {
+        if ((xaire_list_len(args) < 2) || (!(al_eq(head(nth(1, args)), sym("imm-fact"))))) {
+            (None, vec![sym("trap"), "arity", "h.refine expects val and fact"])
+        } else {
+            let rfact = nth(1, nth(1, args));
+            let (ok, val0) = xaire_eval_op(nth(0, args), env, mdata, vt);
+            if ok.is_none() {
+                (None, val0)
+            } else {
+                let (okc, err) = (if al_truthy(chkf) { xaire_check_fact(val0, rfact, env, dgen, mem, concat(nth(1, fn_), " h.refine")) } else { (true, None) });
+                if okc.is_none() {
+                    (None, err)
+                } else {
+                    let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![val0], env, facts, chkf, dgen, mem, nth(1, fn_));
+                    if ok2.is_none() {
+                        (None, nenv)
+                    } else {
+                        (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                    }
+                }
+            }
+        }
+    } else if ((op == "h.add") || (op == "h.sub") || (op == "h.mul") || (op == "h.div") || (op == "h.mod")) {
+        if (xaire_list_len(args) < 2) {
+            (None, vec![sym("trap"), "arity", concat(op, " expects 2 args")])
+        } else {
+            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let (ok1, dv0) = xaire_deref(nth(0, vals), dgen);
+                if ok1.is_none() {
+                    (None, dv0)
+                } else {
+                    let (ok2, dv1) = xaire_deref(nth(1, vals), dgen);
+                    if ok2.is_none() {
+                        (None, dv1)
+                    } else {
+                        let (ok3, res) = xaire_eval_h_num_op(op, dv0, dv1, astk);
+                        if ok3.is_none() {
+                            (None, res)
+                        } else {
+                            let (ok4, nenv) = xaire_bind_dsts_loop(dsts, vec![res], env, facts, chkf, dgen, mem, nth(1, fn_));
+                            if ok4.is_none() {
+                                (None, nenv)
+                            } else {
+                                (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if ((op == "h.fx.add") || (op == "h.fx.sub") || (op == "h.fx.mul") || (op == "h.fx.div") || (op == "h.fx.mod") || (op == "h.fx.and") || (op == "h.fx.or") || (op == "h.fx.xor") || (op == "h.fx.shl") || (op == "h.fx.shr")) {
+        if (xaire_list_len(args) < 2) {
+            (None, vec![sym("trap"), "arity", concat(op, " expects 2 args")])
+        } else {
+            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let (okd, dvals) = xaire_deref_list(vals, dgen, None);
+                if okd.is_none() {
+                    (None, dvals)
+                } else {
+                    let (ok3, res) = xaire_eval_h_fx_op(op, nth(0, dvals), nth(1, dvals));
+                    if ok3.is_none() {
+                        (None, res)
+                    } else {
+                        let (ok4, nenv) = xaire_bind_dsts_loop(dsts, vec![res], env, facts, chkf, dgen, mem, nth(1, fn_));
+                        if ok4.is_none() {
+                            (None, nenv)
+                        } else {
+                            (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                        }
+                    }
+                }
+            }
+        }
+    } else if ((op == "h.lt") || (op == "h.le") || (op == "h.gt") || (op == "h.ge") || (op == "h.num.eq") || (op == "h.fx.eq") || (op == "h.fx.lt") || (op == "h.fx.le") || (op == "h.fx.gt") || (op == "h.fx.ge") || (op == "h.eq") || (op == "h.ne") || (op == "h.equal")) {
+        if (xaire_list_len(args) < 2) {
+            (None, vec![sym("trap"), "arity", concat(op, " expects 2 args")])
+        } else {
+            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let (okd, dvals) = xaire_deref_list(vals, dgen, None);
+                if okd.is_none() {
+                    (None, dvals)
+                } else {
+                    let (ok3, res) = xaire_eval_h_cmp(op, nth(0, dvals), nth(1, dvals), dgen, mem);
+                    if ok3.is_none() {
+                        (None, res)
+                    } else {
+                        let (ok4, nenv) = xaire_bind_dsts_loop(dsts, vec![res], env, facts, chkf, dgen, mem, nth(1, fn_));
+                        if ok4.is_none() {
+                            (None, nenv)
+                        } else {
+                            (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                        }
+                    }
+                }
+            }
+        }
+    } else if (op == "h.f64.box") {
+        if (xaire_list_len(args) < 1) {
+            (None, vec![sym("trap"), "arity", "h.f64.box expects 1 arg"])
+        } else {
+            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let fv = xaire_unwrap_f64(nth(0, vals));
+                if (!f64p(fv)) {
+                    (None, vec![sym("trap"), "type", "h.f64.box expects f64"])
+                } else {
+                    let res = xaire_wrap_arena(fv, astk);
+                    let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![res], env, facts, chkf, dgen, mem, nth(1, fn_));
+                    if ok2.is_none() {
+                        (None, nenv)
+                    } else {
+                        (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                    }
+                }
+            }
+        }
+    } else if (op == "h.f64.unbox") {
+        if (xaire_list_len(args) < 1) {
+            (None, vec![sym("trap"), "arity", "h.f64.unbox expects 1 arg"])
+        } else {
+            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let (okd, dv) = xaire_deref_mem(nth(0, vals), dgen, mem);
+                if okd.is_none() {
+                    (None, dv)
+                } else {
+                    let fv = (if f64p(dv) { dv } else { (if numberp(dv) { f64(dv) } else { None }) });
+                    if (!f64p(fv)) {
+                        (None, vec![sym("trap"), "type", "h.f64.unbox expects boxed f64 or int"])
+                    } else {
+                        let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![xaire_mk_f64(fv)], env, facts, chkf, dgen, mem, nth(1, fn_));
+                        if ok2.is_none() {
+                            (None, nenv)
+                        } else {
+                            (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                        }
+                    }
+                }
+            }
+        }
+    } else if (op == "h.cons") {
+        if (xaire_list_len(args) < 2) {
+            (None, vec![sym("trap"), "arity", "h.cons expects 2 args"])
+        } else {
+            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let res = xaire_wrap_arena(cons(nth(0, vals), nth(1, vals)), astk);
+                let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![res], env, facts, chkf, dgen, mem, nth(1, fn_));
+                if ok2.is_none() {
+                    (None, nenv)
+                } else {
+                    (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                }
+            }
+        }
+    } else if ((op == "h.car") || (op == "h.cdr")) {
+        if (xaire_list_len(args) < 1) {
+            (None, vec![sym("trap"), "arity", concat(op, " expects 1 arg")])
+        } else {
+            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let (okd, dv) = xaire_deref_mem(nth(0, vals), dgen, mem);
+                if okd.is_none() {
+                    (None, dv)
+                } else if dv.is_none() {
+                    let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![None], env, facts, chkf, dgen, mem, nth(1, fn_));
+                    if ok2.is_none() {
+                        (None, nenv)
+                    } else {
+                        (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                    }
+                } else if ((!pairp(dv)) || al_truthy(xaire_raw_p(dv)) || al_truthy(xaire_special_val_p(dv))) {
+                    (None, vec![sym("trap"), "type", concat(op, ": expected pair")])
+                } else {
+                    let res = (if (op == "h.car") { head(dv) } else { tail(dv) });
+                    let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![res], env, facts, chkf, dgen, mem, nth(1, fn_));
+                    if ok2.is_none() {
+                        (None, nenv)
+                    } else {
+                        (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                    }
+                }
+            }
+        }
+    } else if (op == "h.vec.new") {
+        let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+        if ok.is_none() {
+            (None, vals)
+        } else {
+            let res = xaire_wrap_arena(xaire_list_to_vec(vals), astk);
+            let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![res], env, facts, chkf, dgen, mem, nth(1, fn_));
+            if ok2.is_none() {
+                (None, nenv)
+            } else {
+                (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+            }
+        }
+    } else if (op == "h.vec.len") {
+        if (xaire_list_len(args) < 1) {
+            (None, vec![sym("trap"), "arity", "h.vec.len expects 1 arg"])
+        } else {
+            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let (okd, dv) = xaire_deref(nth(0, vals), dgen);
+                if okd.is_none() {
+                    (None, dv)
+                } else if vecp(dv) {
+                    let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![dv.len()], env, facts, chkf, dgen, mem, nth(1, fn_));
+                    if ok2.is_none() {
+                        (None, nenv)
+                    } else {
+                        (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                    }
+                } else if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) {
+                    let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![xaire_list_len(nth(2, dv))], env, facts, chkf, dgen, mem, nth(1, fn_));
+                    if ok2.is_none() {
+                        (None, nenv)
+                    } else {
+                        (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                    }
+                } else if (al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) && (nth(2, dv) == 5)) {
+                    let addr = nth(1, dv);
+                    let hk = xaire_href_hdr_kind(addr, mem);
+                    let vlen = (if (numberp(hk) && (hk == 104)) { xaire_unwrap_int(xaire_mem_load(mem, (addr + 8), "i64")) } else { (if (numberp(hk) && ((hk == 120) || (hk == 152))) { al_div((xaire_href_totb(addr, mem) - 8), 8) } else { None }) });
+                    if vlen.is_none() {
+                        (None, vec![sym("trap"), "type", "h.vec.len expects vec or struct"])
+                    } else {
+                        let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![vlen], env, facts, chkf, dgen, mem, nth(1, fn_));
+                        if ok2.is_none() {
+                            (None, nenv)
+                        } else {
+                            (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                        }
+                    }
+                } else {
+                    (None, vec![sym("trap"), "type", "h.vec.len expects vec or struct"])
+                }
+            }
+        }
+    } else if (op == "h.vec.ref") {
+        if (xaire_list_len(args) < 2) {
+            (None, vec![sym("trap"), "arity", "h.vec.ref expects 2 args"])
+        } else {
+            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let (okd, dv) = xaire_deref(nth(0, vals), dgen);
+                if okd.is_none() {
+                    (None, dv)
+                } else if vecp(dv) {
+                    let (oki, idx) = xaire_resolve_idx(nth(1, vals), dv.len(), "h.vec.ref");
+                    if oki.is_none() {
+                        (None, idx)
+                    } else {
+                        let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![al_vec_ref(dv, idx)], env, facts, chkf, dgen, mem, nth(1, fn_));
+                        if ok2.is_none() {
+                            (None, nenv)
+                        } else {
+                            (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                        }
+                    }
+                } else if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) {
+                    let fs = nth(2, dv);
+                    let (oki, idx) = xaire_resolve_idx(nth(1, vals), xaire_list_len(fs), "h.vec.ref");
+                    if oki.is_none() {
+                        (None, idx)
+                    } else {
+                        let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![nth(idx, fs)], env, facts, chkf, dgen, mem, nth(1, fn_));
+                        if ok2.is_none() {
+                            (None, nenv)
+                        } else {
+                            (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                        }
+                    }
+                } else if (al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) && (nth(2, dv) == 5)) {
+                    let addr = nth(1, dv);
+                    let hk = xaire_href_hdr_kind(addr, mem);
+                    if (numberp(hk) && (hk == 104)) {
+                        let vlen = xaire_unwrap_int(xaire_mem_load(mem, (addr + 8), "i64"));
+                        let (oki, idx) = xaire_resolve_idx(nth(1, vals), vlen, "h.vec.ref");
+                        if oki.is_none() {
+                            (None, idx)
+                        } else {
+                            let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![xaire_mem_load(mem, (addr + 16 + (idx * 8)), "val")], env, facts, chkf, dgen, mem, nth(1, fn_));
+                            if ok2.is_none() {
+                                (None, nenv)
+                            } else {
+                                (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                            }
+                        }
+                    } else if (numberp(hk) && ((hk == 120) || (hk == 152))) {
+                        let nfields = al_div((xaire_href_totb(addr, mem) - 8), 8);
+                        let (oki, idx) = xaire_resolve_idx(nth(1, vals), nfields, "h.vec.ref");
+                        if oki.is_none() {
+                            (None, idx)
+                        } else {
+                            let rv = (if (idx == 0) { xaire_mem_load(mem, (addr + 8), "val") } else { (if (hk == 120) { xaire_wrap_arena(xaire_unwrap_f64(xaire_mem_load(mem, (addr + 16 + ((idx - 1) * 8)), "f64")), astk) } else { {
+    let iv = xaire_unwrap_int(xaire_mem_load(mem, (addr + 16 + ((idx - 1) * 8)), "i64"));
+    if al_truthy(xaire_fixnum_p(iv)) {
+        iv
+    } else {
+        xaire_wrap_arena(iv, astk)
+    }
+} }) });
+                            let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![rv], env, facts, chkf, dgen, mem, nth(1, fn_));
+                            if ok2.is_none() {
+                                (None, nenv)
+                            } else {
+                                (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                            }
+                        }
+                    } else {
+                        (None, vec![sym("trap"), "type", "h.vec.ref expects vec or struct"])
+                    }
+                } else {
+                    (None, vec![sym("trap"), "type", "h.vec.ref expects vec or struct"])
+                }
+            }
+        }
+    } else if ((op == "h.vec.set") || (op == "h.vec.set.reuse")) {
+        if (xaire_list_len(args) < 3) {
+            (None, vec![sym("trap"), "arity", concat(op, " expects 3 args")])
+        } else {
+            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let (okd, dv) = xaire_deref(nth(0, vals), dgen);
+                if okd.is_none() {
+                    (None, dv)
+                } else if vecp(dv) {
+                    let (oki, idx) = xaire_resolve_idx(nth(1, vals), dv.len(), op);
+                    if oki.is_none() {
+                        (None, idx)
+                    } else {
+                        let res = xaire_wrap_arena(vec_set(dv, idx, nth(2, vals)), astk);
+                        let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![res], env, facts, chkf, dgen, mem, nth(1, fn_));
+                        if ok2.is_none() {
+                            (None, nenv)
+                        } else {
+                            (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                        }
+                    }
+                } else if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) {
+                    let fs = nth(2, dv);
+                    let (oki, idx) = xaire_resolve_idx(nth(1, vals), xaire_list_len(fs), op);
+                    if oki.is_none() {
+                        (None, idx)
+                    } else {
+                        let res = xaire_wrap_arena(xaire_mk_struct(nth(1, dv), xaire_list_set(fs, idx, nth(2, vals))), astk);
+                        let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![res], env, facts, chkf, dgen, mem, nth(1, fn_));
+                        if ok2.is_none() {
+                            (None, nenv)
+                        } else {
+                            (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                        }
+                    }
+                } else {
+                    (None, vec![sym("trap"), "type", concat(op, " expects vec or struct")])
+                }
+            }
+        }
+    } else if (op == "h.str.len") {
+        if (xaire_list_len(args) < 1) {
+            (None, vec![sym("trap"), "arity", "h.str.len expects 1 arg"])
+        } else {
+            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let (okd, dv) = xaire_deref(nth(0, vals), dgen);
+                if okd.is_none() {
+                    (None, dv)
+                } else if (!stringp(dv)) {
+                    (None, vec![sym("trap"), "type", "h.str.len expects string"])
+                } else {
+                    let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![dv.len()], env, facts, chkf, dgen, mem, nth(1, fn_));
+                    if ok2.is_none() {
+                        (None, nenv)
+                    } else {
+                        (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                    }
+                }
+            }
+        }
+    } else if (op == "h.str.byte") {
+        if (xaire_list_len(args) < 2) {
+            (None, vec![sym("trap"), "arity", "h.str.byte expects 2 args"])
+        } else {
+            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let (okd, dv) = xaire_deref(nth(0, vals), dgen);
+                if okd.is_none() {
+                    (None, dv)
+                } else if (!stringp(dv)) {
+                    (None, vec![sym("trap"), "type", "h.str.byte expects string"])
+                } else {
+                    let (oki, idx) = xaire_resolve_idx(nth(1, vals), dv.len(), "h.str.byte");
+                    if oki.is_none() {
+                        (None, idx)
+                    } else {
+                        let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![al_at(dv, idx)], env, facts, chkf, dgen, mem, nth(1, fn_));
+                        if ok2.is_none() {
+                            (None, nenv)
+                        } else {
+                            (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                        }
+                    }
+                }
+            }
+        }
+    } else if (op == "h.str.cat") {
+        let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+        if ok.is_none() {
+            (None, vals)
+        } else {
+            let (okd, dvals) = xaire_deref_list(vals, dgen, None);
+            if okd.is_none() {
+                (None, dvals)
+            } else if (!al_truthy(xaire_all_strs_p(dvals))) {
+                (None, vec![sym("trap"), "type", "h.str.cat expects strings"])
+            } else {
+                let res = xaire_wrap_arena(bytes_concat(dvals), astk);
+                let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![res], env, facts, chkf, dgen, mem, nth(1, fn_));
+                if ok2.is_none() {
+                    (None, nenv)
+                } else {
+                    (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                }
+            }
+        }
+    } else if (op == "h.map.get") {
+        if (xaire_list_len(args) < 2) {
+            (None, vec![sym("trap"), "arity", "h.map.get expects 2 args"])
+        } else {
+            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let (okd, dm) = xaire_deref(nth(0, vals), dgen);
+                if okd.is_none() {
+                    (None, dm)
+                } else {
+                    let (okc, err) = xaire_check_no_dead_wl(vec![nth(1, vals)], dgen, xaire_st_agen(st));
+                    if okc.is_none() {
+                        (None, err)
+                    } else {
+                        let (okd2, dk) = xaire_deref(nth(1, vals), dgen);
+                        if okd2.is_none() {
+                            (None, dk)
+                        } else if (!mapp(dm)) {
+                            (None, vec![sym("trap"), "type", "h.map.get expects map"])
+                        } else {
+                            let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![dm.get(dk)], env, facts, chkf, dgen, mem, nth(1, fn_));
+                            if ok2.is_none() {
+                                (None, nenv)
+                            } else {
+                                (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if ((op == "h.map.put") || (op == "h.map.put.reuse")) {
+        if (xaire_list_len(args) < 3) {
+            (None, vec![sym("trap"), "arity", concat(op, " expects 3 args")])
+        } else {
+            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let (okd, dm) = xaire_deref(nth(0, vals), dgen);
+                if okd.is_none() {
+                    (None, dm)
+                } else {
+                    let (okc, err) = xaire_check_no_dead_wl(vec![nth(1, vals)], dgen, xaire_st_agen(st));
+                    if okc.is_none() {
+                        (None, err)
+                    } else {
+                        let (okd2, dk) = xaire_deref(nth(1, vals), dgen);
+                        if okd2.is_none() {
+                            (None, dk)
+                        } else if (!mapp(dm)) {
+                            (None, vec![sym("trap"), "type", concat(op, " expects map")])
+                        } else {
+                            let res = xaire_wrap_arena(map_put(dm, dk, nth(2, vals)), astk);
+                            let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![res], env, facts, chkf, dgen, mem, nth(1, fn_));
+                            if ok2.is_none() {
+                                (None, nenv)
+                            } else {
+                                (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if (op == "h.rev.reuse") {
+        if (xaire_list_len(args) < 1) {
+            (None, vec![sym("trap"), "arity", "h.rev.reuse expects 1 or 2 args"])
+        } else {
+            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let tail_2 = (if (xaire_list_len(vals) >= 2) { nth(1, vals) } else { None });
+                let (okr, revl) = xaire_rev_append_deref(nth(0, vals), tail_2, dgen);
+                if okr.is_none() {
+                    (None, revl)
+                } else {
+                    let res = xaire_wrap_arena(revl, astk);
+                    let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![res], env, facts, chkf, dgen, mem, nth(1, fn_));
+                    if ok2.is_none() {
+                        (None, nenv)
+                    } else {
+                        (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                    }
+                }
+            }
+        }
+    } else if (op == "h.struct.new") {
+        let has_k = (pairp(args) && al_eq(head(nth(0, args)), sym("imm-kind")));
+        let kname = (if al_truthy(has_k) { nth(1, nth(0, args)) } else { "vec" });
+        let fargs = (if al_truthy(has_k) { tail(args) } else { args });
+        let (ok, vals) = xaire_eval_ops_loop(fargs, env, mdata, vt, None);
+        if ok.is_none() {
+            (None, vals)
+        } else {
+            let res = xaire_wrap_arena(xaire_mk_struct(kname, vals), astk);
+            let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![res], env, facts, chkf, dgen, mem, nth(1, fn_));
+            if ok2.is_none() {
+                (None, nenv)
+            } else {
+                (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+            }
+        }
+    } else if (op == "h.struct.get") {
+        let has_k = (pairp(args) && al_eq(head(nth(0, args)), sym("imm-kind")));
+        let kname = (if al_truthy(has_k) { nth(1, nth(0, args)) } else { None });
+        let rem = (if al_truthy(has_k) { tail(args) } else { args });
+        if (xaire_list_len(rem) < 2) {
+            (None, vec![sym("trap"), "arity", "h.struct.get expects struct and index"])
+        } else {
+            let (ok, vals) = xaire_eval_ops_loop(rem, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let (okd, ds) = xaire_deref(nth(0, vals), dgen);
+                if okd.is_none() {
+                    (None, ds)
+                } else {
+                    let idx = xaire_unwrap_strict_int(nth(1, vals));
+                    if idx.is_none() {
+                        (None, vec![sym("trap"), "type", "h.struct.get expects int index"])
+                    } else if al_truthy(xaire_tag_head_p(ds, sym("xaire-struct"))) {
+                        if ((!kname.is_none()) && (!(kname == nth(1, ds)))) {
+                            (None, vec![sym("trap"), "type", concat("h.struct.get kind mismatch: expected ", kname)])
+                        } else {
+                            let fs = nth(2, ds);
+                            if ((idx < 0) || (idx >= xaire_list_len(fs))) {
+                                (None, vec![sym("trap"), "bounds", "h.struct.get index out of bounds"])
+                            } else {
+                                let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![nth(idx, fs)], env, facts, chkf, dgen, mem, nth(1, fn_));
+                                if ok2.is_none() {
+                                    (None, nenv)
+                                } else {
+                                    (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                                }
+                            }
+                        }
+                    } else if vecp(ds) {
+                        if ((idx < 0) || (idx >= ds.len())) {
+                            (None, vec![sym("trap"), "bounds", "h.struct.get index out of bounds"])
+                        } else {
+                            let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![al_vec_ref(ds, idx)], env, facts, chkf, dgen, mem, nth(1, fn_));
+                            if ok2.is_none() {
+                                (None, nenv)
+                            } else {
+                                (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                            }
+                        }
+                    } else {
+                        (None, vec![sym("trap"), "type", "h.struct.get expects struct or vec"])
+                    }
+                }
+            }
+        }
+    } else if (op == "h.clo.new") {
+        if ((xaire_list_len(args) < 1) || (nth(1, nth(0, args))).is_none()) {
+            (None, vec![sym("trap"), "arity", "h.clo.new expects closure fn name"])
+        } else {
+            let cname = nth(1, nth(0, args));
+            let (ok, caps) = xaire_eval_ops_loop(tail(args), env, mdata, vt, None);
+            if ok.is_none() {
+                (None, caps)
+            } else {
+                let clo = (if (stringp(cname) && (cname.len() > 7) && ((&cname[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xa_b_")) { vec![sym("xaire-clo"), (&cname[7..cname.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), caps, sym("builtin")] } else { xaire_mk_clo(cname, caps) });
+                let res = xaire_wrap_arena(clo, astk);
+                let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![res], env, facts, chkf, dgen, mem, nth(1, fn_));
+                if ok2.is_none() {
+                    (None, nenv)
+                } else {
+                    (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                }
+            }
+        }
+    } else if (op == "h.catch.enter") {
+        if ((xaire_list_len(args) < 1) || (!(al_eq(head(nth(0, args)), sym("blk-ref"))))) {
+            (None, vec![sym("trap"), "arity", "h.catch.enter expects handler block"])
+        } else {
+            let bref = nth(0, args);
+            let hname = nth(1, bref);
+            let harg_ops = nth(2, bref);
+            let (ok, hargs) = xaire_eval_ops_loop(harg_ops, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, hargs)
+            } else {
+                let nenv = xaire_save_result_count(env, sym("xaire-catch-results"), hname, None);
+                let cf = vec![xaire_st_cfid(st), fn_, hname, nenv, xaire_list_len(astk), hargs, xaire_st_cur_clo(st)];
+                let nkstk = cons(cf, xaire_st_kstk(st));
+                (true, vec![fn_, blk, al_wrap((pc + 1)), nenv, nth(4, st), nkstk, astk, ngen, dgen, nth(9, st), mem, nth(11, st), nth(12, st), (nth(13, st) - 1), (nth(14, st) + 1), mdata, fmap, chkf, nth(18, st), nth(19, st), nth(20, st), nth(21, st)])
+            }
+        }
+    } else if (op == "h.catch.exit") {
+        let kstk = xaire_st_kstk(st);
+        if (kstk.is_none() || (!(nth(0, head(kstk)) == xaire_st_cfid(st)))) {
+            (None, vec![sym("trap"), "user", "h.catch.exit without active catch frame in current call"])
+        } else {
+            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let (ok2, nenv) = (if dsts.is_none() { (true, env) } else { xaire_bind_dsts_loop(dsts, vals, env, facts, chkf, dgen, mem, nth(1, fn_)) });
+                if ok2.is_none() {
+                    (None, nenv)
+                } else {
+                    (true, vec![fn_, blk, al_wrap((pc + 1)), xaire_save_result_count(nenv, sym("xaire-catch-results"), nth(2, head(kstk)), xaire_result_count_attr(nth(6, inst), args, env)), nth(4, st), tail(kstk), astk, ngen, dgen, nth(9, st), mem, nth(11, st), nth(12, st), (nth(13, st) - 1), (nth(14, st) + 1), mdata, fmap, chkf, nth(18, st), nth(19, st), nth(20, st), nth(21, st)])
+                }
+            }
+        }
+    } else if (op == "h.arena.enter") {
+        let nastk = cons(cons(ngen, xaire_st_cfid(st)), astk);
+        (true, vec![fn_, blk, al_wrap((pc + 1)), env, nth(4, st), nth(5, st), nastk, (ngen + 1), dgen, nth(9, st), mem, nth(11, st), nth(12, st), (nth(13, st) - 1), (nth(14, st) + 1), mdata, fmap, chkf, nth(18, st), nth(19, st), nth(20, st), nth(21, st)])
+    } else if (op == "h.arena.exit") {
+        if (astk.is_none() || (!(tail(head(astk)) == xaire_st_cfid(st)))) {
+            (None, vec![sym("trap"), "user", "h.arena.exit without active arena in current frame"])
+        } else {
+            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let cur_gen = head(head(astk));
+                let rest_astk = tail(astk);
+                let outer_gen = (if rest_astk.is_none() { 0 } else { head(head(rest_astk)) });
+                let evst = vec![mem, xaire_st_hp(st), xaire_st_agen(st), xaire_st_asize(st)];
+                let (oke, eres) = xaire_evacuate_list(vals, dgen, outer_gen, evst, None);
+                if oke.is_none() {
+                    (None, eres)
+                } else {
+                    let evac_vals = head(eres);
+                    let nev = tail(eres);
+                    let nmem = nth(0, nev);
+                    let nhp = nth(1, nev);
+                    let nagen = nth(2, nev);
+                    let nasize = nth(3, nev);
+                    let ndgen = map_put(dgen, cur_gen, true);
+                    let count = xaire_result_count_attr(nth(6, inst), args, env);
+                    let renv = (if (pairp(dsts) && pairp(tail(dsts))) { xaire_save_result_count(env, sym("xaire-call-results"), nth(0, head(dsts)), count) } else { env });
+                    let (ok2, nenv) = xaire_bind_dsts_loop(dsts, evac_vals, renv, facts, chkf, ndgen, nmem, nth(1, fn_));
+                    if ok2.is_none() {
+                        (None, nenv)
+                    } else {
+                        (true, vec![fn_, blk, al_wrap((pc + 1)), nenv, nth(4, st), nth(5, st), rest_astk, ngen, ndgen, nagen, nmem, nhp, nth(12, st), (nth(13, st) - 1), (nth(14, st) + 1), mdata, fmap, chkf, nth(18, st), nth(19, st), nasize, nth(21, st)])
+                    }
+                }
+            }
+        }
+    } else if (op == "h.fuel") {
+        let (ok1, amt) = (if args.is_none() { (true, 1) } else { {
+    let (okv, fv) = xaire_eval_op(nth(0, args), env, mdata, vt);
+    if okv.is_none() {
+        (None, fv)
+    } else {
+        let iv = xaire_unwrap_strict_int(fv);
+        if numberp(iv) {
+            (true, iv)
+        } else {
+            (None, vec![sym("trap"), "type", "h.fuel expects integer amount"])
+        }
+    }
+} });
+        if ok1.is_none() {
+            (None, amt)
+        } else if (amt < 0) {
+            (None, vec![sym("trap"), "bounds", "h.fuel negative amount"])
+        } else {
+            let cost = (if (amt > 0) { amt } else { 1 });
+            let nf = (xaire_st_fuel(st) - cost);
+            if (nf < 0) {
+                (None, vec![sym("trap"), "fuel", "h.fuel exhausted"])
+            } else {
+                (true, vec![fn_, blk, al_wrap((pc + 1)), env, nth(4, st), nth(5, st), astk, ngen, dgen, nth(9, st), mem, nth(11, st), nth(12, st), nf, (nth(14, st) + cost), mdata, fmap, chkf, nth(18, st), nth(19, st), nth(20, st), nth(21, st)])
+            }
+        }
+    } else if (op == "h.case") {
+        if (xaire_list_len(args) < 1) {
+            (None, vec![sym("trap"), "arity", "h.case expects scrutinee"])
+        } else {
+            let (ok, v0) = xaire_eval_op(nth(0, args), env, mdata, vt);
+            if ok.is_none() {
+                (None, v0)
+            } else {
+                let (okd, dv) = xaire_deref(v0, dgen);
+                if okd.is_none() {
+                    (None, dv)
+                } else {
+                    let bref = xaire_match_case_arms(dv, tail(args), dgen);
+                    if bref.is_none() {
+                        (None, vec![sym("trap"), "bounds", "h.case: no matching arm and no default"])
+                    } else {
+                        xaire_jump_to_blk(st, fn_, nth(1, bref), nth(2, bref))
+                    }
+                }
+            }
+        }
+    } else if ((op == "call") || (op == "call.u")) {
+        if ((xaire_list_len(args) < 1) || (nth(1, nth(0, args))).is_none()) {
+            (None, vec![sym("trap"), "arity", concat(op, " expects callee")])
+        } else {
+            let cname = nth(1, nth(0, args));
+            let callee = fmap.get(cname);
+            if callee.is_none() {
+                (None, vec![sym("trap"), "user", concat("unknown function: ", cname)])
+            } else {
+                let (ok, vals) = xaire_eval_ops_loop(tail(args), env, mdata, vt, None);
+                if ok.is_none() {
+                    (None, vals)
+                } else {
+                    xaire_exec_call(callee, vals, dsts, None, st)
+                }
+            }
+        }
+    } else if (op == "call.clo") {
+        if (xaire_list_len(args) < 1) {
+            (None, vec![sym("trap"), "arity", "call.clo expects closure"])
+        } else {
+            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                xaire_exec_clo_call(head(vals), tail(vals), dsts, None, st)
+            }
+        }
+    } else if (op == "call.rt") {
+        if ((xaire_list_len(args) < 1) || (nth(1, nth(0, args))).is_none()) {
+            (None, vec![sym("trap"), "arity", "call.rt expects runtime fn"])
+        } else {
+            let rname = nth(1, nth(0, args));
+            let cfn = fmap.get(nth(1, nth(0, args)));
+            let (ok, vals) = xaire_eval_ops_loop(tail(args), env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else if (!cfn.is_none()) {
+                xaire_exec_call(cfn, vals, dsts, None, st)
+            } else if (rname == "rt_b_funcall") {
+                if (xaire_list_len(vals) < 1) {
+                    (None, vec![sym("trap"), "arity", "rt_b_funcall expects closure"])
+                } else {
+                    xaire_exec_clo_call(head(vals), tail(vals), dsts, None, st)
+                }
+            } else if (rname == "rt_b_apply") {
+                if (xaire_list_len(vals) < 2) {
+                    (None, vec![sym("trap"), "arity", "rt_b_apply expects closure and args"])
+                } else {
+                    let (oka, fargs) = xaire_flatten_apply_args(tail(vals), dgen, mem, None);
+                    if oka.is_none() {
+                        (None, fargs)
+                    } else {
+                        xaire_exec_clo_call(head(vals), fargs, dsts, None, st)
+                    }
+                }
+            } else {
+                let (okr, rvals) = xaire_call_rt(rname, vals, st);
+                if okr.is_none() {
+                    (None, rvals)
+                } else {
+                    let (ok2, nenv) = xaire_bind_dsts_loop(dsts, rvals, env, facts, chkf, dgen, mem, nth(1, fn_));
+                    if ok2.is_none() {
+                        (None, nenv)
+                    } else {
+                        (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                    }
+                }
+            }
+        }
+    } else if (op == "h.mv.call") {
+        if (xaire_list_len(args) < 1) {
+            (None, vec![sym("trap"), "arity", "h.mv.call expects target"])
+        } else {
+            let a0 = nth(0, args);
+            if (al_eq(head(a0), sym("imm-sym")) || al_eq(head(a0), sym("imm-str"))) {
+                let cname = nth(1, a0);
+                let callee = fmap.get(cname);
+                if callee.is_none() {
+                    (None, vec![sym("trap"), "user", concat("h.mv.call unknown fn: ", cname)])
+                } else {
+                    let (ok, vals) = xaire_eval_ops_loop(tail(args), env, mdata, vt, None);
+                    if ok.is_none() {
+                        (None, vals)
+                    } else {
+                        xaire_exec_call(callee, vals, dsts, None, st)
+                    }
+                }
+            } else {
+                let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+                if ok.is_none() {
+                    (None, vals)
+                } else {
+                    xaire_exec_clo_call(head(vals), tail(vals), dsts, None, st)
+                }
+            }
+        }
+    } else if ((op == "l.add") || (op == "l.sub") || (op == "l.mul") || (op == "l.and") || (op == "l.or") || (op == "l.xor") || (op == "l.shl") || (op == "l.shr") || (op == "l.sar") || (op == "l.sdiv") || (op == "l.udiv") || (op == "l.srem") || (op == "l.urem") || (op == "l.mulh") || (op == "l.umulh") || (op == "l.rotr32")) {
+        if (xaire_list_len(args) < 2) {
+            (None, vec![sym("trap"), "arity", concat(op, " expects 2 args")])
+        } else {
+            let w = (if pairp(dsts) { xaire_type_bits(nth(1, head(dsts))) } else { 64 });
+            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let (ok1, ia) = xaire_req_int(nth(0, vals), op);
+                if ok1.is_none() {
+                    (None, ia)
+                } else {
+                    let (ok2, ib) = xaire_req_int(nth(1, vals), op);
+                    if ok2.is_none() {
+                        (None, ib)
+                    } else {
+                        let (ok3, res) = xaire_eval_l_int2(op, ia, ib, w);
+                        if ok3.is_none() {
+                            (None, res)
+                        } else {
+                            let (ok4, nenv) = xaire_bind_dsts_loop(dsts, vec![res], env, facts, chkf, dgen, mem, nth(1, fn_));
+                            if ok4.is_none() {
+                                (None, nenv)
+                            } else {
+                                (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if ((op == "l.add.ovf") || (op == "l.sub.ovf") || (op == "l.mul.ovf") || (op == "l.add.c") || (op == "l.sub.c")) {
+        if (xaire_list_len(args) < 2) {
+            (None, vec![sym("trap"), "arity", concat(op, " expects 2 args")])
+        } else {
+            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let (ok1, ia) = xaire_req_int(nth(0, vals), op);
+                if ok1.is_none() {
+                    (None, ia)
+                } else {
+                    let (ok2, ib) = xaire_req_int(nth(1, vals), op);
+                    if ok2.is_none() {
+                        (None, ib)
+                    } else {
+                        let (ok3, res) = xaire_eval_l_ovf(op, ia, ib);
+                        if ok3.is_none() {
+                            (None, res)
+                        } else {
+                            let (ok4, nenv) = xaire_bind_dsts_loop(dsts, res, env, facts, chkf, dgen, mem, nth(1, fn_));
+                            if ok4.is_none() {
+                                (None, nenv)
+                            } else {
+                                (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if ((op == "l.not") || (op == "l.neg") || (op == "l.popcnt") || (op == "l.clz") || (op == "l.ctz") || (op == "l.bswap")) {
+        if (xaire_list_len(args) < 1) {
+            (None, vec![sym("trap"), "arity", concat(op, " expects 1 arg")])
+        } else {
+            let w = (if pairp(dsts) { xaire_type_bits(nth(1, head(dsts))) } else { 64 });
+            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let (ok1, a) = xaire_req_int(nth(0, vals), op);
+                if ok1.is_none() {
+                    (None, a)
+                } else {
+                    let rv = (if (op == "l.not") { xaire_int_wrap(xaire_u64_not(a, w), w) } else { (if (op == "l.neg") { xaire_int_wrap((0 - a), w) } else { (if (op == "l.popcnt") { xaire_popcnt(a, w) } else { (if (op == "l.clz") { xaire_clz64(a) } else { (if (op == "l.ctz") { xaire_ctz64(a) } else { xaire_bswap(a, w) }) }) }) }) });
+                    let res = xaire_mk_int_typed(rv, (if pairp(dsts) { nth(1, head(dsts)) } else { "i64" }));
+                    let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![res], env, facts, chkf, dgen, mem, nth(1, fn_));
+                    if ok2.is_none() {
+                        (None, nenv)
+                    } else {
+                        (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                    }
+                }
+            }
+        }
+    } else if ((op == "l.eq") || (op == "l.ne") || (op == "l.lt") || (op == "l.le") || (op == "l.gt") || (op == "l.ge") || (op == "l.ult") || (op == "l.ule") || (op == "l.ugt") || (op == "l.uge")) {
+        if (xaire_list_len(args) < 2) {
+            (None, vec![sym("trap"), "arity", concat(op, " expects 2 args")])
+        } else {
+            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let (ok1, ia) = xaire_req_int(nth(0, vals), op);
+                if ok1.is_none() {
+                    (None, ia)
+                } else {
+                    let (ok2, ib) = xaire_req_int(nth(1, vals), op);
+                    if ok2.is_none() {
+                        (None, ib)
+                    } else {
+                        let res = xaire_eval_l_cmp(op, ia, ib);
+                        let (ok3, nenv) = xaire_bind_dsts_loop(dsts, vec![res], env, facts, chkf, dgen, mem, nth(1, fn_));
+                        if ok3.is_none() {
+                            (None, nenv)
+                        } else {
+                            (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                        }
+                    }
+                }
+            }
+        }
+    } else if (op == "l.select") {
+        if (xaire_list_len(args) < 3) {
+            (None, vec![sym("trap"), "arity", "l.select expects 3 args"])
+        } else {
+            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let res = (if al_truthy(xaire_b1_true_p(nth(0, vals))) { nth(1, vals) } else { nth(2, vals) });
+                let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![res], env, facts, chkf, dgen, mem, nth(1, fn_));
+                if ok2.is_none() {
+                    (None, nenv)
+                } else {
+                    (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                }
+            }
+        }
+    } else if ((op == "l.zext") || (op == "l.sext") || (op == "l.trunc")) {
+        let dty = (if pairp(dsts) { nth(1, head(dsts)) } else { "i64" });
+        let mr = xaire_extract_mty_and_rest(args, dty);
+        let mty = head(mr);
+        let rem = tail(mr);
+        if (xaire_list_len(rem) < 1) {
+            (None, vec![sym("trap"), "arity", concat(op, " expects 1 operand")])
+        } else {
+            let sty = xaire_op_val_type(head(rem), vt);
+            let (ok, vals) = xaire_eval_ops_loop(rem, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let (ok1, raw) = xaire_req_int(nth(0, vals), op);
+                if ok1.is_none() {
+                    (None, raw)
+                } else {
+                    let sw = xaire_type_bits(sty);
+                    let dw = xaire_type_bits(mty);
+                    let rv = (if (op == "l.zext") { xaire_int_wrap(xaire_uwrap(raw, sw), dw) } else { (if (op == "l.sext") { xaire_int_wrap(xaire_int_wrap(raw, sw), dw) } else { xaire_int_wrap(xaire_uwrap(raw, dw), dw) }) });
+                    let res = xaire_mk_int_typed(rv, mty);
+                    let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![res], env, facts, chkf, dgen, mem, nth(1, fn_));
+                    if ok2.is_none() {
+                        (None, nenv)
+                    } else {
+                        (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                    }
+                }
+            }
+        }
+    } else if (op == "l.bitcast") {
+        let dty = (if pairp(dsts) { nth(1, head(dsts)) } else { "i64" });
+        let mr = xaire_extract_mty_and_rest(args, dty);
+        let mty = head(mr);
+        let rem = tail(mr);
+        if (xaire_list_len(rem) < 1) {
+            (None, vec![sym("trap"), "arity", "l.bitcast expects 1 operand"])
+        } else {
+            let sty = xaire_op_val_type(head(rem), vt);
+            let (ok, vals) = xaire_eval_ops_loop(rem, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let v0 = nth(0, vals);
+                let (okr, res) = (if ((mty == "f64") && ((sty == "i64") || al_truthy(xaire_tag_head_p(v0, sym("xaire-i64"))))) { {
+    let (oki, iv) = xaire_req_int(v0, op);
+    if oki.is_none() {
+        (None, iv)
+    } else {
+        (true, xaire_mk_f64(xaire_bits_to_f64(iv)))
+    }
+} } else { (if ((mty == "i64") && ((sty == "f64") || al_truthy(xaire_tag_head_p(v0, sym("xaire-f64"))))) { {
+    let (okf, fv) = xaire_req_f64(v0, op);
+    if okf.is_none() {
+        (None, fv)
+    } else {
+        (true, xaire_mk_i64(xaire_f64_to_bits(fv)))
+    }
+} } else { (if ((mty == "f32") && ((sty == "i32") || al_truthy(xaire_tag_head_p(v0, sym("xaire-i64"))))) { {
+    let (oki, iv) = xaire_req_int(v0, op);
+    if oki.is_none() {
+        (None, iv)
+    } else {
+        (true, xaire_mk_f64(xaire_bits32_to_f64(iv)))
+    }
+} } else { (if ((mty == "i32") && ((sty == "f32") || al_truthy(xaire_tag_head_p(v0, sym("xaire-f64"))))) { {
+    let (okf, fv) = xaire_req_f64(v0, op);
+    if okf.is_none() {
+        (None, fv)
+    } else {
+        (true, xaire_mk_int_typed(xaire_f64_to_bits32(fv), "i32"))
+    }
+} } else { (if ((mty == "ptr") && ((sty == "i64") || al_truthy(xaire_tag_head_p(v0, sym("xaire-i64"))))) { {
+    let (oki, iv) = xaire_req_int(v0, op);
+    if oki.is_none() {
+        (None, iv)
+    } else {
+        (true, xaire_mk_ptr(iv))
+    }
+} } else { (if ((mty == "i64") && ((sty == "ptr") || al_truthy(xaire_tag_head_p(v0, sym("xaire-ptr"))))) { {
+    let (oki, iv) = xaire_req_int(v0, op);
+    if oki.is_none() {
+        (None, iv)
+    } else {
+        (true, xaire_mk_i64(iv))
+    }
+} } else { (if ((mty == "i64") && ((sty == "val") || (!al_truthy(xaire_raw_p(v0))))) { {
+    let (okd, dv) = xaire_deref(v0, dgen);
+    if okd.is_none() {
+        (None, dv)
+    } else {
+        (true, xaire_mk_i64(xaire_val_to_word64(dv)))
+    }
+} } else { (if ((mty == "val") && ((sty == "i64") || al_truthy(xaire_tag_head_p(v0, sym("xaire-i64"))) || al_truthy(xaire_tag_head_p(v0, sym("xaire-ptr"))))) { {
+    let (oki, iv) = xaire_req_int(v0, op);
+    if oki.is_none() {
+        (None, iv)
+    } else {
+        (true, xaire_word64_to_val(xaire_uwrap(iv, 64)))
+    }
+} } else { (true, v0) }) }) }) }) }) }) }) });
+                if okr.is_none() {
+                    (None, res)
+                } else {
+                    let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![res], env, facts, chkf, dgen, mem, nth(1, fn_));
+                    if ok2.is_none() {
+                        (None, nenv)
+                    } else {
+                        (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                    }
+                }
+            }
+        }
+    } else if (op == "l.val.bits") {
+        if (xaire_list_len(args) < 1) {
+            (None, vec![sym("trap"), "arity", "l.val.bits expects 1 operand"])
+        } else {
+            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let (okd, dv) = xaire_deref(nth(0, vals), dgen);
+                if okd.is_none() {
+                    (None, dv)
+                } else {
+                    let w64 = (if (al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) || al_truthy(xaire_tag_head_p(dv, sym("xaire-ptr"))) || al_truthy(xaire_tag_head_p(dv, sym("xaire-i64"))) || al_truthy(xaire_tag_head_p(dv, sym("xaire-f64"))) || al_truthy(xaire_tag_head_p(dv, sym("xaire-b1"))) || dv.is_none() || al_eq(dv, true) || al_truthy(xaire_fixnum_p(dv))) { xaire_val_to_word64(dv) } else { (if numberp(dv) { ((xaire_str_hash56(concat("B:", dv.to_string())) * 8) + 6) } else { (if symbolp(dv) { ((xaire_str_hash56(concat("S:", symbol_to_string(dv))) * 8) + 3) } else { (if stringp(dv) { ((xaire_str_hash56(concat("T:", dv)) * 8) + 2) } else { (if al_truthy(xaire_tag_head_p(dv, sym("xaire-clo"))) { ((xaire_str_hash56(concat("C:", format_sexp(dv))) * 8) + 4) } else { (if al_truthy(xaire_tag_head_p(dv, sym("xaire-hamt-fallback"))) { 341 } else { (if f64p(dv) { ((xaire_str_hash56(concat("F:", xaire_f64_to_bits(dv).to_string())) * 8) + 5) } else { (if (pairp(dv) && (!al_truthy(xaire_raw_p(dv))) && (!al_truthy(xaire_special_val_p(dv)))) { ((xaire_str_hash56(concat("P:", xaire_format_val(dv))) * 8) + 1) } else { {
+    let (okt, tg) = xaire_val_tag(dv, dgen, mem);
+    if (al_truthy(okt) && numberp(tg) && (tg >= 1) && (tg <= 6)) {
+        ((xaire_str_hash56(concat("V:", xaire_format_val(dv))) * 8) + tg)
+    } else {
+        0
+    }
+} }) }) }) }) }) }) }) });
+                    let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![xaire_mk_i64(w64)], env, facts, chkf, dgen, mem, nth(1, fn_));
+                    if ok2.is_none() {
+                        (None, nenv)
+                    } else {
+                        (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                    }
+                }
+            }
+        }
+    } else if (op == "l.fix.word") {
+        if (xaire_list_len(args) < 1) {
+            (None, vec![sym("trap"), "arity", "l.fix.word expects 1 operand"])
+        } else {
+            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let (oki, w) = xaire_req_int(nth(0, vals), op);
+                if oki.is_none() {
+                    (None, w)
+                } else {
+                    let masked = xaire_u64_and(xaire_uwrap(w, 64), (bigint("18446744073709551616") - 8));
+                    let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![xaire_word64_to_val(masked)], env, facts, chkf, dgen, mem, nth(1, fn_));
+                    if ok2.is_none() {
+                        (None, nenv)
+                    } else {
+                        (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                    }
+                }
+            }
+        }
+    } else if ((op == "l.fadd") || (op == "l.fsub") || (op == "l.fmul") || (op == "l.fdiv") || (op == "l.fsqrt") || (op == "l.fma") || (op == "l.cvt.i64.f64") || (op == "l.cvt.f64.i64") || (op == "l.cvt.f32.f64") || (op == "l.cvt.f64.f32")) {
+        let d0ty = (if pairp(dsts) { nth(1, head(dsts)) } else { "f64" });
+        let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+        if ok.is_none() {
+            (None, vals)
+        } else {
+            let (ok3, res) = xaire_eval_l_float(op, vals, d0ty);
+            if ok3.is_none() {
+                (None, res)
+            } else {
+                let (ok4, nenv) = xaire_bind_dsts_loop(dsts, vec![res], env, facts, chkf, dgen, mem, nth(1, fn_));
+                if ok4.is_none() {
+                    (None, nenv)
+                } else {
+                    (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                }
+            }
+        }
+    } else if (op == "l.fcmp") {
+        let has_p = (pairp(args) && al_eq(head(head(args)), sym("imm-sym")));
+        let pred = (if al_truthy(has_p) { nth(1, head(args)) } else { "eq" });
+        let rem = (if al_truthy(has_p) { tail(args) } else { args });
+        if (xaire_list_len(rem) < 2) {
+            (None, vec![sym("trap"), "arity", "l.fcmp expects 2 float args"])
+        } else {
+            let (ok, vals) = xaire_eval_ops_loop(rem, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let (ok1, fa) = xaire_req_f64(nth(0, vals), op);
+                if ok1.is_none() {
+                    (None, fa)
+                } else {
+                    let (ok2, fb) = xaire_req_f64(nth(1, vals), op);
+                    if ok2.is_none() {
+                        (None, fb)
+                    } else {
+                        let res = xaire_mk_b1(xaire_fcmp(pred, fa, fb));
+                        let (ok3, nenv) = xaire_bind_dsts_loop(dsts, vec![res], env, facts, chkf, dgen, mem, nth(1, fn_));
+                        if ok3.is_none() {
+                            (None, nenv)
+                        } else {
+                            (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                        }
+                    }
+                }
+            }
+        }
+    } else if (op == "l.cycles") {
+        let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![xaire_mk_i64(xaire_st_cyc(st))], env, facts, chkf, dgen, mem, nth(1, fn_));
+        if ok2.is_none() {
+            (None, nenv)
+        } else {
+            (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+        }
+    } else if (op == "l.clo.self") {
+        let cclo = xaire_st_cur_clo(st);
+        if cclo.is_none() {
+            (None, vec![sym("trap"), "type", "l.clo.self called outside closure invocation"])
+        } else {
+            let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![cclo], env, facts, chkf, dgen, mem, nth(1, fn_));
+            if ok2.is_none() {
+                (None, nenv)
+            } else {
+                (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+            }
+        }
+    } else if (op == "l.cpu.has") {
+        if ((xaire_list_len(args) < 1) || (nth(1, nth(0, args))).is_none()) {
+            (None, vec![sym("trap"), "arity", "l.cpu.has expects feature name"])
+        } else {
+            let feat = nth(1, nth(0, args));
+            let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![xaire_mk_b1(xaire_cpu_has_p(feat))], env, facts, chkf, dgen, mem, nth(1, fn_));
+            if ok2.is_none() {
+                (None, nenv)
+            } else {
+                (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+            }
+        }
+    } else if (op == "l.ptr.to.i64") {
+        if (xaire_list_len(args) < 1) {
+            (None, vec![sym("trap"), "arity", "l.ptr.to.i64 expects 1 operand"])
+        } else {
+            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let (oki, iv) = xaire_req_int(nth(0, vals), op);
+                if oki.is_none() {
+                    (None, iv)
+                } else {
+                    let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![xaire_mk_i64(iv)], env, facts, chkf, dgen, mem, nth(1, fn_));
+                    if ok2.is_none() {
+                        (None, nenv)
+                    } else {
+                        (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                    }
+                }
+            }
+        }
+    } else if (op == "l.i64.to.ptr") {
+        if (xaire_list_len(args) < 1) {
+            (None, vec![sym("trap"), "arity", "l.i64.to.ptr expects 1 operand"])
+        } else {
+            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let (oki, iv) = xaire_req_int(nth(0, vals), op);
+                if oki.is_none() {
+                    (None, iv)
+                } else {
+                    let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![xaire_mk_ptr(iv)], env, facts, chkf, dgen, mem, nth(1, fn_));
+                    if ok2.is_none() {
+                        (None, nenv)
+                    } else {
+                        (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                    }
+                }
+            }
+        }
+    } else if (op == "l.ptr.add") {
+        if (xaire_list_len(args) < 2) {
+            (None, vec![sym("trap"), "arity", "l.ptr.add expects 2 operands"])
+        } else {
+            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let (okb, b) = xaire_req_int(nth(0, vals), op);
+                if okb.is_none() {
+                    (None, b)
+                } else {
+                    let (oko, off) = xaire_req_int(nth(1, vals), op);
+                    if oko.is_none() {
+                        (None, off)
+                    } else {
+                        let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![xaire_mk_ptr((b + off))], env, facts, chkf, dgen, mem, nth(1, fn_));
+                        if ok2.is_none() {
+                            (None, nenv)
+                        } else {
+                            (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                        }
+                    }
+                }
+            }
+        }
+    } else if (op == "l.val.from.i64") {
+        if (xaire_list_len(args) < 1) {
+            (None, vec![sym("trap"), "arity", "l.val.from.i64 expects 1 operand"])
+        } else {
+            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let (oki, w) = xaire_req_int(nth(0, vals), op);
+                if oki.is_none() {
+                    (None, w)
+                } else {
+                    let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![xaire_word64_to_val(xaire_uwrap(w, 64))], env, facts, chkf, dgen, mem, nth(1, fn_));
+                    if ok2.is_none() {
+                        (None, nenv)
+                    } else {
+                        (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+                    }
+                }
+            }
+        }
+    } else if (op == "l.hp.get") {
+        let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![xaire_mk_i64(xaire_st_hp(st))], env, facts, chkf, dgen, mem, nth(1, fn_));
+        if ok2.is_none() {
+            (None, nenv)
+        } else {
+            (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+        }
+    } else if (op == "l.hp.set") {
+        if (xaire_list_len(args) < 1) {
+            (None, vec![sym("trap"), "arity", "l.hp.set expects 1 operand"])
+        } else {
+            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let (oki, nhp) = xaire_req_int(nth(0, vals), op);
+                if oki.is_none() {
+                    (None, nhp)
+                } else {
+                    (true, xaire_st_with_mem(st, al_wrap((pc + 1)), env, xaire_st_agen(st), mem, xaire_uwrap(nhp, 64), xaire_st_tc(st), 1, xaire_st_asize(st)))
+                }
+            }
+        }
+    } else if (op == "l.hl.get") {
+        let tc = xaire_st_tc(st);
+        let hl0 = tc.get(-1);
+        let hl = (if numberp(hl0) { hl0 } else { {
+    let ne = tc.get(24);
+    if numberp(ne) {
+        ne
+    } else {
+        268500992
+    }
+} });
+        let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![xaire_mk_i64(hl)], env, facts, chkf, dgen, mem, nth(1, fn_));
+        if ok2.is_none() {
+            (None, nenv)
+        } else {
+            (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+        }
+    } else if (op == "l.hl.set") {
+        if (xaire_list_len(args) < 1) {
+            (None, vec![sym("trap"), "arity", "l.hl.set expects 1 operand"])
+        } else {
+            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let (oki, nhl) = xaire_req_int(nth(0, vals), op);
+                if oki.is_none() {
+                    (None, nhl)
+                } else {
+                    let ntc = map_put(xaire_st_tc(st), -1, xaire_uwrap(nhl, 64));
+                    (true, xaire_st_with_mem(st, al_wrap((pc + 1)), env, xaire_st_agen(st), mem, xaire_st_hp(st), ntc, 1, xaire_st_asize(st)))
+                }
+            }
+        }
+    } else if (op == "l.fp.get") {
+        let fp = (140737488355328 - ((1 + xaire_st_cfid(st)) * 64));
+        let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![xaire_mk_i64(fp)], env, facts, chkf, dgen, mem, nth(1, fn_));
+        if ok2.is_none() {
+            (None, nenv)
+        } else {
+            (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+        }
+    } else if (op == "l.sym.addr") {
+        if ((xaire_list_len(args) < 1) || (!(al_eq(head(nth(0, args)), sym("imm-sym")))) || (!(stringp(nth(1, nth(0, args)))))) {
+            (None, vec![sym("trap"), "arity", "l.sym.addr expects (sym LABEL)"])
+        } else {
+            let sname = nth(1, nth(0, args));
+            let addr = (4194304 + (xaire_str_hash56(concat("SYM:", sname)) * 8));
+            let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![xaire_mk_i64(addr)], env, facts, chkf, dgen, mem, nth(1, fn_));
+            if ok2.is_none() {
+                (None, nenv)
+            } else {
+                (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
+            }
+        }
+    } else if (op == "l.alloca") {
+        if (xaire_list_len(args) < 1) {
+            (None, vec![sym("trap"), "arity", "l.alloca expects 1 operand"])
+        } else {
+            let a0 = nth(0, args);
+            if (!(al_eq(head(a0), sym("imm-i")))) {
+                (None, vec![sym("trap"), "type", "l.alloca expects immediate integer size"])
+            } else {
+                let sz = nth(1, a0);
+                if ((!numberp(sz)) || f64p(sz) || (sz < 1) || (sz > 65536)) {
+                    (None, vec![sym("trap"), "bounds", "l.alloca size must be in 1..65536"])
+                } else if ((xaire_st_fuel(st) - 1) < 0) {
+                    (None, vec![sym("trap"), "fuel", "l.alloca fuel limit exhausted"])
+                } else {
+                    let asz = (al_div((sz + 15), 16) * 16);
+                    let tc = xaire_st_tc(st);
+                    let sp0 = tc.get(-2);
+                    let base = (if numberp(sp0) { sp0 } else { 536870912 });
+                    let nsp = (base + asz);
+                    let m1 = xaire_zero_mem_loop(mem, base, 0, asz);
+                    let ntc = map_put(tc, -2, nsp);
+                    let res = xaire_mk_ptr(base);
+                    let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![res], env, facts, chkf, dgen, m1, nth(1, fn_));
+                    if ok2.is_none() {
+                        (None, nenv)
+                    } else {
+                        (true, xaire_st_with_mem(st, al_wrap((pc + 1)), nenv, xaire_st_agen(st), m1, xaire_st_hp(st), ntc, 1, xaire_st_asize(st)))
+                    }
+                }
+            }
+        }
+    } else if (op == "l.icache.flush") {
+        if (xaire_list_len(args) < 2) {
+            (None, vec![sym("trap"), "arity", "l.icache.flush expects 2 operands"])
+        } else {
+            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let (ok0, _b) = xaire_req_int(nth(0, vals), op);
+                if ok0.is_none() {
+                    (None, _b)
+                } else {
+                    let (ok1, _l) = xaire_req_int(nth(1, vals), op);
+                    if ok1.is_none() {
+                        (None, _l)
+                    } else {
+                        (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), env))
+                    }
+                }
+            }
+        }
+    } else if ((op == "l.fence") || (op == "l.spin-hint")) {
+        (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), env))
+    } else if (op == "l.sys") {
+        let sname = (if (pairp(args) && stringp(nth(1, nth(0, args)))) { nth(1, nth(0, args)) } else { "" });
+        (None, vec![sym("trap"), "cap", concat("l.sys syscall not permitted in interpreter: ", sname)])
+    } else if ((op == "l.alloc") || (op == "l.alloc.fill") || (op == "l.tag") || (op == "l.addr") || (op == "l.load") || (op == "l.load.imm") || (op == "l.load.vol") || (op == "l.store") || (op == "l.loadx") || (op == "l.storex") || (op == "l.store.wb") || (op == "l.memcpy") || (op == "l.memset") || (op == "l.tc.load") || (op == "l.tc.store") || (op == "l.load.acq") || (op == "l.load.sc") || (op == "l.store.rel") || (op == "l.store.sc") || (op == "l.cas") || (op == "l.xchg") || (op == "l.xadd")) {
+        xaire_eval_l_mem(inst, st)
+    } else if ((op == "v.load") || (op == "v.store") || (op == "v.add") || (op == "v.mul") || (op == "v.fma") || (op == "v.broadcast") || (op == "v.cmpeq") || (op == "v.movemask") || (op == "v.reduce")) {
+        xaire_eval_simd(inst, st)
+    } else {
+        (None, vec![sym("trap"), "user", concat("unsupported instruction: ", op)])
+    }
+}
+
+/// Truncates excess multi-value results or pads missing slots with `nil` to match an exact target arity.
+pub fn xaire_fit_mv_vals(xs: Val, n: Val, acc: Val) -> Val {
+    if (n <= 0) {
+        reverse(acc)
+    } else if xs.is_none() {
+        xaire_fit_mv_vals(None, (n - 1), cons(None, acc))
+    } else {
+        xaire_fit_mv_vals(tail(xs), (n - 1), cons(head(xs), acc))
+    }
+}
+
+/// Pops any arenas owned by a returning call frame and marks their generations dead in `dead-gens`.
+pub fn xaire_drop_arenas_for_frame(astk: Val, dgen: Val, cfid: Val) -> Val {
+    if (pairp(astk) && (tail(head(astk)) == cfid)) {
+        xaire_drop_arenas_for_frame(tail(astk), map_put(dgen, head(head(astk)), true), cfid)
+    } else {
+        cons(astk, dgen)
+    }
+}
+
+/// Resolves a `catch-result-count` attribute (literal count, prior `call`, `handler`, or `join`) for exact MV propagation.
+pub fn xaire_result_count_attr(attrs: Val, args: Val, env: Val) -> Val {
+    if attrs.is_none() {
+        None
+    } else {
+        let a = head(attrs);
+        if (head(a) == "catch-result-count") {
+            let v = nth(1, a);
+            if (numberp(v) && (!f64p(v)) && (v >= 0) && (v <= 8)) {
+                v
+            } else if ((v == "call") && pairp(args) && al_eq(head(head(args)), sym("var"))) {
+                xaire_read_result_count(env, sym("xaire-call-results"), nth(1, head(args)))
+            } else if (pairp(v) && pairp(tail(v)) && stringp(nth(1, v))) {
+                if (head(v) == "handler") {
+                    xaire_read_result_count(env, sym("xaire-catch-results"), nth(1, v))
+                } else if (head(v) == "join") {
+                    xaire_read_result_count(env, sym("xaire-join-results"), nth(1, v))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            xaire_result_count_attr(tail(attrs), args, env)
+        }
+    }
+}
+
+/// Slices a returned value list down to the dynamic result count when fewer values were produced than static slots.
+pub fn xaire_take_result_count(vals: Val, count: Val) -> Val {
+    let n = xaire_list_len(vals);
+    if (count.is_none() || (count >= n)) {
+        vals
+    } else {
+        xaire_fit_mv_vals(vals, count, None)
+    }
+}
+
+/// Reads a `catch-result-handler` attribute on `ret` to forward the dynamic MV count delivered to that catch handler.
+pub fn xaire_ret_result_count(attrs: Val, env: Val) -> Val {
+    if attrs.is_none() {
+        None
+    } else {
+        let a = head(attrs);
+        if (head(a) == "catch-result-handler") {
+            let handler = nth(1, a);
+            if stringp(handler) {
+                xaire_read_result_count(env, sym("xaire-catch-results"), handler)
+            } else {
+                None
+            }
+        } else {
+            xaire_ret_result_count(tail(attrs), env)
+        }
+    }
+}
+
+/// Main terminator dispatcher for `jump`, `br`, `switch`, `ret`, `tailcall*`, `trap`, `h.case`,
+/// `unreachable`, and cross-function `h.catch-ret` with call-stack/arena unwinding and evacuation.
+pub fn xaire_exec_term(term: Val, st: Val) -> Val {
+    let op = nth(1, term);
+    let args = nth(2, term);
+    let fn_ = xaire_st_fn(st);
+    let env = xaire_st_env(st);
+    let vt = nth(6, fn_);
+    let dgen = xaire_st_dgen(st);
+    let mem = xaire_st_mem(st);
+    let chkf = xaire_st_chkf(st);
+    let mdata = xaire_st_data(st);
+    let fmap = xaire_st_fmap(st);
+    if (op == "jump") {
+        if ((xaire_list_len(args) < 1) || (!(al_eq(head(nth(0, args)), sym("blk-ref"))))) {
+            (None, vec![sym("trap"), "arity", "jump expects block ref"])
+        } else {
+            let bref = nth(0, args);
+            let bname = nth(1, bref);
+            let bargs = nth(2, bref);
+            let attrs = nth(3, term);
+            let count = (if attrs.is_none() { None } else { xaire_result_count_attr(attrs, bargs, env) });
+            let nst = (if (count.is_none() && (xaire_read_result_count(env, sym("xaire-join-results"), bname)).is_none()) { st } else { xaire_st_with_pc(st, fn_, xaire_st_blk(st), xaire_st_pc(st), xaire_save_result_count(env, sym("xaire-join-results"), bname, count)) });
+            xaire_jump_to_blk(nst, fn_, bname, bargs)
+        }
+    } else if (op == "br") {
+        if (xaire_list_len(args) < 3) {
+            (None, vec![sym("trap"), "arity", "br expects cond and 2 targets"])
+        } else {
+            let (ok, cnd) = xaire_eval_op(nth(0, args), env, mdata, vt);
+            if ok.is_none() {
+                (None, cnd)
+            } else {
+                let bref = (if al_truthy(xaire_b1_true_p(cnd)) { nth(1, args) } else { nth(2, args) });
+                xaire_jump_to_blk(st, fn_, nth(1, bref), nth(2, bref))
+            }
+        }
+    } else if (op == "switch") {
+        if (xaire_list_len(args) < 1) {
+            (None, vec![sym("trap"), "arity", "switch expects scrutinee"])
+        } else {
+            let (ok, v0) = xaire_eval_op(nth(0, args), env, mdata, vt);
+            if ok.is_none() {
+                (None, v0)
+            } else {
+                let (okd, dv) = xaire_deref(v0, dgen);
+                if okd.is_none() {
+                    (None, dv)
+                } else {
+                    let bref = xaire_match_case_arms(dv, tail(args), dgen);
+                    if bref.is_none() {
+                        (None, vec![sym("trap"), "bounds", "switch: no default block"])
+                    } else {
+                        xaire_jump_to_blk(st, fn_, nth(1, bref), nth(2, bref))
+                    }
+                }
+            }
+        }
+    } else if (op == "ret") {
+        let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+        if ok.is_none() {
+            (None, vals)
+        } else {
+            let attrs = nth(3, term);
+            let count = al_or(xaire_result_count_attr(attrs, args, env), || xaire_ret_result_count(attrs, env));
+            let rvals = xaire_take_result_count(vals, count);
+            let cstk = xaire_st_cstk(st);
+            if cstk.is_none() {
+                (None, cons(sym("done"), xaire_reify_mem_list(rvals, mem, dgen, None)))
+            } else {
+                let fr = head(cstk);
+                let rfn = nth(0, fr);
+                let rblk = nth(1, fr);
+                let rpc = nth(2, fr);
+                let renv = nth(3, fr);
+                let rdsts = nth(4, fr);
+                let rfid = nth(5, fr);
+                let rclo = nth(6, fr);
+                let nkstk = xaire_drop_catches_for_frame(xaire_st_kstk(st), rfid);
+                let ad = xaire_drop_arenas_for_frame(xaire_st_astk(st), dgen, xaire_st_cfid(st));
+                let nastk = head(ad);
+                let ndgen = tail(ad);
+                let rins = al_vec_ref(nth(3, rblk), al_wrap((rpc - 1)));
+                let rfacts = nth(4, rins);
+                let (ok2, nenv) = (if rdsts.is_none() { (true, renv) } else { xaire_bind_dsts_loop(rdsts, (if al_truthy(nth(7, fr)) { xaire_fit_mv_vals(rvals, xaire_list_len(rdsts), None) } else { rvals }), xaire_save_call_result_count(rdsts, rvals, renv), rfacts, chkf, ndgen, mem, nth(1, rfn)) });
+                if ok2.is_none() {
+                    (None, nenv)
+                } else {
+                    (true, vec![rfn, rblk, rpc, nenv, tail(cstk), nkstk, nastk, nth(7, st), ndgen, nth(9, st), mem, nth(11, st), nth(12, st), (nth(13, st) - 1), (nth(14, st) + 1), mdata, fmap, chkf, nth(18, st), rfid, nth(20, st), rclo])
+                }
+            }
+        }
+    } else if ((op == "tailcall") || (op == "tailcall.u")) {
+        if ((xaire_list_len(args) < 1) || (nth(1, nth(0, args))).is_none()) {
+            (None, vec![sym("trap"), "arity", concat(op, " expects callee")])
+        } else {
+            let cname = nth(1, nth(0, args));
+            let callee = fmap.get(cname);
+            if callee.is_none() {
+                (None, vec![sym("trap"), "user", concat("tailcall unknown fn: ", cname)])
+            } else {
+                let (ok, vals) = xaire_eval_ops_loop(tail(args), env, mdata, vt, None);
+                if ok.is_none() {
+                    (None, vals)
+                } else {
+                    xaire_exec_call(callee, vals, None, true, st)
+                }
+            }
+        }
+    } else if (op == "tailcall.clo") {
+        if (xaire_list_len(args) < 1) {
+            (None, vec![sym("trap"), "arity", "tailcall.clo expects closure"])
+        } else {
+            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                xaire_exec_clo_call(head(vals), tail(vals), None, true, st)
+            }
+        }
+    } else if (op == "tailcall.rt") {
+        if ((xaire_list_len(args) < 1) || (nth(1, nth(0, args))).is_none()) {
+            (None, vec![sym("trap"), "arity", "tailcall.rt expects runtime fn"])
+        } else {
+            let cfid = xaire_st_cfid(st);
+            let kstk = xaire_st_kstk(st);
+            let astk = xaire_st_astk(st);
+            if ((pairp(kstk) && (nth(0, head(kstk)) == cfid)) || (pairp(astk) && (tail(head(astk)) == cfid))) {
+                (None, vec![sym("trap"), "user", "tailcall.rt illegal inside active catch or arena region"])
+            } else {
+                let rname = nth(1, nth(0, args));
+                let cfn = fmap.get(nth(1, nth(0, args)));
+                let (ok, vals) = xaire_eval_ops_loop(tail(args), env, mdata, vt, None);
+                if ok.is_none() {
+                    (None, vals)
+                } else if (!cfn.is_none()) {
+                    xaire_exec_call(cfn, vals, None, true, st)
+                } else if (rname == "rt_b_funcall") {
+                    if (xaire_list_len(vals) < 1) {
+                        (None, vec![sym("trap"), "arity", "rt_b_funcall expects closure"])
+                    } else {
+                        xaire_exec_clo_call(head(vals), tail(vals), None, true, st)
+                    }
+                } else if (rname == "rt_b_apply") {
+                    if (xaire_list_len(vals) < 2) {
+                        (None, vec![sym("trap"), "arity", "rt_b_apply expects closure and args"])
+                    } else {
+                        let (oka, fargs) = xaire_flatten_apply_args(tail(vals), dgen, mem, None);
+                        if oka.is_none() {
+                            (None, fargs)
+                        } else {
+                            xaire_exec_clo_call(head(vals), fargs, None, true, st)
+                        }
+                    }
+                } else {
+                    let (okr, rvals) = xaire_call_rt(rname, vals, st);
+                    if okr.is_none() {
+                        (None, rvals)
+                    } else {
+                        xaire_return_rvals(rvals, None, true, st)
+                    }
+                }
+            }
+        }
+    } else if (op == "h.catch-ret") {
+        if xaire_st_kstk(st).is_none() {
+            (None, vec![sym("trap"), "user", "h.catch-ret with no active catch frame"])
+        } else {
+            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            if ok.is_none() {
+                (None, vals)
+            } else {
+                let rvals = xaire_take_result_count(vals, xaire_result_count_attr(nth(3, term), args, env));
+                let cf = head(xaire_st_kstk(st));
+                let nkstk = tail(xaire_st_kstk(st));
+                let target_fid = nth(0, cf);
+                let target_fn = nth(1, cf);
+                let hname = nth(2, cf);
+                let senv = nth(3, cf);
+                let sadepth = nth(4, cf);
+                let extra = nth(5, cf);
+                let sclo = nth(6, cf);
+                let ncstk = xaire_unwind_cstk_to(xaire_st_cstk(st), target_fid);
+                let outer_astk = xaire_unwind_arenas_to(xaire_st_astk(st), sadepth, dgen);
+                let nastk = head(outer_astk);
+                let ndgen = tail(outer_astk);
+                let outer_gen = (if nastk.is_none() { 0 } else { head(head(nastk)) });
+                let evst = vec![mem, xaire_st_hp(st), xaire_st_agen(st), xaire_st_asize(st)];
+                let (oke, eres) = xaire_evacuate_list(rvals, dgen, outer_gen, evst, None);
+                if oke.is_none() {
+                    (None, eres)
+                } else {
+                    let evac_vals = head(eres);
+                    let nev = tail(eres);
+                    let nmem = nth(0, nev);
+                    let nhp = nth(1, nev);
+                    let nagen = nth(2, nev);
+                    let nasize = nth(3, nev);
+                    let hblk = (nth(4, target_fn)).get(hname);
+                    if hblk.is_none() {
+                        (None, vec![sym("trap"), "user", concat("catch handler block not found: ", hname)])
+                    } else {
+                        let hparams = nth(2, hblk);
+                        let np = xaire_list_len(hparams);
+                        let nv = xaire_list_len(evac_vals);
+                        let ne = xaire_list_len(extra);
+                        let cand = (if (np == 0) { None } else { (if ((ne > 0) && (np == nv)) { evac_vals } else { (if (ne > 0) { xaire_append(extra, evac_vals) } else { evac_vals }) }) });
+                        let bind_vals = (if (np == 0) { None } else { xaire_fit_mv_vals(cand, np, None) });
+                        let henv = xaire_save_result_count(senv, sym("xaire-catch-results"), hname, nv);
+                        let (ok2, nenv) = xaire_bind_params_loop(hparams, bind_vals, henv, chkf, ndgen, nmem, concat(nth(1, target_fn), ":", hname));
+                        if ok2.is_none() {
+                            (None, nenv)
+                        } else {
+                            (true, vec![target_fn, hblk, 0, nenv, ncstk, nkstk, nastk, nth(7, st), ndgen, nagen, nmem, nhp, nth(12, st), (nth(13, st) - 1), (nth(14, st) + 1), mdata, fmap, chkf, nth(18, st), target_fid, nasize, sclo])
+                        }
+                    }
+                }
+            }
+        }
+    } else if (op == "trap") {
+        let kind = (if (pairp(args) && stringp(nth(1, nth(0, args)))) { nth(1, nth(0, args)) } else { "user" });
+        let (ok, rvals) = (if pairp(args) { xaire_eval_ops_loop(tail(args), env, mdata, vt, None) } else { (true, None) });
+        if ok.is_none() {
+            (None, rvals)
+        } else {
+            let msg = (if rvals.is_none() { kind } else { xaire_join_sp(xaire_fmt_vals_list(rvals, None)) });
+            (None, vec![sym("trap"), kind, msg])
+        }
+    } else if (op == "h.case") {
+        if (xaire_list_len(args) < 1) {
+            (None, vec![sym("trap"), "arity", "h.case expects scrutinee"])
+        } else {
+            let (ok, v0) = xaire_eval_op(nth(0, args), env, mdata, vt);
+            if ok.is_none() {
+                (None, v0)
+            } else {
+                let (okd, dv) = xaire_deref(v0, dgen);
+                if okd.is_none() {
+                    (None, dv)
+                } else {
+                    let bref = xaire_match_case_arms(dv, tail(args), dgen);
+                    if bref.is_none() {
+                        (None, vec![sym("trap"), "bounds", "h.case: no matching arm and no default"])
+                    } else {
+                        xaire_jump_to_blk(st, fn_, nth(1, bref), nth(2, bref))
+                    }
+                }
+            }
+        }
+    } else if (op == "unreachable") {
+        (None, vec![sym("trap"), "user", "reached unreachable"])
+    } else {
+        (None, vec![sym("trap"), "user", concat("unsupported terminator: ", op)])
+    }
+}
+
+/// Unwinds the call stack down to the frame owning a `h.catch-ret` target handler.
+pub fn xaire_unwind_cstk_to(cstk: Val, target_fid: Val) -> Val {
+    if cstk.is_none() {
+        None
+    } else {
+        let fr = head(cstk);
+        if (nth(5, fr) < target_fid) {
+            cstk
+        } else {
+            xaire_unwind_cstk_to(tail(cstk), target_fid)
+        }
+    }
+}
+
+/// Formats a list of runtime values via `xaire-format-val` for multi-value output and trap messages.
+pub fn xaire_fmt_vals_list(vals: Val, acc: Val) -> Val {
+    if vals.is_none() {
+        reverse(acc)
+    } else {
+        xaire_fmt_vals_list(tail(vals), cons(xaire_format_val(head(vals)), acc))
+    }
+}
+
+/// Main trampoline step loop (100% tail-recursive)
+pub fn xaire_step_loop(st: Val) -> Val {
+    if (xaire_st_fuel(st) <= 0) {
+        vec![sym("trap"), "fuel", "fuel limit exhausted"]
+    } else {
+        let blk = xaire_st_blk(st);
+        let pc = xaire_st_pc(st);
+        let insts = nth(3, blk);
+        let ninsts = insts.len();
+        if (pc < ninsts) {
+            let (ok, res) = xaire_exec_inst(al_vec_ref(insts, pc), st);
+            if ok.is_none() {
+                res
+            } else {
+                xaire_step_loop(res)
+            }
+        } else {
+            let (ok, res) = xaire_exec_term(nth(4, blk), st);
+            if ok.is_none() {
+                res
+            } else {
+                xaire_step_loop(res)
+            }
+        }
+    }
+}
+
+/// Coerces a parsed CLI literal argument into the raw AIR-L wrapper expected by an entry parameter's declared type.
+pub fn xaire_coerce_cli_arg(arg: Val, pty: Val) -> Val {
+    if (pty == "i64") {
+        xaire_mk_i64((if numberp(arg) { arg } else { 0 }))
+    } else if (pty == "i32") {
+        xaire_mk_int_typed((if numberp(arg) { arg } else { 0 }), "i32")
+    } else if (pty == "i16") {
+        xaire_mk_int_typed((if numberp(arg) { arg } else { 0 }), "i16")
+    } else if (pty == "i8") {
+        xaire_mk_int_typed((if numberp(arg) { arg } else { 0 }), "i8")
+    } else if (pty == "f64") {
+        xaire_mk_f64((if f64p(arg) { arg } else { (if numberp(arg) { f64(arg) } else { f64(0) }) }))
+    } else if (pty == "f32") {
+        xaire_mk_f64(xaire_round_f32((if f64p(arg) { arg } else { (if numberp(arg) { f64(arg) } else { f64(0) }) })))
+    } else if (pty == "b1") {
+        xaire_mk_b1((!arg.is_none()))
+    } else if (pty == "ptr") {
+        xaire_mk_ptr((if numberp(arg) { arg } else { 0 }))
+    } else {
+        arg
+    }
+}
+
+/// Coerces CLI arguments pairwise against the entry function's parameter list.
+pub fn xaire_coerce_cli_args(args: Val, params: Val, acc: Val) -> Val {
+    if args.is_none() {
+        reverse(acc)
+    } else if params.is_none() {
+        xaire_append(reverse(acc), args)
+    } else {
+        xaire_coerce_cli_args(tail(args), tail(params), cons(xaire_coerce_cli_arg(head(args), nth(1, head(params))), acc))
+    }
+}
+
+/// Writes a `raw` data section's byte sequence into virtual memory and yields the updated memory and byte length.
+pub fn xaire_write_raw_bytes_loop(mem: Val, addr: Val, bs: Val, i: Val) -> Val {
+    if bs.is_none() {
+        (mem, i)
+    } else {
+        xaire_write_raw_bytes_loop(xaire_write_byte(mem, (addr + i), head(bs)), addr, tail(bs), al_wrap((i + 1)))
+    }
+}
+
+/// Allocates all `xaire-raw-bytes` module data buffers into virtual memory (8-byte aligned from
+/// 0x08000000) and rebinds their data labels to raw pointers.
+pub fn xaire_materialize_raw_data_loop(keys: Val, mdata: Val, mem: Val, dptr: Val) -> Val {
+    if keys.is_none() {
+        (mdata, mem)
+    } else {
+        let k = head(keys);
+        let v = mdata.get(k);
+        if al_truthy(xaire_tag_head_p(v, sym("xaire-raw-bytes"))) {
+            let (nmem, nbytes) = xaire_write_raw_bytes_loop(mem, dptr, nth(1, v), 0);
+            let step = (if (nbytes <= 0) { 8 } else { (al_div((nbytes + 7), 8) * 8) });
+            let nmdata = map_put(mdata, k, xaire_mk_ptr(dptr));
+            xaire_materialize_raw_data_loop(tail(keys), nmdata, nmem, (dptr + step))
+        } else {
+            xaire_materialize_raw_data_loop(tail(keys), mdata, mem, dptr)
+        }
+    }
+}
+
+/// Materializes raw data, selects the entry function (`--call`, `xa_main`, `main`, or first func),
+/// binds coerced CLI args, and starts the trampoline step loop.
+pub fn xaire_eval_module(mod_: Val, fn_name_opt: Val, cli_args: Val, fuel: Val, check_facts: Val) -> Val {
+    let mdata0 = nth(2, mod_);
+    let fmap = nth(3, mod_);
+    let forder = nth(4, mod_);
+    let fname = (if (!fn_name_opt.is_none()) { fn_name_opt } else { (if fmap.contains_key("xa_main") { "xa_main" } else { (if fmap.contains_key("main") { "main" } else { (if pairp(forder) { head(forder) } else { "xa_main" }) }) }) });
+    let entry_fn = fmap.get(fname);
+    if entry_fn.is_none() {
+        vec![sym("trap"), "user", concat("function not found: ", fname)]
+    } else {
+        let (mdata, mem) = xaire_materialize_raw_data_loop(map_keys(mdata0), mdata0, HashMap::new(), 134217728);
+        let fparams = nth(2, entry_fn);
+        let cargs = xaire_coerce_cli_args(cli_args, fparams, None);
+        let bmap = nth(4, entry_fn);
+        let eblk = bmap.get(nth(5, entry_fn));
+        let tc = xaire_tc_init();
+        let (ok, env1) = xaire_bind_params_loop(fparams, cargs, HashMap::new(), check_facts, HashMap::new(), mem, fname);
+        if ok.is_none() {
+            env1
+        } else {
+            let (ok2, env2) = xaire_bind_params_loop(nth(2, eblk), cargs, env1, check_facts, HashMap::new(), mem, concat(fname, ":entry"));
+            if ok2.is_none() {
+                env2
+            } else {
+                xaire_step_loop(vec![entry_fn, eblk, 0, env2, None, None, None, 1, HashMap::new(), HashMap::new(), mem, xaire_hp_init(), tc, fuel, 0, mdata, fmap, check_facts, 1, 0, HashMap::new(), None])
+            }
+        }
+    }
+}
+
+/// Parses an AIR module source string and executes it, turning parse failures into `(trap "parse" ...)` results.
+pub fn xaire_run_src(src: Val, fn_name: Val, args: Val, fuel: Val, check_facts: Val) -> Val {
+    let mr = xaire_parse_module(src);
+    if al_truthy(xaire_err_p(mr)) {
+        vec![sym("trap"), "parse", tail(mr)]
+    } else {
+        xaire_eval_module(tail(mr), fn_name, args, fuel, check_facts)
+    }
+}
+
+/// Formats a terminal interpreter outcome (`done`, `trap`, or `fact-fail`) into its canonical CLI/test output line.
+pub fn xaire_res_ok_str(res: Val) -> Val {
+    if al_eq(head(res), sym("done")) {
+        let vs = tail(res);
+        if vs.is_none() {
+            "(values)"
+        } else if tail(vs).is_none() {
+            xaire_format_val(head(vs))
+        } else {
+            concat("(values ", concat(xaire_join_sp(xaire_fmt_vals_list(vs, None)), ")"))
+        }
+    } else if al_eq(head(res), sym("trap")) {
+        concat("(trap ", concat(nth(1, res), concat(" ", concat(format_sexp(nth(2, res)), ")"))))
+    } else {
+        concat("(fact-fail ", concat(format_sexp(nth(1, res)), ")"))
+    }
+}
+
+/// Executes one self-test AIR module against an expected result tag/value and records its pass/fail entry.
+pub fn xaire_st_check(name: Val, src: Val, fn_: Val, args: Val, fuel: Val, chk: Val, exp_tag: Val, exp_val: Val, acc: Val) -> Val {
+    let res = xaire_run_src(src, fn_, args, fuel, chk);
+    let tag = head(res);
+    let pass = (if (!(al_eq(tag, exp_tag))) { None } else { (if al_eq(exp_tag, sym("done")) { (xaire_res_ok_str(res) == exp_val) } else { (if al_eq(exp_tag, sym("trap")) { (nth(1, res) == exp_val) } else { (if al_eq(exp_tag, sym("fact-fail")) { true } else { None }) }) }) });
+    cons(vec![name, pass, xaire_res_ok_str(res), exp_val], acc)
+}
+
+/// Runs the built-in AIR-H, AIR-L, TCO, arena, catch-ret, IEEE-754/FMA, SIMD, atomic,
+/// fact-check, and privileged-op regression suite.
+pub fn xaire_run_all_self_tests() -> Val {
+    let acc = None;
+    let m1 = "(air-module m1\n                (func sum-list ((xs val) (acc val)) -> (val)\n                  (block entry ((xs val) (acc val))\n                    (= (c b1) (h.null? xs))\n                    (br c done step))\n                  (block done () (ret acc))\n                  (block step ()\n                    (= p (h.refine xs (kind pair)))\n                    (= tl (h.cdr p))\n                    (= hd (h.car p))\n                    (= s (h.add acc hd))\n                    (jump entry tl s)))\n                (func xa_main () -> (val)\n                  (block entry ()\n                    (= n0 (h.const nil))\n                    (= c4 (h.const 40)) (= l4 (h.cons c4 n0))\n                    (= c3 (h.const 30)) (= l3 (h.cons c3 l4))\n                    (= c2 (h.const 20)) (= l2 (h.cons c2 l3))\n                    (= c1 (h.const 10)) (= l1 (h.cons c1 l2))\n                    (= z (h.const 0))\n                    (= r (call sum-list l1 z))\n                    (ret r))))";
+    let acc_2 = xaire_st_check("1.airh_sum_list", m1, "xa_main", None, 100000, true, sym("done"), "100", acc);
+    let m2 = "(air-module m2\n                (func fact ((n val) (acc val)) -> (val)\n                  (block entry ((n val) (acc val))\n                    (= one (h.const 1))\n                    (= done? (h.le n one))\n                    (br done? bdone bstep))\n                  (block bdone () (ret acc))\n                  (block bstep ()\n                    (= one2 (h.const 1))\n                    (= n1 (h.sub n one2))\n                    (= acc1 (h.mul acc n))\n                    (tailcall fact n1 acc1)))\n                (func xa_main () -> (val)\n                  (block entry ()\n                    (= n (h.const 25))\n                    (= a (h.const 1))\n                    (= r (call fact n a))\n                    (ret r))))";
+    let acc_3 = xaire_st_check("2.airh_fact25_bigint", m2, "xa_main", None, 100000, true, sym("done"), "15511210043330985984000000", acc_2);
+    let m3 = "(air-module m3\n                (func ping ((n val) (acc val)) -> (val)\n                  (block entry ((n val) (acc val))\n                    (= z (h.const 0))\n                    (= c (h.le n z))\n                    (br c done step))\n                  (block done () (ret acc))\n                  (block step ()\n                    (= one (h.const 1))\n                    (= n1 (h.sub n one))\n                    (= a1 (h.add acc one))\n                    (tailcall pong n1 a1)))\n                (func pong ((n val) (acc val)) -> (val)\n                  (block entry ((n val) (acc val))\n                    (= z (h.const 0))\n                    (= c (h.le n z))\n                    (br c done step))\n                  (block done () (ret acc))\n                  (block step ()\n                    (= one (h.const 1))\n                    (= n1 (h.sub n one))\n                    (= a1 (h.add acc one))\n                    (tailcall ping n1 a1)))\n                (func xa_main () -> (val)\n                  (block entry ()\n                    (= n (h.const 50000))\n                    (= z (h.const 0))\n                    (tailcall ping n z))))";
+    let acc_4 = xaire_st_check("3.mutual_tco_50000", m3, "xa_main", None, 2000000, None, sym("done"), "50000", acc_3);
+    let m4 = "(air-module m4\n                (func xa_main () -> (val val)\n                  (block entry ()\n                    (= m (h.const -1152921504606846976))\n                    (= neg1 (h.const -1))\n                    (= big (h.div m neg1))\n                    (= fxw (h.fx.div m neg1))\n                    (ret big fxw))))";
+    let acc_5 = xaire_st_check("4.hdiv_vs_hfxdiv", m4, "xa_main", None, 10000, None, sym("done"), "(values 1152921504606846976 -1152921504606846976)", acc_4);
+    let m5 = "(air-module m5\n                (func xa_main () -> (val)\n                  (block entry ()\n                    (= a (h.const 10)) (= b (h.const 0))\n                    (= r (h.div a b)) (ret r))))";
+    let acc_6 = xaire_st_check("5.hdiv_div0_trap", m5, "xa_main", None, 1000, None, sym("trap"), "div0", acc_5);
+    let m6 = "(air-module m6\n                (func xa_main () -> (val)\n                  (block entry ()\n                    (= a (h.const 1152921504606846975))\n                    (= one (h.const 1))\n                    (= w (h.fx.add a one))\n                    (= s65 (h.const 65))\n                    (= sh (h.fx.shl one s65))\n                    (= xr (h.fx.xor sh one))\n                    (= res (h.fx.add w xr))\n                    (ret res))))";
+    let acc_7 = xaire_st_check("6.hfx_wrap_shift64", m6, "xa_main", None, 1000, None, sym("done"), "-1152921504606846973", acc_6);
+    let m7 = "(air-module m7\n                (func xa_main () -> (val)\n                  (block entry ()\n                    (= c1 (h.const 10)) (= c2 (h.const 20)) (= c3 (h.const 30))\n                    (= v (h.vec.new c1 c2 c3))\n                    (= neg1 (h.const -1))\n                    (= last (h.vec.ref v neg1))\n                    (= i1 (h.const 1)) (= c99 (h.const 99))\n                    (= v2 (h.vec.set.reuse v i1 c99))\n                    (= mid (h.vec.ref v2 i1))\n                    (= ln (h.vec.len v2))\n                    (= s1 (h.add last mid))\n                    (= s2 (h.add s1 ln))\n                    (ret s2))))";
+    let acc_8 = xaire_st_check("7.hvec_ops_neg_reuse", m7, "xa_main", None, 1000, None, sym("done"), "132", acc_7);
+    let m7b = "(air-module m7b\n                 (func xa_main () -> (val)\n                   (block entry ()\n                     (= c1 (h.const 1))\n                     (= v (h.vec.new c1))\n                     (= i5 (h.const 5))\n                     (= r (h.vec.ref v i5))\n                     (ret r))))";
+    let acc_9 = xaire_st_check("8.hvec_bounds_trap", m7b, "xa_main", None, 1000, None, sym("trap"), "bounds", acc_8);
+    let m9 = "(air-module m9\n                (func add-k ((k val) (x val)) -> (val)\n                  (block entry ((k val) (x val))\n                    (= s (h.add k x)) (ret s)))\n                (func xa_main () -> (val)\n                  (block entry ()\n                    (= k (h.const 7))\n                    (= clo (h.clo.new add-k k))\n                    (= arg (h.const 35))\n                    (= cv (call.clo clo arg))\n                    (= s1 (h.const (str \"ab\"))) (= s2 (h.const (str \"cd\")))\n                    (= sc (h.str.cat s1 s2))\n                    (= sl (h.str.len sc))\n                    (= i2 (h.const 2))\n                    (= ch (h.str.byte sc i2))\n                    (= mp0 (h.const (quote nil)))\n                    (= r1 (h.add cv sl))\n                    (= r2 (h.add r1 ch))\n                    (ret r2))))";
+    let acc_10 = xaire_st_check("9.hclo_and_hstr", m9, "xa_main", None, 1000, None, sym("done"), "145", acc_9);
+    let m9b = "(air-module m9b\n                 (func xa_main ((m val)) -> (val)\n                   (block entry ((m val))\n                     (= k1 (h.const (sym a))) (= v1 (h.const 11))\n                     (= k2 (h.const (sym b))) (= v2 (h.const 31))\n                     (= m1 (h.map.put m k1 v1))\n                     (= m2 (h.map.put.reuse m1 k2 v2))\n                     (= g1 (h.map.get m2 k1))\n                     (= g2 (h.map.get m2 k2))\n                     (= s (h.add g1 g2))\n                     (ret s))))";
+    let acc_11 = xaire_st_check("10.hmap_put_get", m9b, "xa_main", vec![HashMap::new()], 1000, None, sym("done"), "42", acc_10);
+    let m11 = "(air-module m11\n                 (func thrower ((x val) (y val)) -> (val)\n                   (block entry ((x val) (y val))\n                     (h.arena.enter)\n                     (= p (h.cons x y))\n                     (h.catch-ret x y p)))\n                 (func mid ((a val) (b val)) -> (val val val)\n                   (block entry ((a val) (b val))\n                     (= r (call thrower a b))\n                     (ret r r r)))\n                 (func xa_main () -> (val val val)\n                   (block entry ()\n                     (= a (h.const 10)) (= b (h.const 20))\n                     (h.catch.enter (blk caught))\n                     (= (r1 r2 r3) (call mid a b))\n                     (h.catch.exit)\n                     (ret r1 r2 r3))\n                   (block caught ((v0 val) (v1 val) (vp val))\n                     (= hd (h.car vp))\n                     (= tl (h.cdr vp))\n                     (= s (h.add hd tl))\n                     (ret v0 v1 s))))";
+    let acc_12 = xaire_st_check("11.catch_ret_mv_unwind", m11, "xa_main", None, 1000, None, sym("done"), "(values 10 20 30)", acc_11);
+    let m12 = "(air-module m12\n                 (func xa_main () -> (val)\n                   (block entry ()\n                     (h.arena.enter)\n                     (= a (h.const 11)) (= b (h.const 22))\n                     (= p (h.cons a b))\n                     (= p2 (h.arena.exit p))\n                     (= x (h.car p2))\n                     (= y (h.cdr p2))\n                     (= s (h.add x y))\n                     (ret s))))";
+    let acc_13 = xaire_st_check("12.arena_evac_ok", m12, "xa_main", None, 1000, None, sym("done"), "33", acc_12);
+    let m12b = "(air-module m12b\n                  (func xa_main () -> (val)\n                    (block entry ()\n                      (h.arena.enter)\n                      (= a (h.const 11)) (= b (h.const 22))\n                      (= dead (h.cons a b))\n                      (= keep (h.const 7))\n                      (= _k (h.arena.exit keep))\n                      (= boom (h.car dead))\n                      (ret boom))))";
+    let acc_14 = xaire_st_check("13.arena_uaf_trap", m12b, "xa_main", None, 1000, None, sym("trap"), "arena-use-after-free", acc_13);
+    let m14 = "(air-module m14\n                 (func xa_main () -> (val val)\n                   (block entry ()\n                     (= a (h.const 1)) (= b (h.const 2))\n                     (jump swapped b a))\n                   (block swapped ((x val) (y val))\n                     (ret x y))))";
+    let acc_15 = xaire_st_check("14.block_param_swap", m14, "xa_main", None, 1000, None, sym("done"), "(values 2 1)", acc_14);
+    let m14b = "(air-module m14b\n                  (func xa_main () -> (val)\n                    (block entry () (jump loop))\n                    (block loop () (h.fuel) (jump loop))))";
+    let acc_16 = xaire_st_check("15.fuel_trap", m14b, "xa_main", None, 200, None, sym("trap"), "fuel", acc_15);
+    let m16 = "(air-module m16\n                 (func xa_main () -> (i64 i64 i64)\n                   (block entry ()\n                     (= (p ptr) (l.alloc (i 24) (i 2056)))\n                     (l.store i64 p (i 8) (i 111))\n                     (l.store i64 p (i 16) (i 222))\n                     (= (v val) (l.tag p (i 1)))\n                     (= (c0 i64) (l.load i64 v (i 7)))\n                     (= (c1 i64) (l.load i64 v (i 15)))\n                     (= (hdr i64) (l.load i64 v (i -1)))\n                     (ret c0 c1 hdr))))";
+    let acc_17 = xaire_st_check("16.airl_tag_folded_mem", m16, "xa_main", None, 1000, None, sym("done"), "(values 111 222 2056)", acc_16);
+    let m17 = "(air-module m17\n                 (func xa_main () -> (i64 b1 i64 b1 i64 b1)\n                   (block entry ()\n                     (= ((s1 i64) (ov1 b1)) (l.add.ovf (i 9223372036854775807) (i 1)))\n                     (= ((p1 i64) (ov2 b1)) (l.mul.ovf (i 4294967296) (i 4294967296)))\n                     (= ((d1 i64) (bw b1)) (l.sub.c (i 1) (i 2)))\n                     (ret s1 ov1 p1 ov2 d1 bw))))";
+    let acc_18 = xaire_st_check("17.airl_ovf_carry", m17, "xa_main", None, 1000, None, sym("done"), "(values -9223372036854775808 t 0 t -1 t)", acc_17);
+    let m18 = "(air-module m18\n                 (func xa_main () -> (i64 i64)\n                   (block entry ()\n                     (= (q i64) (l.sdiv (i -9223372036854775808) (i -1)))\n                     (= (r i64) (l.srem (i -9223372036854775808) (i -1)))\n                     (ret q r))))";
+    let acc_19 = xaire_st_check("18.airl_sdiv_min_neg1", m18, "xa_main", None, 1000, None, sym("done"), "(values -9223372036854775808 0)", acc_18);
+    let m18b = "(air-module m18b\n                  (func xa_main () -> (i64)\n                    (block entry ()\n                      (= (q i64) (l.sdiv (i 7) (i 0)))\n                      (ret q))))";
+    let acc_20 = xaire_st_check("19.airl_sdiv_div0", m18b, "xa_main", None, 1000, None, sym("trap"), "div0", acc_19);
+    let m20 = "(air-module m20\n                 (func xa_main () -> (i64 i64 i64 i64)\n                   (block entry ()\n                     (= (z1 i64) (l.clz (i 0)))\n                     (= (z2 i64) (l.ctz (i 0)))\n                     (= (rr i64) (l.rotr32 (i 1) (i 1)))\n                     (= (pc i64) (l.popcnt (i 255)))\n                     (ret z1 z2 rr pc))))";
+    let acc_21 = xaire_st_check("20.airl_clz_ctz_rotr32", m20, "xa_main", None, 1000, None, sym("done"), "(values 64 64 2147483648 8)", acc_20);
+    let m21 = "(air-module m21\n                 (func xa_main () -> (i64 i64 i64)\n                   (block entry ()\n                     (= (i1 i64) (l.cvt.i64.f64 (f nan)))\n                     (= (i2 i64) (l.cvt.i64.f64 (f 1e30)))\n                     (= (a f64) (l.fadd (f 1.0) (f #x3cb0000000000000)))\n                     (= (b f64) (l.fsub (f 1.0) (f #x3cb0000000000000)))\n                     (= (fm f64) (l.fma a b (f -1.0)))\n                     (= (fb i64) (l.bitcast i64 fm))\n                     (ret i1 i2 fb))))";
+    let acc_22 = xaire_st_check("21.airl_f64_sentinel_fma", m21, "xa_main", None, 1000, None, sym("done"), "(values -9223372036854775808 -9223372036854775808 -5084563979301289984)", acc_21);
+    let m22 = "(air-module m22\n                 (func xa_main () -> (i64 b1 i64 i64)\n                   (block entry ()\n                     (= (p ptr) (l.alloc (i 16) (i 8)))\n                     (l.store i64 p (i 8) (i 10))\n                     (= ((old1 i64) (ok1 b1)) (l.cas i64 p (i 8) (i 10) (i 25)) (ord acqrel))\n                     (= (old2 i64) (l.xadd i64 p (i 8) (i 5)) (ord acqrel))\n                     (= (fin i64) (l.load.acq i64 p (i 8)) (ord acq))\n                     (ret old1 ok1 old2 fin))))";
+    let acc_23 = xaire_st_check("22.airl_atomics", m22, "xa_main", None, 1000, None, sym("done"), "(values 10 t 25 30)", acc_22);
+    let m22b = "(air-module m22b\n                  (func xa_main () -> (i64)\n                    (block entry ()\n                      (= (p ptr) (l.alloc (i 16) (i 8)))\n                      (= (r i64) (l.xadd i64 p (i 3) (i 1)) (ord acqrel))\n                      (ret r))))";
+    let acc_24 = xaire_st_check("23.airl_atomic_misaligned", m22b, "xa_main", None, 1000, None, sym("trap"), "bounds", acc_23);
+    let m24 = "(air-module m24\n                 (func xa_main () -> (i64)\n                   (block entry ()\n                     (= (va (v f64 4)) (v.broadcast (type (v f64 4)) (f 2.0)))\n                     (= (vb (v f64 4)) (v.broadcast (type (v f64 4)) (f 3.0)))\n                     (= (vc (v f64 4)) (v.broadcast (type (v f64 4)) (f 1.5)))\n                     (= (vd (v f64 4)) (v.fma va vb vc))\n                     (= (sum f64) (v.reduce add vd))\n                     (= (res i64) (l.cvt.i64.f64 sum))\n                     (ret res))))";
+    let acc_25 = xaire_st_check("24.airl_simd_vfma_reduce", m24, "xa_main", None, 1000, None, sym("done"), "30", acc_24);
+    let m25 = "(air-module m25\n                 (func xa_main ((xs val (kind pair)) (n val (fix (range 1 10) nonzero))) -> (val)\n                   (block entry ((xs val (kind pair)) (n val (fix (range 1 10) nonzero)))\n                     (= p (h.refine xs (tag 1)))\n                     (= hd (h.car p))\n                     (= s (h.add hd n))\n                     (ret s))))";
+    let acc_26 = xaire_st_check("25.check_facts_pass", m25, "xa_main", vec![cons(32, None), 10], 1000, true, sym("done"), "42", acc_25);
+    let m25b = "(air-module m25b\n                  (func xa_main ((xs val)) -> (val)\n                    (block entry ((xs val))\n                      (= p (h.refine xs (kind pair)))\n                      (ret p))))";
+    let acc_27 = xaire_st_check("26.check_facts_bad_kind", m25b, "xa_main", vec![99], 1000, true, sym("fact-fail"), "", acc_26);
+    let m25c = "(air-module m25c\n                  (func xa_main ((n val nonzero)) -> (val)\n                    (block entry ((n val nonzero)) (ret n))))";
+    let acc_28 = xaire_st_check("27.check_facts_bad_nonzero", m25c, "xa_main", vec![0], 1000, true, sym("fact-fail"), "", acc_27);
+    let m25d = "(air-module m25d\n                  (func xa_main () -> (val)\n                    (block entry ()\n                      (= x (h.const 15) (facts (range 0 10)))\n                      (ret x))))";
+    let acc_29 = xaire_st_check("28.check_facts_bad_range", m25d, "xa_main", None, 1000, true, sym("fact-fail"), "", acc_28);
+    let m26 = "(air-module m26\n                 (func xa_main () -> (val)\n                   (block entry ()\n                     (= c1 (h.const 1)) (= c2 (h.const 2)) (= c3 (h.const 3))\n                     (= v (h.vec.new c1 c2 c3))\n                     (= n (h.vec.len v) (facts (len-of v)))\n                     (ret n))))";
+    let acc_30 = xaire_st_check("29.check_facts_len_of", m26, "xa_main", None, 1000, true, sym("done"), "3", acc_29);
+    let m30 = "(air-module m30\n                 (func xa_main () -> (i64 val)\n                   (block entry ()\n                     (= k (h.const (sym beta)))\n                     (h.case k ((alpha (b_a)) (beta (b_b))) (default (b_def))))\n                   (block b_a () (= r0 (h.const 1)) (ret (i 0) r0))\n                   (block b_b ()\n                     (= f1 (h.f64.box (f 3.5)))\n                     (= (f2 f64) (h.f64.unbox f1))\n                     (= (f7 f64) (l.fmul f2 (f 2.0)))\n                     (= (i2 i64) (l.cvt.i64.f64 f7))\n                     (= st (h.struct.new raw-i64-struct i2 (i 35)))\n                     (= (v1 i64) (h.struct.get raw-i64-struct st (i 0)))\n                     (= (v2 i64) (h.struct.get raw-i64-struct st (i 1)))\n                     (= (sum i64) (l.add v1 v2))\n                     (= c1 (h.const 1)) (= c2 (h.const 2)) (= cnil (h.const nil))\n                     (= xs1 (h.cons c2 cnil))\n                     (= xs (h.cons c1 xs1))\n                     (= rev (h.rev.reuse xs))\n                     (= h2 (h.car rev))\n                     (= c40 (h.const 40))\n                     (= res (h.add c40 h2))\n                     (ret sum res))\n                   (block b_def () (= r9 (h.const 0)) (ret (i 0) r9))))";
+    let acc_31 = xaire_st_check("30.hcase_struct_f64_rev", m30, "xa_main", None, 1000, None, sym("done"), "(values 42 42)", acc_30);
+    let m31 = "(air-module m31\n                 (func thrower ((x val)) -> (val)\n                   (block entry ((x val))\n                     (h.catch-ret x)))\n                 (func mid ((x val)) -> (val val val)\n                   (block entry ((x val))\n                     (h.catch.enter (blk caught))\n                     (= z (call thrower x))\n                     (h.catch.exit)\n                     (ret z z z))\n                   (block caught ((a val) (b val) (c val))\n                     (ret a b c)))\n                 (func xa_main () -> (val val val)\n                   (block entry ()\n                     (= v (h.const 42))\n                     (= (r1 r2 r3) (call mid v))\n                     (ret r1 r2 r3))))";
+    let acc_32 = xaire_st_check("31.catch_ret_nonroot_mv_pad", m31, "xa_main", None, 1000, None, sym("done"), "(values 42 nil nil)", acc_31);
+    let m31b = "(air-module m31b\n                  (func thrower () -> (val)\n                    (block entry ()\n                      (= a (h.const 1)) (= b (h.const 2)) (= c (h.const 3))\n                      (h.catch-ret a b c)))\n                  (func xa_main () -> (val val)\n                    (block entry ()\n                      (= ex (h.const 99))\n                      (h.catch.enter (blk caught ex))\n                      (= _r (call thrower))\n                      (h.catch.exit)\n                      (ret ex ex))\n                    (block caught ((k val) (v0 val))\n                      (ret k v0))))";
+    let acc_33 = xaire_st_check("31b.catch_ret_extra_trunc", m31b, "xa_main", None, 1000, None, sym("done"), "(values 99 1)", acc_32);
+    let m32 = "(air-module m32\n                 (func xa_main () -> (i64 i64 i64 i64)\n                   (block entry ()\n                     (= (a f64) (l.fadd (f 1.25) (f 0.0)))\n                     (= (b f64) (l.fadd (f #x3ff0000000000002) (f 0.0)))\n                     (= (f_neg f64) (l.fma a b (f #xb370000000000000)))\n                     (= (b_neg i64) (l.bitcast i64 f_neg))\n                     (= (sub32 i32) (l.bitcast i32 (f #x3800000000000000)))\n                     (= (sub64 i64) (l.zext i64 sub32))\n                     (= (c32 f64) (l.fsub (f #x3e70000000000000) (f #x3ca0000000000000)))\n                     (= (r32 f32) (l.fma (f #x3ff0000020000000) (f 1.0) c32))\n                     (= (rb32 i32) (l.bitcast i32 r32))\n                     (= (rb64 i64) (l.zext i64 rb32))\n                     (= (vf (v f32 2)) (v.broadcast (type (v f32 2)) (f #x3ff0000020000000)))\n                     (= (vone (v f32 2)) (v.broadcast (type (v f32 2)) (f 1.0)))\n                     (= (vc32 (v f32 2)) (v.broadcast (type (v f32 2)) c32))\n                     (= (vsum_v (v f32 2)) (v.fma vf vone vc32))\n                     (= (vsum f32) (v.reduce add vsum_v))\n                     (= (vsb i32) (l.bitcast i32 vsum))\n                     (= (vs64 i64) (l.zext i64 vsb))\n                     (ret b_neg sub64 rb64 vs64))))";
+    let acc_34 = xaire_st_check("32.fma_sticky_f32subnorm_directf32", m32, "xa_main", None, 1000, None, sym("done"), "(values 4608308318706860034 4194304 1065353217 1073741826)", acc_33);
+    let m33 = "(air-module m33\n                 (func xa_main () -> (i64 i64)\n                   (block entry ()\n                     (= (va (v f64 2)) (v.broadcast (type (v f64 2)) (f 2.5)))\n                     (= (vb (v f64 2)) (v.broadcast (type (v f64 2)) (f 2.5)))\n                     (= (vc (v f64 2)) (v.cmpeq va vb))\n                     (= (m64 i64) (v.movemask vc))\n                     (= (fa (v f32 4)) (v.broadcast (type (v f32 4)) (f 1.5)))\n                     (= (fb (v f32 4)) (v.broadcast (type (v f32 4)) (f 1.5)))\n                     (= (fc (v f32 4)) (v.cmpeq fa fb))\n                     (= (m32 i64) (v.movemask fc))\n                     (ret m64 m32))))";
+    let acc_35 = xaire_st_check("33.simd_float_cmpeq_movemask", m33, "xa_main", None, 1000, None, sym("done"), "(values 3 15)", acc_34);
+    let m34a = "(air-module m34a (func xa_main () -> (val) (block entry () (h.fuel -1) (= r (h.const 0)) (ret r))))";
+    let acc_36 = xaire_st_check("34a.hfuel_neg_bounds", m34a, "xa_main", None, 100, None, sym("trap"), "bounds", acc_35);
+    let m34b = "(air-module m34b (func xa_main () -> (val) (block entry () (= (p ptr) (l.alloc.fill (i 8000) (i 8) (i 0))) (= r (h.const 1)) (ret r))))";
+    let acc_37 = xaire_st_check("34b.alloc_fill_fuel", m34b, "xa_main", None, 50, None, sym("trap"), "fuel", acc_36);
+    let m34c = "(air-module m34c (func xa_main () -> (val) (block entry () (= (p ptr) (l.alloc (i 16) (i 8))) (l.memset p (i 0) (i 1000)) (= r (h.const 1)) (ret r))))";
+    let acc_38 = xaire_st_check("34c.memset_fuel", m34c, "xa_main", None, 50, None, sym("trap"), "fuel", acc_37);
+    let m34d = "(air-module m34d (func xa_main () -> (val) (block entry () (= (p ptr) (l.alloc (i 16) (i 8))) (l.memcpy p p (i 1000)) (= r (h.const 1)) (ret r))))";
+    let acc_39 = xaire_st_check("34d.memcpy_fuel", m34d, "xa_main", None, 50, None, sym("trap"), "fuel", acc_38);
+    let m35a = "(air-module m35a\n                  (func xa_main () -> (val)\n                    (block entry ()\n                      (= c1 (h.const 1)) (= c2 (h.const 2)) (= cnil (h.const nil))\n                      (h.arena.enter)\n                      (= x (h.cons c1 cnil))\n                      (= c0 (h.const 0))\n                      (= _k (h.arena.exit c0))\n                      (= w1 (h.cons x c2))\n                      (= w2 (h.cons x c2))\n                      (= (eq? b1) (h.equal w1 w2))\n                      (ret eq?))))";
+    let acc_40 = xaire_st_check("35a.nested_dead_hequal", m35a, "xa_main", None, 1000, None, sym("trap"), "arena-use-after-free", acc_39);
+    let m35b = "(air-module m35b\n                  (func xa_main () -> (val)\n                    (block entry ()\n                      (= c1 (h.const 1)) (= c2 (h.const 2)) (= cnil (h.const nil))\n                      (h.arena.enter)\n                      (= tl (h.cons c2 cnil))\n                      (= c0 (h.const 0))\n                      (= _k (h.arena.exit c0))\n                      (= lst (h.cons c1 tl))\n                      (= r (h.rev.reuse lst))\n                      (ret r))))";
+    let acc_41 = xaire_st_check("35b.nested_dead_rev_reuse", m35b, "xa_main", None, 1000, None, sym("trap"), "arena-use-after-free", acc_40);
+    let m35c = "(air-module m35c\n                  (func f ((a val) (b val)) -> (val) (block entry ((a val) (b val)) (= s (h.add a b)) (ret s)))\n                  (func xa_main () -> (b1 b1)\n                    (block entry ()\n                      (= c1k (h.const 1))\n                      (= c1 (h.clo.new f c1k))\n                      (= c2 (h.clo.new f c1k))\n                      (= (same b1) (h.equal c1 c1))\n                      (= (diff b1) (h.equal c1 c2))\n                      (ret same diff))))";
+    let acc_42 = xaire_st_check("35c.closure_hequal_eq", m35c, "xa_main", None, 1000, None, sym("done"), "(values t nil)", acc_41);
+    let m36a = "(air-module m36a (func xa_main () -> (i64) (block entry () (= (x i64) (l.add (i 1) (i 2))) (= r (h.refine x (tag 1))) (ret r))))";
+    let acc_43 = xaire_st_check("36a.facts_raw_not_tag1", m36a, "xa_main", None, 1000, true, sym("fact-fail"), "", acc_42);
+    let m36b = "(air-module m36b (func xa_main () -> (val) (block entry () (= s (h.struct.new raw-i64-struct (i 1))) (= r (h.refine s (kind raw-f64-struct))) (ret r))))";
+    let acc_44 = xaire_st_check("36b.facts_struct_kind", m36b, "xa_main", None, 1000, true, sym("fact-fail"), "", acc_43);
+    let m36c = "(air-module m36c (func xa_main () -> (val) (block entry () (= (p ptr) (l.alloc (i 24) (i 0))) (= (v val) (l.tag p (i 1))) (= r (h.refine v (kind pair))) (ret r))))";
+    let acc_45 = xaire_st_check("36c.facts_uninit_href", m36c, "xa_main", None, 1000, true, sym("fact-fail"), "", acc_44);
+    let m36d = "(air-module m36d\n                  (func xa_main () -> (val)\n                    (block entry ()\n                      (= c1 (h.const 1)) (= c2 (h.const 2))\n                      (= v0 (h.vec.new c1 c2))\n                      (= n0 (h.const 2))\n                      (jump lp n0 v0))\n                    (block lp ((n val (len-of v)) (v val))\n                      (= k2 (h.const 2))\n                      (= (c b1) (h.fx.eq n k2))\n                      (br c step done))\n                    (block step ()\n                      (= c9 (h.const 9))\n                      (= v1 (h.vec.new c9))\n                      (= n1 (h.const 1))\n                      (jump lp n1 v1))\n                    (block done () (ret n))))";
+    let acc_46 = xaire_st_check("36d.facts_backedge_len_of", m36d, "xa_main", None, 1000, true, sym("done"), "1", acc_45);
+    let m36e = "(air-module m36e (func xa_main () -> (val) (block entry () (= c1 (h.const 1)) (= (b b1) (h.eq c1 c1)) (= r (h.refine b (range 0 10))) (ret r))))";
+    let acc_47 = xaire_st_check("36e.facts_reject_b1_range", m36e, "xa_main", None, 1000, true, sym("fact-fail"), "", acc_46);
+    let m36f = "(air-module m36f\n                  (func xa_main () -> (i64 b1)\n                    (block entry ()\n                      (= ((s i64) (ov b1)) (l.add.ovf (i 5) (i 6)) (facts (range 0 100)))\n                      (ret s ov))))";
+    let acc_48 = xaire_st_check("36f.facts_dst0_only_ovf", m36f, "xa_main", None, 1000, true, sym("done"), "(values 11 nil)", acc_47);
+    let acc_49 = xaire_st_check("37a.parse_dangling_quote", "(air-module m '", "xa_main", None, 100, None, sym("trap"), "parse", acc_48);
+    let acc_50 = xaire_st_check("37b.parse_bad_float", "(air-module m (func xa_main () -> (f64) (block entry () (ret (f \"not_a_float\")))))", "xa_main", None, 100, None, sym("trap"), "parse", acc_49);
+    let m37c = "(air-module m37c (func xa_main () -> (i32) (block entry () (= (r i32) (l.sdiv (i 7) (i 4294967296))) (ret r))))";
+    let acc_51 = xaire_st_check("37c.sdiv_i32_wrap_div0", m37c, "xa_main", None, 1000, None, sym("trap"), "div0", acc_50);
+    let m38 = "(air-module m38\n                 (func xa_main () -> (i32 b1 val i64 val)\n                   (block entry ()\n                     (= (p ptr) (l.alloc (i 16) (i 8)))\n                     (l.store i32 p (i 8) (i 5))\n                     (= ((old i32) (ok b1)) (l.cas i32 p (i 8) (i 4294967301) (i 99)))\n                     (= (p1 ptr) (l.alloc (i 16) (i 8)))\n                     (= s_ok (h.const (str \"ok\")))\n                     (l.store val p1 (i 8) s_ok)\n                     (= (p2 ptr) (l.alloc (i 16) (i 8)))\n                     (l.memcpy p2 p1 (i 16))\n                     (= copied (l.load val p2 (i 8)))\n                     (= ct (h.const t))\n                     (= (tw i64) (l.bitcast i64 ct))\n                     (= tv (l.bitcast val (i 19)))\n                     (ret old ok copied tw tv))))";
+    let acc_52 = xaire_st_check("38.cas_memcpy_wval_t_tag3", m38, "xa_main", None, 1000, None, sym("done"), "(values 5 t \"ok\" 19 t)", acc_51);
+    let m39a = "(air-module m39a\n                  (func xa_main () -> (val)\n                    (block entry ()\n                      (h.arena.enter)\n                      (= (p ptr) (l.alloc (i 24) (i 8)))\n                      (= c123 (h.const 123))\n                      (l.store val p (i 8) c123)\n                      (= (v val) (l.tag p (i 1)))\n                      (= v2 (h.arena.exit v))\n                      (= out (l.load val v2 (i 7)))\n                      (ret out))))";
+    let acc_53 = xaire_st_check("39a.arena_evac_href", m39a, "xa_main", None, 1000, None, sym("done"), "123", acc_52);
+    let m39b = "(air-module m39b\n                  (func xa_main () -> (i64)\n                    (block entry ()\n                      (h.arena.enter)\n                      (= (p ptr) (l.alloc (i 24) (i 8)))\n                      (l.store i64 p (i 8) (i 123))\n                      (= c0 (h.const 0))\n                      (= _k (h.arena.exit c0))\n                      (= (boom i64) (l.load i64 p (i 8)))\n                      (ret boom))))";
+    let acc_54 = xaire_st_check("39b.arena_interior_uaf", m39b, "xa_main", None, 1000, None, sym("trap"), "arena-use-after-free", acc_53);
+    let m39c = "(air-module m39c\n                  (func xa_main () -> (val)\n                    (block entry ()\n                      (h.arena.enter)\n                      (= a (h.const 1152921504606846976))\n                      (= big (h.mul a a))\n                      (= c0 (h.const 0))\n                      (= _k (h.arena.exit c0))\n                      (= c1 (h.const 1))\n                      (= boom (h.add big c1))\n                      (ret boom))))";
+    let acc_55 = xaire_st_check("39c.arena_bigint_uaf", m39c, "xa_main", None, 1000, None, sym("trap"), "arena-use-after-free", acc_54);
+    let m40 = "(air-module m40\n                 (data dstr string \"frozen\")\n                 (func xa_main ((m val)) -> (val b1 b1 b1 val b1 b1 val)\n                   (block entry ((m val))\n                     (= knil (h.const nil))\n                     (h.case knil ((nil bnil)) (default bdef)))\n                   (block bdef ()\n                     (= z0 (h.const 0))\n                     (= b0 (l.eq (i 0) (i 1)))\n                     (ret z0 b0 b0 b0 z0 b0 b0 z0))\n                   (block bnil ()\n                     (= big1 (h.const 1152921504606846976))\n                     (= big2 (h.const 1152921504606846976))\n                     (= (neq b1) (h.num.eq big1 big2))\n                     (= c3 (h.const 3)) (= c5 (h.const 5))\n                     (= (flt b1) (h.fx.lt c3 c5))\n                     (= c7 (h.const 7))\n                     (= (isf b1) (h.is fix c7))\n                     (= c55 (h.const 55))\n                     (= m1 (call.rt rt_b_put m (sym k) c55))\n                     (= mv (h.map.get m1 (sym k)))\n                     (= (p ptr) (l.alloc (i 16) (i 8)))\n                     (= (pi i64) (l.bitcast i64 p))\n                     (= (p_ok b1) (l.gt pi (i 0)))\n                     (= s1 (h.const (data dstr)))\n                     (= s2 (h.const (data dstr)))\n                     (= (deq b1) (h.eq s1 s2))\n                     (= stv (h.struct.new raw-i64-struct (i 7)))\n                     (ret mv neq flt isf m1 p_ok deq stv))))";
+    let acc_56 = xaire_st_check("40.hcase_nil_newops_rtbput_fmt", m40, "xa_main", vec![HashMap::new()], 1000, None, sym("done"), "(values 55 t t t #{k:55} t t #<struct raw-i64-struct 7>)", acc_55);
+    let m40b = "(air-module m40b\n                  (func helper () -> (val) (block entry () (= r1 (h.const 1)) (ret r1)))\n                  (func xa_main () -> (val)\n                    (block entry ()\n                      (h.catch.enter (blk h))\n                      (tailcall helper))\n                    (block h () (= r2 (h.const 2)) (ret r2))))";
+    let acc_57 = xaire_st_check("40b.tailcall_inside_catch_trap", m40b, "xa_main", None, 1000, None, sym("trap"), "user", acc_56);
+    let m41 = "(air-module m41\n                 (func vec ((x val)) -> (val) (block entry ((x val)) (= r (h.add x x)) (ret r)))\n                 (func xa_main () -> (val val b1 b1 b1 b1 val val i64 i64 val val b1 val)\n                   (block entry ()\n                     (= cnil (h.const nil))\n                     (= nc (h.car cnil))\n                     (= nd (h.cdr cnil))\n                     (= sa (h.const (sym a)))\n                     (= sb (h.const (sym b)))\n                     (= (wa i64) (l.val.bits sa))\n                     (= (wb i64) (l.val.bits sb))\n                     (= (sym-diff b1) (l.ne wa wb))\n                     (= (sym-same b1) (l.eq wa wa))\n                     (= (lnil b1) (h.is list cnil))\n                     (= c1 (h.const 1))\n                     (= p (h.cons c1 cnil))\n                     (= (lpair b1) (h.is list p))\n                     (= hd (l.load val p (i 7)))\n                     (= tl (l.load val p (i 15)))\n                     (= v (call.rt rt_b_vec c1 c1))\n                     (= (vh i64) (l.load i64 v (i -5)))\n                     (= (vh_k i64) (l.and vh (i 248)))\n                     (= fv (h.f64.box (f 1.5)))\n                     (= (fh i64) (l.load i64 fv (i -5)))\n                     (= (fh_k i64) (l.and fh (i 248)))\n                     (= fnp (call.rt rt_b_numberp fv))\n                     (= inp (call.rt rt_b_numberp c1))\n                     (= (fnum b1) (h.is number fv))\n                     (= bclo (h.clo.new __xa_b_vec))\n                     (= bv (call.clo bclo c1 c1))\n                     (ret nc nd sym-diff sym-same lnil lpair hd tl vh_k fh_k fnp inp fnum bv))))";
+    let acc_58 = xaire_st_check("41.m2_neon_eval_fixes", m41, "xa_main", None, 1000, None, sym("done"), "(values nil nil t t t t 1 nil 104 216 nil t t #(1 1))", acc_57);
+    let m41b = "(air-module m41b\n                  (func xa_main () -> (val)\n                    (block entry ()\n                      (= c42 (h.const 42))\n                      (= r (h.car c42))\n                      (ret r))))";
+    let acc_59 = xaire_st_check("41b.hcar_int_trap", m41b, "xa_main", None, 1000, None, sym("trap"), "type", acc_58);
+    let m42 = "(air-module m42\n                 (func add_caps ((x val)) -> (val)\n                   (block entry ((x val))\n                     (= sc (l.clo.self))\n                     (= c0 (l.load val sc (i 36)))\n                     (= c1 (l.load val sc (i 44)))\n                     (= s0 (h.add c0 c1))\n                     (= s1 (h.add s0 x))\n                     (ret s1)))\n                 (func xa_main () -> (val)\n                   (block entry ()\n                     (= a (h.const 10))\n                     (= b (h.const 20))\n                     (= x (h.const 12))\n                     (= clo (h.clo.new add_caps a b))\n                     (= r (call.clo clo x))\n                     (ret r))))";
+    let acc_60 = xaire_st_check("42.l_clo_self", m42, "xa_main", None, 1000, None, sym("done"), "42", acc_59);
+    let m43 = "(air-module m43\n                 (attrs privileged)\n                 (data d_bytes bytes \"abc\")\n                 (data d_raw raw (1 2 3))\n                 (func xa_main () -> (val val val i64 b1 b1 b1 b1 b1 i64)\n                   (block entry ()\n                     (= (hp0 i64) (l.hp.get))\n                     (= (hl0 i64) (l.hl.get))\n                     (= (fp0 i64) (l.fp.get))\n                     (= (fp_ok b1) (l.ne fp0 (i 0)))\n                     (= (sa1 i64) (l.sym.addr (sym rt_symtab)))\n                     (= (sa2 i64) (l.sym.addr (sym rt_symtab)))\n                     (= (sa3 i64) (l.sym.addr (sym rt_other)))\n                     (= (sa_eq b1) (l.eq sa1 sa2))\n                     (= (sa_ne b1) (l.ne sa1 sa3))\n                     (= (p0 ptr) (l.i64.to.ptr hp0))\n                     (= (p1 ptr) (l.ptr.add p0 (i 8)))\n                     (= (p2 ptr) (l.ptr.add p0 (i 16)))\n                     (= (i1 i64) (l.ptr.to.i64 p1))\n                     (= (delta i64) (l.sub i1 hp0))\n                     (l.store i64 p0 (i 0) (i 6152))\n                     (= c10 (h.const 10))\n                     (= c20 (h.const 20))\n                     (l.store val p1 (i 0) c10)\n                     (l.store val p2 (i 0) c20)\n                     (= (nhp i64) (l.add hp0 (i 24)))\n                     (l.hp.set nhp)\n                     (= (hp1 i64) (l.hp.get))\n                     (= (hp_ok b1) (l.eq hp1 nhp))\n                     (= (nhl i64) (l.add hl0 (i 4096)))\n                     (l.hl.set nhl)\n                     (= (hl1 i64) (l.hl.get))\n                     (= (hl_ok b1) (l.eq hl1 nhl))\n                     (= (tagw i64) (l.add hp0 (i 1)))\n                     (= (pv val) (l.val.from.i64 tagw))\n                     (= (v7 val) (l.val.from.i64 (i 56)))\n                     (= (vnil val) (l.val.from.i64 (i 7)))\n                     (l.tc.store i64 (sym gc-minor-cnt) (i 42))\n                     (= (mc i64) (l.tc.load i64 (sym gc-minor-cnt)))\n                     (ret pv v7 vnil delta fp_ok hp_ok sa_eq sa_ne hl_ok mc))))";
+    let acc_61 = xaire_st_check("43.m4a_priv_ops_and_tc", m43, "xa_main", None, 1000, None, sym("done"), "(values (10 . 20) 7 nil 8 t t t t t 42)", acc_60);
+    let m44 = "(air-module m44\n                 (func xa_main () -> (val)\n                   (block entry ()\n                     (= (v val) (l.tc.load extra-args (i -1)))\n                     (ret v))))";
+    let acc_62 = xaire_st_check("44.tc_oob_trap", m44, "xa_main", None, 1000, None, sym("trap"), "bounds", acc_61);
+    let m45 = "(air-module m45\n                 (data db bytes (65 66 67))\n                 (func xa_main () -> (val)\n                   (block entry ()\n                     (= b (h.const (data db)))\n                     (ret b))))";
+    let acc_63 = xaire_st_check("45.data_bytes_list", m45, "xa_main", None, 1000, None, sym("done"), "\"ABC\"", acc_62);
+    let m46 = "(air-module m46\n                 (data dr raw (10 20 30 40))\n                 (func xa_main () -> (i64)\n                   (block entry ()\n                     (= (b0 i8) (l.load i8 (data dr) (i 0)))\n                     (= (b2 i8) (l.load i8 (data dr) (i 2)))\n                     (= (w0 i64) (l.zext i64 b0))\n                     (= (w2 i64) (l.zext i64 b2))\n                     (= (s i64) (l.add w0 w2))\n                     (ret s))))";
+    let acc_64 = xaire_st_check("46.data_raw_bytes", m46, "xa_main", None, 1000, None, sym("done"), "40", acc_63);
+    let m47 = "(air-module m47\n                 (attrs privileged)\n                 (func xa_main () -> (i64 i64 i64 i64 b1)\n                   (attrs (effects read write sync) (caps))\n                   (block entry ()\n                     (= (buf ptr) (l.alloca (i 24)))\n                     (= (z0 i64) (l.load i64 buf (i 0)))\n                     (= (z1 i64) (l.load i64 buf (i 16)))\n                     (l.store i64 buf (i 0) (i 12345))\n                     (l.store i64 buf (i 8) (i 67890))\n                     (= (v0 i64) (l.load i64 buf (i 0)))\n                     (= (v1 i64) (l.load i64 buf (i 8)))\n                     (= (addr i64) (l.ptr.to.i64 buf))\n                     (= (rem i64) (l.urem addr (i 16)))\n                     (= (aligned b1) (l.eq rem (i 0)))\n                     (l.icache.flush addr (i 32))\n                     (ret z0 z1 v0 v1 aligned))))";
+    let acc_65 = xaire_st_check("47.m4b_alloca_icache", m47, "xa_main", None, 1000, None, sym("done"), "(values 0 0 12345 67890 t)", acc_64);
+    reverse(acc_65)
+}
+
+/// Prints failing self-test diagnostics to stderr, prints the pass/total summary, and returns exit code 0 or 1.
+// !caps: !io
+pub fn xaire_report_self_tests(results: Val, pass_cnt: Val, fail_cnt: Val) -> Val {
+    if results.is_none() {
+        print(concat("AIR-EVAL SELF-TEST: ", concat(pass_cnt.to_string(), concat("/", concat((pass_cnt + fail_cnt).to_string(), " passed")))));
+        if (fail_cnt == 0) {
+            0
+        } else {
+            1
+        }
+    } else {
+        let r = head(results);
+        let nm = nth(0, r);
+        let ok = nth(1, r);
+        let got = nth(2, r);
+        let exp = nth(3, r);
+        if al_truthy(ok) {
+            xaire_report_self_tests(tail(results), al_wrap((pass_cnt + 1)), fail_cnt)
+        } else {
+            print_err(concat("FAIL ", concat(nm, concat(": got=", concat(got, concat(" expected=", exp))))));
+            xaire_report_self_tests(tail(results), pass_cnt, al_wrap((fail_cnt + 1)))
+        }
+    }
+}
+
+/// Prints `xa_air_eval` CLI usage and supported flags to stdout and returns exit code 0.
+// !caps: !io
+pub fn xaire_print_help() -> Val {
+    print("Usage: xa_air_eval [OPTIONS]");
+    print("  --self-test           Run built-in AIR-H + AIR-L + fact-check self-test suite");
+    print("  --file <path>         Load AIR module from file");
+    print("  --eval '<air-mod>'    Load AIR module from string");
+    print("  --call <fn>           Entry function (default: xa_main or main)");
+    print("  --args '(<arg> ...)'  Optional ALIEN literal args");
+    print("  --check-facts         Assert dynamic facts (§4.2) at defs, h.refine & params");
+    print("  --fuel <N>            Execution fuel limit (default: 10000000)");
+    print("  --expect-trap <KIND>  Exit 0 when execution traps with KIND");
+    print("  --help, -h            Show this help message");
+    0
+}
+
+/// Constructs the default CLI option map (including the default 10,000,000 fuel limit).
+pub fn xaire_default_cfg() -> Val {
+    let m = HashMap::new();
+    let m_2 = map_put(m, "self-test", None);
+    let m_3 = map_put(m_2, "file", None);
+    let m_4 = map_put(m_3, "eval", None);
+    let m_5 = map_put(m_4, "call", None);
+    let m_6 = map_put(m_5, "args", None);
+    let m_7 = map_put(m_6, "check-facts", None);
+    let m_8 = map_put(m_7, "fuel", 10000000);
+    let m_9 = map_put(m_8, "expect-trap", None);
+    let m_10 = map_put(m_9, "help", None);
+    m_10
+}
+
+/// Tail-recursively parses CLI flags (`--self-test`, `--file`, `--eval`, `--call`, `--args`,
+/// `--check-facts`, `--fuel`, `--expect-trap`, `--help`).
+pub fn xaire_parse_cli(args: Val, cfg: Val) -> Val {
+    if args.is_none() {
+        cons(true, cfg)
+    } else {
+        let a = head(args);
+        let rem = tail(args);
+        if ((a == "--help") || (a == "-h")) {
+            xaire_parse_cli(rem, map_put(cfg, "help", true))
+        } else if (a == "--self-test") {
+            xaire_parse_cli(rem, map_put(cfg, "self-test", true))
+        } else if (a == "--check-facts") {
+            xaire_parse_cli(rem, map_put(cfg, "check-facts", true))
+        } else if (a == "--file") {
+            if rem.is_none() {
+                cons(None, "missing value for --file")
+            } else {
+                xaire_parse_cli(tail(rem), map_put(cfg, "file", head(rem)))
+            }
+        } else if (a == "--eval") {
+            if rem.is_none() {
+                cons(None, "missing value for --eval")
+            } else {
+                xaire_parse_cli(tail(rem), map_put(cfg, "eval", head(rem)))
+            }
+        } else if (a == "--call") {
+            if rem.is_none() {
+                cons(None, "missing value for --call")
+            } else {
+                xaire_parse_cli(tail(rem), map_put(cfg, "call", head(rem)))
+            }
+        } else if (a == "--args") {
+            if rem.is_none() {
+                cons(None, "missing value for --args")
+            } else {
+                xaire_parse_cli(tail(rem), map_put(cfg, "args", head(rem)))
+            }
+        } else if (a == "--fuel") {
+            if rem.is_none() {
+                cons(None, "missing value for --fuel")
+            } else {
+                let fv = xaire_parse_int_str(head(rem));
+                if (fv.is_none() || (fv < 0)) {
+                    cons(None, concat("invalid --fuel value: ", head(rem)))
+                } else {
+                    xaire_parse_cli(tail(rem), map_put(cfg, "fuel", fv))
+                }
+            }
+        } else if (a == "--expect-trap") {
+            if rem.is_none() {
+                cons(None, "missing value for --expect-trap")
+            } else {
+                xaire_parse_cli(tail(rem), map_put(cfg, "expect-trap", head(rem)))
+            }
+        } else {
+            cons(None, concat("unknown option: ", a))
+        }
+    }
+}
+
+/// Parses the `--args` S-expression string into a proper list of entry arguments, rejecting malformed or dotted lists.
+pub fn xaire_parse_cli_args_str(s: Val) -> Val {
+    if s.is_none() {
+        xaire_ok(None)
+    } else {
+        let pr = xaire_safe_parse_lisp(s);
+        if al_truthy(xaire_err_p(pr)) {
+            pr
+        } else {
+            let fs = tail(pr);
+            if fs.is_none() {
+                xaire_ok(None)
+            } else if (tail(fs).is_none() && (head(fs).is_none() || pairp(head(fs)))) {
+                if al_truthy(xaire_proper_list_p(head(fs))) {
+                    xaire_ok(head(fs))
+                } else {
+                    xaire_err("improper list in --args")
+                }
+            } else if al_truthy(xaire_proper_list_p(fs)) {
+                xaire_ok(fs)
+            } else {
+                xaire_err("improper list in --args")
+            }
+        }
+    }
+}
+
+/// Prints a CLI usage error to stderr and returns exit code 2.
+// !caps: !io
+pub fn xaire_usage_err(msg: Val) -> Val {
+    print_err(concat("xa_air_eval: error: ", msg));
+    2
+}
+
+/// Exported CLI entrypoint (`!io !fs-ro`) dispatching `--help`, `--self-test`, or module
+/// execution with `--expect-trap` exit-code matching.
+// !caps: (!io !fs-ro)
+pub fn xa_cli_main() -> Val {
+    let pres = xaire_parse_cli(tail(sys_argv()), xaire_default_cfg());
+    if head(pres).is_none() {
+        xaire_usage_err(tail(pres))
+    } else {
+        let cfg = tail(pres);
+        if al_truthy(cfg.get("help")) {
+            xaire_print_help()
+        } else if al_truthy(cfg.get("self-test")) {
+            xaire_report_self_tests(xaire_run_all_self_tests(), 0, 0)
+        } else if (cfg.get("file").is_none() && cfg.get("eval").is_none()) {
+            xaire_usage_err("must specify --self-test, --file <path>, or --eval '<air-module>'")
+        } else if ((!cfg.get("file").is_none()) && (!cfg.get("eval").is_none())) {
+            xaire_usage_err("cannot specify both --file and --eval")
+        } else {
+            let src_res = (if (!cfg.get("eval").is_none()) { xaire_ok(cfg.get("eval")) } else { {
+    let fp = cfg.get("file");
+    if sys_stat(fp).is_none() {
+        xaire_err(concat("file not found: ", fp))
+    } else {
+        xaire_ok(read_file(fp))
+    }
+} });
+            if al_truthy(xaire_err_p(src_res)) {
+                print_err(concat("xa_air_eval: error: ", tail(src_res)));
+                1
+            } else {
+                let ar = xaire_parse_cli_args_str(cfg.get("args"));
+                if al_truthy(xaire_err_p(ar)) {
+                    xaire_usage_err(tail(ar))
+                } else {
+                    let res = xaire_run_src(tail(src_res), cfg.get("call"), tail(ar), cfg.get("fuel"), cfg.get("check-facts"));
+                    let out = xaire_res_ok_str(res);
+                    let exp_trap = cfg.get("expect-trap");
+                    print(out);
+                    if al_eq(head(res), sym("done")) {
+                        if exp_trap.is_none() {
+                            0
+                        } else {
+                            1
+                        }
+                    } else if al_eq(head(res), sym("trap")) {
+                        if ((!exp_trap.is_none()) && (nth(1, res) == exp_trap)) {
+                            0
+                        } else {
+                            1
+                        }
+                    } else if al_eq(head(res), sym("fact-fail")) {
+                        if ((!exp_trap.is_none()) && (exp_trap == "fact-fail")) {
+                            0
+                        } else {
+                            1
+                        }
+                    } else {
+                        1
+                    }
+                }
+            }
+        }
+    }
+}
+

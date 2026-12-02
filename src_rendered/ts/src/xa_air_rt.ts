@@ -1,0 +1,3210 @@
+// [Alien pure view (ts) | 185 fns, 0 structs | 0 effectful]
+// integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
+// mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+// Alien semantics helpers used below
+const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
+const al_eq = (a: any, b: any) => a === b; // eq: identity (numbers by value; string identity is not observable here)
+function al_equal(a: any, b: any): any { // equal: structural
+  if (a === b) return true;
+  if (a instanceof Map && b instanceof Map) return a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)));
+  if (a && b && typeof a === "object" && typeof b === "object") {
+    const ka = Object.keys(a), kb = Object.keys(b);
+    return ka.length === kb.length && ka.every((k) => al_equal(a[k], b[k]));
+  }
+  return false;
+}
+function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
+  const out: number[] = [];
+  for (const ch of s) {
+    const c = ch.codePointAt(0)!;
+    if (c >= 0xDC80 && c <= 0xDCFF) out.push(c - 0xDC00);
+    else for (const b of new TextEncoder().encode(ch)) out.push(b);
+  }
+  return Uint8Array.from(out);
+}
+function al_idx(i: any): number { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
+  if (typeof i !== "bigint") throw new TypeError("index must be an integer");
+  return Number(i);
+}
+function al_at(v: any, i: any): any { // at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+  if (v === null) return null;
+  const b = typeof v === "string" ? al_bytes(v) : v; // strings are byte strings (UTF-8)
+  const k = i < 0 ? b.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
+  return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
+  if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
+  return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
+}
+function al_vec_ref(v: any, i: any): any { // negative i counts from the end; out of range is an error
+  const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
+  return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
+
+/** Normalizes an Alien-S v2 keyword (symbol, string, or nil) to a lowercase string for dispatch. */
+export function xaAirRtKwStr(x: unknown): unknown {
+  if ((x === null)) {
+    return "nil";
+  } else if (symbolp(x)) {
+    return symbolToString(x);
+  } else if (stringp(x)) {
+    return stringDowncase(x);
+  } else {
+    return null;
+  }
+}
+
+/** Extracts a routine, data, or symbol label name verbatim from a string or symbol. */
+export function xaAirRtLblStr(x: unknown): unknown {
+  if (stringp(x)) {
+    return x;
+  } else if (symbolp(x)) {
+    return symbolToString(x);
+  } else {
+    return null;
+  }
+}
+
+/** Parses and validates an Alien-S v2 type designator against the AIR type system. */
+export function xaAirRtParseTy(x: unknown): unknown {
+  if (symbolp(x)) {
+    const s = symbolToString(x);
+    if (al_truthy(xaAirTypeValidP(s))) {
+      return s;
+    } else {
+      throw new Error(("xa-air-rt: invalid type " + s));
+    }
+  } else if (stringp(x)) {
+    if (al_truthy(xaAirTypeValidP(x))) {
+      return x;
+    } else {
+      throw new Error(("xa-air-rt: invalid type " + x));
+    }
+  } else {
+    throw new Error("xa-air-rt: type must be symbol or string");
+  }
+}
+
+/** Wraps a list of SSA variable names into (var name) AIR operands in original order. */
+export function xaAirRtRevMapVars(vnames: unknown, acc: unknown): unknown {
+  if ((vnames === null)) {
+    return reverse(acc);
+  } else {
+    return xaAirRtRevMapVars(tail(vnames), cons([sym("var"), head(vnames)], acc));
+  }
+}
+
+/** Tail-recursive equality membership check for small Stage-0 slot-ID and symbol lists. */
+export function xaAirRtInListP(x: unknown, xs: unknown): unknown {
+  if ((xs === null)) {
+    return null;
+  } else if (al_equal(x, head(xs))) {
+    return true;
+  } else {
+    return xaAirRtInListP(x, tail(xs));
+  }
+}
+
+/** Removes all occurrences of a symbol from a list while preserving relative order. */
+export function xaAirRtDelSymLoop(xs: unknown, nm: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else if (al_equal(head(xs), nm)) {
+    return xaAirRtDelSymLoop(tail(xs), nm, acc);
+  } else {
+    return xaAirRtDelSymLoop(tail(xs), nm, cons(head(xs), acc));
+  }
+}
+
+/** Allocates a fresh 4-slot hot / 12-slot cold SSA lowering state for one Alien-S v2 routine. */
+export function xaAirRtMkSt(target: unknown, fnSigs: unknown, fnRets: unknown): unknown {
+  return [0n, null, null, [null, 0n, new Map(), 0n, new Map(), new Map(), new Map(), null, target, fnSigs, fnRets, null]];
+}
+
+/** Reports whether the lowerer currently has an open basic block accepting instructions. */
+export function xaAirRtStOpenP(st: unknown): unknown {
+  return (!(al_vec_ref(al_vec_ref(st, 3n), 0n) === null));
+}
+
+/** Returns the label name of the currently open basic block, or nil when closed. */
+export function xaAirRtStBname(st: unknown): unknown {
+  const b = al_vec_ref(al_vec_ref(st, 3n), 0n);
+  if ((b === null)) {
+    return null;
+  } else {
+    return al_vec_ref(b, 0n);
+  }
+}
+
+/** Returns the SSA block-parameter list of the currently open basic block, or nil when closed. */
+export function xaAirRtStBparams(st: unknown): unknown {
+  const b = al_vec_ref(al_vec_ref(st, 3n), 0n);
+  if ((b === null)) {
+    return null;
+  } else {
+    return al_vec_ref(b, 1n);
+  }
+}
+
+/** Returns the attribute list (e.g. loop-header) of the currently open basic block. */
+export function xaAirRtStBattrs(st: unknown): unknown {
+  const b = al_vec_ref(al_vec_ref(st, 3n), 0n);
+  if ((b === null)) {
+    return null;
+  } else {
+    return al_vec_ref(b, 2n);
+  }
+}
+
+/** Returns the reversed instruction accumulator for the currently open basic block. */
+export function xaAirRtStInsts(st: unknown): unknown {
+  return al_vec_ref(st, 1n);
+}
+
+/** Returns the reversed list of already-closed raw basic blocks for the current routine. */
+export function xaAirRtStFblks(st: unknown): unknown {
+  return al_vec_ref(st, 2n);
+}
+
+/** Returns the next monotonically increasing SSA value-ID counter from the hot state. */
+export function xaAirRtStVid(st: unknown): unknown {
+  return al_vec_ref(st, 0n);
+}
+
+/** Returns the next basic-block-ID counter from the cold state. */
+export function xaAirRtStBid(st: unknown): unknown {
+  return al_vec_ref(al_vec_ref(st, 3n), 1n);
+}
+
+/** Returns the map of already-allocated SSA value and block names to prevent collisions. */
+export function xaAirRtStUsed(st: unknown): unknown {
+  return al_vec_ref(al_vec_ref(st, 3n), 2n);
+}
+
+/** Returns the next lexical variable slot-ID counter from the cold state. */
+export function xaAirRtStSid(st: unknown): unknown {
+  return al_vec_ref(al_vec_ref(st, 3n), 3n);
+}
+
+/** Returns the lexical variable-name to slot-ID map active at the current program point. */
+export function xaAirRtStEnv(st: unknown): unknown {
+  return al_vec_ref(al_vec_ref(st, 3n), 4n);
+}
+
+/** Returns the slot-ID to AIR type map for all lexical variables in the current routine. */
+export function xaAirRtStStys(st: unknown): unknown {
+  return al_vec_ref(al_vec_ref(st, 3n), 5n);
+}
+
+/** Returns the current SSA operand map (slot-ID -> AIR operand) tracking mutable variable versions. */
+export function xaAirRtStSvals(st: unknown): unknown {
+  return al_vec_ref(al_vec_ref(st, 3n), 6n);
+}
+
+/** Returns the stack of enclosing while-loop descriptors used to lower break and continue. */
+export function xaAirRtStLoops(st: unknown): unknown {
+  return al_vec_ref(al_vec_ref(st, 3n), 7n);
+}
+
+/** Returns the compilation target string ("x86-64", "aarch64", or "portable") for impl selection. */
+export function xaAirRtStTarget(st: unknown): unknown {
+  return al_vec_ref(al_vec_ref(st, 3n), 8n);
+}
+
+/** Returns the module-wide routine-name to return-type-list map for call lowering. */
+export function xaAirRtStSigs(st: unknown): unknown {
+  return al_vec_ref(al_vec_ref(st, 3n), 9n);
+}
+
+/** Returns the declared return-type list of the routine currently being lowered. */
+export function xaAirRtStRets(st: unknown): unknown {
+  return al_vec_ref(al_vec_ref(st, 3n), 10n);
+}
+
+/** Returns the ordered list of in-scope lexical slot IDs eligible for join-point block parameters. */
+export function xaAirRtStAsids(st: unknown): unknown {
+  return al_vec_ref(al_vec_ref(st, 3n), 11n);
+}
+
+/** Functionally replaces the 12-slot cold state vector while keeping hot counters and block lists. */
+export function xaAirRtStWithCold(st: unknown, ncold: unknown): unknown {
+  return [al_vec_ref(st, 0n), al_vec_ref(st, 1n), al_vec_ref(st, 2n), ncold];
+}
+
+/** Updates the open basic block descriptor, current instruction list, and closed block list. */
+export function xaAirRtStSetBlk(st: unknown, cbid: unknown, bname: unknown, bparams: unknown, battrs: unknown, instsRev: unknown, fblksRev: unknown): unknown {
+  const c = al_vec_ref(st, 3n);
+  const cblk = ((cbid === null) ? null : [bname, bparams, battrs]);
+  const nc = [cblk, al_vec_ref(c, 1n), al_vec_ref(c, 2n), al_vec_ref(c, 3n), al_vec_ref(c, 4n), al_vec_ref(c, 5n), al_vec_ref(c, 6n), al_vec_ref(c, 7n), al_vec_ref(c, 8n), al_vec_ref(c, 9n), al_vec_ref(c, 10n), al_vec_ref(c, 11n)];
+  return [al_vec_ref(st, 0n), instsRev, fblksRev, nc];
+}
+
+/** Updates the SSA value/block ID counters and reserved-name set after allocating a fresh name. */
+export function xaAirRtStSetIds(st: unknown, vid: unknown, bid: unknown, used: unknown): unknown {
+  const c = al_vec_ref(st, 3n);
+  const nc = [al_vec_ref(c, 0n), bid, used, al_vec_ref(c, 3n), al_vec_ref(c, 4n), al_vec_ref(c, 5n), al_vec_ref(c, 6n), al_vec_ref(c, 7n), al_vec_ref(c, 8n), al_vec_ref(c, 9n), al_vec_ref(c, 10n), al_vec_ref(c, 11n)];
+  return [vid, al_vec_ref(st, 1n), al_vec_ref(st, 2n), nc];
+}
+
+/** Replaces lexical environment, slot-type/value maps, and active slot-ID list on scope changes. */
+export function xaAirRtStSetVars(st: unknown, sidCnt: unknown, env: unknown, stys: unknown, svals: unknown, asids: unknown): unknown {
+  const c = al_vec_ref(st, 3n);
+  return xaAirRtStWithCold(st, [al_vec_ref(c, 0n), al_vec_ref(c, 1n), al_vec_ref(c, 2n), sidCnt, env, stys, svals, al_vec_ref(c, 7n), al_vec_ref(c, 8n), al_vec_ref(c, 9n), al_vec_ref(c, 10n), asids]);
+}
+
+/** Replaces only the current slot-ID to SSA-operand map (used on set! and CFG joins). */
+export function xaAirRtStSetSvals(st: unknown, svals: unknown): unknown {
+  const c = al_vec_ref(st, 3n);
+  return xaAirRtStWithCold(st, [al_vec_ref(c, 0n), al_vec_ref(c, 1n), al_vec_ref(c, 2n), al_vec_ref(c, 3n), al_vec_ref(c, 4n), al_vec_ref(c, 5n), svals, al_vec_ref(c, 7n), al_vec_ref(c, 8n), al_vec_ref(c, 9n), al_vec_ref(c, 10n), al_vec_ref(c, 11n)]);
+}
+
+/** Replaces the active while-loop stack when entering or leaving a loop body. */
+export function xaAirRtStSetLoops(st: unknown, loops: unknown): unknown {
+  const c = al_vec_ref(st, 3n);
+  return xaAirRtStWithCold(st, [al_vec_ref(c, 0n), al_vec_ref(c, 1n), al_vec_ref(c, 2n), al_vec_ref(c, 3n), al_vec_ref(c, 4n), al_vec_ref(c, 5n), al_vec_ref(c, 6n), loops, al_vec_ref(c, 8n), al_vec_ref(c, 9n), al_vec_ref(c, 10n), al_vec_ref(c, 11n)]);
+}
+
+/** Probes prefixed numeric candidates until finding an unused SSA value or block name. */
+export function xaAirRtFreshNameLoop(pfx: unknown, id: unknown, used: unknown): unknown {
+  const cand = (pfx + numberToString(id));
+  if ((xaSbGet(cand, used) === null)) {
+    return [cand, al_wrap((id + 1n)), xaSbPut(cand, true, used)];
+  } else {
+    return xaAirRtFreshNameLoop(pfx, al_wrap((id + 1n)), used);
+  }
+}
+
+/** Allocates a collision-free SSA value name with the given prefix and advances the value counter. */
+export function xaAirRtFreshVal(pfx: unknown, st: unknown): unknown {
+  const r = xaAirRtFreshNameLoop(pfx, xaAirRtStVid(st), xaAirRtStUsed(st));
+  return cons(nth(0n, r), xaAirRtStSetIds(st, nth(1n, r), xaAirRtStBid(st), nth(2n, r)));
+}
+
+/** Allocates a collision-free basic block label with the given prefix and advances the block counter. */
+export function xaAirRtFreshBlk(pfx: unknown, st: unknown): unknown {
+  const r = xaAirRtFreshNameLoop(pfx, xaAirRtStBid(st), xaAirRtStUsed(st));
+  return cons(nth(0n, r), xaAirRtStSetIds(st, xaAirRtStVid(st), nth(1n, r), nth(2n, r)));
+}
+
+/** Opens a new basic block with empty instruction list, ready to receive lowered AIR instructions. */
+export function xaAirRtOpenBlk(bname: unknown, bparams: unknown, battrs: unknown, st: unknown): unknown {
+  return xaAirRtStSetBlk(st, 1n, bname, bparams, battrs, null, xaAirRtStFblks(st));
+}
+
+/** Appends an AIR instruction to the currently open block, dropping instructions in unreachable code. */
+export function xaAirRtPushInst(ins: unknown, st: unknown): unknown {
+  if ((!al_truthy(xaAirRtStOpenP(st)))) {
+    return st;
+  } else {
+    return [al_vec_ref(st, 0n), cons(ins, al_vec_ref(st, 1n)), al_vec_ref(st, 2n), al_vec_ref(st, 3n)];
+  }
+}
+
+/** Finalizes the open basic block with its terminator and pushes it onto the closed-blocks list. */
+export function xaAirRtCloseBlk(term: unknown, st: unknown): unknown {
+  if ((!al_truthy(xaAirRtStOpenP(st)))) {
+    return st;
+  } else {
+    const fb = [xaAirRtStBname(st), xaAirRtStBparams(st), reverse(xaAirRtStInsts(st)), term, xaAirRtStBattrs(st)];
+    return xaAirRtStSetBlk(st, null, null, null, null, null, cons(fb, xaAirRtStFblks(st)));
+  }
+}
+
+/** Emits a single-result AIR instruction with attributes, returning ((var . ty) . next-state). */
+export function xaAirRtEmit1Attrs(pfx: unknown, ty: unknown, op: unknown, args: unknown, attrs: unknown, st: unknown): unknown {
+  const vr = xaAirRtFreshVal(pfx, st);
+  const vn = head(vr);
+  const ins = xaAirMkInst([[vn, ty]], op, args, null, null, attrs);
+  return cons(cons([sym("var"), vn], ty), xaAirRtPushInst(ins, tail(vr)));
+}
+
+/** Emits a single-result AIR instruction without extra attributes, returning ((var . ty) . next-state). */
+export function xaAirRtEmit1(pfx: unknown, ty: unknown, op: unknown, args: unknown, st: unknown): unknown {
+  return xaAirRtEmit1Attrs(pfx, ty, op, args, null, st);
+}
+
+/** Emits a zero-result side-effecting AIR instruction carrying explicit attributes (e.g. memory ordering). */
+export function xaAirRtEmit0Attrs(op: unknown, args: unknown, attrs: unknown, st: unknown): unknown {
+  return xaAirRtPushInst(xaAirMkInst(null, op, args, null, null, attrs), st);
+}
+
+/** Emits a zero-result side-effecting AIR instruction (stores, fences, memcpy, void calls). */
+export function xaAirRtEmit0(op: unknown, args: unknown, st: unknown): unknown {
+  return xaAirRtEmit0Attrs(op, args, null, st);
+}
+
+/** Allocates a new lexical slot ID, binding a source variable name to its AIR type and initial operand. */
+export function xaAirRtBindSlot(nm: unknown, ty: unknown, op: unknown, st: unknown): unknown {
+  const sid = xaAirRtStSid(st);
+  const env = xaSbPut(nm, sid, xaAirRtStEnv(st));
+  const stys = xaSbPut(sid, ty, xaAirRtStStys(st));
+  const svals = xaSbPut(sid, op, xaAirRtStSvals(st));
+  const asids = cons(sid, xaAirRtStAsids(st));
+  return xaAirRtStSetVars(st, al_wrap((sid + 1n)), env, stys, svals, asids);
+}
+
+/** Collects identifier names introduced by a let/let* /let-mv binding list for shadowing analysis. */
+export function xaAirRtExtractBindingsNames(bs: unknown, acc: unknown): unknown {
+  if ((bs === null)) {
+    return acc;
+  } else {
+    const b = head(bs);
+    if ((pairp(b) && pairp(tail(b)))) {
+      const nm = xaAirIdentStr(head(b));
+      return xaAirRtExtractBindingsNames(tail(bs), (stringp(nm) ? cons(nm, acc) : acc));
+    } else {
+      return xaAirRtExtractBindingsNames(tail(bs), acc);
+    }
+  }
+}
+
+/** Masks shadowed local variable names to nil in a scan environment so inner set! forms are ignored. */
+export function xaAirRtShadowEnv(names: unknown, env: unknown): unknown {
+  if ((names === null)) {
+    return env;
+  } else {
+    return xaAirRtShadowEnv(tail(names), xaSbPut(head(names), null, env));
+  }
+}
+
+/** Worklist-scans a while-loop body for outer slot IDs mutated by set! to determine loop-header SSA params. */
+export function xaAirRtScanMutLoop(wl: unknown, sidsRev: unknown, seen: unknown): unknown {
+  if ((wl === null)) {
+    return reverse(sidsRev);
+  } else {
+    const item = head(wl);
+    const rem = tail(wl);
+    const form = head(item);
+    const env = tail(item);
+    if ((!(pairp(form) && al_truthy(xaAirProperListP(form))))) {
+      return xaAirRtScanMutLoop(rem, sidsRev, seen);
+    } else {
+      const hd = xaAirRtKwStr(head(form));
+      if (al_equal(hd, "set!")) {
+        const nm = xaAirIdentStr(nth(1n, form));
+        const h = (stringp(nm) ? xaSbGet(nm, env) : null);
+        const sid = ((h === null) ? null : tail(h));
+        if (((!(sid === null)) && (xaAirRtInListP(sid, seen) === null))) {
+          return xaAirRtScanMutLoop(rem, cons(sid, sidsRev), cons(sid, seen));
+        } else {
+          return xaAirRtScanMutLoop(rem, sidsRev, seen);
+        }
+      } else if ((al_equal(hd, "let") || al_equal(hd, "let*"))) {
+        const bnames = xaAirRtExtractBindingsNames(nth(1n, form), null);
+        const nenv = xaAirRtShadowEnv(bnames, env);
+        const body = tail(tail(form));
+        const wl1 = xaAirRtPushForms(body, nenv, rem);
+        return xaAirRtScanMutLoop(wl1, sidsRev, seen);
+      } else if (al_equal(hd, "let-mv")) {
+        const bnames = xaAirRtExtractBindingsNames(nth(1n, form), null);
+        const nenv = xaAirRtShadowEnv(bnames, env);
+        const body = tail(tail(tail(form)));
+        const wl1 = xaAirRtPushForms(body, nenv, rem);
+        return xaAirRtScanMutLoop(wl1, sidsRev, seen);
+      } else if (al_equal(hd, "if")) {
+        const w0 = ((xaListLen(form) >= 4n) ? cons(cons(nth(3n, form), env), rem) : rem);
+        const w1 = ((xaListLen(form) >= 3n) ? cons(cons(nth(2n, form), env), w0) : w0);
+        return xaAirRtScanMutLoop(w1, sidsRev, seen);
+      } else if ((al_equal(hd, "progn") || al_equal(hd, "when") || al_equal(hd, "unless") || al_equal(hd, "while"))) {
+        const sub = (al_equal(hd, "progn") ? tail(form) : tail(tail(form)));
+        return xaAirRtScanMutLoop(xaAirRtPushForms(sub, env, rem), sidsRev, seen);
+      } else if (al_equal(hd, "impl")) {
+        const wl1 = xaAirRtPushImplBodies(tail(form), env, rem);
+        return xaAirRtScanMutLoop(wl1, sidsRev, seen);
+      } else {
+        return xaAirRtScanMutLoop(rem, sidsRev, seen);
+      }
+    }
+  }
+}
+
+/** Pairs each form with its lexical scan environment and prepends them onto the mutation-scan worklist. */
+export function xaAirRtPushFormsAcc(xs: unknown, env: unknown, acc: unknown, wl: unknown): unknown {
+  if ((xs === null)) {
+    return xaRevPrepend(acc, wl);
+  } else {
+    return xaAirRtPushFormsAcc(tail(xs), env, cons(cons(head(xs), env), acc), wl);
+  }
+}
+
+/** Enqueues a sequence of AST forms under one scan environment onto the mutation-scan worklist. */
+export function xaAirRtPushForms(xs: unknown, env: unknown, wl: unknown): unknown {
+  return xaAirRtPushFormsAcc(xs, env, null, wl);
+}
+
+/** Enqueues all target-conditional (impl ...) arm bodies for conservative loop-mutation analysis. */
+export function xaAirRtPushImplBodies(arms: unknown, env: unknown, wl: unknown): unknown {
+  if ((arms === null)) {
+    return wl;
+  } else {
+    const arm = head(arms);
+    return xaAirRtPushImplBodies(tail(arms), env, (pairp(arm) ? xaAirRtPushForms(tail(arm), env, wl) : wl));
+  }
+}
+
+/** Parses an Alien-S v2 routine parameter list ((name ty) ...) into AIR parameter descriptors. */
+export function xaAirRtParseParamList(pforms: unknown, acc: unknown): unknown {
+  if ((pforms === null)) {
+    return reverse(acc);
+  } else {
+    const p = head(pforms);
+    if ((!(pairp(p) && al_equal(xaListLen(p), 2n)))) {
+      throw new Error("xa-air-rt: routine param must be (name ty)");
+    } else {
+      const nm = xaAirIdentStr(nth(0n, p));
+      const ty = xaAirRtParseTy(nth(1n, p));
+      return xaAirRtParseParamList(tail(pforms), cons([nm, ty, null], acc));
+    }
+  }
+}
+
+/** Parses and validates a routine's (-> (ty ...)) return-type list. */
+export function xaAirRtParseRetList(rforms: unknown, acc: unknown): unknown {
+  if ((rforms === null)) {
+    return reverse(acc);
+  } else {
+    return xaAirRtParseRetList(tail(rforms), cons(xaAirRtParseTy(head(rforms)), acc));
+  }
+}
+
+/** Extracts string label aliases from an (entry ...) routine attribute. */
+export function xaAirRtParseEntryNames(xs: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    const s = xaAirRtLblStr(head(xs));
+    if (stringp(s)) {
+      return xaAirRtParseEntryNames(tail(xs), cons(s, acc));
+    } else {
+      throw new Error("xa-air-rt: invalid entry alias name");
+    }
+  }
+}
+
+/** Parses a routine's (attrs ...) clause into normalized AIR attribute strings and (entry ...) pairs. */
+export function xaAirRtParseAttrs(xs: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    const a = head(xs);
+    if ((symbolp(a) || stringp(a))) {
+      return xaAirRtParseAttrs(tail(xs), cons(xaAirRtKwStr(a), acc));
+    } else if ((pairp(a) && al_truthy(xaAirProperListP(a)))) {
+      const hd = xaAirRtKwStr(head(a));
+      if (al_equal(hd, "entry")) {
+        return xaAirRtParseAttrs(tail(xs), cons(cons("entry", xaAirRtParseEntryNames(tail(a), null)), acc));
+      } else {
+        return xaAirRtParseAttrs(tail(xs), cons(cons(hd, tail(a)), acc));
+      }
+    } else {
+      throw new Error("xa-air-rt: invalid routine attr");
+    }
+  }
+}
+
+/** Parses a top-level (routine name params [-> rets] [(attrs ...)] body...) header. */
+export function xaAirRtParseRoutineHdr(form: unknown): unknown {
+  if ((!(pairp(form) && al_truthy(xaAirProperListP(form)) && (xaListLen(form) >= 3n)))) {
+    throw new Error("xa-air-rt: malformed routine form");
+  } else {
+    const hd = xaAirRtKwStr(nth(0n, form));
+    const fname = xaAirRtLblStr(nth(1n, form));
+    const params = xaAirRtParseParamList(nth(2n, form), null);
+    const tail0 = tail(tail(tail(form)));
+    const hasArrow = (pairp(tail0) && al_equal(xaAirRtKwStr(head(tail0)), "->"));
+    const rets = (al_truthy(hasArrow) ? (() => {
+  const rf = nth(1n, tail0);
+  if ((rf === null)) {
+    return null;
+  } else {
+    return xaAirRtParseRetList(rf, null);
+  }
+})() : null);
+    const tail1 = (al_truthy(hasArrow) ? tail(tail(tail0)) : tail0);
+    const hasAttrs = (pairp(tail1) && (pairp(head(tail1)) && al_equal(xaAirRtKwStr(head(head(tail1))), "attrs")));
+    const attrs = (al_truthy(hasAttrs) ? xaAirRtParseAttrs(tail(head(tail1)), null) : null);
+    const body = (al_truthy(hasAttrs) ? tail(tail1) : tail1);
+    if (((!(al_equal(hd, "routine"))) || (!stringp(fname)))) {
+      throw new Error("xa-air-rt: expected (routine name ...)");
+    } else {
+      return [fname, params, rets, attrs, body];
+    }
+  }
+}
+
+/** Seeds the routine signature map with return types for hand-assembled trampolines and GC/allocator entries. */
+export function xaAirRtDefaultSigs(): unknown {
+  const m = new Map();
+  const m_2 = xaSbPut("rt_gc_entry", null, m);
+  const m_3 = xaSbPut("rt_alloc", ["i64"], m_2);
+  const m_4 = xaSbPut("rt_alloc_slow", ["i64"], m_3);
+  const m_5 = xaSbPut("rt_call_clo", ["val"], m_4);
+  const m_6 = xaSbPut("rt_call_clo_vec", ["val"], m_5);
+  const m_7 = xaSbPut("rt_clone_thread", ["i64"], m_6);
+  const m_8 = xaSbPut("rt_jit_invoke_tramp", ["val"], m_7);
+  const m_9 = xaSbPut("rt_sb_longjmp", null, m_8);
+  const m_10 = xaSbPut("rt_b_xa_try", ["val"], m_9);
+  const m_11 = xaSbPut("rt_unwind_return", null, m_10);
+  return m_11;
+}
+
+/** Pre-scans module forms to collect every routine's declared return-type list before lowering calls. */
+export function xaAirRtScanModSigs(forms: unknown, sigs: unknown): unknown {
+  if ((forms === null)) {
+    return sigs;
+  } else {
+    const f = head(forms);
+    if ((pairp(f) && al_equal(xaAirRtKwStr(head(f)), "routine"))) {
+      const hdr = xaAirRtParseRoutineHdr(f);
+      return xaAirRtScanModSigs(tail(forms), xaSbPut(nth(0n, hdr), nth(2n, hdr), sigs));
+    } else {
+      return xaAirRtScanModSigs(tail(forms), sigs);
+    }
+  }
+}
+
+/** Maps an Alien-S v2 integer/bitwise binary operator keyword to its AIR-L opcode. */
+export function xaAirRtBinAluOp(hd: unknown): unknown {
+  if (al_equal(hd, "+")) {
+    return "l.add";
+  } else if (al_equal(hd, "-")) {
+    return "l.sub";
+  } else if (al_equal(hd, "*")) {
+    return "l.mul";
+  } else if (al_equal(hd, "sdiv")) {
+    return "l.sdiv";
+  } else if (al_equal(hd, "srem")) {
+    return "l.srem";
+  } else if (al_equal(hd, "udiv")) {
+    return "l.udiv";
+  } else if (al_equal(hd, "urem")) {
+    return "l.urem";
+  } else if (al_equal(hd, "and")) {
+    return "l.and";
+  } else if (al_equal(hd, "or")) {
+    return "l.or";
+  } else if (al_equal(hd, "xor")) {
+    return "l.xor";
+  } else if (al_equal(hd, "shl")) {
+    return "l.shl";
+  } else if (al_equal(hd, "shr")) {
+    return "l.shr";
+  } else if (al_equal(hd, "sar")) {
+    return "l.sar";
+  } else {
+    return null;
+  }
+}
+
+/** Maps an Alien-S v2 signed or unsigned integer comparison keyword to its AIR-L opcode. */
+export function xaAirRtCmpOp(hd: unknown): unknown {
+  if (al_equal(hd, "==")) {
+    return "l.eq";
+  } else if (al_equal(hd, "!=")) {
+    return "l.ne";
+  } else if (al_equal(hd, "<")) {
+    return "l.lt";
+  } else if (al_equal(hd, "<=")) {
+    return "l.le";
+  } else if (al_equal(hd, ">")) {
+    return "l.gt";
+  } else if (al_equal(hd, ">=")) {
+    return "l.ge";
+  } else if (al_equal(hd, "u<")) {
+    return "l.ult";
+  } else if (al_equal(hd, "u<=")) {
+    return "l.ule";
+  } else if (al_equal(hd, "u>")) {
+    return "l.ugt";
+  } else if (al_equal(hd, "u>=")) {
+    return "l.uge";
+  } else {
+    return null;
+  }
+}
+
+/** Maps an Alien-S v2 f64 or f32 binary arithmetic keyword to its (AIR-L-opcode result-type) pair. */
+export function xaAirRtFbinOp(hd: unknown): unknown {
+  if (al_equal(hd, "fadd")) {
+    return ["l.fadd", "f64"];
+  } else if (al_equal(hd, "fsub")) {
+    return ["l.fsub", "f64"];
+  } else if (al_equal(hd, "fmul")) {
+    return ["l.fmul", "f64"];
+  } else if (al_equal(hd, "fdiv")) {
+    return ["l.fdiv", "f64"];
+  } else if (al_equal(hd, "f32-add")) {
+    return ["l.fadd", "f32"];
+  } else if (al_equal(hd, "f32-sub")) {
+    return ["l.fsub", "f32"];
+  } else if (al_equal(hd, "f32-mul")) {
+    return ["l.fmul", "f32"];
+  } else if (al_equal(hd, "f32-div")) {
+    return ["l.fdiv", "f32"];
+  } else {
+    return null;
+  }
+}
+
+/** Maps an Alien-S v2 floating-point comparison keyword to its AIR l.fcmp predicate symbol. */
+export function xaAirRtFcmpOp(hd: unknown): unknown {
+  if (al_equal(hd, "f==")) {
+    return "oeq";
+  } else if (al_equal(hd, "f!=")) {
+    return "une";
+  } else if (al_equal(hd, "f<")) {
+    return "olt";
+  } else if (al_equal(hd, "f<=")) {
+    return "ole";
+  } else if (al_equal(hd, "f>")) {
+    return "ogt";
+  } else if (al_equal(hd, "f>=")) {
+    return "oge";
+  } else if (al_equal(hd, "f-ord")) {
+    return "ord";
+  } else {
+    return null;
+  }
+}
+
+/** Selects the matching target arm (or portable fallback) from an (impl ...) form. */
+export function xaAirRtPickImpl(arms: unknown, target: unknown): unknown {
+  return xaAirRtPickImplLoop(arms, target, null);
+}
+
+/** Scans (impl ...) target arms, returning an exact target match immediately or the portable fallback. */
+export function xaAirRtPickImplLoop(arms: unknown, target: unknown, fallback: unknown): unknown {
+  if ((arms === null)) {
+    return fallback;
+  } else {
+    const a = head(arms);
+    const k = (pairp(a) ? xaAirRtKwStr(head(a)) : null);
+    if (al_equal(k, target)) {
+      return tail(a);
+    } else if (al_equal(k, "portable")) {
+      return xaAirRtPickImplLoop(tail(arms), target, tail(a));
+    } else {
+      return xaAirRtPickImplLoop(tail(arms), target, fallback);
+    }
+  }
+}
+
+/** Snapshots the current SSA operand for each listed slot ID to form branch/jump block arguments. */
+export function xaAirRtSidsOps(sids: unknown, svals: unknown, acc: unknown): unknown {
+  if ((sids === null)) {
+    return reverse(acc);
+  } else {
+    const sid = head(sids);
+    const h = xaSbGet(sid, svals);
+    return xaAirRtSidsOps(tail(sids), svals, cons(((h === null) ? [sym("imm-i"), 0n] : tail(h)), acc));
+  }
+}
+
+/** Finds active slot IDs whose SSA operands differ between two branches and therefore need join parameters. */
+export function xaAirRtDiffSidsLoop(sids: unknown, v1: unknown, v2: unknown, acc: unknown): unknown {
+  if ((sids === null)) {
+    return reverse(acc);
+  } else {
+    const sid = head(sids);
+    const h1 = xaSbGet(sid, v1);
+    const h2 = xaSbGet(sid, v2);
+    const o1 = ((h1 === null) ? null : tail(h1));
+    const o2 = ((h2 === null) ? null : tail(h2));
+    return xaAirRtDiffSidsLoop(tail(sids), v1, v2, (al_equal(o1, o2) ? acc : cons(sid, acc)));
+  }
+}
+
+/** Creates fresh SSA block parameters for mutated slots and returns the updated slot-to-operand map. */
+export function xaAirRtMkBlkParams(sids: unknown, pfx: unknown, stys: unknown, st: unknown, paramsAcc: unknown, valsMap: unknown): unknown {
+  if ((sids === null)) {
+    return [reverse(paramsAcc), valsMap, st];
+  } else {
+    const sid = head(sids);
+    const ty = tail(xaSbGet(sid, stys));
+    const vr = xaAirRtFreshVal(pfx, st);
+    const vn = head(vr);
+    const st1 = tail(vr);
+    return xaAirRtMkBlkParams(tail(sids), pfx, stys, st1, cons([vn, ty, null], paramsAcc), xaSbPut(sid, [sym("var"), vn], valsMap));
+  }
+}
+
+/** Backpatches a branch's placeholder "__pending__" jump terminator once the join block and phi args are known. */
+export function xaAirRtPatchLastJump(fblks: unknown, targetBid: unknown, jblkName: unknown, args: unknown): unknown {
+  return xaAirRtPatchFblksLoop(fblks, targetBid, jblkName, args, null);
+}
+
+/** Searches closed blocks for a specific predecessor block and replaces its terminator with a finalized jump. */
+export function xaAirRtPatchFblksLoop(fblks: unknown, targetBname: unknown, jblkName: unknown, args: unknown, acc: unknown): unknown {
+  if ((fblks === null)) {
+    return reverse(acc);
+  } else {
+    const fb = head(fblks);
+    if (al_equal(nth(0n, fb), targetBname)) {
+      const nfb = [nth(0n, fb), nth(1n, fb), nth(2n, fb), xaAirMkTerm("jump", [[sym("blk-ref"), jblkName, args]], null, null), nth(4n, fb)];
+      return xaRevPrepend(acc, cons(nfb, tail(fblks)));
+    } else {
+      return xaAirRtPatchFblksLoop(tail(fblks), targetBname, jblkName, args, cons(fb, acc));
+    }
+  }
+}
+
+/** Closes the current open block with an unconditional jump carrying block arguments. */
+export function xaAirRtCloseWithJump(bname: unknown, args: unknown, st: unknown): unknown {
+  return xaAirRtCloseBlk(xaAirMkTerm("jump", [[sym("blk-ref"), bname, args]], null, null), st);
+}
+
+/** Distinguishes integer literals from f64 constants during condition and memory-address folding. */
+export function xaAirRtIntLitP(x: unknown): unknown {
+  return (numberp(x) && (!f64p(x)));
+}
+
+/** Detects statically true integer `==`/`!=` literal comparisons so `while` and `step-cond` can elide dead tests. */
+export function xaAirRtConstTrueP(form: unknown): unknown {
+  if ((pairp(form) && al_truthy(xaAirProperListP(form)) && al_equal(xaListLen(form), 3n) && al_truthy(xaAirRtIntLitP(nth(1n, form))) && al_truthy(xaAirRtIntLitP(nth(2n, form))))) {
+    const hd = xaAirRtKwStr(head(form));
+    return ((al_equal(hd, "==") && (nth(1n, form) === nth(2n, form))) || (al_equal(hd, "!=") && (!(nth(1n, form) === nth(2n, form)))));
+  } else {
+    return null;
+  }
+}
+
+/** Recognizes expressions guaranteed to yield an AIR `b1` value for direct short-circuit branching and `select`-to-`zext` lowering. */
+export function xaAirRtB1ExprP(form: unknown): unknown {
+  if ((!(pairp(form) && al_truthy(xaAirProperListP(form))))) {
+    return null;
+  } else {
+    const hd = xaAirRtKwStr(head(form));
+    if ((!(xaAirRtCmpOp(hd) === null))) {
+      return true;
+    } else if ((!(xaAirRtFcmpOp(hd) === null))) {
+      return true;
+    } else if (al_equal(hd, "not")) {
+      return true;
+    } else if ((al_equal(hd, "and") || al_equal(hd, "or"))) {
+      if ((tail(form) === null)) {
+        return true;
+      } else {
+        return xaAirRtB1ExprP(nth(1n, form));
+      }
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Scans a loop body worklist (skipping nested `while`s and picking the active `impl` branch) to detect
+ * whether any `break` exits the enclosing loop.
+ */
+export function xaAirRtScanBreakLoop(wl: unknown, target: unknown): unknown {
+  if ((wl === null)) {
+    return null;
+  } else {
+    const f = head(wl);
+    const rest = tail(wl);
+    if ((!(pairp(f) && al_truthy(xaAirProperListP(f))))) {
+      return xaAirRtScanBreakLoop(rest, target);
+    } else {
+      const hd = xaAirRtKwStr(head(f));
+      if (al_equal(hd, "break")) {
+        return true;
+      } else if (al_equal(hd, "while")) {
+        return xaAirRtScanBreakLoop(rest, target);
+      } else if (al_equal(hd, "progn")) {
+        return xaAirRtScanBreakLoop(xaAppendFast(tail(f), rest), target);
+      } else if ((al_equal(hd, "let") || al_equal(hd, "let*"))) {
+        return xaAirRtScanBreakLoop(xaAppendFast(tail(tail(f)), rest), target);
+      } else if (al_equal(hd, "let-mv")) {
+        return xaAirRtScanBreakLoop(xaAppendFast(tail(tail(tail(f))), rest), target);
+      } else if (al_equal(hd, "if")) {
+        const wl1 = ((xaListLen(f) >= 4n) ? cons(nth(3n, f), rest) : rest);
+        return xaAirRtScanBreakLoop(cons(nth(2n, f), wl1), target);
+      } else if ((al_equal(hd, "when") || al_equal(hd, "unless"))) {
+        return xaAirRtScanBreakLoop(xaAppendFast(tail(tail(f)), rest), target);
+      } else if (al_equal(hd, "impl")) {
+        const br = xaAirRtPickImpl(tail(f), target);
+        if ((br === null)) {
+          return xaAirRtScanBreakLoop(rest, target);
+        } else {
+          return xaAirRtScanBreakLoop(xaAppendFast(br, rest), target);
+        }
+      } else {
+        return xaAirRtScanBreakLoop(rest, target);
+      }
+    }
+  }
+}
+
+/** Guards folded memory displacements within +/-1 MiB so combined offsets stay safely within native addressing-mode limits. */
+export function xaAirRtDispOkP(d: unknown): unknown {
+  return ((d >= -1048576n) && (d <= 1048576n));
+}
+
+/**
+ * Peels constant integer offsets out of nested `+`/`-` chains into a `(residual . disp)` pair whenever
+ * the accumulated displacement stays in range.
+ */
+export function xaAirRtPeelI64Const(expr: unknown, acc: unknown): unknown {
+  if ((pairp(expr) && al_truthy(xaAirProperListP(expr)) && al_equal(xaListLen(expr), 3n))) {
+    const hd = xaAirRtKwStr(head(expr));
+    const a = nth(1n, expr);
+    const b = nth(2n, expr);
+    if ((al_equal(hd, "+") && al_truthy(xaAirRtIntLitP(b)) && al_truthy(xaAirRtDispOkP((acc + b))))) {
+      return xaAirRtPeelI64Const(a, (acc + b));
+    } else if ((al_equal(hd, "+") && al_truthy(xaAirRtIntLitP(a)) && al_truthy(xaAirRtDispOkP((acc + a))))) {
+      return xaAirRtPeelI64Const(b, (acc + a));
+    } else if ((al_equal(hd, "-") && al_truthy(xaAirRtIntLitP(b)) && al_truthy(xaAirRtDispOkP((acc - b))))) {
+      return xaAirRtPeelI64Const(a, (acc - b));
+    } else {
+      return cons(expr, acc);
+    }
+  } else {
+    return cons(expr, acc);
+  }
+}
+
+/**
+ * Extracts a constant byte displacement from `i64->ptr` (canceling `val->i64` round-trips) or constant `ptr+`
+ * bases, returning `(base . disp)`.
+ */
+export function xaAirRtPeelBase(baseForm: unknown): unknown {
+  if ((pairp(baseForm) && al_truthy(xaAirProperListP(baseForm)))) {
+    const hd = xaAirRtKwStr(head(baseForm));
+    const n = xaListLen(baseForm);
+    if ((al_equal(hd, "i64->ptr") && al_equal(n, 2n))) {
+      const pr = xaAirRtPeelI64Const(nth(1n, baseForm), 0n);
+      const e0 = head(pr);
+      const k0 = tail(pr);
+      if ((pairp(e0) && al_truthy(xaAirProperListP(e0)) && al_equal(xaListLen(e0), 2n) && al_equal(xaAirRtKwStr(head(e0)), "val->i64"))) {
+        return cons(nth(1n, e0), k0);
+      } else if ((k0 === 0n)) {
+        return cons(baseForm, 0n);
+      } else {
+        return cons([sym("i64->ptr"), e0], k0);
+      }
+    } else if ((al_equal(hd, "ptr+") && al_equal(n, 3n) && al_truthy(xaAirRtIntLitP(nth(2n, baseForm))) && al_truthy(xaAirRtDispOkP(nth(2n, baseForm))))) {
+      return cons(nth(1n, baseForm), nth(2n, baseForm));
+    } else {
+      return cons(baseForm, 0n);
+    }
+  } else {
+    return cons(baseForm, 0n);
+  }
+}
+
+/**
+ * Matches scaled-index expressions (`*` by scale, or `shl` by 2/3 for scale 4/8) and returns the unscaled
+ * index expression or `nil` for SIB folding.
+ */
+export function xaAirRtMatchScaled(expr: unknown, scale: unknown): unknown {
+  if ((pairp(expr) && al_truthy(xaAirProperListP(expr)) && al_equal(xaListLen(expr), 3n))) {
+    const hd = xaAirRtKwStr(head(expr));
+    const a = nth(1n, expr);
+    const b = nth(2n, expr);
+    if ((al_equal(hd, "*") && al_truthy(xaAirRtIntLitP(b)) && (b === scale))) {
+      return a;
+    } else if ((al_equal(hd, "*") && al_truthy(xaAirRtIntLitP(a)) && (a === scale))) {
+      return b;
+    } else if ((al_equal(hd, "shl") && (scale === 8n) && al_truthy(xaAirRtIntLitP(b)) && (b === 3n))) {
+      return a;
+    } else if ((al_equal(hd, "shl") && (scale === 4n) && al_truthy(xaAirRtIntLitP(b)) && (b === 2n))) {
+      return a;
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Maps an AIR memory element type to its native SIB index scale (8, 4, 1) or 0 when indexed addressing is unsupported. */
+export function xaAirRtNativeSibScale(mty: unknown): unknown {
+  if ((al_equal(mty, "i64") || al_equal(mty, "val") || al_equal(mty, "ptr"))) {
+    return 8n;
+  } else if (al_equal(mty, "i32")) {
+    return 4n;
+  } else if (al_equal(mty, "i8")) {
+    return 1n;
+  } else {
+    return 0n;
+  }
+}
+
+/** Returns either (list 'load base-form off-form) or (list 'loadx base-form idx-form scale disp) */
+export function xaAirRtFoldMem(mty: unknown, baseForm: unknown, offForm: unknown): unknown {
+  const bp = xaAirRtPeelBase(baseForm);
+  const b0 = head(bp);
+  const k0 = tail(bp);
+  const op = xaAirRtPeelI64Const(offForm, 0n);
+  const o0 = head(op);
+  const k1 = tail(op);
+  const tot = (k0 + k1);
+  const sc = xaAirRtNativeSibScale(mty);
+  if ((al_truthy(xaAirRtIntLitP(o0)) && al_truthy(xaAirRtDispOkP((o0 + tot))))) {
+    const cdisp = (o0 + tot);
+    if (((sc > 0n) && pairp(b0) && al_truthy(xaAirProperListP(b0)) && al_equal(xaListLen(b0), 2n) && al_equal(xaAirRtKwStr(head(b0)), "i64->ptr") && pairp(nth(1n, b0)) && al_truthy(xaAirProperListP(nth(1n, b0))) && al_equal(xaListLen(nth(1n, b0)), 3n) && al_equal(xaAirRtKwStr(head(nth(1n, b0))), "+"))) {
+      const a1 = nth(1n, nth(1n, b0));
+      const a2 = nth(2n, nth(1n, b0));
+      const idx2 = ((sc === 1n) ? a2 : xaAirRtMatchScaled(a2, sc));
+      const idx1 = ((!(idx2 === null)) ? null : ((sc === 1n) ? null : xaAirRtMatchScaled(a1, sc)));
+      if ((!(idx2 === null))) {
+        const bp2 = xaAirRtPeelBase([sym("i64->ptr"), a1]);
+        if (al_truthy(xaAirRtDispOkP((cdisp + tail(bp2))))) {
+          return [sym("loadx"), head(bp2), idx2, sc, (cdisp + tail(bp2))];
+        } else {
+          return [sym("load"), b0, cdisp];
+        }
+      } else if (((!(idx1 === null)) && symbolp(a2))) {
+        const bp2 = xaAirRtPeelBase([sym("i64->ptr"), a2]);
+        if (al_truthy(xaAirRtDispOkP((cdisp + tail(bp2))))) {
+          return [sym("loadx"), head(bp2), idx1, sc, (cdisp + tail(bp2))];
+        } else {
+          return [sym("load"), b0, cdisp];
+        }
+      } else {
+        return [sym("load"), b0, cdisp];
+      }
+    } else {
+      return [sym("load"), b0, cdisp];
+    }
+  } else if (((sc > 1n) && al_truthy(xaAirRtDispOkP(tot)))) {
+    const idx = xaAirRtMatchScaled(o0, sc);
+    if ((!(idx === null))) {
+      return [sym("loadx"), b0, idx, sc, tot];
+    } else if ((k0 === 0n)) {
+      return [sym("load"), b0, offForm];
+    } else {
+      return [sym("load"), b0, [sym("+"), offForm, k0]];
+    }
+  } else if (((sc === 1n) && al_truthy(xaAirRtDispOkP(tot)))) {
+    return [sym("loadx"), b0, o0, 1n, tot];
+  } else {
+    if ((k0 === 0n)) {
+      return [sym("load"), b0, offForm];
+    } else {
+      return [sym("load"), baseForm, offForm];
+    }
+  }
+}
+
+/**
+ * Lowers boolean conditions directly into CFG branches—inverting `not`, short-circuiting `b1` `and`/`or`,
+ * and eliding constant-true tests—before falling back to value evaluation.
+ */
+export function xaAirRtStepCond(condE: unknown, tb: unknown, targs: unknown, fb: unknown, fargs: unknown, kstk: unknown, st: unknown): unknown {
+  if (al_truthy(xaAirRtConstTrueP(condE))) {
+    return xaAirRtApplyKUnit(kstk, xaAirRtCloseWithJump(tb, targs, st));
+  } else if ((pairp(condE) && al_truthy(xaAirProperListP(condE)))) {
+    const hd = xaAirRtKwStr(head(condE));
+    const n = xaListLen(condE);
+    if ((al_equal(hd, "not") && al_equal(n, 2n))) {
+      return xaAirRtStepCond(nth(1n, condE), fb, fargs, tb, targs, kstk, st);
+    } else if ((al_equal(hd, "and") && al_equal(n, 1n))) {
+      return xaAirRtApplyKUnit(kstk, xaAirRtCloseWithJump(tb, targs, st));
+    } else if ((al_equal(hd, "and") && al_equal(n, 2n))) {
+      return xaAirRtStepCond(nth(1n, condE), tb, targs, fb, fargs, kstk, st);
+    } else if ((al_equal(hd, "and") && (n >= 3n) && al_truthy(xaAirRtB1ExprP(nth(1n, condE))))) {
+      const brm = xaAirRtFreshBlk("ca_", st);
+      const mid = head(brm);
+      const restE = (al_equal(n, 3n) ? nth(2n, condE) : cons(sym("and"), tail(tail(condE))));
+      return xaAirRtStepCond(nth(1n, condE), mid, null, fb, fargs, cons([sym("k-cond-next"), mid, restE, tb, targs, fb, fargs], kstk), tail(brm));
+    } else if ((al_equal(hd, "or") && al_equal(n, 1n))) {
+      return xaAirRtApplyKUnit(kstk, xaAirRtCloseWithJump(fb, fargs, st));
+    } else if ((al_equal(hd, "or") && al_equal(n, 2n))) {
+      return xaAirRtStepCond(nth(1n, condE), tb, targs, fb, fargs, kstk, st);
+    } else if ((al_equal(hd, "or") && (n >= 3n) && al_truthy(xaAirRtB1ExprP(nth(1n, condE))))) {
+      const brm = xaAirRtFreshBlk("co_", st);
+      const mid = head(brm);
+      const restE = (al_equal(n, 3n) ? nth(2n, condE) : cons(sym("or"), tail(tail(condE))));
+      return xaAirRtStepCond(nth(1n, condE), tb, targs, mid, null, cons([sym("k-cond-next"), mid, restE, tb, targs, fb, fargs], kstk), tail(brm));
+    } else {
+      return xaAirRtStep([sym("expr"), condE], cons([sym("k-br-cond"), tb, targs, fb, fargs], kstk), st);
+    }
+  } else {
+    return xaAirRtStep([sym("expr"), condE], cons([sym("k-br-cond"), tb, targs, fb, fargs], kstk), st);
+  }
+}
+
+/** Resolves a thread-context (TC) slot's AIR type ("val" for GC-traced slots, "i64" for raw slots). */
+export function xaAirRtTcSlotTy(sname: unknown): unknown {
+  const info = xaAirTcSlotInfo(sname);
+  if ((info === null)) {
+    throw new Error(("xa-air-rt: unknown TC slot " + sname));
+  } else if (al_truthy(nth(1n, info))) {
+    return "val";
+  } else {
+    return "i64";
+  }
+}
+
+/** Looks up a lexical variable's current SSA operand and AIR type, erroring if unbound. */
+export function xaAirRtEvalVar(nm: unknown, st: unknown): unknown {
+  const key = (stringp(nm) ? nm : formatSexp(nm));
+  const h = xaSbGet(key, xaAirRtStEnv(st));
+  const sid = ((h === null) ? null : tail(h));
+  if ((sid === null)) {
+    throw new Error(("xa-air-rt: unbound variable " + key));
+  } else {
+    const vop = tail(xaSbGet(sid, xaAirRtStSvals(st)));
+    const ty = tail(xaSbGet(sid, xaAirRtStStys(st)));
+    return cons(vop, ty);
+  }
+}
+
+/** Parses (let-mv ((name ty) ...) ...) multi-value result bindings into (name . ty) pairs. */
+export function xaAirRtParseMvBindings(bs: unknown, acc: unknown): unknown {
+  if ((bs === null)) {
+    return reverse(acc);
+  } else {
+    const b = head(bs);
+    if ((!(pairp(b) && al_equal(xaListLen(b), 2n)))) {
+      throw new Error("xa-air-rt: let-mv binding must be (name ty)");
+    } else {
+      const nm = xaAirIdentStr(nth(0n, b));
+      const ty = xaAirRtParseTy(nth(1n, b));
+      if ((!stringp(nm))) {
+        throw new Error("xa-air-rt: let-mv binding name must be identifier");
+      } else {
+        return xaAirRtParseMvBindings(tail(bs), cons(cons(nm, ty), acc));
+      }
+    }
+  }
+}
+
+/** Allocates fresh SSA destination names for a multi-value instruction (ovf arithmetic, CAS, multi-ret call). */
+export function xaAirRtFreshMvDsts(bs: unknown, pfx: unknown, st: unknown, dstsRev: unknown, varsRev: unknown): unknown {
+  if ((bs === null)) {
+    return [reverse(dstsRev), reverse(varsRev), st];
+  } else {
+    const b = head(bs);
+    const nm = head(b);
+    const ty = tail(b);
+    const vr = xaAirRtFreshVal(pfx, st);
+    const vn = head(vr);
+    return xaAirRtFreshMvDsts(tail(bs), pfx, tail(vr), cons([vn, ty], dstsRev), cons([nm, ty, [sym("var"), vn]], varsRev));
+  }
+}
+
+/** Emits the AIR-L instruction for a unary Alien-S v2 operator (casts, bitops, float converts, boolean not). */
+export function xaAirRtApplyUnop(hd: unknown, pairOp: unknown, st: unknown): unknown {
+  const op = head(pairOp);
+  if (al_equal(hd, "val->i64")) {
+    return xaAirRtEmit1("vb_", "i64", "l.val.bits", [op], st);
+  } else if (al_equal(hd, "i64->val")) {
+    return xaAirRtEmit1("iv_", "val", "l.val.from.i64", [op], st);
+  } else if (al_equal(hd, "ptr->i64")) {
+    return xaAirRtEmit1("pi_", "i64", "l.ptr.to.i64", [op], st);
+  } else if (al_equal(hd, "i64->ptr")) {
+    return xaAirRtEmit1("ip_", "ptr", "l.i64.to.ptr", [op], st);
+  } else if (al_equal(hd, "fix-word")) {
+    return xaAirRtEmit1("fx_", "val", "l.fix.word", [op], st);
+  } else if (al_equal(hd, "neg")) {
+    return xaAirRtEmit1("ng_", "i64", "l.neg", [op], st);
+  } else if (al_equal(hd, "fsqrt")) {
+    return xaAirRtEmit1("sq_", "f64", "l.fsqrt", [op], st);
+  } else if (al_equal(hd, "i64->f64")) {
+    return xaAirRtEmit1("cf_", "f64", "l.cvt.f64.i64", [op], st);
+  } else if (al_equal(hd, "f64->i64")) {
+    return xaAirRtEmit1("ci_", "i64", "l.cvt.i64.f64", [op], st);
+  } else if (al_equal(hd, "f32->f64")) {
+    return xaAirRtEmit1("cf_", "f64", "l.cvt.f64.f32", [op], st);
+  } else if (al_equal(hd, "f64->f32")) {
+    return xaAirRtEmit1("cf_", "f32", "l.cvt.f32.f64", [op], st);
+  } else if (al_equal(hd, "popcnt")) {
+    return xaAirRtEmit1("pc_", "i64", "l.popcnt", [op], st);
+  } else if (al_equal(hd, "clz")) {
+    return xaAirRtEmit1("lz_", "i64", "l.clz", [op], st);
+  } else if (al_equal(hd, "ctz")) {
+    return xaAirRtEmit1("tz_", "i64", "l.ctz", [op], st);
+  } else if (al_equal(hd, "bswap32")) {
+    return xaAirRtEmit1("bs_", "i32", "l.bswap", [op], st);
+  } else if (al_equal(hd, "bswap64")) {
+    return xaAirRtEmit1("bs_", "i64", "l.bswap", [op], st);
+  } else if (al_equal(hd, "not")) {
+    const r1 = xaAirRtEmit1("nz_", "i64", "l.zext", [[sym("imm-type"), "i64"], op], st);
+    return xaAirRtEmit1("nt_", "b1", "l.eq", [head(head(r1)), [sym("imm-i"), 0n]], tail(r1));
+  } else {
+    throw new Error(("xa-air-rt: unknown unary op " + hd));
+  }
+}
+
+/** Emits the AIR instruction for a value-producing Alien-S v2 form once all argument expressions are lowered. */
+export function xaAirRtFinishExprCall(kind: unknown, extra: unknown, vals: unknown, st: unknown): unknown {
+  if (al_equal(kind, sym("unop"))) {
+    return xaAirRtApplyUnop(extra, nth(0n, vals), st);
+  } else if (al_equal(kind, sym("ty-unop"))) {
+    const op = head(nth(0n, vals));
+    const dty = extra;
+    const airOp = head(extra);
+    const mty = tail(extra);
+    return xaAirRtEmit1("cv_", mty, airOp, [[sym("imm-type"), mty], op], st);
+  } else if (al_equal(kind, sym("binop"))) {
+    const a = head(nth(0n, vals));
+    const b = head(nth(1n, vals));
+    return xaAirRtEmit1("op_", nth(1n, extra), nth(0n, extra), [a, b], st);
+  } else if (al_equal(kind, sym("fcmp"))) {
+    return xaAirRtEmit1("fc_", "b1", "l.fcmp", [[sym("imm-sym"), extra], head(nth(0n, vals)), head(nth(1n, vals))], st);
+  } else if (al_equal(kind, sym("rotr32"))) {
+    const rty = (al_equal(tail(nth(0n, vals)), "i32") ? "i32" : "i64");
+    return xaAirRtEmit1("rr_", rty, "l.rotr32", [head(nth(0n, vals)), head(nth(1n, vals))], st);
+  } else if (al_equal(kind, sym("alloca"))) {
+    return xaAirRtEmit1("al_", "ptr", "l.alloca", [head(nth(0n, vals))], st);
+  } else if (al_equal(kind, sym("ptr+"))) {
+    return xaAirRtEmit1("pa_", "ptr", "l.ptr.add", [head(nth(0n, vals)), head(nth(1n, vals))], st);
+  } else if (al_equal(kind, sym("select"))) {
+    return xaAirRtEmit1("sl_", tail(nth(1n, vals)), "l.select", [head(nth(0n, vals)), head(nth(1n, vals)), head(nth(2n, vals))], st);
+  } else if (al_equal(kind, sym("fma"))) {
+    return xaAirRtEmit1("fm_", extra, "l.fma", [head(nth(0n, vals)), head(nth(1n, vals)), head(nth(2n, vals))], st);
+  } else if (al_equal(kind, sym("load"))) {
+    return xaAirRtEmit1("ld_", extra, "l.load", [[sym("imm-type"), extra], head(nth(0n, vals)), head(nth(1n, vals))], st);
+  } else if (al_equal(kind, sym("load-acq"))) {
+    return xaAirRtEmit1Attrs("la_", extra, "l.load.acq", [[sym("imm-type"), extra], head(nth(0n, vals)), head(nth(1n, vals))], [["ord", "acq"]], st);
+  } else if (al_equal(kind, sym("load-vol"))) {
+    return xaAirRtEmit1("lv_", extra, "l.load.vol", [[sym("imm-type"), extra], head(nth(0n, vals)), head(nth(1n, vals))], st);
+  } else if (al_equal(kind, sym("xadd"))) {
+    return xaAirRtEmit1Attrs("xa_", extra, "l.xadd", [[sym("imm-type"), extra], head(nth(0n, vals)), head(nth(1n, vals)), head(nth(2n, vals))], [["ord", "sc"]], st);
+  } else if (al_equal(kind, sym("xchg"))) {
+    return xaAirRtEmit1Attrs("xx_", extra, "l.xchg", [[sym("imm-type"), extra], head(nth(0n, vals)), head(nth(1n, vals)), head(nth(2n, vals))], [["ord", "sc"]], st);
+  } else if (al_equal(kind, sym("loadx"))) {
+    const mty = nth(0n, extra);
+    const sc = nth(1n, extra);
+    const disp = nth(2n, extra);
+    return xaAirRtEmit1("lx_", mty, "l.loadx", [[sym("imm-type"), mty], head(nth(0n, vals)), head(nth(1n, vals)), [sym("imm-i"), sc], [sym("imm-i"), disp]], st);
+  } else if (al_equal(kind, sym("call-expr"))) {
+    const fnm = extra;
+    const h = xaSbGet(fnm, xaAirRtStSigs(st));
+    const rets = ((h === null) ? null : tail(h));
+    const rty = (pairp(rets) ? head(rets) : (() => { throw new Error(("xa-air-rt: void/unknown call in expr: " + fnm)); })());
+    const ops = xaAirRtCollectOps(vals, null);
+    return xaAirRtEmit1("cr_", rty, "call", cons([sym("imm-sym"), fnm], ops), st);
+  } else if (al_equal(kind, sym("call-clo-expr"))) {
+    const ops = xaAirRtCollectOps(vals, null);
+    return xaAirRtEmit1("cc_", "val", "call.clo", ops, st);
+  } else if (al_equal(kind, sym("call-rt-expr"))) {
+    const fnm = extra;
+    const h = xaSbGet(fnm, xaAirRtStSigs(st));
+    const rets = ((h === null) ? ["val"] : tail(h));
+    const rty = (pairp(rets) ? head(rets) : "val");
+    const ops = xaAirRtCollectOps(vals, null);
+    return xaAirRtEmit1("rt_", rty, "call.rt", cons([sym("imm-sym"), fnm], ops), st);
+  } else if (al_equal(kind, sym("sys-expr"))) {
+    const ops = xaAirRtCollectOps(vals, null);
+    return xaAirRtEmit1("sy_", "i64", "l.sys", cons([sym("imm-sym"), extra], ops), st);
+  } else {
+    throw new Error("xa-air-rt: unknown expr call kind");
+  }
+}
+
+/** Strips type tags from evaluated (operand . type) pairs to produce a flat AIR argument operand list. */
+export function xaAirRtCollectOps(vals: unknown, acc: unknown): unknown {
+  if ((vals === null)) {
+    return reverse(acc);
+  } else {
+    return xaAirRtCollectOps(tail(vals), cons(head(head(vals)), acc));
+  }
+}
+
+/** Emits the AIR instruction or block terminator for a statement form once all argument expressions are lowered. */
+export function xaAirRtFinishStmtCall(kind: unknown, extra: unknown, vals: unknown, st: unknown): unknown {
+  if (al_equal(kind, sym("store"))) {
+    return xaAirRtEmit0("l.store", [[sym("imm-type"), extra], head(nth(0n, vals)), head(nth(1n, vals)), head(nth(2n, vals))], st);
+  } else if (al_equal(kind, sym("store-rel"))) {
+    return xaAirRtEmit0Attrs("l.store.rel", [[sym("imm-type"), extra], head(nth(0n, vals)), head(nth(1n, vals)), head(nth(2n, vals))], [["ord", "rel"]], st);
+  } else if (al_equal(kind, sym("xadd-void"))) {
+    return tail(xaAirRtEmit1Attrs("xa_", extra, "l.xadd", [[sym("imm-type"), extra], head(nth(0n, vals)), head(nth(1n, vals)), head(nth(2n, vals))], [["ord", "sc"]], st));
+  } else if (al_equal(kind, sym("xchg-void"))) {
+    return tail(xaAirRtEmit1Attrs("xx_", extra, "l.xchg", [[sym("imm-type"), extra], head(nth(0n, vals)), head(nth(1n, vals)), head(nth(2n, vals))], [["ord", "sc"]], st));
+  } else if (al_equal(kind, sym("storex"))) {
+    const mty = nth(0n, extra);
+    const sc = nth(1n, extra);
+    const disp = nth(2n, extra);
+    return xaAirRtEmit0("l.storex", [[sym("imm-type"), mty], head(nth(0n, vals)), head(nth(1n, vals)), [sym("imm-i"), sc], [sym("imm-i"), disp], head(nth(2n, vals))], st);
+  } else if (al_equal(kind, sym("tc-store"))) {
+    const sname = extra;
+    const sty = xaAirRtTcSlotTy(sname);
+    const ops = xaAirRtCollectOps(vals, null);
+    return xaAirRtEmit0("l.tc.store", cons([sym("imm-type"), sty], cons([sym("imm-sym"), sname], ops)), st);
+  } else if (al_equal(kind, sym("hp-set"))) {
+    return xaAirRtEmit0("l.hp.set", [head(nth(0n, vals))], st);
+  } else if (al_equal(kind, sym("hl-set"))) {
+    return xaAirRtEmit0("l.hl.set", [head(nth(0n, vals))], st);
+  } else if (al_equal(kind, sym("memcpy"))) {
+    return xaAirRtEmit0("l.memcpy", xaAirRtCollectOps(vals, null), st);
+  } else if (al_equal(kind, sym("memset"))) {
+    return xaAirRtEmit0("l.memset", xaAirRtCollectOps(vals, null), st);
+  } else if (al_equal(kind, sym("icache-flush"))) {
+    return xaAirRtEmit0("l.icache.flush", xaAirRtCollectOps(vals, null), st);
+  } else if (al_equal(kind, sym("let-mv"))) {
+    const bs = nth(0n, extra);
+    const aop = nth(1n, extra);
+    const mty = nth(2n, extra);
+    const attrs = nth(3n, extra);
+    const ops0 = xaAirRtCollectOps(vals, null);
+    const ops = ((mty === null) ? ops0 : cons([sym("imm-type"), mty], ops0));
+    const mr = xaAirRtFreshMvDsts(bs, "mv_", st, null, null);
+    const dsts = nth(0n, mr);
+    const vars = nth(1n, mr);
+    const st1 = xaAirRtPushInst(xaAirMkInst(dsts, aop, ops, null, null, attrs), nth(2n, mr));
+    return xaAirRtBindListSlots(vars, st1);
+  } else if (al_equal(kind, sym("let-mv-call"))) {
+    const bs = nth(0n, extra);
+    const fnm = nth(1n, extra);
+    const ops = cons([sym("imm-sym"), fnm], xaAirRtCollectOps(vals, null));
+    const mr = xaAirRtFreshMvDsts(bs, "mv_", st, null, null);
+    const dsts = nth(0n, mr);
+    const vars = nth(1n, mr);
+    const st1 = xaAirRtPushInst(xaAirMkInst(dsts, "call", ops, null, null, null), nth(2n, mr));
+    return xaAirRtBindListSlots(vars, st1);
+  } else if (al_equal(kind, sym("let-mv-clo"))) {
+    const bs = nth(0n, extra);
+    const ops = xaAirRtCollectOps(vals, null);
+    const mr = xaAirRtFreshMvDsts(bs, "mv_", st, null, null);
+    const dsts = nth(0n, mr);
+    const vars = nth(1n, mr);
+    const st1 = xaAirRtPushInst(xaAirMkInst(dsts, "call.clo", ops, null, null, null), nth(2n, mr));
+    return xaAirRtBindListSlots(vars, st1);
+  } else if (al_equal(kind, sym("sys-void"))) {
+    const ops = xaAirRtCollectOps(vals, null);
+    return tail(xaAirRtEmit1("sv_", "i64", "l.sys", cons([sym("imm-sym"), extra], ops), st));
+  } else if (al_equal(kind, sym("call-void"))) {
+    const fnm = extra;
+    const h = xaSbGet(fnm, xaAirRtStSigs(st));
+    const rets = ((h === null) ? null : tail(h));
+    const ops = xaAirRtCollectOps(vals, null);
+    if (pairp(rets)) {
+      return tail(xaAirRtEmit1("cv_", head(rets), "call", cons([sym("imm-sym"), fnm], ops), st));
+    } else {
+      return xaAirRtEmit0("call", cons([sym("imm-sym"), fnm], ops), st);
+    }
+  } else if (al_equal(kind, sym("call-clo-void"))) {
+    const ops = xaAirRtCollectOps(vals, null);
+    return tail(xaAirRtEmit1("cv_", "val", "call.clo", ops, st));
+  } else if (al_equal(kind, sym("ret"))) {
+    return xaAirRtCloseBlk(xaAirMkTerm("ret", xaAirRtCollectOps(vals, null), null, null), st);
+  } else if (al_equal(kind, sym("tailcall"))) {
+    return xaAirRtCloseBlk(xaAirMkTerm("tailcall", cons([sym("imm-sym"), extra], xaAirRtCollectOps(vals, null)), null, null), st);
+  } else if (al_equal(kind, sym("tailcall-clo"))) {
+    return xaAirRtCloseBlk(xaAirMkTerm("tailcall.clo", xaAirRtCollectOps(vals, null), null, null), st);
+  } else {
+    throw new Error("xa-air-rt: unknown stmt call kind");
+  }
+}
+
+/** Tail-recursive CPS trampoline dispatching statement, expression, value-continuation, and unit-continuation steps. */
+export function xaAirRtStep(task: unknown, kstk: unknown, st: unknown): unknown {
+  const tag = head(task);
+  if (al_eq(tag, sym("unit"))) {
+    return xaAirRtApplyKUnit(kstk, st);
+  } else if (al_eq(tag, sym("val"))) {
+    return xaAirRtApplyKVal(nth(1n, task), kstk, st);
+  } else if (al_eq(tag, sym("expr"))) {
+    return xaAirRtStepExpr(nth(1n, task), kstk, st);
+  } else if (al_eq(tag, sym("stmt"))) {
+    if ((!al_truthy(xaAirRtStOpenP(st)))) {
+      return xaAirRtApplyKUnit(kstk, st);
+    } else {
+      return xaAirRtStepStmt(nth(1n, task), kstk, st);
+    }
+  } else {
+    throw new Error("xa-air-rt: invalid CPS task");
+  }
+}
+
+/** Resumes unit-returning continuations for sequencing, lexical scope exit, statement if-joins, and while exits. */
+export function xaAirRtApplyKUnit(kstk: unknown, st: unknown): unknown {
+  if ((kstk === null)) {
+    return st;
+  } else {
+    const k = head(kstk);
+    const krem = tail(kstk);
+    const kt = head(k);
+    if (al_eq(kt, sym("k-seq"))) {
+      const stmts = nth(1n, k);
+      if (((stmts === null) || (!al_truthy(xaAirRtStOpenP(st))))) {
+        return xaAirRtApplyKUnit(krem, st);
+      } else {
+        return xaAirRtStep([sym("stmt"), head(stmts)], cons([sym("k-seq"), tail(stmts)], krem), st);
+      }
+    } else if (al_eq(kt, sym("k-let-end"))) {
+      const savedEnv = nth(1n, k);
+      const savedAsids = nth(2n, k);
+      return xaAirRtApplyKUnit(krem, xaAirRtStSetVars(st, xaAirRtStSid(st), savedEnv, xaAirRtStStys(st), xaAirRtStSvals(st), savedAsids));
+    } else if (al_eq(kt, sym("k-if-then"))) {
+      const elseS = nth(1n, k);
+      const hasElse = nth(2n, k);
+      const preSids = nth(3n, k);
+      const preVals = nth(4n, k);
+      const elseB = nth(6n, k);
+      const thenOpen = xaAirRtStOpenP(st);
+      const thenEndB = xaAirRtStBname(st);
+      const thenEndVals = xaAirRtStSvals(st);
+      if ((!al_truthy(hasElse))) {
+        if ((!al_truthy(thenOpen))) {
+          const st1 = xaAirRtStSetSvals(st, preVals);
+          return xaAirRtApplyKUnit(krem, xaAirRtOpenBlk(elseB, null, null, st1));
+        } else {
+          const jr = xaAirRtFreshBlk("ifj_", st);
+          const joinB = head(jr);
+          const st1 = tail(jr);
+          const diffSids = xaAirRtDiffSidsLoop(preSids, preVals, thenEndVals, null);
+          const thenArgs = xaAirRtSidsOps(diffSids, thenEndVals, null);
+          const falseArgs = xaAirRtSidsOps(diffSids, preVals, null);
+          const st2 = xaAirRtCloseWithJump(joinB, thenArgs, st1);
+          const st3 = xaAirRtOpenBlk(elseB, null, null, st2);
+          const st4 = xaAirRtCloseWithJump(joinB, falseArgs, st3);
+          const jpr = xaAirRtMkBlkParams(diffSids, "jp_", xaAirRtStStys(st4), st4, null, preVals);
+          return xaAirRtApplyKUnit(krem, xaAirRtOpenBlk(joinB, nth(0n, jpr), null, xaAirRtStSetSvals(nth(2n, jpr), nth(1n, jpr))));
+        }
+      } else {
+        const st0 = (al_truthy(thenOpen) ? xaAirRtCloseWithJump("__pending__", null, st) : st);
+        const st1 = xaAirRtOpenBlk(elseB, null, null, xaAirRtStSetSvals(st0, preVals));
+        return xaAirRtStep([sym("stmt"), elseS], cons([sym("k-if-else"), preSids, preVals, thenOpen, thenEndB, thenEndVals], krem), st1);
+      }
+    } else if (al_eq(kt, sym("k-if-else"))) {
+      const preSids = nth(1n, k);
+      const preVals = nth(2n, k);
+      const thenOpen = nth(3n, k);
+      const thenEndB = nth(4n, k);
+      const thenEndVals = nth(5n, k);
+      const elseOpen = xaAirRtStOpenP(st);
+      const elseEndB = xaAirRtStBname(st);
+      const elseEndVals = xaAirRtStSvals(st);
+      if (((!al_truthy(thenOpen)) && (!al_truthy(elseOpen)))) {
+        return xaAirRtApplyKUnit(krem, st);
+      } else if ((al_truthy(thenOpen) && (!al_truthy(elseOpen)))) {
+        const jr = xaAirRtFreshBlk("ifj_", st);
+        const joinB = head(jr);
+        const st1 = tail(jr);
+        const nfblks = xaAirRtPatchLastJump(xaAirRtStFblks(st1), thenEndB, joinB, null);
+        const st2 = xaAirRtStSetBlk(st1, null, null, null, null, null, nfblks);
+        const st3 = xaAirRtStSetSvals(st2, thenEndVals);
+        return xaAirRtApplyKUnit(krem, xaAirRtOpenBlk(joinB, null, null, st3));
+      } else if (((!al_truthy(thenOpen)) && al_truthy(elseOpen))) {
+        const jr = xaAirRtFreshBlk("ifj_", st);
+        const joinB = head(jr);
+        const st1 = tail(jr);
+        const st2 = xaAirRtCloseWithJump(joinB, null, st1);
+        const st3 = xaAirRtStSetSvals(st2, elseEndVals);
+        return xaAirRtApplyKUnit(krem, xaAirRtOpenBlk(joinB, null, null, st3));
+      } else {
+        const jr = xaAirRtFreshBlk("ifj_", st);
+        const joinB = head(jr);
+        const st1 = tail(jr);
+        const diffSids = xaAirRtDiffSidsLoop(preSids, thenEndVals, elseEndVals, null);
+        const thenArgs = xaAirRtSidsOps(diffSids, thenEndVals, null);
+        const elseArgs = xaAirRtSidsOps(diffSids, elseEndVals, null);
+        const st2 = xaAirRtCloseWithJump(joinB, elseArgs, st1);
+        const nfblks = xaAirRtPatchLastJump(xaAirRtStFblks(st2), thenEndB, joinB, thenArgs);
+        const st3 = xaAirRtStSetBlk(st2, null, null, null, null, null, nfblks);
+        const jpr = xaAirRtMkBlkParams(diffSids, "jp_", xaAirRtStStys(st3), st3, null, thenEndVals);
+        return xaAirRtApplyKUnit(krem, xaAirRtOpenBlk(joinB, nth(0n, jpr), null, xaAirRtStSetSvals(nth(2n, jpr), nth(1n, jpr))));
+      }
+    } else if (al_eq(kt, sym("k-cond-next"))) {
+      const midB = nth(1n, k);
+      const restE = nth(2n, k);
+      const tb = nth(3n, k);
+      const targs = nth(4n, k);
+      const fb = nth(5n, k);
+      const fargs = nth(6n, k);
+      return xaAirRtStepCond(restE, tb, targs, fb, fargs, krem, xaAirRtOpenBlk(midB, null, null, st));
+    } else if (al_eq(kt, sym("k-if-enter"))) {
+      const thenS = nth(1n, k);
+      const elseS = nth(2n, k);
+      const hasElse = nth(3n, k);
+      const preSids = nth(4n, k);
+      const preVals = nth(5n, k);
+      const thenB = nth(6n, k);
+      const elseB = nth(7n, k);
+      return xaAirRtStep([sym("stmt"), thenS], cons([sym("k-if-then"), elseS, hasElse, preSids, preVals, thenB, elseB], krem), xaAirRtOpenBlk(thenB, null, null, st));
+    } else if (al_eq(kt, sym("k-if-expr-enter"))) {
+      const thenE = nth(1n, k);
+      const elseE = nth(2n, k);
+      const preSids = nth(3n, k);
+      const preVals = nth(4n, k);
+      const thenB = nth(5n, k);
+      const elseB = nth(6n, k);
+      return xaAirRtStep([sym("expr"), thenE], cons([sym("k-if-expr-then"), elseE, elseB, preSids, preVals], krem), xaAirRtOpenBlk(thenB, null, null, st));
+    } else if (al_eq(kt, sym("k-while-enter"))) {
+      const hdrB = nth(1n, k);
+      const bodyB = nth(2n, k);
+      const afterB = nth(3n, k);
+      const mutSids = nth(4n, k);
+      const afterParams = nth(5n, k);
+      const afterSvals = nth(6n, k);
+      const savedLoops = nth(7n, k);
+      const body = nth(8n, k);
+      const hasBrk = nth(9n, k);
+      const loopRec = [hdrB, afterB, mutSids];
+      const st2 = xaAirRtOpenBlk(bodyB, null, null, xaAirRtStSetLoops(st, cons(loopRec, savedLoops)));
+      return xaAirRtStep([sym("stmt"), cons(sym("progn"), body)], cons([sym("k-while-body-end"), hdrB, afterB, mutSids, afterParams, afterSvals, savedLoops, hasBrk], krem), st2);
+    } else if (al_eq(kt, sym("k-while-body-end"))) {
+      const hdrB = nth(1n, k);
+      const afterB = nth(2n, k);
+      const mutSids = nth(3n, k);
+      const afterParams = nth(4n, k);
+      const afterSvals = nth(5n, k);
+      const savedLoops = nth(6n, k);
+      const hasBrk = nth(7n, k);
+      const st0 = xaAirRtStSetLoops(st, savedLoops);
+      const st1 = (al_truthy(xaAirRtStOpenP(st0)) ? xaAirRtCloseWithJump(hdrB, xaAirRtSidsOps(mutSids, xaAirRtStSvals(st0), null), st0) : st0);
+      if (al_truthy(hasBrk)) {
+        return xaAirRtApplyKUnit(krem, xaAirRtOpenBlk(afterB, afterParams, null, xaAirRtStSetSvals(st1, afterSvals)));
+      } else {
+        return xaAirRtApplyKUnit(krem, st1);
+      }
+    } else {
+      throw new Error("xa-air-rt: unexpected unit kont");
+    }
+  }
+}
+
+/** Resumes value-receiving continuations for argument evaluation, n-ary folds, short-circuit logic, set!, let, if, and while. */
+export function xaAirRtApplyKVal(valPair: unknown, kstk: unknown, st: unknown): unknown {
+  const k = head(kstk);
+  const krem = tail(kstk);
+  const kt = head(k);
+  const op = head(valPair);
+  const ty = tail(valPair);
+  if (al_eq(kt, sym("k-args"))) {
+    const fnKind = nth(1n, k);
+    const extra = nth(2n, k);
+    const remExprs = nth(3n, k);
+    const accPairs = cons(valPair, nth(4n, k));
+    const isStmt = nth(5n, k);
+    if (pairp(remExprs)) {
+      return xaAirRtStep([sym("expr"), head(remExprs)], cons([sym("k-args"), fnKind, extra, tail(remExprs), accPairs, isStmt], krem), st);
+    } else {
+      const vals = reverse(accPairs);
+      if (al_truthy(isStmt)) {
+        return xaAirRtApplyKUnit(krem, xaAirRtFinishStmtCall(fnKind, extra, vals, st));
+      } else {
+        const res = xaAirRtFinishExprCall(fnKind, extra, vals, st);
+        return xaAirRtApplyKVal(head(res), krem, tail(res));
+      }
+    }
+  } else if (al_eq(kt, sym("k-fold"))) {
+    const airOp = nth(1n, k);
+    const outTy = nth(2n, k);
+    const remExprs = nth(3n, k);
+    const prevPair = nth(4n, k);
+    const res = ((prevPair === null) ? cons(valPair, st) : xaAirRtEmit1("fl_", outTy, airOp, [head(prevPair), op], st));
+    if (pairp(remExprs)) {
+      return xaAirRtStep([sym("expr"), head(remExprs)], cons([sym("k-fold"), airOp, outTy, tail(remExprs), head(res)], krem), tail(res));
+    } else {
+      return xaAirRtApplyKVal(head(res), krem, tail(res));
+    }
+  } else if (al_eq(kt, sym("k-and-first"))) {
+    const remExprs = nth(1n, k);
+    if ((remExprs === null)) {
+      return xaAirRtApplyKVal(valPair, krem, st);
+    } else if (al_equal(ty, "b1")) {
+      const brt = xaAirRtFreshBlk("andt_", st);
+      const tb = head(brt);
+      const brj = xaAirRtFreshBlk("andj_", tail(brt));
+      const jb = head(brj);
+      const __th_1 = brj;
+      const __th_2 = tail(__th_1);
+      const __th_3 = xaAirRtCloseBlk(xaAirMkTerm("br", [op, [sym("blk-ref"), tb, null], [sym("blk-ref"), jb, [op]]], null, null), __th_2);
+      const __th_4 = xaAirRtOpenBlk(tb, null, null, __th_3);
+      return xaAirRtStep([sym("expr"), head(remExprs)], cons([sym("k-logic-rest"), sym("and"), tail(remExprs), jb], krem), __th_4);
+    } else {
+      return xaAirRtStep([sym("expr"), head(remExprs)], cons([sym("k-fold"), "l.and", ty, tail(remExprs), valPair], krem), st);
+    }
+  } else if (al_eq(kt, sym("k-or-first"))) {
+    const remExprs = nth(1n, k);
+    if ((remExprs === null)) {
+      return xaAirRtApplyKVal(valPair, krem, st);
+    } else if (al_equal(ty, "b1")) {
+      const brf = xaAirRtFreshBlk("orf_", st);
+      const fb = head(brf);
+      const brj = xaAirRtFreshBlk("orj_", tail(brf));
+      const jb = head(brj);
+      const __th_1 = brj;
+      const __th_2 = tail(__th_1);
+      const __th_3 = xaAirRtCloseBlk(xaAirMkTerm("br", [op, [sym("blk-ref"), jb, [op]], [sym("blk-ref"), fb, null]], null, null), __th_2);
+      const __th_4 = xaAirRtOpenBlk(fb, null, null, __th_3);
+      return xaAirRtStep([sym("expr"), head(remExprs)], cons([sym("k-logic-rest"), sym("or"), tail(remExprs), jb], krem), __th_4);
+    } else {
+      return xaAirRtStep([sym("expr"), head(remExprs)], cons([sym("k-fold"), "l.or", ty, tail(remExprs), valPair], krem), st);
+    }
+  } else if (al_eq(kt, sym("k-logic-rest"))) {
+    const lkind = nth(1n, k);
+    const remExprs = nth(2n, k);
+    const jb = nth(3n, k);
+    if ((remExprs === null)) {
+      const vr = xaAirRtFreshVal("lg_", st);
+      const vn = head(vr);
+      const __th_1 = xaAirRtCloseWithJump(jb, [op], tail(vr));
+      const __th_2 = xaAirRtOpenBlk(jb, [[vn, "b1", null]], null, __th_1);
+      return xaAirRtApplyKVal(cons([sym("var"), vn], "b1"), krem, __th_2);
+    } else {
+      const brn = xaAirRtFreshBlk("lgn_", st);
+      const nb = head(brn);
+      const st1 = tail(brn);
+      const tref = (al_eq(lkind, sym("and")) ? [sym("blk-ref"), nb, null] : [sym("blk-ref"), jb, [op]]);
+      const fref = (al_eq(lkind, sym("and")) ? [sym("blk-ref"), jb, [op]] : [sym("blk-ref"), nb, null]);
+      const __th_1 = st1;
+      const __th_2 = xaAirRtCloseBlk(xaAirMkTerm("br", [op, tref, fref], null, null), __th_1);
+      const __th_3 = xaAirRtOpenBlk(nb, null, null, __th_2);
+      return xaAirRtStep([sym("expr"), head(remExprs)], cons([sym("k-logic-rest"), lkind, tail(remExprs), jb], krem), __th_3);
+    }
+  } else if (al_eq(kt, sym("k-set"))) {
+    const nm = nth(1n, k);
+    const h = xaSbGet(nm, xaAirRtStEnv(st));
+    const sid = ((h === null) ? (() => { throw new Error(("xa-air-rt: set! unbound " + nm)); })() : tail(h));
+    const st1 = xaAirRtStSetSvals(st, xaSbPut(sid, op, xaAirRtStSvals(st)));
+    return xaAirRtApplyKUnit(krem, st1);
+  } else if (al_eq(kt, sym("k-let-step"))) {
+    const isSeq = nth(1n, k);
+    const remBs = nth(2n, k);
+    const doneBs = cons([nth(7n, k), nth(8n, k), op], nth(3n, k));
+    const body = nth(4n, k);
+    const savedEnv = nth(5n, k);
+    const savedAsids = nth(6n, k);
+    const st1 = (al_truthy(isSeq) ? xaAirRtBindSlot(nth(7n, k), nth(8n, k), op, st) : st);
+    if (pairp(remBs)) {
+      const nb = head(remBs);
+      const nnm = xaAirIdentStr(nth(0n, nb));
+      const nty = xaAirRtParseTy(nth(1n, nb));
+      return xaAirRtStep([sym("expr"), nth(2n, nb)], cons([sym("k-let-step"), isSeq, tail(remBs), doneBs, body, savedEnv, savedAsids, nnm, nty], krem), st1);
+    } else {
+      const st2 = (al_truthy(isSeq) ? st1 : xaAirRtBindListSlots(reverse(doneBs), st1));
+      return xaAirRtStep([sym("stmt"), cons(sym("progn"), body)], cons([sym("k-let-end"), savedEnv, savedAsids], krem), st2);
+    }
+  } else if (al_eq(kt, sym("k-br-cond"))) {
+    const tb = nth(1n, k);
+    const targs = nth(2n, k);
+    const fb = nth(3n, k);
+    const fargs = nth(4n, k);
+    return xaAirRtApplyKUnit(krem, xaAirRtCloseBlk(xaAirMkTerm("br", [op, [sym("blk-ref"), tb, targs], [sym("blk-ref"), fb, fargs]], null, null), st));
+  } else if (al_eq(kt, sym("k-if-expr-then"))) {
+    const elseE = nth(1n, k);
+    const elseB = nth(2n, k);
+    const preSids = nth(3n, k);
+    const preVals = nth(4n, k);
+    const thenEndB = xaAirRtStBname(st);
+    const thenEndVals = xaAirRtStSvals(st);
+    const st0 = xaAirRtCloseWithJump("__pending__", null, st);
+    const st1 = xaAirRtOpenBlk(elseB, null, null, xaAirRtStSetSvals(st0, preVals));
+    return xaAirRtStep([sym("expr"), elseE], cons([sym("k-if-expr-else"), preSids, preVals, thenEndB, thenEndVals, valPair], krem), st1);
+  } else if (al_eq(kt, sym("k-if-expr-else"))) {
+    const preSids = nth(1n, k);
+    const preVals = nth(2n, k);
+    const thenEndB = nth(3n, k);
+    const thenEndVals = nth(4n, k);
+    const thenPair = nth(5n, k);
+    const thenOp = head(thenPair);
+    const rty = tail(thenPair);
+    const jr = xaAirRtFreshBlk("iej_", st);
+    const joinB = head(jr);
+    const st1 = tail(jr);
+    const diffSids = xaAirRtDiffSidsLoop(preSids, thenEndVals, xaAirRtStSvals(st1), null);
+    const thenArgs = cons(thenOp, xaAirRtSidsOps(diffSids, thenEndVals, null));
+    const elseArgs = cons(op, xaAirRtSidsOps(diffSids, xaAirRtStSvals(st1), null));
+    const st2 = xaAirRtCloseWithJump(joinB, elseArgs, st1);
+    const nfblks = xaAirRtPatchLastJump(xaAirRtStFblks(st2), thenEndB, joinB, thenArgs);
+    const st3 = xaAirRtStSetBlk(st2, null, null, null, null, null, nfblks);
+    const vr = xaAirRtFreshVal("ie_", st3);
+    const rvn = head(vr);
+    const jpr = xaAirRtMkBlkParams(diffSids, "jep_", xaAirRtStStys(tail(vr)), tail(vr), null, thenEndVals);
+    const jparams = cons([rvn, rty, null], nth(0n, jpr));
+    const st4 = xaAirRtOpenBlk(joinB, jparams, null, xaAirRtStSetSvals(nth(2n, jpr), nth(1n, jpr)));
+    return xaAirRtApplyKVal(cons([sym("var"), rvn], rty), krem, st4);
+  } else {
+    throw new Error("xa-air-rt: unexpected val kont");
+  }
+}
+
+/** Commits a batch of evaluated (name ty operand) bindings into the lexical environment (parallel let / let-mv). */
+export function xaAirRtBindListSlots(items: unknown, st: unknown): unknown {
+  if ((items === null)) {
+    return st;
+  } else {
+    const it = head(items);
+    return xaAirRtBindListSlots(tail(items), xaAirRtBindSlot(nth(0n, it), nth(1n, it), nth(2n, it), st));
+  }
+}
+
+/** Evaluates an argument expression list left-to-right in CPS before finalizing a statement or expression call. */
+export function xaAirRtEvalArgs(kind: unknown, extra: unknown, exprs: unknown, isStmt: unknown, kstk: unknown, st: unknown): unknown {
+  if ((exprs === null)) {
+    if (al_truthy(isStmt)) {
+      return xaAirRtApplyKUnit(kstk, xaAirRtFinishStmtCall(kind, extra, null, st));
+    } else {
+      const res = xaAirRtFinishExprCall(kind, extra, null, st);
+      return xaAirRtApplyKVal(head(res), kstk, tail(res));
+    }
+  } else {
+    return xaAirRtStep([sym("expr"), head(exprs)], cons([sym("k-args"), kind, extra, tail(exprs), null, isStmt], kstk), st);
+  }
+}
+
+/** Lowers one value-producing Alien-S v2 expression (literals, vars, TC/heap regs, ALU, loads, calls, if-expr) via CPS. */
+export function xaAirRtStepExpr(form: unknown, kstk: unknown, st: unknown): unknown {
+  if (f64p(form)) {
+    return xaAirRtApplyKVal(cons([sym("imm-f"), f64ToStr(form)], "f64"), kstk, st);
+  } else if (numberp(form)) {
+    return xaAirRtApplyKVal(cons([sym("imm-i"), form], "i64"), kstk, st);
+  } else if (symbolp(form)) {
+    const nm = symbolToString(form);
+    const res = xaAirRtEvalVar(nm, st);
+    return xaAirRtApplyKVal(res, kstk, st);
+  } else if (stringp(form)) {
+    const res = xaAirRtEmit1("cs_", "val", "h.const", [[sym("imm-str"), form]], st);
+    return xaAirRtApplyKVal(head(res), kstk, tail(res));
+  } else if ((!(pairp(form) && al_truthy(xaAirProperListP(form))))) {
+    throw new Error("xa-air-rt: invalid expr");
+  } else {
+    const hd = xaAirRtKwStr(head(form));
+    if (al_equal(hd, "nil")) {
+      const res = xaAirRtEmit1("cn_", "val", "h.const", [[sym("imm-nil")]], st);
+      return xaAirRtApplyKVal(head(res), kstk, tail(res));
+    } else if (al_equal(hd, "true")) {
+      const res = xaAirRtEmit1("ct_", "val", "h.const", [[sym("imm-t")]], st);
+      return xaAirRtApplyKVal(head(res), kstk, tail(res));
+    } else if (al_equal(hd, "f")) {
+      const fr = xaAirParseOperandF(nth(1n, form));
+      if (al_truthy(xaAirErrP(fr))) {
+        throw new Error(tail(fr));
+      } else {
+        return xaAirRtApplyKVal(cons(tail(fr), "f64"), kstk, st);
+      }
+    } else if (al_equal(hd, "arch-id")) {
+      const aid = (al_equal(xaAirRtStTarget(st), "aarch64") ? 1n : 0n);
+      return xaAirRtApplyKVal(cons([sym("imm-i"), aid], "i64"), kstk, st);
+    } else if (al_equal(hd, "alloca")) {
+      const sz = nth(1n, form);
+      if ((numberp(sz) && (!f64p(sz)))) {
+        return xaAirRtEvalArgs(sym("alloca"), null, [sz], null, kstk, st);
+      } else {
+        throw new Error("xa-air-rt: alloca size must be integer constant");
+      }
+    } else if (al_equal(hd, "sym")) {
+      const sn = xaAirRtLblStr(nth(1n, form));
+      const res = xaAirRtEmit1("cs_", "val", "h.const", [[sym("imm-sym"), sn]], st);
+      return xaAirRtApplyKVal(head(res), kstk, tail(res));
+    } else if (al_equal(hd, "data")) {
+      const dn = xaAirRtLblStr(nth(1n, form));
+      const res = xaAirRtEmit1("cd_", "val", "h.const", [[sym("imm-data"), dn]], st);
+      return xaAirRtApplyKVal(head(res), kstk, tail(res));
+    } else if (al_equal(hd, "hp-get")) {
+      const res = xaAirRtEmit1("hp_", "i64", "l.hp.get", null, st);
+      return xaAirRtApplyKVal(head(res), kstk, tail(res));
+    } else if (al_equal(hd, "hl-get")) {
+      const res = xaAirRtEmit1("hl_", "i64", "l.hl.get", null, st);
+      return xaAirRtApplyKVal(head(res), kstk, tail(res));
+    } else if (al_equal(hd, "fp-get")) {
+      const res = xaAirRtEmit1("fp_", "i64", "l.fp.get", null, st);
+      return xaAirRtApplyKVal(head(res), kstk, tail(res));
+    } else if (al_equal(hd, "cycles")) {
+      const res = xaAirRtEmit1("cy_", "i64", "l.cycles", null, st);
+      return xaAirRtApplyKVal(head(res), kstk, tail(res));
+    } else if (al_equal(hd, "clo-self")) {
+      const res = xaAirRtEmit1("cs_", "val", "l.clo.self", null, st);
+      return xaAirRtApplyKVal(head(res), kstk, tail(res));
+    } else if (al_equal(hd, "sym-addr")) {
+      const lbl = xaAirRtLblStr(nth(1n, form));
+      const res = xaAirRtEmit1("sa_", "i64", "l.sym.addr", [[sym("imm-sym"), lbl]], st);
+      return xaAirRtApplyKVal(head(res), kstk, tail(res));
+    } else if (al_equal(hd, "tc-load")) {
+      const sname = xaAirRtKwStr(nth(1n, form));
+      const sty = xaAirRtTcSlotTy(sname);
+      const res = xaAirRtEmit1("tc_", sty, "l.tc.load", [[sym("imm-type"), sty], [sym("imm-sym"), sname]], st);
+      return xaAirRtApplyKVal(head(res), kstk, tail(res));
+    } else if ((al_equal(hd, "val->i64") || al_equal(hd, "i64->val") || al_equal(hd, "ptr->i64") || al_equal(hd, "i64->ptr") || al_equal(hd, "fix-word") || al_equal(hd, "neg") || al_equal(hd, "not") || al_equal(hd, "fsqrt") || al_equal(hd, "i64->f64") || al_equal(hd, "f64->i64") || al_equal(hd, "f32->f64") || al_equal(hd, "f64->f32") || al_equal(hd, "popcnt") || al_equal(hd, "clz") || al_equal(hd, "ctz") || al_equal(hd, "bswap32") || al_equal(hd, "bswap64"))) {
+      return xaAirRtEvalArgs(sym("unop"), hd, [nth(1n, form)], null, kstk, st);
+    } else if (al_equal(hd, "f64->bits")) {
+      return xaAirRtEvalArgs(sym("ty-unop"), cons("l.bitcast", "i64"), [nth(1n, form)], null, kstk, st);
+    } else if (al_equal(hd, "bits->f64")) {
+      return xaAirRtEvalArgs(sym("ty-unop"), cons("l.bitcast", "f64"), [nth(1n, form)], null, kstk, st);
+    } else if (al_equal(hd, "f32->bits")) {
+      return xaAirRtEvalArgs(sym("ty-unop"), cons("l.bitcast", "i32"), [nth(1n, form)], null, kstk, st);
+    } else if (al_equal(hd, "bits->f32")) {
+      return xaAirRtEvalArgs(sym("ty-unop"), cons("l.bitcast", "f32"), [nth(1n, form)], null, kstk, st);
+    } else if ((al_equal(hd, "zext") || al_equal(hd, "sext") || al_equal(hd, "trunc"))) {
+      const mty = xaAirRtParseTy(nth(1n, form));
+      const aop = ("l." + hd);
+      return xaAirRtEvalArgs(sym("ty-unop"), cons(aop, mty), [nth(2n, form)], null, kstk, st);
+    } else if ((al_equal(hd, "-") && al_equal(xaListLen(form), 2n))) {
+      return xaAirRtEvalArgs(sym("unop"), "neg", [nth(1n, form)], null, kstk, st);
+    } else if (al_equal(hd, "and")) {
+      if ((tail(form) === null)) {
+        const res = xaAirRtEmit1("tr_", "b1", "l.eq", [[sym("imm-i"), 0n], [sym("imm-i"), 0n]], st);
+        return xaAirRtApplyKVal(head(res), kstk, tail(res));
+      } else {
+        return xaAirRtStep([sym("expr"), nth(1n, form)], cons([sym("k-and-first"), tail(tail(form))], kstk), st);
+      }
+    } else if (al_equal(hd, "or")) {
+      if ((tail(form) === null)) {
+        const res = xaAirRtEmit1("fl_", "b1", "l.eq", [[sym("imm-i"), 0n], [sym("imm-i"), 1n]], st);
+        return xaAirRtApplyKVal(head(res), kstk, tail(res));
+      } else {
+        return xaAirRtStep([sym("expr"), nth(1n, form)], cons([sym("k-or-first"), tail(tail(form))], kstk), st);
+      }
+    } else if ((!(xaAirRtBinAluOp(hd) === null))) {
+      const aop = xaAirRtBinAluOp(hd);
+      if ((xaListLen(form) > 3n)) {
+        return xaAirRtStep([sym("expr"), nth(1n, form)], cons([sym("k-fold"), aop, "i64", tail(tail(form)), null], kstk), st);
+      } else {
+        return xaAirRtEvalArgs(sym("binop"), [aop, "i64"], [nth(1n, form), nth(2n, form)], null, kstk, st);
+      }
+    } else if ((!(xaAirRtFbinOp(hd) === null))) {
+      const fpair = xaAirRtFbinOp(hd);
+      if ((xaListLen(form) > 3n)) {
+        return xaAirRtStep([sym("expr"), nth(1n, form)], cons([sym("k-fold"), nth(0n, fpair), nth(1n, fpair), tail(tail(form)), null], kstk), st);
+      } else {
+        return xaAirRtEvalArgs(sym("binop"), fpair, [nth(1n, form), nth(2n, form)], null, kstk, st);
+      }
+    } else if ((!(xaAirRtCmpOp(hd) === null))) {
+      return xaAirRtEvalArgs(sym("binop"), [xaAirRtCmpOp(hd), "b1"], [nth(1n, form), nth(2n, form)], null, kstk, st);
+    } else if ((!(xaAirRtFcmpOp(hd) === null))) {
+      return xaAirRtEvalArgs(sym("fcmp"), xaAirRtFcmpOp(hd), [nth(1n, form), nth(2n, form)], null, kstk, st);
+    } else if (al_equal(hd, "rotr32")) {
+      return xaAirRtEvalArgs(sym("rotr32"), null, [nth(1n, form), nth(2n, form)], null, kstk, st);
+    } else if (al_equal(hd, "mulh")) {
+      return xaAirRtEvalArgs(sym("binop"), ["l.mulh", "i64"], [nth(1n, form), nth(2n, form)], null, kstk, st);
+    } else if (al_equal(hd, "umulh")) {
+      return xaAirRtEvalArgs(sym("binop"), ["l.umulh", "i64"], [nth(1n, form), nth(2n, form)], null, kstk, st);
+    } else if (al_equal(hd, "ptr+")) {
+      return xaAirRtEvalArgs(sym("ptr+"), null, [nth(1n, form), nth(2n, form)], null, kstk, st);
+    } else if (al_equal(hd, "select")) {
+      if ((al_equal(xaListLen(form), 4n) && al_truthy(xaAirRtB1ExprP(nth(1n, form))) && al_truthy(xaAirRtIntLitP(nth(2n, form))) && al_truthy(xaAirRtIntLitP(nth(3n, form))) && (nth(2n, form) === 1n) && (nth(3n, form) === 0n))) {
+        return xaAirRtEvalArgs(sym("ty-unop"), cons("l.zext", "i64"), [nth(1n, form)], null, kstk, st);
+      } else {
+        return xaAirRtEvalArgs(sym("select"), null, [nth(1n, form), nth(2n, form), nth(3n, form)], null, kstk, st);
+      }
+    } else if (al_equal(hd, "fma")) {
+      return xaAirRtEvalArgs(sym("fma"), "f64", [nth(1n, form), nth(2n, form), nth(3n, form)], null, kstk, st);
+    } else if (al_equal(hd, "f32-fma")) {
+      return xaAirRtEvalArgs(sym("fma"), "f32", [nth(1n, form), nth(2n, form), nth(3n, form)], null, kstk, st);
+    } else if (al_equal(hd, "if")) {
+      const ce = nth(1n, form);
+      const te = nth(2n, form);
+      const ee = nth(3n, form);
+      if ((al_truthy(xaAirRtIntLitP(te)) && al_truthy(xaAirRtIntLitP(ee)) && (te === 1n) && (ee === 0n) && pairp(ce) && al_truthy(xaAirProperListP(ce)) && ((!(xaAirRtCmpOp(xaAirRtKwStr(head(ce))) === null)) || (!(xaAirRtFcmpOp(xaAirRtKwStr(head(ce))) === null))))) {
+        return xaAirRtEvalArgs(sym("ty-unop"), cons("l.zext", "i64"), [ce], null, kstk, st);
+      } else {
+        const preSids = xaAirRtStAsids(st);
+        const preVals = xaAirRtStSvals(st);
+        const brt = xaAirRtFreshBlk("iet_", st);
+        const thenB = head(brt);
+        const bre = xaAirRtFreshBlk("iee_", tail(brt));
+        const elseB = head(bre);
+        return xaAirRtStepCond(ce, thenB, null, elseB, null, cons([sym("k-if-expr-enter"), te, ee, preSids, preVals, thenB, elseB], kstk), tail(bre));
+      }
+    } else if (al_equal(hd, "load")) {
+      const mty = xaAirRtParseTy(nth(1n, form));
+      const fm = xaAirRtFoldMem(mty, nth(2n, form), nth(3n, form));
+      if (al_eq(head(fm), sym("loadx"))) {
+        return xaAirRtEvalArgs(sym("loadx"), [mty, nth(3n, fm), nth(4n, fm)], [nth(1n, fm), nth(2n, fm)], null, kstk, st);
+      } else {
+        return xaAirRtEvalArgs(sym("load"), mty, [nth(1n, fm), nth(2n, fm)], null, kstk, st);
+      }
+    } else if (al_equal(hd, "load-acq")) {
+      const mty = xaAirRtParseTy(nth(1n, form));
+      return xaAirRtEvalArgs(sym("load-acq"), mty, [nth(2n, form), nth(3n, form)], null, kstk, st);
+    } else if (al_equal(hd, "load-vol")) {
+      const mty = xaAirRtParseTy(nth(1n, form));
+      return xaAirRtEvalArgs(sym("load-vol"), mty, [nth(2n, form), nth(3n, form)], null, kstk, st);
+    } else if (al_equal(hd, "xadd")) {
+      const mty = xaAirRtParseTy(nth(1n, form));
+      return xaAirRtEvalArgs(sym("xadd"), mty, [nth(2n, form), nth(3n, form), nth(4n, form)], null, kstk, st);
+    } else if (al_equal(hd, "xchg")) {
+      const mty = xaAirRtParseTy(nth(1n, form));
+      return xaAirRtEvalArgs(sym("xchg"), mty, [nth(2n, form), nth(3n, form), nth(4n, form)], null, kstk, st);
+    } else if (al_equal(hd, "loadx")) {
+      const mty = xaAirRtParseTy(nth(1n, form));
+      const sc = nth(4n, form);
+      const disp = nth(5n, form);
+      return xaAirRtEvalArgs(sym("loadx"), [mty, sc, disp], [nth(2n, form), nth(3n, form)], null, kstk, st);
+    } else if (al_equal(hd, "call")) {
+      return xaAirRtEvalArgs(sym("call-expr"), xaAirRtLblStr(nth(1n, form)), tail(tail(form)), null, kstk, st);
+    } else if (al_equal(hd, "call-clo")) {
+      return xaAirRtEvalArgs(sym("call-clo-expr"), null, tail(form), null, kstk, st);
+    } else if (al_equal(hd, "call-rt")) {
+      return xaAirRtEvalArgs(sym("call-rt-expr"), xaAirRtLblStr(nth(1n, form)), tail(tail(form)), null, kstk, st);
+    } else if (al_equal(hd, "sys")) {
+      return xaAirRtEvalArgs(sym("sys-expr"), xaAirRtLblStr(nth(1n, form)), tail(tail(form)), null, kstk, st);
+    } else {
+      throw new Error(("xa-air-rt: unsupported expr op " + (stringp(hd) ? hd : formatSexp(form))));
+    }
+  }
+}
+
+/** Lowers one Alien-S v2 statement (progn, let/let* /let-mv, set!, if/when/unless, while/break/continue, stores, ret/tailcall, impl). */
+export function xaAirRtStepStmt(form: unknown, kstk: unknown, st: unknown): unknown {
+  if ((!(pairp(form) && al_truthy(xaAirProperListP(form))))) {
+    throw new Error("xa-air-rt: invalid stmt");
+  } else {
+    const hd = xaAirRtKwStr(head(form));
+    if (al_equal(hd, "progn")) {
+      return xaAirRtApplyKUnit(cons([sym("k-seq"), tail(form)], kstk), st);
+    } else if ((al_equal(hd, "let") || al_equal(hd, "let*"))) {
+      const isSeq = al_equal(hd, "let*");
+      const bs = nth(1n, form);
+      const body = tail(tail(form));
+      const savedEnv = xaAirRtStEnv(st);
+      const savedAsids = xaAirRtStAsids(st);
+      if ((bs === null)) {
+        return xaAirRtStep([sym("stmt"), cons(sym("progn"), body)], kstk, st);
+      } else {
+        const b0 = head(bs);
+        const nm0 = xaAirIdentStr(nth(0n, b0));
+        const ty0 = xaAirRtParseTy(nth(1n, b0));
+        return xaAirRtStep([sym("expr"), nth(2n, b0)], cons([sym("k-let-step"), isSeq, tail(bs), null, body, savedEnv, savedAsids, nm0, ty0], kstk), st);
+      }
+    } else if (al_equal(hd, "let-mv")) {
+      const bs = xaAirRtParseMvBindings(nth(1n, form), null);
+      const expr = nth(2n, form);
+      const body = tail(tail(tail(form)));
+      const savedEnv = xaAirRtStEnv(st);
+      const savedAsids = xaAirRtStAsids(st);
+      const kstk1 = cons([sym("k-seq"), body], cons([sym("k-let-end"), savedEnv, savedAsids], kstk));
+      const ehd = ((pairp(expr) && al_truthy(xaAirProperListP(expr))) ? xaAirRtKwStr(head(expr)) : (() => { throw new Error("xa-air-rt: let-mv expr must be a form"); })());
+      if (al_equal(ehd, "add-ovf")) {
+        return xaAirRtEvalArgs(sym("let-mv"), [bs, "l.add.ovf", null, null], [nth(1n, expr), nth(2n, expr)], true, kstk1, st);
+      } else if (al_equal(ehd, "sub-ovf")) {
+        return xaAirRtEvalArgs(sym("let-mv"), [bs, "l.sub.ovf", null, null], [nth(1n, expr), nth(2n, expr)], true, kstk1, st);
+      } else if (al_equal(ehd, "mul-ovf")) {
+        return xaAirRtEvalArgs(sym("let-mv"), [bs, "l.mul.ovf", null, null], [nth(1n, expr), nth(2n, expr)], true, kstk1, st);
+      } else if (al_equal(ehd, "cas")) {
+        const mty = xaAirRtParseTy(nth(1n, expr));
+        return xaAirRtEvalArgs(sym("let-mv"), [bs, "l.cas", mty, [["ord", "sc"]]], [nth(2n, expr), nth(3n, expr), nth(4n, expr), nth(5n, expr)], true, kstk1, st);
+      } else if (al_equal(ehd, "call")) {
+        return xaAirRtEvalArgs(sym("let-mv-call"), [bs, xaAirRtLblStr(nth(1n, expr))], tail(tail(expr)), true, kstk1, st);
+      } else if (al_equal(ehd, "call-clo")) {
+        return xaAirRtEvalArgs(sym("let-mv-clo"), [bs], tail(expr), true, kstk1, st);
+      } else {
+        throw new Error(("xa-air-rt: unsupported let-mv expr " + (stringp(ehd) ? ehd : formatSexp(expr))));
+      }
+    } else if (al_equal(hd, "set!")) {
+      const nm = xaAirIdentStr(nth(1n, form));
+      return xaAirRtStep([sym("expr"), nth(2n, form)], cons([sym("k-set"), nm], kstk), st);
+    } else if (al_equal(hd, "if")) {
+      const n = xaListLen(form);
+      const condE = nth(1n, form);
+      const thenS = nth(2n, form);
+      const hasElse = (n >= 4n);
+      const elseS = (al_truthy(hasElse) ? nth(3n, form) : null);
+      const preSids = xaAirRtStAsids(st);
+      const preVals = xaAirRtStSvals(st);
+      const brt = xaAirRtFreshBlk("ift_", st);
+      const thenB = head(brt);
+      const bre = xaAirRtFreshBlk("ife_", tail(brt));
+      const elseB = head(bre);
+      return xaAirRtStepCond(condE, thenB, null, elseB, null, cons([sym("k-if-enter"), thenS, elseS, hasElse, preSids, preVals, thenB, elseB], kstk), tail(bre));
+    } else if (al_equal(hd, "when")) {
+      return xaAirRtStepStmt([sym("if"), nth(1n, form), cons(sym("progn"), tail(tail(form)))], kstk, st);
+    } else if (al_equal(hd, "unless")) {
+      return xaAirRtStepStmt([sym("if"), [sym("not"), nth(1n, form)], cons(sym("progn"), tail(tail(form)))], kstk, st);
+    } else if (al_equal(hd, "while")) {
+      const condE = nth(1n, form);
+      const body = tail(tail(form));
+      const env = xaAirRtStEnv(st);
+      const mutSids = xaAirRtScanMutLoop(xaAirRtPushForms(body, env, null), null, null);
+      const preVals = xaAirRtStSvals(st);
+      const stys = xaAirRtStStys(st);
+      const initArgs = xaAirRtSidsOps(mutSids, preVals, null);
+      const isInf = xaAirRtConstTrueP(condE);
+      const hasBrk = (al_truthy(isInf) ? xaAirRtScanBreakLoop(body, xaAirRtStTarget(st)) : true);
+      const brh = xaAirRtFreshBlk("wh_", st);
+      const hdrB = head(brh);
+      const brb = (al_truthy(isInf) ? cons(hdrB, tail(brh)) : xaAirRtFreshBlk("wb_", tail(brh)));
+      const bodyB = head(brb);
+      const bra = xaAirRtFreshBlk("wa_", tail(brb));
+      const afterB = head(bra);
+      const st1 = xaAirRtCloseWithJump(hdrB, initArgs, tail(bra));
+      const hpr = xaAirRtMkBlkParams(mutSids, "whp_", stys, st1, null, preVals);
+      const hdrParams = nth(0n, hpr);
+      const hdrSvals = nth(1n, hpr);
+      const hdrOps = xaAirRtSidsOps(mutSids, hdrSvals, null);
+      const apr = xaAirRtMkBlkParams(mutSids, "wap_", stys, nth(2n, hpr), null, preVals);
+      const afterParams = nth(0n, apr);
+      const afterSvals = nth(1n, apr);
+      const st2 = xaAirRtOpenBlk(hdrB, hdrParams, ["loop-header"], xaAirRtStSetSvals(nth(2n, apr), hdrSvals));
+      const savedLoops = xaAirRtStLoops(st2);
+      if (al_truthy(isInf)) {
+        const loopRec = [hdrB, afterB, mutSids];
+        const st3 = xaAirRtStSetLoops(st2, cons(loopRec, savedLoops));
+        return xaAirRtStep([sym("stmt"), cons(sym("progn"), body)], cons([sym("k-while-body-end"), hdrB, afterB, mutSids, afterParams, afterSvals, savedLoops, hasBrk], kstk), st3);
+      } else {
+        return xaAirRtStepCond(condE, bodyB, null, afterB, hdrOps, cons([sym("k-while-enter"), hdrB, bodyB, afterB, mutSids, afterParams, afterSvals, savedLoops, body, true], kstk), st2);
+      }
+    } else if (al_equal(hd, "break")) {
+      const loops = xaAirRtStLoops(st);
+      if ((loops === null)) {
+        throw new Error("xa-air-rt: break outside while");
+      } else {
+        const lp = head(loops);
+        const afterB = nth(1n, lp);
+        const mutSids = nth(2n, lp);
+        const args = xaAirRtSidsOps(mutSids, xaAirRtStSvals(st), null);
+        return xaAirRtApplyKUnit(kstk, xaAirRtCloseWithJump(afterB, args, st));
+      }
+    } else if (al_equal(hd, "continue")) {
+      const loops = xaAirRtStLoops(st);
+      if ((loops === null)) {
+        throw new Error("xa-air-rt: continue outside while");
+      } else {
+        const lp = head(loops);
+        const hdrB = nth(0n, lp);
+        const mutSids = nth(2n, lp);
+        const args = xaAirRtSidsOps(mutSids, xaAirRtStSvals(st), null);
+        return xaAirRtApplyKUnit(kstk, xaAirRtCloseWithJump(hdrB, args, st));
+      }
+    } else if (al_equal(hd, "ret")) {
+      return xaAirRtEvalArgs(sym("ret"), null, tail(form), true, kstk, st);
+    } else if ((al_equal(hd, "call") || al_equal(hd, "call-void"))) {
+      return xaAirRtEvalArgs(sym("call-void"), xaAirRtLblStr(nth(1n, form)), tail(tail(form)), true, kstk, st);
+    } else if (al_equal(hd, "call-clo")) {
+      return xaAirRtEvalArgs(sym("call-clo-void"), null, tail(form), true, kstk, st);
+    } else if (al_equal(hd, "tailcall")) {
+      return xaAirRtEvalArgs(sym("tailcall"), xaAirRtLblStr(nth(1n, form)), tail(tail(form)), true, kstk, st);
+    } else if (al_equal(hd, "tailcall-clo")) {
+      return xaAirRtEvalArgs(sym("tailcall-clo"), null, tail(form), true, kstk, st);
+    } else if (al_equal(hd, "store")) {
+      const mty = xaAirRtParseTy(nth(1n, form));
+      const fm = xaAirRtFoldMem(mty, nth(2n, form), nth(3n, form));
+      if (al_eq(head(fm), sym("loadx"))) {
+        return xaAirRtEvalArgs(sym("storex"), [mty, nth(3n, fm), nth(4n, fm)], [nth(1n, fm), nth(2n, fm), nth(4n, form)], true, kstk, st);
+      } else {
+        return xaAirRtEvalArgs(sym("store"), mty, [nth(1n, fm), nth(2n, fm), nth(4n, form)], true, kstk, st);
+      }
+    } else if (al_equal(hd, "store-rel")) {
+      const mty = xaAirRtParseTy(nth(1n, form));
+      return xaAirRtEvalArgs(sym("store-rel"), mty, [nth(2n, form), nth(3n, form), nth(4n, form)], true, kstk, st);
+    } else if (al_equal(hd, "xadd")) {
+      const mty = xaAirRtParseTy(nth(1n, form));
+      return xaAirRtEvalArgs(sym("xadd-void"), mty, [nth(2n, form), nth(3n, form), nth(4n, form)], true, kstk, st);
+    } else if (al_equal(hd, "xchg")) {
+      const mty = xaAirRtParseTy(nth(1n, form));
+      return xaAirRtEvalArgs(sym("xchg-void"), mty, [nth(2n, form), nth(3n, form), nth(4n, form)], true, kstk, st);
+    } else if (al_equal(hd, "fence")) {
+      const ord = (pairp(tail(form)) ? xaAirRtKwStr(nth(1n, form)) : "sc");
+      return xaAirRtApplyKUnit(kstk, xaAirRtEmit0Attrs("l.fence", null, [["ord", ord]], st));
+    } else if (al_equal(hd, "spin-hint")) {
+      return xaAirRtApplyKUnit(kstk, xaAirRtEmit0("l.spin-hint", null, st));
+    } else if (al_equal(hd, "storex")) {
+      const mty = xaAirRtParseTy(nth(1n, form));
+      const sc = nth(4n, form);
+      const disp = nth(5n, form);
+      return xaAirRtEvalArgs(sym("storex"), [mty, sc, disp], [nth(2n, form), nth(3n, form), nth(6n, form)], true, kstk, st);
+    } else if (al_equal(hd, "tc-store")) {
+      return xaAirRtEvalArgs(sym("tc-store"), xaAirRtKwStr(nth(1n, form)), tail(tail(form)), true, kstk, st);
+    } else if (al_equal(hd, "hp-set")) {
+      return xaAirRtEvalArgs(sym("hp-set"), null, [nth(1n, form)], true, kstk, st);
+    } else if (al_equal(hd, "hl-set")) {
+      return xaAirRtEvalArgs(sym("hl-set"), null, [nth(1n, form)], true, kstk, st);
+    } else if (al_equal(hd, "memcpy")) {
+      return xaAirRtEvalArgs(sym("memcpy"), null, [nth(1n, form), nth(2n, form), nth(3n, form)], true, kstk, st);
+    } else if (al_equal(hd, "memset")) {
+      return xaAirRtEvalArgs(sym("memset"), null, [nth(1n, form), nth(2n, form), nth(3n, form)], true, kstk, st);
+    } else if (al_equal(hd, "icache-flush")) {
+      return xaAirRtEvalArgs(sym("icache-flush"), null, [nth(1n, form), nth(2n, form)], true, kstk, st);
+    } else if (al_equal(hd, "sys-void")) {
+      return xaAirRtEvalArgs(sym("sys-void"), xaAirRtLblStr(nth(1n, form)), tail(tail(form)), true, kstk, st);
+    } else if (al_equal(hd, "trap")) {
+      const tk = xaAirRtKwStr(nth(1n, form));
+      return xaAirRtApplyKUnit(kstk, xaAirRtCloseBlk(xaAirMkTerm("trap", [[sym("imm-sym"), tk]], null, null), st));
+    } else if (al_equal(hd, "impl")) {
+      const branch = xaAirRtPickImpl(tail(form), xaAirRtStTarget(st));
+      if ((branch === null)) {
+        return xaAirRtApplyKUnit(kstk, st);
+      } else {
+        return xaAirRtStep([sym("stmt"), cons(sym("progn"), branch)], kstk, st);
+      }
+    } else {
+      throw new Error(("xa-air-rt: unsupported stmt op " + hd));
+    }
+  }
+}
+
+/** Reserves routine parameter names in the used-name map and binds their initial SSA slots before lowering the body. */
+export function xaAirRtSeedParams(params: unknown, st: unknown): unknown {
+  if ((params === null)) {
+    return st;
+  } else {
+    const p = head(params);
+    const nm = nth(0n, p);
+    const ty = nth(1n, p);
+    const __th_1 = st;
+    const __th_2 = xaAirRtStUsed(__th_1);
+    const __th_3 = xaSbPut(nm, true, __th_2);
+    const __th_4 = xaAirRtStSetIds(st, xaAirRtStVid(st), xaAirRtStBid(st), __th_3);
+    const __th_5 = xaAirRtBindSlot(nm, ty, [sym("var"), nm], __th_4);
+    return xaAirRtSeedParams(tail(params), __th_5);
+  }
+}
+
+/** Lowers one Alien-S v2 (routine ...) form into a verified AIR-L function record using the module signature map. */
+export function xaAirRtLowerRoutineSigs(form: unknown, target: unknown, sigMap: unknown): unknown {
+  const hdr = xaAirRtParseRoutineHdr(form);
+  const fname = nth(0n, hdr);
+  const params = nth(1n, hdr);
+  const rets = nth(2n, hdr);
+  const attrs = nth(3n, hdr);
+  const body = nth(4n, hdr);
+  const st0 = xaAirRtSeedParams(params, xaAirRtMkSt(target, sigMap, rets));
+  const st1 = xaAirRtOpenBlk("entry", params, null, st0);
+  const st2 = xaAirRtStep([sym("stmt"), cons(sym("progn"), body)], null, st1);
+  const st3 = (al_truthy(xaAirRtStOpenP(st2)) ? ((rets === null) ? xaAirRtCloseBlk(xaAirMkTerm("ret", null, null, null), st2) : (() => { throw new Error(("xa-air-rt: missing ret in non-void routine " + fname)); })()) : st2);
+  const rawBlks = reverse(xaAirRtStFblks(st3));
+  const bi = xaAirLBuildBlksLoop(rawBlks, 0n, null, null, null, null, null, 0n, null);
+  return xaAirMkFn(fname, params, rets, 0n, 0n, xaAirListToVec(nth(0n, bi)), nth(1n, bi), nth(2n, bi), nth(3n, bi), attrs);
+}
+
+/** Standalone entry point lowering a single Alien-S v2 routine with default trampoline signatures. */
+export function xaAirRtLowerRoutine(form: unknown, target: unknown): unknown {
+  const hdr = xaAirRtParseRoutineHdr(form);
+  const sigs = xaSbPut(nth(0n, hdr), nth(2n, hdr), xaAirRtDefaultSigs());
+  return xaAirRtLowerRoutineSigs(form, target, sigs);
+}
+
+/** Partitions module forms into parsed static (data ...) records and raw (routine ...) forms. */
+export function xaAirRtSplitModItems(forms: unknown, dataRev: unknown, rformsRev: unknown): unknown {
+  if ((forms === null)) {
+    return cons(reverse(dataRev), reverse(rformsRev));
+  } else {
+    const f = head(forms);
+    if ((pairp(f) && al_equal(xaAirRtKwStr(head(f)), "data"))) {
+      const dr = xaAirParseData(f);
+      if (al_truthy(xaAirErrP(dr))) {
+        throw new Error(tail(dr));
+      } else {
+        return xaAirRtSplitModItems(tail(forms), cons(tail(dr), dataRev), rformsRev);
+      }
+    } else if ((pairp(f) && al_equal(xaAirRtKwStr(head(f)), "routine"))) {
+      return xaAirRtSplitModItems(tail(forms), dataRev, cons(f, rformsRev));
+    } else {
+      throw new Error("xa-air-rt: unknown module form");
+    }
+  }
+}
+
+/** Tail-recursively lowers a list of Alien-S v2 routine forms into AIR-L functions. */
+export function xaAirRtLowerRoutinesSeq(rforms: unknown, target: unknown, sigs: unknown, acc: unknown): unknown {
+  if ((rforms === null)) {
+    return reverse(acc);
+  } else {
+    const fn = xaAirRtLowerRoutineSigs(head(rforms), target, sigs);
+    return xaAirRtLowerRoutinesSeq(tail(rforms), target, sigs, cons(fn, acc));
+  }
+}
+
+/** Lowers a list of Alien-S v2 routines under shared module signatures. */
+export function xaAirRtLowerRoutines(rforms: unknown, target: unknown, sigs: unknown): unknown {
+  return xaAirRtLowerRoutinesSeq(rforms, target, sigs, null);
+}
+
+/** Splits and lowers a module's static data and routines into a (data . funcs) pair. */
+export function xaAirRtLowerModItems(forms: unknown, target: unknown, sigs: unknown, dataRev: unknown, fnsRev: unknown): unknown {
+  const dr = xaAirRtSplitModItems(forms, dataRev, null);
+  const data = head(dr);
+  const fns = xaAirRtLowerRoutines(tail(dr), target, sigs);
+  return cons(data, ((fnsRev === null) ? fns : xaAppendFast(reverse(fnsRev), fns)));
+}
+
+/** Lowers an Alien-S v2 module into a privileged AIR-L module, optionally running fixed-point effect inference. */
+export function xaAirRtLowerModOpts(name: unknown, forms: unknown, target: unknown, fixEffP: unknown): unknown {
+  const mn = xaAirRtLblStr(name);
+  const sigs = xaAirRtScanModSigs(forms, xaAirRtDefaultSigs());
+  const df = xaAirRtLowerModItems(forms, target, sigs, null, null);
+  const fns = (al_truthy(fixEffP) ? xaAirLFixEffects(tail(df)) : tail(df));
+  return xaAirMkMod(mn, head(df), fns, ["privileged"]);
+}
+
+/** Public entry lowering an Alien-S v2 module with full effect inference enabled. */
+export function xaAirRtLowerMod(name: unknown, forms: unknown, target: unknown): unknown {
+  return xaAirRtLowerModOpts(name, forms, target, true);
+}
+
+/** Extracts the string name of a raw (routine ...) form, or nil for non-routine forms. */
+export function xaAirRtRoutineName(f: unknown): unknown {
+  if ((pairp(f) && al_equal(xaAirRtKwStr(head(f)), "routine") && pairp(tail(f)))) {
+    return xaAirRtLblStr(nth(1n, f));
+  } else {
+    return null;
+  }
+}
+
+/** Indexes an override routine list by routine name so later waves replace M4a core stubs in place. */
+export function xaAirRtBuildOvMap(xs: unknown, m: unknown): unknown {
+  if ((xs === null)) {
+    return m;
+  } else {
+    const f = head(xs);
+    const nm = xaAirRtRoutineName(f);
+    if (stringp(nm)) {
+      return xaAirRtBuildOvMap(tail(xs), xaSbPut(nm, f, m));
+    } else {
+      return xaAirRtBuildOvMap(tail(xs), m);
+    }
+  }
+}
+
+/** Replaces matching base routines with their override definitions while preserving base declaration order. */
+export function xaAirRtMergeBaseLoop(base: unknown, ovMap: unknown, seen: unknown, acc: unknown): unknown {
+  if ((base === null)) {
+    return cons(seen, acc);
+  } else {
+    const f = head(base);
+    const nm = xaAirRtRoutineName(f);
+    const h = (stringp(nm) ? xaSbGet(nm, ovMap) : null);
+    if ((!(h === null))) {
+      return xaAirRtMergeBaseLoop(tail(base), ovMap, xaSbPut(nm, true, seen), cons(tail(h), acc));
+    } else {
+      return xaAirRtMergeBaseLoop(tail(base), ovMap, seen, cons(f, acc));
+    }
+  }
+}
+
+/** Appends newly introduced override routines that did not replace an existing base routine. */
+export function xaAirRtMergeOvLoop(ovs: unknown, ovMap: unknown, seen: unknown, acc: unknown): unknown {
+  if ((ovs === null)) {
+    return reverse(acc);
+  } else {
+    const f = head(ovs);
+    const nm = xaAirRtRoutineName(f);
+    if ((!stringp(nm))) {
+      return xaAirRtMergeOvLoop(tail(ovs), ovMap, seen, cons(f, acc));
+    } else if ((!(xaSbGet(nm, seen) === null))) {
+      return xaAirRtMergeOvLoop(tail(ovs), ovMap, seen, acc);
+    } else {
+      const h = xaSbGet(nm, ovMap);
+      return xaAirRtMergeOvLoop(tail(ovs), ovMap, xaSbPut(nm, true, seen), cons(((h === null) ? f : tail(h)), acc));
+    }
+  }
+}
+
+/** Merges two routine lists by name so later runtime waves cleanly override earlier core stubs. */
+export function xaAirRtMergeRoutines(baseRoutines: unknown, overrideRoutines: unknown): unknown {
+  if ((overrideRoutines === null)) {
+    return baseRoutines;
+  } else {
+    const ovMap = xaAirRtBuildOvMap(overrideRoutines, new Map());
+    const r0 = xaAirRtMergeBaseLoop(baseRoutines, ovMap, new Map(), null);
+    return xaAirRtMergeOvLoop(overrideRoutines, ovMap, head(r0), tail(r0));
+  }
+}
+
+/** Folds multiple layered runtime wave routine lists (core, W1, W2) into one merged list. */
+export function xaAirRtMergeRoutineGroups(routineLists: unknown, acc: unknown): unknown {
+  if ((routineLists === null)) {
+    return acc;
+  } else {
+    return xaAirRtMergeRoutineGroups(tail(routineLists), xaAirRtMergeRoutines(acc, head(routineLists)));
+  }
+}
+
+/** Flattens nested lists of static (data ...) forms from all runtime waves into a single list. */
+export function xaAirRtFlattenData(xs: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    const x = head(xs);
+    if ((x === null)) {
+      return xaAirRtFlattenData(tail(xs), acc);
+    } else if ((pairp(x) && al_equal(xaAirRtKwStr(head(x)), "data"))) {
+      return xaAirRtFlattenData(tail(xs), cons(x, acc));
+    } else if (pairp(x)) {
+      return xaAirRtFlattenData(tail(xs), xaRevPrepend(x, acc));
+    } else {
+      throw new Error("xa-air-rt: invalid data-list item");
+    }
+  }
+}
+
+/** Flattens wave data, merges layered routine groups by name, and lowers them as one privileged AIR-L module. */
+export function xaAirRtLowerModGroups(modName: unknown, target: unknown, dataList: unknown, routineLists: unknown): unknown {
+  const dlist = xaAirRtFlattenData(dataList, null);
+  const routines = xaAirRtMergeRoutineGroups(routineLists, null);
+  const forms = xaAppendFast(dlist, routines);
+  return xaAirRtLowerMod(modName, forms, target);
+}
+
+/** Returns M4a core portable runtime static (data ...) forms: formatting tokens, type names, and error messages. */
+export function xaAirRtCoreData(): unknown {
+  return [[sym("data"), "rt_d_err_pfx", "string", "LispError: "], [sym("data"), "rt_d_bt_hdr", "string", "Backtrace:\n"], [sym("data"), "rt_d_bt_at", "string", "  at "], [sym("data"), "rt_d_nl", "string", "\n"], [sym("data"), "rt_d_sp", "string", " "], [sym("data"), "rt_d_dot", "string", " . "], [sym("data"), "rt_d_lparen", "string", "("], [sym("data"), "rt_d_rparen", "string", ")"], [sym("data"), "rt_d_vec_open", "string", "#("], [sym("data"), "rt_d_nil", "string", "nil"], [sym("data"), "rt_d_t", "string", "t"], [sym("data"), "rt_d_empty", "string", ""], [sym("data"), "rt_d_quote", "string", "\""], [sym("data"), "rt_d_esc_q", "string", "\\\""], [sym("data"), "rt_d_esc_bs", "string", "\\\\"], [sym("data"), "rt_d_clo_str", "string", "#<fn>"], [sym("data"), "rt_d_f64_str", "string", "#<f64>"], [sym("data"), "rt_d_big_str", "string", "#<bigint>"], [sym("data"), "rt_d_obj_str", "string", "#<obj>"], [sym("data"), "rt_d_msg_pair", "string", "Expected pair\n"], [sym("data"), "rt_d_msg_not_num", "string", "Expected integer\n"], [sym("data"), "rt_d_msg_not_str", "string", "Expected string\n"], [sym("data"), "rt_d_msg_not_vec", "string", "Expected vector\n"], [sym("data"), "rt_d_msg_div_zero", "string", "Division by zero\n"], [sym("data"), "rt_d_msg_oob", "string", "Index out of bounds\n"], [sym("data"), "rt_d_msg_arity", "string", "Arity mismatch\n"], [sym("data"), "rt_d_msg_notfn", "string", "Not callable\n"], [sym("data"), "rt_d_msg_gc_oom", "string", "Out of memory: heap size limit exceeded or cannot map more heap\n"], [sym("data"), "rt_d_msg_stk_ovf", "string", "Stack overflow\n"], [sym("data"), "rt_d_msg_append_arg", "string", "append expects lists, got "], [sym("data"), "rt_d_type_nil", "string", "nil"], [sym("data"), "rt_d_type_int", "string", "integer"], [sym("data"), "rt_d_type_pair", "string", "pair"], [sym("data"), "rt_d_type_str", "string", "string"], [sym("data"), "rt_d_type_sym", "string", "symbol"], [sym("data"), "rt_d_type_fn", "string", "function"], [sym("data"), "rt_d_type_obj", "string", "object"], [sym("data"), "rt_d_type_vec", "string", "vec"], [sym("data"), "rt_d_type_f32v", "string", "f32-vec"], [sym("data"), "rt_d_type_i64v", "string", "i64-vec"], [sym("data"), "rt_d_type_map", "string", "map"], [sym("data"), "rt_d_type_i32v", "string", "i32-vec"], [sym("data"), "rt_d_type_slice", "string", "slice"], [sym("data"), "rt_d_type_f64", "string", "f64"], [sym("data"), "rt_d_type_u8v", "string", "u8-vec"], [sym("data"), "rt_d_type_f64v", "string", "f64-vec"], [sym("data"), "rt_d_type_pid", "string", "pid"], [sym("data"), "rt_d_type_struct", "string", "struct"], [sym("data"), "rt_d_msg_user", "string", "Runtime error"], [sym("data"), "rt_d_msg_type", "string", "Runtime type error\n"], [sym("data"), "rt_d_msg_i64raw_ovf", "string", "i64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)\n"], [sym("data"), "rt_d_msg_i64ovf", "string", "i64 overflow: value is outside the 61-bit i64 range (-1152921504606846976 to 1152921504606846975)\n"], [sym("data"), "rt_d_msg_i64ty_pair", "string", "Type error: expected i64, got pair\n"], [sym("data"), "rt_d_msg_i64ty_str", "string", "Type error: expected i64, got string\n"], [sym("data"), "rt_d_msg_i64ty_sym", "string", "Type error: expected i64, got symbol\n"], [sym("data"), "rt_d_msg_i64ty_fn", "string", "Type error: expected i64, got function\n"], [sym("data"), "rt_d_msg_i64ty_vec", "string", "Type error: expected i64, got vec\n"], [sym("data"), "rt_d_msg_i64ty_f32v", "string", "Type error: expected i64, got f32-vec\n"], [sym("data"), "rt_d_msg_i64ty_i64v", "string", "Type error: expected i64, got i64-vec\n"], [sym("data"), "rt_d_msg_i64ty_map", "string", "Type error: expected i64, got map\n"], [sym("data"), "rt_d_msg_i64ty_i32v", "string", "Type error: expected i64, got i32-vec\n"], [sym("data"), "rt_d_msg_i64ty_slice", "string", "Type error: expected i64, got slice\n"], [sym("data"), "rt_d_msg_i64ty_f64", "string", "Type error: expected i64, got f64\n"], [sym("data"), "rt_d_msg_i64ty_u8v", "string", "Type error: expected i64, got u8-vec\n"], [sym("data"), "rt_d_msg_i64ty_f64v", "string", "Type error: expected i64, got f64-vec\n"], [sym("data"), "rt_d_msg_i64ty_pid", "string", "Type error: expected i64, got pid\n"], [sym("data"), "rt_d_msg_i64ty_struct", "string", "Type error: expected i64, got struct\n"], [sym("data"), "rt_d_msg_i64ty_obj", "string", "Type error: expected i64, got object\n"], [sym("data"), "rt_d_msg_i64ty_nil", "string", "Type error: expected i64, got nil\n"], [sym("data"), "rt_d_msg_i64ty_int", "string", "Type error: expected i64, got integer\n"], [sym("data"), "rt_d_ar_pfx", "string", "Arity mismatch: "], [sym("data"), "rt_d_ar_expects", "string", " expects "], [sym("data"), "rt_d_ar_arg", "string", " argument"], [sym("data"), "rt_d_ar_s", "string", "s"], [sym("data"), "rt_d_ar_got", "string", ", got "], [sym("data"), "rt_d_msg_sb_cap", "string", "Capability violation"], [sym("data"), "rt_d_msg_fuel", "string", "Sandbox fuel exhausted"], [sym("data"), "rt_d_msg_catch_depth", "string", "Catch-return nesting depth exceeded"], [sym("data"), "rt_d_efs_sapp", "string", "string-append expects strings, got "], [sym("data"), "rt_d_ef_len", "string", "len expects str, vec, map, slice, or list, got "], [sym("data"), "rt_d_ef_at", "string", "at expects str, list, vec, typed vec, or slice, got "], [sym("data"), "rt_d_ef_put", "string", "put expects vec, typed vec, f64-vec, or map, got "], [sym("data"), "rt_d_ef_int", "string", "int expects integer, str, or f64, got "], [sym("data"), "rt_d_ef_sym", "string", "sym expects str, sym, or slice, got "], [sym("data"), "rt_d_ef_vref", "string", "vec-ref expects vec, got "], [sym("data"), "rt_d_ef_vset", "string", "vec-set expects vec, got "], [sym("data"), "rt_d_ef_f64", "string", "expected an f64 value, got "], [sym("data"), "rt_d_ef_f64v", "string", "f64-vec operation expects an f64-vec, got "], [sym("data"), "rt_d_ef_f32v", "string", "f32-vec operation expects an f32-vec, got "], [sym("data"), "rt_d_ef_i32v", "string", "i32-vec operation expects an i32-vec, got "], [sym("data"), "rt_d_ef_u8v", "string", "u8-vec operation expects a u8-vec, got "], [sym("data"), "rt_d_ef_i64v", "string", "i64-vec operation expects an i64-vec, got "], [sym("data"), "rt_d_ef_aplist", "string", "apply expects a proper list as its last argument, got "], [sym("data"), "rt_d_ef_vsz1", "string", "Vector size out of range (valid sizes are 0 to "], [sym("data"), "rt_d_ef_vsz2", "string", " elements)\n"]];
+}
+
+/** Returns M4a core low-level write helpers, fatal/type/arity/OOB error traps, and stub GC/arena/i64 helpers. */
+export function xaAirRtCoreIoErrRoutines(): unknown {
+  return [[sym("routine"), "rt_write_all", [[sym("fd"), sym("i64")], [sym("buf"), sym("i64")], [sym("n"), sym("i64")]], sym("->"), null, [sym("attrs"), sym("noguard")], [sym("let"), [[sym("off"), sym("i64"), 0n]], [sym("while"), [sym("<"), sym("off"), sym("n")], [sym("let"), [[sym("rc"), sym("i64"), [sym("sys"), sym("write"), sym("fd"), [sym("+"), sym("buf"), sym("off")], [sym("-"), sym("n"), sym("off")]]]], [sym("if"), [sym("=="), sym("rc"), -4n], [sym("continue")], [sym("if"), [sym("<="), sym("rc"), 0n], [sym("break")], [sym("set!"), sym("off"), [sym("+"), sym("off"), sym("rc")]]]]]]]], [sym("routine"), "rt_write_cstr", [[sym("fd"), sym("i64")], [sym("s"), sym("val")]], sym("->"), null, [sym("attrs"), sym("noguard")], [sym("let*"), [[sym("obj"), sym("i64"), [sym("-"), [sym("val->i64"), sym("s")], 2n]], [sym("slen"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("obj")], 8n]], [sym("buf"), sym("i64"), [sym("+"), sym("obj"), 16n]]], [sym("call-void"), "rt_write_all", sym("fd"), sym("buf"), sym("slen")]]], [sym("routine"), "rt_write_raw_cstr", [[sym("fd"), sym("i64")], [sym("p"), sym("i64")]], sym("->"), null, [sym("attrs"), sym("noguard")], [sym("let"), [[sym("n"), sym("i64"), 0n]], [sym("while"), [sym("!="), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), [sym("i64->ptr"), sym("p")], sym("n")]], 0n], [sym("set!"), sym("n"), [sym("+"), sym("n"), 1n]]], [sym("call-void"), "rt_write_all", sym("fd"), sym("p"), sym("n")]]], [sym("routine"), "rt_bt_scan_tbl", [[sym("ret_addr"), sym("i64")], [sym("tbl"), sym("i64")], [sym("end_addr"), sym("i64")], [sym("best"), sym("ptr")]], sym("->"), null, [sym("attrs"), sym("noguard")], [sym("if"), [sym("or"), [sym("=="), sym("tbl"), 0n], [sym("u>="), sym("ret_addr"), sym("end_addr")]], [sym("ret")]], [sym("let"), [[sym("best_start"), sym("i64"), [sym("load"), sym("i64"), sym("best"), 0n]], [sym("best_name"), sym("i64"), [sym("load"), sym("i64"), sym("best"), 8n]], [sym("cur"), sym("i64"), sym("tbl")]], [sym("while"), [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0n], 0n], [sym("let"), [[sym("name"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0n]], [sym("clo"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 8n]]], [sym("if"), [sym("!="), sym("clo"), 0n], [sym("let"), [[sym("fn_start"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("clo")], 8n]]], [sym("if"), [sym("and"), [sym("u<"), sym("fn_start"), sym("ret_addr")], [sym("u>"), sym("fn_start"), sym("best_start")]], [sym("progn"), [sym("set!"), sym("best_start"), sym("fn_start")], [sym("set!"), sym("best_name"), sym("name")]]]]]], [sym("set!"), sym("cur"), [sym("+"), sym("cur"), 24n]]], [sym("store"), sym("i64"), sym("best"), 0n, sym("best_start")], [sym("store"), sym("i64"), sym("best"), 8n, sym("best_name")]]], [sym("routine"), "rt_bt_scan_any", [[sym("ret_addr"), sym("i64")], [sym("tbl"), sym("i64")], [sym("end_addr"), sym("i64")], [sym("best"), sym("ptr")]], sym("->"), null, [sym("attrs"), sym("noguard")], [sym("if"), [sym("or"), [sym("=="), sym("tbl"), 0n], [sym("u>="), sym("ret_addr"), sym("end_addr")]], [sym("ret")]], [sym("let"), [[sym("cur"), sym("i64"), sym("tbl")]], [sym("while"), [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0n], 0n], [sym("set!"), sym("cur"), [sym("+"), sym("cur"), 24n]]], [sym("if"), [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 8n], 1112817986n], [sym("tailcall"), "rt_bt_scan_tbl", sym("ret_addr"), [sym("+"), sym("cur"), 24n], sym("end_addr"), sym("best")], [sym("tailcall"), "rt_bt_scan_tbl", sym("ret_addr"), sym("tbl"), sym("end_addr"), sym("best")]]]], [sym("routine"), "rt_print_backtrace", null, sym("->"), [sym("i64")], [sym("attrs"), sym("noguard")], [sym("let"), [[sym("fp"), sym("i64"), [sym("fp-get")]], [sym("depth"), sym("i64"), 0n], [sym("printed"), sym("i64"), 0n], [sym("steps"), sym("i64"), 0n], [sym("tc"), sym("i64"), [sym("tc-load"), sym("base")]], [sym("aot_exp"), sym("i64"), [sym("sym-addr"), "xa_exports_table"]], [sym("aot_end"), sym("i64"), [sym("sym-addr"), "xa_init_program"]], [sym("best"), sym("ptr"), [sym("alloca"), 16n]]], [sym("while"), [sym("and"), [sym("u>="), sym("fp"), 4096n], [sym("=="), [sym("and"), sym("fp"), 7n], 0n], [sym("<"), sym("depth"), 24n], [sym("<"), sym("steps"), 4096n]], [sym("let"), [[sym("ret_addr"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("fp")], 8n]]], [sym("store"), sym("i64"), sym("best"), 0n, 0n], [sym("store"), sym("i64"), sym("best"), 8n, 0n], [sym("call-void"), "rt_bt_scan_any", sym("ret_addr"), sym("aot_exp"), sym("aot_end"), sym("best")], [sym("if"), [sym("!="), sym("tc"), 0n], [sym("let"), [[sym("jit_exp"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 296n]], 0n]], [sym("jit_end"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 304n]], 0n]]], [sym("if"), [sym("!="), sym("jit_exp"), 0n], [sym("call-void"), "rt_bt_scan_any", sym("ret_addr"), sym("jit_exp"), sym("jit_end"), sym("best")]]]], [sym("let"), [[sym("name"), sym("i64"), [sym("load"), sym("i64"), sym("best"), 8n]]], [sym("if"), [sym("!="), sym("name"), 0n], [sym("progn"), [sym("if"), [sym("=="), sym("printed"), 0n], [sym("progn"), [sym("set!"), sym("printed"), 1n], [sym("call-void"), "rt_write_cstr", 2n, [sym("data"), "rt_d_bt_hdr"]]]], [sym("call-void"), "rt_write_cstr", 2n, [sym("data"), "rt_d_bt_at"]], [sym("call-void"), "rt_write_raw_cstr", 2n, sym("name")], [sym("call-void"), "rt_write_cstr", 2n, [sym("data"), "rt_d_nl"]], [sym("set!"), sym("depth"), [sym("+"), sym("depth"), 1n]]]]], [sym("let"), [[sym("prev_fp"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("fp")], 0n]]], [sym("if"), [sym("or"), [sym("u<="), sym("prev_fp"), sym("fp")], [sym("u>"), [sym("-"), sym("prev_fp"), sym("fp")], 16777216n], [sym("!="), [sym("and"), sym("prev_fp"), 7n], 0n]], [sym("break")]], [sym("set!"), sym("fp"), sym("prev_fp")], [sym("set!"), sym("steps"), [sym("+"), sym("steps"), 1n]]]]], [sym("ret"), sym("printed")]]], [sym("routine"), "rt_fatal_nl", [[sym("msg"), sym("val")]], sym("->"), null, [sym("attrs"), sym("noguard")], [sym("let*"), [[sym("obj"), sym("i64"), [sym("-"), [sym("val->i64"), sym("msg")], 2n]], [sym("n"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("obj")], 8n]]], [sym("if"), [sym(">"), sym("n"), 0n], [sym("if"), [sym("=="), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), [sym("i64->ptr"), sym("obj")], [sym("+"), 15n, sym("n")]]], 10n], [sym("ret")]]], [sym("call-void"), "rt_write_cstr", 2n, [sym("data"), "rt_d_nl"]]]], [sym("routine"), "rt_fatal_str", [[sym("msg"), sym("val")]], sym("->"), null, [sym("attrs"), sym("noguard"), sym("noreturn")], [sym("call-void"), "rt_write_cstr", 2n, [sym("data"), "rt_d_err_pfx"]], [sym("call-void"), "rt_write_cstr", 2n, sym("msg")], [sym("if"), [sym("=="), [sym("call"), "rt_print_backtrace"], 0n], [sym("call-void"), "rt_fatal_nl", sym("msg")]], [sym("sys-void"), sym("exit_group"), 1n], [sym("ret")]], [sym("routine"), "rt_type_name", [[sym("v"), sym("val")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("let*"), [[sym("word"), sym("i64"), [sym("val->i64"), sym("v")]], [sym("tag"), sym("i64"), [sym("and"), sym("word"), 7n]]], [sym("if"), [sym("or"), [sym("=="), sym("tag"), 0n], [sym("=="), sym("tag"), 6n]], [sym("ret"), [sym("data"), "rt_d_type_int"]]], [sym("if"), [sym("=="), sym("tag"), 1n], [sym("ret"), [sym("data"), "rt_d_type_pair"]]], [sym("if"), [sym("=="), sym("tag"), 2n], [sym("ret"), [sym("data"), "rt_d_type_str"]]], [sym("if"), [sym("=="), sym("tag"), 3n], [sym("ret"), [sym("data"), "rt_d_type_sym"]]], [sym("if"), [sym("=="), sym("tag"), 4n], [sym("ret"), [sym("data"), "rt_d_type_fn"]]], [sym("if"), [sym("=="), sym("tag"), 5n], [sym("let"), [[sym("kind"), sym("i64"), [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("word"), 5n]], 0n], 248n]]], [sym("if"), [sym("=="), sym("kind"), 104n], [sym("ret"), [sym("data"), "rt_d_type_vec"]]], [sym("if"), [sym("=="), sym("kind"), 88n], [sym("ret"), [sym("data"), "rt_d_type_f32v"]]], [sym("if"), [sym("=="), sym("kind"), 136n], [sym("ret"), [sym("data"), "rt_d_type_i64v"]]], [sym("if"), [sym("=="), sym("kind"), 168n], [sym("ret"), [sym("data"), "rt_d_type_map"]]], [sym("if"), [sym("=="), sym("kind"), 184n], [sym("ret"), [sym("data"), "rt_d_type_i32v"]]], [sym("if"), [sym("=="), sym("kind"), 200n], [sym("ret"), [sym("data"), "rt_d_type_slice"]]], [sym("if"), [sym("=="), sym("kind"), 216n], [sym("ret"), [sym("data"), "rt_d_type_f64"]]], [sym("if"), [sym("=="), sym("kind"), 248n], [sym("ret"), [sym("data"), "rt_d_type_u8v"]]], [sym("if"), [sym("=="), sym("kind"), 56n], [sym("ret"), [sym("data"), "rt_d_type_f64v"]]], [sym("if"), [sym("=="), sym("kind"), 72n], [sym("ret"), [sym("data"), "rt_d_type_pid"]]], [sym("if"), [sym("or"), [sym("=="), sym("kind"), 120n], [sym("=="), sym("kind"), 152n]], [sym("ret"), [sym("data"), "rt_d_type_struct"]]], [sym("ret"), [sym("data"), "rt_d_type_obj"]]]], [sym("ret"), [sym("data"), "rt_d_type_nil"]]]], [sym("routine"), "rt_err_pair", null, sym("->"), null, [sym("attrs"), sym("noguard"), sym("noreturn")], [sym("tailcall"), "rt_fatal_str", [sym("data"), "rt_d_msg_pair"]]], [sym("routine"), "rt_err_pair_val", null, sym("->"), [sym("val")], [sym("attrs"), sym("noguard"), sym("noreturn")], [sym("call-void"), "rt_err_pair"], [sym("ret"), [null]]], [sym("routine"), "rt_err_not_num", null, sym("->"), null, [sym("attrs"), sym("noguard"), sym("noreturn")], [sym("tailcall"), "rt_fatal_str", [sym("data"), "rt_d_msg_not_num"]]], [sym("routine"), "rt_err_not_str", null, sym("->"), null, [sym("attrs"), sym("noguard"), sym("noreturn")], [sym("tailcall"), "rt_fatal_str", [sym("data"), "rt_d_msg_not_str"]]], [sym("routine"), "rt_err_not_vec", null, sym("->"), null, [sym("attrs"), sym("noguard"), sym("noreturn")], [sym("tailcall"), "rt_fatal_str", [sym("data"), "rt_d_msg_not_vec"]]], [sym("routine"), "rt_div_zero", null, sym("->"), null, [sym("attrs"), sym("noguard"), sym("noreturn")], [sym("tailcall"), "rt_fatal_str", [sym("data"), "rt_d_msg_div_zero"]]], [sym("routine"), "rt_prim_oob", null, sym("->"), null, [sym("attrs"), sym("noguard"), sym("noreturn")], [sym("tailcall"), "rt_fatal_str", [sym("data"), "rt_d_msg_oob"]]], [sym("routine"), "rt_prim_oob_val", null, sym("->"), [sym("val")], [sym("attrs"), sym("noguard"), sym("noreturn")], [sym("call-void"), "rt_prim_oob"], [sym("ret"), [null]]], [sym("routine"), "rt_err_arity", null, sym("->"), null, [sym("attrs"), sym("noguard"), sym("noreturn")], [sym("tailcall"), "rt_fatal_str", [sym("data"), "rt_d_msg_arity"]]], [sym("routine"), "rt_err_notfn", null, sym("->"), null, [sym("attrs"), sym("noguard"), sym("noreturn")], [sym("tailcall"), "rt_fatal_str", [sym("data"), "rt_d_msg_notfn"]]], [sym("routine"), "rt_gc_oom", null, sym("->"), null, [sym("attrs"), sym("noguard"), sym("noreturn")], [sym("tailcall"), "rt_fatal_str", [sym("data"), "rt_d_msg_gc_oom"]]], [sym("routine"), "rt_sb_stack_err", null, sym("->"), null, [sym("attrs"), sym("noguard"), sym("noreturn")], [sym("tailcall"), "rt_fatal_str", [sym("data"), "rt_d_msg_stk_ovf"]]], [sym("routine"), "rt_err_user", null, sym("->"), null, [sym("attrs"), sym("noguard"), sym("noreturn")], [sym("tailcall"), "rt_fatal_str", [sym("data"), "rt_d_msg_user"]]], [sym("routine"), "rt_err_type", null, sym("->"), null, [sym("attrs"), sym("noguard"), sym("noreturn")], [sym("tailcall"), "rt_fatal_str", [sym("data"), "rt_d_msg_type"]]], [sym("routine"), "rt_err_i64raw_ovf", null, sym("->"), null, [sym("attrs"), sym("noguard"), sym("noreturn")], [sym("tailcall"), "rt_fatal_str", [sym("data"), "rt_d_msg_i64raw_ovf"]]], [sym("routine"), "rt_err_i64_msg", [[sym("w"), sym("i64")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("let"), [[sym("tg"), sym("i64"), [sym("and"), sym("w"), 7n]]], [sym("if"), [sym("=="), sym("tg"), 6n], [sym("ret"), [sym("data"), "rt_d_msg_i64ovf"]]], [sym("if"), [sym("=="), sym("tg"), 0n], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_int"]]], [sym("if"), [sym("=="), sym("tg"), 1n], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_pair"]]], [sym("if"), [sym("=="), sym("tg"), 2n], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_str"]]], [sym("if"), [sym("=="), sym("tg"), 3n], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_sym"]]], [sym("if"), [sym("=="), sym("tg"), 4n], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_fn"]]], [sym("if"), [sym("=="), sym("tg"), 5n], [sym("let"), [[sym("sub"), sym("i64"), [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("w"), 5n]], 0n], 248n]]], [sym("if"), [sym("=="), sym("sub"), 104n], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_vec"]]], [sym("if"), [sym("=="), sym("sub"), 88n], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_f32v"]]], [sym("if"), [sym("=="), sym("sub"), 136n], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_i64v"]]], [sym("if"), [sym("=="), sym("sub"), 168n], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_map"]]], [sym("if"), [sym("=="), sym("sub"), 184n], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_i32v"]]], [sym("if"), [sym("=="), sym("sub"), 200n], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_slice"]]], [sym("if"), [sym("=="), sym("sub"), 216n], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_f64"]]], [sym("if"), [sym("=="), sym("sub"), 248n], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_u8v"]]], [sym("if"), [sym("=="), sym("sub"), 56n], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_f64v"]]], [sym("if"), [sym("=="), sym("sub"), 72n], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_pid"]]], [sym("if"), [sym("or"), [sym("=="), sym("sub"), 120n], [sym("=="), sym("sub"), 152n]], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_struct"]]], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_obj"]]]], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_nil"]]]], [sym("routine"), "rt_err_i64_val", [[sym("w"), sym("i64")]], sym("->"), null, [sym("attrs"), sym("noguard"), sym("noreturn")], [sym("tailcall"), "rt_fatal_str", [sym("call"), "rt_err_i64_msg", sym("w")]]], [sym("routine"), "rt_sb_cap_err", null, sym("->"), null, [sym("attrs"), sym("noguard"), sym("noreturn")], [sym("tailcall"), "rt_fatal_str", [sym("data"), "rt_d_msg_sb_cap"]]], [sym("routine"), "rt_sandbox_fuel_err", null, sym("->"), null, [sym("attrs"), sym("noguard"), sym("noreturn")], [sym("tailcall"), "rt_fatal_str", [sym("data"), "rt_d_msg_fuel"]]], [sym("routine"), "rt_err_catch_depth", null, sym("->"), null, [sym("attrs"), sym("noguard"), sym("noreturn")], [sym("tailcall"), "rt_fatal_str", [sym("data"), "rt_d_msg_catch_depth"]]], [sym("routine"), "rt_rem_slot", [[sym("slot_addr"), sym("i64")], [sym("vw"), sym("i64")]], sym("->"), null, [sym("attrs"), sym("noguard")], [sym("ret")]], [sym("routine"), "rt_arena_unwind_to", [[sym("fp"), sym("i64")], [sym("cb"), sym("i64")]], sym("->"), null, [sym("attrs"), sym("noguard")], [sym("ret")]], [sym("routine"), "rt_val_to_i64", [[sym("x"), sym("val")]], sym("->"), [sym("i64")], [sym("attrs"), sym("noguard")], [sym("let"), [[sym("w"), sym("i64"), [sym("val->i64"), sym("x")]]], [sym("if"), [sym("!="), [sym("and"), sym("w"), 7n], 0n], [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), 0n]]], [sym("ret"), [sym("sar"), sym("w"), 3n]]]], [sym("routine"), "rt_i64_to_val", [[sym("x"), sym("i64")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("let"), [[sym("s"), sym("i64"), [sym("shl"), sym("x"), 3n]]], [sym("if"), [sym("!="), [sym("sar"), sym("s"), 3n], sym("x")], [sym("progn"), [sym("call-void"), "rt_err_i64raw_ovf"], [sym("ret"), [null]]]], [sym("ret"), [sym("i64->val"), sym("s")]]]], [sym("routine"), "rt_err_expects", [[sym("pfx"), sym("val")], [sym("w"), sym("i64")]], sym("->"), null, [sym("attrs"), sym("noreturn")], [sym("let*"), [[sym("ty"), sym("val"), [sym("call"), "rt_type_name", [sym("i64->val"), sym("w")]]], [sym("m1"), sym("val"), [sym("call"), "rt_str_append2", sym("pfx"), sym("ty")]], [sym("m2"), sym("val"), [sym("call"), "rt_str_append2", sym("m1"), [sym("data"), "rt_d_nl"]]]], [sym("tailcall"), "rt_fatal_str", sym("m2")]]], [sym("routine"), "rt_clo_name", [[sym("clo"), sym("val")]], sym("->"), [sym("val")], [sym("let*"), [[sym("w"), sym("i64"), [sym("val->i64"), sym("clo")]], [sym("cur"), sym("i64"), [sym("sym-addr"), "xa_exports_table"]], [sym("name"), sym("i64"), 0n]], [sym("while"), [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0n], 0n], [sym("if"), [sym("=="), [sym("+"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 8n], 4n], sym("w")], [sym("progn"), [sym("set!"), sym("name"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0n]], [sym("break")]]], [sym("set!"), sym("cur"), [sym("+"), sym("cur"), 24n]]], [sym("let"), [[sym("nm"), sym("val"), [sym("data"), "rt_d_type_fn"]]], [sym("if"), [sym("!="), sym("name"), 0n], [sym("let"), [[sym("n"), sym("i64"), 0n]], [sym("while"), [sym("!="), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), [sym("i64->ptr"), sym("name")], sym("n")]], 0n], [sym("set!"), sym("n"), [sym("+"), sym("n"), 1n]]], [sym("if"), [sym(">"), sym("n"), 0n], [sym("progn"), [sym("set!"), sym("nm"), [sym("call"), "rt_str_alloc", sym("n")]], [sym("memcpy"), [sym("i64->ptr"), [sym("+"), [sym("-"), [sym("val->i64"), sym("nm")], 2n], 16n]], [sym("i64->ptr"), sym("name")], sym("n")]]]]], [sym("ret"), sym("nm")]]]], [sym("routine"), "rt_err_arity_clo", [[sym("clo"), sym("val")], [sym("got"), sym("i64")]], sym("->"), null, [sym("attrs"), sym("noreturn")], [sym("let*"), [[sym("w"), sym("i64"), [sym("val->i64"), sym("clo")]], [sym("ar"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("w"), 12n]], 0n]]], [sym("let"), [[sym("nm"), sym("val"), [sym("call"), "rt_clo_name", sym("clo")]]], [sym("let*"), [[sym("m1"), sym("val"), [sym("call"), "rt_str_append2", [sym("data"), "rt_d_ar_pfx"], sym("nm")]], [sym("m2"), sym("val"), [sym("call"), "rt_str_append2", sym("m1"), [sym("data"), "rt_d_ar_expects"]]], [sym("m3"), sym("val"), [sym("call"), "rt_str_append2", sym("m2"), [sym("call"), "rt_b_number_to_string", [sym("fix-word"), [sym("shl"), sym("ar"), 3n]]]]], [sym("m4"), sym("val"), [sym("call"), "rt_str_append2", sym("m3"), [sym("data"), "rt_d_ar_arg"]]], [sym("m5"), sym("val"), [sym("if"), [sym("=="), sym("ar"), 1n], sym("m4"), [sym("call"), "rt_str_append2", sym("m4"), [sym("data"), "rt_d_ar_s"]]]], [sym("m6"), sym("val"), [sym("call"), "rt_str_append2", sym("m5"), [sym("data"), "rt_d_ar_got"]]], [sym("m7"), sym("val"), [sym("call"), "rt_str_append2", sym("m6"), [sym("call"), "rt_b_number_to_string", [sym("fix-word"), [sym("shl"), sym("got"), 3n]]]]], [sym("m8"), sym("val"), [sym("call"), "rt_str_append2", sym("m7"), [sym("data"), "rt_d_nl"]]]], [sym("tailcall"), "rt_fatal_str", sym("m8")]]]]], [sym("routine"), "rt_err_len_type", [[sym("x"), sym("val")]], sym("->"), null, [sym("attrs"), sym("noreturn")], [sym("tailcall"), "rt_err_expects", [sym("data"), "rt_d_ef_len"], [sym("val->i64"), sym("x")]]]];
+}
+
+/** Returns M4a core noguard copying-GC routines (rt_alloc, rt_alloc_slow, copy, scan, sweep, run, grow_for). */
+export function xaAirRtCoreGcRoutines(): unknown {
+  return [[sym("routine"), "rt_alloc", [[sym("nbytes"), sym("i64")]], sym("->"), [sym("i64")], [sym("attrs"), sym("noguard")], [sym("let"), [[sym("sz"), sym("i64"), 0n]], [sym("if"), [sym("u>"), [sym("-"), sym("nbytes"), 1n], 536870911n], [sym("if"), [sym("=="), sym("nbytes"), 0n], [sym("set!"), sym("sz"), 8n], [sym("progn"), [sym("call-void"), "rt_prim_oob"], [sym("ret"), 0n]]], [sym("set!"), sym("sz"), [sym("and"), [sym("+"), sym("nbytes"), 7n], -8n]]], [sym("let*"), [[sym("cur"), sym("i64"), [sym("hp-get")]], [sym("lim"), sym("i64"), [sym("hl-get")]], [sym("nxt"), sym("i64"), [sym("+"), sym("cur"), sym("sz")]]], [sym("if"), [sym("and"), [sym("u>="), sym("nxt"), sym("cur")], [sym("u<="), sym("nxt"), sym("lim")]], [sym("progn"), [sym("hp-set"), sym("nxt")], [sym("ret"), sym("cur")]], [sym("tailcall"), "rt_alloc_slow", sym("sz")]]]]], [sym("routine"), "rt_alloc_slow", [[sym("nbytes"), sym("i64")]], sym("->"), [sym("i64")], [sym("attrs"), sym("noguard")], [sym("if"), [sym("u>"), sym("nbytes"), 536870912n], [sym("progn"), [sym("call-void"), "rt_prim_oob"], [sym("ret"), 0n]]], [sym("let"), [[sym("sz"), sym("i64"), [sym("if"), [sym("<="), sym("nbytes"), 0n], 8n, [sym("and"), [sym("+"), sym("nbytes"), 7n], -8n]]]], [sym("let*"), [[sym("c0"), sym("i64"), [sym("hp-get")]], [sym("l0"), sym("i64"), [sym("hl-get")]], [sym("n0"), sym("i64"), [sym("+"), sym("c0"), sym("sz")]]], [sym("if"), [sym("not"), [sym("and"), [sym("u>="), sym("n0"), sym("c0")], [sym("u<="), sym("n0"), sym("l0")]]], [sym("progn"), [sym("call-void"), "rt_gc_entry"], [sym("let*"), [[sym("c1"), sym("i64"), [sym("hp-get")]], [sym("l1"), sym("i64"), [sym("hl-get")]], [sym("n1"), sym("i64"), [sym("+"), sym("c1"), sym("sz")]]], [sym("if"), [sym("not"), [sym("and"), [sym("u>="), sym("n1"), sym("c1")], [sym("u<="), sym("n1"), sym("l1")]]], [sym("progn"), [sym("call-void"), "rt_gc_grow_for", sym("sz")], [sym("let*"), [[sym("c2"), sym("i64"), [sym("hp-get")]], [sym("l2"), sym("i64"), [sym("hl-get")]], [sym("n2"), sym("i64"), [sym("+"), sym("c2"), sym("sz")]]], [sym("if"), [sym("not"), [sym("and"), [sym("u>="), sym("n2"), sym("c2")], [sym("u<="), sym("n2"), sym("l2")]]], [sym("progn"), [sym("call-void"), "rt_gc_oom"], [sym("ret"), 0n]]]]]]]]]], [sym("let*"), [[sym("p"), sym("i64"), [sym("hp-get")]], [sym("np"), sym("i64"), [sym("+"), sym("p"), sym("sz")]]], [sym("hp-set"), sym("np")], [sym("ret"), sym("p")]]]], [sym("routine"), "rt_gc_copy", [[sym("v"), sym("i64")], [sym("from_s"), sym("i64")], [sym("from_e"), sym("i64")], [sym("to_ptr_slot"), sym("i64")]], sym("->"), [sym("i64")], [sym("attrs"), sym("noguard")], [sym("let"), [[sym("tg"), sym("i64"), [sym("and"), sym("v"), 7n]]], [sym("if"), [sym("or"), [sym("=="), sym("tg"), 0n], [sym("=="), sym("v"), 7n]], [sym("ret"), sym("v")]], [sym("let"), [[sym("obj"), sym("i64"), [sym("-"), sym("v"), sym("tg")]]], [sym("if"), [sym("or"), [sym("u<"), sym("obj"), sym("from_s")], [sym("u>="), sym("obj"), sym("from_e")]], [sym("ret"), sym("v")]], [sym("let*"), [[sym("op"), sym("ptr"), [sym("i64->ptr"), sym("obj")]], [sym("hdr"), sym("i64"), [sym("load"), sym("i64"), sym("op"), 0n]]], [sym("if"), [sym("!="), [sym("and"), sym("hdr"), 1n], 0n], [sym("ret"), [sym("or"), [sym("-"), sym("hdr"), 1n], sym("tg")]]], [sym("let*"), [[sym("totb"), sym("i64"), [sym("shr"), sym("hdr"), 8n]], [sym("tp"), sym("ptr"), [sym("i64->ptr"), sym("to_ptr_slot")]], [sym("dst"), sym("i64"), [sym("load"), sym("i64"), sym("tp"), 0n]], [sym("dp"), sym("ptr"), [sym("i64->ptr"), sym("dst")]]], [sym("store"), sym("i64"), sym("tp"), 0n, [sym("+"), sym("dst"), sym("totb")]], [sym("if"), [sym("=="), sym("totb"), 24n], [sym("progn"), [sym("store"), sym("i64"), sym("dp"), 0n, sym("hdr")], [sym("store"), sym("i64"), sym("dp"), 8n, [sym("load"), sym("i64"), sym("op"), 8n]], [sym("store"), sym("i64"), sym("dp"), 16n, [sym("load"), sym("i64"), sym("op"), 16n]]], [sym("progn"), [sym("store"), sym("i64"), sym("dp"), 0n, sym("hdr")], [sym("let"), [[sym("off"), sym("i64"), 8n]], [sym("while"), [sym("u<"), sym("off"), sym("totb")], [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("dst"), sym("off")]], 0n, [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("obj"), sym("off")]], 0n]], [sym("set!"), sym("off"), [sym("+"), sym("off"), 8n]]]]]], [sym("store"), sym("i64"), sym("op"), 0n, [sym("or"), sym("dst"), 1n]], [sym("ret"), [sym("or"), sym("dst"), sym("tg")]]]]]]], [sym("routine"), "rt_gc_scan_range", [[sym("start_i"), sym("i64")], [sym("end_i"), sym("i64")], [sym("from_s"), sym("i64")], [sym("from_e"), sym("i64")], [sym("to_ptr_slot"), sym("i64")]], sym("->"), null, [sym("attrs"), sym("noguard")], [sym("let"), [[sym("cur"), sym("i64"), sym("start_i")]], [sym("while"), [sym("u<"), sym("cur"), sym("end_i")], [sym("let"), [[sym("old_v"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0n]]], [sym("if"), [sym("and"), [sym("!="), [sym("and"), sym("old_v"), 7n], 0n], [sym("!="), sym("old_v"), 7n]], [sym("let"), [[sym("new_v"), sym("i64"), [sym("call"), "rt_gc_copy", sym("old_v"), sym("from_s"), sym("from_e"), sym("to_ptr_slot")]]], [sym("if"), [sym("!="), sym("new_v"), sym("old_v")], [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0n, sym("new_v")]]]]], [sym("set!"), sym("cur"), [sym("+"), sym("cur"), 8n]]]]], [sym("routine"), "rt_gc_scan_obj", [[sym("p"), sym("i64")], [sym("from_s"), sym("i64")], [sym("from_e"), sym("i64")], [sym("to_ptr_slot"), sym("i64")]], sym("->"), [sym("i64")], [sym("attrs"), sym("noguard")], [sym("let*"), [[sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("p")]], [sym("hdr"), sym("i64"), [sym("load"), sym("i64"), sym("pp"), 0n]], [sym("sub"), sym("i64"), [sym("and"), sym("hdr"), 248n]], [sym("totb"), sym("i64"), [sym("shr"), sym("hdr"), 8n]]], [sym("if"), [sym("=="), sym("sub"), 8n], [sym("let"), [[sym("a"), sym("i64"), [sym("load"), sym("i64"), sym("pp"), 8n]], [sym("b"), sym("i64"), [sym("load"), sym("i64"), sym("pp"), 16n]]], [sym("if"), [sym("and"), [sym("!="), [sym("and"), sym("a"), 7n], 0n], [sym("!="), sym("a"), 7n]], [sym("let"), [[sym("na"), sym("i64"), [sym("call"), "rt_gc_copy", sym("a"), sym("from_s"), sym("from_e"), sym("to_ptr_slot")]]], [sym("if"), [sym("!="), sym("na"), sym("a")], [sym("store"), sym("i64"), sym("pp"), 8n, sym("na")]]]], [sym("if"), [sym("and"), [sym("!="), [sym("and"), sym("b"), 7n], 0n], [sym("!="), sym("b"), 7n]], [sym("let"), [[sym("nb"), sym("i64"), [sym("call"), "rt_gc_copy", sym("b"), sym("from_s"), sym("from_e"), sym("to_ptr_slot")]]], [sym("if"), [sym("!="), sym("nb"), sym("b")], [sym("store"), sym("i64"), sym("pp"), 16n, sym("nb")]]]], [sym("ret"), [sym("+"), sym("p"), 24n]]], [sym("if"), [sym("or"), [sym("=="), sym("sub"), 24n], [sym("=="), sym("sub"), 40n], [sym("=="), sym("sub"), 120n], [sym("=="), sym("sub"), 152n], [sym("=="), sym("sub"), 176n], [sym("=="), sym("sub"), 200n]], [sym("let"), [[sym("ov"), sym("i64"), [sym("load"), sym("i64"), sym("pp"), 8n]]], [sym("if"), [sym("and"), [sym("!="), [sym("and"), sym("ov"), 7n], 0n], [sym("!="), sym("ov"), 7n]], [sym("let"), [[sym("nv"), sym("i64"), [sym("call"), "rt_gc_copy", sym("ov"), sym("from_s"), sym("from_e"), sym("to_ptr_slot")]]], [sym("if"), [sym("!="), sym("nv"), sym("ov")], [sym("store"), sym("i64"), sym("pp"), 8n, sym("nv")]]]]], [sym("if"), [sym("=="), sym("sub"), 32n], [sym("call-void"), "rt_gc_scan_range", [sym("+"), sym("p"), 32n], [sym("+"), sym("p"), sym("totb")], sym("from_s"), sym("from_e"), sym("to_ptr_slot")], [sym("if"), [sym("=="), sym("sub"), 104n], [sym("let"), [[sym("n"), sym("i64"), [sym("load"), sym("i64"), sym("pp"), 8n]]], [sym("call-void"), "rt_gc_scan_range", [sym("+"), sym("p"), 16n], [sym("+"), sym("p"), [sym("+"), 16n, [sym("shl"), sym("n"), 3n]]], sym("from_s"), sym("from_e"), sym("to_ptr_slot")]], [sym("if"), [sym("=="), sym("sub"), 168n], [sym("let"), [[sym("ov"), sym("i64"), [sym("load"), sym("i64"), sym("pp"), 16n]]], [sym("if"), [sym("and"), [sym("!="), [sym("and"), sym("ov"), 7n], 0n], [sym("!="), sym("ov"), 7n]], [sym("let"), [[sym("nv"), sym("i64"), [sym("call"), "rt_gc_copy", sym("ov"), sym("from_s"), sym("from_e"), sym("to_ptr_slot")]]], [sym("if"), [sym("!="), sym("nv"), sym("ov")], [sym("store"), sym("i64"), sym("pp"), 16n, sym("nv")]]]]], [sym("if"), [sym("=="), sym("sub"), 232n], [sym("call-void"), "rt_gc_scan_range", [sym("+"), sym("p"), 16n], [sym("+"), sym("p"), sym("totb")], sym("from_s"), sym("from_e"), sym("to_ptr_slot")]]]]]]], [sym("ret"), [sym("+"), sym("p"), sym("totb")]]]], [sym("routine"), "rt_gc_sweep_syms", [[sym("tc"), sym("i64")], [sym("from_s"), sym("i64")], [sym("from_e"), sym("i64")]], sym("->"), null, [sym("attrs"), sym("noguard")], [sym("let"), [[sym("prev_addr"), sym("i64"), [sym("+"), sym("tc"), 104n]], [sym("cur"), sym("i64"), [sym("tc-load"), sym("weak-sym-head")]]], [sym("while"), [sym("!="), sym("cur"), 0n], [sym("let"), [[sym("nxt"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("cur"), 24n]], 0n]]], [sym("if"), [sym("and"), [sym("u>="), sym("cur"), sym("from_s")], [sym("u<"), sym("cur"), sym("from_e")]], [sym("let"), [[sym("hdr"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0n]]], [sym("if"), [sym("!="), [sym("and"), sym("hdr"), 1n], 0n], [sym("let"), [[sym("moved"), sym("i64"), [sym("-"), sym("hdr"), 1n]]], [sym("store"), sym("i64"), [sym("i64->ptr"), sym("prev_addr")], 0n, sym("moved")], [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("moved"), 24n]], 0n, sym("nxt")], [sym("set!"), sym("prev_addr"), [sym("+"), sym("moved"), 24n]]], [sym("store"), sym("i64"), [sym("i64->ptr"), sym("prev_addr")], 0n, sym("nxt")]]], [sym("set!"), sym("prev_addr"), [sym("+"), sym("cur"), 24n]]], [sym("set!"), sym("cur"), sym("nxt")]]]]], [sym("routine"), "rt_gc_run", null, sym("->"), null, [sym("attrs"), sym("noguard")], [sym("let*"), [[sym("tc"), sym("i64"), [sym("tc-load"), sym("base")]], [sym("from_s"), sym("i64"), [sym("tc-load"), sym("nursery-start")]], [sym("from_e"), sym("i64"), [sym("tc-load"), sym("nursery-end")]], [sym("sz0"), sym("i64"), [sym("tc-load"), sym("nursery-size")]], [sym("sz"), sym("i64"), [sym("if"), [sym("=="), sym("sz0"), 0n], [sym("if"), [sym("u>"), sym("from_e"), sym("from_s")], [sym("-"), sym("from_e"), sym("from_s")], 65536n], sym("sz0")]], [sym("to_s"), sym("i64"), [sym("tc-load"), sym("old-alt-start")]], [sym("to_e"), sym("i64"), [sym("tc-load"), sym("old-alt-end")]]], [sym("if"), [sym("or"), [sym("=="), sym("to_s"), 0n], [sym("u<"), [sym("-"), sym("to_e"), sym("to_s")], sym("sz")]], [sym("progn"), [sym("if"), [sym("and"), [sym("!="), sym("to_s"), 0n], [sym("u>"), sym("to_e"), sym("to_s")]], [sym("sys-void"), sym("munmap"), sym("to_s"), [sym("-"), sym("to_e"), sym("to_s")]]], [sym("let"), [[sym("m"), sym("i64"), [sym("sys"), sym("mmap"), 0n, sym("sz"), 3n, 34n, -1n, 0n]]], [sym("if"), [sym("or"), [sym("<="), sym("m"), 0n], [sym("u>"), sym("m"), -4096n]], [sym("progn"), [sym("call-void"), "rt_gc_oom"], [sym("ret")]]], [sym("set!"), sym("to_s"), sym("m")], [sym("set!"), sym("to_e"), [sym("+"), sym("m"), sym("sz")]]]]], [sym("let"), [[sym("to_slot"), sym("i64"), [sym("+"), sym("tc"), 56n]]], [sym("store"), sym("i64"), [sym("i64->ptr"), sym("to_slot")], 0n, sym("to_s")], [sym("if"), [sym("!="), sym("from_s"), 0n], [sym("progn"), [sym("let"), [[sym("cur_fp"), sym("i64"), [sym("fp-get")]]], [sym("while"), [sym("and"), [sym("!="), sym("cur_fp"), 0n], [sym("=="), [sym("and"), sym("cur_fp"), 7n], 0n]], [sym("let"), [[sym("nslots"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("cur_fp"), 8n]], 0n]]], [sym("if"), [sym("and"), [sym(">"), sym("nslots"), 0n], [sym("<"), sym("nslots"), 65536n]], [sym("let"), [[sym("s_beg"), sym("i64"), [sym("-"), sym("cur_fp"), [sym("*"), [sym("+"), sym("nslots"), 1n], 8n]]], [sym("s_end"), sym("i64"), [sym("-"), sym("cur_fp"), 8n]]], [sym("call-void"), "rt_gc_scan_range", sym("s_beg"), sym("s_end"), sym("from_s"), sym("from_e"), sym("to_slot")]]]], [sym("set!"), sym("cur_fp"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur_fp")], 0n]]]], [sym("call-void"), "rt_gc_scan_range", [sym("+"), sym("tc"), 232n], [sym("+"), sym("tc"), 264n], sym("from_s"), sym("from_e"), sym("to_slot")], [sym("call-void"), "rt_gc_scan_range", [sym("+"), sym("tc"), 65480n], [sym("+"), sym("tc"), 65488n], sym("from_s"), sym("from_e"), sym("to_slot")], [sym("let"), [[sym("jrs"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 280n]], 0n]], [sym("jre"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 288n]], 0n]]], [sym("if"), [sym("and"), [sym("!="), sym("jrs"), 0n], [sym("u<"), sym("jrs"), sym("jre")]], [sym("call-void"), "rt_gc_scan_range", sym("jrs"), sym("jre"), sym("from_s"), sym("from_e"), sym("to_slot")]]], [sym("let"), [[sym("eargc"), sym("i64"), [sym("tc-load"), sym("extra-argc")]]], [sym("if"), [sym(">"), sym("eargc"), 0n], [sym("call-void"), "rt_gc_scan_range", [sym("+"), sym("tc"), 512n], [sym("+"), sym("tc"), [sym("+"), 512n, [sym("*"), sym("eargc"), 8n]]], sym("from_s"), sym("from_e"), sym("to_slot")]]], [sym("let"), [[sym("scan"), sym("i64"), sym("to_s")]], [sym("while"), [sym("u<"), sym("scan"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("to_slot")], 0n]], [sym("set!"), sym("scan"), [sym("call"), "rt_gc_scan_obj", sym("scan"), sym("from_s"), sym("from_e"), sym("to_slot")]]]], [sym("call-void"), "rt_gc_sweep_syms", sym("tc"), sym("from_s"), sym("from_e")]]], [sym("let"), [[sym("new_hp"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("to_slot")], 0n]]], [sym("tc-store"), sym("nursery-start"), sym("to_s")], [sym("tc-store"), sym("nursery-end"), sym("to_e")], [sym("tc-store"), sym("nursery-size"), [sym("-"), sym("to_e"), sym("to_s")]], [sym("tc-store"), sym("old-alt-start"), sym("from_s")], [sym("tc-store"), sym("old-alt-end"), sym("from_e")], [sym("tc-store"), sym("gc-minor-cnt"), [sym("+"), [sym("tc-load"), sym("gc-minor-cnt")], 1n]], [sym("tc-store"), sym("gc-bytes-live"), [sym("-"), sym("new_hp"), sym("to_s")]], [sym("hp-set"), sym("new_hp")], [sym("hl-set"), sym("to_e")]]]]], [sym("routine"), "rt_gc_grow_for", [[sym("nbytes"), sym("i64")]], sym("->"), null, [sym("attrs"), sym("noguard")], [sym("let*"), [[sym("cur_s"), sym("i64"), [sym("tc-load"), sym("nursery-start")]], [sym("cur_e"), sym("i64"), [sym("tc-load"), sym("nursery-end")]], [sym("cur_hp"), sym("i64"), [sym("hp-get")]], [sym("live"), sym("i64"), [sym("if"), [sym("and"), [sym("!="), sym("cur_s"), 0n], [sym("u>="), sym("cur_hp"), sym("cur_s")]], [sym("-"), sym("cur_hp"), sym("cur_s")], 0n]], [sym("need"), sym("i64"), [sym("+"), sym("live"), sym("nbytes")]], [sym("cur_sz"), sym("i64"), [sym("if"), [sym("and"), [sym("!="), sym("cur_s"), 0n], [sym("u>"), sym("cur_e"), sym("cur_s")]], [sym("-"), sym("cur_e"), sym("cur_s")], 65536n]], [sym("new_sz"), sym("i64"), [sym("if"), [sym("u<"), sym("cur_sz"), 65536n], 65536n, sym("cur_sz")]]], [sym("while"), [sym("u<"), sym("new_sz"), sym("need")], [sym("if"), [sym("u>="), sym("new_sz"), 2147483648n], [sym("progn"), [sym("call-void"), "rt_gc_oom"], [sym("ret")]]], [sym("set!"), sym("new_sz"), [sym("shl"), sym("new_sz"), 1n]]], [sym("let"), [[sym("alt_s"), sym("i64"), [sym("tc-load"), sym("old-alt-start")]], [sym("alt_e"), sym("i64"), [sym("tc-load"), sym("old-alt-end")]]], [sym("if"), [sym("and"), [sym("!="), sym("alt_s"), 0n], [sym("u>"), sym("alt_e"), sym("alt_s")]], [sym("progn"), [sym("sys-void"), sym("munmap"), sym("alt_s"), [sym("-"), sym("alt_e"), sym("alt_s")]], [sym("tc-store"), sym("old-alt-start"), 0n], [sym("tc-store"), sym("old-alt-end"), 0n]]]], [sym("let"), [[sym("m"), sym("i64"), [sym("sys"), sym("mmap"), 0n, sym("new_sz"), 3n, 34n, -1n, 0n]]], [sym("if"), [sym("or"), [sym("<="), sym("m"), 0n], [sym("u>"), sym("m"), -4096n]], [sym("progn"), [sym("call-void"), "rt_gc_oom"], [sym("ret")]]], [sym("if"), [sym("=="), sym("cur_s"), 0n], [sym("progn"), [sym("tc-store"), sym("nursery-start"), sym("m")], [sym("tc-store"), sym("nursery-end"), [sym("+"), sym("m"), sym("new_sz")]], [sym("tc-store"), sym("nursery-size"), sym("new_sz")], [sym("hp-set"), sym("m")], [sym("hl-set"), [sym("+"), sym("m"), sym("new_sz")]]], [sym("progn"), [sym("tc-store"), sym("old-alt-start"), sym("m")], [sym("tc-store"), sym("old-alt-end"), [sym("+"), sym("m"), sym("new_sz")]], [sym("call-void"), "rt_gc_entry"]]]]]]];
+}
+
+/** Returns M4a core fixnum/variadic arithmetic, bitwise fx* ops, comparisons, eq, and type predicate routines. */
+export function xaAirRtCoreNumRoutines(): unknown {
+  return [[sym("routine"), "rt_add2", [[sym("a"), sym("val")], [sym("b"), sym("val")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("let"), [[sym("wa"), sym("i64"), [sym("val->i64"), sym("a")]], [sym("wb"), sym("i64"), [sym("val->i64"), sym("b")]]], [sym("if"), [sym("!="), [sym("and"), [sym("or"), sym("wa"), sym("wb")], 7n], 0n], [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [null]]]], [sym("ret"), [sym("i64->val"), [sym("+"), sym("wa"), sym("wb")]]]]], [sym("routine"), "rt_sub2", [[sym("a"), sym("val")], [sym("b"), sym("val")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("let"), [[sym("wa"), sym("i64"), [sym("val->i64"), sym("a")]], [sym("wb"), sym("i64"), [sym("val->i64"), sym("b")]]], [sym("if"), [sym("!="), [sym("and"), [sym("or"), sym("wa"), sym("wb")], 7n], 0n], [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [null]]]], [sym("ret"), [sym("i64->val"), [sym("-"), sym("wa"), sym("wb")]]]]], [sym("routine"), "rt_mul2", [[sym("a"), sym("val")], [sym("b"), sym("val")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("let"), [[sym("wa"), sym("i64"), [sym("val->i64"), sym("a")]], [sym("wb"), sym("i64"), [sym("val->i64"), sym("b")]]], [sym("if"), [sym("!="), [sym("and"), [sym("or"), sym("wa"), sym("wb")], 7n], 0n], [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [null]]]], [sym("ret"), [sym("i64->val"), [sym("*"), [sym("sar"), sym("wa"), 3n], sym("wb")]]]]], [sym("routine"), "rt_div2", [[sym("a"), sym("val")], [sym("b"), sym("val")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("let"), [[sym("wa"), sym("i64"), [sym("val->i64"), sym("a")]], [sym("wb"), sym("i64"), [sym("val->i64"), sym("b")]]], [sym("if"), [sym("!="), [sym("and"), [sym("or"), sym("wa"), sym("wb")], 7n], 0n], [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [null]]]], [sym("if"), [sym("=="), sym("wb"), 0n], [sym("progn"), [sym("call-void"), "rt_div_zero"], [sym("ret"), [null]]]], [sym("let*"), [[sym("ax"), sym("i64"), [sym("sar"), sym("wa"), 3n]], [sym("bx"), sym("i64"), [sym("sar"), sym("wb"), 3n]], [sym("q"), sym("i64"), [sym("sdiv"), sym("ax"), sym("bx")]], [sym("r"), sym("i64"), [sym("srem"), sym("ax"), sym("bx")]]], [sym("if"), [sym("and"), [sym("!="), sym("r"), 0n], [sym("<"), [sym("xor"), sym("r"), sym("bx")], 0n]], [sym("set!"), sym("q"), [sym("-"), sym("q"), 1n]]], [sym("ret"), [sym("i64->val"), [sym("shl"), sym("q"), 3n]]]]]], [sym("routine"), "rt_mod2", [[sym("a"), sym("val")], [sym("b"), sym("val")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("let"), [[sym("wa"), sym("i64"), [sym("val->i64"), sym("a")]], [sym("wb"), sym("i64"), [sym("val->i64"), sym("b")]]], [sym("if"), [sym("!="), [sym("and"), [sym("or"), sym("wa"), sym("wb")], 7n], 0n], [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [null]]]], [sym("if"), [sym("=="), sym("wb"), 0n], [sym("progn"), [sym("call-void"), "rt_div_zero"], [sym("ret"), [null]]]], [sym("let*"), [[sym("ax"), sym("i64"), [sym("sar"), sym("wa"), 3n]], [sym("bx"), sym("i64"), [sym("sar"), sym("wb"), 3n]], [sym("r"), sym("i64"), [sym("srem"), sym("ax"), sym("bx")]]], [sym("if"), [sym("and"), [sym("!="), sym("r"), 0n], [sym("<"), [sym("xor"), sym("r"), sym("bx")], 0n]], [sym("set!"), sym("r"), [sym("+"), sym("r"), sym("bx")]]], [sym("ret"), [sym("i64->val"), [sym("shl"), sym("r"), 3n]]]]]], [sym("routine"), "rt_b_lt", [[sym("a"), sym("val")], [sym("b"), sym("val")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("let"), [[sym("wa"), sym("i64"), [sym("val->i64"), sym("a")]], [sym("wb"), sym("i64"), [sym("val->i64"), sym("b")]]], [sym("if"), [sym("!="), [sym("and"), [sym("or"), sym("wa"), sym("wb")], 7n], 0n], [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [null]]]], [sym("ret"), [sym("if"), [sym("<"), sym("wa"), sym("wb")], [sym("true")], [null]]]]], [sym("routine"), "rt_b_gt", [[sym("a"), sym("val")], [sym("b"), sym("val")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("let"), [[sym("wa"), sym("i64"), [sym("val->i64"), sym("a")]], [sym("wb"), sym("i64"), [sym("val->i64"), sym("b")]]], [sym("if"), [sym("!="), [sym("and"), [sym("or"), sym("wa"), sym("wb")], 7n], 0n], [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [null]]]], [sym("ret"), [sym("if"), [sym(">"), sym("wa"), sym("wb")], [sym("true")], [null]]]]], [sym("routine"), "rt_b_le", [[sym("a"), sym("val")], [sym("b"), sym("val")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("let"), [[sym("wa"), sym("i64"), [sym("val->i64"), sym("a")]], [sym("wb"), sym("i64"), [sym("val->i64"), sym("b")]]], [sym("if"), [sym("!="), [sym("and"), [sym("or"), sym("wa"), sym("wb")], 7n], 0n], [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [null]]]], [sym("ret"), [sym("if"), [sym("<="), sym("wa"), sym("wb")], [sym("true")], [null]]]]], [sym("routine"), "rt_b_ge", [[sym("a"), sym("val")], [sym("b"), sym("val")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("let"), [[sym("wa"), sym("i64"), [sym("val->i64"), sym("a")]], [sym("wb"), sym("i64"), [sym("val->i64"), sym("b")]]], [sym("if"), [sym("!="), [sym("and"), [sym("or"), sym("wa"), sym("wb")], 7n], 0n], [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [null]]]], [sym("ret"), [sym("if"), [sym(">="), sym("wa"), sym("wb")], [sym("true")], [null]]]]], [sym("routine"), "rt_b_num_eq", [[sym("a"), sym("val")], [sym("b"), sym("val")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("let"), [[sym("wa"), sym("i64"), [sym("val->i64"), sym("a")]], [sym("wb"), sym("i64"), [sym("val->i64"), sym("b")]]], [sym("if"), [sym("!="), [sym("and"), [sym("or"), sym("wa"), sym("wb")], 7n], 0n], [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [null]]]], [sym("ret"), [sym("if"), [sym("=="), sym("wa"), sym("wb")], [sym("true")], [null]]]]], [sym("routine"), "rt_b_fx_add", [[sym("a"), sym("val")], [sym("b"), sym("val")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("tailcall"), "rt_add2", sym("a"), sym("b")]], [sym("routine"), "rt_b_fx_sub", [[sym("a"), sym("val")], [sym("b"), sym("val")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("tailcall"), "rt_sub2", sym("a"), sym("b")]], [sym("routine"), "rt_b_fx_mul", [[sym("a"), sym("val")], [sym("b"), sym("val")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("tailcall"), "rt_mul2", sym("a"), sym("b")]], [sym("routine"), "rt_b_fx_div", [[sym("a"), sym("val")], [sym("b"), sym("val")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("tailcall"), "rt_div2", sym("a"), sym("b")]], [sym("routine"), "rt_b_fx_mod", [[sym("a"), sym("val")], [sym("b"), sym("val")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("tailcall"), "rt_mod2", sym("a"), sym("b")]], [sym("routine"), "rt_b_fx_lt", [[sym("a"), sym("val")], [sym("b"), sym("val")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("tailcall"), "rt_b_lt", sym("a"), sym("b")]], [sym("routine"), "rt_b_fx_gt", [[sym("a"), sym("val")], [sym("b"), sym("val")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("tailcall"), "rt_b_gt", sym("a"), sym("b")]], [sym("routine"), "rt_b_fx_le", [[sym("a"), sym("val")], [sym("b"), sym("val")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("tailcall"), "rt_b_le", sym("a"), sym("b")]], [sym("routine"), "rt_b_fx_ge", [[sym("a"), sym("val")], [sym("b"), sym("val")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("tailcall"), "rt_b_ge", sym("a"), sym("b")]], [sym("routine"), "rt_b_fx_eq", [[sym("a"), sym("val")], [sym("b"), sym("val")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("tailcall"), "rt_b_num_eq", sym("a"), sym("b")]], [sym("routine"), "rt_b_fxand", [[sym("a"), sym("val")], [sym("b"), sym("val")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("let"), [[sym("wa"), sym("i64"), [sym("val->i64"), sym("a")]], [sym("wb"), sym("i64"), [sym("val->i64"), sym("b")]]], [sym("if"), [sym("!="), [sym("and"), [sym("or"), sym("wa"), sym("wb")], 7n], 0n], [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [null]]]], [sym("ret"), [sym("i64->val"), [sym("and"), sym("wa"), sym("wb")]]]]], [sym("routine"), "rt_b_fxor", [[sym("a"), sym("val")], [sym("b"), sym("val")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("let"), [[sym("wa"), sym("i64"), [sym("val->i64"), sym("a")]], [sym("wb"), sym("i64"), [sym("val->i64"), sym("b")]]], [sym("if"), [sym("!="), [sym("and"), [sym("or"), sym("wa"), sym("wb")], 7n], 0n], [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [null]]]], [sym("ret"), [sym("i64->val"), [sym("or"), sym("wa"), sym("wb")]]]]], [sym("routine"), "rt_b_fxxor", [[sym("a"), sym("val")], [sym("b"), sym("val")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("let"), [[sym("wa"), sym("i64"), [sym("val->i64"), sym("a")]], [sym("wb"), sym("i64"), [sym("val->i64"), sym("b")]]], [sym("if"), [sym("!="), [sym("and"), [sym("or"), sym("wa"), sym("wb")], 7n], 0n], [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [null]]]], [sym("ret"), [sym("i64->val"), [sym("xor"), sym("wa"), sym("wb")]]]]], [sym("routine"), "rt_b_fxshl", [[sym("a"), sym("val")], [sym("b"), sym("val")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("let"), [[sym("wa"), sym("i64"), [sym("val->i64"), sym("a")]], [sym("wb"), sym("i64"), [sym("val->i64"), sym("b")]]], [sym("if"), [sym("!="), [sym("and"), [sym("or"), sym("wa"), sym("wb")], 7n], 0n], [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [null]]]], [sym("ret"), [sym("i64->val"), [sym("shl"), sym("wa"), [sym("sar"), sym("wb"), 3n]]]]]], [sym("routine"), "rt_b_fxshr", [[sym("a"), sym("val")], [sym("b"), sym("val")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("let"), [[sym("wa"), sym("i64"), [sym("val->i64"), sym("a")]], [sym("wb"), sym("i64"), [sym("val->i64"), sym("b")]]], [sym("if"), [sym("!="), [sym("and"), [sym("or"), sym("wa"), sym("wb")], 7n], 0n], [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [null]]]], [sym("ret"), [sym("i64->val"), [sym("shl"), [sym("sar"), [sym("sar"), sym("wa"), 3n], [sym("sar"), sym("wb"), 3n]], 3n]]]]], [sym("routine"), "rt_b_numberp", [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("let"), [[sym("tg"), sym("i64"), [sym("and"), [sym("val->i64"), sym("x")], 7n]]], [sym("ret"), [sym("if"), [sym("or"), [sym("=="), sym("tg"), 0n], [sym("=="), sym("tg"), 6n]], [sym("true")], [null]]]]], [sym("routine"), "rt_b_null", [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard"), [sym("entry"), "rt_b_not"]], [sym("ret"), [sym("if"), [sym("=="), [sym("val->i64"), sym("x")], 7n], [sym("true")], [null]]]], [sym("routine"), "rt_b_pairp", [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("ret"), [sym("if"), [sym("=="), [sym("and"), [sym("val->i64"), sym("x")], 7n], 1n], [sym("true")], [null]]]], [sym("routine"), "rt_b_symbolp", [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("ret"), [sym("if"), [sym("=="), [sym("and"), [sym("val->i64"), sym("x")], 7n], 3n], [sym("true")], [null]]]], [sym("routine"), "rt_b_stringp", [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("ret"), [sym("if"), [sym("=="), [sym("and"), [sym("val->i64"), sym("x")], 7n], 2n], [sym("true")], [null]]]], [sym("routine"), "rt_b_functionp", [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("ret"), [sym("if"), [sym("=="), [sym("and"), [sym("val->i64"), sym("x")], 7n], 4n], [sym("true")], [null]]]], [sym("routine"), "rt_b_vecp", [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("let"), [[sym("w"), sym("i64"), [sym("val->i64"), sym("x")]]], [sym("if"), [sym("!="), [sym("and"), sym("w"), 7n], 5n], [sym("ret"), [null]]], [sym("let"), [[sym("sub"), sym("i64"), [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("w"), 5n]], 0n], 248n]]], [sym("ret"), [sym("if"), [sym("or"), [sym("=="), sym("sub"), 104n], [sym("=="), sym("sub"), 120n], [sym("=="), sym("sub"), 152n]], [sym("true")], [null]]]]]], [sym("routine"), "rt_b_eq", [[sym("a"), sym("val")], [sym("b"), sym("val")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("ret"), [sym("if"), [sym("=="), [sym("val->i64"), sym("a")], [sym("val->i64"), sym("b")]], [sym("true")], [null]]]], [sym("routine"), "rt_variadic_arg", [[sym("args"), sym("val")], [sym("argv"), sym("i64")], [sym("i"), sym("i64")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("if"), [sym("=="), [sym("val->i64"), sym("args")], 7n], [sym("ret"), [sym("loadx"), sym("val"), [sym("i64->ptr"), sym("argv")], sym("i"), 8n, 0n]]], [sym("ret"), [sym("loadx"), sym("val"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("args")], 5n]], sym("i"), 8n, 16n]]], [sym("routine"), "rt_b_add", [[sym("argc"), sym("i64")], [sym("argv"), sym("ptr")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("tailcall"), "rt_variadic_add", [null], sym("argc"), [sym("ptr->i64"), sym("argv")]]], [sym("routine"), "rt_variadic_add", [[sym("args"), sym("val")], [sym("argc"), sym("i64")], [sym("argv"), sym("i64")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("let"), [[sym("av"), sym("i64"), sym("argv")], [sym("acc"), sym("val"), [sym("i64->val"), 0n]], [sym("i"), sym("i64"), 0n]], [sym("while"), [sym("<"), sym("i"), sym("argc")], [sym("let"), [[sym("elem"), sym("val"), [sym("call"), "rt_variadic_arg", sym("args"), sym("av"), sym("i")]]], [sym("set!"), sym("acc"), [sym("call"), "rt_add2", sym("acc"), sym("elem")]], [sym("set!"), sym("i"), [sym("+"), sym("i"), 1n]]]], [sym("ret"), sym("acc")]]], [sym("routine"), "rt_b_mul", [[sym("argc"), sym("i64")], [sym("argv"), sym("ptr")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("tailcall"), "rt_variadic_mul", [null], sym("argc"), [sym("ptr->i64"), sym("argv")]]], [sym("routine"), "rt_variadic_mul", [[sym("args"), sym("val")], [sym("argc"), sym("i64")], [sym("argv"), sym("i64")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("let"), [[sym("av"), sym("i64"), sym("argv")], [sym("acc"), sym("val"), [sym("i64->val"), 8n]], [sym("i"), sym("i64"), 0n]], [sym("while"), [sym("<"), sym("i"), sym("argc")], [sym("let"), [[sym("elem"), sym("val"), [sym("call"), "rt_variadic_arg", sym("args"), sym("av"), sym("i")]]], [sym("set!"), sym("acc"), [sym("call"), "rt_mul2", sym("acc"), sym("elem")]], [sym("set!"), sym("i"), [sym("+"), sym("i"), 1n]]]], [sym("ret"), sym("acc")]]], [sym("routine"), "rt_b_sub", [[sym("argc"), sym("i64")], [sym("argv"), sym("ptr")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("if"), [sym("<"), sym("argc"), 1n], [sym("progn"), [sym("call-void"), "rt_err_arity"], [sym("ret"), [null]]]], [sym("let*"), [[sym("av"), sym("i64"), [sym("ptr->i64"), sym("argv")]], [sym("first"), sym("val"), [sym("loadx"), sym("val"), [sym("i64->ptr"), sym("av")], 0n, 8n, 0n]]], [sym("if"), [sym("=="), sym("argc"), 1n], [sym("tailcall"), "rt_sub2", [sym("i64->val"), 0n], sym("first")]], [sym("let"), [[sym("acc"), sym("val"), sym("first")], [sym("i"), sym("i64"), 1n]], [sym("while"), [sym("<"), sym("i"), sym("argc")], [sym("let"), [[sym("elem"), sym("val"), [sym("loadx"), sym("val"), [sym("i64->ptr"), sym("av")], sym("i"), 8n, 0n]]], [sym("set!"), sym("acc"), [sym("call"), "rt_sub2", sym("acc"), sym("elem")]], [sym("set!"), sym("i"), [sym("+"), sym("i"), 1n]]]], [sym("ret"), sym("acc")]]]]];
+}
+
+/** Returns M4a core pair/list routines (cons, car, cdr, length, nth, elt, reverse, list, append, equal). */
+export function xaAirRtCoreListRoutines(): unknown {
+  return [[sym("routine"), "rt_cons_slow", [[sym("a"), sym("val")], [sym("b"), sym("val")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("let*"), [[sym("p"), sym("i64"), [sym("call"), "rt_alloc", 24n]], [sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("p")]]], [sym("store"), sym("i64"), sym("pp"), 0n, 6152n], [sym("store"), sym("val"), sym("pp"), 8n, sym("a")], [sym("store"), sym("val"), sym("pp"), 16n, sym("b")], [sym("ret"), [sym("i64->val"), [sym("or"), sym("p"), 1n]]]]], [sym("routine"), "rt_b_cons", [[sym("a"), sym("val")], [sym("b"), sym("val")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("let*"), [[sym("cur"), sym("i64"), [sym("hp-get")]], [sym("lim"), sym("i64"), [sym("hl-get")]], [sym("nxt"), sym("i64"), [sym("+"), sym("cur"), 24n]]], [sym("if"), [sym("and"), [sym("u>="), sym("nxt"), sym("cur")], [sym("u<="), sym("nxt"), sym("lim")]], [sym("progn"), [sym("hp-set"), sym("nxt")], [sym("let"), [[sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("cur")]]], [sym("store"), sym("i64"), sym("pp"), 0n, 6152n], [sym("store"), sym("val"), sym("pp"), 8n, sym("a")], [sym("store"), sym("val"), sym("pp"), 16n, sym("b")], [sym("ret"), [sym("i64->val"), [sym("or"), sym("cur"), 1n]]]]], [sym("tailcall"), "rt_cons_slow", sym("a"), sym("b")]]]], [sym("routine"), "rt_b_car", [[sym("p"), sym("val")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("let"), [[sym("w"), sym("i64"), [sym("val->i64"), sym("p")]]], [sym("if"), [sym("=="), sym("w"), 7n], [sym("ret"), [null]]], [sym("if"), [sym("!="), [sym("and"), sym("w"), 7n], 1n], [sym("tailcall"), "rt_err_pair_val"]], [sym("ret"), [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), sym("w"), 1n]], 8n]]]], [sym("routine"), "rt_b_cdr", [[sym("p"), sym("val")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("let"), [[sym("w"), sym("i64"), [sym("val->i64"), sym("p")]]], [sym("if"), [sym("=="), sym("w"), 7n], [sym("ret"), [null]]], [sym("if"), [sym("!="), [sym("and"), sym("w"), 7n], 1n], [sym("tailcall"), "rt_err_pair_val"]], [sym("ret"), [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), sym("w"), 1n]], 16n]]]], [sym("routine"), "rt_b_length", [[sym("v"), sym("val")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("let*"), [[sym("w"), sym("i64"), [sym("val->i64"), sym("v")]], [sym("tg"), sym("i64"), [sym("and"), sym("w"), 7n]]], [sym("if"), [sym("=="), sym("tg"), 2n], [sym("ret"), [sym("fix-word"), [sym("shl"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("w"), 2n]], 8n], 3n]]]], [sym("if"), [sym("=="), sym("tg"), 5n], [sym("let*"), [[sym("hdr"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("w"), 5n]], 0n]], [sym("sub"), sym("i64"), [sym("and"), sym("hdr"), 248n]]], [sym("if"), [sym("=="), sym("sub"), 104n], [sym("ret"), [sym("fix-word"), [sym("shl"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("w"), 5n]], 8n], 3n]]]], [sym("if"), [sym("or"), [sym("=="), sym("sub"), 120n], [sym("=="), sym("sub"), 152n]], [sym("ret"), [sym("fix-word"), [sym("-"), [sym("shr"), sym("hdr"), 8n], 8n]]]]]], [sym("let"), [[sym("cur"), sym("i64"), sym("w")], [sym("cnt"), sym("i64"), 0n]], [sym("while"), [sym("=="), [sym("and"), sym("cur"), 7n], 1n], [sym("set!"), sym("cnt"), [sym("+"), sym("cnt"), 1n]], [sym("set!"), sym("cur"), [sym("val->i64"), [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), sym("cur"), 1n]], 16n]]]], [sym("ret"), [sym("fix-word"), [sym("shl"), sym("cnt"), 3n]]]]]], [sym("routine"), "rt_b_nth", [[sym("idx"), sym("val")], [sym("lst"), sym("val")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("let"), [[sym("wi"), sym("i64"), [sym("val->i64"), sym("idx")]]], [sym("if"), [sym("!="), [sym("and"), sym("wi"), 7n], 0n], [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [null]]]], [sym("let"), [[sym("i"), sym("i64"), [sym("sar"), sym("wi"), 3n]], [sym("cur"), sym("i64"), [sym("val->i64"), sym("lst")]]], [sym("if"), [sym("<"), sym("i"), 0n], [sym("ret"), [null]]], [sym("while"), [sym("and"), [sym(">"), sym("i"), 0n], [sym("=="), [sym("and"), sym("cur"), 7n], 1n]], [sym("set!"), sym("cur"), [sym("val->i64"), [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), sym("cur"), 1n]], 16n]]], [sym("set!"), sym("i"), [sym("-"), sym("i"), 1n]]], [sym("if"), [sym("=="), [sym("and"), sym("cur"), 7n], 1n], [sym("ret"), [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), sym("cur"), 1n]], 8n]], [sym("ret"), [null]]]]]], [sym("routine"), "rt_b_elt", [[sym("col"), sym("val")], [sym("idx"), sym("val")]], sym("->"), [sym("val")], [sym("if"), [sym("!="), [sym("and"), [sym("val->i64"), sym("idx")], 7n], 0n], [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [null]]]], [sym("let*"), [[sym("w"), sym("i64"), [sym("val->i64"), sym("col")]], [sym("tg"), sym("i64"), [sym("and"), sym("w"), 7n]]], [sym("if"), [sym("=="), sym("tg"), 2n], [sym("tailcall"), "rt_b_string_ref", sym("col"), sym("idx")]], [sym("if"), [sym("=="), sym("tg"), 5n], [sym("let"), [[sym("hdr"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("w"), 5n]], 0n]]], [sym("if"), [sym("=="), [sym("and"), sym("hdr"), 248n], 104n], [sym("tailcall"), "rt_b_vec_ref", sym("col"), sym("idx")]]]], [sym("tailcall"), "rt_b_nth", sym("idx"), sym("col")]]], [sym("routine"), "rt_reverse_slow", [[sym("lst"), sym("val")]], sym("->"), [sym("val")], [sym("let"), [[sym("cur"), sym("val"), sym("lst")], [sym("acc"), sym("val"), [null]]], [sym("while"), [sym("=="), [sym("and"), [sym("val->i64"), sym("cur")], 7n], 1n], [sym("let"), [[sym("hd"), sym("val"), [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("cur")], 1n]], 8n]], [sym("tl"), sym("val"), [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("cur")], 1n]], 16n]]], [sym("set!"), sym("acc"), [sym("call"), "rt_b_cons", sym("hd"), sym("acc")]], [sym("set!"), sym("cur"), sym("tl")]]], [sym("ret"), sym("acc")]]], [sym("routine"), "rt_b_reverse", [[sym("lst"), sym("val")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("if"), [sym("=="), [sym("tc-load"), sym("sandbox")], 2n], [sym("tailcall"), "rt_reverse_slow", sym("lst")]], [sym("let"), [[sym("c1"), sym("i64"), [sym("val->i64"), sym("lst")]], [sym("n"), sym("i64"), 0n]], [sym("while"), [sym("and"), [sym("=="), [sym("and"), sym("c1"), 7n], 1n], [sym("<="), sym("n"), 33554432n]], [sym("set!"), sym("n"), [sym("+"), sym("n"), 1n]], [sym("set!"), sym("c1"), [sym("val->i64"), [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), sym("c1"), 1n]], 16n]]]], [sym("if"), [sym("=="), sym("n"), 0n], [sym("ret"), [null]]], [sym("if"), [sym("<="), sym("n"), 33554432n], [sym("let*"), [[sym("totb"), sym("i64"), [sym("*"), sym("n"), 24n]], [sym("hp0"), sym("i64"), [sym("hp-get")]], [sym("lim"), sym("i64"), [sym("hl-get")]], [sym("nxt"), sym("i64"), [sym("+"), sym("hp0"), sym("totb")]]], [sym("if"), [sym("and"), [sym("u>="), sym("nxt"), sym("hp0")], [sym("u<="), sym("nxt"), sym("lim")]], [sym("progn"), [sym("hp-set"), sym("nxt")], [sym("let"), [[sym("c2"), sym("i64"), [sym("val->i64"), sym("lst")]], [sym("acc"), sym("val"), [null]], [sym("wp"), sym("i64"), sym("hp0")]], [sym("while"), [sym("u<"), sym("wp"), sym("nxt")], [sym("let*"), [[sym("cp"), sym("ptr"), [sym("i64->ptr"), [sym("-"), sym("c2"), 1n]]], [sym("hd"), sym("val"), [sym("load"), sym("val"), sym("cp"), 8n]], [sym("tl"), sym("i64"), [sym("val->i64"), [sym("load"), sym("val"), sym("cp"), 16n]]], [sym("wpp"), sym("ptr"), [sym("i64->ptr"), sym("wp")]]], [sym("store"), sym("i64"), sym("wpp"), 0n, 6152n], [sym("store"), sym("val"), sym("wpp"), 8n, sym("hd")], [sym("store"), sym("val"), sym("wpp"), 16n, sym("acc")], [sym("set!"), sym("acc"), [sym("i64->val"), [sym("or"), sym("wp"), 1n]]], [sym("set!"), sym("wp"), [sym("+"), sym("wp"), 24n]], [sym("set!"), sym("c2"), sym("tl")]]], [sym("ret"), sym("acc")]]]]]], [sym("tailcall"), "rt_reverse_slow", sym("lst")]]], [sym("routine"), "rt_b_list", [[sym("argc"), sym("i64")], [sym("argv"), sym("ptr")]], sym("->"), [sym("val")], [sym("tailcall"), "rt_variadic_list", [null], sym("argc"), [sym("ptr->i64"), sym("argv")]]], [sym("routine"), "rt_variadic_list", [[sym("args"), sym("val")], [sym("argc"), sym("i64")], [sym("argv"), sym("i64")]], sym("->"), [sym("val")], [sym("let"), [[sym("av"), sym("i64"), sym("argv")], [sym("acc"), sym("val"), [null]], [sym("i"), sym("i64"), [sym("-"), sym("argc"), 1n]]], [sym("while"), [sym(">="), sym("i"), 0n], [sym("let"), [[sym("elem"), sym("val"), [sym("call"), "rt_variadic_arg", sym("args"), sym("av"), sym("i")]]], [sym("set!"), sym("acc"), [sym("call"), "rt_b_cons", sym("elem"), sym("acc")]], [sym("set!"), sym("i"), [sym("-"), sym("i"), 1n]]]], [sym("ret"), sym("acc")]]], [sym("routine"), "rt_b_append", [[sym("argc"), sym("i64")], [sym("argv"), sym("ptr")]], sym("->"), [sym("val")], [sym("tailcall"), "rt_variadic_append", [null], sym("argc"), [sym("ptr->i64"), sym("argv")]]], [sym("routine"), "rt_variadic_append", [[sym("args"), sym("val")], [sym("argc"), sym("i64")], [sym("argv"), sym("i64")]], sym("->"), [sym("val")], [sym("if"), [sym("<="), sym("argc"), 0n], [sym("ret"), [null]]], [sym("if"), [sym("=="), sym("argc"), 1n], [sym("ret"), [sym("call"), "rt_variadic_arg", sym("args"), sym("argv"), 0n]]], [sym("let"), [[sym("av"), sym("i64"), sym("argv")], [sym("lim"), sym("i64"), [sym("-"), sym("argc"), 1n]]], [sym("if"), [sym("and"), [sym("=="), [sym("val->i64"), sym("args")], 7n], [sym("!="), [sym("tc-load"), sym("sandbox")], 2n]], [sym("let"), [[sym("n"), sym("i64"), 0n], [sym("i0"), sym("i64"), 0n]], [sym("while"), [sym("and"), [sym("<"), sym("i0"), sym("lim")], [sym("<="), sym("n"), 33554432n]], [sym("let"), [[sym("c0"), sym("i64"), [sym("val->i64"), [sym("loadx"), sym("val"), [sym("i64->ptr"), sym("av")], sym("i0"), 8n, 0n]]]], [sym("while"), [sym("and"), [sym("=="), [sym("and"), sym("c0"), 7n], 1n], [sym("<="), sym("n"), 33554432n]], [sym("set!"), sym("n"), [sym("+"), sym("n"), 1n]], [sym("set!"), sym("c0"), [sym("val->i64"), [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), sym("c0"), 1n]], 16n]]]]], [sym("set!"), sym("i0"), [sym("+"), sym("i0"), 1n]]], [sym("if"), [sym("=="), sym("n"), 0n], [sym("ret"), [sym("loadx"), sym("val"), [sym("i64->ptr"), sym("av")], sym("lim"), 8n, 0n]]], [sym("if"), [sym("<="), sym("n"), 33554432n], [sym("let*"), [[sym("totb"), sym("i64"), [sym("*"), sym("n"), 24n]], [sym("hp0"), sym("i64"), [sym("hp-get")]], [sym("hlim"), sym("i64"), [sym("hl-get")]], [sym("nxt"), sym("i64"), [sym("+"), sym("hp0"), sym("totb")]]], [sym("if"), [sym("and"), [sym("u>="), sym("nxt"), sym("hp0")], [sym("u<="), sym("nxt"), sym("hlim")]], [sym("progn"), [sym("hp-set"), sym("nxt")], [sym("let"), [[sym("wp"), sym("i64"), sym("hp0")], [sym("i1"), sym("i64"), 0n]], [sym("while"), [sym("<"), sym("i1"), sym("lim")], [sym("let"), [[sym("c1"), sym("i64"), [sym("val->i64"), [sym("loadx"), sym("val"), [sym("i64->ptr"), sym("av")], sym("i1"), 8n, 0n]]]], [sym("while"), [sym("=="), [sym("and"), sym("c1"), 7n], 1n], [sym("let*"), [[sym("cp"), sym("ptr"), [sym("i64->ptr"), [sym("-"), sym("c1"), 1n]]], [sym("hd"), sym("val"), [sym("load"), sym("val"), sym("cp"), 8n]], [sym("tl"), sym("i64"), [sym("val->i64"), [sym("load"), sym("val"), sym("cp"), 16n]]], [sym("wpp"), sym("ptr"), [sym("i64->ptr"), sym("wp")]], [sym("nwp"), sym("i64"), [sym("+"), sym("wp"), 24n]]], [sym("store"), sym("i64"), sym("wpp"), 0n, 6152n], [sym("store"), sym("val"), sym("wpp"), 8n, sym("hd")], [sym("store"), sym("val"), sym("wpp"), 16n, [sym("i64->val"), [sym("or"), sym("nwp"), 1n]]], [sym("set!"), sym("wp"), sym("nwp")], [sym("set!"), sym("c1"), sym("tl")]]]], [sym("set!"), sym("i1"), [sym("+"), sym("i1"), 1n]]], [sym("store"), sym("val"), [sym("i64->ptr"), [sym("-"), sym("wp"), 24n]], 16n, [sym("loadx"), sym("val"), [sym("i64->ptr"), sym("av")], sym("lim"), 8n, 0n]], [sym("ret"), [sym("i64->val"), [sym("or"), sym("hp0"), 1n]]]]]]]]]], [sym("let"), [[sym("head"), sym("val"), [null]], [sym("tail"), sym("val"), [null]], [sym("i"), sym("i64"), 0n]], [sym("if"), [sym("!="), [sym("val->i64"), sym("args")], 7n], [sym("let"), [[sym("j"), sym("i64"), [sym("-"), sym("lim"), 1n]]], [sym("while"), [sym(">="), sym("j"), 0n], [sym("let"), [[sym("arg"), sym("val"), [sym("call"), "rt_variadic_arg", sym("args"), sym("av"), sym("j")]]], [sym("if"), [sym("and"), [sym("!="), [sym("val->i64"), sym("arg")], 7n], [sym("!="), [sym("and"), [sym("val->i64"), sym("arg")], 7n], 1n]], [sym("progn"), [sym("call-void"), "rt_fatal_str", [sym("call"), "rt_str_append2", [sym("call"), "rt_str_append2", [sym("data"), "rt_d_msg_append_arg"], [sym("call"), "rt_type_name", sym("arg")]], [sym("data"), "rt_d_nl"]]], [sym("ret"), [null]]]]], [sym("set!"), sym("j"), [sym("-"), sym("j"), 1n]]]]], [sym("while"), [sym("<"), sym("i"), sym("lim")], [sym("let"), [[sym("cur"), sym("val"), [sym("call"), "rt_variadic_arg", sym("args"), sym("av"), sym("i")]]], [sym("while"), [sym("=="), [sym("and"), [sym("val->i64"), sym("cur")], 7n], 1n], [sym("let*"), [[sym("cp"), sym("i64"), [sym("-"), [sym("val->i64"), sym("cur")], 1n]], [sym("hd"), sym("val"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("cp")], 8n]], [sym("nxt"), sym("val"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("cp")], 16n]], [sym("node"), sym("val"), [sym("call"), "rt_b_cons", sym("hd"), [null]]]], [sym("if"), [sym("=="), [sym("val->i64"), sym("tail")], 7n], [sym("progn"), [sym("set!"), sym("head"), sym("node")], [sym("set!"), sym("tail"), sym("node")]], [sym("let"), [[sym("slot"), sym("i64"), [sym("+"), [sym("-"), [sym("val->i64"), sym("tail")], 1n], 16n]]], [sym("store"), sym("val"), [sym("i64->ptr"), sym("slot")], 0n, sym("node")], [sym("call-void"), "rt_rem_slot", sym("slot"), [sym("val->i64"), sym("node")]], [sym("set!"), sym("tail"), sym("node")]]], [sym("set!"), sym("cur"), sym("nxt")]]]], [sym("set!"), sym("i"), [sym("+"), sym("i"), 1n]]], [sym("let"), [[sym("last"), sym("val"), [sym("call"), "rt_variadic_arg", sym("args"), sym("av"), sym("lim")]]], [sym("if"), [sym("=="), [sym("val->i64"), sym("tail")], 7n], [sym("ret"), sym("last")], [sym("let"), [[sym("slot"), sym("i64"), [sym("+"), [sym("-"), [sym("val->i64"), sym("tail")], 1n], 16n]]], [sym("store"), sym("val"), [sym("i64->ptr"), sym("slot")], 0n, sym("last")], [sym("call-void"), "rt_rem_slot", sym("slot"), [sym("val->i64"), sym("last")]], [sym("ret"), sym("head")]]]]]]], [sym("routine"), "rt_equal_bool", [[sym("a"), sym("val")], [sym("b"), sym("val")]], sym("->"), [sym("i64")], [sym("let"), [[sym("ca"), sym("val"), sym("a")], [sym("cb"), sym("val"), sym("b")]], [sym("while"), [sym("=="), 1n, 1n], [sym("let"), [[sym("wa"), sym("i64"), [sym("val->i64"), sym("ca")]], [sym("wb"), sym("i64"), [sym("val->i64"), sym("cb")]]], [sym("if"), [sym("=="), sym("wa"), sym("wb")], [sym("ret"), 1n]], [sym("let"), [[sym("ta"), sym("i64"), [sym("and"), sym("wa"), 7n]], [sym("tb"), sym("i64"), [sym("and"), sym("wb"), 7n]]], [sym("if"), [sym("!="), sym("ta"), sym("tb")], [sym("ret"), 0n]], [sym("if"), [sym("=="), sym("ta"), 2n], [sym("let*"), [[sym("oa"), sym("i64"), [sym("-"), sym("wa"), 2n]], [sym("ob"), sym("i64"), [sym("-"), sym("wb"), 2n]], [sym("la"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("oa")], 8n]], [sym("lb"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ob")], 8n]]], [sym("if"), [sym("!="), sym("la"), sym("lb")], [sym("ret"), 0n]], [sym("let"), [[sym("k"), sym("i64"), 0n]], [sym("while"), [sym("<"), sym("k"), sym("la")], [sym("let"), [[sym("ba"), sym("i8"), [sym("load"), sym("i8"), [sym("i64->ptr"), [sym("+"), sym("oa"), 16n]], sym("k")]], [sym("bb"), sym("i8"), [sym("load"), sym("i8"), [sym("i64->ptr"), [sym("+"), sym("ob"), 16n]], sym("k")]]], [sym("if"), [sym("!="), [sym("zext"), sym("i64"), sym("ba")], [sym("zext"), sym("i64"), sym("bb")]], [sym("ret"), 0n]], [sym("set!"), sym("k"), [sym("+"), sym("k"), 1n]]]]], [sym("ret"), 1n]]], [sym("if"), [sym("=="), sym("ta"), 3n], [sym("let"), [[sym("sa"), sym("val"), [sym("call"), "rt_b_symbol_to_string", sym("ca")]], [sym("sb"), sym("val"), [sym("call"), "rt_b_symbol_to_string", sym("cb")]]], [sym("tailcall"), "rt_equal_bool", sym("sa"), sym("sb")]]], [sym("if"), [sym("=="), sym("ta"), 1n], [sym("let*"), [[sym("ha"), sym("val"), [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), sym("wa"), 1n]], 8n]], [sym("hb"), sym("val"), [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), sym("wb"), 1n]], 8n]]], [sym("if"), [sym("=="), [sym("call"), "rt_equal_bool", sym("ha"), sym("hb")], 0n], [sym("ret"), 0n]], [sym("set!"), sym("ca"), [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("ca")], 1n]], 16n]], [sym("set!"), sym("cb"), [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("cb")], 1n]], 16n]], [sym("continue")]]], [sym("if"), [sym("=="), sym("ta"), 5n], [sym("let*"), [[sym("ha"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wa"), 5n]], 0n]], [sym("hb"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wb"), 5n]], 0n]]], [sym("if"), [sym("or"), [sym("!="), [sym("and"), sym("ha"), 248n], 104n], [sym("!="), [sym("and"), sym("hb"), 248n], 104n]], [sym("ret"), 0n]], [sym("let"), [[sym("la"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wa"), 5n]], 8n]], [sym("lb"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wb"), 5n]], 8n]]], [sym("if"), [sym("!="), sym("la"), sym("lb")], [sym("ret"), 0n]], [sym("let"), [[sym("k"), sym("i64"), 0n]], [sym("while"), [sym("<"), sym("k"), sym("la")], [sym("let"), [[sym("ea"), sym("val"), [sym("loadx"), sym("val"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("ca")], 5n]], sym("k"), 8n, 16n]], [sym("eb"), sym("val"), [sym("loadx"), sym("val"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("cb")], 5n]], sym("k"), 8n, 16n]]], [sym("if"), [sym("=="), [sym("call"), "rt_equal_bool", sym("ea"), sym("eb")], 0n], [sym("ret"), 0n]], [sym("set!"), sym("k"), [sym("+"), sym("k"), 1n]]]]], [sym("ret"), 1n]]]], [sym("ret"), 0n]]]], [sym("ret"), 0n]]], [sym("routine"), "rt_b_equal", [[sym("a"), sym("val")], [sym("b"), sym("val")]], sym("->"), [sym("val")], [sym("ret"), [sym("if"), [sym("!="), [sym("call"), "rt_equal_bool", sym("a"), sym("b")], 0n], [sym("true")], [null]]]]];
+}
+
+/** Returns M4a core string allocation, indexing, concatenation, downcasing, symbol interning, and number/string conversions. */
+export function xaAirRtCoreStrRoutines(): unknown {
+  return [[sym("routine"), "rt_str_alloc_slow", [[sym("nbytes"), sym("i64")], [sym("totb"), sym("i64")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("let*"), [[sym("p"), sym("i64"), [sym("call"), "rt_alloc", sym("totb")]], [sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("p")]]], [sym("store"), sym("i64"), sym("pp"), 0n, [sym("or"), [sym("shl"), sym("totb"), 8n], 16n]], [sym("store"), sym("i64"), sym("pp"), 8n, sym("nbytes")], [sym("store"), sym("i8"), sym("pp"), [sym("+"), 16n, sym("nbytes")], [sym("trunc"), sym("i8"), 0n]], [sym("ret"), [sym("i64->val"), [sym("or"), sym("p"), 2n]]]]], [sym("routine"), "rt_str_alloc", [[sym("nbytes"), sym("i64")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("if"), [sym("u>"), [sym("-"), sym("nbytes"), 1n], 67108863n], [sym("if"), [sym("=="), sym("nbytes"), 0n], [sym("ret"), [sym("data"), "rt_d_empty"]], [sym("tailcall"), "rt_prim_oob_val"]]], [sym("let*"), [[sym("totb"), sym("i64"), [sym("and"), [sym("+"), sym("nbytes"), 24n], -8n]], [sym("cur"), sym("i64"), [sym("hp-get")]], [sym("lim"), sym("i64"), [sym("hl-get")]], [sym("nxt"), sym("i64"), [sym("+"), sym("cur"), sym("totb")]]], [sym("if"), [sym("and"), [sym("u>="), sym("nxt"), sym("cur")], [sym("u<="), sym("nxt"), sym("lim")]], [sym("progn"), [sym("hp-set"), sym("nxt")], [sym("let"), [[sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("cur")]]], [sym("store"), sym("i64"), sym("pp"), 0n, [sym("or"), [sym("shl"), sym("totb"), 8n], 16n]], [sym("store"), sym("i64"), sym("pp"), 8n, sym("nbytes")], [sym("store"), sym("i8"), sym("pp"), [sym("+"), 16n, sym("nbytes")], [sym("trunc"), sym("i8"), 0n]], [sym("ret"), [sym("i64->val"), [sym("or"), sym("cur"), 2n]]]]], [sym("tailcall"), "rt_str_alloc_slow", sym("nbytes"), sym("totb")]]]], [sym("routine"), "rt_b_string_length", [[sym("s"), sym("val")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("let"), [[sym("w"), sym("i64"), [sym("val->i64"), sym("s")]]], [sym("if"), [sym("!="), [sym("and"), sym("w"), 7n], 2n], [sym("progn"), [sym("call-void"), "rt_err_not_str"], [sym("ret"), [null]]]], [sym("ret"), [sym("fix-word"), [sym("shl"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("w"), 2n]], 8n], 3n]]]]], [sym("routine"), "rt_b_char_code_at", [[sym("s"), sym("val")], [sym("idx"), sym("val")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("let"), [[sym("ws"), sym("i64"), [sym("val->i64"), sym("s")]], [sym("wi"), sym("i64"), [sym("val->i64"), sym("idx")]]], [sym("if"), [sym("!="), [sym("and"), sym("ws"), 7n], 2n], [sym("progn"), [sym("call-void"), "rt_err_not_str"], [sym("ret"), [null]]]], [sym("if"), [sym("!="), [sym("and"), sym("wi"), 7n], 0n], [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [null]]]], [sym("let*"), [[sym("slen"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("ws"), 2n]], 8n]], [sym("i"), sym("i64"), [sym("sar"), sym("wi"), 3n]]], [sym("if"), [sym("<"), sym("i"), 0n], [sym("set!"), sym("i"), [sym("+"), sym("i"), sym("slen")]]], [sym("if"), [sym("or"), [sym("<"), sym("i"), 0n], [sym(">="), sym("i"), sym("slen")]], [sym("progn"), [sym("call-void"), "rt_prim_oob"], [sym("ret"), [null]]]], [sym("let"), [[sym("b"), sym("i8"), [sym("load"), sym("i8"), [sym("i64->ptr"), [sym("-"), sym("ws"), 2n]], [sym("+"), 16n, sym("i")]]]], [sym("ret"), [sym("fix-word"), [sym("shl"), [sym("zext"), sym("i64"), sym("b")], 3n]]]]]]], [sym("routine"), "rt_str_append2", [[sym("a"), sym("val")], [sym("b"), sym("val")]], sym("->"), [sym("val")], [sym("let"), [[sym("wa"), sym("i64"), [sym("val->i64"), sym("a")]], [sym("wb"), sym("i64"), [sym("val->i64"), sym("b")]]], [sym("if"), [sym("or"), [sym("!="), [sym("and"), sym("wa"), 7n], 2n], [sym("!="), [sym("and"), sym("wb"), 7n], 2n]], [sym("progn"), [sym("call-void"), "rt_err_not_str"], [sym("ret"), [null]]]], [sym("let"), [[sym("la"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wa"), 2n]], 8n]], [sym("lb"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wb"), 2n]], 8n]]], [sym("if"), [sym("=="), sym("la"), 0n], [sym("ret"), sym("b")]], [sym("if"), [sym("=="), sym("lb"), 0n], [sym("ret"), sym("a")]], [sym("let*"), [[sym("out"), sym("val"), [sym("call"), "rt_str_alloc", [sym("+"), sym("la"), sym("lb")]]], [sym("oo"), sym("i64"), [sym("-"), [sym("val->i64"), sym("out")], 2n]], [sym("oa"), sym("i64"), [sym("-"), [sym("val->i64"), sym("a")], 2n]], [sym("ob"), sym("i64"), [sym("-"), [sym("val->i64"), sym("b")], 2n]]], [sym("if"), [sym("<"), sym("la"), 64n], [sym("let"), [[sym("da"), sym("ptr"), [sym("i64->ptr"), [sym("+"), sym("oo"), 16n]]], [sym("sa"), sym("ptr"), [sym("i64->ptr"), [sym("+"), sym("oa"), 16n]]], [sym("k"), sym("i64"), 0n]], [sym("while"), [sym("<="), [sym("+"), sym("k"), 8n], sym("la")], [sym("store"), sym("i64"), sym("da"), sym("k"), [sym("load"), sym("i64"), sym("sa"), sym("k")]], [sym("set!"), sym("k"), [sym("+"), sym("k"), 8n]]], [sym("while"), [sym("<"), sym("k"), sym("la")], [sym("store"), sym("i8"), sym("da"), sym("k"), [sym("load"), sym("i8"), sym("sa"), sym("k")]], [sym("set!"), sym("k"), [sym("+"), sym("k"), 1n]]]], [sym("memcpy"), [sym("i64->ptr"), [sym("+"), sym("oo"), 16n]], [sym("i64->ptr"), [sym("+"), sym("oa"), 16n]], sym("la")]], [sym("if"), [sym("<"), sym("lb"), 64n], [sym("let"), [[sym("db"), sym("ptr"), [sym("i64->ptr"), [sym("+"), [sym("+"), sym("oo"), 16n], sym("la")]]], [sym("sb"), sym("ptr"), [sym("i64->ptr"), [sym("+"), sym("ob"), 16n]]], [sym("k"), sym("i64"), 0n]], [sym("while"), [sym("<="), [sym("+"), sym("k"), 8n], sym("lb")], [sym("store"), sym("i64"), sym("db"), sym("k"), [sym("load"), sym("i64"), sym("sb"), sym("k")]], [sym("set!"), sym("k"), [sym("+"), sym("k"), 8n]]], [sym("while"), [sym("<"), sym("k"), sym("lb")], [sym("store"), sym("i8"), sym("db"), sym("k"), [sym("load"), sym("i8"), sym("sb"), sym("k")]], [sym("set!"), sym("k"), [sym("+"), sym("k"), 1n]]]], [sym("memcpy"), [sym("i64->ptr"), [sym("+"), [sym("+"), sym("oo"), 16n], sym("la")]], [sym("i64->ptr"), [sym("+"), sym("ob"), 16n]], sym("lb")]], [sym("ret"), sym("out")]]]]], [sym("routine"), "rt_b_string_append", [[sym("argc"), sym("i64")], [sym("argv"), sym("ptr")]], sym("->"), [sym("val")], [sym("tailcall"), "rt_variadic_string_append", [null], sym("argc"), [sym("ptr->i64"), sym("argv")]]], [sym("routine"), "rt_variadic_string_append", [[sym("args"), sym("val")], [sym("argc"), sym("i64")], [sym("argv"), sym("i64")]], sym("->"), [sym("val")], [sym("let"), [[sym("av"), sym("i64"), sym("argv")], [sym("tot"), sym("i64"), 0n], [sym("i"), sym("i64"), 0n]], [sym("while"), [sym("<"), sym("i"), sym("argc")], [sym("let*"), [[sym("s"), sym("val"), [sym("call"), "rt_variadic_arg", sym("args"), sym("av"), sym("i")]], [sym("ws"), sym("i64"), [sym("val->i64"), sym("s")]]], [sym("if"), [sym("!="), [sym("and"), sym("ws"), 7n], 2n], [sym("progn"), [sym("call-void"), "rt_err_expects", [sym("data"), "rt_d_efs_sapp"], sym("ws")], [sym("ret"), [null]]]], [sym("set!"), sym("tot"), [sym("+"), sym("tot"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("ws"), 2n]], 8n]]], [sym("set!"), sym("i"), [sym("+"), sym("i"), 1n]]]], [sym("if"), [sym("=="), sym("tot"), 0n], [sym("ret"), [sym("data"), "rt_d_empty"]]], [sym("let*"), [[sym("out"), sym("val"), [sym("call"), "rt_str_alloc", sym("tot")]], [sym("dst_off"), sym("i64"), 0n], [sym("j"), sym("i64"), 0n]], [sym("while"), [sym("<"), sym("j"), sym("argc")], [sym("let*"), [[sym("s"), sym("val"), [sym("call"), "rt_variadic_arg", sym("args"), sym("av"), sym("j")]], [sym("os"), sym("i64"), [sym("-"), [sym("val->i64"), sym("s")], 2n]], [sym("slen"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("os")], 8n]], [sym("oo"), sym("i64"), [sym("-"), [sym("val->i64"), sym("out")], 2n]]], [sym("if"), [sym(">"), sym("slen"), 0n], [sym("if"), [sym("<"), sym("slen"), 64n], [sym("let"), [[sym("da"), sym("ptr"), [sym("i64->ptr"), [sym("+"), [sym("+"), sym("oo"), 16n], sym("dst_off")]]], [sym("sa"), sym("ptr"), [sym("i64->ptr"), [sym("+"), sym("os"), 16n]]], [sym("k"), sym("i64"), 0n]], [sym("while"), [sym("<="), [sym("+"), sym("k"), 8n], sym("slen")], [sym("store"), sym("i64"), sym("da"), sym("k"), [sym("load"), sym("i64"), sym("sa"), sym("k")]], [sym("set!"), sym("k"), [sym("+"), sym("k"), 8n]]], [sym("while"), [sym("<"), sym("k"), sym("slen")], [sym("store"), sym("i8"), sym("da"), sym("k"), [sym("load"), sym("i8"), sym("sa"), sym("k")]], [sym("set!"), sym("k"), [sym("+"), sym("k"), 1n]]]], [sym("memcpy"), [sym("i64->ptr"), [sym("+"), [sym("+"), sym("oo"), 16n], sym("dst_off")]], [sym("i64->ptr"), [sym("+"), sym("os"), 16n]], sym("slen")]]], [sym("set!"), sym("dst_off"), [sym("+"), sym("dst_off"), sym("slen")]], [sym("set!"), sym("j"), [sym("+"), sym("j"), 1n]]]], [sym("ret"), sym("out")]]]], [sym("routine"), "rt_b_substring", [[sym("s"), sym("val")], [sym("start"), sym("val")], [sym("end"), sym("val")]], sym("->"), [sym("val")], [sym("let"), [[sym("ws"), sym("i64"), [sym("val->i64"), sym("s")]], [sym("w1"), sym("i64"), [sym("val->i64"), sym("start")]], [sym("w2"), sym("i64"), [sym("val->i64"), sym("end")]]], [sym("if"), [sym("!="), [sym("and"), sym("ws"), 7n], 2n], [sym("progn"), [sym("call-void"), "rt_err_not_str"], [sym("ret"), [null]]]], [sym("if"), [sym("or"), [sym("!="), [sym("and"), sym("w1"), 7n], 0n], [sym("!="), [sym("and"), sym("w2"), 7n], 0n]], [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [null]]]], [sym("let*"), [[sym("slen"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("ws"), 2n]], 8n]], [sym("si"), sym("i64"), [sym("sar"), sym("w1"), 3n]], [sym("ei"), sym("i64"), [sym("sar"), sym("w2"), 3n]]], [sym("if"), [sym("<"), sym("si"), 0n], [sym("set!"), sym("si"), [sym("+"), sym("si"), sym("slen")]]], [sym("if"), [sym("<"), sym("si"), 0n], [sym("set!"), sym("si"), 0n]], [sym("if"), [sym(">"), sym("si"), sym("slen")], [sym("set!"), sym("si"), sym("slen")]], [sym("if"), [sym("<"), sym("ei"), 0n], [sym("set!"), sym("ei"), [sym("+"), sym("ei"), sym("slen")]]], [sym("if"), [sym("<"), sym("ei"), 0n], [sym("set!"), sym("ei"), 0n]], [sym("if"), [sym(">"), sym("ei"), sym("slen")], [sym("set!"), sym("ei"), sym("slen")]], [sym("let"), [[sym("sub_len"), sym("i64"), [sym("-"), sym("ei"), sym("si")]]], [sym("if"), [sym("<="), sym("sub_len"), 0n], [sym("ret"), [sym("data"), "rt_d_empty"]]], [sym("let*"), [[sym("out"), sym("val"), [sym("call"), "rt_str_alloc", sym("sub_len")]], [sym("oo"), sym("i64"), [sym("-"), [sym("val->i64"), sym("out")], 2n]], [sym("os"), sym("i64"), [sym("-"), [sym("val->i64"), sym("s")], 2n]]], [sym("memcpy"), [sym("i64->ptr"), [sym("+"), sym("oo"), 16n]], [sym("i64->ptr"), [sym("+"), [sym("+"), sym("os"), 16n], sym("si")]], sym("sub_len")], [sym("ret"), sym("out")]]]]]], [sym("routine"), "rt_b_string_downcase", [[sym("s"), sym("val")]], sym("->"), [sym("val")], [sym("let"), [[sym("ws"), sym("i64"), [sym("val->i64"), sym("s")]]], [sym("if"), [sym("!="), [sym("and"), sym("ws"), 7n], 2n], [sym("progn"), [sym("call-void"), "rt_err_not_str"], [sym("ret"), [null]]]], [sym("let"), [[sym("slen"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("ws"), 2n]], 8n]]], [sym("if"), [sym("=="), sym("slen"), 0n], [sym("ret"), [sym("data"), "rt_d_empty"]]], [sym("let"), [[sym("sp"), sym("ptr"), [sym("i64->ptr"), [sym("+"), [sym("-"), sym("ws"), 2n], 16n]]], [sym("m80"), sym("i64"), -9187201950435737472n], [sym("c3f"), sym("i64"), 4557430888798830399n], [sym("c25"), sym("i64"), 2676586395008836901n], [sym("has_up"), sym("i64"), 0n], [sym("si"), sym("i64"), 0n]], [sym("while"), [sym("<="), [sym("+"), sym("si"), 8n], sym("slen")], [sym("let"), [[sym("w"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), [sym("+"), [sym("-"), sym("ws"), 2n], 16n], sym("si")]], 0n]]], [sym("if"), [sym("=="), [sym("and"), sym("w"), sym("m80")], 0n], [sym("if"), [sym("!="), [sym("and"), [sym("xor"), [sym("+"), sym("w"), sym("c3f")], [sym("+"), sym("w"), sym("c25")]], sym("m80")], 0n], [sym("progn"), [sym("set!"), sym("has_up"), 1n], [sym("break")]]], [sym("let"), [[sym("e8"), sym("i64"), [sym("+"), sym("si"), 8n]], [sym("j"), sym("i64"), sym("si")]], [sym("while"), [sym("<"), sym("j"), sym("e8")], [sym("let"), [[sym("c"), sym("i64"), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("sp"), sym("j")]]]], [sym("if"), [sym("u<"), [sym("-"), sym("c"), 65n], 26n], [sym("progn"), [sym("set!"), sym("has_up"), 1n], [sym("break")]]]], [sym("set!"), sym("j"), [sym("+"), sym("j"), 1n]]], [sym("if"), [sym("!="), sym("has_up"), 0n], [sym("break")]]]]], [sym("set!"), sym("si"), [sym("+"), sym("si"), 8n]]], [sym("if"), [sym("=="), sym("has_up"), 0n], [sym("while"), [sym("<"), sym("si"), sym("slen")], [sym("let"), [[sym("c"), sym("i64"), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("sp"), sym("si")]]]], [sym("if"), [sym("u<"), [sym("-"), sym("c"), 65n], 26n], [sym("progn"), [sym("set!"), sym("has_up"), 1n], [sym("break")]]]], [sym("set!"), sym("si"), [sym("+"), sym("si"), 1n]]]], [sym("if"), [sym("=="), sym("has_up"), 0n], [sym("ret"), sym("s")]]], [sym("let*"), [[sym("out"), sym("val"), [sym("call"), "rt_str_alloc", sym("slen")]], [sym("oo"), sym("i64"), [sym("+"), [sym("-"), [sym("val->i64"), sym("out")], 2n], 16n]], [sym("os"), sym("i64"), [sym("+"), [sym("-"), [sym("val->i64"), sym("s")], 2n], 16n]], [sym("m80"), sym("i64"), -9187201950435737472n], [sym("c3f"), sym("i64"), 4557430888798830399n], [sym("c25"), sym("i64"), 2676586395008836901n], [sym("i"), sym("i64"), 0n]], [sym("while"), [sym("<="), [sym("+"), sym("i"), 8n], sym("slen")], [sym("let"), [[sym("w"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("os"), sym("i")]], 0n]]], [sym("if"), [sym("=="), [sym("and"), sym("w"), sym("m80")], 0n], [sym("let"), [[sym("up"), sym("i64"), [sym("and"), [sym("xor"), [sym("+"), sym("w"), sym("c3f")], [sym("+"), sym("w"), sym("c25")]], sym("m80")]]], [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("oo"), sym("i")]], 0n, [sym("or"), sym("w"), [sym("shr"), sym("up"), 2n]]]], [sym("let"), [[sym("e8"), sym("i64"), [sym("+"), sym("i"), 8n]], [sym("j"), sym("i64"), sym("i")]], [sym("while"), [sym("<"), sym("j"), sym("e8")], [sym("let"), [[sym("c"), sym("i64"), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), [sym("i64->ptr"), sym("os")], sym("j")]]]], [sym("if"), [sym("u<"), [sym("-"), sym("c"), 65n], 26n], [sym("set!"), sym("c"), [sym("+"), sym("c"), 32n]]], [sym("store"), sym("i8"), [sym("i64->ptr"), sym("oo")], sym("j"), [sym("trunc"), sym("i8"), sym("c")]], [sym("set!"), sym("j"), [sym("+"), sym("j"), 1n]]]]]]], [sym("set!"), sym("i"), [sym("+"), sym("i"), 8n]]], [sym("while"), [sym("<"), sym("i"), sym("slen")], [sym("let"), [[sym("c"), sym("i64"), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), [sym("i64->ptr"), sym("os")], sym("i")]]]], [sym("if"), [sym("u<"), [sym("-"), sym("c"), 65n], 26n], [sym("set!"), sym("c"), [sym("+"), sym("c"), 32n]]], [sym("store"), sym("i8"), [sym("i64->ptr"), sym("oo")], sym("i"), [sym("trunc"), sym("i8"), sym("c")]], [sym("set!"), sym("i"), [sym("+"), sym("i"), 1n]]]], [sym("ret"), sym("out")]]]]], [sym("routine"), "rt_b_string_ref", [[sym("s"), sym("val")], [sym("idx"), sym("val")]], sym("->"), [sym("val")], [sym("let"), [[sym("ws"), sym("i64"), [sym("val->i64"), sym("s")]], [sym("wi"), sym("i64"), [sym("val->i64"), sym("idx")]]], [sym("if"), [sym("!="), [sym("and"), sym("ws"), 7n], 2n], [sym("progn"), [sym("call-void"), "rt_err_not_str"], [sym("ret"), [null]]]], [sym("if"), [sym("!="), [sym("and"), sym("wi"), 7n], 0n], [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [null]]]], [sym("let*"), [[sym("slen"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("ws"), 2n]], 8n]], [sym("i"), sym("i64"), [sym("sar"), sym("wi"), 3n]]], [sym("if"), [sym("<"), sym("i"), 0n], [sym("set!"), sym("i"), [sym("+"), sym("i"), sym("slen")]]], [sym("if"), [sym("or"), [sym("<"), sym("i"), 0n], [sym(">="), sym("i"), sym("slen")]], [sym("progn"), [sym("call-void"), "rt_prim_oob"], [sym("ret"), [null]]]], [sym("let*"), [[sym("out"), sym("val"), [sym("call"), "rt_str_alloc", 1n]], [sym("os"), sym("i64"), [sym("-"), [sym("val->i64"), sym("s")], 2n]], [sym("oo"), sym("i64"), [sym("-"), [sym("val->i64"), sym("out")], 2n]], [sym("b"), sym("i8"), [sym("load"), sym("i8"), [sym("i64->ptr"), [sym("+"), sym("os"), 16n]], sym("i")]]], [sym("store"), sym("i8"), [sym("i64->ptr"), [sym("+"), sym("oo"), 16n]], 0n, sym("b")], [sym("ret"), sym("out")]]]]], [sym("routine"), "rt_b_char_code", [[sym("s"), sym("val")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("let"), [[sym("w"), sym("i64"), [sym("val->i64"), sym("s")]]], [sym("if"), [sym("!="), [sym("and"), sym("w"), 7n], 2n], [sym("progn"), [sym("call-void"), "rt_err_not_str"], [sym("ret"), [null]]]], [sym("let"), [[sym("slen"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("w"), 2n]], 8n]]], [sym("if"), [sym("<="), sym("slen"), 0n], [sym("ret"), [sym("i64->val"), 0n]]], [sym("let"), [[sym("b"), sym("i8"), [sym("load"), sym("i8"), [sym("i64->ptr"), [sym("-"), sym("w"), 2n]], 16n]]], [sym("ret"), [sym("fix-word"), [sym("shl"), [sym("zext"), sym("i64"), sym("b")], 3n]]]]]]], [sym("routine"), "rt_b_symbol_to_string", [[sym("sym"), sym("val")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("let"), [[sym("w"), sym("i64"), [sym("val->i64"), sym("sym")]]], [sym("if"), [sym("=="), sym("w"), 7n], [sym("ret"), [sym("data"), "rt_d_nil"]]], [sym("if"), [sym("=="), sym("w"), [sym("val->i64"), [sym("true")]]], [sym("ret"), [sym("data"), "rt_d_t"]]], [sym("if"), [sym("!="), [sym("and"), sym("w"), 7n], 3n], [sym("progn"), [sym("call-void"), "rt_err_type"], [sym("ret"), [null]]]], [sym("ret"), [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), sym("w"), 3n]], 8n]]]], [sym("routine"), "rt_b_string_to_symbol", [[sym("s"), sym("val")]], sym("->"), [sym("val")], [sym("let"), [[sym("ws"), sym("i64"), [sym("val->i64"), sym("s")]]], [sym("if"), [sym("!="), [sym("and"), sym("ws"), 7n], 2n], [sym("progn"), [sym("call-void"), "rt_err_not_str"], [sym("ret"), [null]]]], [sym("let*"), [[sym("os"), sym("i64"), [sym("-"), sym("ws"), 2n]], [sym("slen"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("os")], 8n]]], [sym("if"), [sym("=="), sym("slen"), 1n], [sym("let"), [[sym("c0"), sym("i64"), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), [sym("i64->ptr"), [sym("+"), sym("os"), 16n]], 0n]]]], [sym("if"), [sym("or"), [sym("=="), sym("c0"), 116n], [sym("=="), sym("c0"), 84n]], [sym("let"), [[sym("tv"), sym("i64"), [sym("val->i64"), [sym("true")]]]], [sym("if"), [sym("!="), sym("tv"), 7n], [sym("ret"), [sym("i64->val"), sym("tv")]]]]]]], [sym("let"), [[sym("h"), sym("i64"), -3750763034362895579n], [sym("i"), sym("i64"), 0n]], [sym("while"), [sym("<"), sym("i"), sym("slen")], [sym("let"), [[sym("c"), sym("i64"), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), [sym("i64->ptr"), [sym("+"), sym("os"), 16n]], sym("i")]]]], [sym("if"), [sym("and"), [sym(">="), sym("c"), 65n], [sym("<="), sym("c"), 90n]], [sym("set!"), sym("c"), [sym("+"), sym("c"), 32n]]], [sym("set!"), sym("h"), [sym("*"), [sym("xor"), sym("h"), sym("c")], 1099511628211n]], [sym("set!"), sym("i"), [sym("+"), sym("i"), 1n]]]], [sym("let"), [[sym("cur"), sym("i64"), [sym("tc-load"), sym("weak-sym-head")]]], [sym("while"), [sym("!="), sym("cur"), 0n], [sym("if"), [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 16n], sym("h")], [sym("let*"), [[sym("nv"), sym("val"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("cur")], 8n]], [sym("no"), sym("i64"), [sym("-"), [sym("val->i64"), sym("nv")], 2n]], [sym("nl"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("no")], 8n]]], [sym("if"), [sym("=="), sym("nl"), sym("slen")], [sym("let"), [[sym("eq_p"), sym("i64"), 1n], [sym("k"), sym("i64"), 0n]], [sym("while"), [sym("<"), sym("k"), sym("slen")], [sym("let"), [[sym("c1"), sym("i64"), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), [sym("i64->ptr"), [sym("+"), sym("os"), 16n]], sym("k")]]], [sym("c2"), sym("i64"), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), [sym("i64->ptr"), [sym("+"), sym("no"), 16n]], sym("k")]]]], [sym("if"), [sym("and"), [sym(">="), sym("c1"), 65n], [sym("<="), sym("c1"), 90n]], [sym("set!"), sym("c1"), [sym("+"), sym("c1"), 32n]]], [sym("if"), [sym("!="), sym("c1"), sym("c2")], [sym("progn"), [sym("set!"), sym("eq_p"), 0n], [sym("break")]]], [sym("set!"), sym("k"), [sym("+"), sym("k"), 1n]]]], [sym("if"), [sym("!="), sym("eq_p"), 0n], [sym("ret"), [sym("i64->val"), [sym("or"), sym("cur"), 3n]]]]]]]], [sym("set!"), sym("cur"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 24n]]]], [sym("let*"), [[sym("nm"), sym("val"), [sym("call"), "rt_b_string_downcase", sym("s")]], [sym("p"), sym("i64"), [sym("call"), "rt_alloc", 32n]], [sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("p")]], [sym("head"), sym("i64"), [sym("tc-load"), sym("weak-sym-head")]]], [sym("store"), sym("i64"), sym("pp"), 0n, 8216n], [sym("store"), sym("val"), sym("pp"), 8n, sym("nm")], [sym("store"), sym("i64"), sym("pp"), 16n, sym("h")], [sym("store"), sym("i64"), sym("pp"), 24n, sym("head")], [sym("tc-store"), sym("weak-sym-head"), sym("p")], [sym("ret"), [sym("i64->val"), [sym("or"), sym("p"), 3n]]]]]]]], [sym("routine"), "rt_intern_buf", [[sym("buf"), sym("i64")], [sym("n"), sym("i64")]], sym("->"), [sym("val")], [sym("let"), [[sym("s"), sym("val"), [sym("call"), "rt_str_alloc", sym("n")]]], [sym("if"), [sym(">"), sym("n"), 0n], [sym("let"), [[sym("os"), sym("i64"), [sym("-"), [sym("val->i64"), sym("s")], 2n]]], [sym("memcpy"), [sym("i64->ptr"), [sym("+"), sym("os"), 16n]], [sym("i64->ptr"), sym("buf")], sym("n")]]], [sym("tailcall"), "rt_b_string_to_symbol", sym("s")]]], [sym("routine"), "rt_b_sym", [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("let"), [[sym("tg"), sym("i64"), [sym("and"), [sym("val->i64"), sym("x")], 7n]]], [sym("if"), [sym("=="), sym("tg"), 3n], [sym("ret"), sym("x")]], [sym("if"), [sym("=="), sym("tg"), 2n], [sym("tailcall"), "rt_b_string_to_symbol", sym("x")]], [sym("call-void"), "rt_err_user"], [sym("ret"), [null]]]], [sym("routine"), "rt_b_str", [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("let*"), [[sym("w"), sym("i64"), [sym("val->i64"), sym("x")]], [sym("tg"), sym("i64"), [sym("and"), sym("w"), 7n]]], [sym("if"), [sym("=="), sym("tg"), 2n], [sym("ret"), sym("x")]], [sym("if"), [sym("=="), sym("tg"), 0n], [sym("tailcall"), "rt_b_number_to_string", sym("x")]], [sym("if"), [sym("or"), [sym("=="), sym("tg"), 3n], [sym("=="), sym("w"), 7n]], [sym("tailcall"), "rt_b_symbol_to_string", sym("x")]], [sym("tailcall"), "rt_b_format_sexp", sym("x")]]], [sym("routine"), "rt_b_number_to_string", [[sym("n"), sym("val")]], sym("->"), [sym("val")], [sym("let"), [[sym("w"), sym("i64"), [sym("val->i64"), sym("n")]]], [sym("if"), [sym("!="), [sym("and"), sym("w"), 7n], 0n], [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [null]]]], [sym("let*"), [[sym("x"), sym("i64"), [sym("sar"), sym("w"), 3n]], [sym("neg"), sym("i64"), [sym("if"), [sym("<"), sym("x"), 0n], 1n, 0n]], [sym("u"), sym("i64"), [sym("if"), [sym("<"), sym("x"), 0n], [sym("-"), 0n, sym("x")], sym("x")]], [sym("tmp"), sym("i64"), sym("u")], [sym("nd"), sym("i64"), 1n]], [sym("while"), [sym("u>="), sym("tmp"), 10n], [sym("set!"), sym("nd"), [sym("+"), sym("nd"), 1n]], [sym("set!"), sym("tmp"), [sym("udiv"), sym("tmp"), 10n]]], [sym("let*"), [[sym("tot"), sym("i64"), [sym("+"), sym("nd"), sym("neg")]], [sym("out"), sym("val"), [sym("call"), "rt_str_alloc", sym("tot")]], [sym("oo"), sym("i64"), [sym("-"), [sym("val->i64"), sym("out")], 2n]], [sym("idx"), sym("i64"), [sym("-"), sym("tot"), 1n]]], [sym("while"), [sym("u>="), sym("u"), 10n], [sym("let"), [[sym("d"), sym("i64"), [sym("+"), [sym("urem"), sym("u"), 10n], 48n]]], [sym("store"), sym("i8"), [sym("i64->ptr"), [sym("+"), sym("oo"), 16n]], sym("idx"), [sym("trunc"), sym("i8"), sym("d")]], [sym("set!"), sym("u"), [sym("udiv"), sym("u"), 10n]], [sym("set!"), sym("idx"), [sym("-"), sym("idx"), 1n]]]], [sym("store"), sym("i8"), [sym("i64->ptr"), [sym("+"), sym("oo"), 16n]], sym("idx"), [sym("trunc"), sym("i8"), [sym("+"), sym("u"), 48n]]], [sym("if"), [sym("!="), sym("neg"), 0n], [sym("store"), sym("i8"), [sym("i64->ptr"), [sym("+"), sym("oo"), 16n]], 0n, [sym("trunc"), sym("i8"), 45n]]], [sym("ret"), sym("out")]]]]], [sym("routine"), "rt_b_string_to_number", [[sym("s"), sym("val")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("let"), [[sym("ws"), sym("i64"), [sym("val->i64"), sym("s")]]], [sym("if"), [sym("!="), [sym("and"), sym("ws"), 7n], 2n], [sym("progn"), [sym("call-void"), "rt_err_not_str"], [sym("ret"), [null]]]], [sym("let*"), [[sym("os"), sym("i64"), [sym("-"), sym("ws"), 2n]], [sym("slen"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("os")], 8n]], [sym("i"), sym("i64"), 0n], [sym("sign"), sym("i64"), 1n]], [sym("while"), [sym("<"), sym("i"), sym("slen")], [sym("let"), [[sym("c"), sym("i64"), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), [sym("i64->ptr"), [sym("+"), sym("os"), 16n]], sym("i")]]]], [sym("if"), [sym("or"), [sym("=="), sym("c"), 32n], [sym("=="), sym("c"), 10n], [sym("=="), sym("c"), 9n], [sym("=="), sym("c"), 13n]], [sym("set!"), sym("i"), [sym("+"), sym("i"), 1n]], [sym("break")]]]], [sym("if"), [sym("<"), sym("i"), sym("slen")], [sym("let"), [[sym("c"), sym("i64"), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), [sym("i64->ptr"), [sym("+"), sym("os"), 16n]], sym("i")]]]], [sym("if"), [sym("=="), sym("c"), 45n], [sym("progn"), [sym("set!"), sym("sign"), -1n], [sym("set!"), sym("i"), [sym("+"), sym("i"), 1n]]], [sym("if"), [sym("=="), sym("c"), 43n], [sym("set!"), sym("i"), [sym("+"), sym("i"), 1n]]]]]], [sym("let"), [[sym("acc"), sym("i64"), 0n]], [sym("while"), [sym("<"), sym("i"), sym("slen")], [sym("let"), [[sym("d"), sym("i64"), [sym("-"), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), [sym("i64->ptr"), [sym("+"), sym("os"), 16n]], sym("i")]], 48n]]], [sym("if"), [sym("or"), [sym("<"), sym("d"), 0n], [sym(">"), sym("d"), 9n]], [sym("break")]], [sym("set!"), sym("acc"), [sym("+"), [sym("*"), sym("acc"), 10n], sym("d")]], [sym("set!"), sym("i"), [sym("+"), sym("i"), 1n]]]], [sym("ret"), [sym("fix-word"), [sym("shl"), [sym("*"), sym("acc"), sym("sign")], 3n]]]]]]], [sym("routine"), "rt_b_int", [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("let"), [[sym("tg"), sym("i64"), [sym("and"), [sym("val->i64"), sym("x")], 7n]]], [sym("if"), [sym("=="), sym("tg"), 0n], [sym("ret"), sym("x")]], [sym("if"), [sym("=="), sym("tg"), 2n], [sym("tailcall"), "rt_b_string_to_number", sym("x")]], [sym("call-void"), "rt_err_not_num"], [sym("ret"), [null]]]]];
+}
+
+/** Returns M4a core vector ops, f64 boxing, polymorphic len/at/put stubs, S-exp formatter, print, and error routines. */
+export function xaAirRtCoreVecIoRoutines(): unknown {
+  return [[sym("routine"), "rt_b_vec", [[sym("argc"), sym("i64")], [sym("argv"), sym("ptr")]], sym("->"), [sym("val")], [sym("if"), [sym("or"), [sym("<"), sym("argc"), 0n], [sym(">"), sym("argc"), 33554432n]], [sym("progn"), [sym("call-void"), "rt_prim_oob"], [sym("ret"), [null]]]], [sym("let*"), [[sym("av"), sym("i64"), [sym("ptr->i64"), sym("argv")]], [sym("totb"), sym("i64"), [sym("+"), 16n, [sym("*"), sym("argc"), 8n]]], [sym("p"), sym("i64"), [sym("call"), "rt_alloc", sym("totb")]], [sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("p")]]], [sym("store"), sym("i64"), sym("pp"), 0n, [sym("or"), [sym("shl"), sym("totb"), 8n], 104n]], [sym("store"), sym("i64"), sym("pp"), 8n, sym("argc")], [sym("if"), [sym(">"), sym("argc"), 0n], [sym("memcpy"), [sym("i64->ptr"), [sym("+"), sym("p"), 16n]], [sym("i64->ptr"), sym("av")], [sym("*"), sym("argc"), 8n]]], [sym("ret"), [sym("i64->val"), [sym("or"), sym("p"), 5n]]]]], [sym("routine"), "rt_b_vec_len", [[sym("v"), sym("val")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("let"), [[sym("w"), sym("i64"), [sym("val->i64"), sym("v")]]], [sym("if"), [sym("!="), [sym("and"), sym("w"), 7n], 5n], [sym("progn"), [sym("call-void"), "rt_prim_oob"], [sym("ret"), [null]]]], [sym("let*"), [[sym("hdr"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("w"), 5n]], 0n]], [sym("sub"), sym("i64"), [sym("and"), sym("hdr"), 248n]]], [sym("if"), [sym("or"), [sym("=="), sym("sub"), 120n], [sym("=="), sym("sub"), 152n]], [sym("ret"), [sym("fix-word"), [sym("-"), [sym("shr"), sym("hdr"), 8n], 8n]]]], [sym("if"), [sym("!="), sym("sub"), 104n], [sym("progn"), [sym("call-void"), "rt_prim_oob"], [sym("ret"), [null]]]], [sym("ret"), [sym("fix-word"), [sym("shl"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("w"), 5n]], 8n], 3n]]]]]], [sym("routine"), "rt_f64_box", [[sym("x"), sym("f64")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("let*"), [[sym("cur"), sym("i64"), [sym("hp-get")]], [sym("lim"), sym("i64"), [sym("hl-get")]], [sym("nxt"), sym("i64"), [sym("+"), sym("cur"), 16n]]], [sym("if"), [sym("and"), [sym("u>="), sym("nxt"), sym("cur")], [sym("u<="), sym("nxt"), sym("lim")]], [sym("progn"), [sym("hp-set"), sym("nxt")], [sym("let"), [[sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("cur")]]], [sym("store"), sym("i64"), sym("pp"), 0n, 4312n], [sym("store"), sym("f64"), sym("pp"), 8n, sym("x")], [sym("ret"), [sym("i64->val"), [sym("or"), sym("cur"), 5n]]]]], [sym("tailcall"), "rt_f64_box_slow", sym("x")]]]], [sym("routine"), "rt_f64_box_slow", [[sym("x"), sym("f64")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("let*"), [[sym("bits"), sym("i64"), [sym("f64->bits"), sym("x")]], [sym("p"), sym("i64"), [sym("call"), "rt_alloc", 16n]], [sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("p")]]], [sym("store"), sym("i64"), sym("pp"), 0n, 4312n], [sym("store"), sym("i64"), sym("pp"), 8n, sym("bits")], [sym("ret"), [sym("i64->val"), [sym("or"), sym("p"), 5n]]]]], [sym("routine"), "rt_b_vec_ref", [[sym("v"), sym("val")], [sym("idx"), sym("val")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [sym("let"), [[sym("wv"), sym("i64"), [sym("val->i64"), sym("v")]], [sym("wi"), sym("i64"), [sym("val->i64"), sym("idx")]]], [sym("if"), [sym("!="), [sym("and"), sym("wv"), 7n], 5n], [sym("progn"), [sym("call-void"), "rt_err_expects", [sym("data"), "rt_d_ef_vref"], sym("wv")], [sym("ret"), [null]]]], [sym("let"), [[sym("sub"), sym("i64"), [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wv"), 5n]], 0n], 248n]]], [sym("if"), [sym("=="), sym("sub"), 120n], [sym("tailcall"), "rt_vec_ref_raw", sym("v"), sym("idx"), 0n]], [sym("if"), [sym("=="), sym("sub"), 152n], [sym("tailcall"), "rt_vec_ref_raw", sym("v"), sym("idx"), 1n]], [sym("if"), [sym("!="), sym("sub"), 104n], [sym("progn"), [sym("call-void"), "rt_err_expects", [sym("data"), "rt_d_ef_vref"], sym("wv")], [sym("ret"), [null]]]], [sym("if"), [sym("!="), [sym("and"), sym("wi"), 7n], 0n], [sym("progn"), [sym("call-void"), "rt_prim_oob"], [sym("ret"), [null]]]], [sym("let*"), [[sym("n"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wv"), 5n]], 8n]], [sym("i"), sym("i64"), [sym("sar"), sym("wi"), 3n]]], [sym("if"), [sym("<"), sym("i"), 0n], [sym("set!"), sym("i"), [sym("+"), sym("i"), sym("n")]]], [sym("if"), [sym("or"), [sym("<"), sym("i"), 0n], [sym(">="), sym("i"), sym("n")]], [sym("progn"), [sym("call-void"), "rt_prim_oob"], [sym("ret"), [null]]]], [sym("ret"), [sym("loadx"), sym("val"), [sym("i64->ptr"), [sym("-"), sym("wv"), 5n]], sym("i"), 8n, 16n]]]]]], [sym("routine"), "rt_vec_ref_raw", [[sym("col"), sym("val")], [sym("idx"), sym("val")], [sym("is_i64"), sym("i64")]], sym("->"), [sym("val")], [sym("let*"), [[sym("oc"), sym("i64"), [sym("-"), [sym("val->i64"), sym("col")], 5n]], [sym("hdr"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("oc")], 0n]], [sym("n"), sym("i64"), [sym("shr"), [sym("-"), [sym("shr"), sym("hdr"), 8n], 8n], 3n]], [sym("wi"), sym("i64"), [sym("val->i64"), sym("idx")]], [sym("i"), sym("i64"), [sym("sar"), sym("wi"), 3n]]], [sym("if"), [sym("!="), [sym("and"), sym("wi"), 7n], 0n], [sym("progn"), [sym("call-void"), "rt_prim_oob"], [sym("ret"), [null]]]], [sym("if"), [sym("<"), sym("i"), 0n], [sym("set!"), sym("i"), [sym("+"), sym("i"), sym("n")]]], [sym("if"), [sym("or"), [sym("<"), sym("i"), 0n], [sym(">="), sym("i"), sym("n")]], [sym("progn"), [sym("call-void"), "rt_prim_oob"], [sym("ret"), [null]]]], [sym("if"), [sym("=="), sym("i"), 0n], [sym("ret"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("oc")], 8n]]], [sym("if"), [sym("!="), sym("is_i64"), 0n], [sym("tailcall"), "rt_i64_to_val", [sym("loadx"), sym("i64"), [sym("i64->ptr"), sym("oc")], sym("i"), 8n, 8n]], [sym("tailcall"), "rt_f64_box", [sym("loadx"), sym("f64"), [sym("i64->ptr"), sym("oc")], sym("i"), 8n, 8n]]]]], [sym("routine"), "rt_b_vec_set", [[sym("v"), sym("val")], [sym("idx"), sym("val")], [sym("val_v"), sym("val")]], sym("->"), [sym("val")], [sym("let"), [[sym("wv"), sym("i64"), [sym("val->i64"), sym("v")]], [sym("wi"), sym("i64"), [sym("val->i64"), sym("idx")]]], [sym("if"), [sym("!="), [sym("and"), sym("wv"), 7n], 5n], [sym("progn"), [sym("call-void"), "rt_err_expects", [sym("data"), "rt_d_ef_vset"], sym("wv")], [sym("ret"), [null]]]], [sym("if"), [sym("!="), [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wv"), 5n]], 0n], 248n], 104n], [sym("progn"), [sym("call-void"), "rt_err_expects", [sym("data"), "rt_d_ef_vset"], sym("wv")], [sym("ret"), [null]]]], [sym("if"), [sym("!="), [sym("and"), sym("wi"), 7n], 0n], [sym("progn"), [sym("call-void"), "rt_prim_oob"], [sym("ret"), [null]]]], [sym("let*"), [[sym("n"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wv"), 5n]], 8n]], [sym("i"), sym("i64"), [sym("sar"), sym("wi"), 3n]]], [sym("if"), [sym("<"), sym("i"), 0n], [sym("set!"), sym("i"), [sym("+"), sym("i"), sym("n")]]], [sym("if"), [sym("or"), [sym("<"), sym("i"), 0n], [sym(">="), sym("i"), sym("n")]], [sym("progn"), [sym("call-void"), "rt_prim_oob"], [sym("ret"), [null]]]], [sym("let*"), [[sym("totb"), sym("i64"), [sym("+"), 16n, [sym("*"), sym("n"), 8n]]], [sym("p"), sym("i64"), [sym("call"), "rt_alloc", sym("totb")]], [sym("ov"), sym("i64"), [sym("-"), [sym("val->i64"), sym("v")], 5n]]], [sym("memcpy"), [sym("i64->ptr"), sym("p")], [sym("i64->ptr"), sym("ov")], sym("totb")], [sym("storex"), sym("val"), [sym("i64->ptr"), sym("p")], sym("i"), 8n, 16n, sym("val_v")], [sym("ret"), [sym("i64->val"), [sym("or"), sym("p"), 5n]]]]]]], [sym("routine"), "rt_b_len", [[sym("v"), sym("val")]], sym("->"), [sym("val")], [sym("let*"), [[sym("w"), sym("i64"), [sym("val->i64"), sym("v")]], [sym("tg"), sym("i64"), [sym("and"), sym("w"), 7n]]], [sym("if"), [sym("=="), sym("w"), 7n], [sym("ret"), [sym("i64->val"), 0n]]], [sym("if"), [sym("=="), sym("tg"), 2n], [sym("tailcall"), "rt_b_string_length", sym("v")]], [sym("if"), [sym("=="), sym("tg"), 1n], [sym("tailcall"), "rt_b_length", sym("v")]], [sym("if"), [sym("=="), sym("tg"), 5n], [sym("let"), [[sym("sub"), sym("i64"), [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("w"), 5n]], 0n], 248n]]], [sym("if"), [sym("or"), [sym("=="), sym("sub"), 104n], [sym("=="), sym("sub"), 120n], [sym("=="), sym("sub"), 152n]], [sym("tailcall"), "rt_b_vec_len", sym("v")]]]], [sym("call-void"), "rt_err_len_type", sym("v")], [sym("ret"), [null]]]], [sym("routine"), "rt_b_at", [[sym("col"), sym("val")], [sym("idx"), sym("val")]], sym("->"), [sym("val")], [sym("let*"), [[sym("w"), sym("i64"), [sym("val->i64"), sym("col")]], [sym("tg"), sym("i64"), [sym("and"), sym("w"), 7n]]], [sym("if"), [sym("=="), sym("tg"), 2n], [sym("tailcall"), "rt_b_char_code_at", sym("col"), sym("idx")]], [sym("if"), [sym("or"), [sym("=="), sym("tg"), 1n], [sym("=="), sym("w"), 7n]], [sym("tailcall"), "rt_b_nth", sym("idx"), sym("col")]], [sym("if"), [sym("=="), sym("tg"), 5n], [sym("let"), [[sym("sub"), sym("i64"), [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("w"), 5n]], 0n], 248n]]], [sym("if"), [sym("or"), [sym("=="), sym("sub"), 104n], [sym("=="), sym("sub"), 120n], [sym("=="), sym("sub"), 152n]], [sym("tailcall"), "rt_b_vec_ref", sym("col"), sym("idx")]]]], [sym("call-void"), "rt_err_user"], [sym("ret"), [null]]]], [sym("routine"), "rt_b_put", [[sym("col"), sym("val")], [sym("k"), sym("val")], [sym("v"), sym("val")]], sym("->"), [sym("val")], [sym("let*"), [[sym("w"), sym("i64"), [sym("val->i64"), sym("col")]], [sym("tg"), sym("i64"), [sym("and"), sym("w"), 7n]]], [sym("if"), [sym("=="), sym("tg"), 5n], [sym("let"), [[sym("sub"), sym("i64"), [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("w"), 5n]], 0n], 248n]]], [sym("if"), [sym("=="), sym("sub"), 104n], [sym("tailcall"), "rt_b_vec_set", sym("col"), sym("k"), sym("v")]]]], [sym("call-void"), "rt_err_not_vec"], [sym("ret"), [null]]]], [sym("routine"), "rt_quote_str", [[sym("s"), sym("val")]], sym("->"), [sym("val")], [sym("let*"), [[sym("os0"), sym("i64"), [sym("-"), [sym("val->i64"), sym("s")], 2n]], [sym("slen"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("os0")], 8n]], [sym("extra"), sym("i64"), 2n], [sym("i"), sym("i64"), 0n]], [sym("while"), [sym("<"), sym("i"), sym("slen")], [sym("let"), [[sym("c"), sym("i64"), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), [sym("i64->ptr"), [sym("+"), sym("os0"), 16n]], sym("i")]]]], [sym("if"), [sym("or"), [sym("=="), sym("c"), 34n], [sym("=="), sym("c"), 92n]], [sym("set!"), sym("extra"), [sym("+"), sym("extra"), 1n]]], [sym("set!"), sym("i"), [sym("+"), sym("i"), 1n]]]], [sym("let*"), [[sym("out"), sym("val"), [sym("call"), "rt_str_alloc", [sym("+"), sym("slen"), sym("extra")]]], [sym("oo"), sym("i64"), [sym("-"), [sym("val->i64"), sym("out")], 2n]], [sym("os"), sym("i64"), [sym("-"), [sym("val->i64"), sym("s")], 2n]], [sym("wp"), sym("i64"), 1n], [sym("j"), sym("i64"), 0n]], [sym("store"), sym("i8"), [sym("i64->ptr"), [sym("+"), sym("oo"), 16n]], 0n, [sym("trunc"), sym("i8"), 34n]], [sym("while"), [sym("<"), sym("j"), sym("slen")], [sym("let"), [[sym("c"), sym("i64"), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), [sym("i64->ptr"), [sym("+"), sym("os"), 16n]], sym("j")]]]], [sym("if"), [sym("or"), [sym("=="), sym("c"), 34n], [sym("=="), sym("c"), 92n]], [sym("progn"), [sym("store"), sym("i8"), [sym("i64->ptr"), [sym("+"), sym("oo"), 16n]], sym("wp"), [sym("trunc"), sym("i8"), 92n]], [sym("set!"), sym("wp"), [sym("+"), sym("wp"), 1n]]]], [sym("store"), sym("i8"), [sym("i64->ptr"), [sym("+"), sym("oo"), 16n]], sym("wp"), [sym("trunc"), sym("i8"), sym("c")]], [sym("set!"), sym("wp"), [sym("+"), sym("wp"), 1n]], [sym("set!"), sym("j"), [sym("+"), sym("j"), 1n]]]], [sym("store"), sym("i8"), [sym("i64->ptr"), [sym("+"), sym("oo"), 16n]], sym("wp"), [sym("trunc"), sym("i8"), 34n]], [sym("ret"), sym("out")]]]], [sym("routine"), "rt_b_format_sexp", [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("let*"), [[sym("w"), sym("i64"), [sym("val->i64"), sym("x")]], [sym("tg"), sym("i64"), [sym("and"), sym("w"), 7n]]], [sym("if"), [sym("=="), sym("w"), 7n], [sym("ret"), [sym("data"), "rt_d_nil"]]], [sym("if"), [sym("=="), sym("w"), [sym("val->i64"), [sym("true")]]], [sym("ret"), [sym("data"), "rt_d_t"]]], [sym("if"), [sym("=="), sym("tg"), 0n], [sym("tailcall"), "rt_b_number_to_string", sym("x")]], [sym("if"), [sym("=="), sym("tg"), 2n], [sym("tailcall"), "rt_quote_str", sym("x")]], [sym("if"), [sym("=="), sym("tg"), 3n], [sym("tailcall"), "rt_b_symbol_to_string", sym("x")]], [sym("if"), [sym("=="), sym("tg"), 4n], [sym("ret"), [sym("data"), "rt_d_clo_str"]]], [sym("if"), [sym("=="), sym("tg"), 6n], [sym("ret"), [sym("data"), "rt_d_big_str"]]], [sym("if"), [sym("=="), sym("tg"), 1n], [sym("let*"), [[sym("hd"), sym("val"), [sym("call"), "rt_b_car", sym("x")]], [sym("hs"), sym("val"), [sym("call"), "rt_b_format_sexp", sym("hd")]], [sym("acc"), sym("val"), [sym("call"), "rt_str_append2", [sym("data"), "rt_d_lparen"], sym("hs")]], [sym("cur"), sym("val"), [sym("call"), "rt_b_cdr", sym("x")]]], [sym("while"), [sym("=="), [sym("and"), [sym("val->i64"), sym("cur")], 7n], 1n], [sym("let*"), [[sym("eh"), sym("val"), [sym("call"), "rt_b_car", sym("cur")]], [sym("es"), sym("val"), [sym("call"), "rt_b_format_sexp", sym("eh")]], [sym("sp"), sym("val"), [sym("call"), "rt_str_append2", sym("acc"), [sym("data"), "rt_d_sp"]]]], [sym("set!"), sym("acc"), [sym("call"), "rt_str_append2", sym("sp"), sym("es")]], [sym("set!"), sym("cur"), [sym("call"), "rt_b_cdr", sym("cur")]]]], [sym("if"), [sym("!="), [sym("val->i64"), sym("cur")], 7n], [sym("let*"), [[sym("ds"), sym("val"), [sym("call"), "rt_str_append2", sym("acc"), [sym("data"), "rt_d_dot"]]], [sym("ts"), sym("val"), [sym("call"), "rt_b_format_sexp", sym("cur")]]], [sym("set!"), sym("acc"), [sym("call"), "rt_str_append2", sym("ds"), sym("ts")]]]], [sym("tailcall"), "rt_str_append2", sym("acc"), [sym("data"), "rt_d_rparen"]]]], [sym("if"), [sym("=="), sym("tg"), 5n], [sym("let"), [[sym("sub"), sym("i64"), [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("w"), 5n]], 0n], 248n]]], [sym("if"), [sym("=="), sym("sub"), 216n], [sym("ret"), [sym("data"), "rt_d_f64_str"]]], [sym("if"), [sym("=="), sym("sub"), 104n], [sym("let"), [[sym("n"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("w"), 5n]], 8n]], [sym("acc"), sym("val"), [sym("data"), "rt_d_vec_open"]], [sym("i"), sym("i64"), 0n]], [sym("while"), [sym("<"), sym("i"), sym("n")], [sym("if"), [sym(">"), sym("i"), 0n], [sym("set!"), sym("acc"), [sym("call"), "rt_str_append2", sym("acc"), [sym("data"), "rt_d_sp"]]]], [sym("let*"), [[sym("el"), sym("val"), [sym("loadx"), sym("val"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("x")], 5n]], sym("i"), 8n, 16n]], [sym("es"), sym("val"), [sym("call"), "rt_b_format_sexp", sym("el")]]], [sym("set!"), sym("acc"), [sym("call"), "rt_str_append2", sym("acc"), sym("es")]], [sym("set!"), sym("i"), [sym("+"), sym("i"), 1n]]]], [sym("tailcall"), "rt_str_append2", sym("acc"), [sym("data"), "rt_d_rparen"]]]]]], [sym("ret"), [sym("data"), "rt_d_obj_str"]]]], [sym("routine"), "rt_print_fd", [[sym("fd"), sym("i64")], [sym("argc"), sym("i64")], [sym("argv"), sym("ptr")]], sym("->"), [sym("val")], [sym("let"), [[sym("av"), sym("i64"), [sym("ptr->i64"), sym("argv")]], [sym("last"), sym("val"), [null]], [sym("i"), sym("i64"), 0n]], [sym("while"), [sym("<"), sym("i"), sym("argc")], [sym("if"), [sym(">"), sym("i"), 0n], [sym("call-void"), "rt_write_cstr", sym("fd"), [sym("data"), "rt_d_sp"]]], [sym("let"), [[sym("arg"), sym("val"), [sym("loadx"), sym("val"), [sym("i64->ptr"), sym("av")], sym("i"), 8n, 0n]]], [sym("set!"), sym("last"), sym("arg")], [sym("if"), [sym("=="), [sym("and"), [sym("val->i64"), sym("arg")], 7n], 2n], [sym("call-void"), "rt_write_cstr", sym("fd"), sym("arg")], [sym("let"), [[sym("s"), sym("val"), [sym("call"), "rt_b_format_sexp", sym("arg")]]], [sym("call-void"), "rt_write_cstr", sym("fd"), sym("s")]]], [sym("set!"), sym("i"), [sym("+"), sym("i"), 1n]]]], [sym("call-void"), "rt_write_cstr", sym("fd"), [sym("data"), "rt_d_nl"]], [sym("ret"), sym("last")]]], [sym("routine"), "rt_b_print", [[sym("argc"), sym("i64")], [sym("argv"), sym("ptr")]], sym("->"), [sym("val")], [sym("tailcall"), "rt_print_fd", 1n, sym("argc"), sym("argv")]], [sym("routine"), "rt_b_print_err", [[sym("argc"), sym("i64")], [sym("argv"), sym("ptr")]], sym("->"), [sym("val")], [sym("tailcall"), "rt_print_fd", 2n, sym("argc"), sym("argv")]], [sym("routine"), "rt_b_error", [[sym("argc"), sym("i64")], [sym("argv"), sym("ptr")]], sym("->"), null, [sym("attrs"), sym("noguard"), sym("noreturn")], [sym("let"), [[sym("av"), sym("i64"), [sym("ptr->i64"), sym("argv")]], [sym("i"), sym("i64"), 0n]], [sym("call-void"), "rt_write_cstr", 2n, [sym("data"), "rt_d_err_pfx"]], [sym("while"), [sym("<"), sym("i"), sym("argc")], [sym("if"), [sym(">"), sym("i"), 0n], [sym("call-void"), "rt_write_cstr", 2n, [sym("data"), "rt_d_sp"]]], [sym("let"), [[sym("arg"), sym("val"), [sym("loadx"), sym("val"), [sym("i64->ptr"), sym("av")], sym("i"), 8n, 0n]]], [sym("if"), [sym("=="), [sym("and"), [sym("val->i64"), sym("arg")], 7n], 2n], [sym("call-void"), "rt_write_cstr", 2n, sym("arg")], [sym("let"), [[sym("s"), sym("val"), [sym("call"), "rt_b_format_sexp", sym("arg")]]], [sym("call-void"), "rt_write_cstr", 2n, sym("s")]]], [sym("set!"), sym("i"), [sym("+"), sym("i"), 1n]]]], [sym("call-void"), "rt_write_cstr", 2n, [sym("data"), "rt_d_nl"]], [sym("call-void"), "rt_print_backtrace"], [sym("sys-void"), sym("exit_group"), 1n], [sym("ret")]]]];
+}
+
+/** Concatenates all six M4a core portable runtime routine groups in canonical order. */
+export function xaAirRtCoreRoutines(): unknown {
+  const __th_1 = xaAirRtCoreVecIoRoutines();
+  const __th_2 = xaAppendFast(xaAirRtCoreStrRoutines(), __th_1);
+  const __th_3 = xaAppendFast(xaAirRtCoreListRoutines(), __th_2);
+  const __th_4 = xaAppendFast(xaAirRtCoreNumRoutines(), __th_3);
+  const __th_5 = xaAppendFast(xaAirRtCoreGcRoutines(), __th_4);
+  return xaAppendFast(xaAirRtCoreIoErrRoutines(), __th_5);
+}
+
+/** Lowers the standalone M4a core runtime module (xa_rt_core) for a given target architecture. */
+export function xaAirRtCoreMod(target: unknown): unknown {
+  const forms = xaAppendFast(xaAirRtCoreData(), xaAirRtCoreRoutines());
+  return xaAirRtLowerMod("xa_rt_core", forms, target);
+}
+
+/** Identifies runtime builtins using the variadic ABI (arity = -1) in the function-label table. */
+export function xaAirRtVariadicRtP(nm: unknown): unknown {
+  return (al_equal(nm, "rt_b_vec") || (al_equal(nm, "rt_b_list") || (al_equal(nm, "rt_b_append") || (al_equal(nm, "rt_b_string_append") || (al_equal(nm, "rt_b_print") || (al_equal(nm, "rt_b_print_err") || (al_equal(nm, "rt_b_error") || (al_equal(nm, "rt_b_add") || (al_equal(nm, "rt_b_sub") || (al_equal(nm, "rt_b_mul") || (al_equal(nm, "rt_b_funcall") || (al_equal(nm, "rt_b_apply") || (al_equal(nm, "rt_b_fx_sub_v") || (al_equal(nm, "rt_b_xa_jit_sandbox") || (al_equal(nm, "rt_b_xa_jit_sandbox_stats") || al_equal(nm, "rt_b_xa_jit_sandbox_isolated"))))))))))))))));
+}
+
+/** Registers any extra (entry alias ...) labels from a routine's attributes into the label map. */
+export function xaAirRtRegEntryAliases(aliases: unknown, arity: unknown, acc: unknown): unknown {
+  if ((aliases === null)) {
+    return acc;
+  } else {
+    const it = head(aliases);
+    if ((pairp(it) && al_equal(String(head(it)), "entry"))) {
+      return xaAirRtRegEntryAliases(tail(aliases), arity, xaAirRtRegEntryNames(tail(it), arity, acc));
+    } else {
+      return xaAirRtRegEntryAliases(tail(aliases), arity, acc);
+    }
+  }
+}
+
+/** Inserts each entry-alias symbol into the (label nil arity) dispatch map. */
+export function xaAirRtRegEntryNames(names: unknown, arity: unknown, acc: unknown): unknown {
+  if ((names === null)) {
+    return acc;
+  } else {
+    const s = String(head(names));
+    return xaAirRtRegEntryNames(tail(names), arity, xaSbPut(s, [s, null, arity], acc));
+  }
+}
+
+/** Builds the runtime function-label map (name -> (label nil arity)) from lowered AIR-L functions. */
+export function xaAirRtBuildFnLblLoop(fns: unknown, acc: unknown): unknown {
+  if ((fns === null)) {
+    return acc;
+  } else {
+    const fn = head(fns);
+    const nm = xaAirFnName(fn);
+    const arity = (al_truthy(xaAirRtVariadicRtP(nm)) ? -1n : xaListLen(xaAirFnParams(fn)));
+    const __th_1 = acc;
+    const __th_2 = xaSbPut(nm, [nm, null, arity], __th_1);
+    const __th_3 = xaAirRtRegEntryAliases(xaAirFnAttrs(fn), arity, __th_2);
+    return xaAirRtBuildFnLblLoop(tail(fns), __th_3);
+  }
+}
+
+/** Returns the function-label map for the M4a core runtime plus the hand-assembled rt_gc_entry trampoline. */
+export function xaAirRtCoreFnLblMap(): unknown {
+  const m0 = xaAirRtBuildFnLblLoop(xaAirModFuncs(xaAirRtCoreMod("x86-64")), new Map());
+  return xaSbPut("rt_gc_entry", ["rt_gc_entry", null, 0n], m0);
+}
+
+/** Assembles and merges all static data and layered routines across core, W1 (num/data/sys), and W2 (sb/par). */
+export function xaAirRtFullMergedForms(): unknown {
+  const dataList = [xaAirRtCoreData(), xaAirRtW1nData(), xaAirRtW1dData(), xaAirRtW1sData(), xaAirRtW2sData(), xaAirRtW2pData()];
+  const routineLists = [xaAirRtCoreRoutines(), xaAirRtW1nRoutines(), xaAirRtW1dRoutines(), xaAirRtW1sRoutines(), xaAirRtW2sRoutines(), xaAirRtW2pRoutines()];
+  const dlist = xaAirRtFlattenData(dataList, null);
+  const routines = xaAirRtMergeRoutineGroups(routineLists, null);
+  return xaAppendFast(dlist, routines);
+}
+
+/** Adds the arch-specific hand-assembled trampolines (GC, closure call, try/unwind, clone, JIT, longjmp) to a label map. */
+export function xaAirRtAddTrampLbls(m: unknown): unknown {
+  const __th_1 = m;
+  const __th_2 = xaSbPut("rt_gc_entry", ["rt_gc_entry", null, 0n], __th_1);
+  const __th_3 = xaSbPut("rt_call_clo", ["rt_call_clo", null, 3n], __th_2);
+  const __th_4 = xaSbPut("rt_call_clo_vec", ["rt_call_clo_vec", null, 2n], __th_3);
+  const __th_5 = xaSbPut("rt_b_xa_try", ["rt_b_xa_try", null, 1n], __th_4);
+  const __th_6 = xaSbPut("rt_unwind_return", ["rt_unwind_return", null, 1n], __th_5);
+  const __th_7 = xaSbPut("rt_clone_thread", ["rt_clone_thread", null, 4n], __th_6);
+  const __th_8 = xaSbPut("rt_jit_invoke_tramp", ["rt_jit_invoke_tramp", null, 7n], __th_7);
+  return xaSbPut("rt_sb_longjmp", ["rt_sb_longjmp", null, 1n], __th_8);
+}
+
+/** Lowers the complete merged portable runtime (xa_rt_full) with effect inference for the requested target. */
+export function xaAirRtFullMod(target: unknown): unknown {
+  return xaAirRtLowerMod("xa_rt_full", xaAirRtFullMergedForms(), target);
+}
+
+/** Lowers the full runtime without effect fixup and pairs it with its complete function-label map. */
+export function xaAirRtFullModAndLblMap(target: unknown): unknown {
+  const rtMod = xaAirRtLowerModOpts("xa_rt_full", xaAirRtFullMergedForms(), target, null);
+  const lblMap = xaAirRtAddTrampLbls(xaAirRtBuildFnLblLoop(xaAirModFuncs(rtMod), new Map()));
+  return cons(rtMod, lblMap);
+}
+
+/** Builds the function-label map directly from raw routine headers without paying full lowering cost. */
+export function xaAirRtHdrLblLoop(forms: unknown, acc: unknown): unknown {
+  if ((forms === null)) {
+    return acc;
+  } else {
+    const f = head(forms);
+    if ((pairp(f) && al_equal(xaAirRtKwStr(head(f)), "routine"))) {
+      const hdr = xaAirRtParseRoutineHdr(f);
+      const nm = nth(0n, hdr);
+      const params = nth(1n, hdr);
+      const attrs = nth(3n, hdr);
+      const arity = (al_truthy(xaAirRtVariadicRtP(nm)) ? -1n : xaListLen(params));
+      const __th_1 = acc;
+      const __th_2 = xaSbPut(nm, [nm, null, arity], __th_1);
+      const __th_3 = xaAirRtRegEntryAliases(attrs, arity, __th_2);
+      return xaAirRtHdrLblLoop(tail(forms), __th_3);
+    } else {
+      return xaAirRtHdrLblLoop(tail(forms), acc);
+    }
+  }
+}
+
+/** Returns the complete runtime + trampoline function-label map parsed directly from merged routine headers. */
+export function xaAirRtFullFnLblMap(): unknown {
+  return xaAirRtAddTrampLbls(xaAirRtHdrLblLoop(xaAirRtFullMergedForms(), new Map()));
+}
+
+/** Populates the builtin-closure table mapping rt_clo_* labels to (target-fn-label arity) descriptors. */
+export function xaAirRtBcloAddSpecs(specs: unknown, m: unknown): unknown {
+  if ((specs === null)) {
+    return m;
+  } else {
+    const sp = head(specs);
+    const sfx = nth(0n, sp);
+    const arity = nth(1n, sp);
+    const flbl = ((tail(tail(sp)) === null) ? ("rt_b_" + sfx) : nth(2n, sp));
+    const clbl = ("rt_clo_" + sfx);
+    return xaAirRtBcloAddSpecs(tail(specs), xaSbPut(clbl, [flbl, arity], m));
+  }
+}
+
+/** Returns the complete map of first-class builtin closure descriptors (rt_clo_*) emitted on demand. */
+export function xaAirRtBcloTable(): unknown {
+  const m0 = xaAirRtBcloAddSpecs([["cons", 2n], ["car", 1n], ["cdr", 1n], ["cadr", 1n], ["cddr", 1n], ["caar", 1n], ["cdar", 1n], ["list", -1n], ["null", 1n], ["not", 1n], ["pairp", 1n], ["symbolp", 1n], ["stringp", 1n], ["numberp", 1n], ["functionp", 1n], ["eq", 2n], ["equal", 2n], ["append", -1n], ["reverse", 1n], ["length", 1n], ["nth", 2n], ["elt", 2n], ["assoc", 2n], ["member", 2n], ["add", -1n], ["sub", -1n], ["mul", -1n], ["div", 2n, "rt_div2"], ["mod", 2n, "rt_mod2"], ["lt", 2n], ["gt", 2n], ["le", 2n], ["ge", 2n], ["num_eq", 2n], ["string_length", 1n], ["string_ref", 2n], ["substring", 3n], ["string_append", -1n], ["string_downcase", 1n], ["char_code", 1n], ["string_to_symbol", 1n], ["symbol_to_string", 1n], ["string_to_number", 1n], ["number_to_string", 1n], ["funcall", -1n], ["apply", -1n], ["read_file", 1n], ["write_file", 2n], ["read_line", 0n], ["cli_args", 0n], ["format_sexp", 1n], ["format_program", 1n], ["parse_lisp", 1n], ["print", -1n], ["print_err", -1n], ["xa_try", 1n], ["error", -1n], ["vec", -1n], ["vec_ref", 2n], ["vec_set", 3n], ["vec_len", 1n], ["vecp", 1n], ["make_map", 0n], ["map_get", 2n], ["map_put", 3n], ["map_has", 2n], ["map_del", 2n], ["map_len", 1n], ["map_keys", 1n], ["mapp", 1n], ["bytes_byte", 1n], ["bytes_u32", 1n], ["bytes_u64", 1n], ["bytes_concat", 1n], ["bytes_patch_u32", 3n], ["bytes_write_file", 3n], ["spawn", 2n], ["self", 0n], ["pidp", 1n], ["send", 2n], ["recv", 0n], ["recv_timeout", 1n], ["recv_mbox_raw", 1n], ["recv_deadline", 1n], ["recv_stash_put", 1n], ["recv_stash_take", 0n], ["monitor", 1n], ["node_listen", 2n], ["node_connect", 3n], ["make_pid", 2n], ["char_code_at", 2n], ["string_eq_at", 3n], ["string_find", 3n], ["string_join", 2n], ["xa_jit_call", 3n], ["xa_jit_sandbox", -1n], ["fx_add", 2n], ["fx_sub", -1n, "rt_b_fx_sub_v"], ["fx_mul", 2n], ["fx_div", 2n], ["fx_mod", 2n], ["fx_lt", 2n], ["fx_gt", 2n], ["fx_le", 2n], ["fx_ge", 2n], ["fx_eq", 2n], ["fxand", 2n], ["fxor", 2n], ["fxxor", 2n], ["fxshl", 2n], ["fxshr", 2n], ["sys_argv", 0n], ["sys_stat", 1n], ["sys_mkdir", 1n], ["sys_rename", 2n], ["sys_unlink", 1n], ["sys_time_ns", 0n], ["sys_readdir", 1n], ["sys_exec", 2n], ["bytes_u32_at", 2n], ["bytes_u64_at", 2n], ["mmap_file", 1n], ["f64_vec_axpy", 3n], ["xa_jit_sandbox_stats", -1n], ["unix_listen", 1n], ["unix_accept", 1n], ["unix_connect", 1n], ["unix_read_line_bounded", 3n], ["unix_read_line", 1n], ["unix_write_bounded", 3n], ["unix_write", 2n], ["unix_close", 1n], ["write_elf_raw", 2n]], new Map());
+  const m1 = xaAirRtBcloAddSpecs([["bytes_skip_ws", 2n], ["bytes_scan_atom", 2n], ["bytes_find_byte", 3n], ["bytes_i64_at", 2n], ["slice", 3n], ["slicep", 1n], ["slice_len", 1n], ["slice_ref", 2n], ["slice_to_string", 1n], ["slice_to_symbol", 1n], ["slice_eq", 2n], ["map_from_pairs", 1n], ["map_merge", 2n], ["f64_vec_from_list", 1n], ["f64_vec_len", 1n], ["f64_vec_ref", 2n], ["f64_vec_dot", 2n], ["f64", 1n], ["f64_to_int", 1n], ["f64_to_str", 1n], ["f64p", 1n], ["f64_add", 2n], ["f64_sub", 2n], ["f64_mul", 2n], ["f64_div", 2n], ["f64_sqrt", 1n], ["f64_lt", 2n], ["f64_gt", 2n], ["f64_eq", 2n], ["pmap", 2n], ["len", 1n], ["at", 2n], ["put", 3n], ["str", 1n], ["sym", 1n], ["int", 1n], ["i64_vecp", 1n], ["i64_vec_len", 1n], ["i64_vec_make", 2n], ["i64_vec_from_list", 1n], ["i64_vec_ref", 2n], ["i64_vec_set", 3n], ["i64_vec_sum", 1n], ["f64_vec_add", 2n], ["f64_vec_mul", 2n], ["f64_vec_scale", 2n], ["f64_vec_sum", 1n], ["f64_vec_set", 3n], ["f32_vec_make", 2n], ["f32_vec_from_list", 1n], ["f32_vecp", 1n], ["f64_vecp", 1n], ["f32_vec_len", 1n], ["f32_vec_ref", 2n], ["f32_vec_set", 3n], ["f32_vec_dot", 2n], ["f32_vec_add", 2n], ["f32_vec_scale", 2n], ["f32_vec_sum", 1n], ["i32_vec_make", 2n], ["i32_vec_from_list", 1n], ["i32_vecp", 1n], ["i32_vec_len", 1n], ["i32_vec_ref", 2n], ["i32_vec_set", 3n], ["i32_vec_add", 2n], ["i32_vec_dot", 2n], ["i32_vec_sum", 1n], ["u8_vec_make", 2n], ["u8_vec_from_list", 1n], ["u8_vecp", 1n], ["u8_vec_len", 1n], ["u8_vec_ref", 2n], ["u8_vec_set", 3n], ["u8_vec_find", 3n], ["u8_vec_sum", 1n], ["pmap_vec", 2n], ["pfold", 4n], ["par_run", 1n], ["future", 1n], ["force", 1n], ["futurep", 1n], ["sha256", 1n], ["hmac_sha256", 2n], ["xa_jit_sandbox_isolated", -1n]], m0);
+  return m1;
+}
+
+/** Records a referenced builtin closure label once if present in the builtin-closure table. */
+export function xaAirRtAddBclo(lbl: unknown, tbl: unknown, seen: unknown, acc: unknown): unknown {
+  if ((stringp(lbl) && (!(xaSbGet(lbl, tbl) === null)) && (xaSbGet(lbl, seen) === null))) {
+    return cons(xaSbPut(lbl, true, seen), cons(lbl, acc));
+  } else {
+    return cons(seen, acc);
+  }
+}
+
+/** Resolves a __xa_b_* or builtin name from h.clo.new to its canonical rt_clo_* label. */
+export function xaAirRtResolveCloLbl(cname: unknown): unknown {
+  const subnm = (((al_len(cname) >= 7n) && al_equal(al_sub(cname, 0n, 7n), "__xa_b_")) ? al_sub(cname, 7n, al_len(cname)) : cname);
+  const bi = xaBuiltinInfo(subnm);
+  if ((!(bi === null))) {
+    return nth(2n, bi);
+  } else {
+    return cname;
+  }
+}
+
+/** Pushes vector elements onto an iterative scan stack for S-expression builtin-closure discovery. */
+export function xaAirRtPushVecElems(v: unknown, i: unknown, n: unknown, stk: unknown): unknown {
+  if ((i >= n)) {
+    return stk;
+  } else {
+    return xaAirRtPushVecElems(v, al_wrap((i + 1n)), n, cons(al_at(v, i), stk));
+  }
+}
+
+/** Iteratively walks AIR/compiler data structures to find all referenced rt_clo_* builtin closure labels. */
+export function xaAirRtScanSexpBclos(stk: unknown, tbl: unknown, seen: unknown, acc: unknown): unknown {
+  if ((stk === null)) {
+    return cons(seen, acc);
+  } else {
+    const x = head(stk);
+    const rest = tail(stk);
+    if (stringp(x)) {
+      const res = xaAirRtAddBclo(x, tbl, seen, acc);
+      return xaAirRtScanSexpBclos(rest, tbl, head(res), tail(res));
+    } else if (symbolp(x)) {
+      const res = xaAirRtAddBclo(String(x), tbl, seen, acc);
+      return xaAirRtScanSexpBclos(rest, tbl, head(res), tail(res));
+    } else if (pairp(x)) {
+      return xaAirRtScanSexpBclos(cons(head(x), cons(tail(x), rest)), tbl, seen, acc);
+    } else if (vecp(x)) {
+      return xaAirRtScanSexpBclos(xaAirRtPushVecElems(x, 0n, al_len(x), rest), tbl, seen, acc);
+    } else {
+      return xaAirRtScanSexpBclos(rest, tbl, seen, acc);
+    }
+  }
+}
+
+/** Scans one block's instructions (including h.clo.new callees) for referenced builtin closure labels. */
+export function xaAirRtCollectInstsBclos(insts: unknown, i: unknown, n: unknown, tbl: unknown, seen: unknown, acc: unknown): unknown {
+  if ((i >= n)) {
+    return cons(seen, acc);
+  } else {
+    const ins = xaAirVInstAt(insts, i);
+    const op = String(xaAirInstOp(ins));
+    const args = xaAirInstArgs(ins);
+    const res0 = (al_equal(op, "h.clo.new") ? xaAirRtAddBclo(xaAirRtResolveCloLbl(xaAirVCalleeName(args)), tbl, seen, acc) : cons(seen, acc));
+    const res1 = xaAirRtScanSexpBclos(args, tbl, head(res0), tail(res0));
+    return xaAirRtCollectInstsBclos(insts, al_wrap((i + 1n)), n, tbl, head(res1), tail(res1));
+  }
+}
+
+/** Scans all basic blocks and terminators of a function for referenced builtin closure labels. */
+export function xaAirRtCollectBlksBclos(blks: unknown, b: unknown, nb: unknown, tbl: unknown, seen: unknown, acc: unknown): unknown {
+  if ((b >= nb)) {
+    return cons(seen, acc);
+  } else {
+    const blk = xaAirVBlkAt(blks, b);
+    const insts = xaAirBlkInsts(blk);
+    const r0 = xaAirRtCollectInstsBclos(insts, 0n, xaAirVNinsts(insts), tbl, seen, acc);
+    const tm = xaAirBlkTerm(blk);
+    const r1 = ((tm === null) ? r0 : xaAirRtScanSexpBclos(xaAirTermArgs(tm), tbl, head(r0), tail(r0)));
+    return xaAirRtCollectBlksBclos(blks, al_wrap((b + 1n)), nb, tbl, head(r1), tail(r1));
+  }
+}
+
+/** Scans all functions in a lowered module for referenced builtin closure labels. */
+export function xaAirRtCollectFnsBclos(fns: unknown, tbl: unknown, seen: unknown, acc: unknown): unknown {
+  if ((fns === null)) {
+    return cons(seen, acc);
+  } else {
+    const blks = xaAirFnBlocks(head(fns));
+    const r = xaAirRtCollectBlksBclos(blks, 0n, xaAirVNblks(blks), tbl, seen, acc);
+    return xaAirRtCollectFnsBclos(tail(fns), tbl, head(r), tail(r));
+  }
+}
+
+/** Collects the deduplicated list of rt_clo_* builtin closures needed across lowered AIR and compiler data/quotes. */
+export function xaAirRtCollectBcloRefs(lmod: unknown, cmod: unknown): unknown {
+  const tbl = xaAirRtBcloTable();
+  const r0 = ((lmod === null) ? cons(new Map(), null) : xaAirRtCollectFnsBclos(xaAirModFuncs(lmod), tbl, new Map(), null));
+  const r1 = ((lmod === null) ? r0 : xaAirRtScanSexpBclos(xaAirModData(lmod), tbl, head(r0), tail(r0)));
+  const r2 = ((cmod === null) ? r1 : xaAirRtScanSexpBclos(xaCmodXcmdata(cmod), tbl, head(r1), tail(r1)));
+  const r3 = ((cmod === null) ? r2 : xaAirRtScanSexpBclos(xaCmodXcmquos(cmod), tbl, head(r2), tail(r2)));
+  return reverse(tail(r3));
+}
+
+/** Maps an AIR trap kind string (type, bounds, div0, fuel, stack, etc.) to its runtime trap routine label. */
+export function xaAirRtTrapLabel(kind: unknown): unknown {
+  if (al_equal(kind, "type")) {
+    return "rt_err_type";
+  } else if (al_equal(kind, "pair")) {
+    return "rt_err_pair";
+  } else if (al_equal(kind, "int")) {
+    return "rt_err_not_num";
+  } else if (al_equal(kind, "i64")) {
+    return "rt_err_i64_val";
+  } else if (al_equal(kind, "bounds")) {
+    return "rt_prim_oob";
+  } else if (al_equal(kind, "div0")) {
+    return "rt_div_zero";
+  } else if (al_equal(kind, "arity")) {
+    return "rt_err_arity";
+  } else if (al_equal(kind, "overflow")) {
+    return "rt_err_i64raw_ovf";
+  } else if (al_equal(kind, "cap")) {
+    return "rt_sb_cap_err";
+  } else if (al_equal(kind, "stack")) {
+    return "rt_sb_stack_err";
+  } else if (al_equal(kind, "fuel")) {
+    return "rt_sandbox_fuel_err";
+  } else if (al_equal(kind, "oom")) {
+    return "rt_gc_oom";
+  } else {
+    return "rt_err_type";
+  }
+}
+
+/** Adds both the underlying builtin function and rt_clo_* label referenced by an h.clo.new callee. */
+export function xaAirRtShakeAddCloRef(cname: unknown, acc: unknown): unknown {
+  const subnm = (((al_len(cname) >= 7n) && al_equal(al_sub(cname, 0n, 7n), "__xa_b_")) ? al_sub(cname, 7n, al_len(cname)) : cname);
+  const bi = xaBuiltinInfo(subnm);
+  if ((bi === null)) {
+    return cons(cname, acc);
+  } else {
+    return cons(nth(1n, bi), cons(nth(2n, bi), acc));
+  }
+}
+
+/** Extracts all direct and implicit runtime routine dependencies from one lowered AIR instruction for tree shaking. */
+export function xaAirRtShakeFnRefsInst(ins: unknown, acc: unknown): unknown {
+  const op = String(xaAirInstOp(ins));
+  const args = xaAirInstArgs(ins);
+  if ((al_equal(op, "call") || al_equal(op, "call.u") || al_equal(op, "call.rt"))) {
+    return cons(xaAirVCalleeName(args), acc);
+  } else if (al_equal(op, "l.sym.addr")) {
+    return cons(String(xaAirVOpArg1(nth(0n, args))), acc);
+  } else if (al_equal(op, "h.clo.new")) {
+    const acc1 = ((xaListLen(args) > 1n) ? cons("rt_alloc_clo", acc) : acc);
+    return xaAirRtShakeAddCloRef(xaAirVCalleeName(args), acc1);
+  } else if (al_equal(op, "h.const")) {
+    if ((pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-sym")))) {
+      return cons(String(xaAirVOpArg1(head(args))), acc);
+    } else {
+      return acc;
+    }
+  } else if (al_equal(op, "h.arena.enter")) {
+    return cons("rt_arena_enter", acc);
+  } else if (al_equal(op, "h.arena.exit")) {
+    return cons("rt_arena_exit", cons("rt_arena_exit_mv", acc));
+  } else if (al_equal(op, "h.catch.enter")) {
+    return cons("rt_err_catch_depth", acc);
+  } else if ((al_equal(op, "call.clo") || al_equal(op, "h.mv.call"))) {
+    return cons("rt_call_clo", acc);
+  } else if ((al_equal(op, "l.alloc") || al_equal(op, "l.alloc.fill"))) {
+    return cons("rt_alloc", cons("rt_alloc_slow", cons("rt_rem_slot", acc)));
+  } else if (al_equal(op, "l.gc.wb")) {
+    return cons("rt_rem_slot", acc);
+  } else if ((al_equal(op, "l.sdiv") || al_equal(op, "l.udiv") || al_equal(op, "l.srem") || al_equal(op, "l.urem"))) {
+    return cons("rt_div_zero", acc);
+  } else {
+    return acc;
+  }
+}
+
+/** Extracts direct and implicit runtime routine dependencies from a block terminator (tailcalls, catch-ret, traps). */
+export function xaAirRtShakeFnRefsTerm(tm: unknown, acc: unknown): unknown {
+  if ((tm === null)) {
+    return acc;
+  } else {
+    const op = String(xaAirTermOp(tm));
+    const args = xaAirTermArgs(tm);
+    if ((al_equal(op, "tailcall") || al_equal(op, "tailcall.u") || al_equal(op, "tailcall.rt"))) {
+      return cons(xaAirVCalleeName(args), acc);
+    } else if (al_equal(op, "tailcall.clo")) {
+      return cons("rt_call_clo", acc);
+    } else if (al_equal(op, "h.catch-ret")) {
+      return cons("rt_arena_unwind_to", cons("rt_unwind_return", acc));
+    } else if (al_equal(op, "trap")) {
+      if (pairp(args)) {
+        const kind = String(xaAirVOpArg1(head(args)));
+        return cons((al_equal(kind, "user") ? "rt_b_error" : xaAirRtTrapLabel(kind)), acc);
+      } else {
+        return acc;
+      }
+    } else if (al_equal(op, "unreachable")) {
+      return cons("rt_err_type", acc);
+    } else {
+      return acc;
+    }
+  }
+}
+
+/** Collects runtime routine references across all instructions in a basic block. */
+export function xaAirRtShakeScanInsts(insts: unknown, i: unknown, n: unknown, acc: unknown): unknown {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    return xaAirRtShakeScanInsts(insts, al_wrap((i + 1n)), n, xaAirRtShakeFnRefsInst(xaAirVInstAt(insts, i), acc));
+  }
+}
+
+/** Collects runtime routine references across all blocks and terminators of an AIR function. */
+export function xaAirRtShakeScanBlks(blks: unknown, i: unknown, n: unknown, acc: unknown): unknown {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    const blk = xaAirVBlkAt(blks, i);
+    const insts = xaAirBlkInsts(blk);
+    const __th_1 = acc;
+    const __th_2 = xaAirRtShakeScanInsts(insts, 0n, xaAirVNinsts(insts), __th_1);
+    const __th_3 = xaAirRtShakeFnRefsTerm(xaAirBlkTerm(blk), __th_2);
+    return xaAirRtShakeScanBlks(blks, al_wrap((i + 1n)), n, __th_3);
+  }
+}
+
+/** Scans every function in a user AIR module to seed the runtime tree-shaker root set. */
+export function xaAirRtShakeScanModFns(fns: unknown, acc: unknown): unknown {
+  if ((fns === null)) {
+    return acc;
+  } else {
+    const blks = xaAirFnBlocks(head(fns));
+    return xaAirRtShakeScanModFns(tail(fns), xaAirRtShakeScanBlks(blks, 0n, xaAirVNblks(blks), acc));
+  }
+}
+
+/** Maps each (entry ...) alias label back to its canonical defining routine name. */
+export function xaAirRtShakeCollectEntryNames(names: unknown, canon: unknown, aliasM: unknown): unknown {
+  if ((names === null)) {
+    return aliasM;
+  } else {
+    return xaAirRtShakeCollectEntryNames(tail(names), canon, xaSbPut(String(head(names)), canon, aliasM));
+  }
+}
+
+/** Extracts (entry ...) aliases from a routine's attribute list into the canonical-name alias map. */
+export function xaAirRtShakeRegAttrAliases(attrs: unknown, canon: unknown, aliasM: unknown): unknown {
+  if ((attrs === null)) {
+    return aliasM;
+  } else {
+    const it = head(attrs);
+    if ((pairp(it) && al_equal(String(head(it)), "entry"))) {
+      return xaAirRtShakeRegAttrAliases(tail(attrs), canon, xaAirRtShakeCollectEntryNames(tail(it), canon, aliasM));
+    } else {
+      return xaAirRtShakeRegAttrAliases(tail(attrs), canon, aliasM);
+    }
+  }
+}
+
+/** Builds function-lookup, alias-to-canonical, and always-kept rt_err_* maps for lowered runtime tree shaking. */
+export function xaAirRtShakeBuildRtMaps(fns: unknown, fnM: unknown, aliasM: unknown, alwaysAcc: unknown): unknown {
+  if ((fns === null)) {
+    return [fnM, aliasM, alwaysAcc];
+  } else {
+    const fn = head(fns);
+    const nm = xaAirFnName(fn);
+    const fnM1 = xaSbPut(nm, fn, fnM);
+    const aliasM1 = xaAirRtShakeRegAttrAliases(xaAirFnAttrs(fn), nm, xaSbPut(nm, nm, aliasM));
+    const alw1 = (((al_len(nm) >= 7n) && al_equal(al_sub(nm, 0n, 7n), "rt_err_")) ? cons(nm, alwaysAcc) : alwaysAcc);
+    return xaAirRtShakeBuildRtMaps(tail(fns), fnM1, aliasM1, alw1);
+  }
+}
+
+/** Computes transitive reachability over lowered AIR runtime functions from the root worklist. */
+export function xaAirRtShakeWorklist(wl: unknown, visited: unknown, aliasM: unknown, fnM: unknown): unknown {
+  if ((wl === null)) {
+    return visited;
+  } else {
+    const sym_2 = head(wl);
+    const rest = tail(wl);
+    const ch = (stringp(sym_2) ? xaSbGet(sym_2, aliasM) : null);
+    if ((ch === null)) {
+      return xaAirRtShakeWorklist(rest, visited, aliasM, fnM);
+    } else {
+      const cname = tail(ch);
+      if ((!(xaSbGet(cname, visited) === null))) {
+        return xaAirRtShakeWorklist(rest, visited, aliasM, fnM);
+      } else {
+        const visited1 = xaSbPut(cname, true, visited);
+        const fh = xaSbGet(cname, fnM);
+        const blks = ((fh === null) ? null : xaAirFnBlocks(tail(fh)));
+        const refs = ((blks === null) ? null : xaAirRtShakeScanBlks(blks, 0n, xaAirVNblks(blks), null));
+        return xaAirRtShakeWorklist(xaRevPrepend(refs, rest), visited1, aliasM, fnM);
+      }
+    }
+  }
+}
+
+/** Filters a runtime function list down to routines reached by the tree-shaker. */
+export function xaAirRtShakeFilterFns(fns: unknown, visited: unknown, acc: unknown): unknown {
+  if ((fns === null)) {
+    return reverse(acc);
+  } else {
+    const fn = head(fns);
+    return xaAirRtShakeFilterFns(tail(fns), visited, ((xaSbGet(xaAirFnName(fn), visited) === null) ? acc : cons(fn, acc)));
+  }
+}
+
+/** Tree-shakes an already-lowered AIR runtime module against user-module references, core GC/error roots, and extra roots. */
+export function xaAirRtShakeMod(userMod: unknown, rtMod: unknown, extraRoots: unknown): unknown {
+  const rtFns = xaAirModFuncs(rtMod);
+  const maps = xaAirRtShakeBuildRtMaps(rtFns, new Map(), new Map(), null);
+  const fnM = nth(0n, maps);
+  const aliasM = nth(1n, maps);
+  const errRoots = nth(2n, maps);
+  const coreRoots = ["rt_alloc", "rt_alloc_slow", "rt_rem_slot", "rt_gc_run", "rt_gc_copy", "rt_gc_scan_obj", "rt_gc_scan_range", "rt_gc_sweep_syms", "rt_gc_grow_for", "rt_intern_buf", "rt_b_string_to_symbol", "rt_str_alloc", "rt_sb_stack_err", "rt_div_zero", "rt_prim_oob", "rt_b_error", "rt_fatal_str", "rt_err_notfn", "rt_err_arity", "rt_err_arity_clo", "rt_err_type", "rt_err_catch_depth", "rt_arena_enter", "rt_arena_exit", "rt_arena_exit_mv", "rt_arena_unwind_to", "rt_alloc_clo"];
+  const uRefs = ((userMod === null) ? null : xaAirRtShakeScanModFns(xaAirModFuncs(userMod), null));
+  const wl0 = xaRevPrepend(errRoots, xaRevPrepend(coreRoots, xaRevPrepend(extraRoots, uRefs)));
+  const visited = xaAirRtShakeWorklist(wl0, new Map(), aliasM, fnM);
+  const keptFns = xaAirRtShakeFilterFns(rtFns, visited, null);
+  return xaAirMkMod(xaAirModName(rtMod), xaAirModData(rtMod), keptFns, xaAirModAttrs(rtMod));
+}
+
+/** Pushes a list of raw Alien-S v2 AST subforms onto the pre-lowering reachability scan stack. */
+export function xaAirRtRawPushList(xs: unknown, stk: unknown): unknown {
+  if ((xs === null)) {
+    return stk;
+  } else {
+    return xaAirRtRawPushList(tail(xs), cons(head(xs), stk));
+  }
+}
+
+/** Enqueues only initializer expressions from let/let* bindings during raw AST dependency scanning. */
+export function xaAirRtRawPushLetInits(bs: unknown, stk: unknown): unknown {
+  if ((bs === null)) {
+    return stk;
+  } else {
+    const b = head(bs);
+    if ((pairp(b) && (xaListLen(b) >= 3n))) {
+      return xaAirRtRawPushLetInits(tail(bs), cons(nth(2n, b), stk));
+    } else {
+      return xaAirRtRawPushLetInits(tail(bs), stk);
+    }
+  }
+}
+
+/** Scans an unlowered Alien-S v2 routine body for callee, data, closure, div-zero, and trap dependencies. */
+export function xaAirRtRawScanBody(stk: unknown, target: unknown, bcloTbl: unknown, acc: unknown): unknown {
+  if ((stk === null)) {
+    return acc;
+  } else {
+    const form = head(stk);
+    const rem = tail(stk);
+    if (stringp(form)) {
+      if (((al_len(form) >= 7n) && al_equal(al_sub(form, 0n, 7n), "rt_clo_"))) {
+        const h = xaSbGet(form, bcloTbl);
+        return xaAirRtRawScanBody(rem, target, bcloTbl, ((h === null) ? cons(form, acc) : cons(head(tail(h)), cons(form, acc))));
+      } else {
+        return xaAirRtRawScanBody(rem, target, bcloTbl, acc);
+      }
+    } else if ((!pairp(form))) {
+      return xaAirRtRawScanBody(rem, target, bcloTbl, acc);
+    } else if ((!al_truthy(xaAirProperListP(form)))) {
+      return xaAirRtRawScanBody(cons(head(form), cons(tail(form), rem)), target, bcloTbl, acc);
+    } else {
+      const hd = xaAirRtKwStr(head(form));
+      if (al_equal(hd, "impl")) {
+        const branch = xaAirRtPickImpl(tail(form), target);
+        return xaAirRtRawScanBody(((branch === null) ? rem : xaAirRtRawPushList(branch, rem)), target, bcloTbl, acc);
+      } else if ((al_equal(hd, "let") || al_equal(hd, "let*"))) {
+        const stk1 = xaAirRtRawPushList(tail(tail(form)), rem);
+        const stk2 = xaAirRtRawPushLetInits(nth(1n, form), stk1);
+        return xaAirRtRawScanBody(stk2, target, bcloTbl, acc);
+      } else if (al_equal(hd, "let-mv")) {
+        const stk1 = xaAirRtRawPushList(tail(tail(tail(form))), rem);
+        const stk2 = cons(nth(2n, form), stk1);
+        return xaAirRtRawScanBody(stk2, target, bcloTbl, acc);
+      } else if ((al_equal(hd, "call") || al_equal(hd, "call-void") || al_equal(hd, "call-rt") || al_equal(hd, "tailcall"))) {
+        const nm = xaAirRtLblStr(nth(1n, form));
+        const stk1 = xaAirRtRawPushList(tail(tail(form)), rem);
+        return xaAirRtRawScanBody(stk1, target, bcloTbl, (stringp(nm) ? cons(nm, acc) : acc));
+      } else if ((al_equal(hd, "sym-addr") || al_equal(hd, "data") || al_equal(hd, "sym"))) {
+        const nm = xaAirRtLblStr(nth(1n, form));
+        return xaAirRtRawScanBody(rem, target, bcloTbl, (stringp(nm) ? cons(nm, acc) : acc));
+      } else if ((al_equal(hd, "call-clo") || al_equal(hd, "tailcall-clo"))) {
+        return xaAirRtRawScanBody(xaAirRtRawPushList(tail(form), rem), target, bcloTbl, cons("rt_call_clo", acc));
+      } else if ((al_equal(hd, "sdiv") || al_equal(hd, "udiv") || al_equal(hd, "srem") || al_equal(hd, "urem"))) {
+        return xaAirRtRawScanBody(xaAirRtRawPushList(tail(form), rem), target, bcloTbl, cons("rt_div_zero", acc));
+      } else if (al_equal(hd, "trap")) {
+        const kind = xaAirRtKwStr(nth(1n, form));
+        return xaAirRtRawScanBody(rem, target, bcloTbl, cons((al_equal(kind, "user") ? "rt_b_error" : xaAirRtTrapLabel(kind)), acc));
+      } else {
+        return xaAirRtRawScanBody(xaAirRtRawPushList(tail(form), rem), target, bcloTbl, acc);
+      }
+    }
+  }
+}
+
+/** Indexes raw merged runtime routines into body, alias, signature, error-root, and label maps in one pass. */
+export function xaAirRtRawBuildMapsAndLbls(forms: unknown, bodyM: unknown, aliasM: unknown, sigs: unknown, errAcc: unknown, lblM: unknown): unknown {
+  if ((forms === null)) {
+    return [bodyM, aliasM, sigs, errAcc, lblM];
+  } else {
+    const f = head(forms);
+    if ((pairp(f) && al_equal(xaAirRtKwStr(head(f)), "routine"))) {
+      const hdr = xaAirRtParseRoutineHdr(f);
+      const nm = nth(0n, hdr);
+      const params = nth(1n, hdr);
+      const rets = nth(2n, hdr);
+      const attrs = nth(3n, hdr);
+      const body = nth(4n, hdr);
+      const arity = (al_truthy(xaAirRtVariadicRtP(nm)) ? -1n : xaListLen(params));
+      const bodyM1 = xaSbPut(nm, body, bodyM);
+      const aliasM1 = xaAirRtShakeRegAttrAliases(attrs, nm, xaSbPut(nm, nm, aliasM));
+      const sigs1 = xaSbPut(nm, rets, sigs);
+      const err1 = (((al_len(nm) >= 7n) && al_equal(al_sub(nm, 0n, 7n), "rt_err_")) ? cons(nm, errAcc) : errAcc);
+      const lblM1 = xaAirRtRegEntryAliases(attrs, arity, xaSbPut(nm, [nm, null, arity], lblM));
+      return xaAirRtRawBuildMapsAndLbls(tail(forms), bodyM1, aliasM1, sigs1, err1, lblM1);
+    } else {
+      return xaAirRtRawBuildMapsAndLbls(tail(forms), bodyM, aliasM, sigs, errAcc, lblM);
+    }
+  }
+}
+
+/** Convenience wrapper returning the body, alias, signature, and error-root maps for raw pre-lowering shaking. */
+export function xaAirRtRawBuildMaps(forms: unknown, bodyM: unknown, aliasM: unknown, sigs: unknown, errAcc: unknown): unknown {
+  const r = xaAirRtRawBuildMapsAndLbls(forms, bodyM, aliasM, sigs, errAcc, new Map());
+  return [nth(0n, r), nth(1n, r), nth(2n, r), nth(3n, r)];
+}
+
+/** Computes transitive reachability directly on raw Alien-S v2 routine bodies before lowering. */
+export function xaAirRtRawWorklist(wl: unknown, visited: unknown, aliasM: unknown, bodyM: unknown, target: unknown, bcloTbl: unknown): unknown {
+  if ((wl === null)) {
+    return visited;
+  } else {
+    const sym_2 = head(wl);
+    const rest = tail(wl);
+    const ch = (stringp(sym_2) ? xaSbGet(sym_2, aliasM) : null);
+    if ((ch === null)) {
+      return xaAirRtRawWorklist(rest, visited, aliasM, bodyM, target, bcloTbl);
+    } else {
+      const cname = tail(ch);
+      if ((!(xaSbGet(cname, visited) === null))) {
+        return xaAirRtRawWorklist(rest, visited, aliasM, bodyM, target, bcloTbl);
+      } else {
+        const visited1 = xaSbPut(cname, true, visited);
+        const bh = xaSbGet(cname, bodyM);
+        const refs = ((bh === null) ? null : xaAirRtRawScanBody(tail(bh), target, bcloTbl, null));
+        return xaAirRtRawWorklist(xaRevPrepend(refs, rest), visited1, aliasM, bodyM, target, bcloTbl);
+      }
+    }
+  }
+}
+
+/** Keeps all static data forms and only the reachable raw routine forms selected by pre-lowering tree shaking. */
+export function xaAirRtRawFilterForms(forms: unknown, visited: unknown, acc: unknown): unknown {
+  if ((forms === null)) {
+    return reverse(acc);
+  } else {
+    const f = head(forms);
+    if ((pairp(f) && al_equal(xaAirRtKwStr(head(f)), "routine"))) {
+      const nm = xaAirRtRoutineName(f);
+      return xaAirRtRawFilterForms(tail(forms), visited, ((xaSbGet(nm, visited) === null) ? acc : cons(f, acc)));
+    } else {
+      return xaAirRtRawFilterForms(tail(forms), visited, cons(f, acc));
+    }
+  }
+}
+
+/** Pre-shakes raw merged runtime routines before lowering to skip dead routines, returning (rt-mod . full-lbl-map). */
+export function xaAirRtShakenModFromRefsOpts(target: unknown, uRefs: unknown, extraRoots: unknown, fixEffP: unknown): unknown {
+  const forms = xaAirRtFullMergedForms();
+  const maps = xaAirRtRawBuildMapsAndLbls(forms, new Map(), new Map(), xaAirRtDefaultSigs(), null, new Map());
+  const bodyM = nth(0n, maps);
+  const aliasM = nth(1n, maps);
+  const sigs = nth(2n, maps);
+  const errRoots = nth(3n, maps);
+  const lblMap = xaAirRtAddTrampLbls(nth(4n, maps));
+  const coreRoots = ["rt_alloc", "rt_alloc_slow", "rt_rem_slot", "rt_gc_run", "rt_gc_copy", "rt_gc_scan_obj", "rt_gc_scan_range", "rt_gc_sweep_syms", "rt_gc_grow_for", "rt_intern_buf", "rt_b_string_to_symbol", "rt_str_alloc", "rt_sb_stack_err", "rt_div_zero", "rt_prim_oob", "rt_b_error", "rt_fatal_str", "rt_err_notfn", "rt_err_arity", "rt_err_arity_clo", "rt_err_type", "rt_err_catch_depth", "rt_arena_enter", "rt_arena_exit", "rt_arena_exit_mv", "rt_arena_unwind_to", "rt_alloc_clo"];
+  const wl0 = xaRevPrepend(errRoots, xaRevPrepend(coreRoots, xaRevPrepend(extraRoots, uRefs)));
+  const bcloTbl = xaAirRtBcloTable();
+  const visited = xaAirRtRawWorklist(wl0, new Map(), aliasM, bodyM, target, bcloTbl);
+  const keptForms = xaAirRtRawFilterForms(forms, visited, null);
+  const df = xaAirRtLowerModItems(keptForms, target, sigs, null, null);
+  const fns = (al_truthy(fixEffP) ? xaAirLFixEffects(tail(df)) : tail(df));
+  return cons(xaAirMkMod("xa_rt_full", head(df), fns, ["privileged"]), lblMap);
+}
+
+export function xaAirRtShakenModAndLblMapOpts(target: unknown, userLmod: unknown, extraRoots: unknown, fixEffP: unknown): unknown {
+  const uRefs = ((userLmod === null) ? null : xaAirRtShakeScanModFns(xaAirModFuncs(userLmod), null));
+  return xaAirRtShakenModFromRefsOpts(target, uRefs, extraRoots, fixEffP);
+}
+
+/** Pre-shakes and lowers the portable runtime (without effect fixup) together with its full label map. */
+export function xaAirRtShakenModAndLblMap(target: unknown, userLmod: unknown, extraRoots: unknown): unknown {
+  return xaAirRtShakenModAndLblMapOpts(target, userLmod, extraRoots, null);
+}
+
+/** Returns only the pre-shaken lowered AIR runtime module for a user program and extra roots. */
+export function xaAirRtShakenMod(target: unknown, userLmod: unknown, extraRoots: unknown): unknown {
+  return head(xaAirRtShakenModAndLblMapOpts(target, userLmod, extraRoots, null));
+}
+
+/** Deduplicates runtime symbol names while preserving stable export order for the JIT symbol table. */
+export function xaAirRtJitSymsDedup(xs: unknown, seen: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    const s = head(xs);
+    if ((stringp(s) && (xaSbGet(s, seen) === null))) {
+      return xaAirRtJitSymsDedup(tail(xs), xaSbPut(s, true, seen), cons(s, acc));
+    } else {
+      return xaAirRtJitSymsDedup(tail(xs), seen, acc);
+    }
+  }
+}
+
+/** Builds the complete exported JIT symbol list (runtime functions, trampolines, BSS globals, and rt_clo_* closures). */
+export function xaAirRtJitSymsFrom(lmap: unknown): unknown {
+  const bclo = xaAirRtBcloTable();
+  const tramps = ["_start", "rt_gc_entry", "rt_call_clo", "rt_call_clo_vec", "rt_b_xa_try", "rt_unwind_return", "rt_bad_ret", "rt_try_catch", "rt_clone_thread", "rt_jit_invoke_tramp", "rt_sb_longjmp", "rt_cons_slow", "rt_f64_xmm0_to_int", "rt_bytes_notstr", "rt_err_i64_r0", "rt_err_i64_r1", "rt_err_i64_r2", "rt_err_i64_r3", "rt_err_i64_r4", "rt_err_i64_r5", "rt_err_i64_r6", "rt_err_i64_r7", "rt_err_i64_r8", "rt_err_i64_r9", "rt_err_i64_r10", "rt_err_i64_r11", "rt_err_i64_r12", "rt_err_i64_r13", "rt_err_i64_r14", "rt_err_i64_r15"];
+  const globals = ["xa_bss_base", "rt_static_roots_start", "rt_val_t", "rt_val_empty_str", "rt_user_cli_list", "rt_cli_call_args", "rt_static_roots_end", "rt_str_empty", "rt_jit_symtab", "rt_opt_sbworker", "rt_dyn_roots_head", "rt_mut_roots_head", "rt_const_roots_head", "rt_arena_stack", "rt_rem_head", "rt_cli_argc", "rt_cli_argv", "rt_cli_envp", "rt_main_stk_limit", "rt_const_frozen", "rt_perm_lock", "rt_perm_ptr", "rt_perm_end", "rt_sym_lock", "rt_sym_buckets", "rt_semi_size", "rt_multicore_active", "rt_node_id", "rt_next_local_id", "rt_actor_lock", "rt_actor_buckets", "rt_mon_fl_lock", "rt_mon_freelist", "rt_msg_slab_lock", "rt_msg_slab_head", "rt_msg_slab_cnt", "rt_dead_thr_lock", "rt_dead_thr_head", "rt_pool_lock", "rt_pool_inited", "rt_pool_nworkers", "rt_pool_wake_seq", "rt_pool_l0_lock", "rt_pool_l0_job", "rt_pool_l0_gen", "rt_pool_l0_done", "rt_pool_l0_scratch", "rt_pool_l0_inline_job", "rt_pool_l1_lock", "rt_pool_l1_job", "rt_pool_l1_done", "rt_pool_l1_helpers", "rt_pool_l1_inline_job", "rt_pool_fut_lock", "rt_pool_fut_ring", "rt_pool_fut_head", "rt_pool_fut_tail", "rt_peer_lock", "rt_peer_buckets", "rt_listen_fd", "rt_listen_port", "rt_tcp_conn_cnt", "rt_remote_pend", "rt_cpend_next", "rt_conn_pend", "rt_hs_next", "rt_hs_slots", "rt_ux_fd_lock", "rt_ux_fd_generation", "rt_unix_fd_tab", "rt_has_avx2_fma"];
+  const all = xaAppendFast(mapKeys(lmap), xaAppendFast(tramps, xaAppendFast(globals, mapKeys(bclo))));
+  return xaAirRtJitSymsDedup(all, new Map(), null);
+}
+
+/** Returns the full deduplicated JIT runtime symbol table derived from the full merged label map. */
+export function xaAirRtJitSyms(): unknown {
+  return xaAirRtJitSymsFrom(xaAirRtFullFnLblMap());
+}
+
+/** Tests whether a symbol references any JIT or sandbox runtime entry point or closure. */
+export function xaAirRtJitRefP(sym_2: unknown): unknown {
+  return (al_equal(sym_2, "rt_b_xa_jit_call") || (al_equal(sym_2, "rt_b_xa_jit_sandbox") || (al_equal(sym_2, "rt_b_xa_jit_sandbox_stats") || (al_equal(sym_2, "rt_b_xa_jit_sandbox_isolated") || (al_equal(sym_2, "rt_build_jit_symalist") || (al_equal(sym_2, "rt_clo_xa_jit_call") || (al_equal(sym_2, "rt_clo_xa_jit_sandbox") || (al_equal(sym_2, "rt_clo_xa_jit_sandbox_stats") || al_equal(sym_2, "rt_clo_xa_jit_sandbox_isolated")))))))));
+}
+
+/** Reports whether any symbol in a reference list invokes JIT or sandbox runtime support. */
+export function xaAirRtAnyJitRefP(refs: unknown): unknown {
+  if ((refs === null)) {
+    return null;
+  } else if (al_truthy(xaAirRtJitRefP(head(refs)))) {
+    return true;
+  } else {
+    return xaAirRtAnyJitRefP(tail(refs));
+  }
+}
+
+/** Tests whether a compiled module defines a JIT compiler entry function (xa-jit-compile*). */
+export function xaAirRtJitFnNameP(nm: unknown): unknown {
+  return (al_equal(nm, "xa-jit-compile") || (al_equal(nm, "xa-jit-compile-sandbox") || (al_equal(nm, "xa_jit_compile") || al_equal(nm, "xa_jit_compile_sandbox"))));
+}
+
+/** Reports whether any function in a module is a JIT compiler entry point. */
+export function xaAirRtAnyJitFnP(fns: unknown): unknown {
+  if ((fns === null)) {
+    return null;
+  } else if (al_truthy(xaAirRtJitFnNameP(xaAirFnName(head(fns))))) {
+    return true;
+  } else {
+    return xaAirRtAnyJitFnP(tail(fns));
+  }
+}
+
+/** Determines whether a lowered module requires the full JIT symbol table and unshaken runtime exports. */
+export function xaAirRtModUsesJitP(lmod: unknown): unknown {
+  if ((lmod === null)) {
+    return null;
+  } else {
+    return al_or(xaAirRtAnyJitFnP(xaAirModFuncs(lmod)), () => al_or(xaAirRtAnyJitRefP(xaAirRtShakeScanModFns(xaAirModFuncs(lmod), null)), () => xaAirRtAnyJitRefP(xaAirRtCollectBcloRefs(lmod, null))));
+  }
+}
+
+/** Filters candidate JIT symbol names to those actually defined in the linked symbol map. */
+export function xaAirRtFilterDefinedSyms(syms: unknown, defMap: unknown, acc: unknown): unknown {
+  if ((syms === null)) {
+    return reverse(acc);
+  } else {
+    const s = head(syms);
+    return xaAirRtFilterDefinedSyms(tail(syms), defMap, ((xaSbGet(s, defMap) === null) ? acc : cons(s, acc)));
+  }
+}
+
+/** Builds a name-presence map from a list of AIR functions for subset parity assertions. */
+export function xaAirRtFnNamesMap(fns: unknown, m: unknown): unknown {
+  if ((fns === null)) {
+    return m;
+  } else {
+    return xaAirRtFnNamesMap(tail(fns), xaSbPut(xaAirFnName(head(fns)), true, m));
+  }
+}
+
+/** Checks that every function in a list is present in a target name map. */
+export function xaAirRtFnSubsetP(fns: unknown, targetM: unknown): unknown {
+  if ((fns === null)) {
+    return true;
+  } else if ((xaSbGet(xaAirFnName(head(fns)), targetM) === null)) {
+    return null;
+  } else {
+    return xaAirRtFnSubsetP(tail(fns), targetM);
+  }
+}
+
+/** Verifies the full M4b merged runtime on x86-64 and aarch64, label-map parity, and pre-shaken vs post-shaken soundness. */
+export function xaAirRtM4bSelftest(): unknown {
+  const mX64 = xaAirRtFullMod("x86-64");
+  const mA64 = xaAirRtFullMod("aarch64");
+  const vx64 = xaAirVerifyModOpts(mX64, true);
+  const va64 = xaAirVerifyModOpts(mA64, true);
+  const e0 = (al_truthy(head(vx64)) ? null : cons(("x64 full verify failed: " + String(nth(1n, vx64))), null));
+  const e1 = (al_truthy(head(va64)) ? e0 : cons(("a64 full verify failed: " + String(nth(1n, va64))), e0));
+  const lmap = xaAirRtFullFnLblMap();
+  const loweredLmap = (() => {
+  const __th_1 = xaAirRtBuildFnLblLoop(xaAirModFuncs(mX64), new Map());
+  const __th_2 = xaSbPut("rt_gc_entry", ["rt_gc_entry", null, 0n], __th_1);
+  const __th_3 = xaSbPut("rt_call_clo", ["rt_call_clo", null, 3n], __th_2);
+  const __th_4 = xaSbPut("rt_call_clo_vec", ["rt_call_clo_vec", null, 2n], __th_3);
+  const __th_5 = xaSbPut("rt_b_xa_try", ["rt_b_xa_try", null, 1n], __th_4);
+  const __th_6 = xaSbPut("rt_unwind_return", ["rt_unwind_return", null, 1n], __th_5);
+  const __th_7 = xaSbPut("rt_clone_thread", ["rt_clone_thread", null, 4n], __th_6);
+  const __th_8 = xaSbPut("rt_jit_invoke_tramp", ["rt_jit_invoke_tramp", null, 7n], __th_7);
+  return xaSbPut("rt_sb_longjmp", ["rt_sb_longjmp", null, 1n], __th_8);
+})();
+  const e2 = ((al_equal(lmap, loweredLmap) && al_equal(tail(xaSbGet("rt_b_sha256", lmap)), ["rt_b_sha256", null, 1n]) && al_equal(tail(xaSbGet("rt_b_hmac_sha256", lmap)), ["rt_b_hmac_sha256", null, 2n]) && al_equal(tail(xaSbGet("rt_b_funcall", lmap)), ["rt_b_funcall", null, -1n]) && al_equal(tail(xaSbGet("rt_b_apply", lmap)), ["rt_b_apply", null, -1n]) && al_equal(tail(xaSbGet("rt_b_xa_jit_sandbox", lmap)), ["rt_b_xa_jit_sandbox", null, -1n]) && al_equal(tail(xaSbGet("rt_clone_thread", lmap)), ["rt_clone_thread", null, 4n]) && al_equal(tail(xaSbGet("rt_jit_invoke_tramp", lmap)), ["rt_jit_invoke_tramp", null, 7n]) && al_equal(tail(xaSbGet("rt_call_clo_vec", lmap)), ["rt_call_clo_vec", null, 2n])) ? e1 : cons("full fn-lbl-map check failed", e1));
+  const shkX64 = xaAirRtShakeMod(null, mX64, null);
+  const shkPrX64 = xaAirRtShakenModAndLblMapOpts("x86-64", null, null, true);
+  const shknX64 = head(shkPrX64);
+  const shkA64 = xaAirRtShakeMod(null, mA64, null);
+  const shknA64 = head(xaAirRtShakenModAndLblMapOpts("aarch64", null, null, true));
+  const vshkX64 = xaAirVerifyModOpts(shknX64, true);
+  const vshkA64 = xaAirVerifyModOpts(shknA64, true);
+  const e3 = ((al_truthy(head(vshkX64)) && al_truthy(head(vshkA64)) && al_equal(tail(shkPrX64), lmap) && al_truthy(xaAirRtFnSubsetP(xaAirModFuncs(shkX64), xaAirRtFnNamesMap(xaAirModFuncs(shknX64), new Map()))) && al_truthy(xaAirRtFnSubsetP(xaAirModFuncs(shkA64), xaAirRtFnNamesMap(xaAirModFuncs(shknA64), new Map())))) ? e2 : cons("shaken-mod parity/verify failed", e2));
+  if ((e3 === null)) {
+    return [true, "xa-air-rt-m4b-selftest", xaListLen(xaAirModFuncs(mX64))];
+  } else {
+    return [null, "xa-air-rt-m4b-selftest", reverse(e3)];
+  }
+}
+
+/** Asserts that every GC/allocator routine carries noguard and never declares a GC-traced val SSA slot. */
+export function xaAirRtCheckGcNogcSlots(fns: unknown, names: unknown, errs: unknown): unknown {
+  if ((names === null)) {
+    return errs;
+  } else {
+    const nm = head(names);
+    const fn = xaAirRtFindFn(fns, nm);
+    if ((fn === null)) {
+      return xaAirRtCheckGcNogcSlots(fns, tail(names), cons(("missing GC fn: " + nm), errs));
+    } else {
+      const hasVal = xaAirRtValtblHasValP(xaAirFnValord(fn), xaAirFnValtbl(fn));
+      const hasNg = xaAirVHasAttrP(xaAirFnAttrs(fn), "noguard");
+      const e1 = (al_truthy(hasVal) ? cons(("GC fn uses val type (N>0): " + nm), errs) : errs);
+      const e2 = (al_truthy(hasNg) ? e1 : cons(("GC fn missing noguard: " + nm), e1));
+      return xaAirRtCheckGcNogcSlots(fns, tail(names), e2);
+    }
+  }
+}
+
+/** Finds a lowered AIR function by exact string name in a module's function list. */
+export function xaAirRtFindFn(fns: unknown, nm: unknown): unknown {
+  if ((fns === null)) {
+    return null;
+  } else if (al_equal(xaAirFnName(head(fns)), nm)) {
+    return head(fns);
+  } else {
+    return xaAirRtFindFn(tail(fns), nm);
+  }
+}
+
+/** Checks whether a lowered function's SSA value table contains any GC-traced "val"-typed slot. */
+export function xaAirRtValtblHasValP(vord: unknown, valtbl: unknown): unknown {
+  if ((vord === null)) {
+    return null;
+  } else {
+    const e = xaSbGet(head(vord), valtbl);
+    const ty = ((e === null) ? null : nth(1n, tail(e)));
+    if ((stringp(ty) && al_equal(ty, "val"))) {
+      return true;
+    } else {
+      return xaAirRtValtblHasValP(tail(vord), valtbl);
+    }
+  }
+}
+
+/** Checks whether any instruction in a block issues a direct call to a named target routine. */
+export function xaAirRtInstsCallP(insts: unknown, i: unknown, n: unknown, target: unknown): unknown {
+  if ((i >= n)) {
+    return null;
+  } else {
+    const ins = xaAirVInstAt(insts, i);
+    const op = xaAirInstOp(ins);
+    const args = xaAirInstArgs(ins);
+    if ((al_equal(op, "call") && pairp(args) && al_equal(head(args), [sym("imm-sym"), target]))) {
+      return true;
+    } else {
+      return xaAirRtInstsCallP(insts, al_wrap((i + 1n)), n, target);
+    }
+  }
+}
+
+/** Checks whether any block in a function calls or tailcalls a named target routine. */
+export function xaAirRtBlksCallP(blocks: unknown, b: unknown, nb: unknown, target: unknown): unknown {
+  if ((b >= nb)) {
+    return null;
+  } else {
+    const blk = xaAirVBlkAt(blocks, b);
+    const insts = xaAirBlkInsts(blk);
+    const tm = xaAirBlkTerm(blk);
+    const targs = ((tm === null) ? null : xaAirTermArgs(tm));
+    if ((al_truthy(xaAirRtInstsCallP(insts, 0n, xaAirVNinsts(insts), target)) || ((!(tm === null)) && al_equal(xaAirTermOp(tm), "tailcall") && pairp(targs) && al_equal(head(targs), [sym("imm-sym"), target])))) {
+      return true;
+    } else {
+      return xaAirRtBlksCallP(blocks, al_wrap((b + 1n)), nb, target);
+    }
+  }
+}
+
+/** Reports whether a lowered AIR function directly calls or tailcalls a given target symbol. */
+export function xaAirRtFnCallsP(fn: unknown, target: unknown): unknown {
+  const blocks = xaAirFnBlocks(fn);
+  return xaAirRtBlksCallP(blocks, 0n, xaAirVNblks(blocks), target);
+}
+
+/** Returns the first non-void return operand found across a function's basic blocks. */
+export function xaAirRtBlksRetOp(blocks: unknown, b: unknown, nb: unknown): unknown {
+  if ((b >= nb)) {
+    return null;
+  } else {
+    const blk = xaAirVBlkAt(blocks, b);
+    const tm = xaAirBlkTerm(blk);
+    const targs = ((tm === null) ? null : xaAirTermArgs(tm));
+    if (((!(tm === null)) && al_equal(xaAirTermOp(tm), "ret") && pairp(targs))) {
+      return head(targs);
+    } else {
+      return xaAirRtBlksRetOp(blocks, al_wrap((b + 1n)), nb);
+    }
+  }
+}
+
+/** Extracts the return operand of a single-return test function for selftest assertions. */
+export function xaAirRtFnRetOp(fn: unknown): unknown {
+  const blocks = xaAirFnBlocks(fn);
+  return xaAirRtBlksRetOp(blocks, 0n, xaAirVNblks(blocks));
+}
+
+/** Self-test suite verifying M4a core and M4b Alien-S v2 lowering, print/parse roundtrip, noguard GC invariants, and regressions. */
+export function xaAirRtSelftest(): unknown {
+  const mX64 = xaAirRtCoreMod("x86-64");
+  const mA64 = xaAirRtCoreMod("aarch64");
+  const vx64 = xaAirVerifyModOpts(mX64, true);
+  const va64 = xaAirVerifyModOpts(mA64, true);
+  const e0 = (al_truthy(head(vx64)) ? null : cons(("x64 verify failed: " + String(nth(1n, vx64))), null));
+  const e1 = (al_truthy(head(va64)) ? e0 : cons(("a64 verify failed: " + String(nth(1n, va64))), e0));
+  const px64 = xaAirParseStr(xaAirPrintMod(mX64));
+  const e2 = (al_truthy(head(px64)) ? e1 : cons(("x64 print/parse failed: " + String(tail(px64))), e1));
+  const e3 = xaAirRtCheckGcNogcSlots(xaAirModFuncs(mX64), ["rt_alloc", "rt_alloc_slow", "rt_gc_copy", "rt_gc_scan_range", "rt_gc_scan_obj", "rt_gc_sweep_syms", "rt_gc_run", "rt_gc_grow_for"], e2);
+  const lmap = xaAirRtCoreFnLblMap();
+  const e4 = ((al_equal(tail(xaSbGet("rt_b_cons", lmap)), ["rt_b_cons", null, 2n]) && al_equal(tail(xaSbGet("rt_b_vec", lmap)), ["rt_b_vec", null, -1n]) && al_equal(tail(xaSbGet("rt_b_not", lmap)), ["rt_b_not", null, 1n]) && al_equal(tail(xaSbGet("rt_intern_buf", lmap)), ["rt_intern_buf", null, 2n]) && al_equal(tail(xaSbGet("rt_err_type", lmap)), ["rt_err_type", null, 0n])) ? e3 : cons("fn-lbl-map check failed", e3));
+  const tmod = xaAirRtLowerMod("t_impl", [[sym("routine"), "f_impl", [[sym("n"), sym("i64")]], sym("->"), [sym("i64")], [sym("attrs"), sym("noguard")], [sym("let"), [[sym("sum"), sym("i64"), 0n], [sym("i"), sym("i64"), 0n]], [sym("while"), [sym("<"), sym("i"), sym("n")], [sym("set!"), sym("i"), [sym("+"), sym("i"), 1n]], [sym("let"), [[sym("i"), sym("i64"), 99n]], [sym("set!"), sym("i"), [sym("+"), sym("i"), 1n]]], [sym("if"), [sym("=="), sym("i"), 2n], [sym("continue")]], [sym("if"), [sym(">"), sym("i"), 5n], [sym("break")]], [sym("impl"), [sym("x86-64"), [sym("set!"), sym("sum"), [sym("+"), sym("sum"), sym("i")]]], [sym("aarch64"), [sym("set!"), sym("sum"), [sym("+"), sym("sum"), [sym("*"), sym("i"), 2n]]]], [sym("portable"), [sym("set!"), sym("sum"), [sym("+"), sym("sum"), sym("i")]]]]], [sym("ret"), sym("sum")]]]], "aarch64");
+  const vt = xaAirVerifyModOpts(tmod, true);
+  const e5 = (al_truthy(head(vt)) ? e4 : cons(("t_impl verify failed: " + String(nth(1n, vt))), e4));
+  const growX64 = xaAirRtFindFn(xaAirModFuncs(mX64), "rt_gc_grow_for");
+  const growA64 = xaAirRtFindFn(xaAirModFuncs(mA64), "rt_gc_grow_for");
+  const e6 = (((!(growX64 === null)) && (!(growA64 === null)) && al_truthy(xaAirRtFnCallsP(growX64, "rt_gc_entry")) && (!(al_truthy(xaAirRtFnCallsP(growX64, "rt_gc_run")))) && al_truthy(xaAirRtFnCallsP(growA64, "rt_gc_entry")) && (!(al_truthy(xaAirRtFnCallsP(growA64, "rt_gc_run"))))) ? e5 : cons("rt_gc_grow_for gc_entry check failed", e5));
+  const eqsetMod = xaAirRtLowerMod("t_eq_set", [[sym("routine"), "f_eq_set", [[sym("c"), sym("i64")], [sym("y"), sym("i64")]], sym("->"), [sym("i64")], [sym("let"), [[sym("x"), sym("i64"), 10n]], [sym("if"), [sym("!="), sym("c"), 0n], [sym("set!"), sym("x"), sym("y")], [sym("set!"), sym("x"), sym("y")]], [sym("ret"), sym("x")]]]], "x86-64");
+  const veq = xaAirVerifyModOpts(eqsetMod, true);
+  const eqsetFn = xaAirRtFindFn(xaAirModFuncs(eqsetMod), "f_eq_set");
+  const e7 = ((al_truthy(head(veq)) && (!(eqsetFn === null)) && al_equal(xaAirRtFnRetOp(eqsetFn), [sym("var"), "y"])) ? e6 : cons("t_eq_set check failed", e6));
+  const m4bFormsA = [[sym("data"), "d_m4b", "string", "m4b"], [sym("routine"), "f_arch", null, sym("->"), [sym("i64")], [sym("ret"), 999n]], [sym("routine"), "f_mem_jit", null, sym("->"), [sym("i64")], [sym("let"), [[sym("p"), sym("ptr"), [sym("alloca"), 64n]]], [sym("icache-flush"), [sym("ptr->i64"), sym("p")], 64n], [sym("ret"), [sym("ptr->i64"), sym("p")]]]], [sym("routine"), "f_float", [[sym("x"), sym("i64")], [sym("a"), sym("f64")], [sym("b"), sym("f64")]], sym("->"), [sym("i64")], [sym("let*"), [[sym("c"), sym("f64"), [sym("fadd"), [sym("fsub"), [sym("fmul"), sym("a"), sym("b")], [sym("fdiv"), sym("a"), [sym("f"), 2.0]]], [sym("fsqrt"), [sym("f"), 9.0]]]], [sym("cf"), sym("f64"), [sym("fma"), sym("a"), sym("b"), sym("c")]], [sym("d"), sym("f64"), [sym("fadd"), sym("cf"), [sym("i64->f64"), sym("x")]]], [sym("f32a"), sym("f32"), [sym("f64->f32"), sym("a")]], [sym("f32b"), sym("f32"), [sym("f64->f32"), sym("b")]], [sym("f32c"), sym("f32"), [sym("f32-fma"), sym("f32a"), sym("f32b"), [sym("f32-add"), [sym("f32-sub"), sym("f32a"), sym("f32b")], [sym("f32-mul"), sym("f32a"), [sym("f32-div"), sym("f32b"), [sym("f64->f32"), [sym("f"), 2.0]]]]]]], [sym("d2"), sym("f64"), [sym("fadd"), sym("d"), [sym("f32->f64"), sym("f32c")]]], [sym("ok"), sym("b1"), [sym("and"), [sym("f=="), sym("d2"), sym("d2")], [sym("f!="), sym("d2"), [sym("f"), 0.0]], [sym("f<"), [sym("f"), 1.0], [sym("f"), 2.0]], [sym("f<="), [sym("f"), 1.0], [sym("f"), 1.0]], [sym("f>"), [sym("f"), 2.0], [sym("f"), 1.0]], [sym("f>="), [sym("f"), 2.0], [sym("f"), 2.0]], [sym("f-ord"), sym("d2"), sym("d2")]]], [sym("b64"), sym("i64"), [sym("f64->bits"), [sym("bits->f64"), [sym("f64->bits"), sym("d2")]]]], [sym("b32"), sym("i32"), [sym("f32->bits"), [sym("bits->f32"), [sym("f32->bits"), sym("f32c")]]]]], [sym("ret"), [sym("+"), [sym("f64->i64"), sym("d2")], sym("b64"), [sym("zext"), sym("i64"), sym("b32")], [sym("if"), sym("ok"), 1n, 0n]]]]], [sym("routine"), "f_bits", [[sym("x"), sym("i64")], [sym("y"), sym("i64")]], sym("->"), [sym("i64")], [sym("let*"), [[sym("p"), sym("i64"), [sym("popcnt"), sym("x")]], [sym("l"), sym("i64"), [sym("clz"), sym("x")]], [sym("tz"), sym("i64"), [sym("ctz"), sym("x")]], [sym("sw"), sym("i32"), [sym("bswap32"), [sym("trunc"), sym("i32"), sym("x")]]], [sym("r1"), sym("i64"), [sym("rotr32"), sym("x"), 7n]], [sym("r2"), sym("i32"), [sym("rotr32"), sym("sw"), 5n]], [sym("mh"), sym("i64"), [sym("mulh"), sym("x"), sym("y")]], [sym("umh"), sym("i64"), [sym("umulh"), sym("x"), sym("y")]], [sym("cy"), sym("i64"), [sym("cycles")]]], [sym("ret"), [sym("+"), sym("p"), sym("l"), sym("tz"), [sym("zext"), sym("i64"), sym("sw")], sym("r1"), [sym("zext"), sym("i64"), sym("r2")], sym("mh"), sym("umh"), sym("cy")]]]], [sym("routine"), "f_atomics", [[sym("x"), sym("i64")], [sym("y"), sym("i64")]], sym("->"), [sym("i64")], [sym("let"), [[sym("p"), sym("ptr"), [sym("alloca"), 64n]], [sym("acc"), sym("i64"), 0n], [sym("i"), sym("i64"), 0n]], [sym("store-rel"), sym("i64"), sym("p"), 0n, 10n], [sym("let"), [[sym("la"), sym("i64"), [sym("load-acq"), sym("i64"), sym("p"), 0n]], [sym("lv"), sym("i64"), [sym("load-vol"), sym("i64"), sym("p"), 0n]], [sym("xa"), sym("i64"), [sym("xadd"), sym("i64"), sym("p"), 0n, 5n]], [sym("xx"), sym("i64"), [sym("xchg"), sym("i64"), sym("p"), 0n, 20n]]], [sym("fence")], [sym("spin-hint")], [sym("while"), [sym("<"), sym("i"), 2n], [sym("set!"), sym("i"), [sym("+"), sym("i"), 1n]], [sym("let-mv"), [[sym("s"), sym("i64")], [sym("ov1"), sym("b1")]], [sym("add-ovf"), sym("x"), sym("y")], [sym("let-mv"), [[sym("d"), sym("i64")], [sym("ov2"), sym("b1")]], [sym("sub-ovf"), sym("s"), sym("y")], [sym("let-mv"), [[sym("m"), sym("i64")], [sym("ov3"), sym("b1")]], [sym("mul-ovf"), sym("d"), sym("y")], [sym("let-mv"), [[sym("old"), sym("i64")], [sym("ok"), sym("b1")]], [sym("cas"), sym("i64"), sym("p"), 0n, 20n, 30n], [sym("set!"), sym("acc"), [sym("+"), sym("acc"), sym("m"), sym("old"), [sym("if"), [sym("and"), sym("ov1"), sym("ov2"), sym("ov3"), sym("ok")], 1n, 0n]]]]]]]], [sym("ret"), [sym("+"), sym("acc"), sym("la"), sym("lv"), sym("xa"), sym("xx")]]]]], [sym("routine"), "f_clo", [[sym("c"), sym("val")], [sym("a"), sym("val")]], sym("->"), [sym("val")], [sym("let*"), [[sym("self"), sym("val"), [sym("clo-self")]], [sym("r"), sym("val"), [sym("call-clo"), sym("c"), sym("self"), sym("a")]]], [sym("tailcall-clo"), sym("c"), sym("r")]]]];
+  const m4bData = [head(m4bFormsA)];
+  const m4bR1 = tail(m4bFormsA);
+  const m4bR2 = [[sym("routine"), "f_arch", null, sym("->"), [sym("i64")], [sym("ret"), [sym("arch-id")]]], [sym("routine"), "f_merged_new", null, sym("->"), [sym("i64")], [sym("ret"), 77n]]];
+  const m4bX64 = xaAirRtLowerModGroups("m4b_test", "x86-64", m4bData, [m4bR1, m4bR2]);
+  const m4bA64 = xaAirRtLowerModGroups("m4b_test", "aarch64", m4bData, [m4bR1, m4bR2]);
+  const vm4bX64 = xaAirVerifyModOpts(m4bX64, true);
+  const vm4bA64 = xaAirVerifyModOpts(m4bA64, true);
+  const e8 = (al_truthy(head(vm4bX64)) ? e7 : cons(("m4b x64 verify failed: " + String(nth(1n, vm4bX64))), e7));
+  const e9 = (al_truthy(head(vm4bA64)) ? e8 : cons(("m4b a64 verify failed: " + String(nth(1n, vm4bA64))), e8));
+  const archX64 = xaAirRtFindFn(xaAirModFuncs(m4bX64), "f_arch");
+  const archA64 = xaAirRtFindFn(xaAirModFuncs(m4bA64), "f_arch");
+  const newX64 = xaAirRtFindFn(xaAirModFuncs(m4bX64), "f_merged_new");
+  const e10 = ((al_equal(xaListLen(xaAirModFuncs(m4bX64)), 7n) && (!(archX64 === null)) && (!(archA64 === null)) && (!(newX64 === null)) && al_equal(xaAirRtFnRetOp(archX64), [sym("imm-i"), 0n]) && al_equal(xaAirRtFnRetOp(archA64), [sym("imm-i"), 1n]) && al_equal(xaAirRtFnRetOp(newX64), [sym("imm-i"), 77n])) ? e9 : cons("m4b merge/arch-id check failed", e9));
+  const badSelMod = xaAirRtLowerMod("t_bad_sel", [[sym("routine"), "f_bad_sel", [[sym("x"), sym("i64")]], sym("->"), [sym("i64")], [sym("ret"), [sym("select"), sym("x"), 1n, 0n]]]], "x86-64");
+  const vbadSel = xaAirVerifyModOpts(badSelMod, true);
+  const e11 = ((head(vbadSel) === null) ? e10 : cons("non-b1 (select x 1 0) unexpectedly passed verification", e10));
+  if ((e11 === null)) {
+    return [true, "xa-air-rt-selftest", xaListLen(xaAirModFuncs(mX64))];
+  } else {
+    return [null, "xa-air-rt-selftest", reverse(e11)];
+  }
+}
+

@@ -1,0 +1,3250 @@
+// [Alien pure view (go) | 185 fns, 0 structs | 0 effectful]
+package alien
+
+// Alien semantics helpers used below
+type AlSym string
+
+type AlPair struct {
+	Head any
+	Tail any
+}
+
+func alSym(s string) AlSym { return AlSym(s) }
+func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
+func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }
+func alEq(a, b any) (eq bool) {
+	switch a.(type) {
+	case []any, map[any]any:
+		return false
+	}
+	defer func() {
+		if recover() != nil {
+			eq = false
+		}
+	}()
+	return a == b
+}
+func alEqual(a, b any) bool { // structural equality
+	switch x := a.(type) {
+	case []any:
+		y, ok := b.([]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for i := range x {
+			if !alEqual(x[i], y[i]) {
+				return false
+			}
+		}
+		return true
+	case map[any]any:
+		y, ok := b.(map[any]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for k, v := range x {
+			yv, exists := y[k]
+			if !exists || !alEqual(v, yv) {
+				return false
+			}
+		}
+		return true
+	default:
+		return alEq(a, b)
+	}
+}
+func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alAt(v any, i int64) any {
+	switch x := v.(type) {
+	case string:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []any:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	default:
+		return nil
+	}
+}
+func alVecRef(v any, i int64) any { return alAt(v, i) }
+func alLen(v any) int64 {
+	switch x := v.(type) {
+	case string:
+		return int64(len(x))
+	case []any:
+		return int64(len(x))
+	case map[any]any:
+		return int64(len(x))
+	default:
+		return 0
+	}
+}
+func alSub(s any, i, j int64) any {
+	switch x := s.(type) {
+	case string:
+		return x[i:j]
+	case []any:
+		return x[i:j]
+	default:
+		return nil
+	}
+}
+func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
+func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
+func alHead(x any) any { return x.(AlPair).Head }
+func alTail(x any) any { return x.(AlPair).Tail }
+
+// Normalizes an Alien-S v2 keyword (symbol, string, or nil) to a lowercase string for dispatch.
+func xaAirRtKwStr(x any) any {
+	if (x == nil) {
+		return "nil"
+	} else if symbolp(x) {
+		return symbolToString(x)
+	} else if stringp(x) {
+		return stringDowncase(x)
+	} else {
+		return nil
+	}
+}
+
+// Extracts a routine, data, or symbol label name verbatim from a string or symbol.
+func xaAirRtLblStr(x any) any {
+	if stringp(x) {
+		return x
+	} else if symbolp(x) {
+		return symbolToString(x)
+	} else {
+		return nil
+	}
+}
+
+// Parses and validates an Alien-S v2 type designator against the AIR type system.
+func xaAirRtParseTy(x any) any {
+	if symbolp(x) {
+		s := symbolToString(x)
+		if alTruthy(xaAirTypeValidP(s)) {
+			return s
+		} else {
+			panic(alCat("xa-air-rt: invalid type ", s))
+		}
+	} else if stringp(x) {
+		if alTruthy(xaAirTypeValidP(x)) {
+			return x
+		} else {
+			panic(alCat("xa-air-rt: invalid type ", x))
+		}
+	} else {
+		panic("xa-air-rt: type must be symbol or string")
+	}
+}
+
+// Wraps a list of SSA variable names into (var name) AIR operands in original order.
+func xaAirRtRevMapVars(vnames any, acc any) any {
+	if (vnames == nil) {
+		return reverse(acc)
+	} else {
+		return xaAirRtRevMapVars(alTail(vnames), alCons([]any{alSym("var"), alHead(vnames)}, acc))
+	}
+}
+
+// Tail-recursive equality membership check for small Stage-0 slot-ID and symbol lists.
+func xaAirRtInListP(x any, xs any) any {
+	if (xs == nil) {
+		return nil
+	} else if alEqual(x, alHead(xs)) {
+		return true
+	} else {
+		return xaAirRtInListP(x, alTail(xs))
+	}
+}
+
+// Removes all occurrences of a symbol from a list while preserving relative order.
+func xaAirRtDelSymLoop(xs any, nm any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else if alEqual(alHead(xs), nm) {
+		return xaAirRtDelSymLoop(alTail(xs), nm, acc)
+	} else {
+		return xaAirRtDelSymLoop(alTail(xs), nm, alCons(alHead(xs), acc))
+	}
+}
+
+// Allocates a fresh 4-slot hot / 12-slot cold SSA lowering state for one Alien-S v2 routine.
+func xaAirRtMkSt(target any, fnSigs any, fnRets any) any {
+	return []any{0, nil, nil, []any{nil, 0, map[any]any{}, 0, map[any]any{}, map[any]any{}, map[any]any{}, nil, target, fnSigs, fnRets, nil}}
+}
+
+// Reports whether the lowerer currently has an open basic block accepting instructions.
+func xaAirRtStOpenP(st any) any {
+	return (!(alVecRef(alVecRef(st, 3), 0) == nil))
+}
+
+// Returns the label name of the currently open basic block, or nil when closed.
+func xaAirRtStBname(st any) any {
+	b := alVecRef(alVecRef(st, 3), 0)
+	if (b == nil) {
+		return nil
+	} else {
+		return alVecRef(b, 0)
+	}
+}
+
+// Returns the SSA block-parameter list of the currently open basic block, or nil when closed.
+func xaAirRtStBparams(st any) any {
+	b := alVecRef(alVecRef(st, 3), 0)
+	if (b == nil) {
+		return nil
+	} else {
+		return alVecRef(b, 1)
+	}
+}
+
+// Returns the attribute list (e.g. loop-header) of the currently open basic block.
+func xaAirRtStBattrs(st any) any {
+	b := alVecRef(alVecRef(st, 3), 0)
+	if (b == nil) {
+		return nil
+	} else {
+		return alVecRef(b, 2)
+	}
+}
+
+// Returns the reversed instruction accumulator for the currently open basic block.
+func xaAirRtStInsts(st any) any {
+	return alVecRef(st, 1)
+}
+
+// Returns the reversed list of already-closed raw basic blocks for the current routine.
+func xaAirRtStFblks(st any) any {
+	return alVecRef(st, 2)
+}
+
+// Returns the next monotonically increasing SSA value-ID counter from the hot state.
+func xaAirRtStVid(st any) any {
+	return alVecRef(st, 0)
+}
+
+// Returns the next basic-block-ID counter from the cold state.
+func xaAirRtStBid(st any) any {
+	return alVecRef(alVecRef(st, 3), 1)
+}
+
+// Returns the map of already-allocated SSA value and block names to prevent collisions.
+func xaAirRtStUsed(st any) any {
+	return alVecRef(alVecRef(st, 3), 2)
+}
+
+// Returns the next lexical variable slot-ID counter from the cold state.
+func xaAirRtStSid(st any) any {
+	return alVecRef(alVecRef(st, 3), 3)
+}
+
+// Returns the lexical variable-name to slot-ID map active at the current program point.
+func xaAirRtStEnv(st any) any {
+	return alVecRef(alVecRef(st, 3), 4)
+}
+
+// Returns the slot-ID to AIR type map for all lexical variables in the current routine.
+func xaAirRtStStys(st any) any {
+	return alVecRef(alVecRef(st, 3), 5)
+}
+
+// Returns the current SSA operand map (slot-ID -> AIR operand) tracking mutable variable versions.
+func xaAirRtStSvals(st any) any {
+	return alVecRef(alVecRef(st, 3), 6)
+}
+
+// Returns the stack of enclosing while-loop descriptors used to lower break and continue.
+func xaAirRtStLoops(st any) any {
+	return alVecRef(alVecRef(st, 3), 7)
+}
+
+// Returns the compilation target string ("x86-64", "aarch64", or "portable") for impl selection.
+func xaAirRtStTarget(st any) any {
+	return alVecRef(alVecRef(st, 3), 8)
+}
+
+// Returns the module-wide routine-name to return-type-list map for call lowering.
+func xaAirRtStSigs(st any) any {
+	return alVecRef(alVecRef(st, 3), 9)
+}
+
+// Returns the declared return-type list of the routine currently being lowered.
+func xaAirRtStRets(st any) any {
+	return alVecRef(alVecRef(st, 3), 10)
+}
+
+// Returns the ordered list of in-scope lexical slot IDs eligible for join-point block parameters.
+func xaAirRtStAsids(st any) any {
+	return alVecRef(alVecRef(st, 3), 11)
+}
+
+// Functionally replaces the 12-slot cold state vector while keeping hot counters and block lists.
+func xaAirRtStWithCold(st any, ncold any) any {
+	return []any{alVecRef(st, 0), alVecRef(st, 1), alVecRef(st, 2), ncold}
+}
+
+// Updates the open basic block descriptor, current instruction list, and closed block list.
+func xaAirRtStSetBlk(st any, cbid any, bname any, bparams any, battrs any, instsRev any, fblksRev any) any {
+	c := alVecRef(st, 3)
+	cblk := func() any { if (cbid == nil) { return nil }; return []any{bname, bparams, battrs} }()
+	nc := []any{cblk, alVecRef(c, 1), alVecRef(c, 2), alVecRef(c, 3), alVecRef(c, 4), alVecRef(c, 5), alVecRef(c, 6), alVecRef(c, 7), alVecRef(c, 8), alVecRef(c, 9), alVecRef(c, 10), alVecRef(c, 11)}
+	return []any{alVecRef(st, 0), instsRev, fblksRev, nc}
+}
+
+// Updates the SSA value/block ID counters and reserved-name set after allocating a fresh name.
+func xaAirRtStSetIds(st any, vid any, bid any, used any) any {
+	c := alVecRef(st, 3)
+	nc := []any{alVecRef(c, 0), bid, used, alVecRef(c, 3), alVecRef(c, 4), alVecRef(c, 5), alVecRef(c, 6), alVecRef(c, 7), alVecRef(c, 8), alVecRef(c, 9), alVecRef(c, 10), alVecRef(c, 11)}
+	return []any{vid, alVecRef(st, 1), alVecRef(st, 2), nc}
+}
+
+// Replaces lexical environment, slot-type/value maps, and active slot-ID list on scope changes.
+func xaAirRtStSetVars(st any, sidCnt any, env any, stys any, svals any, asids any) any {
+	c := alVecRef(st, 3)
+	return xaAirRtStWithCold(st, []any{alVecRef(c, 0), alVecRef(c, 1), alVecRef(c, 2), sidCnt, env, stys, svals, alVecRef(c, 7), alVecRef(c, 8), alVecRef(c, 9), alVecRef(c, 10), asids})
+}
+
+// Replaces only the current slot-ID to SSA-operand map (used on set! and CFG joins).
+func xaAirRtStSetSvals(st any, svals any) any {
+	c := alVecRef(st, 3)
+	return xaAirRtStWithCold(st, []any{alVecRef(c, 0), alVecRef(c, 1), alVecRef(c, 2), alVecRef(c, 3), alVecRef(c, 4), alVecRef(c, 5), svals, alVecRef(c, 7), alVecRef(c, 8), alVecRef(c, 9), alVecRef(c, 10), alVecRef(c, 11)})
+}
+
+// Replaces the active while-loop stack when entering or leaving a loop body.
+func xaAirRtStSetLoops(st any, loops any) any {
+	c := alVecRef(st, 3)
+	return xaAirRtStWithCold(st, []any{alVecRef(c, 0), alVecRef(c, 1), alVecRef(c, 2), alVecRef(c, 3), alVecRef(c, 4), alVecRef(c, 5), alVecRef(c, 6), loops, alVecRef(c, 8), alVecRef(c, 9), alVecRef(c, 10), alVecRef(c, 11)})
+}
+
+// Probes prefixed numeric candidates until finding an unused SSA value or block name.
+func xaAirRtFreshNameLoop(pfx any, id any, used any) any {
+	cand := alCat(pfx, numberToString(id))
+	if (xaSbGet(cand, used) == nil) {
+		return []any{cand, alWrap((id + 1)), xaSbPut(cand, true, used)}
+	} else {
+		return xaAirRtFreshNameLoop(pfx, alWrap((id + 1)), used)
+	}
+}
+
+// Allocates a collision-free SSA value name with the given prefix and advances the value counter.
+func xaAirRtFreshVal(pfx any, st any) any {
+	r := xaAirRtFreshNameLoop(pfx, xaAirRtStVid(st), xaAirRtStUsed(st))
+	return alCons(nth(0, r), xaAirRtStSetIds(st, nth(1, r), xaAirRtStBid(st), nth(2, r)))
+}
+
+// Allocates a collision-free basic block label with the given prefix and advances the block counter.
+func xaAirRtFreshBlk(pfx any, st any) any {
+	r := xaAirRtFreshNameLoop(pfx, xaAirRtStBid(st), xaAirRtStUsed(st))
+	return alCons(nth(0, r), xaAirRtStSetIds(st, xaAirRtStVid(st), nth(1, r), nth(2, r)))
+}
+
+// Opens a new basic block with empty instruction list, ready to receive lowered AIR instructions.
+func xaAirRtOpenBlk(bname any, bparams any, battrs any, st any) any {
+	return xaAirRtStSetBlk(st, 1, bname, bparams, battrs, nil, xaAirRtStFblks(st))
+}
+
+// Appends an AIR instruction to the currently open block, dropping instructions in unreachable code.
+func xaAirRtPushInst(ins any, st any) any {
+	if (!alTruthy(xaAirRtStOpenP(st))) {
+		return st
+	} else {
+		return []any{alVecRef(st, 0), alCons(ins, alVecRef(st, 1)), alVecRef(st, 2), alVecRef(st, 3)}
+	}
+}
+
+// Finalizes the open basic block with its terminator and pushes it onto the closed-blocks list.
+func xaAirRtCloseBlk(term any, st any) any {
+	if (!alTruthy(xaAirRtStOpenP(st))) {
+		return st
+	} else {
+		fb := []any{xaAirRtStBname(st), xaAirRtStBparams(st), reverse(xaAirRtStInsts(st)), term, xaAirRtStBattrs(st)}
+		return xaAirRtStSetBlk(st, nil, nil, nil, nil, nil, alCons(fb, xaAirRtStFblks(st)))
+	}
+}
+
+// Emits a single-result AIR instruction with attributes, returning ((var . ty) . next-state).
+func xaAirRtEmit1Attrs(pfx any, ty any, op any, args any, attrs any, st any) any {
+	vr := xaAirRtFreshVal(pfx, st)
+	vn := alHead(vr)
+	ins := xaAirMkInst([]any{[]any{vn, ty}}, op, args, nil, nil, attrs)
+	return alCons(alCons([]any{alSym("var"), vn}, ty), xaAirRtPushInst(ins, alTail(vr)))
+}
+
+// Emits a single-result AIR instruction without extra attributes, returning ((var . ty) . next-state).
+func xaAirRtEmit1(pfx any, ty any, op any, args any, st any) any {
+	return xaAirRtEmit1Attrs(pfx, ty, op, args, nil, st)
+}
+
+// Emits a zero-result side-effecting AIR instruction carrying explicit attributes (e.g. memory ordering).
+func xaAirRtEmit0Attrs(op any, args any, attrs any, st any) any {
+	return xaAirRtPushInst(xaAirMkInst(nil, op, args, nil, nil, attrs), st)
+}
+
+// Emits a zero-result side-effecting AIR instruction (stores, fences, memcpy, void calls).
+func xaAirRtEmit0(op any, args any, st any) any {
+	return xaAirRtEmit0Attrs(op, args, nil, st)
+}
+
+// Allocates a new lexical slot ID, binding a source variable name to its AIR type and initial operand.
+func xaAirRtBindSlot(nm any, ty any, op any, st any) any {
+	sid := xaAirRtStSid(st)
+	env := xaSbPut(nm, sid, xaAirRtStEnv(st))
+	stys := xaSbPut(sid, ty, xaAirRtStStys(st))
+	svals := xaSbPut(sid, op, xaAirRtStSvals(st))
+	asids := alCons(sid, xaAirRtStAsids(st))
+	return xaAirRtStSetVars(st, alWrap((sid + 1)), env, stys, svals, asids)
+}
+
+// Collects identifier names introduced by a let/let*/let-mv binding list for shadowing analysis.
+func xaAirRtExtractBindingsNames(bs any, acc any) any {
+	if (bs == nil) {
+		return acc
+	} else {
+		b := alHead(bs)
+		if (pairp(b) && pairp(alTail(b))) {
+			nm := xaAirIdentStr(alHead(b))
+			return xaAirRtExtractBindingsNames(alTail(bs), func() any { if stringp(nm) { return alCons(nm, acc) }; return acc }())
+		} else {
+			return xaAirRtExtractBindingsNames(alTail(bs), acc)
+		}
+	}
+}
+
+// Masks shadowed local variable names to nil in a scan environment so inner set! forms are ignored.
+func xaAirRtShadowEnv(names any, env any) any {
+	if (names == nil) {
+		return env
+	} else {
+		return xaAirRtShadowEnv(alTail(names), xaSbPut(alHead(names), nil, env))
+	}
+}
+
+// Worklist-scans a while-loop body for outer slot IDs mutated by set! to determine loop-header SSA params.
+func xaAirRtScanMutLoop(wl any, sidsRev any, seen any) any {
+	if (wl == nil) {
+		return reverse(sidsRev)
+	} else {
+		item := alHead(wl)
+		rem := alTail(wl)
+		form := alHead(item)
+		env := alTail(item)
+		if (!(pairp(form) && alTruthy(xaAirProperListP(form)))) {
+			return xaAirRtScanMutLoop(rem, sidsRev, seen)
+		} else {
+			hd := xaAirRtKwStr(alHead(form))
+			if alEqual(hd, "set!") {
+				nm := xaAirIdentStr(nth(1, form))
+				h := func() any { if stringp(nm) { return xaSbGet(nm, env) }; return nil }()
+				sid := func() any { if (h == nil) { return nil }; return alTail(h) }()
+				if ((!(sid == nil)) && (xaAirRtInListP(sid, seen) == nil)) {
+					return xaAirRtScanMutLoop(rem, alCons(sid, sidsRev), alCons(sid, seen))
+				} else {
+					return xaAirRtScanMutLoop(rem, sidsRev, seen)
+				}
+			} else if (alEqual(hd, "let") || alEqual(hd, "let*")) {
+				bnames := xaAirRtExtractBindingsNames(nth(1, form), nil)
+				nenv := xaAirRtShadowEnv(bnames, env)
+				body := alTail(alTail(form))
+				wl1 := xaAirRtPushForms(body, nenv, rem)
+				return xaAirRtScanMutLoop(wl1, sidsRev, seen)
+			} else if alEqual(hd, "let-mv") {
+				bnames := xaAirRtExtractBindingsNames(nth(1, form), nil)
+				nenv := xaAirRtShadowEnv(bnames, env)
+				body := alTail(alTail(alTail(form)))
+				wl1 := xaAirRtPushForms(body, nenv, rem)
+				return xaAirRtScanMutLoop(wl1, sidsRev, seen)
+			} else if alEqual(hd, "if") {
+				w0 := func() any { if (xaListLen(form) >= 4) { return alCons(alCons(nth(3, form), env), rem) }; return rem }()
+				w1 := func() any { if (xaListLen(form) >= 3) { return alCons(alCons(nth(2, form), env), w0) }; return w0 }()
+				return xaAirRtScanMutLoop(w1, sidsRev, seen)
+			} else if (alEqual(hd, "progn") || alEqual(hd, "when") || alEqual(hd, "unless") || alEqual(hd, "while")) {
+				sub := func() any { if alEqual(hd, "progn") { return alTail(form) }; return alTail(alTail(form)) }()
+				return xaAirRtScanMutLoop(xaAirRtPushForms(sub, env, rem), sidsRev, seen)
+			} else if alEqual(hd, "impl") {
+				wl1 := xaAirRtPushImplBodies(alTail(form), env, rem)
+				return xaAirRtScanMutLoop(wl1, sidsRev, seen)
+			} else {
+				return xaAirRtScanMutLoop(rem, sidsRev, seen)
+			}
+		}
+	}
+}
+
+// Pairs each form with its lexical scan environment and prepends them onto the mutation-scan worklist.
+func xaAirRtPushFormsAcc(xs any, env any, acc any, wl any) any {
+	if (xs == nil) {
+		return xaRevPrepend(acc, wl)
+	} else {
+		return xaAirRtPushFormsAcc(alTail(xs), env, alCons(alCons(alHead(xs), env), acc), wl)
+	}
+}
+
+// Enqueues a sequence of AST forms under one scan environment onto the mutation-scan worklist.
+func xaAirRtPushForms(xs any, env any, wl any) any {
+	return xaAirRtPushFormsAcc(xs, env, nil, wl)
+}
+
+// Enqueues all target-conditional (impl ...) arm bodies for conservative loop-mutation analysis.
+func xaAirRtPushImplBodies(arms any, env any, wl any) any {
+	if (arms == nil) {
+		return wl
+	} else {
+		arm := alHead(arms)
+		return xaAirRtPushImplBodies(alTail(arms), env, func() any { if pairp(arm) { return xaAirRtPushForms(alTail(arm), env, wl) }; return wl }())
+	}
+}
+
+// Parses an Alien-S v2 routine parameter list ((name ty) ...) into AIR parameter descriptors.
+func xaAirRtParseParamList(pforms any, acc any) any {
+	if (pforms == nil) {
+		return reverse(acc)
+	} else {
+		p := alHead(pforms)
+		if (!(pairp(p) && alEqual(xaListLen(p), 2))) {
+			panic("xa-air-rt: routine param must be (name ty)")
+		} else {
+			nm := xaAirIdentStr(nth(0, p))
+			ty := xaAirRtParseTy(nth(1, p))
+			return xaAirRtParseParamList(alTail(pforms), alCons([]any{nm, ty, nil}, acc))
+		}
+	}
+}
+
+// Parses and validates a routine's (-> (ty ...)) return-type list.
+func xaAirRtParseRetList(rforms any, acc any) any {
+	if (rforms == nil) {
+		return reverse(acc)
+	} else {
+		return xaAirRtParseRetList(alTail(rforms), alCons(xaAirRtParseTy(alHead(rforms)), acc))
+	}
+}
+
+// Extracts string label aliases from an (entry ...) routine attribute.
+func xaAirRtParseEntryNames(xs any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		s := xaAirRtLblStr(alHead(xs))
+		if stringp(s) {
+			return xaAirRtParseEntryNames(alTail(xs), alCons(s, acc))
+		} else {
+			panic("xa-air-rt: invalid entry alias name")
+		}
+	}
+}
+
+// Parses a routine's (attrs ...) clause into normalized AIR attribute strings and (entry ...) pairs.
+func xaAirRtParseAttrs(xs any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		a := alHead(xs)
+		if (symbolp(a) || stringp(a)) {
+			return xaAirRtParseAttrs(alTail(xs), alCons(xaAirRtKwStr(a), acc))
+		} else if (pairp(a) && alTruthy(xaAirProperListP(a))) {
+			hd := xaAirRtKwStr(alHead(a))
+			if alEqual(hd, "entry") {
+				return xaAirRtParseAttrs(alTail(xs), alCons(alCons("entry", xaAirRtParseEntryNames(alTail(a), nil)), acc))
+			} else {
+				return xaAirRtParseAttrs(alTail(xs), alCons(alCons(hd, alTail(a)), acc))
+			}
+		} else {
+			panic("xa-air-rt: invalid routine attr")
+		}
+	}
+}
+
+// Parses a top-level (routine name params [-> rets] [(attrs ...)] body...) header.
+func xaAirRtParseRoutineHdr(form any) any {
+	if (!(pairp(form) && alTruthy(xaAirProperListP(form)) && (xaListLen(form) >= 3))) {
+		panic("xa-air-rt: malformed routine form")
+	} else {
+		hd := xaAirRtKwStr(nth(0, form))
+		fname := xaAirRtLblStr(nth(1, form))
+		params := xaAirRtParseParamList(nth(2, form), nil)
+		tail0 := alTail(alTail(alTail(form)))
+		hasArrow := (pairp(tail0) && alEqual(xaAirRtKwStr(alHead(tail0)), "->"))
+		rets := func() any {
+	if alTruthy(hasArrow) {
+		rf := nth(1, tail0)
+		if (rf == nil) {
+			return nil
+		} else {
+			return xaAirRtParseRetList(rf, nil)
+		}
+	} else {
+		return nil
+	}
+}()
+		tail1 := func() any { if alTruthy(hasArrow) { return alTail(alTail(tail0)) }; return tail0 }()
+		hasAttrs := (pairp(tail1) && pairp(alHead(tail1)) && alEqual(xaAirRtKwStr(alHead(alHead(tail1))), "attrs"))
+		attrs := func() any { if alTruthy(hasAttrs) { return xaAirRtParseAttrs(alTail(alHead(tail1)), nil) }; return nil }()
+		body := func() any { if alTruthy(hasAttrs) { return alTail(tail1) }; return tail1 }()
+		if ((!(alEqual(hd, "routine"))) || (!stringp(fname))) {
+			panic("xa-air-rt: expected (routine name ...)")
+		} else {
+			return []any{fname, params, rets, attrs, body}
+		}
+	}
+}
+
+// Seeds the routine signature map with return types for hand-assembled trampolines and GC/allocator entries.
+func xaAirRtDefaultSigs() any {
+	m := map[any]any{}
+	m_2 := xaSbPut("rt_gc_entry", nil, m)
+	m_3 := xaSbPut("rt_alloc", []any{"i64"}, m_2)
+	m_4 := xaSbPut("rt_alloc_slow", []any{"i64"}, m_3)
+	m_5 := xaSbPut("rt_call_clo", []any{"val"}, m_4)
+	m_6 := xaSbPut("rt_call_clo_vec", []any{"val"}, m_5)
+	m_7 := xaSbPut("rt_clone_thread", []any{"i64"}, m_6)
+	m_8 := xaSbPut("rt_jit_invoke_tramp", []any{"val"}, m_7)
+	m_9 := xaSbPut("rt_sb_longjmp", nil, m_8)
+	m_10 := xaSbPut("rt_b_xa_try", []any{"val"}, m_9)
+	m_11 := xaSbPut("rt_unwind_return", nil, m_10)
+	return m_11
+}
+
+// Pre-scans module forms to collect every routine's declared return-type list before lowering calls.
+func xaAirRtScanModSigs(forms any, sigs any) any {
+	if (forms == nil) {
+		return sigs
+	} else {
+		f := alHead(forms)
+		if (pairp(f) && alEqual(xaAirRtKwStr(alHead(f)), "routine")) {
+			hdr := xaAirRtParseRoutineHdr(f)
+			return xaAirRtScanModSigs(alTail(forms), xaSbPut(nth(0, hdr), nth(2, hdr), sigs))
+		} else {
+			return xaAirRtScanModSigs(alTail(forms), sigs)
+		}
+	}
+}
+
+// Maps an Alien-S v2 integer/bitwise binary operator keyword to its AIR-L opcode.
+func xaAirRtBinAluOp(hd any) any {
+	if alEqual(hd, "+") {
+		return "l.add"
+	} else if alEqual(hd, "-") {
+		return "l.sub"
+	} else if alEqual(hd, "*") {
+		return "l.mul"
+	} else if alEqual(hd, "sdiv") {
+		return "l.sdiv"
+	} else if alEqual(hd, "srem") {
+		return "l.srem"
+	} else if alEqual(hd, "udiv") {
+		return "l.udiv"
+	} else if alEqual(hd, "urem") {
+		return "l.urem"
+	} else if alEqual(hd, "and") {
+		return "l.and"
+	} else if alEqual(hd, "or") {
+		return "l.or"
+	} else if alEqual(hd, "xor") {
+		return "l.xor"
+	} else if alEqual(hd, "shl") {
+		return "l.shl"
+	} else if alEqual(hd, "shr") {
+		return "l.shr"
+	} else if alEqual(hd, "sar") {
+		return "l.sar"
+	} else {
+		return nil
+	}
+}
+
+// Maps an Alien-S v2 signed or unsigned integer comparison keyword to its AIR-L opcode.
+func xaAirRtCmpOp(hd any) any {
+	if alEqual(hd, "==") {
+		return "l.eq"
+	} else if alEqual(hd, "!=") {
+		return "l.ne"
+	} else if alEqual(hd, "<") {
+		return "l.lt"
+	} else if alEqual(hd, "<=") {
+		return "l.le"
+	} else if alEqual(hd, ">") {
+		return "l.gt"
+	} else if alEqual(hd, ">=") {
+		return "l.ge"
+	} else if alEqual(hd, "u<") {
+		return "l.ult"
+	} else if alEqual(hd, "u<=") {
+		return "l.ule"
+	} else if alEqual(hd, "u>") {
+		return "l.ugt"
+	} else if alEqual(hd, "u>=") {
+		return "l.uge"
+	} else {
+		return nil
+	}
+}
+
+// Maps an Alien-S v2 f64 or f32 binary arithmetic keyword to its (AIR-L-opcode result-type) pair.
+func xaAirRtFbinOp(hd any) any {
+	if alEqual(hd, "fadd") {
+		return []any{"l.fadd", "f64"}
+	} else if alEqual(hd, "fsub") {
+		return []any{"l.fsub", "f64"}
+	} else if alEqual(hd, "fmul") {
+		return []any{"l.fmul", "f64"}
+	} else if alEqual(hd, "fdiv") {
+		return []any{"l.fdiv", "f64"}
+	} else if alEqual(hd, "f32-add") {
+		return []any{"l.fadd", "f32"}
+	} else if alEqual(hd, "f32-sub") {
+		return []any{"l.fsub", "f32"}
+	} else if alEqual(hd, "f32-mul") {
+		return []any{"l.fmul", "f32"}
+	} else if alEqual(hd, "f32-div") {
+		return []any{"l.fdiv", "f32"}
+	} else {
+		return nil
+	}
+}
+
+// Maps an Alien-S v2 floating-point comparison keyword to its AIR l.fcmp predicate symbol.
+func xaAirRtFcmpOp(hd any) any {
+	if alEqual(hd, "f==") {
+		return "oeq"
+	} else if alEqual(hd, "f!=") {
+		return "une"
+	} else if alEqual(hd, "f<") {
+		return "olt"
+	} else if alEqual(hd, "f<=") {
+		return "ole"
+	} else if alEqual(hd, "f>") {
+		return "ogt"
+	} else if alEqual(hd, "f>=") {
+		return "oge"
+	} else if alEqual(hd, "f-ord") {
+		return "ord"
+	} else {
+		return nil
+	}
+}
+
+// Selects the matching target arm (or portable fallback) from an (impl ...) form.
+func xaAirRtPickImpl(arms any, target any) any {
+	return xaAirRtPickImplLoop(arms, target, nil)
+}
+
+// Scans (impl ...) target arms, returning an exact target match immediately or the portable fallback.
+func xaAirRtPickImplLoop(arms any, target any, fallback any) any {
+	if (arms == nil) {
+		return fallback
+	} else {
+		a := alHead(arms)
+		k := func() any { if pairp(a) { return xaAirRtKwStr(alHead(a)) }; return nil }()
+		if alEqual(k, target) {
+			return alTail(a)
+		} else if alEqual(k, "portable") {
+			return xaAirRtPickImplLoop(alTail(arms), target, alTail(a))
+		} else {
+			return xaAirRtPickImplLoop(alTail(arms), target, fallback)
+		}
+	}
+}
+
+// Snapshots the current SSA operand for each listed slot ID to form branch/jump block arguments.
+func xaAirRtSidsOps(sids any, svals any, acc any) any {
+	if (sids == nil) {
+		return reverse(acc)
+	} else {
+		sid := alHead(sids)
+		h := xaSbGet(sid, svals)
+		return xaAirRtSidsOps(alTail(sids), svals, alCons(func() any { if (h == nil) { return []any{alSym("imm-i"), 0} }; return alTail(h) }(), acc))
+	}
+}
+
+// Finds active slot IDs whose SSA operands differ between two branches and therefore need join parameters.
+func xaAirRtDiffSidsLoop(sids any, v1 any, v2 any, acc any) any {
+	if (sids == nil) {
+		return reverse(acc)
+	} else {
+		sid := alHead(sids)
+		h1 := xaSbGet(sid, v1)
+		h2 := xaSbGet(sid, v2)
+		o1 := func() any { if (h1 == nil) { return nil }; return alTail(h1) }()
+		o2 := func() any { if (h2 == nil) { return nil }; return alTail(h2) }()
+		return xaAirRtDiffSidsLoop(alTail(sids), v1, v2, func() any { if alEqual(o1, o2) { return acc }; return alCons(sid, acc) }())
+	}
+}
+
+// Creates fresh SSA block parameters for mutated slots and returns the updated slot-to-operand map.
+func xaAirRtMkBlkParams(sids any, pfx any, stys any, st any, paramsAcc any, valsMap any) any {
+	if (sids == nil) {
+		return []any{reverse(paramsAcc), valsMap, st}
+	} else {
+		sid := alHead(sids)
+		ty := alTail(xaSbGet(sid, stys))
+		vr := xaAirRtFreshVal(pfx, st)
+		vn := alHead(vr)
+		st1 := alTail(vr)
+		return xaAirRtMkBlkParams(alTail(sids), pfx, stys, st1, alCons([]any{vn, ty, nil}, paramsAcc), xaSbPut(sid, []any{alSym("var"), vn}, valsMap))
+	}
+}
+
+// Backpatches a branch's placeholder "__pending__" jump terminator once the join block and phi args are known.
+func xaAirRtPatchLastJump(fblks any, targetBid any, jblkName any, args any) any {
+	return xaAirRtPatchFblksLoop(fblks, targetBid, jblkName, args, nil)
+}
+
+// Searches closed blocks for a specific predecessor block and replaces its terminator with a finalized jump.
+func xaAirRtPatchFblksLoop(fblks any, targetBname any, jblkName any, args any, acc any) any {
+	if (fblks == nil) {
+		return reverse(acc)
+	} else {
+		fb := alHead(fblks)
+		if alEqual(nth(0, fb), targetBname) {
+			nfb := []any{nth(0, fb), nth(1, fb), nth(2, fb), xaAirMkTerm("jump", []any{[]any{alSym("blk-ref"), jblkName, args}}, nil, nil), nth(4, fb)}
+			return xaRevPrepend(acc, alCons(nfb, alTail(fblks)))
+		} else {
+			return xaAirRtPatchFblksLoop(alTail(fblks), targetBname, jblkName, args, alCons(fb, acc))
+		}
+	}
+}
+
+// Closes the current open block with an unconditional jump carrying block arguments.
+func xaAirRtCloseWithJump(bname any, args any, st any) any {
+	return xaAirRtCloseBlk(xaAirMkTerm("jump", []any{[]any{alSym("blk-ref"), bname, args}}, nil, nil), st)
+}
+
+// Distinguishes integer literals from f64 constants during condition and memory-address folding.
+func xaAirRtIntLitP(x any) any {
+	return (numberp(x) && (!f64p(x)))
+}
+
+// Detects statically true integer `==`/`!=` literal comparisons so `while` and `step-cond` can elide dead tests.
+func xaAirRtConstTrueP(form any) any {
+	if (pairp(form) && alTruthy(xaAirProperListP(form)) && alEqual(xaListLen(form), 3) && alTruthy(xaAirRtIntLitP(nth(1, form))) && alTruthy(xaAirRtIntLitP(nth(2, form)))) {
+		hd := xaAirRtKwStr(alHead(form))
+		return ((alEqual(hd, "==") && (nth(1, form) == nth(2, form))) || (alEqual(hd, "!=") && (!(nth(1, form) == nth(2, form)))))
+	} else {
+		return nil
+	}
+}
+
+// Recognizes expressions guaranteed to yield an AIR `b1` value for direct short-circuit branching and `select`-to-`zext` lowering.
+func xaAirRtB1ExprP(form any) any {
+	if (!(pairp(form) && alTruthy(xaAirProperListP(form)))) {
+		return nil
+	} else {
+		hd := xaAirRtKwStr(alHead(form))
+		if (!(xaAirRtCmpOp(hd) == nil)) {
+			return true
+		} else if (!(xaAirRtFcmpOp(hd) == nil)) {
+			return true
+		} else if alEqual(hd, "not") {
+			return true
+		} else if (alEqual(hd, "and") || alEqual(hd, "or")) {
+			if (alTail(form) == nil) {
+				return true
+			} else {
+				return xaAirRtB1ExprP(nth(1, form))
+			}
+		} else {
+			return nil
+		}
+	}
+}
+
+// Scans a loop body worklist (skipping nested `while`s and picking the active `impl` branch) to detect
+// whether any `break` exits the enclosing loop.
+func xaAirRtScanBreakLoop(wl any, target any) any {
+	if (wl == nil) {
+		return nil
+	} else {
+		f := alHead(wl)
+		rest := alTail(wl)
+		if (!(pairp(f) && alTruthy(xaAirProperListP(f)))) {
+			return xaAirRtScanBreakLoop(rest, target)
+		} else {
+			hd := xaAirRtKwStr(alHead(f))
+			if alEqual(hd, "break") {
+				return true
+			} else if alEqual(hd, "while") {
+				return xaAirRtScanBreakLoop(rest, target)
+			} else if alEqual(hd, "progn") {
+				return xaAirRtScanBreakLoop(xaAppendFast(alTail(f), rest), target)
+			} else if (alEqual(hd, "let") || alEqual(hd, "let*")) {
+				return xaAirRtScanBreakLoop(xaAppendFast(alTail(alTail(f)), rest), target)
+			} else if alEqual(hd, "let-mv") {
+				return xaAirRtScanBreakLoop(xaAppendFast(alTail(alTail(alTail(f))), rest), target)
+			} else if alEqual(hd, "if") {
+				wl1 := func() any { if (xaListLen(f) >= 4) { return alCons(nth(3, f), rest) }; return rest }()
+				return xaAirRtScanBreakLoop(alCons(nth(2, f), wl1), target)
+			} else if (alEqual(hd, "when") || alEqual(hd, "unless")) {
+				return xaAirRtScanBreakLoop(xaAppendFast(alTail(alTail(f)), rest), target)
+			} else if alEqual(hd, "impl") {
+				br := xaAirRtPickImpl(alTail(f), target)
+				if (br == nil) {
+					return xaAirRtScanBreakLoop(rest, target)
+				} else {
+					return xaAirRtScanBreakLoop(xaAppendFast(br, rest), target)
+				}
+			} else {
+				return xaAirRtScanBreakLoop(rest, target)
+			}
+		}
+	}
+}
+
+// Guards folded memory displacements within +/-1 MiB so combined offsets stay safely within native addressing-mode limits.
+func xaAirRtDispOkP(d any) any {
+	return ((d >= -1048576) && (d <= 1048576))
+}
+
+// Peels constant integer offsets out of nested `+`/`-` chains into a `(residual . disp)` pair whenever
+// the accumulated displacement stays in range.
+func xaAirRtPeelI64Const(expr any, acc any) any {
+	if (pairp(expr) && alTruthy(xaAirProperListP(expr)) && alEqual(xaListLen(expr), 3)) {
+		hd := xaAirRtKwStr(alHead(expr))
+		a := nth(1, expr)
+		b := nth(2, expr)
+		if (alEqual(hd, "+") && alTruthy(xaAirRtIntLitP(b)) && alTruthy(xaAirRtDispOkP((acc + b)))) {
+			return xaAirRtPeelI64Const(a, (acc + b))
+		} else if (alEqual(hd, "+") && alTruthy(xaAirRtIntLitP(a)) && alTruthy(xaAirRtDispOkP((acc + a)))) {
+			return xaAirRtPeelI64Const(b, (acc + a))
+		} else if (alEqual(hd, "-") && alTruthy(xaAirRtIntLitP(b)) && alTruthy(xaAirRtDispOkP((acc - b)))) {
+			return xaAirRtPeelI64Const(a, (acc - b))
+		} else {
+			return alCons(expr, acc)
+		}
+	} else {
+		return alCons(expr, acc)
+	}
+}
+
+// Extracts a constant byte displacement from `i64->ptr` (canceling `val->i64` round-trips) or constant `ptr+`
+// bases, returning `(base . disp)`.
+func xaAirRtPeelBase(baseForm any) any {
+	if (pairp(baseForm) && alTruthy(xaAirProperListP(baseForm))) {
+		hd := xaAirRtKwStr(alHead(baseForm))
+		n := xaListLen(baseForm)
+		if (alEqual(hd, "i64->ptr") && alEqual(n, 2)) {
+			pr := xaAirRtPeelI64Const(nth(1, baseForm), 0)
+			e0 := alHead(pr)
+			k0 := alTail(pr)
+			if (pairp(e0) && alTruthy(xaAirProperListP(e0)) && alEqual(xaListLen(e0), 2) && alEqual(xaAirRtKwStr(alHead(e0)), "val->i64")) {
+				return alCons(nth(1, e0), k0)
+			} else if (k0 == 0) {
+				return alCons(baseForm, 0)
+			} else {
+				return alCons([]any{alSym("i64->ptr"), e0}, k0)
+			}
+		} else if (alEqual(hd, "ptr+") && alEqual(n, 3) && alTruthy(xaAirRtIntLitP(nth(2, baseForm))) && alTruthy(xaAirRtDispOkP(nth(2, baseForm)))) {
+			return alCons(nth(1, baseForm), nth(2, baseForm))
+		} else {
+			return alCons(baseForm, 0)
+		}
+	} else {
+		return alCons(baseForm, 0)
+	}
+}
+
+// Matches scaled-index expressions (`*` by scale, or `shl` by 2/3 for scale 4/8) and returns the unscaled
+// index expression or `nil` for SIB folding.
+func xaAirRtMatchScaled(expr any, scale any) any {
+	if (pairp(expr) && alTruthy(xaAirProperListP(expr)) && alEqual(xaListLen(expr), 3)) {
+		hd := xaAirRtKwStr(alHead(expr))
+		a := nth(1, expr)
+		b := nth(2, expr)
+		if (alEqual(hd, "*") && alTruthy(xaAirRtIntLitP(b)) && (b == scale)) {
+			return a
+		} else if (alEqual(hd, "*") && alTruthy(xaAirRtIntLitP(a)) && (a == scale)) {
+			return b
+		} else if (alEqual(hd, "shl") && (scale == 8) && alTruthy(xaAirRtIntLitP(b)) && (b == 3)) {
+			return a
+		} else if (alEqual(hd, "shl") && (scale == 4) && alTruthy(xaAirRtIntLitP(b)) && (b == 2)) {
+			return a
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Maps an AIR memory element type to its native SIB index scale (8, 4, 1) or 0 when indexed addressing is unsupported.
+func xaAirRtNativeSibScale(mty any) any {
+	if (alEqual(mty, "i64") || alEqual(mty, "val") || alEqual(mty, "ptr")) {
+		return 8
+	} else if alEqual(mty, "i32") {
+		return 4
+	} else if alEqual(mty, "i8") {
+		return 1
+	} else {
+		return 0
+	}
+}
+
+// Returns either (list 'load base-form off-form) or (list 'loadx base-form idx-form scale disp)
+func xaAirRtFoldMem(mty any, baseForm any, offForm any) any {
+	bp := xaAirRtPeelBase(baseForm)
+	b0 := alHead(bp)
+	k0 := alTail(bp)
+	op := xaAirRtPeelI64Const(offForm, 0)
+	o0 := alHead(op)
+	k1 := alTail(op)
+	tot := (k0 + k1)
+	sc := xaAirRtNativeSibScale(mty)
+	if (alTruthy(xaAirRtIntLitP(o0)) && alTruthy(xaAirRtDispOkP((o0 + tot)))) {
+		cdisp := (o0 + tot)
+		if ((sc > 0) && pairp(b0) && alTruthy(xaAirProperListP(b0)) && alEqual(xaListLen(b0), 2) && alEqual(xaAirRtKwStr(alHead(b0)), "i64->ptr") && pairp(nth(1, b0)) && alTruthy(xaAirProperListP(nth(1, b0))) && alEqual(xaListLen(nth(1, b0)), 3) && alEqual(xaAirRtKwStr(alHead(nth(1, b0))), "+")) {
+			a1 := nth(1, nth(1, b0))
+			a2 := nth(2, nth(1, b0))
+			idx2 := func() any { if (sc == 1) { return a2 }; return xaAirRtMatchScaled(a2, sc) }()
+			idx1 := func() any { if (!(idx2 == nil)) { return nil }; return func() any { if (sc == 1) { return nil }; return xaAirRtMatchScaled(a1, sc) }() }()
+			if (!(idx2 == nil)) {
+				bp2 := xaAirRtPeelBase([]any{alSym("i64->ptr"), a1})
+				if alTruthy(xaAirRtDispOkP((cdisp + alTail(bp2)))) {
+					return []any{alSym("loadx"), alHead(bp2), idx2, sc, (cdisp + alTail(bp2))}
+				} else {
+					return []any{alSym("load"), b0, cdisp}
+				}
+			} else if ((!(idx1 == nil)) && symbolp(a2)) {
+				bp2 := xaAirRtPeelBase([]any{alSym("i64->ptr"), a2})
+				if alTruthy(xaAirRtDispOkP((cdisp + alTail(bp2)))) {
+					return []any{alSym("loadx"), alHead(bp2), idx1, sc, (cdisp + alTail(bp2))}
+				} else {
+					return []any{alSym("load"), b0, cdisp}
+				}
+			} else {
+				return []any{alSym("load"), b0, cdisp}
+			}
+		} else {
+			return []any{alSym("load"), b0, cdisp}
+		}
+	} else if ((sc > 1) && alTruthy(xaAirRtDispOkP(tot))) {
+		idx := xaAirRtMatchScaled(o0, sc)
+		if (!(idx == nil)) {
+			return []any{alSym("loadx"), b0, idx, sc, tot}
+		} else if (k0 == 0) {
+			return []any{alSym("load"), b0, offForm}
+		} else {
+			return []any{alSym("load"), b0, []any{alSym("+"), offForm, k0}}
+		}
+	} else if ((sc == 1) && alTruthy(xaAirRtDispOkP(tot))) {
+		return []any{alSym("loadx"), b0, o0, 1, tot}
+	} else {
+		if (k0 == 0) {
+			return []any{alSym("load"), b0, offForm}
+		} else {
+			return []any{alSym("load"), baseForm, offForm}
+		}
+	}
+}
+
+// Lowers boolean conditions directly into CFG branches—inverting `not`, short-circuiting `b1` `and`/`or`,
+// and eliding constant-true tests—before falling back to value evaluation.
+func xaAirRtStepCond(condE any, tb any, targs any, fb any, fargs any, kstk any, st any) any {
+	if alTruthy(xaAirRtConstTrueP(condE)) {
+		return xaAirRtApplyKUnit(kstk, xaAirRtCloseWithJump(tb, targs, st))
+	} else if (pairp(condE) && alTruthy(xaAirProperListP(condE))) {
+		hd := xaAirRtKwStr(alHead(condE))
+		n := xaListLen(condE)
+		if (alEqual(hd, "not") && alEqual(n, 2)) {
+			return xaAirRtStepCond(nth(1, condE), fb, fargs, tb, targs, kstk, st)
+		} else if (alEqual(hd, "and") && alEqual(n, 1)) {
+			return xaAirRtApplyKUnit(kstk, xaAirRtCloseWithJump(tb, targs, st))
+		} else if (alEqual(hd, "and") && alEqual(n, 2)) {
+			return xaAirRtStepCond(nth(1, condE), tb, targs, fb, fargs, kstk, st)
+		} else if (alEqual(hd, "and") && (n >= 3) && alTruthy(xaAirRtB1ExprP(nth(1, condE)))) {
+			brm := xaAirRtFreshBlk("ca_", st)
+			mid := alHead(brm)
+			restE := func() any { if alEqual(n, 3) { return nth(2, condE) }; return alCons(alSym("and"), alTail(alTail(condE))) }()
+			return xaAirRtStepCond(nth(1, condE), mid, nil, fb, fargs, alCons([]any{alSym("k-cond-next"), mid, restE, tb, targs, fb, fargs}, kstk), alTail(brm))
+		} else if (alEqual(hd, "or") && alEqual(n, 1)) {
+			return xaAirRtApplyKUnit(kstk, xaAirRtCloseWithJump(fb, fargs, st))
+		} else if (alEqual(hd, "or") && alEqual(n, 2)) {
+			return xaAirRtStepCond(nth(1, condE), tb, targs, fb, fargs, kstk, st)
+		} else if (alEqual(hd, "or") && (n >= 3) && alTruthy(xaAirRtB1ExprP(nth(1, condE)))) {
+			brm := xaAirRtFreshBlk("co_", st)
+			mid := alHead(brm)
+			restE := func() any { if alEqual(n, 3) { return nth(2, condE) }; return alCons(alSym("or"), alTail(alTail(condE))) }()
+			return xaAirRtStepCond(nth(1, condE), tb, targs, mid, nil, alCons([]any{alSym("k-cond-next"), mid, restE, tb, targs, fb, fargs}, kstk), alTail(brm))
+		} else {
+			return xaAirRtStep([]any{alSym("expr"), condE}, alCons([]any{alSym("k-br-cond"), tb, targs, fb, fargs}, kstk), st)
+		}
+	} else {
+		return xaAirRtStep([]any{alSym("expr"), condE}, alCons([]any{alSym("k-br-cond"), tb, targs, fb, fargs}, kstk), st)
+	}
+}
+
+// Resolves a thread-context (TC) slot's AIR type ("val" for GC-traced slots, "i64" for raw slots).
+func xaAirRtTcSlotTy(sname any) any {
+	info := xaAirTcSlotInfo(sname)
+	if (info == nil) {
+		panic(alCat("xa-air-rt: unknown TC slot ", sname))
+	} else if alTruthy(nth(1, info)) {
+		return "val"
+	} else {
+		return "i64"
+	}
+}
+
+// Looks up a lexical variable's current SSA operand and AIR type, erroring if unbound.
+func xaAirRtEvalVar(nm any, st any) any {
+	key := func() any { if stringp(nm) { return nm }; return formatSexp(nm) }()
+	h := xaSbGet(key, xaAirRtStEnv(st))
+	sid := func() any { if (h == nil) { return nil }; return alTail(h) }()
+	if (sid == nil) {
+		panic(alCat("xa-air-rt: unbound variable ", key))
+	} else {
+		vop := alTail(xaSbGet(sid, xaAirRtStSvals(st)))
+		ty := alTail(xaSbGet(sid, xaAirRtStStys(st)))
+		return alCons(vop, ty)
+	}
+}
+
+// Parses (let-mv ((name ty) ...) ...) multi-value result bindings into (name . ty) pairs.
+func xaAirRtParseMvBindings(bs any, acc any) any {
+	if (bs == nil) {
+		return reverse(acc)
+	} else {
+		b := alHead(bs)
+		if (!(pairp(b) && alEqual(xaListLen(b), 2))) {
+			panic("xa-air-rt: let-mv binding must be (name ty)")
+		} else {
+			nm := xaAirIdentStr(nth(0, b))
+			ty := xaAirRtParseTy(nth(1, b))
+			if (!stringp(nm)) {
+				panic("xa-air-rt: let-mv binding name must be identifier")
+			} else {
+				return xaAirRtParseMvBindings(alTail(bs), alCons(alCons(nm, ty), acc))
+			}
+		}
+	}
+}
+
+// Allocates fresh SSA destination names for a multi-value instruction (ovf arithmetic, CAS, multi-ret call).
+func xaAirRtFreshMvDsts(bs any, pfx any, st any, dstsRev any, varsRev any) any {
+	if (bs == nil) {
+		return []any{reverse(dstsRev), reverse(varsRev), st}
+	} else {
+		b := alHead(bs)
+		nm := alHead(b)
+		ty := alTail(b)
+		vr := xaAirRtFreshVal(pfx, st)
+		vn := alHead(vr)
+		return xaAirRtFreshMvDsts(alTail(bs), pfx, alTail(vr), alCons([]any{vn, ty}, dstsRev), alCons([]any{nm, ty, []any{alSym("var"), vn}}, varsRev))
+	}
+}
+
+// Emits the AIR-L instruction for a unary Alien-S v2 operator (casts, bitops, float converts, boolean not).
+func xaAirRtApplyUnop(hd any, pairOp any, st any) any {
+	op := alHead(pairOp)
+	if alEqual(hd, "val->i64") {
+		return xaAirRtEmit1("vb_", "i64", "l.val.bits", []any{op}, st)
+	} else if alEqual(hd, "i64->val") {
+		return xaAirRtEmit1("iv_", "val", "l.val.from.i64", []any{op}, st)
+	} else if alEqual(hd, "ptr->i64") {
+		return xaAirRtEmit1("pi_", "i64", "l.ptr.to.i64", []any{op}, st)
+	} else if alEqual(hd, "i64->ptr") {
+		return xaAirRtEmit1("ip_", "ptr", "l.i64.to.ptr", []any{op}, st)
+	} else if alEqual(hd, "fix-word") {
+		return xaAirRtEmit1("fx_", "val", "l.fix.word", []any{op}, st)
+	} else if alEqual(hd, "neg") {
+		return xaAirRtEmit1("ng_", "i64", "l.neg", []any{op}, st)
+	} else if alEqual(hd, "fsqrt") {
+		return xaAirRtEmit1("sq_", "f64", "l.fsqrt", []any{op}, st)
+	} else if alEqual(hd, "i64->f64") {
+		return xaAirRtEmit1("cf_", "f64", "l.cvt.f64.i64", []any{op}, st)
+	} else if alEqual(hd, "f64->i64") {
+		return xaAirRtEmit1("ci_", "i64", "l.cvt.i64.f64", []any{op}, st)
+	} else if alEqual(hd, "f32->f64") {
+		return xaAirRtEmit1("cf_", "f64", "l.cvt.f64.f32", []any{op}, st)
+	} else if alEqual(hd, "f64->f32") {
+		return xaAirRtEmit1("cf_", "f32", "l.cvt.f32.f64", []any{op}, st)
+	} else if alEqual(hd, "popcnt") {
+		return xaAirRtEmit1("pc_", "i64", "l.popcnt", []any{op}, st)
+	} else if alEqual(hd, "clz") {
+		return xaAirRtEmit1("lz_", "i64", "l.clz", []any{op}, st)
+	} else if alEqual(hd, "ctz") {
+		return xaAirRtEmit1("tz_", "i64", "l.ctz", []any{op}, st)
+	} else if alEqual(hd, "bswap32") {
+		return xaAirRtEmit1("bs_", "i32", "l.bswap", []any{op}, st)
+	} else if alEqual(hd, "bswap64") {
+		return xaAirRtEmit1("bs_", "i64", "l.bswap", []any{op}, st)
+	} else if alEqual(hd, "not") {
+		r1 := xaAirRtEmit1("nz_", "i64", "l.zext", []any{[]any{alSym("imm-type"), "i64"}, op}, st)
+		return xaAirRtEmit1("nt_", "b1", "l.eq", []any{alHead(alHead(r1)), []any{alSym("imm-i"), 0}}, alTail(r1))
+	} else {
+		panic(alCat("xa-air-rt: unknown unary op ", hd))
+	}
+}
+
+// Emits the AIR instruction for a value-producing Alien-S v2 form once all argument expressions are lowered.
+func xaAirRtFinishExprCall(kind any, extra any, vals any, st any) any {
+	if alEqual(kind, alSym("unop")) {
+		return xaAirRtApplyUnop(extra, nth(0, vals), st)
+	} else if alEqual(kind, alSym("ty-unop")) {
+		op := alHead(nth(0, vals))
+		dty := extra
+		airOp := alHead(extra)
+		mty := alTail(extra)
+		return xaAirRtEmit1("cv_", mty, airOp, []any{[]any{alSym("imm-type"), mty}, op}, st)
+	} else if alEqual(kind, alSym("binop")) {
+		a := alHead(nth(0, vals))
+		b := alHead(nth(1, vals))
+		return xaAirRtEmit1("op_", nth(1, extra), nth(0, extra), []any{a, b}, st)
+	} else if alEqual(kind, alSym("fcmp")) {
+		return xaAirRtEmit1("fc_", "b1", "l.fcmp", []any{[]any{alSym("imm-sym"), extra}, alHead(nth(0, vals)), alHead(nth(1, vals))}, st)
+	} else if alEqual(kind, alSym("rotr32")) {
+		rty := func() any { if alEqual(alTail(nth(0, vals)), "i32") { return "i32" }; return "i64" }()
+		return xaAirRtEmit1("rr_", rty, "l.rotr32", []any{alHead(nth(0, vals)), alHead(nth(1, vals))}, st)
+	} else if alEqual(kind, alSym("alloca")) {
+		return xaAirRtEmit1("al_", "ptr", "l.alloca", []any{alHead(nth(0, vals))}, st)
+	} else if alEqual(kind, alSym("ptr+")) {
+		return xaAirRtEmit1("pa_", "ptr", "l.ptr.add", []any{alHead(nth(0, vals)), alHead(nth(1, vals))}, st)
+	} else if alEqual(kind, alSym("select")) {
+		return xaAirRtEmit1("sl_", alTail(nth(1, vals)), "l.select", []any{alHead(nth(0, vals)), alHead(nth(1, vals)), alHead(nth(2, vals))}, st)
+	} else if alEqual(kind, alSym("fma")) {
+		return xaAirRtEmit1("fm_", extra, "l.fma", []any{alHead(nth(0, vals)), alHead(nth(1, vals)), alHead(nth(2, vals))}, st)
+	} else if alEqual(kind, alSym("load")) {
+		return xaAirRtEmit1("ld_", extra, "l.load", []any{[]any{alSym("imm-type"), extra}, alHead(nth(0, vals)), alHead(nth(1, vals))}, st)
+	} else if alEqual(kind, alSym("load-acq")) {
+		return xaAirRtEmit1Attrs("la_", extra, "l.load.acq", []any{[]any{alSym("imm-type"), extra}, alHead(nth(0, vals)), alHead(nth(1, vals))}, []any{[]any{"ord", "acq"}}, st)
+	} else if alEqual(kind, alSym("load-vol")) {
+		return xaAirRtEmit1("lv_", extra, "l.load.vol", []any{[]any{alSym("imm-type"), extra}, alHead(nth(0, vals)), alHead(nth(1, vals))}, st)
+	} else if alEqual(kind, alSym("xadd")) {
+		return xaAirRtEmit1Attrs("xa_", extra, "l.xadd", []any{[]any{alSym("imm-type"), extra}, alHead(nth(0, vals)), alHead(nth(1, vals)), alHead(nth(2, vals))}, []any{[]any{"ord", "sc"}}, st)
+	} else if alEqual(kind, alSym("xchg")) {
+		return xaAirRtEmit1Attrs("xx_", extra, "l.xchg", []any{[]any{alSym("imm-type"), extra}, alHead(nth(0, vals)), alHead(nth(1, vals)), alHead(nth(2, vals))}, []any{[]any{"ord", "sc"}}, st)
+	} else if alEqual(kind, alSym("loadx")) {
+		mty := nth(0, extra)
+		sc := nth(1, extra)
+		disp := nth(2, extra)
+		return xaAirRtEmit1("lx_", mty, "l.loadx", []any{[]any{alSym("imm-type"), mty}, alHead(nth(0, vals)), alHead(nth(1, vals)), []any{alSym("imm-i"), sc}, []any{alSym("imm-i"), disp}}, st)
+	} else if alEqual(kind, alSym("call-expr")) {
+		fnm := extra
+		h := xaSbGet(fnm, xaAirRtStSigs(st))
+		rets := func() any { if (h == nil) { return nil }; return alTail(h) }()
+		rty := func() any { if pairp(rets) { return alHead(rets) }; return func() any { panic(alCat("xa-air-rt: void/unknown call in expr: ", fnm)) }() }()
+		ops := xaAirRtCollectOps(vals, nil)
+		return xaAirRtEmit1("cr_", rty, "call", alCons([]any{alSym("imm-sym"), fnm}, ops), st)
+	} else if alEqual(kind, alSym("call-clo-expr")) {
+		ops := xaAirRtCollectOps(vals, nil)
+		return xaAirRtEmit1("cc_", "val", "call.clo", ops, st)
+	} else if alEqual(kind, alSym("call-rt-expr")) {
+		fnm := extra
+		h := xaSbGet(fnm, xaAirRtStSigs(st))
+		rets := func() any { if (h == nil) { return []any{"val"} }; return alTail(h) }()
+		rty := func() any { if pairp(rets) { return alHead(rets) }; return "val" }()
+		ops := xaAirRtCollectOps(vals, nil)
+		return xaAirRtEmit1("rt_", rty, "call.rt", alCons([]any{alSym("imm-sym"), fnm}, ops), st)
+	} else if alEqual(kind, alSym("sys-expr")) {
+		ops := xaAirRtCollectOps(vals, nil)
+		return xaAirRtEmit1("sy_", "i64", "l.sys", alCons([]any{alSym("imm-sym"), extra}, ops), st)
+	} else {
+		panic("xa-air-rt: unknown expr call kind")
+	}
+}
+
+// Strips type tags from evaluated (operand . type) pairs to produce a flat AIR argument operand list.
+func xaAirRtCollectOps(vals any, acc any) any {
+	if (vals == nil) {
+		return reverse(acc)
+	} else {
+		return xaAirRtCollectOps(alTail(vals), alCons(alHead(alHead(vals)), acc))
+	}
+}
+
+// Emits the AIR instruction or block terminator for a statement form once all argument expressions are lowered.
+func xaAirRtFinishStmtCall(kind any, extra any, vals any, st any) any {
+	if alEqual(kind, alSym("store")) {
+		return xaAirRtEmit0("l.store", []any{[]any{alSym("imm-type"), extra}, alHead(nth(0, vals)), alHead(nth(1, vals)), alHead(nth(2, vals))}, st)
+	} else if alEqual(kind, alSym("store-rel")) {
+		return xaAirRtEmit0Attrs("l.store.rel", []any{[]any{alSym("imm-type"), extra}, alHead(nth(0, vals)), alHead(nth(1, vals)), alHead(nth(2, vals))}, []any{[]any{"ord", "rel"}}, st)
+	} else if alEqual(kind, alSym("xadd-void")) {
+		return alTail(xaAirRtEmit1Attrs("xa_", extra, "l.xadd", []any{[]any{alSym("imm-type"), extra}, alHead(nth(0, vals)), alHead(nth(1, vals)), alHead(nth(2, vals))}, []any{[]any{"ord", "sc"}}, st))
+	} else if alEqual(kind, alSym("xchg-void")) {
+		return alTail(xaAirRtEmit1Attrs("xx_", extra, "l.xchg", []any{[]any{alSym("imm-type"), extra}, alHead(nth(0, vals)), alHead(nth(1, vals)), alHead(nth(2, vals))}, []any{[]any{"ord", "sc"}}, st))
+	} else if alEqual(kind, alSym("storex")) {
+		mty := nth(0, extra)
+		sc := nth(1, extra)
+		disp := nth(2, extra)
+		return xaAirRtEmit0("l.storex", []any{[]any{alSym("imm-type"), mty}, alHead(nth(0, vals)), alHead(nth(1, vals)), []any{alSym("imm-i"), sc}, []any{alSym("imm-i"), disp}, alHead(nth(2, vals))}, st)
+	} else if alEqual(kind, alSym("tc-store")) {
+		sname := extra
+		sty := xaAirRtTcSlotTy(sname)
+		ops := xaAirRtCollectOps(vals, nil)
+		return xaAirRtEmit0("l.tc.store", alCons([]any{alSym("imm-type"), sty}, alCons([]any{alSym("imm-sym"), sname}, ops)), st)
+	} else if alEqual(kind, alSym("hp-set")) {
+		return xaAirRtEmit0("l.hp.set", []any{alHead(nth(0, vals))}, st)
+	} else if alEqual(kind, alSym("hl-set")) {
+		return xaAirRtEmit0("l.hl.set", []any{alHead(nth(0, vals))}, st)
+	} else if alEqual(kind, alSym("memcpy")) {
+		return xaAirRtEmit0("l.memcpy", xaAirRtCollectOps(vals, nil), st)
+	} else if alEqual(kind, alSym("memset")) {
+		return xaAirRtEmit0("l.memset", xaAirRtCollectOps(vals, nil), st)
+	} else if alEqual(kind, alSym("icache-flush")) {
+		return xaAirRtEmit0("l.icache.flush", xaAirRtCollectOps(vals, nil), st)
+	} else if alEqual(kind, alSym("let-mv")) {
+		bs := nth(0, extra)
+		aop := nth(1, extra)
+		mty := nth(2, extra)
+		attrs := nth(3, extra)
+		ops0 := xaAirRtCollectOps(vals, nil)
+		ops := func() any { if (mty == nil) { return ops0 }; return alCons([]any{alSym("imm-type"), mty}, ops0) }()
+		mr := xaAirRtFreshMvDsts(bs, "mv_", st, nil, nil)
+		dsts := nth(0, mr)
+		vars := nth(1, mr)
+		st1 := xaAirRtPushInst(xaAirMkInst(dsts, aop, ops, nil, nil, attrs), nth(2, mr))
+		return xaAirRtBindListSlots(vars, st1)
+	} else if alEqual(kind, alSym("let-mv-call")) {
+		bs := nth(0, extra)
+		fnm := nth(1, extra)
+		ops := alCons([]any{alSym("imm-sym"), fnm}, xaAirRtCollectOps(vals, nil))
+		mr := xaAirRtFreshMvDsts(bs, "mv_", st, nil, nil)
+		dsts := nth(0, mr)
+		vars := nth(1, mr)
+		st1 := xaAirRtPushInst(xaAirMkInst(dsts, "call", ops, nil, nil, nil), nth(2, mr))
+		return xaAirRtBindListSlots(vars, st1)
+	} else if alEqual(kind, alSym("let-mv-clo")) {
+		bs := nth(0, extra)
+		ops := xaAirRtCollectOps(vals, nil)
+		mr := xaAirRtFreshMvDsts(bs, "mv_", st, nil, nil)
+		dsts := nth(0, mr)
+		vars := nth(1, mr)
+		st1 := xaAirRtPushInst(xaAirMkInst(dsts, "call.clo", ops, nil, nil, nil), nth(2, mr))
+		return xaAirRtBindListSlots(vars, st1)
+	} else if alEqual(kind, alSym("sys-void")) {
+		ops := xaAirRtCollectOps(vals, nil)
+		return alTail(xaAirRtEmit1("sv_", "i64", "l.sys", alCons([]any{alSym("imm-sym"), extra}, ops), st))
+	} else if alEqual(kind, alSym("call-void")) {
+		fnm := extra
+		h := xaSbGet(fnm, xaAirRtStSigs(st))
+		rets := func() any { if (h == nil) { return nil }; return alTail(h) }()
+		ops := xaAirRtCollectOps(vals, nil)
+		if pairp(rets) {
+			return alTail(xaAirRtEmit1("cv_", alHead(rets), "call", alCons([]any{alSym("imm-sym"), fnm}, ops), st))
+		} else {
+			return xaAirRtEmit0("call", alCons([]any{alSym("imm-sym"), fnm}, ops), st)
+		}
+	} else if alEqual(kind, alSym("call-clo-void")) {
+		ops := xaAirRtCollectOps(vals, nil)
+		return alTail(xaAirRtEmit1("cv_", "val", "call.clo", ops, st))
+	} else if alEqual(kind, alSym("ret")) {
+		return xaAirRtCloseBlk(xaAirMkTerm("ret", xaAirRtCollectOps(vals, nil), nil, nil), st)
+	} else if alEqual(kind, alSym("tailcall")) {
+		return xaAirRtCloseBlk(xaAirMkTerm("tailcall", alCons([]any{alSym("imm-sym"), extra}, xaAirRtCollectOps(vals, nil)), nil, nil), st)
+	} else if alEqual(kind, alSym("tailcall-clo")) {
+		return xaAirRtCloseBlk(xaAirMkTerm("tailcall.clo", xaAirRtCollectOps(vals, nil), nil, nil), st)
+	} else {
+		panic("xa-air-rt: unknown stmt call kind")
+	}
+}
+
+// Tail-recursive CPS trampoline dispatching statement, expression, value-continuation, and unit-continuation steps.
+func xaAirRtStep(task any, kstk any, st any) any {
+	tag := alHead(task)
+	if alEq(tag, alSym("unit")) {
+		return xaAirRtApplyKUnit(kstk, st)
+	} else if alEq(tag, alSym("val")) {
+		return xaAirRtApplyKVal(nth(1, task), kstk, st)
+	} else if alEq(tag, alSym("expr")) {
+		return xaAirRtStepExpr(nth(1, task), kstk, st)
+	} else if alEq(tag, alSym("stmt")) {
+		if (!alTruthy(xaAirRtStOpenP(st))) {
+			return xaAirRtApplyKUnit(kstk, st)
+		} else {
+			return xaAirRtStepStmt(nth(1, task), kstk, st)
+		}
+	} else {
+		panic("xa-air-rt: invalid CPS task")
+	}
+}
+
+// Resumes unit-returning continuations for sequencing, lexical scope exit, statement if-joins, and while exits.
+func xaAirRtApplyKUnit(kstk any, st any) any {
+	if (kstk == nil) {
+		return st
+	} else {
+		k := alHead(kstk)
+		krem := alTail(kstk)
+		kt := alHead(k)
+		if alEq(kt, alSym("k-seq")) {
+			stmts := nth(1, k)
+			if ((stmts == nil) || (!alTruthy(xaAirRtStOpenP(st)))) {
+				return xaAirRtApplyKUnit(krem, st)
+			} else {
+				return xaAirRtStep([]any{alSym("stmt"), alHead(stmts)}, alCons([]any{alSym("k-seq"), alTail(stmts)}, krem), st)
+			}
+		} else if alEq(kt, alSym("k-let-end")) {
+			savedEnv := nth(1, k)
+			savedAsids := nth(2, k)
+			return xaAirRtApplyKUnit(krem, xaAirRtStSetVars(st, xaAirRtStSid(st), savedEnv, xaAirRtStStys(st), xaAirRtStSvals(st), savedAsids))
+		} else if alEq(kt, alSym("k-if-then")) {
+			elseS := nth(1, k)
+			hasElse := nth(2, k)
+			preSids := nth(3, k)
+			preVals := nth(4, k)
+			elseB := nth(6, k)
+			thenOpen := xaAirRtStOpenP(st)
+			thenEndB := xaAirRtStBname(st)
+			thenEndVals := xaAirRtStSvals(st)
+			if (!alTruthy(hasElse)) {
+				if (!alTruthy(thenOpen)) {
+					st1 := xaAirRtStSetSvals(st, preVals)
+					return xaAirRtApplyKUnit(krem, xaAirRtOpenBlk(elseB, nil, nil, st1))
+				} else {
+					jr := xaAirRtFreshBlk("ifj_", st)
+					joinB := alHead(jr)
+					st1 := alTail(jr)
+					diffSids := xaAirRtDiffSidsLoop(preSids, preVals, thenEndVals, nil)
+					thenArgs := xaAirRtSidsOps(diffSids, thenEndVals, nil)
+					falseArgs := xaAirRtSidsOps(diffSids, preVals, nil)
+					st2 := xaAirRtCloseWithJump(joinB, thenArgs, st1)
+					st3 := xaAirRtOpenBlk(elseB, nil, nil, st2)
+					st4 := xaAirRtCloseWithJump(joinB, falseArgs, st3)
+					jpr := xaAirRtMkBlkParams(diffSids, "jp_", xaAirRtStStys(st4), st4, nil, preVals)
+					return xaAirRtApplyKUnit(krem, xaAirRtOpenBlk(joinB, nth(0, jpr), nil, xaAirRtStSetSvals(nth(2, jpr), nth(1, jpr))))
+				}
+			} else {
+				st0 := func() any { if alTruthy(thenOpen) { return xaAirRtCloseWithJump("__pending__", nil, st) }; return st }()
+				st1 := xaAirRtOpenBlk(elseB, nil, nil, xaAirRtStSetSvals(st0, preVals))
+				return xaAirRtStep([]any{alSym("stmt"), elseS}, alCons([]any{alSym("k-if-else"), preSids, preVals, thenOpen, thenEndB, thenEndVals}, krem), st1)
+			}
+		} else if alEq(kt, alSym("k-if-else")) {
+			preSids := nth(1, k)
+			preVals := nth(2, k)
+			thenOpen := nth(3, k)
+			thenEndB := nth(4, k)
+			thenEndVals := nth(5, k)
+			elseOpen := xaAirRtStOpenP(st)
+			elseEndB := xaAirRtStBname(st)
+			elseEndVals := xaAirRtStSvals(st)
+			if ((!alTruthy(thenOpen)) && (!alTruthy(elseOpen))) {
+				return xaAirRtApplyKUnit(krem, st)
+			} else if (alTruthy(thenOpen) && (!alTruthy(elseOpen))) {
+				jr := xaAirRtFreshBlk("ifj_", st)
+				joinB := alHead(jr)
+				st1 := alTail(jr)
+				nfblks := xaAirRtPatchLastJump(xaAirRtStFblks(st1), thenEndB, joinB, nil)
+				st2 := xaAirRtStSetBlk(st1, nil, nil, nil, nil, nil, nfblks)
+				st3 := xaAirRtStSetSvals(st2, thenEndVals)
+				return xaAirRtApplyKUnit(krem, xaAirRtOpenBlk(joinB, nil, nil, st3))
+			} else if ((!alTruthy(thenOpen)) && alTruthy(elseOpen)) {
+				jr := xaAirRtFreshBlk("ifj_", st)
+				joinB := alHead(jr)
+				st1 := alTail(jr)
+				st2 := xaAirRtCloseWithJump(joinB, nil, st1)
+				st3 := xaAirRtStSetSvals(st2, elseEndVals)
+				return xaAirRtApplyKUnit(krem, xaAirRtOpenBlk(joinB, nil, nil, st3))
+			} else {
+				jr := xaAirRtFreshBlk("ifj_", st)
+				joinB := alHead(jr)
+				st1 := alTail(jr)
+				diffSids := xaAirRtDiffSidsLoop(preSids, thenEndVals, elseEndVals, nil)
+				thenArgs := xaAirRtSidsOps(diffSids, thenEndVals, nil)
+				elseArgs := xaAirRtSidsOps(diffSids, elseEndVals, nil)
+				st2 := xaAirRtCloseWithJump(joinB, elseArgs, st1)
+				nfblks := xaAirRtPatchLastJump(xaAirRtStFblks(st2), thenEndB, joinB, thenArgs)
+				st3 := xaAirRtStSetBlk(st2, nil, nil, nil, nil, nil, nfblks)
+				jpr := xaAirRtMkBlkParams(diffSids, "jp_", xaAirRtStStys(st3), st3, nil, thenEndVals)
+				return xaAirRtApplyKUnit(krem, xaAirRtOpenBlk(joinB, nth(0, jpr), nil, xaAirRtStSetSvals(nth(2, jpr), nth(1, jpr))))
+			}
+		} else if alEq(kt, alSym("k-cond-next")) {
+			midB := nth(1, k)
+			restE := nth(2, k)
+			tb := nth(3, k)
+			targs := nth(4, k)
+			fb := nth(5, k)
+			fargs := nth(6, k)
+			return xaAirRtStepCond(restE, tb, targs, fb, fargs, krem, xaAirRtOpenBlk(midB, nil, nil, st))
+		} else if alEq(kt, alSym("k-if-enter")) {
+			thenS := nth(1, k)
+			elseS := nth(2, k)
+			hasElse := nth(3, k)
+			preSids := nth(4, k)
+			preVals := nth(5, k)
+			thenB := nth(6, k)
+			elseB := nth(7, k)
+			return xaAirRtStep([]any{alSym("stmt"), thenS}, alCons([]any{alSym("k-if-then"), elseS, hasElse, preSids, preVals, thenB, elseB}, krem), xaAirRtOpenBlk(thenB, nil, nil, st))
+		} else if alEq(kt, alSym("k-if-expr-enter")) {
+			thenE := nth(1, k)
+			elseE := nth(2, k)
+			preSids := nth(3, k)
+			preVals := nth(4, k)
+			thenB := nth(5, k)
+			elseB := nth(6, k)
+			return xaAirRtStep([]any{alSym("expr"), thenE}, alCons([]any{alSym("k-if-expr-then"), elseE, elseB, preSids, preVals}, krem), xaAirRtOpenBlk(thenB, nil, nil, st))
+		} else if alEq(kt, alSym("k-while-enter")) {
+			hdrB := nth(1, k)
+			bodyB := nth(2, k)
+			afterB := nth(3, k)
+			mutSids := nth(4, k)
+			afterParams := nth(5, k)
+			afterSvals := nth(6, k)
+			savedLoops := nth(7, k)
+			body := nth(8, k)
+			hasBrk := nth(9, k)
+			loopRec := []any{hdrB, afterB, mutSids}
+			st2 := xaAirRtOpenBlk(bodyB, nil, nil, xaAirRtStSetLoops(st, alCons(loopRec, savedLoops)))
+			return xaAirRtStep([]any{alSym("stmt"), alCons(alSym("progn"), body)}, alCons([]any{alSym("k-while-body-end"), hdrB, afterB, mutSids, afterParams, afterSvals, savedLoops, hasBrk}, krem), st2)
+		} else if alEq(kt, alSym("k-while-body-end")) {
+			hdrB := nth(1, k)
+			afterB := nth(2, k)
+			mutSids := nth(3, k)
+			afterParams := nth(4, k)
+			afterSvals := nth(5, k)
+			savedLoops := nth(6, k)
+			hasBrk := nth(7, k)
+			st0 := xaAirRtStSetLoops(st, savedLoops)
+			st1 := func() any { if alTruthy(xaAirRtStOpenP(st0)) { return xaAirRtCloseWithJump(hdrB, xaAirRtSidsOps(mutSids, xaAirRtStSvals(st0), nil), st0) }; return st0 }()
+			if alTruthy(hasBrk) {
+				return xaAirRtApplyKUnit(krem, xaAirRtOpenBlk(afterB, afterParams, nil, xaAirRtStSetSvals(st1, afterSvals)))
+			} else {
+				return xaAirRtApplyKUnit(krem, st1)
+			}
+		} else {
+			panic("xa-air-rt: unexpected unit kont")
+		}
+	}
+}
+
+// Resumes value-receiving continuations for argument evaluation, n-ary folds, short-circuit logic, set!, let, if, and while.
+func xaAirRtApplyKVal(valPair any, kstk any, st any) any {
+	k := alHead(kstk)
+	krem := alTail(kstk)
+	kt := alHead(k)
+	op := alHead(valPair)
+	ty := alTail(valPair)
+	if alEq(kt, alSym("k-args")) {
+		fnKind := nth(1, k)
+		extra := nth(2, k)
+		remExprs := nth(3, k)
+		accPairs := alCons(valPair, nth(4, k))
+		isStmt := nth(5, k)
+		if pairp(remExprs) {
+			return xaAirRtStep([]any{alSym("expr"), alHead(remExprs)}, alCons([]any{alSym("k-args"), fnKind, extra, alTail(remExprs), accPairs, isStmt}, krem), st)
+		} else {
+			vals := reverse(accPairs)
+			if alTruthy(isStmt) {
+				return xaAirRtApplyKUnit(krem, xaAirRtFinishStmtCall(fnKind, extra, vals, st))
+			} else {
+				res := xaAirRtFinishExprCall(fnKind, extra, vals, st)
+				return xaAirRtApplyKVal(alHead(res), krem, alTail(res))
+			}
+		}
+	} else if alEq(kt, alSym("k-fold")) {
+		airOp := nth(1, k)
+		outTy := nth(2, k)
+		remExprs := nth(3, k)
+		prevPair := nth(4, k)
+		res := func() any { if (prevPair == nil) { return alCons(valPair, st) }; return xaAirRtEmit1("fl_", outTy, airOp, []any{alHead(prevPair), op}, st) }()
+		if pairp(remExprs) {
+			return xaAirRtStep([]any{alSym("expr"), alHead(remExprs)}, alCons([]any{alSym("k-fold"), airOp, outTy, alTail(remExprs), alHead(res)}, krem), alTail(res))
+		} else {
+			return xaAirRtApplyKVal(alHead(res), krem, alTail(res))
+		}
+	} else if alEq(kt, alSym("k-and-first")) {
+		remExprs := nth(1, k)
+		if (remExprs == nil) {
+			return xaAirRtApplyKVal(valPair, krem, st)
+		} else if alEqual(ty, "b1") {
+			brt := xaAirRtFreshBlk("andt_", st)
+			tb := alHead(brt)
+			brj := xaAirRtFreshBlk("andj_", alTail(brt))
+			jb := alHead(brj)
+			__th_1 := brj
+			__th_2 := alTail(__th_1)
+			__th_3 := xaAirRtCloseBlk(xaAirMkTerm("br", []any{op, []any{alSym("blk-ref"), tb, nil}, []any{alSym("blk-ref"), jb, []any{op}}}, nil, nil), __th_2)
+			__th_4 := xaAirRtOpenBlk(tb, nil, nil, __th_3)
+			return xaAirRtStep([]any{alSym("expr"), alHead(remExprs)}, alCons([]any{alSym("k-logic-rest"), alSym("and"), alTail(remExprs), jb}, krem), __th_4)
+		} else {
+			return xaAirRtStep([]any{alSym("expr"), alHead(remExprs)}, alCons([]any{alSym("k-fold"), "l.and", ty, alTail(remExprs), valPair}, krem), st)
+		}
+	} else if alEq(kt, alSym("k-or-first")) {
+		remExprs := nth(1, k)
+		if (remExprs == nil) {
+			return xaAirRtApplyKVal(valPair, krem, st)
+		} else if alEqual(ty, "b1") {
+			brf := xaAirRtFreshBlk("orf_", st)
+			fb := alHead(brf)
+			brj := xaAirRtFreshBlk("orj_", alTail(brf))
+			jb := alHead(brj)
+			__th_1 := brj
+			__th_2 := alTail(__th_1)
+			__th_3 := xaAirRtCloseBlk(xaAirMkTerm("br", []any{op, []any{alSym("blk-ref"), jb, []any{op}}, []any{alSym("blk-ref"), fb, nil}}, nil, nil), __th_2)
+			__th_4 := xaAirRtOpenBlk(fb, nil, nil, __th_3)
+			return xaAirRtStep([]any{alSym("expr"), alHead(remExprs)}, alCons([]any{alSym("k-logic-rest"), alSym("or"), alTail(remExprs), jb}, krem), __th_4)
+		} else {
+			return xaAirRtStep([]any{alSym("expr"), alHead(remExprs)}, alCons([]any{alSym("k-fold"), "l.or", ty, alTail(remExprs), valPair}, krem), st)
+		}
+	} else if alEq(kt, alSym("k-logic-rest")) {
+		lkind := nth(1, k)
+		remExprs := nth(2, k)
+		jb := nth(3, k)
+		if (remExprs == nil) {
+			vr := xaAirRtFreshVal("lg_", st)
+			vn := alHead(vr)
+			__th_1 := xaAirRtCloseWithJump(jb, []any{op}, alTail(vr))
+			__th_2 := xaAirRtOpenBlk(jb, []any{[]any{vn, "b1", nil}}, nil, __th_1)
+			return xaAirRtApplyKVal(alCons([]any{alSym("var"), vn}, "b1"), krem, __th_2)
+		} else {
+			brn := xaAirRtFreshBlk("lgn_", st)
+			nb := alHead(brn)
+			st1 := alTail(brn)
+			tref := func() any { if alEq(lkind, alSym("and")) { return []any{alSym("blk-ref"), nb, nil} }; return []any{alSym("blk-ref"), jb, []any{op}} }()
+			fref := func() any { if alEq(lkind, alSym("and")) { return []any{alSym("blk-ref"), jb, []any{op}} }; return []any{alSym("blk-ref"), nb, nil} }()
+			__th_1 := st1
+			__th_2 := xaAirRtCloseBlk(xaAirMkTerm("br", []any{op, tref, fref}, nil, nil), __th_1)
+			__th_3 := xaAirRtOpenBlk(nb, nil, nil, __th_2)
+			return xaAirRtStep([]any{alSym("expr"), alHead(remExprs)}, alCons([]any{alSym("k-logic-rest"), lkind, alTail(remExprs), jb}, krem), __th_3)
+		}
+	} else if alEq(kt, alSym("k-set")) {
+		nm := nth(1, k)
+		h := xaSbGet(nm, xaAirRtStEnv(st))
+		sid := func() any { if (h == nil) { return func() any { panic(alCat("xa-air-rt: set! unbound ", nm)) }() }; return alTail(h) }()
+		st1 := xaAirRtStSetSvals(st, xaSbPut(sid, op, xaAirRtStSvals(st)))
+		return xaAirRtApplyKUnit(krem, st1)
+	} else if alEq(kt, alSym("k-let-step")) {
+		isSeq := nth(1, k)
+		remBs := nth(2, k)
+		doneBs := alCons([]any{nth(7, k), nth(8, k), op}, nth(3, k))
+		body := nth(4, k)
+		savedEnv := nth(5, k)
+		savedAsids := nth(6, k)
+		st1 := func() any { if alTruthy(isSeq) { return xaAirRtBindSlot(nth(7, k), nth(8, k), op, st) }; return st }()
+		if pairp(remBs) {
+			nb := alHead(remBs)
+			nnm := xaAirIdentStr(nth(0, nb))
+			nty := xaAirRtParseTy(nth(1, nb))
+			return xaAirRtStep([]any{alSym("expr"), nth(2, nb)}, alCons([]any{alSym("k-let-step"), isSeq, alTail(remBs), doneBs, body, savedEnv, savedAsids, nnm, nty}, krem), st1)
+		} else {
+			st2 := func() any { if alTruthy(isSeq) { return st1 }; return xaAirRtBindListSlots(reverse(doneBs), st1) }()
+			return xaAirRtStep([]any{alSym("stmt"), alCons(alSym("progn"), body)}, alCons([]any{alSym("k-let-end"), savedEnv, savedAsids}, krem), st2)
+		}
+	} else if alEq(kt, alSym("k-br-cond")) {
+		tb := nth(1, k)
+		targs := nth(2, k)
+		fb := nth(3, k)
+		fargs := nth(4, k)
+		return xaAirRtApplyKUnit(krem, xaAirRtCloseBlk(xaAirMkTerm("br", []any{op, []any{alSym("blk-ref"), tb, targs}, []any{alSym("blk-ref"), fb, fargs}}, nil, nil), st))
+	} else if alEq(kt, alSym("k-if-expr-then")) {
+		elseE := nth(1, k)
+		elseB := nth(2, k)
+		preSids := nth(3, k)
+		preVals := nth(4, k)
+		thenEndB := xaAirRtStBname(st)
+		thenEndVals := xaAirRtStSvals(st)
+		st0 := xaAirRtCloseWithJump("__pending__", nil, st)
+		st1 := xaAirRtOpenBlk(elseB, nil, nil, xaAirRtStSetSvals(st0, preVals))
+		return xaAirRtStep([]any{alSym("expr"), elseE}, alCons([]any{alSym("k-if-expr-else"), preSids, preVals, thenEndB, thenEndVals, valPair}, krem), st1)
+	} else if alEq(kt, alSym("k-if-expr-else")) {
+		preSids := nth(1, k)
+		preVals := nth(2, k)
+		thenEndB := nth(3, k)
+		thenEndVals := nth(4, k)
+		thenPair := nth(5, k)
+		thenOp := alHead(thenPair)
+		rty := alTail(thenPair)
+		jr := xaAirRtFreshBlk("iej_", st)
+		joinB := alHead(jr)
+		st1 := alTail(jr)
+		diffSids := xaAirRtDiffSidsLoop(preSids, thenEndVals, xaAirRtStSvals(st1), nil)
+		thenArgs := alCons(thenOp, xaAirRtSidsOps(diffSids, thenEndVals, nil))
+		elseArgs := alCons(op, xaAirRtSidsOps(diffSids, xaAirRtStSvals(st1), nil))
+		st2 := xaAirRtCloseWithJump(joinB, elseArgs, st1)
+		nfblks := xaAirRtPatchLastJump(xaAirRtStFblks(st2), thenEndB, joinB, thenArgs)
+		st3 := xaAirRtStSetBlk(st2, nil, nil, nil, nil, nil, nfblks)
+		vr := xaAirRtFreshVal("ie_", st3)
+		rvn := alHead(vr)
+		jpr := xaAirRtMkBlkParams(diffSids, "jep_", xaAirRtStStys(alTail(vr)), alTail(vr), nil, thenEndVals)
+		jparams := alCons([]any{rvn, rty, nil}, nth(0, jpr))
+		st4 := xaAirRtOpenBlk(joinB, jparams, nil, xaAirRtStSetSvals(nth(2, jpr), nth(1, jpr)))
+		return xaAirRtApplyKVal(alCons([]any{alSym("var"), rvn}, rty), krem, st4)
+	} else {
+		panic("xa-air-rt: unexpected val kont")
+	}
+}
+
+// Commits a batch of evaluated (name ty operand) bindings into the lexical environment (parallel let / let-mv).
+func xaAirRtBindListSlots(items any, st any) any {
+	if (items == nil) {
+		return st
+	} else {
+		it := alHead(items)
+		return xaAirRtBindListSlots(alTail(items), xaAirRtBindSlot(nth(0, it), nth(1, it), nth(2, it), st))
+	}
+}
+
+// Evaluates an argument expression list left-to-right in CPS before finalizing a statement or expression call.
+func xaAirRtEvalArgs(kind any, extra any, exprs any, isStmt any, kstk any, st any) any {
+	if (exprs == nil) {
+		if alTruthy(isStmt) {
+			return xaAirRtApplyKUnit(kstk, xaAirRtFinishStmtCall(kind, extra, nil, st))
+		} else {
+			res := xaAirRtFinishExprCall(kind, extra, nil, st)
+			return xaAirRtApplyKVal(alHead(res), kstk, alTail(res))
+		}
+	} else {
+		return xaAirRtStep([]any{alSym("expr"), alHead(exprs)}, alCons([]any{alSym("k-args"), kind, extra, alTail(exprs), nil, isStmt}, kstk), st)
+	}
+}
+
+// Lowers one value-producing Alien-S v2 expression (literals, vars, TC/heap regs, ALU, loads, calls, if-expr) via CPS.
+func xaAirRtStepExpr(form any, kstk any, st any) any {
+	if f64p(form) {
+		return xaAirRtApplyKVal(alCons([]any{alSym("imm-f"), f64ToStr(form)}, "f64"), kstk, st)
+	} else if numberp(form) {
+		return xaAirRtApplyKVal(alCons([]any{alSym("imm-i"), form}, "i64"), kstk, st)
+	} else if symbolp(form) {
+		nm := symbolToString(form)
+		res := xaAirRtEvalVar(nm, st)
+		return xaAirRtApplyKVal(res, kstk, st)
+	} else if stringp(form) {
+		res := xaAirRtEmit1("cs_", "val", "h.const", []any{[]any{alSym("imm-str"), form}}, st)
+		return xaAirRtApplyKVal(alHead(res), kstk, alTail(res))
+	} else if (!(pairp(form) && alTruthy(xaAirProperListP(form)))) {
+		panic("xa-air-rt: invalid expr")
+	} else {
+		hd := xaAirRtKwStr(alHead(form))
+		if alEqual(hd, "nil") {
+			res := xaAirRtEmit1("cn_", "val", "h.const", []any{[]any{alSym("imm-nil")}}, st)
+			return xaAirRtApplyKVal(alHead(res), kstk, alTail(res))
+		} else if alEqual(hd, "true") {
+			res := xaAirRtEmit1("ct_", "val", "h.const", []any{[]any{alSym("imm-t")}}, st)
+			return xaAirRtApplyKVal(alHead(res), kstk, alTail(res))
+		} else if alEqual(hd, "f") {
+			fr := xaAirParseOperandF(nth(1, form))
+			if alTruthy(xaAirErrP(fr)) {
+				panic(alTail(fr))
+			} else {
+				return xaAirRtApplyKVal(alCons(alTail(fr), "f64"), kstk, st)
+			}
+		} else if alEqual(hd, "arch-id") {
+			aid := func() any { if alEqual(xaAirRtStTarget(st), "aarch64") { return 1 }; return 0 }()
+			return xaAirRtApplyKVal(alCons([]any{alSym("imm-i"), aid}, "i64"), kstk, st)
+		} else if alEqual(hd, "alloca") {
+			sz := nth(1, form)
+			if (numberp(sz) && (!f64p(sz))) {
+				return xaAirRtEvalArgs(alSym("alloca"), nil, []any{sz}, nil, kstk, st)
+			} else {
+				panic("xa-air-rt: alloca size must be integer constant")
+			}
+		} else if alEqual(hd, "sym") {
+			sn := xaAirRtLblStr(nth(1, form))
+			res := xaAirRtEmit1("cs_", "val", "h.const", []any{[]any{alSym("imm-sym"), sn}}, st)
+			return xaAirRtApplyKVal(alHead(res), kstk, alTail(res))
+		} else if alEqual(hd, "data") {
+			dn := xaAirRtLblStr(nth(1, form))
+			res := xaAirRtEmit1("cd_", "val", "h.const", []any{[]any{alSym("imm-data"), dn}}, st)
+			return xaAirRtApplyKVal(alHead(res), kstk, alTail(res))
+		} else if alEqual(hd, "hp-get") {
+			res := xaAirRtEmit1("hp_", "i64", "l.hp.get", nil, st)
+			return xaAirRtApplyKVal(alHead(res), kstk, alTail(res))
+		} else if alEqual(hd, "hl-get") {
+			res := xaAirRtEmit1("hl_", "i64", "l.hl.get", nil, st)
+			return xaAirRtApplyKVal(alHead(res), kstk, alTail(res))
+		} else if alEqual(hd, "fp-get") {
+			res := xaAirRtEmit1("fp_", "i64", "l.fp.get", nil, st)
+			return xaAirRtApplyKVal(alHead(res), kstk, alTail(res))
+		} else if alEqual(hd, "cycles") {
+			res := xaAirRtEmit1("cy_", "i64", "l.cycles", nil, st)
+			return xaAirRtApplyKVal(alHead(res), kstk, alTail(res))
+		} else if alEqual(hd, "clo-self") {
+			res := xaAirRtEmit1("cs_", "val", "l.clo.self", nil, st)
+			return xaAirRtApplyKVal(alHead(res), kstk, alTail(res))
+		} else if alEqual(hd, "sym-addr") {
+			lbl := xaAirRtLblStr(nth(1, form))
+			res := xaAirRtEmit1("sa_", "i64", "l.sym.addr", []any{[]any{alSym("imm-sym"), lbl}}, st)
+			return xaAirRtApplyKVal(alHead(res), kstk, alTail(res))
+		} else if alEqual(hd, "tc-load") {
+			sname := xaAirRtKwStr(nth(1, form))
+			sty := xaAirRtTcSlotTy(sname)
+			res := xaAirRtEmit1("tc_", sty, "l.tc.load", []any{[]any{alSym("imm-type"), sty}, []any{alSym("imm-sym"), sname}}, st)
+			return xaAirRtApplyKVal(alHead(res), kstk, alTail(res))
+		} else if (alEqual(hd, "val->i64") || alEqual(hd, "i64->val") || alEqual(hd, "ptr->i64") || alEqual(hd, "i64->ptr") || alEqual(hd, "fix-word") || alEqual(hd, "neg") || alEqual(hd, "not") || alEqual(hd, "fsqrt") || alEqual(hd, "i64->f64") || alEqual(hd, "f64->i64") || alEqual(hd, "f32->f64") || alEqual(hd, "f64->f32") || alEqual(hd, "popcnt") || alEqual(hd, "clz") || alEqual(hd, "ctz") || alEqual(hd, "bswap32") || alEqual(hd, "bswap64")) {
+			return xaAirRtEvalArgs(alSym("unop"), hd, []any{nth(1, form)}, nil, kstk, st)
+		} else if alEqual(hd, "f64->bits") {
+			return xaAirRtEvalArgs(alSym("ty-unop"), alCons("l.bitcast", "i64"), []any{nth(1, form)}, nil, kstk, st)
+		} else if alEqual(hd, "bits->f64") {
+			return xaAirRtEvalArgs(alSym("ty-unop"), alCons("l.bitcast", "f64"), []any{nth(1, form)}, nil, kstk, st)
+		} else if alEqual(hd, "f32->bits") {
+			return xaAirRtEvalArgs(alSym("ty-unop"), alCons("l.bitcast", "i32"), []any{nth(1, form)}, nil, kstk, st)
+		} else if alEqual(hd, "bits->f32") {
+			return xaAirRtEvalArgs(alSym("ty-unop"), alCons("l.bitcast", "f32"), []any{nth(1, form)}, nil, kstk, st)
+		} else if (alEqual(hd, "zext") || alEqual(hd, "sext") || alEqual(hd, "trunc")) {
+			mty := xaAirRtParseTy(nth(1, form))
+			aop := alCat("l.", hd)
+			return xaAirRtEvalArgs(alSym("ty-unop"), alCons(aop, mty), []any{nth(2, form)}, nil, kstk, st)
+		} else if (alEqual(hd, "-") && alEqual(xaListLen(form), 2)) {
+			return xaAirRtEvalArgs(alSym("unop"), "neg", []any{nth(1, form)}, nil, kstk, st)
+		} else if alEqual(hd, "and") {
+			if (alTail(form) == nil) {
+				res := xaAirRtEmit1("tr_", "b1", "l.eq", []any{[]any{alSym("imm-i"), 0}, []any{alSym("imm-i"), 0}}, st)
+				return xaAirRtApplyKVal(alHead(res), kstk, alTail(res))
+			} else {
+				return xaAirRtStep([]any{alSym("expr"), nth(1, form)}, alCons([]any{alSym("k-and-first"), alTail(alTail(form))}, kstk), st)
+			}
+		} else if alEqual(hd, "or") {
+			if (alTail(form) == nil) {
+				res := xaAirRtEmit1("fl_", "b1", "l.eq", []any{[]any{alSym("imm-i"), 0}, []any{alSym("imm-i"), 1}}, st)
+				return xaAirRtApplyKVal(alHead(res), kstk, alTail(res))
+			} else {
+				return xaAirRtStep([]any{alSym("expr"), nth(1, form)}, alCons([]any{alSym("k-or-first"), alTail(alTail(form))}, kstk), st)
+			}
+		} else if (!(xaAirRtBinAluOp(hd) == nil)) {
+			aop := xaAirRtBinAluOp(hd)
+			if (xaListLen(form) > 3) {
+				return xaAirRtStep([]any{alSym("expr"), nth(1, form)}, alCons([]any{alSym("k-fold"), aop, "i64", alTail(alTail(form)), nil}, kstk), st)
+			} else {
+				return xaAirRtEvalArgs(alSym("binop"), []any{aop, "i64"}, []any{nth(1, form), nth(2, form)}, nil, kstk, st)
+			}
+		} else if (!(xaAirRtFbinOp(hd) == nil)) {
+			fpair := xaAirRtFbinOp(hd)
+			if (xaListLen(form) > 3) {
+				return xaAirRtStep([]any{alSym("expr"), nth(1, form)}, alCons([]any{alSym("k-fold"), nth(0, fpair), nth(1, fpair), alTail(alTail(form)), nil}, kstk), st)
+			} else {
+				return xaAirRtEvalArgs(alSym("binop"), fpair, []any{nth(1, form), nth(2, form)}, nil, kstk, st)
+			}
+		} else if (!(xaAirRtCmpOp(hd) == nil)) {
+			return xaAirRtEvalArgs(alSym("binop"), []any{xaAirRtCmpOp(hd), "b1"}, []any{nth(1, form), nth(2, form)}, nil, kstk, st)
+		} else if (!(xaAirRtFcmpOp(hd) == nil)) {
+			return xaAirRtEvalArgs(alSym("fcmp"), xaAirRtFcmpOp(hd), []any{nth(1, form), nth(2, form)}, nil, kstk, st)
+		} else if alEqual(hd, "rotr32") {
+			return xaAirRtEvalArgs(alSym("rotr32"), nil, []any{nth(1, form), nth(2, form)}, nil, kstk, st)
+		} else if alEqual(hd, "mulh") {
+			return xaAirRtEvalArgs(alSym("binop"), []any{"l.mulh", "i64"}, []any{nth(1, form), nth(2, form)}, nil, kstk, st)
+		} else if alEqual(hd, "umulh") {
+			return xaAirRtEvalArgs(alSym("binop"), []any{"l.umulh", "i64"}, []any{nth(1, form), nth(2, form)}, nil, kstk, st)
+		} else if alEqual(hd, "ptr+") {
+			return xaAirRtEvalArgs(alSym("ptr+"), nil, []any{nth(1, form), nth(2, form)}, nil, kstk, st)
+		} else if alEqual(hd, "select") {
+			if (alEqual(xaListLen(form), 4) && alTruthy(xaAirRtB1ExprP(nth(1, form))) && alTruthy(xaAirRtIntLitP(nth(2, form))) && alTruthy(xaAirRtIntLitP(nth(3, form))) && (nth(2, form) == 1) && (nth(3, form) == 0)) {
+				return xaAirRtEvalArgs(alSym("ty-unop"), alCons("l.zext", "i64"), []any{nth(1, form)}, nil, kstk, st)
+			} else {
+				return xaAirRtEvalArgs(alSym("select"), nil, []any{nth(1, form), nth(2, form), nth(3, form)}, nil, kstk, st)
+			}
+		} else if alEqual(hd, "fma") {
+			return xaAirRtEvalArgs(alSym("fma"), "f64", []any{nth(1, form), nth(2, form), nth(3, form)}, nil, kstk, st)
+		} else if alEqual(hd, "f32-fma") {
+			return xaAirRtEvalArgs(alSym("fma"), "f32", []any{nth(1, form), nth(2, form), nth(3, form)}, nil, kstk, st)
+		} else if alEqual(hd, "if") {
+			ce := nth(1, form)
+			te := nth(2, form)
+			ee := nth(3, form)
+			if (alTruthy(xaAirRtIntLitP(te)) && alTruthy(xaAirRtIntLitP(ee)) && (te == 1) && (ee == 0) && pairp(ce) && alTruthy(xaAirProperListP(ce)) && ((!(xaAirRtCmpOp(xaAirRtKwStr(alHead(ce))) == nil)) || (!(xaAirRtFcmpOp(xaAirRtKwStr(alHead(ce))) == nil)))) {
+				return xaAirRtEvalArgs(alSym("ty-unop"), alCons("l.zext", "i64"), []any{ce}, nil, kstk, st)
+			} else {
+				preSids := xaAirRtStAsids(st)
+				preVals := xaAirRtStSvals(st)
+				brt := xaAirRtFreshBlk("iet_", st)
+				thenB := alHead(brt)
+				bre := xaAirRtFreshBlk("iee_", alTail(brt))
+				elseB := alHead(bre)
+				return xaAirRtStepCond(ce, thenB, nil, elseB, nil, alCons([]any{alSym("k-if-expr-enter"), te, ee, preSids, preVals, thenB, elseB}, kstk), alTail(bre))
+			}
+		} else if alEqual(hd, "load") {
+			mty := xaAirRtParseTy(nth(1, form))
+			fm := xaAirRtFoldMem(mty, nth(2, form), nth(3, form))
+			if alEq(alHead(fm), alSym("loadx")) {
+				return xaAirRtEvalArgs(alSym("loadx"), []any{mty, nth(3, fm), nth(4, fm)}, []any{nth(1, fm), nth(2, fm)}, nil, kstk, st)
+			} else {
+				return xaAirRtEvalArgs(alSym("load"), mty, []any{nth(1, fm), nth(2, fm)}, nil, kstk, st)
+			}
+		} else if alEqual(hd, "load-acq") {
+			mty := xaAirRtParseTy(nth(1, form))
+			return xaAirRtEvalArgs(alSym("load-acq"), mty, []any{nth(2, form), nth(3, form)}, nil, kstk, st)
+		} else if alEqual(hd, "load-vol") {
+			mty := xaAirRtParseTy(nth(1, form))
+			return xaAirRtEvalArgs(alSym("load-vol"), mty, []any{nth(2, form), nth(3, form)}, nil, kstk, st)
+		} else if alEqual(hd, "xadd") {
+			mty := xaAirRtParseTy(nth(1, form))
+			return xaAirRtEvalArgs(alSym("xadd"), mty, []any{nth(2, form), nth(3, form), nth(4, form)}, nil, kstk, st)
+		} else if alEqual(hd, "xchg") {
+			mty := xaAirRtParseTy(nth(1, form))
+			return xaAirRtEvalArgs(alSym("xchg"), mty, []any{nth(2, form), nth(3, form), nth(4, form)}, nil, kstk, st)
+		} else if alEqual(hd, "loadx") {
+			mty := xaAirRtParseTy(nth(1, form))
+			sc := nth(4, form)
+			disp := nth(5, form)
+			return xaAirRtEvalArgs(alSym("loadx"), []any{mty, sc, disp}, []any{nth(2, form), nth(3, form)}, nil, kstk, st)
+		} else if alEqual(hd, "call") {
+			return xaAirRtEvalArgs(alSym("call-expr"), xaAirRtLblStr(nth(1, form)), alTail(alTail(form)), nil, kstk, st)
+		} else if alEqual(hd, "call-clo") {
+			return xaAirRtEvalArgs(alSym("call-clo-expr"), nil, alTail(form), nil, kstk, st)
+		} else if alEqual(hd, "call-rt") {
+			return xaAirRtEvalArgs(alSym("call-rt-expr"), xaAirRtLblStr(nth(1, form)), alTail(alTail(form)), nil, kstk, st)
+		} else if alEqual(hd, "sys") {
+			return xaAirRtEvalArgs(alSym("sys-expr"), xaAirRtLblStr(nth(1, form)), alTail(alTail(form)), nil, kstk, st)
+		} else {
+			panic(alCat("xa-air-rt: unsupported expr op ", func() any { if stringp(hd) { return hd }; return formatSexp(form) }()))
+		}
+	}
+}
+
+// Lowers one Alien-S v2 statement (progn, let/let*/let-mv, set!, if/when/unless, while/break/continue, stores, ret/tailcall, impl).
+func xaAirRtStepStmt(form any, kstk any, st any) any {
+	if (!(pairp(form) && alTruthy(xaAirProperListP(form)))) {
+		panic("xa-air-rt: invalid stmt")
+	} else {
+		hd := xaAirRtKwStr(alHead(form))
+		if alEqual(hd, "progn") {
+			return xaAirRtApplyKUnit(alCons([]any{alSym("k-seq"), alTail(form)}, kstk), st)
+		} else if (alEqual(hd, "let") || alEqual(hd, "let*")) {
+			isSeq := alEqual(hd, "let*")
+			bs := nth(1, form)
+			body := alTail(alTail(form))
+			savedEnv := xaAirRtStEnv(st)
+			savedAsids := xaAirRtStAsids(st)
+			if (bs == nil) {
+				return xaAirRtStep([]any{alSym("stmt"), alCons(alSym("progn"), body)}, kstk, st)
+			} else {
+				b0 := alHead(bs)
+				nm0 := xaAirIdentStr(nth(0, b0))
+				ty0 := xaAirRtParseTy(nth(1, b0))
+				return xaAirRtStep([]any{alSym("expr"), nth(2, b0)}, alCons([]any{alSym("k-let-step"), isSeq, alTail(bs), nil, body, savedEnv, savedAsids, nm0, ty0}, kstk), st)
+			}
+		} else if alEqual(hd, "let-mv") {
+			bs := xaAirRtParseMvBindings(nth(1, form), nil)
+			expr := nth(2, form)
+			body := alTail(alTail(alTail(form)))
+			savedEnv := xaAirRtStEnv(st)
+			savedAsids := xaAirRtStAsids(st)
+			kstk1 := alCons([]any{alSym("k-seq"), body}, alCons([]any{alSym("k-let-end"), savedEnv, savedAsids}, kstk))
+			ehd := func() any { if (pairp(expr) && alTruthy(xaAirProperListP(expr))) { return xaAirRtKwStr(alHead(expr)) }; return func() any { panic("xa-air-rt: let-mv expr must be a form") }() }()
+			if alEqual(ehd, "add-ovf") {
+				return xaAirRtEvalArgs(alSym("let-mv"), []any{bs, "l.add.ovf", nil, nil}, []any{nth(1, expr), nth(2, expr)}, true, kstk1, st)
+			} else if alEqual(ehd, "sub-ovf") {
+				return xaAirRtEvalArgs(alSym("let-mv"), []any{bs, "l.sub.ovf", nil, nil}, []any{nth(1, expr), nth(2, expr)}, true, kstk1, st)
+			} else if alEqual(ehd, "mul-ovf") {
+				return xaAirRtEvalArgs(alSym("let-mv"), []any{bs, "l.mul.ovf", nil, nil}, []any{nth(1, expr), nth(2, expr)}, true, kstk1, st)
+			} else if alEqual(ehd, "cas") {
+				mty := xaAirRtParseTy(nth(1, expr))
+				return xaAirRtEvalArgs(alSym("let-mv"), []any{bs, "l.cas", mty, []any{[]any{"ord", "sc"}}}, []any{nth(2, expr), nth(3, expr), nth(4, expr), nth(5, expr)}, true, kstk1, st)
+			} else if alEqual(ehd, "call") {
+				return xaAirRtEvalArgs(alSym("let-mv-call"), []any{bs, xaAirRtLblStr(nth(1, expr))}, alTail(alTail(expr)), true, kstk1, st)
+			} else if alEqual(ehd, "call-clo") {
+				return xaAirRtEvalArgs(alSym("let-mv-clo"), []any{bs}, alTail(expr), true, kstk1, st)
+			} else {
+				panic(alCat("xa-air-rt: unsupported let-mv expr ", func() any { if stringp(ehd) { return ehd }; return formatSexp(expr) }()))
+			}
+		} else if alEqual(hd, "set!") {
+			nm := xaAirIdentStr(nth(1, form))
+			return xaAirRtStep([]any{alSym("expr"), nth(2, form)}, alCons([]any{alSym("k-set"), nm}, kstk), st)
+		} else if alEqual(hd, "if") {
+			n := xaListLen(form)
+			condE := nth(1, form)
+			thenS := nth(2, form)
+			hasElse := (n >= 4)
+			elseS := func() any { if alTruthy(hasElse) { return nth(3, form) }; return nil }()
+			preSids := xaAirRtStAsids(st)
+			preVals := xaAirRtStSvals(st)
+			brt := xaAirRtFreshBlk("ift_", st)
+			thenB := alHead(brt)
+			bre := xaAirRtFreshBlk("ife_", alTail(brt))
+			elseB := alHead(bre)
+			return xaAirRtStepCond(condE, thenB, nil, elseB, nil, alCons([]any{alSym("k-if-enter"), thenS, elseS, hasElse, preSids, preVals, thenB, elseB}, kstk), alTail(bre))
+		} else if alEqual(hd, "when") {
+			return xaAirRtStepStmt([]any{alSym("if"), nth(1, form), alCons(alSym("progn"), alTail(alTail(form)))}, kstk, st)
+		} else if alEqual(hd, "unless") {
+			return xaAirRtStepStmt([]any{alSym("if"), []any{alSym("not"), nth(1, form)}, alCons(alSym("progn"), alTail(alTail(form)))}, kstk, st)
+		} else if alEqual(hd, "while") {
+			condE := nth(1, form)
+			body := alTail(alTail(form))
+			env := xaAirRtStEnv(st)
+			mutSids := xaAirRtScanMutLoop(xaAirRtPushForms(body, env, nil), nil, nil)
+			preVals := xaAirRtStSvals(st)
+			stys := xaAirRtStStys(st)
+			initArgs := xaAirRtSidsOps(mutSids, preVals, nil)
+			isInf := xaAirRtConstTrueP(condE)
+			hasBrk := func() any { if alTruthy(isInf) { return xaAirRtScanBreakLoop(body, xaAirRtStTarget(st)) }; return true }()
+			brh := xaAirRtFreshBlk("wh_", st)
+			hdrB := alHead(brh)
+			brb := func() any { if alTruthy(isInf) { return alCons(hdrB, alTail(brh)) }; return xaAirRtFreshBlk("wb_", alTail(brh)) }()
+			bodyB := alHead(brb)
+			bra := xaAirRtFreshBlk("wa_", alTail(brb))
+			afterB := alHead(bra)
+			st1 := xaAirRtCloseWithJump(hdrB, initArgs, alTail(bra))
+			hpr := xaAirRtMkBlkParams(mutSids, "whp_", stys, st1, nil, preVals)
+			hdrParams := nth(0, hpr)
+			hdrSvals := nth(1, hpr)
+			hdrOps := xaAirRtSidsOps(mutSids, hdrSvals, nil)
+			apr := xaAirRtMkBlkParams(mutSids, "wap_", stys, nth(2, hpr), nil, preVals)
+			afterParams := nth(0, apr)
+			afterSvals := nth(1, apr)
+			st2 := xaAirRtOpenBlk(hdrB, hdrParams, []any{"loop-header"}, xaAirRtStSetSvals(nth(2, apr), hdrSvals))
+			savedLoops := xaAirRtStLoops(st2)
+			if alTruthy(isInf) {
+				loopRec := []any{hdrB, afterB, mutSids}
+				st3 := xaAirRtStSetLoops(st2, alCons(loopRec, savedLoops))
+				return xaAirRtStep([]any{alSym("stmt"), alCons(alSym("progn"), body)}, alCons([]any{alSym("k-while-body-end"), hdrB, afterB, mutSids, afterParams, afterSvals, savedLoops, hasBrk}, kstk), st3)
+			} else {
+				return xaAirRtStepCond(condE, bodyB, nil, afterB, hdrOps, alCons([]any{alSym("k-while-enter"), hdrB, bodyB, afterB, mutSids, afterParams, afterSvals, savedLoops, body, true}, kstk), st2)
+			}
+		} else if alEqual(hd, "break") {
+			loops := xaAirRtStLoops(st)
+			if (loops == nil) {
+				panic("xa-air-rt: break outside while")
+			} else {
+				lp := alHead(loops)
+				afterB := nth(1, lp)
+				mutSids := nth(2, lp)
+				args := xaAirRtSidsOps(mutSids, xaAirRtStSvals(st), nil)
+				return xaAirRtApplyKUnit(kstk, xaAirRtCloseWithJump(afterB, args, st))
+			}
+		} else if alEqual(hd, "continue") {
+			loops := xaAirRtStLoops(st)
+			if (loops == nil) {
+				panic("xa-air-rt: continue outside while")
+			} else {
+				lp := alHead(loops)
+				hdrB := nth(0, lp)
+				mutSids := nth(2, lp)
+				args := xaAirRtSidsOps(mutSids, xaAirRtStSvals(st), nil)
+				return xaAirRtApplyKUnit(kstk, xaAirRtCloseWithJump(hdrB, args, st))
+			}
+		} else if alEqual(hd, "ret") {
+			return xaAirRtEvalArgs(alSym("ret"), nil, alTail(form), true, kstk, st)
+		} else if (alEqual(hd, "call") || alEqual(hd, "call-void")) {
+			return xaAirRtEvalArgs(alSym("call-void"), xaAirRtLblStr(nth(1, form)), alTail(alTail(form)), true, kstk, st)
+		} else if alEqual(hd, "call-clo") {
+			return xaAirRtEvalArgs(alSym("call-clo-void"), nil, alTail(form), true, kstk, st)
+		} else if alEqual(hd, "tailcall") {
+			return xaAirRtEvalArgs(alSym("tailcall"), xaAirRtLblStr(nth(1, form)), alTail(alTail(form)), true, kstk, st)
+		} else if alEqual(hd, "tailcall-clo") {
+			return xaAirRtEvalArgs(alSym("tailcall-clo"), nil, alTail(form), true, kstk, st)
+		} else if alEqual(hd, "store") {
+			mty := xaAirRtParseTy(nth(1, form))
+			fm := xaAirRtFoldMem(mty, nth(2, form), nth(3, form))
+			if alEq(alHead(fm), alSym("loadx")) {
+				return xaAirRtEvalArgs(alSym("storex"), []any{mty, nth(3, fm), nth(4, fm)}, []any{nth(1, fm), nth(2, fm), nth(4, form)}, true, kstk, st)
+			} else {
+				return xaAirRtEvalArgs(alSym("store"), mty, []any{nth(1, fm), nth(2, fm), nth(4, form)}, true, kstk, st)
+			}
+		} else if alEqual(hd, "store-rel") {
+			mty := xaAirRtParseTy(nth(1, form))
+			return xaAirRtEvalArgs(alSym("store-rel"), mty, []any{nth(2, form), nth(3, form), nth(4, form)}, true, kstk, st)
+		} else if alEqual(hd, "xadd") {
+			mty := xaAirRtParseTy(nth(1, form))
+			return xaAirRtEvalArgs(alSym("xadd-void"), mty, []any{nth(2, form), nth(3, form), nth(4, form)}, true, kstk, st)
+		} else if alEqual(hd, "xchg") {
+			mty := xaAirRtParseTy(nth(1, form))
+			return xaAirRtEvalArgs(alSym("xchg-void"), mty, []any{nth(2, form), nth(3, form), nth(4, form)}, true, kstk, st)
+		} else if alEqual(hd, "fence") {
+			ord := func() any { if pairp(alTail(form)) { return xaAirRtKwStr(nth(1, form)) }; return "sc" }()
+			return xaAirRtApplyKUnit(kstk, xaAirRtEmit0Attrs("l.fence", nil, []any{[]any{"ord", ord}}, st))
+		} else if alEqual(hd, "spin-hint") {
+			return xaAirRtApplyKUnit(kstk, xaAirRtEmit0("l.spin-hint", nil, st))
+		} else if alEqual(hd, "storex") {
+			mty := xaAirRtParseTy(nth(1, form))
+			sc := nth(4, form)
+			disp := nth(5, form)
+			return xaAirRtEvalArgs(alSym("storex"), []any{mty, sc, disp}, []any{nth(2, form), nth(3, form), nth(6, form)}, true, kstk, st)
+		} else if alEqual(hd, "tc-store") {
+			return xaAirRtEvalArgs(alSym("tc-store"), xaAirRtKwStr(nth(1, form)), alTail(alTail(form)), true, kstk, st)
+		} else if alEqual(hd, "hp-set") {
+			return xaAirRtEvalArgs(alSym("hp-set"), nil, []any{nth(1, form)}, true, kstk, st)
+		} else if alEqual(hd, "hl-set") {
+			return xaAirRtEvalArgs(alSym("hl-set"), nil, []any{nth(1, form)}, true, kstk, st)
+		} else if alEqual(hd, "memcpy") {
+			return xaAirRtEvalArgs(alSym("memcpy"), nil, []any{nth(1, form), nth(2, form), nth(3, form)}, true, kstk, st)
+		} else if alEqual(hd, "memset") {
+			return xaAirRtEvalArgs(alSym("memset"), nil, []any{nth(1, form), nth(2, form), nth(3, form)}, true, kstk, st)
+		} else if alEqual(hd, "icache-flush") {
+			return xaAirRtEvalArgs(alSym("icache-flush"), nil, []any{nth(1, form), nth(2, form)}, true, kstk, st)
+		} else if alEqual(hd, "sys-void") {
+			return xaAirRtEvalArgs(alSym("sys-void"), xaAirRtLblStr(nth(1, form)), alTail(alTail(form)), true, kstk, st)
+		} else if alEqual(hd, "trap") {
+			tk := xaAirRtKwStr(nth(1, form))
+			return xaAirRtApplyKUnit(kstk, xaAirRtCloseBlk(xaAirMkTerm("trap", []any{[]any{alSym("imm-sym"), tk}}, nil, nil), st))
+		} else if alEqual(hd, "impl") {
+			branch := xaAirRtPickImpl(alTail(form), xaAirRtStTarget(st))
+			if (branch == nil) {
+				return xaAirRtApplyKUnit(kstk, st)
+			} else {
+				return xaAirRtStep([]any{alSym("stmt"), alCons(alSym("progn"), branch)}, kstk, st)
+			}
+		} else {
+			panic(alCat("xa-air-rt: unsupported stmt op ", hd))
+		}
+	}
+}
+
+// Reserves routine parameter names in the used-name map and binds their initial SSA slots before lowering the body.
+func xaAirRtSeedParams(params any, st any) any {
+	if (params == nil) {
+		return st
+	} else {
+		p := alHead(params)
+		nm := nth(0, p)
+		ty := nth(1, p)
+		__th_1 := st
+		__th_2 := xaAirRtStUsed(__th_1)
+		__th_3 := xaSbPut(nm, true, __th_2)
+		__th_4 := xaAirRtStSetIds(st, xaAirRtStVid(st), xaAirRtStBid(st), __th_3)
+		__th_5 := xaAirRtBindSlot(nm, ty, []any{alSym("var"), nm}, __th_4)
+		return xaAirRtSeedParams(alTail(params), __th_5)
+	}
+}
+
+// Lowers one Alien-S v2 (routine ...) form into a verified AIR-L function record using the module signature map.
+func xaAirRtLowerRoutineSigs(form any, target any, sigMap any) any {
+	hdr := xaAirRtParseRoutineHdr(form)
+	fname := nth(0, hdr)
+	params := nth(1, hdr)
+	rets := nth(2, hdr)
+	attrs := nth(3, hdr)
+	body := nth(4, hdr)
+	st0 := xaAirRtSeedParams(params, xaAirRtMkSt(target, sigMap, rets))
+	st1 := xaAirRtOpenBlk("entry", params, nil, st0)
+	st2 := xaAirRtStep([]any{alSym("stmt"), alCons(alSym("progn"), body)}, nil, st1)
+	st3 := func() any { if alTruthy(xaAirRtStOpenP(st2)) { return func() any { if (rets == nil) { return xaAirRtCloseBlk(xaAirMkTerm("ret", nil, nil, nil), st2) }; return func() any { panic(alCat("xa-air-rt: missing ret in non-void routine ", fname)) }() }() }; return st2 }()
+	rawBlks := reverse(xaAirRtStFblks(st3))
+	bi := xaAirLBuildBlksLoop(rawBlks, 0, nil, nil, nil, nil, nil, 0, nil)
+	return xaAirMkFn(fname, params, rets, 0, 0, xaAirListToVec(nth(0, bi)), nth(1, bi), nth(2, bi), nth(3, bi), attrs)
+}
+
+// Standalone entry point lowering a single Alien-S v2 routine with default trampoline signatures.
+func xaAirRtLowerRoutine(form any, target any) any {
+	hdr := xaAirRtParseRoutineHdr(form)
+	sigs := xaSbPut(nth(0, hdr), nth(2, hdr), xaAirRtDefaultSigs())
+	return xaAirRtLowerRoutineSigs(form, target, sigs)
+}
+
+// Partitions module forms into parsed static (data ...) records and raw (routine ...) forms.
+func xaAirRtSplitModItems(forms any, dataRev any, rformsRev any) any {
+	if (forms == nil) {
+		return alCons(reverse(dataRev), reverse(rformsRev))
+	} else {
+		f := alHead(forms)
+		if (pairp(f) && alEqual(xaAirRtKwStr(alHead(f)), "data")) {
+			dr := xaAirParseData(f)
+			if alTruthy(xaAirErrP(dr)) {
+				panic(alTail(dr))
+			} else {
+				return xaAirRtSplitModItems(alTail(forms), alCons(alTail(dr), dataRev), rformsRev)
+			}
+		} else if (pairp(f) && alEqual(xaAirRtKwStr(alHead(f)), "routine")) {
+			return xaAirRtSplitModItems(alTail(forms), dataRev, alCons(f, rformsRev))
+		} else {
+			panic("xa-air-rt: unknown module form")
+		}
+	}
+}
+
+// Tail-recursively lowers a list of Alien-S v2 routine forms into AIR-L functions.
+func xaAirRtLowerRoutinesSeq(rforms any, target any, sigs any, acc any) any {
+	if (rforms == nil) {
+		return reverse(acc)
+	} else {
+		fn := xaAirRtLowerRoutineSigs(alHead(rforms), target, sigs)
+		return xaAirRtLowerRoutinesSeq(alTail(rforms), target, sigs, alCons(fn, acc))
+	}
+}
+
+// Lowers a list of Alien-S v2 routines under shared module signatures.
+func xaAirRtLowerRoutines(rforms any, target any, sigs any) any {
+	return xaAirRtLowerRoutinesSeq(rforms, target, sigs, nil)
+}
+
+// Splits and lowers a module's static data and routines into a (data . funcs) pair.
+func xaAirRtLowerModItems(forms any, target any, sigs any, dataRev any, fnsRev any) any {
+	dr := xaAirRtSplitModItems(forms, dataRev, nil)
+	data := alHead(dr)
+	fns := xaAirRtLowerRoutines(alTail(dr), target, sigs)
+	return alCons(data, func() any { if (fnsRev == nil) { return fns }; return xaAppendFast(reverse(fnsRev), fns) }())
+}
+
+// Lowers an Alien-S v2 module into a privileged AIR-L module, optionally running fixed-point effect inference.
+func xaAirRtLowerModOpts(name any, forms any, target any, fixEffP any) any {
+	mn := xaAirRtLblStr(name)
+	sigs := xaAirRtScanModSigs(forms, xaAirRtDefaultSigs())
+	df := xaAirRtLowerModItems(forms, target, sigs, nil, nil)
+	fns := func() any { if alTruthy(fixEffP) { return xaAirLFixEffects(alTail(df)) }; return alTail(df) }()
+	return xaAirMkMod(mn, alHead(df), fns, []any{"privileged"})
+}
+
+// Public entry lowering an Alien-S v2 module with full effect inference enabled.
+func xaAirRtLowerMod(name any, forms any, target any) any {
+	return xaAirRtLowerModOpts(name, forms, target, true)
+}
+
+// Extracts the string name of a raw (routine ...) form, or nil for non-routine forms.
+func xaAirRtRoutineName(f any) any {
+	if (pairp(f) && alEqual(xaAirRtKwStr(alHead(f)), "routine") && pairp(alTail(f))) {
+		return xaAirRtLblStr(nth(1, f))
+	} else {
+		return nil
+	}
+}
+
+// Indexes an override routine list by routine name so later waves replace M4a core stubs in place.
+func xaAirRtBuildOvMap(xs any, m any) any {
+	if (xs == nil) {
+		return m
+	} else {
+		f := alHead(xs)
+		nm := xaAirRtRoutineName(f)
+		if stringp(nm) {
+			return xaAirRtBuildOvMap(alTail(xs), xaSbPut(nm, f, m))
+		} else {
+			return xaAirRtBuildOvMap(alTail(xs), m)
+		}
+	}
+}
+
+// Replaces matching base routines with their override definitions while preserving base declaration order.
+func xaAirRtMergeBaseLoop(base any, ovMap any, seen any, acc any) any {
+	if (base == nil) {
+		return alCons(seen, acc)
+	} else {
+		f := alHead(base)
+		nm := xaAirRtRoutineName(f)
+		h := func() any { if stringp(nm) { return xaSbGet(nm, ovMap) }; return nil }()
+		if (!(h == nil)) {
+			return xaAirRtMergeBaseLoop(alTail(base), ovMap, xaSbPut(nm, true, seen), alCons(alTail(h), acc))
+		} else {
+			return xaAirRtMergeBaseLoop(alTail(base), ovMap, seen, alCons(f, acc))
+		}
+	}
+}
+
+// Appends newly introduced override routines that did not replace an existing base routine.
+func xaAirRtMergeOvLoop(ovs any, ovMap any, seen any, acc any) any {
+	if (ovs == nil) {
+		return reverse(acc)
+	} else {
+		f := alHead(ovs)
+		nm := xaAirRtRoutineName(f)
+		if (!stringp(nm)) {
+			return xaAirRtMergeOvLoop(alTail(ovs), ovMap, seen, alCons(f, acc))
+		} else if (!(xaSbGet(nm, seen) == nil)) {
+			return xaAirRtMergeOvLoop(alTail(ovs), ovMap, seen, acc)
+		} else {
+			h := xaSbGet(nm, ovMap)
+			return xaAirRtMergeOvLoop(alTail(ovs), ovMap, xaSbPut(nm, true, seen), alCons(func() any { if (h == nil) { return f }; return alTail(h) }(), acc))
+		}
+	}
+}
+
+// Merges two routine lists by name so later runtime waves cleanly override earlier core stubs.
+func xaAirRtMergeRoutines(baseRoutines any, overrideRoutines any) any {
+	if (overrideRoutines == nil) {
+		return baseRoutines
+	} else {
+		ovMap := xaAirRtBuildOvMap(overrideRoutines, map[any]any{})
+		r0 := xaAirRtMergeBaseLoop(baseRoutines, ovMap, map[any]any{}, nil)
+		return xaAirRtMergeOvLoop(overrideRoutines, ovMap, alHead(r0), alTail(r0))
+	}
+}
+
+// Folds multiple layered runtime wave routine lists (core, W1, W2) into one merged list.
+func xaAirRtMergeRoutineGroups(routineLists any, acc any) any {
+	if (routineLists == nil) {
+		return acc
+	} else {
+		return xaAirRtMergeRoutineGroups(alTail(routineLists), xaAirRtMergeRoutines(acc, alHead(routineLists)))
+	}
+}
+
+// Flattens nested lists of static (data ...) forms from all runtime waves into a single list.
+func xaAirRtFlattenData(xs any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		x := alHead(xs)
+		if (x == nil) {
+			return xaAirRtFlattenData(alTail(xs), acc)
+		} else if (pairp(x) && alEqual(xaAirRtKwStr(alHead(x)), "data")) {
+			return xaAirRtFlattenData(alTail(xs), alCons(x, acc))
+		} else if pairp(x) {
+			return xaAirRtFlattenData(alTail(xs), xaRevPrepend(x, acc))
+		} else {
+			panic("xa-air-rt: invalid data-list item")
+		}
+	}
+}
+
+// Flattens wave data, merges layered routine groups by name, and lowers them as one privileged AIR-L module.
+func xaAirRtLowerModGroups(modName any, target any, dataList any, routineLists any) any {
+	dlist := xaAirRtFlattenData(dataList, nil)
+	routines := xaAirRtMergeRoutineGroups(routineLists, nil)
+	forms := xaAppendFast(dlist, routines)
+	return xaAirRtLowerMod(modName, forms, target)
+}
+
+// Returns M4a core portable runtime static (data ...) forms: formatting tokens, type names, and error messages.
+func xaAirRtCoreData() any {
+	return []any{[]any{alSym("data"), "rt_d_err_pfx", "string", "LispError: "}, []any{alSym("data"), "rt_d_bt_hdr", "string", "Backtrace:\n"}, []any{alSym("data"), "rt_d_bt_at", "string", "  at "}, []any{alSym("data"), "rt_d_nl", "string", "\n"}, []any{alSym("data"), "rt_d_sp", "string", " "}, []any{alSym("data"), "rt_d_dot", "string", " . "}, []any{alSym("data"), "rt_d_lparen", "string", "("}, []any{alSym("data"), "rt_d_rparen", "string", ")"}, []any{alSym("data"), "rt_d_vec_open", "string", "#("}, []any{alSym("data"), "rt_d_nil", "string", "nil"}, []any{alSym("data"), "rt_d_t", "string", "t"}, []any{alSym("data"), "rt_d_empty", "string", ""}, []any{alSym("data"), "rt_d_quote", "string", "\""}, []any{alSym("data"), "rt_d_esc_q", "string", "\\\""}, []any{alSym("data"), "rt_d_esc_bs", "string", "\\\\"}, []any{alSym("data"), "rt_d_clo_str", "string", "#<fn>"}, []any{alSym("data"), "rt_d_f64_str", "string", "#<f64>"}, []any{alSym("data"), "rt_d_big_str", "string", "#<bigint>"}, []any{alSym("data"), "rt_d_obj_str", "string", "#<obj>"}, []any{alSym("data"), "rt_d_msg_pair", "string", "Expected pair\n"}, []any{alSym("data"), "rt_d_msg_not_num", "string", "Expected integer\n"}, []any{alSym("data"), "rt_d_msg_not_str", "string", "Expected string\n"}, []any{alSym("data"), "rt_d_msg_not_vec", "string", "Expected vector\n"}, []any{alSym("data"), "rt_d_msg_div_zero", "string", "Division by zero\n"}, []any{alSym("data"), "rt_d_msg_oob", "string", "Index out of bounds\n"}, []any{alSym("data"), "rt_d_msg_arity", "string", "Arity mismatch\n"}, []any{alSym("data"), "rt_d_msg_notfn", "string", "Not callable\n"}, []any{alSym("data"), "rt_d_msg_gc_oom", "string", "Out of memory: heap size limit exceeded or cannot map more heap\n"}, []any{alSym("data"), "rt_d_msg_stk_ovf", "string", "Stack overflow\n"}, []any{alSym("data"), "rt_d_msg_append_arg", "string", "append expects lists, got "}, []any{alSym("data"), "rt_d_type_nil", "string", "nil"}, []any{alSym("data"), "rt_d_type_int", "string", "integer"}, []any{alSym("data"), "rt_d_type_pair", "string", "pair"}, []any{alSym("data"), "rt_d_type_str", "string", "string"}, []any{alSym("data"), "rt_d_type_sym", "string", "symbol"}, []any{alSym("data"), "rt_d_type_fn", "string", "function"}, []any{alSym("data"), "rt_d_type_obj", "string", "object"}, []any{alSym("data"), "rt_d_type_vec", "string", "vec"}, []any{alSym("data"), "rt_d_type_f32v", "string", "f32-vec"}, []any{alSym("data"), "rt_d_type_i64v", "string", "i64-vec"}, []any{alSym("data"), "rt_d_type_map", "string", "map"}, []any{alSym("data"), "rt_d_type_i32v", "string", "i32-vec"}, []any{alSym("data"), "rt_d_type_slice", "string", "slice"}, []any{alSym("data"), "rt_d_type_f64", "string", "f64"}, []any{alSym("data"), "rt_d_type_u8v", "string", "u8-vec"}, []any{alSym("data"), "rt_d_type_f64v", "string", "f64-vec"}, []any{alSym("data"), "rt_d_type_pid", "string", "pid"}, []any{alSym("data"), "rt_d_type_struct", "string", "struct"}, []any{alSym("data"), "rt_d_msg_user", "string", "Runtime error"}, []any{alSym("data"), "rt_d_msg_type", "string", "Runtime type error\n"}, []any{alSym("data"), "rt_d_msg_i64raw_ovf", "string", "i64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)\n"}, []any{alSym("data"), "rt_d_msg_i64ovf", "string", "i64 overflow: value is outside the 61-bit i64 range (-1152921504606846976 to 1152921504606846975)\n"}, []any{alSym("data"), "rt_d_msg_i64ty_pair", "string", "Type error: expected i64, got pair\n"}, []any{alSym("data"), "rt_d_msg_i64ty_str", "string", "Type error: expected i64, got string\n"}, []any{alSym("data"), "rt_d_msg_i64ty_sym", "string", "Type error: expected i64, got symbol\n"}, []any{alSym("data"), "rt_d_msg_i64ty_fn", "string", "Type error: expected i64, got function\n"}, []any{alSym("data"), "rt_d_msg_i64ty_vec", "string", "Type error: expected i64, got vec\n"}, []any{alSym("data"), "rt_d_msg_i64ty_f32v", "string", "Type error: expected i64, got f32-vec\n"}, []any{alSym("data"), "rt_d_msg_i64ty_i64v", "string", "Type error: expected i64, got i64-vec\n"}, []any{alSym("data"), "rt_d_msg_i64ty_map", "string", "Type error: expected i64, got map\n"}, []any{alSym("data"), "rt_d_msg_i64ty_i32v", "string", "Type error: expected i64, got i32-vec\n"}, []any{alSym("data"), "rt_d_msg_i64ty_slice", "string", "Type error: expected i64, got slice\n"}, []any{alSym("data"), "rt_d_msg_i64ty_f64", "string", "Type error: expected i64, got f64\n"}, []any{alSym("data"), "rt_d_msg_i64ty_u8v", "string", "Type error: expected i64, got u8-vec\n"}, []any{alSym("data"), "rt_d_msg_i64ty_f64v", "string", "Type error: expected i64, got f64-vec\n"}, []any{alSym("data"), "rt_d_msg_i64ty_pid", "string", "Type error: expected i64, got pid\n"}, []any{alSym("data"), "rt_d_msg_i64ty_struct", "string", "Type error: expected i64, got struct\n"}, []any{alSym("data"), "rt_d_msg_i64ty_obj", "string", "Type error: expected i64, got object\n"}, []any{alSym("data"), "rt_d_msg_i64ty_nil", "string", "Type error: expected i64, got nil\n"}, []any{alSym("data"), "rt_d_msg_i64ty_int", "string", "Type error: expected i64, got integer\n"}, []any{alSym("data"), "rt_d_ar_pfx", "string", "Arity mismatch: "}, []any{alSym("data"), "rt_d_ar_expects", "string", " expects "}, []any{alSym("data"), "rt_d_ar_arg", "string", " argument"}, []any{alSym("data"), "rt_d_ar_s", "string", "s"}, []any{alSym("data"), "rt_d_ar_got", "string", ", got "}, []any{alSym("data"), "rt_d_msg_sb_cap", "string", "Capability violation"}, []any{alSym("data"), "rt_d_msg_fuel", "string", "Sandbox fuel exhausted"}, []any{alSym("data"), "rt_d_msg_catch_depth", "string", "Catch-return nesting depth exceeded"}, []any{alSym("data"), "rt_d_efs_sapp", "string", "string-append expects strings, got "}, []any{alSym("data"), "rt_d_ef_len", "string", "len expects str, vec, map, slice, or list, got "}, []any{alSym("data"), "rt_d_ef_at", "string", "at expects str, list, vec, typed vec, or slice, got "}, []any{alSym("data"), "rt_d_ef_put", "string", "put expects vec, typed vec, f64-vec, or map, got "}, []any{alSym("data"), "rt_d_ef_int", "string", "int expects integer, str, or f64, got "}, []any{alSym("data"), "rt_d_ef_sym", "string", "sym expects str, sym, or slice, got "}, []any{alSym("data"), "rt_d_ef_vref", "string", "vec-ref expects vec, got "}, []any{alSym("data"), "rt_d_ef_vset", "string", "vec-set expects vec, got "}, []any{alSym("data"), "rt_d_ef_f64", "string", "expected an f64 value, got "}, []any{alSym("data"), "rt_d_ef_f64v", "string", "f64-vec operation expects an f64-vec, got "}, []any{alSym("data"), "rt_d_ef_f32v", "string", "f32-vec operation expects an f32-vec, got "}, []any{alSym("data"), "rt_d_ef_i32v", "string", "i32-vec operation expects an i32-vec, got "}, []any{alSym("data"), "rt_d_ef_u8v", "string", "u8-vec operation expects a u8-vec, got "}, []any{alSym("data"), "rt_d_ef_i64v", "string", "i64-vec operation expects an i64-vec, got "}, []any{alSym("data"), "rt_d_ef_aplist", "string", "apply expects a proper list as its last argument, got "}, []any{alSym("data"), "rt_d_ef_vsz1", "string", "Vector size out of range (valid sizes are 0 to "}, []any{alSym("data"), "rt_d_ef_vsz2", "string", " elements)\n"}}
+}
+
+// Returns M4a core low-level write helpers, fatal/type/arity/OOB error traps, and stub GC/arena/i64 helpers.
+func xaAirRtCoreIoErrRoutines() any {
+	return []any{[]any{alSym("routine"), "rt_write_all", []any{[]any{alSym("fd"), alSym("i64")}, []any{alSym("buf"), alSym("i64")}, []any{alSym("n"), alSym("i64")}}, alSym("->"), nil, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let"), []any{[]any{alSym("off"), alSym("i64"), 0}}, []any{alSym("while"), []any{alSym("<"), alSym("off"), alSym("n")}, []any{alSym("let"), []any{[]any{alSym("rc"), alSym("i64"), []any{alSym("sys"), alSym("write"), alSym("fd"), []any{alSym("+"), alSym("buf"), alSym("off")}, []any{alSym("-"), alSym("n"), alSym("off")}}}}, []any{alSym("if"), []any{alSym("=="), alSym("rc"), -4}, []any{alSym("continue")}, []any{alSym("if"), []any{alSym("<="), alSym("rc"), 0}, []any{alSym("break")}, []any{alSym("set!"), alSym("off"), []any{alSym("+"), alSym("off"), alSym("rc")}}}}}}}}, []any{alSym("routine"), "rt_write_cstr", []any{[]any{alSym("fd"), alSym("i64")}, []any{alSym("s"), alSym("val")}}, alSym("->"), nil, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let*"), []any{[]any{alSym("obj"), alSym("i64"), []any{alSym("-"), []any{alSym("val->i64"), alSym("s")}, 2}}, []any{alSym("slen"), alSym("i64"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("obj")}, 8}}, []any{alSym("buf"), alSym("i64"), []any{alSym("+"), alSym("obj"), 16}}}, []any{alSym("call-void"), "rt_write_all", alSym("fd"), alSym("buf"), alSym("slen")}}}, []any{alSym("routine"), "rt_write_raw_cstr", []any{[]any{alSym("fd"), alSym("i64")}, []any{alSym("p"), alSym("i64")}}, alSym("->"), nil, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let"), []any{[]any{alSym("n"), alSym("i64"), 0}}, []any{alSym("while"), []any{alSym("!="), []any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i8"), []any{alSym("i64->ptr"), alSym("p")}, alSym("n")}}, 0}, []any{alSym("set!"), alSym("n"), []any{alSym("+"), alSym("n"), 1}}}, []any{alSym("call-void"), "rt_write_all", alSym("fd"), alSym("p"), alSym("n")}}}, []any{alSym("routine"), "rt_bt_scan_tbl", []any{[]any{alSym("ret_addr"), alSym("i64")}, []any{alSym("tbl"), alSym("i64")}, []any{alSym("end_addr"), alSym("i64")}, []any{alSym("best"), alSym("ptr")}}, alSym("->"), nil, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("if"), []any{alSym("or"), []any{alSym("=="), alSym("tbl"), 0}, []any{alSym("u>="), alSym("ret_addr"), alSym("end_addr")}}, []any{alSym("ret")}}, []any{alSym("let"), []any{[]any{alSym("best_start"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("best"), 0}}, []any{alSym("best_name"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("best"), 8}}, []any{alSym("cur"), alSym("i64"), alSym("tbl")}}, []any{alSym("while"), []any{alSym("!="), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur")}, 0}, 0}, []any{alSym("let"), []any{[]any{alSym("name"), alSym("i64"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur")}, 0}}, []any{alSym("clo"), alSym("i64"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur")}, 8}}}, []any{alSym("if"), []any{alSym("!="), alSym("clo"), 0}, []any{alSym("let"), []any{[]any{alSym("fn_start"), alSym("i64"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("clo")}, 8}}}, []any{alSym("if"), []any{alSym("and"), []any{alSym("u<"), alSym("fn_start"), alSym("ret_addr")}, []any{alSym("u>"), alSym("fn_start"), alSym("best_start")}}, []any{alSym("progn"), []any{alSym("set!"), alSym("best_start"), alSym("fn_start")}, []any{alSym("set!"), alSym("best_name"), alSym("name")}}}}}}, []any{alSym("set!"), alSym("cur"), []any{alSym("+"), alSym("cur"), 24}}}, []any{alSym("store"), alSym("i64"), alSym("best"), 0, alSym("best_start")}, []any{alSym("store"), alSym("i64"), alSym("best"), 8, alSym("best_name")}}}, []any{alSym("routine"), "rt_bt_scan_any", []any{[]any{alSym("ret_addr"), alSym("i64")}, []any{alSym("tbl"), alSym("i64")}, []any{alSym("end_addr"), alSym("i64")}, []any{alSym("best"), alSym("ptr")}}, alSym("->"), nil, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("if"), []any{alSym("or"), []any{alSym("=="), alSym("tbl"), 0}, []any{alSym("u>="), alSym("ret_addr"), alSym("end_addr")}}, []any{alSym("ret")}}, []any{alSym("let"), []any{[]any{alSym("cur"), alSym("i64"), alSym("tbl")}}, []any{alSym("while"), []any{alSym("!="), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur")}, 0}, 0}, []any{alSym("set!"), alSym("cur"), []any{alSym("+"), alSym("cur"), 24}}}, []any{alSym("if"), []any{alSym("=="), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur")}, 8}, 1112817986}, []any{alSym("tailcall"), "rt_bt_scan_tbl", alSym("ret_addr"), []any{alSym("+"), alSym("cur"), 24}, alSym("end_addr"), alSym("best")}, []any{alSym("tailcall"), "rt_bt_scan_tbl", alSym("ret_addr"), alSym("tbl"), alSym("end_addr"), alSym("best")}}}}, []any{alSym("routine"), "rt_print_backtrace", nil, alSym("->"), []any{alSym("i64")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let"), []any{[]any{alSym("fp"), alSym("i64"), []any{alSym("fp-get")}}, []any{alSym("depth"), alSym("i64"), 0}, []any{alSym("printed"), alSym("i64"), 0}, []any{alSym("steps"), alSym("i64"), 0}, []any{alSym("tc"), alSym("i64"), []any{alSym("tc-load"), alSym("base")}}, []any{alSym("aot_exp"), alSym("i64"), []any{alSym("sym-addr"), "xa_exports_table"}}, []any{alSym("aot_end"), alSym("i64"), []any{alSym("sym-addr"), "xa_init_program"}}, []any{alSym("best"), alSym("ptr"), []any{alSym("alloca"), 16}}}, []any{alSym("while"), []any{alSym("and"), []any{alSym("u>="), alSym("fp"), 4096}, []any{alSym("=="), []any{alSym("and"), alSym("fp"), 7}, 0}, []any{alSym("<"), alSym("depth"), 24}, []any{alSym("<"), alSym("steps"), 4096}}, []any{alSym("let"), []any{[]any{alSym("ret_addr"), alSym("i64"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("fp")}, 8}}}, []any{alSym("store"), alSym("i64"), alSym("best"), 0, 0}, []any{alSym("store"), alSym("i64"), alSym("best"), 8, 0}, []any{alSym("call-void"), "rt_bt_scan_any", alSym("ret_addr"), alSym("aot_exp"), alSym("aot_end"), alSym("best")}, []any{alSym("if"), []any{alSym("!="), alSym("tc"), 0}, []any{alSym("let"), []any{[]any{alSym("jit_exp"), alSym("i64"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 296}}, 0}}, []any{alSym("jit_end"), alSym("i64"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 304}}, 0}}}, []any{alSym("if"), []any{alSym("!="), alSym("jit_exp"), 0}, []any{alSym("call-void"), "rt_bt_scan_any", alSym("ret_addr"), alSym("jit_exp"), alSym("jit_end"), alSym("best")}}}}, []any{alSym("let"), []any{[]any{alSym("name"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("best"), 8}}}, []any{alSym("if"), []any{alSym("!="), alSym("name"), 0}, []any{alSym("progn"), []any{alSym("if"), []any{alSym("=="), alSym("printed"), 0}, []any{alSym("progn"), []any{alSym("set!"), alSym("printed"), 1}, []any{alSym("call-void"), "rt_write_cstr", 2, []any{alSym("data"), "rt_d_bt_hdr"}}}}, []any{alSym("call-void"), "rt_write_cstr", 2, []any{alSym("data"), "rt_d_bt_at"}}, []any{alSym("call-void"), "rt_write_raw_cstr", 2, alSym("name")}, []any{alSym("call-void"), "rt_write_cstr", 2, []any{alSym("data"), "rt_d_nl"}}, []any{alSym("set!"), alSym("depth"), []any{alSym("+"), alSym("depth"), 1}}}}}, []any{alSym("let"), []any{[]any{alSym("prev_fp"), alSym("i64"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("fp")}, 0}}}, []any{alSym("if"), []any{alSym("or"), []any{alSym("u<="), alSym("prev_fp"), alSym("fp")}, []any{alSym("u>"), []any{alSym("-"), alSym("prev_fp"), alSym("fp")}, 16777216}, []any{alSym("!="), []any{alSym("and"), alSym("prev_fp"), 7}, 0}}, []any{alSym("break")}}, []any{alSym("set!"), alSym("fp"), alSym("prev_fp")}, []any{alSym("set!"), alSym("steps"), []any{alSym("+"), alSym("steps"), 1}}}}}, []any{alSym("ret"), alSym("printed")}}}, []any{alSym("routine"), "rt_fatal_nl", []any{[]any{alSym("msg"), alSym("val")}}, alSym("->"), nil, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let*"), []any{[]any{alSym("obj"), alSym("i64"), []any{alSym("-"), []any{alSym("val->i64"), alSym("msg")}, 2}}, []any{alSym("n"), alSym("i64"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("obj")}, 8}}}, []any{alSym("if"), []any{alSym(">"), alSym("n"), 0}, []any{alSym("if"), []any{alSym("=="), []any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i8"), []any{alSym("i64->ptr"), alSym("obj")}, []any{alSym("+"), 15, alSym("n")}}}, 10}, []any{alSym("ret")}}}, []any{alSym("call-void"), "rt_write_cstr", 2, []any{alSym("data"), "rt_d_nl"}}}}, []any{alSym("routine"), "rt_fatal_str", []any{[]any{alSym("msg"), alSym("val")}}, alSym("->"), nil, []any{alSym("attrs"), alSym("noguard"), alSym("noreturn")}, []any{alSym("call-void"), "rt_write_cstr", 2, []any{alSym("data"), "rt_d_err_pfx"}}, []any{alSym("call-void"), "rt_write_cstr", 2, alSym("msg")}, []any{alSym("if"), []any{alSym("=="), []any{alSym("call"), "rt_print_backtrace"}, 0}, []any{alSym("call-void"), "rt_fatal_nl", alSym("msg")}}, []any{alSym("sys-void"), alSym("exit_group"), 1}, []any{alSym("ret")}}, []any{alSym("routine"), "rt_type_name", []any{[]any{alSym("v"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let*"), []any{[]any{alSym("word"), alSym("i64"), []any{alSym("val->i64"), alSym("v")}}, []any{alSym("tag"), alSym("i64"), []any{alSym("and"), alSym("word"), 7}}}, []any{alSym("if"), []any{alSym("or"), []any{alSym("=="), alSym("tag"), 0}, []any{alSym("=="), alSym("tag"), 6}}, []any{alSym("ret"), []any{alSym("data"), "rt_d_type_int"}}}, []any{alSym("if"), []any{alSym("=="), alSym("tag"), 1}, []any{alSym("ret"), []any{alSym("data"), "rt_d_type_pair"}}}, []any{alSym("if"), []any{alSym("=="), alSym("tag"), 2}, []any{alSym("ret"), []any{alSym("data"), "rt_d_type_str"}}}, []any{alSym("if"), []any{alSym("=="), alSym("tag"), 3}, []any{alSym("ret"), []any{alSym("data"), "rt_d_type_sym"}}}, []any{alSym("if"), []any{alSym("=="), alSym("tag"), 4}, []any{alSym("ret"), []any{alSym("data"), "rt_d_type_fn"}}}, []any{alSym("if"), []any{alSym("=="), alSym("tag"), 5}, []any{alSym("let"), []any{[]any{alSym("kind"), alSym("i64"), []any{alSym("and"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), []any{alSym("-"), alSym("word"), 5}}, 0}, 248}}}, []any{alSym("if"), []any{alSym("=="), alSym("kind"), 104}, []any{alSym("ret"), []any{alSym("data"), "rt_d_type_vec"}}}, []any{alSym("if"), []any{alSym("=="), alSym("kind"), 88}, []any{alSym("ret"), []any{alSym("data"), "rt_d_type_f32v"}}}, []any{alSym("if"), []any{alSym("=="), alSym("kind"), 136}, []any{alSym("ret"), []any{alSym("data"), "rt_d_type_i64v"}}}, []any{alSym("if"), []any{alSym("=="), alSym("kind"), 168}, []any{alSym("ret"), []any{alSym("data"), "rt_d_type_map"}}}, []any{alSym("if"), []any{alSym("=="), alSym("kind"), 184}, []any{alSym("ret"), []any{alSym("data"), "rt_d_type_i32v"}}}, []any{alSym("if"), []any{alSym("=="), alSym("kind"), 200}, []any{alSym("ret"), []any{alSym("data"), "rt_d_type_slice"}}}, []any{alSym("if"), []any{alSym("=="), alSym("kind"), 216}, []any{alSym("ret"), []any{alSym("data"), "rt_d_type_f64"}}}, []any{alSym("if"), []any{alSym("=="), alSym("kind"), 248}, []any{alSym("ret"), []any{alSym("data"), "rt_d_type_u8v"}}}, []any{alSym("if"), []any{alSym("=="), alSym("kind"), 56}, []any{alSym("ret"), []any{alSym("data"), "rt_d_type_f64v"}}}, []any{alSym("if"), []any{alSym("=="), alSym("kind"), 72}, []any{alSym("ret"), []any{alSym("data"), "rt_d_type_pid"}}}, []any{alSym("if"), []any{alSym("or"), []any{alSym("=="), alSym("kind"), 120}, []any{alSym("=="), alSym("kind"), 152}}, []any{alSym("ret"), []any{alSym("data"), "rt_d_type_struct"}}}, []any{alSym("ret"), []any{alSym("data"), "rt_d_type_obj"}}}}, []any{alSym("ret"), []any{alSym("data"), "rt_d_type_nil"}}}}, []any{alSym("routine"), "rt_err_pair", nil, alSym("->"), nil, []any{alSym("attrs"), alSym("noguard"), alSym("noreturn")}, []any{alSym("tailcall"), "rt_fatal_str", []any{alSym("data"), "rt_d_msg_pair"}}}, []any{alSym("routine"), "rt_err_pair_val", nil, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard"), alSym("noreturn")}, []any{alSym("call-void"), "rt_err_pair"}, []any{alSym("ret"), []any{nil}}}, []any{alSym("routine"), "rt_err_not_num", nil, alSym("->"), nil, []any{alSym("attrs"), alSym("noguard"), alSym("noreturn")}, []any{alSym("tailcall"), "rt_fatal_str", []any{alSym("data"), "rt_d_msg_not_num"}}}, []any{alSym("routine"), "rt_err_not_str", nil, alSym("->"), nil, []any{alSym("attrs"), alSym("noguard"), alSym("noreturn")}, []any{alSym("tailcall"), "rt_fatal_str", []any{alSym("data"), "rt_d_msg_not_str"}}}, []any{alSym("routine"), "rt_err_not_vec", nil, alSym("->"), nil, []any{alSym("attrs"), alSym("noguard"), alSym("noreturn")}, []any{alSym("tailcall"), "rt_fatal_str", []any{alSym("data"), "rt_d_msg_not_vec"}}}, []any{alSym("routine"), "rt_div_zero", nil, alSym("->"), nil, []any{alSym("attrs"), alSym("noguard"), alSym("noreturn")}, []any{alSym("tailcall"), "rt_fatal_str", []any{alSym("data"), "rt_d_msg_div_zero"}}}, []any{alSym("routine"), "rt_prim_oob", nil, alSym("->"), nil, []any{alSym("attrs"), alSym("noguard"), alSym("noreturn")}, []any{alSym("tailcall"), "rt_fatal_str", []any{alSym("data"), "rt_d_msg_oob"}}}, []any{alSym("routine"), "rt_prim_oob_val", nil, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard"), alSym("noreturn")}, []any{alSym("call-void"), "rt_prim_oob"}, []any{alSym("ret"), []any{nil}}}, []any{alSym("routine"), "rt_err_arity", nil, alSym("->"), nil, []any{alSym("attrs"), alSym("noguard"), alSym("noreturn")}, []any{alSym("tailcall"), "rt_fatal_str", []any{alSym("data"), "rt_d_msg_arity"}}}, []any{alSym("routine"), "rt_err_notfn", nil, alSym("->"), nil, []any{alSym("attrs"), alSym("noguard"), alSym("noreturn")}, []any{alSym("tailcall"), "rt_fatal_str", []any{alSym("data"), "rt_d_msg_notfn"}}}, []any{alSym("routine"), "rt_gc_oom", nil, alSym("->"), nil, []any{alSym("attrs"), alSym("noguard"), alSym("noreturn")}, []any{alSym("tailcall"), "rt_fatal_str", []any{alSym("data"), "rt_d_msg_gc_oom"}}}, []any{alSym("routine"), "rt_sb_stack_err", nil, alSym("->"), nil, []any{alSym("attrs"), alSym("noguard"), alSym("noreturn")}, []any{alSym("tailcall"), "rt_fatal_str", []any{alSym("data"), "rt_d_msg_stk_ovf"}}}, []any{alSym("routine"), "rt_err_user", nil, alSym("->"), nil, []any{alSym("attrs"), alSym("noguard"), alSym("noreturn")}, []any{alSym("tailcall"), "rt_fatal_str", []any{alSym("data"), "rt_d_msg_user"}}}, []any{alSym("routine"), "rt_err_type", nil, alSym("->"), nil, []any{alSym("attrs"), alSym("noguard"), alSym("noreturn")}, []any{alSym("tailcall"), "rt_fatal_str", []any{alSym("data"), "rt_d_msg_type"}}}, []any{alSym("routine"), "rt_err_i64raw_ovf", nil, alSym("->"), nil, []any{alSym("attrs"), alSym("noguard"), alSym("noreturn")}, []any{alSym("tailcall"), "rt_fatal_str", []any{alSym("data"), "rt_d_msg_i64raw_ovf"}}}, []any{alSym("routine"), "rt_err_i64_msg", []any{[]any{alSym("w"), alSym("i64")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let"), []any{[]any{alSym("tg"), alSym("i64"), []any{alSym("and"), alSym("w"), 7}}}, []any{alSym("if"), []any{alSym("=="), alSym("tg"), 6}, []any{alSym("ret"), []any{alSym("data"), "rt_d_msg_i64ovf"}}}, []any{alSym("if"), []any{alSym("=="), alSym("tg"), 0}, []any{alSym("ret"), []any{alSym("data"), "rt_d_msg_i64ty_int"}}}, []any{alSym("if"), []any{alSym("=="), alSym("tg"), 1}, []any{alSym("ret"), []any{alSym("data"), "rt_d_msg_i64ty_pair"}}}, []any{alSym("if"), []any{alSym("=="), alSym("tg"), 2}, []any{alSym("ret"), []any{alSym("data"), "rt_d_msg_i64ty_str"}}}, []any{alSym("if"), []any{alSym("=="), alSym("tg"), 3}, []any{alSym("ret"), []any{alSym("data"), "rt_d_msg_i64ty_sym"}}}, []any{alSym("if"), []any{alSym("=="), alSym("tg"), 4}, []any{alSym("ret"), []any{alSym("data"), "rt_d_msg_i64ty_fn"}}}, []any{alSym("if"), []any{alSym("=="), alSym("tg"), 5}, []any{alSym("let"), []any{[]any{alSym("sub"), alSym("i64"), []any{alSym("and"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), []any{alSym("-"), alSym("w"), 5}}, 0}, 248}}}, []any{alSym("if"), []any{alSym("=="), alSym("sub"), 104}, []any{alSym("ret"), []any{alSym("data"), "rt_d_msg_i64ty_vec"}}}, []any{alSym("if"), []any{alSym("=="), alSym("sub"), 88}, []any{alSym("ret"), []any{alSym("data"), "rt_d_msg_i64ty_f32v"}}}, []any{alSym("if"), []any{alSym("=="), alSym("sub"), 136}, []any{alSym("ret"), []any{alSym("data"), "rt_d_msg_i64ty_i64v"}}}, []any{alSym("if"), []any{alSym("=="), alSym("sub"), 168}, []any{alSym("ret"), []any{alSym("data"), "rt_d_msg_i64ty_map"}}}, []any{alSym("if"), []any{alSym("=="), alSym("sub"), 184}, []any{alSym("ret"), []any{alSym("data"), "rt_d_msg_i64ty_i32v"}}}, []any{alSym("if"), []any{alSym("=="), alSym("sub"), 200}, []any{alSym("ret"), []any{alSym("data"), "rt_d_msg_i64ty_slice"}}}, []any{alSym("if"), []any{alSym("=="), alSym("sub"), 216}, []any{alSym("ret"), []any{alSym("data"), "rt_d_msg_i64ty_f64"}}}, []any{alSym("if"), []any{alSym("=="), alSym("sub"), 248}, []any{alSym("ret"), []any{alSym("data"), "rt_d_msg_i64ty_u8v"}}}, []any{alSym("if"), []any{alSym("=="), alSym("sub"), 56}, []any{alSym("ret"), []any{alSym("data"), "rt_d_msg_i64ty_f64v"}}}, []any{alSym("if"), []any{alSym("=="), alSym("sub"), 72}, []any{alSym("ret"), []any{alSym("data"), "rt_d_msg_i64ty_pid"}}}, []any{alSym("if"), []any{alSym("or"), []any{alSym("=="), alSym("sub"), 120}, []any{alSym("=="), alSym("sub"), 152}}, []any{alSym("ret"), []any{alSym("data"), "rt_d_msg_i64ty_struct"}}}, []any{alSym("ret"), []any{alSym("data"), "rt_d_msg_i64ty_obj"}}}}, []any{alSym("ret"), []any{alSym("data"), "rt_d_msg_i64ty_nil"}}}}, []any{alSym("routine"), "rt_err_i64_val", []any{[]any{alSym("w"), alSym("i64")}}, alSym("->"), nil, []any{alSym("attrs"), alSym("noguard"), alSym("noreturn")}, []any{alSym("tailcall"), "rt_fatal_str", []any{alSym("call"), "rt_err_i64_msg", alSym("w")}}}, []any{alSym("routine"), "rt_sb_cap_err", nil, alSym("->"), nil, []any{alSym("attrs"), alSym("noguard"), alSym("noreturn")}, []any{alSym("tailcall"), "rt_fatal_str", []any{alSym("data"), "rt_d_msg_sb_cap"}}}, []any{alSym("routine"), "rt_sandbox_fuel_err", nil, alSym("->"), nil, []any{alSym("attrs"), alSym("noguard"), alSym("noreturn")}, []any{alSym("tailcall"), "rt_fatal_str", []any{alSym("data"), "rt_d_msg_fuel"}}}, []any{alSym("routine"), "rt_err_catch_depth", nil, alSym("->"), nil, []any{alSym("attrs"), alSym("noguard"), alSym("noreturn")}, []any{alSym("tailcall"), "rt_fatal_str", []any{alSym("data"), "rt_d_msg_catch_depth"}}}, []any{alSym("routine"), "rt_rem_slot", []any{[]any{alSym("slot_addr"), alSym("i64")}, []any{alSym("vw"), alSym("i64")}}, alSym("->"), nil, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("ret")}}, []any{alSym("routine"), "rt_arena_unwind_to", []any{[]any{alSym("fp"), alSym("i64")}, []any{alSym("cb"), alSym("i64")}}, alSym("->"), nil, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("ret")}}, []any{alSym("routine"), "rt_val_to_i64", []any{[]any{alSym("x"), alSym("val")}}, alSym("->"), []any{alSym("i64")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let"), []any{[]any{alSym("w"), alSym("i64"), []any{alSym("val->i64"), alSym("x")}}}, []any{alSym("if"), []any{alSym("!="), []any{alSym("and"), alSym("w"), 7}, 0}, []any{alSym("progn"), []any{alSym("call-void"), "rt_err_not_num"}, []any{alSym("ret"), 0}}}, []any{alSym("ret"), []any{alSym("sar"), alSym("w"), 3}}}}, []any{alSym("routine"), "rt_i64_to_val", []any{[]any{alSym("x"), alSym("i64")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let"), []any{[]any{alSym("s"), alSym("i64"), []any{alSym("shl"), alSym("x"), 3}}}, []any{alSym("if"), []any{alSym("!="), []any{alSym("sar"), alSym("s"), 3}, alSym("x")}, []any{alSym("progn"), []any{alSym("call-void"), "rt_err_i64raw_ovf"}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("ret"), []any{alSym("i64->val"), alSym("s")}}}}, []any{alSym("routine"), "rt_err_expects", []any{[]any{alSym("pfx"), alSym("val")}, []any{alSym("w"), alSym("i64")}}, alSym("->"), nil, []any{alSym("attrs"), alSym("noreturn")}, []any{alSym("let*"), []any{[]any{alSym("ty"), alSym("val"), []any{alSym("call"), "rt_type_name", []any{alSym("i64->val"), alSym("w")}}}, []any{alSym("m1"), alSym("val"), []any{alSym("call"), "rt_str_append2", alSym("pfx"), alSym("ty")}}, []any{alSym("m2"), alSym("val"), []any{alSym("call"), "rt_str_append2", alSym("m1"), []any{alSym("data"), "rt_d_nl"}}}}, []any{alSym("tailcall"), "rt_fatal_str", alSym("m2")}}}, []any{alSym("routine"), "rt_clo_name", []any{[]any{alSym("clo"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("let*"), []any{[]any{alSym("w"), alSym("i64"), []any{alSym("val->i64"), alSym("clo")}}, []any{alSym("cur"), alSym("i64"), []any{alSym("sym-addr"), "xa_exports_table"}}, []any{alSym("name"), alSym("i64"), 0}}, []any{alSym("while"), []any{alSym("!="), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur")}, 0}, 0}, []any{alSym("if"), []any{alSym("=="), []any{alSym("+"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur")}, 8}, 4}, alSym("w")}, []any{alSym("progn"), []any{alSym("set!"), alSym("name"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur")}, 0}}, []any{alSym("break")}}}, []any{alSym("set!"), alSym("cur"), []any{alSym("+"), alSym("cur"), 24}}}, []any{alSym("let"), []any{[]any{alSym("nm"), alSym("val"), []any{alSym("data"), "rt_d_type_fn"}}}, []any{alSym("if"), []any{alSym("!="), alSym("name"), 0}, []any{alSym("let"), []any{[]any{alSym("n"), alSym("i64"), 0}}, []any{alSym("while"), []any{alSym("!="), []any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i8"), []any{alSym("i64->ptr"), alSym("name")}, alSym("n")}}, 0}, []any{alSym("set!"), alSym("n"), []any{alSym("+"), alSym("n"), 1}}}, []any{alSym("if"), []any{alSym(">"), alSym("n"), 0}, []any{alSym("progn"), []any{alSym("set!"), alSym("nm"), []any{alSym("call"), "rt_str_alloc", alSym("n")}}, []any{alSym("memcpy"), []any{alSym("i64->ptr"), []any{alSym("+"), []any{alSym("-"), []any{alSym("val->i64"), alSym("nm")}, 2}, 16}}, []any{alSym("i64->ptr"), alSym("name")}, alSym("n")}}}}}, []any{alSym("ret"), alSym("nm")}}}}, []any{alSym("routine"), "rt_err_arity_clo", []any{[]any{alSym("clo"), alSym("val")}, []any{alSym("got"), alSym("i64")}}, alSym("->"), nil, []any{alSym("attrs"), alSym("noreturn")}, []any{alSym("let*"), []any{[]any{alSym("w"), alSym("i64"), []any{alSym("val->i64"), alSym("clo")}}, []any{alSym("ar"), alSym("i64"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), []any{alSym("+"), alSym("w"), 12}}, 0}}}, []any{alSym("let"), []any{[]any{alSym("nm"), alSym("val"), []any{alSym("call"), "rt_clo_name", alSym("clo")}}}, []any{alSym("let*"), []any{[]any{alSym("m1"), alSym("val"), []any{alSym("call"), "rt_str_append2", []any{alSym("data"), "rt_d_ar_pfx"}, alSym("nm")}}, []any{alSym("m2"), alSym("val"), []any{alSym("call"), "rt_str_append2", alSym("m1"), []any{alSym("data"), "rt_d_ar_expects"}}}, []any{alSym("m3"), alSym("val"), []any{alSym("call"), "rt_str_append2", alSym("m2"), []any{alSym("call"), "rt_b_number_to_string", []any{alSym("fix-word"), []any{alSym("shl"), alSym("ar"), 3}}}}}, []any{alSym("m4"), alSym("val"), []any{alSym("call"), "rt_str_append2", alSym("m3"), []any{alSym("data"), "rt_d_ar_arg"}}}, []any{alSym("m5"), alSym("val"), []any{alSym("if"), []any{alSym("=="), alSym("ar"), 1}, alSym("m4"), []any{alSym("call"), "rt_str_append2", alSym("m4"), []any{alSym("data"), "rt_d_ar_s"}}}}, []any{alSym("m6"), alSym("val"), []any{alSym("call"), "rt_str_append2", alSym("m5"), []any{alSym("data"), "rt_d_ar_got"}}}, []any{alSym("m7"), alSym("val"), []any{alSym("call"), "rt_str_append2", alSym("m6"), []any{alSym("call"), "rt_b_number_to_string", []any{alSym("fix-word"), []any{alSym("shl"), alSym("got"), 3}}}}}, []any{alSym("m8"), alSym("val"), []any{alSym("call"), "rt_str_append2", alSym("m7"), []any{alSym("data"), "rt_d_nl"}}}}, []any{alSym("tailcall"), "rt_fatal_str", alSym("m8")}}}}}, []any{alSym("routine"), "rt_err_len_type", []any{[]any{alSym("x"), alSym("val")}}, alSym("->"), nil, []any{alSym("attrs"), alSym("noreturn")}, []any{alSym("tailcall"), "rt_err_expects", []any{alSym("data"), "rt_d_ef_len"}, []any{alSym("val->i64"), alSym("x")}}}}
+}
+
+// Returns M4a core noguard copying-GC routines (rt_alloc, rt_alloc_slow, copy, scan, sweep, run, grow_for).
+func xaAirRtCoreGcRoutines() any {
+	return []any{[]any{alSym("routine"), "rt_alloc", []any{[]any{alSym("nbytes"), alSym("i64")}}, alSym("->"), []any{alSym("i64")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let"), []any{[]any{alSym("sz"), alSym("i64"), 0}}, []any{alSym("if"), []any{alSym("u>"), []any{alSym("-"), alSym("nbytes"), 1}, 536870911}, []any{alSym("if"), []any{alSym("=="), alSym("nbytes"), 0}, []any{alSym("set!"), alSym("sz"), 8}, []any{alSym("progn"), []any{alSym("call-void"), "rt_prim_oob"}, []any{alSym("ret"), 0}}}, []any{alSym("set!"), alSym("sz"), []any{alSym("and"), []any{alSym("+"), alSym("nbytes"), 7}, -8}}}, []any{alSym("let*"), []any{[]any{alSym("cur"), alSym("i64"), []any{alSym("hp-get")}}, []any{alSym("lim"), alSym("i64"), []any{alSym("hl-get")}}, []any{alSym("nxt"), alSym("i64"), []any{alSym("+"), alSym("cur"), alSym("sz")}}}, []any{alSym("if"), []any{alSym("and"), []any{alSym("u>="), alSym("nxt"), alSym("cur")}, []any{alSym("u<="), alSym("nxt"), alSym("lim")}}, []any{alSym("progn"), []any{alSym("hp-set"), alSym("nxt")}, []any{alSym("ret"), alSym("cur")}}, []any{alSym("tailcall"), "rt_alloc_slow", alSym("sz")}}}}}, []any{alSym("routine"), "rt_alloc_slow", []any{[]any{alSym("nbytes"), alSym("i64")}}, alSym("->"), []any{alSym("i64")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("if"), []any{alSym("u>"), alSym("nbytes"), 536870912}, []any{alSym("progn"), []any{alSym("call-void"), "rt_prim_oob"}, []any{alSym("ret"), 0}}}, []any{alSym("let"), []any{[]any{alSym("sz"), alSym("i64"), []any{alSym("if"), []any{alSym("<="), alSym("nbytes"), 0}, 8, []any{alSym("and"), []any{alSym("+"), alSym("nbytes"), 7}, -8}}}}, []any{alSym("let*"), []any{[]any{alSym("c0"), alSym("i64"), []any{alSym("hp-get")}}, []any{alSym("l0"), alSym("i64"), []any{alSym("hl-get")}}, []any{alSym("n0"), alSym("i64"), []any{alSym("+"), alSym("c0"), alSym("sz")}}}, []any{alSym("if"), []any{alSym("not"), []any{alSym("and"), []any{alSym("u>="), alSym("n0"), alSym("c0")}, []any{alSym("u<="), alSym("n0"), alSym("l0")}}}, []any{alSym("progn"), []any{alSym("call-void"), "rt_gc_entry"}, []any{alSym("let*"), []any{[]any{alSym("c1"), alSym("i64"), []any{alSym("hp-get")}}, []any{alSym("l1"), alSym("i64"), []any{alSym("hl-get")}}, []any{alSym("n1"), alSym("i64"), []any{alSym("+"), alSym("c1"), alSym("sz")}}}, []any{alSym("if"), []any{alSym("not"), []any{alSym("and"), []any{alSym("u>="), alSym("n1"), alSym("c1")}, []any{alSym("u<="), alSym("n1"), alSym("l1")}}}, []any{alSym("progn"), []any{alSym("call-void"), "rt_gc_grow_for", alSym("sz")}, []any{alSym("let*"), []any{[]any{alSym("c2"), alSym("i64"), []any{alSym("hp-get")}}, []any{alSym("l2"), alSym("i64"), []any{alSym("hl-get")}}, []any{alSym("n2"), alSym("i64"), []any{alSym("+"), alSym("c2"), alSym("sz")}}}, []any{alSym("if"), []any{alSym("not"), []any{alSym("and"), []any{alSym("u>="), alSym("n2"), alSym("c2")}, []any{alSym("u<="), alSym("n2"), alSym("l2")}}}, []any{alSym("progn"), []any{alSym("call-void"), "rt_gc_oom"}, []any{alSym("ret"), 0}}}}}}}}}}, []any{alSym("let*"), []any{[]any{alSym("p"), alSym("i64"), []any{alSym("hp-get")}}, []any{alSym("np"), alSym("i64"), []any{alSym("+"), alSym("p"), alSym("sz")}}}, []any{alSym("hp-set"), alSym("np")}, []any{alSym("ret"), alSym("p")}}}}, []any{alSym("routine"), "rt_gc_copy", []any{[]any{alSym("v"), alSym("i64")}, []any{alSym("from_s"), alSym("i64")}, []any{alSym("from_e"), alSym("i64")}, []any{alSym("to_ptr_slot"), alSym("i64")}}, alSym("->"), []any{alSym("i64")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let"), []any{[]any{alSym("tg"), alSym("i64"), []any{alSym("and"), alSym("v"), 7}}}, []any{alSym("if"), []any{alSym("or"), []any{alSym("=="), alSym("tg"), 0}, []any{alSym("=="), alSym("v"), 7}}, []any{alSym("ret"), alSym("v")}}, []any{alSym("let"), []any{[]any{alSym("obj"), alSym("i64"), []any{alSym("-"), alSym("v"), alSym("tg")}}}, []any{alSym("if"), []any{alSym("or"), []any{alSym("u<"), alSym("obj"), alSym("from_s")}, []any{alSym("u>="), alSym("obj"), alSym("from_e")}}, []any{alSym("ret"), alSym("v")}}, []any{alSym("let*"), []any{[]any{alSym("op"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("obj")}}, []any{alSym("hdr"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("op"), 0}}}, []any{alSym("if"), []any{alSym("!="), []any{alSym("and"), alSym("hdr"), 1}, 0}, []any{alSym("ret"), []any{alSym("or"), []any{alSym("-"), alSym("hdr"), 1}, alSym("tg")}}}, []any{alSym("let*"), []any{[]any{alSym("totb"), alSym("i64"), []any{alSym("shr"), alSym("hdr"), 8}}, []any{alSym("tp"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("to_ptr_slot")}}, []any{alSym("dst"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("tp"), 0}}, []any{alSym("dp"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("dst")}}}, []any{alSym("store"), alSym("i64"), alSym("tp"), 0, []any{alSym("+"), alSym("dst"), alSym("totb")}}, []any{alSym("if"), []any{alSym("=="), alSym("totb"), 24}, []any{alSym("progn"), []any{alSym("store"), alSym("i64"), alSym("dp"), 0, alSym("hdr")}, []any{alSym("store"), alSym("i64"), alSym("dp"), 8, []any{alSym("load"), alSym("i64"), alSym("op"), 8}}, []any{alSym("store"), alSym("i64"), alSym("dp"), 16, []any{alSym("load"), alSym("i64"), alSym("op"), 16}}}, []any{alSym("progn"), []any{alSym("store"), alSym("i64"), alSym("dp"), 0, alSym("hdr")}, []any{alSym("let"), []any{[]any{alSym("off"), alSym("i64"), 8}}, []any{alSym("while"), []any{alSym("u<"), alSym("off"), alSym("totb")}, []any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), []any{alSym("+"), alSym("dst"), alSym("off")}}, 0, []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), []any{alSym("+"), alSym("obj"), alSym("off")}}, 0}}, []any{alSym("set!"), alSym("off"), []any{alSym("+"), alSym("off"), 8}}}}}}, []any{alSym("store"), alSym("i64"), alSym("op"), 0, []any{alSym("or"), alSym("dst"), 1}}, []any{alSym("ret"), []any{alSym("or"), alSym("dst"), alSym("tg")}}}}}}}, []any{alSym("routine"), "rt_gc_scan_range", []any{[]any{alSym("start_i"), alSym("i64")}, []any{alSym("end_i"), alSym("i64")}, []any{alSym("from_s"), alSym("i64")}, []any{alSym("from_e"), alSym("i64")}, []any{alSym("to_ptr_slot"), alSym("i64")}}, alSym("->"), nil, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let"), []any{[]any{alSym("cur"), alSym("i64"), alSym("start_i")}}, []any{alSym("while"), []any{alSym("u<"), alSym("cur"), alSym("end_i")}, []any{alSym("let"), []any{[]any{alSym("old_v"), alSym("i64"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur")}, 0}}}, []any{alSym("if"), []any{alSym("and"), []any{alSym("!="), []any{alSym("and"), alSym("old_v"), 7}, 0}, []any{alSym("!="), alSym("old_v"), 7}}, []any{alSym("let"), []any{[]any{alSym("new_v"), alSym("i64"), []any{alSym("call"), "rt_gc_copy", alSym("old_v"), alSym("from_s"), alSym("from_e"), alSym("to_ptr_slot")}}}, []any{alSym("if"), []any{alSym("!="), alSym("new_v"), alSym("old_v")}, []any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur")}, 0, alSym("new_v")}}}}}, []any{alSym("set!"), alSym("cur"), []any{alSym("+"), alSym("cur"), 8}}}}}, []any{alSym("routine"), "rt_gc_scan_obj", []any{[]any{alSym("p"), alSym("i64")}, []any{alSym("from_s"), alSym("i64")}, []any{alSym("from_e"), alSym("i64")}, []any{alSym("to_ptr_slot"), alSym("i64")}}, alSym("->"), []any{alSym("i64")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let*"), []any{[]any{alSym("pp"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("p")}}, []any{alSym("hdr"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("pp"), 0}}, []any{alSym("sub"), alSym("i64"), []any{alSym("and"), alSym("hdr"), 248}}, []any{alSym("totb"), alSym("i64"), []any{alSym("shr"), alSym("hdr"), 8}}}, []any{alSym("if"), []any{alSym("=="), alSym("sub"), 8}, []any{alSym("let"), []any{[]any{alSym("a"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("pp"), 8}}, []any{alSym("b"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("pp"), 16}}}, []any{alSym("if"), []any{alSym("and"), []any{alSym("!="), []any{alSym("and"), alSym("a"), 7}, 0}, []any{alSym("!="), alSym("a"), 7}}, []any{alSym("let"), []any{[]any{alSym("na"), alSym("i64"), []any{alSym("call"), "rt_gc_copy", alSym("a"), alSym("from_s"), alSym("from_e"), alSym("to_ptr_slot")}}}, []any{alSym("if"), []any{alSym("!="), alSym("na"), alSym("a")}, []any{alSym("store"), alSym("i64"), alSym("pp"), 8, alSym("na")}}}}, []any{alSym("if"), []any{alSym("and"), []any{alSym("!="), []any{alSym("and"), alSym("b"), 7}, 0}, []any{alSym("!="), alSym("b"), 7}}, []any{alSym("let"), []any{[]any{alSym("nb"), alSym("i64"), []any{alSym("call"), "rt_gc_copy", alSym("b"), alSym("from_s"), alSym("from_e"), alSym("to_ptr_slot")}}}, []any{alSym("if"), []any{alSym("!="), alSym("nb"), alSym("b")}, []any{alSym("store"), alSym("i64"), alSym("pp"), 16, alSym("nb")}}}}, []any{alSym("ret"), []any{alSym("+"), alSym("p"), 24}}}, []any{alSym("if"), []any{alSym("or"), []any{alSym("=="), alSym("sub"), 24}, []any{alSym("=="), alSym("sub"), 40}, []any{alSym("=="), alSym("sub"), 120}, []any{alSym("=="), alSym("sub"), 152}, []any{alSym("=="), alSym("sub"), 176}, []any{alSym("=="), alSym("sub"), 200}}, []any{alSym("let"), []any{[]any{alSym("ov"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("pp"), 8}}}, []any{alSym("if"), []any{alSym("and"), []any{alSym("!="), []any{alSym("and"), alSym("ov"), 7}, 0}, []any{alSym("!="), alSym("ov"), 7}}, []any{alSym("let"), []any{[]any{alSym("nv"), alSym("i64"), []any{alSym("call"), "rt_gc_copy", alSym("ov"), alSym("from_s"), alSym("from_e"), alSym("to_ptr_slot")}}}, []any{alSym("if"), []any{alSym("!="), alSym("nv"), alSym("ov")}, []any{alSym("store"), alSym("i64"), alSym("pp"), 8, alSym("nv")}}}}}, []any{alSym("if"), []any{alSym("=="), alSym("sub"), 32}, []any{alSym("call-void"), "rt_gc_scan_range", []any{alSym("+"), alSym("p"), 32}, []any{alSym("+"), alSym("p"), alSym("totb")}, alSym("from_s"), alSym("from_e"), alSym("to_ptr_slot")}, []any{alSym("if"), []any{alSym("=="), alSym("sub"), 104}, []any{alSym("let"), []any{[]any{alSym("n"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("pp"), 8}}}, []any{alSym("call-void"), "rt_gc_scan_range", []any{alSym("+"), alSym("p"), 16}, []any{alSym("+"), alSym("p"), []any{alSym("+"), 16, []any{alSym("shl"), alSym("n"), 3}}}, alSym("from_s"), alSym("from_e"), alSym("to_ptr_slot")}}, []any{alSym("if"), []any{alSym("=="), alSym("sub"), 168}, []any{alSym("let"), []any{[]any{alSym("ov"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("pp"), 16}}}, []any{alSym("if"), []any{alSym("and"), []any{alSym("!="), []any{alSym("and"), alSym("ov"), 7}, 0}, []any{alSym("!="), alSym("ov"), 7}}, []any{alSym("let"), []any{[]any{alSym("nv"), alSym("i64"), []any{alSym("call"), "rt_gc_copy", alSym("ov"), alSym("from_s"), alSym("from_e"), alSym("to_ptr_slot")}}}, []any{alSym("if"), []any{alSym("!="), alSym("nv"), alSym("ov")}, []any{alSym("store"), alSym("i64"), alSym("pp"), 16, alSym("nv")}}}}}, []any{alSym("if"), []any{alSym("=="), alSym("sub"), 232}, []any{alSym("call-void"), "rt_gc_scan_range", []any{alSym("+"), alSym("p"), 16}, []any{alSym("+"), alSym("p"), alSym("totb")}, alSym("from_s"), alSym("from_e"), alSym("to_ptr_slot")}}}}}}}, []any{alSym("ret"), []any{alSym("+"), alSym("p"), alSym("totb")}}}}, []any{alSym("routine"), "rt_gc_sweep_syms", []any{[]any{alSym("tc"), alSym("i64")}, []any{alSym("from_s"), alSym("i64")}, []any{alSym("from_e"), alSym("i64")}}, alSym("->"), nil, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let"), []any{[]any{alSym("prev_addr"), alSym("i64"), []any{alSym("+"), alSym("tc"), 104}}, []any{alSym("cur"), alSym("i64"), []any{alSym("tc-load"), alSym("weak-sym-head")}}}, []any{alSym("while"), []any{alSym("!="), alSym("cur"), 0}, []any{alSym("let"), []any{[]any{alSym("nxt"), alSym("i64"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), []any{alSym("+"), alSym("cur"), 24}}, 0}}}, []any{alSym("if"), []any{alSym("and"), []any{alSym("u>="), alSym("cur"), alSym("from_s")}, []any{alSym("u<"), alSym("cur"), alSym("from_e")}}, []any{alSym("let"), []any{[]any{alSym("hdr"), alSym("i64"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur")}, 0}}}, []any{alSym("if"), []any{alSym("!="), []any{alSym("and"), alSym("hdr"), 1}, 0}, []any{alSym("let"), []any{[]any{alSym("moved"), alSym("i64"), []any{alSym("-"), alSym("hdr"), 1}}}, []any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("prev_addr")}, 0, alSym("moved")}, []any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), []any{alSym("+"), alSym("moved"), 24}}, 0, alSym("nxt")}, []any{alSym("set!"), alSym("prev_addr"), []any{alSym("+"), alSym("moved"), 24}}}, []any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("prev_addr")}, 0, alSym("nxt")}}}, []any{alSym("set!"), alSym("prev_addr"), []any{alSym("+"), alSym("cur"), 24}}}, []any{alSym("set!"), alSym("cur"), alSym("nxt")}}}}}, []any{alSym("routine"), "rt_gc_run", nil, alSym("->"), nil, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let*"), []any{[]any{alSym("tc"), alSym("i64"), []any{alSym("tc-load"), alSym("base")}}, []any{alSym("from_s"), alSym("i64"), []any{alSym("tc-load"), alSym("nursery-start")}}, []any{alSym("from_e"), alSym("i64"), []any{alSym("tc-load"), alSym("nursery-end")}}, []any{alSym("sz0"), alSym("i64"), []any{alSym("tc-load"), alSym("nursery-size")}}, []any{alSym("sz"), alSym("i64"), []any{alSym("if"), []any{alSym("=="), alSym("sz0"), 0}, []any{alSym("if"), []any{alSym("u>"), alSym("from_e"), alSym("from_s")}, []any{alSym("-"), alSym("from_e"), alSym("from_s")}, 65536}, alSym("sz0")}}, []any{alSym("to_s"), alSym("i64"), []any{alSym("tc-load"), alSym("old-alt-start")}}, []any{alSym("to_e"), alSym("i64"), []any{alSym("tc-load"), alSym("old-alt-end")}}}, []any{alSym("if"), []any{alSym("or"), []any{alSym("=="), alSym("to_s"), 0}, []any{alSym("u<"), []any{alSym("-"), alSym("to_e"), alSym("to_s")}, alSym("sz")}}, []any{alSym("progn"), []any{alSym("if"), []any{alSym("and"), []any{alSym("!="), alSym("to_s"), 0}, []any{alSym("u>"), alSym("to_e"), alSym("to_s")}}, []any{alSym("sys-void"), alSym("munmap"), alSym("to_s"), []any{alSym("-"), alSym("to_e"), alSym("to_s")}}}, []any{alSym("let"), []any{[]any{alSym("m"), alSym("i64"), []any{alSym("sys"), alSym("mmap"), 0, alSym("sz"), 3, 34, -1, 0}}}, []any{alSym("if"), []any{alSym("or"), []any{alSym("<="), alSym("m"), 0}, []any{alSym("u>"), alSym("m"), -4096}}, []any{alSym("progn"), []any{alSym("call-void"), "rt_gc_oom"}, []any{alSym("ret")}}}, []any{alSym("set!"), alSym("to_s"), alSym("m")}, []any{alSym("set!"), alSym("to_e"), []any{alSym("+"), alSym("m"), alSym("sz")}}}}}, []any{alSym("let"), []any{[]any{alSym("to_slot"), alSym("i64"), []any{alSym("+"), alSym("tc"), 56}}}, []any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("to_slot")}, 0, alSym("to_s")}, []any{alSym("if"), []any{alSym("!="), alSym("from_s"), 0}, []any{alSym("progn"), []any{alSym("let"), []any{[]any{alSym("cur_fp"), alSym("i64"), []any{alSym("fp-get")}}}, []any{alSym("while"), []any{alSym("and"), []any{alSym("!="), alSym("cur_fp"), 0}, []any{alSym("=="), []any{alSym("and"), alSym("cur_fp"), 7}, 0}}, []any{alSym("let"), []any{[]any{alSym("nslots"), alSym("i64"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), []any{alSym("-"), alSym("cur_fp"), 8}}, 0}}}, []any{alSym("if"), []any{alSym("and"), []any{alSym(">"), alSym("nslots"), 0}, []any{alSym("<"), alSym("nslots"), 65536}}, []any{alSym("let"), []any{[]any{alSym("s_beg"), alSym("i64"), []any{alSym("-"), alSym("cur_fp"), []any{alSym("*"), []any{alSym("+"), alSym("nslots"), 1}, 8}}}, []any{alSym("s_end"), alSym("i64"), []any{alSym("-"), alSym("cur_fp"), 8}}}, []any{alSym("call-void"), "rt_gc_scan_range", alSym("s_beg"), alSym("s_end"), alSym("from_s"), alSym("from_e"), alSym("to_slot")}}}}, []any{alSym("set!"), alSym("cur_fp"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur_fp")}, 0}}}}, []any{alSym("call-void"), "rt_gc_scan_range", []any{alSym("+"), alSym("tc"), 232}, []any{alSym("+"), alSym("tc"), 264}, alSym("from_s"), alSym("from_e"), alSym("to_slot")}, []any{alSym("call-void"), "rt_gc_scan_range", []any{alSym("+"), alSym("tc"), 65480}, []any{alSym("+"), alSym("tc"), 65488}, alSym("from_s"), alSym("from_e"), alSym("to_slot")}, []any{alSym("let"), []any{[]any{alSym("jrs"), alSym("i64"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 280}}, 0}}, []any{alSym("jre"), alSym("i64"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 288}}, 0}}}, []any{alSym("if"), []any{alSym("and"), []any{alSym("!="), alSym("jrs"), 0}, []any{alSym("u<"), alSym("jrs"), alSym("jre")}}, []any{alSym("call-void"), "rt_gc_scan_range", alSym("jrs"), alSym("jre"), alSym("from_s"), alSym("from_e"), alSym("to_slot")}}}, []any{alSym("let"), []any{[]any{alSym("eargc"), alSym("i64"), []any{alSym("tc-load"), alSym("extra-argc")}}}, []any{alSym("if"), []any{alSym(">"), alSym("eargc"), 0}, []any{alSym("call-void"), "rt_gc_scan_range", []any{alSym("+"), alSym("tc"), 512}, []any{alSym("+"), alSym("tc"), []any{alSym("+"), 512, []any{alSym("*"), alSym("eargc"), 8}}}, alSym("from_s"), alSym("from_e"), alSym("to_slot")}}}, []any{alSym("let"), []any{[]any{alSym("scan"), alSym("i64"), alSym("to_s")}}, []any{alSym("while"), []any{alSym("u<"), alSym("scan"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("to_slot")}, 0}}, []any{alSym("set!"), alSym("scan"), []any{alSym("call"), "rt_gc_scan_obj", alSym("scan"), alSym("from_s"), alSym("from_e"), alSym("to_slot")}}}}, []any{alSym("call-void"), "rt_gc_sweep_syms", alSym("tc"), alSym("from_s"), alSym("from_e")}}}, []any{alSym("let"), []any{[]any{alSym("new_hp"), alSym("i64"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("to_slot")}, 0}}}, []any{alSym("tc-store"), alSym("nursery-start"), alSym("to_s")}, []any{alSym("tc-store"), alSym("nursery-end"), alSym("to_e")}, []any{alSym("tc-store"), alSym("nursery-size"), []any{alSym("-"), alSym("to_e"), alSym("to_s")}}, []any{alSym("tc-store"), alSym("old-alt-start"), alSym("from_s")}, []any{alSym("tc-store"), alSym("old-alt-end"), alSym("from_e")}, []any{alSym("tc-store"), alSym("gc-minor-cnt"), []any{alSym("+"), []any{alSym("tc-load"), alSym("gc-minor-cnt")}, 1}}, []any{alSym("tc-store"), alSym("gc-bytes-live"), []any{alSym("-"), alSym("new_hp"), alSym("to_s")}}, []any{alSym("hp-set"), alSym("new_hp")}, []any{alSym("hl-set"), alSym("to_e")}}}}}, []any{alSym("routine"), "rt_gc_grow_for", []any{[]any{alSym("nbytes"), alSym("i64")}}, alSym("->"), nil, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let*"), []any{[]any{alSym("cur_s"), alSym("i64"), []any{alSym("tc-load"), alSym("nursery-start")}}, []any{alSym("cur_e"), alSym("i64"), []any{alSym("tc-load"), alSym("nursery-end")}}, []any{alSym("cur_hp"), alSym("i64"), []any{alSym("hp-get")}}, []any{alSym("live"), alSym("i64"), []any{alSym("if"), []any{alSym("and"), []any{alSym("!="), alSym("cur_s"), 0}, []any{alSym("u>="), alSym("cur_hp"), alSym("cur_s")}}, []any{alSym("-"), alSym("cur_hp"), alSym("cur_s")}, 0}}, []any{alSym("need"), alSym("i64"), []any{alSym("+"), alSym("live"), alSym("nbytes")}}, []any{alSym("cur_sz"), alSym("i64"), []any{alSym("if"), []any{alSym("and"), []any{alSym("!="), alSym("cur_s"), 0}, []any{alSym("u>"), alSym("cur_e"), alSym("cur_s")}}, []any{alSym("-"), alSym("cur_e"), alSym("cur_s")}, 65536}}, []any{alSym("new_sz"), alSym("i64"), []any{alSym("if"), []any{alSym("u<"), alSym("cur_sz"), 65536}, 65536, alSym("cur_sz")}}}, []any{alSym("while"), []any{alSym("u<"), alSym("new_sz"), alSym("need")}, []any{alSym("if"), []any{alSym("u>="), alSym("new_sz"), 2147483648}, []any{alSym("progn"), []any{alSym("call-void"), "rt_gc_oom"}, []any{alSym("ret")}}}, []any{alSym("set!"), alSym("new_sz"), []any{alSym("shl"), alSym("new_sz"), 1}}}, []any{alSym("let"), []any{[]any{alSym("alt_s"), alSym("i64"), []any{alSym("tc-load"), alSym("old-alt-start")}}, []any{alSym("alt_e"), alSym("i64"), []any{alSym("tc-load"), alSym("old-alt-end")}}}, []any{alSym("if"), []any{alSym("and"), []any{alSym("!="), alSym("alt_s"), 0}, []any{alSym("u>"), alSym("alt_e"), alSym("alt_s")}}, []any{alSym("progn"), []any{alSym("sys-void"), alSym("munmap"), alSym("alt_s"), []any{alSym("-"), alSym("alt_e"), alSym("alt_s")}}, []any{alSym("tc-store"), alSym("old-alt-start"), 0}, []any{alSym("tc-store"), alSym("old-alt-end"), 0}}}}, []any{alSym("let"), []any{[]any{alSym("m"), alSym("i64"), []any{alSym("sys"), alSym("mmap"), 0, alSym("new_sz"), 3, 34, -1, 0}}}, []any{alSym("if"), []any{alSym("or"), []any{alSym("<="), alSym("m"), 0}, []any{alSym("u>"), alSym("m"), -4096}}, []any{alSym("progn"), []any{alSym("call-void"), "rt_gc_oom"}, []any{alSym("ret")}}}, []any{alSym("if"), []any{alSym("=="), alSym("cur_s"), 0}, []any{alSym("progn"), []any{alSym("tc-store"), alSym("nursery-start"), alSym("m")}, []any{alSym("tc-store"), alSym("nursery-end"), []any{alSym("+"), alSym("m"), alSym("new_sz")}}, []any{alSym("tc-store"), alSym("nursery-size"), alSym("new_sz")}, []any{alSym("hp-set"), alSym("m")}, []any{alSym("hl-set"), []any{alSym("+"), alSym("m"), alSym("new_sz")}}}, []any{alSym("progn"), []any{alSym("tc-store"), alSym("old-alt-start"), alSym("m")}, []any{alSym("tc-store"), alSym("old-alt-end"), []any{alSym("+"), alSym("m"), alSym("new_sz")}}, []any{alSym("call-void"), "rt_gc_entry"}}}}}}}
+}
+
+// Returns M4a core fixnum/variadic arithmetic, bitwise fx* ops, comparisons, eq, and type predicate routines.
+func xaAirRtCoreNumRoutines() any {
+	return []any{[]any{alSym("routine"), "rt_add2", []any{[]any{alSym("a"), alSym("val")}, []any{alSym("b"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let"), []any{[]any{alSym("wa"), alSym("i64"), []any{alSym("val->i64"), alSym("a")}}, []any{alSym("wb"), alSym("i64"), []any{alSym("val->i64"), alSym("b")}}}, []any{alSym("if"), []any{alSym("!="), []any{alSym("and"), []any{alSym("or"), alSym("wa"), alSym("wb")}, 7}, 0}, []any{alSym("progn"), []any{alSym("call-void"), "rt_err_not_num"}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("ret"), []any{alSym("i64->val"), []any{alSym("+"), alSym("wa"), alSym("wb")}}}}}, []any{alSym("routine"), "rt_sub2", []any{[]any{alSym("a"), alSym("val")}, []any{alSym("b"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let"), []any{[]any{alSym("wa"), alSym("i64"), []any{alSym("val->i64"), alSym("a")}}, []any{alSym("wb"), alSym("i64"), []any{alSym("val->i64"), alSym("b")}}}, []any{alSym("if"), []any{alSym("!="), []any{alSym("and"), []any{alSym("or"), alSym("wa"), alSym("wb")}, 7}, 0}, []any{alSym("progn"), []any{alSym("call-void"), "rt_err_not_num"}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("ret"), []any{alSym("i64->val"), []any{alSym("-"), alSym("wa"), alSym("wb")}}}}}, []any{alSym("routine"), "rt_mul2", []any{[]any{alSym("a"), alSym("val")}, []any{alSym("b"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let"), []any{[]any{alSym("wa"), alSym("i64"), []any{alSym("val->i64"), alSym("a")}}, []any{alSym("wb"), alSym("i64"), []any{alSym("val->i64"), alSym("b")}}}, []any{alSym("if"), []any{alSym("!="), []any{alSym("and"), []any{alSym("or"), alSym("wa"), alSym("wb")}, 7}, 0}, []any{alSym("progn"), []any{alSym("call-void"), "rt_err_not_num"}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("ret"), []any{alSym("i64->val"), []any{alSym("*"), []any{alSym("sar"), alSym("wa"), 3}, alSym("wb")}}}}}, []any{alSym("routine"), "rt_div2", []any{[]any{alSym("a"), alSym("val")}, []any{alSym("b"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let"), []any{[]any{alSym("wa"), alSym("i64"), []any{alSym("val->i64"), alSym("a")}}, []any{alSym("wb"), alSym("i64"), []any{alSym("val->i64"), alSym("b")}}}, []any{alSym("if"), []any{alSym("!="), []any{alSym("and"), []any{alSym("or"), alSym("wa"), alSym("wb")}, 7}, 0}, []any{alSym("progn"), []any{alSym("call-void"), "rt_err_not_num"}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("if"), []any{alSym("=="), alSym("wb"), 0}, []any{alSym("progn"), []any{alSym("call-void"), "rt_div_zero"}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("let*"), []any{[]any{alSym("ax"), alSym("i64"), []any{alSym("sar"), alSym("wa"), 3}}, []any{alSym("bx"), alSym("i64"), []any{alSym("sar"), alSym("wb"), 3}}, []any{alSym("q"), alSym("i64"), []any{alSym("sdiv"), alSym("ax"), alSym("bx")}}, []any{alSym("r"), alSym("i64"), []any{alSym("srem"), alSym("ax"), alSym("bx")}}}, []any{alSym("if"), []any{alSym("and"), []any{alSym("!="), alSym("r"), 0}, []any{alSym("<"), []any{alSym("xor"), alSym("r"), alSym("bx")}, 0}}, []any{alSym("set!"), alSym("q"), []any{alSym("-"), alSym("q"), 1}}}, []any{alSym("ret"), []any{alSym("i64->val"), []any{alSym("shl"), alSym("q"), 3}}}}}}, []any{alSym("routine"), "rt_mod2", []any{[]any{alSym("a"), alSym("val")}, []any{alSym("b"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let"), []any{[]any{alSym("wa"), alSym("i64"), []any{alSym("val->i64"), alSym("a")}}, []any{alSym("wb"), alSym("i64"), []any{alSym("val->i64"), alSym("b")}}}, []any{alSym("if"), []any{alSym("!="), []any{alSym("and"), []any{alSym("or"), alSym("wa"), alSym("wb")}, 7}, 0}, []any{alSym("progn"), []any{alSym("call-void"), "rt_err_not_num"}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("if"), []any{alSym("=="), alSym("wb"), 0}, []any{alSym("progn"), []any{alSym("call-void"), "rt_div_zero"}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("let*"), []any{[]any{alSym("ax"), alSym("i64"), []any{alSym("sar"), alSym("wa"), 3}}, []any{alSym("bx"), alSym("i64"), []any{alSym("sar"), alSym("wb"), 3}}, []any{alSym("r"), alSym("i64"), []any{alSym("srem"), alSym("ax"), alSym("bx")}}}, []any{alSym("if"), []any{alSym("and"), []any{alSym("!="), alSym("r"), 0}, []any{alSym("<"), []any{alSym("xor"), alSym("r"), alSym("bx")}, 0}}, []any{alSym("set!"), alSym("r"), []any{alSym("+"), alSym("r"), alSym("bx")}}}, []any{alSym("ret"), []any{alSym("i64->val"), []any{alSym("shl"), alSym("r"), 3}}}}}}, []any{alSym("routine"), "rt_b_lt", []any{[]any{alSym("a"), alSym("val")}, []any{alSym("b"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let"), []any{[]any{alSym("wa"), alSym("i64"), []any{alSym("val->i64"), alSym("a")}}, []any{alSym("wb"), alSym("i64"), []any{alSym("val->i64"), alSym("b")}}}, []any{alSym("if"), []any{alSym("!="), []any{alSym("and"), []any{alSym("or"), alSym("wa"), alSym("wb")}, 7}, 0}, []any{alSym("progn"), []any{alSym("call-void"), "rt_err_not_num"}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("ret"), []any{alSym("if"), []any{alSym("<"), alSym("wa"), alSym("wb")}, []any{alSym("true")}, []any{nil}}}}}, []any{alSym("routine"), "rt_b_gt", []any{[]any{alSym("a"), alSym("val")}, []any{alSym("b"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let"), []any{[]any{alSym("wa"), alSym("i64"), []any{alSym("val->i64"), alSym("a")}}, []any{alSym("wb"), alSym("i64"), []any{alSym("val->i64"), alSym("b")}}}, []any{alSym("if"), []any{alSym("!="), []any{alSym("and"), []any{alSym("or"), alSym("wa"), alSym("wb")}, 7}, 0}, []any{alSym("progn"), []any{alSym("call-void"), "rt_err_not_num"}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("ret"), []any{alSym("if"), []any{alSym(">"), alSym("wa"), alSym("wb")}, []any{alSym("true")}, []any{nil}}}}}, []any{alSym("routine"), "rt_b_le", []any{[]any{alSym("a"), alSym("val")}, []any{alSym("b"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let"), []any{[]any{alSym("wa"), alSym("i64"), []any{alSym("val->i64"), alSym("a")}}, []any{alSym("wb"), alSym("i64"), []any{alSym("val->i64"), alSym("b")}}}, []any{alSym("if"), []any{alSym("!="), []any{alSym("and"), []any{alSym("or"), alSym("wa"), alSym("wb")}, 7}, 0}, []any{alSym("progn"), []any{alSym("call-void"), "rt_err_not_num"}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("ret"), []any{alSym("if"), []any{alSym("<="), alSym("wa"), alSym("wb")}, []any{alSym("true")}, []any{nil}}}}}, []any{alSym("routine"), "rt_b_ge", []any{[]any{alSym("a"), alSym("val")}, []any{alSym("b"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let"), []any{[]any{alSym("wa"), alSym("i64"), []any{alSym("val->i64"), alSym("a")}}, []any{alSym("wb"), alSym("i64"), []any{alSym("val->i64"), alSym("b")}}}, []any{alSym("if"), []any{alSym("!="), []any{alSym("and"), []any{alSym("or"), alSym("wa"), alSym("wb")}, 7}, 0}, []any{alSym("progn"), []any{alSym("call-void"), "rt_err_not_num"}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("ret"), []any{alSym("if"), []any{alSym(">="), alSym("wa"), alSym("wb")}, []any{alSym("true")}, []any{nil}}}}}, []any{alSym("routine"), "rt_b_num_eq", []any{[]any{alSym("a"), alSym("val")}, []any{alSym("b"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let"), []any{[]any{alSym("wa"), alSym("i64"), []any{alSym("val->i64"), alSym("a")}}, []any{alSym("wb"), alSym("i64"), []any{alSym("val->i64"), alSym("b")}}}, []any{alSym("if"), []any{alSym("!="), []any{alSym("and"), []any{alSym("or"), alSym("wa"), alSym("wb")}, 7}, 0}, []any{alSym("progn"), []any{alSym("call-void"), "rt_err_not_num"}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("ret"), []any{alSym("if"), []any{alSym("=="), alSym("wa"), alSym("wb")}, []any{alSym("true")}, []any{nil}}}}}, []any{alSym("routine"), "rt_b_fx_add", []any{[]any{alSym("a"), alSym("val")}, []any{alSym("b"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("tailcall"), "rt_add2", alSym("a"), alSym("b")}}, []any{alSym("routine"), "rt_b_fx_sub", []any{[]any{alSym("a"), alSym("val")}, []any{alSym("b"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("tailcall"), "rt_sub2", alSym("a"), alSym("b")}}, []any{alSym("routine"), "rt_b_fx_mul", []any{[]any{alSym("a"), alSym("val")}, []any{alSym("b"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("tailcall"), "rt_mul2", alSym("a"), alSym("b")}}, []any{alSym("routine"), "rt_b_fx_div", []any{[]any{alSym("a"), alSym("val")}, []any{alSym("b"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("tailcall"), "rt_div2", alSym("a"), alSym("b")}}, []any{alSym("routine"), "rt_b_fx_mod", []any{[]any{alSym("a"), alSym("val")}, []any{alSym("b"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("tailcall"), "rt_mod2", alSym("a"), alSym("b")}}, []any{alSym("routine"), "rt_b_fx_lt", []any{[]any{alSym("a"), alSym("val")}, []any{alSym("b"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("tailcall"), "rt_b_lt", alSym("a"), alSym("b")}}, []any{alSym("routine"), "rt_b_fx_gt", []any{[]any{alSym("a"), alSym("val")}, []any{alSym("b"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("tailcall"), "rt_b_gt", alSym("a"), alSym("b")}}, []any{alSym("routine"), "rt_b_fx_le", []any{[]any{alSym("a"), alSym("val")}, []any{alSym("b"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("tailcall"), "rt_b_le", alSym("a"), alSym("b")}}, []any{alSym("routine"), "rt_b_fx_ge", []any{[]any{alSym("a"), alSym("val")}, []any{alSym("b"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("tailcall"), "rt_b_ge", alSym("a"), alSym("b")}}, []any{alSym("routine"), "rt_b_fx_eq", []any{[]any{alSym("a"), alSym("val")}, []any{alSym("b"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("tailcall"), "rt_b_num_eq", alSym("a"), alSym("b")}}, []any{alSym("routine"), "rt_b_fxand", []any{[]any{alSym("a"), alSym("val")}, []any{alSym("b"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let"), []any{[]any{alSym("wa"), alSym("i64"), []any{alSym("val->i64"), alSym("a")}}, []any{alSym("wb"), alSym("i64"), []any{alSym("val->i64"), alSym("b")}}}, []any{alSym("if"), []any{alSym("!="), []any{alSym("and"), []any{alSym("or"), alSym("wa"), alSym("wb")}, 7}, 0}, []any{alSym("progn"), []any{alSym("call-void"), "rt_err_not_num"}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("ret"), []any{alSym("i64->val"), []any{alSym("and"), alSym("wa"), alSym("wb")}}}}}, []any{alSym("routine"), "rt_b_fxor", []any{[]any{alSym("a"), alSym("val")}, []any{alSym("b"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let"), []any{[]any{alSym("wa"), alSym("i64"), []any{alSym("val->i64"), alSym("a")}}, []any{alSym("wb"), alSym("i64"), []any{alSym("val->i64"), alSym("b")}}}, []any{alSym("if"), []any{alSym("!="), []any{alSym("and"), []any{alSym("or"), alSym("wa"), alSym("wb")}, 7}, 0}, []any{alSym("progn"), []any{alSym("call-void"), "rt_err_not_num"}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("ret"), []any{alSym("i64->val"), []any{alSym("or"), alSym("wa"), alSym("wb")}}}}}, []any{alSym("routine"), "rt_b_fxxor", []any{[]any{alSym("a"), alSym("val")}, []any{alSym("b"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let"), []any{[]any{alSym("wa"), alSym("i64"), []any{alSym("val->i64"), alSym("a")}}, []any{alSym("wb"), alSym("i64"), []any{alSym("val->i64"), alSym("b")}}}, []any{alSym("if"), []any{alSym("!="), []any{alSym("and"), []any{alSym("or"), alSym("wa"), alSym("wb")}, 7}, 0}, []any{alSym("progn"), []any{alSym("call-void"), "rt_err_not_num"}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("ret"), []any{alSym("i64->val"), []any{alSym("xor"), alSym("wa"), alSym("wb")}}}}}, []any{alSym("routine"), "rt_b_fxshl", []any{[]any{alSym("a"), alSym("val")}, []any{alSym("b"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let"), []any{[]any{alSym("wa"), alSym("i64"), []any{alSym("val->i64"), alSym("a")}}, []any{alSym("wb"), alSym("i64"), []any{alSym("val->i64"), alSym("b")}}}, []any{alSym("if"), []any{alSym("!="), []any{alSym("and"), []any{alSym("or"), alSym("wa"), alSym("wb")}, 7}, 0}, []any{alSym("progn"), []any{alSym("call-void"), "rt_err_not_num"}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("ret"), []any{alSym("i64->val"), []any{alSym("shl"), alSym("wa"), []any{alSym("sar"), alSym("wb"), 3}}}}}}, []any{alSym("routine"), "rt_b_fxshr", []any{[]any{alSym("a"), alSym("val")}, []any{alSym("b"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let"), []any{[]any{alSym("wa"), alSym("i64"), []any{alSym("val->i64"), alSym("a")}}, []any{alSym("wb"), alSym("i64"), []any{alSym("val->i64"), alSym("b")}}}, []any{alSym("if"), []any{alSym("!="), []any{alSym("and"), []any{alSym("or"), alSym("wa"), alSym("wb")}, 7}, 0}, []any{alSym("progn"), []any{alSym("call-void"), "rt_err_not_num"}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("ret"), []any{alSym("i64->val"), []any{alSym("shl"), []any{alSym("sar"), []any{alSym("sar"), alSym("wa"), 3}, []any{alSym("sar"), alSym("wb"), 3}}, 3}}}}}, []any{alSym("routine"), "rt_b_numberp", []any{[]any{alSym("x"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let"), []any{[]any{alSym("tg"), alSym("i64"), []any{alSym("and"), []any{alSym("val->i64"), alSym("x")}, 7}}}, []any{alSym("ret"), []any{alSym("if"), []any{alSym("or"), []any{alSym("=="), alSym("tg"), 0}, []any{alSym("=="), alSym("tg"), 6}}, []any{alSym("true")}, []any{nil}}}}}, []any{alSym("routine"), "rt_b_null", []any{[]any{alSym("x"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard"), []any{alSym("entry"), "rt_b_not"}}, []any{alSym("ret"), []any{alSym("if"), []any{alSym("=="), []any{alSym("val->i64"), alSym("x")}, 7}, []any{alSym("true")}, []any{nil}}}}, []any{alSym("routine"), "rt_b_pairp", []any{[]any{alSym("x"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("ret"), []any{alSym("if"), []any{alSym("=="), []any{alSym("and"), []any{alSym("val->i64"), alSym("x")}, 7}, 1}, []any{alSym("true")}, []any{nil}}}}, []any{alSym("routine"), "rt_b_symbolp", []any{[]any{alSym("x"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("ret"), []any{alSym("if"), []any{alSym("=="), []any{alSym("and"), []any{alSym("val->i64"), alSym("x")}, 7}, 3}, []any{alSym("true")}, []any{nil}}}}, []any{alSym("routine"), "rt_b_stringp", []any{[]any{alSym("x"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("ret"), []any{alSym("if"), []any{alSym("=="), []any{alSym("and"), []any{alSym("val->i64"), alSym("x")}, 7}, 2}, []any{alSym("true")}, []any{nil}}}}, []any{alSym("routine"), "rt_b_functionp", []any{[]any{alSym("x"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("ret"), []any{alSym("if"), []any{alSym("=="), []any{alSym("and"), []any{alSym("val->i64"), alSym("x")}, 7}, 4}, []any{alSym("true")}, []any{nil}}}}, []any{alSym("routine"), "rt_b_vecp", []any{[]any{alSym("x"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let"), []any{[]any{alSym("w"), alSym("i64"), []any{alSym("val->i64"), alSym("x")}}}, []any{alSym("if"), []any{alSym("!="), []any{alSym("and"), alSym("w"), 7}, 5}, []any{alSym("ret"), []any{nil}}}, []any{alSym("let"), []any{[]any{alSym("sub"), alSym("i64"), []any{alSym("and"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), []any{alSym("-"), alSym("w"), 5}}, 0}, 248}}}, []any{alSym("ret"), []any{alSym("if"), []any{alSym("or"), []any{alSym("=="), alSym("sub"), 104}, []any{alSym("=="), alSym("sub"), 120}, []any{alSym("=="), alSym("sub"), 152}}, []any{alSym("true")}, []any{nil}}}}}}, []any{alSym("routine"), "rt_b_eq", []any{[]any{alSym("a"), alSym("val")}, []any{alSym("b"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("ret"), []any{alSym("if"), []any{alSym("=="), []any{alSym("val->i64"), alSym("a")}, []any{alSym("val->i64"), alSym("b")}}, []any{alSym("true")}, []any{nil}}}}, []any{alSym("routine"), "rt_variadic_arg", []any{[]any{alSym("args"), alSym("val")}, []any{alSym("argv"), alSym("i64")}, []any{alSym("i"), alSym("i64")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("if"), []any{alSym("=="), []any{alSym("val->i64"), alSym("args")}, 7}, []any{alSym("ret"), []any{alSym("loadx"), alSym("val"), []any{alSym("i64->ptr"), alSym("argv")}, alSym("i"), 8, 0}}}, []any{alSym("ret"), []any{alSym("loadx"), alSym("val"), []any{alSym("i64->ptr"), []any{alSym("-"), []any{alSym("val->i64"), alSym("args")}, 5}}, alSym("i"), 8, 16}}}, []any{alSym("routine"), "rt_b_add", []any{[]any{alSym("argc"), alSym("i64")}, []any{alSym("argv"), alSym("ptr")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("tailcall"), "rt_variadic_add", []any{nil}, alSym("argc"), []any{alSym("ptr->i64"), alSym("argv")}}}, []any{alSym("routine"), "rt_variadic_add", []any{[]any{alSym("args"), alSym("val")}, []any{alSym("argc"), alSym("i64")}, []any{alSym("argv"), alSym("i64")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let"), []any{[]any{alSym("av"), alSym("i64"), alSym("argv")}, []any{alSym("acc"), alSym("val"), []any{alSym("i64->val"), 0}}, []any{alSym("i"), alSym("i64"), 0}}, []any{alSym("while"), []any{alSym("<"), alSym("i"), alSym("argc")}, []any{alSym("let"), []any{[]any{alSym("elem"), alSym("val"), []any{alSym("call"), "rt_variadic_arg", alSym("args"), alSym("av"), alSym("i")}}}, []any{alSym("set!"), alSym("acc"), []any{alSym("call"), "rt_add2", alSym("acc"), alSym("elem")}}, []any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), 1}}}}, []any{alSym("ret"), alSym("acc")}}}, []any{alSym("routine"), "rt_b_mul", []any{[]any{alSym("argc"), alSym("i64")}, []any{alSym("argv"), alSym("ptr")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("tailcall"), "rt_variadic_mul", []any{nil}, alSym("argc"), []any{alSym("ptr->i64"), alSym("argv")}}}, []any{alSym("routine"), "rt_variadic_mul", []any{[]any{alSym("args"), alSym("val")}, []any{alSym("argc"), alSym("i64")}, []any{alSym("argv"), alSym("i64")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let"), []any{[]any{alSym("av"), alSym("i64"), alSym("argv")}, []any{alSym("acc"), alSym("val"), []any{alSym("i64->val"), 8}}, []any{alSym("i"), alSym("i64"), 0}}, []any{alSym("while"), []any{alSym("<"), alSym("i"), alSym("argc")}, []any{alSym("let"), []any{[]any{alSym("elem"), alSym("val"), []any{alSym("call"), "rt_variadic_arg", alSym("args"), alSym("av"), alSym("i")}}}, []any{alSym("set!"), alSym("acc"), []any{alSym("call"), "rt_mul2", alSym("acc"), alSym("elem")}}, []any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), 1}}}}, []any{alSym("ret"), alSym("acc")}}}, []any{alSym("routine"), "rt_b_sub", []any{[]any{alSym("argc"), alSym("i64")}, []any{alSym("argv"), alSym("ptr")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("if"), []any{alSym("<"), alSym("argc"), 1}, []any{alSym("progn"), []any{alSym("call-void"), "rt_err_arity"}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("let*"), []any{[]any{alSym("av"), alSym("i64"), []any{alSym("ptr->i64"), alSym("argv")}}, []any{alSym("first"), alSym("val"), []any{alSym("loadx"), alSym("val"), []any{alSym("i64->ptr"), alSym("av")}, 0, 8, 0}}}, []any{alSym("if"), []any{alSym("=="), alSym("argc"), 1}, []any{alSym("tailcall"), "rt_sub2", []any{alSym("i64->val"), 0}, alSym("first")}}, []any{alSym("let"), []any{[]any{alSym("acc"), alSym("val"), alSym("first")}, []any{alSym("i"), alSym("i64"), 1}}, []any{alSym("while"), []any{alSym("<"), alSym("i"), alSym("argc")}, []any{alSym("let"), []any{[]any{alSym("elem"), alSym("val"), []any{alSym("loadx"), alSym("val"), []any{alSym("i64->ptr"), alSym("av")}, alSym("i"), 8, 0}}}, []any{alSym("set!"), alSym("acc"), []any{alSym("call"), "rt_sub2", alSym("acc"), alSym("elem")}}, []any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), 1}}}}, []any{alSym("ret"), alSym("acc")}}}}}
+}
+
+// Returns M4a core pair/list routines (cons, car, cdr, length, nth, elt, reverse, list, append, equal).
+func xaAirRtCoreListRoutines() any {
+	return []any{[]any{alSym("routine"), "rt_cons_slow", []any{[]any{alSym("a"), alSym("val")}, []any{alSym("b"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let*"), []any{[]any{alSym("p"), alSym("i64"), []any{alSym("call"), "rt_alloc", 24}}, []any{alSym("pp"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("p")}}}, []any{alSym("store"), alSym("i64"), alSym("pp"), 0, 6152}, []any{alSym("store"), alSym("val"), alSym("pp"), 8, alSym("a")}, []any{alSym("store"), alSym("val"), alSym("pp"), 16, alSym("b")}, []any{alSym("ret"), []any{alSym("i64->val"), []any{alSym("or"), alSym("p"), 1}}}}}, []any{alSym("routine"), "rt_b_cons", []any{[]any{alSym("a"), alSym("val")}, []any{alSym("b"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let*"), []any{[]any{alSym("cur"), alSym("i64"), []any{alSym("hp-get")}}, []any{alSym("lim"), alSym("i64"), []any{alSym("hl-get")}}, []any{alSym("nxt"), alSym("i64"), []any{alSym("+"), alSym("cur"), 24}}}, []any{alSym("if"), []any{alSym("and"), []any{alSym("u>="), alSym("nxt"), alSym("cur")}, []any{alSym("u<="), alSym("nxt"), alSym("lim")}}, []any{alSym("progn"), []any{alSym("hp-set"), alSym("nxt")}, []any{alSym("let"), []any{[]any{alSym("pp"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("cur")}}}, []any{alSym("store"), alSym("i64"), alSym("pp"), 0, 6152}, []any{alSym("store"), alSym("val"), alSym("pp"), 8, alSym("a")}, []any{alSym("store"), alSym("val"), alSym("pp"), 16, alSym("b")}, []any{alSym("ret"), []any{alSym("i64->val"), []any{alSym("or"), alSym("cur"), 1}}}}}, []any{alSym("tailcall"), "rt_cons_slow", alSym("a"), alSym("b")}}}}, []any{alSym("routine"), "rt_b_car", []any{[]any{alSym("p"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let"), []any{[]any{alSym("w"), alSym("i64"), []any{alSym("val->i64"), alSym("p")}}}, []any{alSym("if"), []any{alSym("=="), alSym("w"), 7}, []any{alSym("ret"), []any{nil}}}, []any{alSym("if"), []any{alSym("!="), []any{alSym("and"), alSym("w"), 7}, 1}, []any{alSym("tailcall"), "rt_err_pair_val"}}, []any{alSym("ret"), []any{alSym("load"), alSym("val"), []any{alSym("i64->ptr"), []any{alSym("-"), alSym("w"), 1}}, 8}}}}, []any{alSym("routine"), "rt_b_cdr", []any{[]any{alSym("p"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let"), []any{[]any{alSym("w"), alSym("i64"), []any{alSym("val->i64"), alSym("p")}}}, []any{alSym("if"), []any{alSym("=="), alSym("w"), 7}, []any{alSym("ret"), []any{nil}}}, []any{alSym("if"), []any{alSym("!="), []any{alSym("and"), alSym("w"), 7}, 1}, []any{alSym("tailcall"), "rt_err_pair_val"}}, []any{alSym("ret"), []any{alSym("load"), alSym("val"), []any{alSym("i64->ptr"), []any{alSym("-"), alSym("w"), 1}}, 16}}}}, []any{alSym("routine"), "rt_b_length", []any{[]any{alSym("v"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let*"), []any{[]any{alSym("w"), alSym("i64"), []any{alSym("val->i64"), alSym("v")}}, []any{alSym("tg"), alSym("i64"), []any{alSym("and"), alSym("w"), 7}}}, []any{alSym("if"), []any{alSym("=="), alSym("tg"), 2}, []any{alSym("ret"), []any{alSym("fix-word"), []any{alSym("shl"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), []any{alSym("-"), alSym("w"), 2}}, 8}, 3}}}}, []any{alSym("if"), []any{alSym("=="), alSym("tg"), 5}, []any{alSym("let*"), []any{[]any{alSym("hdr"), alSym("i64"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), []any{alSym("-"), alSym("w"), 5}}, 0}}, []any{alSym("sub"), alSym("i64"), []any{alSym("and"), alSym("hdr"), 248}}}, []any{alSym("if"), []any{alSym("=="), alSym("sub"), 104}, []any{alSym("ret"), []any{alSym("fix-word"), []any{alSym("shl"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), []any{alSym("-"), alSym("w"), 5}}, 8}, 3}}}}, []any{alSym("if"), []any{alSym("or"), []any{alSym("=="), alSym("sub"), 120}, []any{alSym("=="), alSym("sub"), 152}}, []any{alSym("ret"), []any{alSym("fix-word"), []any{alSym("-"), []any{alSym("shr"), alSym("hdr"), 8}, 8}}}}}}, []any{alSym("let"), []any{[]any{alSym("cur"), alSym("i64"), alSym("w")}, []any{alSym("cnt"), alSym("i64"), 0}}, []any{alSym("while"), []any{alSym("=="), []any{alSym("and"), alSym("cur"), 7}, 1}, []any{alSym("set!"), alSym("cnt"), []any{alSym("+"), alSym("cnt"), 1}}, []any{alSym("set!"), alSym("cur"), []any{alSym("val->i64"), []any{alSym("load"), alSym("val"), []any{alSym("i64->ptr"), []any{alSym("-"), alSym("cur"), 1}}, 16}}}}, []any{alSym("ret"), []any{alSym("fix-word"), []any{alSym("shl"), alSym("cnt"), 3}}}}}}, []any{alSym("routine"), "rt_b_nth", []any{[]any{alSym("idx"), alSym("val")}, []any{alSym("lst"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let"), []any{[]any{alSym("wi"), alSym("i64"), []any{alSym("val->i64"), alSym("idx")}}}, []any{alSym("if"), []any{alSym("!="), []any{alSym("and"), alSym("wi"), 7}, 0}, []any{alSym("progn"), []any{alSym("call-void"), "rt_err_not_num"}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("let"), []any{[]any{alSym("i"), alSym("i64"), []any{alSym("sar"), alSym("wi"), 3}}, []any{alSym("cur"), alSym("i64"), []any{alSym("val->i64"), alSym("lst")}}}, []any{alSym("if"), []any{alSym("<"), alSym("i"), 0}, []any{alSym("ret"), []any{nil}}}, []any{alSym("while"), []any{alSym("and"), []any{alSym(">"), alSym("i"), 0}, []any{alSym("=="), []any{alSym("and"), alSym("cur"), 7}, 1}}, []any{alSym("set!"), alSym("cur"), []any{alSym("val->i64"), []any{alSym("load"), alSym("val"), []any{alSym("i64->ptr"), []any{alSym("-"), alSym("cur"), 1}}, 16}}}, []any{alSym("set!"), alSym("i"), []any{alSym("-"), alSym("i"), 1}}}, []any{alSym("if"), []any{alSym("=="), []any{alSym("and"), alSym("cur"), 7}, 1}, []any{alSym("ret"), []any{alSym("load"), alSym("val"), []any{alSym("i64->ptr"), []any{alSym("-"), alSym("cur"), 1}}, 8}}, []any{alSym("ret"), []any{nil}}}}}}, []any{alSym("routine"), "rt_b_elt", []any{[]any{alSym("col"), alSym("val")}, []any{alSym("idx"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("if"), []any{alSym("!="), []any{alSym("and"), []any{alSym("val->i64"), alSym("idx")}, 7}, 0}, []any{alSym("progn"), []any{alSym("call-void"), "rt_err_not_num"}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("let*"), []any{[]any{alSym("w"), alSym("i64"), []any{alSym("val->i64"), alSym("col")}}, []any{alSym("tg"), alSym("i64"), []any{alSym("and"), alSym("w"), 7}}}, []any{alSym("if"), []any{alSym("=="), alSym("tg"), 2}, []any{alSym("tailcall"), "rt_b_string_ref", alSym("col"), alSym("idx")}}, []any{alSym("if"), []any{alSym("=="), alSym("tg"), 5}, []any{alSym("let"), []any{[]any{alSym("hdr"), alSym("i64"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), []any{alSym("-"), alSym("w"), 5}}, 0}}}, []any{alSym("if"), []any{alSym("=="), []any{alSym("and"), alSym("hdr"), 248}, 104}, []any{alSym("tailcall"), "rt_b_vec_ref", alSym("col"), alSym("idx")}}}}, []any{alSym("tailcall"), "rt_b_nth", alSym("idx"), alSym("col")}}}, []any{alSym("routine"), "rt_reverse_slow", []any{[]any{alSym("lst"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("let"), []any{[]any{alSym("cur"), alSym("val"), alSym("lst")}, []any{alSym("acc"), alSym("val"), []any{nil}}}, []any{alSym("while"), []any{alSym("=="), []any{alSym("and"), []any{alSym("val->i64"), alSym("cur")}, 7}, 1}, []any{alSym("let"), []any{[]any{alSym("hd"), alSym("val"), []any{alSym("load"), alSym("val"), []any{alSym("i64->ptr"), []any{alSym("-"), []any{alSym("val->i64"), alSym("cur")}, 1}}, 8}}, []any{alSym("tl"), alSym("val"), []any{alSym("load"), alSym("val"), []any{alSym("i64->ptr"), []any{alSym("-"), []any{alSym("val->i64"), alSym("cur")}, 1}}, 16}}}, []any{alSym("set!"), alSym("acc"), []any{alSym("call"), "rt_b_cons", alSym("hd"), alSym("acc")}}, []any{alSym("set!"), alSym("cur"), alSym("tl")}}}, []any{alSym("ret"), alSym("acc")}}}, []any{alSym("routine"), "rt_b_reverse", []any{[]any{alSym("lst"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("if"), []any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2}, []any{alSym("tailcall"), "rt_reverse_slow", alSym("lst")}}, []any{alSym("let"), []any{[]any{alSym("c1"), alSym("i64"), []any{alSym("val->i64"), alSym("lst")}}, []any{alSym("n"), alSym("i64"), 0}}, []any{alSym("while"), []any{alSym("and"), []any{alSym("=="), []any{alSym("and"), alSym("c1"), 7}, 1}, []any{alSym("<="), alSym("n"), 33554432}}, []any{alSym("set!"), alSym("n"), []any{alSym("+"), alSym("n"), 1}}, []any{alSym("set!"), alSym("c1"), []any{alSym("val->i64"), []any{alSym("load"), alSym("val"), []any{alSym("i64->ptr"), []any{alSym("-"), alSym("c1"), 1}}, 16}}}}, []any{alSym("if"), []any{alSym("=="), alSym("n"), 0}, []any{alSym("ret"), []any{nil}}}, []any{alSym("if"), []any{alSym("<="), alSym("n"), 33554432}, []any{alSym("let*"), []any{[]any{alSym("totb"), alSym("i64"), []any{alSym("*"), alSym("n"), 24}}, []any{alSym("hp0"), alSym("i64"), []any{alSym("hp-get")}}, []any{alSym("lim"), alSym("i64"), []any{alSym("hl-get")}}, []any{alSym("nxt"), alSym("i64"), []any{alSym("+"), alSym("hp0"), alSym("totb")}}}, []any{alSym("if"), []any{alSym("and"), []any{alSym("u>="), alSym("nxt"), alSym("hp0")}, []any{alSym("u<="), alSym("nxt"), alSym("lim")}}, []any{alSym("progn"), []any{alSym("hp-set"), alSym("nxt")}, []any{alSym("let"), []any{[]any{alSym("c2"), alSym("i64"), []any{alSym("val->i64"), alSym("lst")}}, []any{alSym("acc"), alSym("val"), []any{nil}}, []any{alSym("wp"), alSym("i64"), alSym("hp0")}}, []any{alSym("while"), []any{alSym("u<"), alSym("wp"), alSym("nxt")}, []any{alSym("let*"), []any{[]any{alSym("cp"), alSym("ptr"), []any{alSym("i64->ptr"), []any{alSym("-"), alSym("c2"), 1}}}, []any{alSym("hd"), alSym("val"), []any{alSym("load"), alSym("val"), alSym("cp"), 8}}, []any{alSym("tl"), alSym("i64"), []any{alSym("val->i64"), []any{alSym("load"), alSym("val"), alSym("cp"), 16}}}, []any{alSym("wpp"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("wp")}}}, []any{alSym("store"), alSym("i64"), alSym("wpp"), 0, 6152}, []any{alSym("store"), alSym("val"), alSym("wpp"), 8, alSym("hd")}, []any{alSym("store"), alSym("val"), alSym("wpp"), 16, alSym("acc")}, []any{alSym("set!"), alSym("acc"), []any{alSym("i64->val"), []any{alSym("or"), alSym("wp"), 1}}}, []any{alSym("set!"), alSym("wp"), []any{alSym("+"), alSym("wp"), 24}}, []any{alSym("set!"), alSym("c2"), alSym("tl")}}}, []any{alSym("ret"), alSym("acc")}}}}}}, []any{alSym("tailcall"), "rt_reverse_slow", alSym("lst")}}}, []any{alSym("routine"), "rt_b_list", []any{[]any{alSym("argc"), alSym("i64")}, []any{alSym("argv"), alSym("ptr")}}, alSym("->"), []any{alSym("val")}, []any{alSym("tailcall"), "rt_variadic_list", []any{nil}, alSym("argc"), []any{alSym("ptr->i64"), alSym("argv")}}}, []any{alSym("routine"), "rt_variadic_list", []any{[]any{alSym("args"), alSym("val")}, []any{alSym("argc"), alSym("i64")}, []any{alSym("argv"), alSym("i64")}}, alSym("->"), []any{alSym("val")}, []any{alSym("let"), []any{[]any{alSym("av"), alSym("i64"), alSym("argv")}, []any{alSym("acc"), alSym("val"), []any{nil}}, []any{alSym("i"), alSym("i64"), []any{alSym("-"), alSym("argc"), 1}}}, []any{alSym("while"), []any{alSym(">="), alSym("i"), 0}, []any{alSym("let"), []any{[]any{alSym("elem"), alSym("val"), []any{alSym("call"), "rt_variadic_arg", alSym("args"), alSym("av"), alSym("i")}}}, []any{alSym("set!"), alSym("acc"), []any{alSym("call"), "rt_b_cons", alSym("elem"), alSym("acc")}}, []any{alSym("set!"), alSym("i"), []any{alSym("-"), alSym("i"), 1}}}}, []any{alSym("ret"), alSym("acc")}}}, []any{alSym("routine"), "rt_b_append", []any{[]any{alSym("argc"), alSym("i64")}, []any{alSym("argv"), alSym("ptr")}}, alSym("->"), []any{alSym("val")}, []any{alSym("tailcall"), "rt_variadic_append", []any{nil}, alSym("argc"), []any{alSym("ptr->i64"), alSym("argv")}}}, []any{alSym("routine"), "rt_variadic_append", []any{[]any{alSym("args"), alSym("val")}, []any{alSym("argc"), alSym("i64")}, []any{alSym("argv"), alSym("i64")}}, alSym("->"), []any{alSym("val")}, []any{alSym("if"), []any{alSym("<="), alSym("argc"), 0}, []any{alSym("ret"), []any{nil}}}, []any{alSym("if"), []any{alSym("=="), alSym("argc"), 1}, []any{alSym("ret"), []any{alSym("call"), "rt_variadic_arg", alSym("args"), alSym("argv"), 0}}}, []any{alSym("let"), []any{[]any{alSym("av"), alSym("i64"), alSym("argv")}, []any{alSym("lim"), alSym("i64"), []any{alSym("-"), alSym("argc"), 1}}}, []any{alSym("if"), []any{alSym("and"), []any{alSym("=="), []any{alSym("val->i64"), alSym("args")}, 7}, []any{alSym("!="), []any{alSym("tc-load"), alSym("sandbox")}, 2}}, []any{alSym("let"), []any{[]any{alSym("n"), alSym("i64"), 0}, []any{alSym("i0"), alSym("i64"), 0}}, []any{alSym("while"), []any{alSym("and"), []any{alSym("<"), alSym("i0"), alSym("lim")}, []any{alSym("<="), alSym("n"), 33554432}}, []any{alSym("let"), []any{[]any{alSym("c0"), alSym("i64"), []any{alSym("val->i64"), []any{alSym("loadx"), alSym("val"), []any{alSym("i64->ptr"), alSym("av")}, alSym("i0"), 8, 0}}}}, []any{alSym("while"), []any{alSym("and"), []any{alSym("=="), []any{alSym("and"), alSym("c0"), 7}, 1}, []any{alSym("<="), alSym("n"), 33554432}}, []any{alSym("set!"), alSym("n"), []any{alSym("+"), alSym("n"), 1}}, []any{alSym("set!"), alSym("c0"), []any{alSym("val->i64"), []any{alSym("load"), alSym("val"), []any{alSym("i64->ptr"), []any{alSym("-"), alSym("c0"), 1}}, 16}}}}}, []any{alSym("set!"), alSym("i0"), []any{alSym("+"), alSym("i0"), 1}}}, []any{alSym("if"), []any{alSym("=="), alSym("n"), 0}, []any{alSym("ret"), []any{alSym("loadx"), alSym("val"), []any{alSym("i64->ptr"), alSym("av")}, alSym("lim"), 8, 0}}}, []any{alSym("if"), []any{alSym("<="), alSym("n"), 33554432}, []any{alSym("let*"), []any{[]any{alSym("totb"), alSym("i64"), []any{alSym("*"), alSym("n"), 24}}, []any{alSym("hp0"), alSym("i64"), []any{alSym("hp-get")}}, []any{alSym("hlim"), alSym("i64"), []any{alSym("hl-get")}}, []any{alSym("nxt"), alSym("i64"), []any{alSym("+"), alSym("hp0"), alSym("totb")}}}, []any{alSym("if"), []any{alSym("and"), []any{alSym("u>="), alSym("nxt"), alSym("hp0")}, []any{alSym("u<="), alSym("nxt"), alSym("hlim")}}, []any{alSym("progn"), []any{alSym("hp-set"), alSym("nxt")}, []any{alSym("let"), []any{[]any{alSym("wp"), alSym("i64"), alSym("hp0")}, []any{alSym("i1"), alSym("i64"), 0}}, []any{alSym("while"), []any{alSym("<"), alSym("i1"), alSym("lim")}, []any{alSym("let"), []any{[]any{alSym("c1"), alSym("i64"), []any{alSym("val->i64"), []any{alSym("loadx"), alSym("val"), []any{alSym("i64->ptr"), alSym("av")}, alSym("i1"), 8, 0}}}}, []any{alSym("while"), []any{alSym("=="), []any{alSym("and"), alSym("c1"), 7}, 1}, []any{alSym("let*"), []any{[]any{alSym("cp"), alSym("ptr"), []any{alSym("i64->ptr"), []any{alSym("-"), alSym("c1"), 1}}}, []any{alSym("hd"), alSym("val"), []any{alSym("load"), alSym("val"), alSym("cp"), 8}}, []any{alSym("tl"), alSym("i64"), []any{alSym("val->i64"), []any{alSym("load"), alSym("val"), alSym("cp"), 16}}}, []any{alSym("wpp"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("wp")}}, []any{alSym("nwp"), alSym("i64"), []any{alSym("+"), alSym("wp"), 24}}}, []any{alSym("store"), alSym("i64"), alSym("wpp"), 0, 6152}, []any{alSym("store"), alSym("val"), alSym("wpp"), 8, alSym("hd")}, []any{alSym("store"), alSym("val"), alSym("wpp"), 16, []any{alSym("i64->val"), []any{alSym("or"), alSym("nwp"), 1}}}, []any{alSym("set!"), alSym("wp"), alSym("nwp")}, []any{alSym("set!"), alSym("c1"), alSym("tl")}}}}, []any{alSym("set!"), alSym("i1"), []any{alSym("+"), alSym("i1"), 1}}}, []any{alSym("store"), alSym("val"), []any{alSym("i64->ptr"), []any{alSym("-"), alSym("wp"), 24}}, 16, []any{alSym("loadx"), alSym("val"), []any{alSym("i64->ptr"), alSym("av")}, alSym("lim"), 8, 0}}, []any{alSym("ret"), []any{alSym("i64->val"), []any{alSym("or"), alSym("hp0"), 1}}}}}}}}}}, []any{alSym("let"), []any{[]any{alSym("head"), alSym("val"), []any{nil}}, []any{alSym("tail"), alSym("val"), []any{nil}}, []any{alSym("i"), alSym("i64"), 0}}, []any{alSym("if"), []any{alSym("!="), []any{alSym("val->i64"), alSym("args")}, 7}, []any{alSym("let"), []any{[]any{alSym("j"), alSym("i64"), []any{alSym("-"), alSym("lim"), 1}}}, []any{alSym("while"), []any{alSym(">="), alSym("j"), 0}, []any{alSym("let"), []any{[]any{alSym("arg"), alSym("val"), []any{alSym("call"), "rt_variadic_arg", alSym("args"), alSym("av"), alSym("j")}}}, []any{alSym("if"), []any{alSym("and"), []any{alSym("!="), []any{alSym("val->i64"), alSym("arg")}, 7}, []any{alSym("!="), []any{alSym("and"), []any{alSym("val->i64"), alSym("arg")}, 7}, 1}}, []any{alSym("progn"), []any{alSym("call-void"), "rt_fatal_str", []any{alSym("call"), "rt_str_append2", []any{alSym("call"), "rt_str_append2", []any{alSym("data"), "rt_d_msg_append_arg"}, []any{alSym("call"), "rt_type_name", alSym("arg")}}, []any{alSym("data"), "rt_d_nl"}}}, []any{alSym("ret"), []any{nil}}}}}, []any{alSym("set!"), alSym("j"), []any{alSym("-"), alSym("j"), 1}}}}}, []any{alSym("while"), []any{alSym("<"), alSym("i"), alSym("lim")}, []any{alSym("let"), []any{[]any{alSym("cur"), alSym("val"), []any{alSym("call"), "rt_variadic_arg", alSym("args"), alSym("av"), alSym("i")}}}, []any{alSym("while"), []any{alSym("=="), []any{alSym("and"), []any{alSym("val->i64"), alSym("cur")}, 7}, 1}, []any{alSym("let*"), []any{[]any{alSym("cp"), alSym("i64"), []any{alSym("-"), []any{alSym("val->i64"), alSym("cur")}, 1}}, []any{alSym("hd"), alSym("val"), []any{alSym("load"), alSym("val"), []any{alSym("i64->ptr"), alSym("cp")}, 8}}, []any{alSym("nxt"), alSym("val"), []any{alSym("load"), alSym("val"), []any{alSym("i64->ptr"), alSym("cp")}, 16}}, []any{alSym("node"), alSym("val"), []any{alSym("call"), "rt_b_cons", alSym("hd"), []any{nil}}}}, []any{alSym("if"), []any{alSym("=="), []any{alSym("val->i64"), alSym("tail")}, 7}, []any{alSym("progn"), []any{alSym("set!"), alSym("head"), alSym("node")}, []any{alSym("set!"), alSym("tail"), alSym("node")}}, []any{alSym("let"), []any{[]any{alSym("slot"), alSym("i64"), []any{alSym("+"), []any{alSym("-"), []any{alSym("val->i64"), alSym("tail")}, 1}, 16}}}, []any{alSym("store"), alSym("val"), []any{alSym("i64->ptr"), alSym("slot")}, 0, alSym("node")}, []any{alSym("call-void"), "rt_rem_slot", alSym("slot"), []any{alSym("val->i64"), alSym("node")}}, []any{alSym("set!"), alSym("tail"), alSym("node")}}}, []any{alSym("set!"), alSym("cur"), alSym("nxt")}}}}, []any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), 1}}}, []any{alSym("let"), []any{[]any{alSym("last"), alSym("val"), []any{alSym("call"), "rt_variadic_arg", alSym("args"), alSym("av"), alSym("lim")}}}, []any{alSym("if"), []any{alSym("=="), []any{alSym("val->i64"), alSym("tail")}, 7}, []any{alSym("ret"), alSym("last")}, []any{alSym("let"), []any{[]any{alSym("slot"), alSym("i64"), []any{alSym("+"), []any{alSym("-"), []any{alSym("val->i64"), alSym("tail")}, 1}, 16}}}, []any{alSym("store"), alSym("val"), []any{alSym("i64->ptr"), alSym("slot")}, 0, alSym("last")}, []any{alSym("call-void"), "rt_rem_slot", alSym("slot"), []any{alSym("val->i64"), alSym("last")}}, []any{alSym("ret"), alSym("head")}}}}}}}, []any{alSym("routine"), "rt_equal_bool", []any{[]any{alSym("a"), alSym("val")}, []any{alSym("b"), alSym("val")}}, alSym("->"), []any{alSym("i64")}, []any{alSym("let"), []any{[]any{alSym("ca"), alSym("val"), alSym("a")}, []any{alSym("cb"), alSym("val"), alSym("b")}}, []any{alSym("while"), []any{alSym("=="), 1, 1}, []any{alSym("let"), []any{[]any{alSym("wa"), alSym("i64"), []any{alSym("val->i64"), alSym("ca")}}, []any{alSym("wb"), alSym("i64"), []any{alSym("val->i64"), alSym("cb")}}}, []any{alSym("if"), []any{alSym("=="), alSym("wa"), alSym("wb")}, []any{alSym("ret"), 1}}, []any{alSym("let"), []any{[]any{alSym("ta"), alSym("i64"), []any{alSym("and"), alSym("wa"), 7}}, []any{alSym("tb"), alSym("i64"), []any{alSym("and"), alSym("wb"), 7}}}, []any{alSym("if"), []any{alSym("!="), alSym("ta"), alSym("tb")}, []any{alSym("ret"), 0}}, []any{alSym("if"), []any{alSym("=="), alSym("ta"), 2}, []any{alSym("let*"), []any{[]any{alSym("oa"), alSym("i64"), []any{alSym("-"), alSym("wa"), 2}}, []any{alSym("ob"), alSym("i64"), []any{alSym("-"), alSym("wb"), 2}}, []any{alSym("la"), alSym("i64"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("oa")}, 8}}, []any{alSym("lb"), alSym("i64"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ob")}, 8}}}, []any{alSym("if"), []any{alSym("!="), alSym("la"), alSym("lb")}, []any{alSym("ret"), 0}}, []any{alSym("let"), []any{[]any{alSym("k"), alSym("i64"), 0}}, []any{alSym("while"), []any{alSym("<"), alSym("k"), alSym("la")}, []any{alSym("let"), []any{[]any{alSym("ba"), alSym("i8"), []any{alSym("load"), alSym("i8"), []any{alSym("i64->ptr"), []any{alSym("+"), alSym("oa"), 16}}, alSym("k")}}, []any{alSym("bb"), alSym("i8"), []any{alSym("load"), alSym("i8"), []any{alSym("i64->ptr"), []any{alSym("+"), alSym("ob"), 16}}, alSym("k")}}}, []any{alSym("if"), []any{alSym("!="), []any{alSym("zext"), alSym("i64"), alSym("ba")}, []any{alSym("zext"), alSym("i64"), alSym("bb")}}, []any{alSym("ret"), 0}}, []any{alSym("set!"), alSym("k"), []any{alSym("+"), alSym("k"), 1}}}}}, []any{alSym("ret"), 1}}}, []any{alSym("if"), []any{alSym("=="), alSym("ta"), 3}, []any{alSym("let"), []any{[]any{alSym("sa"), alSym("val"), []any{alSym("call"), "rt_b_symbol_to_string", alSym("ca")}}, []any{alSym("sb"), alSym("val"), []any{alSym("call"), "rt_b_symbol_to_string", alSym("cb")}}}, []any{alSym("tailcall"), "rt_equal_bool", alSym("sa"), alSym("sb")}}}, []any{alSym("if"), []any{alSym("=="), alSym("ta"), 1}, []any{alSym("let*"), []any{[]any{alSym("ha"), alSym("val"), []any{alSym("load"), alSym("val"), []any{alSym("i64->ptr"), []any{alSym("-"), alSym("wa"), 1}}, 8}}, []any{alSym("hb"), alSym("val"), []any{alSym("load"), alSym("val"), []any{alSym("i64->ptr"), []any{alSym("-"), alSym("wb"), 1}}, 8}}}, []any{alSym("if"), []any{alSym("=="), []any{alSym("call"), "rt_equal_bool", alSym("ha"), alSym("hb")}, 0}, []any{alSym("ret"), 0}}, []any{alSym("set!"), alSym("ca"), []any{alSym("load"), alSym("val"), []any{alSym("i64->ptr"), []any{alSym("-"), []any{alSym("val->i64"), alSym("ca")}, 1}}, 16}}, []any{alSym("set!"), alSym("cb"), []any{alSym("load"), alSym("val"), []any{alSym("i64->ptr"), []any{alSym("-"), []any{alSym("val->i64"), alSym("cb")}, 1}}, 16}}, []any{alSym("continue")}}}, []any{alSym("if"), []any{alSym("=="), alSym("ta"), 5}, []any{alSym("let*"), []any{[]any{alSym("ha"), alSym("i64"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), []any{alSym("-"), alSym("wa"), 5}}, 0}}, []any{alSym("hb"), alSym("i64"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), []any{alSym("-"), alSym("wb"), 5}}, 0}}}, []any{alSym("if"), []any{alSym("or"), []any{alSym("!="), []any{alSym("and"), alSym("ha"), 248}, 104}, []any{alSym("!="), []any{alSym("and"), alSym("hb"), 248}, 104}}, []any{alSym("ret"), 0}}, []any{alSym("let"), []any{[]any{alSym("la"), alSym("i64"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), []any{alSym("-"), alSym("wa"), 5}}, 8}}, []any{alSym("lb"), alSym("i64"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), []any{alSym("-"), alSym("wb"), 5}}, 8}}}, []any{alSym("if"), []any{alSym("!="), alSym("la"), alSym("lb")}, []any{alSym("ret"), 0}}, []any{alSym("let"), []any{[]any{alSym("k"), alSym("i64"), 0}}, []any{alSym("while"), []any{alSym("<"), alSym("k"), alSym("la")}, []any{alSym("let"), []any{[]any{alSym("ea"), alSym("val"), []any{alSym("loadx"), alSym("val"), []any{alSym("i64->ptr"), []any{alSym("-"), []any{alSym("val->i64"), alSym("ca")}, 5}}, alSym("k"), 8, 16}}, []any{alSym("eb"), alSym("val"), []any{alSym("loadx"), alSym("val"), []any{alSym("i64->ptr"), []any{alSym("-"), []any{alSym("val->i64"), alSym("cb")}, 5}}, alSym("k"), 8, 16}}}, []any{alSym("if"), []any{alSym("=="), []any{alSym("call"), "rt_equal_bool", alSym("ea"), alSym("eb")}, 0}, []any{alSym("ret"), 0}}, []any{alSym("set!"), alSym("k"), []any{alSym("+"), alSym("k"), 1}}}}}, []any{alSym("ret"), 1}}}}, []any{alSym("ret"), 0}}}}, []any{alSym("ret"), 0}}}, []any{alSym("routine"), "rt_b_equal", []any{[]any{alSym("a"), alSym("val")}, []any{alSym("b"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("ret"), []any{alSym("if"), []any{alSym("!="), []any{alSym("call"), "rt_equal_bool", alSym("a"), alSym("b")}, 0}, []any{alSym("true")}, []any{nil}}}}}
+}
+
+// Returns M4a core string allocation, indexing, concatenation, downcasing, symbol interning, and number/string conversions.
+func xaAirRtCoreStrRoutines() any {
+	return []any{[]any{alSym("routine"), "rt_str_alloc_slow", []any{[]any{alSym("nbytes"), alSym("i64")}, []any{alSym("totb"), alSym("i64")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let*"), []any{[]any{alSym("p"), alSym("i64"), []any{alSym("call"), "rt_alloc", alSym("totb")}}, []any{alSym("pp"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("p")}}}, []any{alSym("store"), alSym("i64"), alSym("pp"), 0, []any{alSym("or"), []any{alSym("shl"), alSym("totb"), 8}, 16}}, []any{alSym("store"), alSym("i64"), alSym("pp"), 8, alSym("nbytes")}, []any{alSym("store"), alSym("i8"), alSym("pp"), []any{alSym("+"), 16, alSym("nbytes")}, []any{alSym("trunc"), alSym("i8"), 0}}, []any{alSym("ret"), []any{alSym("i64->val"), []any{alSym("or"), alSym("p"), 2}}}}}, []any{alSym("routine"), "rt_str_alloc", []any{[]any{alSym("nbytes"), alSym("i64")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("if"), []any{alSym("u>"), []any{alSym("-"), alSym("nbytes"), 1}, 67108863}, []any{alSym("if"), []any{alSym("=="), alSym("nbytes"), 0}, []any{alSym("ret"), []any{alSym("data"), "rt_d_empty"}}, []any{alSym("tailcall"), "rt_prim_oob_val"}}}, []any{alSym("let*"), []any{[]any{alSym("totb"), alSym("i64"), []any{alSym("and"), []any{alSym("+"), alSym("nbytes"), 24}, -8}}, []any{alSym("cur"), alSym("i64"), []any{alSym("hp-get")}}, []any{alSym("lim"), alSym("i64"), []any{alSym("hl-get")}}, []any{alSym("nxt"), alSym("i64"), []any{alSym("+"), alSym("cur"), alSym("totb")}}}, []any{alSym("if"), []any{alSym("and"), []any{alSym("u>="), alSym("nxt"), alSym("cur")}, []any{alSym("u<="), alSym("nxt"), alSym("lim")}}, []any{alSym("progn"), []any{alSym("hp-set"), alSym("nxt")}, []any{alSym("let"), []any{[]any{alSym("pp"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("cur")}}}, []any{alSym("store"), alSym("i64"), alSym("pp"), 0, []any{alSym("or"), []any{alSym("shl"), alSym("totb"), 8}, 16}}, []any{alSym("store"), alSym("i64"), alSym("pp"), 8, alSym("nbytes")}, []any{alSym("store"), alSym("i8"), alSym("pp"), []any{alSym("+"), 16, alSym("nbytes")}, []any{alSym("trunc"), alSym("i8"), 0}}, []any{alSym("ret"), []any{alSym("i64->val"), []any{alSym("or"), alSym("cur"), 2}}}}}, []any{alSym("tailcall"), "rt_str_alloc_slow", alSym("nbytes"), alSym("totb")}}}}, []any{alSym("routine"), "rt_b_string_length", []any{[]any{alSym("s"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let"), []any{[]any{alSym("w"), alSym("i64"), []any{alSym("val->i64"), alSym("s")}}}, []any{alSym("if"), []any{alSym("!="), []any{alSym("and"), alSym("w"), 7}, 2}, []any{alSym("progn"), []any{alSym("call-void"), "rt_err_not_str"}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("ret"), []any{alSym("fix-word"), []any{alSym("shl"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), []any{alSym("-"), alSym("w"), 2}}, 8}, 3}}}}}, []any{alSym("routine"), "rt_b_char_code_at", []any{[]any{alSym("s"), alSym("val")}, []any{alSym("idx"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let"), []any{[]any{alSym("ws"), alSym("i64"), []any{alSym("val->i64"), alSym("s")}}, []any{alSym("wi"), alSym("i64"), []any{alSym("val->i64"), alSym("idx")}}}, []any{alSym("if"), []any{alSym("!="), []any{alSym("and"), alSym("ws"), 7}, 2}, []any{alSym("progn"), []any{alSym("call-void"), "rt_err_not_str"}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("if"), []any{alSym("!="), []any{alSym("and"), alSym("wi"), 7}, 0}, []any{alSym("progn"), []any{alSym("call-void"), "rt_err_not_num"}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("let*"), []any{[]any{alSym("slen"), alSym("i64"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), []any{alSym("-"), alSym("ws"), 2}}, 8}}, []any{alSym("i"), alSym("i64"), []any{alSym("sar"), alSym("wi"), 3}}}, []any{alSym("if"), []any{alSym("<"), alSym("i"), 0}, []any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), alSym("slen")}}}, []any{alSym("if"), []any{alSym("or"), []any{alSym("<"), alSym("i"), 0}, []any{alSym(">="), alSym("i"), alSym("slen")}}, []any{alSym("progn"), []any{alSym("call-void"), "rt_prim_oob"}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("let"), []any{[]any{alSym("b"), alSym("i8"), []any{alSym("load"), alSym("i8"), []any{alSym("i64->ptr"), []any{alSym("-"), alSym("ws"), 2}}, []any{alSym("+"), 16, alSym("i")}}}}, []any{alSym("ret"), []any{alSym("fix-word"), []any{alSym("shl"), []any{alSym("zext"), alSym("i64"), alSym("b")}, 3}}}}}}}, []any{alSym("routine"), "rt_str_append2", []any{[]any{alSym("a"), alSym("val")}, []any{alSym("b"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("let"), []any{[]any{alSym("wa"), alSym("i64"), []any{alSym("val->i64"), alSym("a")}}, []any{alSym("wb"), alSym("i64"), []any{alSym("val->i64"), alSym("b")}}}, []any{alSym("if"), []any{alSym("or"), []any{alSym("!="), []any{alSym("and"), alSym("wa"), 7}, 2}, []any{alSym("!="), []any{alSym("and"), alSym("wb"), 7}, 2}}, []any{alSym("progn"), []any{alSym("call-void"), "rt_err_not_str"}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("let"), []any{[]any{alSym("la"), alSym("i64"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), []any{alSym("-"), alSym("wa"), 2}}, 8}}, []any{alSym("lb"), alSym("i64"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), []any{alSym("-"), alSym("wb"), 2}}, 8}}}, []any{alSym("if"), []any{alSym("=="), alSym("la"), 0}, []any{alSym("ret"), alSym("b")}}, []any{alSym("if"), []any{alSym("=="), alSym("lb"), 0}, []any{alSym("ret"), alSym("a")}}, []any{alSym("let*"), []any{[]any{alSym("out"), alSym("val"), []any{alSym("call"), "rt_str_alloc", []any{alSym("+"), alSym("la"), alSym("lb")}}}, []any{alSym("oo"), alSym("i64"), []any{alSym("-"), []any{alSym("val->i64"), alSym("out")}, 2}}, []any{alSym("oa"), alSym("i64"), []any{alSym("-"), []any{alSym("val->i64"), alSym("a")}, 2}}, []any{alSym("ob"), alSym("i64"), []any{alSym("-"), []any{alSym("val->i64"), alSym("b")}, 2}}}, []any{alSym("if"), []any{alSym("<"), alSym("la"), 64}, []any{alSym("let"), []any{[]any{alSym("da"), alSym("ptr"), []any{alSym("i64->ptr"), []any{alSym("+"), alSym("oo"), 16}}}, []any{alSym("sa"), alSym("ptr"), []any{alSym("i64->ptr"), []any{alSym("+"), alSym("oa"), 16}}}, []any{alSym("k"), alSym("i64"), 0}}, []any{alSym("while"), []any{alSym("<="), []any{alSym("+"), alSym("k"), 8}, alSym("la")}, []any{alSym("store"), alSym("i64"), alSym("da"), alSym("k"), []any{alSym("load"), alSym("i64"), alSym("sa"), alSym("k")}}, []any{alSym("set!"), alSym("k"), []any{alSym("+"), alSym("k"), 8}}}, []any{alSym("while"), []any{alSym("<"), alSym("k"), alSym("la")}, []any{alSym("store"), alSym("i8"), alSym("da"), alSym("k"), []any{alSym("load"), alSym("i8"), alSym("sa"), alSym("k")}}, []any{alSym("set!"), alSym("k"), []any{alSym("+"), alSym("k"), 1}}}}, []any{alSym("memcpy"), []any{alSym("i64->ptr"), []any{alSym("+"), alSym("oo"), 16}}, []any{alSym("i64->ptr"), []any{alSym("+"), alSym("oa"), 16}}, alSym("la")}}, []any{alSym("if"), []any{alSym("<"), alSym("lb"), 64}, []any{alSym("let"), []any{[]any{alSym("db"), alSym("ptr"), []any{alSym("i64->ptr"), []any{alSym("+"), []any{alSym("+"), alSym("oo"), 16}, alSym("la")}}}, []any{alSym("sb"), alSym("ptr"), []any{alSym("i64->ptr"), []any{alSym("+"), alSym("ob"), 16}}}, []any{alSym("k"), alSym("i64"), 0}}, []any{alSym("while"), []any{alSym("<="), []any{alSym("+"), alSym("k"), 8}, alSym("lb")}, []any{alSym("store"), alSym("i64"), alSym("db"), alSym("k"), []any{alSym("load"), alSym("i64"), alSym("sb"), alSym("k")}}, []any{alSym("set!"), alSym("k"), []any{alSym("+"), alSym("k"), 8}}}, []any{alSym("while"), []any{alSym("<"), alSym("k"), alSym("lb")}, []any{alSym("store"), alSym("i8"), alSym("db"), alSym("k"), []any{alSym("load"), alSym("i8"), alSym("sb"), alSym("k")}}, []any{alSym("set!"), alSym("k"), []any{alSym("+"), alSym("k"), 1}}}}, []any{alSym("memcpy"), []any{alSym("i64->ptr"), []any{alSym("+"), []any{alSym("+"), alSym("oo"), 16}, alSym("la")}}, []any{alSym("i64->ptr"), []any{alSym("+"), alSym("ob"), 16}}, alSym("lb")}}, []any{alSym("ret"), alSym("out")}}}}}, []any{alSym("routine"), "rt_b_string_append", []any{[]any{alSym("argc"), alSym("i64")}, []any{alSym("argv"), alSym("ptr")}}, alSym("->"), []any{alSym("val")}, []any{alSym("tailcall"), "rt_variadic_string_append", []any{nil}, alSym("argc"), []any{alSym("ptr->i64"), alSym("argv")}}}, []any{alSym("routine"), "rt_variadic_string_append", []any{[]any{alSym("args"), alSym("val")}, []any{alSym("argc"), alSym("i64")}, []any{alSym("argv"), alSym("i64")}}, alSym("->"), []any{alSym("val")}, []any{alSym("let"), []any{[]any{alSym("av"), alSym("i64"), alSym("argv")}, []any{alSym("tot"), alSym("i64"), 0}, []any{alSym("i"), alSym("i64"), 0}}, []any{alSym("while"), []any{alSym("<"), alSym("i"), alSym("argc")}, []any{alSym("let*"), []any{[]any{alSym("s"), alSym("val"), []any{alSym("call"), "rt_variadic_arg", alSym("args"), alSym("av"), alSym("i")}}, []any{alSym("ws"), alSym("i64"), []any{alSym("val->i64"), alSym("s")}}}, []any{alSym("if"), []any{alSym("!="), []any{alSym("and"), alSym("ws"), 7}, 2}, []any{alSym("progn"), []any{alSym("call-void"), "rt_err_expects", []any{alSym("data"), "rt_d_efs_sapp"}, alSym("ws")}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("set!"), alSym("tot"), []any{alSym("+"), alSym("tot"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), []any{alSym("-"), alSym("ws"), 2}}, 8}}}, []any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), 1}}}}, []any{alSym("if"), []any{alSym("=="), alSym("tot"), 0}, []any{alSym("ret"), []any{alSym("data"), "rt_d_empty"}}}, []any{alSym("let*"), []any{[]any{alSym("out"), alSym("val"), []any{alSym("call"), "rt_str_alloc", alSym("tot")}}, []any{alSym("dst_off"), alSym("i64"), 0}, []any{alSym("j"), alSym("i64"), 0}}, []any{alSym("while"), []any{alSym("<"), alSym("j"), alSym("argc")}, []any{alSym("let*"), []any{[]any{alSym("s"), alSym("val"), []any{alSym("call"), "rt_variadic_arg", alSym("args"), alSym("av"), alSym("j")}}, []any{alSym("os"), alSym("i64"), []any{alSym("-"), []any{alSym("val->i64"), alSym("s")}, 2}}, []any{alSym("slen"), alSym("i64"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("os")}, 8}}, []any{alSym("oo"), alSym("i64"), []any{alSym("-"), []any{alSym("val->i64"), alSym("out")}, 2}}}, []any{alSym("if"), []any{alSym(">"), alSym("slen"), 0}, []any{alSym("if"), []any{alSym("<"), alSym("slen"), 64}, []any{alSym("let"), []any{[]any{alSym("da"), alSym("ptr"), []any{alSym("i64->ptr"), []any{alSym("+"), []any{alSym("+"), alSym("oo"), 16}, alSym("dst_off")}}}, []any{alSym("sa"), alSym("ptr"), []any{alSym("i64->ptr"), []any{alSym("+"), alSym("os"), 16}}}, []any{alSym("k"), alSym("i64"), 0}}, []any{alSym("while"), []any{alSym("<="), []any{alSym("+"), alSym("k"), 8}, alSym("slen")}, []any{alSym("store"), alSym("i64"), alSym("da"), alSym("k"), []any{alSym("load"), alSym("i64"), alSym("sa"), alSym("k")}}, []any{alSym("set!"), alSym("k"), []any{alSym("+"), alSym("k"), 8}}}, []any{alSym("while"), []any{alSym("<"), alSym("k"), alSym("slen")}, []any{alSym("store"), alSym("i8"), alSym("da"), alSym("k"), []any{alSym("load"), alSym("i8"), alSym("sa"), alSym("k")}}, []any{alSym("set!"), alSym("k"), []any{alSym("+"), alSym("k"), 1}}}}, []any{alSym("memcpy"), []any{alSym("i64->ptr"), []any{alSym("+"), []any{alSym("+"), alSym("oo"), 16}, alSym("dst_off")}}, []any{alSym("i64->ptr"), []any{alSym("+"), alSym("os"), 16}}, alSym("slen")}}}, []any{alSym("set!"), alSym("dst_off"), []any{alSym("+"), alSym("dst_off"), alSym("slen")}}, []any{alSym("set!"), alSym("j"), []any{alSym("+"), alSym("j"), 1}}}}, []any{alSym("ret"), alSym("out")}}}}, []any{alSym("routine"), "rt_b_substring", []any{[]any{alSym("s"), alSym("val")}, []any{alSym("start"), alSym("val")}, []any{alSym("end"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("let"), []any{[]any{alSym("ws"), alSym("i64"), []any{alSym("val->i64"), alSym("s")}}, []any{alSym("w1"), alSym("i64"), []any{alSym("val->i64"), alSym("start")}}, []any{alSym("w2"), alSym("i64"), []any{alSym("val->i64"), alSym("end")}}}, []any{alSym("if"), []any{alSym("!="), []any{alSym("and"), alSym("ws"), 7}, 2}, []any{alSym("progn"), []any{alSym("call-void"), "rt_err_not_str"}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("if"), []any{alSym("or"), []any{alSym("!="), []any{alSym("and"), alSym("w1"), 7}, 0}, []any{alSym("!="), []any{alSym("and"), alSym("w2"), 7}, 0}}, []any{alSym("progn"), []any{alSym("call-void"), "rt_err_not_num"}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("let*"), []any{[]any{alSym("slen"), alSym("i64"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), []any{alSym("-"), alSym("ws"), 2}}, 8}}, []any{alSym("si"), alSym("i64"), []any{alSym("sar"), alSym("w1"), 3}}, []any{alSym("ei"), alSym("i64"), []any{alSym("sar"), alSym("w2"), 3}}}, []any{alSym("if"), []any{alSym("<"), alSym("si"), 0}, []any{alSym("set!"), alSym("si"), []any{alSym("+"), alSym("si"), alSym("slen")}}}, []any{alSym("if"), []any{alSym("<"), alSym("si"), 0}, []any{alSym("set!"), alSym("si"), 0}}, []any{alSym("if"), []any{alSym(">"), alSym("si"), alSym("slen")}, []any{alSym("set!"), alSym("si"), alSym("slen")}}, []any{alSym("if"), []any{alSym("<"), alSym("ei"), 0}, []any{alSym("set!"), alSym("ei"), []any{alSym("+"), alSym("ei"), alSym("slen")}}}, []any{alSym("if"), []any{alSym("<"), alSym("ei"), 0}, []any{alSym("set!"), alSym("ei"), 0}}, []any{alSym("if"), []any{alSym(">"), alSym("ei"), alSym("slen")}, []any{alSym("set!"), alSym("ei"), alSym("slen")}}, []any{alSym("let"), []any{[]any{alSym("sub_len"), alSym("i64"), []any{alSym("-"), alSym("ei"), alSym("si")}}}, []any{alSym("if"), []any{alSym("<="), alSym("sub_len"), 0}, []any{alSym("ret"), []any{alSym("data"), "rt_d_empty"}}}, []any{alSym("let*"), []any{[]any{alSym("out"), alSym("val"), []any{alSym("call"), "rt_str_alloc", alSym("sub_len")}}, []any{alSym("oo"), alSym("i64"), []any{alSym("-"), []any{alSym("val->i64"), alSym("out")}, 2}}, []any{alSym("os"), alSym("i64"), []any{alSym("-"), []any{alSym("val->i64"), alSym("s")}, 2}}}, []any{alSym("memcpy"), []any{alSym("i64->ptr"), []any{alSym("+"), alSym("oo"), 16}}, []any{alSym("i64->ptr"), []any{alSym("+"), []any{alSym("+"), alSym("os"), 16}, alSym("si")}}, alSym("sub_len")}, []any{alSym("ret"), alSym("out")}}}}}}, []any{alSym("routine"), "rt_b_string_downcase", []any{[]any{alSym("s"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("let"), []any{[]any{alSym("ws"), alSym("i64"), []any{alSym("val->i64"), alSym("s")}}}, []any{alSym("if"), []any{alSym("!="), []any{alSym("and"), alSym("ws"), 7}, 2}, []any{alSym("progn"), []any{alSym("call-void"), "rt_err_not_str"}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("let"), []any{[]any{alSym("slen"), alSym("i64"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), []any{alSym("-"), alSym("ws"), 2}}, 8}}}, []any{alSym("if"), []any{alSym("=="), alSym("slen"), 0}, []any{alSym("ret"), []any{alSym("data"), "rt_d_empty"}}}, []any{alSym("let"), []any{[]any{alSym("sp"), alSym("ptr"), []any{alSym("i64->ptr"), []any{alSym("+"), []any{alSym("-"), alSym("ws"), 2}, 16}}}, []any{alSym("m80"), alSym("i64"), -9187201950435737472}, []any{alSym("c3f"), alSym("i64"), 4557430888798830399}, []any{alSym("c25"), alSym("i64"), 2676586395008836901}, []any{alSym("has_up"), alSym("i64"), 0}, []any{alSym("si"), alSym("i64"), 0}}, []any{alSym("while"), []any{alSym("<="), []any{alSym("+"), alSym("si"), 8}, alSym("slen")}, []any{alSym("let"), []any{[]any{alSym("w"), alSym("i64"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), []any{alSym("+"), []any{alSym("+"), []any{alSym("-"), alSym("ws"), 2}, 16}, alSym("si")}}, 0}}}, []any{alSym("if"), []any{alSym("=="), []any{alSym("and"), alSym("w"), alSym("m80")}, 0}, []any{alSym("if"), []any{alSym("!="), []any{alSym("and"), []any{alSym("xor"), []any{alSym("+"), alSym("w"), alSym("c3f")}, []any{alSym("+"), alSym("w"), alSym("c25")}}, alSym("m80")}, 0}, []any{alSym("progn"), []any{alSym("set!"), alSym("has_up"), 1}, []any{alSym("break")}}}, []any{alSym("let"), []any{[]any{alSym("e8"), alSym("i64"), []any{alSym("+"), alSym("si"), 8}}, []any{alSym("j"), alSym("i64"), alSym("si")}}, []any{alSym("while"), []any{alSym("<"), alSym("j"), alSym("e8")}, []any{alSym("let"), []any{[]any{alSym("c"), alSym("i64"), []any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i8"), alSym("sp"), alSym("j")}}}}, []any{alSym("if"), []any{alSym("u<"), []any{alSym("-"), alSym("c"), 65}, 26}, []any{alSym("progn"), []any{alSym("set!"), alSym("has_up"), 1}, []any{alSym("break")}}}}, []any{alSym("set!"), alSym("j"), []any{alSym("+"), alSym("j"), 1}}}, []any{alSym("if"), []any{alSym("!="), alSym("has_up"), 0}, []any{alSym("break")}}}}}, []any{alSym("set!"), alSym("si"), []any{alSym("+"), alSym("si"), 8}}}, []any{alSym("if"), []any{alSym("=="), alSym("has_up"), 0}, []any{alSym("while"), []any{alSym("<"), alSym("si"), alSym("slen")}, []any{alSym("let"), []any{[]any{alSym("c"), alSym("i64"), []any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i8"), alSym("sp"), alSym("si")}}}}, []any{alSym("if"), []any{alSym("u<"), []any{alSym("-"), alSym("c"), 65}, 26}, []any{alSym("progn"), []any{alSym("set!"), alSym("has_up"), 1}, []any{alSym("break")}}}}, []any{alSym("set!"), alSym("si"), []any{alSym("+"), alSym("si"), 1}}}}, []any{alSym("if"), []any{alSym("=="), alSym("has_up"), 0}, []any{alSym("ret"), alSym("s")}}}, []any{alSym("let*"), []any{[]any{alSym("out"), alSym("val"), []any{alSym("call"), "rt_str_alloc", alSym("slen")}}, []any{alSym("oo"), alSym("i64"), []any{alSym("+"), []any{alSym("-"), []any{alSym("val->i64"), alSym("out")}, 2}, 16}}, []any{alSym("os"), alSym("i64"), []any{alSym("+"), []any{alSym("-"), []any{alSym("val->i64"), alSym("s")}, 2}, 16}}, []any{alSym("m80"), alSym("i64"), -9187201950435737472}, []any{alSym("c3f"), alSym("i64"), 4557430888798830399}, []any{alSym("c25"), alSym("i64"), 2676586395008836901}, []any{alSym("i"), alSym("i64"), 0}}, []any{alSym("while"), []any{alSym("<="), []any{alSym("+"), alSym("i"), 8}, alSym("slen")}, []any{alSym("let"), []any{[]any{alSym("w"), alSym("i64"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), []any{alSym("+"), alSym("os"), alSym("i")}}, 0}}}, []any{alSym("if"), []any{alSym("=="), []any{alSym("and"), alSym("w"), alSym("m80")}, 0}, []any{alSym("let"), []any{[]any{alSym("up"), alSym("i64"), []any{alSym("and"), []any{alSym("xor"), []any{alSym("+"), alSym("w"), alSym("c3f")}, []any{alSym("+"), alSym("w"), alSym("c25")}}, alSym("m80")}}}, []any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), []any{alSym("+"), alSym("oo"), alSym("i")}}, 0, []any{alSym("or"), alSym("w"), []any{alSym("shr"), alSym("up"), 2}}}}, []any{alSym("let"), []any{[]any{alSym("e8"), alSym("i64"), []any{alSym("+"), alSym("i"), 8}}, []any{alSym("j"), alSym("i64"), alSym("i")}}, []any{alSym("while"), []any{alSym("<"), alSym("j"), alSym("e8")}, []any{alSym("let"), []any{[]any{alSym("c"), alSym("i64"), []any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i8"), []any{alSym("i64->ptr"), alSym("os")}, alSym("j")}}}}, []any{alSym("if"), []any{alSym("u<"), []any{alSym("-"), alSym("c"), 65}, 26}, []any{alSym("set!"), alSym("c"), []any{alSym("+"), alSym("c"), 32}}}, []any{alSym("store"), alSym("i8"), []any{alSym("i64->ptr"), alSym("oo")}, alSym("j"), []any{alSym("trunc"), alSym("i8"), alSym("c")}}, []any{alSym("set!"), alSym("j"), []any{alSym("+"), alSym("j"), 1}}}}}}}, []any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), 8}}}, []any{alSym("while"), []any{alSym("<"), alSym("i"), alSym("slen")}, []any{alSym("let"), []any{[]any{alSym("c"), alSym("i64"), []any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i8"), []any{alSym("i64->ptr"), alSym("os")}, alSym("i")}}}}, []any{alSym("if"), []any{alSym("u<"), []any{alSym("-"), alSym("c"), 65}, 26}, []any{alSym("set!"), alSym("c"), []any{alSym("+"), alSym("c"), 32}}}, []any{alSym("store"), alSym("i8"), []any{alSym("i64->ptr"), alSym("oo")}, alSym("i"), []any{alSym("trunc"), alSym("i8"), alSym("c")}}, []any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), 1}}}}, []any{alSym("ret"), alSym("out")}}}}}, []any{alSym("routine"), "rt_b_string_ref", []any{[]any{alSym("s"), alSym("val")}, []any{alSym("idx"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("let"), []any{[]any{alSym("ws"), alSym("i64"), []any{alSym("val->i64"), alSym("s")}}, []any{alSym("wi"), alSym("i64"), []any{alSym("val->i64"), alSym("idx")}}}, []any{alSym("if"), []any{alSym("!="), []any{alSym("and"), alSym("ws"), 7}, 2}, []any{alSym("progn"), []any{alSym("call-void"), "rt_err_not_str"}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("if"), []any{alSym("!="), []any{alSym("and"), alSym("wi"), 7}, 0}, []any{alSym("progn"), []any{alSym("call-void"), "rt_err_not_num"}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("let*"), []any{[]any{alSym("slen"), alSym("i64"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), []any{alSym("-"), alSym("ws"), 2}}, 8}}, []any{alSym("i"), alSym("i64"), []any{alSym("sar"), alSym("wi"), 3}}}, []any{alSym("if"), []any{alSym("<"), alSym("i"), 0}, []any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), alSym("slen")}}}, []any{alSym("if"), []any{alSym("or"), []any{alSym("<"), alSym("i"), 0}, []any{alSym(">="), alSym("i"), alSym("slen")}}, []any{alSym("progn"), []any{alSym("call-void"), "rt_prim_oob"}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("let*"), []any{[]any{alSym("out"), alSym("val"), []any{alSym("call"), "rt_str_alloc", 1}}, []any{alSym("os"), alSym("i64"), []any{alSym("-"), []any{alSym("val->i64"), alSym("s")}, 2}}, []any{alSym("oo"), alSym("i64"), []any{alSym("-"), []any{alSym("val->i64"), alSym("out")}, 2}}, []any{alSym("b"), alSym("i8"), []any{alSym("load"), alSym("i8"), []any{alSym("i64->ptr"), []any{alSym("+"), alSym("os"), 16}}, alSym("i")}}}, []any{alSym("store"), alSym("i8"), []any{alSym("i64->ptr"), []any{alSym("+"), alSym("oo"), 16}}, 0, alSym("b")}, []any{alSym("ret"), alSym("out")}}}}}, []any{alSym("routine"), "rt_b_char_code", []any{[]any{alSym("s"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let"), []any{[]any{alSym("w"), alSym("i64"), []any{alSym("val->i64"), alSym("s")}}}, []any{alSym("if"), []any{alSym("!="), []any{alSym("and"), alSym("w"), 7}, 2}, []any{alSym("progn"), []any{alSym("call-void"), "rt_err_not_str"}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("let"), []any{[]any{alSym("slen"), alSym("i64"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), []any{alSym("-"), alSym("w"), 2}}, 8}}}, []any{alSym("if"), []any{alSym("<="), alSym("slen"), 0}, []any{alSym("ret"), []any{alSym("i64->val"), 0}}}, []any{alSym("let"), []any{[]any{alSym("b"), alSym("i8"), []any{alSym("load"), alSym("i8"), []any{alSym("i64->ptr"), []any{alSym("-"), alSym("w"), 2}}, 16}}}, []any{alSym("ret"), []any{alSym("fix-word"), []any{alSym("shl"), []any{alSym("zext"), alSym("i64"), alSym("b")}, 3}}}}}}}, []any{alSym("routine"), "rt_b_symbol_to_string", []any{[]any{alSym("sym"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let"), []any{[]any{alSym("w"), alSym("i64"), []any{alSym("val->i64"), alSym("sym")}}}, []any{alSym("if"), []any{alSym("=="), alSym("w"), 7}, []any{alSym("ret"), []any{alSym("data"), "rt_d_nil"}}}, []any{alSym("if"), []any{alSym("=="), alSym("w"), []any{alSym("val->i64"), []any{alSym("true")}}}, []any{alSym("ret"), []any{alSym("data"), "rt_d_t"}}}, []any{alSym("if"), []any{alSym("!="), []any{alSym("and"), alSym("w"), 7}, 3}, []any{alSym("progn"), []any{alSym("call-void"), "rt_err_type"}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("ret"), []any{alSym("load"), alSym("val"), []any{alSym("i64->ptr"), []any{alSym("-"), alSym("w"), 3}}, 8}}}}, []any{alSym("routine"), "rt_b_string_to_symbol", []any{[]any{alSym("s"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("let"), []any{[]any{alSym("ws"), alSym("i64"), []any{alSym("val->i64"), alSym("s")}}}, []any{alSym("if"), []any{alSym("!="), []any{alSym("and"), alSym("ws"), 7}, 2}, []any{alSym("progn"), []any{alSym("call-void"), "rt_err_not_str"}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("let*"), []any{[]any{alSym("os"), alSym("i64"), []any{alSym("-"), alSym("ws"), 2}}, []any{alSym("slen"), alSym("i64"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("os")}, 8}}}, []any{alSym("if"), []any{alSym("=="), alSym("slen"), 1}, []any{alSym("let"), []any{[]any{alSym("c0"), alSym("i64"), []any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i8"), []any{alSym("i64->ptr"), []any{alSym("+"), alSym("os"), 16}}, 0}}}}, []any{alSym("if"), []any{alSym("or"), []any{alSym("=="), alSym("c0"), 116}, []any{alSym("=="), alSym("c0"), 84}}, []any{alSym("let"), []any{[]any{alSym("tv"), alSym("i64"), []any{alSym("val->i64"), []any{alSym("true")}}}}, []any{alSym("if"), []any{alSym("!="), alSym("tv"), 7}, []any{alSym("ret"), []any{alSym("i64->val"), alSym("tv")}}}}}}}, []any{alSym("let"), []any{[]any{alSym("h"), alSym("i64"), -3750763034362895579}, []any{alSym("i"), alSym("i64"), 0}}, []any{alSym("while"), []any{alSym("<"), alSym("i"), alSym("slen")}, []any{alSym("let"), []any{[]any{alSym("c"), alSym("i64"), []any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i8"), []any{alSym("i64->ptr"), []any{alSym("+"), alSym("os"), 16}}, alSym("i")}}}}, []any{alSym("if"), []any{alSym("and"), []any{alSym(">="), alSym("c"), 65}, []any{alSym("<="), alSym("c"), 90}}, []any{alSym("set!"), alSym("c"), []any{alSym("+"), alSym("c"), 32}}}, []any{alSym("set!"), alSym("h"), []any{alSym("*"), []any{alSym("xor"), alSym("h"), alSym("c")}, 1099511628211}}, []any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), 1}}}}, []any{alSym("let"), []any{[]any{alSym("cur"), alSym("i64"), []any{alSym("tc-load"), alSym("weak-sym-head")}}}, []any{alSym("while"), []any{alSym("!="), alSym("cur"), 0}, []any{alSym("if"), []any{alSym("=="), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur")}, 16}, alSym("h")}, []any{alSym("let*"), []any{[]any{alSym("nv"), alSym("val"), []any{alSym("load"), alSym("val"), []any{alSym("i64->ptr"), alSym("cur")}, 8}}, []any{alSym("no"), alSym("i64"), []any{alSym("-"), []any{alSym("val->i64"), alSym("nv")}, 2}}, []any{alSym("nl"), alSym("i64"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("no")}, 8}}}, []any{alSym("if"), []any{alSym("=="), alSym("nl"), alSym("slen")}, []any{alSym("let"), []any{[]any{alSym("eq_p"), alSym("i64"), 1}, []any{alSym("k"), alSym("i64"), 0}}, []any{alSym("while"), []any{alSym("<"), alSym("k"), alSym("slen")}, []any{alSym("let"), []any{[]any{alSym("c1"), alSym("i64"), []any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i8"), []any{alSym("i64->ptr"), []any{alSym("+"), alSym("os"), 16}}, alSym("k")}}}, []any{alSym("c2"), alSym("i64"), []any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i8"), []any{alSym("i64->ptr"), []any{alSym("+"), alSym("no"), 16}}, alSym("k")}}}}, []any{alSym("if"), []any{alSym("and"), []any{alSym(">="), alSym("c1"), 65}, []any{alSym("<="), alSym("c1"), 90}}, []any{alSym("set!"), alSym("c1"), []any{alSym("+"), alSym("c1"), 32}}}, []any{alSym("if"), []any{alSym("!="), alSym("c1"), alSym("c2")}, []any{alSym("progn"), []any{alSym("set!"), alSym("eq_p"), 0}, []any{alSym("break")}}}, []any{alSym("set!"), alSym("k"), []any{alSym("+"), alSym("k"), 1}}}}, []any{alSym("if"), []any{alSym("!="), alSym("eq_p"), 0}, []any{alSym("ret"), []any{alSym("i64->val"), []any{alSym("or"), alSym("cur"), 3}}}}}}}}, []any{alSym("set!"), alSym("cur"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur")}, 24}}}}, []any{alSym("let*"), []any{[]any{alSym("nm"), alSym("val"), []any{alSym("call"), "rt_b_string_downcase", alSym("s")}}, []any{alSym("p"), alSym("i64"), []any{alSym("call"), "rt_alloc", 32}}, []any{alSym("pp"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("p")}}, []any{alSym("head"), alSym("i64"), []any{alSym("tc-load"), alSym("weak-sym-head")}}}, []any{alSym("store"), alSym("i64"), alSym("pp"), 0, 8216}, []any{alSym("store"), alSym("val"), alSym("pp"), 8, alSym("nm")}, []any{alSym("store"), alSym("i64"), alSym("pp"), 16, alSym("h")}, []any{alSym("store"), alSym("i64"), alSym("pp"), 24, alSym("head")}, []any{alSym("tc-store"), alSym("weak-sym-head"), alSym("p")}, []any{alSym("ret"), []any{alSym("i64->val"), []any{alSym("or"), alSym("p"), 3}}}}}}}}, []any{alSym("routine"), "rt_intern_buf", []any{[]any{alSym("buf"), alSym("i64")}, []any{alSym("n"), alSym("i64")}}, alSym("->"), []any{alSym("val")}, []any{alSym("let"), []any{[]any{alSym("s"), alSym("val"), []any{alSym("call"), "rt_str_alloc", alSym("n")}}}, []any{alSym("if"), []any{alSym(">"), alSym("n"), 0}, []any{alSym("let"), []any{[]any{alSym("os"), alSym("i64"), []any{alSym("-"), []any{alSym("val->i64"), alSym("s")}, 2}}}, []any{alSym("memcpy"), []any{alSym("i64->ptr"), []any{alSym("+"), alSym("os"), 16}}, []any{alSym("i64->ptr"), alSym("buf")}, alSym("n")}}}, []any{alSym("tailcall"), "rt_b_string_to_symbol", alSym("s")}}}, []any{alSym("routine"), "rt_b_sym", []any{[]any{alSym("x"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("let"), []any{[]any{alSym("tg"), alSym("i64"), []any{alSym("and"), []any{alSym("val->i64"), alSym("x")}, 7}}}, []any{alSym("if"), []any{alSym("=="), alSym("tg"), 3}, []any{alSym("ret"), alSym("x")}}, []any{alSym("if"), []any{alSym("=="), alSym("tg"), 2}, []any{alSym("tailcall"), "rt_b_string_to_symbol", alSym("x")}}, []any{alSym("call-void"), "rt_err_user"}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("routine"), "rt_b_str", []any{[]any{alSym("x"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("let*"), []any{[]any{alSym("w"), alSym("i64"), []any{alSym("val->i64"), alSym("x")}}, []any{alSym("tg"), alSym("i64"), []any{alSym("and"), alSym("w"), 7}}}, []any{alSym("if"), []any{alSym("=="), alSym("tg"), 2}, []any{alSym("ret"), alSym("x")}}, []any{alSym("if"), []any{alSym("=="), alSym("tg"), 0}, []any{alSym("tailcall"), "rt_b_number_to_string", alSym("x")}}, []any{alSym("if"), []any{alSym("or"), []any{alSym("=="), alSym("tg"), 3}, []any{alSym("=="), alSym("w"), 7}}, []any{alSym("tailcall"), "rt_b_symbol_to_string", alSym("x")}}, []any{alSym("tailcall"), "rt_b_format_sexp", alSym("x")}}}, []any{alSym("routine"), "rt_b_number_to_string", []any{[]any{alSym("n"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("let"), []any{[]any{alSym("w"), alSym("i64"), []any{alSym("val->i64"), alSym("n")}}}, []any{alSym("if"), []any{alSym("!="), []any{alSym("and"), alSym("w"), 7}, 0}, []any{alSym("progn"), []any{alSym("call-void"), "rt_err_not_num"}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("let*"), []any{[]any{alSym("x"), alSym("i64"), []any{alSym("sar"), alSym("w"), 3}}, []any{alSym("neg"), alSym("i64"), []any{alSym("if"), []any{alSym("<"), alSym("x"), 0}, 1, 0}}, []any{alSym("u"), alSym("i64"), []any{alSym("if"), []any{alSym("<"), alSym("x"), 0}, []any{alSym("-"), 0, alSym("x")}, alSym("x")}}, []any{alSym("tmp"), alSym("i64"), alSym("u")}, []any{alSym("nd"), alSym("i64"), 1}}, []any{alSym("while"), []any{alSym("u>="), alSym("tmp"), 10}, []any{alSym("set!"), alSym("nd"), []any{alSym("+"), alSym("nd"), 1}}, []any{alSym("set!"), alSym("tmp"), []any{alSym("udiv"), alSym("tmp"), 10}}}, []any{alSym("let*"), []any{[]any{alSym("tot"), alSym("i64"), []any{alSym("+"), alSym("nd"), alSym("neg")}}, []any{alSym("out"), alSym("val"), []any{alSym("call"), "rt_str_alloc", alSym("tot")}}, []any{alSym("oo"), alSym("i64"), []any{alSym("-"), []any{alSym("val->i64"), alSym("out")}, 2}}, []any{alSym("idx"), alSym("i64"), []any{alSym("-"), alSym("tot"), 1}}}, []any{alSym("while"), []any{alSym("u>="), alSym("u"), 10}, []any{alSym("let"), []any{[]any{alSym("d"), alSym("i64"), []any{alSym("+"), []any{alSym("urem"), alSym("u"), 10}, 48}}}, []any{alSym("store"), alSym("i8"), []any{alSym("i64->ptr"), []any{alSym("+"), alSym("oo"), 16}}, alSym("idx"), []any{alSym("trunc"), alSym("i8"), alSym("d")}}, []any{alSym("set!"), alSym("u"), []any{alSym("udiv"), alSym("u"), 10}}, []any{alSym("set!"), alSym("idx"), []any{alSym("-"), alSym("idx"), 1}}}}, []any{alSym("store"), alSym("i8"), []any{alSym("i64->ptr"), []any{alSym("+"), alSym("oo"), 16}}, alSym("idx"), []any{alSym("trunc"), alSym("i8"), []any{alSym("+"), alSym("u"), 48}}}, []any{alSym("if"), []any{alSym("!="), alSym("neg"), 0}, []any{alSym("store"), alSym("i8"), []any{alSym("i64->ptr"), []any{alSym("+"), alSym("oo"), 16}}, 0, []any{alSym("trunc"), alSym("i8"), 45}}}, []any{alSym("ret"), alSym("out")}}}}}, []any{alSym("routine"), "rt_b_string_to_number", []any{[]any{alSym("s"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let"), []any{[]any{alSym("ws"), alSym("i64"), []any{alSym("val->i64"), alSym("s")}}}, []any{alSym("if"), []any{alSym("!="), []any{alSym("and"), alSym("ws"), 7}, 2}, []any{alSym("progn"), []any{alSym("call-void"), "rt_err_not_str"}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("let*"), []any{[]any{alSym("os"), alSym("i64"), []any{alSym("-"), alSym("ws"), 2}}, []any{alSym("slen"), alSym("i64"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("os")}, 8}}, []any{alSym("i"), alSym("i64"), 0}, []any{alSym("sign"), alSym("i64"), 1}}, []any{alSym("while"), []any{alSym("<"), alSym("i"), alSym("slen")}, []any{alSym("let"), []any{[]any{alSym("c"), alSym("i64"), []any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i8"), []any{alSym("i64->ptr"), []any{alSym("+"), alSym("os"), 16}}, alSym("i")}}}}, []any{alSym("if"), []any{alSym("or"), []any{alSym("=="), alSym("c"), 32}, []any{alSym("=="), alSym("c"), 10}, []any{alSym("=="), alSym("c"), 9}, []any{alSym("=="), alSym("c"), 13}}, []any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), 1}}, []any{alSym("break")}}}}, []any{alSym("if"), []any{alSym("<"), alSym("i"), alSym("slen")}, []any{alSym("let"), []any{[]any{alSym("c"), alSym("i64"), []any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i8"), []any{alSym("i64->ptr"), []any{alSym("+"), alSym("os"), 16}}, alSym("i")}}}}, []any{alSym("if"), []any{alSym("=="), alSym("c"), 45}, []any{alSym("progn"), []any{alSym("set!"), alSym("sign"), -1}, []any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), 1}}}, []any{alSym("if"), []any{alSym("=="), alSym("c"), 43}, []any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), 1}}}}}}, []any{alSym("let"), []any{[]any{alSym("acc"), alSym("i64"), 0}}, []any{alSym("while"), []any{alSym("<"), alSym("i"), alSym("slen")}, []any{alSym("let"), []any{[]any{alSym("d"), alSym("i64"), []any{alSym("-"), []any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i8"), []any{alSym("i64->ptr"), []any{alSym("+"), alSym("os"), 16}}, alSym("i")}}, 48}}}, []any{alSym("if"), []any{alSym("or"), []any{alSym("<"), alSym("d"), 0}, []any{alSym(">"), alSym("d"), 9}}, []any{alSym("break")}}, []any{alSym("set!"), alSym("acc"), []any{alSym("+"), []any{alSym("*"), alSym("acc"), 10}, alSym("d")}}, []any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), 1}}}}, []any{alSym("ret"), []any{alSym("fix-word"), []any{alSym("shl"), []any{alSym("*"), alSym("acc"), alSym("sign")}, 3}}}}}}}, []any{alSym("routine"), "rt_b_int", []any{[]any{alSym("x"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let"), []any{[]any{alSym("tg"), alSym("i64"), []any{alSym("and"), []any{alSym("val->i64"), alSym("x")}, 7}}}, []any{alSym("if"), []any{alSym("=="), alSym("tg"), 0}, []any{alSym("ret"), alSym("x")}}, []any{alSym("if"), []any{alSym("=="), alSym("tg"), 2}, []any{alSym("tailcall"), "rt_b_string_to_number", alSym("x")}}, []any{alSym("call-void"), "rt_err_not_num"}, []any{alSym("ret"), []any{nil}}}}}
+}
+
+// Returns M4a core vector ops, f64 boxing, polymorphic len/at/put stubs, S-exp formatter, print, and error routines.
+func xaAirRtCoreVecIoRoutines() any {
+	return []any{[]any{alSym("routine"), "rt_b_vec", []any{[]any{alSym("argc"), alSym("i64")}, []any{alSym("argv"), alSym("ptr")}}, alSym("->"), []any{alSym("val")}, []any{alSym("if"), []any{alSym("or"), []any{alSym("<"), alSym("argc"), 0}, []any{alSym(">"), alSym("argc"), 33554432}}, []any{alSym("progn"), []any{alSym("call-void"), "rt_prim_oob"}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("let*"), []any{[]any{alSym("av"), alSym("i64"), []any{alSym("ptr->i64"), alSym("argv")}}, []any{alSym("totb"), alSym("i64"), []any{alSym("+"), 16, []any{alSym("*"), alSym("argc"), 8}}}, []any{alSym("p"), alSym("i64"), []any{alSym("call"), "rt_alloc", alSym("totb")}}, []any{alSym("pp"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("p")}}}, []any{alSym("store"), alSym("i64"), alSym("pp"), 0, []any{alSym("or"), []any{alSym("shl"), alSym("totb"), 8}, 104}}, []any{alSym("store"), alSym("i64"), alSym("pp"), 8, alSym("argc")}, []any{alSym("if"), []any{alSym(">"), alSym("argc"), 0}, []any{alSym("memcpy"), []any{alSym("i64->ptr"), []any{alSym("+"), alSym("p"), 16}}, []any{alSym("i64->ptr"), alSym("av")}, []any{alSym("*"), alSym("argc"), 8}}}, []any{alSym("ret"), []any{alSym("i64->val"), []any{alSym("or"), alSym("p"), 5}}}}}, []any{alSym("routine"), "rt_b_vec_len", []any{[]any{alSym("v"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let"), []any{[]any{alSym("w"), alSym("i64"), []any{alSym("val->i64"), alSym("v")}}}, []any{alSym("if"), []any{alSym("!="), []any{alSym("and"), alSym("w"), 7}, 5}, []any{alSym("progn"), []any{alSym("call-void"), "rt_prim_oob"}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("let*"), []any{[]any{alSym("hdr"), alSym("i64"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), []any{alSym("-"), alSym("w"), 5}}, 0}}, []any{alSym("sub"), alSym("i64"), []any{alSym("and"), alSym("hdr"), 248}}}, []any{alSym("if"), []any{alSym("or"), []any{alSym("=="), alSym("sub"), 120}, []any{alSym("=="), alSym("sub"), 152}}, []any{alSym("ret"), []any{alSym("fix-word"), []any{alSym("-"), []any{alSym("shr"), alSym("hdr"), 8}, 8}}}}, []any{alSym("if"), []any{alSym("!="), alSym("sub"), 104}, []any{alSym("progn"), []any{alSym("call-void"), "rt_prim_oob"}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("ret"), []any{alSym("fix-word"), []any{alSym("shl"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), []any{alSym("-"), alSym("w"), 5}}, 8}, 3}}}}}}, []any{alSym("routine"), "rt_f64_box", []any{[]any{alSym("x"), alSym("f64")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let*"), []any{[]any{alSym("cur"), alSym("i64"), []any{alSym("hp-get")}}, []any{alSym("lim"), alSym("i64"), []any{alSym("hl-get")}}, []any{alSym("nxt"), alSym("i64"), []any{alSym("+"), alSym("cur"), 16}}}, []any{alSym("if"), []any{alSym("and"), []any{alSym("u>="), alSym("nxt"), alSym("cur")}, []any{alSym("u<="), alSym("nxt"), alSym("lim")}}, []any{alSym("progn"), []any{alSym("hp-set"), alSym("nxt")}, []any{alSym("let"), []any{[]any{alSym("pp"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("cur")}}}, []any{alSym("store"), alSym("i64"), alSym("pp"), 0, 4312}, []any{alSym("store"), alSym("f64"), alSym("pp"), 8, alSym("x")}, []any{alSym("ret"), []any{alSym("i64->val"), []any{alSym("or"), alSym("cur"), 5}}}}}, []any{alSym("tailcall"), "rt_f64_box_slow", alSym("x")}}}}, []any{alSym("routine"), "rt_f64_box_slow", []any{[]any{alSym("x"), alSym("f64")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let*"), []any{[]any{alSym("bits"), alSym("i64"), []any{alSym("f64->bits"), alSym("x")}}, []any{alSym("p"), alSym("i64"), []any{alSym("call"), "rt_alloc", 16}}, []any{alSym("pp"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("p")}}}, []any{alSym("store"), alSym("i64"), alSym("pp"), 0, 4312}, []any{alSym("store"), alSym("i64"), alSym("pp"), 8, alSym("bits")}, []any{alSym("ret"), []any{alSym("i64->val"), []any{alSym("or"), alSym("p"), 5}}}}}, []any{alSym("routine"), "rt_b_vec_ref", []any{[]any{alSym("v"), alSym("val")}, []any{alSym("idx"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let"), []any{[]any{alSym("wv"), alSym("i64"), []any{alSym("val->i64"), alSym("v")}}, []any{alSym("wi"), alSym("i64"), []any{alSym("val->i64"), alSym("idx")}}}, []any{alSym("if"), []any{alSym("!="), []any{alSym("and"), alSym("wv"), 7}, 5}, []any{alSym("progn"), []any{alSym("call-void"), "rt_err_expects", []any{alSym("data"), "rt_d_ef_vref"}, alSym("wv")}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("let"), []any{[]any{alSym("sub"), alSym("i64"), []any{alSym("and"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), []any{alSym("-"), alSym("wv"), 5}}, 0}, 248}}}, []any{alSym("if"), []any{alSym("=="), alSym("sub"), 120}, []any{alSym("tailcall"), "rt_vec_ref_raw", alSym("v"), alSym("idx"), 0}}, []any{alSym("if"), []any{alSym("=="), alSym("sub"), 152}, []any{alSym("tailcall"), "rt_vec_ref_raw", alSym("v"), alSym("idx"), 1}}, []any{alSym("if"), []any{alSym("!="), alSym("sub"), 104}, []any{alSym("progn"), []any{alSym("call-void"), "rt_err_expects", []any{alSym("data"), "rt_d_ef_vref"}, alSym("wv")}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("if"), []any{alSym("!="), []any{alSym("and"), alSym("wi"), 7}, 0}, []any{alSym("progn"), []any{alSym("call-void"), "rt_prim_oob"}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("let*"), []any{[]any{alSym("n"), alSym("i64"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), []any{alSym("-"), alSym("wv"), 5}}, 8}}, []any{alSym("i"), alSym("i64"), []any{alSym("sar"), alSym("wi"), 3}}}, []any{alSym("if"), []any{alSym("<"), alSym("i"), 0}, []any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), alSym("n")}}}, []any{alSym("if"), []any{alSym("or"), []any{alSym("<"), alSym("i"), 0}, []any{alSym(">="), alSym("i"), alSym("n")}}, []any{alSym("progn"), []any{alSym("call-void"), "rt_prim_oob"}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("ret"), []any{alSym("loadx"), alSym("val"), []any{alSym("i64->ptr"), []any{alSym("-"), alSym("wv"), 5}}, alSym("i"), 8, 16}}}}}}, []any{alSym("routine"), "rt_vec_ref_raw", []any{[]any{alSym("col"), alSym("val")}, []any{alSym("idx"), alSym("val")}, []any{alSym("is_i64"), alSym("i64")}}, alSym("->"), []any{alSym("val")}, []any{alSym("let*"), []any{[]any{alSym("oc"), alSym("i64"), []any{alSym("-"), []any{alSym("val->i64"), alSym("col")}, 5}}, []any{alSym("hdr"), alSym("i64"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("oc")}, 0}}, []any{alSym("n"), alSym("i64"), []any{alSym("shr"), []any{alSym("-"), []any{alSym("shr"), alSym("hdr"), 8}, 8}, 3}}, []any{alSym("wi"), alSym("i64"), []any{alSym("val->i64"), alSym("idx")}}, []any{alSym("i"), alSym("i64"), []any{alSym("sar"), alSym("wi"), 3}}}, []any{alSym("if"), []any{alSym("!="), []any{alSym("and"), alSym("wi"), 7}, 0}, []any{alSym("progn"), []any{alSym("call-void"), "rt_prim_oob"}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("if"), []any{alSym("<"), alSym("i"), 0}, []any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), alSym("n")}}}, []any{alSym("if"), []any{alSym("or"), []any{alSym("<"), alSym("i"), 0}, []any{alSym(">="), alSym("i"), alSym("n")}}, []any{alSym("progn"), []any{alSym("call-void"), "rt_prim_oob"}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("if"), []any{alSym("=="), alSym("i"), 0}, []any{alSym("ret"), []any{alSym("load"), alSym("val"), []any{alSym("i64->ptr"), alSym("oc")}, 8}}}, []any{alSym("if"), []any{alSym("!="), alSym("is_i64"), 0}, []any{alSym("tailcall"), "rt_i64_to_val", []any{alSym("loadx"), alSym("i64"), []any{alSym("i64->ptr"), alSym("oc")}, alSym("i"), 8, 8}}, []any{alSym("tailcall"), "rt_f64_box", []any{alSym("loadx"), alSym("f64"), []any{alSym("i64->ptr"), alSym("oc")}, alSym("i"), 8, 8}}}}}, []any{alSym("routine"), "rt_b_vec_set", []any{[]any{alSym("v"), alSym("val")}, []any{alSym("idx"), alSym("val")}, []any{alSym("val_v"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("let"), []any{[]any{alSym("wv"), alSym("i64"), []any{alSym("val->i64"), alSym("v")}}, []any{alSym("wi"), alSym("i64"), []any{alSym("val->i64"), alSym("idx")}}}, []any{alSym("if"), []any{alSym("!="), []any{alSym("and"), alSym("wv"), 7}, 5}, []any{alSym("progn"), []any{alSym("call-void"), "rt_err_expects", []any{alSym("data"), "rt_d_ef_vset"}, alSym("wv")}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("if"), []any{alSym("!="), []any{alSym("and"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), []any{alSym("-"), alSym("wv"), 5}}, 0}, 248}, 104}, []any{alSym("progn"), []any{alSym("call-void"), "rt_err_expects", []any{alSym("data"), "rt_d_ef_vset"}, alSym("wv")}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("if"), []any{alSym("!="), []any{alSym("and"), alSym("wi"), 7}, 0}, []any{alSym("progn"), []any{alSym("call-void"), "rt_prim_oob"}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("let*"), []any{[]any{alSym("n"), alSym("i64"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), []any{alSym("-"), alSym("wv"), 5}}, 8}}, []any{alSym("i"), alSym("i64"), []any{alSym("sar"), alSym("wi"), 3}}}, []any{alSym("if"), []any{alSym("<"), alSym("i"), 0}, []any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), alSym("n")}}}, []any{alSym("if"), []any{alSym("or"), []any{alSym("<"), alSym("i"), 0}, []any{alSym(">="), alSym("i"), alSym("n")}}, []any{alSym("progn"), []any{alSym("call-void"), "rt_prim_oob"}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("let*"), []any{[]any{alSym("totb"), alSym("i64"), []any{alSym("+"), 16, []any{alSym("*"), alSym("n"), 8}}}, []any{alSym("p"), alSym("i64"), []any{alSym("call"), "rt_alloc", alSym("totb")}}, []any{alSym("ov"), alSym("i64"), []any{alSym("-"), []any{alSym("val->i64"), alSym("v")}, 5}}}, []any{alSym("memcpy"), []any{alSym("i64->ptr"), alSym("p")}, []any{alSym("i64->ptr"), alSym("ov")}, alSym("totb")}, []any{alSym("storex"), alSym("val"), []any{alSym("i64->ptr"), alSym("p")}, alSym("i"), 8, 16, alSym("val_v")}, []any{alSym("ret"), []any{alSym("i64->val"), []any{alSym("or"), alSym("p"), 5}}}}}}}, []any{alSym("routine"), "rt_b_len", []any{[]any{alSym("v"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("let*"), []any{[]any{alSym("w"), alSym("i64"), []any{alSym("val->i64"), alSym("v")}}, []any{alSym("tg"), alSym("i64"), []any{alSym("and"), alSym("w"), 7}}}, []any{alSym("if"), []any{alSym("=="), alSym("w"), 7}, []any{alSym("ret"), []any{alSym("i64->val"), 0}}}, []any{alSym("if"), []any{alSym("=="), alSym("tg"), 2}, []any{alSym("tailcall"), "rt_b_string_length", alSym("v")}}, []any{alSym("if"), []any{alSym("=="), alSym("tg"), 1}, []any{alSym("tailcall"), "rt_b_length", alSym("v")}}, []any{alSym("if"), []any{alSym("=="), alSym("tg"), 5}, []any{alSym("let"), []any{[]any{alSym("sub"), alSym("i64"), []any{alSym("and"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), []any{alSym("-"), alSym("w"), 5}}, 0}, 248}}}, []any{alSym("if"), []any{alSym("or"), []any{alSym("=="), alSym("sub"), 104}, []any{alSym("=="), alSym("sub"), 120}, []any{alSym("=="), alSym("sub"), 152}}, []any{alSym("tailcall"), "rt_b_vec_len", alSym("v")}}}}, []any{alSym("call-void"), "rt_err_len_type", alSym("v")}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("routine"), "rt_b_at", []any{[]any{alSym("col"), alSym("val")}, []any{alSym("idx"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("let*"), []any{[]any{alSym("w"), alSym("i64"), []any{alSym("val->i64"), alSym("col")}}, []any{alSym("tg"), alSym("i64"), []any{alSym("and"), alSym("w"), 7}}}, []any{alSym("if"), []any{alSym("=="), alSym("tg"), 2}, []any{alSym("tailcall"), "rt_b_char_code_at", alSym("col"), alSym("idx")}}, []any{alSym("if"), []any{alSym("or"), []any{alSym("=="), alSym("tg"), 1}, []any{alSym("=="), alSym("w"), 7}}, []any{alSym("tailcall"), "rt_b_nth", alSym("idx"), alSym("col")}}, []any{alSym("if"), []any{alSym("=="), alSym("tg"), 5}, []any{alSym("let"), []any{[]any{alSym("sub"), alSym("i64"), []any{alSym("and"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), []any{alSym("-"), alSym("w"), 5}}, 0}, 248}}}, []any{alSym("if"), []any{alSym("or"), []any{alSym("=="), alSym("sub"), 104}, []any{alSym("=="), alSym("sub"), 120}, []any{alSym("=="), alSym("sub"), 152}}, []any{alSym("tailcall"), "rt_b_vec_ref", alSym("col"), alSym("idx")}}}}, []any{alSym("call-void"), "rt_err_user"}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("routine"), "rt_b_put", []any{[]any{alSym("col"), alSym("val")}, []any{alSym("k"), alSym("val")}, []any{alSym("v"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("let*"), []any{[]any{alSym("w"), alSym("i64"), []any{alSym("val->i64"), alSym("col")}}, []any{alSym("tg"), alSym("i64"), []any{alSym("and"), alSym("w"), 7}}}, []any{alSym("if"), []any{alSym("=="), alSym("tg"), 5}, []any{alSym("let"), []any{[]any{alSym("sub"), alSym("i64"), []any{alSym("and"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), []any{alSym("-"), alSym("w"), 5}}, 0}, 248}}}, []any{alSym("if"), []any{alSym("=="), alSym("sub"), 104}, []any{alSym("tailcall"), "rt_b_vec_set", alSym("col"), alSym("k"), alSym("v")}}}}, []any{alSym("call-void"), "rt_err_not_vec"}, []any{alSym("ret"), []any{nil}}}}, []any{alSym("routine"), "rt_quote_str", []any{[]any{alSym("s"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("let*"), []any{[]any{alSym("os0"), alSym("i64"), []any{alSym("-"), []any{alSym("val->i64"), alSym("s")}, 2}}, []any{alSym("slen"), alSym("i64"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("os0")}, 8}}, []any{alSym("extra"), alSym("i64"), 2}, []any{alSym("i"), alSym("i64"), 0}}, []any{alSym("while"), []any{alSym("<"), alSym("i"), alSym("slen")}, []any{alSym("let"), []any{[]any{alSym("c"), alSym("i64"), []any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i8"), []any{alSym("i64->ptr"), []any{alSym("+"), alSym("os0"), 16}}, alSym("i")}}}}, []any{alSym("if"), []any{alSym("or"), []any{alSym("=="), alSym("c"), 34}, []any{alSym("=="), alSym("c"), 92}}, []any{alSym("set!"), alSym("extra"), []any{alSym("+"), alSym("extra"), 1}}}, []any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), 1}}}}, []any{alSym("let*"), []any{[]any{alSym("out"), alSym("val"), []any{alSym("call"), "rt_str_alloc", []any{alSym("+"), alSym("slen"), alSym("extra")}}}, []any{alSym("oo"), alSym("i64"), []any{alSym("-"), []any{alSym("val->i64"), alSym("out")}, 2}}, []any{alSym("os"), alSym("i64"), []any{alSym("-"), []any{alSym("val->i64"), alSym("s")}, 2}}, []any{alSym("wp"), alSym("i64"), 1}, []any{alSym("j"), alSym("i64"), 0}}, []any{alSym("store"), alSym("i8"), []any{alSym("i64->ptr"), []any{alSym("+"), alSym("oo"), 16}}, 0, []any{alSym("trunc"), alSym("i8"), 34}}, []any{alSym("while"), []any{alSym("<"), alSym("j"), alSym("slen")}, []any{alSym("let"), []any{[]any{alSym("c"), alSym("i64"), []any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i8"), []any{alSym("i64->ptr"), []any{alSym("+"), alSym("os"), 16}}, alSym("j")}}}}, []any{alSym("if"), []any{alSym("or"), []any{alSym("=="), alSym("c"), 34}, []any{alSym("=="), alSym("c"), 92}}, []any{alSym("progn"), []any{alSym("store"), alSym("i8"), []any{alSym("i64->ptr"), []any{alSym("+"), alSym("oo"), 16}}, alSym("wp"), []any{alSym("trunc"), alSym("i8"), 92}}, []any{alSym("set!"), alSym("wp"), []any{alSym("+"), alSym("wp"), 1}}}}, []any{alSym("store"), alSym("i8"), []any{alSym("i64->ptr"), []any{alSym("+"), alSym("oo"), 16}}, alSym("wp"), []any{alSym("trunc"), alSym("i8"), alSym("c")}}, []any{alSym("set!"), alSym("wp"), []any{alSym("+"), alSym("wp"), 1}}, []any{alSym("set!"), alSym("j"), []any{alSym("+"), alSym("j"), 1}}}}, []any{alSym("store"), alSym("i8"), []any{alSym("i64->ptr"), []any{alSym("+"), alSym("oo"), 16}}, alSym("wp"), []any{alSym("trunc"), alSym("i8"), 34}}, []any{alSym("ret"), alSym("out")}}}}, []any{alSym("routine"), "rt_b_format_sexp", []any{[]any{alSym("x"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("let*"), []any{[]any{alSym("w"), alSym("i64"), []any{alSym("val->i64"), alSym("x")}}, []any{alSym("tg"), alSym("i64"), []any{alSym("and"), alSym("w"), 7}}}, []any{alSym("if"), []any{alSym("=="), alSym("w"), 7}, []any{alSym("ret"), []any{alSym("data"), "rt_d_nil"}}}, []any{alSym("if"), []any{alSym("=="), alSym("w"), []any{alSym("val->i64"), []any{alSym("true")}}}, []any{alSym("ret"), []any{alSym("data"), "rt_d_t"}}}, []any{alSym("if"), []any{alSym("=="), alSym("tg"), 0}, []any{alSym("tailcall"), "rt_b_number_to_string", alSym("x")}}, []any{alSym("if"), []any{alSym("=="), alSym("tg"), 2}, []any{alSym("tailcall"), "rt_quote_str", alSym("x")}}, []any{alSym("if"), []any{alSym("=="), alSym("tg"), 3}, []any{alSym("tailcall"), "rt_b_symbol_to_string", alSym("x")}}, []any{alSym("if"), []any{alSym("=="), alSym("tg"), 4}, []any{alSym("ret"), []any{alSym("data"), "rt_d_clo_str"}}}, []any{alSym("if"), []any{alSym("=="), alSym("tg"), 6}, []any{alSym("ret"), []any{alSym("data"), "rt_d_big_str"}}}, []any{alSym("if"), []any{alSym("=="), alSym("tg"), 1}, []any{alSym("let*"), []any{[]any{alSym("hd"), alSym("val"), []any{alSym("call"), "rt_b_car", alSym("x")}}, []any{alSym("hs"), alSym("val"), []any{alSym("call"), "rt_b_format_sexp", alSym("hd")}}, []any{alSym("acc"), alSym("val"), []any{alSym("call"), "rt_str_append2", []any{alSym("data"), "rt_d_lparen"}, alSym("hs")}}, []any{alSym("cur"), alSym("val"), []any{alSym("call"), "rt_b_cdr", alSym("x")}}}, []any{alSym("while"), []any{alSym("=="), []any{alSym("and"), []any{alSym("val->i64"), alSym("cur")}, 7}, 1}, []any{alSym("let*"), []any{[]any{alSym("eh"), alSym("val"), []any{alSym("call"), "rt_b_car", alSym("cur")}}, []any{alSym("es"), alSym("val"), []any{alSym("call"), "rt_b_format_sexp", alSym("eh")}}, []any{alSym("sp"), alSym("val"), []any{alSym("call"), "rt_str_append2", alSym("acc"), []any{alSym("data"), "rt_d_sp"}}}}, []any{alSym("set!"), alSym("acc"), []any{alSym("call"), "rt_str_append2", alSym("sp"), alSym("es")}}, []any{alSym("set!"), alSym("cur"), []any{alSym("call"), "rt_b_cdr", alSym("cur")}}}}, []any{alSym("if"), []any{alSym("!="), []any{alSym("val->i64"), alSym("cur")}, 7}, []any{alSym("let*"), []any{[]any{alSym("ds"), alSym("val"), []any{alSym("call"), "rt_str_append2", alSym("acc"), []any{alSym("data"), "rt_d_dot"}}}, []any{alSym("ts"), alSym("val"), []any{alSym("call"), "rt_b_format_sexp", alSym("cur")}}}, []any{alSym("set!"), alSym("acc"), []any{alSym("call"), "rt_str_append2", alSym("ds"), alSym("ts")}}}}, []any{alSym("tailcall"), "rt_str_append2", alSym("acc"), []any{alSym("data"), "rt_d_rparen"}}}}, []any{alSym("if"), []any{alSym("=="), alSym("tg"), 5}, []any{alSym("let"), []any{[]any{alSym("sub"), alSym("i64"), []any{alSym("and"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), []any{alSym("-"), alSym("w"), 5}}, 0}, 248}}}, []any{alSym("if"), []any{alSym("=="), alSym("sub"), 216}, []any{alSym("ret"), []any{alSym("data"), "rt_d_f64_str"}}}, []any{alSym("if"), []any{alSym("=="), alSym("sub"), 104}, []any{alSym("let"), []any{[]any{alSym("n"), alSym("i64"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), []any{alSym("-"), alSym("w"), 5}}, 8}}, []any{alSym("acc"), alSym("val"), []any{alSym("data"), "rt_d_vec_open"}}, []any{alSym("i"), alSym("i64"), 0}}, []any{alSym("while"), []any{alSym("<"), alSym("i"), alSym("n")}, []any{alSym("if"), []any{alSym(">"), alSym("i"), 0}, []any{alSym("set!"), alSym("acc"), []any{alSym("call"), "rt_str_append2", alSym("acc"), []any{alSym("data"), "rt_d_sp"}}}}, []any{alSym("let*"), []any{[]any{alSym("el"), alSym("val"), []any{alSym("loadx"), alSym("val"), []any{alSym("i64->ptr"), []any{alSym("-"), []any{alSym("val->i64"), alSym("x")}, 5}}, alSym("i"), 8, 16}}, []any{alSym("es"), alSym("val"), []any{alSym("call"), "rt_b_format_sexp", alSym("el")}}}, []any{alSym("set!"), alSym("acc"), []any{alSym("call"), "rt_str_append2", alSym("acc"), alSym("es")}}, []any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), 1}}}}, []any{alSym("tailcall"), "rt_str_append2", alSym("acc"), []any{alSym("data"), "rt_d_rparen"}}}}}}, []any{alSym("ret"), []any{alSym("data"), "rt_d_obj_str"}}}}, []any{alSym("routine"), "rt_print_fd", []any{[]any{alSym("fd"), alSym("i64")}, []any{alSym("argc"), alSym("i64")}, []any{alSym("argv"), alSym("ptr")}}, alSym("->"), []any{alSym("val")}, []any{alSym("let"), []any{[]any{alSym("av"), alSym("i64"), []any{alSym("ptr->i64"), alSym("argv")}}, []any{alSym("last"), alSym("val"), []any{nil}}, []any{alSym("i"), alSym("i64"), 0}}, []any{alSym("while"), []any{alSym("<"), alSym("i"), alSym("argc")}, []any{alSym("if"), []any{alSym(">"), alSym("i"), 0}, []any{alSym("call-void"), "rt_write_cstr", alSym("fd"), []any{alSym("data"), "rt_d_sp"}}}, []any{alSym("let"), []any{[]any{alSym("arg"), alSym("val"), []any{alSym("loadx"), alSym("val"), []any{alSym("i64->ptr"), alSym("av")}, alSym("i"), 8, 0}}}, []any{alSym("set!"), alSym("last"), alSym("arg")}, []any{alSym("if"), []any{alSym("=="), []any{alSym("and"), []any{alSym("val->i64"), alSym("arg")}, 7}, 2}, []any{alSym("call-void"), "rt_write_cstr", alSym("fd"), alSym("arg")}, []any{alSym("let"), []any{[]any{alSym("s"), alSym("val"), []any{alSym("call"), "rt_b_format_sexp", alSym("arg")}}}, []any{alSym("call-void"), "rt_write_cstr", alSym("fd"), alSym("s")}}}, []any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), 1}}}}, []any{alSym("call-void"), "rt_write_cstr", alSym("fd"), []any{alSym("data"), "rt_d_nl"}}, []any{alSym("ret"), alSym("last")}}}, []any{alSym("routine"), "rt_b_print", []any{[]any{alSym("argc"), alSym("i64")}, []any{alSym("argv"), alSym("ptr")}}, alSym("->"), []any{alSym("val")}, []any{alSym("tailcall"), "rt_print_fd", 1, alSym("argc"), alSym("argv")}}, []any{alSym("routine"), "rt_b_print_err", []any{[]any{alSym("argc"), alSym("i64")}, []any{alSym("argv"), alSym("ptr")}}, alSym("->"), []any{alSym("val")}, []any{alSym("tailcall"), "rt_print_fd", 2, alSym("argc"), alSym("argv")}}, []any{alSym("routine"), "rt_b_error", []any{[]any{alSym("argc"), alSym("i64")}, []any{alSym("argv"), alSym("ptr")}}, alSym("->"), nil, []any{alSym("attrs"), alSym("noguard"), alSym("noreturn")}, []any{alSym("let"), []any{[]any{alSym("av"), alSym("i64"), []any{alSym("ptr->i64"), alSym("argv")}}, []any{alSym("i"), alSym("i64"), 0}}, []any{alSym("call-void"), "rt_write_cstr", 2, []any{alSym("data"), "rt_d_err_pfx"}}, []any{alSym("while"), []any{alSym("<"), alSym("i"), alSym("argc")}, []any{alSym("if"), []any{alSym(">"), alSym("i"), 0}, []any{alSym("call-void"), "rt_write_cstr", 2, []any{alSym("data"), "rt_d_sp"}}}, []any{alSym("let"), []any{[]any{alSym("arg"), alSym("val"), []any{alSym("loadx"), alSym("val"), []any{alSym("i64->ptr"), alSym("av")}, alSym("i"), 8, 0}}}, []any{alSym("if"), []any{alSym("=="), []any{alSym("and"), []any{alSym("val->i64"), alSym("arg")}, 7}, 2}, []any{alSym("call-void"), "rt_write_cstr", 2, alSym("arg")}, []any{alSym("let"), []any{[]any{alSym("s"), alSym("val"), []any{alSym("call"), "rt_b_format_sexp", alSym("arg")}}}, []any{alSym("call-void"), "rt_write_cstr", 2, alSym("s")}}}, []any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), 1}}}}, []any{alSym("call-void"), "rt_write_cstr", 2, []any{alSym("data"), "rt_d_nl"}}, []any{alSym("call-void"), "rt_print_backtrace"}, []any{alSym("sys-void"), alSym("exit_group"), 1}, []any{alSym("ret")}}}}
+}
+
+// Concatenates all six M4a core portable runtime routine groups in canonical order.
+func xaAirRtCoreRoutines() any {
+	__th_1 := xaAirRtCoreVecIoRoutines()
+	__th_2 := xaAppendFast(xaAirRtCoreStrRoutines(), __th_1)
+	__th_3 := xaAppendFast(xaAirRtCoreListRoutines(), __th_2)
+	__th_4 := xaAppendFast(xaAirRtCoreNumRoutines(), __th_3)
+	__th_5 := xaAppendFast(xaAirRtCoreGcRoutines(), __th_4)
+	return xaAppendFast(xaAirRtCoreIoErrRoutines(), __th_5)
+}
+
+// Lowers the standalone M4a core runtime module (xa_rt_core) for a given target architecture.
+func xaAirRtCoreMod(target any) any {
+	forms := xaAppendFast(xaAirRtCoreData(), xaAirRtCoreRoutines())
+	return xaAirRtLowerMod("xa_rt_core", forms, target)
+}
+
+// Identifies runtime builtins using the variadic ABI (arity = -1) in the function-label table.
+func xaAirRtVariadicRtP(nm any) any {
+	return (alEqual(nm, "rt_b_vec") || alEqual(nm, "rt_b_list") || alEqual(nm, "rt_b_append") || alEqual(nm, "rt_b_string_append") || alEqual(nm, "rt_b_print") || alEqual(nm, "rt_b_print_err") || alEqual(nm, "rt_b_error") || alEqual(nm, "rt_b_add") || alEqual(nm, "rt_b_sub") || alEqual(nm, "rt_b_mul") || alEqual(nm, "rt_b_funcall") || alEqual(nm, "rt_b_apply") || alEqual(nm, "rt_b_fx_sub_v") || alEqual(nm, "rt_b_xa_jit_sandbox") || alEqual(nm, "rt_b_xa_jit_sandbox_stats") || alEqual(nm, "rt_b_xa_jit_sandbox_isolated"))
+}
+
+// Registers any extra (entry alias ...) labels from a routine's attributes into the label map.
+func xaAirRtRegEntryAliases(aliases any, arity any, acc any) any {
+	if (aliases == nil) {
+		return acc
+	} else {
+		it := alHead(aliases)
+		if (pairp(it) && alEqual(alStr(alHead(it)), "entry")) {
+			return xaAirRtRegEntryAliases(alTail(aliases), arity, xaAirRtRegEntryNames(alTail(it), arity, acc))
+		} else {
+			return xaAirRtRegEntryAliases(alTail(aliases), arity, acc)
+		}
+	}
+}
+
+// Inserts each entry-alias symbol into the (label nil arity) dispatch map.
+func xaAirRtRegEntryNames(names any, arity any, acc any) any {
+	if (names == nil) {
+		return acc
+	} else {
+		s := alStr(alHead(names))
+		return xaAirRtRegEntryNames(alTail(names), arity, xaSbPut(s, []any{s, nil, arity}, acc))
+	}
+}
+
+// Builds the runtime function-label map (name -> (label nil arity)) from lowered AIR-L functions.
+func xaAirRtBuildFnLblLoop(fns any, acc any) any {
+	if (fns == nil) {
+		return acc
+	} else {
+		fn := alHead(fns)
+		nm := xaAirFnName(fn)
+		arity := func() any { if alTruthy(xaAirRtVariadicRtP(nm)) { return -1 }; return xaListLen(xaAirFnParams(fn)) }()
+		__th_1 := acc
+		__th_2 := xaSbPut(nm, []any{nm, nil, arity}, __th_1)
+		__th_3 := xaAirRtRegEntryAliases(xaAirFnAttrs(fn), arity, __th_2)
+		return xaAirRtBuildFnLblLoop(alTail(fns), __th_3)
+	}
+}
+
+// Returns the function-label map for the M4a core runtime plus the hand-assembled rt_gc_entry trampoline.
+func xaAirRtCoreFnLblMap() any {
+	m0 := xaAirRtBuildFnLblLoop(xaAirModFuncs(xaAirRtCoreMod("x86-64")), map[any]any{})
+	return xaSbPut("rt_gc_entry", []any{"rt_gc_entry", nil, 0}, m0)
+}
+
+// Assembles and merges all static data and layered routines across core, W1 (num/data/sys), and W2 (sb/par).
+func xaAirRtFullMergedForms() any {
+	dataList := []any{xaAirRtCoreData(), xaAirRtW1nData(), xaAirRtW1dData(), xaAirRtW1sData(), xaAirRtW2sData(), xaAirRtW2pData()}
+	routineLists := []any{xaAirRtCoreRoutines(), xaAirRtW1nRoutines(), xaAirRtW1dRoutines(), xaAirRtW1sRoutines(), xaAirRtW2sRoutines(), xaAirRtW2pRoutines()}
+	dlist := xaAirRtFlattenData(dataList, nil)
+	routines := xaAirRtMergeRoutineGroups(routineLists, nil)
+	return xaAppendFast(dlist, routines)
+}
+
+// Adds the arch-specific hand-assembled trampolines (GC, closure call, try/unwind, clone, JIT, longjmp) to a label map.
+func xaAirRtAddTrampLbls(m any) any {
+	__th_1 := m
+	__th_2 := xaSbPut("rt_gc_entry", []any{"rt_gc_entry", nil, 0}, __th_1)
+	__th_3 := xaSbPut("rt_call_clo", []any{"rt_call_clo", nil, 3}, __th_2)
+	__th_4 := xaSbPut("rt_call_clo_vec", []any{"rt_call_clo_vec", nil, 2}, __th_3)
+	__th_5 := xaSbPut("rt_b_xa_try", []any{"rt_b_xa_try", nil, 1}, __th_4)
+	__th_6 := xaSbPut("rt_unwind_return", []any{"rt_unwind_return", nil, 1}, __th_5)
+	__th_7 := xaSbPut("rt_clone_thread", []any{"rt_clone_thread", nil, 4}, __th_6)
+	__th_8 := xaSbPut("rt_jit_invoke_tramp", []any{"rt_jit_invoke_tramp", nil, 7}, __th_7)
+	return xaSbPut("rt_sb_longjmp", []any{"rt_sb_longjmp", nil, 1}, __th_8)
+}
+
+// Lowers the complete merged portable runtime (xa_rt_full) with effect inference for the requested target.
+func xaAirRtFullMod(target any) any {
+	return xaAirRtLowerMod("xa_rt_full", xaAirRtFullMergedForms(), target)
+}
+
+// Lowers the full runtime without effect fixup and pairs it with its complete function-label map.
+func xaAirRtFullModAndLblMap(target any) any {
+	rtMod := xaAirRtLowerModOpts("xa_rt_full", xaAirRtFullMergedForms(), target, nil)
+	lblMap := xaAirRtAddTrampLbls(xaAirRtBuildFnLblLoop(xaAirModFuncs(rtMod), map[any]any{}))
+	return alCons(rtMod, lblMap)
+}
+
+// Builds the function-label map directly from raw routine headers without paying full lowering cost.
+func xaAirRtHdrLblLoop(forms any, acc any) any {
+	if (forms == nil) {
+		return acc
+	} else {
+		f := alHead(forms)
+		if (pairp(f) && alEqual(xaAirRtKwStr(alHead(f)), "routine")) {
+			hdr := xaAirRtParseRoutineHdr(f)
+			nm := nth(0, hdr)
+			params := nth(1, hdr)
+			attrs := nth(3, hdr)
+			arity := func() any { if alTruthy(xaAirRtVariadicRtP(nm)) { return -1 }; return xaListLen(params) }()
+			__th_1 := acc
+			__th_2 := xaSbPut(nm, []any{nm, nil, arity}, __th_1)
+			__th_3 := xaAirRtRegEntryAliases(attrs, arity, __th_2)
+			return xaAirRtHdrLblLoop(alTail(forms), __th_3)
+		} else {
+			return xaAirRtHdrLblLoop(alTail(forms), acc)
+		}
+	}
+}
+
+// Returns the complete runtime + trampoline function-label map parsed directly from merged routine headers.
+func xaAirRtFullFnLblMap() any {
+	return xaAirRtAddTrampLbls(xaAirRtHdrLblLoop(xaAirRtFullMergedForms(), map[any]any{}))
+}
+
+// Populates the builtin-closure table mapping rt_clo_* labels to (target-fn-label arity) descriptors.
+func xaAirRtBcloAddSpecs(specs any, m any) any {
+	if (specs == nil) {
+		return m
+	} else {
+		sp := alHead(specs)
+		sfx := nth(0, sp)
+		arity := nth(1, sp)
+		flbl := func() any { if (alTail(alTail(sp)) == nil) { return alCat("rt_b_", sfx) }; return nth(2, sp) }()
+		clbl := alCat("rt_clo_", sfx)
+		return xaAirRtBcloAddSpecs(alTail(specs), xaSbPut(clbl, []any{flbl, arity}, m))
+	}
+}
+
+// Returns the complete map of first-class builtin closure descriptors (rt_clo_*) emitted on demand.
+func xaAirRtBcloTable() any {
+	m0 := xaAirRtBcloAddSpecs([]any{[]any{"cons", 2}, []any{"car", 1}, []any{"cdr", 1}, []any{"cadr", 1}, []any{"cddr", 1}, []any{"caar", 1}, []any{"cdar", 1}, []any{"list", -1}, []any{"null", 1}, []any{"not", 1}, []any{"pairp", 1}, []any{"symbolp", 1}, []any{"stringp", 1}, []any{"numberp", 1}, []any{"functionp", 1}, []any{"eq", 2}, []any{"equal", 2}, []any{"append", -1}, []any{"reverse", 1}, []any{"length", 1}, []any{"nth", 2}, []any{"elt", 2}, []any{"assoc", 2}, []any{"member", 2}, []any{"add", -1}, []any{"sub", -1}, []any{"mul", -1}, []any{"div", 2, "rt_div2"}, []any{"mod", 2, "rt_mod2"}, []any{"lt", 2}, []any{"gt", 2}, []any{"le", 2}, []any{"ge", 2}, []any{"num_eq", 2}, []any{"string_length", 1}, []any{"string_ref", 2}, []any{"substring", 3}, []any{"string_append", -1}, []any{"string_downcase", 1}, []any{"char_code", 1}, []any{"string_to_symbol", 1}, []any{"symbol_to_string", 1}, []any{"string_to_number", 1}, []any{"number_to_string", 1}, []any{"funcall", -1}, []any{"apply", -1}, []any{"read_file", 1}, []any{"write_file", 2}, []any{"read_line", 0}, []any{"cli_args", 0}, []any{"format_sexp", 1}, []any{"format_program", 1}, []any{"parse_lisp", 1}, []any{"print", -1}, []any{"print_err", -1}, []any{"xa_try", 1}, []any{"error", -1}, []any{"vec", -1}, []any{"vec_ref", 2}, []any{"vec_set", 3}, []any{"vec_len", 1}, []any{"vecp", 1}, []any{"make_map", 0}, []any{"map_get", 2}, []any{"map_put", 3}, []any{"map_has", 2}, []any{"map_del", 2}, []any{"map_len", 1}, []any{"map_keys", 1}, []any{"mapp", 1}, []any{"bytes_byte", 1}, []any{"bytes_u32", 1}, []any{"bytes_u64", 1}, []any{"bytes_concat", 1}, []any{"bytes_patch_u32", 3}, []any{"bytes_write_file", 3}, []any{"spawn", 2}, []any{"self", 0}, []any{"pidp", 1}, []any{"send", 2}, []any{"recv", 0}, []any{"recv_timeout", 1}, []any{"recv_mbox_raw", 1}, []any{"recv_deadline", 1}, []any{"recv_stash_put", 1}, []any{"recv_stash_take", 0}, []any{"monitor", 1}, []any{"node_listen", 2}, []any{"node_connect", 3}, []any{"make_pid", 2}, []any{"char_code_at", 2}, []any{"string_eq_at", 3}, []any{"string_find", 3}, []any{"string_join", 2}, []any{"xa_jit_call", 3}, []any{"xa_jit_sandbox", -1}, []any{"fx_add", 2}, []any{"fx_sub", -1, "rt_b_fx_sub_v"}, []any{"fx_mul", 2}, []any{"fx_div", 2}, []any{"fx_mod", 2}, []any{"fx_lt", 2}, []any{"fx_gt", 2}, []any{"fx_le", 2}, []any{"fx_ge", 2}, []any{"fx_eq", 2}, []any{"fxand", 2}, []any{"fxor", 2}, []any{"fxxor", 2}, []any{"fxshl", 2}, []any{"fxshr", 2}, []any{"sys_argv", 0}, []any{"sys_stat", 1}, []any{"sys_mkdir", 1}, []any{"sys_rename", 2}, []any{"sys_unlink", 1}, []any{"sys_time_ns", 0}, []any{"sys_readdir", 1}, []any{"sys_exec", 2}, []any{"bytes_u32_at", 2}, []any{"bytes_u64_at", 2}, []any{"mmap_file", 1}, []any{"f64_vec_axpy", 3}, []any{"xa_jit_sandbox_stats", -1}, []any{"unix_listen", 1}, []any{"unix_accept", 1}, []any{"unix_connect", 1}, []any{"unix_read_line_bounded", 3}, []any{"unix_read_line", 1}, []any{"unix_write_bounded", 3}, []any{"unix_write", 2}, []any{"unix_close", 1}, []any{"write_elf_raw", 2}}, map[any]any{})
+	m1 := xaAirRtBcloAddSpecs([]any{[]any{"bytes_skip_ws", 2}, []any{"bytes_scan_atom", 2}, []any{"bytes_find_byte", 3}, []any{"bytes_i64_at", 2}, []any{"slice", 3}, []any{"slicep", 1}, []any{"slice_len", 1}, []any{"slice_ref", 2}, []any{"slice_to_string", 1}, []any{"slice_to_symbol", 1}, []any{"slice_eq", 2}, []any{"map_from_pairs", 1}, []any{"map_merge", 2}, []any{"f64_vec_from_list", 1}, []any{"f64_vec_len", 1}, []any{"f64_vec_ref", 2}, []any{"f64_vec_dot", 2}, []any{"f64", 1}, []any{"f64_to_int", 1}, []any{"f64_to_str", 1}, []any{"f64p", 1}, []any{"f64_add", 2}, []any{"f64_sub", 2}, []any{"f64_mul", 2}, []any{"f64_div", 2}, []any{"f64_sqrt", 1}, []any{"f64_lt", 2}, []any{"f64_gt", 2}, []any{"f64_eq", 2}, []any{"pmap", 2}, []any{"len", 1}, []any{"at", 2}, []any{"put", 3}, []any{"str", 1}, []any{"sym", 1}, []any{"int", 1}, []any{"i64_vecp", 1}, []any{"i64_vec_len", 1}, []any{"i64_vec_make", 2}, []any{"i64_vec_from_list", 1}, []any{"i64_vec_ref", 2}, []any{"i64_vec_set", 3}, []any{"i64_vec_sum", 1}, []any{"f64_vec_add", 2}, []any{"f64_vec_mul", 2}, []any{"f64_vec_scale", 2}, []any{"f64_vec_sum", 1}, []any{"f64_vec_set", 3}, []any{"f32_vec_make", 2}, []any{"f32_vec_from_list", 1}, []any{"f32_vecp", 1}, []any{"f64_vecp", 1}, []any{"f32_vec_len", 1}, []any{"f32_vec_ref", 2}, []any{"f32_vec_set", 3}, []any{"f32_vec_dot", 2}, []any{"f32_vec_add", 2}, []any{"f32_vec_scale", 2}, []any{"f32_vec_sum", 1}, []any{"i32_vec_make", 2}, []any{"i32_vec_from_list", 1}, []any{"i32_vecp", 1}, []any{"i32_vec_len", 1}, []any{"i32_vec_ref", 2}, []any{"i32_vec_set", 3}, []any{"i32_vec_add", 2}, []any{"i32_vec_dot", 2}, []any{"i32_vec_sum", 1}, []any{"u8_vec_make", 2}, []any{"u8_vec_from_list", 1}, []any{"u8_vecp", 1}, []any{"u8_vec_len", 1}, []any{"u8_vec_ref", 2}, []any{"u8_vec_set", 3}, []any{"u8_vec_find", 3}, []any{"u8_vec_sum", 1}, []any{"pmap_vec", 2}, []any{"pfold", 4}, []any{"par_run", 1}, []any{"future", 1}, []any{"force", 1}, []any{"futurep", 1}, []any{"sha256", 1}, []any{"hmac_sha256", 2}, []any{"xa_jit_sandbox_isolated", -1}}, m0)
+	return m1
+}
+
+// Records a referenced builtin closure label once if present in the builtin-closure table.
+func xaAirRtAddBclo(lbl any, tbl any, seen any, acc any) any {
+	if (stringp(lbl) && (!(xaSbGet(lbl, tbl) == nil)) && (xaSbGet(lbl, seen) == nil)) {
+		return alCons(xaSbPut(lbl, true, seen), alCons(lbl, acc))
+	} else {
+		return alCons(seen, acc)
+	}
+}
+
+// Resolves a __xa_b_* or builtin name from h.clo.new to its canonical rt_clo_* label.
+func xaAirRtResolveCloLbl(cname any) any {
+	subnm := func() any { if ((alLen(cname) >= 7) && alEqual(alSub(cname, 0, 7), "__xa_b_")) { return alSub(cname, 7, alLen(cname)) }; return cname }()
+	bi := xaBuiltinInfo(subnm)
+	if (!(bi == nil)) {
+		return nth(2, bi)
+	} else {
+		return cname
+	}
+}
+
+// Pushes vector elements onto an iterative scan stack for S-expression builtin-closure discovery.
+func xaAirRtPushVecElems(v any, i any, n any, stk any) any {
+	if (i >= n) {
+		return stk
+	} else {
+		return xaAirRtPushVecElems(v, alWrap((i + 1)), n, alCons(alAt(v, i), stk))
+	}
+}
+
+// Iteratively walks AIR/compiler data structures to find all referenced rt_clo_* builtin closure labels.
+func xaAirRtScanSexpBclos(stk any, tbl any, seen any, acc any) any {
+	if (stk == nil) {
+		return alCons(seen, acc)
+	} else {
+		x := alHead(stk)
+		rest := alTail(stk)
+		if stringp(x) {
+			res := xaAirRtAddBclo(x, tbl, seen, acc)
+			return xaAirRtScanSexpBclos(rest, tbl, alHead(res), alTail(res))
+		} else if symbolp(x) {
+			res := xaAirRtAddBclo(alStr(x), tbl, seen, acc)
+			return xaAirRtScanSexpBclos(rest, tbl, alHead(res), alTail(res))
+		} else if pairp(x) {
+			return xaAirRtScanSexpBclos(alCons(alHead(x), alCons(alTail(x), rest)), tbl, seen, acc)
+		} else if vecp(x) {
+			return xaAirRtScanSexpBclos(xaAirRtPushVecElems(x, 0, alLen(x), rest), tbl, seen, acc)
+		} else {
+			return xaAirRtScanSexpBclos(rest, tbl, seen, acc)
+		}
+	}
+}
+
+// Scans one block's instructions (including h.clo.new callees) for referenced builtin closure labels.
+func xaAirRtCollectInstsBclos(insts any, i any, n any, tbl any, seen any, acc any) any {
+	if (i >= n) {
+		return alCons(seen, acc)
+	} else {
+		ins := xaAirVInstAt(insts, i)
+		op := alStr(xaAirInstOp(ins))
+		args := xaAirInstArgs(ins)
+		res0 := func() any { if alEqual(op, "h.clo.new") { return xaAirRtAddBclo(xaAirRtResolveCloLbl(xaAirVCalleeName(args)), tbl, seen, acc) }; return alCons(seen, acc) }()
+		res1 := xaAirRtScanSexpBclos(args, tbl, alHead(res0), alTail(res0))
+		return xaAirRtCollectInstsBclos(insts, alWrap((i + 1)), n, tbl, alHead(res1), alTail(res1))
+	}
+}
+
+// Scans all basic blocks and terminators of a function for referenced builtin closure labels.
+func xaAirRtCollectBlksBclos(blks any, b any, nb any, tbl any, seen any, acc any) any {
+	if (b >= nb) {
+		return alCons(seen, acc)
+	} else {
+		blk := xaAirVBlkAt(blks, b)
+		insts := xaAirBlkInsts(blk)
+		r0 := xaAirRtCollectInstsBclos(insts, 0, xaAirVNinsts(insts), tbl, seen, acc)
+		tm := xaAirBlkTerm(blk)
+		r1 := func() any { if (tm == nil) { return r0 }; return xaAirRtScanSexpBclos(xaAirTermArgs(tm), tbl, alHead(r0), alTail(r0)) }()
+		return xaAirRtCollectBlksBclos(blks, alWrap((b + 1)), nb, tbl, alHead(r1), alTail(r1))
+	}
+}
+
+// Scans all functions in a lowered module for referenced builtin closure labels.
+func xaAirRtCollectFnsBclos(fns any, tbl any, seen any, acc any) any {
+	if (fns == nil) {
+		return alCons(seen, acc)
+	} else {
+		blks := xaAirFnBlocks(alHead(fns))
+		r := xaAirRtCollectBlksBclos(blks, 0, xaAirVNblks(blks), tbl, seen, acc)
+		return xaAirRtCollectFnsBclos(alTail(fns), tbl, alHead(r), alTail(r))
+	}
+}
+
+// Collects the deduplicated list of rt_clo_* builtin closures needed across lowered AIR and compiler data/quotes.
+func xaAirRtCollectBcloRefs(lmod any, cmod any) any {
+	tbl := xaAirRtBcloTable()
+	r0 := func() any { if (lmod == nil) { return alCons(map[any]any{}, nil) }; return xaAirRtCollectFnsBclos(xaAirModFuncs(lmod), tbl, map[any]any{}, nil) }()
+	r1 := func() any { if (lmod == nil) { return r0 }; return xaAirRtScanSexpBclos(xaAirModData(lmod), tbl, alHead(r0), alTail(r0)) }()
+	r2 := func() any { if (cmod == nil) { return r1 }; return xaAirRtScanSexpBclos(xaCmodXcmdata(cmod), tbl, alHead(r1), alTail(r1)) }()
+	r3 := func() any { if (cmod == nil) { return r2 }; return xaAirRtScanSexpBclos(xaCmodXcmquos(cmod), tbl, alHead(r2), alTail(r2)) }()
+	return reverse(alTail(r3))
+}
+
+// Maps an AIR trap kind string (type, bounds, div0, fuel, stack, etc.) to its runtime trap routine label.
+func xaAirRtTrapLabel(kind any) any {
+	if alEqual(kind, "type") {
+		return "rt_err_type"
+	} else if alEqual(kind, "pair") {
+		return "rt_err_pair"
+	} else if alEqual(kind, "int") {
+		return "rt_err_not_num"
+	} else if alEqual(kind, "i64") {
+		return "rt_err_i64_val"
+	} else if alEqual(kind, "bounds") {
+		return "rt_prim_oob"
+	} else if alEqual(kind, "div0") {
+		return "rt_div_zero"
+	} else if alEqual(kind, "arity") {
+		return "rt_err_arity"
+	} else if alEqual(kind, "overflow") {
+		return "rt_err_i64raw_ovf"
+	} else if alEqual(kind, "cap") {
+		return "rt_sb_cap_err"
+	} else if alEqual(kind, "stack") {
+		return "rt_sb_stack_err"
+	} else if alEqual(kind, "fuel") {
+		return "rt_sandbox_fuel_err"
+	} else if alEqual(kind, "oom") {
+		return "rt_gc_oom"
+	} else {
+		return "rt_err_type"
+	}
+}
+
+// Adds both the underlying builtin function and rt_clo_* label referenced by an h.clo.new callee.
+func xaAirRtShakeAddCloRef(cname any, acc any) any {
+	subnm := func() any { if ((alLen(cname) >= 7) && alEqual(alSub(cname, 0, 7), "__xa_b_")) { return alSub(cname, 7, alLen(cname)) }; return cname }()
+	bi := xaBuiltinInfo(subnm)
+	if (bi == nil) {
+		return alCons(cname, acc)
+	} else {
+		return alCons(nth(1, bi), alCons(nth(2, bi), acc))
+	}
+}
+
+// Extracts all direct and implicit runtime routine dependencies from one lowered AIR instruction for tree shaking.
+func xaAirRtShakeFnRefsInst(ins any, acc any) any {
+	op := alStr(xaAirInstOp(ins))
+	args := xaAirInstArgs(ins)
+	if (alEqual(op, "call") || alEqual(op, "call.u") || alEqual(op, "call.rt")) {
+		return alCons(xaAirVCalleeName(args), acc)
+	} else if alEqual(op, "l.sym.addr") {
+		return alCons(alStr(xaAirVOpArg1(nth(0, args))), acc)
+	} else if alEqual(op, "h.clo.new") {
+		acc1 := func() any { if (xaListLen(args) > 1) { return alCons("rt_alloc_clo", acc) }; return acc }()
+		return xaAirRtShakeAddCloRef(xaAirVCalleeName(args), acc1)
+	} else if alEqual(op, "h.const") {
+		if (pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym"))) {
+			return alCons(alStr(xaAirVOpArg1(alHead(args))), acc)
+		} else {
+			return acc
+		}
+	} else if alEqual(op, "h.arena.enter") {
+		return alCons("rt_arena_enter", acc)
+	} else if alEqual(op, "h.arena.exit") {
+		return alCons("rt_arena_exit", alCons("rt_arena_exit_mv", acc))
+	} else if alEqual(op, "h.catch.enter") {
+		return alCons("rt_err_catch_depth", acc)
+	} else if (alEqual(op, "call.clo") || alEqual(op, "h.mv.call")) {
+		return alCons("rt_call_clo", acc)
+	} else if (alEqual(op, "l.alloc") || alEqual(op, "l.alloc.fill")) {
+		return alCons("rt_alloc", alCons("rt_alloc_slow", alCons("rt_rem_slot", acc)))
+	} else if alEqual(op, "l.gc.wb") {
+		return alCons("rt_rem_slot", acc)
+	} else if (alEqual(op, "l.sdiv") || alEqual(op, "l.udiv") || alEqual(op, "l.srem") || alEqual(op, "l.urem")) {
+		return alCons("rt_div_zero", acc)
+	} else {
+		return acc
+	}
+}
+
+// Extracts direct and implicit runtime routine dependencies from a block terminator (tailcalls, catch-ret, traps).
+func xaAirRtShakeFnRefsTerm(tm any, acc any) any {
+	if (tm == nil) {
+		return acc
+	} else {
+		op := alStr(xaAirTermOp(tm))
+		args := xaAirTermArgs(tm)
+		if (alEqual(op, "tailcall") || alEqual(op, "tailcall.u") || alEqual(op, "tailcall.rt")) {
+			return alCons(xaAirVCalleeName(args), acc)
+		} else if alEqual(op, "tailcall.clo") {
+			return alCons("rt_call_clo", acc)
+		} else if alEqual(op, "h.catch-ret") {
+			return alCons("rt_arena_unwind_to", alCons("rt_unwind_return", acc))
+		} else if alEqual(op, "trap") {
+			if pairp(args) {
+				kind := alStr(xaAirVOpArg1(alHead(args)))
+				return alCons(func() any { if alEqual(kind, "user") { return "rt_b_error" }; return xaAirRtTrapLabel(kind) }(), acc)
+			} else {
+				return acc
+			}
+		} else if alEqual(op, "unreachable") {
+			return alCons("rt_err_type", acc)
+		} else {
+			return acc
+		}
+	}
+}
+
+// Collects runtime routine references across all instructions in a basic block.
+func xaAirRtShakeScanInsts(insts any, i any, n any, acc any) any {
+	if (i >= n) {
+		return acc
+	} else {
+		return xaAirRtShakeScanInsts(insts, alWrap((i + 1)), n, xaAirRtShakeFnRefsInst(xaAirVInstAt(insts, i), acc))
+	}
+}
+
+// Collects runtime routine references across all blocks and terminators of an AIR function.
+func xaAirRtShakeScanBlks(blks any, i any, n any, acc any) any {
+	if (i >= n) {
+		return acc
+	} else {
+		blk := xaAirVBlkAt(blks, i)
+		insts := xaAirBlkInsts(blk)
+		__th_1 := acc
+		__th_2 := xaAirRtShakeScanInsts(insts, 0, xaAirVNinsts(insts), __th_1)
+		__th_3 := xaAirRtShakeFnRefsTerm(xaAirBlkTerm(blk), __th_2)
+		return xaAirRtShakeScanBlks(blks, alWrap((i + 1)), n, __th_3)
+	}
+}
+
+// Scans every function in a user AIR module to seed the runtime tree-shaker root set.
+func xaAirRtShakeScanModFns(fns any, acc any) any {
+	if (fns == nil) {
+		return acc
+	} else {
+		blks := xaAirFnBlocks(alHead(fns))
+		return xaAirRtShakeScanModFns(alTail(fns), xaAirRtShakeScanBlks(blks, 0, xaAirVNblks(blks), acc))
+	}
+}
+
+// Maps each (entry ...) alias label back to its canonical defining routine name.
+func xaAirRtShakeCollectEntryNames(names any, canon any, aliasM any) any {
+	if (names == nil) {
+		return aliasM
+	} else {
+		return xaAirRtShakeCollectEntryNames(alTail(names), canon, xaSbPut(alStr(alHead(names)), canon, aliasM))
+	}
+}
+
+// Extracts (entry ...) aliases from a routine's attribute list into the canonical-name alias map.
+func xaAirRtShakeRegAttrAliases(attrs any, canon any, aliasM any) any {
+	if (attrs == nil) {
+		return aliasM
+	} else {
+		it := alHead(attrs)
+		if (pairp(it) && alEqual(alStr(alHead(it)), "entry")) {
+			return xaAirRtShakeRegAttrAliases(alTail(attrs), canon, xaAirRtShakeCollectEntryNames(alTail(it), canon, aliasM))
+		} else {
+			return xaAirRtShakeRegAttrAliases(alTail(attrs), canon, aliasM)
+		}
+	}
+}
+
+// Builds function-lookup, alias-to-canonical, and always-kept rt_err_* maps for lowered runtime tree shaking.
+func xaAirRtShakeBuildRtMaps(fns any, fnM any, aliasM any, alwaysAcc any) any {
+	if (fns == nil) {
+		return []any{fnM, aliasM, alwaysAcc}
+	} else {
+		fn := alHead(fns)
+		nm := xaAirFnName(fn)
+		fnM1 := xaSbPut(nm, fn, fnM)
+		aliasM1 := xaAirRtShakeRegAttrAliases(xaAirFnAttrs(fn), nm, xaSbPut(nm, nm, aliasM))
+		alw1 := func() any { if ((alLen(nm) >= 7) && alEqual(alSub(nm, 0, 7), "rt_err_")) { return alCons(nm, alwaysAcc) }; return alwaysAcc }()
+		return xaAirRtShakeBuildRtMaps(alTail(fns), fnM1, aliasM1, alw1)
+	}
+}
+
+// Computes transitive reachability over lowered AIR runtime functions from the root worklist.
+func xaAirRtShakeWorklist(wl any, visited any, aliasM any, fnM any) any {
+	if (wl == nil) {
+		return visited
+	} else {
+		sym := alHead(wl)
+		rest := alTail(wl)
+		ch := func() any { if stringp(sym) { return xaSbGet(sym, aliasM) }; return nil }()
+		if (ch == nil) {
+			return xaAirRtShakeWorklist(rest, visited, aliasM, fnM)
+		} else {
+			cname := alTail(ch)
+			if (!(xaSbGet(cname, visited) == nil)) {
+				return xaAirRtShakeWorklist(rest, visited, aliasM, fnM)
+			} else {
+				visited1 := xaSbPut(cname, true, visited)
+				fh := xaSbGet(cname, fnM)
+				blks := func() any { if (fh == nil) { return nil }; return xaAirFnBlocks(alTail(fh)) }()
+				refs := func() any { if (blks == nil) { return nil }; return xaAirRtShakeScanBlks(blks, 0, xaAirVNblks(blks), nil) }()
+				return xaAirRtShakeWorklist(xaRevPrepend(refs, rest), visited1, aliasM, fnM)
+			}
+		}
+	}
+}
+
+// Filters a runtime function list down to routines reached by the tree-shaker.
+func xaAirRtShakeFilterFns(fns any, visited any, acc any) any {
+	if (fns == nil) {
+		return reverse(acc)
+	} else {
+		fn := alHead(fns)
+		return xaAirRtShakeFilterFns(alTail(fns), visited, func() any { if (xaSbGet(xaAirFnName(fn), visited) == nil) { return acc }; return alCons(fn, acc) }())
+	}
+}
+
+// Tree-shakes an already-lowered AIR runtime module against user-module references, core GC/error roots, and extra roots.
+func xaAirRtShakeMod(userMod any, rtMod any, extraRoots any) any {
+	rtFns := xaAirModFuncs(rtMod)
+	maps := xaAirRtShakeBuildRtMaps(rtFns, map[any]any{}, map[any]any{}, nil)
+	fnM := nth(0, maps)
+	aliasM := nth(1, maps)
+	errRoots := nth(2, maps)
+	coreRoots := []any{"rt_alloc", "rt_alloc_slow", "rt_rem_slot", "rt_gc_run", "rt_gc_copy", "rt_gc_scan_obj", "rt_gc_scan_range", "rt_gc_sweep_syms", "rt_gc_grow_for", "rt_intern_buf", "rt_b_string_to_symbol", "rt_str_alloc", "rt_sb_stack_err", "rt_div_zero", "rt_prim_oob", "rt_b_error", "rt_fatal_str", "rt_err_notfn", "rt_err_arity", "rt_err_arity_clo", "rt_err_type", "rt_err_catch_depth", "rt_arena_enter", "rt_arena_exit", "rt_arena_exit_mv", "rt_arena_unwind_to", "rt_alloc_clo"}
+	uRefs := func() any { if (userMod == nil) { return nil }; return xaAirRtShakeScanModFns(xaAirModFuncs(userMod), nil) }()
+	wl0 := xaRevPrepend(errRoots, xaRevPrepend(coreRoots, xaRevPrepend(extraRoots, uRefs)))
+	visited := xaAirRtShakeWorklist(wl0, map[any]any{}, aliasM, fnM)
+	keptFns := xaAirRtShakeFilterFns(rtFns, visited, nil)
+	return xaAirMkMod(xaAirModName(rtMod), xaAirModData(rtMod), keptFns, xaAirModAttrs(rtMod))
+}
+
+// Pushes a list of raw Alien-S v2 AST subforms onto the pre-lowering reachability scan stack.
+func xaAirRtRawPushList(xs any, stk any) any {
+	if (xs == nil) {
+		return stk
+	} else {
+		return xaAirRtRawPushList(alTail(xs), alCons(alHead(xs), stk))
+	}
+}
+
+// Enqueues only initializer expressions from let/let* bindings during raw AST dependency scanning.
+func xaAirRtRawPushLetInits(bs any, stk any) any {
+	if (bs == nil) {
+		return stk
+	} else {
+		b := alHead(bs)
+		if (pairp(b) && (xaListLen(b) >= 3)) {
+			return xaAirRtRawPushLetInits(alTail(bs), alCons(nth(2, b), stk))
+		} else {
+			return xaAirRtRawPushLetInits(alTail(bs), stk)
+		}
+	}
+}
+
+// Scans an unlowered Alien-S v2 routine body for callee, data, closure, div-zero, and trap dependencies.
+func xaAirRtRawScanBody(stk any, target any, bcloTbl any, acc any) any {
+	if (stk == nil) {
+		return acc
+	} else {
+		form := alHead(stk)
+		rem := alTail(stk)
+		if stringp(form) {
+			if ((alLen(form) >= 7) && alEqual(alSub(form, 0, 7), "rt_clo_")) {
+				h := xaSbGet(form, bcloTbl)
+				return xaAirRtRawScanBody(rem, target, bcloTbl, func() any { if (h == nil) { return alCons(form, acc) }; return alCons(alHead(alTail(h)), alCons(form, acc)) }())
+			} else {
+				return xaAirRtRawScanBody(rem, target, bcloTbl, acc)
+			}
+		} else if (!pairp(form)) {
+			return xaAirRtRawScanBody(rem, target, bcloTbl, acc)
+		} else if (!alTruthy(xaAirProperListP(form))) {
+			return xaAirRtRawScanBody(alCons(alHead(form), alCons(alTail(form), rem)), target, bcloTbl, acc)
+		} else {
+			hd := xaAirRtKwStr(alHead(form))
+			if alEqual(hd, "impl") {
+				branch := xaAirRtPickImpl(alTail(form), target)
+				return xaAirRtRawScanBody(func() any { if (branch == nil) { return rem }; return xaAirRtRawPushList(branch, rem) }(), target, bcloTbl, acc)
+			} else if (alEqual(hd, "let") || alEqual(hd, "let*")) {
+				stk1 := xaAirRtRawPushList(alTail(alTail(form)), rem)
+				stk2 := xaAirRtRawPushLetInits(nth(1, form), stk1)
+				return xaAirRtRawScanBody(stk2, target, bcloTbl, acc)
+			} else if alEqual(hd, "let-mv") {
+				stk1 := xaAirRtRawPushList(alTail(alTail(alTail(form))), rem)
+				stk2 := alCons(nth(2, form), stk1)
+				return xaAirRtRawScanBody(stk2, target, bcloTbl, acc)
+			} else if (alEqual(hd, "call") || alEqual(hd, "call-void") || alEqual(hd, "call-rt") || alEqual(hd, "tailcall")) {
+				nm := xaAirRtLblStr(nth(1, form))
+				stk1 := xaAirRtRawPushList(alTail(alTail(form)), rem)
+				return xaAirRtRawScanBody(stk1, target, bcloTbl, func() any { if stringp(nm) { return alCons(nm, acc) }; return acc }())
+			} else if (alEqual(hd, "sym-addr") || alEqual(hd, "data") || alEqual(hd, "sym")) {
+				nm := xaAirRtLblStr(nth(1, form))
+				return xaAirRtRawScanBody(rem, target, bcloTbl, func() any { if stringp(nm) { return alCons(nm, acc) }; return acc }())
+			} else if (alEqual(hd, "call-clo") || alEqual(hd, "tailcall-clo")) {
+				return xaAirRtRawScanBody(xaAirRtRawPushList(alTail(form), rem), target, bcloTbl, alCons("rt_call_clo", acc))
+			} else if (alEqual(hd, "sdiv") || alEqual(hd, "udiv") || alEqual(hd, "srem") || alEqual(hd, "urem")) {
+				return xaAirRtRawScanBody(xaAirRtRawPushList(alTail(form), rem), target, bcloTbl, alCons("rt_div_zero", acc))
+			} else if alEqual(hd, "trap") {
+				kind := xaAirRtKwStr(nth(1, form))
+				return xaAirRtRawScanBody(rem, target, bcloTbl, alCons(func() any { if alEqual(kind, "user") { return "rt_b_error" }; return xaAirRtTrapLabel(kind) }(), acc))
+			} else {
+				return xaAirRtRawScanBody(xaAirRtRawPushList(alTail(form), rem), target, bcloTbl, acc)
+			}
+		}
+	}
+}
+
+// Indexes raw merged runtime routines into body, alias, signature, error-root, and label maps in one pass.
+func xaAirRtRawBuildMapsAndLbls(forms any, bodyM any, aliasM any, sigs any, errAcc any, lblM any) any {
+	if (forms == nil) {
+		return []any{bodyM, aliasM, sigs, errAcc, lblM}
+	} else {
+		f := alHead(forms)
+		if (pairp(f) && alEqual(xaAirRtKwStr(alHead(f)), "routine")) {
+			hdr := xaAirRtParseRoutineHdr(f)
+			nm := nth(0, hdr)
+			params := nth(1, hdr)
+			rets := nth(2, hdr)
+			attrs := nth(3, hdr)
+			body := nth(4, hdr)
+			arity := func() any { if alTruthy(xaAirRtVariadicRtP(nm)) { return -1 }; return xaListLen(params) }()
+			bodyM1 := xaSbPut(nm, body, bodyM)
+			aliasM1 := xaAirRtShakeRegAttrAliases(attrs, nm, xaSbPut(nm, nm, aliasM))
+			sigs1 := xaSbPut(nm, rets, sigs)
+			err1 := func() any { if ((alLen(nm) >= 7) && alEqual(alSub(nm, 0, 7), "rt_err_")) { return alCons(nm, errAcc) }; return errAcc }()
+			lblM1 := xaAirRtRegEntryAliases(attrs, arity, xaSbPut(nm, []any{nm, nil, arity}, lblM))
+			return xaAirRtRawBuildMapsAndLbls(alTail(forms), bodyM1, aliasM1, sigs1, err1, lblM1)
+		} else {
+			return xaAirRtRawBuildMapsAndLbls(alTail(forms), bodyM, aliasM, sigs, errAcc, lblM)
+		}
+	}
+}
+
+// Convenience wrapper returning the body, alias, signature, and error-root maps for raw pre-lowering shaking.
+func xaAirRtRawBuildMaps(forms any, bodyM any, aliasM any, sigs any, errAcc any) any {
+	r := xaAirRtRawBuildMapsAndLbls(forms, bodyM, aliasM, sigs, errAcc, map[any]any{})
+	return []any{nth(0, r), nth(1, r), nth(2, r), nth(3, r)}
+}
+
+// Computes transitive reachability directly on raw Alien-S v2 routine bodies before lowering.
+func xaAirRtRawWorklist(wl any, visited any, aliasM any, bodyM any, target any, bcloTbl any) any {
+	if (wl == nil) {
+		return visited
+	} else {
+		sym := alHead(wl)
+		rest := alTail(wl)
+		ch := func() any { if stringp(sym) { return xaSbGet(sym, aliasM) }; return nil }()
+		if (ch == nil) {
+			return xaAirRtRawWorklist(rest, visited, aliasM, bodyM, target, bcloTbl)
+		} else {
+			cname := alTail(ch)
+			if (!(xaSbGet(cname, visited) == nil)) {
+				return xaAirRtRawWorklist(rest, visited, aliasM, bodyM, target, bcloTbl)
+			} else {
+				visited1 := xaSbPut(cname, true, visited)
+				bh := xaSbGet(cname, bodyM)
+				refs := func() any { if (bh == nil) { return nil }; return xaAirRtRawScanBody(alTail(bh), target, bcloTbl, nil) }()
+				return xaAirRtRawWorklist(xaRevPrepend(refs, rest), visited1, aliasM, bodyM, target, bcloTbl)
+			}
+		}
+	}
+}
+
+// Keeps all static data forms and only the reachable raw routine forms selected by pre-lowering tree shaking.
+func xaAirRtRawFilterForms(forms any, visited any, acc any) any {
+	if (forms == nil) {
+		return reverse(acc)
+	} else {
+		f := alHead(forms)
+		if (pairp(f) && alEqual(xaAirRtKwStr(alHead(f)), "routine")) {
+			nm := xaAirRtRoutineName(f)
+			return xaAirRtRawFilterForms(alTail(forms), visited, func() any { if (xaSbGet(nm, visited) == nil) { return acc }; return alCons(f, acc) }())
+		} else {
+			return xaAirRtRawFilterForms(alTail(forms), visited, alCons(f, acc))
+		}
+	}
+}
+
+// Pre-shakes raw merged runtime routines before lowering to skip dead routines, returning (rt-mod . full-lbl-map).
+func xaAirRtShakenModFromRefsOpts(target any, uRefs any, extraRoots any, fixEffP any) any {
+	forms := xaAirRtFullMergedForms()
+	maps := xaAirRtRawBuildMapsAndLbls(forms, map[any]any{}, map[any]any{}, xaAirRtDefaultSigs(), nil, map[any]any{})
+	bodyM := nth(0, maps)
+	aliasM := nth(1, maps)
+	sigs := nth(2, maps)
+	errRoots := nth(3, maps)
+	lblMap := xaAirRtAddTrampLbls(nth(4, maps))
+	coreRoots := []any{"rt_alloc", "rt_alloc_slow", "rt_rem_slot", "rt_gc_run", "rt_gc_copy", "rt_gc_scan_obj", "rt_gc_scan_range", "rt_gc_sweep_syms", "rt_gc_grow_for", "rt_intern_buf", "rt_b_string_to_symbol", "rt_str_alloc", "rt_sb_stack_err", "rt_div_zero", "rt_prim_oob", "rt_b_error", "rt_fatal_str", "rt_err_notfn", "rt_err_arity", "rt_err_arity_clo", "rt_err_type", "rt_err_catch_depth", "rt_arena_enter", "rt_arena_exit", "rt_arena_exit_mv", "rt_arena_unwind_to", "rt_alloc_clo"}
+	wl0 := xaRevPrepend(errRoots, xaRevPrepend(coreRoots, xaRevPrepend(extraRoots, uRefs)))
+	bcloTbl := xaAirRtBcloTable()
+	visited := xaAirRtRawWorklist(wl0, map[any]any{}, aliasM, bodyM, target, bcloTbl)
+	keptForms := xaAirRtRawFilterForms(forms, visited, nil)
+	df := xaAirRtLowerModItems(keptForms, target, sigs, nil, nil)
+	fns := func() any { if alTruthy(fixEffP) { return xaAirLFixEffects(alTail(df)) }; return alTail(df) }()
+	return alCons(xaAirMkMod("xa_rt_full", alHead(df), fns, []any{"privileged"}), lblMap)
+}
+
+func xaAirRtShakenModAndLblMapOpts(target any, userLmod any, extraRoots any, fixEffP any) any {
+	uRefs := func() any { if (userLmod == nil) { return nil }; return xaAirRtShakeScanModFns(xaAirModFuncs(userLmod), nil) }()
+	return xaAirRtShakenModFromRefsOpts(target, uRefs, extraRoots, fixEffP)
+}
+
+// Pre-shakes and lowers the portable runtime (without effect fixup) together with its full label map.
+func xaAirRtShakenModAndLblMap(target any, userLmod any, extraRoots any) any {
+	return xaAirRtShakenModAndLblMapOpts(target, userLmod, extraRoots, nil)
+}
+
+// Returns only the pre-shaken lowered AIR runtime module for a user program and extra roots.
+func xaAirRtShakenMod(target any, userLmod any, extraRoots any) any {
+	return alHead(xaAirRtShakenModAndLblMapOpts(target, userLmod, extraRoots, nil))
+}
+
+// Deduplicates runtime symbol names while preserving stable export order for the JIT symbol table.
+func xaAirRtJitSymsDedup(xs any, seen any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		s := alHead(xs)
+		if (stringp(s) && (xaSbGet(s, seen) == nil)) {
+			return xaAirRtJitSymsDedup(alTail(xs), xaSbPut(s, true, seen), alCons(s, acc))
+		} else {
+			return xaAirRtJitSymsDedup(alTail(xs), seen, acc)
+		}
+	}
+}
+
+// Builds the complete exported JIT symbol list (runtime functions, trampolines, BSS globals, and rt_clo_* closures).
+func xaAirRtJitSymsFrom(lmap any) any {
+	bclo := xaAirRtBcloTable()
+	tramps := []any{"_start", "rt_gc_entry", "rt_call_clo", "rt_call_clo_vec", "rt_b_xa_try", "rt_unwind_return", "rt_bad_ret", "rt_try_catch", "rt_clone_thread", "rt_jit_invoke_tramp", "rt_sb_longjmp", "rt_cons_slow", "rt_f64_xmm0_to_int", "rt_bytes_notstr", "rt_err_i64_r0", "rt_err_i64_r1", "rt_err_i64_r2", "rt_err_i64_r3", "rt_err_i64_r4", "rt_err_i64_r5", "rt_err_i64_r6", "rt_err_i64_r7", "rt_err_i64_r8", "rt_err_i64_r9", "rt_err_i64_r10", "rt_err_i64_r11", "rt_err_i64_r12", "rt_err_i64_r13", "rt_err_i64_r14", "rt_err_i64_r15"}
+	globals := []any{"xa_bss_base", "rt_static_roots_start", "rt_val_t", "rt_val_empty_str", "rt_user_cli_list", "rt_cli_call_args", "rt_static_roots_end", "rt_str_empty", "rt_jit_symtab", "rt_opt_sbworker", "rt_dyn_roots_head", "rt_mut_roots_head", "rt_const_roots_head", "rt_arena_stack", "rt_rem_head", "rt_cli_argc", "rt_cli_argv", "rt_cli_envp", "rt_main_stk_limit", "rt_const_frozen", "rt_perm_lock", "rt_perm_ptr", "rt_perm_end", "rt_sym_lock", "rt_sym_buckets", "rt_semi_size", "rt_multicore_active", "rt_node_id", "rt_next_local_id", "rt_actor_lock", "rt_actor_buckets", "rt_mon_fl_lock", "rt_mon_freelist", "rt_msg_slab_lock", "rt_msg_slab_head", "rt_msg_slab_cnt", "rt_dead_thr_lock", "rt_dead_thr_head", "rt_pool_lock", "rt_pool_inited", "rt_pool_nworkers", "rt_pool_wake_seq", "rt_pool_l0_lock", "rt_pool_l0_job", "rt_pool_l0_gen", "rt_pool_l0_done", "rt_pool_l0_scratch", "rt_pool_l0_inline_job", "rt_pool_l1_lock", "rt_pool_l1_job", "rt_pool_l1_done", "rt_pool_l1_helpers", "rt_pool_l1_inline_job", "rt_pool_fut_lock", "rt_pool_fut_ring", "rt_pool_fut_head", "rt_pool_fut_tail", "rt_peer_lock", "rt_peer_buckets", "rt_listen_fd", "rt_listen_port", "rt_tcp_conn_cnt", "rt_remote_pend", "rt_cpend_next", "rt_conn_pend", "rt_hs_next", "rt_hs_slots", "rt_ux_fd_lock", "rt_ux_fd_generation", "rt_unix_fd_tab", "rt_has_avx2_fma"}
+	all := xaAppendFast(mapKeys(lmap), xaAppendFast(tramps, xaAppendFast(globals, mapKeys(bclo))))
+	return xaAirRtJitSymsDedup(all, map[any]any{}, nil)
+}
+
+// Returns the full deduplicated JIT runtime symbol table derived from the full merged label map.
+func xaAirRtJitSyms() any {
+	return xaAirRtJitSymsFrom(xaAirRtFullFnLblMap())
+}
+
+// Tests whether a symbol references any JIT or sandbox runtime entry point or closure.
+func xaAirRtJitRefP(sym any) any {
+	return (alEqual(sym, "rt_b_xa_jit_call") || alEqual(sym, "rt_b_xa_jit_sandbox") || alEqual(sym, "rt_b_xa_jit_sandbox_stats") || alEqual(sym, "rt_b_xa_jit_sandbox_isolated") || alEqual(sym, "rt_build_jit_symalist") || alEqual(sym, "rt_clo_xa_jit_call") || alEqual(sym, "rt_clo_xa_jit_sandbox") || alEqual(sym, "rt_clo_xa_jit_sandbox_stats") || alEqual(sym, "rt_clo_xa_jit_sandbox_isolated"))
+}
+
+// Reports whether any symbol in a reference list invokes JIT or sandbox runtime support.
+func xaAirRtAnyJitRefP(refs any) any {
+	if (refs == nil) {
+		return nil
+	} else if alTruthy(xaAirRtJitRefP(alHead(refs))) {
+		return true
+	} else {
+		return xaAirRtAnyJitRefP(alTail(refs))
+	}
+}
+
+// Tests whether a compiled module defines a JIT compiler entry function (xa-jit-compile*).
+func xaAirRtJitFnNameP(nm any) any {
+	return (alEqual(nm, "xa-jit-compile") || alEqual(nm, "xa-jit-compile-sandbox") || alEqual(nm, "xa_jit_compile") || alEqual(nm, "xa_jit_compile_sandbox"))
+}
+
+// Reports whether any function in a module is a JIT compiler entry point.
+func xaAirRtAnyJitFnP(fns any) any {
+	if (fns == nil) {
+		return nil
+	} else if alTruthy(xaAirRtJitFnNameP(xaAirFnName(alHead(fns)))) {
+		return true
+	} else {
+		return xaAirRtAnyJitFnP(alTail(fns))
+	}
+}
+
+// Determines whether a lowered module requires the full JIT symbol table and unshaken runtime exports.
+func xaAirRtModUsesJitP(lmod any) any {
+	if (lmod == nil) {
+		return nil
+	} else {
+		return alOr(xaAirRtAnyJitFnP(xaAirModFuncs(lmod)), func() any { return alOr(xaAirRtAnyJitRefP(xaAirRtShakeScanModFns(xaAirModFuncs(lmod), nil)), func() any { return xaAirRtAnyJitRefP(xaAirRtCollectBcloRefs(lmod, nil)) }) })
+	}
+}
+
+// Filters candidate JIT symbol names to those actually defined in the linked symbol map.
+func xaAirRtFilterDefinedSyms(syms any, defMap any, acc any) any {
+	if (syms == nil) {
+		return reverse(acc)
+	} else {
+		s := alHead(syms)
+		return xaAirRtFilterDefinedSyms(alTail(syms), defMap, func() any { if (xaSbGet(s, defMap) == nil) { return acc }; return alCons(s, acc) }())
+	}
+}
+
+// Builds a name-presence map from a list of AIR functions for subset parity assertions.
+func xaAirRtFnNamesMap(fns any, m any) any {
+	if (fns == nil) {
+		return m
+	} else {
+		return xaAirRtFnNamesMap(alTail(fns), xaSbPut(xaAirFnName(alHead(fns)), true, m))
+	}
+}
+
+// Checks that every function in a list is present in a target name map.
+func xaAirRtFnSubsetP(fns any, targetM any) any {
+	if (fns == nil) {
+		return true
+	} else if (xaSbGet(xaAirFnName(alHead(fns)), targetM) == nil) {
+		return nil
+	} else {
+		return xaAirRtFnSubsetP(alTail(fns), targetM)
+	}
+}
+
+// Verifies the full M4b merged runtime on x86-64 and aarch64, label-map parity, and pre-shaken vs post-shaken soundness.
+func xaAirRtM4bSelftest() any {
+	mX64 := xaAirRtFullMod("x86-64")
+	mA64 := xaAirRtFullMod("aarch64")
+	vx64 := xaAirVerifyModOpts(mX64, true)
+	va64 := xaAirVerifyModOpts(mA64, true)
+	e0 := func() any { if alTruthy(alHead(vx64)) { return nil }; return alCons(alCat("x64 full verify failed: ", alStr(nth(1, vx64))), nil) }()
+	e1 := func() any { if alTruthy(alHead(va64)) { return e0 }; return alCons(alCat("a64 full verify failed: ", alStr(nth(1, va64))), e0) }()
+	lmap := xaAirRtFullFnLblMap()
+	loweredLmap := func() any {
+	__th_1 := xaAirRtBuildFnLblLoop(xaAirModFuncs(mX64), map[any]any{})
+	__th_2 := xaSbPut("rt_gc_entry", []any{"rt_gc_entry", nil, 0}, __th_1)
+	__th_3 := xaSbPut("rt_call_clo", []any{"rt_call_clo", nil, 3}, __th_2)
+	__th_4 := xaSbPut("rt_call_clo_vec", []any{"rt_call_clo_vec", nil, 2}, __th_3)
+	__th_5 := xaSbPut("rt_b_xa_try", []any{"rt_b_xa_try", nil, 1}, __th_4)
+	__th_6 := xaSbPut("rt_unwind_return", []any{"rt_unwind_return", nil, 1}, __th_5)
+	__th_7 := xaSbPut("rt_clone_thread", []any{"rt_clone_thread", nil, 4}, __th_6)
+	__th_8 := xaSbPut("rt_jit_invoke_tramp", []any{"rt_jit_invoke_tramp", nil, 7}, __th_7)
+	return xaSbPut("rt_sb_longjmp", []any{"rt_sb_longjmp", nil, 1}, __th_8)
+}()
+	e2 := func() any { if (alEqual(lmap, loweredLmap) && alEqual(alTail(xaSbGet("rt_b_sha256", lmap)), []any{"rt_b_sha256", nil, 1}) && alEqual(alTail(xaSbGet("rt_b_hmac_sha256", lmap)), []any{"rt_b_hmac_sha256", nil, 2}) && alEqual(alTail(xaSbGet("rt_b_funcall", lmap)), []any{"rt_b_funcall", nil, -1}) && alEqual(alTail(xaSbGet("rt_b_apply", lmap)), []any{"rt_b_apply", nil, -1}) && alEqual(alTail(xaSbGet("rt_b_xa_jit_sandbox", lmap)), []any{"rt_b_xa_jit_sandbox", nil, -1}) && alEqual(alTail(xaSbGet("rt_clone_thread", lmap)), []any{"rt_clone_thread", nil, 4}) && alEqual(alTail(xaSbGet("rt_jit_invoke_tramp", lmap)), []any{"rt_jit_invoke_tramp", nil, 7}) && alEqual(alTail(xaSbGet("rt_call_clo_vec", lmap)), []any{"rt_call_clo_vec", nil, 2})) { return e1 }; return alCons("full fn-lbl-map check failed", e1) }()
+	shkX64 := xaAirRtShakeMod(nil, mX64, nil)
+	shkPrX64 := xaAirRtShakenModAndLblMapOpts("x86-64", nil, nil, true)
+	shknX64 := alHead(shkPrX64)
+	shkA64 := xaAirRtShakeMod(nil, mA64, nil)
+	shknA64 := alHead(xaAirRtShakenModAndLblMapOpts("aarch64", nil, nil, true))
+	vshkX64 := xaAirVerifyModOpts(shknX64, true)
+	vshkA64 := xaAirVerifyModOpts(shknA64, true)
+	e3 := func() any { if (alTruthy(alHead(vshkX64)) && alTruthy(alHead(vshkA64)) && alEqual(alTail(shkPrX64), lmap) && alTruthy(xaAirRtFnSubsetP(xaAirModFuncs(shkX64), xaAirRtFnNamesMap(xaAirModFuncs(shknX64), map[any]any{}))) && alTruthy(xaAirRtFnSubsetP(xaAirModFuncs(shkA64), xaAirRtFnNamesMap(xaAirModFuncs(shknA64), map[any]any{})))) { return e2 }; return alCons("shaken-mod parity/verify failed", e2) }()
+	if (e3 == nil) {
+		return []any{true, "xa-air-rt-m4b-selftest", xaListLen(xaAirModFuncs(mX64))}
+	} else {
+		return []any{nil, "xa-air-rt-m4b-selftest", reverse(e3)}
+	}
+}
+
+// Asserts that every GC/allocator routine carries noguard and never declares a GC-traced val SSA slot.
+func xaAirRtCheckGcNogcSlots(fns any, names any, errs any) any {
+	if (names == nil) {
+		return errs
+	} else {
+		nm := alHead(names)
+		fn := xaAirRtFindFn(fns, nm)
+		if (fn == nil) {
+			return xaAirRtCheckGcNogcSlots(fns, alTail(names), alCons(alCat("missing GC fn: ", nm), errs))
+		} else {
+			hasVal := xaAirRtValtblHasValP(xaAirFnValord(fn), xaAirFnValtbl(fn))
+			hasNg := xaAirVHasAttrP(xaAirFnAttrs(fn), "noguard")
+			e1 := func() any { if alTruthy(hasVal) { return alCons(alCat("GC fn uses val type (N>0): ", nm), errs) }; return errs }()
+			e2 := func() any { if alTruthy(hasNg) { return e1 }; return alCons(alCat("GC fn missing noguard: ", nm), e1) }()
+			return xaAirRtCheckGcNogcSlots(fns, alTail(names), e2)
+		}
+	}
+}
+
+// Finds a lowered AIR function by exact string name in a module's function list.
+func xaAirRtFindFn(fns any, nm any) any {
+	if (fns == nil) {
+		return nil
+	} else if alEqual(xaAirFnName(alHead(fns)), nm) {
+		return alHead(fns)
+	} else {
+		return xaAirRtFindFn(alTail(fns), nm)
+	}
+}
+
+// Checks whether a lowered function's SSA value table contains any GC-traced "val"-typed slot.
+func xaAirRtValtblHasValP(vord any, valtbl any) any {
+	if (vord == nil) {
+		return nil
+	} else {
+		e := xaSbGet(alHead(vord), valtbl)
+		ty := func() any { if (e == nil) { return nil }; return nth(1, alTail(e)) }()
+		if (stringp(ty) && alEqual(ty, "val")) {
+			return true
+		} else {
+			return xaAirRtValtblHasValP(alTail(vord), valtbl)
+		}
+	}
+}
+
+// Checks whether any instruction in a block issues a direct call to a named target routine.
+func xaAirRtInstsCallP(insts any, i any, n any, target any) any {
+	if (i >= n) {
+		return nil
+	} else {
+		ins := xaAirVInstAt(insts, i)
+		op := xaAirInstOp(ins)
+		args := xaAirInstArgs(ins)
+		if (alEqual(op, "call") && pairp(args) && alEqual(alHead(args), []any{alSym("imm-sym"), target})) {
+			return true
+		} else {
+			return xaAirRtInstsCallP(insts, alWrap((i + 1)), n, target)
+		}
+	}
+}
+
+// Checks whether any block in a function calls or tailcalls a named target routine.
+func xaAirRtBlksCallP(blocks any, b any, nb any, target any) any {
+	if (b >= nb) {
+		return nil
+	} else {
+		blk := xaAirVBlkAt(blocks, b)
+		insts := xaAirBlkInsts(blk)
+		tm := xaAirBlkTerm(blk)
+		targs := func() any { if (tm == nil) { return nil }; return xaAirTermArgs(tm) }()
+		if (alTruthy(xaAirRtInstsCallP(insts, 0, xaAirVNinsts(insts), target)) || ((!(tm == nil)) && alEqual(xaAirTermOp(tm), "tailcall") && pairp(targs) && alEqual(alHead(targs), []any{alSym("imm-sym"), target}))) {
+			return true
+		} else {
+			return xaAirRtBlksCallP(blocks, alWrap((b + 1)), nb, target)
+		}
+	}
+}
+
+// Reports whether a lowered AIR function directly calls or tailcalls a given target symbol.
+func xaAirRtFnCallsP(fn any, target any) any {
+	blocks := xaAirFnBlocks(fn)
+	return xaAirRtBlksCallP(blocks, 0, xaAirVNblks(blocks), target)
+}
+
+// Returns the first non-void return operand found across a function's basic blocks.
+func xaAirRtBlksRetOp(blocks any, b any, nb any) any {
+	if (b >= nb) {
+		return nil
+	} else {
+		blk := xaAirVBlkAt(blocks, b)
+		tm := xaAirBlkTerm(blk)
+		targs := func() any { if (tm == nil) { return nil }; return xaAirTermArgs(tm) }()
+		if ((!(tm == nil)) && alEqual(xaAirTermOp(tm), "ret") && pairp(targs)) {
+			return alHead(targs)
+		} else {
+			return xaAirRtBlksRetOp(blocks, alWrap((b + 1)), nb)
+		}
+	}
+}
+
+// Extracts the return operand of a single-return test function for selftest assertions.
+func xaAirRtFnRetOp(fn any) any {
+	blocks := xaAirFnBlocks(fn)
+	return xaAirRtBlksRetOp(blocks, 0, xaAirVNblks(blocks))
+}
+
+// Self-test suite verifying M4a core and M4b Alien-S v2 lowering, print/parse roundtrip, noguard GC invariants, and regressions.
+func xaAirRtSelftest() any {
+	mX64 := xaAirRtCoreMod("x86-64")
+	mA64 := xaAirRtCoreMod("aarch64")
+	vx64 := xaAirVerifyModOpts(mX64, true)
+	va64 := xaAirVerifyModOpts(mA64, true)
+	e0 := func() any { if alTruthy(alHead(vx64)) { return nil }; return alCons(alCat("x64 verify failed: ", alStr(nth(1, vx64))), nil) }()
+	e1 := func() any { if alTruthy(alHead(va64)) { return e0 }; return alCons(alCat("a64 verify failed: ", alStr(nth(1, va64))), e0) }()
+	px64 := xaAirParseStr(xaAirPrintMod(mX64))
+	e2 := func() any { if alTruthy(alHead(px64)) { return e1 }; return alCons(alCat("x64 print/parse failed: ", alStr(alTail(px64))), e1) }()
+	e3 := xaAirRtCheckGcNogcSlots(xaAirModFuncs(mX64), []any{"rt_alloc", "rt_alloc_slow", "rt_gc_copy", "rt_gc_scan_range", "rt_gc_scan_obj", "rt_gc_sweep_syms", "rt_gc_run", "rt_gc_grow_for"}, e2)
+	lmap := xaAirRtCoreFnLblMap()
+	e4 := func() any { if (alEqual(alTail(xaSbGet("rt_b_cons", lmap)), []any{"rt_b_cons", nil, 2}) && alEqual(alTail(xaSbGet("rt_b_vec", lmap)), []any{"rt_b_vec", nil, -1}) && alEqual(alTail(xaSbGet("rt_b_not", lmap)), []any{"rt_b_not", nil, 1}) && alEqual(alTail(xaSbGet("rt_intern_buf", lmap)), []any{"rt_intern_buf", nil, 2}) && alEqual(alTail(xaSbGet("rt_err_type", lmap)), []any{"rt_err_type", nil, 0})) { return e3 }; return alCons("fn-lbl-map check failed", e3) }()
+	tmod := xaAirRtLowerMod("t_impl", []any{[]any{alSym("routine"), "f_impl", []any{[]any{alSym("n"), alSym("i64")}}, alSym("->"), []any{alSym("i64")}, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let"), []any{[]any{alSym("sum"), alSym("i64"), 0}, []any{alSym("i"), alSym("i64"), 0}}, []any{alSym("while"), []any{alSym("<"), alSym("i"), alSym("n")}, []any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), 1}}, []any{alSym("let"), []any{[]any{alSym("i"), alSym("i64"), 99}}, []any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), 1}}}, []any{alSym("if"), []any{alSym("=="), alSym("i"), 2}, []any{alSym("continue")}}, []any{alSym("if"), []any{alSym(">"), alSym("i"), 5}, []any{alSym("break")}}, []any{alSym("impl"), []any{alSym("x86-64"), []any{alSym("set!"), alSym("sum"), []any{alSym("+"), alSym("sum"), alSym("i")}}}, []any{alSym("aarch64"), []any{alSym("set!"), alSym("sum"), []any{alSym("+"), alSym("sum"), []any{alSym("*"), alSym("i"), 2}}}}, []any{alSym("portable"), []any{alSym("set!"), alSym("sum"), []any{alSym("+"), alSym("sum"), alSym("i")}}}}}, []any{alSym("ret"), alSym("sum")}}}}, "aarch64")
+	vt := xaAirVerifyModOpts(tmod, true)
+	e5 := func() any { if alTruthy(alHead(vt)) { return e4 }; return alCons(alCat("t_impl verify failed: ", alStr(nth(1, vt))), e4) }()
+	growX64 := xaAirRtFindFn(xaAirModFuncs(mX64), "rt_gc_grow_for")
+	growA64 := xaAirRtFindFn(xaAirModFuncs(mA64), "rt_gc_grow_for")
+	e6 := func() any { if ((!(growX64 == nil)) && (!(growA64 == nil)) && alTruthy(xaAirRtFnCallsP(growX64, "rt_gc_entry")) && (!(alTruthy(xaAirRtFnCallsP(growX64, "rt_gc_run")))) && alTruthy(xaAirRtFnCallsP(growA64, "rt_gc_entry")) && (!(alTruthy(xaAirRtFnCallsP(growA64, "rt_gc_run"))))) { return e5 }; return alCons("rt_gc_grow_for gc_entry check failed", e5) }()
+	eqsetMod := xaAirRtLowerMod("t_eq_set", []any{[]any{alSym("routine"), "f_eq_set", []any{[]any{alSym("c"), alSym("i64")}, []any{alSym("y"), alSym("i64")}}, alSym("->"), []any{alSym("i64")}, []any{alSym("let"), []any{[]any{alSym("x"), alSym("i64"), 10}}, []any{alSym("if"), []any{alSym("!="), alSym("c"), 0}, []any{alSym("set!"), alSym("x"), alSym("y")}, []any{alSym("set!"), alSym("x"), alSym("y")}}, []any{alSym("ret"), alSym("x")}}}}, "x86-64")
+	veq := xaAirVerifyModOpts(eqsetMod, true)
+	eqsetFn := xaAirRtFindFn(xaAirModFuncs(eqsetMod), "f_eq_set")
+	e7 := func() any { if (alTruthy(alHead(veq)) && (!(eqsetFn == nil)) && alEqual(xaAirRtFnRetOp(eqsetFn), []any{alSym("var"), "y"})) { return e6 }; return alCons("t_eq_set check failed", e6) }()
+	m4bFormsA := []any{[]any{alSym("data"), "d_m4b", "string", "m4b"}, []any{alSym("routine"), "f_arch", nil, alSym("->"), []any{alSym("i64")}, []any{alSym("ret"), 999}}, []any{alSym("routine"), "f_mem_jit", nil, alSym("->"), []any{alSym("i64")}, []any{alSym("let"), []any{[]any{alSym("p"), alSym("ptr"), []any{alSym("alloca"), 64}}}, []any{alSym("icache-flush"), []any{alSym("ptr->i64"), alSym("p")}, 64}, []any{alSym("ret"), []any{alSym("ptr->i64"), alSym("p")}}}}, []any{alSym("routine"), "f_float", []any{[]any{alSym("x"), alSym("i64")}, []any{alSym("a"), alSym("f64")}, []any{alSym("b"), alSym("f64")}}, alSym("->"), []any{alSym("i64")}, []any{alSym("let*"), []any{[]any{alSym("c"), alSym("f64"), []any{alSym("fadd"), []any{alSym("fsub"), []any{alSym("fmul"), alSym("a"), alSym("b")}, []any{alSym("fdiv"), alSym("a"), []any{alSym("f"), 2.0}}}, []any{alSym("fsqrt"), []any{alSym("f"), 9.0}}}}, []any{alSym("cf"), alSym("f64"), []any{alSym("fma"), alSym("a"), alSym("b"), alSym("c")}}, []any{alSym("d"), alSym("f64"), []any{alSym("fadd"), alSym("cf"), []any{alSym("i64->f64"), alSym("x")}}}, []any{alSym("f32a"), alSym("f32"), []any{alSym("f64->f32"), alSym("a")}}, []any{alSym("f32b"), alSym("f32"), []any{alSym("f64->f32"), alSym("b")}}, []any{alSym("f32c"), alSym("f32"), []any{alSym("f32-fma"), alSym("f32a"), alSym("f32b"), []any{alSym("f32-add"), []any{alSym("f32-sub"), alSym("f32a"), alSym("f32b")}, []any{alSym("f32-mul"), alSym("f32a"), []any{alSym("f32-div"), alSym("f32b"), []any{alSym("f64->f32"), []any{alSym("f"), 2.0}}}}}}}, []any{alSym("d2"), alSym("f64"), []any{alSym("fadd"), alSym("d"), []any{alSym("f32->f64"), alSym("f32c")}}}, []any{alSym("ok"), alSym("b1"), []any{alSym("and"), []any{alSym("f=="), alSym("d2"), alSym("d2")}, []any{alSym("f!="), alSym("d2"), []any{alSym("f"), 0.0}}, []any{alSym("f<"), []any{alSym("f"), 1.0}, []any{alSym("f"), 2.0}}, []any{alSym("f<="), []any{alSym("f"), 1.0}, []any{alSym("f"), 1.0}}, []any{alSym("f>"), []any{alSym("f"), 2.0}, []any{alSym("f"), 1.0}}, []any{alSym("f>="), []any{alSym("f"), 2.0}, []any{alSym("f"), 2.0}}, []any{alSym("f-ord"), alSym("d2"), alSym("d2")}}}, []any{alSym("b64"), alSym("i64"), []any{alSym("f64->bits"), []any{alSym("bits->f64"), []any{alSym("f64->bits"), alSym("d2")}}}}, []any{alSym("b32"), alSym("i32"), []any{alSym("f32->bits"), []any{alSym("bits->f32"), []any{alSym("f32->bits"), alSym("f32c")}}}}}, []any{alSym("ret"), []any{alSym("+"), []any{alSym("f64->i64"), alSym("d2")}, alSym("b64"), []any{alSym("zext"), alSym("i64"), alSym("b32")}, []any{alSym("if"), alSym("ok"), 1, 0}}}}}, []any{alSym("routine"), "f_bits", []any{[]any{alSym("x"), alSym("i64")}, []any{alSym("y"), alSym("i64")}}, alSym("->"), []any{alSym("i64")}, []any{alSym("let*"), []any{[]any{alSym("p"), alSym("i64"), []any{alSym("popcnt"), alSym("x")}}, []any{alSym("l"), alSym("i64"), []any{alSym("clz"), alSym("x")}}, []any{alSym("tz"), alSym("i64"), []any{alSym("ctz"), alSym("x")}}, []any{alSym("sw"), alSym("i32"), []any{alSym("bswap32"), []any{alSym("trunc"), alSym("i32"), alSym("x")}}}, []any{alSym("r1"), alSym("i64"), []any{alSym("rotr32"), alSym("x"), 7}}, []any{alSym("r2"), alSym("i32"), []any{alSym("rotr32"), alSym("sw"), 5}}, []any{alSym("mh"), alSym("i64"), []any{alSym("mulh"), alSym("x"), alSym("y")}}, []any{alSym("umh"), alSym("i64"), []any{alSym("umulh"), alSym("x"), alSym("y")}}, []any{alSym("cy"), alSym("i64"), []any{alSym("cycles")}}}, []any{alSym("ret"), []any{alSym("+"), alSym("p"), alSym("l"), alSym("tz"), []any{alSym("zext"), alSym("i64"), alSym("sw")}, alSym("r1"), []any{alSym("zext"), alSym("i64"), alSym("r2")}, alSym("mh"), alSym("umh"), alSym("cy")}}}}, []any{alSym("routine"), "f_atomics", []any{[]any{alSym("x"), alSym("i64")}, []any{alSym("y"), alSym("i64")}}, alSym("->"), []any{alSym("i64")}, []any{alSym("let"), []any{[]any{alSym("p"), alSym("ptr"), []any{alSym("alloca"), 64}}, []any{alSym("acc"), alSym("i64"), 0}, []any{alSym("i"), alSym("i64"), 0}}, []any{alSym("store-rel"), alSym("i64"), alSym("p"), 0, 10}, []any{alSym("let"), []any{[]any{alSym("la"), alSym("i64"), []any{alSym("load-acq"), alSym("i64"), alSym("p"), 0}}, []any{alSym("lv"), alSym("i64"), []any{alSym("load-vol"), alSym("i64"), alSym("p"), 0}}, []any{alSym("xa"), alSym("i64"), []any{alSym("xadd"), alSym("i64"), alSym("p"), 0, 5}}, []any{alSym("xx"), alSym("i64"), []any{alSym("xchg"), alSym("i64"), alSym("p"), 0, 20}}}, []any{alSym("fence")}, []any{alSym("spin-hint")}, []any{alSym("while"), []any{alSym("<"), alSym("i"), 2}, []any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), 1}}, []any{alSym("let-mv"), []any{[]any{alSym("s"), alSym("i64")}, []any{alSym("ov1"), alSym("b1")}}, []any{alSym("add-ovf"), alSym("x"), alSym("y")}, []any{alSym("let-mv"), []any{[]any{alSym("d"), alSym("i64")}, []any{alSym("ov2"), alSym("b1")}}, []any{alSym("sub-ovf"), alSym("s"), alSym("y")}, []any{alSym("let-mv"), []any{[]any{alSym("m"), alSym("i64")}, []any{alSym("ov3"), alSym("b1")}}, []any{alSym("mul-ovf"), alSym("d"), alSym("y")}, []any{alSym("let-mv"), []any{[]any{alSym("old"), alSym("i64")}, []any{alSym("ok"), alSym("b1")}}, []any{alSym("cas"), alSym("i64"), alSym("p"), 0, 20, 30}, []any{alSym("set!"), alSym("acc"), []any{alSym("+"), alSym("acc"), alSym("m"), alSym("old"), []any{alSym("if"), []any{alSym("and"), alSym("ov1"), alSym("ov2"), alSym("ov3"), alSym("ok")}, 1, 0}}}}}}}}, []any{alSym("ret"), []any{alSym("+"), alSym("acc"), alSym("la"), alSym("lv"), alSym("xa"), alSym("xx")}}}}}, []any{alSym("routine"), "f_clo", []any{[]any{alSym("c"), alSym("val")}, []any{alSym("a"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("let*"), []any{[]any{alSym("self"), alSym("val"), []any{alSym("clo-self")}}, []any{alSym("r"), alSym("val"), []any{alSym("call-clo"), alSym("c"), alSym("self"), alSym("a")}}}, []any{alSym("tailcall-clo"), alSym("c"), alSym("r")}}}}
+	m4bData := []any{alHead(m4bFormsA)}
+	m4bR1 := alTail(m4bFormsA)
+	m4bR2 := []any{[]any{alSym("routine"), "f_arch", nil, alSym("->"), []any{alSym("i64")}, []any{alSym("ret"), []any{alSym("arch-id")}}}, []any{alSym("routine"), "f_merged_new", nil, alSym("->"), []any{alSym("i64")}, []any{alSym("ret"), 77}}}
+	m4bX64 := xaAirRtLowerModGroups("m4b_test", "x86-64", m4bData, []any{m4bR1, m4bR2})
+	m4bA64 := xaAirRtLowerModGroups("m4b_test", "aarch64", m4bData, []any{m4bR1, m4bR2})
+	vm4bX64 := xaAirVerifyModOpts(m4bX64, true)
+	vm4bA64 := xaAirVerifyModOpts(m4bA64, true)
+	e8 := func() any { if alTruthy(alHead(vm4bX64)) { return e7 }; return alCons(alCat("m4b x64 verify failed: ", alStr(nth(1, vm4bX64))), e7) }()
+	e9 := func() any { if alTruthy(alHead(vm4bA64)) { return e8 }; return alCons(alCat("m4b a64 verify failed: ", alStr(nth(1, vm4bA64))), e8) }()
+	archX64 := xaAirRtFindFn(xaAirModFuncs(m4bX64), "f_arch")
+	archA64 := xaAirRtFindFn(xaAirModFuncs(m4bA64), "f_arch")
+	newX64 := xaAirRtFindFn(xaAirModFuncs(m4bX64), "f_merged_new")
+	e10 := func() any { if (alEqual(xaListLen(xaAirModFuncs(m4bX64)), 7) && (!(archX64 == nil)) && (!(archA64 == nil)) && (!(newX64 == nil)) && alEqual(xaAirRtFnRetOp(archX64), []any{alSym("imm-i"), 0}) && alEqual(xaAirRtFnRetOp(archA64), []any{alSym("imm-i"), 1}) && alEqual(xaAirRtFnRetOp(newX64), []any{alSym("imm-i"), 77})) { return e9 }; return alCons("m4b merge/arch-id check failed", e9) }()
+	badSelMod := xaAirRtLowerMod("t_bad_sel", []any{[]any{alSym("routine"), "f_bad_sel", []any{[]any{alSym("x"), alSym("i64")}}, alSym("->"), []any{alSym("i64")}, []any{alSym("ret"), []any{alSym("select"), alSym("x"), 1, 0}}}}, "x86-64")
+	vbadSel := xaAirVerifyModOpts(badSelMod, true)
+	e11 := func() any { if (alHead(vbadSel) == nil) { return e10 }; return alCons("non-b1 (select x 1 0) unexpectedly passed verification", e10) }()
+	if (e11 == nil) {
+		return []any{true, "xa-air-rt-selftest", xaListLen(xaAirModFuncs(mX64))}
+	} else {
+		return []any{nil, "xa-air-rt-selftest", reverse(e11)}
+	}
+}
+

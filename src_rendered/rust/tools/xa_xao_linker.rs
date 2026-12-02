@@ -1,0 +1,8465 @@
+// [Alien pure view (rust) | 466 fns, 0 structs | 116 effectful]
+// effects: sys-exec=21, spawn=5, pmap=2
+// Alien semantics helpers used below
+// al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
+// al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
+// al_vec_ref(v, i): negative i counts from the end, out of range is an error
+fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
+fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
+fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
+
+/// Return the smaller of two fixnum integers.
+pub fn xal_min2(a: Val, b: Val) -> Val {
+    if (a < b) {
+        a
+    } else {
+        b
+    }
+}
+
+/// Return the larger of two fixnum integers.
+pub fn xal_max2(a: Val, b: Val) -> Val {
+    if (a > b) {
+        a
+    } else {
+        b
+    }
+}
+
+/// Tail-recursive accumulator helper counting elements in a list.
+pub fn xal_list_len_acc(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        acc
+    } else {
+        xal_list_len_acc(tail(xs), al_wrap((acc + 1)))
+    }
+}
+
+/// Compute list length in O(1) stack space.
+pub fn xal_list_len(xs: Val) -> Val {
+    xal_list_len_acc(xs, 0)
+}
+
+/// Reverse-append a list onto an accumulator in O(n) tail-recursive steps.
+pub fn xal_rev_append(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        acc
+    } else {
+        xal_rev_append(tail(xs), cons(head(xs), acc))
+    }
+}
+
+/// Compute the byte padding needed to round offset n up to a multiple of align.
+pub fn xal_align_pad(n: Val, align: Val) -> Val {
+    let rem = al_mod(n, align);
+    if (rem == 0) {
+        0
+    } else {
+        al_wrap((align - rem))
+    }
+}
+
+/// Round a byte offset or size up to the next 4 KiB ELF page boundary.
+pub fn xal_page_align_4096(n: Val) -> Val {
+    (al_wrap((n + 4095)) & -4096)
+}
+
+/// Slice bytes [p0, p1) from a binary string, returning empty string when p0 >= p1.
+pub fn xal_slice_opt(s: Val, p0: Val, p1: Val) -> Val {
+    if (p0 >= p1) {
+        ""
+    } else {
+        (&s[p0..p1] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    }
+}
+
+/// Repeat a byte chunk cnt times via exponentiation-by-squaring for fast padding generation.
+pub fn xal_repeat_chunk(chunk: Val, cnt: Val, acc: Val) -> Val {
+    if (cnt <= 0) {
+        bytes_concat(acc)
+    } else {
+        let nacc = (if ((cnt & 1) == 1) { cons(chunk, acc) } else { acc });
+        let nh = (cnt >> 1);
+        if (nh <= 0) {
+            bytes_concat(nacc)
+        } else {
+            xal_repeat_chunk(concat(chunk, chunk), nh, nacc)
+        }
+    }
+}
+
+/// Allocate a zero-filled binary string of n bytes using 8-byte word chunks plus tail bytes.
+pub fn xal_zeros(n: Val) -> Val {
+    if (n <= 0) {
+        ""
+    } else {
+        let q = (n >> 3);
+        let r = (n & 7);
+        let qstr = (if (q > 0) { xal_repeat_chunk(bytes_u64(0), q, None) } else { "" });
+        let rstr = (if (r > 0) { xal_repeat_chunk(bytes_byte(0), r, None) } else { "" });
+        if (q == 0) {
+            rstr
+        } else if (r == 0) {
+            qstr
+        } else {
+            concat(qstr, rstr)
+        }
+    }
+}
+
+/// Generate n bytes of x86-64 single-byte NOP (0x90) instructions for .text alignment padding.
+pub fn xal_nops(n: Val) -> Val {
+    if (n <= 0) {
+        ""
+    } else {
+        xal_repeat_chunk(bytes_byte(144), n, None)
+    }
+}
+
+/// Generate n bytes of 4-byte AArch64 NOP (0xD503201F) instructions for .text alignment padding.
+pub fn xal_a64_nops(n: Val) -> Val {
+    if (n <= 0) {
+        ""
+    } else if (!((n & 3) == 0)) {
+        panic!("{}", "AArch64 NOP padding must be a multiple of 4");
+    } else {
+        xal_repeat_chunk(bytes_u32(3573751839), (n >> 2), None)
+    }
+}
+
+/// Tail-recursively convert a list of byte values into a binary string.
+pub fn xal_bytes_of_loop(bs: Val, acc: Val) -> Val {
+    if bs.is_none() {
+        bytes_concat(reverse(acc))
+    } else {
+        xal_bytes_of_loop(tail(bs), cons(bytes_byte(head(bs)), acc))
+    }
+}
+
+/// Pack a list of unsigned byte integers into a binary string.
+pub fn xal_bytes_of(bs: Val) -> Val {
+    xal_bytes_of_loop(bs, None)
+}
+
+/// Sign-extend a 32-bit unsigned integer into a signed fixnum.
+pub fn xal_u32_to_i32(u: Val) -> Val {
+    if (u >= 2147483648) {
+        al_wrap((u - 4294967296))
+    } else {
+        u
+    }
+}
+
+/// Bounds-check a binary slice [pos, pos+rlen) against buffer length and the 256 MiB section cap.
+pub fn xal_check_range(buf: Val, pos: Val, rlen: Val, what: Val) -> Val {
+    let n = buf.len();
+    if ((pos < 0) || (pos > n) || (rlen < 0) || (rlen > 268435456) || (rlen > al_wrap((n - pos)))) {
+        panic!("{}", concat("Truncated or malformed binary ", what));
+    } else {
+        None
+    }
+}
+
+/// Validate that a decoded XAO6 section length is non-negative and within the 256 MiB cap.
+pub fn xal_check_sec_len(v: Val, what: Val) -> Val {
+    if ((v < 0) || (v > 268435456)) {
+        panic!("{}", concat("Invalid or oversized section length: ", what));
+    } else {
+        v
+    }
+}
+
+/// Bounds-check and read a little-endian u32 from a binary buffer at pos.
+pub fn xal_read_u32_at(buf: Val, pos: Val) -> Val {
+    xal_check_range(buf, pos, 4, "u32");
+    bytes_u32_at(buf, pos)
+}
+
+/// Bounds-check and read a little-endian u64 from a binary buffer at pos.
+pub fn xal_read_u64_at(buf: Val, pos: Val) -> Val {
+    xal_check_range(buf, pos, 8, "u64");
+    bytes_u64_at(buf, pos)
+}
+
+/// Bounds-check and extract a binary slice of length rlen starting at pos.
+pub fn xal_read_slice_at(buf: Val, pos: Val, rlen: Val, what: Val) -> Val {
+    xal_check_range(buf, pos, rlen, what);
+    xal_slice_opt(buf, pos, al_wrap((pos + rlen)))
+}
+
+/// Read a u32-length-prefixed string at pos and return the string plus the next byte offset.
+pub fn xal_read_str_at(buf: Val, pos: Val) -> Val {
+    let slen = xal_read_u32_at(buf, pos);
+    let s0 = al_wrap((pos + 4));
+    (xal_read_slice_at(buf, s0, slen, "string"), al_wrap((s0 + slen)))
+}
+
+/// 2-level 256-way vector (O(1) lookup, <= 2KB stack for any size!)
+/// Split up to remaining elements off the front of a list for 256-way vector chunking.
+pub fn xal_split_prefix(xs: Val, remaining: Val, acc: Val) -> Val {
+    if (xs.is_none() || (remaining <= 0)) {
+        (reverse(acc), xs)
+    } else {
+        xal_split_prefix(tail(xs), al_wrap((remaining - 1)), cons(head(xs), acc))
+    }
+}
+
+/// Partition a flat list into 256-element vector blocks to build a bounded-stack 2-level vector.
+pub fn xal_v256_chunks(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        apply(vec, reverse(acc))
+    } else {
+        let (blk, rem) = xal_split_prefix(xs, 256, None);
+        xal_v256_chunks(rem, cons(apply(vec, blk), acc))
+    }
+}
+
+/// Convert a list into a 2-level 256-way vector for O(1) indexed relocation lookup.
+pub fn xal_list_to_v256(xs: Val) -> Val {
+    if xs.is_none() {
+        vec![]
+    } else {
+        xal_v256_chunks(xs, None)
+    }
+}
+
+/// Bounds-checked O(1) lookup into a 2-level 256-way vector by flat index.
+pub fn xal_v256_ref(v: Val, idx: Val) -> Val {
+    let hi = (idx >> 8);
+    let lo = (idx & 255);
+    if ((idx < 0) || (hi >= v.len())) {
+        panic!("{}", "Relocation symbol index out of bounds");
+    } else {
+        let blk = al_at(v, hi);
+        if (lo >= blk.len()) {
+            panic!("{}", "Relocation symbol index out of bounds");
+        } else {
+            al_at(blk, lo)
+        }
+    }
+}
+
+/// Tail-recursively unpack packed little-endian u64 entries into a 2-level 256-way vector.
+pub fn xal_u64bin_to_v256_loop(bin: Val, pos: Val, n: Val, acc: Val) -> Val {
+    if (pos >= n) {
+        xal_list_to_v256(reverse(acc))
+    } else {
+        xal_u64bin_to_v256_loop(bin, al_wrap((pos + 8)), n, cons(xal_read_u64_at(bin, pos), acc))
+    }
+}
+
+/// Unpack a packed u64 address table binary into an O(1) 256-way vector.
+pub fn xal_u64bin_to_v256(bin: Val) -> Val {
+    let n = bin.len();
+    if (!((n & 7) == 0)) {
+        panic!("{}", "Truncated u64 table");
+    } else if (n == 0) {
+        vec![]
+    } else {
+        xal_u64bin_to_v256_loop(bin, 0, n, None)
+    }
+}
+
+/// String comparison & 100% tail-recursive natural bottom-up merge sort
+/// Byte-wise lexicographical comparison loop over two strings up to their shared prefix length.
+pub fn xal_str_cmp_loop(a: Val, b: Val, i: Val, lim: Val) -> Val {
+    if (i >= lim) {
+        0
+    } else {
+        let ca = al_at(a, i);
+        let cb = al_at(b, i);
+        if (ca == cb) {
+            xal_str_cmp_loop(a, b, al_wrap((i + 1)), lim)
+        } else if (ca < cb) {
+            -1
+        } else {
+            1
+        }
+    }
+}
+
+/// Return true if string a is lexicographically less than string b.
+pub fn xal_str_lt_(a: Val, b: Val) -> Val {
+    let la = a.len();
+    let lb = b.len();
+    let lim = (if (la < lb) { la } else { lb });
+    let c = xal_str_cmp_loop(a, b, 0, lim);
+    if (c == 0) {
+        (la < lb)
+    } else {
+        (c < 0)
+    }
+}
+
+/// Merge two sorted lists of (string . value) pairs in ascending car order.
+pub fn xal_merge_str_car(a: Val, b: Val, acc: Val) -> Val {
+    if a.is_none() {
+        xal_rev_append(acc, b)
+    } else if b.is_none() {
+        xal_rev_append(acc, a)
+    } else if al_truthy(xal_str_lt_(caar(b), caar(a))) {
+        xal_merge_str_car(a, tail(b), cons(head(b), acc))
+    } else {
+        xal_merge_str_car(tail(a), b, cons(head(a), acc))
+    }
+}
+
+/// Pairwise-merge adjacent sorted runs of (string . value) pairs.
+pub fn xal_merge_str_pass(runs: Val, acc: Val) -> Val {
+    if runs.is_none() {
+        reverse(acc)
+    } else if tail(runs).is_none() {
+        reverse(cons(head(runs), acc))
+    } else {
+        xal_merge_str_pass(tail(tail(runs)), cons(xal_merge_str_car(head(runs), head(tail(runs)), None), acc))
+    }
+}
+
+/// Extract ascending natural runs from a list of (string . value) pairs for bottom-up merge sort.
+pub fn xal_runs_str_car(xs: Val, cur_rev: Val, runs: Val) -> Val {
+    if xs.is_none() {
+        reverse((if cur_rev.is_none() { runs } else { cons(reverse(cur_rev), runs) }))
+    } else {
+        let x = head(xs);
+        if (cur_rev.is_none() || (!(al_truthy(xal_str_lt_(head(x), caar(cur_rev)))))) {
+            xal_runs_str_car(tail(xs), cons(x, cur_rev), runs)
+        } else {
+            xal_runs_str_car(tail(xs), vec![x], cons(reverse(cur_rev), runs))
+        }
+    }
+}
+
+/// Repeatedly merge sorted (string . value) runs until a single sorted list remains.
+pub fn xal_msort_str_runs(runs: Val) -> Val {
+    if runs.is_none() {
+        None
+    } else if tail(runs).is_none() {
+        head(runs)
+    } else {
+        xal_msort_str_runs(xal_merge_str_pass(runs, None))
+    }
+}
+
+/// Tail-recursively sort an association list by ascending string key for deterministic output.
+pub fn xal_sort_by_car_str(xs: Val) -> Val {
+    if (xs.is_none() || tail(xs).is_none()) {
+        xs
+    } else {
+        xal_msort_str_runs(xal_runs_str_car(xs, None, None))
+    }
+}
+
+/// Merge two sorted lists of strings in ascending lexicographical order.
+pub fn xal_merge_str_list(a: Val, b: Val, acc: Val) -> Val {
+    if a.is_none() {
+        xal_rev_append(acc, b)
+    } else if b.is_none() {
+        xal_rev_append(acc, a)
+    } else if al_truthy(xal_str_lt_(head(b), head(a))) {
+        xal_merge_str_list(a, tail(b), cons(head(b), acc))
+    } else {
+        xal_merge_str_list(tail(a), b, cons(head(a), acc))
+    }
+}
+
+/// Pairwise-merge adjacent sorted runs of strings.
+pub fn xal_merge_str_list_pass(runs: Val, acc: Val) -> Val {
+    if runs.is_none() {
+        reverse(acc)
+    } else if tail(runs).is_none() {
+        reverse(cons(head(runs), acc))
+    } else {
+        xal_merge_str_list_pass(tail(tail(runs)), cons(xal_merge_str_list(head(runs), head(tail(runs)), None), acc))
+    }
+}
+
+/// Extract ascending natural runs from a string list for bottom-up merge sort.
+pub fn xal_runs_str_list(xs: Val, cur_rev: Val, runs: Val) -> Val {
+    if xs.is_none() {
+        reverse((if cur_rev.is_none() { runs } else { cons(reverse(cur_rev), runs) }))
+    } else {
+        let x = head(xs);
+        if (cur_rev.is_none() || (!(al_truthy(xal_str_lt_(x, head(cur_rev)))))) {
+            xal_runs_str_list(tail(xs), cons(x, cur_rev), runs)
+        } else {
+            xal_runs_str_list(tail(xs), vec![x], cons(reverse(cur_rev), runs))
+        }
+    }
+}
+
+/// Repeatedly merge sorted string runs until one sorted list remains.
+pub fn xal_msort_str_list_runs(runs: Val) -> Val {
+    if runs.is_none() {
+        None
+    } else if tail(runs).is_none() {
+        head(runs)
+    } else {
+        xal_msort_str_list_runs(xal_merge_str_list_pass(runs, None))
+    }
+}
+
+/// Tail-recursively sort a list of strings lexicographically for canonical cache/table hashing.
+pub fn xal_sort_str_list(xs: Val) -> Val {
+    if (xs.is_none() || tail(xs).is_none()) {
+        xs
+    } else {
+        xal_msort_str_list_runs(xal_runs_str_list(xs, None, None))
+    }
+}
+
+/// Merge two sorted lists of (fixnum . value) pairs in ascending car order.
+pub fn xal_merge_fx_car(a: Val, b: Val, acc: Val) -> Val {
+    if a.is_none() {
+        xal_rev_append(acc, b)
+    } else if b.is_none() {
+        xal_rev_append(acc, a)
+    } else if (caar(b) < caar(a)) {
+        xal_merge_fx_car(a, tail(b), cons(head(b), acc))
+    } else {
+        xal_merge_fx_car(tail(a), b, cons(head(a), acc))
+    }
+}
+
+/// Pairwise-merge adjacent sorted runs of (fixnum . value) pairs.
+pub fn xal_merge_fx_pass(runs: Val, acc: Val) -> Val {
+    if runs.is_none() {
+        reverse(acc)
+    } else if tail(runs).is_none() {
+        reverse(cons(head(runs), acc))
+    } else {
+        xal_merge_fx_pass(tail(tail(runs)), cons(xal_merge_fx_car(head(runs), head(tail(runs)), None), acc))
+    }
+}
+
+/// Extract ascending natural runs from a list of (fixnum . value) pairs.
+pub fn xal_runs_fx_car(xs: Val, cur_rev: Val, runs: Val) -> Val {
+    if xs.is_none() {
+        reverse((if cur_rev.is_none() { runs } else { cons(reverse(cur_rev), runs) }))
+    } else {
+        let x = head(xs);
+        if (cur_rev.is_none() || (head(x) >= caar(cur_rev))) {
+            xal_runs_fx_car(tail(xs), cons(x, cur_rev), runs)
+        } else {
+            xal_runs_fx_car(tail(xs), vec![x], cons(reverse(cur_rev), runs))
+        }
+    }
+}
+
+/// Repeatedly merge sorted (fixnum . value) runs until one sorted list remains.
+pub fn xal_msort_fx_runs(runs: Val) -> Val {
+    if runs.is_none() {
+        None
+    } else if tail(runs).is_none() {
+        head(runs)
+    } else {
+        xal_msort_fx_runs(xal_merge_fx_pass(runs, None))
+    }
+}
+
+/// Sort relocation or offset pairs in ascending fixnum order for single-pass binary patching.
+pub fn xal_sort_by_car_fx(xs: Val) -> Val {
+    if (xs.is_none() || tail(xs).is_none()) {
+        xs
+    } else {
+        xal_msort_fx_runs(xal_runs_fx_car(xs, None, None))
+    }
+}
+
+/// Sort job vectors descending by slot `slot` (for LPT scheduling)
+/// Merge two descending-sorted lists of vectors keyed by fixnum element at slot.
+pub fn xal_merge_vdesc(a: Val, b: Val, slot: Val, acc: Val) -> Val {
+    if a.is_none() {
+        xal_rev_append(acc, b)
+    } else if b.is_none() {
+        xal_rev_append(acc, a)
+    } else if (al_at(head(b), slot) > al_at(head(a), slot)) {
+        xal_merge_vdesc(a, tail(b), slot, cons(head(b), acc))
+    } else {
+        xal_merge_vdesc(tail(a), b, slot, cons(head(a), acc))
+    }
+}
+
+/// Pairwise-merge adjacent descending-sorted vector runs by slot.
+pub fn xal_merge_vdesc_pass(runs: Val, slot: Val, acc: Val) -> Val {
+    if runs.is_none() {
+        reverse(acc)
+    } else if tail(runs).is_none() {
+        reverse(cons(head(runs), acc))
+    } else {
+        xal_merge_vdesc_pass(tail(tail(runs)), slot, cons(xal_merge_vdesc(head(runs), head(tail(runs)), slot, None), acc))
+    }
+}
+
+/// Extract descending natural runs of job vectors by slot for Longest-Processing-Time scheduling.
+pub fn xal_runs_vdesc(xs: Val, slot: Val, cur_rev: Val, runs: Val) -> Val {
+    if xs.is_none() {
+        reverse((if cur_rev.is_none() { runs } else { cons(reverse(cur_rev), runs) }))
+    } else {
+        let x = head(xs);
+        if (cur_rev.is_none() || (al_at(x, slot) <= al_at(head(cur_rev), slot))) {
+            xal_runs_vdesc(tail(xs), slot, cons(x, cur_rev), runs)
+        } else {
+            xal_runs_vdesc(tail(xs), slot, vec![x], cons(reverse(cur_rev), runs))
+        }
+    }
+}
+
+/// Repeatedly merge descending vector runs until a single sorted list remains.
+pub fn xal_msort_vdesc_runs(runs: Val, slot: Val) -> Val {
+    if runs.is_none() {
+        None
+    } else if tail(runs).is_none() {
+        head(runs)
+    } else {
+        xal_msort_vdesc_runs(xal_merge_vdesc_pass(runs, slot, None), slot)
+    }
+}
+
+/// Sort parallel compile job vectors descending by estimated cost (size) for LPT load balancing.
+pub fn xal_sort_vdesc(xs: Val, slot: Val) -> Val {
+    if (xs.is_none() || tail(xs).is_none()) {
+        xs
+    } else {
+        xal_msort_vdesc_runs(xal_runs_vdesc(xs, slot, None, None), slot)
+    }
+}
+
+/// Path Helpers
+/// Scan backward from index i to find the last occurrence of byte b, or -1 if absent.
+pub fn xal_rfind_byte(s: Val, b: Val, i: Val) -> Val {
+    if (i < 0) {
+        -1
+    } else if (al_at(s, i) == b) {
+        i
+    } else {
+        xal_rfind_byte(s, b, al_wrap((i - 1)))
+    }
+}
+
+/// Return the parent directory portion of a POSIX path.
+pub fn xal_path_dirname(p: Val) -> Val {
+    let n = p.len();
+    let idx = xal_rfind_byte(p, 47, al_wrap((n - 1)));
+    if (idx < 0) {
+        "."
+    } else if (idx == 0) {
+        "/"
+    } else {
+        (&p[0..idx] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    }
+}
+
+/// Return the final filename component of a POSIX path.
+pub fn xal_path_basename(p: Val) -> Val {
+    let n = p.len();
+    let idx = xal_rfind_byte(p, 47, al_wrap((n - 1)));
+    if (idx < 0) {
+        p
+    } else {
+        (&p[al_wrap((idx + 1))..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    }
+}
+
+/// Join two path components with a single slash, omitting empty or '.' prefixes.
+pub fn xal_path_join(a: Val, b: Val) -> Val {
+    let la = a.len();
+    if ((la == 0) || (a == ".")) {
+        b
+    } else if (al_at(a, al_wrap((la - 1))) == 47) {
+        concat(a, b)
+    } else {
+        concat(a, "/", b)
+    }
+}
+
+/// Strip the trailing '.ext' suffix from a filename when a dot appears after index 0.
+pub fn xal_strip_ext(name: Val) -> Val {
+    let n = name.len();
+    let idx = xal_rfind_byte(name, 46, al_wrap((n - 1)));
+    if (idx > 0) {
+        (&name[0..idx] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    } else {
+        name
+    }
+}
+
+/// Check whether a byte is safe for sanitized cache filenames (alphanumeric, '_', '-', '.').
+pub fn xal_is_stem_ok(c: Val) -> Val {
+    (((c >= 48) && (c <= 57)) || (((c >= 65) && (c <= 90)) || (((c >= 97) && (c <= 122)) || ((c == 95) || ((c == 45) || (c == 46))))))
+}
+
+/// Collapse runs of unsafe path characters into single underscores to form a safe cache stem.
+pub fn xal_safe_stem_loop(s: Val, i: Val, n: Val, in_bad: Val, acc: Val) -> Val {
+    if (i >= n) {
+        bytes_concat(reverse(acc))
+    } else {
+        let c = al_at(s, i);
+        if al_truthy(xal_is_stem_ok(c)) {
+            xal_safe_stem_loop(s, al_wrap((i + 1)), n, None, cons(bytes_byte(c), acc))
+        } else if al_truthy(in_bad) {
+            xal_safe_stem_loop(s, al_wrap((i + 1)), n, true, acc)
+        } else {
+            xal_safe_stem_loop(s, al_wrap((i + 1)), n, true, cons("_", acc))
+        }
+    }
+}
+
+/// Sanitize a source filename stem for cache artifact naming, using fallback if empty.
+pub fn xal_safe_stem(raw: Val, fallback: Val) -> Val {
+    let res = xal_safe_stem_loop(raw, 0, raw.len(), None, None);
+    if (res.len() == 0) {
+        fallback
+    } else {
+        res
+    }
+}
+
+/// Create each missing directory prefix along dir using sys-mkdir.
+// !caps: !fs-rw
+pub fn xal_mkdir_p_loop(dir: Val, pos: Val, n: Val) -> Val {
+    if (pos >= n) {
+        sys_mkdir(dir)
+    } else {
+        let sl = string_find(dir, "/", pos);
+        if (sl < 0) {
+            sys_mkdir(dir)
+        } else {
+            if (sl > 0) {
+                sys_mkdir((&dir[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
+            }
+            xal_mkdir_p_loop(dir, al_wrap((sl + 1)), n)
+        }
+    }
+}
+
+/// Ensure a directory and all its parents exist on disk.
+// !caps: !fs
+pub fn xal_mkdir_p(dir: Val) -> Val {
+    if ((dir == "") || (dir == ".") || (dir == "/")) {
+        true
+    } else {
+        let st = sys_stat(dir);
+        if (al_truthy(st) && al_truthy(nth(3, st))) {
+            true
+        } else {
+            xal_mkdir_p_loop(dir, 1, dir.len())
+        }
+    }
+}
+
+/// Write bytes to a timestamped temp file beside path and atomically rename into place.
+// !caps: (!io !fs)
+pub fn xal_atomic_write_ts(data: Val, path: Val, mode: Val, tag: Val, ts: Val) -> Val {
+    let dir = xal_path_dirname(path);
+    let base = xal_path_basename(path);
+    let tmp = xal_path_join(dir, concat(".tmp_", tag, "_", ts, "_", base));
+    xal_mkdir_p(dir);
+    bytes_write_file(data, tmp, mode);
+    if al_truthy(sys_rename(tmp, path)) {
+        true
+    } else {
+        sys_unlink(tmp);
+        None
+    }
+}
+
+/// Atomically write a file using the current nanosecond clock to disambiguate temp names.
+// !caps: (!io !fs)
+pub fn xal_atomic_write(data: Val, path: Val, mode: Val, tag: Val) -> Val {
+    xal_atomic_write_ts(data, path, mode, tag, sys_time_ns().to_string())
+}
+
+/// Construct the domain-separated HMAC-SHA256 input binding an artifact's basename and exact bytes.
+pub fn xal_mac_msg(path: Val, data: Val) -> Val {
+    let base = xal_path_basename(path);
+    bytes_concat(vec!["alien-xao-cache-v1\n", base.len().to_string(), ":", base, "\n", data])
+}
+
+/// Derive the sidecar HMAC-SHA256 tag path ('<path>.mac') for a cached artifact.
+pub fn xal_mac_path(path: Val) -> Val {
+    concat(path, ".mac")
+}
+
+/// Read a non-directory file under xa-try, returning nil if missing or unreadable.
+// !caps: (!fs-ro !try)
+pub fn xal_read_regular(path: Val) -> Val {
+    let st = sys_stat(path);
+    if (st.is_none() || al_truthy(nth(3, st))) {
+        None
+    } else {
+        xal_read_input(path)
+    }
+}
+
+/// Read a non-directory file directly without !try for !actors worker contexts.
+// !caps: !fs-ro
+pub fn xal_read_regular_notry(path: Val) -> Val {
+    let st = sys_stat(path);
+    if (st.is_none() || al_truthy(nth(3, st))) {
+        None
+    } else {
+        xal_read_input_notry(path)
+    }
+}
+
+/// Returns the file bytes only if a valid tag for exactly these bytes exists; else nil.
+// !caps: (!fs-ro !try)
+pub fn xal_read_authentic(key: Val, path: Val) -> Val {
+    let data = xal_read_regular(path);
+    let mac = xal_read_regular(xal_mac_path(path));
+    if ((!data.is_none()) && (!mac.is_none()) && (mac.len() == 32) && (mac == hmac_sha256(key, xal_mac_msg(path, data)))) {
+        data
+    } else {
+        None
+    }
+}
+
+/// Verify an artifact's 32-byte HMAC-SHA256 sidecar without !try, returning its bytes or nil on mismatch.
+// !caps: !fs-ro
+pub fn xal_read_authentic_notry(key: Val, path: Val) -> Val {
+    let data = xal_read_regular_notry(path);
+    let mac = xal_read_regular_notry(xal_mac_path(path));
+    if ((!data.is_none()) && (!mac.is_none()) && (mac.len() == 32) && (mac == hmac_sha256(key, xal_mac_msg(path, data)))) {
+        data
+    } else {
+        None
+    }
+}
+
+/// Return true if a cached file exists and passes HMAC-SHA256 authentication under key.
+// !caps: (!fs-ro !try)
+pub fn xal_authentic_p(key: Val, path: Val) -> Val {
+    (!(xal_read_authentic(key, path)).is_none())
+}
+
+/// Keep the authenticated object bytes for decoding after the entire plan has passed validation.
+// !caps: (!fs-ro !try)
+pub fn xal_read_plan_objects(key: Val, paths: Val, acc: Val) -> Val {
+    if paths.is_none() {
+        (reverse(acc), true)
+    } else {
+        let raw = xal_read_authentic(key, head(paths));
+        if raw.is_none() {
+            (None, None)
+        } else {
+            xal_read_plan_objects(key, tail(paths), cons(raw, acc))
+        }
+    }
+}
+
+/// Atomically write a cached artifact and its mode-0600 HMAC-SHA256 sidecar tag.
+// !caps: (!io !fs)
+pub fn xal_atomic_write_auth_ts(key: Val, data: Val, path: Val, mode: Val, tag: Val, ts: Val) -> Val {
+    if al_truthy(xal_atomic_write_ts(data, path, mode, tag, ts)) {
+        xal_atomic_write_ts(hmac_sha256(key, xal_mac_msg(path, data)), xal_mac_path(path), 384, concat(tag, "m"), ts)
+    } else {
+        None
+    }
+}
+
+/// Atomically write an authenticated cache artifact and sidecar tag using a fresh timestamp.
+// !caps: (!io !fs)
+pub fn xal_atomic_write_auth(key: Val, data: Val, path: Val, mode: Val, tag: Val) -> Val {
+    xal_atomic_write_auth_ts(key, data, path, mode, tag, sys_time_ns().to_string())
+}
+
+/// Return the POSIX shell guard validating ancestor ownership and non-world/group-writable permissions (with UPG check).
+pub fn xal_check_ancestors_script() -> Val {
+    concat("pgdecide() { dg=$1; dgn=$2; dn=$3; dme=$4; dgr=$5; dpw=$6; gc() { case $1 in 0) return 0;; [1-9]*) case $1 in *[!0-9]*) return 1;; esac; [ ${#1} -le 10 ] && [ \"$1\" -le 4294967295 ];; *) return 1;; esac; }; gc \"$dg\" || return 1; [ -n \"$dgr\" ] && [ -n \"$dpw\" ] || return 1; nl=$(printf '\\n_'); nl=${nl%_}; cnt=0; own=0; bad=0; set -f; IFS=$nl; for l in $dgr; do case $l in ''|'#'*) continue;; esac; r=${l#*:}; r=${r#*:}; case $r in *:*) ;; *) continue;; esac; gv=${r%%:*}; gc \"$gv\" || { bad=1; continue; }; if [ \"$gv\" -eq \"$dg\" ]; then cnt=$((cnt+1)); [ \"${l%%:*}\" = \"$dgn\" ] || bad=1; mem=${r#*:}; case $mem in ''|\"$dn\") ;; *) bad=1;; esac; fi; done; for l in $dpw; do case $l in ''|'#'*) continue;; esac; r=${l#*:}; r=${r#*:}; case $r in *:*:*) ;; *) continue;; esac; pu=${r%%:*}; r=${r#*:}; gv=${r%%:*}; gc \"$gv\" || { bad=1; continue; }; if [ \"$gv\" -eq \"$dg\" ]; then if [ \"$pu\" = \"$dme\" ]; then own=1; else bad=1; fi; fi; done; unset IFS; set +f; [ \"$cnt\" -eq 1 ] && [ \"$own\" -eq 1 ] && [ \"$bad\" -eq 0 ]; }; ", "pgsafe() { g=$(/usr/bin/id -g) && gn=$(/usr/bin/id -gn) && n=$(/usr/bin/id -un) || return 1; [ -n \"$g\" ] && [ -n \"$gn\" ] && [ -n \"$n\" ] || return 1; [ \"$(/usr/bin/stat -c %g -- \"$1\")\" = \"$g\" ] || return 1; [ $((0$2 & 002)) -eq 0 ] || return 1; [ -x /usr/bin/getent ] && [ -r /etc/group ] && [ -r /etc/passwd ] || return 1; gg=$(/usr/bin/getent group) || return 1; pp=$(/usr/bin/getent passwd) || return 1; pgdecide \"$g\" \"$gn\" \"$n\" \"$me\" \"$gg\" \"$pp\" || return 1; eg=$(/usr/bin/cat /etc/group) || return 1; ep=$(/usr/bin/cat /etc/passwd) || return 1; pgdecide \"$g\" \"$gn\" \"$n\" \"$me\" \"$eg\" \"$ep\"; }; ", "parent=$directory; while :; do ", "if [ -e \"$parent\" ]; then ", "owner=$(/usr/bin/stat -c %u -- \"$parent\"); [ \"$owner\" = \"$me\" ] || [ \"$owner\" = 0 ]; ", "mode=$(/usr/bin/stat -c %a -- \"$parent\"); ", "[ $((0$mode & 022)) -eq 0 ] || [ $((0$mode & 01000)) -ne 0 ] || pgsafe \"$parent\" \"$mode\"; fi; ", "[ \"$parent\" != / ] || break; parent=${parent%/*}; parent=${parent:-/}; done; ")
+}
+
+/// Return the shell script that verifies/generates the per-user 0600 XAO HMAC key outside the cache directory.
+pub fn xal_cache_secret_script() -> Val {
+    concat("set -eu; PATH=/usr/bin:/bin; umask 077; me=$(id -u); ", "if [ -n \"${ALIEN_XAO_KEY_FILE:-}\" ]; then kf=$ALIEN_XAO_KEY_FILE; kd=$(dirname -- \"$kf\"); ", "else kd=${XDG_CONFIG_HOME:-${HOME:?HOME not set}/.config}/alien; kf=$kd/xao-cache.key; fi; ", "case $kf in /*) ;; *) exit 1;; esac; [ ! -L \"$kd\" ]; directory=$(realpath -m -- \"$kd\"); ", xal_check_ancestors_script(), "if [ -z \"${ALIEN_XAO_KEY_FILE:-}\" ]; then mkdir -p -- \"$directory\"; fi; kd=$directory; kf=$kd/$(basename -- \"$kf\"); ", "[ -d \"$kd\" ] && [ ! -L \"$kd\" ]; [ \"$(stat -c %u -- \"$kd\")\" = \"$me\" ]; ", "m=$(stat -c %a -- \"$kd\"); [ $((0$m & 022)) -eq 0 ]; ", "if [ ! -e \"$kf\" ] && [ ! -L \"$kf\" ]; then t=$(mktemp -- \"$kd/.key.XXXXXX\"); ", "head -c 32 /dev/urandom | od -An -v -tx1 | tr -d ' \\n' > \"$t\"; { mv -n -- \"$t\" \"$kf\" || true; }; rm -f -- \"$t\"; fi; ", "[ -f \"$kf\" ] && [ ! -L \"$kf\" ]; [ \"$(stat -c %u -- \"$kf\")\" = \"$me\" ]; ", "m=$(stat -c %a -- \"$kf\"); [ $((0$m & 077)) -eq 0 ]; [ \"$(stat -c %h -- \"$kf\")\" = 1 ]; ", "k=$(cat -- \"$kf\"); [ ${#k} -ge 32 ]; printf '%s\\0%s' \"$kf\" \"$k\"")
+}
+
+/// Returns (values secret-or-nil key-path-or-nil err-or-nil)
+/// Establish or load the private per-user HMAC cache key and return both the secret and its file path.
+// !caps: !exec
+pub fn xal_resolve_cache_secret_with_path() -> Val {
+    let res = sys_exec(vec!["/bin/sh", "-c", xal_cache_secret_script()], "");
+    let out = head(tail(res));
+    let nul = (if (head(res) == 0) { bytes_find_byte(out, 0, 0) } else { -1 });
+    if ((head(res) == 0) && (nul > 0) && (al_wrap((out.len() - al_wrap((nul + 1)))) >= 32)) {
+        ((&out[al_wrap((nul + 1))..out.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), (&out[0..nul] /* approximate: byte-string sub, panics off a UTF-8 boundary */), None)
+    } else {
+        (None, None, concat("Cannot establish the private XAO cache authentication key (set ALIEN_XAO_KEY_FILE to a 0600 user-owned file in a private directory): ", xal_tail_str(nth(2, res), 300)))
+    }
+}
+
+/// Returns (values secret-or-nil err-or-nil)
+/// Establish or load the private per-user HMAC cache key, discarding its file path.
+// !caps: !exec
+pub fn xal_resolve_cache_secret() -> Val {
+    let (secret, _kp, err) = xal_resolve_cache_secret_with_path();
+    (secret, err)
+}
+
+/// Verify output ancestor permissions and create a private 0700 staging directory beside the final ELF path.
+// !caps: (!fs !exec)
+pub fn xal_output_staging(path: Val) -> Val {
+    let dir = xal_path_dirname(path);
+    let check = concat("set -eu; umask 077; directory=$(/usr/bin/realpath -m -- \"$1\"); me=$(/usr/bin/id -u); ", xal_check_ancestors_script(), "/usr/bin/mkdir -p -- \"$directory\"; ", "exec /usr/bin/mktemp -d -- \"$directory/.alien-xao.XXXXXXXX\"");
+    let res = sys_exec(vec!["/bin/sh", "-c", check, "_", dir], "");
+    let out = head(tail(res));
+    if ((!(head(res) == 0)) || (out.len() < 2)) {
+        (None, "Cannot stage XAO output under an untrusted or inaccessible directory")
+    } else {
+        ((&out[0..al_wrap((out.len() - 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */), None)
+    }
+}
+
+/// Write the linked ELF64 executable (mode 0755) into a trusted staging dir and atomically rename it into place.
+// !caps: (!fs !exec !try)
+pub fn xal_publish_elf(data: Val, path: Val) -> Val {
+    let (staging, err) = xal_output_staging(path);
+    if al_truthy(err) {
+        None
+    } else {
+        let file = xal_path_join(staging, "elf");
+        let destination = xal_path_join(xal_path_dirname(staging), xal_path_basename(path));
+        let written = xa_try((|| {
+    bytes_write_file(data, file, 493)
+}));
+        let published = (if al_eq(al_at(written, 0), sym("ok")) { sys_rename(file, destination) } else { None });
+        xal_rm_temp_dir(staging);
+        published
+    }
+}
+
+/// Map a 4-bit nibble (0..15) to its lowercase hexadecimal digit string.
+pub fn xal_hex_ch(n: Val) -> Val {
+    match n {
+        0 => {
+            "0"
+        }
+        1 => {
+            "1"
+        }
+        2 => {
+            "2"
+        }
+        3 => {
+            "3"
+        }
+        4 => {
+            "4"
+        }
+        5 => {
+            "5"
+        }
+        6 => {
+            "6"
+        }
+        7 => {
+            "7"
+        }
+        8 => {
+            "8"
+        }
+        9 => {
+            "9"
+        }
+        10 => {
+            "a"
+        }
+        11 => {
+            "b"
+        }
+        12 => {
+            "c"
+        }
+        13 => {
+            "d"
+        }
+        14 => {
+            "e"
+        }
+        _ => {
+            "f"
+        }
+    }
+}
+
+/// Format a 32-bit unsigned integer as an 8-character lowercase hexadecimal string.
+pub fn xal_u32_hex8(u: Val) -> Val {
+    bytes_concat(vec![xal_hex_ch(((u >> 28) & 15)), xal_hex_ch(((u >> 24) & 15)), xal_hex_ch(((u >> 20) & 15)), xal_hex_ch(((u >> 16) & 15)), xal_hex_ch(((u >> 12) & 15)), xal_hex_ch(((u >> 8) & 15)), xal_hex_ch(((u >> 4) & 15)), xal_hex_ch((u & 15))])
+}
+
+/// Tail-recursively hex-encode a raw byte string into lowercase ASCII hex.
+pub fn xal_hex_bytes_loop(d: Val, i: Val, n: Val, acc: Val) -> Val {
+    if (i >= n) {
+        bytes_concat(reverse(acc))
+    } else {
+        let b = al_at(d, i);
+        xal_hex_bytes_loop(d, al_wrap((i + 1)), n, cons(xal_hex_ch((b & 15)), cons(xal_hex_ch(((b >> 4) & 15)), acc)))
+    }
+}
+
+/// Compute the full 64-character lowercase SHA-256 hex digest of a byte string.
+pub fn xal_hash16(s: Val) -> Val {
+    xal_hex_bytes_loop(sha256(s), 0, 32, None)
+}
+
+/// Return the 8-hex-char prefix of a string's SHA-256 digest for compact artifact naming.
+pub fn xal_hash8(s: Val) -> Val {
+    (&xal_hash16(s)[0..8] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+}
+
+/// SHA-256 over an unambiguous (u64 length-prefixed) encoding of the parts.
+pub fn xal_hash16_multi_loop(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        xal_hash16(bytes_concat(reverse(acc)))
+    } else {
+        xal_hash16_multi_loop(tail(xs), cons(head(xs), cons(bytes_u64(head(xs).len()), acc)))
+    }
+}
+
+/// Compute a length-prefixed SHA-256 content identity over a list of byte strings.
+pub fn xal_hash16_multi(xs: Val) -> Val {
+    xal_hash16_multi_loop(xs, None)
+}
+
+/// Tail-recursively encode arbitrary raw digest bytes into lowercase hex characters.
+pub fn xal_bytes_hex_loop(b: Val, i: Val, n: Val, acc: Val) -> Val {
+    if (i >= n) {
+        bytes_concat(reverse(acc))
+    } else {
+        let v = al_at(b, i);
+        xal_bytes_hex_loop(b, al_wrap((i + 1)), n, cons(xal_hex_ch((v & 15)), cons(xal_hex_ch(((v >> 4) & 15)), acc)))
+    }
+}
+
+/// Hash a string with SHA-256 and return its lowercase hex digest.
+pub fn xal_sha256_hex(s: Val) -> Val {
+    let d = sha256(s);
+    xal_bytes_hex_loop(d, 0, d.len(), None)
+}
+
+/// Encode a list of strings with '<len>:<bytes>\n' framing for unambiguous multi-part hashing.
+pub fn xal_frame_parts_loop(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        bytes_concat(reverse(acc))
+    } else {
+        let x = head(xs);
+        xal_frame_parts_loop(tail(xs), cons("\n", cons(x, cons(":", cons(x.len().to_string(), acc)))))
+    }
+}
+
+/// Compute an unambiguous SHA-256 hex digest over framed multi-part inputs.
+pub fn xal_sha256_multi_hex(xs: Val) -> Val {
+    xal_sha256_hex(xal_frame_parts_loop(xs, None))
+}
+
+/// Decode one ASCII hex digit byte to 0..15, or -1 if invalid.
+pub fn xal_hex_nib(c: Val) -> Val {
+    if ((c >= 48) && (c <= 57)) {
+        al_wrap((c - 48))
+    } else if ((c >= 97) && (c <= 102)) {
+        al_wrap((c - 87))
+    } else if ((c >= 65) && (c <= 70)) {
+        al_wrap((c - 55))
+    } else {
+        -1
+    }
+}
+
+/// Decode the remaining (<8 hex chars) byte pairs at the end of a hex-encoded XAO1 section.
+pub fn xal_hex_dec_tail(s: Val, i: Val, end: Val, acc: Val) -> Val {
+    if (i >= end) {
+        (bytes_concat(reverse(acc)), None)
+    } else {
+        let hi = xal_hex_nib(al_at(s, i));
+        let lo = xal_hex_nib(al_at(s, al_wrap((i + 1))));
+        if ((hi < 0) || (lo < 0)) {
+            (None, "Invalid hex digit")
+        } else {
+            xal_hex_dec_tail(s, al_wrap((i + 2)), end, cons(bytes_byte((al_wrap((hi << 4)) | lo)), acc))
+        }
+    }
+}
+
+/// Fast-path decode 8 hex digits (4 bytes) per iteration into little-endian u32 chunks.
+pub fn xal_hex_dec_u32(s: Val, i: Val, lim: Val, end: Val, acc: Val) -> Val {
+    if (i > lim) {
+        xal_hex_dec_tail(s, i, end, acc)
+    } else {
+        let n0 = xal_hex_nib(al_at(s, i));
+        let n1 = xal_hex_nib(al_at(s, al_wrap((i + 1))));
+        let n2 = xal_hex_nib(al_at(s, al_wrap((i + 2))));
+        let n3 = xal_hex_nib(al_at(s, al_wrap((i + 3))));
+        let n4 = xal_hex_nib(al_at(s, al_wrap((i + 4))));
+        let n5 = xal_hex_nib(al_at(s, al_wrap((i + 5))));
+        let n6 = xal_hex_nib(al_at(s, al_wrap((i + 6))));
+        let n7 = xal_hex_nib(al_at(s, al_wrap((i + 7))));
+        if ((((n0 | n1) | (n2 | n3)) | ((n4 | n5) | (n6 | n7))) < 0) {
+            (None, "Invalid hex digit")
+        } else {
+            let b0 = (al_wrap((n0 << 4)) | n1);
+            let b1 = (al_wrap((n2 << 4)) | n3);
+            let b2 = (al_wrap((n4 << 4)) | n5);
+            let b3 = (al_wrap((n6 << 4)) | n7);
+            let w = (b0 | (al_wrap((b1 << 8)) | (al_wrap((b2 << 16)) | al_wrap((b3 << 24)))));
+            xal_hex_dec_u32(s, al_wrap((i + 8)), lim, end, cons(bytes_u32(w), acc))
+        }
+    }
+}
+
+/// Decode an even-length hex slice [start, end) into raw section bytes.
+pub fn xal_hex_decode(s: Val, start: Val, end: Val) -> Val {
+    let len_2 = al_wrap((end - start));
+    if (len_2 == 0) {
+        ("", None)
+    } else if (!((len_2 & 1) == 0)) {
+        (None, "Odd-length hex string")
+    } else {
+        xal_hex_dec_u32(s, start, al_wrap((end - 8)), end, None)
+    }
+}
+
+/// Tail-recursively encode raw section bytes into lowercase hexadecimal.
+pub fn xal_hex_enc_loop(s: Val, i: Val, n: Val, acc: Val) -> Val {
+    if (i >= n) {
+        bytes_concat(reverse(acc))
+    } else {
+        let b = al_at(s, i);
+        xal_hex_enc_loop(s, al_wrap((i + 1)), n, cons(xal_hex_ch((b & 15)), cons(xal_hex_ch((b >> 4)), acc)))
+    }
+}
+
+/// Encode a binary string into lowercase hexadecimal for XAO1 ASCII serialization.
+pub fn xal_hex_encode(s: Val) -> Val {
+    xal_hex_enc_loop(s, 0, s.len(), None)
+}
+
+/// Parse unsigned decimal digits within a slice, guarding against fixnum overflow.
+pub fn xal_parse_int_digits(s: Val, i: Val, end: Val, acc: Val) -> Val {
+    if (i >= end) {
+        (acc, true)
+    } else {
+        let c = al_at(s, i);
+        if ((c >= 48) && (c <= 57)) {
+            if (acc > 100000000000000) {
+                (0, None)
+            } else {
+                xal_parse_int_digits(s, al_wrap((i + 1)), end, al_wrap((al_wrap((acc * 10)) + al_wrap((c - 48)))))
+            }
+        } else {
+            (0, None)
+        }
+    }
+}
+
+/// Parse an optional-sign decimal integer directly from a string slice without allocating substrings.
+pub fn xal_parse_int_slice(s: Val, start: Val, end: Val) -> Val {
+    if (start >= end) {
+        (0, None)
+    } else if (al_at(s, start) == 45) {
+        if (al_wrap((start + 1)) == end) {
+            (0, None)
+        } else {
+            let (v, ok) = xal_parse_int_digits(s, al_wrap((start + 1)), end, 0);
+            if al_truthy(ok) {
+                (al_wrap((0 - v)), true)
+            } else {
+                (0, None)
+            }
+        }
+    } else {
+        xal_parse_int_digits(s, start, end, 0)
+    }
+}
+
+/// Check that every byte in [i, end) is an ASCII decimal digit.
+pub fn xal_all_digits_slice(s: Val, i: Val, end: Val) -> Val {
+    if (i >= end) {
+        true
+    } else {
+        let c = al_at(s, i);
+        if ((c >= 48) && (c <= 57)) {
+            xal_all_digits_slice(s, al_wrap((i + 1)), end)
+        } else {
+            None
+        }
+    }
+}
+
+/// Test whether slice [start, end) syntactically represents an optional-sign decimal integer.
+pub fn xal_is_int_slice(s: Val, start: Val, end: Val) -> Val {
+    if (start >= end) {
+        None
+    } else if (al_at(s, start) == 45) {
+        (if (al_wrap((start + 1)) < end) { xal_all_digits_slice(s, al_wrap((start + 1)), end) } else { None })
+    } else {
+        xal_all_digits_slice(s, start, end)
+    }
+}
+
+/// Parse unsigned decimal digits up to the signed 61-bit fixnum maximum for capability/uniqueness masks.
+pub fn xal_parse_u60_digits(s: Val, i: Val, end: Val, acc: Val) -> Val {
+    if (i >= end) {
+        (acc, true)
+    } else {
+        let c = al_at(s, i);
+        if ((c >= 48) && (c <= 57)) {
+            let d = al_wrap((c - 48));
+            if ((acc > 115292150460684697) || ((acc == 115292150460684697) && (d > 5))) {
+                (0, None)
+            } else {
+                xal_parse_u60_digits(s, al_wrap((i + 1)), end, al_wrap((al_wrap((acc * 10)) + d)))
+            }
+        } else {
+            (0, None)
+        }
+    }
+}
+
+/// Parse a non-negative 60-bit mask integer directly from a string slice.
+pub fn xal_parse_u60_slice(s: Val, start: Val, end: Val) -> Val {
+    if (start >= end) {
+        (0, None)
+    } else {
+        xal_parse_u60_digits(s, start, end, 0)
+    }
+}
+
+/// Detect whether obj-id uses the per-unit local symbol prefix ('o..._') separating private symbols from globals.
+pub fn xal_obj_has_local_pfx(obj_id: Val) -> Val {
+    let n = obj_id.len();
+    ((n >= 3) && ((!(obj_id == "_runtime")) && ((al_at(obj_id, 0) == 111) && (al_at(obj_id, al_wrap((n - 1))) == 95))))
+}
+
+/// Check whether a symbol name ends with '_body' (used to identify internal tail-entry labels).
+pub fn xal_body_suffix_p(sym_2: Val) -> Val {
+    let n = sym_2.len();
+    (if (n >= 5) { string_eq_at(sym_2, al_wrap((n - 5)), "_body") } else { None })
+}
+
+/// Every compiler-emitted public function has a corresponding closure.
+/// Older XAO1 compilers also emitted tail entries under xfn:*_body.
+pub fn xal_body_name_closures(defs: Val, acc: Val) -> Val {
+    if defs.is_none() {
+        acc
+    } else {
+        let sym_2 = head(head(defs));
+        xal_body_name_closures(tail(defs), (if (al_truthy(string_eq_at(sym_2, 0, "xclo:")) && al_truthy(xal_body_suffix_p(sym_2))) { map_put(acc, sym_2, true) } else { acc }))
+    }
+}
+
+/// Test whether a symbol belongs exclusively to this object unit via its obj-id prefix.
+pub fn xal_is_private_sym(sym_2: Val, obj_id: Val, has_pfx: Val) -> Val {
+    (if al_truthy(has_pfx) { string_eq_at(sym_2, 0, obj_id) } else { None })
+}
+
+/// Identify unit-private .text labels (xbody:* and unexported xfn:*_body tail entries).
+pub fn xal_is_private_text_sym(sym_2: Val, body_closures: Val) -> Val {
+    al_or(string_eq_at(sym_2, 0, "xbody:"), || (if al_truthy(string_eq_at(sym_2, 0, "xfn:")) { (if al_truthy(xal_body_suffix_p(sym_2)) { (!(body_closures.contains_key(concat("xclo:", xal_slice_opt(sym_2, 4, sym_2.len()))))) } else { None }) } else { None }))
+}
+
+/// Split defs into (global-defs-bin, updated-loc-map) where loc-map[sym] = 0x80000000 | (sec<<29) | off
+pub fn xal_split_defs_loop(defs: Val, obj_id: Val, has_pfx: Val, sec: Val, sec_len: Val, loc_map: Val, body_closures: Val, gacc: Val) -> Val {
+    if defs.is_none() {
+        vec![(if gacc.is_none() { "" } else { bytes_concat(reverse(gacc)) }), loc_map]
+    } else {
+        let d = head(defs);
+        let sym_2 = head(d);
+        let off = tail(d);
+        if ((off < 0) || (off > sec_len) || (off >= 536870912) || (((sec == 1) || (sec == 2)) && (sec_len == 0))) {
+            panic!("{}", concat("Object ", obj_id, ": def ", sym_2, " offset ", off.to_string(), " out of range"));
+        } else if (al_truthy(xal_is_private_sym(sym_2, obj_id, has_pfx)) || ((sec == 0) && al_truthy(xal_is_private_text_sym(sym_2, body_closures)))) {
+            let code = (2147483648 | (al_wrap((sec << 29)) | off));
+            xal_split_defs_loop(tail(defs), obj_id, has_pfx, sec, sec_len, map_put(loc_map, sym_2, code), body_closures, gacc)
+        } else {
+            xal_split_defs_loop(tail(defs), obj_id, has_pfx, sec, sec_len, loc_map, body_closures, cons(sym_2, cons(bytes_u32(sym_2.len()), cons(bytes_u32(off), gacc))))
+        }
+    }
+}
+
+/// Partition section definitions into packed global defs binary and a local target-code map.
+pub fn xal_split_defs(defs: Val, obj_id: Val, has_pfx: Val, sec: Val, sec_len: Val, loc_map: Val, body_closures: Val) -> Val {
+    let r = xal_split_defs_loop(defs, obj_id, has_pfx, sec, sec_len, loc_map, body_closures, None);
+    (al_at(r, 0), al_at(r, 1))
+}
+
+/// Split cdata defs into (other-global-defs-bin, xclo-defs-bin, updated-loc-map, local-xclo-map)
+pub fn xal_split_cdata_defs_loop(defs: Val, obj_id: Val, has_pfx: Val, clen: Val, loc_map: Val, xclo_map: Val, gacc: Val, xacc: Val) -> Val {
+    if defs.is_none() {
+        vec![(if gacc.is_none() { "" } else { bytes_concat(reverse(gacc)) }), (if xacc.is_none() { "" } else { bytes_concat(reverse(xacc)) }), loc_map, xclo_map]
+    } else {
+        let d = head(defs);
+        let sym_2 = head(d);
+        let off = tail(d);
+        if ((off < 0) || (off > clen) || (off >= 536870912) || (clen == 0)) {
+            panic!("{}", concat("Object ", obj_id, ": CDATA_DEF ", sym_2, " offset ", off.to_string(), " out of range"));
+        } else if al_truthy(xal_is_private_sym(sym_2, obj_id, has_pfx)) {
+            let code = (2147483648 | (1610612736 | off));
+            xal_split_cdata_defs_loop(tail(defs), obj_id, has_pfx, clen, map_put(loc_map, sym_2, code), xclo_map, gacc, xacc)
+        } else if ((sym_2.len() >= 5) && al_truthy(string_eq_at(sym_2, 0, "xclo:"))) {
+            xal_split_cdata_defs_loop(tail(defs), obj_id, has_pfx, clen, loc_map, map_put(xclo_map, sym_2, off), gacc, cons(sym_2, cons(bytes_u32(sym_2.len()), cons(bytes_u32(off), xacc))))
+        } else {
+            xal_split_cdata_defs_loop(tail(defs), obj_id, has_pfx, clen, loc_map, xclo_map, cons(sym_2, cons(bytes_u32(sym_2.len()), cons(bytes_u32(off), gacc))), xacc)
+        }
+    }
+}
+
+/// Partition .cdata defs into global defs, deferred xclo:* closure defs, and unit-local offset maps.
+pub fn xal_split_cdata_defs(defs: Val, meta: Val, loc_map: Val) -> Val {
+    let r = xal_split_cdata_defs_loop(defs, al_at(meta, 0), al_at(meta, 1), al_at(meta, 2), loc_map, HashMap::new(), None, None);
+    (al_at(r, 0), al_at(r, 1), al_at(r, 2), al_at(r, 3))
+}
+
+/// Resolve relocations against local target codes or intern external symbol names into dense indices.
+pub fn xal_intern_rels_loop(rels: Val, loc_map: Val, smap: Val, srev: Val, cnt: Val, out: Val) -> Val {
+    if rels.is_none() {
+        vec![reverse(out), smap, srev, cnt]
+    } else {
+        let r = head(rels);
+        let off = head(r);
+        let sym_2 = tail(r);
+        let lv = loc_map.get(sym_2);
+        if al_truthy(lv) {
+            xal_intern_rels_loop(tail(rels), loc_map, smap, srev, cnt, cons(cons(off, lv), out))
+        } else {
+            let sv = smap.get(sym_2);
+            if al_truthy(sv) {
+                xal_intern_rels_loop(tail(rels), loc_map, smap, srev, cnt, cons(cons(off, sv), out))
+            } else {
+                xal_intern_rels_loop(tail(rels), loc_map, map_put(smap, sym_2, cnt), cons(sym_2, srev), al_wrap((cnt + 1)), cons(cons(off, cnt), out))
+            }
+        }
+    }
+}
+
+/// Intern a section's relocations into local target codes and external symbol table indices.
+pub fn xal_intern_rels(rels: Val, loc_map: Val, smap: Val, srev: Val, cnt: Val) -> Val {
+    let r = xal_intern_rels_loop(rels, loc_map, smap, srev, cnt, None);
+    (al_at(r, 0), al_at(r, 1), al_at(r, 2), al_at(r, 3))
+}
+
+/// Serialize sorted (offset . target_code) relocation pairs into packed 8-byte binary records.
+pub fn xal_pack_rel_pairs_loop(rps: Val, acc: Val) -> Val {
+    if rps.is_none() {
+        bytes_concat(reverse(acc))
+    } else {
+        let p = head(rps);
+        xal_pack_rel_pairs_loop(tail(rps), cons(bytes_u32(tail(p)), cons(bytes_u32(head(p)), acc)))
+    }
+}
+
+/// Sort x86-64 relocations by offset and pack them into the XAO6 binary relocation table.
+pub fn xal_pack_rel_pairs(rps: Val) -> Val {
+    if rps.is_none() {
+        ""
+    } else {
+        xal_pack_rel_pairs_loop(xal_sort_by_car_fx(rps), None)
+    }
+}
+
+/// Pair each AArch64 relocation with its low 29-bit byte offset so sorting ignores the 3-bit kind tag.
+pub fn xal_tag_off29(rps: Val, acc: Val) -> Val {
+    if rps.is_none() {
+        reverse(acc)
+    } else {
+        let p = head(rps);
+        xal_tag_off29(tail(rps), cons(cons((head(p) & 536870911), p), acc))
+    }
+}
+
+/// Strip temporary 29-bit sort keys after ordering AArch64 relocations by byte offset.
+pub fn xal_untag_rel_pairs(tagged: Val, acc: Val) -> Val {
+    if tagged.is_none() {
+        reverse(acc)
+    } else {
+        xal_untag_rel_pairs(tail(tagged), cons(tail(head(tagged)), acc))
+    }
+}
+
+/// Sort AArch64 relocations by low-29-bit offset and pack them into the XAO6 relocation table.
+pub fn xal_pack_rel_pairs_a64(rps: Val) -> Val {
+    if rps.is_none() {
+        ""
+    } else {
+        xal_pack_rel_pairs_loop(xal_untag_rel_pairs(xal_sort_by_car_fx(xal_tag_off29(rps, None)), None), None)
+    }
+}
+
+/// Serialize interned external symbol names into u32-length-prefixed binary records.
+pub fn xal_pack_syms_loop(syms: Val, acc: Val) -> Val {
+    if syms.is_none() {
+        bytes_concat(reverse(acc))
+    } else {
+        let s = head(syms);
+        xal_pack_syms_loop(tail(syms), cons(s, cons(bytes_u32(s.len()), acc)))
+    }
+}
+
+/// Pack EXPORT entries, replacing local xclo/cstr symbols with direct .cdata offsets when unit-local.
+pub fn xal_pack_exports_loop(exps: Val, loc_map: Val, xclo_map: Val, acc: Val) -> Val {
+    if exps.is_none() {
+        bytes_concat(reverse(acc))
+    } else {
+        let e = head(exps);
+        let fn_ = al_at(e, 0);
+        let clo = al_at(e, 1);
+        let cstr = al_at(e, 2);
+        let ar = al_at(e, 3);
+        let a0 = cons(fn_, cons(bytes_u32(fn_.len()), acc));
+        let xoff = xclo_map.get(clo);
+        let a1 = (if al_truthy(xoff) { cons(bytes_u32(xoff), a0) } else { cons(clo, cons(bytes_u32(clo.len()), cons(bytes_u32(4294967295), a0))) });
+        let lv = loc_map.get(cstr);
+        if (al_truthy(lv) && (((lv >> 29) & 3) == 3)) {
+            let coff = (lv & 536870911);
+            xal_pack_exports_loop(tail(exps), loc_map, xclo_map, cons(bytes_u32(ar), cons(bytes_u32(coff), a1)))
+        } else {
+            xal_pack_exports_loop(tail(exps), loc_map, xclo_map, cons(bytes_u32(ar), cons(cstr, cons(bytes_u32(cstr.len()), cons(bytes_u32(4294967295), a1)))))
+        }
+    }
+}
+
+/// Check whether a .text definition list defines '_start', identifying the runtime object.
+pub fn xal_has_start_def(defs: Val) -> Val {
+    if defs.is_none() {
+        None
+    } else if (caar(defs) == "_start") {
+        true
+    } else {
+        xal_has_start_def(tail(defs))
+    }
+}
+
+/// Serialize a sorted string->u64 map into packed binary [u32 slen, name, u64 val] entries.
+pub fn xal_pack_u64_map_loop(keys: Val, mp: Val, acc: Val) -> Val {
+    if keys.is_none() {
+        if acc.is_none() {
+            ""
+        } else {
+            bytes_concat(reverse(acc))
+        }
+    } else {
+        let k = head(keys);
+        xal_pack_u64_map_loop(tail(keys), mp, cons(bytes_u64(mp.get(k)), cons(k, cons(bytes_u32(k.len()), acc))))
+    }
+}
+
+/// Deterministically pack a uniqueness or capability bitmask map into canonical XAO6 binary form.
+pub fn xal_pack_u64_map(mp: Val) -> Val {
+    let keys = map_keys(mp);
+    if keys.is_none() {
+        ""
+    } else {
+        xal_pack_u64_map_loop(xal_sort_str_list(keys), mp, None)
+    }
+}
+
+/// Tail-recursively unpack [u32 slen, name, u64 val] entries into a HAMT map.
+pub fn xal_unpack_u64_map_loop(bin: Val, pos: Val, n: Val, mp: Val) -> Val {
+    if (pos >= n) {
+        mp
+    } else {
+        let (nm, p1) = xal_read_str_at(bin, pos);
+        let val = xal_read_u64_at(bin, p1);
+        xal_unpack_u64_map_loop(bin, al_wrap((p1 + 8)), n, map_put(mp, nm, val))
+    }
+}
+
+/// Unpack a binary uniqueness or capability bitmask table from an XAO6 object.
+pub fn xal_unpack_u64_map(bin: Val) -> Val {
+    if (bin.len() == 0) {
+        HashMap::new()
+    } else {
+        xal_unpack_u64_map_loop(bin, 0, bin.len(), HashMap::new())
+    }
+}
+
+/// Assemble the 23-slot packed XaoObject vector from raw parsed sections, pre-resolving local relocs and exports.
+pub fn xal_build_obj_arch(obj_id: Val, init_sym: Val, is_rt: Val, text_b: Val, text_defs: Val, text_rel32: Val, gdata_b: Val, gdata_defs: Val, mdata_b: Val, mdata_defs: Val, cdata_b: Val, cdata_defs: Val, cdata_rel64: Val, exports: Val, is_a64: Val) -> Val {
+    let rt = (if al_truthy(is_rt) { is_rt } else { (if (obj_id == "_runtime") { true } else { (if (obj_id == "rt") { true } else { (if (obj_id == "runtime") { true } else { xal_has_start_def(text_defs) }) }) }) });
+    let has_pfx = (if (!al_truthy(rt)) { xal_obj_has_local_pfx(obj_id) } else { None });
+    let (td_bin, lm1) = xal_split_defs(text_defs, obj_id, has_pfx, 0, text_b.len(), HashMap::new(), xal_body_name_closures(cdata_defs, HashMap::new()));
+    let (gd_bin, lm2) = xal_split_defs(gdata_defs, obj_id, has_pfx, 1, gdata_b.len(), lm1, None);
+    let (md_bin, lm3) = xal_split_defs(mdata_defs, obj_id, has_pfx, 2, mdata_b.len(), lm2, None);
+    let (cd_bin, xc_bin, lm4, xclo_map) = xal_split_cdata_defs(cdata_defs, vec![obj_id, has_pfx, cdata_b.len()], lm3);
+    let (tr_idx, smap1, srev1, cnt1) = xal_intern_rels(text_rel32, lm4, HashMap::new(), None, 0);
+    let (cr_idx, _smap2, srev2, _cnt2) = xal_intern_rels(cdata_rel64, lm4, smap1, srev1, cnt1);
+    vec![obj_id, init_sym, rt, text_b, gdata_b, mdata_b, cdata_b, td_bin, gd_bin, md_bin, cd_bin, (if al_truthy(is_a64) { xal_pack_rel_pairs_a64(tr_idx) } else { xal_pack_rel_pairs(tr_idx) }), xal_pack_rel_pairs(cr_idx), (if srev2.is_none() { "" } else { xal_pack_syms_loop(reverse(srev2), None) }), (if exports.is_none() { "" } else { xal_pack_exports_loop(exports, lm4, xclo_map, None) }), xc_bin, "", "", "", "", None, None, (if al_truthy(is_a64) { true } else { None })]
+}
+
+/// Assemble an x86-64 XaoObject vector from raw parsed XAO1 sections.
+pub fn xal_build_obj(obj_id: Val, init_sym: Val, is_rt: Val, text_b: Val, text_defs: Val, text_rel32: Val, gdata_b: Val, gdata_defs: Val, mdata_b: Val, mdata_defs: Val, cdata_b: Val, cdata_defs: Val, cdata_rel64: Val, exports: Val) -> Val {
+    xal_build_obj_arch(obj_id, init_sym, is_rt, text_b, text_defs, text_rel32, gdata_b, gdata_defs, mdata_b, mdata_defs, cdata_b, cdata_defs, cdata_rel64, exports, None)
+}
+
+/// XAO2 (wire magic "XAO6" with pre-resolved local relocs, local export clo/cstr offsets, lazy xclo defs, !unique & effect cap tables, arch flag)
+pub fn xal_encode_xao2(obj: Val) -> Val {
+    let obj_id = al_at(obj, 0);
+    let init_sym = al_at(obj, 1);
+    let init_s = (if al_truthy(init_sym) { init_sym } else { "" });
+    let is_a64 = (if (obj.len() > 22) { al_at(obj, 22) } else { None });
+    let flags = ((if al_truthy(al_at(obj, 2)) { 1 } else { 0 }) | ((if al_truthy(init_sym) { 2 } else { 0 }) | ((if al_truthy(al_at(obj, 20)) { 4 } else { 0 }) | ((if al_truthy(al_at(obj, 21)) { 8 } else { 0 }) | (if al_truthy(is_a64) { 16 } else { 0 })))));
+    let tb = al_at(obj, 3);
+    let gb = al_at(obj, 4);
+    let mb = al_at(obj, 5);
+    let cb = al_at(obj, 6);
+    let td = al_at(obj, 7);
+    let gd = al_at(obj, 8);
+    let md = al_at(obj, 9);
+    let cd = al_at(obj, 10);
+    let tr = al_at(obj, 11);
+    let cr = al_at(obj, 12);
+    let rs = al_at(obj, 13);
+    let ex = al_at(obj, 14);
+    let xc = al_at(obj, 15);
+    let ue = al_at(obj, 16);
+    let uc = al_at(obj, 17);
+    let ce = al_at(obj, 18);
+    let cc = al_at(obj, 19);
+    bytes_concat(vec!["XAO6", bytes_u32(flags), bytes_u32(obj_id.len()), bytes_u32(init_s.len()), bytes_u32(tb.len()), bytes_u32(gb.len()), bytes_u32(mb.len()), bytes_u32(cb.len()), bytes_u32(td.len()), bytes_u32(gd.len()), bytes_u32(md.len()), bytes_u32(cd.len()), bytes_u32(tr.len()), bytes_u32(cr.len()), bytes_u32(rs.len()), bytes_u32(ex.len()), bytes_u32(xc.len()), bytes_u32(ue.len()), bytes_u32(uc.len()), bytes_u32(ce.len()), bytes_u32(cc.len()), obj_id, init_s, tb, gb, mb, cb, td, gd, md, cd, tr, cr, rs, ex, xc, ue, uc, ce, cc])
+}
+
+/// Validate XAO6 magic, section lengths, and alignment, and slice a cached binary into a 23-slot XaoObject.
+pub fn xal_decode_xao2(raw: Val) -> Val {
+    let n = raw.len();
+    if ((n < 84) || (!(al_truthy(string_eq_at(raw, 0, "XAO6"))))) {
+        panic!("{}", "Invalid XAO6 magic or truncated header");
+    } else {
+        let flags = xal_read_u32_at(raw, 4);
+        let l_id = xal_check_sec_len(xal_read_u32_at(raw, 8), "obj_id");
+        let l_in = xal_check_sec_len(xal_read_u32_at(raw, 12), "init_sym");
+        let l_tb = xal_check_sec_len(xal_read_u32_at(raw, 16), "text");
+        let l_gb = xal_check_sec_len(xal_read_u32_at(raw, 20), "gdata");
+        let l_mb = xal_check_sec_len(xal_read_u32_at(raw, 24), "mdata");
+        let l_cb = xal_check_sec_len(xal_read_u32_at(raw, 28), "cdata");
+        let l_td = xal_check_sec_len(xal_read_u32_at(raw, 32), "text_defs");
+        let l_gd = xal_check_sec_len(xal_read_u32_at(raw, 36), "gdata_defs");
+        let l_md = xal_check_sec_len(xal_read_u32_at(raw, 40), "mdata_defs");
+        let l_cd = xal_check_sec_len(xal_read_u32_at(raw, 44), "cdata_defs");
+        let l_tr = xal_check_sec_len(xal_read_u32_at(raw, 48), "text_rel32");
+        let l_cr = xal_check_sec_len(xal_read_u32_at(raw, 52), "cdata_rel64");
+        let l_rs = xal_check_sec_len(xal_read_u32_at(raw, 56), "rel_syms");
+        let l_ex = xal_check_sec_len(xal_read_u32_at(raw, 60), "exports");
+        let l_xc = xal_check_sec_len(xal_read_u32_at(raw, 64), "xclo_defs");
+        let l_ue = xal_check_sec_len(xal_read_u32_at(raw, 68), "uexp");
+        let l_uc = xal_check_sec_len(xal_read_u32_at(raw, 72), "uchk");
+        let l_ce = xal_check_sec_len(xal_read_u32_at(raw, 76), "cexp");
+        let l_cc = xal_check_sec_len(xal_read_u32_at(raw, 80), "cchk");
+        let p0 = 84;
+        let p1 = al_wrap((p0 + l_id));
+        let p2 = al_wrap((p1 + l_in));
+        let p3 = al_wrap((p2 + l_tb));
+        let p4 = al_wrap((p3 + l_gb));
+        let p5 = al_wrap((p4 + l_mb));
+        let p6 = al_wrap((p5 + l_cb));
+        let p7 = al_wrap((p6 + l_td));
+        let p8 = al_wrap((p7 + l_gd));
+        let p9 = al_wrap((p8 + l_md));
+        let p10 = al_wrap((p9 + l_cd));
+        let p11 = al_wrap((p10 + l_tr));
+        let p12 = al_wrap((p11 + l_cr));
+        let p13 = al_wrap((p12 + l_rs));
+        let p14 = al_wrap((p13 + l_ex));
+        let p15 = al_wrap((p14 + l_xc));
+        let p16 = al_wrap((p15 + l_ue));
+        let p17 = al_wrap((p16 + l_uc));
+        let p18 = al_wrap((p17 + l_ce));
+        let p19 = al_wrap((p18 + l_cc));
+        if ((!((l_tr & 7) == 0)) || (!((l_cr & 7) == 0))) {
+            panic!("{}", "Malformed XAO6 relocation table length");
+        } else if (!(p19 == n)) {
+            panic!("{}", "Corrupted XAO6 payload length mismatch");
+        } else {
+            (vec![xal_slice_opt(raw, p0, p1), (if ((flags & 2) == 0) { None } else { xal_slice_opt(raw, p1, p2) }), (!((flags & 1) == 0)), xal_slice_opt(raw, p2, p3), xal_slice_opt(raw, p3, p4), xal_slice_opt(raw, p4, p5), xal_slice_opt(raw, p5, p6), xal_slice_opt(raw, p6, p7), xal_slice_opt(raw, p7, p8), xal_slice_opt(raw, p8, p9), xal_slice_opt(raw, p9, p10), xal_slice_opt(raw, p10, p11), xal_slice_opt(raw, p11, p12), xal_slice_opt(raw, p12, p13), xal_slice_opt(raw, p13, p14), xal_slice_opt(raw, p14, p15), xal_slice_opt(raw, p15, p16), xal_slice_opt(raw, p16, p17), xal_slice_opt(raw, p17, p18), xal_slice_opt(raw, p18, p19), (!((flags & 4) == 0)), (!((flags & 8) == 0)), (!((flags & 16) == 0))], None)
+        }
+    }
+}
+
+/// Authenticate a cached .xao2 file via HMAC-SHA256 and decode its XAO6 payload.
+// !caps: (!fs-ro !try)
+pub fn xal_load_xao2_file(key: Val, path: Val) -> Val {
+    let raw = xal_read_authentic(key, path);
+    if raw.is_none() {
+        (None, concat("Missing or unauthenticated XAO2 cache file: ", path))
+    } else {
+        xal_decode_xao2(raw)
+    }
+}
+
+/// XAO1 ASCII Serializer (canonical format matching xa_xao_builder)
+/// Unpack length-prefixed external relocation symbol strings into a 2-level 256-way vector.
+pub fn xal_unpack_syms_v256_loop(bin: Val, pos: Val, n: Val, acc: Val) -> Val {
+    if (pos >= n) {
+        xal_list_to_v256(reverse(acc))
+    } else {
+        let (s, npos) = xal_read_str_at(bin, pos);
+        xal_unpack_syms_v256_loop(bin, npos, n, cons(s, acc))
+    }
+}
+
+/// Build an O(1) 256-way symbol lookup vector from an XAO6 object's rel-syms binary.
+pub fn xal_unpack_syms_v256(bin: Val) -> Val {
+    xal_unpack_syms_v256_loop(bin, 0, bin.len(), None)
+}
+
+/// XAO1 name escaping (see xa-xao-esc in src/xa_comp_mod.aln): \\ \s \t \n \r for backslash/space/TAB/LF/CR, \e for "".
+/// Map a special byte (backslash, space, tab, LF, CR) to its XAO1 ASCII escape sequence.
+pub fn xal_esc_rep(c: Val) -> Val {
+    if (c == 92) {
+        "\\\\"
+    } else if (c == 32) {
+        "\\s"
+    } else if (c == 9) {
+        "\\t"
+    } else if (c == 10) {
+        "\\n"
+    } else if (c == 13) {
+        "\\r"
+    } else {
+        None
+    }
+}
+
+/// Tail-recursively escape special characters in a symbol name for XAO1 ASCII serialization.
+pub fn xal_esc_loop(s: Val, i: Val, n: Val, start: Val, acc: Val) -> Val {
+    if (i >= n) {
+        bytes_concat(reverse(cons((&s[start..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)))
+    } else {
+        let r = xal_esc_rep(al_at(s, i));
+        if r.is_none() {
+            xal_esc_loop(s, al_wrap((i + 1)), n, start, acc)
+        } else {
+            xal_esc_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), cons(r, cons((&s[start..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)))
+        }
+    }
+}
+
+/// Escape an arbitrary symbol name into a single whitespace-free XAO1 ASCII token (empty -> \e).
+pub fn xal_esc(s: Val) -> Val {
+    if (s.len() == 0) {
+        "\\e"
+    } else {
+        xal_esc_loop(s, 0, s.len(), 0, None)
+    }
+}
+
+/// Reverse of xal-esc on text[a,b): returns the name, or nil when the token holds a malformed escape.
+pub fn xal_unesc_loop(s: Val, i: Val, b: Val, start: Val, acc: Val) -> Val {
+    if (i >= b) {
+        bytes_concat(reverse(cons((&s[start..b] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)))
+    } else if (!(al_at(s, i) == 92)) {
+        xal_unesc_loop(s, al_wrap((i + 1)), b, start, acc)
+    } else if (al_wrap((i + 1)) >= b) {
+        None
+    } else {
+        let c = al_at(s, al_wrap((i + 1)));
+        let rep = (if (c == 92) { "\\" } else { (if (c == 115) { " " } else { (if (c == 116) { "\t" } else { (if (c == 110) { "\n" } else { (if (c == 114) { "\r" } else { None }) }) }) }) });
+        if rep.is_none() {
+            None
+        } else {
+            xal_unesc_loop(s, al_wrap((i + 2)), b, al_wrap((i + 2)), cons(rep, cons((&s[start..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)))
+        }
+    }
+}
+
+/// Unescape an XAO1 symbol token slice (decoding \e to empty string), returning nil on malformed escapes.
+pub fn xal_unesc_slice(s: Val, a: Val, b: Val) -> Val {
+    if ((al_wrap((b - a)) == 2) && (al_at(s, a) == 92) && (al_at(s, al_wrap((a + 1))) == 101)) {
+        ""
+    } else {
+        xal_unesc_loop(s, a, b, a, None)
+    }
+}
+
+/// Serialize packed binary section definitions into XAO1 '<TAG> <sym> <off>' lines.
+pub fn xal_ser_defs_loop(tag: Val, bin: Val, pos: Val, n: Val, acc: Val) -> Val {
+    if (pos >= n) {
+        acc
+    } else {
+        let off = xal_read_u32_at(bin, pos);
+        let slen = xal_read_u32_at(bin, al_wrap((pos + 4)));
+        let s0 = al_wrap((pos + 8));
+        let sym_2 = xal_read_slice_at(bin, s0, slen, "def sym");
+        let s1 = al_wrap((s0 + slen));
+        let ln = bytes_concat(vec![tag, " ", xal_esc(sym_2), " ", off.to_string(), "\n"]);
+        xal_ser_defs_loop(tag, bin, s1, n, cons(ln, acc))
+    }
+}
+
+/// Serialize packed x86-64 relocations into XAO1 '<TAG> <off> <sym>' lines.
+pub fn xal_ser_rels_loop(tag: Val, bin: Val, pos: Val, n: Val, sv256: Val, acc: Val) -> Val {
+    if (pos >= n) {
+        acc
+    } else {
+        let off = xal_read_u32_at(bin, pos);
+        let idx = xal_read_u32_at(bin, al_wrap((pos + 4)));
+        let sym_2 = xal_v256_ref(sv256, idx);
+        let ln = bytes_concat(vec![tag, " ", off.to_string(), " ", xal_esc(sym_2), "\n"]);
+        xal_ser_rels_loop(tag, bin, al_wrap((pos + 8)), n, sv256, cons(ln, acc))
+    }
+}
+
+/// Read an EXPORT closure/cstring field as either an external symbol name or '@cdata+<off>'.
+pub fn xal_read_exp_field_str(bin: Val, pos: Val) -> Val {
+    let off = xal_read_u32_at(bin, pos);
+    if (off == 4294967295) {
+        xal_read_str_at(bin, al_wrap((pos + 4)))
+    } else {
+        (concat("@cdata+", off.to_string()), al_wrap((pos + 4)))
+    }
+}
+
+/// Serialize packed binary EXPORT records into XAO1 ASCII lines.
+pub fn xal_ser_exports_loop(bin: Val, pos: Val, n: Val, acc: Val) -> Val {
+    if (pos >= n) {
+        acc
+    } else {
+        let (fn_, p1) = xal_read_str_at(bin, pos);
+        let (clo, p2) = xal_read_exp_field_str(bin, p1);
+        let (cstr, p3) = xal_read_exp_field_str(bin, p2);
+        let ar = xal_u32_to_i32(xal_read_u32_at(bin, p3));
+        let ln = bytes_concat(vec!["EXPORT ", xal_esc(fn_), " ", xal_esc(clo), " ", xal_esc(cstr), " ", ar.to_string(), "\n"]);
+        xal_ser_exports_loop(bin, al_wrap((p3 + 4)), n, cons(ln, acc))
+    }
+}
+
+/// Serialize packed uniqueness/capability u64 mask tables into XAO1 ASCII lines.
+pub fn xal_ser_uniq_lines_loop(tag: Val, bin: Val, pos: Val, n: Val, acc: Val) -> Val {
+    if (pos >= n) {
+        acc
+    } else {
+        let (nm, p1) = xal_read_str_at(bin, pos);
+        let um = xal_read_u64_at(bin, p1);
+        let ln = bytes_concat(vec![tag, " ", xal_esc(nm), " ", um.to_string(), "\n"]);
+        xal_ser_uniq_lines_loop(tag, bin, al_wrap((p1 + 8)), n, cons(ln, acc))
+    }
+}
+
+/// Map an AArch64 3-bit relocation kind (0..3) to its XAO1 directive name.
+pub fn xal_a64_rel_tag(kind: Val) -> Val {
+    match kind {
+        0 => {
+            "TEXT_REL_A64_CALL26"
+        }
+        1 => {
+            "TEXT_REL_A64_JUMP26"
+        }
+        2 => {
+            "TEXT_REL_A64_ADR21"
+        }
+        3 => {
+            "TEXT_REL_A64_ABS64"
+        }
+        _ => {
+            panic!("{}", "Invalid AArch64 relocation kind");
+        }
+    }
+}
+
+/// Serialize packed AArch64 relocations (unpacking kind and 29-bit offset) into XAO1 ASCII lines.
+pub fn xal_ser_a64_rels_loop(bin: Val, pos: Val, n: Val, sv256: Val, acc: Val) -> Val {
+    if (pos >= n) {
+        acc
+    } else {
+        let raw_off = xal_read_u32_at(bin, pos);
+        let kind = ((raw_off >> 29) & 7);
+        let off = (raw_off & 536870911);
+        let idx = xal_read_u32_at(bin, al_wrap((pos + 4)));
+        let sym_2 = xal_v256_ref(sv256, idx);
+        let tag = xal_a64_rel_tag(kind);
+        let ln = bytes_concat(vec![tag, " ", off.to_string(), " ", xal_esc(sym_2), "\n"]);
+        xal_ser_a64_rels_loop(bin, al_wrap((pos + 8)), n, sv256, cons(ln, acc))
+    }
+}
+
+/// Serialize an in-memory XaoObject back into canonical XAO1 ASCII format.
+pub fn xal_serialize_xao1(obj: Val) -> Val {
+    let obj_id = al_at(obj, 0);
+    let init_sym = al_at(obj, 1);
+    let tb = al_at(obj, 3);
+    let gb = al_at(obj, 4);
+    let mb = al_at(obj, 5);
+    let cb = al_at(obj, 6);
+    let td = al_at(obj, 7);
+    let gd = al_at(obj, 8);
+    let md = al_at(obj, 9);
+    let cd = al_at(obj, 10);
+    let tr = al_at(obj, 11);
+    let cr = al_at(obj, 12);
+    let sv = xal_unpack_syms_v256(al_at(obj, 13));
+    let ex = al_at(obj, 14);
+    let xc = al_at(obj, 15);
+    let ue = al_at(obj, 16);
+    let uc = al_at(obj, 17);
+    let ce = al_at(obj, 18);
+    let cc = al_at(obj, 19);
+    let ee = al_at(obj, 20);
+    let pi = al_at(obj, 21);
+    let is_a64 = (if (obj.len() > 22) { al_at(obj, 22) } else { None });
+    let a0 = vec![concat("XAO1 ", obj_id, "\n")];
+    let a0a = (if al_truthy(is_a64) { cons("ARCH aarch64\n", a0) } else { a0 });
+    let a1 = cons(concat("INIT ", (if al_truthy(init_sym) { init_sym } else { "NONE" }), "\n"), a0a);
+    let a2 = cons(concat("TEXT_LEN ", tb.len().to_string(), "\n"), a1);
+    let a3 = cons(concat("TEXT_HEX ", xal_hex_encode(tb), "\n"), a2);
+    let a4 = xal_ser_defs_loop("TEXT_DEF", td, 0, td.len(), a3);
+    let a5 = (if al_truthy(is_a64) { xal_ser_a64_rels_loop(tr, 0, tr.len(), sv, a4) } else { xal_ser_rels_loop("TEXT_REL32", tr, 0, tr.len(), sv, a4) });
+    let a6 = cons(concat("GDATA_LEN ", gb.len().to_string(), "\n"), a5);
+    let a7 = cons(concat("GDATA_HEX ", xal_hex_encode(gb), "\n"), a6);
+    let a8 = xal_ser_defs_loop("GDATA_DEF", gd, 0, gd.len(), a7);
+    let a9 = (if ((mb.len() > 0) || (md.len() > 0)) { {
+    let __th_1 = a8;
+    let __th_2 = cons(concat("MDATA_LEN ", mb.len().to_string(), "\n"), __th_1);
+    let __th_3 = cons(concat("MDATA_HEX ", xal_hex_encode(mb), "\n"), __th_2);
+    xal_ser_defs_loop("MDATA_DEF", md, 0, md.len(), __th_3)
+} } else { a8 });
+    let a10 = cons(concat("CDATA_LEN ", cb.len().to_string(), "\n"), a9);
+    let a11 = cons(concat("CDATA_HEX ", xal_hex_encode(cb), "\n"), a10);
+    let a12 = xal_ser_defs_loop("CDATA_DEF", cd, 0, cd.len(), a11);
+    let a12b = xal_ser_defs_loop("CDATA_DEF", xc, 0, xc.len(), a12);
+    let a13 = xal_ser_rels_loop("CDATA_REL64", cr, 0, cr.len(), sv, a12b);
+    let a14 = xal_ser_exports_loop(ex, 0, ex.len(), a13);
+    let a14u = xal_ser_uniq_lines_loop("UNIQ_EXPORT", ue, 0, ue.len(), a14);
+    let a14c = xal_ser_uniq_lines_loop("UNIQ_CHECKED", uc, 0, uc.len(), a14u);
+    let a14ce = xal_ser_uniq_lines_loop("CAP_EXPORT", ce, 0, ce.len(), a14c);
+    let a14cc = xal_ser_uniq_lines_loop("CAP_CHECKED", cc, 0, cc.len(), a14ce);
+    let a14ee = (if al_truthy(ee) { cons("EFF_ESCAPE 1\n", a14cc) } else { a14cc });
+    let __th_1 = (if al_truthy(pi) { cons("PURE_IND_CALL 1\n", a14ee) } else { a14ee });
+    let __th_2 = cons("END\n", __th_1);
+    let __th_3 = reverse(__th_2);
+    bytes_concat(__th_3)
+}
+
+/// XAO1 ASCII Parser (zero-line-copy fast path using string-find)
+/// Check whether a byte is horizontal/CR line whitespace inside an XAO1 line (space, tab, CR).
+pub fn xal_is_line_ws(c: Val) -> Val {
+    ((c == 32) || ((c == 9) || (c == 13)))
+}
+
+/// Advance past leading horizontal whitespace within an XAO1 line slice.
+pub fn xal_skip_ws_l(s: Val, i: Val, end: Val) -> Val {
+    if ((i < end) && al_truthy(xal_is_line_ws(al_at(s, i)))) {
+        xal_skip_ws_l(s, al_wrap((i + 1)), end)
+    } else {
+        i
+    }
+}
+
+/// Retreat past trailing horizontal whitespace within an XAO1 line slice.
+pub fn xal_trim_ws_r(s: Val, start: Val, i: Val) -> Val {
+    if ((i > start) && al_truthy(xal_is_line_ws(al_at(s, al_wrap((i - 1)))))) {
+        xal_trim_ws_r(s, start, al_wrap((i - 1)))
+    } else {
+        i
+    }
+}
+
+/// Scan forward to the next whitespace byte or line end to delimit an XAO1 token.
+pub fn xal_scan_nonws(s: Val, i: Val, end: Val) -> Val {
+    if ((i < end) && (!(al_truthy(xal_is_line_ws(al_at(s, i)))))) {
+        xal_scan_nonws(s, al_wrap((i + 1)), end)
+    } else {
+        i
+    }
+}
+
+/// Return the [start, end) bounds of the next whitespace-separated token in an XAO1 line.
+pub fn xal_next_tok(s: Val, i: Val, end: Val) -> Val {
+    let t0 = xal_skip_ws_l(s, i, end);
+    if (t0 >= end) {
+        (-1, -1)
+    } else {
+        (t0, xal_scan_nonws(s, t0, end))
+    }
+}
+
+/// Parse '<sym> <offset>' arguments from an XAO1 *_DEF directive.
+pub fn xal_parse_def_args(s: Val, p0: Val, end: Val) -> Val {
+    let (a0, a1) = xal_next_tok(s, p0, end);
+    if (a0 < 0) {
+        (None, 0, None)
+    } else {
+        let (b0, b1) = xal_next_tok(s, a1, end);
+        if (b0 < 0) {
+            (None, 0, None)
+        } else {
+            let (c0, _c1) = xal_next_tok(s, b1, end);
+            if (c0 >= 0) {
+                (None, 0, None)
+            } else {
+                let (off, ok) = xal_parse_int_slice(s, b0, b1);
+                let nm = xal_unesc_slice(s, a0, a1);
+                if (al_truthy(ok) && (!nm.is_none())) {
+                    (nm, off, true)
+                } else {
+                    (None, 0, None)
+                }
+            }
+        }
+    }
+}
+
+/// Parse '<offset> <sym>' arguments from an XAO1 *_REL* directive.
+pub fn xal_parse_rel_args(s: Val, p0: Val, end: Val) -> Val {
+    let (a0, a1) = xal_next_tok(s, p0, end);
+    if (a0 < 0) {
+        (0, None, None)
+    } else {
+        let (b0, b1) = xal_next_tok(s, a1, end);
+        if (b0 < 0) {
+            (0, None, None)
+        } else {
+            let (c0, _c1) = xal_next_tok(s, b1, end);
+            if (c0 >= 0) {
+                (0, None, None)
+            } else {
+                let (off, ok) = xal_parse_int_slice(s, a0, a1);
+                let nm = xal_unesc_slice(s, b0, b1);
+                if (al_truthy(ok) && (!nm.is_none())) {
+                    (off, nm, true)
+                } else {
+                    (0, None, None)
+                }
+            }
+        }
+    }
+}
+
+/// Parse '<fn> <clo> <cstr> <arity>' arguments from an XAO1 EXPORT directive.
+pub fn xal_parse_exp_args(s: Val, p0: Val, end: Val) -> Val {
+    let (a0, a1) = xal_next_tok(s, p0, end);
+    if (a0 < 0) {
+        (None, None)
+    } else {
+        let (b0, b1) = xal_next_tok(s, a1, end);
+        if (b0 < 0) {
+            (None, None)
+        } else {
+            let (c0, c1) = xal_next_tok(s, b1, end);
+            if (c0 < 0) {
+                (None, None)
+            } else {
+                let (d0, d1) = xal_next_tok(s, c1, end);
+                if (d0 < 0) {
+                    (None, None)
+                } else {
+                    let (e0, _e1) = xal_next_tok(s, d1, end);
+                    if (e0 >= 0) {
+                        (None, None)
+                    } else {
+                        let (ar, ok) = xal_parse_int_slice(s, d0, d1);
+                        let n1 = xal_unesc_slice(s, a0, a1);
+                        let n2 = xal_unesc_slice(s, b0, b1);
+                        let n3 = xal_unesc_slice(s, c0, c1);
+                        if (al_truthy(ok) && (!n1.is_none()) && (!n2.is_none()) && (!n3.is_none())) {
+                            (vec![n1, n2, n3, ar], true)
+                        } else {
+                            (None, None)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Parse '<name> <u60-mask>' arguments from XAO1 UNIQ_* or CAP_* directives.
+pub fn xal_parse_uniq_args(s: Val, p0: Val, end: Val) -> Val {
+    let (a0, a1) = xal_next_tok(s, p0, end);
+    if (a0 < 0) {
+        (None, 0, None)
+    } else {
+        let (b0, b1) = xal_next_tok(s, a1, end);
+        if (b0 < 0) {
+            (None, 0, None)
+        } else {
+            let (c0, _c1) = xal_next_tok(s, b1, end);
+            if (c0 >= 0) {
+                (None, 0, None)
+            } else {
+                let (um, ok) = xal_parse_u60_slice(s, b0, b1);
+                let nm = xal_unesc_slice(s, a0, a1);
+                if (al_truthy(ok) && (!nm.is_none())) {
+                    (nm, um, true)
+                } else {
+                    (None, 0, None)
+                }
+            }
+        }
+    }
+}
+
+/// Parse a strict 0/1 boolean flag argument from EFF_ESCAPE or PURE_IND_CALL directives.
+pub fn xal_parse_flag_arg(s: Val, p0: Val, end: Val) -> Val {
+    let (a0, a1) = xal_next_tok(s, p0, end);
+    if (a0 < 0) {
+        (None, None)
+    } else {
+        let (b0, _b1) = xal_next_tok(s, a1, end);
+        if (b0 >= 0) {
+            (None, None)
+        } else {
+            let (v, ok) = xal_parse_int_slice(s, a0, a1);
+            if (al_truthy(ok) && ((v == 0) || (v == 1))) {
+                ((v == 1), true)
+            } else {
+                (None, None)
+            }
+        }
+    }
+}
+
+/// Parse state vec (27 slots):
+///  0:obj-id 1:init-sym 2:tlen 3:tb 4:tdefs 5:trels
+///  6:glen 7:gb 8:gdefs 9:mlen 10:mb 11:mdefs
+/// 12:clen 13:cb 14:cdefs 15:crels 16:exps 17:uexp-map 18:uchk-map
+/// 19:cexp-map 20:cchk-map 21:eff-escape 22:pure-ind-call
+/// 23:is-a64 24:saw-a64-rel 25:saw-x64-rel 26:seen-arch
+/// Verify every section definition offset is within [0, sec-len] and below the 29-bit local-reloc limit.
+pub fn xal_check_defs_bounds(defs: Val, sec_len: Val, disallow_empty: Val, kind: Val, obj_id: Val) -> Val {
+    if defs.is_none() {
+        None
+    } else {
+        let d = head(defs);
+        let sym_2 = head(d);
+        let off = tail(d);
+        if ((off < 0) || (off > sec_len) || (off >= 536870912) || (al_truthy(disallow_empty) && (sec_len == 0))) {
+            concat("Object ", obj_id, ": ", kind, " ", sym_2, " offset ", off.to_string(), " out of range")
+        } else {
+            xal_check_defs_bounds(tail(defs), sec_len, disallow_empty, kind, obj_id)
+        }
+    }
+}
+
+/// Validate section sizes, arch/reloc consistency, and def bounds, then build the packed XaoObject.
+pub fn xal_xao1_finish(st: Val, saw_end: Val) -> Val {
+    let obj_id = al_at(st, 0);
+    let init_sym = al_at(st, 1);
+    let tlen = al_at(st, 2);
+    let tb = al_at(st, 3);
+    let glen = al_at(st, 6);
+    let gb = al_at(st, 7);
+    let mlen = al_at(st, 9);
+    let mb = al_at(st, 10);
+    let clen = al_at(st, 12);
+    let cb = al_at(st, 13);
+    let is_a64 = al_at(st, 23);
+    let saw_a64_rel = al_at(st, 24);
+    let saw_x64_rel = al_at(st, 25);
+    let tdefs = reverse(al_at(st, 4));
+    let gdefs = reverse(al_at(st, 8));
+    let mdefs = reverse(al_at(st, 11));
+    let cdefs = reverse(al_at(st, 14));
+    let def_err = (if obj_id.is_none() { None } else { {
+    let e1 = xal_check_defs_bounds(tdefs, tb.len(), None, "TEXT_DEF", obj_id);
+    if al_truthy(e1) {
+        e1
+    } else {
+        let e2 = xal_check_defs_bounds(gdefs, gb.len(), true, "GDATA_DEF", obj_id);
+        if al_truthy(e2) {
+            e2
+        } else {
+            let e3 = xal_check_defs_bounds(mdefs, mb.len(), true, "MDATA_DEF", obj_id);
+            if al_truthy(e3) {
+                e3
+            } else {
+                xal_check_defs_bounds(cdefs, cb.len(), true, "CDATA_DEF", obj_id)
+            }
+        }
+    }
+} });
+    if obj_id.is_none() {
+        (None, "Missing XAO1 header")
+    } else if saw_end.is_none() {
+        (None, concat("Object ", obj_id, ": missing END directive"))
+    } else if ((tb.len() > 268435456) || (gb.len() > 268435456) || (mb.len() > 268435456) || (cb.len() > 268435456)) {
+        (None, concat("Object ", obj_id, ": section exceeds 256 MiB limit"))
+    } else if ((tlen >= 0) && (!(tb.len() == tlen))) {
+        (None, concat("Object ", obj_id, ": TEXT_LEN mismatch"))
+    } else if (al_truthy(is_a64) && (!((tb.len() & 3) == 0))) {
+        (None, concat("Object ", obj_id, ": malformed AArch64 .text length (not a multiple of 4)"))
+    } else if (al_truthy(is_a64) && al_truthy(saw_x64_rel)) {
+        (None, concat("Object ", obj_id, ": TEXT_REL32 not valid in ARCH aarch64 object"))
+    } else if ((!al_truthy(is_a64)) && al_truthy(saw_a64_rel)) {
+        (None, concat("Object ", obj_id, ": AArch64 text relocations require ARCH aarch64"))
+    } else if ((glen >= 0) && (!(gb.len() == glen))) {
+        (None, concat("Object ", obj_id, ": GDATA_LEN mismatch"))
+    } else if ((mlen >= 0) && (!(mb.len() == mlen))) {
+        (None, concat("Object ", obj_id, ": MDATA_LEN mismatch"))
+    } else if ((clen >= 0) && (!(cb.len() == clen))) {
+        (None, concat("Object ", obj_id, ": CDATA_LEN mismatch"))
+    } else if al_truthy(def_err) {
+        (None, def_err)
+    } else {
+        let obj0 = xal_build_obj_arch(obj_id, init_sym, None, tb, tdefs, reverse(al_at(st, 5)), gb, gdefs, mb, mdefs, cb, cdefs, reverse(al_at(st, 15)), reverse(al_at(st, 16)), is_a64);
+        let obj1 = map_put(map_put(map_put(map_put(map_put(map_put(obj0, 16, xal_pack_u64_map(al_at(st, 17))), 17, xal_pack_u64_map(al_at(st, 18))), 18, xal_pack_u64_map(al_at(st, 19))), 19, xal_pack_u64_map(al_at(st, 20))), 20, al_at(st, 21)), 21, al_at(st, 22));
+        (obj1, None)
+    }
+}
+
+/// Check that a parsed XAO1 *_LEN value succeeded and lies within [0, 256 MiB].
+pub fn xal_xao1_sec_len_ok(v: Val, ok: Val) -> Val {
+    (if al_truthy(ok) { ((v >= 0) && (v <= 268435456)) } else { None })
+}
+
+/// Parse and alignment-check an AArch64 relocation line, packing (kind<<29 | off) into parse state.
+pub fn xal_parse_a64_rel_line(text: Val, r0: Val, l1: Val, lineno: Val, st: Val, kind: Val, tag: Val) -> Val {
+    let (off, sym_2, ok) = xal_parse_rel_args(text, r0, l1);
+    if (al_truthy(ok) && (off >= 0) && (off < 536870912) && ((kind == 3) || ((off & 3) == 0))) {
+        let packed = (al_wrap((kind << 29)) | off);
+        let st1 = map_put(st, 5, cons(cons(packed, sym_2), al_at(st, 5)));
+        (map_put(st1, 24, true), None, None)
+    } else {
+        (None, None, concat("Line ", lineno.to_string(), ": malformed ", tag))
+    }
+}
+
+/// Dispatch and parse a single non-empty XAO1 directive line into the 27-slot parser state vector.
+pub fn xal_xao1_line(text: Val, l0: Val, l1: Val, lineno: Val, st: Val) -> Val {
+    let (k0, k1) = xal_next_tok(text, l0, l1);
+    let tag = (&text[k0..k1] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+    let r0 = xal_skip_ws_l(text, k1, l1);
+    if (tag == "TEXT_REL32") {
+        let (off, sym_2, ok) = xal_parse_rel_args(text, r0, l1);
+        if al_truthy(ok) {
+            (map_put(map_put(st, 5, cons(cons(off, sym_2), al_at(st, 5))), 25, true), None, None)
+        } else {
+            (None, None, concat("Line ", lineno.to_string(), ": malformed TEXT_REL32"))
+        }
+    } else if (tag == "TEXT_REL_A64_CALL26") {
+        xal_parse_a64_rel_line(text, r0, l1, lineno, st, 0, tag)
+    } else if (tag == "TEXT_REL_A64_JUMP26") {
+        xal_parse_a64_rel_line(text, r0, l1, lineno, st, 1, tag)
+    } else if (tag == "TEXT_REL_A64_ADR21") {
+        xal_parse_a64_rel_line(text, r0, l1, lineno, st, 2, tag)
+    } else if (tag == "TEXT_REL_A64_ABS64") {
+        xal_parse_a64_rel_line(text, r0, l1, lineno, st, 3, tag)
+    } else if (tag == "ARCH") {
+        if al_truthy(al_at(st, 26)) {
+            (None, None, concat("Line ", lineno.to_string(), ": Duplicate ARCH directive in XAO1"))
+        } else {
+            let (a0, a1) = xal_next_tok(text, r0, l1);
+            if (a0 < 0) {
+                (None, None, concat("Line ", lineno.to_string(), ": missing ARCH value"))
+            } else {
+                let (b0, _b1) = xal_next_tok(text, a1, l1);
+                if (b0 >= 0) {
+                    (None, None, concat("Line ", lineno.to_string(), ": malformed ARCH"))
+                } else {
+                    let arch = (&text[a0..a1] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+                    let st1 = map_put(st, 26, true);
+                    if (arch == "aarch64") {
+                        (map_put(st1, 23, true), None, None)
+                    } else if (arch == "x86_64") {
+                        (map_put(st1, 23, None), None, None)
+                    } else {
+                        (None, None, concat("Line ", lineno.to_string(), ": unknown ARCH ", arch))
+                    }
+                }
+            }
+        }
+    } else if (tag == "TEXT_DEF") {
+        let (sym_2, off, ok) = xal_parse_def_args(text, r0, l1);
+        if al_truthy(ok) {
+            (map_put(st, 4, cons(cons(sym_2, off), al_at(st, 4))), None, None)
+        } else {
+            (None, None, concat("Line ", lineno.to_string(), ": malformed TEXT_DEF"))
+        }
+    } else if (tag == "CDATA_DEF") {
+        let (sym_2, off, ok) = xal_parse_def_args(text, r0, l1);
+        if al_truthy(ok) {
+            (map_put(st, 14, cons(cons(sym_2, off), al_at(st, 14))), None, None)
+        } else {
+            (None, None, concat("Line ", lineno.to_string(), ": malformed CDATA_DEF"))
+        }
+    } else if (tag == "CDATA_REL64") {
+        let (off, sym_2, ok) = xal_parse_rel_args(text, r0, l1);
+        if al_truthy(ok) {
+            (map_put(st, 15, cons(cons(off, sym_2), al_at(st, 15))), None, None)
+        } else {
+            (None, None, concat("Line ", lineno.to_string(), ": malformed CDATA_REL64"))
+        }
+    } else if (tag == "GDATA_DEF") {
+        let (sym_2, off, ok) = xal_parse_def_args(text, r0, l1);
+        if al_truthy(ok) {
+            (map_put(st, 8, cons(cons(sym_2, off), al_at(st, 8))), None, None)
+        } else {
+            (None, None, concat("Line ", lineno.to_string(), ": malformed GDATA_DEF"))
+        }
+    } else if (tag == "MDATA_DEF") {
+        let (sym_2, off, ok) = xal_parse_def_args(text, r0, l1);
+        if al_truthy(ok) {
+            (map_put(st, 11, cons(cons(sym_2, off), al_at(st, 11))), None, None)
+        } else {
+            (None, None, concat("Line ", lineno.to_string(), ": malformed MDATA_DEF"))
+        }
+    } else if (tag == "EXPORT") {
+        let (exp, ok) = xal_parse_exp_args(text, r0, l1);
+        if al_truthy(ok) {
+            (map_put(st, 16, cons(exp, al_at(st, 16))), None, None)
+        } else {
+            (None, None, concat("Line ", lineno.to_string(), ": malformed EXPORT"))
+        }
+    } else if (tag == "UNIQ_EXPORT") {
+        let (nm, um, ok) = xal_parse_uniq_args(text, r0, l1);
+        if al_truthy(ok) {
+            ((if (um > 0) { map_put(st, 17, map_put(al_at(st, 17), string_downcase(nm), um)) } else { st }), None, None)
+        } else {
+            (None, None, concat("Line ", lineno.to_string(), ": malformed UNIQ_EXPORT"))
+        }
+    } else if (tag == "UNIQ_CHECKED") {
+        let (nm, um, ok) = xal_parse_uniq_args(text, r0, l1);
+        if al_truthy(ok) {
+            (map_put(st, 18, map_put(al_at(st, 18), string_downcase(nm), um)), None, None)
+        } else {
+            (None, None, concat("Line ", lineno.to_string(), ": malformed UNIQ_CHECKED"))
+        }
+    } else if (tag == "CAP_EXPORT") {
+        let (nm, cm, ok) = xal_parse_uniq_args(text, r0, l1);
+        if al_truthy(ok) {
+            ((if (cm > 0) { map_put(st, 19, map_put(al_at(st, 19), string_downcase(nm), cm)) } else { st }), None, None)
+        } else {
+            (None, None, concat("Line ", lineno.to_string(), ": malformed CAP_EXPORT"))
+        }
+    } else if (tag == "CAP_CHECKED") {
+        let (nm, cm, ok) = xal_parse_uniq_args(text, r0, l1);
+        if al_truthy(ok) {
+            (map_put(st, 20, map_put(al_at(st, 20), string_downcase(nm), cm)), None, None)
+        } else {
+            (None, None, concat("Line ", lineno.to_string(), ": malformed CAP_CHECKED"))
+        }
+    } else if (tag == "EFF_ESCAPE") {
+        let (flg, ok) = xal_parse_flag_arg(text, r0, l1);
+        if al_truthy(ok) {
+            (map_put(st, 21, flg), None, None)
+        } else {
+            (None, None, concat("Line ", lineno.to_string(), ": malformed EFF_ESCAPE"))
+        }
+    } else if (tag == "PURE_IND_CALL") {
+        let (flg, ok) = xal_parse_flag_arg(text, r0, l1);
+        if al_truthy(ok) {
+            (map_put(st, 22, flg), None, None)
+        } else {
+            (None, None, concat("Line ", lineno.to_string(), ": malformed PURE_IND_CALL"))
+        }
+    } else if (tag == "END") {
+        (st, true, None)
+    } else if (tag == "XAO1") {
+        if (r0 >= l1) {
+            (None, None, concat("Line ", lineno.to_string(), ": XAO1 missing obj_id"))
+        } else {
+            (map_put(st, 0, (&text[r0..l1] /* approximate: byte-string sub, panics off a UTF-8 boundary */)), None, None)
+        }
+    } else if (tag == "INIT") {
+        let v = (if (r0 >= l1) { "" } else { (&text[r0..l1] /* approximate: byte-string sub, panics off a UTF-8 boundary */) });
+        (map_put(st, 1, (if ((v == "") || (v == "NONE")) { None } else { v })), None, None)
+    } else if (tag == "TEXT_LEN") {
+        let (v, ok) = xal_parse_int_slice(text, r0, l1);
+        if al_truthy(xal_xao1_sec_len_ok(v, ok)) {
+            (map_put(st, 2, v), None, None)
+        } else {
+            (None, None, concat("Line ", lineno.to_string(), ": bad TEXT_LEN"))
+        }
+    } else if (tag == "TEXT_HEX") {
+        if (al_wrap((l1 - r0)) > 536870912) {
+            (None, None, concat("Line ", lineno.to_string(), ": TEXT_HEX exceeds 256 MiB limit"))
+        } else {
+            let (b, err) = xal_hex_decode(text, r0, l1);
+            if al_truthy(err) {
+                (None, None, concat("Line ", lineno.to_string(), ": ", err))
+            } else {
+                (map_put(st, 3, b), None, None)
+            }
+        }
+    } else if (tag == "GDATA_LEN") {
+        let (v, ok) = xal_parse_int_slice(text, r0, l1);
+        if al_truthy(xal_xao1_sec_len_ok(v, ok)) {
+            (map_put(st, 6, v), None, None)
+        } else {
+            (None, None, concat("Line ", lineno.to_string(), ": bad GDATA_LEN"))
+        }
+    } else if (tag == "GDATA_HEX") {
+        if (al_wrap((l1 - r0)) > 536870912) {
+            (None, None, concat("Line ", lineno.to_string(), ": GDATA_HEX exceeds 256 MiB limit"))
+        } else {
+            let (b, err) = xal_hex_decode(text, r0, l1);
+            if al_truthy(err) {
+                (None, None, concat("Line ", lineno.to_string(), ": ", err))
+            } else {
+                (map_put(st, 7, b), None, None)
+            }
+        }
+    } else if (tag == "MDATA_LEN") {
+        let (v, ok) = xal_parse_int_slice(text, r0, l1);
+        if al_truthy(xal_xao1_sec_len_ok(v, ok)) {
+            (map_put(st, 9, v), None, None)
+        } else {
+            (None, None, concat("Line ", lineno.to_string(), ": bad MDATA_LEN"))
+        }
+    } else if (tag == "MDATA_HEX") {
+        if (al_wrap((l1 - r0)) > 536870912) {
+            (None, None, concat("Line ", lineno.to_string(), ": MDATA_HEX exceeds 256 MiB limit"))
+        } else {
+            let (b, err) = xal_hex_decode(text, r0, l1);
+            if al_truthy(err) {
+                (None, None, concat("Line ", lineno.to_string(), ": ", err))
+            } else {
+                (map_put(st, 10, b), None, None)
+            }
+        }
+    } else if (tag == "CDATA_LEN") {
+        let (v, ok) = xal_parse_int_slice(text, r0, l1);
+        if al_truthy(xal_xao1_sec_len_ok(v, ok)) {
+            (map_put(st, 12, v), None, None)
+        } else {
+            (None, None, concat("Line ", lineno.to_string(), ": bad CDATA_LEN"))
+        }
+    } else if (tag == "CDATA_HEX") {
+        if (al_wrap((l1 - r0)) > 536870912) {
+            (None, None, concat("Line ", lineno.to_string(), ": CDATA_HEX exceeds 256 MiB limit"))
+        } else {
+            let (b, err) = xal_hex_decode(text, r0, l1);
+            if al_truthy(err) {
+                (None, None, concat("Line ", lineno.to_string(), ": ", err))
+            } else {
+                (map_put(st, 13, b), None, None)
+            }
+        }
+    } else {
+        (None, None, concat("Line ", lineno.to_string(), ": unknown XAO1 directive ", tag))
+    }
+}
+
+/// Stream through XAO1 text line by line without copying lines until END or EOF.
+pub fn xal_parse_xao1_loop(text: Val, pos: Val, n: Val, lineno: Val, st: Val) -> Val {
+    if (pos >= n) {
+        xal_xao1_finish(st, None)
+    } else {
+        let nl = bytes_find_byte(text, pos, 10);
+        let raw_end = (if (nl < 0) { n } else { nl });
+        let nxt = (if (nl < 0) { n } else { al_wrap((nl + 1)) });
+        let l0 = xal_skip_ws_l(text, pos, raw_end);
+        let l1 = xal_trim_ws_r(text, l0, raw_end);
+        if (l0 >= l1) {
+            xal_parse_xao1_loop(text, nxt, n, al_wrap((lineno + 1)), st)
+        } else {
+            let (st2, done, err) = xal_xao1_line(text, l0, l1, lineno, st);
+            if al_truthy(err) {
+                (None, err)
+            } else if al_truthy(done) {
+                xal_xao1_finish(st2, true)
+            } else {
+                xal_parse_xao1_loop(text, nxt, n, al_wrap((lineno + 1)), st2)
+            }
+        }
+    }
+}
+
+/// Parse XAO1 ASCII compiler output inside a temporary arena into a packed XaoObject.
+pub fn xal_parse_xao1(text: Val) -> Val {
+    let r = {
+    let (obj, err) = xal_parse_xao1_loop(text, 0, text.len(), 1, vec![None, None, -1, "", None, None, -1, "", None, -1, "", None, -1, "", None, None, None, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), None, None, None, None, None, None]);
+    vec![obj, err]
+};
+    (al_at(r, 0), al_at(r, 1))
+}
+
+/// Check whether a byte is Lisp whitespace recognized by the signature scanner.
+pub fn xal_is_lisp_ws(c: Val) -> Val {
+    ((c == 32) || ((c == 10) || ((c == 9) || ((c == 13) || ((c == 12) || ((c == 11) || ((c >= 28) && (c <= 31))))))))
+}
+
+/// Check whether a byte delimits a Lisp atom token in the signature scanner.
+pub fn xal_is_lisp_delim(c: Val) -> Val {
+    al_or(xal_is_lisp_ws(c), || ((c == 40) || ((c == 41) || ((c == 34) || ((c == 39) || ((c == 59) || ((c == 44) || (c == 96))))))))
+}
+
+/// Skip a double-quoted Lisp string literal while respecting backslash escapes.
+pub fn xal_skip_lisp_str(s: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        n
+    } else {
+        let c = al_at(s, i);
+        if (c == 34) {
+            al_wrap((i + 1))
+        } else if (c == 92) {
+            xal_skip_lisp_str(s, al_wrap((i + 2)), n)
+        } else {
+            xal_skip_lisp_str(s, al_wrap((i + 1)), n)
+        }
+    }
+}
+
+/// |...| symbol token (only at a token start, like the compiler's reader): runs to the matching unescaped `|`
+/// (backslash escapes the next byte); an unterminated one runs to the end of the text.
+pub fn xal_skip_bar_sym(s: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        n
+    } else {
+        let c = al_at(s, i);
+        if (c == 124) {
+            al_wrap((i + 1))
+        } else if (c == 92) {
+            xal_skip_bar_sym(s, al_wrap((i + 2)), n)
+        } else {
+            xal_skip_bar_sym(s, al_wrap((i + 1)), n)
+        }
+    }
+}
+
+/// Symbol name of a |...| token, decoded by the compiler's own reader (case folding and escapes included).
+/// An unreadable token (unterminated) keeps its raw text.
+// !caps: !try
+pub fn xal_bar_name(raw: Val) -> Val {
+    let r = xa_try((|| {
+    parse_lisp(raw)
+}));
+    if (al_eq(al_at(r, 0), sym("ok")) && pairp(al_at(r, 1)) && symbolp(head(al_at(r, 1)))) {
+        (head(al_at(r, 1))).to_string()
+    } else {
+        raw
+    }
+}
+
+/// Scan to the end of a Lisp atom and track whether any uppercase ASCII letter requires downcasing.
+pub fn xal_scan_lisp_atom(s: Val, i: Val, n: Val, has_up: Val) -> Val {
+    if (i >= n) {
+        (i, has_up)
+    } else {
+        let c = al_at(s, i);
+        if al_truthy(xal_is_lisp_delim(c)) {
+            (i, has_up)
+        } else {
+            xal_scan_lisp_atom(s, al_wrap((i + 1)), n, (if al_truthy(has_up) { has_up } else { ((c >= 65) && (c <= 90)) }))
+        }
+    }
+}
+
+/// Map a capability name string (io, fs-ro, fs-rw, fs, net, exec, actors, jit, try, dyn) to its bitmask.
+pub fn xal_cap_name_mask(c: Val) -> Val {
+    if (c == "io") {
+        1
+    } else if (c == "fs-ro") {
+        2
+    } else if (c == "fs-rw") {
+        4
+    } else if (c == "fs") {
+        6
+    } else if (c == "net") {
+        8
+    } else if (c == "exec") {
+        16
+    } else if (c == "actors") {
+        32
+    } else if (c == "jit") {
+        64
+    } else if (c == "try") {
+        128
+    } else if (c == "dyn") {
+        256
+    } else {
+        0
+    }
+}
+
+/// Convert a '!cap' token into its capability bitmask, or 0 if not a capability annotation.
+pub fn xal_cap_tok_mask(tok: Val) -> Val {
+    let n = tok.len();
+    if ((n >= 2) && (al_at(tok, 0) == 33)) {
+        xal_cap_name_mask((&tok[1..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+    } else {
+        0
+    }
+}
+
+/// Store a positive uniqueness/capability bitmask for name, deleting any stale zero entry.
+pub fn xal_put_nonzero_mask(mp: Val, nm: Val, mask: Val) -> Val {
+    if (mask > 0) {
+        map_put(mp, nm, mask)
+    } else if mp.contains_key(nm) {
+        map_del(mp, nm)
+    } else {
+        mp
+    }
+}
+
+/// Record a top-level public or private defun signature and its uniqueness/capability masks.
+pub fn xal_rec_defun(meta: Val, umask: Val, cmask: Val, defuns: Val, ldefuns: Val, top_ord: Val, mst: Val) -> Val {
+    let kind = al_at(meta, 0);
+    let name = al_at(meta, 1);
+    let pc = al_at(meta, 2);
+    if (kind == 1) {
+        let uq1 = xal_put_nonzero_mask(al_at(mst, 9), name, umask);
+        let cp1 = xal_put_nonzero_mask(al_at(mst, 11), name, cmask);
+        (map_put(defuns, name, pc), ldefuns, cons(cons(name, pc), top_ord), map_put(map_put(mst, 9, uq1), 11, cp1))
+    } else {
+        (defuns, map_put(ldefuns, name, pc), top_ord, mst)
+    }
+}
+
+/// Qualify module-local definitions as '<mod>/<name>' and promote exported defs to public signatures.
+pub fn xal_finalize_mod_defs_loop(cur_mod: Val, mexp: Val, mdefs: Val, defuns: Val, ldefuns: Val, top_ord: Val, uniqs: Val, caps: Val) -> Val {
+    if mdefs.is_none() {
+        (defuns, ldefuns, top_ord, uniqs, caps)
+    } else {
+        let ent = head(mdefs);
+        let kind = al_at(ent, 0);
+        let raw = al_at(ent, 1);
+        let ar = al_at(ent, 2);
+        let umask = al_at(ent, 3);
+        let cmask = al_at(ent, 4);
+        let mangled = concat(cur_mod, "/", raw);
+        let is_exp = (mexp.contains_key(raw) || (mexp.contains_key("*") || mexp.contains_key(":all")));
+        if ((kind == 1) && al_truthy(is_exp)) {
+            xal_finalize_mod_defs_loop(cur_mod, mexp, tail(mdefs), map_put(defuns, mangled, ar), ldefuns, cons(cons(mangled, ar), top_ord), xal_put_nonzero_mask(uniqs, mangled, umask), xal_put_nonzero_mask(caps, mangled, cmask))
+        } else {
+            xal_finalize_mod_defs_loop(cur_mod, mexp, tail(mdefs), defuns, map_put(ldefuns, mangled, ar), top_ord, uniqs, caps)
+        }
+    }
+}
+
+/// Build a set of raw unqualified function names defined inside the current (module ...) block.
+// !unique: acc: !map, -> !map
+pub fn xal_mdefs_raw_map(mdefs: Val, acc: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    if mdefs.is_none() {
+        acc
+    } else {
+        xal_mdefs_raw_map(tail(mdefs), map_put(acc, al_at(head(mdefs), 1), true))
+    }
+}
+
+/// Propagate unresolved module-body symbol references to top-level refs after excluding module-local defs.
+pub fn xal_flush_mod_refs_loop(ks: Val, mraw: Val, tr: Val) -> Val {
+    if ks.is_none() {
+        tr
+    } else {
+        let k = head(ks);
+        xal_flush_mod_refs_loop(tail(ks), mraw, (if mraw.contains_key(k) { tr } else { map_put(tr, k, true) }))
+    }
+}
+
+/// Flush deferred symbol references recorded inside a closed (module ...) block into unit-level references.
+pub fn xal_flush_mod_refs(mst: Val) -> Val {
+    let mrefs = al_at(mst, 13);
+    if (mrefs.len() == 0) {
+        al_at(mst, 12)
+    } else {
+        xal_flush_mod_refs_loop(map_keys(mrefs), xal_mdefs_raw_map(al_at(mst, 2), HashMap::new()), al_at(mst, 12))
+    }
+}
+
+/// Record a parsed defun signature either at file scope or inside the active (module ...) accumulator.
+pub fn xal_rec_form_def(kind: Val, name: Val, pc: Val, umask: Val, cmask: Val, mst: Val, defuns: Val, ldefuns: Val, top_ord: Val) -> Val {
+    let cur_mod = al_at(mst, 0);
+    let mst0 = map_put(map_put(map_put(mst, 7, 0), 8, 0), 10, 0);
+    if (cur_mod.len() == 0) {
+        xal_rec_defun(vec![kind, name, pc], umask, cmask, defuns, ldefuns, top_ord, mst0)
+    } else {
+        let nm2 = map_put(map_put(mst0, 2, cons(vec![kind, name, pc, umask, cmask], al_at(mst0, 2))), 3, map_put(al_at(mst0, 3), name, true));
+        (defuns, ldefuns, top_ord, nm2)
+    }
+}
+
+/// Append a length-prefixed token to the structural declaration fingerprint stream for cache invalidation.
+pub fn xal_push_decl_tok(mst: Val, tok: Val) -> Val {
+    let acc = al_at(mst, 6);
+    map_put(mst, 6, cons(tok, cons(bytes_u32(tok.len()), acc)))
+}
+
+/// Append sorted '<pfx><name>:<mask>' tokens into the declaration hash stream so mask changes invalidate caches.
+pub fn xal_push_mask_decls_loop(pfx: Val, keys: Val, mp: Val, acc: Val) -> Val {
+    if keys.is_none() {
+        acc
+    } else {
+        let k = head(keys);
+        let tok = concat(pfx, k, ":", mp.get(k).to_string());
+        xal_push_mask_decls_loop(pfx, tail(keys), mp, cons(tok, cons(bytes_u32(tok.len()), acc)))
+    }
+}
+
+/// Mark the start of a structural top-level declaration (macro/struct/data/import/export) in the fingerprint stream.
+pub fn xal_decl_start(mst: Val, kind: Val) -> Val {
+    let cur_mod = al_at(mst, 0);
+    xal_push_decl_tok(xal_push_decl_tok(mst, concat("@", cur_mod)), concat("(", kind))
+}
+
+/// Append sorted uniqueness and capability mask tokens to the declaration stream and return its SHA-256 hash.
+pub fn xal_finish_scan_decls(u2: Val, c2: Val, mst: Val) -> Val {
+    let ukeys = map_keys(u2);
+    let drev1 = (if ukeys.is_none() { al_at(mst, 6) } else { xal_push_mask_decls_loop("!u:", xal_sort_str_list(ukeys), u2, al_at(mst, 6)) });
+    let ckeys = map_keys(c2);
+    let drev2 = (if ckeys.is_none() { drev1 } else { xal_push_mask_decls_loop("!c:", xal_sort_str_list(ckeys), c2, drev1) });
+    if drev2.is_none() {
+        ""
+    } else {
+        xal_hash16(bytes_concat(reverse(drev2)))
+    }
+}
+
+/// Check whether the signature scanner state is currently inspecting a defun's return-type or capability header.
+pub fn xal_scan_in_hdr_p(hst: Val) -> Val {
+    ((hst == 9) || ((hst == 10) || ((hst == 12) || ((hst == 13) || (hst == 14)))))
+}
+
+/// Single-pass tail-recursive Lisp scanner collecting defun arities, module exports, imports, refs, decl hashes, and !unique/cap masks.
+// !caps: !try
+// !unique: refs: !map
+pub fn xal_scan_loop(s: Val, i: Val, n: Val, depth: Val, tq: Val, hst: Val, hkind: Val, hname: Val, pc: Val, defuns: Val, ldefuns: Val, top_ord: Val, refs: HashMap<Val, Val>, mst: Val) -> Val {
+    let cur_mod = al_at(mst, 0);
+    let in_mod = (!(cur_mod.len() == 0));
+    let bdepth = (if al_truthy(in_mod) { 1 } else { 0 });
+    if (i >= n) {
+        if al_truthy(in_mod) {
+            let (d2, ld2, to2, u2, c2) = xal_finalize_mod_defs_loop(cur_mod, al_at(mst, 1), reverse(al_at(mst, 2)), defuns, ldefuns, top_ord, al_at(mst, 9), al_at(mst, 11));
+            let dh16 = xal_finish_scan_decls(u2, c2, mst);
+            let tr2 = xal_flush_mod_refs(mst);
+            vec![d2, ld2, reverse(to2), refs, al_at(mst, 4), al_at(mst, 5), al_at(mst, 3), dh16, u2, c2, tr2]
+        } else {
+            let u2 = al_at(mst, 9);
+            let c2 = al_at(mst, 11);
+            let dh16 = xal_finish_scan_decls(u2, c2, mst);
+            vec![defuns, ldefuns, reverse(top_ord), refs, al_at(mst, 4), al_at(mst, 5), al_at(mst, 3), dh16, u2, c2, al_at(mst, 12)]
+        }
+    } else {
+        let c = al_at(s, i);
+        if ((c == 32) || (c == 10) || (c == 9) || (c == 13)) {
+            xal_scan_loop(s, bytes_skip_ws(s, al_wrap((i + 1))), n, depth, tq, hst, hkind, hname, pc, defuns, ldefuns, top_ord, refs, mst)
+        } else if al_truthy(xal_is_lisp_ws(c)) {
+            xal_scan_loop(s, al_wrap((i + 1)), n, depth, tq, hst, hkind, hname, pc, defuns, ldefuns, top_ord, refs, mst)
+        } else if (c == 59) {
+            let nl = bytes_find_byte(s, al_wrap((i + 1)), 10);
+            let ni = (if (nl < 0) { n } else { al_wrap((nl + 1)) });
+            xal_scan_loop(s, ni, n, depth, tq, hst, hkind, hname, pc, defuns, ldefuns, top_ord, refs, mst)
+        } else if (c == 34) {
+            let ni = xal_skip_lisp_str(s, al_wrap((i + 1)), n);
+            if (depth == bdepth) {
+                xal_scan_loop(s, ni, n, depth, None, 0, 0, "", 0, defuns, ldefuns, top_ord, refs, mst)
+            } else if al_truthy(xal_scan_in_hdr_p(hst)) {
+                let (d2, ld2, to2, nmst) = xal_rec_form_def(hkind, hname, pc, al_at(mst, 7), (if (hst == 14) { al_at(mst, 10) } else { 0 }), mst, defuns, ldefuns, top_ord);
+                xal_scan_loop(s, ni, n, depth, None, 0, 0, "", 0, d2, ld2, to2, refs, nmst)
+            } else {
+                let nmst0 = (if ((hst == 8) || (hst == 7)) { xal_push_decl_tok(mst, (&s[i..ni] /* approximate: byte-string sub, panics off a UTF-8 boundary */)) } else { mst });
+                let nmst = (if ((hst == 4) && (depth == al_wrap((bdepth + 3)))) { {
+    let ptok = al_at(nmst0, 8);
+    let k = al_wrap((pc - 1));
+    let is_bang = ((ptok == 1) && ((al_wrap((ni - i)) >= 4) && ((al_at(s, al_wrap((i + 1))) == 33) && ((k >= 0) && (k < 60)))));
+    let um0 = al_at(nmst0, 7);
+    let um1 = (if (al_truthy(is_bang) && ((um0 & al_wrap((1 << k))) == 0)) { (um0 | al_wrap((1 << k))) } else { um0 });
+    map_put(map_put(nmst0, 7, um1), 8, al_wrap((ptok + 1)))
+} } else { nmst0 });
+                let nhst = (if ((hst == 4) || (hst == 7) || (hst == 8) || (hst == 11)) { hst } else { 0 });
+                xal_scan_loop(s, ni, n, depth, None, nhst, hkind, hname, pc, defuns, ldefuns, top_ord, refs, nmst)
+            }
+        } else if ((c == 39) || (c == 96) || (c == 44)) {
+            let ni = (if ((c == 44) && (al_wrap((i + 1)) < n) && (al_at(s, al_wrap((i + 1))) == 64)) { al_wrap((i + 2)) } else { al_wrap((i + 1)) });
+            if (depth == bdepth) {
+                xal_scan_loop(s, ni, n, depth, ((c == 39) || (c == 96)), 0, 0, "", 0, defuns, ldefuns, top_ord, refs, mst)
+            } else if al_truthy(xal_scan_in_hdr_p(hst)) {
+                let (d2, ld2, to2, nmst) = xal_rec_form_def(hkind, hname, pc, al_at(mst, 7), (if (hst == 14) { al_at(mst, 10) } else { 0 }), mst, defuns, ldefuns, top_ord);
+                xal_scan_loop(s, ni, n, depth, None, 0, 0, "", 0, d2, ld2, to2, refs, nmst)
+            } else {
+                let nmst0 = (if ((hst == 8) || (hst == 7)) { xal_push_decl_tok(mst, (&s[i..ni] /* approximate: byte-string sub, panics off a UTF-8 boundary */)) } else { mst });
+                let nmst = (if ((hst == 4) && (depth == al_wrap((bdepth + 3)))) { map_put(nmst0, 8, al_wrap((al_at(nmst0, 8) + 1))) } else { nmst0 });
+                let nhst = (if ((hst == 4) || (hst == 7) || (hst == 8) || (hst == 11)) { hst } else { 0 });
+                xal_scan_loop(s, ni, n, depth, None, nhst, hkind, hname, pc, defuns, ldefuns, top_ord, refs, nmst)
+            }
+        } else if (c == 40) {
+            if (depth == bdepth) {
+                if al_truthy(tq) {
+                    xal_scan_loop(s, al_wrap((i + 1)), n, al_wrap((depth + 1)), None, 0, 0, "", 0, defuns, ldefuns, top_ord, refs, mst)
+                } else {
+                    xal_scan_loop(s, al_wrap((i + 1)), n, al_wrap((depth + 1)), None, 1, 0, "", 0, defuns, ldefuns, top_ord, refs, mst)
+                }
+            } else if ((depth == al_wrap((bdepth + 1))) && (hst == 3)) {
+                xal_scan_loop(s, al_wrap((i + 1)), n, al_wrap((depth + 1)), None, 4, hkind, hname, 0, defuns, ldefuns, top_ord, refs, map_put(map_put(map_put(mst, 7, 0), 8, 0), 10, 0))
+            } else if ((depth == al_wrap((bdepth + 2))) && (hst == 4)) {
+                xal_scan_loop(s, al_wrap((i + 1)), n, al_wrap((depth + 1)), None, 4, hkind, hname, al_wrap((pc + 1)), defuns, ldefuns, top_ord, refs, map_put(mst, 8, 0))
+            } else if ((depth == al_wrap((bdepth + 1))) && ((hst == 9) || (hst == 12))) {
+                xal_scan_loop(s, al_wrap((i + 1)), n, al_wrap((depth + 1)), None, 13, hkind, hname, pc, defuns, ldefuns, top_ord, refs, map_put(mst, 10, 0))
+            } else if ((depth == al_wrap((bdepth + 1))) && (hst == 10)) {
+                xal_scan_loop(s, al_wrap((i + 1)), n, al_wrap((depth + 1)), None, 11, hkind, hname, pc, defuns, ldefuns, top_ord, refs, mst)
+            } else if ((hst == 13) || (hst == 14)) {
+                let (d2, ld2, to2, nmst) = xal_rec_form_def(hkind, hname, pc, al_at(mst, 7), 0, mst, defuns, ldefuns, top_ord);
+                xal_scan_loop(s, al_wrap((i + 1)), n, al_wrap((depth + 1)), None, 0, 0, "", 0, d2, ld2, to2, refs, nmst)
+            } else {
+                let nmst0 = (if ((hst == 7) || (hst == 8)) { xal_push_decl_tok(mst, "(") } else { mst });
+                let nmst = (if ((hst == 4) && (depth == al_wrap((bdepth + 3)))) { map_put(nmst0, 8, al_wrap((al_at(nmst0, 8) + 1))) } else { nmst0 });
+                let nhst = (if ((hst == 4) || (hst == 7) || (hst == 8) || (hst == 11)) { hst } else { 0 });
+                xal_scan_loop(s, al_wrap((i + 1)), n, al_wrap((depth + 1)), None, nhst, hkind, hname, pc, defuns, ldefuns, top_ord, refs, nmst)
+            }
+        } else if (c == 41) {
+            if (depth == 0) {
+                xal_scan_loop(s, al_wrap((i + 1)), n, 0, None, 0, 0, "", 0, defuns, ldefuns, top_ord, refs, mst)
+            } else if ((depth == 1) && al_truthy(in_mod)) {
+                let (d2, ld2, to2, u2, c2) = xal_finalize_mod_defs_loop(cur_mod, al_at(mst, 1), reverse(al_at(mst, 2)), defuns, ldefuns, top_ord, al_at(mst, 9), al_at(mst, 11));
+                let tr2 = xal_flush_mod_refs(mst);
+                let nmst = map_put(map_put(map_put(map_put(map_put(map_put(map_put(map_put(map_put(map_put(mst, 0, ""), 1, HashMap::new()), 2, None), 7, 0), 8, 0), 9, u2), 10, 0), 11, c2), 12, tr2), 13, HashMap::new());
+                xal_scan_loop(s, al_wrap((i + 1)), n, 0, None, 0, 0, "", 0, d2, ld2, to2, refs, nmst)
+            } else if ((depth == al_wrap((bdepth + 2))) && (hst == 4)) {
+                xal_scan_loop(s, al_wrap((i + 1)), n, al_wrap((depth - 1)), None, 9, hkind, hname, pc, defuns, ldefuns, top_ord, refs, map_put(mst, 10, 0))
+            } else if ((depth == al_wrap((bdepth + 1))) && ((hst == 9) || (hst == 10) || (hst == 12))) {
+                let (d2, ld2, to2, nmst) = xal_rec_form_def(hkind, hname, pc, al_at(mst, 7), 0, mst, defuns, ldefuns, top_ord);
+                xal_scan_loop(s, al_wrap((i + 1)), n, al_wrap((depth - 1)), None, 0, 0, "", 0, d2, ld2, to2, refs, nmst)
+            } else if ((depth == al_wrap((bdepth + 2))) && ((hst == 13) || (hst == 14))) {
+                let cm = (if (hst == 14) { al_at(mst, 10) } else { 0 });
+                let (d2, ld2, to2, nmst) = xal_rec_form_def(hkind, hname, pc, al_at(mst, 7), cm, mst, defuns, ldefuns, top_ord);
+                xal_scan_loop(s, al_wrap((i + 1)), n, al_wrap((depth - 1)), None, 0, 0, "", 0, d2, ld2, to2, refs, nmst)
+            } else {
+                let nd = al_wrap((depth - 1));
+                let in_decl = ((hst == 6) || ((hst == 7) || (hst == 8)));
+                let nmst = (if al_truthy(in_decl) { xal_push_decl_tok(mst, ")") } else { mst });
+                let nhst = (if ((hst == 4) && (nd >= al_wrap((bdepth + 2)))) { 4 } else { (if (hst == 11) { (if (nd >= al_wrap((bdepth + 2))) { 11 } else { 12 }) } else { (if ((hst == 7) && (nd >= al_wrap((bdepth + 1)))) { 7 } else { (if ((hst == 8) && (nd >= al_wrap((bdepth + 1)))) { 8 } else { 0 }) }) }) });
+                xal_scan_loop(s, al_wrap((i + 1)), n, nd, None, nhst, hkind, hname, pc, defuns, ldefuns, top_ord, refs, nmst)
+            }
+        } else {
+            let (e, has_up) = (if (c == 124) { (xal_skip_bar_sym(s, al_wrap((i + 1)), n), None) } else { xal_scan_lisp_atom(s, al_wrap((i + 1)), n, ((c >= 65) && (c <= 90))) });
+            let is_dot = ((al_wrap((e - i)) == 1) && (c == 46));
+            let is_int = (if (!al_truthy(is_dot)) { (if ((c == 45) || ((c >= 48) && (c <= 57))) { xal_is_int_slice(s, i, e) } else { None }) } else { None });
+            let is_sym = ((!al_truthy(is_dot)) && (!al_truthy(is_int)));
+            let raw_tok = (if (al_truthy(is_sym) || (!(hst == 0))) { (if (c == 124) { xal_bar_name((&s[i..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */)) } else { (&s[i..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */) }) } else { "" });
+            let tok = (if al_truthy(has_up) { string_downcase(raw_tok) } else { raw_tok });
+            let nrefs: HashMap<Val, Val> = (if al_truthy(is_sym) { map_put(refs, tok, true) } else { refs }); // !unique
+            let mst_tr = (if al_truthy(is_sym) { (if al_truthy(in_mod) { map_put(mst, 13, map_put(al_at(mst, 13), tok, true)) } else { map_put(mst, 12, map_put(al_at(mst, 12), tok, true)) }) } else { mst });
+            if (depth == bdepth) {
+                xal_scan_loop(s, e, n, depth, None, 0, 0, "", 0, defuns, ldefuns, top_ord, nrefs, mst_tr)
+            } else if (hst == 1) {
+                if ((tok == "defun") || (tok == "def")) {
+                    xal_scan_loop(s, e, n, depth, None, 2, 1, "", 0, defuns, ldefuns, top_ord, nrefs, mst_tr)
+                } else if ((tok == "defun-local") || (tok == "def-")) {
+                    xal_scan_loop(s, e, n, depth, None, 2, 2, "", 0, defuns, ldefuns, top_ord, nrefs, mst_tr)
+                } else if ((!al_truthy(in_mod)) && (tok == "module")) {
+                    xal_scan_loop(s, e, n, depth, None, 5, 0, "", 0, defuns, ldefuns, top_ord, nrefs, mst_tr)
+                } else if (tok == "import") {
+                    xal_scan_loop(s, e, n, depth, None, 6, 0, "", 0, defuns, ldefuns, top_ord, nrefs, xal_decl_start(mst_tr, "import"))
+                } else if (al_truthy(in_mod) && (tok == "export")) {
+                    xal_scan_loop(s, e, n, depth, None, 7, 0, "", 0, defuns, ldefuns, top_ord, nrefs, xal_decl_start(mst_tr, "export"))
+                } else if ((tok == "struct") || (tok == "defstruct") || (tok == "data") || (tok == "defmacro")) {
+                    xal_scan_loop(s, e, n, depth, None, 8, 0, "", 0, defuns, ldefuns, top_ord, nrefs, xal_decl_start(mst_tr, tok))
+                } else {
+                    xal_scan_loop(s, e, n, depth, None, 0, 0, "", 0, defuns, ldefuns, top_ord, nrefs, mst_tr)
+                }
+            } else if (hst == 2) {
+                if al_truthy(is_int) {
+                    xal_scan_loop(s, e, n, depth, None, 0, 0, "", 0, defuns, ldefuns, top_ord, nrefs, mst_tr)
+                } else {
+                    xal_scan_loop(s, e, n, depth, None, 3, hkind, tok, 0, defuns, ldefuns, top_ord, nrefs, map_put(map_put(map_put(mst_tr, 7, 0), 8, 0), 10, 0))
+                }
+            } else if (hst == 3) {
+                if (tok == "nil") {
+                    xal_scan_loop(s, e, n, depth, None, 9, hkind, hname, 0, defuns, ldefuns, top_ord, nrefs, map_put(map_put(map_put(mst_tr, 7, 0), 8, 0), 10, 0))
+                } else {
+                    xal_scan_loop(s, e, n, depth, None, 0, 0, "", 0, defuns, ldefuns, top_ord, nrefs, mst_tr)
+                }
+            } else if (hst == 4) {
+                if (depth == al_wrap((bdepth + 2))) {
+                    let npc = (if al_truthy(is_sym) { al_wrap((pc + 1)) } else { pc });
+                    xal_scan_loop(s, e, n, depth, None, 4, hkind, hname, npc, defuns, ldefuns, top_ord, nrefs, mst_tr)
+                } else {
+                    let nmst = (if (depth == al_wrap((bdepth + 3))) { {
+    let ptok = al_at(mst_tr, 8);
+    let k = al_wrap((pc - 1));
+    let is_bang = (if (ptok == 1) { (if al_truthy(is_sym) { ((tok.len() >= 2) && ((al_at(tok, 0) == 33) && ((k >= 0) && (k < 60)))) } else { None }) } else { None });
+    let um0 = al_at(mst_tr, 7);
+    let um1 = (if (al_truthy(is_bang) && ((um0 & al_wrap((1 << k))) == 0)) { (um0 | al_wrap((1 << k))) } else { um0 });
+    map_put(map_put(mst_tr, 7, um1), 8, al_wrap((ptok + 1)))
+} } else { (if ((depth == al_wrap((bdepth + 4))) && al_truthy(is_sym) && (tok == "!unique") && (al_at(mst_tr, 8) == 2)) { {
+    let k = al_wrap((pc - 1));
+    let um0 = al_at(mst_tr, 7);
+    let um1 = (if ((k >= 0) && (k < 60) && ((um0 & al_wrap((1 << k))) == 0)) { (um0 | al_wrap((1 << k))) } else { um0 });
+    map_put(mst_tr, 7, um1)
+} } else { mst_tr }) });
+                    xal_scan_loop(s, e, n, depth, None, 4, hkind, hname, pc, defuns, ldefuns, top_ord, nrefs, nmst)
+                }
+            } else if (hst == 5) {
+                if (al_truthy(is_sym) && (!(tok == "nil")) && (!(tok == "t"))) {
+                    let nmst = map_put(map_put(map_put(map_put(map_put(mst_tr, 0, tok), 1, HashMap::new()), 2, None), 5, map_put(al_at(mst_tr, 5), tok, true)), 13, HashMap::new());
+                    xal_scan_loop(s, e, n, depth, None, 0, 0, "", 0, defuns, ldefuns, top_ord, nrefs, nmst)
+                } else {
+                    xal_scan_loop(s, e, n, depth, None, 0, 0, "", 0, defuns, ldefuns, top_ord, nrefs, mst_tr)
+                }
+            } else if (hst == 6) {
+                let nmst0 = xal_push_decl_tok(mst_tr, tok);
+                let nmst = (if (al_truthy(is_sym) && (!(tok == "nil")) && (!(tok == "t"))) { map_put(nmst0, 4, map_put(al_at(nmst0, 4), tok, true)) } else { nmst0 });
+                xal_scan_loop(s, e, n, depth, None, 8, 0, "", 0, defuns, ldefuns, top_ord, nrefs, nmst)
+            } else if (hst == 7) {
+                let nmst0 = xal_push_decl_tok(mst_tr, tok);
+                let nmst = (if (al_truthy(is_sym) && (depth == al_wrap((bdepth + 1))) && (!(tok == "nil")) && (!(tok == "t"))) { map_put(nmst0, 1, map_put(al_at(nmst0, 1), tok, true)) } else { nmst0 });
+                xal_scan_loop(s, e, n, depth, None, 7, 0, "", 0, defuns, ldefuns, top_ord, nrefs, nmst)
+            } else if (hst == 8) {
+                xal_scan_loop(s, e, n, depth, None, 8, 0, "", 0, defuns, ldefuns, top_ord, nrefs, xal_push_decl_tok(mst_tr, tok))
+            } else if (hst == 9) {
+                if (al_truthy(is_sym) && (tok == "->")) {
+                    xal_scan_loop(s, e, n, depth, None, 10, hkind, hname, pc, defuns, ldefuns, top_ord, nrefs, mst_tr)
+                } else {
+                    let cm = (if al_truthy(is_sym) { xal_cap_tok_mask(tok) } else { 0 });
+                    let (d2, ld2, to2, nmst) = xal_rec_form_def(hkind, hname, pc, al_at(mst_tr, 7), cm, mst_tr, defuns, ldefuns, top_ord);
+                    xal_scan_loop(s, e, n, depth, None, 0, 0, "", 0, d2, ld2, to2, nrefs, nmst)
+                }
+            } else if (hst == 10) {
+                xal_scan_loop(s, e, n, depth, None, 12, hkind, hname, pc, defuns, ldefuns, top_ord, nrefs, mst_tr)
+            } else if (hst == 11) {
+                xal_scan_loop(s, e, n, depth, None, 11, hkind, hname, pc, defuns, ldefuns, top_ord, nrefs, mst_tr)
+            } else if (hst == 12) {
+                let cm = (if al_truthy(is_sym) { xal_cap_tok_mask(tok) } else { 0 });
+                let (d2, ld2, to2, nmst) = xal_rec_form_def(hkind, hname, pc, al_at(mst_tr, 7), cm, mst_tr, defuns, ldefuns, top_ord);
+                xal_scan_loop(s, e, n, depth, None, 0, 0, "", 0, d2, ld2, to2, nrefs, nmst)
+            } else if (hst == 13) {
+                let cm = (if (al_truthy(is_sym) && (tok.len() >= 2) && (al_at(tok, 0) == 33)) { xal_cap_tok_mask(tok) } else { -1 });
+                if (cm >= 0) {
+                    xal_scan_loop(s, e, n, depth, None, 14, hkind, hname, pc, defuns, ldefuns, top_ord, nrefs, map_put(mst_tr, 10, cm))
+                } else {
+                    let (d2, ld2, to2, nmst) = xal_rec_form_def(hkind, hname, pc, al_at(mst_tr, 7), 0, mst_tr, defuns, ldefuns, top_ord);
+                    xal_scan_loop(s, e, n, depth, None, 0, 0, "", 0, d2, ld2, to2, nrefs, nmst)
+                }
+            } else if (hst == 14) {
+                let cm = (if al_truthy(is_sym) { (al_at(mst_tr, 10) | xal_cap_tok_mask(tok)) } else { al_at(mst_tr, 10) });
+                xal_scan_loop(s, e, n, depth, None, 14, hkind, hname, pc, defuns, ldefuns, top_ord, nrefs, map_put(mst_tr, 10, cm))
+            } else {
+                xal_scan_loop(s, e, n, depth, None, 0, 0, "", 0, defuns, ldefuns, top_ord, nrefs, mst_tr)
+            }
+        }
+    }
+}
+
+/// Run the single-pass signature scanner over a source string to produce module/signature metadata.
+// !caps: !try
+pub fn xal_scan_sigs(src: Val) -> Val {
+    xal_scan_loop(src, 0, src.len(), 0, None, 0, 0, "", 0, HashMap::new(), HashMap::new(), None, HashMap::new(), vec!["", HashMap::new(), None, HashMap::new(), HashMap::new(), HashMap::new(), None, 0, 0, HashMap::new(), 0, HashMap::new(), HashMap::new(), HashMap::new()])
+}
+
+/// Pack ordered (name . arity) public definitions into binary [u32 slen, name, u32 arity] records.
+pub fn xal_pack_top_ord_loop(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        if acc.is_none() {
+            ""
+        } else {
+            bytes_concat(reverse(acc))
+        }
+    } else {
+        let p = head(xs);
+        let nm = head(p);
+        let ar = tail(p);
+        xal_pack_top_ord_loop(tail(xs), cons(bytes_u32(ar), cons(nm, cons(bytes_u32(nm.len()), acc))))
+    }
+}
+
+/// Pack candidate external symbol references (excluding locally defined functions) for dependency resolution.
+pub fn xal_pack_ext_cands_loop(keys: Val, defuns: Val, ldefuns: Val, mod_raw: Val, top_refs: Val, acc: Val) -> Val {
+    if keys.is_none() {
+        if acc.is_none() {
+            ""
+        } else {
+            bytes_concat(reverse(acc))
+        }
+    } else {
+        let k = head(keys);
+        if (defuns.contains_key(k) || ldefuns.contains_key(k) || (mod_raw.contains_key(k) && (!top_refs.contains_key(k)))) {
+            xal_pack_ext_cands_loop(tail(keys), defuns, ldefuns, mod_raw, top_refs, acc)
+        } else {
+            xal_pack_ext_cands_loop(tail(keys), defuns, ldefuns, mod_raw, top_refs, cons(k, cons(bytes_u32(k.len()), acc)))
+        }
+    }
+}
+
+/// Pack external module import names (excluding inline-defined modules) into binary records.
+pub fn xal_pack_imports_loop(keys: Val, self_mods: Val, acc: Val) -> Val {
+    if keys.is_none() {
+        if acc.is_none() {
+            ""
+        } else {
+            bytes_concat(reverse(acc))
+        }
+    } else {
+        let k = head(keys);
+        if self_mods.contains_key(k) {
+            xal_pack_imports_loop(tail(keys), self_mods, acc)
+        } else {
+            xal_pack_imports_loop(tail(keys), self_mods, cons(k, cons(bytes_u32(k.len()), acc)))
+        }
+    }
+}
+
+/// Compact cached signature summary vec (10 slots — top-ord, ext-cands, imports, decls-h16, uniq-bin & cap-bin):
+/// 0:size 1:mtime 2:src-hash16 3:has-std-parse 4:top-ord-bin 5:ext-cands-bin 6:imports-bin 7:decls-h16 8:uniq-bin 9:cap-bin
+/// Scan a source file inside a temporary arena and pack its 10-slot XSG7 cached signature summary vector.
+// !caps: !try
+pub fn xal_scan_summary(src: Val, sz: Val, mt: Val, hash16: Val) -> Val {
+    {
+        // with-arena
+        let sig = xal_scan_sigs(src);
+        let defuns = al_at(sig, 0);
+        let ldefuns = al_at(sig, 1);
+        let top_ord = al_at(sig, 2);
+        let refs = al_at(sig, 3);
+        let imports = al_at(sig, 4);
+        let self_mods = al_at(sig, 5);
+        let mod_raw = al_at(sig, 6);
+        let dbin = al_at(sig, 7);
+        let ubin = xal_pack_u64_map(al_at(sig, 8));
+        let cbin_caps = xal_pack_u64_map(al_at(sig, 9));
+        let has_std = (defuns.contains_key("xa-std-parse-lisp") || ldefuns.contains_key("xa-std-parse-lisp"));
+        let tbin = xal_pack_top_ord_loop(top_ord, None);
+        let cbin = xal_pack_ext_cands_loop(xal_sort_str_list(map_keys(refs)), defuns, ldefuns, mod_raw, al_at(sig, 10), None);
+        let ibin = xal_pack_imports_loop(xal_sort_str_list(map_keys(imports)), self_mods, None);
+        vec![sz, mt, hash16, has_std, tbin, cbin, ibin, dbin, ubin, cbin_caps]
+    }
+}
+
+/// Binary Sig Cache (_sigs_v6.bin, magic "XSG7": zero-decode-loop O(1) entry slicing!)
+/// Serialize sorted signature cache map entries into the XSG7 binary blob.
+pub fn xal_enc_sig_entries(keys: Val, cmap: Val, acc: Val) -> Val {
+    if keys.is_none() {
+        bytes_concat(reverse(acc))
+    } else {
+        let p = head(keys);
+        let ent = cmap.get(p);
+        let sz = al_at(ent, 0);
+        let mt = al_at(ent, 1);
+        let h16 = al_at(ent, 2);
+        let hstd = (if al_truthy(al_at(ent, 3)) { 1 } else { 0 });
+        let tbin = al_at(ent, 4);
+        let cbin = al_at(ent, 5);
+        let ibin = al_at(ent, 6);
+        let dbin = al_at(ent, 7);
+        let ubin = al_at(ent, 8);
+        let cpbin = al_at(ent, 9);
+        let a1 = cons(p, cons(bytes_u32(p.len()), acc));
+        let __th_1 = cons(bytes_u32(hstd), cons(h16, cons(bytes_u64(mt), cons(bytes_u64(sz), a1))));
+        let __th_2 = cons(bytes_u32(tbin.len()), __th_1);
+        let __th_3 = cons(tbin, __th_2);
+        let __th_4 = cons(bytes_u32(cbin.len()), __th_3);
+        let __th_5 = cons(cbin, __th_4);
+        let __th_6 = cons(bytes_u32(ibin.len()), __th_5);
+        let __th_7 = cons(ibin, __th_6);
+        let __th_8 = cons(bytes_u32(dbin.len()), __th_7);
+        let __th_9 = cons(dbin, __th_8);
+        let __th_10 = cons(bytes_u32(ubin.len()), __th_9);
+        let __th_11 = cons(ubin, __th_10);
+        let __th_12 = cons(bytes_u32(cpbin.len()), __th_11);
+        let __th_13 = cons(cpbin, __th_12);
+        xal_enc_sig_entries(tail(keys), cmap, __th_13)
+    }
+}
+
+/// Atomically write and HMAC-sign the _sigs_v6.bin (XSG7) signature cache file.
+// !caps: (!io !fs)
+pub fn xal_save_sig_cache(key: Val, cache_path: Val, cmap: Val) -> Val {
+    let keys = xal_sort_str_list(map_keys(cmap));
+    let hdr = vec![bytes_u32(xal_list_len(keys)), "XSG7"];
+    let blob = xal_enc_sig_entries(keys, cmap, hdr);
+    xal_atomic_write_auth(key, blob, cache_path, 420, "sigs")
+}
+
+/// Decode XSG7 binary signature cache entries into a path->summary-vector map with strict bounds checking.
+// !unique: cmap: !map, -> !map
+pub fn xal_dec_sig_entries(buf: Val, pos: Val, n: Val, rem: Val, cmap: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    if (rem <= 0) {
+        if (pos == n) {
+            cmap
+        } else {
+            panic!("{}", "Trailing bytes in XSG7 sig cache");
+        }
+    } else if (pos >= n) {
+        panic!("{}", "Truncated XSG7 sig cache");
+    } else {
+        let (p, p1) = xal_read_str_at(buf, pos);
+        let sz = xal_read_u64_at(buf, p1);
+        let mt = xal_read_u64_at(buf, al_wrap((p1 + 8)));
+        let h16 = xal_read_slice_at(buf, al_wrap((p1 + 16)), 64, "XSG7 hash16");
+        let hstd = (!(xal_read_u32_at(buf, al_wrap((p1 + 80))) == 0));
+        let tl = xal_read_u32_at(buf, al_wrap((p1 + 84)));
+        let t0 = al_wrap((p1 + 88));
+        let tbin = xal_read_slice_at(buf, t0, tl, "XSG7 top-ord");
+        let t1 = al_wrap((t0 + tl));
+        let cl = xal_read_u32_at(buf, t1);
+        let c0 = al_wrap((t1 + 4));
+        let cbin = xal_read_slice_at(buf, c0, cl, "XSG7 ext-cands");
+        let c1 = al_wrap((c0 + cl));
+        let il = xal_read_u32_at(buf, c1);
+        let i0 = al_wrap((c1 + 4));
+        let ibin = xal_read_slice_at(buf, i0, il, "XSG7 imports");
+        let i1 = al_wrap((i0 + il));
+        let dl = xal_read_u32_at(buf, i1);
+        let d0 = al_wrap((i1 + 4));
+        let dbin = xal_read_slice_at(buf, d0, dl, "XSG7 decls");
+        let d1 = al_wrap((d0 + dl));
+        let ul = xal_read_u32_at(buf, d1);
+        let u0 = al_wrap((d1 + 4));
+        let ubin = xal_read_slice_at(buf, u0, ul, "XSG7 uniqs");
+        let u1 = al_wrap((u0 + ul));
+        let cpl = xal_read_u32_at(buf, u1);
+        let cp0 = al_wrap((u1 + 4));
+        let cpbin = xal_read_slice_at(buf, cp0, cpl, "XSG7 caps");
+        let cp1 = al_wrap((cp0 + cpl));
+        xal_dec_sig_entries(buf, cp1, n, al_wrap((rem - 1)), map_put(cmap, p, vec![sz, mt, h16, hstd, tbin, cbin, ibin, dbin, ubin, cpbin]))
+    }
+}
+
+/// Authenticate via HMAC-SHA256 and decode the XSG7 signature cache, returning an empty map on miss.
+// !caps: (!fs-ro !try)
+pub fn xal_load_sig_cache(key: Val, cache_path: Val) -> Val {
+    let buf = xal_read_authentic(key, cache_path);
+    if buf.is_none() {
+        HashMap::new()
+    } else if (buf.len() < 8) {
+        panic!("{}", "Truncated XSG7 sig cache header");
+    } else if (!(al_truthy(string_eq_at(buf, 0, "XSG7")))) {
+        panic!("{}", "Invalid XSG7 sig cache header");
+    } else {
+        let cnt = xal_read_u32_at(buf, 4);
+        if ((cnt < 0) || (cnt > 1000000)) {
+            panic!("{}", "Invalid XSG7 sig cache entry count");
+        } else {
+            xal_dec_sig_entries(buf, 8, buf.len(), cnt, HashMap::new())
+        }
+    }
+}
+
+/// Format externs alist
+/// Format extern signature alist entries (arity plus optional uniqueness and capability masks) as S-expression strings.
+pub fn xal_fmt_extern_items(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let e = head(xs);
+        let nm = head(e);
+        let v = tail(e);
+        let item = (if pairp(v) { {
+    let ar = head(v);
+    let rest = tail(v);
+    if pairp(rest) {
+        bytes_concat(vec!["(", nm, " ", ar.to_string(), " ", head(rest).to_string(), " . ", tail(rest).to_string(), ")"])
+    } else {
+        bytes_concat(vec!["(", nm, " ", ar.to_string(), " . ", rest.to_string(), ")"])
+    }
+} } else { bytes_concat(vec!["(", nm, " . ", v.to_string(), ")"]) });
+        xal_fmt_extern_items(tail(xs), cons(item, acc))
+    }
+}
+
+/// Render the externs signature list written to temporary compiler externs files.
+pub fn xal_format_externs(externs: Val) -> Val {
+    if externs.is_none() {
+        "()\n"
+    } else {
+        bytes_concat(vec!["(", string_join(xal_fmt_extern_items(externs, None), " "), ")\n"])
+    }
+}
+
+/// Parse non-comment manifest lines, resolving each entry relative to CWD or the manifest directory.
+// !caps: !fs-ro
+pub fn xal_read_manifest_loop(text: Val, pos: Val, n: Val, man_dir: Val, acc: Val) -> Val {
+    if (pos >= n) {
+        (reverse(acc), None)
+    } else {
+        let nl = bytes_find_byte(text, pos, 10);
+        let raw_end = (if (nl < 0) { n } else { nl });
+        let nxt = (if (nl < 0) { n } else { al_wrap((nl + 1)) });
+        let l0 = xal_skip_ws_l(text, pos, raw_end);
+        let l1 = xal_trim_ws_r(text, l0, raw_end);
+        if ((l0 >= l1) || (al_at(text, l0) == 35)) {
+            xal_read_manifest_loop(text, nxt, n, man_dir, acc)
+        } else {
+            let line = (&text[l0..l1] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+            if al_truthy(sys_stat(line)) {
+                xal_read_manifest_loop(text, nxt, n, man_dir, cons(line, acc))
+            } else {
+                let rel = xal_path_join(man_dir, line);
+                if al_truthy(sys_stat(rel)) {
+                    xal_read_manifest_loop(text, nxt, n, man_dir, cons(rel, acc))
+                } else {
+                    (None, concat("Manifest entry not found: ", line))
+                }
+            }
+        }
+    }
+}
+
+/// Cross-file duplicate top-level definitions (`def`/`defun`/`def-`/`defun-local` directly at file level; forms inside
+/// `module` are namespaced and never collide) are a compile error in every build mode. Repeats inside one file keep
+/// their historical meaning (the later definition wins). Unparsable files are left to the compiler to diagnose.
+/// The linker gives each file its own scope for `def-`/`defun-local` helpers (a private helper may shadow a public name of
+/// another file inside its own unit), so only two PUBLIC definitions of one name in different files are an error here
+/// (the whole-program CLI path rejects private collisions too, since it has one flat scope).
+/// Extract (name . is-public) from a top-level def/defun/def-/defun-local form, or nil otherwise.
+pub fn xal_dup_def_name(f: Val) -> Val {
+    if (pairp(f) && pairp(tail(f)) && symbolp(head(f)) && symbolp(nth(1, f)) && ((head(f).to_string() == "def") || (head(f).to_string() == "defun") || (head(f).to_string() == "def-") || (head(f).to_string() == "defun-local"))) {
+        cons((nth(1, f)).to_string(), ((head(f).to_string() == "def") || (head(f).to_string() == "defun")))
+    } else {
+        None
+    }
+}
+
+/// Scan one parsed file's top-level forms for cross-file duplicate definitions under strict or public-only rules.
+pub fn xal_dup_scan_forms(forms: Val, path: Val, seen: Val, strict: Val) -> Val {
+    if forms.is_none() {
+        seen
+    } else {
+        let d = xal_dup_def_name(head(forms));
+        let nm = (if al_truthy(d) { head(d) } else { None });
+        let prev = (if al_truthy(nm) { seen.get(nm) } else { None });
+        let pub_path = (if al_truthy(prev) { tail(prev) } else { None });
+        if nm.is_none() {
+            xal_dup_scan_forms(tail(forms), path, seen, strict)
+        } else if (al_truthy(strict) && al_truthy(prev) && (!(head(prev) == path))) {
+            concat("Duplicate definition of ", nm, " (in ", head(prev), " and ", path, ")")
+        } else if (al_truthy(tail(d)) && al_truthy(pub_path) && (!(pub_path == path))) {
+            concat("Duplicate definition of ", nm, " (in ", pub_path, " and ", path, ")")
+        } else {
+            xal_dup_scan_forms(tail(forms), path, map_put(seen, nm, cons((if al_truthy(prev) { head(prev) } else { path }), (if al_truthy(tail(d)) { (if al_truthy(pub_path) { pub_path } else { path }) } else { pub_path }))), strict)
+        }
+    }
+}
+
+/// Parse and check a list of manifest source files for cross-file duplicate definitions.
+// !caps: (!fs-ro !try)
+pub fn xal_dup_scan_files(paths: Val, seen: Val, strict: Val) -> Val {
+    if paths.is_none() {
+        None
+    } else {
+        let pr = xal_dup_parse(read_file(head(paths)));
+        let r = (if al_truthy(head(pr)) { xal_dup_scan_forms(tail(pr), head(paths), seen, strict) } else { seen });
+        if stringp(r) {
+            r
+        } else {
+            xal_dup_scan_files(tail(paths), r, strict)
+        }
+    }
+}
+
+/// Parse Alien source under xa-try for duplicate-definition checking, returning (nil . nil) on parse error.
+// !caps: !try
+pub fn xal_dup_parse(src: Val) -> Val {
+    let r = xa_try((|| {
+    parse_lisp(src)
+}));
+    if al_eq(al_at(r, 0), sym("ok")) {
+        cons(true, al_at(r, 1))
+    } else {
+        cons(None, None)
+    }
+}
+
+/// Check manifest source files for cross-file duplicate public definitions (private helpers are unit-scoped in XAO).
+// !caps: (!fs-ro !try)
+pub fn xal_manifest_dup_err(paths: Val) -> Val {
+    xal_dup_scan_files(paths, HashMap::new(), None)
+}
+
+/// Read and resolve all source file paths from an Alien manifest file.
+// !caps: !fs-ro
+pub fn xal_read_manifest(manifest_path: Val) -> Val {
+    if sys_stat(manifest_path).is_none() {
+        (None, concat("Manifest file not found: ", manifest_path))
+    } else {
+        let text = read_file(manifest_path);
+        xal_read_manifest_loop(text, 0, text.len(), xal_path_dirname(manifest_path), None)
+    }
+}
+
+/// Construct the 64-byte ELF64 ET_EXEC header for x86-64 (EM_X86_64) or AArch64 (EM_AARCH64).
+pub fn xal_pack_ehdr_arch(entry_va: Val, is_a64: Val) -> Val {
+    bytes_concat(vec![bytes_byte(127), "ELF", bytes_byte(2), bytes_byte(1), bytes_byte(1), bytes_byte(0), bytes_u64(0), bytes_u32((if al_truthy(is_a64) { 11993090 } else { 4063234 })), bytes_u32(1), bytes_u64(entry_va), bytes_u64(64), bytes_u64(0), bytes_u32(0), bytes_u32(3670080), bytes_u32(2), bytes_u32(0)])
+}
+
+/// Construct the default x86-64 64-byte ELF64 executable header.
+pub fn xal_pack_ehdr(entry_va: Val) -> Val {
+    xal_pack_ehdr_arch(entry_va, None)
+}
+
+/// Construct a 56-byte PT_LOAD ELF64 program header with explicit alignment (4 KiB x86-64, 64 KiB AArch64).
+pub fn xal_pack_phdr_align(flags: Val, off: Val, vaddr: Val, filesz: Val, memsz: Val, palign: Val) -> Val {
+    bytes_concat(vec![bytes_u32(1), bytes_u32(flags), bytes_u64(off), bytes_u64(vaddr), bytes_u64(vaddr), bytes_u64(filesz), bytes_u64(memsz), bytes_u64(palign)])
+}
+
+/// Construct a 4 KiB-aligned PT_LOAD ELF64 program header.
+pub fn xal_pack_phdr(flags: Val, off: Val, vaddr: Val, filesz: Val, memsz: Val) -> Val {
+    xal_pack_phdr_align(flags, off, vaddr, filesz, memsz, 4096)
+}
+
+/// Register packed global defs-bin into sym-va HAMT, checking [0, sec-len] bounds
+pub fn xal_reg_defs_loop(defs_bin: Val, pos: Val, n: Val, base_va: Val, sec_len: Val, obj_id: Val, kind: Val, sym_va: Val) -> Val {
+    if (pos >= n) {
+        vec![sym_va, None]
+    } else {
+        let def_off = xal_read_u32_at(defs_bin, pos);
+        let slen = xal_read_u32_at(defs_bin, al_wrap((pos + 4)));
+        let s0 = al_wrap((pos + 8));
+        let sym_2 = xal_read_slice_at(defs_bin, s0, slen, "def sym");
+        let s1 = al_wrap((s0 + slen));
+        if ((def_off < 0) || (def_off > sec_len)) {
+            vec![None, bytes_concat(vec!["Object ", obj_id, ": ", kind, " ", sym_2, " offset ", def_off.to_string(), " out of range"])]
+        } else {
+            xal_reg_defs_loop(defs_bin, s1, n, base_va, sec_len, obj_id, kind, map_put(sym_va, sym_2, al_wrap((base_va + def_off))))
+        }
+    }
+}
+
+/// Register a section's packed global definitions into the global symbol-to-VA map.
+pub fn xal_reg_defs(defs_bin: Val, base_va: Val, sec_len: Val, meta: Val, sym_va: Val) -> Val {
+    let r = xal_reg_defs_loop(defs_bin, 0, defs_bin.len(), base_va, sec_len, al_at(meta, 0), al_at(meta, 1), sym_va);
+    (al_at(r, 0), al_at(r, 1))
+}
+
+/// Index objects as (idx . obj)
+pub fn xal_idx_list(xs: Val, idx: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        xal_idx_list(tail(xs), al_wrap((idx + 1)), cons(cons(idx, head(xs)), acc))
+    }
+}
+
+/// Detect and validate homogeneous target architecture across input objects
+pub fn xal_detect_arch_loop(objs: Val, seen_x64: Val, seen_a64: Val) -> Val {
+    if objs.is_none() {
+        if (al_truthy(seen_x64) && al_truthy(seen_a64)) {
+            (None, "Cannot link mixed x86-64 and aarch64 objects")
+        } else {
+            (seen_a64, None)
+        }
+    } else {
+        let obj = head(objs);
+        let a64 = (if (obj.len() > 22) { al_at(obj, 22) } else { None });
+        let nx64 = (if al_truthy(seen_x64) { seen_x64 } else { (!al_truthy(a64)) });
+        let na64 = (if al_truthy(seen_a64) { seen_a64 } else { a64 });
+        if (al_truthy(nx64) && al_truthy(na64)) {
+            (None, "Cannot link mixed x86-64 and aarch64 objects")
+        } else {
+            xal_detect_arch_loop(tail(objs), nx64, na64)
+        }
+    }
+}
+
+/// Verify all input XaoObjects share one target architecture (x86-64 or aarch64), rejecting mixed links.
+pub fn xal_detect_arch(objs: Val) -> Val {
+    xal_detect_arch_loop(objs, None, None)
+}
+
+/// Pass 1a: Lay out .text & register global text_defs, recording per-idx text-off
+pub fn xal_p1_text(iobjs: Val, cur_off: Val, sym_va: Val, toffs_map: Val, init_syms_rev: Val, rt_rev: Val, nonrt_rev: Val, is_a64: Val, ven_counts: Val) -> Val {
+    if iobjs.is_none() {
+        let pad = xal_align_pad(cur_off, 16);
+        let init_off = al_wrap((cur_off + pad));
+        let init_syms = reverse(init_syms_rev);
+        let n_init = xal_list_len(init_syms);
+        let sym_va2 = map_put(sym_va, "xa_init_program", al_wrap((4194304 + init_off)));
+        let init_end = (if al_truthy(is_a64) { al_wrap((init_off + al_wrap((28 + al_wrap((n_init * 4)))))) } else { al_wrap((init_off + al_wrap((10 + al_wrap((n_init * 5)))))) });
+        let n_init_ven = (if (al_truthy(is_a64) && al_truthy(ven_counts)) { {
+    let c = ven_counts.get(-1);
+    if al_truthy(c) {
+        c
+    } else {
+        0
+    }
+} } else { 0 });
+        let codeend = al_wrap((init_end + al_wrap((n_init_ven * 16))));
+        if (al_truthy(is_a64) && (al_wrap((codeend - init_off)) > 134217724)) {
+            vec![None, None, 0, 0, None, None, None, "xa_init_program: AArch64 .text + veneers exceeds 134217724 bytes", 0]
+        } else {
+            vec![toffs_map, init_syms, init_off, init_end, sym_va2, reverse(rt_rev), reverse(nonrt_rev), None, codeend]
+        }
+    } else {
+        let pair = head(iobjs);
+        let idx = head(pair);
+        let obj = tail(pair);
+        let obj_id = al_at(obj, 0);
+        let init_sym = al_at(obj, 1);
+        let is_rt = al_at(obj, 2);
+        let tlen = (al_at(obj, 3)).len();
+        let tdefs = al_at(obj, 7);
+        let n_ven = (if (al_truthy(is_a64) && al_truthy(ven_counts)) { {
+    let c = ven_counts.get(idx);
+    if al_truthy(c) {
+        c
+    } else {
+        0
+    }
+} } else { 0 });
+        let vbytes = al_wrap((n_ven * 16));
+        if (al_truthy(is_a64) && (!((tlen & 3) == 0))) {
+            vec![None, None, 0, 0, None, None, None, concat("Object ", obj_id, ": malformed AArch64 .text length (not a multiple of 4)"), 0]
+        } else if (al_truthy(is_a64) && (al_wrap((tlen + vbytes)) > 134217724)) {
+            vec![None, None, 0, 0, None, None, None, concat("Object ", obj_id, ": AArch64 .text + veneers exceeds 134217724 bytes"), 0]
+        } else {
+            let pad = xal_align_pad(cur_off, 16);
+            let obj_off = al_wrap((cur_off + pad));
+            let (sym_va2, err) = xal_reg_defs(tdefs, al_wrap((4194304 + obj_off)), tlen, vec![obj_id, "TEXT_DEF"], sym_va);
+            if al_truthy(err) {
+                vec![None, None, 0, 0, None, None, None, err, 0]
+            } else {
+                let n_inits = (if (al_truthy(init_sym) && (!(init_sym == "")) && (!(init_sym == "NONE")) && (!(init_sym == "_start"))) { cons(init_sym, init_syms_rev) } else { init_syms_rev });
+                let n_rt = (if al_truthy(is_rt) { cons(pair, rt_rev) } else { rt_rev });
+                let n_nrt = (if al_truthy(is_rt) { nonrt_rev } else { cons(pair, nonrt_rev) });
+                xal_p1_text(tail(iobjs), al_wrap((obj_off + al_wrap((tlen + vbytes)))), sym_va2, map_put(toffs_map, idx, obj_off), n_inits, n_rt, n_nrt, is_a64, ven_counts)
+            }
+        }
+    }
+}
+
+/// Start Pass 1a .text layout immediately after the 176-byte ELF64 header and two program headers.
+pub fn xal_p1_text_start(iobjs: Val, is_a64: Val, ven_counts: Val) -> Val {
+    xal_p1_text(iobjs, 176, HashMap::new(), HashMap::new(), None, None, None, is_a64, ven_counts)
+}
+
+/// AArch64 per-object x16 veneer island planner (deduplicated by target VA per object)
+/// Reserve a 16-byte deduplicated x16 branch veneer slot when an AArch64 branch target exceeds threshold distance.
+pub fn xal_a64_add_veneer(tva: Val, pc: Val, thresh: Val, vmap: Val, vlist_rev: Val, next_voff: Val) -> Val {
+    let delta = al_wrap((tva - pc));
+    let abs_d = (if (delta < 0) { al_wrap((0 - delta)) } else { delta });
+    if ((abs_d >= thresh) && vmap.get(tva).is_none()) {
+        let vva = al_wrap((4194304 + next_voff));
+        (map_put(vmap, tva, vva), cons(tva, vlist_rev), al_wrap((next_voff + 16)))
+    } else {
+        (vmap, vlist_rev, next_voff)
+    }
+}
+
+/// Scan an object's AArch64 CALL26/JUMP26 relocations to plan out-of-range x16 veneer slots.
+pub fn xal_a64_scan_obj_rels(tr: Val, pos: Val, rlen: Val, obj_off: Val, sym_v256: Val, sym_va: Val, thresh: Val, vmap: Val, vlist_rev: Val, next_voff: Val) -> Val {
+    if (pos >= rlen) {
+        (vmap, vlist_rev, next_voff)
+    } else {
+        let raw_off = xal_read_u32_at(tr, pos);
+        let tc = xal_read_u32_at(tr, al_wrap((pos + 4)));
+        let kind = ((raw_off >> 29) & 7);
+        let rel_off = (raw_off & 536870911);
+        if ((kind == 0) || (kind == 1)) {
+            let tva = (if (tc >= 2147483648) { (if (((tc >> 29) & 3) == 0) { al_wrap((4194304 + al_wrap((obj_off + (tc & 536870911))))) } else { None }) } else { sym_va.get(xal_v256_ref(sym_v256, tc)) });
+            if tva.is_none() {
+                xal_a64_scan_obj_rels(tr, al_wrap((pos + 8)), rlen, obj_off, sym_v256, sym_va, thresh, vmap, vlist_rev, next_voff)
+            } else {
+                let pc = al_wrap((4194304 + al_wrap((obj_off + rel_off))));
+                let (vm2, vl2, nv2) = xal_a64_add_veneer(tva, pc, thresh, vmap, vlist_rev, next_voff);
+                xal_a64_scan_obj_rels(tr, al_wrap((pos + 8)), rlen, obj_off, sym_v256, sym_va, thresh, vm2, vl2, nv2)
+            }
+        } else {
+            xal_a64_scan_obj_rels(tr, al_wrap((pos + 8)), rlen, obj_off, sym_v256, sym_va, thresh, vmap, vlist_rev, next_voff)
+        }
+    }
+}
+
+/// Pre-unpack external relocation symbol vectors for all objects with .text relocations before AArch64 veneer layout.
+pub fn xal_build_sym_v256_map(iobjs: Val, acc: Val) -> Val {
+    if iobjs.is_none() {
+        acc
+    } else {
+        let pair = head(iobjs);
+        let idx = head(pair);
+        let obj = tail(pair);
+        if ((al_at(obj, 11)).len() > 0) {
+            xal_build_sym_v256_map(tail(iobjs), map_put(acc, idx, xal_unpack_syms_v256(al_at(obj, 13))))
+        } else {
+            xal_build_sym_v256_map(tail(iobjs), acc)
+        }
+    }
+}
+
+/// Compute per-object AArch64 veneer tables and slot counts across all linked objects.
+pub fn xal_a64_scan_objs(iobjs: Val, toffs_map: Val, sym_v256_map: Val, sym_va: Val, thresh: Val, obj_vmaps: Val, obj_vlists: Val, ven_counts: Val) -> Val {
+    if iobjs.is_none() {
+        (obj_vmaps, obj_vlists, ven_counts)
+    } else {
+        let pair = head(iobjs);
+        let idx = head(pair);
+        let obj = tail(pair);
+        let tr = al_at(obj, 11);
+        let rlen = tr.len();
+        if (rlen == 0) {
+            xal_a64_scan_objs(tail(iobjs), toffs_map, sym_v256_map, sym_va, thresh, obj_vmaps, obj_vlists, ven_counts)
+        } else {
+            let sym_v256 = sym_v256_map.get(idx);
+            let obj_off = toffs_map.get(idx);
+            let ven_start = al_wrap((obj_off + (al_at(obj, 3)).len()));
+            let (vm2, vl_rev, _nv2) = xal_a64_scan_obj_rels(tr, 0, rlen, obj_off, sym_v256, sym_va, thresh, HashMap::new(), None, ven_start);
+            if vl_rev.is_none() {
+                xal_a64_scan_objs(tail(iobjs), toffs_map, sym_v256_map, sym_va, thresh, obj_vmaps, obj_vlists, ven_counts)
+            } else {
+                let vl = reverse(vl_rev);
+                xal_a64_scan_objs(tail(iobjs), toffs_map, sym_v256_map, sym_va, thresh, map_put(obj_vmaps, idx, vm2), map_put(obj_vlists, idx, vl), map_put(ven_counts, idx, xal_list_len(vl)))
+            }
+        }
+    }
+}
+
+/// Scan synthesized xa_init_program AArch64 BL calls and reserve veneer slots for out-of-range init targets.
+pub fn xal_a64_scan_inits(init_syms: Val, cur_off: Val, sym_va: Val, thresh: Val, vmap: Val, vlist_rev: Val, next_voff: Val) -> Val {
+    if init_syms.is_none() {
+        (vmap, vlist_rev, next_voff)
+    } else {
+        let tva = sym_va.get(head(init_syms));
+        let pc = al_wrap((4194304 + cur_off));
+        if tva.is_none() {
+            xal_a64_scan_inits(tail(init_syms), al_wrap((cur_off + 4)), sym_va, thresh, vmap, vlist_rev, next_voff)
+        } else {
+            let (vm2, vl2, nv2) = xal_a64_add_veneer(tva, pc, thresh, vmap, vlist_rev, next_voff);
+            xal_a64_scan_inits(tail(init_syms), al_wrap((cur_off + 4)), sym_va, thresh, vm2, vl2, nv2)
+        }
+    }
+}
+
+/// Plan all per-object and xa_init_program AArch64 veneers for the current .text layout iteration.
+pub fn xal_collect_a64_veneers(iobjs: Val, toffs_map: Val, sym_v256_map: Val, sym_va: Val, init_off: Val, init_syms: Val, init_end: Val, thresh: Val) -> Val {
+    let (obj_vmaps, obj_vlists, vc1) = xal_a64_scan_objs(iobjs, toffs_map, sym_v256_map, sym_va, thresh, HashMap::new(), HashMap::new(), HashMap::new());
+    let (init_vmap, init_vl_rev, codeend) = xal_a64_scan_inits(init_syms, al_wrap((init_off + 16)), sym_va, thresh, HashMap::new(), None, init_end);
+    let init_vl = reverse(init_vl_rev);
+    let vc2 = (if init_vl.is_none() { vc1 } else { map_put(vc1, -1, xal_list_len(init_vl)) });
+    vec![obj_vmaps, obj_vlists, init_vmap, init_vl, codeend, vc2]
+}
+
+/// Check whether two fixnum-keyed maps hold equal values for every listed key.
+pub fn xal_map_fx_keys_eq(ks: Val, m1: Val, m2: Val) -> Val {
+    if ks.is_none() {
+        true
+    } else {
+        let k = head(ks);
+        if (m1.get(k) == m2.get(k)) {
+            xal_map_fx_keys_eq(tail(ks), m1, m2)
+        } else {
+            None
+        }
+    }
+}
+
+/// Test structural equality of two per-object veneer-count maps for fixed-point convergence.
+pub fn xal_map_fx_eq(m1: Val, m2: Val) -> Val {
+    (if (m1.len() == m2.len()) { xal_map_fx_keys_eq(map_keys(m1), m1, m2) } else { None })
+}
+
+/// Iterate AArch64 .text layout and veneer planning (up to 64 rounds) until veneer counts reach a fixed point.
+pub fn xal_p1_layout_a64_loop(iobjs: Val, sym_v256_map: Val, thresh: Val, ven_counts: Val, iter: Val) -> Val {
+    if (iter >= 64) {
+        vec![None, None, 0, 0, None, None, None, None, None, None, None, 0, "AArch64 veneer layout failed to converge"]
+    } else {
+        let r = xal_p1_text_start(iobjs, true, ven_counts);
+        let err1 = al_at(r, 7);
+        if al_truthy(err1) {
+            vec![None, None, 0, 0, None, None, None, None, None, None, None, 0, err1]
+        } else {
+            let toffs_map = al_at(r, 0);
+            let init_syms = al_at(r, 1);
+            let init_off = al_at(r, 2);
+            let init_end = al_at(r, 3);
+            let sym_va1 = al_at(r, 4);
+            let rt_iobjs = al_at(r, 5);
+            let nonrt_iobjs = al_at(r, 6);
+            let codeend0 = al_at(r, 8);
+            let vres = xal_collect_a64_veneers(iobjs, toffs_map, sym_v256_map, sym_va1, init_off, init_syms, init_end, thresh);
+            let new_vc = al_at(vres, 5);
+            if al_truthy(xal_map_fx_eq(ven_counts, new_vc)) {
+                vec![toffs_map, init_syms, init_off, init_end, sym_va1, rt_iobjs, nonrt_iobjs, al_at(vres, 0), al_at(vres, 1), al_at(vres, 2), al_at(vres, 3), codeend0, None]
+            } else {
+                xal_p1_layout_a64_loop(iobjs, sym_v256_map, thresh, new_vc, al_wrap((iter + 1)))
+            }
+        }
+    }
+}
+
+/// Execute Pass 1a .text layout, running iterative veneer convergence on AArch64 or a single pass on x86-64.
+pub fn xal_p1_layout_text(iobjs: Val, is_a64: Val, veneer_thresh: Val) -> Val {
+    if al_truthy(is_a64) {
+        let sym_v256_map = xal_build_sym_v256_map(iobjs, HashMap::new());
+        xal_p1_layout_a64_loop(iobjs, sym_v256_map, veneer_thresh, HashMap::new(), 0)
+    } else {
+        let r = xal_p1_text_start(iobjs, None, None);
+        vec![al_at(r, 0), al_at(r, 1), al_at(r, 2), al_at(r, 3), al_at(r, 4), al_at(r, 5), al_at(r, 6), None, None, None, None, al_at(r, 8), al_at(r, 7)]
+    }
+}
+
+/// Pass 1b: Lay out cdata sections (registers ONLY non-xclo cdata defs; xclo defs resolve lazily!)
+pub fn xal_p1_cdata_loop(iobjs: Val, cur_dlen: Val, datavaddr: Val, sym_va: Val, cva_map: Val) -> Val {
+    if iobjs.is_none() {
+        vec![cur_dlen, sym_va, cva_map, None]
+    } else {
+        let pair = head(iobjs);
+        let idx = head(pair);
+        let obj = tail(pair);
+        let obj_id = al_at(obj, 0);
+        let clen = (al_at(obj, 6)).len();
+        let cdefs = al_at(obj, 10);
+        let crels = al_at(obj, 12);
+        let xdefs = al_at(obj, 15);
+        if ((clen == 0) && (cdefs.len() == 0) && (xdefs.len() == 0) && (crels.len() == 0)) {
+            xal_p1_cdata_loop(tail(iobjs), cur_dlen, datavaddr, sym_va, map_put(cva_map, idx, 0))
+        } else {
+            let base = al_wrap((cur_dlen + xal_align_pad(cur_dlen, 8)));
+            let cva = al_wrap((datavaddr + base));
+            let (sym_va2, err) = xal_reg_defs(cdefs, cva, clen, vec![obj_id, "CDATA_DEF"], sym_va);
+            if al_truthy(err) {
+                vec![0, None, None, err]
+            } else {
+                xal_p1_cdata_loop(tail(iobjs), al_wrap((base + clen)), datavaddr, sym_va2, map_put(cva_map, idx, cva))
+            }
+        }
+    }
+}
+
+/// Lay out a group of objects' .cdata sections (8-byte aligned) and register non-xclo global symbols.
+pub fn xal_p1_cdata(iobjs: Val, cur_dlen: Val, datavaddr: Val, sym_va: Val, cva_map: Val) -> Val {
+    let r = xal_p1_cdata_loop(iobjs, cur_dlen, datavaddr, sym_va, cva_map);
+    (al_at(r, 0), al_at(r, 1), al_at(r, 2), al_at(r, 3))
+}
+
+/// Pass 1c: Lay out GDATA or MDATA sections, recording base VA per idx
+pub fn xal_p1_gmdata_loop(iobjs: Val, byte_slot: Val, def_slot: Val, kind: Val, cur_dlen: Val, datavaddr: Val, sym_va: Val, va_map: Val) -> Val {
+    if iobjs.is_none() {
+        vec![cur_dlen, sym_va, va_map, None]
+    } else {
+        let pair = head(iobjs);
+        let idx = head(pair);
+        let obj = tail(pair);
+        let obj_id = al_at(obj, 0);
+        let slen = (al_at(obj, byte_slot)).len();
+        let defs = al_at(obj, def_slot);
+        if ((slen == 0) && (defs.len() == 0)) {
+            xal_p1_gmdata_loop(tail(iobjs), byte_slot, def_slot, kind, cur_dlen, datavaddr, sym_va, map_put(va_map, idx, 0))
+        } else {
+            let base = al_wrap((cur_dlen + xal_align_pad(cur_dlen, 8)));
+            let bva = al_wrap((datavaddr + base));
+            let (sym_va2, err) = xal_reg_defs(defs, bva, slen, vec![obj_id, kind], sym_va);
+            if al_truthy(err) {
+                vec![0, None, None, err]
+            } else {
+                xal_p1_gmdata_loop(tail(iobjs), byte_slot, def_slot, kind, al_wrap((base + slen)), datavaddr, sym_va2, map_put(va_map, idx, bva))
+            }
+        }
+    }
+}
+
+/// Lay out contiguous .gdata or .mdata sections across all objects and register their global symbol VAs.
+pub fn xal_p1_gmdata_start(iobjs: Val, spec: Val, cur_dlen: Val, datavaddr: Val, sym_va: Val) -> Val {
+    let r = xal_p1_gmdata_loop(iobjs, al_at(spec, 0), al_at(spec, 1), al_at(spec, 2), cur_dlen, datavaddr, sym_va, HashMap::new());
+    (al_at(r, 0), al_at(r, 1), al_at(r, 2), al_at(r, 3))
+}
+
+/// Pass 1d: Single-pass direct exports collector (ZERO exp-map HAMT & ZERO sym-va lookups on local exports!)
+/// Decode an EXPORT closure/cstring field into a resolved .cdata VA (when local) or an external symbol string.
+pub fn xal_read_exp_va_or_sym(bin: Val, pos: Val, cdata_va: Val, cdata_len: Val) -> Val {
+    let off = xal_read_u32_at(bin, pos);
+    if (off == 4294967295) {
+        xal_read_str_at(bin, al_wrap((pos + 4)))
+    } else if ((off < 0) || (off > cdata_len) || (al_wrap((off + 8)) > cdata_len)) {
+        panic!("{}", "export cdata offset out of range");
+    } else {
+        (al_wrap((cdata_va + off)), al_wrap((pos + 4)))
+    }
+}
+
+/// Scan one object's packed EXPORT table, emitting fast-path 24-byte entries unless duplicates or external refs appear.
+pub fn xal_collect_exps_obj(bin: Val, pos: Val, n: Val, cinfo: Val, seen: Val, dups: Val, has_ext: Val, n_exps: Val, chunks: Val) -> Val {
+    if (pos >= n) {
+        vec![seen, dups, has_ext, n_exps, chunks]
+    } else {
+        let cdata_va = head(cinfo);
+        let cdata_len = tail(cinfo);
+        let (fn_, p1) = xal_read_str_at(bin, pos);
+        let (clo_v, p2) = xal_read_exp_va_or_sym(bin, p1, cdata_va, cdata_len);
+        let (cstr_v, p3) = xal_read_exp_va_or_sym(bin, p2, cdata_va, cdata_len);
+        let ar = xal_u32_to_i32(xal_read_u32_at(bin, p3));
+        let np = al_wrap((p3 + 4));
+        let ext_now = (if al_truthy(has_ext) { has_ext } else { (stringp(clo_v) || stringp(cstr_v)) });
+        if al_truthy(seen.get(fn_)) {
+            xal_collect_exps_obj(bin, np, n, cinfo, seen, map_put(dups, fn_, vec![clo_v, cstr_v, ar]), ext_now, n_exps, None)
+        } else {
+            let nseen = map_put(seen, fn_, true);
+            let nch = (if (al_truthy(ext_now) || (dups.len() > 0)) { None } else { cons(bytes_u64(ar), cons(bytes_u64(clo_v), cons(bytes_u64(cstr_v), chunks))) });
+            xal_collect_exps_obj(bin, np, n, cinfo, nseen, dups, ext_now, al_wrap((n_exps + 1)), nch)
+        }
+    }
+}
+
+/// Collect all objects' exports in a single pass, producing finished xa_exports_table bytes on the fast path.
+pub fn xal_collect_exps_all(iobjs: Val, cva_map: Val, seen: Val, dups: Val, has_ext: Val, n_exps: Val, chunks: Val) -> Val {
+    if iobjs.is_none() {
+        let fast_bytes = (if (al_truthy(has_ext) || (dups.len() > 0)) { None } else { bytes_concat(reverse(cons(xal_zeros(24), chunks))) });
+        vec![n_exps, dups, has_ext, fast_bytes]
+    } else {
+        let pair = head(iobjs);
+        let idx = head(pair);
+        let obj = tail(pair);
+        let ebin = al_at(obj, 14);
+        let elen = ebin.len();
+        if (elen == 0) {
+            xal_collect_exps_all(tail(iobjs), cva_map, seen, dups, has_ext, n_exps, chunks)
+        } else {
+            let r = xal_collect_exps_obj(ebin, 0, elen, cons(cva_map.get(idx), (al_at(obj, 6)).len()), seen, dups, has_ext, n_exps, chunks);
+            xal_collect_exps_all(tail(iobjs), cva_map, al_at(r, 0), al_at(r, 1), al_at(r, 2), al_at(r, 3), al_at(r, 4))
+        }
+    }
+}
+
+/// Run the fast single-pass export collector and report duplicate/external flags for slow-path fallback.
+pub fn xal_collect_exps_fast(iobjs: Val, cva_map: Val) -> Val {
+    let r = xal_collect_exps_all(iobjs, cva_map, HashMap::new(), HashMap::new(), None, 0, None);
+    (al_at(r, 0), al_at(r, 1), al_at(r, 2), al_at(r, 3))
+}
+
+/// Pass 2a: Resolve external rel-syms-bin -> flat u64 VA string, with lazy xclo:* fallback!
+/// Resolve one object's interned external symbols into a packed u64 VA table, recording any missing symbols.
+pub fn xal_resolve_obj_syms_loop(bin: Val, pos: Val, n: Val, sym_va: Val, miss_map: Val, miss_rev: Val, vas_rev: Val, had_miss: Val) -> Val {
+    if (pos >= n) {
+        vec![(if vas_rev.is_none() { "" } else { bytes_concat(reverse(vas_rev)) }), miss_map, miss_rev, had_miss]
+    } else {
+        let (sym_2, npos) = xal_read_str_at(bin, pos);
+        let va = sym_va.get(sym_2);
+        if al_truthy(va) {
+            xal_resolve_obj_syms_loop(bin, npos, n, sym_va, miss_map, miss_rev, cons(bytes_u64(va), vas_rev), had_miss)
+        } else if al_truthy(miss_map.get(sym_2)) {
+            xal_resolve_obj_syms_loop(bin, npos, n, sym_va, miss_map, miss_rev, cons(bytes_u64(0), vas_rev), true)
+        } else {
+            xal_resolve_obj_syms_loop(bin, npos, n, sym_va, map_put(miss_map, sym_2, true), cons(sym_2, miss_rev), cons(bytes_u64(0), vas_rev), true)
+        }
+    }
+}
+
+/// Resolve an object's rel-syms binary against global sym-va and accumulate unresolved symbol names.
+pub fn xal_resolve_obj(rbin: Val, sym_va: Val, miss_map: Val, miss_rev: Val) -> Val {
+    let r = xal_resolve_obj_syms_loop(rbin, 0, rbin.len(), sym_va, miss_map, miss_rev, None, None);
+    (al_at(r, 0), al_at(r, 1), al_at(r, 2), al_at(r, 3))
+}
+
+/// Resolve external symbol VA tables for all objects, tracking which objects had unresolved symbols.
+pub fn xal_resolve_all_objs_loop(iobjs: Val, sym_va: Val, miss_map: Val, miss_rev: Val, vas_map: Val, miss_iobjs: Val) -> Val {
+    if iobjs.is_none() {
+        vec![vas_map, miss_map, miss_rev, reverse(miss_iobjs)]
+    } else {
+        let pair = head(iobjs);
+        let idx = head(pair);
+        let rbin = al_at(tail(pair), 13);
+        if (rbin.len() == 0) {
+            xal_resolve_all_objs_loop(tail(iobjs), sym_va, miss_map, miss_rev, map_put(vas_map, idx, ""), miss_iobjs)
+        } else {
+            let (vbin, mm2, mr2, hmiss) = xal_resolve_obj(rbin, sym_va, miss_map, miss_rev);
+            xal_resolve_all_objs_loop(tail(iobjs), sym_va, mm2, mr2, map_put(vas_map, idx, vbin), (if al_truthy(hmiss) { cons(pair, miss_iobjs) } else { miss_iobjs }))
+        }
+    }
+}
+
+/// Run Pass 2a symbol resolution across all objects to produce per-object VA tables and missing-symbol lists.
+pub fn xal_resolve_all_objs(iobjs: Val, sym_va: Val) -> Val {
+    let r = xal_resolve_all_objs_loop(iobjs, sym_va, HashMap::new(), None, HashMap::new(), None);
+    (al_at(r, 0), al_at(r, 1), al_at(r, 2), al_at(r, 3))
+}
+
+/// Check whether any unresolved symbol starts with 'xclo:', triggering lazy closure symbol registration.
+pub fn xal_has_xclo_sym(syms: Val) -> Val {
+    if syms.is_none() {
+        None
+    } else {
+        let s = head(syms);
+        if ((s.len() >= 5) && al_truthy(string_eq_at(s, 0, "xclo:"))) {
+            true
+        } else {
+            xal_has_xclo_sym(tail(syms))
+        }
+    }
+}
+
+/// Scan xclo-defs-bin in forward object order (last-defun-wins), inserting ONLY syms needed in need-map!
+pub fn xal_scan_xclo_defs_loop(xbin: Val, pos: Val, n: Val, cva: Val, cdata_len: Val, need_map: Val, sym_va: Val) -> Val {
+    if (pos >= n) {
+        sym_va
+    } else {
+        let off = xal_read_u32_at(xbin, pos);
+        let slen = xal_read_u32_at(xbin, al_wrap((pos + 4)));
+        let s0 = al_wrap((pos + 8));
+        let sym_2 = xal_read_slice_at(xbin, s0, slen, "xclo def sym");
+        let s1 = al_wrap((s0 + slen));
+        if ((off < 0) || (off > cdata_len) || (al_wrap((off + 8)) > cdata_len)) {
+            panic!("{}", "xclo def offset out of range");
+        } else if al_truthy(need_map.get(sym_2)) {
+            xal_scan_xclo_defs_loop(xbin, s1, n, cva, cdata_len, need_map, map_put(sym_va, sym_2, al_wrap((cva + off))))
+        } else {
+            xal_scan_xclo_defs_loop(xbin, s1, n, cva, cdata_len, need_map, sym_va)
+        }
+    }
+}
+
+/// Lazily register only the deferred xclo:* closure VAs actually referenced by relocations or exports.
+pub fn xal_resolve_lazy_xclo(iobjs: Val, cva_map: Val, need_map: Val, sym_va: Val) -> Val {
+    if iobjs.is_none() {
+        sym_va
+    } else {
+        let pair = head(iobjs);
+        let idx = head(pair);
+        let obj = tail(pair);
+        let xbin = al_at(obj, 15);
+        let xlen = xbin.len();
+        if (xlen == 0) {
+            xal_resolve_lazy_xclo(tail(iobjs), cva_map, need_map, sym_va)
+        } else {
+            xal_resolve_lazy_xclo(tail(iobjs), cva_map, need_map, xal_scan_xclo_defs_loop(xbin, 0, xlen, cva_map.get(idx), (al_at(obj, 6)).len(), need_map, sym_va))
+        }
+    }
+}
+
+/// Re-resolve only objects that previously missed symbols after lazy xclo:* registration populates sym-va.
+pub fn xal_reresolve_missed_objs(miss_iobjs: Val, sym_va: Val, vas_map: Val, mm: Val, mr: Val) -> Val {
+    if miss_iobjs.is_none() {
+        (vas_map, mm, mr)
+    } else {
+        let pair = head(miss_iobjs);
+        let idx = head(pair);
+        let rbin = al_at(tail(pair), 13);
+        let (vbin, mm2, mr2, _hm) = xal_resolve_obj(rbin, sym_va, mm, mr);
+        xal_reresolve_missed_objs(tail(miss_iobjs), sym_va, map_put(vas_map, idx, vbin), mm2, mr2)
+    }
+}
+
+/// Verify every symbol in a list (such as init_syms) is defined in sym-va, recording any missing entries.
+pub fn xal_check_sym_list(syms: Val, sym_va: Val, miss_map: Val, miss_rev: Val) -> Val {
+    if syms.is_none() {
+        (miss_map, miss_rev)
+    } else {
+        let s = head(syms);
+        if (al_truthy(sym_va.get(s)) || al_truthy(miss_map.get(s))) {
+            xal_check_sym_list(tail(syms), sym_va, miss_map, miss_rev)
+        } else {
+            xal_check_sym_list(tail(syms), sym_va, map_put(miss_map, s, true), cons(s, miss_rev))
+        }
+    }
+}
+
+/// Collect any external string symbols referenced by exports (only called when has-ext=t)
+pub fn xal_collect_ext_exp_obj(bin: Val, pos: Val, n: Val, cinfo: Val, sym_va: Val, mm: Val, mr: Val) -> Val {
+    if (pos >= n) {
+        vec![mm, mr]
+    } else {
+        let cdata_va = head(cinfo);
+        let cdata_len = tail(cinfo);
+        let (_fn, p1) = xal_read_str_at(bin, pos);
+        let (clo_v, p2) = xal_read_exp_va_or_sym(bin, p1, cdata_va, cdata_len);
+        let (cstr_v, p3) = xal_read_exp_va_or_sym(bin, p2, cdata_va, cdata_len);
+        let _chk = xal_check_range(bin, p3, 4, "export arity");
+        let mm1 = (if (stringp(clo_v) && (!al_truthy(sym_va.get(clo_v))) && (!al_truthy(mm.get(clo_v)))) { map_put(mm, clo_v, true) } else { mm });
+        let mr1 = (if (stringp(clo_v) && (!al_truthy(sym_va.get(clo_v))) && (!al_truthy(mm.get(clo_v)))) { cons(clo_v, mr) } else { mr });
+        let mm2 = (if (stringp(cstr_v) && (!al_truthy(sym_va.get(cstr_v))) && (!al_truthy(mm1.get(cstr_v)))) { map_put(mm1, cstr_v, true) } else { mm1 });
+        let mr2 = (if (stringp(cstr_v) && (!al_truthy(sym_va.get(cstr_v))) && (!al_truthy(mm1.get(cstr_v)))) { cons(cstr_v, mr1) } else { mr1 });
+        xal_collect_ext_exp_obj(bin, al_wrap((p3 + 4)), n, cinfo, sym_va, mm2, mr2)
+    }
+}
+
+/// Collect unresolved external closure/cstring symbols referenced by EXPORT tables across all objects.
+pub fn xal_collect_ext_exp_all(iobjs: Val, cva_map: Val, sym_va: Val, mm: Val, mr: Val) -> Val {
+    if iobjs.is_none() {
+        (mm, mr)
+    } else {
+        let pair = head(iobjs);
+        let idx = head(pair);
+        let obj = tail(pair);
+        let ebin = al_at(obj, 14);
+        let elen = ebin.len();
+        if (elen == 0) {
+            xal_collect_ext_exp_all(tail(iobjs), cva_map, sym_va, mm, mr)
+        } else {
+            let r = xal_collect_ext_exp_obj(ebin, 0, elen, cons(cva_map.get(idx), (al_at(obj, 6)).len()), sym_va, mm, mr);
+            xal_collect_ext_exp_all(tail(iobjs), cva_map, sym_va, al_at(r, 0), al_at(r, 1))
+        }
+    }
+}
+
+/// Slow-path export table builder (only used when duplicate exports OR external export syms exist!)
+/// Preserves EXACT first-seen insertion order with last-defun-wins via tiny dups & dup-done maps!
+pub fn xal_build_exps_slow_obj(bin: Val, pos: Val, n: Val, cinfo: Val, dups: Val, dup_done: Val, sym_va: Val, mm: Val, mr: Val, chunks: Val) -> Val {
+    if (pos >= n) {
+        vec![dup_done, mm, mr, chunks]
+    } else {
+        let cdata_va = head(cinfo);
+        let cdata_len = tail(cinfo);
+        let (fn_, p1) = xal_read_str_at(bin, pos);
+        let (clo_v, p2) = xal_read_exp_va_or_sym(bin, p1, cdata_va, cdata_len);
+        let (cstr_v, p3) = xal_read_exp_va_or_sym(bin, p2, cdata_va, cdata_len);
+        let ar = xal_u32_to_i32(xal_read_u32_at(bin, p3));
+        let np = al_wrap((p3 + 4));
+        let drec = dups.get(fn_);
+        if (al_truthy(drec) && al_truthy(dup_done.get(fn_))) {
+            xal_build_exps_slow_obj(bin, np, n, cinfo, dups, dup_done, sym_va, mm, mr, chunks)
+        } else {
+            let ndone = (if al_truthy(drec) { map_put(dup_done, fn_, true) } else { dup_done });
+            let cv = (if al_truthy(drec) { al_at(drec, 0) } else { clo_v });
+            let sv = (if al_truthy(drec) { al_at(drec, 1) } else { cstr_v });
+            let av = (if al_truthy(drec) { al_at(drec, 2) } else { ar });
+            let clo_va = (if stringp(cv) { sym_va.get(cv) } else { cv });
+            let cstr_va = (if stringp(sv) { sym_va.get(sv) } else { sv });
+            if (al_truthy(clo_va) && al_truthy(cstr_va)) {
+                xal_build_exps_slow_obj(bin, np, n, cinfo, dups, ndone, sym_va, mm, mr, (if al_truthy(mr) { chunks } else { cons(bytes_u64(av), cons(bytes_u64(clo_va), cons(bytes_u64(cstr_va), chunks))) }))
+            } else {
+                let mm1 = (if (al_truthy(cstr_va) || al_truthy(mm.get(sv))) { mm } else { map_put(mm, sv, true) });
+                let mr1 = (if (al_truthy(cstr_va) || al_truthy(mm.get(sv))) { mr } else { cons(sv, mr) });
+                let mm2 = (if (al_truthy(clo_va) || al_truthy(mm1.get(cv))) { mm1 } else { map_put(mm1, cv, true) });
+                let mr2 = (if (al_truthy(clo_va) || al_truthy(mm1.get(cv))) { mr1 } else { cons(cv, mr1) });
+                xal_build_exps_slow_obj(bin, np, n, cinfo, dups, ndone, sym_va, mm2, mr2, chunks)
+            }
+        }
+    }
+}
+
+/// Build the null-terminated xa_exports_table on the slow path when duplicate exports or external refs exist.
+pub fn xal_build_exps_slow_all(iobjs: Val, cva_map: Val, dups: Val, dup_done: Val, sym_va: Val, mm: Val, mr: Val, chunks: Val) -> Val {
+    if iobjs.is_none() {
+        vec![(if al_truthy(mr) { "" } else { bytes_concat(reverse(cons(xal_zeros(24), chunks))) }), mm, mr]
+    } else {
+        let pair = head(iobjs);
+        let idx = head(pair);
+        let obj = tail(pair);
+        let ebin = al_at(obj, 14);
+        let elen = ebin.len();
+        if (elen == 0) {
+            xal_build_exps_slow_all(tail(iobjs), cva_map, dups, dup_done, sym_va, mm, mr, chunks)
+        } else {
+            let r = xal_build_exps_slow_obj(ebin, 0, elen, cons(cva_map.get(idx), (al_at(obj, 6)).len()), dups, dup_done, sym_va, mm, mr, chunks);
+            xal_build_exps_slow_all(tail(iobjs), cva_map, dups, al_at(r, 0), sym_va, al_at(r, 1), al_at(r, 2), al_at(r, 3))
+        }
+    }
+}
+
+/// Entrypoint for slow-path xa_exports_table construction preserving first-seen order with last-definition-wins.
+pub fn xal_build_exps_slow(iobjs: Val, cfg: Val, sym_va: Val, mm: Val, mr: Val) -> Val {
+    let r = xal_build_exps_slow_all(iobjs, al_at(cfg, 0), al_at(cfg, 1), HashMap::new(), sym_va, mm, mr, None);
+    (al_at(r, 0), al_at(r, 1), al_at(r, 2))
+}
+
+/// Take at most the first k elements from a list (used to bound missing-symbol diagnostics).
+pub fn xal_take_n(xs: Val, k: Val, acc: Val) -> Val {
+    if (xs.is_none() || (k <= 0)) {
+        reverse(acc)
+    } else {
+        xal_take_n(tail(xs), al_wrap((k - 1)), cons(head(xs), acc))
+    }
+}
+
+/// Format up to 20 unresolved symbol names (plus remaining count) into a link error message.
+pub fn xal_format_missing(miss_list: Val) -> Val {
+    let tot = xal_list_len(miss_list);
+    let prev = string_join(xal_take_n(miss_list, 20, None), ", ");
+    let more = (if (tot > 20) { concat(" (+", (al_wrap((tot - 20))).to_string(), " more)") } else { "" });
+    bytes_concat(vec!["Unresolved symbols (", tot.to_string(), "): ", prev, more])
+}
+
+/// Pass 2b: Per-Object & Split-Slice Relocation Patching (local bit31 + external v256!)
+/// Resolve a relocation target_code to a VA using local section base VAs (bit31=1) or external v256 table (bit31=0).
+pub fn xal_resolve_target(tc: Val, base_vas: Val, vas_v256: Val) -> Val {
+    if (tc >= 2147483648) {
+        let bva = al_at(base_vas, ((tc >> 29) & 3));
+        if (bva == 0) {
+            None
+        } else {
+            al_wrap((bva + (tc & 536870911)))
+        }
+    } else {
+        xal_v256_ref(vas_v256, tc)
+    }
+}
+
+/// Apply sorted x86-64 PC-relative 32-bit relocations (TEXT_REL32) to a .text byte slice with overflow checks.
+pub fn xal_patch_text_loop(tbytes: Val, tlim: Val, text_va: Val, rel_bin: Val, pos: Val, rend: Val, base_vas: Val, vas_v256: Val, prev: Val, chunks: Val, obj_id: Val) -> Val {
+    if (pos >= rend) {
+        let c2 = (if (prev < tlim) { cons((&tbytes[prev..tlim] /* approximate: byte-string sub, panics off a UTF-8 boundary */), chunks) } else { chunks });
+        vec![bytes_concat(reverse(c2)), None]
+    } else {
+        let rel_off = xal_read_u32_at(rel_bin, pos);
+        let tc = xal_read_u32_at(rel_bin, al_wrap((pos + 4)));
+        if ((rel_off < 0) || (al_wrap((rel_off + 4)) > tlim)) {
+            vec![None, concat("Object ", obj_id, ": TEXT_REL32 offset out of range")]
+        } else if (rel_off < prev) {
+            vec![None, concat("Object ", obj_id, ": overlapping or unsorted TEXT_REL32")]
+        } else {
+            let tva = xal_resolve_target(tc, base_vas, vas_v256);
+            if tva.is_none() {
+                vec![None, concat("Object ", obj_id, ": local relocation targets unallocated section")]
+            } else {
+                let rel = al_wrap((tva - al_wrap((text_va + al_wrap((rel_off + 4))))));
+                if ((rel < -2147483648) || (rel > 2147483647)) {
+                    vec![None, concat("Object ", obj_id, ": TEXT_REL32 overflow")]
+                } else {
+                    let c1 = (if (rel_off > prev) { cons((&tbytes[prev..rel_off] /* approximate: byte-string sub, panics off a UTF-8 boundary */), chunks) } else { chunks });
+                    let c2 = cons(bytes_u32(rel), c1);
+                    xal_patch_text_loop(tbytes, tlim, text_va, rel_bin, al_wrap((pos + 8)), rend, base_vas, vas_v256, al_wrap((rel_off + 4)), c2, obj_id)
+                }
+            }
+        }
+    }
+}
+
+/// Apply sorted AArch64 relocations (CALL26/JUMP26 with veneers, ADRP+ADD ADR21, and ABS64) to a .text slice.
+pub fn xal_patch_text_a64_loop(tbytes: Val, tlim: Val, text_va: Val, rel_bin: Val, pos: Val, rend: Val, base_vas: Val, vas_v256: Val, a64_cfg: Val, prev: Val, chunks: Val, obj_id: Val) -> Val {
+    if (pos >= rend) {
+        let c2 = (if (prev < tlim) { cons((&tbytes[prev..tlim] /* approximate: byte-string sub, panics off a UTF-8 boundary */), chunks) } else { chunks });
+        vec![bytes_concat(reverse(c2)), None]
+    } else {
+        let raw_off = xal_read_u32_at(rel_bin, pos);
+        let tc = xal_read_u32_at(rel_bin, al_wrap((pos + 4)));
+        let kind = ((raw_off >> 29) & 7);
+        let rel_off = (raw_off & 536870911);
+        let rsize = (if (kind >= 2) { 8 } else { 4 });
+        if ((kind < 0) || (kind > 3)) {
+            vec![None, concat("Object ", obj_id, ": unknown AArch64 relocation kind")]
+        } else if ((kind < 3) && (!((rel_off & 3) == 0))) {
+            vec![None, concat("Object ", obj_id, ": unaligned AArch64 text relocation")]
+        } else if ((rel_off < 0) || (al_wrap((rel_off + rsize)) > tlim)) {
+            vec![None, concat("Object ", obj_id, ": AArch64 text relocation offset out of range")]
+        } else if (rel_off < prev) {
+            vec![None, concat("Object ", obj_id, ": overlapping or unsorted AArch64 text relocation")]
+        } else {
+            let tva = xal_resolve_target(tc, base_vas, vas_v256);
+            if tva.is_none() {
+                vec![None, concat("Object ", obj_id, ": local relocation targets unallocated section")]
+            } else {
+                let pc = al_wrap((text_va + rel_off));
+                let c1 = (if (rel_off > prev) { cons((&tbytes[prev..rel_off] /* approximate: byte-string sub, panics off a UTF-8 boundary */), chunks) } else { chunks });
+                if ((kind == 0) || (kind == 1)) {
+                    let veneer_map = al_at(a64_cfg, 0);
+                    let thresh = al_at(a64_cfg, 1);
+                    let raw_d = al_wrap((tva - pc));
+                    let abs_d = (if (raw_d < 0) { al_wrap((0 - raw_d)) } else { raw_d });
+                    let use_v = (abs_d >= thresh);
+                    let eff_tva = (if al_truthy(use_v) { (if al_truthy(veneer_map) { veneer_map.get(tva) } else { None }) } else { tva });
+                    if eff_tva.is_none() {
+                        vec![None, concat("Object ", obj_id, ": missing AArch64 veneer for target")]
+                    } else {
+                        let delta = al_wrap((eff_tva - pc));
+                        if ((!((delta & 3) == 0)) || (delta < -134217728) || (delta > 134217724)) {
+                            vec![None, concat("Object ", obj_id, ": AArch64 CALL26/JUMP26 overflow")]
+                        } else {
+                            let base_op = (if (kind == 0) { 2483027968 } else { 335544320 });
+                            let word = (base_op | ((delta >> 2) & 67108863));
+                            let c2 = cons(bytes_u32(word), c1);
+                            xal_patch_text_a64_loop(tbytes, tlim, text_va, rel_bin, al_wrap((pos + 8)), rend, base_vas, vas_v256, a64_cfg, al_wrap((rel_off + 4)), c2, obj_id)
+                        }
+                    }
+                } else if (kind == 2) {
+                    let w0 = xal_read_u32_at(tbytes, rel_off);
+                    let w1 = xal_read_u32_at(tbytes, al_wrap((rel_off + 4)));
+                    let rd = (w0 & 31);
+                    if (!(((w0 & 2667577344) == 2415919104) && ((w1 & 4290772992) == 2432696320) && ((w1 & 31) == rd) && (((w1 >> 5) & 31) == rd) && (!(rd == 31)))) {
+                        vec![None, concat("Object ", obj_id, ": invalid AArch64 ADR21 template or rd=31")]
+                    } else {
+                        let pdelta = al_wrap(((tva >> 12) - (pc >> 12)));
+                        if ((pdelta < -1048576) || (pdelta > 1048575)) {
+                            vec![None, concat("Object ", obj_id, ": AArch64 ADR21 overflow")]
+                        } else {
+                            let immlo = (pdelta & 3);
+                            let immhi = ((pdelta >> 2) & 524287);
+                            let adrp_w = (2415919104 | (al_wrap((immlo << 29)) | (al_wrap((immhi << 5)) | rd)));
+                            let lo12 = (tva & 4095);
+                            let add_w = (2432696320 | (al_wrap((lo12 << 10)) | (al_wrap((rd << 5)) | rd)));
+                            let c2 = cons(concat(bytes_u32(adrp_w), bytes_u32(add_w)), c1);
+                            xal_patch_text_a64_loop(tbytes, tlim, text_va, rel_bin, al_wrap((pos + 8)), rend, base_vas, vas_v256, a64_cfg, al_wrap((rel_off + 8)), c2, obj_id)
+                        }
+                    }
+                } else {
+                    let c2 = cons(bytes_u64(tva), c1);
+                    xal_patch_text_a64_loop(tbytes, tlim, text_va, rel_bin, al_wrap((pos + 8)), rend, base_vas, vas_v256, a64_cfg, al_wrap((rel_off + 8)), c2, obj_id)
+                }
+            }
+        }
+    }
+}
+
+/// Apply sorted 64-bit absolute relocations (CDATA_REL64) to a .cdata buffer.
+pub fn xal_patch_cdata_loop(cbytes: Val, clen: Val, rel_bin: Val, pos: Val, rlen: Val, base_vas: Val, vas_v256: Val, prev: Val, chunks: Val, obj_id: Val) -> Val {
+    if (pos >= rlen) {
+        let c2 = (if (prev < clen) { cons((&cbytes[prev..clen] /* approximate: byte-string sub, panics off a UTF-8 boundary */), chunks) } else { chunks });
+        vec![bytes_concat(reverse(c2)), None]
+    } else {
+        let rel_off = xal_read_u32_at(rel_bin, pos);
+        let tc = xal_read_u32_at(rel_bin, al_wrap((pos + 4)));
+        if ((rel_off < 0) || (al_wrap((rel_off + 8)) > clen)) {
+            vec![None, concat("Object ", obj_id, ": CDATA_REL64 offset out of range")]
+        } else if (rel_off < prev) {
+            vec![None, concat("Object ", obj_id, ": overlapping or unsorted CDATA_REL64")]
+        } else {
+            let tva = xal_resolve_target(tc, base_vas, vas_v256);
+            if tva.is_none() {
+                vec![None, concat("Object ", obj_id, ": local relocation targets unallocated section")]
+            } else {
+                let c1 = (if (rel_off > prev) { cons((&cbytes[prev..rel_off] /* approximate: byte-string sub, panics off a UTF-8 boundary */), chunks) } else { chunks });
+                let c2 = cons(bytes_u64(tva), c1);
+                xal_patch_cdata_loop(cbytes, clen, rel_bin, al_wrap((pos + 8)), rlen, base_vas, vas_v256, al_wrap((rel_off + 8)), c2, obj_id)
+            }
+        }
+    }
+}
+
+/// Patch job vec (11 slots):
+/// kind=0 (whole obj): #(0 idx tb tr cb cr bvas vbin oid work-size a64-cfg)
+/// kind=1 (text slice): #(1 key tb tr (vec t0 t1 r0 r1) nil bvas vbin oid work-size a64-cfg)
+/// kind=2 (cdata only): #(2 key nil nil cb cr bvas vbin oid work-size a64-cfg)
+/// Execute one relocation-patching job (whole object, split .text slice, or .cdata-only) inside a temporary arena.
+pub fn xal_exec_patch_job(job: Val) -> Val {
+    {
+        // with-arena
+        let kind = al_at(job, 0);
+        let key = al_at(job, 1);
+        let bvas = al_at(job, 6);
+        let vas_v256 = xal_u64bin_to_v256(al_at(job, 7));
+        let oid = al_at(job, 8);
+        let a64_cfg = (if (job.len() > 10) { al_at(job, 10) } else { None });
+        if (kind == 0) {
+            let tb = al_at(job, 2);
+            let tr = al_at(job, 3);
+            let cb = al_at(job, 4);
+            let cr = al_at(job, 5);
+            let pt_res = (if (tr.len() == 0) { vec![tb, None] } else { (if al_truthy(a64_cfg) { xal_patch_text_a64_loop(tb, tb.len(), al_at(bvas, 0), tr, 0, tr.len(), bvas, vas_v256, a64_cfg, 0, None, oid) } else { xal_patch_text_loop(tb, tb.len(), al_at(bvas, 0), tr, 0, tr.len(), bvas, vas_v256, 0, None, oid) }) });
+            if al_truthy(al_at(pt_res, 1)) {
+                vec![sym("err"), key, al_at(pt_res, 1)]
+            } else {
+                let pc_res = (if (cr.len() == 0) { vec![cb, None] } else { xal_patch_cdata_loop(cb, cb.len(), cr, 0, cr.len(), bvas, vas_v256, 0, None, oid) });
+                if al_truthy(al_at(pc_res, 1)) {
+                    vec![sym("err"), key, al_at(pc_res, 1)]
+                } else {
+                    vec![sym("ok"), key, cons(al_at(pt_res, 0), al_at(pc_res, 0))]
+                }
+            }
+        } else if (kind == 1) {
+            let tb = al_at(job, 2);
+            let tr = al_at(job, 3);
+            let rng = al_at(job, 4);
+            let pt_res = (if al_truthy(a64_cfg) { xal_patch_text_a64_loop(tb, al_at(rng, 1), al_at(bvas, 0), tr, al_at(rng, 2), al_at(rng, 3), bvas, vas_v256, a64_cfg, al_at(rng, 0), None, oid) } else { xal_patch_text_loop(tb, al_at(rng, 1), al_at(bvas, 0), tr, al_at(rng, 2), al_at(rng, 3), bvas, vas_v256, al_at(rng, 0), None, oid) });
+            if al_truthy(al_at(pt_res, 1)) {
+                vec![sym("err"), key, al_at(pt_res, 1)]
+            } else {
+                vec![sym("ok"), key, al_at(pt_res, 0)]
+            }
+        } else {
+            let cb = al_at(job, 4);
+            let cr = al_at(job, 5);
+            let pc_res = xal_patch_cdata_loop(cb, cb.len(), cr, 0, cr.len(), bvas, vas_v256, 0, None, oid);
+            if al_truthy(al_at(pc_res, 1)) {
+                vec![sym("err"), key, al_at(pc_res, 1)]
+            } else {
+                vec![sym("ok"), key, al_at(pc_res, 0)]
+            }
+        }
+    }
+}
+
+/// Actor worker loop receiving relocation patch jobs and returning tagged patched byte chunks until nil shutdown.
+// !caps: !actors
+pub fn xal_patch_worker_loop(parent: Val) -> Val {
+    let cont = {
+    let __xar_msg = recv(); // recv-match
+    match __xar_msg {
+        None => {
+            None
+        }
+        job => {
+            send(parent, cons(self_(), xal_exec_patch_job(job)));
+            true
+        }
+    }
+};
+    if al_truthy(cont) {
+        xal_patch_worker_loop(parent)
+    } else {
+        None
+    }
+}
+
+/// Coordinator loop collecting parallel relocation patch results and draining workers cleanly on completion or error.
+// !caps: !actors
+pub fn xal_patch_pool_loop(rem_jobs: Val, pending: Val, pmap: Val, first_err: Val) -> Val {
+    if (pending <= 0) {
+        (pmap, first_err)
+    } else {
+        let wrap = recv();
+        let wpid = head(wrap);
+        let res = tail(wrap);
+        let tag = al_at(res, 0);
+        let key = al_at(res, 1);
+        let npmap = (if al_eq(tag, sym("ok")) { map_put(pmap, key, al_at(res, 2)) } else { pmap });
+        let nerr = (if (al_eq(tag, sym("err")) && first_err.is_none()) { al_at(res, 2) } else { first_err });
+        if (rem_jobs.is_none() || al_truthy(nerr)) {
+            send(wpid, None);
+            xal_patch_pool_loop(rem_jobs, al_wrap((pending - 1)), npmap, nerr)
+        } else {
+            send(wpid, head(rem_jobs));
+            xal_patch_pool_loop(tail(rem_jobs), pending, npmap, nerr)
+        }
+    }
+}
+
+/// Run relocation patch jobs sequentially when workers <= 1 or only one job exists.
+pub fn xal_patch_seq_loop(jobs: Val, pmap: Val) -> Val {
+    if jobs.is_none() {
+        (pmap, None)
+    } else {
+        let res = xal_exec_patch_job(head(jobs));
+        if al_eq(al_at(res, 0), sym("err")) {
+            (None, al_at(res, 2))
+        } else {
+            xal_patch_seq_loop(tail(jobs), map_put(pmap, al_at(res, 1), al_at(res, 2)))
+        }
+    }
+}
+
+/// Spawn n actor workers for parallel relocation patching.
+// !caps: !actors
+pub fn xal_spawn_patch_workers(parent: Val, n: Val, acc: Val) -> Val {
+    if (n <= 0) {
+        acc
+    } else {
+        xal_spawn_patch_workers(parent, al_wrap((n - 1)), cons(spawn(xal_patch_worker_loop, vec![parent]), acc))
+    }
+}
+
+/// Execute relocation patch jobs either sequentially or across a work-stealing LPT actor pool.
+// !caps: !actors
+pub fn xal_run_patch_jobs(jobs: Val, workers: Val) -> Val {
+    if jobs.is_none() {
+        (HashMap::new(), None)
+    } else if ((workers <= 1) || tail(jobs).is_none()) {
+        xal_patch_seq_loop(jobs, HashMap::new())
+    } else {
+        let sorted = xal_sort_vdesc(jobs, 9);
+        let nw = xal_min2(workers, xal_list_len(sorted));
+        let pids = xal_spawn_patch_workers(self_(), nw, None);
+        let (rem, pend) = xal_dispatch_init(pids, sorted, 0);
+        xal_patch_pool_loop(rem, pend, HashMap::new(), None)
+    }
+}
+
+/// Split huge .text (>= 32KB rel32 = 4096 relocs) into 4 parallel slices across workers!
+pub fn xal_build_patch_jobs(iobjs: Val, toffs_map: Val, gva_map: Val, mva_map: Val, cva_map: Val, vas_map: Val, workers: Val, a64_cfg: Val, acc: Val) -> Val {
+    if iobjs.is_none() {
+        reverse(acc)
+    } else {
+        let pair = head(iobjs);
+        let idx = head(pair);
+        let obj = tail(pair);
+        let tr = al_at(obj, 11);
+        let cr = al_at(obj, 12);
+        let trlen = tr.len();
+        let crlen = cr.len();
+        let work = al_wrap((trlen + crlen));
+        if (work == 0) {
+            xal_build_patch_jobs(tail(iobjs), toffs_map, gva_map, mva_map, cva_map, vas_map, workers, a64_cfg, acc)
+        } else {
+            let bvas = vec![al_wrap((4194304 + toffs_map.get(idx))), gva_map.get(idx), mva_map.get(idx), cva_map.get(idx)];
+            let tb = al_at(obj, 3);
+            let cb = al_at(obj, 6);
+            let vbin = vas_map.get(idx);
+            let oid = al_at(obj, 0);
+            let basek = al_wrap((idx << 3));
+            let job_a64 = (if al_truthy(a64_cfg) { vec![(al_at(a64_cfg, 0)).get(idx), al_at(a64_cfg, 1)] } else { None });
+            if ((workers > 1) && (trlen >= 32768)) {
+                let tlen = tb.len();
+                let q1 = ((trlen >> 2) & -8);
+                let q2 = ((trlen >> 1) & -8);
+                let q3 = (al_wrap((q2 + q1)) & -8);
+                let r1 = xal_read_u32_at(tr, q1);
+                let r2 = xal_read_u32_at(tr, q2);
+                let r3 = xal_read_u32_at(tr, q3);
+                let o1 = (if al_truthy(a64_cfg) { (r1 & 536870911) } else { r1 });
+                let o2 = (if al_truthy(a64_cfg) { (r2 & 536870911) } else { r2 });
+                let o3 = (if al_truthy(a64_cfg) { (r3 & 536870911) } else { r3 });
+                if ((o1 <= o2) && (o2 <= o3) && (o3 <= tlen)) {
+                    let j0 = vec![1, al_wrap((basek + 1)), tb, tr, vec![0, o1, 0, q1], None, bvas, vbin, oid, q1, job_a64];
+                    let j1 = vec![1, al_wrap((basek + 2)), tb, tr, vec![o1, o2, q1, q2], None, bvas, vbin, oid, al_wrap((q2 - q1)), job_a64];
+                    let j2 = vec![1, al_wrap((basek + 3)), tb, tr, vec![o2, o3, q2, q3], None, bvas, vbin, oid, al_wrap((q3 - q2)), job_a64];
+                    let j3 = vec![1, al_wrap((basek + 4)), tb, tr, vec![o3, tlen, q3, trlen], None, bvas, vbin, oid, al_wrap((trlen - q3)), job_a64];
+                    let a1 = cons(j3, cons(j2, cons(j1, cons(j0, acc))));
+                    let a2 = (if (crlen > 0) { cons(vec![2, al_wrap((basek + 5)), None, None, cb, cr, bvas, vbin, oid, crlen, job_a64], a1) } else { a1 });
+                    xal_build_patch_jobs(tail(iobjs), toffs_map, gva_map, mva_map, cva_map, vas_map, workers, a64_cfg, a2)
+                } else {
+                    let job = vec![0, basek, tb, tr, cb, cr, bvas, vbin, oid, work, job_a64];
+                    xal_build_patch_jobs(tail(iobjs), toffs_map, gva_map, mva_map, cva_map, vas_map, workers, a64_cfg, cons(job, acc))
+                }
+            } else {
+                let job = vec![0, basek, tb, tr, cb, cr, bvas, vbin, oid, work, job_a64];
+                xal_build_patch_jobs(tail(iobjs), toffs_map, gva_map, mva_map, cva_map, vas_map, workers, a64_cfg, cons(job, acc))
+            }
+        }
+    }
+}
+
+/// Final chunk assembly helpers (only ~250 whole-section chunks!)
+/// Assemble aligned patched .text buffers (reassembling 4-way split slices) and AArch64 veneer islands in order.
+pub fn xal_emit_texts_patched(iobjs: Val, toffs_map: Val, cur_off: Val, pmap: Val, is_a64: Val, obj_vlists: Val, chunks: Val) -> Val {
+    if iobjs.is_none() {
+        (cur_off, chunks)
+    } else {
+        let pair = head(iobjs);
+        let idx = head(pair);
+        let obj = tail(pair);
+        let obj_off = toffs_map.get(idx);
+        let pad = al_wrap((obj_off - cur_off));
+        let c0 = (if (pad > 0) { cons((if al_truthy(is_a64) { xal_a64_nops(pad) } else { xal_nops(pad) }), chunks) } else { chunks });
+        let basek = al_wrap((idx << 3));
+        let s0 = pmap.get(al_wrap((basek + 1)));
+        let tlen = (al_at(obj, 3)).len();
+        let c1 = (if al_truthy(s0) { {
+    let s1 = pmap.get(al_wrap((basek + 2)));
+    let s2 = pmap.get(al_wrap((basek + 3)));
+    let s3 = pmap.get(al_wrap((basek + 4)));
+    cons(s3, cons(s2, cons(s1, cons(s0, c0))))
+} } else { {
+    let pr = pmap.get(basek);
+    let tb = (if al_truthy(pr) { head(pr) } else { al_at(obj, 3) });
+    if (tlen > 0) {
+        cons(tb, c0)
+    } else {
+        c0
+    }
+} });
+        let end_off = al_wrap((obj_off + tlen));
+        let vlist = (if al_truthy(is_a64) { (if al_truthy(obj_vlists) { obj_vlists.get(idx) } else { None }) } else { None });
+        if al_truthy(vlist) {
+            let (toff_v, c2) = xal_emit_a64_veneers(vlist, end_off, c1);
+            xal_emit_texts_patched(tail(iobjs), toffs_map, toff_v, pmap, is_a64, obj_vlists, c2)
+        } else {
+            xal_emit_texts_patched(tail(iobjs), toffs_map, end_off, pmap, is_a64, obj_vlists, c1)
+        }
+    }
+}
+
+/// Emit x86-64 relative CALL instructions for each unit init routine followed by leave/ret in xa_init_program.
+pub fn xal_emit_init_calls(init_syms: Val, cur_off: Val, sym_va: Val, chunks: Val) -> Val {
+    if init_syms.is_none() {
+        (al_wrap((cur_off + 2)), cons(xal_bytes_of(vec![201, 195]), chunks), None)
+    } else {
+        let isym = head(init_syms);
+        let tva = sym_va.get(isym);
+        let rel = al_wrap((tva - al_wrap((4194304 + al_wrap((cur_off + 5))))));
+        if ((rel < -2147483648) || (rel > 2147483647)) {
+            (0, None, concat("xa_init_program TEXT_REL32 overflow for ", isym))
+        } else {
+            xal_emit_init_calls(tail(init_syms), al_wrap((cur_off + 5)), sym_va, cons(bytes_u32(rel), cons(bytes_byte(232), chunks)))
+        }
+    }
+}
+
+/// Emit AArch64 BL calls (via veneers when out of range) for each unit init routine plus epilogue in xa_init_program.
+pub fn xal_emit_init_calls_a64(init_syms: Val, cur_off: Val, sym_va: Val, veneer_map: Val, veneer_thresh: Val, chunks: Val) -> Val {
+    if init_syms.is_none() {
+        let c1 = cons(bytes_u32(3596551104), cons(bytes_u32(2831252477), cons(bytes_u32(2432697279), chunks)));
+        (al_wrap((cur_off + 12)), c1, None)
+    } else {
+        let isym = head(init_syms);
+        let tva = sym_va.get(isym);
+        let pc = al_wrap((4194304 + cur_off));
+        let raw_d = al_wrap((tva - pc));
+        let abs_d = (if (raw_d < 0) { al_wrap((0 - raw_d)) } else { raw_d });
+        let use_v = (abs_d >= veneer_thresh);
+        let eff_tva = (if al_truthy(use_v) { (if al_truthy(veneer_map) { veneer_map.get(tva) } else { None }) } else { tva });
+        if eff_tva.is_none() {
+            (0, None, concat("xa_init_program AArch64 veneer missing for ", isym))
+        } else {
+            let delta = al_wrap((eff_tva - pc));
+            if ((!((delta & 3) == 0)) || (delta < -134217728) || (delta > 134217724)) {
+                (0, None, concat("xa_init_program AArch64 CALL26 overflow for ", isym))
+            } else {
+                let word = (2483027968 | ((delta >> 2) & 67108863));
+                xal_emit_init_calls_a64(tail(init_syms), al_wrap((cur_off + 4)), sym_va, veneer_map, veneer_thresh, cons(bytes_u32(word), chunks))
+            }
+        }
+    }
+}
+
+/// Emit 16-byte AArch64 x16 absolute-branch veneer trampolines (movz/movk/movk/br x16) for each target VA.
+pub fn xal_emit_a64_veneers(tvas: Val, cur_off: Val, chunks: Val) -> Val {
+    if tvas.is_none() {
+        (cur_off, chunks)
+    } else {
+        let tva = head(tvas);
+        let w0 = (3531603984 | al_wrap(((tva & 65535) << 5)));
+        let w1 = (4070572048 | al_wrap((((tva >> 16) & 65535) << 5)));
+        let w2 = (4072669200 | al_wrap((((tva >> 32) & 65535) << 5)));
+        let w3 = 3592356352;
+        let c1 = cons(bytes_u32(w3), cons(bytes_u32(w2), cons(bytes_u32(w1), cons(bytes_u32(w0), chunks))));
+        xal_emit_a64_veneers(tail(tvas), al_wrap((cur_off + 16)), c1)
+    }
+}
+
+/// Assemble 8-byte-aligned patched .cdata sections into the ELF data segment chunk list.
+pub fn xal_emit_cdatas_patched(iobjs: Val, cur_dlen: Val, pmap: Val, chunks: Val) -> Val {
+    if iobjs.is_none() {
+        (cur_dlen, chunks)
+    } else {
+        let pair = head(iobjs);
+        let idx = head(pair);
+        let obj = tail(pair);
+        let basek = al_wrap((idx << 3));
+        let c_only = pmap.get(al_wrap((basek + 5)));
+        let pr = (if al_truthy(c_only) { None } else { pmap.get(basek) });
+        let cb = (if al_truthy(c_only) { c_only } else { (if al_truthy(pr) { tail(pr) } else { al_at(obj, 6) }) });
+        let clen = cb.len();
+        let cdefs = al_at(obj, 10);
+        let crels = al_at(obj, 12);
+        let xdefs = al_at(obj, 15);
+        if ((clen == 0) && (cdefs.len() == 0) && (xdefs.len() == 0) && (crels.len() == 0)) {
+            xal_emit_cdatas_patched(tail(iobjs), cur_dlen, pmap, chunks)
+        } else {
+            let pad = xal_align_pad(cur_dlen, 8);
+            let c0 = (if (pad > 0) { cons(xal_zeros(pad), chunks) } else { chunks });
+            let c1 = (if (clen > 0) { cons(cb, c0) } else { c0 });
+            xal_emit_cdatas_patched(tail(iobjs), al_wrap((cur_dlen + al_wrap((pad + clen)))), pmap, c1)
+        }
+    }
+}
+
+/// Assemble 8-byte-aligned .gdata or .mdata sections into the ELF data segment chunk list.
+pub fn xal_emit_gmdatas(iobjs: Val, byte_slot: Val, def_slot: Val, cur_dlen: Val, chunks: Val) -> Val {
+    if iobjs.is_none() {
+        (cur_dlen, chunks)
+    } else {
+        let obj = tail(head(iobjs));
+        let b = al_at(obj, byte_slot);
+        let blen = b.len();
+        let defs = al_at(obj, def_slot);
+        if ((blen == 0) && (defs.len() == 0)) {
+            xal_emit_gmdatas(tail(iobjs), byte_slot, def_slot, cur_dlen, chunks)
+        } else {
+            let pad = xal_align_pad(cur_dlen, 8);
+            let c0 = (if (pad > 0) { cons(xal_zeros(pad), chunks) } else { chunks });
+            let c1 = (if (blen > 0) { cons(b, c0) } else { c0 });
+            xal_emit_gmdatas(tail(iobjs), byte_slot, def_slot, al_wrap((cur_dlen + al_wrap((pad + blen)))), c1)
+        }
+    }
+}
+
+/// Sum total packed 8-byte relocation entries across all objects for link statistics.
+pub fn xal_count_rels_loop(objs: Val, slot: Val, acc: Val) -> Val {
+    if objs.is_none() {
+        acc
+    } else {
+        xal_count_rels_loop(tail(objs), slot, al_wrap((acc + ((al_at(head(objs), slot)).len() >> 3))))
+    }
+}
+
+/// Unpack one object's UNIQ_EXPORT or CAP_EXPORT binary table into a global fn -> (owner-idx . mask) map.
+// !unique: mp: !map, -> !map
+pub fn xal_collect_all_uexp_bin(bin: Val, pos: Val, n: Val, oi: Val, mp: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    if (pos >= n) {
+        mp
+    } else {
+        let (nm, p1) = xal_read_str_at(bin, pos);
+        let um = xal_read_u64_at(bin, p1);
+        xal_collect_all_uexp_bin(bin, al_wrap((p1 + 8)), n, oi, map_put(mp, nm, cons(oi, um)))
+    }
+}
+
+/// Collect all exported !unique parameter bitmasks across all linked objects.
+// !unique: mp: !map, -> !map
+pub fn xal_collect_all_uexp(iobjs: Val, mp: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    if iobjs.is_none() {
+        mp
+    } else {
+        let pair = head(iobjs);
+        let oi = head(pair);
+        let ue = al_at(tail(pair), 16);
+        let ulen = ue.len();
+        xal_collect_all_uexp(tail(iobjs), (if (ulen == 0) { mp } else { xal_collect_all_uexp_bin(ue, 0, ulen, oi, mp) }))
+    }
+}
+
+/// Strip the trailing '$u' uniqueness specialization suffix from a mangled symbol name.
+pub fn xal_strip_uniq_suffix(s: Val) -> Val {
+    let n = s.len();
+    if ((n >= 3) && al_truthy(string_eq_at(s, al_wrap((n - 2)), "$u"))) {
+        (&s[0..al_wrap((n - 2))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    } else {
+        s
+    }
+}
+
+/// Classify a relocation symbol as ('fn . name) or ('clo . name) for cross-unit !unique and capability verification.
+pub fn xal_parse_rel_sym(sym_2: Val) -> Val {
+    let n = sym_2.len();
+    if ((n >= 5) && al_truthy(string_eq_at(sym_2, 0, "xfn:"))) {
+        cons(sym("fn"), string_downcase(xal_strip_uniq_suffix((&sym_2[4..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */))))
+    } else if ((n >= 7) && al_truthy(string_eq_at(sym_2, 0, "xa_fn_"))) {
+        cons(sym("fn"), string_downcase(xal_strip_uniq_suffix((&sym_2[6..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */))))
+    } else if ((n >= 6) && al_truthy(string_eq_at(sym_2, 0, "xclo:"))) {
+        cons(sym("clo"), string_downcase(xal_strip_uniq_suffix((&sym_2[5..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */))))
+    } else if ((n >= 8) && al_truthy(string_eq_at(sym_2, 0, "xa_clo_"))) {
+        cons(sym("clo"), string_downcase(xal_strip_uniq_suffix((&sym_2[7..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */))))
+    } else {
+        None
+    }
+}
+
+/// Enforce that no !unique function escapes as a cross-unit closure and that every cross-unit caller matches UNIQ_EXPORT.
+pub fn xal_check_obj_uniq_rels(rbin: Val, pos: Val, n: Val, oi: Val, obj_uchk: Val, all_uexp: Val) -> Val {
+    if (pos >= n) {
+        None
+    } else {
+        let (sym_2, npos) = xal_read_str_at(rbin, pos);
+        let parsed = xal_parse_rel_sym(sym_2);
+        if parsed.is_none() {
+            xal_check_obj_uniq_rels(rbin, npos, n, oi, obj_uchk, all_uexp)
+        } else {
+            let kind = head(parsed);
+            let fn_ = tail(parsed);
+            let exp = all_uexp.get(fn_);
+            if exp.is_none() {
+                xal_check_obj_uniq_rels(rbin, npos, n, oi, obj_uchk, all_uexp)
+            } else if al_eq(kind, sym("clo")) {
+                concat("Link error: !unique function ", fn_, " cannot escape as closure across .xao2")
+            } else if (!(head(exp) == oi)) {
+                let want = tail(exp);
+                let got = obj_uchk.get(fn_);
+                if (al_truthy(got) && (got == want)) {
+                    xal_check_obj_uniq_rels(rbin, npos, n, oi, obj_uchk, all_uexp)
+                } else {
+                    concat("Link error: cross-unit !unique contract mismatch for ", fn_)
+                }
+            } else {
+                xal_check_obj_uniq_rels(rbin, npos, n, oi, obj_uchk, all_uexp)
+            }
+        }
+    }
+}
+
+/// Verify !unique contract consistency for every object's external relocations.
+pub fn xal_verify_uniq_links_loop(iobjs: Val, all_uexp: Val) -> Val {
+    if iobjs.is_none() {
+        None
+    } else {
+        let pair = head(iobjs);
+        let oi = head(pair);
+        let obj = tail(pair);
+        let rbin = al_at(obj, 13);
+        let rlen = rbin.len();
+        if (rlen == 0) {
+            xal_verify_uniq_links_loop(tail(iobjs), all_uexp)
+        } else {
+            let obj_uchk = xal_unpack_u64_map(al_at(obj, 17));
+            let err = xal_check_obj_uniq_rels(rbin, 0, rlen, oi, obj_uchk, all_uexp);
+            if al_truthy(err) {
+                err
+            } else {
+                xal_verify_uniq_links_loop(tail(iobjs), all_uexp)
+            }
+        }
+    }
+}
+
+/// Run cross-unit !unique contract and non-escaping closure verification across all linked XaoObjects.
+pub fn xal_verify_uniq_links(iobjs: Val) -> Val {
+    {
+        // with-arena
+        let all_uexp = xal_collect_all_uexp(iobjs, HashMap::new());
+        if (all_uexp.len() == 0) {
+            None
+        } else {
+            xal_verify_uniq_links_loop(iobjs, all_uexp)
+        }
+    }
+}
+
+/// Aggregate all CAP_EXPORT masks plus global EFF_ESCAPE and PURE_IND_CALL flags across all linked objects.
+// !unique: all_cexp: !map
+pub fn xal_collect_cap_info(iobjs: Val, all_cexp: HashMap<Val, Val>, any_ee: Val, any_pic: Val) -> Val {
+    if iobjs.is_none() {
+        vec![all_cexp, any_ee, any_pic]
+    } else {
+        let pair = head(iobjs);
+        let oi = head(pair);
+        let obj = tail(pair);
+        let ce = al_at(obj, 18);
+        let clen = ce.len();
+        let nce: HashMap<Val, Val> = (if (clen == 0) { all_cexp } else { xal_collect_all_uexp_bin(ce, 0, clen, oi, all_cexp) }); // !unique
+        let nee = (if al_truthy(any_ee) { any_ee } else { al_at(obj, 20) });
+        let npic = (if al_truthy(any_pic) { any_pic } else { al_at(obj, 21) });
+        xal_collect_cap_info(tail(iobjs), nce, nee, npic)
+    }
+}
+
+/// Verify cross-unit capability masks and reject effectful closure escapes without !dyn.
+pub fn xal_check_obj_cap_rels(rbin: Val, pos: Val, n: Val, oi: Val, obj_ee: Val, obj_cchk: Val, all_cexp: Val) -> Val {
+    if (pos >= n) {
+        None
+    } else {
+        let (sym_2, npos) = xal_read_str_at(rbin, pos);
+        let parsed = xal_parse_rel_sym(sym_2);
+        if parsed.is_none() {
+            xal_check_obj_cap_rels(rbin, npos, n, oi, obj_ee, obj_cchk, all_cexp)
+        } else {
+            let kind = head(parsed);
+            let fn_ = tail(parsed);
+            let exp = all_cexp.get(fn_);
+            if exp.is_none() {
+                xal_check_obj_cap_rels(rbin, npos, n, oi, obj_ee, obj_cchk, all_cexp)
+            } else {
+                let owner = head(exp);
+                let cmask = tail(exp);
+                if al_eq(kind, sym("clo")) {
+                    if (owner == oi) {
+                        if ((cmask > 0) && (!al_truthy(obj_ee))) {
+                            concat("Link error: effectful function ", fn_, " cannot escape as closure across .xao2 without !dyn")
+                        } else {
+                            xal_check_obj_cap_rels(rbin, npos, n, oi, obj_ee, obj_cchk, all_cexp)
+                        }
+                    } else {
+                        let got = obj_cchk.get(fn_);
+                        if (cmask > 0) {
+                            if (al_truthy(obj_ee) && (got == cmask)) {
+                                xal_check_obj_cap_rels(rbin, npos, n, oi, obj_ee, obj_cchk, all_cexp)
+                            } else {
+                                concat("Link error: effectful function ", fn_, " cannot escape as closure across .xao2 without !dyn")
+                            }
+                        } else if (got == cmask) {
+                            xal_check_obj_cap_rels(rbin, npos, n, oi, obj_ee, obj_cchk, all_cexp)
+                        } else {
+                            concat("Link error: cross-unit capability mismatch for ", fn_)
+                        }
+                    }
+                } else if (!(owner == oi)) {
+                    if (obj_cchk.get(fn_) == cmask) {
+                        xal_check_obj_cap_rels(rbin, npos, n, oi, obj_ee, obj_cchk, all_cexp)
+                    } else {
+                        concat("Link error: cross-unit capability mismatch for ", fn_)
+                    }
+                } else {
+                    xal_check_obj_cap_rels(rbin, npos, n, oi, obj_ee, obj_cchk, all_cexp)
+                }
+            }
+        }
+    }
+}
+
+/// Verify capability contract consistency for every object's external relocations.
+pub fn xal_verify_cap_links_loop(iobjs: Val, all_cexp: Val) -> Val {
+    if iobjs.is_none() {
+        None
+    } else {
+        let pair = head(iobjs);
+        let oi = head(pair);
+        let obj = tail(pair);
+        let rbin = al_at(obj, 13);
+        let rlen = rbin.len();
+        if (rlen == 0) {
+            xal_verify_cap_links_loop(tail(iobjs), all_cexp)
+        } else {
+            let obj_ee = al_at(obj, 20);
+            let obj_cchk = xal_unpack_u64_map(al_at(obj, 19));
+            let err = xal_check_obj_cap_rels(rbin, 0, rlen, oi, obj_ee, obj_cchk, all_cexp);
+            if al_truthy(err) {
+                err
+            } else {
+                xal_verify_cap_links_loop(tail(iobjs), all_cexp)
+            }
+        }
+    }
+}
+
+/// Enforce cross-unit static capability safety, rejecting pure dynamic closure calls combined with escaping effectful closures.
+pub fn xal_verify_cap_links(iobjs: Val) -> Val {
+    {
+        // with-arena
+        let info = xal_collect_cap_info(iobjs, HashMap::new(), None, None);
+        let all_cexp = al_at(info, 0);
+        let any_ee = al_at(info, 1);
+        let any_pic = al_at(info, 2);
+        if (al_truthy(any_ee) && al_truthy(any_pic)) {
+            "Link error: cannot link pure dynamic closure call with escaping effectful closure"
+        } else if (all_cexp.len() == 0) {
+            None
+        } else {
+            xal_verify_cap_links_loop(iobjs, all_cexp)
+        }
+    }
+}
+
+/// Main Linker Entry: returns (values stats-vec err-or-nil)
+/// stats-vec: #(out-elf elf-bytes code-bytes data-bytes bss-bytes symbols exports rel32 rel64)
+/// Link XaoObjects into an ELF64 executable (verify arch/!unique/caps, Pass 1 layout, lazy xclo, Pass 2 parallel patch, emit).
+// !caps: (!fs !exec !actors !try)
+pub fn xal_link_xao_objects_with_thresh(objs: Val, out_elf: Val, bss_size: Val, workers: Val, veneer_thresh: Val) -> Val {
+    if objs.is_none() {
+        (None, "Cannot link empty object list")
+    } else if ((bss_size < 0) || (bss_size > 268435456)) {
+        (None, "Invalid bss-size (must be 0..268435456)")
+    } else if ((workers < 0) || (workers > 64)) {
+        (None, "Invalid workers (must be 0..64)")
+    } else {
+        let (is_a64, arch_err) = xal_detect_arch(objs);
+        if al_truthy(arch_err) {
+            (None, arch_err)
+        } else {
+            let iobjs = xal_idx_list(objs, 0, None);
+            let uerr = xal_verify_uniq_links(iobjs);
+            let cerr = (if al_truthy(uerr) { uerr } else { xal_verify_cap_links(iobjs) });
+            if al_truthy(cerr) {
+                (None, cerr)
+            } else {
+                let tlay = xal_p1_layout_text(iobjs, is_a64, veneer_thresh);
+                let err1 = al_at(tlay, 12);
+                if al_truthy(err1) {
+                    (None, err1)
+                } else {
+                    let toffs_map = al_at(tlay, 0);
+                    let init_syms = al_at(tlay, 1);
+                    let init_off = al_at(tlay, 2);
+                    let sym_va1 = al_at(tlay, 4);
+                    let rt_iobjs = al_at(tlay, 5);
+                    let nonrt_iobjs = al_at(tlay, 6);
+                    let obj_vmaps = al_at(tlay, 7);
+                    let obj_vlists = al_at(tlay, 8);
+                    let init_vmap = al_at(tlay, 9);
+                    let init_vlist = al_at(tlay, 10);
+                    let codeend = al_at(tlay, 11);
+                    let dataoff = (if al_truthy(is_a64) { (al_wrap((codeend + 65535)) & -65536) } else { xal_page_align_4096(codeend) });
+                    let datavaddr = al_wrap((4194304 + dataoff));
+                    let a64_cfg = (if al_truthy(is_a64) { vec![obj_vmaps, veneer_thresh] } else { None });
+                    let (d1, sym_va2, cva_map1, err2) = xal_p1_cdata(rt_iobjs, 0, datavaddr, sym_va1, HashMap::new());
+                    if al_truthy(err2) {
+                        (None, err2)
+                    } else {
+                        let d1a = al_wrap((d1 + xal_align_pad(d1, 8)));
+                        let const_start_va = al_wrap((datavaddr + d1a));
+                        let sv2b = map_put(map_put(sym_va2, "xa_user_globals_start", const_start_va), "xa_const_globals_start", const_start_va);
+                        let (d2, sym_va3, gva_map, err3) = xal_p1_gmdata_start(iobjs, vec![4, 8, "GDATA_DEF"], d1a, datavaddr, sv2b);
+                        if al_truthy(err3) {
+                            (None, err3)
+                        } else {
+                            let d2a = al_wrap((d2 + xal_align_pad(d2, 8)));
+                            let const_end_va = al_wrap((datavaddr + d2a));
+                            let sv3b = map_put(map_put(sym_va3, "xa_const_globals_end", const_end_va), "xa_mut_globals_start", const_end_va);
+                            let (d3, sym_va4, mva_map, err4) = xal_p1_gmdata_start(iobjs, vec![5, 9, "MDATA_DEF"], d2a, datavaddr, sv3b);
+                            if al_truthy(err4) {
+                                (None, err4)
+                            } else {
+                                let d3a = al_wrap((d3 + xal_align_pad(d3, 8)));
+                                let mut_end_va = al_wrap((datavaddr + d3a));
+                                let sv4b = map_put(map_put(sym_va4, "xa_mut_globals_end", mut_end_va), "xa_user_globals_end", mut_end_va);
+                                let (d4, sym_va5, cva_map, err5) = xal_p1_cdata(nonrt_iobjs, d3a, datavaddr, sv4b, cva_map1);
+                                if al_truthy(err5) {
+                                    (None, err5)
+                                } else {
+                                    let (n_exps, dups, has_ext, fast_exp_bytes) = xal_collect_exps_fast(iobjs, cva_map);
+                                    let d4a = al_wrap((d4 + xal_align_pad(d4, 8)));
+                                    let sv5b = map_put(sym_va5, "xa_exports_table", al_wrap((datavaddr + d4a)));
+                                    let d5 = al_wrap((d4a + al_wrap((al_wrap((n_exps * 24)) + 24))));
+                                    let d5a = al_wrap((d5 + xal_align_pad(d5, 8)));
+                                    let need_prof = (!al_truthy(sv5b.get("xa_prof_table")));
+                                    let sv5c = (if al_truthy(need_prof) { map_put(sv5b, "xa_prof_table", al_wrap((datavaddr + d5a))) } else { sv5b });
+                                    let datasz = (if al_truthy(need_prof) { al_wrap((d5a + 8)) } else { d5a });
+                                    let bsspad = xal_align_pad(datasz, 8);
+                                    let sym_va0 = map_put(sv5c, "xa_bss_base", al_wrap((datavaddr + al_wrap((datasz + bsspad)))));
+                                    let dmemsz = al_wrap((datasz + al_wrap((bsspad + bss_size))));
+                                    let start_va = sym_va0.get("_start");
+                                    if start_va.is_none() {
+                                        (None, "Missing entry symbol '_start'")
+                                    } else {
+                                        let (vas_map0, mm1, mr1, miss_iobjs) = xal_resolve_all_objs(iobjs, sym_va0);
+                                        let (mm1e, mr1e) = (if al_truthy(has_ext) { xal_collect_ext_exp_all(iobjs, cva_map, sym_va0, mm1, mr1) } else { (mm1, mr1) });
+                                        let need_lazy = (if (!mr1e.is_none()) { xal_has_xclo_sym(mr1e) } else { None });
+                                        let sym_va = (if al_truthy(need_lazy) { xal_resolve_lazy_xclo(iobjs, cva_map, mm1e, sym_va0) } else { sym_va0 });
+                                        let (vas_map, mm2, mr2) = (if al_truthy(need_lazy) { xal_reresolve_missed_objs(miss_iobjs, sym_va, vas_map0, HashMap::new(), None) } else { (vas_map0, mm1, mr1) });
+                                        let (mm3, mr3) = xal_check_sym_list(init_syms, sym_va, mm2, mr2);
+                                        let (exp_bytes, _mm4, mr4) = (if al_truthy(fast_exp_bytes) { (fast_exp_bytes, mm3, mr3) } else { xal_build_exps_slow(iobjs, vec![cva_map, dups], sym_va, mm3, mr3) });
+                                        if al_truthy(mr4) {
+                                            (None, xal_format_missing(reverse(mr4)))
+                                        } else {
+                                            let pjobs = xal_build_patch_jobs(iobjs, toffs_map, gva_map, mva_map, cva_map, vas_map, workers, a64_cfg, None);
+                                            let (pmap, perr) = xal_run_patch_jobs(pjobs, workers);
+                                            if al_truthy(perr) {
+                                                (None, perr)
+                                            } else {
+                                                xal_link_emit_elf64(vec![start_va, codeend, dataoff, datavaddr, datasz, dmemsz, iobjs, toffs_map, pmap, init_off, init_syms, sym_va, rt_iobjs, nonrt_iobjs, exp_bytes, n_exps, need_prof, objs, bss_size, out_elf, is_a64, obj_vlists, init_vmap, init_vlist, veneer_thresh])
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Link XaoObjects into an ELF64 executable using the default 128 MiB AArch64 veneer threshold.
+// !caps: (!fs !exec !actors !try)
+pub fn xal_link_xao_objects(objs: Val, out_elf: Val, bss_size: Val, workers: Val) -> Val {
+    xal_link_xao_objects_with_thresh(objs, out_elf, bss_size, workers, 134217728)
+}
+
+/// Concatenate ELF64 headers, patched .text, synthesized xa_init_program, .data segments, and atomically publish the binary.
+// !caps: (!fs !exec !try)
+pub fn xal_link_emit_elf64(st: Val) -> Val {
+    let start_va = al_at(st, 0);
+    let codeend = al_at(st, 1);
+    let dataoff = al_at(st, 2);
+    let datavaddr = al_at(st, 3);
+    let datasz = al_at(st, 4);
+    let dmemsz = al_at(st, 5);
+    let iobjs = al_at(st, 6);
+    let toffs_map = al_at(st, 7);
+    let pmap = al_at(st, 8);
+    let init_off = al_at(st, 9);
+    let init_syms = al_at(st, 10);
+    let sym_va = al_at(st, 11);
+    let rt_iobjs = al_at(st, 12);
+    let nonrt_iobjs = al_at(st, 13);
+    let exp_bytes = al_at(st, 14);
+    let n_exps = al_at(st, 15);
+    let need_prof = al_at(st, 16);
+    let objs = al_at(st, 17);
+    let bss_size = al_at(st, 18);
+    let out_elf = al_at(st, 19);
+    let is_a64 = al_at(st, 20);
+    let obj_vlists = al_at(st, 21);
+    let init_vmap = al_at(st, 22);
+    let init_vlist = al_at(st, 23);
+    let veneer_thresh = al_at(st, 24);
+    let palign = (if al_truthy(is_a64) { 65536 } else { 4096 });
+    let ehdr = xal_pack_ehdr_arch(start_va, is_a64);
+    let pht = xal_pack_phdr_align(5, 0, 4194304, codeend, codeend, palign);
+    let phd = xal_pack_phdr_align(6, dataoff, datavaddr, datasz, dmemsz, palign);
+    let ch0 = vec![phd, pht, ehdr];
+    let (toff1, ch1) = xal_emit_texts_patched(iobjs, toffs_map, 176, pmap, is_a64, obj_vlists, ch0);
+    let ipad = al_wrap((init_off - toff1));
+    let ch2 = (if (ipad > 0) { cons((if al_truthy(is_a64) { xal_a64_nops(ipad) } else { xal_nops(ipad) }), ch1) } else { ch1 });
+    let ch3 = (if al_truthy(is_a64) { cons(bytes_u32(2835382271), cons(bytes_u32(3506455551), cons(bytes_u32(2432697341), cons(bytes_u32(2847898621), ch2)))) } else { cons(xal_bytes_of(vec![85, 72, 137, 229, 106, 0, 106, 0]), ch2) });
+    let (toff2a, ch4a, err_i) = (if al_truthy(is_a64) { xal_emit_init_calls_a64(init_syms, al_wrap((init_off + 16)), sym_va, init_vmap, veneer_thresh, ch3) } else { xal_emit_init_calls(init_syms, al_wrap((init_off + 8)), sym_va, ch3) });
+    if al_truthy(err_i) {
+        (None, err_i)
+    } else {
+        let (toff2, ch4) = (if (al_truthy(is_a64) && al_truthy(init_vlist)) { xal_emit_a64_veneers(init_vlist, toff2a, ch4a) } else { (toff2a, ch4a) });
+        let ppad = al_wrap((dataoff - toff2));
+        let ch5 = (if (ppad > 0) { cons(xal_zeros(ppad), ch4) } else { ch4 });
+        let (dl1, ch6) = xal_emit_cdatas_patched(rt_iobjs, 0, pmap, ch5);
+        let gp0 = xal_align_pad(dl1, 8);
+        let ch6a = (if (gp0 > 0) { cons(xal_zeros(gp0), ch6) } else { ch6 });
+        let (dl2, ch7) = xal_emit_gmdatas(iobjs, 4, 8, al_wrap((dl1 + gp0)), ch6a);
+        let mp0 = xal_align_pad(dl2, 8);
+        let ch7a = (if (mp0 > 0) { cons(xal_zeros(mp0), ch7) } else { ch7 });
+        let (dl3, ch8) = xal_emit_gmdatas(iobjs, 5, 9, al_wrap((dl2 + mp0)), ch7a);
+        let np0 = xal_align_pad(dl3, 8);
+        let ch8a = (if (np0 > 0) { cons(xal_zeros(np0), ch8) } else { ch8 });
+        let (dl4, ch9) = xal_emit_cdatas_patched(nonrt_iobjs, al_wrap((dl3 + np0)), pmap, ch8a);
+        let ep0 = xal_align_pad(dl4, 8);
+        let ch9a = (if (ep0 > 0) { cons(xal_zeros(ep0), ch9) } else { ch9 });
+        let ch10 = cons(exp_bytes, ch9a);
+        let dl5 = al_wrap((dl4 + al_wrap((ep0 + al_wrap((al_wrap((n_exps * 24)) + 24))))));
+        let pp1 = xal_align_pad(dl5, 8);
+        let ch10a = (if (pp1 > 0) { cons(xal_zeros(pp1), ch10) } else { ch10 });
+        let ch11 = (if al_truthy(need_prof) { cons(bytes_u64(0), ch10a) } else { ch10a });
+        let elf_bytes = bytes_concat(reverse(ch11));
+        let n_rel32 = al_wrap((xal_count_rels_loop(objs, 11, 0) + xal_list_len(init_syms)));
+        let n_rel64 = al_wrap((xal_count_rels_loop(objs, 12, 0) + al_wrap((n_exps * 2))));
+        if (!(elf_bytes.len() == al_wrap((dataoff + datasz)))) {
+            (None, "Internal ELF64 size mismatch")
+        } else if al_truthy(xal_publish_elf(elf_bytes, out_elf)) {
+            (vec![out_elf, elf_bytes.len(), al_wrap((codeend - 176)), datasz, bss_size, sym_va.len(), n_exps, n_rel32, n_rel64], None)
+        } else {
+            (None, concat("Failed to write ELF64 atomically to ", out_elf))
+        }
+    }
+}
+
+/// Send one initial job to each spawned actor worker and return remaining queued jobs plus active count.
+// !caps: !actors
+pub fn xal_dispatch_init(pids: Val, jobs: Val, pending: Val) -> Val {
+    if (pids.is_none() || jobs.is_none()) {
+        (jobs, pending)
+    } else {
+        send(head(pids), head(jobs));
+        xal_dispatch_init(tail(pids), tail(jobs), al_wrap((pending + 1)))
+    }
+}
+
+/// 8a. Parallel Source Content Hashing (keeps 3.5MB+ source strings OFF main thread GC heap!)
+/// Read a source file under xa-try, returning nil on I/O error.
+// !caps: (!fs-ro !try)
+pub fn xal_read_input(path: Val) -> Val {
+    let result = xa_try((|| {
+    read_file(path)
+}));
+    if al_eq(al_at(result, 0), sym("ok")) {
+        al_at(result, 1)
+    } else {
+        None
+    }
+}
+
+/// Stat and read a non-directory file without !try for worker actor contexts.
+// !caps: !fs-ro
+pub fn xal_read_input_notry(path: Val) -> Val {
+    let st = sys_stat(path);
+    if (st.is_none() || al_truthy(nth(3, st))) {
+        None
+    } else {
+        read_file(path)
+    }
+}
+
+/// Stat, read, and SHA-256 hash a worker's assigned batch of source files off the main heap.
+// !caps: (!fs-ro !try)
+pub fn xal_hash_batch_loop(items: Val, acc: Val) -> Val {
+    if items.is_none() {
+        vec![sym("ok"), reverse(acc)]
+    } else {
+        let it = head(items);
+        let idx = head(it);
+        let p = tail(it);
+        let st = sys_stat(p);
+        if st.is_none() {
+            vec![sym("err"), concat("Source file not found: ", p)]
+        } else {
+            let sz = head(st);
+            let mt = head(tail(st));
+            let src = xal_read_input(p);
+            if src.is_none() {
+                vec![sym("err"), concat("Cannot read source file: ", p)]
+            } else {
+                xal_hash_batch_loop(tail(items), cons(vec![idx, p, sz, mt, xal_hash16(src)], acc))
+            }
+        }
+    }
+}
+
+/// Actor worker entrypoint that hashes a batch of source files and replies to the coordinator.
+// !caps: (!fs-ro !actors !try)
+pub fn xal_hash_worker_fn(parent: Val, batch: Val) -> Val {
+    send(parent, xal_hash_batch_loop(batch, None))
+}
+
+/// Prepend an item into bucket bi of a round-robin worker batch vector.
+pub fn xal_bucket_add(bvec: Val, bi: Val, item: Val) -> Val {
+    map_put(bvec, bi, cons(item, al_at(bvec, bi)))
+}
+
+/// Partition manifest paths round-robin across nw worker buckets for parallel content hashing.
+pub fn xal_split_batches_loop(paths: Val, idx: Val, nw: Val, bvec: Val) -> Val {
+    if paths.is_none() {
+        bvec
+    } else {
+        let bi = al_mod(idx, nw);
+        xal_split_batches_loop(tail(paths), al_wrap((idx + 1)), nw, xal_bucket_add(bvec, bi, cons(idx, head(paths))))
+    }
+}
+
+/// Allocate a vector of n nil slots to hold worker job buckets.
+pub fn xal_make_nil_vec_loop(n: Val, acc: Val) -> Val {
+    if (n <= 0) {
+        apply(vec, acc)
+    } else {
+        xal_make_nil_vec_loop(al_wrap((n - 1)), cons(None, acc))
+    }
+}
+
+/// Spawn one content-hashing actor per populated bucket.
+// !caps: (!fs-ro !actors !try)
+pub fn xal_spawn_hash_batches(bvec: Val, i: Val, nw: Val, parent: Val) -> Val {
+    if (i >= nw) {
+        None
+    } else {
+        spawn(xal_hash_worker_fn, vec![parent, reverse(al_at(bvec, i))]);
+        xal_spawn_hash_batches(bvec, al_wrap((i + 1)), nw, parent)
+    }
+}
+
+/// Merge a worker's returned (idx, path, size, mtime, hash16) records into the index map.
+pub fn xal_insert_hash_batch(ents: Val, hmap: Val) -> Val {
+    if ents.is_none() {
+        hmap
+    } else {
+        let e = head(ents);
+        xal_insert_hash_batch(tail(ents), map_put(hmap, al_at(e, 0), e))
+    }
+}
+
+/// Collect results from all spawned hashing workers, preserving the first I/O error if any.
+// !caps: !actors
+pub fn xal_recv_hash_batches(rem: Val, hmap: Val, first_err: Val) -> Val {
+    if (rem <= 0) {
+        (hmap, first_err)
+    } else {
+        let res = {
+    let __xar_msg = recv(); // recv-match
+    if (Array.isArray(__xar_msg) && __xar_msg.length === 2 && (__xar_msg[0] === sym("err")) && true) {
+        let msg = __xar_msg[1];
+        cons(None, msg)
+    } else if (Array.isArray(__xar_msg) && __xar_msg.length === 2 && (__xar_msg[0] === sym("ok")) && true) {
+        let items = __xar_msg[1];
+        cons(true, items)
+    } else {
+        None
+    }
+};
+        if al_truthy(head(res)) {
+            xal_recv_hash_batches(al_wrap((rem - 1)), xal_insert_hash_batch(tail(res), hmap), first_err)
+        } else {
+            xal_recv_hash_batches(al_wrap((rem - 1)), hmap, (if al_truthy(first_err) { first_err } else { tail(res) }))
+        }
+    }
+}
+
+/// Reconstruct the manifest-ordered fstats list from the index-keyed hash result map.
+pub fn xal_collect_ordered_fstats(hmap: Val, i: Val, n: Val, acc: Val) -> Val {
+    if (i >= n) {
+        reverse(acc)
+    } else {
+        xal_collect_ordered_fstats(hmap, al_wrap((i + 1)), n, cons(hmap.get(i), acc))
+    }
+}
+
+/// Stat, read, and SHA-256 hash manifest source files sequentially when workers <= 1 or < 8 files.
+// !caps: (!fs-ro !try)
+pub fn xal_hash_seq_fstats(paths: Val, idx: Val, acc: Val) -> Val {
+    if paths.is_none() {
+        (reverse(acc), None)
+    } else {
+        let p = head(paths);
+        let st = sys_stat(p);
+        if st.is_none() {
+            (None, concat("Source file not found: ", p))
+        } else {
+            let sz = head(st);
+            let mt = head(tail(st));
+            let src = xal_read_input(p);
+            if src.is_none() {
+                (None, concat("Cannot read source file: ", p))
+            } else {
+                xal_hash_seq_fstats(tail(paths), al_wrap((idx + 1)), cons(vec![idx, p, sz, mt, xal_hash16(src)], acc))
+            }
+        }
+    }
+}
+
+/// Content-hash all manifest source files (in parallel via actors for >= 8 files) to drive plan and sig caching.
+// !caps: (!fs-ro !actors !try)
+pub fn xal_hash_all_sources(paths: Val, workers: Val) -> Val {
+    let n = xal_list_len(paths);
+    if ((workers <= 1) || (n < 8)) {
+        xal_hash_seq_fstats(paths, 0, None)
+    } else {
+        let nw = xal_min2(workers, n);
+        let bvec = xal_split_batches_loop(paths, 0, nw, xal_make_nil_vec_loop(nw, None));
+        xal_spawn_hash_batches(bvec, 0, nw, self_());
+        let (hmap, err) = xal_recv_hash_batches(nw, HashMap::new(), None);
+        if al_truthy(err) {
+            (None, err)
+        } else {
+            (xal_collect_ordered_fstats(hmap, 0, n, None), None)
+        }
+    }
+}
+
+/// 8a2. Parallel Signature Scanning (workers read their own file path — zero main-heap src garbage!)
+/// Re-read a source file under xa-try and verify its SHA-256 still matches the pre-hashed expected digest (TOCTOU guard).
+// !caps: (!fs-ro !try)
+pub fn xal_read_matching_source(path: Val, expected: Val) -> Val {
+    let source = xal_read_input(path);
+    if (al_truthy(source) && (xal_hash16(source) == expected)) {
+        source
+    } else {
+        None
+    }
+}
+
+/// Re-read a source file without !try and verify its SHA-256 matches the expected digest (TOCTOU guard).
+// !caps: !fs-ro
+pub fn xal_read_matching_source_notry(path: Val, expected: Val) -> Val {
+    let source = xal_read_input_notry(path);
+    if (al_truthy(source) && (xal_hash16(source) == expected)) {
+        source
+    } else {
+        None
+    }
+}
+
+/// Verify a job's source file has not changed and run the signature scanner to build its XSG7 summary.
+// !caps: (!fs-ro !try)
+pub fn xal_scan_matching_source(job: Val) -> Val {
+    let source = xal_read_matching_source(al_at(job, 1), al_at(job, 4));
+    if source.is_none() {
+        None
+    } else {
+        xal_scan_summary(source, al_at(job, 2), al_at(job, 3), al_at(job, 4))
+    }
+}
+
+/// Actor worker loop receiving signature-scan jobs and replying with scanned summaries until nil shutdown.
+// !caps: (!fs-ro !actors !try)
+pub fn xal_scan_worker_loop(parent: Val) -> Val {
+    let cont = {
+    let __xar_msg = recv(); // recv-match
+    match __xar_msg {
+        None => {
+            None
+        }
+        job => {
+            send(parent, vec![sym("ok"), self_(), al_at(job, 0), xal_scan_matching_source(job)]);
+            true
+        }
+    }
+};
+    if al_truthy(cont) {
+        xal_scan_worker_loop(parent)
+    } else {
+        None
+    }
+}
+
+/// Coordinator loop feeding signature-scan misses to workers and collecting indexed scan results.
+// !caps: !actors
+pub fn xal_scan_pool_loop(rem_jobs: Val, pending: Val, res_map: Val) -> Val {
+    if (pending <= 0) {
+        res_map
+    } else {
+        let msg = {
+    let __xar_msg = recv(); // recv-match
+    if (Array.isArray(__xar_msg) && __xar_msg.length === 4 && (__xar_msg[0] === sym("ok")) && true && true && true) {
+        let wpid = __xar_msg[1];
+        let idx = __xar_msg[2];
+        let sum_2 = __xar_msg[3];
+        vec![wpid, idx, sum_2]
+    } else {
+        None
+    }
+};
+        let wpid = al_at(msg, 0);
+        let idx = al_at(msg, 1);
+        let sum_2 = al_at(msg, 2);
+        let nmap = map_put(res_map, idx, sum_2);
+        if rem_jobs.is_none() {
+            send(wpid, None);
+            xal_scan_pool_loop(None, al_wrap((pending - 1)), nmap)
+        } else {
+            send(wpid, head(rem_jobs));
+            xal_scan_pool_loop(tail(rem_jobs), pending, nmap)
+        }
+    }
+}
+
+/// Scan signature-cache misses sequentially when workers <= 1 or only one miss exists.
+// !caps: (!fs-ro !try)
+pub fn xal_run_scan_seq(misses: Val, acc: Val) -> Val {
+    if misses.is_none() {
+        acc
+    } else {
+        let job = head(misses);
+        let sum_2 = xal_scan_matching_source(job);
+        xal_run_scan_seq(tail(misses), map_put(acc, al_at(job, 0), sum_2))
+    }
+}
+
+/// Spawn n actor workers for parallel Lisp signature scanning.
+// !caps: (!fs-ro !actors !try)
+pub fn xal_spawn_scan_workers(parent: Val, n: Val, acc: Val) -> Val {
+    if (n <= 0) {
+        acc
+    } else {
+        xal_spawn_scan_workers(parent, al_wrap((n - 1)), cons(spawn(xal_scan_worker_loop, vec![parent]), acc))
+    }
+}
+
+/// Scan all signature-cache misses either sequentially or via an LPT-sorted actor pool.
+// !caps: (!fs-ro !actors !try)
+pub fn xal_run_scan_misses(misses: Val, workers: Val) -> Val {
+    if misses.is_none() {
+        HashMap::new()
+    } else if ((workers <= 1) || tail(misses).is_none()) {
+        xal_run_scan_seq(misses, HashMap::new())
+    } else {
+        let sorted = xal_sort_vdesc(misses, 2);
+        let nw = xal_min2(workers, xal_list_len(sorted));
+        let pids = xal_spawn_scan_workers(self_(), nw, None);
+        let (rem, pend) = xal_dispatch_init(pids, sorted, 0);
+        xal_scan_pool_loop(rem, pend, HashMap::new())
+    }
+}
+
+/// 8b. Parallel XAO Compilation (sys-exec -> parse XAO1 -> encode XAO6 -> atomic write)
+/// Return the last maxn bytes of compiler stdout/stderr for concise error diagnostics.
+pub fn xal_tail_str(s: Val, maxn: Val) -> Val {
+    let n = s.len();
+    if (n <= maxn) {
+        s
+    } else {
+        (&s[al_wrap((n - maxn))..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    }
+}
+
+/// Map a legacy XAO1 compiler entrypoint name to its direct binary XAO6 counterpart.
+pub fn xal_xao6_entry_name(fn_: Val) -> Val {
+    if (fn_ == "xa-compile-xao") {
+        "xa-compile-xao6"
+    } else if (fn_ == "xa-compile-xao-a64") {
+        "xa-compile-xao6-a64"
+    } else if (fn_ == "xa-compile-stdlib-xao") {
+        "xa-compile-stdlib-xao6"
+    } else if (fn_ == "xa-compile-stdlib-xao-a64") {
+        "xa-compile-stdlib-xao6-a64"
+    } else if (fn_ == "xa-compile-rt-xao") {
+        "xa-compile-rt-xao6"
+    } else if (fn_ == "xa-compile-rt-xao-a64") {
+        "xa-compile-rt-xao6-a64"
+    } else {
+        None
+    }
+}
+
+/// Rewrite a compiler argv list to try the direct binary XAO6 entrypoint when available.
+pub fn xal_xao6_cmd(cmd: Val) -> Val {
+    if (pairp(cmd) && pairp(tail(cmd)) && pairp(tail(tail(cmd))) && (head(tail(cmd)) == "--call")) {
+        let x6 = xal_xao6_entry_name(nth(2, cmd));
+        if al_truthy(x6) {
+            cons(head(cmd), cons("--call", cons(x6, tail(tail(tail(cmd))))))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Detect an 'Unknown exported/--call function' error indicating an older compiler lacking direct XAO6 entrypoints.
+pub fn xal_xao6_missing_err_p(out_s: Val, err_s: Val) -> Val {
+    ((string_find(err_s, "Unknown exported function", 0) >= 0) || ((string_find(out_s, "Unknown exported function", 0) >= 0) || ((string_find(err_s, "Unknown --call function", 0) >= 0) || (string_find(out_s, "Unknown --call function", 0) >= 0))))
+}
+
+/// Execute the compiler to emit an object file, preferring direct XAO6 with automatic fallback to XAO1.
+// !caps: (!io !fs !exec)
+pub fn xal_compile_one_xao_exec(cmd: Val, tmp_xao1: Val) -> Val {
+    let x6_cmd = xal_xao6_cmd(cmd);
+    if x6_cmd.is_none() {
+        sys_exec(append(cmd, vec!["--raw", "--out", tmp_xao1]), "")
+    } else {
+        let r6 = sys_exec(append(x6_cmd, vec!["--raw", "--out", tmp_xao1]), "");
+        let rc6 = head(r6);
+        if (rc6 == 0) {
+            r6
+        } else if al_truthy(xal_xao6_missing_err_p(head(tail(r6)), nth(2, r6))) {
+            sys_unlink(tmp_xao1);
+            sys_exec(append(cmd, vec!["--raw", "--out", tmp_xao1]), "")
+        } else {
+            r6
+        }
+    }
+}
+
+/// Invoke the compiler into a temp file, convert XAO1 to XAO6 if needed, and atomically write an HMAC-signed .xao2.
+// !caps: (!io !fs !exec)
+pub fn xal_compile_one_xao_nt(cmd: Val, out_xao2: Val, label: Val, cache_dir: Val, tag: Val, key: Val, ts: Val) -> Val {
+    let tmp_xao1 = xal_path_join(cache_dir, concat(".tmp_x1_", tag, "_", ts, ".xao"));
+    let res = xal_compile_one_xao_exec(cmd, tmp_xao1);
+    let rc = head(res);
+    let out_s = head(tail(res));
+    let err_s = nth(2, res);
+    if (!(rc == 0)) {
+        sys_unlink(tmp_xao1);
+        bytes_concat(vec!["Compiler failed for ", label, " (rc=", rc.to_string(), "):\nstdout: ", xal_tail_str(out_s, 800), "\nstderr: ", xal_tail_str(err_s, 800)])
+    } else {
+        let st = sys_stat(tmp_xao1);
+        if (st.is_none() || (head(st) <= 0)) {
+            sys_unlink(tmp_xao1);
+            concat("Compiler produced empty .xao for ", label)
+        } else {
+            let raw = read_file(tmp_xao1);
+            sys_unlink(tmp_xao1);
+            if ((raw.len() >= 84) && al_truthy(string_eq_at(raw, 0, "XAO6"))) {
+                if al_truthy(xal_atomic_write_auth_ts(key, raw, out_xao2, 420, tag, ts)) {
+                    None
+                } else {
+                    concat("Failed writing XAO2 for ", label)
+                }
+            } else {
+                let (obj, perr) = xal_parse_xao1(raw);
+                if al_truthy(perr) {
+                    concat("Failed parsing XAO1 for ", label, ": ", perr)
+                } else {
+                    let x2 = xal_encode_xao2(obj);
+                    if al_truthy(xal_atomic_write_auth_ts(key, x2, out_xao2, 420, tag, ts)) {
+                        None
+                    } else {
+                        concat("Failed writing XAO2 for ", label)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Compile one XAO object with a fresh nanosecond timestamp tag.
+// !caps: (!io !fs !exec)
+pub fn xal_compile_one_xao(cmd: Val, out_xao2: Val, label: Val, cache_dir: Val, tag: Val, key: Val) -> Val {
+    xal_compile_one_xao_nt(cmd, out_xao2, label, cache_dir, tag, key, sys_time_ns().to_string())
+}
+
+/// Compile job vec (7 slots): #(kind arg1 arg2 arg3 arg4 out-xao2 sort-size)
+/// Execute an 'iface' job: TOCTOU-verify source, run xa-xao-iface, and atomically write an HMAC-signed .xif file.
+// !caps: (!io !fs !exec)
+pub fn xal_exec_iface_job_nt(job: Val, ts: Val) -> Val {
+    let comp = al_at(job, 1);
+    let src_path = al_at(job, 2);
+    let meta = al_at(job, 4);
+    let out = al_at(job, 5);
+    let cdir = al_at(meta, 0);
+    let idx = al_at(meta, 1);
+    let orig_path = (if (meta.len() > 3) { al_at(meta, 3) } else { src_path });
+    let source = xal_read_matching_source_notry(src_path, al_at(meta, 2));
+    let suffix = concat("i", idx.to_string(), "_", ts, ".aln");
+    let src_tmp = xal_path_join(cdir, concat(".tmp_isrc_", suffix));
+    let out_tmp = xal_path_join(cdir, concat(".tmp_xif_", suffix));
+    if source.is_none() {
+        concat("Source changed during XAO build: ", orig_path)
+    } else {
+        bytes_write_file(source, src_tmp, 420);
+        let res = sys_exec(vec![comp, "--call", "xa-xao-iface", "--aln-file-arg", src_tmp, "--raw", "--out", out_tmp], "");
+        let rc = head(res);
+        sys_unlink(src_tmp);
+        if (!(rc == 0)) {
+            sys_unlink(out_tmp);
+            bytes_concat(vec!["Compiler failed for ", orig_path, " (interface, rc=", rc.to_string(), "):\nstdout: ", xal_tail_str(head(tail(res)), 800), "\nstderr: ", xal_tail_str(nth(2, res), 800)])
+        } else {
+            let st = sys_stat(out_tmp);
+            if (st.is_none() || (head(st) <= 0)) {
+                sys_unlink(out_tmp);
+                concat("Compiler produced empty interface for ", orig_path)
+            } else {
+                let txt = read_file(out_tmp);
+                sys_unlink(out_tmp);
+                if al_truthy(xal_atomic_write_auth_ts(al_at(job, 7), txt, out, 420, concat("xif", idx.to_string()), ts)) {
+                    None
+                } else {
+                    concat("Failed writing interface for ", orig_path)
+                }
+            }
+        }
+    }
+}
+
+/// Execute an 'mexp' job: verify source and HMAC-authenticated macro prelude, run xa-xao-expand-unit, and cache .xme.
+// !caps: (!io !fs !exec)
+pub fn xal_exec_mexp_job_nt(job: Val, ts: Val) -> Val {
+    let comp = al_at(job, 1);
+    let src_path = al_at(job, 2);
+    let pre_path = al_at(job, 3);
+    let meta = al_at(job, 4);
+    let out = al_at(job, 5);
+    let secret = al_at(job, 7);
+    let cdir = al_at(meta, 0);
+    let idx = al_at(meta, 1);
+    let src_h16 = al_at(meta, 2);
+    let src_sha = al_at(meta, 3);
+    let pre_sha = al_at(meta, 4);
+    let comp_key = al_at(meta, 5);
+    let source = xal_read_matching_source_notry(src_path, src_h16);
+    let pre_src = xal_read_authentic_notry(secret, pre_path);
+    let suffix = concat("m", idx.to_string(), "_", ts, ".aln");
+    let src_tmp = xal_path_join(cdir, concat(".tmp_msrc_", suffix));
+    let pre_tmp = xal_path_join(cdir, concat(".tmp_mpre_", suffix));
+    let out_tmp = xal_path_join(cdir, concat(".tmp_xme_", suffix));
+    if (source.is_none() || (!(xal_sha256_hex(source) == src_sha))) {
+        concat("Source changed during XAO build: ", src_path)
+    } else if (pre_src.is_none() || (!(xal_sha256_multi_hex(vec![comp_key, "xmac2", pre_src]) == pre_sha))) {
+        concat("Macro prelude authentication failed: ", pre_path)
+    } else {
+        bytes_write_file(source, src_tmp, 420);
+        bytes_write_file(pre_src, pre_tmp, 420);
+        let res = sys_exec(vec![comp, "--call", "xa-xao-expand-unit", "--aln-file-arg", src_tmp, "--aln-file-arg", pre_tmp, "--arg", idx.to_string(), "--format-program", "--out", out_tmp], "");
+        let rc = head(res);
+        sys_unlink(src_tmp);
+        sys_unlink(pre_tmp);
+        if (!(rc == 0)) {
+            sys_unlink(out_tmp);
+            bytes_concat(vec!["Compiler failed for ", src_path, " (macro expansion, rc=", rc.to_string(), "):\nstdout: ", xal_tail_str(head(tail(res)), 800), "\nstderr: ", xal_tail_str(nth(2, res), 800)])
+        } else {
+            let st = sys_stat(out_tmp);
+            if (st.is_none() || (head(st) < 0)) {
+                sys_unlink(out_tmp);
+                concat("Compiler produced no macro expansion output for ", src_path)
+            } else {
+                let txt = (if (head(st) == 0) { "" } else { read_file(out_tmp) });
+                sys_unlink(out_tmp);
+                if al_truthy(xal_atomic_write_auth_ts(secret, txt, out, 420, concat("xme", idx.to_string()), ts)) {
+                    None
+                } else {
+                    concat("Failed writing macro expansion for ", src_path)
+                }
+            }
+        }
+    }
+}
+
+/// Execute a base (_runtime/_stdlib) or user-unit XAO compilation job with TOCTOU-checked temp inputs.
+// !caps: (!io !fs !exec)
+pub fn xal_exec_compile_job_xao_nt(job: Val, ts: Val) -> Val {
+    let kind = al_at(job, 0);
+    let comp = al_at(job, 1);
+    let out_xao2 = al_at(job, 5);
+    if al_eq(kind, sym("base")) {
+        let call_fn = al_at(job, 2);
+        let label = al_at(job, 3);
+        let cdir = al_at(job, 4);
+        xal_compile_one_xao_nt(vec![comp, "--call", call_fn], out_xao2, label, cdir, label, al_at(job, 7), ts)
+    } else {
+        let src_path = al_at(job, 2);
+        let obj_id = al_at(job, 3);
+        let meta = al_at(job, 4);
+        let stem = al_at(meta, 0);
+        let ext_b = al_at(meta, 1);
+        let cdir = al_at(meta, 2);
+        let idx = al_at(meta, 3);
+        let orig_path = (if (meta.len() > 5) { al_at(meta, 5) } else { src_path });
+        let is_a64 = (if (meta.len() > 6) { al_at(meta, 6) } else { None });
+        let call_fn = (if al_truthy(is_a64) { "xa-compile-xao-a64" } else { "xa-compile-xao" });
+        let source = xal_read_matching_source_notry(src_path, al_at(meta, 4));
+        let tag = concat("u", idx.to_string());
+        let suffix = concat(tag, "_", ts, "_", obj_id, stem, ".aln");
+        let ext_tmp = xal_path_join(cdir, concat(".tmp_ext_", suffix));
+        let src_tmp = xal_path_join(cdir, concat(".tmp_source_", suffix));
+        if source.is_none() {
+            concat("Source changed during XAO build: ", orig_path)
+        } else {
+            bytes_write_file(ext_b, ext_tmp, 420);
+            bytes_write_file(source, src_tmp, 420);
+            let err = xal_compile_one_xao_nt(vec![comp, "--call", call_fn, "--aln-file-arg", src_tmp, "--arg", obj_id, "--aln-file-arg", ext_tmp], out_xao2, concat(stem, " (", orig_path, ")"), cdir, tag, al_at(job, 7), ts);
+            sys_unlink(ext_tmp);
+            sys_unlink(src_tmp);
+            err
+        }
+    }
+}
+
+/// Unlink any leftover temporary data or .mac sidecar files from an aborted atomic cache write.
+// !caps: !fs
+pub fn xal_cleanup_atomic_tmps(out_path: Val, tag: Val, ts: Val) -> Val {
+    let dir = xal_path_dirname(out_path);
+    let base = xal_path_basename(out_path);
+    let mpath = xal_mac_path(out_path);
+    let mdir = xal_path_dirname(mpath);
+    let mbase = xal_path_basename(mpath);
+    sys_unlink(xal_path_join(dir, concat(".tmp_", tag, "_", ts, "_", base)));
+    sys_unlink(xal_path_join(mdir, concat(".tmp_", tag, "m_", ts, "_", mbase)));
+    None
+}
+
+/// Clean up all temporary input/output/atomic files created by a failed or aborted compile/iface/mexp job.
+// !caps: !fs
+pub fn xal_cleanup_job_tmps(job: Val, ts: Val) -> Val {
+    let kind = al_at(job, 0);
+    let out = al_at(job, 5);
+    if al_eq(kind, sym("iface")) {
+        let meta = al_at(job, 4);
+        let cdir = al_at(meta, 0);
+        let idx = al_at(meta, 1);
+        let suffix = concat("i", idx.to_string(), "_", ts, ".aln");
+        sys_unlink(xal_path_join(cdir, concat(".tmp_isrc_", suffix)));
+        sys_unlink(xal_path_join(cdir, concat(".tmp_xif_", suffix)));
+        xal_cleanup_atomic_tmps(out, concat("xif", idx.to_string()), ts)
+    } else if al_eq(kind, sym("mexp")) {
+        let meta = al_at(job, 4);
+        let cdir = al_at(meta, 0);
+        let idx = al_at(meta, 1);
+        let suffix = concat("m", idx.to_string(), "_", ts, ".aln");
+        sys_unlink(xal_path_join(cdir, concat(".tmp_msrc_", suffix)));
+        sys_unlink(xal_path_join(cdir, concat(".tmp_mpre_", suffix)));
+        sys_unlink(xal_path_join(cdir, concat(".tmp_xme_", suffix)));
+        xal_cleanup_atomic_tmps(out, concat("xme", idx.to_string()), ts)
+    } else if al_eq(kind, sym("base")) {
+        let label = al_at(job, 3);
+        let cdir = al_at(job, 4);
+        sys_unlink(xal_path_join(cdir, concat(".tmp_x1_", label, "_", ts, ".xao")));
+        xal_cleanup_atomic_tmps(out, label, ts)
+    } else {
+        let obj_id = al_at(job, 3);
+        let meta = al_at(job, 4);
+        let stem = al_at(meta, 0);
+        let cdir = al_at(meta, 2);
+        let idx = al_at(meta, 3);
+        let tag = concat("u", idx.to_string());
+        let suffix = concat(tag, "_", ts, "_", obj_id, stem, ".aln");
+        sys_unlink(xal_path_join(cdir, concat(".tmp_ext_", suffix)));
+        sys_unlink(xal_path_join(cdir, concat(".tmp_source_", suffix)));
+        sys_unlink(xal_path_join(cdir, concat(".tmp_x1_", tag, "_", ts, ".xao")));
+        xal_cleanup_atomic_tmps(out, tag, ts)
+    }
+}
+
+/// Dispatch a tagged compile job ('iface, 'mexp, 'base, or 'user) without !try.
+// !caps: (!io !fs !exec)
+pub fn xal_exec_compile_job_nt(job: Val, ts: Val) -> Val {
+    if al_eq(al_at(job, 0), sym("iface")) {
+        xal_exec_iface_job_nt(job, ts)
+    } else if al_eq(al_at(job, 0), sym("mexp")) {
+        xal_exec_mexp_job_nt(job, ts)
+    } else {
+        xal_exec_compile_job_xao_nt(job, ts)
+    }
+}
+
+/// Run a compile job under xa-try, cleaning up all temporary files if an exception occurs.
+// !caps: (!io !fs !exec !try)
+pub fn xal_exec_compile_job(job: Val) -> Val {
+    let ts = sys_time_ns().to_string();
+    let tr = xa_try((|| {
+    xal_exec_compile_job_nt(job, ts)
+}));
+    if al_eq(al_at(tr, 0), sym("ok")) {
+        al_at(tr, 1)
+    } else {
+        xal_cleanup_job_tmps(job, ts);
+        al_at(tr, 1)
+    }
+}
+
+/// Actor worker loop executing compile/iface/mexp jobs under xa-try and reporting ok/err until nil shutdown.
+// !caps: (!io !fs !exec !actors !try)
+pub fn xal_comp_worker_loop(parent: Val) -> Val {
+    let cont = {
+    let __xar_msg = recv(); // recv-match
+    match __xar_msg {
+        None => {
+            None
+        }
+        job => {
+            let ts = sys_time_ns().to_string();
+            let tr = xa_try((|| {
+    xal_exec_compile_job_nt(job, ts)
+}));
+            let err = (if al_eq(al_at(tr, 0), sym("ok")) { al_at(tr, 1) } else { {
+    xal_cleanup_job_tmps(job, ts);
+    al_at(tr, 1)
+} });
+            if al_truthy(err) {
+                send(parent, vec![sym("err"), self_(), err]);
+            } else {
+                send(parent, vec![sym("ok"), self_(), None]);
+            }
+            true
+        }
+    }
+};
+    if al_truthy(cont) {
+        xal_comp_worker_loop(parent)
+    } else {
+        None
+    }
+}
+
+/// Coordinator loop feeding compile jobs to workers and stopping dispatch on the first error while draining in-flight jobs.
+// !caps: !actors
+pub fn xal_comp_pool_loop(rem_jobs: Val, pending: Val, first_err: Val) -> Val {
+    if (pending <= 0) {
+        first_err
+    } else {
+        let msg = {
+    let __xar_msg = recv(); // recv-match
+    if (Array.isArray(__xar_msg) && __xar_msg.length === 3 && (__xar_msg[0] === sym("err")) && true && true) {
+        let wpid = __xar_msg[1];
+        let err = __xar_msg[2];
+        cons(wpid, err)
+    } else if (Array.isArray(__xar_msg) && __xar_msg.length === 3 && (__xar_msg[0] === sym("ok")) && true && true) {
+        let wpid = __xar_msg[1];
+        let _ok = __xar_msg[2];
+        cons(wpid, None)
+    } else {
+        None
+    }
+};
+        let wpid = head(msg);
+        let nerr = (if (al_truthy(tail(msg)) && first_err.is_none()) { tail(msg) } else { first_err });
+        if (rem_jobs.is_none() || al_truthy(nerr)) {
+            send(wpid, None);
+            xal_comp_pool_loop(rem_jobs, al_wrap((pending - 1)), nerr)
+        } else {
+            send(wpid, head(rem_jobs));
+            xal_comp_pool_loop(tail(rem_jobs), pending, nerr)
+        }
+    }
+}
+
+/// Execute compile jobs sequentially, stopping on the first error.
+// !caps: (!io !fs !exec !try)
+pub fn xal_run_compile_seq(jobs: Val) -> Val {
+    if jobs.is_none() {
+        None
+    } else {
+        let err = xal_exec_compile_job(head(jobs));
+        if al_truthy(err) {
+            err
+        } else {
+            xal_run_compile_seq(tail(jobs))
+        }
+    }
+}
+
+/// Spawn n actor workers for parallel XAO/interface/macro-expansion compilation.
+// !caps: (!io !fs !exec !actors !try)
+pub fn xal_spawn_comp_workers(parent: Val, n: Val, acc: Val) -> Val {
+    if (n <= 0) {
+        acc
+    } else {
+        xal_spawn_comp_workers(parent, al_wrap((n - 1)), cons(spawn(xal_comp_worker_loop, vec![parent]), acc))
+    }
+}
+
+/// Run compile jobs sequentially or across an LPT-sorted multicore actor pool.
+// !caps: (!io !fs !exec !actors !try)
+pub fn xal_run_compile_jobs(jobs: Val, workers: Val) -> Val {
+    if jobs.is_none() {
+        None
+    } else if ((workers <= 1) || tail(jobs).is_none()) {
+        xal_run_compile_seq(jobs)
+    } else {
+        let sorted = xal_sort_vdesc(jobs, 6);
+        let nw = xal_min2(workers, xal_list_len(sorted));
+        let pids = xal_spawn_comp_workers(self_(), nw, None);
+        let (rem, pend) = xal_dispatch_init(pids, sorted, 0);
+        xal_comp_pool_loop(rem, pend, None)
+    }
+}
+
+/// 8c. Fast Zero-Copy Direct XAO2 Loading (O(1) per file, zero actor msg copy overhead!)
+/// Decode cached objects in manifest order, reusing the authenticated bytes when a plan hit supplied them.
+// !caps: (!fs-ro !try)
+pub fn xal_load_xao2_seq(key: Val, paths: Val, verified_raws: Val, acc: Val) -> Val {
+    if paths.is_none() {
+        (reverse(acc), None)
+    } else {
+        let (obj, err) = (if al_truthy(verified_raws) { xal_decode_xao2(head(verified_raws)) } else { xal_load_xao2_file(key, head(paths)) });
+        if al_truthy(err) {
+            (None, err)
+        } else {
+            xal_load_xao2_seq(key, tail(paths), tail(verified_raws), cons(obj, acc))
+        }
+    }
+}
+
+/// Manifest-level content-verified plan key: hashes comp-key + every (path, src-hash16)
+/// Return the default x86-64 binary plan cache filename (_plan_v2.bin).
+pub fn xal_plan_file_name() -> Val {
+    "_plan_v2.bin"
+}
+
+/// Return the default x86-64 binary signature cache filename (_sigs_v6.bin).
+pub fn xal_sig_file_name() -> Val {
+    "_sigs_v6.bin"
+}
+
+/// Return the target-qualified binary plan cache filename so x86-64 and AArch64 caches stay isolated.
+pub fn xal_plan_file_name_for(target: Val) -> Val {
+    if (target.is_none() || (target == "x86_64-linux")) {
+        "_plan_v2.bin"
+    } else {
+        concat("_plan_v2_", target, ".bin")
+    }
+}
+
+/// Return the target-qualified binary signature cache filename for the active target architecture.
+pub fn xal_sig_file_name_for(target: Val) -> Val {
+    if (target.is_none() || (target == "x86_64-linux")) {
+        "_sigs_v6.bin"
+    } else {
+        concat("_sigs_v6_", target, ".bin")
+    }
+}
+
+/// Derive the compiler coherence key by SHA-256 hashing the format tag, target, and exact compiler binary bytes.
+pub fn xal_compiler_cache_key(target: Val, comp_bytes: Val) -> Val {
+    xal_hash16_multi(vec!["private-xao-v6", target, comp_bytes])
+}
+
+/// Accumulate (path, src-hash16) pairs from fstats into a multi-part manifest content hash.
+pub fn xal_manifest_key_loop(fstats: Val, acc: Val) -> Val {
+    if fstats.is_none() {
+        xal_hash16_multi(reverse(acc))
+    } else {
+        let fs = head(fstats);
+        xal_manifest_key_loop(tail(fstats), cons(al_at(fs, 4), cons(al_at(fs, 1), acc)))
+    }
+}
+
+/// Compute the XPL2 manifest-level cache key over the compiler key and every source path and content hash.
+pub fn xal_manifest_key(comp_key: Val, fstats: Val) -> Val {
+    xal_manifest_key_loop(fstats, vec!["xpl2", comp_key])
+}
+
+/// Binary Plan Cache (_plan_v2.bin, magic "XPL2")
+/// Pack a list of strings as u32-length-prefixed binary records for the XPL2 plan file.
+pub fn xal_pack_str_list(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        bytes_concat(reverse(acc))
+    } else {
+        let s = head(xs);
+        xal_pack_str_list(tail(xs), cons(s, cons(bytes_u32(s.len()), acc)))
+    }
+}
+
+/// Atomically write and HMAC-sign the XPL2 manifest plan cache (_plan_v2*.bin).
+// !caps: (!io !fs)
+pub fn xal_save_plan(key: Val, plan_path: Val, mkey: Val, include_stdlib: Val, all_x2_paths: Val) -> Val {
+    let hdr = vec![bytes_u32(xal_list_len(all_x2_paths)), bytes_u32((if al_truthy(include_stdlib) { 1 } else { 0 })), mkey, "XPL2"];
+    let blob = xal_pack_str_list(all_x2_paths, hdr);
+    xal_atomic_write_auth(key, blob, plan_path, 420, "plan")
+}
+
+/// Check whether a decoded cache path string contains an embedded NUL byte.
+pub fn xal_has_nul_p(s: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        None
+    } else if (al_at(s, i) == 0) {
+        true
+    } else {
+        xal_has_nul_p(s, al_wrap((i + 1)), n)
+    }
+}
+
+/// Reject empty, '.', or '..' path segments when validating paths stored in the plan cache.
+pub fn xal_bad_rel_segs_p(s: Val, i: Val, n: Val, seg_start: Val) -> Val {
+    if (i >= n) {
+        let seg = (&s[seg_start..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+        ((seg.len() == 0) || ((seg == ".") || (seg == "..")))
+    } else if (al_at(s, i) == 47) {
+        let seg = (&s[seg_start..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+        if ((seg.len() == 0) || (seg == ".") || (seg == "..")) {
+            true
+        } else {
+            xal_bad_rel_segs_p(s, al_wrap((i + 1)), n, al_wrap((i + 1)))
+        }
+    } else {
+        xal_bad_rel_segs_p(s, al_wrap((i + 1)), n, seg_start)
+    }
+}
+
+/// Verify every path decoded from _plan_v2.bin stays directly inside cache-dir with no traversal or NUL bytes.
+pub fn xal_valid_plan_path_p(p: Val, cache_dir: Val) -> Val {
+    let pn = p.len();
+    if ((pn == 0) || al_truthy(xal_has_nul_p(p, 0, pn))) {
+        None
+    } else {
+        let is_dot = ((cache_dir.len() == 0) || (cache_dir == "."));
+        let pfx = (if al_truthy(is_dot) { "" } else { (if (al_at(cache_dir, al_wrap((cache_dir.len() - 1))) == 47) { cache_dir } else { concat(cache_dir, "/") }) });
+        let plen = pfx.len();
+        if al_truthy(is_dot) {
+            ((!(al_at(p, 0) == 47)) && (!(al_truthy(xal_bad_rel_segs_p(p, 0, pn, 0)))))
+        } else {
+            (if (pn > plen) { (if al_truthy(string_eq_at(p, 0, pfx)) { {
+    let rel = (&p[plen..pn] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+    ((string_find(rel, "/", 0) < 0) && (!(al_truthy(xal_bad_rel_segs_p(rel, 0, rel.len(), 0)))))
+} } else { None }) } else { None })
+        }
+    }
+}
+
+/// Decode and path-validate all .xao2 paths from an XPL2 plan blob, reporting a miss if any file is absent.
+// !caps: !fs-ro
+pub fn xal_dec_plan_paths(buf: Val, pos: Val, n: Val, rem: Val, cache_dir: Val, acc: Val) -> Val {
+    if (rem <= 0) {
+        if (pos == n) {
+            (reverse(acc), true)
+        } else {
+            panic!("{}", "Trailing bytes in _plan_v2.bin");
+        }
+    } else if (pos >= n) {
+        panic!("{}", "Truncated _plan_v2.bin");
+    } else {
+        let (p, np) = xal_read_str_at(buf, pos);
+        if (!(al_truthy(xal_valid_plan_path_p(p, cache_dir)))) {
+            panic!("{}", concat("Unsafe path in _plan_v2.bin: ", p));
+        } else if sys_stat(p).is_none() {
+            (None, None)
+        } else {
+            xal_dec_plan_paths(buf, np, n, al_wrap((rem - 1)), cache_dir, cons(p, acc))
+        }
+    }
+}
+
+/// Authenticate _plan_v2.bin, match its manifest key, and verify every referenced .xao2 artifact passes HMAC verification.
+// !caps: (!fs-ro !try)
+pub fn xal_try_load_plan(key: Val, plan_path: Val, mkey: Val, cache_dir: Val) -> Val {
+    let buf = xal_read_authentic(key, plan_path);
+    if buf.is_none() {
+        (None, None, None, None)
+    } else if (buf.len() < 76) {
+        panic!("{}", "Truncated _plan_v2.bin header");
+    } else {
+        let st = None;
+        if ((buf.len() < 76) || (!(al_truthy(string_eq_at(buf, 0, "XPL2"))))) {
+            panic!("{}", "Invalid _plan_v2.bin header");
+        } else if (!(al_truthy(string_eq_at(buf, 4, mkey)))) {
+            (None, None, None, None)
+        } else {
+            let inc_std = (!(xal_read_u32_at(buf, 68) == 0));
+            let cnt = xal_read_u32_at(buf, 72);
+            if ((cnt < 0) || (cnt > 1000000)) {
+                panic!("{}", "Invalid _plan_v2.bin entry count");
+            } else {
+                let (paths, ok) = xal_dec_plan_paths(buf, 76, buf.len(), cnt, cache_dir, None);
+                if (!al_truthy(ok)) {
+                    (None, None, None, None)
+                } else {
+                    let (raws, authentic) = xal_read_plan_objects(key, paths, None);
+                    if al_truthy(authentic) {
+                        (true, inc_std, paths, raws)
+                    } else {
+                        (None, None, None, None)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Stage 1 helper: check precomputed (idx, read-path, sz, mt, h16) against sig cache keyed by orig-path
+pub fn xal_prep_sources(orig_paths: Val, fstats: Val, sig_cache: Val, hashes_rev: Val, sizes_rev: Val, hits_map: Val, misses_rev: Val) -> Val {
+    if fstats.is_none() {
+        vec![reverse(hashes_rev), reverse(sizes_rev), hits_map, reverse(misses_rev)]
+    } else {
+        let orig_p = head(orig_paths);
+        let fs = head(fstats);
+        let idx = al_at(fs, 0);
+        let read_p = al_at(fs, 1);
+        let sz = al_at(fs, 2);
+        let mt = al_at(fs, 3);
+        let h16 = al_at(fs, 4);
+        let ent = sig_cache.get(orig_p);
+        if (al_truthy(ent) && (al_at(ent, 0) == sz) && (al_at(ent, 1) == mt) && (al_at(ent, 2) == h16)) {
+            xal_prep_sources(tail(orig_paths), tail(fstats), sig_cache, cons(h16, hashes_rev), cons(sz, sizes_rev), map_put(hits_map, idx, ent), misses_rev)
+        } else {
+            xal_prep_sources(tail(orig_paths), tail(fstats), sig_cache, cons(h16, hashes_rev), cons(sz, sizes_rev), hits_map, cons(vec![idx, read_p, sz, mt, h16, orig_p], misses_rev))
+        }
+    }
+}
+
+/// Split manifest sources into signature-cache hits and scan misses using size, mtime, and SHA-256 hash16.
+pub fn xal_prep_all_sources(orig_paths: Val, fstats: Val, sig_cache: Val) -> Val {
+    let r = xal_prep_sources(orig_paths, fstats, sig_cache, None, None, HashMap::new(), None);
+    (al_at(r, 0), al_at(r, 1), al_at(r, 2), al_at(r, 3))
+}
+
+/// Combine signature-cache hits and newly scanned summaries in manifest order, updating the sig cache and stdlib flag.
+pub fn xal_merge_summaries(paths: Val, idx: Val, hit_map: Val, miss_map: Val, sig_cache: Val, sums_rev: Val, has_std: Val) -> Val {
+    if paths.is_none() {
+        vec![reverse(sums_rev), sig_cache, has_std]
+    } else {
+        let p = head(paths);
+        let h = hit_map.get(idx);
+        let sum_2 = (if al_truthy(h) { h } else { miss_map.get(idx) });
+        let ncache = (if al_truthy(h) { sig_cache } else { map_put(sig_cache, p, sum_2) });
+        let nhstd = (if al_truthy(has_std) { has_std } else { al_at(sum_2, 3) });
+        xal_merge_summaries(tail(paths), al_wrap((idx + 1)), hit_map, miss_map, ncache, cons(sum_2, sums_rev), nhstd)
+    }
+}
+
+/// Merge all unit signature summaries and detect whether any user file defines xa-std-parse-lisp.
+pub fn xal_merge_all_summaries(paths: Val, hit_map: Val, miss_map: Val, sig_cache: Val) -> Val {
+    let r = xal_merge_summaries(paths, 0, hit_map, miss_map, sig_cache, None, None);
+    (al_at(r, 0), al_at(r, 1), al_at(r, 2))
+}
+
+/// Return the first source path whose parallel signature scan failed (e.g., source modified mid-build), or nil.
+pub fn xal_first_missing_scan(jobs: Val, scans: Val) -> Val {
+    if jobs.is_none() {
+        None
+    } else {
+        let job = head(jobs);
+        if al_truthy(scans.get(al_at(job, 0))) {
+            xal_first_missing_scan(tail(jobs), scans)
+        } else if (job.len() > 5) {
+            al_at(job, 5)
+        } else {
+            al_at(job, 1)
+        }
+    }
+}
+
+/// Advance past one packed EXPORT closure or cstring field (either local u32 offset or length-prefixed symbol).
+pub fn xal_skip_exp_field(ebin: Val, pos: Val) -> Val {
+    let off = xal_read_u32_at(ebin, pos);
+    if (off == 4294967295) {
+        let slen = xal_read_u32_at(ebin, al_wrap((pos + 4)));
+        xal_check_range(ebin, al_wrap((pos + 8)), slen, "export field");
+        al_wrap((pos + al_wrap((8 + slen))))
+    } else {
+        al_wrap((pos + 4))
+    }
+}
+
+/// Seed the global function-arity map from the compiled _stdlib .xao2 object's packed EXPORT table.
+// !unique: gmap: !map, -> !map
+pub fn xal_seed_stdlib_sigs(ebin: Val, pos: Val, n: Val, gmap: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    if (pos >= n) {
+        gmap
+    } else {
+        let (fn_, p1) = xal_read_str_at(ebin, pos);
+        let p2 = xal_skip_exp_field(ebin, p1);
+        let p3 = xal_skip_exp_field(ebin, p2);
+        let ar = xal_u32_to_i32(xal_read_u32_at(ebin, p3));
+        xal_seed_stdlib_sigs(ebin, al_wrap((p3 + 4)), n, map_put(gmap, string_downcase(fn_), ar))
+    }
+}
+
+/// Merge one unit's ordered public definitions into global arity, uniqueness, and capability maps (last-def-wins).
+pub fn xal_merge_top_ord_bin(tbin: Val, pos: Val, n: Val, gmap: Val, umap: Val, cmap: Val) -> Val {
+    if (pos >= n) {
+        (gmap, umap, cmap)
+    } else {
+        let (nm, p1) = xal_read_str_at(tbin, pos);
+        let ar = xal_u32_to_i32(xal_read_u32_at(tbin, p1));
+        xal_merge_top_ord_bin(tbin, al_wrap((p1 + 4)), n, map_put(gmap, nm, ar), (if umap.contains_key(nm) { map_del(umap, nm) } else { umap }), (if cmap.contains_key(nm) { map_del(cmap, nm) } else { cmap }))
+    }
+}
+
+/// Fold every unit's packed public definitions, !unique masks, and capability masks into the global signature maps.
+pub fn xal_merge_all_sigs_loop(sums: Val, gmap: Val, umap: Val, cmap: Val) -> Val {
+    if sums.is_none() {
+        (gmap, umap, cmap)
+    } else {
+        let sum_2 = head(sums);
+        let tbin = al_at(sum_2, 4);
+        let ubin = al_at(sum_2, 8);
+        let cpbin = al_at(sum_2, 9);
+        let (gm1, um1, cm1) = xal_merge_top_ord_bin(tbin, 0, tbin.len(), gmap, umap, cmap);
+        let um2 = (if (ubin.len() == 0) { um1 } else { xal_unpack_u64_map_loop(ubin, 0, ubin.len(), um1) });
+        let cm2 = (if (cpbin.len() == 0) { cm1 } else { xal_unpack_u64_map_loop(cpbin, 0, cpbin.len(), cm1) });
+        xal_merge_all_sigs_loop(tail(sums), gm1, um2, cm2)
+    }
+}
+
+/// Build the merged cross-unit global arity, uniqueness, and capability maps from all unit summaries.
+pub fn xal_merge_all_sigs(sums: Val, gmap: Val, umap: Val, cmap: Val) -> Val {
+    xal_merge_all_sigs_loop(sums, gmap, umap, cmap)
+}
+
+/// Encode an extern signature entry as arity, (arity . umask), or (arity umask . cmask) depending on nonzero masks.
+pub fn xal_ext_sig_val(sym_2: Val, ar: Val, umap: Val, cmap: Val) -> Val {
+    let um = {
+    let u = umap.get(sym_2);
+    if (al_truthy(u) && (u > 0)) {
+        u
+    } else {
+        0
+    }
+};
+    let cm = {
+    let c = cmap.get(sym_2);
+    if (al_truthy(c) && (c > 0)) {
+        c
+    } else {
+        0
+    }
+};
+    if (cm > 0) {
+        cons(ar, cons(um, cm))
+    } else if (um > 0) {
+        cons(ar, um)
+    } else {
+        ar
+    }
+}
+
+/// Resolve a unit's external candidate symbols against global signature maps into an externs alist.
+pub fn xal_collect_externs_bin(cbin: Val, pos: Val, n: Val, gmap: Val, umap: Val, cmap: Val, acc: Val) -> Val {
+    if (pos >= n) {
+        acc
+    } else {
+        let (sym_2, npos) = xal_read_str_at(cbin, pos);
+        let v = gmap.get(sym_2);
+        if al_truthy(v) {
+            xal_collect_externs_bin(cbin, npos, n, gmap, umap, cmap, cons(cons(sym_2, xal_ext_sig_val(sym_2, v, umap, cmap)), acc))
+        } else {
+            xal_collect_externs_bin(cbin, npos, n, gmap, umap, cmap, acc)
+        }
+    }
+}
+
+/// Check whether any manifest unit declares external (import ...) dependencies.
+pub fn xal_any_imports_p(sums: Val) -> Val {
+    if sums.is_none() {
+        None
+    } else if ((al_at(head(sums), 6)).len() > 0) {
+        true
+    } else {
+        xal_any_imports_p(tail(sums))
+    }
+}
+
+/// Index '<module>/<fn>' global definitions by module prefix for fast import extern expansion.
+pub fn xal_build_mod_sig_map_loop(keys: Val, gmap: Val, umap: Val, cmap: Val, msm: Val) -> Val {
+    if keys.is_none() {
+        msm
+    } else {
+        let k = head(keys);
+        let sl = string_find(k, "/", 0);
+        if (sl <= 0) {
+            xal_build_mod_sig_map_loop(tail(keys), gmap, umap, cmap, msm)
+        } else {
+            let mname = (&k[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+            let ent = cons(k, xal_ext_sig_val(k, gmap.get(k), umap, cmap));
+            let cur = msm.get(mname);
+            xal_build_mod_sig_map_loop(tail(keys), gmap, umap, cmap, map_put(msm, mname, cons(ent, cur)))
+        }
+    }
+}
+
+/// Build the module->signatures index when at least one unit uses (import ...).
+pub fn xal_build_mod_sig_map(sums: Val, gmap: Val, umap: Val, cmap: Val) -> Val {
+    if al_truthy(xal_any_imports_p(sums)) {
+        xal_build_mod_sig_map_loop(map_keys(gmap), gmap, umap, cmap, HashMap::new())
+    } else {
+        HashMap::new()
+    }
+}
+
+/// Build a set of a unit's own public definition names so imported module signatures never shadow self definitions.
+// !unique: acc: !map, -> !map
+pub fn xal_collect_tbin_set(tbin: Val, pos: Val, n: Val, acc: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    if (pos >= n) {
+        acc
+    } else {
+        let (nm, p1) = xal_read_str_at(tbin, pos);
+        xal_collect_tbin_set(tbin, al_wrap((p1 + 4)), n, map_put(acc, nm, true))
+    }
+}
+
+/// Resolve a unit's candidate symbol references into a deduplicated externs HAMT map.
+// !unique: acc: !map, -> !map
+pub fn xal_collect_externs_map(cbin: Val, pos: Val, n: Val, gmap: Val, umap: Val, cmap: Val, acc: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    if (pos >= n) {
+        acc
+    } else {
+        let (sym_2, npos) = xal_read_str_at(cbin, pos);
+        let v = gmap.get(sym_2);
+        if al_truthy(v) {
+            xal_collect_externs_map(cbin, npos, n, gmap, umap, cmap, map_put(acc, sym_2, xal_ext_sig_val(sym_2, v, umap, cmap)))
+        } else {
+            xal_collect_externs_map(cbin, npos, n, gmap, umap, cmap, acc)
+        }
+    }
+}
+
+/// Add an imported module's exported signatures to a unit's externs map, skipping names defined by the unit itself.
+// !unique: acc: !map, -> !map
+pub fn xal_add_mod_sigs(ents: Val, self_sigs: Val, acc: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    if ents.is_none() {
+        acc
+    } else {
+        let e = head(ents);
+        let k = head(e);
+        if self_sigs.contains_key(k) {
+            xal_add_mod_sigs(tail(ents), self_sigs, acc)
+        } else {
+            xal_add_mod_sigs(tail(ents), self_sigs, map_put(acc, k, tail(e)))
+        }
+    }
+}
+
+/// Expand all (import <mod>) declarations in a unit into its externs map.
+// !unique: acc: !map, -> !map
+pub fn xal_collect_import_externs(ibin: Val, pos: Val, n: Val, mod_sig_map: Val, self_sigs: Val, acc: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    if (pos >= n) {
+        acc
+    } else {
+        let (imp_mod, npos) = xal_read_str_at(ibin, pos);
+        let ents = mod_sig_map.get(imp_mod);
+        xal_collect_import_externs(ibin, npos, n, mod_sig_map, self_sigs, xal_add_mod_sigs(ents, self_sigs, acc))
+    }
+}
+
+/// Convert a HAMT map into an association list over the given key list.
+pub fn xal_map_to_alist(keys: Val, mp: Val, acc: Val) -> Val {
+    if keys.is_none() {
+        acc
+    } else {
+        let k = head(keys);
+        xal_map_to_alist(tail(keys), mp, cons(cons(k, mp.get(k)), acc))
+    }
+}
+
+/// The compiler itself derives each module's interface (`xa-xao-iface`, run once
+/// per distinct source+compiler and cached as an authenticated xif_<key>.xif
+/// file). Line protocol: "XIF1" / "T trig..." / "M <meta>" / "S <name> <ar> <stub>".
+/// A dependent module receives (xif-meta ..)/(xif-sig ..) items for exactly the
+/// sibling names it references; they are part of its object cache key, so a
+/// changed interface recompiles precisely the dependents that use it.
+/// Find the offset of the next LF byte or end-of-text in an XIF1 interface buffer.
+pub fn xal_xif_line_end(text: Val, pos: Val, n: Val) -> Val {
+    let nl = string_find(text, "\n", pos);
+    if (nl < 0) {
+        n
+    } else {
+        nl
+    }
+}
+
+/// Split an XIF1 'T' trigger line on ASCII spaces into a list of trigger symbol names.
+pub fn xal_xif_split_sp(s: Val, i: Val, n: Val, start: Val, acc: Val) -> Val {
+    if (i >= n) {
+        reverse((if (start < n) { cons((&s[start..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc) } else { acc }))
+    } else if (al_at(s, i) == 32) {
+        xal_xif_split_sp(s, al_wrap((i + 1)), n, al_wrap((i + 1)), (if (start < i) { cons((&s[start..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc) } else { acc }))
+    } else {
+        xal_xif_split_sp(s, al_wrap((i + 1)), n, start, acc)
+    }
+}
+
+/// S line body "name arity stub": returns (vec name arity stub-text) or nil
+pub fn xal_xif_parse_sig(body: Val) -> Val {
+    let n = body.len();
+    let s1 = string_find(body, " ", 0);
+    if (s1 <= 0) {
+        None
+    } else {
+        let s2 = string_find(body, " ", al_wrap((s1 + 1)));
+        if (s2 <= al_wrap((s1 + 1))) {
+            None
+        } else if (!(al_truthy(xal_is_int_slice(body, al_wrap((s1 + 1)), s2)))) {
+            None
+        } else {
+            let (ar, ok) = xal_parse_int_slice(body, al_wrap((s1 + 1)), s2);
+            vec![(&body[0..s1] /* approximate: byte-string sub, panics off a UTF-8 boundary */), ar, (&body[al_wrap((s2 + 1))..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */)]
+        }
+    }
+}
+
+/// Parses interface text -> (values (vec trigs metas sigs) err). metas: sexp texts, sigs: (vec name ar stub) in order.
+pub fn xal_xif_parse_loop(text: Val, pos: Val, n: Val, trigs: Val, metas: Val, sigs: Val) -> Val {
+    if (pos >= n) {
+        (vec![trigs, reverse(metas), reverse(sigs)], None)
+    } else {
+        let e = xal_xif_line_end(text, pos, n);
+        let nxt = al_wrap((e + 1));
+        if (e == pos) {
+            xal_xif_parse_loop(text, nxt, n, trigs, metas, sigs)
+        } else {
+            let c = al_at(text, pos);
+            if ((al_wrap((e - pos)) > 1) && (al_at(text, al_wrap((pos + 1))) == 32)) {
+                if (c == 84) {
+                    xal_xif_parse_loop(text, nxt, n, xal_xif_split_sp(text, al_wrap((pos + 2)), e, al_wrap((pos + 2)), None), metas, sigs)
+                } else if (c == 77) {
+                    xal_xif_parse_loop(text, nxt, n, trigs, cons((&text[al_wrap((pos + 2))..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */), metas), sigs)
+                } else if (c == 83) {
+                    let sg = xal_xif_parse_sig((&text[al_wrap((pos + 2))..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
+                    if al_truthy(sg) {
+                        xal_xif_parse_loop(text, nxt, n, trigs, metas, cons(sg, sigs))
+                    } else {
+                        (None, "Malformed interface signature line")
+                    }
+                } else {
+                    (None, "Unknown interface line")
+                }
+            } else if ((c == 84) && (al_wrap((e - pos)) == 1)) {
+                xal_xif_parse_loop(text, nxt, n, None, metas, sigs)
+            } else {
+                (None, "Unknown interface line")
+            }
+        }
+    }
+}
+
+/// Validate the 'XIF1\n' header and parse a cached module interface into triggers, metas, and typed signatures.
+pub fn xal_xif_parse(text: Val) -> Val {
+    if (!(al_truthy(string_eq_at(text, 0, "XIF1\n")))) {
+        (None, "Invalid interface header")
+    } else {
+        xal_xif_parse_loop(text, 5, text.len(), None, None, None)
+    }
+}
+
+/// Compute the content-addressed cache filename ('xif_<hash>.xif') for a unit's interface file.
+pub fn xal_xif_path(cache_dir: Val, comp_key: Val, h16: Val) -> Val {
+    xal_path_join(cache_dir, concat("xif_", xal_hash16_multi(vec![comp_key, "xif2", h16]), ".xif"))
+}
+
+/// Probe HMAC-authenticated .xif interface files for all units and enqueue 'iface' compile jobs for misses.
+// !caps: (!fs-ro !try)
+pub fn xal_xif_collect_loop(orig_paths: Val, paths: Val, hashes: Val, sizes: Val, idx: Val, comp_key: Val, cache_dir: Val, compiler_bin: Val, secret: Val, jobs_rev: Val, out_rev: Val) -> Val {
+    if paths.is_none() {
+        (reverse(jobs_rev), reverse(out_rev))
+    } else {
+        let h16 = head(hashes);
+        let xp = xal_xif_path(cache_dir, comp_key, h16);
+        let txt = xal_read_authentic(secret, xp);
+        let jobs2 = (if al_truthy(txt) { jobs_rev } else { cons(vec![sym("iface"), compiler_bin, head(paths), None, vec![cache_dir, idx, h16, head(orig_paths)], xp, head(sizes), secret], jobs_rev) });
+        xal_xif_collect_loop(tail(orig_paths), tail(paths), tail(hashes), tail(sizes), al_wrap((idx + 1)), comp_key, cache_dir, compiler_bin, secret, jobs2, cons(xp, out_rev))
+    }
+}
+
+/// Authenticate and parse every unit's .xif interface file into an index->interface map.
+// !caps: (!fs-ro !try)
+pub fn xal_xif_load_all(xps: Val, secret: Val, idx: Val, acc: Val) -> Val {
+    if xps.is_none() {
+        (acc, None)
+    } else {
+        let txt = xal_read_authentic(secret, head(xps));
+        if txt.is_none() {
+            (None, concat("Cannot read module interface: ", head(xps)))
+        } else {
+            let (rec, perr) = xal_xif_parse(txt);
+            if al_truthy(perr) {
+                (None, concat(perr, ": ", head(xps)))
+            } else {
+                xal_xif_load_all(tail(xps), secret, al_wrap((idx + 1)), map_put(acc, idx, rec))
+            }
+        }
+    }
+}
+
+/// Ensure every module's interface exists (compile misses in parallel) and load them: (values imap err)
+// !caps: (!io !fs !exec !actors !try)
+pub fn xal_ensure_ifaces(orig_paths: Val, paths: Val, hashes: Val, sizes: Val, comp_key: Val, cache_dir: Val, compiler_bin: Val, secret: Val, workers: Val) -> Val {
+    let (jobs, xps) = xal_xif_collect_loop(orig_paths, paths, hashes, sizes, 0, comp_key, cache_dir, compiler_bin, secret, None, None);
+    let jerr = xal_run_compile_jobs(jobs, workers);
+    if al_truthy(jerr) {
+        (None, jerr)
+    } else {
+        let (imap, lerr) = xal_xif_load_all(xps, secret, 0, HashMap::new());
+        if al_truthy(lerr) {
+            (None, lerr)
+        } else {
+            let derr = xal_xif_dup_check(0, xps.len(), imap, orig_paths, HashMap::new());
+            if al_truthy(derr) {
+                (None, derr)
+            } else {
+                (imap, None)
+            }
+        }
+    }
+}
+
+/// A struct/data type name may be defined by exactly one module: two modules
+/// defining the same name with different layouts would silently share the type
+/// tag and confuse every cross-module accessor. Modules that only USE a type
+/// carry no meta for it, so they are unaffected.
+/// Extract the double-quoted struct/data type name from an XIF1 'M' metadata S-expression.
+pub fn xal_xif_meta_name(m: Val) -> Val {
+    let q1 = string_find(m, "\"", 0);
+    let q2 = (if (q1 >= 0) { string_find(m, "\"", al_wrap((q1 + 1))) } else { -1 });
+    if ((q1 >= 0) && (q2 > q1)) {
+        (&m[al_wrap((q1 + 1))..q2] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    } else {
+        None
+    }
+}
+
+/// Check one unit's struct/data metadata entries against previously seen type owners to reject cross-file type collisions.
+pub fn xal_xif_dup_metas(ms: Val, idx: Val, paths: Val, seen: Val) -> Val {
+    if ms.is_none() {
+        cons(None, seen)
+    } else {
+        let nm = xal_xif_meta_name(head(ms));
+        if nm.is_none() {
+            xal_xif_dup_metas(tail(ms), idx, paths, seen)
+        } else {
+            let prev = seen.get(nm);
+            if ((!prev.is_none()) && (!(prev == idx))) {
+                cons(concat("Link error: duplicate struct/data type ", nm, " defined in both ", nth(prev, paths), " and ", nth(idx, paths)), seen)
+            } else {
+                xal_xif_dup_metas(tail(ms), idx, paths, map_put(seen, nm, idx))
+            }
+        }
+    }
+}
+
+/// Enforce that every struct/data type name across the manifest is defined by at most one module.
+pub fn xal_xif_dup_check(i: Val, n: Val, imap: Val, paths: Val, seen: Val) -> Val {
+    if (i >= n) {
+        None
+    } else {
+        let r = xal_xif_dup_metas(al_at(imap.get(i), 1), i, paths, seen);
+        if al_truthy(head(r)) {
+            head(r)
+        } else {
+            xal_xif_dup_check(al_wrap((i + 1)), n, imap, paths, tail(r))
+        }
+    }
+}
+
+/// Index XIF1 trigger tokens to the list of unit indices that provide matching struct/data metadata.
+pub fn xal_xif_index_trigs(trigs: Val, idx: Val, tmap: Val) -> Val {
+    if trigs.is_none() {
+        tmap
+    } else {
+        xal_xif_index_trigs(tail(trigs), idx, map_put(tmap, head(trigs), cons(idx, tmap.get(head(trigs)))))
+    }
+}
+
+/// Index XIF1 typed/unique function signatures by full name and by module prefix.
+pub fn xal_xif_index_sigs(sigs: Val, idx: Val, smap: Val, msmap: Val) -> Val {
+    if sigs.is_none() {
+        vec![smap, msmap]
+    } else {
+        let sg = head(sigs);
+        let nm = al_at(sg, 0);
+        let sl = string_find(nm, "/", 0);
+        let nms = (if (sl > 0) { map_put(msmap, (&nm[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */), cons(nm, msmap.get((&nm[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */)))) } else { msmap });
+        xal_xif_index_sigs(tail(sigs), idx, map_put(smap, nm, vec![idx, al_at(sg, 1), al_at(sg, 2)]), nms)
+    }
+}
+
+/// Build the cross-module trigger, signature, and module-prefix maps across all loaded XIF1 interfaces.
+pub fn xal_xif_index_loop(i: Val, n: Val, imap: Val, tmap: Val, smap: Val, msmap: Val) -> Val {
+    if (i >= n) {
+        vec![tmap, smap, msmap]
+    } else {
+        let rec = imap.get(i);
+        let tm2 = xal_xif_index_trigs(al_at(rec, 0), i, tmap);
+        let sm = xal_xif_index_sigs(al_at(rec, 2), i, smap, msmap);
+        xal_xif_index_loop(al_wrap((i + 1)), n, imap, tm2, al_at(sm, 0), al_at(sm, 1))
+    }
+}
+
+/// Interface context vec: 0:imap 1:trig-map 2:sig-map 3:module-prefix sig-name map
+pub fn xal_xif_context(imap: Val, n: Val) -> Val {
+    let ix = xal_xif_index_loop(0, n, imap, HashMap::new(), HashMap::new(), HashMap::new());
+    vec![imap, al_at(ix, 0), al_at(ix, 1), al_at(ix, 2)]
+}
+
+/// Arity map of generated/typed names so unqualified siblings resolve as externs
+pub fn xal_xif_seed_gmap(names: Val, smap: Val, gmap: Val) -> Val {
+    if names.is_none() {
+        gmap
+    } else {
+        let nm = head(names);
+        xal_xif_seed_gmap(tail(names), smap, (if gmap.contains_key(nm) { gmap } else { map_put(gmap, nm, al_at(smap.get(nm), 1)) }))
+    }
+}
+
+/// Collect the set of signature names defined by the current unit so it never imports its own XIF stubs.
+pub fn xal_xif_self_names(sigs: Val, acc: Val) -> Val {
+    if sigs.is_none() {
+        acc
+    } else {
+        xal_xif_self_names(tail(sigs), map_put(acc, al_at(head(sigs), 0), true))
+    }
+}
+
+/// Record all sibling unit indices (excluding self) triggered by a referenced symbol.
+pub fn xal_xif_add_idxs(idxs: Val, self_: Val, mods: Val) -> Val {
+    if idxs.is_none() {
+        mods
+    } else {
+        xal_xif_add_idxs(tail(idxs), self_, (if (head(idxs) == self_) { mods } else { map_put(mods, head(idxs), true) }))
+    }
+}
+
+/// Record a referenced sibling XIF1 signature name when owned by a different unit.
+pub fn xal_xif_add_sig(nm: Val, self_: Val, smap: Val, sigs: Val) -> Val {
+    let rec = smap.get(nm);
+    if (al_truthy(rec) && (!(al_at(rec, 0) == self_))) {
+        map_put(sigs, nm, true)
+    } else {
+        sigs
+    }
+}
+
+/// Record all sibling XIF1 signature names exported by an imported module.
+pub fn xal_xif_add_sig_names(names: Val, self_: Val, smap: Val, sigs: Val) -> Val {
+    if names.is_none() {
+        sigs
+    } else {
+        xal_xif_add_sig_names(tail(names), self_, smap, xal_xif_add_sig(head(names), self_, smap, sigs))
+    }
+}
+
+/// Scan a unit's external candidate tokens to find which sibling XIF1 metas and typed signatures it depends on.
+pub fn xal_xif_scan_cands(cbin: Val, pos: Val, n: Val, self_: Val, ictx: Val, mods: Val, sigs: Val) -> Val {
+    if (pos >= n) {
+        vec![mods, sigs]
+    } else {
+        let (tok, np) = xal_read_str_at(cbin, pos);
+        xal_xif_scan_cands(cbin, np, n, self_, ictx, xal_xif_add_idxs((al_at(ictx, 1)).get(tok), self_, mods), xal_xif_add_sig(tok, self_, al_at(ictx, 2), sigs))
+    }
+}
+
+/// Scan a unit's imported module names to include their 'mod:<m>' metadata triggers and exported XIF1 signatures.
+pub fn xal_xif_scan_imports(ibin: Val, pos: Val, n: Val, self_: Val, ictx: Val, mods: Val, sigs: Val) -> Val {
+    if (pos >= n) {
+        vec![mods, sigs]
+    } else {
+        let (m, np) = xal_read_str_at(ibin, pos);
+        xal_xif_scan_imports(ibin, np, n, self_, ictx, xal_xif_add_idxs((al_at(ictx, 1)).get(concat("mod:", m)), self_, mods), xal_xif_add_sig_names((al_at(ictx, 3)).get(m), self_, al_at(ictx, 2), sigs))
+    }
+}
+
+/// Format all referenced sibling units' metadata S-expressions into (xif-meta ...) entries.
+pub fn xal_xif_meta_items(idxs: Val, imap: Val, acc: Val) -> Val {
+    if idxs.is_none() {
+        acc
+    } else {
+        xal_xif_meta_items(tail(idxs), imap, xal_xif_meta_items_one(al_at(imap.get(head(idxs)), 1), acc))
+    }
+}
+
+/// Wrap each raw metadata S-expression from one sibling unit in an '(xif-meta ...)' form.
+pub fn xal_xif_meta_items_one(metas: Val, acc: Val) -> Val {
+    if metas.is_none() {
+        acc
+    } else {
+        xal_xif_meta_items_one(tail(metas), cons(concat("(xif-meta ", head(metas), ")\n"), acc))
+    }
+}
+
+/// Format sorted referenced sibling signatures into '(xif-sig "<name>" <arity> <stub>)' entries.
+pub fn xal_xif_sig_items(names: Val, smap: Val, acc: Val) -> Val {
+    if names.is_none() {
+        acc
+    } else {
+        let r = smap.get(head(names));
+        xal_xif_sig_items(tail(names), smap, cons(bytes_concat(vec!["(xif-sig \"", head(names), "\" ", (al_at(r, 1)).to_string(), " ", al_at(r, 2), ")\n"]), acc))
+    }
+}
+
+/// Pair each fixnum unit index with a dummy value so xal-sort-by-car-fx can sort indices.
+pub fn xal_xif_pairs(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        acc
+    } else {
+        xal_xif_pairs(tail(xs), cons(cons(head(xs), 0), acc))
+    }
+}
+
+/// Extract the sorted fixnum unit indices back out of dummy-paired tuples.
+pub fn xal_xif_cars(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        xal_xif_cars(tail(xs), cons(head(head(xs)), acc))
+    }
+}
+
+/// Sort a list of unit indices ascending for deterministic XIF1 metadata ordering and cache keys.
+pub fn xal_xif_sort_fx(xs: Val) -> Val {
+    xal_xif_cars(xal_sort_by_car_fx(xal_xif_pairs(xs, None)), None)
+}
+
+/// Interface item text for module `self` (or "" when it references no sibling interface names)
+pub fn xal_xif_text_for(self_: Val, cbin: Val, ibin: Val, ictx: Val) -> Val {
+    let r1 = xal_xif_scan_cands(cbin, 0, cbin.len(), self_, ictx, HashMap::new(), HashMap::new());
+    let r2 = (if (ibin.len() == 0) { r1 } else { xal_xif_scan_imports(ibin, 0, ibin.len(), self_, ictx, al_at(r1, 0), al_at(r1, 1)) });
+    let mods = al_at(r2, 0);
+    let sigs = al_at(r2, 1);
+    if ((xal_list_len(map_keys(mods)) == 0) && (xal_list_len(map_keys(sigs)) == 0)) {
+        ""
+    } else {
+        let midx = xal_xif_sort_fx(map_keys(mods));
+        let snames = xal_sort_str_list(map_keys(sigs));
+        let m_items = xal_xif_meta_items(midx, al_at(ictx, 0), None);
+        let s_items = xal_xif_sig_items(snames, al_at(ictx, 2), None);
+        bytes_concat(cons("(", append(reverse(m_items), append(reverse(s_items), vec![")\n"]))))
+    }
+}
+
+/// Drop extern entries shadowed by a unit's own XIF1-declared generated or typed definitions.
+pub fn xal_xif_drop_self(exts: Val, self_names: Val, acc: Val) -> Val {
+    if exts.is_none() {
+        reverse(acc)
+    } else {
+        xal_xif_drop_self(tail(exts), self_names, (if self_names.contains_key(head(head(exts))) { acc } else { cons(head(exts), acc) }))
+    }
+}
+
+/// Combine per-unit structural declaration hashes into one manifest-wide hash for cache coherence.
+pub fn xal_collect_global_decls_h16(sums: Val, has_any: Val, acc: Val) -> Val {
+    if sums.is_none() {
+        if al_truthy(has_any) {
+            xal_hash16_multi(reverse(acc))
+        } else {
+            ""
+        }
+    } else {
+        let dbin = al_at(head(sums), 7);
+        xal_collect_global_decls_h16(tail(sums), (if al_truthy(has_any) { has_any } else { (dbin.len() > 0) }), cons(dbin, acc))
+    }
+}
+
+/// Fold an ASCII uppercase byte to lowercase during fast defmacro prescanning.
+pub fn xal_mac_tolower(c: Val) -> Val {
+    if ((c >= 65) && (c <= 90)) {
+        al_wrap((c + 32))
+    } else {
+        c
+    }
+}
+
+/// Check whether a byte terminates a Lisp symbol token during defmacro prescanning.
+pub fn xal_mac_delim_p(c: Val) -> Val {
+    ((c <= 32) || ((c == 40) || ((c == 41) || ((c == 59) || ((c == 34) || ((c == 39) || ((c == 44) || (c == 96))))))))
+}
+
+/// Skip from ';' to the end of the line during defmacro prescanning.
+pub fn xal_mac_skip_cmt(s: Val, i: Val, n: Val) -> Val {
+    if ((i >= n) || (al_at(s, i) == 10)) {
+        i
+    } else {
+        xal_mac_skip_cmt(s, al_wrap((i + 1)), n)
+    }
+}
+
+/// Skip a double-quoted string literal (respecting backslash escapes) during defmacro prescanning.
+pub fn xal_mac_skip_str(s: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        n
+    } else {
+        let c = al_at(s, i);
+        if (c == 34) {
+            al_wrap((i + 1))
+        } else if ((c == 92) && (al_wrap((i + 1)) < n)) {
+            xal_mac_skip_str(s, al_wrap((i + 2)), n)
+        } else {
+            xal_mac_skip_str(s, al_wrap((i + 1)), n)
+        }
+    }
+}
+
+/// Test whether index i begins a delimiter-terminated case-insensitive 'defmacro' keyword.
+pub fn xal_mac_match_at_p(s: Val, i: Val, n: Val) -> Val {
+    (if (al_wrap((i + 8)) <= n) { (if (xal_mac_tolower(al_at(s, i)) == 100) { (if (xal_mac_tolower(al_at(s, al_wrap((i + 1)))) == 101) { (if (xal_mac_tolower(al_at(s, al_wrap((i + 2)))) == 102) { (if (xal_mac_tolower(al_at(s, al_wrap((i + 3)))) == 109) { (if (xal_mac_tolower(al_at(s, al_wrap((i + 4)))) == 97) { (if (xal_mac_tolower(al_at(s, al_wrap((i + 5)))) == 99) { (if (xal_mac_tolower(al_at(s, al_wrap((i + 6)))) == 114) { (if (xal_mac_tolower(al_at(s, al_wrap((i + 7)))) == 111) { (if (al_wrap((i + 8)) == n) { true } else { xal_mac_delim_p(al_at(s, al_wrap((i + 8)))) }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None })
+}
+
+/// Decode a backslash escape inside a '|...|' escaped symbol during defmacro prescanning.
+pub fn xal_mac_bar_unesc(c: Val) -> Val {
+    if (c == 110) {
+        10
+    } else if (c == 116) {
+        9
+    } else if (c == 114) {
+        13
+    } else if (c == 34) {
+        34
+    } else if (c == 92) {
+        92
+    } else {
+        c
+    }
+}
+
+/// Return the expected lowercase ASCII byte at offset pos of 'defmacro'.
+pub fn xal_mac_defmacro_byte(pos: Val) -> Val {
+    if (pos == 0) {
+        100
+    } else if (pos == 1) {
+        101
+    } else if (pos == 2) {
+        102
+    } else if (pos == 3) {
+        109
+    } else if (pos == 4) {
+        97
+    } else if (pos == 5) {
+        99
+    } else if (pos == 6) {
+        114
+    } else if (pos == 7) {
+        111
+    } else {
+        -1
+    }
+}
+
+/// Scan a '|...|' escaped symbol token to test whether its unescaped spelling is 'defmacro'.
+pub fn xal_mac_scan_bar(s: Val, idx: Val, n: Val, pos: Val, ok: Val) -> Val {
+    if (idx >= n) {
+        cons(None, n)
+    } else {
+        let c = al_at(s, idx);
+        if (c == 124) {
+            cons((if al_truthy(ok) { (pos == 8) } else { None }), al_wrap((idx + 1)))
+        } else if (c == 92) {
+            if (al_wrap((idx + 1)) >= n) {
+                cons(None, n)
+            } else {
+                let uc = xal_mac_bar_unesc(al_at(s, al_wrap((idx + 1))));
+                let nok = (if al_truthy(ok) { ((pos < 8) && (xal_mac_tolower(uc) == xal_mac_defmacro_byte(pos))) } else { None });
+                xal_mac_scan_bar(s, al_wrap((idx + 2)), n, al_wrap((pos + 1)), nok)
+            }
+        } else {
+            let nok = (if al_truthy(ok) { ((pos < 8) && (xal_mac_tolower(c) == xal_mac_defmacro_byte(pos))) } else { None });
+            xal_mac_scan_bar(s, al_wrap((idx + 1)), n, al_wrap((pos + 1)), nok)
+        }
+    }
+}
+
+/// Lexically scan source text (skipping comments and strings) for any plain or '|...|'-escaped defmacro.
+pub fn xal_may_have_defmacro_loop(s: Val, i: Val, n: Val, prev_delim: Val) -> Val {
+    if (i >= n) {
+        None
+    } else {
+        let c = al_at(s, i);
+        if (c == 59) {
+            xal_may_have_defmacro_loop(s, xal_mac_skip_cmt(s, al_wrap((i + 1)), n), n, true)
+        } else if (c == 34) {
+            xal_may_have_defmacro_loop(s, xal_mac_skip_str(s, al_wrap((i + 1)), n), n, true)
+        } else if (al_truthy(prev_delim) && (c == 124)) {
+            let res = xal_mac_scan_bar(s, al_wrap((i + 1)), n, 0, true);
+            if al_truthy(head(res)) {
+                true
+            } else {
+                xal_may_have_defmacro_loop(s, tail(res), n, true)
+            }
+        } else if al_truthy(xal_mac_delim_p(c)) {
+            xal_may_have_defmacro_loop(s, al_wrap((i + 1)), n, true)
+        } else if (al_truthy(prev_delim) && al_truthy(xal_mac_match_at_p(s, i, n))) {
+            true
+        } else {
+            xal_may_have_defmacro_loop(s, al_wrap((i + 1)), n, None)
+        }
+    }
+}
+
+/// Fast prescan deciding whether a source unit may declare a defmacro requiring cross-file macro expansion.
+pub fn xal_may_have_defmacro_p(s: Val) -> Val {
+    if s.is_none() {
+        None
+    } else {
+        xal_may_have_defmacro_loop(s, 0, s.len(), true)
+    }
+}
+
+/// Check all TOCTOU-verified manifest sources to see if any unit contains a defmacro.
+// !caps: (!fs-ro !try)
+pub fn xal_any_has_defmacro_loop(fstats: Val) -> Val {
+    if fstats.is_none() {
+        (None, None)
+    } else {
+        let fs = head(fstats);
+        let p = al_at(fs, 1);
+        let h16 = al_at(fs, 4);
+        let src = xal_read_matching_source(p, h16);
+        if src.is_none() {
+            (None, concat("Source changed during XAO build: ", p))
+        } else if al_truthy(xal_may_have_defmacro_p(src)) {
+            (true, None)
+        } else {
+            xal_any_has_defmacro_loop(tail(fstats))
+        }
+    }
+}
+
+/// Serialize all manifest unit sources as quoted S-expression strings and collect their SHA-256 digests for macro prelude extraction.
+// !caps: (!fs-ro !try)
+pub fn xal_package_unit_srcs_loop(fstats: Val, acc: Val, shas_rev: Val) -> Val {
+    if fstats.is_none() {
+        (bytes_concat(reverse(acc)), reverse(shas_rev), None)
+    } else {
+        let fs = head(fstats);
+        let p = al_at(fs, 1);
+        let h16 = al_at(fs, 4);
+        let src = xal_read_matching_source(p, h16);
+        if src.is_none() {
+            (None, None, concat("Source changed during XAO build: ", p))
+        } else {
+            xal_package_unit_srcs_loop(tail(fstats), cons("\n", cons(format_sexp(src), acc)), cons(xal_sha256_hex(src), shas_rev))
+        }
+    }
+}
+
+/// Compute the content-addressed cache path ('xme_<sha256>.xme') for one macro-expanded unit.
+pub fn xal_xme_path(cache_dir: Val, comp_key: Val, idx: Val, src_sha: Val, pre_sha: Val) -> Val {
+    xal_path_join(cache_dir, concat("xme_", xal_sha256_multi_hex(vec![comp_key, "xme2", idx.to_string(), src_sha, pre_sha]), ".xme"))
+}
+
+/// Probe HMAC-authenticated .xme expanded units and enqueue parallel 'mexp' jobs for misses.
+// !caps: (!fs-ro !try)
+pub fn xal_xme_collect_loop(fstats: Val, src_shas: Val, pre_path: Val, pre_sha: Val, comp_key: Val, cache_dir: Val, compiler_bin: Val, secret: Val, queued: Val, jobs_rev: Val, paths_rev: Val) -> Val {
+    if fstats.is_none() {
+        (reverse(jobs_rev), reverse(paths_rev))
+    } else {
+        let fs = head(fstats);
+        let idx = al_at(fs, 0);
+        let p = al_at(fs, 1);
+        let sz = al_at(fs, 2);
+        let h16 = al_at(fs, 4);
+        let src_sha = head(src_shas);
+        let xp = xal_xme_path(cache_dir, comp_key, idx, src_sha, pre_sha);
+        let need = ((!queued.contains_key(xp)) && (!(al_truthy(xal_authentic_p(secret, xp)))));
+        let queued2 = (if al_truthy(need) { map_put(queued, xp, true) } else { queued });
+        let jobs2 = (if al_truthy(need) { cons(vec![sym("mexp"), compiler_bin, p, pre_path, vec![cache_dir, idx, h16, src_sha, pre_sha, comp_key], xp, sz, secret], jobs_rev) } else { jobs_rev });
+        xal_xme_collect_loop(tail(fstats), tail(src_shas), pre_path, pre_sha, comp_key, cache_dir, compiler_bin, secret, queued2, jobs2, cons(xp, paths_rev))
+    }
+}
+
+/// Authenticate and hash all cached .xme expanded unit files into effective fstats for downstream scanning and compilation.
+// !caps: (!fs-ro !try)
+pub fn xal_xme_load_fstats(xps: Val, secret: Val, idx: Val, fstats_rev: Val) -> Val {
+    if xps.is_none() {
+        (reverse(fstats_rev), None)
+    } else {
+        let xp = head(xps);
+        let txt = xal_read_authentic(secret, xp);
+        if txt.is_none() {
+            (None, concat("Cannot read cached macro expansion: ", xp))
+        } else {
+            xal_xme_load_fstats(tail(xps), secret, al_wrap((idx + 1)), cons(vec![idx, xp, txt.len(), 0, xal_hash16(txt)], fstats_rev))
+        }
+    }
+}
+
+/// When any manifest file has a defmacro, extract and cache the shared macro prelude (.xmp) and expand all units in parallel (.xme).
+// !caps: (!io !fs !exec !actors !try)
+pub fn xal_prepare_macro_fstats(user_paths: Val, fstats: Val, comp_key: Val, cache_dir: Val, compiler_bin: Val, secret: Val, nw: Val) -> Val {
+    let (has_mac, herr) = xal_any_has_defmacro_loop(fstats);
+    if al_truthy(herr) {
+        (None, None, herr)
+    } else if has_mac.is_none() {
+        (user_paths, fstats, None)
+    } else {
+        let (all_src, src_shas, cerr) = xal_package_unit_srcs_loop(fstats, None, None);
+        if al_truthy(cerr) {
+            (None, None, cerr)
+        } else {
+            let ts = sys_time_ns().to_string();
+            let all_tmp = xal_path_join(cache_dir, concat(".tmp_mall_", ts, ".aln"));
+            let pre_tmp = xal_path_join(cache_dir, concat(".tmp_mpre_out_", ts, ".aln"));
+            let wr = xa_try((|| {
+    bytes_write_file(all_src, all_tmp, 420)
+}));
+            if (!(al_eq(al_at(wr, 0), sym("ok")))) {
+                sys_unlink(all_tmp);
+                (None, None, concat("Failed writing macro prelude input: ", al_at(wr, 1)))
+            } else {
+                let res = sys_exec(vec![compiler_bin, "--call", "xa-xao-macro-prelude-srcs", "--aln-file-arg", all_tmp, "--format-program", "--out", pre_tmp], "");
+                let rc = head(res);
+                sys_unlink(all_tmp);
+                if (!(rc == 0)) {
+                    sys_unlink(pre_tmp);
+                    (None, None, bytes_concat(vec!["Compiler failed extracting manifest macro prelude (rc=", rc.to_string(), "):\nstdout: ", xal_tail_str(head(tail(res)), 800), "\nstderr: ", xal_tail_str(nth(2, res), 800)]))
+                } else {
+                    let st = sys_stat(pre_tmp);
+                    if (st.is_none() || (head(st) < 0)) {
+                        sys_unlink(pre_tmp);
+                        (None, None, "Compiler produced no macro prelude output")
+                    } else {
+                        let rd = (if (head(st) == 0) { vec![sym("ok"), ""] } else { xa_try((|| {
+    read_file(pre_tmp)
+})) });
+                        sys_unlink(pre_tmp);
+                        if (!(al_eq(al_at(rd, 0), sym("ok")))) {
+                            (None, None, concat("Failed reading macro prelude output: ", al_at(rd, 1)))
+                        } else {
+                            let pre_txt = al_at(rd, 1);
+                            if (pre_txt.len() == 0) {
+                                (user_paths, fstats, None)
+                            } else {
+                                let pre_sha = xal_sha256_multi_hex(vec![comp_key, "xmac2", pre_txt]);
+                                let pre_path = xal_path_join(cache_dir, concat("xmp_", pre_sha, ".xmp"));
+                                let existing_pre = xal_read_authentic(secret, pre_path);
+                                let pre_res = (if ((!existing_pre.is_none()) && (existing_pre == pre_txt)) { vec![sym("ok"), true] } else { xa_try((|| {
+    xal_atomic_write_auth_ts(secret, pre_txt, pre_path, 420, "xmp", ts)
+})) });
+                                if (!(al_eq(al_at(pre_res, 0), sym("ok")))) {
+                                    xal_cleanup_atomic_tmps(pre_path, "xmp", ts);
+                                    (None, None, concat("Failed writing macro prelude cache: ", pre_path, " (", al_at(pre_res, 1), ")"))
+                                } else if (!(al_truthy(al_at(pre_res, 1)))) {
+                                    (None, None, concat("Failed writing macro prelude cache: ", pre_path))
+                                } else {
+                                    let (jobs, xps) = xal_xme_collect_loop(fstats, src_shas, pre_path, pre_sha, comp_key, cache_dir, compiler_bin, secret, HashMap::new(), None, None);
+                                    let jerr = xal_run_compile_jobs(jobs, nw);
+                                    if al_truthy(jerr) {
+                                        (None, None, jerr)
+                                    } else {
+                                        let (eff_fstats, lerr) = xal_xme_load_fstats(xps, secret, 0, None);
+                                        if al_truthy(lerr) {
+                                            (None, None, lerr)
+                                        } else {
+                                            (xps, eff_fstats, None)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Compute each unit's obj-id, externs + XIF1 slice, and content cache key, queuing parallel 'user' compile jobs for HMAC cache misses.
+// !caps: (!fs-ro !try)
+pub fn xal_plan_user_objs(orig_paths: Val, paths: Val, hashes: Val, sizes: Val, sums: Val, idx: Val, compiler_bin: Val, compiler_key: Val, cache_dir: Val, secret: Val, gmap: Val, umap: Val, cmap: Val, mod_sig_map: Val, global_decls_h16: Val, ictx: Val, is_a64: Val, used_ids: Val, x2paths_rev: Val, jobs_rev: Val, uhits: Val, umisses: Val) -> Val {
+    if paths.is_none() {
+        vec![reverse(x2paths_rev), reverse(jobs_rev), uhits, umisses]
+    } else {
+        let orig_path = head(orig_paths);
+        let src_path = head(paths);
+        let src_h16 = head(hashes);
+        let src_sz = head(sizes);
+        let sum_2 = head(sums);
+        let base_id = concat("o", xal_hash8(orig_path), "_");
+        let obj_id = (if used_ids.contains_key(base_id) { concat(base_id, idx.to_string(), "_") } else { base_id });
+        let nused = map_put(used_ids, obj_id, true);
+        let cbin = al_at(sum_2, 5);
+        let ibin = al_at(sum_2, 6);
+        let exts_raw = (if (ibin.len() == 0) { xal_collect_externs_bin(cbin, 0, cbin.len(), gmap, umap, cmap, None) } else { {
+    let self_sigs = xal_collect_tbin_set(al_at(sum_2, 4), 0, (al_at(sum_2, 4)).len(), HashMap::new());
+    let em0: HashMap<Val, Val> = xal_collect_externs_map(cbin, 0, cbin.len(), gmap, umap, cmap, HashMap::new()); // !unique
+    let em1 = xal_collect_import_externs(ibin, 0, ibin.len(), mod_sig_map, self_sigs, em0);
+    xal_map_to_alist(map_keys(em1), em1, None)
+} });
+        let selfrec = (al_at(ictx, 0)).get(idx);
+        let exts = xal_sort_by_car_str(xal_xif_drop_self(exts_raw, xal_xif_self_names(al_at(selfrec, 2), HashMap::new()), None));
+        let ext_bytes = concat(xal_format_externs(exts), xal_xif_text_for(idx, cbin, ibin, ictx));
+        let key_parts = (if (global_decls_h16.len() == 0) { vec![compiler_key, "xif2", obj_id, src_h16, ext_bytes] } else { vec![compiler_key, "xif2", obj_id, src_h16, ext_bytes, global_decls_h16] });
+        let key16 = xal_hash16_multi(key_parts);
+        let raw_stem = xal_strip_ext(xal_path_basename(orig_path));
+        let stem = xal_safe_stem(raw_stem, concat("eng", idx.to_string()));
+        let x2path = xal_path_join(cache_dir, concat(stem, "_", key16, ".xao2"));
+        if al_truthy(xal_authentic_p(secret, x2path)) {
+            xal_plan_user_objs(tail(orig_paths), tail(paths), tail(hashes), tail(sizes), tail(sums), al_wrap((idx + 1)), compiler_bin, compiler_key, cache_dir, secret, gmap, umap, cmap, mod_sig_map, global_decls_h16, ictx, is_a64, nused, cons(x2path, x2paths_rev), jobs_rev, al_wrap((uhits + 1)), umisses)
+        } else {
+            let job = vec![sym("user"), compiler_bin, src_path, obj_id, vec![stem, ext_bytes, cache_dir, idx, src_h16, orig_path, is_a64], x2path, src_sz, secret];
+            xal_plan_user_objs(tail(orig_paths), tail(paths), tail(hashes), tail(sizes), tail(sums), al_wrap((idx + 1)), compiler_bin, compiler_key, cache_dir, secret, gmap, umap, cmap, mod_sig_map, global_decls_h16, ictx, is_a64, nused, cons(x2path, x2paths_rev), cons(job, jobs_rev), uhits, al_wrap((umisses + 1)))
+        }
+    }
+}
+
+/// Plan all manifest user .xao2 objects using merged signatures, module index, global decl hash, and XIF1 context.
+// !caps: (!fs-ro !try)
+pub fn xal_plan_all_objs(orig_paths: Val, paths: Val, hashes: Val, sizes: Val, sums: Val, cfg: Val) -> Val {
+    let gmap = al_at(cfg, 3);
+    let umap = al_at(cfg, 4);
+    let cmap = al_at(cfg, 5);
+    let is_a64 = (if (cfg.len() > 8) { al_at(cfg, 8) } else { None });
+    let mod_sig_map = xal_build_mod_sig_map(sums, gmap, umap, cmap);
+    let gdecls = xal_collect_global_decls_h16(sums, None, None);
+    let r = xal_plan_user_objs(orig_paths, paths, hashes, sizes, sums, 0, al_at(cfg, 0), al_at(cfg, 1), al_at(cfg, 2), al_at(cfg, 6), gmap, umap, cmap, mod_sig_map, gdecls, al_at(cfg, 7), is_a64, HashMap::new(), None, None, 0, 0);
+    (al_at(r, 0), al_at(r, 1), al_at(r, 2), al_at(r, 3))
+}
+
+/// Convert nanoseconds to rounded tenths of a millisecond for build timing summaries.
+pub fn xal_ns_to_ms10(ns: Val) -> Val {
+    al_wrap(al_div(al_wrap((ns + 50000)), 100000))
+}
+
+/// Format tenths of a millisecond as '<whole>.<frac>'.
+pub fn xal_fmt_ms10(ms10: Val) -> Val {
+    concat((al_wrap(al_div(ms10, 10))).to_string(), ".", (al_mod(ms10, 10)).to_string())
+}
+
+/// Shared load+link tail for both plan-hit fast path and full incremental build path
+// !caps: (!io !fs !exec !actors !try)
+pub fn xal_finish_build(all_x2s: Val, verified_raws: Val, meta: Val, t_tot0: Val, scan_ns: Val, comp_ns: Val) -> Val {
+    let out_elf = al_at(meta, 0);
+    let manifest_path = al_at(meta, 1);
+    let compiler_bin = al_at(meta, 2);
+    let cache_dir = al_at(meta, 3);
+    let n_user = al_at(meta, 4);
+    let include_stdlib = al_at(meta, 5);
+    let hits = al_at(meta, 6);
+    let misses_tot = al_at(meta, 7);
+    let uhits = al_at(meta, 8);
+    let umisses = al_at(meta, 9);
+    let rt_hit = al_at(meta, 10);
+    let std_hit = al_at(meta, 11);
+    let nw = al_at(meta, 12);
+    let bss_size = al_at(meta, 13);
+    let t_load0 = sys_time_ns();
+    let (loaded, lerr) = xal_load_xao2_seq(al_at(meta, 14), all_x2s, verified_raws, None);
+    if al_truthy(lerr) {
+        (None, lerr)
+    } else {
+        let rt_obj = map_put(head(loaded), 2, true);
+        let all_objs = cons(rt_obj, tail(loaded));
+        let load_ns = al_wrap((sys_time_ns() - t_load0));
+        let t_link0 = sys_time_ns();
+        let (lstats, lkerr) = xal_link_xao_objects(all_objs, out_elf, bss_size, nw);
+        if al_truthy(lkerr) {
+            (None, lkerr)
+        } else {
+            let link_ns = al_wrap((sys_time_ns() - t_link0));
+            let tot_ns = al_wrap((sys_time_ns() - t_tot0));
+            (vec![out_elf, manifest_path, compiler_bin, cache_dir, xal_list_len(all_objs), n_user, include_stdlib, hits, misses_tot, uhits, umisses, rt_hit, std_hit, xal_ns_to_ms10(scan_ns), xal_ns_to_ms10(comp_ns), xal_ns_to_ms10(load_ns), xal_ns_to_ms10(link_ns), xal_ns_to_ms10(tot_ns), al_at(lstats, 1), al_at(lstats, 2), al_at(lstats, 3), al_at(lstats, 5), al_at(lstats, 6), al_at(lstats, 7), al_at(lstats, 8)], None)
+        }
+    }
+}
+
+/// Main incremental build entry: returns (values stats-vec err-or-nil)
+/// Reap temp files orphaned by a killed link: ONLY regular, user-owned, non-symlink files named
+/// `.tmp_*` directly inside the validated cache dir and older than ALIEN_XAO_TMP_AGE_MIN minutes
+/// (default 60; a non-numeric value falls back to 60). Live links keep their temps younger than that.
+pub fn xal_reap_stale_tmps_script() -> Val {
+    concat("age=${ALIEN_XAO_TMP_AGE_MIN:-60}; case \"$age\" in ''|*[!0-9]*) age=60;; esac; ", "/usr/bin/find \"$directory\" -ignore_readdir_race -mindepth 1 -maxdepth 1 -type f -user \"$me\" ", "-name '.tmp_*' -mmin \"+$age\" -delete 2>/dev/null || true; ")
+}
+
+/// Remove cache files of the pre-SHA-256 formats (exact names this tool used to generate, never produced by
+/// the current formats): `_sigs_v1..v5.bin`, `_plan_v1.bin`, `<stem>_<16 hex>.xao2` (current objects carry a 64-hex
+/// key, so the last `_` is followed by 64 hex digits and cannot match), `xif_<16 hex>.xif`, `xme_<16 hex>.xme`.
+/// Every file this tool ever wrote carries an HMAC sidecar `<file>.mac`, so a name match alone is not enough: an
+/// old-format file is removed ONLY together with its regular, user-owned, non-symlink sidecar (look-alike user files
+/// without a sidecar stay), and an old-format sidecar whose data file is gone is removed as an orphan.
+/// Regular, user-owned, non-symlink files directly inside the validated cache dir only.
+pub fn xal_reap_old_format_script() -> Val {
+    concat("/usr/bin/find \"$directory\" -ignore_readdir_race -mindepth 1 -maxdepth 1 -type f -user \"$me\" ", "-regextype posix-extended -regex '.*/(_sigs_v[1-5][.]bin|_plan_v1[.]bin|[^/]+_[0-9a-f]{16}[.]xao2|xif_[0-9a-f]{16}[.]xif|xme_[0-9a-f]{16}[.]xme)([.]mac)?' ", "-exec /bin/sh -c 'for f; do case \"$f\" in ", "*.mac) d=${f%.mac}; if [ ! -e \"$d\" ] && [ ! -L \"$d\" ]; then /bin/rm -f -- \"$f\"; fi;; ", "*) m=\"$f.mac\"; if [ -f \"$m\" ] && [ ! -L \"$m\" ] && [ -O \"$m\" ]; then /bin/rm -f -- \"$f\" \"$m\"; fi;; ", "esac; done' _ {} + 2>/dev/null || true; ")
+}
+
+/// Verify ancestor ownership/permissions and 0700 private cache directory integrity, then reap stale temps and legacy cache files.
+// !caps: !exec
+pub fn xal_prepare_cache_dir(path: Val) -> Val {
+    let check = concat("set -eu; umask 077; [ ! -L \"$1\" ]; directory=$(/usr/bin/realpath -m -- \"$1\"); me=$(/usr/bin/id -u); ", xal_check_ancestors_script(), "/usr/bin/mkdir -p -- \"$directory\"; [ \"$(/usr/bin/stat -c %u -- \"$directory\")\" = \"$me\" ]; ", "mode=$(/usr/bin/stat -c %a -- \"$directory\"); [ \"$mode\" = 700 ]; ", "bad=$(/usr/bin/find \"$directory\" -ignore_readdir_race -mindepth 1 -maxdepth 1 ", "\\( ! -type f -o ! -uid \"$me\" -o -perm /022 -o -links +1 \\) -print -quit); ", "[ -z \"$bad\" ]; ", xal_reap_stale_tmps_script(), xal_reap_old_format_script(), "printf %s \"$directory\"");
+    let res = sys_exec(vec!["/bin/sh", "-c", check, "_", path], "");
+    if (head(res) == 0) {
+        head(tail(res))
+    } else {
+        None
+    }
+}
+
+/// Return the POSIX shell snippet canonicalizing --out-elf into target realpath (out_r), parent realpath (out_p), and symlink-preserving path (out_d).
+pub fn xal_sh_resolve_out_script() -> Val {
+    concat("[ -n \"$out\" ] || exit 2; ", "out_r=$(/usr/bin/realpath -m -- \"$out\") || exit 2; ", "t=$out; while [ \"${t%/}\" != \"$t\" ] && [ \"$t\" != \"/\" ]; do t=${t%/}; done; ", "case \"$t\" in ", "/) out_p=/; out_d=/ ;; ", "*/*) d=${t%/*}; d=${d:-/}; b=${t##*/}; ", "out_p=$(/usr/bin/realpath -m -- \"$d\") || exit 2; ", "case \"$b\" in ''|.) out_d=$out_p ;; ..) out_d=$(/usr/bin/realpath -m -- \"$out_p/..\") || exit 2 ;; *) out_d=${out_p%/}/$b ;; esac ;; ", ".|..) out_p=$(/usr/bin/realpath -m -- .) || exit 2; out_d=$out_r ;; ", "*) out_p=$(/usr/bin/realpath -m -- .) || exit 2; out_d=${out_p%/}/$t ;; ", "esac; ")
+}
+
+/// Turn a tagged cache-alias probe result (key:/plan:/cache:/stage:) into a clear error message.
+pub fn xal_format_cache_alias(raw: Val) -> Val {
+    if ((raw.len() >= 4) && ((&raw[0..4] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "key:")) {
+        concat("XAO output aliases the XAO cache key file: ", (&raw[4..raw.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+    } else if ((raw.len() >= 5) && ((&raw[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "plan:")) {
+        concat("XAO output aliases the XAO cache plan file: ", (&raw[5..raw.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+    } else if ((raw.len() >= 6) && ((&raw[0..6] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "cache:")) {
+        concat("XAO output aliases the XAO cache directory or a file inside it: ", (&raw[6..raw.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+    } else if ((raw.len() >= 6) && ((&raw[0..6] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "stage:")) {
+        concat("XAO output aliases the XAO private staging directory: ", (&raw[6..raw.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+    } else {
+        concat("XAO output aliases an XAO cache path: ", raw)
+    }
+}
+
+/// Refuse --out-elf aliasing the cache key file, plan file, cache dir (or any path inside it),
+/// or the private staging dir — even when --out-elf does not exist yet or is a dangling symlink.
+// !caps: !exec
+pub fn xal_output_cache_alias(output: Val, cache_dir: Val, key_path: Val, plan_path: Val, staging_dir: Val) -> Val {
+    let check = concat("out=$1; cdir=$2; kf=$3; pf=$4; sdir=$5; ", xal_sh_resolve_out_script(), "in_dir() { [ \"$1\" = \"$2\" ] && return 0; case \"$2\" in /) return 0;; *) case \"$1\" in \"$2\"/*) return 0;; esac;; esac; return 1; }; ", "same_p() { [ \"$out\" -ef \"$1\" ] && return 0; r=$(/usr/bin/realpath -m -- \"$1\") || exit 2; [ \"$out_r\" = \"$r\" ] || [ \"$out_d\" = \"$r\" ]; }; ", "if [ -z \"$kf\" ]; then ", "if [ -n \"${ALIEN_XAO_KEY_FILE:-}\" ]; then kf=$ALIEN_XAO_KEY_FILE; ", "elif [ -n \"${XDG_CONFIG_HOME:-}\" ]; then kf=$XDG_CONFIG_HOME/alien/xao-cache.key; ", "elif [ -n \"${HOME:-}\" ]; then kf=$HOME/.config/alien/xao-cache.key; fi; fi; ", "if [ -n \"$kf\" ] && same_p \"$kf\"; then printf 'key:%s' \"$kf\" || exit 2; exit 0; fi; ", "if [ -n \"$pf\" ] && same_p \"$pf\"; then printf 'plan:%s' \"$pf\" || exit 2; exit 0; fi; ", "if [ -n \"$cdir\" ]; then cr=$(/usr/bin/realpath -m -- \"$cdir\") || exit 2; ", "if [ \"$out\" -ef \"$cdir\" ] || in_dir \"$out_r\" \"$cr\" || in_dir \"$out_d\" \"$cr\" || in_dir \"$out_p\" \"$cr\"; then printf 'cache:%s' \"$cr\" || exit 2; exit 0; fi; fi; ", "if [ -n \"$sdir\" ]; then sr=$(/usr/bin/realpath -m -- \"$sdir\") || exit 2; ", "if [ \"$out\" -ef \"$sdir\" ] || in_dir \"$out_r\" \"$sr\" || in_dir \"$out_d\" \"$sr\" || in_dir \"$out_p\" \"$sr\"; then printf 'stage:%s' \"$sr\" || exit 2; exit 0; fi; fi; ", "exit 1");
+    let res = sys_exec(vec!["/bin/sh", "-c", check, "_", output, (if cache_dir.is_none() { "" } else { cache_dir }), (if key_path.is_none() { "" } else { key_path }), (if plan_path.is_none() { "" } else { plan_path }), (if staging_dir.is_none() { "" } else { staging_dir })], "");
+    if (head(res) == 0) {
+        (xal_format_cache_alias(head(tail(res))), None)
+    } else if (head(res) == 1) {
+        (None, None)
+    } else {
+        (None, "Cannot check XAO output against XAO cache paths")
+    }
+}
+
+/// Check in bounded argv batches (falling back to size 1 on E2BIG) whether --out-elf aliases any build input file.
+// !caps: !exec
+pub fn xal_output_input_alias_loop(output: Val, inputs: Val, batch_size: Val) -> Val {
+    if inputs.is_none() {
+        (None, None)
+    } else {
+        let (batch, remaining) = xal_split_prefix(inputs, batch_size, None);
+        let check = concat("out=$1; shift; ", xal_sh_resolve_out_script(), (if pairp(tail(batch)) { concat("check_batch() { resolved=$(/usr/bin/realpath -m -- \"$@\" && printf .) || return; ", "nl='\n'; alias=; for input do case $resolved in *\"$nl\"*) ;; *) return;; esac; ", "in_r=${resolved%%\"$nl\"*}; resolved=${resolved#*\"$nl\"}; ", "if [ -z \"$alias\" ] && { [ \"$out\" -ef \"$input\" ] || [ \"$out_r\" = \"$in_r\" ] || [ \"$out_d\" = \"$in_r\" ]; }; then alias=$input; fi; ", "done; [ \"$resolved\" = . ] || return; [ -n \"$alias\" ] || exit 1; printf %s \"$alias\" || exit 2; exit 0; }; ", "check_batch \"$@\"; ") } else { "" }), "for input do ", "if [ \"$out\" -ef \"$input\" ]; then printf %s \"$input\" || exit 2; exit 0; fi; ", "in_r=$(/usr/bin/realpath -m -- \"$input\") || exit 2; ", "if [ \"$out_r\" = \"$in_r\" ] || [ \"$out_d\" = \"$in_r\" ]; then printf %s \"$input\" || exit 2; exit 0; fi; ", "done; exit 1");
+        let res = sys_exec(cons("/bin/sh", cons("-c", cons(check, cons("_", cons(output, batch))))), "");
+        if (head(res) == 0) {
+            (head(tail(res)), None)
+        } else if (head(res) == 1) {
+            xal_output_input_alias_loop(output, remaining, batch_size)
+        } else if pairp(tail(batch)) {
+            xal_output_input_alias_loop(output, inputs, 1)
+        } else {
+            (None, "Cannot check XAO output against build inputs")
+        }
+    }
+}
+
+/// Verify --out-elf does not alias the compiler binary, manifest, or any manifest source file.
+// !caps: !exec
+pub fn xal_output_input_alias(output: Val, inputs: Val) -> Val {
+    xal_output_input_alias_loop(output, inputs, 16)
+}
+
+/// Normalize target triples (x86-64-linux/x86_64-linux, aarch64-linux/arm64-linux) or return nil on invalid targets.
+pub fn xal_norm_target(tgt: Val) -> Val {
+    if ((tgt == "x86_64-linux") || (tgt == "x86-64-linux")) {
+        "x86_64-linux"
+    } else if ((tgt == "aarch64-linux") || (tgt == "arm64-linux")) {
+        "aarch64-linux"
+    } else {
+        None
+    }
+}
+
+/// Top-level incremental manifest builder: validate target/cache/key/aliases, snapshot the compiler binary privately, and run the build pipeline.
+// !caps: (!io !fs !exec !actors !try)
+pub fn xal_build_manifest_target(manifest_path: Val, out_elf: Val, compiler_bin: Val, cache_dir: Val, wb_pair: Val, target: Val) -> Val {
+    let ntgt = xal_norm_target((if (target.is_none() || (target == "")) { "x86_64-linux" } else { target }));
+    if ntgt.is_none() {
+        (None, concat("Invalid target (expected x86_64-linux or aarch64-linux): ", target))
+    } else {
+        let bytes = xal_read_input(compiler_bin);
+        if bytes.is_none() {
+            (None, concat("Cannot read native compiler: ", compiler_bin))
+        } else {
+            let private_dir = xal_prepare_cache_dir(cache_dir);
+            if private_dir.is_none() {
+                (None, "XAO cache must be a private, user-owned directory containing regular cache files")
+            } else {
+                let (secret, key_path, serr) = xal_resolve_cache_secret_with_path();
+                if al_truthy(serr) {
+                    (None, serr)
+                } else {
+                    let plan_path = xal_path_join(private_dir, xal_plan_file_name_for(ntgt));
+                    let (calias, cerr) = xal_output_cache_alias(out_elf, private_dir, key_path, plan_path, None);
+                    if al_truthy(cerr) {
+                        (None, cerr)
+                    } else if al_truthy(calias) {
+                        (None, calias)
+                    } else {
+                        let (dir, err) = xal_output_staging(out_elf);
+                        if al_truthy(err) {
+                            (None, err)
+                        } else {
+                            let snapshot = xal_path_join(dir, "compiler");
+                            let key = xal_compiler_cache_key(ntgt, bytes);
+                            let written = xa_try((|| {
+    bytes_write_file(bytes, snapshot, 448)
+}));
+                            if al_eq(al_at(written, 0), sym("ok")) {
+                                let (stats, build_err) = xal_build_manifest_private(manifest_path, out_elf, vec![snapshot, key, compiler_bin, secret, ntgt, key_path, dir], private_dir, wb_pair);
+                                xal_rm_temp_dir(dir);
+                                (stats, build_err)
+                            } else {
+                                xal_rm_temp_dir(dir);
+                                (None, "Cannot write the native compiler snapshot")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Incremental manifest builder entrypoint defaulting to x86_64-linux.
+// !caps: (!io !fs !exec !actors !try)
+pub fn xal_build_manifest(manifest_path: Val, out_elf: Val, compiler_bin: Val, cache_dir: Val, wb_pair: Val) -> Val {
+    xal_build_manifest_target(manifest_path, out_elf, compiler_bin, cache_dir, wb_pair, "x86_64-linux")
+}
+
+/// Dedicated background actor compiling _runtime.xao2 concurrently with macro expansion, signature scanning, and _stdlib.
+// !caps: (!io !fs !exec !actors !try)
+pub fn xal_rt_compile_worker(parent: Val, job: Val) -> Val {
+    let err = xal_exec_compile_job(job);
+    send(parent, vec![sym("rt-done"), self_(), err])
+}
+
+/// Wait for the background _runtime compilation actor (if spawned) and return its error status.
+// !caps: !actors
+pub fn xal_join_rt_actor(rt_pid: Val) -> Val {
+    if rt_pid.is_none() {
+        None
+    } else {
+        let __xar_msg = recv(); // recv-match
+        if (Array.isArray(__xar_msg) && __xar_msg.length === 3 && (__xar_msg[0] === sym("rt-done")) && true && true) && (|pid, err| (pid == rt_pid))(__xar_msg[1], __xar_msg[2]) {
+            let pid = __xar_msg[1];
+            let err = __xar_msg[2];
+            err
+        } else {
+            None
+        }
+    }
+}
+
+/// Execute the full incremental cache-miss pipeline: macro expansion, XSG7 sig scan, _stdlib, XIF1 interfaces, and parallel user .xao2 builds.
+// !caps: (!io !fs !exec !actors !try)
+pub fn xal_incr_pipeline(user_paths: Val, fstats: Val, rt_x2: Val, rt_hit: Val, rt_seq_job: Val, manifest_path: Val, out_elf: Val, compiler_bin: Val, comp_key: Val, compiler_label: Val, secret: Val, target: Val, is_a64: Val, cache_dir: Val, nw: Val, bss_size: Val, t_scan0: Val) -> Val {
+    let n_user = xal_list_len(user_paths);
+    let (eff_paths, eff_fstats, mac_err) = xal_prepare_macro_fstats(user_paths, fstats, comp_key, cache_dir, compiler_bin, secret, nw);
+    if al_truthy(mac_err) {
+        vec![None, None, 0, 0, mac_err]
+    } else {
+        let sig_cache_path = xal_path_join(cache_dir, xal_sig_file_name_for(target));
+        let sig_cache0 = xal_load_sig_cache(secret, sig_cache_path);
+        let (hashes, sizes, hit_map, misses) = xal_prep_all_sources(user_paths, eff_fstats, sig_cache0);
+        let miss_map = xal_run_scan_misses(misses, nw);
+        let changed = xal_first_missing_scan(misses, miss_map);
+        if al_truthy(changed) {
+            vec![None, None, 0, 0, concat("Source changed during XAO build: ", changed)]
+        } else {
+            let (sums, sig_cache1, has_std_parse) = xal_merge_all_summaries(user_paths, hit_map, miss_map, sig_cache0);
+            let _sv = (if (!misses.is_none()) { xal_save_sig_cache(secret, sig_cache_path, sig_cache1) } else { None });
+            let include_stdlib = (!al_truthy(has_std_parse));
+            let scan_ns = al_wrap((sys_time_ns() - t_scan0));
+            let t_comp0 = sys_time_ns();
+            let std_x2 = xal_path_join(cache_dir, concat("_stdlib_", comp_key, ".xao2"));
+            let std_hit = (if al_truthy(include_stdlib) { xal_authentic_p(secret, std_x2) } else { true });
+            let std_entry = (if al_truthy(is_a64) { "xa-compile-stdlib-xao-a64" } else { "xa-compile-stdlib-xao" });
+            let bj0 = (if (al_truthy(include_stdlib) && (!al_truthy(std_hit))) { vec![vec![sym("base"), compiler_bin, std_entry, "_stdlib", cache_dir, std_x2, 50000, secret]] } else { None });
+            let base_jobs = (if al_truthy(rt_seq_job) { cons(rt_seq_job, bj0) } else { bj0 });
+            let berr = xal_run_compile_jobs(base_jobs, nw);
+            if al_truthy(berr) {
+                vec![None, None, 0, 0, berr]
+            } else {
+                let (std_obj, serr) = (if al_truthy(include_stdlib) { xal_load_xao2_file(secret, std_x2) } else { (None, None) });
+                if al_truthy(serr) {
+                    vec![None, None, 0, 0, serr]
+                } else {
+                    let gmap0 = (if al_truthy(include_stdlib) { {
+    let eb = al_at(std_obj, 14);
+    xal_seed_stdlib_sigs(eb, 0, eb.len(), HashMap::new())
+} } else { HashMap::new() });
+                    let umap0 = (if al_truthy(include_stdlib) { xal_unpack_u64_map(al_at(std_obj, 16)) } else { HashMap::new() });
+                    let cmap0 = (if al_truthy(include_stdlib) { xal_unpack_u64_map(al_at(std_obj, 18)) } else { HashMap::new() });
+                    let (gmap1, umap, cmap) = xal_merge_all_sigs(sums, gmap0, umap0, cmap0);
+                    let (imap, ierr) = xal_ensure_ifaces(user_paths, eff_paths, hashes, sizes, comp_key, cache_dir, compiler_bin, secret, nw);
+                    if al_truthy(ierr) {
+                        vec![None, None, 0, 0, ierr]
+                    } else {
+                        let ictx = xal_xif_context(imap, n_user);
+                        let gmap = xal_xif_seed_gmap(map_keys(al_at(ictx, 2)), al_at(ictx, 2), gmap1);
+                        let (user_x2s, comp_jobs, uhits, umisses) = xal_plan_all_objs(user_paths, eff_paths, hashes, sizes, sums, vec![compiler_bin, comp_key, cache_dir, gmap, umap, cmap, secret, ictx, is_a64]);
+                        let uerr = xal_run_compile_jobs(comp_jobs, nw);
+                        if al_truthy(uerr) {
+                            vec![None, None, 0, 0, uerr]
+                        } else {
+                            let all_x2s = cons(rt_x2, (if al_truthy(include_stdlib) { cons(std_x2, user_x2s) } else { user_x2s }));
+                            let btot = al_wrap((1 + (if al_truthy(include_stdlib) { 1 } else { 0 })));
+                            let bhits = al_wrap(((if al_truthy(rt_hit) { 1 } else { 0 }) + (if (al_truthy(include_stdlib) && al_truthy(std_hit)) { 1 } else { 0 })));
+                            let hits = al_wrap((bhits + uhits));
+                            let misses_tot = al_wrap((al_wrap((btot - bhits)) + umisses));
+                            let meta = vec![out_elf, manifest_path, compiler_label, cache_dir, n_user, include_stdlib, hits, misses_tot, uhits, umisses, rt_hit, std_hit, nw, bss_size, secret];
+                            vec![all_x2s, meta, scan_ns, t_comp0, None]
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Run an incremental manifest build using a private compiler snapshot, checking aliases/duplicates, trying the XPL2 plan fast path, and linking.
+// !caps: (!io !fs !exec !actors !try)
+pub fn xal_build_manifest_private(manifest_path: Val, out_elf: Val, compiler: Val, cache_dir: Val, wb_pair: Val) -> Val {
+    let workers = head(wb_pair);
+    let bss_size = tail(wb_pair);
+    let t_tot0 = sys_time_ns();
+    let compiler_bin = al_at(compiler, 0);
+    let comp_key = al_at(compiler, 1);
+    let compiler_label = al_at(compiler, 2);
+    let secret = al_at(compiler, 3);
+    let raw_target = (if (compiler.len() > 4) { al_at(compiler, 4) } else { "x86_64-linux" });
+    let key_path = (if (compiler.len() > 5) { al_at(compiler, 5) } else { None });
+    let staging_dir = (if (compiler.len() > 6) { al_at(compiler, 6) } else { None });
+    let target = xal_norm_target((if (raw_target.is_none() || (raw_target == "")) { "x86_64-linux" } else { raw_target }));
+    let is_a64 = (target == "aarch64-linux");
+    if target.is_none() {
+        (None, concat("Invalid target (expected x86_64-linux or aarch64-linux): ", raw_target))
+    } else if ((workers < 0) || (workers > 64)) {
+        (None, "Invalid workers (must be 0..64)")
+    } else if ((bss_size < 0) || (bss_size > 268435456)) {
+        (None, "Invalid bss-size (must be 0..268435456)")
+    } else {
+        let nw = (if (workers <= 0) { 4 } else { workers });
+        let t_scan0 = sys_time_ns();
+        let plan_path = xal_path_join(cache_dir, xal_plan_file_name_for(target));
+        let (calias, cerr) = xal_output_cache_alias(out_elf, cache_dir, key_path, plan_path, staging_dir);
+        if al_truthy(cerr) {
+            (None, cerr)
+        } else if al_truthy(calias) {
+            (None, calias)
+        } else {
+            let (user_paths, merr) = xal_read_manifest(manifest_path);
+            let (alias, alias_err) = (if (!al_truthy(merr)) { xal_output_input_alias(out_elf, cons(compiler_label, cons(manifest_path, user_paths))) } else { (None, None) });
+            let dup_err = (if al_truthy(merr) { None } else { xal_manifest_dup_err(user_paths) });
+            if al_truthy(merr) {
+                (None, merr)
+            } else if stringp(dup_err) {
+                (None, dup_err)
+            } else if al_truthy(alias_err) {
+                (None, alias_err)
+            } else if al_truthy(alias) {
+                (None, concat("XAO output aliases a build input: ", alias))
+            } else {
+                let (fstats, ferr) = xal_hash_all_sources(user_paths, nw);
+                if al_truthy(ferr) {
+                    (None, ferr)
+                } else {
+                    let n_user = xal_list_len(user_paths);
+                    let mkey = xal_manifest_key(comp_key, fstats);
+                    let (plan_ok, p_inc_std, p_x2s, p_raws) = xal_try_load_plan(secret, plan_path, mkey, cache_dir);
+                    if al_truthy(plan_ok) {
+                        let scan_ns = al_wrap((sys_time_ns() - t_scan0));
+                        let n_all = xal_list_len(p_x2s);
+                        let meta = vec![out_elf, manifest_path, compiler_label, cache_dir, n_user, p_inc_std, n_all, 0, n_user, 0, true, true, nw, bss_size, secret];
+                        xal_finish_build(p_x2s, p_raws, meta, t_tot0, scan_ns, 0)
+                    } else {
+                        let rt_x2 = xal_path_join(cache_dir, concat("_runtime_", comp_key, ".xao2"));
+                        let rt_hit = xal_authentic_p(secret, rt_x2);
+                        let rt_entry = (if al_truthy(is_a64) { "xa-compile-rt-xao-a64" } else { "xa-compile-rt-xao" });
+                        let rt_job = (if (!al_truthy(rt_hit)) { vec![sym("base"), compiler_bin, rt_entry, "_runtime", cache_dir, rt_x2, 200000, secret] } else { None });
+                        let rt_pid = (if (al_truthy(rt_job) && (nw > 1)) { spawn(xal_rt_compile_worker, vec![self_(), rt_job]) } else { None });
+                        let rt_seq_job = (if (al_truthy(rt_job) && (nw <= 1)) { rt_job } else { None });
+                        let pres = xal_incr_pipeline(user_paths, fstats, rt_x2, rt_hit, rt_seq_job, manifest_path, out_elf, compiler_bin, comp_key, compiler_label, secret, target, is_a64, cache_dir, nw, bss_size, t_scan0);
+                        let rt_err = xal_join_rt_actor(rt_pid);
+                        let pipe_err = al_at(pres, 4);
+                        if al_truthy(pipe_err) {
+                            (None, pipe_err)
+                        } else if al_truthy(rt_err) {
+                            (None, rt_err)
+                        } else {
+                            let all_x2s = al_at(pres, 0);
+                            let meta = al_at(pres, 1);
+                            let scan_ns = al_at(pres, 2);
+                            let comp_ns = al_wrap((sys_time_ns() - al_at(pres, 3)));
+                            let _sp = xal_save_plan(secret, plan_path, mkey, al_at(meta, 5), all_x2s);
+                            xal_finish_build(all_x2s, None, meta, t_tot0, scan_ns, comp_ns)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Self-test helper appending an x86-64 RIP-relative instruction prefix, 4-byte placeholder, and TEXT_REL32 record.
+pub fn xal_emit_rip(code_rev: Val, rels_rev: Val, cur_len: Val, pfx_bytes: Val, sym_2: Val) -> Val {
+    let plen = pfx_bytes.len();
+    let rel_off = al_wrap((cur_len + plen));
+    let nc = cons(bytes_u32(0), cons(pfx_bytes, code_rev));
+    let nr = cons(cons(rel_off, sym_2), rels_rev);
+    (nc, nr, al_wrap((rel_off + 4)))
+}
+
+/// Self-test helper appending literal machine code bytes to the synthetic object code buffer.
+pub fn xal_emit_raw(code_rev: Val, cur_len: Val, b: Val) -> Val {
+    (cons(b, code_rev), al_wrap((cur_len + b.len())))
+}
+
+/// Construct a synthetic x86-64 XaoObject verifying global bounds, exports table, and cross-object relocations (returns exit code 42).
+pub fn xal_self_test_build_obj2() -> Val {
+    let (c1, r1, l1) = xal_emit_rip(None, None, 0, xal_bytes_of(vec![72, 141, 5]), "xg_const_val");
+    let (c2, l2) = xal_emit_raw(c1, l1, xal_bytes_of(vec![72, 199, 0, 10, 0, 0, 0]));
+    let (c3, r3, l3) = xal_emit_rip(c2, r1, l2, xal_bytes_of(vec![72, 141, 5]), "xm_mut_accum");
+    let (c4, l4) = xal_emit_raw(c3, l3, xal_bytes_of(vec![72, 199, 0, 2, 0, 0, 0, 195]));
+    let pad = xal_align_pad(l4, 16);
+    let c5 = (if (pad > 0) { cons(xal_nops(pad), c4) } else { c4 });
+    let fn_off = al_wrap((l4 + pad));
+    let (c6, r6, l6) = xal_emit_rip(c5, r3, fn_off, xal_bytes_of(vec![72, 141, 53]), "obj2_glob_bounds");
+    let (c7, l7) = xal_emit_raw(c6, l6, xal_bytes_of(vec![72, 139, 6, 72, 59, 70, 8, 116, 6, 184, 91, 0, 0, 0, 195]));
+    let (c8, r8, l8) = xal_emit_rip(c7, r6, l7, xal_bytes_of(vec![72, 141, 21]), "xg_const_val");
+    let (c9, l9) = xal_emit_raw(c8, l8, xal_bytes_of(vec![72, 59, 86, 8, 115, 6, 184, 92, 0, 0, 0, 195, 72, 59, 86, 16, 114, 6, 184, 92, 0, 0, 0, 195]));
+    let (c10, l10) = xal_emit_raw(c9, l9, xal_bytes_of(vec![72, 139, 70, 16, 72, 59, 70, 24, 116, 6, 184, 93, 0, 0, 0, 195]));
+    let (c11, r11, l11) = xal_emit_rip(c10, r8, l10, xal_bytes_of(vec![72, 141, 13]), "xm_mut_accum");
+    let (c12, l12) = xal_emit_raw(c11, l11, xal_bytes_of(vec![72, 59, 78, 24, 115, 6, 184, 94, 0, 0, 0, 195, 72, 59, 78, 32, 114, 6, 184, 94, 0, 0, 0, 195]));
+    let (c13, l13) = xal_emit_raw(c12, l12, xal_bytes_of(vec![72, 139, 70, 32, 72, 59, 70, 40, 116, 6, 184, 95, 0, 0, 0, 195]));
+    let (c14, r14, l14) = xal_emit_rip(c13, r11, l13, xal_bytes_of(vec![76, 139, 5]), "obj2_exports_ref");
+    let (c15, l15) = xal_emit_raw(c14, l14, xal_bytes_of(vec![77, 139, 0]));
+    let (c16, r16, l16) = xal_emit_rip(c15, r14, l15, xal_bytes_of(vec![76, 141, 13]), "obj2_name_cstr");
+    let (c17, l17) = xal_emit_raw(c16, l16, xal_bytes_of(vec![77, 57, 200, 116, 6, 184, 99, 0, 0, 0, 195, 72, 139, 2, 72, 3, 1]));
+    let (c18, r18, l18) = xal_emit_rip(c17, r16, l17, xal_bytes_of(vec![76, 139, 5]), "rt_ptr_to_obj2");
+    let (c19, _l19) = xal_emit_raw(c18, l18, xal_bytes_of(vec![73, 3, 0, 195]));
+    let cdata = bytes_concat(vec![bytes_u64(30), bytes_u64(0), "mock-fn", bytes_byte(0), bytes_u64(0), xal_zeros(48)]);
+    xal_build_obj("o_mock2_", "init_obj2", None, bytes_concat(reverse(c19)), vec![cons("init_obj2", 0), cons("obj2_get_exit_code", fn_off)], reverse(r18), bytes_u64(0), vec![cons("xg_const_val", 0)], bytes_u64(0), vec![cons("xm_mut_accum", 0)], cdata, vec![cons("obj2_cval", 0), cons("obj2_clo_ptr", 8), cons("obj2_name_cstr", 16), cons("obj2_exports_ref", 24), cons("obj2_glob_bounds", 32)], vec![cons(8, "obj2_get_exit_code"), cons(24, "xa_exports_table"), cons(32, "xa_user_globals_start"), cons(40, "xa_const_globals_start"), cons(48, "xa_const_globals_end"), cons(56, "xa_mut_globals_start"), cons(64, "xa_mut_globals_end"), cons(72, "xa_user_globals_end")], vec![vec!["mock-fn", "obj2_clo_ptr", "obj2_name_cstr", 0]])
+}
+
+/// Self-test suite validating signature scanning, module exports, XSG7 round-trip, !unique/cap masks, XIF1 parsing, and CLI bounds.
+// !caps: !try
+pub fn xal_run_self_test_sigs() -> Val {
+    let sample = bytes_concat(vec!["; comment (def fake (x) x)\n", "(def g-str () \"(def in-str (a) a)\")\n", "'(def quoted-fn (q) q)\n", "'\"str-clears-quote\" (def after-str (s) s)\n", "(defun add-two ; inline comment\n", "  (a b) (+ a b *ext-g* (ext-fn a)))\n", "(def- helper () nil)\n", "(def zero-nil nil 7)\n"]);
+    let sig = xal_scan_sigs(sample);
+    let df = al_at(sig, 0);
+    let ldf = al_at(sig, 1);
+    let refs = al_at(sig, 3);
+    let ext_str = xal_format_externs(vec![cons("ext-fn", 1), cons("mut", cons(1, 1)), cons("log1", cons(1, cons(0, 1))), cons("um", cons(2, cons(1, 257)))]);
+    if (!((df.len() == 4) && (df.get("g-str") == 0) && (df.get("after-str") == 1) && (df.get("add-two") == 2) && (df.get("zero-nil") == 0))) {
+        "Self-test failed: bad defuns map"
+    } else if (!((ldf.len() == 1) && (ldf.get("helper") == 0))) {
+        "Self-test failed: bad local-defuns map"
+    } else if (!(refs.contains_key("*ext-g*") && refs.contains_key("ext-fn"))) {
+        "Self-test failed: missing referenced_syms"
+    } else if (refs.contains_key("fake") || refs.contains_key("in-str")) {
+        "Self-test failed: comment or string leaked into referenced_syms"
+    } else if df.contains_key("quoted-fn") {
+        "Self-test failed: quoted-fn wrongly recorded as defun"
+    } else if (!(ext_str == "((ext-fn . 1) (mut 1 . 1) (log1 1 0 . 1) (um 2 1 . 257))\n")) {
+        concat("Self-test failed: bad format-externs: ", ext_str)
+    } else if (!(al_truthy(xal_is_int_slice("99999999999999999999", 0, 20)))) {
+        "Self-test failed: BigInt token should scan as integer"
+    } else {
+        let mod_sample = bytes_concat(vec!["(import base)\n", "(module util.math (export add typed)\n", "  (import helper :as h)\n", "  (def- priv (x) x)\n", "  (def unexp () 1)\n", "  (def add (a b) (+ a b))\n", "  (def typed ((x i64) (y (vec i64))) -> i64 (+ x 1)))\n"]);
+        let msig = xal_scan_sigs(mod_sample);
+        let mdf = al_at(msig, 0);
+        let mldf = al_at(msig, 1);
+        let mimps = al_at(msig, 4);
+        if (!((mdf.len() == 2) && (mdf.get("util.math/add") == 2) && (mdf.get("util.math/typed") == 2))) {
+            "Self-test failed: bad module exported defuns map"
+        } else if (!((mldf.len() == 2) && (mldf.get("util.math/priv") == 1) && (mldf.get("util.math/unexp") == 0))) {
+            "Self-test failed: bad module local-defuns map"
+        } else if (!(mimps.contains_key("base") && mimps.contains_key("helper"))) {
+            "Self-test failed: missing module imports"
+        } else {
+            let (_ov, ok_ov) = xal_parse_int_slice("99999999999999999999", 0, 20);
+            if al_truthy(ok_ov) {
+                "Self-test failed: integer overflow was not rejected"
+            } else {
+                let (_o1, e_w) = xal_parse_cli(vec!["--workers", "65"], vec!["", "", "", "", 4, 180224, None, None, "x86_64-linux"]);
+                if e_w.is_none() {
+                    "Self-test failed: --workers 65 was not rejected"
+                } else {
+                    let (_o2, e_b) = xal_parse_cli(vec!["--bss-size", "268435457"], vec!["", "", "", "", 4, 180224, None, None, "x86_64-linux"]);
+                    if e_b.is_none() {
+                        "Self-test failed: --bss-size > 256MiB was not rejected"
+                    } else {
+                        let xif_err = xal_run_self_test_xif();
+                        if al_truthy(xif_err) {
+                            xif_err
+                        } else {
+                            let s_a1 = al_at(xal_scan_sigs("(struct pt (x i64))\n"), 7);
+                            let s_a2 = al_at(xal_scan_sigs("(struct pt (x i64) (y i64))\n"), 7);
+                            let s_b1 = al_at(xal_scan_sigs("(data box (Box (v i64)))\n"), 7);
+                            let s_b2 = al_at(xal_scan_sigs("(data box (Box (v i64)) Empty)\n"), 7);
+                            let s_c1 = al_at(xal_scan_sigs("(defmacro m (x) x)\n"), 7);
+                            let s_c2 = al_at(xal_scan_sigs("(defmacro m (x) (+ x 1))\n"), 7);
+                            let s_d1 = al_at(xal_scan_sigs("(module foo (export a) (import b :only (x) :as c) (def a () 1))\n"), 7);
+                            let s_d2 = al_at(xal_scan_sigs("(module foo (export a) (import b :only (x y) :as c) (def a () 1))\n"), 7);
+                            let s_d3 = al_at(xal_scan_sigs("(module foo (export a) (import b :only (x) :as d) (def a () 1))\n"), 7);
+                            let s_d4 = al_at(xal_scan_sigs("(module foo (export a e) (import b :only (x) :as c) (def a () 1))\n"), 7);
+                            let cmap0 = map_put(HashMap::new(), "u.aln", xal_scan_summary("(struct pt (x i64))\n(def f () 1)\n", 30, 7, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"));
+                            let blob = xal_enc_sig_entries(vec!["u.aln"], cmap0, vec![bytes_u32(1), "XSG7"]);
+                            let cmap1 = xal_dec_sig_entries(blob, 8, blob.len(), 1, HashMap::new());
+                            let sum_u = xal_scan_summary("(def mut ((v !vec)) -> !vec v)\n", 31, 1, "1111111111111111111111111111111111111111111111111111111111111111");
+                            let sum_s = xal_scan_summary("(def mut ((v vec)) -> vec v)\n", 30, 1, "2222222222222222222222222222222222222222222222222222222222222222");
+                            let umap_u = xal_unpack_u64_map(al_at(sum_u, 8));
+                            let umap_s = xal_unpack_u64_map(al_at(sum_s, 8));
+                            let ext_u = xal_format_externs(vec![cons("mut", xal_ext_sig_val("mut", 1, umap_u, HashMap::new()))]);
+                            let ext_s = xal_format_externs(vec![cons("mut", xal_ext_sig_val("mut", 1, umap_s, HashMap::new()))]);
+                            let sum_m = xal_scan_summary("(def mfn ((a i64) (b !i64-vec) (c (vec i64)) (d !map (> (len d) 0))) -> i64 0)\n", 79, 1, "3333333333333333333333333333333333333333333333333333333333333333");
+                            let umap_m = xal_unpack_u64_map(al_at(sum_m, 8));
+                            let sum_mod = xal_scan_summary("(module um (export mu) (def mu ((v !vec)) -> !vec v) (def hu ((v !vec)) v))\n", 73, 1, "4444444444444444444444444444444444444444444444444444444444444444");
+                            let umap_mod = xal_unpack_u64_map(al_at(sum_mod, 8));
+                            let sum_c0 = xal_scan_summary("(def cfn (x) x)\n", 15, 1, "5555555555555555555555555555555555555555555555555555555555555555");
+                            let sum_c1 = xal_scan_summary("(def cfn (x) !io (print x))\n", 27, 1, "6666666666666666666666666666666666666666666666666666666666666666");
+                            let sum_c2 = xal_scan_summary("(def cret ((x i64)) -> (vec i64) (!fs-ro !dyn) x)\n", 50, 1, "7777777777777777777777777777777777777777777777777777777777777777");
+                            let sum_c3 = xal_scan_summary("(def cnil nil -> (i64 (> result 0)) (!io !try) 1)\n", 49, 1, "8888888888888888888888888888888888888888888888888888888888888888");
+                            let sum_cm = xal_scan_summary("(module cm (export cpub) (def cpub () !exec 1) (def chid () !net 2))\n", 73, 1, "9999999999999999999999999999999999999999999999999999999999999999");
+                            let cpm_c0 = xal_unpack_u64_map(al_at(sum_c0, 9));
+                            let cpm_c1 = xal_unpack_u64_map(al_at(sum_c1, 9));
+                            let cpm_c2 = xal_unpack_u64_map(al_at(sum_c2, 9));
+                            let cpm_c3 = xal_unpack_u64_map(al_at(sum_c3, 9));
+                            let cpm_cm = xal_unpack_u64_map(al_at(sum_cm, 9));
+                            let ccache0 = map_put(HashMap::new(), "c.aln", sum_c1);
+                            let cblob = xal_enc_sig_entries(vec!["c.aln"], ccache0, vec![bytes_u32(1), "XSG7"]);
+                            let ccache1 = xal_dec_sig_entries(cblob, 8, cblob.len(), 1, HashMap::new());
+                            let sum_mm = xal_scan_summary("(module m (def helper () 99))\n(module n (export g) (def g () (helper)))\n", 72, 1, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+                            let sum_mm_loc = xal_scan_summary("(module m (def helper () 99) (def f () (helper)))\n", 50, 1, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+                            let hlp_tok = concat(bytes_u32(6), "helper");
+                            if ((string_find(al_at(sum_mm, 5), hlp_tok, 0) < 0) || (string_find(al_at(sum_mm_loc, 5), hlp_tok, 0) >= 0)) {
+                                "Self-test failed: cross-module top-level extern hidden by sibling module def"
+                            } else if ((s_a1 == s_a2) || (s_b1 == s_b2) || (s_c1 == s_c2) || (s_d1 == s_d2) || (s_d1 == s_d3) || (s_d1 == s_d4) || (!(al_at(cmap1.get("u.aln"), 7) == s_a1))) {
+                                "Self-test failed: XSG7 decl signature mismatch"
+                            } else if ((!(umap_u.get("mut") == 1)) || umap_s.contains_key("mut") || (al_at(sum_u, 7) == al_at(sum_s, 7)) || (!(umap_m.get("mfn") == 10)) || (!(umap_mod.get("um/mu") == 1)) || umap_mod.contains_key("um/hu")) {
+                                "Self-test failed: !unique umask extraction or hash invalidation"
+                            } else if ((!(ext_u == "((mut 1 . 1))\n")) || (!(ext_s == "((mut . 1))\n"))) {
+                                concat("Self-test failed: !unique externs formatting: ", ext_u, " / ", ext_s)
+                            } else if (cpm_c0.contains_key("cfn") || (!(cpm_c1.get("cfn") == 1)) || (al_at(sum_c0, 7) == al_at(sum_c1, 7)) || (!(cpm_c2.get("cret") == 258)) || (!(cpm_c3.get("cnil") == 129)) || (!(cpm_cm.get("cm/cpub") == 16)) || cpm_cm.contains_key("cm/chid") || (!(al_at(ccache1.get("c.aln"), 9) == al_at(sum_c1, 9)))) {
+                                "Self-test failed: effect cap cmask scan, hash invalidation, or XSG7 cap round-trip"
+                            } else {
+                                None
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Interface (XIF1) protocol: trigger/meta/sig lines parse, bad input is rejected
+pub fn xal_run_self_test_xif() -> Val {
+    let txt = bytes_concat(vec!["XIF1\n", "T pt make-pt mod:m\n", "M (__xa_struct_meta \"pt\" 1 (0) 0 (any) nil)\n", "S make-pt 1 (def make-pt ((x any)) -> pt nil)\n"]);
+    let (rec, err) = xal_xif_parse(txt);
+    if al_truthy(err) {
+        concat("Self-test failed: interface parse: ", err)
+    } else if (!((al_at(rec, 0) == vec!["pt", "make-pt", "mod:m"]) && (xal_list_len(al_at(rec, 1)) == 1) && (head(al_at(rec, 1)) == "(__xa_struct_meta \"pt\" 1 (0) 0 (any) nil)") && (xal_list_len(al_at(rec, 2)) == 1) && (al_at(head(al_at(rec, 2)), 0) == "make-pt") && (al_at(head(al_at(rec, 2)), 1) == 1) && (al_at(head(al_at(rec, 2)), 2) == "(def make-pt ((x any)) -> pt nil)"))) {
+        "Self-test failed: bad interface record"
+    } else {
+        let (_r2, e2) = xal_xif_parse("XIF0\n");
+        let (_r3, e3) = xal_xif_parse("XIF1\nS broken\n");
+        if (al_truthy(e2) && al_truthy(e3)) {
+            None
+        } else {
+            "Self-test failed: malformed interface accepted"
+        }
+    }
+}
+
+/// Self-test suite verifying cross-unit !unique contract enforcement, closure-escape rejection, and defmacro prescan edge cases.
+// !caps: (!fs !exec !actors !try)
+pub fn xal_st_uniq_link_checks() -> Val {
+    let u1_xao1 = bytes_concat(vec!["XAO1 o_u1_\nINIT NONE\nTEXT_LEN 1\nTEXT_HEX c3\n", "TEXT_DEF xfn:mut$u 0\nGDATA_LEN 0\nGDATA_HEX \n", "CDATA_LEN 0\nCDATA_HEX \n", "UNIQ_EXPORT mut 1\nEND\n"]);
+    let u2_miss_xao1 = bytes_concat(vec!["XAO1 o_u2_\nINIT NONE\nTEXT_LEN 5\nTEXT_HEX e800000000\n", "TEXT_DEF _start 0\nTEXT_REL32 1 xfn:mut\nGDATA_LEN 0\nGDATA_HEX \n", "CDATA_LEN 0\nCDATA_HEX \nEND\n"]);
+    let u2_badm_xao1 = bytes_concat(vec!["XAO1 o_u2b_\nINIT NONE\nTEXT_LEN 5\nTEXT_HEX e800000000\n", "TEXT_DEF _start 0\nTEXT_REL32 1 xfn:mut$u\nGDATA_LEN 0\nGDATA_HEX \n", "CDATA_LEN 0\nCDATA_HEX \nUNIQ_CHECKED mut 2\nEND\n"]);
+    let u2_clo_xao1 = bytes_concat(vec!["XAO1 o_u2c_\nINIT NONE\nTEXT_LEN 7\nTEXT_HEX 488d0500000000\n", "TEXT_DEF _start 0\nTEXT_REL32 3 xclo:mut\nGDATA_LEN 0\nGDATA_HEX \n", "CDATA_LEN 0\nCDATA_HEX \nEND\n"]);
+    let u2_ok_xao1 = bytes_concat(vec!["XAO1 o_u2ok_\nINIT NONE\nTEXT_LEN 5\nTEXT_HEX e800000000\n", "TEXT_DEF _start 0\nTEXT_REL32 1 xfn:mut$u\nGDATA_LEN 0\nGDATA_HEX \n", "CDATA_LEN 0\nCDATA_HEX \nUNIQ_CHECKED mut 1\nEND\n"]);
+    let (o1, e1) = xal_parse_xao1(u1_xao1);
+    let (o2m, e2m) = xal_parse_xao1(u2_miss_xao1);
+    let (o2b, e2b) = xal_parse_xao1(u2_badm_xao1);
+    let (o2c, e2c) = xal_parse_xao1(u2_clo_xao1);
+    let (o2k, e2k) = xal_parse_xao1(u2_ok_xao1);
+    if (al_truthy(e1) || al_truthy(e2m) || al_truthy(e2b) || al_truthy(e2c) || al_truthy(e2k)) {
+        "Self-test failed: XAO1 parse error in !unique test"
+    } else {
+        let (q1, d1) = xal_decode_xao2(xal_encode_xao2(o1));
+        let (q2m, d2m) = xal_decode_xao2(xal_encode_xao2(o2m));
+        let (q2b, d2b) = xal_decode_xao2(xal_encode_xao2(o2b));
+        let (q2c, d2c) = xal_decode_xao2(xal_encode_xao2(o2c));
+        let (q2k, d2k) = xal_decode_xao2(xal_encode_xao2(o2k));
+        if (al_truthy(d1) || al_truthy(d2m) || al_truthy(d2b) || al_truthy(d2c) || al_truthy(d2k)) {
+            "Self-test failed: XAO6 round-trip error in !unique test"
+        } else {
+            let s1 = xal_serialize_xao1(q1);
+            if (string_find(s1, "UNIQ_EXPORT mut 1\n", 0) < 0) {
+                "Self-test failed: UNIQ_EXPORT missing from XAO1 serialization"
+            } else {
+                let (_st1, err_m) = xal_link_xao_objects(vec![q1, q2m], "/dev/null", 0, 1);
+                let (_st2, err_b) = xal_link_xao_objects(vec![q1, q2b], "/dev/null", 0, 1);
+                let (_st3, err_c) = xal_link_xao_objects(vec![q1, q2c], "/dev/null", 0, 1);
+                let err_ok = xal_verify_uniq_links(xal_idx_list(vec![q1, q2k], 0, None));
+                if (!(err_m == "Link error: cross-unit !unique contract mismatch for mut")) {
+                    concat("Self-test failed: missing UNIQ_CHECKED not caught: ", (if al_truthy(err_m) { err_m } else { "nil" }))
+                } else if (!(err_b == "Link error: cross-unit !unique contract mismatch for mut")) {
+                    concat("Self-test failed: mismatched UNIQ_CHECKED not caught: ", (if al_truthy(err_b) { err_b } else { "nil" }))
+                } else if (!(err_c == "Link error: !unique function mut cannot escape as closure across .xao2")) {
+                    concat("Self-test failed: cross-unit closure escape not caught: ", (if al_truthy(err_c) { err_c } else { "nil" }))
+                } else if al_truthy(err_ok) {
+                    concat("Self-test failed: valid UNIQ_CHECKED rejected: ", err_ok)
+                } else {
+                    let s_uq = xal_scan_sigs("(defun f ((v (!unique vec)) (w !map)) v)");
+                    let u_map = al_at(s_uq, 8);
+                    let s_mr = xal_scan_summary("(module M (def helper () 2))\n(def main () (helper))\n", 52, 1, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+                    let cbin = al_at(s_mr, 5);
+                    if (!(u_map.get("f") == 3)) {
+                        concat("Self-test failed: (!unique vec) + !map umask expected 3, got ", u_map.get("f").to_string())
+                    } else if (string_find(cbin, concat(bytes_u32(6), "helper"), 0) < 0) {
+                        "Self-test failed: mod-raw hid top-level external helper"
+                    } else if (!(al_truthy(xal_may_have_defmacro_p("(defmacro foo (x) x)")))) {
+                        "Self-test failed: defmacro detector missed (defmacro ...)"
+                    } else if (!(al_truthy(xal_may_have_defmacro_p("(DEFMACRO foo (x) x)")))) {
+                        "Self-test failed: defmacro detector missed uppercase DEFMACRO"
+                    } else if al_truthy(xal_may_have_defmacro_p("; defmacro in comment\n\"defmacro in string\"\n(def my-defmacro-fn (x) x)")) {
+                        "Self-test failed: defmacro detector false positive"
+                    } else if (!(al_truthy(xal_may_have_defmacro_p("(|defmacro| foo (x) x)")))) {
+                        "Self-test failed: defmacro detector missed |defmacro|"
+                    } else if (!(al_truthy(xal_may_have_defmacro_p("(|de\\fmacro| foo (x) x)")))) {
+                        "Self-test failed: defmacro detector missed |de\\fmacro|"
+                    } else if (!(al_truthy(xal_may_have_defmacro_p("|a\"b|(defmacro foo (x) x)")))) {
+                        "Self-test failed: defmacro detector broke on quote inside |...|"
+                    } else if (!(al_truthy(xal_may_have_defmacro_p("|a;b|(defmacro foo (x) x)")))) {
+                        "Self-test failed: defmacro detector broke on semicolon inside |...|"
+                    } else if al_truthy(xal_may_have_defmacro_p("(def |f| () 1e999)\n(def |a\\|defmacro| () 1)")) {
+                        "Self-test failed: defmacro detector false positive on |...|"
+                    } else {
+                        None
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Self-test helper round-tripping an XAO1 snippet through XAO1 parse, XAO6 encode, and XAO6 decode.
+pub fn xal_st_cap_roundtrip(raw: Val) -> Val {
+    let (o, pe) = xal_parse_xao1(raw);
+    if al_truthy(pe) {
+        (None, pe)
+    } else {
+        let (q, de) = xal_decode_xao2(xal_encode_xao2(o));
+        (q, de)
+    }
+}
+
+/// Self-test suite verifying cross-unit CAP_EXPORT/CAP_CHECKED, EFF_ESCAPE, PURE_IND_CALL, and !dyn link rules.
+// !caps: (!fs !exec !actors !try)
+pub fn xal_st_cap_link_checks() -> Val {
+    let c1_xao1 = "XAO1 o_c1_\nINIT NONE\nTEXT_LEN 1\nTEXT_HEX c3\nTEXT_DEF xfn:log1 0\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nCAP_EXPORT log1 1\nEND\n";
+    let c2m_xao1 = "XAO1 o_c2m_\nINIT NONE\nTEXT_LEN 5\nTEXT_HEX e800000000\nTEXT_DEF _start 0\nTEXT_REL32 1 xfn:log1\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nEND\n";
+    let c2b_xao1 = "XAO1 o_c2b_\nINIT NONE\nTEXT_LEN 5\nTEXT_HEX e800000000\nTEXT_DEF _start 0\nTEXT_REL32 1 xfn:log1\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nCAP_CHECKED log1 2\nEND\n";
+    let c2c_xao1 = "XAO1 o_c2c_\nINIT NONE\nTEXT_LEN 7\nTEXT_HEX 488d0500000000\nTEXT_DEF _start 0\nTEXT_REL32 3 xclo:log1\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nCAP_CHECKED log1 1\nEND\n";
+    let c2c2_xao1 = "XAO1 o_c2c2_\nINIT NONE\nTEXT_LEN 7\nTEXT_HEX 488d0500000000\nTEXT_DEF _start 0\nTEXT_REL32 3 xclo:log1\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nEFF_ESCAPE 1\nCAP_CHECKED log1 2\nEND\n";
+    let c2k_xao1 = "XAO1 o_c2k_\nINIT NONE\nTEXT_LEN 5\nTEXT_HEX e800000000\nTEXT_DEF _start 0\nTEXT_REL32 1 xfn:log1\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nCAP_CHECKED log1 1\nEND\n";
+    let c2ck_xao1 = "XAO1 o_c2ck_\nINIT NONE\nTEXT_LEN 7\nTEXT_HEX 488d0500000000\nTEXT_DEF _start 0\nTEXT_REL32 3 xclo:log1\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nEFF_ESCAPE 1\nCAP_CHECKED log1 1\nEND\n";
+    let cself_xao1 = "XAO1 o_cs_\nINIT NONE\nTEXT_LEN 7\nTEXT_HEX 488d0500000000\nTEXT_DEF xfn:log1 0\nTEXT_REL32 3 xclo:log1\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nCAP_EXPORT log1 1\nEFF_ESCAPE 1\nEND\n";
+    let cpic_xao1 = "XAO1 o_cpic_\nINIT NONE\nTEXT_LEN 1\nTEXT_HEX c3\nTEXT_DEF _start 0\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nPURE_IND_CALL 1\nEND\n";
+    let cdyn1_xao1 = "XAO1 o_cd1_\nINIT NONE\nTEXT_LEN 1\nTEXT_HEX c3\nTEXT_DEF xfn:dyn_fn 0\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nCAP_EXPORT dyn_fn 256\nEND\n";
+    let cdyn2b_xao1 = "XAO1 o_cd2b_\nINIT NONE\nTEXT_LEN 7\nTEXT_HEX 488d0500000000\nTEXT_DEF _start 0\nTEXT_REL32 3 xclo:dyn_fn\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nCAP_CHECKED dyn_fn 256\nEND\n";
+    let cdyn_sb_xao1 = "XAO1 o_cdsb_\nINIT NONE\nTEXT_LEN 7\nTEXT_HEX 488d0500000000\nTEXT_DEF xfn:dyn_fn 0\nTEXT_REL32 3 xclo:dyn_fn\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nCAP_EXPORT dyn_fn 256\nEND\n";
+    let cdyn_u1_xao1 = "XAO1 o_cdu1_\nINIT NONE\nTEXT_LEN 5\nTEXT_HEX e800000000\nTEXT_DEF _start 0\nTEXT_REL32 1 xfn:apply-dyn\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nEFF_ESCAPE 1\nCAP_CHECKED apply-dyn 256\nEND\n";
+    let cdyn_u2_xao1 = "XAO1 o_cdu2_\nINIT NONE\nTEXT_LEN 1\nTEXT_HEX c3\nTEXT_DEF xfn:apply-dyn 0\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nCAP_EXPORT apply-dyn 256\nEND\n";
+    let (q1, e1) = xal_st_cap_roundtrip(c1_xao1);
+    let (q2m, e2m) = xal_st_cap_roundtrip(c2m_xao1);
+    let (q2b, e2b) = xal_st_cap_roundtrip(c2b_xao1);
+    let (q2c, e2c) = xal_st_cap_roundtrip(c2c_xao1);
+    let (q2c2, e2c2) = xal_st_cap_roundtrip(c2c2_xao1);
+    let (q2k, e2k) = xal_st_cap_roundtrip(c2k_xao1);
+    let (q2ck, e2ck) = xal_st_cap_roundtrip(c2ck_xao1);
+    let (qself, eself) = xal_st_cap_roundtrip(cself_xao1);
+    let (qpic, epic) = xal_st_cap_roundtrip(cpic_xao1);
+    let (qd1, ed1) = xal_st_cap_roundtrip(cdyn1_xao1);
+    let (qd2b, ed2b) = xal_st_cap_roundtrip(cdyn2b_xao1);
+    let (qdsb, edsb) = xal_st_cap_roundtrip(cdyn_sb_xao1);
+    let (qu1, eu1) = xal_st_cap_roundtrip(cdyn_u1_xao1);
+    let (qu2, eu2) = xal_st_cap_roundtrip(cdyn_u2_xao1);
+    if (al_truthy(e1) || al_truthy(e2m) || al_truthy(e2b) || al_truthy(e2c) || al_truthy(e2c2) || al_truthy(e2k) || al_truthy(e2ck) || al_truthy(eself) || al_truthy(epic) || al_truthy(ed1) || al_truthy(ed2b) || al_truthy(edsb) || al_truthy(eu1) || al_truthy(eu2)) {
+        "Self-test failed: XAO1/XAO6 round-trip error in cap test"
+    } else {
+        let s1 = xal_serialize_xao1(q1);
+        let s2ck = xal_serialize_xao1(q2ck);
+        let spic = xal_serialize_xao1(qpic);
+        if ((string_find(s1, "CAP_EXPORT log1 1\n", 0) < 0) || (string_find(s2ck, "CAP_CHECKED log1 1\n", 0) < 0) || (string_find(s2ck, "EFF_ESCAPE 1\n", 0) < 0) || (string_find(spic, "PURE_IND_CALL 1\n", 0) < 0)) {
+            "Self-test failed: cap directive missing from XAO1 serialization"
+        } else {
+            let (_l1, err_m) = xal_link_xao_objects(vec![q1, q2m], "/dev/null", 0, 1);
+            let (_l2, err_b) = xal_link_xao_objects(vec![q1, q2b], "/dev/null", 0, 1);
+            let (_l3, err_c) = xal_link_xao_objects(vec![q1, q2c], "/dev/null", 0, 1);
+            let (_l4, err_c2) = xal_link_xao_objects(vec![q1, q2c2], "/dev/null", 0, 1);
+            let (_l5, err_pic) = xal_link_xao_objects(vec![q2ck, qpic], "/dev/null", 0, 1);
+            let (_l6, err_dyn_esc) = xal_link_xao_objects(vec![qd1, qd2b], "/dev/null", 0, 1);
+            let (_l7, err_dyn_self) = xal_link_xao_objects(vec![qdsb], "/dev/null", 0, 1);
+            let err_ok = xal_verify_cap_links(xal_idx_list(vec![q1, q2k], 0, None));
+            let err_cok = xal_verify_cap_links(xal_idx_list(vec![q1, q2ck], 0, None));
+            let err_sok = xal_verify_cap_links(xal_idx_list(vec![qself], 0, None));
+            let err_dyn_ok = xal_verify_cap_links(xal_idx_list(vec![qu1, qu2], 0, None));
+            if (!(err_m == "Link error: cross-unit capability mismatch for log1")) {
+                concat("Self-test failed: missing CAP_CHECKED not caught: ", (if al_truthy(err_m) { err_m } else { "nil" }))
+            } else if (!(err_b == "Link error: cross-unit capability mismatch for log1")) {
+                concat("Self-test failed: mismatched CAP_CHECKED not caught: ", (if al_truthy(err_b) { err_b } else { "nil" }))
+            } else if (!(err_c == "Link error: effectful function log1 cannot escape as closure across .xao2 without !dyn")) {
+                concat("Self-test failed: cap closure escape without !dyn not caught: ", (if al_truthy(err_c) { err_c } else { "nil" }))
+            } else if (!(err_c2 == "Link error: effectful function log1 cannot escape as closure across .xao2 without !dyn")) {
+                concat("Self-test failed: cap closure escape CAP_CHECKED mismatch not caught: ", (if al_truthy(err_c2) { err_c2 } else { "nil" }))
+            } else if (!(err_pic == "Link error: cannot link pure dynamic closure call with escaping effectful closure")) {
+                concat("Self-test failed: EFF_ESCAPE + PURE_IND_CALL not caught: ", (if al_truthy(err_pic) { err_pic } else { "nil" }))
+            } else if (!(al_truthy(err_dyn_esc) && (string_find(err_dyn_esc, "Link error", 0) >= 0))) {
+                concat("Self-test failed: !dyn closure escape without EFF_ESCAPE not caught: ", (if al_truthy(err_dyn_esc) { err_dyn_esc } else { "nil" }))
+            } else if (!(al_truthy(err_dyn_self) && (string_find(err_dyn_self, "Link error", 0) >= 0))) {
+                concat("Self-test failed: same-unit !dyn closure escape without EFF_ESCAPE not caught: ", (if al_truthy(err_dyn_self) { err_dyn_self } else { "nil" }))
+            } else if al_truthy(err_ok) {
+                concat("Self-test failed: valid CAP_CHECKED rejected: ", err_ok)
+            } else if al_truthy(err_cok) {
+                concat("Self-test failed: valid !dyn CAP_CHECKED closure rejected: ", err_cok)
+            } else if al_truthy(err_sok) {
+                concat("Self-test failed: valid same-unit !dyn closure rejected: ", err_sok)
+            } else if al_truthy(err_dyn_ok) {
+                concat("Self-test failed: valid EFF_ESCAPE + CAP_EXPORT !dyn(256) rejected: ", err_dyn_ok)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Create a mode-0700 private temporary directory for linker self-tests.
+// !caps: !exec
+pub fn xal_mktemp_dir(pfx: Val) -> Val {
+    let ex = sys_exec(vec!["/bin/sh", "-c", "PATH=/usr/bin:/bin; d=$(mktemp -d \"${TMPDIR:-/tmp}/${1}.XXXXXX\") && chmod 700 \"$d\" && printf %s \"$d\"", "_", pfx], "");
+    let rc = head(ex);
+    let out = head(tail(ex));
+    if ((rc == 0) && (out.len() > 0)) {
+        let n = out.len();
+        let clean = (if (al_at(out, al_wrap((n - 1))) == 10) { (&out[0..al_wrap((n - 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */) } else { out });
+        (clean, None)
+    } else {
+        (None, "Failed to create private temporary directory")
+    }
+}
+
+/// Recursively remove a temporary directory created during builds or self-tests.
+// !caps: !exec
+pub fn xal_rm_temp_dir(dir: Val) -> Val {
+    if (al_truthy(dir) && (dir.len() > 0)) {
+        let _ = sys_exec(vec!["/bin/rm", "-rf", "--", dir], "");
+        None
+    } else {
+        None
+    }
+}
+
+/// Reader parity: the dependency/signature scanner tokenizes |...|, strings and comments exactly like the compiler's reader.
+/// Expected defuns come from builtin parse-lisp; the scanner must report the same (name . arity) set, keep scanning code
+/// that follows tokens such as '|;| '|"| '|)|, and never leak comment/string/bar-token text into the symbol references.
+/// Extract the expected public (name . arity) map from builtin parse-lisp output for reader-parity testing.
+pub fn xal_rc_expected_defs(forms: Val, acc: Val) -> Val {
+    if forms.is_none() {
+        acc
+    } else if (pairp(head(forms)) && symbolp(head(head(forms))) && (head(head(forms)).to_string() == "def") && pairp(tail(head(forms))) && symbolp(head(tail(head(forms)))) && pairp(tail(tail(head(forms))))) {
+        xal_rc_expected_defs(tail(forms), map_put(acc, head(tail(head(forms))).to_string(), head(tail(tail(head(forms)))).len()))
+    } else {
+        xal_rc_expected_defs(tail(forms), acc)
+    }
+}
+
+/// Check that two defun arity maps agree on every key in ks.
+pub fn xal_rc_map_same(a: Val, b: Val, ks: Val) -> Val {
+    if ks.is_none() {
+        true
+    } else if (!(b.contains_key(head(ks)) && (a.get(head(ks)) == b.get(head(ks))))) {
+        None
+    } else {
+        xal_rc_map_same(a, b, tail(ks))
+    }
+}
+
+/// Assert that xal-scan-sigs extracts the exact same public defun arities as builtin parse-lisp on a sample.
+// !caps: !try
+pub fn xal_rc_check_text(label: Val, txt: Val) -> Val {
+    let r = xa_try((|| {
+    parse_lisp(txt)
+}));
+    if (!(al_eq(al_at(r, 0), sym("ok")))) {
+        concat(label, ": compiler reader rejects the sample: ", al_at(r, 1))
+    } else {
+        let want = xal_rc_expected_defs(al_at(r, 1), HashMap::new());
+        let sig = xal_scan_sigs(txt);
+        let got = al_at(sig, 0);
+        if ((want.len() == got.len()) && al_truthy(xal_rc_map_same(want, got, map_keys(want)))) {
+            None
+        } else {
+            concat(label, ": scanner defuns ", format_sexp(map_keys(got)), " differ from the compiler reader's ", format_sexp(map_keys(want)))
+        }
+    }
+}
+
+/// Locate tests/reader_corpus.aln relative to the current directory or parent directory.
+// !caps: !fs-ro
+pub fn xal_rc_corpus_path() -> Val {
+    if (!sys_stat("tests/reader_corpus.aln").is_none()) {
+        "tests/reader_corpus.aln"
+    } else if (!sys_stat("../tests/reader_corpus.aln").is_none()) {
+        "../tests/reader_corpus.aln"
+    } else {
+        None
+    }
+}
+
+/// Self-test checking signature-scanner parity with the compiler's reader on |...| escapes, strings, comments, and reader_corpus.aln.
+// !caps: (!fs-ro !try)
+pub fn xal_st_reader_parity() -> Val {
+    let s1 = bytes_concat(vec!["(def f1 (x) (+ x 1) '|;| (+ x 1000))\n", "(def |g h| (a b) '|\"| (zz a))\n", "(def f3 () '|)| (def-not 1))\n", "(def f4 (q) (ref-after |a b| |;| q))\n", "(def f5 () \"(def in-str (a) a) |\" ; (def in-comment () 1) |\n", "  (def |f 6| () 1))\n"]);
+    let e1 = xal_rc_check_text("sample", s1);
+    let sig1 = xal_scan_sigs(s1);
+    let refs1 = al_at(sig1, 3);
+    let e2 = (if (!(refs1.contains_key("zz") && refs1.contains_key("def-not") && refs1.contains_key("ref-after") && refs1.contains_key("g h"))) { "sample: code after |;| |\"| |)| tokens was not scanned as code" } else { (if (refs1.contains_key("in-str") || refs1.contains_key("in-comment") || refs1.contains_key("|g h|")) { "sample: string/comment/bar-token text leaked into references" } else { None }) });
+    let cp = xal_rc_corpus_path();
+    let e3 = (if cp.is_none() { None } else { xal_rc_check_text("corpus", read_file(cp)) });
+    if (!e1.is_none()) {
+        e1
+    } else if (!e2.is_none()) {
+        e2
+    } else if (!e3.is_none()) {
+        e3
+    } else {
+        None
+    }
+}
+
+/// Execute the full XAO1/XAO6/ELF64 linker self-test, linking and running a synthetic x86-64 binary expecting exit code 42.
+// !caps: (!fs !exec !actors !try)
+pub fn xal_run_self_test() -> Val {
+    let sig_err = xal_run_self_test_sigs();
+    if al_truthy(sig_err) {
+        (None, sig_err)
+    } else {
+        let uq_err = xal_st_uniq_link_checks();
+        if al_truthy(uq_err) {
+            (None, uq_err)
+        } else {
+            let cap_err = xal_st_cap_link_checks();
+            if al_truthy(cap_err) {
+                (None, cap_err)
+            } else {
+                let rt_text = xal_bytes_of(vec![232, 0, 0, 0, 0, 232, 0, 0, 0, 0, 72, 137, 199, 184, 60, 0, 0, 0, 15, 5]);
+                let rt_cdata = bytes_concat(vec![bytes_u64(10), bytes_u64(0)]);
+                let mock_rt = xal_build_obj("_runtime", None, true, rt_text, vec![cons("_start", 0)], vec![cons(1, "xa_init_program"), cons(6, "obj2_get_exit_code")], "", None, "", None, rt_cdata, vec![cons("rt_magic", 0), cons("rt_ptr_to_obj2", 8)], vec![cons(8, "obj2_cval")], None);
+                let mock_obj2 = xal_self_test_build_obj2();
+                let wire_rt = xal_serialize_xao1(mock_rt);
+                let wire_obj2 = xal_serialize_xao1(mock_obj2);
+                if (string_find(wire_rt, "MDATA_", 0) >= 0) {
+                    (None, "Self-test failed: empty MDATA should be omitted in XAO1")
+                } else if ((string_find(wire_obj2, "MDATA_LEN 8\n", 0) < 0) || (string_find(wire_obj2, "MDATA_DEF xm_mut_accum 0\n", 0) < 0)) {
+                    (None, "Self-test failed: MDATA directives missing from XAO1")
+                } else {
+                    let (p_rt, e1) = xal_parse_xao1(wire_rt);
+                    if al_truthy(e1) {
+                        (None, concat("Self-test XAO1 parse rt: ", e1))
+                    } else {
+                        let (p_obj2, e2) = xal_parse_xao1(wire_obj2);
+                        if al_truthy(e2) {
+                            (None, concat("Self-test XAO1 parse obj2: ", e2))
+                        } else if ((!(al_truthy(al_at(p_rt, 2)))) || al_truthy(al_at(p_obj2, 2))) {
+                            (None, "Self-test failed: runtime detection mismatch")
+                        } else {
+                            let (q_rt, e3) = xal_decode_xao2(xal_encode_xao2(p_rt));
+                            if al_truthy(e3) {
+                                (None, concat("Self-test XAO2 rt: ", e3))
+                            } else {
+                                let (q_obj2, e4) = xal_decode_xao2(xal_encode_xao2(p_obj2));
+                                if al_truthy(e4) {
+                                    (None, concat("Self-test XAO2 obj2: ", e4))
+                                } else {
+                                    let (td, td_err) = xal_mktemp_dir("xa_xao_selftest");
+                                    if al_truthy(td_err) {
+                                        (None, td_err)
+                                    } else {
+                                        let elf_path = xal_path_join(td, "selftest_elf");
+                                        let (stats, lerr) = xal_link_xao_objects(vec![q_rt, q_obj2], elf_path, 180224, 2);
+                                        if al_truthy(lerr) {
+                                            xal_rm_temp_dir(td);
+                                            (None, concat("Self-test link: ", lerr))
+                                        } else {
+                                            let st = sys_stat(elf_path);
+                                            let is_exec = (if al_truthy(st) { (!((nth(2, st) & 64) == 0)) } else { None });
+                                            let exres = sys_exec(vec![elf_path], "");
+                                            let rc = head(exres);
+                                            xal_rm_temp_dir(td);
+                                            if (!al_truthy(is_exec)) {
+                                                (None, "Self-test failed: output ELF64 not executable")
+                                            } else if (!(rc == 42)) {
+                                                (None, concat("Self-test ELF64 exited with ", rc.to_string(), ", expected 42"))
+                                            } else {
+                                                (stats, None)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Options vec (9 slots):
+/// 0:manifest 1:out-elf 2:compiler 3:cache-dir 4:workers 5:bss-size 6:json 7:self-test 8:target
+/// Parse alien-link CLI flags into the 9-slot options vector, validating target, worker count (0..64), and BSS size.
+pub fn xal_parse_cli(args: Val, opts: Val) -> Val {
+    if args.is_none() {
+        (opts, None)
+    } else {
+        let flag = head(args);
+        let rem = tail(args);
+        if (flag == "--self-test") {
+            xal_parse_cli(rem, map_put(opts, 7, true))
+        } else if (flag == "--json") {
+            xal_parse_cli(rem, map_put(opts, 6, true))
+        } else if (flag == "--manifest") {
+            if rem.is_none() {
+                (None, "Missing value for --manifest")
+            } else {
+                xal_parse_cli(tail(rem), map_put(opts, 0, head(rem)))
+            }
+        } else if (flag == "--out-elf") {
+            if rem.is_none() {
+                (None, "Missing value for --out-elf")
+            } else {
+                xal_parse_cli(tail(rem), map_put(opts, 1, head(rem)))
+            }
+        } else if (flag == "--compiler") {
+            if rem.is_none() {
+                (None, "Missing value for --compiler")
+            } else {
+                xal_parse_cli(tail(rem), map_put(opts, 2, head(rem)))
+            }
+        } else if (flag == "--cache-dir") {
+            if rem.is_none() {
+                (None, "Missing value for --cache-dir")
+            } else {
+                xal_parse_cli(tail(rem), map_put(opts, 3, head(rem)))
+            }
+        } else if (flag == "--target") {
+            if rem.is_none() {
+                (None, "Missing value for --target")
+            } else {
+                let ntgt = xal_norm_target(head(rem));
+                if al_truthy(ntgt) {
+                    xal_parse_cli(tail(rem), map_put(opts, 8, ntgt))
+                } else {
+                    (None, concat("Invalid --target (expected x86_64-linux or aarch64-linux): ", head(rem)))
+                }
+            }
+        } else if (flag == "--workers") {
+            if rem.is_none() {
+                (None, "Missing value for --workers")
+            } else {
+                let (w, ok) = xal_parse_int_slice(head(rem), 0, head(rem).len());
+                if (al_truthy(ok) && (w >= 0) && (w <= 64)) {
+                    xal_parse_cli(tail(rem), map_put(opts, 4, w))
+                } else {
+                    (None, concat("Invalid --workers (must be 0..64): ", head(rem)))
+                }
+            }
+        } else if (flag == "--bss-size") {
+            if rem.is_none() {
+                (None, "Missing value for --bss-size")
+            } else {
+                let (b, ok) = xal_parse_int_slice(head(rem), 0, head(rem).len());
+                if (al_truthy(ok) && (b >= 0) && (b <= 268435456)) {
+                    xal_parse_cli(tail(rem), map_put(opts, 5, b))
+                } else {
+                    (None, concat("Invalid --bss-size (must be 0..268435456): ", head(rem)))
+                }
+            }
+        } else {
+            (None, concat("Unknown argument: ", flag))
+        }
+    }
+}
+
+/// Encode a 4-bit nibble (0..15) as a lowercase hexadecimal ASCII byte for JSON escaping.
+pub fn xalj_hex_nibble(v: Val) -> Val {
+    if (v < 10) {
+        bytes_byte(al_wrap((48 + v)))
+    } else {
+        bytes_byte(al_wrap((87 + v)))
+    }
+}
+
+/// Escape a special or invalid byte into its JSON string escape sequence.
+pub fn xalj_json_esc_char(cc: Val) -> Val {
+    if (cc == 92) {
+        "\\\\"
+    } else if (cc == 34) {
+        "\\\""
+    } else if (cc == 10) {
+        "\\n"
+    } else if (cc == 13) {
+        "\\r"
+    } else if (cc == 9) {
+        "\\t"
+    } else {
+        concat("\\u00", xalj_hex_nibble(((cc >> 4) & 15)), xalj_hex_nibble((cc & 15)))
+    }
+}
+
+/// Check whether byte i is in bounds and within the UTF-8 continuation range [lo, hi].
+pub fn xalj_cont_at_p(s: Val, i: Val, n: Val, lo: Val, hi: Val) -> Val {
+    ((i < n) && ((al_at(s, i) >= lo) && (al_at(s, i) <= hi)))
+}
+
+/// Length (2..4) of the strictly valid UTF-8 sequence starting at i whose lead
+/// byte is >= 128, or 0 when the bytes there are not valid UTF-8 (overlong,
+/// surrogate, > U+10FFFF, truncated, lone continuation).
+pub fn xalj_utf8_len(s: Val, i: Val, n: Val) -> Val {
+    let c = al_at(s, i);
+    if ((c >= 194) && (c <= 223)) {
+        if al_truthy(xalj_cont_at_p(s, al_wrap((i + 1)), n, 128, 191)) {
+            2
+        } else {
+            0
+        }
+    } else if (c == 224) {
+        if (al_truthy(xalj_cont_at_p(s, al_wrap((i + 1)), n, 160, 191)) && al_truthy(xalj_cont_at_p(s, al_wrap((i + 2)), n, 128, 191))) {
+            3
+        } else {
+            0
+        }
+    } else if (c == 237) {
+        if (al_truthy(xalj_cont_at_p(s, al_wrap((i + 1)), n, 128, 159)) && al_truthy(xalj_cont_at_p(s, al_wrap((i + 2)), n, 128, 191))) {
+            3
+        } else {
+            0
+        }
+    } else if ((c >= 225) && (c <= 239)) {
+        if (al_truthy(xalj_cont_at_p(s, al_wrap((i + 1)), n, 128, 191)) && al_truthy(xalj_cont_at_p(s, al_wrap((i + 2)), n, 128, 191))) {
+            3
+        } else {
+            0
+        }
+    } else if (c == 240) {
+        if (al_truthy(xalj_cont_at_p(s, al_wrap((i + 1)), n, 144, 191)) && al_truthy(xalj_cont_at_p(s, al_wrap((i + 2)), n, 128, 191)) && al_truthy(xalj_cont_at_p(s, al_wrap((i + 3)), n, 128, 191))) {
+            4
+        } else {
+            0
+        }
+    } else if (c == 244) {
+        if (al_truthy(xalj_cont_at_p(s, al_wrap((i + 1)), n, 128, 143)) && al_truthy(xalj_cont_at_p(s, al_wrap((i + 2)), n, 128, 191)) && al_truthy(xalj_cont_at_p(s, al_wrap((i + 3)), n, 128, 191))) {
+            4
+        } else {
+            0
+        }
+    } else if ((c >= 241) && (c <= 243)) {
+        if (al_truthy(xalj_cont_at_p(s, al_wrap((i + 1)), n, 128, 191)) && al_truthy(xalj_cont_at_p(s, al_wrap((i + 2)), n, 128, 191)) && al_truthy(xalj_cont_at_p(s, al_wrap((i + 3)), n, 128, 191))) {
+            4
+        } else {
+            0
+        }
+    } else {
+        0
+    }
+}
+
+/// Valid UTF-8 passes through unchanged; every byte of an invalid sequence
+/// becomes \u00XX; quote, backslash and controls are escaped.
+pub fn xalj_json_esc_loop(s: Val, i: Val, n: Val, seg: Val, acc: Val) -> Val {
+    if (i >= n) {
+        let acc2 = (if (i > seg) { cons((&s[seg..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc) } else { acc });
+        bytes_concat(reverse(acc2))
+    } else {
+        let cc = al_at(s, i);
+        if (cc < 128) {
+            if ((cc == 34) || (cc == 92) || (cc < 32)) {
+                let acc2 = (if (i > seg) { cons((&s[seg..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc) } else { acc });
+                xalj_json_esc_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), cons(xalj_json_esc_char(cc), acc2))
+            } else {
+                xalj_json_esc_loop(s, al_wrap((i + 1)), n, seg, acc)
+            }
+        } else {
+            let ul = xalj_utf8_len(s, i, n);
+            if (ul > 0) {
+                xalj_json_esc_loop(s, al_wrap((i + ul)), n, seg, acc)
+            } else {
+                let acc2 = (if (i > seg) { cons((&s[seg..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc) } else { acc });
+                xalj_json_esc_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), cons(xalj_json_esc_char(cc), acc2))
+            }
+        }
+    }
+}
+
+/// Wrapper delegating JSON string escaping to the UTF-8-aware xalj-json-esc-loop.
+pub fn xal_json_esc_loop(s: Val, i: Val, n: Val, acc: Val) -> Val {
+    xalj_json_esc_loop(s, i, n, i, acc)
+}
+
+/// Format a string as a double-quoted JSON string literal.
+pub fn xal_json_str(s: Val) -> Val {
+    bytes_concat(vec!["\"", xal_json_esc_loop(s, 0, s.len(), None), "\""])
+}
+
+/// Format a Lisp boolean as JSON 'true' or 'false'.
+pub fn xal_json_bool(b: Val) -> Val {
+    if al_truthy(b) {
+        "true"
+    } else {
+        "false"
+    }
+}
+
+/// Print pretty-printed JSON build statistics (cache hits/misses, stage timings, ELF sizes, and relocation counts).
+// !caps: !io
+pub fn xal_print_build_json(st: Val) -> Val {
+    print(bytes_concat(vec!["{\n", "  \"out_elf\": ", xal_json_str(al_at(st, 0)), ",\n", "  \"manifest\": ", xal_json_str(al_at(st, 1)), ",\n", "  \"compiler\": ", xal_json_str(al_at(st, 2)), ",\n", "  \"cache_dir\": ", xal_json_str(al_at(st, 3)), ",\n", "  \"total_objects\": ", (al_at(st, 4)).to_string(), ",\n", "  \"user_objects\": ", (al_at(st, 5)).to_string(), ",\n", "  \"include_stdlib\": ", xal_json_bool(al_at(st, 6)), ",\n", "  \"hits\": ", (al_at(st, 7)).to_string(), ",\n", "  \"misses\": ", (al_at(st, 8)).to_string(), ",\n", "  \"user_hits\": ", (al_at(st, 9)).to_string(), ",\n", "  \"user_misses\": ", (al_at(st, 10)).to_string(), ",\n", "  \"rt_hit\": ", xal_json_bool(al_at(st, 11)), ",\n", "  \"stdlib_hit\": ", xal_json_bool(al_at(st, 12)), ",\n", "  \"scan_ms\": ", xal_fmt_ms10(al_at(st, 13)), ",\n", "  \"compile_ms\": ", xal_fmt_ms10(al_at(st, 14)), ",\n", "  \"load_ms\": ", xal_fmt_ms10(al_at(st, 15)), ",\n", "  \"link_ms\": ", xal_fmt_ms10(al_at(st, 16)), ",\n", "  \"total_ms\": ", xal_fmt_ms10(al_at(st, 17)), ",\n", "  \"elf_bytes\": ", (al_at(st, 18)).to_string(), ",\n", "  \"code_bytes\": ", (al_at(st, 19)).to_string(), ",\n", "  \"data_bytes\": ", (al_at(st, 20)).to_string(), ",\n", "  \"symbols\": ", (al_at(st, 21)).to_string(), ",\n", "  \"exports\": ", (al_at(st, 22)).to_string(), ",\n", "  \"rel32\": ", (al_at(st, 23)).to_string(), ",\n", "  \"rel64\": ", (al_at(st, 24)).to_string(), "\n", "}"]))
+}
+
+/// Print a concise single-line human-readable build summary with size, cache hits, and stage timings.
+// !caps: !io
+pub fn xal_print_build_text(st: Val) -> Val {
+    print(bytes_concat(vec!["Built ", al_at(st, 0), " (", (al_at(st, 18)).to_string(), " B, ", (al_at(st, 5)).to_string(), " engines, cache ", (al_at(st, 7)).to_string(), "/", (al_at(st, 4)).to_string(), " hits) in ", xal_fmt_ms10(al_at(st, 17)), " ms (scan=", xal_fmt_ms10(al_at(st, 13)), ", compile=", xal_fmt_ms10(al_at(st, 14)), ", load=", xal_fmt_ms10(al_at(st, 15)), ", link=", xal_fmt_ms10(al_at(st, 16)), ")"]))
+}
+
+/// Self-test verifying XAO1 symbol escaping/unescaping (including empty \e and special bytes) across XAO6 round-trips.
+pub fn xal_st_name_escape() -> Val {
+    let txt = concat("XAO1 o_esc_\nINIT NONE\nTEXT_LEN 1\nTEXT_HEX c3\nTEXT_DEF xfn:a\\sb\\tc\\nd\\r\\\\e;\"|#:,é% 0\n", "GDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nEXPORT a\\sb xclo:a\\sb @cdata+0 1\nEXPORT \\e xclo: @cdata+0 1\nEND\n");
+    let (o1, e1) = xal_parse_xao1(txt);
+    if al_truthy(e1) {
+        concat("name-escape parse: ", e1)
+    } else {
+        let defs = al_at(o1, 7);
+        let (q1, d1) = xal_decode_xao2(xal_encode_xao2(o1));
+        if al_truthy(d1) {
+            concat("name-escape XAO6 round trip: ", d1)
+        } else {
+            let s1 = xal_serialize_xao1(q1);
+            if (string_find(s1, "TEXT_DEF xfn:a\\sb\\tc\\nd\\r\\\\e", 0) < 0) {
+                "name-escape: serializer did not re-escape names"
+            } else if (string_find(s1, "EXPORT \\e xclo: ", 0) < 0) {
+                "name-escape: empty name not re-escaped"
+            } else {
+                let (o2, e2) = xal_parse_xao1(s1);
+                if (al_truthy(e2) || (!(al_at(o2, 7) == defs))) {
+                    "name-escape: serialize/parse round trip differs"
+                } else {
+                    let (_o3, e3) = xal_parse_xao1("XAO1 o_bad_\nTEXT_DEF xfn:a\\q 0\nEND\n");
+                    if e3.is_none() {
+                        "name-escape: malformed escape accepted"
+                    } else {
+                        None
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Cache identity self-tests: SHA-256 keys, key sensitivity, old-format caches ignored, stale temp reaping
+/// Check that a string is a 64-character lowercase hexadecimal SHA-256 digest.
+pub fn xal_st_hex_ok_p(h: Val) -> Val {
+    ((h.len() == 64) && (h == string_downcase(h)))
+}
+
+/// Self-test verifying SHA-256 content keys, manifest key sensitivity, length-prefixed multi-hashing, and bumped cache filenames.
+pub fn xal_st_cache_checks_1() -> Val {
+    let fa = vec![vec![0, "m/a.aln", 1, 0, xal_hash16("(def f () 1)")]];
+    let fb = vec![vec![0, "m/a.aln", 1, 0, xal_hash16("(def f () 2)")]];
+    let k1 = xal_manifest_key("ck", fa);
+    let k2 = xal_manifest_key("ck", fb);
+    let k3 = xal_manifest_key("ck2", fa);
+    if (!(xal_hash16("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")) {
+        "cache self-test: xal-hash16 is not SHA-256"
+    } else if (!al_truthy(xal_st_hex_ok_p(k1))) {
+        "cache self-test: manifest key is not a 256-bit hex digest"
+    } else if (k1 == k2) {
+        "cache self-test: manifest key unchanged after a one-byte source change"
+    } else if (k1 == k3) {
+        "cache self-test: manifest key ignores the compiler key"
+    } else if (xal_hash16("(def f () 1)") == xal_hash16("(def f () 2)")) {
+        "cache self-test: source hash ignores a one-byte change"
+    } else if (xal_hash16_multi(vec!["ab", "c"]) == xal_hash16_multi(vec!["a", "bc"])) {
+        "cache self-test: multi-key encoding is ambiguous"
+    } else if (xal_plan_file_name() == "_plan_v1.bin") {
+        "cache self-test: plan cache format not bumped"
+    } else if (xal_sig_file_name() == "_sigs_v5.bin") {
+        "cache self-test: sig cache format not bumped"
+    } else {
+        None
+    }
+}
+
+/// Self-test verifying private cache dir validation, stale .tmp_ reaping, legacy-format cleanup, and preservation of user files.
+// !caps: (!fs !exec !try)
+pub fn xal_st_cache_dir_checks(td: Val) -> Val {
+    let old_t = xal_path_join(td, ".tmp_mall_123.aln");
+    let new_t = xal_path_join(td, ".tmp_mall_456.aln");
+    let keep = xal_path_join(td, "keep_x.xao2");
+    let oldp = xal_path_join(td, "_plan_v1.bin");
+    let olds = xal_path_join(td, "_sigs_v5.bin");
+    let oldo = xal_path_join(td, "mod_0123456789abcdef.xao2");
+    let newo = xal_path_join(td, concat("mod_", xal_hash16("k"), ".xao2"));
+    let w6 = xa_try((|| {
+    bytes_write_file("x", oldo, 384)
+}));
+    let look = xal_path_join(td, "notes_0123456789abcdef.xao2");
+    let look2 = xal_path_join(td, "_sigs_v3.bin");
+    let orph = xal_path_join(td, "xif_0123456789abcdef.xif.mac");
+    let wl = xa_try((|| {
+    bytes_write_file("user", look, 384)
+}));
+    let wl2 = xa_try((|| {
+    bytes_write_file("user", look2, 384)
+}));
+    let wm = xa_try((|| {
+    bytes_write_file("m", orph, 384)
+}));
+    let wm1 = xa_try((|| {
+    bytes_write_file("m", concat(oldp, ".mac"), 384)
+}));
+    let wm2 = xa_try((|| {
+    bytes_write_file("m", concat(olds, ".mac"), 384)
+}));
+    let wm3 = xa_try((|| {
+    bytes_write_file("m", concat(oldo, ".mac"), 384)
+}));
+    let w7 = xa_try((|| {
+    bytes_write_file("x", newo, 384)
+}));
+    let mk = xal_path_join(td, ".alien-cache-marker");
+    let w8 = xa_try((|| {
+    bytes_write_file("marker", mk, 384)
+}));
+    let w1 = xa_try((|| {
+    bytes_write_file("x", old_t, 384)
+}));
+    let w2 = xa_try((|| {
+    bytes_write_file("x", new_t, 384)
+}));
+    let w3 = xa_try((|| {
+    bytes_write_file("x", keep, 384)
+}));
+    let w4 = xa_try((|| {
+    bytes_write_file("XPL1garbage-garbage-garbage-garbage", oldp, 384)
+}));
+    let w5 = xa_try((|| {
+    bytes_write_file("XSG6garbage", olds, 384)
+}));
+    let _t = sys_exec(vec!["/usr/bin/touch", "-d", "3 hours ago", old_t, keep], "");
+    if (!(al_eq(al_at(w1, 0), sym("ok")) && al_eq(al_at(w2, 0), sym("ok")) && al_eq(al_at(w3, 0), sym("ok")) && al_eq(al_at(w4, 0), sym("ok")) && al_eq(al_at(w5, 0), sym("ok")) && al_eq(al_at(w6, 0), sym("ok")) && al_eq(al_at(w7, 0), sym("ok")) && al_eq(al_at(w8, 0), sym("ok")) && al_eq(al_at(wl, 0), sym("ok")) && al_eq(al_at(wl2, 0), sym("ok")) && al_eq(al_at(wm, 0), sym("ok")) && al_eq(al_at(wm1, 0), sym("ok")) && al_eq(al_at(wm2, 0), sym("ok")) && al_eq(al_at(wm3, 0), sym("ok")))) {
+        "cache self-test: cannot create fixtures"
+    } else if xal_prepare_cache_dir(td).is_none() {
+        "cache self-test: private cache dir rejected"
+    } else if al_truthy(sys_stat(old_t)) {
+        "cache self-test: stale .tmp_ file was not reaped"
+    } else if sys_stat(new_t).is_none() {
+        "cache self-test: fresh .tmp_ file was reaped"
+    } else if sys_stat(keep).is_none() {
+        "cache self-test: non-temp cache file was reaped"
+    } else if al_truthy(sys_stat(oldp)) {
+        "cache self-test: old-format plan file was not removed"
+    } else if al_truthy(sys_stat(olds)) {
+        "cache self-test: old-format sig file was not removed"
+    } else if al_truthy(sys_stat(oldo)) {
+        "cache self-test: old-format 16-hex object was not removed"
+    } else if al_truthy(sys_stat(concat(oldp, ".mac"))) {
+        "cache self-test: old-format plan sidecar was left behind"
+    } else if al_truthy(sys_stat(concat(olds, ".mac"))) {
+        "cache self-test: old-format sig sidecar was left behind"
+    } else if al_truthy(sys_stat(concat(oldo, ".mac"))) {
+        "cache self-test: old-format object sidecar was left behind"
+    } else if al_truthy(sys_stat(orph)) {
+        "cache self-test: orphan old-format sidecar was not removed"
+    } else if sys_stat(look).is_none() {
+        "cache self-test: look-alike user .xao2 without sidecar was deleted"
+    } else if sys_stat(look2).is_none() {
+        "cache self-test: look-alike user _sigs_v3.bin without sidecar was deleted"
+    } else if sys_stat(newo).is_none() {
+        "cache self-test: current-format 64-hex object was removed"
+    } else if sys_stat(mk).is_none() {
+        "cache self-test: Makefile .alien-cache-marker was removed"
+    } else {
+        let key = "0123456789abcdef0123456789abcdef0123456789abcdef";
+        let sg = xa_try((|| {
+    xal_load_sig_cache(key, xal_path_join(td, xal_sig_file_name()))
+}));
+        let pl = xa_try((|| {
+    xal_try_load_plan(key, xal_path_join(td, xal_plan_file_name()), xal_hash16("m"), td)
+}));
+        if (!(al_eq(al_at(sg, 0), sym("ok")) && (xal_list_len(map_keys(al_at(sg, 1))) == 0))) {
+            "cache self-test: old-format sig cache was not ignored"
+        } else if (!(al_eq(al_at(pl, 0), sym("ok")))) {
+            "cache self-test: old-format plan cache was not ignored"
+        } else {
+            None
+        }
+    }
+}
+
+/// A refused (group-writable) cache dir must be left untouched: no reaping of old .tmp_ or old-format files.
+// !caps: (!fs !exec !try)
+pub fn xal_st_refused_dir_check(td: Val) -> Val {
+    let bad = xal_path_join(td, "refused");
+    let t1 = xal_path_join(bad, ".tmp_old_1.aln");
+    let o1 = xal_path_join(bad, "_plan_v1.bin");
+    let _m = sys_exec(vec!["/bin/mkdir", "-m", "770", bad], "");
+    let w1 = xa_try((|| {
+    bytes_write_file("x", t1, 384)
+}));
+    let w2 = xa_try((|| {
+    bytes_write_file("x", o1, 384)
+}));
+    let _t = sys_exec(vec!["/usr/bin/touch", "-d", "3 hours ago", t1], "");
+    let _c = sys_exec(vec!["/bin/chmod", "770", bad], "");
+    if (!(al_eq(al_at(w1, 0), sym("ok")) && al_eq(al_at(w2, 0), sym("ok")))) {
+        "refused-dir self-test: cannot create fixtures"
+    } else if al_truthy(xal_prepare_cache_dir(bad)) {
+        "refused-dir self-test: group-writable cache dir was accepted"
+    } else if sys_stat(t1).is_none() {
+        "refused-dir self-test: stale .tmp_ file deleted in a refused dir"
+    } else if sys_stat(o1).is_none() {
+        "refused-dir self-test: old-format file deleted in a refused dir"
+    } else {
+        None
+    }
+}
+
+/// Self-test assertion requiring xal-output-cache-alias to reject an aliased output path with the expected diagnostic.
+// !caps: !exec
+pub fn xal_st_alias_expect_hit(label: Val, out: Val, cdir: Val, kfile: Val, pfile: Val, sdir: Val, want_sub: Val) -> Val {
+    let (hit, err) = xal_output_cache_alias(out, cdir, kfile, pfile, sdir);
+    if al_truthy(err) {
+        concat("cache-alias self-test (", label, "): unexpected check error: ", err)
+    } else if hit.is_none() {
+        concat("cache-alias self-test (", label, "): aliased output was accepted: ", out)
+    } else if (string_find(hit, want_sub, 0) < 0) {
+        concat("cache-alias self-test (", label, "): expected '", want_sub, "' in: ", hit)
+    } else {
+        None
+    }
+}
+
+/// Self-test assertion requiring xal-output-cache-alias to accept a valid non-aliasing output path.
+// !caps: !exec
+pub fn xal_st_alias_expect_ok(label: Val, out: Val, cdir: Val, kfile: Val, pfile: Val, sdir: Val) -> Val {
+    let (hit, err) = xal_output_cache_alias(out, cdir, kfile, pfile, sdir);
+    if al_truthy(err) {
+        concat("cache-alias self-test (", label, "): unexpected check error: ", err)
+    } else if al_truthy(hit) {
+        concat("cache-alias self-test (", label, "): valid output rejected: ", hit)
+    } else {
+        None
+    }
+}
+
+/// End-to-end CLI self-test asserting that alien-link rejects an aliased --out-elf before writing or staging.
+// !caps: !exec
+pub fn xal_st_cli_alias_reject(label: Val, exe: Val, kf: Val, man: Val, comp: Val, cdir: Val, out: Val, want_sub: Val) -> Val {
+    let cmd = (if al_truthy(kf) { vec!["/usr/bin/env", concat("ALIEN_XAO_KEY_FILE=", kf), exe, "--manifest", man, "--out-elf", out, "--compiler", comp, "--cache-dir", cdir] } else { vec![exe, "--manifest", man, "--out-elf", out, "--compiler", comp, "--cache-dir", cdir] });
+    let r = sys_exec(cmd, "");
+    let comb = concat(head(tail(r)), nth(2, r));
+    if (head(r) == 0) {
+        concat("cache-alias CLI (", label, "): accepted aliased --out-elf ", out)
+    } else if (string_find(comb, want_sub, 0) < 0) {
+        concat("cache-alias CLI (", label, "): expected '", want_sub, "', got: ", xal_tail_str(comb, 200))
+    } else {
+        None
+    }
+}
+
+/// Comprehensive self-test covering cache-dir, key-file, plan-file, staging-dir, symlink, and input aliasing guards.
+// !caps: (!io !fs !exec !actors !try)
+pub fn xal_st_cache_alias_checks(td: Val) -> Val {
+    let exe = head(sys_argv());
+    let cdir = xal_path_join(td, "acache");
+    let cdir2 = xal_path_join(td, "acache2");
+    let cdir_sym = xal_path_join(td, "acache_sym");
+    let kdir = xal_path_join(td, "akeys");
+    let kfile = xal_path_join(kdir, "cache.key");
+    let sdir = xal_path_join(td, ".alien-xao.fake");
+    let fhome = xal_path_join(td, "fhome");
+    let defkey = xal_path_join(fhome, ".config/alien/xao-cache.key");
+    let comp = xal_path_join(td, "fake_comp");
+    let src = xal_path_join(td, "u.aln");
+    let man = xal_path_join(td, "m.manifest");
+    let plan = xal_path_join(cdir, xal_plan_file_name());
+    let sym_cdir = xal_path_join(td, "sym_cache");
+    let sym_plan = xal_path_join(td, "sym_plan");
+    let sym_new = xal_path_join(td, "sym_new");
+    let sym_key = xal_path_join(td, "sym_key");
+    let sym_in = xal_path_join(td, "sym_in");
+    let sym_dang_in = xal_path_join(td, "sym_dang_in");
+    let sym_dir = xal_path_join(td, "sym_dir");
+    let out_in_cache = xal_path_join(cdir_sym, "out_link");
+    let setup = sys_exec(vec!["/bin/sh", "-c", concat("set -eu; umask 077; ", "mkdir -m 700 -- \"$1\" \"$2\" \"$3\" \"$4\" \"$5\" \"$6\"; ", "printf '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' > \"$7\"; chmod 600 -- \"$7\"; ", "ln -s -- \"$1\" \"$8\"; ", "ln -s -- \"$1/_plan_v2.bin\" \"$9\"; ", "ln -s -- \"$1/nonexistent.xao2\" \"${10}\"; ", "ln -s -- \"$7\" \"${11}\"; ", "ln -s -- \"${12}\" \"${13}\"; ", "ln -s -- \"${14}/not_yet.aln\" \"${15}\"; ", "ln -s -- \"${14}\" \"${16}\"; ", "ln -s -- \"${14}/safe_out\" \"${17}\""), "_", cdir, cdir2, cdir_sym, kdir, sdir, fhome, kfile, sym_cdir, sym_plan, sym_new, sym_key, src, sym_in, td, sym_dang_in, sym_dir, out_in_cache], "");
+    let wc = xa_try((|| {
+    bytes_write_file("fake-compiler-bytes", comp, 448)
+}));
+    let ws = xa_try((|| {
+    bytes_write_file("(def xa-cli-main () 0)\n", src, 384)
+}));
+    let wm = xa_try((|| {
+    bytes_write_file(concat(src, "\n"), man, 384)
+}));
+    if (!((head(setup) == 0) && al_eq(al_at(wc, 0), sym("ok")) && al_eq(al_at(ws, 0), sym("ok")) && al_eq(al_at(wm, 0), sym("ok")))) {
+        "cache-alias self-test: cannot create fixtures"
+    } else {
+        al_or(xal_st_alias_expect_hit("cache-dir", cdir, cdir, kfile, plan, sdir, "cache directory"), || al_or(xal_st_alias_expect_hit("cache-dir-slash", concat(cdir, "/"), cdir, kfile, plan, sdir, "cache directory"), || al_or(xal_st_alias_expect_hit("cache-dir-dot", xal_path_join(cdir, "."), cdir, kfile, plan, sdir, "cache directory"), || al_or(xal_st_alias_expect_hit("cache-dir-dotdot", xal_path_join(cdir, ".."), cdir, kfile, plan, sdir, "cache directory"), || al_or(xal_st_alias_expect_hit("cache-dir-sub-dotdot2", xal_path_join(cdir, "sub/../.."), cdir, kfile, plan, sdir, "cache directory"), || al_or(xal_st_alias_expect_hit("cache-dir-sym", sym_cdir, cdir, kfile, plan, sdir, "cache directory"), || al_or(xal_st_alias_expect_hit("key-file", kfile, cdir, kfile, plan, sdir, "cache key file"), || al_or(xal_st_alias_expect_hit("key-sym", sym_key, cdir, kfile, plan, sdir, "cache key file"), || al_or(xal_st_alias_expect_hit("plan-missing", plan, cdir, kfile, plan, sdir, "plan file"), || al_or(xal_st_alias_expect_hit("plan-dangling-sym", sym_plan, cdir, kfile, plan, sdir, "plan file"), || al_or(xal_st_alias_expect_hit("cache-new-file", xal_path_join(cdir, "new.elf"), cdir, kfile, plan, sdir, "cache directory"), || al_or(xal_st_alias_expect_hit("cache-new-sub", xal_path_join(cdir, "sub/new.elf"), cdir, kfile, plan, sdir, "cache directory"), || al_or(xal_st_alias_expect_hit("cache-sym-new", xal_path_join(sym_cdir, "new.elf"), cdir, kfile, plan, sdir, "cache directory"), || al_or(xal_st_alias_expect_hit("cache-dangling-sym", sym_new, cdir, kfile, plan, sdir, "cache directory"), || al_or(xal_st_alias_expect_hit("cache-sym-pointing-out", out_in_cache, cdir_sym, kfile, "", sdir, "cache directory"), || al_or(xal_st_alias_expect_hit("cache-sym-pointing-out-slash", concat(out_in_cache, "/"), cdir_sym, kfile, "", sdir, "cache directory"), || al_or(xal_st_alias_expect_hit("stage-dir", sdir, cdir, kfile, plan, sdir, "staging directory"), || al_or(xal_st_alias_expect_hit("stage-file", xal_path_join(sdir, "compiler"), cdir, kfile, plan, sdir, "staging directory"), || al_or(xal_st_alias_expect_hit("stage-new", xal_path_join(sdir, "new.elf"), cdir, kfile, plan, sdir, "staging directory"), || al_or(xal_st_alias_expect_ok("normal-new", xal_path_join(td, "normal.elf"), cdir, kfile, plan, sdir), || al_or(xal_st_alias_expect_ok("sibling-prefix", xal_path_join(cdir2, "sibling.elf"), cdir, kfile, plan, sdir), || al_or(xal_st_alias_expect_ok("new-parent-dir", xal_path_join(td, "fresh_out/normal.elf"), cdir, kfile, plan, sdir), || al_or({
+    let (a1, e1) = xal_output_input_alias(sym_in, vec![comp, man, src]);
+    let (a2, e2) = xal_output_input_alias(sym_dang_in, vec![xal_path_join(td, "not_yet.aln")]);
+    let (a3, e3) = xal_output_input_alias(xal_path_join(sym_dir, "u.aln"), vec![comp, man, src]);
+    let (a4, e4) = xal_output_input_alias(xal_path_join(td, "brand_new.elf"), vec![comp, man, src]);
+    if (al_truthy(e1) || (!(a1 == src))) {
+        "cache-alias self-test: symlink to input was not caught"
+    } else if (al_truthy(e2) || a2.is_none()) {
+        "cache-alias self-test: dangling symlink to non-existent input was not caught"
+    } else if (al_truthy(e3) || (!(a3 == src))) {
+        "cache-alias self-test: symlinked-dir path to input was not caught"
+    } else if (al_truthy(e4) || al_truthy(a4)) {
+        "cache-alias self-test: non-existent non-aliasing output falsely flagged"
+    } else {
+        None
+    }
+}, || al_or({
+    let lf_path = xal_path_join(td, "line\nbreak.aln");
+    let (alias, err) = xal_output_input_alias(lf_path, vec![comp, lf_path, src]);
+    if (al_truthy(err) || (!(alias == lf_path))) {
+        "cache-alias self-test: input with a newline was not caught"
+    } else {
+        None
+    }
+}, || al_or({
+    let fake_comp = vec![comp, "ck", comp, "0123456789abcdef0123456789abcdef", "x86_64-linux", kfile, sdir];
+    let (_s1, b1) = xal_build_manifest_private(man, plan, fake_comp, cdir, cons(1, 65536));
+    let (_s2, b2) = xal_build_manifest_private(man, sym_plan, fake_comp, cdir, cons(1, 65536));
+    let (_s3, b3) = xal_build_manifest_private(man, kfile, fake_comp, cdir, cons(1, 65536));
+    let (_s4, b4) = xal_build_manifest_private(man, xal_path_join(sdir, "new.elf"), fake_comp, cdir, cons(1, 65536));
+    if (b1.is_none() || (string_find(b1, "plan file", 0) < 0)) {
+        "cache-alias private: plan file not rejected"
+    } else if (b2.is_none() || (string_find(b2, "plan file", 0) < 0)) {
+        "cache-alias private: dangling plan symlink not rejected"
+    } else if (b3.is_none() || (string_find(b3, "key file", 0) < 0)) {
+        "cache-alias private: key file not rejected"
+    } else if (b4.is_none() || (string_find(b4, "staging directory", 0) < 0)) {
+        "cache-alias private: staging path not rejected"
+    } else {
+        None
+    }
+}, || al_or(xal_st_cli_alias_reject("cli-cdir", exe, kfile, man, comp, cdir, cdir, "XAO output aliases"), || al_or(xal_st_cli_alias_reject("cli-key", exe, kfile, man, comp, cdir, kfile, "cache key file"), || al_or(xal_st_cli_alias_reject("cli-sym-key", exe, kfile, man, comp, cdir, sym_key, "cache key file"), || al_or(xal_st_cli_alias_reject("cli-plan", exe, kfile, man, comp, cdir, plan, "plan file"), || al_or(xal_st_cli_alias_reject("cli-sym-plan", exe, kfile, man, comp, cdir, sym_plan, "plan file"), || al_or(xal_st_cli_alias_reject("cli-sym-new", exe, kfile, man, comp, cdir, sym_new, "cache directory"), || al_or(xal_st_cli_alias_reject("cli-sub-in-cache", exe, kfile, man, comp, cdir, xal_path_join(cdir, "sub/evil"), "cache directory"), || al_or((if al_truthy(sys_stat(xal_path_join(cdir, "sub"))) { "cache-alias CLI: staging created subdirectory inside cache-dir before rejecting --out-elf" } else { None }), || {
+    let rd = sys_exec(vec!["/usr/bin/env", "-u", "ALIEN_XAO_KEY_FILE", "-u", "XDG_CONFIG_HOME", concat("HOME=", fhome), exe, "--manifest", man, "--out-elf", defkey, "--compiler", comp, "--cache-dir", cdir], "");
+    let comb = concat(head(tail(rd)), nth(2, rd));
+    if (head(rd) == 0) {
+        "cache-alias CLI (default-key): accepted default key file as --out-elf"
+    } else if (string_find(comb, "cache key file", 0) < 0) {
+        concat("cache-alias CLI (default-key): expected 'cache key file', got: ", xal_tail_str(comb, 200))
+    } else if (!(read_file(kfile) == "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")) {
+        "cache-alias CLI: key file content was modified"
+    } else {
+        None
+    }
+})))))))))))))))))))))))))))))))))
+    }
+}
+
+/// Orchestrate all cache identity, directory reaping, refused-dir, and output-aliasing self-tests in a temp directory.
+// !caps: (!io !fs !exec !actors !try)
+pub fn xal_st_cache_checks() -> Val {
+    let e1 = xal_st_cache_checks_1();
+    if al_truthy(e1) {
+        e1
+    } else {
+        let (td, td_err) = xal_mktemp_dir("xa_xao_cachetest");
+        if al_truthy(td_err) {
+            td_err
+        } else {
+            let e2a = xal_st_cache_dir_checks(td);
+            let e2b = (if al_truthy(e2a) { e2a } else { xal_st_refused_dir_check(td) });
+            let e2 = (if al_truthy(e2b) { e2b } else { xal_st_cache_alias_checks(td) });
+            xal_rm_temp_dir(td);
+            e2
+        }
+    }
+}
+
+/// Self-test verifying AArch64 XAO1/XAO6 round-trips, arch flag bit 4, and rejection of malformed/duplicate ARCH and OOB defs.
+pub fn xal_st_a64_xao6_and_parse() -> Val {
+    let rt_txt = bytes_concat(vec!["XAO1 _runtime\nARCH aarch64\nINIT NONE\n", "TEXT_LEN 24\n", "TEXT_HEX 000000940000001401000090210000910000000000000000\n", "TEXT_DEF _start 0\n", "TEXT_REL_A64_CALL26 0 xa_init_program\n", "TEXT_REL_A64_JUMP26 4 obj2_fn\n", "TEXT_REL_A64_ADR21 8 rt_cval\n", "TEXT_REL_A64_ABS64 16 obj2_cval\n", "GDATA_LEN 0\nGDATA_HEX \n", "CDATA_LEN 8\nCDATA_HEX 7b00000000000000\n", "CDATA_DEF rt_cval 0\nEND\n"]);
+    let (o1, e1) = xal_parse_xao1(rt_txt);
+    if al_truthy(e1) {
+        concat("a64 XAO1 parse failed: ", e1)
+    } else {
+        let enc = xal_encode_xao2(o1);
+        let (o2, e2) = xal_decode_xao2(enc);
+        if al_truthy(e2) {
+            concat("a64 XAO6 decode failed: ", e2)
+        } else if ((xal_read_u32_at(enc, 4) & 16) == 0) {
+            "a64 XAO6 flags bit 4 (16) not set"
+        } else if (!((o2.len() == 23) && al_truthy(al_at(o2, 22)))) {
+            "a64 XAO6 decode did not set slot 22 = t"
+        } else {
+            let ser = xal_serialize_xao1(o2);
+            if (string_find(ser, "ARCH aarch64\n", 0) < 0) {
+                "a64 XAO1 serializer missing ARCH aarch64"
+            } else if ((string_find(ser, "TEXT_REL_A64_CALL26 0 ", 0) < 0) || (string_find(ser, "TEXT_REL_A64_JUMP26 4 ", 0) < 0) || (string_find(ser, "TEXT_REL_A64_ADR21 8 ", 0) < 0) || (string_find(ser, "TEXT_REL_A64_ABS64 16 ", 0) < 0)) {
+                "a64 XAO1 serializer missing TEXT_REL_A64_* lines"
+            } else {
+                let (_b1, eb1) = xal_parse_xao1("XAO1 o_bad_\nARCH sparc64\nTEXT_LEN 4\nTEXT_HEX 1f2003d5\nEND\n");
+                let (_b2, eb2) = xal_parse_xao1("XAO1 o_bad_\nARCH aarch64\nTEXT_LEN 4\nTEXT_HEX 1f2003d5\nTEXT_REL_A64_CALL26 2 foo\nEND\n");
+                let (_b3, eb3) = xal_parse_xao1("XAO1 o_bad_\nARCH aarch64\nTEXT_LEN 3\nTEXT_HEX 010203\nEND\n");
+                let (_b4, eb4) = xal_parse_xao1("XAO1 o_dup_\nARCH aarch64\nARCH aarch64\nTEXT_LEN 4\nTEXT_HEX 1f2003d5\nEND\n");
+                let (_b5, eb5) = xal_parse_xao1("XAO1 o_dup2_\nARCH aarch64\nARCH x86_64\nTEXT_LEN 4\nTEXT_HEX 1f2003d5\nEND\n");
+                let (_b6, eb6) = xal_parse_xao1("XAO1 o_bad_\nINIT NONE\nTEXT_LEN 4\nTEXT_HEX c3909090\nTEXT_DEF o_bad_fn 10000\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nEND\n");
+                let (_b7, eb7) = xal_parse_xao1("XAO1 o_bad_\nINIT NONE\nTEXT_LEN 1\nTEXT_HEX c3\nGDATA_LEN 0\nGDATA_HEX \nGDATA_DEF o_bad_g 4096\nCDATA_LEN 0\nCDATA_HEX \nEND\n");
+                let (_b8, eb8) = xal_parse_xao1("XAO1 o_bad_\nINIT NONE\nTEXT_LEN 1\nTEXT_HEX c3\nGDATA_LEN 0\nGDATA_HEX \nGDATA_DEF o_bad_g 0\nCDATA_LEN 0\nCDATA_HEX \nEND\n");
+                if eb1.is_none() {
+                    "unknown ARCH was not rejected"
+                } else if eb2.is_none() {
+                    "unaligned TEXT_REL_A64_CALL26 was not rejected"
+                } else if eb3.is_none() {
+                    "non-4B-aligned AArch64 .text was not rejected"
+                } else if (eb4.is_none() || (string_find(eb4, "Duplicate ARCH directive in XAO1", 0) < 0)) {
+                    "duplicate ARCH directive was not rejected"
+                } else if (eb5.is_none() || (string_find(eb5, "Duplicate ARCH directive in XAO1", 0) < 0)) {
+                    "conflicting ARCH directive was not rejected"
+                } else if eb6.is_none() {
+                    "out-of-bounds private TEXT_DEF was not rejected"
+                } else if eb7.is_none() {
+                    "out-of-bounds private GDATA_DEF was not rejected"
+                } else if eb8.is_none() {
+                    "zero-length section GDATA_DEF was not rejected"
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// Self-test linking synthetic AArch64 objects and asserting EM_AARCH64 headers, 64 KiB alignment, and exact CALL26/JUMP26/ADR21/ABS64 encodings.
+// !caps: (!fs !exec !actors !try)
+pub fn xal_st_a64_link_and_relocs() -> Val {
+    let rt_txt = bytes_concat(vec!["XAO1 _runtime\nARCH aarch64\nINIT NONE\n", "TEXT_LEN 24\n", "TEXT_HEX 000000940000001401000090210000910000000000000000\n", "TEXT_DEF _start 0\n", "TEXT_REL_A64_CALL26 0 xa_init_program\n", "TEXT_REL_A64_JUMP26 4 obj2_fn\n", "TEXT_REL_A64_ADR21 8 rt_cval\n", "TEXT_REL_A64_ABS64 16 obj2_cval\n", "GDATA_LEN 0\nGDATA_HEX \n", "CDATA_LEN 8\nCDATA_HEX 7b00000000000000\n", "CDATA_DEF rt_cval 0\nEND\n"]);
+    let o2_txt = bytes_concat(vec!["XAO1 o_a64_\nARCH aarch64\nINIT init_a64\n", "TEXT_LEN 20\n", "TEXT_HEX c0035fd60200009042000091c0035fd61f2003d5\n", "TEXT_DEF init_a64 0\n", "TEXT_DEF obj2_fn 4\n", "TEXT_REL_A64_ADR21 4 o_a64_local_c\n", "GDATA_LEN 0\nGDATA_HEX \n", "CDATA_LEN 16\nCDATA_HEX 4d000000000000000000000000000000\n", "CDATA_DEF obj2_cval 0\n", "CDATA_DEF o_a64_local_c 8\n", "CDATA_REL64 8 obj2_fn\nEND\n"]);
+    let (p1, e1) = xal_parse_xao1(rt_txt);
+    let (p2, e2) = xal_parse_xao1(o2_txt);
+    if (al_truthy(e1) || al_truthy(e2)) {
+        concat("a64 link parse failed: ", (if al_truthy(e1) { e1 } else { e2 }))
+    } else {
+        let (q1, d1) = xal_decode_xao2(xal_encode_xao2(p1));
+        let (q2, d2) = xal_decode_xao2(xal_encode_xao2(p2));
+        if (al_truthy(d1) || al_truthy(d2)) {
+            concat("a64 link XAO6 failed: ", (if al_truthy(d1) { d1 } else { d2 }))
+        } else {
+            let (td, td_err) = xal_mktemp_dir("xa_a64_linktest");
+            if al_truthy(td_err) {
+                td_err
+            } else {
+                let elf_path = xal_path_join(td, "a64_test.elf");
+                let (_stats, lerr) = xal_link_xao_objects(vec![q1, q2], elf_path, 65536, 2);
+                if al_truthy(lerr) {
+                    xal_rm_temp_dir(td);
+                    concat("a64 link failed: ", lerr)
+                } else {
+                    let elf = read_file(elf_path);
+                    xal_rm_temp_dir(td);
+                    let emach = ((xal_read_u32_at(elf, 16) >> 16) & 65535);
+                    let p1_align = xal_read_u64_at(elf, al_wrap((64 + 48)));
+                    let p2_off = xal_read_u64_at(elf, al_wrap((120 + 8)));
+                    let p2_va = xal_read_u64_at(elf, al_wrap((120 + 16)));
+                    let p2_align = xal_read_u64_at(elf, al_wrap((120 + 48)));
+                    let w_bl = xal_read_u32_at(elf, 176);
+                    let w_b = xal_read_u32_at(elf, 180);
+                    let w_adrp = xal_read_u32_at(elf, 184);
+                    let w_add = xal_read_u32_at(elf, 188);
+                    let v_abs64 = xal_read_u64_at(elf, 192);
+                    let w_pad1 = xal_read_u32_at(elf, 200);
+                    let w_loc_adrp = xal_read_u32_at(elf, 212);
+                    let w_loc_add = xal_read_u32_at(elf, 216);
+                    let w_pad2 = xal_read_u32_at(elf, 228);
+                    let w_init0 = xal_read_u32_at(elf, 240);
+                    let w_init1 = xal_read_u32_at(elf, 244);
+                    let w_init2 = xal_read_u32_at(elf, 248);
+                    let w_init3 = xal_read_u32_at(elf, 252);
+                    let w_init_bl = xal_read_u32_at(elf, 256);
+                    let w_init4 = xal_read_u32_at(elf, 260);
+                    let w_init5 = xal_read_u32_at(elf, 264);
+                    let w_init6 = xal_read_u32_at(elf, 268);
+                    let v_crel64 = xal_read_u64_at(elf, 65552);
+                    if (!(emach == 183)) {
+                        concat("a64 ELF64 e_machine expected 183, got ", emach.to_string())
+                    } else if (!((p1_align == 65536) && (p2_align == 65536) && (p2_off == 65536) && (p2_va == 4259840))) {
+                        "a64 ELF64 64KiB p_align/dataoff mismatch"
+                    } else if (!((w_pad1 == 3573751839) && (w_pad2 == 3573751839))) {
+                        "a64 inter-object NOP padding mismatch"
+                    } else if (!(w_bl == 2483027984)) {
+                        concat("a64 CALL26 mismatch: ", w_bl.to_string())
+                    } else if (!(w_b == 335544328)) {
+                        concat("a64 JUMP26 mismatch: ", w_b.to_string())
+                    } else if (!((w_adrp == 2415919233) && (w_add == 2432696353))) {
+                        "a64 external ADR21 mismatch"
+                    } else if (!(v_abs64 == 4259848)) {
+                        concat("a64 ABS64 mismatch: ", v_abs64.to_string())
+                    } else if (!((w_loc_adrp == 2415919234) && (w_loc_add == 2432712770))) {
+                        "a64 local ADR21 mismatch"
+                    } else if (!((w_init0 == 2847898621) && (w_init1 == 2432697341) && (w_init2 == 3506455551) && (w_init3 == 2835382271) && (w_init_bl == 2550136820) && (w_init4 == 2432697279) && (w_init5 == 2831252477) && (w_init6 == 3596551104))) {
+                        "a64 xa_init_program stub mismatch"
+                    } else if (!(v_crel64 == 4194516)) {
+                        "a64 CDATA_REL64 mismatch"
+                    } else {
+                        None
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Self-test verifying mixed-arch link rejection, AArch64 x16 veneer deduplication/encoding, and x86-64/aarch64 cache isolation.
+// !caps: (!fs !exec !actors !try)
+pub fn xal_st_a64_veneer_and_guards() -> Val {
+    let rt_b = bytes_concat(vec![bytes_u32(2483027968), bytes_u32(335544320), bytes_u32(2483027968), bytes_u32(3596551104)]);
+    let q_rt = xal_build_obj_arch("_runtime", None, true, rt_b, vec![cons("_start", 0)], vec![cons(0, "target_far"), cons((al_wrap((1 << 29)) | 4), "target_far"), cons(8, "target_near")], "", None, "", None, "", None, None, None, true);
+    let o2_b = xal_repeat_chunk(bytes_u32(3596551104), 20, None);
+    let q_o2 = xal_build_obj_arch("o_ven_", None, None, o2_b, vec![cons("target_near", 0), cons("target_far", 64)], None, "", None, "", None, "", None, None, None, true);
+    let q_x64 = xal_build_obj("_runtime", None, true, xal_bytes_of(vec![195]), vec![cons("_start", 0)], None, "", None, "", None, "", None, None, None);
+    let (_ms, merr) = xal_link_xao_objects(vec![q_x64, q_o2], "/dev/null", 0, 1);
+    if (!(merr == "Cannot link mixed x86-64 and aarch64 objects")) {
+        concat("a64 mixed-arch guard mismatch: ", (if al_truthy(merr) { merr } else { "nil" }))
+    } else {
+        let (td, td_err) = xal_mktemp_dir("xa_a64_veneer");
+        if al_truthy(td_err) {
+            td_err
+        } else {
+            let elf_path = xal_path_join(td, "a64_ven.elf");
+            let (_st, verr) = xal_link_xao_objects_with_thresh(vec![q_rt, q_o2], elf_path, 65536, 1, 64);
+            if al_truthy(verr) {
+                xal_rm_temp_dir(td);
+                concat("a64 veneer link failed: ", verr)
+            } else {
+                let elf = read_file(elf_path);
+                xal_rm_temp_dir(td);
+                let tva = 4194576;
+                let w_far_bl = xal_read_u32_at(elf, 176);
+                let w_far_b = xal_read_u32_at(elf, 180);
+                let w_near_bl = xal_read_u32_at(elf, 184);
+                let v0 = xal_read_u32_at(elf, 192);
+                let v1 = xal_read_u32_at(elf, 196);
+                let v2 = xal_read_u32_at(elf, 200);
+                let v3 = xal_read_u32_at(elf, 204);
+                let exp_v0 = (3531603984 | al_wrap(((tva & 65535) << 5)));
+                let exp_v1 = (4070572048 | al_wrap((((tva >> 16) & 65535) << 5)));
+                let exp_v2 = (4072669200 | al_wrap((((tva >> 32) & 65535) << 5)));
+                let exp_v3 = 3592356352;
+                let k_x64 = xal_compiler_cache_key("x86_64-linux", "same");
+                let k_a64 = xal_compiler_cache_key("aarch64-linux", "same");
+                let fake_fs = vec![vec![0, "a.aln", 1, 0, xal_hash16("x")]];
+                let (cli_a64, cli_err1) = xal_parse_cli(vec!["--target", "arm64-linux"], vec!["", "", "", "", 4, 180224, None, None, "x86_64-linux"]);
+                let (_cli_bad, cli_err2) = xal_parse_cli(vec!["--target", "riscv64-linux"], vec!["", "", "", "", 4, 180224, None, None, "x86_64-linux"]);
+                if (!(w_far_bl == 2483027972)) {
+                    concat("a64 veneer bl mismatch: ", w_far_bl.to_string())
+                } else if (!(w_far_b == 335544323)) {
+                    concat("a64 veneer b mismatch: ", w_far_b.to_string())
+                } else if (!(w_near_bl == 2483027974)) {
+                    concat("a64 near direct bl mismatch: ", w_near_bl.to_string())
+                } else if (!((v0 == exp_v0) && (v1 == exp_v1) && (v2 == exp_v2) && (v3 == exp_v3))) {
+                    "a64 x16 veneer instruction words mismatch"
+                } else if (!(xal_read_u64_at(elf, al_wrap((64 + 32))) == 316)) {
+                    "a64 veneer island codeend / deduplication mismatch"
+                } else if (k_x64 == k_a64) {
+                    "cache key collided between x86_64-linux and aarch64-linux"
+                } else if (xal_plan_file_name_for("x86_64-linux") == xal_plan_file_name_for("aarch64-linux")) {
+                    "plan file name collided between x86_64-linux and aarch64-linux"
+                } else if (xal_sig_file_name_for("x86_64-linux") == xal_sig_file_name_for("aarch64-linux")) {
+                    "sig file name collided between x86_64-linux and aarch64-linux"
+                } else if (xal_manifest_key(k_x64, fake_fs) == xal_manifest_key(k_a64, fake_fs)) {
+                    "manifest key collided between x86_64-linux and aarch64-linux"
+                } else if (al_truthy(cli_err1) || (!(al_at(cli_a64, 8) == "aarch64-linux"))) {
+                    "alien-link --target arm64-linux normalization failed"
+                } else if cli_err2.is_none() {
+                    "alien-link invalid --target was not rejected"
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// Self-test verifying forward AArch64 veneer island placement and rejection of invalid ADR21 templates or rd=31.
+// !caps: (!fs !exec !actors !try)
+pub fn xal_st_a64_fwd_veneer_and_guards() -> Val {
+    let thresh = 128;
+    let f0_b = bytes_concat(vec![bytes_u32(2483027968), bytes_u32(3596551104), bytes_u32(3573751839), bytes_u32(3573751839)]);
+    let q_f0 = xal_build_obj_arch("_runtime", None, true, f0_b, vec![cons("_start", 0)], vec![cons(0, "target_in_obj2")], "", None, "", None, "", None, None, None, true);
+    let f1_b = xal_repeat_chunk(bytes_u32(3596551104), 40, None);
+    let q_f1 = xal_build_obj_arch("o_mid_", None, None, f1_b, None, None, "", None, "", None, "", None, None, None, true);
+    let f2_b = xal_repeat_chunk(bytes_u32(3596551104), 4, None);
+    let q_f2 = xal_build_obj_arch("o_end_", None, None, f2_b, vec![cons("target_in_obj2", 0)], None, "", None, "", None, "", None, None, None, true);
+    let (td, td_err) = xal_mktemp_dir("xa_a64_fwdven");
+    if al_truthy(td_err) {
+        td_err
+    } else {
+        let elf_path = xal_path_join(td, "a64_fwd.elf");
+        let (_st, ferr) = xal_link_xao_objects_with_thresh(vec![q_f0, q_f1, q_f2], elf_path, 65536, 1, thresh);
+        if al_truthy(ferr) {
+            xal_rm_temp_dir(td);
+            concat("a64 forward veneer link failed: ", ferr)
+        } else {
+            let elf = read_file(elf_path);
+            xal_rm_temp_dir(td);
+            let pc = 4194480;
+            let veneer_va = 4194496;
+            let obj1_va = 4194512;
+            let tva = 4194672;
+            let init_end_va = 4194704;
+            let w_bl = xal_read_u32_at(elf, 176);
+            let v0 = xal_read_u32_at(elf, 192);
+            let v1 = xal_read_u32_at(elf, 196);
+            let v2 = xal_read_u32_at(elf, 200);
+            let v3 = xal_read_u32_at(elf, 204);
+            let exp_v0 = (3531603984 | al_wrap(((tva & 65535) << 5)));
+            let exp_v1 = (4070572048 | al_wrap((((tva >> 16) & 65535) << 5)));
+            let exp_v2 = (4072669200 | al_wrap((((tva >> 32) & 65535) << 5)));
+            let exp_v3 = 3592356352;
+            let bad_nop_txt = bytes_concat(vec!["XAO1 _runtime\nARCH aarch64\nINIT NONE\n", "TEXT_LEN 8\nTEXT_HEX 1f2003d51f2003d5\n", "TEXT_DEF _start 0\nTEXT_REL_A64_ADR21 0 rt_c\n", "GDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 8\nCDATA_HEX 0100000000000000\n", "CDATA_DEF rt_c 0\nEND\n"]);
+            let bad_xzr_txt = bytes_concat(vec!["XAO1 _runtime\nARCH aarch64\nINIT NONE\n", "TEXT_LEN 8\nTEXT_HEX 1f000090ff030091\n", "TEXT_DEF _start 0\nTEXT_REL_A64_ADR21 0 rt_c\n", "GDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 8\nCDATA_HEX 0100000000000000\n", "CDATA_DEF rt_c 0\nEND\n"]);
+            let rtag_bad = xa_try((|| {
+    xal_a64_rel_tag(4)
+}));
+            let (onop, _e1) = xal_parse_xao1(bad_nop_txt);
+            let (oxzr, _e2) = xal_parse_xao1(bad_xzr_txt);
+            let (_sn, err_nop) = xal_link_xao_objects(vec![onop], "/dev/null", 65536, 1);
+            let (_sx, err_xzr) = xal_link_xao_objects(vec![oxzr], "/dev/null", 65536, 1);
+            if ((al_wrap((tva - pc)) < thresh) || (al_wrap((init_end_va - pc)) <= thresh)) {
+                "a64 forward veneer test geometry invalid"
+            } else if ((veneer_va >= obj1_va) || (al_wrap((veneer_va - pc)) >= thresh)) {
+                "a64 forward veneer placement invalid"
+            } else if (!(w_bl == 2483027972)) {
+                concat("a64 forward veneer bl mismatch: ", w_bl.to_string())
+            } else if (!((v0 == exp_v0) && (v1 == exp_v1) && (v2 == exp_v2) && (v3 == exp_v3))) {
+                "a64 forward veneer x16 words mismatch"
+            } else if (err_nop.is_none() || (string_find(err_nop, "invalid AArch64 ADR21 template or rd=31", 0) < 0)) {
+                "a64 ADR21 NOP;NOP template was not rejected"
+            } else if (err_xzr.is_none() || (string_find(err_xzr, "invalid AArch64 ADR21 template or rd=31", 0) < 0)) {
+                "a64 ADR21 rd=31 (XZR/SP) was not rejected"
+            } else if (!((xal_norm_target("arm64-linux") == "aarch64-linux") && (xal_norm_target("x86-64-linux") == "x86_64-linux") && xal_norm_target("riscv64-linux").is_none())) {
+                "xal-norm-target failed"
+            } else if (!(al_eq(al_at(rtag_bad, 0), sym("err")))) {
+                "xal-a64-rel-tag accepted invalid kind 4"
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Run all four AArch64 linker self-test suites in sequence.
+// !caps: (!fs !exec !actors !try)
+pub fn xal_st_a64_tests() -> Val {
+    let e1 = xal_st_a64_xao6_and_parse();
+    let e2 = (if al_truthy(e1) { e1 } else { xal_st_a64_link_and_relocs() });
+    let e3 = (if al_truthy(e2) { e2 } else { xal_st_a64_veneer_and_guards() });
+    if al_truthy(e3) {
+        e3
+    } else {
+        xal_st_a64_fwd_veneer_and_guards()
+    }
+}
+
+/// Run reader parity, XAO1 escaping, cache/alias security, AArch64, and end-to-end ELF64 linker self-tests.
+// !caps: (!io !fs !exec !actors !try)
+pub fn xal_run_self_test_all() -> Val {
+    let rerr = {
+    let e0 = xal_st_reader_parity();
+    let e1 = (if e0.is_none() { xal_st_name_escape() } else { e0 });
+    let e2 = (if e1.is_none() { xal_st_cache_checks() } else { e1 });
+    if e2.is_none() {
+        xal_st_a64_tests()
+    } else {
+        e2
+    }
+};
+    if xal_rc_corpus_path().is_none() {
+        print("[SKIP] reader-corpus: tests/reader_corpus.aln not found (run from the repo root)");
+    }
+    print(concat((if rerr.is_none() { "[PASS] " } else { "[FAIL] " }), "linker reader parity (|...| strings comments vs compiler reader) + XAO1 name escaping + cache identity/reaping + AArch64 XAO6/relocs/veneers", (if rerr.is_none() { "" } else { concat(": ", rerr) })));
+    if al_truthy(rerr) {
+        (None, rerr)
+    } else {
+        xal_run_self_test()
+    }
+}
+
+/// Return the single-line CLI usage string for alien-link.
+pub fn xal_usage_line() -> Val {
+    "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux] [--workers 0..64] [--bss-size N] [--json] | --self-test | --help"
+}
+
+/// Check whether the leading CLI argument requests help (--help or -h).
+pub fn xal_help_arg_p(cli_args: Val) -> Val {
+    (pairp(cli_args) && ((head(cli_args) == "--help") || (head(cli_args) == "-h")))
+}
+
+/// Exported standalone alien-link entrypoint: parse CLI args, run --self-test or incremental manifest build, and print stats.
+// !caps: (!io !fs !exec !actors !try)
+pub fn xa_cli_main() -> Val {
+    let argv = sys_argv();
+    let cli_args = (if argv.is_none() { None } else { tail(argv) });
+    if al_truthy(xal_help_arg_p(cli_args)) {
+        print(xal_usage_line());
+        0
+    } else {
+        let (opts, perr) = xal_parse_cli(cli_args, vec!["", "", "", "", 4, 180224, None, None, "x86_64-linux"]);
+        if al_truthy(perr) {
+            print(concat("ERROR: ", perr));
+            1
+        } else if al_truthy(al_at(opts, 7)) {
+            let (stats, serr) = xal_run_self_test_all();
+            if al_truthy(serr) {
+                print(concat("FAIL: ", serr));
+                1
+            } else {
+                print(bytes_concat(vec!["[PASS] xa_xao_linker self-test: linked ELF64 (", (al_at(stats, 1)).to_string(), " B, code=", (al_at(stats, 2)).to_string(), " B, data=", (al_at(stats, 3)).to_string(), " B, rel32=", (al_at(stats, 7)).to_string(), ", rel64=", (al_at(stats, 8)).to_string(), ", exports=", (al_at(stats, 6)).to_string(), ") executed with exit code 42!"]));
+                0
+            }
+        } else {
+            let man = al_at(opts, 0);
+            let out_elf = al_at(opts, 1);
+            let comp = al_at(opts, 2);
+            let cdir0 = al_at(opts, 3);
+            let workers = al_at(opts, 4);
+            let bss_sz = al_at(opts, 5);
+            let as_json = al_at(opts, 6);
+            let target = al_at(opts, 8);
+            if ((man == "") || (out_elf == "") || (comp == "")) {
+                print("ERROR: --manifest, --out-elf, and --compiler are required unless --self-test is set");
+                1
+            } else {
+                let cdir = (if (cdir0 == "") { xal_path_join(xal_path_dirname(out_elf), ".xao_cache") } else { cdir0 });
+                let (st, berr) = xal_build_manifest_target(man, out_elf, comp, cdir, cons(workers, bss_sz), target);
+                if al_truthy(berr) {
+                    print(concat("ERROR: ", berr));
+                    1
+                } else {
+                    if al_truthy(as_json) {
+                        xal_print_build_json(st);
+                    } else {
+                        xal_print_build_text(st);
+                    }
+                    0
+                }
+            }
+        }
+    }
+}
+

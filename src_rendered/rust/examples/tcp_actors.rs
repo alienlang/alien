@@ -1,0 +1,133 @@
+// [Alien pure view (rust) | 6 fns, 1 structs | 4 effectful]
+// effects: sys-exec=1, spawn=1
+// Alien semantics helpers used below
+// al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
+// al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
+// al_vec_ref(v, i): negative i counts from the end, out of range is an error
+fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
+fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TcpMsg {
+    TcpReq(Val, Vec<Val>),
+    TcpOk(Symbol, Val, i64),
+}
+
+/// Pure 0-tag helpers
+/// Guards server handling by accepting only exact integers (rejecting f64) paired with a vector payload.
+// local
+fn valid_tcp_req_p(n: Val, vals: Val) -> bool {
+    (numberp(n) && ((!f64p(n)) && vecp(vals)))
+}
+
+/// Builds the TcpOk reply carrying twice the received integer and the vector's element count.
+// local
+fn build_tcp_reply(n: Val, vals: Vec<Val>) -> Val {
+    TcpMsg::TcpOk(sym("tcp-actors-ok"), (n * 2), vals.len())
+}
+
+/// TCP / Actor shell functions
+/// Listens as node 1, validates one TcpReq within 2 seconds, connects to node 2, and replies with TcpOk.
+// !caps: (!actors !net)
+pub fn run_server(server_port: i64, client_port: i64) -> Val {
+    node_listen(1, server_port);
+    let __xar_msg = recv_timeout(2000); // recv-match
+    match __xar_msg {
+        None => {
+            panic!("{}", "Actor server timed out");
+        }
+        Some(__xar_m) => {
+            match __xar_m {
+                TcpMsg::TcpReq(n, vals) if al_truthy(valid_tcp_req_p(n, vals)) => {
+                    node_connect(2, "127.0.0.1", client_port);
+                    send(make_pid(2, 1), build_tcp_reply(n, vals))
+                }
+                _ => {
+                    panic!("{}", "Invalid actor request");
+                }
+            }
+        }
+    }
+}
+
+/// Connects to node 1, sends a BigInt + vector TcpReq, and awaits the matching TcpOk within 2 seconds.
+// !caps: (!actors !net)
+pub fn run_client(server_port: i64) -> Val {
+    node_connect(1, "127.0.0.1", server_port);
+    send(make_pid(1, 1), TcpMsg::TcpReq(bigint("1000000000000000000000000000000"), vec![10, 20, 30, 40]));
+    let __xar_msg = recv_timeout(2000); // recv-match
+    match __xar_msg {
+        None => {
+            panic!("{}", "Actor client timed out");
+        }
+        Some(__xar_m) => {
+            match __xar_m {
+                TcpMsg::TcpOk(tag, doubled, count) if al_eq(tag, sym("tcp-actors-ok")) => {
+                    vec![tag, doubled, count]
+                }
+                _ => None
+            }
+        }
+    }
+}
+
+/// Background actor that re-execs this binary with --call run-server and forwards its exit tuple.
+// !caps: (!actors !exec)
+pub fn spawn_server(parent: Pid, program: String, server_port: i64, client_port: i64) -> Val {
+    send(parent, sys_exec(vec![program, "--call", "run-server", "--args", concat("(", server_port.to_string(), " ", client_port.to_string(), ")")], ""))
+}
+
+/// Picks a local port pair, listens as node 2, spawns the server process, and verifies the client round-trip.
+// !caps: (!io !net !exec !actors)
+pub fn demo() -> Val {
+    let now = sys_time_ns();
+    let server_port = (22000 + al_mod(al_div(now, 1000), 10000));
+    let client_port = (server_port + 1);
+    let _ = node_listen(2, client_port);
+    let parent = self_();
+    let program = head(sys_argv());
+    let _worker = spawn(spawn_server, vec![parent, program, server_port, client_port]);
+    let early_exit = {
+    let __xar_msg = recv_timeout(200); // recv-match
+    match __xar_msg {
+        None => {
+            None
+        }
+        Some(__xar_m) => {
+            if (isPair(__xar_m) && true && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null)))) {
+                let rc = head(__xar_m);
+                let _out = head(tail(__xar_m));
+                let _err = head(tail(tail(__xar_m)));
+                panic!("{}", concat("Actor server exited early with code ", rc.to_string()));
+            } else {
+                None
+            }
+        }
+    }
+};
+    let result = (if al_truthy(early_exit) { early_exit } else { run_client(server_port) });
+    let server_rc = {
+    let __xar_msg = recv_timeout(2000); // recv-match
+    match __xar_msg {
+        None => {
+            -1
+        }
+        Some(__xar_m) => {
+            if (isPair(__xar_m) && true && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null)))) {
+                let rc = head(__xar_m);
+                let _out = head(tail(__xar_m));
+                let _err = head(tail(tail(__xar_m)));
+                rc
+            } else {
+                None
+            }
+        }
+    }
+};
+    if (pairp(result) && al_eq(head(result), sym("tcp-actors-ok")) && (server_rc == 0)) {
+        result
+    } else {
+        panic!("{}", "Actor exchange did not complete");
+    }
+}
+

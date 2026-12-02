@@ -1,0 +1,329 @@
+// [Alien pure view (go) | 13 fns, 1 structs | 7 effectful]
+// effects: sys-exec=4, xa-jit-call=1, spawn=1
+package alien
+
+// Alien semantics helpers used below
+type AlSym string
+
+type AlPid any
+
+type AlPair struct {
+	Head any
+	Tail any
+}
+
+func alSym(s string) AlSym { return AlSym(s) }
+func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
+func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
+func alEq(a, b any) (eq bool) {
+	switch a.(type) {
+	case []any, map[any]any:
+		return false
+	}
+	defer func() {
+		if recover() != nil {
+			eq = false
+		}
+	}()
+	return a == b
+}
+func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alAt(v any, i int64) any {
+	switch x := v.(type) {
+	case string:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []any:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	default:
+		return nil
+	}
+}
+func alLen(v any) int64 {
+	switch x := v.(type) {
+	case string:
+		return int64(len(x))
+	case []any:
+		return int64(len(x))
+	case map[any]any:
+		return int64(len(x))
+	default:
+		return 0
+	}
+}
+func alSub(s any, i, j int64) any {
+	switch x := s.(type) {
+	case string:
+		return x[i:j]
+	case []any:
+		return x[i:j]
+	default:
+		return nil
+	}
+}
+func alInt(x any) int64 {
+	switch v := x.(type) {
+	case int64:
+		return v
+	case float64:
+		return int64(v)
+	default:
+		return 0
+	}
+}
+func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
+func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
+func alHead(x any) any { return x.(AlPair).Head }
+func alTail(x any) any { return x.(AlPair).Tail }
+func alIsPair(x any) bool { _, ok := x.(AlPair); return ok }
+func alBigInt(s string) any { return s } // arbitrary-precision Alien integer
+func alRecvTimeout(ms int64) any { _ = ms; return nil }
+
+type JitMsg interface {
+	isJitMsg()
+}
+
+type JitReq struct {
+	ReplyPid AlPid
+	ReplyPort int64
+	Code []any
+	FnName string
+	Payload map[any]any
+}
+
+func (JitReq) isJitMsg() {}
+
+type JitResp struct {
+	Tag AlSym
+	Worker AlPid
+	Ans any
+}
+
+func (JitResp) isJitMsg() {}
+
+type JitBye struct{}
+
+func (JitBye) isJitMsg() {}
+
+// Pure 0-tag helpers
+// Pushes vector elements paired with depth d onto the explicit traversal stack for ast-bounded-loop.
+// local
+func astPushVec(v any, i any, n any, d any, stk any) any {
+	if (i >= n) {
+		return stk
+	} else {
+		return astPushVec(v, alWrap((i + 1)), n, d, alCons(alCons(alAt(v, i), d), stk))
+	}
+}
+
+// Iterative worklist validator rejecting remote ASTs exceeding node budget, nesting depth, or 64 KiB strings.
+// local
+func astBoundedLoop(stk any, rem any, maxDepth any) any {
+	if (rem < 0) {
+		return nil
+	} else if (stk == nil) {
+		return true
+	} else {
+		item := alHead(stk)
+		rest := alTail(stk)
+		node := alHead(item)
+		d := alTail(item)
+		if (d > maxDepth) {
+			return nil
+		} else if pairp(node) {
+			return astBoundedLoop(alCons(alCons(alHead(node), alWrap((d + 1))), alCons(alCons(alTail(node), d), rest)), alWrap((rem - 1)), maxDepth)
+		} else if vecp(node) {
+			n := alLen(node)
+			if (n > rem) {
+				return nil
+			} else {
+				return astBoundedLoop(astPushVec(node, 0, n, alWrap((d + 1)), rest), alWrap((rem - 1)), maxDepth)
+			}
+		} else if stringp(node) {
+			if (alLen(node) > 65536) {
+				return nil
+			} else {
+				return astBoundedLoop(rest, alWrap((rem - 1)), maxDepth)
+			}
+		} else {
+			return astBoundedLoop(rest, alWrap((rem - 1)), maxDepth)
+		}
+	}
+}
+
+// Checks that an untrusted remote AST obeys strict node-count, depth, and string-length bounds.
+// local
+func astBoundedP(form any, maxNodes any, maxDepth any) any {
+	return astBoundedLoop([]any{alCons(form, 0)}, maxNodes, maxDepth)
+}
+
+// Validates incoming JitReq fields (unprivileged reply port, bounded AST, and entry name <= 128 bytes)
+// so malformed requests are dropped before reaching the JIT sandbox.
+// local
+func validReqFieldsP(replyPid any, replyPort any, code any, fnName any) bool {
+	return alAnd(pidp(replyPid), func() any { return alAnd(numberp(replyPort), func() any { return alAnd((replyPort >= 1024), func() any { return alAnd((replyPort <= 65535), func() any { return alAnd(pairp(code), func() any { return alAnd(astBoundedP(code, 4096, 64), func() any { return (stringp(fnName) && (alLen(fnName) > 0) && (alLen(fnName) <= 128)) }) }) }) }) }) })
+}
+
+// Strips trailing CR/LF characters from sys-exec stdout strings such as mktemp paths and ports.
+// local
+func rstripNlLoop(s string, end int64) string {
+	if (end <= 0) {
+		return ""
+	} else {
+		cc := alAt(s, alWrap((end - 1)))
+		if ((cc == 10) || (cc == 13)) {
+			return rstripNlLoop(s, alWrap((end - 1)))
+		} else {
+			return alSub(s, 0, end)
+		}
+	}
+}
+
+// Ensures the client port differs from server port p1 by stepping colliding random draws in 20000..31999.
+// local
+func parsePortPair(p1 int64, p2Raw int64) int64 {
+	if (p2Raw == p1) {
+		if (p1 < 31999) {
+			return alWrap((p1 + 1))
+		} else {
+			return 20000
+		}
+	} else {
+		return p2Raw
+	}
+}
+
+// Server & Client shell functions with explicit minimal effect tags
+// Receives validated JitReq messages, executes their AST inside a zero-cap sandbox (1 MiB / 100k steps),
+// and replies with JitResp until JitBye or a 5-second idle timeout.
+// !caps: (!actors !net !jit !try)
+func srvLoop() any {
+	__xar_msg := alRecvTimeout(5000) // recv-match
+	if __xar_msg == nil {
+		return alSym("timeout")
+	} else {
+		__xar_m := alAt(__xar_msg, 1)
+		if func() bool { _, ok := __xar_m.(JitBye); return ok }() {
+			return alSym("bye")
+		} else if func() bool { _, ok := __xar_m.(JitReq); return ok }() && func(replyPid any, replyPort any, code any, fnName any, payload any) bool { return alTruthy(validReqFieldsP(replyPid, replyPort, code, fnName)) }(__xar_m.(JitReq).ReplyPid, __xar_m.(JitReq).ReplyPort, __xar_m.(JitReq).Code, __xar_m.(JitReq).FnName, __xar_m.(JitReq).Payload) {
+			replyPid := __xar_m.(JitReq).ReplyPid
+			replyPort := __xar_m.(JitReq).ReplyPort
+			code := __xar_m.(JitReq).Code
+			fnName := __xar_m.(JitReq).FnName
+			payload := __xar_m.(JitReq).Payload
+			sbRes := xaJitSandbox(code, fnName, []any{payload}, "none", 1048576, 100000)
+			jitAns := func() any { if (vecp(sbRes) && alEq(alAt(sbRes, 0), alSym("ok"))) { return alAt(sbRes, 1) }; return []any{alSym("sandbox-err"), sbRes} }()
+			xaTry(func() any {
+	nodeConnect(2, "127.0.0.1", replyPort)
+	return send(replyPid, JitResp{Tag: alSym("remote-jit-ok"), Worker: self(), Ans: jitAns})
+})
+			return srvLoop()
+		} else {
+			return srvLoop()
+		}
+	}
+}
+
+// Starts authenticated TCP node 1 on port and enters the sandboxed remote-JIT server loop.
+// !caps: (!actors !net !jit !try)
+func runServer(port int64) any {
+	nodeListen(1, port)
+	return srvLoop()
+}
+
+// Connects to node 1, ships a sample AST and payload in JitReq, awaits JitResp, and sends JitBye.
+// !caps: (!actors !net)
+func runClient(srvPort int64, cliPort int64) any {
+	nodeConnect(1, "127.0.0.1", srvPort)
+	remoteMain := makePid(1, 1)
+	code := []any{[]any{alSym("def"), alSym("agent-task"), []any{alSym("m")}, []any{alSym("list"), []any{alSym("get"), alSym("m"), []any{alSym("quote"), alSym("kind")}}, []any{alSym("*"), []any{alSym("get"), alSym("m"), []any{alSym("quote"), alSym("n")}}, 2}, []any{alSym("len"), []any{alSym("get"), alSym("m"), []any{alSym("quote"), alSym("v")}}}}}}
+	m := map[any]any{alSym("kind"): alSym("shipped-ast"), alSym("n"): alBigInt("1000000000000000000000000000000"), alSym("v"): []any{10, 20, 30, 40}}
+	_s := send(remoteMain, JitReq{ReplyPid: self(), ReplyPort: cliPort, Code: code, FnName: "agent-task", Payload: m})
+	ans := func() any {
+	__xar_msg := alRecvTimeout(5000) // recv-match
+	if __xar_msg == nil {
+		panic("Remote JIT client timed out")
+	} else {
+		__xar_m := alAt(__xar_msg, 1)
+		if func() bool { _, ok := __xar_m.(JitResp); return ok }() {
+			tag := __xar_m.(JitResp).Tag
+			worker := __xar_m.(JitResp).Worker
+			res := __xar_m.(JitResp).Ans
+			return []any{tag, worker, res}
+		} else {
+			return nil
+		}
+	}
+}()
+	send(remoteMain, JitBye{})
+	return ans
+}
+
+// Background actor that launches the separate JIT server process via sys-exec and reports its exit tuple.
+// !caps: (!actors !exec)
+func spawnSrv(parent AlPid, comp string, srvLp string, port int64) any {
+	return send(parent, sysExec([]any{comp, "--jit-aln", srvLp, "--call", "run-server", "--args", alCat("(", alStr(port), ")")}, ""))
+}
+
+// Creates a private 0700 temp directory (umask 077) for staging the server script, failing on bad output.
+// local
+// !caps: !exec
+func mkPrivDir() string {
+	ex := sysExec([]any{"/bin/sh", "-c", "PATH=/usr/bin:/bin; umask 077; mktemp -d \"${TMPDIR:-/tmp}/alien_tcp_srv.XXXXXXXX\""}, "")
+	rc := nth(0, ex)
+	td := rstripNlLoop(nth(1, ex), alLen(nth(1, ex)))
+	if ((rc == 0) && (alLen(td) > 0) && (alAt(td, 0) == 47)) {
+		return td
+	} else {
+		panic("failed to create private temp dir")
+	}
+}
+
+// Random port in 20000..31999 from the kernel CSPRNG (not predictable from the clock).
+// local
+// !caps: !exec
+func randomPort() int64 {
+	r := sysExec([]any{"/bin/sh", "-c", "PATH=/usr/bin:/bin; echo $((20000 + $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 12000))"}, "")
+	out := rstripNlLoop(nth(1, r), alLen(nth(1, r)))
+	if ((nth(0, r) == 0) && (alLen(out) > 0)) {
+		return alInt(out)
+	} else {
+		panic("no random port")
+	}
+}
+
+// Orchestrates the 2-process remote JIT demo on random loopback ports and cleans up the private temp dir.
+// !caps: (!actors !net !fs !exec)
+func demo(compilerBin string) any {
+	p1 := randomPort()
+	p2 := parsePortPair(p1, randomPort())
+	td := mkPrivDir()
+	srvLp := alCat(td, "/srv.aln")
+	_w := writeFile(srvLp, readFile("examples/remote_jit_tcp.aln"))
+	_l := nodeListen(2, p2)
+	me := self()
+	_bg := spawn(spawnSrv, []any{me, compilerBin, srvLp, p1})
+	_wait := recvTimeout(400)
+	res := runClient(p1, p2)
+	_srvDone := func() any {
+	__xar_msg := alRecvTimeout(2000) // recv-match
+	if __xar_msg == nil {
+		return nil
+	} else {
+		__xar_m := alAt(__xar_msg, 1)
+		if (alIsPair(__xar_m) && true && (alIsPair(alTail(__xar_m)) && true && (alIsPair(alTail(alTail(__xar_m))) && true && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+			_rc := alHead(__xar_m)
+			_out := alHead(alTail(__xar_m))
+			_err := alHead(alTail(alTail(__xar_m)))
+			return true
+		} else {
+			return nil
+		}
+	}
+}()
+	_rm := sysExec([]any{"/bin/rm", "-rf", "--", td}, "")
+	return res
+}
+
