@@ -368,13 +368,13 @@
       (attrs noguard)
       (let ((tc i64 (tc-load base)))
         (if (== (load i64 (i64->ptr (+ tc 320)) 0) 2)
-          (let ((f i64 (- (load i64 (i64->ptr (+ tc 328)) 0) cost)))
-            (if (<= f 0)
+          (let ((cur i64 (load i64 (i64->ptr (+ tc 328)) 0)))
+            (if (< cur cost)
               (progn
-                (store i64 (i64->ptr (+ tc 328)) 0 0)
+                (store i64 (i64->ptr (+ tc 328)) 0 -1)
                 (call-void "rt_sandbox_fuel_err")
                 (ret)))
-            (store i64 (i64->ptr (+ tc 328)) 0 f)))))
+            (store i64 (i64->ptr (+ tc 328)) 0 (- cur cost))))))
 
     ;; Return 1 iff raw object base address `obj` is in the mutable nursery/arena window [max(ns, ab), ne)
     (routine "rt_w1d_in_nursery" ((obj i64)) -> (i64)

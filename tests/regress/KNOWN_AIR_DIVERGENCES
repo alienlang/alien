@@ -3,19 +3,6 @@
 # mode is one of air, air-o2, m4b, a64. Reported as [KNOWN] (counted separately, never PASS).
 # The list is EXACT: a listed case+mode that now passes is reported as [FIXED-KNOWN] and FAILS
 # the phase, so the fixing change must delete its line(s) here. IDs refer to the 2026-12-02
-# advrev findings. Remaining entries: INTENTIONAL-futures-in-messages (README: futures in actor messages are portable-runtime only), BE-4 (the portable runtime prints no Backtrace lines: needs a symbol table and frame
-# walker).
-act2_catch_depth_limit a64 BE-4/OPT-7 no Backtrace line after the error on m4b/a64
-act2_catch_depth_limit m4b BE-4/OPT-7 no Backtrace line after the error on m4b/a64
+# advrev findings. Remaining entries: INTENTIONAL-futures-in-messages (README: futures in actor messages are portable-runtime only).
 adv5_rtsys4_future_in_message a64 INTENTIONAL-futures-in-messages futures in actor messages (send/spawn args) are supported on the portable runtime only; elf and --backend air reject them with 'Unserializable message value'
 adv5_rtsys4_future_in_message m4b INTENTIONAL-futures-in-messages futures in actor messages (send/spawn args) are supported on the portable runtime only; elf and --backend air reject them with 'Unserializable message value'
-rt4_depth_task_future_1710 a64 BE-4/OPT-7 no Backtrace line after the error on m4b/a64
-rt4_depth_task_future_1710 m4b BE-4/OPT-7 no Backtrace line after the error on m4b/a64
-rt4_depth_task_parlet_1710 a64 BE-4/OPT-7 no Backtrace line after the error on m4b/a64
-rt4_depth_task_parlet_1710 m4b BE-4/OPT-7 no Backtrace line after the error on m4b/a64
-rt4_depth_task_pfold_1710 a64 BE-4/OPT-7 no Backtrace line after the error on m4b/a64
-rt4_depth_task_pfold_1710 m4b BE-4/OPT-7 no Backtrace line after the error on m4b/a64
-rt4_depth_task_pmap_1710 a64 BE-4/OPT-7 no Backtrace line after the error on m4b/a64
-rt4_depth_task_pmap_1710 m4b BE-4/OPT-7 no Backtrace line after the error on m4b/a64
-rt4_depth_task_pmapvec_1710 a64 BE-4/OPT-7 no Backtrace line after the error on m4b/a64
-rt4_depth_task_pmapvec_1710 m4b BE-4/OPT-7 no Backtrace line after the error on m4b/a64
