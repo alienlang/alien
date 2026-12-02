@@ -1,0 +1,119 @@
+;;; lib/exp/jsonl.aln — Pure JSON Lines (JSONL) parser & formatter
+;;;
+;;; 100% pure, --caps none compatible, depends on (import exp.json :as json).
+;;; Supports 1-based line error reporting and lenient recovery for truncated tails.
+
+(module exp.jsonl
+  (import exp.json :as json)
+  (export parse-lines
+          parse-lines-recover
+          encode-line
+          encode-lines)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Internal line and whitespace helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Checks whether a byte code represents ASCII whitespace (space, tab, newline, return).
+  (def- ws-char-p ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
+
+  ;; Finds the first non-whitespace character offset scanning forward from index i.
+  (def- trim-start ((s str) (i i64) (n i64)) -> i64
+    (if (or (fx>= i n) (not (ws-char-p (char-code-at s i))))
+      i
+      (trim-start s (fx+ i 1) n)))
+
+  ;; Finds the offset immediately following the last non-whitespace character scanning backward.
+  (def- trim-end ((s str) (i i64)) -> i64
+    (if (or (fx<= i 0) (not (ws-char-p (char-code-at s (fx- i 1)))))
+      i
+      (trim-end s (fx- i 1))))
+
+  ;; Trims leading and trailing ASCII whitespace from a single line string.
+  (def- str-trim ((s str)) -> str
+    (let* ((n (len s))
+           (a (trim-start s 0 n))
+           (b (trim-end s n)))
+      (if (fx>= a b) "" (sub s a b))))
+
+  ;; Scans string for newline byte delimiters and accumulates line substrings into a list.
+  (def- split-nl-loop ((s str) (pos i64) (n i64) (acc list)) -> list
+    (if (fx>= pos n)
+      (reverse acc)
+      (let ((nl (bytes-find-byte s pos 10)))
+        (if (fx< nl 0)
+          (reverse (cons (sub s pos n) acc))
+          (split-nl-loop s (fx+ nl 1) n (cons (sub s pos nl) acc))))))
+
+  ;; Splits text into raw lines on newline boundaries, returning nil for empty input string.
+  (def- split-lines ((s str)) -> list
+    (let ((n (len s)))
+      (if (fx= n 0)
+        nil
+        (split-nl-loop s 0 n nil))))
+
+  ;; Checks whether all remaining lines in list consist solely of whitespace characters.
+  (def- all-blank-p ((lines list)) -> bool
+    (if (null lines)
+      t
+      (let ((trimmed (str-trim (car lines))))
+        (if (fx= (len trimmed) 0)
+          (all-blank-p (cdr lines))
+          nil))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; JSONL line parser
+  ;; ---------------------------------------------------------------------------
+
+  ;; Parses JSONL lines sequentially, tracking 1-based line numbers and failing on syntax error.
+  (def- parse-lines-loop ((lines list) (line-no i64) (acc list))
+    (if (null lines)
+      (cons t (reverse acc))
+      (let ((trimmed (str-trim (car lines))))
+        (if (fx= (len trimmed) 0)
+          (parse-lines-loop (cdr lines) (fx+ line-no 1) acc)
+          (let ((pr (json/parse trimmed)))
+            (if (null (car pr))
+              (cons nil (cat "JSONL parse error at line " (str line-no) ": " (cdr pr)))
+              (parse-lines-loop (cdr lines) (fx+ line-no 1) (cons (cdr pr) acc))))))))
+
+  ;; Parses newline-delimited JSON text into list of values, reporting line numbers on error.
+  (def parse-lines ((text str))
+    (parse-lines-loop (split-lines text) 1 nil))
+
+  ;; Leniently recovers valid records when corruption occurs strictly on final non-empty line.
+  (def- parse-recover-loop ((lines list) (line-no i64) (acc list))
+    (if (null lines)
+      (values (cons t (reverse acc)) nil)
+      (let ((trimmed (str-trim (car lines))))
+        (if (fx= (len trimmed) 0)
+          (parse-recover-loop (cdr lines) (fx+ line-no 1) acc)
+          (let ((pr (json/parse trimmed)))
+            (if (null (car pr))
+              (if (all-blank-p (cdr lines))
+                (values (cons t (reverse acc)) trimmed)
+                (values (cons nil (cat "JSONL parse error at line " (str line-no) ": " (cdr pr))) nil))
+              (parse-recover-loop (cdr lines) (fx+ line-no 1) (cons (cdr pr) acc))))))))
+
+  ;; Parses JSONL text with recovery of preceding records if tail line was truncated in flight.
+  (def parse-lines-recover ((text str))
+    (parse-recover-loop (split-lines text) 1 nil))
+
+  ;; ---------------------------------------------------------------------------
+  ;; JSONL formatter / encoder
+  ;; ---------------------------------------------------------------------------
+
+  ;; Serializes a single value to JSON string terminated by newline character.
+  (def encode-line (val) -> str
+    (cat (json/stringify val) "\n"))
+
+  ;; Accumulates newline-terminated JSON strings for all values into a single joined string.
+  (def- encode-lines-loop ((vals list) (acc list)) -> str
+    (if (null vals)
+      (string-join (reverse acc) "")
+      (encode-lines-loop (cdr vals) (cons (encode-line (car vals)) acc))))
+
+  ;; Serializes a list of values into a multi-line JSON Lines (JSONL) document string.
+  (def encode-lines ((vals list)) -> str
+    (encode-lines-loop vals nil)))
