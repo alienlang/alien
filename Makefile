@@ -10,6 +10,8 @@ BUILD_CACHE_DIR ?= .build_cache
 XAO_CACHE_DIR ?= $(HOME)/.cache/alien-xao
 XAO_WORKERS ?= 4
 NO_CACHE ?= 0
+NO_RENDER ?= 0
+RENDER_JOBS ?= 4
 COMPILER_MODULES := $(addprefix src/xa_,ir_asm.aln rt_gc_io.aln rt_num.aln rt_prims.aln rt_actors.aln stdlib.aln stdlib_embed.aln air.aln air_lower.aln air_rt.aln air_rt_w1_num.aln air_rt_w1_data.aln air_rt_w1_sys.aln air_rt_w2_sb.aln air_rt_w2_par.aln air_opt.aln air_ra.aln be_x64.aln be_a64.aln comp_analysis.aln comp_expr.aln comp_mod.aln)
 
 # Shell helpers for the build/XAO caches (expanded at the top of each cache recipe).
@@ -20,14 +22,19 @@ COMPILER_MODULES := $(addprefix src/xa_,ir_asm.aln rt_gc_io.aln rt_num.aln rt_pr
 #     an entry without its verified sidecar.
 #  cache_fetch ENTRY DEST TMPL: copy ENTRY out of the cache only if its content matches ENTRY.sha256.
 #  comp_sha COMPILER CACHE_DIR: compute sha256 of COMPILER once per (dev,inode,size,ns-mtime,ns-ctime) across `make -j`.
-CACHE_SH = cache_mark() { _d="$$1"; [ -f "$$_d/.alien-cache-marker" ] && return 0; if [ "$$2" != 1 ]; then for _e in "$$_d"/* "$$_d"/.[!.]*; do [ -e "$$_e" ] || continue; case "$${_e\#\#*/}" in compiler-*|tool-*|.comp-sha*|.tmp.*) ;; *) return 0;; esac; done; fi; _mt=$$(mktemp "$$_d/.tmp.mark.XXXXXX") || return 0; if ( umask 077; printf 'alien cache directory created by the Makefile; make clean-cache may delete it\n' > "$$_mt" ) && chmod 600 -- "$$_mt" && mv -f -- "$$_mt" "$$_d/.alien-cache-marker"; then _mt=""; else rm -f -- "$$_mt"; _mt=""; fi; return 0; }; \
+CACHE_SH = cache_mark() { _d="$$1"; [ -f "$$_d/.alien-cache-marker" ] && return 0; if [ "$$2" != 1 ]; then for _e in "$$_d"/* "$$_d"/.[!.]*; do [ -e "$$_e" ] || continue; case "$${_e\#\#*/}" in compiler-*|tool-*|render-stamps|.comp-sha*|.tmp.*) ;; *) return 0;; esac; done; fi; _mt=$$(mktemp "$$_d/.tmp.mark.XXXXXX") || return 0; if ( umask 077; printf 'alien cache directory created by the Makefile; make clean-cache may delete it\n' > "$$_mt" ) && chmod 600 -- "$$_mt" && mv -f -- "$$_mt" "$$_d/.alien-cache-marker"; then _mt=""; else rm -f -- "$$_mt"; _mt=""; fi; return 0; }; \
 cache_store() { ctmp=$$(mktemp "$$cache_dir/.tmp.XXXXXX") || return 1; stmp=$$(mktemp "$$cache_dir/.tmp.XXXXXX") || { rm -f -- "$$ctmp"; ctmp=""; return 1; }; if cp -p -- "$$1" "$$ctmp" && chmod 755 -- "$$ctmp" && sha256sum -- "$$ctmp" | cut -d' ' -f1 > "$$stmp" && mv -f -- "$$stmp" "$$2.sha256"; then stmp=""; if mv -f -- "$$ctmp" "$$2"; then ctmp=""; return 0; fi; rm -f -- "$$2.sha256"; fi; [ -z "$$ctmp" ] || rm -f -- "$$ctmp"; [ -z "$$stmp" ] || rm -f -- "$$stmp"; ctmp=""; stmp=""; return 1; }; \
 cache_fetch() { tmp=$$(mktemp "$$3"); if cp -P -- "$$1" "$$tmp" 2>/dev/null && [ -f "$$1.sha256" ] && [ ! -L "$$1.sha256" ] && [ "$$(cat -- "$$1.sha256" 2>/dev/null)" = "$$(sha256sum -- "$$tmp" | cut -d' ' -f1)" ] && chmod 755 -- "$$tmp" && mv -f -- "$$tmp" "$$2"; then tmp=""; return 0; fi; rm -f -- "$$tmp"; tmp=""; echo "[CACHE] entry $$1 failed its sha256 check (missing/corrupt sidecar); rebuilding" >&2; return 1; }; \
 comp_sha() { _cid=$$(stat -Lc '%d.%i.%s.%y.%z' -- "$$1" 2>/dev/null | tr ' :+/' '____'); _cf="$$2/.comp-sha.$$_cid"; if [ -n "$$_cid" ] && [ -f "$$_cf" ] && [ ! -L "$$_cf" ]; then _cs=$$(cat -- "$$_cf" 2>/dev/null || true); case "$$_cs" in *[!0-9a-f]*) ;; *) if [ "$${\#_cs}" = 64 ]; then printf '%s' "$$_cs"; return 0; fi ;; esac; fi; _cs=$$(sha256sum -- "$$1" | cut -d' ' -f1); if [ -n "$$_cid" ]; then _ct=$$(mktemp "$$2/.tmp.cs.XXXXXX" 2>/dev/null || true); if [ -n "$$_ct" ]; then if printf '%s\n' "$$_cs" > "$$_ct" && chmod 600 -- "$$_ct" && mv -f -- "$$_ct" "$$_cf" 2>/dev/null; then _ct=""; else rm -f -- "$$_ct"; _ct=""; fi; fi; fi; printf '%s' "$$_cs"; }
 
-.PHONY: all check deps compiler compiler-fast tools test fuzz verify examples bench update-bench-docs bootstrap assemble air-m2-selftest air-m3-selftest air-m4a-selftest air-m4b-selftest air-m5a-selftest air-m5b-selftest check-deps setup-deps clean clean-cache
+.PHONY: all check deps compiler compiler-fast tools render-src test fuzz verify examples bench update-bench-docs bootstrap assemble air-m2-selftest air-m3-selftest air-m4a-selftest air-m4b-selftest air-m5a-selftest air-m5b-selftest check-deps setup-deps clean clean-cache
 
 all: build/alien-compiler tools
+	@if [ "$(NO_RENDER)" = "0" ]; then RENDER_BIN=build/alien-render sh scripts/render-src.sh -j "$(RENDER_JOBS)"; fi
+
+# Incrementally render all modular .aln sources to py/js/ts/rust/go/erlang under src_rendered/
+render-src: build/alien-render
+	@RENDER_BIN=build/alien-render sh scripts/render-src.sh -j "$(RENDER_JOBS)"
 
 build:
 	@mkdir -p build
