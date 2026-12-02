@@ -350,33 +350,33 @@ Alien-S v2 ──►  AIR-L (portable machine words, explicit traps/safepoints/e
 
 ## Known Issues & Open Work
 
-Status verified against `origin/main` commit `dbcee75` (2026-12-02). IDs refer to the 2026-12-02 adversarial review.
+Status verified against `main` after W1+W4+W8+P1+P2+P3+P4+W2 merges (2026-12-02). IDs refer to the 2026-12-02 adversarial review.
 
-[`../tests/regress/KNOWN_AIR_DIVERGENCES`](../tests/regress/KNOWN_AIR_DIVERGENCES) is the exact machine-checked list of regress divergences on the AIR/AArch64 modes (`alien-test` phase 23 reports listed entries as `[KNOWN]`, never `PASS`, and **fails** the phase with `[FIXED-KNOWN]` as soon as a listed case starts passing so the fixing commit must delete its entry). Currently **14 entries** remain: 12 for `BE-4/OPT-7` (missing portable-runtime backtraces) and 2 for `INTENTIONAL-futures-in-messages`.
+[`../tests/regress/KNOWN_AIR_DIVERGENCES`](../tests/regress/KNOWN_AIR_DIVERGENCES) is the exact machine-checked list of regress divergences on the AIR/AArch64 modes (`alien-test` phase 23 reports listed entries as `[KNOWN]`, never `PASS`, and **fails** the phase with `[FIXED-KNOWN]` as soon as a listed case starts passing so the fixing commit must delete its entry). Only **2 entries** remain — both for `INTENTIONAL-futures-in-messages` (all 12 `BE-4/OPT-7` entries are resolved).
 
 ### Correctness & Parity (Open)
 
-- **No backtraces on the portable runtime (`BE-4`)**: `--backend air-m4b` and `--target aarch64-linux` print the error line but no `Backtrace:` lines (12 `KNOWN_AIR_DIVERGENCES` entries: `act2_catch_depth_limit` and `rt4_depth_task_{future,parlet,pfold,pmap,pmapvec}_1710` on both `m4b` and `a64`); on `--backend air`, inline `car`/typed-`i64` traps also print no backtrace. Needs a symbol table and frame walker in the portable runtime.
 - **Tail calls from functions with a declared return type**: inside a function declared `-> T` (including `-> any`), `funcall`/`apply` and calls to callees that may return multiple values are not tail calls (the result is truncated/checked after the call), so very deep recursion through them overflows the stack on every backend; a direct tail call to a callee that provably returns one value, or that shares the same declared return guard, remains a tail call. On the AIR backends, a mutually recursive pair returning a struct type is also not tail-called (pre-existing).
 - **Leaked futures on the default backend (legacy runtime)**: a `future` dropped without ever being forced retains its 4 KiB block and result message for the life of the process; errored futures and futures shared with another thread are also never freed (forced, unshared futures have been freed since 2026-12-02). The portable runtime reclaims all of them.
 - **Unbound variable reference wording on AIR backends**: an unbound variable *reference* on the AIR backends reports `air-lower: unbound variable X` instead of `Unbound variable: X` (unknown function calls already match).
-- **Portable sandbox fuel accounting**: the two portable sandbox tick routines (`rt_w1s_sb_tick`, `rt_sandbox_tick`) disagree by one unit at the limit (`< 0` vs `<= 0`).
 
 ### Intentional, Documented Divergences
 
 - **Futures in actor messages**: allowed on the portable runtime (`--backend air-m4b`, `--target aarch64-linux`), rejected with `Unserializable message value` on the default backend and `--backend air`, and rejected everywhere for remote TCP messages (2 `KNOWN_AIR_DIVERGENCES` entries: `adv5_rtsys4_future_in_message` on `m4b`/`a64`, tagged `INTENTIONAL-futures-in-messages`).
 - **Pointer identity & handle ordering**: `eq` on bignums, strings, floats, and other heap values is implementation-defined (use `equal`); `map-keys` relative order among closures (`#<fn>`), futures (`#<future>`), or distinct `NaN` keys is unspecified (every other key kind, including `f64-vec`, `f32-vec`, `i32-vec`, and `u8-vec`, has a strict total order; see [Language Guide](language-guide.md#canonical-map-keys-order)).
 
-### Recently Resolved on `main` (`e47e2e2`, `c33ff61`, `8bd40c4`, `dbcee75`)
+### Recently Resolved on `main`
 
 | Finding / Item | Resolution | Commits & Regression Tests |
 |---|---|---|
+| **`BE-4`: Portable/AIR backtraces & sandbox fuel `< 0` parity (W2)** | Implemented portable `rt_print_backtrace`, in-bounds `[cur+8]` `BTBL` symbol table (incl. lifted lambda attribution), frameless cold trap frames on x86-64/AArch64, `parse-lisp` newline parity, `prev_fp` delta cap, and aligned `rt_sandbox_tick` to `< 0`. Cleared **all 12 `BE-4/OPT-7` entries** from `KNOWN_AIR_DIVERGENCES`. | W2 merge (`w2_air_backtraces`, `w2_air_inline_trap_bt`, `w2_air_bt_rev_fixes`, `w2_air_bt_jit_poison`, `w2_air_bt_fp_cap`, `w2_sandbox_fuel_boundary`) |
+| **P1–P4 Performance Wave** | `alien-verify` 28–91× faster, `alien-opt` 1.3–1.8×, `alien-lean` 1.6–3.2×, `alien-test` ~1.8× (Phase 23 176s → 66.6s w/ live `qemu-aarch64`), `alien-render` 3.4–3.9×, `alien-fmt` 2.0× macro discovery, frontend/assembler -27% self-compile wall, portable runtime 5.0× `parallel-batch` & 3.7× lock-free SWAR symbol interning (both beating legacy). | `02f2722`, `5a6b4be` |
 | **`DF-8`: `f64-vec-sum` / `f64-vec-dot` / `f64-vec-axpy` FMA & 4-chunk parity** | Added `l.fma` (`fma`/`f32-fma`) to AIR / Alien-S v2, runtime `rt_has_avx2_fma` feature detection on `air-m4b` (and `1` on AArch64), matching 4-chunk + 16-acc/4-lane FMA reduction kernels in `src/xa_air_rt_w1_data.aln`, and fused `f64-vec-axpy` delegation in `alien-eval`. | `c33ff61`, `8bd40c4` (`w4_f64vec_order`, `w4_f64vec_axpy_fma`) |
 | **`DF-10`: Lenient type checks in `bytes-concat`, `string-join`, `slice-eq`** | Replaced silent `""`/`nil` returns on non-list, improper-list, non-string, and non-slice arguments with strict type errors across legacy, portable AIR, and `alien-eval`. | `c33ff61` (`w4_df10_*`) |
 | **`DF-11`: `--jit-aln` `(parse-lisp nil)`** | Switched `xa-std-parse-lisp` from `(len src)` to `(string-length src)` so non-string inputs consistently raise `Expected string` across AOT, `--jit-aln`, and `alien-eval`. | `e47e2e2` (`w1_df11_parse_lisp_nil`) |
 | **`alien-eval` error-message wording parity** | Aligned `tools/xa_eval_ext.aln` diagnostics with compiled code (apply limit, `string-append`/`cat`, arity messages, `-`/`fx-`, packed vector element & improper-list errors, `vec-len`/`pmap-vec`/`xa-try`). | `e47e2e2`, `8bd40c4` (`w1_eval_error_wording_parity`, `w1w4_rev_fixes`) |
 | **`alien-link` / `--xao-cache` output alias guard** | Added `xal-output-cache-alias` in `tools/xa_xao_linker.aln` rejecting `--out-elf` paths (existing or not yet created, including symlinks, dangling symlinks, and trailing slashes) that alias the XAO cache key file, plan file, cache directory, or private staging directory. | `e47e2e2`, `8bd40c4` (`xal-st-alias-expect-hit` self-tests) |
-| **W8: AIR/AArch64 TCP/actor coverage, `alien-ir-verify --air`, and deterministic symbol hash test** | Extended `act_tcp_check`, `act_auth_check`, `node_auth_check`, `act2_oom_check`, and `run_tests.sh` to `air-m4b` + live AArch64 (fixing 4 portable TCP/actor bugs in `src/xa_air_rt_w2_par.aln`), added AIR-H/AIR-L/MIR CFG verification (`alien-ir-verify --air` / `--air-file`), and added deterministic `rt2_symbol_intern_hash_safety` across all 8 modes. | `dbcee75` (`rt2_symbol_intern_hash_safety`, `alien-ir-verify --self-test`) |
+| **W8: AIR/AArch64 TCP/actor coverage, `alien-ir-verify --air`, and deterministic symbol hash test** | Extended `act_tcp_check`, `act_auth_check`, `node_auth_check`, `act2_oom_check`, and `run_tests.sh` to `air-m4b` + live AArch64 (fixing 4 portable TCP/actor bugs in `src/xa_air_rt_w2_par.aln`), added AIR-H/AIR-L/MIR CFG verification (`alien-ir-verify --air` / `--air-file`, 34/34 negative AIR faults), and added deterministic `rt2_symbol_intern_hash_safety` across all 8 modes. | `dbcee75` (`rt2_symbol_intern_hash_safety`, `alien-ir-verify --self-test`) |
 
 ### Test-Coverage Gaps
 
@@ -409,7 +409,7 @@ AIR is not yet Pareto-optimal against the legacy x86-64 backend, so the legacy b
   1. Add automated performance and compile-time gates.
   2. Move shared helpers out of the legacy `src/xa_rt_*.aln` / `src/xa_ir_asm.aln` modules.
   3. Implement the x86-64 AIR JIT.
-  4. Close portable-runtime feature gaps (backtraces, `--profile`, `--trace`, `--check-contracts`, `--aln-manifest`).
+  4. Close portable-runtime feature gaps (`--profile`, `--trace`, `--check-contracts`, `--aln-manifest`).
   5. Wire x86-64 `XAO6` separate compilation through AIR.
   6. Retarget the ~150 legacy compile call sites in `alien-test` and `tools/`.
   7. Prove a full legacy-free AIR self-host including the C Stage-0 bootstrap (`bootstrap/stage0_vm.c`), then delete the legacy backend.
