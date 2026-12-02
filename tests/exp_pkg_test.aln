@@ -1,0 +1,388 @@
+;;; tests/exp_pkg_test.aln — Comprehensive test suite for lib/exp/*
+;;;
+;;; Covers: exp.json, exp.path, exp.jsonl
+;;; Tests all adversarial cases: bignums, 1.2e+999, unpaired surrogates,
+;;; leading zeros, 1e+, empty workspace, root workspace, .. escapes, NUL bytes,
+;;; truncated JSONL recovery, and round-trips.
+
+(import exp.json :as json)
+(import exp.path :as path)
+(import exp.jsonl :as jsonl)
+
+;; ---------------------------------------------------------------------------
+;; Assertion helpers
+;; ---------------------------------------------------------------------------
+
+(def assert-true (name cond-val)
+  (if cond-val
+    t
+    (error (cat "ASSERTION FAILED (expected true): " name))))
+
+(def assert-false (name cond-val)
+  (if (not cond-val)
+    t
+    (error (cat "ASSERTION FAILED (expected false): " name))))
+
+(def assert-equal (name expected actual)
+  (if (equal expected actual)
+    t
+    (error (cat "ASSERTION FAILED in " name ": expected " (format-sexp expected) " but got " (format-sexp actual)))))
+
+;; Helper to build deeply nested JSON: "[[[[...]]]]"
+(def- make-nesting (depth)
+  (if (fx<= depth 0)
+    "42"
+    (cat "[" (make-nesting (fx- depth 1)) "]")))
+
+;; ---------------------------------------------------------------------------
+;; 1. exp.json Tests
+;; ---------------------------------------------------------------------------
+
+(def test-json-primitives ()
+  ;; Null
+  (let ((p-null (json/parse "null")))
+    (assert-true "null ok" (car p-null))
+    (assert-true "null val" (json/json-null-p (cdr p-null)))
+    (assert-equal "null roundtrip" "null" (json/stringify (cdr p-null))))
+
+  ;; Booleans
+  (let ((p-true (json/parse "true"))
+        (p-false (json/parse "false")))
+    (assert-true "true ok" (car p-true))
+    (assert-true "true is-true" (json/json-true-p (cdr p-true)))
+    (assert-equal "true roundtrip" "true" (json/stringify (cdr p-true)))
+    (assert-true "false ok" (car p-false))
+    (assert-true "false is-false" (json/json-false-p (cdr p-false)))
+    (assert-equal "false roundtrip" "false" (json/stringify (cdr p-false))))
+
+  ;; Integers
+  (let ((p0 (json/parse "0"))
+        (pm0 (json/parse "-0"))
+        (p42 (json/parse "42"))
+        (pm42 (json/parse "-42")))
+    (assert-true "0 ok" (car p0))
+    (assert-equal "0 val" 0 (cdr p0))
+    (assert-true "-0 ok" (car pm0))
+    (assert-equal "-0 val" 0 (cdr pm0))
+    (assert-true "42 ok" (car p42))
+    (assert-equal "42 val" 42 (cdr p42))
+    (assert-true "-42 ok" (car pm42))
+    (assert-equal "-42 val" -42 (cdr pm42)))
+
+  ;; Floats
+  (let ((pf1 (json/parse "0.5"))
+        (pf2 (json/parse "-0.5"))
+        (pf3 (json/parse "1e2"))
+        (pf4 (json/parse "2.5e-3"))
+        (pf5 (json/parse "1.5E+2")))
+    (assert-true "0.5 ok" (car pf1))
+    (assert-true "-0.5 ok" (car pf2))
+    (assert-true "1e2 ok" (car pf3))
+    (assert-true "2.5e-3 ok" (car pf4))
+    (assert-true "1.5E+2 ok" (car pf5)))
+
+  ;; Strings & Escapes
+  (let ((ps1 (json/parse "\"hello world\""))
+        (ps2 (json/parse "\"\\\"\\\\\\/\\b\\f\\n\\r\\t\""))
+        (ps3 (json/parse "\"\\u0041\\u0042\""))
+        (ps4 (json/parse "\"\\uD83D\\uDE00\""))) ; emoji grinning face surrogate pair
+    (assert-true "hello ok" (car ps1))
+    (assert-equal "hello val" "hello world" (cdr ps1))
+    (assert-true "escapes ok" (car ps2))
+    (assert-true "unicode ok" (car ps3))
+    (assert-equal "unicode AB" "AB" (cdr ps3))
+    (assert-true "emoji pair ok" (car ps4))))
+
+(def test-json-compounds ()
+  ;; Array
+  (let* ((p-arr (json/parse "[1, true, null, \"text\", [2, 3]]"))
+         (arr (cdr p-arr)))
+    (assert-true "arr ok" (car p-arr))
+    (assert-equal "arr len" 5 (len arr))
+    (assert-equal "arr elem 0" 1 (at arr 0))
+    (assert-true "arr elem 1" (json/json-true-p (at arr 1)))
+    (assert-true "arr elem 2" (json/json-null-p (at arr 2)))
+    (assert-equal "arr elem 3" "text" (at arr 3)))
+
+  ;; Object
+  (let* ((p-obj (json/parse "{\"name\": \"Alice\", \"age\": 30, \"active\": true, \"scores\": [10, 20]}"))
+         (m (cdr p-obj)))
+    (assert-true "obj ok" (car p-obj))
+    (assert-equal "get-str name" "Alice" (json/get-str m "name" "unknown"))
+    (assert-equal "get-str missing" "fallback" (json/get-str m "missing" "fallback"))
+    (assert-equal "get-int age" 30 (json/get-int m "age" 0))
+    (assert-equal "get-int missing" -1 (json/get-int m "missing" -1))
+    (assert-equal "get-bool active" t (json/get-bool m "active" nil))
+    (assert-equal "get-bool missing" t (json/get-bool m "missing" t)))
+
+  ;; Empty compounds
+  (let ((p-empty-arr (json/parse "[]"))
+        (p-empty-obj (json/parse "{}")))
+    (assert-true "empty arr ok" (car p-empty-arr))
+    (assert-equal "empty arr len" 0 (len (cdr p-empty-arr)))
+    (assert-true "empty obj ok" (car p-empty-obj))
+    (assert-equal "empty obj len" 0 (len (cdr p-empty-obj)))))
+
+(def test-json-adversarial-rejects ()
+  ;; RFC 8259 Leading zero rejects: 01, -01, 00, -00, 00.5
+  (assert-false "reject 01" (car (json/parse "01")))
+  (assert-false "reject -01" (car (json/parse "-01")))
+  (assert-false "reject 00" (car (json/parse "00")))
+  (assert-false "reject -00" (car (json/parse "-00")))
+  (assert-false "reject 012" (car (json/parse "012")))
+  (assert-false "reject 00.5" (car (json/parse "00.5")))
+
+  ;; Digitless exponents: 1e+, 1e-, 1e, 1E+, -1e+
+  (assert-false "reject 1e+" (car (json/parse "1e+")))
+  (assert-false "reject 1e-" (car (json/parse "1e-")))
+  (assert-false "reject 1e" (car (json/parse "1e")))
+  (assert-false "reject 1E+" (car (json/parse "1E+")))
+  (assert-false "reject -1e+" (car (json/parse "-1e+")))
+
+  ;; Fraction with no digits
+  (assert-false "reject 1." (car (json/parse "1.")))
+  (assert-false "reject -2." (car (json/parse "-2.")))
+  (assert-false "reject .5" (car (json/parse ".5")))
+
+  ;; Non-finite float overflow: 1.2e+999
+  (assert-false "reject 1.2e+999" (car (json/parse "1.2e+999")))
+  (assert-false "reject -1.2e+999" (car (json/parse "-1.2e+999")))
+  (assert-false "reject 1e1000" (car (json/parse "1e1000")))
+
+  ;; Unpaired UTF-16 surrogates
+  (assert-false "reject lone high surrogate \\uD800" (car (json/parse "\"\\uD800\"")))
+  (assert-false "reject lone high surrogate \\uDBFF" (car (json/parse "\"\\uDBFF\"")))
+  (assert-false "reject lone low surrogate \\uDC00" (car (json/parse "\"\\uDC00\"")))
+  (assert-false "reject lone low surrogate \\uDFFF" (car (json/parse "\"\\uDFFF\"")))
+  (assert-false "reject high surrogate followed by non-surrogate" (car (json/parse "\"\\uD800\\u0041\"")))
+
+  ;; Unescaped control characters in strings
+  (assert-false "reject unescaped newline in string" (car (json/parse "\"hello\nworld\"")))
+  (assert-false "reject unescaped tab in string" (car (json/parse "\"hello\tworld\"")))
+
+  ;; Nesting depth guard (> 128)
+  (let ((deep120 (make-nesting 120))
+        (deep130 (make-nesting 130))
+        (deep128-empty (cat "[" (make-nesting 128) "]")))
+    (assert-true "depth 120 accepted" (car (json/parse deep120)))
+    (assert-false "depth 130 rejected" (car (json/parse deep130)))
+    (assert-false "depth 128+ rejected" (car (json/parse deep128-empty))))
+
+  ;; Trailing garbage & invalid syntax
+  (assert-false "reject trailing text" (car (json/parse "[1, 2] trailing")))
+  (assert-false "reject unterminated string" (car (json/parse "\"unterminated")))
+  (assert-false "reject unterminated array" (car (json/parse "[1, 2")))
+  (assert-false "reject unterminated object" (car (json/parse "{\"a\": 1")))
+  (assert-false "reject trailing comma in array" (car (json/parse "[1, 2,]")))
+  (assert-false "reject trailing comma in object" (car (json/parse "{\"a\": 1,}")))
+  (assert-false "reject empty input" (car (json/parse "")))
+  (assert-false "reject whitespace-only input" (car (json/parse "   \n\t  "))))
+
+(def test-json-bignums-and-floats ()
+  ;; Bignum parsing & safe get-int (61-bit fixnum guard)
+  (let* ((p (json/parse "{\"big\": 999999999999999999999999999999, \"small\": 42, \"neg_big\": -999999999999999999999999999999}"))
+         (m (cdr p)))
+    (assert-true "parse bignum ok" (car p))
+    ;; Large integer outside 61-bit fixnum range MUST return fallback from get-int
+    (assert-equal "get-int on bignum returns fallback" -1 (json/get-int m "big" -1))
+    (assert-equal "get-int on neg bignum returns fallback" -1 (json/get-int m "neg_big" -1))
+    (assert-equal "get-int on fixnum returns value" 42 (json/get-int m "small" -1))
+    ;; stringify outputs bignum as exact numeric string
+    (let ((s (json/stringify (get m "big"))))
+      (assert-equal "stringify bignum" "999999999999999999999999999999" s)))
+
+  ;; Stringify non-finite float safely converts to "null"
+  (let* ((inf-val (f64 "1.2e+999"))
+         (s-inf (json/stringify inf-val)))
+    (assert-equal "non-finite float stringifies to null" "null" s-inf)))
+
+;; ---------------------------------------------------------------------------
+;; 2. exp.path Tests
+;; ---------------------------------------------------------------------------
+
+(def test-path-strip-slash ()
+  (assert-equal "strip empty" "" (path/strip-trailing-slash ""))
+  (assert-equal "strip root /" "/" (path/strip-trailing-slash "/"))
+  (assert-equal "strip multi root ///" "/" (path/strip-trailing-slash "///"))
+  (assert-equal "strip trailing" "/a/b" (path/strip-trailing-slash "/a/b/"))
+  (assert-equal "strip multiple trailing" "/a/b" (path/strip-trailing-slash "/a/b///"))
+  (assert-equal "strip relative trailing" "a/b" (path/strip-trailing-slash "a/b/"))
+  (assert-equal "strip no trailing" "/a/b" (path/strip-trailing-slash "/a/b")))
+
+(def test-path-split-segments ()
+  (assert-equal "split empty" nil (path/split-segments ""))
+  (assert-equal "split root" nil (path/split-segments "/"))
+  (assert-equal "split multi root" nil (path/split-segments "///"))
+  (assert-equal "split normal" (list "a" "b" "c") (path/split-segments "a/b/c"))
+  (assert-equal "split with slashes" (list "a" "b" "c") (path/split-segments "/a//b///c/"))
+  (assert-equal "split single" (list "one") (path/split-segments "one")))
+
+(def test-path-normalize-lexical ()
+  (assert-equal "norm empty" "." (path/normalize-lexical ""))
+  (assert-equal "norm dot" "." (path/normalize-lexical "."))
+  (assert-equal "norm root" "/" (path/normalize-lexical "/"))
+  (assert-equal "norm root /.." "/" (path/normalize-lexical "/.."))
+  (assert-equal "norm root /a/../.." "/" (path/normalize-lexical "/a/../.."))
+  (assert-equal "norm abs basic" "/a/c" (path/normalize-lexical "/a/b/../c"))
+  (assert-equal "norm abs dots" "/c" (path/normalize-lexical "/a/./b/../../c"))
+  (assert-equal "norm rel basic" "a/c" (path/normalize-lexical "a/b/../c"))
+  (assert-equal "norm rel escapes" ".." (path/normalize-lexical "a/b/../../.."))
+  (assert-equal "norm rel leading dot" "a/b" (path/normalize-lexical "./a/b"))
+  (assert-equal "norm rel trailing dot" "a/b" (path/normalize-lexical "a/b/.")))
+
+(def test-path-segs-safe ()
+  (assert-true "segs safe normal" (path/segs-safe-p (list "a" "b" "c") 0))
+  (assert-true "segs safe cancel" (path/segs-safe-p (list "a" ".." "b") 0))
+  (assert-false "segs escape at 0" (path/segs-safe-p (list "a" ".." "..") 0))
+  (assert-false "segs escape root .." (path/segs-safe-p (list "..") 0))
+  (assert-true "segs safe from depth 1" (path/segs-safe-p (list "..") 1))
+  (assert-false "segs escape from depth 1" (path/segs-safe-p (list ".." "..") 1))
+  (assert-true "segs-safe-root-p ok" (path/segs-safe-root-p (list "a" "b")))
+  (assert-false "segs-safe-root-p esc" (path/segs-safe-root-p (list ".."))))
+
+(def test-path-resolve-lexical-adversarial ()
+  ;; Empty workspace reject
+  (let ((r (path/resolve-lexical "" "foo.txt")))
+    (assert-false "reject empty workspace" (car r))
+    (assert-equal "err empty ws" "workspace path must not be empty" (cdr r)))
+
+  ;; Empty path reject
+  (let ((r (path/resolve-lexical "/workspace" "")))
+    (assert-false "reject empty path" (car r))
+    (assert-equal "err empty path" "path must not be empty" (cdr r)))
+
+  ;; Embedded NUL byte reject
+  (let ((nul-path (cat "file" (bytes-byte 0) ".txt"))
+        (nul-ws (cat "/work" (bytes-byte 0) "space")))
+    (let ((r1 (path/resolve-lexical "/workspace" nul-path))
+          (r2 (path/resolve-lexical nul-ws "file.txt")))
+      (assert-false "reject NUL in path" (car r1))
+      (assert-equal "err NUL in path" "path contains NUL byte" (cdr r1))
+      (assert-false "reject NUL in workspace" (car r2))
+      (assert-equal "err NUL in ws" "workspace path contains NUL byte" (cdr r2))))
+
+  ;; Root "/" workspace handling
+  (let ((r-root1 (path/resolve-lexical "/" "etc/hosts"))
+        (r-root2 (path/resolve-lexical "/" "/etc/hosts"))
+        (r-root3 (path/resolve-lexical "/" "/"))
+        (r-root4 (path/resolve-lexical "/" "../etc/hosts"))
+        (r-root5 (path/resolve-lexical "/" "/../etc/hosts")))
+    (assert-true "root rel ok" (car r-root1))
+    (assert-equal "root rel path" "/etc/hosts" (cdr r-root1))
+    (assert-true "root abs ok" (car r-root2))
+    (assert-equal "root abs path" "/etc/hosts" (cdr r-root2))
+    (assert-true "root exact ok" (car r-root3))
+    (assert-equal "root exact path" "/" (cdr r-root3))
+    (assert-false "root rel .. escape" (car r-root4))
+    (assert-false "root abs /.. escape" (car r-root5)))
+
+  ;; Standard workspace confinement
+  (let ((r-ok1 (path/resolve-lexical "/home/user/app" "src/main.aln"))
+        (r-ok2 (path/resolve-lexical "/home/user/app/" "/home/user/app/src/main.aln"))
+        (r-ok3 (path/resolve-lexical "/home/user/app" "sub/../src/main.aln"))
+        (r-esc1 (path/resolve-lexical "/home/user/app" "../secret"))
+        (r-esc2 (path/resolve-lexical "/home/user/app" "sub/../../secret"))
+        (r-out (path/resolve-lexical "/home/user/app" "/var/log/app.log")))
+    (assert-true "ws rel ok" (car r-ok1))
+    (assert-equal "ws rel path" "/home/user/app/src/main.aln" (cdr r-ok1))
+    (assert-true "ws abs ok" (car r-ok2))
+    (assert-equal "ws abs path" "/home/user/app/src/main.aln" (cdr r-ok2))
+    (assert-true "ws internal .. ok" (car r-ok3))
+    (assert-equal "ws internal .. path" "/home/user/app/src/main.aln" (cdr r-ok3))
+    (assert-false "ws .. escape" (car r-esc1))
+    (assert-false "ws nested .. escape" (car r-esc2))
+    (assert-false "ws outside abs path" (car r-out)))
+
+  ;; Unnormalized workspace handling (Finding 6)
+  (let ((r-unnorm1 (path/resolve-lexical "/a/b/../c" "/a/c/foo"))
+        (r-unnorm2 (path/resolve-lexical "///a///b///" "/a/b/foo"))
+        (r-unnorm3 (path/resolve-lexical "/a/b/." "foo")))
+    (assert-true "unnorm ws with .. ok" (car r-unnorm1))
+    (assert-equal "unnorm ws with .. path" "/a/c/foo" (cdr r-unnorm1))
+    (assert-true "unnorm ws with slashes ok" (car r-unnorm2))
+    (assert-equal "unnorm ws with slashes path" "/a/b/foo" (cdr r-unnorm2))
+    (assert-true "unnorm ws with dot ok" (car r-unnorm3))
+    (assert-equal "unnorm ws with dot path" "/a/b/foo" (cdr r-unnorm3)))
+
+  ;; starts-with-p exported helper (Finding 3)
+  (assert-true "starts-with-p true" (path/starts-with-p "/workspace/sub" "/workspace/"))
+  (assert-false "starts-with-p false" (path/starts-with-p "/workspace2" "/workspace/")))
+
+;; ---------------------------------------------------------------------------
+;; 3. exp.jsonl Tests
+;; ---------------------------------------------------------------------------
+
+(def test-jsonl-parse-and-encode ()
+  ;; Empty input
+  (let ((r-empty (jsonl/parse-lines "")))
+    (assert-true "empty jsonl ok" (car r-empty))
+    (assert-equal "empty jsonl nil" nil (cdr r-empty)))
+
+  ;; Multi-line parsing with blank lines ignored
+  (let* ((input "{\"id\": 1, \"type\": \"start\"}\n\n   \n{\"id\": 2, \"type\": \"turn\"}\n{\"id\": 3, \"type\": \"end\"}\n")
+         (r (jsonl/parse-lines input))
+         (recs (cdr r)))
+    (assert-true "jsonl parse ok" (car r))
+    (assert-equal "jsonl count" 3 (len recs))
+    (assert-equal "rec 0 id" 1 (json/get-int (at recs 0) "id" 0))
+    (assert-equal "rec 1 id" 2 (json/get-int (at recs 1) "id" 0))
+    (assert-equal "rec 2 id" 3 (json/get-int (at recs 2) "id" 0))
+
+    ;; Encode lines and roundtrip
+    (let* ((enc (jsonl/encode-lines recs))
+           (r2 (jsonl/parse-lines enc))
+           (recs2 (cdr r2)))
+      (assert-true "roundtrip ok" (car r2))
+      (assert-equal "roundtrip count" 3 (len recs2))
+      (assert-equal "roundtrip rec 0" (at recs 0) (at recs2 0)))))
+
+(def test-jsonl-1based-line-errors ()
+  ;; Line 2 error
+  (let* ((input "{\"id\": 1}\n{bad json}\n{\"id\": 3}\n")
+         (r (jsonl/parse-lines input)))
+    (assert-false "line 2 fail" (car r))
+    (assert-true "mentions line 2" (>= (string-find (cdr r) "line 2" 0) 0)))
+
+  ;; Line 4 error (with blank line 2)
+  (let* ((input "{\"id\": 1}\n\n{\"id\": 2}\n[bad json\n")
+         (r (jsonl/parse-lines input)))
+    (assert-false "line 4 fail" (car r))
+    (assert-true "mentions line 4" (>= (string-find (cdr r) "line 4" 0) 0))))
+
+(def test-jsonl-truncated-tail-recovery ()
+  (let* ((base "{\"turn\": 1, \"msg\": \"hello\"}\n{\"turn\": 2, \"msg\": \"world\"}\n")
+         (trunc (cat base "{\"turn\": 3, \"msg\": \"interrup")) ; truncated tail
+         (res-rec (jsonl/parse-lines-recover trunc)))
+    (bind (status tail) (jsonl/parse-lines-recover trunc)
+      (assert-true "recovery status ok" (car status))
+      (assert-equal "recovered records count" 2 (len (cdr status)))
+      (assert-equal "extracted tail matches" "{\"turn\": 3, \"msg\": \"interrup" tail)))
+
+  ;; Interior corruption is NOT treated as a truncated tail (must fail!)
+  (let* ((interior-corrupt "{\"turn\": 1}\n{not json}\n{\"turn\": 3}\n")
+         (res (jsonl/parse-lines-recover interior-corrupt)))
+    (assert-false "interior corruption not recovered" (car res))
+    (assert-true "interior error mentions line 2" (>= (string-find (cdr res) "line 2" 0) 0))))
+
+;; ---------------------------------------------------------------------------
+;; Runner Entry Point
+;; ---------------------------------------------------------------------------
+
+(def run-all-tests ()
+  (progn
+    (test-json-primitives)
+    (test-json-compounds)
+    (test-json-adversarial-rejects)
+    (test-json-bignums-and-floats)
+    (test-path-strip-slash)
+    (test-path-split-segments)
+    (test-path-normalize-lexical)
+    (test-path-segs-safe)
+    (test-path-resolve-lexical-adversarial)
+    (test-jsonl-parse-and-encode)
+    (test-jsonl-1based-line-errors)
+    (test-jsonl-truncated-tail-recovery)
+    "ALL_TESTS_PASSED"))
+
+(def main ()
+  (run-all-tests))

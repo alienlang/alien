@@ -26,8 +26,9 @@ Complete reference for Alien's **222 public runtime builtins**, **6 embedded std
 - [7. Unchecked 61-Bit Fixnum & Bitwise Operations (`15`)](#7-unchecked-61-bit-fixnum--bitwise-operations-15)
 - [8. Pure Concurrency, Actors & TCP Nodes (`15` Builtins + `3` Forms)](#8-pure-concurrency-actors--tcp-nodes-15-builtins--3-forms)
 - [9. Live W^X JIT & Hardened Sandboxes (`4`)](#9-live-wx-jit--hardened-sandboxes-4)
-- [10. Zero-Libc Linux Syscalls, `mmap-file` & `AF_UNIX` Sockets (`20` + `xa-write-elf-raw`)](#10-zero-libc-linux-syscalls-mmap-file--af_unix-sockets-17--xa-write-elf-raw)
+- [10. Zero-Libc Linux Syscalls, `mmap-file` & `AF_UNIX` Sockets (`20` + `xa-write-elf-raw`)](#10-zero-libc-linux-syscalls-mmap-file--af_unix-sockets-20--xa-write-elf-raw)
 - [11. Standard Pure Macro Library (`lib/macros.aln` — `12` Macros)](#11-standard-pure-macro-library-libmacrosaln--12-macros)
+- [12. Opt-in Experimental Package Tier (`lib/exp/`)](#12-opt-in-experimental-package-tier-libexp)
 
 ---
 
@@ -504,3 +505,67 @@ build/alien --lib-dir lib --file examples/macros_demo.aln --run demo
 | `as->` | `(as-> expr name form1 form2 ...)` | Binds `name` to `expr`, then sequentially rebinds `name` to each `form` (allowing `name` in any argument position) and returns the final value. |
 | `cond->` | `(cond-> expr test1 step1 test2 step2 ...)` | Evaluates `expr` once, then for each `test`/`step` pair threads the running value first into `step` only if `test` is non-`nil`. Requires an even number of test/step arguments. |
 | `and-let*` | `(and-let* ((v1 e1) (v2 e2) ...) body...)` | SRFI-2 short-circuiting sequential `let*`: evaluates each binding left to right and returns `nil` immediately if any is `nil`. If all are truthy: evaluates `body...` if non-empty, returns the last bound value if `body` is empty, or returns `t` if both bindings and body are empty. |
+
+---
+
+## 12. Opt-in Experimental Package Tier (`lib/exp/`)
+
+The [`lib/exp/`](../lib/exp/README.md) directory provides an **opt-in experimental package tier** (designed for practical application needs such as JSON interchange, path sandboxing, and structured logging).
+
+**Key Invariants**:
+- **Not part of core embedded stdlib**: modules add zero bytes to compiler executables, embedded stdlib images, or runtime builtin tables.
+- **Opt-in via `--lib-dir lib`**: imported explicitly via `(import exp.<name>)` or `(import exp.<name> :as <alias>)`. Unimported packages are never compiled into user binaries.
+- **Pure & `--caps none` compatible**: `exp.json`, `exp.path`, and `exp.jsonl` require zero capabilities and are safe inside sandboxes.
+
+```bash
+# Compile and run with experimental libraries enabled
+build/alien --lib-dir lib --file app.aln --run main
+```
+
+### `exp.json` (`lib/exp/json.aln`)
+
+Hardened, pure RFC 8259 compliant JSON parser and serializer (`--caps none` compatible).
+
+| Function / Form | Signature | Cap | Description |
+|---|---|---|---|
+| `parse` | `(parse s)` | `pure` | Parse JSON string into `(cons t val)` or `(cons nil err-msg)`. Enforces strict RFC 8259 (rejects leading zeros, non-finite floats, unpaired surrogates, control characters; nesting limit 128). |
+| `stringify` | `(stringify val)` | `pure` | Serialize Alien values (maps, vectors, strings, numbers, booleans, null) to RFC 8259 JSON string (non-finite floats serialize to `null`). |
+| `get-str` | `(get-str m key fallback)` | `pure` | Safe string lookup from JSON map `m` returning `fallback` if key is missing or not a string. |
+| `get-int` | `(get-int m key fallback)` | `pure` | Safe integer lookup with 61-bit fixnum bounds protection `[-1152921504606846976, 1152921504606846975]`, avoiding runtime integer conversion overflow. |
+| `get-bool` | `(get-bool m key fallback)` | `pure` | Safe boolean lookup returning native `t` or `nil` (recognizes `'json-true`, `'json-false`, `t`, `nil`). |
+| `quote-str` | `(quote-str s)` | `pure` | Escape and quote raw string `s` as a JSON string literal. |
+| `json-null` | `(json-null)` | `pure` | Returns canonical JSON null sentinel `'json-null`. |
+| `json-true` | `(json-true)` | `pure` | Returns canonical JSON true sentinel `'json-true`. |
+| `json-false` | `(json-false)` | `pure` | Returns canonical JSON false sentinel `'json-false`. |
+| `json-null-p` | `(json-null-p v)` | `pure` | Predicate testing if `v` equals `'json-null`. |
+| `json-true-p` | `(json-true-p v)` | `pure` | Predicate testing if `v` equals `'json-true`. |
+| `json-false-p` | `(json-false-p v)` | `pure` | Predicate testing if `v` equals `'json-false`. |
+| `json-bool-p` | `(json-bool-p v)` | `pure` | Predicate testing if `v` is `'json-true` or `'json-false`. |
+
+*Aliases*: `json-parse`, `json-stringify`, `json-get-str`, `json-get-int`, `json-get-bool`, and `json-quote-str` are exported aliases.
+
+### `exp.path` (`lib/exp/path.aln`)
+
+Pure lexical path manipulation and directory confinement (`100% pure`, `--caps none`, mechanically extractable to Lean 4).
+
+| Function | Signature | Cap | Description |
+|---|---|---|---|
+| `strip-trailing-slash` | `(strip-trailing-slash p)` | `pure` | Strip trailing slashes, preserving root `"/"` or returning `""` for empty string. |
+| `split-segments` | `(split-segments p)` | `pure` | Split path on `'/'` into a list of non-empty segment strings. |
+| `normalize-lexical` | `(normalize-lexical p)` | `pure` | Canonicalize path lexically without filesystem access, collapsing `.` and `..` and preserving absolute/relative roots. |
+| `segs-safe-p` | `(segs-safe-p segs depth)` | `pure` | Check whether relative path segments never traverse above starting depth. |
+| `segs-safe-root-p` | `(segs-safe-root-p segs)` | `pure` | Check whether segments never escape root depth 0 (`(segs-safe-p segs 0)`). |
+| `resolve-lexical` | `(resolve-lexical workspace raw-path)` | `pure` | Confine `raw-path` strictly within `workspace`, returning `(cons t clean-path)` or `(cons nil err-msg)`. Rejects empty paths, embedded NUL bytes, and `..` traversal escapes. |
+| `starts-with-p` | `(starts-with-p s prefix)` | `pure` | Test whether string `s` starts with `prefix` without character copying. |
+
+### `exp.jsonl` (`lib/exp/jsonl.aln`)
+
+Pure JSON Lines (JSONL) parser and formatter (`--caps none` compatible, depends on `exp.json`).
+
+| Function | Signature | Cap | Description |
+|---|---|---|---|
+| `parse-lines` | `(parse-lines text)` | `pure` | Parse newline-delimited JSON text into `(cons t records)` or `(cons nil err-msg)` with 1-based line error reporting. |
+| `parse-lines-recover` | `(parse-lines-recover text)` | `pure` | Lenient parser for streaming logs returning `(values (cons t records) tail-str)`. Recovers all valid records if corruption is strictly on the final non-empty line (e.g. truncated tail from process termination). |
+| `encode-line` | `(encode-line val)` | `pure` | Serialize `val` to JSON string terminated by newline `\n`. |
+| `encode-lines` | `(encode-lines vals)` | `pure` | Serialize list of values into multi-line JSONL document string. |
+
