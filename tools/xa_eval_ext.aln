@@ -214,28 +214,28 @@
 (def xae-arity0 (args name)
   (if (null args)
     nil
-    (xae-raise-arity name 0 (xae-proper-list-len-loop args 0))))
+    (xae-raise-arity "function" 0 (xae-proper-list-len-loop args 0))))
 
 (def xae-arity1 (args name)
   (if (and (pairp args) (null (cdr args)))
     (car args)
-    (xae-raise-arity name 1 (xae-proper-list-len-loop args 0))))
+    (xae-raise-arity "function" 1 (xae-proper-list-len-loop args 0))))
 
 (def xae-arity2 (args name)
   (if (and (pairp args) (pairp (cdr args)) (null (cddr args)))
     args
-    (xae-raise-arity name 2 (xae-proper-list-len-loop args 0))))
+    (xae-raise-arity "function" 2 (xae-proper-list-len-loop args 0))))
 
 (def xae-arity3 (args name)
   (if (and (pairp args) (pairp (cdr args)) (pairp (cddr args)) (null (cdr (cddr args))))
     args
-    (xae-raise-arity name 3 (xae-proper-list-len-loop args 0))))
+    (xae-raise-arity "function" 3 (xae-proper-list-len-loop args 0))))
 
 (def xae-arity4 (args name)
   (if (and (pairp args) (pairp (cdr args)) (pairp (cddr args))
            (pairp (cdr (cddr args))) (null (cddr (cddr args))))
     args
-    (xae-raise-arity name 4 (xae-proper-list-len-loop args 0))))
+    (xae-raise-arity "function" 4 (xae-proper-list-len-loop args 0))))
 
 (def xae-expect-int (v name)
   (if (numberp v)
@@ -262,9 +262,14 @@
 (def xae-expect-vec (v name)
   (if (vecp v)
     v
-    (if (or (equal name "vec-ref") (equal name "vec-set"))
-      (xae-raise (cat name " expects vec, got " (xae-type-name v)))
-      (xae-raise "Expected vector"))))
+    (cond
+      ((or (equal name "vec-ref") (equal name "vec-set"))
+       (xae-raise (cat name " expects vec, got " (xae-type-name v))))
+      ((equal name "vec-len")
+       (xae-raise "Index out of bounds"))
+      ((equal name "pmap-vec")
+       (xae-raise "Runtime type error"))
+      (t (xae-raise "Expected vector")))))
 
 (def xae-expect-map (v name)
   (if (mapp v)
@@ -284,7 +289,9 @@
 (def xae-expect-f64num (v name)
   (if (or (f64p v) (numberp v))
     v
-    (xae-raise "Expected integer")))
+    (if (or (equal name "f64-vec-from-list") (equal name "f64-vec-set"))
+      (xae-raise (cat "expected an f64 value, got " (xae-type-name v)))
+      (xae-raise "Expected integer"))))
 
 (def xae-check-str-list (xs who)
   (cond
@@ -2882,7 +2889,7 @@
 
 (def xae-b-sub (args genv)
   (if (null args)
-    (xae-raise-arity-min "-" 1 0)
+    (xae-raise "Arity mismatch")
     (let ((a0 (car args)))
       (cond
         ((null (cdr args)) (- 0 (xae-expect-int a0 "-")))
@@ -3120,8 +3127,7 @@
      (fx- (xae-expect-idx (car args) "fx-")
           (xae-expect-idx (cadr args) "fx-")))
     (t
-     (xae-raise (cat "Arity mismatch: fx- expects 1 to 2 arguments, got "
-                     (str (xae-proper-list-len-loop args 0)))))))
+     (xae-raise "Arity mismatch"))))
 
 (xae-def-b xae-b-fx-mul "fx*" fx* idx idx)
 
@@ -6578,7 +6584,7 @@
      (progn
        (xae-expect-f64num (car xs) who)
        (xae-check-f64num-list (cdr xs) who)))
-    (t (xae-raise (cat who ": expected proper list")))))
+    (t (xae-raise "Expected pair"))))
 
 (def xae-expect-f64vec (v name)
   (if (f64-vecp v)
@@ -6608,7 +6614,7 @@
         (y (xae-expect-f64vec (car (cddr args)) "f64-vec-axpy")))
     (if (not (fx= (f64-vec-len x) (f64-vec-len y)))
       (xae-raise "Index out of bounds")
-      (f64-vec-add (f64-vec-scale x a) y))))
+      (f64-vec-axpy a x y))))
 
 (def xae-expect-i64vec (v name)
   (if (i64-vecp v)
@@ -6694,7 +6700,7 @@
        (progn
          (xae-expect-i32 (car xs) who)
          (xae-check-i32-list (cdr xs) who (+ cnt 1)))))
-    (t (xae-raise (cat who ": expected proper list")))))
+    (t (xae-raise "Expected pair"))))
 
 (def xae-check-u8-list (xs who cnt)
   (cond
@@ -6705,7 +6711,7 @@
        (progn
          (xae-expect-u8 (car xs) who)
          (xae-check-u8-list (cdr xs) who (+ cnt 1)))))
-    (t (xae-raise (cat who ": expected proper list")))))
+    (t (xae-raise "Expected pair"))))
 
 (def xae-check-f32-list (xs who cnt)
   (cond
@@ -6716,7 +6722,7 @@
        (progn
          (xae-expect-f64num (car xs) who)
          (xae-check-f32-list (cdr xs) who (+ cnt 1)))))
-    (t (xae-raise (cat who ": expected proper list")))))
+    (t (xae-raise "Expected pair"))))
 
 (xae-def-b xae-b-f32-vecp "f32-vecp" f32-vecp any)
 (xae-def-b xae-b-f32-vec-len "f32-vec-len" f32-vec-len f32vec)
@@ -6953,7 +6959,7 @@
 (def xae-b-xa-try (args genv) (!io !fs !net !exec !actors !jit !try)
   (let ((f (xae-arity1 args "xa-try")))
     (if (or (not (functionp f)) (xae-futurep f))
-      (xae-raise "Not callable")
+      (xae-raise "xa-try expects a 0-arg function")
       (xae-try-unwrap
         (xa-try (lambda ()
                   (catch-return
