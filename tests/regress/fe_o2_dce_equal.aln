@@ -1,0 +1,3 @@
+;; regress: modes=o1,o2,gc64k,eval
+(def- nest ((n i64) acc) (if (fx<= n 0) acc (nest (fx- n 1) (list acc))))
+(def main () (let* ((a (nest 1000 1)) (b (nest 1000 1)) (unused (equal a b))) 'done))

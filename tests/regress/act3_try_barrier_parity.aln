@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; xa-try is a catch-return barrier in every mode: a return-val inside the thunk (also through pmap) cannot reach the caller's
+;; catch-return, and with-arena around xa-try behaves the same (alien-eval used to return 5 / unwind through the barrier).
+(def t1 () (!actors !try) (vec-ref (catch-return (xa-try (lambda () (return-val 5)))) 0))
+(def t2 () (!actors !try) (catch-return (let ((r (xa-try (lambda () (pmap (lambda (x) (return-val x)) (list 1 2 3)))))) (return-val (list 'o (vec-ref r 0))))))
+(def t3 () (!actors !try) (vec-ref (catch-return (with-arena (xa-try (lambda () (return-val 1))))) 0))
+(def t4 () (!actors !try) (list (catch-return (let ((r (xa-try (lambda () (xa-try (lambda () (return-val 1))))))) (return-val 2))) 99))
+(def main () (!actors !try) (list (t1) (t2) (t3) (t4)))

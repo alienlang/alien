@@ -1,0 +1,49 @@
+Alien regression corpus (run by `alien-test`, phase "Regress", and tools/run_tests.sh)
+
+Each case is a pair of files:
+
+  NAME.aln      first line:  ;; regress: modes=o1,o2,gc64k,eval
+                 (modes is a comma-separated subset of o1,o2,gc64k,eval,air,air-o2,m4b,
+                 a64,noair, lowercase; omitted "modes=" means all; an empty/unknown
+                 token such as O1 or a trailing comma FAILS the case. A header that
+                 names compiled legacy modes (o1/o2/gc64k) and no explicit AIR mode
+                 ALSO runs the four AIR modes air,air-o2,m4b,a64 (parity is the point);
+                 list AIR modes explicitly to run only those, or add `noair` to opt out)
+                 The file defines (def main () ...) with no arguments.
+  NAME.expected  the exact first line of output of `bin --call main`
+                 (printed form, e.g. a string result is "\"abc\"" with quotes), or
+                 COMPILE-ERROR: <substring>
+                 meaning compilation must FAIL and its output must contain
+                 <substring> in every listed compiled mode (o1, o2, gc64k, air, air-o2, m4b, a64).
+
+Modes:
+  o1     xa-compile-to-elf-packed, run `bin --call main`
+  o2     xa-compile-to-elf-o2,     run `bin --call main`
+  gc64k  the -O1 binary run with `--gc-size 65536 --call main`
+  eval   build/alien-eval --eval-file NAME.aln --call main; for COMPILE-ERROR
+         cases the evaluator must reject the program (rc != 0) with <substring>
+  air    --backend air      (xa-compile-air-to-elf-packed), run `bin --call main`
+  air-o2 --backend air -O2  (xa-compile-air-to-elf-full, o2 flag set)
+  m4b    --backend air-m4b  (xa-compile-air-m4b-elf-packed: portable runtime, x86-64)
+  a64    --target aarch64-linux (xa-compile-air-a64-to-elf-packed), run as
+         `qemu-aarch64 bin --call main`. Without qemu-aarch64 the mode prints
+         `[SKIP] regress a64: qemu-aarch64 not found` once and is never counted as run.
+  The AIR modes use the same NAME.expected (COMPILE-ERROR cases must fail to compile
+  in them too). Each AIR compile/run is wrapped in timeout(1) (300 s / 120 s).
+
+Known divergences: KNOWN_AIR_DIVERGENCES (this directory) lists `case mode FINDING-ID note`
+lines for AIR-mode failures that are understood and tracked. They are printed as
+`[KNOWN] ...` and counted separately in the phase summary (never PASS). The list is
+exact: a listed case+mode that now passes is `[FIXED-KNOWN]` and FAILS the phase, so the
+fixing change must delete the line; a line naming a missing case, a mode the case does
+not run, or a non-AIR mode also fails. New failures in any mode are never added here
+silently: fix the bug, or add a line with a finding ID and a reason.
+
+The first line of stdout is compared; if stdout is empty the first line of
+stderr is used (so runtime errors such as "LispError: ..." can be expected).
+Value cases must also exit 0; cases expecting a "LispError: ..." line must exit
+non-zero. Every mismatch is a FAIL, as are a missing or empty corpus directory
+and a missing alien-eval binary (it is part of the toolchain). Each executed
+case/mode is printed as "regress NAME [MODE] ok".
+Run with a different directory via: alien-test --regress-dir DIR
+No external tools (no python, gcc, as, ld, objdump, lean) are needed.

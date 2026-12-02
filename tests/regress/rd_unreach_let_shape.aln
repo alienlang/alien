@@ -1,0 +1,3 @@
+;; regress: modes=o1,o2,gc64k
+(def g () (let ((x)) 1))
+(def main () 7)

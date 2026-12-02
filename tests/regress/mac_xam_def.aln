@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; user definitions of the expander's reserved __xam_ names are rejected in every pipeline
+(def __xam_ev (f) 5)
+(defmacro m (x) x)
+(def main () (m 1))

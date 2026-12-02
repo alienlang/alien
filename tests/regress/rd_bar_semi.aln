@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; |;| is a symbol, not a comment: code after '|;| must run (every reader/scanner must agree with the compiler's reader).
+(def f (x) (+ x 1) '|;| (+ x 1000))
+(def zz () '|nil)|)
+(def main () (f 1))

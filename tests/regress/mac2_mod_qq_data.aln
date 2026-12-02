@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; a quasiquoted table that is only consulted (never returned) is data: its names are not module-qualified
+(module mm
+  (export m hlp)
+  (def hlp (x) (+ x 1))
+  (defmacro m (xs) (let ((tbl `((hlp . 1) (other . 2)))) `(quote ,(cdr (assoc 'hlp tbl))))))
+(import mm)
+(def main () (m 1))

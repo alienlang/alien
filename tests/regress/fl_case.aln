@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; A float literal as a case key is rejected (compile error; the evaluator raises the identical message when it reaches the
+;; case): case keys are symbols, integers and strings, and floats have no eq-style equality (0.0 vs -0.0, NaN).
+;; Compare floats with f64= in an if/cond instead; match with a float pattern still works (equal semantics).
+(def fl-pick (x) (case x (1.5 'half) (else 'other)))
+(def main () !io (print (fl-pick 1.5)))

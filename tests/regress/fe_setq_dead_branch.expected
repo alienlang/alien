@@ -1,0 +1,1 @@
+COMPILE-ERROR: strictly pure; setq is not supported

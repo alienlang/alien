@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; a callee macro must not derive a SIBLING hygienic binding (secret#) of its caller from a received gensym (v#): only the exact received names and names built by appending to them are allowed
+; outer's secret# is a hygienic binding; inner receives only v# but derives sibling secret# name
+(defmacro inner (v body)
+  (let ((s (sym (cat (sub (str v) 0 (- (len (str v)) 1)) "secret"))))
+    `(+ ,body ,s)))
+(defmacro outer (body)
+  `(let ((secret# 1000) (v# 1)) (inner v# ,body)))
+(def main () (outer 5))

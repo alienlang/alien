@@ -1,0 +1,15 @@
+;; regress: modes=o1,o2,gc64k
+;; DF-1: i64-vec-sum is exact (BigInt) on 64-bit overflow; i64-vec elements are 61-bit fixnums (bignums are rejected)
+(def id (x) x)
+(def rep (n x acc) (if (= n 0) acc (rep (- n 1) x (cons x acc))))
+(def rt-msg (e) (if (and (vecp e) (eq (at e 0) 'err)) (at e 1) e))
+(def main () !try
+  (let* ((m (id 1152921504606846975)) (n (id -1152921504606846976)) (iv (i64-vec-make 3 0)))
+    (list (i64-vec-sum (i64-vec-from-list (rep 9 m nil)))
+          (i64-vec-sum (i64-vec-from-list (rep 16 m nil)))
+          (i64-vec-sum (i64-vec-from-list (rep 100 n nil)))
+          (i64-vec-sum (i64-vec-make 9 1152921504606846975))
+          (rt-msg (xa-try (lambda () (i64-vec-set iv 0 (* m 4)))))
+          (rt-msg (xa-try (lambda () (i64-vec-from-list (list (* m 4))))))
+          (rt-msg (xa-try (lambda () (i64-vec-make 2 (* m 4)))))
+          (rt-msg (xa-try (lambda () (put iv 1 (- 0 (* m 4)))))))))

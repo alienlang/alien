@@ -1,0 +1,13 @@
+;; regress: modes=o1,o2,gc64k
+;; futures are not serializable: local send (bare or nested) and spawn arguments reject them with the legacy message; plain messages still work
+(def child ((p pid)) (!actors) (send p (recv)))
+(def unser (r) (and (equal (vec-ref r 0) (quote err)) (equal (substring (vec-ref r 1) 0 28) "Unserializable message value")))
+(def main () (!try !actors)
+  (let* ((me (self))
+         (r1 (xa-try (lambda () (send me (future 1)))))
+         (r2 (xa-try (lambda () (send me (list 1 (future 2) 3)))))
+         (r3 (xa-try (lambda () (spawn child (list me (future 3))))))
+         (c (spawn child (list me)))
+         (_s (send c (list 1 "two" 3)))
+         (ok (recv-timeout 5000)))
+    (list (unser r1) (unser r2) (unser r3) ok)))
