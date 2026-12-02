@@ -13,7 +13,7 @@ Alien compiles pure S-expression ASTs directly into standalone, static, zero-lib
 - **Gradual Types, Generic ADTs & In-Place Speed**: Optional type hints, generic `(data ...)` / `(struct ...)` with exhaustive O(1) `match`, scoped `(with-arena ...)` bump arenas, and explicit affine uniqueness (`!vec`, `!map`, `!i64-vec`, `!f64-vec`, `!f32-vec`, `!i32-vec`, `!u8-vec`) that unlocks safe zero-allocation functional-but-in-place (FBIP) mutation and AVX2+FMA3 SIMD kernels.
 - **Built-In Formal Verification & Proof-Carrying Optimization**: Write inline refinements `(x i64 (> x 0)) -> (i64 (>= result 0))` or `requires`/`ensures`/`decreases` clauses and verify them with one command — either zero-dependency native (`--verify-native`) or mechanized **Lean 4** (`--verify`, `0 sorry`), paired with a proof-carrying parallel E-graph optimizer (`--opt`).
 - **Fast Agent Loop, Native Speed & Concurrency**: Compiles **9.6x–25.4x faster** than C `-O2` / Rust `-O` (`~153 ms` cold `-O1`, `~29 ms` warm daemon `--fast`, `0.7 ms` `--eval-fast`), beating C `-O2` by **6.3x–7.5x** end-to-end (edit → compile → run). Steady-state `-O2` beats `rustc -O` by **1.83x** on `parse-audit` (`110 ms` vs `201 ms`) and **2.30x** on `parallel-batch` (`148 ms` vs `340 ms`), stays within ~9–15% of `gcc -O2` on those workloads, and hits **5.1x** faster than `gcc -O2` on 256-bit AVX2+FMA3 `f64-vec-dot` ([full benchmarks](#benchmarks-at-a-glance)). Pure-by-default semantics also unlock zero-copy `par-let`, `pmap`, `pmap-vec`, deterministic `pfold`, and Erlang-style multicore actors (`spawn`, `send`, `recv-match`) with authenticated TCP transport.
-- **Human Code Review Views**: Keep the repo 100% pure S-expressions while rendering readable, semantics-preserving **Python**, **TypeScript**, **JavaScript**, or **Rust** views on demand (`--render`) or automatically in `git diff` (`--setup-git-diff`).
+- **Human Code Review Views**: Keep the repo 100% pure S-expressions while rendering readable, semantics-preserving **Python**, **TypeScript**, **JavaScript**, **Rust**, **Go**, or **Erlang** views (preserving Alien `;;` docblocks) on demand (`--render`), automatically in `git diff` (`--setup-git-diff`), or incrementally across the codebase in [`src_rendered/`](src_rendered/).
 - **Hardened W^X Sandboxing**: Run untrusted code in-process with W^X, fuel, and memory caps (`--sandbox` / `xa-jit-sandbox`), or in a Tier-2 OS-isolated `fork` + `RLIMIT_*` + `seccomp-bpf` subprocess (`--safe-jit` / `xa-jit-sandbox-isolated`).
 - **Self-Hosted Fixed Point**: All 22 compiler modules and 12 native CLI tools are written in pure Alien and verified to a byte-identical **Stage-2 == Stage-3** fixed point, backed by 504 kernel-checked Lean 4 theorems.
 
@@ -30,6 +30,7 @@ Define generic algebraic data types, guard patterns with `:when`, and attach inl
   (None)
   (Some (val a)))
 
+;; Extracts a positive payload, falling back to a non-negative default.
 (def unwrap-positive ((opt (Option i64)) (fallback i64 (>= fallback 0))) -> (i64 (>= result 0))
   (match opt
     (None fallback)
@@ -51,17 +52,38 @@ build/alien --file unwrap.aln --run demo
 build/alien --file unwrap.aln --verify-native --json
 # => {"ok":true,"stage":"verify-native",...,"contracts":2,"specs":2,"vcs":20,"kernel_certs":14,...}
 
-# Extract and prove in Lean 4 (0 sorry; requires lean4)
+# Auto-extract to Lean 4 and prove every contract (0 sorry; requires lean4)
+build/alien --file unwrap.aln --lean --out unwrap.lean
 build/alien --file unwrap.aln --verify --json
+```
+
+`--lean` automatically generates self-contained, zero-`partial`, zero-Mathlib Lean 4 definitions and auto-discharged contract theorems directly from unmodified pure Alien functions:
+
+```lean
+inductive OptionVal (a : Type) where
+  | none : OptionVal a
+  | some (val : a) : OptionVal a
+  deriving Repr, DecidableEq
+
+def unwrap_positive_typed (__xal_var_opt : OptionVal Int) (__xal_var_fallback : Int)
+    (_h_req0 : __xal_var_fallback ≥ 0 := by ...) : Int :=
+  match __xal_var_opt with
+  | .none => __xal_var_fallback
+  | .some __xal_var_v => if _h_wg : __xal_var_v > 0 then __xal_var_v else ...
+
+theorem unwrap_positive_spec (__xal_var_opt : OptionVal Int) (__xal_var_fallback : Int)
+    (_h_req0 : __xal_var_fallback ≥ 0) :
+    let __xal_result := unwrap_positive_typed __xal_var_opt __xal_var_fallback _h_req0
+    __xal_result ≥ 0 := by
+  dsimp only [unwrap_positive_typed]; repeat (first | rfl | split | omega | ...)
+#print axioms unwrap_positive_spec
 ```
 
 ### 2. Human-Readable Code Review (`--render`)
 
-Agents write pure S-expressions; humans review familiar typed Python, TypeScript, JavaScript, or Rust without maintaining a second source of truth:
+Agents write pure S-expressions; humans review familiar typed **Python**, **TypeScript**, **JavaScript**, **Rust**, **Go**, or **Erlang** (with `;;` docblocks preserved automatically) without maintaining a second source of truth. The same `unwrap.aln` above renders cleanly across paradigms:
 
-```bash
-build/alien --file unwrap.aln --render rust
-```
+**Rust (`build/alien --file unwrap.aln --render rust`):**
 
 ```rust
 // [Alien pure view (rust) | 2 fns, 1 structs | 0 effectful]
@@ -72,6 +94,7 @@ pub enum Option<A> {
     Some(A),
 }
 
+/// Extracts a positive payload, falling back to a non-negative default.
 pub fn unwrap_positive(opt: Option<i64>, fallback: i64) -> i64 {
     debug_assert!((fallback >= 0));
     let result = {
@@ -87,10 +110,66 @@ pub fn unwrap_positive(opt: Option<i64>, fallback: i64) -> i64 {
 // ... (pub fn demo() -> i64 omitted for brevity)
 ```
 
+**Go (`build/alien --file unwrap.aln --render go`):**
+
+```go
+// [Alien pure view (go) | 2 fns, 1 structs | 0 effectful]
+package alien
+
+type Option[A any] interface { isOption() }
+type None[A any] struct{}
+type Some[A any] struct { Val A }
+
+// Extracts a positive payload, falling back to a non-negative default.
+func unwrapPositive(opt Option[int64], fallback int64) int64 {
+	alAssert((fallback >= 0), "requires")
+	result := func() int64 {
+		__xar_m := opt
+		if func() bool { _, ok := __xar_m.(None); return ok }() {
+			return fallback
+		} else if func() bool { _, ok := __xar_m.(Some); return ok }() && func(v any) bool { return (v > 0) }(__xar_m.(Some).Val) {
+			v := __xar_m.(Some).Val
+			return v
+		} else if func() bool { _, ok := __xar_m.(Some); return ok }() {
+			return fallback
+		} else {
+			return nil
+		}
+	}()
+	alAssert((result >= 0), "ensures")
+	return result
+}
+// ... (semantics helpers & demo() omitted for brevity)
+```
+
+**Erlang (`build/alien --file unwrap.aln --render erl`):**
+
+```erlang
+% [Alien pure view (erlang) | 2 fns, 1 structs | 0 effectful]
+-module(alien_mod).
+-export([unwrap_positive/2, demo/0]).
+
+%% -type option(A) :: {none} | {some, A}.
+
+%% Extracts a positive payload, falling back to a non-negative default.
+% -spec unwrap_positive(option(integer()), integer()) -> integer().
+unwrap_positive(Opt, Fallback) ->
+    al_assert((Fallback >= 0), "requires"),
+    Result_1 = case Opt of
+        {none} -> Fallback;
+        {some, V} when (V > 0) -> V;
+        {some, _} -> Fallback;
+        _ -> nil
+    end,
+    al_assert((Result_1 >= 0), "ensures"),
+    Result_1.
+%% ... (demo/0 & semantics helpers omitted for brevity)
+```
+
 Configure Git so `git diff` automatically renders `.aln` files in your preferred language:
 
 ```bash
-build/alien --setup-git-diff py   # or ts | rust | js
+build/alien --setup-git-diff py   # or js | ts | rust | go | erl
 ```
 
 ### 3. Pure by Default & Static Capability Checking
@@ -274,6 +353,7 @@ For steady-state, formal-verification, and footprint charts plus SIMD/FBIP/daemo
 - [`tools/`](tools/) — 12 self-hosted native tools (`alien`, `alien-link`, `alien-opt`, `alien-lean`, `alien-verify`, `alien-fmt`, `alien-ir-verify`, `alien-render`, `alien-eval`, `alien-air-eval`, `alien-fuzz`, `alien-test`) + POSIX-sh runner [`run_tests.sh`](tools/run_tests.sh).
 - [`lib/`](lib/) — Standard pure, hygienic macro library ([`macros.aln`](lib/macros.aln): `when`, `unless`, `if-let`, `when-let`, `->`, `doto`, `let-ok`, `cond-let`, `some->`, `as->`, `cond->`, `and-let*`).
 - [`examples/`](examples/) — 5 runnable demos (`hello_pure.aln`, `macros_demo.aln`, `multicore_actors.aln`, `tcp_actors.aln`, `remote_jit_tcp.aln`).
+- [`src_rendered/`](src_rendered/) — Auto-generated multi-language views (`py/`, `js/`, `ts/`, `rust/`, `go/`, `erlang/`) of all modular Alien sources, incrementally kept up to date by `make all` / `make render-src`.
 - [`docs/`](docs/) — User guides, API reference, verification & security specs, compiler internals, and AIR design.
 - [`bench/`](bench/) — 4-language Mini-Alien benchmark suite (`make bench`) and Workload 5 Lean 4 verification suite (`bench/verify/`, `make verify`).
 - [`tests/regress/`](tests/regress/README) — Regression test corpus executed by the 24-phase `alien-test` suite.

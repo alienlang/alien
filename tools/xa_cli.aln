@@ -870,7 +870,7 @@
         (t
          (cons nil (cat "invalid --target value: " tgt " (expected x86-64-linux or aarch64-linux)")))))))
 
-;; Validate a --render target language alias (py, js, ts, rust, compact/alien).
+;; Validate a --render target language alias (py, js, ts, rust, go, erl, compact/alien).
 (def xac-valid-render-lang-p (raw)
   (let ((low (string-downcase raw)))
     (or (equal low "py") (equal low "python")
@@ -890,7 +890,7 @@
         (xac-parse-args-loop (cdr rest) (put opts "render" lang))
         (cons nil (cat "invalid --render value: " lang " (expected py, js, ts, rust, go, erl, or compact)"))))))
 
-;; Normalize a --setup-git-diff language alias to its canonical short name (py, js, ts, rust).
+;; Normalize a --setup-git-diff language alias to its canonical short name (py, js, ts, rust, go, erl).
 (def xac-normalize-git-diff-lang (raw)
   (let ((low (string-downcase raw)))
     (cond
