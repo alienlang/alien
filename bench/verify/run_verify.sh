@@ -1522,6 +1522,12 @@ if rc_audit != 0:
 PYEOF
 
 echo ""
+UPDATE_BENCH_DOCS="${UPDATE_BENCH_DOCS:-1}"
+if [ "$UPDATE_BENCH_DOCS" = "1" ] && [ -f "$ROOT/scripts/update-bench-docs.py" ]; then
+  echo "--- Step 5: Update Benchmark Charts & Docs ---"
+  python3 "$ROOT/scripts/update-bench-docs.py"
+  echo ""
+fi
 touch "$TMP_DIR/skips.log"
 cat "$PRE_SKIPS" >> "$TMP_DIR/skips.log"; rm -f -- "$PRE_SKIPS"
 final_headline COMPLETE "$TMP_DIR/skips.log" || exit 1
