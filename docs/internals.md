@@ -2,7 +2,7 @@
 
 This document is the engineering reference for Alien's self-hosted compiler, optimization tiers, memory and concurrency runtimes, extended performance measurements, the **Alien-S** unsafe systems dialect, the portable **AIR** backend, and current known issues / open work.
 
-For user-facing documentation, see the [Docs Index](README.md), [Language Guide](language-guide.md), [API & Builtins Reference](api-reference.md), [CLI & Tooling](cli-and-tooling.md), and [Verification & Security](verification-and-security.md).
+For user-facing documentation, see the [Docs Index](README.md), [Language Guide](language-guide.md), [API & Builtins Reference](api-reference.md), [CLI & Tooling](cli-and-tooling.md), [Verification & Security](verification-and-security.md), and [Benchmarks & Charts](benchmarks.md).
 
 ## Table of Contents
 
@@ -216,7 +216,7 @@ A future Alien runtime/backend targeting massively concurrent server workloads (
 
 ## Additional Measured Performance
 
-*(Linux x86-64; see [`../bench/BENCHMARK.md`](../bench/BENCHMARK.md) for full methodology, hardware notes, optimization history, and the 4-language Mini-Alien benchmark records.)*
+*(Linux x86-64; see [Benchmarks & Charts](benchmarks.md#6-additional-measured-performance-linux-x86-64) for SVG charts and auto-updated Mini-Alien / Lean 4 tables, and [`../bench/BENCHMARK.md`](../bench/BENCHMARK.md) for full methodology, hardware notes, and optimization history.)*
 
 | Benchmark | Baseline | Alien Native ELF64 | Speedup |
 |---|---:|---:|---:|

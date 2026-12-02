@@ -25,7 +25,7 @@ cache_store() { ctmp=$$(mktemp "$$cache_dir/.tmp.XXXXXX") || return 1; stmp=$$(m
 cache_fetch() { tmp=$$(mktemp "$$3"); if cp -P -- "$$1" "$$tmp" 2>/dev/null && [ -f "$$1.sha256" ] && [ ! -L "$$1.sha256" ] && [ "$$(cat -- "$$1.sha256" 2>/dev/null)" = "$$(sha256sum -- "$$tmp" | cut -d' ' -f1)" ] && chmod 755 -- "$$tmp" && mv -f -- "$$tmp" "$$2"; then tmp=""; return 0; fi; rm -f -- "$$tmp"; tmp=""; echo "[CACHE] entry $$1 failed its sha256 check (missing/corrupt sidecar); rebuilding" >&2; return 1; }; \
 comp_sha() { _cid=$$(stat -Lc '%d.%i.%s.%y.%z' -- "$$1" 2>/dev/null | tr ' :+/' '____'); _cf="$$2/.comp-sha.$$_cid"; if [ -n "$$_cid" ] && [ -f "$$_cf" ] && [ ! -L "$$_cf" ]; then _cs=$$(cat -- "$$_cf" 2>/dev/null || true); case "$$_cs" in *[!0-9a-f]*) ;; *) if [ "$${\#_cs}" = 64 ]; then printf '%s' "$$_cs"; return 0; fi ;; esac; fi; _cs=$$(sha256sum -- "$$1" | cut -d' ' -f1); if [ -n "$$_cid" ]; then _ct=$$(mktemp "$$2/.tmp.cs.XXXXXX" 2>/dev/null || true); if [ -n "$$_ct" ]; then if printf '%s\n' "$$_cs" > "$$_ct" && chmod 600 -- "$$_ct" && mv -f -- "$$_ct" "$$_cf" 2>/dev/null; then _ct=""; else rm -f -- "$$_ct"; _ct=""; fi; fi; fi; printf '%s' "$$_cs"; }
 
-.PHONY: all check deps compiler compiler-fast tools test fuzz verify examples bench bootstrap assemble air-m2-selftest air-m3-selftest air-m4a-selftest air-m4b-selftest air-m5a-selftest air-m5b-selftest check-deps setup-deps clean clean-cache
+.PHONY: all check deps compiler compiler-fast tools test fuzz verify examples bench update-bench-docs bootstrap assemble air-m2-selftest air-m3-selftest air-m4a-selftest air-m4b-selftest air-m5a-selftest air-m5b-selftest check-deps setup-deps clean clean-cache
 
 all: build/alien-compiler tools
 
@@ -256,12 +256,23 @@ check: all
 fuzz: all
 	@PATH="$$HOME/.local/bin:$$HOME/.local/lean4/bin:$$HOME/.elan/bin:$$PATH" sh tools/run_tests.sh fuzz
 
+# Regenerate benchmark SVG charts (docs/assets/bench-*.svg) and auto-updated tables in README.md + docs/benchmarks.md
+update-bench-docs:
+	@export PATH="$$HOME/.local/bin:$$PATH"; \
+	if command -v python3 >/dev/null 2>&1; then \
+		python3 scripts/update-bench-docs.py; \
+	else \
+		echo "[SKIP] update-bench-docs: python3 not found"; \
+	fi
+
 # Run Lean 4 formal verifiability benchmark (FAILS, exit 1, if lean OR python3 is missing: the proof stages are the point of this target; the proof harness is embedded Python)
 verify: all
 	@sh tools/run_tests.sh deps
-	PATH="$$HOME/.local/bin:$$HOME/.local/lean4/bin:$$HOME/.elan/bin:$$PATH" ./bench/verify/run_verify.sh
+	PATH="$$HOME/.local/bin:$$HOME/.local/lean4/bin:$$HOME/.elan/bin:$$PATH" UPDATE_BENCH_DOCS=0 ./bench/verify/run_verify.sh
+	@if [ "$${UPDATE_BENCH_DOCS:-1}" = "1" ]; then $(MAKE) update-bench-docs; fi
 
 # Run 4-language head-to-head benchmark (Alien vs Python vs C vs Rust)
+# bench/run_bench.sh gates update-bench-docs on full GCC+Rust arms and honors UPDATE_BENCH_DOCS=0.
 bench: all
 	@sh tools/run_tests.sh deps
 	./bench/run_bench.sh

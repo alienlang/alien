@@ -56,7 +56,10 @@ Each worker gets an isolated git worktree/branch, a disjoint file scope where po
   - CLI options, runtime binary flags, daemon/XAO/deps/formatting/rendering -> `docs/cli-and-tooling.md`
   - Contracts, Lean 4 / `alien-verify` model fidelity, E-graph optimizer, capabilities, sandboxes, TCP auth -> `docs/verification-and-security.md`
   - Compiler passes, GC/symtab, extended benchmarks, Alien-S dialect updates, Known Issues & Open Work -> `docs/internals.md`
+  - Benchmark charts, auto-updated 4-language & Lean 4 tables, and reproduction commands -> `docs/benchmarks.md`
   - Portable AIR IR & backend design -> `docs/AIR.md`
+- **Benchmark Charts & Tables (`docs/assets/bench-*.svg`, `README.md`, `docs/benchmarks.md`)**:
+  - Never hand-edit delimited `<!-- BENCH:*:START/END -->` blocks or generated SVGs; regenerate via `make update-bench-docs` (`python3 scripts/update-bench-docs.py`, invoked automatically by `make bench` and `make verify`) and verify freshness with `python3 scripts/update-bench-docs.py --check`.
 - **Verify Before Pushing Docs**:
   - Test every new or modified `.aln` example and CLI flag against the live `build/alien*` binaries (never copy stale counts or guess argument order).
   - Verify all relative Markdown links and `#anchor` fragments resolve with zero broken links.

@@ -12,7 +12,7 @@ Alien compiles pure S-expression ASTs directly into standalone, static, zero-lib
 - **Strictly Immutable & Pure by Default**: No mutable globals, no `setq`, no `while`, no heap write barriers. Every function with zero tags is pure by default; side effects require explicit transitive capability tags (`!io`, `!fs`, `!net`, `!exec`, `!actors`, `!jit`, `!try`), enforced statically across modules and at runtime.
 - **Gradual Types, Generic ADTs & In-Place Speed**: Optional type hints, generic `(data ...)` / `(struct ...)` with exhaustive O(1) `match`, scoped `(with-arena ...)` bump arenas, and explicit affine uniqueness (`!vec`, `!map`, `!i64-vec`, `!f64-vec`, `!f32-vec`, `!i32-vec`, `!u8-vec`) that unlocks safe zero-allocation functional-but-in-place (FBIP) mutation and AVX2+FMA3 SIMD kernels.
 - **Built-In Formal Verification & Proof-Carrying Optimization**: Write inline refinements `(x i64 (> x 0)) -> (i64 (>= result 0))` or `requires`/`ensures`/`decreases` clauses and verify them with one command — either zero-dependency native (`--verify-native`) or mechanized **Lean 4** (`--verify`, `0 sorry`), paired with a proof-carrying parallel E-graph optimizer (`--opt`).
-- **Fast Agent Loop & Native Concurrency**: Cold compiles take ~150 ms (`-O1`) and warm daemon builds (`--fast`) take ~29 ms (`0.7 ms` for `--eval-fast`). Pure-by-default semantics unlock zero-copy `par-let`, `pmap`, `pmap-vec`, deterministic `pfold`, and Erlang-style multicore actors (`spawn`, `send`, `recv-match`) with authenticated TCP transport.
+- **Fast Agent Loop, Native Speed & Concurrency**: Compiles **9.6x–25.4x faster** than C `-O2` / Rust `-O` (`~153 ms` cold `-O1`, `~29 ms` warm daemon `--fast`, `0.7 ms` `--eval-fast`), beating C `-O2` by **6.3x–7.5x** end-to-end (edit → compile → run). Steady-state `-O2` beats `rustc -O` by **1.83x** on `parse-audit` (`110 ms` vs `201 ms`) and **2.30x** on `parallel-batch` (`148 ms` vs `340 ms`), stays within ~9–15% of `gcc -O2` on those workloads, and hits **5.1x** faster than `gcc -O2` on 256-bit AVX2+FMA3 `f64-vec-dot` ([full benchmarks](#benchmarks-at-a-glance)). Pure-by-default semantics also unlock zero-copy `par-let`, `pmap`, `pmap-vec`, deterministic `pfold`, and Erlang-style multicore actors (`spawn`, `send`, `recv-match`) with authenticated TCP transport.
 - **Human Code Review Views**: Keep the repo 100% pure S-expressions while rendering readable, semantics-preserving **Python**, **TypeScript**, **JavaScript**, or **Rust** views on demand (`--render`) or automatically in `git diff` (`--setup-git-diff`).
 - **Hardened W^X Sandboxing**: Run untrusted code in-process with W^X, fuel, and memory caps (`--sandbox` / `xa-jit-sandbox`), or in a Tier-2 OS-isolated `fork` + `RLIMIT_*` + `seccomp-bpf` subprocess (`--safe-jit` / `xa-jit-sandbox-isolated`).
 - **Self-Hosted Fixed Point**: All 22 compiler modules and 12 native CLI tools are written in pure Alien and verified to a byte-identical **Stage-2 == Stage-3** fixed point, backed by 504 kernel-checked Lean 4 theorems.
@@ -229,21 +229,27 @@ build/alien --target aarch64-linux --file app.aln --out-elf build/app_arm64
 
 Head-to-head on the 4-workload **Mini-Alien** core + **Workload 5: Lean 4 Formal Verifiability** (100% bit-for-bit identical output across all 7 execution arms and `0 sorry` Lean `4.36.0` proofs; raw data in [`bench/results.json`](bench/results.json) and [`bench/verify/verif_results.json`](bench/verify/verif_results.json); reproduce with `make bench` and `make verify`):
 
-| Metric (`Edit -> Compile -> Run`) | **Alien `-O1` / `-O2`** | C `-O0` / `-O2` | Rust `-O0` / `-O` | Python (CPython) |
-|---|---:|---:|---:|---:|
-| Cold Compile | **152.8 / 241.6 ms** | 603 / 2,329 ms | 1,011 / 3,887 ms | n/a |
-| `parse-audit` (`5.40 MB`, `576k` nodes) | **366.8 / 351.6 ms** | 814 / 2,430 ms | 1,937 / 4,088 ms | 2,009.6 ms |
-| `eval-symbolic` (`50k` TCO + HAMT) | **255.6 / 316.0 ms** | 695 / 2,386 ms | 1,263 / 3,943 ms | 1,296.0 ms |
-| `parallel-batch` (`56` files, `2.80M` nodes) | **385.5 / 389.3 ms** | 948 / 2,457 ms | 1,975 / 4,227 ms | 2,454.9 ms |
-| `live-codegen` (`20` fns x `50k`)<sup>1</sup> | **107.4 ms** *(30.7 s/s)* | 2,254 / 3,958 ms | 3,837 / 6,861 ms | 452.9 ms |
-| Lean 4 Verify (7 thms / hyps / hazards) | **97 LOC / 1 / 0** | 514 LOC / 53 / 967 | manual / 145 | no verifier / 106 |
-| Code Size / Binary | **1,313 LOC / 326–351 KB** | 2,835 LOC / 72 KB | 2,452 LOC / 4.82 MB | 1,637 LOC |
+![Alien vs C, Rust, and Python Edit-Compile-Run Latency](docs/assets/bench-edit-compile-run.svg)
 
+<!-- BENCH:HEADLINE_TABLE:START -->
+| Metric (`Edit -> Compile -> Run`) | **Alien `-O1` / `-O2`** | C `-O0` / `-O2` | Rust `-O0` / `-O` | Python (CPython 3.12) |
+|---|---:|---:|---:|---:|
+| Cold Compile | **152.8 / 241.6 ms** | 603.3 / 2,328.7 ms | 1,011.2 / 3,887.0 ms | n/a |
+| `parse-audit` (`5.40 MB`, `576k` nodes) | **366.8 / 351.6 ms** | 814.3 / 2,429.6 ms | 1,937.2 / 4,088.0 ms | 2,009.5 ms |
+| `eval-symbolic` (`50k` TCO + HAMT) | **255.6 / 316.0 ms** | 694.7 / 2,385.7 ms | 1,262.8 / 3,942.8 ms | 1,296.0 ms |
+| `parallel-batch` (`56` files, `2.80M` nodes) | **385.4 / 389.3 ms** | 948.0 / 2,456.5 ms | 1,975.1 / 4,226.9 ms | 2,454.9 ms |
+| `live-codegen` (`20` fns x `50k`)<sup>1</sup> | **107.4 ms** *(30.7 s/s)* | 2,254.0 / 3,958.0 ms | 3,836.7 / 6,860.5 ms | 452.9 ms |
+| Lean 4 Verify (7 thms / hyps / hazards) | **101 LOC / 1 / 0** | 514 LOC / 53 / 967 | manual / 145 | no verifier / 106 |
+| Code Size / Binary | **1,313 LOC / 326–351 KB** | 2,835 LOC / 72 KB | 2,452 LOC / 4.82 MB | 1,637 LOC |
+<!-- BENCH:HEADLINE_TABLE:END -->
+
+<!-- BENCH:STEADY_SUMMARY:START -->
 In steady-state execution on the `5.40 MB` corpus, Alien `-O2` beats `rustc -O` by **1.83x** on `parse-audit` (`110.0` vs `201.0 ms`) and **2.30x** on `parallel-batch` (`147.7` vs `340.0 ms`, zero-copy `pmap` + `with-arena`), while compiling **9.6x–25.4x faster** than C `-O2` / Rust `-O`.
+<!-- BENCH:STEADY_SUMMARY:END -->
 
 <sup>1</sup> *`live-codegen` is not a like-for-like compiler comparison: Alien uses its in-process W^X JIT (compile time of the host binary excluded from steady-state `30.7 ms`), whereas the C and Rust arms fork `cc`/`rustc` to compile generated code; it measures dynamic-codegen latency rather than compiler throughput.*
 
-For full methodology, SIMD/FBIP/daemon microbenchmarks, and optimization history, see [`bench/BENCHMARK.md`](bench/BENCHMARK.md) and [Internals — Additional Measured Performance](docs/internals.md#additional-measured-performance).
+For steady-state, formal-verification, and footprint charts plus SIMD/FBIP/daemon microbenchmarks, see **[Full Benchmarks & Charts](docs/benchmarks.md)** (methodology in [`bench/BENCHMARK.md`](bench/BENCHMARK.md) and [Internals — Additional Measured Performance](docs/internals.md#additional-measured-performance)).
 
 ---
 
@@ -258,7 +264,7 @@ For full methodology, SIMD/FBIP/daemon microbenchmarks, and optimization history
 | **[Verification & Security](docs/verification-and-security.md)** | Contracts & refinements, Lean 4 extraction & model-fidelity policy, native certifying verifier (`--verify-native`), proof-carrying E-graph optimizer, capabilities, W^X + `seccomp-bpf` sandboxing & authenticated TCP actors |
 | **[Compiler Internals & Known Issues](docs/internals.md)** | 22-module compiler layout, `-O1`/`-O2` pass inventory, adaptive GC & symtab, extended performance table, **Alien-S** unsafe runtime dialect, and current known issues / AIR roadmap |
 | **[AIR Design Spec](docs/AIR.md)** | Target-neutral Alien Intermediate Representation (`x86-64` & `aarch64`) design document |
-| **[Benchmarks](bench/BENCHMARK.md)** | Full 4-language benchmark methodology, hardware notes, and optimization log |
+| **[Benchmarks & Charts](docs/benchmarks.md)** | Auto-updated SVG benchmark charts, 4-language & Lean 4 tables, SIMD/FBIP/daemon numbers, and reproduction commands (full methodology in [`bench/BENCHMARK.md`](bench/BENCHMARK.md)) |
 
 ---
 
