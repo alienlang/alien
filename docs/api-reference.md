@@ -1,0 +1,502 @@
+# Alien API & Builtins Reference
+
+[Docs Index](README.md) · [Language Guide](language-guide.md) · [CLI & Tooling](cli-and-tooling.md) · [Verification & Security](verification-and-security.md) · [Compiler Internals](internals.md)
+
+Complete reference for Alien's **218 public runtime builtins**, **6 embedded stdlib `pvec-*` operations**, and **12 standard pure macros** in [`lib/macros.aln`](../lib/macros.aln). All builtins and public stdlib functions are available in AOT, `--jit-aln`, and `xa-jit-sandbox` (except `xa-jit-*`, which are never permitted inside a sandbox).
+
+## Table of Contents
+
+- [Capability Legend](#capability-legend)
+- [1. 1-Token Type-Directed Polymorphic Operations](#1-1-token-type-directed-polymorphic-operations)
+- [2. Core: Pairs, Lists, Exact Integers, Strings, Symbols, Predicates & I/O](#2-core-pairs-lists-exact-integers-strings-symbols-predicates--io)
+- [3. Immutable Collections](#3-immutable-collections)
+  - [Flat Vectors (`#(...)`, `vec*`)](#flat-vectors--vec)
+  - [Persistent 32-Way HAMT Maps (`map*`)](#persistent-32-way-hamt-maps-map)
+  - [Persistent 32-Way Vectors (`pvec*` — Embedded Stdlib)](#persistent-32-way-vectors-pvec--embedded-stdlib)
+  - [Zero-Copy Slices (`slice*`)](#zero-copy-slices-slice)
+  - [Zero-Allocation String Helpers](#zero-allocation-string-helpers)
+- [4. Packed SIMD Vectors & Native IEEE-754 `f64`](#4-packed-simd-vectors--native-ieee-754-f64)
+  - [Packed `i64-vec` (`7`)](#packed-i64-vec-7)
+  - [Native Scalar `f64` & 256-Bit AVX2+FMA3 `f64-vec` (`23`)](#native-scalar-f64--256-bit-avx2fma3-f64-vec-23)
+  - [Packed 8-Wide AVX2 `f32-vec` (`10`)](#packed-8-wide-avx2-f32-vec-10)
+  - [Packed 8-Wide AVX2 `i32-vec` (`9`)](#packed-8-wide-avx2-i32-vec-9)
+  - [Packed 32-Wide AVX2 `u8-vec` (`8`)](#packed-32-wide-avx2-u8-vec-8)
+- [5. SSE2 Byte Scanners & Immutable Binary Operations (`12`)](#5-sse2-byte-scanners--immutable-binary-operations-12)
+- [6. Cryptography (`2`)](#6-cryptography-2)
+- [7. Unchecked 61-Bit Fixnum & Bitwise Operations (`15`)](#7-unchecked-61-bit-fixnum--bitwise-operations-15)
+- [8. Pure Concurrency, Actors & TCP Nodes (`15` Builtins + `3` Forms)](#8-pure-concurrency-actors--tcp-nodes-15-builtins--3-forms)
+- [9. Live W^X JIT & Hardened Sandboxes (`4`)](#9-live-wx-jit--hardened-sandboxes-4)
+- [10. Zero-Libc Linux Syscalls, `mmap-file` & `AF_UNIX` Sockets (`17` + `xa-write-elf-raw`)](#10-zero-libc-linux-syscalls-mmap-file--af_unix-sockets-17--xa-write-elf-raw)
+- [11. Standard Pure Macro Library (`lib/macros.aln` — `12` Macros)](#11-standard-pure-macro-library-libmacrosaln--12-macros)
+
+---
+
+## Capability Legend
+
+Functions in Alien are **pure by default**. Any builtin tagged with a capability requires that capability on the enclosing function (transitively up the call graph) and in the module's `--caps` set.
+
+| Tag | Meaning |
+|---|---|
+| `pure` | No capability required; valid in pure functions, `par-let`/`pmap-vec`/`pfold`/`future`, and `--caps none` sandboxes |
+| `!io` | Standard I/O, CLI arguments, and monotonic wall clock (`--caps io`) |
+| `!fs-ro` | Read-only filesystem access (`--caps fs-ro`; also granted by `fs-rw` and `fs`) |
+| `!fs` | Filesystem write access (`--caps fs` or `--caps fs-rw`; implies `fs-ro`) |
+| `!net` | TCP actor transport (`node-*`, `make-pid`) and `AF_UNIX` sockets (`unix-*`) (`--caps net`) |
+| `!exec` | Subprocess execution (`sys-exec`) (`--caps exec`) |
+| `!actors` | OS-thread actors, mailboxes, monitoring, and `pmap` (`--caps actors`) |
+| `!jit` | Live W^X JIT and sandboxes (`xa-jit-*`; requires embedded compiler / `--jit-aln`; never grantable inside a sandbox) |
+| `!try` | Runtime error trapping (`xa-try`; independent of `jit`; disallowed inside sandboxes or nested `xa-try`) |
+
+---
+
+## 1. 1-Token Type-Directed Polymorphic Operations
+
+These **12** 1-token defaults are statically specialized when operand types are known (eliminating dispatch overhead and unlocking zero-branch `rt_fbip_*` on `!T` unique handles) and fall back to dynamic dispatch on `any`.
+
+| Op | Signature | Cap | Supported Types & Behavior |
+|---|---|---|---|
+| `len` | `(len x)` | `pure` | Length / count of `str`, `vec`, `struct`, `data`, `map`, `slice`, `i64-vec`, `f64-vec`, `f32-vec`, `i32-vec`, `u8-vec`, `pair`/`list` (`nil` -> `0`). |
+| `at` | `(at coll idx)` | `pure` | Indexed element read on `str` (byte code), `vec`, `struct`, `data`, `slice` (byte code), `i64-vec`, `f64-vec`, `f32-vec`, `i32-vec`, `u8-vec`, `pair`/`list`. Accepts negative indices on `vec`/`vec-ref`. |
+| `put` | `(put coll k v)` | `pure` | Functional update returning a new collection for `map`, `vec`, `struct`, `data`, `i64-vec`, `f64-vec`, `f32-vec`, `i32-vec`, `u8-vec`. On an affine unique `!T` handle, compiles to zero-branch in-place `rt_fbip_*` mutation. |
+| `str` | `(str x)` | `pure` | Convert `str` (identity), `i64`/BigInt, `f64` (shortest Ryu decimal), `sym` (raw unescaped name), `slice`, or any compound value (`format-sexp`) to string. |
+| `sym` | `(sym x)` | `pure` | Intern `sym` (identity), `str`, or `slice` into a symbol (ASCII-only lowercase folding). |
+| `int` | `(int x)` | `pure` | Convert `i64`/BigInt (identity), `f64` (`f64->int`), or `str` (lenient integer parse) to exact integer. |
+| `cat` | `(cat s ...)` | `pure` | Concatenate 0 or more strings (alias for `string-append`). |
+| `sub` | `(sub s start end)` | `pure` | Byte substring `[start, end)` of string `s` (alias for `substring`). |
+| `byte` | `(byte s idx)` | `pure` | Unsigned byte value (`0..255`) at byte offset `idx` in string `s` (alias for `char-code-at`). |
+| `get` | `(get m key)` | `pure` | HAMT map lookup returning value or `nil` (alias for `map-get`). |
+| `has` | `(has m key)` | `pure` | HAMT map membership test returning `t` or `nil` (alias for `map-has`). |
+| `del` | `(del m key)` | `pure` | Functional HAMT key removal (alias for `map-del`; in-place FBIP on `!map`). |
+
+**Arithmetic & comparison overloading on `f64`**:
+- `+`, `-`, `*` (2+ operands), binary `/`, `<`, `>`, and `=` overload directly to unboxed SSE2 (`f64+`, `f64-`, `f64*`, `f64/`, `f64<`, `f64>`, `f64=`) when operands are statically typed `f64`, and also accept boxed `f64` operands dynamically at runtime with identical IEEE semantics.
+- Mixing integers and `f64` raises `Expected integer`; `<=`, `>=`, and unary `-` are not defined on `f64` (see [Language Guide — Numeric & Vector Semantics](language-guide.md#numeric--vector-semantics)).
+
+---
+
+## 2. Core: Pairs, Lists, Exact Integers, Strings, Symbols, Predicates & I/O
+
+### Pairs & Lists (`15`)
+
+| Op | Signature | Cap | Description |
+|---|---|---|---|
+| `cons` | `(cons a d)` | `pure` | Construct a pair `(a . d)`. |
+| `car` | `(car p)` | `pure` | First element of pair (`nil` -> `nil`). |
+| `cdr` | `(cdr p)` | `pure` | Rest of pair (`nil` -> `nil`). |
+| `caar` | `(caar p)` | `pure` | `(car (car p))`. |
+| `cadr` | `(cadr p)` | `pure` | `(car (cdr p))`. |
+| `cdar` | `(cdar p)` | `pure` | `(cdr (car p))`. |
+| `cddr` | `(cddr p)` | `pure` | `(cdr (cdr p))`. |
+| `list` | `(list x ...)` | `pure` | Build a proper list from 0 or more elements (variadic; unbounded via `apply`). |
+| `append` | `(append xs ...)` | `pure` | Concatenate 0 or more lists (variadic; unbounded via `apply`). |
+| `reverse` | `(reverse xs)` | `pure` | Reverse a proper list (statically proven FBIP `rt_fbip_reverse` in `-O2`). |
+| `length` | `(length xs)` | `pure` | Number of elements in a proper list. |
+| `nth` | `(nth i xs)` | `pure` | 0-based `i`-th element of list `xs` (note argument order: index first). |
+| `elt` | `(elt xs i)` | `pure` | 0-based `i`-th element of list/sequence `xs` (sequence first). |
+| `assoc` | `(assoc key alist)` | `pure` | First pair `(k . v)` in `alist` where `(equal k key)`, or `nil`. |
+| `member` | `(member item xs)` | `pure` | First tail of `xs` whose `car` is `equal` to `item`, or `nil`. |
+
+### Exact Arbitrary-Precision Integers (`10`)
+
+Integers use tagged 61-bit fixnums on the fast path and automatically promote to arbitrary-precision BigInts on overflow.
+
+| Op | Signature | Cap | Description |
+|---|---|---|---|
+| `+` | `(+ x ...)` | `pure` | Sum of 0+ integers (0 args -> `0`; unbounded via `apply`); also `f64` for 2+ `f64` args. |
+| `-` | `(- x y ...)` | `pure` | Unary negation `(- x)` (integers only) or left-associative difference (2+ integers or `f64`). |
+| `*` | `(* x ...)` | `pure` | Product of 0+ integers (0 args -> `1`; unbounded via `apply`); also `f64` for 2+ `f64` args. |
+| `/` | `(/ a b)` | `pure` | Floored integer division (traps on zero); also binary `f64` division. |
+| `mod` | `(mod a b)` | `pure` | Floored integer remainder (sign matches divisor `b`; traps on zero). |
+| `<` | `(< a b)` | `pure` | Strictly less than (`t`/`nil`); also `f64`. |
+| `>` | `(> a b)` | `pure` | Strictly greater than (`t`/`nil`); also `f64`. |
+| `<=` | `(<= a b)` | `pure` | Less than or equal (integers only; `Expected integer` on `f64`). |
+| `>=` | `(>= a b)` | `pure` | Greater than or equal (integers only; `Expected integer` on `f64`). |
+| `=` | `(= a b)` | `pure` | Numeric equality (`t`/`nil`); also `f64` (`NaN` is never equal). |
+
+### Strings, Characters & Symbols (`10` Core + `4` Zero-Alloc)
+
+*(See also [Zero-Allocation String Helpers](#zero-allocation-string-helpers) for `char-code-at`, `string-eq-at`, `string-find`, `string-join`.)*
+
+| Op | Signature | Cap | Description |
+|---|---|---|---|
+| `string-length` | `(string-length s)` | `pure` | Byte length of string `s`. |
+| `string-ref` | `(string-ref s i)` | `pure` | Single-byte string at offset `i` of `s`. |
+| `substring` | `(substring s start end)` | `pure` | Byte slice `[start, end)` as a new string (same as `sub`). |
+| `string-append` | `(string-append s ...)` | `pure` | Concatenate 0+ strings (same as `cat`; unbounded via `apply`). |
+| `string-downcase` | `(string-downcase s)` | `pure` | ASCII lowercase copy of string `s`. |
+| `char-code` | `(char-code s)` | `pure` | Unsigned byte value (`0..255`) of the first byte of string `s`. |
+| `string-to-symbol` | `(string-to-symbol s)` | `pure` | Intern string `s` as a symbol (ASCII-only case folding). |
+| `string-to-number` | `(string-to-number s)` | `pure` | Lenient arbitrary-precision integer parse (`"12abc"` -> `12`, `"abc"` -> `0`). |
+| `symbol-to-string` | `(symbol-to-string sym)` | `pure` | Raw, unescaped name of symbol `sym`. |
+| `number-to-string` | `(number-to-string n)` | `pure` | Base-10 string representation of exact integer `n`. |
+
+### Predicates & Equality (`9`)
+
+| Op | Signature | Cap | Description |
+|---|---|---|---|
+| `null` | `(null x)` | `pure` | `t` iff `x` is `nil`. |
+| `not` | `(not x)` | `pure` | Logical negation (`t` iff `x` is `nil`). |
+| `pairp` | `(pairp x)` | `pure` | `t` iff `x` is a cons pair. |
+| `symbolp` | `(symbolp x)` | `pure` | `t` iff `x` is an interned symbol. |
+| `stringp` | `(stringp x)` | `pure` | `t` iff `x` is a string. |
+| `numberp` | `(numberp x)` | `pure` | `t` iff `x` is an exact integer (fixnum or BigInt; `nil` for `f64`). |
+| `functionp` | `(functionp x)` | `pure` | `t` iff `x` is a closure/function value. |
+| `eq` | `(eq a b)` | `pure` | Value equality for fixnums, symbols, `nil`, `t`; pointer identity (implementation-defined) on heap objects. See [Equality](language-guide.md#equality-eq-vs-equal). |
+| `equal` | `(equal a b)` | `pure` | Deep structural equality across all types (IEEE-style on `f64` and `f64-vec`: `0.0 == -0.0`, `NaN != NaN`). |
+
+### Higher-Order Call, Parsing, Formatting, Error Trapping & I/O (`13`)
+
+| Op | Signature | Cap | Description |
+|---|---|---|---|
+| `funcall` | `(funcall f arg ...)` | `pure` *(or `!dyn`)* | Invoke closure/builtin `f` with arguments. Proper tail call when in tail position of an unannotated function; see [Tail Calls](language-guide.md#tail-calls). |
+| `apply` | `(apply f a ... xs)` | `pure` *(or `!dyn`)* | Invoke `f` with leading args plus list `xs`. Accepts arbitrarily long lists for variadic `+`, `*`, `list`, `vec`, `append`, `string-append`; all other callees capped at **1,030 arguments** with named arity diagnostics. |
+| `parse-lisp` | `(parse-lisp src)` | `pure` | Parse string `src` into a list of S-expressions (supports `#(...)`, `\|...\|`, `f64` literals). Available in AOT, `--jit-aln`, and both sandbox tiers. Raises `Expected string` on non-string input, or `Unexpected ')'`, `Unclosed '(' ...`, `Dangling quote ...`, `Unterminated string literal`, or `Unterminated \|symbol\|` on malformed input. |
+| `format-sexp` | `(format-sexp x)` | `pure` | Print `x` as a round-trippable S-expression string (Ryu shortest decimal for `f64`, `\|...\|` escaping for special symbols). |
+| `format-program` | `(format-program forms)` | `pure` | Pretty-print a list of top-level S-expression forms into formatted Alien source. |
+| `read-file` | `(read-file path)` | `!fs-ro` | Read file contents as a string. Reads pipes, devices, and `/proc` files until EOF (**64 MiB** cap for non-regular/unsized files, **256 MiB** cap for regular files; exceeding raises `LispError`). |
+| `write-file` | `(write-file path str)` | `!fs` | Write string `str` to `path` (creates/truncates file). |
+| `read-line` | `(read-line)` | `!io` | Read one line from stdin (or `nil` on EOF). |
+| `print` | `(print x ...)` | `!io` | Print formatted value(s) to stdout. |
+| `print-err` | `(print-err x ...)` | `!io` | Print formatted value(s) to stderr. |
+| `cli-args` | `(cli-args)` | `!io` | Return program user arguments (after `--` or runtime flags) as a list of strings. |
+| `error` | `(error msg ...)` | `pure` | Abort execution with a `LispError` diagnostic (trappable by `xa-try` or sandbox). |
+| `xa-try` | `(xa-try thunk)` | `!try` | Invoke 0-arg closure `thunk`, catching `LispError` traps. Independent of `!jit`; **disallowed** inside `xa-jit-sandbox*` or nested `xa-try`. |
+
+---
+
+## 3. Immutable Collections
+
+### Flat Vectors (`#(...)`, `vec*`)
+
+| Op | Signature | Cap | Description |
+|---|---|---|---|
+| `#(...)` | `#(e1 e2 ...)` | `pure` | Flat immutable vector literal (`#(...)`, `'#(...)`, `(quote #(...))` are equivalent; supports thousands of elements). |
+| `vec` | `(vec x ...)` | `pure` | Construct a flat vector from 0+ elements (inlined up to 12 elements in `-O2`; unbounded via `apply`). |
+| `vec-ref` | `(vec-ref v i)` | `pure` | Element at index `i` (supports negative indices from end). |
+| `vec-set` | `(vec-set v i val)` | `pure` | Return copy of `v` with index `i` replaced by `val` (in-place FBIP on `!vec` or `-O2` proven unique). |
+| `vec-len` | `(vec-len v)` | `pure` | Number of elements in flat vector `v`. |
+| `vecp` | `(vecp x)` | `pure` | `t` iff `x` is a flat vector. |
+
+### Persistent 32-Way HAMT Maps (`map*`)
+
+Backed by a 32-way Hash Array Mapped Trie with hardware `popcnt` (startup CPUID-guarded), per-process `getrandom` HashDoS seed, and zero-allocation no-op `put`.
+
+| Op | Signature | Cap | Description |
+|---|---|---|---|
+| `map` *(form)* | `(map k1 v1 ...)` | `pure` | Special-form constructor for a HAMT map (`(map)` for empty). |
+| `make-map` | `(make-map)` | `pure` | Return an empty HAMT map. |
+| `map-get` | `(map-get m k)` | `pure` | Value bound to `k` in `m`, or `nil` (alias: `get`). |
+| `map-put` | `(map-put m k v)` | `pure` | Return map with `k -> v` inserted/updated (alias: `put`; in-place FBIP on `!map`). |
+| `map-del` | `(map-del m k)` | `pure` | Return map with `k` removed (alias: `del`; in-place FBIP on `!map`). |
+| `map-has` | `(map-has m k)` | `pure` | `t` iff `k` is present in `m`, even if its value is `nil` (alias: `has`). |
+| `map-len` | `(map-len m)` | `pure` | Number of entries in `m`. |
+| `map-keys` | `(map-keys m)` | `pure` | Return all keys in **canonical deterministic order** (`O(n log n)` via `xa-std-sort-keys`; 4 fuel/key in sandbox). See [Canonical `map-keys` Order](language-guide.md#canonical-map-keys-order). |
+| `map-from-pairs` | `(map-from-pairs ps)` | `pure` | Build a map from a list of `(k . v)` pairs (last duplicate key wins). |
+| `map-merge` | `(map-merge m1 m2)` | `pure` | Merge two maps (right operand `m2` wins on key collisions). |
+| `mapp` | `(mapp x)` | `pure` | `t` iff `x` is a HAMT map. |
+
+### Persistent 32-Way Vectors (`pvec*` — Embedded Stdlib)
+
+Available everywhere (AOT, `--jit-aln`, and `xa-jit-sandbox`) with `O(log32 N)` structural sharing and immunity to user builtin shadowing.
+
+| Op | Signature | Cap | Description |
+|---|---|---|---|
+| `pvec-empty` | `(pvec-empty)` | `pure` | Return an empty persistent 32-way vector. |
+| `pvecp` | `(pvecp x)` | `pure` | `t` iff `x` is a `pvec`. |
+| `pvec-len` | `(pvec-len pv)` | `pure` | Number of elements in `pv`. |
+| `pvec-ref` | `(pvec-ref pv i)` | `pure` | Read element at 0-based index `i`. |
+| `pvec-set` | `(pvec-set pv i val)` | `pure` | Return new `pvec` with index `i` updated to `val`. |
+| `pvec-push` | `(pvec-push pv val)` | `pure` | Return new `pvec` with `val` appended at the end. |
+
+### Zero-Copy Slices (`slice*`)
+
+Zero-copy views into immutable strings (escape-eliminated in `-O2` when non-escaping).
+
+| Op | Signature | Cap | Description |
+|---|---|---|---|
+| `slice` | `(slice s start end)` | `pure` | Zero-copy byte view `[start, end)` into string `s`. |
+| `slicep` | `(slicep x)` | `pure` | `t` iff `x` is a slice. |
+| `slice-len` | `(slice-len sl)` | `pure` | Byte length of slice `sl`. |
+| `slice-ref` | `(slice-ref sl i)` | `pure` | Unsigned byte value (`0..255`) at offset `i` in `sl`. |
+| `slice-to-string` | `(slice-to-string sl)` | `pure` | Materialize slice `sl` into a new string. |
+| `slice-to-symbol` | `(slice-to-symbol sl)` | `pure` | Intern slice `sl` directly as a symbol without intermediate string allocation. |
+| `slice-eq` | `(slice-eq a b)` | `pure` | Bytewise equality between slice/string `a` and `b` (strictly checks input types and raises `Expected string` on invalid arguments). |
+
+### Zero-Allocation String Helpers
+
+| Op | Signature | Cap | Description |
+|---|---|---|---|
+| `char-code-at` | `(char-code-at s i)` | `pure` | Unsigned byte value (`0..255`) at offset `i` of `s` without allocating a 1-char string (alias: `byte`). |
+| `string-eq-at` | `(string-eq-at s offset lit)` | `pure` | `t` iff string `s` matches `lit` starting at byte `offset`. |
+| `string-find` | `(string-find s needle start)` | `pure` | Byte index of first occurrence of `needle` in `s` at or after `start`, or `-1` if not found. |
+| `string-join` | `(string-join xs sep)` | `pure` | Join list of strings `xs` separated by `sep` (strictly requires a proper list of strings and a string separator). |
+
+---
+
+## 4. Packed SIMD Vectors & Native IEEE-754 `f64`
+
+All packed SIMD vectors support `len`, `at`, and `put` (with zero-branch `rt_fbip_*` in-place updates on affine unique `!i64-vec`, `!f64-vec`, `!f32-vec`, `!i32-vec`, `!u8-vec`). Runtime CPUID+XGETBV gates 256-bit AVX2+FMA3 kernels with SSE2 fallbacks, and **16 kernels automatically split `>= 128 KB` vectors into 4 deterministic worker-pool chunks** (bit-for-bit identical across 1/4 cores and sandbox).
+
+### Packed `i64-vec` (`7`)
+
+| Op | Signature | Cap | Description |
+|---|---|---|---|
+| `i64-vec-make` | `(i64-vec-make n fill)` | `pure` | Allocate a packed `n`-element signed 64-bit vector initialized to `fill`. |
+| `i64-vec-from-list` | `(i64-vec-from-list xs)` | `pure` | Build a packed `i64-vec` from a list of integers. |
+| `i64-vecp` | `(i64-vecp x)` | `pure` | `t` iff `x` is an `i64-vec`. |
+| `i64-vec-len` | `(i64-vec-len v)` | `pure` | Number of elements in `v`. |
+| `i64-vec-ref` | `(i64-vec-ref v i)` | `pure` | Element at index `i` as an exact integer. |
+| `i64-vec-set` | `(i64-vec-set v i val)` | `pure` | Functional update at index `i` (in-place FBIP on `!i64-vec`). |
+| `i64-vec-sum` | `(i64-vec-sum v)` | `pure` | Sum of all elements in `v`. |
+
+### Native Scalar `f64` & 256-Bit AVX2+FMA3 `f64-vec` (`23`)
+
+**Scalar `f64` (`12`)**:
+
+| Op | Signature | Cap | Description |
+|---|---|---|---|
+| `f64` | `(f64 x)` | `pure` | Convert integer, `f64`, or decimal string (`"1.5"`, `"inf"`, `"-inf"`, `"nan"`) to `f64`. Correctly rounded nearest ties-to-even via inline fast path / Eisel-Lemire / `xa-std-f64-parse`. |
+| `f64->int` | `(f64->int x)` | `pure` | Convert `f64` to exact integer (truncation toward zero). |
+| `f64->str` | `(f64->str x)` | `pure` | Shortest round-trippable decimal via native allocation-free Ryu (`rt_ryu`). |
+| `f64p` | `(f64p x)` | `pure` | `t` iff `x` is an `f64`. |
+| `f64+` | `(f64+ a b)` | `pure` | IEEE-754 addition. |
+| `f64-` | `(f64- a b)` | `pure` | IEEE-754 subtraction. |
+| `f64*` | `(f64* a b)` | `pure` | IEEE-754 multiplication. |
+| `f64/` | `(f64/ a b)` | `pure` | IEEE-754 division. |
+| `f64sqrt` | `(f64sqrt x)` | `pure` | IEEE-754 square root (`sqrtsd`). |
+| `f64<` | `(f64< a b)` | `pure` | IEEE-754 less-than (`nil` if either operand is `NaN`). |
+| `f64>` | `(f64> a b)` | `pure` | IEEE-754 greater-than (`nil` if either operand is `NaN`). |
+| `f64=` | `(f64= a b)` | `pure` | IEEE-754 equality (`0.0 = -0.0` is `t`; `NaN = NaN` is `nil`). |
+
+**4-Wide 256-Bit AVX2+FMA3 `f64-vec` (`11`)**:
+
+| Op | Signature | Cap | Description |
+|---|---|---|---|
+| `f64-vec-from-list` | `(f64-vec-from-list xs)` | `pure` | Build an `f64-vec` from a list of `f64` or integers (integers converted to `f64`). |
+| `f64-vecp` | `(f64-vecp x)` | `pure` | `t` iff `x` is an `f64-vec` (distinct header subtag; prints `#<f64-vec:N>`, never a string). |
+| `f64-vec-len` | `(f64-vec-len v)` | `pure` | Number of `f64` lanes in `v`. |
+| `f64-vec-ref` | `(f64-vec-ref v i)` | `pure` | Read lane `i` as `f64`. |
+| `f64-vec-set` | `(f64-vec-set v i val)` | `pure` | Functional update at lane `i` (`val` may be `f64` or integer; in-place FBIP on `!f64-vec`). |
+| `f64-vec-dot` | `(f64-vec-dot a b)` | `pure` | 4×-unrolled AVX2+FMA3 dot product returning `f64`. |
+| `f64-vec-add` | `(f64-vec-add a b)` | `pure` | Element-wise `a[i] + b[i]` returning a new `f64-vec`. |
+| `f64-vec-mul` | `(f64-vec-mul a b)` | `pure` | Element-wise `a[i] * b[i]` returning a new `f64-vec`. |
+| `f64-vec-scale` | `(f64-vec-scale v s)` | `pure` | Scale every lane by `s` (**`s` must be `f64`**, not integer). |
+| `f64-vec-sum` | `(f64-vec-sum v)` | `pure` | Sum of all lanes returning `f64`. |
+| `f64-vec-axpy` | `(f64-vec-axpy a x y)` | `pure` | Compute `a * x + y` via 4× AVX2+FMA3 (**`a` must be `f64`**; FBIP in-place in `-O2`). |
+
+> **Coercion & numerical rules for `f64-vec`**:
+> - Element writes (`f64-vec-from-list`, `f64-vec-set`, `put`) accept integers and convert them to `f64`; scalar operands (`f64-vec-scale`, `f64-vec-axpy`) **must** be `f64`.
+> - `f64-vec` ops reject non-`f64-vec` inputs, and string ops reject `f64-vec` values.
+> - `f64-vec-dot` and `f64-vec-sum` can differ in the last bits between CPUs with AVX2+FMA3 vs. the SSE2 fallback due to lane summation order and FMA fusing (on CPUs with FMA, the legacy runtime, portable `air-m4b`, and AArch64 all match bit-for-bit).
+> - `--lean` / `--verify` fails closed (`unmodeled op`) on `f64-vecp` and all `f64-vec-*` operations.
+
+### Packed 8-Wide AVX2 `f32-vec` (`10`)
+
+| Op | Signature | Cap | Description |
+|---|---|---|---|
+| `f32-vec-make` | `(f32-vec-make n fill)` | `pure` | Allocate an `n`-lane IEEE `f32` vector initialized to `fill`. |
+| `f32-vec-from-list` | `(f32-vec-from-list xs)` | `pure` | Build an `f32-vec` from a list of `f64`/numeric values (narrowed to `f32`). |
+| `f32-vecp` | `(f32-vecp x)` | `pure` | `t` iff `x` is an `f32-vec`. |
+| `f32-vec-len` | `(f32-vec-len v)` | `pure` | Number of `f32` lanes in `v`. |
+| `f32-vec-ref` | `(f32-vec-ref v i)` | `pure` | Read lane `i` widened to `f64`. |
+| `f32-vec-set` | `(f32-vec-set v i val)` | `pure` | Functional update at lane `i` (in-place FBIP on `!f32-vec`). |
+| `f32-vec-add` | `(f32-vec-add a b)` | `pure` | Element-wise IEEE `f32` addition (`inf` on `f32` overflow). |
+| `f32-vec-scale` | `(f32-vec-scale v s)` | `pure` | Element-wise IEEE `f32` scaling (`inf` on `f32` overflow). |
+| `f32-vec-dot` | `(f32-vec-dot a b)` | `pure` | Dot product returning `f64`: **widens every element to `f64` and accumulates in `f64`** on every path (AVX2, scalar tail, SSE2 fallback). |
+| `f32-vec-sum` | `(f32-vec-sum v)` | `pure` | Sum returning `f64`: **widens every element to `f64` and accumulates in `f64`** on every path. |
+
+### Packed 8-Wide AVX2 `i32-vec` (`9`)
+
+| Op | Signature | Cap | Description |
+|---|---|---|---|
+| `i32-vec-make` | `(i32-vec-make n fill)` | `pure` | Allocate an `n`-lane signed 32-bit vector initialized to `fill`. |
+| `i32-vec-from-list` | `(i32-vec-from-list xs)` | `pure` | Build an `i32-vec` from a list of integers. |
+| `i32-vecp` | `(i32-vecp x)` | `pure` | `t` iff `x` is an `i32-vec`. |
+| `i32-vec-len` | `(i32-vec-len v)` | `pure` | Number of `i32` lanes in `v`. |
+| `i32-vec-ref` | `(i32-vec-ref v i)` | `pure` | Read lane `i` as a signed integer. |
+| `i32-vec-set` | `(i32-vec-set v i val)` | `pure` | Functional update at lane `i` (in-place FBIP on `!i32-vec`). |
+| `i32-vec-add` | `(i32-vec-add a b)` | `pure` | Element-wise addition **wrapping 32-bit lanes modulo `2^32`**. |
+| `i32-vec-dot` | `(i32-vec-dot a b)` | `pure` | Dot product returning an **exact arbitrary-precision integer**. |
+| `i32-vec-sum` | `(i32-vec-sum v)` | `pure` | Sum of all lanes returning an **exact arbitrary-precision integer**. |
+
+### Packed 32-Wide AVX2 `u8-vec` (`8`)
+
+| Op | Signature | Cap | Description |
+|---|---|---|---|
+| `u8-vec-make` | `(u8-vec-make n fill)` | `pure` | Allocate an `n`-byte unsigned vector initialized to `fill` (`0..255`). |
+| `u8-vec-from-list` | `(u8-vec-from-list xs)` | `pure` | Build a `u8-vec` from a list of byte integers. |
+| `u8-vecp` | `(u8-vecp x)` | `pure` | `t` iff `x` is a `u8-vec`. |
+| `u8-vec-len` | `(u8-vec-len v)` | `pure` | Number of bytes in `v`. |
+| `u8-vec-ref` | `(u8-vec-ref v i)` | `pure` | Read unsigned byte (`0..255`) at index `i`. |
+| `u8-vec-set` | `(u8-vec-set v i val)` | `pure` | Functional update at index `i` (in-place FBIP on `!u8-vec`). |
+| `u8-vec-find` | `(u8-vec-find v byte start)` | `pure` | 32-wide AVX2 (`vpcmpeqb`/`vpmovmskb`) scan for `byte` from `start`, or `-1` if absent. |
+| `u8-vec-sum` | `(u8-vec-sum v)` | `pure` | Exact sum of all bytes in `v`. |
+
+---
+
+## 5. SSE2 Byte Scanners & Immutable Binary Operations (`12`)
+
+Strings in Alien are arbitrary immutable byte sequences; `bytes-*` provides SSE2/L1-LUT scanning and little-endian binary encoding/decoding.
+
+| Op | Signature | Cap | Description |
+|---|---|---|---|
+| `bytes-skip-ws` | `(bytes-skip-ws s idx)` | `pure` | Advance `idx` past ASCII whitespace (inline fast path in `-O2`). |
+| `bytes-scan-atom` | `(bytes-scan-atom s idx)` | `pure` | Scan from `idx` to the next S-expression delimiter byte using SSE2/L1-LUT. |
+| `bytes-find-byte` | `(bytes-find-byte s idx byte)` | `pure` | Find next occurrence of `byte` (`0..255`) in `s` starting at `idx`, or `-1`. |
+| `bytes-byte` | `(bytes-byte n)` | `pure` | Encode low 8 bits of `n` as a 1-byte string. |
+| `bytes-u32` | `(bytes-u32 n)` | `pure` | Encode unsigned 32-bit integer `n` as a 4-byte little-endian string. |
+| `bytes-u64` | `(bytes-u64 n)` | `pure` | Encode unsigned 64-bit integer `n` as an 8-byte little-endian string. |
+| `bytes-u32-at` | `(bytes-u32-at s idx)` | `pure` | Decode unsigned 32-bit little-endian integer at byte offset `idx`. |
+| `bytes-u64-at` | `(bytes-u64-at s idx)` | `pure` | Decode unsigned 64-bit little-endian integer at byte offset `idx`. |
+| `bytes-i64-at` | `(bytes-i64-at s idx)` | `pure` | Decode signed 64-bit little-endian integer at byte offset `idx`. |
+| `bytes-concat` | `(bytes-concat xs)` | `pure` | Concatenate a proper list of byte strings in one allocation (strictly raises `Expected pair` / `Expected string` on invalid input). |
+| `bytes-patch-u32` | `(bytes-patch-u32 s idx val)` | `pure` | Return a new byte string with the 4-byte little-endian `u32` at `idx` replaced by `val`. |
+| `bytes-write-file` | `(bytes-write-file data path mode)` | `!fs` | Write raw binary string `data` to `path` with POSIX permission bits `mode` (e.g., `493` for octal `0755`). |
+
+---
+
+## 6. Cryptography (`2`)
+
+Both primitives are implemented in Alien-S runtime IR, verified in `make test` against FIPS 180-4 and RFC 4231 test vectors, fuel-metered inside `xa-jit-sandbox`, and power Alien's authenticated TCP actor transport.
+
+| Op | Signature | Cap | Description |
+|---|---|---|---|
+| `sha256` | `(sha256 s)` | `pure` | Return the 32-byte raw SHA-256 digest of byte string `s` as an immutable string (FIPS 180-4). Available in `xa-jit-sandbox`. |
+| `hmac-sha256` | `(hmac-sha256 key msg)` | `pure` | Return the 32-byte raw HMAC-SHA256 digest as an immutable string; accepts keys of any length per RFC 2104 / RFC 4231. Available in `xa-jit-sandbox`. |
+
+---
+
+## 7. Unchecked 61-Bit Fixnum & Bitwise Operations (`15`)
+
+Fast single-instruction operations over tagged 61-bit signed fixnums (`-2^60 .. 2^60 - 1`). Arithmetic ops (`fx+`, `fx-`, `fx*`, `fxshl`) wrap modulo 61 bits without promoting to BigInt; passing a BigInt traps at runtime.
+
+| Op | Signature | Cap | Description |
+|---|---|---|---|
+| `fx+` | `(fx+ a b)` | `pure` | 61-bit wrapping addition. |
+| `fx-` | `(fx- a)` or `(fx- a b)` | `pure` | 61-bit wrapping unary negation (1 arg) or subtraction (2 args). |
+| `fx*` | `(fx* a b)` | `pure` | 61-bit wrapping multiplication. |
+| `fx/` | `(fx/ a b)` | `pure` | Fixnum division (traps on zero). |
+| `fxmod` | `(fxmod a b)` | `pure` | Fixnum remainder (traps on zero). |
+| `fx<` | `(fx< a b)` | `pure` | Fixnum `<`. |
+| `fx>` | `(fx> a b)` | `pure` | Fixnum `>`. |
+| `fx<=` | `(fx<= a b)` | `pure` | Fixnum `<=`. |
+| `fx>=` | `(fx>= a b)` | `pure` | Fixnum `>=`. |
+| `fx=` | `(fx= a b)` | `pure` | Fixnum `=`. |
+| `fxand` | `(fxand a b)` | `pure` | Bitwise AND. |
+| `fxor` | `(fxor a b)` | `pure` | Bitwise OR. |
+| `fxxor` | `(fxxor a b)` | `pure` | Bitwise XOR. |
+| `fxshl` | `(fxshl a n)` | `pure` | Bitwise left shift by `n` (wraps at 61 bits). |
+| `fxshr` | `(fxshr a n)` | `pure` | Arithmetic right shift by `n`. |
+
+---
+
+## 8. Pure Concurrency, Actors & TCP Nodes (`15` Builtins + `3` Forms)
+
+See [Language Guide — Pure Concurrency & Erlang-Style Actors](language-guide.md#pure-concurrency--erlang-style-actors) for task barriers, `pfold` chunk determinism, and future serialization rules, and [Verification & Security](verification-and-security.md#7-authenticated-loopback-tcp-actor-transport-node-listen--node-connect) for `ALIEN_NODE_COOKIE` TCP authentication.
+
+### Zero-Capability Pure Concurrency
+
+| Op | Signature | Cap | Description |
+|---|---|---|---|
+| `par-let` *(form)* | `(par-let ((x e1) (y e2) ...) body...)` | `pure` | Structured fork-join with 2-level nested divide-and-conquer, `!T` unique bindings, and Lean 4 extraction. |
+| `pmap-vec` | `(pmap-vec f v)` | `pure` | Chunked parallel map of pure function `f` over vector `v`. |
+| `pfold` | `(pfold f c e xs)` | `pure` | Deterministic parallel map-reduce with fixed `K = clamp(n/32, 1, 4096)` chunk tree; bit-identical across cores and `alien-eval`. |
+| `future` *(form)* | `(future expr)` | `pure` | Spawn lazy/async pure computation on worker pool (inline fallback inside sandboxes). |
+| `force` | `(force fut)` | `pure` | Wait for and return the result of a `future`. |
+| `futurep` | `(futurep x)` | `pure` | `t` iff `x` is a `future`. |
+
+### OS-Thread Actors & Distributed TCP Nodes
+
+| Op | Signature | Cap | Description |
+|---|---|---|---|
+| `pmap` | `(pmap f xs)` | `!actors` | Zero-copy borrowed parallel map of pure function `f` over list `xs` (`<= 126` items zero `mmap`/`munmap`, lowest-index trap capture). |
+| `spawn` | `(spawn fn args-list)` | `!actors` | Spawn a new OS-thread (`clone`) actor with `256 KB` private TLS heap running `(apply fn args-list)`; returns its `pid`. |
+| `self` | `(self)` | `!actors` | Return the calling actor's own `pid`. |
+| `pidp` | `(pidp x)` | `pure` | `t` iff `x` is a `pid`. |
+| `send` | `(send pid msg)` | `!actors` | Non-blocking lock-free MPSC send of immutable `msg` (binaries `>= 4 KB` sent zero-copy via `SHARED_BIN`; closures always rejected; futures rejected on legacy runtime and all TCP pids). |
+| `recv` | `(recv)` | `!actors` | Block (`futex`) until the next mailbox message arrives and return it. |
+| `recv-timeout` | `(recv-timeout ms)` | `!actors` | Block up to `ms` milliseconds for a message; returns `nil` on timeout. |
+| `recv-match` *(form)* | `(recv-match (pat [:when g] body...) ... ((:after ms) body...))` | `!actors` | Selective Erlang-style mailbox receive with GC-rooted FIFO stash for unmatched messages, `:when` guards, and monotonic `:after` timeout. |
+| `monitor` | `(monitor pid)` | `!actors` | Monitor actor `pid` and receive a DOWN notification in the caller's mailbox when it exits. |
+| `make-pid` | `(make-pid node-id actor-id)` | `!net` | Construct a remote `pid` targeting `actor-id` on connected node `node-id`. |
+| `node-listen` | `(node-listen node-id port)` | `!net` | Listen for authenticated TCP actor connections on `127.0.0.1:port` (or `ALIEN_NODE_BIND`). Requires env `ALIEN_NODE_COOKIE` (16..256 bytes). |
+| `node-connect` | `(node-connect remote-node-id host port)` | `!net` | Connect to a remote actor node with mandatory mutual HMAC-SHA256 challenge-response (`ALIEN_NODE_COOKIE`). |
+
+---
+
+## 9. Live W^X JIT & Hardened Sandboxes (`4`)
+
+All `xa-jit-*` builtins require the **`!jit`** capability and the embedded compiler (e.g., running under `--jit-aln` or a binary compiled with the JIT runtime). Inside any sandbox, `xa-jit-call`, nested `xa-jit-sandbox*`, and `xa-try` are unconditionally refused, and host-callable JIT/sandbox entry functions reject affine unique (`!T`) parameters. For Tier 1 W^X and Tier 2 `seccomp-bpf` guarantees, see [Verification & Security](verification-and-security.md#6-hardened-wx-sandboxing-tier-1--tier-2).
+
+| Op | Signature | Cap | Description |
+|---|---|---|---|
+| `xa-jit-call` | `(xa-jit-call forms fn-name args)` | `!jit` | Compile S-expression `forms` in-process into strict W^X machine code and call `fn-name` with list `args`. Never pass untrusted code here — use `xa-jit-sandbox*`. |
+| `xa-jit-sandbox` | `(xa-jit-sandbox forms fn-name args caps max-bytes max-steps)` | `!jit` | Tier 1 in-process W^X sandbox: enforces capability list `caps` (`jit` always stripped), cumulative nursery + oldgen + `with-arena` `max-bytes`, hard `max-steps` fuel (incl. BigInt, SHA-256, `map-keys`), 16 MiB `mmap` stack, and pre/post-macro AST budgets (`<= 10,000` / `<= 20,000` nodes, `<= 64` `or`-branches). |
+| `xa-jit-sandbox-stats` | `(xa-jit-sandbox-stats forms fn-name args caps max-bytes max-steps)` | `!jit` | Same as `xa-jit-sandbox`, additionally returning execution resource telemetry (bytes allocated, steps consumed). |
+| `xa-jit-sandbox-isolated` | `(xa-jit-sandbox-isolated forms fn-name args caps max-bytes max-steps [timeout-ms])` | `!jit` | Tier 2 hardened sandbox: wraps Tier 1 inside a `fork`ed subprocess with `RLIMIT_*`, strict 35-instruction `seccomp-bpf` filter, and optional `timeout-ms` wall-clock cap. |
+
+---
+
+## 10. Zero-Libc Linux Syscalls, `mmap-file` & `AF_UNIX` Sockets (`17` + `xa-write-elf-raw`)
+
+### OS, Filesystem & Process Syscalls
+
+| Op | Signature | Cap | Description |
+|---|---|---|---|
+| `sys-argv` | `(sys-argv)` | `!io` | Raw process `argv` vector from the Linux kernel as a list of strings. |
+| `sys-time-ns` | `(sys-time-ns)` | `!io` | Current monotonic/system timestamp in nanoseconds. |
+| `sys-stat` | `(sys-stat path)` | `!fs-ro` | `stat(2)` metadata for `path`, or `nil` if absent. |
+| `sys-readdir` | `(sys-readdir dir)` | `!fs-ro` | List of entry names in directory `dir`. |
+| `sys-mkdir` | `(sys-mkdir path)` | `!fs` | Create directory `path`. |
+| `sys-rename` | `(sys-rename old new)` | `!fs` | Atomically rename `old` to `new`. |
+| `sys-unlink` | `(sys-unlink path)` | `!fs` | Remove file `path`. |
+| `sys-exec` | `(sys-exec argv-list stdin-str)` | `!exec` | Deadlock-free concurrent subprocess execution (`pipe2(O_CLOEXEC)`), where `argv-list` is a non-empty list of strings starting with the executable name/path and `stdin-str` is fed to stdin. **Path resolution**: if `argv[0]` contains `/`, it is executed verbatim; a bare name resolves **only** in `/usr/bin`, `/bin`, and `/usr/local/bin` — never CWD or `$PATH`. Failed `execve` exits `127` with a diagnostic on stderr. |
+| `mmap-file` | `(mmap-file path)` | `!fs-ro` | GC-managed immutable snapshot of regular file `path`. Empty or `st_size == 0` files (such as `/proc/...`) fall back to reading to EOF; any other non-regular file raises `mmap-file: not a regular file`. |
+| `xa-write-elf-raw` | `(xa-write-elf-raw path bytes)` | `!fs` | Write raw ELF64 binary string `bytes` to `path` with executable permissions (`0755`). |
+
+### Generation-Pinned `AF_UNIX` Domain Sockets (`8`)
+
+Used by the zero-libc warm compile daemon (`--daemon-start` / `--fast` / `--eval-fast`). Socket handles carry generation tags to prevent stale-FD reuse bugs.
+
+| Op | Signature | Cap | Description |
+|---|---|---|---|
+| `unix-listen` | `(unix-listen sock-path)` | `!net` | Bind and listen on an `AF_UNIX` stream socket at `sock-path`. |
+| `unix-accept` | `(unix-accept listener-fd)` | `!net` | Accept an incoming connection on `listener-fd`. |
+| `unix-connect` | `(unix-connect sock-path)` | `!net` | Connect to an `AF_UNIX` stream socket at `sock-path`. |
+| `unix-read-line` | `(unix-read-line fd)` | `!net` | Read one newline-delimited line from `fd`. |
+| `unix-read-line-bounded` | `(unix-read-line-bounded fd max-bytes timeout-ms)` | `!net` | Read a line from `fd` with hard byte and millisecond timeout bounds. |
+| `unix-write` | `(unix-write fd data)` | `!net` | Write string `data` to `fd`. |
+| `unix-write-bounded` | `(unix-write-bounded fd data timeout-ms)` | `!net` | Write string `data` to `fd` bounded by `timeout-ms`. |
+| `unix-close` | `(unix-close fd)` | `!net` | Close socket handle `fd` and invalidate its generation tag. |
+
+---
+
+## 11. Standard Pure Macro Library (`lib/macros.aln` — `12` Macros)
+
+[`lib/macros.aln`](../lib/macros.aln) provides 12 pure, hygienic control-flow and threading macros (demonstrated end-to-end in [`examples/macros_demo.aln`](../examples/macros_demo.aln)).
+
+```lisp
+(import macros)          ; unqualified: when, unless, if-let, when-let, ->, doto, ...
+(import macros :as m)    ; qualified:   (m/when ...), (m/-> ...), etc.
+```
+
+Compile with `--lib-dir lib`:
+
+```bash
+build/alien --lib-dir lib --file examples/macros_demo.aln --run demo
+```
+
+| Macro | Syntax | Semantics |
+|---|---|---|
+| `when` | `(when cond body...)` | If `cond` is non-`nil`, evaluates `body...` in a `progn` and returns the last value; otherwise returns `nil`. |
+| `unless` | `(unless cond body...)` | If `cond` is `nil`, evaluates `body...` in a `progn`; otherwise returns `nil`. |
+| `if-let` | `(if-let (var expr) then [else])` | Evaluates `expr` once; if non-`nil`, binds `var` and evaluates `then`, otherwise evaluates `else` (or `nil`). |
+| `when-let` | `(when-let (var expr) body...)` | Evaluates `expr` once; if non-`nil`, binds `var` and evaluates `body...`, otherwise returns `nil`. |
+| `->` | `(-> x step1 step2 ...)` | Thread-first pipeline: inserts the running value as the **first** argument of each step (`step` may be a symbol `f` -> `(f acc)` or a call `(f a ...)` -> `(f acc a ...)`). |
+| `doto` | `(doto expr step1 step2 ...)` | Evaluates `expr` once, threads its value as the first argument through each step for side effects/checks, and returns the original value of `expr`. |
+| `let-ok` | `(let-ok ((v1 e1) (v2 e2) ...) body...)` | Short-circuiting result-unwrapping `let*`: accepts `(cons 'ok val)`, `(cons t val)`, or `(vec 'ok val)` and binds `val`; immediately returns `(cons 'err ...)`, `(cons nil ...)`, or `(vec 'err ...)` on error; raises an error on any other shape. |
+| `cond-let` | `(cond-let (var expr body...) ... (else body...))` | Tries clauses in order; the first clause whose `expr` is non-`nil` binds `var` and evaluates `body...` (or returns the value if `body...` is empty). Optional `(else ...)` must be last. |
+| `some->` | `(some-> x step1 step2 ...)` | Nil-short-circuiting thread-first pipeline: stops and returns `nil` as soon as `x` or any step evaluates to `nil`. |
+| `as->` | `(as-> expr name form1 form2 ...)` | Binds `name` to `expr`, then sequentially rebinds `name` to each `form` (allowing `name` in any argument position) and returns the final value. |
+| `cond->` | `(cond-> expr test1 step1 test2 step2 ...)` | Evaluates `expr` once, then for each `test`/`step` pair threads the running value first into `step` only if `test` is non-`nil`. Requires an even number of test/step arguments. |
+| `and-let*` | `(and-let* ((v1 e1) (v2 e2) ...) body...)` | SRFI-2 short-circuiting sequential `let*`: evaluates each binding left to right and returns `nil` immediately if any is `nil`. If all are truthy: evaluates `body...` if non-empty, returns the last bound value if `body` is empty, or returns `t` if both bindings and body are empty. |
