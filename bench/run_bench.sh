@@ -198,3 +198,10 @@ else:
     print("[SKIP] PARTIAL RUN: workloads are bit-for-bit identical across the arms that ran, but the full 4-language comparison was NOT performed (not a full PASS); committed bench/results.json left untouched", flush=True)
 print(f"Saved results -> {out_json}", flush=True)
 PYEOF
+
+UPDATE_BENCH_DOCS="${UPDATE_BENCH_DOCS:-1}"
+if [ "$UPDATE_BENCH_DOCS" = "1" ] && [ "$HAVE_GCC" = "1" ] && [ "$HAVE_RUSTC" = "1" ] && [ -f "$ROOT/scripts/update-bench-docs.py" ]; then
+  echo ""
+  echo "--- 3. Updating Benchmark Charts & Docs ---"
+  python3 "$ROOT/scripts/update-bench-docs.py"
+fi

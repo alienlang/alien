@@ -2,7 +2,7 @@
 
 This page is the complete operational reference for building, testing, compiling, optimizing, formatting, rendering, and debugging Alien programs.
 
-> **Related docs:** [README](../README.md) · [Language Guide](language-guide.md) · [API Reference](api-reference.md) · [Verification & Security](verification-and-security.md) · [Internals & Known Issues](internals.md) · [AIR Spec](AIR.md)
+> **Related docs:** [README](../README.md) · [Language Guide](language-guide.md) · [API Reference](api-reference.md) · [Verification & Security](verification-and-security.md) · [Internals & Known Issues](internals.md) · [Benchmarks & Charts](benchmarks.md) · [AIR Spec](AIR.md)
 
 ## Table of Contents
 
@@ -35,8 +35,9 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 | `make check` | Runs the consolidated full verification gate (`test` + `examples` + `verify` in one run with zero duplicate work). |
 | `make fuzz` | Runs the pure-Alien differential fuzzer (`alien-fuzz`) with the live Lean 4 oracle. |
 | `make examples` | Compiles and runs the pure-Lisp showcase examples in [`examples/`](../examples/) (auto-generates `ALIEN_NODE_COOKIE` for TCP examples). |
-| `make bench` | Runs the 4-language head-to-head Mini-Alien benchmark suite (Alien `-O1`/`-O2` vs Python, C, and Rust). |
-| `make verify` | Runs Workload 5 Lean 4.36.0 extraction, the 504 suite proofs (minimum counts asserted by the harness), and the Live IR, Live Opt-Cert, Live `seccomp-bpf` Bytecode Parity, and Live 135/139-Opcode CFG/Encoder gates. **Needs `python3` + `lean`; fails closed (exit 1) without them.** |
+| `make bench` | Runs the 4-language head-to-head Mini-Alien benchmark suite (Alien `-O1`/`-O2` vs Python, C, and Rust) and automatically updates benchmark charts and tables (`update-bench-docs`). |
+| `make verify` | Runs Workload 5 Lean 4.36.0 extraction, the 504 suite proofs (minimum counts asserted by the harness), and the Live IR, Live Opt-Cert, Live `seccomp-bpf` Bytecode Parity, and Live 135/139-Opcode CFG/Encoder gates, then updates benchmark charts and tables (`update-bench-docs`). **Needs `python3` + `lean`; fails closed (exit 1) without them.** |
+| `make update-bench-docs` | Regenerates the 4 benchmark SVG charts (`docs/assets/bench-*.svg`) and updates auto-generated tables in `README.md` and `docs/benchmarks.md` from `bench/results.json` and `bench/verify/verif_results.json` (prints `[SKIP]` if `python3` is missing; run `python3 scripts/update-bench-docs.py --check` to verify freshness). |
 | `make bootstrap` | **One-time cold Stage-0 bootstrap** on a fresh Linux x86-64 host with no prebuilt `build/alien-compiler`. Uses `$(CC)` (C11) + `libm` once to compile `bootstrap/stage0_vm.c`, bootstraps Stage-1 -> Stage-2 == Stage-3, then builds `tools`. |
 | `make setup-deps` | Runs `./scripts/setup-deps.sh` to install optional dev/test/verify/bench host dependencies (supports rootless `~/.local`). |
 | `make check-deps` / `make deps` | Runs `./scripts/setup-deps.sh --check` or `sh tools/run_tests.sh deps` dependency preflight. |
