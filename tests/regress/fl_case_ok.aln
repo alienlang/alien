@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; case with symbol / integer / string keys is unaffected next to float arithmetic; floats compare with f64= or match.
+(def fl-k (x) (case x (1 'one) ((2 3) 'few) (a 'sym) ("s" 'str) (else 'other)))
+(def fl-m (x) (match x (1.5 'half) (-0.5 'neg-half) (_ 'other)))
+(def fl-c (x) (if (f64= x 1.5) 'half (if (f64= x 0.0) 'zero 'other)))
+(def main () !io
+  (print (list (fl-k 1) (fl-k 3) (fl-k 'a) (fl-k "s") (fl-k 9) (fl-m 1.5) (fl-m -0.5) (fl-m 2.5)
+               (fl-c 1.5) (fl-c -0.0) (fl-c 7.0))))

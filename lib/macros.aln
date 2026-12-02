@@ -1,0 +1,294 @@
+;;; lib/macros.aln -- Standard pure, hygienic macros for Alien
+;;; Usage:
+;;;   (import macros)          ; unqualified: when, unless, if-let, when-let, ->, doto, let-ok, cond-let,
+;;;                            ;              some->, as->, cond->, and-let*
+;;;   (import macros :as m)    ; qualified:   (m/when ...), (m/-> ...), etc.
+;;;   Compile with: build/alien --lib-dir lib --file app.aln ...
+
+(module macros
+  (export when unless if-let when-let -> doto let-ok cond-let
+          some-> as-> cond-> and-let*)
+
+  (def- proper-list-p (xs)
+    (cond
+      ((null xs) t)
+      ((pairp xs) (proper-list-p (cdr xs)))
+      (t nil)))
+
+  (def- valid-sym-p (s)
+    (if (or (null (symbolp s)) (null s) (eq s t))
+      nil
+      (let* ((low (string-downcase (str s)))
+             (n (len low)))
+        (cond
+          ((= n 0) nil)
+          ((equal low "nil") nil)
+          ((equal low "t") nil)
+          ((= (at low 0) 58) nil)
+          ((= (at low 0) 33) nil)
+          ((equal low "&rest") nil)
+          ((equal low "quote") nil)
+          ((equal low "quasiquote") nil)
+          ((equal low "unquote") nil)
+          ((equal low "unquote-splicing") nil)
+          ((and (>= n 5) (equal (sub low 0 5) "__xa_")) nil)
+          ((and (>= n 6) (equal (sub low 0 6) "__xam_")) nil)
+          ((and (>= n 7) (equal (sub low 0 7) "xa-std-")) nil)
+          (t t)))))
+
+  (def- valid-binder-p (s)
+    (and (valid-sym-p s) (< (string-find (str s) "/" 0) 0)))
+
+  (def- seq-body (body)
+    (cond
+      ((null body) nil)
+      ((null (cdr body)) (car body))
+      (t (cons 'progn body))))
+
+  (def- check-binding-pair (bnd who)
+    (if (and (pairp bnd)
+             (pairp (cdr bnd))
+             (null (cdr (cdr bnd)))
+             (valid-binder-p (car bnd)))
+      t
+      (error (cat who ": expected binding (var expr) with a valid variable symbol"))))
+
+  (def- valid-step-head-sym-p (s)
+    (valid-sym-p s))
+
+  (def- thread-step (acc step who)
+    (cond
+      ((symbolp step)
+       (if (valid-step-head-sym-p step)
+         (list step acc)
+         (error (cat who (cat ": invalid step " (format-sexp step))))))
+      ((and (pairp step) (proper-list-p step))
+       (let ((hd (car step)))
+         (if (or (pairp hd) (valid-step-head-sym-p hd))
+           (cons hd (cons acc (cdr step)))
+           (error (cat who (cat ": invalid step head in " (format-sexp step)))))))
+      (t (error (cat who (cat ": invalid step " (format-sexp step)))))))
+
+  (def- thread-first-loop (acc steps)
+    (if (null steps)
+      acc
+      (thread-first-loop (thread-step acc (car steps) "->") (cdr steps))))
+
+  (def- doto-steps (vsym steps acc)
+    (if (null steps)
+      (reverse acc)
+      (doto-steps vsym (cdr steps) (cons (thread-step vsym (car steps) "doto") acc))))
+
+  (def- check-let-ok-bnds (bnds)
+    (if (null bnds)
+      t
+      (let ((_b (check-binding-pair (car bnds) "let-ok")))
+        (check-let-ok-bnds (cdr bnds)))))
+
+  (def- expand-let-ok (bnds body rgs vgs idx)
+    (if (null bnds)
+      (seq-body body)
+      (let* ((b (car bnds))
+             (var (car b))
+             (expr (nth 1 b))
+             (rsym (sym (cat (str rgs) (cat "_" (str idx)))))
+             (vsym (sym (cat (str vgs) (cat "_" (str idx)))))
+             (rest (expand-let-ok (cdr bnds) body rgs vgs (+ idx 1))))
+        (list 'let (list (list rsym expr))
+          (list 'if
+            (list 'match rsym
+              (list (list 'or (list 'cons ''err '_) (list 'cons 'nil '_) (list 'vec ''err '_)) (list 'quote t))
+              (list '_ nil))
+            rsym
+            (list 'let
+              (list (list var
+                      (list 'match rsym
+                        (list (list 'cons ''ok vsym) vsym)
+                        (list (list 'cons t vsym) vsym)
+                        (list (list 'vec ''ok vsym) vsym)
+                        (list '_ (list 'error "let-ok: expected ok/err result")))))
+              rest))))))
+
+  (def- expand-cond-let (clauses tgs idx)
+    (if (null clauses)
+      nil
+      (let ((cl (car clauses))
+            (rem (cdr clauses)))
+        (cond
+          ((or (null (pairp cl)) (null (proper-list-p cl)))
+           (error (cat "cond-let: invalid clause " (format-sexp cl))))
+          ((and (symbolp (car cl)) (equal (string-downcase (str (car cl))) "else"))
+           (if (not (null rem))
+             (error "cond-let: else clause must be last")
+             (seq-body (cdr cl))))
+          ((null (pairp (cdr cl)))
+           (error (cat "cond-let: clause must be (var expr body...) or (else ...): " (format-sexp cl))))
+          (t
+           (let ((var (car cl))
+                 (expr (nth 1 cl))
+                 (body (cdr (cdr cl))))
+             (if (null (valid-binder-p var))
+               (error (cat "cond-let: invalid binding variable " (format-sexp var)))
+               (let* ((tsym (sym (cat (str tgs) (cat "_" (str idx)))))
+                      (then-expr (if (null body)
+                                   tsym
+                                   (list 'let (list (list var tsym)) (seq-body body))))
+                      (else-expr (expand-cond-let rem tgs (+ idx 1))))
+                 (list 'let (list (list tsym expr))
+                   (list 'if tsym then-expr else-expr))))))))))
+
+  (def- expand-some-thread (x forms sgs idx)
+    (if (null forms)
+      x
+      (let* ((ssym (sym (cat (str sgs) (cat "_" (str idx)))))
+             (step-expr (thread-step ssym (car forms) "some->"))
+             (rest (cdr forms))
+             (next-expr (if (null rest)
+                          step-expr
+                          (expand-some-thread step-expr rest sgs (+ idx 1)))))
+        (list 'let (list (list ssym x))
+          (list 'if ssym next-expr nil)))))
+
+  (def- as-thread-bindings (name forms)
+    (if (null forms)
+      nil
+      (cons (list name (car forms))
+            (as-thread-bindings name (cdr forms)))))
+
+  (def- expand-cond-thread (acc clauses vgs idx)
+    (cond
+      ((null clauses) acc)
+      ((null (cdr clauses))
+       (error "cond->: expected an even number of test/form clauses"))
+      (t
+       (let* ((test (car clauses))
+              (step (car (cdr clauses)))
+              (rest (cdr (cdr clauses)))
+              (step-expr (thread-step acc step "cond->"))
+              (branch (list 'if test step-expr acc)))
+         (if (null rest)
+           branch
+           (let ((vsym (sym (cat (str vgs) (cat "_" (str idx))))))
+             (list 'let (list (list vsym branch))
+               (expand-cond-thread vsym rest vgs (+ idx 1)))))))))
+
+  (def- check-and-let-bnds (bnds)
+    (if (null bnds)
+      t
+      (let ((_b (check-binding-pair (car bnds) "and-let*")))
+        (check-and-let-bnds (cdr bnds)))))
+
+  (def- expand-and-let (bnds body vgs idx last-vsym)
+    (if (null bnds)
+      (cond
+        ((not (null body)) (seq-body body))
+        ((null last-vsym) (list 'quote t))
+        (t last-vsym))
+      (let* ((b (car bnds))
+             (var (car b))
+             (expr (nth 1 b))
+             (vsym (sym (cat (str vgs) (cat "_" (str idx)))))
+             (rem (cdr bnds))
+             (rest (expand-and-let rem body vgs (+ idx 1) vsym))
+             (then-expr (if (and (null rem) (null body))
+                          vsym
+                          (list 'let (list (list var vsym)) rest))))
+        (list 'let (list (list vsym expr))
+          (list 'if vsym then-expr nil)))))
+
+  (defmacro when (cond &rest body)
+    (cond
+      ((null body) `(if ,cond nil nil))
+      ((null (cdr body)) `(if ,cond ,(car body) nil))
+      (t `(if ,cond (progn ,@body) nil))))
+
+  (defmacro unless (cond &rest body)
+    (cond
+      ((null body) `(if ,cond nil nil))
+      ((null (cdr body)) `(if ,cond nil ,(car body)))
+      (t `(if ,cond nil (progn ,@body)))))
+
+  (defmacro if-let (bnd then &rest else)
+    (let ((_ok (check-binding-pair bnd "if-let")))
+      (if (and (pairp else) (pairp (cdr else)))
+        (error "if-let: expected at most 1 else expression")
+        (let ((else-expr (if (null else) nil (car else))))
+          `(let ((val# ,(nth 1 bnd)))
+             (if val#
+               (let ((,(car bnd) val#)) ,then)
+               ,else-expr))))))
+
+  (defmacro when-let (bnd &rest body)
+    (let ((_ok (check-binding-pair bnd "when-let")))
+      (cond
+        ((null body)
+         `(let ((val# ,(nth 1 bnd)))
+            (if val# nil nil)))
+        ((null (cdr body))
+         `(let ((val# ,(nth 1 bnd)))
+            (if val# (let ((,(car bnd) val#)) ,(car body)) nil)))
+        (t
+         `(let ((val# ,(nth 1 bnd)))
+            (if val# (let ((,(car bnd) val#)) (progn ,@body)) nil))))))
+
+  (defmacro -> (x &rest steps)
+    (thread-first-loop x steps))
+
+  (defmacro doto (expr &rest steps)
+    (if (null steps)
+      expr
+      (let* ((vs `v#)
+             (forms (doto-steps vs steps nil)))
+        `(let ((,vs ,expr))
+           ,@forms
+           ,vs))))
+
+  (defmacro let-ok (bnds &rest body)
+    (if (null (proper-list-p bnds))
+      (error "let-ok: bindings must be a proper list")
+      (let ((_ok (check-let-ok-bnds bnds)))
+        (expand-let-ok bnds body `r# `v# 0))))
+
+  (defmacro cond-let (&rest clauses)
+    (expand-cond-let clauses `t# 0))
+
+  (defmacro some-> (x &rest forms)
+    (if (null (proper-list-p forms))
+      (error "some->: steps must be a proper list")
+      (expand-some-thread x forms `s# 0)))
+
+  (defmacro as-> (expr name &rest forms)
+    (if (null (valid-binder-p name))
+      (error (cat "as->: invalid binding variable " (format-sexp name)))
+      (if (null (proper-list-p forms))
+        (error "as->: forms must be a proper list")
+        (if (null forms)
+          expr
+          `(let* ((,name ,expr)
+                  ,@(as-thread-bindings name forms))
+             ,name)))))
+
+  (defmacro cond-> (expr &rest clauses)
+    (if (null (proper-list-p clauses))
+      (error "cond->: clauses must be a proper list")
+      (if (null clauses)
+        expr
+        (let* ((vgs `v#)
+               (v0 (sym (cat (str vgs) "_0"))))
+          (list 'let (list (list v0 expr))
+            (expand-cond-thread v0 clauses vgs 1))))))
+
+  ;;; SRFI-2 style short-circuiting sequential let*.
+  ;;; Evaluates each (var expr) left-to-right; if any expr is nil, returns nil
+  ;;; immediately without evaluating remaining bindings or body.
+  ;;; When all bindings are truthy:
+  ;;;   - non-empty body -> evaluates (progn ,@body)
+  ;;;   - empty body, non-empty bindings -> returns the last bound var's value
+  ;;;   - empty bindings and empty body -> returns t
+  (defmacro and-let* (bindings &rest body)
+    (if (null (proper-list-p bindings))
+      (error "and-let*: bindings must be a proper list")
+      (if (null (proper-list-p body))
+        (error "and-let*: body must be a proper list")
+        (let ((_ok (check-and-let-bnds bindings)))
+          (expand-and-let bindings body `a# 0 nil))))))

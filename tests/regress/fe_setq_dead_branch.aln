@@ -1,0 +1,3 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; setq in dead branch
+(def main () (if nil (setq x 1) 1))

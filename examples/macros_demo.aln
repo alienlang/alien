@@ -1,0 +1,53 @@
+;;; examples/macros_demo.aln -- Standard pure, hygienic macro library showcase
+;;; Demonstrates all 12 macros exported by lib/macros.aln:
+;;;   when, unless, if-let, when-let, ->, doto, let-ok, cond-let,
+;;;   some->, as->, cond->, and-let*
+;;; Run:
+;;;   build/alien --lib-dir lib --file examples/macros_demo.aln --out-elf /tmp/macros_demo && /tmp/macros_demo --call demo
+
+(import macros)
+
+(def- inc (n) (+ n 1))
+(def- dbl (n) (* n 2))
+
+(def- lookup-pos (m key)
+  (let ((v (get m key)))
+    (if (and v (> v 0)) v nil)))
+
+(def- safe-half (n)
+  (if (= (mod n 2) 0) (/ n 2) nil))
+
+(def- parse-positive (n)
+  (if (> n 0)
+    (cons 'ok n)
+    (cons 'err "non-positive")))
+
+(def demo ()
+  (let* ((scores (map "alpha" 10 "beta" 0))
+         (a (when (> 3 2) 10 11))
+         (b (unless nil 22))
+         (c (if-let (v (lookup-pos scores "alpha")) (* v 3) 0))
+         (d (when-let (v (lookup-pos scores "alpha")) (+ v 5)))
+         (e (-> 3 (+ 4) dbl))
+         (f (doto (list 1 2) (car) (cdr)))
+         (g (let-ok ((x (parse-positive 7))
+                     (y (parse-positive (+ x 3))))
+              (cons 'ok (* y 2))))
+         (h (cond-let
+              (v (lookup-pos scores "beta") (+ v 100))
+              (v (lookup-pos scores "alpha") (+ v 5))
+              (else 0)))
+         (i (some-> scores (lookup-pos "alpha") safe-half inc))
+         (j (some-> scores (lookup-pos "beta") safe-half inc))
+         (k (as-> 3 n (+ n 7) (* n 2) (- 100 n)))
+         (l (cond-> 10
+              (> 2 1) (+ 5)
+              (< 2 1) (* 99)
+              t dbl))
+         (m (and-let* ((x (lookup-pos scores "alpha"))
+                       (y (safe-half x)))
+              (+ x y))))
+    (list 'macros-ok
+          (list 'when a 'unless b 'if-let c 'when-let d)
+          (list 'thread e 'doto f 'let-ok g 'cond-let h)
+          (list 'some-ok i 'some-nil j 'as k 'cond l 'and-let m))))

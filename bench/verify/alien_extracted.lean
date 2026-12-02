@@ -1,0 +1,875 @@
+-- Mechanically extracted from pure Alien by alien-lean (Lean 4 Init only)
+namespace AlienExtracted
+
+set_option linter.unusedVariables false
+
+inductive AVal where
+  | nil : AVal
+  | int : Int -> AVal
+  | float : UInt64 -> AVal
+  | str : String -> AVal
+  | sym : String -> AVal
+  | pair : AVal -> AVal -> AVal
+  | vec : List AVal -> AVal
+  | i64vec : List Int -> AVal
+  | f64vec : List UInt64 -> AVal
+  | f32vec : List UInt32 -> AVal
+  | i32vec : List Int -> AVal
+  | u8vec : List Int -> AVal
+  | map : List (AVal × AVal) -> AVal
+  | err : String -> AVal
+  deriving Repr, BEq
+
+mutual
+def decAVal : (a b : AVal) -> Decidable (a = b)
+  | .nil, .nil => isTrue rfl
+  | .int a, .int b => if h : a = b then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)
+  | .float a, .float b => if h : a = b then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)
+  | .str a, .str b => if h : a = b then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)
+  | .sym a, .sym b => if h : a = b then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)
+  | .pair a1 a2, .pair b1 b2 =>
+    match decAVal a1 b1, decAVal a2 b2 with
+    | isTrue h1, isTrue h2 => isTrue (by subst h1; subst h2; rfl)
+    | isFalse h1, _ => isFalse (by intro he; cases he; exact h1 rfl)
+    | _, isFalse h2 => isFalse (by intro he; cases he; exact h2 rfl)
+  | .vec xs, .vec ys =>
+    match decAValList xs ys with
+    | isTrue h => isTrue (by subst h; rfl)
+    | isFalse h => isFalse (by intro he; cases he; exact h rfl)
+  | .i64vec xs, .i64vec ys => if h : xs = ys then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)
+  | .f64vec xs, .f64vec ys => if h : xs = ys then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)
+  | .f32vec xs, .f32vec ys => if h : xs = ys then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)
+  | .i32vec xs, .i32vec ys => if h : xs = ys then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)
+  | .u8vec xs, .u8vec ys => if h : xs = ys then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)
+  | .map xs, .map ys =>
+    match decAValPairs xs ys with
+    | isTrue h => isTrue (by subst h; rfl)
+    | isFalse h => isFalse (by intro he; cases he; exact h rfl)
+  | .err a, .err b => if h : a = b then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)
+  | .nil, .int _ => isFalse (by intro h; cases h)
+  | .nil, .float _ => isFalse (by intro h; cases h)
+  | .nil, .str _ => isFalse (by intro h; cases h)
+  | .nil, .sym _ => isFalse (by intro h; cases h)
+  | .nil, .pair _ _ => isFalse (by intro h; cases h)
+  | .nil, .vec _ => isFalse (by intro h; cases h)
+  | .nil, .i64vec _ => isFalse (by intro h; cases h)
+  | .nil, .f64vec _ => isFalse (by intro h; cases h)
+  | .nil, .f32vec _ => isFalse (by intro h; cases h)
+  | .nil, .i32vec _ => isFalse (by intro h; cases h)
+  | .nil, .u8vec _ => isFalse (by intro h; cases h)
+  | .nil, .map _ => isFalse (by intro h; cases h)
+  | .nil, .err _ => isFalse (by intro h; cases h)
+  | .int _, .nil => isFalse (by intro h; cases h)
+  | .int _, .float _ => isFalse (by intro h; cases h)
+  | .int _, .str _ => isFalse (by intro h; cases h)
+  | .int _, .sym _ => isFalse (by intro h; cases h)
+  | .int _, .pair _ _ => isFalse (by intro h; cases h)
+  | .int _, .vec _ => isFalse (by intro h; cases h)
+  | .int _, .i64vec _ => isFalse (by intro h; cases h)
+  | .int _, .f64vec _ => isFalse (by intro h; cases h)
+  | .int _, .f32vec _ => isFalse (by intro h; cases h)
+  | .int _, .i32vec _ => isFalse (by intro h; cases h)
+  | .int _, .u8vec _ => isFalse (by intro h; cases h)
+  | .int _, .map _ => isFalse (by intro h; cases h)
+  | .int _, .err _ => isFalse (by intro h; cases h)
+  | .float _, .nil => isFalse (by intro h; cases h)
+  | .float _, .int _ => isFalse (by intro h; cases h)
+  | .float _, .str _ => isFalse (by intro h; cases h)
+  | .float _, .sym _ => isFalse (by intro h; cases h)
+  | .float _, .pair _ _ => isFalse (by intro h; cases h)
+  | .float _, .vec _ => isFalse (by intro h; cases h)
+  | .float _, .i64vec _ => isFalse (by intro h; cases h)
+  | .float _, .f64vec _ => isFalse (by intro h; cases h)
+  | .float _, .f32vec _ => isFalse (by intro h; cases h)
+  | .float _, .i32vec _ => isFalse (by intro h; cases h)
+  | .float _, .u8vec _ => isFalse (by intro h; cases h)
+  | .float _, .map _ => isFalse (by intro h; cases h)
+  | .float _, .err _ => isFalse (by intro h; cases h)
+  | .str _, .nil => isFalse (by intro h; cases h)
+  | .str _, .int _ => isFalse (by intro h; cases h)
+  | .str _, .float _ => isFalse (by intro h; cases h)
+  | .str _, .sym _ => isFalse (by intro h; cases h)
+  | .str _, .pair _ _ => isFalse (by intro h; cases h)
+  | .str _, .vec _ => isFalse (by intro h; cases h)
+  | .str _, .i64vec _ => isFalse (by intro h; cases h)
+  | .str _, .f64vec _ => isFalse (by intro h; cases h)
+  | .str _, .f32vec _ => isFalse (by intro h; cases h)
+  | .str _, .i32vec _ => isFalse (by intro h; cases h)
+  | .str _, .u8vec _ => isFalse (by intro h; cases h)
+  | .str _, .map _ => isFalse (by intro h; cases h)
+  | .str _, .err _ => isFalse (by intro h; cases h)
+  | .sym _, .nil => isFalse (by intro h; cases h)
+  | .sym _, .int _ => isFalse (by intro h; cases h)
+  | .sym _, .float _ => isFalse (by intro h; cases h)
+  | .sym _, .str _ => isFalse (by intro h; cases h)
+  | .sym _, .pair _ _ => isFalse (by intro h; cases h)
+  | .sym _, .vec _ => isFalse (by intro h; cases h)
+  | .sym _, .i64vec _ => isFalse (by intro h; cases h)
+  | .sym _, .f64vec _ => isFalse (by intro h; cases h)
+  | .sym _, .f32vec _ => isFalse (by intro h; cases h)
+  | .sym _, .i32vec _ => isFalse (by intro h; cases h)
+  | .sym _, .u8vec _ => isFalse (by intro h; cases h)
+  | .sym _, .map _ => isFalse (by intro h; cases h)
+  | .sym _, .err _ => isFalse (by intro h; cases h)
+  | .pair _ _, .nil => isFalse (by intro h; cases h)
+  | .pair _ _, .int _ => isFalse (by intro h; cases h)
+  | .pair _ _, .float _ => isFalse (by intro h; cases h)
+  | .pair _ _, .str _ => isFalse (by intro h; cases h)
+  | .pair _ _, .sym _ => isFalse (by intro h; cases h)
+  | .pair _ _, .vec _ => isFalse (by intro h; cases h)
+  | .pair _ _, .i64vec _ => isFalse (by intro h; cases h)
+  | .pair _ _, .f64vec _ => isFalse (by intro h; cases h)
+  | .pair _ _, .f32vec _ => isFalse (by intro h; cases h)
+  | .pair _ _, .i32vec _ => isFalse (by intro h; cases h)
+  | .pair _ _, .u8vec _ => isFalse (by intro h; cases h)
+  | .pair _ _, .map _ => isFalse (by intro h; cases h)
+  | .pair _ _, .err _ => isFalse (by intro h; cases h)
+  | .vec _, .nil => isFalse (by intro h; cases h)
+  | .vec _, .int _ => isFalse (by intro h; cases h)
+  | .vec _, .float _ => isFalse (by intro h; cases h)
+  | .vec _, .str _ => isFalse (by intro h; cases h)
+  | .vec _, .sym _ => isFalse (by intro h; cases h)
+  | .vec _, .pair _ _ => isFalse (by intro h; cases h)
+  | .vec _, .i64vec _ => isFalse (by intro h; cases h)
+  | .vec _, .f64vec _ => isFalse (by intro h; cases h)
+  | .vec _, .f32vec _ => isFalse (by intro h; cases h)
+  | .vec _, .i32vec _ => isFalse (by intro h; cases h)
+  | .vec _, .u8vec _ => isFalse (by intro h; cases h)
+  | .vec _, .map _ => isFalse (by intro h; cases h)
+  | .vec _, .err _ => isFalse (by intro h; cases h)
+  | .i64vec _, .nil => isFalse (by intro h; cases h)
+  | .i64vec _, .int _ => isFalse (by intro h; cases h)
+  | .i64vec _, .float _ => isFalse (by intro h; cases h)
+  | .i64vec _, .str _ => isFalse (by intro h; cases h)
+  | .i64vec _, .sym _ => isFalse (by intro h; cases h)
+  | .i64vec _, .pair _ _ => isFalse (by intro h; cases h)
+  | .i64vec _, .vec _ => isFalse (by intro h; cases h)
+  | .i64vec _, .f64vec _ => isFalse (by intro h; cases h)
+  | .i64vec _, .f32vec _ => isFalse (by intro h; cases h)
+  | .i64vec _, .i32vec _ => isFalse (by intro h; cases h)
+  | .i64vec _, .u8vec _ => isFalse (by intro h; cases h)
+  | .i64vec _, .map _ => isFalse (by intro h; cases h)
+  | .i64vec _, .err _ => isFalse (by intro h; cases h)
+  | .f64vec _, .nil => isFalse (by intro h; cases h)
+  | .f64vec _, .int _ => isFalse (by intro h; cases h)
+  | .f64vec _, .float _ => isFalse (by intro h; cases h)
+  | .f64vec _, .str _ => isFalse (by intro h; cases h)
+  | .f64vec _, .sym _ => isFalse (by intro h; cases h)
+  | .f64vec _, .pair _ _ => isFalse (by intro h; cases h)
+  | .f64vec _, .vec _ => isFalse (by intro h; cases h)
+  | .f64vec _, .i64vec _ => isFalse (by intro h; cases h)
+  | .f64vec _, .f32vec _ => isFalse (by intro h; cases h)
+  | .f64vec _, .i32vec _ => isFalse (by intro h; cases h)
+  | .f64vec _, .u8vec _ => isFalse (by intro h; cases h)
+  | .f64vec _, .map _ => isFalse (by intro h; cases h)
+  | .f64vec _, .err _ => isFalse (by intro h; cases h)
+  | .f32vec _, .nil => isFalse (by intro h; cases h)
+  | .f32vec _, .int _ => isFalse (by intro h; cases h)
+  | .f32vec _, .float _ => isFalse (by intro h; cases h)
+  | .f32vec _, .str _ => isFalse (by intro h; cases h)
+  | .f32vec _, .sym _ => isFalse (by intro h; cases h)
+  | .f32vec _, .pair _ _ => isFalse (by intro h; cases h)
+  | .f32vec _, .vec _ => isFalse (by intro h; cases h)
+  | .f32vec _, .i64vec _ => isFalse (by intro h; cases h)
+  | .f32vec _, .f64vec _ => isFalse (by intro h; cases h)
+  | .f32vec _, .i32vec _ => isFalse (by intro h; cases h)
+  | .f32vec _, .u8vec _ => isFalse (by intro h; cases h)
+  | .f32vec _, .map _ => isFalse (by intro h; cases h)
+  | .f32vec _, .err _ => isFalse (by intro h; cases h)
+  | .i32vec _, .nil => isFalse (by intro h; cases h)
+  | .i32vec _, .int _ => isFalse (by intro h; cases h)
+  | .i32vec _, .float _ => isFalse (by intro h; cases h)
+  | .i32vec _, .str _ => isFalse (by intro h; cases h)
+  | .i32vec _, .sym _ => isFalse (by intro h; cases h)
+  | .i32vec _, .pair _ _ => isFalse (by intro h; cases h)
+  | .i32vec _, .vec _ => isFalse (by intro h; cases h)
+  | .i32vec _, .i64vec _ => isFalse (by intro h; cases h)
+  | .i32vec _, .f64vec _ => isFalse (by intro h; cases h)
+  | .i32vec _, .f32vec _ => isFalse (by intro h; cases h)
+  | .i32vec _, .u8vec _ => isFalse (by intro h; cases h)
+  | .i32vec _, .map _ => isFalse (by intro h; cases h)
+  | .i32vec _, .err _ => isFalse (by intro h; cases h)
+  | .u8vec _, .nil => isFalse (by intro h; cases h)
+  | .u8vec _, .int _ => isFalse (by intro h; cases h)
+  | .u8vec _, .float _ => isFalse (by intro h; cases h)
+  | .u8vec _, .str _ => isFalse (by intro h; cases h)
+  | .u8vec _, .sym _ => isFalse (by intro h; cases h)
+  | .u8vec _, .pair _ _ => isFalse (by intro h; cases h)
+  | .u8vec _, .vec _ => isFalse (by intro h; cases h)
+  | .u8vec _, .i64vec _ => isFalse (by intro h; cases h)
+  | .u8vec _, .f64vec _ => isFalse (by intro h; cases h)
+  | .u8vec _, .f32vec _ => isFalse (by intro h; cases h)
+  | .u8vec _, .i32vec _ => isFalse (by intro h; cases h)
+  | .u8vec _, .map _ => isFalse (by intro h; cases h)
+  | .u8vec _, .err _ => isFalse (by intro h; cases h)
+  | .map _, .nil => isFalse (by intro h; cases h)
+  | .map _, .int _ => isFalse (by intro h; cases h)
+  | .map _, .float _ => isFalse (by intro h; cases h)
+  | .map _, .str _ => isFalse (by intro h; cases h)
+  | .map _, .sym _ => isFalse (by intro h; cases h)
+  | .map _, .pair _ _ => isFalse (by intro h; cases h)
+  | .map _, .vec _ => isFalse (by intro h; cases h)
+  | .map _, .i64vec _ => isFalse (by intro h; cases h)
+  | .map _, .f64vec _ => isFalse (by intro h; cases h)
+  | .map _, .f32vec _ => isFalse (by intro h; cases h)
+  | .map _, .i32vec _ => isFalse (by intro h; cases h)
+  | .map _, .u8vec _ => isFalse (by intro h; cases h)
+  | .map _, .err _ => isFalse (by intro h; cases h)
+  | .err _, .nil => isFalse (by intro h; cases h)
+  | .err _, .int _ => isFalse (by intro h; cases h)
+  | .err _, .float _ => isFalse (by intro h; cases h)
+  | .err _, .str _ => isFalse (by intro h; cases h)
+  | .err _, .sym _ => isFalse (by intro h; cases h)
+  | .err _, .pair _ _ => isFalse (by intro h; cases h)
+  | .err _, .vec _ => isFalse (by intro h; cases h)
+  | .err _, .i64vec _ => isFalse (by intro h; cases h)
+  | .err _, .f64vec _ => isFalse (by intro h; cases h)
+  | .err _, .f32vec _ => isFalse (by intro h; cases h)
+  | .err _, .i32vec _ => isFalse (by intro h; cases h)
+  | .err _, .u8vec _ => isFalse (by intro h; cases h)
+  | .err _, .map _ => isFalse (by intro h; cases h)
+def decAValList : (xs ys : List AVal) -> Decidable (xs = ys)
+  | [], [] => isTrue rfl
+  | x :: xs, y :: ys =>
+    match decAVal x y, decAValList xs ys with
+    | isTrue h1, isTrue h2 => isTrue (by subst h1; subst h2; rfl)
+    | isFalse h1, _ => isFalse (by intro he; cases he; exact h1 rfl)
+    | _, isFalse h2 => isFalse (by intro he; cases he; exact h2 rfl)
+  | [], _ :: _ | _ :: _, [] => isFalse (by intro h; cases h)
+def decAValPairs : (xs ys : List (AVal × AVal)) -> Decidable (xs = ys)
+  | [], [] => isTrue rfl
+  | (k1, v1) :: xs, (k2, v2) :: ys =>
+    match decAVal k1 k2, decAVal v1 v2, decAValPairs xs ys with
+    | isTrue hk, isTrue hv, isTrue hr => isTrue (by subst hk; subst hv; subst hr; rfl)
+    | isFalse hk, _, _ => isFalse (by intro he; cases he; exact hk rfl)
+    | _, isFalse hv, _ => isFalse (by intro he; cases he; exact hv rfl)
+    | _, _, isFalse hr => isFalse (by intro he; cases he; exact hr rfl)
+  | [], _ :: _ | _ :: _, [] => isFalse (by intro h; cases h)
+end
+
+instance : DecidableEq AVal := decAVal
+
+instance : Inhabited AVal := ⟨AVal.nil⟩
+-- Kernel-opaque marker for results the model cannot represent faithfully (e.g. the runtime returns a
+-- byte string that is not valid UTF-8, or prints a float). The kernel cannot unfold it, so no theorem
+-- can depend on its value. NOTE: compiled #eval yields the Inhabited default (nil) for it -- never treat
+-- an #eval of an expression that reaches aUnmodelled as the program's value.
+opaque aUnmodelled (tag : String) (v : AVal) : AVal
+
+abbrev aTrue : AVal := AVal.sym "t"
+@[simp] def aBool (b : Bool) : AVal := if b then aTrue else AVal.nil
+@[simp] def aTruth : AVal -> Bool | AVal.nil => false | _ => true
+@[simp] theorem aTruth_aBool (b : Bool) : aTruth (aBool b) = b := by cases b <;> rfl
+
+@[simp] def aAdd : AVal -> AVal -> AVal | AVal.int a, AVal.int b => AVal.int (a + b) | AVal.float a, AVal.float b => AVal.float (Float.ofBits a + Float.ofBits b).toBits | _, _ => AVal.err "type"
+@[simp] def aSub : AVal -> AVal -> AVal | AVal.int a, AVal.int b => AVal.int (a - b) | AVal.float a, AVal.float b => AVal.float (Float.ofBits a - Float.ofBits b).toBits | _, _ => AVal.err "type"
+@[simp] def aMul : AVal -> AVal -> AVal | AVal.int a, AVal.int b => AVal.int (a * b) | AVal.float a, AVal.float b => AVal.float (Float.ofBits a * Float.ofBits b).toBits | _, _ => AVal.err "type"
+@[simp] def aDiv : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if b == 0 then AVal.err "div0" else AVal.int (Int.fdiv a b) | AVal.float a, AVal.float b => AVal.float (Float.ofBits a / Float.ofBits b).toBits | _, _ => AVal.err "type"
+@[simp] def aMod : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if b == 0 then AVal.err "div0" else AVal.int (Int.fmod a b) | _, _ => AVal.err "type"
+abbrev aFxModVal : Int := 2305843009213693952
+abbrev aFxHalf   : Int := 1152921504606846976
+@[simp] def aIsFix (n : Int) : Bool := decide (n >= -aFxHalf ∧ n < aFxHalf)
+@[simp] def aFxWrap (n : Int) : Int :=
+  let m := Int.emod n aFxModVal
+  if m >= aFxHalf then m - aFxModVal else m
+@[simp] def aFxAddInt (a b : Int) : Int := aFxWrap (aFxWrap a + aFxWrap b)
+@[simp] def aFxSubInt (a b : Int) : Int := aFxWrap (aFxWrap a - aFxWrap b)
+@[simp] def aFxMulInt (a b : Int) : Int := aFxWrap (aFxWrap a * aFxWrap b)
+@[simp] def aFxDivInt (a b : Int) : Int :=
+  let b' := aFxWrap b
+  if b' == 0 then 0 else aFxWrap (Int.fdiv (aFxWrap a) b')
+@[simp] def aFxModInt (a b : Int) : Int :=
+  let b' := aFxWrap b
+  if b' == 0 then 0 else aFxWrap (Int.fmod (aFxWrap a) b')
+@[simp] def aFxAndInt (a b : Int) : Int :=
+  aFxWrap (Int.ofNat ((Int.emod a aFxModVal).toNat &&& (Int.emod b aFxModVal).toNat))
+@[simp] def aFxOrInt (a b : Int) : Int :=
+  aFxWrap (Int.ofNat ((Int.emod a aFxModVal).toNat ||| (Int.emod b aFxModVal).toNat))
+@[simp] def aFxXorInt (a b : Int) : Int :=
+  aFxWrap (Int.ofNat ((Int.emod a aFxModVal).toNat ^^^ (Int.emod b aFxModVal).toNat))
+@[simp] def aFxShlInt (a b : Int) : Int :=
+  let s := (Int.emod (aFxWrap b) 64).toNat
+  aFxWrap (Int.ofNat ((Int.emod a aFxModVal).toNat <<< s))
+@[simp] def aFxShrInt (a b : Int) : Int :=
+  let s := (Int.emod (aFxWrap b) 64).toNat
+  aFxWrap (Int.fdiv (aFxWrap a) ((2 : Int) ^ s))
+@[simp] def aFxAdd : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxAddInt a b) else AVal.err "not-fixnum" | _, _ => AVal.err "not-fixnum"
+@[simp] def aFxSub : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxSubInt a b) else AVal.err "not-fixnum" | _, _ => AVal.err "not-fixnum"
+@[simp] def aFxMul : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxMulInt a b) else AVal.err "not-fixnum" | _, _ => AVal.err "not-fixnum"
+@[simp] def aFxDiv : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if !(aIsFix a && aIsFix b) then AVal.err "not-fixnum" else if b == 0 then AVal.err "div0" else AVal.int (aFxWrap (Int.fdiv a b)) | _, _ => AVal.err "not-fixnum"
+@[simp] def aFxMod : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if !(aIsFix a && aIsFix b) then AVal.err "not-fixnum" else if b == 0 then AVal.err "div0" else AVal.int (aFxWrap (Int.fmod a b)) | _, _ => AVal.err "not-fixnum"
+@[simp] def aFxAnd : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxAndInt a b) else AVal.err "not-fixnum" | _, _ => AVal.err "not-fixnum"
+@[simp] def aFxOr  : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxOrInt a b) else AVal.err "not-fixnum" | _, _ => AVal.err "not-fixnum"
+@[simp] def aFxXor : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxXorInt a b) else AVal.err "not-fixnum" | _, _ => AVal.err "not-fixnum"
+@[simp] def aFxShl : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxShlInt a b) else AVal.err "not-fixnum" | _, _ => AVal.err "not-fixnum"
+@[simp] def aFxShr : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxShrInt a b) else AVal.err "not-fixnum" | _, _ => AVal.err "not-fixnum"
+@[simp] def aLt : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aBool (decide (a < b)) | AVal.float a, AVal.float b => aBool (Float.ofBits a < Float.ofBits b) | _, _ => AVal.err "type"
+@[simp] def aGt : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aBool (decide (a > b)) | AVal.float a, AVal.float b => aBool (Float.ofBits b < Float.ofBits a) | _, _ => AVal.err "type"
+@[simp] def aLe : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aBool (decide (a <= b)) | _, _ => AVal.err "type"
+@[simp] def aGe : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aBool (decide (a >= b)) | _, _ => AVal.err "type"
+@[simp] def aNumEq : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aBool (decide (a = b)) | AVal.float a, AVal.float b => aBool (Float.ofBits a == Float.ofBits b) | _, _ => AVal.err "type"
+@[simp] def aFxLt : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then aBool (decide (a < b)) else AVal.err "not-fixnum" | _, _ => AVal.err "not-fixnum"
+@[simp] def aFxGt : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then aBool (decide (a > b)) else AVal.err "not-fixnum" | _, _ => AVal.err "not-fixnum"
+@[simp] def aFxLe : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then aBool (decide (a <= b)) else AVal.err "not-fixnum" | _, _ => AVal.err "not-fixnum"
+@[simp] def aFxGe : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then aBool (decide (a >= b)) else AVal.err "not-fixnum" | _, _ => AVal.err "not-fixnum"
+@[simp] def aFxEq : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then aBool (decide (a = b)) else AVal.err "not-fixnum" | _, _ => AVal.err "not-fixnum"
+@[simp] def aEq : AVal -> AVal -> AVal
+  | AVal.nil, AVal.nil => aTrue
+  | AVal.sym a, AVal.sym b => aBool (decide (a = b))
+  | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then aBool (decide (a = b)) else if aIsFix a || aIsFix b then AVal.nil else AVal.err "eq-bigint"
+  | AVal.nil, _ | _, AVal.nil | AVal.sym _, _ | _, AVal.sym _ => AVal.nil
+  | AVal.int a, _ => if aIsFix a then AVal.nil else AVal.err "eq-bigint"
+  | _, AVal.int b => if aIsFix b then AVal.nil else AVal.err "eq-bigint"
+  | _, _ => AVal.err "eq-heap"
+@[simp] def aPairListAny (p : AVal × AVal -> Bool) : List (AVal × AVal) -> Bool
+  | [] => false
+  | hd :: tl => p hd || aPairListAny p tl
+@[simp] def aPairListAll (p : AVal × AVal -> Bool) : List (AVal × AVal) -> Bool
+  | [] => true
+  | hd :: tl => p hd && aPairListAll p tl
+@[simp] def aF64ListEq : List UInt64 -> List UInt64 -> Bool
+  | [], [] => true
+  | x :: xs, y :: ys => (Float.ofBits x == Float.ofBits y) && aF64ListEq xs ys
+  | _, _ => false
+@[simp] def aF32ListEq : List UInt32 -> List UInt32 -> Bool
+  | [], [] => true
+  | x :: xs, y :: ys => ((Float32.ofBits x).toFloat == (Float32.ofBits y).toFloat) && aF32ListEq xs ys
+  | _, _ => false
+mutual
+@[simp] def aValEq : AVal -> AVal -> Bool
+  | .nil, .nil => true
+  | .int a, .int b => decide (a = b)
+  | .float a, .float b => Float.ofBits a == Float.ofBits b
+  | .str a, .str b => decide (a = b)
+  | .sym a, .sym b => decide (a = b)
+  | .pair a1 a2, .pair b1 b2 => aValEq a1 b1 && aValEq a2 b2
+  | .vec xs, .vec ys => aValListEq xs ys
+  | .i64vec xs, .i64vec ys => decide (xs = ys)
+  | .f64vec xs, .f64vec ys => aF64ListEq xs ys
+  | .f32vec xs, .f32vec ys => aF32ListEq xs ys
+  | .i32vec xs, .i32vec ys => decide (xs = ys)
+  | .u8vec xs, .u8vec ys => decide (xs = ys)
+  | .map xs, .map ys => aMapFwdEq xs ys && aPairListAll (fun q => aMapMemEq xs q.1 q.2) ys
+  | .err a, .err b => decide (a = b)
+  | _, _ => false
+@[simp] def aValListEq : List AVal -> List AVal -> Bool
+  | [], [] => true
+  | x :: xs, y :: ys => aValEq x y && aValListEq xs ys
+  | _, _ => false
+@[simp] def aMapFwdEq : List (AVal × AVal) -> List (AVal × AVal) -> Bool
+  | [], _ => true
+  | (k, v) :: rest, ys => aPairListAny (fun q => aValEq k q.1 && aValEq v q.2) ys && aMapFwdEq rest ys
+@[simp] def aMapMemEq : List (AVal × AVal) -> AVal -> AVal -> Bool
+  | [], _, _ => false
+  | (k, v) :: rest, k', v' => (aValEq k k' && aValEq v v') || aMapMemEq rest k' v'
+end
+@[simp] def aEqual (a b : AVal) : AVal := aBool (aValEq a b)
+@[simp] def aCaseHit (sc : AVal) (ks : List AVal) : AVal := aBool (ks.any (fun k => aValEq sc k))
+
+@[simp] def aCons (h t : AVal) : AVal := AVal.pair h t
+@[simp] def aCar : AVal -> AVal | AVal.pair h _ => h | _ => AVal.nil
+@[simp] def aCdr : AVal -> AVal | AVal.pair _ t => t | _ => AVal.nil
+@[simp] def aCadr (x : AVal) : AVal := aCar (aCdr x)
+@[simp] def aCddr (x : AVal) : AVal := aCdr (aCdr x)
+@[simp] def aCaar (x : AVal) : AVal := aCar (aCar x)
+@[simp] def aCdar (x : AVal) : AVal := aCdr (aCar x)
+@[simp] def aList : List AVal -> AVal | [] => AVal.nil | h :: t => AVal.pair h (aList t)
+@[simp] def aNull : AVal -> AVal | AVal.nil => aTrue | _ => AVal.nil
+@[simp] def aNot (x : AVal) : AVal := aBool (!aTruth x)
+@[simp] def aPairp : AVal -> AVal | AVal.pair _ _ => aTrue | _ => AVal.nil
+@[simp] def aNumP : AVal -> AVal | AVal.int _ => aTrue | _ => AVal.nil
+@[simp] def aSymP : AVal -> AVal | AVal.sym _ => aTrue | _ => AVal.nil
+@[simp] def aStrP : AVal -> AVal | AVal.str _ => aTrue | _ => AVal.nil
+@[simp] def aVecP : AVal -> AVal | AVal.vec _ => aTrue | _ => AVal.nil
+@[simp] def aI64VecP : AVal -> AVal | AVal.i64vec _ => aTrue | _ => AVal.nil
+@[simp] def aF64VecP : AVal -> AVal | AVal.f64vec _ => aTrue | _ => AVal.nil
+@[simp] def aF32VecP : AVal -> AVal | AVal.f32vec _ => aTrue | _ => AVal.nil
+@[simp] def aI32VecP : AVal -> AVal | AVal.i32vec _ => aTrue | _ => AVal.nil
+@[simp] def aU8VecP : AVal -> AVal | AVal.u8vec _ => aTrue | _ => AVal.nil
+@[simp] def aMapP : AVal -> AVal | AVal.map _ => aTrue | _ => AVal.nil
+
+-- Keep common scalar keys reducible in kernel computations. Compound keys use native structural equality.
+@[simp] def aKeyEq : AVal -> AVal -> Bool
+  | .sym x, .sym y | .str x, .str y => decide (x = y)
+  | .int x, .int y => decide (x = y)
+  | .nil, .nil => true
+  | x, y => aValEq x y
+@[simp] def aMapEmpty : AVal := AVal.map []
+@[simp] def aMapGetList (k : AVal) : List (AVal × AVal) -> AVal
+  | [] => AVal.nil
+  | (k', v') :: rest => if aKeyEq k k' then v' else aMapGetList k rest
+@[simp] def aMapGet : AVal -> AVal -> AVal | AVal.map kvs, k => aMapGetList k kvs | _, _ => AVal.nil
+@[simp] def aMapRemoveList (k : AVal) : List (AVal × AVal) -> List (AVal × AVal)
+  | [] => []
+  | (k', v') :: rest => if aKeyEq k k' then aMapRemoveList k rest else (k', v') :: aMapRemoveList k rest
+@[simp] def aMapPut : AVal -> AVal -> AVal -> AVal
+  | AVal.map kvs, k, v => AVal.map ((k, v) :: aMapRemoveList k kvs)
+  | _, k, v => AVal.map [(k, v)]
+@[simp] def aMapHasList (k : AVal) : List (AVal × AVal) -> Bool
+  | [] => false
+  | (k', _) :: rest => if aKeyEq k k' then true else aMapHasList k rest
+@[simp] def aMapHas : AVal -> AVal -> AVal | AVal.map kvs, k => aBool (aMapHasList k kvs) | _, _ => AVal.nil
+@[simp] def aMapDel : AVal -> AVal -> AVal
+  | AVal.map kvs, k => AVal.map (aMapRemoveList k kvs)
+  | _, _ => AVal.map []
+@[simp] def aMapLen : AVal -> AVal | AVal.map kvs => AVal.int kvs.length | _ => AVal.nil
+-- Distinct key classes share no matching stored key.
+def aKeysDisjoint (k1 k2 : AVal) : Prop :=
+  aKeyEq k2 k1 = false ∧ ∀ key, aKeyEq k1 key = true → aKeyEq k2 key = false
+@[simp] theorem aMapGetList_remove_ne (k1 k2 : AVal) (kvs : List (AVal × AVal)) (h : aKeysDisjoint k1 k2) :
+    aMapGetList k2 (aMapRemoveList k1 kvs) = aMapGetList k2 kvs := by
+  induction kvs with
+  | nil => rfl
+  | cons hd tl ih =>
+    obtain ⟨k, v⟩ := hd
+    cases hk : aKeyEq k1 k with
+    | false => simp [-aKeyEq, aMapGetList, aMapRemoveList, hk, ih]
+    | true => simp [-aKeyEq, aMapGetList, aMapRemoveList, hk, h.2 k hk, ih]
+@[simp] theorem aMapHasList_remove_ne (k1 k2 : AVal) (kvs : List (AVal × AVal)) (h : aKeysDisjoint k1 k2) :
+    aMapHasList k2 (aMapRemoveList k1 kvs) = aMapHasList k2 kvs := by
+  induction kvs with
+  | nil => rfl
+  | cons hd tl ih =>
+    obtain ⟨k, v⟩ := hd
+    cases hk : aKeyEq k1 k with
+    | false => simp [-aKeyEq, aMapHasList, aMapRemoveList, hk, ih]
+    | true => simp [-aKeyEq, aMapHasList, aMapRemoveList, hk, h.2 k hk, ih]
+@[simp] def aVecRef : AVal -> AVal -> AVal
+  | AVal.vec xs, AVal.int i =>
+    let ridx := if i < 0 then i + Int.ofNat xs.length else i
+    if ridx < 0 then AVal.nil else (xs[ridx.toNat]?.getD AVal.nil)
+  | _, _ => AVal.nil
+@[simp] def aVecSet : AVal -> AVal -> AVal -> AVal
+  | AVal.vec xs, AVal.int i, v =>
+    let ridx := if i < 0 then i + Int.ofNat xs.length else i
+    if ridx < 0 then AVal.vec xs else AVal.vec (xs.set ridx.toNat v)
+  | x, _, _ => x
+@[simp] def aVecLen : AVal -> AVal | AVal.vec xs => AVal.int xs.length | _ => AVal.nil
+@[simp] def aI64VecMake : AVal -> AVal -> AVal
+  | AVal.int n, AVal.int v => if n < 0 then AVal.nil else AVal.i64vec (List.replicate n.toNat v)
+  | _, _ => AVal.nil
+@[simp] def aPairListToInts : AVal -> List Int
+  | AVal.pair (AVal.int h) t => h :: aPairListToInts t
+  | AVal.pair _ t => 0 :: aPairListToInts t
+  | _ => []
+@[simp] def aI64VecFromList (xs : AVal) : AVal := AVal.i64vec (aPairListToInts xs)
+@[simp] def aI64VecLen : AVal -> AVal | AVal.i64vec xs => AVal.int xs.length | _ => AVal.nil
+@[simp] def aI64VecRef : AVal -> AVal -> AVal
+  | AVal.i64vec xs, AVal.int i =>
+    let ridx := if i < 0 then i + Int.ofNat xs.length else i
+    if ridx < 0 then AVal.nil
+    else match xs[ridx.toNat]? with
+      | some v => AVal.int v
+      | none => AVal.nil
+  | _, _ => AVal.nil
+@[simp] def aI64VecSet : AVal -> AVal -> AVal -> AVal
+  | AVal.i64vec xs, AVal.int i, AVal.int v =>
+    let ridx := if i < 0 then i + Int.ofNat xs.length else i
+    if ridx < 0 then AVal.i64vec xs else AVal.i64vec (xs.set ridx.toNat v)
+  | x, _, _ => x
+@[simp] def aSumInts : List Int -> Int
+  | [] => 0
+  | n :: rest => n + aSumInts rest
+@[simp] def aI64VecSum : AVal -> AVal | AVal.i64vec xs => AVal.int (aSumInts xs) | _ => AVal.nil
+@[simp] def aI64VecLenTyped (xs : List Int) : Int := Int.ofNat xs.length
+@[simp] def aI64VecMakeTyped (n v : Int) : List Int := if n < 0 then [] else List.replicate n.toNat v
+@[simp] def aI64VecRefTyped (xs : List Int) (i : Int) : Int :=
+  let ridx := if i < 0 then i + Int.ofNat xs.length else i
+  if ridx < 0 then 0 else (xs[ridx.toNat]?.getD 0)
+@[simp] def aI64VecSetTyped (xs : List Int) (i v : Int) : List Int :=
+  let ridx := if i < 0 then i + Int.ofNat xs.length else i
+  if ridx < 0 then xs else xs.set ridx.toNat v
+@[simp] theorem aI64VecLenTyped_set (xs : List Int) (i v : Int) :
+    aI64VecLenTyped (aI64VecSetTyped xs i v) = aI64VecLenTyped xs := by
+  unfold aI64VecLenTyped aI64VecSetTyped; dsimp only; repeat (first | rfl | split | simp)
+@[simp] def aValToFloat : AVal -> Float
+  | AVal.float bits => Float.ofBits bits
+  | AVal.int n => Int.toFloat n
+  | _ => 0.0
+@[simp] def aValToF64Bits (v : AVal) : UInt64 := (aValToFloat v).toBits
+@[simp] def aF64VecRef : AVal -> AVal -> AVal
+  | AVal.f64vec xs, AVal.int i =>
+    let ridx := if i < 0 then i + Int.ofNat xs.length else i
+    if ridx < 0 then AVal.nil
+    else match xs[ridx.toNat]? with
+      | some b => AVal.float b
+      | none => AVal.nil
+  | _, _ => AVal.nil
+@[simp] def aF64VecSet : AVal -> AVal -> AVal -> AVal
+  | AVal.f64vec xs, AVal.int i, v =>
+    let ridx := if i < 0 then i + Int.ofNat xs.length else i
+    if ridx < 0 then AVal.f64vec xs else AVal.f64vec (xs.set ridx.toNat (aValToF64Bits v))
+  | x, _, _ => x
+@[simp] def aValToF32Bits (v : AVal) : UInt32 := (aValToFloat v).toFloat32.toBits
+@[simp] def aI32Wrap (n : Int) : Int :=
+  let m := Int.emod n 4294967296
+  if m >= 2147483648 then m - 4294967296 else m
+@[simp] def aU8Wrap (n : Int) : Int := Int.emod n 256
+@[simp] def aF32VecMake : AVal -> AVal -> AVal
+  | AVal.int n, v => if n < 0 then AVal.nil else AVal.f32vec (List.replicate n.toNat (aValToF32Bits v))
+  | _, _ => AVal.nil
+@[simp] def aPairListToF32Bits : AVal -> List UInt32
+  | AVal.pair h t => aValToF32Bits h :: aPairListToF32Bits t
+  | _ => []
+@[simp] def aF32VecFromList (xs : AVal) : AVal := AVal.f32vec (aPairListToF32Bits xs)
+@[simp] def aF32VecLen : AVal -> AVal | AVal.f32vec xs => AVal.int xs.length | _ => AVal.nil
+@[simp] def aF32VecRef : AVal -> AVal -> AVal
+  | AVal.f32vec xs, AVal.int i =>
+    let ridx := if i < 0 then i + Int.ofNat xs.length else i
+    if ridx < 0 then AVal.nil
+    else match xs[ridx.toNat]? with
+      | some b => AVal.float (Float32.ofBits b).toFloat.toBits
+      | none => AVal.nil
+  | _, _ => AVal.nil
+@[simp] def aF32VecSet : AVal -> AVal -> AVal -> AVal
+  | AVal.f32vec xs, AVal.int i, v =>
+    let ridx := if i < 0 then i + Int.ofNat xs.length else i
+    if ridx < 0 then AVal.f32vec xs else AVal.f32vec (xs.set ridx.toNat (aValToF32Bits v))
+  | x, _, _ => x
+@[simp] def aF32VecAdd : AVal -> AVal -> AVal
+  | AVal.f32vec xs, AVal.f32vec ys =>
+    if xs.length != ys.length then AVal.err "pvec-len"
+    else AVal.f32vec (List.zipWith (fun a b => (Float32.ofBits a + Float32.ofBits b).toBits) xs ys)
+  | _, _ => AVal.nil
+@[simp] def aF32VecScale : AVal -> AVal -> AVal
+  | AVal.f32vec xs, s =>
+    let sb := aValToF32Bits s
+    AVal.f32vec (xs.map (fun a => (Float32.ofBits a * Float32.ofBits sb).toBits))
+  | _, _ => AVal.nil
+@[simp] def aF32VecDot : AVal -> AVal -> AVal
+  | AVal.f32vec xs, AVal.f32vec ys =>
+    if xs.length != ys.length then AVal.err "pvec-len"
+    else AVal.float (List.foldl (fun acc p => acc + (Float32.ofBits p.1).toFloat * (Float32.ofBits p.2).toFloat) 0.0 (xs.zip ys)).toBits
+  | _, _ => AVal.nil
+@[simp] def aF32VecSum : AVal -> AVal
+  | AVal.f32vec xs => AVal.float (xs.foldl (fun acc b => acc + (Float32.ofBits b).toFloat) 0.0).toBits
+  | _ => AVal.nil
+@[simp] def aI32VecMake : AVal -> AVal -> AVal
+  | AVal.int n, AVal.int v => if n < 0 then AVal.nil else AVal.i32vec (List.replicate n.toNat (aI32Wrap v))
+  | _, _ => AVal.nil
+@[simp] def aPairListToI32s : AVal -> List Int
+  | AVal.pair (AVal.int h) t => aI32Wrap h :: aPairListToI32s t
+  | AVal.pair _ t => 0 :: aPairListToI32s t
+  | _ => []
+@[simp] def aI32VecFromList (xs : AVal) : AVal := AVal.i32vec (aPairListToI32s xs)
+@[simp] def aI32VecLen : AVal -> AVal | AVal.i32vec xs => AVal.int xs.length | _ => AVal.nil
+@[simp] def aI32VecRef : AVal -> AVal -> AVal
+  | AVal.i32vec xs, AVal.int i =>
+    let ridx := if i < 0 then i + Int.ofNat xs.length else i
+    if ridx < 0 then AVal.nil
+    else match xs[ridx.toNat]? with
+      | some v => AVal.int (aI32Wrap v)
+      | none => AVal.nil
+  | _, _ => AVal.nil
+@[simp] def aI32VecSet : AVal -> AVal -> AVal -> AVal
+  | AVal.i32vec xs, AVal.int i, AVal.int v =>
+    let ridx := if i < 0 then i + Int.ofNat xs.length else i
+    if ridx < 0 then AVal.i32vec xs else AVal.i32vec (xs.set ridx.toNat (aI32Wrap v))
+  | x, _, _ => x
+@[simp] def aI32VecAdd : AVal -> AVal -> AVal
+  | AVal.i32vec xs, AVal.i32vec ys =>
+    if xs.length != ys.length then AVal.err "pvec-len"
+    else AVal.i32vec (List.zipWith (fun a b => aI32Wrap (a + b)) xs ys)
+  | _, _ => AVal.nil
+@[simp] def aI32VecDot : AVal -> AVal -> AVal
+  | AVal.i32vec xs, AVal.i32vec ys =>
+    if xs.length != ys.length then AVal.err "pvec-len"
+    else AVal.int (List.foldl (fun acc p => acc + aI32Wrap p.1 * aI32Wrap p.2) 0 (xs.zip ys))
+  | _, _ => AVal.nil
+@[simp] def aI32VecSum : AVal -> AVal | AVal.i32vec xs => AVal.int (aSumInts (xs.map aI32Wrap)) | _ => AVal.nil
+@[simp] def aU8VecMake : AVal -> AVal -> AVal
+  | AVal.int n, AVal.int v => if n < 0 then AVal.nil else AVal.u8vec (List.replicate n.toNat (aU8Wrap v))
+  | _, _ => AVal.nil
+@[simp] def aPairListToU8s : AVal -> List Int
+  | AVal.pair (AVal.int h) t => aU8Wrap h :: aPairListToU8s t
+  | AVal.pair _ t => 0 :: aPairListToU8s t
+  | _ => []
+@[simp] def aU8VecFromList (xs : AVal) : AVal := AVal.u8vec (aPairListToU8s xs)
+@[simp] def aU8VecLen : AVal -> AVal | AVal.u8vec xs => AVal.int xs.length | _ => AVal.nil
+@[simp] def aU8VecRef : AVal -> AVal -> AVal
+  | AVal.u8vec xs, AVal.int i =>
+    let ridx := if i < 0 then i + Int.ofNat xs.length else i
+    if ridx < 0 then AVal.nil
+    else match xs[ridx.toNat]? with
+      | some v => AVal.int (aU8Wrap v)
+      | none => AVal.nil
+  | _, _ => AVal.nil
+@[simp] def aU8VecSet : AVal -> AVal -> AVal -> AVal
+  | AVal.u8vec xs, AVal.int i, AVal.int v =>
+    let ridx := if i < 0 then i + Int.ofNat xs.length else i
+    if ridx < 0 then AVal.u8vec xs else AVal.u8vec (xs.set ridx.toNat (aU8Wrap v))
+  | x, _, _ => x
+@[simp] def aU8FindList (target : Int) (idx : Int) : List Int -> Int
+  | [] => -1
+  | x :: xs => if x == target then idx else aU8FindList target (idx + 1) xs
+@[simp] def aU8VecFind : AVal -> AVal -> AVal -> AVal
+  | AVal.u8vec xs, AVal.int ch, AVal.int start =>
+    if start < 0 || start > Int.ofNat xs.length then AVal.err "oob"
+    else AVal.int (aU8FindList (aU8Wrap ch) start (xs.drop start.toNat))
+  | _, _, _ => AVal.nil
+@[simp] def aU8VecSum : AVal -> AVal | AVal.u8vec xs => AVal.int (aSumInts (xs.map aU8Wrap)) | _ => AVal.nil
+@[simp] def aI32VecLenTyped (xs : List Int) : Int := Int.ofNat xs.length
+@[simp] def aI32VecMakeTyped (n v : Int) : List Int := if n < 0 then [] else List.replicate n.toNat (aI32Wrap v)
+@[simp] def aI32VecRefTyped (xs : List Int) (i : Int) : Int :=
+  let ridx := if i < 0 then i + Int.ofNat xs.length else i
+  if ridx < 0 then 0 else aI32Wrap (xs[ridx.toNat]?.getD 0)
+@[simp] def aI32VecSetTyped (xs : List Int) (i v : Int) : List Int :=
+  let ridx := if i < 0 then i + Int.ofNat xs.length else i
+  if ridx < 0 then xs else xs.set ridx.toNat (aI32Wrap v)
+@[simp] def aI32VecAddTyped (xs ys : List Int) : List Int := List.zipWith (fun a b => aI32Wrap (a + b)) xs ys
+@[simp] def aI32VecDotTyped (xs ys : List Int) : Int :=
+  List.foldl (fun acc p => acc + aI32Wrap p.1 * aI32Wrap p.2) 0 (xs.zip ys)
+@[simp] def aI32VecSumTyped (xs : List Int) : Int := aSumInts (xs.map aI32Wrap)
+@[simp] theorem aI32VecLenTyped_set (xs : List Int) (i v : Int) :
+    aI32VecLenTyped (aI32VecSetTyped xs i v) = aI32VecLenTyped xs := by
+  unfold aI32VecLenTyped aI32VecSetTyped; dsimp only; repeat (first | rfl | split | simp)
+@[simp] def aU8VecLenTyped (xs : List Int) : Int := Int.ofNat xs.length
+@[simp] def aU8VecMakeTyped (n v : Int) : List Int := if n < 0 then [] else List.replicate n.toNat (aU8Wrap v)
+@[simp] def aU8VecRefTyped (xs : List Int) (i : Int) : Int :=
+  let ridx := if i < 0 then i + Int.ofNat xs.length else i
+  if ridx < 0 then 0 else aU8Wrap (xs[ridx.toNat]?.getD 0)
+@[simp] def aU8VecSetTyped (xs : List Int) (i v : Int) : List Int :=
+  let ridx := if i < 0 then i + Int.ofNat xs.length else i
+  if ridx < 0 then xs else xs.set ridx.toNat (aU8Wrap v)
+@[simp] theorem aU8VecLenTyped_set (xs : List Int) (i v : Int) :
+    aU8VecLenTyped (aU8VecSetTyped xs i v) = aU8VecLenTyped xs := by
+  unfold aU8VecLenTyped aU8VecSetTyped; dsimp only; repeat (first | rfl | split | simp)
+@[simp] def aU8VecFindTyped (xs : List Int) (ch start : Int) : Int :=
+  if start < 0 || start > Int.ofNat xs.length then -1
+  else aU8FindList (aU8Wrap ch) start (xs.drop start.toNat)
+@[simp] def aF32Cast (x : Float) : Float := x.toFloat32.toFloat
+@[simp] def aF32VecLenTyped (xs : List Float) : Int := Int.ofNat xs.length
+@[simp] def aF32VecMakeTyped (n : Int) (v : Float) : List Float := if n < 0 then [] else List.replicate n.toNat (aF32Cast v)
+@[simp] def aF32VecRefTyped (xs : List Float) (i : Int) : Float :=
+  let ridx := if i < 0 then i + Int.ofNat xs.length else i
+  if ridx < 0 then 0.0 else aF32Cast (xs[ridx.toNat]?.getD 0.0)
+@[simp] def aF32VecSetTyped (xs : List Float) (i : Int) (v : Float) : List Float :=
+  let ridx := if i < 0 then i + Int.ofNat xs.length else i
+  if ridx < 0 then xs else xs.set ridx.toNat (aF32Cast v)
+@[simp] theorem aF32VecLenTyped_set (xs : List Float) (i : Int) (v : Float) :
+    aF32VecLenTyped (aF32VecSetTyped xs i v) = aF32VecLenTyped xs := by
+  unfold aF32VecLenTyped aF32VecSetTyped; dsimp only; repeat (first | rfl | split | simp)
+@[simp] def aF32VecAddTyped (xs ys : List Float) : List Float :=
+  List.zipWith (fun a b => (a.toFloat32 + b.toFloat32).toFloat) xs ys
+@[simp] def aF32VecScaleTyped (xs : List Float) (s : Float) : List Float :=
+  let s32 := s.toFloat32
+  xs.map (fun a => (a.toFloat32 * s32).toFloat)
+@[simp] theorem aF32VecLenTyped_scale (xs : List Float) (s : Float) :
+    aF32VecLenTyped (aF32VecScaleTyped xs s) = aF32VecLenTyped xs := by
+  simp [aF32VecLenTyped, aF32VecScaleTyped]
+@[simp] def aF32VecDotTyped (xs ys : List Float) : Float :=
+  List.foldl (fun acc p => acc + (p.1.toFloat32.toFloat * p.2.toFloat32.toFloat)) 0.0 (xs.zip ys)
+@[simp] def aF32VecSumTyped (xs : List Float) : Float :=
+  xs.foldl (fun acc x => acc + x.toFloat32.toFloat) 0.0
+@[simp] def aAppend : AVal -> AVal -> AVal | AVal.pair h t, b => AVal.pair h (aAppend t b) | _, b => b
+@[simp] def aRevAcc : AVal -> AVal -> AVal | AVal.pair h t, acc => aRevAcc t (AVal.pair h acc) | _, acc => acc
+@[simp] def aReverse (xs : AVal) : AVal := aRevAcc xs AVal.nil
+@[simp] def aLenAcc : AVal -> Int -> Int | AVal.pair _ t, n => aLenAcc t (n + 1) | _, n => n
+-- runtime `length`: pair chain length; vector element count; string byte count; 0 for every other value (incl. typed vectors, maps, atoms)
+@[simp] def aLength : AVal -> AVal | AVal.vec xs => AVal.int xs.length | AVal.str s => AVal.int (Int.ofNat s.utf8ByteSize) | xs => AVal.int (aLenAcc xs 0)
+@[simp] def aNthNat : Nat -> AVal -> AVal
+  | 0, AVal.pair h _ => h
+  | n + 1, AVal.pair _ t => aNthNat n t
+  | _, _ => AVal.nil
+@[simp] def aNth : AVal -> AVal -> AVal
+  | AVal.int i, xs => if i < 0 then AVal.nil else aNthNat i.toNat xs
+  | _, _ => AVal.nil
+@[simp] def aAssoc (k : AVal) : AVal -> AVal
+  | AVal.pair (AVal.pair k' v') rest => if aKeyEq k k' then AVal.pair k' v' else aAssoc k rest
+  | AVal.pair _ rest => aAssoc k rest
+  | _ => AVal.nil
+@[simp] def aMember (x : AVal) : AVal -> AVal
+  | AVal.pair h t => if aKeyEq x h then AVal.pair h t else aMember x t
+  | _ => AVal.nil
+@[simp] def aStrLen : AVal -> AVal | AVal.str s => AVal.int (Int.ofNat s.utf8ByteSize) | _ => AVal.nil
+@[simp] def aStrAppend : AVal -> AVal -> AVal | AVal.str a, AVal.str b => AVal.str (a ++ b) | _, _ => AVal.nil
+-- Runtime interns symbols from strings with ASCII-only case folding (A-Z -> a-z; bytes >= 0x80 untouched).
+@[simp] def aFoldSym (s : String) : String := String.ofList (s.toList.map Char.toLower)
+@[simp] def aSymToStr : AVal -> AVal | AVal.sym s => AVal.str s | AVal.nil => AVal.str "nil" | _ => AVal.nil
+@[simp] def aStrToSym : AVal -> AVal | AVal.str s => AVal.sym (aFoldSym s) | _ => AVal.nil
+@[simp] def aNumToStr : AVal -> AVal | AVal.int n => AVal.str (toString n) | _ => AVal.nil
+@[simp] def aSubstring : AVal -> AVal -> AVal -> AVal
+  | AVal.str s, AVal.int i, AVal.int j =>
+    let bs := s.toUTF8
+    let n := Int.ofNat bs.size
+    let s0 := if i < 0 then i + n else i
+    let s1 := if s0 < 0 then 0 else if s0 > n then n else s0
+    let e0 := if j < 0 then j + n else j
+    let e1 := if e0 < 0 then 0 else if e0 > n then n else e0
+    if e1 <= s1 then AVal.str ""
+    else match String.fromUTF8? (bs.extract s1.toNat e1.toNat) with
+      | some r => AVal.str r
+      | none => aUnmodelled "non-utf8-sub" (AVal.pair (AVal.str s) (AVal.pair (AVal.int i) (AVal.int j)))
+  | _, _, _ => AVal.nil
+@[simp] def aCharCodeAt : AVal -> AVal -> AVal
+  | AVal.str s, AVal.int i =>
+    let bs := s.toUTF8
+    let ridx := if i < 0 then i + Int.ofNat bs.size else i
+    if ridx < 0 then AVal.nil
+    else if h : ridx.toNat < bs.size then AVal.int (Int.ofNat (bs.get ridx.toNat h).toNat)
+    else AVal.nil
+  | _, _ => AVal.nil
+@[simp] def aLen : AVal -> AVal
+  | AVal.str s => AVal.int (Int.ofNat s.utf8ByteSize)
+  | AVal.vec xs => AVal.int xs.length
+  | AVal.i64vec xs => AVal.int xs.length
+  | AVal.f64vec xs => AVal.int xs.length
+  | AVal.f32vec xs => AVal.int xs.length
+  | AVal.i32vec xs => AVal.int xs.length
+  | AVal.u8vec xs => AVal.int xs.length
+  | AVal.map kvs => AVal.int kvs.length
+  | AVal.pair h t => AVal.int (aLenAcc (AVal.pair h t) 0)
+  | AVal.nil => AVal.int 0
+  | _ => AVal.nil
+@[simp] def aAt : AVal -> AVal -> AVal
+  | AVal.vec xs, AVal.int i => aVecRef (AVal.vec xs) (AVal.int i)
+  | AVal.i64vec xs, AVal.int i => aI64VecRef (AVal.i64vec xs) (AVal.int i)
+  | AVal.f64vec xs, AVal.int i => aF64VecRef (AVal.f64vec xs) (AVal.int i)
+  | AVal.f32vec xs, AVal.int i => aF32VecRef (AVal.f32vec xs) (AVal.int i)
+  | AVal.i32vec xs, AVal.int i => aI32VecRef (AVal.i32vec xs) (AVal.int i)
+  | AVal.u8vec xs, AVal.int i => aU8VecRef (AVal.u8vec xs) (AVal.int i)
+  | AVal.str s, AVal.int i => aCharCodeAt (AVal.str s) (AVal.int i)
+  | AVal.pair h t, AVal.int i => aNth (AVal.int i) (AVal.pair h t)
+  | _, _ => AVal.nil
+@[simp] def aPut : AVal -> AVal -> AVal -> AVal
+  | AVal.map kvs, k, v => aMapPut (AVal.map kvs) k v
+  | AVal.vec xs, AVal.int i, v => aVecSet (AVal.vec xs) (AVal.int i) v
+  | AVal.i64vec xs, AVal.int i, v => aI64VecSet (AVal.i64vec xs) (AVal.int i) v
+  | AVal.f64vec xs, AVal.int i, v => aF64VecSet (AVal.f64vec xs) (AVal.int i) v
+  | AVal.f32vec xs, AVal.int i, v => aF32VecSet (AVal.f32vec xs) (AVal.int i) v
+  | AVal.i32vec xs, AVal.int i, v => aI32VecSet (AVal.i32vec xs) (AVal.int i) v
+  | AVal.u8vec xs, AVal.int i, v => aU8VecSet (AVal.u8vec xs) (AVal.int i) v
+  | _, k, v => AVal.map [(k, v)]
+-- Runtime printer (str of compound values). Escapes only \t \n \r " \ inside strings; (quote x) prints as 'x;
+-- vectors nested deeper than 256 print as "..."; typed vectors / maps print as #<kind:N>.
+@[simp] def aEscList : List Char -> List Char
+  | [] => []
+  | c :: t => (if c = '\n' then ['\\', 'n'] else if c = '\t' then ['\\', 't'] else if c = '\r' then ['\\', 'r'] else if c = '"' then ['\\', '"'] else if c = '\\' then ['\\', '\\'] else [c]) ++ aEscList t
+@[simp] def aIsQuoteSym : AVal -> Bool | AVal.sym s => decide (s = "quote") | _ => false
+mutual
+@[simp] def aHasUnprintable : AVal -> Bool
+  | .float _ => true
+  | .err _ => true
+  | .pair a b => aHasUnprintable a || aHasUnprintable b
+  | .vec xs => aHasUnprintableList xs
+  | _ => false
+@[simp] def aHasUnprintableList : List AVal -> Bool
+  | [] => false
+  | x :: xs => aHasUnprintable x || aHasUnprintableList xs
+end
+mutual
+@[simp] def aPrint : AVal -> Nat -> String
+  | .nil, _ => "nil"
+  | .int n, _ => toString n
+  | .float _, _ => "#<float>"
+  | .str s, _ => "\"" ++ String.ofList (aEscList s.toList) ++ "\""
+  | .sym s, _ => s
+  | .pair (.sym "quote") (.pair x .nil), d => "'" ++ aPrint x d
+  | .pair h t, d => "(" ++ aPrint h d ++ aPrintTail t d ++ ")"
+  | .vec xs, d => if d >= 256 then "..." else "#(" ++ aPrintItems xs (d + 1) ++ ")"
+  | .i64vec xs, _ => "#<i64-vec:" ++ toString xs.length ++ ">"
+  | .f64vec xs, _ => "#<f64-vec:" ++ toString xs.length ++ ">"
+  | .f32vec xs, _ => "#<f32-vec:" ++ toString xs.length ++ ">"
+  | .i32vec xs, _ => "#<i32-vec:" ++ toString xs.length ++ ">"
+  | .u8vec xs, _ => "#<u8-vec:" ++ toString xs.length ++ ">"
+  | .map kvs, _ => "#<map:" ++ toString kvs.length ++ ">"
+  | .err _, _ => "#<err>"
+@[simp] def aPrintTail : AVal -> Nat -> String
+  | .nil, _ => ""
+  | .pair h t, d => " " ++ aPrint h d ++ aPrintTail t d
+  | x, d => " . " ++ aPrint x d
+@[simp] def aPrintItems : List AVal -> Nat -> String
+  | [], _ => ""
+  | x :: xs, d => aPrint x d ++ aPrintItemsTail xs d
+@[simp] def aPrintItemsTail : List AVal -> Nat -> String
+  | [], _ => ""
+  | x :: xs, d => " " ++ aPrint x d ++ aPrintItemsTail xs d
+end
+@[simp] def aStr : AVal -> AVal
+  | AVal.str s => AVal.str s
+  | AVal.sym s => AVal.str s
+  | AVal.int n => AVal.str (toString n)
+  | AVal.nil => AVal.str "nil"
+  | v => if aHasUnprintable v then aUnmodelled "str" v else AVal.str (aPrint v 0)
+@[simp] def aSym : AVal -> AVal
+  | AVal.sym s => AVal.sym s
+  | AVal.str s => AVal.sym (aFoldSym s)
+  | _ => AVal.nil
+-- Runtime integer parse (int / string-to-number on strings): skip leading ASCII blanks (9 10 13 32 only),
+-- optional single '+'/'-', then the maximal run of ASCII digits (value 0 if none); trailing text ignored; arbitrary precision.
+@[simp] def aSkipWs : List Char -> List Char
+  | c :: t => if c = ' ' || c = '\n' || c = '\r' || c = '\t' then aSkipWs t else c :: t
+  | [] => []
+@[simp] def aDigitsAcc : List Char -> Int -> Int
+  | c :: t, acc => if 48 <= c.toNat && c.toNat <= 57 then aDigitsAcc t (acc * 10 + Int.ofNat (c.toNat - 48)) else acc
+  | [], acc => acc
+@[simp] def aParseIntChars : List Char -> Int
+  | '-' :: t => - aDigitsAcc t 0
+  | '+' :: t => aDigitsAcc t 0
+  | t => aDigitsAcc t 0
+@[simp] def aInt : AVal -> AVal
+  | AVal.int n => AVal.int n
+  | AVal.str s => AVal.int (aParseIntChars (aSkipWs s.toList))
+  | _ => AVal.nil
+
+def env_put (__xal_var_env : AVal) (__xal_var_k : AVal) (__xal_var_v : AVal) : AVal :=
+  (if aTruth (aSymP __xal_var_k) then (aMapPut __xal_var_env __xal_var_k __xal_var_v) else __xal_var_env)
+
+def env_get (__xal_var_env : AVal) (__xal_var_k : AVal) : AVal :=
+  (if aTruth (aSymP __xal_var_k) then (aMapGet __xal_var_env __xal_var_k) else AVal.nil)
+
+def opt_factor (__xal_var_expr : AVal) : AVal :=
+  (if aTruth (if aTruth (aPairp __xal_var_expr) then (aEq (aCar __xal_var_expr) (AVal.sym "add")) else AVal.nil) then ((fun __xal_var_lhs __xal_var_rhs => (if aTruth (if aTruth (aPairp __xal_var_lhs) then (if aTruth (aEq (aCar __xal_var_lhs) (AVal.sym "mul")) then (if aTruth (aPairp __xal_var_rhs) then (aEq (aCar __xal_var_rhs) (AVal.sym "mul")) else AVal.nil) else AVal.nil) else AVal.nil) then ((fun __xal_var_a1 __xal_var_b __xal_var_a2 __xal_var_c => (if aTruth (aEqual __xal_var_a1 __xal_var_a2) then (aList [(AVal.sym "mul"), __xal_var_a1, (aList [(AVal.sym "add"), __xal_var_b, __xal_var_c])]) else __xal_var_expr)) (aCadr __xal_var_lhs) (aCar (aCddr __xal_var_lhs)) (aCadr __xal_var_rhs) (aCar (aCddr __xal_var_rhs))) else __xal_var_expr)) (aCadr __xal_var_expr) (aCar (aCddr __xal_var_expr))) else __xal_var_expr)
+
+def opt_cancel (__xal_var_expr : AVal) : AVal :=
+  (if aTruth (if aTruth (aPairp __xal_var_expr) then (aEq (aCar __xal_var_expr) (AVal.sym "sub")) else AVal.nil) then ((fun __xal_var_lhs __xal_var_y2 => (if aTruth (if aTruth (aPairp __xal_var_lhs) then (aEq (aCar __xal_var_lhs) (AVal.sym "add")) else AVal.nil) then ((fun __xal_var_x __xal_var_y1 => (if aTruth (aEqual __xal_var_y1 __xal_var_y2) then __xal_var_x else __xal_var_expr)) (aCadr __xal_var_lhs) (aCar (aCddr __xal_var_lhs))) else __xal_var_expr)) (aCadr __xal_var_expr) (aCar (aCddr __xal_var_expr))) else __xal_var_expr)
+
+mutual
+def pure_audit_list (fuel : Nat) (__xal_var_xs : AVal) : AVal :=
+  match fuel with
+  | 0 => AVal.nil
+  | fuel + 1 =>
+    (if aTruth (aNull __xal_var_xs) then aTrue else (if aTruth (aPairp __xal_var_xs) then (if aTruth (pure_audit_expr fuel (aCar __xal_var_xs)) then (pure_audit_list fuel (aCdr __xal_var_xs)) else AVal.nil) else aTrue))
+
+def pure_audit_binds (fuel : Nat) (__xal_var_binds : AVal) : AVal :=
+  match fuel with
+  | 0 => AVal.nil
+  | fuel + 1 =>
+    (if aTruth (aNull __xal_var_binds) then aTrue else (if aTruth (aPairp __xal_var_binds) then (let __xal_var_b := (aCar __xal_var_binds); (if aTruth (if aTruth (if aTruth (aPairp __xal_var_b) then (aPairp (aCdr __xal_var_b)) else AVal.nil) then (pure_audit_expr fuel (aCadr __xal_var_b)) else aTrue) then (pure_audit_binds fuel (aCdr __xal_var_binds)) else AVal.nil)) else aTrue))
+
+def pure_audit_cond (fuel : Nat) (__xal_var_clauses : AVal) : AVal :=
+  match fuel with
+  | 0 => AVal.nil
+  | fuel + 1 =>
+    (if aTruth (aNull __xal_var_clauses) then aTrue else (if aTruth (aPairp __xal_var_clauses) then (if aTruth (pure_audit_list fuel (aCar __xal_var_clauses)) then (pure_audit_cond fuel (aCdr __xal_var_clauses)) else AVal.nil) else aTrue))
+
+def pure_audit_case (fuel : Nat) (__xal_var_clauses : AVal) : AVal :=
+  match fuel with
+  | 0 => AVal.nil
+  | fuel + 1 =>
+    (if aTruth (aNull __xal_var_clauses) then aTrue else (if aTruth (aPairp __xal_var_clauses) then (let __xal_var_cl := (aCar __xal_var_clauses); (if aTruth (if aTruth (aPairp __xal_var_cl) then (pure_audit_list fuel (aCdr __xal_var_cl)) else aTrue) then (pure_audit_case fuel (aCdr __xal_var_clauses)) else AVal.nil)) else aTrue))
+
+def pure_audit_expr (fuel : Nat) (__xal_var_expr : AVal) : AVal :=
+  match fuel with
+  | 0 => AVal.nil
+  | fuel + 1 =>
+    (if aTruth (aNot (aPairp __xal_var_expr)) then aTrue else (let __xal_var_hd := (aCar __xal_var_expr); (if aTruth (aEq __xal_var_hd (AVal.sym "quote")) then aTrue else (if aTruth (aEq __xal_var_hd (AVal.sym "defvar")) then AVal.nil else (if aTruth (aEq __xal_var_hd (AVal.sym "setq")) then AVal.nil else (if aTruth (let __xal_or := (aEq __xal_var_hd (AVal.sym "let")); if aTruth __xal_or then __xal_or else (aEq __xal_var_hd (AVal.sym "let*"))) then (if aTruth (pure_audit_binds fuel (aCadr __xal_var_expr)) then (pure_audit_list fuel (aCddr __xal_var_expr)) else AVal.nil) else (if aTruth (aEq __xal_var_hd (AVal.sym "cond")) then (pure_audit_cond fuel (aCdr __xal_var_expr)) else (if aTruth (aEq __xal_var_hd (AVal.sym "case")) then (if aTruth (pure_audit_expr fuel (aCadr __xal_var_expr)) then (pure_audit_case fuel (aCddr __xal_var_expr)) else AVal.nil) else (pure_audit_list fuel __xal_var_expr)))))))))
+
+def eval_arith (fuel : Nat) (__xal_var_expr : AVal) (__xal_var_env : AVal) : AVal :=
+  match fuel with
+  | 0 => AVal.nil
+  | fuel + 1 =>
+    (if aTruth (aNumP __xal_var_expr) then __xal_var_expr else (if aTruth (aNot (aPairp __xal_var_expr)) then AVal.nil else (let __xal_var_tag := (aCar __xal_var_expr); (if aTruth (aEq __xal_var_tag (AVal.sym "const")) then (aCadr __xal_var_expr) else (if aTruth (aEq __xal_var_tag (AVal.sym "var")) then (env_get __xal_var_env (aCadr __xal_var_expr)) else (if aTruth (aEq __xal_var_tag (AVal.sym "add")) then (aAdd (eval_arith fuel (aCadr __xal_var_expr) __xal_var_env) (eval_arith fuel (aCar (aCddr __xal_var_expr)) __xal_var_env)) else (if aTruth (aEq __xal_var_tag (AVal.sym "sub")) then (aSub (eval_arith fuel (aCadr __xal_var_expr) __xal_var_env) (eval_arith fuel (aCar (aCddr __xal_var_expr)) __xal_var_env)) else (if aTruth (aEq __xal_var_tag (AVal.sym "mul")) then (aMul (eval_arith fuel (aCadr __xal_var_expr) __xal_var_env) (eval_arith fuel (aCar (aCddr __xal_var_expr)) __xal_var_env)) else AVal.nil))))))))
+
+def list_rev_acc (fuel : Nat) (__xal_var_xs : AVal) (__xal_var_acc : AVal) : AVal :=
+  match fuel with
+  | 0 => AVal.nil
+  | fuel + 1 =>
+    (if aTruth (aNull __xal_var_xs) then __xal_var_acc else (list_rev_acc fuel (aCdr __xal_var_xs) (aCons (aCar __xal_var_xs) __xal_var_acc)))
+
+end
+
+def list_rev (fuel : Nat) (__xal_var_xs : AVal) : AVal :=
+  (list_rev_acc fuel __xal_var_xs AVal.nil)
+
+end AlienExtracted

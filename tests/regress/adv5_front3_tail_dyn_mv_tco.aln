@@ -1,0 +1,21 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; FRONT-3 x OPT-2 (merge of the adv-review and audit/air-correctness fixes): a function whose result arity
+;; follows its tail callee forwards every value through tail funcall/apply AND stays a constant-stack tail call
+(def two (x) (values x (fx+ x 1)))
+(def three (x) (values x x x))
+(def pick (c x) (if c (funcall two x) (apply three (list x))))
+(def pickl (c x l) (if c (apply two l) (funcall three x)))
+(def via-apply-rt (l) (apply two l))
+(def via-apply-rt2 (f a l) (apply f a l))
+(def lp (f n) (if (= n 0) 'ok (apply f f (cons (- n 1) nil))))
+(def lpv (f n) (if (= n 0) (values 'done n) (funcall f f (- n 1))))
+(def main () (list
+  (mv-let (a b c) (pick t 1) (list a b c))
+  (mv-let (a b c) (pick nil 2) (list a b c))
+  (mv-let (a b c) (pickl t 3 (list 4)) (list a b c))
+  (mv-let (a b c) (pickl nil 5 nil) (list a b c))
+  (mv-let (a b) (via-apply-rt (list 9)) (list a b))
+  (mv-let (a b c) (via-apply-rt2 (lambda (p q) (values q p 7)) 1 (list 2)) (list a b c))
+  (lp (lambda (g m) (lp g m)) 2000000)
+  (mv-let (a b) (lpv (lambda (g m) (lpv g m)) 2000000) (list a b))
+  (pick t 10)))

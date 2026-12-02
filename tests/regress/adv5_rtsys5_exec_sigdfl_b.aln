@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k
+;; sys-exec children start with SIGPIPE and SIGXFSZ at SIG_DFL (not inherited SIG_IGN): bits 12 and 24 of SigIgn are clear
+(def main () !exec
+  (let ((r (sys-exec (list "/bin/sh" "-c" "v=$(grep SigIgn /proc/self/status | cut -f2); echo $((0x$v & 0x1001000))") "")))
+    (list (nth 0 r) (nth 1 r))))

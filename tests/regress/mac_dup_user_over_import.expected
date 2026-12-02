@@ -1,0 +1,1 @@
+COMPILE-ERROR: local definition of arrow conflicts with imported macro lm/arrow

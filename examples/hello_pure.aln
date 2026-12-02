@@ -1,0 +1,95 @@
+;;; examples/hello_pure.aln -- Pure-by-default Alien v2 showcase
+;;; Showcases: (module)/(import :as), generic (data)/(struct), inline refinements,
+;;; explicit !unique (!vec/!map/!i32-vec) with put/at, scoped (with-arena ...),
+;;; deep match with :when, 8/32-wide packed vecs, persistent HAMT, and bytes-*.
+;;; Run: build/alien --file examples/hello_pure.aln --run demo
+
+(module adt.core
+  (export Option None Some option-p none-p some-p some-val
+          Result Ok Err result-p ok-p err-p ok-val err-msg
+          Box make-box box-p box-val box-with-val
+          unwrap-or score-result)
+  (data (Option a) (None) (Some (val a)))
+  (data (Result ok err) (Ok (val ok)) (Err (msg err)))
+  (struct (Box a) (val a))
+
+  (def unwrap-or ((opt (Option i64)) (fallback i64 (>= fallback 0))) -> (i64 (>= result 0))
+    (match opt
+      (None fallback)
+      ((Some v) :when (> v 0) v)
+      ((Some _) fallback)))
+
+  (def score-result ((opt (Option (Result i64 str)))) -> (i64 (>= result 0))
+    (match opt
+      (None 0)
+      ((Some (Ok n)) :when (> n 10) (* n 2))
+      ((Some (Ok n)) :when (> n 0) n)
+      ((Some (Ok _)) 0)
+      ((Some (Err _msg)) 0))))
+
+(import adt.core :as adt)
+
+(def- clamp-pos ((x i64 (> x 0))) -> (i64 (>= result 0))
+  (if (> x 100) 100 x))
+
+(def- build-unique-index ((i i64) (n i64) (m !map)) -> !map
+  (if (>= i n)
+    m
+    (let* ((k (cat "agent-" (str i)))
+           ((v0 !vec) (vec 0 0))
+           ((v1 !vec) (put v0 0 i))
+           ((v2 !vec) (put v1 1 (* i i))))
+      (build-unique-index (+ i 1) n (put m k v2)))))
+
+(def- bump-i32 ((iv !i32-vec) (i i64) (n i64)) -> !i32-vec
+  (if (>= i n)
+    iv
+    (bump-i32 (put iv i (+ (at iv i) 1)) (+ i 1) n)))
+
+(def- simd-summary ()
+  (let* ((fv (f32-vec-from-list (list (f64 1) (f64 2) (f64 3) (f64 4))))
+         (fv2 (f32-vec-scale fv (f64 2)))
+         (fdot (f64->int (f32-vec-dot fv fv2)))
+         ((iv0 !i32-vec) (i32-vec-make 4 10))
+         ((iv1 !i32-vec) (bump-i32 iv0 0 4))
+         (isum (i32-vec-sum iv1))
+         (uv (u8-vec-from-list '(65 76 73 69 78)))
+         (uidx (u8-vec-find uv 73 0))
+         (usum (u8-vec-sum uv)))
+    (list fdot isum uidx usum)))
+
+(def- stats ((m map) (key str))
+  (let (((v vec) (get m key)))
+    (values (len m) (at v 0) (at v 1))))
+
+(def demo ()
+  (let* ((boxed (adt/make-box (clamp-pos 21)))
+         (opt-hit (adt/Some (adt/Ok (adt/box-val boxed))))
+         (opt-miss (adt/None))
+         (arena-res
+           (with-arena
+             (let* (((m0 !map) (map))
+                    ((m1 !map) (build-unique-index 0 100 m0))
+                    (orig-cnt (len m1))
+                    ((m2 !map) (del m1 "agent-0"))
+                    (s-score (adt/score-result opt-hit))
+                    (s-none (adt/unwrap-or opt-miss 7)))
+               (bind (cnt id sq) (stats m2 "agent-42")
+                 (list orig-cnt cnt id sq s-score s-none)))))
+         (hdr (bytes-concat (list "ALIN" (bytes-u32 1) (bytes-u64 42))))
+         (simd (simd-summary)))
+    (list 'pure-ok
+          (list 'orig-len (nth 0 arena-res)
+                'after-del (nth 1 arena-res)
+                'id (nth 2 arena-res)
+                'sq (nth 3 arena-res))
+          (list 'adt-score (nth 4 arena-res)
+                'adt-none (nth 5 arena-res))
+          (list 'simd-f32-dot (nth 0 simd)
+                'i32-sum (nth 1 simd)
+                'u8-find (nth 2 simd)
+                'u8-sum (nth 3 simd))
+          (list 'bytes-len (len hdr)
+                'magic (sub hdr 0 4)
+                'ver (bytes-u32-at hdr 4)
+                'val (bytes-u64-at hdr 8)))))

@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k
+;; Typed-vector element range, vector length mismatch and f64->int failures report precise messages.
+(def rt-msg (e) (if (and (vecp e) (eq (at e 0) 'err)) (at e 1) e))
+(def main () (!try)
+  (list (rt-msg (xa-try (lambda () (u8-vec-make 2 300))))
+        (rt-msg (xa-try (lambda () (u8-vec-set (u8-vec-make 2 1) 0 300))))
+        (rt-msg (xa-try (lambda () (i32-vec-make 2 4294967296))))
+        (rt-msg (xa-try (lambda () (i32-vec-from-list (list 1 2147483648)))))
+        (rt-msg (xa-try (lambda () (i32-vec-add (i32-vec-make 2 1) (i32-vec-make 3 1)))))
+        (rt-msg (xa-try (lambda () (f64->int (f64/ (f64 1) (f64 0))))))
+        (rt-msg (xa-try (lambda () (f64->int (f64 "1e30")))))
+        (f64->int (f64 "-3.9"))))

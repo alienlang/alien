@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,eval
+(defmacro m (a b) `(list ,@a 0 ,@b))
+(defmacro tl (a) `(list 1 ,@a))
+(defmacro nn () `(list ,@nil 5 ,@'()))
+(def main () (list (m (1 2) (3 4)) (m () ()) (tl ()) (tl (7 8)) (nn)))

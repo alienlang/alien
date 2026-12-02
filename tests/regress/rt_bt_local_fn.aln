@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k
+;; def- helpers still run correctly next to exported functions (backtrace frames for them are checked on stderr by hand).
+(def unrelated-public-fn () 1)
+(def- walk (x (n i64)) (if (fx<= n 0) x (cons 1 (walk x (fx- n 1)))))
+(def main () (list (unrelated-public-fn) (walk 5 3)))

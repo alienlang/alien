@@ -1,0 +1,64 @@
+# Mini-Alien 4-Language Benchmark Specification
+
+All 4 implementations (`mini_alien.aln`, `mini_alien.py`, `mini_alien.c`, `mini_alien.rs`) MUST expose the exact same CLI and produce **100% bit-for-bit identical stdout** on all 4 workloads:
+
+## CLI Interface
+```
+<bin> parse-audit <aln-file>
+<bin> eval-symbolic <bench/workload_eval.aln>
+<bin> parallel-batch <repo-root> <workers>
+<bin> live-codegen <n-funcs> <iters-per-func>
+```
+
+## Exact Output Formats & Semantics
+
+### 1. `parse-audit <aln-file>`
+- Parse all top-level S-expressions (supporting `;...\n` comments, `"..."` strings with `\"`/`\\`/`\n`/`\t`/`\r`, `'x` -> `(quote x)`, `#(...)` vector literals, dotted pairs `(a . b)`, signed arbitrary integers / 64-bit ints, case-insensitive symbols lowercased).
+- Representation-independent AST node count (`count_nodes`):
+  - Atom (`nil`, `t`, symbol, integer, string): `1`
+  - Empty list `()`: `1` (same as `nil`)
+  - Non-empty proper list `(e1 ... ek)`: `1 + sum(count_nodes(e_i))`
+  - Improper dotted list `(e1 ... ek . tail)` (`tail != nil`): `1 + sum(count_nodes(e_i)) + count_nodes(tail)`
+  - Vector `#(e1 ... ek)`: `1 + sum(count_nodes(e_i))`
+- Static audit across all top-level `(defun name (params...) body)` and `(defun-local name (params...) body)`:
+  - Collect `arities[name] = len(params)` and top-level `(defvar name ...)` into `globals`.
+  - Builtins = all 113 Alien builtins:
+    `cons car cdr cadr cddr caar cdar list null not pairp symbolp stringp numberp functionp eq equal append reverse length nth elt assoc member + - * / mod < > <= >= = string-length string-ref substring string-append string-downcase char-code symbol-to-string string-to-symbol string-to-number number-to-string format-sexp parse-lisp format-program print print-err read-file write-file cli-args apply funcall error vec vec-ref vec-set vec-len vecp make-map map-get map-put map-del map-has map-len map-keys mapp bytes-byte bytes-u32 bytes-u64 bytes-concat bytes-patch-u32 bytes-write-file bytes-u32-at bytes-u64-at char-code-at string-eq-at string-find string-join xa-jit-call fx+ fx- fx* fx/ fxmod fx< fx> fx<= fx>= fx= fxand fxor fxxor fxshl fxshr spawn self pidp send recv recv-timeout monitor node-listen node-connect make-pid sys-argv sys-stat sys-mkdir sys-rename sys-unlink sys-time-ns sys-readdir sys-exec`
+  - Special forms (20):
+    `quote if let let* and or cond case lambda progn setq while catch-return return-val values mv-let defun defun-local defvar export`
+  - Walk every defun body with lexical `bound` set (`let` parallel, `let*` sequential, `lambda` params, `mv-let` vars, `quote` skipped, `case` skips key datums and checks branch bodies):
+    - Issue if bare symbol not in `bound | arities | globals | builtins | {t, nil}`.
+    - Issue if head of call is in `bound` (call-local) or in `arities` with wrong arg count or unknown non-special/non-builtin.
+- Print exact line:
+  `AUDIT defuns=<D> forms=<F> nodes=<N> issues=<I>`
+
+### 2. `eval-symbolic <bench/workload_eval.aln>`
+- Parse & evaluate all top-level `defun` forms in `<file>`, then call `(bench-main)` with 0 args.
+- Must support: `defun`, `quote`, `if`, `let`, `let*`, `and`, `or`, `cond`, `lambda`, `progn`, tail-call optimization (50,000-depth self/mutual recursion!), closures, lists, symbols, ints (64-bit), strings, `make-map`/`map-get`/`map-put`/`map-len`, `funcall`, and core arithmetic/list builtins used in `bench/workload_eval.aln`.
+- Print exact line:
+  `EVAL <sexp-formatted-result>`
+
+### 3. `parallel-batch <repo-root> <workers>`
+- Fixed 14-file list repeated 4 times (`56` jobs total):
+  `src/xa_ir_asm.aln`, `src/xa_rt_gc_io.aln`, `src/xa_rt_num.aln`, `src/xa_rt_prims.aln`, `src/xa_rt_actors.aln`, `src/xa_stdlib.aln`, `src/xa_stdlib_embed.aln`, `src/xa_comp_analysis.aln`, `src/xa_comp_expr.aln`, `src/xa_comp_mod.aln`, `tools/xa_cli.aln`, `tools/xa_xao_linker.aln`, `tools/xa_eval_ext.aln`, `tools/xa_self_test.aln`.
+- Dispatch all 56 jobs across `<workers>` true OS-level parallel workers (Alien `spawn`, Python `ProcessPoolExecutor`, C `pthreads`, Rust `std::thread::scope`).
+- Each worker reads the file, parses all S-expressions, counts `(defuns, forms, nodes)` using the exact `count_nodes` rule above.
+- Sum across all 56 jobs and print exact line:
+  `PAR files=56 defuns=<D> forms=<F> nodes=<N>`
+
+### 4. `live-codegen <n-funcs> <iters-per-func>`
+- Default test call: `live-codegen 20 50000`.
+- For each `k` in `0 .. n-funcs - 1`, dynamically generate at runtime a function `gen_fn_<k>(n)` computing:
+  - `acc = k + 7`
+  - `m = k * 7 + 13`, `c = k * 11 + 31`, `d = k + 3`
+  - For `i = 0` to `n - 1`:
+    - If `acc % d == 0`: `acc = (acc * m + c + i * 3) % 1048576`
+    - Else: `acc = (acc * (m + 2) + c + i) % 1048576`
+  - Return `acc`.
+- Compile/load and execute each generated function cleanly using the language's real runtime codegen mechanism:
+  - Alien: `(xa-jit-call forms fn-name (list n))` (in-process W^X JIT)
+  - Python: `exec(src, ns)` + `ns[fn_name](n)`
+  - C: emit C file -> `gcc -O2 -shared -fPIC` -> `dlopen`/`dlsym` -> call -> `dlclose` + unlink
+  - Rust: emit `.rs` cdylib -> `rustc -O --crate-type cdylib` -> `dlopen`/`dlsym` (via tiny `extern "C"` FFI to `libc` `dlopen`) or standalone binary -> call -> unlink!
+- Sum all `n-funcs` returned values into `checksum` and print exact line:
+  `CODEGEN n=<n-funcs> checksum=<checksum>`

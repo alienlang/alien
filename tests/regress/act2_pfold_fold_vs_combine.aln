@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; A combine error at chunk j beats a mapper error in a later chunk; among mapper errors the lowest chunk wins (sequential order of the tree).
+(def mk ((i i64) (n i64) (acc list)) (if (>= i n) (apply vec (reverse acc)) (mk (+ i 1) n (cons i acc))))
+(def go ((n i64) (i i64) (t i64)) !try
+  (xa-try (lambda () (pfold (lambda (x) (if (>= x i) (error (cat "map" (str x))) (+ x 1)))
+                            (lambda (a b) (if (> a t) (error (cat "cmb" (str a))) (+ a b))) 0 (mk 0 n nil)))))
+(def main () !try (list (go 4000 3900 20000) (go 4000 3900 100) (go 4000 100 100000) (go 4000 3999 100000000) (go 640 600 100) (go 640 700 5000)))

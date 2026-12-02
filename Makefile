@@ -1,0 +1,297 @@
+# Alien -- A Lisp: Immutable, Executed Natively
+# Day-to-day toolchain (compile, link, test, fmt, render, eval, native verifier): zero gcc, zero as/ld, zero libc,
+# zero Python. Two stated exceptions: the one-time cold `make bootstrap` needs a C11 compiler + libm, and
+# `make verify` needs python3 + lean (it fails closed without them).
+
+CC ?= cc
+COMPILER ?= build/alien-compiler
+BOOTSTRAP_BIN ?= build/alien-compiler
+BUILD_CACHE_DIR ?= .build_cache
+XAO_CACHE_DIR ?= $(HOME)/.cache/alien-xao
+XAO_WORKERS ?= 4
+NO_CACHE ?= 0
+COMPILER_MODULES := $(addprefix src/xa_,ir_asm.aln rt_gc_io.aln rt_num.aln rt_prims.aln rt_actors.aln stdlib.aln stdlib_embed.aln air.aln air_lower.aln air_rt.aln air_rt_w1_num.aln air_rt_w1_data.aln air_rt_w1_sys.aln air_rt_w2_sb.aln air_rt_w2_par.aln air_opt.aln air_ra.aln be_x64.aln be_a64.aln comp_analysis.aln comp_expr.aln comp_mod.aln)
+
+# Shell helpers for the build/XAO caches (expanded at the top of each cache recipe).
+#  cache_mark DIR FRESH: drop the ownership marker .alien-cache-marker (mode 600 whatever the caller's umask, so
+#     alien-link accepts the cache dir) that `make clean-cache` requires, but only
+#     when the Makefile just created DIR (FRESH=1) or DIR is empty / holds nothing but cache-shaped entries.
+#  cache_store SRC DEST: atomically store DEST (mode 755) plus DEST.sha256; cache_fetch ENTRY DEST TMPL: copy ENTRY
+#     out of the cache only if its content matches ENTRY.sha256 (a corrupted/tampered entry is NOT used).
+CACHE_SH = cache_mark() { _d="$$1"; [ -f "$$_d/.alien-cache-marker" ] && return 0; if [ "$$2" != 1 ]; then for _e in "$$_d"/* "$$_d"/.[!.]*; do [ -e "$$_e" ] || continue; case "$${_e\#\#*/}" in compiler-*|tool-*|.tmp.*) ;; *) return 0;; esac; done; fi; ( umask 077; printf 'alien cache directory created by the Makefile; make clean-cache may delete it\n' > "$$_d/.alien-cache-marker" ) && chmod 600 -- "$$_d/.alien-cache-marker"; return 0; }; \
+cache_store() { ctmp=$$(mktemp "$$cache_dir/.tmp.XXXXXX"); if cp -p -- "$$1" "$$ctmp" && chmod 755 -- "$$ctmp" && mv -f -- "$$ctmp" "$$2"; then ctmp=$$(mktemp "$$cache_dir/.tmp.XXXXXX"); if sha256sum -- "$$2" | cut -d' ' -f1 > "$$ctmp" && mv -f -- "$$ctmp" "$$2.sha256"; then ctmp=""; else rm -f -- "$$ctmp" "$$2.sha256"; ctmp=""; fi; else rm -f -- "$$ctmp"; ctmp=""; fi; return 0; }; \
+cache_fetch() { tmp=$$(mktemp "$$3"); if cp -P -- "$$1" "$$tmp" 2>/dev/null && [ -f "$$1.sha256" ] && [ ! -L "$$1.sha256" ] && [ "$$(cat -- "$$1.sha256" 2>/dev/null)" = "$$(sha256sum -- "$$tmp" | cut -d' ' -f1)" ] && chmod 755 -- "$$tmp" && mv -f -- "$$tmp" "$$2"; then tmp=""; return 0; fi; rm -f -- "$$tmp"; tmp=""; echo "[CACHE] entry $$1 failed its sha256 check (missing/corrupt sidecar); rebuilding" >&2; return 1; }
+
+.PHONY: all check deps compiler compiler-fast tools test fuzz verify examples bench bootstrap assemble air-m2-selftest air-m3-selftest air-m4a-selftest air-m4b-selftest air-m5a-selftest air-m5b-selftest check-deps setup-deps clean clean-cache
+
+all: build/alien-compiler tools
+
+build:
+	@mkdir -p build
+
+# Build Stage-2 self-hosted compiler (verifying exact Stage-2 == Stage-3 fixed point)
+compiler: build/alien-compiler
+
+# Incremental per-module .xao dev build of the 17-module compiler (cross-file macros + .xao cache)
+compiler-fast: build/alien-compiler-fast
+
+build/alien-compiler-fast: $(COMPILER_MODULES) | build build/alien-link
+	@set -eu; \
+	if [ ! -x "$(BOOTSTRAP_BIN)" ]; then \
+		echo "No native bootstrap compiler found; run 'make bootstrap' once on a fresh machine."; \
+		exit 1; \
+	fi; \
+	xao_dir="$(XAO_CACHE_DIR)"; \
+	if [ -L "$$xao_dir" ]; then echo "Refusing symlinked XAO_CACHE_DIR: $$xao_dir" >&2; exit 1; fi; \
+	$(CACHE_SH); \
+	xfresh=0; [ -e "$$xao_dir" ] || xfresh=1; \
+	mkdir -p -m 700 -- "$$xao_dir"; chmod 700 -- "$$xao_dir"; cache_mark "$$xao_dir" "$$xfresh"; \
+	stage=""; tmp=""; \
+	trap '[ -z "$$tmp" ] || rm -f -- "$$tmp"; [ -z "$$stage" ] || rm -rf -- "$$stage"' EXIT; \
+	trap 'exit 1' HUP INT TERM; \
+	stage=$$(mktemp -d); \
+	chmod 700 -- "$$stage"; \
+	for m in $(COMPILER_MODULES); do printf '%s/%s\n' "$(CURDIR)" "$$m"; done > "$$stage/compiler.manifest"; \
+	build/alien-link --manifest "$$stage/compiler.manifest" --out-elf "$$stage/alien-compiler-fast" --compiler "$(BOOTSTRAP_BIN)" --cache-dir "$$xao_dir" --workers "$(XAO_WORKERS)"; \
+	tmp=$$(mktemp build/.cfast.XXXXXX); \
+	cp -p -- "$$stage/alien-compiler-fast" "$$tmp" && chmod 755 -- "$$tmp" && mv -f -- "$$tmp" "$@"; \
+	tmp=""
+
+build/alien-compiler: src/xa_compiler_all.aln | build
+	@if [ ! -x "$(BOOTSTRAP_BIN)" ]; then \
+		echo "No native bootstrap compiler found; run 'make bootstrap' once on a fresh machine."; \
+		exit 1; \
+	fi
+	@set -eu; cache_dir="$(BUILD_CACHE_DIR)"; hit=0; cpath=""; cache_ok=0; src_sha=""; \
+	tmp=""; ctmp=""; stages=""; $(CACHE_SH); \
+	trap '[ -z "$$tmp" ] || rm -f -- "$$tmp"; [ -z "$$ctmp" ] || rm -f -- "$$ctmp"; [ -z "$$stages" ] || rm -rf -- "$$stages"' EXIT; \
+	trap 'exit 1' HUP INT TERM; \
+	if [ "$(NO_CACHE)" = "0" ] && [ -n "$$cache_dir" ] && [ ! -L "$$cache_dir" ]; then \
+		fresh=0; [ -e "$$cache_dir" ] || fresh=1; \
+		if mkdir -p -m 700 -- "$$cache_dir" 2>/dev/null && \
+		   [ -d "$$cache_dir" ] && [ ! -L "$$cache_dir" ] && \
+		   [ "$$(stat -c %u -- "$$cache_dir" 2>/dev/null)" = "$$(id -u)" ] && \
+		   [ "$$(stat -c %a -- "$$cache_dir" 2>/dev/null)" = "700" ]; then \
+			cache_ok=1; cache_mark "$$cache_dir" "$$fresh"; \
+			src_sha=$$(sha256sum -- "$<" | cut -d' ' -f1); \
+			ckey=$$(printf 'compiler-v1\n%s\n%s\n' "$$(sha256sum -- "$(BOOTSTRAP_BIN)" | cut -d' ' -f1)" "$$src_sha" | sha256sum | cut -d' ' -f1); \
+			cpath="$$cache_dir/compiler-$$ckey"; \
+			if [ -f "$$cpath" ] && [ ! -L "$$cpath" ] && [ -x "$$cpath" ] && [ "$$(stat -c %u -- "$$cpath" 2>/dev/null)" = "$$(id -u)" ]; then \
+				if cache_fetch "$$cpath" "$@" build/.cached.XXXXXX; then hit=1; fi; \
+			fi; \
+		fi; \
+	fi; \
+	if [ "$$hit" = "1" ]; then \
+		echo "[CACHE HIT] build/alien-compiler from $$cache_dir (sha256-checked cache entry; fixed point was verified when it was cached; NOT re-verified now; use NO_CACHE=1 to re-verify) ($$(stat -c%s build/alien-compiler) B, sha256=$$(sha256sum build/alien-compiler | cut -c1-16))"; \
+	else \
+		stages=$$(mktemp -d build/.bootstrap.XXXXXX); \
+		"$(BOOTSTRAP_BIN)" --call xa-compile-to-elf-packed --aln-file-arg "$<" --out-elf "$$stages/stage1"; \
+		"$$stages/stage1" --call xa-compile-to-elf-packed --aln-file-arg "$<" --out-elf "$$stages/stage2"; \
+		"$$stages/stage2" --call xa-compile-to-elf-packed --aln-file-arg "$<" --out-elf "$$stages/stage3"; \
+		cmp "$$stages/stage2" "$$stages/stage3"; \
+		if [ "$$cache_ok" = "1" ] && [ -n "$$cpath" ] && \
+		   [ -d "$$cache_dir" ] && [ ! -L "$$cache_dir" ] && \
+		   [ "$$(stat -c %u -- "$$cache_dir" 2>/dev/null)" = "$$(id -u)" ] && \
+		   [ "$$(stat -c %a -- "$$cache_dir" 2>/dev/null)" = "700" ]; then \
+			cache_store "$$stages/stage2" "$$cpath"; \
+			ckey2=$$(printf 'compiler-v1\n%s\n%s\n' "$$(sha256sum -- "$$stages/stage2" | cut -d' ' -f1)" "$$src_sha" | sha256sum | cut -d' ' -f1); \
+			cpath2="$$cache_dir/compiler-$$ckey2"; \
+			if [ "$$cpath2" != "$$cpath" ]; then \
+				cache_store "$$stages/stage2" "$$cpath2"; \
+			fi; \
+		fi; \
+		mv -- "$$stages/stage2" "$@"; \
+		echo "[OK] Fixed point verified: build/alien-compiler ($$(stat -c%s build/alien-compiler) B, sha256=$$(sha256sum build/alien-compiler | cut -c1-16))"; \
+	fi
+
+define compile-native-tool
+set -eu; cache_dir="$(BUILD_CACHE_DIR)"; cpath=""; hit=0; cache_ok=0; \
+tmp=""; ctmp=""; staging=""; $(CACHE_SH); \
+trap '[ -z "$$tmp" ] || rm -f -- "$$tmp"; [ -z "$$ctmp" ] || rm -f -- "$$ctmp"; [ -z "$$staging" ] || rm -rf -- "$$staging"' EXIT; \
+trap 'exit 1' HUP INT TERM; \
+if [ "$(NO_CACHE)" = "0" ] && [ -n "$$cache_dir" ] && [ ! -L "$$cache_dir" ]; then \
+	fresh=0; [ -e "$$cache_dir" ] || fresh=1; \
+	if mkdir -p -m 700 -- "$$cache_dir" 2>/dev/null && \
+	   [ -d "$$cache_dir" ] && [ ! -L "$$cache_dir" ] && \
+	   [ "$$(stat -c %u -- "$$cache_dir" 2>/dev/null)" = "$$(id -u)" ] && \
+	   [ "$$(stat -c %a -- "$$cache_dir" 2>/dev/null)" = "700" ]; then \
+		cache_ok=1; cache_mark "$$cache_dir" "$$fresh"; \
+		ckey=$$(printf 'tool-v1\n%s\n%s\n%s\n' "$$(sha256sum -- "$(COMPILER)" | cut -d' ' -f1)" "$(1)" "$$(sha256sum -- "$<" | cut -d' ' -f1)" | sha256sum | cut -d' ' -f1); \
+		cpath="$$cache_dir/tool-$$ckey"; \
+		if [ -f "$$cpath" ] && [ ! -L "$$cpath" ] && [ -x "$$cpath" ] && [ "$$(stat -c %u -- "$$cpath" 2>/dev/null)" = "$$(id -u)" ]; then \
+			if cache_fetch "$$cpath" "$@" build/.toolc.XXXXXX; then hit=1; fi; \
+		fi; \
+	fi; \
+fi; \
+if [ "$$hit" = "0" ]; then \
+	staging=$$(mktemp -d build/.tool.XXXXXX); \
+	"$(COMPILER)" --call "$(1)" --aln-file-arg "$<" --out-elf "$$staging/tool"; \
+	if [ "$$cache_ok" = "1" ] && [ -n "$$cpath" ] && \
+	   [ -d "$$cache_dir" ] && [ ! -L "$$cache_dir" ] && \
+	   [ "$$(stat -c %u -- "$$cache_dir" 2>/dev/null)" = "$$(id -u)" ] && \
+	   [ "$$(stat -c %a -- "$$cache_dir" 2>/dev/null)" = "700" ]; then \
+		cache_store "$$staging/tool" "$$cpath"; \
+	fi; \
+	mv -- "$$staging/tool" "$@"; \
+fi
+endef
+
+# Build all 12 native Alien tools (self-hosted: no gcc/as/ld/libc/Python)
+tools: build/alien build/alien-link build/alien-eval build/alien-air-eval build/alien-opt build/alien-test build/alien-lean build/alien-verify build/alien-render build/alien-fuzz build/alien-ir-verify build/alien-fmt
+
+build/alien: tools/xa_cli.aln $(COMPILER) | build
+	@$(call compile-native-tool,xa-compile-to-elf-packed)
+
+build/alien-link: tools/xa_xao_linker.aln $(COMPILER) | build
+	@$(call compile-native-tool,xa-compile-to-elf-packed)
+
+build/alien-eval: tools/xa_eval_ext.aln $(COMPILER) | build
+	@$(call compile-native-tool,xa-compile-to-elf-packed)
+
+build/alien-air-eval: tools/xa_air_eval.aln $(COMPILER) | build
+	@$(call compile-native-tool,xa-compile-to-elf-packed)
+
+build/alien-opt: tools/xa_opt.aln $(COMPILER) | build
+	@$(call compile-native-tool,xa-compile-to-elf-packed)
+
+build/alien-test: tools/xa_self_test.aln $(COMPILER) | build
+	@$(call compile-native-tool,xa-compile-to-elf-packed)
+
+build/alien-lean: tools/xa_lean.aln $(COMPILER) | build
+	@$(call compile-native-tool,xa-compile-to-elf-packed)
+
+build/alien-verify: tools/xa_verify.aln $(COMPILER) | build
+	@$(call compile-native-tool,xa-compile-to-elf-packed)
+
+build/alien-render: tools/xa_render.aln $(COMPILER) | build
+	@$(call compile-native-tool,xa-compile-to-elf-packed)
+
+build/alien-fuzz: tools/xa_fuzz.aln $(COMPILER) | build
+	@$(call compile-native-tool,xa-compile-to-elf-packed)
+
+build/alien-ir-verify: tools/xa_ir_verify.aln $(COMPILER) | build
+	@$(call compile-native-tool,xa-compile-to-elf-packed)
+
+build/alien-fmt: tools/xa_fmt.aln $(COMPILER) | build
+	@$(call compile-native-tool,xa-compile-to-elf-packed)
+
+# Keep the generation rule available to native and cold bootstrap builds.
+# An explicit assembly request also checks a newer, independently edited aggregate.
+ifneq ($(filter assemble,$(MAKECMDGOALS)),)
+.PHONY: force-assemble
+src/xa_compiler_all.aln: force-assemble
+endif
+src/xa_compiler_all.aln: $(COMPILER_MODULES) Makefile
+	@set -eu; tmp=$$(mktemp src/.xa_compiler_all.XXXXXX); \
+	trap 'rm -f -- "$$tmp"' EXIT; \
+	trap 'exit 1' HUP INT TERM; \
+	first=1; for module in $(COMPILER_MODULES); do \
+		if [ "$$first" = 0 ]; then printf '\n'; fi; \
+		cat -- "$$module"; first=0; \
+	done > "$$tmp"; \
+	if [ "$$(tail -c 1 "$$tmp" | wc -l)" = 0 ]; then printf '\n' >> "$$tmp"; fi; \
+	chmod 644 "$$tmp"; \
+	if ! cmp -s "$$tmp" "$@"; then mv -fT -- "$$tmp" "$@"; fi
+
+assemble: src/xa_compiler_all.aln
+
+# Regenerate the pre-lowered Alien-S artifact (generated region at the end of src/xa_rt_prims.aln) from the registry with the
+# LIVE frontend, then re-assemble. Run it after any change to the Alien-S registry or frontend; tests/alien_s_selftest.sh
+# fails if the committed artifact is stale. Needs a working $(COMPILER) (the cold bootstrap does not: it reads the committed text).
+.PHONY: lowered
+lowered: | build
+	COMPILER=$(COMPILER) sh tests/alien_s_gen_lowered.sh
+	$(MAKE) assemble
+
+# Same artifact generated by the cold C Stage-0 VM (no native compiler needed; ~0.5 s). `make lowered-check` requires
+# native == C VM == committed.
+.PHONY: lowered-vm lowered-check
+lowered-vm:
+	sh tests/alien_s_gen_lowered.sh --vm
+	$(MAKE) assemble
+
+lowered-check:
+	COMPILER=$(COMPILER) sh tests/alien_s_gen_lowered.sh --check
+
+# Dependency preflight: compiled programs and the compiler need only the Linux kernel; the dev tooling (XAO cache, test
+# runner) also assumes a POSIX sh + coreutils/findutils (sh, find, stat, mkdir, touch, mktemp, timeout, sha256sum, realpath,
+# id, getent, cat/grep/sed/awk/sort). Exceptions: cold bootstrap needs cc; make verify needs python3 + lean. as/ld/objdump, python3, node,
+# gcc, rustc/cargo, lean and make are OPTIONAL; checks needing a missing tool print
+# "[SKIP] <check>: <tool> not found" (never PASS). `make` itself is optional too: on hosts
+# without it run `sh tools/run_tests.sh [-j N] [deps|test|examples|verify|all|fuzz]` (POSIX sh, no python for deps|test|examples|fuzz).
+deps:
+	@sh tools/run_tests.sh deps
+
+# Run the full verification suite + proof-carrying E-Graph, renderer, fuzzer & Lean 4 self-test
+# (the Lean self-test always runs; its live-kernel checks print [SKIP] when lean is missing)
+# deps preflight runs inside run_tests.sh after `all` (no `make -j` race between deps and all)
+test: all
+	@PATH="$$HOME/.local/bin:$$HOME/.local/lean4/bin:$$HOME/.elan/bin:$$PATH" CC="$(CC)" MAKE="$(MAKE)" sh tools/run_tests.sh test
+
+air-m2-selftest: build/alien-compiler build/alien build/alien-air-eval
+	@sh tests/air_m2_selftest.sh
+
+air-m3-selftest: build/alien-compiler build/alien build/alien-air-eval
+	@sh tests/air_m3_selftest.sh
+
+air-m4a-selftest: build/alien-compiler build/alien build/alien-air-eval
+	@sh tests/air_m4a_selftest.sh
+
+air-m4b-selftest: build/alien-compiler build/alien
+	@PATH="$$HOME/.local/bin:$$PATH" sh tests/air_m4b_selftest.sh
+
+air-m5a-selftest: build/alien-compiler build/alien
+	@PATH="$$HOME/.local/bin:$$PATH" sh tests/air_m5a_selftest.sh
+
+air-m5b-selftest: build/alien-compiler build/alien build/alien-link
+	@PATH="$$HOME/.local/bin:$$PATH" sh tests/air_m5b_selftest.sh
+
+# Run the consolidated full verification gate (test + examples + verify, zero duplicate runs)
+check: all
+	@PATH="$$HOME/.local/bin:$$HOME/.local/lean4/bin:$$HOME/.elan/bin:$$PATH" CC="$(CC)" MAKE="$(MAKE)" sh tools/run_tests.sh all
+
+# Run pure-Alien differential fuzzer with Lean 4 oracle
+fuzz: all
+	@PATH="$$HOME/.local/bin:$$HOME/.local/lean4/bin:$$HOME/.elan/bin:$$PATH" sh tools/run_tests.sh fuzz
+
+# Run Lean 4 formal verifiability benchmark (FAILS, exit 1, if lean OR python3 is missing: the proof stages are the point of this target; the proof harness is embedded Python)
+verify: all
+	@sh tools/run_tests.sh deps
+	PATH="$$HOME/.local/bin:$$HOME/.local/lean4/bin:$$HOME/.elan/bin:$$PATH" ./bench/verify/run_verify.sh
+
+# Run 4-language head-to-head benchmark (Alien vs Python vs C vs Rust)
+bench: all
+	@sh tools/run_tests.sh deps
+	./bench/run_bench.sh
+
+# Build and run all pure-Lisp showcase examples
+examples: all
+	@sh tools/run_tests.sh examples
+
+# Cold first-time Stage-0 bootstrap on a fresh Linux x86-64 host. EXCEPTION to the kernel-only rule for the compiler: it needs a C11
+# compiler ($(CC)) + libm once to build bootstrap/stage0_vm.c; after Stage-1 no gcc/as/ld/libc/Python is ever used.
+bootstrap: build src/xa_compiler_all.aln
+	@set -eu; s0d=$$(mktemp -d build/.stage0.XXXXXX); \
+	trap 'rm -rf -- "$$s0d"' EXIT; trap 'exit 1' HUP INT TERM; \
+	PATH="$$HOME/.local/bin:$$PATH" $(CC) -O2 -std=c11 -Wall -Wextra -o "$$s0d/stage0_vm" bootstrap/stage0_vm.c -lm; \
+	"$$s0d/stage0_vm" --bootstrap src/xa_compiler_all.aln build/alien-compiler
+	$(MAKE) COMPILER=build/alien-compiler tools
+
+# Check or install optional dev/test/verify/bench host dependencies (supports rootless ~/.local)
+check-deps:
+	./scripts/setup-deps.sh --check
+
+setup-deps:
+	./scripts/setup-deps.sh
+
+clean:
+	rm -rf build .xao_cache
+
+clean-cache:
+	@set -u; for d in "$(BUILD_CACHE_DIR)" "$(XAO_CACHE_DIR)"; do \
+		if [ -z "$$d" ] || [ "$$d" = "/" ] || [ "$$d" = "$$HOME" ]; then echo "[clean-cache] refusing unsafe cache dir '$$d'" >&2; continue; fi; \
+		[ -e "$$d" ] || continue; \
+		if [ -L "$$d" ] || [ ! -d "$$d" ]; then echo "[clean-cache] refusing '$$d': not a plain directory" >&2; continue; fi; \
+		if [ -f "$$d/.alien-cache-marker" ] && [ ! -L "$$d/.alien-cache-marker" ]; then rm -rf -- "$$d"; echo "[clean-cache] removed $$d"; \
+		else echo "[clean-cache] refusing '$$d': no .alien-cache-marker (the Makefile did not create it); remove it manually if it is really a cache" >&2; fi; \
+	done

@@ -1,0 +1,14 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; a function with a declared single return type (-> any, -> T) truncates a multi-value result to ONE value in every mode; (values ...) keeps them
+(def f-any ((g any)) -> any (funcall g))
+(def f-i64 ((g any)) -> i64 (funcall g))
+(def f-vals ((g any)) -> (values i64 i64) (funcall g))
+(def f-none ((g any)) (funcall g))
+(def f-body ((g any)) -> any (values 1 2))
+(def mk () (lambda () (values 1 2)))
+(def main ()
+  (list (mv-let (a b) (f-any (mk)) (list a b))
+        (mv-let (a b) (f-i64 (mk)) (list a b))
+        (mv-let (a b) (f-vals (mk)) (list a b))
+        (mv-let (a b) (f-none (mk)) (list a b))
+        (mv-let (a b) (f-body (mk)) (list a b))))

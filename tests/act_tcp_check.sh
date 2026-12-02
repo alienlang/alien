@@ -1,0 +1,295 @@
+#!/bin/sh
+# act_tcp_check.sh -- raw-socket checks for the TCP actor transport (needs python3 and a built build/alien-compiler).
+#   1. wire tag 1 (int) outside the 61-bit fixnum range [-2^60, 2^60-1] is rejected like any malformed frame
+#      (boundary values are delivered unchanged, out-of-range values close the connection).
+#   2. remote mailbox backpressure: a peer flooding a listener whose actor does not receive keeps the listener's RSS
+#      bounded (per-connection cap xa-rt-act-remote-conn-max = 16 MiB of queued remote messages; 256 MiB process-wide).
+#   3. no head-of-line blocking: one connection pinning its per-connection budget on an actor that never receives does
+#      not delay a second connection's message to a healthy actor.
+#   4. no accounting leak: ~1.5 GiB (several times the global cap) of 1 MiB frames through a consuming receiver all
+#      arrive, interleaved with frames to a dead pid and to an actor that exits early (their reservations are released).
+#   5. per-connection accounting survives 260 closed connections that left undelivered bytes (slot generations: a slot is
+#      reusable once its connection is gone), so a later flooding connection still cannot starve a quiet one.
+#   6. fair outer cap: 20 flooding connections that fill the 256 MiB process-wide cap do not starve a quiet peer's small
+#      message (a connection holding under 256 KiB is always admitted).
+#   7. abandoned blocked readers are bounded: 150 connections whose reader is blocked on backpressure behind unread data and
+#      whose peer is gone are closed after the 30 s no-progress timeout, freeing their threads and handshake budget.
+#   8. total queued remote bytes are hard-bounded even with orphans: 2000 connections that each queue 64 small frames (256 KiB
+#      charged) on an actor that never receives and then close would grow the listener without limit (~500 MiB); the process-wide
+#      cap plus the shared 32 MiB small-connection pool keeps max RSS under 340 MiB (stated bound 288 MiB + runtime); the
+#      refused/closed late connections are expected.
+#   Scenarios 5..8 run in the background alongside 1..4 (their servers/clients use their own ports).
+# Usage: sh tests/act_tcp_check.sh [work-dir]    (loopback, random high ports; run from the repository root)
+set -eu
+W="${1:-build/act_tcp_check}"; mkdir -p "$W"
+COMP="${COMPILER:-build/alien-compiler}"
+export ALIEN_NODE_COOKIE="${ALIEN_NODE_COOKIE:-0123456789abcdef0123456789abcdef}"
+cat > "$W/srv.aln" <<'AL'
+(def loop ((i i64)) (!actors !io)
+  (let ((m (recv-timeout 2500)))
+    (if m (progn (print (list 'got m)) (loop (+ i 1))) 'done)))
+(def main ((port i64)) (!actors !net !io)
+  (node-listen 1 port)
+  (loop 0))
+AL
+cat > "$W/slow.aln" <<'AL'
+(def spin ((until i64)) !io (if (> (sys-time-ns) until) 0 (spin until)))
+(def main ((port i64)) (!actors !net !io)
+  (node-listen 1 port)
+  (let* ((_ (spin (+ (sys-time-ns) 6000000000)))) 'done))
+AL
+cat > "$W/cl.py" <<'PY'
+import socket,struct,hmac,hashlib,os,sys
+def hs(port,cookie=os.environ['ALIEN_NODE_COOKIE'].encode()):
+    s=socket.create_connection(('127.0.0.1',port),timeout=8)
+    g=b''
+    while len(g)<40:
+        d=s.recv(40-len(g))
+        if not d: raise Exception('eof')
+        g+=d
+    assert g[:8]==b'ALNODE02'
+    ns=g[8:]; nc=os.urandom(32)
+    s.sendall(nc+hmac.new(cookie,b'ALNODE-C'+ns+nc,hashlib.sha256).digest())
+    r=b''
+    while len(r)<32:
+        d=s.recv(32-len(r))
+        if not d: raise Exception('eof2')
+        r+=d
+    assert r==hmac.new(cookie,b'ALNODE-S'+nc+ns,hashlib.sha256).digest()
+    return s
+PID=(1<<32)|1
+def frame(payload): return struct.pack('<IQ',len(payload),PID)+payload
+PY
+cat > "$W/ints.py" <<'PY'
+import sys,struct,socket
+sys.path.insert(0,sys.argv[2]); from cl import hs,frame
+port=int(sys.argv[1])
+for v in [int(x) for x in sys.argv[3:]]:
+    s=hs(port); s.sendall(frame(b'\x01'+struct.pack('<q',v))); s.settimeout(1.2)
+    try: st='closed' if s.recv(10)==b'' else 'open'
+    except socket.timeout: st='open'
+    except OSError: st='closed'
+    print(v,st); s.close()
+PY
+cat > "$W/flood.py" <<'PY'
+import sys,struct,time
+sys.path.insert(0,sys.argv[2]); from cl import hs,frame
+s=hs(int(sys.argv[1])); one=frame(b'\x01'+struct.pack('<q',1)); n=0
+try:
+    for k in range(3000): s.sendall(one*1000); n+=1000
+except Exception as e: print('send stopped after',n,'frames:',e)
+PY
+"$COMP" --call xa-compile-to-elf-packed --aln-file-arg "$W/srv.aln" --out-elf "$W/srv" >/dev/null
+"$COMP" --call xa-compile-to-elf-packed --aln-file-arg "$W/slow.aln" --out-elf "$W/slow" >/dev/null
+fail=0
+# --- 5..7 (started now, collected at the end): slot generations, fair outer cap, abandoned blocked readers ---
+cat > "$W/hol2.aln" <<'AL'
+(def spin ((until i64)) !io (if (> (sys-time-ns) until) 0 (spin until)))
+(def b ((p pid)) (!actors !io) (let ((m (recv-timeout 16000))) (print (list 'B-got (if m (len (cdr m)) 'none)))))
+(def main ((port i64)) (!actors !net !io)
+  (node-listen 1 port)
+  (let* ((bp (spawn b (list (self)))) (_2 (spin (+ (sys-time-ns) 17000000000)))) 'done))
+AL
+cat > "$W/long.aln" <<'AL'
+(def spin ((until i64)) !io (if (> (sys-time-ns) until) 0 (spin until)))
+(def main ((port i64)) (!actors !net !io)
+  (node-listen 1 port)
+  (spin (+ (sys-time-ns) 60000000000)))
+AL
+cat > "$W/slot0.py" <<'PY'
+import sys,struct,time
+sys.path.insert(0,sys.argv[2]); from cl import hs
+port=int(sys.argv[1])
+def fr(pid,p): return struct.pack('<IQ',len(p),pid)+p
+small=b'\x03'+struct.pack('<I',10)+b'a'*10
+for i in range(260):
+    s=hs(port); s.sendall(fr((1<<32)|1,small)); time.sleep(0.002); s.close()
+time.sleep(0.5)
+s1=hs(port); s1.settimeout(3)
+fb=fr((1<<32)|1,b'\x03'+struct.pack('<I',1<<20)+b'a'*(1<<20))
+try:
+    for i in range(60): s1.sendall(fb)
+except Exception as e: print('conn1 blocked after',i,'MiB')
+s2=hs(port)
+s2.sendall(fr((1<<32)|2,b'\x03'+struct.pack('<I',1<<20)+b'z'*(1<<20)))
+time.sleep(6)
+PY
+cat > "$W/outer.py" <<'PY'
+import sys,struct,time,threading
+sys.path.insert(0,sys.argv[2]); from cl import hs
+port=int(sys.argv[1])
+def fr(pid,p): return struct.pack('<IQ',len(p),pid)+p
+fb=fr((1<<32)|1,b'\x03'+struct.pack('<I',(1<<24)-64)+b'a'*((1<<24)-64))
+def hog():
+    s=hs(port); s.settimeout(4)
+    try:
+        for i in range(4): s.sendall(fb)
+    except Exception: pass
+ts=[threading.Thread(target=hog) for _ in range(20)]
+for t in ts: t.start()
+for t in ts: t.join()
+s2=hs(port)
+s2.sendall(fr((1<<32)|2,b'\x03'+struct.pack('<I',1000)+b'z'*1000))
+time.sleep(8)
+PY
+cat > "$W/aband.py" <<'PY'
+import sys,struct,time,os
+sys.path.insert(0,sys.argv[2]); from cl import hs
+port=int(sys.argv[1]); pd='/proc/'+sys.argv[3]
+def fr(pid,p): return struct.pack('<IQ',len(p),pid)+p
+f=fr((1<<32)|1,b'\x03'+struct.pack('<I',(1<<24)-64)+b'a'*((1<<24)-64))
+for i in range(150):
+    try: s=hs(port)
+    except Exception: continue
+    s.settimeout(0.1)
+    try: s.sendall(f); s.sendall(f[:5000000])
+    except Exception: pass
+    s.close()
+print('threads after abandon',len(os.listdir(pd+'/task')),flush=True)
+time.sleep(35)
+print('threads after 35s',len(os.listdir(pd+'/task')),flush=True)
+try: hs(port).close(); print('handshake after timeout: OK')
+except Exception as e: print('handshake after timeout FAILED',e)
+PY
+cat > "$W/stale.aln" <<'AL'
+(def spin ((until i64)) !io (if (> (sys-time-ns) until) 0 (spin until)))
+(def main ((port i64)) (!actors !net !io)
+  (node-listen 1 port)
+  (spin (+ (sys-time-ns) 20000000000))
+  'done)
+AL
+cat > "$W/stale.py" <<'PY'
+import sys,struct,time
+sys.path.insert(0,sys.argv[2]); from cl import hs,frame
+port=int(sys.argv[1]); one=frame(b'\x01'+struct.pack('<q',1)); ok=0
+for i in range(2000):
+    try: s=hs(port); s.sendall(one*64); ok+=1
+    except Exception: time.sleep(0.01); continue
+    time.sleep(0.003); s.close()
+print('accepted',ok)
+PY
+"$COMP" --call xa-compile-to-elf-packed --aln-file-arg "$W/stale.aln" --out-elf "$W/stale" >/dev/null
+"$COMP" --call xa-compile-to-elf-packed --aln-file-arg "$W/hol2.aln" --out-elf "$W/hol2" >/dev/null
+"$COMP" --call xa-compile-to-elf-packed --aln-file-arg "$W/long.aln" --out-elf "$W/long" >/dev/null
+PA=$((21000 + $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 5000)); PB=$((PA + 5000)); PC=$((PA + 10000))
+"$W/hol2" --call main --args "($PA)" > "$W/slot0.out" 2>&1 &
+SPA=$!
+"$W/hol2" --call main --args "($PB)" > "$W/outer.out" 2>&1 &
+SPB=$!
+"$W/long" --call main --args "($PC)" > "$W/long.out" 2>&1 &
+SPC=$!
+PD=$((PA + 3000))
+/usr/bin/time -v "$W/stale" --call main --args "($PD)" > "$W/stale.out" 2>&1 &
+SPD=$!
+sleep 0.7
+( python3 -I "$W/stale.py" "$PD" "$W" > "$W/stale.cl" 2>&1 || true ) &
+CLD=$!
+( python3 -I "$W/slot0.py" "$PA" "$W" > "$W/slot0.cl" 2>&1 || true ) &
+CLA=$!
+( python3 -I "$W/outer.py" "$PB" "$W" > "$W/outer.cl" 2>&1 || true ) &
+CLB=$!
+( python3 -I "$W/aband.py" "$PC" "$W" "$SPC" > "$W/aband.cl" 2>&1 || true ) &
+CLC=$!
+P=$((21000 + $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 15000))
+"$W/srv" --call main --args "($P)" > "$W/srv.out" 2>&1 &
+SP=$!
+sleep 0.5
+python3 -I "$W/ints.py" "$P" "$W" 5 -7 1152921504606846975 -1152921504606846976 \
+  1152921504606846976 -1152921504606846977 4611686018427387904 9223372036854775807 > "$W/ints.out"
+wait $SP || true
+for v in 5 -7 1152921504606846975 -1152921504606846976; do
+  grep -q "^(got (ok \. $v))\$" "$W/srv.out" || { echo "FAIL: in-range int $v not delivered"; fail=1; }
+done
+for v in 1152921504606846976 -1152921504606846977 4611686018427387904 9223372036854775807; do
+  grep -q "^$v closed\$" "$W/ints.out" || { echo "FAIL: out-of-range int $v not rejected"; fail=1; }
+  grep -q "(got (ok \. [-0-9]*))" "$W/srv.out" && [ "$(grep -c '^(got' "$W/srv.out")" -ne 4 ] && { echo "FAIL: extra message delivered"; fail=1; }
+done
+P=$((21000 + $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 15000))
+/usr/bin/time -v "$W/slow" --call main --args "($P)" > "$W/slow.out" 2>&1 &
+SP=$!
+sleep 0.5
+python3 -I "$W/flood.py" "$P" "$W" || true
+wait $SP || true
+rss=$(sed -n 's/.*Maximum resident set size (kbytes): //p' "$W/slow.out")
+echo "flooded listener max RSS: ${rss} KiB"
+[ "${rss:-999999999}" -lt 80000 ] || { echo "FAIL: listener RSS not bounded by the remote backpressure cap"; fail=1; }
+# --- 3. head-of-line blocking: connection 1 floods the busy main actor (never receives), connection 2 sends 2 MiB to actor B ---
+cat > "$W/hol.aln" <<'AL'
+(def spin ((until i64)) !io (if (> (sys-time-ns) until) 0 (spin until)))
+(def b ((p pid)) (!actors !io) (let ((m (recv-timeout 12000))) (print (list 'B-got (len (cdr m))))))
+(def main ((port i64)) (!actors !net !io)
+  (node-listen 1 port)
+  (let* ((bp (spawn b (list (self)))) (_2 (spin (+ (sys-time-ns) 9000000000)))) 'done))
+AL
+cat > "$W/hol.py" <<'PY'
+import sys,struct,time
+sys.path.insert(0,sys.argv[2]); from cl import hs
+port=int(sys.argv[1])
+def fr(pid,p): return struct.pack('<IQ',len(p),pid)+p
+s1=hs(port); s1.settimeout(3)
+body=b'\x03'+struct.pack('<I',1<<20)+b'a'*(1<<20)
+try:
+    for i in range(100): s1.sendall(fr((1<<32)|1,body))
+except Exception as e: print('conn1 blocked after',i,'MiB')
+s2=hs(port)
+s2.sendall(fr((1<<32)|2,b'\x03'+struct.pack('<I',2<<20)+b'z'*(2<<20)))
+time.sleep(3)
+PY
+"$COMP" --call xa-compile-to-elf-packed --aln-file-arg "$W/hol.aln" --out-elf "$W/hol" >/dev/null
+P=$((21000 + $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 15000))
+"$W/hol" --call main --args "($P)" > "$W/hol.out" 2>&1 &
+SP=$!
+sleep 0.5
+python3 -I "$W/hol.py" "$P" "$W" > "$W/hol.cl" 2>&1 || true
+kill $SP 2>/dev/null || true
+wait $SP 2>/dev/null || true
+grep -q "conn1 blocked" "$W/hol.cl" || { echo "FAIL: connection 1 was never back-pressured"; fail=1; }
+grep -q "^(b-got 2097152)\$" "$W/hol.out" || { echo "FAIL: head-of-line blocking: B did not get its message (hol.out: $(head -c 200 "$W/hol.out"))"; fail=1; }
+# --- 4. accounting leak: 1500 x 1 MiB to a consuming receiver, mixed with frames to a dead pid and an exited actor ---
+cat > "$W/leak.aln" <<'AL'
+(def early ((p pid)) (!actors) (recv-timeout 3000))
+(def count ((n i64)) (!actors !io)
+  (let ((m (recv-timeout 4000))) (if m (count (+ n 1)) n)))
+(def main ((port i64)) (!actors !net !io)
+  (node-listen 1 port)
+  (let* ((e (spawn early (list (self)))) (n (count 0))) (print (list 'count n))))
+AL
+cat > "$W/leak.py" <<'PY'
+import sys,struct,time,threading
+sys.path.insert(0,sys.argv[2]); from cl import hs
+port=int(sys.argv[1])
+def fr(pid,p): return struct.pack('<IQ',len(p),pid)+p
+body=b'\x03'+struct.pack('<I',1<<20)+b'q'*(1<<20)
+def run(pid,n):
+    s=hs(port)
+    for i in range(n): s.sendall(fr(pid,body))
+ts=[threading.Thread(target=run,args=((1<<32)|1,500)) for _ in range(3)]
+ts.append(threading.Thread(target=run,args=((1<<32)|999,200)))
+for t in ts: t.start()
+time.sleep(0.3)
+ts.append(threading.Thread(target=run,args=((1<<32)|2,100))); ts[-1].start()
+for t in ts: t.join()
+PY
+"$COMP" --call xa-compile-to-elf-packed --aln-file-arg "$W/leak.aln" --out-elf "$W/leak" >/dev/null
+P=$((21000 + $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 15000))
+"$W/leak" --call main --args "($P)" > "$W/leak.out" 2>&1 &
+SP=$!
+sleep 0.5
+python3 -I "$W/leak.py" "$P" "$W" > "$W/leak.cl" 2>&1 || true
+wait $SP || true
+grep -q "^(count 1500)\$" "$W/leak.out" || { echo "FAIL: accounting leak or lost messages (leak.out: $(head -c 200 "$W/leak.out"))"; fail=1; }
+wait $CLA $CLB $CLC $CLD || true
+kill $SPC 2>/dev/null || true
+wait $SPA $SPB $SPC 2>/dev/null || true
+wait $SPD || true
+grep -q "conn1 blocked" "$W/slot0.cl" || { echo "FAIL: slot scenario: connection 1 was never back-pressured"; fail=1; }
+grep -q "^(b-got 1048576)\$" "$W/slot0.out" || { echo "FAIL: pinned slots starve a new connection (slot0.out: $(head -c 200 "$W/slot0.out"))"; fail=1; }
+grep -q "^(b-got 1000)\$" "$W/outer.out" || { echo "FAIL: outer cap head-of-line blocking (outer.out: $(head -c 200 "$W/outer.out"))"; fail=1; }
+grep -q "^handshake after timeout: OK\$" "$W/aband.cl" || { echo "FAIL: abandoned readers exhaust the connection budget (aband.cl: $(tr '\n' ' ' < "$W/aband.cl" | head -c 300))"; fail=1; }
+at=$(sed -n 's/^threads after 35s //p' "$W/aband.cl")
+[ "${at:-9999}" -lt 30 ] || { echo "FAIL: abandoned reader threads not released ($at left)"; fail=1; }
+srss=$(sed -n 's/.*Maximum resident set size (kbytes): //p' "$W/stale.out")
+echo "stale-orphan listener max RSS: ${srss} KiB"
+[ "${srss:-999999999}" -lt 348160 ] || { echo "FAIL: orphaned remote bytes not hard-bounded (RSS ${srss} KiB, $(cat "$W/stale.cl" 2>/dev/null))"; fail=1; }
+[ $fail -eq 0 ] && echo "act_tcp_check: PASS"
+exit $fail

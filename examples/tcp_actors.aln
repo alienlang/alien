@@ -1,0 +1,62 @@
+;;; examples/tcp_actors.aln -- Two local processes exchange typed ADT messages over authenticated TCP.
+;;; Run: build/alien --file examples/tcp_actors.aln --out-elf build/ex_tcp_actors
+;;;      ALIEN_NODE_COOKIE="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')" build/ex_tcp_actors --call demo
+
+(data TcpMsg
+  (TcpReq (n any) (values vec))
+  (TcpOk (tag sym) (doubled any) (count i64)))
+
+;; Pure 0-tag helpers
+(def- valid-tcp-req-p (n vals) -> bool
+  (and (numberp n) (not (f64p n)) (vecp vals)))
+
+(def- build-tcp-reply (n (vals vec))
+  (TcpOk 'tcp-actors-ok (* n 2) (len vals)))
+
+;; TCP / Actor shell functions
+(def run-server ((server-port i64) (client-port i64)) (!actors !net)
+  (node-listen 1 server-port)
+  (recv-match
+    ((TcpReq n vals) :when (valid-tcp-req-p n vals)
+     (node-connect 2 "127.0.0.1" client-port)
+     (send (make-pid 2 1) (build-tcp-reply n vals)))
+    (_ (error "Invalid actor request"))
+    ((:after 2000) (error "Actor server timed out"))))
+
+(def run-client ((server-port i64)) (!actors !net)
+  (node-connect 1 "127.0.0.1" server-port)
+  (send (make-pid 1 1)
+    (TcpReq 1000000000000000000000000000000 #(10 20 30 40)))
+  (recv-match
+    ((TcpOk tag doubled count) :when (eq tag 'tcp-actors-ok)
+     (list tag doubled count))
+    ((:after 2000)
+     (error "Actor client timed out"))))
+
+(def spawn-server ((parent pid) (program str) (server-port i64) (client-port i64)) (!actors !exec)
+  (send parent
+    (sys-exec
+      (list program "--call" "run-server" "--args"
+        (cat "(" (str server-port) " " (str client-port) ")"))
+      "")))
+
+(def demo () (!io !net !exec !actors)
+  (let* ((now (sys-time-ns))
+         (server-port (+ 22000 (mod (/ now 1000) 10000)))
+         (client-port (+ server-port 1))
+         (_ (node-listen 2 client-port))
+         (parent (self))
+         (program (car (sys-argv)))
+         (_worker (spawn spawn-server (list parent program server-port client-port)))
+         (early-exit
+           (recv-match
+             ((list rc _out _err) (error (cat "Actor server exited early with code " (str rc))))
+             ((:after 200) nil)))
+         (result (if early-exit early-exit (run-client server-port)))
+         (server-rc
+           (recv-match
+             ((list rc _out _err) rc)
+             ((:after 2000) -1))))
+    (if (and (pairp result) (eq (car result) 'tcp-actors-ok) (= server-rc 0))
+      result
+      (error "Actor exchange did not complete"))))
