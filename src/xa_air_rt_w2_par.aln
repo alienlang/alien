@@ -2214,10 +2214,13 @@
             (progn
               (call-void "rt_w2p_tc_lock_clr" 12)
               (call-void "rt_spin_unlock" lock_addr)))
-          (let ((err_msg val (call "rt_w2p_pool_dec_out" err_enc 0)))
-            (if (== (and (val->i64 err_msg) 7) 2)
-              (call-void "rt_fatal_str" err_msg)
-              (call-void "rt_fatal_str" (call "rt_b_format_sexp" err_msg)))))))
+          (let* ((err_msg val (call "rt_w2p_pool_dec_out" err_enc 0))
+                 (emsg val (if (== (and (val->i64 err_msg) 7) 2)
+                             err_msg
+                             (call "rt_b_format_sexp" err_msg)))
+                 (av ptr (alloca 8)))
+            (store val av 0 emsg)
+            (call-void "rt_b_error" 1 av)))))
 
     ;; Prepare L0 job (inline static buffer for n <= 126, else mmap)
     (routine "rt_w2p_pool_prep_job" ((kind i64) (n i64) (lock_to_unlk i64)) -> (i64)
@@ -3263,8 +3266,9 @@
           (if (== st 0)
             (ret (load val (i64->ptr (- w 5)) 8)))
           (if (== st 2)
-            (progn
-              (call-void "rt_fatal_str" (load val (i64->ptr (- w 5)) 8))
+            (let ((av ptr (alloca 8)))
+              (store val av 0 (load val (i64->ptr (- w 5)) 8))
+              (call-void "rt_b_error" 1 av)
               (ret (nil))))
           (if (== st 1)
             (let* ((th val (load val (i64->ptr (- w 5)) 8))
@@ -3308,8 +3312,10 @@
                                           rv
                                           (call "rt_b_format_sexp" rv))))
                           (call "rt_w2p_fut_cache_and_free" fut emsg blk 1)
-                          (call-void "rt_fatal_str" emsg)
-                          (ret (nil))))
+                          (let ((av ptr (alloca 8)))
+                            (store val av 0 emsg)
+                            (call-void "rt_b_error" 1 av)
+                            (ret (nil)))))
                       (tailcall "rt_w2p_fut_cache_and_free" fut rv blk 0))))))
             (while (== 1 1)
               (set! bst (load-acq i64 (i64->ptr blk) 0))
@@ -3326,8 +3332,10 @@
                                  err_msg
                                  (call "rt_b_format_sexp" err_msg))))
                 (call "rt_w2p_fut_cache_and_free" fut emsg blk 1)
-                (call-void "rt_fatal_str" emsg)
-                (ret (nil))))))))
+                (let ((av ptr (alloca 8)))
+                  (store val av 0 emsg)
+                  (call-void "rt_b_error" 1 av)
+                  (ret (nil)))))))))
    ))
 
 ;;; ----------------------------------------------------------------------------

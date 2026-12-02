@@ -2001,10 +2001,10 @@
 (def xa-check-jit-export-uniq (mod)
   (let ((_ok (xa-jit-export-uniq-loop (xa-export-names-for mod) (xa-cmod-utbl mod)))) mod))
 
-;; Emit `(name-ptr, closure-ptr, arity)` triples for the runtime `xa_exports_table` terminated by three zero qwords.
-(def xa-emit-data-exports (names mod acc)
+;; Emit `(name-ptr, closure-ptr, arity)` triples for `xa_exports_table` without a trailing terminator.
+(def xa-emit-data-exports-body (names mod acc)
   (if (null names)
-    (xa-emit-exports-term-onto acc)
+    acc
     (let* ((fname (car names))
            (frec (cdr (xa-sb-get fname (xa-cmod-xcmfuns mod))))
            (fid (car frec))
@@ -2015,7 +2015,10 @@
         (quad-label elbl)
         (quad-label clbl)
         (quad-data arity)
-        (xa-emit-data-exports (cdr names) mod)))))
+        (xa-emit-data-exports-body (cdr names) mod)))))
+
+(def xa-emit-data-exports (names mod acc)
+  (xa-emit-exports-term-onto (xa-emit-data-exports-body names mod acc)))
 
 ;; Emit the three-qword zero terminator closing an exports or profiling table.
 (def xa-emit-exports-term-onto (acc)
@@ -2023,6 +2026,49 @@
     (quad-data 0)
     (quad-data 0)
     (quad-data 0)))
+
+;; Emit the 24-byte exports terminator carrying the in-bounds `BTBL` sentinel (`1112817986`) in its second qword.
+(def xa-emit-exports-btbl-term-onto (acc)
+  (xa-asm acc
+    (quad-data 0)
+    (quad-data 1112817986)
+    (quad-data 0)))
+
+;; Parse an unsigned decimal integer from `s` starting at `i` until delimiter byte `end-ch`, returning `nil` on mismatch.
+(def xa-parse-uint-until (s i n end-ch acc got-p)
+  (if (fx>= i n)
+    nil
+    (let ((c (char-code-at s i)))
+      (cond
+        ((equal c end-ch) (if got-p acc nil))
+        ((and (fx>= c 48) (fx<= c 57))
+         (xa-parse-uint-until s (fx+ i 1) n end-ch (fx+ (fx* acc 10) (fx- c 48)) t))
+        (t nil)))))
+
+;; Extract the owning function id encoded in a lifted-lambda closure label (`xclo_lam_f<fid>_*`), or `nil`.
+(def xa-parse-lam-btbl-fid (lbl)
+  (let ((p (string-find lbl "xclo_lam_f" 0)))
+    (if (< p 0)
+      nil
+      (xa-parse-uint-until lbl (fx+ p 10) (len lbl) 95 0 nil))))
+
+;; Emit `BTBL` entries mapping lifted-lambda closure labels to their owning function's name symbol.
+(def xa-emit-data-lam-btbl-loop (items mod acc)
+  (if (null items)
+    acc
+    (let ((it (car items)))
+      (if (and (pairp it) (equal (car it) 0) (pairp (cdr it)) (stringp (nth 1 it)))
+        (let* ((clbl (nth 1 it))
+               (fid (xa-parse-lam-btbl-fid clbl)))
+          (if (null fid)
+            (xa-emit-data-lam-btbl-loop (cdr items) mod acc)
+            (let ((elbl (xa-obj-sym "xen_" fid mod)))
+              (xa-asm acc
+                (quad-label elbl)
+                (quad-label clbl)
+                (quad-data 0)
+                (xa-emit-data-lam-btbl-loop (cdr items) mod)))))
+        (xa-emit-data-lam-btbl-loop (cdr items) mod acc)))))
 
 ;; Emit `(name-ptr, call-count, cycle-total)` profiling table entries (`xpc_*_c`/`xpc_*_t`) for every module function.
 (def xa-emit-data-prof-loop (names mod acc)
@@ -2069,10 +2115,12 @@
          (d9 (xa-emit-data-fnclos (xa-cmod-xcmfunord mod) mod d8b))
          (d10 (xa-asm d9 (label "xa_exports_table")))
          (expnames (xa-export-names-for mod))
-         (d11 (xa-emit-data-exports expnames mod d10))
-         (d12 (xa-asm d11 (quad-data 1112817986))))
+         (d11 (xa-emit-data-exports-body expnames mod d10))
+         (d12 (xa-emit-exports-btbl-term-onto d11)))
     (->> d12
-      (xa-emit-data-exports (xa-cmod-xcmfunord mod) mod)
+      (xa-emit-data-exports-body (xa-cmod-xcmfunord mod) mod)
+      (xa-emit-data-lam-btbl-loop (xa-cmod-xcmdata mod) mod)
+      xa-emit-exports-term-onto
       (xa-emit-data-prof-table mod)
       reverse)))
 
@@ -7696,14 +7744,14 @@
                (flbl (xa-fn-lbl-of fid fname cmod))
                (clbl (xa-clo-lbl-of fid fname cmod)))
           (xa-air-build-fn-lbl-map-loop (cdr names) cmod
-            (xa-sb-put fname (list flbl clbl arity) acc)))))))
+            (xa-sb-put fname (list flbl clbl arity fid) acc)))))))
 
 ;; Build the complete AIR function-label map, adding the synthetic top-level init function when top-level forms exist.
 (def xa-air-build-fn-lbl-map (cmod top-fn)
   (let ((m0 (xa-air-build-fn-lbl-map-loop (xa-cmod-xcmfunord cmod) cmod (map))))
     (if (null (xa-cmod-xcmtops cmod))
       m0
-      (xa-sb-put top-fn (list (cat "xfn_" top-fn) (cat "xclo_" top-fn) 0) m0))))
+      (xa-sb-put top-fn (list (cat "xfn_" top-fn) (cat "xclo_" top-fn) 0 nil) m0))))
 
 ;; Index AIR module data items by label into `(kind payload)` entries for backend data lowering.
 (def xa-air-build-data-map-loop (items acc)
@@ -7874,6 +7922,21 @@
       (error (cdr lr))
       (xa-air-opt-verify-hmod (xa-cmod-sandbox-p cmod) (cdr lr)))))
 
+;; Find the last index `<= i` in `s` whose byte equals `ch`, returning `-1` if absent.
+(def xa-str-last-byte (s ch i)
+  (cond
+    ((< i 0) -1)
+    ((equal (char-code-at s i) ch) i)
+    (t (xa-str-last-byte s ch (- i 1)))))
+
+;; Extract the enclosing owner function name from a lifted-lambda symbol `__air_lam_<owner>_<id>`, or `nil`.
+(def xa-air-lam-owner (fname)
+  (let ((n (len fname)))
+    (if (and (fx> n 10) (equal (sub fname 0 10) "__air_lam_"))
+      (let ((us (xa-str-last-byte fname 95 (fx- n 1))))
+        (if (fx> us 10) (sub fname 10 us) nil))
+      nil)))
+
 ;; Assign `(xfn_lam_*, xclo_lam_*, arity)` entries in `fn-lbl-map` for lambda functions lifted by AIR lowering.
 (def xa-air-reg-lifted-lams-pfx-loop (funcs fn-lbl-map objpfx idx)
   (if (null funcs)
@@ -7881,9 +7944,16 @@
     (let* ((afn (car funcs))
            (fname (xa-air-fn-name afn)))
       (if (null (xa-sb-get fname fn-lbl-map))
-        (let ((flbl (xa-cat3 objpfx "xfn_lam_" (str idx)))
-              (clbl (xa-cat3 objpfx "xclo_lam_" (str idx)))
-              (arity (xa-list-len (xa-air-fn-params afn))))
+        (let* ((owner (xa-air-lam-owner fname))
+               (ohit (if (null owner) nil (xa-sb-get owner fn-lbl-map)))
+               (ofid (if (and (not (null ohit)) (pairp (cdr (cdr (cdr (cdr ohit))))))
+                       (nth 3 (cdr ohit))
+                       nil))
+               (flbl (xa-cat3 objpfx "xfn_lam_" (str idx)))
+               (clbl (if (null ofid)
+                       (xa-cat3 objpfx "xclo_lam_t_" (str idx))
+                       (xa-cat4 objpfx "xclo_lam_f" (str ofid) (cat "_" (str idx)))))
+               (arity (xa-list-len (xa-air-fn-params afn))))
           (xa-air-reg-lifted-lams-pfx-loop (cdr funcs)
             (xa-sb-put fname (list flbl clbl arity) fn-lbl-map)
             objpfx (+ idx 1)))
@@ -8452,6 +8522,85 @@
               (xa-cmod-xcmquos mf)
               (xa-cmod-xcmdata mf))))))
 
+;; Predicate recognizing the synthetic `top-fn` or its non-user-defined lifted lambdas so they emit after `xa_init_program`.
+(def xa-air-top-fn-p (fname top-fn funs)
+  (or (equal fname top-fn)
+      (and (null (xa-sb-get fname funs))
+           (let* ((pfx (cat "__air_lam_" (cat top-fn "_")))
+                  (pl (len pfx)))
+             (and (fx>= (len fname) pl) (equal (sub fname 0 pl) pfx))))))
+
+;; Partition lowered AIR functions into `(non-top . top)` lists so top-level init code sits past `xa_init_program`.
+(def xa-air-split-top-fn (funcs top-fn funs non-acc top-acc)
+  (if (null funcs)
+    (cons (reverse non-acc) (reverse top-acc))
+    (let ((afn (car funcs)))
+      (if (xa-air-top-fn-p (xa-air-fn-name afn) top-fn funs)
+        (xa-air-split-top-fn (cdr funcs) top-fn funs non-acc (cons afn top-acc))
+        (xa-air-split-top-fn (cdr funcs) top-fn funs (cons afn non-acc) top-acc)))))
+
+;; Partition scanned user def records into `(non-top . top)` for fused parallel AIR compilation.
+(def xa-air-split-top-defs (defs top-fn non-acc top-acc)
+  (if (null defs)
+    (cons (reverse non-acc) (reverse top-acc))
+    (let ((d (car defs)))
+      (if (equal (nth 0 d) top-fn)
+        (xa-air-split-top-defs (cdr defs) top-fn non-acc (cons d top-acc))
+        (xa-air-split-top-defs (cdr defs) top-fn (cons d non-acc) top-acc)))))
+
+;; Compile separated top-init AIR functions to peepholed x86-64 IR while accumulating their interned constants in `cmod`.
+(def xa-air-compile-top-irs (funcs fn-lbl-map data-map cmod fast-ra-p acc)
+  (if (null funcs)
+    (cons cmod (reverse acc))
+    (let ((res (xa-be-x64-compile-fn-opts (car funcs) fn-lbl-map data-map cmod fast-ra-p (not (null (xa-cmod-sandbox-p cmod))))))
+      (if (xa-air-err-p res)
+        (error (cdr res))
+        (let* ((payload (cdr res))
+               (ir-list (nth 0 payload))
+               (new-cmod (nth 1 payload)))
+          (xa-air-compile-top-irs (cdr funcs) fn-lbl-map data-map (xa-cmod-upd new-cmod :code nil) fast-ra-p
+            (cons (xa-peephole-for-mod ir-list new-cmod) acc)))))))
+
+;; Stream a list of compiled x86-64 IR functions into the ELF stream state `sst`.
+(def xa-air-stream-irs (irs sst)
+  (if (null irs)
+    sst
+    (xa-air-stream-irs (cdr irs) (xa-stream-add-fn-ir (car irs) 4194304 sst))))
+
+;; Merge a fused worker chunk's interned symbols, strings, bigints, quotes, and cold/data items into `mod`.
+(def xa-air-merge-chunk-cmod (cres mod)
+  (let* ((csyms (nth 6 cres))
+         (cstrs (nth 7 cres))
+         (cbigs (nth 8 cres)))
+    (xa-cmod-upd mod
+      :code nil
+      :cold (xa-append-fast (nth 5 cres) (xa-cmod-xcmcold mod))
+      :id (+ (xa-cmod-xcmid mod) 10000000)
+      :syms (xa-par-merge-intern-map csyms (xa-cmod-xcmsyms mod))
+      :symord (xa-append-fast csyms (xa-cmod-xcmsymord mod))
+      :strs (xa-par-merge-intern-map cstrs (xa-cmod-xcmstrs mod))
+      :strord (xa-append-fast cstrs (xa-cmod-xcmstrord mod))
+      :bigs (xa-par-merge-intern-map cbigs (xa-cmod-xcmbigs mod))
+      :bigord (xa-append-fast cbigs (xa-cmod-xcmbigord mod))
+      :quos (xa-append-fast (nth 9 cres) (xa-cmod-xcmquos mod))
+      :data (xa-append-fast (nth 10 cres) (xa-cmod-xcmdata mod)))))
+
+;; Append a compiled worker chunk's aligned machine bytes and shifted symbol definitions onto `sst`.
+(def xa-air-append-chunk-code (cres vbase sst)
+  (let* ((pos0 (car sst))
+         (pad0 (xa-align16-pad pos0))
+         (pos0a (fx+ pos0 pad0))
+         (acc0a (xa-push-nops pad0 (nth 2 sst)))
+         (cpos (nth 0 cres))
+         (plen (nth 1 cres))
+         (pvec (nth 2 cres))
+         (rels (nth 3 cres))
+         (sdefs (nth 4 cres))
+         (cvbase (fx+ vbase pos0a))
+         (gtbl1 (xa-par-shift-defs sdefs cvbase (nth 1 sst)))
+         (acc1 (if (fx= plen 0) acc0a (cons (vec pvec plen rels cvbase) acc0a))))
+    (list (fx+ pos0a cpos) gtbl1 acc1)))
+
 ;; Full x86-64 AIR-to-ELF64 compiler choosing fused parallel, split parallel-verified, or sequential pipelines with full flags.
 (def xa-compile-air-to-elf-full-prof (forms caps-str shk prof pure o2 contracts trace-fn) !jit
   (let* ((cmod0 (xa-air-prep-cmod forms caps-str shk prof pure o2 contracts trace-fn))
@@ -8471,7 +8620,9 @@
                (if (xa-air-err-p sr)
                  (error (cdr sr))
                  (let* ((fn-sigs (nth 0 (cdr sr)))
-                        (defs (nth 1 (cdr sr)))
+                        (d-sp (xa-air-split-top-defs (nth 1 (cdr sr)) top-fn nil nil))
+                        (defs (car d-sp))
+                        (top-defs (cdr d-sp))
                         (n-defs (xa-list-len defs))
                         (nworkers 8)
                         (qd (/ n-defs nworkers))
@@ -8481,15 +8632,22 @@
                         (id0 (xa-cmod-xcmid cmodp))
                         (tasks (xa-air-split-fused-chunks-loop defs 0 nworkers qd rd id0 cmodw fn-sigs fn-lbl-map0 top-fn prof nil))
                         (res-vec (pmap-vec xa-air-par-fused-chunk tasks))
+                        (top-cres (if (null top-defs)
+                                    nil
+                                    (xa-air-par-fused-chunk
+                                      (list nworkers (+ id0 (* (+ nworkers 1) 10000000)) (* (+ nworkers 1) 1000000)
+                                            top-defs cmodw fn-sigs fn-lbl-map0 top-fn prof))))
                         (pos0 (car sst0))
                         (pad0 (xa-align16-pad pos0))
                         (pos0a (fx+ pos0 pad0))
-                        (acc0a (xa-push-nops pad0 (nth 2 sst0))))
-                   (xa-par-merge-chunks-opts res-vec 0 cmodp 4194304 pos0a (nth 1 sst0) acc0a
-                     (xa-cmod-xcmcold cmodp) (xa-cmod-xcmsyms cmodp) (xa-cmod-xcmsymord cmodp)
-                     (xa-cmod-xcmstrs cmodp) (xa-cmod-xcmstrord cmodp)
-                     (xa-cmod-xcmbigs cmodp) (xa-cmod-xcmbigord cmodp)
-                     (xa-cmod-xcmquos cmodp) (xa-cmod-xcmdata cmodp) t))))
+                        (acc0a (xa-push-nops pad0 (nth 2 sst0)))
+                        (mpr (xa-par-merge-chunks-opts res-vec 0 cmodp 4194304 pos0a (nth 1 sst0) acc0a
+                               (xa-cmod-xcmcold cmodp) (xa-cmod-xcmsyms cmodp) (xa-cmod-xcmsymord cmodp)
+                               (xa-cmod-xcmstrs cmodp) (xa-cmod-xcmstrord cmodp)
+                               (xa-cmod-xcmbigs cmodp) (xa-cmod-xcmbigord cmodp)
+                               (xa-cmod-xcmquos cmodp) (xa-cmod-xcmdata cmodp) t))
+                        (cm1 (if (null top-cres) (car mpr) (xa-air-merge-chunk-cmod top-cres (car mpr)))))
+                   (list cm1 (cdr mpr) (if (null top-cres) nil 'chunk) top-cres))))
              (let* ((lres (if par-lower-p
                             (let ((pr (xa-air-par-lower-mod-opts (xa-air-reconstruct-forms cmod0) top-fn verify-p)))
                               (list nil (car pr) (cdr pr)))
@@ -8531,6 +8689,7 @@
                         (lfuncs (if (null prof)
                                   lfuncs0
                                   (xa-air-attach-prof-fids-loop lfuncs0 (xa-cmod-xcmfuns cmod0b) top-fn nil)))
+                        (f-sp (xa-air-split-top-fn lfuncs top-fn (xa-cmod-xcmfuns cmod0b) nil nil))
                         (vctx
                           (if verify-p
                             (let ((lfm-res (xa-air-build-fn-hdr-map-loop lfuncs (map) nil)))
@@ -8541,17 +8700,26 @@
                         (cmodp (xa-air-preintern-data-loop mod-data cmod0b))
                         (cmodw (xa-air-strip-cmod-worker cmodp prof))
                         (id0 (xa-cmod-xcmid cmodp))
-                        (tasks (xa-air-split-chunks-loop lfuncs 0 nworkers q r id0 10000000 cmodw fn-lbl-map data-map vctx fast-ra-p nil))
+                        (n-main (xa-list-len (car f-sp)))
+                        (qm (/ n-main nworkers))
+                        (rm (mod n-main nworkers))
+                        (tasks (xa-air-split-chunks-loop (car f-sp) 0 nworkers qm rm id0 10000000 cmodw fn-lbl-map data-map vctx fast-ra-p nil))
                         (res-vec (pmap-vec xa-air-par-opt-compile-chunk tasks))
+                        (top-cres (if (null (cdr f-sp))
+                                    nil
+                                    (xa-air-par-opt-compile-chunk
+                                      (list (+ id0 (* (+ nworkers 1) 10000000)) (cdr f-sp) cmodw fn-lbl-map data-map vctx fast-ra-p))))
                         (pos0 (car sst0))
                         (pad0 (xa-align16-pad pos0))
                         (pos0a (fx+ pos0 pad0))
-                        (acc0a (xa-push-nops pad0 (nth 2 sst0))))
-                   (xa-par-merge-chunks-opts res-vec 0 cmodp 4194304 pos0a (nth 1 sst0) acc0a
-                     (xa-cmod-xcmcold cmodp) (xa-cmod-xcmsyms cmodp) (xa-cmod-xcmsymord cmodp)
-                     (xa-cmod-xcmstrs cmodp) (xa-cmod-xcmstrord cmodp)
-                     (xa-cmod-xcmbigs cmodp) (xa-cmod-xcmbigord cmodp)
-                     (xa-cmod-xcmquos cmodp) (xa-cmod-xcmdata cmodp) t))
+                        (acc0a (xa-push-nops pad0 (nth 2 sst0)))
+                        (mpr (xa-par-merge-chunks-opts res-vec 0 cmodp 4194304 pos0a (nth 1 sst0) acc0a
+                               (xa-cmod-xcmcold cmodp) (xa-cmod-xcmsyms cmodp) (xa-cmod-xcmsymord cmodp)
+                               (xa-cmod-xcmstrs cmodp) (xa-cmod-xcmstrord cmodp)
+                               (xa-cmod-xcmbigs cmodp) (xa-cmod-xcmbigord cmodp)
+                               (xa-cmod-xcmquos cmodp) (xa-cmod-xcmdata cmodp) t))
+                        (cm1 (if (null top-cres) (car mpr) (xa-air-merge-chunk-cmod top-cres (car mpr)))))
+                   (list cm1 (cdr mpr) (if (null top-cres) nil 'chunk) top-cres))
                  (let* ((no-inl (not (null prof)))
                         (lmod (if verify-p
                                 (xa-air-opt-verify-hmod-opts sb hmod no-inl)
@@ -8559,15 +8727,24 @@
                         (lfuncs0 (xa-air-mod-funcs lmod))
                         (lfuncs (if (null prof)
                                   lfuncs0
-                                  (xa-air-attach-prof-fids-loop lfuncs0 (xa-cmod-xcmfuns cmod0b) top-fn nil))))
-                   (xa-air-compile-fns-loop lfuncs fn-lbl-map data-map cmod0b fast-ra-p sst0))))))
-         (cmod1 (xa-cmod-upd (car fpr) :code nil))
-         (sst1 (cdr fpr))
+                                  (xa-air-attach-prof-fids-loop lfuncs0 (xa-cmod-xcmfuns cmod0b) top-fn nil)))
+                        (f-sp (xa-air-split-top-fn lfuncs top-fn (xa-cmod-xcmfuns cmod0b) nil nil))
+                        (mpr (xa-air-compile-fns-loop (car f-sp) fn-lbl-map data-map cmod0b fast-ra-p sst0))
+                        (tpr (xa-air-compile-top-irs (cdr f-sp) fn-lbl-map data-map (car mpr) fast-ra-p nil)))
+                   (list (car tpr) (cdr mpr) (if (null (cdr tpr)) nil 'irs) (cdr tpr)))))))
+         (cmod1 (xa-cmod-upd (nth 0 fpr) :code nil))
+         (sst1 (nth 1 fpr))
+         (top-kind (nth 2 fpr))
+         (top-val (nth 3 fpr))
          (hmod-ir (xa-emit-stdlib-hooks-in cmod1))
          (hpr (xa-stream-flush-mod hmod-ir 4194304 sst1))
          (ipr (xa-air-compile-init-program (car hpr) top-fn (cdr hpr)))
          (modf (car ipr))
-         (sstf (cdr ipr))
+         (sst-init (cdr ipr))
+         (sstf (cond
+                 ((eq top-kind 'chunk) (xa-air-append-chunk-code top-val 4194304 sst-init))
+                 ((eq top-kind 'irs) (xa-air-stream-irs top-val sst-init))
+                 (t sst-init)))
          (udata (xa-build-user-data modf)))
     (xa-stream-finish-elf sstf rtdata udata 180224)))
 
@@ -8832,13 +9009,14 @@
          (sst2 (cdr rpr))
          (rtdata (xa-air-m4a-rt-data))
          (lmod (xa-air-opt-compile-hmod nil hmod))
-         (lfuncs (xa-air-mod-funcs lmod))
-         (fpr (xa-air-compile-fns-loop lfuncs fn-lbl-map data-map cmod0d nil sst2))
+         (f-sp (xa-air-split-top-fn (xa-air-mod-funcs lmod) top-fn (xa-cmod-xcmfuns cmod0d) nil nil))
+         (fpr (xa-air-compile-fns-loop (car f-sp) fn-lbl-map data-map cmod0d nil sst2))
          (cmod1 (xa-cmod-upd (car fpr) :code nil))
          (sst3 (cdr fpr))
-         (ipr (xa-air-m4a-compile-init-program cmod1 top-fn sst3))
+         (tpr (xa-air-compile-top-irs (cdr f-sp) fn-lbl-map data-map cmod1 nil nil))
+         (ipr (xa-air-m4a-compile-init-program (car tpr) top-fn sst3))
          (modf (car ipr))
-         (sstf (cdr ipr))
+         (sstf (xa-air-stream-irs (cdr tpr) (cdr ipr)))
          (udata (xa-build-user-data modf)))
     (xa-stream-finish-elf sstf rtdata udata 0)))
 
@@ -8980,10 +9158,10 @@
     (xa-rt-data-cstr "m4b_fl_bench" "--bench")
     (xa-rt-data-cstr "m4b_fl_gcstats" "--gc-stats")
     (xa-rt-data-cstr "m4b_fl_raw" "--raw")
-    (xa-air-m4b-data-tstr "m4b_msg_bad_try" "xa-try expects a function")
+    (xa-air-m4b-data-tstr "m4b_msg_bad_try" "xa-try expects a function\n")
     (xa-air-m4b-data-tstr "m4b_msg_sb_try" "xa-try is not available inside a sandbox or another xa-try")
-    (xa-air-m4b-data-tstr "m4b_msg_bad_ret" "return-val outside catch-return")
-    (xa-air-m4b-data-tstr "m4b_msg_bad_call" "Unknown exported function")
+    (xa-air-m4b-data-tstr "m4b_msg_bad_ret" "return-val outside catch-return\n")
+    (xa-air-m4b-data-tstr "m4b_msg_bad_call" "Unknown exported function\n")
     (xa-air-m4b-data-tstr "m4b_msg_bad_cli" "Invalid CLI option\n")
     (xa-air-m4b-data-tstr "m4b_msg_nl" "\n")
     (xa-air-m4b-data-tstr "m4b_msg_dot" ".")
@@ -10882,10 +11060,15 @@
 
 ;; M4b Stage 3: compile user AIR-L functions in parallel and append `xa_init_program`.
 (def xa-air-m4b-stage3-compile (lfuncs fn-lbl-map data-map cmod0d top-fn sst2)
-  (let* ((fpr (xa-air-par-compile-fns lfuncs nil fn-lbl-map data-map cmod0d nil sst2))
+  (let* ((f-sp (xa-air-split-top-fn lfuncs top-fn (xa-cmod-xcmfuns cmod0d) nil nil))
+         (fpr (xa-air-par-compile-fns (car f-sp) nil fn-lbl-map data-map cmod0d nil sst2))
          (cmod1 (xa-cmod-upd (car fpr) :code nil))
-         (sst3 (cdr fpr)))
-    (xa-air-m4b-compile-init-program cmod1 top-fn sst3)))
+         (sst3 (cdr fpr))
+         (tpr (xa-air-compile-top-irs (cdr f-sp) fn-lbl-map data-map cmod1 nil nil))
+         (ipr (xa-air-m4b-compile-init-program (car tpr) top-fn sst3))
+         (modf (car ipr))
+         (sstf (xa-air-stream-irs (cdr tpr) (cdr ipr))))
+    (cons modf sstf)))
 
 ;; Compile forms into a full-featured M4b x86-64 ELF64 binary backed completely by the AIR-compiled runtime.
 (def xa-compile-air-m4b-elf-full (forms caps-str shk pure o2) !jit

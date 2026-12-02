@@ -345,7 +345,8 @@
                 (ret)))))
         (call-void "rt_write_cstr" 2 (data "rt_d_err_pfx"))
         (call-void "rt_write_cstr" 2 msg)
-        (call-void "rt_fatal_nl" msg)
+        (if (== (call "rt_print_backtrace") 0)
+          (call-void "rt_fatal_nl" msg))
         (sys-void exit_group 1)
         (ret)))
 
@@ -387,6 +388,7 @@
                   (call-void "rt_write_cstr" 2 s)))
               (set! i (+ i 1))))
           (call-void "rt_write_cstr" 2 (data "rt_d_nl"))
+          (call-void "rt_print_backtrace")
           (sys-void exit_group 1)
           (ret))))
 
@@ -415,12 +417,11 @@
       (let ((tc i64 (tc-load base)))
         (if (== (load i64 (i64->ptr (+ tc 320)) 0) 2)
           (let ((f i64 (- (load i64 (i64->ptr (+ tc 328)) 0) 1)))
-            (if (<= f 0)
+            (store i64 (i64->ptr (+ tc 328)) 0 f)
+            (if (< f 0)
               (progn
-                (store i64 (i64->ptr (+ tc 328)) 0 0)
                 (call-void "rt_sandbox_fuel_err")
-                (ret)))
-            (store i64 (i64->ptr (+ tc 328)) 0 f)))
+                (ret)))))
         (let ((slim i64 (load i64 (i64->ptr (+ tc 504)) 0)))
           (if (and (!= slim 0) (u<= (fp-get) slim))
             (call-void "rt_sb_stack_err")))))
@@ -587,7 +588,7 @@
     (routine "rt_apply_list" ((clo val) (args val)) -> (val)
       (if (!= (and (val->i64 clo) 7) 4)
         (progn (call-void "rt_err_notfn") (ret (nil))))
-      (tailcall "rt_w1s_apply" clo args 0 0))
+      (tailcall "rt_w1s_apply" clo args 0 0 0))
 
     (routine "rt_w2s_unpack_chunks" ((dst_start i64) (chunks val) (dst_end i64)) -> (i64)
       (attrs noguard)

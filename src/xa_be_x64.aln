@@ -2388,14 +2388,18 @@
   (let* ((signed-p (or (equal opstr "l.sdiv") (equal opstr "l.srem")))
          (rem-p (or (equal opstr "l.srem") (equal opstr "l.urem")))
          (wty (str d0-ty))
+         (lz-r (xa-be-x64-new-lbl ".Ldivz_" st))
+         (ldivz (car lz-r))
          ;; Load divisor into r11 FIRST so op-b in rax is never clobbered by loading op-a into rax!
-         (st1 (->> st
+         (st1 (->> (cdr lz-r)
                 (xa-be-x64-load-op-gpr op-b 11 loc-map vmap fr nil data-map)
                 (xa-be-x64-load-op-gpr op-a 0 loc-map vmap fr nil data-map)
                 (xa-be-x64-wrap-reg-width 11 wty signed-p)
                 (xa-be-x64-wrap-reg-width 0 wty signed-p)
                 (xa-be-x64-emit (list 28 11 11))
-                (xa-be-x64-emit (list 5 "e" "rt_div_zero")))))
+                (xa-be-x64-emit (list 5 "e" ldivz))
+                (xa-be-x64-emit-cold (list 0 ldivz))
+                (xa-be-x64-emit-trap-call-cold "rt_div_zero" fr))))
     (if signed-p
       (let* ((l1 (xa-be-x64-new-lbl ".Ldivok_" st1))
              (lok (car l1))
@@ -3727,8 +3731,10 @@
          (lz-r (xa-be-x64-new-lbl ".Lctz_" st))
          (lzer (car lz-r))
          (lp-r (xa-be-x64-new-lbl ".Lctp_" (cdr lz-r)))
-         (lpush (car lp-r)))
-    (->> (cdr lp-r)
+         (lpush (car lp-r))
+         (le-r (xa-be-x64-new-lbl ".Lcte_" (cdr lp-r)))
+         (lerr (car le-r)))
+    (->> (cdr le-r)
       (xa-be-x64-emit (list 70 1 208))
       (xa-be-x64-emit (list 10 1 0))
       (xa-be-x64-emit (list 5 "e" lzer))
@@ -3736,7 +3742,10 @@
       (xa-be-x64-emit (list 70 0 0))
       (xa-be-x64-emit (list 11 0 63392))
       (xa-be-x64-emit (list 22 2 0))
-      (xa-be-x64-emit (list 5 "ae" "rt_err_catch_depth"))
+      (xa-be-x64-emit (list 5 "ae" lerr))
+      (xa-be-x64-emit-cold (list 0 lerr))
+      (xa-be-x64-emit-cold (list 9 "rt_err_catch_depth"))
+      (xa-be-x64-emit-cold (list 75))
       (xa-be-x64-emit (list 7 lpush))
       (xa-be-x64-emit (list 0 lzer))
       (xa-be-x64-emit (list 70 2 0))
@@ -6389,6 +6398,28 @@
                      (nth 0 largs) (nth 1 largs) loc-map vmap fr data-map st)))
          (xa-be-x64-emit-cc-br cc bid tbref fbref next-bid air-fn ctx st1))))))
 
+;; Emit an x86-64 inline trap call, establishing an rbp frame first when frameless so backtraces include the leaf.
+(def xa-be-x64-emit-trap-call (lbl fr st)
+  (let ((st1 (if (xa-be-x64-fr-frameless-p fr)
+               (->> st
+                 (xa-be-x64-emit (list 18 5))
+                 (xa-be-x64-emit (list 1 5 4)))
+               st)))
+    (->> st1
+      (xa-be-x64-emit (list 9 lbl))
+      (xa-be-x64-emit (list 75)))))
+
+;; Emit a cold-path x86-64 trap call with a minimal rbp frame when frameless so backtraces preserve the trapping leaf.
+(def xa-be-x64-emit-trap-call-cold (lbl fr st)
+  (let ((st1 (if (xa-be-x64-fr-frameless-p fr)
+               (->> st
+                 (xa-be-x64-emit-cold (list 18 5))
+                 (xa-be-x64-emit-cold (list 1 5 4)))
+               st)))
+    (->> st1
+      (xa-be-x64-emit-cold (list 9 lbl))
+      (xa-be-x64-emit-cold (list 75)))))
+
 ;; Map an AIR trap kind (type, bounds, div0, arity, overflow, cap, stack, fuel, oom, etc.) to its runtime trap symbol.
 (def xa-be-x64-trap-label (kind)
   (cond
@@ -6571,10 +6602,10 @@
               (->> st
                 (xa-be-x64-load-op-gpr (nth 1 args) 7 loc-map vmap fr nil data-map)
                 (xa-be-x64-emit (list 1 6 7))
-                (xa-be-x64-emit (list 7 (xa-be-x64-trap-label kind)))))
-             (t (xa-be-x64-emit (list 7 (xa-be-x64-trap-label kind)) st)))))
+                (xa-be-x64-emit-trap-call (xa-be-x64-trap-label kind) fr)))
+             (t (xa-be-x64-emit-trap-call (xa-be-x64-trap-label kind) fr st)))))
         ((equal opstr "unreachable")
-         (xa-be-x64-emit (list 7 "rt_err_type") st))
+         (xa-be-x64-emit-trap-call "rt_err_type" fr st))
         (t (error (cat "Unknown AIR terminator: " opstr)))))))
 
 ;; Gather RA locations, resolved x64 operands, and liveness flags for a catch handler block's parameters.

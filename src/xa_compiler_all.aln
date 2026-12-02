@@ -5127,11 +5127,11 @@
     (add-ri 6 24)
     (jmp "rt_bta_end")
     (label "rt_bta_term")
-    (mov-rm 11 6 24)
+    (mov-rm 11 6 8)
     (mov-ri 10 1112817986)
     (cmp-rr 11 10)
     (jcc "ne" "rt_bta_orig")
-    (add-ri 6 32)
+    (add-ri 6 24)
     (jmp "rt_bt_scan_tbl")
     (label "rt_bta_orig")
     (mov-rr 6 1)
@@ -63816,6 +63816,8 @@
 (def xa-air-rt-core-data ()
   '(
     (data "rt_d_err_pfx" "string" "LispError: ")
+    (data "rt_d_bt_hdr" "string" "Backtrace:\n")
+    (data "rt_d_bt_at" "string" "  at ")
     (data "rt_d_nl" "string" "\n")
     (data "rt_d_sp" "string" " ")
     (data "rt_d_dot" "string" " . ")
@@ -63932,6 +63934,85 @@
              (buf i64 (+ obj 16)))
         (call-void "rt_write_all" fd buf slen)))
 
+    (routine "rt_write_raw_cstr" ((fd i64) (p i64)) -> ()
+      (attrs noguard)
+      (let ((n i64 0))
+        (while (!= (zext i64 (load i8 (i64->ptr p) n)) 0)
+          (set! n (+ n 1)))
+        (call-void "rt_write_all" fd p n)))
+
+    ;; Scan a 24B-per-entry symbol table (cstr, clo_base, arity) for the nearest fn_start < ret_addr.
+    ;; best points to 16B scratch: [0]=best_start, [8]=best_name_cstr.
+    (routine "rt_bt_scan_tbl" ((ret_addr i64) (tbl i64) (end_addr i64) (best ptr)) -> ()
+      (attrs noguard)
+      (if (or (== tbl 0) (u>= ret_addr end_addr)) (ret))
+      (let ((best_start i64 (load i64 best 0))
+            (best_name i64 (load i64 best 8))
+            (cur i64 tbl))
+        (while (!= (load i64 (i64->ptr cur) 0) 0)
+          (let ((name i64 (load i64 (i64->ptr cur) 0))
+                (clo i64 (load i64 (i64->ptr cur) 8)))
+            (if (!= clo 0)
+              (let ((fn_start i64 (load i64 (i64->ptr clo) 8)))
+                (if (and (u< fn_start ret_addr) (u> fn_start best_start))
+                  (progn
+                    (set! best_start fn_start)
+                    (set! best_name name))))))
+          (set! cur (+ cur 24)))
+        (store i64 best 0 best_start)
+        (store i64 best 8 best_name)))
+
+    ;; Scan xa_exports_table, preferring the extended BTBL table (magic 1112817986 stored inside [cur+8]
+    ;; of the 24B terminator so 24B-only tables never incur an OOB read) for non-exported/def- & lambda frames.
+    (routine "rt_bt_scan_any" ((ret_addr i64) (tbl i64) (end_addr i64) (best ptr)) -> ()
+      (attrs noguard)
+      (if (or (== tbl 0) (u>= ret_addr end_addr)) (ret))
+      (let ((cur i64 tbl))
+        (while (!= (load i64 (i64->ptr cur) 0) 0)
+          (set! cur (+ cur 24)))
+        (if (== (load i64 (i64->ptr cur) 8) 1112817986)
+          (tailcall "rt_bt_scan_tbl" ret_addr (+ cur 24) end_addr best)
+          (tailcall "rt_bt_scan_tbl" ret_addr tbl end_addr best))))
+
+    ;; Walk the portable frame-pointer chain ([fp]=prev_fp, [fp+8]=ret_addr on both x86-64 and AArch64)
+    ;; and emit up to 24 user frames (AOT + active JIT module). Returns 1 if Backtrace: was printed, else 0.
+    (routine "rt_print_backtrace" () -> (i64)
+      (attrs noguard)
+      (let ((fp i64 (fp-get))
+            (depth i64 0)
+            (printed i64 0)
+            (steps i64 0)
+            (tc i64 (tc-load base))
+            (aot_exp i64 (sym-addr "xa_exports_table"))
+            (aot_end i64 (sym-addr "xa_init_program"))
+            (best ptr (alloca 16)))
+        (while (and (u>= fp 4096) (== (and fp 7) 0) (< depth 24) (< steps 4096))
+          (let ((ret_addr i64 (load i64 (i64->ptr fp) 8)))
+            (store i64 best 0 0)
+            (store i64 best 8 0)
+            (call-void "rt_bt_scan_any" ret_addr aot_exp aot_end best)
+            (if (!= tc 0)
+              (let ((jit_exp i64 (load i64 (i64->ptr (+ tc 296)) 0))
+                    (jit_end i64 (load i64 (i64->ptr (+ tc 304)) 0)))
+                (if (!= jit_exp 0)
+                  (call-void "rt_bt_scan_any" ret_addr jit_exp jit_end best))))
+            (let ((name i64 (load i64 best 8)))
+              (if (!= name 0)
+                (progn
+                  (if (== printed 0)
+                    (progn
+                      (set! printed 1)
+                      (call-void "rt_write_cstr" 2 (data "rt_d_bt_hdr"))))
+                  (call-void "rt_write_cstr" 2 (data "rt_d_bt_at"))
+                  (call-void "rt_write_raw_cstr" 2 name)
+                  (call-void "rt_write_cstr" 2 (data "rt_d_nl"))
+                  (set! depth (+ depth 1)))))
+            (let ((prev_fp i64 (load i64 (i64->ptr fp) 0)))
+              (if (or (u<= prev_fp fp) (u> (- prev_fp fp) 16777216) (!= (and prev_fp 7) 0)) (break))
+              (set! fp prev_fp)
+              (set! steps (+ steps 1)))))
+        (ret printed)))
+
     ;; Terminate an uncaught-error line: runtime messages already end in "\n" (legacy table), user errors do not
     (routine "rt_fatal_nl" ((msg val)) -> ()
       (attrs noguard)
@@ -63945,7 +64026,8 @@
       (attrs noguard noreturn)
       (call-void "rt_write_cstr" 2 (data "rt_d_err_pfx"))
       (call-void "rt_write_cstr" 2 msg)
-      (call-void "rt_fatal_nl" msg)
+      (if (== (call "rt_print_backtrace") 0)
+        (call-void "rt_fatal_nl" msg))
       (sys-void exit_group 1)
       (ret))
 
@@ -65527,6 +65609,7 @@
                 (call-void "rt_write_cstr" 2 s)))
             (set! i (+ i 1))))
         (call-void "rt_write_cstr" 2 (data "rt_d_nl"))
+        (call-void "rt_print_backtrace")
         (sys-void exit_group 1)
         (ret)))
    ))
@@ -66704,13 +66787,13 @@
       (attrs noguard)
       (let ((tc i64 (tc-load base)))
         (if (== (load i64 (i64->ptr (+ tc 320)) 0) 2)
-          (let ((f i64 (- (load i64 (i64->ptr (+ tc 328)) 0) cost)))
-            (if (<= f 0)
+          (let ((cur i64 (load i64 (i64->ptr (+ tc 328)) 0)))
+            (if (< cur cost)
               (progn
-                (store i64 (i64->ptr (+ tc 328)) 0 0)
+                (store i64 (i64->ptr (+ tc 328)) 0 -1)
                 (call-void "rt_sandbox_fuel_err")
                 (ret)))
-            (store i64 (i64->ptr (+ tc 328)) 0 f)))))
+            (store i64 (i64->ptr (+ tc 328)) 0 (- cur cost))))))
 
     ;; BigInt object layout (Tag 6):
     ;;   +0:  header = (totb << 8) | 48
@@ -69389,13 +69472,13 @@
       (attrs noguard)
       (let ((tc i64 (tc-load base)))
         (if (== (load i64 (i64->ptr (+ tc 320)) 0) 2)
-          (let ((f i64 (- (load i64 (i64->ptr (+ tc 328)) 0) cost)))
-            (if (<= f 0)
+          (let ((cur i64 (load i64 (i64->ptr (+ tc 328)) 0)))
+            (if (< cur cost)
               (progn
-                (store i64 (i64->ptr (+ tc 328)) 0 0)
+                (store i64 (i64->ptr (+ tc 328)) 0 -1)
                 (call-void "rt_sandbox_fuel_err")
                 (ret)))
-            (store i64 (i64->ptr (+ tc 328)) 0 f)))))
+            (store i64 (i64->ptr (+ tc 328)) 0 (- cur cost))))))
 
     ;; Return 1 iff raw object base address `obj` is in the mutable nursery/arena window [max(ns, ab), ne)
     (routine "rt_w1d_in_nursery" ((obj i64)) -> (i64)
@@ -73962,7 +74045,7 @@
       (let* ((av i64 (ptr->i64 argv))
              (clo val (loadx val (i64->ptr av) 0 8 0))
              (tail val (loadx val (i64->ptr av) (- argc 1) 8 0)))
-        (tailcall "rt_w1s_apply" clo tail (- argc 2) (+ av 8))))
+        (tailcall "rt_w1s_apply" clo tail (- argc 2) (+ av 8) 1)))
 
     ;; Only these builtin closures accept lists beyond the closure ABI limit.
     (routine "rt_w1s_large_apply_kind" ((clo val)) -> (i64)
@@ -73982,14 +74065,15 @@
             (call-void "rt_fatal_str" (call "rt_str_append2" m1 (data "rt_d_w1s_ap_post"))))
           (ret 0))))
 
-    (routine "rt_w1s_apply" ((clo val) (tail val) (npfx i64) (prefix i64)) -> (val)
+    (routine "rt_w1s_apply" ((clo val) (tail val) (npfx i64) (prefix i64) (tick_p i64)) -> (val)
       (let ((cnt i64 npfx)
             (cur val tail)
             (kind i64 0))
         (if (u> cnt 1030)
           (set! kind (call "rt_w1s_large_apply_kind" clo)))
         (while (== (and (val->i64 cur) 7) 1)
-          (call-void "rt_w1s_sb_tick")
+          (if (!= tick_p 0)
+            (call-void "rt_w1s_sb_tick"))
           (set! cnt (+ cnt 1))
           (if (== cnt 1031)
             (set! kind (call "rt_w1s_large_apply_kind" clo)))
@@ -75447,15 +75531,7 @@
 
     (routine "rt_w1s_sb_tick" () -> ()
       (attrs noguard)
-      (let ((tc i64 (tc-load base)))
-        (if (== (load i64 (i64->ptr (+ tc 320)) 0) 2)
-          (let ((f i64 (- (load i64 (i64->ptr (+ tc 328)) 0) 1)))
-            (store i64 (i64->ptr (+ tc 328)) 0 f)
-            (if (< f 0)
-              (progn (call-void "rt_sandbox_fuel_err") (ret)))))
-        (let ((slim i64 (load i64 (i64->ptr (+ tc 504)) 0)))
-          (if (and (!= slim 0) (u<= (fp-get) slim))
-            (call-void "rt_sb_stack_err")))))
+      (tailcall "rt_sandbox_tick"))
 
     (routine "rt_w1s_str_check_no_nul" ((s val)) -> ()
       (attrs noguard)
@@ -76726,6 +76802,13 @@
         (store val (i64->ptr (+ tc 69784)) 0 s4)
         (store val (i64->ptr (+ tc 69792)) 0 s5)))
 
+    (routine "rt_w1s_pl_err" ((msg val)) -> ()
+      (attrs noguard noreturn)
+      (let ((av ptr (alloca 8)))
+        (store val av 0 msg)
+        (call-void "rt_b_error" 1 av)
+        (ret)))
+
     (routine "rt_w1s_parse_lisp_core" ((src val) (as_val i64)) -> (val)
       (if (!= (and (val->i64 src) 7) 2)
         (progn (call-void "rt_err_not_str") (ret (nil))))
@@ -76818,9 +76901,9 @@
                     (progn
                       (set! idx (+ idx 1))
                       (if (== depth 0)
-                        (progn (call-void "rt_fatal_str" (data "rt_d_w1s_pl_unexp")) (ret (nil))))
+                        (progn (call-void "rt_w1s_pl_err" (data "rt_d_w1s_pl_unexp")) (ret (nil))))
                       (if (!= (val->i64 cur_q) 7)
-                        (progn (call-void "rt_fatal_str" (data "rt_d_w1s_pl_dang")) (ret (nil))))
+                        (progn (call-void "rt_w1s_pl_err" (data "rt_d_w1s_pl_dang")) (ret (nil))))
                       (let* ((fl i64 cur_k)
                              (fkind i64 (and fl 3))
                              (dot_penult b1 (!= (and fl 8) 0))
@@ -76838,7 +76921,7 @@
                         (if (== fkind 2)
                           (progn
                             (if dot_penult
-                              (progn (call-void "rt_fatal_str" (data "rt_d_w1s_pl_vdot")) (ret (nil))))
+                              (progn (call-void "rt_w1s_pl_err" (data "rt_d_w1s_pl_vdot")) (ret (nil))))
                             (if (== as_val 0)
                               (let ((rev val (call "rt_b_reverse" ritems)))
                                 (set! item (call "rt_b_cons" sym_veclit rev)))
@@ -76887,8 +76970,8 @@
                       (if (>= j slen)
                         (progn
                           (if (== term 34)
-                            (call-void "rt_fatal_str" (data "rt_d_w1s_pl_ustr"))
-                            (call-void "rt_fatal_str" (data "rt_d_w1s_pl_ubar")))
+                            (call-void "rt_w1s_pl_err" (data "rt_d_w1s_pl_ustr"))
+                            (call-void "rt_w1s_pl_err" (data "rt_d_w1s_pl_ubar")))
                           (ret (nil))))
                       (set! idx (+ j 1))
                       (if (and (== term 124) (== has_esc 0) (<= (- j beg) 512))
@@ -76982,7 +77065,7 @@
                   (set! cur_items (call "rt_b_cons" item cur_items))))))
           ;; EOF checks
           (if (or (!= depth 0) (!= (val->i64 cur_q) 7))
-            (progn (call-void "rt_fatal_str" (data "rt_d_w1s_pl_uncl")) (ret (nil))))
+            (progn (call-void "rt_w1s_pl_err" (data "rt_d_w1s_pl_uncl")) (ret (nil))))
           (tailcall "rt_b_reverse" cur_items))))
 
     (routine "rt_b_parse_lisp" ((s val)) -> (val)
@@ -77624,7 +77707,8 @@
                 (ret)))))
         (call-void "rt_write_cstr" 2 (data "rt_d_err_pfx"))
         (call-void "rt_write_cstr" 2 msg)
-        (call-void "rt_fatal_nl" msg)
+        (if (== (call "rt_print_backtrace") 0)
+          (call-void "rt_fatal_nl" msg))
         (sys-void exit_group 1)
         (ret)))
 
@@ -77666,6 +77750,7 @@
                   (call-void "rt_write_cstr" 2 s)))
               (set! i (+ i 1))))
           (call-void "rt_write_cstr" 2 (data "rt_d_nl"))
+          (call-void "rt_print_backtrace")
           (sys-void exit_group 1)
           (ret))))
 
@@ -77694,12 +77779,11 @@
       (let ((tc i64 (tc-load base)))
         (if (== (load i64 (i64->ptr (+ tc 320)) 0) 2)
           (let ((f i64 (- (load i64 (i64->ptr (+ tc 328)) 0) 1)))
-            (if (<= f 0)
+            (store i64 (i64->ptr (+ tc 328)) 0 f)
+            (if (< f 0)
               (progn
-                (store i64 (i64->ptr (+ tc 328)) 0 0)
                 (call-void "rt_sandbox_fuel_err")
-                (ret)))
-            (store i64 (i64->ptr (+ tc 328)) 0 f)))
+                (ret)))))
         (let ((slim i64 (load i64 (i64->ptr (+ tc 504)) 0)))
           (if (and (!= slim 0) (u<= (fp-get) slim))
             (call-void "rt_sb_stack_err")))))
@@ -77866,7 +77950,7 @@
     (routine "rt_apply_list" ((clo val) (args val)) -> (val)
       (if (!= (and (val->i64 clo) 7) 4)
         (progn (call-void "rt_err_notfn") (ret (nil))))
-      (tailcall "rt_w1s_apply" clo args 0 0))
+      (tailcall "rt_w1s_apply" clo args 0 0 0))
 
     (routine "rt_w2s_unpack_chunks" ((dst_start i64) (chunks val) (dst_end i64)) -> (i64)
       (attrs noguard)
@@ -82431,10 +82515,13 @@
             (progn
               (call-void "rt_w2p_tc_lock_clr" 12)
               (call-void "rt_spin_unlock" lock_addr)))
-          (let ((err_msg val (call "rt_w2p_pool_dec_out" err_enc 0)))
-            (if (== (and (val->i64 err_msg) 7) 2)
-              (call-void "rt_fatal_str" err_msg)
-              (call-void "rt_fatal_str" (call "rt_b_format_sexp" err_msg)))))))
+          (let* ((err_msg val (call "rt_w2p_pool_dec_out" err_enc 0))
+                 (emsg val (if (== (and (val->i64 err_msg) 7) 2)
+                             err_msg
+                             (call "rt_b_format_sexp" err_msg)))
+                 (av ptr (alloca 8)))
+            (store val av 0 emsg)
+            (call-void "rt_b_error" 1 av)))))
 
     ;; Prepare L0 job (inline static buffer for n <= 126, else mmap)
     (routine "rt_w2p_pool_prep_job" ((kind i64) (n i64) (lock_to_unlk i64)) -> (i64)
@@ -83480,8 +83567,9 @@
           (if (== st 0)
             (ret (load val (i64->ptr (- w 5)) 8)))
           (if (== st 2)
-            (progn
-              (call-void "rt_fatal_str" (load val (i64->ptr (- w 5)) 8))
+            (let ((av ptr (alloca 8)))
+              (store val av 0 (load val (i64->ptr (- w 5)) 8))
+              (call-void "rt_b_error" 1 av)
               (ret (nil))))
           (if (== st 1)
             (let* ((th val (load val (i64->ptr (- w 5)) 8))
@@ -83525,8 +83613,10 @@
                                           rv
                                           (call "rt_b_format_sexp" rv))))
                           (call "rt_w2p_fut_cache_and_free" fut emsg blk 1)
-                          (call-void "rt_fatal_str" emsg)
-                          (ret (nil))))
+                          (let ((av ptr (alloca 8)))
+                            (store val av 0 emsg)
+                            (call-void "rt_b_error" 1 av)
+                            (ret (nil)))))
                       (tailcall "rt_w2p_fut_cache_and_free" fut rv blk 0))))))
             (while (== 1 1)
               (set! bst (load-acq i64 (i64->ptr blk) 0))
@@ -83543,8 +83633,10 @@
                                  err_msg
                                  (call "rt_b_format_sexp" err_msg))))
                 (call "rt_w2p_fut_cache_and_free" fut emsg blk 1)
-                (call-void "rt_fatal_str" emsg)
-                (ret (nil))))))))
+                (let ((av ptr (alloca 8)))
+                  (store val av 0 emsg)
+                  (call-void "rt_b_error" 1 av)
+                  (ret (nil)))))))))
    ))
 
 ;;; ----------------------------------------------------------------------------
@@ -96297,14 +96389,18 @@
   (let* ((signed-p (or (equal opstr "l.sdiv") (equal opstr "l.srem")))
          (rem-p (or (equal opstr "l.srem") (equal opstr "l.urem")))
          (wty (str d0-ty))
+         (lz-r (xa-be-x64-new-lbl ".Ldivz_" st))
+         (ldivz (car lz-r))
          ;; Load divisor into r11 FIRST so op-b in rax is never clobbered by loading op-a into rax!
-         (st1 (->> st
+         (st1 (->> (cdr lz-r)
                 (xa-be-x64-load-op-gpr op-b 11 loc-map vmap fr nil data-map)
                 (xa-be-x64-load-op-gpr op-a 0 loc-map vmap fr nil data-map)
                 (xa-be-x64-wrap-reg-width 11 wty signed-p)
                 (xa-be-x64-wrap-reg-width 0 wty signed-p)
                 (xa-be-x64-emit (list 28 11 11))
-                (xa-be-x64-emit (list 5 "e" "rt_div_zero")))))
+                (xa-be-x64-emit (list 5 "e" ldivz))
+                (xa-be-x64-emit-cold (list 0 ldivz))
+                (xa-be-x64-emit-trap-call-cold "rt_div_zero" fr))))
     (if signed-p
       (let* ((l1 (xa-be-x64-new-lbl ".Ldivok_" st1))
              (lok (car l1))
@@ -97636,8 +97732,10 @@
          (lz-r (xa-be-x64-new-lbl ".Lctz_" st))
          (lzer (car lz-r))
          (lp-r (xa-be-x64-new-lbl ".Lctp_" (cdr lz-r)))
-         (lpush (car lp-r)))
-    (->> (cdr lp-r)
+         (lpush (car lp-r))
+         (le-r (xa-be-x64-new-lbl ".Lcte_" (cdr lp-r)))
+         (lerr (car le-r)))
+    (->> (cdr le-r)
       (xa-be-x64-emit (list 70 1 208))
       (xa-be-x64-emit (list 10 1 0))
       (xa-be-x64-emit (list 5 "e" lzer))
@@ -97645,7 +97743,10 @@
       (xa-be-x64-emit (list 70 0 0))
       (xa-be-x64-emit (list 11 0 63392))
       (xa-be-x64-emit (list 22 2 0))
-      (xa-be-x64-emit (list 5 "ae" "rt_err_catch_depth"))
+      (xa-be-x64-emit (list 5 "ae" lerr))
+      (xa-be-x64-emit-cold (list 0 lerr))
+      (xa-be-x64-emit-cold (list 9 "rt_err_catch_depth"))
+      (xa-be-x64-emit-cold (list 75))
       (xa-be-x64-emit (list 7 lpush))
       (xa-be-x64-emit (list 0 lzer))
       (xa-be-x64-emit (list 70 2 0))
@@ -100298,6 +100399,28 @@
                      (nth 0 largs) (nth 1 largs) loc-map vmap fr data-map st)))
          (xa-be-x64-emit-cc-br cc bid tbref fbref next-bid air-fn ctx st1))))))
 
+;; Emit an x86-64 inline trap call, establishing an rbp frame first when frameless so backtraces include the leaf.
+(def xa-be-x64-emit-trap-call (lbl fr st)
+  (let ((st1 (if (xa-be-x64-fr-frameless-p fr)
+               (->> st
+                 (xa-be-x64-emit (list 18 5))
+                 (xa-be-x64-emit (list 1 5 4)))
+               st)))
+    (->> st1
+      (xa-be-x64-emit (list 9 lbl))
+      (xa-be-x64-emit (list 75)))))
+
+;; Emit a cold-path x86-64 trap call with a minimal rbp frame when frameless so backtraces preserve the trapping leaf.
+(def xa-be-x64-emit-trap-call-cold (lbl fr st)
+  (let ((st1 (if (xa-be-x64-fr-frameless-p fr)
+               (->> st
+                 (xa-be-x64-emit-cold (list 18 5))
+                 (xa-be-x64-emit-cold (list 1 5 4)))
+               st)))
+    (->> st1
+      (xa-be-x64-emit-cold (list 9 lbl))
+      (xa-be-x64-emit-cold (list 75)))))
+
 ;; Map an AIR trap kind (type, bounds, div0, arity, overflow, cap, stack, fuel, oom, etc.) to its runtime trap symbol.
 (def xa-be-x64-trap-label (kind)
   (cond
@@ -100480,10 +100603,10 @@
               (->> st
                 (xa-be-x64-load-op-gpr (nth 1 args) 7 loc-map vmap fr nil data-map)
                 (xa-be-x64-emit (list 1 6 7))
-                (xa-be-x64-emit (list 7 (xa-be-x64-trap-label kind)))))
-             (t (xa-be-x64-emit (list 7 (xa-be-x64-trap-label kind)) st)))))
+                (xa-be-x64-emit-trap-call (xa-be-x64-trap-label kind) fr)))
+             (t (xa-be-x64-emit-trap-call (xa-be-x64-trap-label kind) fr st)))))
         ((equal opstr "unreachable")
-         (xa-be-x64-emit (list 7 "rt_err_type") st))
+         (xa-be-x64-emit-trap-call "rt_err_type" fr st))
         (t (error (cat "Unknown AIR terminator: " opstr)))))))
 
 ;; Gather RA locations, resolved x64 operands, and liveness flags for a catch handler block's parameters.
@@ -105831,9 +105954,13 @@
                  (xa-be-a64-wrap-reg-width rb wty signed-p))
                s2))
          (div-op (if signed-p 'sdiv 'udiv))
-         (s4 (->> s3
+         (lz-r (xa-be-a64-new-lbl ".La_divz_" s3))
+         (ldivz (car lz-r))
+         (s4 (->> (cdr lz-r)
                (xa-be-a64-emit (list 'cmp-i rb 0))
-               (xa-be-a64-emit (list 'bcond "eq" "rt_div_zero"))))
+               (xa-be-a64-emit (list 'bcond "eq" ldivz))
+               (xa-be-a64-emit-cold (list 'lbl ldivz))
+               (xa-be-a64-emit-trap-call-cold "rt_div_zero" fr)))
          (s5 (if rem-p
                (->> s4
                  (xa-be-a64-emit (list div-op 16 ra rb))
@@ -107048,15 +107175,20 @@
          (lz-r (xa-be-a64-new-lbl ".Lctz_" st))
          (lzer (car lz-r))
          (lp-r (xa-be-a64-new-lbl ".Lctp_" (cdr lz-r)))
-         (lpush (car lp-r)))
-    (->> (cdr lp-r)
+         (lpush (car lp-r))
+         (le-r (xa-be-a64-new-lbl ".Lcte_" (cdr lp-r)))
+         (lerr (car le-r)))
+    (->> (cdr le-r)
       (xa-be-a64-emit (list 'ldr-x 1 28 208))
       (xa-be-a64-emit (list 'cmp-i 1 0))
       (xa-be-a64-emit (list 'bcond "eq" lzer))
       (xa-be-a64-emit (list 'add-i 2 1 32))
       (xa-be-a64-emit-add-off 0 28 63392 17)
       (xa-be-a64-emit (list 'cmp-r 2 0))
-      (xa-be-a64-emit (list 'bcond "cs" "rt_err_catch_depth"))
+      (xa-be-a64-emit (list 'bcond "cs" lerr))
+      (xa-be-a64-emit-cold (list 'lbl lerr))
+      (xa-be-a64-emit-cold (list 'bl "rt_err_catch_depth"))
+      (xa-be-a64-emit-cold (list 'brk 0))
       (xa-be-a64-emit (list 'b lpush))
       (xa-be-a64-emit (list 'lbl lzer))
       (xa-be-a64-emit-add-off 2 28 8704 17)
@@ -109349,6 +109481,28 @@
                      (nth 0 largs) (nth 1 largs) loc-map vmap fr data-map st)))
          (xa-be-a64-emit-cc-br (car res) bid tbref fbref next-bid air-fn ctx (cdr res)))))))
 
+;; Emit an inline trap call on AArch64, setting up an x29/x30 frame first when the enclosing function is frameless.
+(def xa-be-a64-emit-trap-call (lbl fr st)
+  (let ((st1 (if (xa-be-a64-fr-frameless-p fr)
+               (->> st
+                 (xa-be-a64-emit (list 'stp-pre 29 30 31 -2))
+                 (xa-be-a64-emit (list 'mov-rr 29 31)))
+               st)))
+    (->> st1
+      (xa-be-a64-emit (list 'bl lbl))
+      (xa-be-a64-emit (list 'brk 0)))))
+
+;; Emit a cold-path AArch64 trap call with a minimal frame when frameless so backtraces include the trapping leaf.
+(def xa-be-a64-emit-trap-call-cold (lbl fr st)
+  (let ((st1 (if (xa-be-a64-fr-frameless-p fr)
+               (->> st
+                 (xa-be-a64-emit-cold (list 'stp-pre 29 30 31 -2))
+                 (xa-be-a64-emit-cold (list 'mov-rr 29 31)))
+               st)))
+    (->> st1
+      (xa-be-a64-emit-cold (list 'bl lbl))
+      (xa-be-a64-emit-cold (list 'brk 0)))))
+
 ;; Map an AIR trap kind (`type`, `bounds`, `div0`, `arity`, `overflow`, `cap`, `stack`, `fuel`, `oom`, etc.) to its runtime label.
 (def xa-be-a64-trap-label (kind)
   (cond
@@ -109509,10 +109663,10 @@
              ((and (equal kind "i64") (pairp (cdr args)))
               (->> st
                 (xa-be-a64-load-op-gpr (nth 1 args) 0 loc-map vmap fr nil data-map)
-                (xa-be-a64-emit (list 'b (xa-be-a64-trap-label kind)))))
-             (t (xa-be-a64-emit (list 'b (xa-be-a64-trap-label kind)) st)))))
+                (xa-be-a64-emit-trap-call (xa-be-a64-trap-label kind) fr)))
+             (t (xa-be-a64-emit-trap-call (xa-be-a64-trap-label kind) fr st)))))
         ((equal opstr "unreachable")
-         (xa-be-a64-emit (list 'b "rt_err_type") st))
+         (xa-be-a64-emit-trap-call "rt_err_type" fr st))
         (t (error (cat "Unknown AIR terminator in xa_be_a64: " opstr)))))))
 
 ;; Gather RA locations, resolved AArch64 operands, and liveness flags for a catch handler block's parameters.
@@ -110437,9 +110591,9 @@
   (reverse
     (xa-be-a64-flatten-irs
       (list
-        (xa-be-a64-rt-str-data "a64_d_msg_bad_try" "xa-try expects a 0-arg closure")
+        (xa-be-a64-rt-str-data "a64_d_msg_bad_try" "xa-try expects a 0-arg closure\n")
         (xa-be-a64-rt-str-data "a64_d_msg_sb_try" "xa-try is not available inside a sandbox or another xa-try")
-        (xa-be-a64-rt-str-data "a64_d_msg_bad_ret" "return-val outside catch-return")
+        (xa-be-a64-rt-str-data "a64_d_msg_bad_ret" "return-val outside catch-return\n")
         (xa-be-a64-rt-cstr-data "a64_fl_sbworker" "--sandbox-worker")
         (xa-be-a64-rt-cstr-data "a64_fl_gcsize" "--gc-size")
         (xa-be-a64-rt-cstr-data "a64_fl_gcthresh" "--gc-thresh")
@@ -112805,8 +112959,8 @@
     (xa-be-a64-collect-chunks-lbls (cdr chunks)
       (xa-be-a64-collect-sdefs-into (nth 3 (car chunks)) tbl))))
 
-;; Compile the shaken runtime, synthesize `xa_init_program` and JIT symtab, and link user+runtime chunks into ELF64.
-(def xa-be-a64-finish-elf-from-user (u-chunks cmod0c uses-jit-p bclo-refs0 rt-pr top-fn fn-lbl-map0)
+;; Compile the shaken runtime, synthesize `xa_init_program` and JIT symtab, and link user+runtime+top chunks into ELF64.
+(def xa-be-a64-finish-elf-from-user-opts (u-chunks top-chunks cmod0c uses-jit-p bclo-refs0 rt-pr top-fn fn-lbl-map0)
   (let* ((bclo-tbl (xa-air-rt-bclo-table))
          (rt-mod (car rt-pr))
          (rt-fn-lbl-map (cdr rt-pr))
@@ -112840,10 +112994,29 @@
                                         (xa-be-a64-collect-lbls-into rt-data0))))
                        (xa-air-rt-filter-defined-syms (xa-air-rt-jit-syms-from rt-fn-lbl-map) def-lbls nil))
                      nil))
-         (code-chunks (cons pfx-chunk (xa-append-fast rt-chunks (xa-append-fast u-chunks (list init-chunk)))))
+         (code-chunks (cons pfx-chunk (xa-append-fast rt-chunks (xa-append-fast u-chunks (cons init-chunk top-chunks)))))
          (udata (xa-be-a64-x86data-to-a64-loop (xa-build-user-data modf) nil))
          (data-forms (xa-append-fast (xa-be-a64-rt-data-for-opts bclo-refs-f jit-syms) udata)))
     (xa-be-a64-par-merge-packed code-chunks data-forms 0)))
+
+;; Link compiled user chunks into an AArch64 ELF64 binary with no separate post-init top chunks.
+(def xa-be-a64-finish-elf-from-user (u-chunks cmod0c uses-jit-p bclo-refs0 rt-pr top-fn fn-lbl-map0)
+  (xa-be-a64-finish-elf-from-user-opts u-chunks nil cmod0c uses-jit-p bclo-refs0 rt-pr top-fn fn-lbl-map0))
+
+;; Merge the top-init fused worker result into the main AArch64 fused payload while keeping its code chunks separate.
+(def xa-be-a64-merge-top-fused (top-res mpl new-id)
+  (if (null top-res)
+    (list nil (nth 1 mpl) (nth 2 mpl) (nth 3 mpl) (nth 4 mpl))
+    (if (xa-air-err-p top-res)
+      (error (cdr top-res))
+      (let* ((cmod (nth 1 mpl))
+             (m2 (xa-be-a64-par-merge-fused-res (vec top-res) 0 1 cmod new-id nil
+                   (reverse (nth 2 mpl)) (nth 3 mpl) (nth 4 mpl)
+                   (xa-cmod-xcmsyms cmod) (xa-cmod-xcmsymord cmod)
+                   (xa-cmod-xcmstrs cmod) (xa-cmod-xcmstrord cmod)
+                   (xa-cmod-xcmbigs cmod) (xa-cmod-xcmbigord cmod)
+                   (xa-cmod-xcmquos cmod) (xa-cmod-xcmdata cmod))))
+        (if (xa-air-err-p m2) (error (cdr m2)) (cdr m2))))))
 
 ;; Select the full AArch64 runtime when JIT is used, else tree-shake it (re-including sandbox worker if isolated sandbox is live).
 (def xa-be-a64-shake-rt-for (uses-jit-p lmod extra-roots)
@@ -112868,7 +113041,9 @@
         (if (xa-air-err-p sr)
           (error (cdr sr))
           (let* ((fn-sigs (nth 0 (cdr sr)))
-                 (defs (nth 1 (cdr sr)))
+                 (d-sp (xa-air-split-top-defs (nth 1 (cdr sr)) top-fn nil nil))
+                 (defs (car d-sp))
+                 (top-defs (cdr d-sp))
                  (n-defs (xa-list-len defs))
                  (nworkers 8)
                  (qd (/ n-defs nworkers))
@@ -112878,14 +113053,21 @@
                  (id0 (xa-cmod-xcmid cmodp))
                  (tasks (xa-be-a64-split-fused-chunks-loop defs 0 nworkers qd rd id0 cmodw fn-sigs fn-lbl-map0 top-fn nil))
                  (res-vec (pmap-vec xa-be-a64-par-fused-chunk tasks))
-                 (new-id (+ id0 (* (+ nworkers 1) 10000000)))
+                 (top-res (if (null top-defs)
+                            nil
+                            (xa-be-a64-par-fused-chunk
+                              (list nworkers (+ id0 (* (+ nworkers 1) 10000000)) (* (+ nworkers 1) 1000000)
+                                    top-defs cmodw fn-sigs fn-lbl-map0 top-fn))))
+                 (new-id (+ id0 (* (+ nworkers 2) 10000000)))
                  (mres (xa-be-a64-par-merge-fused-res res-vec 0 nworkers cmodp new-id nil nil nil nil
                          (xa-cmod-xcmsyms cmodp) (xa-cmod-xcmsymord cmodp)
                          (xa-cmod-xcmstrs cmodp) (xa-cmod-xcmstrord cmodp)
                          (xa-cmod-xcmbigs cmodp) (xa-cmod-xcmbigord cmodp)
                          (xa-cmod-xcmquos cmodp) (xa-cmod-xcmdata cmodp)))
-                 (mpl (if (xa-air-err-p mres) (error (cdr mres)) (cdr mres)))
-                 (u-chunks (nth 0 mpl))
+                 (mpl0 (if (xa-air-err-p mres) (error (cdr mres)) (cdr mres)))
+                 (mpl (xa-be-a64-merge-top-fused top-res mpl0 new-id))
+                 (u-chunks (nth 0 mpl0))
+                 (top-chunks (nth 0 mpl))
                  (cmod0c (nth 1 mpl))
                  (u-refs (nth 2 mpl))
                  (bclo-refs0 (nth 3 mpl))
@@ -112893,7 +113075,7 @@
                  (bclo-flbls (xa-be-a64-collect-bclo-flbls bclo-refs0 bclo-tbl nil))
                  (extra-roots (xa-append-fast u-refs (xa-be-a64-extra-roots cmod0c bclo-flbls uses-jit-p)))
                  (rt-pr (xa-be-a64-shake-rt-for uses-jit-p nil extra-roots)))
-            (xa-be-a64-finish-elf-from-user u-chunks cmod0c uses-jit-p bclo-refs0 rt-pr top-fn fn-lbl-map0))))
+            (xa-be-a64-finish-elf-from-user-opts u-chunks top-chunks cmod0c uses-jit-p bclo-refs0 rt-pr top-fn fn-lbl-map0))))
       (let* ((lr (xa-air-l-lower-mod-cmod-opts cmod0 top-fn (list "module" t nil)))
              (hmod (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr)))
              (hfuncs0 (xa-air-mod-funcs hmod))
@@ -112904,17 +113086,23 @@
              (cmod0p (xa-air-preintern-data-loop mod-data cmod0b))
              (data-map (xa-be-a64-build-data-map-loop mod-data (map)))
              (lmod (xa-air-opt-compile-hmod nil hmod))
-             (lfuncs (xa-air-mod-funcs lmod))
-             (u-res (xa-be-a64-compile-mod-packed-par lfuncs fn-lbl-map data-map cmod0p nil nil))
+             (f-sp (xa-air-split-top-fn (xa-air-mod-funcs lmod) top-fn (xa-cmod-xcmfuns cmod0p) nil nil))
+             (u-res (xa-be-a64-compile-mod-packed-par (car f-sp) fn-lbl-map data-map cmod0p nil nil))
              (u-pl (if (xa-air-err-p u-res) (error (cdr u-res)) (cdr u-res)))
              (u-chunks (nth 0 u-pl))
-             (cmod0c (nth 1 u-pl))
+             (cmod0c1 (nth 1 u-pl))
+             (t-res (if (null (cdr f-sp))
+                      (xa-air-ok (list nil cmod0c1))
+                      (xa-be-a64-compile-mod-packed-par (cdr f-sp) fn-lbl-map data-map cmod0c1 nil nil)))
+             (t-pl (if (xa-air-err-p t-res) (error (cdr t-res)) (cdr t-res)))
+             (top-chunks (nth 0 t-pl))
+             (cmod0c (nth 1 t-pl))
              (uses-jit-p (xa-air-rt-mod-uses-jit-p lmod))
              (bclo-refs0 (xa-air-rt-collect-bclo-refs lmod cmod0c))
              (bclo-flbls (xa-be-a64-collect-bclo-flbls bclo-refs0 bclo-tbl nil))
              (extra-roots (xa-be-a64-extra-roots cmod0c bclo-flbls uses-jit-p))
              (rt-pr (xa-be-a64-shake-rt-for uses-jit-p lmod extra-roots)))
-        (xa-be-a64-finish-elf-from-user u-chunks cmod0c uses-jit-p bclo-refs0 rt-pr top-fn fn-lbl-map)))))
+        (xa-be-a64-finish-elf-from-user-opts u-chunks top-chunks cmod0c uses-jit-p bclo-refs0 rt-pr top-fn fn-lbl-map)))))
 
 ;; Compile Alien AST forms to a packed Linux AArch64 ELF64 image with default full-caps, shaken, pure settings.
 (def xa-be-a64-compile-elf-packed (forms) !jit
@@ -113053,17 +113241,25 @@
          (data-map (xa-be-a64-build-data-map-loop mod-data (map)))
          (sb (xa-cmod-sandbox-p cmod0b))
          (lmod (if sb (xa-air-opt-verify-hmod t hmod) (xa-air-opt-compile-hmod nil hmod)))
-         (lfuncs (xa-air-mod-funcs lmod))
+         (f-sp (xa-air-split-top-fn (xa-air-mod-funcs lmod) top-fn (xa-cmod-xcmfuns cmod0b) nil nil))
          (u-res (if sb
-                  (xa-be-a64-compile-mod-loop-opts lfuncs fn-lbl-map data-map cmod0b nil t nil)
-                  (xa-be-a64-compile-mod-par lfuncs fn-lbl-map data-map cmod0b nil nil)))
+                  (xa-be-a64-compile-mod-loop-opts (car f-sp) fn-lbl-map data-map cmod0b nil t nil)
+                  (xa-be-a64-compile-mod-par (car f-sp) fn-lbl-map data-map cmod0b nil nil)))
          (u-pl (if (xa-air-err-p u-res) (error (cdr u-res)) (cdr u-res)))
          (u-irs (nth 0 u-pl))
-         (cmod0c (xa-be-a64-cmod-reset-code (nth 1 u-pl)))
+         (cmod0c1 (xa-be-a64-cmod-reset-code (nth 1 u-pl)))
+         (t-res (if (null (cdr f-sp))
+                  (xa-air-ok (list nil cmod0c1))
+                  (if sb
+                    (xa-be-a64-compile-mod-loop-opts (cdr f-sp) fn-lbl-map data-map cmod0c1 nil t nil)
+                    (xa-be-a64-compile-mod-par (cdr f-sp) fn-lbl-map data-map cmod0c1 nil nil))))
+         (t-pl (if (xa-air-err-p t-res) (error (cdr t-res)) (cdr t-res)))
+         (top-irs (nth 0 t-pl))
+         (cmod0c (xa-be-a64-cmod-reset-code (nth 1 t-pl)))
          (ipr (xa-be-a64-init-program-ir-as "xa_init_program" nil cmod0c top-fn fn-lbl-map))
          (modf (car ipr))
          (init-ir (cdr ipr))
-         (code-forms (reverse (xa-rev-prepend init-ir (xa-be-a64-flatten-irs u-irs nil))))
+         (code-forms (reverse (xa-be-a64-flatten-irs top-irs (xa-rev-prepend init-ir (xa-be-a64-flatten-irs u-irs nil)))))
          (udata (xa-be-a64-x86data-to-a64-loop (xa-build-user-data modf) nil))
          (ext-tbl (xa-be-a64-jit-ext-tbl symalist (map))))
     (xa-be-a64-emit-jit code-forms udata ext-tbl jitvbase)))
@@ -114078,13 +114274,21 @@
                 (attrs (effects read write alloc move hp trap div) (caps))
                 (block entry ((f f64))
                   (= (s val) (call.rt (sym rt_f64_to_str_raw) f))
-                  (ret s))))")
+                  (ret s)))
+              (func r5_trap_leaf ((x val)) -> (val)
+                (attrs (effects trap noreturn) (caps))
+                (block entry ((x val))
+                  (= (ok b1) (l.eq (i 1) (i 0)))
+                  (br ok (bok) (btp)))
+                (block bok () (ret x))
+                (block btp () (attrs cold) (trap (sym i64) x))))")
          (r5-pr (xa-air-parse-str r5-src))
          (r5-mod (if (car r5-pr) (cdr r5-pr) (error (cat "r5 parse: " (cdr r5-pr)))))
          (r5-fmap (xa-sb-put "r5_tst" (list "xfn_r5_tst" "xclo_r5_tst" 1)
                     (xa-sb-put "r5_mcp24" (list "xfn_r5_mcp24" "xclo_r5_mcp24" 2)
                       (xa-sb-put "r5_mcp_big" (list "xfn_r5_mcp_big" "xclo_r5_mcp_big" 2)
-                        (xa-sb-put "r5_f64str" (list "xfn_r5_f64str" "xclo_r5_f64str" 1) (map))))))
+                        (xa-sb-put "r5_f64str" (list "xfn_r5_f64str" "xclo_r5_f64str" 1)
+                          (xa-sb-put "r5_trap_leaf" (list "xfn_r5_trap_leaf" "xclo_r5_trap_leaf" 1) (map)))))))
          (r5-cr (xa-be-a64-compile-mod-opts r5-mod r5-fmap cmod0 nil t))
          (_r5-chk (if (xa-air-err-p r5-cr) (error (cdr r5-cr)) nil))
          (r5-irs (nth 0 (cdr r5-cr)))
@@ -114092,7 +114296,9 @@
          (ir-r5-mcp (nth 1 r5-irs))
          (ir-r5-mcp-big (nth 2 r5-irs))
          (ir-r5-f64 (nth 3 r5-irs))
+         (ir-r5-trap (nth 4 r5-irs))
          (shk-f64 (xa-be-a64-shake-rt-fns r5-mod (xa-air-rt-full-mod "aarch64") nil))
+         (btbl-a64 (xa-be-a64-x86data-to-a64-loop (list (list 0 "xa_exports_table") (list 46 0) (list 46 1112817986) (list 46 0)) nil))
          (pk-sst (xa-be-a64-stream-add-fn-ir
                    (list (list 'lbl "_start") (list 'lbl 1) (list 'adr-lbl 0 "msg")
                          (list 'cbz 0 1) (list 'bcond "eq" "ext_miss") (list 'movz 8 93 0) (list 'svc 0))
@@ -114145,6 +114351,14 @@
                 (not (xa-be-a64-ir-has-op-p ir-r5-mcp 'cmp-i))
                 (xa-be-a64-ir-has-op-p ir-r5-mcp-big 'cmp-i)
                 (xa-be-a64-ir-has-exact-op-p ir-r5-f64 (list 'bl "rt_f64_to_str_raw"))
+                (xa-be-a64-ir-has-exact-op-p ir-r5-trap (list 'stp-pre 29 30 31 -2))
+                (xa-be-a64-ir-has-exact-op-p ir-r5-trap (list 'mov-rr 29 31))
+                (xa-be-a64-ir-has-exact-op-p ir-r5-trap (list 'bl "rt_err_i64_val"))
+                (xa-be-a64-ir-has-exact-op-p ir-r5-trap (list 'brk 0))
+                (not (null (xa-air-rt-find-fn (xa-air-mod-funcs shk-f64) "rt_print_backtrace")))
+                (not (null (xa-air-rt-find-fn (xa-air-mod-funcs shk-f64) "rt_bt_scan_any")))
+                (not (null (xa-air-rt-find-fn (xa-air-mod-funcs shk-f64) "rt_bt_scan_tbl")))
+                (equal (nth 2 btbl-a64) (list 'u64 1112817986))
                 (> (car pk-elf) 65536))))
     (if (and (xa-be-a64-far-unconditional-selftest) (null (car bad-chk)) (null (car bad-big)) (null (car bad-stl)) (null (car bad-ord)) m4b-ok lim-ok gate-ok rx-ok r3-ok r4-ok r5-ok)
       t
@@ -152616,10 +152830,10 @@
 (def xa-check-jit-export-uniq (mod)
   (let ((_ok (xa-jit-export-uniq-loop (xa-export-names-for mod) (xa-cmod-utbl mod)))) mod))
 
-;; Emit `(name-ptr, closure-ptr, arity)` triples for the runtime `xa_exports_table` terminated by three zero qwords.
-(def xa-emit-data-exports (names mod acc)
+;; Emit `(name-ptr, closure-ptr, arity)` triples for `xa_exports_table` without a trailing terminator.
+(def xa-emit-data-exports-body (names mod acc)
   (if (null names)
-    (xa-emit-exports-term-onto acc)
+    acc
     (let* ((fname (car names))
            (frec (cdr (xa-sb-get fname (xa-cmod-xcmfuns mod))))
            (fid (car frec))
@@ -152630,7 +152844,10 @@
         (quad-label elbl)
         (quad-label clbl)
         (quad-data arity)
-        (xa-emit-data-exports (cdr names) mod)))))
+        (xa-emit-data-exports-body (cdr names) mod)))))
+
+(def xa-emit-data-exports (names mod acc)
+  (xa-emit-exports-term-onto (xa-emit-data-exports-body names mod acc)))
 
 ;; Emit the three-qword zero terminator closing an exports or profiling table.
 (def xa-emit-exports-term-onto (acc)
@@ -152638,6 +152855,49 @@
     (quad-data 0)
     (quad-data 0)
     (quad-data 0)))
+
+;; Emit the 24-byte exports terminator carrying the in-bounds `BTBL` sentinel (`1112817986`) in its second qword.
+(def xa-emit-exports-btbl-term-onto (acc)
+  (xa-asm acc
+    (quad-data 0)
+    (quad-data 1112817986)
+    (quad-data 0)))
+
+;; Parse an unsigned decimal integer from `s` starting at `i` until delimiter byte `end-ch`, returning `nil` on mismatch.
+(def xa-parse-uint-until (s i n end-ch acc got-p)
+  (if (fx>= i n)
+    nil
+    (let ((c (char-code-at s i)))
+      (cond
+        ((equal c end-ch) (if got-p acc nil))
+        ((and (fx>= c 48) (fx<= c 57))
+         (xa-parse-uint-until s (fx+ i 1) n end-ch (fx+ (fx* acc 10) (fx- c 48)) t))
+        (t nil)))))
+
+;; Extract the owning function id encoded in a lifted-lambda closure label (`xclo_lam_f<fid>_*`), or `nil`.
+(def xa-parse-lam-btbl-fid (lbl)
+  (let ((p (string-find lbl "xclo_lam_f" 0)))
+    (if (< p 0)
+      nil
+      (xa-parse-uint-until lbl (fx+ p 10) (len lbl) 95 0 nil))))
+
+;; Emit `BTBL` entries mapping lifted-lambda closure labels to their owning function's name symbol.
+(def xa-emit-data-lam-btbl-loop (items mod acc)
+  (if (null items)
+    acc
+    (let ((it (car items)))
+      (if (and (pairp it) (equal (car it) 0) (pairp (cdr it)) (stringp (nth 1 it)))
+        (let* ((clbl (nth 1 it))
+               (fid (xa-parse-lam-btbl-fid clbl)))
+          (if (null fid)
+            (xa-emit-data-lam-btbl-loop (cdr items) mod acc)
+            (let ((elbl (xa-obj-sym "xen_" fid mod)))
+              (xa-asm acc
+                (quad-label elbl)
+                (quad-label clbl)
+                (quad-data 0)
+                (xa-emit-data-lam-btbl-loop (cdr items) mod)))))
+        (xa-emit-data-lam-btbl-loop (cdr items) mod acc)))))
 
 ;; Emit `(name-ptr, call-count, cycle-total)` profiling table entries (`xpc_*_c`/`xpc_*_t`) for every module function.
 (def xa-emit-data-prof-loop (names mod acc)
@@ -152684,10 +152944,12 @@
          (d9 (xa-emit-data-fnclos (xa-cmod-xcmfunord mod) mod d8b))
          (d10 (xa-asm d9 (label "xa_exports_table")))
          (expnames (xa-export-names-for mod))
-         (d11 (xa-emit-data-exports expnames mod d10))
-         (d12 (xa-asm d11 (quad-data 1112817986))))
+         (d11 (xa-emit-data-exports-body expnames mod d10))
+         (d12 (xa-emit-exports-btbl-term-onto d11)))
     (->> d12
-      (xa-emit-data-exports (xa-cmod-xcmfunord mod) mod)
+      (xa-emit-data-exports-body (xa-cmod-xcmfunord mod) mod)
+      (xa-emit-data-lam-btbl-loop (xa-cmod-xcmdata mod) mod)
+      xa-emit-exports-term-onto
       (xa-emit-data-prof-table mod)
       reverse)))
 
@@ -158311,14 +158573,14 @@
                (flbl (xa-fn-lbl-of fid fname cmod))
                (clbl (xa-clo-lbl-of fid fname cmod)))
           (xa-air-build-fn-lbl-map-loop (cdr names) cmod
-            (xa-sb-put fname (list flbl clbl arity) acc)))))))
+            (xa-sb-put fname (list flbl clbl arity fid) acc)))))))
 
 ;; Build the complete AIR function-label map, adding the synthetic top-level init function when top-level forms exist.
 (def xa-air-build-fn-lbl-map (cmod top-fn)
   (let ((m0 (xa-air-build-fn-lbl-map-loop (xa-cmod-xcmfunord cmod) cmod (map))))
     (if (null (xa-cmod-xcmtops cmod))
       m0
-      (xa-sb-put top-fn (list (cat "xfn_" top-fn) (cat "xclo_" top-fn) 0) m0))))
+      (xa-sb-put top-fn (list (cat "xfn_" top-fn) (cat "xclo_" top-fn) 0 nil) m0))))
 
 ;; Index AIR module data items by label into `(kind payload)` entries for backend data lowering.
 (def xa-air-build-data-map-loop (items acc)
@@ -158489,6 +158751,21 @@
       (error (cdr lr))
       (xa-air-opt-verify-hmod (xa-cmod-sandbox-p cmod) (cdr lr)))))
 
+;; Find the last index `<= i` in `s` whose byte equals `ch`, returning `-1` if absent.
+(def xa-str-last-byte (s ch i)
+  (cond
+    ((< i 0) -1)
+    ((equal (char-code-at s i) ch) i)
+    (t (xa-str-last-byte s ch (- i 1)))))
+
+;; Extract the enclosing owner function name from a lifted-lambda symbol `__air_lam_<owner>_<id>`, or `nil`.
+(def xa-air-lam-owner (fname)
+  (let ((n (len fname)))
+    (if (and (fx> n 10) (equal (sub fname 0 10) "__air_lam_"))
+      (let ((us (xa-str-last-byte fname 95 (fx- n 1))))
+        (if (fx> us 10) (sub fname 10 us) nil))
+      nil)))
+
 ;; Assign `(xfn_lam_*, xclo_lam_*, arity)` entries in `fn-lbl-map` for lambda functions lifted by AIR lowering.
 (def xa-air-reg-lifted-lams-pfx-loop (funcs fn-lbl-map objpfx idx)
   (if (null funcs)
@@ -158496,9 +158773,16 @@
     (let* ((afn (car funcs))
            (fname (xa-air-fn-name afn)))
       (if (null (xa-sb-get fname fn-lbl-map))
-        (let ((flbl (xa-cat3 objpfx "xfn_lam_" (str idx)))
-              (clbl (xa-cat3 objpfx "xclo_lam_" (str idx)))
-              (arity (xa-list-len (xa-air-fn-params afn))))
+        (let* ((owner (xa-air-lam-owner fname))
+               (ohit (if (null owner) nil (xa-sb-get owner fn-lbl-map)))
+               (ofid (if (and (not (null ohit)) (pairp (cdr (cdr (cdr (cdr ohit))))))
+                       (nth 3 (cdr ohit))
+                       nil))
+               (flbl (xa-cat3 objpfx "xfn_lam_" (str idx)))
+               (clbl (if (null ofid)
+                       (xa-cat3 objpfx "xclo_lam_t_" (str idx))
+                       (xa-cat4 objpfx "xclo_lam_f" (str ofid) (cat "_" (str idx)))))
+               (arity (xa-list-len (xa-air-fn-params afn))))
           (xa-air-reg-lifted-lams-pfx-loop (cdr funcs)
             (xa-sb-put fname (list flbl clbl arity) fn-lbl-map)
             objpfx (+ idx 1)))
@@ -159067,6 +159351,85 @@
               (xa-cmod-xcmquos mf)
               (xa-cmod-xcmdata mf))))))
 
+;; Predicate recognizing the synthetic `top-fn` or its non-user-defined lifted lambdas so they emit after `xa_init_program`.
+(def xa-air-top-fn-p (fname top-fn funs)
+  (or (equal fname top-fn)
+      (and (null (xa-sb-get fname funs))
+           (let* ((pfx (cat "__air_lam_" (cat top-fn "_")))
+                  (pl (len pfx)))
+             (and (fx>= (len fname) pl) (equal (sub fname 0 pl) pfx))))))
+
+;; Partition lowered AIR functions into `(non-top . top)` lists so top-level init code sits past `xa_init_program`.
+(def xa-air-split-top-fn (funcs top-fn funs non-acc top-acc)
+  (if (null funcs)
+    (cons (reverse non-acc) (reverse top-acc))
+    (let ((afn (car funcs)))
+      (if (xa-air-top-fn-p (xa-air-fn-name afn) top-fn funs)
+        (xa-air-split-top-fn (cdr funcs) top-fn funs non-acc (cons afn top-acc))
+        (xa-air-split-top-fn (cdr funcs) top-fn funs (cons afn non-acc) top-acc)))))
+
+;; Partition scanned user def records into `(non-top . top)` for fused parallel AIR compilation.
+(def xa-air-split-top-defs (defs top-fn non-acc top-acc)
+  (if (null defs)
+    (cons (reverse non-acc) (reverse top-acc))
+    (let ((d (car defs)))
+      (if (equal (nth 0 d) top-fn)
+        (xa-air-split-top-defs (cdr defs) top-fn non-acc (cons d top-acc))
+        (xa-air-split-top-defs (cdr defs) top-fn (cons d non-acc) top-acc)))))
+
+;; Compile separated top-init AIR functions to peepholed x86-64 IR while accumulating their interned constants in `cmod`.
+(def xa-air-compile-top-irs (funcs fn-lbl-map data-map cmod fast-ra-p acc)
+  (if (null funcs)
+    (cons cmod (reverse acc))
+    (let ((res (xa-be-x64-compile-fn-opts (car funcs) fn-lbl-map data-map cmod fast-ra-p (not (null (xa-cmod-sandbox-p cmod))))))
+      (if (xa-air-err-p res)
+        (error (cdr res))
+        (let* ((payload (cdr res))
+               (ir-list (nth 0 payload))
+               (new-cmod (nth 1 payload)))
+          (xa-air-compile-top-irs (cdr funcs) fn-lbl-map data-map (xa-cmod-upd new-cmod :code nil) fast-ra-p
+            (cons (xa-peephole-for-mod ir-list new-cmod) acc)))))))
+
+;; Stream a list of compiled x86-64 IR functions into the ELF stream state `sst`.
+(def xa-air-stream-irs (irs sst)
+  (if (null irs)
+    sst
+    (xa-air-stream-irs (cdr irs) (xa-stream-add-fn-ir (car irs) 4194304 sst))))
+
+;; Merge a fused worker chunk's interned symbols, strings, bigints, quotes, and cold/data items into `mod`.
+(def xa-air-merge-chunk-cmod (cres mod)
+  (let* ((csyms (nth 6 cres))
+         (cstrs (nth 7 cres))
+         (cbigs (nth 8 cres)))
+    (xa-cmod-upd mod
+      :code nil
+      :cold (xa-append-fast (nth 5 cres) (xa-cmod-xcmcold mod))
+      :id (+ (xa-cmod-xcmid mod) 10000000)
+      :syms (xa-par-merge-intern-map csyms (xa-cmod-xcmsyms mod))
+      :symord (xa-append-fast csyms (xa-cmod-xcmsymord mod))
+      :strs (xa-par-merge-intern-map cstrs (xa-cmod-xcmstrs mod))
+      :strord (xa-append-fast cstrs (xa-cmod-xcmstrord mod))
+      :bigs (xa-par-merge-intern-map cbigs (xa-cmod-xcmbigs mod))
+      :bigord (xa-append-fast cbigs (xa-cmod-xcmbigord mod))
+      :quos (xa-append-fast (nth 9 cres) (xa-cmod-xcmquos mod))
+      :data (xa-append-fast (nth 10 cres) (xa-cmod-xcmdata mod)))))
+
+;; Append a compiled worker chunk's aligned machine bytes and shifted symbol definitions onto `sst`.
+(def xa-air-append-chunk-code (cres vbase sst)
+  (let* ((pos0 (car sst))
+         (pad0 (xa-align16-pad pos0))
+         (pos0a (fx+ pos0 pad0))
+         (acc0a (xa-push-nops pad0 (nth 2 sst)))
+         (cpos (nth 0 cres))
+         (plen (nth 1 cres))
+         (pvec (nth 2 cres))
+         (rels (nth 3 cres))
+         (sdefs (nth 4 cres))
+         (cvbase (fx+ vbase pos0a))
+         (gtbl1 (xa-par-shift-defs sdefs cvbase (nth 1 sst)))
+         (acc1 (if (fx= plen 0) acc0a (cons (vec pvec plen rels cvbase) acc0a))))
+    (list (fx+ pos0a cpos) gtbl1 acc1)))
+
 ;; Full x86-64 AIR-to-ELF64 compiler choosing fused parallel, split parallel-verified, or sequential pipelines with full flags.
 (def xa-compile-air-to-elf-full-prof (forms caps-str shk prof pure o2 contracts trace-fn) !jit
   (let* ((cmod0 (xa-air-prep-cmod forms caps-str shk prof pure o2 contracts trace-fn))
@@ -159086,7 +159449,9 @@
                (if (xa-air-err-p sr)
                  (error (cdr sr))
                  (let* ((fn-sigs (nth 0 (cdr sr)))
-                        (defs (nth 1 (cdr sr)))
+                        (d-sp (xa-air-split-top-defs (nth 1 (cdr sr)) top-fn nil nil))
+                        (defs (car d-sp))
+                        (top-defs (cdr d-sp))
                         (n-defs (xa-list-len defs))
                         (nworkers 8)
                         (qd (/ n-defs nworkers))
@@ -159096,15 +159461,22 @@
                         (id0 (xa-cmod-xcmid cmodp))
                         (tasks (xa-air-split-fused-chunks-loop defs 0 nworkers qd rd id0 cmodw fn-sigs fn-lbl-map0 top-fn prof nil))
                         (res-vec (pmap-vec xa-air-par-fused-chunk tasks))
+                        (top-cres (if (null top-defs)
+                                    nil
+                                    (xa-air-par-fused-chunk
+                                      (list nworkers (+ id0 (* (+ nworkers 1) 10000000)) (* (+ nworkers 1) 1000000)
+                                            top-defs cmodw fn-sigs fn-lbl-map0 top-fn prof))))
                         (pos0 (car sst0))
                         (pad0 (xa-align16-pad pos0))
                         (pos0a (fx+ pos0 pad0))
-                        (acc0a (xa-push-nops pad0 (nth 2 sst0))))
-                   (xa-par-merge-chunks-opts res-vec 0 cmodp 4194304 pos0a (nth 1 sst0) acc0a
-                     (xa-cmod-xcmcold cmodp) (xa-cmod-xcmsyms cmodp) (xa-cmod-xcmsymord cmodp)
-                     (xa-cmod-xcmstrs cmodp) (xa-cmod-xcmstrord cmodp)
-                     (xa-cmod-xcmbigs cmodp) (xa-cmod-xcmbigord cmodp)
-                     (xa-cmod-xcmquos cmodp) (xa-cmod-xcmdata cmodp) t))))
+                        (acc0a (xa-push-nops pad0 (nth 2 sst0)))
+                        (mpr (xa-par-merge-chunks-opts res-vec 0 cmodp 4194304 pos0a (nth 1 sst0) acc0a
+                               (xa-cmod-xcmcold cmodp) (xa-cmod-xcmsyms cmodp) (xa-cmod-xcmsymord cmodp)
+                               (xa-cmod-xcmstrs cmodp) (xa-cmod-xcmstrord cmodp)
+                               (xa-cmod-xcmbigs cmodp) (xa-cmod-xcmbigord cmodp)
+                               (xa-cmod-xcmquos cmodp) (xa-cmod-xcmdata cmodp) t))
+                        (cm1 (if (null top-cres) (car mpr) (xa-air-merge-chunk-cmod top-cres (car mpr)))))
+                   (list cm1 (cdr mpr) (if (null top-cres) nil 'chunk) top-cres))))
              (let* ((lres (if par-lower-p
                             (let ((pr (xa-air-par-lower-mod-opts (xa-air-reconstruct-forms cmod0) top-fn verify-p)))
                               (list nil (car pr) (cdr pr)))
@@ -159146,6 +159518,7 @@
                         (lfuncs (if (null prof)
                                   lfuncs0
                                   (xa-air-attach-prof-fids-loop lfuncs0 (xa-cmod-xcmfuns cmod0b) top-fn nil)))
+                        (f-sp (xa-air-split-top-fn lfuncs top-fn (xa-cmod-xcmfuns cmod0b) nil nil))
                         (vctx
                           (if verify-p
                             (let ((lfm-res (xa-air-build-fn-hdr-map-loop lfuncs (map) nil)))
@@ -159156,17 +159529,26 @@
                         (cmodp (xa-air-preintern-data-loop mod-data cmod0b))
                         (cmodw (xa-air-strip-cmod-worker cmodp prof))
                         (id0 (xa-cmod-xcmid cmodp))
-                        (tasks (xa-air-split-chunks-loop lfuncs 0 nworkers q r id0 10000000 cmodw fn-lbl-map data-map vctx fast-ra-p nil))
+                        (n-main (xa-list-len (car f-sp)))
+                        (qm (/ n-main nworkers))
+                        (rm (mod n-main nworkers))
+                        (tasks (xa-air-split-chunks-loop (car f-sp) 0 nworkers qm rm id0 10000000 cmodw fn-lbl-map data-map vctx fast-ra-p nil))
                         (res-vec (pmap-vec xa-air-par-opt-compile-chunk tasks))
+                        (top-cres (if (null (cdr f-sp))
+                                    nil
+                                    (xa-air-par-opt-compile-chunk
+                                      (list (+ id0 (* (+ nworkers 1) 10000000)) (cdr f-sp) cmodw fn-lbl-map data-map vctx fast-ra-p))))
                         (pos0 (car sst0))
                         (pad0 (xa-align16-pad pos0))
                         (pos0a (fx+ pos0 pad0))
-                        (acc0a (xa-push-nops pad0 (nth 2 sst0))))
-                   (xa-par-merge-chunks-opts res-vec 0 cmodp 4194304 pos0a (nth 1 sst0) acc0a
-                     (xa-cmod-xcmcold cmodp) (xa-cmod-xcmsyms cmodp) (xa-cmod-xcmsymord cmodp)
-                     (xa-cmod-xcmstrs cmodp) (xa-cmod-xcmstrord cmodp)
-                     (xa-cmod-xcmbigs cmodp) (xa-cmod-xcmbigord cmodp)
-                     (xa-cmod-xcmquos cmodp) (xa-cmod-xcmdata cmodp) t))
+                        (acc0a (xa-push-nops pad0 (nth 2 sst0)))
+                        (mpr (xa-par-merge-chunks-opts res-vec 0 cmodp 4194304 pos0a (nth 1 sst0) acc0a
+                               (xa-cmod-xcmcold cmodp) (xa-cmod-xcmsyms cmodp) (xa-cmod-xcmsymord cmodp)
+                               (xa-cmod-xcmstrs cmodp) (xa-cmod-xcmstrord cmodp)
+                               (xa-cmod-xcmbigs cmodp) (xa-cmod-xcmbigord cmodp)
+                               (xa-cmod-xcmquos cmodp) (xa-cmod-xcmdata cmodp) t))
+                        (cm1 (if (null top-cres) (car mpr) (xa-air-merge-chunk-cmod top-cres (car mpr)))))
+                   (list cm1 (cdr mpr) (if (null top-cres) nil 'chunk) top-cres))
                  (let* ((no-inl (not (null prof)))
                         (lmod (if verify-p
                                 (xa-air-opt-verify-hmod-opts sb hmod no-inl)
@@ -159174,15 +159556,24 @@
                         (lfuncs0 (xa-air-mod-funcs lmod))
                         (lfuncs (if (null prof)
                                   lfuncs0
-                                  (xa-air-attach-prof-fids-loop lfuncs0 (xa-cmod-xcmfuns cmod0b) top-fn nil))))
-                   (xa-air-compile-fns-loop lfuncs fn-lbl-map data-map cmod0b fast-ra-p sst0))))))
-         (cmod1 (xa-cmod-upd (car fpr) :code nil))
-         (sst1 (cdr fpr))
+                                  (xa-air-attach-prof-fids-loop lfuncs0 (xa-cmod-xcmfuns cmod0b) top-fn nil)))
+                        (f-sp (xa-air-split-top-fn lfuncs top-fn (xa-cmod-xcmfuns cmod0b) nil nil))
+                        (mpr (xa-air-compile-fns-loop (car f-sp) fn-lbl-map data-map cmod0b fast-ra-p sst0))
+                        (tpr (xa-air-compile-top-irs (cdr f-sp) fn-lbl-map data-map (car mpr) fast-ra-p nil)))
+                   (list (car tpr) (cdr mpr) (if (null (cdr tpr)) nil 'irs) (cdr tpr)))))))
+         (cmod1 (xa-cmod-upd (nth 0 fpr) :code nil))
+         (sst1 (nth 1 fpr))
+         (top-kind (nth 2 fpr))
+         (top-val (nth 3 fpr))
          (hmod-ir (xa-emit-stdlib-hooks-in cmod1))
          (hpr (xa-stream-flush-mod hmod-ir 4194304 sst1))
          (ipr (xa-air-compile-init-program (car hpr) top-fn (cdr hpr)))
          (modf (car ipr))
-         (sstf (cdr ipr))
+         (sst-init (cdr ipr))
+         (sstf (cond
+                 ((eq top-kind 'chunk) (xa-air-append-chunk-code top-val 4194304 sst-init))
+                 ((eq top-kind 'irs) (xa-air-stream-irs top-val sst-init))
+                 (t sst-init)))
          (udata (xa-build-user-data modf)))
     (xa-stream-finish-elf sstf rtdata udata 180224)))
 
@@ -159447,13 +159838,14 @@
          (sst2 (cdr rpr))
          (rtdata (xa-air-m4a-rt-data))
          (lmod (xa-air-opt-compile-hmod nil hmod))
-         (lfuncs (xa-air-mod-funcs lmod))
-         (fpr (xa-air-compile-fns-loop lfuncs fn-lbl-map data-map cmod0d nil sst2))
+         (f-sp (xa-air-split-top-fn (xa-air-mod-funcs lmod) top-fn (xa-cmod-xcmfuns cmod0d) nil nil))
+         (fpr (xa-air-compile-fns-loop (car f-sp) fn-lbl-map data-map cmod0d nil sst2))
          (cmod1 (xa-cmod-upd (car fpr) :code nil))
          (sst3 (cdr fpr))
-         (ipr (xa-air-m4a-compile-init-program cmod1 top-fn sst3))
+         (tpr (xa-air-compile-top-irs (cdr f-sp) fn-lbl-map data-map cmod1 nil nil))
+         (ipr (xa-air-m4a-compile-init-program (car tpr) top-fn sst3))
          (modf (car ipr))
-         (sstf (cdr ipr))
+         (sstf (xa-air-stream-irs (cdr tpr) (cdr ipr)))
          (udata (xa-build-user-data modf)))
     (xa-stream-finish-elf sstf rtdata udata 0)))
 
@@ -159595,10 +159987,10 @@
     (xa-rt-data-cstr "m4b_fl_bench" "--bench")
     (xa-rt-data-cstr "m4b_fl_gcstats" "--gc-stats")
     (xa-rt-data-cstr "m4b_fl_raw" "--raw")
-    (xa-air-m4b-data-tstr "m4b_msg_bad_try" "xa-try expects a function")
+    (xa-air-m4b-data-tstr "m4b_msg_bad_try" "xa-try expects a function\n")
     (xa-air-m4b-data-tstr "m4b_msg_sb_try" "xa-try is not available inside a sandbox or another xa-try")
-    (xa-air-m4b-data-tstr "m4b_msg_bad_ret" "return-val outside catch-return")
-    (xa-air-m4b-data-tstr "m4b_msg_bad_call" "Unknown exported function")
+    (xa-air-m4b-data-tstr "m4b_msg_bad_ret" "return-val outside catch-return\n")
+    (xa-air-m4b-data-tstr "m4b_msg_bad_call" "Unknown exported function\n")
     (xa-air-m4b-data-tstr "m4b_msg_bad_cli" "Invalid CLI option\n")
     (xa-air-m4b-data-tstr "m4b_msg_nl" "\n")
     (xa-air-m4b-data-tstr "m4b_msg_dot" ".")
@@ -161497,10 +161889,15 @@
 
 ;; M4b Stage 3: compile user AIR-L functions in parallel and append `xa_init_program`.
 (def xa-air-m4b-stage3-compile (lfuncs fn-lbl-map data-map cmod0d top-fn sst2)
-  (let* ((fpr (xa-air-par-compile-fns lfuncs nil fn-lbl-map data-map cmod0d nil sst2))
+  (let* ((f-sp (xa-air-split-top-fn lfuncs top-fn (xa-cmod-xcmfuns cmod0d) nil nil))
+         (fpr (xa-air-par-compile-fns (car f-sp) nil fn-lbl-map data-map cmod0d nil sst2))
          (cmod1 (xa-cmod-upd (car fpr) :code nil))
-         (sst3 (cdr fpr)))
-    (xa-air-m4b-compile-init-program cmod1 top-fn sst3)))
+         (sst3 (cdr fpr))
+         (tpr (xa-air-compile-top-irs (cdr f-sp) fn-lbl-map data-map cmod1 nil nil))
+         (ipr (xa-air-m4b-compile-init-program (car tpr) top-fn sst3))
+         (modf (car ipr))
+         (sstf (xa-air-stream-irs (cdr tpr) (cdr ipr))))
+    (cons modf sstf)))
 
 ;; Compile forms into a full-featured M4b x86-64 ELF64 binary backed completely by the AIR-compiled runtime.
 (def xa-compile-air-m4b-elf-full (forms caps-str shk pure o2) !jit
