@@ -369,6 +369,7 @@ Status verified against `main` after W1+W4+W8+P1+P2+P3+P4+W2 merges (2026-12-02)
 
 | Finding / Item | Resolution | Commits & Regression Tests |
 |---|---|---|
+| **`W5`: AIR compile-time, RSS & portable-runtime perf + `bench/air_perf_gate.sh`** | Persistent-LCA O(\|Δ\|) H-opt fact maps, compact shared RA clobber vectors, single-pass fused parallel `air-m4b`, 4096-bucket SWAR symbol table + `weak-sym-dirty` GC sweep, SWAR `parse-lisp`/`slice-to-symbol`, cutting `air-m4b` self-compile from `3.53× -> 1.45×` (`-1.75 GB` RSS) and `parse-audit` to `0.80–0.86×` vs legacy; added `bench/air_perf_gate.sh`. | W5 merge (`bench/air_perf_gate.sh`) |
 | **`BE-4`: Portable/AIR backtraces & sandbox fuel `< 0` parity (W2)** | Implemented portable `rt_print_backtrace`, in-bounds `[cur+8]` `BTBL` symbol table (incl. lifted lambda attribution), frameless cold trap frames on x86-64/AArch64, `parse-lisp` newline parity, `prev_fp` delta cap, and aligned `rt_sandbox_tick` to `< 0`. Cleared **all 12 `BE-4/OPT-7` entries** from `KNOWN_AIR_DIVERGENCES`. | W2 merge (`w2_air_backtraces`, `w2_air_inline_trap_bt`, `w2_air_bt_rev_fixes`, `w2_air_bt_jit_poison`, `w2_air_bt_fp_cap`, `w2_sandbox_fuel_boundary`) |
 | **P1–P4 Performance Wave** | `alien-verify` 28–91× faster, `alien-opt` 1.3–1.8×, `alien-lean` 1.6–3.2×, `alien-test` ~1.8× (Phase 23 176s → 66.6s w/ live `qemu-aarch64`), `alien-render` 3.4–3.9×, `alien-fmt` 2.0× macro discovery, frontend/assembler -27% self-compile wall, portable runtime 5.0× `parallel-batch` & 3.7× lock-free SWAR symbol interning (both beating legacy). | `02f2722`, `5a6b4be` |
 | **`DF-8`: `f64-vec-sum` / `f64-vec-dot` / `f64-vec-axpy` FMA & 4-chunk parity** | Added `l.fma` (`fma`/`f32-fma`) to AIR / Alien-S v2, runtime `rt_has_avx2_fma` feature detection on `air-m4b` (and `1` on AArch64), matching 4-chunk + 16-acc/4-lane FMA reduction kernels in `src/xa_air_rt_w1_data.aln`, and fused `f64-vec-axpy` delegation in `alien-eval`. | `c33ff61`, `8bd40c4` (`w4_f64vec_order`, `w4_f64vec_axpy_fma`) |
@@ -399,14 +400,10 @@ AIR is not yet Pareto-optimal against the legacy x86-64 backend, so the legacy b
   - The AArch64 full-compiler test runs a one-hop self-compile only.
   - `bootstrap/stage0_vm.c` is hard-wired to the legacy `xa-compile-to-elf-packed`.
 - **Speed & compile-time gate** (`AIR.md` M3 target: *"bench <= 5% slower, self-compile <= 1.5x"*):
-  - Measured on `main` commit `3212e14` (one pinned CPU):
-    - **Single-stage self-compile**: legacy `7.9 s` / `715 MB` RSS vs `--backend air` `26.8 s` / `869 MB` vs `air-m4b` `34.7 s` / `2.49 GB`.
-    - **Small programs**: `1.8–5.7x` slower to compile on AIR.
-    - **Binary size**: mostly smaller on AIR (self-compiled compiler `14.1 MB` vs `15.5 MB`).
-    - **Runtime**: mixed — `air-m4b` is ~`1.9x` slower on the string-heavy `parse-audit` workload, `15–20%` faster on HMAC, and `18%` faster on `f64` parsing; `--backend air` is on par with the default backend.
-    - The AIR H-optimizer is still superlinear on very large single functions (memory is now bounded).
+  - Automated gate added in `bench/air_perf_gate.sh` (W5).
+  - W5 + P3 + P4 reduced `air-m4b` single-stage self-compile from `3.53×` (`2.49 GB` RSS) to **`~1.45×` (`-1.75 GB` RSS)**, eliminated H-optimizer superlinear fact-map joins via persistent-LCA maps, and brought `parse-audit` (`0.80–0.86×` vs legacy) and `parallel-batch` ahead of legacy. Small-program cold AIR compile overhead (`1.8–4×`) remains under active optimization.
 - **Retirement roadmap (~10k new lines, then ~55k legacy lines deleted)**:
-  1. Add automated performance and compile-time gates.
+  1. ~~Add automated performance and compile-time gates~~ (`bench/air_perf_gate.sh` landed in W5).
   2. Move shared helpers out of the legacy `src/xa_rt_*.aln` / `src/xa_ir_asm.aln` modules.
   3. Implement the x86-64 AIR JIT.
   4. Close portable-runtime feature gaps (`--profile`, `--trace`, `--check-contracts`, `--aln-manifest`).

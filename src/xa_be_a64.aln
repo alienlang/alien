@@ -7982,8 +7982,8 @@
          (bmap (nth 3 mir-res))
          (clo-self-vids (nth 4 mir-res))
          (ra-res (if fast-ra-p
-                   (xa-air-ra-allocate-fast mfn target)
-                   (xa-air-ra-allocate mfn target)))
+                   (xa-air-ra-allocate-fast-opts mfn target check-p)
+                   (xa-air-ra-allocate-opts mfn target check-p)))
          (ra-chk (if check-p
                    (xa-air-ra-check-result mfn target ra-res)
                    (list t nil))))
@@ -8519,7 +8519,7 @@
     (list 'lbl "rt_perm_ptr") (list 'u64 0)
     (list 'lbl "rt_perm_end") (list 'u64 0)
     (list 'lbl "rt_sym_lock") (list 'u64 0)
-    (list 'lbl "rt_sym_buckets") (list 'zeros 8192)
+    (list 'lbl "rt_sym_buckets") (list 'zeros 32768)
     (list 'lbl "rt_semi_size") (list 'u64 33554432)
     (list 'lbl "rt_multicore_active") (list 'u64 0)
     (list 'lbl "rt_node_id") (list 'u64 0)
