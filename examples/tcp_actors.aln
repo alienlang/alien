@@ -7,13 +7,16 @@
   (TcpOk (tag sym) (doubled any) (count i64)))
 
 ;; Pure 0-tag helpers
+;; Guards server handling by accepting only exact integers (rejecting f64) paired with a vector payload.
 (def- valid-tcp-req-p (n vals) -> bool
   (and (numberp n) (not (f64p n)) (vecp vals)))
 
+;; Builds the TcpOk reply carrying twice the received integer and the vector's element count.
 (def- build-tcp-reply (n (vals vec))
   (TcpOk 'tcp-actors-ok (* n 2) (len vals)))
 
 ;; TCP / Actor shell functions
+;; Listens as node 1, validates one TcpReq within 2 seconds, connects to node 2, and replies with TcpOk.
 (def run-server ((server-port i64) (client-port i64)) (!actors !net)
   (node-listen 1 server-port)
   (recv-match
@@ -23,6 +26,7 @@
     (_ (error "Invalid actor request"))
     ((:after 2000) (error "Actor server timed out"))))
 
+;; Connects to node 1, sends a BigInt + vector TcpReq, and awaits the matching TcpOk within 2 seconds.
 (def run-client ((server-port i64)) (!actors !net)
   (node-connect 1 "127.0.0.1" server-port)
   (send (make-pid 1 1)
@@ -33,6 +37,7 @@
     ((:after 2000)
      (error "Actor client timed out"))))
 
+;; Background actor that re-execs this binary with --call run-server and forwards its exit tuple.
 (def spawn-server ((parent pid) (program str) (server-port i64) (client-port i64)) (!actors !exec)
   (send parent
     (sys-exec
@@ -40,6 +45,7 @@
         (cat "(" (str server-port) " " (str client-port) ")"))
       "")))
 
+;; Picks a local port pair, listens as node 2, spawns the server process, and verifies the client round-trip.
 (def demo () (!io !net !exec !actors)
   (let* ((now (sys-time-ns))
          (server-port (+ 22000 (mod (/ now 1000) 10000)))

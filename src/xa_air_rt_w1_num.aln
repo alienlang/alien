@@ -8,17 +8,20 @@
 ;;; 0. Stage-0 Byte-Table Helpers (xa-air-rt-w1n-*)
 ;;; ============================================================================
 
+;; Stage-0 tail-recursive helper extracting fixed-width little-endian bytes from an integer.
 (def xa-air-rt-w1n-u64-bytes (v k acc)
   (if (<= k 0)
     (reverse acc)
     (xa-air-rt-w1n-u64-bytes (/ v 256) (- k 1) (cons (mod v 256) acc))))
 
+;; Flattens a list of 64-bit unsigned table entries into contiguous little-endian raw bytes.
 (def xa-air-rt-w1n-u64s-bytes (xs acc)
   (if (null xs)
     (reverse acc)
     (let ((bs (xa-air-rt-w1n-u64-bytes (car xs) 8 nil)))
       (xa-air-rt-w1n-u64s-bytes (cdr xs) (xa-rev-prepend bs acc)))))
 
+;; Returns the Ryu compressed 128-bit positive power-of-5 base table (26 u64 words) for f64 formatting.
 (def xa-air-rt-w1n-ryu-bsp-list ()
   '(0 1152921504606846976 0 1490116119384765625
     1032610780636961552 1925929944387235853 7910200175544436838 1244603055572228341
@@ -28,6 +31,7 @@
     9630225068416591280 1874621017369538693 665883850346957067 1211445438634777304
     14931890668723713708 1565756531257009982))
 
+;; Returns the Ryu compressed 128-bit inverse power-of-5 base table (30 u64 words) for f64 formatting.
 (def xa-air-rt-w1n-ryu-binv-list ()
   '(1 2305843009213693952 5955668970331000884 1784059615882449851
     8982663654677661702 1380349269358112757 7286864317269821294 2135987035920910082
@@ -38,21 +42,25 @@
     11006974540203867551 1697873161311732311 10313493231639821582 1313665730009899186
     12701016819766672773 2032799256770390445))
 
+;; Returns the Ryu carry/correction words used to reconstruct full-precision positive power-of-5 factors.
 (def xa-air-rt-w1n-ryu-csp-list ()
   '(0 0 6442779239488946176 6220972010396472661
     4635703820235900164 4922510535042617669 4611756388334785872 6149196236022088768
     4617668810500292677 5854773340573897045 261))
 
+;; Returns the Ryu carry/correction words used to reconstruct full-precision inverse power-of-5 factors.
 (def xa-air-rt-w1n-ryu-cinv-list ()
   '(289731507291178324 18018882724040704 4689748411610628096 281767034487892
     4899916674825715712 6148821228368249936 4611756388537161044 286972551626753
     384307163839943697 4612811919680673024 84148496))
 
+;; Generates exact 64-bit powers of 5 (5^0..5^(n-1)) for Ryu scaling and Eisel-Lemire decimal parsing.
 (def xa-air-rt-w1n-p5-list-loop (n cur acc)
   (if (<= n 0)
     (reverse acc)
     (xa-air-rt-w1n-p5-list-loop (- n 1) (* cur 5) (cons cur acc))))
 
+;; Returns IEEE-754 bit patterns for exact f64 powers of 10 (10^0..10^22) for fast float conversion.
 (def xa-air-rt-w1n-f64-pow10-list ()
   '(4607182418800017408 4621819117588971520 4636737291354636288 4652007308841189376
     4666723172467343360 4681608360884174848 4696837146684686336 4711630319722168320
@@ -61,6 +69,7 @@
     4846369599423283200 4861130398305394688 4876203697187506176 4891288408196988160
     4906019910204099648 4921056587992461136 4936209963552724370))
 
+;; Returns the 19 unsigned 64-bit powers of ten (10^0..10^18) emitted into `rt_d_ryu_pow10_u64` for Ryu float formatting.
 (def xa-air-rt-w1n-pow10-u64-list ()
   '(1 10 100 1000 10000 100000 1000000 10000000 100000000 1000000000
     10000000000 100000000000 1000000000000 10000000000000 100000000000000
@@ -70,6 +79,8 @@
 ;;; 1. Public Data Export
 ;;; ============================================================================
 
+;; Public export returning Wave 1 Numerics static (data ...) forms: special-float/error strings,
+;; 2-digit decimal pair table, exact f64 powers of 10, and compressed Ryu tables.
 (def xa-air-rt-w1n-data ()
   (list
     '(data "rt_d_msg_f64_int" "string" "f64->int: value is NaN, infinite, or outside the 64-bit integer range\n")
@@ -94,6 +105,8 @@
 ;;; 2. Public Routines Export (Alien-S v2)
 ;;; ============================================================================
 
+;; Public export returning Wave 1 Numerics Alien-S v2 routines: arbitrary-precision BigInt ops,
+;; fixnum/f64 arithmetic, Ryu shortest-decimal f64->str, and Eisel-Lemire/exact str->f64 parsing.
 (def xa-air-rt-w1n-routines ()
   '(
     ;; ---- Error & BigInt Core ----

@@ -5,65 +5,81 @@
 ;;; 0. Pure Stage-0 Helpers (Sets, FIFO Queue, Skew Heap, Merge Sort, Binary Search)
 ;;; ============================================================================
 
+;; Normalizes a list or vector into a vector for O(1) indexed access in RA passes.
 (def xa-air-ra-to-vec (xs)
   (if (vecp xs) xs (xa-air-list-to-vec xs)))
 
+;; Returns the element count of either a vector or a plain list.
 (def xa-air-ra-vlen (v)
   (if (vecp v) (vec-len v) (xa-list-len v)))
 
+;; Indexed element lookup that works uniformly over vectors and lists.
 (def xa-air-ra-vref (v i)
   (if (vecp v) (vec-ref v i) (nth i v)))
 
+;; Structural membership predicate over a list using `equal`.
 (def xa-air-ra-in-list-p (x xs)
   (cond
     ((null xs) nil)
     ((equal x (car xs)) t)
     (t (xa-air-ra-in-list-p x (cdr xs)))))
 
+;; Prepends an element to a list only if an `equal` entry is not already present.
 (def xa-air-ra-add-unique (x xs)
   (if (xa-air-ra-in-list-p x xs) xs (cons x xs)))
 
+;; Tail-recursively drops all elements `equal` to the target while preserving order.
 (def xa-air-ra-filter-neq (x xs acc)
   (cond
     ((null xs) (reverse acc))
     ((equal x (car xs)) (xa-air-ra-filter-neq x (cdr xs) acc))
     (t (xa-air-ra-filter-neq x (cdr xs) (cons (car xs) acc)))))
 
+;; Accumulator loop indexing list elements to their 0-based positions for O(1) class lookup.
 (def xa-air-ra-map-from-list-loop (xs idx m)
   (if (null xs)
     m
     (xa-air-ra-map-from-list-loop (cdr xs) (fx+ idx 1) (xa-sb-put (car xs) idx m))))
 
+;; Builds an element-to-index map from a register or symbol list for fast membership tests.
 (def xa-air-ra-map-from-list (xs)
   (xa-air-ra-map-from-list-loop xs 0 (map)))
 
+;; Inserts every item of a list into a boolean set map used by worklists and checks.
 (def xa-air-ra-wl-set-loop (xs m)
   (if (null xs) m (xa-air-ra-wl-set-loop (cdr xs) (xa-sb-put (car xs) t m))))
 
+;; Rounds a byte size up to the next multiple of the required stack alignment boundary.
 (def xa-air-ra-align-up (n align)
   (if (or (fx<= align 1) (fx<= n 0))
     (if (fx< n 0) 0 n)
     (let ((rem (fxmod n align)))
       (if (fx= rem 0) n (fx+ n (fx- align rem))))))
 
+;; Fixnum maximum used for extending live-interval endpoints and frame alignment.
 (def xa-air-ra-max2 (a b)
   (if (fx>= a b) a b))
 
+;; Fixnum minimum used for tracking earliest live-interval start positions.
 (def xa-air-ra-min2 (a b)
   (if (fx<= a b) a b))
 
 ;; Two-list FIFO queue: (cons front back)
+;; Returns true when both front and back stacks of the amortized-O(1) FIFO queue are empty.
 (def xa-air-ra-q-empty-p (q)
   (and (null (car q)) (null (cdr q))))
 
+;; Enqueues an item at the back of the two-list FIFO worklist queue in O(1).
 (def xa-air-ra-q-push (x q)
   (cons (car q) (cons x (cdr q))))
 
+;; Enqueues every element of a list in order onto the FIFO worklist queue.
 (def xa-air-ra-q-push-list (xs q)
   (if (null xs)
     q
     (xa-air-ra-q-push-list (cdr xs) (xa-air-ra-q-push (car xs) q))))
 
+;; Dequeues the head item and returns `(cons item next-queue)`, reversing the back stack when needed.
 (def xa-air-ra-q-pop (q)
   (let ((front (car q))
         (back (cdr q)))
@@ -73,6 +89,7 @@
         (cons (car nf) (cons (cdr nf) nil))))))
 
 ;; Sorted ascending integer lists (deduplicated)
+;; Two-pointer merge loop computing the deduplicated union of two sorted integer sets.
 (def xa-air-ra-iset-union-loop (a b acc)
   (cond
     ((null a) (xa-rev-prepend acc b))
@@ -85,12 +102,14 @@
          ((fx> x y) (xa-air-ra-iset-union-loop a (cdr b) (cons y acc)))
          (t (xa-air-ra-iset-union-loop (cdr a) (cdr b) (cons x acc))))))))
 
+;; Computes the sorted set union of two deduplicated integer lists for dataflow liveness.
 (def xa-air-ra-iset-union (a b)
   (cond
     ((null a) b)
     ((null b) a)
     (t (xa-air-ra-iset-union-loop a b nil))))
 
+;; Two-pointer merge loop subtracting sorted integer set `b` from `a`.
 (def xa-air-ra-iset-diff-loop (a b acc)
   (cond
     ((null a) (reverse acc))
@@ -103,12 +122,14 @@
          ((fx> x y) (xa-air-ra-iset-diff-loop a (cdr b) acc))
          (t (xa-air-ra-iset-diff-loop (cdr a) (cdr b) acc)))))))
 
+;; Computes the sorted set difference `a \ b` used for live-out minus block defs/params.
 (def xa-air-ra-iset-diff (a b)
   (cond
     ((null a) nil)
     ((null b) a)
     (t (xa-air-ra-iset-diff-loop a b nil))))
 
+;; Linear equality check on canonical sorted integer sets for liveness fixpoint detection.
 (def xa-air-ra-iset-eq-p (a b)
   (cond
     ((and (null a) (null b)) t)
@@ -116,6 +137,7 @@
     ((fx= (car a) (car b)) (xa-air-ra-iset-eq-p (cdr a) (cdr b)))
     (t nil)))
 
+;; Early-exit membership test on a sorted ascending integer set.
 (def xa-air-ra-iset-has-p (a x)
   (cond
     ((null a) nil)
@@ -124,9 +146,11 @@
     (t (xa-air-ra-iset-has-p (cdr a) x))))
 
 ;; 60-bit fixnum bitmask helpers (valid for element IDs in 0..59)
+;; Computes bitwise `a & ~b` on 60-bit fixnum bitmasks for fast small-CFG liveness.
 (def xa-air-ra-bm-andnot (a b)
   (fxxor a (fxand a b)))
 
+;; Encodes integer IDs into a 60-bit bitmask, returning `-1` if any ID falls outside `0..59`.
 (def xa-air-ra-bm-from-list-loop (xs acc)
   (if (null xs)
     acc
@@ -135,18 +159,21 @@
         -1
         (xa-air-ra-bm-from-list-loop (cdr xs) (fxor acc (fxshl 1 x)))))))
 
+;; Extracts set bit indices from a bitmask into an ascending integer list.
 (def xa-air-ra-bm-to-list-loop (m v acc)
   (if (fx= m 0)
     (reverse acc)
     (let ((nacc (if (not (fx= (fxand m 1) 0)) (cons v acc) acc)))
       (xa-air-ra-bm-to-list-loop (fxshr m 1) (fx+ v 1) nacc))))
 
+;; Converts a 60-bit liveness bitmask back into the canonical sorted integer-set list.
 (def xa-air-ra-bm-to-list (m)
   (if (or (null m) (fx= m 0))
     nil
     (xa-air-ra-bm-to-list-loop m 0 nil)))
 
 ;; Tail-recursive bottom-up merge sort
+;; Dispatches strict-less-than comparison for merge sort across ints, interval starts, pairs, and strings.
 (def xa-air-ra-cmp-lt (cmp-kind a b)
   (cond
     ((eq cmp-kind 'int) (fx< a b))
@@ -160,6 +187,7 @@
     ((eq cmp-kind 'str) (fx< (xa-str-cmp a b) 0))
     (t nil)))
 
+;; Tail-recursive stable merge of two sorted runs under the selected comparator.
 (def xa-air-ra-msort-merge (a b cmp-kind acc)
   (cond
     ((null a) (xa-rev-prepend acc b))
@@ -169,11 +197,13 @@
     (t
      (xa-air-ra-msort-merge (cdr a) b cmp-kind (cons (car a) acc)))))
 
+;; Wraps each input element into a singleton run to seed bottom-up merge sort.
 (def xa-air-ra-msort-wrap (xs acc)
   (if (null xs)
     (reverse acc)
     (xa-air-ra-msort-wrap (cdr xs) (cons (list (car xs)) acc))))
 
+;; Merges adjacent pairs of sorted runs for one bottom-up merge-sort level.
 (def xa-air-ra-msort-pass (runs cmp-kind acc)
   (cond
     ((null runs) (reverse acc))
@@ -184,17 +214,20 @@
        cmp-kind
        (cons (xa-air-ra-msort-merge (car runs) (car (cdr runs)) cmp-kind nil) acc)))))
 
+;; Repeatedly merges runs until a single fully sorted list remains.
 (def xa-air-ra-msort-outer (runs cmp-kind)
   (cond
     ((null runs) nil)
     ((null (cdr runs)) (car runs))
     (t (xa-air-ra-msort-outer (xa-air-ra-msort-pass runs cmp-kind nil) cmp-kind))))
 
+;; Stable, tail-recursive bottom-up merge sort used to order intervals and integer sets.
 (def xa-air-ra-sort (xs cmp-kind)
   (if (or (null xs) (null (cdr xs)))
     xs
     (xa-air-ra-msort-outer (xa-air-ra-msort-wrap xs nil) cmp-kind)))
 
+;; Collapses adjacent duplicate integers in an already-sorted list.
 (def xa-air-ra-dedup-sorted-int-loop (xs prev has-prev acc)
   (if (null xs)
     (reverse acc)
@@ -203,17 +236,20 @@
         (xa-air-ra-dedup-sorted-int-loop (cdr xs) prev has-prev acc)
         (xa-air-ra-dedup-sorted-int-loop (cdr xs) x t (cons x acc))))))
 
+;; Canonicalizes an arbitrary integer list into a sorted, deduplicated integer set.
 (def xa-air-ra-iset-from-list (xs)
   (if (null xs)
     nil
     (xa-air-ra-dedup-sorted-int-loop (xa-air-ra-sort xs 'int) 0 nil nil)))
 
 ;; Iterative tail-recursive skew min-heap: node = (list key val left right)
+;; Min-heap ordering comparator breaking key ties deterministically on numeric values.
 (def xa-air-ra-heap-lt (k1 v1 k2 v2)
   (if (fx= k1 k2)
     (if (and (numberp v1) (numberp v2)) (fx< v1 v2) nil)
     (fx< k1 k2)))
 
+;; Rebuilds skew-heap nodes along the merge spine while swapping children to preserve amortized balance.
 (def xa-air-ra-heap-up (acc stk)
   (if (null stk)
     acc
@@ -222,6 +258,7 @@
         (list (nth 0 fr) (nth 1 fr) acc (nth 2 fr))
         (cdr stk)))))
 
+;; Iteratively descends the right spines of two skew heaps onto an explicit continuation stack.
 (def xa-air-ra-heap-down (h1 h2 stk)
   (cond
     ((null h1) (xa-air-ra-heap-up h2 stk))
@@ -233,18 +270,23 @@
      (xa-air-ra-heap-down h1 (nth 3 h2)
        (cons (list (nth 0 h2) (nth 1 h2) (nth 2 h2)) stk)))))
 
+;; Merges two skew min-heaps in amortized O(log n) for spill-slot expiration and recycling.
 (def xa-air-ra-heap-merge (h1 h2)
   (cond
     ((null h1) h2)
     ((null h2) h1)
     (t (xa-air-ra-heap-down h1 h2 nil))))
 
+;; Inserts a `(key, val)` entry into the skew min-heap by merging a singleton node.
 (def xa-air-ra-heap-push (h k v)
   (xa-air-ra-heap-merge h (list k v nil nil)))
 
+;; Reads the minimum key at the root of a non-empty skew min-heap.
 (def xa-air-ra-heap-min-key (h) (nth 0 h))
+;; Reads the payload value associated with the root of a non-empty skew min-heap.
 (def xa-air-ra-heap-min-val (h) (nth 1 h))
 
+;; Removes the minimum root node by merging its left and right sub-heaps.
 (def xa-air-ra-heap-pop (h)
   (xa-air-ra-heap-merge (nth 2 h) (nth 3 h)))
 
@@ -259,6 +301,8 @@
         ((fx>= x hi) (xa-air-ra-vec-any-between-loop v lo hi l (fx- mid 1)))
         (t t)))))
 
+;; Entry point checking via binary search whether any sorted position lies strictly inside `(lo, hi)`.
+;; Used to detect safepoint, call, and register-clobber crossings over a live interval.
 (def xa-air-ra-vec-any-between-p (v lo hi)
   (if (or (null v) (fx= (vec-len v) 0) (fx>= (fx+ lo 1) hi))
     nil
@@ -268,6 +312,7 @@
 ;;; 1. Target Register Descriptors (docs/AIR.md §7.5)
 ;;; ============================================================================
 
+;; Constructs a target register descriptor with pre-indexed class maps and combined unprotected pools.
 (def xa-air-ra-mk-target (name root rawsave scratch fp fpsave pinned reserved stack-align args rets)
   (list 'ra-target
     name
@@ -292,29 +337,51 @@
     (xa-append-fast scratch rawsave)
     (xa-append-fast fp fpsave)))
 
+;; Accessor for the target architecture name (e.g. `"x86-64"` or `"aarch64"`).
 (def xa-air-ra-tgt-name (t) (nth 1 t))
+;; Accessor for callee-saved GPRs scanned as GC roots across safepoints.
 (def xa-air-ra-tgt-root (t) (nth 2 t))
+;; Accessor for callee-saved GPRs reserved for raw non-GC integers across calls/safepoints.
 (def xa-air-ra-tgt-rawsave (t) (nth 3 t))
+;; Accessor for caller-saved GPRs clobbered across calls and safepoints.
 (def xa-air-ra-tgt-scratch (t) (nth 4 t))
+;; Accessor for caller-saved FP/SIMD registers clobbered across calls and safepoints.
 (def xa-air-ra-tgt-fp (t) (nth 5 t))
+;; Accessor for callee-saved FP registers preserved across calls and safepoints.
 (def xa-air-ra-tgt-fpsave (t) (nth 6 t))
+;; Accessor for ABI/runtime-pinned registers (e.g. heap/frame/stack pointers) never allocatable.
 (def xa-air-ra-tgt-pinned (t) (nth 7 t))
+;; Accessor for dedicated scratch registers reserved for parallel-copy cycle breaking and fixups.
 (def xa-air-ra-tgt-reserved (t) (nth 8 t))
+;; Accessor for the target's minimum stack frame alignment in bytes (8 on x86-64, 16 on AArch64).
 (def xa-air-ra-tgt-stack-align (t) (nth 9 t))
+;; Accessor for the ordered integer ABI argument registers used when lowering call uses.
 (def xa-air-ra-tgt-args (t) (nth 10 t))
+;; Accessor for the ordered integer ABI return registers used when lowering call/ret defs.
 (def xa-air-ra-tgt-rets (t) (nth 11 t))
+;; Accessor for the pre-concatenated `scratch + root` register pool for non-crossing GC values.
 (def xa-air-ra-tgt-val-unprot (t) (nth 19 t))
+;; Accessor for the pre-concatenated `scratch + rawsave` register pool for non-crossing raw ints.
 (def xa-air-ra-tgt-raw-unprot (t) (nth 20 t))
+;; Accessor for the pre-concatenated `fp + fpsave` register pool for non-crossing FP values.
 (def xa-air-ra-tgt-fp-unprot (t) (nth 21 t))
 
+;; O(1) predicate testing whether a physical register belongs to the target's GC root class.
 (def xa-air-ra-tgt-is-root-p (tgt r) (xa-sb-has-p r (nth 12 tgt)))
+;; O(1) predicate testing whether a physical register belongs to the callee-saved raw GPR class.
 (def xa-air-ra-tgt-is-rawsave-p (tgt r) (xa-sb-has-p r (nth 13 tgt)))
+;; O(1) predicate testing whether a physical register belongs to the caller-saved GPR class.
 (def xa-air-ra-tgt-is-scratch-p (tgt r) (xa-sb-has-p r (nth 14 tgt)))
+;; O(1) predicate testing whether a physical register belongs to the caller-saved FP/SIMD class.
 (def xa-air-ra-tgt-is-fp-p (tgt r) (xa-sb-has-p r (nth 15 tgt)))
+;; O(1) predicate testing whether a physical register belongs to the callee-saved FP class.
 (def xa-air-ra-tgt-is-fpsave-p (tgt r) (xa-sb-has-p r (nth 16 tgt)))
+;; O(1) predicate testing whether a physical register is runtime-pinned and forbidden to RA.
 (def xa-air-ra-tgt-is-pinned-p (tgt r) (xa-sb-has-p r (nth 17 tgt)))
+;; O(1) predicate testing whether a physical register is reserved for lowering temporaries.
 (def xa-air-ra-tgt-is-reserved-p (tgt r) (xa-sb-has-p r (nth 18 tgt)))
 
+;; Classifies a physical register name into its target register class symbol for legality checks.
 (def xa-air-ra-tgt-reg-class (tgt r)
   (cond
     ((xa-air-ra-tgt-is-root-p tgt r) 'root)
@@ -326,6 +393,7 @@
     ((xa-air-ra-tgt-is-reserved-p tgt r) 'reserved)
     (t 'unknown)))
 
+;; Defines the x86-64 target register descriptor (root `rbx/r14/r15`, pinned `r12/r13/rbp/rsp`, reserved `r11`).
 (def xa-air-ra-target-x64 ()
   (xa-air-ra-mk-target
     "x86-64"
@@ -341,6 +409,7 @@
     (list "rdi" "rsi" "rdx" "rcx" "r8" "r9")
     (list "rax" "rdx" "rcx" "r8")))
 
+;; Defines the AArch64 target register descriptor (root `x19..x22`, rawsave `x23..x25`, fpsave `d8..d15`, reserved `x16/x17`).
 (def xa-air-ra-target-a64 ()
   (xa-air-ra-mk-target
     "aarch64"
@@ -363,21 +432,29 @@
 ;;; ============================================================================
 
 ;; vreg: (list vid name rep-type)
+;; Constructs a virtual register record after normalizing its AIR representation type.
 (def xa-air-ra-mk-vreg (vid name rep-type)
   (list vid name (xa-air-ra-norm-rep rep-type)))
 
+;; Accessor for the dense integer virtual register ID.
 (def xa-air-ra-vreg-id (v) (nth 0 v))
+;; Accessor for the source AIR variable name associated with a vreg.
 (def xa-air-ra-vreg-name (v) (nth 1 v))
+;; Accessor for the normalized representation string (`"val"`, `"i64"`, `"f64"`, `"ptr"`, `"b1"`, `"simd"`).
 (def xa-air-ra-vreg-rep (v) (nth 2 v))
 
 ;; use / def operands
+;; Constructs an instruction use operand pairing a vreg ID with its register constraint.
 (def xa-air-ra-mk-use (vid constraint)
   (list 'use vid constraint))
 
+;; Constructs an instruction def operand pairing a vreg ID with its register/tied/early constraint.
 (def xa-air-ra-mk-def (vid constraint)
   (list 'def vid constraint))
 
+;; Accessor for the vreg ID inside a MIR use or def operand.
 (def xa-air-ra-opnd-vid (o) (nth 1 o))
+;; Accessor for the allocation constraint (`'any`, `'fp`, `'scratch`, `'early`, `(fixed r)`, `(tied i)`) on an operand.
 (def xa-air-ra-opnd-con (o) (nth 2 o))
 
 ;; minst: (list op uses defs clobbers flags)
@@ -386,42 +463,65 @@
 (def xa-air-ra-mk-minst (op uses defs clobbers flags)
   (list op uses defs clobbers flags))
 
+;; Accessor for the MIR instruction opcode string.
 (def xa-air-ra-minst-op (mi) (nth 0 mi))
+;; Accessor for the MIR instruction's list of use operands.
 (def xa-air-ra-minst-uses (mi) (nth 1 mi))
+;; Accessor for the MIR instruction's list of def operands.
 (def xa-air-ra-minst-defs (mi) (nth 2 mi))
+;; Accessor for the list of physical registers explicitly clobbered by a MIR instruction.
 (def xa-air-ra-minst-clobbers (mi) (nth 3 mi))
+;; Accessor for the MIR instruction's effect/control bitmask (safepoint, call, flags, arena, catch).
 (def xa-air-ra-minst-flags (mi) (nth 4 mi))
 
 ;; mblk: (list bid name cold-p params minsts succs edge-copies [handler-p])
+;; Constructs a standard (non-handler) MIR basic block with its instructions stored as a vector.
 (def xa-air-ra-mk-mblk (bid name cold-p params minsts succs edge-copies)
   (list bid name cold-p params (xa-air-ra-to-vec minsts) succs edge-copies))
 
+;; Constructs a MIR basic block with an explicit catch-handler flag for must-spill enforcement.
 (def xa-air-ra-mk-mblk-h (bid name cold-p handler-p params minsts succs edge-copies)
   (list bid name cold-p params (xa-air-ra-to-vec minsts) succs edge-copies handler-p))
 
+;; Accessor for the dense integer block ID.
 (def xa-air-ra-mblk-id (b) (nth 0 b))
+;; Accessor for the symbolic/string block label name.
 (def xa-air-ra-mblk-name (b) (nth 1 b))
+;; Accessor for the cold-block attribute used to push slow paths to the end of RPO layout.
 (def xa-air-ra-mblk-cold-p (b) (nth 2 b))
+;; Accessor for the block's SSA parameter vreg IDs.
 (def xa-air-ra-mblk-params (b) (nth 3 b))
+;; Accessor for the block's vector of MIR instructions (including its lowered terminator).
 (def xa-air-ra-mblk-minsts (b) (nth 4 b))
+;; Accessor for the block's sorted successor block IDs (including abnormal catch edges).
 (def xa-air-ra-mblk-succs (b) (nth 5 b))
+;; Accessor for outgoing SSA block-argument parallel copies `((succ-bid ((dst . src) ...)) ...)`.
 (def xa-air-ra-mblk-edge-copies (b) (nth 6 b))
 
+;; Returns true if the block carries the optional catch-handler flag at index 7.
 (def xa-air-ra-mblk-handler-p (b)
   (let ((t7 (cdr (cdr (cdr (cdr (cdr (cdr (cdr b)))))))))
     (if (pairp t7) (not (null (car t7))) nil)))
 
 ;; mfn: (list 'ra-mfn name vregs blks has-safepoint has-catch attrs)
+;; Constructs a MIR function record with vreg and block vectors plus safepoint/catch summary flags.
 (def xa-air-ra-mk-mfn (name vregs blks has-safepoint has-catch attrs)
   (list 'ra-mfn name (xa-air-ra-to-vec vregs) (xa-air-ra-to-vec blks) has-safepoint has-catch attrs))
 
+;; Accessor for the MIR function name.
 (def xa-air-ra-mfn-name (f) (nth 1 f))
+;; Accessor for the MIR function's vreg descriptor vector.
 (def xa-air-ra-mfn-vregs (f) (nth 2 f))
+;; Accessor for the MIR function's MIR basic block vector.
 (def xa-air-ra-mfn-blks (f) (nth 3 f))
+;; Accessor for whether the function contains any safepoint (forcing a GC-counted frame).
 (def xa-air-ra-mfn-has-safepoint (f) (nth 4 f))
+;; Accessor for whether the function uses exception catching (forcing full callee-saved preservation).
 (def xa-air-ra-mfn-has-catch (f) (nth 5 f))
+;; Accessor for the function-level AIR attributes propagated onto the MIR function.
 (def xa-air-ra-mfn-attrs (f) (nth 6 f))
 
+;; Canonicalizes AIR value types (including narrow ints, f32/f64, and vector forms) to allocator rep strings.
 (def xa-air-ra-norm-rep (ty)
   (cond
     ((symbolp ty) (xa-air-ra-norm-rep (string-downcase (symbol-to-string ty))))
@@ -438,6 +538,7 @@
     ((and (pairp ty) (or (equal (car ty) 'vec) (equal (car ty) 'v))) "simd")
     (t "val")))
 
+;; Maps a normalized rep string into the allocator's four register/spill classes: `val`, `fp`, `simd`, or `raw-int`.
 (def xa-air-ra-rep-kind (rep)
   (let ((nr (xa-air-ra-norm-rep rep)))
     (cond
@@ -447,6 +548,7 @@
       (t 'raw-int))))
 
 ;; AIR -> Mock-MIR Bridge (xa-air-ra-from-air-fn)
+;; Assigns dense sequential vreg IDs to ordered AIR variables and builds name-to-vid and vid-to-rep maps.
 (def xa-air-ra-bridge-vregs-loop (vars valtbl vid vmap vrep-m acc)
   (if (null vars)
     (list vmap vrep-m (xa-air-list-to-vec (reverse acc)))
@@ -461,6 +563,7 @@
         (xa-sb-put vid rep vrep-m)
         (cons (xa-air-ra-mk-vreg vid nm rep) acc)))))
 
+;; Maps every AIR block label name to its dense integer block ID.
 (def xa-air-ra-bridge-blk-map-loop (blocks i n bmap)
   (if (fx>= i n)
     bmap
@@ -468,6 +571,7 @@
            (bname (xa-air-blk-name blk)))
       (xa-air-ra-bridge-blk-map-loop blocks (fx+ i 1) n (xa-sb-put bname i bmap)))))
 
+;; Resolves an AIR block's formal parameter names to their assigned MIR vreg IDs.
 (def xa-air-ra-bridge-param-vids (params vmap acc)
   (if (null params)
     (reverse acc)
@@ -478,6 +582,7 @@
         vmap
         (if (null vid) acc (cons vid acc))))))
 
+;; Builds a block-indexed vector of formal parameter vreg ID lists for edge-copy construction.
 (def xa-air-ra-bridge-blk-param-vids-loop (blocks i n vmap acc)
   (if (fx>= i n)
     (xa-air-list-to-vec (reverse acc))
@@ -486,6 +591,7 @@
         blocks (fx+ i 1) n vmap
         (cons (xa-air-ra-bridge-param-vids (xa-air-blk-params blk) vmap nil) acc)))))
 
+;; Classifies high-level AIR heap/runtime ops that may trigger GC and therefore act as safepoints.
 (def xa-air-ra-bridge-is-h-gc-op-p (opstr)
   (or (equal opstr "h.cons") (equal opstr "h.vec.new") (equal opstr "h.vec.set")
       (equal opstr "h.vec.set.reuse") (equal opstr "h.map.put") (equal opstr "h.map.put.reuse")
@@ -496,6 +602,7 @@
       (equal opstr "l.alloc.fill") (equal opstr "h.car") (equal opstr "h.cdr")
       (equal opstr "h.vec.ref") (equal opstr "h.map.get") (equal opstr "h.catch.exit")))
 
+;; Classifies AIR comparison and overflow-arithmetic ops that define hardware condition flags.
 (def xa-air-ra-bridge-is-flag-def-op-p (opstr)
   (or (equal opstr "l.add.ovf") (equal opstr "l.sub.ovf") (equal opstr "l.mul.ovf")
       (equal opstr "l.add.c") (equal opstr "l.sub.c")
@@ -507,6 +614,7 @@
       (equal opstr "h.lt") (equal opstr "h.le") (equal opstr "h.gt")
       (equal opstr "h.ge") (equal opstr "h.eq") (equal opstr "h.ne")))
 
+;; Classifies AIR binary ops lowered to destructive two-address x86-64 instructions needing a tied def.
 (def xa-air-ra-bridge-is-x64-2addr-p (opstr)
   (or (equal opstr "l.add") (equal opstr "l.sub") (equal opstr "l.and")
       (equal opstr "l.or") (equal opstr "l.xor") (equal opstr "l.shl")
@@ -516,6 +624,7 @@
       (equal opstr "l.fadd") (equal opstr "l.fsub") (equal opstr "l.fmul")
       (equal opstr "l.fdiv")))
 
+;; Resolves an AIR instruction's destination names to their MIR vreg IDs.
 (def xa-air-ra-bridge-dst-vids (dsts vmap acc)
   (if (null dsts)
     (reverse acc)
@@ -603,9 +712,11 @@
         (cdr dvids) (fx+ idx 1) vrep-m opstr target call-p ret-p tied0-ok x64-p gidx1 fidx1
         (cons (xa-air-ra-mk-def vid con) acc)))))
 
+;; Checks whether raw argument 0 is a variable operand so x86-64 two-address ops can legally tie def0 to use0.
 (def xa-air-ra-bridge-raw-arg0-var-p (raw-args)
   (and (pairp raw-args) (eq (xa-air-v-op-tag (car raw-args)) 'var)))
 
+;; Lowers one AIR instruction into a MIR instruction with ABI constraints, clobber sets, and effect flags.
 (def xa-air-ra-bridge-inst (ins vmap vrep-m target)
   (let* ((op (xa-air-inst-op ins))
          (opstr (str op))
@@ -660,6 +771,7 @@
          (defs (xa-air-ra-bridge-build-defs def-vids 0 vrep-m opstr target call-p nil tied0-ok x64-p 0 0 nil)))
     (xa-air-ra-mk-minst opstr uses defs clobbers flags)))
 
+;; Lowers all body instructions of an AIR block into an ordered list of MIR instructions.
 (def xa-air-ra-bridge-insts-loop (insts i n vmap vrep-m target acc)
   (if (fx>= i n)
     (reverse acc)
@@ -667,6 +779,7 @@
       insts (fx+ i 1) n vmap vrep-m target
       (cons (xa-air-ra-bridge-inst (xa-air-v-inst-at insts i) vmap vrep-m target) acc))))
 
+;; Zips successor block parameter vregs with branch variable arguments to form `(dst . src)` edge-copy pairs.
 (def xa-air-ra-bridge-edge-pairs (params args vmap acc)
   (if (or (null params) (null args))
     (reverse acc)
@@ -680,6 +793,7 @@
               (cons (cons pvid vid) acc))))
         (xa-air-ra-bridge-edge-pairs (cdr params) (cdr args) vmap acc)))))
 
+;; Extracts successor block IDs and edge-copy lists from branch/switch target operands.
 (def xa-air-ra-bridge-blk-refs-loop (xs bmap bpvids vmap succs-acc ec-acc)
   (if (null xs)
     (cons (reverse succs-acc) (reverse ec-acc))
@@ -699,6 +813,7 @@
                 (if (null pairs) ec-acc (cons (list sbid pairs) ec-acc))))))
         (xa-air-ra-bridge-blk-refs-loop (cdr xs) bmap bpvids vmap succs-acc ec-acc)))))
 
+;; Scans block body instructions for `h.case` dispatch ops to collect their target successors and edge copies.
 (def xa-air-ra-bridge-hcase-refs-insts (insts i n bmap bpvids vmap succs-acc ec-acc)
   (if (fx>= i n)
     (cons succs-acc ec-acc)
@@ -713,6 +828,7 @@
         (xa-air-ra-bridge-hcase-refs-insts insts (fx+ i 1) n bmap bpvids vmap succs-acc ec-acc)))))
 
 ;; Compute catch handler targets & active catch stack per block on air-fn
+;; Simulates `h.catch.enter`/`h.catch.exit` stack updates across a block and records abnormal edges to active handlers.
 (def xa-air-ra-bridge-catch-step-insts (insts i n bmap cstk abn-acc htargets-acc pushed-full)
   (if (fx>= i n)
     (list cstk abn-acc htargets-acc)
@@ -743,6 +859,7 @@
              (xa-air-ra-bridge-catch-step-insts
                insts (fx+ i 1) n bmap cstk abn-acc htargets-acc pushed-full))))))))
 
+;; Collects normal CFG successors of an AIR block for forward catch-stack propagation.
 (def xa-air-ra-bridge-catch-succs (blocks blk bmap)
   (let* ((insts (xa-air-blk-insts blk))
          (term (xa-air-blk-term blk))
@@ -751,6 +868,7 @@
                (xa-air-ra-bridge-blk-refs-loop (xa-air-term-args term) bmap (vec) (map) nil nil))))
     (xa-air-ra-iset-from-list (xa-append-fast (car hr) (car tr)))))
 
+;; Seeds unvisited successor blocks onto the catch-stack BFS worklist with the outgoing catch stack.
 (def xa-air-ra-bridge-catch-wl-push (targets cstk cstk-in q vis)
   (if (null targets)
     (list cstk-in q vis)
@@ -763,6 +881,7 @@
           (xa-sb-put tb t vis))
         (xa-air-ra-bridge-catch-wl-push (cdr targets) cstk cstk-in q vis)))))
 
+;; Enqueues newly discovered catch handler blocks with the enclosing catch stack active before `h.catch.enter`.
 (def xa-air-ra-bridge-catch-prop-handlers (htargets cstk-in q vis)
   (if (null htargets)
     (list cstk-in q vis)
@@ -770,6 +889,7 @@
            (res (xa-air-ra-bridge-catch-wl-push (list (nth 0 h)) (nth 1 h) cstk-in q vis)))
       (xa-air-ra-bridge-catch-prop-handlers (cdr htargets) (nth 0 res) (nth 1 res) (nth 2 res)))))
 
+;; Runs forward BFS over the AIR CFG to compute abnormal control-flow edges from throwing blocks to active handlers.
 (def xa-air-ra-bridge-catch-wl (q vis blocks bmap cstk-in abn-edges-m)
   (if (xa-air-ra-q-empty-p q)
     abn-edges-m
@@ -795,12 +915,14 @@
            (pr2 (xa-air-ra-bridge-catch-prop-handlers htargets (nth 0 pr1) (nth 1 pr1) (nth 2 pr1))))
       (xa-air-ra-bridge-catch-wl (nth 1 pr2) (nth 2 pr2) blocks bmap (nth 0 pr2) abn-m1))))
 
+;; Returns true if any MIR instruction in a list has at least one bit set from the given flags mask.
 (def xa-air-ra-bridge-any-flag-p (minsts mask)
   (cond
     ((null minsts) nil)
     ((not (fx= (fxand (xa-air-ra-minst-flags (car minsts)) mask) 0)) t)
     (t (xa-air-ra-bridge-any-flag-p (cdr minsts) mask))))
 
+;; Lowers every AIR block (body, terminator, normal/abnormal successors, edge copies) and tracks function-wide safepoint/catch flags.
 (def xa-air-ra-bridge-blocks-loop (blocks i n bmap bpvids vmap vrep-m abn-edges-m target blk-acc sp-p catch-p)
   (if (fx>= i n)
     (list (xa-air-list-to-vec (reverse blk-acc)) sp-p catch-p)
@@ -845,12 +967,14 @@
         (or sp-p blk-sp)
         (or catch-p blk-catch)))))
 
+;; Fast pre-check detecting whether any AIR block has the `handler` attribute so non-catching functions skip catch BFS.
 (def xa-air-ra-blocks-have-handler-p (blocks i n)
   (cond
     ((fx>= i n) nil)
     ((xa-air-v-has-attr-p (xa-air-blk-attrs (xa-air-v-blk-at blocks i)) "handler") t)
     (t (xa-air-ra-blocks-have-handler-p blocks (fx+ i 1) n))))
 
+;; Top-level AIR-to-MIR bridge producing a complete `ra-mfn` ready for RPO, liveness, and register allocation.
 (def xa-air-ra-from-air-fn (air-fn target)
   (let* ((blocks (xa-air-fn-blocks air-fn))
          (nblks (xa-air-v-nblks blocks))
@@ -882,12 +1006,14 @@
 ;;; 3. RPO Block Linearization (entry 0 first, cold last, unreachable appended)
 ;;; ============================================================================
 
+;; Sliding-window substring search helper used to match cold block naming heuristics.
 (def xa-air-ra-str-has-loop (hay needle i lim nl)
   (cond
     ((fx> i lim) nil)
     ((equal (sub hay i (fx+ i nl)) needle) t)
     (t (xa-air-ra-str-has-loop hay needle (fx+ i 1) lim nl))))
 
+;; Returns true if `needle` occurs anywhere inside `hay`.
 (def xa-air-ra-str-has-p (hay needle)
   (let ((lh (len hay))
         (ln (len needle)))
@@ -895,6 +1021,7 @@
       nil
       (xa-air-ra-str-has-loop hay needle 0 (fx- lh ln) ln))))
 
+;; Heuristically identifies cold blocks (cold/handler attr, trap/tailcall terminator, or slow/err/oob label) to defer in layout.
 (def xa-air-ra-rpo-cold-blk-p (blk)
   (or (xa-air-ra-mblk-cold-p blk)
       (xa-air-ra-mblk-handler-p blk)
@@ -910,6 +1037,7 @@
                   (xa-air-ra-str-has-p low "oob")
                   (xa-air-ra-str-has-p low "fail")))))))
 
+;; Orders DFS successors with cold blocks pushed first so reverse postorder places hot paths before cold paths.
 (def xa-air-ra-rpo-split-succs (succs blks hot-acc cold-acc)
   (if (null succs)
     (xa-append-fast (reverse cold-acc) (reverse hot-acc))
@@ -920,6 +1048,7 @@
         (xa-air-ra-rpo-split-succs (cdr succs) blks hot-acc (cons s cold-acc))
         (xa-air-ra-rpo-split-succs (cdr succs) blks (cons s hot-acc) cold-acc)))))
 
+;; Iterative explicit-stack DFS building reverse postorder over reachable CFG blocks.
 (def xa-air-ra-rpo-dfs-loop (stk blks nblks vis rpo)
   (if (null stk)
     (cons vis rpo)
@@ -936,6 +1065,7 @@
               (xa-air-ra-rpo-dfs-loop (cons (cons s ssuccs) nstk) blks nblks (xa-sb-put s t vis) rpo))
             (xa-air-ra-rpo-dfs-loop nstk blks nblks vis rpo)))))))
 
+;; Appends RPO traversals of any unreachable blocks after reachable blocks so every block gets a linear span.
 (def xa-air-ra-rpo-unreached-loop (i nblks blks vis acc)
   (cond
     ((fx>= i nblks) acc)
@@ -945,6 +1075,7 @@
        (xa-air-ra-rpo-unreached-loop (fx+ i 1) nblks blks (car res) (xa-append-fast acc (cdr res)))))
     (t (xa-air-ra-rpo-unreached-loop (fx+ i 1) nblks blks vis acc))))
 
+;; Stable partition separating non-cold blocks ahead of explicitly `cold`-marked blocks.
 (def xa-air-ra-rpo-partition-cold (order blks hot-acc cold-acc)
   (if (null order)
     (xa-append-fast (reverse hot-acc) (reverse cold-acc))
@@ -954,6 +1085,7 @@
         (xa-air-ra-rpo-partition-cold (cdr order) blks hot-acc (cons bid cold-acc))
         (xa-air-ra-rpo-partition-cold (cdr order) blks (cons bid hot-acc) cold-acc)))))
 
+;; Computes the linear block order for interval numbering with entry block 0 first and cold/unreachable blocks last.
 (def xa-air-ra-rpo-order (mfn)
   (let* ((blks (xa-air-ra-mfn-blks mfn))
          (nblks (vec-len blks)))
@@ -969,11 +1101,13 @@
 ;;; 4. Backward Liveness Worklist (FIFO queue, bounded by max-iters)
 ;;; ============================================================================
 
+;; Extracts all vreg IDs from a MIR operand list for per-block use/def scanning.
 (def xa-air-ra-liv-opnds-vids (opnds acc)
   (if (null opnds)
     acc
     (xa-air-ra-liv-opnds-vids (cdr opnds) (cons (xa-air-ra-opnd-vid (car opnds)) acc))))
 
+;; Records upward-exposed uses (vregs read before being defined earlier in the same block).
 (def xa-air-ra-liv-scan-uses (uvids def-m use-m use-acc)
   (if (null uvids)
     (cons use-m use-acc)
@@ -982,6 +1116,7 @@
         (xa-air-ra-liv-scan-uses (cdr uvids) def-m (xa-sb-put v t use-m) (cons v use-acc))
         (xa-air-ra-liv-scan-uses (cdr uvids) def-m use-m use-acc)))))
 
+;; Records vregs defined within a block so later uses in the block are not marked upward-exposed.
 (def xa-air-ra-liv-scan-defs (dvids def-m def-acc)
   (if (null dvids)
     (cons def-m def-acc)
@@ -990,6 +1125,7 @@
         (xa-air-ra-liv-scan-defs (cdr dvids) (xa-sb-put v t def-m) (cons v def-acc))
         (xa-air-ra-liv-scan-defs (cdr dvids) def-m def-acc)))))
 
+;; Computes a block's sorted `(use-set . def-set)` summary by scanning its MIR instructions forward.
 (def xa-air-ra-liv-blk-ud-insts (minsts i n use-m def-m use-acc def-acc)
   (if (fx>= i n)
     (cons (xa-air-ra-iset-from-list use-acc) (xa-air-ra-iset-from-list def-acc))
@@ -1000,11 +1136,13 @@
            (r2 (xa-air-ra-liv-scan-defs dvids def-m def-acc)))
       (xa-air-ra-liv-blk-ud-insts minsts (fx+ i 1) n (car r1) (car r2) (cdr r1) (cdr r2)))))
 
+;; Collects source vreg IDs read by outgoing SSA edge copies on a single CFG edge.
 (def xa-air-ra-liv-ec-srcs (pairs acc)
   (if (null pairs)
     acc
     (xa-air-ra-liv-ec-srcs (cdr pairs) (cons (cdr (car pairs)) acc))))
 
+;; Builds a per-successor map of sorted edge-copy source vreg sets for a block.
 (def xa-air-ra-liv-ec-map-loop (ecs ec-map)
   (if (null ecs)
     ec-map
@@ -1015,6 +1153,7 @@
            (merged (if (null prev) srcs (xa-air-ra-iset-union prev srcs))))
       (xa-air-ra-liv-ec-map-loop (cdr ecs) (xa-sb-put sbid merged ec-map)))))
 
+;; Populates reverse CFG predecessor lists so liveness changes propagate backward to predecessors.
 (def xa-air-ra-liv-add-preds (succs bid nblks preds-map)
   (if (null succs)
     preds-map
@@ -1025,6 +1164,7 @@
           (xa-air-ra-liv-add-preds (cdr succs) bid nblks (xa-sb-put s upd preds-map)))
         (xa-air-ra-liv-add-preds (cdr succs) bid nblks preds-map)))))
 
+;; Precomputes per-block use, def, param, edge-copy, and predecessor tables before the general liveness worklist.
 (def xa-air-ra-liv-precompute-loop (blks i nblks use-acc def-acc param-acc ec-acc preds-map)
   (if (fx>= i nblks)
     (list
@@ -1047,6 +1187,7 @@
         (cons ec-map ec-acc)
         pm1))))
 
+;; Converts the predecessor adjacency map into a block-indexed vector for O(1) lookup during iteration.
 (def xa-air-ra-liv-preds-vec-loop (i nblks preds-map acc)
   (if (fx>= i nblks)
     (xa-air-list-to-vec (reverse acc))
@@ -1055,6 +1196,7 @@
         (fx+ i 1) nblks preds-map
         (cons (if (null cur) nil (reverse cur)) acc)))))
 
+;; Enqueues predecessor blocks onto the liveness FIFO queue while deduplicating via `in-wl`.
 (def xa-air-ra-liv-q-push (bs q in-wl)
   (if (null bs)
     (cons q in-wl)
@@ -1063,6 +1205,7 @@
         (xa-air-ra-liv-q-push (cdr bs) (xa-air-ra-q-push b q) (xa-sb-put b t in-wl))
         (xa-air-ra-liv-q-push (cdr bs) q in-wl)))))
 
+;; Evaluates `live-out(B) = U_{S in succs(B)} ((live-in(S) \ params(S)) U ec-srcs(B->S))` on sorted integer sets.
 (def xa-air-ra-liv-compute-out (succs nblks live-in param-vec ec-map acc)
   (if (null succs)
     acc
@@ -1076,6 +1219,7 @@
             (xa-air-ra-iset-union acc edge-live)))
         (xa-air-ra-liv-compute-out (cdr succs) nblks live-in param-vec ec-map acc)))))
 
+;; Backward chaotic worklist computing sorted-set `live-in`/`live-out` fixpoints with an iteration cap against DoS.
 (def xa-air-ra-liv-wl-loop (q in-wl blks nblks use-vec def-vec param-vec ec-vec preds-vec live-in live-out iters max-iters)
   (cond
     ((xa-air-ra-q-empty-p q) (list live-in live-out iters nil))
@@ -1104,11 +1248,13 @@
            (xa-air-ra-liv-wl-loop (car pr) (cdr pr) blks nblks use-vec def-vec param-vec ec-vec preds-vec
              live-in1 live-out1 (fx+ iters 1) max-iters)))))))
 
+;; Materializes a block-keyed liveness map into a dense vector indexed by block ID.
 (def xa-air-ra-liv-map-to-vec-loop (i n m acc)
   (if (fx>= i n)
     (xa-air-list-to-vec (reverse acc))
     (xa-air-ra-liv-map-to-vec-loop (fx+ i 1) n m (cons (xa-sb-get-val i m) acc))))
 
+;; Checks whether every vreg ID fits in `0..59`, enabling the fast 60-bit fixnum bitmask liveness path.
 (def xa-air-ra-liv-vregs-bm-ok-p (vregs i n)
   (if (fx>= i n)
     t
@@ -1117,6 +1263,7 @@
         (xa-air-ra-liv-vregs-bm-ok-p vregs (fx+ i 1) n)
         nil))))
 
+;; Accumulates upward-exposed uses into a 60-bit bitmask, returning `-1` on out-of-range vreg IDs.
 (def xa-air-ra-liv-bm-scan-uses (opnds def-bm use-bm)
   (cond
     ((null opnds) use-bm)
@@ -1130,6 +1277,7 @@
              (xa-air-ra-liv-bm-scan-uses (cdr opnds) def-bm (fxor use-bm bit))
              (xa-air-ra-liv-bm-scan-uses (cdr opnds) def-bm use-bm))))))))
 
+;; Accumulates block definitions into a 60-bit bitmask, returning `-1` on out-of-range vreg IDs.
 (def xa-air-ra-liv-bm-scan-defs (opnds def-bm)
   (if (null opnds)
     def-bm
@@ -1138,6 +1286,7 @@
         -1
         (xa-air-ra-liv-bm-scan-defs (cdr opnds) (fxor def-bm (fxshl 1 v)))))))
 
+;; Computes a block's bitmask `(use-bm . def-bm)` pair, bailing out with `nil` if any vreg exceeds 59.
 (def xa-air-ra-liv-bm-blk-ud-insts (minsts i n use-bm def-bm)
   (if (fx>= i n)
     (cons use-bm def-bm)
@@ -1150,6 +1299,7 @@
             nil
             (xa-air-ra-liv-bm-blk-ud-insts minsts (fx+ i 1) n ubm dbm)))))))
 
+;; Encodes outgoing edge-copy source vregs into a 60-bit bitmask for the fast liveness path.
 (def xa-air-ra-liv-bm-ec-srcs (pairs acc)
   (if (null pairs)
     acc
@@ -1158,6 +1308,7 @@
         -1
         (xa-air-ra-liv-bm-ec-srcs (cdr pairs) (fxor acc (fxshl 1 v)))))))
 
+;; Builds a per-successor map of edge-copy source bitmasks, returning `nil` if fallback to general sets is needed.
 (def xa-air-ra-liv-bm-ec-map-loop (ecs ec-map)
   (if (null ecs)
     ec-map
@@ -1170,6 +1321,7 @@
                (merged (if (null prev) srcs (fxor prev srcs))))
           (xa-air-ra-liv-bm-ec-map-loop (cdr ecs) (xa-sb-put sbid merged ec-map)))))))
 
+;; Precomputes bitmask use/def/param/edge-copy tables and predecessor lists for small-vreg functions.
 (def xa-air-ra-liv-bm-precompute-loop (blks i nblks use-acc def-acc param-acc ec-acc preds-map)
   (if (fx>= i nblks)
     (list
@@ -1198,6 +1350,7 @@
                     (cons ec-map ec-acc)
                     pm1))))))))))
 
+;; Evaluates `live-out(B)` via O(1) bitwise `andnot`/`or` operations over successor bitmasks.
 (def xa-air-ra-liv-bm-compute-out (succs nblks live-in param-vec ec-map acc)
   (if (null succs)
     acc
@@ -1212,6 +1365,7 @@
           (xa-air-ra-liv-bm-compute-out (cdr succs) nblks live-in param-vec ec-map (fxor acc edge-live)))
         (xa-air-ra-liv-bm-compute-out (cdr succs) nblks live-in param-vec ec-map acc)))))
 
+;; Enqueues predecessor blocks onto the bitmask liveness queue using either a 60-bit or map worklist membership set.
 (def xa-air-ra-liv-bm-q-push (bs q in-wl bm-wl-p)
   (if (null bs)
     (cons q in-wl)
@@ -1226,6 +1380,7 @@
          (xa-air-ra-liv-bm-q-push (cdr bs) (xa-air-ra-q-push b q) (xa-sb-put b t in-wl) nil))
         (t (xa-air-ra-liv-bm-q-push (cdr bs) q in-wl nil))))))
 
+;; Backward FIFO worklist solving liveness fixpoints using 60-bit integer bitmasks and bounded iterations.
 (def xa-air-ra-liv-bm-wl-loop (q in-wl bm-wl-p blks nblks use-vec def-vec param-vec ec-vec preds-vec live-in live-out iters max-iters)
   (cond
     ((xa-air-ra-q-empty-p q) (list live-in live-out iters nil))
@@ -1255,12 +1410,14 @@
            (xa-air-ra-liv-bm-wl-loop (car pr) (cdr pr) bm-wl-p blks nblks use-vec def-vec param-vec ec-vec preds-vec
              live-in1 live-out1 (fx+ iters 1) max-iters)))))))
 
+;; Decodes each block's converged bitmask back into a canonical sorted integer-set list vector.
 (def xa-air-ra-liv-bm-map-to-vec-loop (i n m acc)
   (if (fx>= i n)
     (xa-air-list-to-vec (reverse acc))
     (xa-air-ra-liv-bm-map-to-vec-loop (fx+ i 1) n m
       (cons (xa-air-ra-bm-to-list (xa-sb-get-val i m)) acc))))
 
+;; General unbounded-vreg backward liveness solver using sorted integer sets and a bounded FIFO worklist.
 (def xa-air-ra-liveness-general (mfn order max-iters)
   (let* ((blks (xa-air-ra-mfn-blks mfn))
          (nblks (vec-len blks))
@@ -1284,6 +1441,7 @@
       (nth 2 res)
       (nth 3 res))))
 
+;; Top-level liveness entry point dispatching to the 60-bit bitmask solver when `<= 60` vregs else the general solver.
 (def xa-air-ra-liveness (mfn order max-iters)
   (let* ((blks (xa-air-ra-mfn-blks mfn))
          (nblks (vec-len blks))
@@ -1330,31 +1488,52 @@
 ;; ivinfo record:
 ;; (list 'ra-ivinfo ivs-list flag-ranges safepoints calls clobbers arena-exits blk-spans must-spill-m clob-insts)
 
+;; Accessor for the virtual register ID of a live interval.
 (def xa-air-ra-iv-vid (iv) (nth 0 iv))
+;; Accessor for the normalized representation string of a live interval.
 (def xa-air-ra-iv-rep (iv) (nth 1 iv))
+;; Accessor for the first linear program position where the interval is live (`-1` if unreferenced).
 (def xa-air-ra-iv-start (iv) (nth 2 iv))
+;; Accessor for the last linear program position where the interval is live.
 (def xa-air-ra-iv-end (iv) (nth 3 iv))
+;; Accessor for whether the interval strictly spans at least one GC safepoint position.
 (def xa-air-ra-iv-crosses-sp (iv) (nth 4 iv))
+;; Accessor for whether the interval strictly spans at least one call position.
 (def xa-air-ra-iv-crosses-call (iv) (nth 5 iv))
+;; Accessor for the interval's first fixed physical-register preference hint, or `nil`.
 (def xa-air-ra-iv-fixed (iv) (nth 6 iv))
+;; Accessor for the source vreg ID that this interval prefers to coalesce with for two-address ops.
 (def xa-air-ra-iv-tied (iv) (nth 7 iv))
+;; Accessor for the positive arena region ID where this vreg was defined, used for arena-exit scrubbing.
 (def xa-air-ra-iv-arena-born (iv) (nth 8 iv))
+;; Accessor for whether this vreg must reside in a stack slot (e.g. catch-handler live-in).
 (def xa-air-ra-iv-must-spill (iv) (nth 9 iv))
 
+;; Accessor for the list of all built live intervals inside an `ra-ivinfo` bundle.
 (def xa-air-ra-ivinfo-ivs (info) (nth 1 info))
+;; Accessor for the list of `(start . end)` hardware condition-flag live ranges.
 (def xa-air-ra-ivinfo-flag-ranges (info) (nth 2 info))
+;; Accessor for the ordered list of linear safepoint instruction positions.
 (def xa-air-ra-ivinfo-safepoints (info) (nth 3 info))
+;; Accessor for the ordered list of linear non-tail call instruction positions.
 (def xa-air-ra-ivinfo-calls (info) (nth 4 info))
+;; Accessor for explicit `(pos . reg-list)` clobber records collected during interval numbering.
 (def xa-air-ra-ivinfo-clobbers (info) (nth 5 info))
+;; Accessor for `(ae-pos res-vids closing-rid)` descriptors driving arena-exit root scrubbing.
 (def xa-air-ra-ivinfo-arena-exits (info) (nth 6 info))
+;; Accessor for the map from block ID to `(blk-start . blk-end)` linear position bounds.
 (def xa-air-ra-ivinfo-blk-spans (info) (nth 7 info))
+;; Accessor for the set map of vregs forced to spill due to catch-handler live-in requirements.
 (def xa-air-ra-ivinfo-must-spill-m (info) (nth 8 info))
+;; Accessor for linear positions where a MIR op illegally clobbers live hardware flags.
 (def xa-air-ra-ivinfo-flag-clobs (info) (nth 9 info))
 
 ;; Assign unique deterministic integer region IDs (1, 2, ...) to each arena-enter site (bid . idx)
+;; Packs a `(bid, inst-idx)` arena-enter coordinate into a unique integer map key.
 (def xa-air-ra-arena-id-key (bid idx)
   (fx+ (fx* bid 65536) idx))
 
+;; Scans one block's instructions and assigns sequential positive region IDs to each `h.arena.enter` site.
 (def xa-air-ra-assign-arena-ids-insts (minsts i n bid next-rid id-map)
   (if (fx>= i n)
     (cons next-rid id-map)
@@ -1364,6 +1543,7 @@
           (xa-sb-put (xa-air-ra-arena-id-key bid i) next-rid id-map))
         (xa-air-ra-assign-arena-ids-insts minsts (fx+ i 1) n bid next-rid id-map)))))
 
+;; Assigns deterministic integer arena region IDs across all blocks of a MIR function.
 (def xa-air-ra-assign-arena-ids-blks (blks i n next-rid id-map)
   (if (fx>= i n)
     id-map
@@ -1373,6 +1553,7 @@
       (xa-air-ra-assign-arena-ids-blks blks (fx+ i 1) n (car r) (cdr r)))))
 
 ;; Forward CFG propagation of explicit arena region stack (list of enclosing rid ints, innermost at car)
+;; Steps the enclosing arena region stack through a block's `h.arena.enter` pushes and `h.arena.exit` pops.
 (def xa-air-ra-arena-blk-delta-stk (minsts i n bid id-map stk)
   (if (fx>= i n)
     stk
@@ -1387,6 +1568,7 @@
            (if (pairp stk) (cdr stk) nil)))
         (t (xa-air-ra-arena-blk-delta-stk minsts (fx+ i 1) n bid id-map stk))))))
 
+;; Propagates a block's exit arena stack to unvisited CFG successors on the BFS queue.
 (def xa-air-ra-arena-prop-succs (succs out-stk nblks arena-in q vis)
   (if (null succs)
     (list arena-in q vis)
@@ -1399,6 +1581,7 @@
           (xa-sb-put s t vis))
         (xa-air-ra-arena-prop-succs (cdr succs) out-stk nblks arena-in q vis)))))
 
+;; Forward CFG BFS computing each reachable block's entry arena region stack.
 (def xa-air-ra-arena-wl-loop (q vis blks nblks id-map arena-in)
   (if (xa-air-ra-q-empty-p q)
     arena-in
@@ -1413,6 +1596,7 @@
            (res (xa-air-ra-arena-prop-succs (xa-air-ra-mblk-succs blk) out-stk nblks arena-in q1 vis)))
       (xa-air-ra-arena-wl-loop (nth 1 res) (nth 2 res) blks nblks id-map (nth 0 res)))))
 
+;; Builds the `(id-map . arena-in)` arena region context needed to tag arena-born vregs and exit sites.
 (def xa-air-ra-compute-arena-cfg (blks order)
   (let ((nblks (vec-len blks)))
     (if (fx= nblks 0)
@@ -1423,6 +1607,7 @@
              (arena-in (xa-air-ra-arena-wl-loop init-q init-vis blks nblks id-map (xa-sb-put 0 nil (map)))))
         (cons id-map arena-in)))))
 
+;; Marks non-parameter vregs live-in to any catch handler block as must-spill so unwinding restores them safely.
 (def xa-air-ra-compute-must-spill-loop (blks ord live-in m)
   (if (null ord)
     m
@@ -1435,6 +1620,7 @@
           (xa-air-ra-compute-must-spill-loop blks (cdr ord) live-in (xa-air-ra-wl-set-loop nonp m)))
         (xa-air-ra-compute-must-spill-loop blks (cdr ord) live-in m)))))
 
+;; Widens a vreg's `[start, end]` linear span to include `pos`, initializing it if first seen.
 (def xa-air-ra-iv-extend-span (vid pos spans)
   (let ((sp (xa-sb-get-val vid spans)))
     (if (null sp)
@@ -1443,11 +1629,13 @@
             (e0 (cdr sp)))
         (xa-sb-put vid (cons (xa-air-ra-min2 s0 pos) (xa-air-ra-max2 e0 pos)) spans)))))
 
+;; Extends linear spans at `pos` for every vreg ID in a list (such as block live-in or live-out sets).
 (def xa-air-ra-iv-extend-vids-list (vids pos spans)
   (if (null vids)
     spans
     (xa-air-ra-iv-extend-vids-list (cdr vids) pos (xa-air-ra-iv-extend-span (car vids) pos spans))))
 
+;; Extends spans for an instruction's use operands at `ipos` and records first fixed-register preferences.
 (def xa-air-ra-iv-extend-uses (uses ipos spans fixed-m)
   (if (null uses)
     (cons spans fixed-m)
@@ -1460,6 +1648,7 @@
                   fixed-m)))
       (xa-air-ra-iv-extend-uses (cdr uses) ipos sp1 fm1))))
 
+;; Extends spans for def operands (at `ipos` for early-clobber, `ipos+1` otherwise) and records fixed, tied, and arena metadata.
 (def xa-air-ra-iv-extend-defs (defs uses ipos cur-rid spans fixed-m tied-m arena-m)
   (if (null defs)
     (list spans fixed-m tied-m arena-m)
@@ -1480,11 +1669,13 @@
            (am1 (if (not (null cur-rid)) (xa-sb-put vid cur-rid arena-m) arena-m)))
       (xa-air-ra-iv-extend-defs (cdr defs) uses ipos cur-rid sp1 fm1 tm1 am1))))
 
+;; Tags a block's formal parameter vregs with the innermost enclosing arena region ID active on block entry.
 (def xa-air-ra-iv-mark-vids-arena (vids rid arena-m)
   (if (or (null vids) (null rid))
     arena-m
     (xa-air-ra-iv-mark-vids-arena (cdr vids) rid (xa-sb-put (car vids) rid arena-m))))
 
+;; Linearly numbers one block's instructions (2 slots per inst) while tracking spans, flag ranges/clobbers, safepoints, calls, and arena exits.
 (def xa-air-ra-iv-walk-insts (minsts i n blk-start bid id-map astk spans fixed-m tied-m arena-m
                               flag-open fr-acc sp-acc call-acc clob-acc ae-acc fclob-acc)
   (if (fx>= i n)
@@ -1544,6 +1735,7 @@
         minsts (fx+ i 1) n blk-start bid id-map astk-next
         sp2 fm2 tm2 am2 flag-open1 fr-acc1 sp-acc1 call-acc1 clob-acc1 ae-acc1 fclob-acc1))))
 
+;; Extends each block parameter's span across `[blk-start, blk-start+1]` so parameters cover block entry.
 (def xa-air-ra-iv-extend-params (params blk-start spans)
   (if (null params)
     spans
@@ -1553,6 +1745,7 @@
         (xa-air-ra-iv-extend-span p (fx+ blk-start 1))
         (xa-air-ra-iv-extend-params (cdr params) blk-start)))))
 
+;; Walks blocks in RPO order to assign linear positions and accumulate interval spans and instruction metadata.
 (def xa-air-ra-iv-walk-blks (ord blks live-in live-out id-map arena-in cur-pos spans fixed-m tied-m arena-m
                              fr-acc sp-acc call-acc clob-acc ae-acc fclob-acc blk-spans)
   (if (null ord)
@@ -1582,12 +1775,14 @@
         sp2 (nth 2 wres) (nth 3 wres) (nth 4 wres)
         (nth 5 wres) (nth 6 wres) (nth 7 wres) (nth 8 wres) (nth 9 wres) (nth 10 wres) bs1))))
 
+;; Extends back-edge copy destination parameter spans to the loop latch end so loop-carried params stay live across the back-edge.
 (def xa-air-ra-iv-extend-ec-dsts (pairs end-pos spans)
   (if (null pairs)
     spans
     (xa-air-ra-iv-extend-ec-dsts (cdr pairs) end-pos
       (xa-air-ra-iv-extend-span (car (car pairs)) end-pos spans))))
 
+;; Handles edge-copy destinations on backward CFG edges (`succ-start <= src-end`) during loop lifetime extension.
 (def xa-air-ra-iv-backedge-ecs (ecs src-end blk-spans spans)
   (if (null ecs)
     spans
@@ -1602,6 +1797,7 @@
               (xa-air-ra-iv-extend-ec-dsts (nth 1 e) src-end spans))
             (xa-air-ra-iv-backedge-ecs (cdr ecs) src-end blk-spans spans)))))))
 
+;; Extends all vregs live-in to a loop header across the entire linear span `[header-start, latch-end]`.
 (def xa-air-ra-iv-backedge-succs (succs src-end blk-spans live-in spans)
   (if (null succs)
     spans
@@ -1621,6 +1817,7 @@
                   live-in)))
             (xa-air-ra-iv-backedge-succs (cdr succs) src-end blk-spans live-in spans)))))))
 
+;; Closes loop lifetime holes across all blocks in RPO order so linear scan never reuses a loop-live location.
 (def xa-air-ra-iv-backedge-loop (ord blks blk-spans live-in spans)
   (if (null ord)
     spans
@@ -1638,6 +1835,7 @@
           blk-spans)
         (xa-air-ra-iv-backedge-loop (cdr ord) blks blk-spans live-in)))))
 
+;; Materializes the final list of interval records with safepoint/call crossing flags via binary search.
 (def xa-air-ra-iv-build-list-loop (vregs i n spans fixed-m tied-m arena-m must-spill-m sp-vec call-vec acc)
   (if (fx>= i n)
     (reverse acc)
@@ -1657,6 +1855,7 @@
         vregs (fx+ i 1) n spans fixed-m tied-m arena-m must-spill-m sp-vec call-vec
         (cons (list vid rep s e cross-sp cross-call fh th ah msh) acc)))))
 
+;; Builds full `ra-ivinfo` (intervals, flag ranges, safepoints, calls, clobbers, arena exits), with a fast single-block bypass.
 (def xa-air-ra-build-intervals-core (mfn order live-in live-out single-blk-p)
   (let* ((vregs (xa-air-ra-mfn-vregs mfn))
          (blks (xa-air-ra-mfn-blks mfn))
@@ -1693,6 +1892,7 @@
                 vregs 0 (vec-len vregs) spans1 fixed-m tied-m arena-m must-spill-m sp-vec call-vec nil)))
     (list 'ra-ivinfo ivs fr-list sp-list call-list clob-list ae-list blk-spans must-spill-m fclob-list)))
 
+;; Multi-block interval-construction entry point wrapping `xa-air-ra-build-intervals-core`.
 (def xa-air-ra-build-intervals (mfn order live-in live-out)
   (xa-air-ra-build-intervals-core mfn order live-in live-out nil))
 
@@ -1700,6 +1900,7 @@
 ;;; 6. Hardened Parallel-Copy Resolver (Class-Partitioned, Cycle-Safe, Validated)
 ;;; ============================================================================
 
+;; Returns true when a parallel-copy location is a stack/memory slot (`gc-slot`, `raw-slot`, `simd-slot`, or `scratch-slot`).
 (def xa-air-ra-parcopy-slot-p (loc)
   (and (pairp loc)
        (or (eq (car loc) 'gc-slot)
@@ -1707,14 +1908,17 @@
            (eq (car loc) 'simd-slot)
            (eq (car loc) 'scratch-slot))))
 
+;; Prefix-matching helper used to classify FP and SIMD register names.
 (def xa-air-ra-parcopy-starts-with-p (s pfx)
   (let ((ls (len s))
         (lp (len pfx)))
     (and (fx>= ls lp) (equal (sub s 0 lp) pfx))))
 
+;; Checks whether an ASCII code point is a decimal digit `'0'..'9'`.
 (def xa-air-ra-parcopy-digit-p (cc)
   (and (fx>= cc 48) (fx<= cc 57)))
 
+;; Identifies scalar/vector FP register names (`xmm*` on x86-64, `d<digit>*` on AArch64).
 (def xa-air-ra-parcopy-fp-reg-p (loc)
   (and (stringp loc)
        (or (xa-air-ra-parcopy-starts-with-p loc "xmm")
@@ -1722,6 +1926,7 @@
                 (fx= (char-code-at loc 0) 100)
                 (xa-air-ra-parcopy-digit-p (char-code-at loc 1))))))
 
+;; Identifies 128-bit+ SIMD locations (tagged SIMD slots, `ymm*`/`zmm*`, or AArch64 `q*`/`v*` regs).
 (def xa-air-ra-parcopy-simd-loc-p (loc)
   (cond
     ((pairp loc)
@@ -1735,6 +1940,7 @@
               (xa-air-ra-parcopy-digit-p (char-code-at loc 1)))))
     (t nil)))
 
+;; Rejects parallel copies that touch the reserved cycle-break temp register or assign the same destination twice.
 (def xa-air-ra-parcopy-validate (copies tmp-reg dsts)
   (if (null copies)
     nil
@@ -1748,6 +1954,7 @@
          (list 'err (cat "parcopy duplicate destination: " (format-sexp d))))
         (t (xa-air-ra-parcopy-validate (cdr copies) tmp-reg (xa-sb-put d t dsts)))))))
 
+;; Drops trivial `dst == src` identity moves before parallel-copy scheduling.
 (def xa-air-ra-parcopy-filter-self (copies acc)
   (if (null copies)
     (reverse acc)
@@ -1758,10 +1965,12 @@
         (xa-air-ra-parcopy-filter-self (cdr copies) acc)
         (xa-air-ra-parcopy-filter-self (cdr copies) (cons p acc))))))
 
+;; Classifies any location belonging to the unified FP/SIMD register-and-slot partition.
 (def xa-air-ra-parcopy-fp-simd-p (loc)
   (or (xa-air-ra-parcopy-simd-loc-p loc)
       (xa-air-ra-parcopy-fp-reg-p loc)))
 
+;; Checks whether an FP/SIMD copy partition touches any 16-byte SIMD location to select wide scratch temporaries.
 (def xa-air-ra-parcopy-has-simd-p (copies)
   (cond
     ((null copies) nil)
@@ -1770,6 +1979,7 @@
      t)
     (t (xa-air-ra-parcopy-has-simd-p (cdr copies)))))
 
+;; Splits parallel copies into initial FP/SIMD and GPR buckets while seeding the set of FP/SIMD-touched locations.
 (def xa-air-ra-parcopy-seed (copies fp-locs fp-simd-acc gpr-acc)
   (if (null copies)
     (list fp-locs fp-simd-acc (reverse gpr-acc))
@@ -1788,6 +1998,7 @@
           fp-simd-acc
           (cons p gpr-acc))))))
 
+;; Iterates transitive closure over shared slots so any move touching an FP/SIMD-connected slot stays in the FP/SIMD partition.
 (def xa-air-ra-parcopy-expand (rem fp-locs fp-simd-acc gpr-acc changed)
   (if (null rem)
     (if changed
@@ -1816,6 +2027,7 @@
   (let ((seeded (xa-air-ra-parcopy-seed copies (map) nil nil)))
     (xa-air-ra-parcopy-expand (nth 2 seeded) (nth 0 seeded) (nth 1 seeded) nil nil)))
 
+;; Counts how many pending parallel copies still read each source location to find safe overwrite targets.
 (def xa-air-ra-parcopy-src-counts (rem counts)
   (if (null rem)
     counts
@@ -1824,6 +2036,7 @@
            (c (if (null c0) 0 c0)))
       (xa-air-ra-parcopy-src-counts (cdr rem) (xa-sb-put s (fx+ c 1) counts)))))
 
+;; Finds a pending copy whose destination has zero remaining readers so it can be emitted without clobbering live inputs.
 (def xa-air-ra-parcopy-find-ready (rem counts prev-rev)
   (if (null rem)
     nil
@@ -1835,12 +2048,14 @@
         (cons p (xa-rev-prepend prev-rev (cdr rem)))
         (xa-air-ra-parcopy-find-ready (cdr rem) counts (cons p prev-rev))))))
 
+;; Picks a slot-targeted copy within a cycle so x86-64 can break memory cycles via `scratch-slot` instead of starving `r11`.
 (def xa-air-ra-parcopy-find-slot-pair (rem)
   (cond
     ((null rem) nil)
     ((xa-air-ra-parcopy-slot-p (car (car rem))) (car rem))
     (t (xa-air-ra-parcopy-find-slot-pair (cdr rem)))))
 
+;; Redirects all pending copies reading `old-src` to read from the cycle-break temporary `new-src`.
 (def xa-air-ra-parcopy-rewrite-src (rem old-src new-src acc)
   (if (null rem)
     (reverse acc)
@@ -1855,6 +2070,7 @@
     (cons (list 'mov dst mem-tmp) (cons (list 'mov mem-tmp src) acc))
     (cons (list 'mov dst src) acc)))
 
+;; Sequentializes a register-class copy partition by emitting ready moves and breaking remaining cycles with bounded steps.
 (def xa-air-ra-parcopy-loop (rem cycle-tmp mem-tmp slot-cycle-tmp steps max-steps acc)
   (cond
     ((null rem) (reverse acc))
@@ -1880,6 +2096,7 @@
            (xa-air-ra-parcopy-loop
              nrem cycle-tmp mem-tmp slot-cycle-tmp (fx+ steps 1) max-steps acc1)))))))
 
+;; Runs the parallel-copy scheduler on one non-empty class partition with a `4*(N+1)` step bound.
 (def xa-air-ra-parcopy-run-part (part cycle-tmp mem-tmp slot-cycle-tmp)
   (if (null part)
     nil
@@ -1887,6 +2104,7 @@
       part cycle-tmp mem-tmp slot-cycle-tmp
       0 (fx* 4 (fx+ 1 (xa-list-len part))) nil)))
 
+;; Top-level parallel-copy resolver validating inputs, partitioning GPR vs FP/SIMD copies, and emitting mem-to-mem-free moves.
 (def xa-air-ra-resolve-parcopy (copies tmp-reg)
   (let ((verr (xa-air-ra-parcopy-validate copies tmp-reg (map))))
     (if (not (null verr))
@@ -1919,29 +2137,48 @@
 ;; (list 'ra-result mode target-name loc-map loc-vec counted-p n-gc-slots
 ;;       saved-roots saved-rawsave saved-fpsave raw-bytes total-frame-bytes
 ;;       scrub-plan parcopies moves order ivinfo)
+;; Accessor for the allocator mode (`'full` or `'fast`) recorded in an `ra-result`.
 (def xa-air-ra-res-mode (r) (nth 1 r))
+;; Accessor for the target architecture name recorded in an `ra-result`.
 (def xa-air-ra-res-target-name (r) (nth 2 r))
+;; Accessor for the vreg-ID-to-location map (physical register or stack slot) in an `ra-result`.
 (def xa-air-ra-res-loc-map (r) (nth 3 r))
+;; Accessor for the dense vreg-index-ordered location vector in an `ra-result`.
 (def xa-air-ra-res-loc-vec (r) (nth 4 r))
+;; Accessor for whether the function requires a GC-counted root frame.
 (def xa-air-ra-res-counted-p (r) (nth 5 r))
+;; Accessor for the total number of GC root slots (saved roots plus GC spills and alignment padding).
 (def xa-air-ra-res-n-gc-slots (r) (nth 6 r))
+;; Accessor for callee-saved root registers (paired with GC slot indices when counted, bare names otherwise).
 (def xa-air-ra-res-saved-roots (r) (nth 7 r))
+;; Accessor for callee-saved raw GPRs that must be preserved in the raw frame area.
 (def xa-air-ra-res-saved-rawsave (r) (nth 8 r))
+;; Accessor for callee-saved FP registers that must be preserved in the raw frame area.
 (def xa-air-ra-res-saved-fpsave (r) (nth 9 r))
+;; Accessor for the aligned byte size of the non-GC raw spill and callee-save frame area.
 (def xa-air-ra-res-raw-bytes (r) (nth 10 r))
+;; Accessor for the aligned total stack frame size (GC header + GC slots + raw area).
 (def xa-air-ra-res-total-frame-bytes (r) (nth 11 r))
+;; Accessor for the per-`h.arena.exit` list of dead root locations to zero before releasing an arena.
 (def xa-air-ra-res-scrub-plan (r) (nth 12 r))
+;; Accessor for the resolved per-edge sequentialized move lists for all CFG block arguments.
 (def xa-air-ra-res-parcopies (r) (nth 13 r))
+;; Accessor for pre/post-instruction constraint fixup, reload, spill, and tied-copy move records.
 (def xa-air-ra-res-moves (r) (nth 14 r))
+;; Accessor for the RPO block order used to linearize and allocate the function.
 (def xa-air-ra-res-order (r) (nth 15 r))
+;; Accessor for the `ra-ivinfo` interval and instruction metadata bundle.
 (def xa-air-ra-res-ivinfo (r) (nth 16 r))
 
+;; Returns true if a location is a GC-traced stack slot `(gc-slot idx)`.
 (def xa-air-ra-gc-slot-p (loc)
   (and (pairp loc) (eq (car loc) 'gc-slot)))
 
+;; Returns true if a location is an untraced raw stack slot `(raw-slot idx)`.
 (def xa-air-ra-raw-slot-p (loc)
   (and (pairp loc) (eq (car loc) 'raw-slot)))
 
+;; Returns true if a location is either a GC stack slot or a raw stack slot.
 (def xa-air-ra-any-slot-p (loc)
   (or (xa-air-ra-gc-slot-p loc) (xa-air-ra-raw-slot-p loc)))
 
@@ -1955,6 +2192,7 @@
        (and (fx< (car fr) pos) (fx<= pos (cdr fr)))) t)
     (t (xa-air-ra-in-flag-pre-p pos (cdr flag-ranges)))))
 
+;; Checks via linear scan whether a post-instruction move at `pos` lies strictly inside any live condition-flag range.
 (def xa-air-ra-in-flag-post-p (pos flag-ranges)
   (cond
     ((null flag-ranges) nil)
@@ -1962,11 +2200,13 @@
        (and (fx< (car fr) pos) (fx< pos (cdr fr)))) t)
     (t (xa-air-ra-in-flag-post-p pos (cdr flag-ranges)))))
 
+;; Advances a sorted flag-range cursor past ranges that ended strictly before `pos` for amortized-O(1) queries.
 (def xa-air-ra-advance-fr (pos frs)
   (if (and (pairp frs) (fx< (cdr (car frs)) pos))
     (xa-air-ra-advance-fr pos (cdr frs))
     frs))
 
+;; Fast sorted-cursor flag-liveness test (`fstart < pos <= fend`) for pre-instruction moves.
 (def xa-air-ra-in-flag-pre-sorted-p (pos frs)
   (if (null frs)
     nil
@@ -1976,6 +2216,7 @@
         ((fx<= pos (cdr fr)) t)
         (t (xa-air-ra-in-flag-pre-sorted-p pos (cdr frs)))))))
 
+;; Fast sorted-cursor flag-liveness test (`fstart < pos < fend`) for post-instruction moves.
 (def xa-air-ra-in-flag-post-sorted-p (pos frs)
   (if (null frs)
     nil
@@ -1987,6 +2228,7 @@
 
 ;; Build per-preg sorted clobber position vectors
 ;; Calls (calls) and default safepoints (safepoints without explicit clobbers) clobber scratch + fp
+;; Records a clobber position `pos` into the per-register position lists for every register in `regs`.
 (def xa-air-ra-clob-add-regs (regs pos cmap)
   (if (null regs)
     cmap
@@ -1994,12 +2236,14 @@
            (cur (xa-sb-get-val r cmap)))
       (xa-air-ra-clob-add-regs (cdr regs) pos (xa-sb-put r (cons pos cur) cmap)))))
 
+;; Adds default caller-saved register clobbers at every non-tail call site.
 (def xa-air-ra-clob-add-calls (calls call-regs cmap)
   (if (null calls)
     cmap
     (xa-air-ra-clob-add-calls (cdr calls) call-regs
       (xa-air-ra-clob-add-regs call-regs (car calls) cmap))))
 
+;; Records instruction-specific clobber lists and tracks which positions supplied explicit clobbers.
 (def xa-air-ra-clob-add-explicit (clob-list cmap pos-m)
   (if (null clob-list)
     (cons cmap pos-m)
@@ -2009,6 +2253,7 @@
         (xa-air-ra-clob-add-regs (cdr it) (car it) cmap)
         (xa-sb-put (car it) t pos-m)))))
 
+;; Applies default caller-saved clobbers at safepoints that did not declare an explicit clobber list.
 (def xa-air-ra-clob-add-default-sps (sps explicit-pos-m call-regs cmap)
   (if (null sps)
     cmap
@@ -2018,6 +2263,7 @@
           (xa-air-ra-clob-add-regs call-regs p cmap))
         (xa-air-ra-clob-add-default-sps (cdr sps) explicit-pos-m call-regs cmap)))))
 
+;; Sorts, deduplicates, and converts each register's clobber positions into a binary-searchable vector.
 (def xa-air-ra-clob-finalize-regs (regs cmap out)
   (if (null regs)
     out
@@ -2029,6 +2275,7 @@
           (xa-air-ra-clob-finalize-regs (cdr regs) cmap
             (xa-sb-put r (xa-air-list-to-vec sorted) out)))))))
 
+;; Builds the per-physical-register sorted clobber position table from calls, safepoints, and explicit clobbers.
 (def xa-air-ra-build-clob-map (target safepoints calls clob-list)
   (let* ((call-regs (xa-append-fast (xa-air-ra-tgt-scratch target) (xa-air-ra-tgt-fp target)))
          (cm0 (xa-air-ra-clob-add-calls calls call-regs (map)))
@@ -2041,6 +2288,7 @@
                        (xa-append-fast call-regs (xa-air-ra-tgt-fpsave target))))))
     (xa-air-ra-clob-finalize-regs all-regs cm1 (map))))
 
+;; Tests via binary search whether physical register `preg` is clobbered strictly inside live interval `(s, e)`.
 (def xa-air-ra-reg-clobbered-p (preg s e clob-map)
   (if (fx< s 0)
     nil
@@ -2083,13 +2331,16 @@
            (if protected-p nil (xa-air-ra-tgt-fp target)))
           (t nil))))))
 
+;; Returns candidate registers for an interval under default policy (root registers withheld from raw ints).
 (def xa-air-ra-cand-regs (iv target)
   (xa-air-ra-cand-regs-opt iv target nil))
 
+;; Returns true if physical register `preg` has no active interval overlapping start position `s`.
 (def xa-air-ra-reg-free-at-p (preg s active-regs)
   (let ((info (xa-sb-get-val preg active-regs)))
     (if (null info) t (fx< (car info) s))))
 
+;; Selects the first candidate register that is both free at `s` and unclobbered across `(s, e)`.
 (def xa-air-ra-pick-free-reg (cands s e active-regs clob-map)
   (if (null cands)
     nil
@@ -2099,6 +2350,7 @@
         r
         (xa-air-ra-pick-free-reg (cdr cands) s e active-regs clob-map)))))
 
+;; Moves stack slots whose active intervals ended strictly before `s` from the active min-heap to the free-slot heap.
 (def xa-air-ra-expire-slots (act-heap free-heap s)
   (if (or (null act-heap) (fx>= (xa-air-ra-heap-min-key act-heap) s))
     (cons act-heap free-heap)
@@ -2108,6 +2360,7 @@
         (xa-air-ra-heap-push free-heap slot slot)
         s))))
 
+;; Allocates the lowest-indexed recycled stack slot available at `s`, or allocates a fresh slot index.
 (def xa-air-ra-alloc-slot (act-heap free-heap next-idx s e)
   (let* ((exp (xa-air-ra-expire-slots act-heap free-heap s))
          (act1 (car exp))
@@ -2125,6 +2378,7 @@
 ;; Note: 16-byte SIMD raw slots are tracked separately in raw-sizes (sz=16) vs scalar (sz=8),
 ;; and we never share a 16-byte raw slot with an 8-byte slot unless sized >= 16; even cleaner:
 ;; separate raw-free / raw-simd or track max size in raw-sizes!
+;; Assigns a GC or raw spill slot (tracking 16-byte SIMD slot sizes) to an interval in the linear-scan state.
 (def xa-air-ra-ls-spill-iv (iv allow-gc-p st)
   (let* ((vid (xa-air-ra-iv-vid iv))
          (rk (xa-air-ra-rep-kind (xa-air-ra-iv-rep iv)))
@@ -2157,6 +2411,7 @@
               gc-act gc-free gc-next
               (nth 1 ar) (nth 2 ar) (nth 3 ar) rs1)))))
 
+;; Evicts the non-fixed interval currently holding `preg` to a fresh spill slot and assigns `preg` to `iv`.
 (def xa-air-ra-ls-evict-and-take (iv preg allow-gc-p st)
   (let* ((vid (xa-air-ra-iv-vid iv))
          (e (xa-air-ra-iv-end iv))
@@ -2193,6 +2448,7 @@
               (ar1 (xa-sb-put preg (cons e iv) active-regs)))
          (list lm1 ar1 gc-act gc-free gc-next raw-act1 raw-free (fx+ raw-next 1) rs1))))))
 
+;; Binds `iv` to physical register `preg` in `loc-map` and updates its active endpoint in `active-regs`.
 (def xa-air-ra-ls-assign-reg (iv preg st)
   (let* ((vid (xa-air-ra-iv-vid iv))
          (e (xa-air-ra-iv-end iv))
@@ -2200,6 +2456,7 @@
          (ar1 (xa-sb-put preg (cons e iv) (nth 1 st))))
     (list lm1 ar1 (nth 2 st) (nth 3 st) (nth 4 st) (nth 5 st) (nth 6 st) (nth 7 st) (nth 8 st))))
 
+;; Farthest-endpoint eviction heuristic picking the non-fixed, unclobbered active register ending farthest past `e`.
 (def xa-air-ra-ls-find-evict-cand (cands s e active-regs clob-map best-preg best-end)
   (if (null cands)
     best-preg
@@ -2215,6 +2472,7 @@
             (xa-air-ra-ls-find-evict-cand (cdr cands) s e active-regs clob-map best-preg best-end)))
         (xa-air-ra-ls-find-evict-cand (cdr cands) s e active-regs clob-map best-preg best-end)))))
 
+;; Linear-scan allocation step honoring must-spill, fixed hints, tied coalescing, free regs, and farthest-end eviction.
 (def xa-air-ra-ls-step (iv target clob-map allow-gc-p allow-raw-root-p st)
   (let* ((s (xa-air-ra-iv-start iv))
          (e (xa-air-ra-iv-end iv))
@@ -2264,6 +2522,7 @@
                    (xa-air-ra-ls-spill-iv iv allow-gc-p st)))
                (xa-air-ra-ls-spill-iv iv allow-gc-p st)))))))))
 
+;; Drives the linear-scan allocator across all intervals sorted by start position.
 (def xa-air-ra-ls-loop (sorted-ivs target clob-map allow-gc-p allow-raw-root-p st)
   (if (null sorted-ivs)
     st
@@ -2275,6 +2534,7 @@
       allow-raw-root-p
       (xa-air-ra-ls-step (car sorted-ivs) target clob-map allow-gc-p allow-raw-root-p st))))
 
+;; Collects the set of all physical registers actually assigned to at least one vreg.
 (def xa-air-ra-collect-used-regs-map (vregs i n loc-map used-m)
   (if (fx>= i n)
     used-m
@@ -2284,6 +2544,7 @@
         (xa-air-ra-collect-used-regs-map vregs (fx+ i 1) n loc-map (xa-sb-put loc t used-m))
         (xa-air-ra-collect-used-regs-map vregs (fx+ i 1) n loc-map used-m)))))
 
+;; Filters a target callee-saved register list down to registers used by the allocation, preserving canonical ABI order.
 (def xa-air-ra-filter-ordered-used (regs used-m acc)
   (if (null regs)
     (reverse acc)
@@ -2292,6 +2553,7 @@
         (xa-air-ra-filter-ordered-used (cdr regs) used-m (cons r acc))
         (xa-air-ra-filter-ordered-used (cdr regs) used-m acc)))))
 
+;; Shifts spilled `(gc-slot i)` indices up by `k` to reserve low GC slots `0..k-1` for callee-saved root registers.
 (def xa-air-ra-offset-gc-loc-map (vregs i n k loc-map acc-m acc-list)
   (if (fx>= i n)
     (cons acc-m (xa-air-list-to-vec (reverse acc-list)))
@@ -2330,6 +2592,7 @@
            (cons (list ipos vid 'reload 'scratch-tmp loc in-fl-pre 'mov-noflags) acc)))
         (t (xa-air-ra-lower-uses (cdr uses) ipos loc-map in-fl-pre acc))))))
 
+;; Emits pre-inst `tied-copy` moves and post-inst `fixup-out`/`spill` moves for each instruction's def operands.
 (def xa-air-ra-lower-defs (defs uses ipos loc-map fr-cur in-fl-pre acc)
   (if (null defs)
     acc
@@ -2362,6 +2625,7 @@
                (t acc1))))
       (xa-air-ra-lower-defs (cdr defs) uses ipos loc-map fr-cur in-fl-pre acc2))))
 
+;; Walks one block's instructions in order to lower use and def operand constraints while tracking flag liveness.
 (def xa-air-ra-lower-insts (minsts i n bstart loc-map fr-cur acc)
   (if (fx>= i n)
     (cons acc fr-cur)
@@ -2376,6 +2640,7 @@
         (xa-air-ra-lower-defs defs uses ipos loc-map fr-cur1 in-fl-pre)
         (xa-air-ra-lower-insts minsts (fx+ i 1) n bstart loc-map fr-cur1)))))
 
+;; Runs the post-allocation constraint-lowering pass across all blocks in RPO order.
 (def xa-air-ra-lower-constraints-blks (blks ord blk-spans loc-map fr-cur acc)
   (if (null ord)
     (reverse acc)
@@ -2397,6 +2662,7 @@
         (xa-air-ra-raw-layout-stats (fx+ i 1) raw-next raw-sizes (fx+ n16 1) n8)
         (xa-air-ra-raw-layout-stats (fx+ i 1) raw-next raw-sizes n16 (fx+ n8 1))))))
 
+;; Pairs each saved GC root register with its dedicated low GC slot index `0..k-1`.
 (def xa-air-ra-mk-saved-root-slots (roots idx acc)
   (if (null roots)
     (reverse acc)
@@ -2422,6 +2688,7 @@
             (xa-air-ra-live-across-ae-locs (cdr ivs) ae-pos loc-map acc-m)))
         (xa-air-ra-live-across-ae-locs (cdr ivs) ae-pos loc-map acc-m)))))
 
+;; Collects GC slots and root registers holding dead `val` vregs born in `closing-rid` that must be zeroed at arena exit.
 (def xa-air-ra-scrub-locs-for-ae (ivs closing-rid res-vids live-locs loc-map target seen acc)
   (if (null ivs)
     (reverse acc)
@@ -2446,6 +2713,7 @@
                 (xa-air-ra-scrub-locs-for-ae (cdr ivs) closing-rid res-vids live-locs loc-map target seen acc)))))
         (xa-air-ra-scrub-locs-for-ae (cdr ivs) closing-rid res-vids live-locs loc-map target seen acc)))))
 
+;; Builds the `(ae-pos scrub-locs)` scrub plan for every `h.arena.exit` instruction in the function.
 (def xa-air-ra-build-scrub-plan (ae-list ivs loc-map target acc)
   (if (null ae-list)
     (reverse acc)
@@ -2459,12 +2727,14 @@
         (cons (list ae-pos scrub-locs) acc)))))
 
 ;; Resolve edge-copies on all blocks using loc-map, tagging SIMD slots for class-safe cycle breaking
+;; Re-tags raw stack slots belonging to `simd` vregs as `simd-slot` so parallel-copy resolution uses 16-byte temps.
 (def xa-air-ra-parcopy-tag-loc (vid loc vrep-m)
   (let ((rep (xa-sb-get-val vid vrep-m)))
     (if (and (not (null rep)) (equal rep "simd") (xa-air-ra-raw-slot-p loc))
       (list 'simd-slot (nth 1 loc))
       loc)))
 
+;; Maps `(dst-vid . src-vid)` edge-copy pairs into allocated physical locations with SIMD slot tagging.
 (def xa-air-ra-map-ec-pairs (pairs loc-map vrep-m acc)
   (if (null pairs)
     (reverse acc)
@@ -2480,6 +2750,7 @@
                 acc))
         (xa-air-ra-map-ec-pairs (cdr pairs) loc-map vrep-m acc)))))
 
+;; Resolves every outgoing SSA edge-copy list of one block into sequentialized move lists.
 (def xa-air-ra-resolve-blk-ecs (ecs bid loc-map vrep-m tmp-reg acc)
   (if (null ecs)
     acc
@@ -2490,6 +2761,7 @@
       (xa-air-ra-resolve-blk-ecs (cdr ecs) bid loc-map vrep-m tmp-reg
         (cons (list bid sbid movs) acc)))))
 
+;; Resolves all CFG edge-copies across the function in RPO order using the target's reserved temp register.
 (def xa-air-ra-resolve-all-parcopies (ord blks loc-map vrep-m tmp-reg acc)
   (if (null ord)
     (reverse acc)
@@ -2498,12 +2770,14 @@
            (acc1 (xa-air-ra-resolve-blk-ecs (xa-air-ra-mblk-edge-copies blk) bid loc-map vrep-m tmp-reg acc)))
       (xa-air-ra-resolve-all-parcopies (cdr ord) blks loc-map vrep-m tmp-reg acc1))))
 
+;; Indexes each vreg ID to its normalized rep string for SIMD slot tagging during edge-copy resolution.
 (def xa-air-ra-build-vrep-map (vregs i n m)
   (if (fx>= i n)
     m
     (let ((vr (vec-ref vregs i)))
       (xa-air-ra-build-vrep-map vregs (fx+ i 1) n (xa-sb-put (xa-air-ra-vreg-id vr) (xa-air-ra-vreg-rep vr) m)))))
 
+;; Computes final GC/raw frame layout, shifts GC slots past saved roots, lowers constraints, and builds scrub/parcopy plans.
 (def xa-air-ra-finalize-frame-and-res-opt (mode mfn target order ivinfo ivs loc-map gc-next raw-next raw-sizes skip-parcopy-p)
   (let* ((vregs (xa-air-ra-mfn-vregs mfn))
          (nv (vec-len vregs))
@@ -2578,9 +2852,11 @@
       order
       ivinfo)))
 
+;; Standard frame-finalization entry point with full edge-copy resolution enabled.
 (def xa-air-ra-finalize-frame-and-res (mode mfn target order ivinfo ivs loc-map gc-next raw-next raw-sizes)
   (xa-air-ra-finalize-frame-and-res-opt mode mfn target order ivinfo ivs loc-map gc-next raw-next raw-sizes nil))
 
+;; Accumulates 16-byte-aligned stack offsets for constant-sized `l.alloca` instructions in one AIR block.
 (def xa-air-ra-scan-allocas-insts (insts i n tot offs-m)
   (if (fx>= i n)
     (cons tot offs-m)
@@ -2601,6 +2877,7 @@
             (xa-air-ra-scan-allocas-insts insts (fx+ i 1) n tot offs-m)))
         (xa-air-ra-scan-allocas-insts insts (fx+ i 1) n tot offs-m)))))
 
+;; Scans all AIR blocks to compute total static `l.alloca` bytes and per-destination stack offsets.
 (def xa-air-ra-scan-allocas-blks (blocks b nb tot offs-m)
   (if (fx>= b nb)
     (cons tot offs-m)
@@ -2609,10 +2886,12 @@
            (res (xa-air-ra-scan-allocas-insts insts 0 (xa-air-v-ninsts insts) tot offs-m)))
       (xa-air-ra-scan-allocas-blks blocks (fx+ b 1) nb (car res) (cdr res)))))
 
+;; Entry point computing `(total-bytes . dst-offset-map)` for fixed-size `l.alloca` buffers in an AIR function.
 (def xa-air-ra-scan-allocas (fn)
   (let ((blocks (xa-air-fn-blocks fn)))
     (xa-air-ra-scan-allocas-blks blocks 0 (xa-air-v-nblks blocks) 0 (map))))
 
+;; Detects trivial single-block functions (no edges, edge copies, or catch) that can bypass RPO and liveness.
 (def xa-air-ra-single-blk-p (mfn)
   (let ((blks (xa-air-ra-mfn-blks mfn)))
     (if (not (fx= (vec-len blks) 1))
@@ -2623,6 +2902,7 @@
              (null (xa-air-ra-mfn-has-catch mfn))
              (not (xa-air-ra-mblk-handler-p blk0)))))))
 
+;; Returns true if a call has any overflow/unfixed use operand requiring backend staging slots.
 (def xa-air-ra-uses-has-unfixed-p (uses)
   (if (null uses)
     nil
@@ -2631,6 +2911,7 @@
         (xa-air-ra-uses-has-unfixed-p (cdr uses))
         t))))
 
+;; Checks whether any instruction in a block may need backend staging slots (which prevents unlocking root regs for raw ints).
 (def xa-air-ra-insts-may-stage-p (minsts i n)
   (if (fx>= i n)
     nil
@@ -2649,6 +2930,7 @@
         t
         (xa-air-ra-insts-may-stage-p minsts (fx+ i 1) n)))))
 
+;; Scans all MIR blocks to detect whether any instruction requires backend argument/call staging.
 (def xa-air-ra-blks-may-stage-p (blks i n)
   (if (fx>= i n)
     nil
@@ -2657,10 +2939,12 @@
         t
         (xa-air-ra-blks-may-stage-p blks (fx+ i 1) n)))))
 
+;; Returns true if the MIR function contains ops that may stage through root-reserved areas.
 (def xa-air-ra-mfn-may-stage-p (mfn)
   (let ((blks (xa-air-ra-mfn-blks mfn)))
     (xa-air-ra-blks-may-stage-p blks 0 (vec-len blks))))
 
+;; Main full linear-scan register allocator: runs RPO, liveness (with fast-mode DoS fallback), intervals, allocation, and frame finalization.
 (def xa-air-ra-allocate (mfn target)
   (if (xa-air-ra-single-blk-p mfn)
     (let* ((order (list 0))
@@ -2710,12 +2994,14 @@
 ;;; 8. Fast O(N) Sandbox Allocator (no backward liveness fixpoint!)
 ;;; ============================================================================
 
+;; Marks all vregs participating in a block's edge copies as cross-block so the fast allocator assigns them slots.
 (def xa-air-ra-fast-mark-ecs (ecs cross-m)
   (if (null ecs)
     cross-m
     (let ((pairs (nth 1 (car ecs))))
       (xa-air-ra-fast-mark-ecs (cdr ecs) (xa-air-ra-fast-mark-ec-pairs pairs cross-m)))))
 
+;; Adds both destination and source vregs of edge-copy pairs into the cross-block spill map.
 (def xa-air-ra-fast-mark-ec-pairs (pairs cross-m)
   (if (null pairs)
     cross-m
@@ -2723,6 +3009,7 @@
            (cm1 (xa-sb-put (car p) t (xa-sb-put (cdr p) t cross-m))))
       (xa-air-ra-fast-mark-ec-pairs (cdr pairs) cm1))))
 
+;; Single-pass O(N) use scanner detecting cross-block, safepoint-crossing, and call-crossing vregs without liveness fixpoint.
 (def xa-air-ra-fast-scan-uses (uses ipos bid sp-cnt call-cnt def-blk cross-m sp-cross-m call-cross-m def-sp-m def-call-m fixed-m spans)
   (if (null uses)
     (list cross-m sp-cross-m call-cross-m fixed-m spans)
@@ -2743,6 +3030,7 @@
       (xa-air-ra-fast-scan-uses
         (cdr uses) ipos bid sp-cnt call-cnt def-blk cm1 spm1 clm1 def-sp-m def-call-m fm1 sp1))))
 
+;; Single-pass O(N) def scanner recording defining block, safepoint/call counters, arena region, and non-SSA redefinitions.
 (def xa-air-ra-fast-scan-defs (defs ipos bid sp-cnt call-cnt cur-rid def-blk cross-m def-sp-m def-call-m arena-m fixed-m spans)
   (if (null defs)
     (list def-blk cross-m def-sp-m def-call-m arena-m fixed-m spans)
@@ -2763,6 +3051,7 @@
       (xa-air-ra-fast-scan-defs
         (cdr defs) ipos bid sp-cnt call-cnt cur-rid db1 cm1 dsp1 dc1 am1 fm1 sp1))))
 
+;; Scans one block's instructions in O(N) to gather spans, crossing flags, flag ranges, safepoints, calls, and arena exits.
 (def xa-air-ra-fast-scan-insts (minsts i n blk-start bid id-map sp-cnt call-cnt astk flag-open
                                  def-blk cross-m sp-cross-m call-cross-m def-sp-m def-call-m arena-m fixed-m spans
                                  fr-acc sp-acc call-acc clob-acc ae-acc fclob-acc)
@@ -2829,6 +3118,7 @@
         def-blk1 cross2 sp-cross1 call-cross1 def-sp1 def-call1 arena1 fixed2 spans2
         fr-acc1 sp-acc1 call-acc1 clob-acc1 ae-acc1 fclob-acc1))))
 
+;; Marks block parameters as cross-block (forcing dedicated slots) and records their entry spans and arena region.
 (def xa-air-ra-fast-scan-params (params bid sp-cnt call-cnt blk-start in-rid def-blk cross-m def-sp-m def-call-m arena-m spans)
   (if (null params)
     (list def-blk cross-m def-sp-m def-call-m arena-m spans)
@@ -2843,6 +3133,7 @@
         (if (not (null in-rid)) (xa-sb-put vid in-rid arena-m) arena-m)
         sp1))))
 
+;; Walks blocks in RPO order to collect all single-pass metadata needed by the O(N) fast allocator.
 (def xa-air-ra-fast-scan-blks (blks ord id-map arena-in cur-pos
                                def-blk cross-m sp-cross-m call-cross-m def-sp-m def-call-m arena-m fixed-m spans
                                fr-acc sp-acc call-acc clob-acc ae-acc fclob-acc blk-spans)
@@ -2871,6 +3162,7 @@
         (nth 1 ir) (nth 2 ir) (nth 3 ir) (nth 4 ir) (nth 5 ir) (nth 6 ir) (nth 7 ir) (nth 8 ir) (nth 9 ir)
         (nth 10 ir) (nth 11 ir) (nth 12 ir) (nth 13 ir) (nth 14 ir) (nth 15 ir) bs1))))
 
+;; Pops the next unclobbered local scratch/FP register from a block's per-block register pool.
 (def xa-air-ra-fast-pick-local (pool s e clob-map)
   (if (null pool)
     nil
@@ -2879,6 +3171,7 @@
         (xa-air-ra-fast-pick-local (cdr pool) s e clob-map)
         (cons r (cdr pool))))))
 
+;; Assigns dedicated spill slots to cross-block/safepoint/call vregs and unique per-block scratch/FP regs to block-local vregs.
 (def xa-air-ra-fast-assign-safe (vregs i n target cross-m sp-cross-m call-cross-m arena-m fixed-m spans def-blk clob-map
                                  allow-gc-p loc-map gc-next raw-next raw-sizes iv-acc blk-pools)
   (if (fx>= i n)
@@ -2939,6 +3232,7 @@
                 vregs (fx+ i 1) n target cross-m sp-cross-m call-cross-m arena-m fixed-m spans def-blk clob-map
                 allow-gc-p (xa-sb-put vid (list 'raw-slot raw-next) loc-map) gc-next (fx+ raw-next 1) (xa-sb-put raw-next 8 raw-sizes) (cons iv iv-acc) blk-pools)))))))))
 
+;; Strict O(N) fallback/sandbox register allocator requiring no backward liveness iteration while preserving all GC/ABI invariants.
 (def xa-air-ra-allocate-fast (mfn target)
   (let* ((blks (xa-air-ra-mfn-blks mfn))
          (vregs (xa-air-ra-mfn-vregs mfn))
@@ -3029,6 +3323,7 @@
        (t nil)))
     (t nil)))
 
+;; Builds a set map of physical register names listed in `saved-roots` (unwrapping `(slot . reg)` pairs when counted).
 (def xa-air-ra-chk-saved-roots-set (saved-roots counted-p m)
   (if (null saved-roots)
     m
@@ -3036,6 +3331,7 @@
            (r (if (and counted-p (pairp it)) (cdr it) it)))
       (xa-air-ra-chk-saved-roots-set (cdr saved-roots) counted-p (xa-sb-put r t m)))))
 
+;; Verifies that every required callee-saved register (e.g. under `has-catch`) is present in the result's saved set.
 (def xa-air-ra-chk-all-present (regs saved-m label errs)
   (if (null regs)
     errs
@@ -3045,6 +3341,7 @@
           (cons (cat label (cat ": missing saved reg " r)) errs))
         (xa-air-ra-chk-all-present (cdr regs) saved-m label errs)))))
 
+;; Verifies exact element-by-element agreement between the result's `loc-vec` and `loc-map`.
 (def xa-air-ra-chk-loc-vec (vregs i n loc-vec loc-map errs)
   (if (fx>= i n)
     errs
@@ -3056,6 +3353,7 @@
         (xa-air-ra-chk-loc-vec vregs (fx+ i 1) n loc-vec loc-map
           (cons (cat "loc-vec mismatch at index " (str i)) errs))))))
 
+;; Audits every interval for completeness, R1/R2 legality, must-spill, R4 callee-save/GC-slot bounds, clobbers, and overlap buckets.
 (def xa-air-ra-chk-ivs-loop (ivs loc-map target counted-p k-roots n-gc-slots saved-root-m saved-raw-m saved-fp-m clob-map buckets raw-sizes errs)
   (if (null ivs)
     (list buckets raw-sizes errs)
@@ -3124,6 +3422,7 @@
           (xa-air-ra-chk-ivs-loop
             (cdr ivs) loc-map target counted-p k-roots n-gc-slots saved-root-m saved-raw-m saved-fp-m clob-map buckets1 raw-sizes1 errs6))))))
 
+;; Checks a location's start-sorted interval list for any overlapping live intervals assigned to the same register or slot.
 (def xa-air-ra-chk-bucket-sorted (sorted-ivs prev-iv loc errs)
   (if (null sorted-ivs)
     errs
@@ -3139,6 +3438,7 @@
                 errs))
         (xa-air-ra-chk-bucket-sorted (cdr sorted-ivs) cur loc errs)))))
 
+;; Runs non-overlap verification across every physical register and stack slot bucket.
 (def xa-air-ra-chk-all-buckets (keys buckets errs)
   (if (null keys)
     errs
@@ -3148,6 +3448,7 @@
            (errs1 (xa-air-ra-chk-bucket-sorted sorted nil loc errs)))
       (xa-air-ra-chk-all-buckets (cdr keys) buckets errs1))))
 
+;; Verifies that counted-frame `saved-roots` occupy contiguous GC slot indices `0..k-1` in order.
 (def xa-air-ra-chk-saved-root-slots-order (saved-roots idx errs)
   (if (null saved-roots)
     errs
@@ -3157,6 +3458,7 @@
         (xa-air-ra-chk-saved-root-slots-order (cdr saved-roots) (fx+ idx 1)
           (cons (cat "R4 violation: saved-root slot mismatch at index " (str idx)) errs))))))
 
+;; Verifies that every pre/post move emitted inside a live hardware condition-flag range is marked `mov-noflags`.
 (def xa-air-ra-chk-moves-flags (moves flag-ranges errs)
   (if (null moves)
     errs
@@ -3174,6 +3476,7 @@
           (cons (cat "flag-liveness violation at pos " (str pos)) errs))
         (xa-air-ra-chk-moves-flags (cdr moves) flag-ranges errs)))))
 
+;; Reports any MIR instruction recorded as illegally clobbering hardware flags inside an open flag-live range.
 (def xa-air-ra-chk-flag-clobs (fclobs errs)
   (if (null fclobs)
     errs
@@ -3188,6 +3491,7 @@
            (k (list (nth 0 mv) (nth 1 mv) (nth 2 mv))))
       (xa-air-ra-chk-index-moves (cdr moves) (xa-sb-put k mv m)))))
 
+;; Verifies that every fixed-register use constraint is either directly satisfied or backed by a matching `fixup-in` move.
 (def xa-air-ra-chk-inst-uses-con (uses ipos loc-map mv-map errs)
   (if (null uses)
     errs
@@ -3208,6 +3512,7 @@
                   (cons (cat "fixed use constraint unlowered for vreg " (cat (str vid) (cat " at pos " (str ipos)))) errs))))))
         (xa-air-ra-chk-inst-uses-con (cdr uses) ipos loc-map mv-map errs)))))
 
+;; Verifies that every fixed or tied def constraint is either directly satisfied or backed by a matching `fixup-out`/`tied-copy` move.
 (def xa-air-ra-chk-inst-defs-con (defs uses ipos loc-map mv-map errs)
   (if (null defs)
     errs
@@ -3245,6 +3550,7 @@
              (xa-air-ra-chk-inst-defs-con (cdr defs) uses ipos loc-map mv-map errs))))
         (t (xa-air-ra-chk-inst-defs-con (cdr defs) uses ipos loc-map mv-map errs))))))
 
+;; Audits operand constraint satisfaction across every instruction in one basic block.
 (def xa-air-ra-chk-constraints-insts (minsts i n bstart loc-map mv-map errs)
   (if (fx>= i n)
     errs
@@ -3262,6 +3568,7 @@
           loc-map
           mv-map)))))
 
+;; Audits operand constraint lowering across all blocks in RPO order.
 (def xa-air-ra-chk-constraints-blks (blks ord blk-spans loc-map mv-map errs)
   (if (null ord)
     errs
@@ -3274,12 +3581,14 @@
         blks (cdr ord) blk-spans loc-map mv-map
         (xa-air-ra-chk-constraints-insts minsts 0 (vec-len minsts) bstart loc-map mv-map errs)))))
 
+;; Looks up the scrub-plan entry corresponding to an `h.arena.exit` linear position.
 (def xa-air-ra-chk-ae-find (ae-pos scrub-plan)
   (cond
     ((null scrub-plan) nil)
     ((fx= (nth 0 (car scrub-plan)) ae-pos) (car scrub-plan))
     (t (xa-air-ra-chk-ae-find ae-pos (cdr scrub-plan)))))
 
+;; Reports any dead arena-born root location omitted from an `h.arena.exit` scrub list.
 (def xa-air-ra-chk-ae-missing (expected scrub-m ae-pos errs)
   (if (null expected)
     errs
@@ -3289,6 +3598,7 @@
           (cons (cat "arena-exit scrub missing loc " (cat (format-sexp loc) (cat " at pos " (str ae-pos)))) errs))
         (xa-air-ra-chk-ae-missing (cdr expected) scrub-m ae-pos errs)))))
 
+;; Reports any `h.arena.exit` scrub entry that would erroneously overwrite a value still live across the exit.
 (def xa-air-ra-chk-ae-live (scrub-locs live-locs ae-pos errs)
   (if (null scrub-locs)
     errs
@@ -3299,6 +3609,7 @@
         (xa-air-ra-chk-ae-live (cdr scrub-locs) live-locs ae-pos errs)))))
 
 ;; Independent region-based scrub verification
+;; Recomputes expected arena-exit scrub sets independently and checks every exit for missing scrubs and live-value clobbers.
 (def xa-air-ra-chk-arena-exits (ae-list scrub-plan ivs loc-map target errs)
   (if (null ae-list)
     errs
@@ -3323,6 +3634,7 @@
               loc-map
               target)))))))
 
+;; Verifies that a sequentialized parallel-copy move list contains zero illegal memory-to-memory moves.
 (def xa-air-ra-chk-parcopy-movs (movs errs)
   (if (null movs)
     errs
@@ -3333,6 +3645,7 @@
         (xa-air-ra-chk-parcopy-movs (cdr movs) (cons "parcopy emitted illegal mem-to-mem mov" errs))
         (xa-air-ra-chk-parcopy-movs (cdr movs) errs)))))
 
+;; Audits all resolved edge parallel copies for resolver errors and forbidden memory-to-memory moves.
 (def xa-air-ra-chk-parcopies (pcs errs)
   (if (null pcs)
     errs
@@ -3341,6 +3654,7 @@
         (xa-air-ra-chk-parcopies (cdr pcs) (cons (cat "parcopy error: " (nth 1 movs)) errs))
         (xa-air-ra-chk-parcopies (cdr pcs) (xa-air-ra-chk-parcopy-movs movs errs))))))
 
+;; Tallies 16-byte SIMD vs 8-byte scalar raw slots observed by the checker to independently validate `raw-bytes`.
 (def xa-air-ra-chk-sum-raw-sizes (keys raw-sizes n16 n8)
   (if (null keys)
     (cons n16 n8)
@@ -3349,6 +3663,7 @@
         (xa-air-ra-chk-sum-raw-sizes (cdr keys) raw-sizes (fx+ n16 1) n8)
         (xa-air-ra-chk-sum-raw-sizes (cdr keys) raw-sizes n16 (fx+ n8 1))))))
 
+;; Independent post-allocation soundness verifier checking liveness, R1/R2/R4 invariants, overlaps, alignment, constraints, flags, parcopies, and scrubs.
 (def xa-air-ra-check-result (mfn target res)
   (let* ((order (xa-air-ra-rpo-order mfn))
          (liv (xa-air-ra-liveness mfn order 0))
@@ -3457,6 +3772,7 @@
 ;;; 10. Synthetic Stress Generator & M1 Benchmark Prototype
 ;;; ============================================================================
 
+;; Deterministic 50% `val` / 30% `i64` / 10% `f64` / 10% `simd` rep selector for synthetic stress benchmarks.
 (def xa-air-ra-gen-rep-for (idx)
   (let ((m (fxmod idx 10)))
     (cond
@@ -3465,6 +3781,7 @@
       ((fx= m 8) "f64")
       (t "simd"))))
 
+;; Synthesizes a block's batch of typed virtual register descriptors for stress testing.
 (def xa-air-ra-gen-blk-vregs (vid count base-idx acc)
   (if (fx<= count 0)
     (reverse acc)
@@ -3472,6 +3789,7 @@
            (vr (xa-air-ra-mk-vreg vid (cat "v" (str vid)) rep)))
       (xa-air-ra-gen-blk-vregs (fx+ vid 1) (fx- count 1) base-idx (cons vr acc)))))
 
+;; Synthesizes mixed GC, call, arithmetic, flag-def, FP, SIMD, and arena enter/exit instructions for one stress block.
 (def xa-air-ra-gen-blk-insts (vids live-val live-i64 live-f64 live-simd bid in-arena acc)
   (if (null vids)
     (reverse acc)
@@ -3549,9 +3867,11 @@
                    nil 0)
                  acc)))))))
 
+;; Generates a contiguous list of sequential vreg IDs for stress-block parameters or body defs.
 (def xa-air-ra-gen-vid-list (start cnt acc)
   (if (fx<= cnt 0) (reverse acc) (xa-air-ra-gen-vid-list (fx+ start 1) (fx- cnt 1) (cons start acc))))
 
+;; Constructs a cyclic CFG with loops, diamonds, cold blocks, arena regions, and swapping edge copies for stress testing.
 (def xa-air-ra-gen-stress-loop (bid n-blks vpb next-vid live-val live-i64 live-f64 live-simd vreg-acc blk-acc)
   (if (fx>= bid n-blks)
     (xa-air-ra-mk-mfn
@@ -3638,17 +3958,20 @@
         (fx+ bid 1) n-blks vpb (fx+ next-vid (fx+ n-params n-body))
         lv0 li0 lf0 ls0 vreg-acc1 (cons blk blk-acc)))))
 
+;; Builds a parameterized synthetic MIR stress function (minimum 6 blocks, 4 vregs/block) for benchmarking and verification.
 (def xa-air-ra-gen-stress-mfn (n-blks vregs-per-blk)
   (let ((nb (xa-air-ra-max2 6 n-blks))
         (vpb (xa-air-ra-max2 4 vregs-per-blk)))
     (xa-air-ra-gen-stress-loop 0 nb vpb 0 0 1 2 3 nil nil)))
 
 ;; Pure benchmark runner & self-test suite (covers all 12 audit fixes!)
+;; Sums the total sequentialized moves emitted across all resolved CFG edge parallel copies for benchmark stats.
 (def xa-air-ra-count-parcopy-movs (pcs acc)
   (if (null pcs)
     acc
     (xa-air-ra-count-parcopy-movs (cdr pcs) (fx+ acc (xa-list-len (nth 2 (car pcs)))))))
 
+;; Runs and verifies both `allocate` and `allocate-fast` on a MIR function and returns pass flags and frame metrics.
 (def xa-air-ra-bench-run (mfn target)
   (let* ((r-full (xa-air-ra-allocate mfn target))
          (c-full (xa-air-ra-check-result mfn target r-full))
@@ -3666,6 +3989,7 @@
       (nth 1 c-full)
       (nth 1 c-fast))))
 
+;; Executes a resolved sequential move list against a symbolic register/slot environment for parallel-copy testing.
 (def xa-air-ra-sim-parcopy-apply (movs env)
   (if (null movs)
     env
@@ -3676,6 +4000,7 @@
            (val (if (null vh) src (cdr vh))))
       (xa-air-ra-sim-parcopy-apply (cdr movs) (xa-sb-put dst val env)))))
 
+;; Populates distinct symbolic initial values for every location referenced by a parallel-copy test case.
 (def xa-air-ra-sim-init-env (copies env)
   (if (null copies)
     env
@@ -3686,6 +4011,7 @@
            (e2 (if (null (xa-sb-get s e1)) (xa-sb-put s (cat "V_" (format-sexp s)) e1) e1)))
       (xa-air-ra-sim-init-env (cdr copies) e2))))
 
+;; Checks that each parallel-copy destination ends up holding the exact initial symbolic value of its source.
 (def xa-air-ra-sim-verify-copies (copies init-env end-env)
   (if (null copies)
     t
@@ -3698,6 +4024,7 @@
         (xa-air-ra-sim-verify-copies (cdr copies) init-env end-env)
         nil))))
 
+;; Predicate asserting that a simulated parallel-copy move sequence contains no direct slot-to-slot moves.
 (def xa-air-ra-sim-no-mem2mem (movs)
   (cond
     ((null movs) t)
@@ -3707,6 +4034,7 @@
      nil)
     (t (xa-air-ra-sim-no-mem2mem (cdr movs)))))
 
+;; End-to-end oracle testing `xa-air-ra-resolve-parcopy` for error-free, mem-to-mem-free semantic equivalence.
 (def xa-air-ra-sim-parcopy-check-p (copies tmp-reg)
   (let ((movs (xa-air-ra-resolve-parcopy copies tmp-reg)))
     (if (and (pairp movs) (eq (car movs) 'err))
@@ -3716,18 +4044,21 @@
         (and (xa-air-ra-sim-no-mem2mem movs)
              (xa-air-ra-sim-verify-copies copies init-env end-env))))))
 
+;; Test helper retrieving the scrub-location list at a given `h.arena.exit` position from a scrub plan.
 (def xa-air-ra-find-scrub-entry (ae-pos plan)
   (cond
     ((null plan) nil)
     ((fx= (nth 0 (car plan)) ae-pos) (nth 1 (car plan)))
     (t (xa-air-ra-find-scrub-entry ae-pos (cdr plan)))))
 
+;; Test helper checking whether an allocation's move list contains at least one move of a given kind.
 (def xa-air-ra-has-move-kind-p (moves kind)
   (cond
     ((null moves) nil)
     ((eq (nth 2 (car moves)) kind) t)
     (t (xa-air-ra-has-move-kind-p (cdr moves) kind))))
 
+;; Self-test and benchmark suite covering parallel copies, AIR bridging, nested arenas, catch handlers, raw safepoints, RPO, allocas, tailcalls, and 100-block stress.
 (def xa-air-ra-bench-suite ()
   (let* ((tx64 (xa-air-ra-target-x64))
          (ta64 (xa-air-ra-target-a64))

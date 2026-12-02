@@ -1,12 +1,14 @@
 ;;; xa_rt_actors.aln -- Erlang-style multicore actors (clone/MPSC/futex), binary codec, zero-copy >=4KB binaries & horizontal TCP
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
 
+;; Execute an mmap syscall and abort via rt_io_err if it returns <= 0.
 (def xa-rt-act-emit-mmap-chk-onto (acc)
   (xa-asm acc
     (syscall)
     (cmp-ri 0 0)
     (jcc "le" "rt_io_err")))
 
+;; Enforce the 64 MiB message payload cap for rt_msg_alloc and define the non-fatal rt_msg_alloc_try entry.
 (def xa-rt-act-emit-mslab-cap-onto (acc)
   (xa-asm acc
     (cmp-ri 7 67108864)
@@ -20,12 +22,14 @@
     (jcc "a" "rt_mslab_oom")
     (add-ri 7 4119)))
 
+;; Execute a message-slab mmap syscall and jump to rt_mslab_oom on failure instead of aborting.
 (def xa-rt-act-emit-mslab-mmap-try-onto (acc)
   (xa-asm acc
     (syscall)
     (cmp-ri 0 0)
     (jcc "le" "rt_mslab_oom")))
 
+;; Emit the normal return and rt_mslab_oom (returns 0) tail for rt_msg_alloc_try.
 (def xa-rt-act-emit-mslab-ret-oom-onto (acc)
   (xa-asm acc
     (ret)
@@ -33,6 +37,7 @@
     (mov-ri 0 0)
     (ret)))
 
+;; Define a concurrency builtin entry label that rejects actor/network spawning inside a sandbox (TLS[320]==2).
 (def xa-rt-act-emit-sb-nospawn-onto (lbl acc)
   (xa-asm acc
     (label lbl)
@@ -40,6 +45,7 @@
     (cmp-ri 0 2)
     (jcc "e" "rt_act_err_clone")))
 
+;; Reserve stack space and call arch_prctl(ARCH_SET_GS) so a helper TCP thread owns its private TLS block.
 (def xa-rt-act-emit-set-priv-gs-onto (subsz acc)
   (xa-asm acc
     (sub-ri 4 subsz)
@@ -48,12 +54,14 @@
     (mov-ri 0 158)
     (syscall)))
 
+;; Allocate a TCP receive message buffer via rt_msg_alloc_try, rolling back pending-byte reservations on OOM.
 (def xa-rt-act-emit-tcl-msg-alloc-onto (acc)
   (xa-asm acc
     (call "rt_msg_alloc_try")
     (cmp-ri 0 0)
     (jcc "e" "rt_tcl_afail")))
 
+;; Pre-allocate a monitor list node outside the target actor's spinlock to prevent lock-order/alloc deadlocks.
 (def xa-rt-act-emit-mon-prealloc-lock-onto (acc)
   (xa-asm acc
     (call "rt_mon_alloc")
@@ -61,12 +69,14 @@
     (mov-rm 8 5 -64)
     (lea-rm 7 8 48)))
 
+;; Unlock a dead target actor's spinlock and return the unused pre-allocated monitor node to the freelist.
 (def xa-rt-act-emit-mon-unlk-free-onto (acc)
   (xa-asm acc
     (call "rt_act_spin_unlock")
     (mov-rm 7 5 -80)
     (call "rt_mon_free")))
 
+;; Allocate a new peer-table entry outside rt_peer_lock, then re-lock and re-probe the hash chain against races.
 (def xa-rt-act-emit-nco-new-alloc-onto (acc)
   (xa-asm acc
     (label "rt_nco_new")
@@ -94,6 +104,7 @@
     (label "rt_nco_link")
     (mov-rm 0 5 -112)))
 
+;; Install a 4 KiB PROT_NONE guard page at the bottom of a pool worker's 2 MiB stack and store its stack-limit word.
 (def xa-rt-act-emit-pei-save-stk-onto (acc)
   (xa-asm acc
     (mov-mr 5 -56 0)
@@ -111,6 +122,7 @@
     (add-ri 9 2097136)
     (mov-mr 9 0 8)))
 
+;; Install a 4 KiB PROT_NONE guard page at the bottom of a spawned actor's 2 MiB stack, unmapping on mprotect failure.
 (def xa-rt-act-emit-spw-mprot-onto (acc)
   (xa-asm acc
     (mov-mr 5 -88 0)
@@ -129,6 +141,7 @@
     (label "rt_spw_mp_ok")
     (mov-rm 0 5 -88)))
 
+;; Store the spawned actor's stack guard floor (stack_base + 128 KiB) into TLS[65504] and active stack limit TLS[504].
 (def xa-rt-act-emit-child-floor-onto (acc)
   (xa-asm acc
     (mov-rm 8 14 64)
@@ -136,12 +149,14 @@
     (mov-gsr 65504 8)
     (mov-gsr 504 8)))
 
+;; Load a pool worker's stack guard floor passed on its initial stack into TLS[65504] and TLS[504].
 (def xa-rt-act-emit-pw-floor-onto (acc)
   (let ((buf (xa-asm acc (mov-rm 8 5 16))))
     (xa-asm buf
       (mov-gsr 65504 8)
       (mov-gsr 504 8))))
 
+;; Emit the fast-path return and error-cleanup labels (unmap stack, unlock pool) for rt_pool_ensure_init.
 (def xa-rt-act-emit-pei-errs-onto (acc)
   (xa-asm acc
     (ret)
@@ -156,24 +171,28 @@
     (call "rt_act_spin_unlock")
     (jmp "rt_act_err_clone")))
 
+;; Cap encoded message growth at 64 MiB before adding the 24-byte message-node header size.
 (def xa-rt-act-emit-mres-precap-onto (acc)
   (xa-asm acc
     (cmp-ri 0 67108864)
     (jcc "a" "rt_act_err_oob")
     (add-ri 0 24)))
 
+;; Double a message buffer's capacity during rt_menc_reserve while enforcing the 64 MiB hard ceiling.
 (def xa-rt-act-emit-mres-grow-cap-onto (acc)
   (xa-asm acc
     (shl-ri 8 1)
     (cmp-ri 8 67108864)
     (jcc "a" "rt_act_err_oob")))
 
+;; Validate the 64 MiB limit and add header+page rounding bytes before mmap'ing a zero-copy shared binary.
 (def xa-rt-act-emit-sbin-cap-onto (acc)
   (xa-asm acc
     (cmp-ri 6 67108864)
     (jcc "a" "rt_act_err_oob")
     (add-ri 6 4128)))
 
+;; Unpack the remote-wire flag (bit 62) and 32-bit payload length from a message header into TLS[464]/r9 and reset nesting depth.
 (def xa-rt-act-emit-mdec-hdr-onto (acc)
   (xa-asm acc
     (mov-rm 9 7 16)
@@ -187,6 +206,7 @@
     (mov-gsr 456 1)
     (mov-rgs 1 464)))
 
+;; Forbid local zero-copy shared-binary pointer tags (wire opcode 10) inside untrusted remote TCP messages.
 (def xa-rt-act-emit-mdv-chk10-rem-onto (acc)
   (xa-asm acc
     (jcc "ne" "rt_mdv_chk3")
@@ -194,6 +214,7 @@
     (cmp-ri 1 0)
     (jcc "ne" "rt_act_err_msg")))
 
+;; Validate that a decoded BigInt wire sign word is strictly +1 or -1.
 (def xa-rt-act-emit-mdb-sign-chk-onto (acc)
   (xa-asm acc
     (mov-rm 0 8 0)
@@ -203,6 +224,7 @@
     (jcc "ne" "rt_act_err_msg")
     (label "rt_mdb_sgn_ok")))
 
+;; Validate that a decoded BigInt wire limb count is in 1..65536 before computing byte size.
 (def xa-rt-act-emit-mdb-nlimbs-chk-onto (acc)
   (xa-asm acc
     (mov-rx32 2 8 1)
@@ -211,6 +233,7 @@
     (cmp-ri 2 65536)
     (jcc "a" "rt_act_err_msg")))
 
+;; Verify the decoded BigInt's most-significant limb is non-zero (canonical representation) and stays in bounds.
 (def xa-rt-act-emit-mdb-toplimb-chk-onto (acc)
   (xa-asm acc
     (jcc "a" "rt_act_err_msg")
@@ -221,12 +244,14 @@
     (cmp-ri 0 0)
     (jcc "e" "rt_act_err_msg")))
 
+;; Tag a freshly decoded BigInt (tag 6) and normalize it through rt_big_norm so small values demote to fixnums.
 (def xa-rt-act-emit-mdb-norm-onto (acc)
   (xa-asm acc
     (add-ri 0 6)
     (mov-rr 7 0)
     (call "rt_big_norm")))
 
+;; Increment and cap message-decoder recursion depth at 256 in TLS[456] before entering a GC-scannable frame.
 (def xa-rt-act-emit-mdec-pro-inc-onto (nsave extra acc)
   (xa-asm acc
     (mov-rgs 11 456)
@@ -236,6 +261,7 @@
     (mov-gsr 456 11)
     (xa-rt-pro-with nsave extra)))
 
+;; Decrement message-decoder recursion depth in TLS[456] on exit and emit the standard GC frame epilogue.
 (def xa-rt-act-emit-mdec-epi-dec-onto (lbl acc)
   (xa-asm acc
     (mov-rgs 11 456)
@@ -246,6 +272,7 @@
     (label lbl)
     xa-rt-epi-onto))
 
+;; Verify a decoded vector's element count cannot exceed remaining payload bytes (at least 1 byte per element).
 (def xa-rt-act-emit-mdvec-cnt-chk-onto (acc)
   (xa-asm acc
     (mov-rx32 2 8 1)
@@ -254,6 +281,7 @@
     (cmp-rr 2 1)
     (jcc "a" "rt_act_err_msg")))
 
+;; Verify a decoded map's pair count cannot exceed half the remaining payload bytes (at least 2 bytes per entry).
 (def xa-rt-act-emit-mdmap-cnt-chk-onto (acc)
   (xa-asm acc
     (mov-rx32 2 8 1)
@@ -263,6 +291,7 @@
     (cmp-rr 2 1)
     (jcc "a" "rt_act_err_msg")))
 
+;; Unlink an exiting actor from the global PID hash table before acquiring its mailbox spinlock.
 (def xa-rt-act-emit-aec-unlink-onto (acc)
   (xa-asm acc
     (mov-rr 7 8)
@@ -270,6 +299,7 @@
     (mov-rm 8 5 -56)
     (lea-rm 7 8 48)))
 
+;; Return a consumed monitor node to the pool and look up the watching actor's PID during exit notification.
 (def xa-rt-act-emit-aec-mon-free-lookup-onto (acc)
   (xa-asm acc
     (push 7)
@@ -278,6 +308,7 @@
     (pop 7)
     (call "rt_actor_lookup")))
 
+;; Deliver a (down pid reason) message atomically if the watcher is still alive, freeing the message if already dead.
 (def xa-rt-act-emit-aec-push-safe-onto (acc)
   (xa-asm acc
     (push 6)
@@ -288,6 +319,7 @@
     (call "rt_msg_free")
     (label "rt_aec_ps_ok")))
 
+;; Atomically swap out an exiting actor's MPSC LIFO head under its spinlock so no concurrent sender can leak messages.
 (def xa-rt-act-emit-aec-drain-lock-onto (acc)
   (xa-asm acc
     (lea-rm 7 8 48)
@@ -300,16 +332,19 @@
     (call "rt_act_spin_unlock")
     (pop 1)))
 
+;; Enqueue a message via rt_actor_send_if_alive and jump to the drop-and-free label if the recipient died.
 (def xa-rt-act-emit-send-safe-onto (droplbl acc)
   (xa-asm acc
     (call "rt_actor_send_if_alive")
     (cmp-ri 0 0)
     (jcc "e" droplbl)))
 
+;; Prepare Linux accept4(SOCK_CLOEXEC) flags and syscall number 288 for the TCP listener loop.
 (def xa-rt-act-emit-accept4-onto (acc)
   (let ((buf (xa-asm acc (mov-ri 10 524288))))
     (xa-asm buf (mov-ri 0 288))))
 
+;; Register an accepted TCP fd in the 32-slot pre-auth handshake table (evicting idle handshakes if full).
 (def xa-rt-act-emit-tal-cap-onto (acc)
   (xa-asm acc
     (mov-rr 3 0)
@@ -342,6 +377,7 @@
     (add-ri 4 16)
     (jmp "rt_tal_loop")))
 
+;; Release a pre-auth handshake slot before closing a socket whose worker-thread setup failed.
 (def xa-rt-act-emit-tal-clfd-dec-onto (acc)
   (xa-asm acc
     (label "rt_tal_clfd")
@@ -376,12 +412,17 @@
 ;;; even if undelivered messages remain: those carry the old generation, so their release is ignored by the slot (they stay
 ;;; charged to the global counter until freed, which keeps total memory bounded). Slot 0 (gen 0) is only a fallback.
 (def xa-rt-act-remote-pend-max () 268435456)
+;; Per-connection undelivered remote-mailbox byte cap (16 MiB) preventing one stalled actor from blocking other peers.
 (def xa-rt-act-remote-conn-max () 16777216)
 
+;; Per-connection reserve threshold (256 KiB) allowed into the shared exempt pool so flooders cannot starve quiet peers.
 (def xa-rt-act-remote-conn-reserve () 262144)
+;; Maximum milliseconds (30 s) a TCP connection reader waits on backpressure before disconnecting a stalled peer.
 (def xa-rt-act-remote-block-ms () 30000)
+;; Shared global headroom (32 MiB) above remote-pend-max reserved for low-usage connections.
 (def xa-rt-act-remote-exempt-pool () 33554432)
 
+;; Enforce the 16 MiB TCP frame limit, reserve per-connection and global backpressure quotas, and poll/backoff on stall.
 (def xa-rt-act-emit-tcl-len-cap-onto (acc)
   (let ((mx (xa-rt-act-remote-pend-max))
         (xmx (+ (xa-rt-act-remote-pend-max) (xa-rt-act-remote-exempt-pool)))
@@ -496,6 +537,7 @@
     (mov-ri 1 1)
     (mov-mr 4 48 1))))
 
+;; Stamp a received TCP message header (+16) with remote (bit 62), accounted (bit 61), slot token, and payload length.
 (def xa-rt-act-emit-tcl-mark-rem-onto (acc)
   (xa-asm acc
     (mov-ri 1 1)
@@ -509,6 +551,7 @@
     (or-rr 1 2)
     (mov-mr 0 16 1)))
 
+;; Roll back pending-byte reservations on alloc failure, clear the connection slot's in-use bit, and decrement rt_tcp_conn_cnt.
 (def xa-rt-act-emit-tcl-exit-dec-onto (acc)
   (xa-asm acc
     (label "rt_tcl_afail")
@@ -558,6 +601,7 @@
     (mov-rm 0 4 0)
     (mov-rm 11 0 8)))
 
+;; Release an existing peer entry's stream spinlock after hot-swapping its TCP socket fd.
 (def xa-rt-act-emit-nco-upd-unlk-onto (acc)
   (xa-asm acc
     (label "rt_nco_upd_unlk")
@@ -566,17 +610,20 @@
     (call "rt_act_spin_unlock")
     (jmp "rt_nco_ok")))
 
+;; Enforce the 1,048,576-element parallel-job cap before computing 16-byte input/output array sizing.
 (def xa-rt-act-emit-pmap-jcap-onto (acc)
   (xa-asm acc
     (cmp-ri 6 1048576)
     (jcc "a" "rt_act_err_oob")
     (shl-ri 6 4)))
 
+;; Load the base address of the global thread-pool state structure at xa_bss_base + 46592.
 (def xa-rt-act-emit-load-pool-onto (reg acc)
   (xa-asm acc
     (lea-rip reg "xa_bss_base")
     (add-ri reg 46592)))
 
+;; Invoke Linux futex(2) (syscall 202) with the given private wait/wake op and null/unused tail arguments.
 (def xa-rt-act-emit-futex-onto (op_val acc)
   (xa-asm acc
     (mov-ri 6 op_val)
@@ -586,14 +633,17 @@
     (mov-ri 0 202)
     (syscall)))
 
+;; Return the 43 TLS offsets saved and restored when a caller thread temporarily steals work on a scratch heap.
 (def xa-rt-act-steal-gs-list ()
   (list 16 24 32 40 48 56 64 72 80 88 96 120 128 136 144 152 160 168 176 184 192 200 208 224 232 240 248 256 272 320 344 352 360 376 384 392 432 504 65480 65488 65496 312 65472))
 
+;; Set or clear held-lock tracking bits in TLS[432] so actor unwinds can release any held runtime spinlocks.
 (def xa-rt-act-emit-gs432-mask-onto (is_or imm acc)
   (let* ((buf (xa-asm acc (mov-rgs 0 432)))
          (buf (if (= is_or 0) (xa-asm buf (and-ri 0 imm)) (xa-asm buf (or-ri 0 imm)))))
     (xa-asm buf (mov-gsr 432 0))))
 
+;; Non-blockingly try-acquire a thread-pool level lock via lock-xchg, recording ownership in TLS[432].
 (def xa-rt-act-emit-pool-trylock-onto (off tmp bit busy_lbl acc)
   (xa-asm acc
     (mov-ri tmp 1)
@@ -602,12 +652,14 @@
     (jcc "ne" busy_lbl)
     (xa-rt-act-emit-gs432-mask-onto 1 bit)))
 
+;; Release a thread-pool level lock off r8 and clear its ownership bit in TLS[432].
 (def xa-rt-act-emit-pool-unlock-r8-onto (off mask acc)
   (xa-asm acc
     (mov-ri 0 0)
     (mov-mr 8 off 0)
     (xa-rt-act-emit-gs432-mask-onto 0 mask)))
 
+;; Save or restore up to 64 active arena stack frames (TLS+63424) across a thread-pool work-steal heap swap.
 (def xa-rt-act-emit-arena-xfer-onto (is_save pfx acc)
   (let* ((lok (cat pfx "_aok"))
          (ldone (cat pfx "_adone"))
@@ -636,9 +688,11 @@
                                       (pop 7)))))
     (xa-asm buf (label ldone))))
 
+;; Return the 11 TLS offsets (error/catch/sandbox/stack-limit) saved and restored around inline future execution.
 (def xa-rt-act-catch-gs-list ()
   (list 200 208 224 320 344 352 360 376 384 392 504))
 
+;; Unroll TLS-to-memory saves for a list of GS offsets at fixed stride from a base register.
 (def xa-rt-act-save-gs-list (lst base disp step tmp acc)
   (if (null lst)
     acc
@@ -648,6 +702,7 @@
         (mov-rgs tmp (car lst))
         (mov-mr base disp tmp)))))
 
+;; Unroll memory-to-TLS restores for a list of GS offsets at fixed stride from a base register.
 (def xa-rt-act-rst-gs-list (lst base disp step tmp acc)
   (if (null lst)
     acc
@@ -657,15 +712,18 @@
         (mov-rm tmp base disp)
         (mov-gsr (car lst) tmp)))))
 
+;; Load a constant into a scratch register and write it to every GS offset in a list.
 (def xa-rt-act-set-gs-list (lst reg val acc)
   (let ((buf (xa-asm acc (mov-ri reg val))))
     (xa-rt-act-set-gs-loop lst reg buf)))
 
+;; Tail-recursively emit mov-gsr stores initializing each listed TLS slot from a register.
 (def xa-rt-act-set-gs-loop (lst reg acc)
   (if (null lst)
     acc
     (xa-rt-act-set-gs-loop (cdr lst) reg (xa-asm acc (mov-gsr (car lst) reg)))))
 
+;; Clamp detected CPU affinity count minus 1 into [1, 7] pool workers (default 3 on sched_getaffinity failure).
 (def xa-rt-act-emit-pei-ncpu-clamp-onto (acc)
   (xa-asm acc
     (label "rt_pei_cntcpuset_done")
@@ -686,6 +744,7 @@
     (mov-rm 8 5 -40)
     (mov-mr 8 16 0)))
 
+;; Query Linux sched_getaffinity(204) and popcnt the CPU mask to size the thread pool automatically.
 (def xa-rt-act-emit-pei-ncpu-onto (acc)
   (xa-asm acc
     (lea-rm 8 5 -192)
@@ -744,6 +803,7 @@
     (call "rt_catch_barrier_task")
     (label (cat catch_lbl "_nb"))))
 
+;; Partition N elements evenly into K packed (start<<32 | end) chunk descriptors for parallel map/fold.
 (def xa-rt-act-emit-chunk-bounds-onto (pfx acc)
   (let* ((lp (cat pfx "_cbl"))
          (ld (cat pfx "_cbd")))
@@ -767,6 +827,7 @@
       (jmp lp)
       (label ld))))
 
+;; Emit rt_actor_send_if_alive (atomic alive-check+enqueue) and rt_actor_unlink (remove from 1024-bucket PID table).
 (def xa-rt-act-emit-sec-rt-onto (acc)
   (xa-asm acc
     (label "rt_actor_send_if_alive")
@@ -836,6 +897,7 @@
     (ret)
     xa-rt-act-emit-mon-pool-onto))
 
+;; Emit lock-protected freelist allocator rt_mon_alloc / rt_mon_free for 16-byte actor monitor records.
 (def xa-rt-act-emit-mon-pool-onto (acc)
   (xa-asm acc
     (label "rt_mon_alloc")
@@ -865,6 +927,7 @@
     (call "rt_act_spin_unlock")
     (ret)))
 
+;; Emit actor error stubs, spinlocks, rt_cpend_claim connection-slot allocator, and PID builtins (make-pid, pid?, self).
 (def xa-rt-act-emit-locks-pids-onto (acc)
   (xa-asm acc
     (label "rt_act_err_not_num")
@@ -1030,6 +1093,7 @@
     (add-ri 0 5)
     xa-rt-epi-onto))
 
+;; Emit rt_msg_alloc/rt_msg_free: 4 KiB 256-entry message slab cache, large mmap fallback, and generation-checked backpressure release.
 (def xa-rt-act-emit-msg-slab-onto (acc)
   (xa-asm acc
     (label "rt_msg_alloc")
@@ -1148,12 +1212,14 @@
     (label "rt_mfr_ret")
     (ret)))
 
+;; Reject buffer reallocation when encoding into a fixed-size buffer (isolated sandbox pipe buffer, flag bit 2).
 (def xa-rt-act-emit-mres-fixed-chk-onto (acc)
   (xa-asm acc
     (mov-rm 11 7 24)
     (test-ri 11 4)
     (jcc "ne" "rt_act_err_msg")))
 
+;; Bound stack growth during message encoding to 16 KiB when a wire-reject frame (TLS[65512]) is active.
 (def xa-rt-act-emit-menc-depth-onto (acc)
   (xa-asm acc
     (mov-rgs 11 65512)
@@ -1164,6 +1230,7 @@
     (jcc "a" "rt_act_err_msg")
     (label "rt_mev_depth_ok")))
 
+;; Emit message-encoder buffer primitives: rt_menc_reserve (doubling mmap growth), u8/u32/u64, and bulk rt_menc_bytes.
 (def xa-rt-act-emit-msg-enc-helpers-onto (acc)
   (xa-asm acc
     (label "rt_menc_reserve")
@@ -1284,6 +1351,7 @@
     (label "rt_meb_done")
     (ret)))
 
+;; Emit rt_msg_encode and rt_menc_val: top-level binary serializer handling nil, fixnum, pair, symbol, and BigInt.
 (def xa-rt-act-emit-msg-encode-onto (acc)
   (xa-asm acc
     (label "rt_msg_encode")
@@ -1391,6 +1459,7 @@
     (lea-rm 6 8 18)
     (jmp "rt_menc_bytes")))
 
+;; Dispatch extended tag-5 heap subtypes (f64, typed vectors, raw structs, string slices, futures) during message encoding.
 (def xa-rt-act-emit-mev-tag5-ext-onto (acc)
   (xa-asm acc
     (cmp-ri 0 216)
@@ -1415,6 +1484,7 @@
     (jcc "e" "rt_mev_future")
     (jmp "rt_act_err_msg")))
 
+;; Generate a binary message encoder for a packed typed vector (f32/i32/u8/f64) writing opcode, count, and raw bytes.
 (def xa-rt-act-emit-mev-pvec-onto (lbl opc shift acc)
   (let* ((buf (xa-asm acc (label lbl)))
          (buf (xa-asm buf (push 5)))
@@ -1439,6 +1509,7 @@
       (pop 5)
       (ret))))
 
+;; Generate a binary message encoder for unboxed f64/i64 struct records (opcode, field count, descriptor, raw qwords).
 (def xa-rt-act-emit-mev-raws-onto (lbl opc acc)
   (xa-asm acc
     (label lbl)
@@ -1471,6 +1542,7 @@
     (pop 5)
     (ret)))
 
+;; Emit message encoders for f64, i64/f64/f32/i32/u8 vectors, unboxed structs, and materialized string slices.
 (def xa-rt-act-emit-mev-extra-onto (acc)
   (xa-asm acc
     (label "rt_mev_f64")
@@ -1528,6 +1600,7 @@
     (add-rr 6 9)
     (jmp "rt_menc_bytes")))
 
+;; Emit message encoders for strings (zero-copy refcounted mmap for >=4 KiB local binaries), PIDs, vectors, and HAMT maps.
 (def xa-rt-act-emit-msg-enc-agg-onto (acc)
   (xa-asm acc
     (label "rt_mev_str")
@@ -1724,6 +1797,7 @@
     (ret)
     xa-rt-act-emit-mev-extra-onto))
 
+;; Dispatch extended binary wire opcodes 11..21 (f64, typed vectors, raw structs, slice, future, closure) during decoding.
 (def xa-rt-act-emit-mdv-chkrest-ext-onto (acc)
   (xa-asm acc
     (cmp-ri 0 11)
@@ -1750,6 +1824,7 @@
     (jcc "e" "rt_mdec_f64v")
     (jmp "rt_act_err_msg")))
 
+;; Generate a bounds-checked binary decoder allocating and copying a packed typed vector (f32/i32/u8/f64).
 (def xa-rt-act-emit-mdec-pvec-onto (lbl donelbl subtag maxn shift acc)
   (let* ((buf (xa-asm acc (label lbl)))
          (buf (xa-asm buf (lea-rm 10 8 4)))
@@ -1801,6 +1876,7 @@
       (add-ri 0 5)
       xa-rt-epi-onto)))
 
+;; Generate a depth- and bounds-checked decoder for unboxed f64/i64 struct records with descriptor write barrier.
 (def xa-rt-act-emit-mdec-raws-onto (lbl pfx subtag acc)
   (xa-asm acc
     (label lbl)
@@ -1864,6 +1940,7 @@
     (add-ri 0 5)
     (xa-rt-act-emit-mdec-epi-dec-onto (cat pfx "_d0"))))
 
+;; Emit binary decoders for f64, typed vectors, unboxed structs, and string slices.
 (def xa-rt-act-emit-mdec-extra-onto (acc)
   (xa-asm acc
     (label "rt_mdec_f64")
@@ -1979,6 +2056,7 @@
     (add-ri 0 5)
     xa-rt-epi-onto))
 
+;; Enforce a 16 KiB stack-depth guard during untrusted wire decoding (when TLS[65512] is non-zero).
 (def xa-rt-act-emit-mdec-depth-onto (acc)
   ;; Limit stack used by nested wire values. Local actor messages keep their existing limits.
   (xa-asm acc
@@ -1990,6 +2068,7 @@
     (jcc "a" "rt_act_err_msg")
     (label "rt_mdec_depth_ok")))
 
+;; Emit rt_msg_decode and rt_mdec_val: decode binary messages with trailing-byte check and clean remote-reject unwinding.
 (def xa-rt-act-emit-msg-decode-onto (acc)
   (xa-asm acc
     (label "rt_msg_decode")
@@ -2098,6 +2177,7 @@
     xa-rt-act-emit-mdv-chkrest-ext-onto
     xa-rt-act-emit-mdec-extra-onto))
 
+;; Emit binary decoders for PIDs, canonical BigInts, iterative pair/list chains, GC-barriered vectors, and HAMT maps.
 (def xa-rt-act-emit-msg-dec-agg-onto (acc)
   (xa-asm acc
     (label "rt_mdec_pid")
@@ -2308,6 +2388,7 @@
     (mov-rm 0 5 -40)
     (xa-rt-act-emit-mdec-epi-dec-onto "rt_mdm_d0")))
 
+;; Emit actor mailbox primitives: lazy self-registration, PID table lookup, lock-free MPSC push+futex wake, and LIFO-to-FIFO drain.
 (def xa-rt-act-emit-mailbox-onto (acc)
   (xa-asm acc
     (label "rt_actor_ensure_self")
@@ -2409,6 +2490,7 @@
     (mov-ri 0 0)
     (ret)))
 
+;; Emit rt_act_check_no_cell (forbid mutable cells across actors) and rt_act_freeze_clo (copy closure graph to permanent heap).
 (def xa-rt-act-emit-spawn-freeze-onto (acc)
   (xa-asm acc
     (label "rt_act_check_no_cell")
@@ -2631,6 +2713,7 @@
     (call "rt_acp_value")
     (mov-mr 5 -56 0)))
 
+;; Iteratively Cheney-scan copied heap objects in the spawn capture buffer, rewriting internal pointers and clearing closure caches.
 (def xa-rt-act-emit-capture-scan-onto (acc)
   (xa-asm acc
     (label "rt_acp_scan")
@@ -2699,6 +2782,7 @@
     (mov-mr 5 -72 8)
     (jmp "rt_acp_slots")))
 
+;; Copy one private young/old heap object into the spawn capture buffer via memo table, rejecting cells and marking shared futures.
 (def xa-rt-act-emit-capture-value-onto (acc)
   (xa-asm acc
     (label "rt_acp_value")
@@ -2757,6 +2841,7 @@
     (label "rt_acp_value_return")
     (ret)))
 
+;; Trim unused pages and the memo half of the capture mmap, returning copied root and old-space bounds (or unmapping on error).
 (def xa-rt-act-emit-capture-close-onto (acc)
   (xa-asm acc
     (label "rt_acp_done")
@@ -2792,6 +2877,7 @@
     (pop 5)
     (ret)))
 
+;; Assemble the 4-part Cheney capture copier transferring an actor closure's private heap graph to the child.
 (def xa-rt-act-emit-copy-capture-onto (acc)
   (->> acc
     xa-rt-act-emit-capture-open-onto
@@ -2828,6 +2914,7 @@
     (mov-mr 8 80 0)
     (ret)))
 
+;; Clean up actor table entry, queued messages, 2 MiB stack, capture mapping, and encoded args if clone(2) or copy fails.
 (def xa-rt-act-emit-spawn-fail-onto (acc)
   (xa-asm acc
     (label "rt_spw_clone_fail")
@@ -2878,6 +2965,7 @@
     (jcc "ne" "rt_act_err_msg")
     (jmp "rt_act_err_clone")))
 
+;; Emit rt_b_spawn: copy closure captures, allocate actor struct + guarded 2 MiB stack, register PID, and clone(2) OS thread.
 (def xa-rt-act-emit-spawn-onto (acc)
   (xa-asm acc
     (xa-rt-act-emit-sb-nospawn-onto "rt_b_spawn")
@@ -2986,6 +3074,7 @@
     xa-rt-epi-onto
     xa-rt-act-emit-spawn-fail-onto))
 
+;; Emit rt_actor_catch: unlock any tracked runtime spinlocks, reset actor heap, and notify monitors with (down pid error) on crash.
 (def xa-rt-act-emit-actor-catch-onto (acc)
   (xa-asm acc
     (label "rt_actor_catch")
@@ -3039,6 +3128,7 @@
     (mov-ri 7 1)
     (jmp "rt_ace_cleanup")))
 
+;; Emit rt_actor_child_entry (thread bootstrap, capture adoption, invoke, unmap+exit) and rt_actor_exit_cleanup (monitor DOWN + drain).
 (def xa-rt-act-emit-child-exit-onto (acc)
   (xa-asm acc
     xa-rt-act-emit-adopt-capture-onto
@@ -3219,6 +3309,7 @@
     (label "rt_aec_done")
     xa-rt-epi-onto))
 
+;; Emit rt_b_send (local MPSC push or framed deadline-bounded TCP send) and rt_b_recv (stash hit, FIFO pop, or futex wait).
 (def xa-rt-act-emit-send-recv-onto (acc)
   (xa-asm acc
     (label "rt_b_send")
@@ -3389,6 +3480,7 @@
     (mov-rm 0 5 -40)
     xa-rt-epi-onto))
 
+;; Pop and return the head of the actor's selective-receive stash list (TLS[65480]) if non-empty.
 (def xa-rt-act-emit-stash-hit-onto (nostash_lbl acc)
   (xa-asm acc
     (mov-rgs 0 65480)
@@ -3400,6 +3492,7 @@
     (mov-gsr 65480 1)
     (mov-rm 0 0 7)))
 
+;; Read CLOCK_MONOTONIC via clock_gettime(228) and convert timespec to absolute nanoseconds in rax.
 (def xa-rt-act-emit-recv-clock-onto (ts_off fail_lbl acc)
   (xa-asm acc
     (mov-ri 0 228)
@@ -3414,6 +3507,7 @@
     (mov-rm 2 5 (+ ts_off 8))
     (add-rr 0 2)))
 
+;; Emit rt_b_recv_timeout: stash check or monotonic-deadline futex wait returning (ok . msg) or nil on timeout.
 (def xa-rt-act-emit-recv-timeout-mon-onto (acc)
   (xa-asm (xa-asm acc
             (label "rt_b_recv_timeout")
@@ -3514,6 +3608,7 @@
     (jmp "rt_rtm_to")
     xa-rt-act-emit-recv-match-onto))
 
+;; Emit selective-receive stash builtins rt_b_recv_stash_take and rt_b_recv_stash_put (marking arena escape if needed).
 (def xa-rt-act-emit-recv-match-onto (acc)
   (xa-asm acc
     (label "rt_b_recv_stash_take")
@@ -3564,6 +3659,7 @@
     (ret)
     xa-rt-act-emit-recv-deadline-onto))
 
+;; Emit rt_b_recv_deadline: convert timeout ms (nil->-1 infinite, <=0->0 poll, >0->clamped monotonic ns deadline).
 (def xa-rt-act-emit-recv-deadline-onto (acc)
   (xa-asm acc
     (label "rt_b_recv_deadline")
@@ -3608,6 +3704,7 @@
     (ret)
     xa-rt-act-emit-recv-mbox-raw-onto))
 
+;; Emit rt_b_recv_mbox_raw: read directly from the MPSC mailbox bypassing stash with poll, infinite, or ns-deadline futex wait.
 (def xa-rt-act-emit-recv-mbox-raw-onto (acc)
   (xa-asm acc
     (label "rt_b_recv_mbox_raw")
@@ -3688,6 +3785,7 @@
     (jcc "l" "rt_rmr_loop")
     (jmp "rt_rmr_to")))
 
+;; Emit rt_b_monitor: register watcher on a live local actor, or immediately enqueue (down pid noproc) if absent/remote/dead.
 (def xa-rt-act-emit-recv-monitor-part-onto (acc)
   (xa-asm (xa-asm acc
             (label "rt_b_monitor")
@@ -3929,6 +4027,7 @@
     (pop 5)
     (ret)))
 
+;; Emit rt_peer_lookup (256-bucket node registry), rt_read_exact (EINTR-safe loop), and rt_parse_ipv4 (localhost or dotted-quad).
 (def xa-rt-act-emit-tcp-helpers-onto (acc)
   (xa-asm (xa-rt-act-emit-tcp-write-onto (xa-rt-act-emit-tcp-lock-onto acc))
     (label "rt_peer_lookup")
@@ -4058,6 +4157,7 @@
     (mov-ri 0 -1)
     (ret)))
 
+;; Configure a 30-second SO_RCVTIMEO socket timeout on newly accepted TCP peer sockets.
 (def xa-rt-act-emit-tal-rcvtimeo-onto (acc)
   (xa-asm acc
     (mov-ri 1 30)
@@ -4072,6 +4172,7 @@
     (mov-ri 0 54)
     (syscall)))
 
+;; Pre-validate every incoming TCP message payload via rt_tcp_validate_val (max 1024 symbols, exact length) before mailbox delivery.
 (def xa-rt-act-emit-tcl-val-call-onto (acc)
   (xa-asm acc
     (label "rt_tcl_deliver")
@@ -4090,6 +4191,7 @@
     (cmp-rr 0 12)
     (jcc "ne" "rt_tcl_bad_pkt")))
 
+;; Free a malformed TCP message buffer and tear down the offending peer connection.
 (def xa-rt-act-emit-tcl-badpkt-onto (acc)
   (xa-asm acc
     (label "rt_tcl_bad_pkt")
@@ -4097,6 +4199,7 @@
     (call "rt_msg_free")
     xa-rt-act-emit-tcl-exit-dec-onto))
 
+;; Emit rt_tcp_validate_val: structural wire validator verifying bounds, tags, and symbol/depth budgets without allocating.
 (def xa-rt-act-emit-tv-prim-onto (acc)
   (xa-asm acc
     (label "rt_tcp_validate_val")
@@ -4154,6 +4257,7 @@
     (ret)
     xa-rt-act-emit-tv-bytes-onto))
 
+;; Generate a wire-validator branch for packed typed vectors checking count bounds and remaining byte length.
 (def xa-rt-act-emit-tv-pvec-onto (lbl maxn shift acc)
   (let* ((buf (xa-asm acc (label lbl)))
          (buf (xa-asm buf (lea-rm 10 7 4)))
@@ -4166,6 +4270,7 @@
          (buf (if (> shift 0) (xa-asm buf (shl-ri 8 shift)) buf)))
     (xa-asm buf (jmp "rt_tv_adv_r8"))))
 
+;; Emit wire-validator branches for 61-bit fixnums, strings, budgeted symbols (<=4 KiB), slices, and packed vectors.
 (def xa-rt-act-emit-tv-bytes-onto (acc)
   (xa-asm acc
     (label "rt_tv_int")
@@ -4213,6 +4318,7 @@
     (xa-rt-act-emit-tv-pvec-onto "rt_tv_u8v" 268435456 0)
     xa-rt-act-emit-tv-agg-onto))
 
+;; Emit the wire-validator branch for canonical BigInts (sign +/-1, 1..65536 limbs, non-zero top limb).
 (def xa-rt-act-emit-tv-agg-onto (acc)
   (xa-asm acc
     (label "rt_tv_big")
@@ -4246,6 +4352,7 @@
     (ret)
     xa-rt-act-emit-tv-rec-onto))
 
+;; Emit the depth-bounded (<=256) iterative wire-validator branch for pair/list chains.
 (def xa-rt-act-emit-tv-rec-onto (acc)
   (xa-asm acc
     (label "rt_tv_pair")
@@ -4284,6 +4391,7 @@
     (ret)
     xa-rt-act-emit-tv-seq-onto))
 
+;; Emit depth-bounded wire-validator branches for vectors and HAMT map key-value sequences.
 (def xa-rt-act-emit-tv-seq-onto (acc)
   (xa-asm acc
     (label "rt_tv_vec")
@@ -4340,6 +4448,7 @@
     (ret)
     xa-rt-act-emit-tv-raws-onto))
 
+;; Emit the depth- and count-bounded wire-validator branch for unboxed f64/i64 struct records.
 (def xa-rt-act-emit-tv-raws-onto (acc)
   (xa-asm acc
     (label "rt_tv_raws")
@@ -4461,6 +4570,7 @@
 (def xa-rt-act-emit-hs-slots-onto (acc)
   (xa-sys-emit-group "hs-slots" acc))
 
+;; Emit the Alien-S hs-rel group releasing or completing eviction on a pre-auth TCP handshake slot.
 (def xa-rt-act-emit-hs-rel-onto (acc)
   (xa-sys-emit-group "hs-rel" acc))
 
@@ -4492,11 +4602,13 @@
     (jmp "rt_fatal")
     (label "rt_nsec_nco_ok")))
 
+;; Emit a list of 64-bit integer literals as consecutive .data quad words.
 (def xa-rt-act-emit-quads-onto (xs acc)
   (if (null xs)
     acc
     (xa-rt-act-emit-quads-onto (cdr xs) (xa-asm acc (quad-data (car xs))))))
 
+;; Return the 64 FIPS 180-4 SHA-256 round constants K[0..63].
 (def xa-rt-act-sha-k-list ()
   '(1116352408 1899447441 3049323471 3921009573 961987163 1508970993 2453635748 2870763221
     3624381080 310598401 607225278 1426881987 1925078388 2162078206 2614888103 3248222580
@@ -4507,6 +4619,7 @@
     430227734 506948616 659060556 883997877 958139571 1322822218 1537002063 1747873779
     1955562222 2024104815 2227730452 2361852424 2428436474 2756734187 3204031479 3329325298))
 
+;; Return the 8 FIPS 180-4 SHA-256 initial hash state words H0[0..7].
 (def xa-rt-act-sha-h0-list ()
   '(1779033703 3144134277 1013904242 2773480762 1359893119 2600822924 528734635 1541459225))
 
@@ -4573,6 +4686,7 @@
 ;;; Builtins (sha256 str) and (hmac-sha256 key msg): 32-byte raw digest as an immutable string (no capability required).
 ;;; Inside xa-jit-sandbox (gs:320 == 2) they charge step fuel of 1 + len/64 (one unit per SHA-256 block) so hashing cannot hide CPU time.
 ;;; (xa-rt-act-emit-sha-builtins-onto continued, part 2)
+;; Emit all Alien-S cryptographic and handshake groups (SHA-256, HMAC-SHA256, server/client handshakes, handshake slots, builtins).
 (def xa-rt-act-emit-net-crypto-onto (acc)
   (->> acc
     (xa-sys-emit-group "sha-core")
@@ -4583,6 +4697,7 @@
     xa-rt-act-emit-hs-rel-onto
     (xa-sys-emit-group "sha-builtins")))
 
+;; Emit rt_b_node_listen: require cookie/bind address, open SO_REUSEADDR TCP listener, and clone the accept thread.
 (def xa-rt-act-emit-node-listen-onto (acc)
   (xa-asm acc
     (xa-rt-act-emit-sb-nospawn-onto "rt_b_node_listen")
@@ -4689,6 +4804,7 @@
     (mov-ri 0 3)
     (syscall)
     (jmp "rt_act_err_net")))
+;; Emit rt_tcp_accept_loop and rt_tcp_conn_loop: per-connection mutual handshake, backpressure, validation, and local delivery.
 (def xa-rt-act-emit-tcp-workers-onto (acc)
   (xa-asm acc
     (label "rt_tcp_accept_loop")
@@ -4824,6 +4940,7 @@
     (syscall)
     xa-rt-act-emit-tv-prim-onto))
 
+;; Emit rt_b_node_connect: connect TCP_NODELAY socket, authenticate peer via client handshake, and publish/update peer table.
 (def xa-rt-act-emit-node-connect-onto (acc)
   (xa-asm acc
     (xa-rt-act-emit-sb-nospawn-onto "rt_b_node_connect")
@@ -4950,6 +5067,7 @@
     (syscall)
     (jmp "rt_act_err_net")))
 
+;; Emit rt_pool_ensure_init: lazily spawn 1..7 thread-pool workers with guarded 2 MiB stacks under double-checked pool lock.
 (def xa-rt-act-emit-pool-init-onto (acc)
   (xa-asm acc
     (label "rt_pool_ensure_init")
@@ -5013,6 +5131,7 @@
     (label "rt_pei_fastret")
     xa-rt-act-emit-pei-errs-onto))
 
+;; Emit local-only closure wire encoder (opcode 20, requires local flag bit 1) serializing code ptr, arity, self, and env.
 (def xa-rt-act-emit-msg-local-ext-onto (acc)
   (xa-asm acc
     (label "rt_mev_clo")
@@ -5047,6 +5166,7 @@
     (call "rt_menc_val")
     xa-rt-act-emit-msg-local-ext2-onto))
 
+;; Finish local closure env loop and emit local future encoder (opcode 19, marking block shared to prevent premature free).
 (def xa-rt-act-emit-msg-local-ext2-onto (acc)
   (xa-asm acc
     (label "rt_mevcl_loop")
@@ -5095,6 +5215,7 @@
     (jmp "rt_menc_val")
     xa-rt-act-emit-fut-enc-env-onto))
 
+;; Emit rt_fut_encode_env: serialize a future closure's self-ref and captured env vector into a local message buffer.
 (def xa-rt-act-emit-fut-enc-env-onto (acc)
   (xa-asm acc
     (label "rt_fut_encode_env")
@@ -5149,6 +5270,7 @@
     (pop 5)
     (ret)))
 
+;; Emit local-only rt_mdec_future (opcode 19, rejected on remote wire) reconstructing a tag-5 future wrapper object.
 (def xa-rt-act-emit-mdec-local-ext-onto (acc)
   (xa-asm acc
     (label "rt_mdec_future")
@@ -5180,6 +5302,7 @@
     (xa-rt-act-emit-mdec-epi-dec-onto "rt_mdf_d0")
     xa-rt-act-emit-mdec-clo-onto))
 
+;; Emit local-only rt_mdec_clo (opcode 20, rejected on remote wire) allocating a closure and restoring its self-slot.
 (def xa-rt-act-emit-mdec-clo-onto (acc)
   (xa-asm acc
     (label "rt_mdec_clo")
@@ -5219,6 +5342,7 @@
     (mov-mr 5 -48 0)
     xa-rt-act-emit-mdec-clo-loop-onto))
 
+;; Decode captured environment slots into a reconstructed closure using rt_rem_slot write barriers.
 (def xa-rt-act-emit-mdec-clo-loop-onto (acc)
   (xa-asm acc
     (label "rt_mdcl_loop")
@@ -5243,6 +5367,7 @@
     (mov-rm 0 5 -40)
     (xa-rt-act-emit-mdec-epi-dec-onto "rt_mdcl_d0")))
 
+;; Emit rt_pool_alloc_scratch_heap: allocate a 2128-byte scratch-heap descriptor sized up to 16 MiB per semispace.
 (def xa-rt-act-emit-pool-heap-onto (acc)
   (xa-asm acc
     (label "rt_pool_alloc_scratch_heap")
@@ -5265,12 +5390,14 @@
     (mov-mr 8 64 7)
     xa-rt-act-emit-pool-heap-mmaps-onto))
 
+;; Execute a thread-pool scratch-heap mmap syscall and abort via rt_act_err_clone on failure.
 (def xa-rt-act-emit-pool-mmap-failchk-onto (acc)
   (xa-asm acc
     (syscall)
     (cmp-ri 0 0)
     (jcc "le" "rt_act_err_clone")))
 
+;; Map young space, old space, and 16 KiB remembered set for a thread-pool work-stealing scratch heap.
 (def xa-rt-act-emit-pool-heap-mmaps-onto (acc)
   (xa-asm acc
     (mov-ri 0 9)
@@ -5321,6 +5448,7 @@
     (ret)
     xa-rt-act-emit-pool-steal-ctl-onto))
 
+;; Emit rt_pool_enter_steal and rt_pool_enter_nest_steal: lazily allocate scratch heaps for level-0/level-1 work stealing.
 (def xa-rt-act-emit-pool-steal-ctl-onto (acc)
   (xa-asm acc
     (label "rt_pool_enter_steal")
@@ -5350,6 +5478,7 @@
     (mov-ri 1 1)
     xa-rt-act-emit-pool-save-install-onto))
 
+;; Emit rt_pool_save_install: snapshot caller's heap/TLS/arena state and install an isolated scratch heap for pool tasks.
 (def xa-rt-act-emit-pool-save-install-onto (acc)
   (xa-asm acc
     (label "rt_pool_save_install")
@@ -5389,6 +5518,7 @@
     (ret)
     xa-rt-act-emit-pool-exit-reset-onto))
 
+;; Emit rt_pool_exit_steal (restore caller heap/TLS/arena) and rt_pool_reset_scratch_heap (rewind bump pointers between tasks).
 (def xa-rt-act-emit-pool-exit-reset-onto (acc)
   (xa-asm acc
     (label "rt_pool_exit_steal")
@@ -5427,6 +5557,7 @@
     (xa-rt-act-set-gs-list (list 232 240 248 256 65480) 0 7)
     (ret)))
 
+;; Emit rt_pool_alloc_vec_nil: allocate a tag-5 vector of length N pre-initialized with nil (tag 7).
 (def xa-rt-act-emit-pool-codec-onto (acc)
   (xa-asm acc
     (label "rt_pool_alloc_vec_nil")
@@ -5456,6 +5587,7 @@
     xa-rt-epi-onto
     xa-rt-act-emit-pool-codec2-onto))
 
+;; Emit rt_pool_zero_qwords and rt_pool_enc_out (encode non-immediate task results as tagged message pointers).
 (def xa-rt-act-emit-pool-codec2-onto (acc)
   (xa-asm acc
     (label "rt_pool_zero_qwords")
@@ -5485,6 +5617,7 @@
     (ret)
     xa-rt-act-emit-pool-codec3-onto))
 
+;; Emit rt_pool_dec_out_keep (decode keeping buffer for shared futures) and rt_pool_dec_out (decode and free buffer).
 (def xa-rt-act-emit-pool-codec3-onto (acc)
   (xa-asm acc
     (label "rt_pool_dec_out_keep")
@@ -5516,6 +5649,7 @@
     (ret)
     xa-rt-act-emit-pool-coll-elem-onto))
 
+;; Emit rt_pool_coll_elem: polymorphic element reader for pfold dispatching across vec, i64/f64/f32/i32/u8 typed vectors.
 (def xa-rt-act-emit-pool-coll-elem-onto (acc)
   (xa-asm acc
     (label "rt_pool_coll_elem")
@@ -5537,6 +5671,7 @@
     (ret)
     xa-rt-act-emit-pool-coll-elem2-onto))
 
+;; Emit element boxing/loading paths for vec, i64-vec, f64-vec, f32-vec, and i32-vec in rt_pool_coll_elem.
 (def xa-rt-act-emit-pool-coll-elem2-onto (acc)
   (xa-asm acc
     (label "rt_pce_vec")
@@ -5565,6 +5700,7 @@
     (ret)
     xa-rt-act-emit-pool-check-traps-onto))
 
+;; Emit rt_pool_check_traps: scan parallel task outputs for lowest-index error sentinel (tag 3) to re-raise deterministically.
 (def xa-rt-act-emit-pool-check-traps-onto (acc)
   (xa-asm acc
     (label "rt_pool_check_traps")
@@ -5595,6 +5731,7 @@
     (mov-mr 5 -40 0)
     xa-rt-act-emit-pool-check-traps2-onto))
 
+;; Clear the corresponding TLS[432] pool-lock bit when rt_pool_check_traps unlocks before re-raising a task error.
 (def xa-rt-act-emit-pct-clrbit-onto (acc)
   (xa-asm acc
     (xa-rt-act-emit-load-pool-onto 9)
@@ -5609,6 +5746,7 @@
     (jcc "ne" "rt_pct_raise")
     (xa-rt-act-emit-gs432-mask-onto 0 -9)))
 
+;; Free all encoded task results, unmap job buffer, release pool lock, and re-raise the first trapped task error.
 (def xa-rt-act-emit-pool-check-traps2-onto (acc)
   (xa-asm acc
     (mov-ri 0 0)
@@ -5653,6 +5791,7 @@
     xa-rt-epi-onto
     xa-rt-act-emit-pool-prep-job-onto))
 
+;; Emit rt_pool_prep_job: use the inline BSS job buffer for <=126 tasks or fall back to mmap for larger parallel jobs.
 (def xa-rt-act-emit-pool-prep-job-onto (acc)
   (xa-asm acc
     (label "rt_pool_prep_job")
@@ -5677,6 +5816,7 @@
     (jmp "rt_ppj_hdr")
     xa-rt-act-emit-pool-prep-mmap-onto))
 
+;; Mmap a dynamic job descriptor plus input/output slot arrays for parallel jobs exceeding 126 tasks (capped at 1M).
 (def xa-rt-act-emit-pool-prep-mmap-onto (acc)
   (xa-asm acc
     (label "rt_ppj_mmap")
@@ -5706,6 +5846,7 @@
     (mov-mr 3 48 1)
     xa-rt-act-emit-pool-prep-hdr-onto))
 
+;; Initialize job kind, count, atomic cursor, and error-cleanup exits for rt_pool_prep_job.
 (def xa-rt-act-emit-pool-prep-hdr-onto (acc)
   (xa-asm acc
     (label "rt_ppj_hdr")
@@ -5735,6 +5876,7 @@
     (xa-rt-act-emit-gs432-mask-onto 0 -5)
     (jmp "rt_act_err_clone")))
 
+;; Emit pool task kind 3 (chunked pmap-vec): map closure over a [start, end) slice into a temporary chunk result vector.
 (def xa-rt-act-emit-pet-kind3-onto (acc)
   (xa-asm acc
     (label "rt_pet_kind3")
@@ -5784,6 +5926,7 @@
     (mov-rm 0 5 -64)
     (jmp "rt_pet_ok")))
 
+;; Emit pool task kind 4 (chunked pfold): initialize accumulator from identity and fold over [start, end) collection slice.
 (def xa-rt-act-emit-pet-kind4-onto (acc)
   (xa-asm acc
     (label "rt_pet_kind4")
@@ -5803,6 +5946,7 @@
     (mov-mr 5 -104 1)
     xa-rt-act-emit-pet-kind4-loop-onto))
 
+;; Emit the inner element-read, map-closure, and combine-closure loop for chunked pfold tasks.
 (def xa-rt-act-emit-pet-kind4-loop-onto (acc)
   (xa-asm acc
     (label "rt_pet4_loop")
@@ -5839,6 +5983,7 @@
     (mov-rm 0 5 -40)
     (jmp "rt_pet_ok")))
 
+;; Emit rt_pool_exec_task: dispatch native AVX2 (kind 2) or Lisp tasks (kind 0/1/3/4) inside an isolated error-catching frame.
 (def xa-rt-act-emit-pool-exec-task-onto (acc)
   (xa-asm acc
     (label "rt_pool_exec_task")
@@ -5888,6 +6033,7 @@
     xa-rt-act-emit-pet-kind4-onto
     xa-rt-act-emit-pool-exec-task-end-onto))
 
+;; Publish a future's encoded result/error and terminal state (2=ok, 3=err), futex-wake all waiters, and restore caller TLS.
 (def xa-rt-act-emit-pef-pub-onto (state_val acc)
   (xa-asm acc
     (mov-rm 8 5 -56)
@@ -5901,6 +6047,7 @@
     (mov-rm 0 5 -40)
     xa-rt-epi-onto))
 
+;; Encode task result or caught error (with fallback error string if encoding fails), store output slot, and reset scratch heap.
 (def xa-rt-act-emit-pool-exec-task-end-onto (acc)
   (xa-asm acc
     (label "rt_pet_ok")
@@ -5949,6 +6096,7 @@
     (call "rt_pool_reset_scratch_heap")
     xa-rt-epi-onto))
 
+;; Emit rt_pool_exec_future: save catch TLS, decode captured env message, and reconstruct the future's thunk closure.
 (def xa-rt-act-emit-pool-exec-fut-onto (acc)
   (xa-asm acc
     (label "rt_pool_exec_future")
@@ -5993,6 +6141,7 @@
     (call "rt_rem_slot")
     xa-rt-act-emit-pool-exec-fut2-onto))
 
+;; Populate reconstructed future closure env slots via write barrier and invoke the 0-arg thunk.
 (def xa-rt-act-emit-pool-exec-fut2-onto (acc)
   (xa-asm acc
     (mov-ri 0 0)
@@ -6026,6 +6175,7 @@
     (call "rt_call_clo")
     xa-rt-act-emit-pool-exec-fut-fin-onto))
 
+;; Encode and publish a future's result (state 2) or caught error (state 3), freeing any unconsumed env message on error.
 (def xa-rt-act-emit-pool-exec-fut-fin-onto (acc)
   (xa-asm acc
     (mov-mr 5 -40 0)
@@ -6066,6 +6216,7 @@
     (or-ri 0 3)
     (xa-rt-act-emit-pef-pub-onto 3)))
 
+;; Emit rt_pool_worker_entry: initialize a dedicated pool worker thread's TLS, 16 MiB heap, stack floor, and enter work loop.
 (def xa-rt-act-emit-pool-worker-onto (acc)
   (xa-asm acc
     (label "rt_pool_worker_entry")
@@ -6097,6 +6248,7 @@
     (mov-mr 5 -48 8)
     xa-rt-act-emit-pool-worker-loop-onto))
 
+;; Emit level-0 job claiming loop for pool workers, bumping completion count and futex-waking the coordinator when last.
 (def xa-rt-act-emit-pool-worker-loop-onto (acc)
   (xa-asm acc
     (label "rt_pw_loop")
@@ -6137,6 +6289,7 @@
     (jmp "rt_pw_loop")
     xa-rt-act-emit-pool-worker-nest-onto))
 
+;; Emit level-1 nested par-run helper loop so idle workers assist nested parallel jobs while tracking active helpers.
 (def xa-rt-act-emit-pool-worker-nest-onto (acc)
   (xa-asm acc
     (label "rt_pw_chk_nest")
@@ -6174,6 +6327,7 @@
     (jmp "rt_pw_l1_steal")
     xa-rt-act-emit-pool-worker-unhelp-onto))
 
+;; Decrement active level-1 helper count and futex-wake the nested coordinator once the last helper exits.
 (def xa-rt-act-emit-pool-worker-unhelp-onto (acc)
   (xa-asm acc
     (label "rt_pw_nest_unhelp")
@@ -6188,6 +6342,7 @@
     (jmp "rt_pw_loop")
     xa-rt-act-emit-pool-worker-fut-onto))
 
+;; Check the 256-slot future ring buffer under spinlock when no level-0 or level-1 batch jobs are active.
 (def xa-rt-act-emit-pool-worker-fut-onto (acc)
   (xa-asm acc
     (label "rt_pw_chk_fut")
@@ -6212,6 +6367,7 @@
     (jmp "rt_pw_sleep")
     xa-rt-act-emit-pool-worker-fut2-onto))
 
+;; Pop and CAS-claim (0->1) a queued future, execute it, reset scratch heap, drop ring ref, or futex-sleep when idle.
 (def xa-rt-act-emit-pool-worker-fut2-onto (acc)
   (xa-asm acc
     (label "rt_pw_fut_pop")
@@ -6244,6 +6400,7 @@
     (jmp "rt_pw_loop")
     xa-rt-act-emit-pool-run-l0-onto))
 
+;; Emit rt_pool_run_l0: switch caller to scratch heap, publish level-0 job, bump generation, and futex-wake pool workers.
 (def xa-rt-act-emit-pool-run-l0-onto (acc)
   (xa-asm acc
     (label "rt_pool_run_l0")
@@ -6268,6 +6425,7 @@
     (xa-rt-act-emit-futex-onto 129)
     xa-rt-act-emit-pool-run-l0-steal-onto))
 
+;; Have the caller thread steal level-0 tasks alongside workers, futex-wait for all workers to finish, and restore caller heap.
 (def xa-rt-act-emit-pool-run-l0-steal-onto (acc)
   (xa-asm acc
     (label "rt_prl_steal")
@@ -6298,6 +6456,7 @@
     (call "rt_pool_exit_steal")
     xa-rt-epi-onto))
 
+;; Emit rt_b_pmap: validate closure and proper list, fast-path 0/1 elements, or dispatch to thread pool / sequential fallback.
 (def xa-rt-act-emit-pmap-onto (acc)
   (xa-asm acc
     (xa-rt-act-emit-sb-nospawn-onto "rt_b_pmap")
@@ -6339,6 +6498,7 @@
     xa-rt-epi-onto
     xa-rt-act-emit-pmap-pool-onto))
 
+;; Acquire level-0 pool lock, stage list elements into job inputs, and fall back to sequential execution if busy or inside pool.
 (def xa-rt-act-emit-pmap-pool-onto (acc)
   (xa-asm acc
     (label "rt_pmap_try_pool")
@@ -6369,6 +6529,7 @@
     (jmp "rt_pmap_fill")
     xa-rt-act-emit-pmap-tail2-onto))
 
+;; Run level-0 pmap job, re-raise lowest-index task trap if any, and decode outputs back into a proper result list.
 (def xa-rt-act-emit-pmap-tail2-onto (acc)
   (xa-asm acc
     (label "rt_pmap_fill_done")
@@ -6404,6 +6565,7 @@
     (jmp "rt_pmap_dec_loop")
     xa-rt-act-emit-pmap-tail-fin-onto))
 
+;; Unmap dynamic pmap job buffer if used, release level-0 pool lock, and return the mapped list.
 (def xa-rt-act-emit-pmap-tail-fin-onto (acc)
   (xa-asm acc
     (label "rt_pmap_dec_done")
@@ -6422,6 +6584,7 @@
     xa-rt-epi-onto
     xa-rt-act-emit-pmap-seq-onto))
 
+;; Emit sequential pmap fallback and rt_call_clo_task (pushes catch-return barrier when running task inline on caller).
 (def xa-rt-act-emit-pmap-seq-onto (acc)
   (xa-asm acc
     (label "rt_pmap_seq")
@@ -6479,6 +6642,7 @@
     (pop 5)
     (ret)))
 
+;; Emit rt_b_pmap_vec: validate closure and vector, routing >=4 elements outside sandbox/pool to small or chunked pool jobs.
 (def xa-rt-act-emit-pmap-vec-onto (acc)
   (xa-asm acc
     (label "rt_b_pmap_vec")
@@ -6521,6 +6685,7 @@
     (jcc "a" "rt_pv_chunked")
     xa-rt-act-emit-pmap-vec-small-onto))
 
+;; Run per-element level-0 pool job for vectors of 4..126 elements and allocate the output vector.
 (def xa-rt-act-emit-pmap-vec-small-onto (acc)
   (xa-asm acc
     (mov-ri 7 0)
@@ -6559,6 +6724,7 @@
     (mov-mr 5 -112 0)
     xa-rt-act-emit-pmap-vec-small-dec-onto))
 
+;; Decode per-element pmap-vec outputs into the result vector via write barriers and release the level-0 lock.
 (def xa-rt-act-emit-pmap-vec-small-dec-onto (acc)
   (xa-asm acc
     (label "rt_pvs_decl")
@@ -6590,6 +6756,7 @@
     xa-rt-epi-onto
     xa-rt-act-emit-pmap-vec-chunked-onto))
 
+;; Split vectors >126 elements into 2*(workers+1) kind-3 chunks so per-element serialization overhead is amortized.
 (def xa-rt-act-emit-pmap-vec-chunked-onto (acc)
   (xa-asm acc
     (label "rt_pv_chunked")
@@ -6627,6 +6794,7 @@
     (mov-mr 5 -112 0)
     xa-rt-act-emit-pmap-vec-chunk-dec-onto))
 
+;; Decode each kind-3 chunk result vector and copy its elements sequentially into the final output vector.
 (def xa-rt-act-emit-pmap-vec-chunk-dec-onto (acc)
   (xa-asm acc
     (label "rt_pvc_cloop")
@@ -6664,6 +6832,7 @@
     (jmp "rt_pvc_iloop")
     xa-rt-act-emit-pmap-vec-seq-onto))
 
+;; Advance chunk write offset and emit the sequential pmap-vec fallback loop.
 (def xa-rt-act-emit-pmap-vec-seq-onto (acc)
   (xa-asm acc
     (label "rt_pvc_idone")
@@ -6710,6 +6879,7 @@
     (mov-rm 0 5 -56)
     xa-rt-epi-onto))
 
+;; Emit rt_b_pfold: validate map/combine closures and dispatch empty or cons-list inputs.
 (def xa-rt-act-emit-pfold-onto (acc)
   (xa-asm acc
     (label "rt_b_pfold")
@@ -6747,6 +6917,7 @@
     (jmp "rt_pf_have_len")
     xa-rt-act-emit-pfold-prep-onto))
 
+;; Validate tag-5 collection inputs (vec, i64/f64/f32/i32/u8 vectors) for pfold and short-circuit empty collections.
 (def xa-rt-act-emit-pfold-prep-onto (acc)
   (xa-asm acc
     (label "rt_pf_chk_str")
@@ -6777,6 +6948,7 @@
     (ret)
     xa-rt-act-emit-pfold-body-onto))
 
+;; Choose chunk count K = clamp(len/32, 1, 4096) and dispatch pfold to pool (converting lists to vecs) or sequential chunks.
 (def xa-rt-act-emit-pfold-body-onto (acc)
   (xa-asm acc
     (label "rt_pf_go")
@@ -6821,6 +6993,7 @@
     (mov-mr 5 -128 0)
     xa-rt-act-emit-pfold-l2v-onto))
 
+;; Materialize a cons list into an indexed vector so parallel pfold chunks can read disjoint ranges without locking.
 (def xa-rt-act-emit-pfold-l2v-onto (acc)
   (xa-asm acc
     (label "rt_pf_l2v")
@@ -6850,6 +7023,7 @@
     (mov-mr 5 -152 0)
     xa-rt-act-emit-pfold-par-onto))
 
+;; Configure a kind-4 chunked pfold job (passing collection, combine, identity, and map closure) and execute on level-0 pool.
 (def xa-rt-act-emit-pfold-par-onto (acc)
   (xa-asm acc
     (label "rt_pf_mkjob")
@@ -6877,6 +7051,7 @@
     (call "rt_pool_run_l0")
     xa-rt-act-emit-pfold-combine-onto))
 
+;; Record the first trapped chunk index and decode all chunk partial-fold results into a temporary vector.
 (def xa-rt-act-emit-pfold-combine-onto (acc)
   (xa-asm acc
     (mov-rm 2 5 -120)
@@ -6923,6 +7098,7 @@
     (jmp "rt_pf_decl")
     xa-rt-act-emit-pfold-combine2-onto))
 
+;; Release pool lock, left-combine chunk partials in deterministic order via combine closure, or re-raise first chunk trap.
 (def xa-rt-act-emit-pfold-combine2-onto (acc)
   (xa-asm acc
     (label "rt_pf_unlk")
@@ -6985,6 +7161,7 @@
     (call "rt_b_error")
     xa-rt-act-emit-pfold-seq-onto))
 
+;; Emit sequential pfold matching the exact K-chunk associative reduction order of parallel pfold.
 (def xa-rt-act-emit-pfold-seq-onto (acc)
   (xa-asm acc
     (label "rt_pf_seq")
@@ -7066,6 +7243,7 @@
     (mov-rm 0 5 -80)
     xa-rt-epi-onto))
 
+;; Emit rt_b_par_run: validate vector of 0-arg thunks and short-circuit empty vectors.
 (def xa-rt-act-emit-par-run-onto (acc)
   (xa-asm acc
     (label "rt_b_par_run")
@@ -7096,6 +7274,7 @@
     (jmp "rt_pool_alloc_vec_nil")
     xa-rt-act-emit-par-run-disp-onto))
 
+;; Dispatch par-run to sequential (sandbox/<=1 thunk), level-1 nested pool (from inside worker), or level-0 pool.
 (def xa-rt-act-emit-par-run-disp-onto (acc)
   (xa-asm acc
     (label "rt_pr_go")
@@ -7122,6 +7301,7 @@
     (mov-mr 5 -64 0)
     xa-rt-act-emit-par-run-l0-onto))
 
+;; Populate level-0 kind-1 thunk job inputs, run on pool, and check for trapped errors.
 (def xa-rt-act-emit-par-run-l0-onto (acc)
   (xa-asm acc
     (mov-rm 8 5 -40)
@@ -7150,6 +7330,7 @@
     (call "rt_pool_check_traps")
     xa-rt-act-emit-par-run-dec-onto))
 
+;; Decode level-0 par-run outputs into the result vector via rt_rem_slot write barriers.
 (def xa-rt-act-emit-par-run-dec-onto (acc)
   (xa-asm acc
     (mov-rm 7 5 -56)
@@ -7179,6 +7360,7 @@
     (jmp "rt_pr0_decl")
     xa-rt-act-emit-par-run-l0-fin-onto))
 
+;; Unmap dynamic par-run job buffer if allocated, release level-0 lock, and return result vector.
 (def xa-rt-act-emit-par-run-l0-fin-onto (acc)
   (xa-asm acc
     (label "rt_pr0_done")
@@ -7197,6 +7379,7 @@
     xa-rt-epi-onto
     xa-rt-act-emit-par-run-nest-onto))
 
+;; Set up a level-1 nested par-run job (<=16 thunks, non-nested depth) inside the pool's inline level-1 slot.
 (def xa-rt-act-emit-par-run-nest-onto (acc)
   (xa-asm acc
     (label "rt_pr_try_nest")
@@ -7226,6 +7409,7 @@
     (mov-mr 3 56 0)
     xa-rt-act-emit-par-run-nest2-onto))
 
+;; Copy level-1 thunks, swap to nested scratch heap, publish level-1 job pointer, and wake idle workers.
 (def xa-rt-act-emit-par-run-nest2-onto (acc)
   (xa-asm acc
     (mov-rr 7 11)
@@ -7257,6 +7441,7 @@
     (xa-rt-act-emit-futex-onto 129)
     xa-rt-act-emit-par-run-nest-wait-onto))
 
+;; Steal level-1 thunks locally and futex-wait until all N nested tasks complete.
 (def xa-rt-act-emit-par-run-nest-wait-onto (acc)
   (xa-asm acc
     (label "rt_prn_steal")
@@ -7284,6 +7469,7 @@
     (jmp "rt_prn_wdone")
     xa-rt-act-emit-par-run-nest-fin-onto))
 
+;; Clear level-1 job pointer, drain active helpers, restore worker heap, and check level-1 task traps.
 (def xa-rt-act-emit-par-run-nest-fin-onto (acc)
   (xa-asm acc
     (label "rt_prn_clr")
@@ -7310,6 +7496,7 @@
     (call "rt_pool_check_traps")
     xa-rt-act-emit-par-run-ndec-onto))
 
+;; Decode level-1 nested par-run task outputs into the result vector via write barriers.
 (def xa-rt-act-emit-par-run-ndec-onto (acc)
   (xa-asm acc
     (mov-rm 7 5 -56)
@@ -7339,6 +7526,7 @@
     (jmp "rt_prn_decl")
     xa-rt-act-emit-par-run-seq-onto))
 
+;; Release level-1 lock and emit the sequential par-run fallback executing thunks via rt_call_clo_task.
 (def xa-rt-act-emit-par-run-seq-onto (acc)
   (xa-asm acc
     (label "rt_prn_done")
@@ -7381,6 +7569,7 @@
     (mov-rm 0 5 -48)
     xa-rt-epi-onto))
 
+;; Emit rt_b_future: validate thunk and create a deferred (state=1) future inside sandboxes or enqueue asynchronously otherwise.
 (def xa-rt-act-emit-futures-onto (acc)
   (xa-asm acc
     (label "rt_b_future")
@@ -7408,6 +7597,7 @@
     xa-rt-epi-onto
     xa-rt-act-emit-futures-async-onto))
 
+;; Encode closure captures into a message and initialize a refcounted (refcnt=2) 4 KiB future control block.
 (def xa-rt-act-emit-futures-async-onto (acc)
   (xa-asm acc
     (label "rt_fut_async")
@@ -7452,6 +7642,7 @@
     (mov-mr 0 56 1)
     xa-rt-act-emit-futures-ring-onto))
 
+;; Enqueue a future control block into the 256-slot thread-pool future ring and futex-wake one idle worker.
 (def xa-rt-act-emit-futures-ring-onto (acc)
   (xa-asm acc
     (xa-rt-act-emit-load-pool-onto 8)
@@ -7490,6 +7681,7 @@
     (jmp "rt_fa_alloc_obj")
     xa-rt-act-emit-futures-ring2-onto))
 
+;; Fall back to a lazy (state=1) future when the ring is full (restoring slab headers before freeing), then allocate the tag-5 future.
 (def xa-rt-act-emit-futures-ring2-onto (acc)
   (xa-asm acc
     (label "rt_far_full")
@@ -7530,6 +7722,7 @@
     xa-rt-epi-onto
     xa-rt-act-emit-force-onto))
 
+;; Emit rt_b_force: return cached value (state 0), run lazy thunk (state 1), or CAS-steal pending async future (state 0->1).
 (def xa-rt-act-emit-force-onto (acc)
   (xa-asm acc
     (label "rt_b_force")
@@ -7577,6 +7770,7 @@
     (jmp "rt_bfo_cache")
     xa-rt-act-emit-force-wait-onto))
 
+;; Futex-wait on a running async future (rejecting pending external futures inside sandbox) and decode value (2) or re-raise error (3).
 (def xa-rt-act-emit-force-wait-onto (acc)
   (xa-asm acc
     (label "rt_bfo_wait")
@@ -7691,6 +7885,7 @@
     (ret)
     xa-rt-act-emit-futurep-onto))
 
+;; Emit rt_b_futurep: return t iff argument is a tag-5 heap object with future subtag 176.
 (def xa-rt-act-emit-futurep-onto (acc)
   (xa-asm acc
     (label "rt_b_futurep")
@@ -7704,6 +7899,7 @@
     (jcc "e" "rt_act_ret_t")
     (jmp "rt_act_ret_nil")))
 
+;; Emit rt_pool_run_avx2: fast guard rejecting sandbox/nested-pool/<=1-chunk native AVX2 parallel dispatch.
 (def xa-rt-act-emit-pool-avx2-onto (acc)
   (xa-asm acc
     (label "rt_pool_run_avx2")
@@ -7720,6 +7916,7 @@
     (ret)
     xa-rt-act-emit-pool-avx2-body-onto))
 
+;; Ensure multicore/pool initialization and try-acquire level-0 lock for native kind-2 AVX2 chunk execution.
 (def xa-rt-act-emit-pool-avx2-body-onto (acc)
   (xa-asm acc
     (label "rt_pra_go")
@@ -7750,6 +7947,7 @@
     xa-rt-epi-onto
     xa-rt-act-emit-pool-avx2-run-onto))
 
+;; Publish a kind-2 native kernel job (function pointer + arg struct + chunk count) and futex-wake pool workers.
 (def xa-rt-act-emit-pool-avx2-run-onto (acc)
   (xa-asm acc
     (label "rt_pra_pub")
@@ -7780,6 +7978,7 @@
     (xa-rt-act-emit-futex-onto 129)
     xa-rt-act-emit-pool-avx2-steal-onto))
 
+;; Run native AVX2 chunks directly on the caller (no heap swap needed), wait for workers, and release level-0 lock.
 (def xa-rt-act-emit-pool-avx2-steal-onto (acc)
   (xa-asm acc
     (label "rt_pra_steal")
@@ -7812,6 +8011,7 @@
     (mov-ri 0 1)
     xa-rt-epi-onto))
 
+;; Assemble the complete thread-pool subsystem: scratch heaps, codecs, task/future runners, pmap, pmap-vec, pfold, par-run, futures, and AVX2 pool.
 (def xa-rt-act-emit-pool-pmap-onto (acc)
   (->> acc
     xa-rt-act-emit-pool-heap-onto
@@ -7827,6 +8027,7 @@
     xa-rt-act-emit-futures-onto
     xa-rt-act-emit-pool-avx2-onto))
 
+;; Emit a NUL-terminated 8-byte-aligned ASCII string literal in .data for isolated-sandbox paths and diagnostics.
 (def xa-rt-act-emit-iso-cstr-onto (lbl text acc)
   (xa-asm acc
     (label lbl)
@@ -7834,11 +8035,13 @@
     (zero-bytes 1)
     (align8)))
 
+;; Pack one 8-byte classic BPF sock_filter instruction (code, jt, jf, k) as a little-endian .data quad.
 (def xa-rt-act-emit-iso-bpf-ins (code jt jf k acc)
   (let* ((lo (+ code (+ (* jt 65536) (* jf 16777216))))
          (q (+ lo (* k 4294967296))))
     (xa-asm acc (quad-data q))))
 
+;; Emit the 35-instruction seccomp-BPF filter restricting isolated sandbox workers to read(0), write(1), anon mmap/mprotect(no W+X)/munmap, and exit.
 (def xa-rt-act-emit-iso-bpf-onto (acc)
   (xa-asm acc
     (align8)
@@ -7879,6 +8082,7 @@
     (xa-rt-act-emit-iso-bpf-ins 6 0 0 2147418112)
     (xa-rt-act-emit-iso-bpf-ins 6 0 0 2147483648)))
 
+;; Emit .data closure, seccomp-BPF program, exec paths, and error message strings for xa-jit-sandbox-isolated.
 (def xa-rt-act-emit-iso-rodata-onto (acc)
   (xa-asm acc
     (align8)
@@ -7928,6 +8132,7 @@
       "Isolated sandbox invalid forms")
     (align8)))
 
+;; Emit rt_iso_mk_err (build #(err msg) vector) and rt_iso_encode_into (fixed-buffer wire encoder for pipe IPC).
 (def xa-rt-act-emit-iso-helpers-onto (acc)
   (xa-asm acc
     (label "rt_iso_mk_err")
@@ -7975,6 +8180,7 @@
     (mov-ri 2 1)
     xa-rt-epi-onto))
 
+;; Emit rt_iso_now_ms (CLOCK_MONOTONIC ms) and rt_iso_wait_reap (EINTR-safe wait4 child reaper).
 (def xa-rt-act-emit-iso-time-wait-onto (acc)
   (xa-asm acc
     (label "rt_iso_now_ms")
@@ -8025,6 +8231,7 @@
     (pop 5)
     (ret)))
 
+;; Emit rt_iso_write_timed: poll(POLLOUT)+write loop with monotonic ms deadline (-2 on timeout, -1 on error).
 (def xa-rt-act-emit-iso-write-timed-onto (acc)
   (xa-asm acc
     (label "rt_iso_write_timed")
@@ -8104,6 +8311,7 @@
     (pop 5)
     (ret)))
 
+;; Emit rt_iso_read_timed: poll(POLLIN)+read loop with monotonic ms deadline (-2 on timeout, -1 on EOF/error).
 (def xa-rt-act-emit-iso-read-timed-onto (acc)
   (xa-asm acc
     (label "rt_iso_read_timed")
@@ -8177,6 +8385,7 @@
     (pop 5)
     (ret)))
 
+;; Validate the isolated sandbox's forms argument is nil, a pair/list, or a <=1 MiB source string.
 (def xa-rt-act-emit-iso-p-chkforms-onto (acc)
   (xa-asm acc
     (mov-rm 8 5 -40)
@@ -8193,6 +8402,7 @@
     (jcc "a" "rt_iso_p_eforms")
     (label "rt_iso_p_formsok")))
 
+;; Emit rt_b_xa_jit_sandbox_isolated entry: reject nested sandbox calls and validate arity, forms, NUL-free fn-name, args, and caps=none.
 (def xa-rt-act-emit-iso-parent-val-onto (acc)
   (xa-asm acc
     (label "rt_b_xa_jit_sandbox_isolated")
@@ -8267,6 +8477,7 @@
     (jcc "ne" "rt_iso_p_ecaps")
     (label "rt_iso_p_capsok")))
 
+;; Validate memory/fuel/timeout limits, pack the 5-element request vector, and wire-encode it into a 4 MiB mmap IPC buffer.
 (def xa-rt-act-emit-iso-parent-lim-enc-onto (acc)
   (xa-asm acc
     (mov-rm 8 5 -64)
@@ -8345,6 +8556,7 @@
     (jcc "a" "rt_iso_p_eenc")
     (mov-mr 5 -120 0)))
 
+;; Fallback loop closing fds 3..1024 in the forked worker if close_range(436) is unavailable on older kernels.
 (def xa-rt-act-emit-iso-cr-fb-onto (acc)
   (xa-asm acc
     (cmp-ri 0 0)
@@ -8360,6 +8572,7 @@
     (jmp "rt_iso_p_crloop")
     (label "rt_iso_p_crok")))
 
+;; Create CLOEXEC request/reply pipes, fork, remap stdin/stdout, close all other fds, and execve(/proc/self/exe, --sandbox-worker) with empty envp.
 (def xa-rt-act-emit-iso-parent-spawn-onto (acc)
   (xa-asm acc
     (lea-rm 7 5 -128)
@@ -8456,6 +8669,7 @@
     (mov-ri 0 231)
     (syscall)))
 
+;; Send length-prefixed request over pipe, read length-prefixed reply within timeout ms, then SIGKILL and reap the worker.
 (def xa-rt-act-emit-iso-parent-io-onto (acc)
   (xa-asm acc
     (label "rt_iso_p_parent")
@@ -8539,6 +8753,7 @@
     (mov-rm 7 5 -144)
     (call "rt_iso_wait_reap")))
 
+;; Structurally validate and decode the worker's reply, verify it is #(ok val) or #(err msg), unmap IPC buffer, and return it.
 (def xa-rt-act-emit-iso-parent-dec-onto (acc)
   (xa-asm acc
     (mov-mr 5 -184 13)
@@ -8603,6 +8818,7 @@
     (mov-rm 0 5 -88)
     xa-rt-epi-onto))
 
+;; Poll wait4(WNOHANG) up to 50 ms on premature pipe EOF, SIGKILL if stuck, and classify SIGSYS/SIGXCPU/SIGSEGV signals.
 (def xa-rt-act-emit-iso-parent-reap-onto (acc)
   (xa-asm acc
     (label "rt_iso_p_eof_cl")
@@ -8658,6 +8874,7 @@
     (jcc "e" "rt_iso_p_esegv_u")
     (jmp "rt_iso_p_eterm_u")))
 
+;; Emit timeout, invalid-reply, fork-failure, and pipe-failure cleanup paths closing fds and reaping children.
 (def xa-rt-act-emit-iso-parent-errs-onto (acc)
   (xa-asm acc
     (label "rt_iso_p_to_cl")
@@ -8724,6 +8941,7 @@
     (jmp "rt_iso_p_unmap_err")
     xa-rt-act-emit-iso-parent-errs2-onto))
 
+;; Map signal and validation failures to #(err msg) vectors, unmapping the 4 MiB IPC buffer when allocated.
 (def xa-rt-act-emit-iso-parent-errs2-onto (acc)
   (xa-asm acc
     (label "rt_iso_p_esec_u")
@@ -8778,6 +8996,7 @@
     (call "rt_iso_mk_err")
     xa-rt-epi-onto))
 
+;; Emit rt_iso_set_rlimit: query current hard rlimit via prlimit64(302), clamp requested cap, and enforce soft=hard limit.
 (def xa-rt-act-emit-iso-set-rlimit-onto (acc)
   (xa-asm acc
     (label "rt_iso_set_rlimit")
@@ -8814,6 +9033,7 @@
     (pop 5)
     (ret)))
 
+;; Emit rt_sandbox_worker_main lockdown: enforce RLIMIT_CORE/FSIZE/MEMLOCK/NOFILE/CPU/AS, PDEATHSIG, PR_SET_DUMPABLE=0, NO_NEW_PRIVS, and seccomp-BPF.
 (def xa-rt-act-emit-iso-worker-lock-onto (acc)
   (xa-asm (xa-rt-act-emit-iso-set-rlimit-onto acc)
     (label "rt_iso_prctl_chk")
@@ -8868,6 +9088,7 @@
     (cmp-ri 0 0)
     (jcc "ne" "rt_sw_fail_123")))
 
+;; Read, structurally validate, and decode the 5-element length-prefixed sandbox request vector from stdin (fd 0).
 (def xa-rt-act-emit-iso-worker-run-onto (acc)
   (xa-asm acc
     (mov-ri 0 9)
@@ -8940,6 +9161,7 @@
     (cmp-ri 0 5)
     (jcc "ne" "rt_sw_fail_1")))
 
+;; Catch parse errors during isolated source-string parsing and wrap them as #(err msg) for the pipe reply.
 (def xa-rt-act-emit-iso-worker-pcatch-onto (acc)
   (xa-asm acc
     (label "rt_sw_parse_catch")
@@ -8962,6 +9184,7 @@
     (call "rt_vec_rem_chk")
     (jmp "rt_sw_enc_reply")))
 
+;; Parse a source-string forms input inside sandbox fuel/memory/stack limits via rt_parse_lisp before invoking the JIT sandbox.
 (def xa-rt-act-emit-iso-worker-parse-onto (acc)
   (xa-asm acc
     (mov-rm 7 5 -96)
@@ -9030,6 +9253,7 @@
     xa-rt-act-emit-iso-worker-pcatch-onto
     (label "rt_sw_forms_ready")))
 
+;; Invoke rt_b_xa_jit_sandbox with caps=none, wire-encode the reply (capping at 4 MiB), write to stdout (fd 1), and exit_group.
 (def xa-rt-act-emit-iso-worker-fin-onto (acc)
   (xa-asm acc
     (lea-rip 7 "rt_iso_cstr_none")
@@ -9104,6 +9328,7 @@
     (mov-ri 0 231)
     (syscall)))
 
+;; Assemble the OS-process + seccomp-BPF isolated sandbox parent and worker routines.
 (def xa-rt-act-emit-iso-sandbox-onto (acc)
   (->> acc
     xa-rt-act-emit-iso-helpers-onto
@@ -9121,6 +9346,7 @@
     xa-rt-act-emit-iso-worker-run-onto
     xa-rt-act-emit-iso-worker-fin-onto))
 
+;; Top-level emitter assembling the entire multicore actors, binary codec, TCP transport, thread-pool, futures, and isolated sandbox runtime.
 (def xa-rt-emit-actors-all-onto (acc)
   (->> acc
     xa-rt-act-emit-locks-pids-onto

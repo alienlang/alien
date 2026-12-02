@@ -7,33 +7,40 @@
 ;;; Section 1: Pure Utilities, Formatting & String/File Helpers
 ;;; ============================================================================
 
+;; Check whether a byte code is ASCII whitespace (space, tab, LF, CR).
 (def xaf-is-ws (cc)
   (or (fx= cc 32) (fx= cc 9) (fx= cc 10) (fx= cc 13)))
 
+;; Advance past leading ASCII whitespace to find the first non-blank index.
 (def xaf-trim-left (s idx n)
   (cond
     ((fx>= idx n) n)
     ((xaf-is-ws (at s idx)) (xaf-trim-left s (fx+ idx 1) n))
     (t idx)))
 
+;; Retreat past trailing ASCII whitespace to find the trimmed exclusive end index.
 (def xaf-trim-right (s end lo)
   (cond
     ((fx<= end lo) lo)
     ((xaf-is-ws (at s (fx- end 1))) (xaf-trim-right s (fx- end 1) lo))
     (t end)))
 
+;; Strip leading and trailing ASCII whitespace from captured tool output.
 (def xaf-trim (s)
   (let* ((n (len s))
          (lo (xaf-trim-left s 0 n))
          (hi (xaf-trim-right s n lo)))
     (if (fx>= lo hi) "" (sub s lo hi))))
 
+;; Test whether a substring appears anywhere in a string (used for output/axiom checks).
 (def xaf-contains (hay needle)
   (fx>= (string-find hay needle 0) 0))
 
+;; Truncate diagnostic output to a bounded prefix for compact failure reports.
 (def xaf-trunc (s maxn)
   (if (fx<= (len s) maxn) s (sub s 0 maxn)))
 
+;; Join a directory and relative filename with a single slash separator.
 (def xaf-path-join (dir name)
   (let ((n (len dir)))
     (cond
@@ -41,19 +48,23 @@
       ((fx= (at dir (fx- n 1)) 47) (cat dir name))
       (t (cat dir "/" name)))))
 
+;; Check whether a path exists on disk via sys-stat.
 (def xaf-file-exists-p (path) !fs-ro
   (not (null (sys-stat path))))
 
+;; Check that a path is a non-directory entry with at least one execute mode bit set.
 (def xaf-executable-p (path) !fs-ro
   (let ((st (sys-stat path)))
     (and (not (null st))
          (not (nth 3 st))
          (not (fx= (fxand (nth 2 st) 73) 0)))))
 
+;; Compute non-negative elapsed milliseconds since a monotonic nanosecond timestamp.
 (def xaf-ms-since (t0) !io
   (let ((dt (- (sys-time-ns) t0)))
     (if (< dt 0) 0 (/ dt 1000000))))
 
+;; Tail-recursively parse unsigned base-10 ASCII digits, returning nil on non-digits.
 (def xaf-parse-uint-loop (s i n acc)
   (if (fx>= i n)
     acc
@@ -62,26 +73,31 @@
         (xaf-parse-uint-loop s (fx+ i 1) n (+ (* acc 10) (fx- c 48)))
         nil))))
 
+;; Parse a non-empty unsigned decimal integer string for CLI flags and batch counts.
 (def xaf-parse-uint (s)
   (let ((n (len s)))
     (if (fx= n 0)
       nil
       (xaf-parse-uint-loop s 0 n 0))))
 
+;; Return the element at a zero-based index in a list, or nil if out of range.
 (def xaf-nth-list (xs idx)
   (cond
     ((null xs) nil)
     ((fx<= idx 0) (car xs))
     (t (xaf-nth-list (cdr xs) (fx- idx 1)))))
 
+;; Tail-recursive accumulator helper counting elements in a list.
 (def xaf-list-len-loop (xs acc)
   (if (null xs)
     acc
     (xaf-list-len-loop (cdr xs) (fx+ acc 1))))
 
+;; Compute the length of a list without deep call-stack growth.
 (def xaf-list-len (xs)
   (xaf-list-len-loop xs 0))
 
+;; Deduplicate shadowed variables and retain only fix61-safe bindings for Lean-compatible generation.
 (def xaf-filter-fix-vars (vars seen acc)
   (if (null vars)
     (reverse acc)
@@ -96,6 +112,7 @@
 ;;; Section 2: Pure Functional Deterministic PRNG (Xorshift32)
 ;;; ============================================================================
 
+;; Step the deterministic 32-bit Xorshift PRNG (seeding 0 to a nonzero default) and return state + 31-bit value.
 (def xaf-rng-next (seed)
   (let* ((s0 (fxand seed 4294967295))
          (s1 (if (fx= s0 0) 2463534242 s0))
@@ -104,10 +121,12 @@
          (x3 (fxand (fxxor x2 (fxshl x2 5)) 4294967295)))
     (values x3 (fxand x3 2147483647))))
 
+;; Sample a uniform integer in [0, n) from the pure Xorshift32 PRNG stream.
 (def xaf-rng-range (seed n)
   (bind (s2 r) (xaf-rng-next seed)
     (values s2 (if (fx<= n 0) 0 (fxmod r n)))))
 
+;; Select a random element from a list using the pure PRNG stream.
 (def xaf-rng-pick (seed xs)
   (let ((n (xaf-list-len xs)))
     (bind (s2 idx) (xaf-rng-range seed n)
@@ -117,25 +136,32 @@
 ;;; Section 3: Generator 1 -- Typed Integer & Boundary Generator
 ;;; ============================================================================
 
+;; Pool of integer literals emphasizing zero, small values, and signed 61-bit fixnum extremes.
 (def xaf-int-boundary-pool ()
   (list "0" "1" "-1" "2" "-3" "7" "42" "1000"
         "1152921504606846975" "-1152921504606846976"))
 
+;; Pool of small integer constants used for ADT leaves, struct fields, and stress parameters.
 (def xaf-small-int-pool ()
   (list "0" "1" "-1" "2" "3" "5" "7" "11" "42" "100"))
 
+;; Map an index to a generic arbitrary-precision integer comparison operator.
 (def xaf-int-cmp-op (idx)
   (xaf-nth-list (list "<" "<=" ">" ">=" "=") idx))
 
+;; Map an index to a fixnum-specialized comparison operator.
 (def xaf-fx-cmp-op (idx)
   (xaf-nth-list (list "fx<" "fx<=" "fx>" "fx>=" "fx=") idx))
 
+;; Map an index to a generic arbitrary-precision integer binary arithmetic operator.
 (def xaf-int-bin-op (idx)
   (xaf-nth-list (list "+" "-" "*") idx))
 
+;; Map an index to a fixnum-specialized binary arithmetic operator.
 (def xaf-fx-bin-op (idx)
   (xaf-nth-list (list "fx+" "fx-" "fx*") idx))
 
+;; Generate an integer expression leaf, choosing an in-scope variable or a boundary constant.
 (def xaf-gen-int-leaf (seed vars fix-only)
   (let ((pool (if fix-only (xaf-filter-fix-vars vars nil nil) vars)))
     (bind (s2 k) (xaf-rng-range seed 4)
@@ -146,6 +172,7 @@
 
 ;; Note: xa_lean.aln xal-fix61-expr-p accepts constants, fix-marked vars,
 ;; fx+ / fx- / fx*, and (if ...) of fix61 exprs (never let/let* inside fx args).
+;; Recursively synthesize a random integer/fixnum S-expression with branches, let, and shadowing let*.
 (def xaf-gen-int-expr (seed depth vars vid fix-only)
   (if (fx<= depth 0)
     (bind (s2 leaf) (xaf-gen-int-leaf seed vars fix-only)
@@ -209,6 +236,7 @@
                            (bind (s8 v5 bd) (xaf-gen-int-expr s7 (fx- depth 1) vars2 v4 nil)
                              (values s8 v5 (cat "(let* ((" n1 " " e1 ") (" n2 " " e2 ")) " bd ")")))))))))))))))))
 
+;; Synthesize a full typed integer/fixnum fuzz program (f-help + fuzz-main) compatible with the Lean 4 oracle.
 (def xaf-gen-int-prog (seed)
   (let ((hvars (list (cons "a" t) (cons "b" t))))
     (bind (s2 v1 hbody) (xaf-gen-int-expr seed 2 hvars 0 nil)
@@ -226,6 +254,7 @@
 ;;; Section 4: Generator 2 -- ADT / Struct / Match Generator
 ;;; ============================================================================
 
+;; Recursively synthesize a random FTree ADT literal up to the requested nesting depth.
 (def xaf-gen-ftree (seed depth)
   (if (fx<= depth 0)
     (bind (s2 kind) (xaf-rng-range seed 3)
@@ -244,6 +273,7 @@
            (bind (s4 r) (xaf-gen-ftree s3 (fx- depth 1))
              (values s4 (cat "(FNode " l " " r ")")))))))))
 
+;; Synthesize an ADT/struct/nested-match fuzz program exercising FTree constructors, FPair updates, and wildcards.
 (def xaf-gen-adt-prog (seed)
   (bind (s2 w1) (xaf-rng-pick seed (xaf-small-int-pool))
     (bind (s3 w2) (xaf-rng-pick s2 (xaf-small-int-pool))
@@ -288,6 +318,8 @@
 ;;; Section 5: Generator 3 -- -O2 Stress Generator (Shadow/Closure/FBIP/LICM)
 ;;; ============================================================================
 
+;; Synthesize a -O2 stress program covering lexical shadowing, closure capture, FBIP vector loops, aliasing, and LICM.
+;; Avoids reserved __xa_licm_0 naming when generating programs destined for the JIT batch harness.
 (def xaf-gen-o2-stress-prog-ex (seed for-jit)
   (bind (s2 n-raw) (xaf-rng-range seed 20)
     (bind (s3 it-raw) (xaf-rng-range s2 35)
@@ -346,6 +378,7 @@
                             "\n")))
                 (values s7 src)))))))))
 
+;; Synthesize the default AOT -O2 stress program (including __xa_licm_0 collision testing).
 (def xaf-gen-o2-stress-prog (seed)
   (xaf-gen-o2-stress-prog-ex seed nil))
 
@@ -353,12 +386,15 @@
 ;;; Section 6: Generator 4 -- Adversarial Safety Generator (xa-try + Stack)
 ;;; ============================================================================
 
+;; Pool of out-of-bounds and fixnum-extreme indices for adversarial bounds-check fuzzing.
 (def xaf-adv-oob-pool ()
   (list "1000" "-1000" "99" "-99" "1152921504606846975" "-1152921504606846976"))
 
+;; Pool of ill-typed runtime values used to provoke dynamic type-tag errors under xa-try.
 (def xaf-adv-bad-pool ()
   (list "0" "nil" "t" "(vec 1 2)" "'(1 2)" "(f64 1)"))
 
+;; Synthesize one adversarial xa-try check probing OOB indexing or wrong-type string/vector operations.
 (def xaf-adv-pick-one (seed idx)
   (bind (s2 oob) (xaf-rng-pick seed (xaf-adv-oob-pool))
     (bind (s3 bad) (xaf-rng-pick s2 (xaf-adv-bad-pool))
@@ -381,12 +417,14 @@
                   (else (cat "(adv-err-p (xa-try (lambda () (string-find (adv-dyn " bad ") \"a\" 0))))")))))
           (values s4 expr))))))
 
+;; Generate a list of k adversarial safety check expressions for a single fuzz program.
 (def xaf-adv-gen-list (seed k acc)
   (if (fx<= k 0)
     (values seed (reverse acc))
     (bind (s2 e) (xaf-adv-pick-one seed k)
       (xaf-adv-gen-list s2 (fx- k 1) (cons e acc)))))
 
+;; Synthesize a !try adversarial safety program pairing mandatory core probes with randomized OOB/type checks.
 (def xaf-gen-adv-prog (seed)
   (bind (s2 checks) (xaf-adv-gen-list seed 7 nil)
     (let* ((all-chks (cons "(adv-err-p (xa-try (lambda () (string-length (adv-dyn 0)))))"
@@ -407,28 +445,36 @@
 ;;; Section 6b: Generator 5 -- Closure/Shadow/HAMT/MV/f64->int/GC64K-TCO Stress
 ;;; ============================================================================
 
+;; Pool of large f64 factors whose product overflows fixnum into BigInt during f64->int conversion.
 (def xaf-big-f64-mul-pool ()
   (list "1500000000" "2000000000" "2500000000" "3000000000"
         "4000000000" "-2000000000" "-3000000000"))
 
+;; Pool of small prime multipliers for closure and multi-value stress expressions.
 (def xaf-small-coef-pool ()
   (list "2" "3" "5" "7" "11"))
 
+;; First disjoint pool of string keys for HAMT map put/get/del stress.
 (def xaf-str-key-pool-a ()
   (list "\"ka\"" "\"alpha\"" "\"k0\"" "\"red\""))
 
+;; Second disjoint pool of string keys for HAMT map put/get/del stress.
 (def xaf-str-key-pool-b ()
   (list "\"kb\"" "\"beta\"" "\"k1\"" "\"blue\""))
 
+;; Third disjoint pool of string keys for HAMT map put/get/del stress.
 (def xaf-str-key-pool-c ()
   (list "\"kc\"" "\"gamma\"" "\"k2\"" "\"green\""))
 
+;; First disjoint pool of integer keys for HAMT map put/get/del stress.
 (def xaf-int-key-pool-a ()
   (list "-7" "-3" "101" "505"))
 
+;; Second disjoint pool of integer keys for HAMT map put/get/del stress.
 (def xaf-int-key-pool-b ()
   (list "77" "202" "999" "-42"))
 
+;; Synthesize a comprehensive stress program targeting builtin shadowing, closures, multi-values, HAMT maps, f64->int BigInt, and GC64K TCO.
 (def xaf-gen-jit-stress-prog (seed)
   (bind (s1 k1) (xaf-rng-pick seed (xaf-small-int-pool))
     (bind (s2 k2) (xaf-rng-pick s1 (xaf-small-int-pool))
@@ -517,6 +563,7 @@
 ;;; Section 7: Curated Regression Cases for --self-test
 ;;; ============================================================================
 
+;; Return the 5 deterministic curated regression programs run under --self-test across all generator families.
 (def xaf-curated-cases ()
   (list
     ;; Curated 0: Boundary fixnum + BigInt arithmetic (with Lean 4 oracle)
@@ -642,6 +689,7 @@
 ;;; Section 8: Subprocess, Lean 4 Oracle & Differential Execution Engine
 ;;; ============================================================================
 
+;; Locate an executable Lean 4 binary from an explicit path, owner-verified ~/.local/~/.elan installs, or PATH.
 (def xaf-resolve-lean (explicit) (!fs-ro !exec)
   (if (and (not (null explicit)) (xaf-executable-p explicit))
     explicit
@@ -654,6 +702,7 @@
         ((xaf-executable-p "/usr/bin/lean") "/usr/bin/lean")
         (t nil)))))
 
+;; Execute a subprocess and classify exit codes into ok output, normal failure, or signal crash diagnostics.
 (def xaf-run-cmd (argv label) !exec
   (let* ((res (sys-exec argv ""))
          (rc (nth 0 res))
@@ -670,22 +719,26 @@
                               " err=" (xaf-trunc err 160))))
       (t (values t out)))))
 
+;; Parenthesize negative integer literals so they parse unambiguously in Lean 4 theorem statements.
 (def xaf-format-lean-int (s)
   (if (and (fx> (len s) 0) (fx= (at s 0) 45))
     (cat "(" s ")")
     s))
 
+;; Scan forward from an offset to the next LF byte or end of string.
 (def xaf-find-nl (s i n)
   (cond
     ((fx>= i n) n)
     ((fx= (at s i) 10) i)
     (t (xaf-find-nl s (fx+ i 1) n))))
 
+;; Whitelist standard Lean 4 kernel axioms (propext, Classical.choice, Quot.sound) for oracle proofs.
 (def xaf-allowed-axiom-p (ax)
   (or (equal ax "propext")
     (equal ax "Classical.choice")
     (equal ax "Quot.sound")))
 
+;; Validate every comma-separated axiom name reported by Lean's #print axioms against the whitelist.
 (def xaf-check-axioms-csv (s i n)
   (if (fx> i n)
     (cons t nil)
@@ -698,6 +751,7 @@
         ((xaf-allowed-axiom-p item) (xaf-check-axioms-csv s nxt n))
         (t (cons nil item))))))
 
+;; Scan Lean 4 output line by line to reject warnings/forbidden axioms and require an oracle_match axiom report.
 (def xaf-verify-oracle-axioms-loop (text i n found-ok)
   (if (fx>= i n)
     (if found-ok
@@ -727,6 +781,7 @@
             (t
              (xaf-verify-oracle-axioms-loop text nxt n found-ok))))))))
 
+;; Extract a fuzz case to Lean 4 via alien-lean, append an oracle_match decide theorem, and kernel-check it with zero sorry/warnings.
 (def xaf-verify-lean-oracle (cfg td case-id lp native-out) (!fs !exec)
   (let ((lean-tool (get cfg "lean"))
         (lean-bin (get cfg "lean-bin")))
@@ -777,6 +832,7 @@
                            (cat case-id " lean oracle axiom/warning check failed: " (cdr ax-chk))
                            nil))))))))))))))
 
+;; Run the live alien-ir-verify CFG verifier on a fuzz program and require an explicit IR-VERIFY PASS marker.
 (def xaf-verify-ir-case (cfg case-id lp) !exec
   (if (not (get cfg "ir-verify"))
     nil
@@ -801,6 +857,7 @@
               " err=" (xaf-trunc err 320)))
         (t nil)))))
 
+;; Compile and execute an adversarial !try case across -O1, -O2, and GC64K, ensuring all guards fire with parity and pass IR verification.
 (def xaf-verify-adv-case (cfg td case-id lp) !exec
   (let ((comp (get cfg "compiler"))
         (bp1 (xaf-path-join td (cat case-id "_o1")))
@@ -837,6 +894,7 @@
                             (t
                              (xaf-verify-ir-case cfg case-id lp))))))))))))))))
 
+;; Run the full differential pipeline on a pure case: -O1, -O2, GC64K, alien-opt + -O2, alien-eval, optional IR verify, and Lean 4 oracle.
 (def xaf-verify-pure-case (cfg td case-id mode lp) (!fs !exec)
   (let ((comp (get cfg "compiler"))
         (eval-bin (get cfg "eval"))
@@ -918,6 +976,7 @@
                                           (xaf-verify-lean-oracle cfg td case-id lp s1))
                                          (t nil))))))))))))))))))))))
 
+;; Materialize a fuzz case source file in the temp workspace and dispatch to either adversarial or pure verification.
 (def xaf-run-case (cfg td case-id mode src) (!fs !exec)
   (let ((lp (xaf-path-join td (cat case-id ".aln"))))
     (write-file lp src)
@@ -925,6 +984,7 @@
       (xaf-verify-adv-case cfg td case-id lp)
       (xaf-verify-pure-case cfg td case-id mode lp))))
 
+;; Sequentially execute curated --self-test cases, stopping on the first mismatch while tallying Lean and IR checks.
 (def xaf-run-curated-loop (cfg td cases lean-cnt ir-cnt) (!fs !exec)
   (if (null cases)
     (values nil lean-cnt ir-cnt)
@@ -941,6 +1001,7 @@
               (nir (if (get cfg "ir-verify") (fx+ ir-cnt 1) ir-cnt)))
           (xaf-run-curated-loop cfg td (cdr cases) nlean nir))))))
 
+;; Dispatch a PRNG seed and generator mode (0..4) to the corresponding fuzz program synthesizer.
 (def xaf-gen-by-mode (seed mode)
   (case mode
     (0 (xaf-gen-int-prog seed))
@@ -949,6 +1010,7 @@
     (3 (xaf-gen-adv-prog seed))
     (else (xaf-gen-jit-stress-prog seed))))
 
+;; Sequentially synthesize and differentially verify random fuzz cases cycling across all 5 generator modes.
 (def xaf-run-fuzz-loop (cfg td i total seed lean-cnt ir-cnt) (!fs !exec)
   (if (fx>= i total)
     (values nil lean-cnt ir-cnt seed)
@@ -968,6 +1030,7 @@
 ;;; Section 8b: Fast Batch JIT + GC64K + Tier-2 seccomp-bpf Differential Harness
 ;;; ============================================================================
 
+;; Dispatch a JIT-batch generator mode (0,1,2,4) to a pure synthesizer safe for in-process JIT sandboxing.
 (def xaf-gen-jit-batch-by-mode (seed mode)
   (case mode
     (0 (xaf-gen-int-prog seed))
@@ -975,6 +1038,7 @@
     (2 (xaf-gen-o2-stress-prog-ex seed t))
     (else (xaf-gen-jit-stress-prog seed))))
 
+;; Synthesize a batch of JIT fuzz cases into one S-expression table while sampling up to 16 cases for alien-eval cross-checking.
 (def xaf-gen-jit-batch-loop (i n seed acc-lines eval-cases eval-cnt)
   (if (fx>= i n)
     (values seed (string-join (reverse acc-lines) "\n") (reverse eval-cases))
@@ -986,6 +1050,7 @@
                (nevc (if take-ev (fx+ eval-cnt 1) eval-cnt)))
           (xaf-gen-jit-batch-loop (fx+ i 1) n s2 (cons datum acc-lines) nevs nevc))))))
 
+;; Return the Alien driver source executed inside --jit-aln to run Tier-1 JIT and sampled Tier-2 seccomp-bpf parity checks.
 (def xaf-jit-batch-driver-src ()
   (string-join
     (list
@@ -1028,6 +1093,7 @@
       "  (xaf-jb-loop cases 0 0 0))")
     "\n"))
 
+;; Parse CASE, BATCH_OK, and BATCH_ERR lines from the JIT batch driver and verify exact case and Tier-2 counts.
 (def xaf-parse-batch-out-loop (text i n exp-n res-map ok-p t2-cnt)
   (if (fx>= i n)
     (if (and ok-p (fx= (len res-map) exp-n))
@@ -1063,6 +1129,7 @@
         (t
          (xaf-parse-batch-out-loop text nxt n exp-n res-map ok-p t2-cnt))))))
 
+;; Locate the first differing line between normal and GC64K JIT batch transcripts for failure diagnostics.
 (def xaf-first-line-diff (s1 s2 i1 i2 n1 n2 lno)
   (if (and (fx>= i1 n1) (fx>= i2 n2))
     "outputs differed only in trailing whitespace"
@@ -1076,6 +1143,7 @@
         (cat "line " (str lno) " NORM=" (xaf-trunc l1 120) " GC64K=" (xaf-trunc l2 120))
         (xaf-first-line-diff s1 s2 nx1 nx2 n1 n2 (fx+ lno 1))))))
 
+;; Cross-check sampled JIT batch outputs against the standalone alien-eval interpreter.
 (def xaf-verify-jit-eval-loop (eval-bin td eval-cases res-map checked) (!fs !exec)
   (if (null eval-cases)
     (values nil checked)
@@ -1100,6 +1168,7 @@
                           checked)
                   (xaf-verify-jit-eval-loop eval-bin td (cdr eval-cases) res-map (fx+ checked 1)))))))))))
 
+;; Execute the fast JIT batch harness under normal and GC64K heaps (Tier-1 + Tier-2 seccomp-bpf) and cross-check sampled cases with alien-eval.
 (def xaf-run-jit-batch (cfg td jit-n seed) (!fs !exec)
   (if (fx<= jit-n 0)
     (values nil 0 0)
@@ -1141,9 +1210,11 @@
 ;;; Section 8c: Bounded Pure !actors Parallel Pool
 ;;; ============================================================================
 
+;; Return the smaller of two fixnum integers.
 (def xaf-min2 (a b)
   (if (fx< a b) a b))
 
+;; Pack the read-only worker tool paths and flags into a map for actor pool workers.
 (def xaf-worker-cfg (comp opt-bin eval-bin ir-ver ir-verify lean-tool lean-bin lean-oracle)
   (let* ((m (map))
          (m (put m "compiler" comp))
@@ -1156,6 +1227,7 @@
          (m (put m "lean-oracle" lean-oracle)))
     m))
 
+;; Execute one queued pool job (either a full differential case or the JIT batch) inside a worker actor.
 (def xaf-exec-pool-job (cfg td job) (!fs !exec)
   (let ((kind (nth 0 job))
         (idx (nth 1 job)))
@@ -1170,11 +1242,13 @@
         (bind (err t2-n je-n) (xaf-run-jit-batch cfg td jit-n seed-after)
           (list idx "jit-batch" err t2-n je-n))))))
 
+;; Extract the job index and human-readable case id for active-worker tracking and crash attribution.
 (def xaf-job-meta (job)
   (let ((idx (nth 1 job))
         (cid (if (eq (nth 0 job) 'case) (nth 2 job) "jit-batch")))
     (list idx cid)))
 
+;; Receive fuzz jobs from the coordinator, run each under xa-try, and send tagged results back until nil shutdown.
 (def xaf-pool-worker-loop (parent cfg td) (!actors !fs !exec !try)
   (let ((cont (recv-match
                 (nil nil)
@@ -1189,10 +1263,12 @@
                        t)))))
     (if cont (xaf-pool-worker-loop parent cfg td) nil)))
 
+;; Actor entrypoint that reconstructs worker config from spawn arguments and enters the job loop.
 (def xaf-pool-worker (parent td comp opt-bin eval-bin ir-ver ir-verify lean-tool lean-bin lean-oracle) (!actors !fs !exec !try)
   (let ((cfg (xaf-worker-cfg comp opt-bin eval-bin ir-ver ir-verify lean-tool lean-bin lean-oracle)))
     (xaf-pool-worker-loop parent cfg td)))
 
+;; Spawn and monitor n worker actors for bounded parallel fuzz execution.
 (def xaf-spawn-pool-workers (parent n td cfg acc) (!actors !fs !exec !try)
   (if (fx<= n 0)
     acc
@@ -1211,6 +1287,7 @@
         (monitor pid)
         (xaf-spawn-pool-workers parent (fx- n 1) td cfg (cons pid acc))))))
 
+;; Prime each spawned worker actor with its first queued job (or nil if fewer jobs than workers).
 (def xaf-dispatch-init (pids jobs pending active) !actors
   (cond
     ((null pids) (values jobs pending active))
@@ -1225,6 +1302,7 @@
        (xaf-dispatch-init (cdr pids) (cdr jobs) (fx+ pending 1)
          (put active wpid (xaf-job-meta job)))))))
 
+;; Mark all remaining undispatched jobs as failed when no live workers remain after worker crashes.
 (def xaf-fail-queued (rem-jobs reason res-map)
   (if (null rem-jobs)
     res-map
@@ -1235,6 +1313,7 @@
       (xaf-fail-queued (cdr rem-jobs) reason
         (put res-map idx (list cid msg 0 0))))))
 
+;; Coordinate worker completions, monitor 'down crash notices, and feed queued jobs until all results settle.
 (def xaf-pool-loop (rem-jobs pending res-map active) !actors
   (if (fx<= pending 0)
     res-map
@@ -1268,6 +1347,7 @@
               (xaf-pool-loop (cdr rem-jobs) pending nrm
                 (put nactive wpid (xaf-job-meta njob))))))))))
 
+;; Wrap curated --self-test cases into indexed actor pool jobs and pre-count expected Lean/IR checks.
 (def xaf-build-curated-jobs (cases idx want-lean want-ir lean-cnt ir-cnt acc)
   (if (null cases)
     (values (reverse acc) idx lean-cnt ir-cnt)
@@ -1282,6 +1362,7 @@
            (nir (if want-ir (fx+ ir-cnt 1) ir-cnt)))
       (xaf-build-curated-jobs (cdr cases) (fx+ idx 1) want-lean want-ir nlean nir (cons job acc)))))
 
+;; Pre-generate deterministic random fuzz programs into indexed actor pool jobs so parallelism preserves seed order.
 (def xaf-build-fuzz-jobs (i total idx seed want-lean want-ir lean-cnt ir-cnt acc)
   (if (fx>= i total)
     (values (reverse acc) idx seed lean-cnt ir-cnt)
@@ -1295,6 +1376,7 @@
                (nir (if want-ir (fx+ ir-cnt 1) ir-cnt)))
           (xaf-build-fuzz-jobs (fx+ i 1) total (fx+ idx 1) s2 want-lean want-ir nlean nir (cons job acc)))))))
 
+;; Scan settled pool results in deterministic index order and return the first missing or failing case error.
 (def xaf-check-pool-cases (res-map i total)
   (if (fx>= i total)
     nil
@@ -1304,6 +1386,7 @@
         ((not (null (nth 1 ent))) (nth 1 ent))
         (t (xaf-check-pool-cases res-map (fx+ i 1) total))))))
 
+;; Run curated, random, and JIT-batch fuzz suites sequentially (--jobs 1).
 (def xaf-run-serial (cfg td self-test count jit-n) (!fs !exec)
   (bind (e-cur lean-c0 ir-c0)
     (if self-test
@@ -1321,6 +1404,7 @@
               (values e-jb lean-c1 ir-c1 0 0)
               (values nil lean-c1 ir-c1 t2-n je-n))))))))
 
+;; Run curated, random, and JIT-batch fuzz suites across a bounded !actors worker pool with deterministic failure reporting.
 (def xaf-run-parallel (cfg td self-test count jit-n jobs) (!actors !fs !exec !try)
   (let ((want-lean (get cfg "lean-oracle"))
         (want-ir (get cfg "ir-verify"))
@@ -1361,6 +1445,7 @@
 ;;; Section 9: CLI Parser & Exported Standalone Entrypoint (xa-cli-main)
 ;;; ============================================================================
 
+;; Print CLI usage, flags, and default sibling-binary paths for alien-fuzz.
 (def xaf-print-help () !io
   (progn
     (print "Alien Pure Differential Fuzzer + IR Verifier + Batch JIT + Lean 4 Oracle")
@@ -1386,12 +1471,14 @@
 ;; Default helper binaries are siblings of this executable (kernel view via /proc, symlinks
 ;; resolved), never CWD-relative: running a tool inside an untrusted checkout must not
 ;; execute that checkout's build/ binaries.  Explicit --flag <path> overrides still win.
+;; Scan backward to find the last '/' separator in an absolute executable path.
 (def xaf-last-slash (s i)
   (cond
     ((fx< i 0) -1)
     ((fx= (at s i) 47) i)
     (t (xaf-last-slash s (fx- i 1)))))
 
+;; Resolve the directory containing the running alien-fuzz binary via /proc/$PPID/exe.
 (def xaf-self-dir () !exec
   (let* ((ex (sys-exec (list "/bin/sh" "-c" "/bin/readlink -f \"/proc/$PPID/exe\" 2>/dev/null") ""))
          (raw (nth 1 ex))
@@ -1403,15 +1490,18 @@
         (if (fx> i 0) (sub out 0 i) "/"))
       nil)))
 
+;; Construct a sibling binary path under the resolved executable directory.
 (def xaf-default-path (dir name)
   (cond
     ((null dir) "")
     ((equal dir "/") (cat "/" name))
     (t (cat dir "/" name))))
 
+;; Populate an unset tool-path config key with its default sibling executable path.
 (def xaf-fill-default (cfg key name dir)
   (if (null (get cfg key)) (put cfg key (xaf-default-path dir name)) cfg))
 
+;; Resolve sibling default paths for compiler, eval, opt, ir-verifier, and lean helper binaries.
 (def xaf-fill-defaults (cfg) !exec
   (let* ((dir (xaf-self-dir))
          (c1 (xaf-fill-default cfg "compiler" "alien-compiler" dir))
@@ -1420,6 +1510,7 @@
          (c4 (xaf-fill-default c3 "ir-verifier" "alien-ir-verify" dir)))
     (xaf-fill-default c4 "lean" "alien-lean" dir)))
 
+;; Build the initial configuration map with default seed, concurrency, and unset tool overrides.
 (def xaf-default-cfg ()
   (let* ((m (map))
          (m (put m "seed" 1337))
@@ -1439,6 +1530,7 @@
          (m (put m "help" nil)))
     m))
 
+;; Parse and validate alien-fuzz CLI flags into the configuration map.
 (def xaf-parse-args-loop (args cfg)
   (if (null args)
     (cons t cfg)
@@ -1504,6 +1596,7 @@
         (t
          (cons nil (cat "unknown argument: " a)))))))
 
+;; Tail-recursively strip trailing LF/CR bytes from shell command output.
 (def xaf-rstrip-nl-loop (s end)
   (if (fx<= end 0)
     ""
@@ -1512,9 +1605,11 @@
         (xaf-rstrip-nl-loop s (fx- end 1))
         (sub s 0 end)))))
 
+;; Strip trailing newline bytes from a string.
 (def xaf-rstrip-nl (s)
   (xaf-rstrip-nl-loop s (len s)))
 
+;; Create a private (umask 077) temporary workspace directory for per-run fuzz artifacts.
 (def xaf-mktemp-dir () !exec
   (let* ((ex (sys-exec
                (list "/bin/sh" "-c"
@@ -1526,6 +1621,7 @@
       (cons t td)
       (cons nil "failed to create private temporary directory"))))
 
+;; Remove the temporary fuzz workspace, print the timed PASS/SKIP/FAIL summary, and return the exit status.
 (def xaf-cleanup-and-exit (td t0 ok-p msg) (!io !exec)
   (let ((_rm (if (and (not (null td)) (fx> (len td) 0) (fx= (at td 0) 47))
                (sys-exec (list "/bin/rm" "-rf" "--" td) "")
@@ -1541,6 +1637,7 @@
         (print (cat "FUZZ FAIL (" (str ms) " ms): " msg))
         1))))
 
+;; Standalone alien-fuzz entrypoint: parse flags, preflight tools, run serial/parallel fuzz suites, and report results.
 (def xa-cli-main () (!io !fs !exec !actors !try)
   (let ((t0 (sys-time-ns))
         (pres (xaf-parse-args-loop (cdr (sys-argv)) (xaf-default-cfg))))

@@ -40,9 +40,11 @@
              (xan-let-ok ,(cdr bnds) ,@body)))))))
 
 ;; Discovered pure macro (via alien-fmt --discover-macros)
+;; Construct a (cons nil msg) error Result by concatenating two string fragments.
 (defmacro xan-err-cat (a b)
   `(cons nil (cat ,a ,b)))
 
+;; Write text to stdout without duplicating a trailing newline.
 (def xan-write-stdout (s) !io
   (let ((n (len s)))
     (cond
@@ -50,6 +52,7 @@
       ((fx= (at s -1) 10) (print (sub s 0 (fx- n 1))))
       (t (print s)))))
 
+;; Write text to stderr, falling back to stdout if /dev/stderr is absent.
 (def xan-write-stderr (s) (!io !fs-ro)
   (let ((n (len s)))
     (cond
@@ -60,50 +63,61 @@
          (print-err s)))
       (t (xan-write-stdout s)))))
 
+;; Print a formatted alien-verify CLI error to stderr and return exit code 1.
 (def xan-err (msg) (!io !fs-ro)
   (progn
     (xan-write-stderr (cat "alien-verify: error: " msg "\n"))
     1))
 
+;; Tail-recursively prepend reversed list elements onto a tail without stack growth.
 (def xan-rev-append (rxs tail)
   (if (null rxs)
     tail
     (xan-rev-append (cdr rxs) (cons (car rxs) tail))))
 
+;; Concatenate two lists in O(n) via tail-recursive reverse-append.
 (def xan-append-fast (a b)
   (xan-rev-append (reverse a) b))
 
+;; Tail-recursive proper-list length counter returning -1 on improper/dotted lists.
 (def xan-proper-list-len-loop (xs acc)
   (cond
     ((null xs) acc)
     ((pairp xs) (xan-proper-list-len-loop (cdr xs) (fx+ acc 1)))
     (t -1)))
 
+;; Return the length of a proper list, or -1 if improper/dotted.
 (def xan-proper-list-len (xs)
   (xan-proper-list-len-loop xs 0))
 
+;; Return true if a value is a proper nil-terminated list.
 (def xan-proper-list-p (xs)
   (fx>= (xan-proper-list-len xs) 0))
 
+;; Verify that every element of a proper list is a symbol.
 (def xan-all-symbols-p (xs)
   (cond
     ((null xs) t)
     ((and (pairp xs) (symbolp (car xs))) (xan-all-symbols-p (cdr xs)))
     (t nil)))
 
+;; Validate the 5-element shape, non-boolean symbol name, and variable list of a law/verify-theorem form.
 (def xan-law-form-valid-p (f)
   (and (fx= (xan-proper-list-len f) 5)
        (symbolp (cadr f)) (not (null (cadr f))) (not (eq (cadr f) t))
        (xan-all-symbols-p (nth 2 f))))
 
+;; Compute exact BigInt absolute value for GCD and linear-combination weights.
 (def xan-abs (n)
   (if (< n 0) (- 0 n) n))
 
+;; Euclidean GCD loop over non-negative exact BigInts for Chvatal-Gomory cuts.
 (def xan-gcd-loop (a b)
   (if (= b 0)
     a
     (xan-gcd-loop b (mod a b))))
 
+;; Compute the non-negative exact BigInt greatest common divisor of two integers.
 (def xan-gcd (a b)
   (let ((aa (xan-abs a))
         (bb (xan-abs b)))
@@ -118,11 +132,13 @@
         (r (mod a d)))
     (if (= r 0) q (+ q 1))))
 
+;; Return true if a filesystem path exists and is not a directory according to sys-stat.
 (def xan-regular-file-p (path) !fs-ro
   (let ((st (sys-stat path)))
     (and (not (null st))
          (not (nth 3 st)))))
 
+;; Format a nanosecond duration as milliseconds with one decimal place.
 (def xan-format-ms (dt-ns)
   (let* ((safe-dt (if (< dt-ns 0) 0 dt-ns))
          (tenths (/ (+ safe-dt 50000) 100000))
@@ -130,6 +146,7 @@
          (frac (mod tenths 10)))
     (cat (str whole) "." (str frac))))
 
+;; Byte-by-byte equality loop backing prefix and substring matching.
 (def xan-match-at-loop (hay pos needle j nlen)
   (cond
     ((fx>= j nlen) t)
@@ -137,6 +154,7 @@
      (xan-match-at-loop hay pos needle (fx+ j 1) nlen))
     (t nil)))
 
+;; Return true if string begins with the literal prefix.
 (def xan-str-starts-with-p (s pfx)
   (let ((slen (len s))
         (plen (len pfx)))
@@ -144,12 +162,14 @@
       nil
       (xan-match-at-loop s 0 pfx 0 plen))))
 
+;; Scan haystack offsets for a literal needle substring.
 (def xan-str-contains-loop (hay pos maxpos needle nlen)
   (cond
     ((fx> pos maxpos) nil)
     ((xan-match-at-loop hay pos needle 0 nlen) t)
     (t (xan-str-contains-loop hay (fx+ pos 1) maxpos needle nlen))))
 
+;; Return true if haystack contains the literal substring.
 (def xan-str-contains-p (hay needle)
   (let ((hlen (len hay))
         (nlen (len needle)))
@@ -158,15 +178,18 @@
       ((fx< hlen nlen) nil)
       (t (xan-str-contains-loop hay 0 (fx- hlen nlen) needle nlen)))))
 
+;; Accumulate strings interleaved with a separator into a byte buffer.
 (def xan-join-loop (items sep first acc)
   (if (null items)
     (bytes-concat (reverse acc))
     (let ((acc1 (if first acc (cons sep acc))))
       (xan-join-loop (cdr items) sep nil (cons (car items) acc1)))))
 
+;; Concatenate a list of strings with a separator.
 (def xan-join (items sep)
   (if (null items) "" (xan-join-loop items sep t nil)))
 
+;; Escape quotes, backslashes, and control characters for --json diagnostic output.
 (def xan-json-esc-loop (s i n acc)
   (if (fx>= i n)
     (bytes-concat (reverse acc))
@@ -182,28 +205,41 @@
                 (t (string-ref s i)))
               acc)))))
 
+;; Format a string as a JSON-escaped double-quoted string literal.
 (def xan-json-str (s)
   (cat "\"" (xan-json-esc-loop s 0 (len s) nil) "\""))
 
+;; Convert vector elements from high to low index into a list.
 (def xan-vec-to-list-loop (v i acc)
   (if (fx< i 0)
     acc
     (xan-vec-to-list-loop v (fx- i 1) (cons (at v i) acc))))
 
+;; Convert a vector literal into a list for AST scanning.
 (def xan-vec-to-list (v)
   (xan-vec-to-list-loop v (fx- (len v) 1) nil))
 
 ;; Runtime exact domain bounds (matching compiled Alien runtime & xa_lean)
 (def xan-fx-min () (- 0 1152921504606846976))
+;; Return Alien's maximum signed 61-bit tagged fixnum (2^60 - 1).
 (def xan-fx-max () 1152921504606846975)
+;; Return the minimum signed 64-bit integer (-2^63) for raw all-i64 struct fields.
 (def xan-i64-raw-min () (- 0 9223372036854775808))
+;; Return the maximum signed 64-bit integer (2^63 - 1) for raw all-i64 struct fields.
 (def xan-i64-raw-max () 9223372036854775807)
+;; Return the maximum sound runtime container length bound (2^47).
 (def xan-vlen-max () 140737488355328)
+;; Return the minimum signed 32-bit element value (-2^31) for i32-vec bounds.
 (def xan-i32-min () (- 0 2147483648))
+;; Return the maximum signed 32-bit element value (2^31 - 1) for i32-vec bounds.
 (def xan-i32-max () 2147483647)
+;; Return the runtime maximum element count cap for i64-vec and f64-vec allocations.
 (def xan-i64vec-cap () 33554432)
+;; Return the runtime maximum element count cap for i32-vec allocations.
 (def xan-i32vec-cap () 134217724)
+;; Return the runtime maximum element count cap for f32-vec allocations.
 (def xan-f32vec-cap () 134217724)
+;; Return the runtime maximum element count cap for u8-vec allocations.
 (def xan-u8vec-cap () 268435456)
 
 ;; Source reader.  The verifier MUST read a program exactly as the compiler does, so it uses the builtin `parse-lisp` (the
@@ -238,12 +274,14 @@
 ;;; Section 2: Module Flattener, Declarations, Purity, Caps & Exhaustiveness
 ;;; ============================================================================
 
+;; Recognize mutable/linear container base types that permit a leading '!' uniqueness sigil.
 (def xan-bang-base-p (s)
   (or (equal s "vec") (equal s "map")
       (equal s "i64-vec") (equal s "f64-vec")
       (equal s "f32-vec") (equal s "i32-vec")
       (equal s "u8-vec")))
 
+;; Strip a valid leading '!' uniqueness prefix from a container type name and lowercase it.
 (def xan-unbang-type-str (sym)
   (let ((s (string-downcase (if (symbolp sym) (str sym) sym))))
     (if (and (fx> (len s) 1) (fx= (at s 0) 33))
@@ -251,6 +289,7 @@
         (if (xan-bang-base-p base) base s))
       s)))
 
+;; Check whether a symbol names a built-in Alien primitive or container type.
 (def xan-known-prim-type-p (sym)
   (if (not (symbolp sym))
     nil
@@ -264,24 +303,29 @@
           (equal s "map") (equal s "pid") (equal s "any")
           (equal s "val") (equal s "list") (equal s "pair")))))
 
+;; Return true if a token is the '->' return-type separator symbol.
 (def xan-arrow-sym-p (x)
   (and (symbolp x) (equal (str x) "->")))
 
+;; Return true if a symbol begins with '!' (capability annotation or uniqueness sigil).
 (def xan-sym-bang-p (x)
   (and (symbolp x)
        (let ((s (str x)))
          (and (fx> (len s) 0) (fx= (at s 0) 33)))))
 
+;; Validate a lowercased capability name against Alien's static capability set.
 (def xan-cap-name-valid-p (low)
   (or (equal low "io") (equal low "fs-ro") (equal low "fs-rw")
       (equal low "fs") (equal low "net") (equal low "exec")
       (equal low "actors") (equal low "jit") (equal low "try")
       (equal low "dyn")))
 
+;; Detect whether a header token is a capability annotation (!cap or (!cap ...)).
 (def xan-cap-form-p (c0)
   (or (xan-sym-bang-p c0)
       (and (pairp c0) (xan-sym-bang-p (car c0)))))
 
+;; Parse a single capability symbol, rejecting removed !pure and unknown capabilities.
 (def xan-parse-one-cap (sym)
   (if (not (symbolp sym))
     (xan-err-cat "Unknown capability annotation: " (str sym))
@@ -295,6 +339,7 @@
             ((xan-cap-name-valid-p low) (cons t low))
             (t (xan-err-cat "Unknown capability annotation: " raw))))))))
 
+;; Validate and format a parenthesized list of capability annotations.
 (def xan-parse-cap-list-loop (xs hasother acc)
   (cond
     ((null xs)
@@ -325,9 +370,11 @@
     (t
      (vec 'effect "Unknown capability annotation: invalid capability spec" ""))))
 
+;; Recognize the ':when' guard keyword inside match clauses.
 (def xan-when-kw-p (x)
   (and (symbolp x) (equal (string-downcase (str x)) ":when")))
 
+;; Decompose a match clause into validity flag, pattern, optional :when guard, and body expressions.
 (def xan-split-match-clause (cl)
   (if (or (not (pairp cl)) (not (xan-proper-list-p cl)))
     (vec nil nil nil nil nil)
@@ -341,6 +388,7 @@
         ((null rest) (vec nil nil nil nil nil))
         (t (vec t pat nil t rest))))))
 
+;; Recognize all Alien special forms and top-level keywords that cannot be redefined or used as bare values.
 (def xan-special-head-p (op)
   (case op
     (quote t) (__xa_vec_lit t) (__xan_float t)
@@ -353,6 +401,7 @@
     (requires t) (ensures t) (decreases t)
     (else nil)))
 
+;; Recognize pure special forms permitted inside verified pure expressions.
 (def xan-pure-special-p (op)
   (case op
     (quote t) (__xa_vec_lit t) (__xan_float t)
@@ -361,6 +410,7 @@
     (cond t) (case t) (match t)
     (else nil)))
 
+;; Identify effectful, mutating, concurrency, dynamic-dispatch, and unmodeled float-reduction ops forbidden in pure code.
 (def xan-impure-op-p (sym)
   (if (not (symbolp sym))
     nil
@@ -385,6 +435,7 @@
           (equal s "f32-vec-dot")
           (equal s "f32-vec-sum")))))
 
+;; Allowlist of pure built-in functions permitted during the static purity audit.
 (def xan-pure-builtin-p (op)
   (case op
     (+ t) (- t) (* t) (/ t) (mod t)
@@ -417,20 +468,24 @@
     (len t) (at t)
     (else nil)))
 
+;; Return true if a symbol is any reserved special form, pure builtin, or impure builtin.
 (def xan-reserved-op-p (sym)
   (or (xan-special-head-p sym) (xan-pure-builtin-p sym) (xan-impure-op-p sym)))
 
 ;; Module name validation & flattening
+;; Validate the leading ASCII letter or underscore of a module-name path segment.
 (def xan-mod-seg-start-p (c)
   (or (and (fx>= c 65) (fx<= c 90))
       (and (fx>= c 97) (fx<= c 122))
       (fx= c 95)))
 
+;; Validate subsequent characters (letter, digit, underscore, hyphen) in a module-name segment.
 (def xan-mod-seg-char-p (c)
   (or (xan-mod-seg-start-p c)
       (and (fx>= c 48) (fx<= c 57))
       (fx= c 45)))
 
+;; Validate dot-separated module name segments (up to 8 segments, no empty segments).
 (def xan-mod-valid-name-loop (s i n seg-len seg-cnt)
   (if (fx>= i n)
     (and (fx> seg-len 0) (fx<= seg-cnt 8))
@@ -448,21 +503,26 @@
          (xan-mod-valid-name-loop s (fx+ i 1) n (fx+ seg-len 1) seg-cnt))
         (t nil)))))
 
+;; Validate module name syntax (1..64 chars, valid dot-separated segments, no path traversal).
 (def xan-mod-valid-name-p (s)
   (and (stringp s) (fx>= (len s) 1) (fx<= (len s) 64)
        (xan-mod-valid-name-loop s 0 (len s) 0 1)))
 
+;; Find the index of the final '/' byte in a symbol/module string, or -1 if none.
 (def xan-last-slash-loop (s i last)
   (if (fx>= i (len s))
     last
     (xan-last-slash-loop s (fx+ i 1) (if (fx= (at s i) 47) i last))))
 
+;; Return true if a string contains a '/' qualified-reference separator.
 (def xan-has-slash-p (s)
   (fx>= (xan-last-slash-loop s 0 -1) 0))
 
+;; Construct the flattened module-qualified symbol <module>__<name>.
 (def xan-mod-qual-sym (mname name)
   (sym (cat mname "__" name)))
 
+;; Fast-path check for whether a program contains any top-level module or import forms.
 (def xan-mod-has-forms-p (forms)
   (if (null forms)
     nil
@@ -472,6 +532,7 @@
         t
         (xan-mod-has-forms-p (cdr forms))))))
 
+;; Parse a plain or parameterized struct/data type header into (name . type-params).
 (def xan-parse-type-header (hdr)
   (cond
     ((and (symbolp hdr) (not (null hdr)) (not (eq hdr t)))
@@ -482,6 +543,7 @@
      hdr)
     (t nil)))
 
+;; Register module-local struct field accessors and updaters while forbidding builtin shadowing.
 (def xan-mod-add-struct-names (nstr fields defmap)
   (if (null fields)
     (cons t defmap)
@@ -500,6 +562,7 @@
                    (d2 (put d1 with-nm t)))
               (xan-mod-add-struct-names nstr (cdr fields) d2))))))))
 
+;; Register module-local ADT variant field accessors while forbidding builtin shadowing.
 (def xan-mod-add-data-var-fields (vn fspecs defmap)
   (if (null fspecs)
     (cons t defmap)
@@ -512,6 +575,7 @@
             (cons nil (cat "Module error: variant accessor '" acc-nm "' shadows builtin"))
             (xan-mod-add-data-var-fields vn (cdr fspecs) (put defmap acc-nm t))))))))
 
+;; Register module-local ADT variant constructors, predicates, and nullary/ctor tags.
 (def xan-mod-add-data-vars (tname vars defmap adtset)
   (if (null vars)
     (cons t (cons defmap adtset))
@@ -536,6 +600,7 @@
                 (let ((a1 (put adtset vn (if (null fspecs) 'nullary 'ctor))))
                   (xan-mod-add-data-vars tname (cdr vars) fr a1))))))))))
 
+;; Collect and validate symbol names from an (export ...) declaration, rejecting duplicates.
 (def xan-mod-collect-exps (syms mname exps seen)
   (if (null syms)
     (cons t (cons exps seen))
@@ -604,6 +669,7 @@
             (t
              (cons nil (cat "Module error: unsupported form (" (str hd) ") inside module " mname)))))))))
 
+;; Verify that every symbol listed in a module's export set is actually defined in that module.
 (def xan-mod-verify-exports (exps defmap typmap mname)
   (if (null exps)
     (cons t nil)
@@ -612,6 +678,7 @@
         (xan-mod-verify-exports (cdr exps) defmap typmap mname)
         (cons nil (cat "Module error: exported name '" nm "' not defined in module " mname))))))
 
+;; Parse :as alias and :only symbol-list options on an (import ...) form.
 (def xan-mod-parse-import-opts (opts alias onlys has-only)
   (if (null opts)
     (cons t (vec alias onlys has-only))
@@ -626,11 +693,13 @@
          (xan-mod-parse-import-opts (cddr opts) alias (cadr opts) t))
         (t (cons nil "Module error: invalid import option"))))))
 
+;; Convert a list of symbols into a lowercased string membership map.
 (def xan-mod-list-to-str-set (syms m)
   (if (null syms)
     m
     (xan-mod-list-to-str-set (cdr syms) (put m (string-downcase (str (car syms))) t))))
 
+;; Verify that every symbol requested in an import's :only list is exported by the target module.
 (def xan-mod-check-only-exported (onlys exp-set target)
   (if (null onlys)
     (cons t nil)
@@ -639,10 +708,12 @@
         (xan-mod-check-only-exported (cdr onlys) exp-set target)
         (cons nil (cat "Module error: '" nm "' is not exported by module " target))))))
 
+;; Check whether an imported symbol's (module . name) origin is a nullary ADT constructor.
 (def xan-mod-is-nullary-orig-p (orig mods)
   (and (pairp orig) (has mods (car orig))
        (eq (get (at (get mods (car orig)) 3) (cdr orig)) 'nullary)))
 
+;; Merge a module's unqualified exports into an import environment, tracking ambiguities and nullary ADT origins.
 (def xan-mod-add-unqual-exps (exps target only-set has-only mods umap amb uorig)
   (if (null exps)
     (vec umap amb uorig)
@@ -700,6 +771,7 @@
             (vis1 (put visiting mname t)))
        (xan-mod-cycle-imps imps mods vis1 visited mname)))))
 
+;; Traverse a module's import edges during DFS import-cycle detection.
 (def xan-mod-cycle-imps (imps mods visiting visited cur)
   (if (null imps)
     (cons t (put visited cur t))
@@ -743,6 +815,7 @@
          (cons t (get (at impenv 0) s)))
         (t (cons t sym))))))
 
+;; Qualify user-defined type references inside a type expression during module flattening.
 (def xan-mod-rw-type (ty cur-mod local-typs impenv mods tparams)
   (cond
     ((symbolp ty)
@@ -753,18 +826,21 @@
      (xan-mod-rw-type-list ty cur-mod local-typs impenv mods tparams nil))
     (t (cons t ty))))
 
+;; Qualify a list of type argument expressions during module flattening.
 (def xan-mod-rw-type-list (xs cur-mod local-typs impenv mods tparams acc)
   (if (null xs)
     (cons t (reverse acc))
     (xan-let-ok ((r (xan-mod-rw-type (car xs) cur-mod local-typs impenv mods tparams)))
       (xan-mod-rw-type-list (cdr xs) cur-mod local-typs impenv mods tparams (cons r acc)))))
 
+;; Rewrite symbol references across a list of expressions in module scope.
 (def xan-mod-rw-expr-list (xs cur-mod ldefs ltyps impenv mods bnd acc)
   (if (null xs)
     (cons t (reverse acc))
     (xan-let-ok ((r (xan-mod-rw-expr (car xs) cur-mod ldefs ltyps impenv mods bnd)))
       (xan-mod-rw-expr-list (cdr xs) cur-mod ldefs ltyps impenv mods bnd (cons r acc)))))
 
+;; Rewrite let/let*/par-let binding RHSes and extend the local binder mask.
 (def xan-mod-rw-let-binds (binds cur-mod ldefs ltyps impenv mods eval-bnd body-bnd seq-p acc)
   (if (null binds)
     (cons t (cons (reverse acc) body-bnd))
@@ -777,6 +853,7 @@
             (xan-mod-rw-let-binds (cdr binds) cur-mod ldefs ltyps impenv mods neval nbnd seq-p
               (cons (list (car b) vr) acc))))))))
 
+;; Rewrite match patterns in module scope, distinguishing nullary ADT constructors from pattern variables.
 (def xan-mod-rw-pat (pat cur-mod ldefs ltyps impenv mods bnd)
   (cond
     ((or (null pat) (eq pat t) (numberp pat) (stringp pat))
@@ -811,6 +888,7 @@
             (cons t (cons (cons hr (car ar)) (cdr ar))))))))
     (t (cons t (cons pat bnd)))))
 
+;; Locate the final '__' separator index in a flattened symbol name so names containing '__' split cleanly.
 (def xan-find-last-dunder-loop (s i n last)
   (cond
     ((fx>= (fx+ i 1) n) last)
@@ -818,6 +896,7 @@
      (xan-find-last-dunder-loop s (fx+ i 2) n i))
     (t (xan-find-last-dunder-loop s (fx+ i 1) n last))))
 
+;; Check whether a flattened mod__variant string names a nullary ADT constructor.
 (def xan-mod-is-nullary-qual-p (qstr mods)
   ;; qstr is "mod__variant": split on LAST "__" so module names with "__" work!
   (let ((du (xan-find-last-dunder-loop qstr 0 (len qstr) -1)))
@@ -829,12 +908,14 @@
           (eq (get (at (get mods mn) 3) vn) 'nullary)
           nil)))))
 
+;; Rewrite a list of nested match sub-patterns while threading newly bound pattern variables.
 (def xan-mod-rw-pat-list (ps cur-mod ldefs ltyps impenv mods bnd acc)
   (if (null ps)
     (cons t (cons (reverse acc) bnd))
     (xan-let-ok ((r (xan-mod-rw-pat (car ps) cur-mod ldefs ltyps impenv mods bnd)))
       (xan-mod-rw-pat-list (cdr ps) cur-mod ldefs ltyps impenv mods (cdr r) (cons (car r) acc)))))
 
+;; Rewrite match clause patterns, :when guards, and bodies in module scope.
 (def xan-mod-rw-match-clauses (cls cur-mod ldefs ltyps impenv mods bnd acc)
   (if (null cls)
     (cons t (reverse acc))
@@ -851,6 +932,7 @@
                        (cons (car pr) b1))))
             (xan-mod-rw-match-clauses (cdr cls) cur-mod ldefs ltyps impenv mods bnd (cons cl1 acc))))))))
 
+;; Rewrite all test and body expressions in cond clauses within module scope.
 (def xan-mod-rw-cond-clauses (cls cur-mod ldefs ltyps impenv mods bnd acc)
   (if (null cls)
     (cons t (reverse acc))
@@ -860,6 +942,7 @@
         (xan-let-ok ((e1 (xan-mod-rw-expr-list cl cur-mod ldefs ltyps impenv mods bnd nil)))
           (xan-mod-rw-cond-clauses (cdr cls) cur-mod ldefs ltyps impenv mods bnd (cons e1 acc)))))))
 
+;; Rewrite case branch bodies while keeping literal dispatch keys untouched.
 (def xan-mod-rw-case-clauses (cls cur-mod ldefs ltyps impenv mods bnd acc)
   (if (null cls)
     (cons t (reverse acc))
@@ -870,6 +953,7 @@
           (xan-mod-rw-case-clauses (cdr cls) cur-mod ldefs ltyps impenv mods bnd
             (cons (cons (car cl) e1) acc)))))))
 
+;; Rewrite an expression in module or top-level scope, resolving qualified/imported names and rejecting builtin shadowing.
 (def xan-mod-rw-expr (expr cur-mod ldefs ltyps impenv mods bnd)
   (cond
     ((symbolp expr)
@@ -925,11 +1009,13 @@
                            (a1 (xan-mod-rw-expr-list (cdr expr) cur-mod ldefs ltyps impenv mods bnd nil)))
                 (cons t (cons h1 a1)))))))))))
 
+;; Insert a list of bound local variable symbols into a lexical binder set.
 (def xan-mod-bind-syms (syms bnd)
   (if (null syms)
     bnd
     (xan-mod-bind-syms (cdr syms) (put bnd (car syms) t))))
 
+;; Rewrite function parameter types and inline refinement predicates in module scope.
 (def xan-mod-rw-params (ps cur-mod ldefs ltyps impenv mods bnd acc)
   (cond
     ((null ps) (cons t (cons (reverse acc) bnd)))
@@ -951,6 +1037,7 @@
                   (cons (list (car p) tr pr) acc))))))
          (t (cons nil "Module error: malformed parameter")))))))
 
+;; Rewrite field type expressions in a struct declaration during module flattening.
 (def xan-mod-rw-struct-fields (fs cur-mod ltyps impenv mods tparams acc)
   (if (null fs)
     (cons t (reverse acc))
@@ -961,6 +1048,7 @@
             (cons (list (car f) tr) acc)))
         (xan-mod-rw-struct-fields (cdr fs) cur-mod ltyps impenv mods tparams (cons f acc))))))
 
+;; Qualify ADT variant names and rewrite variant field types during module flattening.
 (def xan-mod-rw-data-vars (vs cur-mod ltyps impenv mods tparams acc)
   (if (null vs)
     (cons t (reverse acc))
@@ -975,6 +1063,7 @@
              (xan-mod-rw-data-vars (cdr vs) cur-mod ltyps impenv mods tparams (cons (cons nv fr) acc)))))
         (t (cons nil "Module error: malformed data variant"))))))
 
+;; Check whether a symbol is a type name or type constructor to disambiguate return refinements from parameterized types.
 (def xan-mod-is-type-head-p (sym cur-mod ltyps impenv mods)
   (if (not (symbolp sym))
     nil
@@ -1001,6 +1090,7 @@
               (and (not (null tgt)) (has (at (get mods tgt) 2) nm)))
             nil))))))
 
+;; Check whether a flattened mod__type string names a declared module type.
 (def xan-mod-is-type-qual-p (qstr mods)
   (let ((du (xan-find-last-dunder-loop qstr 0 (len qstr) -1)))
     (if (fx< du 0)
@@ -1009,6 +1099,7 @@
             (tn (sub qstr (fx+ du 2) (len qstr))))
         (and (has mods mn) (has (at (get mods mn) 2) tn))))))
 
+;; Rewrite a return type or inline refined return spec (with 'result bound) during module flattening.
 (def xan-mod-rw-ret-spec (spec cur-mod ldefs ltyps impenv mods bnd)
   (if (and (pairp spec) (fx= (xan-proper-list-len spec) 2) (pairp (cadr spec))
            (not (xan-mod-is-type-head-p (car (cadr spec)) cur-mod ltyps impenv mods)))
@@ -1017,6 +1108,7 @@
       (cons t (list tr er)))
     (xan-mod-rw-type spec cur-mod ltyps impenv mods (map))))
 
+;; Rewrite leading requires/ensures/decreases contract clauses and body expressions in module scope.
 (def xan-mod-rw-clauses-and-body (rest cur-mod ldefs ltyps impenv mods bnd acc)
   (if (null rest)
     (cons t (reverse acc))
@@ -1030,6 +1122,7 @@
         (xan-let-ok ((br (xan-mod-rw-expr-list rest cur-mod ldefs ltyps impenv mods bnd nil)))
           (cons t (xan-rev-append acc br)))))))
 
+;; Flatten one top-level or module-body declaration (def, struct, data, law) into qualified top-level form.
 (def xan-mod-rw-form (f cur-mod ldefs ltyps impenv mods)
   (if (or (not (pairp f)) (not (xan-proper-list-p f)) (not (symbolp (car f))))
     (cons t (list f))
@@ -1097,6 +1190,7 @@
          (xan-let-ok ((er (xan-mod-rw-expr f cur-mod ldefs ltyps impenv mods (map))))
            (cons t (list er))))))))
 
+;; Flatten a list of module or top-level forms into a single flat form stream.
 (def xan-mod-rw-form-list (fs cur-mod ldefs ltyps impenv mods acc)
   (if (null fs)
     (cons t (reverse acc))
@@ -1104,6 +1198,7 @@
       (xan-mod-rw-form-list (cdr fs) cur-mod ldefs ltyps impenv mods
         (xan-rev-append r acc)))))
 
+;; Collect and scan all module declarations, top-level imports, and top-level forms before flattening.
 (def xan-mod-collect-all (forms mods mod-order top-imps top-forms)
   (if (null forms)
     (cons t (vec mods (reverse mod-order) (reverse top-imps) (reverse top-forms)))
@@ -1133,12 +1228,14 @@
         (t
          (xan-mod-collect-all (cdr forms) mods mod-order top-imps (cons f top-forms)))))))
 
+;; Run DFS cycle detection across all declared modules to reject circular imports.
 (def xan-mod-check-cycles (morder mods visited)
   (if (null morder)
     (cons t nil)
     (xan-let-ok ((r (xan-mod-cycle-dfs (car morder) mods (map) visited)))
       (xan-mod-check-cycles (cdr morder) mods r))))
 
+;; Flatten every module's body in declaration order using its resolved import environment.
 (def xan-mod-flatten-mods (morder mods acc)
   (if (null morder)
     (cons t (reverse acc))
@@ -1148,6 +1245,7 @@
                    (fr (xan-mod-rw-form-list (at minfo 6) mn (at minfo 1) (at minfo 2) ier mods nil)))
         (xan-mod-flatten-mods (cdr morder) mods (xan-rev-append fr acc))))))
 
+;; Validate exports, imports, and acyclic module dependencies and flatten all modules into top-level forms.
 (def xan-flatten-modules (forms)
   (if (not (xan-mod-has-forms-p forms))
     (cons t forms)
@@ -1163,6 +1261,7 @@
             (cons t (xan-append-fast mr tfr))))))))
 
 ;; Built-in ->> (thread-last) macro expansion (hygienic, runs after module flattening)
+;; Reject special forms, keywords, and booleans as step heads inside ->> pipelines.
 (def xan-thread-bad-head-p (hn)
   (or (equal hn "quote") (equal hn "__xa_vec_lit") (equal hn "__xan_float")
       (equal hn "if") (equal hn "cond") (equal hn "case") (equal hn "match")
@@ -1178,6 +1277,7 @@
       (equal hn "law") (equal hn "bidi-law") (equal hn "verify-theorem")
       (equal hn "nil") (equal hn "t")))
 
+;; Fast-path scan checking whether any form in the AST mentions the ->> thread-last macro.
 (def xan-has-thread-loop (stk)
   (if (null stk)
     nil
@@ -1191,6 +1291,7 @@
          (xan-has-thread-loop (cons (xan-vec-to-list e) rem)))
         (t (xan-has-thread-loop rem))))))
 
+;; Collect all existing lowercase symbol names in the program so ->> generates collision-free __th_N binders.
 (def xan-thread-used-loop (stk used)
   (if (null stk)
     used
@@ -1206,12 +1307,14 @@
         (t
          (xan-thread-used-loop rem used))))))
 
+;; Allocate the next fresh hygienic __th_N temporary symbol not present in the source AST.
 (def xan-thread-fresh (n used)
   (let ((nm (cat "__th_" (str n))))
     (if (has used nm)
       (xan-thread-fresh (fx+ n 1) used)
       (values (sym nm) (fx+ n 1) (put used nm t)))))
 
+;; Thread a temporary variable into the final argument position of one ->> pipeline step.
 (def xan-thread-apply-step (st tsym)
   (cond
     ((symbolp st)
@@ -1226,6 +1329,7 @@
          (xan-err-cat "Invalid ->> step: " (format-sexp st)))))
     (t (xan-err-cat "Invalid ->> step: " (format-sexp st)))))
 
+;; Lower a multi-step ->> pipeline into a sequential let* binding chain.
 (def xan-thread-build-letstar (steps prev-sym n used acc)
   (let ((ar (xan-thread-apply-step (car steps) prev-sym)))
     (cond
@@ -1236,11 +1340,13 @@
        (bind (nsym n1 u1) (xan-thread-fresh n used)
          (xan-thread-build-letstar (cdr steps) nsym n1 u1 (cons (list nsym (cdr ar)) acc)))))))
 
+;; Extend the lexical binder map across a list of match sub-patterns during ->> expansion.
 (def xan-thread-pat-bind-list (ps bnd)
   (if (null ps)
     bnd
     (xan-thread-pat-bind-list (cdr ps) (xan-thread-pat-bind (car ps) bnd))))
 
+;; Record variables bound by a match pattern so shadowed ->> calls are rejected as hygiene errors.
 (def xan-thread-pat-bind (pat bnd)
   (cond
     ((symbolp pat)
@@ -1254,6 +1360,7 @@
          (xan-thread-pat-bind-list (cdr pat) bnd))))
     (t bnd)))
 
+;; Hygienically expand ->> pipelines across a list of expressions.
 (def xan-thread-expand-list (xs n used bnd acc)
   (if (null xs)
     (values t (reverse acc) n used)
@@ -1262,6 +1369,7 @@
         (values nil v n1 u1)
         (xan-thread-expand-list (cdr xs) n1 u1 bnd (cons v acc))))))
 
+;; Expand ->> in let/let*/par-let binding RHSes while tracking shadowed local binders.
 (def xan-thread-expand-bnds (bnds n used eval-bnd body-bnd seq-p acc)
   (if (null bnds)
     (values t (reverse acc) n used body-bnd)
@@ -1275,6 +1383,7 @@
               (xan-thread-expand-bnds (cdr bnds) n1 u1 neval nbnd seq-p (cons (list (car b) rv) acc)))))
         (xan-thread-expand-bnds (cdr bnds) n used eval-bnd body-bnd seq-p (cons b acc))))))
 
+;; Expand ->> pipelines inside cond clause tests and bodies.
 (def xan-thread-expand-cond (cls n used bnd acc)
   (if (null cls)
     (values t (reverse acc) n used)
@@ -1286,6 +1395,7 @@
             (xan-thread-expand-cond (cdr cls) n1 u1 bnd (cons cl2 acc))))
         (xan-thread-expand-cond (cdr cls) n used bnd (cons cl acc))))))
 
+;; Expand ->> pipelines inside case branch bodies while keeping literal keys intact.
 (def xan-thread-expand-case (cls n used bnd acc)
   (if (null cls)
     (values t (reverse acc) n used)
@@ -1297,6 +1407,7 @@
             (xan-thread-expand-case (cdr cls) n1 u1 bnd (cons (cons (car cl) b2) acc))))
         (xan-thread-expand-case (cdr cls) n used bnd (cons cl acc))))))
 
+;; Expand ->> pipelines inside match :when guards and bodies with pattern variables shadowed.
 (def xan-thread-expand-match (cls n used bnd acc)
   (if (null cls)
     (values t (reverse acc) n used)
@@ -1320,6 +1431,7 @@
                 (xan-thread-expand-match (cdr cls) n1 u1 bnd (cons (cons pat b2) acc))))))
         (xan-thread-expand-match (cdr cls) n used bnd (cons cl acc))))))
 
+;; Hygienically expand ->> pipelines within an expression, enforcing syntax and shadowing rules.
 (def xan-thread-expand-expr (expr n used bnd)
   (cond
     ((not (pairp expr)) (values t expr n used))
@@ -1406,6 +1518,7 @@
               (values nil a2 n1 u1)
               (values t (cons hd a2) n1 u1)))))))))
 
+;; Expand ->> pipelines inside inline parameter refinement predicates while binding parameter names.
 (def xan-thread-expand-params (ps n used bnd acc)
   (if (null ps)
     (values t (reverse acc) n used bnd)
@@ -1424,6 +1537,7 @@
         (t
          (xan-thread-expand-params (cdr ps) n used bnd (cons p acc)))))))
 
+;; Expand ->> pipelines in return refinements, contract clauses, and function body expressions.
 (def xan-thread-expand-rest (rest n used bnd)
   (cond
     ((and (pairp rest) (xan-arrow-sym-p (car rest)) (pairp (cdr rest)) (pairp (cddr rest)))
@@ -1456,6 +1570,7 @@
          (values t (cons (car rest) b2) n1 u1))))
     (t (xan-thread-expand-list rest n used bnd nil))))
 
+;; Expand ->> pipelines across all top-level definitions, laws, and expressions.
 (def xan-thread-expand-top-loop (forms n used acc)
   (if (null forms)
     (cons t (reverse acc))
@@ -1496,6 +1611,7 @@
          (cons nil "Malformed ->>: improper argument list"))
         (t (xan-thread-expand-top-loop (cdr forms) n used (cons f acc)))))))
 
+;; Hygienically desugar all ->> thread-last forms across a flattened program.
 (def xan-expand-thread-forms (forms)
   (if (not (xan-has-thread-loop (list forms)))
     (cons t forms)
@@ -1513,6 +1629,7 @@
       (and (fx> (len s) 1) (xan-bang-base-p (sub s 1 (len s))))
       t)))
 
+;; Validate that every type argument in a parameterized type list is a well-formed type expression.
 (def xan-type-expr-list-p (xs tmap tparams)
   (cond
     ((null xs) t)
@@ -1521,6 +1638,7 @@
           (xan-type-expr-list-p (cdr xs) tmap tparams)))
     (t nil)))
 
+;; Check whether a syntactic type expression is well-formed against primitive types, type arities, and type params.
 (def xan-type-expr-p (expr tmap tparams)
   (cond
     ((symbolp expr)
@@ -1561,6 +1679,7 @@
 ;; 'int | 'float | 'bool | 'str | 'sym | 'i64vec | 'i32vec | 'u8vec | 'f32vec | 'f64vec
 ;; | 'vec | 'map | 'list | (cons 'list elem-k) | (cons 'struct (cons sname args))
 ;; | (cons 'data (cons dname args)) | 'any
+;; Canonicalize a list of type argument expressions into internal semantic kinds.
 (def xan-type-kind-list (xs smap dmap tp-bind acc)
   (if (null xs)
     (cons t (reverse acc))
@@ -1569,6 +1688,7 @@
         (cons nil nil)
         (xan-type-kind-list (cdr xs) smap dmap tp-bind (cons k acc))))))
 
+;; Canonicalize a validated syntactic type expression into the verifier's internal kind representation.
 (def xan-type-kind (expr smap dmap tp-bind)
   (cond
     ((null expr) nil)
@@ -1620,9 +1740,11 @@
            (t nil)))))
     (t nil)))
 
+;; Return true if a semantic kind represents any list type ('list, 'empty-list, or (list . elem)).
 (def xan-list-kind-p (k)
   (or (eq k 'list) (eq k 'empty-list) (and (pairp k) (eq (car k) 'list))))
 
+;; Check strict semantic kind compatibility (rejecting 'any, allowing 'empty-list for any list kind).
 (def xan-kind-compat-p (actual expected)
   (cond
     ((or (eq expected 'any) (eq actual 'any)) nil) ;; strict: require exact types in verified code
@@ -1654,6 +1776,7 @@
                    (xan-collect-type-arities (cdr forms) (put tmap tn ar))))))))
         (xan-collect-type-arities (cdr forms) tmap)))))
 
+;; Verify that a list of binder/parameter/type-param symbols contains only valid, non-duplicate identifiers.
 (def xan-check-unique-syms (syms seen ctx)
   (if (null syms)
     (cons t nil)
@@ -1666,6 +1789,7 @@
         (t
          (xan-check-unique-syms (cdr syms) (put seen s t) ctx))))))
 
+;; Parse and validate (name type) field specifications for a struct or ADT variant.
 (def xan-parse-field-specs (fs tmap tp-set ctx seen acc)
   (if (null fs)
     (cons t (reverse acc))
@@ -1684,6 +1808,7 @@
              (xan-parse-field-specs (cdr fs) tmap tp-set ctx (put seen fnm t)
                (cons (cons fnm fty) acc)))))))))
 
+;; Parse ADT variant declarations, checking uniqueness, builtin shadowing, and field types.
 (def xan-parse-data-variants (dname vs tmap tp-set vmap acc)
   (if (null vs)
     (cons t (cons (reverse acc) vmap))
@@ -1724,16 +1849,19 @@
        (xan-type-struct-refs-list (cdr ty) smap acc1)))
     (t acc)))
 
+;; Collect struct names referenced across a list of type expressions for cycle detection.
 (def xan-type-struct-refs-list (xs smap acc)
   (if (null xs)
     acc
     (xan-type-struct-refs-list (cdr xs) smap (xan-type-struct-refs (car xs) smap acc))))
 
+;; Collect all struct names referenced in a struct's field types.
 (def xan-struct-fields-refs (fields smap acc)
   (if (null fields)
     acc
     (xan-struct-fields-refs (cdr fields) smap (xan-type-struct-refs (cdr (car fields)) smap acc))))
 
+;; DFS cycle detector rejecting mutually recursive or self-referential struct definitions.
 (def xan-check-struct-cycle-dfs (sn smap visiting visited)
   (cond
     ((has visiting sn) (cons nil (cat "Cyclic struct definition involving '" (str sn) "'")))
@@ -1743,12 +1871,14 @@
             (refs (xan-struct-fields-refs (at srec 1) smap nil)))
        (xan-check-struct-cycle-refs refs smap (put visiting sn t) visited sn)))))
 
+;; Traverse outgoing struct-type reference edges during struct cycle DFS.
 (def xan-check-struct-cycle-refs (refs smap visiting visited cur)
   (if (null refs)
     (cons t (put visited cur t))
     (xan-let-ok ((r (xan-check-struct-cycle-dfs (car refs) smap visiting visited)))
       (xan-check-struct-cycle-refs (cdr refs) smap visiting r cur))))
 
+;; Verify that no struct definition in the program participates in a value-type cycle.
 (def xan-check-all-struct-cycles (snames smap visited)
   (if (null snames)
     (cons t nil)
@@ -1849,6 +1979,7 @@
 
 ;; Collect all declarations: structs, datas, defuns, laws
 ;; Returns (cons t (vec smap snames dmap vmap defuns dmap-fns laws effects allowed))
+;; Generate module-flattened constructor aliases (mod__make-S) when a struct name contains '__'.
 (def xan-struct-make-syms-loop (nstr i n acc)
   (cond
     ((fx>= (fx+ i 1) n) acc)
@@ -1857,11 +1988,13 @@
        (xan-struct-make-syms-loop nstr (fx+ i 1) n (cons cand acc))))
     (t (xan-struct-make-syms-loop nstr (fx+ i 1) n acc))))
 
+;; Return all valid make-S constructor symbol spellings for a struct (plain and module-flattened).
 (def xan-struct-make-syms (sn)
   (let* ((nstr (string-downcase (str sn)))
          (mk1 (sym (cat "make-" nstr))))
     (cons mk1 (xan-struct-make-syms-loop nstr 0 (len nstr) nil))))
 
+;; Collect generated accessor (S-f) and functional updater (S-with-f) symbols for a struct's fields.
 (def xan-struct-field-op-syms (nstr fields acc)
   (if (null fields)
     (reverse acc)
@@ -1869,18 +2002,21 @@
       (xan-struct-field-op-syms nstr (cdr fields)
         (cons (sym (cat nstr "-with-" fn)) (cons (sym (cat nstr "-" fn)) acc))))))
 
+;; Collect all auto-generated predicate, constructor, accessor, and updater symbols for a struct.
 (def xan-struct-op-syms (sn fields)
   (let* ((nstr (string-downcase (str sn)))
          (mks (xan-struct-make-syms sn))
          (pr (sym (cat nstr "-p"))))
     (xan-append-fast (cons pr mks) (xan-struct-field-op-syms nstr fields nil))))
 
+;; Collect generated field accessor (V-f) symbols for one ADT variant.
 (def xan-data-var-field-op-syms (vstr fspecs acc)
   (if (null fspecs)
     (reverse acc)
     (let ((fn (string-downcase (str (car (car fspecs))))))
       (xan-data-var-field-op-syms vstr (cdr fspecs) (cons (sym (cat vstr "-" fn)) acc)))))
 
+;; Collect constructor, predicate, and field-accessor symbols for all variants of an ADT.
 (def xan-data-var-op-syms (vars acc)
   (if (null vars)
     acc
@@ -1891,10 +2027,12 @@
       (xan-data-var-op-syms (cdr vars)
         (xan-append-fast acc (cons vn (cons (sym (cat vstr "-p")) fops)))))))
 
+;; Collect all auto-generated predicate, constructor, and accessor symbols for a data declaration.
 (def xan-data-op-syms (dname vars)
   (cons (sym (cat (string-downcase (str dname)) "-p"))
         (xan-data-var-op-syms vars nil)))
 
+;; Reserve generated struct/ADT operator symbols, failing closed on builtin or user-definition collisions.
 (def xan-claim-op-syms (ops used allowed ctx)
   (if (null ops)
     (cons t (cons used allowed))
@@ -1907,6 +2045,7 @@
         (t
          (xan-claim-op-syms (cdr ops) (put used op t) (put allowed op t) ctx))))))
 
+;; Collect and validate all top-level struct, data, defun, and law declarations and check struct acyclicity.
 (def xan-collect-decls (forms tmap smap snames dmap vmap defuns fnmap laws effects allowed used)
   (if (null forms)
     (xan-let-ok ((cr (xan-check-all-struct-cycles (reverse snames) smap (map))))
@@ -1981,6 +2120,7 @@
              (cons nil (cat "Unsupported top-level form (" (str hd) ") in verified program")))))))))
 
 ;; Static Purity + Lexical Shadowing + Duplicate Binder + Match Exhaustiveness Auditor
+;; Validate match pattern structure, arities, and (or ...) branch consistency while detecting duplicate binders.
 (def xan-pat-collect-vars (pat vmap smap seen ctx)
   (cond
     ((or (null pat) (eq pat t) (numberp pat) (stringp pat))
@@ -2020,18 +2160,21 @@
           (cons nil (cat "Match error: unknown pattern constructor '" (str hd) "' in " ctx))))))
     (t (xan-err-cat "Match error: invalid pattern in " ctx))))
 
+;; Validate a sequence of nested match sub-patterns while accumulating bound variables.
 (def xan-pat-collect-vars-list (ps vmap smap seen ctx)
   (if (null ps)
     (cons t seen)
     (xan-let-ok ((r (xan-pat-collect-vars (car ps) vmap smap seen ctx)))
       (xan-pat-collect-vars-list (cdr ps) vmap smap r ctx))))
 
+;; Check that every symbol in a key list is present in a comparison map.
 (def xan-map-same-keys-loop (ks m2)
   (cond
     ((null ks) t)
     ((has m2 (car ks)) (xan-map-same-keys-loop (cdr ks) m2))
     (t nil)))
 
+;; Extract the list of variables bound by a match pattern (excluding wildcards, literals, and nullary ADTs).
 (def xan-pat-var-list (pat vmap acc)
   (cond
     ((or (null pat) (eq pat t) (numberp pat) (stringp pat)) acc)
@@ -2049,11 +2192,13 @@
        (t (xan-pat-var-list-loop (cdr pat) vmap acc))))
     (t acc)))
 
+;; Collect pattern-bound variables across a list of sub-patterns.
 (def xan-pat-var-list-loop (ps vmap acc)
   (if (null ps)
     acc
     (xan-pat-var-list-loop (cdr ps) vmap (xan-pat-var-list (car ps) vmap acc))))
 
+;; Verify that every branch of an (or ...) pattern binds the exact same set of pattern variables.
 (def xan-pat-check-or-alts (alts vmap smap outer-seen ctx ref-info)
   (if (null alts)
     (cons t (if (null ref-info) outer-seen (cdr ref-info)))
@@ -2069,6 +2214,7 @@
               (xan-pat-check-or-alts (cdr alts) vmap smap outer-seen ctx ref-info)
               (cons nil (cat "Match error: (or ...) alternatives bind different variables in " ctx)))))))))
 
+;; Return true if a match pattern always succeeds (wildcard, else, or non-nullary-ADT variable).
 (def xan-pat-irrefutable-p (pat vmap)
   (cond
     ((or (eq pat '_) (eq pat 'else)) t)
@@ -2076,6 +2222,7 @@
      (not (and (has vmap pat) (null (at (get vmap pat) 2)))))
     (t nil)))
 
+;; Return the owning ADT name if a pattern matches a declared ADT constructor, else nil.
 (def xan-pat-adt-type (pat vmap)
   (cond
     ((and (symbolp pat) (has vmap pat) (null (at (get vmap pat) 2)))
@@ -2084,6 +2231,7 @@
      (at (get vmap (car pat)) 0))
     (t nil)))
 
+;; Return the constructor name if a pattern unconditionally covers that variant (nullary or all-irrefutable subpats).
 (def xan-pat-top-ctor-covered (pat vmap)
   (cond
     ((and (symbolp pat) (has vmap pat) (null (at (get vmap pat) 2))) pat)
@@ -2091,21 +2239,25 @@
      (if (xan-all-irref-pats-p (cdr pat) vmap) (car pat) nil))
     (t nil)))
 
+;; Check that every sub-pattern in a constructor pattern is irrefutable.
 (def xan-all-irref-pats-p (ps vmap)
   (if (null ps)
     t
     (and (xan-pat-irrefutable-p (car ps) vmap) (xan-all-irref-pats-p (cdr ps) vmap))))
 
+;; Flatten nested (or ...) match patterns into individual (pat has-guard from-or) coverage items.
 (def xan-expand-or-items (pat hasg from-or acc)
   (if (and (pairp pat) (xan-proper-list-p pat) (eq (car pat) 'or))
     (xan-expand-or-alts (cdr pat) hasg acc)
     (cons (vec pat hasg from-or) acc)))
 
+;; Flatten each alternative of an (or ...) pattern into the coverage item list.
 (def xan-expand-or-alts (alts hasg acc)
   (if (null alts)
     acc
     (xan-expand-or-alts (cdr alts) hasg (xan-expand-or-items (car alts) hasg t acc))))
 
+;; Expand all clauses of a match expression into a flat list of coverage items for exhaustiveness checking.
 (def xan-expand-match-clauses (cls acc)
   (if (null cls)
     (cons t (reverse acc))
@@ -2115,6 +2267,7 @@
         (xan-expand-match-clauses (cdr cls)
           (xan-expand-or-items (at sr 1) (at sr 2) nil acc))))))
 
+;; Return true if every variant of an ADT is present in the covered-variant map.
 (def xan-all-variants-cov-p (vlist cov-map)
   (cond
     ((null vlist) t)
@@ -2122,12 +2275,14 @@
      (xan-all-variants-cov-p (cdr vlist) cov-map))
     (t nil)))
 
+;; Return true if any pattern item in a match expression references an ADT constructor.
 (def xan-items-has-adt-p (items vmap)
   (cond
     ((null items) nil)
     ((not (null (xan-pat-adt-type (at (car items) 0) vmap))) t)
     (t (xan-items-has-adt-p (cdr items) vmap))))
 
+;; Classify a literal match pattern as 'bool_true (t/'t), 'bool_false (nil/'nil), or nil.
 (def xan-pat-bool-lit (pat)
   (cond
     ((eq pat t) 'bool_true)
@@ -2139,6 +2294,7 @@
     (t nil)))
 
 ;; Recursive nested-ADT exhaustiveness checker over unguarded pattern matrix
+;; Filter expanded match coverage items down to unguarded patterns for nested-ADT exhaustiveness analysis.
 (def xan-unguarded-pats (items acc)
   (if (null items)
     (reverse acc)
@@ -2147,6 +2303,7 @@
         (xan-unguarded-pats (cdr items) acc)
         (xan-unguarded-pats (cdr items) (cons (at it 0) acc))))))
 
+;; Recursively verify whether a column of unguarded patterns exhausts an ADT (up to nesting depth 12).
 (def xan-pat-list-exhaustive-p (pats dmap vmap depth)
   (cond
     ((or (fx> depth 12) (null pats)) nil)
@@ -2157,6 +2314,7 @@
          nil
          (xan-all-variants-nested-cov-p (at (get dmap dname) 1) pats dmap vmap depth))))))
 
+;; Return true if any pattern in a column is irrefutable (or top-level t wildcard).
 (def xan-any-irref-in-pats-p (pats vmap allow-t-wild)
   (if (null pats)
     nil
@@ -2165,12 +2323,14 @@
         t
         (xan-any-irref-in-pats-p (cdr pats) vmap allow-t-wild)))))
 
+;; Find the first ADT type referenced in a pattern column to split nested exhaustiveness by constructor.
 (def xan-first-adt-in-pats (pats vmap)
   (if (null pats)
     nil
     (let ((a (xan-pat-adt-type (car pats) vmap)))
       (if (not (null a)) a (xan-first-adt-in-pats (cdr pats) vmap)))))
 
+;; Specialize a pattern column to the sub-pattern rows matching one ADT variant constructor.
 (def xan-collect-ctor-subpats (vn nf pats acc)
   (if (null pats)
     (reverse acc)
@@ -2181,6 +2341,7 @@
          (xan-collect-ctor-subpats vn nf (cdr pats) (cons (cdr p) acc)))
         (t (xan-collect-ctor-subpats vn nf (cdr pats) acc))))))
 
+;; Check whether specialized sub-pattern rows for one ADT constructor are exhaustive.
 (def xan-subpat-rows-exhaustive-p (rows dmap vmap depth)
   (cond
     ((null rows) nil)
@@ -2193,15 +2354,18 @@
     ;; Multi-field: require some row with all irrefutable fields
     (t (xan-any-all-irref-row-p rows vmap))))
 
+;; Extract the first element from each sub-pattern row for single-field nested ADT recursion.
 (def xan-map-car (xs acc)
   (if (null xs) (reverse acc) (xan-map-car (cdr xs) (cons (car (car xs)) acc))))
 
+;; Check whether at least one multi-field constructor row has exclusively irrefutable field patterns.
 (def xan-any-all-irref-row-p (rows vmap)
   (cond
     ((null rows) nil)
     ((xan-all-irref-pats-p (car rows) vmap) t)
     (t (xan-any-all-irref-row-p (cdr rows) vmap))))
 
+;; Verify that every variant of an ADT has exhaustive specialized sub-pattern rows.
 (def xan-all-variants-nested-cov-p (vlist pats dmap vmap depth)
   (if (null vlist)
     t
@@ -2213,9 +2377,11 @@
         (xan-all-variants-nested-cov-p (cdr vlist) pats dmap vmap depth)
         nil))))
 
+;; Entrypoint for static match exhaustiveness auditing over ADT, Bool, and guarded match arms.
 (def xan-check-match-exhaust (items has-adt cov-wild ung-bt ung-bf saw-guard prev-cov adt-ty mixed-adt ung-adts only-bool dmap vmap ctx)
   (xan-check-match-exhaust-loop items items has-adt cov-wild ung-bt ung-bf saw-guard prev-cov adt-ty mixed-adt ung-adts only-bool dmap vmap ctx))
 
+;; Walk expanded match items enforcing guard fallbacks, forbidding t/else in (or ...), and checking ADT/Bool coverage.
 (def xan-check-match-exhaust-loop (all-items items has-adt cov-wild ung-bt ung-bf saw-guard prev-cov adt-ty mixed-adt ung-adts only-bool dmap vmap ctx)
   (if (null items)
     (let* ((adt-cov (and (not (null adt-ty)) (not mixed-adt) (has dmap adt-ty)
@@ -2261,6 +2427,7 @@
                 saw-guard now-prev nadt nmixed nuadts nb dmap vmap ctx))))))))
 
 ;; Pure expression auditor: purity, value leaks, binder uniqueness, builtin head shadow, match exhaustiveness
+;; Audit let/par-let/let* bindings for purity, well-formedness, and duplicate parallel binders.
 (def xan-audit-let-binds (binds bnd seq-p seen ctx allowed effects dmap smap vmap)
   (cond
     ((null binds) (cons t bnd))
@@ -2280,12 +2447,14 @@
                    (xan-let-ok ((rr (xan-audit-let-binds (cdr binds) bnd nil (put seen nm t) ctx allowed effects dmap smap vmap)))
                      (cons t (put rr nm t)))))))))))))
 
+;; Run the static purity, hygiene, and exhaustiveness audit over every expression in a list.
 (def xan-audit-expr-list (xs bnd ctx allowed effects dmap smap vmap)
   (if (null xs)
     (cons t nil)
     (xan-let-ok ((r (xan-audit-expr (car xs) bnd ctx allowed effects dmap smap vmap)))
       (xan-audit-expr-list (cdr xs) bnd ctx allowed effects dmap smap vmap))))
 
+;; Audit cond clauses, rejecting unbound 'else (Alien cond uses t) and auditing tests/bodies.
 (def xan-audit-cond-clauses (cls bnd ctx allowed effects dmap smap vmap)
   (if (null cls)
     (cons t nil)
@@ -2299,6 +2468,7 @@
          (xan-let-ok ((r (xan-audit-expr-list cl bnd ctx allowed effects dmap smap vmap)))
            (xan-audit-cond-clauses (cdr cls) bnd ctx allowed effects dmap smap vmap)))))))
 
+;; Audit case branch bodies for purity and hygiene.
 (def xan-audit-case-clauses (cls bnd ctx allowed effects dmap smap vmap)
   (if (null cls)
     (cons t nil)
@@ -2308,6 +2478,7 @@
         (xan-let-ok ((r (xan-audit-expr-list (cdr cl) bnd ctx allowed effects dmap smap vmap)))
           (xan-audit-case-clauses (cdr cls) bnd ctx allowed effects dmap smap vmap))))))
 
+;; Audit match clause patterns, :when guards, and bodies with pattern variables in scope.
 (def xan-audit-match-clauses (cls bnd ctx allowed effects dmap smap vmap)
   (if (null cls)
     (cons t nil)
@@ -2323,6 +2494,7 @@
                          (br (xan-audit-expr-list (at sr 4) abnd ctx allowed effects dmap smap vmap)))
               (xan-audit-match-clauses (cdr cls) bnd ctx allowed effects dmap smap vmap))))))))
 
+;; Static purity and hygiene auditor rejecting impure ops, effectful/special value leaks, local-var calls, and non-exhaustive matches.
 (def xan-audit-expr (expr bnd ctx allowed effects dmap smap vmap)
   (cond
     ((vecp expr) (cons t nil))
@@ -2391,6 +2563,7 @@
           (cons nil (cat "Purity/verification error in " ctx ": disallowed or unknown op (" (str hd) " ...)"))))))))
 
 ;; Call Graph & Recursion / Mutual-Cycle Analysis
+;; Collect user-defined function calls within an expression for call-graph and recursion analysis.
 (def xan-collect-calls-expr (expr fnmap bnd acc)
   (cond
     ((not (pairp expr)) acc)
@@ -2418,9 +2591,11 @@
           (let ((a1 (if (and (symbolp hd) (not (has bnd hd)) (has fnmap hd)) (cons hd acc) acc)))
             (xan-collect-calls-list (cdr expr) fnmap bnd a1))))))))
 
+;; Add all variable names from a let binding list into the lexical shadow map during call collection.
 (def xan-bind-let-names (bs bnd)
   (if (null bs) bnd (xan-bind-let-names (cdr bs) (put bnd (car (car bs)) t))))
 
+;; Collect user function calls inside let/let*/par-let binding RHS expressions.
 (def xan-collect-calls-binds (bs fnmap bnd seq-p acc)
   (if (null bs)
     acc
@@ -2429,15 +2604,19 @@
            (nb (if seq-p (put bnd (car b) t) bnd)))
       (xan-collect-calls-binds (cdr bs) fnmap nb seq-p a1))))
 
+;; Collect user function calls across a list of expressions.
 (def xan-collect-calls-list (xs fnmap bnd acc)
   (if (null xs) acc (xan-collect-calls-list (cdr xs) fnmap bnd (xan-collect-calls-expr (car xs) fnmap bnd acc))))
 
+;; Collect user function calls across all cond clause tests and bodies.
 (def xan-collect-calls-cond (cls fnmap bnd acc)
   (if (null cls) acc (xan-collect-calls-cond (cdr cls) fnmap bnd (xan-collect-calls-list (car cls) fnmap bnd acc))))
 
+;; Collect user function calls across all case branch bodies.
 (def xan-collect-calls-case (cls fnmap bnd acc)
   (if (null cls) acc (xan-collect-calls-case (cdr cls) fnmap bnd (xan-collect-calls-list (cdr (car cls)) fnmap bnd acc))))
 
+;; Collect user function calls across match :when guards and bodies.
 (def xan-collect-calls-match (cls fnmap bnd acc)
   (if (null cls)
     acc
@@ -2446,6 +2625,7 @@
         (xan-collect-calls-list (at sr 4) fnmap bnd)
         (xan-collect-calls-match (cdr cls) fnmap bnd)))))
 
+;; Deduplicate a list of callee symbols while preserving order.
 (def xan-dedup-syms (xs seen acc)
   (cond
     ((null xs) (reverse acc))
@@ -2481,6 +2661,7 @@
     (xan-cg-trim-roots (cdr candidates) preorder)
     candidates))
 
+;; Pop an entire multi-node SCC off Gabow's active stack and classify every member as 'mutual.
 (def xan-cg-close (active root seen)
   (let* ((fn (caar active))
          (rest (cdr active))
@@ -2489,6 +2670,7 @@
       (cons rest new-seen)
       (xan-cg-close rest root new-seen))))
 
+;; Skip Gabow DFS when a function's outgoing edges all point to leaf functions with no outgoing edges.
 (def xan-cg-nonterminal-edge-p (edges cg)
   (and (not (null edges))
        (or (has cg (car edges))
@@ -2530,6 +2712,7 @@
          (t
           (xan-cg-scan rest cg seen active candidates preorder)))))))
 
+;; Launch Gabow's path-based SCC scan from one unvisited call-graph root function.
 (def xan-cg-scan-root (fn outgoing cg seen)
   (if (not (xan-cg-nonterminal-edge-p outgoing cg))
     seen
@@ -2561,13 +2744,17 @@
 ;; Canonical linear form: (cons c0 coeffs) representing c0 + sum(c_i * x_{v_i}) <= 0
 ;; where coeffs is strictly ascending by var-id v_i and every c_i != 0.
 
+;; Construct a constant linear inequality k <= 0 with empty variable terms.
 (def xan-lin-const (k) (cons k nil))
 
+;; Construct the unit linear expression 1 * x_v <= 0.
 (def xan-lin-var (v) (cons 0 (list (cons v 1))))
 
+;; Construct the single-term linear expression c * x_v <= 0 (or 0 <= 0 when c = 0).
 (def xan-lin-var-c (v c)
   (if (= c 0) (cons 0 nil) (cons 0 (list (cons v c)))))
 
+;; Scale every sparse (var . coeff) term by an exact BigInt weight, dropping zeroed terms.
 (def xan-lin-scale-coeffs (cs w acc)
   (if (null cs)
     (reverse acc)
@@ -2577,11 +2764,13 @@
         (xan-lin-scale-coeffs (cdr cs) w acc)
         (xan-lin-scale-coeffs (cdr cs) w (cons (cons (car p) nc) acc))))))
 
+;; Multiply a canonical linear inequality by an exact BigInt scalar.
 (def xan-lin-scale (lin w)
   (if (= w 0)
     (cons 0 nil)
     (cons (* (car lin) w) (xan-lin-scale-coeffs (cdr lin) w nil))))
 
+;; Merge two ascending sparse variable-coefficient lists by exact BigInt addition, cancelling zeroes.
 (def xan-lin-merge-coeffs (a b acc)
   (cond
     ((null a) (xan-rev-append acc b))
@@ -2600,20 +2789,26 @@
               (xan-lin-merge-coeffs (cdr a) (cdr b) acc)
               (xan-lin-merge-coeffs (cdr a) (cdr b) (cons (cons va sc) acc))))))))))
 
+;; Add two canonical linear inequalities using exact BigInt arithmetic.
 (def xan-lin-add (l1 l2)
   (cons (+ (car l1) (car l2))
         (xan-lin-merge-coeffs (cdr l1) (cdr l2) nil)))
 
+;; Negate a canonical linear form (multiplying constant and all coefficients by -1).
 (def xan-lin-neg (l) (xan-lin-scale l -1))
 
+;; Subtract two canonical linear forms (l1 - l2) in exact BigInt arithmetic.
 (def xan-lin-sub (l1 l2) (xan-lin-add l1 (xan-lin-neg l2)))
 
+;; Return true if a canonical linear inequality is a constant contradiction (c0 <= 0 with c0 > 0).
 (def xan-lin-is-contra-p (l)
   (and (null (cdr l)) (> (car l) 0)))
 
+;; Return true if a canonical linear inequality is a trivial tautology (c0 <= 0 with c0 <= 0).
 (def xan-lin-is-taut-p (l)
   (and (null (cdr l)) (<= (car l) 0)))
 
+;; Look up the exact BigInt coefficient of a variable in an ascending sparse coefficient list.
 (def xan-lin-coeff (cs v)
   (if (null cs)
     0
@@ -2623,6 +2818,7 @@
         ((> (car p) v) 0)
         (t (xan-lin-coeff (cdr cs) v))))))
 
+;; Compute the GCD across all variable coefficients of a linear inequality for Chvatal-Gomory tightening.
 (def xan-lin-coeffs-gcd (cs g)
   (if (null cs)
     g
@@ -2631,12 +2827,14 @@
         1
         (xan-lin-coeffs-gcd (cdr cs) ng)))))
 
+;; Verify that a positive divisor d evenly divides every variable coefficient of a linear form.
 (def xan-lin-all-div-p (cs d)
   (cond
     ((null cs) t)
     ((= (mod (cdr (car cs)) d) 0) (xan-lin-all-div-p (cdr cs) d))
     (t nil)))
 
+;; Divide every variable coefficient by an exact common divisor d.
 (def xan-lin-div-coeffs (cs d acc)
   (if (null cs)
     (reverse acc)
@@ -2651,6 +2849,7 @@
           (xan-lin-div-coeffs (cdr l) d nil))))
 
 ;; Check structural validity of linear form against terms table (all vars must be int terms)
+;; Look up the semantic kind of a term ID in the terms table (mul/fdiv/fmod are always 'int).
 (def xan-term-kind (v terms)
   (if (or (not (numberp v)) (not (has terms v)))
     nil
@@ -2662,9 +2861,11 @@
         ((eq tag 'app) (at d 3))
         (t nil)))))
 
+;; Return true if a term ID denotes an integer-typed symbolic term.
 (def xan-term-is-int-p (v terms)
   (eq (xan-term-kind v terms) 'int))
 
+;; Kernel check verifying sparse coefficients are strictly ascending, non-zero, and reference int terms.
 (def xan-lin-valid-coeffs-p (cs prev terms)
   (cond
     ((null cs) t)
@@ -2678,6 +2879,7 @@
          nil
          (xan-lin-valid-coeffs-p (cdr cs) (car p) terms))))))
 
+;; Kernel check verifying a linear inequality is canonically well-formed over integer terms.
 (def xan-lin-valid-p (l terms)
   (and (pairp l) (numberp (car l))
        (xan-lin-valid-coeffs-p (cdr l) nil terms)))
@@ -2687,6 +2889,7 @@
 ;; Pure lex monomial order on exponent vectors: GUARANTEED multiplicative monotonicity (m1 < m2 => m*m1 < m*m2)!
 ;; Poly: strictly ascending (by mono-cmp) alist of (mono . coeff), coeff != 0
 
+;; Pure lexicographic order on sparse monomials (guarantees multiplicative monotonicity over Z[x]).
 (def xan-mono-cmp (m1 m2)
   (cond
     ((and (null m1) (null m2)) 0)
@@ -2704,6 +2907,7 @@
          ((> e1 e2) 1)
          (t (xan-mono-cmp (cdr m1) (cdr m2))))))))
 
+;; Multiply two canonical sparse monomials by adding exponents of shared variables.
 (def xan-mono-mul (m1 m2 acc)
   (cond
     ((null m1) (xan-rev-append acc m2))
@@ -2716,12 +2920,15 @@
          ((> v1 v2) (xan-mono-mul m1 (cdr m2) (cons p2 acc)))
          (t (xan-mono-mul (cdr m1) (cdr m2) (cons (cons v1 (+ (cdr p1) (cdr p2))) acc))))))))
 
+;; Construct a constant multivariate integer polynomial (nil for 0).
 (def xan-poly-const (k)
   (if (= k 0) nil (list (cons nil k))))
 
+;; Construct a single-variable linear polynomial x_v over Z.
 (def xan-poly-var (v)
   (list (cons (list (cons v 1)) 1)))
 
+;; Add two canonical lex-sorted multivariate polynomials over Z, cancelling zero terms.
 (def xan-poly-add (p1 p2 acc)
   (cond
     ((null p1) (xan-rev-append acc p2))
@@ -2739,16 +2946,20 @@
               (xan-poly-add (cdr p1) (cdr p2) acc)
               (xan-poly-add (cdr p1) (cdr p2) (cons (cons (car t1) sc) acc))))))))))
 
+;; Multiply every term of a multivariate polynomial by an exact BigInt scalar.
 (def xan-poly-scale (p k acc)
   (if (or (= k 0) (null p))
     (reverse acc)
     (let ((t0 (car p)))
       (xan-poly-scale (cdr p) k (cons (cons (car t0) (* (cdr t0) k)) acc)))))
 
+;; Negate a multivariate integer polynomial.
 (def xan-poly-neg (p) (xan-poly-scale p -1 nil))
 
+;; Subtract two multivariate integer polynomials (p1 - p2).
 (def xan-poly-sub (p1 p2) (xan-poly-add p1 (xan-poly-neg p2) nil))
 
+;; Multiply a polynomial by a single (monomial, coefficient) term while preserving lex order.
 (def xan-poly-mul-term (m k p acc)
   (if (null p)
     (reverse acc)
@@ -2756,6 +2967,7 @@
       (xan-poly-mul-term m k (cdr p)
         (cons (cons (xan-mono-mul m (car t0) nil) (* k (cdr t0))) acc)))))
 
+;; Accumulate partial term products for multivariate polynomial multiplication.
 (def xan-poly-mul-loop (p1 p2 acc)
   (if (null p1)
     acc
@@ -2763,15 +2975,18 @@
            (prod (xan-poly-mul-term (car t0) (cdr t0) p2 nil)))
       (xan-poly-mul-loop (cdr p1) p2 (xan-poly-add acc prod nil)))))
 
+;; Multiply two canonical multivariate integer polynomials over Z.
 (def xan-poly-mul (p1 p2)
   (if (or (null p1) (null p2))
     nil
     (xan-poly-mul-loop p1 p2 nil)))
 
 ;; Standalone Kernel Check for Pure Ring Polynomial Laws (law / bidi-law / verify-theorem)
+;; Kernel check ensuring a polynomial law variable or let binder is a non-reserved symbol.
 (def xan-k-poly-valid-binder-p (s)
   (and (symbolp s) (not (null s)) (not (eq s t)) (not (xan-reserved-op-p s))))
 
+;; Kernel ring evaluator compiling a pure (+, -, *, let, let*, progn) AST into a canonical polynomial over Z.
 (def xan-k-poly-of-ast (expr env)
   (cond
     ((numberp expr) (cons t (xan-poly-const expr)))
@@ -2816,24 +3031,28 @@
          (t (xan-err-cat "non-polynomial op in law: " (str hd))))))
     (t (cons nil "non-polynomial expr in law"))))
 
+;; Fold n-ary addition into a canonical polynomial in the kernel ring checker.
 (def xan-k-poly-fold-add (args env acc)
   (if (null args)
     (cons t acc)
     (xan-let-ok ((r (xan-k-poly-of-ast (car args) env)))
       (xan-k-poly-fold-add (cdr args) env (xan-poly-add acc r nil)))))
 
+;; Fold n-ary multiplication into a canonical polynomial in the kernel ring checker.
 (def xan-k-poly-fold-mul (args env acc)
   (if (null args)
     (cons t acc)
     (xan-let-ok ((r (xan-k-poly-of-ast (car args) env)))
       (xan-k-poly-fold-mul (cdr args) env (xan-poly-mul acc r)))))
 
+;; Fold left-associative subtraction into a canonical polynomial in the kernel ring checker.
 (def xan-k-poly-fold-sub (args env acc)
   (if (null args)
     (cons t acc)
     (xan-let-ok ((r (xan-k-poly-of-ast (car args) env)))
       (xan-k-poly-fold-sub (cdr args) env (xan-poly-sub acc r)))))
 
+;; Evaluate parallel let/par-let bindings in the kernel ring evaluator while rejecting duplicate binders.
 (def xan-k-poly-eval-par-binds (bs eval-env out-env seen)
   (if (null bs)
     (cons t out-env)
@@ -2847,6 +3066,7 @@
          (xan-let-ok ((vr (xan-k-poly-of-ast (cadr b) eval-env)))
            (xan-k-poly-eval-par-binds (cdr bs) eval-env (put out-env (car b) vr) (put seen (car b) t))))))))
 
+;; Evaluate sequential let* bindings in the kernel ring evaluator.
 (def xan-k-poly-eval-seq-binds (bs env)
   (if (null bs)
     (cons t env)
@@ -2857,12 +3077,14 @@
         (xan-let-ok ((vr (xan-k-poly-of-ast (cadr b) env)))
           (xan-k-poly-eval-seq-binds (cdr bs) (put env (car b) vr)))))))
 
+;; Evaluate a progn/with-arena sequence in the kernel ring evaluator, checking every expression.
 (def xan-k-poly-progn (xs env)
   (if (null (cdr xs))
     (xan-k-poly-of-ast (car xs) env)
     (xan-let-ok ((r (xan-k-poly-of-ast (car xs) env)))
       (xan-k-poly-progn (cdr xs) env))))
 
+;; Map distinct law variables to fresh polynomial indeterminate IDs for kernel ring checking.
 (def xan-k-make-poly-env (vars idx env)
   (cond
     ((null vars) (cons t env))
@@ -2873,6 +3095,7 @@
          (cons nil nil)
          (xan-k-make-poly-env (cdr vars) (fx+ idx 1) (put env v (xan-poly-var idx))))))))
 
+;; Zero-trust kernel check certifying a ring identity (law/bidi-law/verify-theorem) by canonical polynomial equality.
 (def xan-k-check-poly-law (vars lhs rhs)
   (let ((er (xan-k-make-poly-env vars 0 (map))))
     (if (null (car er))
@@ -2887,6 +3110,7 @@
   ;; Given v + c0 + sum_{u != v} c_u x_u = 0, returns poly(-c0 - sum_{u != v} c_u * poly(u))
   (xan-k-poly-lin-loop v cs pmap (xan-poly-const (- 0 c0))))
 
+;; Substitute existing polynomial definitions into the remaining terms of a linear equality RHS.
 (def xan-k-poly-lin-loop (v cs pmap acc)
   (if (null cs)
     acc
@@ -2899,6 +3123,7 @@
                (term (xan-poly-scale pu (- 0 c) nil)))
           (xan-k-poly-lin-loop v (cdr cs) pmap (xan-poly-add acc term nil)))))))
 
+;; Zero-trust kernel replayer verifying acyclic lin-def and mul-def polynomial substitutions against the CG bank.
 (def xan-k-poly-replay-defs (steps bank bank-n terms pmap)
   (if (null steps)
     (cons t pmap)
@@ -2940,6 +3165,7 @@
                        (xan-k-poly-replay-defs (cdr steps) bank bank-n terms (put pmap v pv))))))))))
         (t (cons nil nil))))))
 
+;; Zero-trust kernel check proving v1 = v2 via replayed linear and multiplicative polynomial definitions.
 (def xan-k-check-poly-def-eq (bank bank-n terms v1 v2 def-steps)
   (if (or (not (xan-term-is-int-p v1 terms)) (not (xan-term-is-int-p v2 terms))
           (not (xan-proper-list-p def-steps)))
@@ -2962,9 +3188,11 @@
         t
         (xan-pair-mem-sym-p (cdr xs) a b)))))
 
+;; Return true for exact integer vector kinds (i64vec, i32vec, u8vec), excluding quantizing f32vec.
 (def xan-exact-int-vec-kind-p (vt)
   (or (eq vt 'i64vec) (eq vt 'i32vec) (eq vt 'u8vec)))
 
+;; Kernel check proving two terms are semantically disjoint (distinct ADT ctors, bool lits, or exact str/sym lits).
 (def xan-terms-disjoint-p (t1 t2 terms)
   (if (or (not (numberp t1)) (not (numberp t2)) (not (has terms t1)) (not (has terms t2)))
     nil
@@ -2988,6 +3216,7 @@
         nil))))
 
 ;; Kernel Term-Equality Checker (xan-k-check-teq) -- enforces matching term kinds + exact int checks
+;; Kernel helper verifying pointwise term-equality proofs across argument lists for congruence.
 (def xan-k-check-teq-list (hyps-le hyps-teq terms pfs a1 a2 depth)
   (cond
     ((and (null pfs) (null a1) (null a2)) t)
@@ -2996,6 +3225,7 @@
      (and (xan-k-check-teq hyps-le hyps-teq terms (car pfs) (car a1) (car a2) (fx+ depth 1))
           (xan-k-check-teq-list hyps-le hyps-teq terms (cdr pfs) (cdr a1) (cdr a2) depth)))))
 
+;; Zero-trust kernel checker for term-equality proofs (refl, hyp, sym, trans, congr, lia-eq, struct-proj, vec axioms, ctor-inj).
 (def xan-k-check-teq (hyps-le hyps-teq terms pf t1 t2 depth)
   (if (or (fx> depth 64) (not (pairp pf)) (not (xan-proper-list-p pf))
           (not (numberp t1)) (not (numberp t2))
@@ -3131,11 +3361,13 @@
         (t nil)))))
 
 ;; Kernel CG Bank Loader & Step Replayer
+;; Load initial linear inequality hypotheses into the kernel's 0-indexed CG proof bank.
 (def xan-k-load-bank (hyps idx bank)
   (if (null hyps)
     (cons idx bank)
     (xan-k-load-bank (cdr hyps) (fx+ idx 1) (put bank idx (car hyps)))))
 
+;; Kernel check computing a strictly positive-weight Farkas linear combination of existing bank inequalities.
 (def xan-k-eval-comb (wlist bank bank-n acc)
   (cond
     ((null wlist) (cons t acc))
@@ -3159,6 +3391,7 @@
           nil))
       nil)))
 
+;; Zero-trust kernel step replayer verifying comb, div, mccormick, mul-const, mul-sq, fdiv/fmod, poly-eq, and teq-le deductions.
 (def xan-k-replay-cg (steps bank bank-n hyps-le hyps-teq terms depth)
   (cond
     ((null steps) (cons t (cons bank-n bank)))
@@ -3412,14 +3645,17 @@
 
 ;; --- 4a. Certifying Congruence Closure (Proof-Forest BFS) ---
 
+;; Append a directed equality-proof edge to one node's adjacency list in the CC proof graph.
 (def xan-s-adj-add-one (adj a b pf)
   (put adj a (cons (cons b pf) (get adj a))))
 
+;; Insert a bidirectional equality proof edge (forward and sym) into the CC proof graph.
 (def xan-s-adj-add (adj a b pf)
   (if (fx= a b)
     adj
     (xan-s-adj-add-one (xan-s-adj-add-one adj a b pf) b a (list 'sym pf))))
 
+;; Seed the congruence-closure proof graph with all path term-equality hypotheses.
 (def xan-s-cc-init-hyps (hyps-teq adj)
   (if (null hyps-teq)
     adj
@@ -3457,6 +3693,7 @@
          (xan-s-cc-bfs-step (get adj ncur) ncur npf (cdr nf) nil dst adj visited))))
     (t nil)))
 
+;; Query the CC proof graph for a shortest certified term-equality proof between two term IDs.
 (def xan-s-cc-find-proof (adj src dst)
   (cond
     ((fx= src dst) (list 'refl src))
@@ -3500,6 +3737,7 @@
           (xan-s-cc-group-apps-loop (cdr tids) terms (put acc op (cons tid old)) ord1))
         (xan-s-cc-group-apps-loop (cdr tids) terms acc op-order)))))
 
+;; Keep only operator buckets with at least two application terms since singleton buckets can never form a congruence pair.
 (def xan-s-cc-multi-buckets (ks opmap acc)
   (if (null ks)
     acc
@@ -3508,11 +3746,13 @@
         (xan-s-cc-multi-buckets (cdr ks) opmap (cons (reverse b) acc))
         (xan-s-cc-multi-buckets (cdr ks) opmap acc)))))
 
+;; Group application term IDs by operator symbol and discard singletons to accelerate congruence-closure pair scanning.
 (def xan-s-cc-build-buckets (tids terms)
   (let ((gr (xan-s-cc-group-apps-loop tids terms (map) nil)))
     (xan-s-cc-multi-buckets (cdr gr) (car gr) nil)))
 
 ;; Congruence closure step over app terms
+;; Collect CC equality proofs for every corresponding pair of arguments to derive a 'congr edge.
 (def xan-s-cc-args-proofs (a1 a2 adj acc)
   (cond
     ((and (null a1) (null a2)) (cons t (reverse acc)))
@@ -3523,6 +3763,7 @@
          (cons nil nil)
          (xan-s-cc-args-proofs (cdr a1) (cdr a2) adj (cons p acc)))))))
 
+;; Propagate ADT constructor injectivity by adding 'ctor-inj proof edges between fields of equal constructor terms.
 (def xan-s-cc-inj-fields (c1 c2 a1 a2 idx eq-c adj changed)
   (if (or (null a1) (null a2))
     (cons adj changed)
@@ -3533,6 +3774,7 @@
           (xan-s-adj-add adj u1 u2 (list 'ctor-inj c1 c2 idx eq-c)) t)
         (xan-s-cc-inj-fields c1 c2 (cdr a1) (cdr a2) (fx+ idx 1) eq-c adj changed)))))
 
+;; Check one pair of matching-operator app terms for constructor injectivity or congruence closure.
 (def xan-s-cc-pair-step (id1 d1 rest terms adj changed)
   (if (null rest)
     (cons adj changed)
@@ -3552,6 +3794,7 @@
               (xan-s-adj-add adj id1 id2 (list 'congr (cdr ar))) t)
             (xan-s-cc-pair-step id1 d1 (cdr rest) terms adj changed)))))))
 
+;; Run one pairwise congruence-discovery pass over a single operator bucket, adding newly justified equality edges to `adj`.
 (def xan-s-cc-round-bucket (tids terms adj changed)
   (if (or (null tids) (null (cdr tids)))
     (cons adj changed)
@@ -3560,12 +3803,14 @@
            (pr (xan-s-cc-pair-step id1 d1 (cdr tids) terms adj changed)))
       (xan-s-cc-round-bucket (cdr tids) terms (car pr) (cdr pr)))))
 
+;; Execute one congruence-closure round across all multi-term operator buckets and report whether any equality was added.
 (def xan-s-cc-round-buckets (buckets terms adj changed)
   (if (null buckets)
     (cons adj changed)
     (let ((br (xan-s-cc-round-bucket (car buckets) terms adj changed)))
       (xan-s-cc-round-buckets (cdr buckets) terms (car br) (cdr br)))))
 
+;; Repeat bucketed congruence-closure rounds up to `rounds` iterations until a fixed point is reached.
 (def xan-s-cc-saturate-buckets (buckets terms adj rounds)
   (if (or (null buckets) (fx<= rounds 0))
     adj
@@ -3574,9 +3819,11 @@
         (car r)
         (xan-s-cc-saturate-buckets buckets terms (car r) (fx- rounds 1))))))
 
+;; Iterate congruence and injectivity rounds up to a fixed cap until no new proof edges are added.
 (def xan-s-cc-saturate (tids terms adj rounds)
   (xan-s-cc-saturate-buckets (xan-s-cc-build-buckets tids terms) terms adj rounds))
 
+;; Scan disequality hypotheses for any pair proved equal in CC, emitting a 'teq-contra certificate.
 (def xan-s-cc-check-tne (hyps-tne adj)
   (if (null hyps-tne)
     nil
@@ -3586,6 +3833,7 @@
         (list 'teq-contra (car p) (cdr p) pf)
         (xan-s-cc-check-tne (cdr hyps-tne) adj)))))
 
+;; Search for a CC equality proof between one term and any later semantically disjoint term.
 (def xan-s-cc-check-disjoint-inner (id1 rest terms adj)
   (if (null rest)
     nil
@@ -3597,12 +3845,14 @@
             (xan-s-cc-check-disjoint-inner id1 (cdr rest) terms adj)))
         (xan-s-cc-check-disjoint-inner id1 (cdr rest) terms adj)))))
 
+;; Check all pairs in a term list for disjoint-constructor/constant conflicts connected in the congruence graph.
 (def xan-s-cc-check-disjoint-list (tids terms adj)
   (if (or (null tids) (null (cdr tids)))
     nil
     (let ((r (xan-s-cc-check-disjoint-inner (car tids) (cdr tids) terms adj)))
       (if (not (null r)) r (xan-s-cc-check-disjoint-list (cdr tids) terms adj)))))
 
+;; Scan all term pairs for a CC equality between distinct constructors/literals, emitting 'ctor-disjoint.
 (def xan-s-cc-check-disjoint (tids terms adj)
   (if (fx= (len adj) 0)
     nil
@@ -3620,6 +3870,7 @@
             (xan-s-cc-collect-int-eqs-inner id1 (cdr rest) terms adj acc)))
         (xan-s-cc-collect-int-eqs-inner id1 (cdr rest) terms adj acc)))))
 
+;; Collect integer-typed term pairs made equal by congruence closure for Nelson-Oppen propagation into the LIA solver.
 (def xan-s-cc-collect-int-eqs-list (tids terms adj acc)
   (if (or (null tids) (null (cdr tids)))
     acc
@@ -3629,6 +3880,7 @@
           (xan-s-cc-collect-int-eqs-inner id1 (cdr tids) terms adj acc))
         (xan-s-cc-collect-int-eqs-list (cdr tids) terms adj acc)))))
 
+;; Harvest all CC-proved equalities between integer-typed terms to bridge into the LIA solver.
 (def xan-s-cc-collect-int-eqs (tids terms adj acc)
   (if (fx= (len adj) 0)
     acc
@@ -3637,6 +3889,7 @@
 ;; --- 4b. Certifying CG / Fourier-Motzkin / McCormick / Fdiv / Poly / B&B LIA Solver ---
 
 ;; Solver state: (vec bank bank-n steps-rev active step-limit)
+;; Append a derived linear inequality and its kernel-checkable proof step to the solver's CG bank.
 (def xan-s-emit-step (st step lin)
   (let* ((bank (at st 0))
          (bn (at st 1))
@@ -3646,12 +3899,14 @@
          (nbank (put bank bn lin)))
     (vec nbank (fx+ bn 1) (cons step srev) (cons (cons bn lin) act) lim)))
 
+;; Initialize the untrusted CG solver state from linear inequality hypotheses with a 6000-step budget.
 (def xan-s-load-hyps (hyps idx (bank !map) act-rev)
   (if (null hyps)
     (vec bank idx nil (reverse act-rev) 6000)
     (let ((h (car hyps)))
       (xan-s-load-hyps (cdr hyps) (fx+ idx 1) (put bank idx h) (cons (cons idx h) act-rev)))))
 
+;; Return the bank index of the first constant contradiction (c0 <= 0, c0 > 0) in the active list.
 (def xan-s-find-contra (act)
   (cond
     ((null act) nil)
@@ -3671,6 +3926,7 @@
       (xan-s-inject-cc-eqs (cdr eqs) st2))))
 
 ;; Inject fdiv-c, fmod-c, mul-sq axioms for terms in terms table
+;; Find the matching constant-divisor 'fdiv-c term ID paired with an 'fmod-c remainder term.
 (def xan-s-find-fdiv-c-pair (tids terms va d)
   (if (null tids)
     nil
@@ -3680,6 +3936,7 @@
         tid
         (xan-s-find-fdiv-c-pair (cdr tids) terms va d)))))
 
+;; Emit kernel-checkable mul-sq, fdiv-c, and fmod-c defining inequalities for static nonlinear terms.
 (def xan-s-inject-static-nl (tids all-tids terms st)
   (if (null tids)
     st
@@ -3750,6 +4007,7 @@
                     (cons (list 'div idx g) srev) (cons (cons bn nlin) out-act)))))
              (xan-s-gcd-norm-loop (cdr act) bank bn srev (cons item out-act)))))))))
 
+;; Negate every variable coefficient in a sparse linear combination while preserving variable order.
 (def xan-lin-neg-coeffs (cs acc)
   (if (null cs)
     (reverse acc)
@@ -3757,6 +4015,7 @@
       (xan-lin-neg-coeffs (cdr cs) (cons (cons (car p) (- 0 (cdr p))) acc)))))
 
 ;; Deduplicate by structural coeff-alist key + instant 1-step opposite-sign contradiction check
+;; Deduplicate active inequalities sharing the same coefficient vector, keeping only the tightest constant term.
 (def xan-s-dedup-active-loop (act (best-map !map) key-order)
   (if (null act)
     (cons nil (xan-s-dedup-collect key-order best-map nil))
@@ -3774,6 +4033,7 @@
               (xan-s-dedup-active-loop (cdr act) best-map key-order))
             (xan-s-dedup-active-loop (cdr act) (put best-map cs item) (cons cs key-order))))))))
 
+;; Materialize the deduplicated active inequality list from the best-per-direction map.
 (def xan-s-dedup-collect (keys best-map acc)
   (if (null keys)
     acc
@@ -3825,6 +4085,7 @@
         (xan-s-collect-bounds (cdr act) lom him)))))
 
 ;; Emit McCormick + mul-const + fdiv-var steps using discovered bounds
+;; Emit one McCormick bilinear envelope inequality for a 'mul term from a pair of unit bounds on its factors.
 (def xan-s-emit-one-mccormick (mv va vb b1 s1 b2 s2 st done)
   (if (or (null b1) (null b2))
     (cons st done)
@@ -3840,9 +4101,11 @@
                (st1 (xan-s-emit-step st (list 'mccormick mv i1 i2) l3)))
           (cons st1 (put done dk t)))))))
 
+;; Locate the paired 'fmod remainder and 'mul quotient*divisor terms for a variable-divisor 'fdiv term.
 (def xan-s-find-fmod-and-mul (tids terms va vd qv)
   (xan-s-find-fmod-and-mul-loop tids terms va vd qv nil nil))
 
+;; Scan term descriptors to match 'fmod(a, d) and 'mul(q, d) for a variable floor-division term.
 (def xan-s-find-fmod-and-mul-loop (tids terms va vd qv rv pv)
   (if (null tids)
     (cons rv pv)
@@ -3853,6 +4116,7 @@
            (npv (if (and (null pv) (eq tag 'mul) (fx= (at td 1) qv) (fx= (at td 2) vd)) tid pv)))
       (xan-s-find-fmod-and-mul-loop (cdr tids) terms va vd qv nrv npv))))
 
+;; Emit mul-const, McCormick bilinear envelopes, and variable-divisor fdiv-var axioms using discovered unit bounds.
 (def xan-s-enrich-nl (tids all-tids terms lom him st done)
   (if (null tids)
     (cons st done)
@@ -3919,10 +4183,12 @@
          (xan-s-enrich-nl (cdr tids) all-tids terms lom him st done))))))
 
 ;; Polynomial equality shortcut over linear defs + mul terms (structural HAMT keys, zero string allocs!)
+;; Collect opposite inequality pairs (l <= 0 and -l <= 0) representing exact linear equalities in the active set.
 (def xan-s-find-lin-defs (act seen-map)
   ;; Build map: opposite-lin -> (idx . lin) to find exact equalities
   (xan-s-find-eq-pairs act (map) nil))
 
+;; Hash-match opposing active inequalities (l and -l) to identify exact equalities in O(n).
 (def xan-s-find-eq-pairs (act (tbl !map) eqs)
   (if (null act)
     eqs
@@ -3934,6 +4200,7 @@
         (xan-s-find-eq-pairs (cdr act) tbl (cons (cons it hit) eqs))
         (xan-s-find-eq-pairs (cdr act) (put tbl lin it) eqs)))))
 
+;; Iteratively extract acyclic lin-def and mul-def polynomial definitions for the polynomial contradiction shortcut.
 (def xan-s-build-poly-defs (eq-pairs mul-tids terms pmap dsteps-rev rounds)
   (if (fx<= rounds 0)
     (cons pmap (reverse dsteps-rev))
@@ -3943,10 +4210,12 @@
         (cons (at r2 0) (reverse (at r2 1)))
         (xan-s-build-poly-defs eq-pairs mul-tids terms (at r2 0) (at r2 1) (fx- rounds 1))))))
 
+;; Choose an undefined variable with coefficient +1 or -1 in a linear equality to turn into a lin-def.
 (def xan-s-find-undef-unit-var (cs pmap)
   ;; Prefer defining the largest var-id with coeff +1 or -1 not yet in pmap
   (xan-s-find-undef-unit-loop cs pmap nil))
 
+;; Pick the largest-ID undefined unit-coefficient variable in a linear equality.
 (def xan-s-find-undef-unit-loop (cs pmap best)
   (if (null cs)
     best
@@ -3959,6 +4228,7 @@
           (xan-s-find-undef-unit-loop (cdr cs) pmap best))
         (xan-s-find-undef-unit-loop (cdr cs) pmap best)))))
 
+;; Run one pass recording 'lin-def polynomial definitions from discovered linear equalities.
 (def xan-s-poly-def-pass-eqs (eqs pmap dsteps-rev changed)
   (if (null eqs)
     (vec pmap dsteps-rev changed)
@@ -3977,6 +4247,7 @@
           (xan-s-poly-def-pass-eqs (cdr eqs) (put pmap v pv)
             (cons (list 'lin-def v (car pos-it) (car neg-it)) dsteps-rev) t))))))
 
+;; Run one pass recording 'mul-def polynomial definitions for 'mul terms.
 (def xan-s-poly-def-pass-muls (tids terms pmap dsteps-rev changed)
   (if (null tids)
     (vec pmap dsteps-rev changed)
@@ -3992,6 +4263,7 @@
             (cons (list 'mul-def v) dsteps-rev) t))
         (xan-s-poly-def-pass-muls (cdr tids) terms pmap dsteps-rev changed)))))
 
+;; Attempt to refute the active set by finding a strict inequality v1 < v2 whose polynomial normal forms are equal.
 (def xan-s-try-poly-contra (act all-tids terms st)
   (let* ((eqs (xan-s-find-eq-pairs act (map) nil))
          (pr (xan-s-build-poly-defs eqs all-tids terms (map) nil 12))
@@ -3999,6 +4271,7 @@
          (dsteps (cdr pr)))
     (xan-s-scan-poly-strict act pmap dsteps st)))
 
+;; Scan active strict difference inequalities (v1 - v2 + k <= 0, k > 0) for matching polynomials and emit 'poly-eq.
 (def xan-s-scan-poly-strict (act pmap dsteps st)
   (if (null act)
     nil
@@ -4054,6 +4327,7 @@
         (vec (car uv) (cdr uv) it1 it2)
         (xan-s-find-unit-eq (cdr eqs) nl-vars)))))
 
+;; Select the largest-ID non-NL variable with coefficient +/-1 for Gaussian unit-equality elimination.
 (def xan-s-pick-unit-var (cs nl-vars best)
   (if (null cs)
     best
@@ -4064,6 +4338,7 @@
           (xan-s-pick-unit-var (cdr cs) nl-vars best))
         (xan-s-pick-unit-var (cdr cs) nl-vars best)))))
 
+;; Substitute a unit equality across all other active inequalities using certified positive-weight 'comb steps.
 (def xan-s-subst-var-loop (act v pos-idx pos-lin neg-idx neg-lin bank bn srev out-act)
   (if (null act)
     (vec nil bank bn srev (reverse out-act))
@@ -4132,6 +4407,7 @@
     (t
      (xan-s-pick-best-var vlist pcnt ncnt nil 0))))
 
+;; Select the next Fourier-Motzkin elimination variable minimizing |pos| * |neg| fill-in.
 (def xan-s-pick-best-var (vlist pcnt ncnt best-v best-score)
   (if (null vlist)
     best-v
@@ -4145,6 +4421,7 @@
         (xan-s-pick-best-var (cdr vlist) pcnt ncnt v sc)
         (xan-s-pick-best-var (cdr vlist) pcnt ncnt best-v best-score)))))
 
+;; Partition active inequalities into positive-, negative-, and zero-coefficient buckets for a chosen variable.
 (def xan-s-part-by-var (act v pos neg zero)
   (if (null act)
     (vec (reverse pos) (reverse neg) (reverse zero))
@@ -4155,6 +4432,7 @@
         ((< c 0) (xan-s-part-by-var (cdr act) v pos (cons it neg) zero))
         (t (xan-s-part-by-var (cdr act) v pos neg (cons it zero)))))))
 
+;; Eliminate one variable between a single positive inequality and all negative inequalities via GCD-scaled 'comb steps.
 (def xan-s-fm-cross-inner (ip lp a negs v bank bn srev out-act lim)
   (cond
     ((null negs) (vec nil bank bn srev out-act))
@@ -4178,6 +4456,7 @@
           (xan-s-fm-cross-inner ip lp a (cdr negs) v (put bank bn nlin) (fx+ bn 1)
             (cons step srev) (cons (cons bn nlin) out-act) lim)))))))
 
+;; Compute all pairwise Fourier-Motzkin cross-combinations for one variable elimination step within the budget.
 (def xan-s-fm-cross (pos negs v bank bn srev out-act lim)
   (if (null pos)
     (vec nil bank bn srev out-act)
@@ -4229,6 +4508,7 @@
 (def xan-rat-le-p (r1 r2)
   (<= (* (car r1) (cdr r2)) (* (car r2) (cdr r1))))
 
+;; Return the larger of two exact rational numbers (treating nil as -infinity).
 (def xan-rat-max (r1 r2)
   (cond
     ((null r1) r2)
@@ -4236,6 +4516,7 @@
     ((xan-rat-le-p r1 r2) r2)
     (t r1)))
 
+;; Return the smaller of two exact rational numbers (treating nil as +infinity).
 (def xan-rat-min (r1 r2)
   (cond
     ((null r1) r2)
@@ -4243,6 +4524,7 @@
     ((xan-rat-le-p r1 r2) r1)
     (t r2)))
 
+;; Evaluate all already-assigned variables in a linear form during exact rational back-substitution.
 (def xan-eval-other-vars (cs skip-v asgn acc)
   (if (null cs)
     acc
@@ -4331,6 +4613,7 @@
         (t
          (xan-s-classify-nl-loop (cdr tids) terms snl dnl has-mul nlv))))))
 
+;; Scan all term IDs to classify nonlinear subterms (squares, products, divisions) for nonlinear bound-tightening lemmas.
 (def xan-s-classify-nl (all-tids terms)
   (xan-s-classify-nl-loop all-tids terms nil nil nil (map)))
 
@@ -4356,6 +4639,7 @@
               (xan-s-try-bound-comb (cdr cs) target-v c-target lom him
                 (cons (cons b-idx w) acc-w) nlin))))))))
 
+;; Try tightening each variable's lower or upper bound from one linear inequality by combining it with current bounds on the other variables and emitting proof steps.
 (def xan-s-prop-one-ineq-vars (cs-rem idx lin lom him st chg)
   (if (or (null cs-rem) (fx>= (at st 1) (at st 4)))
     (vec lom him st chg)
@@ -4384,6 +4668,7 @@
                    (him1 (if is-lo him (put him v (cons k-final b-idx)))))
               (xan-s-prop-one-ineq-vars (cdr cs-rem) idx lin lom1 him1 st2 t))))))))
 
+;; Sweep one bound-propagation pass over active multi-variable inequalities (skipping unit and >32-variable rows) within the step budget.
 (def xan-s-prop-bounds-pass (act lom him st chg)
   (if (or (null act) (fx>= (at st 1) (at st 4)))
     (vec lom him st chg)
@@ -4397,6 +4682,7 @@
         (let ((r (xan-s-prop-one-ineq-vars cs idx lin lom him st chg)))
           (xan-s-prop-bounds-pass (cdr act) (at r 0) (at r 1) (at r 2) (at r 3)))))))
 
+;; Iterate alternating-direction linear bound-propagation passes up to `rounds` times until no bound tightens.
 (def xan-s-prop-bounds-rounds (act lom him st rounds)
   (if (fx<= rounds 0)
     (vec lom him st)
@@ -4474,24 +4760,29 @@
                                    nil)))
                               (t nil))))))))))))))))
 
+;; Run LIA refutation with on-demand nonlinear term classification before delegating to `xan-s-refute-lia-ex`.
 (def xan-s-refute-lia (hyps-le hyps-teq all-tids terms cc-eqs bb-depth)
   (xan-s-refute-lia-ex hyps-le hyps-teq all-tids terms cc-eqs (xan-s-classify-nl all-tids terms) bb-depth))
 
 ;; Full VC Refuter: CC + Vector Read-Over-Write + LIA + Mandatory Kernel Gate
+;; Build the ordered list of term IDs 0..n-1 for congruence closure and nonlinear enrichment passes.
 (def xan-s-collect-tids-loop (i n acc)
   (if (fx>= i n)
     (reverse acc)
     (xan-s-collect-tids-loop (fx+ i 1) n (cons i acc))))
 
+;; Attempt a pure LIA refutation using precomputed nonlinear metadata and return the certificate only if the kernel checker verifies it.
 (def xan-s-prove-lia-only-ex (hyps-le hyps-teq all-tids terms nl-info)
   (let ((cert (xan-s-refute-lia-ex hyps-le hyps-teq all-tids terms nil nl-info 0)))
     (if (and (not (null cert)) (xan-k-check-refutation hyps-le hyps-teq nil terms cert 0))
       cert
       nil)))
 
+;; Run the LIA refuter and immediately gate its certificate through the zero-trust kernel (for vector/NO lemmas).
 (def xan-s-prove-lia-only (hyps-le hyps-teq all-tids terms)
   (xan-s-prove-lia-only-ex hyps-le hyps-teq all-tids terms (xan-s-classify-nl all-tids terms)))
 
+;; Locate an existing 'vlen(v) term ID in the terms table for vector read-over-write axiom instantiation.
 (def xan-s-find-vlen-id (tids terms v)
   (if (null tids)
     nil
@@ -4559,17 +4850,20 @@
         (xan-s-add-int-args (cdr args) terms (put m a t))
         (xan-s-add-int-args (cdr args) terms m)))))
 
+;; Record all integer-typed argument term IDs from applications in one congruence bucket for targeted Nelson-Oppen equality probing.
 (def xan-s-add-bucket-int-args (tids terms (m !map)) -> !map
   (if (null tids)
     m
     (let ((td (get terms (car tids))))
       (xan-s-add-bucket-int-args (cdr tids) terms (xan-s-add-int-args (at td 2) terms m)))))
 
+;; Aggregate integer-typed application arguments across all multi-term congruence buckets into `m`.
 (def xan-s-add-buckets-int-args (buckets terms (m !map)) -> !map
   (if (null buckets)
     m
     (xan-s-add-buckets-int-args (cdr buckets) terms (xan-s-add-bucket-int-args (car buckets) terms m))))
 
+;; Record integer-typed endpoints of term-disequality hypotheses in the set of Nelson-Oppen relevant integer terms.
 (def xan-s-add-tne-ints (hyps-tne terms (m !map)) -> !map
   (if (null hyps-tne)
     m
@@ -4580,6 +4874,7 @@
            ((m2 !map) (if (xan-term-is-int-p b terms) (put m1 b t) m1)))
       (xan-s-add-tne-ints (cdr hyps-tne) terms m2))))
 
+;; Record integer-typed nodes present in the congruence adjacency graph as Nelson-Oppen relevant integer terms.
 (def xan-s-add-adj-ints (ks terms (m !map)) -> !map
   (if (null ks)
     m
@@ -4588,6 +4883,7 @@
         (xan-s-add-adj-ints (cdr ks) terms (put m k t))
         (xan-s-add-adj-ints (cdr ks) terms m)))))
 
+;; Collect the minimal set of integer term IDs shared across congruence buckets, disequalities, and EUF edges to avoid wasteful Nelson-Oppen probing.
 (def xan-s-cc-relevant-ints (buckets hyps-tne adj terms)
   (let* (((m0 !map) (xan-s-add-buckets-int-args buckets terms (map)))
          ((m1 !map) (xan-s-add-tne-ints hyps-tne terms m0))
@@ -4611,6 +4907,7 @@
                   (xan-s-adj-add adj id1 id2 (list 'lia-eq clt cgt)) t)))))
         (xan-s-cc-add-lia-eqs-inner id1 (cdr rest) hyps-le hyps-teq all-tids terms nl-info adj chg)))))
 
+;; Probe pairs of relevant integer terms via LIA for implied equalities and add justified `'lia-eq` edges to the EUF graph.
 (def xan-s-cc-add-lia-eqs-loop (tids all-tids hyps-le hyps-teq terms nl-info adj chg)
   (if (or (null tids) (null (cdr tids)))
     (cons chg adj)
@@ -4666,6 +4963,7 @@
                           (t
                            (cons 'kernel-err "Internal kernel rejection on NO-LIA certificate")))))))))))))))
 
+;; Run the EUF+LIA+NL refutation prover inside a scratch arena so temporary solver structures are reclaimed immediately after proof generation.
 (def xan-prove-refutation (hyps-le hyps-teq hyps-tne next-id terms)
   (with-arena
     (xan-prove-refutation-core hyps-le hyps-teq hyps-tne next-id terms)))
@@ -4676,20 +4974,25 @@
 
 ;; Symbolic State: (vec next-id terms tcache hyps-le hyps-teq hyps-tne vc-cnt cert-cnt)
 
+;; Create the initial symbolic state with canonical boolean literal terms t (id 0), nil (id 1), and t != nil.
 (def xan-st-init ()
   (let* ((t0 (put (put (map) 0 (vec 'app (cons 'bool-lit t) nil 'bool))
                   1 (vec 'app (cons 'bool-lit nil) nil 'bool)))
          (c0 (put (put (map) "bool:t" 0) "bool:nil" 1)))
     (vec 2 t0 c0 nil nil (list (cons 0 1)) 0 0)))
 
+;; Return the reserved symbolic term ID (0) representing boolean true.
 (def xan-st-true-id () 0)
+;; Return the reserved symbolic term ID (1) representing boolean false/nil.
 (def xan-st-false-id () 1)
 
+;; Allocate a new uncached symbolic term ID with the given descriptor in the state.
 (def xan-st-alloc-fresh (st desc)
   (let ((id (at st 0)))
     (cons id (vec (fx+ id 1) (put (at st 1) id desc) (at st 2)
                   (at st 3) (at st 4) (at st 5) (at st 6) (at st 7)))))
 
+;; Hash-cons a deterministic symbolic term by string key so identical expressions share one term ID.
 (def xan-st-alloc-cached (st key desc)
   (let ((tc (at st 2)))
     (if (has tc key)
@@ -4698,14 +5001,17 @@
         (cons id (vec (fx+ id 1) (put (at st 1) id desc) (put tc key id)
                       (at st 3) (at st 4) (at st 5) (at st 6) (at st 7)))))))
 
+;; Conjoin a canonical linear inequality hypothesis (lin <= 0) onto a symbolic path state.
 (def xan-st-add-le (st lin)
   (vec (at st 0) (at st 1) (at st 2) (cons lin (at st 3))
        (at st 4) (at st 5) (at st 6) (at st 7)))
 
+;; Conjoin an exact integer equality (lin = 0) as both lin <= 0 and -lin <= 0.
 (def xan-st-add-eq-int (st lin)
   ;; Adds lin <= 0 and -lin <= 0
   (xan-st-add-le (xan-st-add-le st lin) (xan-lin-neg lin)))
 
+;; Record a term equality hypothesis (t1 = t2), also adding linear equalities when both terms are integers.
 (def xan-st-add-teq (st t1 t2)
   (if (fx= t1 t2)
     st
@@ -4716,14 +5022,17 @@
         (xan-st-add-eq-int s1 (xan-lin-sub (xan-lin-var t1) (xan-lin-var t2)))
         s1))))
 
+;; Record a term disequality hypothesis (t1 != t2) onto a symbolic path state.
 (def xan-st-add-tne (st t1 t2)
   (vec (at st 0) (at st 1) (at st 2) (at st 3)
        (at st 4) (cons (cons t1 t2) (at st 5)) (at st 6) (at st 7)))
 
+;; Increment the state's verified VC and kernel-checked certificate counters.
 (def xan-st-bump-vc (st n-vc n-cert)
   (vec (at st 0) (at st 1) (at st 2) (at st 3)
        (at st 4) (at st 5) (fx+ (at st 6) n-vc) (fx+ (at st 7) n-cert)))
 
+;; Intern a cached symbolic term constrained to equal a specific exact BigInt constant.
 (def xan-st-int-const (st n)
   (let* ((key (cat "int:" (str n)))
          (tc (at st 2)))
@@ -4736,15 +5045,18 @@
              (s2 (xan-st-add-eq-int s1 (xan-lin-add (xan-lin-var id) (xan-lin-const (- 0 n))))))
         (cons id s2)))))
 
+;; Intern a cached symbolic literal term (string, symbol, or empty list) with its semantic kind.
 (def xan-st-lit (st val kind)
   (let ((key (cat "lit:" (str kind) ":" (str val))))
     (xan-st-alloc-cached st key (vec 'app (cons 'lit val) nil kind))))
 
+;; Conjoin lower and upper integer range hypotheses (lo <= vid <= hi) onto a symbolic state.
 (def xan-st-assume-range (st vid lo hi)
   (let* ((s1 (xan-st-add-le st (xan-lin-add (xan-lin-var-c vid -1) (xan-lin-const lo))))
          (s2 (xan-st-add-le s1 (xan-lin-add (xan-lin-var vid) (xan-lin-const (- 0 hi))))))
     s2))
 
+;; Intern the cached non-negative container length term vlen(vid) bounded by [0, xan-vlen-max].
 (def xan-st-vlen (st vid)
   (let* ((key (cat "vlen:" (str vid)))
          (tc (at st 2)))
@@ -4755,6 +5067,7 @@
              (s1 (xan-st-assume-range (cdr ar) lid 0 (xan-vlen-max))))
         (cons lid s1)))))
 
+;; Intern the cached positive ADT structural size term sizeof(tid) >= 1 for termination proofs.
 (def xan-st-sizeof (st tid)
   (let* ((key (cat "sizeof:" (str tid)))
          (tc (at st 2)))
@@ -4765,11 +5078,13 @@
              (s1 (xan-st-add-le (cdr ar) (xan-lin-add (xan-lin-var-c sid -1) (xan-lin-const 1))))) ;; sizeof >= 1
         (cons sid s1)))))
 
+;; Format a list of argument term IDs into a comma-separated hash-cons key fragment.
 (def xan-ids-key (ids acc)
   (if (null ids)
     (bytes-concat (reverse acc))
     (xan-ids-key (cdr ids) (cons (cat "," (str (car ids))) acc))))
 
+;; Intern a cached uninterpreted/interpreted application term (app op arg-ids kind) in the state.
 (def xan-st-app (st op-key op arg-ids kind)
   (let ((key (cat op-key "(" (xan-ids-key arg-ids nil) ")")))
     (xan-st-alloc-cached st key (vec 'app op arg-ids kind))))
@@ -4834,6 +5149,7 @@
         ((eq (car dr) 'dead) (xan-vc-prune-states (cdr sts) acc))
         (t (xan-vc-prune-states (cdr sts) (cons (cdr dr) acc)))))))
 
+;; Filter out provably dead (value, kind, state) evaluation branches using the kernel-gated refuter.
 (def xan-vc-prune-branches (brs acc)
   (if (null brs)
     (cons t (reverse acc))
@@ -4846,19 +5162,32 @@
 
 ;; Global VC Environment accessors
 ;; genv = (vec smap dmap vmap fnmap tsigs cg cur-fn cur-p-ids cur-decs cur-adt-ps inline-depth)
+;; Return the struct declarations map from the global VC environment.
 (def xan-ge-smap (g) (at g 0))
+;; Return the ADT data declarations map from the global VC environment.
 (def xan-ge-dmap (g) (at g 1))
+;; Return the ADT variant-to-declaration map from the global VC environment.
 (def xan-ge-vmap (g) (at g 2))
+;; Return the parsed defun declarations map from the global VC environment.
 (def xan-ge-fnmap (g) (at g 3))
+;; Return the verified typed function signatures map from the global VC environment.
 (def xan-ge-tsigs (g) (at g 4))
+;; Return the pure function call graph from the global VC environment.
 (def xan-ge-cg (g) (at g 5))
+;; Return the currently verified function name (or nil in contract/equiv contexts to disable self-IH).
 (def xan-ge-cur-fn (g) (at g 6))
+;; Return the symbolic parameter term IDs of the currently verified function.
 (def xan-ge-cur-pids (g) (at g 7))
+;; Return the evaluated entry decreases-measure term IDs for the currently verified recursive function.
 (def xan-ge-cur-decs (g) (at g 8))
+;; Return the (param-index . term-id) list of ADT parameters used for structural termination.
 (def xan-ge-cur-adts (g) (at g 9))
+;; Return the current non-recursive callee inlining depth (capped at 4).
 (def xan-ge-idepth (g) (at g 10))
+;; Return the struct operator lookup table (make-S, S-f, S-with-f) from the global VC environment.
 (def xan-ge-sopmap (g) (at g 11))
 
+;; Clone the global VC environment with an updated non-recursive call inlining depth.
 (def xan-ge-with-idepth (g d)
   (vec (at g 0) (at g 1) (at g 2) (at g 3) (at g 4) (at g 5)
        (at g 6) (at g 7) (at g 8) (at g 9) d (at g 11)))
@@ -4883,6 +5212,7 @@
      (xan-unify-list (cdr fty) (cddr ak) tp-set bind))
     (t (cons t bind))))
 
+;; Pointwise-unify formal field types against actual argument kinds to infer generic type parameters.
 (def xan-unify-list (ftys aks tp-set bind)
   (cond
     ((and (null ftys) (null aks)) (cons t bind))
@@ -4891,9 +5221,11 @@
      (xan-let-ok ((r (xan-unify-one (car ftys) (car aks) tp-set bind)))
        (xan-unify-list (cdr ftys) (cdr aks) tp-set r)))))
 
+;; Extract the list of raw field type expressions from (field-name . field-type) specs.
 (def xan-extract-field-types (fspecs acc)
   (if (null fspecs) (reverse acc) (xan-extract-field-types (cdr fspecs) (cons (cdr (car fspecs)) acc))))
 
+;; Resolve every formal type parameter against a unification map, failing if any remains unconstrained.
 (def xan-resolve-tp-args (tps bind acc)
   (cond
     ((null tps) (cons t (reverse acc)))
@@ -4914,6 +5246,7 @@
         (let ((fr (xan-lookup-struct-field-op sym sstr sn srec fields 0)))
           (if (not (null fr)) fr (xan-lookup-struct-op sym smap (cdr snames))))))))
 
+;; Match a symbol against a struct's generated field accessor (S-f) or updater (S-with-f) names.
 (def xan-lookup-struct-field-op (sym sstr sn srec fields idx)
   (if (null fields)
     nil
@@ -4930,6 +5263,7 @@
 (def xan-vc-eval-args-typed (args exp-ks env st genv)
   (xan-vc-eval-args-typed-loop args exp-ks env (list (vec nil nil st)) genv))
 
+;; Sequentially symbolically evaluate argument expressions across live branches with a 128-branch explosion cap.
 (def xan-vc-eval-args-typed-loop (args exp-ks env acc-brs genv)
   (if (null args)
     (cons t (xan-vc-rev-arg-brs acc-brs nil))
@@ -4940,6 +5274,7 @@
           (cons nil "Verification failed: branch explosion limit (128) exceeded")
           (xan-vc-eval-args-typed-loop (cdr args) next-eks env r genv))))))
 
+;; Evaluate one argument expression with its expected kind across all currently accumulated branches.
 (def xan-vc-eval-args-step-k (arg ek env brs genv acc)
   (if (null brs)
     (cons t (reverse acc))
@@ -4948,6 +5283,7 @@
         (let ((nacc (xan-vc-append-arg-results er (at b 0) (at b 1) acc)))
           (xan-vc-eval-args-step-k arg ek env (cdr brs) genv nacc))))))
 
+;; Derive bidirectional expected field kinds for an ADT constructor call from an outer expected data kind.
 (def xan-vc-expected-adt-arg-ks (cname genv exp-k)
   (let* ((vrec (get (xan-ge-vmap genv) cname))
          (dname (at vrec 0))
@@ -4959,6 +5295,7 @@
         (if (car fkr) (cdr fkr) nil))
       nil)))
 
+;; Derive bidirectional expected field kinds for a make-S call from an outer expected struct kind.
 (def xan-vc-expected-struct-arg-ks (sinfo genv exp-k)
   (if (eq (at sinfo 0) 'make)
     (let* ((sn (at sinfo 1))
@@ -4971,9 +5308,11 @@
         nil))
     nil))
 
+;; Symbolically evaluate a call's argument list without bidirectional expected kinds.
 (def xan-vc-eval-args (args env st genv)
   (xan-vc-eval-args-typed args nil env st genv))
 
+;; Untyped-expectation sequential argument evaluator enforcing the 128-branch cap.
 (def xan-vc-eval-args-loop (args env acc-brs genv)
   (if (null args)
     (cons t (xan-vc-rev-arg-brs acc-brs nil))
@@ -4982,12 +5321,14 @@
         (cons nil "Verification failed: branch explosion limit (128) exceeded")
         (xan-vc-eval-args-loop (cdr args) env r genv)))))
 
+;; Reverse accumulated per-branch argument ID and kind lists back into left-to-right argument order.
 (def xan-vc-rev-arg-brs (brs acc)
   (if (null brs)
     (reverse acc)
     (let ((b (car brs)))
       (xan-vc-rev-arg-brs (cdr brs) (cons (vec (reverse (at b 0)) (reverse (at b 1)) (at b 2)) acc)))))
 
+;; Evaluate one argument expression without an expected kind across all current branches.
 (def xan-vc-eval-args-step (arg env brs genv acc)
   (if (null brs)
     (cons t (reverse acc))
@@ -4996,6 +5337,7 @@
         (let ((nacc (xan-vc-append-arg-results er (at b 0) (at b 1) acc)))
           (xan-vc-eval-args-step arg env (cdr brs) genv nacc))))))
 
+;; Extend accumulated argument ID/kind prefixes with each branch returned from evaluating the next argument.
 (def xan-vc-append-arg-results (res-brs prev-ids prev-ks acc)
   (if (null res-brs)
     acc
@@ -5017,12 +5359,14 @@
     (xan-let-ok ((cr (xan-vc-eval-cond pred env (car sts) genv)))
       (xan-vc-assume-pred-list pred env (cdr sts) genv (xan-rev-append (car cr) acc)))))
 
+;; Progressively assume a sequence of contract precondition predicates, pruning dead states after each.
 (def xan-vc-assume-preds (preds env sts genv)
   (if (null preds)
     (cons t sts)
     (xan-let-ok ((r (xan-vc-assume-pred-list (car preds) env sts genv nil)))
       (xan-vc-assume-preds (cdr preds) env r genv))))
 
+;; Prove every predicate in a contract clause list (requires or ensures) holds on a symbolic state.
 (def xan-vc-prove-preds-on-st (preds env st genv ctx)
   (if (null preds)
     (cons t st)
@@ -5099,18 +5443,21 @@
             (xan-vc-cond-from-bool-brs er nil nil))))))
     (t (cons nil "Unsupported expression in boolean condition"))))
 
+;; Symbolically split states across short-circuiting (and ...), collecting surviving true and false path sets.
 (def xan-vc-cond-and (args env tsts fsts genv)
   (if (or (null args) (null tsts))
     (cons t (cons tsts fsts))
     (xan-let-ok ((r (xan-vc-cond-map-list (car args) env tsts genv nil nil)))
       (xan-vc-cond-and (cdr args) env (car r) (xan-append-fast fsts (cdr r)) genv))))
 
+;; Symbolically split states across short-circuiting (or ...), collecting surviving true and false path sets.
 (def xan-vc-cond-or (args env tsts fsts genv)
   (if (or (null args) (null fsts))
     (cons t (cons tsts fsts))
     (xan-let-ok ((r (xan-vc-cond-map-list (car args) env fsts genv nil nil)))
       (xan-vc-cond-or (cdr args) env (xan-append-fast tsts (car r)) (cdr r) genv))))
 
+;; Evaluate a boolean predicate across a list of states and partition into true- and false-state lists.
 (def xan-vc-cond-map-list (pred env sts genv tacc facc)
   (if (null sts)
     (cons t (cons (reverse tacc) (reverse facc)))
@@ -5119,6 +5466,7 @@
         (xan-rev-append (car r) tacc)
         (xan-rev-append (cdr r) facc)))))
 
+;; Evaluate a let/let* body as a boolean condition across each bound (env . state) branch.
 (def xan-vc-cond-over-env-sts (body ests genv tacc facc)
   (if (null ests)
     (cons t (cons (reverse tacc) (reverse facc)))
@@ -5136,6 +5484,7 @@
             (xan-rev-append (car fr) tacc)
             (xan-rev-append (cdr fr) facc)))))))
 
+;; Split bool-valued expression branches into truthy (val != nil) and falsy (val = nil) path states.
 (def xan-vc-cond-from-bool-brs (brs tacc facc)
   (if (null brs)
     (xan-let-ok ((tp (xan-vc-prune-states (reverse tacc) nil))
@@ -5151,6 +5500,7 @@
           (cons (xan-st-add-tne st vid (xan-st-false-id)) tacc)
           (cons (xan-st-add-teq st vid (xan-st-false-id)) facc))))))
 
+;; Split numeric comparison branches (<, <=, >, >=, =, fx*) into true/false linear constraints, proving fixnum bounds on fx*.
 (def xan-vc-cond-cmp-brs (op is-fx brs tacc facc)
   (if (null brs)
     (xan-let-ok ((tp (xan-vc-prune-states (reverse tacc) nil))
@@ -5200,6 +5550,7 @@
      (xan-kind-list-decidable-eq-p (cdr ks) smap dmap seen))
     (t nil)))
 
+;; Coinductively check that every field of every variant of an ADT supports exact mathematical equality.
 (def xan-data-variants-decidable-eq-p (vs tp-bind smap dmap seen)
   (if (null vs)
     t
@@ -5208,6 +5559,7 @@
         (xan-data-variants-decidable-eq-p (cdr vs) tp-bind smap dmap seen)
         nil))))
 
+;; Coinductively decide whether a semantic kind has exact equality (forbidding IEEE-754 floats and untyped containers).
 (def xan-kind-decidable-eq-p (k smap dmap seen)
   (cond
     ((or (eq k 'int) (eq k 'bool) (eq k 'str) (eq k 'sym) (eq k 'empty-list)
@@ -5238,6 +5590,7 @@
             (xan-data-variants-decidable-eq-p (at drec 1) tp-bind smap dmap (put seen key t)))))))
     (t nil)))
 
+;; Split (equal a b) branches into equality and disequality states, failing closed on floats or mismatched types.
 (def xan-vc-cond-equal-brs (brs genv tacc facc)
   (if (null brs)
     (xan-let-ok ((tp (xan-vc-prune-states (reverse tacc) nil))
@@ -5265,6 +5618,7 @@
            (cons (xan-st-add-teq st a v2) tacc)
            (cons (xan-st-add-tne st a v2) facc)))))))
 
+;; Split (eq a b) branches safely on proven 61-bit fixnums, booleans, and symbols, rejecting heap/BigInt eq.
 (def xan-vc-cond-eq-brs (brs tacc facc)
   (if (null brs)
     (xan-let-ok ((tp (xan-vc-prune-states (reverse tacc) nil))
@@ -5292,6 +5646,7 @@
         (t
          (cons nil (cat "eq is unmodeled/unsafe on heap or mismatched types: " (str ka) ", " (str kb))))))))
 
+;; Split (null x) and (pairp x) branches using exact list-length constraints (vlen = 0 vs vlen >= 1) or bool nil.
 (def xan-vc-cond-list-pred (op brs tacc facc)
   (if (null brs)
     (xan-let-ok ((tp (xan-vc-prune-states (reverse tacc) nil))
@@ -5330,6 +5685,7 @@
           (cons nil "Verification failed: branch explosion limit (128) exceeded in let")
           (xan-vc-eval-let-binds (cdr binds) outer-env r seq-p genv))))))
 
+;; Symbolically evaluate one let/let*/par-let binding RHS across active (env . state) pairs and bind its result.
 (def xan-vc-eval-one-bind (nm rhs outer-env ests seq-p genv acc)
   (if (null ests)
     (cons t (reverse acc))
@@ -5341,6 +5697,7 @@
         (let ((nacc (xan-vc-bind-results nm cur-env er acc)))
           (xan-vc-eval-one-bind nm rhs outer-env (cdr ests) seq-p genv nacc))))))
 
+;; Extend a lexical symbolic environment with a newly bound variable across all result branches.
 (def xan-vc-bind-results (nm base-env brs acc)
   (if (null brs)
     acc
@@ -5357,12 +5714,14 @@
      (xan-let-ok ((er (xan-vc-eval (car exprs) env st genv nil)))
        (xan-vc-eval-progn-rest (cdr exprs) env er genv exp-k nil)))))
 
+;; Continue evaluating remaining progn expressions across each branch produced by an earlier side expression.
 (def xan-vc-eval-progn-rest (exprs env brs genv exp-k acc)
   (if (null brs)
     (cons t (reverse acc))
     (xan-let-ok ((er (xan-vc-eval-progn exprs env (at (car brs) 2) genv exp-k)))
       (xan-vc-eval-progn-rest exprs env (cdr brs) genv exp-k (xan-rev-append er acc)))))
 
+;; Symbolically evaluate a body expression sequence across every bound (env . state) pair.
 (def xan-vc-eval-over-ests (body ests genv exp-k acc)
   (if (null ests)
     (cons t (reverse acc))
@@ -5374,6 +5733,7 @@
 (def xan-vc-known-const (vid hyps-le)
   (xan-vc-known-const-loop vid hyps-le nil nil))
 
+;; Scan unit bounds in linear hypotheses to detect when an integer variable is pinned to an exact constant.
 (def xan-vc-known-const-loop (vid hyps lo hi)
   (if (null hyps)
     (if (and (not (null lo)) (not (null hi)) (= lo hi)) lo nil)
@@ -5389,9 +5749,11 @@
         (xan-vc-known-const-loop vid (cdr hyps) lo hi)))))
 
 ;; Evaluate binary arithmetic op on arg branches
+;; Compute exact BigInt 2^k for constant fxshl shift multiplication.
 (def xan-pow2-loop (k acc)
   (if (fx<= k 0) acc (xan-pow2-loop (fx- k 1) (* acc 2))))
 
+;; Prove every integer-typed argument in a call or constructor fits within its required runtime domain [lo, hi].
 (def xan-vc-prove-int-args-range (aids ks lo hi st desc)
   (if (null aids)
     (cons t st)
@@ -5401,6 +5763,7 @@
           (xan-vc-prove-int-args-range (cdr aids) (cdr ks) lo hi r desc))
         (xan-vc-prove-int-args-range (cdr aids) (cdr ks) lo hi st desc)))))
 
+;; Symbolically evaluate exact and fixnum arithmetic (+, -, *, /, mod, fx*, fxshl), generating overflow and div!=0 VCs.
 (def xan-vc-eval-arith-op (op is-fx brs acc)
   (if (null brs)
     (cons t (reverse acc))
@@ -5486,6 +5849,7 @@
             (t (cons nil (cat "Unsupported arithmetic op: " (str op))))))))))
 
 ;; Evaluate typed vector operations with FULL runtime bounds, cap & domain safety VCs
+;; Return the runtime maximum allocation length cap for a typed vector kind.
 (def xan-vc-vec-cap-for (vt)
   (case vt
     (i64vec (xan-i64vec-cap))
@@ -5495,6 +5859,7 @@
     (f64vec (xan-i64vec-cap))
     (else 0)))
 
+;; Prove a vector element value fits within the element domain of i64-vec (fix61), i32-vec, u8-vec, or f32-vec.
 (def xan-vc-prove-vec-elem-range (st vt val-id val-k)
   (cond
     ((eq vt 'i64vec)
@@ -5515,9 +5880,11 @@
        (cons nil "f32-vec element must be float or int")))
     (t (cons nil "unknown vector type"))))
 
+;; Return the symbolic element kind ('float for f32-vec, 'int for integer vectors).
 (def xan-vc-vec-elem-kind (vt)
   (if (eq vt 'f32vec) 'float 'int))
 
+;; Symbolically evaluate typed vector ops and len/length, discharging bounds, cap, equal-length, and element-range VCs.
 (def xan-vc-eval-vec-op (op brs acc)
   (if (null brs)
     (cons t (reverse acc))
@@ -5696,6 +6063,7 @@
                (xan-vc-eval-vec-op op (cdr brs) (cons (vec rid 'int s1) acc))))))
         (t (xan-err-cat "Unsupported vector op: " (str op)))))))
 
+;; Extract (ctor-name . field-ids) if a term ID directly denotes an ADT constructor application.
 (def xan-vc-ctor-info-of (tid terms)
   (if (not (has terms tid))
     nil
@@ -5704,6 +6072,7 @@
         (cons (cdr (at d 1)) (at d 2))
         nil))))
 
+;; Search path term-equality hypotheses to find a known ADT constructor bound to a scrutinee term.
 (def xan-vc-find-bound-ctor-loop (sv teqs terms)
   (if (null teqs)
     nil
@@ -5716,6 +6085,7 @@
         (let ((ci (xan-vc-ctor-info-of other terms)))
           (if (not (null ci)) ci (xan-vc-find-bound-ctor-loop sv (cdr teqs) terms)))))))
 
+;; Return the known ADT constructor and field IDs for a scrutinee term from its descriptor or path equalities.
 (def xan-vc-find-bound-ctor (sv st)
   (let ((c0 (xan-vc-ctor-info-of sv (at st 1))))
     (if (not (null c0)) c0 (xan-vc-find-bound-ctor-loop sv (at st 4) (at st 1)))))
@@ -5830,15 +6200,18 @@
          (t (xan-err-cat "Unsupported match pattern: " (str hd))))))
     (t (cons nil "Unsupported match pattern"))))
 
+;; Pair a symbolic environment with every state in a list.
 (def xan-vc-tag-env (env sts acc)
   (if (null sts) (reverse acc) (xan-vc-tag-env env (cdr sts) (cons (cons env (car sts)) acc))))
 
+;; Resolve formal struct/ADT field type specs into concrete semantic kinds under a type-parameter binding map.
 (def xan-vc-field-kinds (fspecs smap dmap tp-bind acc)
   (if (null fspecs)
     (cons t (reverse acc))
     (let ((k (xan-type-kind (cdr (car fspecs)) smap dmap tp-bind)))
       (if (null k) (cons nil nil) (xan-vc-field-kinds (cdr fspecs) smap dmap tp-bind (cons k acc))))))
 
+;; Allocate fresh symbolic variables for unpacked ADT constructor fields, assuming fix61 bounds on i64 fields.
 (def xan-vc-alloc-adt-fields (pats fks st acc)
   (if (null fks)
     (cons (reverse acc) st)
@@ -5848,10 +6221,12 @@
            (s1 (if (eq fk 'int) (xan-st-assume-range (cdr ar) fid (xan-fx-min) (xan-fx-max)) (cdr ar))))
       (xan-vc-alloc-adt-fields (cdr pats) (cdr fks) s1 (cons fid acc)))))
 
+;; Constrain sizeof(ctor) = 1 + sum(sizeof(adt_field_i)) to enable structural termination proofs.
 (def xan-vc-add-adt-sizeof-eq (sv-sz fids fks st)
   (let ((r (xan-vc-sum-adt-sizes fids fks st (xan-lin-const 1))))
     (xan-st-add-eq-int (cdr r) (xan-lin-sub (xan-lin-var sv-sz) (car r)))))
 
+;; Sum the structural sizeof terms of all ADT-typed fields of a constructor.
 (def xan-vc-sum-adt-sizes (fids fks st lin-acc)
   (if (null fids)
     (cons lin-acc st)
@@ -5862,12 +6237,14 @@
             (xan-lin-add lin-acc (xan-lin-var (car sr)))))
         (xan-vc-sum-adt-sizes (cdr fids) (cdr fks) st lin-acc)))))
 
+;; Match constructor sub-patterns left-to-right against unpacked field IDs, collecting matched and fallthrough states.
 (def xan-vc-match-subpats (pats fids fks ests fsts genv)
   (if (or (null pats) (null ests))
     (cons t (vec ests fsts))
     (xan-let-ok ((r (xan-vc-match-subpat-one (car pats) (car fids) (car fks) ests genv nil fsts)))
       (xan-vc-match-subpats (cdr pats) (cdr fids) (cdr fks) (at r 0) (at r 1) genv))))
 
+;; Match one constructor field pattern, expanding nested ADT fields into disjoint variants when refutable.
 (def xan-vc-match-subpat-one (pat fid fk ests genv macc facc)
   (if (null ests)
     (cons t (vec (reverse macc) facc))
@@ -5884,6 +6261,7 @@
           (xan-rev-append (at sr 0) macc)
           (xan-rev-append (at sr 1) facc))))))
 
+;; Evaluate (or ...) pattern alternatives sequentially, threading unmatched states to subsequent alternatives.
 (def xan-vc-match-or-alts (alts sv sk env rem-sts genv macc)
   (if (or (null alts) (null rem-sts))
     (cons t (vec (reverse macc) rem-sts))
@@ -5891,6 +6269,7 @@
       (xan-vc-match-or-alts (cdr alts) sv sk env (at r 1) genv
         (xan-rev-append (at r 0) macc)))))
 
+;; Match one (or ...) alternative pattern across all remaining unmatched states.
 (def xan-vc-match-or-step (pat sv sk env sts genv macc facc)
   (if (null sts)
     (cons t (vec (reverse macc) (reverse facc)))
@@ -5919,6 +6298,7 @@
                (s4 (xan-st-add-teq s3 sv cid)))
           (xan-vc-expand-adt-variants (cdr vlist) sv sk tp-bind st genv (cons s4 acc)))))))
 
+;; Expand every unexpanded ADT scrutinee state into disjoint variant cases before matching.
 (def xan-vc-expand-adt-sts (sv sk sts genv acc)
   (if (null sts)
     (cons t (reverse acc))
@@ -5938,6 +6318,7 @@
                      (cons t sts))))
     (xan-vc-eval-match-clauses-loop cls sv sk env er cov-adts genv exp-k acc-brs)))
 
+;; Walk match clauses, evaluating :when guards and bodies on matched states and failing on reachable fallthrough.
 (def xan-vc-eval-match-clauses-loop (cls sv sk env sts cov-adts genv exp-k acc-brs)
   (cond
     ((null sts) (cons t (reverse acc-brs)))
@@ -5967,6 +6348,7 @@
                        (xan-vc-eval-match-clauses-loop (cdr cls) sv sk env next-sts ncov genv exp-k
                          (xan-rev-append br acc-brs))))))))))))))
 
+;; Match a single clause's top-level pattern against every currently surviving fallthrough state.
 (def xan-vc-match-arm-sts (pat sv sk env sts genv is-top macc facc)
   (if (null sts)
     (cons t (vec (reverse macc) (reverse facc)))
@@ -5975,6 +6357,7 @@
         (xan-rev-append (at r 0) macc)
         (xan-rev-append (at r 1) facc)))))
 
+;; Split pattern-matched (env . state) pairs across a :when guard into guard-true and guard-false paths.
 (def xan-vc-eval-guard-ests (guard ests genv tacc facc)
   (if (null ests)
     (cons t (cons (reverse tacc) (reverse facc)))
@@ -6001,6 +6384,7 @@
            (let ((sr (xan-st-sizeof s1 id))) (cons t (cons (car sr) (cdr sr)))))
           (t (cons nil (cat "Unsupported decreases measure type: " (str k)))))))))
 
+;; Evaluate all expressions in a (decreases ...) tuple into non-negative integer measure term IDs.
 (def xan-vc-eval-measures (decs env st genv acc)
   (if (null decs)
     (cons t (cons (reverse acc) st))
@@ -6015,6 +6399,7 @@
     (xan-let-ok ((r (xan-vc-prove-le st (xan-lin-var-c (car ids) -1) (cat desc " >= 0"))))
       (xan-vc-prove-all-nonneg (cdr ids) r desc))))
 
+;; Preserve updated VC and certificate counters from a sub-proof without leaking temporary path hypotheses.
 (def xan-st-with-counts (st n-vc n-cert)
   (vec (at st 0) (at st 1) (at st 2) (at st 3)
        (at st 4) (at st 5) n-vc n-cert))
@@ -6040,6 +6425,7 @@
             (xan-let-ok ((r2 (xan-vc-prove-lex-dec (cdr cur-ids) (cdr arg-ids) st-eq)))
               (cons t (xan-st-with-counts st1 (at r2 6) (at r2 7))))))))))
 
+;; Collect entry and recursive-call sizeof term IDs for all ADT parameters in fixed parameter order.
 (def xan-vc-collect-adt-sizes (adt-ps arg-ids st c-acc a-acc)
   (if (null adt-ps)
     (vec (reverse c-acc) (reverse a-acc) st)
@@ -6070,6 +6456,7 @@
     (xan-vc-bind-call-env (cdr pnames) (cdr aids) (cdr aks)
       (put env (car pnames) (cons (car aids) (car aks))))))
 
+;; Verify call argument count and strict semantic kind compatibility against a function or constructor signature.
 (def xan-vc-check-arg-kinds (aks pkinds fn-nm)
   (cond
     ((and (null aks) (null pkinds)) (cons t nil))
@@ -6256,11 +6643,13 @@
 
 ;; --- 5b. Control Flow, Struct/ADT/Call Evaluators & Top-Level Program Verifier ---
 
+;; Wrap each path state in a list with a shared symbolic result term ID and kind.
 (def xan-vc-sts-to-brs (sts vid k acc)
   (if (null sts)
     (reverse acc)
     (xan-vc-sts-to-brs (cdr sts) vid k (cons (vec vid k (car sts)) acc))))
 
+;; Symbolically evaluate an expression on every state in a list while enforcing the 128-branch cap.
 (def xan-vc-eval-on-sts (expr env sts genv exp-k acc)
   (if (null sts)
     (cons t (reverse acc))
@@ -6270,6 +6659,7 @@
           (cons nil "Verification failed: branch limit (128) exceeded")
           (xan-vc-eval-on-sts expr env (cdr sts) genv exp-k nacc))))))
 
+;; Symbolically evaluate cond clauses sequentially, returning false/nil on any surviving fallthrough states.
 (def xan-vc-eval-cond-clauses (cls env sts genv exp-k acc)
   (cond
     ((null sts) (cons t (reverse acc)))
@@ -6287,6 +6677,7 @@
              (xan-vc-eval-cond-clauses (cdr cls) env fsts genv exp-k
                (xan-rev-append tr acc)))))))))
 
+;; Validate case clause structure and reject duplicate default (t/else) branches or improper datum lists.
 (def xan-case-validate-clauses (cls seen-def)
   (if (null cls)
     (cons t nil)
@@ -6303,6 +6694,7 @@
              (cons nil "Malformed case datum list"))
             (t (xan-case-validate-clauses (cdr cls) seen-def))))))))
 
+;; Split a state across a case clause's default marker, single datum, or datum list.
 (def xan-vc-case-match-keys (keys sv sk st)
   (cond
     ((or (eq keys 'else) (eq keys t))
@@ -6312,6 +6704,7 @@
     (t
      (xan-vc-case-match-key-list (list keys) sv sk (list st) nil))))
 
+;; Match a case clause's list of literal datums sequentially, accumulating matched and unmatched states.
 (def xan-vc-case-match-key-list (ks sv sk rem-sts macc)
   (if (or (null ks) (null rem-sts))
     (cons t (cons (reverse macc) rem-sts))
@@ -6320,6 +6713,7 @@
         (xan-vc-case-match-key-list (cdr ks) sv sk (cdr r)
           (xan-rev-append (car r) macc))))))
 
+;; Split states on equality/disequality against one integer, symbol, or string case datum.
 (def xan-vc-case-one-key (k sv sk sts macc facc)
   (if (null sts)
     (xan-let-ok ((mp (xan-vc-prune-states (reverse macc) nil))
@@ -6344,6 +6738,7 @@
              (cons (xan-st-add-tne (cdr lr) sv (car lr)) facc))))
         (t (cons nil "Unsupported case key type in verified function"))))))
 
+;; Symbolically evaluate case clauses across surviving scrutinee states, returning nil on fallthrough.
 (def xan-vc-eval-case-clauses (cls sv sk env sts genv exp-k acc)
   (cond
     ((null sts) (cons t (reverse acc)))
@@ -6358,6 +6753,7 @@
          (xan-vc-eval-case-clauses (cdr cls) sv sk env (cdr mr) genv exp-k
            (xan-rev-append br acc)))))))
 
+;; Partition a list of scrutinee states into those matching a case clause's keys and those falling through.
 (def xan-vc-case-split-sts (keys sv sk sts macc facc)
   (if (null sts)
     (cons t (cons (reverse macc) (reverse facc)))
@@ -6366,6 +6762,7 @@
         (xan-rev-append (car r) macc)
         (xan-rev-append (cdr r) facc)))))
 
+;; Dispatch symbolic case evaluation across every branch returned by evaluating the scrutinee.
 (def xan-vc-eval-case-brs (cls sbrs env genv exp-k acc)
   (if (null sbrs)
     (cons t (reverse acc))
@@ -6373,6 +6770,7 @@
       (xan-let-ok ((r (xan-vc-eval-case-clauses cls (at b 0) (at b 1) env (list (at b 2)) genv exp-k nil)))
         (xan-vc-eval-case-brs cls (cdr sbrs) env genv exp-k (xan-rev-append r acc))))))
 
+;; Dispatch symbolic match evaluation across every branch returned by evaluating the scrutinee.
 (def xan-vc-eval-match-brs (cls sbrs env genv exp-k acc)
   (if (null sbrs)
     (cons t (reverse acc))
@@ -6380,6 +6778,7 @@
       (xan-let-ok ((r (xan-vc-eval-match-clauses cls (at b 0) (at b 1) env (list (at b 2)) (map) genv exp-k nil)))
         (xan-vc-eval-match-brs cls (cdr sbrs) env genv exp-k (xan-rev-append r acc))))))
 
+;; Symbolically evaluate (cons h t), checking list-tail kind compatibility and constraining vlen(cons) = vlen(t) + 1.
 (def xan-vc-eval-cons-brs (brs exp-k acc)
   (if (null brs)
     (cons t (reverse acc))
@@ -6452,6 +6851,7 @@
                         (xan-vc-eval-adt-ctor cname (cdr brs) genv exp-k (cons (vec cid rk s2) acc))))))))))))))
 
 ;; Struct ops: make-S, S-f, S-with-f
+;; Populate the struct-op lookup map with accessor ('get) and updater ('with) descriptors for a struct's fields.
 (def xan-build-sopmap-fields (sn sstr srec fields idx m)
   (if (null fields)
     m
@@ -6461,9 +6861,11 @@
            (m2 (put m1 (sym (cat sstr "-with-" fstr)) (vec 'with sn srec idx (cdr f)))))
       (xan-build-sopmap-fields sn sstr srec (cdr fields) (fx+ idx 1) m2))))
 
+;; Map every symbol alias in a list to a shared descriptor value.
 (def xan-put-sym-list (syms val m)
   (if (null syms) m (xan-put-sym-list (cdr syms) val (put m (car syms) val))))
 
+;; Build the complete struct-op lookup table mapping make-S, S-f, and S-with-f to their descriptors.
 (def xan-build-sopmap (snames smap m)
   (if (null snames)
     m
@@ -6475,6 +6877,7 @@
         (xan-build-sopmap-fields sn sstr srec (at srec 1) 0)
         (xan-build-sopmap (cdr snames) smap)))))
 
+;; Return true if every field of a struct has integer kind 'int.
 (def xan-struct-fields-all-int-p (fspecs smap dmap)
   (cond
     ((null fspecs) t)
@@ -6482,6 +6885,7 @@
      (xan-struct-fields-all-int-p (cdr fspecs) smap dmap))
     (t nil)))
 
+;; Detect monomorphic 1..6-field all-i64 structs that the compiler stores as raw 64-bit integers instead of fix61.
 (def xan-struct-is-raw-i64-p (srec smap dmap)
   (let* ((tps (at srec 0))
          (fspecs (at srec 1))
@@ -6489,6 +6893,7 @@
     (and (null tps) (fx>= nf 1) (fx<= nf 6)
          (xan-struct-fields-all-int-p fspecs smap dmap))))
 
+;; Symbolically evaluate make-S, S-f, and S-with-f (lowering updaters to make-S), checking field types and int bounds.
 (def xan-vc-eval-struct-op (sinfo brs genv exp-k acc)
   (if (null brs)
     (cons t (reverse acc))
@@ -6579,6 +6984,7 @@
                        (xan-vc-eval-struct-op sinfo (cdr brs) genv exp-k (cons (vec (car ar) sk (cdr ar)) acc))))))))))
         (t (cons nil "Unknown struct op"))))))
 
+;; Build the field-ID vector for S-with-f(s, v) by projecting unchanged fields via sget and substituting v at fidx.
 (def xan-vc-build-updated-fields (sn fspecs tp-bind sid fidx vid cur st genv acc)
   (cond
     ((null fspecs) (cons t (cons (reverse acc) st)))
@@ -6646,6 +7052,7 @@
                      (xan-rev-append (xan-vc-sts-to-brs er rid ret-k nil) acc))))))))))))
 
 ;; Verify one typed pure defun!
+;; Allocate fresh symbolic variables for a function's parameters, optionally assuming fix61 bounds on i64 params.
 (def xan-vc-alloc-params (pnames pkinds idx st env pids adt-ps bound-i64-p)
   (if (null pnames)
     (vec st env (reverse pids) (reverse adt-ps))
@@ -6660,6 +7067,7 @@
       (xan-vc-alloc-params (cdr pnames) (cdr pkinds) (fx+ idx 1) s1
         (put env pn (cons vid pk)) (cons vid pids) nadt bound-i64-p))))
 
+;; Check return type, fix61 return bounds, and all ensures postconditions on every symbolic exit branch.
 (def xan-vc-check-ensures-on-brs (brs ret-k ens base-env genv nm vc-acc cert-acc)
   (if (null brs)
     (cons t (cons vc-acc cert-acc))
@@ -6718,12 +7126,14 @@
              (cons nil (cat "Verification error in " (str nm) ": requires precondition is unsatisfiable (vacuous contract rejected)"))
              (xan-vc-verify-defun-on-req-sts d sig env0 req-sts g0 g-ct decs ens ret-k 0 0))))))))
 
+;; Return true if any parameter kind in a list is an ADT ('data) eligible for structural recursion.
 (def xan-has-adt-kind-p (ks)
   (cond
     ((null ks) nil)
     ((and (pairp (car ks)) (eq (car (car ks)) 'data)) t)
     (t (xan-has-adt-kind-p (cdr ks)))))
 
+;; Evaluate entry decreases measures, symbolically run a defun body, and prove ensures over each requires branch.
 (def xan-vc-verify-defun-on-req-sts (d sig env0 req-sts g0 g-ct decs ens ret-k vc-acc cert-acc)
   (if (null req-sts)
     (cons t (vec (or (not (null (at sig 3))) (not (null ens)) (not (null decs))) vc-acc cert-acc))
@@ -6742,13 +7152,16 @@
 ;; Safety check for untyped pure functions (strict fail-closed whitelist: rejects trapping ops,
 ;; unproved arithmetic/vec/fx ops, bare nullary ADTs, non-values bind, non-exhaustive match,
 ;; recursion, and calls to typed/contracted functions)
+;; Remove shadowed variable names from the untyped safety checker's constant-vector environment.
 (def xan-del-syms (syms env)
   (if (null syms) env (xan-del-syms (cdr syms) (del env (car syms)))))
 
+;; Recognize a constant (f64 <number>) literal form in the untyped safety checker.
 (def xan-untyped-f64-lit-p (e)
   (and (pairp e) (xan-proper-list-p e) (eq (car e) 'f64)
        (fx= (xan-proper-list-len (cdr e)) 1) (numberp (cadr e))))
 
+;; Verify a compile-time constant vector element satisfies its typed-vector domain in untyped code.
 (def xan-untyped-elem-const-ok-p (vt e)
   (cond
     ((eq vt 'u8vec) (and (numberp e) (>= e 0) (<= e 255)))
@@ -6758,6 +7171,7 @@
      (or (numberp e) (xan-untyped-f64-lit-p e)))
     (t nil)))
 
+;; Verify every constant element in a literal list fits its target typed-vector domain.
 (def xan-untyped-elem-list-ok-p (vt xs)
   (cond
     ((null xs) t)
@@ -6765,9 +7179,11 @@
      (xan-untyped-elem-list-ok-p vt (cdr xs)))
     (t nil)))
 
+;; Return true if a literal is an integer within signed 61-bit fixnum bounds.
 (def xan-untyped-is-fx-lit (x)
   (and (numberp x) (>= x (xan-fx-min)) (<= x (xan-fx-max))))
 
+;; Check that every argument in a list is a provably safe integer-constant expression.
 (def xan-untyped-int-const-list-p (xs)
   (cond
     ((null xs) t)
@@ -6775,6 +7191,7 @@
      (xan-untyped-int-const-list-p (cdr xs)))
     (t nil)))
 
+;; Check that an untyped arithmetic expression consists solely of integer constants with non-zero divisors.
 (def xan-untyped-int-const-expr-p (e)
   (cond
     ((numberp e) t)
@@ -6791,6 +7208,7 @@
          (t nil))))
     (t nil)))
 
+;; Verify that a fixnum operation in untyped code operates on constant fixnums with no overflow or div-by-zero.
 (def xan-untyped-fx-const-ok-p (op args)
   (if (not (fx= (xan-proper-list-len args) 2))
     nil
@@ -6810,6 +7228,7 @@
         ((eq op 'fxshr) (and (>= b 0) (<= b 60)))
         (t nil)))))
 
+;; Recognize any i64-vec-*, i32-vec-*, u8-vec-*, f32-vec-*, or f64-vec-* operator name.
 (def xan-is-typed-vec-op-p (hd)
   (let ((s (string-downcase (str hd))))
     (or (xan-str-starts-with-p s "i64-vec-")
@@ -6876,6 +7295,7 @@
          (t nil))))
     (t nil)))
 
+;; Require untyped match expressions to include at least one unguarded irrefutable catch-all clause.
 (def xan-untyped-match-has-catchall-p (cls vmap)
   (if (null cls)
     nil
@@ -6884,12 +7304,14 @@
         t
         (xan-untyped-match-has-catchall-p (cdr cls) vmap)))))
 
+;; Run the fail-closed untyped safety whitelist across a sequence of expressions.
 (def xan-untyped-safety-list (xs bvars env tsigs vmap sopmap fnmap ctx)
   (if (null xs)
     (cons t nil)
     (xan-let-ok ((r (xan-untyped-safety-expr (car xs) bvars env tsigs vmap sopmap fnmap ctx)))
       (xan-untyped-safety-list (cdr xs) bvars env tsigs vmap sopmap fnmap ctx))))
 
+;; Audit untyped let/let*/par-let bindings while tracking statically known constant-vector lengths.
 (def xan-untyped-safety-binds (bs bvars out-bvars env out-env seq-p tsigs vmap sopmap fnmap ctx)
   (if (null bs)
     (cons t (cons out-bvars out-env))
@@ -6904,6 +7326,7 @@
                (nenv (if (not (null vi)) (put out-env nm vi) (del out-env nm))))
           (xan-untyped-safety-binds (cdr bs) bvars nbv env nenv seq-p tsigs vmap sopmap fnmap ctx))))))
 
+;; Strict fail-closed safety checker for untyped pure functions, rejecting trapping ops, recursion, and typed-callee calls.
 (def xan-untyped-safety-expr (expr bvars env tsigs vmap sopmap fnmap ctx)
   (cond
     ((or (numberp expr) (stringp expr) (null expr) (eq expr t) (vecp expr))
@@ -7096,16 +7519,19 @@
          (t
           (cons nil (cat "Safety error in untyped " ctx ": unverified or potentially trapping op (" (str hd) " ...) requires type annotations"))))))))
 
+;; Audit all cond clauses under the untyped safety whitelist.
 (def xan-untyped-safety-cond (cls bvars env tsigs vmap sopmap fnmap ctx)
   (if (null cls) (cons t nil)
     (xan-let-ok ((r (xan-untyped-safety-list (car cls) bvars env tsigs vmap sopmap fnmap ctx)))
       (xan-untyped-safety-cond (cdr cls) bvars env tsigs vmap sopmap fnmap ctx))))
 
+;; Audit all case branch bodies under the untyped safety whitelist.
 (def xan-untyped-safety-case (cls bvars env tsigs vmap sopmap fnmap ctx)
   (if (null cls) (cons t nil)
     (xan-let-ok ((r (xan-untyped-safety-list (cdr (car cls)) bvars env tsigs vmap sopmap fnmap ctx)))
       (xan-untyped-safety-case (cdr cls) bvars env tsigs vmap sopmap fnmap ctx))))
 
+;; Audit match :when guards and bodies under the untyped safety whitelist while tracking shadowed pattern variables.
 (def xan-untyped-safety-match (cls bvars env tsigs vmap sopmap fnmap ctx)
   (if (null cls)
     (cons t nil)
@@ -7137,9 +7563,11 @@
         (xan-let-ok ((sf (xan-vc-prove-pred (list 'equal lhs rhs) env0 st1 g0 (cat "law " (str lnm)))))
           (cons t (cons (at sf 6) (at sf 7))))))))
 
+;; Build a list repeating a single semantic kind n times (for universally quantified law variables).
 (def xan-repeat-kind (n k acc)
   (if (fx<= n 0) acc (xan-repeat-kind (fx- n 1) k (cons k acc))))
 
+;; Return true if any element in a parameter-type list carries an explicit type annotation.
 (def xan-has-any-nonnull-p (xs)
   (cond
     ((null xs) nil)
@@ -7168,12 +7596,14 @@
             (cons t (vec pnames (cdr pkr) ret-k reqs ens decs
                       (or (eq kind 'self) (eq kind 'mutual)) (eq kind 'mutual)))))))))
 
+;; Resolve every parameter type annotation in a typed signature to a valid non-nil semantic kind.
 (def xan-typed-param-kinds (ptypes smap dmap acc)
   (if (null ptypes)
     (cons t (reverse acc))
     (let ((k (xan-type-kind (car ptypes) smap dmap nil)))
       (if (null k) (cons nil nil) (xan-typed-param-kinds (cdr ptypes) smap dmap (cons k acc))))))
 
+;; Build the verified typed-signature table for all fully-typed pure defuns, rejecting partially-typed signatures.
 (def xan-build-tsigs (defuns smap dmap recursion tsigs)
   (if (null defuns)
     (cons t tsigs)
@@ -7212,6 +7642,7 @@
                        (r4 (xan-audit-expr-list (at d 9) bnd name allowed effects dmap smap vmap)))
             (xan-audit-all-defuns (cdr defuns) allowed effects dmap smap vmap)))))))
 
+;; Audit all top-level law/bidi-law/verify-theorem forms for duplicate names, purity, and hygiene.
 (def xan-audit-all-laws (laws allowed effects dmap smap vmap seen)
   (if (null laws)
     (cons t nil)
@@ -7225,6 +7656,7 @@
                      (r2 (xan-audit-expr (nth 4 f) bnd (cat "law " lnm) allowed effects dmap smap vmap)))
           (xan-audit-all-laws (cdr laws) allowed effects dmap smap vmap (put seen name t)))))))
 
+;; Verify every pure defun (full certifying VC verification for typed defuns; fail-closed whitelist for untyped).
 (def xan-verify-all-defuns (defuns smap dmap vmap fnmap tsigs cg sopmap recursion specs vcs certs)
   (if (null defuns)
     (cons t (vec specs vcs certs))
@@ -7256,6 +7688,7 @@
                (xan-let-ok ((sr (xan-untyped-safety-list (at d 9) bvars (map) tsigs vmap sopmap fnmap (str nm))))
                  (xan-verify-all-defuns (cdr defuns) smap dmap vmap fnmap tsigs cg sopmap next specs vcs certs))))))))))
 
+;; Verify every law, bidi-law, and verify-theorem via kernel polynomial equality or certifying LIA/CC VCs.
 (def xan-verify-all-laws (laws smap dmap vmap fnmap tsigs cg sopmap lcnt vcs certs)
   (if (null laws)
     (cons t (vec lcnt vcs certs))
@@ -7294,16 +7727,19 @@
                      (fx+ (at vd 1) (at vl 1))
                      (fx+ (at vd 2) (at vl 2))))))))
 
+;; Parse an Alien source string with builtin parse-lisp (failing closed on floats) and run full verification.
 (def xan-verify-source (src) !try
   (xan-let-ok ((forms (xan-parse-lisp src)))
     (xan-verify-forms forms)))
 
 ;; Kernel-Certified Optimizer Equivalence Verification (--equiv-orig <orig.aln> --file <opt.aln>)
+;; Recursively normalize a list of subexpressions from fx ops to exact integer ring ops for equiv polynomial checking.
 (def xan-strip-fx-poly-list (xs acc)
   (if (null xs)
     (reverse acc)
     (xan-strip-fx-poly-list (cdr xs) (cons (xan-strip-fx-poly (car xs)) acc))))
 
+;; Strip verified-safe fx+/fx-/fx*/fxshl into exact ring ops (+, -, *) for kernel polynomial equivalence fallback.
 (def xan-strip-fx-poly (expr)
   (cond
     ((or (numberp expr) (symbolp expr)) expr)
@@ -7319,6 +7755,7 @@
          (t expr))))
     (t expr)))
 
+;; Verify each optimized exit branch matches an original exit branch's type, fix61 range, and certified value equality.
 (def xan-vc-check-equiv-brs2 (id1 k1 brs2 ret-k smap dmap nm poly-ok vc-acc cert-acc)
   (if (null brs2)
     (cons t (cons vc-acc cert-acc))
@@ -7360,6 +7797,7 @@
              (t
               (cons nil (cat "Equivalence failed in " (str nm) ": unmodeled float/opaque equivalence"))))))))))
 
+;; For each original exit branch, symbolically run the optimized body in the same path state and prove value equality.
 (def xan-vc-check-equiv-brs1 (brs1 body2 env0 g-eq ret-k smap dmap nm poly-ok vc-acc cert-acc)
   (if (null brs1)
     (cons t (cons vc-acc cert-acc))
@@ -7375,6 +7813,7 @@
           (xan-vc-check-equiv-brs1 (cdr brs1) body2 env0 g-eq ret-k smap dmap nm poly-ok
             (fx+ vc-acc (car er)) (fx+ cert-acc (cdr er))))))))
 
+;; Prove behavioral equivalence between original and optimized function bodies across every requires entry state.
 (def xan-vc-prove-equiv-on-sts (body1 body2 env0 req-sts g-eq ret-k smap dmap nm poly-ok vc-acc cert-acc)
   (if (null req-sts)
     (cons t (cons vc-acc cert-acc))
@@ -7383,6 +7822,7 @@
       (xan-vc-prove-equiv-on-sts body1 body2 env0 (cdr req-sts) g-eq ret-k smap dmap nm poly-ok
         (fx+ vc-acc (car er)) (fx+ cert-acc (cdr er))))))
 
+;; Set up shared symbolic parameters and deterministic uninterpreted callees to prove one rewritten defun equivalent.
 (def xan-vc-prove-defun-equiv (d1 d2 sig smap dmap vmap fnmap tsigs cg sopmap)
   (let* ((nm (at d1 0))
          (pnames (at sig 0))
@@ -7409,6 +7849,7 @@
         (cons nil (cat "Equivalence error in " (str nm) ": requires precondition is unsatisfiable"))
         (xan-vc-prove-equiv-on-sts body1 body2 env0 req-sts g-eq ret-k smap dmap nm poly-ok 0 0)))))
 
+;; Verify that a function's name, parameters, types, capabilities, and contracts are unchanged by optimization.
 (def xan-defun-sig-equal-p (d1 d2)
   (and (eq (at d1 0) (at d2 0))
        (equal (at d1 1) (at d2 1))
@@ -7420,6 +7861,7 @@
        (equal (at d1 7) (at d2 7))
        (equal (at d1 8) (at d2 8))))
 
+;; Check signature invariance on every defun and prove semantic equivalence for every defun whose body changed.
 (def xan-verify-opt-equiv-defuns (ds1 ds2 p1 p2 rw-cnt vc-acc cert-acc)
   (if (null ds1)
     (cons t (vec rw-cnt vc-acc cert-acc))
@@ -7447,6 +7889,7 @@
                   (fx+ vc-acc (car eqr))
                   (fx+ cert-acc (cdr eqr))))))))))))
 
+;; Verify all defuns and laws in a prepared program AST so all callees are proven total and contract-sound.
 (def xan-verify-prepared-prog (p)
   (let* ((smap (at p 0)) (dmap (at p 1)) (vmap (at p 2))
          (defuns (at p 3)) (fnmap (at p 4)) (laws (at p 5))
@@ -7454,6 +7897,7 @@
     (xan-let-ok ((vdr (xan-verify-all-defuns defuns smap dmap vmap fnmap tsigs cg sopmap (at p 9) 0 0 0)))
       (xan-verify-all-laws laws smap dmap vmap fnmap tsigs cg sopmap 0 0 0))))
 
+;; Master --equiv-orig driver: verify both original and optimized programs and certify equivalence of every rewrite.
 (def xan-verify-opt-equiv (orig-src opt-src) !try
   (xan-let-ok ((pr1 (xan-parse-lisp orig-src))
                (pr2 (xan-parse-lisp opt-src))
@@ -7483,11 +7927,13 @@
 ;;; Section 6: Built-In Self-Test Suite (--self-test) & CLI Entrypoint
 ;;; ============================================================================
 
+;; Print a [PASS]/[FAIL] self-test result line and return its boolean outcome.
 (def xan-st-report (name pass detail) !io
   (progn
     (print (cat (if pass "[PASS] " "[FAIL] ") name " -- " detail))
     pass))
 
+;; Assert that every adversarial source program in a list is rejected by xan-verify-source.
 (def xan-st-all-rejected (srcs idx) !try
   (if (null srcs)
     (cons t idx)
@@ -8217,6 +8663,7 @@
       (and (car mine) (equal (cdr mine) (at ref 1)))
       (null (car mine)))))
 
+;; Self-test verifying exact reader parity with builtin parse-lisp, |...| symbol support, and f64 fail-closed rejection.
 (def xan-st-reader () (!io !try)
   (let* ((snips (list "(def f (x) (+ x 1))" "(a |b c| d) |;| |\"| |)| |(| 1 -2 a.b 1. .5 +5"
                       "(a . b) (a |.| b) (a . b c) (. a) '. '(x . y) #(. 1) #(|y| 2)" "'|x| ''q (quote |nil|) |nil| nil"
@@ -8245,6 +8692,7 @@
         (cat "snippets=" (if (car agree) "ok" (cdr agree)) " f64=" (if f64-rej "ok" "BAD")
              " bar-ok=" (if (car bar-ok) "ok" (cdr bar-ok)) " bar-bad=" (if (car bar-bad) "ok" (cdr bar-bad)))))))
 
+;; Check reader agreement with builtin parse-lisp across every snippet in the edge-case corpus.
 (def xan-st-all-agree (srcs idx) !try
   (cond
     ((null srcs) (cons t idx))
@@ -8253,6 +8701,7 @@
     (t
      (cons nil (cat "snippet #" (str idx) " disagrees with parse-lisp: " (car srcs))))))
 
+;; Assert that every positive source program in a list passes xan-verify-source.
 (def xan-st-all-rejected-not (srcs idx) !try
   (if (null srcs)
     (cons t idx)
@@ -8261,6 +8710,7 @@
         (xan-st-all-rejected-not (cdr srcs) (fx+ idx 1))
         (cons nil (cat "case #" (str idx) " unexpectedly FAILED (" (str (cdr r)) "): " (car srcs)))))))
 
+;; Execute all 9 built-in self-test suites (kernel forgeries, contracts, ADTs, modules, gaps, hardening, equiv, reader, CG).
 (def xan-run-self-test () (!io !try)
   (let* ((t0 (sys-time-ns))
          (p1 (xan-st-kernel-forgeries))
@@ -8279,6 +8729,7 @@
       (if ok 0 1))))
 
 ;; CLI Argument Parsing & Exported Entrypoint
+;; Print CLI usage and summary for alien-verify.
 (def xan-print-help () !io
   (progn
     (print "Usage: alien-verify --file <path> [--equiv-orig <orig.aln>] [--json] [--stats] | --self-test | --help")
@@ -8287,6 +8738,7 @@
     (print "  optimizer equivalence via an untrusted LIA/CC/poly solver gated by an independent kernel.")
     0))
 
+;; Parse CLI flags (--file, --equiv-orig, --json, --stats, --self-test, --help) into an options map.
 (def xan-parse-args (args opts)
   (if (null args)
     (cons t opts)
@@ -8311,6 +8763,7 @@
            (xan-parse-args (cdr rest) (put opts "equiv-orig" (car rest)))))
         (t (xan-err-cat "unknown argument: " a))))))
 
+;; Exported CLI entrypoint dispatching help, self-test, single-file verification, and --equiv-orig equivalence modes.
 (def xa-cli-main () (!io !fs-ro !try)
   (let* ((t0 (sys-time-ns))
          (argv (sys-argv))

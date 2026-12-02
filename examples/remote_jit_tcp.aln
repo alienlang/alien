@@ -25,11 +25,13 @@
   (JitBye))
 
 ;; Pure 0-tag helpers
+;; Pushes vector elements paired with depth d onto the explicit traversal stack for ast-bounded-loop.
 (def- ast-push-vec (v i n d stk)
   (if (fx>= i n)
     stk
     (ast-push-vec v (fx+ i 1) n d (cons (cons (at v i) d) stk))))
 
+;; Iterative worklist validator rejecting remote ASTs exceeding node budget, nesting depth, or 64 KiB strings.
 (def- ast-bounded-loop (stk rem max-depth)
   (cond
     ((fx< rem 0) nil)
@@ -61,9 +63,12 @@
             (ast-bounded-loop rest (fx- rem 1) max-depth)))
          (t (ast-bounded-loop rest (fx- rem 1) max-depth)))))))
 
+;; Checks that an untrusted remote AST obeys strict node-count, depth, and string-length bounds.
 (def- ast-bounded-p (form max-nodes max-depth)
   (ast-bounded-loop (list (cons form 0)) max-nodes max-depth))
 
+;; Validates incoming JitReq fields (unprivileged reply port, bounded AST, and entry name <= 128 bytes)
+;; so malformed requests are dropped before reaching the JIT sandbox.
 (def- valid-req-fields-p (reply-pid reply-port code fn-name) -> bool
   (and (pidp reply-pid)
        (numberp reply-port)
@@ -75,6 +80,7 @@
        (fx> (len fn-name) 0)
        (fx<= (len fn-name) 128)))
 
+;; Strips trailing CR/LF characters from sys-exec stdout strings such as mktemp paths and ports.
 (def- rstrip-nl-loop ((s str) (end i64)) -> str
   (if (fx<= end 0)
     ""
@@ -83,10 +89,13 @@
         (rstrip-nl-loop s (fx- end 1))
         (sub s 0 end)))))
 
+;; Ensures the client port differs from server port p1 by stepping colliding random draws in 20000..31999.
 (def- parse-port-pair ((p1 i64) (p2-raw i64)) -> i64
   (if (fx= p2-raw p1) (if (fx< p1 31999) (fx+ p1 1) 20000) p2-raw))
 
 ;; Server & Client shell functions with explicit minimal effect tags
+;; Receives validated JitReq messages, executes their AST inside a zero-cap sandbox (1 MiB / 100k steps),
+;; and replies with JitResp until JitBye or a 5-second idle timeout.
 (def srv-loop () (!actors !net !jit !try)
   (recv-match
     (JitBye 'bye)
@@ -105,10 +114,12 @@
     (_ (srv-loop))
     ((:after 5000) 'timeout)))
 
+;; Starts authenticated TCP node 1 on port and enters the sandboxed remote-JIT server loop.
 (def run-server ((port i64)) (!actors !net !jit !try)
   (node-listen 1 port)
   (srv-loop))
 
+;; Connects to node 1, ships a sample AST and payload in JitReq, awaits JitResp, and sends JitBye.
 (def run-client ((srv-port i64) (cli-port i64)) (!actors !net)
   (node-connect 1 "127.0.0.1" srv-port)
   (let* ((remote-main (make-pid 1 1))
@@ -126,10 +137,12 @@
     (send remote-main (JitBye))
     ans))
 
+;; Background actor that launches the separate JIT server process via sys-exec and reports its exit tuple.
 (def spawn-srv ((parent pid) (comp str) (srv-lp str) (port i64)) (!actors !exec)
   (send parent (sys-exec (list comp "--jit-aln" srv-lp "--call" "run-server"
                                "--args" (cat "(" (str port) ")")) "")))
 
+;; Creates a private 0700 temp directory (umask 077) for staging the server script, failing on bad output.
 (def- mk-priv-dir () -> str !exec
   (let* ((ex (sys-exec
                (list "/bin/sh" "-c"
@@ -149,6 +162,7 @@
       (int out)
       (error "no random port"))))
 
+;; Orchestrates the 2-process remote JIT demo on random loopback ports and cleans up the private temp dir.
 (def demo ((compiler-bin str)) (!actors !net !fs !exec)
   (let* ((p1 (random-port))
          (p2 (parse-port-pair p1 (random-port)))
