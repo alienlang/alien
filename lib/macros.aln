@@ -9,12 +9,15 @@
   (export when unless if-let when-let -> doto let-ok cond-let
           some-> as-> cond-> and-let*)
 
+  ;; Verifies a list is nil-terminated so macro validators reject dotted binding or clause lists.
   (def- proper-list-p (xs)
     (cond
       ((null xs) t)
       ((pairp xs) (proper-list-p (cdr xs)))
       (t nil)))
 
+  ;; Rejects non-symbols, booleans, keywords (:), effects (!), reader forms, and reserved
+  ;; compiler/stdlib prefixes (__xa_, __xam_, xa-std-) so macro expansions cannot forge internals.
   (def- valid-sym-p (s)
     (if (or (null (symbolp s)) (null s) (eq s t))
       nil
@@ -36,15 +39,18 @@
           ((and (>= n 7) (equal (sub low 0 7) "xa-std-")) nil)
           (t t)))))
 
+  ;; Restricts valid-sym-p to unqualified local variable names by forbidding module-qualified '/'.
   (def- valid-binder-p (s)
     (and (valid-sym-p s) (< (string-find (str s) "/" 0) 0)))
 
+  ;; Lowers a macro body list into nil, a bare single form, or (progn ...) to keep expansions minimal.
   (def- seq-body (body)
     (cond
       ((null body) nil)
       ((null (cdr body)) (car body))
       (t (cons 'progn body))))
 
+  ;; Validates a 2-element (var expr) binding pair with a legal local binder, erroring with the caller's name.
   (def- check-binding-pair (bnd who)
     (if (and (pairp bnd)
              (pairp (cdr bnd))
@@ -53,9 +59,11 @@
       t
       (error (cat who ": expected binding (var expr) with a valid variable symbol"))))
 
+  ;; Permits plain or module-qualified non-reserved symbols as callable heads in threading/doto steps.
   (def- valid-step-head-sym-p (s)
     (valid-sym-p s))
 
+  ;; Inserts the threaded accumulator as the first argument of a bare symbol or call list step.
   (def- thread-step (acc step who)
     (cond
       ((symbolp step)
@@ -69,22 +77,27 @@
            (error (cat who (cat ": invalid step head in " (format-sexp step)))))))
       (t (error (cat who (cat ": invalid step " (format-sexp step)))))))
 
+  ;; Left-folds threading steps via thread-step to build the nested expansion of ->.
   (def- thread-first-loop (acc steps)
     (if (null steps)
       acc
       (thread-first-loop (thread-step acc (car steps) "->") (cdr steps))))
 
+  ;; Rewrites each doto step to take the shared target gensym as its first argument in original order.
   (def- doto-steps (vsym steps acc)
     (if (null steps)
       (reverse acc)
       (doto-steps vsym (cdr steps) (cons (thread-step vsym (car steps) "doto") acc))))
 
+  ;; Pre-validates every (var expr) entry in a let-ok binding list before expansion.
   (def- check-let-ok-bnds (bnds)
     (if (null bnds)
       t
       (let ((_b (check-binding-pair (car bnds) "let-ok")))
         (check-let-ok-bnds (cdr bnds)))))
 
+  ;; Expands let-ok into nested hygienic match forms that short-circuit on err/nil pairs or #(err _)
+  ;; and unwrap ok/t payloads, raising a runtime error on any unrecognized result shape.
   (def- expand-let-ok (bnds body rgs vgs idx)
     (if (null bnds)
       (seq-body body)
@@ -109,6 +122,8 @@
                         (list '_ (list 'error "let-ok: expected ok/err result")))))
               rest))))))
 
+  ;; Expands cond-let into nested hygienic let/if checks, requiring (else ...) to be last
+  ;; and returning the tested value directly when a clause has no body forms.
   (def- expand-cond-let (clauses tgs idx)
     (if (null clauses)
       nil
@@ -137,6 +152,7 @@
                  (list 'let (list (list tsym expr))
                    (list 'if tsym then-expr else-expr))))))))))
 
+  ;; Expands some-> into short-circuiting let/if steps that return nil on the first nil intermediate.
   (def- expand-some-thread (x forms sgs idx)
     (if (null forms)
       x
@@ -149,12 +165,14 @@
         (list 'let (list (list ssym x))
           (list 'if ssym next-expr nil)))))
 
+  ;; Turns as-> step forms into sequential let* re-bindings of the user-chosen placeholder symbol.
   (def- as-thread-bindings (name forms)
     (if (null forms)
       nil
       (cons (list name (car forms))
             (as-thread-bindings name (cdr forms)))))
 
+  ;; Expands cond-> test/step pairs into sequential conditional updates, rejecting odd clause counts.
   (def- expand-cond-thread (acc clauses vgs idx)
     (cond
       ((null clauses) acc)
@@ -172,12 +190,15 @@
              (list 'let (list (list vsym branch))
                (expand-cond-thread vsym rest vgs (+ idx 1)))))))))
 
+  ;; Pre-validates every (var expr) entry in an and-let* binding list before expansion.
   (def- check-and-let-bnds (bnds)
     (if (null bnds)
       t
       (let ((_b (check-binding-pair (car bnds) "and-let*")))
         (check-and-let-bnds (cdr bnds)))))
 
+  ;; Builds the short-circuiting let/if chain for and-let*, yielding the last bound value when
+  ;; body is empty or t when both bindings and body are empty.
   (def- expand-and-let (bnds body vgs idx last-vsym)
     (if (null bnds)
       (cond
@@ -196,18 +217,22 @@
         (list 'let (list (list vsym expr))
           (list 'if vsym then-expr nil)))))
 
+  ;; Evaluates body forms in sequence when cond is truthy and returns nil otherwise.
   (defmacro when (cond &rest body)
     (cond
       ((null body) `(if ,cond nil nil))
       ((null (cdr body)) `(if ,cond ,(car body) nil))
       (t `(if ,cond (progn ,@body) nil))))
 
+  ;; Evaluates body forms in sequence only when cond is nil, returning nil when truthy.
   (defmacro unless (cond &rest body)
     (cond
       ((null body) `(if ,cond nil nil))
       ((null (cdr body)) `(if ,cond nil ,(car body)))
       (t `(if ,cond nil (progn ,@body)))))
 
+  ;; Evaluates the binding expression once into a hygienic temp; binds the var in then if truthy,
+  ;; or evaluates the optional single else expression (default nil) otherwise.
   (defmacro if-let (bnd then &rest else)
     (let ((_ok (check-binding-pair bnd "if-let")))
       (if (and (pairp else) (pairp (cdr else)))
@@ -218,6 +243,7 @@
                (let ((,(car bnd) val#)) ,then)
                ,else-expr))))))
 
+  ;; Evaluates the binding expression once and runs body with the var bound when truthy, else nil.
   (defmacro when-let (bnd &rest body)
     (let ((_ok (check-binding-pair bnd "when-let")))
       (cond
@@ -231,9 +257,11 @@
          `(let ((val# ,(nth 1 bnd)))
             (if val# (let ((,(car bnd) val#)) (progn ,@body)) nil))))))
 
+  ;; Thread-first macro: pipes x as the first argument through each successive step form or symbol.
   (defmacro -> (x &rest steps)
     (thread-first-loop x steps))
 
+  ;; Evaluates expr once, threads it as the first argument into each step, and returns that original value.
   (defmacro doto (expr &rest steps)
     (if (null steps)
       expr
@@ -243,20 +271,24 @@
            ,@forms
            ,vs))))
 
+  ;; Sequential result-unwrapping let* that short-circuits on (err . _)/(nil . _)/#(err _) values.
   (defmacro let-ok (bnds &rest body)
     (if (null (proper-list-p bnds))
       (error "let-ok: bindings must be a proper list")
       (let ((_ok (check-let-ok-bnds bnds)))
         (expand-let-ok bnds body `r# `v# 0))))
 
+  ;; Sequential conditional binding form executing the first truthy clause, with optional final (else ...).
   (defmacro cond-let (&rest clauses)
     (expand-cond-let clauses `t# 0))
 
+  ;; Nil-safe thread-first pipeline that short-circuits and returns nil if x or any step yields nil.
   (defmacro some-> (x &rest forms)
     (if (null (proper-list-p forms))
       (error "some->: steps must be a proper list")
       (expand-some-thread x forms `s# 0)))
 
+  ;; Threads expr through forms by re-binding name in a let*, allowing placement in any argument slot.
   (defmacro as-> (expr name &rest forms)
     (if (null (valid-binder-p name))
       (error (cat "as->: invalid binding variable " (format-sexp name)))
@@ -268,6 +300,7 @@
                   ,@(as-thread-bindings name forms))
              ,name)))))
 
+  ;; Threads expr through test/form pairs, applying each step (thread-first) only when its test is truthy.
   (defmacro cond-> (expr &rest clauses)
     (if (null (proper-list-p clauses))
       (error "cond->: clauses must be a proper list")

@@ -7,9 +7,11 @@
 ;; (extern ... nogc|fatal) claims. Local labels are NAME.<suffix>; the old hand routines kept global-looking
 ;; internal labels (rt_len_loop ...), which no other code referenced, so those internal names changed (the emitted
 ;; bytes did not): the oracle comparison is rename-aware (xa-sys-eq-mod-labels).
+;; Builds an Alien-S registry entry for a two-step pair accessor (caar/cadr/cdar/cddr) via call + tail-call.
 (def xa-sys-cxr-routine (lbl f1 f2)
   (list lbl '((p rdi)) (list '(result rax) (list 'call f1) '(set rdi rax) (list 'tail-call f2)) "pairs"))
 
+;; Builds an Alien-S predicate routine testing whether the low 3-bit value tag matches a given tag constant.
 (def xa-sys-tag-test (nm imm)
   (list nm nil
     (list '(result rax) '(set rax rdi) '(and rax 7) (list 'cmp 'rax imm) '(jump-if eq "rt_ret_t") '(jump "rt_ret_nil"))
@@ -40,6 +42,8 @@
       (epilogue))
     group))
 
+;; Master Alien-S routine registry of (name params body group) entries across pairs, preds, lists, vecs, SHA-256,
+;; distributed actor auth/handshake, OS cold paths, Unix sockets, and Eisel-Lemire/Ryu float routines.
 (def xa-sys-ported-routines ()
   (list
     (list "rt_b_cons" '((a rdi) (b rsi))
@@ -3791,14 +3795,17 @@
       "f64-ryu")
     ))
 
+;; Checks whether a routine name is registered in the Alien-S ported-routines table.
 (def xa-sys-registered-p (nm rs)
   (cond
     ((null rs) nil)
     ((equal (nth 0 (car rs)) nm) t)
     (t (xa-sys-registered-p nm (cdr rs)))))
 
+;; Returns the final form of an Alien-S routine body to inspect for a trailing (falls-into ...) directive.
 (def xa-sys-last-form (xs) (if (null (cdr xs)) (car xs) (xa-sys-last-form (cdr xs))))
 
+;; Finds the next registry entry belonging to the same emission group to verify fallthrough adjacency.
 (def xa-sys-next-in-group (rs group)
   (cond
     ((null rs) nil)
@@ -3813,6 +3820,7 @@
         (and (not (null nx)) (equal (nth 0 nx) (nth 1 lf))))
       t)))
 
+;; Emits every Alien-S routine in a named group in registry order after validating any (falls-into ...) targets.
 (def xa-sys-emit-registry (rs group acc)
   (cond
     ((null rs) acc)
@@ -3843,13 +3851,16 @@
     (xa-sys-emit-routine name params body acc)
     (error (cat "xa-sys-fn-onto: routine " (str name) " is not in xa-sys-ported-routines"))))
 
+;; Emits the pre-lowered Alien-S "pairs" group (cons/car/cdr/cxr routines) onto the instruction stream.
 (def xa-rt-emit-pairs-sys-onto (acc) (xa-sys-emit-group "pairs" acc))
 
+;; Emits the Alien-S "pairs" and "preds" runtime routine groups onto the instruction stream.
 (def xa-rt-emit-pairs-preds-onto (acc)
   (xa-asm acc
     (xa-rt-emit-pairs-sys-onto)
     (xa-sys-emit-group "preds")))
 
+;; Emits the rt_equal_bool entry guard incrementing the per-thread recursion depth counter (cap 512) in gs:[440].
 (def xa-rt-emit-eqb-depth-inc-onto (acc)
   (xa-asm acc
     (label "rt_equal_bool")
@@ -3863,6 +3874,7 @@
     (label "rt_eqb_dok")
     (mov-gsr 440 0)))
 
+;; Emits the rt_equal_bool return sequence decrementing the TLS depth counter in gs:[440] and loading 0 or 1.
 (def xa-rt-emit-eqb-ret-val-onto (lbl val acc)
   (xa-asm acc
     (mov-rgs 1 440)
@@ -3873,6 +3885,7 @@
     (label lbl)
     (mov-ri 0 val)))
 
+;; Emits list runtime groups (list-bulk, reverse, fbip-reverse, length, nth-elt) plus append, equal, assoc, and member.
 (def xa-rt-emit-list-ops-onto (acc)
   (xa-asm acc
     (xa-sys-emit-group "list-bulk")
@@ -3882,6 +3895,7 @@
     (xa-sys-emit-group "nth-elt")
     xa-rt-emit-append-equal-onto))
 
+;; Charges sandbox fuel proportional to string/slice byte length (len/64 + 1) during structural equality checks.
 (def xa-rt-emit-eqb-strfuel-onto (oklbl acc)
   (xa-asm acc
     (mov-rgs 0 320)
@@ -3895,6 +3909,7 @@
     (mov-gsr 328 0)
     (jcc "l" "rt_sandbox_fuel_err")
     (label oklbl)))
+;; Emits rt_b_append, structural rt_equal_bool/rt_b_equal (strings, pairs, vecs, maps, slices, f64, bigints), rt_b_assoc, and member.
 (def xa-rt-emit-append-equal-onto (acc)
   (xa-asm acc
     (label "rt_b_append")
@@ -4150,6 +4165,7 @@
     (jmp "rt_ass_loop")
     (xa-sys-emit-group "member")))
 
+;; Emits element comparison between a raw i64 struct slot (subtag 152) and a boxed fixnum/2-limb BigInt in a generic vec.
 (def xa-rt-emit-eqb-cross-152-elem-onto (acc)
   (xa-asm acc
     (test-ri 10 7)
@@ -4196,6 +4212,7 @@
     (cmp-rr 9 0)
     (jcc "ne" "rt_eqb_no")))
 
+;; Emits element comparison between a raw f64 struct slot (subtag 120) and a boxed f64 (subtag 216) in a generic vec.
 (def xa-rt-emit-eqb-cross-120-elem-onto (acc)
   (xa-asm acc
     (mov-rr 11 10)
@@ -4213,6 +4230,7 @@
     (jcc "ne" "rt_eqb_no")
     (jcc "b" "rt_eqb_no")))
 
+;; Emits cross-representation structural equality between a specialized unboxed struct (152/120) and a boxed vec (104).
 (def xa-rt-emit-eqb-cross-struct-onto (lbl is_152 acc)
   (let* ((buf (xa-asm acc (label lbl)))
          (buf (xa-asm buf (mov-rm 8 7 -5)))
@@ -4252,6 +4270,7 @@
       (add-ri 1 1)
       (jmp (cat lbl "_loop")))))
 
+;; Emits structural equality handlers for cross-representation structs, unboxed f64/i64 structs, i64-vecs, and packed vecs.
 (def xa-rt-emit-eqb-extra-onto (acc)
   (xa-asm acc
     (label "rt_eqb_cross")
@@ -4346,6 +4365,7 @@
     (jmp "rt_i64v_eq_loop")
     xa-rt-emit-eqb-i64s-onto))
 
+;; Dispatches tag-5 subtags 88 (f32-vec), 184 (i32-vec), and 248 (u8-vec) to their equality loops.
 (def xa-rt-emit-eqb-pvec-disp-onto (acc)
   (xa-asm acc
     (cmp-ri 8 88)
@@ -4355,6 +4375,7 @@
     (cmp-ri 8 248)
     (jcc "e" "rt_eqb_u8v")))
 
+;; Emits length-checked raw byte-equality dispatch for i32-vec and u8-vec by reusing the 8-byte string loop.
 (def xa-rt-emit-eqb-rawpvec-onto (lbl shift acc)
   (let* ((buf (xa-asm acc (label lbl)))
          (buf (xa-asm buf (mov-rm 8 7 3)))
@@ -4366,6 +4387,7 @@
       (lea-rm 6 6 11)
       (jmp "rt_eqb_str8"))))
 
+;; Emits equality loops for i32-vec, u8-vec, and IEEE-754 f32-vec (rejecting NaN, treating -0.0 == +0.0).
 (def xa-rt-emit-eqb-pvec-onto (acc)
   (xa-asm acc
     (xa-rt-emit-eqb-rawpvec-onto "rt_eqb_i32v" 2)
@@ -4393,6 +4415,7 @@
     (sub-ri 8 1)
     (jmp "rt_eqb_f32v_loop")))
 
+;; Chains f64-vec/packed-vec equality with raw all-i64 struct (subtag 152) structural equality.
 (def xa-rt-emit-eqb-i64s-onto (acc)
   (xa-asm (xa-rt-emit-eqb-pvec-onto (xa-rt-emit-eqb-f64v-onto acc))
     (label "rt_eqb_i64s")
@@ -4432,6 +4455,7 @@
     (add-ri 1 1)
     (jmp "rt_eqb_i64s_loop")))
 
+;; Emits mutable cell/closure allocators (rt_alloc_cell, rt_alloc_clo), indirect rt_call_clo dispatch, and funcall/apply/unwind.
 (def xa-rt-emit-closures-apply-onto (acc)
   (xa-asm acc
     (label "rt_alloc_cell")
@@ -4545,22 +4569,26 @@
     (jmp "rt_fatal")
     xa-rt-emit-funcall-apply-unwind-onto))
 
+;; Increments the rt_apply_list argument counter and diverts to the streaming rt_ap_big path above 1030 args.
 (def xa-rt-emit-al-cnt-chk-onto (acc)
   (xa-asm acc
     (add-ri 8 1)
     (cmp-ri 8 1030)
     (jcc "a" "rt_al_big")))
 
+;; Verifies the argument list passed to rt_apply_list is nil-terminated, trapping via rt_al_notlist on dotted lists.
 (def xa-rt-emit-al-nil-chk-onto (acc)
   (let ((buf (xa-asm acc (cmp-ri 9 7))))
     (xa-asm buf (jcc "ne" "rt_al_notlist"))))
 
+;; Checks whether explicit prefix arguments to rt_b_apply already exceed the 1030-arg stack spill cap.
 (def xa-rt-emit-ap-pfx-chk-onto (acc)
   (xa-asm acc
     (sub-ri 10 2)
     (cmp-ri 10 1030)
     (jcc "a" "rt_ap_big")))
 
+;; Charges a sandbox tick per tail-list element in rt_b_apply and diverts to rt_ap_big above 1030 total args.
 (def xa-rt-emit-ap-cnt-step-onto (acc)
   (xa-asm acc
     (call "rt_sandbox_tick")
@@ -4568,10 +4596,12 @@
     (cmp-ri 8 1030)
     (jcc "a" "rt_ap_big")))
 
+;; Verifies the trailing list argument to rt_b_apply ends in nil, trapping via rt_ap_notlist otherwise.
 (def xa-rt-emit-ap-nil-chk-onto (acc)
   (let ((buf (xa-asm acc (cmp-ri 2 7))))
     (xa-asm buf (jcc "ne" "rt_ap_notlist"))))
 
+;; Checks the TLS stack guard limit (gs:[504]) before dynamically allocating an apply argument array on the stack.
 (def xa-rt-emit-apply-stk-chk-onto (oklbl acc)
   (xa-asm acc
     (mov-rgs 1 504)
@@ -4583,6 +4613,7 @@
     (jcc "be" "rt_sb_stack_err")
     (label oklbl)))
 
+;; Ensures 16-byte stack alignment before invoking rt_call_clo from a dynamic stack-allocated argument buffer.
 (def xa-rt-emit-call-aligned-onto (lbl acc)
   (xa-asm acc
     (mov-rr 0 4)
@@ -4592,9 +4623,11 @@
     (label lbl)
     (call "rt_call_clo")))
 
+;; Emits the 16-byte aligned rt_call_clo invocation for rt_apply_list.
 (def xa-rt-emit-al-call-aligned-onto (acc)
   (xa-rt-emit-call-aligned-onto "rt_al_aligned" acc))
 
+;; Emits rt_b_funcall, rt_apply_list, rt_b_apply (with MV frame adjustment), and catch-return rt_unwind_return (with arena unwind).
 (def xa-rt-emit-funcall-apply-unwind-onto (acc)
   (xa-asm acc
     (label "rt_b_funcall")
@@ -4739,30 +4772,35 @@
     (mov-rr 0 7)
     (jmp-r 11)))
 
+;; Bounds extra closure arguments (>6) copied into the TLS overflow area to at most 1024 entries.
 (def xa-rt-emit-cclo-xcap-onto (acc)
   (xa-asm acc
     (sub-ri 1 6)
     (cmp-ri 1 1024)
     (jcc "a" "rt_err_arity")))
 
+;; Guards the total argument count in rt_apply_list/rt_b_apply against the 1030-argument stack limit.
 (def xa-rt-emit-apply-cap-onto (acc)
   (xa-asm acc
     (cmp-ri 8 1030)
     (jcc "a" "rt_ap_pfx_lim")
     (mov-rr 0 8)))
 
+;; Loads the active catch frame from gs:[208] and traps to rt_bad_ret if catch-return has no enclosing handler.
 (def xa-rt-emit-unwind-chk-onto (acc)
   (xa-asm acc
     (mov-rgs 9 208)
     (cmp-ri 9 0)
     (jcc "e" "rt_bad_ret")))
 
+;; Emits the rt_b_vec entry label and caps vector length at 33,554,432 elements.
 (def xa-rt-emit-vec-cap-onto (acc)
   (xa-asm acc
     (label "rt_b_vec")
     (cmp-ri 7 33554432)
     (jcc "a" "rt_prim_oob")))
 
+;; Records the tag field of a copied raw-f64 struct into the GC remembered set before returning the tagged pointer.
 (def xa-rt-emit-vset120-rem-onto (acc)
   (xa-asm acc
     (push 0)
@@ -4772,18 +4810,21 @@
     (pop 0)
     (add-ri 0 5)))
 
+;; Initializes the 64-bit FNV-1a offset basis in rax XORed with the per-process randomized rt_hash_seed.
 (def xa-rt-emit-fnv-init-r11-onto (acc)
   (xa-asm acc
     (mov-ri 0 -3750763034362895579)
     (mov-rrip 11 "rt_hash_seed")
     (xor-rr 0 11)))
 
+;; Seeds immediate/identity hashing by XORing the input word in rdi with rt_hash_seed into rax.
 (def xa-rt-emit-vh-imm-seed-onto (acc)
   (xa-asm acc
     (mov-rr 0 7)
     (mov-rrip 8 "rt_hash_seed")
     (xor-rr 0 8)))
 
+;; Rejects interior NUL bytes in the bytes-write-file path before entering the 5-root GC prologue.
 (def xa-rt-emit-bwf-nul-onto (acc)
   (xa-asm acc
     (push 7)
@@ -4792,16 +4833,19 @@
     (pop 7)
     (xa-rt-pro-with 5 16)))
 
+;; Packs the POSIX file mode with the bit-16 flag instructing rt_write_cstr_file to apply the caller-supplied mode.
 (def xa-rt-emit-bwf-mode-onto (acc)
   (let ((buf (xa-asm acc (mov-rr 1 2))))
     (xa-asm buf (or-ri 1 65536))))
 
+;; Validates the single argument of unary variadic fx- is a fixnum before negating it.
 (def xa-rt-emit-fxsubv1-chk-onto (acc)
   (xa-asm acc
     (mov-rm 0 6 0)
     (test-ri 0 7)
     (jcc "ne" "rt_err_not_num")))
 
+;; Validates both arguments of binary variadic fx- are fixnums using a combined tag test.
 (def xa-rt-emit-fxsubv2-chk-onto (acc)
   (xa-asm acc
     (mov-rm 1 6 8)
@@ -4810,12 +4854,14 @@
     (test-ri 8 7)
     (jcc "ne" "rt_err_not_num")))
 
+;; Rejects negative or >33,554,432 sizes in rt_b_i64_vec_make via rt_err_vsz_i64.
 (def xa-rt-emit-i64vm-cap-onto (acc)
   (xa-asm acc
     (jcc "l" "rt_err_vsz_i64")
     (cmp-ri 7 33554432)
     (jcc "a" "rt_err_vsz_i64")))
 
+;; Emits flat vector allocation (rt_b_vec), vec-ref, copy-on-write vec-set (dispatching 104/120/152), vec-len/vecp, and raw-struct interop.
 (def xa-rt-emit-vec-ops-onto (acc)
   (xa-asm acc
     (xa-sys-emit-group "vec-head")
@@ -4894,6 +4940,7 @@
     (xa-sys-emit-group "vec-lenp")
     xa-rt-emit-f64s-vec-interop-onto))
 
+;; Emits vec-ref/vec-set interop for unboxed all-f64 structs (subtag 120), preserving raw layout or widening to a boxed vec.
 (def xa-rt-emit-f64s-vec-interop-onto (acc)
   (xa-asm acc
     (label "rt_vref_f64s")
@@ -4980,6 +5027,7 @@
     xa-rt-epi-onto
     xa-rt-emit-i64s-vec-interop-onto))
 
+;; Emits vec-ref interop for unboxed all-i64 structs (subtag 152) and chains its vec-set emitter.
 (def xa-rt-emit-i64s-vec-interop-onto (acc)
   (xa-asm acc
     (label "rt_vref_i64s")
@@ -5008,6 +5056,7 @@
     (jmp "rt_i64_to_val")
     xa-rt-emit-i64s-vset-onto))
 
+;; Unboxes a fixnum or signed 64-bit BigInt into raw i64 (r9) for subtag-152 struct updates, falling back to boxing if out of range.
 (def xa-rt-emit-i64s-val-unbox-onto (acc)
   (xa-asm acc
     (test-ri 2 7)
@@ -5050,6 +5099,7 @@
     (neg-r 9)
     (label "rt_vset152_raw")))
 
+;; Emits copy-on-write vec-set for unboxed all-i64 structs (subtag 152), widening to a boxed vec when storing a non-i64 value.
 (def xa-rt-emit-i64s-vset-onto (acc)
   (xa-asm acc
     (label "rt_vset_i64s")
@@ -5098,6 +5148,7 @@
     xa-rt-epi-onto
     xa-rt-emit-i64s-vset-box-onto))
 
+;; Emits the widening slow path converting an unboxed f64/i64 struct into a boxed vec (subtag 104) with GC write-barrier updates.
 (def xa-rt-emit-raws-vset-box-onto (pfx box_fn arg_reg acc)
   (xa-asm acc
     (label (cat pfx "_box"))
@@ -5171,10 +5222,12 @@
     (mov-rm 0 5 -56)
     xa-rt-epi-onto))
 
+;; Instantiates the boxed-vec widening slow paths for both subtag-120 (f64) and subtag-152 (i64) structs.
 (def xa-rt-emit-i64s-vset-box-onto (acc)
   (let ((buf (xa-rt-emit-raws-vset-box-onto "rt_vset120" "rt_f64vec_box_r2" 2 acc)))
     (xa-rt-emit-raws-vset-box-onto "rt_vset152" "rt_i64_to_val" 7 buf)))
 
+;; Charges sandbox fuel proportional to byte/limb length (n/64 + 1) inside structural value hashing.
 (def xa-rt-emit-vh-charge-onto (oklbl acc)
   (xa-asm acc
     (mov-rgs 0 320)
@@ -5189,6 +5242,7 @@
     (jcc "l" "rt_sandbox_fuel_err")
     (label oklbl)))
 
+;; Emits GC-stable structural hashing (rt_val_hash / rt_val_hash_d) across symbols, strings, numbers, pairs, vecs, maps, slices, and f64.
 (def xa-rt-emit-map-hash-onto (acc)
   (xa-asm acc
     (label "rt_val_hash")
@@ -5457,6 +5511,7 @@
     (ret)
     xa-rt-emit-val-hash-extra-onto))
 
+;; Emits raw f64 (normalizing -0.0 to +0.0) and raw i64 (matching fixnum/2-limb BigInt hash) element hashers for unboxed structs.
 (def xa-rt-emit-vh-raw-elems-onto (acc)
   (xa-asm acc
     (label "rt_vh_raw_f64")
@@ -5496,6 +5551,7 @@
     (imul-rr 0 8)
     (ret)))
 
+;; Emits structural hashing for unboxed structs (120/152) matching the boxed-vec hash so cross-representation keys collide consistently.
 (def xa-rt-emit-vh-raws-struct-onto (lbl elem_fn acc)
   (xa-asm acc
     (label lbl)
@@ -5552,6 +5608,7 @@
     (add-ri 1 1)
     (jmp (cat lbl "_loop"))))
 
+;; Emits value hashers for i64-vec, raw struct elements, f64-vec, and remaining packed vector types.
 (def xa-rt-emit-val-hash-extra-onto (acc)
   (xa-asm acc
     (label "rt_vh_i64v")
@@ -5576,6 +5633,7 @@
     xa-rt-emit-vh-f64v-onto
     xa-rt-emit-vh-i64s-onto))
 
+;; Dispatches tag-5 subtags 88 (f32-vec), 184 (i32-vec), and 248 (u8-vec) inside rt_val_hash_d.
 (def xa-rt-emit-vh-pvec-disp-onto (acc)
   (xa-asm acc
     (cmp-ri 8 88)
@@ -5585,6 +5643,7 @@
     (cmp-ri 8 248)
     (jcc "e" "rt_vh_u8v")))
 
+;; Emits a salted, 32-element-capped FNV-1a hash loop for u8-vec, i32-vec, or -0.0-normalized f32-vec.
 (def xa-rt-emit-vh-pvec-kind-onto (lbl loop_lbl norm_lbl salt kind acc)
   (let* ((buf (xa-asm acc (label lbl)))
          (buf (xa-asm buf (mov-rm 9 7 3)))
@@ -5619,6 +5678,7 @@
       (add-ri 1 1)
       (jmp loop_lbl))))
 
+;; Instantiates value hashers for packed f32-vec, i32-vec, and u8-vec.
 (def xa-rt-emit-vh-pvec-onto (acc)
   (->> acc
     (xa-rt-emit-vh-pvec-kind-onto "rt_vh_f32v"
@@ -5629,10 +5689,12 @@
     (xa-rt-emit-vh-pvec-kind-onto "rt_vh_i32v" "rt_vh_i32_loop" "" 184 1)
     (xa-rt-emit-vh-pvec-kind-onto "rt_vh_u8v" "rt_vh_u8_loop" "" 248 0)))
 
+;; Emits struct hashers for raw f64/i64 structs (120/152) and chains packed-vector hashers.
 (def xa-rt-emit-vh-i64s-onto (acc)
   (let ((buf (xa-rt-emit-vh-raws-struct-onto "rt_vh_f64s" "rt_vh_raw_f64" acc)))
     (xa-rt-emit-vh-pvec-onto (xa-rt-emit-vh-raws-struct-onto "rt_vh_i64s" "rt_vh_raw_i64" buf))))
 
+;; Emits persistent 32-way HAMT primitives: rt_hnode_finish (old-gen remset), map/hnode constructors, replace/insert/remove, and merge2.
 (def xa-rt-emit-map-helpers-onto (acc)
   (xa-asm acc
     (label "rt_err_not_map")
@@ -5868,6 +5930,7 @@
     (call "rt_hnode_mk2")
     xa-rt-epi-onto))
 
+;; Finishes equal-length HAMT map equality by testing whether map A's root hnode is a key/value subset of map B.
 (def xa-rt-emit-map-eq-body-onto (acc)
   (xa-asm acc
     (mov-rm 7 7 11)
@@ -5876,6 +5939,7 @@
     (jcc "ne" "rt_eqb_yes")
     (jmp "rt_eqb_no")))
 
+;; Emits the loop-back jump and boolean 1/0 return tails for rt_hnode_subset.
 (def xa-rt-emit-hns-ret-onto (acc)
   (xa-asm acc
     (jmp "rt_hsub_loop")
@@ -5886,6 +5950,7 @@
     (mov-ri 0 0)
     (ret)))
 
+;; Computes the hash of lookup key rsi into r9 with inline fast paths for symbols and fixnums and fallback to rt_val_hash.
 (def xa-rt-emit-hash-rsi-r9-onto (pfx acc)
   (xa-asm acc
     (mov-rr 1 6)
@@ -5924,6 +5989,7 @@
     (mov-rr 9 0)
     (label (cat pfx "_hdone"))))
 
+;; Short-circuits structural rt_equal_bool when a non-identical key in rsi is a fixnum or interned symbol.
 (def xa-rt-emit-eq-skip-rsi-onto (miss_lbl acc)
   (xa-asm acc
     (mov-rr 0 6)
@@ -5933,6 +5999,7 @@
     (cmp-ri 0 3)
     (jcc "e" miss_lbl)))
 
+;; Emits one bitmap-indexed 5-bit HAMT trie descent step using popcnt, branching on collision nodes, misses, or leaf pairs.
 (def xa-rt-emit-hamt-step-onto (pfx miss_lbl acc)
   (xa-asm acc
     (label (cat pfx "_loop"))
@@ -5958,6 +6025,7 @@
     (shr-ri 9 5)
     (jmp (cat pfx "_loop"))))
 
+;; Emits the linear scan prologue over a HAMT hash-collision bucket node (bitmap bit 32 set).
 (def xa-rt-emit-coll-hdr-onto (pfx miss_lbl acc)
   (xa-asm acc
     (label (cat pfx "_coll"))
@@ -5972,6 +6040,7 @@
     (jcc "ae" miss_lbl)
     (mov-rx64 2 8 10)))
 
+;; Emits the lookup hit return sequence yielding the raw pair, mapped value, or rt_val_t depending on mode.
 (def xa-rt-emit-map-hit-onto (hit_lbl mode acc)
   (let* ((buf (xa-asm acc (label hit_lbl)))
          (buf
@@ -5981,12 +6050,14 @@
              (t (xa-asm buf (mov-rrip 0 "rt_val_t"))))))
     (xa-asm buf (ret))))
 
+;; Emits the lookup miss return sequence yielding 0 (internal pair find) or tagged nil (7).
 (def xa-rt-emit-map-miss-onto (miss_lbl mode acc)
   (xa-asm acc
     (label miss_lbl)
     (mov-ri 0 (if (equal mode "pair") 0 7))
     (ret)))
 
+;; Emits a complete HAMT lookup routine (pair, get, or has) with trie descent, equality checks, and collision-bucket scan.
 (def xa-rt-emit-map-lookup-onto (lbl pfx mode acc)
   (let* ((hit_lbl (cat pfx "_hit"))
          (miss_lbl (cat pfx "_miss")))
@@ -6034,6 +6105,7 @@
       (xa-rt-emit-map-hit-onto hit_lbl mode)
       (xa-rt-emit-map-miss-onto miss_lbl mode))))
 
+;; Emits a specialized symbol-key HAMT lookup using the symbol's cached hash and pointer-identity comparisons only.
 (def xa-rt-emit-map-sym-lookup-onto (lbl pfx mode acc)
   (let* ((hit_lbl (cat pfx "_hit"))
          (miss_lbl (cat pfx "_miss")))
@@ -6059,6 +6131,7 @@
       (jmp (cat pfx "_cloop"))
       (xa-rt-emit-map-miss-onto miss_lbl mode))))
 
+;; Emits rt_map_find_pair, rt_map_equal_bool/rt_hnode_subset, make-map, mapp, map-len, map-get/has, and symbol-specialized lookups.
 (def xa-rt-emit-map-find-onto (acc)
   (xa-asm acc
     (xa-rt-emit-map-lookup-onto "rt_map_find_pair" "rt_mfp" "pair")
@@ -6177,6 +6250,7 @@
     (xa-rt-emit-map-sym-lookup-onto "rt_b_map_get_sym_raw" "rt_mgsy" "get")
     (xa-rt-emit-map-sym-lookup-onto "rt_b_map_has_sym_raw" "rt_mhsy" "has")))
 
+;; Emits persistent HAMT insertion (rt_hnode_put and rt_b_map_put) handling bitmap expansion, leaf splits, and collision buckets.
 (def xa-rt-emit-map-put-onto (acc)
   (xa-asm acc
     (label "rt_hnode_put")
@@ -6382,11 +6456,13 @@
     (call "rt_map_alloc")
     xa-rt-epi-onto))
 
+;; Sets rdx to the count-delta flag (0, 1, or spilled child delta) returned alongside the updated hnode in FBIP put.
 (def xa-rt-emit-fbip-rdx-added-onto (added_mode acc)
   (if (= added_mode 2)
     (xa-asm acc (mov-rm 2 5 -112))
     (xa-asm acc (mov-ri 2 added_mode))))
 
+;; Mutates a nursery hnode slot in place for FBIP map-put, falling back to persistent rt_hnode_replace for tenured nodes.
 (def xa-rt-emit-fbip-slot-upd-onto (slow_lbl added_mode acc)
   (xa-asm acc
     (mov-rm 7 5 -40)
@@ -6404,6 +6480,7 @@
     (xa-rt-emit-fbip-rdx-added-onto added_mode)
     xa-rt-epi-onto))
 
+;; Emits the collision-bucket insertion/update path for rt_fbip_hnode_put.
 (def xa-rt-emit-fbip-hnode-coll-onto (acc)
   (xa-asm acc
     (label "rt_fhp_coll")
@@ -6448,6 +6525,7 @@
     (mov-ri 2 1)
     xa-rt-epi-onto))
 
+;; Emits nursery-in-place FBIP HAMT node insertion (rt_fbip_hnode_put), mutating nursery pairs/nodes and copying tenured ones.
 (def xa-rt-emit-fbip-hnode-put-onto (acc)
   (xa-asm acc
     (label "rt_fbip_hnode_put")
@@ -6566,6 +6644,7 @@
     xa-rt-epi-onto
     xa-rt-emit-fbip-hnode-coll-onto))
 
+;; Emits rt_fbip_map_put (and its hnode helper), updating uniquely owned nursery map headers in place when safe.
 (def xa-rt-emit-fbip-map-onto (acc)
   (xa-asm acc
     xa-rt-emit-fbip-hnode-put-onto
@@ -6640,6 +6719,7 @@
     (mov-rr 0 8)
     xa-rt-epi-onto))
 
+;; Emits persistent HAMT deletion (rt_hnode_del, rt_b_map_del with singleton collapse) and sorted rt_b_map_keys/rt_hnode_keys.
 (def xa-rt-emit-map-del-onto (acc)
   (xa-asm acc
     (label "rt_hnode_del")
@@ -6929,6 +7009,7 @@
     (label "rt_mk_host_sort")
     (jmp "xfn___xa_sort_keys")))
 
+;; Emits rt_b_map_from_pairs and rt_b_map_merge (with recursive rt_hnode_merge_into).
 (def xa-rt-emit-map-extra-onto (acc)
   (xa-asm acc
     (label "rt_b_map_from_pairs")
@@ -7029,6 +7110,7 @@
     (mov-rm 0 5 -48)
     xa-rt-epi-onto))
 
+;; Emits the complete persistent 32-way HAMT map subsystem (hashing, helpers, lookup, put, FBIP put, del/keys, from-pairs/merge).
 (def xa-rt-emit-map-ops-onto (acc)
   (->> acc
     xa-rt-emit-map-hash-onto
@@ -7039,6 +7121,7 @@
     xa-rt-emit-map-del-onto
     xa-rt-emit-map-extra-onto))
 
+;; Emits rt_val_to_i64 and rt_val_to_u64 unboxing fixnums or 1..2-limb BigInts with signed/unsigned range checks.
 (def xa-rt-emit-val-to-num-onto (acc)
   (xa-asm acc
     (label "rt_val_to_i64")
@@ -7103,6 +7186,7 @@
     (lea-rip 7 "rt_msg_not_num")
     (jmp "rt_fatal")))
 
+;; Emits numeric unboxing helpers and bytes constructors (bytes-byte via static 256-entry table, bytes-u32, bytes-u64, bytes-concat).
 (def xa-rt-emit-bytes-ops-onto (acc)
   (xa-asm acc
     xa-rt-emit-val-to-num-onto
@@ -7176,6 +7260,7 @@
     (jmp "rt_b_string_join")
     xa-rt-emit-bytes-patch-io-onto))
 
+;; Emits copy-on-write bytes-patch-u32, capability-checked bytes-write-file, variadic fx-sub, and chains byte readers.
 (def xa-rt-emit-bytes-patch-io-onto (acc)
   (xa-asm acc
     (label "rt_b_bytes_patch_u32")
@@ -7290,6 +7375,7 @@
     (ret)
     xa-rt-emit-bytes-read-onto))
 
+;; Emits raw integer boxers (rt_u64_to_val, rt_i64_to_val promoting out-of-fixnum values to 2-limb BigInts) and byte readers.
 (def xa-rt-emit-bytes-read-onto (acc)
   (xa-asm acc
     (label "rt_u64_to_val")
@@ -7340,6 +7426,7 @@
     xa-rt-epi-onto
     xa-rt-emit-bytes-at-onto))
 
+;; Emits bounds-checked little-endian rt_b_bytes_u32_at and rt_b_bytes_u64_at readers over Alien byte strings.
 (def xa-rt-emit-bytes-at-onto (acc)
   (xa-asm acc
     (label "rt_b_bytes_u32_at")
@@ -7387,6 +7474,7 @@
     (mov-rm 7 8 0)
     (jmp "rt_u64_to_val")))
 
+;; Emits bounds-checked little-endian signed 64-bit reader rt_b_bytes_i64_at.
 (def xa-rt-emit-bytes-i64-at-onto (acc)
   (xa-asm acc
     (label "rt_b_bytes_i64_at")
@@ -7411,6 +7499,7 @@
     (mov-rm 7 8 0)
     (jmp "rt_i64_to_val")))
 
+;; Emits shared argument validation for byte scanners (string tag check, fixnum start index clamped at 0, length bound).
 (def xa-rt-emit-bytes-scan-entry-onto (pos_lbl ret_len_lbl acc)
   (xa-asm acc
     (mov-rr 0 7)
@@ -7429,6 +7518,7 @@
     (jcc "ge" ret_len_lbl)
     (lea-rm 7 7 14)))
 
+;; Probes one byte at [r11+disp] against a 256-byte classification LUT in r10 and branches on match/mismatch.
 (def xa-rt-emit-lut-probe-ptr-onto (disp cc hit_lbl acc)
   (xa-asm acc
     (movzx-rm8 0 11 disp)
@@ -7436,6 +7526,7 @@
     (cmp-ri 0 0)
     (jcc cc hit_lbl)))
 
+;; Unrolls four consecutive byte LUT probes at offsets 0..3 for fast scalar scanning and SSE tails.
 (def xa-rt-emit-lut-unroll4-onto (cc hit0 hit1 hit2 hit3 acc)
   (->> acc
     (xa-rt-emit-lut-probe-ptr-onto 0 cc hit0)
@@ -7443,6 +7534,7 @@
     (xa-rt-emit-lut-probe-ptr-onto 2 cc hit2)
     (xa-rt-emit-lut-probe-ptr-onto 3 cc hit3)))
 
+;; Emits SSE2-accelerated rt_b_bytes_skip_ws comparing 16 bytes at a time against space/tab/LF/CR with 4x LUT tail.
 (def xa-rt-emit-sse-skip-ws-onto (acc)
   (xa-asm acc
     (label "rt_b_bytes_skip_ws")
@@ -7546,6 +7638,7 @@
     (shl-ri 0 3)
     (ret)))
 
+;; Emits 4x-unrolled LUT scanner rt_b_bytes_scan_atom advancing to the next S-expression delimiter byte.
 (def xa-rt-emit-sse-scan-atom-onto (acc)
   (xa-asm acc
     (label "rt_b_bytes_scan_atom")
@@ -7590,6 +7683,7 @@
     (shl-ri 0 3)
     (ret)))
 
+;; Emits SSE2 pcmpeqb/pmovmskb byte search rt_b_bytes_find_byte returning the matched offset or -1.
 (def xa-rt-emit-sse-find-byte-onto (acc)
   (xa-asm acc
     (label "rt_b_bytes_find_byte")
@@ -7668,6 +7762,7 @@
     (mov-ri 0 -8)
     (ret)))
 
+;; Emits bytes-i64-at together with the SSE2/LUT byte scanning primitives (skip-ws, scan-atom, find-byte).
 (def xa-rt-emit-sse-scan-ops-onto (acc)
   (->> acc
     xa-rt-emit-bytes-i64-at-onto
@@ -7675,6 +7770,7 @@
     xa-rt-emit-sse-scan-atom-onto
     xa-rt-emit-sse-find-byte-onto))
 
+;; Emits zero-copy string slice creation (rt_b_slice with nursery fast path), slicep, slice-len, and slice-ref.
 (def xa-rt-emit-slice-core-onto (acc)
   (xa-asm acc
     (label "rt_b_slice")
@@ -7790,6 +7886,7 @@
     (shl-ri 0 3)
     (ret)))
 
+;; Emits slice materialization (slice->string with 0/1-byte fast paths, slice->symbol) and 8-byte-stride slice-eq.
 (def xa-rt-emit-slice-conv-eq-onto (acc)
   (xa-asm acc
     (label "rt_b_slice_to_string")
@@ -7926,6 +8023,7 @@
     (add-ri 10 1)
     (jmp "rt_sleq_bl")))
 
+;; Emits -O2 slice-deforested range primitives (rt_str_range_to_sym, rt_map_get_str_range, rt_str_range_eq) avoiding slice allocation.
 (def xa-rt-emit-o2-range-prims-onto (acc)
   (xa-asm acc
     (label "rt_str_range_to_sym")
@@ -8207,6 +8305,7 @@
     (add-rr 6 10)
     (jmp "rt_sleq_cmp")))
 
+;; Emits the complete string slice and -O2 deforested range-primitive subsystem.
 (def xa-rt-emit-slice-ops-onto (acc)
   (->> acc
     xa-rt-emit-slice-core-onto
@@ -8250,6 +8349,7 @@
     (cmp-rr 2 9)
     (jcc "g" "rt_prim_oob")))
 
+;; Emits strict -O2 bounds-checking slice-deforestation helpers rt_slice_chk and rt_str_range_to_str.
 (def xa-rt-emit-o2-range-strict-onto (acc)
   (xa-asm acc
     (label "rt_slice_chk")
@@ -8264,12 +8364,14 @@
     (shl-ri 2 3)
     (jmp "rt_b_substring")))
 
+;; Verifies the list traversed by rt_b_f64_vec_from_list is properly nil-terminated before allocating.
 (def xa-rt-emit-fvfl-chk-nil-onto (acc)
   (xa-asm acc
     (cmp-ri 8 7)
     (jcc "ne" "rt_err_pair")
     (cmp-ri 9 0)))
 
+;; Emits f64-vec-from-list, f64-vec-len, f64-vec-ref, inline f64 boxing (rt_f64vec_box_r2), f64-vecp, and f64-vec-dot.
 (def xa-rt-emit-f64vec-ops-onto (acc)
   (xa-asm acc
     (label "rt_b_f64_vec_from_list")
@@ -8376,12 +8478,14 @@
     xa-rt-emit-f64vecp-onto
     xa-rt-emit-f64vec-dot-onto))
 
+;; Emits the rt_b_f64_vecp predicate testing tag 5 with subtag 56.
 (def xa-rt-emit-f64vecp-onto (acc)
   (xa-asm acc
     (label "rt_b_f64_vecp")
     (xa-rt-emit-pvec-chk5-onto 7 56 "rt_ret_nil")
     (jmp "rt_ret_t")))
 
+;; Emits element-wise IEEE-754 equality for packed f64-vec with sandbox fuel charging.
 (def xa-rt-emit-eqb-f64v-onto (acc)
   (xa-asm acc
     (label "rt_eqb_f64v")
@@ -8407,6 +8511,7 @@
     (sub-ri 8 1)
     (jmp "rt_eqb_f64v_loop")))
 
+;; Emits salted FNV-1a structural hashing for f64-vec (capped at 32 elements, normalizing -0.0 to +0.0).
 (def xa-rt-emit-vh-f64v-onto (acc)
   (xa-asm acc
     (label "rt_vh_f64v")
@@ -8436,6 +8541,7 @@
     (add-ri 1 1)
     (jmp "rt_vh_f64v_loop")))
 
+;; Restores callee-saved registers (r15, r14, rbx) and tears down a standard runtime stack frame before a tail jump.
 (def xa-rt-emit-frame-teardown-onto (acc)
   (xa-asm acc
     (mov-rm 15 5 -32)
@@ -8444,6 +8550,7 @@
     (mov-rr 4 5)
     (pop 5)))
 
+;; Computes 64-byte-aligned quarter-chunk [start, end) byte bounds for one of 4 parallel SIMD worker slices.
 (def xa-rt-emit-par-chunk-bounds-onto (lbl_last lbl_go total_off acc)
   (xa-asm acc
     (mov-rm 10 7 total_off)
@@ -8463,6 +8570,7 @@
     (mov-rr 10 9)
     (sub-rr 10 8)))
 
+;; Dispatches a 4-way parallel AVX2/SIMD worker kernel via rt_pool_run_avx2, branching to done on pool execution.
 (def xa-rt-emit-par-call4-onto (kern_lbl done_lbl off acc)
   (xa-asm acc
     (lea-rip 7 kern_lbl)
@@ -8472,6 +8580,7 @@
     (cmp-ri 0 0)
     (jcc "ne" done_lbl)))
 
+;; Runs a 4-chunk reduction kernel in parallel via the pool or deterministically inline on 4 chunks to preserve FP associativity.
 (def xa-rt-emit-par-run4-det-onto (kern_lbl loop_lbl done_lbl acc)
   (xa-asm acc
     (xa-rt-pro-with 3 64)
@@ -8491,6 +8600,7 @@
     (jcc "b" loop_lbl)
     (label done_lbl)))
 
+;; Deterministically combines 4 partial f64 sums as (s0+s1)+(s2+s3) and tail-jumps to the f64 boxer.
 (def xa-rt-emit-par-fp-combine4-onto (is_f64_box acc)
   (let* ((buf (xa-asm acc (movsd-xm 0 5 -64)))
          (buf (xa-asm buf (movsd-xm 1 5 -56)))
@@ -8507,6 +8617,7 @@
         xa-rt-emit-frame-teardown-onto
         (jmp "rt_f64vec_box_r2")))))
 
+;; Sums 4 partial i64 chunk results and returns either a boxed i64 value or tagged fixnum.
 (def xa-rt-emit-par-int-combine4-onto (is_i64_to_val acc)
   (let* ((buf (xa-asm acc (mov-rm 0 5 -64)))
          (buf (xa-asm buf (mov-rm 1 5 -56)))
@@ -8525,6 +8636,7 @@
         xa-rt-emit-frame-teardown-onto
         (ret)))))
 
+;; Sets up input slice pointers, end pointer, and per-worker partial-result slot pointer for a 4-way parallel reduction kernel.
 (def xa-rt-emit-par-red-setup-onto (is_bin push_rcx lbl_last lbl_go acc)
   (let* ((buf (xa-rt-emit-par-chunk-bounds-onto lbl_last lbl_go 16 acc))
          (buf (xa-asm buf (lea-rm 1 7 32)))
@@ -8539,6 +8651,7 @@
       (add-rr 7 8)
       (mov-rr 8 10))))
 
+;; Zeroes four YMM accumulators (ymm0..ymm3) for 4x-unrolled AVX2 reductions.
 (def xa-rt-emit-ymm-zero4-onto (acc)
   (xa-asm acc
     (vpxor-yyy 0 0 0)
@@ -8546,6 +8659,7 @@
     (vpxor-yyy 2 2 2)
     (vpxor-yyy 3 3 3)))
 
+;; Pairwise reduces four YMM f64 accumulators into ymm0 as (ymm0+ymm1)+(ymm2+ymm3).
 (def xa-rt-emit-ymm-red4-onto (red_lbl acc)
   (xa-asm acc
     (label red_lbl)
@@ -8553,6 +8667,7 @@
     (vaddpd-yyy 2 2 3)
     (vaddpd-yyy 0 0 2)))
 
+;; Folds ymm0's upper/lower 128-bit lanes into xmm0, executes vzeroupper, and jumps to the SSE2 16-byte tail.
 (def xa-rt-emit-ymm-fold16-onto (done_lbl tail16_lbl acc)
   (xa-asm acc
     (label done_lbl)
@@ -8561,12 +8676,14 @@
     (addpd-xx 0 1)
     (jmp tail16_lbl)))
 
+;; Emits one 4-wide f64 AVX2/FMA multiply-accumulate step (vfmadd231pd) at byte offset off.
 (def xa-rt-emit-fvdot-avx-step (accreg off acc)
   (xa-asm acc
     (vmovupd-ym 4 7 off)
     (vmovupd-ym 5 6 off)
     (vfmadd231pd-yyy accreg 4 5)))
 
+;; Emits the 128-byte-unrolled AVX2+FMA f64 dot-product loop plus 32-byte cleanup and fold to SSE2.
 (def xa-rt-emit-f64vec-dot-avx-onto (pfx acc)
   (xa-asm acc
     xa-rt-emit-ymm-zero4-onto
@@ -8595,6 +8712,7 @@
     (jmp (cat pfx "_avx_loop32"))
     (xa-rt-emit-ymm-fold16-onto (cat pfx "_avx_done") (cat pfx "_loop16"))))
 
+;; Dispatches f64 dot-product chunks to AVX2+FMA (when rt_has_avx2_fma and >=32B) or SSE2.
 (def xa-rt-emit-f64vec-dot-core-onto (pfx is_kern acc)
   (xa-asm acc
     (cmp-ri 8 32)
@@ -8605,6 +8723,7 @@
     (xa-rt-emit-f64vec-dot-avx-onto pfx)
     (xa-rt-emit-f64vec-dot-sse-onto pfx is_kern)))
 
+;; Charges sandbox fuel proportional to SIMD vector size (n/64 + 1) when executing inside a sandbox.
 (def xa-rt-emit-simd-fuel-onto (lreg sreg oklbl acc)
   (xa-asm acc
     (mov-rgs 0 320)
@@ -8619,6 +8738,7 @@
     (jcc "le" "rt_sandbox_fuel_err")
     (label oklbl)))
 
+;; Emits rt_b_f64_vec_dot with length/type validation, sandbox fuel, 128 KiB 4-way parallel threshold, and worker kernel.
 (def xa-rt-emit-f64vec-dot-onto (acc)
   (xa-asm acc
     (label "rt_b_f64_vec_dot")
@@ -8646,6 +8766,7 @@
     (xa-rt-emit-par-red-setup-onto t nil "rt_fvdotk_last" "rt_fvdotk_go")
     (xa-rt-emit-f64vec-dot-core-onto "rt_fvdotk" t)))
 
+;; Emits the 64-byte-unrolled 4-accumulator SSE2 f64 dot-product loop.
 (def xa-rt-emit-f64vec-dot-sse-onto (pfx is_kern acc)
   (xa-asm acc
     (label (cat pfx "_sse2"))
@@ -8682,6 +8803,7 @@
     (jmp (cat pfx "_loop64"))
     (xa-rt-emit-f64vec-dot-tail-onto pfx is_kern)))
 
+;; Reduces the 4 SSE2 dot accumulators, processes remaining 16B/8B elements, and stores or boxes the f64 result.
 (def xa-rt-emit-f64vec-dot-tail-onto (pfx is_kern acc)
   (let* ((buf (xa-asm acc (label (cat pfx "_red4"))))
          (buf (xa-asm buf (addpd-xx 0 1)))
@@ -8715,6 +8837,7 @@
       (let ((buf2 (xa-asm buf (movq-rx 2 0))))
         (xa-asm buf2 (jmp "rt_f64vec_box_r2"))))))
 
+;; Emits i64-vecp, i64-vec-len, and i64-vec-make (subtag 136, capped at 33,554,432 elements) and chains ops2.
 (def xa-rt-emit-i64vec-ops-onto (acc)
   (xa-asm acc
     (label "rt_b_i64_vecp")
@@ -8777,6 +8900,7 @@
     xa-rt-epi-onto
     xa-rt-emit-i64vec-ops2-onto))
 
+;; Emits rt_b_i64_vec_from_list validating proper fixnum lists before allocation and chains ops3.
 (def xa-rt-emit-i64vec-ops2-onto (acc)
   (xa-asm acc
     (label "rt_b_i64_vec_from_list")
@@ -8828,6 +8952,7 @@
     xa-rt-epi-onto
     xa-rt-emit-i64vec-ops3-onto))
 
+;; Emits i64-vec-ref, copy-on-write i64-vec-set, and overflow-checked/parallel i64-vec-sum (promoting to BigInt on overflow).
 (def xa-rt-emit-i64vec-ops3-onto (acc)
   (xa-asm acc
     (label "rt_b_i64_vec_ref")
@@ -8929,6 +9054,7 @@
     (jmp "rt_i64_to_val")
     xa-rt-emit-i64sum-big-onto))
 
+;; Emits the BigInt overflow fallback loop for rt_b_i64_vec_sum and chains its 4-way parallel path.
 (def xa-rt-emit-i64sum-big-onto (acc)
   (xa-asm acc
     (label "rt_i64sum_big")
@@ -8964,18 +9090,21 @@
     xa-rt-epi-onto
     xa-rt-emit-i64sum-par-onto))
 
+;; Loads and adds one i64 element inside the parallel i64-vec-sum worker, flagging overflow to the parent.
 (def xa-rt-emit-i64sum-par-step-onto (off acc)
   (xa-asm acc
     (mov-rm 2 7 off)
     (add-rr 0 2)
     (jcc "o" "rt_i64sk_ovf")))
 
+;; Adds one parallel chunk's i64 partial sum into rax, falling back to BigInt summation on signed overflow.
 (def xa-rt-emit-i64sum-par-add-onto (off acc)
   (xa-asm acc
     (mov-rm 2 5 off)
     (add-rr 0 2)
     (jcc "o" "rt_i64sum_pbig")))
 
+;; Emits the 4-way parallel dispatcher and overflow-checked reduction combiner for rt_b_i64_vec_sum.
 (def xa-rt-emit-i64sum-par-onto (acc)
   (xa-asm acc
     (label "rt_i64sum_par")
@@ -9026,6 +9155,7 @@
     (jmp "rt_i64sum_big_go")
     xa-rt-emit-i64sum-parkern-onto))
 
+;; Emits the 4x-unrolled parallel worker kernel for i64-vec-sum with per-chunk signed overflow flags.
 (def xa-rt-emit-i64sum-parkern-onto (acc)
   (xa-asm acc
     (label "rt_i64sum_parkern")
@@ -9062,6 +9192,7 @@
     (mov-mr 1 32 2)
     (ret)))
 
+;; Emits element-wise f64-vec-add/mul, scale, sum, axpy, set, and FBIP in-place vector mutators.
 (def xa-rt-emit-f64vec-extra-onto (acc)
   (->> acc
     (xa-rt-emit-f64vec-binop-onto "rt_b_f64_vec_add"
@@ -9080,6 +9211,7 @@
     xa-rt-emit-f64vec-set-onto
     xa-rt-emit-fbip-vecs-onto))
 
+;; Emits a validated element-wise f64-vec binary op (add or mul) with equal-length checks and sandbox fuel.
 (def xa-rt-emit-f64vec-binop-onto (flbl pfx ypdop pdop sdop acc)
   (xa-asm acc
     (label flbl)
@@ -9093,6 +9225,7 @@
     (xa-rt-emit-simd-fuel-onto 8 10 (cat pfx "_sbok"))
     (xa-rt-emit-f64vec-binop-body-onto pfx ypdop pdop sdop)))
 
+;; Emits one 4-wide f64 AVX2 load-op-store step at byte offset off.
 (def xa-rt-emit-fvbin-avx-step (y0 y1 off ypdop acc)
   (xa-asm acc
     (vmovupd-ym y0 7 off)
@@ -9100,6 +9233,7 @@
     (xa-op3 ypdop y0 y0 y1)
     (vmovupd-my 9 off y0)))
 
+;; Emits the 64B/32B AVX2 loop for element-wise f64-vec binary ops followed by vzeroupper.
 (def xa-rt-emit-f64vec-binop-avx-onto (pfx ypdop acc)
   (xa-asm acc
     (mov-rr 11 10)
@@ -9126,6 +9260,7 @@
     (vzeroupper)
     (jmp (cat pfx "_loop16"))))
 
+;; Dispatches element-wise f64-vec binary chunks to AVX2 or SSE2 based on size and rt_has_avx2_fma.
 (def xa-rt-emit-f64vec-binop-core-onto (pfx ypdop pdop sdop is_kern acc)
   (xa-asm acc
     (cmp-ri 10 32)
@@ -9140,6 +9275,7 @@
     (add-rr 11 10)
     (xa-rt-emit-f64vec-binop-loop-onto pfx pdop sdop is_kern)))
 
+;; Allocates the output f64-vec and runs element-wise add/mul either via 4-way parallel dispatch (>=128 KiB) or sequentially.
 (def xa-rt-emit-f64vec-binop-body-onto (pfx ypdop pdop sdop acc)
   (xa-asm acc
     (label (cat pfx "_go"))
@@ -9183,6 +9319,7 @@
     (xa-rt-emit-f64vec-binop-core-onto pfx ypdop pdop sdop nil)
     (xa-rt-emit-f64vec-binop-parkern-onto pfx ypdop pdop sdop)))
 
+;; Emits the 4-way parallel chunk worker kernel for element-wise f64-vec binary ops.
 (def xa-rt-emit-f64vec-binop-parkern-onto (pfx ypdop pdop sdop acc)
   (let ((kpfx (cat pfx "k")))
     (xa-asm acc
@@ -9199,6 +9336,7 @@
       (add-rr 8 10)
       (xa-rt-emit-f64vec-binop-core-onto kpfx ypdop pdop sdop t))))
 
+;; Emits the SSE2 32B/16B and scalar 8B tail loop for element-wise f64-vec binary ops.
 (def xa-rt-emit-f64vec-binop-loop-onto (pfx pdop sdop is_kern acc)
   (let* ((buf (xa-asm acc (label (cat pfx "_loop32"))))
          (buf (xa-asm buf (cmp-rr 9 11)))
@@ -9241,6 +9379,7 @@
         (add-ri 0 5)
         xa-rt-epi-onto))))
 
+;; Emits rt_b_f64_vec_scale validating the f64-vec and boxed f64 scalar before charging fuel and scaling.
 (def xa-rt-emit-f64vec-scale-onto (acc)
   (xa-asm acc
     (label "rt_b_f64_vec_scale")
@@ -9258,12 +9397,14 @@
     (xa-rt-emit-simd-fuel-onto 8 10 "rt_fvsc_sbok")
     xa-rt-emit-f64vec-scale-body-onto))
 
+;; Emits one 4-wide f64 AVX2 scale step multiplying [rdi+off] by broadcast ymm1 into [r9+off].
 (def xa-rt-emit-fvsc-avx-step (yreg off acc)
   (xa-asm acc
     (vmovupd-ym yreg 7 off)
     (vmulpd-yyy yreg yreg 1)
     (vmovupd-my 9 off yreg)))
 
+;; Broadcasts the f64 scalar into ymm1 and runs the 64B/32B AVX2 f64-vec scaling loops.
 (def xa-rt-emit-f64vec-scale-avx-onto (pfx sbase sdisp acc)
   (xa-asm acc
     (vbroadcastsd-ym 1 sbase sdisp)
@@ -9289,6 +9430,7 @@
     (vzeroupper)
     (jmp (cat pfx "_loop16"))))
 
+;; Dispatches f64-vec scaling chunks to AVX2 or SSE2 based on byte count and CPU capability.
 (def xa-rt-emit-f64vec-scale-core-onto (pfx sbase sdisp is_kern acc)
   (xa-asm acc
     (cmp-ri 10 32)
@@ -9305,6 +9447,7 @@
     (add-rr 11 10)
     (xa-rt-emit-f64vec-scale-loop-onto pfx is_kern)))
 
+;; Allocates the scaled output f64-vec and executes scaling in 4-way parallel (>=128 KiB) or sequentially.
 (def xa-rt-emit-f64vec-scale-body-onto (acc)
   (xa-asm acc
     (label "rt_fvsc_go")
@@ -9348,6 +9491,7 @@
     (xa-rt-emit-f64vec-scale-core-onto "rt_fvsc" 6 3 nil)
     xa-rt-emit-f64vec-scale-parkern-onto))
 
+;; Emits the 4-way parallel chunk worker kernel for rt_b_f64_vec_scale.
 (def xa-rt-emit-f64vec-scale-parkern-onto (acc)
   (xa-asm acc
     (label "rt_fvsc_parkern")
@@ -9361,6 +9505,7 @@
     (add-rr 8 10)
     (xa-rt-emit-f64vec-scale-core-onto "rt_fvsck" 6 0 t)))
 
+;; Emits the SSE2 32B/16B and scalar 8B tail loop for f64-vec scaling.
 (def xa-rt-emit-f64vec-scale-loop-onto (pfx is_kern acc)
   (let* ((buf (xa-asm acc (label (cat pfx "_loop32"))))
          (buf (xa-asm buf (cmp-rr 9 11)))
@@ -9397,10 +9542,12 @@
         (add-ri 0 5)
         xa-rt-epi-onto))))
 
+;; Emits one 4-wide f64 AVX2 load-and-accumulate step into the given YMM accumulator.
 (def xa-rt-emit-fvsum-avx-step (accreg off acc)
   (let ((buf (xa-asm acc (vmovupd-ym 4 7 off))))
     (xa-asm buf (vaddpd-yyy accreg accreg 4))))
 
+;; Emits the 128B-unrolled 4-accumulator AVX2 f64-vec sum loop with 32B cleanup and fold to SSE2.
 (def xa-rt-emit-f64vec-sum-avx-onto (pfx acc)
   (xa-asm acc
     xa-rt-emit-ymm-zero4-onto
@@ -9427,6 +9574,7 @@
     (jmp (cat pfx "_avx_loop32"))
     (xa-rt-emit-ymm-fold16-onto (cat pfx "_avx_done") (cat pfx "_loop16"))))
 
+;; Dispatches f64-vec sum chunks to AVX2 or SSE2 based on size and rt_has_avx2_fma.
 (def xa-rt-emit-f64vec-sum-core-onto (pfx is_kern acc)
   (xa-asm acc
     (cmp-ri 8 32)
@@ -9437,6 +9585,7 @@
     (xa-rt-emit-f64vec-sum-avx-onto pfx)
     (xa-rt-emit-f64vec-sum-sse-onto pfx is_kern)))
 
+;; Emits rt_b_f64_vec_sum with validation, fuel charging, 128 KiB 4-way parallel reduction, and worker kernel.
 (def xa-rt-emit-f64vec-sum-onto (acc)
   (xa-asm acc
     (label "rt_b_f64_vec_sum")
@@ -9459,6 +9608,7 @@
     (xa-rt-emit-par-red-setup-onto nil nil "rt_fvsumk_last" "rt_fvsumk_go")
     (xa-rt-emit-f64vec-sum-core-onto "rt_fvsumk" t)))
 
+;; Emits the 64B-unrolled 4-accumulator SSE2 f64-vec sum loop.
 (def xa-rt-emit-f64vec-sum-sse-onto (pfx is_kern acc)
   (xa-asm acc
     (label (cat pfx "_sse2"))
@@ -9486,6 +9636,7 @@
     (jmp (cat pfx "_loop64"))
     (xa-rt-emit-f64vec-sum-tail-onto pfx is_kern)))
 
+;; Reduces the 4 SSE2 sum accumulators, finishes 16B/8B tails, and writes partial sum or boxes the final f64.
 (def xa-rt-emit-f64vec-sum-tail-onto (pfx is_kern acc)
   (let* ((buf (xa-asm acc (label (cat pfx "_red4"))))
          (buf (xa-asm buf (addpd-xx 0 1)))
@@ -9514,6 +9665,7 @@
       (let ((buf2 (xa-asm buf (movq-rx 2 0))))
         (xa-asm buf2 (jmp "rt_f64vec_box_r2"))))))
 
+;; Validates (a, x, y) types and equal vector lengths for f64-vec-axpy and computes payload byte count in r8.
 (def xa-rt-emit-f64vec-axpy-chk-onto (go_lbl acc)
   (let* ((buf (xa-asm acc (mov-rr 0 7)))
          (buf (xa-asm buf (and-ri 0 7)))
@@ -9532,12 +9684,14 @@
          (buf (xa-asm buf (shl-ri 8 3))))
     buf))
 
+;; Emits persistent rt_b_f64_vec_axpy computing a*x + y into a freshly allocated f64-vec.
 (def xa-rt-emit-f64vec-axpy-onto (acc)
   (xa-asm acc
     (label "rt_b_f64_vec_axpy")
     (xa-rt-emit-f64vec-axpy-chk-onto "rt_fvaxpy_go")
     xa-rt-emit-f64vec-axpy-body-onto))
 
+;; Charges fuel, allocates the result f64-vec, and executes a*x + y in 4-way parallel (>=128 KiB) or sequentially.
 (def xa-rt-emit-f64vec-axpy-body-onto (acc)
   (xa-asm acc
     (label "rt_fvaxpy_go")
@@ -9587,6 +9741,7 @@
     (xa-rt-emit-f64vec-axpy-core-onto "rt_fvaxpy" 1 3 t)
     xa-rt-emit-f64vec-axpy-parkern-onto))
 
+;; Emits the 4-way parallel chunk worker kernel shared by persistent and FBIP f64-vec-axpy.
 (def xa-rt-emit-f64vec-axpy-parkern-onto (acc)
   (xa-asm acc
     (label "rt_fvaxpy_parkern")
@@ -9602,6 +9757,7 @@
     (add-rr 8 10)
     (xa-rt-emit-f64vec-axpy-core-onto "rt_fvaxpyk" 1 0 nil)))
 
+;; Emits one 4-wide AVX2/FMA a*x + y step (vfmadd231pd) at byte offset off.
 (def xa-rt-emit-fvaxpy-avx-step (y0 y1 off acc)
   (xa-asm acc
     (vmovupd-ym y0 6 off)
@@ -9609,6 +9765,7 @@
     (vfmadd231pd-yyy y0 2 y1)
     (vmovupd-my 9 off y0)))
 
+;; Loads four consecutive 32-byte YMM vectors (128 bytes) from base for 4x-unrolled AVX2 axpy.
 (def xa-rt-emit-fvaxpy-ld4-onto (base r0 r1 r2 r3 acc)
   (xa-asm acc
     (vmovupd-ym r0 base 0)
@@ -9616,12 +9773,14 @@
     (vmovupd-ym r2 base 64)
     (vmovupd-ym r3 base 96)))
 
+;; Advances the x (rdi), y (rsi), and output (r9) pointers together by step bytes.
 (def xa-rt-emit-fvaxpy-adv-onto (step acc)
   (xa-asm acc
     (add-ri 7 step)
     (add-ri 6 step)
     (add-ri 9 step)))
 
+;; Broadcasts scalar a into ymm2 and runs 128B/32B AVX2+FMA axpy loops before vzeroupper.
 (def xa-rt-emit-f64vec-axpy-avx-onto (pfx abase adisp acc)
   (xa-asm acc
     (vbroadcastsd-ym 2 abase adisp)
@@ -9654,6 +9813,7 @@
     (vzeroupper)
     (jmp (cat pfx "_loop16"))))
 
+;; Dispatches f64-vec axpy chunks to AVX2+FMA or SSE2 based on byte count and CPU support.
 (def xa-rt-emit-f64vec-axpy-core-onto (pfx abase adisp is_epi acc)
   (xa-asm acc
     (cmp-ri 10 32)
@@ -9670,6 +9830,7 @@
     (add-rr 11 10)
     (xa-rt-emit-f64vec-axpy-loop-onto pfx is_epi)))
 
+;; Emits the axpy exit path returning either the newly allocated tagged vector (with epilogue) or plain ret.
 (def xa-rt-emit-f64vec-axpy-done-onto (pfx is_epi acc)
   (let ((buf (xa-asm acc (label (cat pfx "_done")))))
     (if is_epi
@@ -9679,6 +9840,7 @@
         xa-rt-epi-onto)
       (xa-asm buf (ret)))))
 
+;; Emits the SSE2 32B/16B and scalar 8B tail loop for f64-vec axpy.
 (def xa-rt-emit-f64vec-axpy-loop-onto (pfx is_epi acc)
   (xa-asm acc
     (label (cat pfx "_loop32"))
@@ -9720,6 +9882,7 @@
     (movsd-mx 9 0 0)
     (xa-rt-emit-f64vec-axpy-done-onto pfx is_epi)))
 
+;; Resolves negative Python-style indexing (idx += len) and traps to rt_prim_oob if outside [0, len).
 (def xa-rt-emit-idx-bounds-r6-r1-onto (pos_lbl acc)
   (xa-asm acc
     (cmp-ri 6 0)
@@ -9731,6 +9894,7 @@
     (cmp-rr 6 1)
     (jcc "ge" "rt_prim_oob")))
 
+;; Unboxes a fixnum, boxed f64, or BigInt element value in rdx into raw IEEE-754 bits in dstreg.
 (def xa-rt-emit-fvset-unbox-onto (dstreg pfx acc)
   (let ((altreg (if (equal dstreg 8) 9 8)))
     (xa-asm acc
@@ -9765,6 +9929,7 @@
       (movq-rx dstreg 0)
       (label (cat pfx "_ok")))))
 
+;; Emits persistent copy-on-write rt_b_f64_vec_set validating vector, index bounds, and numeric value.
 (def xa-rt-emit-f64vec-set-onto (acc)
   (xa-asm acc
     (label "rt_b_f64_vec_set")
@@ -9780,6 +9945,7 @@
     (xa-rt-emit-fvset-unbox-onto 2 "rt_fvset_u")
     xa-rt-emit-f64vec-set-alloc-onto))
 
+;; Allocates and copies an f64-vec with rep movsq, patching one element at the validated index.
 (def xa-rt-emit-f64vec-set-alloc-onto (acc)
   (xa-asm acc
     (xa-rt-pro-with 4 40)
@@ -9810,6 +9976,7 @@
     (add-ri 0 5)
     xa-rt-epi-onto))
 
+;; Verifies a tagged heap object lies in the active nursery (above the arena watermark gs:[65488]) so FBIP in-place mutation is GC-safe.
 (def xa-rt-emit-nursery-chk-onto (vreg neg_tag fallback acc)
   (xa-asm acc
     (mov-rgs 10 16)
@@ -9823,6 +9990,7 @@
     (cmp-rr 11 10)
     (jcc "ae" fallback)))
 
+;; Emits nursery-in-place rt_fbip_i64_vec_set (falling back to copy-on-write if tenured) and chains other FBIP vector ops.
 (def xa-rt-emit-fbip-vecs-onto (acc)
   (xa-asm acc
     (label "rt_fbip_i64_vec_set")
@@ -9849,6 +10017,7 @@
     (ret)
     xa-rt-emit-fbip-vec-set-onto))
 
+;; Emits nursery-in-place rt_fbip_vec_set for boxed flat vectors (subtag 104), avoiding write-barrier hazards on tenured objects.
 (def xa-rt-emit-fbip-vec-set-onto (acc)
   (xa-asm acc
     (label "rt_fbip_vec_set")
@@ -9872,6 +10041,7 @@
     (ret)
     xa-rt-emit-fbip-f64s-onto))
 
+;; Emits nursery-in-place rt_fbip_f64_vec_set with fallback to rt_b_f64_vec_set for tenured vectors.
 (def xa-rt-emit-fbip-f64s-onto (acc)
   (xa-asm acc
     (label "rt_fbip_f64_vec_set")
@@ -9892,6 +10062,7 @@
     (ret)
     xa-rt-emit-fbip-axpy-onto))
 
+;; Emits nursery-in-place rt_fbip_f64_vec_axpy overwriting y in place (sequential or 4-way parallel) when y is in the nursery.
 (def xa-rt-emit-fbip-axpy-onto (acc)
   (xa-asm acc
     (label "rt_fbip_f64_vec_axpy")
@@ -9934,6 +10105,7 @@
     (mov-rr 0 14)
     xa-rt-epi-onto))
 
+;; Emits one static 40-byte first-class builtin closure descriptor (header 10272, entry label, arity, nenv=0, self=nil).
 (def xa-rt-data-bclo (clbl flbl arity acc)
   (xa-asm acc
     (label clbl)
@@ -9943,6 +10115,7 @@
     (quad-data 0)
     (quad-data 7)))
 
+;; Macro helper expanding one (suffix arity [target-label]) spec into a threaded xa-rt-data-bclo emitter call.
 (def- xa-rt-bclo-step (spec)
   (cond
     ((symbolp spec) spec)
@@ -9958,14 +10131,17 @@
        (list 'xa-rt-data-bclo (cat "rt_clo_" sfx) flbl arity)))
     (t (error "xa-rt-bclo-chain: invalid entry"))))
 
+;; Macro helper mapping a list of builtin closure specs into ordered threading steps.
 (def- xa-rt-bclo-steps (specs acc)
   (if (null specs)
     (reverse acc)
     (xa-rt-bclo-steps (cdr specs) (cons (xa-rt-bclo-step (car specs)) acc))))
 
+;; Macro generating a ->> chain of xa-rt-data-bclo emissions from compact builtin closure specifications.
 (defmacro xa-rt-bclo-chain (acc &rest specs)
   (cons '->> (cons acc (xa-rt-bclo-steps specs nil))))
 
+;; Emits static builtin closure descriptors for packed f32/i32/u8 vectors and parallel/future combinators.
 (def xa-rt-emit-builtin-clos-part4-onto (acc)
   (xa-rt-bclo-chain acc
     ("f32_vec_make" 2) ("f32_vec_from_list" 1) ("f32_vecp" 1) ("f64_vecp" 1)
@@ -9978,6 +10154,7 @@
     ("pmap_vec" 2) ("pfold" 4) ("par_run" 1) ("future" 1)
     ("force" 1) ("futurep" 1)))
 
+;; Entry emitter for all static first-class builtin closure objects (core list, numeric, string, HOF, I/O, and chained parts 2..4).
 (def xa-rt-emit-builtin-clos-onto (acc)
   (xa-rt-bclo-chain acc
     ("cons" 2) ("car" 1) ("cdr" 1) ("cadr" 1) ("cddr" 1) ("caar" 1) ("cdar" 1)
@@ -9994,6 +10171,7 @@
     ("xa_try" 1) ("error" -1)
     xa-rt-emit-builtin-clos-part2-onto))
 
+;; Emits static builtin closure descriptors for vectors, maps, bytes, actors, fx* ops, OS syscalls, JIT, and Unix sockets.
 (def xa-rt-emit-builtin-clos-part2-onto (acc)
   (xa-rt-bclo-chain acc
     ("vec" -1) ("vec_ref" 2) ("vec_set" 3) ("vec_len" 1) ("vecp" 1)
@@ -10016,6 +10194,7 @@
     ("unix_write_bounded" 3) ("unix_write" 2) ("unix_close" 1) ("write_elf_raw" 2)
     xa-rt-emit-builtin-clos-part3-onto))
 
+;; Emits static builtin closure descriptors for byte scanners, slices, f64/i64 vecs, pmap, and polymorphic len/at/put/str/sym/int.
 (def xa-rt-emit-builtin-clos-part3-onto (acc)
   (xa-rt-bclo-chain acc
     ("bytes_skip_ws" 2) ("bytes_scan_atom" 2) ("bytes_find_byte" 3)
@@ -10032,11 +10211,13 @@
     ("f64_vec_set" 3)
     xa-rt-emit-builtin-clos-part4-onto))
 
+;; Macro helper expanding (:range pfx lo hi) into sequential numbered runtime symbol names.
 (def- xa-rt-jit-range (pfx lo hi acc)
   (if (> lo hi)
     acc
     (xa-rt-jit-range pfx (fx+ lo 1) hi (cons (cat pfx (str lo)) acc))))
 
+;; Macro helper converting mixed literal strings and (:range ...) specs into a quoted (list ...) form.
 (def- xa-rt-jit-exp-list (specs acc)
   (if (null specs)
     (cons 'list (reverse acc))
@@ -10053,9 +10234,11 @@
            (xa-rt-jit-range (nth 1 s) (nth 2 s) (nth 3 s) acc)))
         (t (error "xa-rt-jit-sym-list: invalid entry"))))))
 
+;; Macro expanding a compact symbol-name and :range specification into a runtime list expression.
 (defmacro xa-rt-jit-sym-list (&rest specs)
   (xa-rt-jit-exp-list specs nil))
 
+;; Macro helper splitting builtin suffix specs into parallel rt_b_* function and rt_clo_* closure symbol lists.
 (def- xa-rt-jit-bc-split (specs bacc cacc)
   (if (null specs)
     (cons (cons 'list (reverse bacc)) (cons 'list (reverse cacc)))
@@ -10081,22 +10264,26 @@
              (t (error (cat "xa-rt-def-jit-bc-group: unknown tag " tag))))))
         (t (error "xa-rt-def-jit-bc-group: invalid entry"))))))
 
+;; Macro defining a pair of thunks returning rt_b_* and rt_clo_* JIT export symbol lists.
 (defmacro xa-rt-def-jit-bc-group (bname cname &rest specs)
   (let ((bc (xa-rt-jit-bc-split specs nil nil)))
     `(progn
        (def ,bname () ,(car bc))
        (def ,cname () ,(cdr bc)))))
 
+;; Macro helper prepending a fixed prefix (rt_b_ or rt_clo_) to each suffix string in a list.
 (def- xa-rt-jit-cat-pfx (pfx sfxs acc)
   (if (null sfxs)
     acc
     (xa-rt-jit-cat-pfx pfx (cdr sfxs) (cons (cat pfx (car sfxs)) acc))))
 
+;; Macro defining a single thunk returning both rt_b_* and rt_clo_* JIT symbol names for a suffix list.
 (defmacro xa-rt-def-jit-bc-cat (name &rest sfxs)
   (let* ((acc1 (xa-rt-jit-cat-pfx "rt_b_" sfxs nil))
          (acc2 (xa-rt-jit-cat-pfx "rt_clo_" sfxs acc1)))
     `(def ,name () ,(cons 'list (reverse acc2)))))
 
+;; Returns the core non-builtin runtime, allocator, GC, sandbox, error-stub, stdlib, and FBIP symbols exported to JIT code.
 (def xa-rt-jit-syms-core ()
   (xa-rt-jit-sym-list
     "xa_bss_base" "rt_val_t" "rt_val_empty_str" "rt_val_empty_map"
@@ -10179,11 +10366,13 @@
 (xa-rt-def-jit-bc-cat xa-rt-jit-syms-par
   "pmap_vec" "pfold" "par_run" "future" "force" "futurep")
 
+;; Tail-recursively concatenates reversed lists of JIT symbol names into one flat list.
 (def xa-rt-jit-concat-rev (revlists acc)
   (if (null revlists)
     acc
     (xa-rt-jit-concat-rev (cdr revlists) (xa-append-fast (car revlists) acc))))
 
+;; Assembles the complete ordered list of runtime symbols published in the binary's rt_jit_symtab.
 (def xa-rt-jit-all-syms ()
   (xa-rt-jit-concat-rev
     (reverse
@@ -10195,6 +10384,7 @@
             (xa-rt-jit-syms-par)))
     nil))
 
+;; Emits NUL-terminated C-string labels (rt_js_<idx>) for every name in the JIT symbol table.
 (def xa-rt-emit-jit-symstrs (syms idx acc)
   (if (null syms)
     acc
@@ -10202,6 +10392,7 @@
            (buf (xa-rt-data-cstr lbl (car syms) acc)))
       (xa-rt-emit-jit-symstrs (cdr syms) (+ idx 1) buf))))
 
+;; Emits (name-cstr-ptr, symbol-addr) 16-byte table entries terminated by a (0, 0) sentinel.
 (def xa-rt-emit-jit-syments (syms idx acc)
   (if (null syms)
     (xa-asm acc
@@ -10213,6 +10404,7 @@
         (quad-label (car syms))
         (xa-rt-emit-jit-syments (cdr syms) (+ idx 1))))))
 
+;; Emits the complete static rt_jit_symtab lookup table used by W^X JIT linking to resolve host runtime symbols.
 (def xa-rt-emit-jit-symtab-onto (acc)
   (let ((syms (xa-rt-jit-all-syms)))
     (xa-asm acc
@@ -10220,6 +10412,7 @@
       (label "rt_jit_symtab")
       (xa-rt-emit-jit-syments syms 0))))
 
+;; Validates a register holds a tag-5 heap pointer with the expected packed-vector subtag, trapping on mismatch.
 (def xa-rt-emit-pvec-chk5-onto (reg subtag err_lbl acc)
   (let ((elbl (if (equal err_lbl "rt_prim_oob") (cat "rt_err_pv" (str subtag) "_r" (str reg)) err_lbl)))
     (xa-asm acc
@@ -10232,6 +10425,7 @@
       (cmp-ri 0 subtag)
       (jcc "ne" elbl))))
 
+;; Emits the type predicate and length accessor pair for a packed vector subtag (f32-vec, i32-vec, or u8-vec).
 (def xa-rt-emit-pvec-pred-len-onto (pred_lbl len_lbl subtag acc)
   (xa-asm acc
     (label pred_lbl)
@@ -10243,6 +10437,7 @@
     (shl-ri 0 3)
     (ret)))
 
+;; Broadcasts a 32-bit or 8-bit fill value across 64-bit qwords and fills a newly allocated packed vector.
 (def xa-rt-emit-pvec-make-fill-onto (pfx shift acc)
   (if (equal shift 2)
     (xa-asm acc
@@ -10282,6 +10477,7 @@
       (sub-ri 1 1)
       (jmp (cat pfx "_tail")))))
 
+;; Emits a size-capped, fuel-charged packed-vector constructor (f32/i32/u8-vec-make) with zeroed trailing padding.
 (def xa-rt-emit-pvec-make-onto (flbl pfx subtag maxn shift conv_fn acc)
   (let* ((buf (xa-asm acc (label flbl)))
          (buf (xa-asm buf (test-ri 7 7)))
@@ -10326,6 +10522,7 @@
       (mov-ri 6 maxn)
       (jmp "rt_err_vec_size"))))
 
+;; Emits a packed-vector constructor from a proper Lisp list, validating element types via conv_fn.
 (def xa-rt-emit-pvec-from-list-onto (flbl pfx subtag maxn shift conv_fn acc)
   (let* ((buf (xa-asm acc (label flbl)))
          (buf (xa-asm buf (mov-rr 8 7)))
@@ -10392,6 +10589,7 @@
       (add-ri 0 5)
       xa-rt-epi-onto)))
 
+;; Emits bounds-checked element lookup for f32-vec (promoted/boxed to f64), i32-vec (sign-extended fixnum), or u8-vec.
 (def xa-rt-emit-pvec-ref-onto (flbl pfx subtag kind acc)
   (let* ((buf (xa-asm acc (label flbl)))
          (buf (xa-rt-emit-pvec-chk5-onto 7 subtag "rt_prim_oob" buf))
@@ -10420,6 +10618,7 @@
          (shl-ri 0 3)
          (ret))))))
 
+;; Emits both the nursery-in-place FBIP mutator and persistent copy-on-write setter for f32-vec, i32-vec, or u8-vec.
 (def xa-rt-emit-pvec-set-onto (flbl fbip_lbl pfx subtag shift conv_fn acc)
   (let* ((buf (xa-asm acc (label fbip_lbl)))
          (buf (xa-rt-emit-pvec-chk5-onto 7 subtag "rt_prim_oob" buf))
@@ -10485,6 +10684,7 @@
       (add-ri 0 5)
       xa-rt-epi-onto)))
 
+;; Emits one 8-wide 32-bit AVX2 load-add-store step (f32 or i32) at byte offset off.
 (def xa-rt-emit-pvec-add32-step-onto (y0 y1 off yload yop ystore acc)
   (->> acc
     (xa-op3 yload y0 7 off)
@@ -10492,6 +10692,7 @@
     (xa-op3 yop y0 y0 y1)
     (xa-op3 ystore 9 off y0)))
 
+;; Emits the AVX2 64B/32B loop plus scalar 4B tail for element-wise f32-vec-add or wrapping i32-vec-add.
 (def xa-rt-emit-pvec-add32-core-onto (pfx yload yop ystore is_f32 is_kern acc)
   (let* ((buf (xa-asm acc (cmp-ri 10 32)))
          (buf (xa-asm buf (jcc "b" (cat pfx "_tail"))))
@@ -10548,6 +10749,7 @@
         (add-ri 0 5)
         xa-rt-epi-onto))))
 
+;; Emits validated element-wise f32-vec-add or i32-vec-add with 128 KiB 4-way parallel dispatch and length-mismatch trap.
 (def xa-rt-emit-pvec-add32-onto (flbl pfx subtag yload yop ystore is_f32 acc)
   (xa-asm acc
     (label flbl)
@@ -10609,6 +10811,7 @@
     (xa-op2 "lea-rip" 7 (if is_f32 "rt_msg_f32add_len" "rt_msg_i32add_len"))
     (xa-op1 "jmp" "rt_fatal")))
 
+;; Emits the 4-way parallel chunk worker kernel for element-wise 32-bit vector addition.
 (def xa-rt-emit-pvec-add32-parkern-onto (pfx yload yop ystore is_f32 acc)
   (let ((kpfx (cat pfx "k")))
     (xa-asm acc
@@ -10625,12 +10828,14 @@
       (add-rr 8 10)
       (xa-rt-emit-pvec-add32-core-onto kpfx yload yop ystore is_f32 t))))
 
+;; Emits one 8-wide f32 AVX2 scale step multiplying [rdi+off] by broadcast ymm1 into [r9+off].
 (def xa-rt-emit-f32sc-avx-step-onto (yreg off acc)
   (xa-asm acc
     (vmovups-ym yreg 7 off)
     (vmulps-yyy yreg yreg 1)
     (vmovups-my 9 off yreg)))
 
+;; Emits the AVX2 64B/32B and scalar SSE tail loops for scaling an f32-vec by a float32 scalar.
 (def xa-rt-emit-f32vec-scale-core-onto (pfx sbase sdisp is_kern acc)
   (let* ((buf (xa-asm acc (cmp-ri 10 32)))
          (buf (xa-asm buf (jcc "b" (cat pfx "_sse"))))
@@ -10678,6 +10883,7 @@
         (add-ri 0 5)
         xa-rt-epi-onto))))
 
+;; Emits rt_b_f32_vec_scale with f32 scalar conversion, fuel charging, and 128 KiB 4-way parallel dispatch.
 (def xa-rt-emit-f32vec-scale-onto (acc)
   (xa-asm acc
     (label "rt_b_f32_vec_scale")
@@ -10736,6 +10942,7 @@
     (xa-rt-emit-f32vec-scale-core-onto "rt_f32sc" 5 -64 nil)
     xa-rt-emit-f32vec-scale-parkern-onto))
 
+;; Emits the 4-way parallel chunk worker kernel for rt_b_f32_vec_scale.
 (def xa-rt-emit-f32vec-scale-parkern-onto (acc)
   (xa-asm acc
     (label "rt_f32sc_parkern")
@@ -10749,6 +10956,7 @@
     (add-rr 8 10)
     (xa-rt-emit-f32vec-scale-core-onto "rt_f32sck" 1 0 t)))
 
+;; Spills ymm0's 4 widened f64 lanes onto the stack, executes vzeroupper, and sums them sequentially into xmm0.
 (def xa-rt-emit-ymm0-f64-hsum-onto (pfx tail_lbl acc)
   (xa-asm acc
     (label (cat pfx "_hsum"))
@@ -10770,12 +10978,14 @@
     (add-ri 4 32)
     (jmp tail_lbl)))
 
+;; Widens 4 f32 elements from each input to f64 (vcvtps2pd) and accumulates via vfmadd231pd for exact double precision.
 (def xa-rt-emit-f32dot-avx-step-onto (accreg off acc)
   (xa-asm acc
     (vcvtps2pd-ym 4 7 off)
     (vcvtps2pd-ym 5 6 off)
     (vfmadd231pd-yyy accreg 4 5)))
 
+;; Emits the widened-to-f64 AVX2+FMA and scalar SSE dot-product loops for packed f32-vec.
 (def xa-rt-emit-f32vec-dot-core-onto (pfx is_kern acc)
   (let* ((buf (xa-asm acc (cmp-ri 8 32)))
          (buf (xa-asm buf (jcc "b" (cat pfx "_sse"))))
@@ -10831,6 +11041,7 @@
         (xa-asm buf2 (ret)))
       (xa-asm buf (jmp "rt_f64_box")))))
 
+;; Emits rt_b_f32_vec_dot with length checks, fuel, deterministic 4-way parallel reduction (>=128 KiB), and worker kernel.
 (def xa-rt-emit-f32vec-dot-onto (acc)
   (xa-asm acc
     (label "rt_b_f32_vec_dot")
@@ -10858,10 +11069,12 @@
     (xa-rt-emit-par-red-setup-onto t nil "rt_f32dk_last" "rt_f32dk_go")
     (xa-rt-emit-f32vec-dot-core-onto "rt_f32dk" t)))
 
+;; Widens 4 f32 elements to f64 (vcvtps2pd) and adds them into a YMM double-precision accumulator.
 (def xa-rt-emit-f32sum-avx-step-onto (accreg off acc)
   (let ((buf (xa-asm acc (vcvtps2pd-ym 4 7 off))))
     (xa-asm buf (vaddpd-yyy accreg accreg 4))))
 
+;; Emits the widened-to-f64 AVX2 and scalar SSE summation loops for packed f32-vec.
 (def xa-rt-emit-f32vec-sum-core-onto (pfx is_kern acc)
   (let* ((buf (xa-asm acc (cmp-ri 8 32)))
          (buf (xa-asm buf (jcc "b" (cat pfx "_sse"))))
@@ -10911,6 +11124,7 @@
         (xa-asm buf2 (ret)))
       (xa-asm buf (jmp "rt_f64_box")))))
 
+;; Emits rt_b_f32_vec_sum with fuel charging, deterministic 4-way parallel reduction (>=128 KiB), and worker kernel.
 (def xa-rt-emit-f32vec-sum-onto (acc)
   (xa-asm acc
     (label "rt_b_f32_vec_sum")
@@ -10933,6 +11147,7 @@
     (xa-rt-emit-par-red-setup-onto nil nil "rt_f32sk_last" "rt_f32sk_go")
     (xa-rt-emit-f32vec-sum-core-onto "rt_f32sk" t)))
 
+;; Emits an exact signed 128-bit (rax:r11) multiply-accumulate loop for i32-vec-dot so large dot products never overflow.
 (def xa-rt-emit-i32vec-dot-core-onto (pfx is_kern acc)
   (let* ((buf (xa-asm acc (xor-rr 0 0)))
          (buf (xa-asm buf (xor-rr 11 11)))
@@ -10959,6 +11174,7 @@
         (ret))
       buf)))
 
+;; Emits the 4-way parallel dispatcher, 128-bit partial-sum combiner, and worker kernel for i32-vec-dot.
 (def xa-rt-emit-i32vec-dot-par-onto (acc)
   (xa-asm acc
     (label "rt_i32d_par")
@@ -11007,6 +11223,7 @@
     (add-rr 7 8)
     (xa-rt-emit-i32vec-dot-core-onto "rt_i32dk" t)))
 
+;; Emits rt_b_i32_vec_dot returning a fixnum/i64 or exact 2..4-limb BigInt when the 128-bit accumulator exceeds i64.
 (def xa-rt-emit-i32vec-dot-onto (acc)
   (xa-asm acc
     (label "rt_b_i32_vec_dot")
@@ -11077,6 +11294,7 @@
     xa-rt-epi-onto
     xa-rt-emit-i32vec-dot-par-onto))
 
+;; Emits the 4x-unrolled sign-extending i64 accumulator loop for i32-vec-sum.
 (def xa-rt-emit-i32vec-sum-core-onto (pfx is_kern acc)
   (let* ((buf (xa-asm acc (xor-rr 9 9)))
          (buf (xa-asm buf (mov-ri 1 0)))
@@ -11114,6 +11332,7 @@
       (let ((buf2 (xa-asm buf (mov-rr 7 9))))
         (xa-asm buf2 (jmp "rt_i64_to_val"))))))
 
+;; Emits rt_b_i32_vec_sum with fuel charging and 4-way parallel reduction above 32,768 elements.
 (def xa-rt-emit-i32vec-sum-onto (acc)
   (xa-asm acc
     (label "rt_b_i32_vec_sum")
@@ -11135,6 +11354,7 @@
     (shr-ri 8 2)
     (xa-rt-emit-i32vec-sum-core-onto "rt_i32sk" t)))
 
+;; Emits AVX2 32-byte-stride (vpcmpeqb/vpmovmskb) and scalar byte search rt_b_u8_vec_find returning index or -1.
 (def xa-rt-emit-u8vec-find-onto (acc)
   (xa-asm acc
     (label "rt_b_u8_vec_find")
@@ -11209,6 +11429,7 @@
     (mov-ri 0 -8)
     (ret)))
 
+;; Emits the 4x-unrolled zero-extending byte summation loop for u8-vec-sum.
 (def xa-rt-emit-u8vec-sum-core-onto (pfx is_kern acc)
   (let* ((buf (xa-asm acc (xor-rr 0 0)))
          (buf (xa-asm buf (label (cat pfx "_loop4"))))
@@ -11242,6 +11463,7 @@
       (let ((buf2 (xa-asm buf (shl-ri 0 3))))
         (xa-asm buf2 (ret))))))
 
+;; Emits rt_b_u8_vec_sum with fuel charging and 4-way parallel reduction above 131,072 bytes.
 (def xa-rt-emit-u8vec-sum-onto (acc)
   (xa-asm acc
     (label "rt_b_u8_vec_sum")
@@ -11261,6 +11483,7 @@
     (xa-rt-emit-par-red-setup-onto nil t "rt_u8sk_last" "rt_u8sk_go")
     (xa-rt-emit-u8vec-sum-core-onto "rt_u8sk" t)))
 
+;; Emits all packed f32-vec, i32-vec, and u8-vec primitives (predicates, constructors, ref/set/FBIP, SIMD arithmetic, reductions).
 (def xa-rt-emit-pvec-all-onto (acc)
   (->> acc
     (xa-rt-emit-pvec-pred-len-onto "rt_b_f32_vecp" "rt_b_f32_vec_len" 88)
@@ -11345,6 +11568,7 @@
     xa-rt-emit-u8vec-find-onto
     xa-rt-emit-u8vec-sum-onto))
 
+;; Dispatches tag-5 subtags 88 (f32-vec), 184 (i32-vec), and 248 (u8-vec) in rax for polymorphic len/at/put.
 (def xa-rt-emit-poly-pvec-r0-onto (l88 l184 l248 acc)
   (xa-asm acc
     (cmp-ri 0 88)
@@ -11354,6 +11578,7 @@
     (cmp-ri 0 248)
     (jcc "e" l248)))
 
+;; Emits polymorphic rt_b_len supporting nil, strings, lists, vecs, maps, typed vecs, raw structs, and slices.
 (def xa-rt-emit-poly-len-onto (acc)
   (xa-asm acc
     (label "rt_b_len")
@@ -11406,6 +11631,7 @@
     (shl-ri 0 3)
     (ret)))
 
+;; Emits polymorphic rt_b_at (indexing strings/lists/vecs/typed vecs/slices) and rt_b_put (updating vecs/typed vecs/maps).
 (def xa-rt-emit-poly-at-put-onto (acc)
   (xa-asm acc
     (label "rt_b_at")
@@ -11466,6 +11692,7 @@
     (jcc "e" "rt_b_map_put")
     (jmp "rt_err_put_bad")))
 
+;; Emits polymorphic coercion builtins rt_b_str, rt_b_sym, and rt_b_int dispatching by runtime value tag.
 (def xa-rt-emit-poly-conv-onto (acc)
   (xa-asm acc
     (label "rt_b_str")
@@ -11528,12 +11755,14 @@
     (mov-rr 0 7)
     (ret)))
 
+;; Emits the polymorphic collection and conversion builtins (len, at, put, str, sym, int).
 (def xa-rt-emit-poly-ops-onto (acc)
   (->> acc
     xa-rt-emit-poly-len-onto
     xa-rt-emit-poly-at-put-onto
     xa-rt-emit-poly-conv-onto))
 
+;; Top-level code emitter aggregating all primitive runtime groups (pairs, lists, closures, vecs, maps, bytes, slices, SIMD vecs, poly, rtfix).
 (def xa-rt-emit-prims-all-onto (acc)
   (->> acc
     xa-rt-emit-pairs-preds-onto
@@ -11551,6 +11780,7 @@
     xa-rt-emit-poly-ops-onto
     xa-rt-emit-rtfix-onto))
 
+;; Emits the entire legacy x86-64 runtime code section across GC/IO, primitives, actors/sandbox, and numerics.
 (def xa-rt-emit-all-code-onto (acc)
   (->> acc
     xa-rt-emit-gcio-all-onto
@@ -11558,36 +11788,42 @@
     xa-rt-emit-actors-all-onto
     xa-rt-emit-num-all-onto))
 
+;; Stage-0 membership helper used when packing static 256-byte scanner lookup tables into 64-bit qwords.
 (def xa-rt-lut-has-p (b vals)
   (cond
     ((null vals) nil)
     ((equal b (car vals)) t)
     (t (xa-rt-lut-has-p b (cdr vals)))))
 
+;; Packs 8 consecutive byte-table 0/1 flags into one little-endian 64-bit qword.
 (def xa-rt-lut-quad-loop (base k acc vals)
   (if (< k 0)
     acc
     (let ((bit (if (xa-rt-lut-has-p (+ base k) vals) 1 0)))
       (xa-rt-lut-quad-loop base (- k 1) (+ (* acc 256) bit) vals))))
 
+;; Emits 32 consecutive qwords (256 bytes) forming a static byte classification table.
 (def xa-rt-emit-lut256-loop (q vals acc)
   (if (equal q 32)
     acc
     (let ((qv (xa-rt-lut-quad-loop (* q 8) 7 0 vals)))
       (xa-rt-emit-lut256-loop (+ q 1) vals (xa-asm acc (quad-data qv))))))
 
+;; Emits an 8-byte-aligned 256-byte byte-classification LUT at the given label.
 (def xa-rt-emit-lut256-onto (lbl vals acc)
   (xa-asm acc
     (align8)
     (label lbl)
     (xa-rt-emit-lut256-loop 0 vals)))
 
+;; Emits a 16-byte SSE2 constant repeating a pre-broadcast 8-byte pattern twice.
 (def xa-rt-emit-sse-bcast16-onto (lbl qval acc)
   (xa-asm acc
     (label lbl)
     (quad-data qval)
     (quad-data qval)))
 
+;; Emits static rodata for byte scanners: whitespace/delimiter 256-byte LUTs and 16-byte SSE2 whitespace masks.
 (def xa-rt-emit-prims-data-onto (acc)
   (xa-asm acc
     (xa-rt-emit-lut256-onto "rt_lut_ws_256" (list 9 10 13 32))
@@ -11599,6 +11835,7 @@
     (xa-rt-emit-sse-bcast16-onto "rt_sse_ws_nl" 723401728380766730)
     (xa-rt-emit-sse-bcast16-onto "rt_sse_ws_cr" 940422246894996749)))
 
+;; Emits the entire legacy x86-64 runtime rodata section (scalars, scanner LUTs, closures, JIT symtab, net, rtfix, Ryu tables).
 (def xa-rt-emit-all-data-onto (acc)
   (->> acc
     xa-rt-emit-data-scalars-onto
@@ -11610,6 +11847,7 @@
     xa-rt-emit-rtfix-data-onto
     xa-rt-emit-ryu-data-onto))
 
+;; Emits rich runtime error formatters (TLS message builder, decimal u64, type-name lookup, expectations, and closure export-name scan).
 (def xa-rt-emit-rtfix-fmt-onto (acc)
   (xa-asm acc
     (label "rt_ef_cat")
@@ -11855,6 +12093,7 @@
     (label "rt_cn_hit")
     (ret)))
 
+;; Emits human-readable arity mismatch and >1030-arg apply-limit diagnostic formatters using TLS scratch slots.
 (def xa-rt-emit-rtfix-arity-onto (acc)
   (xa-asm acc
     (label "rt_ef_arity_clo")
@@ -11935,6 +12174,7 @@
     (call "rt_ef_cat")
     (jmp "rt_ef_fin")))
 
+;; Walks and validates that the assembled argument list in rt_apply_big_core is a proper nil-terminated list.
 (def xa-rt-emit-apb-chk-list-onto (sfx acc)
   (xa-asm acc
     (mov-rm 8 5 -48)
@@ -11950,6 +12190,7 @@
     (cmp-ri 8 7)
     (jcc "ne" "rt_apb_vbad")))
 
+;; Emits the >1030-arg streaming apply dispatcher (rt_apply_big_core) plus streaming +, *, and list handlers.
 (def xa-rt-emit-rtfix-apply-a-onto (acc)
   (xa-asm acc
     (label "rt_ap_big")
@@ -12101,6 +12342,7 @@
     (mov-rm 0 5 -56)
     xa-rt-epi-onto))
 
+;; Emits the >1030-arg streaming apply handlers for vec, append, and string-append (with 64 MiB string limit).
 (def xa-rt-emit-rtfix-apply-b-onto (acc)
   (xa-asm acc
     (label "rt_apb_vec")
@@ -12282,6 +12524,7 @@
     (lea-rip 7 "rt_efs_i64raw")
     (jmp "rt_fatal")))
 
+;; Generates register-specific i64 type/overflow trap stubs (rt_err_i64_r0..r15) forwarding the offending register to rt_err_i64_val.
 (def xa-rt-emit-rtfix-i64-stubs (n acc)
   (if (> n 15)
     acc
@@ -12290,12 +12533,14 @@
         (jmp "rt_err_i64_val")
         (xa-rt-emit-rtfix-i64-stubs (+ n 1))))))
 
+;; Emits a compact register-forwarding error stub invoking rt_err_expects with a fixed expectation prefix.
 (def xa-rt-emit-rtfix-stub-onto (lbl reg pfx acc)
   (let ((buf (xa-asm acc (label lbl))))
     (xa-asm (if (equal reg 6) buf (xa-asm buf (mov-rr 6 reg)))
       (lea-rip 7 pfx)
       (jmp "rt_err_expects"))))
 
+;; Emits all register-specific f64 and packed-vector type-error trap stubs.
 (def xa-rt-emit-rtfix-stubs-onto (acc)
   (->> acc
     (xa-rt-emit-rtfix-stub-onto "rt_err_f64_r1" 1 "rt_efs_f64")
@@ -12313,6 +12558,7 @@
     (xa-rt-emit-rtfix-stub-onto "rt_err_i64v_r7" 7 "rt_efs_i64v")
     (xa-rt-emit-rtfix-stub-onto "rt_err_pv248_r7" 7 "rt_efs_pv248")))
 
+;; Emits the complete rtfix subsystem: rich error formatters, arity diagnostics, >1030-arg streaming apply, and trap stubs.
 (def xa-rt-emit-rtfix-onto (acc)
   (->> acc
     xa-rt-emit-rtfix-fmt-onto
@@ -12322,8 +12568,10 @@
     xa-rt-emit-rtfix-stubs-onto
     (xa-rt-emit-rtfix-i64-stubs 0)))
 
+;; Entry wrapper emitting static error and type-name C strings for the rtfix diagnostic subsystem.
 (def xa-rt-emit-rtfix-data-onto (acc)
   (xa-rt-emit-rtfix-data-a-onto acc))
+;; Emits all NUL-terminated type names, expectation prefixes, arity fragments, and overflow/OOM error strings.
 (def xa-rt-emit-rtfix-data-a-onto (acc)
   (xa-asm acc
     (align8)
@@ -12405,9 +12653,11 @@
     (mov-rgs reg 0)
     (add-ri reg (xa-rt-tls-errbuf-off))))
 
+;; Stores a scratch register into TLS error-formatter word slot n at gs:[xa-rt-tls-efw-off + 8n].
 (def xa-rt-ef-st (n reg buf)
   (xa-asm buf (mov-gsr (+ (xa-rt-tls-efw-off) (* n 8)) reg)))
 
+;; Loads TLS error-formatter scratch word slot n from gs:[xa-rt-tls-efw-off + 8n] into reg.
 (def xa-rt-ef-ld (reg n buf)
   (xa-asm buf (mov-rgs reg (+ (xa-rt-tls-efw-off) (* n 8)))))
 

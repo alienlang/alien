@@ -13,6 +13,8 @@
 ;;; Stage-0 Static Table Builders (pure tail-recursive helpers)
 ;;; ----------------------------------------------------------------------------
 
+;; Builds the raw byte table of 256 pre-allocated 1-byte Alien string heap objects (255..0)
+;; so rt_d_byte_strs serves zero-allocation single-byte strings for byte and slice indexing.
 (def xa-air-rt-w1d-byte-strs-rev (b acc)
   (if (< b 0)
     acc
@@ -43,6 +45,7 @@
       (cons 16)
       (xa-air-rt-w1d-byte-strs-rev (- b 1)))))
 
+;; Tail-recursively encodes 32-bit unsigned integers into reversed little-endian bytes for static tables.
 (def xa-air-rt-w1d-u32s-to-le-rev (xs acc)
   (if (null xs)
     acc
@@ -54,9 +57,11 @@
       (xa-air-rt-w1d-u32s-to-le-rev (cdr xs)
         (cons b3 (cons b2 (cons b1 (cons b0 acc))))))))
 
+;; Serializes a list of 32-bit unsigned constants (SHA-256 H0 and K) to little-endian raw data bytes.
 (def xa-air-rt-w1d-u32s-to-le (xs)
   (reverse (xa-air-rt-w1d-u32s-to-le-rev xs nil)))
 
+;; Tail-recursively zero-extends 32-bit constants to 64-bit little-endian bytes in reverse order.
 (def xa-air-rt-w1d-u32s-to-u64-le-rev (xs acc)
   (if (null xs)
     acc
@@ -68,9 +73,12 @@
       (xa-air-rt-w1d-u32s-to-u64-le-rev (cdr xs)
         (cons 0 (cons 0 (cons 0 (cons 0 (cons b3 (cons b2 (cons b1 (cons b0 acc))))))))))))
 
+;; Zero-extends SHA-256 round constants to 64-bit little-endian slots for unextended i64 loads.
 (def xa-air-rt-w1d-u32s-to-u64-le (xs)
   (reverse (xa-air-rt-w1d-u32s-to-u64-le-rev xs nil)))
 
+;; Generates one unrolled Alien-S v2 SHA-256 compression round, reading bswapped input pairs
+;; for rounds 0..15 or expanding the message schedule W[t] on the fly for rounds 16..63.
 (def xa-air-rt-w1d-sha-round-form (idx is-sched stvars)
   (let* ((va (nth 0 stvars))
          (vb (nth 1 stvars))
@@ -113,6 +121,7 @@
       (list 'set! 't1 (list '+ 't1 (list 'xor (list 'rotr32 va 2) (list 'rotr32 va 13) (list 'rotr32 va 22))))
       (list 'set! vh (list '+ 't1 (list 'or (list 'and va vb) (list 'and vc (list 'or va vb))))))))
 
+;; Emits consecutive unrolled SHA-256 round forms while rotating the 8 state variable names each step.
 (def xa-air-rt-w1d-sha-rounds-loop (idx n is-sched stvars acc)
   (if (>= idx n)
     (reverse acc)
@@ -121,6 +130,8 @@
                      (nth 3 stvars) (nth 4 stvars) (nth 5 stvars) (nth 6 stvars))))
       (xa-air-rt-w1d-sha-rounds-loop (+ idx 1) n is-sched nst (cons frm acc)))))
 
+;; Constructs the noguard rt_w1d_sha256_block routine with 4x-unrolled 64-round compression
+;; over a stack-allocated 264-byte message schedule scratch buffer.
 (def xa-air-rt-w1d-sha256-block-routine ()
   (let* ((stvars '(a b c d e f g h))
          (r0_3 (xa-air-rt-w1d-sha-rounds-loop 0 4 nil stvars nil))
@@ -169,12 +180,14 @@
                (store i32 stp 24 (trunc i32 (+ (zext i64 (load i32 stp 24)) g)))
                (store i32 stp 28 (trunc i32 (+ (zext i64 (load i32 stp 28)) h))))))))))
 
+;; Stage-0 tail-recursive membership test used when constructing static 256-byte lookup tables.
 (def xa-air-rt-w1d-in-list-p (x xs)
   (cond
     ((null xs) nil)
     ((equal x (car xs)) t)
     (t (xa-air-rt-w1d-in-list-p x (cdr xs)))))
 
+;; Builds a 256-byte 0/1 classification LUT (whitespace or S-exp delimiters) in reverse countdown order.
 (def xa-air-rt-w1d-lut256-rev (i vals acc)
   (if (< i 0)
     acc
@@ -185,6 +198,8 @@
 ;;; Public Export 1: Wave 1 Static Data Forms
 ;;; ----------------------------------------------------------------------------
 
+;; Exports Wave 1 Data static (data ...) forms: canonical empty HAMT map, 256 single-byte strings,
+;; SHA-256 H0/K tables, scanner LUTs, and data-structure error/formatting strings.
 (def xa-air-rt-w1d-data ()
   (let ((empty-map-raw
           (list 'data "rt_d_empty_map_raw" "raw"
@@ -279,6 +294,8 @@
 ;;; Routines Group A: Shared Errors, Nursery Check & Numeric/Index Helpers
 ;;; ----------------------------------------------------------------------------
 
+;; Returns Wave 1 Data error traps, sandbox-tick/nursery checks, bounds validation,
+;; and numeric/BigInt/f64/f32 value conversion helper routines.
 (def xa-air-rt-w1d-helper-routines ()
   '(
     (routine "rt_err_not_map" () -> ()
@@ -664,6 +681,8 @@
 ;;; Routines Group B: Persistent 32-Way HAMT Maps & Hashing
 ;;; ----------------------------------------------------------------------------
 
+;; Returns Wave 1 Data persistent 32-way HAMT map routines, structural hashing,
+;; FBIP in-place map updates, and total-order key sorting/range-lookup primitives.
 (def xa-air-rt-w1d-map-routines ()
   '(
     ;; Commutative-friendly hash accumulator over hnode trie/collision nodes
@@ -2103,6 +2122,8 @@
 ;;; Routines Group C: Slices & String Utilities (Wave 1F-a)
 ;;; ----------------------------------------------------------------------------
 
+;; Returns Wave 1 Data zero-copy string slice routines (slice, ref, eq, conversions)
+;; along with range-based string equality, search, and join utilities.
 (def xa-air-rt-w1d-slice-routines ()
   '(
     (routine "rt_slice_chk" ((s val) (i val) (j val)) -> (val)
@@ -2495,6 +2516,8 @@
 ;;; Routines Group D: Packed Typed Vectors (i64, f64, f32, i32, u8 + FBIP)
 ;;; ----------------------------------------------------------------------------
 
+;; Returns Wave 1 Data packed typed vector routines (i64, f64, f32, i32, u8),
+;; FBIP in-place mutators, and chunked arithmetic/reduction/dot/axpy kernels.
 (def xa-air-rt-w1d-pvec-routines ()
   '(
     ;; ---- i64-vec (sub=136) ----
@@ -3548,6 +3571,8 @@
 ;;; Routines Group E: Bytes Primitives (All 12 - Wave 1F-c)
 ;;; ----------------------------------------------------------------------------
 
+;; Returns Wave 1 Data raw byte-buffer routines for little-endian integer packing/patching,
+;; word-at-a-time byte scanning, whitespace/atom skipping, and binary file output.
 (def xa-air-rt-w1d-bytes-routines ()
   '(
     (routine "rt_b_bytes_byte" ((x val)) -> (val)
@@ -3820,6 +3845,7 @@
 ;;;   +32..+40 : total byte count (i64)
 ;;;   +40..+104: partial 64-byte block buffer
 
+;; Returns Wave 1 Data streaming SHA-256 (init, block compression, update, final) and HMAC-SHA256 routines.
 (def xa-air-rt-w1d-crypto-routines ()
   (cons (xa-air-rt-w1d-sha256-block-routine)
   '(
@@ -4026,6 +4052,8 @@
 ;;; Routines Group G: Upgraded Polymorphic Core (Overrides M4a Stubs)
 ;;; ----------------------------------------------------------------------------
 
+;; Returns Wave 1 Data upgraded polymorphic routines (equal, len, at, put, format-sexp, str, sym)
+;; that override M4a core stubs to handle maps, slices, packed vectors, and BigInts.
 (def xa-air-rt-w1d-poly-routines ()
   '(
     (routine "rt_w1d_eq_bytes" ((b1 i64) (b2 i64) (n i64)) -> (i64)
@@ -4796,6 +4824,7 @@
 ;;; Public Export 2: Wave 1 Routines
 ;;; ----------------------------------------------------------------------------
 
+;; Public export assembling all Wave 1 Data Alien-S v2 routine groups for AIR runtime lowering.
 (def xa-air-rt-w1d-routines ()
   (->> (xa-air-rt-w1d-helper-routines)
     (xa-append-fast (xa-air-rt-w1d-map-routines))

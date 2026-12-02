@@ -6,6 +6,7 @@
 ;;; 0. Small Stage-0 Helpers (xa-air-rt-*)
 ;;; ============================================================================
 
+;; Normalizes an Alien-S v2 keyword (symbol, string, or nil) to a lowercase string for dispatch.
 (def xa-air-rt-kw-str (x)
   (cond
     ((null x) "nil")
@@ -13,12 +14,14 @@
     ((stringp x) (string-downcase x))
     (t nil)))
 
+;; Extracts a routine, data, or symbol label name verbatim from a string or symbol.
 (def xa-air-rt-lbl-str (x)
   (cond
     ((stringp x) x)
     ((symbolp x) (symbol-to-string x))
     (t nil)))
 
+;; Parses and validates an Alien-S v2 type designator against the AIR type system.
 (def xa-air-rt-parse-ty (x)
   (cond
     ((symbolp x)
@@ -28,17 +31,20 @@
      (if (xa-air-type-valid-p x) x (error (cat "xa-air-rt: invalid type " x))))
     (t (error "xa-air-rt: type must be symbol or string"))))
 
+;; Wraps a list of SSA variable names into (var name) AIR operands in original order.
 (def xa-air-rt-rev-map-vars (vnames acc)
   (if (null vnames)
     (reverse acc)
     (xa-air-rt-rev-map-vars (cdr vnames) (cons (list 'var (car vnames)) acc))))
 
+;; Tail-recursive equality membership check for small Stage-0 slot-ID and symbol lists.
 (def xa-air-rt-in-list-p (x xs)
   (cond
     ((null xs) nil)
     ((equal x (car xs)) t)
     (t (xa-air-rt-in-list-p x (cdr xs)))))
 
+;; Removes all occurrences of a symbol from a list while preserving relative order.
 (def xa-air-rt-del-sym-loop (xs nm acc)
   (cond
     ((null xs) (reverse acc))
@@ -69,35 +75,56 @@
 ;; 10: fn-rets       (list of ret types for current fn)
 ;; 11: active-sids   (ordered list of active in-scope sids)
 
+;; Allocates a fresh 4-slot hot / 12-slot cold SSA lowering state for one Alien-S v2 routine.
 (def xa-air-rt-mk-st (target fn-sigs fn-rets)
   (vec 0 nil nil
     (vec nil 0 (map) 0 (map) (map) (map) nil target fn-sigs fn-rets nil)))
 
+;; Reports whether the lowerer currently has an open basic block accepting instructions.
 (def xa-air-rt-st-open-p (st) (not (null (vec-ref (vec-ref st 3) 0))))
+;; Returns the label name of the currently open basic block, or nil when closed.
 (def xa-air-rt-st-bname (st)
   (let ((b (vec-ref (vec-ref st 3) 0))) (if (null b) nil (vec-ref b 0))))
+;; Returns the SSA block-parameter list of the currently open basic block, or nil when closed.
 (def xa-air-rt-st-bparams (st)
   (let ((b (vec-ref (vec-ref st 3) 0))) (if (null b) nil (vec-ref b 1))))
+;; Returns the attribute list (e.g. loop-header) of the currently open basic block.
 (def xa-air-rt-st-battrs (st)
   (let ((b (vec-ref (vec-ref st 3) 0))) (if (null b) nil (vec-ref b 2))))
+;; Returns the reversed instruction accumulator for the currently open basic block.
 (def xa-air-rt-st-insts (st) (vec-ref st 1))
+;; Returns the reversed list of already-closed raw basic blocks for the current routine.
 (def xa-air-rt-st-fblks (st) (vec-ref st 2))
+;; Returns the next monotonically increasing SSA value-ID counter from the hot state.
 (def xa-air-rt-st-vid (st) (vec-ref st 0))
+;; Returns the next basic-block-ID counter from the cold state.
 (def xa-air-rt-st-bid (st) (vec-ref (vec-ref st 3) 1))
+;; Returns the map of already-allocated SSA value and block names to prevent collisions.
 (def xa-air-rt-st-used (st) (vec-ref (vec-ref st 3) 2))
+;; Returns the next lexical variable slot-ID counter from the cold state.
 (def xa-air-rt-st-sid (st) (vec-ref (vec-ref st 3) 3))
+;; Returns the lexical variable-name to slot-ID map active at the current program point.
 (def xa-air-rt-st-env (st) (vec-ref (vec-ref st 3) 4))
+;; Returns the slot-ID to AIR type map for all lexical variables in the current routine.
 (def xa-air-rt-st-stys (st) (vec-ref (vec-ref st 3) 5))
+;; Returns the current SSA operand map (slot-ID -> AIR operand) tracking mutable variable versions.
 (def xa-air-rt-st-svals (st) (vec-ref (vec-ref st 3) 6))
+;; Returns the stack of enclosing while-loop descriptors used to lower break and continue.
 (def xa-air-rt-st-loops (st) (vec-ref (vec-ref st 3) 7))
+;; Returns the compilation target string ("x86-64", "aarch64", or "portable") for impl selection.
 (def xa-air-rt-st-target (st) (vec-ref (vec-ref st 3) 8))
+;; Returns the module-wide routine-name to return-type-list map for call lowering.
 (def xa-air-rt-st-sigs (st) (vec-ref (vec-ref st 3) 9))
+;; Returns the declared return-type list of the routine currently being lowered.
 (def xa-air-rt-st-rets (st) (vec-ref (vec-ref st 3) 10))
+;; Returns the ordered list of in-scope lexical slot IDs eligible for join-point block parameters.
 (def xa-air-rt-st-asids (st) (vec-ref (vec-ref st 3) 11))
 
+;; Functionally replaces the 12-slot cold state vector while keeping hot counters and block lists.
 (def xa-air-rt-st-with-cold (st ncold)
   (vec (vec-ref st 0) (vec-ref st 1) (vec-ref st 2) ncold))
 
+;; Updates the open basic block descriptor, current instruction list, and closed block list.
 (def xa-air-rt-st-set-blk (st cbid bname bparams battrs insts-rev fblks-rev)
   (let* ((c (vec-ref st 3))
          (cblk (if (null cbid) nil (vec bname bparams battrs)))
@@ -106,6 +133,7 @@
                (vec-ref c 8) (vec-ref c 9) (vec-ref c 10) (vec-ref c 11))))
     (vec (vec-ref st 0) insts-rev fblks-rev nc)))
 
+;; Updates the SSA value/block ID counters and reserved-name set after allocating a fresh name.
 (def xa-air-rt-st-set-ids (st vid bid used)
   (let* ((c (vec-ref st 3))
          (nc (vec (vec-ref c 0) bid used (vec-ref c 3)
@@ -113,6 +141,7 @@
                (vec-ref c 8) (vec-ref c 9) (vec-ref c 10) (vec-ref c 11))))
     (vec vid (vec-ref st 1) (vec-ref st 2) nc)))
 
+;; Replaces lexical environment, slot-type/value maps, and active slot-ID list on scope changes.
 (def xa-air-rt-st-set-vars (st sid-cnt env stys svals asids)
   (let ((c (vec-ref st 3)))
     (xa-air-rt-st-with-cold st
@@ -120,6 +149,7 @@
         env stys svals (vec-ref c 7)
         (vec-ref c 8) (vec-ref c 9) (vec-ref c 10) asids))))
 
+;; Replaces only the current slot-ID to SSA-operand map (used on set! and CFG joins).
 (def xa-air-rt-st-set-svals (st svals)
   (let ((c (vec-ref st 3)))
     (xa-air-rt-st-with-cold st
@@ -127,6 +157,7 @@
         (vec-ref c 4) (vec-ref c 5) svals (vec-ref c 7)
         (vec-ref c 8) (vec-ref c 9) (vec-ref c 10) (vec-ref c 11)))))
 
+;; Replaces the active while-loop stack when entering or leaving a loop body.
 (def xa-air-rt-st-set-loops (st loops)
   (let ((c (vec-ref st 3)))
     (xa-air-rt-st-with-cold st
@@ -134,28 +165,34 @@
         (vec-ref c 4) (vec-ref c 5) (vec-ref c 6) loops
         (vec-ref c 8) (vec-ref c 9) (vec-ref c 10) (vec-ref c 11)))))
 
+;; Probes prefixed numeric candidates until finding an unused SSA value or block name.
 (def xa-air-rt-fresh-name-loop (pfx id used)
   (let ((cand (cat pfx (number-to-string id))))
     (if (null (xa-sb-get cand used))
       (list cand (fx+ id 1) (xa-sb-put cand t used))
       (xa-air-rt-fresh-name-loop pfx (fx+ id 1) used))))
 
+;; Allocates a collision-free SSA value name with the given prefix and advances the value counter.
 (def xa-air-rt-fresh-val (pfx st)
   (let ((r (xa-air-rt-fresh-name-loop pfx (xa-air-rt-st-vid st) (xa-air-rt-st-used st))))
     (cons (nth 0 r) (xa-air-rt-st-set-ids st (nth 1 r) (xa-air-rt-st-bid st) (nth 2 r)))))
 
+;; Allocates a collision-free basic block label with the given prefix and advances the block counter.
 (def xa-air-rt-fresh-blk (pfx st)
   (let ((r (xa-air-rt-fresh-name-loop pfx (xa-air-rt-st-bid st) (xa-air-rt-st-used st))))
     (cons (nth 0 r) (xa-air-rt-st-set-ids st (xa-air-rt-st-vid st) (nth 1 r) (nth 2 r)))))
 
+;; Opens a new basic block with empty instruction list, ready to receive lowered AIR instructions.
 (def xa-air-rt-open-blk (bname bparams battrs st)
   (xa-air-rt-st-set-blk st 1 bname bparams battrs nil (xa-air-rt-st-fblks st)))
 
+;; Appends an AIR instruction to the currently open block, dropping instructions in unreachable code.
 (def xa-air-rt-push-inst (ins st)
   (if (not (xa-air-rt-st-open-p st))
     st
     (vec (vec-ref st 0) (cons ins (vec-ref st 1)) (vec-ref st 2) (vec-ref st 3))))
 
+;; Finalizes the open basic block with its terminator and pushes it onto the closed-blocks list.
 (def xa-air-rt-close-blk (term st)
   (if (not (xa-air-rt-st-open-p st))
     st
@@ -166,21 +203,26 @@
                     (xa-air-rt-st-battrs st))))
       (xa-air-rt-st-set-blk st nil nil nil nil nil (cons fb (xa-air-rt-st-fblks st))))))
 
+;; Emits a single-result AIR instruction with attributes, returning ((var . ty) . next-state).
 (def xa-air-rt-emit1-attrs (pfx ty op args attrs st)
   (let* ((vr (xa-air-rt-fresh-val pfx st))
          (vn (car vr))
          (ins (xa-air-mk-inst (list (list vn ty)) op args nil nil attrs)))
     (cons (cons (list 'var vn) ty) (xa-air-rt-push-inst ins (cdr vr)))))
 
+;; Emits a single-result AIR instruction without extra attributes, returning ((var . ty) . next-state).
 (def xa-air-rt-emit1 (pfx ty op args st)
   (xa-air-rt-emit1-attrs pfx ty op args nil st))
 
+;; Emits a zero-result side-effecting AIR instruction carrying explicit attributes (e.g. memory ordering).
 (def xa-air-rt-emit0-attrs (op args attrs st)
   (xa-air-rt-push-inst (xa-air-mk-inst nil op args nil nil attrs) st))
 
+;; Emits a zero-result side-effecting AIR instruction (stores, fences, memcpy, void calls).
 (def xa-air-rt-emit0 (op args st)
   (xa-air-rt-emit0-attrs op args nil st))
 
+;; Allocates a new lexical slot ID, binding a source variable name to its AIR type and initial operand.
 (def xa-air-rt-bind-slot (nm ty op st)
   (let* ((sid (xa-air-rt-st-sid st))
          (env (xa-sb-put nm sid (xa-air-rt-st-env st)))
@@ -193,6 +235,7 @@
 ;;; 2. Alien-S v2 AST Scanners & Signature Collection
 ;;; ============================================================================
 
+;; Collects identifier names introduced by a let/let*/let-mv binding list for shadowing analysis.
 (def xa-air-rt-extract-bindings-names (bs acc)
   (if (null bs)
     acc
@@ -202,11 +245,13 @@
           (xa-air-rt-extract-bindings-names (cdr bs) (if (stringp nm) (cons nm acc) acc)))
         (xa-air-rt-extract-bindings-names (cdr bs) acc)))))
 
+;; Masks shadowed local variable names to nil in a scan environment so inner set! forms are ignored.
 (def xa-air-rt-shadow-env (names env)
   (if (null names)
     env
     (xa-air-rt-shadow-env (cdr names) (xa-sb-put (car names) nil env))))
 
+;; Worklist-scans a while-loop body for outer slot IDs mutated by set! to determine loop-header SSA params.
 (def xa-air-rt-scan-mut-loop (wl sids-rev seen)
   (if (null wl)
     (reverse sids-rev)
@@ -254,14 +299,17 @@
             (t
              (xa-air-rt-scan-mut-loop rem sids-rev seen))))))))
 
+;; Pairs each form with its lexical scan environment and prepends them onto the mutation-scan worklist.
 (def xa-air-rt-push-forms-acc (xs env acc wl)
   (if (null xs)
     (xa-rev-prepend acc wl)
     (xa-air-rt-push-forms-acc (cdr xs) env (cons (cons (car xs) env) acc) wl)))
 
+;; Enqueues a sequence of AST forms under one scan environment onto the mutation-scan worklist.
 (def xa-air-rt-push-forms (xs env wl)
   (xa-air-rt-push-forms-acc xs env nil wl))
 
+;; Enqueues all target-conditional (impl ...) arm bodies for conservative loop-mutation analysis.
 (def xa-air-rt-push-impl-bodies (arms env wl)
   (if (null arms)
     wl
@@ -269,6 +317,7 @@
       (xa-air-rt-push-impl-bodies (cdr arms) env
         (if (pairp arm) (xa-air-rt-push-forms (cdr arm) env wl) wl)))))
 
+;; Parses an Alien-S v2 routine parameter list ((name ty) ...) into AIR parameter descriptors.
 (def xa-air-rt-parse-param-list (pforms acc)
   (if (null pforms)
     (reverse acc)
@@ -279,11 +328,13 @@
               (ty (xa-air-rt-parse-ty (nth 1 p))))
           (xa-air-rt-parse-param-list (cdr pforms) (cons (list nm ty nil) acc)))))))
 
+;; Parses and validates a routine's (-> (ty ...)) return-type list.
 (def xa-air-rt-parse-ret-list (rforms acc)
   (if (null rforms)
     (reverse acc)
     (xa-air-rt-parse-ret-list (cdr rforms) (cons (xa-air-rt-parse-ty (car rforms)) acc))))
 
+;; Extracts string label aliases from an (entry ...) routine attribute.
 (def xa-air-rt-parse-entry-names (xs acc)
   (if (null xs)
     (reverse acc)
@@ -292,6 +343,7 @@
         (xa-air-rt-parse-entry-names (cdr xs) (cons s acc))
         (error "xa-air-rt: invalid entry alias name")))))
 
+;; Parses a routine's (attrs ...) clause into normalized AIR attribute strings and (entry ...) pairs.
 (def xa-air-rt-parse-attrs (xs acc)
   (if (null xs)
     (reverse acc)
@@ -307,6 +359,7 @@
              (xa-air-rt-parse-attrs (cdr xs) (cons (cons hd (cdr a)) acc)))))
         (t (error "xa-air-rt: invalid routine attr"))))))
 
+;; Parses a top-level (routine name params [-> rets] [(attrs ...)] body...) header.
 (def xa-air-rt-parse-routine-hdr (form)
   (if (not (and (pairp form) (xa-air-proper-list-p form) (>= (xa-list-len form) 3)))
     (error "xa-air-rt: malformed routine form")
@@ -328,6 +381,7 @@
         (error "xa-air-rt: expected (routine name ...)")
         (list fname params rets attrs body)))))
 
+;; Seeds the routine signature map with return types for hand-assembled trampolines and GC/allocator entries.
 (def xa-air-rt-default-sigs ()
   (let* ((m (map))
          (m (xa-sb-put "rt_gc_entry" nil m))
@@ -342,6 +396,7 @@
          (m (xa-sb-put "rt_unwind_return" nil m)))
     m))
 
+;; Pre-scans module forms to collect every routine's declared return-type list before lowering calls.
 (def xa-air-rt-scan-mod-sigs (forms sigs)
   (if (null forms)
     sigs
@@ -356,6 +411,7 @@
 ;;; 3. Alien-S v2 Op Tables & Join / Branch Helpers
 ;;; ============================================================================
 
+;; Maps an Alien-S v2 integer/bitwise binary operator keyword to its AIR-L opcode.
 (def xa-air-rt-bin-alu-op (hd)
   (cond
     ((equal hd "+") "l.add")
@@ -373,6 +429,7 @@
     ((equal hd "sar") "l.sar")
     (t nil)))
 
+;; Maps an Alien-S v2 signed or unsigned integer comparison keyword to its AIR-L opcode.
 (def xa-air-rt-cmp-op (hd)
   (cond
     ((equal hd "==") "l.eq")
@@ -387,6 +444,7 @@
     ((equal hd "u>=") "l.uge")
     (t nil)))
 
+;; Maps an Alien-S v2 f64 or f32 binary arithmetic keyword to its (AIR-L-opcode result-type) pair.
 (def xa-air-rt-fbin-op (hd)
   (cond
     ((equal hd "fadd") (list "l.fadd" "f64"))
@@ -399,6 +457,7 @@
     ((equal hd "f32-div") (list "l.fdiv" "f32"))
     (t nil)))
 
+;; Maps an Alien-S v2 floating-point comparison keyword to its AIR l.fcmp predicate symbol.
 (def xa-air-rt-fcmp-op (hd)
   (cond
     ((equal hd "f==") "oeq")
@@ -410,9 +469,11 @@
     ((equal hd "f-ord") "ord")
     (t nil)))
 
+;; Selects the matching target arm (or portable fallback) from an (impl ...) form.
 (def xa-air-rt-pick-impl (arms target)
   (xa-air-rt-pick-impl-loop arms target nil))
 
+;; Scans (impl ...) target arms, returning an exact target match immediately or the portable fallback.
 (def xa-air-rt-pick-impl-loop (arms target fallback)
   (if (null arms)
     fallback
@@ -423,6 +484,7 @@
         ((equal k "portable") (xa-air-rt-pick-impl-loop (cdr arms) target (cdr a)))
         (t (xa-air-rt-pick-impl-loop (cdr arms) target fallback))))))
 
+;; Snapshots the current SSA operand for each listed slot ID to form branch/jump block arguments.
 (def xa-air-rt-sids-ops (sids svals acc)
   (if (null sids)
     (reverse acc)
@@ -431,6 +493,7 @@
       (xa-air-rt-sids-ops (cdr sids) svals
         (cons (if (null h) (list 'imm-i 0) (cdr h)) acc)))))
 
+;; Finds active slot IDs whose SSA operands differ between two branches and therefore need join parameters.
 (def xa-air-rt-diff-sids-loop (sids v1 v2 acc)
   (if (null sids)
     (reverse acc)
@@ -442,6 +505,7 @@
       (xa-air-rt-diff-sids-loop (cdr sids) v1 v2
         (if (equal o1 o2) acc (cons sid acc))))))
 
+;; Creates fresh SSA block parameters for mutated slots and returns the updated slot-to-operand map.
 (def xa-air-rt-mk-blk-params (sids pfx stys st params-acc vals-map)
   (if (null sids)
     (list (reverse params-acc) vals-map st)
@@ -454,9 +518,11 @@
         (cons (list vn ty nil) params-acc)
         (xa-sb-put sid (list 'var vn) vals-map)))))
 
+;; Backpatches a branch's placeholder "__pending__" jump terminator once the join block and phi args are known.
 (def xa-air-rt-patch-last-jump (fblks target-bid jblk-name args)
   (xa-air-rt-patch-fblks-loop fblks target-bid jblk-name args nil))
 
+;; Searches closed blocks for a specific predecessor block and replaces its terminator with a finalized jump.
 (def xa-air-rt-patch-fblks-loop (fblks target-bname jblk-name args acc)
   (if (null fblks)
     (reverse acc)
@@ -468,6 +534,7 @@
           (xa-rev-prepend acc (cons nfb (cdr fblks))))
         (xa-air-rt-patch-fblks-loop (cdr fblks) target-bname jblk-name args (cons fb acc))))))
 
+;; Closes the current open block with an unconditional jump carrying block arguments.
 (def xa-air-rt-close-with-jump (bname args st)
   (xa-air-rt-close-blk
     (xa-air-mk-term "jump" (list (list 'blk-ref bname args)) nil nil)
@@ -477,9 +544,11 @@
 ;;; 3b. Direct Condition Branching & Memory Address Folding Helpers (Stage-0)
 ;;; ============================================================================
 
+;; Distinguishes integer literals from f64 constants during condition and memory-address folding.
 (def xa-air-rt-int-lit-p (x)
   (and (numberp x) (not (f64p x))))
 
+;; Detects statically true integer `==`/`!=` literal comparisons so `while` and `step-cond` can elide dead tests.
 (def xa-air-rt-const-true-p (form)
   (if (and (pairp form) (xa-air-proper-list-p form) (equal (xa-list-len form) 3)
            (xa-air-rt-int-lit-p (nth 1 form)) (xa-air-rt-int-lit-p (nth 2 form)))
@@ -488,6 +557,7 @@
           (and (equal hd "!=") (not (= (nth 1 form) (nth 2 form))))))
     nil))
 
+;; Recognizes expressions guaranteed to yield an AIR `b1` value for direct short-circuit branching and `select`-to-`zext` lowering.
 (def xa-air-rt-b1-expr-p (form)
   (if (not (and (pairp form) (xa-air-proper-list-p form)))
     nil
@@ -500,6 +570,8 @@
          (if (null (cdr form)) t (xa-air-rt-b1-expr-p (nth 1 form))))
         (t nil)))))
 
+;; Scans a loop body worklist (skipping nested `while`s and picking the active `impl` branch) to detect
+;; whether any `break` exits the enclosing loop.
 (def xa-air-rt-scan-break-loop (wl target)
   (if (null wl)
     nil
@@ -529,9 +601,12 @@
                  (xa-air-rt-scan-break-loop (xa-append-fast br rest) target))))
             (t (xa-air-rt-scan-break-loop rest target))))))))
 
+;; Guards folded memory displacements within +/-1 MiB so combined offsets stay safely within native addressing-mode limits.
 (def xa-air-rt-disp-ok-p (d)
   (and (>= d -1048576) (<= d 1048576)))
 
+;; Peels constant integer offsets out of nested `+`/`-` chains into a `(residual . disp)` pair whenever
+;; the accumulated displacement stays in range.
 (def xa-air-rt-peel-i64-const (expr acc)
   (if (and (pairp expr) (xa-air-proper-list-p expr) (equal (xa-list-len expr) 3))
     (let ((hd (xa-air-rt-kw-str (car expr)))
@@ -547,6 +622,8 @@
         (t (cons expr acc))))
     (cons expr acc)))
 
+;; Extracts a constant byte displacement from `i64->ptr` (canceling `val->i64` round-trips) or constant `ptr+`
+;; bases, returning `(base . disp)`.
 (def xa-air-rt-peel-base (base-form)
   (if (and (pairp base-form) (xa-air-proper-list-p base-form))
     (let ((hd (xa-air-rt-kw-str (car base-form)))
@@ -568,6 +645,8 @@
         (t (cons base-form 0))))
     (cons base-form 0)))
 
+;; Matches scaled-index expressions (`*` by scale, or `shl` by 2/3 for scale 4/8) and returns the unscaled
+;; index expression or `nil` for SIB folding.
 (def xa-air-rt-match-scaled (expr scale)
   (if (and (pairp expr) (xa-air-proper-list-p expr) (equal (xa-list-len expr) 3))
     (let ((hd (xa-air-rt-kw-str (car expr)))
@@ -581,6 +660,7 @@
         (t nil)))
     nil))
 
+;; Maps an AIR memory element type to its native SIB index scale (8, 4, 1) or 0 when indexed addressing is unsupported.
 (def xa-air-rt-native-sib-scale (mty)
   (cond
     ((or (equal mty "i64") (equal mty "val") (equal mty "ptr")) 8)
@@ -639,6 +719,8 @@
          (list 'load b0 off-form)
          (list 'load base-form off-form))))))
 
+;; Lowers boolean conditions directly into CFG branches—inverting `not`, short-circuiting `b1` `and`/`or`,
+;; and eliding constant-true tests—before falling back to value evaluation.
 (def xa-air-rt-step-cond (cond-e tb targs fb fargs kstk st)
   (cond
     ((xa-air-rt-const-true-p cond-e)
@@ -691,6 +773,7 @@
 ;;   kont apply: (xa-air-rt-step (list 'val pair-op-ty) kstk st)
 ;;   stmt done:  (xa-air-rt-step (list 'unit) kstk st)
 
+;; Resolves a thread-context (TC) slot's AIR type ("val" for GC-traced slots, "i64" for raw slots).
 (def xa-air-rt-tc-slot-ty (sname)
   (let ((info (xa-air-tc-slot-info sname)))
     (cond
@@ -698,6 +781,7 @@
       ((nth 1 info) "val")
       (t "i64"))))
 
+;; Looks up a lexical variable's current SSA operand and AIR type, erroring if unbound.
 (def xa-air-rt-eval-var (nm st)
   (let* ((key (if (stringp nm) nm (format-sexp nm)))
          (h (xa-sb-get key (xa-air-rt-st-env st)))
@@ -708,6 +792,7 @@
             (ty (cdr (xa-sb-get sid (xa-air-rt-st-stys st)))))
         (cons vop ty)))))
 
+;; Parses (let-mv ((name ty) ...) ...) multi-value result bindings into (name . ty) pairs.
 (def xa-air-rt-parse-mv-bindings (bs acc)
   (if (null bs)
     (reverse acc)
@@ -720,6 +805,7 @@
             (error "xa-air-rt: let-mv binding name must be identifier")
             (xa-air-rt-parse-mv-bindings (cdr bs) (cons (cons nm ty) acc))))))))
 
+;; Allocates fresh SSA destination names for a multi-value instruction (ovf arithmetic, CAS, multi-ret call).
 (def xa-air-rt-fresh-mv-dsts (bs pfx st dsts-rev vars-rev)
   (if (null bs)
     (list (reverse dsts-rev) (reverse vars-rev) st)
@@ -732,6 +818,7 @@
         (cons (list vn ty) dsts-rev)
         (cons (list nm ty (list 'var vn)) vars-rev)))))
 
+;; Emits the AIR-L instruction for a unary Alien-S v2 operator (casts, bitops, float converts, boolean not).
 (def xa-air-rt-apply-unop (hd pair-op st)
   (let ((op (car pair-op)))
     (cond
@@ -756,6 +843,7 @@
          (xa-air-rt-emit1 "nt_" "b1" "l.eq" (list (car (car r1)) (list 'imm-i 0)) (cdr r1))))
       (t (error (cat "xa-air-rt: unknown unary op " hd))))))
 
+;; Emits the AIR instruction for a value-producing Alien-S v2 form once all argument expressions are lowered.
 (def xa-air-rt-finish-expr-call (kind extra vals st)
   (cond
     ((equal kind 'unop)
@@ -836,11 +924,13 @@
        (xa-air-rt-emit1 "sy_" "i64" "l.sys" (cons (list 'imm-sym extra) ops) st)))
     (t (error "xa-air-rt: unknown expr call kind"))))
 
+;; Strips type tags from evaluated (operand . type) pairs to produce a flat AIR argument operand list.
 (def xa-air-rt-collect-ops (vals acc)
   (if (null vals)
     (reverse acc)
     (xa-air-rt-collect-ops (cdr vals) (cons (car (car vals)) acc))))
 
+;; Emits the AIR instruction or block terminator for a statement form once all argument expressions are lowered.
 (def xa-air-rt-finish-stmt-call (kind extra vals st)
   (cond
     ((equal kind 'store)
@@ -942,6 +1032,7 @@
        st))
     (t (error "xa-air-rt: unknown stmt call kind"))))
 
+;; Tail-recursive CPS trampoline dispatching statement, expression, value-continuation, and unit-continuation steps.
 (def xa-air-rt-step (task kstk st)
   (let ((tag (car task)))
     (cond
@@ -957,6 +1048,7 @@
          (xa-air-rt-step-stmt (nth 1 task) kstk st)))
       (t (error "xa-air-rt: invalid CPS task")))))
 
+;; Resumes unit-returning continuations for sequencing, lexical scope exit, statement if-joins, and while exits.
 (def xa-air-rt-apply-k-unit (kstk st)
   (if (null kstk)
     st
@@ -1126,6 +1218,7 @@
              (xa-air-rt-apply-k-unit krem st1))))
         (t (error "xa-air-rt: unexpected unit kont"))))))
 
+;; Resumes value-receiving continuations for argument evaluation, n-ary folds, short-circuit logic, set!, let, if, and while.
 (def xa-air-rt-apply-k-val (val-pair kstk st)
   (let* ((k (car kstk))
          (krem (cdr kstk))
@@ -1311,6 +1404,7 @@
          (xa-air-rt-apply-k-val (cons (list 'var rvn) rty) krem st4)))
       (t (error "xa-air-rt: unexpected val kont")))))
 
+;; Commits a batch of evaluated (name ty operand) bindings into the lexical environment (parallel let / let-mv).
 (def xa-air-rt-bind-list-slots (items st)
   (if (null items)
     st
@@ -1318,6 +1412,7 @@
       (xa-air-rt-bind-list-slots (cdr items)
         (xa-air-rt-bind-slot (nth 0 it) (nth 1 it) (nth 2 it) st)))))
 
+;; Evaluates an argument expression list left-to-right in CPS before finalizing a statement or expression call.
 (def xa-air-rt-eval-args (kind extra exprs is-stmt kstk st)
   (if (null exprs)
     (if is-stmt
@@ -1328,6 +1423,7 @@
       (cons (list 'k-args kind extra (cdr exprs) nil is-stmt) kstk)
       st)))
 
+;; Lowers one value-producing Alien-S v2 expression (literals, vars, TC/heap regs, ALU, loads, calls, if-expr) via CPS.
 (def xa-air-rt-step-expr (form kstk st)
   (cond
     ((f64p form)
@@ -1524,6 +1620,7 @@
           (xa-air-rt-eval-args 'sys-expr (xa-air-rt-lbl-str (nth 1 form)) (cdr (cdr form)) nil kstk st))
          (t (error (cat "xa-air-rt: unsupported expr op " (if (stringp hd) hd (format-sexp form))))))))))
 
+;; Lowers one Alien-S v2 statement (progn, let/let*/let-mv, set!, if/when/unless, while/break/continue, stores, ret/tailcall, impl).
 (def xa-air-rt-step-stmt (form kstk st)
   (if (not (and (pairp form) (xa-air-proper-list-p form)))
     (error "xa-air-rt: invalid stmt")
@@ -1722,6 +1819,7 @@
 ;;; 5. Part A Public Routine & Module Lowerers
 ;;; ============================================================================
 
+;; Reserves routine parameter names in the used-name map and binds their initial SSA slots before lowering the body.
 (def xa-air-rt-seed-params (params st)
   (if (null params)
     st
@@ -1735,6 +1833,7 @@
         (xa-air-rt-bind-slot nm ty (list 'var nm))
         (xa-air-rt-seed-params (cdr params))))))
 
+;; Lowers one Alien-S v2 (routine ...) form into a verified AIR-L function record using the module signature map.
 (def xa-air-rt-lower-routine-sigs (form target sig-map)
   (let* ((hdr (xa-air-rt-parse-routine-hdr form))
          (fname (nth 0 hdr))
@@ -1756,11 +1855,13 @@
       (xa-air-list-to-vec (nth 0 bi))
       (nth 1 bi) (nth 2 bi) (nth 3 bi) attrs)))
 
+;; Standalone entry point lowering a single Alien-S v2 routine with default trampoline signatures.
 (def xa-air-rt-lower-routine (form target)
   (let* ((hdr (xa-air-rt-parse-routine-hdr form))
          (sigs (xa-sb-put (nth 0 hdr) (nth 2 hdr) (xa-air-rt-default-sigs))))
     (xa-air-rt-lower-routine-sigs form target sigs)))
 
+;; Partitions module forms into parsed static (data ...) records and raw (routine ...) forms.
 (def xa-air-rt-split-mod-items (forms data-rev rforms-rev)
   (if (null forms)
     (cons (reverse data-rev) (reverse rforms-rev))
@@ -1775,21 +1876,25 @@
          (xa-air-rt-split-mod-items (cdr forms) data-rev (cons f rforms-rev)))
         (t (error "xa-air-rt: unknown module form"))))))
 
+;; Tail-recursively lowers a list of Alien-S v2 routine forms into AIR-L functions.
 (def xa-air-rt-lower-routines-seq (rforms target sigs acc)
   (if (null rforms)
     (reverse acc)
     (let ((fn (xa-air-rt-lower-routine-sigs (car rforms) target sigs)))
       (xa-air-rt-lower-routines-seq (cdr rforms) target sigs (cons fn acc)))))
 
+;; Lowers a list of Alien-S v2 routines under shared module signatures.
 (def xa-air-rt-lower-routines (rforms target sigs)
   (xa-air-rt-lower-routines-seq rforms target sigs nil))
 
+;; Splits and lowers a module's static data and routines into a (data . funcs) pair.
 (def xa-air-rt-lower-mod-items (forms target sigs data-rev fns-rev)
   (let* ((dr (xa-air-rt-split-mod-items forms data-rev nil))
          (data (car dr))
          (fns (xa-air-rt-lower-routines (cdr dr) target sigs)))
     (cons data (if (null fns-rev) fns (xa-append-fast (reverse fns-rev) fns)))))
 
+;; Lowers an Alien-S v2 module into a privileged AIR-L module, optionally running fixed-point effect inference.
 (def xa-air-rt-lower-mod-opts (name forms target fix-eff-p)
   (let* ((mn (xa-air-rt-lbl-str name))
          (sigs (xa-air-rt-scan-mod-sigs forms (xa-air-rt-default-sigs)))
@@ -1797,14 +1902,17 @@
          (fns (if fix-eff-p (xa-air-l-fix-effects (cdr df)) (cdr df))))
     (xa-air-mk-mod mn (car df) fns (list "privileged"))))
 
+;; Public entry lowering an Alien-S v2 module with full effect inference enabled.
 (def xa-air-rt-lower-mod (name forms target)
   (xa-air-rt-lower-mod-opts name forms target t))
 
+;; Extracts the string name of a raw (routine ...) form, or nil for non-routine forms.
 (def xa-air-rt-routine-name (f)
   (if (and (pairp f) (equal (xa-air-rt-kw-str (car f)) "routine") (pairp (cdr f)))
     (xa-air-rt-lbl-str (nth 1 f))
     nil))
 
+;; Indexes an override routine list by routine name so later waves replace M4a core stubs in place.
 (def xa-air-rt-build-ov-map (xs m)
   (if (null xs)
     m
@@ -1814,6 +1922,7 @@
         (xa-air-rt-build-ov-map (cdr xs) (xa-sb-put nm f m))
         (xa-air-rt-build-ov-map (cdr xs) m)))))
 
+;; Replaces matching base routines with their override definitions while preserving base declaration order.
 (def xa-air-rt-merge-base-loop (base ov-map seen acc)
   (if (null base)
     (cons seen acc)
@@ -1824,6 +1933,7 @@
         (xa-air-rt-merge-base-loop (cdr base) ov-map (xa-sb-put nm t seen) (cons (cdr h) acc))
         (xa-air-rt-merge-base-loop (cdr base) ov-map seen (cons f acc))))))
 
+;; Appends newly introduced override routines that did not replace an existing base routine.
 (def xa-air-rt-merge-ov-loop (ovs ov-map seen acc)
   (if (null ovs)
     (reverse acc)
@@ -1840,6 +1950,7 @@
              (xa-sb-put nm t seen)
              (cons (if (null h) f (cdr h)) acc))))))))
 
+;; Merges two routine lists by name so later runtime waves cleanly override earlier core stubs.
 (def xa-air-rt-merge-routines (base-routines override-routines)
   (if (null override-routines)
     base-routines
@@ -1847,12 +1958,14 @@
            (r0 (xa-air-rt-merge-base-loop base-routines ov-map (map) nil)))
       (xa-air-rt-merge-ov-loop override-routines ov-map (car r0) (cdr r0)))))
 
+;; Folds multiple layered runtime wave routine lists (core, W1, W2) into one merged list.
 (def xa-air-rt-merge-routine-groups (routine-lists acc)
   (if (null routine-lists)
     acc
     (xa-air-rt-merge-routine-groups (cdr routine-lists)
       (xa-air-rt-merge-routines acc (car routine-lists)))))
 
+;; Flattens nested lists of static (data ...) forms from all runtime waves into a single list.
 (def xa-air-rt-flatten-data (xs acc)
   (if (null xs)
     (reverse acc)
@@ -1865,6 +1978,7 @@
          (xa-air-rt-flatten-data (cdr xs) (xa-rev-prepend x acc)))
         (t (error "xa-air-rt: invalid data-list item"))))))
 
+;; Flattens wave data, merges layered routine groups by name, and lowers them as one privileged AIR-L module.
 (def xa-air-rt-lower-mod-groups (mod-name target data-list routine-lists)
   (let* ((dlist (xa-air-rt-flatten-data data-list nil))
          (routines (xa-air-rt-merge-routine-groups routine-lists nil))
@@ -1875,6 +1989,7 @@
 ;;; 6. Part B: Core Portable Runtime Data & Routines (M4a)
 ;;; ============================================================================
 
+;; Returns M4a core portable runtime static (data ...) forms: formatting tokens, type names, and error messages.
 (def xa-air-rt-core-data ()
   '(
     (data "rt_d_err_pfx" "string" "LispError: ")
@@ -1972,6 +2087,7 @@
     (data "rt_d_ef_vsz2" "string" " elements)\n")
    ))
 
+;; Returns M4a core low-level write helpers, fatal/type/arity/OOB error traps, and stub GC/arena/i64 helpers.
 (def xa-air-rt-core-io-err-routines ()
   '(
     ;; Group 1: Low-level I/O & Fatal Error Helpers (all noguard, N=0)
@@ -2212,6 +2328,7 @@
       (tailcall "rt_err_expects" (data "rt_d_ef_len") (val->i64 x)))
    ))
 
+;; Returns M4a core noguard copying-GC routines (rt_alloc, rt_alloc_slow, copy, scan, sweep, run, grow_for).
 (def xa-air-rt-core-gc-routines ()
   '(
     ;; Group 2: Allocator & Cheney Copying GC (STRICT i64/ptr ONLY -> N=0 frame; zero ptr across calls!)
@@ -2445,6 +2562,7 @@
               (call-void "rt_gc_entry"))))))
    ))
 
+;; Returns M4a core fixnum/variadic arithmetic, bitwise fx* ops, comparisons, eq, and type predicate routines.
 (def xa-air-rt-core-num-routines ()
   '(
     ;; Group 3: Numbers, Predicates & Dynamic Arithmetic
@@ -2684,6 +2802,7 @@
           (ret acc))))
    ))
 
+;; Returns M4a core pair/list routines (cons, car, cdr, length, nth, elt, reverse, list, append, equal).
 (def xa-air-rt-core-list-routines ()
   '(
     ;; Group 4: Pairs & Lists (keep live objects typed val across allocations!)
@@ -2972,6 +3091,7 @@
       (ret (if (!= (call "rt_equal_bool" a b) 0) (true) (nil))))
    ))
 
+;; Returns M4a core string allocation, indexing, concatenation, downcasing, symbol interning, and number/string conversions.
 (def xa-air-rt-core-str-routines ()
   '(
     ;; Group 5: Strings & Symbols (all heap vals kept as val across allocations)
@@ -3345,6 +3465,7 @@
         (ret (nil))))
    ))
 
+;; Returns M4a core vector ops, f64 boxing, polymorphic len/at/put stubs, S-exp formatter, print, and error routines.
 (def xa-air-rt-core-vec-io-routines ()
   '(
     ;; Group 6: Vectors & Generic Collections
@@ -3587,6 +3708,7 @@
         (ret)))
    ))
 
+;; Concatenates all six M4a core portable runtime routine groups in canonical order.
 (def xa-air-rt-core-routines ()
   (->> (xa-air-rt-core-vec-io-routines)
     (xa-append-fast (xa-air-rt-core-str-routines))
@@ -3595,10 +3717,12 @@
     (xa-append-fast (xa-air-rt-core-gc-routines))
     (xa-append-fast (xa-air-rt-core-io-err-routines))))
 
+;; Lowers the standalone M4a core runtime module (xa_rt_core) for a given target architecture.
 (def xa-air-rt-core-mod (target)
   (let ((forms (xa-append-fast (xa-air-rt-core-data) (xa-air-rt-core-routines))))
     (xa-air-rt-lower-mod "xa_rt_core" forms target)))
 
+;; Identifies runtime builtins using the variadic ABI (arity = -1) in the function-label table.
 (def xa-air-rt-variadic-rt-p (nm)
   (or (equal nm "rt_b_vec")
       (equal nm "rt_b_list")
@@ -3617,6 +3741,7 @@
       (equal nm "rt_b_xa_jit_sandbox_stats")
       (equal nm "rt_b_xa_jit_sandbox_isolated")))
 
+;; Registers any extra (entry alias ...) labels from a routine's attributes into the label map.
 (def xa-air-rt-reg-entry-aliases (aliases arity acc)
   (if (null aliases)
     acc
@@ -3626,6 +3751,7 @@
           (xa-air-rt-reg-entry-names (cdr it) arity acc))
         (xa-air-rt-reg-entry-aliases (cdr aliases) arity acc)))))
 
+;; Inserts each entry-alias symbol into the (label nil arity) dispatch map.
 (def xa-air-rt-reg-entry-names (names arity acc)
   (if (null names)
     acc
@@ -3633,6 +3759,7 @@
       (xa-air-rt-reg-entry-names (cdr names) arity
         (xa-sb-put s (list s nil arity) acc)))))
 
+;; Builds the runtime function-label map (name -> (label nil arity)) from lowered AIR-L functions.
 (def xa-air-rt-build-fn-lbl-loop (fns acc)
   (if (null fns)
     acc
@@ -3644,10 +3771,12 @@
         (xa-air-rt-reg-entry-aliases (xa-air-fn-attrs fn) arity)
         (xa-air-rt-build-fn-lbl-loop (cdr fns))))))
 
+;; Returns the function-label map for the M4a core runtime plus the hand-assembled rt_gc_entry trampoline.
 (def xa-air-rt-core-fn-lbl-map ()
   (let* ((m0 (xa-air-rt-build-fn-lbl-loop (xa-air-mod-funcs (xa-air-rt-core-mod "x86-64")) (map))))
     (xa-sb-put "rt_gc_entry" (list "rt_gc_entry" nil 0) m0)))
 
+;; Assembles and merges all static data and layered routines across core, W1 (num/data/sys), and W2 (sb/par).
 (def xa-air-rt-full-merged-forms ()
   (let* ((data-list (list (xa-air-rt-core-data)
                           (xa-air-rt-w1n-data)
@@ -3665,6 +3794,7 @@
          (routines (xa-air-rt-merge-routine-groups routine-lists nil)))
     (xa-append-fast dlist routines)))
 
+;; Adds the arch-specific hand-assembled trampolines (GC, closure call, try/unwind, clone, JIT, longjmp) to a label map.
 (def xa-air-rt-add-tramp-lbls (m)
   (->> m
     (xa-sb-put "rt_gc_entry" (list "rt_gc_entry" nil 0))
@@ -3676,15 +3806,18 @@
     (xa-sb-put "rt_jit_invoke_tramp" (list "rt_jit_invoke_tramp" nil 7))
     (xa-sb-put "rt_sb_longjmp" (list "rt_sb_longjmp" nil 1))))
 
+;; Lowers the complete merged portable runtime (xa_rt_full) with effect inference for the requested target.
 (def xa-air-rt-full-mod (target)
   (xa-air-rt-lower-mod "xa_rt_full" (xa-air-rt-full-merged-forms) target))
 
+;; Lowers the full runtime without effect fixup and pairs it with its complete function-label map.
 (def xa-air-rt-full-mod-and-lbl-map (target)
   (let* ((rt-mod (xa-air-rt-lower-mod-opts "xa_rt_full" (xa-air-rt-full-merged-forms) target nil))
          (lbl-map (xa-air-rt-add-tramp-lbls
                     (xa-air-rt-build-fn-lbl-loop (xa-air-mod-funcs rt-mod) (map)))))
     (cons rt-mod lbl-map)))
 
+;; Builds the function-label map directly from raw routine headers without paying full lowering cost.
 (def xa-air-rt-hdr-lbl-loop (forms acc)
   (if (null forms)
     acc
@@ -3701,9 +3834,11 @@
             (xa-air-rt-hdr-lbl-loop (cdr forms))))
         (xa-air-rt-hdr-lbl-loop (cdr forms) acc)))))
 
+;; Returns the complete runtime + trampoline function-label map parsed directly from merged routine headers.
 (def xa-air-rt-full-fn-lbl-map ()
   (xa-air-rt-add-tramp-lbls (xa-air-rt-hdr-lbl-loop (xa-air-rt-full-merged-forms) (map))))
 
+;; Populates the builtin-closure table mapping rt_clo_* labels to (target-fn-label arity) descriptors.
 (def xa-air-rt-bclo-add-specs (specs m)
   (if (null specs)
     m
@@ -3715,6 +3850,7 @@
       (xa-air-rt-bclo-add-specs (cdr specs)
         (xa-sb-put clbl (list flbl arity) m)))))
 
+;; Returns the complete map of first-class builtin closure descriptors (rt_clo_*) emitted on demand.
 (def xa-air-rt-bclo-table ()
   (let* ((m0 (xa-air-rt-bclo-add-specs
                '(("cons" 2) ("car" 1) ("cdr" 1) ("cadr" 1) ("cddr" 1) ("caar" 1) ("cdar" 1)
@@ -3773,11 +3909,13 @@
                m0)))
     m1))
 
+;; Records a referenced builtin closure label once if present in the builtin-closure table.
 (def xa-air-rt-add-bclo (lbl tbl seen acc)
   (if (and (stringp lbl) (not (null (xa-sb-get lbl tbl))) (null (xa-sb-get lbl seen)))
     (cons (xa-sb-put lbl t seen) (cons lbl acc))
     (cons seen acc)))
 
+;; Resolves a __xa_b_* or builtin name from h.clo.new to its canonical rt_clo_* label.
 (def xa-air-rt-resolve-clo-lbl (cname)
   (let* ((subnm (if (and (fx>= (len cname) 7) (equal (sub cname 0 7) "__xa_b_"))
                   (sub cname 7 (len cname))
@@ -3787,11 +3925,13 @@
       (nth 2 bi)
       cname)))
 
+;; Pushes vector elements onto an iterative scan stack for S-expression builtin-closure discovery.
 (def xa-air-rt-push-vec-elems (v i n stk)
   (if (fx>= i n)
     stk
     (xa-air-rt-push-vec-elems v (fx+ i 1) n (cons (at v i) stk))))
 
+;; Iteratively walks AIR/compiler data structures to find all referenced rt_clo_* builtin closure labels.
 (def xa-air-rt-scan-sexp-bclos (stk tbl seen acc)
   (if (null stk)
     (cons seen acc)
@@ -3810,6 +3950,7 @@
          (xa-air-rt-scan-sexp-bclos (xa-air-rt-push-vec-elems x 0 (vec-len x) rest) tbl seen acc))
         (t (xa-air-rt-scan-sexp-bclos rest tbl seen acc))))))
 
+;; Scans one block's instructions (including h.clo.new callees) for referenced builtin closure labels.
 (def xa-air-rt-collect-insts-bclos (insts i n tbl seen acc)
   (if (fx>= i n)
     (cons seen acc)
@@ -3822,6 +3963,7 @@
            (res1 (xa-air-rt-scan-sexp-bclos args tbl (car res0) (cdr res0))))
       (xa-air-rt-collect-insts-bclos insts (fx+ i 1) n tbl (car res1) (cdr res1)))))
 
+;; Scans all basic blocks and terminators of a function for referenced builtin closure labels.
 (def xa-air-rt-collect-blks-bclos (blks b nb tbl seen acc)
   (if (fx>= b nb)
     (cons seen acc)
@@ -3832,6 +3974,7 @@
            (r1 (if (null tm) r0 (xa-air-rt-scan-sexp-bclos (xa-air-term-args tm) tbl (car r0) (cdr r0)))))
       (xa-air-rt-collect-blks-bclos blks (fx+ b 1) nb tbl (car r1) (cdr r1)))))
 
+;; Scans all functions in a lowered module for referenced builtin closure labels.
 (def xa-air-rt-collect-fns-bclos (fns tbl seen acc)
   (if (null fns)
     (cons seen acc)
@@ -3839,6 +3982,7 @@
            (r (xa-air-rt-collect-blks-bclos blks 0 (xa-air-v-nblks blks) tbl seen acc)))
       (xa-air-rt-collect-fns-bclos (cdr fns) tbl (car r) (cdr r)))))
 
+;; Collects the deduplicated list of rt_clo_* builtin closures needed across lowered AIR and compiler data/quotes.
 (def xa-air-rt-collect-bclo-refs (lmod cmod)
   (let* ((tbl (xa-air-rt-bclo-table))
          (r0 (if (null lmod)
@@ -3855,6 +3999,7 @@
                (xa-air-rt-scan-sexp-bclos (xa-cmod-xcmquos cmod) tbl (car r2) (cdr r2)))))
     (reverse (cdr r3))))
 
+;; Maps an AIR trap kind string (type, bounds, div0, fuel, stack, etc.) to its runtime trap routine label.
 (def xa-air-rt-trap-label (kind)
   (cond
     ((equal kind "type") "rt_err_type")
@@ -3871,6 +4016,7 @@
     ((equal kind "oom") "rt_gc_oom")
     (t "rt_err_type")))
 
+;; Adds both the underlying builtin function and rt_clo_* label referenced by an h.clo.new callee.
 (def xa-air-rt-shake-add-clo-ref (cname acc)
   (let* ((subnm (if (and (fx>= (len cname) 7) (equal (sub cname 0 7) "__xa_b_"))
                   (sub cname 7 (len cname))
@@ -3880,6 +4026,7 @@
       (cons cname acc)
       (cons (nth 1 bi) (cons (nth 2 bi) acc)))))
 
+;; Extracts all direct and implicit runtime routine dependencies from one lowered AIR instruction for tree shaking.
 (def xa-air-rt-shake-fn-refs-inst (ins acc)
   (let ((op (str (xa-air-inst-op ins)))
         (args (xa-air-inst-args ins)))
@@ -3906,6 +4053,7 @@
        (cons "rt_div_zero" acc))
       (t acc))))
 
+;; Extracts direct and implicit runtime routine dependencies from a block terminator (tailcalls, catch-ret, traps).
 (def xa-air-rt-shake-fn-refs-term (tm acc)
   (if (null tm)
     acc
@@ -3924,12 +4072,14 @@
         ((equal op "unreachable") (cons "rt_err_type" acc))
         (t acc)))))
 
+;; Collects runtime routine references across all instructions in a basic block.
 (def xa-air-rt-shake-scan-insts (insts i n acc)
   (if (fx>= i n)
     acc
     (xa-air-rt-shake-scan-insts insts (fx+ i 1) n
       (xa-air-rt-shake-fn-refs-inst (xa-air-v-inst-at insts i) acc))))
 
+;; Collects runtime routine references across all blocks and terminators of an AIR function.
 (def xa-air-rt-shake-scan-blks (blks i n acc)
   (if (fx>= i n)
     acc
@@ -3940,6 +4090,7 @@
         (xa-air-rt-shake-fn-refs-term (xa-air-blk-term blk))
         (xa-air-rt-shake-scan-blks blks (fx+ i 1) n)))))
 
+;; Scans every function in a user AIR module to seed the runtime tree-shaker root set.
 (def xa-air-rt-shake-scan-mod-fns (fns acc)
   (if (null fns)
     acc
@@ -3947,12 +4098,14 @@
       (xa-air-rt-shake-scan-mod-fns (cdr fns)
         (xa-air-rt-shake-scan-blks blks 0 (xa-air-v-nblks blks) acc)))))
 
+;; Maps each (entry ...) alias label back to its canonical defining routine name.
 (def xa-air-rt-shake-collect-entry-names (names canon alias-m)
   (if (null names)
     alias-m
     (xa-air-rt-shake-collect-entry-names (cdr names) canon
       (xa-sb-put (str (car names)) canon alias-m))))
 
+;; Extracts (entry ...) aliases from a routine's attribute list into the canonical-name alias map.
 (def xa-air-rt-shake-reg-attr-aliases (attrs canon alias-m)
   (if (null attrs)
     alias-m
@@ -3962,6 +4115,7 @@
           (xa-air-rt-shake-collect-entry-names (cdr it) canon alias-m))
         (xa-air-rt-shake-reg-attr-aliases (cdr attrs) canon alias-m)))))
 
+;; Builds function-lookup, alias-to-canonical, and always-kept rt_err_* maps for lowered runtime tree shaking.
 (def xa-air-rt-shake-build-rt-maps (fns fn-m alias-m always-acc)
   (if (null fns)
     (list fn-m alias-m always-acc)
@@ -3974,6 +4128,7 @@
                    always-acc)))
       (xa-air-rt-shake-build-rt-maps (cdr fns) fn-m1 alias-m1 alw1))))
 
+;; Computes transitive reachability over lowered AIR runtime functions from the root worklist.
 (def xa-air-rt-shake-worklist (wl visited alias-m fn-m)
   (if (null wl)
     visited
@@ -3991,6 +4146,7 @@
                    (refs (if (null blks) nil (xa-air-rt-shake-scan-blks blks 0 (xa-air-v-nblks blks) nil))))
               (xa-air-rt-shake-worklist (xa-rev-prepend refs rest) visited1 alias-m fn-m))))))))
 
+;; Filters a runtime function list down to routines reached by the tree-shaker.
 (def xa-air-rt-shake-filter-fns (fns visited acc)
   (if (null fns)
     (reverse acc)
@@ -3998,6 +4154,7 @@
       (xa-air-rt-shake-filter-fns (cdr fns) visited
         (if (null (xa-sb-get (xa-air-fn-name fn) visited)) acc (cons fn acc))))))
 
+;; Tree-shakes an already-lowered AIR runtime module against user-module references, core GC/error roots, and extra roots.
 (def xa-air-rt-shake-mod (user-mod rt-mod extra-roots)
   (let* ((rt-fns (xa-air-mod-funcs rt-mod))
          (maps (xa-air-rt-shake-build-rt-maps rt-fns (map) (map) nil))
@@ -4023,11 +4180,13 @@
          (kept-fns (xa-air-rt-shake-filter-fns rt-fns visited nil)))
     (xa-air-mk-mod (xa-air-mod-name rt-mod) (xa-air-mod-data rt-mod) kept-fns (xa-air-mod-attrs rt-mod))))
 
+;; Pushes a list of raw Alien-S v2 AST subforms onto the pre-lowering reachability scan stack.
 (def xa-air-rt-raw-push-list (xs stk)
   (if (null xs)
     stk
     (xa-air-rt-raw-push-list (cdr xs) (cons (car xs) stk))))
 
+;; Enqueues only initializer expressions from let/let* bindings during raw AST dependency scanning.
 (def xa-air-rt-raw-push-let-inits (bs stk)
   (if (null bs)
     stk
@@ -4036,6 +4195,7 @@
         (xa-air-rt-raw-push-let-inits (cdr bs) (cons (nth 2 b) stk))
         (xa-air-rt-raw-push-let-inits (cdr bs) stk)))))
 
+;; Scans an unlowered Alien-S v2 routine body for callee, data, closure, div-zero, and trap dependencies.
 (def xa-air-rt-raw-scan-body (stk target bclo-tbl acc)
   (if (null stk)
     acc
@@ -4090,6 +4250,7 @@
              (t
               (xa-air-rt-raw-scan-body (xa-air-rt-raw-push-list (cdr form) rem) target bclo-tbl acc)))))))))
 
+;; Indexes raw merged runtime routines into body, alias, signature, error-root, and label maps in one pass.
 (def xa-air-rt-raw-build-maps-and-lbls (forms body-m alias-m sigs err-acc lbl-m)
   (if (null forms)
     (list body-m alias-m sigs err-acc lbl-m)
@@ -4113,10 +4274,12 @@
           (xa-air-rt-raw-build-maps-and-lbls (cdr forms) body-m1 alias-m1 sigs1 err1 lbl-m1))
         (xa-air-rt-raw-build-maps-and-lbls (cdr forms) body-m alias-m sigs err-acc lbl-m)))))
 
+;; Convenience wrapper returning the body, alias, signature, and error-root maps for raw pre-lowering shaking.
 (def xa-air-rt-raw-build-maps (forms body-m alias-m sigs err-acc)
   (let ((r (xa-air-rt-raw-build-maps-and-lbls forms body-m alias-m sigs err-acc (map))))
     (list (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r))))
 
+;; Computes transitive reachability directly on raw Alien-S v2 routine bodies before lowering.
 (def xa-air-rt-raw-worklist (wl visited alias-m body-m target bclo-tbl)
   (if (null wl)
     visited
@@ -4133,6 +4296,7 @@
                    (refs (if (null bh) nil (xa-air-rt-raw-scan-body (cdr bh) target bclo-tbl nil))))
               (xa-air-rt-raw-worklist (xa-rev-prepend refs rest) visited1 alias-m body-m target bclo-tbl))))))))
 
+;; Keeps all static data forms and only the reachable raw routine forms selected by pre-lowering tree shaking.
 (def xa-air-rt-raw-filter-forms (forms visited acc)
   (if (null forms)
     (reverse acc)
@@ -4143,6 +4307,7 @@
             (if (null (xa-sb-get nm visited)) acc (cons f acc))))
         (xa-air-rt-raw-filter-forms (cdr forms) visited (cons f acc))))))
 
+;; Pre-shakes raw merged runtime routines before lowering to skip dead routines, returning (rt-mod . full-lbl-map).
 (def xa-air-rt-shaken-mod-and-lbl-map-opts (target user-lmod extra-roots fix-eff-p)
   (let* ((forms (xa-air-rt-full-merged-forms))
          (maps (xa-air-rt-raw-build-maps-and-lbls forms (map) (map) (xa-air-rt-default-sigs) nil (map)))
@@ -4173,12 +4338,15 @@
          (fns (if fix-eff-p (xa-air-l-fix-effects (cdr df)) (cdr df))))
     (cons (xa-air-mk-mod "xa_rt_full" (car df) fns (list "privileged")) lbl-map)))
 
+;; Pre-shakes and lowers the portable runtime (without effect fixup) together with its full label map.
 (def xa-air-rt-shaken-mod-and-lbl-map (target user-lmod extra-roots)
   (xa-air-rt-shaken-mod-and-lbl-map-opts target user-lmod extra-roots nil))
 
+;; Returns only the pre-shaken lowered AIR runtime module for a user program and extra roots.
 (def xa-air-rt-shaken-mod (target user-lmod extra-roots)
   (car (xa-air-rt-shaken-mod-and-lbl-map-opts target user-lmod extra-roots nil)))
 
+;; Deduplicates runtime symbol names while preserving stable export order for the JIT symbol table.
 (def xa-air-rt-jit-syms-dedup (xs seen acc)
   (if (null xs)
     (reverse acc)
@@ -4187,6 +4355,7 @@
         (xa-air-rt-jit-syms-dedup (cdr xs) (xa-sb-put s t seen) (cons s acc))
         (xa-air-rt-jit-syms-dedup (cdr xs) seen acc)))))
 
+;; Builds the complete exported JIT symbol list (runtime functions, trampolines, BSS globals, and rt_clo_* closures).
 (def xa-air-rt-jit-syms-from (lmap)
   (let* ((bclo (xa-air-rt-bclo-table))
          (tramps (list "_start" "rt_gc_entry" "rt_call_clo" "rt_call_clo_vec"
@@ -4224,9 +4393,11 @@
                   (xa-append-fast globals (map-keys bclo))))))
     (xa-air-rt-jit-syms-dedup all (map) nil)))
 
+;; Returns the full deduplicated JIT runtime symbol table derived from the full merged label map.
 (def xa-air-rt-jit-syms ()
   (xa-air-rt-jit-syms-from (xa-air-rt-full-fn-lbl-map)))
 
+;; Tests whether a symbol references any JIT or sandbox runtime entry point or closure.
 (def xa-air-rt-jit-ref-p (sym)
   (or (equal sym "rt_b_xa_jit_call")
       (equal sym "rt_b_xa_jit_sandbox")
@@ -4238,24 +4409,28 @@
       (equal sym "rt_clo_xa_jit_sandbox_stats")
       (equal sym "rt_clo_xa_jit_sandbox_isolated")))
 
+;; Reports whether any symbol in a reference list invokes JIT or sandbox runtime support.
 (def xa-air-rt-any-jit-ref-p (refs)
   (cond
     ((null refs) nil)
     ((xa-air-rt-jit-ref-p (car refs)) t)
     (t (xa-air-rt-any-jit-ref-p (cdr refs)))))
 
+;; Tests whether a compiled module defines a JIT compiler entry function (xa-jit-compile*).
 (def xa-air-rt-jit-fn-name-p (nm)
   (or (equal nm "xa-jit-compile")
       (equal nm "xa-jit-compile-sandbox")
       (equal nm "xa_jit_compile")
       (equal nm "xa_jit_compile_sandbox")))
 
+;; Reports whether any function in a module is a JIT compiler entry point.
 (def xa-air-rt-any-jit-fn-p (fns)
   (cond
     ((null fns) nil)
     ((xa-air-rt-jit-fn-name-p (xa-air-fn-name (car fns))) t)
     (t (xa-air-rt-any-jit-fn-p (cdr fns)))))
 
+;; Determines whether a lowered module requires the full JIT symbol table and unshaken runtime exports.
 (def xa-air-rt-mod-uses-jit-p (lmod)
   (if (null lmod)
     nil
@@ -4263,6 +4438,7 @@
         (xa-air-rt-any-jit-ref-p (xa-air-rt-shake-scan-mod-fns (xa-air-mod-funcs lmod) nil))
         (xa-air-rt-any-jit-ref-p (xa-air-rt-collect-bclo-refs lmod nil)))))
 
+;; Filters candidate JIT symbol names to those actually defined in the linked symbol map.
 (def xa-air-rt-filter-defined-syms (syms def-map acc)
   (if (null syms)
     (reverse acc)
@@ -4270,17 +4446,20 @@
       (xa-air-rt-filter-defined-syms (cdr syms) def-map
         (if (null (xa-sb-get s def-map)) acc (cons s acc))))))
 
+;; Builds a name-presence map from a list of AIR functions for subset parity assertions.
 (def xa-air-rt-fn-names-map (fns m)
   (if (null fns)
     m
     (xa-air-rt-fn-names-map (cdr fns) (xa-sb-put (xa-air-fn-name (car fns)) t m))))
 
+;; Checks that every function in a list is present in a target name map.
 (def xa-air-rt-fn-subset-p (fns target-m)
   (cond
     ((null fns) t)
     ((null (xa-sb-get (xa-air-fn-name (car fns)) target-m)) nil)
     (t (xa-air-rt-fn-subset-p (cdr fns) target-m))))
 
+;; Verifies the full M4b merged runtime on x86-64 and aarch64, label-map parity, and pre-shaken vs post-shaken soundness.
 (def xa-air-rt-m4b-selftest ()
   (let* ((m-x64 (xa-air-rt-full-mod "x86-64"))
          (m-a64 (xa-air-rt-full-mod "aarch64"))
@@ -4334,6 +4513,7 @@
 ;;; 7. Self-Test (xa-air-rt-selftest)
 ;;; ============================================================================
 
+;; Asserts that every GC/allocator routine carries noguard and never declares a GC-traced val SSA slot.
 (def xa-air-rt-check-gc-nogc-slots (fns names errs)
   (if (null names)
     errs
@@ -4347,12 +4527,14 @@
                (e2 (if has-ng e1 (cons (cat "GC fn missing noguard: " nm) e1))))
           (xa-air-rt-check-gc-nogc-slots fns (cdr names) e2))))))
 
+;; Finds a lowered AIR function by exact string name in a module's function list.
 (def xa-air-rt-find-fn (fns nm)
   (cond
     ((null fns) nil)
     ((equal (xa-air-fn-name (car fns)) nm) (car fns))
     (t (xa-air-rt-find-fn (cdr fns) nm))))
 
+;; Checks whether a lowered function's SSA value table contains any GC-traced "val"-typed slot.
 (def xa-air-rt-valtbl-has-val-p (vord valtbl)
   (if (null vord)
     nil
@@ -4362,6 +4544,7 @@
         t
         (xa-air-rt-valtbl-has-val-p (cdr vord) valtbl)))))
 
+;; Checks whether any instruction in a block issues a direct call to a named target routine.
 (def xa-air-rt-insts-call-p (insts i n target)
   (if (fx>= i n)
     nil
@@ -4372,6 +4555,7 @@
         t
         (xa-air-rt-insts-call-p insts (fx+ i 1) n target)))))
 
+;; Checks whether any block in a function calls or tailcalls a named target routine.
 (def xa-air-rt-blks-call-p (blocks b nb target)
   (if (fx>= b nb)
     nil
@@ -4387,10 +4571,12 @@
         t
         (xa-air-rt-blks-call-p blocks (fx+ b 1) nb target)))))
 
+;; Reports whether a lowered AIR function directly calls or tailcalls a given target symbol.
 (def xa-air-rt-fn-calls-p (fn target)
   (let ((blocks (xa-air-fn-blocks fn)))
     (xa-air-rt-blks-call-p blocks 0 (xa-air-v-nblks blocks) target)))
 
+;; Returns the first non-void return operand found across a function's basic blocks.
 (def xa-air-rt-blks-ret-op (blocks b nb)
   (if (fx>= b nb)
     nil
@@ -4401,10 +4587,12 @@
         (car targs)
         (xa-air-rt-blks-ret-op blocks (fx+ b 1) nb)))))
 
+;; Extracts the return operand of a single-return test function for selftest assertions.
 (def xa-air-rt-fn-ret-op (fn)
   (let ((blocks (xa-air-fn-blocks fn)))
     (xa-air-rt-blks-ret-op blocks 0 (xa-air-v-nblks blocks))))
 
+;; Self-test suite verifying M4a core and M4b Alien-S v2 lowering, print/parse roundtrip, noguard GC invariants, and regressions.
 (def xa-air-rt-selftest ()
   (let* ((m-x64 (xa-air-rt-core-mod "x86-64"))
          (m-a64 (xa-air-rt-core-mod "aarch64"))

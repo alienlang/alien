@@ -1,6 +1,7 @@
 ;;; xa_rt_num.aln -- Exact 61-bit fixnum + base-2^32 BigInt engine + unchecked fx* & bitwise ops
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
 
+;; Enforce the sandbox 4096-limb BigInt cap (TLS[320]==2) before allocating a BigInt object.
 (def xa-rt-emit-abig-sbchk-onto (acc)
   (xa-asm acc
     (mov-rgs 0 320)
@@ -10,6 +11,7 @@
     (jcc "a" "rt_sandbox_mem_err")
     (label "rt_abig_sbok")))
 
+;; Emit rt_alloc_big: allocate and zero-fill a base-2^32 BigInt object (tag 6, header tag 48, sign, nlimbs).
 (def xa-rt-emit-big-alloc-onto (acc)
   (xa-asm acc
     (label "rt_alloc_big")
@@ -45,6 +47,7 @@
     (add-ri 0 6)
     xa-rt-epi-onto))
 
+;; Emit rt_big_norm: strip leading zero limbs and demote BigInts fitting in 61-bit signed fixnums back to tag 0.
 (def xa-rt-emit-big-norm-onto (acc)
   (xa-asm acc
     (label "rt_big_norm")
@@ -108,6 +111,7 @@
     (jmp target)
     (label inner)))
 
+;; Route dynamic (/) with two boxed f64 operands to rt_fw_div while rejecting f64 for (mod).
 (def xa-rt-f64-div-guard (acc)
   (xa-asm acc
     (label "rt_divmod_big")
@@ -146,6 +150,7 @@
     (ret)
     xa-rt-emit-f64-dyn2-onto))
 
+;; Emit rt_cmp_f64 (three-way IEEE compare returning 2 on NaN) and rt_cmp_i (integer-only <=/>= guard).
 (def xa-rt-emit-f64-dyn2-onto (acc)
   (xa-asm acc
     (label "rt_cmp_f64")
@@ -263,6 +268,7 @@
     (mov-ri 0 0)
     (ret)))
 
+;; Emit rt_to_big / rt_fix_to_big: validate numeric tag and promote a 61-bit fixnum into a 1- or 2-limb BigInt.
 (def xa-rt-emit-fix-to-big-onto (acc)
   (xa-asm acc
     (label "rt_to_big")
@@ -309,6 +315,7 @@
     (label "rt_f2b_done")
     xa-rt-epi-onto))
 
+;; Emit rt_big_cmp_abs: compare magnitudes of two normalized BigInts by limb count then high-to-low limb order.
 (def xa-rt-emit-num-cmp-onto (acc)
   (xa-asm acc
     (label "rt_big_cmp_abs")
@@ -356,6 +363,7 @@
     (ret)
     xa-rt-emit-num-cmp-main-onto))
 
+;; Emit rt_cmp: fast-path 61-bit fixnum three-way compare with fallback to boxed f64 and signed BigInt comparisons.
 (def xa-rt-emit-num-cmp-main-onto (acc)
   (xa-asm acc
     (label "rt_cmp")
@@ -418,6 +426,7 @@
     (jmp "rt_fatal")
     xa-rt-emit-cmp-wrappers-onto))
 
+;; Generate a boolean relational primitive wrapper (<, >, <=, >=, =) returning nil on NaN (code 2) or mismatch.
 (def xa-rt-emit-cmp-one (lbl cc cmpfn acc)
   (xa-asm acc
     (label lbl)
@@ -435,6 +444,7 @@
     (mov-rrip 0 "rt_val_t")
     (ret)))
 
+;; Emit the five generic relational builtins (rt_b_lt, rt_b_gt, rt_b_le, rt_b_ge, rt_b_num_eq).
 (def xa-rt-emit-cmp-wrappers-onto (acc)
   (->> acc
     (xa-rt-emit-cmp-one "rt_b_lt" "l" "rt_cmp")
@@ -443,6 +453,7 @@
     (xa-rt-emit-cmp-one "rt_b_ge" "ge" "rt_cmp_i")
     (xa-rt-emit-cmp-one "rt_b_num_eq" "e" "rt_cmp")))
 
+;; Emit rt_big_add_abs: add two BigInt magnitudes limb-by-limb with carry and normalize the result.
 (def xa-rt-emit-big-addsub-abs-onto (acc)
   (xa-asm acc
     (label "rt_big_add_abs")
@@ -495,6 +506,7 @@
     xa-rt-epi-onto
     xa-rt-emit-big-sub-abs-onto))
 
+;; Emit rt_big_sub_abs: subtract smaller BigInt magnitude from larger (|a| >= |b|) with borrow and normalize.
 (def xa-rt-emit-big-sub-abs-onto (acc)
   (xa-asm acc
     (label "rt_big_sub_abs")
@@ -538,6 +550,7 @@
     (call "rt_big_norm")
     xa-rt-epi-onto))
 
+;; Emit rt_neg: fast-path fixnum negation with overflow fallback to BigInt sign-flip copy and normalization.
 (def xa-rt-emit-neg-add-sub-onto (acc)
   (xa-asm acc
     (label "rt_neg")
@@ -574,6 +587,7 @@
     xa-rt-epi-onto
     xa-rt-emit-add2-sub2-onto))
 
+;; Emit rt_add2 and rt_sub2: fixnum overflow-checked fast paths with dynamic f64 and signed BigInt slow paths.
 (def xa-rt-emit-add2-sub2-onto (acc)
   (xa-asm acc
     (label "rt_add2")
@@ -657,6 +671,7 @@
     (mov-gsr 328 9)
     (label "rt_mul_fuel_ok")))
 
+;; Emit rt_mul2: overflow-checked fixnum multiply with dynamic f64 guard, sandbox fuel check, and BigInt setup.
 (def xa-rt-emit-mul2-onto (acc)
   (xa-asm acc
     (label "rt_mul2")
@@ -693,6 +708,7 @@
     (mov-mr 5 -56 0)
     xa-rt-emit-mul2-loop-onto))
 
+;; Emit the schoolbook O(n*m) 32x32->64 limb multiply-accumulate loop and final rt_big_norm for rt_mul2.
 (def xa-rt-emit-mul2-loop-onto (acc)
   (xa-asm acc
     (mov-rm 7 5 -40)
@@ -742,6 +758,7 @@
     (call "rt_big_norm")
     xa-rt-epi-onto))
 
+;; Emit rt_div2 and rt_mod2: Euclidean (floor) fixnum fast path handling div-by-zero and MIN_FIXNUM/-1 overflow.
 (def xa-rt-emit-divmod-fast-onto (acc)
   (xa-asm acc
     (label "rt_div2")
@@ -788,6 +805,7 @@
     (jmp "rt_fatal")
     xa-rt-emit-divmod-big-part1-onto))
 
+;; Emit BigInt div/mod preamble and single-limb Knuth/x86 div-r fast path before general multi-limb division.
 (def xa-rt-emit-divmod-big-part1-onto (acc)
   (xa-asm acc
     xa-rt-f64-div-guard
@@ -850,6 +868,7 @@
     (jmp "rt_dm_adjust")
     xa-rt-emit-divmod-big-bitwise-onto))
 
+;; Charge sandbox fuel proportional to divisor limb count per bit step in multi-limb BigInt division.
 (def xa-rt-emit-dmb-fuel-onto (acc)
   (xa-asm acc
     (label "rt_dmb_loop")
@@ -866,6 +885,7 @@
     (jcc "le" "rt_sandbox_fuel_err")
     (label "rt_dmb_tkok")))
 
+;; Emit the bit-by-bit restoring shift-left loop of multi-limb BigInt division (rt_dm_bitwise).
 (def xa-rt-emit-divmod-big-bitwise-onto (acc)
   (xa-asm acc
     (label "rt_dm_bitwise")
@@ -904,6 +924,7 @@
     (jmp "rt_dmb_shl")
     xa-rt-emit-divmod-big-cmpsub-onto))
 
+;; Emit the remainder-vs-divisor compare, subtract, and quotient bit-set steps of multi-limb BigInt division.
 (def xa-rt-emit-divmod-big-cmpsub-onto (acc)
   (xa-asm acc
     (label "rt_dmb_cmp")
@@ -962,6 +983,7 @@
     (jmp "rt_dmb_loop")
     xa-rt-emit-divmod-big-adjust-onto))
 
+;; Emit rt_dm_adjust: normalize quotient/remainder and apply Euclidean floor-division sign adjustments.
 (def xa-rt-emit-divmod-big-adjust-onto (acc)
   (xa-asm acc
     (label "rt_dm_adjust")
@@ -1020,6 +1042,7 @@
     (call "rt_big_sub_abs")
     xa-rt-epi-onto))
 
+;; Emit variadic arithmetic builtins rt_b_add (+), rt_b_mul (*), and unary/n-ary rt_b_sub (-).
 (def xa-rt-emit-variadic-arith-onto (acc)
   (xa-asm acc
     (label "rt_b_add")
@@ -1106,6 +1129,7 @@
     (mov-rm 0 5 -40)
     xa-rt-epi-onto))
 
+;; Emit rt_b_number_to_string: stack-buffer decimal formatting for fixnums with BigInt fallback.
 (def xa-rt-emit-num-to-str-onto (acc)
   (xa-asm acc
     (label "rt_b_number_to_string")
@@ -1143,6 +1167,7 @@
     xa-rt-epi-onto
     xa-rt-emit-num-to-str-big-onto))
 
+;; Enforce sandbox 4096-limb cap and remaining heap/memory quota before mmap'ing BigInt-to-string scratch.
 (def xa-rt-emit-n2sb-sb-chk-onto (acc)
   (xa-asm acc
     (mov-rgs 0 320)
@@ -1161,6 +1186,7 @@
     (jcc "a" "rt_sandbox_mem_err")
     (label "rt_n2sb_sbok")))
 
+;; Execute scratch mmap syscall and record base/size in TLS[88]/TLS[312] so sandbox unwinds cannot leak it.
 (def xa-rt-emit-n2sb-mmap-rec-onto (acc)
   (xa-asm acc
     (syscall)
@@ -1170,6 +1196,7 @@
     (mov-rm 10 5 -64)
     (mov-gsr 312 10)))
 
+;; Deduct sandbox fuel per 9-digit base-10^9 division pass during BigInt-to-string conversion.
 (def xa-rt-emit-n2sb-d1-fuel-onto (acc)
   (xa-asm acc
     (mov-rgs 0 320)
@@ -1181,12 +1208,14 @@
     (jcc "l" "rt_sandbox_fuel_err")
     (label "rt_n2sb_d1fok")))
 
+;; Clear the TLS scratch-mmap tracking slots (TLS[88]/TLS[312]) immediately prior to munmap cleanup.
 (def xa-rt-emit-n2sb-mmap-clr-onto (acc)
   (xa-asm acc
     (mov-ri 10 0)
     (mov-gsr 88 10)
     (mov-gsr 312 10)))
 
+;; Emit rt_n2s_big: mmap temporary limb/digit scratch and copy BigInt limbs for destructive base-10^9 division.
 (def xa-rt-emit-num-to-str-big-onto (acc)
   (xa-asm acc
     (label "rt_n2s_big")
@@ -1230,6 +1259,7 @@
     (jmp "rt_n2sb_cp")
     xa-rt-emit-num-to-str-big-loop-onto))
 
+;; Emit repeated division by 10^9, leading-zero stripping, sign prefix, string allocation, and scratch munmap.
 (def xa-rt-emit-num-to-str-big-loop-onto (acc)
   (xa-asm acc
     (label "rt_n2sb_div")
@@ -1311,6 +1341,7 @@
     (mov-rm 0 5 -40)
     xa-rt-epi-onto))
 
+;; Account for string-to-BigInt scratch mmap against the sandbox memory quota and tighten heap-limit r13.
 (def xa-rt-emit-s2n-sb-chk-onto (acc)
   (xa-asm acc
     (mov-rgs 0 320)
@@ -1335,18 +1366,21 @@
     (mov-rr 13 10)
     (label "rt_s2n_sb_ok")))
 
+;; Record string-to-BigInt scratch mmap base/size in TLS[88]/TLS[312] for sandbox fault cleanup.
 (def xa-rt-emit-s2n-mmap-rec-onto (acc)
   (xa-asm acc
     (mov-gsr 88 0)
     (mov-rm 10 5 -80)
     (mov-gsr 312 10)))
 
+;; Clear TLS[88]/TLS[312] scratch-mmap tracking before unmapping the string-to-BigInt buffer.
 (def xa-rt-emit-s2n-mmap-clr-onto (acc)
   (xa-asm acc
     (mov-ri 10 0)
     (mov-gsr 88 10)
     (mov-gsr 312 10)))
 
+;; Emit rt_b_string_to_number and rt_cstr_to_num: skip ASCII whitespace and parse optional +/- sign.
 (def xa-rt-emit-str-to-num-onto (acc)
   (xa-asm acc
     (label "rt_b_string_to_number")
@@ -1393,6 +1427,7 @@
     (add-ri 1 1)
     xa-rt-emit-str-to-num-body-onto))
 
+;; Emit <=18-digit fixnum fast path and >18-digit BigInt scratch-copy setup (capped at 64 MiB) for string->number.
 (def xa-rt-emit-str-to-num-body-onto (acc)
   (xa-asm acc
     (label "rt_s2n_fast_chk")
@@ -1454,6 +1489,7 @@
     (mov-mr 5 -48 0)
     xa-rt-emit-str-to-num-bigloop-onto))
 
+;; Emit 9-digit chunk accumulation via rt_mul2/rt_add2, scratch munmap, and sign negation for large integer parsing.
 (def xa-rt-emit-str-to-num-bigloop-onto (acc)
   (xa-asm acc
     (label "rt_s2n_bloop")
@@ -1517,6 +1553,7 @@
     (label "rt_s2n_bret")
     xa-rt-epi-onto))
 
+;; Emit rt_fx_chk2 and unchecked wrapping 61-bit fixnum arithmetic builtins (fx+, fx-, fx*, fx/, fxmod).
 (def xa-rt-emit-fx-ops-onto (acc)
   (xa-asm acc
     (label "rt_fx_chk2")
@@ -1583,6 +1620,7 @@
     (ret)
     xa-rt-emit-fx-cmp-bits-onto))
 
+;; Emit 61-bit fixnum relational comparisons (fx<..fx=) and bitwise/shift ops (fxand, fxor, fxxor, fxshl, fxshr).
 (def xa-rt-emit-fx-cmp-bits-onto (acc)
   (xa-asm acc
     (label "rt_b_fx_lt")
@@ -1642,6 +1680,7 @@
     (shl-ri 0 3)
     (ret)))
 
+;; Emit numeric error stubs and rt_f64_box: fast bump-allocate a 16-byte tag-5 boxed f64 (header 4312) with GC slow path.
 (def xa-rt-emit-f64-box-unbox-onto (acc)
   (xa-asm acc
     (label "rt_err_f64_int")
@@ -1676,6 +1715,7 @@
     xa-rt-epi-onto
     xa-rt-emit-f64-unbox-onto))
 
+;; Emit rt_f64_unbox: extract xmm0 from boxed f64, fixnum, or correctly round-to-nearest-even BigInt (overflowing to +-inf).
 (def xa-rt-emit-f64-unbox-onto (acc)
   (xa-asm acc
     (label "rt_f64_unbox")
@@ -1808,6 +1848,7 @@
     (ret)
     xa-rt-emit-f64-unbox2-pow10-onto))
 
+;; Emit rt_f64_unbox2 (unbox two args into xmm0/xmm1) and rt_f64_pow10 (binary exponentiation of 10^r11 in xmm1).
 (def xa-rt-emit-f64-unbox2-pow10-onto (acc)
   (xa-asm acc
     (label "rt_f64_unbox2")
@@ -1836,6 +1877,7 @@
     (label "rt_f64_p10_done")
     (ret)))
 
+;; Distinguish true -2^63 (0xC3E0000000000000) from cvttsd2si overflow sentinel 0x8000000000000000.
 (def xa-rt-emit-f64-i64min-chk-onto (acc)
   (xa-asm acc
     (jcc "ne" "rt_i64_to_val")
@@ -1845,6 +1887,7 @@
     (cmp-rr 1 2)
     (jcc "ne" "rt_err_f64_int")))
 
+;; Emit f64p, f64->int (rejecting NaN/Inf/out-of-i64), and SSE2 arithmetic/comparison builtins (f64+, f64-, f64*, f64/, f64sqrt, f64<, f64>, f64=).
 (def xa-rt-emit-f64-arith-cmp-onto (acc)
   (xa-asm acc
     (label "rt_b_f64p")
@@ -1909,6 +1952,7 @@
     (jmp "rt_ret_nil")
     xa-rt-emit-f64-dyn-onto))
 
+;; Emit rt_b_f64: coerce boxed f64, fixnum, BigInt, or decimal string into a boxed IEEE-754 f64.
 (def xa-rt-emit-f64-ctor-onto (acc)
   (xa-asm acc
     (label "rt_b_f64")
@@ -1940,6 +1984,7 @@
     (jmp "rt_f64_box")
     xa-rt-emit-f64-parse-str-onto))
 
+;; Emit rt_f64_parse_str: strip leading whitespace and capture optional +/- sign into r9 bit 0.
 (def xa-rt-emit-f64-parse-str-onto (acc)
   (xa-asm acc
     (label "rt_f64_parse_str")
@@ -1977,6 +2022,7 @@
     (add-ri 1 1)
     xa-rt-emit-f64-parse-special-onto))
 
+;; Recognize case-insensitive 'nan' and 'inf' prefixes during string-to-f64 parsing.
 (def xa-rt-emit-f64-parse-special-onto (acc)
   (xa-asm acc
     (label "rt_f64p_special")
@@ -2021,6 +2067,7 @@
     (jmp "rt_f64p_apply_sign")
     xa-rt-emit-f64-parse-digits-onto))
 
+;; Scan integer and fractional decimal digits into an 18-digit significand (r8) and base-10 exponent (r11).
 (def xa-rt-emit-f64-parse-digits-onto (acc)
   (xa-asm acc
     (label "rt_f64p_digits")
@@ -2086,6 +2133,7 @@
     (jmp "rt_f64p_frac_loop")
     xa-rt-emit-f64-parse-exp-onto))
 
+;; Parse optional scientific-notation e/E[+-]digits exponent (clamped at 10000) and combine with r11.
 (def xa-rt-emit-f64-parse-exp-onto (acc)
   (xa-asm acc
     (label "rt_f64p_chk_exp")
@@ -2134,6 +2182,7 @@
     (add-rr 11 2)
     xa-rt-emit-f64-parse-build-onto))
 
+;; Convert parsed decimal mantissa/exponent via fast exact double scaling (or route to Eisel-Lemire/bignum slow path) and apply sign.
 (def xa-rt-emit-f64-parse-build-onto (acc)
   (xa-asm acc
     (label "rt_f64p_build")
@@ -2194,6 +2243,7 @@
     (xa-op2 "or-ri" 9 2)
     (xa-op1 "label" lbl)))
 
+;; Branch to rt_f64p_slow whenever >15 significant digits or |exponent| > 22 exceeds single-rounding f64 fast-path exactness.
 (def xa-rt-f64p-slowchk (acc)
   (->> acc
     (xa-op2 "test-ri" 9 2)
@@ -2203,6 +2253,7 @@
     (xa-op2 "cmp-ri" 11 -22)
     (xa-op2 "jcc" "l" "rt_f64p_slow")))
 
+;; Normalize and append a literal list of mnemonic-head IR instructions onto a reverse accumulator.
 (def xa-rt-emit-insts-onto (insts acc)
   (if (null insts)
     acc
@@ -2235,6 +2286,7 @@
     (xa-rt-emit-insts-onto (xa-rt-f64s-insts))
     (xa-sys-emit-group "f64-ryu")))
 
+;; Emit the compressed 125-bit POW5_SPLIT/POW5_INV_SPLIT base and 2-bit correction tables into .data for Ryu and Eisel-Lemire.
 (def xa-rt-emit-ryu-data-onto (acc)
   (xa-asm acc
     (align8)
@@ -2340,6 +2392,7 @@
     ("pop" 5)
     ("jmp" "xfn___xa_f64_parse")))
 
+;; 26-spaced 125-bit base table entries for POW5_SPLIT (5^i scaled to 125 bits) shared by Ryu and Eisel-Lemire.
 (def xa-rt-ryu-bsp-list ()
   '(0 1152921504606846976 0 1490116119384765625
     1032610780636961552 1925929944387235853 7910200175544436838 1244603055572228341
@@ -2349,6 +2402,7 @@
     9630225068416591280 1874621017369538693 665883850346957067 1211445438634777304
     14931890668723713708 1565756531257009982))
 
+;; 26-spaced 125-bit base table entries for POW5_INV_SPLIT (ceil(2^(pow5bits(i)+124)/5^i)) for Ryu and Eisel-Lemire.
 (def xa-rt-ryu-binv-list ()
   '(1 2305843009213693952 5955668970331000884 1784059615882449851
     8982663654677661702 1380349269358112757 7286864317269821294 2135987035920910082
@@ -2359,11 +2413,13 @@
     11006974540203867551 1697873161311732311 10313493231639821582 1313665730009899186
     12701016819766672773 2032799256770390445))
 
+;; Packed 2-bit per-step rounding correction words used by ry_ent to reconstruct all 326 POW5_SPLIT entries on demand.
 (def xa-rt-ryu-csp-list ()
   '(0 0 6442779239488946176 6220972010396472661
     4635703820235900164 4922510535042617669 4611756388334785872 6149196236022088768
     4617668810500292677 5854773340573897045 261))
 
+;; Packed 2-bit per-step rounding correction words used by ry_ent to reconstruct all 343 POW5_INV_SPLIT entries on demand.
 (def xa-rt-ryu-cinv-list ()
   '(289731507291178324 18018882724040704 4689748411610628096 281767034487892
     4899916674825715712 6148821228368249936 4611756388537161044 286972551626753
@@ -2373,6 +2429,7 @@
 
 ;; POW5_INV_SPLIT: 343 entries (lo hi), entry i = floor(2^(pow5bits(i)+124) / 5^i) + 1.
 
+;; Emit the complete IEEE-754 f64 runtime subsystem: boxing, unboxing, arithmetic, constructors, Eisel-Lemire, and Ryu formatting.
 (def xa-rt-emit-f64-ops-onto (acc)
   (->> acc
     xa-rt-emit-f64-box-unbox-onto
@@ -2380,6 +2437,7 @@
     xa-rt-emit-f64-ctor-onto
     xa-rt-emit-f64-to-str-onto))
 
+;; Generate a tagged-integer range-checked converter (fixnum fast path + BigInt slow path) for packed typed vectors.
 (def xa-rt-emit-val-to-int-range-onto (flbl slow_lbl chk_lbl lo hi msg acc)
   (xa-asm acc
     (label flbl)
@@ -2402,6 +2460,7 @@
     (pop 3)
     (jmp chk_lbl)))
 
+;; Emit packed-vector element converters rt_val_to_f32_bits, rt_val_to_i32, and rt_val_to_u8.
 (def xa-rt-emit-pvec-conv-onto (acc)
   (xa-asm acc
     (label "rt_val_to_f32_bits")
@@ -2424,6 +2483,7 @@
       255
       "rt_msg_u8_rng")))
 
+;; Top-level emitter assembling all numeric runtime routines (BigInt, fixnum, fx*, f64, Ryu/Eisel-Lemire, pvec conversions).
 (def xa-rt-emit-num-all-onto (acc)
   (->> acc
     xa-rt-emit-big-alloc-onto
@@ -2445,6 +2505,7 @@
 ;; rt_cmp preserves rdi/rsi/r8..r11 and xmm0..3 (O1 branch codegen keeps operands in r8..r11); rt_add2/sub2/mul2/div2
 ;; preserve xmm0..3. The raw f64 helpers (rt_f64_unbox2, rt_f64_box, ...) clobber r8/r10/rcx/rdx/xmm0..3, so the
 ;; dynamic entries run them inside a frame that saves and restores exactly the registers the integer paths preserve.
+;; Spill xmm0..xmm3 into the dynamic f64 wrapper frame so generic numeric calls preserve caller FP registers.
 (def xa-rt-fw-save-xmm (buf)
   (xa-asm buf
     (movsd-mx 5 -40 0)
@@ -2452,6 +2513,7 @@
     (movsd-mx 5 -56 2)
     (movsd-mx 5 -64 3)))
 
+;; Restore caller xmm0..xmm3 from the dynamic f64 wrapper frame before returning.
 (def xa-rt-fw-rest-xmm (buf)
   (xa-asm buf
     (movsd-xm 0 5 -40)
@@ -2459,6 +2521,7 @@
     (movsd-xm 2 5 -56)
     (movsd-xm 3 5 -64)))
 
+;; Generate an xmm0..3-preserving dynamic f64 arithmetic wrapper around a raw rt_b_f64_* routine.
 (def xa-rt-fw-arith (lbl target acc)
   (xa-asm acc
     (label lbl)
@@ -2468,6 +2531,7 @@
     xa-rt-fw-rest-xmm
     xa-rt-epi-onto))
 
+;; Emit the register-preserving dynamic f64 wrappers (rt_fw_add/sub/mul/div/cmp) used by generic numeric slow paths.
 (def xa-rt-emit-f64-wrap-onto (acc)
   (xa-asm acc
     (xa-rt-fw-arith "rt_fw_add" "rt_b_f64_add")

@@ -1,6 +1,7 @@
 ;;; xa_rt_gc_io.aln -- Zero-libc Linux syscall runtime, gs: TLS, const-frozen 2-Gen Cheney GC, weak-sym GC, native parser, W^X JIT & REPL
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
 
+;; Emit a NUL-terminated 8-byte-aligned C string literal into .data under label lbl.
 (def xa-rt-data-cstr (lbl text acc)
   (xa-asm acc
     (label lbl)
@@ -8,12 +9,15 @@
     (zero-bytes 1)
     (align8)))
 
+;; Emit a labeled 64-bit integer scalar word into .data.
 (def xa-rt-data-q (lbl val acc)
   (let ((buf (xa-asm acc (label lbl)))) (xa-asm buf (quad-data val))))
 
+;; Emit n zero-initialized 64-bit .data words (used for rt_hs_slots and rt_conn_pend tables).
 (def xa-rt-data-hs-slots-onto (n acc)
   (if (equal n 0) acc (xa-rt-data-hs-slots-onto (- n 1) (xa-op1 "quad-data" 0 acc))))
 
+;; Emit .data globals for randomized hashing, AVX2/FMA detection, TCP backpressure/handshake tables, monitor freelist, and Unix fd registry.
 (def xa-rt-emit-extra-scalars-onto (acc)
   (->> acc
     (xa-rt-data-q "rt_hash_seed" 0)
@@ -31,6 +35,7 @@
     (xa-rt-data-q "rt_ux_fd_generation" 0)
     (xa-rt-data-q "rt_flag_pure_binary" 0)))
 
+;; Emit core runtime .data globals, static GC root range, Unix fd table, and pre-allocated static empty map/strings/t symbol.
 (def xa-rt-emit-data-scalars-onto (acc)
   (xa-asm acc
     (xa-rt-data-q "rt_val_t" 0)
@@ -106,6 +111,7 @@
     (quad-data 0)
     xa-rt-emit-data-msgs-onto))
 
+;; Emit runtime diagnostic strings, CLI option names, backtrace/profile/REPL templates, type prefixes, and reader symbol literals.
 (def xa-rt-emit-data-msgs-onto (acc)
   (->> acc
     (xa-rt-data-cstr "rt_msg_no_popcnt" "Alien requires a CPU with POPCNT\n")
@@ -229,6 +235,7 @@
     (xa-rt-data-cstr "rt_env_gcstats" "ALIEN_GC_STATS=")
     xa-rt-emit-sandbox-data-onto))
 
+;; Emit sandbox, capability, stack-overflow, file-I/O, and sys-exec error message C strings in .data.
 (def xa-rt-emit-sandbox-data-onto (acc)
   (->> acc
     xa-rt-emit-sb-stack-data-onto
@@ -270,6 +277,7 @@
     (xa-rt-data-cstr "rt_msg_sexec_post2" "'\n")
     (xa-rt-data-cstr "rt_msg_sexec_pre" "sys-exec: cannot execute '")))
 
+;; Emit runtime error-trampoline labels (type/unbound/bad-ret/depth) and rt_check_no_nul rejecting embedded NUL bytes in OS paths.
 (def xa-rt-emit-sec-helpers-onto (acc)
   (xa-asm acc
     (label "rt_err_type")
@@ -305,6 +313,7 @@
     (label "rt_cnul_ok")
     (ret)))
 
+;; Emit rt_detect_cpu_features: require CPUID POPCNT and gate AVX2+FMA via OSXSAVE/XGETBV(XMM+YMM) into rt_has_avx2_fma.
 (def xa-rt-emit-cpu-detect-onto (acc)
   (xa-asm acc
     (label "rt_detect_cpu_features")
@@ -344,6 +353,7 @@
     (lea-rip 7 "rt_msg_no_popcnt")
     (jmp "rt_fatal")))
 
+;; Short-circuit rt_write_all with status 0 once remaining byte count reaches <= 0.
 (def xa-rt-emit-wall-ok-chk-onto (acc)
   (xa-asm acc
     (jcc "g" "rt_wall_go")
@@ -351,6 +361,7 @@
     (jmp "rt_wall_done")
     (label "rt_wall_go")))
 
+;; Retry write(2) on EINTR (-4) and return -1 on write errors or zero-byte writes in rt_write_all.
 (def xa-rt-emit-wall-res-chk-onto (acc)
   (xa-asm acc
     (cmp-ri 0 -4)
@@ -361,6 +372,7 @@
     (jmp "rt_wall_done")
     (label "rt_wall_adv")))
 
+;; Emit zero-libc syscall utilities: rt_write_all, rt_cstr_len, rt_cstr_eq, rt_write_cstr, rt_fatal, backtrace symbolizer, and rt_write_u64.
 (def xa-rt-emit-sys-helpers-onto (acc)
   (xa-asm (xa-rt-emit-sec-helpers-onto acc)
     (label "rt_write_all")
@@ -557,6 +569,7 @@
     (pop 5)
     (ret)))
 
+;; Mark rt_perm_lock held in TLS[432] bit 0 and enforce the 512 MiB permanent-allocation size cap.
 (def xa-rt-emit-pa-got-onto (acc)
   (xa-asm acc
     (label "rt_pa_got")
@@ -573,6 +586,7 @@
     (jmp "rt_prim_oob")
     (label "rt_pa_szok")))
 
+;; Release rt_perm_lock and clear its unwind-tracking bit 0 in TLS[432].
 (def xa-rt-emit-pa-unlock-onto (acc)
   (xa-asm acc
     (mov-mr 8 0 9)
@@ -580,6 +594,7 @@
     (and-ri 9 -2)
     (mov-gsr 432 9)))
 
+;; Verify rt_perm_grow's anonymous mmap succeeded, releasing rt_perm_lock before jumping to rt_io_err on failure.
 (def xa-rt-emit-pg-mmap-chk-onto (acc)
   (xa-asm acc
     (syscall)
@@ -593,6 +608,7 @@
     (jmp "rt_io_err")
     (label "rt_pg_ok")))
 
+;; Emit rt_perm_alloc: spinlock-serialized bump allocator for immortal non-GC'd runtime objects (grows in >=8 MiB chunks).
 (def xa-rt-emit-perm-alloc-onto (acc)
   (xa-asm acc
     (label "rt_perm_alloc")
@@ -643,24 +659,28 @@
     xa-rt-emit-pa-unlock-onto
     (ret)))
 
+;; Entry guard for rt_alloc rejecting single-object heap requests above 512 MiB.
 (def xa-rt-emit-alloc-chk-onto (acc)
   (xa-asm acc
     (label "rt_alloc")
     (cmp-ri 7 536870912)
     (jcc "a" "rt_prim_oob")))
 
+;; Execute an mmap syscall and abort via rt_io_err on negative/zero return.
 (def xa-rt-emit-mmap-chk-onto (acc)
   (xa-asm acc
     (syscall)
     (cmp-ri 0 0)
     (jcc "le" "rt_io_err")))
 
+;; Execute a GC semispace/remset mmap syscall and raise rt_gc_oom on failure.
 (def xa-rt-emit-gc-mmap-chk-onto (acc)
   (xa-asm acc
     (syscall)
     (cmp-ri 0 0)
     (jcc "le" "rt_gc_oom")))
 
+;; Mark the active with-arena frame dirty (bit 0 of flags) if a write stores a nursery pointer outside the current arena.
 (def xa-rt-emit-arena-write-chk-onto (acc)
   (xa-asm acc
     (mov-rgs 10 65496)
@@ -687,6 +707,7 @@
     (mov-mr 11 16 10)
     (label "rt_cs_noarena")))
 
+;; Emit fast bump allocator rt_alloc (r12/r13) and generational write barriers rt_cell_set / rt_rem_slot with dynamic remembered-set growth.
 (def xa-rt-emit-gc-alloc-onto (acc)
   (xa-asm acc
     xa-rt-emit-alloc-chk-onto
@@ -769,6 +790,7 @@
     (ret)
     xa-rt-emit-gc-copy-onto))
 
+;; Emit rt_gc_copy: Cheney forwarding-pointer copier handling young-only minor GC and young+old major GC.
 (def xa-rt-emit-gc-copy-onto (acc)
   (xa-asm acc
     (label "rt_gc_copy")
@@ -818,6 +840,7 @@
     (ret)
     xa-rt-emit-gc-main-part1-onto))
 
+;; Emit rt_gc entry: record allocation bytes and choose minor (promote young->old) vs major (grow+mmap new old to-space) collection.
 (def xa-rt-emit-gc-main-part1-onto (acc)
   (xa-asm acc
     (label "rt_gc")
@@ -896,6 +919,7 @@
     (mov-rr 3 0)
     xa-rt-emit-gc-main-part2-onto))
 
+;; Double major-GC to-space size while enforcing the 4 GiB hard heap ceiling (rt_gc_oom).
 (def xa-rt-emit-gc-grow-cap-onto (acc)
   (xa-asm acc
     (shl-ri 6 1)
@@ -903,6 +927,7 @@
     (cmp-rr 6 10)
     (jcc "a" "rt_gc_oom")))
 
+;; Emit rt_gc root scanning: walk GC-tagged stack frames, TLS roots, JIT global chains, static/mutable/unfrozen-const globals, and remembered set.
 (def xa-rt-emit-gc-main-part2-onto (acc)
   (xa-asm acc
     (label "rt_gc_scan_roots")
@@ -1017,6 +1042,7 @@
     (jmp "rt_gc_remloop")
     xa-rt-emit-gc-main-part3-onto))
 
+;; Walk the per-thread linked list of active 32 MiB JIT arenas (TLS[400]) and scan each arena's live globals range.
 (def xa-rt-emit-gc-jchain-onto (acc)
   (xa-asm acc
     (mov-rgs 8 400)
@@ -1043,6 +1069,7 @@
     (jmp "rt_gc_jchain_loop")
     (label "rt_gc_jchain_done")))
 
+;; Adaptively double the young nursery (up to 32 MiB main / 16 MiB pool) after minor GC when live survival exceeds 25% of nursery.
 (def xa-rt-emit-gc-nursery-grow-onto (acc)
   (xa-asm acc
     (mov-rgs 0 272)
@@ -1094,6 +1121,7 @@
     (mov-gsr 32 1)
     (label "rt_gc_ng_skip")))
 
+;; Emit header-subtag comparisons for single-root-at-offset-8 objects (cell 40, sym 24, slice 200, f64s 120, i64s 152, future 176).
 (def xa-rt-emit-slot8-branches-onto (target acc)
   (xa-asm acc
     (cmp-ri 0 40)
@@ -1109,6 +1137,7 @@
     (cmp-ri 0 176)
     (jcc "e" target)))
 
+;; Emit Cheney BFS heap scan, weak-symbol table sweeping (rt_gc_sweep_weak_syms), stats update, major semispace swap, and rt_gc_scan_range.
 (def xa-rt-emit-gc-main-part3-onto (acc)
   (xa-asm acc
     (label "rt_gc_cheney")
@@ -1335,6 +1364,7 @@
     (label "rt_gcsr_done")
     (ret)))
 
+;; Emit rt_init_thread_tls (map TLS, nursery, old space, remset; set GS) and rt_init (bootstrap static values, t symbol, and 256 1-byte cached strings).
 (def xa-rt-emit-init-onto (acc)
   (xa-asm acc
     (label "rt_init_thread_tls")
@@ -1520,6 +1550,7 @@
     xa-rt-epi-onto
     xa-rt-emit-freeze-multicore-onto))
 
+;; Emit rt_freeze_val (copy graphs to perm heap), rt_freeze_const_globals, and rt_enter_multicore (promote weak symbols to perm before spawning threads).
 (def xa-rt-emit-freeze-multicore-onto (acc)
   (xa-asm acc
     (label "rt_freeze_val")
@@ -1743,6 +1774,7 @@
     (label "rt_em_fastret")
     (ret)))
 
+;; Initialize main-thread TLS, ignore SIGPIPE via rt_sigaction(13), and seed rt_hash_seed from getrandom(318).
 (def xa-rt-emit-init-sec-onto (acc)
   (xa-asm acc
     (call "rt_init_thread_tls")
@@ -1768,12 +1800,14 @@
     (mov-rm 0 5 -48)
     (mov-ripr "rt_hash_seed" 0)))
 
+;; Initialize the 64-bit FNV-1a offset basis XORed with per-process randomized rt_hash_seed.
 (def xa-rt-emit-fnv-init-onto (acc)
   (xa-asm acc
     (mov-ri 0 -3750763034362895579)
     (mov-rrip 8 "rt_hash_seed")
     (xor-rr 0 8)))
 
+;; Record rt_sym_lock ownership in TLS[432] bit 1 before re-probing the intern table under multicore.
 (def xa-rt-emit-sym-lock-mark-onto (acc)
   (xa-asm acc
     (label "rt_int_recheck")
@@ -1781,6 +1815,7 @@
     (or-ri 9 2)
     (mov-gsr 432 9)))
 
+;; Release rt_sym_lock and clear its unwind-tracking bit 1 in TLS[432].
 (def xa-rt-emit-sym-unlock-onto (acc)
   (xa-asm acc
     (mov-mr 8 0 9)
@@ -1810,6 +1845,7 @@
     (mov-ripr "rt_remote_symbol_bytes" 2)
     (label "rt_int_remote_ok")))
 
+;; Enforce symbol length (<=16 MiB), remote symbol budget, and sandbox 1 KiB / 16x-weighted memory quota before allocating a new symbol.
 (def xa-rt-emit-int-sb-chk-onto (acc)
   (xa-asm acc
     (label "rt_int_new")
@@ -1862,11 +1898,13 @@
     (jmp "rt_sandbox_mem_err")
     (label "rt_int_sb_ok")))
 
+;; Load the base address of the 16,384-bucket global symbol hash table at xa_bss_base + 49152.
 (def xa-rt-emit-symtab-base-onto (reg acc)
   (xa-asm acc
     (lea-rip reg "xa_bss_base")
     (add-ri reg 49152)))
 
+;; Fold one ASCII-lowercased byte into the FNV-1a hash accumulator in rax.
 (def xa-rt-emit-hash-lower-step-onto (mix_lbl acc)
   (xa-asm acc
     (movzx-rx8 2 7 1)
@@ -1880,6 +1918,7 @@
     (imul-rr 0 8)
     (add-ri 1 1)))
 
+;; Hash 8 pure-ASCII bytes per iteration using branchless SWAR A-Z lowercasing (falls back to byte loop if high bit set).
 (def xa-rt-emit-hash-lower-swar-onto (pfx acc)
   (let ((qloop (cat pfx "_qloop")))
     (xa-asm acc
@@ -1906,6 +1945,7 @@
       (add-ri 1 8)
       (jmp qloop))))
 
+;; Byte-by-byte fallback for an 8-byte chunk containing non-ASCII bytes (>=0x80) during case-insensitive symbol hashing.
 (def xa-rt-emit-hash-lower-bchunk-onto (pfx acc)
   (let ((bcloop (cat pfx "_bcloop")))
     (xa-asm acc
@@ -1917,6 +1957,7 @@
       (jcc "b" bcloop)
       (jmp (cat pfx "_qloop")))))
 
+;; Hash the trailing <8 bytes of a symbol name case-insensitively.
 (def xa-rt-emit-hash-lower-tail-onto (pfx acc)
   (let* ((loop_lbl (cat pfx "_loop"))
          (done_lbl (cat pfx "_done")))
@@ -1928,6 +1969,7 @@
       (jmp loop_lbl)
       (label done_lbl))))
 
+;; Enforce sandbox 1 KiB symbol-hash length cap and charge 1 fuel unit per 64 bytes hashed.
 (def xa-rt-emit-hash-sb-chk-onto (pfx acc)
   (let ((oklbl (cat pfx "_sbok")))
     (xa-asm acc
@@ -1945,6 +1987,7 @@
       (jcc "l" "rt_sandbox_fuel_err")
       (label oklbl))))
 
+;; Avalanche-finalize the FNV-1a hash so low bucket-index bits mix all 8-byte SWAR lanes.
 (def xa-rt-emit-hash-final-onto (acc)
   ;; Finaliser: the FNV multiply only carries upward, so the low bits (the bucket index) would otherwise depend
   ;; on just the first byte(s) of every 8-byte chunk. Fold the high half back down (rax = hash, clobbers rdx/r8).
@@ -1958,6 +2001,7 @@
     (shr-ri 2 29)
     (xor-rr 0 2)))
 
+;; Emit the complete sandbox-checked, seeded, SWAR-accelerated case-insensitive hash pipeline.
 (def xa-rt-emit-hash-lower-body-onto (pfx acc)
   (xa-asm (xa-rt-emit-hash-sb-chk-onto pfx acc)
     xa-rt-emit-fnv-init-onto
@@ -1969,12 +2013,14 @@
     (xa-rt-emit-hash-lower-tail-onto pfx)
     xa-rt-emit-hash-final-onto))
 
+;; Emit rt_hash_lower: callable case-insensitive string hash routine for symbol interning.
 (def xa-rt-emit-hash-lower-onto (acc)
   (xa-asm acc
     (label "rt_hash_lower")
     (xa-rt-emit-hash-lower-body-onto "rt_hl")
     (ret)))
 
+;; Compare candidate symbol bytes against interned lowercase string using 8-byte qword fast path plus ASCII-case byte fallback.
 (def xa-rt-emit-int-fast-cmp-onto (acc)
   (xa-asm acc
     (label "rt_int_fast_qloop")
@@ -2009,6 +2055,7 @@
     (add-ri 1 1)
     (jmp "rt_int_fast_cmp")))
 
+;; Emit rt_intern_buf: lock-free read fast path over the 16,384-bucket symbol table with spinlock-serialized permanent insertion on miss.
 (def xa-rt-emit-symbols-onto (acc)
   (xa-asm acc
     xa-rt-emit-hash-lower-onto
@@ -2158,6 +2205,7 @@
     (label "rt_int_ep")
     xa-rt-epi-onto))
 
+;; Emit rt_memcpy_fast (rep movsq/movsb for >=64B, unrolled qword/byte for small copies), rt_str_from_buf (cached 0/1-byte strings), and rt_str_from_cstr.
 (def xa-rt-emit-strings-onto (acc)
   (xa-asm acc
     (label "rt_memcpy_fast")
@@ -2233,6 +2281,7 @@
     (jmp "rt_str_from_buf")
     xa-rt-emit-string-builtins-onto))
 
+;; Verify register holds a tag-2 string or abort via rt_cca_notstr.
 (def xa-rt-emit-chk-str-reg-onto (reg acc)
   (xa-asm acc
     (mov-rr 0 reg)
@@ -2240,10 +2289,12 @@
     (cmp-ri 0 2)
     (jcc "ne" "rt_cca_notstr")))
 
+;; Verify register holds a tag-0 fixnum or abort via rt_ux_notnum.
 (def xa-rt-emit-chk-fix-reg-onto (reg acc)
   (let ((buf (xa-asm acc (test-ri reg 7))))
     (xa-asm buf (jcc "ne" "rt_ux_notnum"))))
 
+;; Emit callable rt_check_string helper validating tag-2 string in rdi (else rt_os_notstr).
 (def xa-rt-emit-check-string-onto (acc)
   (xa-asm acc
     (label "rt_check_string")
@@ -2253,6 +2304,7 @@
     (jcc "ne" "rt_os_notstr")
     (ret)))
 
+;; Emit rt_b_char_code: return first byte of string as fixnum, or 0 for empty string.
 (def xa-rt-emit-cc-body-onto (acc)
   (xa-asm acc
     (label "rt_b_char_code")
@@ -2266,10 +2318,12 @@
     (label "rt_cc_empty")
     (mov-ri 0 0)))
 
+;; Emit rt_b_string_ref entry type guards validating string rdi and fixnum index rsi.
 (def xa-rt-emit-sref-chk-onto (acc)
   (let ((buf (xa-rt-emit-chk-str-reg-onto 7 (xa-asm acc (label "rt_b_string_ref")))))
     (xa-rt-emit-chk-fix-reg-onto 6 buf)))
 
+;; Bounds-check resolved string index against [0, len) or abort via rt_cca_oob.
 (def xa-rt-emit-sref-oob-onto (acc)
   (xa-asm acc
     (label "rt_sref_pos")
@@ -2278,6 +2332,7 @@
     (cmp-rr 6 1)
     (jcc "ge" "rt_cca_oob")))
 
+;; Validate tag-3 symbol in rdi for rt_b_symbol_to_string (else rt_err_type).
 (def xa-rt-emit-sym-chk-onto (acc)
   (xa-asm acc
     (label "rt_sym2s_ok")
@@ -2286,6 +2341,7 @@
     (cmp-ri 0 3)
     (jcc "ne" "rt_err_type")))
 
+;; Enforce the 64 MiB combined string-length limit in rt_str_append2 before allocation.
 (def xa-rt-emit-sa2-cap-onto (acc)
   (xa-asm acc
     (label "rt_sa2_go")
@@ -2297,6 +2353,7 @@
     (cmp-ri 1 67108864)
     (jcc "a" "rt_err_str_big")))
 
+;; Validate each string argument and accumulate total length under the 64 MiB cap in rt_b_string_append.
 (def xa-rt-emit-bsa-item-chk-onto (acc)
   (xa-asm acc
     (mov-rx64 8 6 1)
@@ -2308,6 +2365,7 @@
     (cmp-ri 2 67108864)
     (jcc "a" "rt_err_str_big")))
 
+;; Route string->symbol to permanent interning when multicore or a with-arena frame is active (avoiding weak-sym arena dangling refs).
 (def xa-rt-emit-wsym-arena-chk-onto (acc)
   (xa-asm acc
     (jcc "ne" "rt_wsym_perm")
@@ -2316,6 +2374,7 @@
     (jcc "e" "rt_wsym_st")
     (label "rt_wsym_perm")))
 
+;; Emit string-length, char-code, string-ref, string->symbol (with single-threaded GC-collectible weak symbols), and symbol->string.
 (def xa-rt-emit-string-builtins-onto (acc)
   (xa-asm acc
     xa-rt-emit-check-string-onto
@@ -2467,6 +2526,7 @@
     (ret)
     xa-rt-emit-string-alloc-ops-onto))
 
+;; Emit rt_b_substring with Python-style negative/clamped bounds and 0/1-byte singleton cache fast paths.
 (def xa-rt-emit-string-alloc-ops-onto (acc)
   (xa-asm (xa-rt-emit-chk-fix-reg-onto 6 (xa-rt-emit-chk-str-reg-onto 7 (xa-asm acc (label "rt_b_substring"))))
     (xa-rt-emit-chk-fix-reg-onto 2)
@@ -2537,6 +2597,7 @@
     xa-rt-epi-onto
     xa-rt-emit-string-downcase-append-onto))
 
+;; Emit rt_b_string_downcase (ASCII A-Z), binary rt_str_append2, and variadic rt_b_string_append.
 (def xa-rt-emit-string-downcase-append-onto (acc)
   (xa-asm acc
     (label "rt_b_string_downcase")
@@ -2674,6 +2735,7 @@
     (add-ri 0 2)
     xa-rt-epi-onto))
 
+;; Charge sandbox fuel (1 unit per 64 bytes) for string-eq-at comparisons.
 (def xa-rt-emit-seqa-fuel-onto (acc)
   (xa-asm acc
     (mov-rgs 0 320)
@@ -2688,6 +2750,7 @@
     (jcc "le" "rt_sandbox_fuel_err")
     (label "rt_seqa_sbok")))
 
+;; Validate and untag fixnum index in rsi for rt_b_char_code_at.
 (def xa-rt-emit-cca-idx-chk-onto (acc)
   (xa-asm acc
     (test-ri 6 7)
@@ -2702,10 +2765,12 @@
     (cmp-ri 0 2)
     (jcc "ne" "rt_bytes_notstr")))
 
+;; Inline tag-0 fixnum type guard aborting via rt_ux_notnum.
 (def xa-rt-chk-fix-onto (reg buf)
   (let ((b1 (xa-asm buf (test-ri reg 7))))
     (xa-asm b1 (jcc "ne" "rt_ux_notnum"))))
 
+;; Emit char-code-at (negative-index aware), qword-accelerated string-eq-at, sandbox-ticked string-find, and 64 MiB-capped string-join.
 (def xa-rt-emit-string-ext-onto (acc)
   (xa-asm acc
     (label "rt_b_char_code_at")
@@ -2917,6 +2982,7 @@
     (add-ri 0 2)
     xa-rt-epi-onto))
 
+;; Validate string-join separator is tag-2 string and open its GC-scannable frame.
 (def xa-rt-emit-sj-entry-onto (acc)
   (xa-asm acc
     (mov-rr 0 6)
@@ -2925,6 +2991,7 @@
     (jcc "ne" "rt_os_notstr")
     (xa-rt-pro-with 5 32)))
 
+;; Validate each list element in string-join is a tag-2 string.
 (def xa-rt-emit-sj-elem-chk-onto (acc)
   (xa-asm acc
     (mov-rm 11 10 7)
@@ -2933,12 +3000,14 @@
     (cmp-ri 0 2)
     (jcc "ne" "rt_os_notstr")))
 
+;; Accumulate element byte lengths in string-join while enforcing the 64 MiB total cap.
 (def xa-rt-emit-sj-add-chk-onto (acc)
   (xa-asm acc
     (add-rr 8 2)
     (cmp-ri 8 67108864)
     (jcc "a" "rt_err_str_big")))
 
+;; Compute (count-1) * sep_len in string-join with overflow protection under the 64 MiB cap.
 (def xa-rt-emit-sj-mul-chk-onto (acc)
   (xa-asm acc
     (cmp-ri 9 67108864)
@@ -2949,12 +3018,14 @@
     (cmp-ri 9 67108864)
     (jcc "a" "rt_err_str_big")))
 
+;; Add separator bytes to total string-join length under the 64 MiB cap.
 (def xa-rt-emit-sj-tot-chk-onto (acc)
   (xa-asm acc
     (add-rr 8 9)
     (cmp-ri 8 67108864)
     (jcc "a" "rt_err_str_big")))
 
+;; Validate read-file path is a NUL-free tag-2 string and point rdi at its C-string bytes.
 (def xa-rt-emit-rf-argchk-onto (acc)
   (xa-asm acc
     (mov-rr 0 7)
@@ -2964,6 +3035,7 @@
     (call "rt_check_no_nul")
     (lea-rm 7 7 14)))
 
+;; Cap lseek-sized regular-file reads at 256 MiB, closing the fd on overflow.
 (def xa-rt-emit-rf-lseek-chk-onto (acc)
   (xa-asm acc
     (cmp-ri 0 268435456)
@@ -2974,6 +3046,7 @@
     (jmp "rt_io_err")
     (label "rt_rf_sz_ok")))
 
+;; Pre-check sandbox memory quota before allocating a file-content string, closing the fd on OOM.
 (def xa-rt-emit-rf-sb-chk-onto (acc)
   (xa-asm acc
     (mov-mr 5 -64 7)
@@ -2996,6 +3069,7 @@
     (jmp "rt_sandbox_mem_err")
     (label "rt_rf_sb_ok")))
 
+;; Track open file fd+1 in TLS[65520] across rt_alloc so a sandbox unwind closes the fd without leaking.
 (def xa-rt-emit-rf-alloc-call-onto (acc)
   (xa-asm acc
     (mov-rm 8 5 -48)
@@ -3005,6 +3079,7 @@
     (mov-ri 8 0)
     (mov-gsr 65520 8)))
 
+;; Handle EINTR retry, read error, and early EOF inside rt_read_cstr_file's read loop.
 (def xa-rt-emit-rf-rdchk-onto (acc)
   (xa-asm acc
     (cmp-ri 0 -4)
@@ -3013,6 +3088,7 @@
     (jcc "l" "rt_rf_rderr")
     (jcc "e" "rt_rf_done")))
 
+;; Clear tracked fd slot, close the open file descriptor, and jump to rt_io_err on read failure.
 (def xa-rt-emit-rf-rderr-onto (acc)
   (xa-asm acc
     (label "rt_rf_rderr")
@@ -3041,6 +3117,7 @@
     (mov-rgs 2 320)
     xa-rt-emit-rf-fstat2-onto))
 
+;; Route sized regular files to exact-size lseek/read, empty/non-regular files to streaming read (or reject non-regular in sandbox).
 (def xa-rt-emit-rf-fstat2-onto (acc)
   (xa-asm acc
     (cmp-ri 1 32768)
@@ -3058,6 +3135,7 @@
     (label "rt_rf_fs_sized")
     (mov-rm 0 5 -48)))
 
+;; Map a 64 MiB + 4 KiB MAP_NORESERVE scratch buffer for streaming reads of pipes, /proc files, or unsized files.
 (def xa-rt-emit-rf-stream3-onto (acc)
   (xa-asm acc
     (label "rt_rf_close_ioerr")
@@ -3081,6 +3159,7 @@
     (mov-mr 5 -56 1)
     xa-rt-emit-rf-stream4-onto))
 
+;; Read chunks up to 64 KiB into the streaming scratch buffer until EOF or the 64 MiB cap is exceeded.
 (def xa-rt-emit-rf-stream4-onto (acc)
   (xa-asm acc
     (label "rt_rf_sloop")
@@ -3106,6 +3185,7 @@
     (jmp "rt_rf_sloop")
     xa-rt-emit-rf-stream5-onto))
 
+;; Close fd, materialize streaming scratch into a heap string, unmap scratch, and emit overflow/non-regular error exits.
 (def xa-rt-emit-rf-stream5-onto (acc)
   (xa-asm acc
     (label "rt_rf_sdone")
@@ -3136,6 +3216,7 @@
     (lea-rip 7 "rt_msg_mmf_notreg")
     (jmp "rt_fatal")))
 
+;; Unmap the 64 MiB + 4 KiB streaming read scratch buffer.
 (def xa-rt-emit-rf-sunmap-onto (acc)
   (xa-asm acc
     (mov-rm 7 5 -80)
@@ -3143,6 +3224,7 @@
     (mov-ri 0 11)
     (syscall)))
 
+;; Emit rt_b_read_file / rt_read_cstr_file (cap-checked, fstat-dispatched, fd-leak-safe) plus rt_io_err and rt_gc_oom stubs.
 (def xa-rt-emit-file-io-onto (acc)
   (xa-asm acc
     (label "rt_b_read_file")
@@ -3235,6 +3317,7 @@
     xa-rt-emit-mmap-file-onto
     xa-rt-emit-write-io-onto))
 
+;; Emit rt_b_mmap_file: refuse inside sandbox, open regular files up to 512 MiB, and load contents via exact or streaming read.
 (def xa-rt-emit-mmap-file-onto (acc)
   (xa-asm (xa-rt-emit-rf-stream3-onto acc)
     (label "rt_b_mmap_file")
@@ -3278,12 +3361,14 @@
     (lea-rip 7 "rt_msg_sb_mmap")
     (jmp "rt_sb_unwind_cstr")))
 
+;; Save mode/fchmod flags for rt_write_cstr_file_chk and mask the 12-bit Unix permission mode.
 (def xa-rt-emit-wcf-mode-prep-onto (acc)
   (xa-asm acc
     (mov-mr 5 -64 1)
     (mov-rr 2 1)
     (and-ri 2 4095)))
 
+;; Write full buffer via rt_write_all and optionally apply fchmod(91) (e.g., 0755 for emitted ELF binaries).
 (def xa-rt-emit-wcf-finish-onto (acc)
   (xa-asm acc
     (call "rt_write_all")
@@ -3297,6 +3382,7 @@
     (syscall)
     (label "rt_wcf_nofch")))
 
+;; Return 0 on write success or -1 on error from rt_write_cstr_file_chk.
 (def xa-rt-emit-wcf-retchk-onto (acc)
   (xa-asm acc
     (mov-rm 0 5 -72)
@@ -3308,6 +3394,7 @@
     (mov-ri 0 -1)
     xa-rt-epi-onto))
 
+;; Validate both path and content arguments to write-file are tag-2 strings with no NUL in path.
 (def xa-rt-emit-wf-argchk-onto (acc)
   (xa-asm acc
     (mov-rr 0 7)
@@ -3321,6 +3408,7 @@
     (call "rt_check_no_nul")
     (mov-rm 2 6 6)))
 
+;; Emit rt_unpack_chunks: bounds-checked unpacker expanding packed fixnums, zero-runs, strings, and XAO relocation vectors into a raw byte buffer.
 (def xa-rt-emit-unpack-chunks-onto (acc)
   (xa-asm acc
     (label "rt_unpack_chunks")
@@ -3521,6 +3609,7 @@
     (mov-ri 0 -1)
     (ret)))
 
+;; Write unpacked ELF buffer to disk, unmap the scratch mapping, and abort via rt_io_err on write failure.
 (def xa-rt-emit-write-chk-unmap-onto (acc)
   (xa-asm acc
     (call "rt_write_cstr_file_chk")
@@ -3534,6 +3623,7 @@
     (jcc "l" "rt_io_err")
     xa-rt-epi-onto))
 
+;; Emit rt_write_elf_raw: unpack (totbytes . chunks) into a temporary mmap (<=256 MiB) and write an executable 0755 ELF file.
 (def xa-rt-emit-write-elf-raw-impl-onto (acc)
   (xa-asm acc
     (label "rt_write_elf_raw")
@@ -3578,6 +3668,7 @@
     (mov-ri 1 66029)
     xa-rt-emit-write-chk-unmap-onto))
 
+;; Emit rt_write_cstr_file, rt_write_cstr_file_chk, rt_b_write_file, rt_write_elf_hex (hex->bin 0755 writer), and rt_hex_nib.
 (def xa-rt-emit-write-io-onto (acc)
   (xa-asm acc
     (label "rt_write_cstr_file")
@@ -3672,6 +3763,7 @@
     (sub-ri 2 87)
     (ret)))
 
+;; Emit rt_b_write_elf_raw builtin wrapper validating FS-write cap, NUL-free path string, and packed-chunk pair.
 (def xa-rt-emit-write-elf-raw-onto (acc)
   (xa-asm (xa-asm acc
             (label "rt_b_write_elf_raw")
@@ -3691,6 +3783,7 @@
     (mov-rrip 0 "rt_val_t")
     (ret)))
 
+;; Handle EINTR retry, EOF, and read errors inside rt_b_read_line's byte-at-a-time stdin loop.
 (def xa-rt-emit-rl-rdchk-onto (acc)
   (xa-asm acc
     (cmp-ri 0 -4)
@@ -3704,6 +3797,7 @@
     (jmp "rt_rl_done")
     (label "rt_rl_got")))
 
+;; Format tag-4 closures as "#<fn>" inside rt_b_format_sexp before checking tag-5 boxes.
 (def xa-rt-emit-fs-clo-chk-onto (acc)
   (xa-asm acc
     (cmp-ri 0 4)
@@ -3713,6 +3807,7 @@
     (label "rt_fs_notclo")
     (cmp-ri 0 5)))
 
+;; Dispatch extended tag-5 subtypes (i64s, f32/i32/u8/f64 vecs, futures, or generic #<obj>) in rt_b_format_sexp.
 (def xa-rt-emit-fs-unkbox-onto (acc)
   (xa-asm acc
     (jcc "e" "rt_fs_i64s")
@@ -3732,12 +3827,14 @@
     (lea-rip 7 "rt_msg_fut_str")
     (jmp "rt_str_from_cstr")))
 
+;; Emit a formatting trampoline printing a typed collection as "#<type:len>" via rt_fs_tagcnt.
 (def xa-rt-emit-fs-tagcnt-hdr-onto (lbl msg_lbl acc)
   (xa-asm acc
     (label lbl)
     (lea-rip 6 msg_lbl)
     (jmp "rt_fs_tagcnt")))
 
+;; Check the thread stack limit TLS[504] before recursing in S-expression formatting.
 (def xa-rt-emit-fs-stkchk-onto (oklbl acc)
   (xa-asm acc
     (mov-rgs 0 504)
@@ -3747,6 +3844,7 @@
     (jcc "be" "rt_sb_stack_err")
     (label oklbl)))
 
+;; Track vector formatting nesting depth in TLS[448] and reject depth >= 256 inside a sandbox.
 (def xa-rt-emit-fsv-enter-onto (acc)
   (xa-asm acc
     (xa-rt-emit-fs-stkchk-onto "rt_fsv_stkok")
@@ -3760,6 +3858,7 @@
     (add-ri 0 1)
     (mov-gsr 448 0)))
 
+;; Decrement vector formatting nesting depth in TLS[448] upon returning from rt_fs_vec.
 (def xa-rt-emit-fsv-exit-onto (acc)
   (xa-asm acc
     (mov-rgs 1 448)
@@ -3769,6 +3868,7 @@
     (mov-gsr 448 1)
     (label "rt_fsv_ddec_ok")))
 
+;; Register the 64 KiB read-line scratch mmap in TLS[88]/TLS[312] across rt_str_from_buf so sandbox OOM unwinds unmap it.
 (def xa-rt-emit-rl-mk-guarded-onto (acc)
   (xa-asm acc
     (mov-gsr 88 7)
@@ -3779,6 +3879,7 @@
     (mov-gsr 88 8)
     (mov-gsr 312 8)))
 
+;; Emit rt_b_read_line, rt_b_cli_args, and rt_b_format_sexp (handling vectors, maps, PIDs, slices, typed vecs, and fallback to stdlib).
 (def xa-rt-emit-console-io-onto (acc)
   (xa-asm acc
     xa-rt-emit-write-elf-raw-onto
@@ -4006,6 +4107,7 @@
     xa-rt-emit-std-hooks-onto
     xa-rt-emit-print-error-onto))
 
+;; Emit sandbox-fuel- and stack-checked entry wrappers for stdlib hooks rt_b_format_program and rt_b_parse_lisp.
 (def xa-rt-emit-std-hooks-onto (acc)
   (xa-asm acc
     (label "rt_b_format_program")
@@ -4059,6 +4161,7 @@
     (label "rt_pl_go")
     (jmp "xfn___xa_parse_lisp")))
 
+;; Emit rt_fs_f64s: format an unboxed f64 struct record as #(descriptor f0 f1 ...) via Ryu f64->str.
 (def xa-rt-emit-fs-f64s-onto (acc)
   (xa-asm acc
     (label "rt_fs_f64s")
@@ -4119,6 +4222,7 @@
     (call "rt_str_append2")
     xa-rt-epi-onto))
 
+;; Emit rt_fs_i64s: format an unboxed i64 struct record as #(descriptor i0 i1 ...) via rt_i64_to_val.
 (def xa-rt-emit-fs-i64s-onto (acc)
   (xa-asm acc
     (label "rt_fs_i64s")
@@ -4159,6 +4263,7 @@
     (mov-mr 5 -80 1)
     (jmp "rt_fsi_loop")))
 
+;; Define rt_b_print (stdout fd 1) and rt_b_print_err (stderr fd 2) entry points with IO capability checks.
 (def xa-rt-emit-print-entry-onto (acc)
   (xa-asm acc
     (label "rt_b_print")
@@ -4170,10 +4275,12 @@
     (mov-ri 1 1)
     (call "rt_sb_chk_cap")))
 
+;; Open the GC-scannable print frame and stash the target file descriptor (1 or 2) at [rbp-72].
 (def xa-rt-emit-print-pro-onto (acc)
   (let ((buf (xa-rt-pro-with 4 40 acc)))
     (xa-asm buf (mov-mr 5 -72 10))))
 
+;; Emit variadic print/print-err (space-separated, newline-terminated) and rt_b_error (prints LispError + backtrace, exits 1).
 (def xa-rt-emit-print-error-onto (acc)
   (xa-asm acc
     xa-rt-emit-print-entry-onto
@@ -4267,6 +4374,7 @@
     (mov-ri 7 1)
     (syscall)))
 
+;; Emit rt_init_env_telemetry: enable GC stats or JSON profiling when ALIEN_GC_STATS=1 or ALIEN_PROFILE_JSON=1.
 (def xa-rt-emit-env-telemetry-onto (acc)
   (xa-asm acc
     (label "rt_init_env_telemetry")
@@ -4327,6 +4435,7 @@
     (label "rt_ims_szok")
     xa-rt-emit-main-stk2-onto))
 
+;; Walk envp and Linux auxv to locate AT_EXECFN (or estimate from argv) as the top of the initial main-thread stack.
 (def xa-rt-emit-main-stk2-onto (acc)
   (xa-asm acc
     (mov-rrip 0 "rt_cli_envp")
@@ -4359,6 +4468,7 @@
     (label "rt_ims_top")
     xa-rt-emit-main-stk3-onto))
 
+;; Compute main-thread stack floor (top - rlimit + reserve) and store it in rt_main_stk_limit, TLS[504], and TLS[65504].
 (def xa-rt-emit-main-stk3-onto (acc)
   (xa-asm acc
     (add-ri 0 4103)
@@ -4387,6 +4497,7 @@
 ;; Runtime command-line validation for programs without xa_cli_main (run before rt_parse_cli_flags).
 ;; Scans argv[1..] up to "--": value flags need a following argument, --gc-size/--gc-thresh/--bench values must be
 ;; plain decimal integers within range, anything else is an unknown option. Errors go to stderr, exit status 2.
+;; Compare current argv token against a list of CLI flag C-strings, jumping to tgt on the first match.
 (def xa-rt-emit-vcf-chain-onto (flags tgt acc)
   (if (null flags)
     acc
@@ -4398,6 +4509,7 @@
         (cmp-ri 0 0)
         (jcc "ne" tgt)))))
 
+;; Write a CLI validation error fragment (static label or argv slot) to stderr (fd 2).
 (def xa-rt-emit-vcf-write-onto (reg-or-lbl isreg acc)
   (let* ((buf (xa-asm acc (mov-ri 7 2)))
          (buf (if isreg
@@ -4405,6 +4517,7 @@
                 (xa-asm buf (lea-rip 6 reg-or-lbl)))))
     (xa-asm buf (call "rt_write_cstr"))))
 
+;; Emit .data error and usage strings for runtime CLI flag validation.
 (def xa-rt-emit-vcf-data-onto (acc)
   (->> acc
     (xa-rt-data-cstr "rt_msg_vcf_err" "error: ")
@@ -4422,6 +4535,7 @@
     (xa-rt-data-cstr "rt_msg_vcf_invb"
       "': expected a decimal integer from 0 to 4294967295\n")))
 
+;; Emit rt_validate_cli_flags loop scanning argv[1..] up to '--' before rt_parse_cli_flags.
 (def xa-rt-emit-vcf-onto (acc)
   (xa-asm acc
     (label "rt_validate_cli_flags")
@@ -4442,6 +4556,7 @@
     (lea-rip 6 "rt_fl_dashdash")
     xa-rt-emit-vcf-body-onto))
 
+;; Classify each runtime CLI flag into gc/bench/int/value/boolean buckets or report unknown option and exit 2.
 (def xa-rt-emit-vcf-body-onto (acc)
   (xa-asm acc
     (call "rt_cstr_eq")
@@ -4464,6 +4579,7 @@
     (xa-rt-emit-vcf-write-onto "rt_msg_vcf_unk2" nil)
     xa-rt-emit-vcf-tail-onto))
 
+;; Emit the exit_group(2) failure exit for invalid runtime CLI flags.
 (def xa-rt-emit-vcf-tail-onto (acc)
   (xa-asm acc
     (jmp "rt_vcf_exit")
@@ -4515,6 +4631,7 @@
     (mov-mr 5 -16 7)
     xa-rt-emit-vcf-num2-onto))
 
+;; Parse up to 18 decimal digits and verify the numeric CLI value is non-empty and <= upper bound r10.
 (def xa-rt-emit-vcf-num2-onto (acc)
   (xa-asm acc
     (mov-ri 8 0)
@@ -4540,6 +4657,7 @@
     (jcc "a" "rt_vcf_bad")
     xa-rt-emit-vcf-bad-onto))
 
+;; Report out-of-range or non-numeric --gc-size/--gc-thresh/--bench flag values to stderr and exit 2.
 (def xa-rt-emit-vcf-bad-onto (acc)
   (xa-asm acc
     (jmp "rt_vcf_next")
@@ -4604,6 +4722,7 @@
     (xa-rt-emit-vcf-write-onto "rt_msg_vcf_invint" nil)
     (jmp "rt_vcf_exit")))
 
+;; Advance the CLI validation loop index and return cleanly when all runtime flags pass.
 (def xa-rt-emit-vcf-fin-onto (acc)
   (xa-asm acc
     (label "rt_vcf_next")
@@ -4616,6 +4735,7 @@
     (pop 5)
     (ret)))
 
+;; Emit Linux ELF _start entry: capture argc/argv/envp, init GC/stack/CPU/CLI, run xa_init_program, freeze consts, dispatch CLI/REPL/daemon, emit stats, exit.
 (def xa-rt-emit-start-cli-onto (acc)
   (xa-asm acc
     (label "_start")
@@ -4696,6 +4816,7 @@
     xa-rt-emit-main-stk-onto
     xa-rt-emit-cli-helpers-part1-onto))
 
+;; Detect '--sandbox-worker' in argv[1] early before running user program CLI dispatch.
 (def xa-rt-emit-sbworker-pre-onto (acc)
   (xa-asm acc
     (mov-rrip 8 "rt_cli_argc")
@@ -4713,6 +4834,7 @@
     (mov-ripr "rt_opt_sbworker" 0)
     (label "rt_start_pre_nosbw")))
 
+;; Jump directly into rt_sandbox_worker_main after program init when launched as an isolated sandbox worker.
 (def xa-rt-emit-sbworker-chk-onto (acc)
   (xa-asm acc
     (mov-rrip 0 "rt_opt_sbworker")
@@ -4721,6 +4843,7 @@
     (jmp "rt_sandbox_worker_main")
     (label "rt_start_chkcli")))
 
+;; Recognize '--sandbox-worker' inside rt_parse_cli_flags and set rt_opt_sbworker.
 (def xa-rt-emit-sbworker-flag-onto (acc)
   (xa-asm acc
     (label "rt_cf_sbworker")
@@ -4735,6 +4858,7 @@
     (mov-ripr "rt_opt_sbworker" 0)
     (jmp "rt_cf_next")))
 
+;; Dispatch to rt_sandbox_worker_main if '--sandbox-worker' was parsed by rt_parse_cli_flags.
 (def xa-rt-emit-sbworker-disp-onto (acc)
   (xa-asm acc
     (mov-rrip 0 "rt_opt_sbworker")
@@ -4743,6 +4867,7 @@
     (jmp "rt_sandbox_worker_main")
     (label "rt_start_chkcd")))
 
+;; Unmap a 32 MiB JIT arena that landed above the 2 GiB RIP-relative window before aborting with JIT OOM.
 (def xa-rt-emit-jit-unmap-oom-onto (acc)
   (xa-asm acc
     (label "rt_rc_jit_unmap_oom")
@@ -4752,6 +4877,7 @@
     (syscall)
     (jmp "rt_rc_jit_oom")))
 
+;; Strict decimal parser for --gc-size/--gc-thresh during pre-init prescan (<=4 GiB, ignoring invalid tokens for later validator).
 (def xa-rt-emit-ps-parse-onto (acc)
   (xa-asm acc
     (mov-ri 0 0)
@@ -4777,6 +4903,7 @@
     (cmp-rr 0 11)
     (jcc "a" "rt_ps_next")))
 
+;; Emit rt_cstr_u64, rt_prescan_gc_flag (pre-init heap sizing), and rt_parse_cli_dashdash (capture user args after '--').
 (def xa-rt-emit-cli-helpers-part1-onto (acc)
   (xa-asm acc
     (label "rt_cstr_u64")
@@ -4880,6 +5007,7 @@
     xa-rt-epi-onto
     xa-rt-emit-cli-flags-onto))
 
+;; Emit rt_parse_cli_flags handling --call, --arg, and --int-arg.
 (def xa-rt-emit-cli-flags-onto (acc)
   (xa-asm acc
     (label "rt_parse_cli_flags")
@@ -4957,6 +5085,7 @@
     (jmp "rt_cf_next")
     xa-rt-emit-cli-flags-part2-onto))
 
+;; Continue rt_parse_cli_flags handling --args, --file-arg/--file-arg2, --aln-file-arg, and --aln-manifest.
 (def xa-rt-emit-cli-flags-part2-onto (acc)
   (xa-asm acc
     (label "rt_cf_args")
@@ -5060,6 +5189,7 @@
     (jmp "rt_cf_next")
     xa-rt-emit-cli-flags-part3-onto))
 
+;; Complete rt_parse_cli_flags handling --out*, --jit-aln, --repl-*, --script-file, --raw, --format-program, --bench, --gc-stats, --profile, and --compile-daemon.
 (def xa-rt-emit-cli-flags-part3-onto (acc)
   (xa-asm acc
     (label "rt_cf_out")
@@ -5300,6 +5430,7 @@
     xa-rt-epi-onto
     xa-rt-emit-cli-dispatch-onto))
 
+;; Emit --profile-json flag, rt_find_export, rt_build_jit_symalist, and rt_run_cli_call (direct or --jit-aln W^X JIT execution with --bench timing).
 (def xa-rt-emit-cli-dispatch-onto (acc)
   (xa-asm acc
     (label "rt_cf_profjson")
@@ -5563,6 +5694,7 @@
     (call "rt_write_cstr")
     xa-rt-emit-cli-output-onto))
 
+;; Emit rt_run_cli_call output formatting (ELF raw/hex, program format, raw string, or S-exp to stdout/--out), JIT unmap, and rt_print_gc_stats.
 (def xa-rt-emit-cli-output-onto (acc)
   (xa-asm acc
     (label "rt_rc_output")
@@ -5699,6 +5831,7 @@
     (pop 5)
     (ret)))
 
+;; Emit rt_load_lisp_manifest: read newline-delimited file paths (skipping blanks and '#' comments), parse each, and concatenate forms.
 (def xa-rt-emit-manifest-repl-part1-onto (acc)
   (xa-asm acc
     (label "rt_load_lisp_manifest")
@@ -5797,6 +5930,7 @@
     xa-rt-epi-onto
     xa-rt-emit-manifest-repl-part2-onto))
 
+;; Emit rt_run_repl setup, init-closure invocation, 64 KiB/1 MiB buffer mmaps, and single-line or --turn-sep multi-line reading.
 (def xa-rt-emit-manifest-repl-part2-onto (acc)
   (xa-asm acc
     (label "rt_run_repl")
@@ -5927,6 +6061,7 @@
     (rep-movsb)
     xa-rt-emit-manifest-repl-part3-onto))
 
+;; Emit REPL whitespace trimming, quit/exit commands, step/reply dispatch, framed or raw turn emission, cleanup, and buffered rt_repl_getc/readline.
 (def xa-rt-emit-manifest-repl-part3-onto (acc)
   (xa-asm acc
     (label "rt_rp_proc")
@@ -6177,6 +6312,7 @@
     (mov-rr 0 9)
     (ret)))
 
+;; Unpack compiled JIT chunks into a 32 MiB arena and fail via rt_rc_jit_oom on unpack error.
 (def xa-rt-emit-unpack-jit32-onto (acc)
   (xa-asm acc
     (mov-rr 2 7)
@@ -6191,6 +6327,7 @@
   (let ((buf (xa-op2 "cmp-ri" 0 124 acc)))
     (xa-op2 "jcc" "e" "rt_pl_bar" buf)))
 
+;; Scan a |...| escaped symbol token in rt_parse_lisp until the closing unescaped '|', flagging any backslash escapes.
 (def xa-rt-emit-pl-bar-onto (acc)
   (xa-asm acc
     (label "rt_pl_bar")
@@ -6213,6 +6350,7 @@
     (jmp "rt_pl_bsloop")
     xa-rt-emit-pl-bar2-onto))
 
+;; Fast-path slice an unescaped |...| symbol token via substring before interning.
 (def xa-rt-emit-pl-bar2-onto (acc)
   (xa-asm acc
     (label "rt_pl_bsend")
@@ -6229,6 +6367,7 @@
     (jmp "rt_pl_bsfin")
     xa-rt-emit-pl-bar3-onto))
 
+;; Allocate a string buffer for unescaping a |...| symbol token containing backslash sequences.
 (def xa-rt-emit-pl-bar3-onto (acc)
   (xa-asm acc
     (label "rt_pl_bsunesc")
@@ -6255,6 +6394,7 @@
     (mov-ri 1 0)
     xa-rt-emit-pl-bar4-onto))
 
+;; Decode \n/\t/\r/escaped bytes inside |...| symbol tokens, NUL-terminate, intern via string->symbol, and attach.
 (def xa-rt-emit-pl-bar4-onto (acc)
   (->> acc
     (xa-op1 "label" "rt_pl_bsul")
@@ -6295,6 +6435,7 @@
     (xa-op3 "mov-mr" 5 -88 0)
     (xa-op1 "jmp" "rt_pl_attach")))
 
+;; Define rt_parse_lisp_core entry validating that input source is a tag-2 string.
 (def xa-rt-emit-pl-argchk-onto (acc)
   (xa-asm acc
     (label "rt_parse_lisp_core")
@@ -6303,10 +6444,12 @@
     (cmp-ri 0 2)
     (jcc "ne" "rt_os_notstr")))
 
+;; Run generational write-barrier check (rt_vec_rem_chk) on a freshly constructed literal vector in rt_parse_lisp_val.
 (def xa-rt-emit-pl-vrem-onto (acc)
   (let ((buf (xa-asm acc (mov-rr 7 0))))
     (xa-asm buf (call "rt_vec_rem_chk"))))
 
+;; Emit rt_parse_lisp / rt_parse_lisp_val: iterative stack-machine S-expression reader handling whitespace, comments, quotes, lists, and #( vectors.
 (def xa-rt-emit-fast-parser-part1-onto (acc)
   (xa-asm acc
     (label "rt_parse_lisp")
@@ -6459,6 +6602,7 @@
     (jmp "rt_pl_loop")
     xa-rt-emit-fast-parser-part2-onto))
 
+;; Emit closing ')' (dotted pairs, vector literals), string literals with unescaping, atoms (t, nil, fixnum/BigInt, symbols), and quote-prefix attachment.
 (def xa-rt-emit-fast-parser-part2-onto (acc)
   (xa-asm acc
     (label "rt_pl_rparen")
@@ -6833,6 +6977,7 @@
 ;; f64 literal tokens: reached when the integer scan of an atom hits a non-digit. rdi = token ptr, rsi = token length.
 ;; Grammar [+-]? D+ ( "." D+ )? ( [eE] [+-]? D+ )? with a fraction or an exponent; a match becomes (f64 "<token>")
 ;; through rt_b_f64 (correctly rounded), anything else is interned as a symbol exactly as before.
+;; Scan zero or more contiguous ASCII decimal digits in the native reader's f64 literal recognizer.
 (def xa-rt-emit-pl-fdig-onto (acc tag)
   (let* ((lp (cat "rt_pl_fdl" tag))
          (en (cat "rt_pl_fde" tag)))
@@ -6848,6 +6993,7 @@
       (jmp lp)
       (label en))))
 
+;; Validate the [+-]? D+ ('.' D+)? prefix of an f64 literal token in rt_parse_lisp before checking optional exponent.
 (def xa-rt-emit-pl-fchk-onto (acc)
   (let* ((buf (xa-asm acc
                 (label "rt_pl_fchk")
@@ -6880,6 +7026,7 @@
       (mov-ri 0 1)
       xa-rt-emit-pl-fchk-exp-onto)))
 
+;; Validate the optional [eE][+-]? D+ exponent suffix of an f64 literal token, falling back to symbol interning on mismatch.
 (def xa-rt-emit-pl-fchk-exp-onto (acc)
   (let* ((buf (xa-asm acc
                 (label "rt_pl_fe")
@@ -6910,6 +7057,7 @@
       (mov-ri 0 1)
       xa-rt-emit-pl-fchk-fin-onto)))
 
+;; Convert a matched f64 literal token substring to a boxed f64 via rt_b_f64 and attach it to the active parser frame.
 (def xa-rt-emit-pl-fchk-fin-onto (acc)
   (xa-asm acc
     (label "rt_pl_fdone")
@@ -6926,6 +7074,7 @@
     (mov-mr 5 -88 0)
     (jmp "rt_pl_attach")))
 
+;; Clear multi-value return count (TLS[216]) and extra-value GC root slots (TLS[232..256]) across sandbox/JIT boundaries.
 (def xa-rt-emit-sb-clear-mv-onto (acc)
   (xa-asm acc
     (mov-ri 8 0)
@@ -6936,6 +7085,7 @@
     (mov-gsr 248 8)
     (mov-gsr 256 8)))
 
+;; Evacuate any actor selective-receive stash (TLS[65480]) pointing into an expiring 32 MiB JIT arena before unmapping it.
 (def xa-rt-emit-jitc-evac-stash-onto (acc)
   (xa-asm acc
     (mov-rgs 7 65480)
@@ -6948,18 +7098,21 @@
     (mov-gsr 65480 0)
     (label "rt_jc_st_ok")))
 
+;; Charge evacuation byte budget via rt_jev_charge_r11 before allocating a heap copy during JIT/sandbox result evacuation.
 (def xa-rt-emit-jev-alloc-rdi-onto (acc)
   (xa-asm acc
     (mov-rr 11 7)
     (call "rt_jev_charge_r11")
     (call "rt_alloc")))
 
+;; Charge 24 bytes against the evacuation memory budget before consing a copied pair.
 (def xa-rt-emit-jev-cons-charge-onto (acc)
   (xa-asm acc
     (mov-ri 11 24)
     (call "rt_jev_charge_r11")
     (call "rt_b_cons")))
 
+;; Charge aligned string object bytes against the evacuation memory budget before copying a JIT-arena string.
 (def xa-rt-emit-jev-str-charge-onto (acc)
   (xa-asm acc
     (mov-rr 11 6)
@@ -6967,6 +7120,7 @@
     (and-ri 11 -8)
     (call "rt_jev_charge_r11")))
 
+;; Emit rt_jev_charge_r11: enforce the sandbox evacuation byte cap in TLS[65528] so hostile return DAGs cannot amplify memory.
 (def xa-rt-emit-jev-charge-fn-onto (acc)
   (xa-asm acc
     (label "rt_jev_charge_r11")
@@ -6982,6 +7136,7 @@
     (label "rt_jev_err")
     (jmp "rt_sandbox_mem_err")))
 
+;; Emit rt_jev_memo_end: reset evacuation depth, unmap the open-addressed memo hash table (TLS[69632]), and clear its GC-rooted vector.
 (def xa-rt-emit-jev-memo-end-onto (acc)
   (xa-asm acc
     (label "rt_jev_memo_end")
@@ -7025,6 +7180,7 @@
     (pop 8)
     (ret)))
 
+;; Emit rt_jev_memo_sync: rebuild evacuation memo hash keys from the GC-rooted key/val vector whenever minor+major GC count advances.
 (def xa-rt-emit-jev-memo-sync-onto (acc)
   (xa-asm acc
     (label "rt_jev_memo_sync")
@@ -7093,6 +7249,7 @@
     (label "rt_jev_ms_ret")
     (ret)))
 
+;; Emit rt_jev_memo_get: look up a source pointer in the GC-epoch-synced evacuation memo table to preserve sharing and break cycles.
 (def xa-rt-emit-jev-memo-get-onto (acc)
   (xa-asm acc
     (label "rt_jev_memo_get")
@@ -7153,6 +7310,7 @@
     (mov-ri 2 0)
     (ret)))
 
+;; Grow the evacuation memo's GC-rooted pair vector and double/rehash the mmap'd hash table when load reaches 50%.
 (def xa-rt-emit-jev-memo-put-grow-onto (acc)
   (xa-asm acc
     (mov-rgs 8 69632)
@@ -7308,6 +7466,7 @@
     (mov-rm 1 5 -72)
     (mov-gsr 69640 1)))
 
+;; Emit rt_jev_memo_put: lazily allocate and update the GC-safe evacuation memo table (4 KiB mmap + rooted value vector).
 (def xa-rt-emit-jev-memo-put-onto (acc)
   (xa-asm acc
     (label "rt_jev_memo_put")
@@ -7437,6 +7596,7 @@
     (mov-mr 8 8 2)
     xa-rt-epi-onto))
 
+;; Assemble the GC-aware open-addressed memo table used by rt_jit_evacuate_val to evacuate DAGs and cycles safely.
 (def xa-rt-emit-jev-memo-onto (acc)
   (->> acc
     xa-rt-emit-jev-memo-end-onto
@@ -7444,6 +7604,7 @@
     xa-rt-emit-jev-memo-get-onto
     xa-rt-emit-jev-memo-put-onto))
 
+;; Emit evacuation recursion depth guards (cap 256), closure rejection (rt_jev_clo), and BigInt evacuation (rt_jev_big).
 (def xa-rt-emit-jev-helpers-onto (acc)
   (xa-asm (xa-rt-emit-jev-memo-onto (xa-rt-emit-jev-charge-fn-onto acc))
     (label "rt_jev_depth_inc")
@@ -7505,6 +7666,7 @@
     (mov-rm 0 5 -48)
     xa-rt-epi-onto))
 
+;; Emit JIT-arena evacuation for raw tag-5 boxes (f64, pid, typed vecs) and single-pointer tag-5 boxes (cells, slices, structs, futures).
 (def xa-rt-emit-jev-boxes-onto (acc)
   (xa-asm acc
     (label "rt_jev_rawbox")
@@ -7618,6 +7780,7 @@
     (mov-rm 0 5 -48)
     xa-rt-emit-jev-epi-dec-onto))
 
+;; Dispatch tag-5 boxes, tag-4 closures (forbidden), and tag-6 BigInts inside rt_jev_rec.
 (def xa-rt-emit-jev-dispatch-onto (acc)
   (xa-asm acc
     (jcc "e" "rt_jev_tag5")
@@ -7626,6 +7789,7 @@
     (cmp-ri 0 6)
     (jcc "e" "rt_jev_big")))
 
+;; Route tag-5 subtypes to raw-box copy or memoized compound evacuation (vec, hnode, map, cell, raw structs, future, slice).
 (def xa-rt-emit-jev-tag5-ext-onto (acc)
   (xa-asm acc
     (cmp-ri 0 56)
@@ -7658,14 +7822,17 @@
     (jcc "e" "rt_jev_t5_memo")
     (cmp-ri 0 200)))
 
+;; Open a GC-scannable evacuation frame and increment the 256-deep evacuation recursion counter.
 (def xa-rt-emit-jev-pro-inc-onto (nslots raw acc)
   (let ((buf (xa-rt-pro-with nslots raw acc)))
     (xa-asm buf (call "rt_jev_depth_inc"))))
 
+;; Decrement the evacuation recursion counter and return from an evacuation helper frame.
 (def xa-rt-emit-jev-epi-dec-onto (acc)
   (let ((buf (xa-asm acc (call "rt_jev_depth_dec"))))
     (xa-rt-epi-onto buf)))
 
+;; Clear multi-value roots and evacuation caps/depth, then invoke rt_jit_evacuate_val for an unrestricted JIT call.
 (def xa-rt-emit-jev-call-reset-onto (acc)
   (xa-asm acc
     xa-rt-emit-sb-clear-mv-onto
@@ -7675,6 +7842,7 @@
     (mov-gsr 65528 0)
     (call "rt_jit_evacuate_val")))
 
+;; Set node-visit (64K..4M) and byte (<=16 MiB) evacuation budgets in TLS[472]/TLS[65528] for sandbox return evacuation.
 (def xa-rt-emit-jev-call-capped-onto (acc)
   (xa-asm acc
     (mov-ri 0 0)
@@ -7705,6 +7873,7 @@
     (mov-gsr 472 1)
     (mov-gsr 65528 1)))
 
+;; Optimistically walk cons-list spines without copying until a JIT-arena cell or modified car is encountered, memoizing clean prefixes.
 (def xa-rt-emit-jev-pair-clean-onto (acc)
   (xa-asm acc
     (xa-rt-emit-jev-pro-inc-onto 10 40)
@@ -7797,6 +7966,7 @@
     (mov-rm 0 5 -40)
     xa-rt-emit-jev-epi-dec-onto))
 
+;; Clone clean prefix cells and iteratively evacuate remaining dirty cons-list spines with memoization and write barriers.
 (def xa-rt-emit-jev-pair-dirty-onto (acc)
   (xa-asm acc
     (label "rt_jevp_c_copy_link")
@@ -7942,9 +8112,11 @@
     (mov-rm 0 5 -64)
     xa-rt-emit-jev-epi-dec-onto))
 
+;; Combine clean-spine fast path and dirty-spine cloning for iterative cons-list evacuation.
 (def xa-rt-emit-jev-pair-body-onto (acc)
   (xa-rt-emit-jev-pair-dirty-onto (xa-rt-emit-jev-pair-clean-onto acc)))
 
+;; Mirror the outer JIT globals range into TLS[480..488] on nested xa-jit-call so GC still scans outer globals.
 (def xa-rt-emit-jitc-save480-onto (acc)
   (xa-asm acc
     (mov-ri 9 0)
@@ -7960,6 +8132,7 @@
     (mov-mr 5 -160 9)
     (label "rt_jitc_keep480")))
 
+;; Clear the secondary JIT globals root range TLS[480..488] if installed by the current xa-jit-call frame.
 (def xa-rt-emit-jitc-rst480-onto (acc)
   (xa-asm acc
     (mov-rm 9 5 -160)
@@ -7970,6 +8143,7 @@
     (mov-gsr 488 9)
     (label "rt_jitc_skipclr480")))
 
+;; Push a newly mmap'd 32 MiB JIT arena onto the per-thread TLS[400] arena chain for GC root scanning and error cleanup.
 (def xa-rt-emit-jit-set-gs400-onto (acc)
   (xa-asm acc
     (mov-mr 5 -88 0)
@@ -7981,18 +8155,21 @@
     (mov-mr 0 33554424 8)
     (mov-gsr 400 0)))
 
+;; Record a JIT arena's user-globals [start, end) pointers in its trailer words (+33554408/+33554416) for GC scanning.
 (def xa-rt-emit-jit-store-arena-g-onto (off acc)
   (xa-asm acc
     (mov-rm 8 5 off)
     (mov-mr 8 33554408 0)
     (mov-mr 8 33554416 1)))
 
+;; Unmap the active 32 MiB JIT arena and pop it from the per-thread TLS[400] chain.
 (def xa-rt-emit-jit-rst-gs400-onto (acc)
   (xa-asm acc
     (syscall)
     (mov-rm 8 5 -152)
     (mov-gsr 400 8)))
 
+;; Decrement the evacuation node-visit budget in TLS[472] and unwind with sandbox memory error if exhausted.
 (def xa-rt-emit-jev-bud-chk-onto (acc)
   (xa-asm acc
     (mov-rgs 0 472)
@@ -8004,6 +8181,7 @@
     (mov-gsr 472 0)
     (label "rt_jev_bud_ok")))
 
+;; Verify the target export name argument to xa-jit-call is a tag-2 string.
 (def xa-rt-emit-jitc-fnchk-onto (acc)
   (xa-asm acc
     (mov-rr 0 6)
@@ -8011,10 +8189,12 @@
     (cmp-ri 0 2)
     (jcc "ne" "rt_sb_fn_notstr")))
 
+;; Reject target function names containing embedded NUL bytes in xa-jit-call.
 (def xa-rt-emit-jitc-fn-nonul-onto (acc)
   (let ((buf (xa-asm acc (mov-rm 7 5 -48))))
     (xa-asm buf (call "rt_check_no_nul"))))
 
+;; Evacuate a HAMT map wrapper and its root trie node out of an expiring JIT arena (copying lazily only if needed).
 (def xa-rt-emit-jev-map-onto (acc)
   (xa-asm acc
     (xa-rt-emit-jev-pro-inc-onto 6 24)
@@ -8086,6 +8266,7 @@
     (mov-rm 0 5 -56)
     xa-rt-emit-jev-epi-dec-onto))
 
+;; Evacuate vectors and HAMT interior nodes out of a JIT arena using lazy copy-on-change and memoization.
 (def xa-rt-emit-jev-vh-onto (acc)
   (xa-asm acc
     (label "rt_jev_hnode")
@@ -8252,6 +8433,7 @@
     (mov-rm 0 5 -48)
     xa-rt-emit-jev-epi-dec-onto))
 
+;; Emit rt_jit_evacuate_val and rt_b_xa_jit_call: compile forms into a W^X 32 MiB arena (<2 GiB), run export, evacuate result, and unmap.
 (def xa-rt-emit-jit-call-onto (acc)
   (xa-asm acc
     xa-rt-emit-jev-helpers-onto
@@ -8496,6 +8678,7 @@
     (mov-rm 0 5 -80)
     xa-rt-epi-onto))
 
+;; Emit rt_write_json_cstr, rt_print_profile (top-25 RDTSC table in text or JSON), and rt_run_comp_daemon (persistent prefix-cached compiler server).
 (def xa-rt-emit-profile-daemon-onto (acc)
   (xa-asm acc
     (label "rt_write_json_cstr")
@@ -8834,6 +9017,7 @@
     (label "rt_cd_done")
     xa-rt-epi-onto))
 
+;; Emit rt_alloc_slow's normal path: retry nursery bump after rt_gc, allocate >half-nursery objects directly in old space, and re-cap sandbox r13.
 (def xa-rt-emit-alloc-slow-norm-onto (acc)
   (xa-asm acc
     (label "rt_as_normal")
@@ -8887,6 +9071,7 @@
     (label "rt_as_epi")
     xa-rt-epi-onto))
 
+;; Probe thread stack limit TLS[504] at the entry of rt_alloc_slow before opening a GC frame.
 (def xa-rt-emit-alloc-slow-stkchk-onto (acc)
   (xa-asm acc
     (label "rt_alloc_slow")
@@ -8897,6 +9082,7 @@
     (jcc "be" "rt_sb_stack_err")
     (label "rt_as_stkok")))
 
+;; Emit rt_alloc_slow: enforce sandbox remaining memory budget (TLS[336]) before falling through to GC or large-object old-space allocation.
 (def xa-rt-emit-alloc-slow-onto (acc)
   (xa-asm acc
     xa-rt-emit-alloc-slow-stkchk-onto
@@ -8955,9 +9141,13 @@
 ;; keeps compiler-generated code that runs inside a stage-1 compiler built by the previous compiler valid), the error
 ;; scratch past the old block; the table keeps its documented maximum depth of 1709.
 ;; xa-rt-tls-size checks the ordering below whenever the runtime is emitted, so a future overlap fails the build.
+;; Byte offset (65536) of the 1024-byte per-thread error-formatting scratch buffer in TLS.
 (def xa-rt-tls-errbuf-off () 65536)
+;; Byte offset (66560) of the 8 error-formatting scratch qwords in TLS.
 (def xa-rt-tls-efw-off () 66560)
+;; Byte offset (63400) of the sandbox map-keys sorter function pointer in TLS.
 (def xa-rt-tls-sortkeys-off () 63400)
+;; Compile-time assertion proving all fixed, call-arg, catch-return, arena, scratch, overflow, and jev TLS regions are non-overlapping within 73728 bytes.
 (def xa-rt-tls-layout-ok ()
   (and (<= (+ 512 8192) 8704)
        (<= (+ 8704 (* 32 1709)) 63392)
@@ -8969,9 +9159,11 @@
        (<= (+ (xa-rt-tls-efw-off) 64) 66624)
        (<= (+ 66624 (* 32 94)) 69632)
        (<= (+ 69632 24) 73728)))
+;; Return the verified per-thread TLS mmap size (73728 bytes), failing compilation if TLS regions overlap.
 (def xa-rt-tls-size ()
   (if (xa-rt-tls-layout-ok) 73728 (error "Compiler error: TLS layout areas overlap")))
 
+;; Emit rt_fatal entry: clean up jev memo table and redirect to sandbox/try unwind (TLS[320]!=0) or actor crash hook (TLS[63392]!=0).
 (def xa-rt-emit-fatal-entry-onto (acc)
   (xa-asm acc
     (label "rt_fatal")
@@ -8983,6 +9175,7 @@
     (cmp-ri 0 0)
     (jcc "ne" "rt_actor_catch")))
 
+;; Emit rt_b_error entry: route user (error ...) calls to sandbox/try unwind or actor crash handler before normal stderr exit.
 (def xa-rt-emit-error-entry-onto (acc)
   (xa-asm acc
     (label "rt_b_error")
@@ -8996,6 +9189,7 @@
     (jmp "rt_actor_catch")
     (label "rt_b_error_normal")))
 
+;; Close any open file descriptor tracked in TLS[65520] during sandbox/try unwinding to prevent fd leaks.
 (def xa-rt-emit-sb-close-fd-onto (acc)
   (xa-asm acc
     (mov-rgs 8 65520)
@@ -9011,6 +9205,7 @@
     (pop 7)
     (label "rt_sbl_fd_ok")))
 
+;; Release a thread-pool level spinlock during unwind if its ownership bit is set in TLS[432].
 (def xa-rt-emit-sbl-pool-bit-onto (bit next_lbl off acc)
   (xa-asm acc
     (test-ri 8 bit)
@@ -9020,6 +9215,7 @@
     (mov-ri 10 0)
     (mov-mr 9 off 10)))
 
+;; Release all tracked runtime spinlocks (perm/sym/pool), clear depth/guard TLS fields, unmap scratch buffers, and close tracked fds on unwind.
 (def xa-rt-emit-sb-unlock-locks-onto (acc)
   (xa-asm acc
     (mov-rgs 8 432)
@@ -9072,6 +9268,7 @@
     (label "rt_sbl_s2n_ok")
     xa-rt-emit-sb-close-fd-onto))
 
+;; Emit stack-overflow/cap/limit unwind stubs, rt_sandbox_tick (fuel decrement + stack probe), and rt_sb_chk_cap (capability bitmask check).
 (def xa-rt-emit-sb-guards-onto (acc)
   (xa-asm acc
     (label "rt_sb_stack_err")
@@ -9119,6 +9316,7 @@
     (ret)
     xa-rt-emit-sb-parse-caps-onto))
 
+;; Parse short capability token names (io=1, fs=6, net=16, jit=0) into sandbox capability bitmasks.
 (def xa-rt-emit-sb-cap-tok-onto (acc)
   (xa-asm acc
     (label "rt_sb_parse_cap_tok")
@@ -9164,6 +9362,7 @@
     (ret)
     xa-rt-emit-sb-cap-tok2-onto))
 
+;; Parse 4..6-char capability token names (exec=8, fs-ro=2, fs-rw=6, actors=32) into sandbox capability bitmasks.
 (def xa-rt-emit-sb-cap-tok2-onto (acc)
   (xa-asm acc
     (label "rt_sbct_4")
@@ -9235,6 +9434,7 @@
     (mov-ri 0 0)
     (ret)))
 
+;; Recognize wildcard capability strings "*" and "all" as full mask 63.
 (def xa-rt-emit-sb-is-all-onto (acc)
   (xa-asm acc
     (label "rt_sb_is_all_str")
@@ -9264,6 +9464,7 @@
     (mov-ri 0 0)
     (ret)))
 
+;; Emit rt_sb_parse_cap_str (comma-separated string) and rt_sb_parse_caps (nil, string, symbol, or list -> bitmask).
 (def xa-rt-emit-sb-parse-caps-onto (acc)
   (xa-asm (xa-rt-emit-sb-cap-tok-onto acc)
     xa-rt-emit-sb-is-all-onto
@@ -9376,6 +9577,7 @@
     (mov-ri 0 0)
     (ret)))
 
+;; Emit rt_sandbox_fuel_err, rt_sandbox_mem_err, rt_b_error_sb, and rt_sb_unwind_common (restore frame/regs/locks/arenas, format error, longjmp).
 (def xa-rt-emit-sandbox-unwind-onto (acc)
   (xa-asm acc
     xa-rt-emit-sb-guards-onto
@@ -9449,22 +9651,26 @@
     (mov-rgs 11 360)
     (jmp-r 11)))
 
+;; Verify a sandbox limit argument is a fixnum (else rt_ux_notnum) and untag it.
 (def xa-rt-emit-sb-chkfix-sar-onto (acc)
   (xa-asm acc
     (test-ri 0 7)
     (jcc "ne" "rt_ux_notnum")
     (sar-ri 0 3)))
 
+;; Zero the sandbox execution-phase flag ([rbp-224]) and stats-captured flag ([rbp-280]) on sandbox entry.
 (def xa-rt-emit-sb-init-modes-onto (acc)
   (let ((buf (xa-asm acc (mov-mr 5 -224 0))))
     (xa-asm buf (mov-mr 5 -280 0))))
 
+;; Snapshot sandbox telemetry stats once on normal completion and mark [rbp-280] captured.
 (def xa-rt-emit-sb-set-captured-onto (acc)
   (xa-asm acc
     (call "rt_sb_capture_stats")
     (mov-ri 0 1)
     (mov-mr 5 -280 0)))
 
+;; Capture sandbox telemetry stats on unwind only if not already captured before post-run evacuation.
 (def xa-rt-emit-sb-catch-stats-chk-onto (acc)
   (xa-asm acc
     (mov-rm 0 5 -280)
@@ -9472,6 +9678,7 @@
     (jcc "ne" "rt_sb_catch_nostats")
     (call "rt_sb_capture_stats")))
 
+;; Execute clock_gettime(CLOCK_MONOTONIC) for sandbox timing, returning 0 on kernel error.
 (def xa-rt-emit-sb-now-chk-onto (acc)
   (xa-asm acc
     (syscall)
@@ -9481,6 +9688,7 @@
     (ret)
     (label "rt_sbnn_ok")))
 
+;; Save caller TLS[480..488] and mirror outer JIT globals there so GC preserves them while sandbox installs its own JIT globals.
 (def xa-rt-emit-sb-mirror480-onto (acc)
   (xa-asm acc
     (mov-rgs 9 480)
@@ -9495,6 +9703,7 @@
     (mov-gsr 488 8)
     (label "rt_sb_keep480")))
 
+;; Tighten active stack limit TLS[504] to max(rsp - 1 MiB, thread floor TLS[65504], existing TLS[504]) for bounded recursion.
 (def xa-rt-emit-clamp-floor-onto (pfx acc)
   (let* ((lnbor (cat pfx "_nbor"))
          (lno65504 (cat pfx "_no65504"))
@@ -9521,6 +9730,7 @@
       (label lno504)
       (mov-gsr 504 0))))
 
+;; Save caller JIT chain, stack limit, arena depth, and actor receive stash across a sandbox invocation.
 (def xa-rt-emit-sb-save400-onto (acc)
   (xa-asm acc
     (mov-rgs 8 400)
@@ -9534,6 +9744,7 @@
     (mov-ri 8 7)
     (mov-gsr 65480 8)))
 
+;; Restore the caller's saved actor receive stash into TLS[65480] after leaving a sandbox.
 (def xa-rt-emit-sb-rst-stash-onto (acc)
   (xa-asm acc
     (mov-rm 8 5 -96)
@@ -9541,6 +9752,7 @@
     (mov-ri 8 7)
     (mov-mr 5 -96 8)))
 
+;; Link the sandbox's newly mapped 32 MiB JIT arena onto TLS[400] so GC scans and unwinds track it.
 (def xa-rt-emit-sb-link400-onto (acc)
   (xa-asm acc
     (mov-mr 5 -136 0)
@@ -9551,6 +9763,7 @@
     (mov-mr 0 33554424 8)
     (mov-gsr 400 0)))
 
+;; Parse capability bitmask into TLS[496], activate the dedicated sandbox stack limit TLS[65472]->TLS[504], and arm mode 2.
 (def xa-rt-emit-sb-enter-guards-onto (acc)
   (xa-asm acc
     (mov-rm 7 5 -64)
@@ -9560,6 +9773,7 @@
     (mov-gsr 504 0)
     (mov-ri 0 2)))
 
+;; Clear sandbox capability mask TLS[496], restore host stack limit TLS[504], and downgrade TLS[320] to mode 1 during evacuation.
 (def xa-rt-emit-sb-exit-guards-onto (acc)
   (xa-asm acc
     (mov-ri 1 0)
@@ -9568,6 +9782,7 @@
     (mov-gsr 504 1)
     (mov-ri 1 1)))
 
+;; Restore the caller's prior JIT arena chain head (TLS[400]) and stack floor (TLS[504]).
 (def xa-rt-emit-sb-rst400-onto (acc)
   (xa-asm acc
     (mov-rm 8 5 -304)
@@ -9575,6 +9790,7 @@
     (mov-rm 8 5 -312)
     (mov-gsr 504 8)))
 
+;; Restore the caller's saved secondary JIT globals root range in TLS[480..488].
 (def xa-rt-emit-sb-rst480-onto (acc)
   (xa-asm acc
     (mov-rm 9 5 -288)
@@ -9582,6 +9798,7 @@
     (mov-rm 9 5 -296)
     (mov-gsr 488 9)))
 
+;; Validate and clamp sandbox memory (<=64 MiB), fuel (<=1e9), and NUL-free target function name string.
 (def xa-rt-emit-sb-validate-args-onto (acc)
   (xa-asm acc
     (mov-rm 0 5 -120)
@@ -9611,6 +9828,7 @@
     (jcc "ne" "rt_sb_fn_notstr")
     (call "rt_check_no_nul")))
 
+;; Emit rt_b_xa_jit_sandbox / rt_b_xa_jit_sandbox_stats entry: reject nesting, save host state, arm mode-1 catch frame, validate limits, map 32 MiB JIT arena.
 (def xa-rt-emit-sandbox-part1-onto (acc)
   (xa-asm acc
     (label "rt_b_xa_jit_sandbox")
@@ -9694,6 +9912,7 @@
     xa-rt-emit-sb-link400-onto
     xa-rt-emit-sb-stack-setup-onto))
 
+;; Compile sandboxed forms via xa-jit-compile-sandbox, unpack W^X pages, push catch-return barrier, cap r13/fuel/caps, and enter mode 2.
 (def xa-rt-emit-sandbox-part2-onto (acc)
   (xa-asm acc
     (call "rt_build_jit_symalist")
@@ -9800,6 +10019,7 @@
     (mov-gsr 320 0)
     xa-rt-emit-sandbox-part3-onto))
 
+;; Invoke sandboxed export, release sandbox stack/arenas, capture stats, evacuate return value under caps, unmap JIT arena, and build #(ok val ...).
 (def xa-rt-emit-sandbox-part3-onto (acc)
   (xa-asm acc
     (mov-rm 6 5 -48)
@@ -9862,6 +10082,7 @@
     (jmp "rt_sb_mk_vec_ret")
     xa-rt-emit-sandbox-catch-onto))
 
+;; Loop header in rt_sb_catch walking every JIT arena pushed since sandbox entry for evacuation and munmap.
 (def xa-rt-emit-sb-catch-jstart-onto (acc)
   (xa-asm acc
     (label "rt_sb_catch_jloop")
@@ -9872,6 +10093,7 @@
     (cmp-rr 8 9)
     (jcc "e" "rt_sb_catch_nojit")))
 
+;; Unmap a popped 32 MiB JIT arena during sandbox error cleanup and continue draining the arena chain.
 (def xa-rt-emit-sb-catch-munmap-jmp-onto (acc)
   (xa-asm acc
     (mov-ri 0 11)
@@ -9879,6 +10101,7 @@
     (syscall)
     (jmp "rt_sb_catch_jloop")))
 
+;; Emit rt_sb_catch (unwind arenas/stack/JIT maps, restore host TLS) and result vector builders (#(ok/err val) or 5-tuple stats vector).
 (def xa-rt-emit-sandbox-catch-onto (acc)
   (xa-asm acc
     (label "rt_sb_catch")
@@ -9992,6 +10215,7 @@
     (jmp "rt_fatal")
     xa-rt-emit-sandbox-stats-helpers-onto))
 
+;; Emit rt_sb_now_ns (CLOCK_MONOTONIC ns) and rt_sb_capture_stats (elapsed ns, fuel consumed, memory bytes used).
 (def xa-rt-emit-sandbox-stats-helpers-onto (acc)
   (xa-asm acc
     (label "rt_sb_now_ns")
@@ -10054,6 +10278,7 @@
     (mov-mr 5 -248 0)
     (ret)))
 
+;; Save caller JIT globals/exports/chain and actor receive stash before entering xa-try.
 (def xa-rt-emit-try-save-jit-onto (acc)
   (xa-asm acc
     (mov-rgs 8 280)
@@ -10073,6 +10298,7 @@
     (mov-rgs 8 65480)
     (mov-mr 5 -56 8)))
 
+;; Restore caller JIT pointers and evacuate/unmap any 32 MiB JIT arenas abandoned by an error inside xa-try.
 (def xa-rt-emit-try-catch-jit-onto (acc)
   (xa-asm acc
     (mov-rm 8 5 -64)
@@ -10113,6 +10339,7 @@
     (mov-rm 8 5 -112)
     (mov-gsr 400 8)))
 
+;; Emit rt_catch_barrier / rt_catch_barrier_task (isolate return-val frames) and rt_b_xa_try (mode-3 error trap returning #(ok v) or #(err msg)).
 (def xa-rt-emit-xa-try-onto (acc)
   (xa-asm acc
     ;; catch-return records live in a per-thread table (gs:208 = innermost record, 0 = none; a new record goes at
@@ -10251,6 +10478,7 @@
     (lea-rip 7 "rt_msg_bad_try")
     (jmp "rt_fatal")))
 
+;; Assemble the complete W^X JIT sandbox, stack-guard, unwind, and xa-try runtime subsystem.
 (def xa-rt-emit-sandbox-all-onto (acc)
   (->> (xa-rt-emit-sb-stack-onto acc)
     xa-rt-emit-sandbox-unwind-onto
@@ -10259,6 +10487,7 @@
 
 ;; ---- Sandbox stack budget (security): dedicated 16 MiB mmap'd sandbox stack with a 64 KiB PROT_NONE
 ;; guard + 64 KiB reserve; gs:[65472] = lowest permitted rsp (0 outside a sandbox).
+;; Emit .data error message strings for forbidden sandbox nesting and disallowed xa-jit-call/xa-try inside sandboxes.
 (def xa-rt-emit-sb-stack-data-onto (acc)
   (->> acc
     (xa-rt-data-cstr "rt_msg_sb_jitcall"
@@ -10268,6 +10497,7 @@
     (xa-rt-data-cstr "rt_msg_sb_try"
       "xa-try is not available inside a sandbox or another xa-try")))
 
+;; Emit sandbox stack/nesting error unwind trampolines and include rt_sb_stkchk / rt_sb_stk_release.
 (def xa-rt-emit-sb-stack-onto (acc)
   (xa-asm acc
     (label "rt_sandbox_stack_err")
@@ -10447,6 +10677,7 @@
     (mov-ri 0 -1)
     (ret)))
 
+;; Verify socket(2) succeeded and its fd fits in the 4096-entry rt_unix_fd_tab registry.
 (def xa-rt-emit-ux-sock-store-chk-onto (acc)
   (xa-asm acc
     (jcc "l" "rt_ux_ret_nil")
@@ -10454,6 +10685,7 @@
     (cmp-ri 0 4096)
     (jcc "ae" "rt_ux_close_nil")))
 
+;; Retry connect(2) on EINTR (-4) for Unix-domain client connections.
 (def xa-rt-emit-uxc-syscall-onto (acc)
   (xa-asm acc
     (label "rt_uxc_conn")
@@ -10467,6 +10699,7 @@
     (jmp "rt_uxc_conn")
     (label "rt_uxc_conn_done")))
 
+;; Retry accept4(SOCK_CLOEXEC) on EINTR (-4) for Unix-domain server accept.
 (def xa-rt-emit-uxa-syscall-onto (acc)
   (xa-asm acc
     (label "rt_uxa_loop")
@@ -10581,6 +10814,7 @@
     (label "rt_uxl_stat_done")
     (ret)))
 
+;; Emit rt_ux_notnum, rt_unix_fill_sockaddr (AF_UNIX path copy), rt_b_unix_listen, and rt_b_unix_connect.
 (def xa-rt-emit-unix-sockets-onto (acc)
   (xa-asm (xa-rt-emit-ux-fd-helpers-onto acc)
     (label "rt_ux_notnum")
@@ -10649,6 +10883,7 @@
     xa-rt-epi-onto
     xa-rt-emit-unix-sockets-rw-onto))
 
+;; Emit rt_b_unix_accept: pin listening fd, accept4(SOCK_CLOEXEC), close dup, and publish accepted fd with generation token.
 (def xa-rt-emit-ux-accept-onto (acc)
   (xa-asm acc
     (label "rt_b_unix_accept")
@@ -10743,6 +10978,7 @@
     (mov-mr 5 -72 0)
     xa-rt-emit-ux-read-bytes-onto))
 
+;; Emit blocking/nonblocking byte-read loop with poll timeout and LF detection for Unix-domain line readers.
 (def xa-rt-emit-ux-read-bytes-onto (acc)
   (xa-asm acc
     (label "rt_url_read")
@@ -10807,6 +11043,7 @@
     (jmp "rt_url_err_nil")
     xa-rt-emit-ux-finish-read-onto))
 
+;; Strip optional trailing CR, materialize string from mmap line buffer, unmap buffer, close pinned dup fd, and emit time-left guard.
 (def xa-rt-emit-ux-finish-read-onto (acc)
   (xa-asm acc
     (label "rt_url_done")
@@ -10859,6 +11096,7 @@
     (jcc "le" "rt_url_err_nil")
     (ret)))
 
+;; Emit rt_ux_time_left, rt_ux_now_ns (CLOCK_MONOTONIC), and rt_ux_poll_with_timeout (round-up ns->ms poll) for bounded Unix socket I/O.
 (def xa-rt-emit-ux-deadline-onto (acc)
   (xa-asm acc
     (label "rt_ux_time_left")
@@ -10895,6 +11133,7 @@
     (syscall)
     (ret)))
 
+;; Assemble Unix-domain socket accept, bounded/unbounded line read, deadline helpers, and Alien-S bounded write/close routines.
 (def xa-rt-emit-unix-sockets-rw-onto (acc)
   (->> acc
     xa-rt-emit-ux-accept-onto
@@ -10903,11 +11142,13 @@
     xa-rt-emit-ux-deadline-onto
     (xa-sys-emit-group "ux-write-close")))
 
+;; Assemble OS builtins (Alien-S os-cold group: env/clock/exec/fs) and Unix-domain socket primitives.
 (def xa-rt-emit-os-builtins-onto (acc)
   (->> acc
     (xa-sys-emit-group "os-cold")
     xa-rt-emit-unix-sockets-onto))
 
+;; Unwind any active with-arena frames above the target rbp when unwinding outside a dedicated sandbox stack.
 (def xa-rt-emit-sb-unwind-arena-onto (acc)
   (xa-asm acc
     (mov-rgs 0 65472)
@@ -10929,6 +11170,7 @@
     (pop 7)
     (label "rt_sbu_noarena")))
 
+;; Unwind any with-arena frames leaked inside a failed sandbox invocation and mark the enclosing arena dirty.
 (def xa-rt-emit-sb-catch-arena-onto (acc)
   (xa-asm acc
     (mov-rgs 0 65496)
@@ -10939,6 +11181,7 @@
     (call "rt_arena_unwind_to_depth")
     (label "rt_sbc_noarena")))
 
+;; Unwind any with-arena frames left open at normal sandbox exit without dirtying outer arenas.
 (def xa-rt-emit-sb-norm-arena-onto (acc)
   (xa-asm acc
     (mov-rgs 0 65496)
@@ -10949,6 +11192,7 @@
     (call "rt_arena_unwind_to_depth")
     (label "rt_sbnr_noarena")))
 
+;; Emit rt_gc_sync_arenas: rebase every active arena frame's nursery mark to the fresh nursery base after GC.
 (def xa-rt-emit-gc-sync-arenas-onto (acc)
   (xa-asm acc
     (label "rt_gc_sync_arenas")
@@ -10969,6 +11213,7 @@
     (label "rt_gcsa_done")
     (ret)))
 
+;; Emit rt_old_alloc: bump-allocate directly in old space (triggering major GC if full) for arena-escaping value evacuation.
 (def xa-rt-emit-old-alloc-onto (acc)
   (xa-asm acc
     (label "rt_old_alloc")
@@ -11003,6 +11248,7 @@
     (mov-gsr 176 8)
     xa-rt-epi-onto))
 
+;; Emit rt_arena_enter: push a 32-byte arena frame (nursery mark, GC count, catch-return ptr, rbp) onto TLS+63424 (max depth 64).
 (def xa-rt-emit-arena-enter-onto (acc)
   (xa-asm acc
     (label "rt_arena_enter")
@@ -11027,6 +11273,7 @@
     (mov-ri 0 7)
     (ret)))
 
+;; Emit rt_arena_unwind_to_depth: truncate the arena stack to a saved depth and optionally mark the outer arena dirty.
 (def xa-rt-emit-arena-unwind-depth-onto (acc)
   (xa-asm acc
     (label "rt_arena_unwind_to_depth")
@@ -11056,6 +11303,7 @@
     (label "rt_aud_ret")
     (ret)))
 
+;; Emit rt_arena_unwind_to: pop arena frames belonging to unwound stack/catch-return frames and dirty the surviving outer arena.
 (def xa-rt-emit-arena-unwind-onto (acc)
   (xa-asm acc
     (label "rt_arena_unwind_to")
@@ -11096,6 +11344,7 @@
     (ret)
     xa-rt-emit-arena-unwind-depth-onto))
 
+;; Emit rt_arena_do_reset: rewind bump pointer r12 back to the arena mark, charging sandbox used bytes before reclaiming nursery space.
 (def xa-rt-emit-arena-reset-onto (acc)
   (xa-asm acc
     (label "rt_arena_do_reset")
@@ -11133,6 +11382,7 @@
     (mov-gsr 336 9)
     (jmp "rt_sandbox_mem_err")))
 
+;; Emit rt_arena_evac_copy: Cheney-copy an arena-allocated object into old space via rt_old_alloc with forwarding pointers.
 (def xa-rt-emit-arena-evac-onto (acc)
   (xa-asm acc
     (label "rt_arena_evac_copy")
@@ -11178,6 +11428,7 @@
     (ret)
     xa-rt-emit-arena-scan-onto))
 
+;; Emit rt_arena_scan_range: evacuate every pointer slot in an evacuated old-space object and record write barriers via rt_rem_slot.
 (def xa-rt-emit-arena-scan-onto (acc)
   (xa-asm acc
     (label "rt_arena_scan_range")
@@ -11200,6 +11451,7 @@
     (label "rt_asr_done")
     (ret)))
 
+;; Emit rt_arena_exit entry: bypass arena rewind (marking outer arena dirty) when returning multiple values.
 (def xa-rt-emit-arena-exit-mv-onto (acc)
   (xa-asm acc
     (label "rt_arena_exit")
@@ -11237,6 +11489,7 @@
     (ret)
     (label "rt_ae_single")))
 
+;; Emit rt_arena_exit: pop arena frame, fast-reset r12 if clean and return value is outside arena, or evacuate return graph if inside.
 (def xa-rt-emit-arena-exit-onto (acc)
   (xa-asm acc
     xa-rt-emit-arena-exit-mv-onto
@@ -11300,6 +11553,7 @@
     (ret)
     xa-rt-emit-arena-evac-main-onto))
 
+;; Emit rt_ae_evac: trigger major GC if old space lacks room for worst-case arena evacuation, else enter Cheney evacuation.
 (def xa-rt-emit-arena-evac-main-onto (acc)
   (xa-asm acc
     (label "rt_ae_evac")
@@ -11345,6 +11599,7 @@
     xa-rt-epi-onto
     xa-rt-emit-arena-cheney-onto))
 
+;; Emit rt_ae_do_evac: BFS Cheney-scan evacuated return graph in old space, charge sandbox memory, dirty outer arena, and rewind r12.
 (def xa-rt-emit-arena-cheney-onto (acc)
   (xa-asm acc
     (label "rt_ae_do_evac")
@@ -11438,6 +11693,7 @@
     (call "rt_arena_do_reset")
     xa-rt-epi-onto))
 
+;; Assemble the scoped with-arena nursery-rewind and return-value evacuation runtime subsystem.
 (def xa-rt-emit-arena-onto (acc)
   (->> acc
     xa-rt-emit-gc-sync-arenas-onto
@@ -11448,6 +11704,7 @@
     xa-rt-emit-arena-evac-onto
     xa-rt-emit-arena-exit-onto))
 
+;; Top-level emitter assembling _start/CLI, syscalls, CPUID, perm/2-gen GC, arenas, symbols, strings, file/console I/O, parser, JIT, sandbox, profiler, and OS/Unix sockets.
 (def xa-rt-emit-gcio-all-onto (acc)
   (->> acc
     xa-rt-emit-start-cli-onto
@@ -11481,6 +11738,7 @@
     (or-ri 6 2048)
     (label (cat "rt_nbf_" (str flags)))))
 
+;; Clamp each streaming read-file chunk request to at most 64 KiB.
 (def xa-rt-rf-clamp (buf)
   (xa-asm buf
     (cmp-ri 2 65536)
@@ -11520,6 +11778,7 @@
     (cmp-ri 0 -4096)
     (jcc "a" "rt_init_oom")))
 
+;; Emit rt_init_oom: GS-free stderr OOM exit for failed thread/TLS startup mmaps, followed by rt_apply_tp.
 (def xa-rt-emit-init-oom-onto (acc)
   (xa-asm acc
     (label "rt_init_oom")
@@ -11543,6 +11802,7 @@
             ("mov-rm" 0 5 -168) ("or-ri" 0 32) ("mov-mr" 5 -168 0) ("label" "rt_pl_dm1")))
     acc))
 
+;; Shift the native reader's per-frame bare-dot history bits (bit 32->4->8 and bit 64 non-empty) as each item attaches.
 (def xa-rt-pl-flagupd (acc)
   (xa-rt-emit-insts-onto
     (quote (("mov-rm" 0 5 -168) ("mov-rr" 2 0) ("and-ri" 2 67) ("test-ri" 0 4) ("jcc" "e" "rt_pl_fu1") ("or-ri" 2 8)
@@ -11560,6 +11820,7 @@
         (xa-rt-data-cstr "rt_msg_pl_dang" "Dangling quote before ')'\n"
           (xa-rt-data-cstr "rt_msg_pl_uncl" "Unclosed '(' or '#(' or dangling quote\n" buf))))))
 
+;; Emit the five native reader fatal error trampolines matching xa-std-parse-* diagnostics.
 (def xa-rt-pl-errmsgs (acc)
   (xa-rt-emit-insts-onto
     (quote (("label" "rt_pl_err_ubar") ("lea-rip" 7 "rt_msg_pl_ubar") ("jmp" "rt_fatal")

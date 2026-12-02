@@ -13,12 +13,14 @@
   (data (Result ok err) (Ok (val ok)) (Err (msg err)))
   (struct (Box a) (val a))
 
+  ;; Extracts a positive Some payload or falls back to preserve the >= 0 refinement postcondition.
   (def unwrap-or ((opt (Option i64)) (fallback i64 (>= fallback 0))) -> (i64 (>= result 0))
     (match opt
       (None fallback)
       ((Some v) :when (> v 0) v)
       ((Some _) fallback)))
 
+  ;; Demonstrates nested Option/Result pattern matching with :when guards and a non-negative refinement.
   (def score-result ((opt (Option (Result i64 str)))) -> (i64 (>= result 0))
     (match opt
       (None 0)
@@ -29,9 +31,11 @@
 
 (import adt.core :as adt)
 
+;; Caps a refined positive integer at 100 while preserving the >= 0 postcondition.
 (def- clamp-pos ((x i64 (> x 0))) -> (i64 (>= result 0))
   (if (> x 100) 100 x))
 
+;; Populates a linear !map with "agent-<i>" -> #(i, i^2) entries using in-place !vec updates.
 (def- build-unique-index ((i i64) (n i64) (m !map)) -> !map
   (if (>= i n)
     m
@@ -41,11 +45,13 @@
            ((v2 !vec) (put v1 1 (* i i))))
       (build-unique-index (+ i 1) n (put m k v2)))))
 
+;; Increments every element in [i, n) of a linear !i32-vec in place via tail recursion.
 (def- bump-i32 ((iv !i32-vec) (i i64) (n i64)) -> !i32-vec
   (if (>= i n)
     iv
     (bump-i32 (put iv i (+ (at iv i) 1)) (+ i 1) n)))
 
+;; Exercises packed f32-vec, !i32-vec, and u8-vec SIMD primitives and collects their scalar results.
 (def- simd-summary ()
   (let* ((fv (f32-vec-from-list (list (f64 1) (f64 2) (f64 3) (f64 4))))
          (fv2 (f32-vec-scale fv (f64 2)))
@@ -58,10 +64,12 @@
          (usum (u8-vec-sum uv)))
     (list fdot isum uidx usum)))
 
+;; Returns map length along with the indexed id and square for key as multiple return values.
 (def- stats ((m map) (key str))
   (let (((v vec) (get m key)))
     (values (len m) (at v 0) (at v 1))))
 
+;; End-to-end pure v2 showcase combining qualified ADTs, with-arena linear maps, SIMD vecs, and bytes-*.
 (def demo ()
   (let* ((boxed (adt/make-box (clamp-pos 21)))
          (opt-hit (adt/Some (adt/Ok (adt/box-val boxed))))

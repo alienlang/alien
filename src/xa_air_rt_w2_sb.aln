@@ -72,11 +72,13 @@
 ;;; Stage-0 Helpers (xa-air-rt-w2s-*)
 ;;; ----------------------------------------------------------------------------
 
+;; Stage-0 tail-recursive reverse-prepend helper for assembling Wave 2 Sandbox routine lists.
 (def xa-air-rt-w2s-rev-prepend (xs acc)
   (if (null xs)
     acc
     (xa-air-rt-w2s-rev-prepend (cdr xs) (cons (car xs) acc))))
 
+;; Tail-recursively flattens reversed routine-group lists while preserving routine order.
 (def xa-air-rt-w2s-concat-rev (rev-lists acc)
   (if (null rev-lists)
     acc
@@ -87,6 +89,8 @@
 ;;; Public Export 1: Wave 2 Sandbox Static Data Forms
 ;;; ----------------------------------------------------------------------------
 
+;; Public export returning Wave 2 Sandbox static (data ...) forms: fuel/mem/stack/capability traps,
+;; isolated-sandbox diagnostics, worker exec flags, and ok/err result tags.
 (def xa-air-rt-w2s-data ()
   '(
     (data "rt_d_w2s_ok" "string" "ok")
@@ -135,6 +139,8 @@
 ;;; Group 1: Sandbox Guards, Error Traps, Lock Unwind & Memory Budget
 ;;; ----------------------------------------------------------------------------
 
+;; Returns Wave 2 Sandbox abort/unwind guards (lock cleanup, rt_fatal_str, rt_b_error),
+;; fuel/stack/memory-budget traps, capability checks, and sandbox-aware rt_alloc_slow.
 (def xa-air-rt-w2s-guard-routines ()
   '(
     ;; Release any runtime spinlocks/transient handles held by this thread on sandbox abort.
@@ -492,6 +498,8 @@
 ;;; Group 2: JIT Symbol Table, Export Lookup, Chunk Unpack & Call Helpers
 ;;; ----------------------------------------------------------------------------
 
+;; Returns Wave 2 Sandbox JIT export/symbol-table lookup, NUL-safe string builders,
+;; code-chunk unpacking, W^X mmap helpers, and monotonic timestamp utilities.
 (def xa-air-rt-w2s-jit-helpers ()
   '(
     (routine "rt_w2s_cstr_len" ((p i64)) -> (i64)
@@ -644,6 +652,8 @@
 ;;; Group 3: JIT Result Evacuation & JIT-Chain Cleanup (GC-Safe)
 ;;; ----------------------------------------------------------------------------
 
+;; Returns Wave 2 Sandbox GC-safe JIT result evacuation (cycle/sharing memoization, closure rejection)
+;; and JIT mapping-chain cleanup routines so sandbox results survive code unmapping.
 (def xa-air-rt-w2s-jev-routines ()
   '(
     (routine "rt_w2s_jev_charge" ((nbytes i64)) -> ()
@@ -1285,6 +1295,8 @@
 ;;; Group 4: Capability Parsing, W^X xa-jit-call, xa-jit-sandbox & Stats
 ;;; ----------------------------------------------------------------------------
 
+;; Returns Wave 2 Sandbox capability CSV parsing, W^X xa-jit-call, in-process xa-jit-sandbox
+;; execution, CLI JIT runner, and xa-jit-sandbox-stats reporting routines.
 (def xa-air-rt-w2s-sb-routines ()
   '(
     (routine "rt_sb_parse_cap_tok" ((buf i64) (n i64)) -> (i64)
@@ -1902,6 +1914,8 @@
 ;;; Group 5: Self-Contained Bounded Wire Codec for Isolated Sandbox IPC
 ;;; ----------------------------------------------------------------------------
 
+;; Returns Wave 2 Sandbox self-contained bounded binary IPC codec (encode/decode over cursor structs)
+;; used to serialize requests and replies across the isolated sandbox pipe.
 (def xa-air-rt-w2s-iso-codec-routines ()
   '(
     ;; Cursor struct at cur_ptr (16 bytes): +0 = cur (i64), +8 = end (i64)
@@ -2321,6 +2335,8 @@
 ;;; Group 6: Arch-Aware Seccomp BPF & Process-Isolated Sandbox
 ;;; ----------------------------------------------------------------------------
 
+;; Returns Wave 2 Sandbox arch-aware seccomp-BPF filter builder, timed pipe IPC,
+;; fork/exec xa-jit-sandbox-isolated, rlimit/prctl lockdown, and rt_sandbox_worker_main.
 (def xa-air-rt-w2s-iso-routines ()
   '(
     (routine "rt_w2s_emit_bpf_ins" ((buf_i64 i64) (idx i64) (code i64) (jt i64) (jf i64) (k i64)) -> ()
@@ -2907,6 +2923,7 @@
 ;;; Public Export 2: Wave 2 Sandbox Routine Forms
 ;;; ----------------------------------------------------------------------------
 
+;; Public export concatenating all Wave 2 Sandbox Alien-S v2 routine groups for AIR runtime assembly.
 (def xa-air-rt-w2s-routines ()
   (xa-air-rt-w2s-concat-rev
     (reverse

@@ -7,21 +7,27 @@
 
 (import macros)
 
+;; Increments a number by 1; used as a bare-symbol step in some-> demos.
 (def- inc (n) (+ n 1))
+;; Doubles a number; used as a bare-symbol step in -> and cond-> demos.
 (def- dbl (n) (* n 2))
 
+;; Returns the map value only when strictly positive, yielding nil otherwise to drive conditional macros.
 (def- lookup-pos (m key)
   (let ((v (get m key)))
     (if (and v (> v 0)) v nil)))
 
+;; Halves even integers and returns nil for odd ones to exercise nil-short-circuiting pipelines.
 (def- safe-half (n)
   (if (= (mod n 2) 0) (/ n 2) nil))
 
+;; Wraps positive numbers in (ok . n) and others in (err . msg) to exercise let-ok unwrapping.
 (def- parse-positive (n)
   (if (> n 0)
     (cons 'ok n)
     (cons 'err "non-positive")))
 
+;; Exercises all 12 standard macros from lib/macros.aln and returns a tagged summary list.
 (def demo ()
   (let* ((scores (map "alpha" 10 "beta" 0))
          (a (when (> 3 2) 10 11))

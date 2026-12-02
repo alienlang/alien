@@ -2,17 +2,21 @@
 ;;;                         OS/File/Unix Domain Sockets & Native S-exp Parser/Formatter
 ;;; Pure vanilla Stage-0 English32 ALIEN (xa-air-rt-w1s-* prefix, zero non-tail self-recursion)
 
+;; Classifies an ASCII byte as S-expression whitespace (2), delimiter (1), or atom byte (0).
 (def xa-air-rt-w1s-delim-code (b)
   (cond
     ((or (= b 32) (= b 9) (= b 10) (= b 13)) 2)
     ((or (= b 40) (= b 41) (= b 59) (= b 34) (= b 39) (= b 44) (= b 96)) 1)
     (t 0)))
 
+;; Builds the 256-byte parse-lisp delimiter classification LUT (rt_d_w1s_pl_delim) from 255 down to 0.
 (def xa-air-rt-w1s-delim-bytes-rev (b acc)
   (if (< b 0)
     acc
     (xa-air-rt-w1s-delim-bytes-rev (- b 1) (cons (xa-air-rt-w1s-delim-code b) acc))))
 
+;; Public export returning Wave 1 System static (data ...) forms: reader delimiter table,
+;; parser/formatter keyword strings, and arena/apply/OS/exec error messages.
 (def xa-air-rt-w1s-data ()
   (cons
     (list 'data "rt_d_w1s_pl_delim" "raw" (xa-air-rt-w1s-delim-bytes-rev 255 nil))
@@ -66,6 +70,8 @@
 ;;; Group 1: Closures, HOF, List Helpers & FBIP (Wave 1D-a)
 ;;; ============================================================================
 
+;; Returns Wave 1 System closure allocation, funcall/apply (with >1030-arg streaming fast paths),
+;; list helpers (c*r, member, assoc), and FBIP in-place reverse/vec-set routines.
 (def xa-air-rt-w1s-hof-routines ()
   '(
     (routine "rt_alloc_clo" ((fn_ptr i64) (arity i64) (nenv i64) (self_val val)) -> (val)
@@ -313,6 +319,8 @@
 ;;; (All GC & write-barrier internals use strictly i64/ptr/b1 + noguard!)
 ;;; ============================================================================
 
+;; Returns Wave 1 System 2-generation copying GC, remembered-set write barrier, scoped arena
+;; enter/evacuate/exit, weak-future/shared-bin sweeping, const freezing, and startup/CLI routines.
 (def xa-air-rt-w1s-gc-arena-routines ()
   '(
     (routine "rt_err_arena_depth" () -> ()
@@ -1566,6 +1574,8 @@
 ;;; Group 3: Files, OS Syscalls & Process Exec (Wave 1G-a)
 ;;; ============================================================================
 
+;; Returns Wave 1 System capability-checked file I/O, mmap-file, ELF chunk output,
+;; filesystem syscalls (stat/mkdir/rename/unlink/readdir), and path-restricted sys-exec routines.
 (def xa-air-rt-w1s-os-io-routines ()
   '(
     (routine "rt_w1s_io_err" () -> ()
@@ -2334,6 +2344,8 @@
 ;;; Group 4: Unix Domain Sockets (8 Public Builtins + FD Registry)
 ;;; ============================================================================
 
+;; Returns Wave 1 System Unix domain socket builtins (listen/connect/accept/read-line/write/close)
+;; with a lock-protected FD table, capability checks, and ppoll-based bounded timeouts.
 (def xa-air-rt-w1s-unix-routines ()
   '(
     (routine "rt_w1s_ux_sb_chk" () -> ()
@@ -2742,6 +2754,8 @@
 ;;; Group 5: Native S-Expression Parser & 88-Column Program Formatter (Wave 1G-b)
 ;;; ============================================================================
 
+;; Returns Wave 1 System native parse-lisp reader (|...| symbols, dotted pairs, #(...) vectors)
+;; and 88-column format-program S-expression pretty-printer routines.
 (def xa-air-rt-w1s-lisp-io-routines ()
   '(
     (routine "rt_w1s_str_join_rev" ((rchunks val)) -> (val)
@@ -3323,6 +3337,8 @@
         (tailcall "rt_w1s_str_join_rev" acc)))
    ))
 
+;; Returns Wave 1 System CLI entry helpers for loading file/source arguments and emitting
+;; formatted S-exp, raw string, binary ELF, or hex-decoded ELF outputs.
 (def xa-air-rt-w1s-cli-routines ()
   '(
     (routine "rt_cli_file_arg" ((path_cstr i64)) -> (val)
@@ -3395,6 +3411,7 @@
           (call-void "rt_write_cstr" 1 (data "rt_d_nl")))))
    ))
 
+;; Public export concatenating all Wave 1 System Alien-S v2 routine groups for AIR runtime assembly.
 (def xa-air-rt-w1s-routines ()
   (append (xa-air-rt-w1s-hof-routines)
           (xa-air-rt-w1s-gc-arena-routines)

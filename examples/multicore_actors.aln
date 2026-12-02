@@ -7,16 +7,20 @@
   (EchoReply (nbytes i64) (b0 i64) (buf str) (f32s f32-vec) (u8s u8-vec)))
 
 ;; Pure 0-tag compute helpers
+;; Tail-recursive Fibonacci accumulator run concurrently across OS-thread worker actors.
 (def- fib ((n i64) (a i64) (b i64)) -> i64
   (if (<= n 0) a (fib (- n 1) b (+ a b))))
 
+;; Repeatedly self-concatenates a string k times to construct the 1 MiB zero-copy binary payload.
 (def- dbl-str ((s str) (k i64)) -> str
   (if (<= k 0) s (dbl-str (cat s s) (- k 1))))
 
 ;; Actor shell functions (!actors)
+;; Actor entry point that computes fib(n) on its own thread and sends WorkResult to parent.
 (def- worker ((parent pid) (id i64) (n i64)) !actors
   (send parent (WorkResult id (fib n 0 1))))
 
+;; Selectively receives k positive-id WorkResult messages into a sum, erroring on a 5-second timeout.
 (def- collect-results ((k i64) (acc i64)) -> i64 !actors
   (if (<= k 0)
     acc
@@ -26,6 +30,7 @@
       ((:after 5000)
        (error "Timed out waiting for actor worker result")))))
 
+;; Receives a BinBatch and echoes its byte length, first byte, and handles back without copying buffers.
 (def- echo-bin ((parent pid)) !actors
   (recv-match
     ((BinBatch b fv uv)
@@ -33,6 +38,7 @@
     ((:after 5000)
      (error "Timed out waiting for BinBatch"))))
 
+;; Awaits a non-empty EchoReply (5-second timeout) and unpacks its fields for identity and sum checks.
 (def- recv-echo () !actors
   (recv-match
     ((EchoReply nb b0 buf fv uv) :when (> nb 0)
@@ -40,6 +46,7 @@
     ((:after 5000)
      (error "Timed out waiting for EchoReply"))))
 
+;; Runs 4 parallel Fibonacci workers and a 2-actor zero-copy 1 MiB SHARED_BIN + SIMD fan-out check.
 (def demo () !actors
   (let* ((me (self))
          (_p1 (spawn worker (list me 1 30)))

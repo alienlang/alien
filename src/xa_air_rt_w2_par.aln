@@ -100,20 +100,24 @@
 ;;; Stage-0 Pure Helpers
 ;;; ----------------------------------------------------------------------------
 
+;; Stage-0 tail-recursive reverse-prepend helper used to flatten Wave 2 Parallel routine lists.
 (def xa-air-rt-w2p-rev-prepend (rxs acc)
   (if (null rxs)
     acc
     (xa-air-rt-w2p-rev-prepend (cdr rxs) (cons (car rxs) acc))))
 
+;; Stage-0 tail-recursive list append preserving element order without stack growth.
 (def xa-air-rt-w2p-append (xs ys)
   (xa-air-rt-w2p-rev-prepend (reverse xs) ys))
 
+;; Tail-recursively folds a list of routine groups into a single reversed accumulator.
 (def xa-air-rt-w2p-concat-rev (groups acc)
   (if (null groups)
     acc
     (xa-air-rt-w2p-concat-rev (cdr groups)
       (xa-air-rt-w2p-rev-prepend (car groups) acc))))
 
+;; Flattens Wave 2 Parallel routine-group lists in declaration order.
 (def xa-air-rt-w2p-concat (groups)
   (reverse (xa-air-rt-w2p-concat-rev groups nil)))
 
@@ -121,6 +125,8 @@
 ;;; Public Export 1: Wave 2 Static Data Forms
 ;;; ----------------------------------------------------------------------------
 
+;; Public export returning Wave 2 Parallel static (data ...) forms: actor/future/network errors,
+;; monitor/result symbols, ALNODE02 handshake tags, and /proc or /sys paths.
 (def xa-air-rt-w2p-data ()
   '(
     (data "rt_d_w2p_msg_not_pid" "string" "Expected pid\n")
@@ -160,6 +166,8 @@
 ;;; Group 1: Locks, Perm Allocator, Thread TC, Symbol Multicore & Wire Codec
 ;;; ----------------------------------------------------------------------------
 
+;; Returns Wave 2 Parallel TTAS spinlocks, permanent allocator, multicore symbol interning,
+;; per-thread TC/dead-thread reaping, shared-bin lifecycle, and cross-heap wire codec routines.
 (def xa-air-rt-w2p-lock-codec-routines ()
   '(
     ;; Acquire/release safe spinlock (TTAS + SC CAS + spin-hint + store-rel)
@@ -1725,6 +1733,8 @@
 ;;; Group 2: Work-Steal Thread Pool, Futures & Parallel Combinators (Wave 2A)
 ;;; ----------------------------------------------------------------------------
 
+;; Returns Wave 2 Parallel work-stealing thread pool, task/future execution with catch barriers,
+;; parallel combinators (pmap, pmap-vec, pfold, par-run), and future/force routines.
 (def xa-air-rt-w2p-pool-routines ()
   '(
     ;; Catch-barrier wrapper for inline task closures on caller threads
@@ -3324,6 +3334,8 @@
 ;;; Group 3: Actors, Mailboxes, Capture Freezing & Monitors (Wave 2B)
 ;;; ----------------------------------------------------------------------------
 
+;; Returns Wave 2 Parallel actor PID/mailbox/stash primitives, cell-free capture freezing,
+;; spawn/send/recv/recv-timeout, and actor exit monitor notification routines.
 (def xa-air-rt-w2p-actor-routines ()
   '(
     ;; Monitor 16B node freelist [watcher_id, next]
@@ -4147,6 +4159,8 @@
 ;;; Group 4: Distributed TCP, Cookie Auth (ALNODE02) & Wire Security (Wave 2B)
 ;;; ----------------------------------------------------------------------------
 
+;; Returns Wave 2 Parallel distributed TCP actor transport: node-listen, node-connect,
+;; ALIEN_NODE_COOKIE ALNODE02 HMAC-SHA256 mutual auth handshake, and framed wire dispatch.
 (def xa-air-rt-w2p-tcp-routines ()
   '(
     ;; Environment lookup in rt_cli_envp (returns ptr, len; 0,0 if absent)
@@ -4981,6 +4995,7 @@
 ;;; Public Export 2: Wave 2 Routines List
 ;;; ----------------------------------------------------------------------------
 
+;; Public export concatenating all Wave 2 Parallel Alien-S v2 routine groups for AIR runtime assembly.
 (def xa-air-rt-w2p-routines ()
   (xa-air-rt-w2p-concat
     (list (xa-air-rt-w2p-lock-codec-routines)

@@ -1,10 +1,13 @@
 ;;; xa_stdlib.aln -- 100% tail-recursive Lisp parser, recursive format-sexp & 88-column format-program
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
 
+;; Derives a literal "(" without embedding raw unbalanced parens in Stage-0 source strings.
 (def xa-std-lparen () (string-ref (format-sexp (list 1)) 0))
 
+;; Derives a literal ")" without embedding raw unbalanced parens in Stage-0 source strings.
 (def xa-std-rparen () (string-ref (format-sexp (list 1)) 2))
 
+;; Merges adjacent string pairs in one pass for O(N log N) balanced-tree string concatenation.
 (def xa-std-join-pass (xs acc)
   (cond
     ((null xs) (reverse acc))
@@ -13,31 +16,38 @@
      (let ((m (cat (car xs) (nth 1 xs))))
        (xa-std-join-pass (cdr (cdr xs)) (cons m acc))))))
 
+;; Repeatedly pairs and concatenates string chunks into one string without quadratic copying.
 (def xa-std-join-chunks (xs)
   (cond
     ((null xs) "")
     ((null (cdr xs)) (car xs))
     (t (xa-std-join-chunks (xa-std-join-pass xs nil)))))
 
+;; Reverses an accumulated chunk list and joins it via balanced-tree concatenation.
 (def xa-std-join-rev (rxs) (xa-std-join-chunks (reverse rxs)))
 
+;; Builds an indentation string in 8-space chunks then single spaces to minimize conses.
 (def xa-std-spaces-loop (n acc)
   (cond
     ((<= n 0) (xa-std-join-rev acc))
     ((>= n 8) (xa-std-spaces-loop (- n 8) (cons "        " acc)))
     (t (xa-std-spaces-loop (- n 1) (cons " " acc)))))
 
+;; Returns a string of n ASCII spaces for pretty-printer indentation.
 (def xa-std-spaces (n) (xa-std-spaces-loop n nil))
 
+;; Tail-recursively counts list elements for pretty-printer arity dispatch.
 (def xa-std-list-len-loop (xs acc)
   (if (null xs) acc (xa-std-list-len-loop (cdr xs) (+ acc 1))))
 
+;; Checks whether a value is nil-terminated so dotted pairs are formatted flat instead of as special forms.
 (def xa-std-proper-list-p (v)
   (cond
     ((null v) t)
     ((pairp v) (xa-std-proper-list-p (cdr v)))
     (t nil)))
 
+;; Maps backslash, quote, newline, tab, and CR byte codes to Lisp string escapes; passes others through.
 (def xa-std-esc-char (cc ch)
   (cond
     ((equal cc 92) "\\\\")
@@ -47,6 +57,7 @@
     ((equal cc 13) "\\r")
     (t ch)))
 
+;; Scans ahead to the next byte needing string escaping so plain runs can be sliced verbatim.
 (def xa-std-esc-run (s idx lim)
   (if (>= idx lim)
     idx
@@ -59,6 +70,7 @@
         idx
         (xa-std-esc-run s (+ idx 1) lim)))))
 
+;; Alternates raw string slices with escaped characters and appends the closing quote at lim.
 (def xa-std-esc-loop (s idx lim acc)
   (let* ((e (xa-std-esc-run s idx lim))
          (acc2 (if (> e idx) (cons (sub s idx e) acc) acc)))
@@ -66,8 +78,10 @@
       (xa-std-join-rev (cons "\"" acc2))
       (xa-std-esc-loop s (+ e 1) lim (cons (xa-std-esc-char (char-code-at s e) (sub s e (+ e 1))) acc2)))))
 
+;; Formats a string as a double-quoted, backslash-escaped Lisp literal.
 (def xa-std-escape-str (s) (xa-std-esc-loop s 0 (len s) (list "\"")))
 
+;; Recognizes 2-element (quote x) lists so the formatter prints them concisely as 'x.
 (def xa-std-is-quote-form (v)
   (if (null (pairp v))
     nil
@@ -76,9 +90,11 @@
         nil
         (let ((tl (cdr v))) (if (null (pairp tl)) nil (null (cdr tl))))))))
 
+;; Splits a proper or improper list into (reversed-elements . final-tail) iteratively.
 (def xa-std-collect-list (cur acc)
   (if (pairp cur) (xa-std-collect-list (cdr cur) (cons (car cur) acc)) (cons acc cur)))
 
+;; Pushes reversed list elements interleaved with spaces onto the formatter worklist so they emit in order.
 (def xa-std-push-rev-elems (relems stk)
   (if (null relems)
     stk
@@ -89,6 +105,7 @@
         s1
         (let ((s2 (cons (cons 0 " ") s1))) (xa-std-push-rev-elems nxt s2))))))
 
+;; Formats a cons cell as 'x for quote forms or schedules its parenthesized/dotted elements on the worklist.
 (def xa-std-fmt-pair (item stk out lp rp)
   (if (xa-std-is-quote-form item)
     (xa-std-fmt-loop (cons (cons 1 (nth 1 item)) stk) (cons "'" out) lp rp)
@@ -100,9 +117,12 @@
            (s3 (xa-std-push-rev-elems relems s2)))
       (xa-std-fmt-loop s3 (cons lp out) lp rp))))
 
+;; Pushes " . " and a non-nil dotted tail onto the formatter worklist before the closing paren.
 (def xa-std-fmt-pair-tail (tail stk)
   (if (null tail) stk (let ((s1 (cons (cons 1 tail) stk))) (cons (cons 0 " . ") s1))))
 
+;; Iterative stack machine (tag 0 = raw text, tag 1 = datum) that formats nested S-expressions
+;; without call-stack recursion, delegating unknown runtime handles to builtin format-sexp.
 (def xa-std-fmt-loop (stk out lp rp)
   (if (null stk)
     (xa-std-join-rev out)
@@ -121,12 +141,14 @@
         ((pairp item) (xa-std-fmt-pair item rem out lp rp))
         (t (xa-std-fmt-loop rem (cons (format-sexp item) out) lp rp))))))
 
+;; Tail-recursive single-line S-expression serializer safe on arbitrarily deep structures.
 (def xa-std-format-sexp (val)
   (let* ((lp (xa-std-lparen))
          (rp (xa-std-rparen))
          (job (cons 1 val)))
     (xa-std-fmt-loop (list job) nil lp rp)))
 
+;; Pushes reversed subforms onto the pretty-printer stack with a shared column indent and separator.
 (def xa-std-push-pretty-rev (ritems ind sep stk)
   (if (null ritems)
     stk
@@ -136,6 +158,7 @@
         (cons (list 0 sep 0))
         (xa-std-push-pretty-rev (cdr ritems) ind sep)))))
 
+;; Joins single-line representations of a defun body with spaces to test whether it fits in 88 columns.
 (def xa-std-fmt-defun-flat (xs acc)
   (if (null xs)
     (xa-std-join-rev acc)
@@ -145,6 +168,7 @@
         (xa-std-join-rev (cons s acc))
         (xa-std-fmt-defun-flat nxt (cons " " (cons s acc)))))))
 
+;; Formats (defun ...) flat when within 88 columns, otherwise breaks body forms at ind + 2.
 (def xa-std-pr-defun (val ind stk out lp rp)
   (let* ((nm (xa-std-format-sexp (nth 1 val)))
          (ps (nth 2 val))
@@ -162,9 +186,11 @@
              (s2 (xa-std-push-pretty-rev (reverse body) nind pad s1)))
         (xa-std-pr-loop s2 (cons hdr out) lp rp)))))
 
+;; Formats a defun parameter list as () when empty instead of nil.
 (def xa-std-pr-params (ps lp rp)
   (if (null ps) (cat lp rp) (xa-std-format-sexp ps)))
 
+;; Multi-line layout for let aligning bindings at ind + 6 and body forms at ind + 2.
 (def xa-std-pr-let (val ind stk out lp rp)
   (let* ((bnds (nth 1 val))
          (body (cdr (cdr val)))
@@ -180,6 +206,7 @@
          (open (cat lp (cat "let " lp))))
     (xa-std-pr-loop s5 (cons open out) lp rp)))
 
+;; Multi-line layout for if placing the test at ind + 4 and then/else branches at ind + 2.
 (def xa-std-pr-if (val ind stk out lp rp)
   (let* ((tst (nth 1 val))
          (thn (nth 2 val))
@@ -193,11 +220,13 @@
          (open (cat lp "if ")))
     (xa-std-pr-loop s5 (cons open out) lp rp)))
 
+;; Pushes the optional else branch of an if form onto the pretty-printer worklist when present.
 (def xa-std-pr-if-alt (r3 ind pad stk)
   (if (null r3)
     stk
     (let ((s1 (cons (list 1 (car r3) ind) stk))) (cons (list 0 pad 0) s1))))
 
+;; Generic multi-line layout placing each argument of a head form (progn/list/and/or/catch-return) at ind + 2.
 (def xa-std-pr-block (name items ind stk out lp rp)
   (let* ((nind (+ ind 2))
          (pad (cat "\n" (xa-std-spaces nind)))
@@ -206,6 +235,7 @@
          (open (cat lp name)))
     (xa-std-pr-loop s2 (cons open out) lp rp)))
 
+;; Multi-line layout for while keeping the condition inline at ind + 7 and indenting body forms at ind + 2.
 (def xa-std-pr-while (val ind stk out lp rp)
   (let* ((cond (nth 1 val))
          (body (cdr (cdr val)))
@@ -217,6 +247,7 @@
          (open (cat lp "while ")))
     (xa-std-pr-loop s3 (cons open out) lp rp)))
 
+;; Chooses between 88-column single-line output and form-specific multi-line layouts.
 (def xa-std-pr-dispatch (val ind stk out lp rp)
   (let* ((hd (car val))
          (n (xa-std-list-len-loop val 0)))
@@ -246,6 +277,7 @@
            (xa-std-pr-block "or" (cdr val) ind stk out lp rp))
           (t (xa-std-pr-loop stk (cons flat out) lp rp)))))))
 
+;; Iterative worklist driver (tag 0 = raw text, tag 1 = form + indent) for 88-column pretty-printing.
 (def xa-std-pr-loop (stk out lp rp)
   (if (null stk)
     (xa-std-join-rev out)
@@ -262,6 +294,7 @@
          (xa-std-pr-loop rem (cons (xa-std-format-sexp val) out) lp rp))
         (t (xa-std-pr-dispatch val ind rem out lp rp))))))
 
+;; Pretty-prints top-level forms separated by blank lines with a single trailing newline.
 (def xa-std-format-prog-loop (forms acc lp rp)
   (if (null forms)
     (xa-std-join-rev (cons "\n" acc))
@@ -272,6 +305,7 @@
         (xa-std-format-prog-loop nxt (cons fstr acc) lp rp)
         (xa-std-format-prog-loop nxt (cons "\n\n" (cons fstr acc)) lp rp)))))
 
+;; Formats a list of top-level forms into an 88-column program string, or "" when empty.
 (def xa-std-format-program (forms)
   (if (null forms)
     ""
@@ -279,26 +313,31 @@
            (rp (xa-std-rparen)))
       (xa-std-format-prog-loop forms nil lp rp))))
 
+;; Recognizes ASCII whitespace bytes (space, tab, LF, CR) for the Lisp tokenizer.
 (def xa-std-is-ws (cc)
   (or (equal cc 32) (equal cc 9) (equal cc 10) (equal cc 13)))
 
+;; Recognizes bytes that terminate an unquoted atom (whitespace, parens, ';', quotes, ',', '`').
 (def xa-std-is-delim (cc)
   (if (xa-std-is-ws cc)
     t
     (or (equal cc 40) (equal cc 41) (equal cc 59) (equal cc 34) (equal cc 39) (equal cc 44) (equal cc 96))))
 
+;; Advances past a ';' line comment up to (without consuming) the terminating LF or EOF.
 (def xa-std-skip-comment (s idx n)
   (if (>= idx n)
     idx
     (let ((cc (char-code (string-ref s idx))))
       (if (equal cc 10) idx (xa-std-skip-comment s (+ idx 1) n)))))
 
+;; Scans forward to the next delimiter or EOF to bound an unquoted atom token.
 (def xa-std-scan-atom (s idx n)
   (if (>= idx n)
     idx
     (let ((cc (char-code (string-ref s idx))))
       (if (xa-std-is-delim cc) idx (xa-std-scan-atom s (+ idx 1) n)))))
 
+;; Decodes single-character escape codes (n, t, r, ", \), passing unrecognized escaped chars literally.
 (def xa-std-unesc (ch)
   (cond
     ((equal ch "n") "\n")
@@ -308,12 +347,14 @@
     ((equal ch "\\") "\\")
     (t ch)))
 
+;; Scans a string or |symbol| body up to its closing delimiter or backslash so plain spans slice in bulk.
 (def xa-std-scan-run (s idx n term)
   (if (>= idx n)
     idx
     (let ((cc (char-code-at s idx)))
       (if (or (equal cc term) (equal cc 92)) idx (xa-std-scan-run s (+ idx 1) n term)))))
 
+;; Scans a delimited string (34) or |symbol| (124) into (next-idx . text), erroring if unterminated.
 (def xa-std-scan-str (s idx n acc term)
   (let* ((e (xa-std-scan-run s idx n term))
          (acc2 (if (> e idx) (cons (sub s idx e) acc) acc)))
@@ -325,11 +366,13 @@
       ((equal (char-code-at s e) term) (cons (+ e 1) (xa-std-join-rev acc2)))
       (t (xa-std-scan-str-esc s e n acc2 term)))))
 
+;; Consumes one backslash-escaped character inside a string or |symbol| and resumes scanning.
 (def xa-std-scan-str-esc (s idx n acc term)
   (let* ((nxtch (string-ref s (+ idx 1)))
          (rep (xa-std-unesc nxtch)))
     (xa-std-scan-str s (+ idx 2) n (cons rep acc) term)))
 
+;; Tail-recursive lexer emitting (kind . val) tokens: 1=(, 2=), 3=quote prefix, 4=str, 5=atom, 6=#(, 7=|sym|.
 (def xa-std-tok-loop (s idx n acc)
   (if (>= idx n)
     (reverse acc)
@@ -360,9 +403,11 @@
                 (atm (sub s idx end)))
            (xa-std-tok-loop s end n (cons (cons 5 atm) acc))))))))
 
+;; Skips a ';' comment line and tail-calls back into the tokenizer loop.
 (def xa-std-tok-comment (s idx n acc)
   (let ((endc (xa-std-skip-comment s idx n))) (xa-std-tok-loop s endc n acc)))
 
+;; Reads a double-quoted string literal into a kind-4 token and resumes tokenization.
 (def xa-std-tok-str (s idx n acc)
   (let* ((res (xa-std-scan-str s idx n nil 34))
          (nidx (car res))
@@ -376,12 +421,14 @@
          (sv (cdr res)))
     (xa-std-tok-loop s nidx n (cons (cons 7 sv) acc))))
 
+;; Checks that every byte in [idx, n) is an ASCII decimal digit '0'..'9'.
 (def xa-std-all-digits (s idx n)
   (if (>= idx n)
     t
     (let ((cc (char-code (string-ref s idx))))
       (if (or (< cc 48) (> cc 57)) nil (xa-std-all-digits s (+ idx 1) n)))))
 
+;; Recognizes base-10 integer literals (optional leading '-' followed by one or more digits).
 (def xa-std-is-int-str (s)
   (let ((n (len s)))
     (if (equal n 0)
@@ -395,6 +442,7 @@
 ;; An atom token is an f64 literal iff it is  [+-]? DIGITS ( "." DIGITS )? ( [eE] [+-]? DIGITS )?  with at least one of
 ;; the fraction / the exponent present and nothing left over (1.5  -0.5  1e5  1.0e+22  2E-3).  "1." ".5" "1e" "e5"
 ;; "1.2.3" "0x1f" "a.b" "1/2" stay symbols; inf / nan have no literal.  Value: xa-std-f64-parse (correctly rounded).
+;; Validates an optional [eE][+-]?DIGITS exponent suffix, returning -1 if malformed or i unchanged if absent.
 (def xa-std-fl-exp-end (s i n)
   (if (and (< i n) (or (equal (char-code-at s i) 101) (equal (char-code-at s i) 69)))
     (let* ((j (if (and (< (+ i 1) n) (or (equal (char-code-at s (+ i 1)) 45) (equal (char-code-at s (+ i 1)) 43))) (+ i 2) (+ i 1)))
@@ -402,6 +450,7 @@
       (if (equal k j) -1 k))
     i))
 
+;; Tests whether an atom matches the exact f64 literal grammar (digits with fraction and/or exponent).
 (def xa-std-fl-lit-p (s)
   (let* ((n (len s))
          (c0 (if (> n 0) (char-code-at s 0) 0))
@@ -416,6 +465,7 @@
           (let ((e3 (xa-std-fl-exp-end s e2 n)))
             (and (equal e3 n) (or dot (> e3 e2)))))))))
 
+;; Converts an atom token into nil, t, integer, f64, the bare '.' dot sentinel, or an interned symbol.
 (def xa-std-parse-atom (s)
   (let ((low (string-downcase s)))
     (cond
@@ -426,6 +476,7 @@
       ((equal s ".") (xa-std-dot-marker))
       (t (sym s)))))
 
+;; Wraps a datum in accumulated reader-prefix symbols (quote/quasiquote/unquote*) from innermost out.
 (def xa-std-wrap-quotes (val pfxs)
   (if (null pfxs) val (xa-std-wrap-quotes (list (car pfxs) val) (cdr pfxs))))
 
@@ -434,35 +485,44 @@
 ;; |.| and (quote .) are ordinary symbols and never mark a dot.
 (def xa-std-dot-marker () (f64/ (f64 0) (f64 0)))
 
+;; Identifies the NaN dotted-pair sentinel via x != x (unique because NaN has no reader literal).
 (def xa-std-dot-p (x) (if (f64p x) (not (f64= x x)) nil))
 
+;; Restores a dotted-pair sentinel to the ordinary symbol '. when not acting as a cons separator.
 (def xa-std-undot (x) (if (xa-std-dot-p x) '. x))
 
+;; Reverses accumulated frame elements into forward order while turning any stray dot sentinels into '.
 (def xa-std-fix-dots (ritems acc)
   (if (null ritems) acc (xa-std-fix-dots (cdr ritems) (cons (xa-std-undot (car ritems)) acc))))
 
+;; Folds reversed head items onto an explicit dotted tail while normalizing any stray dot sentinels.
 (def xa-std-build-list-rev (ritems acc)
   (if (null ritems) acc (xa-std-build-list-rev (cdr ritems) (cons (xa-std-undot (car ritems)) acc))))
 
+;; Checks whether a reversed frame has >= 3 items with a bare dot sentinel in penultimate position.
 (def xa-std-dot-penult-p (ritems)
   (and (pairp ritems)
     (pairp (cdr ritems))
     (pairp (cdr (cdr ritems)))
     (xa-std-dot-p (nth 1 ritems))))
 
+;; Closes a (...) frame into a dotted pair list when penultimate is a bare dot, else a proper list.
 (def xa-std-close-list (ritems)
   (if (xa-std-dot-penult-p ritems)
     (xa-std-build-list-rev (cdr (cdr ritems)) (xa-std-undot (car ritems)))
     (xa-std-fix-dots ritems nil)))
 
+;; Closes a #(...) frame into a vector, rejecting dotted-pair syntax inside vector literals.
 (def xa-std-close-vec (ritems)
   (if (xa-std-dot-penult-p ritems)
     (error "Dotted pair syntax not allowed inside vector literal")
     (apply vec (xa-std-fix-dots ritems nil))))
 
+;; Dispatches closing of a completed delimiter frame to vector (fkind 2) or list construction.
 (def xa-std-close-frame (fkind ritems)
   (if (equal fkind 2) (xa-std-close-vec ritems) (xa-std-close-list ritems)))
 
+;; Applies pending quote prefixes (neutralizing a quoted dot), pushes the datum onto the top frame, and clears quotes.
 (def xa-std-attach (val stk kstk qstk toks)
   (let* ((qc (car qstk))
          (w (xa-std-wrap-quotes (if (null qc) val (xa-std-undot val)) qc))
@@ -470,11 +530,13 @@
          (nqstk (cons nil (cdr qstk))))
     (xa-std-parse-loop toks nstk kstk nqstk)))
 
+;; Finalizes parsing at EOF, erroring on unclosed delimiters or dangling quotes and returning top-level forms.
 (def xa-std-parse-end (stk qstk)
   (if (or (pairp (cdr stk)) (not (null (car qstk))))
     (error "Unclosed '(' or '#(' or dangling quote")
     (xa-std-fix-dots (car stk) nil)))
 
+;; Iterative shift-reduce parser tracking nested frames (stk), frame kinds (kstk), and quote stacks (qstk).
 (def xa-std-parse-loop (toks stk kstk qstk)
   (if (null toks)
     (xa-std-parse-end stk qstk)
@@ -496,6 +558,7 @@
          (let ((atom (xa-std-parse-atom val)))
            (xa-std-attach atom stk kstk qstk rem)))))))
 
+;; Closes the innermost list/vector frame on ')', erroring on unmatched ')' or dangling quote prefixes.
 (def xa-std-parse-rparen (rem stk kstk qstk)
   (cond
     ((null (cdr stk)) (error "Unexpected ')'"))
@@ -504,6 +567,7 @@
      (let ((closed (xa-std-close-frame (car kstk) (car stk))))
        (xa-std-attach closed (cdr stk) (cdr kstk) (cdr qstk) rem)))))
 
+;; Tail-recursive Lisp reader entry point lexing and parsing source text into a list of S-expressions.
 (def xa-std-parse-lisp (src)
   (let ((toks (xa-std-tok-loop src 0 (string-length src) nil)))
     (xa-std-parse-loop toks (list nil) (list 0) (list nil))))
@@ -512,6 +576,7 @@
 ;; A plain symbol prints as its name. A name that is empty, "nil", integer-like (xa-std-is-int-str), float-like (xa-std-fl-lit-p), ".",
 ;; starts with "#", or contains whitespace / ( ) ; ' " ` , | \ prints as |name| with "|" and "\" escaped
 ;; as \| and \\ (every other byte raw). Both readers read |...| (at the start of a token) as that symbol.
+;; Tests whether a byte code cannot appear unescaped in a bare symbol (whitespace, delimiters, '|', '\').
 (def xa-std-sym-bad-char (cc)
   (or (equal cc 32)
     (equal cc 9)
@@ -527,12 +592,14 @@
     (equal cc 124)
     (equal cc 92)))
 
+;; Scans a symbol's bytes to detect any character that forces |...| bar-quoting.
 (def xa-std-sym-scan (s i n)
   (cond
     ((>= i n) nil)
     ((xa-std-sym-bad-char (char-code-at s i)) t)
     (t (xa-std-sym-scan s (+ i 1) n))))
 
+;; Decides whether a symbol must print with |...| so parse-lisp reads it back as the same symbol.
 (def xa-std-sym-needs-bar (s)
   (let ((n (len s)))
     (cond
@@ -544,12 +611,14 @@
       ((xa-std-fl-lit-p s) t)
       (t (xa-std-sym-scan s 0 n)))))
 
+;; Scans ahead inside a bar-quoted symbol name to the next '|' or '\' requiring a backslash escape.
 (def xa-std-sym-bar-run (s i n)
   (if (>= i n)
     i
     (let ((cc (char-code-at s i)))
       (if (or (equal cc 124) (equal cc 92)) i (xa-std-sym-bar-run s (+ i 1) n)))))
 
+;; Wraps a symbol name in |...| while escaping only '|' and '\' and slicing plain spans verbatim.
 (def xa-std-sym-bar-esc (s i n acc)
   (let* ((e (xa-std-sym-bar-run s i n))
          (acc2 (if (> e i) (cons (sub s i e) acc) acc)))
@@ -557,33 +626,40 @@
       (xa-std-join-rev (cons "|" acc2))
       (xa-std-sym-bar-esc s (+ e 1) n (cons (if (equal (char-code-at s e) 124) "\\|" "\\\\") acc2)))))
 
+;; Returns a symbol's round-trip-safe printed form, bar-quoting only when plain syntax would misparse.
 (def xa-std-sym-repr (s)
   (if (xa-std-sym-needs-bar s) (xa-std-sym-bar-esc s 0 (len s) (list "|")) s))
 
 ;; ---- exact big-integer helper for the f64 parser fallback (f64 -> text is native: Ryu in the runtime, rt_ryu) ----
+;; Tail-recursive exponentiation by squaring for exact BigInt powers of 2 and 10.
 (def xa-std-pow (b n acc)
   (cond
     ((<= n 0) acc)
     ((equal (mod n 2) 1) (xa-std-pow (* b b) (/ n 2) (* acc b)))
     (t (xa-std-pow (* b b) (/ n 2) acc))))
 
+;; Returns exact 2^64 as an f64 for 64-bit exponent steps in xa-std-f64-ldexp.
 (def xa-std-f-two64 () (f64* (f64 4294967296) (f64 4294967296)))
 
 ;; ---- string -> f64, correctly rounded (nearest, ties to even): the exact fallback of the f64 parser. The runtime's fast
 ;; path handles <= 15 digits with |exponent| <= 22; everything else goes to the native Eisel-Lemire (rt_el_scan), which
 ;; hands the rare undecided cases (subnormals, values within rounding distance of a halfway point) here through the
 ;; hook xfn___xa_f64_parse ----
+;; Computes the bit-length of a positive integer one bit at a time once below 2^64.
 (def xa-std-bitlen-lo (n acc)
   (if (< n 1) acc (xa-std-bitlen-lo (/ n 2) (+ acc 1))))
 
+;; Computes exact BigInt bit-length in 64-bit chunks before falling through to xa-std-bitlen-lo.
 (def xa-std-bitlen (n acc p64)
   (if (>= n p64) (xa-std-bitlen (/ n p64) (+ acc 64) p64) (xa-std-bitlen-lo n acc)))
 
+;; Scales an exact ratio (num/den) by 2^k, shifting numerator for k >= 0 or denominator for k < 0.
 (def xa-std-nd-scaled (num den k)
   (if (>= k 0)
     (cons (* num (xa-std-pow 2 k 1)) den)
     (cons num (* den (xa-std-pow 2 (- 0 k) 1)))))
 
+;; Multiplies an f64 by 2^(-k) using exact power-of-two steps (2^64 and 2) without introducing rounding error.
 (def xa-std-f64-ldexp (x k)
   (cond
     ((>= k 64) (xa-std-f64-ldexp (f64/ x (xa-std-f-two64)) (- k 64)))
@@ -592,10 +668,12 @@
     ((<= k -1) (xa-std-f64-ldexp (f64* x (f64 2)) (+ k 1)))
     (t x)))
 
+;; Scales the rounded 53-bit significand q by 2^(-k) and applies sign, overflowing to +-inf past 2^1024.
 (def xa-std-f64-build (q k neg)
   (let ((x (if (> (- (xa-std-bitlen-lo q 0) k) 1024) (f64 "inf") (xa-std-f64-ldexp (f64 q) k))))
     (if neg (f64* x (f64 -1)) x)))
 
+;; Rounds exact scaled ratio (num/den)*2^k via IEEE-754 nearest-even before assembling the f64.
 (def xa-std-f64-round (num den k neg)
   (let* ((nd (xa-std-nd-scaled num den k))
          (nn (car nd))
@@ -611,6 +689,7 @@
       k
       neg)))
 
+;; Picks the binary shift placing num/den into the 53-bit normal significand band (clamping at subnormal 1074).
 (def xa-std-f64-from-ratio (num den neg)
   (let* ((p64 (xa-std-pow 2 64 1))
          (k0 (- 52 (- (xa-std-bitlen num 0 p64) (xa-std-bitlen den 0 p64))))
@@ -618,6 +697,7 @@
          (k1 (if (< (/ (car nd) (cdr nd)) 4503599627370496) (+ k0 1) k0)))
     (xa-std-f64-round num den (if (> k1 1074) 1074 k1) neg)))
 
+;; Converts decimal d * 10^e to f64, short-circuiting guaranteed overflow/underflow before exact BigInt scaling.
 (def xa-std-f64-conv (d e l neg)
   (cond
     ((>= (+ (- l 1) e) 309) (if neg (f64 "-inf") (f64 "inf")))
@@ -625,6 +705,7 @@
     ((>= e 0) (xa-std-f64-from-ratio (* d (xa-std-pow 10 e 1)) 1 neg))
     (t (xa-std-f64-from-ratio d (xa-std-pow 10 (- 0 e) 1) neg))))
 
+;; Advances past leading ASCII whitespace before parsing an f64 string.
 (def xa-std-f64-skipws (s i n)
   (if (>= i n)
     i
@@ -633,12 +714,14 @@
         (xa-std-f64-skipws s (+ i 1) n)
         i))))
 
+;; Scans a maximal contiguous run of ASCII decimal digits and returns the stopping index.
 (def xa-std-f64-scan-digits (s i n)
   (if (>= i n)
     i
     (let ((c (char-code-at s i)))
       (if (and (>= c 48) (<= c 57)) (xa-std-f64-scan-digits s (+ i 1) n) i))))
 
+;; Parses an unsigned exponent, saturating past 10^6 to avoid huge BigInt exponents while preserving overflow/underflow.
 (def xa-std-f64-exp-val (s i n acc)
   (if (>= i n)
     acc
@@ -647,6 +730,7 @@
         (xa-std-f64-exp-val s (+ i 1) n (if (> acc 1000000) acc (+ (* acc 10) (- c 48))))
         acc))))
 
+;; Parses an optional signed [eE][+-]?DIGITS exponent suffix, returning 0 if absent.
 (def xa-std-f64-exp (s i n)
   (if (and (< i n) (or (equal (char-code-at s i) 101) (equal (char-code-at s i) 69)))
     (let ((c (if (< (+ i 1) n) (char-code-at s (+ i 1)) 0)))
@@ -656,15 +740,18 @@
         (t (xa-std-f64-exp-val s (+ i 1) n 0))))
     0))
 
+;; Advances past leading '0' characters in the concatenated decimal significand.
 (def xa-std-f64-lead0 (s i n)
   (if (and (< i n) (equal (char-code-at s i) 48)) (xa-std-f64-lead0 s (+ i 1) n) i))
 
+;; Checks whether any truncated trailing digit is nonzero to compute the sticky rounding digit.
 (def xa-std-f64-any-nz (s i n)
   (cond
     ((>= i n) nil)
     ((equal (char-code-at s i) 48) (xa-std-f64-any-nz s (+ i 1) n))
     (t t)))
 
+;; Normalizes decimal significand digits (preserving -0.0) and truncates past 800 digits with a sticky digit.
 (def xa-std-f64-from-digits (all f ex neg)
   (let* ((nl (len all))
          (z (xa-std-f64-lead0 all 0 nl)))
@@ -676,6 +763,7 @@
             (xa-std-f64-conv d (+ (- ex f) (- sig 801)) 801 neg))
           (xa-std-f64-conv (int (sub all z nl)) (- ex f) sig neg))))))
 
+;; Exact round-to-nearest-even decimal string to f64 parser backing parse-lisp and runtime hook xfn___xa_f64_parse.
 (def xa-std-f64-parse (s)
   (let* ((n (len s))
          (i0 (xa-std-f64-skipws s 0 n))
@@ -691,16 +779,21 @@
       (xa-std-f64-exp s e2 n)
       (and (equal c0 45) (or (> e1 i1) (> e2 (+ e1 1)))))))
 
+;; Maps a 4-bit nibble (0..15) to its lowercase hex digit for JSON \u00xx escapes.
 (def xa-std-jx-hex (d) (substring "0123456789abcdef" d (fx+ d 1)))
 
+;; Encodes a single byte as a JSON \u00xx escape sequence.
 (def xa-std-jx-u00 (c) (string-append "\\u00" (string-append (xa-std-jx-hex (fxshr c 4)) (xa-std-jx-hex (fxand c 15)))))
 
+;; Tests whether byte i is a valid UTF-8 continuation byte (0x80..0xBF).
 (def xa-std-jx-cont (s i n)
   (if (fx< i n) (let ((b (char-code-at s i))) (and (fx>= b 128) (fx< b 192))) nil))
 
+;; Checks that byte i is in bounds and within [lo, hi] for UTF-8 boundary validation.
 (def xa-std-jx-in (s i n lo hi)
   (if (fx< i n) (let ((b (char-code-at s i))) (and (fx>= b lo) (fx<= b hi))) nil))
 
+;; Validates a 4-byte UTF-8 sequence (0xF0..0xF4), rejecting overlong encodings and > U+10FFFF.
 (def xa-std-jx-seq4 (s i n c)
   (and
     (cond
@@ -710,6 +803,7 @@
     (xa-std-jx-cont s (fx+ i 2) n)
     (xa-std-jx-cont s (fx+ i 3) n)))
 
+;; Validates a 3-byte UTF-8 sequence (0xE0..0xEF), rejecting overlong encodings and UTF-16 surrogates.
 (def xa-std-jx-seq3 (s i n c)
   (cond
     ((fx= c 224)
@@ -718,6 +812,7 @@
      (and (xa-std-jx-in s (fx+ i 1) n 128 159) (xa-std-jx-cont s (fx+ i 2) n)))
     (t (and (xa-std-jx-cont s (fx+ i 1) n) (xa-std-jx-cont s (fx+ i 2) n)))))
 
+;; Returns the byte width (2, 3, or 4) of a valid multi-byte UTF-8 sequence at i, or 0 if invalid.
 (def xa-std-jx-seq (s i n c)
   (cond
     ((and (fx>= c 194) (fx<= c 223)) (if (xa-std-jx-cont s (fx+ i 1) n) 2 0))
@@ -725,6 +820,7 @@
     ((and (fx>= c 240) (fx<= c 244) (xa-std-jx-seq4 s i n c)) 4)
     (t 0)))
 
+;; Escapes JSON-special ASCII bytes and control characters (< 0x20) while passing printable ASCII raw.
 (def xa-std-jx-ascii (s i c)
   (cond
     ((fx= c 34) "\\\"")
@@ -735,6 +831,7 @@
     ((fx< c 32) (xa-std-jx-u00 c))
     (t (substring s i (fx+ i 1)))))
 
+;; Walks string bytes, preserving valid multi-byte UTF-8 verbatim and escaping control or invalid bytes as \u00xx.
 (def xa-std-jx-loop (s i n acc)
   (if (fx>= i n)
     (xa-std-join-rev acc)
@@ -746,6 +843,7 @@
             (xa-std-jx-loop s (fx+ i k) n (cons (substring s i (fx+ i k)) acc))
             (xa-std-jx-loop s (fx+ i 1) n (cons (xa-std-jx-u00 c) acc))))))))
 
+;; Serializes an Alien string as a double-quoted, UTF-8-safe JSON string literal.
 (def xa-std-json-str (s)
   (string-append "\"" (string-append (xa-std-jx-loop s 0 (string-length s) nil) "\"")))
 
@@ -758,9 +856,11 @@
 ;; elements, and every other handle (pids, futures, closures) at rank 10 by printed form. Note: pure Lisp here has no
 ;; f64->bits builtin, so distinct NaN payloads and closures with identical printed forms tie; Stage-0 VM orders f64/NaN
 ;; ties by raw IEEE bits and handle ties by stable per-object ID.
+;; Identifies an f64-vec by its "#<f64-vec:" printed prefix where no dedicated Lisp predicate exists.
 (def xa-std-f64v-name-p (s)
   (if (>= (len s) 10) (equal (substring s 0 10) "#<f64-vec:") nil))
 
+;; Classifies remaining types without fast predicates (slices, packed typed vectors, handles, f64) via format-sexp.
 (def xa-std-kr-tail (v)
   (let* ((s (format-sexp v))
          (c (char-code-at s 0))
@@ -776,6 +876,7 @@
          (t 10)))
       (t 1))))
 
+;; Assigns each Alien value its canonical type rank (0..14) for deterministic map-keys ordering.
 (def xa-std-kr (v)
   (cond
     ((numberp v) 0)
@@ -788,12 +889,14 @@
     ((i64-vecp v) 9)
     (t (xa-std-kr-tail v))))
 
+;; Three-way numeric comparator (-1, 0, 1) for exact integers (fixnums and BigInts).
 (def xa-std-cmp-num (a b)
   (cond
     ((< a b) -1)
     ((> a b) 1)
     (t 0)))
 
+;; Total three-way f64 order placing -0.0 before +0.0 (via reciprocal sign) and NaN last.
 (def xa-std-cmp-f64 (a b)
   (cond
     ((< a b) -1)
@@ -811,6 +914,7 @@
     ((= b b) 1)
     (t 0)))
 
+;; Tail-recursive unsigned bytewise lexicographical comparison over two strings.
 (def xa-std-cmp-str-loop (a b i n m)
   (cond
     ((>= i n) (if (>= i m) 0 -1))
@@ -823,8 +927,10 @@
          ((> x y) 1)
          (t (xa-std-cmp-str-loop a b (+ i 1) n m)))))))
 
+;; Unsigned bytewise three-way string comparator.
 (def xa-std-cmp-str (a b) (xa-std-cmp-str-loop a b 0 (len a) (len b)))
 
+;; Element-wise integer comparator for equal-length packed integer vectors (i64/i32/u8-vec).
 (def xa-std-pk-loop (r a b i n)
   (if (>= i n)
     0
@@ -833,6 +939,7 @@
            (c (xa-std-cmp-num va vb)))
       (if (equal c 0) (xa-std-pk-loop r a b (+ i 1) n) c))))
 
+;; Compares packed integer vectors by length first, then element-wise.
 (def xa-std-pk-cmp (r a b)
   (let* ((la (if (equal r 9) (i64-vec-len a) (len a)))
          (lb (if (equal r 9) (i64-vec-len b) (len b))))
@@ -841,6 +948,7 @@
       ((> la lb) 1)
       (t (xa-std-pk-loop r a b 0 la)))))
 
+;; Dispatches same-rank comparisons for atomic ranks (int, f64, str, symbol name, nil).
 (def xa-std-atom-cmp (r a b)
   (cond
     ((equal r 0) (xa-std-cmp-num a b))
@@ -849,20 +957,24 @@
     ((equal r 3) (xa-std-cmp-str (str a) (str b)))
     (t 0)))
 
+;; Pushes paired vector elements in reverse index order onto the worklist so index 0 compares first.
 (def xa-std-push-elems (a b i acc)
   (if (< i 0)
     acc
     (xa-std-push-elems a b (- i 1) (cons (cons (vec-ref a i) (vec-ref b i)) acc))))
 
+;; Collects map values aligned with its sorted key list for canonical map-to-map comparison.
 (def xa-std-map-vals (m ks acc)
   (if (null ks) (reverse acc) (xa-std-map-vals m (cdr ks) (cons (get m (car ks)) acc))))
 
+;; Compares two vectors by length first, then schedules element pairs on the comparison stack.
 (def xa-std-kcmp-vec (a b la lb rest)
   (cond
     ((< la lb) -1)
     ((> la lb) 1)
     (t (xa-std-kcmp-loop (xa-std-push-elems a b (- la 1) rest)))))
 
+;; Compares two maps by size, then by sorted key lists, then by values in that canonical key order.
 (def xa-std-kcmp-map (a b rest)
   (let* ((la (len a))
          (lb (len b)))
@@ -876,6 +988,7 @@
            (cons (cons ka kb)
                  (cons (cons (xa-std-map-vals a ka nil) (xa-std-map-vals b kb nil)) rest))))))))
 
+;; Element-wise total f64 comparator for equal-length packed float vectors (f64/f32-vec).
 (def xa-std-fv-loop (r a b i n)
   (if (>= i n)
     0
@@ -884,6 +997,7 @@
            (c (xa-std-cmp-f64 va vb)))
       (if (equal c 0) (xa-std-fv-loop r a b (+ i 1) n) c))))
 
+;; Compares packed float vectors by length first, then element-wise via xa-std-cmp-f64.
 (def xa-std-fv-cmp (r a b)
   (let* ((la (if (equal r 11) (f64-vec-len a) (len a)))
          (lb (if (equal r 11) (f64-vec-len b) (len b))))
@@ -892,6 +1006,7 @@
       ((> la lb) 1)
       (t (xa-std-fv-loop r a b 0 la)))))
 
+;; Compares packed numeric vectors, slices, and opaque handles, continuing the stack on ties.
 (def xa-std-kcmp-raw (r a b rest)
   (let ((c
           (cond
@@ -900,6 +1015,7 @@
             (t (xa-std-cmp-str (str a) (str b))))))
     (if (equal c 0) (xa-std-kcmp-loop rest) c)))
 
+;; Expands same-rank compound keys (pair, vec, map) onto the worklist or delegates to xa-std-kcmp-raw.
 (def xa-std-kcmp-step (r a b rest)
   (cond
     ((equal r 5)
@@ -908,6 +1024,7 @@
     ((equal r 7) (xa-std-kcmp-map a b rest))
     (t (xa-std-kcmp-raw r a b rest))))
 
+;; Iterative worklist comparator over (a . b) pairs preventing stack overflow on deeply nested keys.
 (def xa-std-kcmp-loop (stk)
   (if (null stk)
     0
@@ -937,6 +1054,7 @@
           (t k))
         k))))
 
+;; Compares same-rank decorated keys using cached aux values for fast atoms/handles, else xa-std-kcmp-loop.
 (def xa-std-dcmp-aux (r x y)
   (let* ((a (car (cdr x)))
          (b (car (cdr y))))
@@ -950,6 +1068,7 @@
       ((equal r 10) (xa-std-cmp-str a b))
       (t (xa-std-kcmp-loop (list (cons (cdr (cdr x)) (cdr (cdr y)))))))))
 
+;; Three-way comparator on (rank aux . key) tuples comparing rank before delegating to xa-std-dcmp-aux.
 (def xa-std-dcmp (x y)
   (let* ((rx (car x))
          (ry (car y)))
@@ -960,9 +1079,11 @@
 
 ;; Bottom-up merge sort over runs. Runs alternate direction every pass: merging ascending runs while consing yields
 ;; descending runs and vice versa, so no per-pass reverse is needed (dir is 1 for ascending runs, -1 for descending).
+;; Tail-recursively reverses the remaining elements of a merge run onto the accumulator.
 (def xa-std-ms-rev-onto (xs acc)
   (if (null xs) acc (xa-std-ms-rev-onto (cdr xs) (cons (car xs) acc))))
 
+;; Merges two sorted runs of direction dir (1 asc / -1 desc) into one reversed-direction run without extra reversing.
 (def xa-std-ms-merge (a b acc dir)
   (cond
     ((null a) (xa-std-ms-rev-onto b acc))
@@ -971,6 +1092,7 @@
      (xa-std-ms-merge (cdr a) b (cons (car a) acc) dir))
     (t (xa-std-ms-merge a (cdr b) (cons (car b) acc) dir))))
 
+;; Merges adjacent pairs of runs in one bottom-up pass, reversing any odd trailing run to match the flipped direction.
 (def xa-std-ms-pass (runs dir acc)
   (cond
     ((null runs) acc)
@@ -978,17 +1100,21 @@
     (t
      (xa-std-ms-pass (cdr (cdr runs)) dir (cons (xa-std-ms-merge (car runs) (car (cdr runs)) nil dir) acc)))))
 
+;; Strips (rank aux . key) decoration while reversing a descending run into final ascending order.
 (def xa-std-undeco-rev (xs acc)
   (if (null xs) acc (xa-std-undeco-rev (cdr xs) (cons (cdr (cdr (car xs))) acc))))
 
+;; Iterates alternating-direction bottom-up merge passes until one run remains, then undecorates to ascending order.
 (def xa-std-ms-loop (runs dir)
   (if (null (cdr runs))
     (xa-std-undeco-rev (if (equal dir 1) (reverse (car runs)) (car runs)) nil)
     (xa-std-ms-loop (xa-std-ms-pass runs dir nil) (- 0 dir))))
 
+;; Decorates each key once and wraps it as a singleton run to initialize bottom-up merge sort.
 (def xa-std-ms-singles (ks acc)
   (if (null ks) acc (xa-std-ms-singles (cdr ks) (cons (cons (xa-std-deco (car ks)) nil) acc))))
 
+;; Runtime hook (xfn___xa_sort_keys) sorting raw HAMT map-keys into deterministic canonical order.
 (def xa-std-sort-keys (ks)
   (cond
     ((null ks) nil)

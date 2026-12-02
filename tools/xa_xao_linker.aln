@@ -5,27 +5,36 @@
 ;;; 1. Basic List, Numeric, Byte, Padding & Path Helpers
 ;;; ============================================================================
 
+;; Return the smaller of two fixnum integers.
 (def xal-min2 (a b) (if (fx< a b) a b))
+;; Return the larger of two fixnum integers.
 (def xal-max2 (a b) (if (fx> a b) a b))
 
+;; Tail-recursive accumulator helper counting elements in a list.
 (def xal-list-len-acc (xs acc)
   (if (null xs) acc (xal-list-len-acc (cdr xs) (fx+ acc 1))))
 
+;; Compute list length in O(1) stack space.
 (def xal-list-len (xs) (xal-list-len-acc xs 0))
 
+;; Reverse-append a list onto an accumulator in O(n) tail-recursive steps.
 (def xal-rev-append (xs acc)
   (if (null xs) acc (xal-rev-append (cdr xs) (cons (car xs) acc))))
 
+;; Compute the byte padding needed to round offset n up to a multiple of align.
 (def xal-align-pad (n align)
   (let ((rem (fxmod n align)))
     (if (fx= rem 0) 0 (fx- align rem))))
 
+;; Round a byte offset or size up to the next 4 KiB ELF page boundary.
 (def xal-page-align-4096 (n)
   (fxand (fx+ n 4095) -4096))
 
+;; Slice bytes [p0, p1) from a binary string, returning empty string when p0 >= p1.
 (def xal-slice-opt (s p0 p1)
   (if (fx>= p0 p1) "" (sub s p0 p1)))
 
+;; Repeat a byte chunk cnt times via exponentiation-by-squaring for fast padding generation.
 (def xal-repeat-chunk (chunk cnt acc)
   (if (fx<= cnt 0)
     (bytes-concat acc)
@@ -35,6 +44,7 @@
         (bytes-concat nacc)
         (xal-repeat-chunk (cat chunk chunk) nh nacc)))))
 
+;; Allocate a zero-filled binary string of n bytes using 8-byte word chunks plus tail bytes.
 (def xal-zeros (n)
   (if (fx<= n 0)
     ""
@@ -47,27 +57,33 @@
         ((fx= r 0) qstr)
         (t (cat qstr rstr))))))
 
+;; Generate n bytes of x86-64 single-byte NOP (0x90) instructions for .text alignment padding.
 (def xal-nops (n)
   (if (fx<= n 0)
     ""
     (xal-repeat-chunk (bytes-byte 144) n nil)))
 
+;; Generate n bytes of 4-byte AArch64 NOP (0xD503201F) instructions for .text alignment padding.
 (def xal-a64-nops (n)
   (cond
     ((fx<= n 0) "")
     ((not (fx= (fxand n 3) 0)) (error "AArch64 NOP padding must be a multiple of 4"))
     (t (xal-repeat-chunk (bytes-u32 3573751839) (fxshr n 2) nil))))
 
+;; Tail-recursively convert a list of byte values into a binary string.
 (def xal-bytes-of-loop (bs acc)
   (if (null bs)
     (bytes-concat (reverse acc))
     (xal-bytes-of-loop (cdr bs) (cons (bytes-byte (car bs)) acc))))
 
+;; Pack a list of unsigned byte integers into a binary string.
 (def xal-bytes-of (bs) (xal-bytes-of-loop bs nil))
 
+;; Sign-extend a 32-bit unsigned integer into a signed fixnum.
 (def xal-u32-to-i32 (u)
   (if (fx>= u 2147483648) (fx- u 4294967296) u))
 
+;; Bounds-check a binary slice [pos, pos+rlen) against buffer length and the 256 MiB section cap.
 (def xal-check-range (buf pos rlen what)
   (let ((n (len buf)))
     (if (or (fx< pos 0)
@@ -78,46 +94,55 @@
       (error (cat "Truncated or malformed binary " what))
       nil)))
 
+;; Validate that a decoded XAO6 section length is non-negative and within the 256 MiB cap.
 (def xal-check-sec-len (v what)
   (if (or (fx< v 0) (fx> v 268435456))
     (error (cat "Invalid or oversized section length: " what))
     v))
 
+;; Bounds-check and read a little-endian u32 from a binary buffer at pos.
 (def xal-read-u32-at (buf pos)
   (progn
     (xal-check-range buf pos 4 "u32")
     (bytes-u32-at buf pos)))
 
+;; Bounds-check and read a little-endian u64 from a binary buffer at pos.
 (def xal-read-u64-at (buf pos)
   (progn
     (xal-check-range buf pos 8 "u64")
     (bytes-u64-at buf pos)))
 
+;; Bounds-check and extract a binary slice of length rlen starting at pos.
 (def xal-read-slice-at (buf pos rlen what)
   (progn
     (xal-check-range buf pos rlen what)
     (xal-slice-opt buf pos (fx+ pos rlen))))
 
+;; Read a u32-length-prefixed string at pos and return the string plus the next byte offset.
 (def xal-read-str-at (buf pos)
   (let* ((slen (xal-read-u32-at buf pos))
          (s0 (fx+ pos 4)))
     (values (xal-read-slice-at buf s0 slen "string") (fx+ s0 slen))))
 
 ;;; 2-level 256-way vector (O(1) lookup, <= 2KB stack for any size!)
+;; Split up to remaining elements off the front of a list for 256-way vector chunking.
 (def xal-split-prefix (xs remaining acc)
   (if (or (null xs) (fx<= remaining 0))
     (values (reverse acc) xs)
     (xal-split-prefix (cdr xs) (fx- remaining 1) (cons (car xs) acc))))
 
+;; Partition a flat list into 256-element vector blocks to build a bounded-stack 2-level vector.
 (def xal-v256-chunks (xs acc)
   (if (null xs)
     (apply vec (reverse acc))
     (bind (blk rem) (xal-split-prefix xs 256 nil)
       (xal-v256-chunks rem (cons (apply vec blk) acc)))))
 
+;; Convert a list into a 2-level 256-way vector for O(1) indexed relocation lookup.
 (def xal-list-to-v256 (xs)
   (if (null xs) #() (xal-v256-chunks xs nil)))
 
+;; Bounds-checked O(1) lookup into a 2-level 256-way vector by flat index.
 (def xal-v256-ref (v idx)
   (let ((hi (fxshr idx 8))
         (lo (fxand idx 255)))
@@ -128,11 +153,13 @@
           (error "Relocation symbol index out of bounds")
           (at blk lo))))))
 
+;; Tail-recursively unpack packed little-endian u64 entries into a 2-level 256-way vector.
 (def xal-u64bin-to-v256-loop (bin pos n acc)
   (if (fx>= pos n)
     (xal-list-to-v256 (reverse acc))
     (xal-u64bin-to-v256-loop bin (fx+ pos 8) n (cons (xal-read-u64-at bin pos) acc))))
 
+;; Unpack a packed u64 address table binary into an O(1) 256-way vector.
 (def xal-u64bin-to-v256 (bin)
   (let ((n (len bin)))
     (cond
@@ -141,6 +168,7 @@
       (t (xal-u64bin-to-v256-loop bin 0 n nil)))))
 
 ;;; String comparison & 100% tail-recursive natural bottom-up merge sort
+;; Byte-wise lexicographical comparison loop over two strings up to their shared prefix length.
 (def xal-str-cmp-loop (a b i lim)
   (if (fx>= i lim)
     0
@@ -151,6 +179,7 @@
         ((fx< ca cb) -1)
         (t 1)))))
 
+;; Return true if string a is lexicographically less than string b.
 (def xal-str< (a b)
   (let* ((la (len a))
          (lb (len b))
@@ -158,6 +187,7 @@
          (c (xal-str-cmp-loop a b 0 lim)))
     (if (fx= c 0) (fx< la lb) (fx< c 0))))
 
+;; Merge two sorted lists of (string . value) pairs in ascending car order.
 (def xal-merge-str-car (a b acc)
   (cond
     ((null a) (xal-rev-append acc b))
@@ -166,6 +196,7 @@
      (xal-merge-str-car a (cdr b) (cons (car b) acc)))
     (t (xal-merge-str-car (cdr a) b (cons (car a) acc)))))
 
+;; Pairwise-merge adjacent sorted runs of (string . value) pairs.
 (def xal-merge-str-pass (runs acc)
   (cond
     ((null runs) (reverse acc))
@@ -175,6 +206,7 @@
        (cddr runs)
        (cons (xal-merge-str-car (car runs) (cadr runs) nil) acc)))))
 
+;; Extract ascending natural runs from a list of (string . value) pairs for bottom-up merge sort.
 (def xal-runs-str-car (xs cur-rev runs)
   (if (null xs)
     (reverse (if (null cur-rev) runs (cons (reverse cur-rev) runs)))
@@ -183,17 +215,20 @@
         (xal-runs-str-car (cdr xs) (cons x cur-rev) runs)
         (xal-runs-str-car (cdr xs) (list x) (cons (reverse cur-rev) runs))))))
 
+;; Repeatedly merge sorted (string . value) runs until a single sorted list remains.
 (def xal-msort-str-runs (runs)
   (cond
     ((null runs) nil)
     ((null (cdr runs)) (car runs))
     (t (xal-msort-str-runs (xal-merge-str-pass runs nil)))))
 
+;; Tail-recursively sort an association list by ascending string key for deterministic output.
 (def xal-sort-by-car-str (xs)
   (if (or (null xs) (null (cdr xs)))
     xs
     (xal-msort-str-runs (xal-runs-str-car xs nil nil))))
 
+;; Merge two sorted lists of strings in ascending lexicographical order.
 (def xal-merge-str-list (a b acc)
   (cond
     ((null a) (xal-rev-append acc b))
@@ -202,6 +237,7 @@
      (xal-merge-str-list a (cdr b) (cons (car b) acc)))
     (t (xal-merge-str-list (cdr a) b (cons (car a) acc)))))
 
+;; Pairwise-merge adjacent sorted runs of strings.
 (def xal-merge-str-list-pass (runs acc)
   (cond
     ((null runs) (reverse acc))
@@ -211,6 +247,7 @@
        (cddr runs)
        (cons (xal-merge-str-list (car runs) (cadr runs) nil) acc)))))
 
+;; Extract ascending natural runs from a string list for bottom-up merge sort.
 (def xal-runs-str-list (xs cur-rev runs)
   (if (null xs)
     (reverse (if (null cur-rev) runs (cons (reverse cur-rev) runs)))
@@ -219,17 +256,20 @@
         (xal-runs-str-list (cdr xs) (cons x cur-rev) runs)
         (xal-runs-str-list (cdr xs) (list x) (cons (reverse cur-rev) runs))))))
 
+;; Repeatedly merge sorted string runs until one sorted list remains.
 (def xal-msort-str-list-runs (runs)
   (cond
     ((null runs) nil)
     ((null (cdr runs)) (car runs))
     (t (xal-msort-str-list-runs (xal-merge-str-list-pass runs nil)))))
 
+;; Tail-recursively sort a list of strings lexicographically for canonical cache/table hashing.
 (def xal-sort-str-list (xs)
   (if (or (null xs) (null (cdr xs)))
     xs
     (xal-msort-str-list-runs (xal-runs-str-list xs nil nil))))
 
+;; Merge two sorted lists of (fixnum . value) pairs in ascending car order.
 (def xal-merge-fx-car (a b acc)
   (cond
     ((null a) (xal-rev-append acc b))
@@ -237,6 +277,7 @@
     ((fx< (caar b) (caar a)) (xal-merge-fx-car a (cdr b) (cons (car b) acc)))
     (t (xal-merge-fx-car (cdr a) b (cons (car a) acc)))))
 
+;; Pairwise-merge adjacent sorted runs of (fixnum . value) pairs.
 (def xal-merge-fx-pass (runs acc)
   (cond
     ((null runs) (reverse acc))
@@ -246,6 +287,7 @@
        (cddr runs)
        (cons (xal-merge-fx-car (car runs) (cadr runs) nil) acc)))))
 
+;; Extract ascending natural runs from a list of (fixnum . value) pairs.
 (def xal-runs-fx-car (xs cur-rev runs)
   (if (null xs)
     (reverse (if (null cur-rev) runs (cons (reverse cur-rev) runs)))
@@ -254,18 +296,21 @@
         (xal-runs-fx-car (cdr xs) (cons x cur-rev) runs)
         (xal-runs-fx-car (cdr xs) (list x) (cons (reverse cur-rev) runs))))))
 
+;; Repeatedly merge sorted (fixnum . value) runs until one sorted list remains.
 (def xal-msort-fx-runs (runs)
   (cond
     ((null runs) nil)
     ((null (cdr runs)) (car runs))
     (t (xal-msort-fx-runs (xal-merge-fx-pass runs nil)))))
 
+;; Sort relocation or offset pairs in ascending fixnum order for single-pass binary patching.
 (def xal-sort-by-car-fx (xs)
   (if (or (null xs) (null (cdr xs)))
     xs
     (xal-msort-fx-runs (xal-runs-fx-car xs nil nil))))
 
 ;;; Sort job vectors descending by slot `slot` (for LPT scheduling)
+;; Merge two descending-sorted lists of vectors keyed by fixnum element at slot.
 (def xal-merge-vdesc (a b slot acc)
   (cond
     ((null a) (xal-rev-append acc b))
@@ -274,6 +319,7 @@
      (xal-merge-vdesc a (cdr b) slot (cons (car b) acc)))
     (t (xal-merge-vdesc (cdr a) b slot (cons (car a) acc)))))
 
+;; Pairwise-merge adjacent descending-sorted vector runs by slot.
 (def xal-merge-vdesc-pass (runs slot acc)
   (cond
     ((null runs) (reverse acc))
@@ -283,6 +329,7 @@
        (cddr runs) slot
        (cons (xal-merge-vdesc (car runs) (cadr runs) slot nil) acc)))))
 
+;; Extract descending natural runs of job vectors by slot for Longest-Processing-Time scheduling.
 (def xal-runs-vdesc (xs slot cur-rev runs)
   (if (null xs)
     (reverse (if (null cur-rev) runs (cons (reverse cur-rev) runs)))
@@ -291,24 +338,28 @@
         (xal-runs-vdesc (cdr xs) slot (cons x cur-rev) runs)
         (xal-runs-vdesc (cdr xs) slot (list x) (cons (reverse cur-rev) runs))))))
 
+;; Repeatedly merge descending vector runs until a single sorted list remains.
 (def xal-msort-vdesc-runs (runs slot)
   (cond
     ((null runs) nil)
     ((null (cdr runs)) (car runs))
     (t (xal-msort-vdesc-runs (xal-merge-vdesc-pass runs slot nil) slot))))
 
+;; Sort parallel compile job vectors descending by estimated cost (size) for LPT load balancing.
 (def xal-sort-vdesc (xs slot)
   (if (or (null xs) (null (cdr xs)))
     xs
     (xal-msort-vdesc-runs (xal-runs-vdesc xs slot nil nil) slot)))
 
 ;;; Path Helpers
+;; Scan backward from index i to find the last occurrence of byte b, or -1 if absent.
 (def xal-rfind-byte (s b i)
   (cond
     ((fx< i 0) -1)
     ((fx= (at s i) b) i)
     (t (xal-rfind-byte s b (fx- i 1)))))
 
+;; Return the parent directory portion of a POSIX path.
 (def xal-path-dirname (p)
   (let* ((n (len p))
          (idx (xal-rfind-byte p 47 (fx- n 1))))
@@ -317,11 +368,13 @@
       ((fx= idx 0) "/")
       (t (sub p 0 idx)))))
 
+;; Return the final filename component of a POSIX path.
 (def xal-path-basename (p)
   (let* ((n (len p))
          (idx (xal-rfind-byte p 47 (fx- n 1))))
     (if (fx< idx 0) p (sub p (fx+ idx 1) n))))
 
+;; Join two path components with a single slash, omitting empty or '.' prefixes.
 (def xal-path-join (a b)
   (let ((la (len a)))
     (cond
@@ -329,11 +382,13 @@
       ((fx= (at a (fx- la 1)) 47) (cat a b))
       (t (cat a "/" b)))))
 
+;; Strip the trailing '.ext' suffix from a filename when a dot appears after index 0.
 (def xal-strip-ext (name)
   (let* ((n (len name))
          (idx (xal-rfind-byte name 46 (fx- n 1))))
     (if (fx> idx 0) (sub name 0 idx) name)))
 
+;; Check whether a byte is safe for sanitized cache filenames (alphanumeric, '_', '-', '.').
 (def xal-is-stem-ok (c)
   (or (and (fx>= c 48) (fx<= c 57))
     (and (fx>= c 65) (fx<= c 90))
@@ -342,6 +397,7 @@
     (fx= c 45)
     (fx= c 46)))
 
+;; Collapse runs of unsafe path characters into single underscores to form a safe cache stem.
 (def xal-safe-stem-loop (s i n in-bad acc)
   (if (fx>= i n)
     (bytes-concat (reverse acc))
@@ -352,10 +408,12 @@
         (in-bad (xal-safe-stem-loop s (fx+ i 1) n t acc))
         (t (xal-safe-stem-loop s (fx+ i 1) n t (cons "_" acc)))))))
 
+;; Sanitize a source filename stem for cache artifact naming, using fallback if empty.
 (def xal-safe-stem (raw fallback)
   (let ((res (xal-safe-stem-loop raw 0 (len raw) nil nil)))
     (if (fx= (len res) 0) fallback res)))
 
+;; Create each missing directory prefix along dir using sys-mkdir.
 (def xal-mkdir-p-loop (dir pos n) !fs-rw
   (if (fx>= pos n)
     (sys-mkdir dir)
@@ -366,6 +424,7 @@
           (if (fx> sl 0) (sys-mkdir (sub dir 0 sl)) nil)
           (xal-mkdir-p-loop dir (fx+ sl 1) n))))))
 
+;; Ensure a directory and all its parents exist on disk.
 (def xal-mkdir-p (dir) !fs
   (if (or (equal dir "") (equal dir ".") (equal dir "/"))
     t
@@ -374,6 +433,7 @@
         t
         (xal-mkdir-p-loop dir 1 (len dir))))))
 
+;; Write bytes to a timestamped temp file beside path and atomically rename into place.
 (def xal-atomic-write-ts (data path mode tag ts) (!io !fs)
   (let* ((dir (xal-path-dirname path))
          (base (xal-path-basename path))
@@ -384,6 +444,7 @@
       t
       (progn (sys-unlink tmp) nil))))
 
+;; Atomically write a file using the current nanosecond clock to disambiguate temp names.
 (def xal-atomic-write (data path mode tag) (!io !fs)
   (xal-atomic-write-ts data path mode tag (str (sys-time-ns))))
 
@@ -395,19 +456,23 @@
 ;;; renames and copies from another user's cache all fail verification and are
 ;;; treated as cache misses (recompiled from trusted source).
 ;;; ---------------------------------------------------------------------------
+;; Construct the domain-separated HMAC-SHA256 input binding an artifact's basename and exact bytes.
 (def xal-mac-msg (path data)
   (let ((base (xal-path-basename path)))
     (bytes-concat (list "alien-xao-cache-v1\n" (str (len base)) ":" base "\n" data))))
 
+;; Derive the sidecar HMAC-SHA256 tag path ('<path>.mac') for a cached artifact.
 (def xal-mac-path (path)
   (cat path ".mac"))
 
+;; Read a non-directory file under xa-try, returning nil if missing or unreadable.
 (def xal-read-regular (path) (!fs-ro !try)
   (let ((st (sys-stat path)))
     (if (or (null st) (nth 3 st))
       nil
       (xal-read-input path))))
 
+;; Read a non-directory file directly without !try for !actors worker contexts.
 (def xal-read-regular-notry (path) !fs-ro
   (let ((st (sys-stat path)))
     (if (or (null st) (nth 3 st))
@@ -423,6 +488,7 @@
       data
       nil)))
 
+;; Verify an artifact's 32-byte HMAC-SHA256 sidecar without !try, returning its bytes or nil on mismatch.
 (def xal-read-authentic-notry (key path) !fs-ro
   (let ((data (xal-read-regular-notry path))
         (mac (xal-read-regular-notry (xal-mac-path path))))
@@ -431,23 +497,28 @@
       data
       nil)))
 
+;; Return true if a cached file exists and passes HMAC-SHA256 authentication under key.
 (def xal-authentic-p (key path) (!fs-ro !try)
   (not (null (xal-read-authentic key path))))
 
+;; Return true only if every cached artifact path in the list passes HMAC-SHA256 verification.
 (def xal-all-authentic-p (key paths) (!fs-ro !try)
   (cond
     ((null paths) t)
     ((xal-authentic-p key (car paths)) (xal-all-authentic-p key (cdr paths)))
     (t nil)))
 
+;; Atomically write a cached artifact and its mode-0600 HMAC-SHA256 sidecar tag.
 (def xal-atomic-write-auth-ts (key data path mode tag ts) (!io !fs)
   (if (xal-atomic-write-ts data path mode tag ts)
     (xal-atomic-write-ts (hmac-sha256 key (xal-mac-msg path data)) (xal-mac-path path) 384 (cat tag "m") ts)
     nil))
 
+;; Atomically write an authenticated cache artifact and sidecar tag using a fresh timestamp.
 (def xal-atomic-write-auth (key data path mode tag) (!io !fs)
   (xal-atomic-write-auth-ts key data path mode tag (str (sys-time-ns))))
 
+;; Return the POSIX shell guard validating ancestor ownership and non-world/group-writable permissions (with UPG check).
 (def xal-check-ancestors-script ()
   (cat
     "pgdecide() { dg=$1; dgn=$2; dn=$3; dme=$4; dgr=$5; dpw=$6; gc() { case $1 in 0) return 0;; [1-9]*) case $1 in *[!0-9]*) return 1;; esac; [ ${#1} -le 10 ] && [ \"$1\" -le 4294967295 ];; *) return 1;; esac; }; gc \"$dg\" || return 1; [ -n \"$dgr\" ] && [ -n \"$dpw\" ] || return 1; nl=$(printf '\\n_'); nl=${nl%_}; cnt=0; own=0; bad=0; set -f; IFS=$nl; for l in $dgr; do case $l in ''|'#'*) continue;; esac; r=${l#*:}; r=${r#*:}; case $r in *:*) ;; *) continue;; esac; gv=${r%%:*}; gc \"$gv\" || { bad=1; continue; }; if [ \"$gv\" -eq \"$dg\" ]; then cnt=$((cnt+1)); [ \"${l%%:*}\" = \"$dgn\" ] || bad=1; mem=${r#*:}; case $mem in ''|\"$dn\") ;; *) bad=1;; esac; fi; done; for l in $dpw; do case $l in ''|'#'*) continue;; esac; r=${l#*:}; r=${r#*:}; case $r in *:*:*) ;; *) continue;; esac; pu=${r%%:*}; r=${r#*:}; gv=${r%%:*}; gc \"$gv\" || { bad=1; continue; }; if [ \"$gv\" -eq \"$dg\" ]; then if [ \"$pu\" = \"$dme\" ]; then own=1; else bad=1; fi; fi; done; unset IFS; set +f; [ \"$cnt\" -eq 1 ] && [ \"$own\" -eq 1 ] && [ \"$bad\" -eq 0 ]; }; "
@@ -459,6 +530,7 @@
     "[ $((0$mode & 022)) -eq 0 ] || [ $((0$mode & 01000)) -ne 0 ] || pgsafe \"$parent\" \"$mode\"; fi; "
     "[ \"$parent\" != / ] || break; parent=${parent%/*}; parent=${parent:-/}; done; "))
 
+;; Return the shell script that verifies/generates the per-user 0600 XAO HMAC key outside the cache directory.
 (def xal-cache-secret-script ()
   (cat
     "set -eu; PATH=/usr/bin:/bin; umask 077; me=$(id -u); "
@@ -476,6 +548,7 @@
     "k=$(cat -- \"$kf\"); [ ${#k} -ge 32 ]; printf '%s\\0%s' \"$kf\" \"$k\""))
 
 ;;; Returns (values secret-or-nil key-path-or-nil err-or-nil)
+;; Establish or load the private per-user HMAC cache key and return both the secret and its file path.
 (def xal-resolve-cache-secret-with-path () !exec
   (let* ((res (sys-exec (list "/bin/sh" "-c" (xal-cache-secret-script)) ""))
          (out (cadr res))
@@ -486,10 +559,12 @@
                            (xal-tail-str (nth 2 res) 300))))))
 
 ;;; Returns (values secret-or-nil err-or-nil)
+;; Establish or load the private per-user HMAC cache key, discarding its file path.
 (def xal-resolve-cache-secret () !exec
   (bind (secret _kp err) (xal-resolve-cache-secret-with-path)
     (values secret err)))
 
+;; Verify output ancestor permissions and create a private 0700 staging directory beside the final ELF path.
 (def xal-output-staging (path) (!fs !exec)
   (let* ((dir (xal-path-dirname path))
          (check (cat
@@ -503,6 +578,7 @@
       (values nil "Cannot stage XAO output under an untrusted or inaccessible directory")
       (values (sub out 0 (fx- (len out) 1)) nil))))
 
+;; Write the linked ELF64 executable (mode 0755) into a trusted staging dir and atomically rename it into place.
 (def xal-publish-elf (data path) (!fs !exec !try)
   (bind (staging err) (xal-output-staging path)
     (if err
@@ -518,11 +594,13 @@
 ;;; 2. Content Identity: full SHA-256 (64 hex chars), length-prefixed multi-part keys
 ;;; ============================================================================
 
+;; Map a 4-bit nibble (0..15) to its lowercase hexadecimal digit string.
 (def xal-hex-ch (n)
   (case n
     (0 "0") (1 "1") (2 "2") (3 "3") (4 "4") (5 "5") (6 "6") (7 "7")
     (8 "8") (9 "9") (10 "a") (11 "b") (12 "c") (13 "d") (14 "e") (else "f")))
 
+;; Format a 32-bit unsigned integer as an 8-character lowercase hexadecimal string.
 (def xal-u32-hex8 (u)
   (bytes-concat
     (list
@@ -535,6 +613,7 @@
       (xal-hex-ch (fxand (fxshr u 4) 15))
       (xal-hex-ch (fxand u 15)))))
 
+;; Tail-recursively hex-encode a raw byte string into lowercase ASCII hex.
 (def xal-hex-bytes-loop (d i n acc)
   (if (fx>= i n)
     (bytes-concat (reverse acc))
@@ -544,9 +623,11 @@
 
 ;;; Content identity = full SHA-256 digest as 64 lowercase hex chars.
 
+;; Compute the full 64-character lowercase SHA-256 hex digest of a byte string.
 (def xal-hash16 (s)
   (xal-hex-bytes-loop (sha256 s) 0 32 nil))
 
+;; Return the 8-hex-char prefix of a string's SHA-256 digest for compact artifact naming.
 (def xal-hash8 (s)
   (sub (xal-hash16 s) 0 8))
 
@@ -556,9 +637,11 @@
     (xal-hash16 (bytes-concat (reverse acc)))
     (xal-hash16-multi-loop (cdr xs) (cons (car xs) (cons (bytes-u64 (len (car xs))) acc)))))
 
+;; Compute a length-prefixed SHA-256 content identity over a list of byte strings.
 (def xal-hash16-multi (xs)
   (xal-hash16-multi-loop xs nil))
 
+;; Tail-recursively encode arbitrary raw digest bytes into lowercase hex characters.
 (def xal-bytes-hex-loop (b i n acc)
   (if (fx>= i n)
     (bytes-concat (reverse acc))
@@ -567,10 +650,12 @@
         (cons (xal-hex-ch (fxand v 15))
               (cons (xal-hex-ch (fxand (fxshr v 4) 15)) acc))))))
 
+;; Hash a string with SHA-256 and return its lowercase hex digest.
 (def xal-sha256-hex (s)
   (let ((d (sha256 s)))
     (xal-bytes-hex-loop d 0 (len d) nil)))
 
+;; Encode a list of strings with '<len>:<bytes>\n' framing for unambiguous multi-part hashing.
 (def xal-frame-parts-loop (xs acc)
   (if (null xs)
     (bytes-concat (reverse acc))
@@ -578,6 +663,7 @@
       (xal-frame-parts-loop (cdr xs)
         (cons "\n" (cons x (cons ":" (cons (str (len x)) acc))))))))
 
+;; Compute an unambiguous SHA-256 hex digest over framed multi-part inputs.
 (def xal-sha256-multi-hex (xs)
   (xal-sha256-hex (xal-frame-parts-loop xs nil)))
 
@@ -585,6 +671,7 @@
 ;;; 3. Hex Codec & Fast Inline Integer Parser
 ;;; ============================================================================
 
+;; Decode one ASCII hex digit byte to 0..15, or -1 if invalid.
 (def xal-hex-nib (c)
   (cond
     ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
@@ -592,6 +679,7 @@
     ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
     (t -1)))
 
+;; Decode the remaining (<8 hex chars) byte pairs at the end of a hex-encoded XAO1 section.
 (def xal-hex-dec-tail (s i end acc)
   (if (fx>= i end)
     (values (bytes-concat (reverse acc)) nil)
@@ -601,6 +689,7 @@
         (values nil "Invalid hex digit")
         (xal-hex-dec-tail s (fx+ i 2) end (cons (bytes-byte (fxor (fxshl hi 4) lo)) acc))))))
 
+;; Fast-path decode 8 hex digits (4 bytes) per iteration into little-endian u32 chunks.
 (def xal-hex-dec-u32 (s i lim end acc)
   (if (fx> i lim)
     (xal-hex-dec-tail s i end acc)
@@ -621,6 +710,7 @@
                (w (fxor b0 (fxor (fxshl b1 8) (fxor (fxshl b2 16) (fxshl b3 24))))))
           (xal-hex-dec-u32 s (fx+ i 8) lim end (cons (bytes-u32 w) acc)))))))
 
+;; Decode an even-length hex slice [start, end) into raw section bytes.
 (def xal-hex-decode (s start end)
   (let ((len (fx- end start)))
     (cond
@@ -628,6 +718,7 @@
       ((not (fx= (fxand len 1) 0)) (values nil "Odd-length hex string"))
       (t (xal-hex-dec-u32 s start (fx- end 8) end nil)))))
 
+;; Tail-recursively encode raw section bytes into lowercase hexadecimal.
 (def xal-hex-enc-loop (s i n acc)
   (if (fx>= i n)
     (bytes-concat (reverse acc))
@@ -636,8 +727,10 @@
         s (fx+ i 1) n
         (cons (xal-hex-ch (fxand b 15)) (cons (xal-hex-ch (fxshr b 4)) acc))))))
 
+;; Encode a binary string into lowercase hexadecimal for XAO1 ASCII serialization.
 (def xal-hex-encode (s) (xal-hex-enc-loop s 0 (len s) nil))
 
+;; Parse unsigned decimal digits within a slice, guarding against fixnum overflow.
 (def xal-parse-int-digits (s i end acc)
   (if (fx>= i end)
     (values acc t)
@@ -648,6 +741,7 @@
           (xal-parse-int-digits s (fx+ i 1) end (fx+ (fx* acc 10) (fx- c 48))))
         (values 0 nil)))))
 
+;; Parse an optional-sign decimal integer directly from a string slice without allocating substrings.
 (def xal-parse-int-slice (s start end)
   (cond
     ((fx>= start end) (values 0 nil))
@@ -658,6 +752,7 @@
          (if ok (values (fx- 0 v) t) (values 0 nil)))))
     (t (xal-parse-int-digits s start end 0))))
 
+;; Check that every byte in [i, end) is an ASCII decimal digit.
 (def xal-all-digits-slice (s i end)
   (if (fx>= i end)
     t
@@ -666,6 +761,7 @@
         (xal-all-digits-slice s (fx+ i 1) end)
         nil))))
 
+;; Test whether slice [start, end) syntactically represents an optional-sign decimal integer.
 (def xal-is-int-slice (s start end)
   (cond
     ((fx>= start end) nil)
@@ -673,6 +769,7 @@
      (and (fx< (fx+ start 1) end) (xal-all-digits-slice s (fx+ start 1) end)))
     (t (xal-all-digits-slice s start end))))
 
+;; Parse unsigned decimal digits up to the signed 61-bit fixnum maximum for capability/uniqueness masks.
 (def xal-parse-u60-digits (s i end acc)
   (if (fx>= i end)
     (values acc t)
@@ -685,6 +782,7 @@
             (xal-parse-u60-digits s (fx+ i 1) end (fx+ (fx* acc 10) d))))
         (values 0 nil)))))
 
+;; Parse a non-negative 60-bit mask integer directly from a string slice.
 (def xal-parse-u60-slice (s start end)
   (if (fx>= start end)
     (values 0 nil)
@@ -720,6 +818,7 @@
 ;;; 20: eff-escape      (t or nil: EFF_ESCAPE 1)
 ;;; 21: pure-ind-call   (t or nil: PURE_IND_CALL 1)
 
+;; Detect whether obj-id uses the per-unit local symbol prefix ('o..._') separating private symbols from globals.
 (def xal-obj-has-local-pfx (obj-id)
   (let ((n (len obj-id)))
     (and (fx>= n 3)
@@ -727,6 +826,7 @@
          (fx= (at obj-id 0) 111)
          (fx= (at obj-id (fx- n 1)) 95))))
 
+;; Check whether a symbol name ends with '_body' (used to identify internal tail-entry labels).
 (def xal-body-suffix-p (sym)
   (let ((n (len sym)))
     (and (fx>= n 5) (string-eq-at sym (fx- n 5) "_body"))))
@@ -742,9 +842,11 @@
           (put acc sym t)
           acc)))))
 
+;; Test whether a symbol belongs exclusively to this object unit via its obj-id prefix.
 (def xal-is-private-sym (sym obj-id has-pfx)
   (and has-pfx (string-eq-at sym 0 obj-id)))
 
+;; Identify unit-private .text labels (xbody:* and unexported xfn:*_body tail entries).
 (def xal-is-private-text-sym (sym body-closures)
   (or (string-eq-at sym 0 "xbody:")
       (and (string-eq-at sym 0 "xfn:")
@@ -773,6 +875,7 @@
            (cdr defs) obj-id has-pfx sec sec-len loc-map body-closures
            (cons sym (cons (bytes-u32 (len sym)) (cons (bytes-u32 off) gacc)))))))))
 
+;; Partition section definitions into packed global defs binary and a local target-code map.
 (def xal-split-defs (defs obj-id has-pfx sec sec-len loc-map body-closures)
   (let ((r (xal-split-defs-loop defs obj-id has-pfx sec sec-len loc-map body-closures nil)))
     (values (at r 0) (at r 1))))
@@ -805,12 +908,14 @@
            (cons sym (cons (bytes-u32 (len sym)) (cons (bytes-u32 off) gacc)))
            xacc))))))
 
+;; Partition .cdata defs into global defs, deferred xclo:* closure defs, and unit-local offset maps.
 (def xal-split-cdata-defs (defs meta loc-map)
   (let ((r (xal-split-cdata-defs-loop
              defs (at meta 0) (at meta 1) (at meta 2)
              loc-map (map) nil nil)))
     (values (at r 0) (at r 1) (at r 2) (at r 3))))
 
+;; Resolve relocations against local target codes or intern external symbol names into dense indices.
 (def xal-intern-rels-loop (rels loc-map smap srev cnt out)
   (if (null rels)
     (vec (reverse out) smap srev cnt)
@@ -830,10 +935,12 @@
               (fx+ cnt 1)
               (cons (cons off cnt) out))))))))
 
+;; Intern a section's relocations into local target codes and external symbol table indices.
 (def xal-intern-rels (rels loc-map smap srev cnt)
   (let ((r (xal-intern-rels-loop rels loc-map smap srev cnt nil)))
     (values (at r 0) (at r 1) (at r 2) (at r 3))))
 
+;; Serialize sorted (offset . target_code) relocation pairs into packed 8-byte binary records.
 (def xal-pack-rel-pairs-loop (rps acc)
   (if (null rps)
     (bytes-concat (reverse acc))
@@ -842,25 +949,30 @@
         (cdr rps)
         (cons (bytes-u32 (cdr p)) (cons (bytes-u32 (car p)) acc))))))
 
+;; Sort x86-64 relocations by offset and pack them into the XAO6 binary relocation table.
 (def xal-pack-rel-pairs (rps)
   (if (null rps) "" (xal-pack-rel-pairs-loop (xal-sort-by-car-fx rps) nil)))
 
+;; Pair each AArch64 relocation with its low 29-bit byte offset so sorting ignores the 3-bit kind tag.
 (def xal-tag-off29 (rps acc)
   (if (null rps)
     (reverse acc)
     (let ((p (car rps)))
       (xal-tag-off29 (cdr rps) (cons (cons (fxand (car p) 536870911) p) acc)))))
 
+;; Strip temporary 29-bit sort keys after ordering AArch64 relocations by byte offset.
 (def xal-untag-rel-pairs (tagged acc)
   (if (null tagged)
     (reverse acc)
     (xal-untag-rel-pairs (cdr tagged) (cons (cdr (car tagged)) acc))))
 
+;; Sort AArch64 relocations by low-29-bit offset and pack them into the XAO6 relocation table.
 (def xal-pack-rel-pairs-a64 (rps)
   (if (null rps)
     ""
     (xal-pack-rel-pairs-loop (xal-untag-rel-pairs (xal-sort-by-car-fx (xal-tag-off29 rps nil)) nil) nil)))
 
+;; Serialize interned external symbol names into u32-length-prefixed binary records.
 (def xal-pack-syms-loop (syms acc)
   (if (null syms)
     (bytes-concat (reverse acc))
@@ -869,6 +981,7 @@
         (cdr syms)
         (cons s (cons (bytes-u32 (len s)) acc))))))
 
+;; Pack EXPORT entries, replacing local xclo/cstr symbols with direct .cdata offsets when unit-local.
 (def xal-pack-exports-loop (exps loc-map xclo-map acc)
   (if (null exps)
     (bytes-concat (reverse acc))
@@ -893,12 +1006,14 @@
             (cons cstr (cons (bytes-u32 (len cstr))
               (cons (bytes-u32 4294967295) a1)))))))))
 
+;; Check whether a .text definition list defines '_start', identifying the runtime object.
 (def xal-has-start-def (defs)
   (cond
     ((null defs) nil)
     ((equal (caar defs) "_start") t)
     (t (xal-has-start-def (cdr defs)))))
 
+;; Serialize a sorted string->u64 map into packed binary [u32 slen, name, u64 val] entries.
 (def xal-pack-u64-map-loop (keys mp acc)
   (if (null keys)
     (if (null acc) "" (bytes-concat (reverse acc)))
@@ -907,10 +1022,12 @@
         (cdr keys) mp
         (cons (bytes-u64 (get mp k)) (cons k (cons (bytes-u32 (len k)) acc)))))))
 
+;; Deterministically pack a uniqueness or capability bitmask map into canonical XAO6 binary form.
 (def xal-pack-u64-map (mp)
   (let ((keys (map-keys mp)))
     (if (null keys) "" (xal-pack-u64-map-loop (xal-sort-str-list keys) mp nil))))
 
+;; Tail-recursively unpack [u32 slen, name, u64 val] entries into a HAMT map.
 (def xal-unpack-u64-map-loop (bin pos n mp)
   (if (fx>= pos n)
     mp
@@ -918,9 +1035,11 @@
       (let ((val (xal-read-u64-at bin p1)))
         (xal-unpack-u64-map-loop bin (fx+ p1 8) n (put mp nm val))))))
 
+;; Unpack a binary uniqueness or capability bitmask table from an XAO6 object.
 (def xal-unpack-u64-map (bin)
   (if (fx= (len bin) 0) (map) (xal-unpack-u64-map-loop bin 0 (len bin) (map))))
 
+;; Assemble the 23-slot packed XaoObject vector from raw parsed sections, pre-resolving local relocs and exports.
 (def xal-build-obj-arch (obj-id init-sym is-rt text-b text-defs text-rel32 gdata-b gdata-defs mdata-b mdata-defs cdata-b cdata-defs cdata-rel64 exports is-a64)
   (let* ((rt
            (or is-rt
@@ -961,6 +1080,7 @@
                   nil
                   (if is-a64 t nil))))))))))
 
+;; Assemble an x86-64 XaoObject vector from raw parsed XAO1 sections.
 (def xal-build-obj (obj-id init-sym is-rt text-b text-defs text-rel32 gdata-b gdata-defs mdata-b mdata-defs cdata-b cdata-defs cdata-rel64 exports)
   (xal-build-obj-arch obj-id init-sym is-rt text-b text-defs text-rel32 gdata-b gdata-defs mdata-b mdata-defs cdata-b cdata-defs cdata-rel64 exports nil))
 
@@ -1017,6 +1137,7 @@
         (bytes-u32 (len cc))
         obj-id init-s tb gb mb cb td gd md cd tr cr rs ex xc ue uc ce cc))))
 
+;; Validate XAO6 magic, section lengths, and alignment, and slice a cached binary into a 23-slot XaoObject.
 (def xal-decode-xao2 (raw)
   (let ((n (len raw)))
     (if (or (fx< n 84) (not (string-eq-at raw 0 "XAO6")))
@@ -1093,6 +1214,7 @@
                (not (fx= (fxand flags 16) 0)))
              nil)))))))
 
+;; Authenticate a cached .xao2 file via HMAC-SHA256 and decode its XAO6 payload.
 (def xal-load-xao2-file (key path) (!fs-ro !try)
   (let ((raw (xal-read-authentic key path)))
     (if (null raw)
@@ -1100,16 +1222,19 @@
       (xal-decode-xao2 raw))))
 
 ;;; XAO1 ASCII Serializer (canonical format matching xa_xao_builder)
+;; Unpack length-prefixed external relocation symbol strings into a 2-level 256-way vector.
 (def xal-unpack-syms-v256-loop (bin pos n acc)
   (if (fx>= pos n)
     (xal-list-to-v256 (reverse acc))
     (bind (s npos) (xal-read-str-at bin pos)
       (xal-unpack-syms-v256-loop bin npos n (cons s acc)))))
 
+;; Build an O(1) 256-way symbol lookup vector from an XAO6 object's rel-syms binary.
 (def xal-unpack-syms-v256 (bin)
   (xal-unpack-syms-v256-loop bin 0 (len bin) nil))
 
 ;;; XAO1 name escaping (see xa-xao-esc in src/xa_comp_mod.aln): \\ \s \t \n \r for backslash/space/TAB/LF/CR, \e for "".
+;; Map a special byte (backslash, space, tab, LF, CR) to its XAO1 ASCII escape sequence.
 (def xal-esc-rep (c)
   (cond
     ((fx= c 92) "\\\\")
@@ -1119,6 +1244,7 @@
     ((fx= c 13) "\\r")
     (t nil)))
 
+;; Tail-recursively escape special characters in a symbol name for XAO1 ASCII serialization.
 (def xal-esc-loop (s i n start acc)
   (if (fx>= i n)
     (bytes-concat (reverse (cons (sub s start n) acc)))
@@ -1127,6 +1253,7 @@
         (xal-esc-loop s (fx+ i 1) n start acc)
         (xal-esc-loop s (fx+ i 1) n (fx+ i 1) (cons r (cons (sub s start i) acc)))))))
 
+;; Escape an arbitrary symbol name into a single whitespace-free XAO1 ASCII token (empty -> \e).
 (def xal-esc (s)
   (if (fx= (len s) 0) "\\e" (xal-esc-loop s 0 (len s) 0 nil)))
 
@@ -1142,11 +1269,13 @@
            nil
            (xal-unesc-loop s (fx+ i 2) b (fx+ i 2) (cons rep (cons (sub s start i) acc))))))))
 
+;; Unescape an XAO1 symbol token slice (decoding \e to empty string), returning nil on malformed escapes.
 (def xal-unesc-slice (s a b)
   (if (and (fx= (fx- b a) 2) (fx= (at s a) 92) (fx= (at s (fx+ a 1)) 101))
     ""
     (xal-unesc-loop s a b a nil)))
 
+;; Serialize packed binary section definitions into XAO1 '<TAG> <sym> <off>' lines.
 (def xal-ser-defs-loop (tag bin pos n acc)
   (if (fx>= pos n)
     acc
@@ -1158,6 +1287,7 @@
            (ln (bytes-concat (list tag " " (xal-esc sym) " " (str off) "\n"))))
       (xal-ser-defs-loop tag bin s1 n (cons ln acc)))))
 
+;; Serialize packed x86-64 relocations into XAO1 '<TAG> <off> <sym>' lines.
 (def xal-ser-rels-loop (tag bin pos n sv256 acc)
   (if (fx>= pos n)
     acc
@@ -1167,12 +1297,14 @@
            (ln (bytes-concat (list tag " " (str off) " " (xal-esc sym) "\n"))))
       (xal-ser-rels-loop tag bin (fx+ pos 8) n sv256 (cons ln acc)))))
 
+;; Read an EXPORT closure/cstring field as either an external symbol name or '@cdata+<off>'.
 (def xal-read-exp-field-str (bin pos)
   (let ((off (xal-read-u32-at bin pos)))
     (if (fx= off 4294967295)
       (xal-read-str-at bin (fx+ pos 4))
       (values (cat "@cdata+" (str off)) (fx+ pos 4)))))
 
+;; Serialize packed binary EXPORT records into XAO1 ASCII lines.
 (def xal-ser-exports-loop (bin pos n acc)
   (if (fx>= pos n)
     acc
@@ -1183,6 +1315,7 @@
                  (ln (bytes-concat (list "EXPORT " (xal-esc fn) " " (xal-esc clo) " " (xal-esc cstr) " " (str ar) "\n"))))
             (xal-ser-exports-loop bin (fx+ p3 4) n (cons ln acc))))))))
 
+;; Serialize packed uniqueness/capability u64 mask tables into XAO1 ASCII lines.
 (def xal-ser-uniq-lines-loop (tag bin pos n acc)
   (if (fx>= pos n)
     acc
@@ -1191,6 +1324,7 @@
              (ln (bytes-concat (list tag " " (xal-esc nm) " " (str um) "\n"))))
         (xal-ser-uniq-lines-loop tag bin (fx+ p1 8) n (cons ln acc))))))
 
+;; Map an AArch64 3-bit relocation kind (0..3) to its XAO1 directive name.
 (def xal-a64-rel-tag (kind)
   (case kind
     (0 "TEXT_REL_A64_CALL26")
@@ -1199,6 +1333,7 @@
     (3 "TEXT_REL_A64_ABS64")
     (else (error "Invalid AArch64 relocation kind"))))
 
+;; Serialize packed AArch64 relocations (unpacking kind and 29-bit offset) into XAO1 ASCII lines.
 (def xal-ser-a64-rels-loop (bin pos n sv256 acc)
   (if (fx>= pos n)
     acc
@@ -1211,6 +1346,7 @@
            (ln (bytes-concat (list tag " " (str off) " " (xal-esc sym) "\n"))))
       (xal-ser-a64-rels-loop bin (fx+ pos 8) n sv256 (cons ln acc)))))
 
+;; Serialize an in-memory XaoObject back into canonical XAO1 ASCII format.
 (def xal-serialize-xao1 (obj)
   (let* ((obj-id (at obj 0))
          (init-sym (at obj 1))
@@ -1270,30 +1406,36 @@
       bytes-concat)))
 
 ;;; XAO1 ASCII Parser (zero-line-copy fast path using string-find)
+;; Check whether a byte is horizontal/CR line whitespace inside an XAO1 line (space, tab, CR).
 (def xal-is-line-ws (c)
   (or (fx= c 32) (fx= c 9) (fx= c 13)))
 
+;; Advance past leading horizontal whitespace within an XAO1 line slice.
 (def xal-skip-ws-l (s i end)
   (if (and (fx< i end) (xal-is-line-ws (at s i)))
     (xal-skip-ws-l s (fx+ i 1) end)
     i))
 
+;; Retreat past trailing horizontal whitespace within an XAO1 line slice.
 (def xal-trim-ws-r (s start i)
   (if (and (fx> i start) (xal-is-line-ws (at s (fx- i 1))))
     (xal-trim-ws-r s start (fx- i 1))
     i))
 
+;; Scan forward to the next whitespace byte or line end to delimit an XAO1 token.
 (def xal-scan-nonws (s i end)
   (if (and (fx< i end) (not (xal-is-line-ws (at s i))))
     (xal-scan-nonws s (fx+ i 1) end)
     i))
 
+;; Return the [start, end) bounds of the next whitespace-separated token in an XAO1 line.
 (def xal-next-tok (s i end)
   (let ((t0 (xal-skip-ws-l s i end)))
     (if (fx>= t0 end)
       (values -1 -1)
       (values t0 (xal-scan-nonws s t0 end)))))
 
+;; Parse '<sym> <offset>' arguments from an XAO1 *_DEF directive.
 (def xal-parse-def-args (s p0 end)
   (bind (a0 a1) (xal-next-tok s p0 end)
     (if (fx< a0 0)
@@ -1307,6 +1449,7 @@
               (bind (off ok) (xal-parse-int-slice s b0 b1)
                 (let ((nm (xal-unesc-slice s a0 a1))) (if (and ok (not (null nm))) (values nm off t) (values nil 0 nil)))))))))))
 
+;; Parse '<offset> <sym>' arguments from an XAO1 *_REL* directive.
 (def xal-parse-rel-args (s p0 end)
   (bind (a0 a1) (xal-next-tok s p0 end)
     (if (fx< a0 0)
@@ -1320,6 +1463,7 @@
               (bind (off ok) (xal-parse-int-slice s a0 a1)
                 (let ((nm (xal-unesc-slice s b0 b1))) (if (and ok (not (null nm))) (values off nm t) (values 0 nil nil)))))))))))
 
+;; Parse '<fn> <clo> <cstr> <arity>' arguments from an XAO1 EXPORT directive.
 (def xal-parse-exp-args (s p0 end)
   (bind (a0 a1) (xal-next-tok s p0 end)
     (if (fx< a0 0)
@@ -1347,6 +1491,7 @@
                             (values (vec n1 n2 n3 ar) t)
                             (values nil nil)))))))))))))))
 
+;; Parse '<name> <u60-mask>' arguments from XAO1 UNIQ_* or CAP_* directives.
 (def xal-parse-uniq-args (s p0 end)
   (bind (a0 a1) (xal-next-tok s p0 end)
     (if (fx< a0 0)
@@ -1360,6 +1505,7 @@
               (bind (um ok) (xal-parse-u60-slice s b0 b1)
                 (let ((nm (xal-unesc-slice s a0 a1))) (if (and ok (not (null nm))) (values nm um t) (values nil 0 nil)))))))))))
 
+;; Parse a strict 0/1 boolean flag argument from EFF_ESCAPE or PURE_IND_CALL directives.
 (def xal-parse-flag-arg (s p0 end)
   (bind (a0 a1) (xal-next-tok s p0 end)
     (if (fx< a0 0)
@@ -1378,6 +1524,7 @@
 ;;; 12:clen 13:cb 14:cdefs 15:crels 16:exps 17:uexp-map 18:uchk-map
 ;;; 19:cexp-map 20:cchk-map 21:eff-escape 22:pure-ind-call
 ;;; 23:is-a64 24:saw-a64-rel 25:saw-x64-rel 26:seen-arch
+;; Verify every section definition offset is within [0, sec-len] and below the 29-bit local-reloc limit.
 (def xal-check-defs-bounds (defs sec-len disallow-empty kind obj-id)
   (if (null defs)
     nil
@@ -1391,6 +1538,7 @@
         (cat "Object " obj-id ": " kind " " sym " offset " (str off) " out of range")
         (xal-check-defs-bounds (cdr defs) sec-len disallow-empty kind obj-id)))))
 
+;; Validate section sizes, arch/reloc consistency, and def bounds, then build the packed XaoObject.
 (def xal-xao1-finish (st saw-end)
   (let* ((obj-id (at st 0))
          (init-sym (at st 1))
@@ -1464,9 +1612,11 @@
                          21 (at st 22))))
          (values obj1 nil))))))
 
+;; Check that a parsed XAO1 *_LEN value succeeded and lies within [0, 256 MiB].
 (def xal-xao1-sec-len-ok (v ok)
   (and ok (fx>= v 0) (fx<= v 268435456)))
 
+;; Parse and alignment-check an AArch64 relocation line, packing (kind<<29 | off) into parse state.
 (def xal-parse-a64-rel-line (text r0 l1 lineno st kind tag)
   (bind (off sym ok) (xal-parse-rel-args text r0 l1)
     (if (and ok
@@ -1478,6 +1628,7 @@
         (values (put st1 24 t) nil nil))
       (values nil nil (cat "Line " (str lineno) ": malformed " tag)))))
 
+;; Dispatch and parse a single non-empty XAO1 directive line into the 27-slot parser state vector.
 (def xal-xao1-line (text l0 l1 lineno st)
   (bind (k0 k1) (xal-next-tok text l0 l1)
     (let ((tag (sub text k0 k1))
@@ -1623,6 +1774,7 @@
         (t
          (values nil nil (cat "Line " (str lineno) ": unknown XAO1 directive " tag)))))))
 
+;; Stream through XAO1 text line by line without copying lines until END or EOF.
 (def xal-parse-xao1-loop (text pos n lineno st)
   (if (fx>= pos n)
     (xal-xao1-finish st nil)
@@ -1639,6 +1791,7 @@
             (done (xal-xao1-finish st2 t))
             (t (xal-parse-xao1-loop text nxt n (fx+ lineno 1) st2))))))))
 
+;; Parse XAO1 ASCII compiler output inside a temporary arena into a packed XaoObject.
 (def xal-parse-xao1 (text)
   (let ((r (with-arena
              (bind (obj err)
@@ -1652,6 +1805,7 @@
 ;;; 5. Native Single-Pass Lisp Signature Scanner + Packed Binary Sig Cache (_sigs_v6.bin)
 ;;; ============================================================================
 
+;; Check whether a byte is Lisp whitespace recognized by the signature scanner.
 (def xal-is-lisp-ws (c)
   (or (fx= c 32)
     (fx= c 10)
@@ -1661,10 +1815,12 @@
     (fx= c 11)
     (and (fx>= c 28) (fx<= c 31))))
 
+;; Check whether a byte delimits a Lisp atom token in the signature scanner.
 (def xal-is-lisp-delim (c)
   (or (xal-is-lisp-ws c) (fx= c 40) (fx= c 41) (fx= c 34) (fx= c 39) (fx= c 59)
       (fx= c 44) (fx= c 96)))
 
+;; Skip a double-quoted Lisp string literal while respecting backslash escapes.
 (def xal-skip-lisp-str (s i n)
   (if (fx>= i n)
     n
@@ -1693,6 +1849,7 @@
       (str (car (at r 1)))
       raw)))
 
+;; Scan to the end of a Lisp atom and track whether any uppercase ASCII letter requires downcasing.
 (def xal-scan-lisp-atom (s i n has-up)
   (if (fx>= i n)
     (values i has-up)
@@ -1701,6 +1858,7 @@
         (values i has-up)
         (xal-scan-lisp-atom s (fx+ i 1) n (or has-up (and (fx>= c 65) (fx<= c 90))))))))
 
+;; Map a capability name string (io, fs-ro, fs-rw, fs, net, exec, actors, jit, try, dyn) to its bitmask.
 (def xal-cap-name-mask (c)
   (cond
     ((equal c "io") 1)
@@ -1715,18 +1873,21 @@
     ((equal c "dyn") 256)
     (t 0)))
 
+;; Convert a '!cap' token into its capability bitmask, or 0 if not a capability annotation.
 (def xal-cap-tok-mask (tok)
   (let ((n (len tok)))
     (if (and (fx>= n 2) (fx= (at tok 0) 33))
       (xal-cap-name-mask (sub tok 1 n))
       0)))
 
+;; Store a positive uniqueness/capability bitmask for name, deleting any stale zero entry.
 (def xal-put-nonzero-mask (mp nm mask)
   (cond
     ((fx> mask 0) (put mp nm mask))
     ((has mp nm) (del mp nm))
     (t mp)))
 
+;; Record a top-level public or private defun signature and its uniqueness/capability masks.
 (def xal-rec-defun (meta umask cmask defuns ldefuns top-ord mst)
   (let ((kind (at meta 0))
         (name (at meta 1))
@@ -1737,6 +1898,7 @@
         (values (put defuns name pc) ldefuns (cons (cons name pc) top-ord) (put (put mst 9 uq1) 11 cp1)))
       (values defuns (put ldefuns name pc) top-ord mst))))
 
+;; Qualify module-local definitions as '<mod>/<name>' and promote exported defs to public signatures.
 (def xal-finalize-mod-defs-loop (cur-mod mexp mdefs defuns ldefuns top-ord uniqs caps)
   (if (null mdefs)
     (values defuns ldefuns top-ord uniqs caps)
@@ -1758,23 +1920,27 @@
           cur-mod mexp (cdr mdefs)
           defuns (put ldefuns mangled ar) top-ord uniqs caps)))))
 
+;; Build a set of raw unqualified function names defined inside the current (module ...) block.
 (def xal-mdefs-raw-map (mdefs (acc !map)) -> !map
   (if (null mdefs)
     acc
     (xal-mdefs-raw-map (cdr mdefs) (put acc (at (car mdefs) 1) t))))
 
+;; Propagate unresolved module-body symbol references to top-level refs after excluding module-local defs.
 (def xal-flush-mod-refs-loop (ks mraw tr)
   (if (null ks)
     tr
     (let ((k (car ks)))
       (xal-flush-mod-refs-loop (cdr ks) mraw (if (has mraw k) tr (put tr k t))))))
 
+;; Flush deferred symbol references recorded inside a closed (module ...) block into unit-level references.
 (def xal-flush-mod-refs (mst)
   (let ((mrefs (at mst 13)))
     (if (fx= (len mrefs) 0)
       (at mst 12)
       (xal-flush-mod-refs-loop (map-keys mrefs) (xal-mdefs-raw-map (at mst 2) (map)) (at mst 12)))))
 
+;; Record a parsed defun signature either at file scope or inside the active (module ...) accumulator.
 (def xal-rec-form-def (kind name pc umask cmask mst defuns ldefuns top-ord)
   (let ((cur-mod (at mst 0))
         (mst0 (put (put (put mst 7 0) 8 0) 10 0)))
@@ -1784,10 +1950,12 @@
                       3 (put (at mst0 3) name t))))
         (values defuns ldefuns top-ord nm2)))))
 
+;; Append a length-prefixed token to the structural declaration fingerprint stream for cache invalidation.
 (def xal-push-decl-tok (mst tok)
   (let ((acc (at mst 6)))
     (put mst 6 (cons tok (cons (bytes-u32 (len tok)) acc)))))
 
+;; Append sorted '<pfx><name>:<mask>' tokens into the declaration hash stream so mask changes invalidate caches.
 (def xal-push-mask-decls-loop (pfx keys mp acc)
   (if (null keys)
     acc
@@ -1795,10 +1963,12 @@
            (tok (cat pfx k ":" (str (get mp k)))))
       (xal-push-mask-decls-loop pfx (cdr keys) mp (cons tok (cons (bytes-u32 (len tok)) acc))))))
 
+;; Mark the start of a structural top-level declaration (macro/struct/data/import/export) in the fingerprint stream.
 (def xal-decl-start (mst kind)
   (let ((cur-mod (at mst 0)))
     (xal-push-decl-tok (xal-push-decl-tok mst (cat "@" cur-mod)) (cat "(" kind))))
 
+;; Append sorted uniqueness and capability mask tokens to the declaration stream and return its SHA-256 hash.
 (def xal-finish-scan-decls (u2 c2 mst)
   (let* ((ukeys (map-keys u2))
          (drev1 (if (null ukeys) (at mst 6) (xal-push-mask-decls-loop "!u:" (xal-sort-str-list ukeys) u2 (at mst 6))))
@@ -1806,9 +1976,11 @@
          (drev2 (if (null ckeys) drev1 (xal-push-mask-decls-loop "!c:" (xal-sort-str-list ckeys) c2 drev1))))
     (if (null drev2) "" (xal-hash16 (bytes-concat (reverse drev2))))))
 
+;; Check whether the signature scanner state is currently inspecting a defun's return-type or capability header.
 (def xal-scan-in-hdr-p (hst)
   (or (fx= hst 9) (fx= hst 10) (fx= hst 12) (fx= hst 13) (fx= hst 14)))
 
+;; Single-pass tail-recursive Lisp scanner collecting defun arities, module exports, imports, refs, decl hashes, and !unique/cap masks.
 (def xal-scan-loop (s i n depth tq hst hkind hname pc defuns ldefuns top-ord (refs !map) mst) !try
   (let* ((cur-mod (at mst 0))
          (in-mod (not (fx= (len cur-mod) 0)))
@@ -2063,17 +2235,20 @@
                  (t
                   (xal-scan-loop s e n depth nil 0 0 "" 0 defuns ldefuns top-ord nrefs mst-tr)))))))))))
 
+;; Run the single-pass signature scanner over a source string to produce module/signature metadata.
 (def xal-scan-sigs (src) !try
   (xal-scan-loop
     src 0 (len src) 0 nil 0 0 "" 0 (map) (map) nil (map)
     (vec "" (map) nil (map) (map) (map) nil 0 0 (map) 0 (map) (map) (map))))
 
+;; Pack ordered (name . arity) public definitions into binary [u32 slen, name, u32 arity] records.
 (def xal-pack-top-ord-loop (xs acc)
   (if (null xs)
     (if (null acc) "" (bytes-concat (reverse acc)))
     (let* ((p (car xs)) (nm (car p)) (ar (cdr p)))
       (xal-pack-top-ord-loop (cdr xs) (cons (bytes-u32 ar) (cons nm (cons (bytes-u32 (len nm)) acc)))))))
 
+;; Pack candidate external symbol references (excluding locally defined functions) for dependency resolution.
 (def xal-pack-ext-cands-loop (keys defuns ldefuns mod-raw top-refs acc)
   (if (null keys)
     (if (null acc) "" (bytes-concat (reverse acc)))
@@ -2084,6 +2259,7 @@
         (xal-pack-ext-cands-loop (cdr keys) defuns ldefuns mod-raw top-refs acc)
         (xal-pack-ext-cands-loop (cdr keys) defuns ldefuns mod-raw top-refs (cons k (cons (bytes-u32 (len k)) acc)))))))
 
+;; Pack external module import names (excluding inline-defined modules) into binary records.
 (def xal-pack-imports-loop (keys self-mods acc)
   (if (null keys)
     (if (null acc) "" (bytes-concat (reverse acc)))
@@ -2094,6 +2270,7 @@
 
 ;;; Compact cached signature summary vec (10 slots — top-ord, ext-cands, imports, decls-h16, uniq-bin & cap-bin):
 ;;; 0:size 1:mtime 2:src-hash16 3:has-std-parse 4:top-ord-bin 5:ext-cands-bin 6:imports-bin 7:decls-h16 8:uniq-bin 9:cap-bin
+;; Scan a source file inside a temporary arena and pack its 10-slot XSG7 cached signature summary vector.
 (def xal-scan-summary (src sz mt hash16) !try
   (with-arena
     (let* ((sig (xal-scan-sigs src))
@@ -2114,6 +2291,7 @@
       (vec sz mt hash16 has-std tbin cbin ibin dbin ubin cbin-caps))))
 
 ;;; Binary Sig Cache (_sigs_v6.bin, magic "XSG7": zero-decode-loop O(1) entry slicing!)
+;; Serialize sorted signature cache map entries into the XSG7 binary blob.
 (def xal-enc-sig-entries (keys cmap acc)
   (if (null keys)
     (bytes-concat (reverse acc))
@@ -2145,12 +2323,14 @@
         (cons cpbin)
         (xal-enc-sig-entries (cdr keys) cmap)))))
 
+;; Atomically write and HMAC-sign the _sigs_v6.bin (XSG7) signature cache file.
 (def xal-save-sig-cache (key cache-path cmap) (!io !fs)
   (let* ((keys (xal-sort-str-list (map-keys cmap)))
          (hdr (list (bytes-u32 (xal-list-len keys)) "XSG7"))
          (blob (xal-enc-sig-entries keys cmap hdr)))
     (xal-atomic-write-auth key blob cache-path 420 "sigs")))
 
+;; Decode XSG7 binary signature cache entries into a path->summary-vector map with strict bounds checking.
 (def xal-dec-sig-entries (buf pos n rem (cmap !map)) -> !map
   (cond
     ((fx<= rem 0)
@@ -2192,6 +2372,7 @@
            buf cp1 n (fx- rem 1)
            (put cmap p (vec sz mt h16 hstd tbin cbin ibin dbin ubin cpbin))))))))
 
+;; Authenticate via HMAC-SHA256 and decode the XSG7 signature cache, returning an empty map on miss.
 (def xal-load-sig-cache (key cache-path) (!fs-ro !try)
   (let ((buf (xal-read-authentic key cache-path)))
     (cond
@@ -2206,6 +2387,7 @@
            (xal-dec-sig-entries buf 8 (len buf) cnt (map))))))))
 
 ;;; Format externs alist
+;; Format extern signature alist entries (arity plus optional uniqueness and capability masks) as S-expression strings.
 (def xal-fmt-extern-items (xs acc)
   (if (null xs)
     (reverse acc)
@@ -2221,6 +2403,7 @@
                    (bytes-concat (list "(" nm " . " (str v) ")")))))
       (xal-fmt-extern-items (cdr xs) (cons item acc)))))
 
+;; Render the externs signature list written to temporary compiler externs files.
 (def xal-format-externs (externs)
   (if (null externs)
     "()\n"
@@ -2230,6 +2413,7 @@
 ;;; 6. Manifest Reader (matching xa_xao_builder.read_manifest)
 ;;; ============================================================================
 
+;; Parse non-comment manifest lines, resolving each entry relative to CWD or the manifest directory.
 (def xal-read-manifest-loop (text pos n man-dir acc) !fs-ro
   (if (fx>= pos n)
     (values (reverse acc) nil)
@@ -2254,6 +2438,7 @@
 ;; The linker gives each file its own scope for `def-`/`defun-local` helpers (a private helper may shadow a public name of
 ;; another file inside its own unit), so only two PUBLIC definitions of one name in different files are an error here
 ;; (the whole-program CLI path rejects private collisions too, since it has one flat scope).
+;; Extract (name . is-public) from a top-level def/defun/def-/defun-local form, or nil otherwise.
 (def xal-dup-def-name (f)
   (if (and (pairp f) (pairp (cdr f)) (symbolp (car f)) (symbolp (nth 1 f))
            (or (equal (str (car f)) "def") (equal (str (car f)) "defun")
@@ -2261,6 +2446,7 @@
     (cons (str (nth 1 f)) (or (equal (str (car f)) "def") (equal (str (car f)) "defun")))
     nil))
 
+;; Scan one parsed file's top-level forms for cross-file duplicate definitions under strict or public-only rules.
 (def xal-dup-scan-forms (forms path seen strict)
   ;; seen: name -> (first-defining-path . path-of-the-public-definition-or-nil)
   (if (null forms)
@@ -2279,6 +2465,7 @@
              (put seen nm (cons (if prev (car prev) path) (if (cdr d) (if pub-path pub-path path) pub-path)))
              strict))))))
 
+;; Parse and check a list of manifest source files for cross-file duplicate definitions.
 (def xal-dup-scan-files (paths seen strict) (!fs-ro !try)
   (if (null paths)
     nil
@@ -2286,13 +2473,16 @@
            (r (if (car pr) (xal-dup-scan-forms (cdr pr) (car paths) seen strict) seen)))
       (if (stringp r) r (xal-dup-scan-files (cdr paths) r strict)))))
 
+;; Parse Alien source under xa-try for duplicate-definition checking, returning (nil . nil) on parse error.
 (def xal-dup-parse (src) !try
   (let ((r (xa-try (lambda () (parse-lisp src)))))
     (if (eq (at r 0) 'ok) (cons t (at r 1)) (cons nil nil))))
 
+;; Check manifest source files for cross-file duplicate public definitions (private helpers are unit-scoped in XAO).
 (def xal-manifest-dup-err (paths) (!fs-ro !try)
   (xal-dup-scan-files paths (map) nil))
 
+;; Read and resolve all source file paths from an Alien manifest file.
 (def xal-read-manifest (manifest-path) !fs-ro
   (if (null (sys-stat manifest-path))
     (values nil (cat "Manifest file not found: " manifest-path))
@@ -2303,6 +2493,7 @@
 ;;; 7. Multicore Two-Pass Streaming Immutable ELF64 Linker
 ;;; ============================================================================
 
+;; Construct the 64-byte ELF64 ET_EXEC header for x86-64 (EM_X86_64) or AArch64 (EM_AARCH64).
 (def xal-pack-ehdr-arch (entry-va is-a64)
   (bytes-concat
     (list
@@ -2319,9 +2510,11 @@
       (bytes-u32 2)                            ; e_phnum(2) | e_shentsize(0)<<16
       (bytes-u32 0)))) ; e_shnum(0) | e_shstrndx(0)<<16
 
+;; Construct the default x86-64 64-byte ELF64 executable header.
 (def xal-pack-ehdr (entry-va)
   (xal-pack-ehdr-arch entry-va nil))
 
+;; Construct a 56-byte PT_LOAD ELF64 program header with explicit alignment (4 KiB x86-64, 64 KiB AArch64).
 (def xal-pack-phdr-align (flags off vaddr filesz memsz palign)
   (bytes-concat
     (list
@@ -2334,6 +2527,7 @@
       (bytes-u64 memsz)
       (bytes-u64 palign))))
 
+;; Construct a 4 KiB-aligned PT_LOAD ELF64 program header.
 (def xal-pack-phdr (flags off vaddr filesz memsz)
   (xal-pack-phdr-align flags off vaddr filesz memsz 4096))
 
@@ -2350,6 +2544,7 @@
         (vec nil (bytes-concat (list "Object " obj-id ": " kind " " sym " offset " (str def-off) " out of range")))
         (xal-reg-defs-loop defs-bin s1 n base-va sec-len obj-id kind (put sym-va sym (fx+ base-va def-off)))))))
 
+;; Register a section's packed global definitions into the global symbol-to-VA map.
 (def xal-reg-defs (defs-bin base-va sec-len meta sym-va)
   (let ((r (xal-reg-defs-loop defs-bin 0 (len defs-bin) base-va sec-len (at meta 0) (at meta 1) sym-va)))
     (values (at r 0) (at r 1))))
@@ -2372,6 +2567,7 @@
         (values nil "Cannot link mixed x86-64 and aarch64 objects")
         (xal-detect-arch-loop (cdr objs) nx64 na64)))))
 
+;; Verify all input XaoObjects share one target architecture (x86-64 or aarch64), rejecting mixed links.
 (def xal-detect-arch (objs)
   (xal-detect-arch-loop objs nil nil))
 
@@ -2432,10 +2628,12 @@
                    is-a64
                    ven-counts))))))))))
 
+;; Start Pass 1a .text layout immediately after the 176-byte ELF64 header and two program headers.
 (def xal-p1-text-start (iobjs is-a64 ven-counts)
   (xal-p1-text iobjs 176 (map) (map) nil nil nil is-a64 ven-counts))
 
 ;;; AArch64 per-object x16 veneer island planner (deduplicated by target VA per object)
+;; Reserve a 16-byte deduplicated x16 branch veneer slot when an AArch64 branch target exceeds threshold distance.
 (def xal-a64-add-veneer (tva pc thresh vmap vlist-rev next-voff)
   (let* ((delta (fx- tva pc))
          (abs-d (if (fx< delta 0) (fx- 0 delta) delta)))
@@ -2444,6 +2642,7 @@
         (values (put vmap tva vva) (cons tva vlist-rev) (fx+ next-voff 16)))
       (values vmap vlist-rev next-voff))))
 
+;; Scan an object's AArch64 CALL26/JUMP26 relocations to plan out-of-range x16 veneer slots.
 (def xal-a64-scan-obj-rels (tr pos rlen obj-off sym-v256 sym-va thresh vmap vlist-rev next-voff)
   (if (fx>= pos rlen)
     (values vmap vlist-rev next-voff)
@@ -2464,6 +2663,7 @@
                 (xal-a64-scan-obj-rels tr (fx+ pos 8) rlen obj-off sym-v256 sym-va thresh vm2 vl2 nv2)))))
         (xal-a64-scan-obj-rels tr (fx+ pos 8) rlen obj-off sym-v256 sym-va thresh vmap vlist-rev next-voff)))))
 
+;; Pre-unpack external relocation symbol vectors for all objects with .text relocations before AArch64 veneer layout.
 (def xal-build-sym-v256-map (iobjs acc)
   (if (null iobjs)
     acc
@@ -2474,6 +2674,7 @@
         (xal-build-sym-v256-map (cdr iobjs) (put acc idx (xal-unpack-syms-v256 (at obj 13))))
         (xal-build-sym-v256-map (cdr iobjs) acc)))))
 
+;; Compute per-object AArch64 veneer tables and slot counts across all linked objects.
 (def xal-a64-scan-objs (iobjs toffs-map sym-v256-map sym-va thresh obj-vmaps obj-vlists ven-counts)
   (if (null iobjs)
     (values obj-vmaps obj-vlists ven-counts)
@@ -2497,6 +2698,7 @@
                   (put obj-vlists idx vl)
                   (put ven-counts idx (xal-list-len vl)))))))))))
 
+;; Scan synthesized xa_init_program AArch64 BL calls and reserve veneer slots for out-of-range init targets.
 (def xal-a64-scan-inits (init-syms cur-off sym-va thresh vmap vlist-rev next-voff)
   (if (null init-syms)
     (values vmap vlist-rev next-voff)
@@ -2507,6 +2709,7 @@
         (bind (vm2 vl2 nv2) (xal-a64-add-veneer tva pc thresh vmap vlist-rev next-voff)
           (xal-a64-scan-inits (cdr init-syms) (fx+ cur-off 4) sym-va thresh vm2 vl2 nv2))))))
 
+;; Plan all per-object and xa_init_program AArch64 veneers for the current .text layout iteration.
 (def xal-collect-a64-veneers (iobjs toffs-map sym-v256-map sym-va init-off init-syms init-end thresh)
   (bind (obj-vmaps obj-vlists vc1) (xal-a64-scan-objs iobjs toffs-map sym-v256-map sym-va thresh (map) (map) (map))
     (bind (init-vmap init-vl-rev codeend) (xal-a64-scan-inits init-syms (fx+ init-off 16) sym-va thresh (map) nil init-end)
@@ -2514,6 +2717,7 @@
              (vc2 (if (null init-vl) vc1 (put vc1 -1 (xal-list-len init-vl)))))
         (vec obj-vmaps obj-vlists init-vmap init-vl codeend vc2)))))
 
+;; Check whether two fixnum-keyed maps hold equal values for every listed key.
 (def xal-map-fx-keys-eq (ks m1 m2)
   (if (null ks)
     t
@@ -2522,10 +2726,12 @@
         (xal-map-fx-keys-eq (cdr ks) m1 m2)
         nil))))
 
+;; Test structural equality of two per-object veneer-count maps for fixed-point convergence.
 (def xal-map-fx-eq (m1 m2)
   (and (fx= (len m1) (len m2))
        (xal-map-fx-keys-eq (map-keys m1) m1 m2)))
 
+;; Iterate AArch64 .text layout and veneer planning (up to 64 rounds) until veneer counts reach a fixed point.
 (def xal-p1-layout-a64-loop (iobjs sym-v256-map thresh ven-counts iter)
   (if (fx>= iter 64)
     (vec nil nil 0 0 nil nil nil nil nil nil nil 0 "AArch64 veneer layout failed to converge")
@@ -2548,6 +2754,7 @@
                  (at vres 0) (at vres 1) (at vres 2) (at vres 3) codeend0 nil)
             (xal-p1-layout-a64-loop iobjs sym-v256-map thresh new-vc (fx+ iter 1))))))))
 
+;; Execute Pass 1a .text layout, running iterative veneer convergence on AArch64 or a single pass on x86-64.
 (def xal-p1-layout-text (iobjs is-a64 veneer-thresh)
   (if is-a64
     (let ((sym-v256-map (xal-build-sym-v256-map iobjs (map))))
@@ -2576,6 +2783,7 @@
               (vec 0 nil nil err)
               (xal-p1-cdata-loop (cdr iobjs) (fx+ base clen) datavaddr sym-va2 (put cva-map idx cva)))))))))
 
+;; Lay out a group of objects' .cdata sections (8-byte aligned) and register non-xclo global symbols.
 (def xal-p1-cdata (iobjs cur-dlen datavaddr sym-va cva-map)
   (let ((r (xal-p1-cdata-loop iobjs cur-dlen datavaddr sym-va cva-map)))
     (values (at r 0) (at r 1) (at r 2) (at r 3))))
@@ -2599,11 +2807,13 @@
               (vec 0 nil nil err)
               (xal-p1-gmdata-loop (cdr iobjs) byte-slot def-slot kind (fx+ base slen) datavaddr sym-va2 (put va-map idx bva)))))))))
 
+;; Lay out contiguous .gdata or .mdata sections across all objects and register their global symbol VAs.
 (def xal-p1-gmdata-start (iobjs spec cur-dlen datavaddr sym-va)
   (let ((r (xal-p1-gmdata-loop iobjs (at spec 0) (at spec 1) (at spec 2) cur-dlen datavaddr sym-va (map))))
     (values (at r 0) (at r 1) (at r 2) (at r 3))))
 
 ;;; Pass 1d: Single-pass direct exports collector (ZERO exp-map HAMT & ZERO sym-va lookups on local exports!)
+;; Decode an EXPORT closure/cstring field into a resolved .cdata VA (when local) or an external symbol string.
 (def xal-read-exp-va-or-sym (bin pos cdata-va cdata-len)
   (let ((off (xal-read-u32-at bin pos)))
     (cond
@@ -2612,6 +2822,7 @@
        (error "export cdata offset out of range"))
       (t (values (fx+ cdata-va off) (fx+ pos 4))))))
 
+;; Scan one object's packed EXPORT table, emitting fast-path 24-byte entries unless duplicates or external refs appear.
 (def xal-collect-exps-obj (bin pos n cinfo seen dups has-ext n-exps chunks)
   (if (fx>= pos n)
     (vec seen dups has-ext n-exps chunks)
@@ -2633,6 +2844,7 @@
                   (xal-collect-exps-obj
                     bin np n cinfo nseen dups ext-now (fx+ n-exps 1) nch))))))))))
 
+;; Collect all objects' exports in a single pass, producing finished xa_exports_table bytes on the fast path.
 (def xal-collect-exps-all (iobjs cva-map seen dups has-ext n-exps chunks)
   (if (null iobjs)
     (let ((fast-bytes (if (or has-ext (fx> (len dups) 0))
@@ -2653,11 +2865,13 @@
             (cdr iobjs) cva-map
             (at r 0) (at r 1) (at r 2) (at r 3) (at r 4)))))))
 
+;; Run the fast single-pass export collector and report duplicate/external flags for slow-path fallback.
 (def xal-collect-exps-fast (iobjs cva-map)
   (let ((r (xal-collect-exps-all iobjs cva-map (map) (map) nil 0 nil)))
     (values (at r 0) (at r 1) (at r 2) (at r 3))))
 
 ;;; Pass 2a: Resolve external rel-syms-bin -> flat u64 VA string, with lazy xclo:* fallback!
+;; Resolve one object's interned external symbols into a packed u64 VA table, recording any missing symbols.
 (def xal-resolve-obj-syms-loop (bin pos n sym-va miss-map miss-rev vas-rev had-miss)
   (if (fx>= pos n)
     (vec (if (null vas-rev) "" (bytes-concat (reverse vas-rev))) miss-map miss-rev had-miss)
@@ -2671,10 +2885,12 @@
           (t
            (xal-resolve-obj-syms-loop bin npos n sym-va (put miss-map sym t) (cons sym miss-rev) (cons (bytes-u64 0) vas-rev) t)))))))
 
+;; Resolve an object's rel-syms binary against global sym-va and accumulate unresolved symbol names.
 (def xal-resolve-obj (rbin sym-va miss-map miss-rev)
   (let ((r (xal-resolve-obj-syms-loop rbin 0 (len rbin) sym-va miss-map miss-rev nil nil)))
     (values (at r 0) (at r 1) (at r 2) (at r 3))))
 
+;; Resolve external symbol VA tables for all objects, tracking which objects had unresolved symbols.
 (def xal-resolve-all-objs-loop (iobjs sym-va miss-map miss-rev vas-map miss-iobjs)
   (if (null iobjs)
     (vec vas-map miss-map miss-rev (reverse miss-iobjs))
@@ -2688,10 +2904,12 @@
             (cdr iobjs) sym-va mm2 mr2 (put vas-map idx vbin)
             (if hmiss (cons pair miss-iobjs) miss-iobjs)))))))
 
+;; Run Pass 2a symbol resolution across all objects to produce per-object VA tables and missing-symbol lists.
 (def xal-resolve-all-objs (iobjs sym-va)
   (let ((r (xal-resolve-all-objs-loop iobjs sym-va (map) nil (map) nil)))
     (values (at r 0) (at r 1) (at r 2) (at r 3))))
 
+;; Check whether any unresolved symbol starts with 'xclo:', triggering lazy closure symbol registration.
 (def xal-has-xclo-sym (syms)
   (if (null syms)
     nil
@@ -2716,6 +2934,7 @@
          (xal-scan-xclo-defs-loop xbin s1 n cva cdata-len need-map (put sym-va sym (fx+ cva off))))
         (t (xal-scan-xclo-defs-loop xbin s1 n cva cdata-len need-map sym-va))))))
 
+;; Lazily register only the deferred xclo:* closure VAs actually referenced by relocations or exports.
 (def xal-resolve-lazy-xclo (iobjs cva-map need-map sym-va)
   (if (null iobjs)
     sym-va
@@ -2730,6 +2949,7 @@
           (cdr iobjs) cva-map need-map
           (xal-scan-xclo-defs-loop xbin 0 xlen (get cva-map idx) (len (at obj 6)) need-map sym-va))))))
 
+;; Re-resolve only objects that previously missed symbols after lazy xclo:* registration populates sym-va.
 (def xal-reresolve-missed-objs (miss-iobjs sym-va vas-map mm mr)
   (if (null miss-iobjs)
     (values vas-map mm mr)
@@ -2739,6 +2959,7 @@
       (bind (vbin mm2 mr2 _hm) (xal-resolve-obj rbin sym-va mm mr)
         (xal-reresolve-missed-objs (cdr miss-iobjs) sym-va (put vas-map idx vbin) mm2 mr2)))))
 
+;; Verify every symbol in a list (such as init_syms) is defined in sym-va, recording any missing entries.
 (def xal-check-sym-list (syms sym-va miss-map miss-rev)
   (if (null syms)
     (values miss-map miss-rev)
@@ -2767,6 +2988,7 @@
                           (cons cstr-v mr1) mr1)))
               (xal-collect-ext-exp-obj bin (fx+ p3 4) n cinfo sym-va mm2 mr2))))))))
 
+;; Collect unresolved external closure/cstring symbols referenced by EXPORT tables across all objects.
 (def xal-collect-ext-exp-all (iobjs cva-map sym-va mm mr)
   (if (null iobjs)
     (values mm mr)
@@ -2811,6 +3033,7 @@
                            (mr2 (if (or clo-va (get mm1 cv)) mr1 (cons cv mr1))))
                       (xal-build-exps-slow-obj bin np n cinfo dups ndone sym-va mm2 mr2 chunks))))))))))))
 
+;; Build the null-terminated xa_exports_table on the slow path when duplicate exports or external refs exist.
 (def xal-build-exps-slow-all (iobjs cva-map dups dup-done sym-va mm mr chunks)
   (if (null iobjs)
     (vec (if mr "" (bytes-concat (reverse (cons (xal-zeros 24) chunks)))) mm mr)
@@ -2826,15 +3049,18 @@
             (cdr iobjs) cva-map dups
             (at r 0) sym-va (at r 1) (at r 2) (at r 3)))))))
 
+;; Entrypoint for slow-path xa_exports_table construction preserving first-seen order with last-definition-wins.
 (def xal-build-exps-slow (iobjs cfg sym-va mm mr)
   (let ((r (xal-build-exps-slow-all iobjs (at cfg 0) (at cfg 1) (map) sym-va mm mr nil)))
     (values (at r 0) (at r 1) (at r 2))))
 
+;; Take at most the first k elements from a list (used to bound missing-symbol diagnostics).
 (def xal-take-n (xs k acc)
   (if (or (null xs) (fx<= k 0))
     (reverse acc)
     (xal-take-n (cdr xs) (fx- k 1) (cons (car xs) acc))))
 
+;; Format up to 20 unresolved symbol names (plus remaining count) into a link error message.
 (def xal-format-missing (miss-list)
   (let* ((tot (xal-list-len miss-list))
          (prev (string-join (xal-take-n miss-list 20 nil) ", "))
@@ -2842,6 +3068,7 @@
     (bytes-concat (list "Unresolved symbols (" (str tot) "): " prev more))))
 
 ;;; Pass 2b: Per-Object & Split-Slice Relocation Patching (local bit31 + external v256!)
+;; Resolve a relocation target_code to a VA using local section base VAs (bit31=1) or external v256 table (bit31=0).
 (def xal-resolve-target (tc base-vas vas-v256)
   (if (fx>= tc 2147483648)
     (let ((bva (at base-vas (fxand (fxshr tc 29) 3))))
@@ -2850,6 +3077,7 @@
         (fx+ bva (fxand tc 536870911))))
     (xal-v256-ref vas-v256 tc)))
 
+;; Apply sorted x86-64 PC-relative 32-bit relocations (TEXT_REL32) to a .text byte slice with overflow checks.
 (def xal-patch-text-loop (tbytes tlim text-va rel-bin pos rend base-vas vas-v256 prev chunks obj-id)
   (if (fx>= pos rend)
     (let ((c2 (if (fx< prev tlim) (cons (sub tbytes prev tlim) chunks) chunks)))
@@ -2872,6 +3100,7 @@
                         (c2 (cons (bytes-u32 rel) c1)))
                    (xal-patch-text-loop tbytes tlim text-va rel-bin (fx+ pos 8) rend base-vas vas-v256 (fx+ rel-off 4) c2 obj-id)))))))))))
 
+;; Apply sorted AArch64 relocations (CALL26/JUMP26 with veneers, ADRP+ADD ADR21, and ABS64) to a .text slice.
 (def xal-patch-text-a64-loop (tbytes tlim text-va rel-bin pos rend base-vas vas-v256 a64-cfg prev chunks obj-id)
   (if (fx>= pos rend)
     (let ((c2 (if (fx< prev tlim) (cons (sub tbytes prev tlim) chunks) chunks)))
@@ -2939,6 +3168,7 @@
                   (let ((c2 (cons (bytes-u64 tva) c1)))
                     (xal-patch-text-a64-loop tbytes tlim text-va rel-bin (fx+ pos 8) rend base-vas vas-v256 a64-cfg (fx+ rel-off 8) c2 obj-id))))))))))))
 
+;; Apply sorted 64-bit absolute relocations (CDATA_REL64) to a .cdata buffer.
 (def xal-patch-cdata-loop (cbytes clen rel-bin pos rlen base-vas vas-v256 prev chunks obj-id)
   (if (fx>= pos rlen)
     (let ((c2 (if (fx< prev clen) (cons (sub cbytes prev clen) chunks) chunks)))
@@ -2962,6 +3192,7 @@
 ;;; kind=0 (whole obj): #(0 idx tb tr cb cr bvas vbin oid work-size a64-cfg)
 ;;; kind=1 (text slice): #(1 key tb tr (vec t0 t1 r0 r1) nil bvas vbin oid work-size a64-cfg)
 ;;; kind=2 (cdata only): #(2 key nil nil cb cr bvas vbin oid work-size a64-cfg)
+;; Execute one relocation-patching job (whole object, split .text slice, or .cdata-only) inside a temporary arena.
 (def xal-exec-patch-job (job)
   (with-arena
     (let* ((kind (at job 0))
@@ -3006,6 +3237,7 @@
              (vec 'err key (at pc-res 1))
              (vec 'ok key (at pc-res 0)))))))))
 
+;; Actor worker loop receiving relocation patch jobs and returning tagged patched byte chunks until nil shutdown.
 (def xal-patch-worker-loop (parent) !actors
   (let ((cont (recv-match
                 (nil nil)
@@ -3014,6 +3246,7 @@
                        t)))))
     (if cont (xal-patch-worker-loop parent) nil)))
 
+;; Coordinator loop collecting parallel relocation patch results and draining workers cleanly on completion or error.
 (def xal-patch-pool-loop (rem-jobs pending pmap first-err) !actors
   (if (fx<= pending 0)
     (values pmap first-err)
@@ -3032,6 +3265,7 @@
           (send wpid (car rem-jobs))
           (xal-patch-pool-loop (cdr rem-jobs) pending npmap nerr))))))
 
+;; Run relocation patch jobs sequentially when workers <= 1 or only one job exists.
 (def xal-patch-seq-loop (jobs pmap)
   (if (null jobs)
     (values pmap nil)
@@ -3040,11 +3274,13 @@
         (values nil (at res 2))
         (xal-patch-seq-loop (cdr jobs) (put pmap (at res 1) (at res 2)))))))
 
+;; Spawn n actor workers for parallel relocation patching.
 (def xal-spawn-patch-workers (parent n acc) !actors
   (if (fx<= n 0)
     acc
     (xal-spawn-patch-workers parent (fx- n 1) (cons (spawn xal-patch-worker-loop (list parent)) acc))))
 
+;; Execute relocation patch jobs either sequentially or across a work-stealing LPT actor pool.
 (def xal-run-patch-jobs (jobs workers) !actors
   (cond
     ((null jobs) (values (map) nil))
@@ -3105,6 +3341,7 @@
               (xal-build-patch-jobs (cdr iobjs) toffs-map gva-map mva-map cva-map vas-map workers a64-cfg (cons job acc)))))))))
 
 ;;; Final chunk assembly helpers (only ~250 whole-section chunks!)
+;; Assemble aligned patched .text buffers (reassembling 4-way split slices) and AArch64 veneer islands in order.
 (def xal-emit-texts-patched (iobjs toffs-map cur-off pmap is-a64 obj-vlists chunks)
   (if (null iobjs)
     (values cur-off chunks)
@@ -3132,6 +3369,7 @@
           (xal-emit-texts-patched (cdr iobjs) toffs-map toff-v pmap is-a64 obj-vlists c2))
         (xal-emit-texts-patched (cdr iobjs) toffs-map end-off pmap is-a64 obj-vlists c1)))))
 
+;; Emit x86-64 relative CALL instructions for each unit init routine followed by leave/ret in xa_init_program.
 (def xal-emit-init-calls (init-syms cur-off sym-va chunks)
   (if (null init-syms)
     (values (fx+ cur-off 2) (cons (xal-bytes-of '(201 195)) chunks) nil) ; leave; ret
@@ -3146,6 +3384,7 @@
           sym-va
           (cons (bytes-u32 rel) (cons (bytes-byte 232) chunks)))))))
 
+;; Emit AArch64 BL calls (via veneers when out of range) for each unit init routine plus epilogue in xa_init_program.
 (def xal-emit-init-calls-a64 (init-syms cur-off sym-va veneer-map veneer-thresh chunks)
   (if (null init-syms)
     (let ((c1 (cons (bytes-u32 3596551104)
@@ -3171,6 +3410,7 @@
                 sym-va veneer-map veneer-thresh
                 (cons (bytes-u32 word) chunks)))))))))
 
+;; Emit 16-byte AArch64 x16 absolute-branch veneer trampolines (movz/movk/movk/br x16) for each target VA.
 (def xal-emit-a64-veneers (tvas cur-off chunks)
   (if (null tvas)
     (values cur-off chunks)
@@ -3182,6 +3422,7 @@
            (c1 (cons (bytes-u32 w3) (cons (bytes-u32 w2) (cons (bytes-u32 w1) (cons (bytes-u32 w0) chunks))))))
       (xal-emit-a64-veneers (cdr tvas) (fx+ cur-off 16) c1))))
 
+;; Assemble 8-byte-aligned patched .cdata sections into the ELF data segment chunk list.
 (def xal-emit-cdatas-patched (iobjs cur-dlen pmap chunks)
   (if (null iobjs)
     (values cur-dlen chunks)
@@ -3207,6 +3448,7 @@
                (c1 (if (fx> clen 0) (cons cb c0) c0)))
           (xal-emit-cdatas-patched (cdr iobjs) (fx+ cur-dlen (fx+ pad clen)) pmap c1))))))
 
+;; Assemble 8-byte-aligned .gdata or .mdata sections into the ELF data segment chunk list.
 (def xal-emit-gmdatas (iobjs byte-slot def-slot cur-dlen chunks)
   (if (null iobjs)
     (values cur-dlen chunks)
@@ -3221,11 +3463,13 @@
                (c1 (if (fx> blen 0) (cons b c0) c0)))
           (xal-emit-gmdatas (cdr iobjs) byte-slot def-slot (fx+ cur-dlen (fx+ pad blen)) c1))))))
 
+;; Sum total packed 8-byte relocation entries across all objects for link statistics.
 (def xal-count-rels-loop (objs slot acc)
   (if (null objs)
     acc
     (xal-count-rels-loop (cdr objs) slot (fx+ acc (fxshr (len (at (car objs) slot)) 3)))))
 
+;; Unpack one object's UNIQ_EXPORT or CAP_EXPORT binary table into a global fn -> (owner-idx . mask) map.
 (def xal-collect-all-uexp-bin (bin pos n oi (mp !map)) -> !map
   (if (fx>= pos n)
     mp
@@ -3233,6 +3477,7 @@
       (let ((um (xal-read-u64-at bin p1)))
         (xal-collect-all-uexp-bin bin (fx+ p1 8) n oi (put mp nm (cons oi um)))))))
 
+;; Collect all exported !unique parameter bitmasks across all linked objects.
 (def xal-collect-all-uexp (iobjs (mp !map)) -> !map
   (if (null iobjs)
     mp
@@ -3244,12 +3489,14 @@
         (cdr iobjs)
         (if (fx= ulen 0) mp (xal-collect-all-uexp-bin ue 0 ulen oi mp))))))
 
+;; Strip the trailing '$u' uniqueness specialization suffix from a mangled symbol name.
 (def xal-strip-uniq-suffix (s)
   (let ((n (len s)))
     (if (and (fx>= n 3) (string-eq-at s (fx- n 2) "$u"))
       (sub s 0 (fx- n 2))
       s)))
 
+;; Classify a relocation symbol as ('fn . name) or ('clo . name) for cross-unit !unique and capability verification.
 (def xal-parse-rel-sym (sym)
   (let ((n (len sym)))
     (cond
@@ -3263,6 +3510,7 @@
        (cons 'clo (string-downcase (xal-strip-uniq-suffix (sub sym 7 n)))))
       (t nil))))
 
+;; Enforce that no !unique function escapes as a cross-unit closure and that every cross-unit caller matches UNIQ_EXPORT.
 (def xal-check-obj-uniq-rels (rbin pos n oi obj-uchk all-uexp)
   (if (fx>= pos n)
     nil
@@ -3286,6 +3534,7 @@
                    (cat "Link error: cross-unit !unique contract mismatch for " fn))))
               (t (xal-check-obj-uniq-rels rbin npos n oi obj-uchk all-uexp)))))))))
 
+;; Verify !unique contract consistency for every object's external relocations.
 (def xal-verify-uniq-links-loop (iobjs all-uexp)
   (if (null iobjs)
     nil
@@ -3300,6 +3549,7 @@
                (err (xal-check-obj-uniq-rels rbin 0 rlen oi obj-uchk all-uexp)))
           (if err err (xal-verify-uniq-links-loop (cdr iobjs) all-uexp)))))))
 
+;; Run cross-unit !unique contract and non-escaping closure verification across all linked XaoObjects.
 (def xal-verify-uniq-links (iobjs)
   (with-arena
     (let ((all-uexp (xal-collect-all-uexp iobjs (map))))
@@ -3307,6 +3557,7 @@
         nil
         (xal-verify-uniq-links-loop iobjs all-uexp)))))
 
+;; Aggregate all CAP_EXPORT masks plus global EFF_ESCAPE and PURE_IND_CALL flags across all linked objects.
 (def xal-collect-cap-info (iobjs (all-cexp !map) any-ee any-pic)
   (if (null iobjs)
     (vec all-cexp any-ee any-pic)
@@ -3320,6 +3571,7 @@
            (npic (or any-pic (at obj 21))))
       (xal-collect-cap-info (cdr iobjs) nce nee npic))))
 
+;; Verify cross-unit capability masks and reject effectful closure escapes without !dyn.
 (def xal-check-obj-cap-rels (rbin pos n oi obj-ee obj-cchk all-cexp)
   (if (fx>= pos n)
     nil
@@ -3357,6 +3609,7 @@
                   (t
                    (xal-check-obj-cap-rels rbin npos n oi obj-ee obj-cchk all-cexp)))))))))))
 
+;; Verify capability contract consistency for every object's external relocations.
 (def xal-verify-cap-links-loop (iobjs all-cexp)
   (if (null iobjs)
     nil
@@ -3372,6 +3625,7 @@
                (err (xal-check-obj-cap-rels rbin 0 rlen oi obj-ee obj-cchk all-cexp)))
           (if err err (xal-verify-cap-links-loop (cdr iobjs) all-cexp)))))))
 
+;; Enforce cross-unit static capability safety, rejecting pure dynamic closure calls combined with escaping effectful closures.
 (def xal-verify-cap-links (iobjs)
   (with-arena
     (let* ((info (xal-collect-cap-info iobjs (map) nil nil))
@@ -3386,6 +3640,7 @@
 
 ;;; Main Linker Entry: returns (values stats-vec err-or-nil)
 ;;; stats-vec: #(out-elf elf-bytes code-bytes data-bytes bss-bytes symbols exports rel32 rel64)
+;; Link XaoObjects into an ELF64 executable (verify arch/!unique/caps, Pass 1 layout, lazy xclo, Pass 2 parallel patch, emit).
 (def xal-link-xao-objects-with-thresh (objs out-elf bss-size workers veneer-thresh) (!fs !exec !actors !try)
   (cond
     ((null objs) (values nil "Cannot link empty object list"))
@@ -3506,9 +3761,11 @@
                                                                           rt-iobjs nonrt-iobjs exp-bytes n-exps need-prof
                                                                           objs bss-size out-elf is-a64 obj-vlists init-vmap init-vlist veneer-thresh))))))))))))))))))))))))))))))))))))
 
+;; Link XaoObjects into an ELF64 executable using the default 128 MiB AArch64 veneer threshold.
 (def xal-link-xao-objects (objs out-elf bss-size workers) (!fs !exec !actors !try)
   (xal-link-xao-objects-with-thresh objs out-elf bss-size workers 134217728))
 
+;; Concatenate ELF64 headers, patched .text, synthesized xa_init_program, .data segments, and atomically publish the binary.
 (def xal-link-emit-elf64 (st) (!fs !exec !try)
   (let* ((start-va (at st 0))
          (codeend (at st 1))
@@ -3595,6 +3852,7 @@
 ;;; 8. Multicore Spawn Worker Pools (Parallel Scan & Parallel Compile)
 ;;; ============================================================================
 
+;; Send one initial job to each spawned actor worker and return remaining queued jobs plus active count.
 (def xal-dispatch-init (pids jobs pending) !actors
   (if (or (null pids) (null jobs))
     (values jobs pending)
@@ -3603,16 +3861,19 @@
       (xal-dispatch-init (cdr pids) (cdr jobs) (fx+ pending 1)))))
 
 ;;; 8a. Parallel Source Content Hashing (keeps 3.5MB+ source strings OFF main thread GC heap!)
+;; Read a source file under xa-try, returning nil on I/O error.
 (def xal-read-input (path) (!fs-ro !try)
   (let ((result (xa-try (lambda () (read-file path)))))
     (if (eq (at result 0) 'ok) (at result 1) nil)))
 
+;; Stat and read a non-directory file without !try for worker actor contexts.
 (def xal-read-input-notry (path) !fs-ro
   (let ((st (sys-stat path)))
     (if (or (null st) (nth 3 st))
       nil
       (read-file path))))
 
+;; Stat, read, and SHA-256 hash a worker's assigned batch of source files off the main heap.
 (def xal-hash-batch-loop (items acc) (!fs-ro !try)
   (if (null items)
     (vec 'ok (reverse acc))
@@ -3629,21 +3890,26 @@
             (vec 'err (cat "Cannot read source file: " p))
             (xal-hash-batch-loop (cdr items) (cons (vec idx p sz mt (xal-hash16 src)) acc))))))))
 
+;; Actor worker entrypoint that hashes a batch of source files and replies to the coordinator.
 (def xal-hash-worker-fn (parent batch) (!fs-ro !actors !try)
   (send parent (xal-hash-batch-loop batch nil)))
 
+;; Prepend an item into bucket bi of a round-robin worker batch vector.
 (def xal-bucket-add (bvec bi item)
   (put bvec bi (cons item (at bvec bi))))
 
+;; Partition manifest paths round-robin across nw worker buckets for parallel content hashing.
 (def xal-split-batches-loop (paths idx nw bvec)
   (if (null paths)
     bvec
     (let ((bi (fxmod idx nw)))
       (xal-split-batches-loop (cdr paths) (fx+ idx 1) nw (xal-bucket-add bvec bi (cons idx (car paths)))))))
 
+;; Allocate a vector of n nil slots to hold worker job buckets.
 (def xal-make-nil-vec-loop (n acc)
   (if (fx<= n 0) (apply vec acc) (xal-make-nil-vec-loop (fx- n 1) (cons nil acc))))
 
+;; Spawn one content-hashing actor per populated bucket.
 (def xal-spawn-hash-batches (bvec i nw parent) (!fs-ro !actors !try)
   (if (fx>= i nw)
     nil
@@ -3651,12 +3917,14 @@
       (spawn xal-hash-worker-fn (list parent (reverse (at bvec i))))
       (xal-spawn-hash-batches bvec (fx+ i 1) nw parent))))
 
+;; Merge a worker's returned (idx, path, size, mtime, hash16) records into the index map.
 (def xal-insert-hash-batch (ents hmap)
   (if (null ents)
     hmap
     (let ((e (car ents)))
       (xal-insert-hash-batch (cdr ents) (put hmap (at e 0) e)))))
 
+;; Collect results from all spawned hashing workers, preserving the first I/O error if any.
 (def xal-recv-hash-batches (rem hmap first-err) !actors
   (if (fx<= rem 0)
     (values hmap first-err)
@@ -3667,11 +3935,13 @@
         (xal-recv-hash-batches (fx- rem 1) (xal-insert-hash-batch (cdr res) hmap) first-err)
         (xal-recv-hash-batches (fx- rem 1) hmap (if first-err first-err (cdr res)))))))
 
+;; Reconstruct the manifest-ordered fstats list from the index-keyed hash result map.
 (def xal-collect-ordered-fstats (hmap i n acc)
   (if (fx>= i n)
     (reverse acc)
     (xal-collect-ordered-fstats hmap (fx+ i 1) n (cons (get hmap i) acc))))
 
+;; Stat, read, and SHA-256 hash manifest source files sequentially when workers <= 1 or < 8 files.
 (def xal-hash-seq-fstats (paths idx acc) (!fs-ro !try)
   (if (null paths)
     (values (reverse acc) nil)
@@ -3686,6 +3956,7 @@
             (values nil (cat "Cannot read source file: " p))
             (xal-hash-seq-fstats (cdr paths) (fx+ idx 1) (cons (vec idx p sz mt (xal-hash16 src)) acc))))))))
 
+;; Content-hash all manifest source files (in parallel via actors for >= 8 files) to drive plan and sig caching.
 (def xal-hash-all-sources (paths workers) (!fs-ro !actors !try)
   (let ((n (xal-list-len paths)))
     (if (or (fx<= workers 1) (fx< n 8))
@@ -3699,22 +3970,26 @@
             (values (xal-collect-ordered-fstats hmap 0 n nil) nil)))))))
 
 ;;; 8a2. Parallel Signature Scanning (workers read their own file path — zero main-heap src garbage!)
+;; Re-read a source file under xa-try and verify its SHA-256 still matches the pre-hashed expected digest (TOCTOU guard).
 (def xal-read-matching-source (path expected) (!fs-ro !try)
   (let ((source (xal-read-input path)))
     (if (and source (equal (xal-hash16 source) expected))
       source
       nil)))
 
+;; Re-read a source file without !try and verify its SHA-256 matches the expected digest (TOCTOU guard).
 (def xal-read-matching-source-notry (path expected) !fs-ro
   (let ((source (xal-read-input-notry path)))
     (if (and source (equal (xal-hash16 source) expected))
       source
       nil)))
 
+;; Verify a job's source file has not changed and run the signature scanner to build its XSG7 summary.
 (def xal-scan-matching-source (job) (!fs-ro !try)
   (let ((source (xal-read-matching-source (at job 1) (at job 4))))
     (if (null source) nil (xal-scan-summary source (at job 2) (at job 3) (at job 4)))))
 
+;; Actor worker loop receiving signature-scan jobs and replying with scanned summaries until nil shutdown.
 (def xal-scan-worker-loop (parent) (!fs-ro !actors !try)
   (let ((cont (recv-match
                 (nil nil)
@@ -3723,6 +3998,7 @@
                        t)))))
     (if cont (xal-scan-worker-loop parent) nil)))
 
+;; Coordinator loop feeding signature-scan misses to workers and collecting indexed scan results.
 (def xal-scan-pool-loop (rem-jobs pending res-map) !actors
   (if (fx<= pending 0)
     res-map
@@ -3740,6 +4016,7 @@
           (send wpid (car rem-jobs))
           (xal-scan-pool-loop (cdr rem-jobs) pending nmap))))))
 
+;; Scan signature-cache misses sequentially when workers <= 1 or only one miss exists.
 (def xal-run-scan-seq (misses acc) (!fs-ro !try)
   (if (null misses)
     acc
@@ -3747,11 +4024,13 @@
            (sum (xal-scan-matching-source job)))
       (xal-run-scan-seq (cdr misses) (put acc (at job 0) sum)))))
 
+;; Spawn n actor workers for parallel Lisp signature scanning.
 (def xal-spawn-scan-workers (parent n acc) (!fs-ro !actors !try)
   (if (fx<= n 0)
     acc
     (xal-spawn-scan-workers parent (fx- n 1) (cons (spawn xal-scan-worker-loop (list parent)) acc))))
 
+;; Scan all signature-cache misses either sequentially or via an LPT-sorted actor pool.
 (def xal-run-scan-misses (misses workers) (!fs-ro !actors !try)
   (cond
     ((null misses) (map))
@@ -3765,10 +4044,12 @@
          (xal-scan-pool-loop rem pend (map)))))))
 
 ;;; 8b. Parallel XAO Compilation (sys-exec -> parse XAO1 -> encode XAO6 -> atomic write)
+;; Return the last maxn bytes of compiler stdout/stderr for concise error diagnostics.
 (def xal-tail-str (s maxn)
   (let ((n (len s)))
     (if (fx<= n maxn) s (sub s (fx- n maxn) n))))
 
+;; Map a legacy XAO1 compiler entrypoint name to its direct binary XAO6 counterpart.
 (def xal-xao6-entry-name (fn)
   (cond
     ((equal fn "xa-compile-xao") "xa-compile-xao6")
@@ -3779,6 +4060,7 @@
     ((equal fn "xa-compile-rt-xao-a64") "xa-compile-rt-xao6-a64")
     (t nil)))
 
+;; Rewrite a compiler argv list to try the direct binary XAO6 entrypoint when available.
 (def xal-xao6-cmd (cmd)
   (if (and (pairp cmd) (pairp (cdr cmd)) (pairp (cdr (cdr cmd))) (equal (cadr cmd) "--call"))
     (let ((x6 (xal-xao6-entry-name (nth 2 cmd))))
@@ -3787,12 +4069,14 @@
         nil))
     nil))
 
+;; Detect an 'Unknown exported/--call function' error indicating an older compiler lacking direct XAO6 entrypoints.
 (def xal-xao6-missing-err-p (out-s err-s)
   (or (fx>= (string-find err-s "Unknown exported function" 0) 0)
       (fx>= (string-find out-s "Unknown exported function" 0) 0)
       (fx>= (string-find err-s "Unknown --call function" 0) 0)
       (fx>= (string-find out-s "Unknown --call function" 0) 0)))
 
+;; Execute the compiler to emit an object file, preferring direct XAO6 with automatic fallback to XAO1.
 (def xal-compile-one-xao-exec (cmd tmp-xao1) (!io !fs !exec)
   (let ((x6-cmd (xal-xao6-cmd cmd)))
     (if (null x6-cmd)
@@ -3807,6 +4091,7 @@
              (sys-exec (append cmd (list "--raw" "--out" tmp-xao1)) "")))
           (t r6))))))
 
+;; Invoke the compiler into a temp file, convert XAO1 to XAO6 if needed, and atomically write an HMAC-signed .xao2.
 (def xal-compile-one-xao-nt (cmd out-xao2 label cache-dir tag key ts) (!io !fs !exec)
   (let* ((tmp-xao1 (xal-path-join cache-dir (cat ".tmp_x1_" tag "_" ts ".xao")))
          (res (xal-compile-one-xao-exec cmd tmp-xao1))
@@ -3838,10 +4123,12 @@
                       nil
                       (cat "Failed writing XAO2 for " label))))))))))))
 
+;; Compile one XAO object with a fresh nanosecond timestamp tag.
 (def xal-compile-one-xao (cmd out-xao2 label cache-dir tag key) (!io !fs !exec)
   (xal-compile-one-xao-nt cmd out-xao2 label cache-dir tag key (str (sys-time-ns))))
 
 ;;; Compile job vec (7 slots): #(kind arg1 arg2 arg3 arg4 out-xao2 sort-size)
+;; Execute an 'iface' job: TOCTOU-verify source, run xa-xao-iface, and atomically write an HMAC-signed .xif file.
 (def xal-exec-iface-job-nt (job ts) (!io !fs !exec)
   (let* ((comp (at job 1))
          (src-path (at job 2))
@@ -3876,6 +4163,7 @@
                     nil
                     (cat "Failed writing interface for " orig-path)))))))))))
 
+;; Execute an 'mexp' job: verify source and HMAC-authenticated macro prelude, run xa-xao-expand-unit, and cache .xme.
 (def xal-exec-mexp-job-nt (job ts) (!io !fs !exec)
   (let* ((comp (at job 1))
          (src-path (at job 2))
@@ -3927,6 +4215,7 @@
                      nil
                      (cat "Failed writing macro expansion for " src-path))))))))))))
 
+;; Execute a base (_runtime/_stdlib) or user-unit XAO compilation job with TOCTOU-checked temp inputs.
 (def xal-exec-compile-job-xao-nt (job ts) (!io !fs !exec)
   (let ((kind (at job 0))
         (comp (at job 1))
@@ -3968,6 +4257,7 @@
               (sys-unlink src-tmp)
               err)))))))
 
+;; Unlink any leftover temporary data or .mac sidecar files from an aborted atomic cache write.
 (def xal-cleanup-atomic-tmps (out-path tag ts) !fs
   (let* ((dir (xal-path-dirname out-path))
          (base (xal-path-basename out-path))
@@ -3978,6 +4268,7 @@
     (sys-unlink (xal-path-join mdir (cat ".tmp_" tag "m_" ts "_" mbase)))
     nil))
 
+;; Clean up all temporary input/output/atomic files created by a failed or aborted compile/iface/mexp job.
 (def xal-cleanup-job-tmps (job ts) !fs
   (let ((kind (at job 0))
         (out (at job 5)))
@@ -4017,12 +4308,14 @@
          (sys-unlink (xal-path-join cdir (cat ".tmp_x1_" tag "_" ts ".xao")))
          (xal-cleanup-atomic-tmps out tag ts))))))
 
+;; Dispatch a tagged compile job ('iface, 'mexp, 'base, or 'user) without !try.
 (def xal-exec-compile-job-nt (job ts) (!io !fs !exec)
   (cond
     ((eq (at job 0) 'iface) (xal-exec-iface-job-nt job ts))
     ((eq (at job 0) 'mexp) (xal-exec-mexp-job-nt job ts))
     (t (xal-exec-compile-job-xao-nt job ts))))
 
+;; Run a compile job under xa-try, cleaning up all temporary files if an exception occurs.
 (def xal-exec-compile-job (job) (!io !fs !exec !try)
   (let* ((ts (str (sys-time-ns)))
          (tr (xa-try (lambda () (xal-exec-compile-job-nt job ts)))))
@@ -4032,6 +4325,7 @@
         (xal-cleanup-job-tmps job ts)
         (at tr 1)))))
 
+;; Actor worker loop executing compile/iface/mexp jobs under xa-try and reporting ok/err until nil shutdown.
 (def xal-comp-worker-loop (parent) (!io !fs !exec !actors !try)
   (let ((cont (recv-match
                 (nil nil)
@@ -4048,6 +4342,7 @@
                        t)))))
     (if cont (xal-comp-worker-loop parent) nil)))
 
+;; Coordinator loop feeding compile jobs to workers and stopping dispatch on the first error while draining in-flight jobs.
 (def xal-comp-pool-loop (rem-jobs pending first-err) !actors
   (if (fx<= pending 0)
     first-err
@@ -4064,17 +4359,20 @@
           (send wpid (car rem-jobs))
           (xal-comp-pool-loop (cdr rem-jobs) pending nerr))))))
 
+;; Execute compile jobs sequentially, stopping on the first error.
 (def xal-run-compile-seq (jobs) (!io !fs !exec !try)
   (if (null jobs)
     nil
     (let ((err (xal-exec-compile-job (car jobs))))
       (if err err (xal-run-compile-seq (cdr jobs))))))
 
+;; Spawn n actor workers for parallel XAO/interface/macro-expansion compilation.
 (def xal-spawn-comp-workers (parent n acc) (!io !fs !exec !actors !try)
   (if (fx<= n 0)
     acc
     (xal-spawn-comp-workers parent (fx- n 1) (cons (spawn xal-comp-worker-loop (list parent)) acc))))
 
+;; Run compile jobs sequentially or across an LPT-sorted multicore actor pool.
 (def xal-run-compile-jobs (jobs workers) (!io !fs !exec !actors !try)
   (cond
     ((null jobs) nil)
@@ -4087,6 +4385,7 @@
          (xal-comp-pool-loop rem pend nil))))))
 
 ;;; 8c. Fast Zero-Copy Direct XAO2 Loading (O(1) per file, zero actor msg copy overhead!)
+;; Sequentially authenticate and decode all cached .xao2 objects directly on the main thread without actor copy overhead.
 (def xal-load-xao2-seq (key paths acc) (!fs-ro !try)
   (if (null paths)
     (values (reverse acc) nil)
@@ -4100,38 +4399,47 @@
 ;;; ============================================================================
 
 ;;; Manifest-level content-verified plan key: hashes comp-key + every (path, src-hash16)
+;; Return the default x86-64 binary plan cache filename (_plan_v2.bin).
 (def xal-plan-file-name () "_plan_v2.bin")
+;; Return the default x86-64 binary signature cache filename (_sigs_v6.bin).
 (def xal-sig-file-name () "_sigs_v6.bin")
 
+;; Return the target-qualified binary plan cache filename so x86-64 and AArch64 caches stay isolated.
 (def xal-plan-file-name-for (target)
   (if (or (null target) (equal target "x86_64-linux"))
     "_plan_v2.bin"
     (cat "_plan_v2_" target ".bin")))
 
+;; Return the target-qualified binary signature cache filename for the active target architecture.
 (def xal-sig-file-name-for (target)
   (if (or (null target) (equal target "x86_64-linux"))
     "_sigs_v6.bin"
     (cat "_sigs_v6_" target ".bin")))
 
+;; Derive the compiler coherence key by SHA-256 hashing the format tag, target, and exact compiler binary bytes.
 (def xal-compiler-cache-key (target comp-bytes)
   (xal-hash16-multi (list "private-xao-v6" target comp-bytes)))
 
+;; Accumulate (path, src-hash16) pairs from fstats into a multi-part manifest content hash.
 (def xal-manifest-key-loop (fstats acc)
   (if (null fstats)
     (xal-hash16-multi (reverse acc))
     (let ((fs (car fstats)))
       (xal-manifest-key-loop (cdr fstats) (cons (at fs 4) (cons (at fs 1) acc))))))
 
+;; Compute the XPL2 manifest-level cache key over the compiler key and every source path and content hash.
 (def xal-manifest-key (comp-key fstats)
   (xal-manifest-key-loop fstats (list "xpl2" comp-key)))
 
 ;;; Binary Plan Cache (_plan_v2.bin, magic "XPL2")
+;; Pack a list of strings as u32-length-prefixed binary records for the XPL2 plan file.
 (def xal-pack-str-list (xs acc)
   (if (null xs)
     (bytes-concat (reverse acc))
     (let ((s (car xs)))
       (xal-pack-str-list (cdr xs) (cons s (cons (bytes-u32 (len s)) acc))))))
 
+;; Atomically write and HMAC-sign the XPL2 manifest plan cache (_plan_v2*.bin).
 (def xal-save-plan (key plan-path mkey include-stdlib all-x2-paths) (!io !fs)
   (let* ((hdr (list (bytes-u32 (xal-list-len all-x2-paths))
                     (bytes-u32 (if include-stdlib 1 0))
@@ -4140,12 +4448,14 @@
          (blob (xal-pack-str-list all-x2-paths hdr)))
     (xal-atomic-write-auth key blob plan-path 420 "plan")))
 
+;; Check whether a decoded cache path string contains an embedded NUL byte.
 (def xal-has-nul-p (s i n)
   (cond
     ((fx>= i n) nil)
     ((fx= (at s i) 0) t)
     (t (xal-has-nul-p s (fx+ i 1) n))))
 
+;; Reject empty, '.', or '..' path segments when validating paths stored in the plan cache.
 (def xal-bad-rel-segs-p (s i n seg-start)
   (cond
     ((fx>= i n)
@@ -4158,6 +4468,7 @@
          (xal-bad-rel-segs-p s (fx+ i 1) n (fx+ i 1)))))
     (t (xal-bad-rel-segs-p s (fx+ i 1) n seg-start))))
 
+;; Verify every path decoded from _plan_v2.bin stays directly inside cache-dir with no traversal or NUL bytes.
 (def xal-valid-plan-path-p (p cache-dir)
   (let ((pn (len p)))
     (if (or (fx= pn 0) (xal-has-nul-p p 0 pn))
@@ -4178,6 +4489,7 @@
                  (and (fx< (string-find rel "/" 0) 0)
                       (not (xal-bad-rel-segs-p rel 0 (len rel) 0))))))))))
 
+;; Decode and path-validate all .xao2 paths from an XPL2 plan blob, reporting a miss if any file is absent.
 (def xal-dec-plan-paths (buf pos n rem cache-dir acc) !fs-ro
   (cond
     ((fx<= rem 0)
@@ -4191,6 +4503,7 @@
          ((null (sys-stat p)) (values nil nil))
          (t (xal-dec-plan-paths buf np n (fx- rem 1) cache-dir (cons p acc))))))))
 
+;; Authenticate _plan_v2.bin, match its manifest key, and verify every referenced .xao2 artifact passes HMAC verification.
 (def xal-try-load-plan (key plan-path mkey cache-dir) (!fs-ro !try)
   (let ((buf (xal-read-authentic key plan-path)))
     (cond
@@ -4234,10 +4547,12 @@
           (cons h16 hashes-rev) (cons sz sizes-rev)
           hits-map (cons (vec idx read-p sz mt h16 orig-p) misses-rev))))))
 
+;; Split manifest sources into signature-cache hits and scan misses using size, mtime, and SHA-256 hash16.
 (def xal-prep-all-sources (orig-paths fstats sig-cache)
   (let ((r (xal-prep-sources orig-paths fstats sig-cache nil nil (map) nil)))
     (values (at r 0) (at r 1) (at r 2) (at r 3))))
 
+;; Combine signature-cache hits and newly scanned summaries in manifest order, updating the sig cache and stdlib flag.
 (def xal-merge-summaries (paths idx hit-map miss-map sig-cache sums-rev has-std)
   (if (null paths)
     (vec (reverse sums-rev) sig-cache has-std)
@@ -4248,10 +4563,12 @@
            (nhstd (or has-std (at sum 3))))
       (xal-merge-summaries (cdr paths) (fx+ idx 1) hit-map miss-map ncache (cons sum sums-rev) nhstd))))
 
+;; Merge all unit signature summaries and detect whether any user file defines xa-std-parse-lisp.
 (def xal-merge-all-summaries (paths hit-map miss-map sig-cache)
   (let ((r (xal-merge-summaries paths 0 hit-map miss-map sig-cache nil nil)))
     (values (at r 0) (at r 1) (at r 2))))
 
+;; Return the first source path whose parallel signature scan failed (e.g., source modified mid-build), or nil.
 (def xal-first-missing-scan (jobs scans)
   (if (null jobs)
     nil
@@ -4261,6 +4578,7 @@
         ((fx> (len job) 5) (at job 5))
         (t (at job 1))))))
 
+;; Advance past one packed EXPORT closure or cstring field (either local u32 offset or length-prefixed symbol).
 (def xal-skip-exp-field (ebin pos)
   (let ((off (xal-read-u32-at ebin pos)))
     (if (fx= off 4294967295)
@@ -4269,6 +4587,7 @@
         (fx+ pos (fx+ 8 slen)))
       (fx+ pos 4))))
 
+;; Seed the global function-arity map from the compiled _stdlib .xao2 object's packed EXPORT table.
 (def xal-seed-stdlib-sigs (ebin pos n (gmap !map)) -> !map
   (if (fx>= pos n)
     gmap
@@ -4278,6 +4597,7 @@
              (ar (xal-u32-to-i32 (xal-read-u32-at ebin p3))))
         (xal-seed-stdlib-sigs ebin (fx+ p3 4) n (put gmap (string-downcase fn) ar))))))
 
+;; Merge one unit's ordered public definitions into global arity, uniqueness, and capability maps (last-def-wins).
 (def xal-merge-top-ord-bin (tbin pos n gmap umap cmap)
   (if (fx>= pos n)
     (values gmap umap cmap)
@@ -4289,6 +4609,7 @@
           (if (has umap nm) (del umap nm) umap)
           (if (has cmap nm) (del cmap nm) cmap))))))
 
+;; Fold every unit's packed public definitions, !unique masks, and capability masks into the global signature maps.
 (def xal-merge-all-sigs-loop (sums gmap umap cmap)
   (if (null sums)
     (values gmap umap cmap)
@@ -4301,9 +4622,11 @@
                (cm2 (if (fx= (len cpbin) 0) cm1 (xal-unpack-u64-map-loop cpbin 0 (len cpbin) cm1))))
           (xal-merge-all-sigs-loop (cdr sums) gm1 um2 cm2))))))
 
+;; Build the merged cross-unit global arity, uniqueness, and capability maps from all unit summaries.
 (def xal-merge-all-sigs (sums gmap umap cmap)
   (xal-merge-all-sigs-loop sums gmap umap cmap))
 
+;; Encode an extern signature entry as arity, (arity . umask), or (arity umask . cmask) depending on nonzero masks.
 (def xal-ext-sig-val (sym ar umap cmap)
   (let ((um (let ((u (get umap sym))) (if (and u (fx> u 0)) u 0)))
         (cm (let ((c (get cmap sym))) (if (and c (fx> c 0)) c 0))))
@@ -4312,6 +4635,7 @@
       ((fx> um 0) (cons ar um))
       (t ar))))
 
+;; Resolve a unit's external candidate symbols against global signature maps into an externs alist.
 (def xal-collect-externs-bin (cbin pos n gmap umap cmap acc)
   (if (fx>= pos n)
     acc
@@ -4321,12 +4645,14 @@
           (xal-collect-externs-bin cbin npos n gmap umap cmap (cons (cons sym (xal-ext-sig-val sym v umap cmap)) acc))
           (xal-collect-externs-bin cbin npos n gmap umap cmap acc))))))
 
+;; Check whether any manifest unit declares external (import ...) dependencies.
 (def xal-any-imports-p (sums)
   (cond
     ((null sums) nil)
     ((fx> (len (at (car sums) 6)) 0) t)
     (t (xal-any-imports-p (cdr sums)))))
 
+;; Index '<module>/<fn>' global definitions by module prefix for fast import extern expansion.
 (def xal-build-mod-sig-map-loop (keys gmap umap cmap msm)
   (if (null keys)
     msm
@@ -4339,17 +4665,20 @@
                (cur (get msm mname)))
           (xal-build-mod-sig-map-loop (cdr keys) gmap umap cmap (put msm mname (cons ent cur))))))))
 
+;; Build the module->signatures index when at least one unit uses (import ...).
 (def xal-build-mod-sig-map (sums gmap umap cmap)
   (if (xal-any-imports-p sums)
     (xal-build-mod-sig-map-loop (map-keys gmap) gmap umap cmap (map))
     (map)))
 
+;; Build a set of a unit's own public definition names so imported module signatures never shadow self definitions.
 (def xal-collect-tbin-set (tbin pos n (acc !map)) -> !map
   (if (fx>= pos n)
     acc
     (bind (nm p1) (xal-read-str-at tbin pos)
       (xal-collect-tbin-set tbin (fx+ p1 4) n (put acc nm t)))))
 
+;; Resolve a unit's candidate symbol references into a deduplicated externs HAMT map.
 (def xal-collect-externs-map (cbin pos n gmap umap cmap (acc !map)) -> !map
   (if (fx>= pos n)
     acc
@@ -4359,6 +4688,7 @@
           (xal-collect-externs-map cbin npos n gmap umap cmap (put acc sym (xal-ext-sig-val sym v umap cmap)))
           (xal-collect-externs-map cbin npos n gmap umap cmap acc))))))
 
+;; Add an imported module's exported signatures to a unit's externs map, skipping names defined by the unit itself.
 (def xal-add-mod-sigs (ents self-sigs (acc !map)) -> !map
   (if (null ents)
     acc
@@ -4368,6 +4698,7 @@
         (xal-add-mod-sigs (cdr ents) self-sigs acc)
         (xal-add-mod-sigs (cdr ents) self-sigs (put acc k (cdr e)))))))
 
+;; Expand all (import <mod>) declarations in a unit into its externs map.
 (def xal-collect-import-externs (ibin pos n mod-sig-map self-sigs (acc !map)) -> !map
   (if (fx>= pos n)
     acc
@@ -4377,6 +4708,7 @@
           ibin npos n mod-sig-map self-sigs
           (xal-add-mod-sigs ents self-sigs acc))))))
 
+;; Convert a HAMT map into an association list over the given key list.
 (def xal-map-to-alist (keys mp acc)
   (if (null keys)
     acc
@@ -4392,10 +4724,12 @@
 ;;; A dependent module receives (xif-meta ..)/(xif-sig ..) items for exactly the
 ;;; sibling names it references; they are part of its object cache key, so a
 ;;; changed interface recompiles precisely the dependents that use it.
+;; Find the offset of the next LF byte or end-of-text in an XIF1 interface buffer.
 (def xal-xif-line-end (text pos n)
   (let ((nl (string-find text "\n" pos)))
     (if (fx< nl 0) n nl)))
 
+;; Split an XIF1 'T' trigger line on ASCII spaces into a list of trigger symbol names.
 (def xal-xif-split-sp (s i n start acc)
   (cond
     ((fx>= i n) (reverse (if (fx< start n) (cons (sub s start n) acc) acc)))
@@ -4443,14 +4777,17 @@
              (xal-xif-parse-loop text nxt n nil metas sigs))
             (t (values nil "Unknown interface line"))))))))
 
+;; Validate the 'XIF1\n' header and parse a cached module interface into triggers, metas, and typed signatures.
 (def xal-xif-parse (text)
   (if (not (string-eq-at text 0 "XIF1\n"))
     (values nil "Invalid interface header")
     (xal-xif-parse-loop text 5 (len text) nil nil nil)))
 
+;; Compute the content-addressed cache filename ('xif_<hash>.xif') for a unit's interface file.
 (def xal-xif-path (cache-dir comp-key h16)
   (xal-path-join cache-dir (cat "xif_" (xal-hash16-multi (list comp-key "xif2" h16)) ".xif")))
 
+;; Probe HMAC-authenticated .xif interface files for all units and enqueue 'iface' compile jobs for misses.
 (def xal-xif-collect-loop (orig-paths paths hashes sizes idx comp-key cache-dir compiler-bin secret jobs-rev out-rev) (!fs-ro !try)
   (if (null paths)
     (values (reverse jobs-rev) (reverse out-rev))
@@ -4462,6 +4799,7 @@
                     (cons (vec 'iface compiler-bin (car paths) nil (vec cache-dir idx h16 (car orig-paths)) xp (car sizes) secret) jobs-rev))))
       (xal-xif-collect-loop (cdr orig-paths) (cdr paths) (cdr hashes) (cdr sizes) (fx+ idx 1) comp-key cache-dir compiler-bin secret jobs2 (cons xp out-rev)))))
 
+;; Authenticate and parse every unit's .xif interface file into an index->interface map.
 (def xal-xif-load-all (xps secret idx acc) (!fs-ro !try)
   (if (null xps)
     (values acc nil)
@@ -4489,11 +4827,13 @@
 ;;; defining the same name with different layouts would silently share the type
 ;;; tag and confuse every cross-module accessor. Modules that only USE a type
 ;;; carry no meta for it, so they are unaffected.
+;; Extract the double-quoted struct/data type name from an XIF1 'M' metadata S-expression.
 (def xal-xif-meta-name (m)
   (let* ((q1 (string-find m "\"" 0))
          (q2 (if (fx>= q1 0) (string-find m "\"" (fx+ q1 1)) -1)))
     (if (and (fx>= q1 0) (fx> q2 q1)) (sub m (fx+ q1 1) q2) nil)))
 
+;; Check one unit's struct/data metadata entries against previously seen type owners to reject cross-file type collisions.
 (def xal-xif-dup-metas (ms idx paths seen)
   (if (null ms)
     (cons nil seen)
@@ -4507,6 +4847,7 @@
                   seen)
             (xal-xif-dup-metas (cdr ms) idx paths (put seen nm idx))))))))
 
+;; Enforce that every struct/data type name across the manifest is defined by at most one module.
 (def xal-xif-dup-check (i n imap paths seen)
   (if (fx>= i n)
     nil
@@ -4515,11 +4856,13 @@
         (car r)
         (xal-xif-dup-check (fx+ i 1) n imap paths (cdr r))))))
 
+;; Index XIF1 trigger tokens to the list of unit indices that provide matching struct/data metadata.
 (def xal-xif-index-trigs (trigs idx tmap)
   (if (null trigs)
     tmap
     (xal-xif-index-trigs (cdr trigs) idx (put tmap (car trigs) (cons idx (get tmap (car trigs)))))))
 
+;; Index XIF1 typed/unique function signatures by full name and by module prefix.
 (def xal-xif-index-sigs (sigs idx smap msmap)
   (if (null sigs)
     (vec smap msmap)
@@ -4529,6 +4872,7 @@
            (nms (if (fx> sl 0) (put msmap (sub nm 0 sl) (cons nm (get msmap (sub nm 0 sl)))) msmap)))
       (xal-xif-index-sigs (cdr sigs) idx (put smap nm (vec idx (at sg 1) (at sg 2))) nms))))
 
+;; Build the cross-module trigger, signature, and module-prefix maps across all loaded XIF1 interfaces.
 (def xal-xif-index-loop (i n imap tmap smap msmap)
   (if (fx>= i n)
     (vec tmap smap msmap)
@@ -4549,25 +4893,30 @@
     (let ((nm (car names)))
       (xal-xif-seed-gmap (cdr names) smap (if (has gmap nm) gmap (put gmap nm (at (get smap nm) 1)))))))
 
+;; Collect the set of signature names defined by the current unit so it never imports its own XIF stubs.
 (def xal-xif-self-names (sigs acc)
   (if (null sigs)
     acc
     (xal-xif-self-names (cdr sigs) (put acc (at (car sigs) 0) t))))
 
+;; Record all sibling unit indices (excluding self) triggered by a referenced symbol.
 (def xal-xif-add-idxs (idxs self mods)
   (if (null idxs)
     mods
     (xal-xif-add-idxs (cdr idxs) self (if (fx= (car idxs) self) mods (put mods (car idxs) t)))))
 
+;; Record a referenced sibling XIF1 signature name when owned by a different unit.
 (def xal-xif-add-sig (nm self smap sigs)
   (let ((rec (get smap nm)))
     (if (and rec (not (fx= (at rec 0) self))) (put sigs nm t) sigs)))
 
+;; Record all sibling XIF1 signature names exported by an imported module.
 (def xal-xif-add-sig-names (names self smap sigs)
   (if (null names)
     sigs
     (xal-xif-add-sig-names (cdr names) self smap (xal-xif-add-sig (car names) self smap sigs))))
 
+;; Scan a unit's external candidate tokens to find which sibling XIF1 metas and typed signatures it depends on.
 (def xal-xif-scan-cands (cbin pos n self ictx mods sigs)
   (if (fx>= pos n)
     (vec mods sigs)
@@ -4577,6 +4926,7 @@
         (xal-xif-add-idxs (get (at ictx 1) tok) self mods)
         (xal-xif-add-sig tok self (at ictx 2) sigs)))))
 
+;; Scan a unit's imported module names to include their 'mod:<m>' metadata triggers and exported XIF1 signatures.
 (def xal-xif-scan-imports (ibin pos n self ictx mods sigs)
   (if (fx>= pos n)
     (vec mods sigs)
@@ -4586,16 +4936,19 @@
         (xal-xif-add-idxs (get (at ictx 1) (cat "mod:" m)) self mods)
         (xal-xif-add-sig-names (get (at ictx 3) m) self (at ictx 2) sigs)))))
 
+;; Format all referenced sibling units' metadata S-expressions into (xif-meta ...) entries.
 (def xal-xif-meta-items (idxs imap acc)
   (if (null idxs)
     acc
     (xal-xif-meta-items (cdr idxs) imap (xal-xif-meta-items-one (at (get imap (car idxs)) 1) acc))))
 
+;; Wrap each raw metadata S-expression from one sibling unit in an '(xif-meta ...)' form.
 (def xal-xif-meta-items-one (metas acc)
   (if (null metas)
     acc
     (xal-xif-meta-items-one (cdr metas) (cons (cat "(xif-meta " (car metas) ")\n") acc))))
 
+;; Format sorted referenced sibling signatures into '(xif-sig "<name>" <arity> <stub>)' entries.
 (def xal-xif-sig-items (names smap acc)
   (if (null names)
     acc
@@ -4604,12 +4957,15 @@
         (cdr names) smap
         (cons (bytes-concat (list "(xif-sig \"" (car names) "\" " (str (at r 1)) " " (at r 2) ")\n")) acc)))))
 
+;; Pair each fixnum unit index with a dummy value so xal-sort-by-car-fx can sort indices.
 (def xal-xif-pairs (xs acc)
   (if (null xs) acc (xal-xif-pairs (cdr xs) (cons (cons (car xs) 0) acc))))
 
+;; Extract the sorted fixnum unit indices back out of dummy-paired tuples.
 (def xal-xif-cars (xs acc)
   (if (null xs) (reverse acc) (xal-xif-cars (cdr xs) (cons (car (car xs)) acc))))
 
+;; Sort a list of unit indices ascending for deterministic XIF1 metadata ordering and cache keys.
 (def xal-xif-sort-fx (xs)
   (xal-xif-cars (xal-sort-by-car-fx (xal-xif-pairs xs nil)) nil))
 
@@ -4627,11 +4983,13 @@
              (s-items (xal-xif-sig-items snames (at ictx 2) nil)))
         (bytes-concat (cons "(" (append (reverse m-items) (append (reverse s-items) (list ")\n")))))))))
 
+;; Drop extern entries shadowed by a unit's own XIF1-declared generated or typed definitions.
 (def xal-xif-drop-self (exts self-names acc)
   (if (null exts)
     (reverse acc)
     (xal-xif-drop-self (cdr exts) self-names (if (has self-names (car (car exts))) acc (cons (car exts) acc)))))
 
+;; Combine per-unit structural declaration hashes into one manifest-wide hash for cache coherence.
 (def xal-collect-global-decls-h16 (sums has-any acc)
   (if (null sums)
     (if has-any (xal-hash16-multi (reverse acc)) "")
@@ -4641,15 +4999,19 @@
 ;;; ---------------------------------------------------------------------------
 ;;; Cross-file .xao manifest defmacro prelude & authenticated .xme unit cache
 ;;; ---------------------------------------------------------------------------
+;; Fold an ASCII uppercase byte to lowercase during fast defmacro prescanning.
 (def xal-mac-tolower (c)
   (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c))
 
+;; Check whether a byte terminates a Lisp symbol token during defmacro prescanning.
 (def xal-mac-delim-p (c)
   (or (fx<= c 32) (fx= c 40) (fx= c 41) (fx= c 59) (fx= c 34) (fx= c 39) (fx= c 44) (fx= c 96)))
 
+;; Skip from ';' to the end of the line during defmacro prescanning.
 (def xal-mac-skip-cmt (s i n)
   (if (or (fx>= i n) (fx= (at s i) 10)) i (xal-mac-skip-cmt s (fx+ i 1) n)))
 
+;; Skip a double-quoted string literal (respecting backslash escapes) during defmacro prescanning.
 (def xal-mac-skip-str (s i n)
   (if (fx>= i n)
     n
@@ -4659,6 +5021,7 @@
         ((and (fx= c 92) (fx< (fx+ i 1) n)) (xal-mac-skip-str s (fx+ i 2) n))
         (t (xal-mac-skip-str s (fx+ i 1) n))))))
 
+;; Test whether index i begins a delimiter-terminated case-insensitive 'defmacro' keyword.
 (def xal-mac-match-at-p (s i n)
   (and (fx<= (fx+ i 8) n)
        (fx= (xal-mac-tolower (at s i)) 100)
@@ -4671,6 +5034,7 @@
        (fx= (xal-mac-tolower (at s (fx+ i 7))) 111)
        (or (fx= (fx+ i 8) n) (xal-mac-delim-p (at s (fx+ i 8))))))
 
+;; Decode a backslash escape inside a '|...|' escaped symbol during defmacro prescanning.
 (def xal-mac-bar-unesc (c)
   (cond
     ((fx= c 110) 10)
@@ -4680,6 +5044,7 @@
     ((fx= c 92) 92)
     (t c)))
 
+;; Return the expected lowercase ASCII byte at offset pos of 'defmacro'.
 (def xal-mac-defmacro-byte (pos)
   (cond
     ((fx= pos 0) 100)
@@ -4692,6 +5057,7 @@
     ((fx= pos 7) 111)
     (t -1)))
 
+;; Scan a '|...|' escaped symbol token to test whether its unescaped spelling is 'defmacro'.
 (def xal-mac-scan-bar (s idx n pos ok)
   (if (fx>= idx n)
     (cons nil n)
@@ -4709,6 +5075,7 @@
          (let ((nok (and ok (fx< pos 8) (fx= (xal-mac-tolower c) (xal-mac-defmacro-byte pos)))))
            (xal-mac-scan-bar s (fx+ idx 1) n (fx+ pos 1) nok)))))))
 
+;; Lexically scan source text (skipping comments and strings) for any plain or '|...|'-escaped defmacro.
 (def xal-may-have-defmacro-loop (s i n prev-delim)
   (if (fx>= i n)
     nil
@@ -4725,9 +5092,11 @@
         ((and prev-delim (xal-mac-match-at-p s i n)) t)
         (t (xal-may-have-defmacro-loop s (fx+ i 1) n nil))))))
 
+;; Fast prescan deciding whether a source unit may declare a defmacro requiring cross-file macro expansion.
 (def xal-may-have-defmacro-p (s)
   (if (null s) nil (xal-may-have-defmacro-loop s 0 (len s) t)))
 
+;; Check all TOCTOU-verified manifest sources to see if any unit contains a defmacro.
 (def xal-any-has-defmacro-loop (fstats) (!fs-ro !try)
   (if (null fstats)
     (values nil nil)
@@ -4740,6 +5109,7 @@
         ((xal-may-have-defmacro-p src) (values t nil))
         (t (xal-any-has-defmacro-loop (cdr fstats)))))))
 
+;; Serialize all manifest unit sources as quoted S-expression strings and collect their SHA-256 digests for macro prelude extraction.
 (def xal-package-unit-srcs-loop (fstats acc shas-rev) (!fs-ro !try)
   (if (null fstats)
     (values (bytes-concat (reverse acc)) (reverse shas-rev) nil)
@@ -4753,9 +5123,11 @@
           (cons "\n" (cons (format-sexp src) acc))
           (cons (xal-sha256-hex src) shas-rev))))))
 
+;; Compute the content-addressed cache path ('xme_<sha256>.xme') for one macro-expanded unit.
 (def xal-xme-path (cache-dir comp-key idx src-sha pre-sha)
   (xal-path-join cache-dir (cat "xme_" (xal-sha256-multi-hex (list comp-key "xme2" (str idx) src-sha pre-sha)) ".xme")))
 
+;; Probe HMAC-authenticated .xme expanded units and enqueue parallel 'mexp' jobs for misses.
 (def xal-xme-collect-loop (fstats src-shas pre-path pre-sha comp-key cache-dir compiler-bin secret queued jobs-rev paths-rev) (!fs-ro !try)
   (if (null fstats)
     (values (reverse jobs-rev) (reverse paths-rev))
@@ -4773,6 +5145,7 @@
                     jobs-rev)))
       (xal-xme-collect-loop (cdr fstats) (cdr src-shas) pre-path pre-sha comp-key cache-dir compiler-bin secret queued2 jobs2 (cons xp paths-rev)))))
 
+;; Authenticate and hash all cached .xme expanded unit files into effective fstats for downstream scanning and compilation.
 (def xal-xme-load-fstats (xps secret idx fstats-rev) (!fs-ro !try)
   (if (null xps)
     (values (reverse fstats-rev) nil)
@@ -4784,6 +5157,7 @@
           (cdr xps) secret (fx+ idx 1)
           (cons (vec idx xp (len txt) 0 (xal-hash16 txt)) fstats-rev))))))
 
+;; When any manifest file has a defmacro, extract and cache the shared macro prelude (.xmp) and expand all units in parallel (.xme).
 (def xal-prepare-macro-fstats (user-paths fstats comp-key cache-dir compiler-bin secret nw) (!io !fs !exec !actors !try)
   (bind (has-mac herr) (xal-any-has-defmacro-loop fstats)
     (cond
@@ -4847,6 +5221,7 @@
                                               (values nil nil lerr)
                                               (values xps eff-fstats nil)))))))))))))))))))))))))
 
+;; Compute each unit's obj-id, externs + XIF1 slice, and content cache key, queuing parallel 'user' compile jobs for HMAC cache misses.
 (def xal-plan-user-objs (orig-paths paths hashes sizes sums idx compiler-bin compiler-key cache-dir secret gmap umap cmap mod-sig-map global-decls-h16 ictx is-a64 used-ids x2paths-rev jobs-rev uhits umisses) (!fs-ro !try)
   (if (null paths)
     (vec (reverse x2paths-rev) (reverse jobs-rev) uhits umisses)
@@ -4887,6 +5262,7 @@
             compiler-bin compiler-key cache-dir secret gmap umap cmap mod-sig-map global-decls-h16 ictx is-a64 nused
             (cons x2path x2paths-rev) (cons job jobs-rev) uhits (fx+ umisses 1)))))))
 
+;; Plan all manifest user .xao2 objects using merged signatures, module index, global decl hash, and XIF1 context.
 (def xal-plan-all-objs (orig-paths paths hashes sizes sums cfg) (!fs-ro !try)
   (let* ((gmap (at cfg 3))
          (umap (at cfg 4))
@@ -4900,9 +5276,11 @@
               (map) nil nil 0 0)))
     (values (at r 0) (at r 1) (at r 2) (at r 3))))
 
+;; Convert nanoseconds to rounded tenths of a millisecond for build timing summaries.
 (def xal-ns-to-ms10 (ns)
   (fx/ (fx+ ns 50000) 100000))
 
+;; Format tenths of a millisecond as '<whole>.<frac>'.
 (def xal-fmt-ms10 (ms10)
   (cat (str (fx/ ms10 10)) "." (str (fxmod ms10 10))))
 
@@ -4971,6 +5349,7 @@
        "*) m=\"$f.mac\"; if [ -f \"$m\" ] && [ ! -L \"$m\" ] && [ -O \"$m\" ]; then /bin/rm -f -- \"$f\" \"$m\"; fi;; "
        "esac; done' _ {} + 2>/dev/null || true; "))
 
+;; Verify ancestor ownership/permissions and 0700 private cache directory integrity, then reap stale temps and legacy cache files.
 (def xal-prepare-cache-dir (path) !exec
   ;; Every ancestor must resist directory-entry replacement by other users.
   (let* ((check (cat
@@ -4988,6 +5367,7 @@
          (res (sys-exec (list "/bin/sh" "-c" check "_" path) "")))
     (if (fx= (car res) 0) (cadr res) nil)))
 
+;; Return the POSIX shell snippet canonicalizing --out-elf into target realpath (out_r), parent realpath (out_p), and symlink-preserving path (out_d).
 (def xal-sh-resolve-out-script ()
   (cat "[ -n \"$out\" ] || exit 2; "
        "out_r=$(/usr/bin/realpath -m -- \"$out\") || exit 2; "
@@ -5001,6 +5381,7 @@
        "*) out_p=$(/usr/bin/realpath -m -- .) || exit 2; out_d=${out_p%/}/$t ;; "
        "esac; "))
 
+;; Turn a tagged cache-alias probe result (key:/plan:/cache:/stage:) into a clear error message.
 (def xal-format-cache-alias (raw)
   (cond
     ((and (fx>= (len raw) 4) (equal (sub raw 0 4) "key:"))
@@ -5044,6 +5425,7 @@
       ((fx= (car res) 1) (values nil nil))
       (t (values nil "Cannot check XAO output against XAO cache paths")))))
 
+;; Check in bounded argv batches (falling back to size 1 on E2BIG) whether --out-elf aliases any build input file.
 (def xal-output-input-alias-loop (output inputs batch-size) !exec
   (if (null inputs)
     (values nil nil)
@@ -5063,15 +5445,18 @@
           ((pairp (cdr batch)) (xal-output-input-alias-loop output inputs 1))
           (t (values nil "Cannot check XAO output against build inputs")))))))
 
+;; Verify --out-elf does not alias the compiler binary, manifest, or any manifest source file.
 (def xal-output-input-alias (output inputs) !exec
   (xal-output-input-alias-loop output inputs 16))
 
+;; Normalize target triples (x86-64-linux/x86_64-linux, aarch64-linux/arm64-linux) or return nil on invalid targets.
 (def xal-norm-target (tgt)
   (cond
     ((or (equal tgt "x86_64-linux") (equal tgt "x86-64-linux")) "x86_64-linux")
     ((or (equal tgt "aarch64-linux") (equal tgt "arm64-linux")) "aarch64-linux")
     (t nil)))
 
+;; Top-level incremental manifest builder: validate target/cache/key/aliases, snapshot the compiler binary privately, and run the build pipeline.
 (def xal-build-manifest-target (manifest-path out-elf compiler-bin cache-dir wb-pair target) (!io !fs !exec !actors !try)
   (let ((ntgt (xal-norm-target (if (or (null target) (equal target "")) "x86_64-linux" target))))
     (if (null ntgt)
@@ -5109,19 +5494,23 @@
                                    (xal-rm-temp-dir dir)
                                    (values nil "Cannot write the native compiler snapshot")))))))))))))))))))
 
+;; Incremental manifest builder entrypoint defaulting to x86_64-linux.
 (def xal-build-manifest (manifest-path out-elf compiler-bin cache-dir wb-pair) (!io !fs !exec !actors !try)
   (xal-build-manifest-target manifest-path out-elf compiler-bin cache-dir wb-pair "x86_64-linux"))
 
+;; Dedicated background actor compiling _runtime.xao2 concurrently with macro expansion, signature scanning, and _stdlib.
 (def xal-rt-compile-worker (parent job) (!io !fs !exec !actors !try)
   (let ((err (xal-exec-compile-job job)))
     (send parent (vec 'rt-done (self) err))))
 
+;; Wait for the background _runtime compilation actor (if spawned) and return its error status.
 (def xal-join-rt-actor (rt-pid) !actors
   (if (null rt-pid)
     nil
     (recv-match
       ((vec 'rt-done pid err) :when (equal pid rt-pid) err))))
 
+;; Execute the full incremental cache-miss pipeline: macro expansion, XSG7 sig scan, _stdlib, XIF1 interfaces, and parallel user .xao2 builds.
 (def xal-incr-pipeline (user-paths fstats rt-x2 rt-hit rt-seq-job
                         manifest-path out-elf compiler-bin comp-key compiler-label
                         secret target is-a64 cache-dir nw bss-size t-scan0) (!io !fs !exec !actors !try)
@@ -5195,6 +5584,7 @@
                                                             rt-hit std-hit nw bss-size secret)))
                                             (vec all-x2s meta scan-ns t-comp0 nil)))))))))))))))))))))))
 
+;; Run an incremental manifest build using a private compiler snapshot, checking aliases/duplicates, trying the XPL2 plan fast path, and linking.
 (def xal-build-manifest-private (manifest-path out-elf compiler cache-dir wb-pair) (!io !fs !exec !actors !try)
   (let* ((workers (car wb-pair))
          (bss-size (cdr wb-pair))
@@ -5282,6 +5672,7 @@
 ;;; 10. Built-in Self-Test (--self-test: XAO1 + XAO2 + ELF64 + rc==42 + Sig Scan)
 ;;; ============================================================================
 
+;; Self-test helper appending an x86-64 RIP-relative instruction prefix, 4-byte placeholder, and TEXT_REL32 record.
 (def xal-emit-rip (code-rev rels-rev cur-len pfx-bytes sym)
   (let* ((plen (len pfx-bytes))
          (rel-off (fx+ cur-len plen))
@@ -5289,9 +5680,11 @@
          (nr (cons (cons rel-off sym) rels-rev)))
     (values nc nr (fx+ rel-off 4))))
 
+;; Self-test helper appending literal machine code bytes to the synthetic object code buffer.
 (def xal-emit-raw (code-rev cur-len b)
   (values (cons b code-rev) (fx+ cur-len (len b))))
 
+;; Construct a synthetic x86-64 XaoObject verifying global bounds, exports table, and cross-object relocations (returns exit code 42).
 (def xal-self-test-build-obj2 ()
   ;; init_obj2 (off 0): xg_const_val = 10, xm_mut_accum = 2, ret, pad to 16
   (bind (c1 r1 l1) (xal-emit-rip nil nil 0 (xal-bytes-of '(72 141 5)) "xg_const_val")
@@ -5339,6 +5732,7 @@
                                                   (cons 64 "xa_mut_globals_end") (cons 72 "xa_user_globals_end"))
                                             (list (vec "mock-fn" "obj2_clo_ptr" "obj2_name_cstr" 0))))))))))))))))))))))))
 
+;; Self-test suite validating signature scanning, module exports, XSG7 round-trip, !unique/cap masks, XIF1 parsing, and CLI bounds.
 (def xal-run-self-test-sigs () !try
   (let* ((sample
            (bytes-concat
@@ -5508,6 +5902,7 @@
            (bind (_r3 e3) (xal-xif-parse "XIF1\nS broken\n")
              (if (and e2 e3) nil "Self-test failed: malformed interface accepted"))))))))
 
+;; Self-test suite verifying cross-unit !unique contract enforcement, closure-escape rejection, and defmacro prescan edge cases.
 (def xal-st-uniq-link-checks () (!fs !exec !actors !try)
   (let* ((u1-xao1
            (bytes-concat
@@ -5599,6 +5994,7 @@
                                                 "Self-test failed: defmacro detector false positive on |...|")
                                                (t nil)))))))))))))))))))))))))
 
+;; Self-test helper round-tripping an XAO1 snippet through XAO1 parse, XAO6 encode, and XAO6 decode.
 (def xal-st-cap-roundtrip (raw)
   (bind (o pe) (xal-parse-xao1 raw)
     (if pe
@@ -5606,6 +6002,7 @@
       (bind (q de) (xal-decode-xao2 (xal-encode-xao2 o))
         (values q de)))))
 
+;; Self-test suite verifying cross-unit CAP_EXPORT/CAP_CHECKED, EFF_ESCAPE, PURE_IND_CALL, and !dyn link rules.
 (def xal-st-cap-link-checks () (!fs !exec !actors !try)
   (let* ((c1-xao1
            "XAO1 o_c1_\nINIT NONE\nTEXT_LEN 1\nTEXT_HEX c3\nTEXT_DEF xfn:log1 0\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nCAP_EXPORT log1 1\nEND\n")
@@ -5708,6 +6105,7 @@
                                                          (cat "Self-test failed: valid EFF_ESCAPE + CAP_EXPORT !dyn(256) rejected: " err-dyn-ok))
                                                         (t nil)))))))))))))))))))))))))))))
 
+;; Create a mode-0700 private temporary directory for linker self-tests.
 (def xal-mktemp-dir (pfx) !exec
   (let* ((ex (sys-exec
                (list "/bin/sh" "-c"
@@ -5722,6 +6120,7 @@
         (values clean nil))
       (values nil "Failed to create private temporary directory"))))
 
+;; Recursively remove a temporary directory created during builds or self-tests.
 (def xal-rm-temp-dir (dir) !exec
   (if (and dir (fx> (len dir) 0))
     (let ((_ (sys-exec (list "/bin/rm" "-rf" "--" dir) "")))
@@ -5731,6 +6130,7 @@
 ;; Reader parity: the dependency/signature scanner tokenizes |...|, strings and comments exactly like the compiler's reader.
 ;; Expected defuns come from builtin parse-lisp; the scanner must report the same (name . arity) set, keep scanning code
 ;; that follows tokens such as '|;| '|"| '|)|, and never leak comment/string/bar-token text into the symbol references.
+;; Extract the expected public (name . arity) map from builtin parse-lisp output for reader-parity testing.
 (def xal-rc-expected-defs (forms acc)
   (cond
     ((null forms) acc)
@@ -5739,12 +6139,14 @@
      (xal-rc-expected-defs (cdr forms) (put acc (str (cadr (car forms))) (len (car (cddr (car forms)))))))
     (t (xal-rc-expected-defs (cdr forms) acc))))
 
+;; Check that two defun arity maps agree on every key in ks.
 (def xal-rc-map-same (a b ks)
   (cond
     ((null ks) t)
     ((not (and (has b (car ks)) (fx= (get a (car ks)) (get b (car ks))))) nil)
     (t (xal-rc-map-same a b (cdr ks)))))
 
+;; Assert that xal-scan-sigs extracts the exact same public defun arities as builtin parse-lisp on a sample.
 (def xal-rc-check-text (label txt) !try
   (let ((r (xa-try (lambda () (parse-lisp txt)))))
     (if (not (eq (at r 0) 'ok))
@@ -5756,12 +6158,14 @@
           nil
           (cat label ": scanner defuns " (format-sexp (map-keys got)) " differ from the compiler reader's " (format-sexp (map-keys want))))))))
 
+;; Locate tests/reader_corpus.aln relative to the current directory or parent directory.
 (def xal-rc-corpus-path () !fs-ro
   (cond
     ((not (null (sys-stat "tests/reader_corpus.aln"))) "tests/reader_corpus.aln")
     ((not (null (sys-stat "../tests/reader_corpus.aln"))) "../tests/reader_corpus.aln")
     (t nil)))
 
+;; Self-test checking signature-scanner parity with the compiler's reader on |...| escapes, strings, comments, and reader_corpus.aln.
 (def xal-st-reader-parity () (!fs-ro !try)
   (let* ((s1 (bytes-concat
                (list "(def f1 (x) (+ x 1) '|;| (+ x 1000))\n"
@@ -5787,6 +6191,7 @@
       ((not (null e3)) e3)
       (t nil))))
 
+;; Execute the full XAO1/XAO6/ELF64 linker self-test, linking and running a synthetic x86-64 binary expecting exit code 42.
 (def xal-run-self-test () (!fs !exec !actors !try)
   (let ((sig-err (xal-run-self-test-sigs)))
     (if sig-err
@@ -5861,6 +6266,7 @@
 
 ;;; Options vec (9 slots):
 ;;; 0:manifest 1:out-elf 2:compiler 3:cache-dir 4:workers 5:bss-size 6:json 7:self-test 8:target
+;; Parse alien-link CLI flags into the 9-slot options vector, validating target, worker count (0..64), and BSS size.
 (def xal-parse-cli (args opts)
   (if (null args)
     (values opts nil)
@@ -5907,11 +6313,13 @@
         (t
          (values nil (cat "Unknown argument: " flag)))))))
 
+;; Encode a 4-bit nibble (0..15) as a lowercase hexadecimal ASCII byte for JSON escaping.
 (def xalj-hex-nibble (v)
   (if (fx< v 10)
     (bytes-byte (fx+ 48 v))
     (bytes-byte (fx+ 87 v))))
 
+;; Escape a special or invalid byte into its JSON string escape sequence.
 (def xalj-json-esc-char (cc)
   (cond
     ((fx= cc 92) "\\\\")
@@ -5923,6 +6331,7 @@
             (xalj-hex-nibble (fxand (fxshr cc 4) 15))
             (xalj-hex-nibble (fxand cc 15))))))
 
+;; Check whether byte i is in bounds and within the UTF-8 continuation range [lo, hi].
 (def xalj-cont-at-p (s i n lo hi)
   (and (fx< i n)
        (fx>= (at s i) lo)
@@ -5979,14 +6388,18 @@
               (xalj-json-esc-loop s (fx+ i 1) n (fx+ i 1)
                 (cons (xalj-json-esc-char cc) acc2)))))))))
 
+;; Wrapper delegating JSON string escaping to the UTF-8-aware xalj-json-esc-loop.
 (def xal-json-esc-loop (s i n acc)
   (xalj-json-esc-loop s i n i acc))
 
+;; Format a string as a double-quoted JSON string literal.
 (def xal-json-str (s)
   (bytes-concat (list "\"" (xal-json-esc-loop s 0 (len s) nil) "\"")))
 
+;; Format a Lisp boolean as JSON 'true' or 'false'.
 (def xal-json-bool (b) (if b "true" "false"))
 
+;; Print pretty-printed JSON build statistics (cache hits/misses, stage timings, ELF sizes, and relocation counts).
 (def xal-print-build-json (st) !io
   (print
     (bytes-concat
@@ -6019,6 +6432,7 @@
         "  \"rel64\": " (str (at st 24)) "\n"
         "}"))))
 
+;; Print a concise single-line human-readable build summary with size, cache hits, and stage timings.
 (def xal-print-build-text (st) !io
   (print
     (bytes-concat
@@ -6031,6 +6445,7 @@
         ", load=" (xal-fmt-ms10 (at st 15))
         ", link=" (xal-fmt-ms10 (at st 16)) ")"))))
 
+;; Self-test verifying XAO1 symbol escaping/unescaping (including empty \e and special bytes) across XAO6 round-trips.
 (def xal-st-name-escape ()
   (let* ((txt (cat "XAO1 o_esc_\nINIT NONE\nTEXT_LEN 1\nTEXT_HEX c3\nTEXT_DEF xfn:a\\sb\\tc\\nd\\r\\\\e;\"|#:,é% 0\n"
                    "GDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nEXPORT a\\sb xclo:a\\sb @cdata+0 1\nEXPORT \\e xclo: @cdata+0 1\nEND\n")))
@@ -6055,9 +6470,11 @@
                          (if (null e3) "name-escape: malformed escape accepted" nil))))))))))))))
 
 ;;; Cache identity self-tests: SHA-256 keys, key sensitivity, old-format caches ignored, stale temp reaping
+;; Check that a string is a 64-character lowercase hexadecimal SHA-256 digest.
 (def xal-st-hex-ok-p (h)
   (and (fx= (len h) 64) (equal h (string-downcase h))))
 
+;; Self-test verifying SHA-256 content keys, manifest key sensitivity, length-prefixed multi-hashing, and bumped cache filenames.
 (def xal-st-cache-checks-1 ()
   (let* ((fa (list (vec 0 "m/a.aln" 1 0 (xal-hash16 "(def f () 1)"))))
          (fb (list (vec 0 "m/a.aln" 1 0 (xal-hash16 "(def f () 2)"))))
@@ -6076,6 +6493,7 @@
       ((equal (xal-sig-file-name) "_sigs_v5.bin") "cache self-test: sig cache format not bumped")
       (t nil))))
 
+;; Self-test verifying private cache dir validation, stale .tmp_ reaping, legacy-format cleanup, and preservation of user files.
 (def xal-st-cache-dir-checks (td) (!fs !exec !try)
   (let* ((old-t (xal-path-join td ".tmp_mall_123.aln"))
          (new-t (xal-path-join td ".tmp_mall_456.aln"))
@@ -6151,6 +6569,7 @@
       ((null (sys-stat o1)) "refused-dir self-test: old-format file deleted in a refused dir")
       (t nil))))
 
+;; Self-test assertion requiring xal-output-cache-alias to reject an aliased output path with the expected diagnostic.
 (def xal-st-alias-expect-hit (label out cdir kfile pfile sdir want-sub) !exec
   (bind (hit err) (xal-output-cache-alias out cdir kfile pfile sdir)
     (cond
@@ -6160,6 +6579,7 @@
        (cat "cache-alias self-test (" label "): expected '" want-sub "' in: " hit))
       (t nil))))
 
+;; Self-test assertion requiring xal-output-cache-alias to accept a valid non-aliasing output path.
 (def xal-st-alias-expect-ok (label out cdir kfile pfile sdir) !exec
   (bind (hit err) (xal-output-cache-alias out cdir kfile pfile sdir)
     (cond
@@ -6167,6 +6587,7 @@
       (hit (cat "cache-alias self-test (" label "): valid output rejected: " hit))
       (t nil))))
 
+;; End-to-end CLI self-test asserting that alien-link rejects an aliased --out-elf before writing or staging.
 (def xal-st-cli-alias-reject (label exe kf man comp cdir out want-sub) !exec
   (let* ((cmd (if kf
                 (list "/usr/bin/env" (cat "ALIEN_XAO_KEY_FILE=" kf) exe
@@ -6180,6 +6601,7 @@
        (cat "cache-alias CLI (" label "): expected '" want-sub "', got: " (xal-tail-str comb 200)))
       (t nil))))
 
+;; Comprehensive self-test covering cache-dir, key-file, plan-file, staging-dir, symlink, and input aliasing guards.
 (def xal-st-cache-alias-checks (td) (!io !fs !exec !actors !try)
   (let* ((exe (car (sys-argv)))
          (cdir (xal-path-join td "acache"))
@@ -6301,6 +6723,7 @@
              "cache-alias CLI: key file content was modified")
             (t nil)))))))
 
+;; Orchestrate all cache identity, directory reaping, refused-dir, and output-aliasing self-tests in a temp directory.
 (def xal-st-cache-checks () (!io !fs !exec !actors !try)
   (let ((e1 (xal-st-cache-checks-1)))
     (if e1
@@ -6314,6 +6737,7 @@
             (xal-rm-temp-dir td)
             e2))))))
 
+;; Self-test verifying AArch64 XAO1/XAO6 round-trips, arch flag bit 4, and rejection of malformed/duplicate ARCH and OOB defs.
 (def xal-st-a64-xao6-and-parse ()
   (let* ((rt-txt
            (bytes-concat
@@ -6372,6 +6796,7 @@
                                       ((null eb8) "zero-length section GDATA_DEF was not rejected")
                                       (t nil)))))))))))))))))))))
 
+;; Self-test linking synthetic AArch64 objects and asserting EM_AARCH64 headers, 64 KiB alignment, and exact CALL26/JUMP26/ADR21/ABS64 encodings.
 (def xal-st-a64-link-and-relocs () (!fs !exec !actors !try)
   (let* ((rt-txt
            (bytes-concat
@@ -6471,6 +6896,7 @@
                                  "a64 CDATA_REL64 mismatch")
                                 (t nil)))))))))))))))))
 
+;; Self-test verifying mixed-arch link rejection, AArch64 x16 veneer deduplication/encoding, and x86-64/aarch64 cache isolation.
 (def xal-st-a64-veneer-and-guards () (!fs !exec !actors !try)
   (let* ((rt-b (bytes-concat (list (bytes-u32 2483027968) (bytes-u32 335544320) (bytes-u32 2483027968) (bytes-u32 3596551104))))
          (q-rt (xal-build-obj-arch
@@ -6540,6 +6966,7 @@
                              "alien-link invalid --target was not rejected")
                             (t nil)))))))))))))))
 
+;; Self-test verifying forward AArch64 veneer island placement and rejection of invalid ADR21 templates or rd=31.
 (def xal-st-a64-fwd-veneer-and-guards () (!fs !exec !actors !try)
   (let* ((thresh 128)
          (f0-b (bytes-concat (list (bytes-u32 2483027968) (bytes-u32 3596551104) (bytes-u32 3573751839) (bytes-u32 3573751839))))
@@ -6615,12 +7042,14 @@
                              "xal-a64-rel-tag accepted invalid kind 4")
                             (t nil)))))))))))))))
 
+;; Run all four AArch64 linker self-test suites in sequence.
 (def xal-st-a64-tests () (!fs !exec !actors !try)
   (let* ((e1 (xal-st-a64-xao6-and-parse))
          (e2 (if e1 e1 (xal-st-a64-link-and-relocs)))
          (e3 (if e2 e2 (xal-st-a64-veneer-and-guards))))
     (if e3 e3 (xal-st-a64-fwd-veneer-and-guards))))
 
+;; Run reader parity, XAO1 escaping, cache/alias security, AArch64, and end-to-end ELF64 linker self-tests.
 (def xal-run-self-test-all () (!io !fs !exec !actors !try)
   (let ((rerr
           (let* ((e0 (xal-st-reader-parity))
@@ -6637,12 +7066,15 @@
         (values nil rerr)
         (xal-run-self-test)))))
 
+;; Return the single-line CLI usage string for alien-link.
 (def xal-usage-line ()
   "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux] [--workers 0..64] [--bss-size N] [--json] | --self-test | --help")
 
+;; Check whether the leading CLI argument requests help (--help or -h).
 (def xal-help-arg-p (cli-args)
   (and (pairp cli-args) (or (equal (car cli-args) "--help") (equal (car cli-args) "-h"))))
 
+;; Exported standalone alien-link entrypoint: parse CLI args, run --self-test or incremental manifest build, and print stats.
 (def xa-cli-main () (!io !fs !exec !actors !try)
   (let* ((argv (sys-argv))
          (cli-args (if (null argv) nil (cdr argv))))
