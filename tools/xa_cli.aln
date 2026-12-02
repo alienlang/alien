@@ -65,6 +65,7 @@
 ;; Output & Error Helpers
 ;; ---------------------------------------------------------------------------
 
+;; Write non-empty text to stdout without duplicating a trailing newline.
 (def xac-write-stdout (s) !io
   (let ((n (len s)))
     (cond
@@ -80,6 +81,7 @@
     (print-err (sub s 0 (fx- n 1)))
     (print-err s)))
 
+;; Write text to stderr when /dev/stderr is present, falling back to stdout otherwise.
 (def xac-write-stderr (s) (!io !fs)
   (let ((n (len s)))
     (cond
@@ -87,16 +89,19 @@
       ((not (null (sys-stat "/dev/stderr"))) (xac-print-err-raw s n))
       (t (xac-write-stdout s)))))
 
+;; Print a formatted xa_cli error line to stderr and return exit code 1.
 (def xac-err (msg) (!io !fs)
   (progn
     (xac-write-stderr (cat "xa_cli: error: " msg "\n"))
     1))
 
+;; Convert negative signal exit codes from sys-exec into standard POSIX 128+sig status codes.
 (def xac-norm-rc (rc)
   (if (fx< rc 0)
     (fx+ 128 (fx- 0 rc))
     rc))
 
+;; Relay captured child stdout and stderr verbatim to the CLI's own streams.
 (def xac-forward-io (out err) (!io !fs)
   (progn
     (xac-write-stdout out)
@@ -107,11 +112,13 @@
 ;; JSON & Error Diagnostics Helpers (100% tail-recursive)
 ;; ---------------------------------------------------------------------------
 
+;; Encode a 4-bit nibble (0..15) as a lowercase hexadecimal ASCII byte.
 (def xac-hex-nibble (v)
   (if (fx< v 10)
     (bytes-byte (fx+ 48 v))
     (bytes-byte (fx+ 87 v))))
 
+;; Escape a single special or invalid byte into its JSON string escape sequence.
 (def xac-json-esc-char (cc)
   (cond
     ((fx= cc 92) "\\\\")
@@ -123,6 +130,7 @@
             (xac-hex-nibble (fxand (fxshr cc 4) 15))
             (xac-hex-nibble (fxand cc 15))))))
 
+;; Check whether the byte at index i is in bounds and within the UTF-8 continuation range [lo, hi].
 (def xac-cont-at-p (s i n lo hi)
   (and (fx< i n)
        (fx>= (at s i) lo)
@@ -179,6 +187,7 @@
               (xac-json-esc-loop s (fx+ i 1) n (fx+ i 1)
                 (cons (xac-json-esc-char cc) acc2)))))))))
 
+;; Escape an arbitrary byte string for safe inclusion inside a JSON string literal.
 (def xac-json-esc (s)
   (if (null s)
     ""
@@ -187,25 +196,30 @@
         ""
         (xac-json-esc-loop s 0 n 0 nil)))))
 
+;; Wrap a JSON-escaped string in double quotes.
 (def xac-json-str (s)
   (cat "\"" (xac-json-esc s) "\""))
 
+;; Identify unsafe ASCII control bytes (NUL..US except tab/LF/CR, plus DEL) rejected in IPC/CLI inputs.
 (def xac-bad-ctrl-byte-p (cc)
   (or (fx= cc 127)
       (and (fx< cc 32)
            (not (or (fx= cc 9) (fx= cc 10) (fx= cc 13))))))
 
+;; Tail-recursively scan a string for disallowed ASCII control bytes.
 (def xac-has-bad-ctrl-loop (s i n)
   (cond
     ((fx>= i n) nil)
     ((xac-bad-ctrl-byte-p (at s i)) t)
     (t (xac-has-bad-ctrl-loop s (fx+ i 1) n))))
 
+;; Return true if a string contains any unsafe control byte that could corrupt IPC or generated code.
 (def xac-has-bad-ctrl-p (s)
   (if (null s)
     nil
     (xac-has-bad-ctrl-loop s 0 (len s))))
 
+;; Map a special byte to its Alien string literal escape sequence, dropping raw control bytes.
 (def xac-lisp-esc-char (cc)
   (cond
     ((fx= cc 92) "\\\\")
@@ -215,6 +229,7 @@
     ((fx= cc 9) "\\t")
     (t "")))
 
+;; Tail-recursively accumulate escaped chunks for an Alien string literal.
 (def xac-lisp-esc-loop (s i n seg acc)
   (if (fx>= i n)
     (let ((acc2 (if (fx> i seg) (cons (sub s seg i) acc) acc)))
@@ -227,6 +242,7 @@
           (xac-lisp-esc-loop s (fx+ i 1) n (fx+ i 1) acc3))
         (xac-lisp-esc-loop s (fx+ i 1) n seg acc)))))
 
+;; Escape quotes, backslashes, and control bytes for embedding a string inside generated Alien source.
 (def xac-lisp-esc (s)
   (if (null s)
     ""
@@ -235,9 +251,11 @@
         ""
         (xac-lisp-esc-loop s 0 n 0 nil)))))
 
+;; Format a string as a double-quoted Alien string literal.
 (def xac-lisp-str (s)
   (cat "\"" (xac-lisp-esc s) "\""))
 
+;; Tail-recursively escape embedded single quotes for POSIX single-quoted shell strings.
 (def xac-sh-quote-loop (s i n seg acc)
   (cond
     ((fx>= i n)
@@ -248,32 +266,38 @@
        (xac-sh-quote-loop s (fx+ i 1) n (fx+ i 1) (cons "'\\''" acc2))))
     (t (xac-sh-quote-loop s (fx+ i 1) n seg acc))))
 
+;; Safely wrap a string in POSIX single quotes for shell commands and git textconv config.
 (def xac-sh-quote (s)
   (if (null s)
     "''"
     (cat "'" (xac-sh-quote-loop s 0 (len s) 0 nil) "'")))
 
+;; Test list membership by structural equality.
 (def xac-list-contains-p (xs target)
   (cond
     ((null xs) nil)
     ((equal (car xs) target) t)
     (t (xac-list-contains-p (cdr xs) target))))
 
+;; Check whether a byte code is ASCII whitespace (space, tab, LF, CR).
 (def xac-ws-byte-p (cc)
   (or (fx= cc 32) (fx= cc 9) (fx= cc 10) (fx= cc 13)))
 
+;; Advance past leading ASCII whitespace to find the first non-blank index.
 (def xac-trim-left (s i n)
   (cond
     ((fx>= i n) i)
     ((xac-ws-byte-p (at s i)) (xac-trim-left s (fx+ i 1) n))
     (t i)))
 
+;; Retreat past trailing ASCII whitespace to find the trimmed exclusive end index.
 (def xac-trim-right (s lo hi)
   (cond
     ((fx<= hi lo) lo)
     ((xac-ws-byte-p (at s (fx- hi 1))) (xac-trim-right s lo (fx- hi 1)))
     (t hi)))
 
+;; Strip leading and trailing ASCII whitespace, returning empty string for nil.
 (def xac-trim (s)
   (if (null s)
     ""
@@ -282,6 +306,7 @@
            (hi (xac-trim-right s lo n)))
       (sub s lo hi))))
 
+;; Check whether a string begins with the given prefix.
 (def xac-starts-with-p (s pfx)
   (if (or (null s) (null pfx))
     nil
@@ -290,6 +315,7 @@
       (and (fx>= sn pn)
            (equal (sub s 0 pn) pfx)))))
 
+;; Compare needle bytes against haystack starting at pos.
 (def xac-match-at-loop (hay pos needle j nlen)
   (cond
     ((fx>= j nlen) t)
@@ -297,12 +323,14 @@
      (xac-match-at-loop hay pos needle (fx+ j 1) nlen))
     (t nil)))
 
+;; Linearly scan haystack positions for the first occurrence of needle.
 (def xac-str-find-loop (hay pos maxpos needle nlen)
   (cond
     ((fx> pos maxpos) -1)
     ((xac-match-at-loop hay pos needle 0 nlen) pos)
     (t (xac-str-find-loop hay (fx+ pos 1) maxpos needle nlen))))
 
+;; Find the first index of needle in hay at or after start, returning -1 if absent.
 (def xac-str-find-from (hay needle start)
   (if (or (null hay) (null needle))
     -1
@@ -313,9 +341,11 @@
         ((or (fx< start 0) (fx> (fx+ start nlen) hlen)) -1)
         (t (xac-str-find-loop hay start (fx- hlen nlen) needle nlen))))))
 
+;; Return true if needle occurs anywhere in hay.
 (def xac-str-contains-p (hay needle)
   (fx>= (xac-str-find-from hay needle 0) 0))
 
+;; Scan forward to the next LF or CR line break, or end of string.
 (def xac-find-nl (s i n)
   (if (fx>= i n)
     n
@@ -324,12 +354,14 @@
         i
         (xac-find-nl s (fx+ i 1) n)))))
 
+;; Advance past leading whitespace and blank lines before extracting an error summary.
 (def xac-skip-ws-nl (s i n)
   (cond
     ((fx>= i n) i)
     ((xac-ws-byte-p (at s i)) (xac-skip-ws-nl s (fx+ i 1) n))
     (t i)))
 
+;; Extract the headline diagnostic line before any Backtrace section, stripping a leading LispError prefix.
 (def xac-first-err-line (s)
   (if (null s)
     ""
@@ -345,6 +377,7 @@
         (sub line 11 ln)
         line))))
 
+;; Map a compiler or runtime error message to a structured JSON diagnostic error kind.
 (def xac-classify-err (msg)
   (cond
     ((xac-str-contains-p msg "Security error") "security_error")
@@ -363,6 +396,7 @@
          (xac-str-contains-p msg "Undefined function")) "name_error")
     (t "runtime_error")))
 
+;; Scan forward to the delimiter ending a function name inside an error diagnostic.
 (def xac-fn-end-loop (s i n)
   (if (fx>= i n)
     i
@@ -372,6 +406,7 @@
         i
         (xac-fn-end-loop s (fx+ i 1) n)))))
 
+;; Parse the failing function name following 'in ' in a compiler or runtime error headline.
 (def xac-extract-err-fn (msg)
   (if (null msg)
     ""
@@ -388,6 +423,7 @@
             (sub msg start end)
             ""))))))
 
+;; Print a single-line JSON error envelope with stage, kind, function name, exit code, and elapsed ms.
 (def xac-emit-json-err-fn (stage msg default-fn rc t0) !io
   (let* ((core (xac-first-err-line msg))
          (kind (if (equal stage "cli") "cli_error" (xac-classify-err core)))
@@ -407,9 +443,11 @@
             "}")))
       rc)))
 
+;; Emit a JSON error envelope without a default function name.
 (def xac-emit-json-err (stage msg rc t0) !io
   (xac-emit-json-err-fn stage msg "" rc t0))
 
+;; Report a CLI error as structured JSON when --json is set, or as a stderr message otherwise.
 (def xac-err-opts (opts stage msg rc t0) (!io !fs)
   (if (and (not (null opts)) (get opts "json"))
     (xac-emit-json-err stage msg rc t0)
@@ -417,6 +455,7 @@
       (xac-write-stderr (cat "xa_cli: error: " msg "\n"))
       rc)))
 
+;; Choose the best available failure message, preferring non-empty stderr, then stdout, then a fallback.
 (def xac-pick-err-msg (out err fallback)
   (let ((te (xac-trim err)))
     (if (fx> (len te) 0)
@@ -430,6 +469,7 @@
 ;; String, Integer & Path Helpers (100% tail-recursive)
 ;; ---------------------------------------------------------------------------
 
+;; Format a nanosecond duration as milliseconds rounded to one decimal place.
 (def xac-format-ms (dt-ns)
   (let* ((safe-dt (if (< dt-ns 0) 0 dt-ns))
          (tenths (/ (+ safe-dt 50000) 100000))
@@ -437,6 +477,7 @@
          (frac (mod tenths 10)))
     (cat (str whole) "." (str frac))))
 
+;; Tail-recursively parse unsigned base-10 ASCII digits, returning nil on non-digits.
 (def xac-parse-uint-loop (s i n acc)
   (if (fx>= i n)
     acc
@@ -445,18 +486,21 @@
         (xac-parse-uint-loop s (fx+ i 1) n (+ (* acc 10) (fx- c 48)))
         nil))))
 
+;; Parse a non-empty unsigned decimal integer string for numeric CLI flags and PIDs.
 (def xac-parse-uint (s)
   (let ((n (len s)))
     (if (fx= n 0)
       nil
       (xac-parse-uint-loop s 0 n 0))))
 
+;; Scan backward to find the last '/' separator in a path, or -1 if none.
 (def xac-last-slash (s i)
   (cond
     ((fx< i 0) -1)
     ((fx= (at s i) 47) i)
     (t (xac-last-slash s (fx- i 1)))))
 
+;; Return the parent directory portion of a POSIX path.
 (def xac-dirname (path)
   (let* ((n (len path))
          (idx (xac-last-slash path (fx- n 1))))
@@ -465,6 +509,7 @@
       ((fx= idx 0) "/")
       (t (sub path 0 idx)))))
 
+;; Join a directory and filename with a single slash separator.
 (def xac-path-join (dir name)
   (let ((n (len dir)))
     (cond
@@ -472,29 +517,35 @@
       ((fx= (at dir -1) 47) (cat dir name))
       (t (cat dir "/" name)))))
 
+;; Test whether a CLI token starts with '-', indicating an option flag.
 (def xac-starts-with-dash (s)
   (and (fx> (len s) 0)
        (fx= (at s 0) 45)))
 
+;; Check via sys-stat that a path exists and is a regular file (S_IFREG).
 (def xac-regular-file-p (path) !fs-ro
   (let ((st (sys-stat path)))
     (and (not (null st))
          (not (nth 3 st))
          (fx= (fxand (nth 2 st) 61440) 32768))))
 
+;; Check via sys-stat that a non-directory path has at least one execute permission bit.
 (def xac-executable-p (path) !fs-ro
   (let ((st (sys-stat path)))
     (and (not (null st))
          (not (nth 3 st))
          (not (fx= (fxand (nth 2 st) 73) 0)))))
 
+;; Return a file's byte length from sys-stat, or 0 if stat fails.
 (def xac-file-size (path) !fs-ro
   (let ((st (sys-stat path)))
     (if (null st) 0 (car st))))
 
+;; Check whether a path is non-empty and starts with '/'.
 (def xac-abs-path-p (p)
   (and (not (null p)) (fx> (len p) 0) (fx= (at p 0) 47)))
 
+;; Return the first absolute, regular, executable path from a candidate list.
 (def xac-probe-exec (paths) !fs-ro
   (cond
     ((null paths) nil)
@@ -534,11 +585,13 @@
       ((xac-abs-path-p argv0) (xac-dirname argv0))
       (t ""))))
 
+;; Join a candidate binary name onto dir only when dir is an absolute path.
 (def xac-abs-join (dir name)
   (if (xac-abs-path-p dir) (xac-path-join dir name) ""))
 
 ;; NOTE: the "self-dir" parameter threaded through the CLI is really argv[0]; the
 ;; real directory of the running binary is computed lazily via /proc/$PPID/exe.
+;; Map candidate tool binary names onto an absolute directory path for sibling probing.
 (def xac-join-all (dir names)
   (if (null names)
     nil
@@ -553,6 +606,7 @@
       hit
       (xac-which-first names))))
 
+;; Resolve the first candidate tool name available via trusted absolute PATH lookup.
 (def xac-which-first (names) (!fs-ro !exec)
   (if (null names)
     nil
@@ -561,6 +615,7 @@
         hit
         (xac-which-first (cdr names))))))
 
+;; Create a mode-0700 private temporary directory under $TMPDIR or /tmp.
 (def xac-mktemp-dir (pfx) !exec
   (let* ((ex (sys-exec
                (list "/bin/sh" "-c"
@@ -573,6 +628,7 @@
       (cons t out)
       (cons nil "failed to create private temporary directory"))))
 
+;; Recursively delete a temporary directory created by the CLI.
 (def xac-rm-temp-dir (dir) !exec
   (if (and (not (null dir)) (fx> (len dir) 0))
     (let ((_ (sys-exec (list "/bin/rm" "-rf" "--" dir) "")))
@@ -586,9 +642,11 @@
     p
     (cat "./" p)))
 
+;; Verify via shell test -x that the current user actually has execute permission on path.
 (def xac-exec-ok-p (path) !exec
   (fx= (nth 0 (sys-exec (list "/bin/sh" "-c" "[ -x \"$1\" ]" "_" path) "")) 0))
 
+;; Resolve a helper tool binary from an explicit CLI override, sibling executable dir, or trusted PATH.
 (def xac-resolve-tool (opts key self-dir names label flag) (!fs-ro !exec)
   (let ((explicit (xac-explicit-path (get opts key))))
     (if (not (null explicit))
@@ -605,6 +663,7 @@
           (cons t hit)
           (cons nil (cat "no native " (car names) " found (pass " flag " <path> or run 'make all')")))))))
 
+;; Resolve the native Alien compiler binary (alien-compiler or xa_stage2) from --compiler, sibling dir, or PATH.
 (def xac-resolve-compiler (opts self-dir) (!fs-ro !exec)
   (let ((explicit (xac-explicit-path (get opts "compiler"))))
     (if (not (null explicit))
@@ -621,29 +680,37 @@
           (cons t hit)
           (cons nil "no native compiler found (pass --compiler <path> or run 'make all')"))))))
 
+;; Resolve the native incremental XAO linker binary (alien-link or xa_xao_linker).
 (def xac-resolve-xao-linker (opts self-dir) (!fs-ro !exec)
   (xac-resolve-tool opts "xao-linker" self-dir (list "alien-link" "xa_xao_linker") "xao linker" "--xao-linker"))
 
+;; Resolve the native E-Graph optimizer binary (alien-opt).
 (def xac-resolve-opt-bin (opts self-dir) (!fs-ro !exec)
   (xac-resolve-tool opts "opt-bin" self-dir (list "alien-opt") "optimizer" "--opt-bin"))
 
+;; Resolve the native Lean 4 extractor binary (alien-lean).
 (def xac-resolve-lean-bin (opts self-dir) (!fs-ro !exec)
   (xac-resolve-tool opts "lean-bin" self-dir (list "alien-lean") "lean extractor" "--lean-bin"))
 
+;; Resolve the native zero-dependency certifying verifier binary (alien-verify).
 (def xac-resolve-verify-bin (opts self-dir) (!fs-ro !exec)
   (xac-resolve-tool opts "verify-bin" self-dir (list "alien-verify") "native verifier" "--verify-bin"))
 
+;; Resolve the native Alien source renderer binary (alien-render).
 (def xac-resolve-render-bin (opts self-dir) (!fs-ro !exec)
   (xac-resolve-tool opts "render-bin" self-dir (list "alien-render") "render" "--render-bin"))
 
+;; Resolve the native Alien formatter binary (alien-fmt).
 (def xac-resolve-fmt-bin (opts self-dir) (!fs-ro !exec)
   (xac-resolve-tool opts "fmt-bin" self-dir (list "alien-fmt") "formatter" "--fmt-bin"))
 
+;; Reverse-append a reversed prefix list onto a tail list in O(n) tail-recursive steps.
 (def xac-rev-append (rxs tail)
   (if (null rxs)
     tail
     (xac-rev-append (cdr rxs) (cons (car rxs) tail))))
 
+;; Unlink a path only if it exists as a regular file.
 (def xac-safe-unlink (path) !fs
   (if (and (not (null path)) (xac-regular-file-p path))
     (sys-unlink path)
@@ -653,6 +720,7 @@
 ;; Help Text
 ;; ---------------------------------------------------------------------------
 
+;; Print complete CLI usage, mode flags, backend options, and execution flags.
 (def xac-print-help () !io
   (progn
     (print "Alien Pure-by-Default Native Lisp -> x86-64 / ELF64 Compiler CLI (Zero-Python)")
@@ -755,14 +823,17 @@
 ;; CLI Argument Parsing (Pure HAMT, 100% tail-recursive)
 ;; ---------------------------------------------------------------------------
 
+;; Construct the initial CLI options map with backend defaulted to 'elf'.
 (def xac-default-opts ()
   (put (map) "backend" "elf"))
 
+;; Consume a required string flag argument and continue parsing CLI options.
 (def xac-take-str (flag rest opts key)
   (if (null rest)
     (cons nil (cat "missing value for " flag))
     (xac-parse-args-loop (cdr rest) (put opts key (car rest)))))
 
+;; Consume and validate a non-negative decimal integer flag argument and continue parsing.
 (def xac-take-uint (flag rest opts key)
   (if (null rest)
     (cons nil (cat "missing integer value for " flag))
@@ -772,6 +843,7 @@
         (cons nil (cat "invalid non-negative integer for " flag ": " raw))
         (xac-parse-args-loop (cdr rest) (put opts key raw))))))
 
+;; Consume and validate the --backend flag (elf, gas, air, air-m4a, air-m4b).
 (def xac-take-backend (rest opts)
   (if (null rest)
     (cons nil "missing value for --backend (expected elf, gas, air, air-m4a, or air-m4b)")
@@ -781,9 +853,11 @@
         (xac-parse-args-loop (cdr rest) (put (put opts "backend" b) "backend-set" t))
         (cons nil (cat "invalid --backend value: " b " (expected elf, gas, air, air-m4a, or air-m4b)"))))))
 
+;; Check whether the parsed CLI options target aarch64-linux.
 (def xac-a64-target-p (opts)
   (equal (get opts "target") "aarch64-linux"))
 
+;; Consume and normalize the --target flag (x86-64-linux or aarch64-linux).
 (def xac-take-target (rest opts)
   (if (null rest)
     (cons nil "missing value for --target (expected x86-64-linux or aarch64-linux)")
@@ -796,6 +870,7 @@
         (t
          (cons nil (cat "invalid --target value: " tgt " (expected x86-64-linux or aarch64-linux)")))))))
 
+;; Validate a --render target language alias (py, js, ts, rust, compact/alien).
 (def xac-valid-render-lang-p (raw)
   (let ((low (string-downcase raw)))
     (or (equal low "py") (equal low "python")
@@ -804,6 +879,7 @@
         (equal low "rust") (equal low "rs")
         (equal low "compact") (equal low "alien"))))
 
+;; Consume and validate the --render language option.
 (def xac-take-render (rest opts)
   (if (null rest)
     (cons nil "missing value for --render (expected py, js, ts, rust, or compact)")
@@ -812,6 +888,7 @@
         (xac-parse-args-loop (cdr rest) (put opts "render" lang))
         (cons nil (cat "invalid --render value: " lang " (expected py, js, ts, rust, or compact)"))))))
 
+;; Normalize a --setup-git-diff language alias to its canonical short name (py, js, ts, rust).
 (def xac-normalize-git-diff-lang (raw)
   (let ((low (string-downcase raw)))
     (cond
@@ -821,6 +898,7 @@
       ((or (equal low "rust") (equal low "rs")) "rust")
       (t nil))))
 
+;; Consume and validate the --setup-git-diff language option.
 (def xac-take-git-diff (rest opts)
   (if (null rest)
     (cons nil "missing value for --setup-git-diff (expected py, js, ts, or rust)")
@@ -830,11 +908,13 @@
         (cons nil (cat "invalid --setup-git-diff value: " raw " (expected py, js, ts, or rust)"))
         (xac-parse-args-loop (cdr rest) (put opts "setup-git-diff" norm))))))
 
+;; Check whether a single capability token is one of the 9 supported static capability names.
 (def xac-caps-flag-name-ok-p (s)
   (or (equal s "io") (equal s "fs-ro") (equal s "fs-rw") (equal s "fs")
       (equal s "net") (equal s "exec") (equal s "actors") (equal s "jit")
       (equal s "try")))
 
+;; Validate each comma-separated capability name in a --caps list.
 (def xac-caps-parts-valid-loop (s n start i)
   (cond
     ((fx>= i n)
@@ -849,6 +929,7 @@
   (or (equal s "") (equal s "none") (equal s "all") (equal s "*")
       (xac-caps-parts-valid-loop s (len s) 0 0)))
 
+;; Consume, lowercase, and validate the --caps static capability specification.
 (def xac-take-caps (rest opts)
   (if (null rest)
     (cons nil "missing value for --caps")
@@ -858,11 +939,13 @@
         (cons nil (cat "invalid --caps value: " (car rest)
                        " (valid: none, all, or a comma-separated list of io, fs-ro, fs-rw, fs, net, exec, actors, jit, try)"))))))
 
+;; Consume the --assemble flag and its optional directory argument (defaulting to '.').
 (def xac-take-assemble (rest opts)
   (if (and (not (null rest)) (not (xac-starts-with-dash (car rest))))
     (xac-parse-args-loop (cdr rest) (put opts "assemble" (car rest)))
     (xac-parse-args-loop rest (put opts "assemble" "."))))
 
+;; Parse all CLI argv tokens into a HAMT options map, rejecting unknown flags and post-'--' args.
 (def xac-parse-args-loop (args opts)
   (if (null args)
     (cons t opts)
@@ -1038,22 +1121,26 @@
 ;; Run-Flags Builder
 ;; ---------------------------------------------------------------------------
 
+;; Return true when a numeric option string parses to a strictly positive integer.
 (def xac-pos-uint-str (s)
   (if (null s)
     nil
     (let ((v (xac-parse-uint s)))
       (and (not (null v)) (> v 0)))))
 
+;; Prepend a flag/value pair onto a reversed argv accumulator when val is non-nil.
 (def xac-push-opt-kv (rev flag val)
   (if (null val)
     rev
     (cons val (cons flag rev))))
 
+;; Prepend a boolean flag onto a reversed argv accumulator when enabled.
 (def xac-push-opt-flag (rev flag on)
   (if (null on)
     rev
     (cons flag rev)))
 
+;; Append execution-time flags (--args, --file-arg, --bench, GC, profiling) to a compiled binary command.
 (def xac-append-run-flags (base-cmd opts)
   (let* ((r0 (reverse base-cmd))
          (r1 (xac-push-opt-kv r0 "--args" (get opts "args")))
@@ -1076,6 +1163,7 @@
 ;; Mode 1: --assemble <dir> (17 modular .aln files -> xa_compiler_all.aln)
 ;; ---------------------------------------------------------------------------
 
+;; Return the ordered list of modular compiler .aln source files concatenated by --assemble.
 (def xac-compiler-modules ()
   (list
     "xa_ir_asm.aln"
@@ -1101,6 +1189,7 @@
     "xa_comp_expr.aln"
     "xa_comp_mod.aln"))
 
+;; Read all compiler module files in order, inserting newline separators and verifying each exists.
 (def xac-read-modules-loop (dir mods first acc-rev) !fs-ro
   (if (null mods)
     (cons t (reverse acc-rev))
@@ -1120,6 +1209,7 @@
               (cons t (reverse acc3)))
             (xac-read-modules-loop dir rem nil acc2)))))))
 
+;; Concatenate modular compiler sources and atomically publish xa_compiler_all.aln via temp-file rename.
 (def xac-do-assemble (dir opts emit-ok t0) (!io !fs !exec)
   (xac-let-ok-with (e (xac-err-opts opts "assemble" e 1 t0))
     ((parts (xac-read-modules-loop dir (xac-compiler-modules) t nil)))
@@ -1163,6 +1253,7 @@
 ;; Mode 2: --compile-daemon & Persistent Background Daemon
 ;; ---------------------------------------------------------------------------
 
+;; Resolve and ownership/mode-verify (0700, non-symlink) the background compile daemon directory.
 (def xac-resolve-daemon-dir (opts create-p) !exec
   (let ((d (get opts "daemon-dir")))
     (if (and (not (null d)) (or (fx= (len d) 0) (xac-has-bad-ctrl-p d)))
@@ -1183,6 +1274,7 @@
               (cons nil "could not resolve daemon directory")))
           (cons nil "untrusted or inaccessible daemon directory"))))))
 
+;; Classify the daemon AF_UNIX socket path as ok, missing, or untrusted based on owner and non-symlink checks.
 (def xac-check-daemon-sock (ddir sock) !exec
   (let* ((sh-cmd "PATH=/usr/bin:/bin; if [ -e \"$2\" ] || [ -L \"$2\" ]; then [ -d \"$1\" ] && [ ! -L \"$1\" ] && [ -S \"$2\" ] && [ ! -L \"$2\" ] || exit 2; me=$(id -u); od=$(stat -c '%u' \"$1\" 2>/dev/null) || exit 2; os=$(stat -c '%u' \"$2\" 2>/dev/null) || exit 2; [ \"$od\" = \"$me\" ] && [ \"$os\" = \"$me\" ] || exit 2; exit 0; fi; exit 1")
          (ex (sys-exec (list "/bin/sh" "-c" sh-cmd "_" ddir sock) ""))
@@ -1192,6 +1284,7 @@
       ((fx= rc 1) "missing")
       (t "untrusted"))))
 
+;; Read a numeric daemon PID only from a regular, non-symlink, user-owned pidfile.
 (def xac-read-trusted-pid (pidfile) !exec
   (let* ((sh-cmd "PATH=/usr/bin:/bin; [ -f \"$1\" ] && [ ! -L \"$1\" ] && [ \"$(stat -c '%u' \"$1\" 2>/dev/null)\" = \"$(id -u)\" ] && cat \"$1\"")
          (ex (sys-exec (list "/bin/sh" "-c" sh-cmd "_" pidfile) ""))
@@ -1200,6 +1293,7 @@
          (pv (xac-parse-uint raw)))
     (if (and (fx= rc 0) (not (null pv))) raw "0")))
 
+;; Invoke the native compiler's one-shot --compile-daemon mode with optional --daemon-input batch stdin.
 (def xac-do-daemon (opts self-dir t0) (!io !fs !exec)
   (xac-let-ok-with (e (xac-err-opts opts "compile-daemon" e 1 t0))
     ((compiler (xac-resolve-compiler opts self-dir)))
@@ -1254,6 +1348,7 @@
           3
           (progn (print reply) 0))))))
 
+;; Execute a bounded AF_UNIX daemon RPC by spawning self under /usr/bin/timeout with newline/size guards.
 (def xac-ux-rpc (sock req-str deadline wait-ms) !exec
   (cond
     ((or (xac-has-bad-ctrl-p req-str)
@@ -1277,18 +1372,22 @@
          ((or (fx= rc 124) (fx= rc 137)) (cons nil "daemon RPC deadline exceeded"))
          (t (cons nil "daemon closed connection or timed out")))))))
 
+;; Send a short-timeout (0.5s) daemon control RPC such as (ping), (identity), or (quit).
 (def xac-ux-rpc-control (sock req) !exec
   (xac-ux-rpc sock req "0.5s" "500"))
 
+;; Fingerprint a compiler binary via stat device/inode/size/mtime/ctime to detect stale daemons.
 (def xac-compiler-fingerprint (compiler) !exec
   (let* ((ex (sys-exec (list "/usr/bin/stat" "-Lc" "%d:%i:%s:%Y:%Z" "--" compiler) ""))
          (fingerprint (xac-trim (cadr ex))))
     (if (and (fx= (car ex) 0) (fx> (len fingerprint) 0)) fingerprint nil)))
 
+;; Query the running daemon's (identity) and confirm it matches the selected compiler fingerprint.
 (def xac-daemon-matches-p (sock fingerprint) !exec
   (let ((r (xac-ux-rpc-control sock "(identity)")))
     (and (car r) (equal (cdr r) (cat "PONG " fingerprint)))))
 
+;; Poll briefly until a newly spawned compile daemon binds, listens, and reports the expected compiler identity.
 (def xac-wait-daemon-loop (ddir sock fingerprint tries) !exec
   (let ((st (xac-check-daemon-sock ddir sock)))
     (cond
@@ -1303,6 +1402,7 @@
        (sys-exec (list "/bin/sleep" "0.02") "")
        (xac-wait-daemon-loop ddir sock fingerprint (fx- tries 1))))))
 
+;; Print the --daemon-start success summary in either JSON or human-readable format.
 (def xac-emit-daemon-start-ok (opts pid-val sock ddir t0) !io
   (let ((ms (xac-format-ms (- (sys-time-ns) t0))))
     (progn
@@ -1318,6 +1418,7 @@
         (print (cat "Daemon started (pid=" pid-val ", sock=" sock ", dir=" ddir ") in " ms " ms")))
       0)))
 
+;; Acquire an atomic mkdir lock directory for daemon start/stop, reaping locks stale for >= 10 seconds.
 (def xac-acquire-start-lock (lockdir tries) !exec
   (let* ((ex (sys-exec (list "/bin/mkdir" lockdir) ""))
          (rc (nth 0 ex)))
@@ -1331,10 +1432,12 @@
        (let ((_ (sys-exec (list "/bin/sleep" "0.02") "")))
          (xac-acquire-start-lock lockdir (fx- tries 1)))))))
 
+;; Release the daemon start/stop mkdir lock directory.
 (def xac-release-start-lock (lockdir) !exec
   (let ((_ (sys-exec (list "/bin/rmdir" lockdir) "")))
     nil))
 
+;; Start xa-unix-daemon-serve detached in the background, record its PID, and await identity readiness.
 (def xac-launch-daemon (ddir sock pidfile compiler fingerprint)
   (!fs !exec)
   (let* ((sh-cmd "\"$1\" --call xa-unix-daemon-serve --arg \"$2\" </dev/null >/dev/null 2>&1 & pid=$!; /bin/rm -f -- \"$3\" && printf '%s\\n' \"$pid\" > \"$3\"")
@@ -1345,6 +1448,7 @@
       ((xac-wait-daemon-loop ddir sock fingerprint 40) (cons t nil))
       (t (cons nil "compile daemon failed to report its compiler identity")))))
 
+;; Under the start lock, verify socket trust and either reuse a matching daemon or launch a fresh one.
 (def xac-daemon-start-locked (ddir sock pidfile compiler fingerprint) (!fs !exec)
   (let ((sock-st (xac-check-daemon-sock ddir sock)))
     (cond
@@ -1357,6 +1461,7 @@
       (t
        (cons nil "daemon identity mismatch or daemon unresponsive (use --daemon-stop before retrying)")))))
 
+;; Handle --daemon-start: validate AF_UNIX sun_path length, acquire start lock, launch daemon, and report status.
 (def xac-do-daemon-start (opts self-dir t0) (!io !fs !exec)
   (xac-let-ok-with (e (xac-err-opts opts "daemon-start" e 1 t0))
     ((compiler (xac-resolve-compiler opts self-dir))
@@ -1382,6 +1487,7 @@
              (xac-emit-daemon-start-ok opts (xac-read-trusted-pid pidfile) sock ddir t0)
              (xac-err-opts opts "daemon-start" (cdr res) 1 t0))))))))
 
+;; Confirm /proc/<pid>/cmdline matches this daemon's socket before waiting for exit or sending SIGTERM.
 (def xac-stop-managed-daemon (pid-str sock) !exec
   (let ((pid (xac-parse-uint pid-str)))
     (and pid (fx> pid 1)
@@ -1397,6 +1503,7 @@
                 (ex (sys-exec (list "/bin/sh" "-c" sh-cmd "_" pid-str sock) "")))
            (fx= (car ex) 0)))))
 
+;; Under the start lock, send (quit), stop any managed daemon process, and unlink pidfile and socket.
 (def xac-daemon-stop-locked (ddir sock pidfile) (!fs !exec)
   (let ((sock-st (xac-check-daemon-sock ddir sock)))
     (cond
@@ -1416,6 +1523,7 @@
            (t
             (cons nil "daemon did not stop before the RPC deadline"))))))))
 
+;; Handle --daemon-stop: lock the daemon directory, shut down the managed daemon cleanly, and report result.
 (def xac-do-daemon-stop (opts t0) (!io !fs !exec)
   (xac-let-ok-with (e (xac-err-opts opts "daemon-stop" e 1 t0))
     ((ddir (xac-resolve-daemon-dir opts nil)))
@@ -1443,6 +1551,7 @@
             (print (cat "Daemon stopped (dir=" ddir ") in " ms " ms")))
           0)))))
 
+;; Handle --daemon-status: verify socket ownership, probe (ping), and report running/stopped status.
 (def xac-do-daemon-status (opts t0) (!io !fs !net !exec)
   (xac-let-ok-with (e (xac-err-opts opts "daemon-status" e 1 t0))
     ((ddir (xac-resolve-daemon-dir opts nil)))
@@ -1490,10 +1599,12 @@
                       "")))
     ex))
 
+;; Check whether the current working directory is inside a Git work tree.
 (def xac-in-git-work-tree-p () !exec
   (let ((ex (sys-exec (list "/bin/sh" "-c" "PATH=/usr/bin:/bin; [ \"$(git rev-parse --is-inside-work-tree 2>/dev/null)\" = true ]") "")))
     (fx= (nth 0 ex) 0)))
 
+;; Handle --setup-git-diff: configure diff.alien.textconv with a canonical render path and safely update .gitattributes.
 (def xac-do-setup-git-diff (opts self-dir t0) (!io !fs !exec)
   (xac-let-ok-with (e (xac-err-opts opts "setup-git-diff" e 1 t0))
     ((render-bin0 (xac-resolve-render-bin opts self-dir)))
@@ -1565,6 +1676,7 @@
 ;; Mode 3: --jit-aln <path> [--sandbox | --safe-jit]
 ;; ---------------------------------------------------------------------------
 
+;; Reject --caps and --check-contracts when invoked in a mode that does not enforce them.
 (def xac-unsupported-sec-flags-err (opts mode)
   (cond
     ((not (null (get opts "caps")))
@@ -1573,9 +1685,11 @@
      (cat mode " does not support --check-contracts"))
     (t nil)))
 
+;; Check whether a backend name selects one of the AIR codegen pipelines (air, air-m4a, air-m4b).
 (def xac-air-backend-p (b)
   (or (equal b "air") (equal b "air-m4a") (equal b "air-m4b")))
 
+;; Reject compiler flags (--caps, --check-contracts, AIR, -O2, --shake, --profile, --trace) unsupported by XAO linker mode.
 (def xac-unsupported-xao-flags-err (opts mode)
   (let ((sec-err (xac-unsupported-sec-flags-err opts mode)))
     (cond
@@ -1587,6 +1701,7 @@
       ((not (null (get opts "trace"))) (cat mode " does not support --trace"))
       (t nil))))
 
+;; State-machine validator ensuring --args for sandboxed JIT is a single balanced, single-line parenthesized form.
 (def xac-scan-sjit-args (s i n depth in-str esc closed)
   (if (fx>= i n)
     (and (not in-str) (not esc) (fx= depth 0) closed)
@@ -1616,6 +1731,7 @@
         (t
          (if closed nil (xac-scan-sjit-args s (fx+ i 1) n depth nil nil nil)))))))
 
+;; Validate and trim --args input before embedding it in a sandboxed JIT driver invocation.
 (def xac-validate-sjit-args (args-raw)
   (if (null args-raw)
     (cons t nil)
@@ -1632,6 +1748,7 @@
         (t
          (cons nil "invalid --args: unbalanced parentheses, strings, comments, or trailing forms"))))))
 
+;; Build the Alien expression that unpacks validated --args and appends optional --file-arg/--aln-file-arg values.
 (def xac-sjit-args-expr (farg-snap has-lfarg)
   (let* ((e0 "(if (and (pairp raw-args) (null (cdr raw-args)) (xac-proper-list-p (car raw-args))) (car raw-args) (error \"invalid --args: expected single proper list\"))")
          (e1 (if (null farg-snap)
@@ -1642,6 +1759,7 @@
                (cat "(append " e1 " (list lfval))"))))
     e2))
 
+;; Generate the temporary Alien driver module invoking xa-jit-sandbox or xa-jit-sandbox-isolated (Tier-2 seccomp).
 (def xac-sjit-driver-src (farg-snap has-lfarg fn-name caps-str max-bytes max-steps timeout-ms safe-jit)
   (let* ((args-expr (xac-sjit-args-expr farg-snap has-lfarg))
          (prog-var (if safe-jit "src-str" "forms"))
@@ -1666,6 +1784,7 @@
         "      (let ((emsg (if (and (vecp res) (fx>= (len res) 2)) (at res 1) \"sandbox execution failed\")))\n"
         "        (error (if (stringp emsg) emsg (format-sexp emsg)))))))\n"))))
 
+;; Snapshot inputs into a private temp dir, execute the generated Tier-1/Tier-2 JIT sandbox driver, and format output.
 (def xac-sjit-run-driver (opts compiler jit-path io-pack fn-name caps-str max-bytes max-steps timeout-ms safe-jit t0) (!io !fs !exec)
   (xac-let-ok-with (e (xac-err-opts opts "jit" e 1 t0))
     ((tmp-dir (xac-mktemp-dir "xa_cli_sjit")))
@@ -1725,6 +1844,7 @@
           (xac-forward-io out err)
           nrc)))))
 
+;; Handle --jit-aln with --sandbox or --safe-jit: enforce size/limit/caps guards, read inputs, and launch the sandbox driver.
 (def xac-do-jit-sandboxed (opts self-dir safe-jit t0) (!io !fs !exec)
   (let* ((caps-raw (get opts "caps"))
          (caps-str (if (null caps-raw) "none" caps-raw))
@@ -1788,6 +1908,7 @@
                 (list src (cdr args-res) farg-data lfarg-data)
                 fn-name caps-str max-bytes max-steps timeout-ms safe-jit t0)))))))))
 
+;; Handle --jit-aln: route --sandbox/--safe-jit to the sandboxed driver or bundle imports and invoke direct in-process JIT.
 (def xac-do-jit (opts self-dir t0) (!io !fs !exec !try)
   (let ((safe-jit (not (null (get opts "safe-jit"))))
         (sandbox (not (null (get opts "sandbox"))))
@@ -1846,6 +1967,7 @@
 ;; Mode 4: Compile (ELF64 / GAS / XAO / Daemon Fast-Path) + Optional Run
 ;; ---------------------------------------------------------------------------
 
+;; Pick the default compiler ELF entrypoint symbol matching the requested -O2, --shake, and --profile flags.
 (def xac-select-elf-entry (opts)
   (let ((shake (get opts "shake"))
         (prof (get opts "profile"))
@@ -1858,12 +1980,14 @@
       (shake "xa-compile-to-elf-shaken")
       (t "xa-compile-to-elf-packed"))))
 
+;; Build the compiler CLI input flags for either --aln-manifest or --aln-file-arg.
 (def xac-input-flags (opts)
   (let ((man (get opts "manifest")))
     (if (not (null man))
       (list "--aln-manifest" man)
       (list "--aln-file-arg" (get opts "file")))))
 
+;; Print the human-readable build summary line with output size, backend/target, and elapsed ms.
 (def xac-build-summary (opts bin-path backend t0) (!io !fs-ro)
   (let* ((t1 (sys-time-ns))
          (sz (xac-file-size bin-path))
@@ -1883,6 +2007,7 @@
         ms
         " ms"))))
 
+;; Emit compile-stage success output as single-line JSON or stderr diagnostics plus a build summary.
 (def xac-emit-build-ok (opts bin-path backend err t0) (!io !fs)
   (if (get opts "json")
     (let* ((t1 (sys-time-ns))
@@ -1916,6 +2041,7 @@
         (cons t (sub out 0 (fx- (len out) 1)))
         (cons nil "failed to create private staging directory next to output")))))
 
+;; Atomically rename a staged binary into the requested --bin destination and emit build success output.
 (def xac-finish-build (opts staged backend err t0 emit-ok) (!io !fs)
   (let ((destination (get opts "bin")))
     (if (and destination (not (sys-rename staged destination)))
@@ -1924,6 +2050,7 @@
         (if emit-ok (xac-emit-build-ok opts (or destination staged) backend err t0) nil)
         0))))
 
+;; Report a compile-stage failure via structured JSON or forwarded child stdout/stderr.
 (def xac-emit-build-fail (opts out err rc fallback t0) (!io !fs)
   (let ((nrc (xac-norm-rc rc)))
     (if (get opts "json")
@@ -1932,6 +2059,7 @@
         (xac-forward-io out err)
         nrc))))
 
+;; Compile and link via the incremental XAO linker (alien-link), generating a temp manifest for single/bundled files.
 (def xac-build-xao (opts compiler self-dir bin-path t0 emit-ok) (!io !fs !exec)
   (let ((sec-err (xac-unsupported-xao-flags-err opts "--xao-cache")))
     (if (not (null sec-err))
@@ -1988,6 +2116,7 @@
                             (if emit-ok (xac-emit-build-ok opts bin-path "xao" err t0) nil)
                             0))))))))))))))
 
+;; Serialize caps, shake, optional profile, packed, O2, contract-check, and trace flags as an S-expression arg list.
 (def xac-elf-args-str (opts with-prof)
   (let* ((caps-raw (get opts "caps"))
          (caps-str (if (null caps-raw) "all" caps-raw))
@@ -2002,18 +2131,22 @@
          (if (get opts "check-contracts") "t " "nil ")
          trace-enc ")")))
 
+;; Build the full compiler entrypoint argument list without a separate profile boolean.
 (def xac-elf-full-args (opts)
   (xac-elf-args-str opts nil))
 
+;; Build the full compiler entrypoint argument list including the instrumentation profile boolean.
 (def xac-elf-full-prof-args (opts)
   (xac-elf-args-str opts t))
 
+;; Build the argument S-expression for AIR M4a/M4b full compilation (caps, shake, packed, O2).
 (def xac-m4-full-args (opts)
   (cat "(" (xac-lisp-str (or (get opts "caps") "all")) " "
        (if (get opts "shake") "t " "nil ")
        "t "
        (if (get opts "o2") "t)" "nil)")))
 
+;; Reject --trace, --profile, and --check-contracts when targeting the air-m4a or air-m4b backends.
 (def xac-m4-option-error (opts)
   (let ((b (get opts "backend")))
     (if (or (equal b "air-m4a") (equal b "air-m4b"))
@@ -2025,6 +2158,7 @@
         (if flag (cat "--backend " b " does not support " flag) nil))
       nil)))
 
+;; Dispatch ELF compilation to the matching compiler entrypoint for AArch64, AIR, AIR-M4a/b, or native x86-64 backends.
 (def xac-run-elf-compile (opts compiler bin-path) !exec
   (if (or (xac-has-bad-ctrl-p (get opts "caps"))
           (xac-has-bad-ctrl-p (get opts "trace")))
@@ -2107,6 +2241,7 @@
            (unsupported (xac-m4-option-error opts)))
       (if unsupported (list 1 "" unsupported) (sys-exec cmd "")))))
 
+;; Invoke ELF compilation, verify the staged output file exists, and publish it under the reported backend label.
 (def xac-build-elf-as (opts compiler bin-path bname t0 emit-ok) (!io !fs !exec)
   (let* ((ex (xac-run-elf-compile opts compiler bin-path))
          (rc (nth 0 ex))
@@ -2124,9 +2259,11 @@
            (xac-err "compiler produced no output"))))
       (t (xac-finish-build opts bin-path bname err t0 emit-ok)))))
 
+;; Compile an Alien source or manifest to an ELF64 binary under the default 'elf' backend label.
 (def xac-build-elf (opts compiler bin-path t0 emit-ok) (!io !fs !exec)
   (xac-build-elf-as opts compiler bin-path "elf" t0 emit-ok))
 
+;; Check whether the requested build options are eligible for the warm AF_UNIX background compile daemon.
 (def xac-fast-eligible-p (opts)
   (and (not (null (get opts "fast")))
        (not (xac-a64-target-p opts))
@@ -2137,6 +2274,7 @@
        (null (get opts "gc-size"))
        (null (get opts "profile"))))
 
+;; Resolve the caller's physical working directory via /bin/pwd -P so daemon paths resolve reliably.
 (def xac-current-dir () !exec
   (let* ((ex (sys-exec (list "/bin/pwd" "-P") ""))
          (out (cadr ex)))
@@ -2144,9 +2282,11 @@
       (sub out 0 (fx- (len out) 1))
       nil)))
 
+;; Absolutize a relative path against the caller's working directory for daemon IPC requests.
 (def xac-caller-path (cwd path)
   (if (xac-abs-path-p path) path (xac-path-join cwd path)))
 
+;; Attempt a warm AF_UNIX compile-v2 RPC against a fingerprint-verified daemon, returning nil to fall back to cold compile.
 (def xac-try-build-fast (opts compiler bin-path) (!fs !exec)
   (let* ((man (get opts "manifest"))
          (src (or man (get opts "file")))
@@ -2187,6 +2327,7 @@
                      (xac-starts-with-p (cdr res) "OK ")
                      (xac-regular-file-p bin-path))))))))))
 
+;; Verify GAS/ld outputs, safely rename any requested --out-s assembly file, and publish the final ELF binary.
 (def xac-publish-gas (opts s-path bin-path err t0 emit-ok) (!io !fs)
   (let ((out-s (get opts "out-s"))
         (destination (get opts "bin")))
@@ -2202,12 +2343,14 @@
       (t
        (xac-finish-build opts bin-path "gas" err t0 emit-ok)))))
 
+;; Locate an external host tool (as/ld) in standard system bin dirs or an owner-verified ~/.local/bin.
 (def xac-resolve-ext-bin (name) !exec
   (let* ((sh-cmd "chk() { [ -O \"$1\" ] || return 1; m=$(ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; ?????w*) set -- \"$1\" $m; g=$(id -gn 2>/dev/null) || return 1; [ \"$5\" = \"$g\" ] || return 1;; esac; return 0; }; case \"$1\" in ''|.|*/*|*..*) exit 1;; esac; for d in /usr/bin /bin /usr/local/bin; do p=\"$d/$1\"; if [ -f \"$p\" ] && [ -x \"$p\" ]; then printf '%s' \"$p\"; exit 0; fi; done; nl='\n'; case \"$HOME\" in /*) case \"$HOME\" in */..|*/../*|*\"$nl\"*) ;; *) p=\"$HOME/.local/bin/$1\"; if [ -f \"$p\" ] && [ -x \"$p\" ] && chk \"$HOME/.local/bin\" && chk \"$p\"; then printf '%s' \"$p\"; exit 0; fi ;; esac ;; esac")
          (ex (sys-exec (list "/bin/sh" "-c" sh-cmd "_" name) ""))
          (p (if (fx= (car ex) 0) (cadr ex) "")))
     (if (fx> (len p) 0) p name)))
 
+;; Link an assembled x86-64 object file into a standalone ELF64 executable using host ld.
 (def xac-build-gas-ld (opts s-path o-path bin-path t0 emit-ok) (!io !fs !exec)
   (let* ((ld-bin (xac-resolve-ext-bin "ld"))
          (ex (sys-exec (list ld-bin o-path "-o" bin-path) ""))
@@ -2218,6 +2361,7 @@
       (xac-emit-build-fail opts out err rc "ld failed" t0)
       (xac-publish-gas opts s-path bin-path err t0 emit-ok))))
 
+;; Assemble emitted GNU assembly (.s) into a 64-bit object file using host as, then invoke ld.
 (def xac-build-gas-as (opts s-path o-path bin-path t0 emit-ok) (!io !fs !exec)
   (let* ((as-bin (xac-resolve-ext-bin "as"))
          (ex (sys-exec (list as-bin "--64" s-path "-o" o-path) ""))
@@ -2230,6 +2374,7 @@
         (if (null (get opts "json")) (xac-write-stderr err) nil)
         (xac-build-gas-ld opts s-path o-path bin-path t0 emit-ok)))))
 
+;; Invoke xa-compile-to-gas to emit GNU assembly and pass it through the host as + ld pipeline.
 (def xac-compile-gas (opts compiler s-path bin-path t0 emit-ok) (!io !fs !exec)
   (let* ((in-flags (xac-input-flags opts))
          (gcsz-s (get opts "gc-size"))
@@ -2249,6 +2394,7 @@
        (if (null (get opts "json")) (xac-write-stderr err) nil)
        (xac-build-gas-as opts s-path (cat bin-path ".o") bin-path t0 emit-ok)))))
 
+;; Orchestrate --backend gas compilation, staging any --out-s assembly beside its destination for atomic rename.
 (def xac-build-gas (opts compiler bin-path t0 emit-ok) (!io !fs !exec)
   (let ((sec-err (xac-unsupported-sec-flags-err opts "--backend gas"))
         (out-s (get opts "out-s")))
@@ -2263,6 +2409,7 @@
            (xac-rm-temp-dir dir)
            rc))))))
 
+;; Execute the built binary's --run/--call entrypoint with forwarded run flags, cleaning up temporary executables afterward.
 (def xac-run-built (opts bin-path tmp-bin used-backend t0) (!io !fs !exec)
   (let ((run-fn (get opts "run")))
     (if (null run-fn)
@@ -2296,6 +2443,7 @@
           (if tmp-bin (xac-safe-unlink bin-path) nil)
           nrc)))))
 
+;; Stage and execute the selected compile backend (XAO, AArch64, AIR, GAS, fast daemon, or cold ELF) and optionally run it.
 (def xac-do-compile-with (opts compiler self-dir t0) (!io !fs !net !exec)
   (let* ((destination (get opts "bin"))
          ;; An explicit XAO destination is published by the linker, including
@@ -2348,6 +2496,7 @@
         (xac-rm-temp-dir tmp-dir)
         rc))))
 
+;; Remove the temporary optimized source file and temp directory produced by alien-opt.
 (def xac-cleanup-opt-pair (opt-pair) (!fs !exec)
   (if (not (null opt-pair))
     (progn
@@ -2355,6 +2504,7 @@
       (xac-rm-temp-dir (car opt-pair)))
     nil))
 
+;; Run the proof-carrying E-Graph optimizer (alien-opt) into a private temp file before compilation or extraction.
 (def xac-run-egraph-opt (opts self-dir src-path) (!io !fs !exec)
   (xac-let-ok ((opt-bin (xac-resolve-opt-bin opts self-dir))
                (tmp-dir (xac-mktemp-dir "xa_cli_opt")))
@@ -2382,6 +2532,7 @@
             nil)
           (cons t (cons tmp-dir tmp-opt)))))))
 
+;; Invoke alien-lean on a prepared source file with optional --out, --module, and --stats flags.
 (def xac-run-lean-on (opts self-dir src-path orig-path t0) (!io !fs !exec)
   (xac-let-ok-with (e (xac-err-opts opts "lean" e 1 t0))
     ((lean-bin (xac-resolve-lean-bin opts self-dir)))
@@ -2418,6 +2569,7 @@
           (xac-forward-io out err)
           nrc)))))
 
+;; Handle --lean mode: bundle imports, expand macros, optionally run alien-opt, and extract to Lean 4.
 (def xac-do-lean (opts self-dir t0) (!io !fs !exec !try)
   (let ((file-p (get opts "file")))
     (cond
@@ -2450,6 +2602,7 @@
                (xac-cleanup-bundle bpair)
                rc))))))))
 
+;; Invoke alien-render on a prepared source file to translate Alien into py, js, ts, rust, or compact syntax.
 (def xac-run-render-on (opts self-dir src-path orig-path t0) (!io !fs !exec)
   (xac-let-ok-with (e (xac-err-opts opts "render" e 1 t0))
     ((render-bin (xac-resolve-render-bin opts self-dir)))
@@ -2488,6 +2641,7 @@
           (xac-forward-io out err)
           nrc)))))
 
+;; Handle --render mode: bundle imports, expand macros, optionally run alien-opt, and render to the target syntax.
 (def xac-do-render (opts self-dir t0) (!io !fs !exec !try)
   (let ((file-p (get opts "file")))
     (cond
@@ -2520,10 +2674,12 @@
                (xac-cleanup-bundle bpair)
                rc))))))))
 
+;; Return true if a path is a symlink or not a regular file (used to guard --fmt-in-place against symlink overwrites).
 (def xac-path-not-regular-p (path) !exec
   (let ((ex (sys-exec (list "/bin/sh" "-c" "if [ -L \"$1\" ] || [ ! -f \"$1\" ]; then exit 0; else exit 1; fi" "_" path) "")))
     (fx= (nth 0 ex) 0)))
 
+;; Tail-recursively replace every occurrence of needle in text with repl.
 (def xac-replace-all-loop (text needle repl pos acc)
   (let ((hit (string-find text needle pos)))
     (if (fx< hit 0)
@@ -2531,11 +2687,13 @@
       (xac-replace-all-loop text needle repl (fx+ hit (len needle))
         (cons repl (cons (sub text pos hit) acc))))))
 
+;; Rewrite temporary snapshot paths back to the user's original filename in formatter diagnostics.
 (def xac-replace-all (text needle repl)
   (if (or (fx= (len needle) 0) (equal needle repl))
     text
     (xac-replace-all-loop text needle repl 0 nil)))
 
+;; Handle --fmt / --fmt-in-place / --fmt-check: validate safety constraints and invoke alien-fmt with requested pass toggles.
 (def xac-do-fmt (opts self-dir t0) (!io !fs !exec)
   (let ((file-p (get opts "file"))
         (orig-p (xac-orig-label opts "file"))
@@ -2592,6 +2750,7 @@
                  (xac-forward-io out err)
                  nrc)))))))))
 
+;; Validate ownership/permissions along --xao-cache ancestors and atomically cache a SHA-256-keyed multi-file bundle.
 (def xac-ensure-bundle-cached (xao-dir bundle-src) !exec
   (cond
     ((or (null xao-dir) (fx= (len xao-dir) 0) (xac-has-bad-ctrl-p xao-dir))
@@ -2619,6 +2778,7 @@
          (cons t (cadr ex))
          (cons nil (cat "Cannot prepare source bundle in private XAO cache: " xao-dir)))))))
 
+;; Compile a single --file input, routing through XAO dependency caching or import bundling + optional macro/E-Graph passes.
 (def xac-do-compile-file (opts file-p compiler self-dir t0) (!io !fs !net !exec !try)
   (let* ((eff-opts (if (and (get opts "auto-xao") (null (get opts "xao-cache")))
                      (put opts "xao-cache" (xac-path-join (xac-dirname file-p) ".alien_xao_cache"))
@@ -2660,10 +2820,12 @@
               (xac-cleanup-bundle bpair)
               rc)))))))
 
+;; Check via shell test -ef whether two paths refer to the same inode/device to prevent clobbering compiler inputs.
 (def xac-output-alias-p (output input) !exec
   (and output input
        (fx= (car (sys-exec (list "/bin/sh" "-c" "[ \"$1\" -ef \"$2\" ]" "_" output input) "")) 0)))
 
+;; Scan every non-comment manifest entry to ensure a build output path does not alias any manifest input file.
 (def xac-manifest-output-alias-loop (text pos output man-dir) (!exec !fs-ro)
   (if (fx>= pos (len text))
     nil
@@ -2678,12 +2840,14 @@
         t
         (xac-manifest-output-alias-loop text (fx+ end 1) output man-dir)))))
 
+;; Return the effective --out-s path only when GAS assembly will actually be written there.
 (def xac-gas-assembly-destination (opts)
   (and (equal (get opts "backend") "gas")
        (null (get opts "xao-cache"))
        (not (and (get opts "auto-xao") (get opts "file")))
        (get opts "out-s")))
 
+;; Check whether a proposed build output aliases the compiler binary, source file, manifest, or any manifest member.
 (def xac-build-output-alias-p (opts output compiler) (!exec !fs-ro)
   (let ((manifest (get opts "manifest")))
     (and output
@@ -2695,6 +2859,7 @@
                     (read-file manifest) 0 output
                     (if (get opts "xao-cache") (xac-dirname manifest) nil)))))))
 
+;; Check whether two output paths (e.g., --bin and --out-s) resolve to the same file or canonical path.
 (def xac-same-output-path-p (a b) !exec
   (and a b
        (or (xac-output-alias-p a b)
@@ -2711,6 +2876,7 @@
 ;; `strict` (whole-program build, one flat scope) also rejects private `def-` collisions; XAO builds give every file its
 ;; own scope for private helpers (a private helper may shadow a public name of another file inside its own unit), so only
 ;; two PUBLIC definitions of one name in different files are an error there.
+;; Extract (name . is-public) from a top-level def/defun/def-/defun-local form, or nil for other forms.
 (def xac-dup-def-name (f)
   (if (and (pairp f) (pairp (cdr f)) (symbolp (car f)) (symbolp (nth 1 f))
            (or (equal (str (car f)) "def") (equal (str (car f)) "defun")
@@ -2718,6 +2884,7 @@
     (cons (str (nth 1 f)) (or (equal (str (car f)) "def") (equal (str (car f)) "defun")))
     nil))
 
+;; Scan one file's top-level forms for cross-file duplicate definitions under strict or public-only rules.
 (def xac-dup-scan-forms (forms path seen strict)
   ;; seen: name -> (first-defining-path . path-of-the-public-definition-or-nil)
   (if (null forms)
@@ -2736,6 +2903,7 @@
              (put seen nm (cons (if prev (car prev) path) (if (cdr d) (if pub-path pub-path path) pub-path)))
              strict))))))
 
+;; Parse and check a list of manifest files for duplicate top-level definitions across files.
 (def xac-dup-scan-files (paths seen strict) (!fs-ro !try)
   (if (null paths)
     nil
@@ -2743,6 +2911,7 @@
            (r (if (car pr) (xac-dup-scan-forms (cdr pr) (car paths) seen strict) seen)))
       (if (stringp r) r (xac-dup-scan-files (cdr paths) r strict)))))
 
+;; Resolve non-comment regular file paths listed in a manifest for cross-file duplicate checking.
 (def xac-manifest-dup-paths (text pos man-dir acc) (!fs-ro)
   (if (fx>= pos (len text))
     (reverse acc)
@@ -2757,11 +2926,13 @@
           (cons p acc)
           acc)))))
 
+;; Run cross-file duplicate definition validation over all files referenced by a manifest.
 (def xac-manifest-dup-err (manifest strict) (!fs-ro !try)
   (xac-dup-scan-files
     (xac-manifest-dup-paths (read-file manifest) 0 (xac-dirname manifest) nil)
     (map) strict))
 
+;; Top-level compile mode dispatcher: validate inputs, duplicate definitions, --lib-dir, and output aliasing before building.
 (def xac-do-compile (opts self-dir t0) (!io !fs !net !exec !try)
   (let ((file-p (get opts "file"))
         (man-p (get opts "manifest")))
@@ -2805,6 +2976,7 @@
 (def xac-eval-limit-ok-p (s)
   (and (xac-pos-uint-str s) (fx<= (len s) 18)))
 
+;; Handle --eval-fast: validate limits/syntax, check daemon socket trust, and run a sandboxed eval RPC over AF_UNIX.
 (def xac-do-eval-fast (opts t0) (!io !fs !net !exec !try)
   (let ((fn-name (get opts "run")))
     (if (null fn-name)
@@ -2887,6 +3059,7 @@
 ;; Mode 5: --verify --file <path> [--opt] [--lean-bin <p>] [--json]
 ;; ---------------------------------------------------------------------------
 
+;; Locate a trusted Lean 4 executable in PATH or owner-verified ~/.local/~/.elan directories.
 (def xac-probe-lean-exe () (!fs-ro !exec)
   (let* ((sh-cmd "chk() { [ -O \"$1\" ] || return 1; m=$(ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; ?????w*) set -- \"$1\" $m; g=$(id -gn 2>/dev/null) || return 1; [ \"$5\" = \"$g\" ] || return 1;; esac; return 0; }; p=$(command -v lean 2>/dev/null || true); case \"$p\" in /*) ;; *) p=;; esac; if [ -n \"$p\" ] && [ -f \"$p\" ] && [ -x \"$p\" ]; then printf %s \"$p\"; else nl='\n'; case \"$HOME\" in /*) case \"$HOME\" in */..|*/../*|*\"$nl\"*) ;; *) for c in \"$HOME/.local/lean4/bin/lean\" \"$HOME/.local/bin/lean\" \"$HOME/.elan/bin/lean\"; do if [ -f \"$c\" ] && [ -x \"$c\" ] && chk \"${c%/*}\" && chk \"$c\"; then printf %s \"$c\"; break; fi; done ;; esac ;; esac; fi")
          (ex (sys-exec (list "/bin/sh" "-c" sh-cmd) ""))
@@ -2895,33 +3068,39 @@
       out
       nil)))
 
+;; Tail-recursively count occurrences of a single byte value in text using bytes-find-byte.
 (def xac-count-byte-loop ((text str) (b i64) (pos i64) (acc i64)) -> i64
   (let ((hit (bytes-find-byte text pos b)))
     (if (fx< hit 0)
       acc
       (xac-count-byte-loop text b (fx+ hit 1) (fx+ acc 1)))))
 
+;; Tail-recursively count non-overlapping occurrences of a multi-byte substring.
 (def xac-count-substr-loop (text needle pos nlen acc)
   (let ((hit (string-find text needle pos)))
     (if (< hit 0)
       acc
       (xac-count-substr-loop text needle (+ hit nlen) nlen (+ acc 1)))))
 
+;; Count occurrences of needle in text, dispatching single-byte needles to the fast byte scanner.
 (def xac-count-substr (text needle)
   (cond
     ((or (null text) (null needle) (fx= (len needle) 0)) 0)
     ((fx= (len needle) 1) (xac-count-byte-loop text (at needle 0) 0 0))
     (t (xac-count-substr-loop text needle 0 (len needle) 0))))
 
+;; Count lines in a text buffer for verification summary metrics.
 (def xac-count-lines (text)
   (if (or (null text) (fx= (len text) 0))
     0
     (let ((nls (xac-count-substr text "\n")))
       (if (fx= (at text -1) 10) nls (+ nls 1)))))
 
+;; Check whether a byte can start a Lean 4 identifier (ASCII letter or underscore).
 (def xac-lean-ident-start-p (c)
   (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90)) (fx= c 95)))
 
+;; Check whether a byte can continue a Lean 4 identifier (alphanumeric, underscore, or prime).
 (def xac-lean-ident-char-p (c)
   (or (and (fx>= c 97) (fx<= c 122))
     (and (fx>= c 65) (fx<= c 90))
@@ -2929,6 +3108,7 @@
     (fx= c 95)
     (fx= c 39)))
 
+;; Advance past a Lean 4 character literal (including escapes and UTF-8 code points) when scanning Lean source.
 (def xac-lean-skip-char (s i n)
   (if (fx>= i n)
     i
@@ -2959,6 +3139,7 @@
              (fx+ close-pos 1)
              i)))))))
 
+;; Identify Lean 4 soundness-bypassing tokens (sorry, admit, sorryAx, axiom, unsafe, extern, partial, native_decide).
 (def xac-lean-forbidden-tok-p (tok)
   (or (equal tok "sorry")
     (equal tok "admit")
@@ -2970,6 +3151,7 @@
     (equal tok "partial")
     (equal tok "native_decide")))
 
+;; Scan Lean 4 output lines for any case-insensitive 'warning:' diagnostic.
 (def xac-has-lean-warning-loop (text i n)
   (if (fx>= i n)
     nil
@@ -2980,15 +3162,18 @@
         t
         (xac-has-lean-warning-loop text nxt n)))))
 
+;; Return true if Lean 4 kernel output contains any warning line.
 (def xac-has-lean-warning-p (text)
   (if (null text) nil (xac-has-lean-warning-loop text 0 (len text))))
 
+;; Skip from '--' through the end of the current line in Lean 4 source.
 (def xac-lean-skip-line-comment (s i n)
   (cond
     ((fx>= i n) n)
     ((fx= (at s i) 10) (fx+ i 1))
     (t (xac-lean-skip-line-comment s (fx+ i 1) n))))
 
+;; Skip nested Lean 4 '/- ... -/' block comments while tracking nesting depth.
 (def xac-lean-skip-block-comment (s i n depth)
   (if (or (fx>= i n) (fx<= depth 0))
     i
@@ -3001,6 +3186,7 @@
         (t
          (xac-lean-skip-block-comment s (fx+ i 1) n depth))))))
 
+;; Skip a double-quoted Lean 4 string literal, respecting backslash escapes.
 (def xac-lean-skip-str (s i n)
   (if (fx>= i n)
     n
@@ -3010,6 +3196,7 @@
         ((fx= c 92) (xac-lean-skip-str s (fx+ i 2) n))
         (t (xac-lean-skip-str s (fx+ i 1) n))))))
 
+;; Scan inside an interpolated Lean 4 s!"..." string until closing quote or an embedded '{' expression.
 (def xac-lean-skip-interp-str (s i n)
   (if (fx>= i n)
     (cons nil n)
@@ -3020,11 +3207,13 @@
         ((fx= c 123) (cons t (fx+ i 1)))
         (t (xac-lean-skip-interp-str s (fx+ i 1) n))))))
 
+;; Count leading '#' delimiters of a Lean 4 raw string literal r#"..."#.
 (def xac-lean-count-hashes (s i n cnt)
   (if (and (fx< i n) (fx= (at s i) 35))
     (xac-lean-count-hashes s (fx+ i 1) n (fx+ cnt 1))
     (cons cnt i)))
 
+;; Check whether the exact closing count of '#' characters immediately follows a raw string quote.
 (def xac-lean-match-hashes-p (s i n rem)
   (cond
     ((fx<= rem 0) t)
@@ -3032,6 +3221,7 @@
     ((fx= (at s i) 35) (xac-lean-match-hashes-p s (fx+ i 1) n (fx- rem 1)))
     (t nil)))
 
+;; Advance past a Lean 4 raw string literal matching its opening '#' count.
 (def xac-lean-skip-raw-str (s i n hashes)
   (cond
     ((fx>= i n) n)
@@ -3039,6 +3229,7 @@
      (fx+ (fx+ i 1) hashes))
     (t (xac-lean-skip-raw-str s (fx+ i 1) n hashes))))
 
+;; Scan to the end of a Lean 4 identifier token starting at index i.
 (def xac-lean-scan-ident-end (s i n)
   (if (and (fx< i n) (xac-lean-ident-char-p (at s i)))
     (xac-lean-scan-ident-end s (fx+ i 1) n)
@@ -3052,24 +3243,29 @@
     (cat (string-downcase (sub msg 0 1)) (sub msg 1 (len msg)))
     msg))
 
+;; Parse Alien source via the authoritative builtin parse-lisp under xa-try, normalizing errors to (nil . msg).
 (def xac-parse-lisp (src) !try
   (let ((r (xa-try (lambda () (parse-lisp src)))))
     (if (eq (at r 0) 'ok)
       (cons t (at r 1))
       (cons nil (xac-lc-first (at r 1))))))
 
+;; Check whether a byte is Alien Lisp whitespace (space, tab, LF, CR).
 (def xac-is-ws (cc)
   (or (fx= cc 32) (fx= cc 9) (fx= cc 10) (fx= cc 13)))
 
+;; Check whether a byte terminates an Alien Lisp symbol token (whitespace, parens, comment, quote, comma, backquote).
 (def xac-is-delim (cc)
   (or (xac-is-ws cc)
       (fx= cc 40) (fx= cc 41) (fx= cc 59) (fx= cc 34) (fx= cc 39)
       (fx= cc 44) (fx= cc 96)))
 
+;; Skip an Alien ';' line comment up to the next LF byte or end of buffer.
 (def xac-skip-comment (s idx n)
   (let ((nl (bytes-find-byte s idx 10)))
     (if (fx< nl 0) n nl)))
 
+;; Skip an Alien double-quoted string literal, honoring backslash escapes.
 (def xac-skip-str-bytes (s idx n)
   (if (fx>= idx n)
     n
@@ -3084,12 +3280,14 @@
 ;; Multi-File (import ...) Security Validator, Resolver & Bundler
 ;; ---------------------------------------------------------------------------
 
+;; Fold an ASCII uppercase byte (A-Z) to lowercase (a-z).
 (def xac-ascii-tolower (c)
   (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c))
 
 ;; Conservative pre-check: any case-insensitive occurrence of "import" anywhere in the text (inside strings, comments or
 ;; |...| too), OR any `|` / `\` character (which can spell "import" as |i\mport| or |import|), forces the full parse.
 ;; Never misses an import form, whatever the lexical context.
+;; Test whether the 6 bytes at index i spell 'import' case-insensitively.
 (def xac-import-at-p (s i n)
   (and (fx<= (fx+ i 6) n)
        (fx= (xac-ascii-tolower (at s i)) 105)
@@ -3099,6 +3297,7 @@
        (fx= (xac-ascii-tolower (at s (fx+ i 4))) 114)
        (fx= (xac-ascii-tolower (at s (fx+ i 5))) 116)))
 
+;; Scan source text for any potential import form or '|'/'\' escape that requires full parsing.
 (def xac-may-have-import-loop (s i n)
   (cond
     ((fx>= i n) nil)
@@ -3107,6 +3306,7 @@
     ((fx= (at s i) 92) t)
     (t (xac-may-have-import-loop s (fx+ i 1) n))))
 
+;; Test whether index i begins a case-insensitive delimiter-terminated 'defmacro' token.
 (def xac-match-defmacro-at-p (s i n)
   (and (fx<= (fx+ i 8) n)
        (fx= (xac-ascii-tolower (at s i)) 100)
@@ -3119,6 +3319,7 @@
        (fx= (xac-ascii-tolower (at s (fx+ i 7))) 111)
        (or (fx= (fx+ i 8) n) (xac-is-delim (at s (fx+ i 8))))))
 
+;; Decode a backslash escape character inside a '|...|' escaped Alien symbol.
 (def xac-bar-unesc-char (c)
   (cond
     ((fx= c 110) 10)
@@ -3128,6 +3329,7 @@
     ((fx= c 92) 92)
     (t c)))
 
+;; Return the expected lowercase ASCII byte at position pos of the keyword 'defmacro'.
 (def xac-defmacro-byte (pos)
   (cond
     ((fx= pos 0) 100)
@@ -3140,6 +3342,7 @@
     ((fx= pos 7) 111)
     (t -1)))
 
+;; Scan a '|...|' escaped symbol to check whether its unescaped spelling is 'defmacro'.
 (def xac-scan-bar-defmacro (s idx n pos ok)
   (if (fx>= idx n)
     (cons nil n)
@@ -3157,6 +3360,7 @@
          (let ((nok (and ok (fx< pos 8) (fx= (xac-ascii-tolower cc) (xac-defmacro-byte pos)))))
            (xac-scan-bar-defmacro s (fx+ idx 1) n (fx+ pos 1) nok)))))))
 
+;; Lexically scan source text (skipping comments and strings) for any plain or '|...|'-escaped defmacro token.
 (def xac-may-have-defmacro-loop (s i n prev-delim)
   (if (fx>= i n)
     nil
@@ -3178,9 +3382,11 @@
         (t
          (xac-may-have-defmacro-loop s (fx+ i 1) n nil))))))
 
+;; Conservative fast check determining whether a source file may contain a defmacro form needing expansion.
 (def xac-may-have-defmacro-p (s)
   (if (null s) nil (xac-may-have-defmacro-loop s 0 (len s) t)))
 
+;; Remove the temporary directory created for macro-expanded source.
 (def xac-cleanup-mac (mpair) !exec
   (if (null mpair)
     nil
@@ -3207,11 +3413,13 @@
                      (cons 'err (xac-pick-err-msg out err "macro expansion failed")))
               (cons 'expanded (cons dir dest)))))))))
 
+;; Whitelist option keys permitted alongside --expand-macros.
 (def xac-expand-macros-allowed-key-p (k)
   (or (equal k "lean-out-flag") (equal k "expand-macros") (equal k "file") (equal k "orig-file")
       (equal k "lean-out") (equal k "compiler") (equal k "lib-dir")
       (equal k "json") (equal k "backend") (equal k "assemble")))
 
+;; Find the first active CLI option key incompatible with --expand-macros.
 (def xac-expand-macros-bad-key (ks opts)
   (if (null ks)
     nil
@@ -3220,6 +3428,7 @@
         k
         (xac-expand-macros-bad-key (cdr ks) opts)))))
 
+;; Validate that --expand-macros is not combined with unsupported backends or conflicting flags.
 (def xac-expand-macros-conflict-err (opts)
   (cond
     ((equal (get opts "backend") "gas")
@@ -3232,6 +3441,7 @@
          nil
          (cat "--expand-macros cannot be combined with " (xac-flag-for-key opts badk)))))))
 
+;; Guard --out for --expand-macros/--emit-air against control chars, symlinks, input aliasing, and directories.
 (def xac-validate-expand-out (opts out-p compiler) (!fs-ro !exec)
   (cond
     ((null out-p) nil)
@@ -3245,6 +3455,7 @@
      (cat "--out path is a directory: " out-p))
     (t nil)))
 
+;; Handle --expand-macros: bundle imports, run xa-expand-program-source in the compiler, and emit to stdout or --out.
 (def xac-do-expand-macros (opts self-dir t0) (!io !fs !exec !try)
   (let ((file-p (get opts "file"))
         (conf-err (xac-expand-macros-conflict-err opts)))
@@ -3304,6 +3515,7 @@
                                (if (null out-p) (xac-forward-io out err) nil)
                                0))))))))))))))
 
+;; Whitelist option keys permitted alongside --emit-air / --emit-air-l.
 (def xac-emit-air-allowed-key-p (k)
   (or (equal k "lean-out-flag") (equal k "lean-out")
       (equal k "emit-air") (equal k "emit-air-l")
@@ -3313,6 +3525,7 @@
       (equal k "o2") (equal k "o1-set")
       (equal k "json") (equal k "backend") (equal k "assemble")))
 
+;; Find the first active CLI option key incompatible with --emit-air / --emit-air-l.
 (def xac-emit-air-bad-key (ks opts)
   (if (null ks)
     nil
@@ -3321,6 +3534,7 @@
         k
         (xac-emit-air-bad-key (cdr ks) opts)))))
 
+;; Reject mutually exclusive or unsupported flag combinations with --emit-air / --emit-air-l.
 (def xac-emit-air-conflict-err (opts)
   (cond
     ((and (get opts "emit-air") (get opts "emit-air-l"))
@@ -3340,6 +3554,7 @@
          (cat (if (get opts "emit-air-l") "--emit-air-l" "--emit-air")
               " cannot be combined with " (xac-flag-for-key opts badk)))))))
 
+;; Serialize caps, shake, and O2 options into the S-expression arg list for AIR text emission.
 (def xac-emit-air-args-str (opts)
   (let* ((caps-raw (get opts "caps"))
          (caps-str (if (null caps-raw) "all" caps-raw)))
@@ -3347,6 +3562,7 @@
          (if (get opts "shake") "t " "nil ")
          (if (get opts "o2") "t)" "nil)"))))
 
+;; Handle --emit-air and --emit-air-l: bundle imports, invoke the compiler's AIR text emitter, and write stdout or --out.
 (def xac-do-emit-air (opts self-dir t0) (!io !fs !exec !try)
   (let* ((is-l (get opts "emit-air-l"))
          (stage (if is-l "emit-air-l" "emit-air"))
@@ -3412,15 +3628,19 @@
                            (if (null out-p) (xac-forward-io out-txt err) nil)
                            0))))))))))))))
 
+;; Return true if source text could contain an (import ...) form and therefore requires AST import scanning.
 (def xac-may-have-import-p (s)
   (if (null s) nil (xac-may-have-import-loop s 0 (len s))))
 
+;; Check whether a byte is a valid leading character of a dotted module path segment (letter or underscore).
 (def xac-mod-seg-start-p (c)
   (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (fx= c 95)))
 
+;; Check whether a byte is valid inside a module path segment (alphanumeric, underscore, or hyphen).
 (def xac-mod-seg-char-p (c)
   (or (xac-mod-seg-start-p c) (and (fx>= c 48) (fx<= c 57)) (fx= c 45)))
 
+;; Validate dot-separated module segments (at most 8 segments, no empty segments, safe identifier charset).
 (def xac-valid-mod-name-loop (s i n seg-len seg-cnt)
   (if (fx>= i n)
     (and (fx> seg-len 0) (fx<= seg-cnt 8))
@@ -3438,6 +3658,7 @@
          (xac-valid-mod-name-loop s (fx+ i 1) n (fx+ seg-len 1) seg-cnt))
         (t nil)))))
 
+;; Enforce module name syntax (1..64 bytes, safe dotted segments) to block path traversal in (import ...).
 (def xac-valid-mod-name-p (name)
   (if (or (null name) (not (stringp name)))
     nil
@@ -3446,6 +3667,7 @@
         nil
         (xac-valid-mod-name-loop name 0 n 0 1)))))
 
+;; Tail-recursively split a validated dotted module name on '.' into path segments.
 (def xac-split-mod-segs-loop (s i n start acc)
   (cond
     ((fx>= i n) (reverse (cons (sub s start n) acc)))
@@ -3453,9 +3675,11 @@
      (xac-split-mod-segs-loop s (fx+ i 1) n (fx+ i 1) (cons (sub s start i) acc)))
     (t (xac-split-mod-segs-loop s (fx+ i 1) n start acc))))
 
+;; Split a module name like 'a.b.c' into relative directory/file segments.
 (def xac-split-mod-segs (name)
   (xac-split-mod-segs-loop name 0 (len name) 0 nil))
 
+;; Test whether a path (with trailing slashes stripped) is itself a symbolic link.
 (def xac-symlink-p (path) !exec
   (if (or (null path) (fx= (len path) 0) (xac-has-bad-ctrl-p path))
     nil
@@ -3463,6 +3687,7 @@
            (ex (sys-exec (list "/bin/sh" "-c" sh-cmd "_" path) "")))
       (fx= (nth 0 ex) 0))))
 
+;; Walk every prefix component of a path and return the first symbolic link encountered (failing closed with path on control chars), or nil if clean.
 (def xac-path-symlink-hit (path) !exec
   (cond
     ((or (null path) (fx= (len path) 0)) nil)
@@ -3483,6 +3708,7 @@
          (nth 1 ex)
          nil)))))
 
+;; Validate that --lib-dir has no control chars, contains no symlinks along its path, and is an existing directory.
 (def xac-validate-lib-dir (opts) (!fs-ro !exec)
   (let ((ld (get opts "lib-dir")))
     (cond
@@ -3498,12 +3724,14 @@
                (cat "--lib-dir is not an existing directory: " ld)
                nil))))))))
 
+;; Convert module path segments into shell arguments, appending '.aln' to the final filename segment.
 (def xac-mod-probe-args-loop (segs acc)
   (cond
     ((null segs) (reverse acc))
     ((null (cdr segs)) (reverse (cons (cat (car segs) ".aln") acc)))
     (t (xac-mod-probe-args-loop (cdr segs) (cons (car segs) acc)))))
 
+;; Safely resolve a module under a trusted root, refusing symlinks at any ancestor or leaf and requiring a regular file.
 (def xac-probe-mod-in-root (root segs) !exec
   (if (xac-has-bad-ctrl-p root)
     (cons 'sec (cat "Security error: invalid search root: " root))
@@ -3541,6 +3769,7 @@
          (cons 'sec (cat "Security error: module path is not a regular file: " out)))
         (t (cons 'missing nil))))))
 
+;; Locate an imported module file by probing the entry directory first and optional --lib-dir second.
 (def xac-find-mod-file (mod-name entry-dir lib-dir) !exec
   (if (not (xac-valid-mod-name-p mod-name))
     (cons 'err (cat "Security error: invalid module name: " mod-name))
@@ -3559,6 +3788,7 @@
         (t
          (cons 'err (cat "Module error: module '" mod-name "' not found in " entry-dir)))))))
 
+;; Format a non-symbol (import ...) argument for security error reporting.
 (def xac-format-bad-mod-arg (arg)
   (cond
     ((stringp arg) arg)
@@ -3567,6 +3797,7 @@
     ((symbolp arg) (str arg))
     (t (format-sexp arg))))
 
+;; Validate one (import <sym>) form against module naming rules and self-import cycles, deduplicating seen imports.
 (def xac-check-import-form (form cur-mod seen-imps imps-rev)
   (if (not (pairp (cdr form)))
     (cons nil "Security error: invalid module name: ")
@@ -3582,6 +3813,7 @@
             ((has seen-imps nm) (cons t (cons seen-imps imps-rev)))
             (t (cons t (cons (put seen-imps nm t) (cons nm imps-rev))))))))))
 
+;; Scan direct child forms inside a (module ...) block to collect and validate its (import ...) declarations.
 (def xac-scan-mod-children (forms cur-mod seen-imps imps-rev)
   (if (not (pairp forms))
     (cons t (cons seen-imps imps-rev))
@@ -3591,6 +3823,7 @@
           (xac-scan-mod-children (cdr forms) cur-mod (car ir) (cdr ir)))
         (xac-scan-mod-children (cdr forms) cur-mod seen-imps imps-rev)))))
 
+;; Walk top-level forms of a file to collect inline (module ...) names and deduplicated (import ...) dependencies.
 (def xac-scan-ast-mods-loop (forms inlines seen-imps imps-rev)
   (if (not (pairp forms))
     (cons t (vec inlines (reverse imps-rev)))
@@ -3608,9 +3841,11 @@
            (xac-scan-ast-mods-loop (cdr forms) inlines (car ir) (cdr ir))))
         (t (xac-scan-ast-mods-loop (cdr forms) inlines seen-imps imps-rev))))))
 
+;; Scan a parsed file's top-level forms for inline module declarations and imported module names.
 (def xac-scan-ast-mods-imports (forms)
   (xac-scan-ast-mods-loop forms (map) (map) nil))
 
+;; Filter out inline-defined modules from an import list, retaining only external file dependencies.
 (def xac-filter-ext-imports-loop (imps inlines acc)
   (if (null imps)
     (reverse acc)
@@ -3619,6 +3854,7 @@
         (xac-filter-ext-imports-loop (cdr imps) inlines acc)
         (xac-filter-ext-imports-loop (cdr imps) inlines (cons m acc))))))
 
+;; Format a circular (import ...) chain from the active DFS stack for module error diagnostics.
 (def xac-format-cycle-loop (active target acc)
   (if (null active)
     (string-join (cons target acc) " -> ")
@@ -3627,16 +3863,19 @@
         (string-join (cons m acc) " -> ")
         (xac-format-cycle-loop (cdr active) target (cons m acc))))))
 
+;; Push pending ('visit mod depth) frames onto the explicit iterative DFS stack.
 (def xac-push-visit-frames (imps depth stack)
   (if (null imps)
     stack
     (xac-push-visit-frames (cdr imps) depth (cons (list 'visit (car imps) depth) stack))))
 
+;; Parse an Alien source file and extract its inline module names and external import list.
 (def xac-scan-file-imports (path txt) !try
   (xac-let-ok-with (e (cons nil (cat "parse error in " path ": " e)))
     ((forms (xac-parse-lisp txt)))
     (xac-scan-ast-mods-imports forms)))
 
+;; Iteratively resolve transitive external (import ...) dependencies in topological order with cycle/depth/count guards.
 (def xac-resolve-dfs-loop (stack visiting active visited cnt ordered-rev entry-dir lib-dir) (!fs-ro !exec !try)
   (if (null stack)
     (cons t (reverse ordered-rev))
@@ -3681,12 +3920,14 @@
                             st2 (put visiting mname t) (cons mname active)
                             visited (fx+ cnt 1) ordered-rev entry-dir lib-dir)))))))))))))))
 
+;; Check whether a build output path aliases any resolved imported module file.
 (def xac-module-output-alias-p (output modules) !exec
   (if (or (null output) (null modules))
     nil
     (or (xac-output-alias-p output (car (car modules)))
         (xac-module-output-alias-p output (cdr modules)))))
 
+;; Resolve transitive external imports for an entry file, guarding --lib-dir and output aliasing.
 (def xac-resolve-entry-deps (opts entry-path) (!fs-ro !exec !try)
   (let ((lib-err (xac-validate-lib-dir opts)))
     (if (not (null lib-err))
@@ -3713,6 +3954,7 @@
                       (cons 'err "output aliases an imported source")
                       (cons 'mods (append mods (list (cons entry-path src)))))))))))))))
 
+;; Concatenate ordered (path . source) module pairs with trailing newlines into a single bundle string.
 (def xac-concat-pair-contents-loop (pairs acc)
   (if (null pairs)
     (bytes-concat (reverse acc))
@@ -3722,6 +3964,7 @@
            (acc2 (if (and (fx> n 0) (fx= (at txt -1) 10)) acc1 (cons "\n" acc1))))
       (xac-concat-pair-contents-loop (cdr pairs) acc2))))
 
+;; Return the entry file directly when self-contained, or materialize a temp bundle combining all resolved imports.
 (def xac-prepare-bundled-file (opts entry-path) (!fs !exec !try)
   (let ((dres (xac-resolve-entry-deps opts entry-path)))
     (cond
@@ -3736,39 +3979,47 @@
              (write-file bundle-path bundle-src)
              (cons 'bundled (cons tmp-dir bundle-path)))))))))
 
+;; Remove the temporary bundle directory created by xac-prepare-bundled-file.
 (def xac-cleanup-bundle (bpair) !exec
   (if (not (null bpair))
     (xac-rm-temp-dir (car bpair))
     nil))
 
+;; Return the length of a proper list, or -1 if the list is dotted/improper.
 (def xac-proper-list-len-loop (xs acc)
   (cond
     ((null xs) acc)
     ((pairp xs) (xac-proper-list-len-loop (cdr xs) (fx+ acc 1)))
     (t -1)))
 
+;; Test whether an AST node is a symbol beginning with '!' (capability annotation).
 (def xac-bang-sym-p (x)
   (and (symbolp x) (let ((s (str x))) (and (fx> (len s) 0) (fx= (at s 0) 33)))))
 
+;; Lowercase a symbol name and strip a leading '!' if present.
 (def xac-unbang-str (sym)
   (let ((s (string-downcase (str sym))))
     (if (and (fx> (len s) 1) (fx= (at s 0) 33))
       (sub s 1 (len s))
       s)))
 
+;; Test whether an AST node is the return-type arrow symbol '->'.
 (def xac-arrow-sym-p (x)
   (and (symbolp x) (equal (string-downcase (str x)) "->")))
 
+;; Check whether a lowercased capability name (including 'dyn') is recognized in function signatures.
 (def xac-valid-cap-name-p (low)
   (or (equal low "io") (equal low "fs-ro") (equal low "fs-rw")
       (equal low "fs") (equal low "net") (equal low "exec")
       (equal low "actors") (equal low "jit") (equal low "try")
       (equal low "dyn")))
 
+;; Check whether an AST node is a valid '!cap' capability symbol.
 (def xac-valid-cap-sym-p (x)
   (and (xac-bang-sym-p x)
        (xac-valid-cap-name-p (xac-unbang-str x))))
 
+;; Check whether an AST node is a non-empty proper list of valid '!cap' capability symbols.
 (def xac-valid-cap-list-p (xs)
   (cond
     ((or (null xs) (not (pairp xs))) nil)
@@ -3777,15 +4028,18 @@
      (and (xac-valid-cap-sym-p (car xs))
           (xac-valid-cap-list-p (cdr xs))))))
 
+;; Test whether an AST node is a valid capability annotation (single '!cap' or list of them).
 (def xac-cap-form-p (x)
   (or (xac-valid-cap-sym-p x)
       (xac-valid-cap-list-p x)))
 
+;; Skip an optional leading capability annotation before a function's contract/body forms.
 (def xac-skip-cap-spec (forms)
   (if (and (pairp forms) (xac-cap-form-p (car forms)) (pairp (cdr forms)))
     (cdr forms)
     forms))
 
+;; Check whether a symbol names a built-in primitive or container type in contract/refinement scanning.
 (def xac-known-prim-type-p (sym)
   (if (not (symbolp sym))
     nil
@@ -3801,6 +4055,7 @@
           (equal s "list") (equal s "pair") (equal s "fn")
           (equal s "function") (equal s "values") (equal s "struct")))))
 
+;; Count the number of type parameters declared on a struct or ADT header form.
 (def xac-tparam-cnt (hdr)
   (cond
     ((symbolp hdr) 0)
@@ -3809,17 +4064,20 @@
        (if (fx> n 0) n 0)))
     (t 0)))
 
+;; Extract the lowercased type name from a struct/data header symbol or parameterized list.
 (def xac-type-hdr-name (hdr)
   (cond
     ((symbolp hdr) (string-downcase (str hdr)))
     ((and (pairp hdr) (symbolp (car hdr))) (string-downcase (str (car hdr))))
     (t nil)))
 
+;; Find the index of the final '/' byte in a string, scanning forward.
 (def xac-last-slash-idx (s i last)
   (if (fx>= i (len s))
     last
     (xac-last-slash-idx s (fx+ i 1) (if (fx= (at s i) 47) i last))))
 
+;; Parse optional :as alias and :only symbol-list clauses from an (import ...) form.
 (def xac-parse-imp-alias-only (opts alias onlys has-only)
   (cond
     ((null opts) (vec alias onlys has-only))
@@ -3838,6 +4096,7 @@
              (t (vec alias onlys has-only))))
          (vec alias onlys has-only))))))
 
+;; Bind imported module type arities into the active type map under qualified and/or unqualified names.
 (def xac-bind-imported-tkeys (keys tm pfx unqual tmap)
   (if (null keys)
     tmap
@@ -3849,6 +4108,7 @@
                (t2 (if unqual (put t1 k ar) t1)))
           (xac-bind-imported-tkeys (cdr keys) tm pfx unqual t2))))))
 
+;; Collect lowercased string names from a list of symbol AST nodes.
 (def xac-sym-names-loop (xs acc)
   (cond
     ((null xs) (reverse acc))
@@ -3856,6 +4116,7 @@
      (xac-sym-names-loop (cdr xs) (cons (string-downcase (str (car xs))) acc)))
     (t (xac-sym-names-loop (cdr xs) acc))))
 
+;; Apply an (import ...) form's exported type declarations into the current scope's type map.
 (def xac-apply-imp-types (f cur-mod tmap mexps mtyps)
   (if (not (and (pairp (cdr f)) (symbolp (cadr f))))
     tmap
@@ -3872,6 +4133,7 @@
         (xac-bind-imported-tkeys keys tm nil t t1)
         t1))))
 
+;; Collect struct/data type arities and imported type bindings across top-level and module forms.
 (def xac-collect-tdecls-loop (forms cur-mod tmap mexps mtyps)
   (if (null forms)
     tmap
@@ -3904,6 +4166,7 @@
                (xac-apply-imp-types f cur-mod tmap mexps mtyps) mexps mtyps))
             (t (xac-collect-tdecls-loop rem cur-mod tmap mexps mtyps))))))))
 
+;; Apply top-level (import ...) type bindings to build the effective type map for a scope.
 (def xac-resolve-imp-tmap-loop (forms cur-mod tmap mexps mtyps)
   (if (null forms)
     tmap
@@ -3924,6 +4187,7 @@
                (xac-apply-imp-types f cur-mod tmap mexps mtyps) mexps mtyps))
             (t (xac-resolve-imp-tmap-loop rem cur-mod tmap mexps mtyps))))))))
 
+;; Check whether every element of a list is a well-formed Alien type expression under tmap.
 (def xac-type-expr-list-p (xs tmap)
   (cond
     ((null xs) t)
@@ -3931,6 +4195,7 @@
      (xac-type-expr-list-p (cdr xs) tmap))
     (t nil)))
 
+;; Validate whether an AST form is a recognized primitive, compound, or declared user type expression.
 (def xac-type-expr-p (expr tmap)
   (cond
     ((symbolp expr)
@@ -3962,6 +4227,7 @@
             (and (fx> nt 0) (fx= n nt) (xac-type-expr-list-p args tmap)))))))
     (t nil)))
 
+;; Detect whether a function's return type carries a refinement predicate rather than a plain parameterized type.
 (def xac-ret-has-refinement-p (rawret tmap)
   (if (and (pairp rawret) (fx= (xac-proper-list-len-loop rawret 0) 2))
     (let ((p0 (cadr rawret)))
@@ -3971,6 +4237,7 @@
         (t t)))
     nil))
 
+;; Scan leading requires/ensures/decreases contract clauses to check if any non-empty ensures clause is present.
 (def xac-split-contracts-has-ens-p (forms has-ens)
   (if (and (pairp forms) (pairp (cdr forms)) (pairp (car forms)) (symbolp (car (car forms))))
     (let ((hd (string-downcase (str (car (car forms))))))
@@ -3983,6 +4250,7 @@
         (t has-ens)))
     has-ens))
 
+;; Determine whether a top-level function definition declares a return refinement or ensures postcondition.
 (def xac-defun-has-ensures-with (f tmap)
   (if (and (pairp f)
            (or (eq (car f) 'defun) (eq (car f) 'defun-local)
@@ -4000,9 +4268,11 @@
         (xac-split-contracts-has-ens-p (xac-skip-cap-spec after) nil)))
     nil))
 
+;; Check whether a function definition declares an ensures contract using no extra user type map.
 (def xac-defun-has-ensures-p (f)
   (xac-defun-has-ensures-with f nil))
 
+;; Count functions with ensures/refinement contracts across top-level and module forms to guard against silent proof skipping.
 (def xac-count-contracts-loop (forms acc cur-mod base-tmap tmap mexps mtyps)
   (if (null forms)
     acc
@@ -4023,6 +4293,7 @@
            (if (xac-defun-has-ensures-with f tmap) (+ acc 1) acc)
            cur-mod base-tmap tmap mexps mtyps))))))
 
+;; Collect all declared struct/data type arities and per-module type sets across a parsed program.
 (def xac-collect-mod-tdecls-state (forms cur-mod tmap mtyps)
   (if (null forms)
     (cons tmap mtyps)
@@ -4052,6 +4323,7 @@
                    (xac-collect-mod-tdecls-state rem cur-mod t1 mt1)))))
             (t (xac-collect-mod-tdecls-state rem cur-mod tmap mtyps))))))))
 
+;; Parse a source file and count its declared postcondition contracts for --verify completeness checking.
 (def xac-count-contracts-file (path) (!fs-ro !try)
   (xac-let-ok-with (e (cons nil (cat "parse error in " path ": " e)))
     ((forms (xac-parse-lisp (read-file path))))
@@ -4060,6 +4332,7 @@
            (mtyps (cdr st)))
       (cons t (xac-count-contracts-loop forms 0 nil base-t base-t (map) mtyps)))))
 
+;; Check whether any parameter binding in a function signature carries a refinement predicate.
 (def xac-params-have-refinement-p (params)
   (if (not (pairp params))
     nil
@@ -4068,6 +4341,7 @@
         t
         (xac-params-have-refinement-p (cdr params))))))
 
+;; Scan leading contract clauses to check if any requires, ensures, or decreases specification is present.
 (def xac-split-contracts-has-any-p (forms has-c)
   (if (and (pairp forms) (pairp (cdr forms)) (pairp (car forms)) (symbolp (car (car forms))))
     (let ((hd (string-downcase (str (car (car forms))))))
@@ -4077,6 +4351,7 @@
         has-c))
     has-c))
 
+;; Determine whether a function definition carries any parameter/return refinement or contract clause.
 (def xac-defun-has-any-contract-with (f tmap)
   (if (and (pairp f)
            (or (eq (car f) 'defun) (eq (car f) 'defun-local)
@@ -4097,10 +4372,12 @@
         (t (xac-split-contracts-has-any-p (xac-skip-cap-spec after) nil))))
     nil))
 
+;; Test whether an AST form is a proof law declaration (law, bidi-law, or verify-theorem).
 (def xac-is-law-form-p (f)
   (and (pairp f) (symbolp (car f))
        (or (eq (car f) 'law) (eq (car f) 'bidi-law) (eq (car f) 'verify-theorem))))
 
+;; Validate that a law declaration's bound variable list consists of distinct non-boolean symbols.
 (def xac-law-binders-valid-p (vars seen)
   (if (null vars)
     t
@@ -4109,6 +4386,7 @@
            (and (symbolp v) (not (null v)) (not (eq v t)) (not (has seen v))
                 (xac-law-binders-valid-p (cdr vars) (put seen v t)))))))
 
+;; Validate the 5-element shape, name, and distinct binder list of a law/bidi-law/verify-theorem form.
 (def xac-law-form-valid-p (f)
   (and (fx= (xac-proper-list-len-loop f 0) 5)
        (symbolp (cadr f)) (not (null (cadr f))) (not (eq (cadr f) t))
@@ -4136,6 +4414,7 @@
              (fx+ laws (cdr projected)) seen)))
         (t (xac-verify-project-forms rem (cons f acc) laws seen))))))
 
+;; Strip top-level proof law declarations into a verified round-trippable runtime source file for pure compilation.
 (def xac-verify-runtime-source (source dir) (!fs !try)
   (xac-let-ok-with (e (cons nil (cat "parse error in " source ": " e)))
     ((forms (xac-parse-lisp (read-file source))))
@@ -4153,6 +4432,7 @@
                   (cons t (cons runtime-src laws)))
                 (cons nil "runtime source projection changed an executable form")))))))))
 
+;; Count functions with any contract/refinement and top-level law declarations across a parsed program.
 (def xac-count-native-loop (forms s-acc l-acc cur-mod base-tmap tmap mexps mtyps)
   (if (null forms)
     (cons s-acc l-acc)
@@ -4176,6 +4456,7 @@
            (if (xac-defun-has-any-contract-with f tmap) (+ s-acc 1) s-acc)
            l-acc cur-mod base-tmap tmap mexps mtyps))))))
 
+;; Parse a source file and count declared specs and laws for --verify-native completeness checks.
 (def xac-count-native-specs-and-laws-file (path) (!fs-ro !try)
   (xac-let-ok-with (e (cons nil (cat "parse error in " path ": " e)))
     ((forms (xac-parse-lisp (read-file path))))
@@ -4185,11 +4466,13 @@
            (top-t (xac-resolve-imp-tmap-loop forms nil base-t (map) mtyps)))
       (cons t (xac-count-native-loop forms 0 0 nil base-t top-t (map) mtyps)))))
 
+;; Advance past consecutive ASCII decimal digits starting at index i.
 (def xac-scan-digits-end (s i n)
   (if (and (fx< i n) (fx>= (at s i) 48) (fx<= (at s i) 57))
     (xac-scan-digits-end s (fx+ i 1) n)
     i))
 
+;; Find the first whitespace-delimited key=<uint> metric in tool output.
 (def xac-extract-stat-uint-loop (text key klen start)
   (let ((hit (xac-str-find-from text key start)))
     (if (< hit 0)
@@ -4205,9 +4488,11 @@
               (xac-extract-stat-uint-loop text key klen dstart)))
           (xac-extract-stat-uint-loop text key klen dstart))))))
 
+;; Extract the first unsigned integer metric matching key from verifier or optimizer stats output.
 (def xac-extract-stat-uint (text key)
   (xac-extract-stat-uint-loop text key (len key) 0))
 
+;; Scan tool output for the last whitespace-delimited key=<uint> metric to resist forged earlier lines.
 (def xac-extract-stat-uint-last-loop (text key klen start last-v)
   (let ((hit (xac-str-find-from text key start)))
     (if (< hit 0)
@@ -4224,15 +4509,18 @@
             (xac-extract-stat-uint-last-loop text key klen (if (null v) dstart dend) (if (null v) last-v v)))
           (xac-extract-stat-uint-last-loop text key klen dstart last-v))))))
 
+;; Extract the final unsigned integer metric matching key from verifier or optimizer stats output.
 (def xac-extract-stat-uint-last (text key)
   (xac-extract-stat-uint-last-loop text key (len key) 0 nil))
 
+;; Return the first existing regular file path from a candidate list.
 (def xac-probe-regular (paths) !fs-ro
   (cond
     ((null paths) nil)
     ((xac-regular-file-p (car paths)) (car paths))
     (t (xac-probe-regular (cdr paths)))))
 
+;; Locate bench/verify/alien_opt_rules.lean relative to the running binary for --verify --opt certification.
 (def xac-resolve-opt-rules-lean (self-dir) (!fs-ro !exec)
   (let ((d (xac-real-self-dir self-dir)))
     (if (xac-abs-path-p d)
@@ -4241,24 +4529,28 @@
               (xac-path-join d "bench/verify/alien_opt_rules.lean")))
       nil)))
 
+;; Check whether a list of strings contains an exact match for needle.
 (def xac-str-list-contains-p (xs needle)
   (cond
     ((null xs) nil)
     ((equal (car xs) needle) t)
     (t (xac-str-list-contains-p (cdr xs) needle))))
 
+;; Check whether string s ends with suffix suf.
 (def xac-str-ends-with-p (s suf)
   (let ((slen (len s))
         (suflen (len suf)))
     (and (fx>= slen suflen)
          (equal (sub s (fx- slen suflen) slen) suf))))
 
+;; Check whether string s starts with prefix pfx.
 (def xac-str-starts-with-p (s pfx)
   (let ((slen (len s))
         (plen (len pfx)))
     (and (fx>= slen plen)
          (equal (sub s 0 plen) pfx))))
 
+;; Count optimizer soundness theorems matching the opt_*_sound naming convention.
 (def xac-count-opt-sound-thms (thm-names acc)
   (if (null thm-names)
     acc
@@ -4269,6 +4561,7 @@
           (+ acc 1)
           acc)))))
 
+;; Run alien-opt with --emit-lean-proof for --verify --opt, asserting rewritten == verified and disallowing --opt-laws.
 (def xac-run-opt-for-verify (opts self-dir src-path) (!io !fs !exec)
   (if (not (null (get opts "opt-laws")))
     (cons nil "--verify --opt does not allow --opt-laws (custom uncertified rewrite laws cannot be kernel-certified)")
@@ -4311,6 +4604,7 @@
                   nil)
                 (cons t (vec (cons tmp-dir tmp-opt) rw))))))))))
 
+;; Lex Lean 4 source (handling comments, raw/interpolated strings, and guillemets) to collect public theorems, namespace, and forbidden tokens.
 (def xac-lean-scan-loop (s i n thm thm-names forb mod-name expect istk)
   (if (fx>= i n)
     (vec thm (reverse thm-names) (reverse forb)
@@ -4395,6 +4689,7 @@
         (t
          (xac-lean-scan-loop s (fx+ i 1) n thm thm-names forb mod-name 0 istk))))))
 
+;; Identify built-in extracted Lean 4 prelude helper theorems excluded from user theorem counts.
 (def xac-prelude-thm-p (tname)
   (or (equal tname "aTruth_aBool")
     (equal tname "aMapGetList_remove_ne")
@@ -4408,47 +4703,55 @@
     (equal tname "aF32VecLenTyped_set")
     (equal tname "aF32VecLenTyped_scale")))
 
+;; Identify non-prelude extracted Lean 4 contract specification theorems ending in '_spec'.
 (def xac-spec-thm-p (tname)
   (let ((n (len tname)))
     (and (fx>= n 6)
          (not (xac-prelude-thm-p tname))
          (equal (sub tname (fx- n 5) n) "_spec"))))
 
+;; Count extracted user *_spec contract theorems in a scanned Lean 4 file.
 (def xac-count-spec-thms (thm-names acc)
   (if (null thm-names)
     acc
     (xac-count-spec-thms (cdr thm-names)
       (if (xac-spec-thm-p (car thm-names)) (+ acc 1) acc))))
 
+;; Count non-prelude theorems in a scanned Lean 4 file.
 (def xac-count-user-thms (thm-names acc)
   (if (null thm-names)
     acc
     (xac-count-user-thms (cdr thm-names)
       (if (xac-prelude-thm-p (car thm-names)) acc (+ acc 1)))))
 
+;; Count extracted law_* theorems in a scanned Lean 4 file.
 (def xac-count-law-thms (thm-names acc)
   (if (null thm-names)
     acc
     (xac-count-law-thms (cdr thm-names)
       (if (xac-str-starts-with-p (car thm-names) "law_") (+ acc 1) acc))))
 
+;; Scan a Lean 4 source buffer inside a fresh arena and return theorem list, forbidden tokens, and namespace.
 (def xac-lean-scan-tokens (s)
   (if (null s)
     (vec 0 nil nil "AlienExtracted")
     (with-arena
       (xac-lean-scan-loop s 0 (len s) 0 nil nil "" 0 nil))))
 
+;; Generate '#print axioms <mod>.<thm>' lines for every theorem to be checked by the Lean 4 kernel.
 (def xac-build-print-axioms-loop (mod-name thm-names acc)
   (if (null thm-names)
     (bytes-concat (reverse acc))
     (xac-build-print-axioms-loop mod-name (cdr thm-names)
       (cons (cat "#print axioms " mod-name "." (car thm-names) "\n") acc))))
 
+;; Whitelist the three standard Lean 4 kernel axioms (propext, Classical.choice, Quot.sound).
 (def xac-allowed-axiom-p (ax)
   (or (equal ax "propext")
       (equal ax "Classical.choice")
       (equal ax "Quot.sound")))
 
+;; Parse and validate a comma-separated Lean 4 axiom list against the allowed axiom whitelist.
 (def xac-split-check-axioms-loop (s i n acc-ok)
   (if (fx> i n)
     acc-ok
@@ -4461,6 +4764,7 @@
         ((xac-allowed-axiom-p item) (xac-split-check-axioms-loop s nxt n t))
         (t (cons nil item))))))
 
+;; Extract the single-quoted theorem name from a Lean 4 '#print axioms' output line.
 (def xac-extract-quoted-thm (line pos)
   (let ((q1 (xac-str-find-from line "'" 0)))
     (if (or (fx< q1 0) (fx>= q1 pos))
@@ -4470,6 +4774,7 @@
           nil
           (sub line (fx+ q1 1) q2))))))
 
+;; Parse all '#print axioms' lines from Lean 4 output, rejecting malformed reports or forbidden axioms.
 (def xac-scan-axiom-lines (text i n reported)
   (if (fx>= i n)
     (cons t reported)
@@ -4498,6 +4803,7 @@
         (t
          (xac-scan-axiom-lines text nxt n reported))))))
 
+;; Verify that every expected theorem in mod-name appeared in Lean 4's '#print axioms' output.
 (def xac-check-all-thms-reported (mod-name thm-names reported)
   (if (null thm-names)
     (cons t nil)
@@ -4506,10 +4812,12 @@
         (xac-check-all-thms-reported mod-name (cdr thm-names) reported)
         (cons nil (cat "missing Lean #print axioms verification for " full))))))
 
+;; Confirm Lean 4 reported axioms for every theorem and depended only on whitelisted kernel axioms.
 (def xac-verify-axioms-output (full-k mod-name thm-names)
   (xac-let-ok ((reported (xac-scan-axiom-lines full-k 0 (len full-k) (map))))
     (xac-check-all-thms-reported mod-name thm-names reported)))
 
+;; Kernel-check alien_opt_rules.lean and the emitted AlienOptCert Lean certificate with zero sorry/warnings/forbidden axioms.
 (def xac-verify-opt-cert (lean-exe opt-dir self-dir expected-rw) (!fs-ro !exec)
   (let ((cert-path (xac-path-join opt-dir "opt_cert.lean")))
     (if (not (xac-regular-file-p cert-path))
@@ -4586,6 +4894,7 @@
                                   ((_ax (xac-verify-axioms-output full-c mod-name thm-names)))
                                   (cons t thm-cnt))))))))))))))))))))
 
+;; Fingerprint the verified source with SHA-256 and print the --verify success report in JSON or text format.
 (def xac-emit-verify-ok (opts path source contracts theorems opt-thms lean-lines t0) (!io !fs !exec)
   (let* ((hash-run (sys-exec (list "/usr/bin/sha256sum") (read-file source)))
          (hash-line (cadr hash-run))
@@ -4610,6 +4919,7 @@
                       ", sorry=0 (" (str lean-lines) " lines) in " ms " ms")))
         0))))
 
+;; Extract source via alien-lean, check forbidden tokens and theorem counts, append #print axioms, and run the Lean 4 kernel.
 (def xac-verify-lean-kernel (opts file-p lean-bin lean-exe work-src contracts-cnt laws-cnt opt-thms t0 emit-ok) (!io !fs !exec)
   (xac-let-ok-with (e (xac-err-opts opts "verify" e 1 t0))
     ((lean-dir (xac-mktemp-dir "xa_ver_lean")))
@@ -4683,6 +4993,7 @@
                           (xac-emit-verify-ok opts file-p work-src contracts-cnt theorems opt-thms lean-lines t0)
                           0))))))))))))))
 
+;; Project out proof laws, pure-compile with --caps none, and run Lean 4 kernel verification on a snapshot.
 (def xac-verify-file (opts compiler lean-bin lean-exe source label dir contracts-cnt opt-thms t0 emit-ok) (!io !fs !exec !try)
   (xac-let-ok-with (e (xac-err-opts opts "verify" e 1 t0))
     ((runtime-source (xac-verify-runtime-source source dir)))
@@ -4698,6 +5009,7 @@
         (xac-verify-lean-kernel opts label lean-bin lean-exe source contracts-cnt
                                 (cdr runtime-source) opt-thms t0 emit-ok)))))
 
+;; Snapshot input source, count contracts, and run --verify (certifying alien-opt + both optimized and original snapshots if --opt).
 (def xac-verify-snapshot (opts self-dir compiler lean-bin lean-exe src-file orig-label dir t0) (!io !fs !exec !try)
   (let* ((source (xac-path-join dir "source.aln"))
          (_ (write-file source (read-file src-file))))
@@ -4723,6 +5035,7 @@
 ;; Zero-Lean native certifying verifier pipeline (pure --caps none compile + optional alien-opt + alien-verify)
 ;; ---------------------------------------------------------------------------
 
+;; Run alien-opt for --verify-native --opt and independently prove equivalence via alien-verify --equiv-orig.
 (def xac-run-opt-for-verify-native (opts self-dir verify-bin src-path) (!io !fs !exec !try)
   (if (not (null (get opts "opt-laws")))
     (cons nil "--verify-native --opt does not allow --opt-laws (custom uncertified rewrite laws are disallowed)")
@@ -4784,6 +5097,7 @@
                        nil)
                      (cons t (vec (cons tmp-dir snap-opt) eq-rw eq-certs)))))))))))))
 
+;; Fingerprint the verified source with SHA-256 and print the --verify-native success report in JSON or text format.
 (def xac-emit-verify-native-ok (opts path source contracts specs laws vcs certs opt-rw opt-certs t0) (!io !fs !exec)
   (let* ((hash-run (sys-exec (list "/usr/bin/sha256sum") (read-file source)))
          (hash-line (cadr hash-run))
@@ -4812,6 +5126,7 @@
                       " in " ms " ms")))
         0))))
 
+;; Pure-compile projected runtime source with --caps none and invoke alien-verify, checking spec/law/VC/cert counts.
 (def xac-verify-native-file (opts compiler verify-bin source label dir contracts-cnt laws-cnt opt-rw opt-certs t0 emit-ok) (!io !fs !exec !try)
   (xac-let-ok-with (e (xac-err-opts opts "verify-native" e 1 t0))
     ((runtime-source (xac-verify-runtime-source source dir)))
@@ -4852,6 +5167,7 @@
                  (xac-emit-verify-native-ok opts label source contracts-cnt specs laws vcs certs opt-rw opt-certs t0))
                 (t 0)))))))))
 
+;; Snapshot input source, count specs/laws, and run native certification (verifying both optimized and original when --opt is set).
 (def xac-verify-native-snapshot (opts self-dir compiler verify-bin src-file orig-label dir t0) (!io !fs !exec !try)
   (let* ((source (xac-path-join dir "source.aln"))
          (_ (write-file source (read-file src-file))))
@@ -4872,6 +5188,7 @@
                 (xac-verify-native-file opts compiler verify-bin source orig-label dir contracts-cnt laws-cnt opt-rw opt-certs t0 t)
                 rc))))))))
 
+;; Whitelist option keys permitted alongside --verify-native.
 (def xac-verify-native-allowed-key-p (k)
   (or (equal k "lean-out-flag") (equal k "verify-native") (equal k "verify") (equal k "native")
       (equal k "file") (equal k "orig-file")
@@ -4880,6 +5197,7 @@
       (equal k "verify-bin") (equal k "compiler") (equal k "lib-dir")
       (equal k "json") (equal k "o2") (equal k "o1-set")))
 
+;; Find the first active CLI option key incompatible with --verify-native.
 (def xac-verify-native-bad-key (ks opts)
   (if (null ks)
     nil
@@ -4888,6 +5206,7 @@
         k
         (xac-verify-native-bad-key (cdr ks) opts)))))
 
+;; Validate that --verify-native is not combined with disallowed laws, manifests, capabilities, backends, or flags.
 (def xac-verify-native-conflict-err (opts)
   (cond
     ((get opts "opt-laws")
@@ -4908,6 +5227,7 @@
          nil
          (cat "--verify-native cannot be combined with " (xac-flag-for-key opts badk)))))))
 
+;; Handle --verify-native / --verify --native: bundle imports, expand macros, resolve tools, and verify in a temp dir.
 (def xac-do-verify-native (opts self-dir t0) (!io !fs !exec !try)
   (let ((file-p (get opts "file"))
         (conf-err (xac-verify-native-conflict-err opts)))
@@ -4936,6 +5256,7 @@
                (xac-cleanup-bundle bpair)
                rc))))))))
 
+;; Handle --verify: route --native to alien-verify, otherwise validate flags, locate Lean 4, and run full Lean kernel verification.
 (def xac-do-verify (opts self-dir t0) (!io !fs !exec !try)
   (if (get opts "native")
     (xac-do-verify-native opts self-dir t0)
@@ -4987,11 +5308,14 @@
 ;; into a private 0700 temp dir, then proceed exactly as for a regular file.
 ;; ---------------------------------------------------------------------------
 
+;; Return the 16 MiB cap enforced when snapshotting non-regular stream inputs (pipes, FIFOs, /dev/fd).
 (def xac-input-cap () 16777216)
 
+;; Check whether a string is a 1..9-digit ASCII decimal file descriptor number.
 (def xac-all-digits-p (s)
   (and (fx> (len s) 0) (fx<= (len s) 9) (xac-all-digits-loop s 0 (len s))))
 
+;; Tail-recursively verify every byte in a string is an ASCII digit ('0'..'9').
 (def xac-all-digits-loop (s i n)
   (cond
     ((fx>= i n) t)
@@ -4999,6 +5323,7 @@
      (xac-all-digits-loop s (fx+ i 1) n))
     (t nil)))
 
+;; Test whether string s starts with literal prefix pfx.
 (def xac-has-prefix-p (s pfx)
   (and (fx>= (len s) (len pfx)) (equal (sub s 0 (len pfx)) pfx)))
 
@@ -5041,6 +5366,7 @@
       (t (cons t out)))))
 
 ;; -> (ok . (opts . tmpdir)) | (nil . (msg . tmpdir))
+;; Snapshot any non-regular stream inputs referenced by the listed CLI option keys into private temp files.
 (def xac-mat-keys (keys opts td) (!fs !exec !try)
   (xac-mat-keys-seen keys opts td nil))
 
@@ -5067,12 +5393,15 @@
                (cons nil (cons (cat "cannot snapshot input " p) dir))))))))))
 
 ;; Remember the path the user typed (snapshot paths are temp files).
+;; Normalize a stream path or numeric fd into a deduplication key so pipes are never read twice.
 (def xac-seen-key (p fdn)
   (if (fx> (len fdn) 0) (cat "fd:" fdn) p))
 
+;; Record the original user-supplied path under 'orig-<key>' before replacing it with a temp snapshot path.
 (def xac-mat-note (k p opts)
   (put opts (cat "orig-" k) p))
 
+;; Return the user's original path label for an option key, falling back to its current value.
 (def xac-orig-label (opts k)
   (let ((o (get opts (cat "orig-" k))))
     (if (null o) (get opts k) o)))
@@ -5081,6 +5410,7 @@
 ;; Dispatch & Exported Standalone Entry Point
 ;; ---------------------------------------------------------------------------
 
+;; Whitelist option keys permitted alongside --fmt / --fmt-in-place / --fmt-check.
 (def xac-fmt-allowed-key-p (k)
   (or (equal k "lean-out-flag") (equal k "fmt") (equal k "fmt-in-place") (equal k "fmt-check")
       (equal k "fmt-bin") (equal k "no-letstar") (equal k "no-thread")
@@ -5088,6 +5418,7 @@
       (equal k "file") (equal k "orig-file")
       (equal k "json") (equal k "backend")))
 
+;; Convert an internal options map key back into its user-facing '--flag' spelling for error messages.
 (def xac-flag-for-key (opts k)
   (cond
     ((and (equal k "lean-out") (not (null (get opts "lean-out-flag"))))
@@ -5095,6 +5426,7 @@
     ((equal k "aln-manifest") "--aln-manifest")
     (t (cat "--" k))))
 
+;; Find the first active CLI option key incompatible with --fmt mode.
 (def xac-fmt-bad-key (ks opts)
   (if (null ks)
     nil
@@ -5103,6 +5435,7 @@
         k
         (xac-fmt-bad-key (cdr ks) opts)))))
 
+;; Reject formatter-only flags (--fmt-bin, --no-letstar/thread/cond/and) when --fmt is not enabled.
 (def xac-fmt-only-opt-err (opts)
   (cond
     ((get opts "fmt") nil)
@@ -5113,6 +5446,7 @@
     ((get opts "no-and") "--no-and is only valid with --fmt/--fmt-in-place/--fmt-check")
     (t nil)))
 
+;; Reject mutually exclusive or incompatible flag combinations with --fmt mode.
 (def xac-fmt-conflict-err (opts)
   (cond
     ((and (get opts "fmt-in-place") (get opts "fmt-check"))
@@ -5131,6 +5465,7 @@
          nil
          (cat "--fmt cannot be combined with " (xac-flag-for-key opts badk)))))))
 
+;; Check whether another CLI mode or input follows --assemble so assembly can chain into it.
 (def xac-has-action-after-assemble (opts)
   (or (not (null (get opts "compile-daemon")))
       (not (null (get opts "daemon-start")))
@@ -5149,6 +5484,7 @@
       (not (null (get opts "file")))
       (not (null (get opts "manifest")))))
 
+;; Top-level mode dispatcher handling --help, --verify-native, optional chained --assemble, and build/tool modes.
 (def xac-dispatch (opts self-dir t0) (!io !fs !net !exec !try)
   (cond
     ((get opts "help")
@@ -5168,6 +5504,7 @@
              (xac-dispatch-build opts self-dir t0)))
          (xac-dispatch-build opts self-dir t0))))))
 
+;; Dispatch parsed CLI options to the active tool, daemon, verification, JIT, formatting, or compilation handler.
 (def xac-dispatch-build (opts self-dir t0) (!io !fs !net !exec !try)
   (cond
     ((get opts "reader-self-test")
@@ -5210,6 +5547,7 @@
 ;; own reader (builtin parse-lisp) on tests/reader_corpus.aln and the embedded snippets below.
 ;; ---------------------------------------------------------------------------
 
+;; Return embedded reader edge-case snippets (|...| escapes, quasiquote, BOM/NBSP/CR comments, malformed forms) for --reader-self-test.
 (def xac-rc-snippets ()
   (list "(def f (x) (+ x 1) '|;| (+ x 1000))"
         "(def zz () '|nil)|) (def y () 1)"
@@ -5234,12 +5572,14 @@
                                 (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191) "(a) (b)")
                                 (cat "(a) ; c" (bytes-byte 13) "(b)" (bytes-byte 10) "(d)"))))
 
+;; Verify every snippet in the required-acceptance list parses cleanly under builtin parse-lisp.
 (def xac-rc-must-parse-loop (items) !try
   (cond
     ((null items) t)
     ((eq (at (xa-try (lambda () (parse-lisp (car items)))) 0) 'ok) (xac-rc-must-parse-loop (cdr items)))
     (t nil)))
 
+;; Assert exact parsed form counts for form-feed, CR-in-comment, and comma-in-quoted-list edge cases.
 (def xac-rc-form-count-ok-p () !try
   (let ((a (xa-try (lambda () (parse-lisp (cat "(a" (bytes-byte 12) "b)")))))
         (c (xa-try (lambda () (parse-lisp (cat "(a) ; c" (bytes-byte 13) "(b)" (bytes-byte 10) "(d)")))))
@@ -5249,9 +5589,11 @@
          (fx= (len (at c 1)) 2)
          (fx= (len (cadr (car (at q 1)))) 2))))
 
+;; Check that two parsed ASTs are structurally equal and format identically via format-program.
 (def xac-rc-same (a b)
   (and (equal a b) (equal (format-program a) (format-program b))))
 
+;; Compare xac-parse-lisp against builtin parse-lisp on one input, requiring matching accept/reject and AST.
 (def xac-rc-check (txt) !try
   (let ((b (xa-try (lambda () (parse-lisp txt))))
         (m (xac-parse-lisp txt)))
@@ -5264,6 +5606,7 @@
       ((car m) "tool accepts input the compiler rejects")
       (t nil))))
 
+;; Run reader-parity checks over every embedded snippet, returning the first failure message or nil.
 (def xac-rc-check-all (items i) !try
   (if (null items)
     nil
@@ -5272,12 +5615,14 @@
         (xac-rc-check-all (cdr items) (fx+ i 1))
         (cat "snippet " (str i) ": " e)))))
 
+;; Locate tests/reader_corpus.aln from the repo root or one directory below.
 (def xac-rc-corpus-path () !fs-ro
   (cond
     ((not (null (sys-stat "tests/reader_corpus.aln"))) "tests/reader_corpus.aln")
     ((not (null (sys-stat "../tests/reader_corpus.aln"))) "../tests/reader_corpus.aln")
     (t nil)))
 
+;; Handle --reader-self-test: verify CLI reader parity and import prescan against the compiler's builtin reader.
 (def xac-reader-self-test () (!io !fs-ro !try)
   (let* ((e1 (xac-rc-check-all (xac-rc-snippets) 0))
          (imp-ok (and (xac-may-have-import-p "(def a () '|\"|) (import m)")
@@ -5295,6 +5640,7 @@
       (print (cat (if imp-ok "[PASS] " "[FAIL] ") "import-prescan sees import after |...| tokens"))
       (if (and (null e1) (null e2) (null e3) imp-ok) 0 1))))
 
+;; Exported standalone xa_cli entrypoint: handle internal daemon RPC worker, parse/validate args, snapshot streams, and dispatch.
 (def xa-cli-main () (!io !fs !net !exec !try)
   (let* ((t0 (sys-time-ns))
          (argv (sys-argv))

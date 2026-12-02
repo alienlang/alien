@@ -1,12 +1,15 @@
 ;;; xa_stdlib_embed.aln -- Embedded stdlib S-expression AST for standalone ELF64/XAO linking
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
 
+;; Scans encoded stdlib text for the next placeholder delimiter (backtick 96 or dollar 36)
+;; so literal spans can be sliced in bulk without per-byte consing.
 (def xa-std-find-special (raw idx lim)
   (if (>= idx lim)
     idx
     (let ((cc (char-code (string-ref raw idx))))
       (if (or (equal cc 96) (equal cc 36)) idx (xa-std-find-special raw (+ idx 1) lim)))))
 
+;; Expands backtick/dollar placeholders back into real '(' and ')' characters while preserving Stage-0 compatibility.
 (def xa-std-expand-loop (raw idx lim lp rp acc)
   (if (>= idx lim)
     (xa-join-rev acc)
@@ -18,6 +21,7 @@
             (xa-std-expand-loop raw (+ pos 1) lim lp rp (cons lp acc))
             (xa-std-expand-loop raw (+ pos 1) lim lp rp (cons rp acc))))))))
 
+;; Encoded stdlib part 1 (sexp formatter, 88-column pretty-printer, lexer, and reader) chunked for balanced joining.
 (def xa-std-embedded-chunks ()
   (->> nil
     (cons
@@ -148,6 +152,7 @@
       " `equal kind 2$\n                    `xa-std-parse-rparen rem stk kstk qstk$\n                    `if `equal kind 4$\n                      `xa-std-attach val stk kstk qstk rem$\n                      `if `equal kind 7$\n                        `xa-std-attach `sym val$ stk kstk qstk rem$\n                ")
     xa-join-rev))
 
+;; Encoded stdlib part 2 (canonical map-keys sort, 32-way pvec, JSON/bar escapers, and exact f64 parser fallback).
 (def xa-std-pvec-chunks ()
   (->> nil
     (cons
@@ -274,11 +279,13 @@
       "4-from-digits\n                    `string-append `substring s i1 e1$ fs$\n                    `string-length fs$\n                    `xa-std-f64-exp s e2 n$\n                    `and `equal c0 45$ `or `> e1 i1$ `> e2 `+ e1 1$$$$$$$$$$$$$$")
     xa-join-rev))
 
+;; Concatenates both encoded stdlib halves and expands placeholder delimiters into full stdlib source text.
 (def xa-std-embedded-text ()
   (let* ((raw (cat (xa-std-embedded-chunks) (xa-std-pvec-chunks)))
          (lp (xa-std-lparen))
          (rp (xa-std-rparen)))
     (xa-std-expand-loop raw 0 (len raw) lp rp nil)))
 
+;; Parses the expanded embedded stdlib source into S-expressions for standalone ELF64/XAO linking.
 (def xa-std-embedded-forms ()
   (xa-std-parse-lisp (xa-std-embedded-text)))
