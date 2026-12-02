@@ -4991,13 +4991,14 @@
 (def xal-sh-resolve-out-script ()
   (cat "[ -n \"$out\" ] || exit 2; "
        "out_r=$(/usr/bin/realpath -m -- \"$out\") || exit 2; "
-       "case \"$out\" in "
-       "*/) d=${out%/*}; d=${d:-/}; out_p=$(/usr/bin/realpath -m -- \"$d\") || exit 2; out_d=$out_r ;; "
-       "*/*) d=${out%/*}; d=${d:-/}; b=${out##*/}; "
+       "t=$out; while [ \"${t%/}\" != \"$t\" ] && [ \"$t\" != \"/\" ]; do t=${t%/}; done; "
+       "case \"$t\" in "
+       "/) out_p=/; out_d=/ ;; "
+       "*/*) d=${t%/*}; d=${d:-/}; b=${t##*/}; "
        "out_p=$(/usr/bin/realpath -m -- \"$d\") || exit 2; "
        "case \"$b\" in ''|.) out_d=$out_p ;; ..) out_d=$(/usr/bin/realpath -m -- \"$out_p/..\") || exit 2 ;; *) out_d=${out_p%/}/$b ;; esac ;; "
        ".|..) out_p=$(/usr/bin/realpath -m -- .) || exit 2; out_d=$out_r ;; "
-       "*) out_p=$(/usr/bin/realpath -m -- .) || exit 2; out_d=${out_p%/}/$out ;; "
+       "*) out_p=$(/usr/bin/realpath -m -- .) || exit 2; out_d=${out_p%/}/$t ;; "
        "esac; "))
 
 (def xal-format-cache-alias (raw)
@@ -6243,6 +6244,7 @@
         (xal-st-alias-expect-hit "cache-sym-new" (xal-path-join sym-cdir "new.elf") cdir kfile plan sdir "cache directory")
         (xal-st-alias-expect-hit "cache-dangling-sym" sym-new cdir kfile plan sdir "cache directory")
         (xal-st-alias-expect-hit "cache-sym-pointing-out" out-in-cache cdir-sym kfile "" sdir "cache directory")
+        (xal-st-alias-expect-hit "cache-sym-pointing-out-slash" (cat out-in-cache "/") cdir-sym kfile "" sdir "cache directory")
         ;; Private staging dir & file inside it
         (xal-st-alias-expect-hit "stage-dir" sdir cdir kfile plan sdir "staging directory")
         (xal-st-alias-expect-hit "stage-file" (xal-path-join sdir "compiler") cdir kfile plan sdir "staging directory")
