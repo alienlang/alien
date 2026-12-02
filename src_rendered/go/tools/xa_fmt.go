@@ -1,0 +1,7582 @@
+// [Alien pure view (go) | 380 fns, 0 structs | 21 effectful]
+// effects: sys-exec=9, pmap=2
+package alien
+
+// Alien semantics helpers used below
+type AlSym string
+
+type AlPair struct {
+	Head any
+	Tail any
+}
+
+func alSym(s string) AlSym { return AlSym(s) }
+func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
+func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
+func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }
+func alEq(a, b any) (eq bool) {
+	switch a.(type) {
+	case []any, map[any]any:
+		return false
+	}
+	defer func() {
+		if recover() != nil {
+			eq = false
+		}
+	}()
+	return a == b
+}
+func alEqual(a, b any) bool { // structural equality
+	switch x := a.(type) {
+	case []any:
+		y, ok := b.([]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for i := range x {
+			if !alEqual(x[i], y[i]) {
+				return false
+			}
+		}
+		return true
+	case map[any]any:
+		y, ok := b.(map[any]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for k, v := range x {
+			yv, exists := y[k]
+			if !exists || !alEqual(v, yv) {
+				return false
+			}
+		}
+		return true
+	default:
+		return alEq(a, b)
+	}
+}
+func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
+func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alAt(v any, i int64) any {
+	switch x := v.(type) {
+	case string:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []any:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	default:
+		return nil
+	}
+}
+func alLen(v any) int64 {
+	switch x := v.(type) {
+	case string:
+		return int64(len(x))
+	case []any:
+		return int64(len(x))
+	case map[any]any:
+		return int64(len(x))
+	default:
+		return 0
+	}
+}
+func alSub(s any, i, j int64) any {
+	switch x := s.(type) {
+	case string:
+		return x[i:j]
+	case []any:
+		return x[i:j]
+	default:
+		return nil
+	}
+}
+func alInt(x any) int64 {
+	switch v := x.(type) {
+	case int64:
+		return v
+	case float64:
+		return int64(v)
+	default:
+		return 0
+	}
+}
+func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
+func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
+func alHead(x any) any { return x.(AlPair).Head }
+func alTail(x any) any { return x.(AlPair).Tail }
+func alList(xs ...any) []any { return xs }
+func alGet(m map[any]any, k any) any { return m[k] }
+func alPut(m any, k, v any) any {
+	if mp, ok := m.(map[any]any); ok {
+		out := make(map[any]any, len(mp)+1)
+		for mk, mv := range mp { out[mk] = mv }
+		out[k] = v
+		return out
+	}
+	return m
+}
+func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alDel(m map[any]any, k any) map[any]any {
+	out := make(map[any]any, len(m))
+	for mk, mv := range m { if mk != k { out[mk] = mv } }
+	return out
+}
+func alQuasiquote(x any) any { return x }
+func alUnquote(x any) any { return x }
+func alUnquoteSplice(x any) any { return x }
+func alValues(xs ...any) []any { return xs }
+
+// Rebuild CST item replacing its node while preserving lead-triv & eol-cmt (single-eval).
+// macro
+func xafItemWithNode(it any, nd any) any {
+	return alQuasiquote(alList(alSym("let"), alList(alList(alSym("it#"), alUnquote(it))), alList(alSym("xaf-mk-item"), alList(alSym("xaf-item-triv"), alSym("it#")), alUnquote(nd), alList(alSym("xaf-item-eol"), alSym("it#")))))
+}
+
+// Return (values t (xaf-mk-list-node items trail)) if chg, else (values nil orig).
+// macro
+func xafRetListIf(chg any, items any, trail any, orig any) any {
+	return alQuasiquote(alList(alSym("if"), alUnquote(chg), alList(alSym("values"), alList(alSym("not"), nil), alList(alSym("xaf-mk-list-node"), alUnquote(items), alUnquote(trail))), alList(alSym("values"), nil, alUnquote(orig))))
+}
+
+// Eager self-test runner (runs every form without short-circuiting) + unchanged helper.
+// macro
+func xafAllPass(forms ...any) any {
+	if (forms == nil) {
+		return alQuasiquote(alList(alSym("not"), nil))
+	} else if (alTail(forms) == nil) {
+		return alHead(forms)
+	} else {
+		return alQuasiquote(alList(alSym("let"), alList(alList(alSym("ok#"), alUnquote(alHead(forms))), alList(alSym("rest#"), alList(alSym("xaf-all-pass"), alUnquoteSplice(alTail(forms))))), alList(alSym("and"), alSym("ok#"), alSym("rest#"))))
+	}
+}
+
+// Self-test helper asserting that formatting leaves a source snippet byte-identical.
+// macro
+func xafStUnchanged(name any, src any, flags any) any {
+	return alQuasiquote(alList(alSym("let"), alList(alList(alSym("s#"), alUnquote(src))), alList(alSym("xaf-st-case"), alUnquote(name), alSym("s#"), alSym("s#"), alUnquote(flags))))
+}
+
+// Classify ASCII whitespace bytes (space, tab, LF, CR) for tokenization.
+func xafWsP(cc any) any {
+	return ((cc == 32) || (cc == 9) || (cc == 10) || (cc == 13))
+}
+
+// Identify delimiter bytes that terminate plain atoms in the Alien reader grammar.
+func xafDelimP(cc any) any {
+	return alOr(xafWsP(cc), func() any { return ((cc == 40) || (cc == 41) || (cc == 59) || (cc == 34) || (cc == 39) || (cc == 44) || (cc == 96)) })
+}
+
+// Tail-recursive accumulator measuring list length without stack growth.
+func xafListLenLoop(xs any, n any) any {
+	if (xs == nil) {
+		return n
+	} else {
+		return xafListLenLoop(alTail(xs), alWrap((n + 1)))
+	}
+}
+
+// Compute proper list length for AST/CST arity and bounds checks.
+func xafListLen(xs any) any {
+	return xafListLenLoop(xs, 0)
+}
+
+// Prepend reversed elements onto a tail list in linear time.
+func xafRevAppend(rxs any, tail any) any {
+	if (rxs == nil) {
+		return tail
+	} else {
+		return xafRevAppend(alTail(rxs), alCons(alHead(rxs), tail))
+	}
+}
+
+// Non-destructively concatenate two lists for trivia and AST item splicing.
+func xafAppend(a any, b any) any {
+	return xafRevAppend(reverse(a), b)
+}
+
+// Build an indentation string using 16-, 4-, and 1-space chunks to cut allocations.
+func xafSpacesLoop(n any, acc any) any {
+	if (n <= 0) {
+		return bytesConcat(acc)
+	} else if (n >= 16) {
+		return xafSpacesLoop(alWrap((n - 16)), alCons("                ", acc))
+	} else if (n >= 4) {
+		return xafSpacesLoop(alWrap((n - 4)), alCons("    ", acc))
+	} else {
+		return xafSpacesLoop(alWrap((n - 1)), alCons(" ", acc))
+	}
+}
+
+// Produce an indentation prefix of ASCII spaces for emitted lines.
+func xafSpaces(n any) any {
+	if (n <= 0) {
+		return ""
+	} else {
+		return xafSpacesLoop(n, nil)
+	}
+}
+
+// Scan backward from a byte offset to the preceding newline to find its column.
+func xafLineColLoop(src any, pos any, i any) any {
+	if (i < 0) {
+		return pos
+	} else if (alAt(src, i) == 10) {
+		return alWrap((pos - alWrap((i + 1))))
+	} else {
+		return xafLineColLoop(src, pos, alWrap((i - 1)))
+	}
+}
+
+// Compute the 0-based source column of a token for span-preserving reindentation.
+func xafLineCol(src any, pos any) any {
+	return xafLineColLoop(src, pos, alWrap((pos - 1)))
+}
+
+// Check whether a rendered fragment spans multiple lines to decide inline vs. block layout.
+func xafHasNl(s any) any {
+	return (bytesFindByte(s, 0, 10) >= 0)
+}
+
+// Strip trailing horizontal whitespace and CR bytes from the end of a comment slice.
+func xafTrimRightLoop(s any, i any) any {
+	if (i <= 0) {
+		return ""
+	} else {
+		c := alAt(s, alWrap((i - 1)))
+		if ((c == 32) || (c == 9) || (c == 13)) {
+			return xafTrimRightLoop(s, alWrap((i - 1)))
+		} else {
+			return alSub(s, 0, i)
+		}
+	}
+}
+
+// Normalize captured comment text by removing trailing spaces, tabs, and CR.
+func xafTrimRight(s any) any {
+	return xafTrimRightLoop(s, alLen(s))
+}
+
+// Locate the first newline byte in a string, or -1 if single-line.
+func xafFirstNlPos(s any) any {
+	return bytesFindByte(s, 0, 10)
+}
+
+// Scanner state shared by every raw-text scanner below; it mirrors the builtin reader's tokenizer (parse-lisp) exactly.
+// Mode: nil = at a token start (after whitespace, a delimiter or a closed literal), 1 = inside a plain atom (a `|` there is an
+// ordinary byte), 34 = inside "string", 124 = inside |symbol|. Inside a literal a backslash escapes the next byte and only the
+// matching unescaped terminator closes it (`;` `(` `"` ... are ordinary bytes there). `esc` = previous byte was an escaping
+// backslash.
+// Check whether the raw-text scanner is currently inside a string or |symbol| literal.
+func xafLitP(m any) any {
+	return alAnd(m, func() any { return ((m == 34) || (m == 124)) })
+}
+
+// Advance the raw-text scanner mode on one non-literal, non-comment byte.
+func xafStepMode(c any) any {
+	if (c == 34) {
+		return 34
+	} else if (c == 124) {
+		return 124
+	} else if alTruthy(xafDelimP(c)) {
+		return nil
+	} else {
+		return 1
+	}
+}
+
+// Mode after consuming s[i,end). A `;` outside a literal skips to the end of its line. Mode 1 never survives a line end.
+func xafScanMode(s any, i any, end any, m any, esc any) any {
+	if (i >= end) {
+		if alEq(m, 1) {
+			return nil
+		} else {
+			return m
+		}
+	} else {
+		c := alAt(s, i)
+		if alTruthy(xafLitP(m)) {
+			if alTruthy(esc) {
+				return xafScanMode(s, alWrap((i + 1)), end, m, nil)
+			} else if (c == 92) {
+				return xafScanMode(s, alWrap((i + 1)), end, m, true)
+			} else if (c == m) {
+				return xafScanMode(s, alWrap((i + 1)), end, nil, nil)
+			} else {
+				return xafScanMode(s, alWrap((i + 1)), end, m, nil)
+			}
+		} else if (c == 59) {
+			nl := bytesFindByte(s, i, 10)
+			if ((nl < 0) || (nl >= end)) {
+				return nil
+			} else {
+				return xafScanMode(s, nl, end, nil, nil)
+			}
+		} else if (alEq(m, 1) && (c == 124)) {
+			return xafScanMode(s, alWrap((i + 1)), end, 1, nil)
+		} else {
+			return xafScanMode(s, alWrap((i + 1)), end, xafStepMode(c), nil)
+		}
+	}
+}
+
+// Does s[i,n) (one line, starting in mode m) contain a `;` comment outside any literal?
+func xafLineHasCmtLoop(s any, i any, n any, m any, esc any) any {
+	if (i >= n) {
+		return nil
+	} else {
+		c := alAt(s, i)
+		if alTruthy(xafLitP(m)) {
+			if alTruthy(esc) {
+				return xafLineHasCmtLoop(s, alWrap((i + 1)), n, m, nil)
+			} else if (c == 92) {
+				return xafLineHasCmtLoop(s, alWrap((i + 1)), n, m, true)
+			} else if (c == m) {
+				return xafLineHasCmtLoop(s, alWrap((i + 1)), n, nil, nil)
+			} else {
+				return xafLineHasCmtLoop(s, alWrap((i + 1)), n, m, nil)
+			}
+		} else if (c == 59) {
+			return true
+		} else if (alEq(m, 1) && (c == 124)) {
+			return xafLineHasCmtLoop(s, alWrap((i + 1)), n, 1, nil)
+		} else {
+			return xafLineHasCmtLoop(s, alWrap((i + 1)), n, xafStepMode(c), nil)
+		}
+	}
+}
+
+// Detect a live `;` comment on a rendered block's final line so closing parens break safely.
+func xafHasTrailingLineCmt(s any) any {
+	if (bytesFindByte(s, 0, 59) < 0) {
+		return nil
+	} else {
+		n := alLen(s)
+		ls := xafFindLastNl(s, alWrap((n - 1)))
+		st := alWrap((ls + 1))
+		m0 := xafScanMode(s, 0, st, nil, nil)
+		return xafLineHasCmtLoop(s, st, n, m0, nil)
+	}
+}
+
+// Scan backward for the final newline byte to isolate a string's last line.
+func xafFindLastNl(s any, i any) any {
+	if (i < 0) {
+		return -1
+	} else if (alAt(s, i) == 10) {
+		return i
+	} else {
+		return xafFindLastNl(s, alWrap((i - 1)))
+	}
+}
+
+// Construct a CST item pairing a node with its leading trivia and end-of-line comment.
+func xafMkItem(triv any, node any, eol any) any {
+	return []any{alSym("item"), triv, node, eol}
+}
+
+// Access the leading comments and blank-line markers attached to a CST item.
+func xafItemTriv(it any) any {
+	return alAt(it, 1)
+}
+
+// Access the underlying CST node wrapped by an item.
+func xafItemNode(it any) any {
+	return alAt(it, 2)
+}
+
+// Access the trailing same-line comment string attached to a CST item.
+func xafItemEol(it any) any {
+	return alAt(it, 3)
+}
+
+// Read the structural tag ('atom, 'quote, 'list, 'vec, or 'dot) of a CST node.
+func xafNodeKind(nd any) any {
+	return alAt(nd, 0)
+}
+
+// Read a CST node's original source start offset (-1 for rewritten synthetic nodes).
+func xafNodeStart(nd any) any {
+	k := alAt(nd, 0)
+	if alEq(k, alSym("atom")) {
+		return alAt(nd, 3)
+	} else if alEq(k, alSym("quote")) {
+		return alAt(nd, 3)
+	} else if alEq(k, alSym("dot")) {
+		return alAt(nd, 4)
+	} else {
+		return alAt(nd, 3)
+	}
+}
+
+// Read a CST node's original source end offset for verbatim span emission.
+func xafNodeEnd(nd any) any {
+	k := alAt(nd, 0)
+	if alEq(k, alSym("atom")) {
+		return alAt(nd, 4)
+	} else if alEq(k, alSym("quote")) {
+		return alAt(nd, 4)
+	} else if alEq(k, alSym("dot")) {
+		return alAt(nd, 5)
+	} else {
+		return alAt(nd, 4)
+	}
+}
+
+// Read a CST node's original starting column to compute reindentation deltas.
+func xafNodeCol(nd any) any {
+	k := alAt(nd, 0)
+	if alEq(k, alSym("atom")) {
+		return alAt(nd, 5)
+	} else if alEq(k, alSym("quote")) {
+		return alAt(nd, 5)
+	} else if alEq(k, alSym("dot")) {
+		return alAt(nd, 6)
+	} else {
+		return alAt(nd, 5)
+	}
+}
+
+// Distinguish symbol atoms (including |...| escapes) from strings and numeric literals.
+func xafIsSymNode(nd any) any {
+	return alAnd(alEq(alAt(nd, 0), alSym("atom")), func() any { return alAt(nd, 6) })
+}
+
+// Exactly parse-lisp's number grammar (xa-std-is-int-str / xa-std-fl-lit-p): an integer is -?DIGITS; an f64 literal is
+// [+-]?DIGITS(.DIGITS)?([eE][+-]?DIGITS)? with a fraction or an exponent and nothing left over. Everything else (`+5`, `1.`,
+// `.5`, `1e`, `1abc`, `0x1f`, `-`) is a symbol.
+// Scan past a contiguous ASCII digit run for reader-exact number classification.
+func xafDigitsEnd(s any, i any, n any) any {
+	if ((i < n) && (alAt(s, i) >= 48) && (alAt(s, i) <= 57)) {
+		return xafDigitsEnd(s, alWrap((i + 1)), n)
+	} else {
+		return i
+	}
+}
+
+// Validate and advance past an optional float exponent (`e`/`E` with sign and digits).
+func xafExpEnd(s any, i any, n any) any {
+	if ((i < n) && ((alAt(s, i) == 101) || (alAt(s, i) == 69))) {
+		j := func() any { if ((alWrap((i + 1)) < n) && ((alAt(s, alWrap((i + 1))) == 45) || (alAt(s, alWrap((i + 1))) == 43))) { return alWrap((i + 2)) }; return alWrap((i + 1)) }()
+		k := xafDigitsEnd(s, j, n)
+		if (k == j) {
+			return -1
+		} else {
+			return k
+		}
+	} else {
+		return i
+	}
+}
+
+// Classify whether an unquoted atom token parses as an integer or f64 literal in parse-lisp.
+func xafAtomIsNumP(raw any) any {
+	n := alLen(raw)
+	if (n == 0) {
+		return nil
+	} else {
+		c0 := alAt(raw, 0)
+		if (!(((c0 >= 48) && (c0 <= 57)) || (c0 == 45) || (c0 == 43))) {
+			return nil
+		} else {
+			i1 := func() any { if ((c0 == 45) || (c0 == 43)) { return 1 }; return 0 }()
+			e1 := xafDigitsEnd(raw, i1, n)
+			if (e1 == i1) {
+				return nil
+			} else {
+				dot := ((e1 < n) && (alAt(raw, e1) == 46))
+				e2 := func() any { if alTruthy(dot) { return xafDigitsEnd(raw, alWrap((e1 + 1)), n) }; return e1 }()
+				if (alTruthy(dot) && (e2 == alWrap((e1 + 1)))) {
+					return nil
+				} else if ((!alTruthy(dot)) && (e1 == n)) {
+					return (!(c0 == 43))
+				} else {
+					e3 := xafExpEnd(raw, e2, n)
+					return alAnd((e3 == n), func() any { return alOr(dot, func() any { return (e3 > e2) }) })
+				}
+			}
+		}
+	}
+}
+
+// Name of a |...| symbol token: the bytes between the bars with `\n` `\t` `\r` unescaped and any other `\x` read as x.
+func xafBarNameLoop(raw any, i any, n any, acc any) any {
+	if (i >= alWrap((n - 1))) {
+		return bytesConcat(reverse(acc))
+	} else if (alAt(raw, i) == 92) {
+		e := alAt(raw, alWrap((i + 1)))
+		return xafBarNameLoop(raw, alWrap((i + 2)), n, alCons(func() any {
+	if (e == 110) {
+		return "\n"
+	} else if (e == 116) {
+		return "\t"
+	} else if (e == 114) {
+		return "\r"
+	} else {
+		return alSub(raw, alWrap((i + 1)), alWrap((i + 2)))
+	}
+}(), acc))
+	} else {
+		return xafBarNameLoop(raw, alWrap((i + 1)), n, alCons(alSub(raw, i, alWrap((i + 1))), acc))
+	}
+}
+
+// Matching key of a symbol token. A plain atom is its lower-cased text; |name| is the SAME symbol as the plain atom `name`
+// (so it keys like it), except that names the reader would not read back as a symbol (nil, t, numbers, `.`, the empty
+// name) get a "|" prefix so no plain atom can ever alias them.
+func xafBarLow(raw any) any {
+	name := xafBarNameLoop(raw, 1, alLen(raw), nil)
+	low := stringDowncase(name)
+	if (alEqual(low, "nil") || alEqual(low, "t") || alEqual(name, ".") || (alLen(name) == 0) || alTruthy(xafAtomIsNumP(name))) {
+		return alCat("|", low)
+	} else {
+		return low
+	}
+}
+
+// Return the canonical lowercased matching key of a symbol node, or nil for non-symbols.
+func xafSymLow(nd any) any {
+	if alTruthy(xafIsSymNode(nd)) {
+		return alAt(nd, 2)
+	} else {
+		return nil
+	}
+}
+
+// Extract the lowercased head symbol name of a non-empty list node for form dispatch.
+func xafListHeadLow(nd any) any {
+	if (alEq(alAt(nd, 0), alSym("list")) && pairp(alAt(nd, 1))) {
+		return xafSymLow(xafItemNode(alHead(alAt(nd, 1))))
+	} else {
+		return nil
+	}
+}
+
+// Scan to the matching unescaped closing quote or bar of a string or |symbol| literal.
+func xafSkipLitLoop(src any, i any, n any, term any) (any, any) {
+	hit := bytesFindByte(src, i, term)
+	if (hit < 0) {
+		return nil, func() any { if (term == 34) { return "Unterminated string literal" }; return "Unterminated |symbol|" }()
+	} else {
+		bs := bytesFindByte(src, i, 92)
+		if ((bs < 0) || (bs > hit)) {
+			return true, alWrap((hit + 1))
+		} else if (alWrap((bs + 1)) >= n) {
+			return nil, func() any { if (term == 34) { return "Unterminated string literal" }; return "Unterminated |symbol|" }()
+		} else {
+			return xafSkipLitLoop(src, alWrap((bs + 2)), n, term)
+		}
+	}
+}
+
+// Advance to the first delimiter byte terminating a plain atom token.
+func xafScanAtomEnd(src any, i any, n any) any {
+	return bytesScanAtom(src, i)
+}
+
+// Consume horizontal whitespace and an optional trailing `;` comment on the same line.
+func xafScanEolCmt(src any, i any, n any) (any, any) {
+	if (i >= n) {
+		return "", i
+	} else {
+		c := alAt(src, i)
+		if ((c == 32) || (c == 9) || (c == 13)) {
+			return xafScanEolCmt(src, alWrap((i + 1)), n)
+		} else if (c == 59) {
+			nl := bytesFindByte(src, i, 10)
+			end := func() any { if (nl < 0) { return n }; return nl }()
+			txt := xafTrimRight(alSub(src, i, end))
+			return txt, end
+		} else {
+			return "", i
+		}
+	}
+}
+
+// Advance past leading trivia, also tracking current line-start offset ls in O(1).
+// Collect leading comments and blank-line separators preceding the next token.
+func xafScanTriviaLoop(src any, i any, n any, nls any, ls any, acc any) (any, any, any) {
+	if (i >= n) {
+		return reverse(acc), i, ls
+	} else {
+		c := alAt(src, i)
+		if ((c == 32) || (c == 9) || (c == 13)) {
+			return xafScanTriviaLoop(src, alWrap((i + 1)), n, nls, ls, acc)
+		} else if (c == 10) {
+			n2 := alWrap((nls + 1))
+			return xafScanTriviaLoop(src, alWrap((i + 1)), n, n2, alWrap((i + 1)), func() any { if (n2 == 2) { return alCons(alCons(alSym("blank"), 1), acc) }; return acc }())
+		} else if (c == 59) {
+			nl := bytesFindByte(src, i, 10)
+			end := func() any { if (nl < 0) { return n }; return nl }()
+			txt := xafTrimRight(alSub(src, i, end))
+			nxt := func() any { if (nl < 0) { return n }; return alWrap((nl + 1)) }()
+			ls2 := func() any { if (nl < 0) { return ls }; return alWrap((nl + 1)) }()
+			return xafScanTriviaLoop(src, nxt, n, 1, ls2, alCons(alCons(alSym("cmt"), txt), acc))
+		} else {
+			return reverse(acc), i, ls
+		}
+	}
+}
+
+// Advance the line-start byte offset across a scanned string or `|symbol|` literal so column tracking stays accurate after multiline tokens.
+func xafLitNextLs(src any, p any, endP any, ls any) any {
+	nl := bytesFindByte(src, p, 10)
+	if ((nl < 0) || (nl >= endP)) {
+		return ls
+	} else {
+		return alWrap((xafFindLastNl(src, alWrap((endP - 1))) + 1))
+	}
+}
+
+// Unwind pending quote wrappers around a parsed node and append the item to the active container.
+func xafAttachNode(src any, node any, pos any, endPos any, fstk any, qstk any) (any, any, any, any) {
+	if (pairp(qstk) && pairp(alHead(qstk))) {
+		qf := alHead(alHead(qstk))
+		qrem := alTail(alHead(qstk))
+		qtriv := alAt(qf, 0)
+		qstr := alAt(qf, 1)
+		qstart := alAt(qf, 2)
+		qcol := alAt(qf, 3)
+		itTriv := alAt(qf, 4)
+		innerIt := xafMkItem(itTriv, node, "")
+		qnode := []any{alSym("quote"), qstr, innerIt, qstart, endPos, qcol}
+		return xafAttachNode(src, qnode, pos, endPos, fstk, alCons(qrem, alTail(qstk)))
+	} else {
+		eol, nxt := xafScanEolCmt(src, endPos, alLen(src))
+		fr := alHead(fstk)
+		ds := alAt(fr, 5)
+		if (ds == 2) {
+			return nil, "Expected ')' after dotted pair tail", fstk, qstk
+		} else {
+			pendingTriv := alAt(fr, 4)
+			item := xafMkItem(pendingTriv, node, eol)
+			nds := func() any { if (ds == 1) { return 2 }; return ds }()
+			nfr := []any{alAt(fr, 0), alCons(item, alAt(fr, 1)), alAt(fr, 2), alAt(fr, 3), nil, nds}
+			return true, nxt, alCons(nfr, alTail(fstk)), qstk
+		}
+	}
+}
+
+// Dotted pairs follow parse-lisp exactly: a bare unquoted `.` token is a normal item until its list closes; it is the
+// dotted-pair marker only when it is the PENULTIMATE item and at least one item precedes it (so `(. a)`, `(a . b c)` and
+// `#(. 1)` keep `.` as an ordinary symbol, while `(a . b)` is dotted and `#(a . b)` is rejected). A quoted dot (`'.`) or
+// the symbol |.| is never a marker (those are quote / bar nodes, not the bare atom ".").
+// Recognize a bare unquoted `.` atom that may serve as a dotted-pair separator on list close.
+func xafBareDotItemP(it any) any {
+	nd := xafItemNode(it)
+	return (alEq(alAt(nd, 0), alSym("atom")) && alEqual(alAt(nd, 1), "."))
+}
+
+// Check whether a reversed list's penultimate item is a bare `.` with at least one head element.
+func xafDotPenultP(ritems any) any {
+	return alAnd(pairp(ritems), func() any { return alAnd(pairp(alTail(ritems)), func() any { return alAnd(pairp(alTail(alTail(ritems))), func() any { return xafBareDotItemP(alHead(alTail(ritems))) }) }) })
+}
+
+// Fold any leading/EOL comments on the `.` separator into the dotted tail item so none are lost.
+func xafMergeDotTail(dotIt any, tailIt any) any {
+	eol := xafItemEol(dotIt)
+	extra := func() any { if (alLen(eol) > 0) { return []any{alCons(alSym("cmt"), eol)} }; return nil }()
+	return xafMkItem(xafAppend(xafItemTriv(dotIt), xafAppend(extra, xafItemTriv(tailIt))), xafItemNode(tailIt), xafItemEol(tailIt))
+}
+
+// Finalize a closed list's reversed items into either a proper list or a dotted pair.
+func xafCloseListItems(ritems any) (any, any, any) {
+	if alTruthy(xafDotPenultP(ritems)) {
+		return true, reverse(alTail(alTail(ritems))), xafMergeDotTail(alHead(alTail(ritems)), alHead(ritems))
+	} else {
+		return true, reverse(ritems), nil
+	}
+}
+
+// Explicit-stack CST parser mirroring parse-lisp while preserving spans, comments, and blanks.
+func xafParseLoop(src any, i any, n any, ls any, fstk any, qstk any) (any, any, any) {
+	triv, p, ls1 := xafScanTriviaLoop(src, i, n, 0, ls, nil)
+	if (p >= n) {
+		if ((!(alTail(fstk) == nil)) || (pairp(qstk) && pairp(alHead(qstk)))) {
+			return nil, "Unclosed '(' or '#(' or dangling quote", nil
+		} else {
+			top := alHead(fstk)
+			return true, reverse(alAt(top, 1)), triv
+		}
+	} else {
+		c := alAt(src, p)
+		if ((c == 39) || (c == 96) || (c == 44)) {
+			isSpl := ((c == 44) && (alWrap((p + 1)) < n) && (alAt(src, alWrap((p + 1))) == 64))
+			qstr := func() any {
+	if (c == 39) {
+		return "'"
+	} else if (c == 96) {
+		return "`"
+	} else if alTruthy(isSpl) {
+		return ",@"
+	} else {
+		return ","
+	}
+}()
+			nxtP := func() any { if alTruthy(isSpl) { return alWrap((p + 2)) }; return alWrap((p + 1)) }()
+			col := alWrap((p - ls1))
+			fr := alHead(fstk)
+			hasQ := (pairp(qstk) && pairp(alHead(qstk)))
+			nqTop := func() any {
+	if alTruthy(hasQ) {
+		qf := alHead(alHead(qstk))
+		qf2 := []any{alAt(qf, 0), alAt(qf, 1), alAt(qf, 2), alAt(qf, 3), triv}
+		qframe := []any{nil, qstr, p, col, nil}
+		return alCons(qframe, alCons(qf2, alTail(alHead(qstk))))
+	} else {
+		return alCons([]any{triv, qstr, p, col, nil}, alHead(qstk))
+	}
+}()
+			nfr := func() any { if alTruthy(hasQ) { return fr }; return []any{alAt(fr, 0), alAt(fr, 1), alAt(fr, 2), alAt(fr, 3), triv, alAt(fr, 5)} }()
+			return xafParseLoop(src, nxtP, n, ls1, func() any { if alTruthy(hasQ) { return fstk }; return alCons(nfr, alTail(fstk)) }(), alCons(nqTop, alTail(qstk)))
+		} else if ((c == 35) && (alWrap((p + 1)) < n) && (alAt(src, alWrap((p + 1))) == 40)) {
+			col := alWrap((p - ls1))
+			fr := alHead(fstk)
+			hasQ := (pairp(qstk) && pairp(alHead(qstk)))
+			nqstk := func() any {
+	if alTruthy(hasQ) {
+		qf := alHead(alHead(qstk))
+		qf2 := []any{alAt(qf, 0), alAt(qf, 1), alAt(qf, 2), alAt(qf, 3), triv}
+		return alCons(nil, alCons(alCons(qf2, alTail(alHead(qstk))), alTail(qstk)))
+	} else {
+		return alCons(nil, qstk)
+	}
+}()
+			nfr := func() any { if alTruthy(hasQ) { return fr }; return []any{alAt(fr, 0), alAt(fr, 1), alAt(fr, 2), alAt(fr, 3), triv, alAt(fr, 5)} }()
+			child := []any{alSym("vec"), nil, p, col, nil, 0}
+			return xafParseLoop(src, alWrap((p + 2)), n, ls1, alCons(child, alCons(nfr, alTail(fstk))), nqstk)
+		} else if (c == 40) {
+			col := alWrap((p - ls1))
+			fr := alHead(fstk)
+			hasQ := (pairp(qstk) && pairp(alHead(qstk)))
+			nqstk := func() any {
+	if alTruthy(hasQ) {
+		qf := alHead(alHead(qstk))
+		qf2 := []any{alAt(qf, 0), alAt(qf, 1), alAt(qf, 2), alAt(qf, 3), triv}
+		return alCons(nil, alCons(alCons(qf2, alTail(alHead(qstk))), alTail(qstk)))
+	} else {
+		return alCons(nil, qstk)
+	}
+}()
+			nfr := func() any { if alTruthy(hasQ) { return fr }; return []any{alAt(fr, 0), alAt(fr, 1), alAt(fr, 2), alAt(fr, 3), triv, alAt(fr, 5)} }()
+			child := []any{alSym("list"), nil, p, col, nil, 0}
+			return xafParseLoop(src, alWrap((p + 1)), n, ls1, alCons(child, alCons(nfr, alTail(fstk))), nqstk)
+		} else if (c == 41) {
+			if ((alTail(fstk) == nil) || (pairp(qstk) && pairp(alHead(qstk)))) {
+				return nil, "Unexpected ')'", nil
+			} else {
+				fr := alHead(fstk)
+				fk := alAt(fr, 0)
+				ritems := alAt(fr, 1)
+				st := alAt(fr, 2)
+				col := alAt(fr, 3)
+				endP := alWrap((p + 1))
+				if alEq(fk, alSym("vec")) {
+					if alTruthy(xafDotPenultP(ritems)) {
+						return nil, "Dotted pair syntax not allowed inside vector literal", nil
+					} else {
+						nd := []any{alSym("vec"), reverse(ritems), triv, st, endP, col}
+						ok, nxt, nf, nq := xafAttachNode(src, nd, p, endP, alTail(fstk), alTail(qstk))
+						if (ok == nil) {
+							return nil, nxt, nil
+						} else {
+							return xafParseLoop(src, nxt, n, ls1, nf, nq)
+						}
+					}
+				} else {
+					ok, items, tailIt := xafCloseListItems(ritems)
+					if (ok == nil) {
+						return nil, items, nil
+					} else {
+						nd := func() any { if alTruthy(tailIt) { return []any{alSym("dot"), items, tailIt, triv, st, endP, col} }; return []any{alSym("list"), items, triv, st, endP, col} }()
+						ok2, nxt, nf, nq := xafAttachNode(src, nd, p, endP, alTail(fstk), alTail(qstk))
+						if (ok2 == nil) {
+							return nil, nxt, nil
+						} else {
+							return xafParseLoop(src, nxt, n, ls1, nf, nq)
+						}
+					}
+				}
+			}
+		} else if ((c == 34) || (c == 124)) {
+			ok, endP := xafSkipLitLoop(src, alWrap((p + 1)), n, c)
+			if (ok == nil) {
+				return nil, endP, nil
+			} else {
+				col := alWrap((p - ls1))
+				ls2 := xafLitNextLs(src, p, endP, ls1)
+				raw := alSub(src, p, endP)
+				nd := []any{alSym("atom"), raw, func() any { if (c == 34) { return raw }; return xafBarLow(raw) }(), p, endP, col, (!(c == 34))}
+				fr := alHead(fstk)
+				hasQ := (pairp(qstk) && pairp(alHead(qstk)))
+				nqstk := func() any {
+	if alTruthy(hasQ) {
+		qf := alHead(alHead(qstk))
+		qf2 := []any{alAt(qf, 0), alAt(qf, 1), alAt(qf, 2), alAt(qf, 3), triv}
+		return alCons(alCons(qf2, alTail(alHead(qstk))), alTail(qstk))
+	} else {
+		return qstk
+	}
+}()
+				nfr := func() any { if alTruthy(hasQ) { return fr }; return []any{alAt(fr, 0), alAt(fr, 1), alAt(fr, 2), alAt(fr, 3), triv, alAt(fr, 5)} }()
+				ok2, nxt, nf, nq := xafAttachNode(src, nd, p, endP, alCons(nfr, alTail(fstk)), nqstk)
+				if (ok2 == nil) {
+					return nil, nxt, nil
+				} else {
+					return xafParseLoop(src, nxt, n, ls2, nf, nq)
+				}
+			}
+		} else {
+			endP := bytesScanAtom(src, p)
+			raw := alSub(src, p, endP)
+			col := alWrap((p - ls1))
+			low := stringDowncase(raw)
+			nd := []any{alSym("atom"), raw, low, p, endP, col, (!alTruthy(xafAtomIsNumP(raw)))}
+			fr := alHead(fstk)
+			hasQ := (pairp(qstk) && pairp(alHead(qstk)))
+			nqstk := func() any {
+	if alTruthy(hasQ) {
+		qf := alHead(alHead(qstk))
+		qf2 := []any{alAt(qf, 0), alAt(qf, 1), alAt(qf, 2), alAt(qf, 3), triv}
+		return alCons(alCons(qf2, alTail(alHead(qstk))), alTail(qstk))
+	} else {
+		return qstk
+	}
+}()
+			nfr := func() any { if alTruthy(hasQ) { return fr }; return []any{alAt(fr, 0), alAt(fr, 1), alAt(fr, 2), alAt(fr, 3), triv, alAt(fr, 5)} }()
+			ok2, nxt, nf, nq := xafAttachNode(src, nd, p, endP, alCons(nfr, alTail(fstk)), nqstk)
+			if (ok2 == nil) {
+				return nil, nxt, nil
+			} else {
+				return xafParseLoop(src, nxt, n, ls1, nf, nq)
+			}
+		}
+	}
+}
+
+// Parse Alien source text into top-level CST items plus trailing end-of-file trivia.
+func xafParseCst(src any) any {
+	return xafParseLoop(src, 0, alLen(src), 0, []any{[]any{alSym("top"), nil, 0, 0, nil, 0}}, []any{nil})
+}
+
+// Reject special forms and control constructs that cannot be safely rewritten into `->>` steps.
+func xafThreadBadHeadP(hn any) any {
+	return (alEqual(hn, "quote") || alEqual(hn, "quasiquote") || alEqual(hn, "unquote") || alEqual(hn, "unquote-splicing") || alEqual(hn, "defmacro") || alEqual(hn, "__xa_vec_lit") || alEqual(hn, "if") || alEqual(hn, "cond") || alEqual(hn, "case") || alEqual(hn, "match") || alEqual(hn, "recv-match") || alEqual(hn, "let") || alEqual(hn, "let*") || alEqual(hn, "par-let") || alEqual(hn, "mv-let") || alEqual(hn, "bind") || alEqual(hn, "lambda") || alEqual(hn, "progn") || alEqual(hn, "and") || alEqual(hn, "or") || alEqual(hn, "def") || alEqual(hn, "defun") || alEqual(hn, "def-") || alEqual(hn, "defun-local") || alEqual(hn, "struct") || alEqual(hn, "defstruct") || alEqual(hn, "data") || alEqual(hn, "module") || alEqual(hn, "import") || alEqual(hn, "export") || alEqual(hn, "setq") || alEqual(hn, "defvar") || alEqual(hn, "while") || alEqual(hn, "with-arena") || alEqual(hn, "catch-return") || alEqual(hn, "return-val") || alEqual(hn, "values") || alEqual(hn, "future") || alEqual(hn, "map") || alEqual(hn, "->>"))
+}
+
+// Check whether a node is a colon-prefixed keyword symbol (e.g., `:field`).
+func xafIsKwSymP(nd any) any {
+	return alAnd(xafIsSymNode(nd), func() any { return func() any {
+	s := alAt(nd, 2)
+	return ((alLen(s) > 1) && (alAt(s, 0) == 58))
+}() })
+}
+
+// Detect keyword arguments in a call so keyword-macro invocations are never threaded.
+func xafHasKwArgP(items any) any {
+	if (items == nil) {
+		return nil
+	} else if alTruthy(xafIsKwSymP(xafItemNode(alHead(items)))) {
+		return true
+	} else {
+		return xafHasKwArgP(alTail(items))
+	}
+}
+
+// Identify calls to user-defined, compiler-internal, or opaque imported macros to block unsafe rewrites.
+func xafIsUserMacP(hn any, bound any) any {
+	return ((!(hn == nil)) && (alEqual(hn, "xa-asm") || alEqual(hn, "xa-emit") || alEqual(hn, "xa-cmod-upd") || alEqual(hn, "xa-fnctx-upd") || alHas(bound, alCat("__xaf_mac__", hn)) || (alHas(bound, "__xaf_ext_imp__") && (!(alHas(bound, alCat("__xaf_ldef__", hn)))) && (!alTruthy(xafThreadBadHeadP(hn))) && (!alTruthy(xafIsCoreFnP(hn))))))
+}
+
+// Whitelist built-in core functions known not to be macros even when opaque imports are present.
+func xafIsCoreFnP(hn any) any {
+	return (alEqual(hn, "+") || alEqual(hn, "-") || alEqual(hn, "*") || alEqual(hn, "/") || alEqual(hn, "mod") || alEqual(hn, "=") || alEqual(hn, "<") || alEqual(hn, ">") || alEqual(hn, "<=") || alEqual(hn, ">=") || alEqual(hn, "fx+") || alEqual(hn, "fx-") || alEqual(hn, "fx*") || alEqual(hn, "fx/") || alEqual(hn, "fxmod") || alEqual(hn, "fx=") || alEqual(hn, "fx<") || alEqual(hn, "fx>") || alEqual(hn, "fx<=") || alEqual(hn, "fx>=") || alEqual(hn, "cons") || alEqual(hn, "car") || alEqual(hn, "cdr") || alEqual(hn, "cadr") || alEqual(hn, "cddr") || alEqual(hn, "list") || alEqual(hn, "null") || alEqual(hn, "not") || alEqual(hn, "eq") || alEqual(hn, "equal") || alEqual(hn, "pairp") || alEqual(hn, "symbolp") || alEqual(hn, "stringp") || alEqual(hn, "numberp") || alEqual(hn, "append") || alEqual(hn, "reverse") || alEqual(hn, "nth") || alEqual(hn, "len") || alEqual(hn, "at") || alEqual(hn, "put") || alEqual(hn, "get") || alEqual(hn, "has") || alEqual(hn, "del") || alEqual(hn, "cat") || alEqual(hn, "sub") || alEqual(hn, "str") || alEqual(hn, "sym") || alEqual(hn, "int") || alEqual(hn, "vec") || alEqual(hn, "print") || alEqual(hn, "error"))
+}
+
+// Register macro names (bare or module-prefixed) into the lexical bound/macro tracking map.
+func xafAddMacNames(pfx any, mns any, acc any) any {
+	if (mns == nil) {
+		return acc
+	} else {
+		return xafAddMacNames(pfx, alTail(mns), alPut(acc, alCat("__xaf_mac__", func() any { if (pfx == nil) { return alHead(mns) }; return alCat(pfx, "/", alHead(mns)) }()), true))
+	}
+}
+
+// Gather `defmacro` names declared directly inside a `(module ...)` body.
+func xafCollectModMacs(items any, acc any) any {
+	if (items == nil) {
+		return acc
+	} else {
+		nd := xafItemNode(alHead(items))
+		if (alEq(alAt(nd, 0), alSym("list")) && pairp(alAt(nd, 1))) {
+			xs := alAt(nd, 1)
+			hn := xafSymLow(xafItemNode(alHead(xs)))
+			if (alEqual(hn, "defmacro") && pairp(alTail(xs))) {
+				mn := xafSymLow(xafItemNode(alHead(alTail(xs))))
+				return xafCollectModMacs(alTail(items), func() any { if (mn == nil) { return acc }; return alCons(mn, acc) }())
+			} else {
+				return xafCollectModMacs(alTail(items), acc)
+			}
+		} else {
+			return xafCollectModMacs(alTail(items), acc)
+		}
+	}
+}
+
+// Collect exported symbol names listed inside an `(export ...)` clause.
+func xafCollectExportSyms(items any, acc any) any {
+	if (items == nil) {
+		return acc
+	} else {
+		s := xafSymLow(xafItemNode(alHead(items)))
+		return xafCollectExportSyms(alTail(items), func() any { if (s == nil) { return acc }; return alCons(s, acc) }())
+	}
+}
+
+// Aggregate all symbols exported by a `(module ...)` body for import resolution.
+func xafCollectModExports(items any, acc any) any {
+	if (items == nil) {
+		return acc
+	} else {
+		nd := xafItemNode(alHead(items))
+		if (alEq(alAt(nd, 0), alSym("list")) && pairp(alAt(nd, 1))) {
+			xs := alAt(nd, 1)
+			hn := xafSymLow(xafItemNode(alHead(xs)))
+			if alEqual(hn, "export") {
+				return xafCollectModExports(alTail(items), xafCollectExportSyms(alTail(xs), acc))
+			} else {
+				return xafCollectModExports(alTail(items), acc)
+			}
+		} else {
+			return xafCollectModExports(alTail(items), acc)
+		}
+	}
+}
+
+// First-pass scope scan indexing top-level macros, local defs, and in-file module definitions.
+func xafCollectTopPass1(items any, bmap any, mmods any, mexports any) (any, any, any) {
+	if (items == nil) {
+		return bmap, mmods, mexports
+	} else {
+		nd := xafItemNode(alHead(items))
+		if (alEq(alAt(nd, 0), alSym("list")) && pairp(alAt(nd, 1))) {
+			xs := alAt(nd, 1)
+			hn := xafSymLow(xafItemNode(alHead(xs)))
+			if (alEqual(hn, "defmacro") && pairp(alTail(xs))) {
+				mn := xafSymLow(xafItemNode(alHead(alTail(xs))))
+				return xafCollectTopPass1(alTail(items), func() any { if (mn == nil) { return bmap }; return alPut(bmap, alCat("__xaf_mac__", mn), true) }(), mmods, mexports)
+			} else if ((alEqual(hn, "def") || alEqual(hn, "defun") || alEqual(hn, "def-") || alEqual(hn, "defun-local")) && pairp(alTail(xs))) {
+				fn := xafSymLow(xafItemNode(alHead(alTail(xs))))
+				return xafCollectTopPass1(alTail(items), func() any { if (fn == nil) { return bmap }; return alPut(bmap, alCat("__xaf_ldef__", fn), true) }(), mmods, mexports)
+			} else if (alEqual(hn, "module") && pairp(alTail(xs))) {
+				modn := xafSymLow(xafItemNode(alHead(alTail(xs))))
+				if (modn == nil) {
+					return xafCollectTopPass1(alTail(items), bmap, mmods, mexports)
+				} else {
+					mmacs := xafCollectModMacs(alTail(alTail(xs)), nil)
+					mexps := xafCollectModExports(alTail(alTail(xs)), nil)
+					b2 := xafAddMacNames(modn, mmacs, bmap)
+					return xafCollectTopPass1(alTail(items), b2, alPut(mmods, modn, mmacs), alPut(mexports, modn, mexps))
+				}
+			} else {
+				return xafCollectTopPass1(alTail(items), bmap, mmods, mexports)
+			}
+		} else {
+			return xafCollectTopPass1(alTail(items), bmap, mmods, mexports)
+		}
+	}
+}
+
+// Second-pass scan resolving `(import ...)` forms to propagate module macro visibility and external-import flags.
+func xafCollectImportsPass2(items any, mmods any, bmap any) any {
+	if (items == nil) {
+		return bmap
+	} else {
+		nd := xafItemNode(alHead(items))
+		if (alEq(alAt(nd, 0), alSym("list")) && pairp(alAt(nd, 1))) {
+			xs := alAt(nd, 1)
+			hn := xafSymLow(xafItemNode(alHead(xs)))
+			if (alEqual(hn, "import") && pairp(alTail(xs))) {
+				modn := xafSymLow(xafItemNode(alHead(alTail(xs))))
+				if (modn == nil) {
+					return xafCollectImportsPass2(alTail(items), mmods, bmap)
+				} else if (!(alHas(mmods, modn))) {
+					return xafCollectImportsPass2(alTail(items), mmods, alPut(bmap, "__xaf_ext_imp__", true))
+				} else {
+					mmacs := alGet(mmods, modn)
+					rest := alTail(alTail(xs))
+					kw := func() any { if pairp(rest) { return xafSymLow(xafItemNode(alHead(rest))) }; return nil }()
+					b2 := func() any {
+	if (alEqual(kw, ":as") && pairp(alTail(rest))) {
+		al := xafSymLow(xafItemNode(alHead(alTail(rest))))
+		if (al == nil) {
+			return bmap
+		} else {
+			return xafAddMacNames(al, mmacs, bmap)
+		}
+	} else {
+		return xafAddMacNames(nil, mmacs, bmap)
+	}
+}()
+					return xafCollectImportsPass2(alTail(items), mmods, b2)
+				}
+			} else if (alEqual(hn, "module") && pairp(alTail(xs)) && pairp(alTail(alTail(xs)))) {
+				return xafCollectImportsPass2(alTail(items), mmods, xafCollectImportsPass2(alTail(alTail(xs)), mmods, bmap))
+			} else {
+				return xafCollectImportsPass2(alTail(items), mmods, bmap)
+			}
+		} else {
+			return xafCollectImportsPass2(alTail(items), mmods, bmap)
+		}
+	}
+}
+
+// Run both collection passes to build the macro/def map alongside per-module macro and export tables.
+func xafCollectMacrosWithMods(items any, acc any) (any, any, any) {
+	b1, mmods, mexports := xafCollectTopPass1(items, acc, map[any]any{}, map[any]any{})
+	return xafCollectImportsPass2(items, mmods, b1), mmods, mexports
+}
+
+// Convenience wrapper returning the collected macro map and per-module macro table.
+func xafCollectMacrosWithMmods(items any, acc any) (any, any) {
+	b2, mmods, mexports := xafCollectMacrosWithMods(items, acc)
+	return b2, mmods
+}
+
+// Convenience wrapper returning only the collected macro/def visibility map.
+func xafCollectMacrosLoop(items any, acc any) any {
+	b2, mmods, mexports := xafCollectMacrosWithMods(items, acc)
+	return b2
+}
+
+// Push the CST nodes of an item list onto an explicit traversal stack.
+func xafPushItemNodes(items any, stk any) any {
+	if (items == nil) {
+		return stk
+	} else {
+		return xafPushItemNodes(alTail(items), alCons(xafItemNode(alHead(items)), stk))
+	}
+}
+
+// Push CST nodes paired with their current quasiquote nesting depth onto a traversal stack.
+func xafPushItemNodesQq(items any, qq any, stk any) any {
+	if (items == nil) {
+		return stk
+	} else {
+		return xafPushItemNodesQq(alTail(items), qq, alCons(alCons(xafItemNode(alHead(items)), qq), stk))
+	}
+}
+
+// Expand a compound CST node onto the mention-search stack while updating quasiquote depth accurately.
+func xafMentionsPushChildren(nd any, qq any, rem any) any {
+	k := alAt(nd, 0)
+	if alEq(k, alSym("quote")) {
+		qstr := alAt(nd, 1)
+		inner := xafItemNode(alAt(nd, 2))
+		if alEqual(qstr, "'") {
+			if (qq == 0) {
+				return rem
+			} else {
+				return alCons(alCons(inner, qq), rem)
+			}
+		} else if alEqual(qstr, "`") {
+			return alCons(alCons(inner, alWrap((qq + 1))), rem)
+		} else if (alEqual(qstr, ",") || alEqual(qstr, ",@")) {
+			return alCons(alCons(inner, func() any { if (qq > 0) { return alWrap((qq - 1)) }; return 0 }()), rem)
+		} else {
+			return alCons(alCons(inner, qq), rem)
+		}
+	} else if alEq(k, alSym("vec")) {
+		return xafPushItemNodesQq(alAt(nd, 1), qq, rem)
+	} else if alEq(k, alSym("dot")) {
+		return alCons(alCons(xafItemNode(alAt(nd, 2)), qq), xafPushItemNodesQq(alAt(nd, 1), qq, rem))
+	} else if alEq(k, alSym("list")) {
+		items := alAt(nd, 1)
+		if (items == nil) {
+			return rem
+		} else {
+			hn := xafSymLow(xafItemNode(alHead(items)))
+			if alEqual(hn, "quote") {
+				if (qq == 0) {
+					return rem
+				} else {
+					return xafPushItemNodesQq(alTail(items), qq, rem)
+				}
+			} else if alEqual(hn, "quasiquote") {
+				return xafPushItemNodesQq(alTail(items), alWrap((qq + 1)), rem)
+			} else if (alEqual(hn, "unquote") || alEqual(hn, "unquote-splicing")) {
+				return xafPushItemNodesQq(alTail(items), func() any { if (qq > 0) { return alWrap((qq - 1)) }; return 0 }(), rem)
+			} else {
+				return xafPushItemNodesQq(items, qq, rem)
+			}
+		}
+	} else {
+		return rem
+	}
+}
+
+// Explicit-stack search checking whether a target symbol appears evaluated (qq=0) in a subtree.
+func xafMentionsSymLoop(stk any, target any) any {
+	if (stk == nil) {
+		return nil
+	} else {
+		ent := alHead(stk)
+		nd := alHead(ent)
+		qq := alTail(ent)
+		rem := alTail(stk)
+		if alEq(alAt(nd, 0), alSym("atom")) {
+			if ((qq == 0) && alTruthy(xafIsSymNode(nd)) && alEqual(alAt(nd, 2), target)) {
+				return true
+			} else {
+				return xafMentionsSymLoop(rem, target)
+			}
+		} else {
+			return xafMentionsSymLoop(xafMentionsPushChildren(nd, qq, rem), target)
+		}
+	}
+}
+
+// Determine if a CST subtree references a symbol in evaluated position (guarding against capture).
+func xafMentionsSym(nd any, target any) any {
+	return xafMentionsSymLoop([]any{alCons(nd, 0)}, target)
+}
+
+// Explicit-stack search checking if any symbol from a map appears evaluated in a subtree.
+func xafMentionsAnyLoop(stk any, tmap any) any {
+	if (stk == nil) {
+		return nil
+	} else {
+		ent := alHead(stk)
+		nd := alHead(ent)
+		qq := alTail(ent)
+		rem := alTail(stk)
+		if alEq(alAt(nd, 0), alSym("atom")) {
+			if ((qq == 0) && alTruthy(xafIsSymNode(nd)) && alHas(tmap, alAt(nd, 2))) {
+				return true
+			} else {
+				return xafMentionsAnyLoop(rem, tmap)
+			}
+		} else {
+			return xafMentionsAnyLoop(xafMentionsPushChildren(nd, qq, rem), tmap)
+		}
+	}
+}
+
+// Determine if a CST subtree references any symbol in a set (used for parallel-let safety).
+func xafMentionsAny(nd any, tmap any) any {
+	if (alLen(tmap) == 0) {
+		return nil
+	} else {
+		return xafMentionsAnyLoop([]any{alCons(nd, 0)}, tmap)
+	}
+}
+
+// t if nd contains (outside quotes) a call whose head is a user/opaque macro.
+// Such calls may expand to arbitrary symbols, so textual capture checks are unsound.
+func xafHasUserMacCallLoop(stk any, bound any) any {
+	if (stk == nil) {
+		return nil
+	} else {
+		nd := alHead(stk)
+		rem := alTail(stk)
+		k := alAt(nd, 0)
+		if alEq(k, alSym("quote")) {
+			if alEqual(alAt(nd, 1), "'") {
+				return xafHasUserMacCallLoop(rem, bound)
+			} else {
+				return xafHasUserMacCallLoop(alCons(xafItemNode(alAt(nd, 2)), rem), bound)
+			}
+		} else if alEq(k, alSym("vec")) {
+			return xafHasUserMacCallLoop(xafPushItemNodes(alAt(nd, 1), rem), bound)
+		} else if alEq(k, alSym("dot")) {
+			return xafHasUserMacCallLoop(alCons(xafItemNode(alAt(nd, 2)), xafPushItemNodes(alAt(nd, 1), rem)), bound)
+		} else if alEq(k, alSym("list")) {
+			items := alAt(nd, 1)
+			hn := func() any { if pairp(items) { return xafSymLow(xafItemNode(alHead(items))) }; return nil }()
+			if alEqual(hn, "quote") {
+				return xafHasUserMacCallLoop(rem, bound)
+			} else if alTruthy(xafIsUserMacP(hn, bound)) {
+				return true
+			} else {
+				return xafHasUserMacCallLoop(xafPushItemNodes(items, rem), bound)
+			}
+		} else {
+			return xafHasUserMacCallLoop(rem, bound)
+		}
+	}
+}
+
+// Check whether an expression contains an unquoted user/opaque macro call whose expansion could capture variables.
+func xafHasUserMacCallP(nd any, bound any) any {
+	return xafHasUserMacCallLoop([]any{nd}, bound)
+}
+
+// t if nd contains (anywhere, including inside quotes) a compiler-internal __xa*/__xam* symbol.
+func xafHasInternalSymLoop(stk any) any {
+	if (stk == nil) {
+		return nil
+	} else {
+		nd := alHead(stk)
+		rem := alTail(stk)
+		k := alAt(nd, 0)
+		if alEq(k, alSym("atom")) {
+			low := alAt(nd, 2)
+			if (alTruthy(xafIsSymNode(nd)) && (alLen(low) >= 4) && alTruthy(stringEqAt(low, 0, "__xa"))) {
+				return true
+			} else {
+				return xafHasInternalSymLoop(rem)
+			}
+		} else if alEq(k, alSym("quote")) {
+			return xafHasInternalSymLoop(alCons(xafItemNode(alAt(nd, 2)), rem))
+		} else if (alEq(k, alSym("list")) || alEq(k, alSym("vec"))) {
+			return xafHasInternalSymLoop(xafPushItemNodes(alAt(nd, 1), rem))
+		} else if alEq(k, alSym("dot")) {
+			return xafHasInternalSymLoop(alCons(xafItemNode(alAt(nd, 2)), xafPushItemNodes(alAt(nd, 1), rem)))
+		} else {
+			return xafHasInternalSymLoop(rem)
+		}
+	}
+}
+
+// Check whether any item in a list references compiler-internal `__xa*` symbols.
+func xafItemsHaveInternalSymP(items any) any {
+	return xafHasInternalSymLoop(xafPushItemNodes(items, nil))
+}
+
+// Test whether any item in a list references a given symbol in evaluated position.
+func xafItemsMentionSym(items any, target any) any {
+	if (items == nil) {
+		return nil
+	} else if alTruthy(xafMentionsSym(xafItemNode(alHead(items)), target)) {
+		return true
+	} else {
+		return xafItemsMentionSym(alTail(items), target)
+	}
+}
+
+// Check whether a node is an atom or simple quote that cannot have evaluation side effects.
+func xafPureAtomP(nd any) any {
+	k := alAt(nd, 0)
+	if alEq(k, alSym("atom")) {
+		return true
+	} else if alEq(k, alSym("quote")) {
+		return alEqual(alAt(nd, 1), "'")
+	} else if (alEq(k, alSym("list")) && alEqual(xafListHeadLow(nd), "quote")) {
+		return true
+	} else {
+		return nil
+	}
+}
+
+// Verify that all intermediate arguments in a nested call are pure atoms so unwrapping preserves evaluation order.
+func xafAllPureAtomsP(items any) any {
+	if (items == nil) {
+		return true
+	} else if alTruthy(xafPureAtomP(xafItemNode(alHead(items)))) {
+		return xafAllPureAtomsP(alTail(items))
+	} else {
+		return nil
+	}
+}
+
+// Recognize pure constant literals (nil, t, numbers, strings, quoted atoms) safe to deduplicate in guards.
+func xafPureLiteralP(nd any) any {
+	k := alAt(nd, 0)
+	if alEq(k, alSym("atom")) {
+		raw := alAt(nd, 1)
+		low := alAt(nd, 2)
+		return alOr(alEqual(low, "nil"), func() any { return alOr(alEqual(low, "t"), func() any { return alOr(((alLen(raw) > 0) && (alAt(raw, 0) == 34)), func() any { return xafAtomIsNumP(raw) }) }) })
+	} else if alEq(k, alSym("quote")) {
+		return (alEqual(alAt(nd, 1), "'") && alEq(alAt(xafItemNode(alAt(nd, 2)), 0), alSym("atom")))
+	} else if (alEq(k, alSym("list")) && alEqual(xafListHeadLow(nd), "quote") && (xafListLen(alAt(nd, 1)) == 2)) {
+		return alEq(alAt(xafItemNode(alHead(alTail(alAt(nd, 1)))), 0), alSym("atom"))
+	} else {
+		return nil
+	}
+}
+
+// Recursively compare two item lists for structural AST equality ignoring comments and spans.
+func xafNodeStructEqList(xs any, ys any) any {
+	if ((xs == nil) && (ys == nil)) {
+		return true
+	} else if ((xs == nil) || (ys == nil)) {
+		return nil
+	} else if alTruthy(xafNodeStructEq(xafItemNode(alHead(xs)), xafItemNode(alHead(ys)))) {
+		return xafNodeStructEqList(alTail(xs), alTail(ys))
+	} else {
+		return nil
+	}
+}
+
+// Compare two CST nodes for canonical structural equality (using lowercased symbol keys).
+func xafNodeStructEq(a any, b any) any {
+	ka := alAt(a, 0)
+	kb := alAt(b, 0)
+	if (!(alEq(ka, kb))) {
+		return nil
+	} else if alEq(ka, alSym("atom")) {
+		return alEqual(alAt(a, 2), alAt(b, 2))
+	} else if alEq(ka, alSym("quote")) {
+		return alAnd(alEqual(alAt(a, 1), alAt(b, 1)), func() any { return xafNodeStructEq(xafItemNode(alAt(a, 2)), xafItemNode(alAt(b, 2))) })
+	} else if (alEq(ka, alSym("list")) || alEq(ka, alSym("vec"))) {
+		return xafNodeStructEqList(alAt(a, 1), alAt(b, 1))
+	} else if alEq(ka, alSym("dot")) {
+		return alAnd(xafNodeStructEqList(alAt(a, 1), alAt(b, 1)), func() any { return xafNodeStructEq(xafItemNode(alAt(a, 2)), xafItemNode(alAt(b, 2))) })
+	} else {
+		return nil
+	}
+}
+
+// Extract the bound variable name from either a plain `x` or typed `(x Type)` binding LHS.
+func xafBndLhsSym(bndNd any) any {
+	if (alEq(alAt(bndNd, 0), alSym("list")) && (xafListLen(alAt(bndNd, 1)) == 2)) {
+		lhs := xafItemNode(alHead(alAt(bndNd, 1)))
+		if alTruthy(xafIsSymNode(lhs)) {
+			return alAt(lhs, 2)
+		} else if (alEq(alAt(lhs, 0), alSym("list")) && pairp(alAt(lhs, 1)) && alTruthy(xafIsSymNode(xafItemNode(alHead(alAt(lhs, 1)))))) {
+			return alAt(xafItemNode(alHead(alAt(lhs, 1))), 2)
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Extract the bound variable name only when the binding LHS is an untyped plain symbol.
+func xafBndPlainSym(bndNd any) any {
+	if (alEq(alAt(bndNd, 0), alSym("list")) && (xafListLen(alAt(bndNd, 1)) == 2)) {
+		lhs := xafItemNode(alHead(alAt(bndNd, 1)))
+		if alTruthy(xafIsSymNode(lhs)) {
+			return alAt(lhs, 2)
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Return the RHS expression item of a two-element `(lhs rhs)` let-binding node.
+func xafBndRhsItem(bndNd any) any {
+	return alHead(alTail(alAt(bndNd, 1)))
+}
+
+// Verify that a let-binding node is a well-formed 2-element list with a recognizable LHS symbol.
+func xafBndValidP(bndNd any) any {
+	return (alEq(alAt(bndNd, 0), alSym("list")) && (xafListLen(alAt(bndNd, 1)) == 2) && (!(xafBndLhsSym(bndNd) == nil)))
+}
+
+// Ensure every binding in a let/let* header is well-formed before attempting flattening.
+func xafAllBndsValidP(bitems any) any {
+	if (bitems == nil) {
+		return true
+	} else if alTruthy(xafBndValidP(xafItemNode(alHead(bitems)))) {
+		return xafAllBndsValidP(alTail(bitems))
+	} else {
+		return nil
+	}
+}
+
+// Walk parallel `let` bindings checking that no RHS mentions an earlier binder in the same header.
+func xafParLetSeqSafeLoop(bitems any, seen any) any {
+	if (bitems == nil) {
+		return true
+	} else {
+		bnd := xafItemNode(alHead(bitems))
+		nm := xafBndLhsSym(bnd)
+		rhs := xafItemNode(xafBndRhsItem(bnd))
+		if alTruthy(xafMentionsAny(rhs, seen)) {
+			return nil
+		} else {
+			return xafParLetSeqSafeLoop(alTail(bitems), func() any { if (nm == nil) { return seen }; return alPut(seen, nm, true) }())
+		}
+	}
+}
+
+// Decide whether a parallel `let` can be safely converted to sequential `let*` without changing scoping.
+func xafParLetSeqSafeP(bitems any) any {
+	if ((bitems == nil) || (alTail(bitems) == nil)) {
+		return true
+	} else {
+		return xafParLetSeqSafeLoop(bitems, map[any]any{})
+	}
+}
+
+// Distinguish effect capability markers (`!io`, `!fs`, etc.) from linear/unique `!Type` annotations.
+func xafCapSymP(s any) any {
+	return (alEqual(s, "!io") || alEqual(s, "!fs") || alEqual(s, "!fs-ro") || alEqual(s, "!fs-rw") || alEqual(s, "!net") || alEqual(s, "!exec") || alEqual(s, "!actors") || alEqual(s, "!jit") || alEqual(s, "!try") || alEqual(s, "!dyn") || alEqual(s, "!pure"))
+}
+
+// Search a type annotation AST for any non-capability `!Type` unique-ownership marker.
+func xafNodeHasBangTypeLoop(stk any) any {
+	if (stk == nil) {
+		return nil
+	} else {
+		nd := alHead(stk)
+		rem := alTail(stk)
+		k := alAt(nd, 0)
+		if alTruthy(xafIsSymNode(nd)) {
+			s := alAt(nd, 2)
+			if ((alLen(s) > 1) && (alAt(s, 0) == 33) && (!alTruthy(xafCapSymP(s)))) {
+				return true
+			} else {
+				return xafNodeHasBangTypeLoop(rem)
+			}
+		} else if alEq(k, alSym("list")) {
+			return xafNodeHasBangTypeLoop(xafPushItemNodes(alAt(nd, 1), rem))
+		} else {
+			return xafNodeHasBangTypeLoop(rem)
+		}
+	}
+}
+
+// Detect `!Type` annotations or `import` forms in a file to conservatively disable unsafe unwrapping.
+func xafItemsHaveUqOrImpLoop(stk any) any {
+	if (stk == nil) {
+		return nil
+	} else {
+		nd := alHead(stk)
+		rem := alTail(stk)
+		k := alAt(nd, 0)
+		if alTruthy(xafIsSymNode(nd)) {
+			s := alAt(nd, 2)
+			if ((alLen(s) > 1) && (alAt(s, 0) == 33) && (!alTruthy(xafCapSymP(s)))) {
+				return true
+			} else {
+				return xafItemsHaveUqOrImpLoop(rem)
+			}
+		} else if alEq(k, alSym("list")) {
+			items := alAt(nd, 1)
+			if (pairp(items) && alEqual(xafSymLow(xafItemNode(alHead(items))), "import")) {
+				return true
+			} else {
+				return xafItemsHaveUqOrImpLoop(xafPushItemNodes(items, rem))
+			}
+		} else {
+			return xafItemsHaveUqOrImpLoop(rem)
+		}
+	}
+}
+
+// Check whether a typed binding or parameter carries a unique `!Type` annotation.
+func xafLhsIsUniqP(lhsNd any) any {
+	return alAnd(alEq(alAt(lhsNd, 0), alSym("list")), func() any { return alAnd(pairp(alAt(lhsNd, 1)), func() any { return alAnd(pairp(alTail(alAt(lhsNd, 1))), func() any { return xafNodeHasBangTypeLoop([]any{xafItemNode(alHead(alTail(alAt(lhsNd, 1))))}) }) }) })
+}
+
+// Record function/lambda/bind parameter names (tagging unique `!Type` params) in the lexical scope map.
+func xafBindParamsMap(pitems any, bmap any) any {
+	if (pitems == nil) {
+		return bmap
+	} else {
+		pn := xafItemNode(alHead(pitems))
+		nm := func() any {
+	if alTruthy(xafIsSymNode(pn)) {
+		return alAt(pn, 2)
+	} else if (alEq(alAt(pn, 0), alSym("list")) && pairp(alAt(pn, 1)) && alTruthy(xafIsSymNode(xafItemNode(alHead(alAt(pn, 1)))))) {
+		return alAt(xafItemNode(alHead(alAt(pn, 1))), 2)
+	} else {
+		return nil
+	}
+}()
+		tag := func() any { if alTruthy(xafLhsIsUniqP(pn)) { return alSym("uniq") }; return true }()
+		return xafBindParamsMap(alTail(pitems), func() any { if (nm == nil) { return bmap }; return alPut(bmap, nm, tag) }())
+	}
+}
+
+// Record let-binding LHS names (tagging unique `!Type` bindings) in the lexical scope map.
+func xafBindLetBndsMap(bitems any, bmap any) any {
+	if (bitems == nil) {
+		return bmap
+	} else {
+		bnd := xafItemNode(alHead(bitems))
+		nm := xafBndLhsSym(bnd)
+		if (nm == nil) {
+			return xafBindLetBndsMap(alTail(bitems), bmap)
+		} else {
+			lhsNd := xafItemNode(alHead(alAt(bnd, 1)))
+			tag := func() any { if alTruthy(xafLhsIsUniqP(lhsNd)) { return alSym("uniq") }; return true }()
+			return xafBindLetBndsMap(alTail(bitems), alPut(bmap, nm, tag))
+		}
+	}
+}
+
+// Record let-binding LHS names as shadowed in the lexical scope map.
+func xafBindBndsMap(bitems any, bmap any) any {
+	if (bitems == nil) {
+		return bmap
+	} else {
+		nm := xafBndLhsSym(xafItemNode(alHead(bitems)))
+		return xafBindBndsMap(alTail(bitems), func() any { if (nm == nil) { return bmap }; return alPut(bmap, nm, true) }())
+	}
+}
+
+// Filter blank-line entries out of trivia lists, retaining only actual comment entries.
+func xafStripBlankTriv(triv any, acc any) any {
+	if (triv == nil) {
+		return reverse(acc)
+	} else if alEq(alHead(alHead(triv)), alSym("cmt")) {
+		return xafStripBlankTriv(alTail(triv), alCons(alHead(triv), acc))
+	} else {
+		return xafStripBlankTriv(alTail(triv), acc)
+	}
+}
+
+// Attach relocated comments to the front of a CST item's leading trivia so comments survive rewrites.
+func xafPrependTrivToItem(extra any, it any) any {
+	if (extra == nil) {
+		return it
+	} else {
+		return xafMkItem(xafAppend(extra, xafItemTriv(it)), xafItemNode(it), xafItemEol(it))
+	}
+}
+
+// Collect both leading and EOL comments from an absorbed wrapper item for lossless relocation.
+func xafItemExtraCmts(it any) any {
+	lead := xafStripBlankTriv(xafItemTriv(it), nil)
+	eol := xafItemEol(it)
+	if (alLen(eol) > 0) {
+		return xafAppend(lead, []any{alCons(alSym("cmt"), eol)})
+	} else {
+		return lead
+	}
+}
+
+// Create a synthetic symbol CST item with no trivia for newly synthesized form heads.
+func xafMkSymItem(name any) any {
+	return xafMkItem(nil, []any{alSym("atom"), name, stringDowncase(name), -1, -1, -1, true}, "")
+}
+
+// Create a synthetic list CST node (start=-1) that will be formatted by the emitter.
+func xafMkListNode(items any, trail any) any {
+	return []any{alSym("list"), items, trail, -1, -1, -1}
+}
+
+// Split a non-empty list into its leading prefix elements and its final element.
+func xafSplitLastLoop(xs any, acc any) (any, any) {
+	if (alTail(xs) == nil) {
+		return reverse(acc), alHead(xs)
+	} else {
+		return xafSplitLastLoop(alTail(xs), alCons(alHead(xs), acc))
+	}
+}
+
+// Check whether a CST item carries any leading or end-of-line comments.
+func xafItemHasCmtsP(it any) any {
+	return ((!(xafStripBlankTriv(xafItemTriv(it), nil) == nil)) || (alLen(xafItemEol(it)) > 0))
+}
+
+// Check whether any item in a list carries comments that would be lost or reordered by a rewrite.
+func xafItemsHaveCmtsP(items any) any {
+	if (items == nil) {
+		return nil
+	} else if alTruthy(xafItemHasCmtsP(alHead(items))) {
+		return true
+	} else {
+		return xafItemsHaveCmtsP(alTail(items))
+	}
+}
+
+// Match call (fn a1 ... ak target) or nested pure-arg (fn1 a... (fn2 b... target))
+// where target does not occur in intermediate args and comments will not be dropped/reordered.
+// Returns (values t step-pairs-list) in execution order, or (values nil nil).
+func xafMatchThreadStep(nd any, target any, allowUnwrap any, bound any) (any, any) {
+	if ((!(alEq(alAt(nd, 0), alSym("list")))) || (!(xafStripBlankTriv(alAt(nd, 2), nil) == nil))) {
+		return nil, nil
+	} else {
+		items := alAt(nd, 1)
+		if ((items == nil) || (alTail(items) == nil)) {
+			return nil, nil
+		} else {
+			hdIt := alHead(items)
+			hdNd := xafItemNode(hdIt)
+			hn := xafSymLow(hdNd)
+			if ((hn == nil) || alEqual(hn, target) || alTruthy(xafThreadBadHeadP(hn)) || alTruthy(xafIsUserMacP(hn, bound)) || alTruthy(xafHasKwArgP(alTail(items))) || alTruthy(xafItemHasCmtsP(hdIt))) {
+				return nil, nil
+			} else {
+				mid, lastIt := xafSplitLastLoop(alTail(items), nil)
+				lastNd := xafItemNode(lastIt)
+				if (alTruthy(xafItemsMentionSym(mid, target)) || alTruthy(xafItemHasCmtsP(lastIt))) {
+					return nil, nil
+				} else if (alTruthy(xafIsSymNode(lastNd)) && alEqual(alAt(lastNd, 2), target)) {
+					stepNd := func() any { if (mid == nil) { return hdNd }; return xafMkListNode(alCons(xafMkItem(nil, hdNd, ""), mid), nil) }()
+					return true, []any{alCons(nil, stepNd)}
+				} else if (alTruthy(allowUnwrap) && (!(alEqual(hn, "f64-vec-axpy"))) && alEq(alAt(lastNd, 0), alSym("list")) && alTruthy(xafAllPureAtomsP(mid)) && (!alTruthy(xafItemsHaveCmtsP(mid)))) {
+					ok, innerPairs := xafMatchThreadStep(lastNd, target, allowUnwrap, bound)
+					if (ok == nil) {
+						return nil, nil
+					} else {
+						stepNd := func() any { if (mid == nil) { return hdNd }; return xafMkListNode(alCons(xafMkItem(nil, hdNd, ""), mid), nil) }()
+						return true, xafAppend(innerPairs, []any{alCons(nil, stepNd)})
+					}
+				} else {
+					return nil, nil
+				}
+			}
+		}
+	}
+}
+
+// Convert matched thread-step nodes into CST items, attaching absorbed leading and EOL comments.
+func xafPairsToStepItems(pairs any, leadCmts any, tailEol any, firstp any, acc any) any {
+	if (pairs == nil) {
+		return reverse(acc)
+	} else {
+		p := alHead(pairs)
+		extra := alHead(p)
+		nd := alTail(p)
+		triv := func() any { if alTruthy(firstp) { return xafAppend(leadCmts, extra) }; return extra }()
+		eol := func() any { if (alTail(pairs) == nil) { return tailEol }; return "" }()
+		it := xafMkItem(triv, nd, eol)
+		return xafPairsToStepItems(alTail(pairs), leadCmts, tailEol, nil, alCons(it, acc))
+	}
+}
+
+// Walk bindings backwards from body to find longest sound thread-last suffix.
+// rbitems: reversed list of binding items (b_N, b_{N-1}, ...)
+// cur-step-items: accumulated step items (in forward order)
+// absorbed: number of bindings absorbed so far
+// Returns (values prefix-bitems-rev init-item steps-items absorbed-cnt)
+func xafThreadSuffixLoop(rbitems any, curVar any, curStepItems any, absorbed any, allowUnwrap any, bound any) (any, any, any, any) {
+	if (rbitems == nil) {
+		return nil, nil, curStepItems, absorbed
+	} else {
+		bi := alHead(rbitems)
+		bnd := xafItemNode(bi)
+		vnm := xafBndPlainSym(bnd)
+		if ((vnm == nil) || (!(alEqual(vnm, curVar)))) {
+			return rbitems, nil, curStepItems, absorbed
+		} else {
+			lhsIt := alHead(alAt(bnd, 1))
+			rhsIt := xafBndRhsItem(bnd)
+			rhsNd := xafItemNode(rhsIt)
+			remRb := alTail(rbitems)
+			bPre := xafAppend(xafStripBlankTriv(xafItemTriv(bi), nil), xafItemExtraCmts(lhsIt))
+			bPost := xafAppend(xafStripBlankTriv(alAt(bnd, 2), nil), func() any { if (alLen(xafItemEol(bi)) > 0) { return []any{alCons(alSym("cmt"), xafItemEol(bi))} }; return nil }())
+			stepsPost := func() any { if (pairp(curStepItems) && (!(bPost == nil))) { return alCons(xafPrependTrivToItem(bPost, alHead(curStepItems)), alTail(curStepItems)) }; return curStepItems }()
+			if (remRb == nil) {
+				return nil, xafPrependTrivToItem(bPre, rhsIt), stepsPost, alWrap((absorbed + 1))
+			} else {
+				prevBnd := xafItemNode(alHead(remRb))
+				prevVar := xafBndPlainSym(prevBnd)
+				if (prevVar == nil) {
+					return remRb, xafPrependTrivToItem(bPre, rhsIt), stepsPost, alWrap((absorbed + 1))
+				} else {
+					ok, stPairs := xafMatchThreadStep(rhsNd, prevVar, allowUnwrap, bound)
+					if ((ok == nil) || ((!(alEqual(prevVar, curVar))) && alTruthy(xafItemsMentionSym(stepsPost, prevVar)))) {
+						return remRb, xafPrependTrivToItem(bPre, rhsIt), stepsPost, alWrap((absorbed + 1))
+					} else {
+						lead := xafAppend(bPre, xafStripBlankTriv(xafItemTriv(rhsIt), nil))
+						newIts := xafPairsToStepItems(stPairs, lead, xafItemEol(rhsIt), true, nil)
+						return xafThreadSuffixLoop(remRb, prevVar, xafAppend(newIts, stepsPost), alWrap((absorbed + 1)), allowUnwrap, bound)
+					}
+				}
+			}
+		}
+	}
+}
+
+// Verify that peeling an initial call leaves a non-unique leaf symbol without reordering side effects or comments.
+func xafPeelLeafSafeSymP(nd any, bound any) any {
+	if alTruthy(xafIsSymNode(nd)) {
+		return (!(alEq(alGet(bound, alAt(nd, 2)), alSym("uniq"))))
+	} else if (alEq(alAt(nd, 0), alSym("list")) && (xafStripBlankTriv(alAt(nd, 2), nil) == nil) && pairp(alAt(nd, 1)) && pairp(alTail(alAt(nd, 1)))) {
+		items := alAt(nd, 1)
+		hdIt := alHead(items)
+		hn := xafSymLow(xafItemNode(hdIt))
+		if ((hn == nil) || alEqual(hn, "f64-vec-axpy") || alTruthy(xafThreadBadHeadP(hn)) || alTruthy(xafIsUserMacP(hn, bound)) || alTruthy(xafHasKwArgP(alTail(items))) || alTruthy(xafItemHasCmtsP(hdIt))) {
+			return nil
+		} else {
+			mid, lastIt := xafSplitLastLoop(alTail(items), nil)
+			return alAnd(xafAllPureAtomsP(mid), func() any { return alAnd((!alTruthy(xafItemsHaveCmtsP(mid))), func() any { return alAnd((!alTruthy(xafItemHasCmtsP(lastIt))), func() any { return xafPeelLeafSafeSymP(xafItemNode(lastIt), bound) }) }) })
+		}
+	} else {
+		return nil
+	}
+}
+
+// Optionally peel init-item = (fn a1 ... ak init0) -> init0 + (fn a1 ... ak)
+// recursively while evaluation order, comment order, and !T uniqueness are 100% preserved.
+func xafMaybePeelInit(initIt any, steps any, bound any, allowNested any) (any, any) {
+	nd := xafItemNode(initIt)
+	if ((!(alEq(alAt(nd, 0), alSym("list")))) || (!(xafStripBlankTriv(alAt(nd, 2), nil) == nil))) {
+		return initIt, steps
+	} else {
+		items := alAt(nd, 1)
+		if ((items == nil) || (alTail(items) == nil)) {
+			return initIt, steps
+		} else {
+			hdIt := alHead(items)
+			hdNd := xafItemNode(hdIt)
+			hn := xafSymLow(hdNd)
+			if ((hn == nil) || alEqual(hn, "f64-vec-axpy") || alTruthy(xafThreadBadHeadP(hn)) || alTruthy(xafIsUserMacP(hn, bound)) || alTruthy(xafHasKwArgP(alTail(items))) || alTruthy(xafItemHasCmtsP(hdIt))) {
+				return initIt, steps
+			} else {
+				mid, lastIt := xafSplitLastLoop(alTail(items), nil)
+				lastNd := xafItemNode(lastIt)
+				okSym := alAnd(xafIsSymNode(lastNd), func() any { return (!(alEq(alGet(bound, alAt(lastNd, 2)), alSym("uniq")))) })
+				okNest := alAnd(allowNested, func() any { return alAnd(alEq(alAt(lastNd, 0), alSym("list")), func() any { return alAnd(xafAllPureAtomsP(mid), func() any { return xafPeelLeafSafeSymP(lastNd, bound) }) }) })
+				if ((alTruthy(okSym) || alTruthy(okNest)) && (!alTruthy(xafItemHasCmtsP(lastIt))) && (!alTruthy(xafItemsHaveCmtsP(mid)))) {
+					initCmts := xafStripBlankTriv(xafItemTriv(initIt), nil)
+					stNd := func() any { if (mid == nil) { return hdNd }; return xafMkListNode(alCons(xafMkItem(nil, hdNd, ""), mid), nil) }()
+					stIt := xafMkItem(nil, stNd, xafItemEol(initIt))
+					newInit := xafMkItem(initCmts, lastNd, "")
+					return xafMaybePeelInit(newInit, alCons(stIt, steps), bound, allowNested)
+				} else {
+					return initIt, steps
+				}
+			}
+		}
+	}
+}
+
+// Match body against last-var: either a normal call (fn ... last-var) OR an existing (->> init s1 ...)
+// where init is last-var (or matches last-var) and last-var does not occur in s1...
+func xafMatchThreadBody(bodyIt any, lastVar any, allowUnwrap any, bound any) (any, any, any) {
+	bnd := xafItemNode(bodyIt)
+	if (alEqual(xafListHeadLow(bnd), "->>") && pairp(alTail(alAt(bnd, 1))) && (!(alTruthy(xafItemHasCmtsP(alHead(alAt(bnd, 1))))))) {
+		args := alTail(alAt(bnd, 1))
+		initIt := alHead(args)
+		initNd := xafItemNode(initIt)
+		steps := alTail(args)
+		blead := xafStripBlankTriv(xafItemTriv(bodyIt), nil)
+		beol := func() any { if (alLen(xafItemEol(bodyIt)) > 0) { return []any{alCons(alSym("cmt"), xafItemEol(bodyIt))} }; return nil }()
+		btr := xafAppend(xafStripBlankTriv(alAt(bnd, 2), nil), beol)
+		if alTruthy(xafItemsMentionSym(steps, lastVar)) {
+			return nil, nil, nil
+		} else if (alTruthy(xafIsSymNode(initNd)) && alEqual(alAt(initNd, 2), lastVar) && pairp(steps)) {
+			icmts := xafAppend(blead, xafItemExtraCmts(initIt))
+			steps2 := alCons(xafPrependTrivToItem(icmts, alHead(steps)), alTail(steps))
+			return true, steps2, btr
+		} else {
+			ok, bpairs := xafMatchThreadStep(initNd, lastVar, allowUnwrap, bound)
+			if (ok == nil) {
+				return nil, nil, nil
+			} else {
+				ilead := xafAppend(blead, xafStripBlankTriv(xafItemTriv(initIt), nil))
+				psteps := xafPairsToStepItems(bpairs, ilead, xafItemEol(initIt), true, nil)
+				return true, xafAppend(psteps, steps), btr
+			}
+		}
+	} else {
+		ok, bpairs := xafMatchThreadStep(bnd, lastVar, allowUnwrap, bound)
+		if (ok == nil) {
+			return nil, nil, nil
+		} else {
+			blead := xafStripBlankTriv(xafItemTriv(bodyIt), nil)
+			firstSteps := xafPairsToStepItems(bpairs, blead, xafItemEol(bodyIt), true, nil)
+			return true, firstSteps, nil
+		}
+	}
+}
+
+// Try turning suffix of (let* bnds-it body-it) into (->> ...)
+// Requires >= 2 chained bindings (i.e. >= 3 expressions) so trivial 1-let stays readable.
+func xafTryThreadLetstar(hdIt any, bndsIt any, bodyIt any, trail any, bound any) (any, any) {
+	if alHas(bound, "->>") {
+		return nil, nil
+	} else {
+		bndsNd := xafItemNode(bndsIt)
+		bitems := alAt(bndsNd, 1)
+		allowUnwrap := (alGet(bound, "__xaf_uq_file__") == nil)
+		if ((bitems == nil) || (alTail(bitems) == nil)) {
+			return nil, nil
+		} else {
+			rbitems := reverse(bitems)
+			lastBnd := xafItemNode(alHead(rbitems))
+			lastVar := xafBndPlainSym(lastBnd)
+			if (lastVar == nil) {
+				return nil, nil
+			} else {
+				ok, firstSteps0, btrail := xafMatchThreadBody(bodyIt, lastVar, allowUnwrap, bound)
+				if (ok == nil) {
+					return nil, nil
+				} else {
+					bAfter := xafAppend(xafStripBlankTriv(alAt(bndsNd, 2), nil), func() any { if (alLen(xafItemEol(bndsIt)) > 0) { return []any{alCons(alSym("cmt"), xafItemEol(bndsIt))} }; return nil }())
+					firstSteps := func() any { if (pairp(firstSteps0) && (!(bAfter == nil))) { return alCons(xafPrependTrivToItem(bAfter, alHead(firstSteps0)), alTail(firstSteps0)) }; return firstSteps0 }()
+					remRb, initIt, steps, absorbed := xafThreadSuffixLoop(rbitems, lastVar, firstSteps, 0, allowUnwrap, bound)
+					if (absorbed < 2) {
+						return nil, nil
+					} else {
+						hdCmts := xafAppend(xafItemExtraCmts(hdIt), xafStripBlankTriv(xafItemTriv(bndsIt), nil))
+						pfx := reverse(remRb)
+						initBound := xafBindLetBndsMap(pfx, bound)
+						if (alHas(initBound, "->>") || ((!(pfx == nil)) && (!(alTail(pfx) == nil)) && alHas(bound, "let*"))) {
+							return nil, nil
+						} else {
+							init2, steps2 := xafMaybePeelInit(initIt, steps, initBound, allowUnwrap)
+							init3 := func() any { if ((pfx == nil) && (!(hdCmts == nil))) { return xafPrependTrivToItem(hdCmts, init2) }; return init2 }()
+							thNd := xafMkListNode(alCons(xafMkSymItem("->>"), alCons(init3, steps2)), xafAppend(btrail, trail))
+							if (pfx == nil) {
+								return true, thNd
+							} else {
+								hdSym := func() any { if (alTail(pfx) == nil) { return "let" }; return "let*" }()
+								pfx2 := func() any { if (hdCmts == nil) { return pfx }; return alCons(xafPrependTrivToItem(hdCmts, alHead(pfx)), alTail(pfx)) }()
+								return true, xafMkListNode([]any{xafMkSymItem(hdSym), xafMkItem(nil, xafMkListNode(pfx2, nil), ""), xafMkItem(nil, thNd, "")}, nil)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// Transform A: Flatten nested (let ...) / (let* ...) into a single (let* ...)
+// Preserves every comment in exact source order!
+func xafFlattenLetLoop(curNd any, accBnds any, accTrail any, anyMerged any) (any, any) {
+	items := alAt(curNd, 1)
+	hdIt := alHead(items)
+	hn := xafSymLow(xafItemNode(hdIt))
+	bndsIt := alHead(alTail(items))
+	bndsNd := xafItemNode(bndsIt)
+	body := alTail(alTail(items))
+	curTrail := xafStripBlankTriv(alAt(curNd, 2), nil)
+	if ((!(alEq(alAt(bndsNd, 0), alSym("list")))) || (body == nil) || (!(alTruthy(xafAllBndsValidP(alAt(bndsNd, 1)))))) {
+		return nil, curNd
+	} else {
+		bitems := alAt(bndsNd, 1)
+		isLet := alEqual(hn, "let")
+		seqOk := func() any { if alTruthy(isLet) { return xafParLetSeqSafeP(bitems) }; return true }()
+		if ((anyMerged == nil) && (!alTruthy(seqOk))) {
+			return nil, curNd
+		} else {
+			preBnds := xafAppend(xafItemExtraCmts(hdIt), xafStripBlankTriv(xafItemTriv(bndsIt), nil))
+			bitems2 := func() any { if (pairp(bitems) && (!(preBnds == nil))) { return alCons(xafPrependTrivToItem(preBnds, alHead(bitems)), alTail(bitems)) }; return bitems }()
+			nacc := xafAppend(accBnds, bitems2)
+			afterBnds0 := xafAppend(func() any { if (bitems == nil) { return preBnds }; return nil }(), xafStripBlankTriv(alAt(bndsNd, 2), nil))
+			afterBnds := func() any { if (alLen(xafItemEol(bndsIt)) > 0) { return xafAppend(afterBnds0, []any{alCons(alSym("cmt"), xafItemEol(bndsIt))}) }; return afterBnds0 }()
+			ntrail := xafAppend(curTrail, accTrail)
+			if (alTail(body) == nil) {
+				b0It := alHead(body)
+				b0Nd := xafItemNode(b0It)
+				b0Hn := xafListHeadLow(b0Nd)
+				if ((alEqual(b0Hn, "let") || alEqual(b0Hn, "let*")) && (xafListLen(alAt(b0Nd, 1)) >= 3) && alTruthy(func() any {
+	ib := xafItemNode(alHead(alTail(alAt(b0Nd, 1))))
+	return alAnd(alEq(alAt(ib, 0), alSym("list")), func() any { return alAnd(xafAllBndsValidP(alAt(ib, 1)), func() any { return alOr(alEqual(b0Hn, "let*"), func() any { return xafParLetSeqSafeP(alAt(ib, 1)) }) }) })
+}())) {
+					b0Lead := xafAppend(afterBnds, xafStripBlankTriv(xafItemTriv(b0It), nil))
+					b0Eol := func() any { if (alLen(xafItemEol(b0It)) > 0) { return []any{alCons(alSym("cmt"), xafItemEol(b0It))} }; return nil }()
+					iitems := alAt(b0Nd, 1)
+					ihdIt := xafPrependTrivToItem(b0Lead, alHead(iitems))
+					nextNd := xafMkListNode(alCons(ihdIt, alTail(iitems)), alAt(b0Nd, 2))
+					return xafFlattenLetLoop(nextNd, nacc, xafAppend(b0Eol, ntrail), true)
+				} else if alTruthy(anyMerged) {
+					body2 := func() any { if (afterBnds == nil) { return body }; return alCons(xafPrependTrivToItem(afterBnds, alHead(body)), alTail(body)) }()
+					return true, xafMkListNode(alCons(xafMkSymItem("let*"), alCons(xafMkItem(nil, xafMkListNode(nacc, nil), ""), body2)), ntrail)
+				} else {
+					return nil, curNd
+				}
+			} else if alTruthy(anyMerged) {
+				body2 := func() any { if (afterBnds == nil) { return body }; return alCons(xafPrependTrivToItem(afterBnds, alHead(body)), alTail(body)) }()
+				return true, xafMkListNode(alCons(xafMkSymItem("let*"), alCons(xafMkItem(nil, xafMkListNode(nacc, nil), ""), body2)), ntrail)
+			} else {
+				return nil, curNd
+			}
+		}
+	}
+}
+
+// Transform C: Nested else-if chains -> (cond ...)
+// Reject `t`/`else`/`otherwise` as `if` tests when building `cond` so default clauses aren't misread.
+func xafCondTestSafeP(tstNd any) any {
+	low := xafSymLow(tstNd)
+	return (!(alEqual(low, "t") || alEqual(low, "else") || alEqual(low, "otherwise")))
+}
+
+// Flatten a right-nested chain of 3-arg `if` forms (and trailing `cond`) into `cond` clauses while preserving comments.
+func xafCollectElseifLoop(curNd any, accCls any, accTrail any) any {
+	hn := xafListHeadLow(curNd)
+	if (alEqual(hn, "if") && (xafListLen(alAt(curNd, 1)) == 4)) {
+		items := alAt(curNd, 1)
+		hdIt := alHead(items)
+		tstIt := alHead(alTail(items))
+		thnIt := nth(2, items)
+		elsIt := nth(3, items)
+		if (!alTruthy(xafCondTestSafeP(xafItemNode(tstIt)))) {
+			return alValues(reverse(accCls), xafMkItem(nil, curNd, ""), accTrail)
+		} else {
+			clLead := xafAppend(xafItemExtraCmts(hdIt), xafStripBlankTriv(xafItemTriv(tstIt), nil))
+			clNd := xafMkListNode([]any{xafMkItem(nil, xafItemNode(tstIt), xafItemEol(tstIt)), thnIt}, nil)
+			clIt := xafMkItem(clLead, clNd, "")
+			elsCmts := xafStripBlankTriv(xafItemTriv(elsIt), nil)
+			elsEol := func() any { if (alLen(xafItemEol(elsIt)) > 0) { return []any{alCons(alSym("cmt"), xafItemEol(elsIt))} }; return nil }()
+			elsNd := xafItemNode(elsIt)
+			curTr := xafStripBlankTriv(alAt(curNd, 2), nil)
+			ntrail := xafAppend(curTr, accTrail)
+			if (alEqual(xafListHeadLow(elsNd), "if") && (xafListLen(alAt(elsNd, 1)) == 4) && alTruthy(xafCondTestSafeP(xafItemNode(alHead(alTail(alAt(elsNd, 1))))))) {
+				eitems := alAt(elsNd, 1)
+				ehd := xafPrependTrivToItem(elsCmts, alHead(eitems))
+				nxt := xafMkListNode(alCons(ehd, alTail(eitems)), alAt(elsNd, 2))
+				return xafCollectElseifLoop(nxt, alCons(clIt, accCls), xafAppend(elsEol, ntrail))
+			} else if (alEqual(xafListHeadLow(elsNd), "cond") && pairp(alTail(alAt(elsNd, 1)))) {
+				icls := alTail(alAt(elsNd, 1))
+				ihdCmts := xafAppend(elsCmts, xafItemExtraCmts(alHead(alAt(elsNd, 1))))
+				icls2 := func() any { if (ihdCmts == nil) { return icls }; return alCons(xafPrependTrivToItem(ihdCmts, alHead(icls)), alTail(icls)) }()
+				allCls := xafAppend(reverse(alCons(clIt, accCls)), icls2)
+				innerTr := xafStripBlankTriv(alAt(elsNd, 2), nil)
+				return alValues(allCls, nil, xafAppend(innerTr, xafAppend(elsEol, ntrail)))
+			} else {
+				return alValues(reverse(alCons(clIt, accCls)), elsIt, ntrail)
+			}
+		}
+	} else {
+		return alValues(reverse(accCls), xafMkItem(nil, curNd, ""), accTrail)
+	}
+}
+
+// Transform C: rewrite nested else-if chains into `(cond ...)` when `t` and `cond` are unshadowed.
+func xafTryElseifToCond(nd any, bound any) (any, any) {
+	if (alHas(bound, "t") || alHas(bound, "cond")) {
+		return nil, nd
+	} else {
+		items := alAt(nd, 1)
+		if (!(xafListLen(items) == 4)) {
+			return nil, nd
+		} else {
+			elsNd := xafItemNode(nth(3, items))
+			ehn := xafListHeadLow(elsNd)
+			if ((alEqual(ehn, "if") && (xafListLen(alAt(elsNd, 1)) == 4)) || (alEqual(ehn, "cond") && pairp(alTail(alAt(elsNd, 1))))) {
+				cls, lastEls, trail := xafCollectElseifLoop(nd, nil, nil)
+				if ((cls == nil) || ((!(lastEls == nil)) && (alTail(cls) == nil))) {
+					return nil, nd
+				} else {
+					allCls := func() any {
+	if (lastEls == nil) {
+		return cls
+	} else {
+		tCl := xafMkItem(xafStripBlankTriv(xafItemTriv(lastEls), nil), xafMkListNode([]any{xafMkSymItem("t"), xafMkItem(nil, xafItemNode(lastEls), xafItemEol(lastEls))}, nil), "")
+		return xafAppend(cls, []any{tCl})
+	}
+}()
+					return true, xafMkListNode(alCons(xafMkSymItem("cond"), allCls), trail)
+				}
+			} else {
+				return nil, nd
+			}
+		}
+	}
+}
+
+// Transform D: (if c1 (if c2 body alt) alt) -> (if (and c1 c2) body alt)
+// Check that an existing `(and ...)` test has no inner wrapper comments blocking argument splicing.
+func xafAndSpliceOkP(nd any) any {
+	if (alEqual(xafListHeadLow(nd), "and") && pairp(alTail(alAt(nd, 1)))) {
+		return ((!(alTruthy(xafItemHasCmtsP(alHead(alAt(nd, 1)))))) && (xafStripBlankTriv(alAt(nd, 2), nil) == nil))
+	} else {
+		return true
+	}
+}
+
+// Extract the operand list of an `(and ...)` node, or wrap a non-`and` test as a singleton list.
+func xafAndParts(nd any) any {
+	if (alEqual(xafListHeadLow(nd), "and") && pairp(alTail(alAt(nd, 1)))) {
+		return alTail(alAt(nd, 1))
+	} else {
+		return []any{xafMkItem(nil, nd, "")}
+	}
+}
+
+// Transform D: collapse `(if c1 (if c2 body alt) alt)` with identical pure-literal `alt` into `(if (and c1 c2) body alt)`.
+func xafTryThenGuard(nd any, bound any) (any, any) {
+	if alHas(bound, "and") {
+		return nil, nd
+	} else {
+		items := alAt(nd, 1)
+		if (!(xafListLen(items) == 4)) {
+			return nil, nd
+		} else {
+			hd1It := alHead(items)
+			tst1It := alHead(alTail(items))
+			thn1It := nth(2, items)
+			els1It := nth(3, items)
+			thn1Nd := xafItemNode(thn1It)
+			els1Nd := xafItemNode(els1It)
+			if (alEqual(xafListHeadLow(thn1Nd), "if") && (xafListLen(alAt(thn1Nd, 1)) == 4) && alTruthy(xafPureLiteralP(els1Nd)) && alTruthy(xafNodeStructEq(els1Nd, xafItemNode(nth(3, alAt(thn1Nd, 1)))))) {
+				titems := alAt(thn1Nd, 1)
+				hd2It := alHead(titems)
+				tst2It := alHead(alTail(titems))
+				bodyIt := nth(2, titems)
+				els2It := nth(3, titems)
+				if (alTruthy(xafItemHasCmtsP(hd1It)) || alTruthy(xafItemHasCmtsP(hd2It)) || (alLen(xafItemEol(tst1It)) > 0) || (alLen(xafItemEol(tst2It)) > 0) || (alLen(xafItemEol(thn1It)) > 0) || alTruthy(xafItemHasCmtsP(els2It)) || (!(xafStripBlankTriv(alAt(thn1Nd, 2), nil) == nil)) || (!alTruthy(xafAndSpliceOkP(xafItemNode(tst1It)))) || (!alTruthy(xafAndSpliceOkP(xafItemNode(tst2It))))) {
+					return nil, nd
+				} else {
+					p1 := xafAndParts(xafItemNode(tst1It))
+					p2 := xafAndParts(xafItemNode(tst2It))
+					andNd := xafMkListNode(alCons(xafMkSymItem("and"), xafAppend(p1, p2)), nil)
+					cmts := xafAppend(xafStripBlankTriv(xafItemTriv(tst1It), nil), xafAppend(xafStripBlankTriv(xafItemTriv(thn1It), nil), xafStripBlankTriv(xafItemTriv(tst2It), nil)))
+					return true, xafMkListNode([]any{xafMkSymItem("if"), xafMkItem(cmts, andNd, ""), bodyIt, els1It}, alAt(nd, 2))
+				}
+			} else {
+				return nil, nd
+			}
+		}
+	}
+}
+
+// Exact match with lib/macros.aln valid-binder-p on lowercased symbol name.
+func xafValidMacroBinderP(low any) any {
+	if (low == nil) {
+		return nil
+	} else {
+		n := alLen(low)
+		if (n == 0) {
+			return nil
+		} else if alEqual(low, "nil") {
+			return nil
+		} else if alEqual(low, "t") {
+			return nil
+		} else if (alAt(low, 0) == 58) {
+			return nil
+		} else if (alAt(low, 0) == 33) {
+			return nil
+		} else if alEqual(low, "&rest") {
+			return nil
+		} else if alEqual(low, "quote") {
+			return nil
+		} else if alEqual(low, "quasiquote") {
+			return nil
+		} else if alEqual(low, "unquote") {
+			return nil
+		} else if alEqual(low, "unquote-splicing") {
+			return nil
+		} else if ((n >= 5) && alEqual(alSub(low, 0, 5), "__xa_")) {
+			return nil
+		} else if ((n >= 6) && alEqual(alSub(low, 0, 6), "__xam_")) {
+			return nil
+		} else if ((n >= 7) && alEqual(alSub(low, 0, 7), "xa-std-")) {
+			return nil
+		} else if (bytesFindByte(low, 0, 47) >= 0) {
+			return nil
+		} else {
+			return true
+		}
+	}
+}
+
+// Check whether a lowercased symbol ends with `#` (auto-gensym suffix syntax).
+func xafHasTrailingHashP(low any) any {
+	if (low == nil) {
+		return nil
+	} else {
+		n := alLen(low)
+		return ((n >= 2) && (alAt(low, alWrap((n - 1))) == 35))
+	}
+}
+
+// Test whether a CST node is a symbol ending with `#`.
+func xafHasTrailingHashNodeP(nd any) any {
+	return alAnd(xafIsSymNode(nd), func() any { return xafHasTrailingHashP(alAt(nd, 2)) })
+}
+
+// Identify valid auto-gensym names (`foo#`, excluding keywords, caps, and qualified paths).
+func xafIsGsSymP(low any) any {
+	if (low == nil) {
+		return nil
+	} else {
+		n := alLen(low)
+		return ((n >= 2) && (alAt(low, alWrap((n - 1))) == 35) && (!(alAt(low, 0) == 58)) && (!(alAt(low, 0) == 33)) && (bytesFindByte(low, 0, 47) < 0))
+	}
+}
+
+// Test whether a CST node is a valid auto-gensym symbol.
+func xafIsGsNodeP(nd any) any {
+	return alAnd(xafIsSymNode(nd), func() any { return xafIsGsSymP(alAt(nd, 2)) })
+}
+
+// Extract the parameter name from either a plain symbol or a typed `(name Type)` parameter.
+func xafParamLhsSym(nd any) any {
+	if alTruthy(xafIsSymNode(nd)) {
+		return alAt(nd, 2)
+	} else if (alEq(alAt(nd, 0), alSym("list")) && pairp(alAt(nd, 1)) && alTruthy(xafIsSymNode(xafItemNode(alHead(alAt(nd, 1)))))) {
+		return alAt(xafItemNode(alHead(alAt(nd, 1))), 2)
+	} else {
+		return nil
+	}
+}
+
+// Unwrap the template body of either `` `form `` or `(quasiquote form)`.
+func xafQqInner(nd any) any {
+	k := alAt(nd, 0)
+	if (alEq(k, alSym("quote")) && alEqual(alAt(nd, 1), "`")) {
+		return xafItemNode(alAt(nd, 2))
+	} else if (alEq(k, alSym("list")) && (xafListLen(alAt(nd, 1)) == 2) && alEqual(xafListHeadLow(nd), "quasiquote")) {
+		return xafItemNode(alHead(alTail(alAt(nd, 1))))
+	} else {
+		return nil
+	}
+}
+
+// Unwrap the expression inside either `,expr` or `(unquote expr)`.
+func xafUnqInner(nd any) any {
+	k := alAt(nd, 0)
+	if (alEq(k, alSym("quote")) && alEqual(alAt(nd, 1), ",")) {
+		return xafItemNode(alAt(nd, 2))
+	} else if (alEq(k, alSym("list")) && (xafListLen(alAt(nd, 1)) == 2) && alEqual(xafListHeadLow(nd), "unquote")) {
+		return xafItemNode(alHead(alTail(alAt(nd, 1))))
+	} else {
+		return nil
+	}
+}
+
+// Detect unquote-splicing forms (`,@x` or `(unquote-splicing x)`), which Tier 2 templates forbid.
+func xafIsUnqSpliceP(nd any) any {
+	k := alAt(nd, 0)
+	return ((alEq(k, alSym("quote")) && alEqual(alAt(nd, 1), ",@")) || (alEq(k, alSym("list")) && alEqual(xafListHeadLow(nd), "unquote-splicing")))
+}
+
+// Detect nested quasiquote forms, which Tier 2 template validation rejects.
+func xafIsAnyQqP(nd any) any {
+	k := alAt(nd, 0)
+	return ((alEq(k, alSym("quote")) && alEqual(alAt(nd, 1), "`")) || (alEq(k, alSym("list")) && alEqual(xafListHeadLow(nd), "quasiquote")))
+}
+
+// Sum AST node counts across a list of CST items for shrinkage gating.
+func xafAstNodeCountItems(items any, acc any) any {
+	if (items == nil) {
+		return acc
+	} else {
+		return xafAstNodeCountItems(alTail(items), alWrap((acc + xafAstNodeCount(xafItemNode(alHead(items))))))
+	}
+}
+
+// Count total CST nodes in a subtree to ensure macro folds strictly reduce AST size.
+func xafAstNodeCount(nd any) any {
+	k := alAt(nd, 0)
+	if alEq(k, alSym("atom")) {
+		return 1
+	} else if alEq(k, alSym("quote")) {
+		return alWrap((1 + xafAstNodeCount(xafItemNode(alAt(nd, 2)))))
+	} else if (alEq(k, alSym("list")) || alEq(k, alSym("vec"))) {
+		return xafAstNodeCountItems(alAt(nd, 1), 1)
+	} else if alEq(k, alSym("dot")) {
+		return alWrap((xafAstNodeCountItems(alAt(nd, 1), 1) + xafAstNodeCount(xafItemNode(alAt(nd, 2)))))
+	} else {
+		return 1
+	}
+}
+
+// Accumulate comment strings from a trivia list in source order.
+func xafCstCmtsAppendTriv(triv any, acc any) any {
+	if (triv == nil) {
+		return acc
+	} else {
+		t0 := alHead(triv)
+		return xafCstCmtsAppendTriv(alTail(triv), func() any { if alEq(alHead(t0), alSym("cmt")) { return alCons(alTail(t0), acc) }; return acc }())
+	}
+}
+
+// Collect all comments attached to a CST item (leading trivia, inner node, and EOL).
+func xafCstItemCmts(it any, acc any) any {
+	a1 := xafCstCmtsAppendTriv(xafItemTriv(it), acc)
+	a2 := xafCstNodeCmtsAcc(xafItemNode(it), a1)
+	eol := xafItemEol(it)
+	if (alLen(eol) > 0) {
+		return alCons(eol, a2)
+	} else {
+		return a2
+	}
+}
+
+// Collect all comments across a sequence of CST items in source order.
+func xafCstItemsCmts(items any, acc any) any {
+	if (items == nil) {
+		return acc
+	} else {
+		return xafCstItemsCmts(alTail(items), xafCstItemCmts(alHead(items), acc))
+	}
+}
+
+// Recursively collect every comment inside a CST node to verify lossless preservation.
+func xafCstNodeCmtsAcc(nd any, acc any) any {
+	k := alAt(nd, 0)
+	if alEq(k, alSym("atom")) {
+		return acc
+	} else if alEq(k, alSym("quote")) {
+		return xafCstItemCmts(alAt(nd, 2), acc)
+	} else if (alEq(k, alSym("list")) || alEq(k, alSym("vec"))) {
+		return xafCstCmtsAppendTriv(alAt(nd, 2), xafCstItemsCmts(alAt(nd, 1), acc))
+	} else if alEq(k, alSym("dot")) {
+		return xafCstCmtsAppendTriv(alAt(nd, 3), xafCstItemCmts(alAt(nd, 2), xafCstItemsCmts(alAt(nd, 1), acc)))
+	} else {
+		return acc
+	}
+}
+
+// Fast-path check for whether a trivia list holds any `'cmt` entry so macro folding can skip comment-diffing when none exist.
+func xafTrivHasCmtP(triv any) any {
+	if (triv == nil) {
+		return nil
+	} else if alEq(alHead(alHead(triv)), alSym("cmt")) {
+		return true
+	} else {
+		return xafTrivHasCmtP(alTail(triv))
+	}
+}
+
+// Check whether a CST item carries leading, end-of-line, or nested comments so lossless folding can short-circuit on comment-free nodes.
+func xafCstItemHasCmtsP(it any) any {
+	return alOr(xafTrivHasCmtP(xafItemTriv(it)), func() any { return alOr((alLen(xafItemEol(it)) > 0), func() any { return xafCstHasCmtsP(xafItemNode(it)) }) })
+}
+
+// Return true on the first CST item in a list that contains any comment.
+func xafCstItemsHasCmtsP(items any) any {
+	if (items == nil) {
+		return nil
+	} else if alTruthy(xafCstItemHasCmtsP(alHead(items))) {
+		return true
+	} else {
+		return xafCstItemsHasCmtsP(alTail(items))
+	}
+}
+
+// Recursively detect whether any comment lives inside a CST node (quotes, lists, vectors, and dotted pairs).
+func xafCstHasCmtsP(nd any) any {
+	k := alAt(nd, 0)
+	if alEq(k, alSym("atom")) {
+		return nil
+	} else if alEq(k, alSym("quote")) {
+		return xafCstItemHasCmtsP(alAt(nd, 2))
+	} else if (alEq(k, alSym("list")) || alEq(k, alSym("vec"))) {
+		return alOr(xafTrivHasCmtP(alAt(nd, 2)), func() any { return xafCstItemsHasCmtsP(alAt(nd, 1)) })
+	} else if alEq(k, alSym("dot")) {
+		return alOr(xafTrivHasCmtP(alAt(nd, 3)), func() any { return alOr(xafCstItemHasCmtsP(alAt(nd, 2)), func() any { return xafCstItemsHasCmtsP(alAt(nd, 1)) }) })
+	} else {
+		return nil
+	}
+}
+
+// Return the ordered list of all comment strings inside a CST node for equality checking.
+func xafCstNodeCmts(nd any) any {
+	return reverse(xafCstNodeCmtsAcc(nd, nil))
+}
+
+// Verify a core operator or target macro name is not shadowed by locals, top-level defs, or macros.
+func xafCoreUnshadowedP(sym any, bound any, fctx any) any {
+	topdefs := alAt(fctx, 2)
+	mcnts := alAt(fctx, 3)
+	return ((alGet(bound, sym) == nil) && (alGet(topdefs, sym) == nil) && (alGet(mcnts, sym) == nil) && (alGet(bound, alCat("__xaf_mac__", sym)) == nil))
+}
+
+// Whitelist side-effect-free pure operations safe to duplicate when collapsing repeated macro parameters.
+func xafPureOpP(hn any) any {
+	return (alEqual(hn, "+") || alEqual(hn, "-") || alEqual(hn, "*") || alEqual(hn, "fx+") || alEqual(hn, "fx-") || alEqual(hn, "fx*") || alEqual(hn, "f64+") || alEqual(hn, "f64-") || alEqual(hn, "f64*") || alEqual(hn, "bitand") || alEqual(hn, "bitor") || alEqual(hn, "bitxor") || alEqual(hn, "shl") || alEqual(hn, "shr") || alEqual(hn, "fxand") || alEqual(hn, "fxor") || alEqual(hn, "fxxor") || alEqual(hn, "fxshl") || alEqual(hn, "fxshr") || alEqual(hn, "=") || alEqual(hn, "<") || alEqual(hn, ">") || alEqual(hn, "<=") || alEqual(hn, ">=") || alEqual(hn, "fx=") || alEqual(hn, "fx<") || alEqual(hn, "fx>") || alEqual(hn, "fx<=") || alEqual(hn, "fx>=") || alEqual(hn, "f64=") || alEqual(hn, "f64<") || alEqual(hn, "f64>") || alEqual(hn, "f64<=") || alEqual(hn, "f64>=") || alEqual(hn, "eq") || alEqual(hn, "equal") || alEqual(hn, "null") || alEqual(hn, "not") || alEqual(hn, "pairp") || alEqual(hn, "symbolp") || alEqual(hn, "stringp") || alEqual(hn, "numberp") || alEqual(hn, "vecp") || alEqual(hn, "mapp") || alEqual(hn, "cons") || alEqual(hn, "list") || alEqual(hn, "vec") || alEqual(hn, "len") || alEqual(hn, "cat") || alEqual(hn, "str") || alEqual(hn, "string-downcase") || alEqual(hn, "string-upcase") || alEqual(hn, "reverse") || alEqual(hn, "append") || alEqual(hn, "and") || alEqual(hn, "or") || alEqual(hn, "if"))
+}
+
+// Identify built-in core symbols and keywords that remain safe even in scopes with opaque imports.
+func xafIsCoreSymP(s any) any {
+	return alOr(alEqual(s, "t"), func() any { return alOr(alEqual(s, "nil"), func() any { return alOr(alEqual(s, "else"), func() any { return alOr(alEqual(s, "otherwise"), func() any { return alOr(alEqual(s, "_"), func() any { return alOr(((alLen(s) > 0) && (alAt(s, 0) == 58)), func() any { return alOr(xafThreadBadHeadP(s), func() any { return alOr(xafIsCoreFnP(s), func() any { return alOr(xafPureOpP(s), func() any { return (alEqual(s, "f64/") || alEqual(s, "bytes-concat") || alEqual(s, "bytes-find-byte") || alEqual(s, "string-find") || alEqual(s, "char-code-at") || alEqual(s, "read-file") || alEqual(s, "write-file") || alEqual(s, "map-keys") || alEqual(s, "map-len") || alEqual(s, "map-get") || alEqual(s, "map-has") || alEqual(s, "map-put") || alEqual(s, "map-del") || alEqual(s, "make-map") || alEqual(s, "vec-len") || alEqual(s, "vec-ref") || alEqual(s, "i64") || alEqual(s, "f64") || alEqual(s, "bool") || alEqual(s, "any") || alEqual(s, "f64-vec")) }) }) }) }) }) }) }) }) })
+}
+
+// Reject template symbols that module qualification or opaque imports could rebind at expansion time.
+func xafTmplSymModUnsafeP(sym any, fctx any) any {
+	if ((fctx == nil) || (sym == nil)) {
+		return nil
+	} else {
+		sl := xafFindLastSlash(sym, alWrap((alLen(sym) - 1)))
+		if ((sl > 0) && (!(alEqual(sym, "/"))) && (!(alEqual(sym, "fx/"))) && (!(alEqual(sym, "f64/")))) {
+			return alHas(alAt(fctx, 6), alSub(sym, 0, sl))
+		} else {
+			modLocals := alAt(fctx, 4)
+			impSyms := alAt(fctx, 5)
+			hasOpaque := alAt(fctx, 7)
+			fileTopdefs := alAt(fctx, 8)
+			return alOr(((!(modLocals == nil)) && alHas(modLocals, sym)), func() any { return alOr(alHas(impSyms, sym), func() any { return alAnd(hasOpaque, func() any { return ((!alTruthy(xafIsCoreSymP(sym))) && (!(alHas(fileTopdefs, sym)))) }) }) })
+		}
+	}
+}
+
+// Reject literal binders in templates or `when-let` that would shadow module-local or imported symbols.
+func xafBinderModUnsafeP(v any, fctx any) any {
+	if ((fctx == nil) || (v == nil)) {
+		return nil
+	} else {
+		modLocals := alAt(fctx, 4)
+		impSyms := alAt(fctx, 5)
+		hasOpaque := alAt(fctx, 7)
+		return alOr(hasOpaque, func() any { return (((!(modLocals == nil)) && alHas(modLocals, v)) || alHas(impSyms, v)) })
+	}
+}
+
+// Check that all sub-patterns in a list avoid module-unsafe binder shadowing.
+func xafPatBindersModOkItems(items any, fctx any) any {
+	if (items == nil) {
+		return true
+	} else if alTruthy(xafPatBindersModOkP(xafItemNode(alHead(items)), fctx)) {
+		return xafPatBindersModOkItems(alTail(items), fctx)
+	} else {
+		return nil
+	}
+}
+
+// Verify a `match` pattern binds no symbol that collides with module-local or imported names.
+func xafPatBindersModOkP(patNd any, fctx any) any {
+	if (fctx == nil) {
+		return true
+	} else {
+		k := alAt(patNd, 0)
+		if alEq(k, alSym("atom")) {
+			if alTruthy(xafIsSymNode(patNd)) {
+				low := alAt(patNd, 2)
+				if (alEqual(low, "_") || alEqual(low, "nil") || alEqual(low, "t") || ((alLen(low) > 0) && (alAt(low, 0) == 58))) {
+					return true
+				} else {
+					return (!(alTruthy(xafBinderModUnsafeP(low, fctx))))
+				}
+			} else {
+				return true
+			}
+		} else if alEq(k, alSym("quote")) {
+			return true
+		} else if alEq(k, alSym("vec")) {
+			return xafPatBindersModOkItems(alAt(patNd, 1), fctx)
+		} else if alEq(k, alSym("dot")) {
+			return alAnd(xafPatBindersModOkItems(alAt(patNd, 1), fctx), func() any { return xafPatBindersModOkP(xafItemNode(alAt(patNd, 2)), fctx) })
+		} else if alEq(k, alSym("list")) {
+			items := alAt(patNd, 1)
+			if ((items == nil) || alEqual(xafSymLow(xafItemNode(alHead(items))), "quote")) {
+				return true
+			} else {
+				return xafPatBindersModOkItems(alTail(items), fctx)
+			}
+		} else {
+			return true
+		}
+	}
+}
+
+// Check that every argument item in a call is provably side-effect-free.
+func xafExprPureItemsP(items any, bound any, fctx any) any {
+	if (items == nil) {
+		return true
+	} else if alTruthy(xafExprPureP(xafItemNode(alHead(items)), bound, fctx)) {
+		return xafExprPureItemsP(alTail(items), bound, fctx)
+	} else {
+		return nil
+	}
+}
+
+// Determine if an expression is provably pure so duplicating it across repeated macro parameters preserves semantics.
+func xafExprPureP(nd any, bound any, fctx any) any {
+	k := alAt(nd, 0)
+	if alEq(k, alSym("atom")) {
+		return true
+	} else if alEq(k, alSym("quote")) {
+		return alEqual(alAt(nd, 1), "'")
+	} else if alEq(k, alSym("vec")) {
+		return true
+	} else if alEq(k, alSym("list")) {
+		items := alAt(nd, 1)
+		if (items == nil) {
+			return nil
+		} else {
+			hn := xafSymLow(xafItemNode(alHead(items)))
+			if (hn == nil) {
+				return nil
+			} else if alEqual(hn, "quote") {
+				return xafCoreUnshadowedP("quote", bound, fctx)
+			} else if (alTruthy(xafPureOpP(hn)) && alTruthy(xafCoreUnshadowedP(hn, bound, fctx)) && (!(alTruthy(xafIsUserMacP(hn, bound))))) {
+				return xafExprPureItemsP(alTail(items), bound, fctx)
+			} else {
+				return nil
+			}
+		}
+	} else {
+		return nil
+	}
+}
+
+// Add all pattern-bound variables across a list of sub-patterns to the lexical bound map.
+func xafBindPatVarsItems(items any, bound any) any {
+	if (items == nil) {
+		return bound
+	} else {
+		return xafBindPatVarsItems(alTail(items), xafBindPatVars(xafItemNode(alHead(items)), bound))
+	}
+}
+
+// Collect variables bound by a `match` pattern into the lexical scope map.
+func xafBindPatVars(patNd any, bound any) any {
+	k := alAt(patNd, 0)
+	if alEq(k, alSym("atom")) {
+		if alTruthy(xafIsSymNode(patNd)) {
+			low := alAt(patNd, 2)
+			if (alEqual(low, "_") || alEqual(low, "nil") || ((alLen(low) > 0) && (alAt(low, 0) == 58))) {
+				return bound
+			} else {
+				return alPut(bound, low, true)
+			}
+		} else {
+			return bound
+		}
+	} else if alEq(k, alSym("quote")) {
+		return bound
+	} else if alEq(k, alSym("vec")) {
+		return xafBindPatVarsItems(alAt(patNd, 1), bound)
+	} else if alEq(k, alSym("dot")) {
+		return xafBindPatVars(xafItemNode(alAt(patNd, 2)), xafBindPatVarsItems(alAt(patNd, 1), bound))
+	} else if alEq(k, alSym("list")) {
+		items := alAt(patNd, 1)
+		if (items == nil) {
+			return bound
+		} else {
+			hn := xafSymLow(xafItemNode(alHead(items)))
+			if alEqual(hn, "quote") {
+				return bound
+			} else {
+				return xafBindPatVarsItems(alTail(items), bound)
+			}
+		}
+	} else {
+		return bound
+	}
+}
+
+// Scope definition & macro harvesting for Tier 1 and Tier 2
+// Extract the type or field name from either a plain symbol or parameterized `(Name T...)` header.
+func xafTypeHdrName(nd any) any {
+	if alTruthy(xafIsSymNode(nd)) {
+		return alAt(nd, 2)
+	} else if (alEq(alAt(nd, 0), alSym("list")) && pairp(alAt(nd, 1))) {
+		return xafSymLow(xafItemNode(alHead(alAt(nd, 1))))
+	} else {
+		return nil
+	}
+}
+
+// Collect generic type parameter names from a parameterized `struct`/`data` header.
+func xafTypeHdrTparams(nd any) any {
+	if (alEq(alAt(nd, 0), alSym("list")) && pairp(alAt(nd, 1)) && pairp(alTail(alAt(nd, 1)))) {
+		return xafBindParamsMap(alTail(alAt(nd, 1)), map[any]any{})
+	} else {
+		return map[any]any{}
+	}
+}
+
+// Recognize built-in, `!Type`, compound, or type-parameter annotations in struct field specs.
+func xafIsBuiltinTypeNodeP(nd any, tparams any) any {
+	if alEq(alAt(nd, 0), alSym("list")) {
+		return true
+	} else if alTruthy(xafIsSymNode(nd)) {
+		s := alAt(nd, 2)
+		return (alHas(tparams, s) || ((alLen(s) > 1) && (alAt(s, 0) == 33)) || alEqual(s, "int") || alEqual(s, "i64") || alEqual(s, "f64") || alEqual(s, "str") || alEqual(s, "string") || alEqual(s, "bool") || alEqual(s, "any") || alEqual(s, "list") || alEqual(s, "vec") || alEqual(s, "map") || alEqual(s, "pair") || alEqual(s, "f64-vec") || alEqual(s, "bytes") || alEqual(s, "chan") || alEqual(s, "pid") || alEqual(s, "symbol") || alEqual(s, "sym") || alEqual(s, "fn"))
+	} else {
+		return nil
+	}
+}
+
+// Register generated `struct-field` accessor and `struct-with-field` updater names in topdefs.
+func xafAddStructField(sname any, fn any, topdefs any) any {
+	if (fn == nil) {
+		return topdefs
+	} else {
+		return alPut(alPut(topdefs, alCat(sname, "-", fn), true), alCat(sname, "-with-", fn), true)
+	}
+}
+
+// Register field accessors/updaters for every field spec in a `struct` definition.
+func xafAddStructTopdefs(sname any, fields any, topdefs any) any {
+	if (fields == nil) {
+		return topdefs
+	} else {
+		fnd := xafItemNode(alHead(fields))
+		fn := xafTypeHdrName(fnd)
+		return xafAddStructTopdefs(sname, alTail(fields), xafAddStructField(sname, fn, topdefs))
+	}
+}
+
+// Register constructor, predicate, and field helpers generated by a `struct`/`defstruct` form.
+func xafAddStructFormDefs(sn any, hdrNd any, r2 any, topdefs any) any {
+	t1 := alPut(alPut(alPut(topdefs, sn, true), alCat("make-", sn), true), alCat(sn, "-p"), true)
+	if (r2 == nil) {
+		return t1
+	} else if ((alTail(r2) == nil) && alEq(alAt(xafItemNode(alHead(r2)), 0), alSym("list"))) {
+		f0its := alAt(xafItemNode(alHead(r2)), 1)
+		if (f0its == nil) {
+			return t1
+		} else if alEq(alAt(xafItemNode(alHead(f0its)), 0), alSym("list")) {
+			return xafAddStructTopdefs(sn, f0its, t1)
+		} else if (!(xafListLen(f0its) == 2)) {
+			return xafAddStructTopdefs(sn, f0its, t1)
+		} else {
+			tparams := xafTypeHdrTparams(hdrNd)
+			a0 := xafSymLow(xafItemNode(alHead(f0its)))
+			bNd := xafItemNode(alHead(alTail(f0its)))
+			t2 := xafAddStructField(sn, a0, t1)
+			if alTruthy(xafIsBuiltinTypeNodeP(bNd, tparams)) {
+				return t2
+			} else {
+				return xafAddStructField(sn, xafSymLow(bNd), t2)
+			}
+		}
+	} else {
+		return xafAddStructTopdefs(sn, r2, t1)
+	}
+}
+
+// Register field accessor names generated for an ADT variant's payload fields.
+func xafAddDataVarFields(vname any, fspecs any, topdefs any) any {
+	if (fspecs == nil) {
+		return topdefs
+	} else {
+		fnd := xafItemNode(alHead(fspecs))
+		fn := xafTypeHdrName(fnd)
+		return xafAddDataVarFields(vname, alTail(fspecs), func() any { if (fn == nil) { return topdefs }; return alPut(topdefs, alCat(vname, "-", fn), true) }())
+	}
+}
+
+// Register constructors, predicates, and field accessors for every variant of a `data` definition.
+func xafAddDataTopdefs(vars any, topdefs any) any {
+	if (vars == nil) {
+		return topdefs
+	} else {
+		vnd := xafItemNode(alHead(vars))
+		vn := xafTypeHdrName(vnd)
+		if (vn == nil) {
+			return xafAddDataTopdefs(alTail(vars), topdefs)
+		} else {
+			t1 := alPut(alPut(topdefs, vn, true), alCat(vn, "-p"), true)
+			t2 := func() any { if (alEq(alAt(vnd, 0), alSym("list")) && pairp(alTail(alAt(vnd, 1)))) { return xafAddDataVarFields(vn, alTail(alAt(vnd, 1)), t1) }; return t1 }()
+			return xafAddDataTopdefs(alTail(vars), t2)
+		}
+	}
+}
+
+// Harvest all top-level/module value definitions and macro occurrence counts for shadowing checks.
+func xafCollectScopeDefs(items any, topdefs any, mcnts any) (any, any) {
+	if (items == nil) {
+		return topdefs, mcnts
+	} else {
+		nd := xafItemNode(alHead(items))
+		if (alEq(alAt(nd, 0), alSym("list")) && pairp(alAt(nd, 1))) {
+			xs := alAt(nd, 1)
+			hn := xafSymLow(xafItemNode(alHead(xs)))
+			if (alEqual(hn, "defmacro") && pairp(alTail(xs))) {
+				mn := xafSymLow(xafItemNode(alHead(alTail(xs))))
+				if (mn == nil) {
+					return xafCollectScopeDefs(alTail(items), topdefs, mcnts)
+				} else {
+					prev := alGet(mcnts, mn)
+					return xafCollectScopeDefs(alTail(items), topdefs, alPut(mcnts, mn, func() any { if (prev == nil) { return 1 }; return alWrap((prev + 1)) }()))
+				}
+			} else if ((alEqual(hn, "def") || alEqual(hn, "defun") || alEqual(hn, "def-") || alEqual(hn, "defun-local") || alEqual(hn, "defvar")) && pairp(alTail(xs))) {
+				fn := xafSymLow(xafItemNode(alHead(alTail(xs))))
+				return xafCollectScopeDefs(alTail(items), func() any { if (fn == nil) { return topdefs }; return alPut(topdefs, fn, true) }(), mcnts)
+			} else if ((alEqual(hn, "struct") || alEqual(hn, "defstruct")) && pairp(alTail(xs))) {
+				hdrNd := xafItemNode(alHead(alTail(xs)))
+				sn := xafTypeHdrName(hdrNd)
+				t2 := func() any { if (sn == nil) { return topdefs }; return xafAddStructFormDefs(sn, hdrNd, alTail(alTail(xs)), topdefs) }()
+				return xafCollectScopeDefs(alTail(items), t2, mcnts)
+			} else if (alEqual(hn, "data") && pairp(alTail(xs))) {
+				dn := xafTypeHdrName(xafItemNode(alHead(alTail(xs))))
+				t1 := func() any { if (dn == nil) { return topdefs }; return alPut(alPut(topdefs, dn, true), alCat(dn, "-p"), true) }()
+				t2 := xafAddDataTopdefs(alTail(alTail(xs)), t1)
+				return xafCollectScopeDefs(alTail(items), t2, mcnts)
+			} else {
+				return xafCollectScopeDefs(alTail(items), topdefs, mcnts)
+			}
+		} else {
+			return xafCollectScopeDefs(alTail(items), topdefs, mcnts)
+		}
+	}
+}
+
+// Insert a list of string keys into a HAMT map with value `t`.
+func xafPutStrList(ks any, m any) any {
+	if (ks == nil) {
+		return m
+	} else {
+		return xafPutStrList(alTail(ks), alPut(m, alHead(ks), true))
+	}
+}
+
+// Return the canonical list of macro names exported by standard `lib/macros.aln`.
+func xafMacrosExportsList() any {
+	return []any{"when", "unless", "if-let", "when-let", "->", "doto", "let-ok", "cond-let", "some->", "as->", "cond->", "and-let*"}
+}
+
+// Validate a module alias or `:only` symbol name (non-keyword, non-cap, unqualified).
+func xafValidAliasSymP(low any) any {
+	return ((!(low == nil)) && (alLen(low) > 0) && (!(alAt(low, 0) == 58)) && (!(alAt(low, 0) == 33)) && (bytesFindByte(low, 0, 47) < 0))
+}
+
+// Parse the symbol list following `:only` in an `(import ...)` form.
+func xafParseOnlySyms(items any, acc any, ks any) (any, any, any) {
+	if (items == nil) {
+		return true, acc, reverse(ks)
+	} else {
+		s := xafSymLow(xafItemNode(alHead(items)))
+		if ((!(s == nil)) && alTruthy(xafValidAliasSymP(s))) {
+			return xafParseOnlySyms(alTail(items), alPut(acc, s, true), alCons(s, ks))
+		} else {
+			return nil, nil, nil
+		}
+	}
+}
+
+// Parse `:as` and `:only` options on an `(import ...)` form, failing closed on unknown options.
+func xafParseMacrosImpOpts(opts any, alias any, onlymap any, onlykeys any, hasOnly any) (any, any, any, any, any) {
+	if (opts == nil) {
+		return true, alias, onlymap, onlykeys, hasOnly
+	} else {
+		kw := xafSymLow(xafItemNode(alHead(opts)))
+		if alEqual(kw, ":as") {
+			if ((!(alias == nil)) || (alTail(opts) == nil)) {
+				return nil, nil, nil, nil, nil
+			} else {
+				al := xafSymLow(xafItemNode(alHead(alTail(opts))))
+				if (!alTruthy(xafValidAliasSymP(al))) {
+					return nil, nil, nil, nil, nil
+				} else {
+					return xafParseMacrosImpOpts(alTail(alTail(opts)), al, onlymap, onlykeys, hasOnly)
+				}
+			}
+		} else if alEqual(kw, ":only") {
+			if (alTruthy(hasOnly) || (alTail(opts) == nil)) {
+				return nil, nil, nil, nil, nil
+			} else {
+				ond := xafItemNode(alHead(alTail(opts)))
+				if (!(alEq(alAt(ond, 0), alSym("list")))) {
+					return nil, nil, nil, nil, nil
+				} else {
+					ok, om, oks := xafParseOnlySyms(alAt(ond, 1), map[any]any{}, nil)
+					if (ok == nil) {
+						return nil, nil, nil, nil, nil
+					} else {
+						return xafParseMacrosImpOpts(alTail(alTail(opts)), alias, om, oks, true)
+					}
+				}
+			}
+		} else {
+			return nil, nil, nil, nil, nil
+		}
+	}
+}
+
+// Extract the `:as` alias symbol from an import option list, if present.
+func xafFindImpAlias(opts any) any {
+	if (opts == nil) {
+		return nil
+	} else {
+		kw := xafSymLow(xafItemNode(alHead(opts)))
+		if (alEqual(kw, ":as") && pairp(alTail(opts))) {
+			return xafSymLow(xafItemNode(alHead(alTail(opts))))
+		} else {
+			return xafFindImpAlias(alTail(opts))
+		}
+	}
+}
+
+// Detect module alias collisions across imports so Tier 1 folding never emits an ambiguous prefix.
+func xafCollectAliasConflicts(items any, mmods any, amap any) any {
+	if (items == nil) {
+		return amap
+	} else {
+		nd := xafItemNode(alHead(items))
+		if (alEq(alAt(nd, 0), alSym("list")) && pairp(alAt(nd, 1))) {
+			xs := alAt(nd, 1)
+			hn := xafSymLow(xafItemNode(alHead(xs)))
+			if (alEqual(hn, "import") && pairp(alTail(xs))) {
+				modn := xafSymLow(xafItemNode(alHead(alTail(xs))))
+				if (modn == nil) {
+					return xafCollectAliasConflicts(alTail(items), mmods, amap)
+				} else {
+					al0 := xafFindImpAlias(alTail(alTail(xs)))
+					al := func() any { if (al0 == nil) { return modn }; return al0 }()
+					prev := alGet(amap, al)
+					val := func() any {
+	if (alHas(mmods, al) && (!(alEqual(al, modn)))) {
+		return "__conflict__"
+	} else if ((!(prev == nil)) && (!(alEqual(prev, modn)))) {
+		return "__conflict__"
+	} else {
+		return modn
+	}
+}()
+					return xafCollectAliasConflicts(alTail(items), mmods, alPut(amap, al, val))
+				}
+			} else {
+				return xafCollectAliasConflicts(alTail(items), mmods, amap)
+			}
+		} else {
+			return xafCollectAliasConflicts(alTail(items), mmods, amap)
+		}
+	}
+}
+
+// Activate a Tier 1 macro (`when`/`unless`/`when-let`/`if-let`) in the fold table unless shadowed or filtered.
+func xafT1PutIfAllowed(t1Map any, cname any, pfx any, onlymap any, hasOnly any, impSyms any, alias any) any {
+	if (alHas(t1Map, cname) || ((alias == nil) && alHas(impSyms, cname)) || (alTruthy(hasOnly) && (alGet(onlymap, cname) == nil))) {
+		return t1Map
+	} else {
+		return alPut(t1Map, cname, alCat(pfx, cname))
+	}
+}
+
+// Update the fold context in source order upon encountering an `(import ...)` form.
+func xafApplyImportToFctx(nd any, fctx any, mmods any, modExports any, aconf any) any {
+	if ((fctx == nil) || (!(alEq(alAt(nd, 0), alSym("list"))))) {
+		return fctx
+	} else {
+		xs := alAt(nd, 1)
+		if ((xs == nil) || (alTail(xs) == nil) || (!(alEqual(xafSymLow(xafItemNode(alHead(xs))), "import")))) {
+			return fctx
+		} else {
+			t1Map := alAt(fctx, 0)
+			t2List := alAt(fctx, 1)
+			topdefs := alAt(fctx, 2)
+			mcnts := alAt(fctx, 3)
+			modLocals := alAt(fctx, 4)
+			impSyms := alAt(fctx, 5)
+			impAliases := alAt(fctx, 6)
+			hasOpaque := alAt(fctx, 7)
+			fileTopdefs := alAt(fctx, 8)
+			modn := xafSymLow(xafItemNode(alHead(alTail(xs))))
+			if (modn == nil) {
+				return []any{t1Map, t2List, topdefs, mcnts, modLocals, impSyms, impAliases, true, fileTopdefs}
+			} else {
+				ok, alias, onlymap, onlykeys, hasOnly := xafParseMacrosImpOpts(alTail(alTail(xs)), nil, nil, nil, nil)
+				if (ok == nil) {
+					al0 := xafFindImpAlias(alTail(alTail(xs)))
+					aliases2 := func() any { if (al0 == nil) { return impAliases }; return alPut(impAliases, al0, true) }()
+					return []any{t1Map, t2List, topdefs, mcnts, modLocals, impSyms, aliases2, true, fileTopdefs}
+				} else {
+					aliases2 := func() any { if (alias == nil) { return impAliases }; return alPut(impAliases, alias, true) }()
+					isLocalMod := alHas(modExports, modn)
+					isStdMacros := (alEqual(modn, "macros") && (!(alHas(mmods, "macros"))) && (!alTruthy(isLocalMod)))
+					t1New := func() any {
+	if (alTruthy(isStdMacros) && ((alias == nil) || alEqual(alGet(aconf, alias), "macros"))) {
+		pfx := func() any { if (alias == nil) { return "" }; return alCat(alias, "/") }()
+		m1 := xafT1PutIfAllowed(t1Map, "when", pfx, onlymap, hasOnly, impSyms, alias)
+		m2 := xafT1PutIfAllowed(m1, "unless", pfx, onlymap, hasOnly, impSyms, alias)
+		m3 := xafT1PutIfAllowed(m2, "when-let", pfx, onlymap, hasOnly, impSyms, alias)
+		m4 := xafT1PutIfAllowed(m3, "if-let", pfx, onlymap, hasOnly, impSyms, alias)
+		return m4
+	} else {
+		return t1Map
+	}
+}()
+					if (!(alias == nil)) {
+						return []any{t1New, t2List, topdefs, mcnts, modLocals, impSyms, aliases2, hasOpaque, fileTopdefs}
+					} else if alTruthy(hasOnly) {
+						return []any{t1New, t2List, topdefs, mcnts, modLocals, xafPutStrList(onlykeys, impSyms), aliases2, hasOpaque, fileTopdefs}
+					} else if alTruthy(isLocalMod) {
+						return []any{t1New, t2List, topdefs, mcnts, modLocals, xafPutStrList(alGet(modExports, modn), impSyms), aliases2, hasOpaque, fileTopdefs}
+					} else if alTruthy(isStdMacros) {
+						return []any{t1New, t2List, topdefs, mcnts, modLocals, xafPutStrList(xafMacrosExportsList(), impSyms), aliases2, hasOpaque, fileTopdefs}
+					} else {
+						return []any{t1New, t2List, topdefs, mcnts, modLocals, impSyms, aliases2, true, fileTopdefs}
+					}
+				}
+			}
+		}
+	}
+}
+
+// Check whether a head symbol matches any currently active Tier 1 macro name (bare or aliased).
+func xafT1UsesNameP(t1Map any, nm any) any {
+	return (alEqual(alGet(t1Map, "when"), nm) || alEqual(alGet(t1Map, "unless"), nm) || alEqual(alGet(t1Map, "when-let"), nm) || alEqual(alGet(t1Map, "if-let"), nm))
+}
+
+// Test whether a list head is an active Tier 1 macro in the current lexical scope.
+func xafIsT1ActiveHeadP(hn any, bound any) any {
+	fctx := alGet(bound, "__xaf_fold_ctx__")
+	if ((fctx == nil) || (hn == nil)) {
+		return nil
+	} else {
+		return xafT1UsesNameP(alAt(fctx, 0), hn)
+	}
+}
+
+// Resolve the emitted name for a Tier 1 macro if imported and unshadowed in the current scope.
+func xafT1Target(cname any, bound any, fctx any) any {
+	target := alGet(alAt(fctx, 0), cname)
+	if (target == nil) {
+		return nil
+	} else if alTruthy(xafCoreUnshadowedP(target, bound, fctx)) {
+		return target
+	} else {
+		return nil
+	}
+}
+
+// Tier 2 harvesting: validate pure quasiquote template macros
+// Check string membership in a list (used for gensym scope tracking).
+func xafListMemStr(xs any, s any) any {
+	if (xs == nil) {
+		return nil
+	} else if alEqual(alHead(xs), s) {
+		return true
+	} else {
+		return xafListMemStr(alTail(xs), s)
+	}
+}
+
+// Reject special forms, contracts, and proof directives as Tier 2 foldable macro names.
+func xafT2ReservedNameP(nm any) any {
+	return alOr(xafThreadBadHeadP(nm), func() any { return (alEqual(nm, "requires") || alEqual(nm, "ensures") || alEqual(nm, "decreases") || alEqual(nm, "invariant") || alEqual(nm, "law") || alEqual(nm, "bidi-law") || alEqual(nm, "verify-theorem") || alEqual(nm, "nil") || alEqual(nm, "t")) })
+}
+
+// Validate a Tier 2 macro's parameter list (unique plain binders, no `&rest` or `#` suffix).
+func xafT2ParseParams(pitems any, seen any, acc any) (any, any, any) {
+	if (pitems == nil) {
+		if (acc == nil) {
+			return nil, nil, nil
+		} else {
+			return true, reverse(acc), seen
+		}
+	} else {
+		pnd := xafItemNode(alHead(pitems))
+		if (!alTruthy(xafIsSymNode(pnd))) {
+			return nil, nil, nil
+		} else {
+			low := alAt(pnd, 2)
+			if ((!alTruthy(xafValidMacroBinderP(low))) || alTruthy(xafHasTrailingHashP(low)) || alHas(seen, low)) {
+				return nil, nil, nil
+			} else {
+				return xafT2ParseParams(alTail(pitems), alPut(seen, low, true), alCons(low, acc))
+			}
+		}
+	}
+}
+
+// Check that all items inside a quoted list literal in a template contain no unquotes or `#` symbols.
+func xafT2QuoteLiteralOkItems(items any) any {
+	if (items == nil) {
+		return true
+	} else if alTruthy(xafT2QuoteLiteralOkP(xafItemNode(alHead(items)))) {
+		return xafT2QuoteLiteralOkItems(alTail(items))
+	} else {
+		return nil
+	}
+}
+
+// Verify a quoted datum inside a Tier 2 template is a pure constant without unquotes or gensym suffixes.
+func xafT2QuoteLiteralOkP(nd any) any {
+	k := alAt(nd, 0)
+	if alEq(k, alSym("atom")) {
+		return (!alTruthy(xafHasTrailingHashNodeP(nd)))
+	} else if alEq(k, alSym("quote")) {
+		return alAnd(alEqual(alAt(nd, 1), "'"), func() any { return xafT2QuoteLiteralOkP(xafItemNode(alAt(nd, 2))) })
+	} else if alEq(k, alSym("list")) {
+		return alAnd((!alTruthy(xafIsUnqSpliceP(nd))), func() any { return alAnd((!alTruthy(xafIsAnyQqP(nd))), func() any { return alAnd((xafUnqInner(nd) == nil), func() any { return xafT2QuoteLiteralOkItems(alAt(nd, 1)) }) }) })
+	} else {
+		return nil
+	}
+}
+
+// Validate `let`/`let*` bindings in a Tier 2 template, tracking in-scope auto-gensyms and module safety.
+func xafT2ValidateLetBnds(bitems any, pset any, gsScope any, seqP any, used any, seenLhs any, newGs any, fctx any) (any, any, any) {
+	if (bitems == nil) {
+		return true, used, func() any { if alTruthy(seqP) { return gsScope }; return xafAppend(newGs, gsScope) }()
+	} else {
+		bnd := xafItemNode(alHead(bitems))
+		if ((!(alEq(alAt(bnd, 0), alSym("list")))) || (!(xafListLen(alAt(bnd, 1)) == 2))) {
+			return nil, nil, nil
+		} else {
+			lhs := xafItemNode(alHead(alAt(bnd, 1)))
+			rhs := xafItemNode(alHead(alTail(alAt(bnd, 1))))
+			ok1, u1 := xafT2ValidateTmpl(rhs, pset, gsScope, used, fctx)
+			if (ok1 == nil) {
+				return nil, nil, nil
+			} else if alTruthy(xafIsGsNodeP(lhs)) {
+				gs := alAt(lhs, 2)
+				if (alTruthy(xafListMemStr(gsScope, gs)) || alTruthy(xafListMemStr(seenLhs, gs))) {
+					return nil, nil, nil
+				} else {
+					return xafT2ValidateLetBnds(alTail(bitems), pset, func() any { if alTruthy(seqP) { return alCons(gs, gsScope) }; return gsScope }(), seqP, u1, alCons(gs, seenLhs), alCons(gs, newGs), fctx)
+				}
+			} else {
+				bnm := xafBndLhsSym(bnd)
+				if ((xafUnqInner(lhs) == nil) && (!(bnm == nil)) && alTruthy(xafBinderModUnsafeP(bnm, fctx))) {
+					return nil, nil, nil
+				} else {
+					ok2, u2 := xafT2ValidateTmpl(lhs, pset, gsScope, u1, fctx)
+					if (ok2 == nil) {
+						return nil, nil, nil
+					} else {
+						return xafT2ValidateLetBnds(alTail(bitems), pset, gsScope, seqP, u2, seenLhs, newGs, fctx)
+					}
+				}
+			}
+		}
+	}
+}
+
+// Validate `lambda`/`bind` parameter lists in a Tier 2 template for unique gensyms and safe literal binders.
+func xafT2ValidateSymBinders(vitems any, pset any, gsScope any, used any, seenLhs any, newGs any, fctx any) (any, any, any) {
+	if (vitems == nil) {
+		return true, used, xafAppend(newGs, gsScope)
+	} else {
+		vnd := xafItemNode(alHead(vitems))
+		if alTruthy(xafIsGsNodeP(vnd)) {
+			gs := alAt(vnd, 2)
+			if (alTruthy(xafListMemStr(gsScope, gs)) || alTruthy(xafListMemStr(seenLhs, gs))) {
+				return nil, nil, nil
+			} else {
+				return xafT2ValidateSymBinders(alTail(vitems), pset, gsScope, used, alCons(gs, seenLhs), alCons(gs, newGs), fctx)
+			}
+		} else {
+			bnm := xafParamLhsSym(vnd)
+			if ((xafUnqInner(vnd) == nil) && (!(bnm == nil)) && alTruthy(xafBinderModUnsafeP(bnm, fctx))) {
+				return nil, nil, nil
+			} else {
+				ok1, u1 := xafT2ValidateTmpl(vnd, pset, gsScope, used, fctx)
+				if (ok1 == nil) {
+					return nil, nil, nil
+				} else {
+					return xafT2ValidateSymBinders(alTail(vitems), pset, gsScope, u1, seenLhs, newGs, fctx)
+				}
+			}
+		}
+	}
+}
+
+// Validate `case` clauses in a Tier 2 template, allowing constant tags or unquoted parameter tags.
+func xafT2ValidateCaseCls(cls any, pset any, gsScope any, used any, fctx any) (any, any) {
+	if (cls == nil) {
+		return true, used
+	} else {
+		cnd := xafItemNode(alHead(cls))
+		if ((!(alEq(alAt(cnd, 0), alSym("list")))) || (alAt(cnd, 1) == nil)) {
+			return nil, nil
+		} else {
+			tag := xafItemNode(alHead(alAt(cnd, 1)))
+			body := alTail(alAt(cnd, 1))
+			if (!(xafUnqInner(tag) == nil)) {
+				okt, ut := xafT2ValidateTmpl(tag, pset, gsScope, used, fctx)
+				if (okt == nil) {
+					return nil, nil
+				} else {
+					okb, ub := xafT2ValidateItems(body, pset, gsScope, ut, fctx)
+					if (okb == nil) {
+						return nil, nil
+					} else {
+						return xafT2ValidateCaseCls(alTail(cls), pset, gsScope, ub, fctx)
+					}
+				}
+			} else if (!alTruthy(xafT2QuoteLiteralOkP(tag))) {
+				return nil, nil
+			} else {
+				okb, ub := xafT2ValidateItems(body, pset, gsScope, used, fctx)
+				if (okb == nil) {
+					return nil, nil
+				} else {
+					return xafT2ValidateCaseCls(alTail(cls), pset, gsScope, ub, fctx)
+				}
+			}
+		}
+	}
+}
+
+// Validate `match`/`recv-match` clauses in a Tier 2 template, checking pattern binder safety.
+func xafT2ValidateMatchCls(cls any, pset any, gsScope any, used any, fctx any, isRecv any) (any, any) {
+	if (cls == nil) {
+		return true, used
+	} else {
+		cnd := xafItemNode(alHead(cls))
+		if ((!(alEq(alAt(cnd, 0), alSym("list")))) || (alAt(cnd, 1) == nil) || (alTail(alAt(cnd, 1)) == nil)) {
+			return nil, nil
+		} else {
+			pat := xafItemNode(alHead(alAt(cnd, 1)))
+			rest := alTail(alAt(cnd, 1))
+			isAfter := alAnd(isRecv, func() any { return (alEq(alAt(pat, 0), alSym("list")) && pairp(alAt(pat, 1)) && alEqual(xafSymLow(xafItemNode(alHead(alAt(pat, 1)))), ":after")) })
+			if ((!alTruthy(isAfter)) && (!(alTruthy(xafPatBindersModOkP(pat, fctx))))) {
+				return nil, nil
+			} else {
+				okp, up := xafT2ValidateTmpl(pat, pset, gsScope, used, fctx)
+				if (okp == nil) {
+					return nil, nil
+				} else {
+					okb, ub := xafT2ValidateItems(rest, pset, gsScope, up, fctx)
+					if (okb == nil) {
+						return nil, nil
+					} else {
+						return xafT2ValidateMatchCls(alTail(cls), pset, gsScope, ub, fctx, isRecv)
+					}
+				}
+			}
+		}
+	}
+}
+
+// Validate every item in a Tier 2 template list and accumulate which macro parameters are referenced.
+func xafT2ValidateItems(items any, pset any, gsScope any, used any, fctx any) (any, any) {
+	if (items == nil) {
+		return true, used
+	} else {
+		ok1, u1 := xafT2ValidateTmpl(xafItemNode(alHead(items)), pset, gsScope, used, fctx)
+		if (ok1 == nil) {
+			return nil, nil
+		} else {
+			return xafT2ValidateItems(alTail(items), pset, gsScope, u1, fctx)
+		}
+	}
+}
+
+// Certify that a quasiquoted `defmacro` body is a pure, hygienic Tier 2 template safe for anti-unification.
+func xafT2ValidateTmpl(nd any, pset any, gsScope any, used any, fctx any) any {
+	if (alTruthy(xafIsUnqSpliceP(nd)) || alTruthy(xafIsAnyQqP(nd))) {
+		return alValues(nil, nil)
+	} else if (!(xafUnqInner(nd) == nil)) {
+		u := xafUnqInner(nd)
+		if (alTruthy(xafIsSymNode(u)) && alHas(pset, alAt(u, 2))) {
+			return alValues(true, alPut(used, alAt(u, 2), true))
+		} else {
+			return alValues(nil, nil)
+		}
+	} else {
+		k := alAt(nd, 0)
+		if alEq(k, alSym("atom")) {
+			if alTruthy(xafIsGsNodeP(nd)) {
+				if alTruthy(xafListMemStr(gsScope, alAt(nd, 2))) {
+					return alValues(true, used)
+				} else {
+					return alValues(nil, nil)
+				}
+			} else if alTruthy(xafHasTrailingHashNodeP(nd)) {
+				return alValues(nil, nil)
+			} else if (alTruthy(xafIsSymNode(nd)) && alTruthy(xafTmplSymModUnsafeP(alAt(nd, 2), fctx))) {
+				return alValues(nil, nil)
+			} else {
+				return alValues(true, used)
+			}
+		} else if alEq(k, alSym("quote")) {
+			if (alEqual(alAt(nd, 1), "'") && alTruthy(xafT2QuoteLiteralOkP(xafItemNode(alAt(nd, 2))))) {
+				return alValues(true, used)
+			} else {
+				return alValues(nil, nil)
+			}
+		} else if alEq(k, alSym("list")) {
+			items := alAt(nd, 1)
+			if (items == nil) {
+				return alValues(true, used)
+			} else {
+				hd := xafItemNode(alHead(items))
+				hn := xafSymLow(hd)
+				if alEqual(hn, "quote") {
+					if ((xafListLen(items) == 2) && alTruthy(xafT2QuoteLiteralOkP(xafItemNode(alHead(alTail(items)))))) {
+						return alValues(true, used)
+					} else {
+						return alValues(nil, nil)
+					}
+				} else if ((alEqual(hn, "let") || alEqual(hn, "let*") || (alEqual(hn, "par-let") && (xafListLen(items) >= 3) && alEq(alAt(xafItemNode(alHead(alTail(items))), 0), alSym("list")) && alTruthy(xafAllBndsValidP(alAt(xafItemNode(alHead(alTail(items))), 1))))) && (xafListLen(items) >= 3) && alEq(alAt(xafItemNode(alHead(alTail(items))), 0), alSym("list"))) {
+					okb, ub, gs2 := xafT2ValidateLetBnds(alAt(xafItemNode(alHead(alTail(items))), 1), pset, gsScope, alEqual(hn, "let*"), used, nil, nil, fctx)
+					if (okb == nil) {
+						return alValues(nil, nil)
+					} else {
+						return xafT2ValidateItems(alTail(alTail(items)), pset, gs2, ub, fctx)
+					}
+				} else if (alEqual(hn, "lambda") && (xafListLen(items) >= 3) && alEq(alAt(xafItemNode(alHead(alTail(items))), 0), alSym("list"))) {
+					okp, up, gs2 := xafT2ValidateSymBinders(alAt(xafItemNode(alHead(alTail(items))), 1), pset, gsScope, used, nil, nil, fctx)
+					if (okp == nil) {
+						return alValues(nil, nil)
+					} else {
+						return xafT2ValidateItems(alTail(alTail(items)), pset, gs2, up, fctx)
+					}
+				} else if ((alEqual(hn, "mv-let") || alEqual(hn, "bind")) && (xafListLen(items) >= 4) && alEq(alAt(xafItemNode(alHead(alTail(items))), 0), alSym("list"))) {
+					okpr, upr := xafT2ValidateTmpl(xafItemNode(nth(2, items)), pset, gsScope, used, fctx)
+					if (okpr == nil) {
+						return alValues(nil, nil)
+					} else {
+						okv, uv, gs2 := xafT2ValidateSymBinders(alAt(xafItemNode(alHead(alTail(items))), 1), pset, gsScope, upr, nil, nil, fctx)
+						if (okv == nil) {
+							return alValues(nil, nil)
+						} else {
+							return xafT2ValidateItems(alTail(alTail(alTail(items))), pset, gs2, uv, fctx)
+						}
+					}
+				} else if (alEqual(hn, "case") && (xafListLen(items) >= 2)) {
+					okk, uk := xafT2ValidateTmpl(xafItemNode(alHead(alTail(items))), pset, gsScope, used, fctx)
+					if (okk == nil) {
+						return alValues(nil, nil)
+					} else {
+						return xafT2ValidateCaseCls(alTail(alTail(items)), pset, gsScope, uk, fctx)
+					}
+				} else if (alEqual(hn, "match") && (xafListLen(items) >= 2)) {
+					oks, us := xafT2ValidateTmpl(xafItemNode(alHead(alTail(items))), pset, gsScope, used, fctx)
+					if (oks == nil) {
+						return alValues(nil, nil)
+					} else {
+						return xafT2ValidateMatchCls(alTail(alTail(items)), pset, gsScope, us, fctx, nil)
+					}
+				} else if alEqual(hn, "recv-match") {
+					return xafT2ValidateMatchCls(alTail(items), pset, gsScope, used, fctx, true)
+				} else {
+					return xafT2ValidateItems(items, pset, gsScope, used, fctx)
+				}
+			}
+		} else {
+			return alValues(nil, nil)
+		}
+	}
+}
+
+// Ensure every declared Tier 2 macro parameter appears at least once in its template.
+func xafT2AllParamsUsedP(params any, used any) any {
+	if (params == nil) {
+		return true
+	} else if alHas(used, alHead(params)) {
+		return xafT2AllParamsUsedP(alTail(params), used)
+	} else {
+		return nil
+	}
+}
+
+// Reject top-level definition forms, quotes, and unquoted heads as Tier 2 template roots.
+func xafT2BadTmplHeadP(hd any) any {
+	return alOr((!(xafUnqInner(hd) == nil)), func() any { return alOr(xafIsUnqSpliceP(hd), func() any { return alOr(xafIsAnyQqP(hd), func() any { return alOr(xafHasTrailingHashNodeP(hd), func() any { return func() any {
+	hn := xafSymLow(hd)
+	return (alEqual(hn, "def") || alEqual(hn, "defun") || alEqual(hn, "def-") || alEqual(hn, "defun-local") || alEqual(hn, "defmacro") || alEqual(hn, "defvar") || alEqual(hn, "struct") || alEqual(hn, "defstruct") || alEqual(hn, "data") || alEqual(hn, "module") || alEqual(hn, "import") || alEqual(hn, "export") || alEqual(hn, "quote") || alEqual(hn, "quasiquote") || alEqual(hn, "unquote") || alEqual(hn, "unquote-splicing"))
+}() }) }) }) })
+}
+
+// Harvest unique, unshadowed pure quasiquote `defmacro` definitions in a scope as Tier 2 fold specs.
+func xafCollectT2Macros(items any, topdefs any, mcnts any, fctx0 any, acc any) any {
+	if (items == nil) {
+		return reverse(acc)
+	} else {
+		nd := xafItemNode(alHead(items))
+		if (alEq(alAt(nd, 0), alSym("list")) && (xafListLen(alAt(nd, 1)) == 4) && alEqual(xafListHeadLow(nd), "defmacro")) {
+			xs := alAt(nd, 1)
+			mnd := xafItemNode(alHead(alTail(xs)))
+			pnd := xafItemNode(nth(2, xs))
+			bnd := xafItemNode(nth(3, xs))
+			mlow := xafSymLow(mnd)
+			if ((!(mlow == nil)) && alTruthy(xafValidMacroBinderP(mlow)) && (!alTruthy(xafT2ReservedNameP(mlow))) && (alGet(mcnts, mlow) == 1) && (alGet(topdefs, mlow) == nil) && alEq(alAt(pnd, 0), alSym("list"))) {
+				okp, params, pset := xafT2ParseParams(alAt(pnd, 1), map[any]any{}, nil)
+				tmpl := func() any { if alTruthy(okp) { return xafQqInner(bnd) }; return nil }()
+				if (alTruthy(okp) && (!(tmpl == nil)) && alEq(alAt(tmpl, 0), alSym("list")) && pairp(alAt(tmpl, 1)) && (!(alTruthy(xafT2BadTmplHeadP(xafItemNode(alHead(alAt(tmpl, 1)))))))) {
+					okt, used := xafT2ValidateTmpl(tmpl, pset, nil, map[any]any{}, fctx0)
+					if (alTruthy(okt) && alTruthy(xafT2AllParamsUsedP(params, used))) {
+						return xafCollectT2Macros(alTail(items), topdefs, mcnts, fctx0, alCons([]any{alAt(mnd, 1), mlow, params, tmpl, xafDiscTmplFreeSyms(tmpl, map[any]any{}, nil)}, acc))
+					} else {
+						return xafCollectT2Macros(alTail(items), topdefs, mcnts, fctx0, acc)
+					}
+				} else {
+					return xafCollectT2Macros(alTail(items), topdefs, mcnts, fctx0, acc)
+				}
+			} else {
+				return xafCollectT2Macros(alTail(items), topdefs, mcnts, fctx0, acc)
+			}
+		} else {
+			return xafCollectT2Macros(alTail(items), topdefs, mcnts, fctx0, acc)
+		}
+	}
+}
+
+// Initialize a scope's fold context with harvested definitions, module-local tables, and Tier 2 macro specs.
+func xafBuildFoldCtxInit(items any, isMod any, fileTopdefs any) any {
+	topdefs, mcnts := xafCollectScopeDefs(items, map[any]any{}, map[any]any{})
+	modLocals := func() any { if alTruthy(isMod) { return xafPutStrList(mapKeys(mcnts), topdefs) }; return nil }()
+	ftd := func() any { if (fileTopdefs == nil) { return topdefs }; return fileTopdefs }()
+	fctx0 := []any{map[any]any{}, nil, topdefs, mcnts, modLocals, map[any]any{}, map[any]any{}, nil, ftd}
+	t2List := xafCollectT2Macros(items, topdefs, mcnts, fctx0, nil)
+	return []any{map[any]any{}, t2List, topdefs, mcnts, modLocals, map[any]any{}, map[any]any{}, nil, ftd}
+}
+
+// Tier 1 Folding: when, unless, when-let, if-let
+// Check whether a `(progn ...)` branch can be spliced into `when`/`unless`/`when-let` without losing comments.
+func xafPrognUnwrapOkP(nd any, it any, nb any, fctx any) any {
+	return alAnd(alEq(alAt(nd, 0), alSym("list")), func() any { return alAnd(alEqual(xafListHeadLow(nd), "progn"), func() any { return alAnd(pairp(alTail(alAt(nd, 1))), func() any { return alAnd(xafCoreUnshadowedP("progn", nb, fctx), func() any { return ((!(alTruthy(xafItemHasCmtsP(alHead(alAt(nd, 1)))))) && (xafStripBlankTriv(alAt(nd, 2), nil) == nil) && (alLen(xafItemEol(it)) == 0)) }) }) }) })
+}
+
+// Tier 1 fold: rewrite `(if c body nil)` to `when` and `(if c nil body)` to `unless` with shrinkage/comment checks.
+func xafTryFoldIfT1(nd any, bound any) (any, any) {
+	fctx := alGet(bound, "__xaf_fold_ctx__")
+	if ((fctx == nil) || (!(alEq(alAt(nd, 0), alSym("list")))) || (!(xafListLen(alAt(nd, 1)) == 4))) {
+		return nil, nd
+	} else {
+		items := alAt(nd, 1)
+		hdIt := alHead(items)
+		cIt := alHead(alTail(items))
+		thnIt := nth(2, items)
+		elsIt := nth(3, items)
+		thnNd := xafItemNode(thnIt)
+		elsNd := xafItemNode(elsIt)
+		thnNil := alEqual(xafSymLow(thnNd), "nil")
+		elsNil := alEqual(xafSymLow(elsNd), "nil")
+		if ((!(alEqual(xafSymLow(xafItemNode(hdIt)), "if"))) || alTruthy(xafItemHasCmtsP(hdIt)) || (!(alTruthy(xafCoreUnshadowedP("if", bound, fctx)))) || (!(alTruthy(xafCoreUnshadowedP("nil", bound, fctx))))) {
+			return nil, nd
+		} else if (alTruthy(elsNil) && (!alTruthy(thnNil))) {
+			tgt := xafT1Target("when", bound, fctx)
+			if ((tgt == nil) || alTruthy(xafItemHasCmtsP(elsIt))) {
+				return nil, nd
+			} else {
+				bodyIts := func() any {
+	if alTruthy(xafPrognUnwrapOkP(thnNd, thnIt, bound, fctx)) {
+		pargs := alTail(alAt(thnNd, 1))
+		plead := xafStripBlankTriv(xafItemTriv(thnIt), nil)
+		if (plead == nil) {
+			return pargs
+		} else {
+			return alCons(xafPrependTrivToItem(plead, alHead(pargs)), alTail(pargs))
+		}
+	} else {
+		return []any{thnIt}
+	}
+}()
+				res := xafMkListNode(alCons(xafMkSymItem(tgt), alCons(cIt, bodyIts)), alAt(nd, 2))
+				if ((xafAstNodeCount(res) < xafAstNodeCount(nd)) && alEqual(xafCstNodeCmts(nd), xafCstNodeCmts(res))) {
+					return true, res
+				} else {
+					return nil, nd
+				}
+			}
+		} else if (alTruthy(thnNil) && (!alTruthy(elsNil))) {
+			tgt := xafT1Target("unless", bound, fctx)
+			if ((tgt == nil) || alTruthy(xafItemHasCmtsP(thnIt))) {
+				return nil, nd
+			} else {
+				bodyIts := func() any {
+	if alTruthy(xafPrognUnwrapOkP(elsNd, elsIt, bound, fctx)) {
+		pargs := alTail(alAt(elsNd, 1))
+		plead := xafStripBlankTriv(xafItemTriv(elsIt), nil)
+		if (plead == nil) {
+			return pargs
+		} else {
+			return alCons(xafPrependTrivToItem(plead, alHead(pargs)), alTail(pargs))
+		}
+	} else {
+		return []any{elsIt}
+	}
+}()
+				res := xafMkListNode(alCons(xafMkSymItem(tgt), alCons(cIt, bodyIts)), alAt(nd, 2))
+				if ((xafAstNodeCount(res) < xafAstNodeCount(nd)) && alEqual(xafCstNodeCmts(nd), xafCstNodeCmts(res))) {
+					return true, res
+				} else {
+					return nil, nd
+				}
+			}
+		} else {
+			return nil, nd
+		}
+	}
+}
+
+// Tier 1 fold: rewrite `(let ((v expr)) (if v then else))` to `when-let` or `if-let` when hygiene and comments hold.
+func xafTryFoldLetT1(nd any, bound any, flags any) (any, any) {
+	fctx := alGet(bound, "__xaf_fold_ctx__")
+	if ((fctx == nil) || (!(alEq(alAt(nd, 0), alSym("list")))) || (!(xafListLen(alAt(nd, 1)) == 3))) {
+		return nil, nd
+	} else {
+		items := alAt(nd, 1)
+		hdIt := alHead(items)
+		bndsIt := alHead(alTail(items))
+		bodyIt := nth(2, items)
+		bndsNd := xafItemNode(bndsIt)
+		bodyNd := xafItemNode(bodyIt)
+		if ((!(alEqual(xafSymLow(xafItemNode(hdIt)), "let"))) || (!(alEq(alAt(bndsNd, 0), alSym("list")))) || (!(xafListLen(alAt(bndsNd, 1)) == 1)) || (!(alEq(alAt(bodyNd, 0), alSym("list")))) || (!(xafListLen(alAt(bodyNd, 1)) == 4)) || (!(alEqual(xafListHeadLow(bodyNd), "if"))) || alTruthy(xafItemHasCmtsP(hdIt)) || alTruthy(xafItemHasCmtsP(bndsIt)) || (!(xafStripBlankTriv(alAt(bndsNd, 2), nil) == nil)) || (alLen(xafItemEol(bodyIt)) > 0) || (!(xafStripBlankTriv(alAt(bodyNd, 2), nil) == nil)) || (!(alTruthy(xafCoreUnshadowedP("let", bound, fctx)))) || (!(alTruthy(xafCoreUnshadowedP("if", bound, fctx)))) || (!(alTruthy(xafCoreUnshadowedP("nil", bound, fctx))))) {
+			return nil, nd
+		} else {
+			bi := alHead(alAt(bndsNd, 1))
+			bndNd := xafItemNode(bi)
+			v := xafBndPlainSym(bndNd)
+			ifIts := alAt(bodyNd, 1)
+			ifHdIt := alHead(ifIts)
+			condIt := alHead(alTail(ifIts))
+			thnIt := nth(2, ifIts)
+			elsIt := nth(3, ifIts)
+			condSym := xafSymLow(xafItemNode(condIt))
+			thnNd := xafItemNode(thnIt)
+			elsNd := xafItemNode(elsIt)
+			thnNil := alEqual(xafSymLow(thnNd), "nil")
+			elsNil := alEqual(xafSymLow(elsNd), "nil")
+			if ((v == nil) || (!alTruthy(xafValidMacroBinderP(v))) || alTruthy(xafBinderModUnsafeP(v, fctx)) || alEqual(v, "if") || alEqual(v, "let") || (!(alEqual(condSym, v))) || alTruthy(xafItemHasCmtsP(ifHdIt)) || alTruthy(xafItemHasCmtsP(condIt))) {
+				return nil, nd
+			} else {
+				nb := alPut(bound, v, true)
+				lhsIt := alHead(alAt(bndNd, 1))
+				rhsIt := alHead(alTail(alAt(bndNd, 1)))
+				bodyLead := xafStripBlankTriv(xafItemTriv(bodyIt), nil)
+				if (alTruthy(elsNil) && (!alTruthy(thnNil))) {
+					tgt := xafT1Target("when-let", bound, fctx)
+					if ((tgt == nil) || alTruthy(xafItemHasCmtsP(elsIt))) {
+						return nil, nd
+					} else {
+						rchg, rhs2 := xafXformNode(xafItemNode(rhsIt), bound, flags)
+						bi2 := func() any { if alTruthy(rchg) { return xafItemWithNode(bi, xafMkListNode([]any{lhsIt, xafItemWithNode(rhsIt, rhs2)}, alAt(bndNd, 2))) }; return bi }()
+						if alTruthy(xafPrognUnwrapOkP(thnNd, thnIt, nb, fctx)) {
+							pchg, pbody2 := xafXformItems(alTail(alAt(thnNd, 1)), nb, flags, nil, nil)
+							lead := xafAppend(bodyLead, xafStripBlankTriv(xafItemTriv(thnIt), nil))
+							bIts := func() any { if (lead == nil) { return pbody2 }; return alCons(xafPrependTrivToItem(lead, alHead(pbody2)), alTail(pbody2)) }()
+							res := xafMkListNode(alCons(xafMkSymItem(tgt), alCons(bi2, bIts)), alAt(nd, 2))
+							postCnt := alWrap((9 + alWrap((xafAstNodeCount(xafItemNode(bi2)) + xafAstNodeCountItems(pbody2, 0)))))
+							if ((xafAstNodeCount(res) < postCnt) && alEqual(xafCstNodeCmts(nd), xafCstNodeCmts(res))) {
+								return true, res
+							} else {
+								return nil, nd
+							}
+						} else {
+							tchg, thn2 := xafXformNode(thnNd, nb, flags)
+							thnIt2 := xafPrependTrivToItem(bodyLead, func() any { if alTruthy(tchg) { return xafItemWithNode(thnIt, thn2) }; return thnIt }())
+							res := xafMkListNode([]any{xafMkSymItem(tgt), bi2, thnIt2}, alAt(nd, 2))
+							postCnt := alWrap((7 + alWrap((xafAstNodeCount(xafItemNode(bi2)) + xafAstNodeCount(thn2)))))
+							if ((!(alEqual(xafSymLow(thn2), "nil"))) && (xafAstNodeCount(res) < postCnt) && alEqual(xafCstNodeCmts(nd), xafCstNodeCmts(res))) {
+								return true, res
+							} else {
+								return nil, nd
+							}
+						}
+					}
+				} else if (!alTruthy(elsNil)) {
+					tgt := xafT1Target("if-let", bound, fctx)
+					if ((tgt == nil) || alTruthy(xafMentionsSym(elsNd, v)) || alTruthy(xafHasUserMacCallP(elsNd, bound))) {
+						return nil, nd
+					} else {
+						rchg, rhs2 := xafXformNode(xafItemNode(rhsIt), bound, flags)
+						tchg, thn2 := xafXformNode(thnNd, nb, flags)
+						echg, els2 := xafXformNode(elsNd, nb, flags)
+						if (alEqual(xafSymLow(els2), "nil") || alTruthy(xafMentionsSym(els2, v))) {
+							return nil, nd
+						} else {
+							bi2 := func() any { if alTruthy(rchg) { return xafItemWithNode(bi, xafMkListNode([]any{lhsIt, xafItemWithNode(rhsIt, rhs2)}, alAt(bndNd, 2))) }; return bi }()
+							thnIt2 := xafPrependTrivToItem(bodyLead, func() any { if alTruthy(tchg) { return xafItemWithNode(thnIt, thn2) }; return thnIt }())
+							elsIt2 := func() any { if alTruthy(echg) { return xafItemWithNode(elsIt, els2) }; return elsIt }()
+							res := xafMkListNode([]any{xafMkSymItem(tgt), bi2, thnIt2, elsIt2}, alAt(nd, 2))
+							postCnt := alWrap((6 + alWrap((xafAstNodeCount(xafItemNode(bi2)) + alWrap((xafAstNodeCount(thn2) + xafAstNodeCount(els2)))))))
+							if ((xafAstNodeCount(res) < postCnt) && alEqual(xafCstNodeCmts(nd), xafCstNodeCmts(res))) {
+								return true, res
+							} else {
+								return nil, nd
+							}
+						}
+					}
+				} else {
+					return nil, nd
+				}
+			}
+		}
+	}
+}
+
+// Tier 2 Folding: Pure Template Macro Anti-Unification + Self-Certifying Round-Trip
+// menv = #(bound fctx gs-scope tloc)
+// mst  = #(pmap gsmap revgs)  (pmap maps param -> (cons nd bound))
+// Check whether a template literal symbol is shadowed by an in-scope auto-gensym binding.
+func xafGsScopeCollidesSymP(sym any, gsScope any, gsmap any) any {
+	if (gsScope == nil) {
+		return nil
+	} else if alEqual(alGet(gsmap, alHead(gsScope)), sym) {
+		return true
+	} else {
+		return xafGsScopeCollidesSymP(sym, alTail(gsScope), gsmap)
+	}
+}
+
+// Check whether a matched macro argument references a local variable bound by an enclosing template gensym.
+func xafGsScopeCapturedByArgP(argNd any, gsScope any, gsmap any) any {
+	if (gsScope == nil) {
+		return nil
+	} else if alTruthy(func() any {
+	mapped := alGet(gsmap, alHead(gsScope))
+	return alAnd((!(mapped == nil)), func() any { return xafMentionsSym(argNd, mapped) })
+}()) {
+		return true
+	} else {
+		return xafGsScopeCapturedByArgP(argNd, alTail(gsScope), gsmap)
+	}
+}
+
+// Match a template auto-gensym binder against a source symbol, enforcing a 1-to-1 bijection across bindings.
+func xafMatchGsBinder(gs any, candNd any, gsmap any, revgs any, newGs any) (any, any, any, any) {
+	if ((!alTruthy(xafIsSymNode(candNd))) || alTruthy(xafListMemStr(newGs, gs))) {
+		return nil, nil, nil, nil
+	} else {
+		sym := alAt(candNd, 2)
+		if (!alTruthy(xafValidMacroBinderP(sym))) {
+			return nil, nil, nil, nil
+		} else {
+			prev := alGet(gsmap, gs)
+			if (!(prev == nil)) {
+				if alEqual(prev, sym) {
+					return true, gsmap, revgs, alCons(gs, newGs)
+				} else {
+					return nil, nil, nil, nil
+				}
+			} else if alHas(revgs, sym) {
+				return nil, nil, nil, nil
+			} else {
+				return true, alPut(gsmap, gs, sym), alPut(revgs, sym, gs), alCons(gs, newGs)
+			}
+		}
+	}
+}
+
+// Match a non-gensym template binder (plain, typed, or unquoted param) against a source binding LHS.
+func xafMatchLiteralBinderNode(tlhs any, nlhs any, evalMenv any, mst any) any {
+	if (!(xafUnqInner(tlhs) == nil)) {
+		name := xafSymLow(nlhs)
+		fctx := alAt(evalMenv, 1)
+		if ((alTruthy(xafValidMacroBinderP(name)) && (!alTruthy(xafHasTrailingHashP(name)))) || (alEq(alAt(nlhs, 0), alSym("list")) && alTruthy(xafParamLhsSym(nlhs)) && (alAt(fctx, 4) == nil) && (alAt(fctx, 7) == nil) && (mapKeys(alAt(fctx, 5)) == nil) && (mapKeys(alAt(fctx, 6)) == nil))) {
+			return xafMatchTmpl(tlhs, nlhs, evalMenv, mst, nil)
+		} else {
+			return nil
+		}
+	} else if (alEq(alAt(tlhs, 0), alSym("list")) && alEq(alAt(nlhs, 0), alSym("list")) && pairp(alAt(tlhs, 1)) && pairp(alAt(nlhs, 1)) && (xafListLen(alAt(tlhs, 1)) == xafListLen(alAt(nlhs, 1)))) {
+		mst1 := xafMatchTmpl(xafItemNode(alHead(alAt(tlhs, 1))), xafItemNode(alHead(alAt(nlhs, 1))), evalMenv, mst, nil)
+		if (mst1 == nil) {
+			return nil
+		} else {
+			return xafMatchTmplItems(alTail(alAt(tlhs, 1)), alTail(alAt(nlhs, 1)), evalMenv, mst1)
+		}
+	} else {
+		return xafMatchTmpl(tlhs, nlhs, evalMenv, mst, nil)
+	}
+}
+
+// Unify `let`/`let*`/`par-let` binding lists between a Tier 2 template and candidate AST while updating scope.
+func xafMatchLetBnds(titems any, nitems any, outerMenv any, curMenv any, mst any, seqP any, newGs any, seenPar any) any {
+	if ((titems == nil) && (nitems == nil)) {
+		ogs := alAt(outerMenv, 2)
+		cbound := alAt(curMenv, 0)
+		fctx := alAt(curMenv, 1)
+		cgs := alAt(curMenv, 2)
+		ctloc := alAt(curMenv, 3)
+		finGs := func() any { if alTruthy(seqP) { return cgs }; return xafAppend(newGs, ogs) }()
+		return alValues(mst, []any{cbound, fctx, finGs, ctloc})
+	} else if ((titems == nil) || (nitems == nil)) {
+		return alValues(nil, nil)
+	} else {
+		tb := xafItemNode(alHead(titems))
+		nb := xafItemNode(alHead(nitems))
+		if ((!(alEq(alAt(tb, 0), alSym("list")))) || (!(alEq(alAt(nb, 0), alSym("list")))) || (!(xafListLen(alAt(tb, 1)) == 2)) || (!(xafListLen(alAt(nb, 1)) == 2))) {
+			return alValues(nil, nil)
+		} else {
+			tlhs := xafItemNode(alHead(alAt(tb, 1)))
+			trhs := xafItemNode(alHead(alTail(alAt(tb, 1))))
+			nlhs := xafItemNode(alHead(alAt(nb, 1)))
+			nrhs := xafItemNode(alHead(alTail(alAt(nb, 1))))
+			bnm := xafBndLhsSym(nb)
+			fctx := alAt(curMenv, 1)
+			if ((!alTruthy(seqP)) && (!(bnm == nil)) && alHas(seenPar, bnm)) {
+				return alValues(nil, nil)
+			} else {
+				seenPar2 := func() any { if (alTruthy(seqP) || (bnm == nil)) { return seenPar }; return alPut(seenPar, bnm, true) }()
+				evalMenv := func() any { if alTruthy(seqP) { return curMenv }; return outerMenv }()
+				mst1 := xafMatchTmpl(trhs, nrhs, evalMenv, mst, nil)
+				if (mst1 == nil) {
+					return alValues(nil, nil)
+				} else {
+					cbound := alAt(curMenv, 0)
+					cgs := alAt(curMenv, 2)
+					ctloc := alAt(curMenv, 3)
+					if alTruthy(xafIsGsNodeP(tlhs)) {
+						ok2, g2, r2, ng2 := xafMatchGsBinder(alAt(tlhs, 2), nlhs, alAt(mst1, 1), alAt(mst1, 2), newGs)
+						if (ok2 == nil) {
+							return alValues(nil, nil)
+						} else {
+							mst2 := []any{alAt(mst1, 0), g2, r2}
+							cbound2 := func() any { if (bnm == nil) { return cbound }; return alPut(cbound, bnm, true) }()
+							cgs2 := func() any { if alTruthy(seqP) { return alCons(alAt(tlhs, 2), cgs) }; return cgs }()
+							cur2 := []any{cbound2, fctx, cgs2, ctloc}
+							return xafMatchLetBnds(alTail(titems), alTail(nitems), outerMenv, cur2, mst2, seqP, ng2, seenPar2)
+						}
+					} else {
+						tbnm := xafBndLhsSym(tb)
+						if (((xafUnqInner(tlhs) == nil) && (!(tbnm == nil)) && alTruthy(xafBinderModUnsafeP(tbnm, fctx))) || ((!(xafUnqInner(tlhs) == nil)) && (!(bnm == nil)) && alTruthy(xafBinderModUnsafeP(bnm, fctx)))) {
+							return alValues(nil, nil)
+						} else {
+							mst2 := xafMatchLiteralBinderNode(tlhs, nlhs, evalMenv, mst1)
+							if (mst2 == nil) {
+								return alValues(nil, nil)
+							} else {
+								cbound2 := func() any { if (bnm == nil) { return cbound }; return alPut(cbound, bnm, true) }()
+								ctloc2 := func() any { if ((xafUnqInner(tlhs) == nil) && (!(tbnm == nil))) { return alPut(ctloc, tbnm, true) }; return ctloc }()
+								cur2 := []any{cbound2, fctx, cgs, ctloc2}
+								return xafMatchLetBnds(alTail(titems), alTail(nitems), outerMenv, cur2, mst2, seqP, newGs, seenPar2)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// Unify `lambda`/`mv-let`/`bind` parameter lists between a Tier 2 template and candidate AST.
+func xafMatchSymBinders(titems any, nitems any, outerMenv any, curMenv any, mst any, newGs any, seenPar any) any {
+	if ((titems == nil) && (nitems == nil)) {
+		cbound := alAt(curMenv, 0)
+		fctx := alAt(curMenv, 1)
+		ctloc := alAt(curMenv, 3)
+		return alValues(mst, []any{cbound, fctx, xafAppend(newGs, alAt(outerMenv, 2)), ctloc})
+	} else if ((titems == nil) || (nitems == nil)) {
+		return alValues(nil, nil)
+	} else {
+		tn := xafItemNode(alHead(titems))
+		nn := xafItemNode(alHead(nitems))
+		bnm := xafParamLhsSym(nn)
+		cbound := alAt(curMenv, 0)
+		fctx := alAt(curMenv, 1)
+		cgs := alAt(curMenv, 2)
+		ctloc := alAt(curMenv, 3)
+		if ((!(bnm == nil)) && alHas(seenPar, bnm)) {
+			return alValues(nil, nil)
+		} else {
+			seenPar2 := func() any { if (bnm == nil) { return seenPar }; return alPut(seenPar, bnm, true) }()
+			if alTruthy(xafIsGsNodeP(tn)) {
+				ok1, g1, r1, ng1 := xafMatchGsBinder(alAt(tn, 2), nn, alAt(mst, 1), alAt(mst, 2), newGs)
+				if (ok1 == nil) {
+					return alValues(nil, nil)
+				} else {
+					mst1 := []any{alAt(mst, 0), g1, r1}
+					cbound2 := func() any { if (bnm == nil) { return cbound }; return alPut(cbound, bnm, true) }()
+					cur2 := []any{cbound2, fctx, cgs, ctloc}
+					return xafMatchSymBinders(alTail(titems), alTail(nitems), outerMenv, cur2, mst1, ng1, seenPar2)
+				}
+			} else {
+				tbnm := xafParamLhsSym(tn)
+				if (((xafUnqInner(tn) == nil) && (!(tbnm == nil)) && alTruthy(xafBinderModUnsafeP(tbnm, fctx))) || ((!(xafUnqInner(tn) == nil)) && (!(bnm == nil)) && alTruthy(xafBinderModUnsafeP(bnm, fctx)))) {
+					return alValues(nil, nil)
+				} else {
+					mst1 := xafMatchLiteralBinderNode(tn, nn, outerMenv, mst)
+					if (mst1 == nil) {
+						return alValues(nil, nil)
+					} else {
+						cbound2 := func() any { if (bnm == nil) { return cbound }; return alPut(cbound, bnm, true) }()
+						ctloc2 := func() any { if ((xafUnqInner(tn) == nil) && (!(tbnm == nil))) { return alPut(ctloc, tbnm, true) }; return ctloc }()
+						cur2 := []any{cbound2, fctx, cgs, ctloc2}
+						return xafMatchSymBinders(alTail(titems), alTail(nitems), outerMenv, cur2, mst1, newGs, seenPar2)
+					}
+				}
+			}
+		}
+	}
+}
+
+// Unify `case` clauses between a Tier 2 template and candidate AST.
+func xafMatchCaseCls(tcls any, ncls any, menv any, mst any) any {
+	if ((tcls == nil) && (ncls == nil)) {
+		return mst
+	} else if ((tcls == nil) || (ncls == nil)) {
+		return nil
+	} else {
+		tc := xafItemNode(alHead(tcls))
+		nc := xafItemNode(alHead(ncls))
+		if ((!(alEq(alAt(tc, 0), alSym("list")))) || (!(alEq(alAt(nc, 0), alSym("list")))) || (alAt(tc, 1) == nil) || (alAt(nc, 1) == nil) || (!(xafListLen(alAt(tc, 1)) == xafListLen(alAt(nc, 1))))) {
+			return nil
+		} else {
+			ttag := xafItemNode(alHead(alAt(tc, 1)))
+			ntag := xafItemNode(alHead(alAt(nc, 1)))
+			tbody := alTail(alAt(tc, 1))
+			nbody := alTail(alAt(nc, 1))
+			mst1 := func() any {
+	if (!(xafUnqInner(ttag) == nil)) {
+		return xafMatchTmpl(ttag, ntag, menv, mst, nil)
+	} else if (alTruthy(xafT2QuoteLiteralOkP(ttag)) && alTruthy(xafNodeStructEq(ttag, ntag))) {
+		return mst
+	} else {
+		return nil
+	}
+}()
+			if (mst1 == nil) {
+				return nil
+			} else {
+				mst2 := xafMatchTmplItems(tbody, nbody, menv, mst1)
+				if (mst2 == nil) {
+					return nil
+				} else {
+					return xafMatchCaseCls(alTail(tcls), alTail(ncls), menv, mst2)
+				}
+			}
+		}
+	}
+}
+
+// Unify `match`/`recv-match` clauses between a Tier 2 template and candidate AST, binding pattern vars.
+func xafMatchMatchCls(tcls any, ncls any, menv any, mst any, isRecv any) any {
+	if ((tcls == nil) && (ncls == nil)) {
+		return mst
+	} else if ((tcls == nil) || (ncls == nil)) {
+		return nil
+	} else {
+		tc := xafItemNode(alHead(tcls))
+		nc := xafItemNode(alHead(ncls))
+		if ((!(alEq(alAt(tc, 0), alSym("list")))) || (!(alEq(alAt(nc, 0), alSym("list")))) || (alAt(tc, 1) == nil) || (alAt(nc, 1) == nil) || (alTail(alAt(tc, 1)) == nil) || (alTail(alAt(nc, 1)) == nil) || (!(xafListLen(alAt(tc, 1)) == xafListLen(alAt(nc, 1))))) {
+			return nil
+		} else {
+			tpat := xafItemNode(alHead(alAt(tc, 1)))
+			npat := xafItemNode(alHead(alAt(nc, 1)))
+			trest := alTail(alAt(tc, 1))
+			nrest := alTail(alAt(nc, 1))
+			fctx := alAt(menv, 1)
+			isAfter := alAnd(isRecv, func() any { return (alEq(alAt(tpat, 0), alSym("list")) && pairp(alAt(tpat, 1)) && alEqual(xafSymLow(xafItemNode(alHead(alAt(tpat, 1)))), ":after")) })
+			if ((!alTruthy(isAfter)) && ((!(alTruthy(xafPatBindersModOkP(tpat, fctx)))) || (!(alTruthy(xafPatBindersModOkP(npat, fctx)))))) {
+				return nil
+			} else {
+				mst1 := xafMatchTmpl(tpat, npat, menv, mst, nil)
+				if (mst1 == nil) {
+					return nil
+				} else {
+					bmenv := func() any { if alTruthy(isAfter) { return menv }; return []any{xafBindPatVars(npat, alAt(menv, 0)), fctx, alAt(menv, 2), xafBindPatVars(tpat, alAt(menv, 3))} }()
+					mst2 := xafMatchTmplItems(trest, nrest, bmenv, mst1)
+					if (mst2 == nil) {
+						return nil
+					} else {
+						return xafMatchMatchCls(alTail(tcls), alTail(ncls), menv, mst2, isRecv)
+					}
+				}
+			}
+		}
+	}
+}
+
+// Sequentially unify corresponding items of a template list and candidate list.
+func xafMatchTmplItems(titems any, nitems any, menv any, mst any) any {
+	if ((titems == nil) && (nitems == nil)) {
+		return mst
+	} else if ((titems == nil) || (nitems == nil)) {
+		return nil
+	} else {
+		mst1 := xafMatchTmpl(xafItemNode(alHead(titems)), xafItemNode(alHead(nitems)), menv, mst, nil)
+		if (mst1 == nil) {
+			return nil
+		} else {
+			return xafMatchTmplItems(alTail(titems), alTail(nitems), menv, mst1)
+		}
+	}
+}
+
+// Anti-unify a Tier 2 macro template against a candidate CST node with capture, purity, and shadowing guards.
+func xafMatchTmpl(tnd any, nd any, menv any, mst any, isHead any) any {
+	unq := xafUnqInner(tnd)
+	bound := alAt(menv, 0)
+	fctx := alAt(menv, 1)
+	gsScope := alAt(menv, 2)
+	tloc := alAt(menv, 3)
+	if (!(unq == nil)) {
+		p := alAt(unq, 2)
+		pmap := alAt(mst, 0)
+		gsmap := alAt(mst, 1)
+		revgs := alAt(mst, 2)
+		if (alTruthy(xafGsScopeCapturedByArgP(nd, gsScope, gsmap)) || ((!(gsScope == nil)) && alTruthy(xafHasUserMacCallP(nd, bound)))) {
+			return nil
+		} else if alHas(pmap, p) {
+			prev := alGet(pmap, p)
+			if (alTruthy(xafNodeStructEq(alHead(prev), nd)) && alTruthy(xafExprPureP(alHead(prev), alTail(prev), fctx)) && alTruthy(xafExprPureP(nd, bound, fctx))) {
+				return mst
+			} else {
+				return nil
+			}
+		} else {
+			return []any{alPut(pmap, p, alCons(nd, bound)), gsmap, revgs}
+		}
+	} else {
+		tk := alAt(tnd, 0)
+		nk := alAt(nd, 0)
+		if (!(alEq(tk, nk))) {
+			return nil
+		} else if alEq(tk, alSym("atom")) {
+			gsmap := alAt(mst, 1)
+			if alTruthy(xafIsGsNodeP(tnd)) {
+				gs := alAt(tnd, 2)
+				if (alTruthy(xafListMemStr(gsScope, gs)) && alTruthy(xafIsSymNode(nd)) && ((!alTruthy(isHead)) || (!(alTruthy(xafIsCoreSymP(alAt(nd, 2)))))) && alEqual(alAt(nd, 2), alGet(gsmap, gs))) {
+					return mst
+				} else {
+					return nil
+				}
+			} else if alTruthy(xafHasTrailingHashNodeP(tnd)) {
+				return nil
+			} else if alTruthy(xafIsSymNode(tnd)) {
+				sym := alAt(tnd, 2)
+				if (alTruthy(xafIsSymNode(nd)) && alEqual(sym, alAt(nd, 2)) && (!(alTruthy(xafGsScopeCollidesSymP(sym, gsScope, gsmap)))) && ((!alTruthy(isHead)) || (alGet(bound, sym) == nil) || alHas(tloc, sym)) && (alHas(tloc, sym) || (!(alTruthy(xafTmplSymModUnsafeP(sym, fctx)))))) {
+					return mst
+				} else {
+					return nil
+				}
+			} else {
+				if ((!alTruthy(xafIsSymNode(nd))) && alEqual(alAt(tnd, 2), alAt(nd, 2))) {
+					return mst
+				} else {
+					return nil
+				}
+			}
+		} else if alEq(tk, alSym("quote")) {
+			if (alEqual(alAt(tnd, 1), "'") && alTruthy(xafT2QuoteLiteralOkP(xafItemNode(alAt(tnd, 2)))) && alTruthy(xafNodeStructEq(tnd, nd))) {
+				return mst
+			} else {
+				return nil
+			}
+		} else if alEq(tk, alSym("list")) {
+			tits := alAt(tnd, 1)
+			nits := alAt(nd, 1)
+			if ((tits == nil) && (nits == nil)) {
+				return mst
+			} else if ((tits == nil) || (nits == nil)) {
+				return nil
+			} else {
+				tlen := xafListLen(tits)
+				if (!(tlen == xafListLen(nits))) {
+					return nil
+				} else {
+					thd := xafItemNode(alHead(tits))
+					nhd := xafItemNode(alHead(nits))
+					thn := xafSymLow(thd)
+					if alEqual(thn, "quote") {
+						if ((tlen == 2) && alTruthy(xafCoreUnshadowedP("quote", bound, fctx)) && alTruthy(xafT2QuoteLiteralOkP(xafItemNode(alHead(alTail(tits))))) && alTruthy(xafNodeStructEq(tnd, nd))) {
+							return mst
+						} else {
+							return nil
+						}
+					} else {
+						mst1 := xafMatchTmpl(thd, nhd, menv, mst, true)
+						if (mst1 == nil) {
+							return nil
+						} else if ((alEqual(thn, "let") || alEqual(thn, "let*") || (alEqual(thn, "par-let") && (tlen >= 3) && alEq(alAt(xafItemNode(alHead(alTail(tits))), 0), alSym("list")) && alEq(alAt(xafItemNode(alHead(alTail(nits))), 0), alSym("list")) && alTruthy(xafAllBndsValidP(alAt(xafItemNode(alHead(alTail(tits))), 1))) && alTruthy(xafAllBndsValidP(alAt(xafItemNode(alHead(alTail(nits))), 1))))) && (tlen >= 3) && alEq(alAt(xafItemNode(alHead(alTail(tits))), 0), alSym("list")) && alEq(alAt(xafItemNode(alHead(alTail(nits))), 0), alSym("list")) && alTruthy(xafCoreUnshadowedP(thn, bound, fctx))) {
+							mst2, bmenv := xafMatchLetBnds(alAt(xafItemNode(alHead(alTail(tits))), 1), alAt(xafItemNode(alHead(alTail(nits))), 1), menv, menv, mst1, alEqual(thn, "let*"), nil, map[any]any{})
+							if (mst2 == nil) {
+								return nil
+							} else {
+								return xafMatchTmplItems(alTail(alTail(tits)), alTail(alTail(nits)), bmenv, mst2)
+							}
+						} else if (alEqual(thn, "lambda") && (tlen >= 3) && alEq(alAt(xafItemNode(alHead(alTail(tits))), 0), alSym("list")) && alEq(alAt(xafItemNode(alHead(alTail(nits))), 0), alSym("list")) && alTruthy(xafCoreUnshadowedP("lambda", bound, fctx))) {
+							mst2, bmenv := xafMatchSymBinders(alAt(xafItemNode(alHead(alTail(tits))), 1), alAt(xafItemNode(alHead(alTail(nits))), 1), menv, menv, mst1, nil, map[any]any{})
+							if (mst2 == nil) {
+								return nil
+							} else {
+								return xafMatchTmplItems(alTail(alTail(tits)), alTail(alTail(nits)), bmenv, mst2)
+							}
+						} else if ((alEqual(thn, "mv-let") || alEqual(thn, "bind")) && (tlen >= 4) && alEq(alAt(xafItemNode(alHead(alTail(tits))), 0), alSym("list")) && alEq(alAt(xafItemNode(alHead(alTail(nits))), 0), alSym("list")) && alTruthy(xafCoreUnshadowedP(thn, bound, fctx))) {
+							mst2 := xafMatchTmpl(xafItemNode(nth(2, tits)), xafItemNode(nth(2, nits)), menv, mst1, nil)
+							if (mst2 == nil) {
+								return nil
+							} else {
+								mst3, bmenv := xafMatchSymBinders(alAt(xafItemNode(alHead(alTail(tits))), 1), alAt(xafItemNode(alHead(alTail(nits))), 1), menv, menv, mst2, nil, map[any]any{})
+								if (mst3 == nil) {
+									return nil
+								} else {
+									return xafMatchTmplItems(alTail(alTail(alTail(tits))), alTail(alTail(alTail(nits))), bmenv, mst3)
+								}
+							}
+						} else if (alEqual(thn, "case") && (tlen >= 2) && alTruthy(xafCoreUnshadowedP("case", bound, fctx))) {
+							mst2 := xafMatchTmpl(xafItemNode(alHead(alTail(tits))), xafItemNode(alHead(alTail(nits))), menv, mst1, nil)
+							if (mst2 == nil) {
+								return nil
+							} else {
+								return xafMatchCaseCls(alTail(alTail(tits)), alTail(alTail(nits)), menv, mst2)
+							}
+						} else if (alEqual(thn, "match") && (tlen >= 2) && alTruthy(xafCoreUnshadowedP("match", bound, fctx))) {
+							mst2 := xafMatchTmpl(xafItemNode(alHead(alTail(tits))), xafItemNode(alHead(alTail(nits))), menv, mst1, nil)
+							if (mst2 == nil) {
+								return nil
+							} else {
+								return xafMatchMatchCls(alTail(alTail(tits)), alTail(alTail(nits)), menv, mst2, nil)
+							}
+						} else if (alEqual(thn, "recv-match") && alTruthy(xafCoreUnshadowedP("recv-match", bound, fctx))) {
+							return xafMatchMatchCls(alTail(tits), alTail(nits), menv, mst1, true)
+						} else {
+							return xafMatchTmplItems(alTail(tits), alTail(nits), menv, mst1)
+						}
+					}
+				}
+			}
+		} else {
+			return nil
+		}
+	}
+}
+
+// Instantiate every item of a template list for round-trip certification.
+func xafInstTmplItems(titems any, pmap any, gsmap any, acc any) any {
+	if (titems == nil) {
+		return reverse(acc)
+	} else {
+		nd2 := xafInstTmpl(xafItemNode(alHead(titems)), pmap, gsmap)
+		return xafInstTmplItems(alTail(titems), pmap, gsmap, alCons(xafMkItem(nil, nd2, ""), acc))
+	}
+}
+
+// Re-expand a matched Tier 2 template with its captured arguments and gensyms to certify structural equality.
+func xafInstTmpl(tnd any, pmap any, gsmap any) any {
+	unq := xafUnqInner(tnd)
+	if (!(unq == nil)) {
+		return alHead(alGet(pmap, alAt(unq, 2)))
+	} else {
+		k := alAt(tnd, 0)
+		if alEq(k, alSym("atom")) {
+			if alTruthy(xafIsGsNodeP(tnd)) {
+				mapped := alGet(gsmap, alAt(tnd, 2))
+				return []any{alSym("atom"), mapped, mapped, -1, -1, -1, true}
+			} else {
+				return tnd
+			}
+		} else if alEq(k, alSym("quote")) {
+			return tnd
+		} else if alEq(k, alSym("list")) {
+			if alEqual(xafListHeadLow(tnd), "quote") {
+				return tnd
+			} else {
+				return xafMkListNode(xafInstTmplItems(alAt(tnd, 1), pmap, gsmap, nil), nil)
+			}
+		} else {
+			return tnd
+		}
+	}
+}
+
+// Assemble the ordered macro call argument items from a matched parameter map.
+func xafBuildT2Args(params any, pmap any, acc any) (any, any) {
+	if (params == nil) {
+		return true, reverse(acc)
+	} else {
+		p := alHead(params)
+		if (!(alHas(pmap, p))) {
+			return nil, nil
+		} else {
+			return xafBuildT2Args(alTail(params), pmap, alCons(xafMkItem(nil, alHead(alGet(pmap, p)), ""), acc))
+		}
+	}
+}
+
+// Core Tier 2 macro-folding matcher that checks shadowing, opaque imports, hygiene, AST shrinkage, comment preservation, and round-trip structural equality.
+func xafTryOneT2Core(spec any, nd any, bound any, fctx any, skipTmplInt any, fileHasInt any, siteHasCmts any, knownSz any) (any, any, any) {
+	mRaw := alAt(spec, 0)
+	mLow := alAt(spec, 1)
+	params := alAt(spec, 2)
+	tmpl := alAt(spec, 3)
+	if ((!(alGet(bound, mLow) == nil)) || alTruthy(alAt(fctx, 7)) || alTruthy(xafT1UsesNameP(alAt(fctx, 0), mLow)) || alHas(alAt(fctx, 5), mLow)) {
+		return nil, nil, 0
+	} else {
+		em := map[any]any{}
+		menv0 := []any{bound, fctx, nil, em}
+		mst0 := []any{em, em, em}
+		mst := xafMatchTmpl(tmpl, nd, menv0, mst0, nil)
+		if ((mst == nil) || alTruthy(xafHasUserMacCallP(tmpl, bound)) || ((!alTruthy(skipTmplInt)) && alTruthy(xafHasInternalSymLoop([]any{tmpl})))) {
+			return nil, nil, 0
+		} else {
+			pmap := alAt(mst, 0)
+			gsmap := alAt(mst, 1)
+			oka, argIts := xafBuildT2Args(params, pmap, nil)
+			if ((oka == nil) || (alTruthy(fileHasInt) && alTruthy(xafItemsHaveInternalSymP(argIts)))) {
+				return nil, nil, 0
+			} else {
+				oldCnt := func() any { if (knownSz > 0) { return knownSz }; return xafAstNodeCount(nd) }()
+				newCnt := alWrap((2 + xafAstNodeCountItems(argIts, 0)))
+				if (!(newCnt < oldCnt)) {
+					return nil, nil, 0
+				} else {
+					callNd := xafMkListNode(alCons(xafMkSymItem(mRaw), argIts), alAt(nd, 2))
+					if (alTruthy(siteHasCmts) && alTruthy(xafCstHasCmtsP(nd)) && (!(alEqual(xafCstNodeCmts(nd), xafCstNodeCmts(callNd))))) {
+						return nil, nil, 0
+					} else {
+						inst := xafInstTmpl(tmpl, pmap, gsmap)
+						if alTruthy(xafNodeStructEq(inst, nd)) {
+							return true, callNd, newCnt
+						} else {
+							return nil, nil, 0
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// Attempt to fold a CST node with one Tier 2 macro spec and verify round-trip equality, shrinkage, and comments.
+func xafTryOneT2(spec any, nd any, bound any, fctx any) any {
+	return xafTryOneT2Core(spec, nd, bound, fctx, nil, true, true, 0)
+}
+
+// Try all candidate Tier 2 macros against a node and pick the smallest valid fold.
+func xafTryFoldT2Loop(specs any, nd any, bound any, fctx any, discoveryP any, bestNd any, bestCnt any) (any, any) {
+	if (specs == nil) {
+		if (bestNd == nil) {
+			return nil, nd
+		} else {
+			return true, bestNd
+		}
+	} else {
+		spec := alHead(specs)
+		if (alTruthy(discoveryP) && alTruthy(xafDiscCapturesBoundP(alAt(spec, 4), bound))) {
+			return xafTryFoldT2Loop(alTail(specs), nd, bound, fctx, discoveryP, bestNd, bestCnt)
+		} else {
+			ok, cand, cnt := xafTryOneT2(spec, nd, bound, fctx)
+			if (alTruthy(ok) && ((bestNd == nil) || (cnt < bestCnt))) {
+				return xafTryFoldT2Loop(alTail(specs), nd, bound, fctx, discoveryP, cand, cnt)
+			} else {
+				return xafTryFoldT2Loop(alTail(specs), nd, bound, fctx, discoveryP, bestNd, bestCnt)
+			}
+		}
+	}
+}
+
+// Entry point attempting Tier 2 macro folding on a list node when a fold context is active.
+func xafTryFoldT2(nd any, bound any, discoveryP any) (any, any) {
+	fctx := alGet(bound, "__xaf_fold_ctx__")
+	if ((fctx == nil) || (!(alEq(alAt(nd, 0), alSym("list")))) || (alAt(fctx, 1) == nil)) {
+		return nil, nd
+	} else {
+		return xafTryFoldT2Loop(alAt(fctx, 1), nd, bound, fctx, discoveryP, nil, 0)
+	}
+}
+
+// Finalize a transformed list node and optionally run Tier 2 macro folding when enabled.
+func xafFinishListNode(chg any, items any, trail any, orig any, bound any, flags any) (any, any) {
+	cur := func() any { if alTruthy(chg) { return xafMkListNode(items, trail) }; return orig }()
+	if (alTruthy(alAt(flags, 4)) && (!(alTruthy(alAt(flags, 5))))) {
+		fchg, fnd := xafTryFoldT2(cur, bound, nil)
+		if alTruthy(fchg) {
+			return true, fnd
+		} else {
+			return chg, cur
+		}
+	} else {
+		return chg, cur
+	}
+}
+
+// ->> steps: a symbol-headed step is never macro-expanded by the expander, so only
+// transform its arguments, never the step node itself (no fold of the step head).
+func xafXformThreadSteps(items any, bound any, flags any, acc any, anyChg any) (any, any) {
+	if (items == nil) {
+		return anyChg, reverse(acc)
+	} else {
+		it := alHead(items)
+		snd := xafItemNode(it)
+		if (alEq(alAt(snd, 0), alSym("list")) && pairp(alAt(snd, 1)) && alTruthy(xafIsSymNode(xafItemNode(alHead(alAt(snd, 1)))))) {
+			chg, args2 := xafXformItems(alTail(alAt(snd, 1)), bound, flags, nil, nil)
+			it2 := func() any { if alTruthy(chg) { return xafItemWithNode(it, xafMkListNode(alCons(alHead(alAt(snd, 1)), args2), alAt(snd, 2))) }; return it }()
+			return xafXformThreadSteps(alTail(items), bound, flags, alCons(it2, acc), alOr(anyChg, func() any { return chg }))
+		} else {
+			chg, nd2 := xafXformNode(snd, bound, flags)
+			it2 := func() any { if alTruthy(chg) { return xafItemWithNode(it, nd2) }; return it }()
+			return xafXformThreadSteps(alTail(items), bound, flags, alCons(it2, acc), alOr(anyChg, func() any { return chg }))
+		}
+	}
+}
+
+// Recursive bottom-up CST transformation respecting lexical scope and quotes!
+func xafXformItems(items any, bound any, flags any, acc any, anyChg any) (any, any) {
+	if (items == nil) {
+		return anyChg, reverse(acc)
+	} else {
+		it := alHead(items)
+		chg, nd2 := xafXformNode(xafItemNode(it), bound, flags)
+		it2 := func() any { if alTruthy(chg) { return xafItemWithNode(it, nd2) }; return it }()
+		return xafXformItems(alTail(items), bound, flags, alCons(it2, acc), alOr(anyChg, func() any { return chg }))
+	}
+}
+
+// Recognize function definition heads (`def`, `defun`, `def-`, `defun-local`).
+func xafDefunHeadP(name any) any {
+	return (alEqual(name, "def") || alEqual(name, "defun") || alEqual(name, "def-") || alEqual(name, "defun-local"))
+}
+
+// Transform top-level or module items in source order, updating the fold context at each `import`.
+func xafXformScopeItems(items any, bound any, flags any, mmods any, mexports any, aconf any, acc any, anyChg any) (any, any) {
+	if (items == nil) {
+		return anyChg, reverse(acc)
+	} else {
+		it := alHead(items)
+		nd := xafItemNode(it)
+		name := xafListHeadLow(nd)
+		if alEqual(name, "import") {
+			fctx2 := xafApplyImportToFctx(nd, alGet(bound, "__xaf_fold_ctx__"), mmods, mexports, aconf)
+			b2 := alPut(bound, "__xaf_fold_ctx__", fctx2)
+			return xafXformScopeItems(alTail(items), b2, flags, mmods, mexports, aconf, alCons(it, acc), anyChg)
+		} else if (alTruthy(alAt(flags, 5)) && (!alTruthy(xafDefunHeadP(name)))) {
+			return xafXformScopeItems(alTail(items), bound, flags, mmods, mexports, aconf, alCons(it, acc), anyChg)
+		} else {
+			chg, nd2 := xafXformNode(nd, bound, flags)
+			it2 := func() any { if alTruthy(chg) { return xafItemWithNode(it, nd2) }; return it }()
+			return xafXformScopeItems(alTail(items), bound, flags, mmods, mexports, aconf, alCons(it2, acc), alOr(anyChg, func() any { return chg }))
+		}
+	}
+}
+
+// Transform RHS expressions of `let`/`let*`/`par-let` bindings under the appropriate parallel or sequential scope.
+func xafXformLetBnds(bitems any, evalBound any, curBound any, seqP any, flags any, acc any, anyChg any) (any, any, any) {
+	if (bitems == nil) {
+		return anyChg, reverse(acc), curBound
+	} else {
+		bi := alHead(bitems)
+		bnd := xafItemNode(bi)
+		if (alEq(alAt(bnd, 0), alSym("list")) && (xafListLen(alAt(bnd, 1)) == 2)) {
+			lhsIt := alHead(alAt(bnd, 1))
+			rhsIt := alHead(alTail(alAt(bnd, 1)))
+			nm := xafBndLhsSym(bnd)
+			tag := func() any { if alTruthy(xafLhsIsUniqP(xafItemNode(lhsIt))) { return alSym("uniq") }; return true }()
+			eb := func() any { if alTruthy(seqP) { return curBound }; return evalBound }()
+			nb := func() any { if (nm == nil) { return curBound }; return alPut(curBound, nm, tag) }()
+			chg, rhs2 := xafXformNode(xafItemNode(rhsIt), eb, flags)
+			bi2 := func() any { if alTruthy(chg) { return xafItemWithNode(bi, xafMkListNode([]any{lhsIt, xafItemWithNode(rhsIt, rhs2)}, alAt(bnd, 2))) }; return bi }()
+			return xafXformLetBnds(alTail(bitems), evalBound, nb, seqP, flags, alCons(bi2, acc), alOr(anyChg, func() any { return chg }))
+		} else {
+			return xafXformLetBnds(alTail(bitems), evalBound, curBound, seqP, flags, alCons(bi, acc), anyChg)
+		}
+	}
+}
+
+// Transform only the body expressions of `case` clauses while leaving literal datum keys untouched.
+func xafXformCaseCls(cls any, bound any, flags any, acc any, anyChg any) (any, any) {
+	if (cls == nil) {
+		return anyChg, reverse(acc)
+	} else {
+		ci := alHead(cls)
+		cnd := xafItemNode(ci)
+		if (alEq(alAt(cnd, 0), alSym("list")) && pairp(alAt(cnd, 1))) {
+			chg, b2 := xafXformItems(alTail(alAt(cnd, 1)), bound, flags, nil, nil)
+			ci2 := func() any { if alTruthy(chg) { return xafItemWithNode(ci, xafMkListNode(alCons(alHead(alAt(cnd, 1)), b2), alAt(cnd, 2))) }; return ci }()
+			return xafXformCaseCls(alTail(cls), bound, flags, alCons(ci2, acc), alOr(anyChg, func() any { return chg }))
+		} else {
+			return xafXformCaseCls(alTail(cls), bound, flags, alCons(ci, acc), anyChg)
+		}
+	}
+}
+
+// Mark core rewrite targets (`t`, `cond`, `and`, `or`, `->>`, `let*`) as shadowed when mentioned in a pattern.
+func xafBindPatSpecials(patNd any, bound any) any {
+	b1 := func() any { if alTruthy(xafMentionsSym(patNd, "t")) { return alPut(bound, "t", true) }; return bound }()
+	b2 := func() any { if alTruthy(xafMentionsSym(patNd, "cond")) { return alPut(b1, "cond", true) }; return b1 }()
+	b3 := func() any { if alTruthy(xafMentionsSym(patNd, "and")) { return alPut(b2, "and", true) }; return b2 }()
+	b4 := func() any { if alTruthy(xafMentionsSym(patNd, "or")) { return alPut(b3, "or", true) }; return b3 }()
+	b5 := func() any { if alTruthy(xafMentionsSym(patNd, "->>")) { return alPut(b4, "->>", true) }; return b4 }()
+	b6 := func() any { if alTruthy(xafMentionsSym(patNd, "let*")) { return alPut(b5, "let*", true) }; return b5 }()
+	return b6
+}
+
+// Transform `match`/`recv-match` clause guards and bodies with pattern variables added to the bound map.
+func xafXformMatchCls(cls any, bound any, flags any, acc any, anyChg any) (any, any) {
+	if (cls == nil) {
+		return anyChg, reverse(acc)
+	} else {
+		ci := alHead(cls)
+		cnd := xafItemNode(ci)
+		if (alEq(alAt(cnd, 0), alSym("list")) && pairp(alAt(cnd, 1)) && pairp(alTail(alAt(cnd, 1)))) {
+			patNd := xafItemNode(alHead(alAt(cnd, 1)))
+			b1 := xafBindPatSpecials(patNd, bound)
+			b2 := func() any { if alTruthy(alAt(flags, 4)) { return xafBindPatVars(patNd, b1) }; return b1 }()
+			rest := alTail(alAt(cnd, 1))
+			if (alEqual(xafSymLow(xafItemNode(alHead(rest))), ":when") && pairp(alTail(rest)) && pairp(alTail(alTail(rest)))) {
+				chg1, g2 := xafXformNode(xafItemNode(alHead(alTail(rest))), b2, flags)
+				chg2, bd2 := xafXformItems(alTail(alTail(rest)), b2, flags, nil, nil)
+				chg := alOr(chg1, func() any { return chg2 })
+				ci2 := func() any { if alTruthy(chg) { return xafItemWithNode(ci, xafMkListNode(alCons(alHead(alAt(cnd, 1)), alCons(alHead(rest), alCons(xafItemWithNode(alHead(alTail(rest)), g2), bd2))), alAt(cnd, 2))) }; return ci }()
+				return xafXformMatchCls(alTail(cls), bound, flags, alCons(ci2, acc), alOr(anyChg, func() any { return chg }))
+			} else {
+				chg, bd2 := xafXformItems(rest, b2, flags, nil, nil)
+				ci2 := func() any { if alTruthy(chg) { return xafItemWithNode(ci, xafMkListNode(alCons(alHead(alAt(cnd, 1)), bd2), alAt(cnd, 2))) }; return ci }()
+				return xafXformMatchCls(alTail(cls), bound, flags, alCons(ci2, acc), alOr(anyChg, func() any { return chg }))
+			}
+		} else {
+			return xafXformMatchCls(alTail(cls), bound, flags, alCons(ci, acc), anyChg)
+		}
+	}
+}
+
+// Orchestrate Tier 1 let-folding, iterative `let`/`let*` flattening, `->>` threading, and Tier 2 folding on let forms.
+func xafXformLetForm(nd any, hn any, bound any, flags any) (any, any) {
+	items := alAt(nd, 1)
+	bndsIt := alHead(alTail(items))
+	bndsNd := xafItemNode(bndsIt)
+	body := alTail(alTail(items))
+	isStar := alEqual(hn, "let*")
+	if (!(alEq(alAt(bndsNd, 0), alSym("list")))) {
+		return nil, nd
+	} else {
+		lt1Chg, lt1Nd := func() any { if (alTruthy(alAt(flags, 4)) && (!(alTruthy(alAt(flags, 5)))) && alEqual(hn, "let")) { return xafTryFoldLetT1(nd, bound, flags) }; return alValues(nil, nd) }()
+		if alTruthy(lt1Chg) {
+			return true, lt1Nd
+		} else {
+			flatChg, fnd := func() any { if (alTruthy(alAt(flags, 0)) && (!(alHas(bound, "let*"))) && (alEqual(hn, "let") || alEqual(hn, "let*"))) { return xafFlattenLetLoop(nd, nil, nil, nil) }; return alValues(nil, nd) }()
+			fitems := alAt(fnd, 1)
+			fhn := xafSymLow(xafItemNode(alHead(fitems)))
+			fbndsIt := alHead(alTail(fitems))
+			fbndsNd := xafItemNode(fbndsIt)
+			fbody := alTail(alTail(fitems))
+			fstar := alEqual(fhn, "let*")
+			bchg, b2, nb := xafXformLetBnds(alAt(fbndsNd, 1), bound, bound, fstar, flags, nil, nil)
+			bdchg, bd2 := xafXformItems(fbody, nb, flags, nil, nil)
+			any1 := alOr(flatChg, func() any { return alOr(bchg, func() any { return bdchg }) })
+			cur := func() any { if alTruthy(any1) { return xafMkListNode(alCons(alHead(fitems), alCons(xafItemWithNode(fbndsIt, func() any { if alTruthy(bchg) { return xafMkListNode(b2, alAt(fbndsNd, 2)) }; return fbndsNd }()), bd2)), alAt(fnd, 2)) }; return nd }()
+			flat2, fnd2 := func() any { if (alTruthy(alAt(flags, 0)) && (!(alHas(bound, "let*"))) && (alEqual(fhn, "let") || alEqual(fhn, "let*"))) { return xafFlattenLetLoop(cur, nil, nil, nil) }; return alValues(nil, cur) }()
+			any2 := alOr(any1, func() any { return flat2 })
+			c2items := alAt(fnd2, 1)
+			c2hn := xafSymLow(xafItemNode(alHead(c2items)))
+			c2bnds := xafItemNode(alHead(alTail(c2items)))
+			c2body := alTail(alTail(c2items))
+			resChg, resNd := func() any {
+	if (alTruthy(alAt(flags, 1)) && alEqual(c2hn, "let*") && pairp(c2body) && (alTail(c2body) == nil) && alEq(alAt(c2bnds, 0), alSym("list"))) {
+		tchg, tnd := xafTryThreadLetstar(alHead(c2items), alHead(alTail(c2items)), alHead(c2body), alAt(fnd2, 2), bound)
+		if alTruthy(tchg) {
+			return alValues(true, tnd)
+		} else {
+			return alValues(any2, fnd2)
+		}
+	} else {
+		return alValues(any2, fnd2)
+	}
+}()
+			if (alTruthy(alAt(flags, 4)) && (!(alTruthy(alAt(flags, 5))))) {
+				m2chg, m2nd := xafTryFoldT2(resNd, bound, nil)
+				if alTruthy(m2chg) {
+					return true, m2nd
+				} else {
+					return resChg, resNd
+				}
+			} else {
+				return resChg, resNd
+			}
+		}
+	}
+}
+
+// Orchestrate then-guard `and` folding, else-if `cond` flattening, and Tier 1/Tier 2 folding on `if` forms.
+func xafXformIfForm(nd any, bound any, flags any) (any, any) {
+	items := alAt(nd, 1)
+	achg, a2 := xafXformItems(alTail(items), bound, flags, nil, nil)
+	cur := func() any { if alTruthy(achg) { return xafMkListNode(alCons(alHead(items), a2), alAt(nd, 2)) }; return nd }()
+	gchg, gnd := func() any { if alTruthy(alAt(flags, 3)) { return xafTryThenGuard(cur, bound) }; return alValues(nil, cur) }()
+	cur2 := func() any { if alTruthy(gchg) { return gnd }; return cur }()
+	cchg, cnd := func() any { if alTruthy(alAt(flags, 2)) { return xafTryElseifToCond(cur2, bound) }; return alValues(nil, cur2) }()
+	cur3 := func() any { if alTruthy(cchg) { return cnd }; return cur2 }()
+	any1 := alOr(achg, func() any { return alOr(gchg, func() any { return cchg }) })
+	if ((!(alTruthy(alAt(flags, 4)))) || alTruthy(alAt(flags, 5))) {
+		return any1, cur3
+	} else {
+		t1chg, t1nd := func() any { if alEqual(xafListHeadLow(cur3), "if") { return xafTryFoldIfT1(cur3, bound) }; return alValues(nil, cur3) }()
+		if alTruthy(t1chg) {
+			return true, t1nd
+		} else {
+			t2chg, t2nd := xafTryFoldT2(cur3, bound, nil)
+			if alTruthy(t2chg) {
+				return true, t2nd
+			} else {
+				return any1, cur3
+			}
+		}
+	}
+}
+
+// Partition optional `-> RetType` and `!cap` annotations from a function definition's body items.
+func xafSkipDefunHeader(rest any) (any, any) {
+	h1 := func() any { if (pairp(rest) && alEqual(xafSymLow(xafItemNode(alHead(rest))), "->") && pairp(alTail(rest)) && pairp(alTail(alTail(rest)))) { return []any{alHead(rest), alHead(alTail(rest))} }; return nil }()
+	r1 := func() any { if (h1 == nil) { return rest }; return alTail(alTail(rest)) }()
+	c0 := func() any { if (pairp(r1) && pairp(alTail(r1))) { return xafItemNode(alHead(r1)) }; return nil }()
+	isCap := alAnd((!(c0 == nil)), func() any { return alOr(alAnd(xafIsSymNode(c0), func() any { return ((alLen(alAt(c0, 2)) > 0) && (alAt(alAt(c0, 2), 0) == 33)) }), func() any { return alAnd(alEq(alAt(c0, 0), alSym("list")), func() any { return alAnd(pairp(alAt(c0, 1)), func() any { return func() any {
+	s := xafSymLow(xafItemNode(alHead(alAt(c0, 1))))
+	return ((!(s == nil)) && (alLen(s) > 0) && (alAt(s, 0) == 33))
+}() }) }) }) })
+	if alTruthy(isCap) {
+		return xafAppend(h1, []any{alHead(r1)}), alTail(r1)
+	} else {
+		return h1, r1
+	}
+}
+
+// Separate leading `requires`/`ensures`/`decreases`/`invariant` contracts so formatting does not rewrite them.
+func xafSkipDefunContracts(rest any, acc any) (any, any) {
+	if (pairp(rest) && pairp(alTail(rest))) {
+		hn := xafListHeadLow(xafItemNode(alHead(rest)))
+		if (alEqual(hn, "requires") || alEqual(hn, "ensures") || alEqual(hn, "decreases") || alEqual(hn, "invariant")) {
+			return xafSkipDefunContracts(alTail(rest), alCons(alHead(rest), acc))
+		} else {
+			return reverse(acc), rest
+		}
+	} else {
+		return reverse(acc), rest
+	}
+}
+
+// Top-level CST node transformer; folds discovered templates in preorder before descending.
+func xafXformNode(nd any, bound any, flags any) (any, any) {
+	if (alTruthy(alAt(flags, 5)) && alEq(alAt(nd, 0), alSym("list")) && pairp(alAt(nd, 1))) {
+		head := xafItemNode(alHead(alAt(nd, 1)))
+		name := xafSymLow(head)
+		if ((name == nil) || alTruthy(xafDiscSkipFormP(name, bound)) || alTruthy(xafT2BadTmplHeadP(head))) {
+			return xafXformNodeInner(nd, bound, flags)
+		} else {
+			folded, result := xafTryFoldT2(nd, bound, true)
+			if alTruthy(folded) {
+				return true, result
+			} else {
+				return xafXformNodeInner(nd, bound, flags)
+			}
+		}
+	} else {
+		return xafXformNodeInner(nd, bound, flags)
+	}
+}
+
+// Dispatch lexical-scope-aware AST transformations across all Alien special forms and function calls.
+func xafXformNodeInner(nd any, bound any, flags any) any {
+	k := alAt(nd, 0)
+	if (alEq(k, alSym("atom")) || alEq(k, alSym("quote")) || alEq(k, alSym("vec")) || alEq(k, alSym("dot"))) {
+		return alValues(nil, nd)
+	} else if alEq(k, alSym("list")) {
+		items := alAt(nd, 1)
+		if (items == nil) {
+			return alValues(nil, nd)
+		} else {
+			hn := xafSymLow(xafItemNode(alHead(items)))
+			if (alEqual(hn, "quote") || alEqual(hn, "quasiquote") || alEqual(hn, "unquote") || alEqual(hn, "unquote-splicing") || alEqual(hn, "defmacro") || alEqual(hn, "__xa_vec_lit") || alEqual(hn, "struct") || alEqual(hn, "defstruct") || alEqual(hn, "data") || alEqual(hn, "export") || alEqual(hn, "import") || alEqual(hn, "law") || alEqual(hn, "bidi-law") || alEqual(hn, "verify-theorem") || alTruthy(xafIsUserMacP(hn, bound)) || (alTruthy(alAt(flags, 4)) && (alEqual(hn, "requires") || alEqual(hn, "ensures") || alEqual(hn, "decreases") || alEqual(hn, "invariant") || alTruthy(xafIsT1ActiveHeadP(hn, bound))))) {
+				return alValues(nil, nd)
+			} else if (alTruthy(xafDefunHeadP(hn)) && (xafListLen(items) >= 4) && alEq(alAt(xafItemNode(nth(2, items)), 0), alSym("list"))) {
+				pitems := alAt(xafItemNode(nth(2, items)), 1)
+				b2 := xafBindParamsMap(pitems, bound)
+				hdr, rest1 := xafSkipDefunHeader(alTail(alTail(alTail(items))))
+				ctrs, body := xafSkipDefunContracts(rest1, nil)
+				chg, body2 := xafXformItems(body, b2, flags, nil, nil)
+				return xafRetListIf(chg, alCons(alHead(items), alCons(alHead(alTail(items)), alCons(nth(2, items), xafAppend(hdr, xafAppend(ctrs, body2))))), alAt(nd, 2), nd)
+			} else if (alEqual(hn, "module") && (xafListLen(items) >= 3)) {
+				mmacs := xafCollectModMacs(alTail(alTail(items)), nil)
+				mb0 := xafAddMacNames(nil, mmacs, bound)
+				if alTruthy(alAt(flags, 4)) {
+					mmods := alGet(bound, "__xaf_mmods__")
+					mexports := alGet(bound, "__xaf_mexports__")
+					ftd := alGet(bound, "__xaf_file_topdefs__")
+					mfctx := xafBuildFoldCtxInit(alTail(alTail(items)), true, ftd)
+					maconf := xafCollectAliasConflicts(alTail(alTail(items)), mmods, map[any]any{})
+					mb := alPut(mb0, "__xaf_fold_ctx__", mfctx)
+					chg, b2 := xafXformScopeItems(alTail(alTail(items)), mb, flags, mmods, mexports, maconf, nil, nil)
+					return xafRetListIf(chg, alCons(alHead(items), alCons(alHead(alTail(items)), b2)), alAt(nd, 2), nd)
+				} else {
+					chg, b2 := xafXformItems(alTail(alTail(items)), mb0, flags, nil, nil)
+					return xafRetListIf(chg, alCons(alHead(items), alCons(alHead(alTail(items)), b2)), alAt(nd, 2), nd)
+				}
+			} else if ((alEqual(hn, "let") || alEqual(hn, "let*") || alEqual(hn, "par-let")) && (xafListLen(items) >= 3)) {
+				return xafXformLetForm(nd, hn, bound, flags)
+			} else if ((alEqual(hn, "mv-let") || alEqual(hn, "bind")) && (xafListLen(items) >= 4) && alEq(alAt(xafItemNode(alHead(alTail(items))), 0), alSym("list"))) {
+				vitems := alAt(xafItemNode(alHead(alTail(items))), 1)
+				b2 := xafBindParamsMap(vitems, bound)
+				chg1, p2 := xafXformNode(xafItemNode(nth(2, items)), bound, flags)
+				chg2, bd2 := xafXformItems(alTail(alTail(alTail(items))), b2, flags, nil, nil)
+				return xafFinishListNode(alOr(chg1, func() any { return chg2 }), alCons(alHead(items), alCons(alHead(alTail(items)), alCons(xafItemWithNode(nth(2, items), p2), bd2))), alAt(nd, 2), nd, bound, flags)
+			} else if (alEqual(hn, "lambda") && (xafListLen(items) >= 3) && alEq(alAt(xafItemNode(alHead(alTail(items))), 0), alSym("list"))) {
+				b2 := xafBindParamsMap(alAt(xafItemNode(alHead(alTail(items))), 1), bound)
+				chg, bd2 := xafXformItems(alTail(alTail(items)), b2, flags, nil, nil)
+				return xafFinishListNode(chg, alCons(alHead(items), alCons(alHead(alTail(items)), bd2)), alAt(nd, 2), nd, bound, flags)
+			} else if alEqual(hn, "if") {
+				return xafXformIfForm(nd, bound, flags)
+			} else if (alEqual(hn, "case") && (xafListLen(items) >= 2)) {
+				chg1, k2 := xafXformNode(xafItemNode(alHead(alTail(items))), bound, flags)
+				chg2, c2 := xafXformCaseCls(alTail(alTail(items)), bound, flags, nil, nil)
+				return xafFinishListNode(alOr(chg1, func() any { return chg2 }), alCons(alHead(items), alCons(xafItemWithNode(alHead(alTail(items)), k2), c2)), alAt(nd, 2), nd, bound, flags)
+			} else if (alEqual(hn, "match") && (xafListLen(items) >= 2)) {
+				chg1, s2 := xafXformNode(xafItemNode(alHead(alTail(items))), bound, flags)
+				chg2, c2 := xafXformMatchCls(alTail(alTail(items)), bound, flags, nil, nil)
+				return xafFinishListNode(alOr(chg1, func() any { return chg2 }), alCons(alHead(items), alCons(xafItemWithNode(alHead(alTail(items)), s2), c2)), alAt(nd, 2), nd, bound, flags)
+			} else if alEqual(hn, "recv-match") {
+				chg, c2 := xafXformMatchCls(alTail(items), bound, flags, nil, nil)
+				return xafFinishListNode(chg, alCons(alHead(items), c2), alAt(nd, 2), nd, bound, flags)
+			} else if (alEqual(hn, "->>") && pairp(alTail(items))) {
+				chg1, init2 := xafXformNode(xafItemNode(alHead(alTail(items))), bound, flags)
+				chg2, steps2 := xafXformThreadSteps(alTail(alTail(items)), bound, flags, nil, nil)
+				return xafFinishListNode(alOr(chg1, func() any { return chg2 }), alCons(alHead(items), alCons(func() any { if alTruthy(chg1) { return xafItemWithNode(alHead(alTail(items)), init2) }; return alHead(alTail(items)) }(), steps2)), alAt(nd, 2), nd, bound, flags)
+			} else if alEqual(hn, "cond") {
+				chg, cls2 := xafXformCondCls(alTail(items), bound, flags, nil, nil)
+				return xafFinishListNode(chg, alCons(alHead(items), cls2), alAt(nd, 2), nd, bound, flags)
+			} else if (alTruthy(alAt(flags, 3)) && (alEqual(hn, "and") || alEqual(hn, "or")) && (!(alHas(bound, hn))) && pairp(alTail(items))) {
+				achg, a2 := xafXformItems(alTail(items), bound, flags, nil, nil)
+				fchg, flatA, ftrail := xafFlattenAndorItems(a2, hn, nil, nil, alAt(nd, 2), nil)
+				return xafFinishListNode(alOr(achg, func() any { return fchg }), alCons(alHead(items), flatA), ftrail, nd, bound, flags)
+			} else {
+				chg, xs2 := xafXformItems(items, bound, flags, nil, nil)
+				return xafFinishListNode(chg, xs2, alAt(nd, 2), nd, bound, flags)
+			}
+		}
+	} else {
+		return alValues(nil, nd)
+	}
+}
+
+// Splice nested same-operator `(and ...)` or `(or ...)` children while preserving comments and skipping 0-arg forms.
+func xafFlattenAndorItems(items any, op any, acc any, accTrail any, origTrail any, chg any) (any, any, any) {
+	if (items == nil) {
+		return chg, reverse(acc), xafAppend(accTrail, origTrail)
+	} else {
+		it := alHead(items)
+		nd := xafItemNode(it)
+		if (alEqual(xafListHeadLow(nd), op) && pairp(alTail(alAt(nd, 1)))) {
+			cargs := alTail(alAt(nd, 1))
+			lead := xafAppend(xafStripBlankTriv(xafItemTriv(it), nil), xafItemExtraCmts(alHead(alAt(nd, 1))))
+			eol := xafItemEol(it)
+			cargs2 := func() any { if (lead == nil) { return cargs }; return alCons(xafPrependTrivToItem(lead, alHead(cargs)), alTail(cargs)) }()
+			ctrail0 := xafStripBlankTriv(alAt(nd, 2), nil)
+			ctrail := func() any { if (alLen(eol) > 0) { return xafAppend(ctrail0, []any{alCons(alSym("cmt"), eol)}) }; return ctrail0 }()
+			rem := alTail(items)
+			if (pairp(rem) && (!(ctrail == nil))) {
+				return xafFlattenAndorItems(alCons(xafPrependTrivToItem(ctrail, alHead(rem)), alTail(rem)), op, xafRevAppend(cargs2, acc), accTrail, origTrail, true)
+			} else {
+				return xafFlattenAndorItems(rem, op, xafRevAppend(cargs2, acc), xafAppend(accTrail, ctrail), origTrail, true)
+			}
+		} else {
+			return xafFlattenAndorItems(alTail(items), op, alCons(it, acc), accTrail, origTrail, chg)
+		}
+	}
+}
+
+// Transform test and body expressions inside every clause of a `cond` form.
+func xafXformCondCls(cls any, bound any, flags any, acc any, anyChg any) (any, any) {
+	if (cls == nil) {
+		return anyChg, reverse(acc)
+	} else {
+		ci := alHead(cls)
+		cnd := xafItemNode(ci)
+		if alEq(alAt(cnd, 0), alSym("list")) {
+			chg, xs2 := xafXformItems(alAt(cnd, 1), bound, flags, nil, nil)
+			ci2 := func() any { if alTruthy(chg) { return xafMkItem(xafItemTriv(ci), xafMkListNode(xs2, alAt(cnd, 2)), xafItemEol(ci)) }; return ci }()
+			return xafXformCondCls(alTail(cls), bound, flags, alCons(ci2, acc), alOr(anyChg, func() any { return chg }))
+		} else {
+			return xafXformCondCls(alTail(cls), bound, flags, alCons(ci, acc), anyChg)
+		}
+	}
+}
+
+// Scan string literal state across [i, end)
+// Count leading ASCII space characters on a line to compute relative indentation shifts.
+func xafCountLeadSpaces(s any, i any, n any) any {
+	if (i >= n) {
+		return 0
+	} else if (alAt(s, i) == 32) {
+		return alWrap((1 + xafCountLeadSpaces(s, alWrap((i + 1)), n)))
+	} else {
+		return 0
+	}
+}
+
+// Shift indentation of subsequent lines in a verbatim span while leaving multi-line string/|symbol| bodies untouched.
+func xafReindentLines(s any, i any, n any, delta any, instr any, acc any) any {
+	if (i >= n) {
+		return bytesConcat(reverse(acc))
+	} else {
+		nl := bytesFindByte(s, i, 10)
+		lend := func() any { if (nl < 0) { return n }; return nl }()
+		nxt := func() any { if (nl < 0) { return n }; return alWrap((nl + 1)) }()
+		line := alSub(s, i, lend)
+		nlS := func() any { if (nl < 0) { return "" }; return "\n" }()
+		instr2 := xafScanMode(s, i, lend, instr, nil)
+		if (alTruthy(xafLitP(instr)) || (alLen(line) == 0)) {
+			return xafReindentLines(s, nxt, n, delta, instr2, alCons(alCat(line, nlS), acc))
+		} else {
+			lsp := xafCountLeadSpaces(s, i, lend)
+			nind := alWrap((lsp + delta))
+			cind := func() any { if (nind < 0) { return 0 }; return nind }()
+			rest := alSub(s, alWrap((i + lsp)), lend)
+			return xafReindentLines(s, nxt, n, delta, instr2, alCons(alCat(xafSpaces(cind), rest, nlS), acc))
+		}
+	}
+}
+
+// Emit an untouched source span verbatim, reindenting continuation lines only when its starting column changed.
+func xafReindentSpan(src any, st any, en any, oldCol any, newCol any) any {
+	raw := alSub(src, st, en)
+	if ((oldCol == newCol) || (!alTruthy(xafHasNl(raw)))) {
+		return raw
+	} else {
+		nl := bytesFindByte(raw, 0, 10)
+		first := alSub(raw, 0, alWrap((nl + 1)))
+		instr1 := xafScanMode(raw, 0, nl, nil, nil)
+		delta := alWrap((newCol - oldCol))
+		return alCat(first, xafReindentLines(raw, alWrap((nl + 1)), alLen(raw), delta, instr1, nil))
+	}
+}
+
+// Render leading blank lines and `;` comments aligned to the target column.
+func xafEmitTriv(triv any, col any, acc any) any {
+	if (triv == nil) {
+		return bytesConcat(reverse(acc))
+	} else {
+		t0 := alHead(triv)
+		if alEq(alHead(t0), alSym("blank")) {
+			return xafEmitTriv(alTail(triv), col, alCons("\n", acc))
+		} else {
+			return xafEmitTriv(alTail(triv), col, alCons(alCat(xafSpaces(col), alTail(t0), "\n"), acc))
+		}
+	}
+}
+
+// Close a formatted S-expression, breaking onto a new indented line if trailing comments are present.
+func xafEmitClose(bodyS any, trail any, col any) any {
+	trS := xafEmitTriv(xafStripBlankTriv(trail, nil), col, nil)
+	needNl := alOr((alLen(trS) > 0), func() any { return xafHasTrailingLineCmt(bodyS) })
+	if alTruthy(needNl) {
+		return alCat(bodyS, "\n", trS, xafSpaces(col), ")")
+	} else {
+		return alCat(bodyS, ")")
+	}
+}
+
+// Emit a CST item's node followed by any attached same-line EOL comment.
+func xafEmitItemBody(src any, it any, col any) any {
+	s := xafEmitNode(src, xafItemNode(it), col)
+	eol := xafItemEol(it)
+	if (alLen(eol) > 0) {
+		return alCat(s, " ", eol)
+	} else {
+		return s
+	}
+}
+
+// Render a sequence of CST items one per line aligned to a common column.
+func xafEmitLinesLoop(src any, items any, col any, acc any) any {
+	if (items == nil) {
+		return bytesConcat(reverse(acc))
+	} else {
+		it := alHead(items)
+		tr := xafEmitTriv(xafItemTriv(it), col, nil)
+		bs := xafEmitItemBody(src, it, col)
+		sep := func() any { if (alTail(items) == nil) { return "" }; return "\n" }()
+		return xafEmitLinesLoop(src, alTail(items), col, alCons(alCat(tr, xafSpaces(col), bs, sep), acc))
+	}
+}
+
+// Render `let`/`let*` binding pairs aligned under the opening binding paren, keeping comments intact.
+func xafEmitLetBnds(src any, bitems any, bcol any, acc any, firstp any) any {
+	if (bitems == nil) {
+		return bytesConcat(reverse(acc))
+	} else {
+		it := alHead(bitems)
+		tr := xafEmitTriv(xafItemTriv(it), bcol, nil)
+		bs := xafEmitItemBody(src, it, bcol)
+		sep := func() any { if (alTail(bitems) == nil) { return "" }; return "\n" }()
+		if (alTruthy(firstp) && (alLen(tr) == 0)) {
+			return xafEmitLetBnds(src, alTail(bitems), bcol, alCons(alCat(bs, sep), acc), nil)
+		} else {
+			pfx := func() any { if alTruthy(firstp) { return alCat("\n", tr, xafSpaces(bcol)) }; return alCat(tr, xafSpaces(bcol)) }()
+			return xafEmitLetBnds(src, alTail(bitems), bcol, alCons(alCat(pfx, bs, sep), acc), nil)
+		}
+	}
+}
+
+// Render one `cond` clause inline if short and comment-free, otherwise as a multi-line indented block.
+func xafEmitCondClause(src any, ci any, col any) any {
+	cnd := xafItemNode(ci)
+	tr := xafEmitTriv(xafItemTriv(ci), col, nil)
+	eol := xafItemEol(ci)
+	eolS := func() any { if (alLen(eol) > 0) { return alCat(" ", eol) }; return "" }()
+	if (!(alEq(alAt(cnd, 0), alSym("list")))) {
+		return alCat(tr, xafSpaces(col), xafEmitNode(src, cnd, col), eolS)
+	} else {
+		citems := alAt(cnd, 1)
+		if ((citems == nil) || (xafNodeStart(cnd) >= 0)) {
+			return alCat(tr, xafSpaces(col), xafEmitNode(src, cnd, col), eolS)
+		} else if (xafListLen(citems) == 2) {
+			tIt := alHead(citems)
+			bIt := alHead(alTail(citems))
+			tTr := xafStripBlankTriv(xafItemTriv(tIt), nil)
+			ts := xafEmitItemBody(src, tIt, alWrap((col + 1)))
+			bTr := xafItemTriv(bIt)
+			bsInline := xafEmitItemBody(src, bIt, (col + 2 + alLen(ts)))
+			inlineOk := ((tTr == nil) && (bTr == nil) && (alAt(cnd, 2) == nil) && (!alTruthy(xafHasNl(ts))) && (!alTruthy(xafHasTrailingLineCmt(ts))) && (!alTruthy(xafHasNl(bsInline))) && (!alTruthy(xafHasTrailingLineCmt(bsInline))) && ((col + 3 + alLen(ts) + alLen(bsInline)) <= 78))
+			if alTruthy(inlineOk) {
+				return alCat(tr, xafSpaces(col), "(", ts, " ", bsInline, ")", eolS)
+			} else {
+				bcol := alWrap((col + 1))
+				ttrS := xafEmitTriv(tTr, bcol, nil)
+				tHdr := func() any { if (tTr == nil) { return alCat("(", ts) }; return alCat("(\n", ttrS, xafSpaces(bcol), ts) }()
+				btrS := xafEmitTriv(bTr, bcol, nil)
+				bs := xafEmitItemBody(src, bIt, bcol)
+				inner := alCat(tHdr, "\n", btrS, xafSpaces(bcol), bs)
+				return alCat(tr, xafSpaces(col), xafEmitClose(inner, alAt(cnd, 2), bcol), eolS)
+			}
+		} else {
+			tIt := alHead(citems)
+			tTr := xafStripBlankTriv(xafItemTriv(tIt), nil)
+			bcol := alWrap((col + 1))
+			ts := xafEmitItemBody(src, tIt, bcol)
+			tHdr := func() any { if (tTr == nil) { return alCat("(", ts) }; return alCat("(\n", xafEmitTriv(tTr, bcol, nil), xafSpaces(bcol), ts) }()
+			restS := xafEmitLinesLoop(src, alTail(citems), bcol, nil)
+			inner := alCat(tHdr, "\n", restS)
+			return alCat(tr, xafSpaces(col), xafEmitClose(inner, alAt(cnd, 2), bcol), eolS)
+		}
+	}
+}
+
+// Render all clauses of a `cond` form separated by newlines.
+func xafEmitCondClauses(src any, cls any, col any, acc any) any {
+	if (cls == nil) {
+		return bytesConcat(reverse(acc))
+	} else {
+		s := xafEmitCondClause(src, alHead(cls), col)
+		sep := func() any { if (alTail(cls) == nil) { return "" }; return "\n" }()
+		return xafEmitCondClauses(src, alTail(cls), col, alCons(alCat(s, sep), acc))
+	}
+}
+
+// Scan backward for `/` to separate module prefixes from base symbol names.
+func xafFindLastSlash(s any, i any) any {
+	if (i < 0) {
+		return -1
+	} else if (alAt(s, i) == 47) {
+		return i
+	} else {
+		return xafFindLastSlash(s, alWrap((i - 1)))
+	}
+}
+
+// Strip any `mod/` qualifier from a symbol to recognize aliased Tier 1 layout forms.
+func xafBaseSymName(hn any) any {
+	if (hn == nil) {
+		return nil
+	} else {
+		sl := xafFindLastSlash(hn, alWrap((alLen(hn) - 1)))
+		if (sl < 0) {
+			return hn
+		} else {
+			return alSub(hn, alWrap((sl + 1)), alLen(hn))
+		}
+	}
+}
+
+// Try rendering call arguments onto one line; return nil if any argument has comments or newlines.
+func xafEmitInlineArgs(src any, items any, col any, acc any) any {
+	if (items == nil) {
+		return bytesConcat(reverse(acc))
+	} else {
+		it := alHead(items)
+		tr := xafItemTriv(it)
+		eol := xafItemEol(it)
+		s := xafEmitNode(src, xafItemNode(it), col)
+		if ((!(tr == nil)) || (alLen(eol) > 0) || alTruthy(xafHasNl(s))) {
+			return nil
+		} else {
+			return xafEmitInlineArgs(src, alTail(items), (col + 1 + alLen(s)), alCons(alCat(" ", s), acc))
+		}
+	}
+}
+
+// Pretty-print a CST node: verbatim-reindent unmodified spans and lay out rewritten forms cleanly.
+func xafEmitNode(src any, nd any, col any) any {
+	st := xafNodeStart(nd)
+	if (st >= 0) {
+		return xafReindentSpan(src, st, xafNodeEnd(nd), xafNodeCol(nd), col)
+	} else {
+		k := alAt(nd, 0)
+		if alEq(k, alSym("atom")) {
+			return alAt(nd, 1)
+		} else if alEq(k, alSym("quote")) {
+			qi := alAt(nd, 2)
+			qtr := xafStripBlankTriv(xafItemTriv(qi), nil)
+			if (qtr == nil) {
+				return alCat(alAt(nd, 1), xafEmitItemBody(src, qi, alWrap((col + alLen(alAt(nd, 1))))))
+			} else {
+				return alCat(alAt(nd, 1), "\n", xafEmitTriv(qtr, col, nil), xafSpaces(col), xafEmitItemBody(src, qi, col))
+			}
+		} else if alEq(k, alSym("vec")) {
+			items := alAt(nd, 1)
+			trail := alAt(nd, 2)
+			if (items == nil) {
+				return xafEmitClose("#(", trail, alWrap((col + 2)))
+			} else {
+				inl := func() any { if (trail == nil) { return xafEmitInlineArgs(src, items, alWrap((col + 2)), nil) }; return nil }()
+				if ((!(inl == nil)) && ((col + 2 + alLen(inl)) <= 78)) {
+					return alCat("#(", alSub(inl, 1, alLen(inl)), ")")
+				} else {
+					return xafEmitClose(alCat("#(\n", xafEmitLinesLoop(src, items, alWrap((col + 2)), nil)), trail, alWrap((col + 2)))
+				}
+			}
+		} else if alEq(k, alSym("list")) {
+			items := alAt(nd, 1)
+			trail := alAt(nd, 2)
+			if (items == nil) {
+				return xafEmitClose("(", trail, alWrap((col + 2)))
+			} else {
+				hdIt := alHead(items)
+				hdNd := xafItemNode(hdIt)
+				hn := xafSymLow(hdNd)
+				args := alTail(items)
+				hdS := xafEmitNode(src, hdNd, alWrap((col + 1)))
+				if alTruthy(xafItemHasCmtsP(hdIt)) {
+					hdTr := xafStripBlankTriv(xafItemTriv(hdIt), nil)
+					hdB := xafEmitItemBody(src, hdIt, func() any { if (hdTr == nil) { return alWrap((col + 1)) }; return alWrap((col + 2)) }())
+					pfx := func() any { if (hdTr == nil) { return alCat("(", hdB) }; return alCat("(\n", xafEmitTriv(hdTr, alWrap((col + 2)), nil), xafSpaces(alWrap((col + 2))), hdB) }()
+					restS := func() any { if (args == nil) { return "" }; return alCat("\n", xafEmitLinesLoop(src, args, alWrap((col + 2)), nil)) }()
+					return xafEmitClose(alCat(pfx, restS), trail, alWrap((col + 2)))
+				} else if ((alEqual(hn, "let") || alEqual(hn, "let*") || alEqual(hn, "par-let")) && pairp(args) && pairp(alTail(args)) && alEq(alAt(xafItemNode(alHead(args)), 0), alSym("list"))) {
+					bndsIt := alHead(args)
+					bndsNd := xafItemNode(bndsIt)
+					bitems := alAt(bndsNd, 1)
+					bndsTr := xafStripBlankTriv(xafItemTriv(bndsIt), nil)
+					bndsEol := xafItemEol(bndsIt)
+					bndsEolS := func() any { if (alLen(bndsEol) > 0) { return alCat(" ", bndsEol) }; return "" }()
+					bcol := func() any { if (bndsTr == nil) { return (col + alLen(hn) + 3) }; return alWrap((col + 3)) }()
+					bstr := func() any { if (bitems == nil) { return xafEmitClose("(", alAt(bndsNd, 2), bcol) }; return xafEmitClose(alCat("(", xafEmitLetBnds(src, bitems, bcol, nil, true)), alAt(bndsNd, 2), bcol) }()
+					bodyS := xafEmitLinesLoop(src, alTail(args), alWrap((col + 2)), nil)
+					inner := func() any { if (bndsTr == nil) { return alCat("(", hdS, " ", bstr, bndsEolS, "\n", bodyS) }; return alCat("(", hdS, "\n", xafEmitTriv(bndsTr, alWrap((col + 2)), nil), xafSpaces(alWrap((col + 2))), bstr, bndsEolS, "\n", bodyS) }()
+					return xafEmitClose(inner, trail, alWrap((col + 2)))
+				} else if (alEqual(hn, "->>") && pairp(args)) {
+					initIt := alHead(args)
+					steps := alTail(args)
+					initTr := xafStripBlankTriv(xafItemTriv(initIt), nil)
+					initS := xafEmitItemBody(src, initIt, alWrap((col + 5)))
+					if (steps == nil) {
+						if (initTr == nil) {
+							return xafEmitClose(alCat("(->> ", initS), trail, alWrap((col + 2)))
+						} else {
+							return xafEmitClose(alCat("(->>\n", xafEmitTriv(initTr, alWrap((col + 2)), nil), xafSpaces(alWrap((col + 2))), xafEmitItemBody(src, initIt, alWrap((col + 2)))), trail, alWrap((col + 2)))
+						}
+					} else {
+						stS := xafEmitLinesLoop(src, steps, alWrap((col + 2)), nil)
+						hdr := func() any { if ((initTr == nil) && (!alTruthy(xafHasNl(initS)))) { return alCat("(->> ", initS, "\n") }; return alCat("(->>\n", xafEmitTriv(initTr, alWrap((col + 2)), nil), xafSpaces(alWrap((col + 2))), xafEmitItemBody(src, initIt, alWrap((col + 2))), "\n") }()
+						return xafEmitClose(alCat(hdr, stS), trail, alWrap((col + 2)))
+					}
+				} else if alEqual(hn, "cond") {
+					if (args == nil) {
+						return xafEmitClose("(cond", trail, alWrap((col + 2)))
+					} else {
+						cs := xafEmitCondClauses(src, args, alWrap((col + 2)), nil)
+						return xafEmitClose(alCat("(cond\n", cs), trail, alWrap((col + 2)))
+					}
+				} else if (alEqual(hn, "if") && (xafListLen(args) >= 2)) {
+					tIt := alHead(args)
+					tS := xafEmitItemBody(src, tIt, alWrap((col + 4)))
+					tTr := xafStripBlankTriv(xafItemTriv(tIt), nil)
+					bS := xafEmitLinesLoop(src, alTail(args), alWrap((col + 2)), nil)
+					hdr := func() any { if (tTr == nil) { return alCat("(if ", tS, "\n") }; return alCat("(if\n", xafEmitTriv(tTr, alWrap((col + 2)), nil), xafSpaces(alWrap((col + 2))), xafEmitItemBody(src, tIt, alWrap((col + 2))), "\n") }()
+					return xafEmitClose(alCat(hdr, bS), trail, alWrap((col + 2)))
+				} else if ((alEqual(hn, "def") || alEqual(hn, "defun") || alEqual(hn, "def-") || alEqual(hn, "defun-local")) && (xafListLen(args) >= 3) && (!alTruthy(xafItemHasCmtsP(alHead(args)))) && (!alTruthy(xafItemHasCmtsP(alHead(alTail(args)))))) {
+					hdr, body := xafSkipDefunHeader(alTail(alTail(args)))
+					nmS := xafEmitItemBody(src, alHead(args), (col + alLen(hn) + 2))
+					psS := xafEmitItemBody(src, alHead(alTail(args)), (col + alLen(hn) + 3 + alLen(nmS)))
+					hdrS := func() any {
+	if (hdr == nil) {
+		return ""
+	} else {
+		hs := xafEmitInlineArgs(src, hdr, alWrap((col + 10)), nil)
+		if (hs == nil) {
+			return alCat("\n", xafEmitLinesLoop(src, hdr, alWrap((col + 2)), nil))
+		} else {
+			return hs
+		}
+	}
+}()
+					bS := xafEmitLinesLoop(src, body, alWrap((col + 2)), nil)
+					return xafEmitClose(alCat("(", hdS, " ", nmS, " ", psS, hdrS, "\n", bS), trail, alWrap((col + 2)))
+				} else if ((alEqual(hn, "mv-let") || alEqual(hn, "bind")) && (xafListLen(args) >= 3) && (!alTruthy(xafItemHasCmtsP(alHead(args))))) {
+					vsS := xafEmitItemBody(src, alHead(args), (col + alLen(hn) + 2))
+					prIt := alHead(alTail(args))
+					prS := xafEmitItemBody(src, prIt, (col + alLen(hn) + 3 + alLen(vsS)))
+					bS := xafEmitLinesLoop(src, alTail(alTail(args)), alWrap((col + 2)), nil)
+					hdr := func() any { if ((xafItemTriv(prIt) == nil) && (!alTruthy(xafHasNl(prS))) && ((col + alLen(hn) + 4 + alLen(vsS) + alLen(prS)) <= 84)) { return alCat("(", hdS, " ", vsS, " ", prS, "\n") }; return alCat("(", hdS, " ", vsS, "\n", xafEmitTriv(xafItemTriv(prIt), alWrap((col + 2)), nil), xafSpaces(alWrap((col + 2))), xafEmitItemBody(src, prIt, alWrap((col + 2))), "\n") }()
+					return xafEmitClose(alCat(hdr, bS), trail, alWrap((col + 2)))
+				} else if ((alEqual(hn, "lambda") || alEqual(hn, "case") || alEqual(hn, "match") || alEqual(hn, "module")) && pairp(args) && (!alTruthy(xafItemHasCmtsP(alHead(args))))) {
+					a0S := xafEmitItemBody(src, alHead(args), (col + alLen(hn) + 2))
+					restS := func() any { if (alTail(args) == nil) { return "" }; return alCat("\n", xafEmitLinesLoop(src, alTail(args), alWrap((col + 2)), nil)) }()
+					return xafEmitClose(alCat("(", hdS, " ", a0S, restS), trail, alWrap((col + 2)))
+				} else if (alEqual(hn, "progn") || alEqual(hn, "with-arena") || alEqual(hn, "recv-match")) {
+					if (args == nil) {
+						return xafEmitClose(alCat("(", hdS), trail, alWrap((col + 2)))
+					} else {
+						return xafEmitClose(alCat("(", hdS, "\n", xafEmitLinesLoop(src, args, alWrap((col + 2)), nil)), trail, alWrap((col + 2)))
+					}
+				} else if alTruthy(func() any {
+	bn := xafBaseSymName(hn)
+	return (pairp(args) && (xafListLen(args) >= 3) && (alEqual(bn, "if-let") || alEqual(bn, "when") || alEqual(bn, "unless") || alEqual(bn, "when-let")))
+}()) {
+					a0It := alHead(args)
+					a0S := xafEmitItemBody(src, a0It, (col + 2 + alLen(hdS)))
+					restS := xafEmitLinesLoop(src, alTail(args), alWrap((col + 2)), nil)
+					if ((xafItemTriv(a0It) == nil) && (!alTruthy(xafHasNl(a0S))) && ((col + 3 + alLen(hdS) + alLen(a0S)) <= 76)) {
+						return xafEmitClose(alCat("(", hdS, " ", a0S, "\n", restS), trail, alWrap((col + 2)))
+					} else {
+						return xafEmitClose(alCat("(", hdS, "\n", xafEmitLinesLoop(src, args, alWrap((col + 2)), nil)), trail, alWrap((col + 2)))
+					}
+				} else {
+					inl := func() any { if ((trail == nil) && (!alTruthy(xafHasNl(hdS)))) { return xafEmitInlineArgs(src, args, (col + 1 + alLen(hdS)), nil) }; return nil }()
+					if ((!(inl == nil)) && ((col + 2 + alLen(hdS) + alLen(inl)) <= 80)) {
+						return alCat("(", hdS, inl, ")")
+					} else if (args == nil) {
+						return xafEmitClose(alCat("(", hdS), trail, alWrap((col + 2)))
+					} else {
+						a0It := alHead(args)
+						a0S := xafEmitItemBody(src, a0It, (col + 2 + alLen(hdS)))
+						if ((xafItemTriv(a0It) == nil) && (!alTruthy(xafHasNl(a0S))) && ((col + 3 + alLen(hdS) + alLen(a0S)) <= 76)) {
+							restS := func() any { if (alTail(args) == nil) { return "" }; return alCat("\n", xafEmitLinesLoop(src, alTail(args), alWrap((col + 2)), nil)) }()
+							return xafEmitClose(alCat("(", hdS, " ", a0S, restS), trail, alWrap((col + 2)))
+						} else {
+							return xafEmitClose(alCat("(", hdS, "\n", xafEmitLinesLoop(src, args, alWrap((col + 2)), nil)), trail, alWrap((col + 2)))
+						}
+					}
+				}
+			}
+		} else {
+			return ""
+		}
+	}
+}
+
+// Render top-level CST items with their leading trivia separated by trailing newlines.
+func xafEmitTopLoop(src any, items any, acc any) any {
+	if (items == nil) {
+		return bytesConcat(reverse(acc))
+	} else {
+		it := alHead(items)
+		tr := xafEmitTriv(xafItemTriv(it), 0, nil)
+		bs := xafEmitItemBody(src, it, 0)
+		return xafEmitTopLoop(src, alTail(items), alCons(alCat(tr, bs, "\n"), acc))
+	}
+}
+
+// The compiler's own reader (builtin parse-lisp) is the oracle for what is valid source. A source it rejects is rejected with
+// its message; a source it accepts but this CST reader does not is an internal reader disagreement (fail closed); and a
+// rewritten file that parse-lisp no longer reads is never returned.
+// !caps: !try
+func xafRefParse(src any) any {
+	r := xaTry(func() any {
+	return parseLisp(src)
+})
+	if alEq(alAt(r, 0), alSym("ok")) {
+		return alCons(true, alAt(r, 1))
+	} else {
+		return alCons(nil, alAt(r, 1))
+	}
+}
+
+// Parse, collect scope/macro tables, transform, emit, and re-parse-check a source string.
+// !caps: !try
+func xafFormatChecked(src any, flags any) (any, any, any) {
+	ok, items, trail := xafParseCst(src)
+	if (ok == nil) {
+		return nil, alCat("internal reader disagreement (parse-lisp accepts this source): ", items), nil
+	} else {
+		hasUq := xafItemsHaveUqOrImpLoop(xafPushItemNodes(items, nil))
+		initB := func() any { if alTruthy(hasUq) { return alPut(map[any]any{}, "__xaf_uq_file__", true) }; return map[any]any{} }()
+		b0, mmods, mexports := xafCollectMacrosWithMods(items, initB)
+		if alTruthy(alAt(flags, 4)) {
+			fctx0 := xafBuildFoldCtxInit(items, nil, nil)
+			aconf := xafCollectAliasConflicts(items, mmods, map[any]any{})
+			b1 := alPut(alPut(alPut(alPut(b0, "__xaf_mmods__", mmods), "__xaf_mexports__", mexports), "__xaf_file_topdefs__", alAt(fctx0, 2)), "__xaf_fold_ctx__", fctx0)
+			chg, items2 := xafXformScopeItems(items, b1, flags, mmods, mexports, aconf, nil, nil)
+			if (!alTruthy(chg)) {
+				return true, nil, src
+			} else {
+				return xafCheckedOut(alCat(xafEmitTopLoop(src, items2, nil), xafEmitTriv(trail, 0, nil)))
+			}
+		} else {
+			chg, items2 := xafXformItems(items, b0, flags, nil, nil)
+			if (!alTruthy(chg)) {
+				return true, nil, src
+			} else {
+				return xafCheckedOut(alCat(xafEmitTopLoop(src, items2, nil), xafEmitTriv(trail, 0, nil)))
+			}
+		}
+	}
+}
+
+// ours: a rewrite must still parse (fail closed instead of writing a broken file)
+// !caps: !try
+func xafCheckedOut(out any) (any, any, any) {
+	chk := xafRefParse(out)
+	if alTruthy(alHead(chk)) {
+		return true, true, out
+	} else {
+		return nil, alCat("internal error: rewritten output does not parse: ", alTail(chk)), nil
+	}
+}
+
+// Public formatting pipeline: validate input via `parse-lisp`, transform, and fail closed on any parse error.
+// !caps: !try
+func xafFormatSource(src any, flags any) (any, any, any) {
+	ref := xafRefParse(src)
+	if alTruthy(alHead(ref)) {
+		return xafFormatChecked(src, flags)
+	} else {
+		return nil, alTail(ref), nil
+	}
+}
+
+// Lexicographically compare two strings byte-by-byte for deterministic candidate tie-breaking.
+func xafDiscStrCmpLoop(a any, b any, i any, na any, nb any) any {
+	if ((i >= na) && (i >= nb)) {
+		return 0
+	} else if (i >= na) {
+		return -1
+	} else if (i >= nb) {
+		return 1
+	} else {
+		ca := alAt(a, i)
+		cb := alAt(b, i)
+		if (ca < cb) {
+			return -1
+		} else if (ca > cb) {
+			return 1
+		} else {
+			return xafDiscStrCmpLoop(a, b, alWrap((i + 1)), na, nb)
+		}
+	}
+}
+
+// Compare two canonical template strings to guarantee deterministic MDL ranking order.
+func xafDiscStrCmp(a any, b any) any {
+	return xafDiscStrCmpLoop(a, b, 0, alLen(a), alLen(b))
+}
+
+// Check that a CLI argument consists solely of ASCII decimal digits.
+func xafDiscAllDigitsP(s any, i any, n any) any {
+	if (i >= n) {
+		return true
+	} else {
+		c := alAt(s, i)
+		if ((c >= 48) && (c <= 57)) {
+			return xafDiscAllDigitsP(s, alWrap((i + 1)), n)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Parse a bounded non-negative CLI integer (<= 9 digits, rejecting BigInt overflow).
+func xafDiscParseNonnegInt(s any) (any, any) {
+	n := alLen(s)
+	if ((n > 0) && (n <= 9) && alTruthy(xafDiscAllDigitsP(s, 0, n))) {
+		return true, alInt(s)
+	} else {
+		return nil, 0
+	}
+}
+
+// Verify that a `--discover-prefix` string contains only printable non-delimiter, non-slash ASCII bytes.
+func xafDiscValidPrefixCharsP(s any, i any, n any) any {
+	if (i >= n) {
+		return true
+	} else {
+		c := alAt(s, i)
+		if ((c > 32) && (c < 127) && (!alTruthy(xafDelimP(c))) && (!(c == 47))) {
+			return xafDiscValidPrefixCharsP(s, alWrap((i + 1)), n)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Validate `--discover-prefix` so generated macro names are legal, non-reserved, non-gensym identifiers.
+func xafDiscValidPrefixP(pfx any) any {
+	n := alLen(pfx)
+	if ((n == 0) || (!(alTruthy(xafDiscValidPrefixCharsP(pfx, 0, n))))) {
+		return nil
+	} else {
+		sample := alCat(pfx, "1")
+		low := stringDowncase(sample)
+		return alAnd((!alTruthy(xafAtomIsNumP(sample))), func() any { return alAnd(xafValidMacroBinderP(low), func() any { return ((!alTruthy(xafT2ReservedNameP(low))) && (!alTruthy(xafIsGsSymP(low)))) }) })
+	}
+}
+
+// Explicit-stack node counter that stops early once a subtree exceeds the size cap.
+func xafDiscNodeCountLoop(stk any, acc any, cap_2 any) any {
+	if (stk == nil) {
+		return acc
+	} else if (acc > cap_2) {
+		return acc
+	} else {
+		nd := alHead(stk)
+		rem := alTail(stk)
+		k := alAt(nd, 0)
+		acc1 := alWrap((acc + 1))
+		if alEq(k, alSym("atom")) {
+			return xafDiscNodeCountLoop(rem, acc1, cap_2)
+		} else if alEq(k, alSym("quote")) {
+			return xafDiscNodeCountLoop(alCons(xafItemNode(alAt(nd, 2)), rem), acc1, cap_2)
+		} else if (alEq(k, alSym("list")) || alEq(k, alSym("vec"))) {
+			return xafDiscNodeCountLoop(xafPushItemNodes(alAt(nd, 1), rem), acc1, cap_2)
+		} else if alEq(k, alSym("dot")) {
+			return xafDiscNodeCountLoop(alCons(xafItemNode(alAt(nd, 2)), xafPushItemNodes(alAt(nd, 1), rem)), acc1, cap_2)
+		} else {
+			return xafDiscNodeCountLoop(rem, acc1, cap_2)
+		}
+	}
+}
+
+// Measure AST node count up to a cap to filter out tiny or oversized discovery sites quickly.
+func xafDiscNodeCountCapped(nd any, cap_2 any) any {
+	return xafDiscNodeCountLoop([]any{nd}, 0, cap_2)
+}
+
+// Strip source spans and trivia from a list of CST items.
+func xafDiscStripSpansItems(items any, acc any) any {
+	if (items == nil) {
+		return reverse(acc)
+	} else {
+		nd2 := xafDiscStripSpans(xafItemNode(alHead(items)))
+		return xafDiscStripSpansItems(alTail(items), alCons(xafMkItem(nil, nd2, ""), acc))
+	}
+}
+
+// Remove original source spans and comments from a CST node to produce a clean synthetic template.
+func xafDiscStripSpans(nd any) any {
+	k := alAt(nd, 0)
+	if alEq(k, alSym("atom")) {
+		return []any{alSym("atom"), alAt(nd, 1), alAt(nd, 2), -1, -1, -1, alAt(nd, 6)}
+	} else if alEq(k, alSym("quote")) {
+		return []any{alSym("quote"), alAt(nd, 1), xafMkItem(nil, xafDiscStripSpans(xafItemNode(alAt(nd, 2))), ""), -1, -1, -1}
+	} else if alEq(k, alSym("list")) {
+		return xafMkListNode(xafDiscStripSpansItems(alAt(nd, 1), nil), nil)
+	} else if alEq(k, alSym("vec")) {
+		return []any{alSym("vec"), xafDiscStripSpansItems(alAt(nd, 1), nil), nil, -1, -1, -1}
+	} else if alEq(k, alSym("dot")) {
+		return []any{alSym("dot"), xafDiscStripSpansItems(alAt(nd, 1), nil), xafMkItem(nil, xafDiscStripSpans(xafItemNode(alAt(nd, 2))), ""), nil, -1, -1, -1}
+	} else {
+		return nd
+	}
+}
+
+// Render list items into a canonical single-spaced string for template deduplication.
+func xafDiscCanonItems(items any, acc any) any {
+	if (items == nil) {
+		return bytesConcat(reverse(acc))
+	} else {
+		s := xafDiscCanonStr(xafItemNode(alHead(items)))
+		acc2 := func() any { if (acc == nil) { return []any{s} }; return alCons(s, alCons(" ", acc)) }()
+		return xafDiscCanonItems(alTail(items), acc2)
+	}
+}
+
+// Serialize a normalized AST/template into a canonical string key for dedup and tie-breaking.
+func xafDiscCanonStr(nd any) any {
+	k := alAt(nd, 0)
+	if alEq(k, alSym("atom")) {
+		return alAt(nd, 1)
+	} else if alEq(k, alSym("quote")) {
+		return alCat(alAt(nd, 1), xafDiscCanonStr(xafItemNode(alAt(nd, 2))))
+	} else if alEq(k, alSym("list")) {
+		return alCat("(", xafDiscCanonItems(alAt(nd, 1), nil), ")")
+	} else if alEq(k, alSym("vec")) {
+		return alCat("#(", xafDiscCanonItems(alAt(nd, 1), nil), ")")
+	} else if alEq(k, alSym("dot")) {
+		return alCat("(", xafDiscCanonItems(alAt(nd, 1), nil), " . ", xafDiscCanonStr(xafItemNode(alAt(nd, 2))), ")")
+	} else {
+		return ""
+	}
+}
+
+// Remove a shadowed symbol from an alpha-renaming map if present.
+func xafDiscDelIfHas(m any, k any) any {
+	if ((!(k == nil)) && alHas(m, k)) {
+		return alDel(m, k)
+	} else {
+		return m
+	}
+}
+
+// Check whether a local binder node can be safely alpha-renamed to a fresh `vN#` auto-gensym.
+func xafDiscFreshBinderP(nd any, used any) any {
+	return alAnd(xafIsSymNode(nd), func() any { return alAnd(xafValidMacroBinderP(alAt(nd, 2)), func() any { return ((!(alTruthy(xafIsCoreSymP(alAt(nd, 2))))) && (!alTruthy(xafIsGsNodeP(nd))) && (!(alHas(used, alAt(nd, 2))))) }) })
+}
+
+// Alpha-normalize `lambda`/`bind` parameter lists (renaming binders when scoped discovery is active).
+func xafDiscAlphaParams(pitems any, rmap any, used any, gcnt any, acc any) (any, any, any, any) {
+	if (pitems == nil) {
+		return xafMkListNode(reverse(acc), nil), rmap, used, gcnt
+	} else {
+		pn := xafItemNode(alHead(pitems))
+		nm := xafParamLhsSym(pn)
+		if (alHas(rmap, alSym("scoped-binders")) && alTruthy(xafDiscFreshBinderP(pn, used))) {
+			gs := alCat("v", alStr(gcnt), "#")
+			return xafDiscAlphaParams(alTail(pitems), alPut(rmap, nm, gs), alPut(used, nm, true), alWrap((gcnt + 1)), alCons(xafMkSymItem(gs), acc))
+		} else {
+			return xafDiscAlphaParams(alTail(pitems), xafDiscDelIfHas(rmap, nm), used, gcnt, alCons(xafMkItem(nil, xafDiscStripSpans(pn), ""), acc))
+		}
+	}
+}
+
+// Drop pattern-bound symbols across a list of sub-patterns from the alpha-renaming map.
+func xafDiscDelPatVarsItems(items any, rmap any) any {
+	if (items == nil) {
+		return rmap
+	} else {
+		return xafDiscDelPatVarsItems(alTail(items), xafDiscDelPatVars(xafItemNode(alHead(items)), rmap))
+	}
+}
+
+// Remove `match` pattern binders from the alpha-renaming map so inner references stay unrenamed.
+func xafDiscDelPatVars(patNd any, rmap any) any {
+	k := alAt(patNd, 0)
+	if alEq(k, alSym("atom")) {
+		if alTruthy(xafIsSymNode(patNd)) {
+			low := alAt(patNd, 2)
+			if (alEqual(low, "_") || alEqual(low, "nil") || ((alLen(low) > 0) && (alAt(low, 0) == 58))) {
+				return rmap
+			} else {
+				return xafDiscDelIfHas(rmap, low)
+			}
+		} else {
+			return rmap
+		}
+	} else if alEq(k, alSym("quote")) {
+		return rmap
+	} else if alEq(k, alSym("vec")) {
+		return xafDiscDelPatVarsItems(alAt(patNd, 1), rmap)
+	} else if alEq(k, alSym("dot")) {
+		return xafDiscDelPatVars(xafItemNode(alAt(patNd, 2)), xafDiscDelPatVarsItems(alAt(patNd, 1), rmap))
+	} else if alEq(k, alSym("list")) {
+		items := alAt(patNd, 1)
+		if ((items == nil) || alEqual(xafSymLow(xafItemNode(alHead(items))), "quote")) {
+			return rmap
+		} else {
+			return xafDiscDelPatVarsItems(alTail(items), rmap)
+		}
+	} else {
+		return rmap
+	}
+}
+
+// Alpha-rename fresh `let`/`let*` binders to canonical `v0#`, `v1#`, ... auto-gensyms.
+func xafDiscAlphaLetBnds(bitems any, outerRmap any, curRmap any, usedOrig any, gcnt any, seqP any, acc any) (any, any, any, any) {
+	if (bitems == nil) {
+		return reverse(acc), curRmap, usedOrig, gcnt
+	} else {
+		bi := alHead(bitems)
+		bnd := xafItemNode(bi)
+		if (alEq(alAt(bnd, 0), alSym("list")) && (xafListLen(alAt(bnd, 1)) == 2)) {
+			lhs := xafItemNode(alHead(alAt(bnd, 1)))
+			rhs := xafItemNode(alHead(alTail(alAt(bnd, 1))))
+			evalRmap := func() any { if alTruthy(seqP) { return curRmap }; return outerRmap }()
+			rhs2, u1, g1 := xafDiscAlphaNode(rhs, evalRmap, usedOrig, gcnt)
+			if alTruthy(xafDiscFreshBinderP(lhs, u1)) {
+				sym := alAt(lhs, 2)
+				gs := alCat("v", alStr(g1), "#")
+				lhs2 := []any{alSym("atom"), gs, gs, -1, -1, -1, true}
+				nbnd := xafMkListNode([]any{xafMkItem(nil, lhs2, ""), xafMkItem(nil, rhs2, "")}, nil)
+				return xafDiscAlphaLetBnds(alTail(bitems), outerRmap, alPut(curRmap, sym, gs), alPut(u1, sym, true), alWrap((g1 + 1)), seqP, alCons(xafMkItem(nil, nbnd, ""), acc))
+			} else {
+				nm := xafBndLhsSym(bnd)
+				lhs2 := xafDiscStripSpans(lhs)
+				nbnd := xafMkListNode([]any{xafMkItem(nil, lhs2, ""), xafMkItem(nil, rhs2, "")}, nil)
+				return xafDiscAlphaLetBnds(alTail(bitems), outerRmap, xafDiscDelIfHas(curRmap, nm), u1, g1, seqP, alCons(xafMkItem(nil, nbnd, ""), acc))
+			}
+		} else {
+			return xafDiscAlphaLetBnds(alTail(bitems), outerRmap, curRmap, usedOrig, gcnt, seqP, alCons(xafMkItem(nil, xafDiscStripSpans(bnd), ""), acc))
+		}
+	}
+}
+
+// Alpha-normalize every item in a list, threading the fresh-gensym counter.
+func xafDiscAlphaItems(items any, rmap any, usedOrig any, gcnt any, acc any) (any, any, any) {
+	if (items == nil) {
+		return reverse(acc), usedOrig, gcnt
+	} else {
+		nd2, u1, g1 := xafDiscAlphaNode(xafItemNode(alHead(items)), rmap, usedOrig, gcnt)
+		return xafDiscAlphaItems(alTail(items), rmap, u1, g1, alCons(xafMkItem(nil, nd2, ""), acc))
+	}
+}
+
+// Alpha-normalize `case` clause bodies while preserving literal datum keys verbatim.
+func xafDiscAlphaCaseCls(cls any, rmap any, usedOrig any, gcnt any, acc any) (any, any, any) {
+	if (cls == nil) {
+		return reverse(acc), usedOrig, gcnt
+	} else {
+		cnd := xafItemNode(alHead(cls))
+		if (alEq(alAt(cnd, 0), alSym("list")) && pairp(alAt(cnd, 1))) {
+			k2 := xafDiscStripSpans(xafItemNode(alHead(alAt(cnd, 1))))
+			b2, u1, g1 := xafDiscAlphaItems(alTail(alAt(cnd, 1)), rmap, usedOrig, gcnt, nil)
+			nc := xafMkListNode(alCons(xafMkItem(nil, k2, ""), b2), nil)
+			return xafDiscAlphaCaseCls(alTail(cls), rmap, u1, g1, alCons(xafMkItem(nil, nc, ""), acc))
+		} else {
+			return xafDiscAlphaCaseCls(alTail(cls), rmap, usedOrig, gcnt, alCons(xafMkItem(nil, xafDiscStripSpans(cnd), ""), acc))
+		}
+	}
+}
+
+// Alpha-normalize `match`/`recv-match` clause guards and bodies while respecting pattern shadowing.
+func xafDiscAlphaMatchCls(cls any, rmap any, usedOrig any, gcnt any, acc any) (any, any, any) {
+	if (cls == nil) {
+		return reverse(acc), usedOrig, gcnt
+	} else {
+		cnd := xafItemNode(alHead(cls))
+		if (alEq(alAt(cnd, 0), alSym("list")) && pairp(alAt(cnd, 1)) && pairp(alTail(alAt(cnd, 1)))) {
+			pat := xafItemNode(alHead(alAt(cnd, 1)))
+			pat2 := xafDiscStripSpans(pat)
+			rmap2 := xafDiscDelPatVars(pat, rmap)
+			rest := alTail(alAt(cnd, 1))
+			if (alEqual(xafSymLow(xafItemNode(alHead(rest))), ":when") && pairp(alTail(rest)) && pairp(alTail(alTail(rest)))) {
+				g2, u1, gc1 := xafDiscAlphaNode(xafItemNode(alHead(alTail(rest))), rmap2, usedOrig, gcnt)
+				bd2, u2, gc2 := xafDiscAlphaItems(alTail(alTail(rest)), rmap2, u1, gc1, nil)
+				nc := xafMkListNode(alCons(xafMkItem(nil, pat2, ""), alCons(xafMkSymItem(":when"), alCons(xafMkItem(nil, g2, ""), bd2))), nil)
+				return xafDiscAlphaMatchCls(alTail(cls), rmap, u2, gc2, alCons(xafMkItem(nil, nc, ""), acc))
+			} else {
+				bd2, u1, gc1 := xafDiscAlphaItems(rest, rmap2, usedOrig, gcnt, nil)
+				nc := xafMkListNode(alCons(xafMkItem(nil, pat2, ""), bd2), nil)
+				return xafDiscAlphaMatchCls(alTail(cls), rmap, u1, gc1, alCons(xafMkItem(nil, nc, ""), acc))
+			}
+		} else {
+			return xafDiscAlphaMatchCls(alTail(cls), rmap, usedOrig, gcnt, alCons(xafMkItem(nil, xafDiscStripSpans(cnd), ""), acc))
+		}
+	}
+}
+
+// Normalize local binders to canonical `vN#` names so structurally identical expressions cluster together.
+func xafDiscAlphaNode(nd any, rmap any, usedOrig any, gcnt any) any {
+	k := alAt(nd, 0)
+	if alEq(k, alSym("atom")) {
+		if (alTruthy(xafIsSymNode(nd)) && alHas(rmap, alAt(nd, 2))) {
+			gs := alGet(rmap, alAt(nd, 2))
+			return alValues([]any{alSym("atom"), gs, gs, -1, -1, -1, true}, usedOrig, gcnt)
+		} else {
+			return alValues([]any{alSym("atom"), alAt(nd, 1), alAt(nd, 2), -1, -1, -1, alAt(nd, 6)}, usedOrig, gcnt)
+		}
+	} else if alEq(k, alSym("quote")) {
+		return alValues(xafDiscStripSpans(nd), usedOrig, gcnt)
+	} else if alEq(k, alSym("list")) {
+		items := alAt(nd, 1)
+		if (items == nil) {
+			return alValues(xafMkListNode(nil, nil), usedOrig, gcnt)
+		} else {
+			hn := xafSymLow(xafItemNode(alHead(items)))
+			if alEqual(hn, "quote") {
+				return alValues(xafDiscStripSpans(nd), usedOrig, gcnt)
+			} else if ((alEqual(hn, "let") || alEqual(hn, "let*")) && (xafListLen(items) >= 3) && alEq(alAt(xafItemNode(alHead(alTail(items))), 0), alSym("list"))) {
+				b2, r2, u1, g1 := xafDiscAlphaLetBnds(alAt(xafItemNode(alHead(alTail(items))), 1), rmap, rmap, usedOrig, gcnt, alEqual(hn, "let*"), nil)
+				bd2, u2, g2 := xafDiscAlphaItems(alTail(alTail(items)), r2, u1, g1, nil)
+				return alValues(xafMkListNode(alCons(xafMkItem(nil, xafDiscStripSpans(xafItemNode(alHead(items))), ""), alCons(xafMkItem(nil, xafMkListNode(b2, nil), ""), bd2)), nil), u2, g2)
+			} else if (alEqual(hn, "lambda") && (xafListLen(items) >= 3) && alEq(alAt(xafItemNode(alHead(alTail(items))), 0), alSym("list"))) {
+				ps2, rmap2, u1, g1 := xafDiscAlphaParams(alAt(xafItemNode(alHead(alTail(items))), 1), rmap, usedOrig, gcnt, nil)
+				bd2, u2, g2 := xafDiscAlphaItems(alTail(alTail(items)), rmap2, u1, g1, nil)
+				return alValues(xafMkListNode(alCons(xafMkItem(nil, xafDiscStripSpans(xafItemNode(alHead(items))), ""), alCons(xafMkItem(nil, ps2, ""), bd2)), nil), u2, g2)
+			} else if ((alEqual(hn, "mv-let") || alEqual(hn, "bind")) && (xafListLen(items) >= 4) && alEq(alAt(xafItemNode(alHead(alTail(items))), 0), alSym("list"))) {
+				p2, u1, g1 := xafDiscAlphaNode(xafItemNode(nth(2, items)), rmap, usedOrig, gcnt)
+				vs2, rmap2, u2, g2 := xafDiscAlphaParams(alAt(xafItemNode(alHead(alTail(items))), 1), rmap, u1, g1, nil)
+				bd2, u3, g3 := xafDiscAlphaItems(alTail(alTail(alTail(items))), rmap2, u2, g2, nil)
+				return alValues(xafMkListNode(alCons(xafMkItem(nil, xafDiscStripSpans(xafItemNode(alHead(items))), ""), alCons(xafMkItem(nil, vs2, ""), alCons(xafMkItem(nil, p2, ""), bd2))), nil), u3, g3)
+			} else if (alEqual(hn, "case") && (xafListLen(items) >= 2)) {
+				k2, u1, g1 := xafDiscAlphaNode(xafItemNode(alHead(alTail(items))), rmap, usedOrig, gcnt)
+				c2, u2, g2 := xafDiscAlphaCaseCls(alTail(alTail(items)), rmap, u1, g1, nil)
+				return alValues(xafMkListNode(alCons(xafMkItem(nil, xafDiscStripSpans(xafItemNode(alHead(items))), ""), alCons(xafMkItem(nil, k2, ""), c2)), nil), u2, g2)
+			} else if (alEqual(hn, "match") && (xafListLen(items) >= 2)) {
+				s2, u1, g1 := xafDiscAlphaNode(xafItemNode(alHead(alTail(items))), rmap, usedOrig, gcnt)
+				c2, u2, g2 := xafDiscAlphaMatchCls(alTail(alTail(items)), rmap, u1, g1, nil)
+				return alValues(xafMkListNode(alCons(xafMkItem(nil, xafDiscStripSpans(xafItemNode(alHead(items))), ""), alCons(xafMkItem(nil, s2, ""), c2)), nil), u2, g2)
+			} else if alEqual(hn, "recv-match") {
+				c2, u1, g1 := xafDiscAlphaMatchCls(alTail(items), rmap, usedOrig, gcnt, nil)
+				return alValues(xafMkListNode(alCons(xafMkItem(nil, xafDiscStripSpans(xafItemNode(alHead(items))), ""), c2), nil), u1, g1)
+			} else {
+				xs2, u1, g1 := xafDiscAlphaItems(items, rmap, usedOrig, gcnt, nil)
+				return alValues(xafMkListNode(xs2, nil), u1, g1)
+			}
+		}
+	} else {
+		return alValues(xafDiscStripSpans(nd), usedOrig, gcnt)
+	}
+}
+
+// Entry point for alpha-normalizing a candidate site (optionally renaming lambda/bind parameters in scoped mode).
+func xafDiscAlphaNorm(nd any, scopedP any) any {
+	nd2, u, g := xafDiscAlphaNode(nd, func() any { if alTruthy(scopedP) { return alPut(map[any]any{}, alSym("scoped-binders"), true) }; return map[any]any{} }(), map[any]any{}, 0)
+	return nd2
+}
+
+// Push reversed items as `'enter` frames onto the discovery DFS stack in source order.
+func xafDiscPushRevFrames(ritems any, bound any, fctx any, stk any) any {
+	if (ritems == nil) {
+		return stk
+	} else {
+		return xafDiscPushRevFrames(alTail(ritems), bound, fctx, alCons([]any{alSym("enter"), xafItemNode(alHead(ritems)), bound, fctx}, stk))
+	}
+}
+
+// Schedule a list of expression items for left-to-right preorder DFS site extraction.
+func xafDiscPushItems(items any, bound any, fctx any, stk any) any {
+	return xafDiscPushRevFrames(reverse(items), bound, fctx, stk)
+}
+
+// Collect `(rhs . eval-bound)` pairs and the body scope for `let`/`let*`/`par-let` during site extraction.
+func xafDiscPrepLetBnds(bitems any, evalBound any, curBound any, seqP any, acc any) (any, any) {
+	if (bitems == nil) {
+		return reverse(acc), curBound
+	} else {
+		bnd := xafItemNode(alHead(bitems))
+		if (alEq(alAt(bnd, 0), alSym("list")) && (xafListLen(alAt(bnd, 1)) == 2)) {
+			lhsIt := alHead(alAt(bnd, 1))
+			rhsNd := xafItemNode(alHead(alTail(alAt(bnd, 1))))
+			nm := xafBndLhsSym(bnd)
+			tag := func() any { if alTruthy(xafLhsIsUniqP(xafItemNode(lhsIt))) { return alSym("uniq") }; return true }()
+			eb := func() any { if alTruthy(seqP) { return curBound }; return evalBound }()
+			nb := func() any { if (nm == nil) { return curBound }; return alPut(curBound, nm, tag) }()
+			return xafDiscPrepLetBnds(alTail(bitems), evalBound, nb, seqP, alCons(alCons(rhsNd, eb), acc))
+		} else {
+			return xafDiscPrepLetBnds(alTail(bitems), evalBound, curBound, seqP, acc)
+		}
+	}
+}
+
+// Push reversed `(node . bound)` pairs onto the discovery DFS stack.
+func xafDiscPushPairsRev(rpairs any, fctx any, stk any) any {
+	if (rpairs == nil) {
+		return stk
+	} else {
+		p := alHead(rpairs)
+		return xafDiscPushPairsRev(alTail(rpairs), fctx, alCons([]any{alSym("enter"), alHead(p), alTail(p), fctx}, stk))
+	}
+}
+
+// Schedule `case` clause body expressions onto the discovery DFS stack.
+func xafDiscPushCaseCls(rcls any, bound any, fctx any, stk any) any {
+	if (rcls == nil) {
+		return stk
+	} else {
+		cnd := xafItemNode(alHead(rcls))
+		if (alEq(alAt(cnd, 0), alSym("list")) && pairp(alAt(cnd, 1))) {
+			return xafDiscPushCaseCls(alTail(rcls), bound, fctx, xafDiscPushItems(alTail(alAt(cnd, 1)), bound, fctx, stk))
+		} else {
+			return xafDiscPushCaseCls(alTail(rcls), bound, fctx, stk)
+		}
+	}
+}
+
+// Schedule `match`/`recv-match` clause guards and bodies with pattern variables bound.
+func xafDiscPushMatchCls(rcls any, bound any, fctx any, stk any) any {
+	if (rcls == nil) {
+		return stk
+	} else {
+		cnd := xafItemNode(alHead(rcls))
+		if (alEq(alAt(cnd, 0), alSym("list")) && pairp(alAt(cnd, 1)) && pairp(alTail(alAt(cnd, 1)))) {
+			patNd := xafItemNode(alHead(alAt(cnd, 1)))
+			b1 := xafBindPatSpecials(patNd, bound)
+			b2 := xafBindPatVars(patNd, b1)
+			rest := alTail(alAt(cnd, 1))
+			if (alEqual(xafSymLow(xafItemNode(alHead(rest))), ":when") && pairp(alTail(rest)) && pairp(alTail(alTail(rest)))) {
+				__th_1 := stk
+				__th_2 := xafDiscPushItems(alTail(alTail(rest)), b2, fctx, __th_1)
+				__th_3 := alCons([]any{alSym("enter"), xafItemNode(alHead(alTail(rest))), b2, fctx}, __th_2)
+				return xafDiscPushMatchCls(alTail(rcls), bound, fctx, __th_3)
+			} else {
+				return xafDiscPushMatchCls(alTail(rcls), bound, fctx, xafDiscPushItems(rest, b2, fctx, stk))
+			}
+		} else {
+			return xafDiscPushMatchCls(alTail(rcls), bound, fctx, stk)
+		}
+	}
+}
+
+// Schedule all test and body expressions of `cond` clauses onto the discovery DFS stack.
+func xafDiscPushCondCls(rcls any, bound any, fctx any, stk any) any {
+	if (rcls == nil) {
+		return stk
+	} else {
+		cnd := xafItemNode(alHead(rcls))
+		if alEq(alAt(cnd, 0), alSym("list")) {
+			return xafDiscPushCondCls(alTail(rcls), bound, fctx, xafDiscPushItems(alAt(cnd, 1), bound, fctx, stk))
+		} else {
+			return xafDiscPushCondCls(alTail(rcls), bound, fctx, stk)
+		}
+	}
+}
+
+// ->> steps: the expander never macro-expands a symbol step head, so never record
+// the step node itself as a fold site; only its argument subtrees.
+func xafDiscPushThreadSteps(rsteps any, bound any, fctx any, stk any) any {
+	if (rsteps == nil) {
+		return stk
+	} else {
+		snd := xafItemNode(alHead(rsteps))
+		if (alEq(alAt(snd, 0), alSym("list")) && pairp(alAt(snd, 1)) && alTruthy(xafIsSymNode(xafItemNode(alHead(alAt(snd, 1)))))) {
+			return xafDiscPushThreadSteps(alTail(rsteps), bound, fctx, xafDiscPushItems(alTail(alAt(snd, 1)), bound, fctx, stk))
+		} else if alEq(alAt(snd, 0), alSym("list")) {
+			return xafDiscPushThreadSteps(alTail(rsteps), bound, fctx, alCons([]any{alSym("enter"), snd, bound, fctx}, stk))
+		} else {
+			return xafDiscPushThreadSteps(alTail(rsteps), bound, fctx, stk)
+		}
+	}
+}
+
+// Skip non-expression forms, quotes, contracts, defs, and user/Tier-1 macros during discovery site extraction.
+func xafDiscSkipFormP(hn any, bound any) any {
+	return alOr(alEqual(hn, "quote"), func() any { return alOr(alEqual(hn, "quasiquote"), func() any { return alOr(alEqual(hn, "unquote"), func() any { return alOr(alEqual(hn, "unquote-splicing"), func() any { return alOr(alEqual(hn, "defmacro"), func() any { return alOr(alEqual(hn, "__xa_vec_lit"), func() any { return alOr(alEqual(hn, "struct"), func() any { return alOr(alEqual(hn, "defstruct"), func() any { return alOr(alEqual(hn, "data"), func() any { return alOr(alEqual(hn, "export"), func() any { return alOr(alEqual(hn, "import"), func() any { return alOr(alEqual(hn, "law"), func() any { return alOr(alEqual(hn, "bidi-law"), func() any { return alOr(alEqual(hn, "verify-theorem"), func() any { return alOr(alEqual(hn, "requires"), func() any { return alOr(alEqual(hn, "ensures"), func() any { return alOr(alEqual(hn, "decreases"), func() any { return alOr(alEqual(hn, "invariant"), func() any { return alOr(alEqual(hn, "def"), func() any { return alOr(alEqual(hn, "defun"), func() any { return alOr(alEqual(hn, "def-"), func() any { return alOr(alEqual(hn, "defun-local"), func() any { return alOr(xafIsUserMacP(hn, bound), func() any { return xafIsT1ActiveHeadP(hn, bound) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) })
+}
+
+// Explicit-stack DFS over expressions inside a file.
+// Records raw sites #(file-idx in-id nd bound fctx fn-has-cmts file-has-int) in sites-rev and out-id in out-map[in-id].
+func xafDiscWalkLoop(stk any, fileIdx any, fnHasCmts any, fileHasInt any, seq any, sitesRev any, outMap any) (any, any, any) {
+	if (stk == nil) {
+		return seq, sitesRev, outMap
+	} else {
+		fr := alHead(stk)
+		rem := alTail(stk)
+		tag := alAt(fr, 0)
+		if alEq(tag, alSym("exit")) {
+			return xafDiscWalkLoop(rem, fileIdx, fnHasCmts, fileHasInt, seq, sitesRev, alPut(outMap, alAt(fr, 1), seq))
+		} else {
+			nd := alAt(fr, 1)
+			bound := alAt(fr, 2)
+			fctx := alAt(fr, 3)
+			k := alAt(nd, 0)
+			if (!(alEq(k, alSym("list")))) {
+				return xafDiscWalkLoop(rem, fileIdx, fnHasCmts, fileHasInt, seq, sitesRev, outMap)
+			} else {
+				items := alAt(nd, 1)
+				if (items == nil) {
+					return xafDiscWalkLoop(rem, fileIdx, fnHasCmts, fileHasInt, seq, sitesRev, outMap)
+				} else {
+					hd := xafItemNode(alHead(items))
+					hn := xafSymLow(hd)
+					if alTruthy(xafDiscSkipFormP(hn, bound)) {
+						return xafDiscWalkLoop(rem, fileIdx, fnHasCmts, fileHasInt, seq, sitesRev, outMap)
+					} else {
+						inId := alWrap((seq + 1))
+						recOk := ((!(hn == nil)) && (!alTruthy(xafT2BadTmplHeadP(hd))))
+						sites2 := func() any { if alTruthy(recOk) { return alCons([]any{fileIdx, inId, nd, bound, fctx, fnHasCmts, fileHasInt}, sitesRev) }; return sitesRev }()
+						rem1 := alCons([]any{alSym("exit"), inId}, rem)
+						stk2 := func() any {
+	if ((alEqual(hn, "let") || alEqual(hn, "let*") || alEqual(hn, "par-let")) && (xafListLen(items) >= 3) && alEq(alAt(xafItemNode(alHead(alTail(items))), 0), alSym("list"))) {
+		rhsPairs, nb := xafDiscPrepLetBnds(alAt(xafItemNode(alHead(alTail(items))), 1), bound, bound, alEqual(hn, "let*"), nil)
+		s1 := xafDiscPushItems(alTail(alTail(items)), nb, fctx, rem1)
+		return xafDiscPushPairsRev(reverse(rhsPairs), fctx, s1)
+	} else if ((alEqual(hn, "mv-let") || alEqual(hn, "bind")) && (xafListLen(items) >= 4) && alEq(alAt(xafItemNode(alHead(alTail(items))), 0), alSym("list"))) {
+		b2 := xafBindParamsMap(alAt(xafItemNode(alHead(alTail(items))), 1), bound)
+		s1 := xafDiscPushItems(alTail(alTail(alTail(items))), b2, fctx, rem1)
+		return alCons([]any{alSym("enter"), xafItemNode(nth(2, items)), bound, fctx}, s1)
+	} else if (alEqual(hn, "lambda") && (xafListLen(items) >= 3) && alEq(alAt(xafItemNode(alHead(alTail(items))), 0), alSym("list"))) {
+		b2 := xafBindParamsMap(alAt(xafItemNode(alHead(alTail(items))), 1), bound)
+		return xafDiscPushItems(alTail(alTail(items)), b2, fctx, rem1)
+	} else if (alEqual(hn, "case") && (xafListLen(items) >= 2)) {
+		s1 := xafDiscPushCaseCls(reverse(alTail(alTail(items))), bound, fctx, rem1)
+		return alCons([]any{alSym("enter"), xafItemNode(alHead(alTail(items))), bound, fctx}, s1)
+	} else if (alEqual(hn, "match") && (xafListLen(items) >= 2)) {
+		s1 := xafDiscPushMatchCls(reverse(alTail(alTail(items))), bound, fctx, rem1)
+		return alCons([]any{alSym("enter"), xafItemNode(alHead(alTail(items))), bound, fctx}, s1)
+	} else if alEqual(hn, "recv-match") {
+		return xafDiscPushMatchCls(reverse(alTail(items)), bound, fctx, rem1)
+	} else if alEqual(hn, "cond") {
+		return xafDiscPushCondCls(reverse(alTail(items)), bound, fctx, rem1)
+	} else if (alEqual(hn, "->>") && pairp(alTail(items))) {
+		s1 := xafDiscPushThreadSteps(reverse(alTail(alTail(items))), bound, fctx, rem1)
+		return alCons([]any{alSym("enter"), xafItemNode(alHead(alTail(items))), bound, fctx}, s1)
+	} else {
+		return xafDiscPushItems(func() any { if (hn == nil) { return items }; return alTail(items) }(), bound, fctx, rem1)
+	}
+}()
+						return xafDiscWalkLoop(stk2, fileIdx, fnHasCmts, fileHasInt, inId, sites2, outMap)
+					}
+				}
+			}
+		}
+	}
+}
+
+// Attach each site's DFS exit timestamp (`out-id`) for O(1) non-overlapping match skipping.
+func xafDiscFinalizeSites(rawSites any, outMap any, acc any) any {
+	if (rawSites == nil) {
+		return acc
+	} else {
+		s := alHead(rawSites)
+		inId := alAt(s, 1)
+		outId := alGet(outMap, inId)
+		return xafDiscFinalizeSites(alTail(rawSites), outMap, alCons([]any{alAt(s, 0), inId, func() any { if (outId == nil) { return inId }; return outId }(), alAt(s, 2), alAt(s, 3), alAt(s, 4), alAt(s, 5), alAt(s, 6), 0}, acc))
+	}
+}
+
+// Collect every symbol occurring anywhere in a file so generated macro names never collide.
+func xafDiscCollectSymsLoop(stk any, used any) any {
+	if (stk == nil) {
+		return used
+	} else {
+		nd := alHead(stk)
+		rem := alTail(stk)
+		k := alAt(nd, 0)
+		if alEq(k, alSym("atom")) {
+			if alTruthy(xafIsSymNode(nd)) {
+				return xafDiscCollectSymsLoop(rem, alPut(used, alAt(nd, 2), true))
+			} else {
+				return xafDiscCollectSymsLoop(rem, used)
+			}
+		} else if alEq(k, alSym("quote")) {
+			return xafDiscCollectSymsLoop(alCons(xafItemNode(alAt(nd, 2)), rem), used)
+		} else if (alEq(k, alSym("list")) || alEq(k, alSym("vec"))) {
+			return xafDiscCollectSymsLoop(xafPushItemNodes(alAt(nd, 1), rem), used)
+		} else if alEq(k, alSym("dot")) {
+			return xafDiscCollectSymsLoop(xafPushItemNodes(alAt(nd, 1), alCons(xafItemNode(alAt(nd, 2)), rem)), used)
+		} else {
+			return xafDiscCollectSymsLoop(rem, used)
+		}
+	}
+}
+
+// Walk top-level definitions in a file, updating import fold contexts and extracting expression sites from function bodies.
+func xafDiscCollectTopForms(items any, bound any, fctx any, mmods any, mexports any, aconf any, fileIdx any, seq any, sitesRev any, outMap any) (any, any, any) {
+	if (items == nil) {
+		return seq, sitesRev, outMap
+	} else {
+		nd := xafItemNode(alHead(items))
+		if (alEq(alAt(nd, 0), alSym("list")) && pairp(alAt(nd, 1))) {
+			xs := alAt(nd, 1)
+			hn := xafSymLow(xafItemNode(alHead(xs)))
+			if alEqual(hn, "import") {
+				fctx2 := xafApplyImportToFctx(nd, fctx, mmods, mexports, aconf)
+				b2 := alPut(bound, "__xaf_fold_ctx__", fctx2)
+				return xafDiscCollectTopForms(alTail(items), b2, fctx2, mmods, mexports, aconf, fileIdx, seq, sitesRev, outMap)
+			} else if (alTruthy(xafDefunHeadP(hn)) && (xafListLen(xs) >= 4) && alEq(alAt(xafItemNode(nth(2, xs)), 0), alSym("list"))) {
+				b2 := xafBindParamsMap(alAt(xafItemNode(nth(2, xs)), 1), bound)
+				fnHasCmts := xafCstHasCmtsP(nd)
+				fnHasInt := xafHasInternalSymLoop([]any{nd})
+				hdr, rest1 := xafSkipDefunHeader(alTail(alTail(alTail(xs))))
+				ctrs, body := xafSkipDefunContracts(rest1, nil)
+				stk0 := xafDiscPushItems(body, b2, fctx, nil)
+				seq2, sites2, om2 := xafDiscWalkLoop(stk0, fileIdx, fnHasCmts, fnHasInt, seq, sitesRev, outMap)
+				return xafDiscCollectTopForms(alTail(items), bound, fctx, mmods, mexports, aconf, fileIdx, seq2, sites2, om2)
+			} else {
+				return xafDiscCollectTopForms(alTail(items), bound, fctx, mmods, mexports, aconf, fileIdx, seq, sitesRev, outMap)
+			}
+		} else {
+			return xafDiscCollectTopForms(alTail(items), bound, fctx, mmods, mexports, aconf, fileIdx, seq, sitesRev, outMap)
+		}
+	}
+}
+
+// Parse all input files, extract expression sites with lexical contexts, and collect all used symbol names.
+func xafDiscParseAllFiles(srcPairs any, fileIdx any, accSites any, used any) (any, any, any) {
+	if (srcPairs == nil) {
+		return true, reverse(accSites), used
+	} else {
+		pair := alHead(srcPairs)
+		path := alHead(pair)
+		src := alTail(pair)
+		ok, items, trail := xafParseCst(src)
+		if (ok == nil) {
+			return nil, alCat("alien-fmt parse error in ", path, ": ", items), used
+		} else {
+			hasUq := xafItemsHaveUqOrImpLoop(xafPushItemNodes(items, nil))
+			initB := func() any { if alTruthy(hasUq) { return alPut(map[any]any{}, "__xaf_uq_file__", true) }; return map[any]any{} }()
+			b0, mmods, mexports := xafCollectMacrosWithMods(items, initB)
+			fctx0 := xafBuildFoldCtxInit(items, nil, nil)
+			aconf := xafCollectAliasConflicts(items, mmods, map[any]any{})
+			b1 := alPut(alPut(alPut(alPut(b0, "__xaf_mmods__", mmods), "__xaf_mexports__", mexports), "__xaf_file_topdefs__", alAt(fctx0, 2)), "__xaf_fold_ctx__", fctx0)
+			u1 := xafPutStrList(mapKeys(alAt(fctx0, 2)), xafPutStrList(mapKeys(alAt(fctx0, 3)), xafPutStrList(mapKeys(mmods), used)))
+			u2 := xafDiscCollectSymsLoop(xafPushItemNodes(items, nil), u1)
+			seq, sitesRev, outMap := xafDiscCollectTopForms(items, b1, fctx0, mmods, mexports, aconf, fileIdx, 0, nil, map[any]any{})
+			fsites := xafDiscFinalizeSites(sitesRev, outMap, nil)
+			acc2 := xafRevAppend(fsites, accSites)
+			return xafDiscParseAllFiles(alTail(srcPairs), alWrap((fileIdx + 1)), acc2, u2)
+		}
+	}
+}
+
+// Produce the skeleton token for an atom (preserving gensyms, booleans, keywords, and optionally short literals).
+func xafDiscSkelAtom(nd any, exactLitP any) any {
+	raw := alAt(nd, 1)
+	low := alAt(nd, 2)
+	if alTruthy(xafIsGsNodeP(nd)) {
+		return low
+	} else if (alEqual(low, "nil") || alEqual(low, "t")) {
+		return low
+	} else if ((alLen(raw) > 0) && (alAt(raw, 0) == 58)) {
+		return low
+	} else if ((alLen(raw) > 0) && (alAt(raw, 0) == 34)) {
+		if (alTruthy(exactLitP) && (alLen(raw) <= 18)) {
+			return raw
+		} else {
+			return "$S"
+		}
+	} else if alTruthy(xafAtomIsNumP(raw)) {
+		if alTruthy(exactLitP) {
+			return raw
+		} else {
+			return "$N"
+		}
+	} else {
+		return "_"
+	}
+}
+
+// Build the skeleton string for a `let`/`let*` binding header.
+func xafDiscSkelLetBnds(bitems any, d any, exactLitP any, maskRhsP any, acc any) any {
+	if (bitems == nil) {
+		return bytesConcat(reverse(acc))
+	} else {
+		bnd := xafItemNode(alHead(bitems))
+		s := func() any {
+	if (alEq(alAt(bnd, 0), alSym("list")) && (xafListLen(alAt(bnd, 1)) == 2)) {
+		lhs := xafItemNode(alHead(alAt(bnd, 1)))
+		rhs := xafItemNode(alHead(alTail(alAt(bnd, 1))))
+		ls := func() any { if alTruthy(xafIsGsNodeP(lhs)) { return alAt(lhs, 2) }; return "_" }()
+		rs := func() any { if alTruthy(maskRhsP) { return "_" }; return xafDiscSkel(rhs, alWrap((d - 1)), exactLitP) }()
+		return alCat("(", ls, " ", rs, ")")
+	} else {
+		return "_"
+	}
+}()
+		acc2 := func() any { if (acc == nil) { return []any{s} }; return alCons(s, alCons(" ", acc)) }()
+		return xafDiscSkelLetBnds(alTail(bitems), d, exactLitP, maskRhsP, acc2)
+	}
+}
+
+// Build the skeleton string for `cond` clauses at a bounded depth.
+func xafDiscSkelCondCls(cls any, d any, exactLitP any, acc any) any {
+	if (cls == nil) {
+		return bytesConcat(reverse(acc))
+	} else {
+		cnd := xafItemNode(alHead(cls))
+		s := func() any { if alEq(alAt(cnd, 0), alSym("list")) { return alCat("(", xafDiscSkelItems(alAt(cnd, 1), alWrap((d - 1)), exactLitP, nil), ")") }; return "_" }()
+		acc2 := func() any { if (acc == nil) { return []any{s} }; return alCons(s, alCons(" ", acc)) }()
+		return xafDiscSkelCondCls(alTail(cls), d, exactLitP, acc2)
+	}
+}
+
+// Build the space-separated skeleton string for a sequence of CST items.
+func xafDiscSkelItems(items any, d any, exactLitP any, acc any) any {
+	if (items == nil) {
+		return bytesConcat(reverse(acc))
+	} else {
+		s := xafDiscSkel(xafItemNode(alHead(items)), d, exactLitP)
+		acc2 := func() any { if (acc == nil) { return []any{s} }; return alCons(s, alCons(" ", acc)) }()
+		return xafDiscSkelItems(alTail(items), d, exactLitP, acc2)
+	}
+}
+
+// Compute a depth-bounded structural skeleton key to bucket potentially anti-unifiable sites.
+func xafDiscSkel(nd any, d any, exactLitP any) any {
+	k := alAt(nd, 0)
+	if (d <= 0) {
+		if alEq(k, alSym("atom")) {
+			low := alAt(nd, 2)
+			if (alTruthy(xafIsGsNodeP(nd)) || alEqual(low, "nil") || alEqual(low, "t")) {
+				return low
+			} else {
+				return "_"
+			}
+		} else if (alEq(k, alSym("quote")) && alEqual(alAt(nd, 1), "'")) {
+			return "'_"
+		} else {
+			return "_"
+		}
+	} else if alEq(k, alSym("atom")) {
+		return xafDiscSkelAtom(nd, exactLitP)
+	} else if alEq(k, alSym("quote")) {
+		if alEqual(alAt(nd, 1), "'") {
+			in := xafItemNode(alAt(nd, 2))
+			if (alEq(alAt(in, 0), alSym("atom")) && (alTruthy(exactLitP) || (d >= 2))) {
+				return alCat("'", alAt(in, 1))
+			} else {
+				return "'_"
+			}
+		} else {
+			return "_"
+		}
+	} else if alEq(k, alSym("list")) {
+		items := alAt(nd, 1)
+		if (items == nil) {
+			return "()"
+		} else {
+			hd := xafItemNode(alHead(items))
+			hn := xafSymLow(hd)
+			if alEqual(hn, "quote") {
+				if ((xafListLen(items) == 2) && alEq(alAt(xafItemNode(alHead(alTail(items))), 0), alSym("atom"))) {
+					return alCat("'", alAt(xafItemNode(alHead(alTail(items))), 1))
+				} else {
+					return "'_"
+				}
+			} else if ((alEqual(hn, "let") || alEqual(hn, "let*")) && (xafListLen(items) >= 3) && alEq(alAt(xafItemNode(alHead(alTail(items))), 0), alSym("list"))) {
+				bs := xafDiscSkelLetBnds(alAt(xafItemNode(alHead(alTail(items))), 1), d, exactLitP, nil, nil)
+				bds := xafDiscSkelItems(alTail(alTail(items)), alWrap((d - 1)), exactLitP, nil)
+				return alCat("(", hn, " (", bs, ") ", bds, ")")
+			} else if (alEqual(hn, "cond") && pairp(alTail(items))) {
+				return alCat("(cond ", xafDiscSkelCondCls(alTail(items), d, exactLitP, nil), ")")
+			} else {
+				hs := func() any { if (hn == nil) { return xafDiscSkel(hd, alWrap((d - 1)), exactLitP) }; return alAt(hd, 1) }()
+				as := func() any { if (alTail(items) == nil) { return "" }; return alCat(" ", xafDiscSkelItems(alTail(items), alWrap((d - 1)), exactLitP, nil)) }()
+				return alCat("(", hs, as, ")")
+			}
+		}
+	} else {
+		return "_"
+	}
+}
+
+// Coarse skeleton focusing on let-body or first-child/if-guard shape.
+func xafDiscSkelCoarse(nd any) any {
+	items := alAt(nd, 1)
+	hd := xafItemNode(alHead(items))
+	hn := xafSymLow(hd)
+	n := xafListLen(items)
+	if ((alEqual(hn, "let") || alEqual(hn, "let*")) && (n >= 3) && alEq(alAt(xafItemNode(alHead(alTail(items))), 0), alSym("list"))) {
+		bs := xafDiscSkelLetBnds(alAt(xafItemNode(alHead(alTail(items))), 1), 1, nil, true, nil)
+		bds := xafDiscSkelItems(alTail(alTail(items)), 2, nil, nil)
+		return alCat("1:(", hn, " (", bs, ") ", bds, ")")
+	} else if (alEqual(hn, "if") && (n == 4)) {
+		ts := xafDiscSkel(xafItemNode(alHead(alTail(items))), 1, nil)
+		s1 := xafDiscSkel(xafItemNode(nth(2, items)), 0, nil)
+		s2 := xafDiscSkel(xafItemNode(nth(3, items)), 0, nil)
+		return alCat("1:(if ", ts, " ", s1, " ", s2, ")")
+	} else if (n >= 2) {
+		a0 := xafDiscSkel(xafItemNode(alHead(alTail(items))), 1, nil)
+		return alCat("1:(", alAt(hd, 1), "/", alStr(n), " ", a0, ")")
+	} else {
+		return nil
+	}
+}
+
+// Compute an extra shallow skeleton key capturing `let`/`let*` shape and `if`-with-nil/t idioms.
+func xafDiscSkelExtra(nd any) any {
+	items := alAt(nd, 1)
+	hd := xafItemNode(alHead(items))
+	hn := xafSymLow(hd)
+	n := xafListLen(items)
+	if ((alEqual(hn, "let") || alEqual(hn, "let*")) && (n >= 3) && alEq(alAt(xafItemNode(alHead(alTail(items))), 0), alSym("list"))) {
+		bs := xafDiscSkelLetBnds(alAt(xafItemNode(alHead(alTail(items))), 1), 1, nil, true, nil)
+		bds := xafDiscSkelItems(alTail(alTail(items)), 1, nil, nil)
+		return alCat("4:(", hn, " (", bs, ") ", bds, ")")
+	} else if (alEqual(hn, "if") && (n == 4)) {
+		s1 := xafDiscSkel(xafItemNode(nth(2, items)), 0, nil)
+		s2 := xafDiscSkel(xafItemNode(nth(3, items)), 0, nil)
+		if (alEqual(s1, "nil") || alEqual(s2, "nil") || alEqual(s1, "t") || alEqual(s2, "t")) {
+			return alCat("4:(if _ ", s1, " ", s2, ")")
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Repeated-arg equality-class key for lists with 2..6 args (catches (* e e) etc.).
+// Find the earliest index of a structurally equal argument to assign repetition equivalence classes.
+func xafDiscFindEqArg(nd any, seen any, idx any) any {
+	if (seen == nil) {
+		return -1
+	} else if alTruthy(xafNodeStructEq(nd, alHead(seen))) {
+		return idx
+	} else {
+		return xafDiscFindEqArg(nd, alTail(seen), alWrap((idx + 1)))
+	}
+}
+
+// Encode repeated-argument positions (e.g., `0,0`) for calls with 2-6 arguments, or nil if none repeat.
+func xafDiscRepClasses(args any, seen any, nextC any, hasDup any, acc any) any {
+	if (args == nil) {
+		if alTruthy(hasDup) {
+			return bytesConcat(reverse(acc))
+		} else {
+			return nil
+		}
+	} else {
+		nd := xafItemNode(alHead(args))
+		found := xafDiscFindEqArg(nd, seen, 0)
+		sep := func() any { if (acc == nil) { return "" }; return "," }()
+		if (found >= 0) {
+			return xafDiscRepClasses(alTail(args), seen, nextC, true, alCons(alCat(sep, alStr(found)), acc))
+		} else {
+			return xafDiscRepClasses(alTail(args), xafAppend(seen, []any{nd}), alWrap((nextC + 1)), hasDup, alCons(alCat(sep, alStr(nextC)), acc))
+		}
+	}
+}
+
+// Build a repeated-argument bucket key (catching patterns like `(* e e)` across distinct subtrees).
+func xafDiscSkelRep(nd any) any {
+	items := alAt(nd, 1)
+	n := xafListLen(items)
+	if ((n >= 3) && (n <= 7)) {
+		cls := xafDiscRepClasses(alTail(items), nil, 0, nil, nil)
+		if (cls == nil) {
+			return nil
+		} else {
+			return alCat("R:", alAt(xafItemNode(alHead(items)), 1), "/", alStr(n), ":", cls)
+		}
+	} else {
+		return nil
+	}
+}
+
+// Insert an expression instance into a skeleton bucket while preserving first-seen key order.
+func xafDiscAddBucket(bmap any, bkeys any, key any, inst any) any {
+	if (key == nil) {
+		return alValues(bmap, bkeys)
+	} else if alHas(bmap, key) {
+		return alValues(alPut(bmap, key, alCons(inst, alGet(bmap, key))), bkeys)
+	} else {
+		return alValues(alPut(bmap, key, []any{inst}), alCons(key, bkeys))
+	}
+}
+
+// Build a `head#arity` index key to narrow whole-program match counting to compatible sites.
+func xafDiscHeadArityKey(nd any) any {
+	items := alAt(nd, 1)
+	hn := xafSymLow(xafItemNode(alHead(items)))
+	return alCat(hn, "#", alStr(xafListLen(items)))
+}
+
+// Reverse each accumulated candidate-site list into source order and prepend its count for O(1) bucket pruning during discovery.
+func xafDiscFinalizeSiteIdx(ks any, siteIdx any) any {
+	if (ks == nil) {
+		return siteIdx
+	} else {
+		k := alHead(ks)
+		rs := alGet(siteIdx, k)
+		fs := reverse(rs)
+		return xafDiscFinalizeSiteIdx(alTail(ks), alPut(siteIdx, k, alCons(xafListLen(fs), fs)))
+	}
+}
+
+// Secondary exact index key for sites whose child-1 is a non-empty list with symbol head or an atom.
+func xafDiscSiteSubkey(hak any, nd any) any {
+	its := alAt(nd, 1)
+	if (!pairp(alTail(its))) {
+		return nil
+	} else {
+		c1 := xafItemNode(alHead(alTail(its)))
+		k := alAt(c1, 0)
+		if alEq(k, alSym("atom")) {
+			return alCat(hak, ":A:", alAt(c1, 2))
+		} else if (alEq(k, alSym("list")) && pairp(alAt(c1, 1))) {
+			hd := xafItemNode(alHead(alAt(c1, 1)))
+			if alTruthy(xafIsSymNode(hd)) {
+				return alCat(hak, ":L:", alStr(xafListLen(alAt(c1, 1))), ":", alAt(hd, 2))
+			} else {
+				return nil
+			}
+		} else {
+			return nil
+		}
+	}
+}
+
+// Index extracted sites by `head#arity` and assign medium-sized sites to multi-depth skeleton buckets.
+func xafDiscIndexSites(sites any, scopedP any, siteIdx any, bmap any, bkeys any) (any, any, any) {
+	if (sites == nil) {
+		return xafDiscFinalizeSiteIdx(mapKeys(siteIdx), siteIdx), bmap, reverse(bkeys)
+	} else {
+		s := alHead(sites)
+		nd := alAt(s, 3)
+		bound := alAt(s, 4)
+		fctx := alAt(s, 5)
+		sz := xafDiscNodeCountCapped(nd, 81)
+		s2 := func() any { if (sz <= 80) { return []any{alAt(s, 0), alAt(s, 1), alAt(s, 2), nd, bound, fctx, alAt(s, 6), alAt(s, 7), sz} }; return s }()
+		hak := xafDiscHeadArityKey(nd)
+		prevS := alGet(siteIdx, hak)
+		siteIdx1 := alPut(siteIdx, hak, alCons(s2, func() any { if (prevS == nil) { return nil }; return prevS }()))
+		subk := xafDiscSiteSubkey(hak, nd)
+		siteIdx2 := func() any {
+	if (subk == nil) {
+		return siteIdx1
+	} else {
+		ps2 := alGet(siteIdx1, subk)
+		return alPut(siteIdx1, subk, alCons(s2, func() any { if (ps2 == nil) { return nil }; return ps2 }()))
+	}
+}()
+		if ((sz < 5) || (sz > 80)) {
+			return xafDiscIndexSites(alTail(sites), scopedP, siteIdx2, bmap, bkeys)
+		} else {
+			anorm := xafDiscAlphaNorm(nd, scopedP)
+			inst := []any{anorm, bound, fctx}
+			k1 := xafDiscSkelCoarse(anorm)
+			k2 := alCat("2:", xafDiscSkel(anorm, 2, nil))
+			k3 := alCat("3:", xafDiscSkel(anorm, 3, true))
+			k4 := xafDiscSkelExtra(anorm)
+			kr := xafDiscSkelRep(anorm)
+			bm1, bk1 := xafDiscAddBucket(bmap, bkeys, k1, inst)
+			bm2, bk2 := xafDiscAddBucket(bm1, bk1, k2, inst)
+			bm3, bk3 := xafDiscAddBucket(bm2, bk2, k3, inst)
+			bm4, bk4 := xafDiscAddBucket(bm3, bk3, k4, inst)
+			bm5, bk5 := xafDiscAddBucket(bm4, bk4, kr, inst)
+			return xafDiscIndexSites(alTail(sites), scopedP, siteIdx2, bm5, bk5)
+		}
+	}
+}
+
+// Compare two item lists for exact raw-text and structure equality during LGG computation.
+func xafDiscExactEqList(xs any, ys any) any {
+	if ((xs == nil) && (ys == nil)) {
+		return true
+	} else if ((xs == nil) || (ys == nil)) {
+		return nil
+	} else if alTruthy(xafDiscExactEq(xafItemNode(alHead(xs)), xafItemNode(alHead(ys)))) {
+		return xafDiscExactEqList(alTail(xs), alTail(ys))
+	} else {
+		return nil
+	}
+}
+
+// Compare two CST nodes for exact raw-text and tag equality (stricter than case-insensitive structural equality).
+func xafDiscExactEq(a any, b any) any {
+	ka := alAt(a, 0)
+	kb := alAt(b, 0)
+	if (!(alEq(ka, kb))) {
+		return nil
+	} else if alEq(ka, alSym("atom")) {
+		return (alEq(xafIsSymNode(a), xafIsSymNode(b)) && alEqual(alAt(a, 1), alAt(b, 1)))
+	} else if alEq(ka, alSym("quote")) {
+		return alAnd(alEqual(alAt(a, 1), alAt(b, 1)), func() any { return xafDiscExactEq(xafItemNode(alAt(a, 2)), xafItemNode(alAt(b, 2))) })
+	} else if (alEq(ka, alSym("list")) || alEq(ka, alSym("vec"))) {
+		return xafDiscExactEqList(alAt(a, 1), alAt(b, 1))
+	} else if alEq(ka, alSym("dot")) {
+		return alAnd(xafDiscExactEqList(alAt(a, 1), alAt(b, 1)), func() any { return xafDiscExactEq(xafItemNode(alAt(a, 2)), xafItemNode(alAt(b, 2))) })
+	} else {
+		return nil
+	}
+}
+
+// Check whether a generalized LGG node is a placeholder `hole`.
+func xafDiscIsHoleP(nd any) any {
+	return alEq(alAt(nd, 0), alSym("hole"))
+}
+
+// Identify AST nodes (vectors, dotted pairs, quotes/unquotes) that cannot appear literally inside a template.
+func xafDiscNonTmplNodeP(nd any) any {
+	k := alAt(nd, 0)
+	return alOr(alEq(k, alSym("vec")), func() any { return alOr(alEq(k, alSym("dot")), func() any { return alOr(xafIsAnyQqP(nd), func() any { return alOr(xafIsUnqSpliceP(nd), func() any { return ((!(xafUnqInner(nd) == nil)) || (alEq(k, alSym("quote")) && (!(alEqual(alAt(nd, 1), "'") && alTruthy(xafT2QuoteLiteralOkP(nd)))))) }) }) }) })
+}
+
+// Sanitize a list of CST items by replacing non-template nodes with holes.
+func xafDiscSanitizeItems(items any, hcnt any, acc any) (any, any) {
+	if (items == nil) {
+		return reverse(acc), hcnt
+	} else {
+		nd2, hc2 := xafDiscSanitizeInit(xafItemNode(alHead(items)), hcnt)
+		return xafDiscSanitizeItems(alTail(items), hc2, alCons(xafMkItem(nil, nd2, ""), acc))
+	}
+}
+
+// Sanitize `let`/`let*` bindings before starting LGG folding, failing on non-template LHS nodes.
+func xafDiscSanitizeLetBnds(bitems any, hcnt any, acc any) (any, any, any) {
+	if (bitems == nil) {
+		return true, reverse(acc), hcnt
+	} else {
+		bnd := xafItemNode(alHead(bitems))
+		if (alEq(alAt(bnd, 0), alSym("list")) && (xafListLen(alAt(bnd, 1)) == 2)) {
+			lhs := xafItemNode(alHead(alAt(bnd, 1)))
+			rhs := xafItemNode(alHead(alTail(alAt(bnd, 1))))
+			if alTruthy(xafDiscNonTmplNodeP(lhs)) {
+				return nil, nil, hcnt
+			} else {
+				rhs2, hc2 := xafDiscSanitizeInit(rhs, hcnt)
+				nb := xafMkListNode([]any{xafMkItem(nil, xafDiscStripSpans(lhs), ""), xafMkItem(nil, rhs2, "")}, nil)
+				return xafDiscSanitizeLetBnds(alTail(bitems), hc2, alCons(xafMkItem(nil, nb, ""), acc))
+			}
+		} else {
+			return nil, nil, hcnt
+		}
+	}
+}
+
+// Convert a bucket's first instance into an initial LGG template with non-template subtrees replaced by holes.
+func xafDiscSanitizeInit(nd any, hcnt any) any {
+	if alTruthy(xafDiscNonTmplNodeP(nd)) {
+		return alValues([]any{alSym("hole"), hcnt}, alWrap((hcnt + 1)))
+	} else if alEq(alAt(nd, 0), alSym("atom")) {
+		return alValues([]any{alSym("atom"), alAt(nd, 1), alAt(nd, 2), -1, -1, -1, alAt(nd, 6)}, hcnt)
+	} else if alEq(alAt(nd, 0), alSym("quote")) {
+		return alValues(xafDiscStripSpans(nd), hcnt)
+	} else if alEq(alAt(nd, 0), alSym("list")) {
+		items := alAt(nd, 1)
+		if (items == nil) {
+			return alValues(xafMkListNode(nil, nil), hcnt)
+		} else {
+			hn := xafSymLow(xafItemNode(alHead(items)))
+			if alEqual(hn, "quote") {
+				if ((xafListLen(items) == 2) && alTruthy(xafT2QuoteLiteralOkP(xafItemNode(alHead(alTail(items)))))) {
+					return alValues(xafDiscStripSpans(nd), hcnt)
+				} else {
+					return alValues([]any{alSym("hole"), hcnt}, alWrap((hcnt + 1)))
+				}
+			} else if ((alEqual(hn, "let") || alEqual(hn, "let*")) && (xafListLen(items) >= 3) && alEq(alAt(xafItemNode(alHead(alTail(items))), 0), alSym("list"))) {
+				okb, b2, hc1 := xafDiscSanitizeLetBnds(alAt(xafItemNode(alHead(alTail(items))), 1), hcnt, nil)
+				if (okb == nil) {
+					return alValues([]any{alSym("hole"), hcnt}, alWrap((hcnt + 1)))
+				} else {
+					bd2, hc2 := xafDiscSanitizeItems(alTail(alTail(items)), hc1, nil)
+					return alValues(xafMkListNode(alCons(xafMkItem(nil, xafDiscStripSpans(xafItemNode(alHead(items))), ""), alCons(xafMkItem(nil, xafMkListNode(b2, nil), ""), bd2)), nil), hc2)
+				}
+			} else {
+				xs2, hc1 := xafDiscSanitizeItems(items, hcnt, nil)
+				return alValues(xafMkListNode(xs2, nil), hc1)
+			}
+		}
+	} else {
+		return alValues([]any{alSym("hole"), hcnt}, alWrap((hcnt + 1)))
+	}
+}
+
+// Compute pairwise LGG across two equal-length item lists, aborting if holes exceed 16.
+func xafDiscLggItems(aitems any, bitems any, hcnt any, acc any) any {
+	if (hcnt > 16) {
+		return alValues(nil, nil, hcnt)
+	} else if ((aitems == nil) && (bitems == nil)) {
+		return alValues(true, reverse(acc), hcnt)
+	} else if ((aitems == nil) || (bitems == nil)) {
+		return alValues(nil, nil, hcnt)
+	} else {
+		n2, hc2 := xafDiscLggPair(xafItemNode(alHead(aitems)), xafItemNode(alHead(bitems)), hcnt)
+		if (hc2 > 16) {
+			return alValues(nil, nil, hc2)
+		} else {
+			return xafDiscLggItems(alTail(aitems), alTail(bitems), hc2, alCons(xafMkItem(nil, n2, ""), acc))
+		}
+	}
+}
+
+// Compute pairwise LGG across `let`/`let*` bindings, requiring identical binder symbols on the LHS.
+func xafDiscLggLetBnds(aitems any, bitems any, hcnt any, acc any) any {
+	if (hcnt > 16) {
+		return alValues(nil, nil, hcnt)
+	} else if ((aitems == nil) && (bitems == nil)) {
+		return alValues(true, reverse(acc), hcnt)
+	} else if ((aitems == nil) || (bitems == nil)) {
+		return alValues(nil, nil, hcnt)
+	} else {
+		ab := xafItemNode(alHead(aitems))
+		bb := xafItemNode(alHead(bitems))
+		if ((!(alEq(alAt(ab, 0), alSym("list")))) || (!(alEq(alAt(bb, 0), alSym("list")))) || (!(xafListLen(alAt(ab, 1)) == 2)) || (!(xafListLen(alAt(bb, 1)) == 2))) {
+			return alValues(nil, nil, hcnt)
+		} else {
+			alhs := xafItemNode(alHead(alAt(ab, 1)))
+			arhs := xafItemNode(alHead(alTail(alAt(ab, 1))))
+			blhs := xafItemNode(alHead(alAt(bb, 1)))
+			brhs := xafItemNode(alHead(alTail(alAt(bb, 1))))
+			if (!(alEq(alAt(alhs, 0), alSym("atom")) && alEq(alAt(blhs, 0), alSym("atom")) && alEq(xafIsSymNode(alhs), xafIsSymNode(blhs)) && alEqual(alAt(alhs, 1), alAt(blhs, 1)))) {
+				return alValues(nil, nil, hcnt)
+			} else {
+				rhs2, hc2 := xafDiscLggPair(arhs, brhs, hcnt)
+				if (hc2 > 16) {
+					return alValues(nil, nil, hc2)
+				} else {
+					nb := xafMkListNode([]any{xafMkItem(nil, []any{alSym("atom"), alAt(alhs, 1), alAt(alhs, 2), -1, -1, -1, alAt(alhs, 6)}, ""), xafMkItem(nil, rhs2, "")}, nil)
+					return xafDiscLggLetBnds(alTail(aitems), alTail(bitems), hc2, alCons(xafMkItem(nil, nb, ""), acc))
+				}
+			}
+		}
+	}
+}
+
+// Compute pairwise LGG across `cond` clauses of matching length.
+func xafDiscLggCondCls(acls any, bcls any, hcnt any, acc any) any {
+	if (hcnt > 16) {
+		return alValues(nil, nil, hcnt)
+	} else if ((acls == nil) && (bcls == nil)) {
+		return alValues(true, reverse(acc), hcnt)
+	} else if ((acls == nil) || (bcls == nil)) {
+		return alValues(nil, nil, hcnt)
+	} else {
+		ac := xafItemNode(alHead(acls))
+		bc := xafItemNode(alHead(bcls))
+		if ((!(alEq(alAt(ac, 0), alSym("list")))) || (!(alEq(alAt(bc, 0), alSym("list")))) || (!(xafListLen(alAt(ac, 1)) == xafListLen(alAt(bc, 1))))) {
+			return alValues(nil, nil, hcnt)
+		} else {
+			okc, xs2, hc2 := xafDiscLggItems(alAt(ac, 1), alAt(bc, 1), hcnt, nil)
+			if (okc == nil) {
+				return alValues(nil, nil, hc2)
+			} else {
+				return xafDiscLggCondCls(alTail(acls), alTail(bcls), hc2, alCons(xafMkItem(nil, xafMkListNode(xs2, nil), ""), acc))
+			}
+		}
+	}
+}
+
+// Compute pairwise LGG across `case` clauses, requiring identical datum keys.
+func xafDiscLggCaseCls(acls any, bcls any, hcnt any, acc any) any {
+	if (hcnt > 16) {
+		return alValues(nil, nil, hcnt)
+	} else if ((acls == nil) && (bcls == nil)) {
+		return alValues(true, reverse(acc), hcnt)
+	} else if ((acls == nil) || (bcls == nil)) {
+		return alValues(nil, nil, hcnt)
+	} else {
+		ac := xafItemNode(alHead(acls))
+		bc := xafItemNode(alHead(bcls))
+		if ((!(alEq(alAt(ac, 0), alSym("list")))) || (!(alEq(alAt(bc, 0), alSym("list")))) || (!(xafListLen(alAt(ac, 1)) == xafListLen(alAt(bc, 1)))) || (alAt(ac, 1) == nil) || (!(alTruthy(xafDiscExactEq(xafItemNode(alHead(alAt(ac, 1))), xafItemNode(alHead(alAt(bc, 1)))))))) {
+			return alValues(nil, nil, hcnt)
+		} else {
+			okb, b2, hc2 := xafDiscLggItems(alTail(alAt(ac, 1)), alTail(alAt(bc, 1)), hcnt, nil)
+			if (okb == nil) {
+				return alValues(nil, nil, hc2)
+			} else {
+				nc := xafMkListNode(alCons(alHead(alAt(ac, 1)), b2), nil)
+				return xafDiscLggCaseCls(alTail(acls), alTail(bcls), hc2, alCons(xafMkItem(nil, nc, ""), acc))
+			}
+		}
+	}
+}
+
+// Compute Plotkin's least general generalization (anti-unification) of two AST nodes with a 16-hole cap.
+func xafDiscLggPair(a any, b any, hcnt any) any {
+	if alTruthy(xafDiscIsHoleP(a)) {
+		return alValues(a, hcnt)
+	} else if (alTruthy(xafDiscNonTmplNodeP(a)) || alTruthy(xafDiscNonTmplNodeP(b))) {
+		return alValues([]any{alSym("hole"), hcnt}, alWrap((hcnt + 1)))
+	} else if (!(alEq(alAt(a, 0), alAt(b, 0)))) {
+		return alValues([]any{alSym("hole"), hcnt}, alWrap((hcnt + 1)))
+	} else if alEq(alAt(a, 0), alSym("atom")) {
+		if (alEq(xafIsSymNode(a), xafIsSymNode(b)) && alEqual(alAt(a, 1), alAt(b, 1))) {
+			return alValues([]any{alSym("atom"), alAt(a, 1), alAt(a, 2), -1, -1, -1, alAt(a, 6)}, hcnt)
+		} else {
+			return alValues([]any{alSym("hole"), hcnt}, alWrap((hcnt + 1)))
+		}
+	} else if alEq(alAt(a, 0), alSym("quote")) {
+		if (alEqual(alAt(a, 1), "'") && alEqual(alAt(b, 1), "'") && alTruthy(xafT2QuoteLiteralOkP(a)) && alTruthy(xafDiscExactEq(a, b))) {
+			return alValues(xafDiscStripSpans(a), hcnt)
+		} else {
+			return alValues([]any{alSym("hole"), hcnt}, alWrap((hcnt + 1)))
+		}
+	} else if alEq(alAt(a, 0), alSym("list")) {
+		aitems := alAt(a, 1)
+		bitems := alAt(b, 1)
+		if ((aitems == nil) && (bitems == nil)) {
+			return alValues(xafMkListNode(nil, nil), hcnt)
+		} else if ((aitems == nil) || (bitems == nil) || (!(xafListLen(aitems) == xafListLen(bitems)))) {
+			return alValues([]any{alSym("hole"), hcnt}, alWrap((hcnt + 1)))
+		} else {
+			ahd := xafItemNode(alHead(aitems))
+			bhd := xafItemNode(alHead(bitems))
+			ahn := xafSymLow(ahd)
+			bhn := xafSymLow(bhd)
+			if ((ahn == nil) || (bhn == nil) || (!(alEqual(alAt(ahd, 1), alAt(bhd, 1))))) {
+				return alValues([]any{alSym("hole"), hcnt}, alWrap((hcnt + 1)))
+			} else if alEqual(ahn, "quote") {
+				if ((xafListLen(aitems) == 2) && alTruthy(xafT2QuoteLiteralOkP(xafItemNode(alHead(alTail(aitems))))) && alTruthy(xafDiscExactEq(a, b))) {
+					return alValues(xafDiscStripSpans(a), hcnt)
+				} else {
+					return alValues([]any{alSym("hole"), hcnt}, alWrap((hcnt + 1)))
+				}
+			} else if ((alEqual(ahn, "let") || alEqual(ahn, "let*")) && (xafListLen(aitems) >= 3) && alEq(alAt(xafItemNode(alHead(alTail(aitems))), 0), alSym("list")) && alEq(alAt(xafItemNode(alHead(alTail(bitems))), 0), alSym("list"))) {
+				okb, b2, hc1 := xafDiscLggLetBnds(alAt(xafItemNode(alHead(alTail(aitems))), 1), alAt(xafItemNode(alHead(alTail(bitems))), 1), hcnt, nil)
+				if (okb == nil) {
+					return alValues([]any{alSym("hole"), hcnt}, alWrap((hcnt + 1)))
+				} else {
+					okbd, bd2, hc2 := xafDiscLggItems(alTail(alTail(aitems)), alTail(alTail(bitems)), hc1, nil)
+					if (okbd == nil) {
+						return alValues([]any{alSym("hole"), hcnt}, alWrap((hcnt + 1)))
+					} else {
+						return alValues(xafMkListNode(alCons(xafMkItem(nil, []any{alSym("atom"), alAt(ahd, 1), ahn, -1, -1, -1, true}, ""), alCons(xafMkItem(nil, xafMkListNode(b2, nil), ""), bd2)), nil), hc2)
+					}
+				}
+			} else if (alEqual(ahn, "cond") && pairp(alTail(aitems))) {
+				okc, c2, hc1 := xafDiscLggCondCls(alTail(aitems), alTail(bitems), hcnt, nil)
+				if (okc == nil) {
+					return alValues([]any{alSym("hole"), hcnt}, alWrap((hcnt + 1)))
+				} else {
+					return alValues(xafMkListNode(alCons(xafMkItem(nil, []any{alSym("atom"), alAt(ahd, 1), ahn, -1, -1, -1, true}, ""), c2), nil), hc1)
+				}
+			} else if (alEqual(ahn, "lambda") && (xafListLen(aitems) >= 3) && alTruthy(xafDiscExactEq(xafItemNode(alHead(alTail(aitems))), xafItemNode(alHead(alTail(bitems)))))) {
+				okbd, bd2, hc1 := xafDiscLggItems(alTail(alTail(aitems)), alTail(alTail(bitems)), hcnt, nil)
+				if (okbd == nil) {
+					return alValues([]any{alSym("hole"), hcnt}, alWrap((hcnt + 1)))
+				} else {
+					return alValues(xafMkListNode(alCons(xafMkItem(nil, []any{alSym("atom"), alAt(ahd, 1), ahn, -1, -1, -1, true}, ""), alCons(alHead(alTail(aitems)), bd2)), nil), hc1)
+				}
+			} else if ((alEqual(ahn, "mv-let") || alEqual(ahn, "bind")) && (xafListLen(aitems) >= 4) && alTruthy(xafDiscExactEq(xafItemNode(alHead(alTail(aitems))), xafItemNode(alHead(alTail(bitems)))))) {
+				p2, hc1 := xafDiscLggPair(xafItemNode(nth(2, aitems)), xafItemNode(nth(2, bitems)), hcnt)
+				if (hc1 > 16) {
+					return alValues([]any{alSym("hole"), hcnt}, alWrap((hcnt + 1)))
+				} else {
+					okbd, bd2, hc2 := xafDiscLggItems(alTail(alTail(alTail(aitems))), alTail(alTail(alTail(bitems))), hc1, nil)
+					if (okbd == nil) {
+						return alValues([]any{alSym("hole"), hcnt}, alWrap((hcnt + 1)))
+					} else {
+						return alValues(xafMkListNode(alCons(xafMkItem(nil, []any{alSym("atom"), alAt(ahd, 1), ahn, -1, -1, -1, true}, ""), alCons(alHead(alTail(aitems)), alCons(xafMkItem(nil, p2, ""), bd2))), nil), hc2)
+					}
+				}
+			} else if ((alEqual(ahn, "case") || alEqual(ahn, "match")) && (xafListLen(aitems) >= 2)) {
+				k2, hc1 := xafDiscLggPair(xafItemNode(alHead(alTail(aitems))), xafItemNode(alHead(alTail(bitems))), hcnt)
+				if (hc1 > 16) {
+					return alValues([]any{alSym("hole"), hcnt}, alWrap((hcnt + 1)))
+				} else {
+					okc, c2, hc2 := xafDiscLggCaseCls(alTail(alTail(aitems)), alTail(alTail(bitems)), hc1, nil)
+					if (okc == nil) {
+						return alValues([]any{alSym("hole"), hcnt}, alWrap((hcnt + 1)))
+					} else {
+						return alValues(xafMkListNode(alCons(xafMkItem(nil, []any{alSym("atom"), alAt(ahd, 1), ahn, -1, -1, -1, true}, ""), alCons(xafMkItem(nil, k2, ""), c2)), nil), hc2)
+					}
+				}
+			} else if (alEqual(ahn, "lambda") || alEqual(ahn, "mv-let") || alEqual(ahn, "bind") || alEqual(ahn, "case") || alEqual(ahn, "match") || alEqual(ahn, "recv-match")) {
+				return alValues([]any{alSym("hole"), hcnt}, alWrap((hcnt + 1)))
+			} else {
+				oka, as2, hc1 := xafDiscLggItems(alTail(aitems), alTail(bitems), hcnt, nil)
+				if (oka == nil) {
+					return alValues([]any{alSym("hole"), hcnt}, alWrap((hcnt + 1)))
+				} else {
+					return alValues(xafMkListNode(alCons(xafMkItem(nil, []any{alSym("atom"), alAt(ahd, 1), ahn, -1, -1, -1, true}, ""), as2), nil), hc1)
+				}
+			}
+		}
+	} else {
+		return alValues([]any{alSym("hole"), hcnt}, alWrap((hcnt + 1)))
+	}
+}
+
+// Re-index holes in deterministic left-to-right DFS order so hole IDs are contiguous 0..H-1.
+func xafDiscReindexHolesItems(items any, hcnt any, acc any) (any, any) {
+	if (items == nil) {
+		return reverse(acc), hcnt
+	} else {
+		nd2, hc2 := xafDiscReindexHoles(xafItemNode(alHead(items)), hcnt)
+		return xafDiscReindexHolesItems(alTail(items), hc2, alCons(xafMkItem(nil, nd2, ""), acc))
+	}
+}
+
+// Relabel LGG holes sequentially (0..H-1) in deterministic left-to-right DFS order.
+func xafDiscReindexHoles(nd any, hcnt any) any {
+	if alTruthy(xafDiscIsHoleP(nd)) {
+		return alValues([]any{alSym("hole"), hcnt}, alWrap((hcnt + 1)))
+	} else if alEq(alAt(nd, 0), alSym("list")) {
+		xs2, hc2 := xafDiscReindexHolesItems(alAt(nd, 1), hcnt, nil)
+		return alValues(xafMkListNode(xs2, nil), hc2)
+	} else {
+		return alValues(nd, hcnt)
+	}
+}
+
+// Fold pairwise LGG over all instances in a bucket and reindex the resulting holes.
+func xafDiscLggFold(cur any, rest any, hcnt any) any {
+	if (alTruthy(xafDiscIsHoleP(cur)) || (hcnt > 16)) {
+		return alValues(nil, nil, 0)
+	} else if (rest == nil) {
+		cur2, hc2 := xafDiscReindexHoles(cur, 0)
+		if ((hc2 >= 1) && (hc2 <= 16) && alEq(alAt(cur2, 0), alSym("list")) && pairp(alAt(cur2, 1))) {
+			return alValues(true, cur2, hc2)
+		} else {
+			return alValues(nil, nil, 0)
+		}
+	} else {
+		nxt, hc2 := xafDiscLggPair(cur, alAt(alHead(rest), 0), hcnt)
+		return xafDiscLggFold(nxt, alTail(rest), hc2)
+	}
+}
+
+// Generalize a bucket of alpha-normalized instances into a single hole-bearing template.
+func xafDiscLggBucket(insts any) any {
+	t0, hc0 := xafDiscSanitizeInit(alAt(alHead(insts), 0), 0)
+	return xafDiscLggFold(t0, alTail(insts), hc0)
+}
+
+// Track enclosing binding dependencies and exact lexical scope for purity checks.
+// Extract hole values and track enclosing gensym/lexical scopes across `let`/`let*` bindings.
+func xafDiscExtractLetBnds(titems any, nitems any, gsMap any, outerB any, curB any, seqP any, newGs any, hmap any) any {
+	if ((titems == nil) && (nitems == nil)) {
+		return alValues(true, hmap, func() any { if alTruthy(seqP) { return gsMap }; return newGs }(), curB)
+	} else if ((titems == nil) || (nitems == nil)) {
+		return alValues(nil, nil, nil, nil)
+	} else {
+		tb := xafItemNode(alHead(titems))
+		nb := xafItemNode(alHead(nitems))
+		if ((!(alEq(alAt(tb, 0), alSym("list")))) || (!(alEq(alAt(nb, 0), alSym("list")))) || (!(xafListLen(alAt(tb, 1)) == 2)) || (!(xafListLen(alAt(nb, 1)) == 2))) {
+			return alValues(nil, nil, nil, nil)
+		} else {
+			tlhs := xafItemNode(alHead(alAt(tb, 1)))
+			trhs := xafItemNode(alHead(alTail(alAt(tb, 1))))
+			nrhs := xafItemNode(alHead(alTail(alAt(nb, 1))))
+			evalB := func() any { if alTruthy(seqP) { return curB }; return outerB }()
+			bnm := xafBndLhsSym(nb)
+			curB2 := func() any { if (bnm == nil) { return curB }; return alPut(curB, bnm, true) }()
+			ok1, hm1 := xafDiscExtractHoles(trhs, nrhs, gsMap, evalB, hmap)
+			if (ok1 == nil) {
+				return alValues(nil, nil, nil, nil)
+			} else if alTruthy(xafIsGsNodeP(tlhs)) {
+				gs := alAt(tlhs, 2)
+				return xafDiscExtractLetBnds(alTail(titems), alTail(nitems), func() any { if alTruthy(seqP) { return alPut(gsMap, gs, true) }; return gsMap }(), outerB, curB2, seqP, alPut(newGs, gs, true), hm1)
+			} else {
+				return xafDiscExtractLetBnds(alTail(titems), alTail(nitems), gsMap, outerB, curB2, seqP, newGs, hm1)
+			}
+		}
+	}
+}
+
+// Recursively extract concrete hole expressions across parallel template and instance item lists.
+func xafDiscExtractItems(titems any, nitems any, gsMap any, curB any, hmap any) any {
+	if ((titems == nil) && (nitems == nil)) {
+		return alValues(true, hmap)
+	} else if ((titems == nil) || (nitems == nil)) {
+		return alValues(nil, nil)
+	} else {
+		ok1, hm1 := xafDiscExtractHoles(xafItemNode(alHead(titems)), xafItemNode(alHead(nitems)), gsMap, curB, hmap)
+		if (ok1 == nil) {
+			return alValues(nil, nil)
+		} else {
+			return xafDiscExtractItems(alTail(titems), alTail(nitems), gsMap, curB, hm1)
+		}
+	}
+}
+
+// Record auto-gensym parameter names from a template `lambda`/`bind` header into the active gensym map.
+func xafDiscParamGensyms(items any, gsMap any) any {
+	if (items == nil) {
+		return gsMap
+	} else {
+		param := xafItemNode(alHead(items))
+		return xafDiscParamGensyms(alTail(items), func() any { if alTruthy(xafIsGsNodeP(param)) { return alPut(gsMap, alAt(param, 2), true) }; return gsMap }())
+	}
+}
+
+// Record any enclosing template gensym symbols referenced inside a hole's concrete expression.
+func xafDiscNoteCaptures(names any, nd any, captures any) any {
+	if (names == nil) {
+		return captures
+	} else {
+		name := alHead(names)
+		return xafDiscNoteCaptures(alTail(names), nd, func() any { if (alHas(captures, name) || (!(alTruthy(xafMentionsSym(nd, name))))) { return captures }; return alPut(captures, name, true) }())
+	}
+}
+
+// Extract concrete hole expressions across `match` clauses while extending lexical scope with pattern variables.
+func xafDiscExtractMatchCls(tcls any, ncls any, gsMap any, curB any, hmap any) any {
+	if ((tcls == nil) && (ncls == nil)) {
+		return alValues(true, hmap)
+	} else if ((tcls == nil) || (ncls == nil)) {
+		return alValues(nil, nil)
+	} else {
+		tc := xafItemNode(alHead(tcls))
+		nc := xafItemNode(alHead(ncls))
+		if ((!(alEq(alAt(tc, 0), alSym("list")))) || (!(alEq(alAt(nc, 0), alSym("list")))) || (alAt(tc, 1) == nil) || (alAt(nc, 1) == nil) || (!(xafListLen(alAt(tc, 1)) == xafListLen(alAt(nc, 1))))) {
+			return alValues(nil, nil)
+		} else {
+			npat := xafItemNode(alHead(alAt(nc, 1)))
+			b2 := xafBindPatVars(npat, curB)
+			ok1, hm1 := xafDiscExtractItems(alTail(alAt(tc, 1)), alTail(alAt(nc, 1)), gsMap, b2, hmap)
+			if (ok1 == nil) {
+				return alValues(nil, nil)
+			} else {
+				return xafDiscExtractMatchCls(alTail(tcls), alTail(ncls), gsMap, curB, hm1)
+			}
+		}
+	}
+}
+
+// Map each template hole ID to its concrete subtree and lexical bound map, recording any captured template gensyms.
+func xafDiscExtractHoles(tnd any, nd any, gsMap any, curB any, hmap any) any {
+	if alTruthy(xafDiscIsHoleP(tnd)) {
+		next := alPut(hmap, alAt(tnd, 1), alCons(nd, curB))
+		captures := alGet(hmap, alSym("captures"))
+		return alValues(true, func() any { if alTruthy(xafMentionsAny(nd, gsMap)) { return alPut(next, alSym("captures"), xafDiscNoteCaptures(mapKeys(gsMap), nd, captures)) }; return next }())
+	} else if (alEq(alAt(tnd, 0), alSym("list")) && alEq(alAt(nd, 0), alSym("list"))) {
+		tits := alAt(tnd, 1)
+		nits := alAt(nd, 1)
+		if ((tits == nil) || (!(xafListLen(tits) == xafListLen(nits)))) {
+			if ((tits == nil) && (nits == nil)) {
+				return alValues(true, hmap)
+			} else {
+				return alValues(nil, nil)
+			}
+		} else {
+			thn := xafSymLow(xafItemNode(alHead(tits)))
+			if alEqual(thn, "quote") {
+				return alValues(true, hmap)
+			} else if ((alEqual(thn, "let") || alEqual(thn, "let*")) && (xafListLen(tits) >= 3) && alEq(alAt(xafItemNode(alHead(alTail(tits))), 0), alSym("list")) && alEq(alAt(xafItemNode(alHead(alTail(nits))), 0), alSym("list"))) {
+				okb, hm1, gs2, b2 := xafDiscExtractLetBnds(alAt(xafItemNode(alHead(alTail(tits))), 1), alAt(xafItemNode(alHead(alTail(nits))), 1), gsMap, curB, curB, alEqual(thn, "let*"), gsMap, hmap)
+				if (okb == nil) {
+					return alValues(nil, nil)
+				} else {
+					return xafDiscExtractItems(alTail(alTail(tits)), alTail(alTail(nits)), gs2, b2, hm1)
+				}
+			} else if (alEqual(thn, "lambda") && (xafListLen(tits) >= 3) && alEq(alAt(xafItemNode(alHead(alTail(nits))), 0), alSym("list"))) {
+				b2 := xafBindParamsMap(alAt(xafItemNode(alHead(alTail(nits))), 1), curB)
+				gs2 := xafDiscParamGensyms(alAt(xafItemNode(alHead(alTail(tits))), 1), gsMap)
+				return xafDiscExtractItems(alTail(alTail(tits)), alTail(alTail(nits)), gs2, b2, hmap)
+			} else if ((alEqual(thn, "mv-let") || alEqual(thn, "bind")) && (xafListLen(tits) >= 4) && alEq(alAt(xafItemNode(alHead(alTail(nits))), 0), alSym("list"))) {
+				okp, hm1 := xafDiscExtractHoles(xafItemNode(nth(2, tits)), xafItemNode(nth(2, nits)), gsMap, curB, hmap)
+				if (okp == nil) {
+					return alValues(nil, nil)
+				} else {
+					b2 := xafBindParamsMap(alAt(xafItemNode(alHead(alTail(nits))), 1), curB)
+					gs2 := xafDiscParamGensyms(alAt(xafItemNode(alHead(alTail(tits))), 1), gsMap)
+					return xafDiscExtractItems(alTail(alTail(alTail(tits))), alTail(alTail(alTail(nits))), gs2, b2, hm1)
+				}
+			} else if (alEqual(thn, "match") && (xafListLen(tits) >= 2)) {
+				ok1, hm1 := xafDiscExtractHoles(xafItemNode(alHead(alTail(tits))), xafItemNode(alHead(alTail(nits))), gsMap, curB, hmap)
+				if (ok1 == nil) {
+					return alValues(nil, nil)
+				} else {
+					return xafDiscExtractMatchCls(alTail(alTail(tits)), alTail(alTail(nits)), gsMap, curB, hm1)
+				}
+			} else {
+				return xafDiscExtractItems(tits, nits, gsMap, curB, hmap)
+			}
+		}
+	} else {
+		return alValues(true, hmap)
+	}
+}
+
+// Purity-safe repeated-param collapsing across all instances in the bucket.
+// Intersect hole purity flags across instances so only holes pure at every site can be merged.
+func xafDiscUpdatePurity(i any, hcnt any, hmap any, fctx any, pmap any) any {
+	if (i >= hcnt) {
+		return pmap
+	} else {
+		prev := alGet(pmap, i)
+		ent := alGet(hmap, i)
+		keep := alAnd(prev, func() any { return xafExprPureP(alHead(ent), alTail(ent), fctx) })
+		return xafDiscUpdatePurity(alWrap((i + 1)), hcnt, hmap, fctx, alPut(pmap, i, keep))
+	}
+}
+
+// Initialize all hole purity flags to `t` before intersecting across bucket instances.
+func xafDiscInitPureMap(i any, hcnt any, pmap any) any {
+	if (i >= hcnt) {
+		return pmap
+	} else {
+		return xafDiscInitPureMap(alWrap((i + 1)), hcnt, alPut(pmap, i, true))
+	}
+}
+
+// Seed candidate mergeable hole pairs `(i . j)` from the first instance where both holes are pure and identical.
+func xafDiscInitPairsInner(i any, j any, hcnt any, hmap any, pmap any, acc any) any {
+	if (j >= hcnt) {
+		return acc
+	} else {
+		ok := alAnd(alGet(pmap, i), func() any { return alAnd(alGet(pmap, j), func() any { return xafDiscExactEq(alHead(alGet(hmap, i)), alHead(alGet(hmap, j))) }) })
+		return xafDiscInitPairsInner(i, alWrap((j + 1)), hcnt, hmap, pmap, func() any { if alTruthy(ok) { return alCons(alCons(i, j), acc) }; return acc }())
+	}
+}
+
+// Collect all initial pure identical hole pairs `(i . j)` across `0 <= i < j < hcnt`.
+func xafDiscInitPairsOuter(i any, hcnt any, hmap any, pmap any, acc any) any {
+	if (i >= hcnt) {
+		return reverse(acc)
+	} else {
+		return xafDiscInitPairsOuter(alWrap((i + 1)), hcnt, hmap, pmap, xafDiscInitPairsInner(i, alWrap((i + 1)), hcnt, hmap, pmap, acc))
+	}
+}
+
+// Retain only hole pairs that remain pure and structurally identical in the current instance.
+func xafDiscFilterPairs(pairs any, hmap any, pmap any, acc any) any {
+	if (pairs == nil) {
+		return reverse(acc)
+	} else {
+		pr := alHead(pairs)
+		h1 := alHead(pr)
+		h2 := alTail(pr)
+		keep := alAnd(alGet(pmap, h1), func() any { return alAnd(alGet(pmap, h2), func() any { return xafDiscExactEq(alHead(alGet(hmap, h1)), alHead(alGet(hmap, h2))) }) })
+		return xafDiscFilterPairs(alTail(pairs), hmap, pmap, func() any { if alTruthy(keep) { return alCons(pr, acc) }; return acc }())
+	}
+}
+
+// Extract holes across every bucket instance to compute mergeable pure pairs and captured binders.
+func xafDiscCheckBucketLoop(tnd any, insts any, hcnt any, firstP any, pmap any, pairs any, captures any, scopedP any) (any, any, any) {
+	if (insts == nil) {
+		return true, pairs, captures
+	} else {
+		inst := alHead(insts)
+		nd := alAt(inst, 0)
+		bound := alAt(inst, 1)
+		fctx := alAt(inst, 2)
+		ok, hmap := xafDiscExtractHoles(tnd, nd, map[any]any{}, bound, alPut(map[any]any{}, alSym("captures"), captures))
+		if ((ok == nil) || ((!alTruthy(scopedP)) && (!(mapKeys(alGet(hmap, alSym("captures"))) == nil)))) {
+			return nil, nil, nil
+		} else {
+			pmap2 := xafDiscUpdatePurity(0, hcnt, hmap, fctx, pmap)
+			pairs2 := func() any { if alTruthy(firstP) { return xafDiscInitPairsOuter(0, hcnt, hmap, pmap2, nil) }; return xafDiscFilterPairs(pairs, hmap, pmap2, nil) }()
+			return xafDiscCheckBucketLoop(tnd, alTail(insts), hcnt, nil, pmap2, pairs2, alGet(hmap, alSym("captures")), scopedP)
+		}
+	}
+}
+
+// Find the earliest canonical hole ID that a repeated pure hole merges into, or -1 if distinct.
+func xafDiscFindMergeParent(h any, pairs any) any {
+	if (pairs == nil) {
+		return -1
+	} else if (alTail(alHead(pairs)) == h) {
+		return alHead(alHead(pairs))
+	} else {
+		return xafDiscFindMergeParent(h, alTail(pairs))
+	}
+}
+
+// Assign parameter names `p0..p5` to unique/merged holes, rejecting templates outside 1..6 parameters.
+func xafDiscAssignParamsLoop(h any, hcnt any, pairs any, hToP any, pcnt any, paramsRev any) (any, any, any) {
+	if (h >= hcnt) {
+		if ((pcnt >= 1) && (pcnt <= 6)) {
+			return true, hToP, reverse(paramsRev)
+		} else {
+			return nil, nil, nil
+		}
+	} else {
+		par := xafDiscFindMergeParent(h, pairs)
+		if (par >= 0) {
+			return xafDiscAssignParamsLoop(alWrap((h + 1)), hcnt, pairs, alPut(hToP, h, alGet(hToP, par)), pcnt, paramsRev)
+		} else if (pcnt >= 6) {
+			return nil, nil, nil
+		} else {
+			pname := alCat("p", alStr(pcnt))
+			return xafDiscAssignParamsLoop(alWrap((h + 1)), hcnt, pairs, alPut(hToP, h, pname), alWrap((pcnt + 1)), alCons(pname, paramsRev))
+		}
+	}
+}
+
+// Expose a binder as a syntax argument only when a hole uses it. The macro
+// reuses the caller's binder and splices its dependent fragment verbatim.
+func xafDiscBinderParams(names any, idx any, lifted any, params any) (any, any) {
+	if (names == nil) {
+		return lifted, params
+	} else {
+		pname := alCat("b", alStr(idx))
+		return xafDiscBinderParams(alTail(names), alWrap((idx + 1)), alPut(lifted, alHead(names), pname), alCons(pname, params))
+	}
+}
+
+// Build a synthetic `,param` unquote node for inserting a macro parameter into a quasiquote template.
+func xafDiscUnquoteParam(name any) any {
+	return []any{alSym("quote"), ",", xafMkSymItem(name), -1, -1, -1}
+}
+
+// Replace holes and lifted binders with unquoted parameters across a list of template items.
+func xafDiscFillHolesItems(items any, hToP any, lifted any, acc any) any {
+	if (items == nil) {
+		return reverse(acc)
+	} else {
+		nd2 := xafDiscFillHoles(xafItemNode(alHead(items)), hToP, lifted)
+		return xafDiscFillHolesItems(alTail(items), hToP, lifted, alCons(xafMkItem(nil, nd2, ""), acc))
+	}
+}
+
+// Substitute LGG holes and captured scoped binders with `,pN` / `,bN` unquotes to form a macro template.
+func xafDiscFillHoles(nd any, hToP any, lifted any) any {
+	if alTruthy(xafDiscIsHoleP(nd)) {
+		return xafDiscUnquoteParam(alGet(hToP, alAt(nd, 1)))
+	} else if (alTruthy(xafIsGsNodeP(nd)) && alHas(lifted, alAt(nd, 2))) {
+		return xafDiscUnquoteParam(alGet(lifted, alAt(nd, 2)))
+	} else if (alEq(alAt(nd, 0), alSym("list")) && (!(alEqual(xafListHeadLow(nd), "quote")))) {
+		return xafMkListNode(xafDiscFillHolesItems(alAt(nd, 1), hToP, lifted, nil), nil)
+	} else {
+		return nd
+	}
+}
+
+// Canonical renumbering of surviving auto-gensyms to v0#, v1#, ...
+// Renumber surviving auto-gensym binders inside `let`/`let*` headers to canonical `v0#`, `v1#`, ... order.
+func xafDiscRenumLetBnds(bitems any, outerRen any, curRen any, gcnt any, seqP any, acc any) (any, any, any) {
+	if (bitems == nil) {
+		return reverse(acc), curRen, gcnt
+	} else {
+		bnd := xafItemNode(alHead(bitems))
+		if (alEq(alAt(bnd, 0), alSym("list")) && (xafListLen(alAt(bnd, 1)) == 2)) {
+			lhs := xafItemNode(alHead(alAt(bnd, 1)))
+			rhs := xafItemNode(alHead(alTail(alAt(bnd, 1))))
+			evalRen := func() any { if alTruthy(seqP) { return curRen }; return outerRen }()
+			rhs2, g1 := xafDiscRenumGs(rhs, evalRen, gcnt)
+			if alTruthy(xafIsGsNodeP(lhs)) {
+				old := alAt(lhs, 2)
+				ngs := alCat("v", alStr(g1), "#")
+				lhs2 := []any{alSym("atom"), ngs, ngs, -1, -1, -1, true}
+				nb := xafMkListNode([]any{xafMkItem(nil, lhs2, ""), xafMkItem(nil, rhs2, "")}, nil)
+				return xafDiscRenumLetBnds(alTail(bitems), outerRen, alPut(curRen, old, ngs), alWrap((g1 + 1)), seqP, alCons(xafMkItem(nil, nb, ""), acc))
+			} else {
+				nb := xafMkListNode([]any{xafMkItem(nil, lhs, ""), xafMkItem(nil, rhs2, "")}, nil)
+				return xafDiscRenumLetBnds(alTail(bitems), outerRen, curRen, g1, seqP, alCons(xafMkItem(nil, nb, ""), acc))
+			}
+		} else {
+			return xafDiscRenumLetBnds(alTail(bitems), outerRen, curRen, gcnt, seqP, alCons(alHead(bitems), acc))
+		}
+	}
+}
+
+// Apply canonical auto-gensym renumbering across a list of template items.
+func xafDiscRenumItems(items any, ren any, gcnt any, acc any) (any, any) {
+	if (items == nil) {
+		return reverse(acc), gcnt
+	} else {
+		nd2, g1 := xafDiscRenumGs(xafItemNode(alHead(items)), ren, gcnt)
+		return xafDiscRenumItems(alTail(items), ren, g1, alCons(xafMkItem(nil, nd2, ""), acc))
+	}
+}
+
+// Renumber surviving auto-gensym parameters in `lambda`/`bind` headers to canonical `vN#` names.
+func xafDiscRenumParams(items any, ren any, gcnt any, acc any) (any, any, any) {
+	if (items == nil) {
+		return xafMkListNode(reverse(acc), nil), ren, gcnt
+	} else {
+		param := xafItemNode(alHead(items))
+		if alTruthy(xafIsGsNodeP(param)) {
+			gs := alCat("v", alStr(gcnt), "#")
+			return xafDiscRenumParams(alTail(items), alPut(ren, alAt(param, 2), gs), alWrap((gcnt + 1)), alCons(xafMkSymItem(gs), acc))
+		} else {
+			return xafDiscRenumParams(alTail(items), ren, gcnt, alCons(alHead(items), acc))
+		}
+	}
+}
+
+// Walk a template to canonically renumber remaining auto-gensyms in deterministic DFS order.
+func xafDiscRenumGs(nd any, ren any, gcnt any) any {
+	if (!(xafUnqInner(nd) == nil)) {
+		return alValues(nd, gcnt)
+	} else if alEq(alAt(nd, 0), alSym("atom")) {
+		if (alTruthy(xafIsGsNodeP(nd)) && alHas(ren, alAt(nd, 2))) {
+			ngs := alGet(ren, alAt(nd, 2))
+			return alValues([]any{alSym("atom"), ngs, ngs, -1, -1, -1, true}, gcnt)
+		} else {
+			return alValues(nd, gcnt)
+		}
+	} else if alEq(alAt(nd, 0), alSym("quote")) {
+		return alValues(nd, gcnt)
+	} else if alEq(alAt(nd, 0), alSym("list")) {
+		items := alAt(nd, 1)
+		if (items == nil) {
+			return alValues(nd, gcnt)
+		} else {
+			hn := xafSymLow(xafItemNode(alHead(items)))
+			if alEqual(hn, "quote") {
+				return alValues(nd, gcnt)
+			} else if ((alEqual(hn, "let") || alEqual(hn, "let*")) && (xafListLen(items) >= 3) && alEq(alAt(xafItemNode(alHead(alTail(items))), 0), alSym("list"))) {
+				b2, ren2, g1 := xafDiscRenumLetBnds(alAt(xafItemNode(alHead(alTail(items))), 1), ren, ren, gcnt, alEqual(hn, "let*"), nil)
+				bd2, g2 := xafDiscRenumItems(alTail(alTail(items)), ren2, g1, nil)
+				return alValues(xafMkListNode(alCons(alHead(items), alCons(xafMkItem(nil, xafMkListNode(b2, nil), ""), bd2)), nil), g2)
+			} else if (alEqual(hn, "lambda") && (xafListLen(items) >= 3) && alEq(alAt(xafItemNode(alHead(alTail(items))), 0), alSym("list"))) {
+				params, ren2, g1 := xafDiscRenumParams(alAt(xafItemNode(alHead(alTail(items))), 1), ren, gcnt, nil)
+				body, g2 := xafDiscRenumItems(alTail(alTail(items)), ren2, g1, nil)
+				return alValues(xafMkListNode(alCons(alHead(items), alCons(xafMkItem(nil, params, ""), body)), nil), g2)
+			} else if ((alEqual(hn, "mv-let") || alEqual(hn, "bind")) && (xafListLen(items) >= 4) && alEq(alAt(xafItemNode(alHead(alTail(items))), 0), alSym("list"))) {
+				producer, g1 := xafDiscRenumGs(xafItemNode(nth(2, items)), ren, gcnt)
+				params, ren2, g2 := xafDiscRenumParams(alAt(xafItemNode(alHead(alTail(items))), 1), ren, g1, nil)
+				body, g3 := xafDiscRenumItems(alTail(alTail(alTail(items))), ren2, g2, nil)
+				return alValues(xafMkListNode(alCons(alHead(items), alCons(xafMkItem(nil, params, ""), alCons(xafMkItem(nil, producer, ""), body))), nil), g3)
+			} else {
+				xs2, g1 := xafDiscRenumItems(items, ren, gcnt, nil)
+				return alValues(xafMkListNode(xs2, nil), g1)
+			}
+		}
+	} else {
+		return alValues(nd, gcnt)
+	}
+}
+
+// Build a lookup map of a candidate template's declared parameter names.
+func xafDiscMakePset(params any, acc any) any {
+	if (params == nil) {
+		return acc
+	} else {
+		return xafDiscMakePset(alTail(params), alPut(acc, alHead(params), true))
+	}
+}
+
+// Certify a discovered `(params, tmpl)` pair using the same Tier 2 validator used by `--fold-macros`.
+func xafDiscValidateCand(params any, tmpl any) any {
+	k := xafListLen(params)
+	if ((k < 1) || (k > 6) || (!(alEq(alAt(tmpl, 0), alSym("list")))) || (alAt(tmpl, 1) == nil) || alTruthy(xafT2BadTmplHeadP(xafItemNode(alHead(alAt(tmpl, 1)))))) {
+		return nil
+	} else {
+		pset := xafDiscMakePset(params, map[any]any{})
+		fctx0 := []any{map[any]any{}, nil, map[any]any{}, map[any]any{}, nil, map[any]any{}, map[any]any{}, nil, map[any]any{}}
+		okt, used := xafT2ValidateTmpl(tmpl, pset, nil, map[any]any{}, fctx0)
+		return alAnd(okt, func() any { return xafT2AllParamsUsedP(params, used) })
+	}
+}
+
+// Collect free literal symbols in a candidate template (for non-anaphoric check)
+// Collect free literal symbols from `let`/`let*` binding RHSs while adding LHS binders to template-local scope.
+func xafDiscTmplFreeLetBnds(bitems any, outerL any, curL any, seqP any, acc any) (any, any) {
+	if (bitems == nil) {
+		return curL, acc
+	} else {
+		bnd := xafItemNode(alHead(bitems))
+		if (alEq(alAt(bnd, 0), alSym("list")) && (xafListLen(alAt(bnd, 1)) == 2)) {
+			lhs := xafItemNode(alHead(alAt(bnd, 1)))
+			rhs := xafItemNode(alHead(alTail(alAt(bnd, 1))))
+			acc1 := xafDiscTmplFreeSyms(rhs, func() any { if alTruthy(seqP) { return curL }; return outerL }(), acc)
+			bnm := xafBndLhsSym(bnd)
+			curL2 := func() any { if (bnm == nil) { return curL }; return alPut(curL, bnm, true) }()
+			return xafDiscTmplFreeLetBnds(alTail(bitems), outerL, curL2, seqP, acc1)
+		} else {
+			return xafDiscTmplFreeLetBnds(alTail(bitems), outerL, curL, seqP, acc)
+		}
+	}
+}
+
+// Accumulate free literal symbols across a list of template items.
+func xafDiscTmplFreeItems(items any, tloc any, acc any) any {
+	if (items == nil) {
+		return acc
+	} else {
+		return xafDiscTmplFreeItems(alTail(items), tloc, xafDiscTmplFreeSyms(xafItemNode(alHead(items)), tloc, acc))
+	}
+}
+
+// Collect all free literal symbols in a candidate template to filter out anaphoric captures.
+func xafDiscTmplFreeSyms(nd any, tloc any, acc any) any {
+	if (!(xafUnqInner(nd) == nil)) {
+		return acc
+	} else if alEq(alAt(nd, 0), alSym("quote")) {
+		return acc
+	} else if alEq(alAt(nd, 0), alSym("atom")) {
+		if (alTruthy(xafIsSymNode(nd)) && (!alTruthy(xafIsGsNodeP(nd)))) {
+			low := alAt(nd, 2)
+			if (alEqual(low, "nil") || alEqual(low, "t") || (alAt(low, 0) == 58) || (alAt(low, 0) == 33) || alHas(tloc, low)) {
+				return acc
+			} else {
+				return alCons(low, acc)
+			}
+		} else {
+			return acc
+		}
+	} else if alEq(alAt(nd, 0), alSym("list")) {
+		items := alAt(nd, 1)
+		if (items == nil) {
+			return acc
+		} else {
+			hn := xafSymLow(xafItemNode(alHead(items)))
+			if alEqual(hn, "quote") {
+				return acc
+			} else if ((alEqual(hn, "let") || alEqual(hn, "let*")) && (xafListLen(items) >= 3) && alEq(alAt(xafItemNode(alHead(alTail(items))), 0), alSym("list"))) {
+				tloc2, acc1 := xafDiscTmplFreeLetBnds(alAt(xafItemNode(alHead(alTail(items))), 1), tloc, tloc, alEqual(hn, "let*"), acc)
+				return xafDiscTmplFreeItems(alTail(alTail(items)), tloc2, acc1)
+			} else if (alEqual(hn, "lambda") && (xafListLen(items) >= 3) && alEq(alAt(xafItemNode(alHead(alTail(items))), 0), alSym("list"))) {
+				return xafDiscTmplFreeItems(alTail(alTail(items)), xafBindParamsMap(alAt(xafItemNode(alHead(alTail(items))), 1), tloc), acc)
+			} else if ((alEqual(hn, "mv-let") || alEqual(hn, "bind")) && (xafListLen(items) >= 4) && alEq(alAt(xafItemNode(alHead(alTail(items))), 0), alSym("list"))) {
+				acc1 := xafDiscTmplFreeSyms(xafItemNode(nth(2, items)), tloc, acc)
+				return xafDiscTmplFreeItems(alTail(alTail(alTail(items))), xafBindParamsMap(alAt(xafItemNode(alHead(alTail(items))), 1), tloc), acc1)
+			} else {
+				return xafDiscTmplFreeItems(items, tloc, acc)
+			}
+		}
+	} else {
+		return acc
+	}
+}
+
+// Test whether any free literal symbol in a template is shadowed by a site's lexical bindings.
+func xafDiscCapturesBoundP(fsyms any, bound any) any {
+	if (fsyms == nil) {
+		return nil
+	} else if alHas(bound, alHead(fsyms)) {
+		return true
+	} else {
+		return xafDiscCapturesBoundP(alTail(fsyms), bound)
+	}
+}
+
+// Exact O(1) structural pre-filter on child 1 & child 2 of a template list.
+// Returns nil (wildcard) or #(list len head-low) / #(list-len len) / #(atom low).
+func xafDiscChildFlt(tc any) any {
+	if (!(xafUnqInner(tc) == nil)) {
+		return nil
+	} else if alEq(alAt(tc, 0), alSym("atom")) {
+		if alTruthy(xafIsGsNodeP(tc)) {
+			return nil
+		} else {
+			return []any{alSym("atom"), alAt(tc, 2)}
+		}
+	} else if alEq(alAt(tc, 0), alSym("list")) {
+		its := alAt(tc, 1)
+		if (its == nil) {
+			return []any{alSym("list-len"), 0}
+		} else {
+			hd := xafItemNode(alHead(its))
+			if ((xafUnqInner(hd) == nil) && alTruthy(xafIsSymNode(hd)) && (!alTruthy(xafIsGsNodeP(hd)))) {
+				return []any{alSym("list"), xafListLen(its), alAt(hd, 2)}
+			} else {
+				return []any{alSym("list-len"), xafListLen(its)}
+			}
+		}
+	} else {
+		return nil
+	}
+}
+
+// Evaluate a precomputed O(1) structural child filter (`'atom`, `'list`, or `'list-len`) against a candidate CST child node.
+func xafDiscChildMatchP(flt any, nc any) any {
+	if (flt == nil) {
+		return true
+	} else {
+		fk := alAt(flt, 0)
+		if alEq(fk, alSym("atom")) {
+			return (alEq(alAt(nc, 0), alSym("atom")) && alEqual(alAt(nc, 2), alAt(flt, 1)))
+		} else if alEq(fk, alSym("list")) {
+			return alAnd(alEq(alAt(nc, 0), alSym("list")), func() any { return func() any {
+	its := alAt(nc, 1)
+	return alAnd(pairp(its), func() any { return func() any {
+	hd := xafItemNode(alHead(its))
+	return alAnd(xafIsSymNode(hd), func() any { return (alEqual(alAt(hd, 2), alAt(flt, 2)) && (xafListLen(its) == alAt(flt, 1))) })
+}() })
+}() })
+		} else {
+			return (alEq(alAt(nc, 0), alSym("list")) && (xafListLen(alAt(nc, 1)) == alAt(flt, 1)))
+		}
+	}
+}
+
+// Apply child-1 and child-2 structural pre-filters to reject non-matching macro sites before running the full Tier 2 matcher.
+func xafDiscNodeFltOk(f1 any, f2 any, nd any) any {
+	its := alAt(nd, 1)
+	return alAnd(alOr((f1 == nil), func() any { return xafDiscChildMatchP(f1, xafItemNode(alHead(alTail(its)))) }), func() any { return alOr((f2 == nil), func() any { return xafDiscChildMatchP(f2, xafItemNode(nth(2, its))) }) })
+}
+
+// Count non-overlapping Tier 2 foldable matches and exact AST node savings across candidate sites.
+func xafDiscCountMatchesLoop(spec any, fsyms any, f1 any, f2 any, sites any, remCnt any, minNeed any, curFile any, skipUntil any, cnt any, savings any) any {
+	if (sites == nil) {
+		return alValues(cnt, savings)
+	} else if (alWrap((cnt + remCnt)) < minNeed) {
+		return alValues(0, 0)
+	} else {
+		s := alHead(sites)
+		fidx := alAt(s, 0)
+		inId := alAt(s, 1)
+		outId := alAt(s, 2)
+		nd := alAt(s, 3)
+		bound := alAt(s, 4)
+		fctx := alAt(s, 5)
+		sk := func() any { if (fidx == curFile) { return skipUntil }; return -1 }()
+		if ((inId <= sk) || (!(alTruthy(xafDiscNodeFltOk(f1, f2, nd)))) || alTruthy(xafDiscCapturesBoundP(fsyms, bound))) {
+			return xafDiscCountMatchesLoop(spec, fsyms, f1, f2, alTail(sites), alWrap((remCnt - 1)), minNeed, fidx, sk, cnt, savings)
+		} else {
+			ok, callNd, ncnt := xafTryOneT2Core(spec, nd, bound, fctx, true, alAt(s, 7), alAt(s, 6), alAt(s, 8))
+			if alTruthy(ok) {
+				oldSz := func() any { if (alAt(s, 8) > 0) { return alAt(s, 8) }; return xafAstNodeCount(nd) }()
+				return xafDiscCountMatchesLoop(spec, fsyms, f1, f2, alTail(sites), alWrap((remCnt - 1)), minNeed, fidx, outId, alWrap((cnt + 1)), alWrap((savings + alWrap((oldSz - ncnt)))))
+			} else {
+				return xafDiscCountMatchesLoop(spec, fsyms, f1, f2, alTail(sites), alWrap((remCnt - 1)), minNeed, fidx, sk, cnt, savings)
+			}
+		}
+	}
+}
+
+// Build the secondary site-index key (`:A:<atom>` or `:L:<len>:<head>`) from a template's child-1 filter to narrow candidate site lookups.
+func xafDiscTmplSubkey(hak any, f1 any) any {
+	if (f1 == nil) {
+		return nil
+	} else if alEq(alAt(f1, 0), alSym("atom")) {
+		return alCat(hak, ":A:", alAt(f1, 1))
+	} else if alEq(alAt(f1, 0), alSym("list")) {
+		return alCat(hak, ":L:", alStr(alAt(f1, 1)), ":", alAt(f1, 2))
+	} else {
+		return nil
+	}
+}
+
+// Measure true non-overlapping match count and AST savings for a candidate template using the Tier 2 matcher.
+func xafDiscCountMatches(params any, tmpl any, siteIdx any, minNeed any) (any, any) {
+	hak := xafDiscHeadArityKey(tmpl)
+	tits := alAt(tmpl, 1)
+	f1 := func() any { if pairp(alTail(tits)) { return xafDiscChildFlt(xafItemNode(alHead(alTail(tits)))) }; return nil }()
+	subk := xafDiscTmplSubkey(hak, f1)
+	ent := alGet(siteIdx, func() any { if (subk == nil) { return hak }; return subk }())
+	if ((ent == nil) || (alHead(ent) < minNeed) || alTruthy(xafHasInternalSymLoop([]any{tmpl}))) {
+		return 0, 0
+	} else {
+		tot := alHead(ent)
+		sites := alTail(ent)
+		f1Chk := func() any { if (subk == nil) { return f1 }; return nil }()
+		f2 := func() any { if (pairp(alTail(tits)) && pairp(alTail(alTail(tits)))) { return xafDiscChildFlt(xafItemNode(nth(2, tits))) }; return nil }()
+		fsyms := xafDiscTmplFreeSyms(tmpl, map[any]any{}, nil)
+		spec := []any{"__xaf_disc_cand__", "__xaf_disc_cand__", params, tmpl}
+		return xafDiscCountMatchesLoop(spec, fsyms, f1Chk, f2, sites, tot, minNeed, -1, -1, 0, 0)
+	}
+}
+
+// Validate, deduplicate, and score a candidate template by MDL net node gain (`savings - def_overhead`).
+func xafDiscScoreTemplate(params any, tmpl any, siteIdx any, minGain any, scopedP any, seen any, cands any) (any, any) {
+	if (!(alTruthy(xafDiscValidateCand(params, tmpl)))) {
+		return seen, cands
+	} else {
+		canon := xafDiscCanonStr(tmpl)
+		if alHas(seen, canon) {
+			return seen, cands
+		} else {
+			seen2 := alPut(seen, canon, true)
+			arity := xafListLen(params)
+			tmplSz := xafAstNodeCount(tmpl)
+			unitSavings := alWrap((tmplSz - alWrap((1 + arity))))
+			defOv := alWrap((func() any { if alTruthy(scopedP) { return 5 }; return 4 }() + alWrap((arity + tmplSz))))
+			if ((!alTruthy(scopedP)) && (unitSavings <= 0)) {
+				return seen2, cands
+			} else {
+				needGain := alWrap((minGain + defOv))
+				minNeed := func() any {
+	if (alTruthy(scopedP) || (needGain <= 0)) {
+		return 3
+	} else {
+		ceilM := alWrap(alDiv(alWrap((needGain + alWrap((unitSavings - 1)))), unitSavings))
+		if (ceilM > 3) {
+			return ceilM
+		} else {
+			return 3
+		}
+	}
+}()
+				matches, savings := xafDiscCountMatches(params, tmpl, siteIdx, minNeed)
+				gain := alWrap((func() any { if alTruthy(scopedP) { return savings }; return alWrap((matches * unitSavings)) }() - defOv))
+				if ((matches >= 3) && (gain >= minGain)) {
+					return seen2, alCons([]any{gain, matches, arity, tmplSz, canon, params, tmpl}, cands)
+				} else {
+					return seen2, cands
+				}
+			}
+		}
+	}
+}
+
+// Generalize a family of instances via LGG, collapse pure repeated holes, renumber gensyms, and score the candidate.
+func xafDiscEvalFamily(insts any, siteIdx any, minGain any, scopedP any, seen any, cands any) (any, any) {
+	okl, tnd, hcnt := xafDiscLggBucket(insts)
+	if (okl == nil) {
+		return seen, cands
+	} else {
+		okp, pairs, captures := xafDiscCheckBucketLoop(tnd, insts, hcnt, true, xafDiscInitPureMap(0, hcnt, map[any]any{}), nil, map[any]any{}, scopedP)
+		if (okp == nil) {
+			return seen, cands
+		} else {
+			oka, hToP, params := xafDiscAssignParamsLoop(0, hcnt, pairs, map[any]any{}, 0, nil)
+			if (oka == nil) {
+				return seen, cands
+			} else {
+				lifted, binders := xafDiscBinderParams(mapKeys(captures), 0, map[any]any{}, nil)
+				tmpl0 := xafDiscFillHoles(tnd, hToP, lifted)
+				allParams := xafRevAppend(binders, params)
+				tmpl, gfin := xafDiscRenumGs(tmpl0, map[any]any{}, 0)
+				return xafDiscScoreTemplate(allParams, tmpl, siteIdx, minGain, scopedP, seen, cands)
+			}
+		}
+	}
+}
+
+// Use at most five evenly spaced seeds, including the endpoints. Each pair
+// proposes a template whose support is checked against all eligible sites.
+func xafDiscSampleSeeds(insts any, last any, pos any, picked any, acc any) any {
+	if (picked == 5) {
+		return reverse(acc)
+	} else if (pos == alWrap(alDiv(alWrap((last * picked)), 4))) {
+		return xafDiscSampleSeeds(alTail(insts), last, alWrap((pos + 1)), alWrap((picked + 1)), alCons(alHead(insts), acc))
+	} else {
+		return xafDiscSampleSeeds(alTail(insts), last, alWrap((pos + 1)), picked, acc)
+	}
+}
+
+// Propose pairwise higher-order templates between one seed and remaining seeds to overcome noisy buckets.
+func xafDiscEvalSeedPairs(seed any, rest any, siteIdx any, minGain any, seen any, cands any) (any, any) {
+	if (rest == nil) {
+		return seen, cands
+	} else {
+		seen2, cands2 := xafDiscEvalFamily([]any{seed, alHead(rest)}, siteIdx, minGain, true, seen, cands)
+		return xafDiscEvalSeedPairs(seed, alTail(rest), siteIdx, minGain, seen2, cands2)
+	}
+}
+
+// Evaluate all unordered pairs of sampled bucket seeds in higher-order discovery mode.
+func xafDiscEvalSeeds(seeds any, siteIdx any, minGain any, seen any, cands any) (any, any) {
+	if (alTail(seeds) == nil) {
+		return seen, cands
+	} else {
+		seen2, cands2 := xafDiscEvalSeedPairs(alHead(seeds), alTail(seeds), siteIdx, minGain, seen, cands)
+		return xafDiscEvalSeeds(alTail(seeds), siteIdx, minGain, seen2, cands2)
+	}
+}
+
+// Run template generalization and scoring over every skeleton bucket with at least 3 instances.
+func xafDiscEvalBuckets(bkeys any, bmap any, siteIdx any, minGain any, scopedP any, seen any, cands any) any {
+	if (bkeys == nil) {
+		return cands
+	} else {
+		rinsts := alGet(bmap, alHead(bkeys))
+		if ((rinsts == nil) || (alTail(rinsts) == nil) || (alTail(alTail(rinsts)) == nil)) {
+			return xafDiscEvalBuckets(alTail(bkeys), bmap, siteIdx, minGain, scopedP, seen, cands)
+		} else {
+			insts := reverse(rinsts)
+			seen2, cands2 := xafDiscEvalFamily(insts, siteIdx, minGain, scopedP, seen, cands)
+			if (alTruthy(scopedP) && pairp(alTail(alTail(alTail(insts))))) {
+				size := xafListLen(insts)
+				seeds := func() any { if (size <= 5) { return insts }; return xafDiscSampleSeeds(insts, alWrap((size - 1)), 0, 0, nil) }()
+				seen3, cands3 := xafDiscEvalSeeds(seeds, siteIdx, minGain, seen2, cands2)
+				return xafDiscEvalBuckets(alTail(bkeys), bmap, siteIdx, minGain, scopedP, seen3, cands3)
+			} else {
+				return xafDiscEvalBuckets(alTail(bkeys), bmap, siteIdx, minGain, scopedP, seen2, cands2)
+			}
+		}
+	}
+}
+
+// Total order comparator ranking candidates by MDL gain DESC, match count DESC, then canonical string ASC.
+func xafDiscCandBetterP(a any, b any) any {
+	ga := alAt(a, 0)
+	gb := alAt(b, 0)
+	if (ga > gb) {
+		return true
+	} else if (ga < gb) {
+		return nil
+	} else {
+		ma := alAt(a, 1)
+		mb := alAt(b, 1)
+		if (ma > mb) {
+			return true
+		} else if (ma < mb) {
+			return nil
+		} else {
+			return (xafDiscStrCmp(alAt(a, 4), alAt(b, 4)) < 0)
+		}
+	}
+}
+
+// Split a candidate list into two alternating halves for deterministic merge sort.
+func xafDiscSplitLoop(xs any, left any, right any, toggle any) any {
+	if (xs == nil) {
+		return alValues(left, right)
+	} else if alTruthy(toggle) {
+		return xafDiscSplitLoop(alTail(xs), alCons(alHead(xs), left), right, nil)
+	} else {
+		return xafDiscSplitLoop(alTail(xs), left, alCons(alHead(xs), right), true)
+	}
+}
+
+// Merge two sorted candidate lists under `xaf-disc-cand-better-p`.
+func xafDiscMergeLoop(xs any, ys any, acc any) any {
+	if (xs == nil) {
+		return xafRevAppend(acc, ys)
+	} else if (ys == nil) {
+		return xafRevAppend(acc, xs)
+	} else if alTruthy(xafDiscCandBetterP(alHead(xs), alHead(ys))) {
+		return xafDiscMergeLoop(alTail(xs), ys, alCons(alHead(xs), acc))
+	} else {
+		return xafDiscMergeLoop(xs, alTail(ys), alCons(alHead(ys), acc))
+	}
+}
+
+// Deterministically merge-sort discovered macro candidates.
+func xafDiscSortCands(xs any) any {
+	if ((xs == nil) || (alTail(xs) == nil)) {
+		return xs
+	} else {
+		l, r := xafDiscSplitLoop(xs, nil, nil, true)
+		return xafDiscMergeLoop(xafDiscSortCands(l), xafDiscSortCands(r), nil)
+	}
+}
+
+// Take the top-N highest-ranked macro candidates.
+func xafDiscTakeLoop(xs any, n any, acc any) any {
+	if ((xs == nil) || (n <= 0)) {
+		return reverse(acc)
+	} else {
+		return xafDiscTakeLoop(alTail(xs), alWrap((n - 1)), alCons(alHead(xs), acc))
+	}
+}
+
+// Format a macro parameter list as space-separated names.
+func xafDiscJoinParams(params any, acc any) any {
+	if (params == nil) {
+		return bytesConcat(reverse(acc))
+	} else {
+		acc2 := func() any { if (acc == nil) { return []any{alHead(params)} }; return alCons(alHead(params), alCons(" ", acc)) }()
+		return xafDiscJoinParams(alTail(params), acc2)
+	}
+}
+
+// Allocate the next `<prefix><idx>` macro name unused anywhere in the input files.
+func xafDiscNextFreeName(prefix any, idx any, used any) (any, any, any) {
+	cand := alCat(prefix, alStr(idx))
+	low := stringDowncase(cand)
+	if alHas(used, low) {
+		return xafDiscNextFreeName(prefix, alWrap((idx + 1)), used)
+	} else {
+		return cand, alWrap((idx + 1)), alPut(used, low, true)
+	}
+}
+
+// Pretty-print ranked macro candidates as ready-to-paste `(defmacro ...)` blocks with MDL stats.
+func xafDiscFormatCands(cands any, prefix any, rank any, nameIdx any, used any, acc any) any {
+	if (cands == nil) {
+		return bytesConcat(reverse(acc))
+	} else {
+		c := alHead(cands)
+		gain := alAt(c, 0)
+		matches := alAt(c, 1)
+		arity := alAt(c, 2)
+		tmplSz := alAt(c, 3)
+		params := alAt(c, 5)
+		tmpl := alAt(c, 6)
+		mname, nextIdx, used2 := xafDiscNextFreeName(prefix, nameIdx, used)
+		pstr := xafDiscJoinParams(params, nil)
+		qqNd := []any{alSym("quote"), "`", xafMkItem(nil, tmpl, ""), -1, -1, -1}
+		bodyS := xafEmitNode("", qqNd, 2)
+		block := alCat("\n\n;; [", alStr(rank), "] gain=", alStr(gain), " matches=", alStr(matches), " arity=", alStr(arity), " tmpl_nodes=", alStr(tmplSz), "\n(defmacro ", mname, " (", pstr, ")\n  ", bodyS, ")")
+		return xafDiscFormatCands(alTail(cands), prefix, alWrap((rank + 1)), nextIdx, used2, alCons(block, acc))
+	}
+}
+
+// End-to-end macro discovery pipeline over `(path . src)` pairs returning formatted `defmacro` suggestions.
+func xafDiscoverSources(srcPairs any, dcfg any) (any, any, any) {
+	prefix := alAt(dcfg, 1)
+	minGain := alAt(dcfg, 2)
+	maxCnt := alAt(dcfg, 3)
+	if (!alTruthy(xafDiscValidPrefixP(prefix))) {
+		return nil, alCat("alien-fmt: invalid --discover-prefix: ", prefix), nil
+	} else {
+		ok, sites, used := xafDiscParseAllFiles(srcPairs, 0, nil, map[any]any{})
+		if (ok == nil) {
+			return nil, sites, nil
+		} else {
+			siteIdx, bmap, bkeys := xafDiscIndexSites(sites, alAt(dcfg, 4), map[any]any{}, map[any]any{}, nil)
+			rawCands := xafDiscEvalBuckets(bkeys, bmap, siteIdx, minGain, alAt(dcfg, 4), map[any]any{}, nil)
+			sorted := xafDiscSortCands(rawCands)
+			top := xafDiscTakeLoop(sorted, maxCnt, nil)
+			mode := func() any { if alTruthy(alAt(dcfg, 4)) { return "--discover-higher-order" }; return "--discover-macros" }()
+			hdr := alCat(";; alien-fmt ", mode, ": ", alStr(xafListLen(top)), " candidate(s) (files=", alStr(xafListLen(srcPairs)), " min_gain=", alStr(minGain), " max=", alStr(maxCnt), ")")
+			out := alCat(hdr, xafDiscFormatCands(top, prefix, 1, 1, used, nil))
+			return true, out, top
+		}
+	}
+}
+
+// Read all input file paths into `(path . content)` pairs for multi-file macro discovery.
+// !caps: !fs
+func xafDiscReadFiles(files any, acc any) any {
+	if (files == nil) {
+		return reverse(acc)
+	} else {
+		path := alHead(files)
+		src := readFile(path)
+		return xafDiscReadFiles(alTail(files), alCons(alCons(path, src), acc))
+	}
+}
+
+// CLI runner for `--discover-macros` / `--discover-higher-order` that reads files and prints candidates.
+// !caps: (!io !fs)
+func xafDiscoverFiles(files any, dcfg any) any {
+	srcPairs := xafDiscReadFiles(files, nil)
+	ok, out, top := xafDiscoverSources(srcPairs, dcfg)
+	if (ok == nil) {
+		panic(out)
+	} else {
+		print(out)
+		return 0
+	}
+}
+
+// Extract every `;` comment outside strings and `|symbol|` literals in exact source order.
+func xafCollectCmtsLoop(s any, i any, n any, m any, esc any, acc any) any {
+	if (i >= n) {
+		return reverse(acc)
+	} else {
+		c := alAt(s, i)
+		if alTruthy(xafLitP(m)) {
+			if alTruthy(esc) {
+				return xafCollectCmtsLoop(s, alWrap((i + 1)), n, m, nil, acc)
+			} else if (c == 92) {
+				return xafCollectCmtsLoop(s, alWrap((i + 1)), n, m, true, acc)
+			} else if (c == m) {
+				return xafCollectCmtsLoop(s, alWrap((i + 1)), n, nil, nil, acc)
+			} else {
+				return xafCollectCmtsLoop(s, alWrap((i + 1)), n, m, nil, acc)
+			}
+		} else if (c == 59) {
+			nl := bytesFindByte(s, i, 10)
+			end := func() any { if (nl < 0) { return n }; return nl }()
+			txt := xafTrimRight(alSub(s, i, end))
+			nxt := func() any { if (nl < 0) { return n }; return alWrap((nl + 1)) }()
+			return xafCollectCmtsLoop(s, nxt, n, nil, nil, alCons(txt, acc))
+		} else if (alEq(m, 1) && (c == 124)) {
+			return xafCollectCmtsLoop(s, alWrap((i + 1)), n, 1, nil, acc)
+		} else {
+			return xafCollectCmtsLoop(s, alWrap((i + 1)), n, xafStepMode(c), nil, acc)
+		}
+	}
+}
+
+// Verify that formatting neither dropped, altered, nor reordered a single comment.
+func xafCheckCommentsPreserved(before any, after any) any {
+	return alEqual(xafCollectCmtsLoop(before, 0, alLen(before), nil, nil, nil), xafCollectCmtsLoop(after, 0, alLen(after), nil, nil, nil))
+}
+
+// Self-test assertion checking exact formatted output, lossless comment preservation, and idempotency.
+// !caps: (!io !try)
+func xafStCase(name any, src any, expected any, flags any) any {
+	ok, chg, out := xafFormatSource(src, flags)
+	if (ok == nil) {
+		print(alCat("[FAIL] ", name, ": parse error: ", chg))
+		return nil
+	} else if (!(alEqual(out, expected))) {
+		print(alCat("[FAIL] ", name, "\n  expected:\n", expected, "\n  got:\n", out))
+		return nil
+	} else if (!(alTruthy(xafCheckCommentsPreserved(src, out)))) {
+		print(alCat("[FAIL] ", name, ": comment mismatch"))
+		return nil
+	} else {
+		ok2, chg2, out2 := xafFormatSource(out, flags)
+		if ((ok2 == nil) || (!(alEqual(out2, out)))) {
+			print(alCat("[FAIL] ", name, ": not idempotent\n", out2))
+			return nil
+		} else {
+			print(alCat("  [PASS] ", name))
+			return true
+		}
+	}
+}
+
+// Self-test assertion verifying parse success, comment preservation, and idempotency without pinning exact layout.
+// !caps: (!io !try)
+func xafStCmtOk(name any, src any, flags any) any {
+	ok, chg, out := xafFormatSource(src, flags)
+	if (ok == nil) {
+		print(alCat("[FAIL] ", name, ": parse error: ", chg))
+		return nil
+	} else if (!(alTruthy(xafCheckCommentsPreserved(src, out)))) {
+		print(alCat("[FAIL] ", name, ": comment mismatch\n  got:\n", out))
+		return nil
+	} else {
+		ok2, chg2, out2 := xafFormatSource(out, flags)
+		if ((ok2 == nil) || (!(alEqual(out2, out)))) {
+			print(alCat("[FAIL] ", name, ": not idempotent\n  out1:\n", out, "\n  out2:\n", out2))
+			return nil
+		} else {
+			print(alCat("  [PASS] ", name))
+			return true
+		}
+	}
+}
+
+// Self-test assertion verifying that malformed source is cleanly rejected by the parser.
+// !caps: (!io !try)
+func xafStParseErr(name any, src any, flags any) any {
+	ok, chg, out := xafFormatSource(src, flags)
+	if (ok == nil) {
+		print(alCat("  [PASS] ", name))
+		return true
+	} else {
+		print(alCat("[FAIL] ", name, ": expected parse error, got ok"))
+		return nil
+	}
+}
+
+// Self-test suite covering Tier 1 (`when`/`unless`/`when-let`/`if-let`) and Tier 2 template macro folding.
+// !caps: (!io !fs !exec !try)
+func xafRunFoldSelfTests() any {
+	all := []any{true, true, true, true, nil, nil}
+	allFold := []any{true, true, true, true, true, nil}
+	return xafAllPass(xafStCase("fold-t1-when-single", "(import macros)\n(def f (x)\n  (if (> x 0)\n    (print x)\n    nil))\n", "(import macros)\n(def f (x)\n  (when (> x 0) (print x)))\n", allFold), xafStCase("fold-t1-when-progn", "(import macros)\n(def f (x)\n  (if (> x 0)\n    (progn\n      (a x)\n      (b x))\n    nil))\n", "(import macros)\n(def f (x)\n  (when (> x 0)\n    (a x)\n    (b x)))\n", allFold), xafStCase("fold-t1-unless-single", "(import macros)\n(def f (x)\n  (if (= x 0)\n    nil\n    (print x)))\n", "(import macros)\n(def f (x)\n  (unless (= x 0) (print x)))\n", allFold), xafStCase("fold-t1-unless-progn", "(import macros)\n(def f (x)\n  (if (= x 0)\n    nil\n    (progn\n      (a x)\n      (b x))))\n", "(import macros)\n(def f (x)\n  (unless (= x 0)\n    (a x)\n    (b x)))\n", allFold), xafStCase("fold-t1-when-let-single", "(import macros)\n(def f (m k)\n  (let ((v (get m k)))\n    (if v\n      (+ v 1)\n      nil)))\n", "(import macros)\n(def f (m k)\n  (when-let (v (get m k)) (+ v 1)))\n", allFold), xafStCase("fold-t1-when-let-progn", "(import macros)\n(def f (m k)\n  (let ((v (get m k)))\n    (if v\n      (progn\n        (print v)\n        (+ v 1))\n      nil)))\n", "(import macros)\n(def f (m k)\n  (when-let (v (get m k))\n    (print v)\n    (+ v 1)))\n", allFold), xafStCase("fold-t1-if-let", "(import macros)\n(def f (m k)\n  (let ((v (get m k)))\n    (if v\n      (+ v 1)\n      0)))\n", "(import macros)\n(def f (m k)\n  (if-let (v (get m k))\n    (+ v 1)\n    0))\n", allFold), xafStCase("fold-t1-qualified-alias", "(import macros :as m)\n(def f (a b tbl k)\n  (list\n    (if a (g1) nil)\n    (if b nil (g2))\n    (let ((v (get tbl k)))\n      (if v (+ v 1) nil))\n    (let ((w (get tbl k)))\n      (if w (+ w 2) 0))))\n", "(import macros :as m)\n(def f (a b tbl k)\n  (list (m/when a (g1))\n    (m/unless b (g2))\n    (m/when-let (v (get tbl k)) (+ v 1))\n    (m/if-let (w (get tbl k))\n      (+ w 2)\n      0)))\n", allFold), xafStCase("fold-t1-only-filter", "(import macros :only (when))\n(def f (a b m k)\n  (list\n    (if a 1 nil)\n    (if b nil 2)\n    (let ((v (get m k)))\n      (if v (+ v 1) 0))))\n", "(import macros :only (when))\n(def f (a b m k)\n  (list (when a 1)\n    (if b nil 2)\n    (let ((v (get m k)))\n      (if v (+ v 1) 0))))\n", allFold), xafStUnchanged("fold-t1-default-flag-off", "(import macros)\n(def f (a m k)\n  (list\n    (if a 1 nil)\n    (let ((v (get m k)))\n      (if v (+ v 1) 0))))\n", all), xafStUnchanged("fold-t1-no-import-macros", "(def f (a b m k)\n  (list\n    (if a 1 nil)\n    (if b nil 2)\n    (let ((v (get m k)))\n      (if v (+ v 1) nil))\n    (let ((w (get m k)))\n      (if w (+ w 1) 0))))\n", allFold), xafStUnchanged("fold-t1-if-let-free-in-else-blocked", "(import macros)\n(def f (m k)\n  (let ((v (get m k)))\n    (if v (+ v 1) (list v))))\n", allFold), xafStCase("fold-t1-shadowed-blocked", "(import macros)\n(def unless (a b) b)\n(def f1 (when x)\n  (if x 1 nil))\n(def f2 (if x)\n  (if x 1 nil))\n(def f3 (let m k)\n  (let ((v (get m k)))\n    (if v (+ v 1) 0)))\n(def f4 (progn x)\n  (if x (progn 1 2) nil))\n(def f5 (x a)\n  (match x\n    ((Mk when) (if a 1 nil))))\n(def f6 (x)\n  (if x nil 42))\n", "(import macros)\n(def unless (a b) b)\n(def f1 (when x)\n  (if x 1 nil))\n(def f2 (if x)\n  (if x 1 nil))\n(def f3 (let m k)\n  (let ((v (get m k)))\n    (if v (+ v 1) 0)))\n(def f4 (progn x)\n  (when x (progn 1 2)))\n(def f5 (x a)\n  (match x\n    ((Mk when) (if a 1 nil))))\n(def f6 (x)\n  (if x nil 42))\n", allFold), xafStUnchanged("fold-t1-skip-quote-contract-defmacro-vec", "(import macros)\n(defmacro my-m (c)\n  `(if ,c 1 nil))\n(def f ((x int)) -> int\n  (requires (if (> x 0) t nil))\n  (ensures (if (> result 0) t nil))\n  (list '(if x 1 nil) #((if x 1 nil))))\n", allFold), xafStUnchanged("fold-t1-comment-in-discarded-wrapper", "(import macros)\n(def f (c m k)\n  (list\n    (if c\n      (a)\n      ;; keep-else-cmt\n      nil)\n    (if c (a) nil ; keep-eol\n      )\n    (let ((v (get m k))) ; keep-bnds-eol\n      (if v (+ v 1) 0))))\n", allFold), xafStCase("fold-t1-nested-compose-idempotent", "(import macros)\n(def f (a b)\n  (let ((v (if a 1 nil)))\n    (if v\n      (progn\n        (if b nil 2)\n        (let ((x 1))\n          (let ((y 2))\n            (+ v x y))))\n      nil)))\n", "(import macros)\n(def f (a b)\n  (when-let (v (when a 1))\n    (unless b 2)\n    (let* ((x 1)\n           (y 2))\n      (+ v x y))))\n", allFold), xafStCase("fold-t2-1arg-and-2arg", "(defmacro inc1 (x)\n  `(+ ,x 1))\n(defmacro add-mul (a b)\n  `(+ (* ,a 2) ,b))\n(def f (n y)\n  (list (+ n 1) (+ (* n 2) (+ y 1))))\n", "(defmacro inc1 (x)\n  `(+ ,x 1))\n(defmacro add-mul (a b)\n  `(+ (* ,a 2) ,b))\n(def f (n y)\n  (list (inc1 n) (add-mul n (inc1 y))))\n", allFold), xafStCase("fold-t2-repeated-param-pure-vs-impure", "(defmacro sq (x)\n  `(* ,x ,x))\n(def f (a)\n  (list (* (+ a 1) (+ a 1)) (* (next-id) (next-id))))\n", "(defmacro sq (x)\n  `(* ,x ,x))\n(def f (a)\n  (list (sq (+ a 1)) (* (next-id) (next-id))))\n", allFold), xafStCase("fold-t2-keeps-typed-binder-arguments", "(defmacro bind-some (v init) `(let ((,v ,init)) (+ (* 100 2) 500)))\n(def demo (n) (let (((x i64) n)) (+ (* 100 2) 500)))\n", "(defmacro bind-some (v init) `(let ((,v ,init)) (+ (* 100 2) 500)))\n(def demo (n)\n  (bind-some (x i64) n))\n", allFold), xafStUnchanged("fold-t2-keeps-special-form-head-under-shadowing", "(defmacro guarded-lambda (value) `(lambda (fn#) (list (fn# t 120 232) (+ ,value 99) 130)))\n(def demo (n)\n  (lambda (if) (list (if t 120 232) (+ n 99) 130)))\n", allFold), xafStCase("fold-t2-auto-gensym", "(defmacro dbl-let (x)\n  `(let ((tmp# ,x))\n     (+ tmp# tmp#)))\n(def f (y)\n  (let ((v (compute y)))\n    (+ v v)))\n", "(defmacro dbl-let (x)\n  `(let ((tmp# ,x))\n     (+ tmp# tmp#)))\n(def f (y)\n  (dbl-let (compute y)))\n", allFold), xafStCase("fold-t2-auto-gensym-capture-blocked", "(defmacro let-plus (x body)\n  `(let ((tmp# ,x))\n     (+ tmp# ,body)))\n(def f (y)\n  (list\n    (let ((v 10))\n      (+ v (+ v 1)))\n    (let ((v 10))\n      (+ v (+ y 1)))))\n", "(defmacro let-plus (x body)\n  `(let ((tmp# ,x))\n     (+ tmp# ,body)))\n(def f (y)\n  (list\n    (let ((v 10))\n      (+ v (+ v 1)))\n    (let-plus 10 (+ y 1))))\n", allFold), xafStUnchanged("fold-t2-shadowed-macro-and-head-blocked", "(defmacro inc1 (x)\n  `(+ ,x 1))\n(def f (inc1 n)\n  (+ n 1))\n(def g (+ n)\n  (+ n 1))\n", allFold), xafStCmtOk("fold-t2-wrapper-comment-preserved", "(defmacro inc1 (x)\n  `(+ ,x 1))\n(def f (a b)\n  (list\n    (+ a ; keep-wrapper-cmt\n       1)\n    (+ (* a ; inside-arg\n          b)\n       1)))\n", allFold), xafStUnchanged("fold-t1-fail-closed-except-and-local-macros", "(import macros :except (when))\n(def f (x)\n  (if x 1 nil))\n", allFold), xafStCase("fold-t1-module-scoping", "(import macros)\n(module m1\n  (def f (x)\n    (if x 1 nil)))\n(module m2\n  (import macros :as mm)\n  (def g (x)\n    (if x 1 nil)))\n(def top (x)\n  (if x 1 nil))\n", "(import macros)\n(module m1\n  (def f (x)\n    (if x 1 nil)))\n(module m2\n  (import macros :as mm)\n  (def g (x)\n    (mm/when x 1)))\n(def top (x)\n  (when x 1))\n", allFold), xafStUnchanged("fold-t1-invalid-binders-blocked", "(import macros)\n(def f (m k)\n  (list\n    (let (((v int) (get m k)))\n      (if v (+ v 1) 0))\n    (let ((__xa_v (get m k)))\n      (if __xa_v (+ __xa_v 1) 0))))\n", allFold), xafStCase("fold-t2-gs-bijection-and-literal-collision", "(defmacro pair-add (x y)\n  `(let ((a# ,x) (b# ,y))\n     (+ a# b#)))\n(defmacro add-y (x)\n  `(let ((tmp# ,x))\n     (+ tmp# y)))\n(def f (y)\n  (list\n    (let ((u 1) (v 2))\n      (+ u v))\n    (let ((y 10))\n      (+ y y))\n    (let ((v 10))\n      (+ v y))))\n", "(defmacro pair-add (x y)\n  `(let ((a# ,x) (b# ,y))\n     (+ a# b#)))\n(defmacro add-y (x)\n  `(let ((tmp# ,x))\n     (+ tmp# y)))\n(def f (y)\n  (list (pair-add 1 2)\n    (let ((y 10))\n      (+ y y))\n    (add-y 10)))\n", allFold), xafStUnchanged("fold-t2-invalid-templates-and-cmt-reorder-blocked", "(defmacro bad-rest (x &rest ys) `(+ ,x 1))\n(defmacro bad-spl (xs) `(list ,@xs))\n(defmacro bad-unused (x y) `(+ ,x 1))\n(defmacro bad-gs (x) `(+ free# ,x))\n(defmacro dup (x) `(+ ,x 1))\n(defmacro dup (x) `(+ ,x 2))\n(defmacro rev-sub (a b) `(- ,b ,a))\n(def f (x y)\n  (list (+ x 1) (+ x 2)\n    (- (+ x ; c1\n          1)\n       (+ y ; c2\n          2))))\n", allFold))
+}
+
+// Count non-overlapping occurrences of a substring to verify folded macro call counts in tests.
+func xafStCountSubstr(hay any, needle any, pos any, acc any) any {
+	hit := stringFind(hay, needle, pos)
+	if (hit < 0) {
+		return acc
+	} else {
+		return xafStCountSubstr(hay, needle, alWrap((hit + alLen(needle))), alWrap((acc + 1)))
+	}
+}
+
+// Self-test helper verifying macro discovery, expected match/arity stats, round-trip folding, and idempotency.
+// !caps: (!io !try)
+func xafStDiscRoundtrip(name any, src any, dcfg any, expMatches any, expArity any, reqSubstr any) any {
+	ok, out, top := xafDiscoverSources([]any{alCons("test.aln", src)}, dcfg)
+	if (ok == nil) {
+		print(alCat("[FAIL] ", name, ": discover error: ", out))
+		return nil
+	} else if (top == nil) {
+		print(alCat("[FAIL] ", name, ": no candidates discovered\n", out))
+		return nil
+	} else {
+		c0 := alHead(top)
+		gain := alAt(c0, 0)
+		matches := alAt(c0, 1)
+		arity := alAt(c0, 2)
+		pfx := alAt(dcfg, 1)
+		mcall := alCat("(", pfx, "1 ")
+		combined := alCat(out, "\n\n", src)
+		allFold := func() any { if alTruthy(alAt(dcfg, 4)) { return []any{nil, nil, nil, nil, true, true} }; return []any{true, true, true, true, true, nil} }()
+		if (!(matches == expMatches)) {
+			print(alCat("[FAIL] ", name, ": expected matches=", alStr(expMatches), " got ", alStr(matches), "\n", out))
+			return nil
+		} else if (!(arity == expArity)) {
+			print(alCat("[FAIL] ", name, ": expected arity=", alStr(expArity), " got ", alStr(arity), "\n", out))
+			return nil
+		} else if (gain <= 0) {
+			print(alCat("[FAIL] ", name, ": expected gain>0 got ", alStr(gain)))
+			return nil
+		} else if ((alLen(reqSubstr) > 0) && (stringFind(out, reqSubstr, 0) < 0)) {
+			print(alCat("[FAIL] ", name, ": missing '", reqSubstr, "' in:\n", out))
+			return nil
+		} else {
+			fok, fchg, fout := xafFormatSource(combined, allFold)
+			if ((fok == nil) || (fchg == nil)) {
+				print(alCat("[FAIL] ", name, ": fold-macros failed or made no change\n", out))
+				return nil
+			} else if (!(xafStCountSubstr(fout, mcall, 0, 0) == expMatches)) {
+				print(alCat("[FAIL] ", name, ": expected ", alStr(expMatches), " folded calls, got:\n", fout))
+				return nil
+			} else if (!(alTruthy(xafCheckCommentsPreserved(combined, fout)))) {
+				print(alCat("[FAIL] ", name, ": comment drift during fold"))
+				return nil
+			} else {
+				fok2, fchg2, fout2 := xafFormatSource(fout, allFold)
+				if ((fok2 == nil) || (!(alEqual(fout2, fout)))) {
+					print(alCat("[FAIL] ", name, ": fold not idempotent"))
+					return nil
+				} else {
+					print(alCat("  [PASS] ", name))
+					return true
+				}
+			}
+		}
+	}
+}
+
+// Self-test suite covering LGG discovery, purity-safe collapsing, scoped holes, tie-breaking, and guards.
+// !caps: (!io !fs !exec !try)
+func xafRunDiscoverSelfTests() any {
+	dcfg1 := []any{true, "auto-mac-", 10, 1, nil}
+	dcfgLow := []any{true, "auto-mac-", 1, 15, nil}
+	higher := []any{true, "auto-mac-", 1, 1, true}
+	return xafAllPass(xafStDiscRoundtrip("discover-pure-pattern-and-fold", "(def f (a b c d)\n  ;; keep-fn-cmt\n  (list\n    (if (null a) 0 (+ (len a) 1))\n    (if (null b) 0 (+ (len b) 1))\n    (if (null c) 0 (+ (len c) 1))\n    (if (null d) 0 (+ (len d) 1))))\n", dcfg1, 4, 1, "(defmacro auto-mac-1 (p0)"), xafStDiscRoundtrip("discover-auto-gensym-let-and-fold", "(def g (x y z w)\n  ;; keep-let-cmt\n  (list\n    (let ((a (f1 x))) (if (null a) 0 (+ a 1)))\n    (let ((b (f2 y))) (if (null b) 0 (+ b 1)))\n    (let ((c (f3 z))) (if (null c) 0 (+ c 1)))\n    (let ((d (f4 w))) (if (null d) 0 (+ d 1)))))\n", dcfg1, 4, 1, "v0#"), xafStDiscRoundtrip("discover-impure-no-merge", "(def h (x y z w)\n  (list\n    (if (eq (tick1 x) 0) (+ (tick1 x) 1) -1)\n    (if (eq (tick2 y) 0) (+ (tick2 y) 1) -1)\n    (if (eq (tick3 z) 0) (+ (tick3 z) 1) -1)\n    (if (eq (tick4 w) 0) (+ (tick4 w) 1) -1)))\n", dcfg1, 4, 2, "(defmacro auto-mac-1 (p0 p1)"), xafStDiscRoundtrip("discover-pure-repeated-param-merge", "(def p (x y z w)\n  (list\n    (if (eq (+ x 1) 0) (* (+ x 1) 2) -1)\n    (if (eq (- y 2) 0) (* (- y 2) 2) -1)\n    (if (eq (* z 3) 0) (* (* z 3) 2) -1)\n    (if (eq (fx+ w 4) 0) (* (fx+ w 4) 2) -1)))\n", dcfg1, 4, 1, "(defmacro auto-mac-1 (p0)"), xafStDiscRoundtrip("discover-scoped-let-hole", "(def demo ()\n  (list\n    (let ((a (list 1 2 3)))\n      (if (and (pairp a) (pairp (cdr a)))\n        (list 'ok (car a) (len a) (+ (len a) 1))\n        (list 'empty nil 0 0)))\n    (let ((b (list 4 5 6)))\n      (if (and (pairp b) (pairp (cdr b)))\n        (list 'ok (car b) (len b) (len (reverse b)))\n        (list 'empty nil 0 0)))\n    (let ((c (list 7 8 9)))\n      (if (and (pairp c) (pairp (cdr c)))\n        (list 'ok (car c) (len c) (* (len c) 2))\n        (list 'empty nil 0 0)))\n    (let ((d (list 10 11 12)))\n      (if (and (pairp d) (pairp (cdr d)))\n        (list 'ok (car d) (len d) (car (reverse d)))\n        (list 'empty nil 0 0)))))\n", higher, 4, 5, "(let ((,b0"), xafStDiscRoundtrip("discover-scoped-lambda-hole", "(def f ()\n  (list\n    (lambda (a) (if (and (pairp a) (pairp (cdr a))) (list 'ok (car a) (len a) (+ (len a) 1)) (list 'empty nil 0 0)))\n    (lambda (b) (if (and (pairp b) (pairp (cdr b))) (list 'ok (car b) (len b) (len (reverse b))) (list 'empty nil 0 0)))\n    (lambda (c) (if (and (pairp c) (pairp (cdr c))) (list 'ok (car c) (len c) (* (len c) 2)) (list 'empty nil 0 0)))\n    (lambda (d) (if (and (pairp d) (pairp (cdr d))) (list 'ok (car d) (len d) (car (reverse d))) (list 'empty nil 0 0)))))\n", higher, 4, 2, "(lambda (,b0)"), xafStDiscRoundtrip("discover-refine-outlier-bucket", "(def demo (x y z w)\n  (list\n    (mod (* (+ (fx+ (fx* (len (reverse (cdr x))) 4) 10) 20) 30) 41)\n    (mod (* (+ (fx+ (fx* (len (reverse (cdr y))) 4) 10) 20) 30) 41)\n    (mod (* (+ (fx+ (fx* (len (reverse (cdr z))) 4) 10) 20) 30) 41)\n    (mod (* (+ (fx+ (mod w 8) 10) 20) 30) 41)))\n", higher, 3, 1, "(mod (* (+ (fx+ (fx* (len (reverse (cdr ,p0)))"), xafStDiscRoundtrip("discover-fold-before-formatting", "(def demo (a b c d)\n  (list (if (pairp a) (if (pairp (cdr a)) (+ (len a) 1) 0) 0)\n        (if (pairp b) (if (pairp (cdr b)) (+ (len b) 1) 0) 0)\n        (if (pairp c) (if (pairp (cdr c)) (+ (len c) 1) 0) 0)\n        (if (pairp d) (if (pairp (cdr d)) (+ (len d) 1) 0) 0)))\n", higher, 4, 1, "(if (pairp ,p0)"), xafStDiscRoundtrip("discover-fold-excludes-shadowing", "(defvar z 2)\n(def demo (a b c d)\n  (list (if (pairp a) (+ (len a) z) (car (cons z a)))\n        (if (pairp b) (+ (len b) z) (car (cons z b)))\n        (if (pairp c) (+ (len c) z) (car (cons z c)))\n        (let ((z 9))\n          (if (pairp d) (+ (len d) z) (car (cons z d))))))\n", higher, 3, 1, "(+ (len ,p0) z)"), func() any {
+	src := "(import external)\n(def demo (a b c d)\n  (list (if (pairp a) (+ (len a) 2) (car (cons 3 a)))\n        (if (pairp b) (+ (len b) 2) (car (cons 3 b)))\n        (if (pairp c) (+ (len c) 2) (car (cons 3 c)))\n        (if (pairp d) (+ (len d) 2) (car (cons 3 d)))))\n"
+	macro := "(defmacro auto-mac-1 (p0) `(if (pairp ,p0) (+ (len ,p0) 2) (car (cons 3 ,p0))))\n"
+	ok, out, top := xafDiscoverSources([]any{alCons("test.aln", src)}, higher)
+	if (alTruthy(ok) && (top == nil)) {
+		return xafStUnchanged("discover-blocks-opaque-import-collision", alCat(macro, src), []any{nil, nil, nil, nil, true, true})
+	} else {
+		print(alCat("[FAIL] discover-blocks-opaque-import-collision:\n", out))
+		return nil
+	}
+}(), func() any {
+	srcSkip := "(defmacro m (x) `(if (null ,x) 0 ,x))\n(def f ((a int) (b int)) -> int\n  (requires (if (null a) 0 a))\n  (ensures (if (null b) 0 b))\n  (list\n    '(if (null a) 0 a)\n    #((if (null a) 0 a) (if (null b) 0 b))\n    (if (null a) 0 a)\n    (if (null b) 0 b)\n    (if (null a) ; wrapper-cmt-1\n      0 a)\n    (if (null b) ; wrapper-cmt-2\n      0 b)))\n"
+	ok, out, top := xafDiscoverSources([]any{alCons("skip.aln", srcSkip)}, dcfgLow)
+	if (alTruthy(ok) && (top == nil)) {
+		print("  [PASS] discover-skip-nonexpr-and-wrapper-cmt")
+		return true
+	} else {
+		print(alCat("[FAIL] discover-skip-nonexpr-and-wrapper-cmt: expected 0 cands\n", out))
+		return nil
+	}
+}(), func() any {
+	s1 := "(def f1 (a b)\n  (list\n    (if (null a) 0 (+ (len a) 1))\n    (if (null b) 0 (+ (len b) 1))\n    (+ (* a 2) 3)\n    (+ (* b 2) 3)))\n"
+	s2 := "(def f2 (c d)\n  (list\n    (if (null c) 0 (+ (len c) 1))\n    (if (null d) 0 (+ (len d) 1))\n    (+ (* c 2) 3)\n    (+ (* d 2) 3)))\n"
+	pairs := []any{alCons("a.aln", s1), alCons("b.aln", s2)}
+	dcfgC := []any{true, "my-mac-", 1, 1, nil}
+	ok1, out1, top1 := xafDiscoverSources(pairs, dcfgC)
+	ok2, out2, top2 := xafDiscoverSources(pairs, dcfgC)
+	if (alTruthy(ok1) && alTruthy(ok2) && alEqual(out1, out2) && (xafListLen(top1) == 1) && (stringFind(out1, "(defmacro my-mac-1 ", 0) >= 0) && (stringFind(out1, "files=2", 0) >= 0)) {
+		print("  [PASS] discover-deterministic-multifile-prefix-max")
+		return true
+	} else {
+		print(alCat("[FAIL] discover-deterministic-multifile-prefix-max:\n", out1))
+		return nil
+	}
+}(), func() any {
+	srcTie := "(def t1 (a b c d)\n  (list\n    (zb (+ a 1) 2) (zb (+ b 1) 2) (zb (+ c 1) 2) (zb (+ d 1) 2)\n    (za (+ a 1) 2) (za (+ b 1) 2) (za (+ c 1) 2) (za (+ d 1) 2)))\n"
+	ok, out, top := xafDiscoverSources([]any{alCons("tie.aln", srcTie)}, dcfgLow)
+	if (alTruthy(ok) && (xafListLen(top) == 2) && alEqual(alAt(alHead(top), 4), "(za (+ ,p0 1) 2)") && alEqual(alAt(alHead(alTail(top)), 4), "(zb (+ ,p0 1) 2)")) {
+		print("  [PASS] discover-tiebreak-lexicographic")
+		return true
+	} else {
+		print(alCat("[FAIL] discover-tiebreak-lexicographic:\n", out))
+		return nil
+	}
+}())
+}
+
+// Regression suite locking in adversarial-audit fixes for module scoping, capture, gensym bijection, and `->>` safety.
+// !caps: (!io !fs !exec !try)
+func xafRunAuditRegressionTests() any {
+	allFold := []any{true, true, true, true, true, nil}
+	dcfgLow := []any{true, "auto-mac-", 1, 15, nil}
+	return xafAllPass(xafStUnchanged("audit-c1-mod-local-t2-blocked", "(def helper (x) (+ x 1000))\n(module m (export run)\n  (def helper (x) (+ x 1))\n  (defmacro inc-h (x) `(helper (+ ,x 2)))\n  (def run () (helper (+ 5 2))))\n", allFold), xafStUnchanged("audit-c1-imported-and-aliased-t2-blocked", "(module foo (export bar) (def bar (x) (+ x 10)))\n(import foo)\n(import foo :as f)\n(defmacro m1 (x) `(bar (+ ,x 1)))\n(defmacro m2 (x) `(f/bar (+ ,x 1)))\n(def main () (list (bar (+ 5 1)) (f/bar (+ 5 1))))\n", allFold), xafStCase("audit-c2-binder-shadows-import-blocked", "(import macros)\n(module foo (export bar) (def bar () 999))\n(import foo)\n(defmacro bind-bar (x b) `(let ((bar ,x)) ,b))\n(def main ()\n  (list\n    (let ((when 7)) (if when (+ when 1) nil))\n    (let ((bar 7)) (if bar (+ bar 1) nil))\n    (let ((bar 5)) (+ bar 1))))\n", "(import macros)\n(module foo (export bar) (def bar () 999))\n(import foo)\n(defmacro bind-bar (x b) `(let ((bar ,x)) ,b))\n(def main ()\n  (list (let ((when 7)) (if when (+ when 1) nil))\n    (let ((bar 7))\n      (when bar (+ bar 1)))\n    (let ((bar 5)) (+ bar 1))))\n", allFold), func() any {
+	sT2 := "(defmacro m (x) `(list ,x :k#))\n(def main () (list 1 :k#))\n"
+	sD := "(def f (a b c d)\n  (list\n    (list (+ a 2) ':tag# 0)\n    (list (+ b 2) ':tag# 0)\n    (list (+ c 2) ':tag# 0)\n    (list (+ d 2) ':tag# 0)))\n"
+	ok1 := xafStUnchanged("audit-c3-t2-trailing-hash-blocked", sT2, allFold)
+	dok, dout, dtop := xafDiscoverSources([]any{alCons("c3.aln", sD)}, dcfgLow)
+	if (alTruthy(ok1) && alTruthy(dok) && (stringFind(dout, ":tag#", 0) < 0)) {
+		print("  [PASS] audit-c3-discover-trailing-hash-blocked")
+		return true
+	} else {
+		print(alCat("[FAIL] audit-c3-discover-trailing-hash-blocked:\n", dout))
+		return nil
+	}
+}(), xafStCase("audit-h4-import-source-order", "(def f (x) (if x 1 nil))\n(import macros :only (when))\n(def g (x)\n  (list (if x 1 nil) (if x nil 42)))\n(import macros :as m)\n(def h (x)\n  (if x nil 42))\n", "(def f (x) (if x 1 nil))\n(import macros :only (when))\n(def g (x)\n  (list (when x 1) (if x nil 42)))\n(import macros :as m)\n(def h (x)\n  (m/unless x 42))\n", allFold), func() any {
+	sT2 := "(defmacro m (x) `(lambda (+) (list ,x ,x 0 0)))\n(def f (a) (lambda (+) (list (+ a) (+ a) 0 0)))\n"
+	sD := "(def f (a b c d)\n  (list\n    (lambda (+) (list (+ a) (+ a) 0 0))\n    (lambda (+) (list (+ b) (+ b) 0 0))\n    (lambda (+) (list (+ c) (+ c) 0 0))\n    (lambda (+) (list (+ d) (+ d) 0 0))))\n"
+	ok1 := xafStUnchanged("audit-h5-t2-nested-shadowed-purity", sT2, allFold)
+	dok, dout, dtop := xafDiscoverSources([]any{alCons("h5.aln", sD)}, dcfgLow)
+	if (alTruthy(ok1) && alTruthy(dok) && (stringFind(dout, "(list ,p0 ,p0 0 0)", 0) < 0)) {
+		print("  [PASS] audit-h5-discover-nested-shadowed-purity")
+		return true
+	} else {
+		print(alCat("[FAIL] audit-h5-discover-nested-shadowed-purity:\n", dout))
+		return nil
+	}
+}(), func() any {
+	sCol := "(def auto-mac-1 (x) (+ x 99))\n(def f (a b c d)\n  (list\n    (if (null a) 0 (+ (len a) 1))\n    (if (null b) 0 (+ (len b) 1))\n    (if (null c) 0 (+ (len c) 1))\n    (if (null d) 0 (+ (len d) 1))))\n"
+	dok, dout, dtop := xafDiscoverSources([]any{alCons("h6.aln", sCol)}, []any{true, "auto-mac-", 10, 1, nil})
+	if (alTruthy(dok) && (stringFind(dout, "(defmacro auto-mac-2 (p0)", 0) >= 0) && (stringFind(dout, "(defmacro auto-mac-1 ", 0) < 0)) {
+		print("  [PASS] audit-h6-discover-collision-free-name")
+		return true
+	} else {
+		print(alCat("[FAIL] audit-h6-discover-collision-free-name:\n", dout))
+		return nil
+	}
+}(), xafStUnchanged("audit-m7-parallel-dup-binder-blocked", "(defmacro m (x y) `(let ((a# ,x) (u ,y)) a#))\n(def f () (let ((u 10) (u 20)) u))\n", allFold), func() any {
+	okb, vb := xafDiscParseNonnegInt("999999999999999999999999999")
+	if (okb == nil) {
+		print("  [PASS] audit-m8-bigint-cli-rejected")
+		return true
+	} else {
+		print("[FAIL] audit-m8-bigint-cli-rejected")
+		return nil
+	}
+}(), func() any {
+	sSt := "(import macros)\n(struct when x y)\n(def f (v) (if v 1 nil))\n"
+	sAn := "(def f (r0)\n  (list\n    (if (and (not (null r0)) (eq (car r0) 'a)) (cdr r0) nil)\n    (if (and (not (null r0)) (eq (car r0) 'b)) (cdr r0) nil)\n    (if (and (not (null r0)) (eq (car r0) 'c)) (cdr r0) nil)\n    (if (and (not (null r0)) (eq (car r0) 'd)) (cdr r0) nil)))\n"
+	ok1 := xafStUnchanged("audit-m9-untyped-struct-shadows-when", sSt, allFold)
+	dok, dout, dtop := xafDiscoverSources([]any{alCons("an.aln", sAn)}, dcfgLow)
+	if (alTruthy(ok1) && alTruthy(dok) && (dtop == nil)) {
+		print("  [PASS] audit-non-anaphoric-r0-filtered")
+		return true
+	} else {
+		print(alCat("[FAIL] audit-non-anaphoric-r0-filtered:\n", dout))
+		return nil
+	}
+}(), xafStUnchanged("audit-r2-h1-anaphoric-mac-t1-blocked", "(import macros)\n(defmacro getv () `v)\n(def k2 (v c)\n  (let ((v (car c)))\n    (if v (+ v 1) (getv))))\n", allFold), xafStUnchanged("audit-r2-h1-anaphoric-mac-t2-blocked", "(defmacro getv () `v)\n(defmacro or2 (e d) `(let ((r# ,e)) (if r# r# ,d)))\n(def k3 (v c)\n  (let ((v (car c)))\n    (if v v (list (getv) 0))))\n", allFold), xafStUnchanged("audit-r2-h2-thread-step-not-folded", "(defmacro inc1 (a) `(+ ,a 1))\n(def f () (->> 10 (+ 5 1)))\n", allFold), func() any {
+	sJ := "(defmacro inc1 (a) `(+ ,a 1))\n(def f (x)\n  (let* ((a (g x))\n         (a (+ a 1)))\n    (h a)))\n"
+	ok1, c1, o1 := xafFormatSource(sJ, allFold)
+	ok2, c2, o2 := xafFormatSource(o1, allFold)
+	if (alTruthy(ok1) && alTruthy(ok2) && (c2 == nil) && ((stringFind(o1, "->>", 0) < 0) || (stringFind(o1, "(inc1", 0) < 0))) {
+		print("  [PASS] audit-r2-h2-thread-then-fold-idempotent")
+		return true
+	} else {
+		print(alCat("[FAIL] audit-r2-h2-thread-then-fold-idempotent:\n", o1, "\n---\n", o2))
+		return nil
+	}
+}(), xafStUnchanged("audit-r2-m3-internal-sym-arg-blocked", "(defmacro pair1 (a) `(cons ,a 1))\n(def f () (cons '__xa_mod_top 1))\n", allFold), xafStUnchanged("audit-r3-h4-template-user-mac-blocked", "(defmacro getv () `v)\n(defmacro or3 (e)\n  `(let ((r# ,e))\n     (if r# r# (list (getv) 0))))\n(def k2 (v c)\n  (let ((v (car c)))\n    (if v v (list (getv) 0))))\n", allFold), xafStUnchanged("audit-r3-m5-shadowed-thread-step-not-folded", "(defmacro inc1 (a) `(+ ,a 1))\n(def f (->> x) (->> x (+ 5 1)))\n", allFold), xafStUnchanged("audit-r3-l6-internal-sym-template-blocked", "(defmacro pair1 (a) `(cons ,a '__xa_mod_top))\n(def f () (cons 1 '__xa_mod_top))\n", allFold), func() any {
+	sUp := "(def f1 (a) (+ (+ a 10) (+ __XA_FOO 20)))\n(def f2 (b) (+ (+ b 10) (+ __XA_BAR 20)))\n(def f3 (c) (+ (+ c 10) (+ __XA_BAZ 20)))\n(def f4 (d) (+ (+ d 10) (+ __XA_QUX 20)))\n"
+	sBar := "(def f1 (a) (+ (+ a 10) (+ |\\_\\_xa_foo| 20)))\n(def f2 (b) (+ (+ b 10) (+ |\\_\\_xa_bar| 20)))\n(def f3 (c) (+ (+ c 10) (+ |\\_\\_xa_baz| 20)))\n(def f4 (d) (+ (+ d 10) (+ |\\_\\_xa_qux| 20)))\n"
+	ok1, _o1, t1 := xafDiscoverSources([]any{alCons("up.aln", sUp)}, dcfgLow)
+	ok2, _o2, t2 := xafDiscoverSources([]any{alCons("bar.aln", sBar)}, dcfgLow)
+	if (alTruthy(ok1) && alTruthy(ok2) && (t1 == nil) && (t2 == nil)) {
+		print("  [PASS] audit-r4-h1-upper-bar-internal-sym-discover-blocked")
+		return true
+	} else {
+		print("[FAIL] audit-r4-h1-upper-bar-internal-sym-discover-blocked")
+		return nil
+	}
+}())
+}
+
+// Regression: the in-place writer must refuse hard-linked and read-only files and leave them untouched.
+// !caps: (!io !fs !exec)
+func xafStAtomicGuards() any {
+	d0 := sysExec([]any{"/bin/sh", "-c", "PATH=/usr/bin:/bin; d=$(mktemp -d \"${TMPDIR:-/tmp}/xaf_st.XXXXXX\") && printf %s \"$d\""}, "")
+	d := nth(1, d0)
+	setup := sysExec([]any{"/bin/sh", "-c", "PATH=/usr/bin:/bin; cd \"$1\" && printf old > plain && printf old > hl && ln hl hl2 && printf old > ro && chmod 444 ro", "_", d}, "")
+	rPlain := sysExec([]any{"/bin/sh", "-c", xafAtomicScript(), "_", alCat(d, "/plain")}, "new")
+	rHl := sysExec([]any{"/bin/sh", "-c", xafAtomicScript(), "_", alCat(d, "/hl")}, "new")
+	rRo := sysExec([]any{"/bin/sh", "-c", xafAtomicScript(), "_", alCat(d, "/ro")}, "new")
+	chk := sysExec([]any{"/bin/sh", "-c", "PATH=/usr/bin:/bin; cd \"$1\" && [ \"$(cat plain)\" = new ] && [ \"$(cat hl)\" = old ] && [ \"$(cat hl2)\" = old ] && [ \"$(cat ro)\" = old ]", "_", d}, "")
+	_rm := sysExec([]any{"/bin/sh", "-c", "PATH=/usr/bin:/bin; chmod -R u+w -- \"$1\"; rm -rf -- \"$1\"", "_", d}, "")
+	ok := ((nth(0, setup) == 0) && (nth(0, rPlain) == 0) && (nth(0, rHl) == 1) && (nth(0, rRo) == 1) && (nth(0, chk) == 0))
+	if alTruthy(ok) {
+		print("  [PASS] in-place writer refuses hard-linked and read-only files")
+		return true
+	} else {
+		print("[FAIL] in-place writer guards (hard link / read-only)")
+		return nil
+	}
+}
+
+// Master `--self-test` suite exercising flattening, comment preservation, reader parity, atomic writes, folding, and discovery.
+// !caps: (!io !fs !exec !try)
+func xafRunSelfTest() any {
+	all := []any{true, true, true, true, nil, nil}
+	ok := xafAllPass(xafStCase("nested-let-to-letstar", "(def f (x)\n  (let ((a (+ x 1)))\n    (let ((b (* a 2)))\n      (+ a b))))\n", "(def f (x)\n  (let* ((a (+ x 1))\n         (b (* a 2)))\n    (+ a b)))\n", all), xafStCase("buf-chain-to-thread", "(def emit (acc)\n  (let ((buf (xa-op1 \"label\" \"L1\" acc)))\n    (let ((buf (xa-op2 \"and-ri\" 1 31 buf)))\n      (xa-rt-epi-onto buf))))\n", "(def emit (acc)\n  (->> acc\n    (xa-op1 \"label\" \"L1\")\n    (xa-op2 \"and-ri\" 1 31)\n    xa-rt-epi-onto))\n", all), xafStCase("linear-renamed-chain-to-thread", "(def emit2 (mod)\n  (let ((m1 (xa-cmod-emit (list 1 11 0) mod)))\n    (let ((m2 (xa-cmod-emit (list 2 10 4 0) m1)))\n      (xa-cmod-emit (list 3 4 0 2) m2))))\n", "(def emit2 (mod)\n  (->> mod\n    (xa-cmod-emit (list 1 11 0))\n    (xa-cmod-emit (list 2 10 4 0))\n    (xa-cmod-emit (list 3 4 0 2))))\n", all), xafStCase("preserve-comments-in-thread", "(def emitc (acc)\n  ;; start\n  (let ((buf (xa-op1 \"label\" \"L1\" acc)))\n    ;; middle\n    (let ((buf (xa-op2 \"and-ri\" 1 31 buf)))\n      ;; end\n      (xa-op1 \"jmp\" \"done\" buf))))\n", "(def emitc (acc)\n  ;; start\n  (->> acc\n    (xa-op1 \"label\" \"L1\")\n    ;; middle\n    (xa-op2 \"and-ri\" 1 31)\n    ;; end\n    (xa-op1 \"jmp\" \"done\")))\n", all), xafStCase("elseif-to-cond", "(def g (x)\n  (if (= x 1)\n    10\n    (if (= x 2)\n      20\n      30)))\n", "(def g (x)\n  (cond\n    ((= x 1) 10)\n    ((= x 2) 20)\n    (t 30)))\n", all), xafStCase("then-guard-to-and", "(def h (a b)\n  (if a\n    (if b\n      42\n      nil)\n    nil))\n", "(def h (a b)\n  (if (and a b)\n    42\n    nil))\n", all), xafStUnchanged("no-corrupt-par-let-shadow", "(def s (a)\n  (let ((a 1) (b a))\n    (let ((c (+ a b)))\n      c)))\n", all), xafStUnchanged("no-cond-when-t-shadowed", "(def st (t x)\n  (if (= x 1)\n    10\n    (if (= x 2)\n      20\n      t)))\n", all), xafStCase("no-thread-when-double-use", "(def dbl (acc)\n  (let ((b (f acc)))\n    (let ((b (g b b)))\n      (h b))))\n", "(def dbl (acc)\n  (let* ((b (f acc))\n         (b (g b b)))\n    (h b)))\n", all), xafStUnchanged("skip-quoted-code", "(def q ()\n  '(let ((a 1)) (let ((b 2)) (if a (if b 1 2) 3))))\n", all), xafStCase("no-peel-impure-init-order", "(def ord (a)\n  (let ((b (f (err1 a) (err2 a))))\n    (let ((b (g b)))\n      (h b))))\n", "(def ord (a)\n  (->> (f (err1 a) (err2 a))\n    g\n    h))\n", all), xafStCase("nested-call-unwrap-in-thread", "(def nest (acc)\n  (let ((buf (xa-rt-data-q \"a\" 0 acc)))\n    (let ((buf (xa-rt-data-q \"c\" 0 (xa-rt-data-q \"b\" 0 buf))))\n      (xa-rt-data-q \"d\" 0 buf))))\n", "(def nest (acc)\n  (->> acc\n    (xa-rt-data-q \"a\" 0)\n    (xa-rt-data-q \"b\" 0)\n    (xa-rt-data-q \"c\" 0)\n    (xa-rt-data-q \"d\" 0)))\n", all), xafStCase("flatten-nested-and-or", "(def ao (a b c d)\n  (and a (and b (or c (or d nil)))))\n", "(def ao (a b c d)\n  (and a b (or c d nil)))\n", all), xafStUnchanged("no-splice-empty-and", "(def ea (a)\n  (and a (and)))\n", all), xafStUnchanged("quote-delim-after-atom", "(def q2 (a)\n  (list a'(if c1 (if c2 1 2) 3)))\n", all), xafStCmtOk("head-item-comment-preserved", "(def ; head-cmt\n  f (x)\n  (let ((a x))\n    (let ((b a))\n      b)))\n", all), xafStCmtOk("elseif-els-eol-and-trail-order", "(def f (x)\n  (if (= x 1)\n    10 ; thn1\n    (if (= x 2)\n      20\n      30 ; inner-els\n      ; inner-trail\n      ) ; els-eol\n    ; outer-trail\n    ))\n", all), xafStCmtOk("let-bnds-eol-and-trail-order", "(def f (x)\n  (let ((a x)) ; outer-bnds-eol\n    (let ((b a)) ; inner-bnds-eol\n      (+ a b)\n      ; inner-trail\n      )\n    ; outer-trail\n    ))\n", all), xafStCmtOk("thread-bnds-eol-and-trail-preserved", "(def f (acc)\n  (let ((buf (g1 acc))) ; b1-eol\n    (let ((buf (g2 buf))) ; b2-eol\n      (g3 buf)\n      ; t-inner\n      )\n    ; t-outer\n    ))\n", all), xafStCmtOk("if-and-andor-comments-preserved", "(def f (a b c)\n  (list\n    (if a ; tst1-eol\n      (if b ; tst2-eol\n        42\n        nil)\n      nil)\n    (and a (and ; spliced-hd\n      b c ; inner-trail\n      ) ; outer-trail\n      )))\n", all), xafAllPass(xafStCmtOk("nested-quote-comment", "(def nq ()\n  ' ; q1\n  'a)\n", all), xafStParseErr("reject-dotted-vec", "(def dv () #(1 . 2))\n", all)), xafStCmtOk("cond-test-leading-comment", "(def f (x)\n  (if\n    ;; tst-lead\n    (= x 1)\n    10\n    (if (= x 2) 20 30)))\n", all), xafStUnchanged("skip-const-vec-literal", "(def main ()\n  #((let ((a 1)) (let ((b 2)) (+ a b))) (if a 1 (if b 2 3))))\n", all), xafStCase("preserve-contracts-no-cond", "(def f ((x int)) -> int\n  (ensures (if (> x 0) (> result 0) (if (< x 0) (< result 0) (= result 0))))\n  (let ((a x))\n    (let ((b a))\n      b)))\n", "(def f ((x int)) -> int\n  (ensures (if (> x 0) (> result 0) (if (< x 0) (< result 0) (= result 0))))\n  (let* ((a x)\n         (b a))\n    b))\n", all), xafStCase("no-peel-unique-producer", "(def- consume ((v !vec)) -> !vec v)\n(def main ()\n  (let* ((a (consume (vec 1 2 3)))\n         (b (g a)))\n    (h b)))\n", "(def- consume ((v !vec)) -> !vec v)\n(def main ()\n  (->> (consume (vec 1 2 3))\n    g\n    h))\n", all), xafStCase("no-peel-unique-param", "(def- consume ((v !vec)) -> !vec v)\n(def use-v ((v !vec))\n  (let* ((a (consume v))\n         (b (g a)))\n    (h b)))\n", "(def- consume ((v !vec)) -> !vec v)\n(def use-v ((v !vec))\n  (->> (consume v)\n    g\n    h))\n", all), xafStCase("no-thread-when-shadowed", "(def f ((->> i64) (x i64)) -> i64\n  (let ((a (+ x 1)))\n    (let ((b (* a 2)))\n      (- b 3))))\n(def g (x)\n  (let* ((->> 1)\n         (a (g1 x))\n         (b (g2 a)))\n    (g3 b)))\n", "(def f ((->> i64) (x i64)) -> i64\n  (let* ((a (+ x 1))\n         (b (* a 2)))\n    (- b 3)))\n(def g (x)\n  (let* ((->> 1)\n         (a (g1 x))\n         (b (g2 a)))\n    (g3 b)))\n", all), xafStUnchanged("no-letstar-when-shadowed", "(def f (let* x)\n  (let ((a x))\n    (let ((b a))\n      (+ a b))))\n", all), xafStUnchanged("no-cond-and-thread-in-match-shadow", "(def g (x a b y)\n  (list\n    (match x\n      ((Mk cond) (if a 1 (if b 2 3))))\n    (match x\n      ((Mk and) (if a (if b 1 nil) nil)))\n    (match x\n      ((Mk ->>) (let* ((p (g1 y)) (q (g2 p))) (g3 q))))))\n", all), xafStCase("preserve-quasiquote-unquote-splice", "(def qq (x xs)\n  (let ((a x))\n    (let ((b `(1 ,a ,@xs)))\n      b)))\n", "(def qq (x xs)\n  (let* ((a x)\n         (b `(1 ,a ,@xs)))\n    b))\n", all), xafStUnchanged("preserve-defmacro-and-calls", "(defmacro my-let-ok (bnds &rest body)\n  `(let ((r# ,(car bnds))) (if r# (progn ,@body) nil)))\n(def f (x)\n  (my-let-ok (x) (let ((a 1)) (let ((b 2)) (+ a b)))))\n", all), xafStUnchanged("no-thread-user-macro-call", "(defmacro mstep (x) `(+ ,x 1))\n(def f (acc)\n  (let* ((b (g1 acc))\n         (b (mstep b)))\n    (g2 b)))\n", all), xafStUnchanged("no-thread-mod-qualified-and-aliased-macro", "(module mm (export mstep) (defmacro mstep (x) `(+ ,x 1)))\n(import mm :as a)\n(def f (acc)\n  (let* ((b (g1 acc))\n         (b (mm/mstep b)))\n    (g2 b)))\n(def g (acc)\n  (let* ((b (g1 acc))\n         (b (a/mstep b)))\n    (g2 b)))\n", all), xafStUnchanged("no-thread-external-import-call", "(import extmod)\n(def f (acc)\n  (let* ((b (g1 acc))\n         (b (extmod/mstep b)))\n    (g2 b)))\n", all), xafStCase("mod-private-macro-does-not-leak", "(module mm (defmacro step (x) `(+ ,x 1)))\n(def step (x) (+ x 1))\n(def f (acc)\n  (let* ((b (g1 acc))\n         (b (step b)))\n    (g2 b)))\n", "(module mm (defmacro step (x) `(+ ,x 1)))\n(def step (x) (+ x 1))\n(def f (acc)\n  (->> acc\n    g1\n    step\n    g2))\n", all), xafStCase("bar-symbols-with-delimiters-kept-verbatim", "(def f (x)\n  (let ((a |x ; y|))\n    (let ((b (g |)| |\"| a)))\n      (+ a b))))\n", "(def f (x)\n  (let* ((a |x ; y|)\n         (b (g |)| |\"| a)))\n    (+ a b)))\n", all), xafStCase("bar-symbol-mentions-its-plain-name", "(def f (x)\n  (let* ((a (f1 x))\n         (b (g1 |a| a)))\n    (h b)))\n", "(def f (x)\n  (let* ((a (f1 x))\n         (b (g1 |a| a)))\n    (h b)))\n", all), xafStCase("multiline-bar-symbol-never-reindented", "(def f (x)\n  (let ((a |p;\n  q|))\n    (let ((b a))\n      (+ a b))))\n", "(def f (x)\n  (let* ((a |p;\n  q|)\n         (b a))\n    (+ a b)))\n", all), alAnd(xafStCmtOk("comment-after-bar-with-quote", "(def f (x)\n  (list |a\"b| x)) ; real\n", all), func() any { return alAnd(xafStParseErr("reject-unterminated-bar", "(def f () |abc)\n", all), func() any { return xafStParseErr("reject-dotted-vec-after-bar", "(def f () #(|a| . 2))\n", all) }) }), alAnd(xafStCase("dot-is-ordinary-unless-penultimate-in-list", "(def f () (list '(. a) '(a . b c) #(. 1) '(a . b) '|.| '.))\n", "(def f () (list '(. a) '(a . b c) #(. 1) '(a . b) '|.| '.))\n", all), func() any { return xafStCmtOk("comment-between-dot-and-tail", "(def f () '(a . ; c\n b))\n", all) }), func() any {
+	ok := alAnd(xafAtomIsNumP("1.5"), func() any { return alAnd(xafAtomIsNumP("+1.5"), func() any { return alAnd(xafAtomIsNumP("-0.0"), func() any { return alAnd(xafAtomIsNumP("1e5"), func() any { return alAnd(xafAtomIsNumP("2E-3"), func() any { return alAnd(xafAtomIsNumP("-5"), func() any { return alAnd(xafAtomIsNumP("5"), func() any { return ((!alTruthy(xafAtomIsNumP("+5"))) && (!alTruthy(xafAtomIsNumP("1."))) && (!alTruthy(xafAtomIsNumP(".5"))) && (!alTruthy(xafAtomIsNumP("1abc"))) && (!alTruthy(xafAtomIsNumP("-"))) && (!alTruthy(xafAtomIsNumP("1e"))) && (!alTruthy(xafAtomIsNumP("1.2.3"))) && (!alTruthy(xafAtomIsNumP("0x1f"))) && (!alTruthy(xafAtomIsNumP("1e+")))) }) }) }) }) }) }) })
+	print(alCat(func() any { if alTruthy(ok) { return "  [PASS] " }; return "[FAIL] " }(), "number-grammar-matches-reader"))
+	return ok
+}(), func() any {
+	ok := (alEqual(xafBarLow("|X|"), "x") && alEqual(xafBarLow("|nil|"), "|nil") && alEqual(xafBarLow("|T|"), "|t") && alEqual(xafBarLow("|12|"), "|12") && alEqual(xafBarLow("||"), "|") && alEqual(xafBarLow("|.|"), "|.") && alEqual(xafBarLow("|a\\|b|"), "a|b") && alEqual(xafBarLow("|a\\nb|"), "a\nb"))
+	print(alCat(func() any { if alTruthy(ok) { return "  [PASS] " }; return "[FAIL] " }(), "bar-symbol-keys"))
+	return ok
+}(), xafStCase("no-thread-kw-macro-and-compiler-macros", "(def f (ctx x)\n  (let* ((mx (g1 x))\n         (nctx (xa-fnctx-upd ctx :slot 1 :maxslot mx)))\n    (cons 0 nctx)))\n(def g (obj x)\n  (let* ((v (h1 x))\n         (o2 (ext-upd obj :field v)))\n    (h2 o2)))\n", "(def f (ctx x)\n  (let* ((mx (g1 x))\n         (nctx (xa-fnctx-upd ctx :slot 1 :maxslot mx)))\n    (cons 0 nctx)))\n(def g (obj x)\n  (let* ((v (h1 x))\n         (o2 (ext-upd obj :field v)))\n    (h2 o2)))\n", all), alAnd(xafStCase("no-capture-quasiquote-quote-unquote-let", "(def f (a)\n  (let ((a 1) (b `',a))\n    (let ((c (+ a b)))\n      c)))\n", "(def f (a)\n  (let ((a 1) (b `',a))\n    (let ((c (+ a b)))\n      c)))\n", all), func() any { return alAnd(xafStCase("no-capture-nested-quasiquote-quote-unquote", "(def f (a)\n  (let ((a 1) (b ``',,a))\n    (let ((c (+ a b)))\n      c)))\n", "(def f (a)\n  (let ((a 1) (b ``',,a))\n    (let ((c (+ a b)))\n      c)))\n", all), func() any { return xafStCase("no-capture-explicit-quasiquote-quote-unquote", "(def f (a)\n  (let ((a 1) (b (quasiquote (quote (unquote a)))))\n    (let ((c (+ a b)))\n      c)))\n", "(def f (a)\n  (let ((a 1) (b (quasiquote (quote (unquote a)))))\n    (let ((c (+ a b)))\n      c)))\n", all) }) }), alAnd(xafStCase("no-thread-quasiquote-quote-unquote", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 `',a b)))\n", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 `',a b)))\n", all), func() any { return xafStCase("no-thread-nested-quasiquote-quote-unquote", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 ``',,a b)))\n", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 ``',,a b)))\n", all) }), xafStAtomicGuards(), xafRunFoldSelfTests(), xafRunDiscoverSelfTests(), xafRunAuditRegressionTests())
+	if alTruthy(ok) {
+		print("[PASS] alien-fmt self-test: 111/111 cases passed")
+		return 0
+	} else {
+		print("[FAIL] alien-fmt self-test failed")
+		panic("alien-fmt self-test failed")
+	}
+}
+
+// Print formatted source to stdout without introducing an extra trailing blank line.
+// !caps: !io
+func xafWriteStdout(s any) any {
+	n := alLen(s)
+	if (n == 0) {
+		return nil
+	} else if (alAt(s, -1) == 10) {
+		return print(alSub(s, 0, alWrap((n - 1))))
+	} else {
+		return print(s)
+	}
+}
+
+// Check via shell test whether a path is a symlink or non-regular file so `-i` refuses to clobber it.
+// !caps: !exec
+func xafNotRegularP(path any) any {
+	ex := sysExec([]any{"/bin/sh", "-c", "if [ -L \"$1\" ] || [ ! -f \"$1\" ]; then exit 0; else exit 1; fi", "_", path}, "")
+	return (nth(0, ex) == 0)
+}
+
+// Return the POSIX shell script that safely writes via temp-file + chmod + atomic rename with symlink/hardlink/RO guards.
+func xafAtomicScript() any {
+	return "PATH=/usr/bin:/bin; if [ -L \"$1\" ] || [ ! -f \"$1\" ]; then echo \"alien-fmt: refusing to overwrite symlink or non-regular file: $1\" >&2; exit 1; fi; if [ \"$(stat -c %h -- \"$1\")\" != 1 ]; then echo \"alien-fmt: refusing to rewrite a file with multiple hard links (rename would break the link): $1\" >&2; exit 1; fi; case \"$(stat -c %A -- \"$1\")\" in ??w*) ;; *) echo \"alien-fmt: refusing to overwrite a read-only file: $1\" >&2; exit 1;; esac; d=$(dirname -- \"$1\"); b=$(basename -- \"$1\"); t=$(mktemp -- \"$d/.${b}.fmt.XXXXXX\") || exit 1; cat > \"$t\" && chmod --reference=\"$1\" -- \"$t\" && mv -fT -- \"$t\" \"$1\" || { rm -f -- \"$t\"; exit 1; }"
+}
+
+// Atomically replace a regular file in place with formatted output via `xaf-atomic-script`.
+// !caps: (!fs !exec)
+func xafWriteAtomic(path any, out any) any {
+	ex := sysExec([]any{"/bin/sh", "-c", xafAtomicScript(), "_", path}, out)
+	rc := nth(0, ex)
+	if (rc == 0) {
+		return true
+	} else {
+		panic(alCat("alien-fmt write error for ", path, ": ", xafTrimRight(nth(2, ex))))
+	}
+}
+
+// Format, check, or atomically rewrite each CLI input file while enforcing comment preservation.
+// !caps: (!io !fs !exec !try)
+func xafProcessFiles(files any, inPlace any, checkOnly any, flags any, changedCnt any) any {
+	if (files == nil) {
+		if (alTruthy(checkOnly) && (changedCnt > 0)) {
+			panic(alCat("alien-fmt --check: ", alStr(changedCnt), " file(s) need formatting"))
+		} else {
+			return 0
+		}
+	} else {
+		path := alHead(files)
+		if (alTruthy(inPlace) && alTruthy(xafNotRegularP(path))) {
+			panic(alCat("alien-fmt: refusing to format symlink or non-regular file in place: ", path))
+		} else {
+			src := readFile(path)
+			ok, chg, out := xafFormatSource(src, flags)
+			if (ok == nil) {
+				panic(alCat("alien-fmt parse error in ", path, ": ", chg))
+			} else if (!(alTruthy(xafCheckCommentsPreserved(src, out)))) {
+				panic(alCat("alien-fmt internal error: comment drift in ", path))
+			} else if alTruthy(checkOnly) {
+				if alTruthy(chg) {
+					print(alCat("[DIFF] ", path))
+					return xafProcessFiles(alTail(files), inPlace, checkOnly, flags, alWrap((changedCnt + 1)))
+				} else {
+					return xafProcessFiles(alTail(files), inPlace, checkOnly, flags, changedCnt)
+				}
+			} else if alTruthy(inPlace) {
+				if alTruthy(chg) {
+					xafWriteAtomic(path, out)
+					print(alCat("[FMT] ", path, " (", alStr(alLen(src)), " -> ", alStr(alLen(out)), " B)"))
+					return xafProcessFiles(alTail(files), inPlace, checkOnly, flags, alWrap((changedCnt + 1)))
+				} else {
+					return xafProcessFiles(alTail(files), inPlace, checkOnly, flags, changedCnt)
+				}
+			} else {
+				xafWriteStdout(out)
+				return xafProcessFiles(alTail(files), inPlace, checkOnly, flags, changedCnt)
+			}
+		}
+	}
+}
+
+// Collect all remaining arguments after `--` as literal file paths.
+func xafParseCliFiles(args any, files any) any {
+	if (args == nil) {
+		return reverse(files)
+	} else {
+		return xafParseCliFiles(alTail(args), alCons(alHead(args), files))
+	}
+}
+
+// Parse CLI flags (`-i`, `--check`, `--self-test`, `--no-*`, `--fold-*`, `--discover-*`) and file arguments.
+func xafParseCli(args any, inPlace any, checkOnly any, selfTest any, flags any, dcfg any, files any) any {
+	if (args == nil) {
+		return []any{inPlace, checkOnly, selfTest, flags, reverse(files), dcfg}
+	} else {
+		a := alHead(args)
+		if alEqual(a, "--") {
+			return []any{inPlace, checkOnly, selfTest, flags, xafParseCliFiles(alTail(args), files), dcfg}
+		} else if (alEqual(a, "-h") || alEqual(a, "--help")) {
+			return []any{alSym("help"), nil, nil, flags, nil, dcfg}
+		} else if (alEqual(a, "-i") || alEqual(a, "--in-place")) {
+			return xafParseCli(alTail(args), true, checkOnly, selfTest, flags, dcfg, files)
+		} else if alEqual(a, "--check") {
+			return xafParseCli(alTail(args), inPlace, true, selfTest, flags, dcfg, files)
+		} else if alEqual(a, "--self-test") {
+			return xafParseCli(alTail(args), inPlace, checkOnly, true, flags, dcfg, files)
+		} else if alEqual(a, "--no-letstar") {
+			return xafParseCli(alTail(args), inPlace, checkOnly, selfTest, alPut(flags, 0, nil), dcfg, files)
+		} else if alEqual(a, "--no-thread") {
+			return xafParseCli(alTail(args), inPlace, checkOnly, selfTest, alPut(flags, 1, nil), dcfg, files)
+		} else if alEqual(a, "--no-cond") {
+			return xafParseCli(alTail(args), inPlace, checkOnly, selfTest, alPut(flags, 2, nil), dcfg, files)
+		} else if alEqual(a, "--no-and") {
+			return xafParseCli(alTail(args), inPlace, checkOnly, selfTest, alPut(flags, 3, nil), dcfg, files)
+		} else if alEqual(a, "--fold-macros") {
+			return xafParseCli(alTail(args), inPlace, checkOnly, selfTest, alPut(flags, 4, true), dcfg, files)
+		} else if alEqual(a, "--fold-discovered") {
+			return xafParseCli(alTail(args), inPlace, checkOnly, selfTest, []any{nil, nil, nil, nil, true, true}, dcfg, files)
+		} else if alEqual(a, "--discover-macros") {
+			return xafParseCli(alTail(args), inPlace, checkOnly, selfTest, flags, alPut(dcfg, 0, true), files)
+		} else if alEqual(a, "--discover-higher-order") {
+			return xafParseCli(alTail(args), inPlace, checkOnly, selfTest, flags, alPut(alPut(dcfg, 0, true), 4, true), files)
+		} else if alEqual(a, "--discover-prefix") {
+			if (alTail(args) == nil) {
+				panic("alien-fmt: --discover-prefix requires an argument")
+			} else {
+				pfx := alHead(alTail(args))
+				if (!alTruthy(xafDiscValidPrefixP(pfx))) {
+					panic(alCat("alien-fmt: invalid --discover-prefix: ", pfx))
+				} else {
+					return xafParseCli(alTail(alTail(args)), inPlace, checkOnly, selfTest, flags, alPut(dcfg, 1, pfx), files)
+				}
+			}
+		} else if alEqual(a, "--discover-min-gain") {
+			if (alTail(args) == nil) {
+				panic("alien-fmt: --discover-min-gain requires an argument")
+			} else {
+				ok, v := xafDiscParseNonnegInt(alHead(alTail(args)))
+				if (ok == nil) {
+					panic(alCat("alien-fmt: invalid --discover-min-gain: ", alHead(alTail(args))))
+				} else {
+					return xafParseCli(alTail(alTail(args)), inPlace, checkOnly, selfTest, flags, alPut(dcfg, 2, v), files)
+				}
+			}
+		} else if alEqual(a, "--discover-max") {
+			if (alTail(args) == nil) {
+				panic("alien-fmt: --discover-max requires an argument")
+			} else {
+				ok, v := xafDiscParseNonnegInt(alHead(alTail(args)))
+				if (ok == nil) {
+					panic(alCat("alien-fmt: invalid --discover-max: ", alHead(alTail(args))))
+				} else {
+					return xafParseCli(alTail(alTail(args)), inPlace, checkOnly, selfTest, flags, alPut(dcfg, 3, v), files)
+				}
+			}
+		} else if ((alLen(a) > 1) && (alAt(a, 0) == 45)) {
+			return []any{alSym("bad"), a, nil, flags, nil, dcfg}
+		} else {
+			return xafParseCli(alTail(args), inPlace, checkOnly, selfTest, flags, dcfg, alCons(a, files))
+		}
+	}
+}
+
+// Return the one-line CLI usage summary for `alien-fmt`.
+func xafUsageLine() any {
+	return "Usage: alien-fmt [--self-test | -i | --check] [--no-letstar] [--no-thread] [--no-cond] [--no-and] [--fold-macros | --fold-discovered] [--discover-macros | --discover-higher-order] [--discover-prefix <pfx>] [--discover-min-gain <n>] [--discover-max <n>] [--] <file.aln ...>"
+}
+
+// Print full CLI help text describing formatting, folding, and discovery options.
+// !caps: !io
+func xafPrintHelp() any {
+	print(xafUsageLine())
+	print("  -i, --in-place   Rewrite files in place (atomic rename; refuses symlinks, non-regular files,")
+	print("                   read-only files and files with more than one hard link)")
+	print("  --check          Report files that need formatting; exit 1 if any")
+	print("  --self-test      Run the built-in self-test")
+	print("  --fold-macros    Fold repeated shapes into lib/macros.aln (Tier 1) and in-file macros (Tier 2) calls")
+	print("  --fold-discovered  Fold the macros defined at the top of the input (see --discover-macros) back into the code")
+	print("  --discover-macros / --discover-higher-order  Print suggested macro definitions instead of formatting")
+	print("  --discover-prefix <pfx>, --discover-min-gain <n>, --discover-max <n>  Tune macro discovery")
+	print("  --help, -h       Show this help message")
+	return 0
+}
+
+// Top-level `alien-fmt` CLI entrypoint dispatching help, self-test, macro discovery, and file formatting.
+// !caps: (!io !fs !exec !try)
+func xaCliMain() any {
+	argv := sysArgv()
+	args := func() any { if (argv == nil) { return nil }; return alTail(argv) }()
+	cfg := xafParseCli(args, nil, nil, nil, []any{true, true, true, true, nil, nil}, []any{nil, "auto-mac-", 25, 15, nil}, nil)
+	inPlace := alAt(cfg, 0)
+	checkOnly := alAt(cfg, 1)
+	selfTest := alAt(cfg, 2)
+	flags := alAt(cfg, 3)
+	files := alAt(cfg, 4)
+	dcfg := alAt(cfg, 5)
+	if alEq(inPlace, alSym("help")) {
+		return xafPrintHelp()
+	} else if alEq(inPlace, alSym("bad")) {
+		printErr(alCat("alien-fmt: unknown option: ", checkOnly, " (try --help)"))
+		return 2
+	} else if (alTruthy(selfTest) && (alTruthy(inPlace) || alTruthy(checkOnly) || (!(files == nil)))) {
+		panic("alien-fmt: --self-test cannot be combined with -i/--check or file arguments")
+	} else if alTruthy(selfTest) {
+		return xafRunSelfTest()
+	} else if (alTruthy(inPlace) && alTruthy(checkOnly)) {
+		panic("alien-fmt: -i/--in-place and --check are mutually exclusive")
+	} else if (files == nil) {
+		print(xafUsageLine())
+		return 0
+	} else if alTruthy(alAt(dcfg, 0)) {
+		return xafDiscoverFiles(files, dcfg)
+	} else {
+		return xafProcessFiles(files, inPlace, checkOnly, flags, 0)
+	}
+}
+

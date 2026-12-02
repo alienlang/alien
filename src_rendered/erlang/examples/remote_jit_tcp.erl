@@ -1,0 +1,252 @@
+% [Alien pure view (erlang) | 13 fns, 1 structs | 7 effectful]
+% effects: sys-exec=4, xa-jit-call=1, spawn=1
+-module(alien_mod).
+-export([srv_loop/0, run_server/1, run_client/2, spawn_srv/4, demo/1]).
+
+%% -type jitmsg() :: {jitreq, pid(), integer(), list(), string(), map()} | {jitresp, atom(), pid(), any()} | {jitbye}.
+
+%% Pure 0-tag helpers
+%% Pushes vector elements paired with depth d onto the explicit traversal stack for ast-bounded-loop.
+% local
+ast_push_vec(V, I, N, D, Stk) ->
+    case (I >= N) of
+        true -> Stk;
+        false -> ast_push_vec(V, al_wrap((I + 1)), N, D, [[al_at(V, I) | D] | Stk])
+    end.
+
+%% Iterative worklist validator rejecting remote ASTs exceeding node budget, nesting depth, or 64 KiB strings.
+% local
+ast_bounded_loop(Stk, Rem, MaxDepth) ->
+    case (Rem < 0) of
+        true -> nil;
+        false -> case (Stk =:= nil orelse Stk =:= []) of
+            true -> true;
+            false -> Item = al_car(Stk),
+            Rest = al_cdr(Stk),
+            Node = al_car(Item),
+            D = al_cdr(Item),
+            case (D > MaxDepth) of
+                true -> nil;
+                false -> case (is_list(Node) andalso Node =/= []) of
+                    true -> ast_bounded_loop([[al_car(Node) | al_wrap((D + 1))] | [[al_cdr(Node) | D] | Rest]], al_wrap((Rem - 1)), MaxDepth);
+                    false -> case (is_tuple(Node) andalso element(1, Node) =:= al_vec) of
+                        true -> N = al_len(Node),
+                        case (N > Rem) of
+                            true -> nil;
+                            false -> ast_bounded_loop(ast_push_vec(Node, 0, N, al_wrap((D + 1)), Rest), al_wrap((Rem - 1)), MaxDepth)
+                        end;
+                        false -> case is_list(Node) of
+                            true -> case (al_len(Node) > 65536) of
+                                true -> nil;
+                                false -> ast_bounded_loop(Rest, al_wrap((Rem - 1)), MaxDepth)
+                            end;
+                            false -> ast_bounded_loop(Rest, al_wrap((Rem - 1)), MaxDepth)
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Checks that an untrusted remote AST obeys strict node-count, depth, and string-length bounds.
+% local
+ast_bounded_p(Form, MaxNodes, MaxDepth) ->
+    ast_bounded_loop([[Form | 0]], MaxNodes, MaxDepth).
+
+%% Validates incoming JitReq fields (unprivileged reply port, bounded AST, and entry name <= 128 bytes)
+%% so malformed requests are dropped before reaching the JIT sandbox.
+% local
+% -spec valid_req_fields_p(any(), any(), any(), any()) -> boolean().
+valid_req_fields_p(ReplyPid, ReplyPort, Code, FnName) ->
+    case is_pid(ReplyPid) of true -> case is_number(ReplyPort) of true -> case (ReplyPort >= 1024) of true -> case (ReplyPort =< 65535) of true -> case (is_list(Code) andalso Code =/= []) of true -> case al_truthy(ast_bounded_p(Code, 4096, 64)) of true -> (is_list(FnName) andalso (al_len(FnName) > 0) andalso (al_len(FnName) =< 128)); false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end.
+
+%% Strips trailing CR/LF characters from sys-exec stdout strings such as mktemp paths and ports.
+% local
+% -spec rstrip_nl_loop(string(), integer()) -> string().
+rstrip_nl_loop(S, End) ->
+    case (End =< 0) of
+        true -> "";
+        false ->
+            Cc = al_at(S, al_wrap((End - 1))),
+            case ((Cc =:= 10) orelse (Cc =:= 13)) of
+                true -> rstrip_nl_loop(S, al_wrap((End - 1)));
+                false -> al_sub(S, 0, End)
+            end
+    end.
+
+%% Ensures the client port differs from server port p1 by stepping colliding random draws in 20000..31999.
+% local
+% -spec parse_port_pair(integer(), integer()) -> integer().
+parse_port_pair(P1, P2Raw) ->
+    case (P2Raw =:= P1) of
+        true ->
+            case (P1 < 31999) of
+                true -> al_wrap((P1 + 1));
+                false -> 20000
+            end;
+        false -> P2Raw
+    end.
+
+%% Server & Client shell functions with explicit minimal effect tags
+%% Receives validated JitReq messages, executes their AST inside a zero-cap sandbox (1 MiB / 100k steps),
+%% and replies with JitResp until JitBye or a 5-second idle timeout.
+% !caps: (!actors !net !jit !try)
+srv_loop() ->
+    receive
+        {jitbye} -> bye;
+        {jitreq, ReplyPid, ReplyPort, Code, FnName, Payload} ->
+            case al_truthy(valid_req_fields_p(ReplyPid, ReplyPort, Code, FnName)) of
+                true -> SbRes = xa_jit_sandbox(Code, FnName, [Payload], "none", 1048576, 100000),
+            JitAns = case ((is_tuple(SbRes) andalso element(1, SbRes) =:= al_vec) andalso (al_at(SbRes, 0) =:= ok)) of
+                true -> al_at(SbRes, 1);
+                false -> ['sandbox-err', SbRes]
+            end,
+            al_try(fun() -> node_connect(2, "127.0.0.1", ReplyPort),
+    (ReplyPid ! {jitresp, 'remote-jit-ok', self(), JitAns}) end),
+            srv_loop();
+                false -> srv_loop()
+            end;
+        _ -> srv_loop()
+    after 5000 ->
+        timeout
+    end.
+
+%% Starts authenticated TCP node 1 on port and enters the sandboxed remote-JIT server loop.
+% !caps: (!actors !net !jit !try)
+% -spec run_server(integer()) -> any().
+run_server(Port) ->
+    node_listen(1, Port),
+    srv_loop().
+
+%% Connects to node 1, ships a sample AST and payload in JitReq, awaits JitResp, and sends JitBye.
+% !caps: (!actors !net)
+% -spec run_client(integer(), integer()) -> any().
+run_client(SrvPort, CliPort) ->
+    node_connect(1, "127.0.0.1", SrvPort),
+    RemoteMain = make_pid(1, 1),
+    Code = [[def, 'agent-task', [m], [list, [get, m, [quote, kind]], ['*', [get, m, [quote, n]], 2], [len, [get, m, [quote, v]]]]]],
+    M = #{kind => 'shipped-ast', n => 1000000000000000000000000000000, v => al_vec([10, 20, 30, 40])},
+    _S = (RemoteMain ! {jitreq, self(), CliPort, Code, "agent-task", M}),
+    Ans = receive
+        {jitresp, Tag, Worker, Res} -> [Tag, Worker, Res]
+    after 5000 ->
+        error("Remote JIT client timed out")
+    end,
+    (RemoteMain ! {jitbye}),
+    Ans.
+
+%% Background actor that launches the separate JIT server process via sys-exec and reports its exit tuple.
+% !caps: (!actors !exec)
+% -spec spawn_srv(pid(), string(), string(), integer()) -> any().
+spawn_srv(Parent, Comp, SrvLp, Port) ->
+    (Parent ! sys_exec([Comp, "--jit-aln", SrvLp, "--call", "run-server", "--args", ("(" ++ al_str(Port) ++ ")")], "")).
+
+%% Creates a private 0700 temp directory (umask 077) for staging the server script, failing on bad output.
+% local
+% !caps: !exec
+% -spec mk_priv_dir() -> string().
+mk_priv_dir() ->
+    Ex = sys_exec(["/bin/sh", "-c", "PATH=/usr/bin:/bin; umask 077; mktemp -d \"${TMPDIR:-/tmp}/alien_tcp_srv.XXXXXXXX\""], ""),
+    Rc = al_nth(0, Ex),
+    Td = rstrip_nl_loop(al_nth(1, Ex), al_len(al_nth(1, Ex))),
+    case ((Rc =:= 0) andalso (al_len(Td) > 0) andalso (al_at(Td, 0) =:= 47)) of
+        true -> Td;
+        false -> error("failed to create private temp dir")
+    end.
+
+%% Random port in 20000..31999 from the kernel CSPRNG (not predictable from the clock).
+% local
+% !caps: !exec
+% -spec random_port() -> integer().
+random_port() ->
+    R = sys_exec(["/bin/sh", "-c", "PATH=/usr/bin:/bin; echo $((20000 + $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 12000))"], ""),
+    Out = rstrip_nl_loop(al_nth(1, R), al_len(al_nth(1, R))),
+    case ((al_nth(0, R) =:= 0) andalso (al_len(Out) > 0)) of
+        true -> al_int(Out);
+        false -> error("no random port")
+    end.
+
+%% Orchestrates the 2-process remote JIT demo on random loopback ports and cleans up the private temp dir.
+% !caps: (!actors !net !fs !exec)
+% -spec demo(string()) -> any().
+demo(CompilerBin) ->
+    P1 = random_port(),
+    P2 = parse_port_pair(P1, random_port()),
+    Td = mk_priv_dir(),
+    SrvLp = (Td ++ "/srv.aln"),
+    _W = write_file(SrvLp, read_file("examples/remote_jit_tcp.aln")),
+    _L = node_listen(2, P2),
+    Me = self(),
+    _Bg = spawn(fun() -> spawn_srv(Me, CompilerBin, SrvLp, P1) end),
+    _Wait = receive AlMsg_1 -> AlMsg_1 after 400 -> nil end,
+    Res = run_client(P1, P2),
+    _SrvDone = receive
+        [_Rc, _Out, _Err] -> true
+    after 2000 ->
+        nil
+    end,
+    _Rm = sys_exec(["/bin/rm", "-rf", "--", Td], ""),
+    Res.
+
+%% Alien semantics helpers
+
+al_truthy(nil) -> false;
+al_truthy(false) -> false;
+al_truthy(_) -> true.
+
+al_wrap(X) when is_integer(X) ->
+    ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
+
+al_vec(Xs) -> {al_vec, Xs}.
+
+al_at(nil, _) -> nil;
+al_at({al_vec, L}, I) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L);
+al_at(L, I) when is_list(L) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L).
+
+al_len(nil) -> 0;
+al_len({al_vec, L}) -> length(L);
+al_len(M) when is_map(M) -> map_size(M);
+al_len(L) when is_list(L) -> length(L);
+al_len(B) when is_binary(B) -> byte_size(B).
+
+al_sub({al_vec, L}, I, J) -> {al_vec, lists:sublist(L, I + 1, J - I)};
+al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).
+
+al_nth(I, L) when is_list(L), I >= 0 ->
+    case I < length(L) of
+        true -> lists:nth(I + 1, L);
+        false -> nil
+    end;
+al_nth(_, _) -> nil.
+
+al_car([H | _]) -> H;
+al_car(_) -> nil.
+
+al_cdr([_ | T]) -> T;
+al_cdr(_) -> nil.
+
+al_str(X) when is_integer(X) -> integer_to_list(X);
+al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
+al_str(X) when is_atom(X) -> atom_to_list(X);
+al_str(X) when is_list(X) -> X;
+al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
+
+al_int(X) when is_integer(X) -> X;
+al_int(X) when is_float(X) -> trunc(X);
+al_int(S) when is_list(S) ->
+    case string:to_integer(string:trim(S, leading)) of
+        {N, _} when is_integer(N) -> N;
+        _ -> 0
+    end.
+
+al_try(Thunk) ->
+    try {al_vec, [ok, Thunk()]}
+    catch _:Reason -> {al_vec, [err, Reason]}
+    end.
+

@@ -36,7 +36,7 @@ For user-facing documentation, see the [Docs Index](README.md), [Language Guide]
 8. [Known Issues & Open Work](#known-issues--open-work)
    - [Correctness & Parity (Open)](#correctness--parity-open)
    - [Intentional, Documented Divergences](#intentional-documented-divergences)
-   - [Recently Resolved on `main` (`e47e2e2`, `c33ff61`, `8bd40c4`, `dbcee75`)](#recently-resolved-on-main-e47e2e2-c33ff61-8bd40c4-dbcee75)
+   - [Recently Resolved on `main`](#recently-resolved-on-main)
    - [Test-Coverage Gaps](#test-coverage-gaps)
    - [AIR Retirement Plan (`AIR.md` Milestone M6)](#air-retirement-plan-airmd-milestone-m6)
 

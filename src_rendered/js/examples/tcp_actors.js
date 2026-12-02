@@ -1,0 +1,158 @@
+// [Alien pure view (js) | 6 fns, 1 structs | 4 effectful]
+// effects: sys-exec=1, spawn=1
+// integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
+// mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+// Alien semantics helpers used below
+const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+const al_eq = (a, b) => a === b; // eq: identity (numbers by value; string identity is not observable here)
+function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
+  const out = [];
+  for (const ch of s) {
+    const c = ch.codePointAt(0);
+    if (c >= 0xDC80 && c <= 0xDCFF) out.push(c - 0xDC00);
+    else for (const b of new TextEncoder().encode(ch)) out.push(b);
+  }
+  return Uint8Array.from(out);
+}
+function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_div(a, b) { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
+  if (typeof a === "bigint" && typeof b === "bigint") {
+    if (b === 0n) throw new Error("division by zero");
+    const q = a / b; return (a % b !== 0n && (a < 0n) !== (b < 0n)) ? q - 1n : q;
+  }
+  if (typeof a === "number" && typeof b === "number") return a / b;
+  throw new TypeError("Cannot mix integer and float operands");
+}
+function al_mod(a, b) { // integer floored modulo: result has the sign of b
+  if (typeof a !== "bigint" || typeof b !== "bigint") throw new TypeError("mod expects integer operands");
+  if (b === 0n) throw new Error("division by zero");
+  const m = a % b;
+  return (m !== 0n && (m < 0n) !== (b < 0n)) ? m + b : m;
+}
+
+/** @typedef {{ _tag: "TcpReq", n: unknown, values: readonly unknown[] } | { _tag: "TcpOk", tag: string, doubled: unknown, count: bigint }} TcpMsg */
+/** @param {unknown} n @param {readonly unknown[]} values @returns {TcpMsg} */
+function TcpReq(n, values) { return { _tag: "TcpReq", n, values }; }
+/** @param {string} tag @param {unknown} doubled @param {bigint} count @returns {TcpMsg} */
+function TcpOk(tag, doubled, count) { return { _tag: "TcpOk", tag, doubled, count }; }
+
+/**
+ * Pure 0-tag helpers
+ * Guards server handling by accepting only exact integers (rejecting f64) paired with a vector payload.
+ */
+// local
+/** @returns {boolean} */
+function validTcpReqP(n, vals) {
+  return (numberp(n) && ((!f64p(n)) && vecp(vals)));
+}
+
+/** Builds the TcpOk reply carrying twice the received integer and the vector's element count. */
+// local
+/** @param {readonly unknown[]} vals */
+function buildTcpReply(n, vals) {
+  return TcpOk(sym("tcp-actors-ok"), (n * 2n), al_len(vals));
+}
+
+/**
+ * TCP / Actor shell functions
+ * Listens as node 1, validates one TcpReq within 2 seconds, connects to node 2, and replies with TcpOk.
+ */
+/** @param {bigint} serverPort @param {bigint} clientPort @caps (!actors !net) */
+function runServer(serverPort, clientPort) {
+  nodeListen(1n, serverPort);
+  const __xar_msg = recvTimeout(2000n); // recv-match
+  if (__xar_msg === null) {
+    throw new Error("Actor server timed out");
+  } else {
+    const __xar_m = __xar_msg[1];
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "TcpReq") && ((n, vals) => al_truthy(validTcpReqP(n, vals)))(__xar_m.n, __xar_m.values)) {
+      const n = __xar_m.n;
+      const vals = __xar_m.values;
+      nodeConnect(2n, "127.0.0.1", clientPort);
+      return send(makePid(2n, 1n), buildTcpReply(n, vals));
+    } else {
+      throw new Error("Invalid actor request");
+    }
+  }
+}
+
+/** Connects to node 1, sends a BigInt + vector TcpReq, and awaits the matching TcpOk within 2 seconds. */
+/** @param {bigint} serverPort @caps (!actors !net) */
+function runClient(serverPort) {
+  nodeConnect(1n, "127.0.0.1", serverPort);
+  send(makePid(1n, 1n), TcpReq(1000000000000000000000000000000n, [10n, 20n, 30n, 40n]));
+  const __xar_msg = recvTimeout(2000n); // recv-match
+  if (__xar_msg === null) {
+    throw new Error("Actor client timed out");
+  } else {
+    const __xar_m = __xar_msg[1];
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "TcpOk") && ((tag, doubled, count) => al_eq(tag, sym("tcp-actors-ok")))(__xar_m.tag, __xar_m.doubled, __xar_m.count)) {
+      const tag = __xar_m.tag;
+      const doubled = __xar_m.doubled;
+      const count = __xar_m.count;
+      return [tag, doubled, count];
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Background actor that re-execs this binary with --call run-server and forwards its exit tuple. */
+/** @param {Pid} parent @param {string} program @param {bigint} serverPort @param {bigint} clientPort @caps (!actors !exec) */
+function spawnServer(parent, program, serverPort, clientPort) {
+  return send(parent, sysExec([program, "--call", "run-server", "--args", ("(" + String(serverPort) + " " + String(clientPort) + ")")], ""));
+}
+
+/** Picks a local port pair, listens as node 2, spawns the server process, and verifies the client round-trip. */
+/** @caps (!io !net !exec !actors) */
+function demo() {
+  const now = sysTimeNs();
+  const serverPort = (22000n + al_mod(al_div(now, 1000n), 10000n));
+  const clientPort = (serverPort + 1n);
+  const _ = nodeListen(2n, clientPort);
+  const parent = self();
+  const program = head(sysArgv());
+  const _worker = spawn(spawnServer, [parent, program, serverPort, clientPort]);
+  const earlyExit = (() => {
+  const __xar_msg = recvTimeout(200n); // recv-match
+  if (__xar_msg === null) {
+    return null;
+  } else {
+    const __xar_m = __xar_msg[1];
+    if ((isPair(__xar_m) && true && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
+      const rc = head(__xar_m);
+      const _out = head(tail(__xar_m));
+      const _err = head(tail(tail(__xar_m)));
+      throw new Error(("Actor server exited early with code " + String(rc)));
+    } else {
+      return null;
+    }
+  }
+})();
+  const result = (al_truthy(earlyExit) ? earlyExit : runClient(serverPort));
+  const serverRc = (() => {
+  const __xar_msg = recvTimeout(2000n); // recv-match
+  if (__xar_msg === null) {
+    return -1n;
+  } else {
+    const __xar_m = __xar_msg[1];
+    if ((isPair(__xar_m) && true && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
+      const rc = head(__xar_m);
+      const _out = head(tail(__xar_m));
+      const _err = head(tail(tail(__xar_m)));
+      return rc;
+    } else {
+      return null;
+    }
+  }
+})();
+  if ((pairp(result) && al_eq(head(result), sym("tcp-actors-ok")) && (serverRc === 0n))) {
+    return result;
+  } else {
+    throw new Error("Actor exchange did not complete");
+  }
+}
+
