@@ -4391,7 +4391,7 @@
         (xa-air-rt-raw-filter-forms (cdr forms) visited (cons f acc))))))
 
 ;; Pre-shakes raw merged runtime routines before lowering to skip dead routines, returning (rt-mod . full-lbl-map).
-(def xa-air-rt-shaken-mod-and-lbl-map-opts (target user-lmod extra-roots fix-eff-p)
+(def xa-air-rt-shaken-mod-from-refs-opts (target u-refs extra-roots fix-eff-p)
   (let* ((forms (xa-air-rt-full-merged-forms))
          (maps (xa-air-rt-raw-build-maps-and-lbls forms (map) (map) (xa-air-rt-default-sigs) nil (map)))
          (body-m (nth 0 maps))
@@ -4408,9 +4408,6 @@
                            "rt_err_type" "rt_err_catch_depth"
                            "rt_arena_enter" "rt_arena_exit" "rt_arena_exit_mv" "rt_arena_unwind_to"
                            "rt_alloc_clo"))
-         (u-refs (if (null user-lmod)
-                   nil
-                   (xa-air-rt-shake-scan-mod-fns (xa-air-mod-funcs user-lmod) nil)))
          (wl0 (xa-rev-prepend err-roots
                 (xa-rev-prepend core-roots
                   (xa-rev-prepend extra-roots u-refs))))
@@ -4420,6 +4417,12 @@
          (df (xa-air-rt-lower-mod-items kept-forms target sigs nil nil))
          (fns (if fix-eff-p (xa-air-l-fix-effects (cdr df)) (cdr df))))
     (cons (xa-air-mk-mod "xa_rt_full" (car df) fns (list "privileged")) lbl-map)))
+
+(def xa-air-rt-shaken-mod-and-lbl-map-opts (target user-lmod extra-roots fix-eff-p)
+  (let ((u-refs (if (null user-lmod)
+                  nil
+                  (xa-air-rt-shake-scan-mod-fns (xa-air-mod-funcs user-lmod) nil))))
+    (xa-air-rt-shaken-mod-from-refs-opts target u-refs extra-roots fix-eff-p)))
 
 ;; Pre-shakes and lowers the portable runtime (without effect fixup) together with its full label map.
 (def xa-air-rt-shaken-mod-and-lbl-map (target user-lmod extra-roots)

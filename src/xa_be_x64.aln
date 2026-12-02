@@ -6999,17 +6999,16 @@
 
 ;; Compile one AIR-L function to x86-64 IR: MIR build, full or fast RA, optional post-RA check,
 ;; optimistic frameless emission with automatic framed retry on negative-rbp access, and IR check.
-(def xa-be-x64-compile-fn-opts (air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p)
-  (let* ((target (xa-air-ra-target-x64))
-         (mir-res (xa-be-x64-build-mir air-l-fn target))
+(def xa-be-x64-compile-fn-with-tgt (air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p target)
+  (let* ((mir-res (xa-be-x64-build-mir air-l-fn target))
          (mfn (nth 0 mir-res))
          (vmap (nth 1 mir-res))
          (vrep-m (nth 2 mir-res))
          (bmap (nth 3 mir-res))
          (clo-self-vids (nth 4 mir-res))
          (ra-res (if fast-ra-p
-                   (xa-air-ra-allocate-fast mfn target)
-                   (xa-air-ra-allocate mfn target)))
+                   (xa-air-ra-allocate-fast-opts mfn target check-p)
+                   (xa-air-ra-allocate-opts mfn target check-p)))
          (ra-chk (if check-p
                    (xa-air-ra-check-result mfn target ra-res)
                    (list t nil))))
@@ -7055,6 +7054,9 @@
             (list ir-list
                   new-cmod
                   (list n-vregs n-gc-slots tot-bytes (xa-air-ra-res-mode ra-res)))))))))
+
+(def xa-be-x64-compile-fn-opts (air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p)
+  (xa-be-x64-compile-fn-with-tgt air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p (xa-air-ra-target-x64)))
 
 ;; Compile one AIR-L function to x86-64 IR with post-RA and post-emission checks enabled.
 (def xa-be-x64-compile-fn (air-l-fn fn-lbl-map data-map cmod fast-ra-p)
