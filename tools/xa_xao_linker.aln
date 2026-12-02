@@ -473,16 +473,22 @@
     "head -c 32 /dev/urandom | od -An -v -tx1 | tr -d ' \\n' > \"$t\"; { mv -n -- \"$t\" \"$kf\" || true; }; rm -f -- \"$t\"; fi; "
     "[ -f \"$kf\" ] && [ ! -L \"$kf\" ]; [ \"$(stat -c %u -- \"$kf\")\" = \"$me\" ]; "
     "m=$(stat -c %a -- \"$kf\"); [ $((0$m & 077)) -eq 0 ]; [ \"$(stat -c %h -- \"$kf\")\" = 1 ]; "
-    "k=$(cat -- \"$kf\"); [ ${#k} -ge 32 ]; printf %s \"$k\""))
+    "k=$(cat -- \"$kf\"); [ ${#k} -ge 32 ]; printf '%s\\0%s' \"$kf\" \"$k\""))
+
+;;; Returns (values secret-or-nil key-path-or-nil err-or-nil)
+(def xal-resolve-cache-secret-with-path () !exec
+  (let* ((res (sys-exec (list "/bin/sh" "-c" (xal-cache-secret-script)) ""))
+         (out (cadr res))
+         (nul (if (fx= (car res) 0) (bytes-find-byte out 0 0) -1)))
+    (if (and (fx= (car res) 0) (fx> nul 0) (fx>= (fx- (len out) (fx+ nul 1)) 32))
+      (values (sub out (fx+ nul 1) (len out)) (sub out 0 nul) nil)
+      (values nil nil (cat "Cannot establish the private XAO cache authentication key (set ALIEN_XAO_KEY_FILE to a 0600 user-owned file in a private directory): "
+                           (xal-tail-str (nth 2 res) 300))))))
 
 ;;; Returns (values secret-or-nil err-or-nil)
 (def xal-resolve-cache-secret () !exec
-  (let* ((res (sys-exec (list "/bin/sh" "-c" (xal-cache-secret-script)) ""))
-         (out (cadr res)))
-    (if (and (fx= (car res) 0) (fx>= (len out) 32))
-      (values out nil)
-      (values nil (cat "Cannot establish the private XAO cache authentication key (set ALIEN_XAO_KEY_FILE to a 0600 user-owned file in a private directory): "
-                       (xal-tail-str (nth 2 res) 300))))))
+  (bind (secret _kp err) (xal-resolve-cache-secret-with-path)
+    (values secret err)))
 
 (def xal-output-staging (path) (!fs !exec)
   (let* ((dir (xal-path-dirname path))
@@ -4982,13 +4988,72 @@
          (res (sys-exec (list "/bin/sh" "-c" check "_" path) "")))
     (if (fx= (car res) 0) (cadr res) nil)))
 
+(def xal-sh-resolve-out-script ()
+  (cat "[ -n \"$out\" ] || exit 2; "
+       "out_r=$(/usr/bin/realpath -m -- \"$out\") || exit 2; "
+       "case \"$out\" in "
+       "*/) d=${out%/*}; d=${d:-/}; out_p=$(/usr/bin/realpath -m -- \"$d\") || exit 2; out_d=$out_r ;; "
+       "*/*) d=${out%/*}; d=${d:-/}; b=${out##*/}; "
+       "out_p=$(/usr/bin/realpath -m -- \"$d\") || exit 2; "
+       "case \"$b\" in ''|.) out_d=$out_p ;; ..) out_d=$(/usr/bin/realpath -m -- \"$out_p/..\") || exit 2 ;; *) out_d=${out_p%/}/$b ;; esac ;; "
+       ".|..) out_p=$(/usr/bin/realpath -m -- .) || exit 2; out_d=$out_r ;; "
+       "*) out_p=$(/usr/bin/realpath -m -- .) || exit 2; out_d=${out_p%/}/$out ;; "
+       "esac; "))
+
+(def xal-format-cache-alias (raw)
+  (cond
+    ((and (fx>= (len raw) 4) (equal (sub raw 0 4) "key:"))
+     (cat "XAO output aliases the XAO cache key file: " (sub raw 4 (len raw))))
+    ((and (fx>= (len raw) 5) (equal (sub raw 0 5) "plan:"))
+     (cat "XAO output aliases the XAO cache plan file: " (sub raw 5 (len raw))))
+    ((and (fx>= (len raw) 6) (equal (sub raw 0 6) "cache:"))
+     (cat "XAO output aliases the XAO cache directory or a file inside it: " (sub raw 6 (len raw))))
+    ((and (fx>= (len raw) 6) (equal (sub raw 0 6) "stage:"))
+     (cat "XAO output aliases the XAO private staging directory: " (sub raw 6 (len raw))))
+    (t (cat "XAO output aliases an XAO cache path: " raw))))
+
+;;; Refuse --out-elf aliasing the cache key file, plan file, cache dir (or any path inside it),
+;;; or the private staging dir — even when --out-elf does not exist yet or is a dangling symlink.
+(def xal-output-cache-alias (output cache-dir key-path plan-path staging-dir) !exec
+  (let* ((check
+           (cat
+             "out=$1; cdir=$2; kf=$3; pf=$4; sdir=$5; "
+             (xal-sh-resolve-out-script)
+             "in_dir() { [ \"$1\" = \"$2\" ] && return 0; case \"$2\" in /) return 0;; *) case \"$1\" in \"$2\"/*) return 0;; esac;; esac; return 1; }; "
+             "same_p() { [ \"$out\" -ef \"$1\" ] && return 0; r=$(/usr/bin/realpath -m -- \"$1\") || exit 2; [ \"$out_r\" = \"$r\" ] || [ \"$out_d\" = \"$r\" ]; }; "
+             "if [ -z \"$kf\" ]; then "
+             "if [ -n \"${ALIEN_XAO_KEY_FILE:-}\" ]; then kf=$ALIEN_XAO_KEY_FILE; "
+             "elif [ -n \"${XDG_CONFIG_HOME:-}\" ]; then kf=$XDG_CONFIG_HOME/alien/xao-cache.key; "
+             "elif [ -n \"${HOME:-}\" ]; then kf=$HOME/.config/alien/xao-cache.key; fi; fi; "
+             "if [ -n \"$kf\" ] && same_p \"$kf\"; then printf 'key:%s' \"$kf\" || exit 2; exit 0; fi; "
+             "if [ -n \"$pf\" ] && same_p \"$pf\"; then printf 'plan:%s' \"$pf\" || exit 2; exit 0; fi; "
+             "if [ -n \"$cdir\" ]; then cr=$(/usr/bin/realpath -m -- \"$cdir\") || exit 2; "
+             "if [ \"$out\" -ef \"$cdir\" ] || in_dir \"$out_r\" \"$cr\" || in_dir \"$out_d\" \"$cr\" || in_dir \"$out_p\" \"$cr\"; then printf 'cache:%s' \"$cr\" || exit 2; exit 0; fi; fi; "
+             "if [ -n \"$sdir\" ]; then sr=$(/usr/bin/realpath -m -- \"$sdir\") || exit 2; "
+             "if [ \"$out\" -ef \"$sdir\" ] || in_dir \"$out_r\" \"$sr\" || in_dir \"$out_d\" \"$sr\" || in_dir \"$out_p\" \"$sr\"; then printf 'stage:%s' \"$sr\" || exit 2; exit 0; fi; fi; "
+             "exit 1"))
+         (res (sys-exec (list "/bin/sh" "-c" check "_"
+                              output
+                              (if (null cache-dir) "" cache-dir)
+                              (if (null key-path) "" key-path)
+                              (if (null plan-path) "" plan-path)
+                              (if (null staging-dir) "" staging-dir)) "")))
+    (cond
+      ((fx= (car res) 0) (values (xal-format-cache-alias (cadr res)) nil))
+      ((fx= (car res) 1) (values nil nil))
+      (t (values nil "Cannot check XAO output against XAO cache paths")))))
+
 (def xal-output-input-alias-loop (output inputs batch-size) !exec
   (if (null inputs)
     (values nil nil)
     (bind (batch remaining) (xal-split-prefix inputs batch-size nil)
-      (let* ((check (cat "out=$1; shift; for input do "
-                         "[ \"$out\" -ef \"$input\" ]; status=$?; case $status in "
-                         "0) printf %s \"$input\" || exit 2; exit 0;; 1) ;; *) exit 2;; esac; done; exit 1"))
+      (let* ((check (cat "out=$1; shift; "
+                         (xal-sh-resolve-out-script)
+                         "for input do "
+                         "if [ \"$out\" -ef \"$input\" ]; then printf %s \"$input\" || exit 2; exit 0; fi; "
+                         "in_r=$(/usr/bin/realpath -m -- \"$input\") || exit 2; "
+                         "if [ \"$out_r\" = \"$in_r\" ] || [ \"$out_d\" = \"$in_r\" ]; then printf %s \"$input\" || exit 2; exit 0; fi; "
+                         "done; exit 1"))
              (res (sys-exec (cons "/bin/sh" (cons "-c" (cons check (cons "_" (cons output batch))))) "")))
         (cond
           ((fx= (car res) 0) (values (cadr res) nil))
@@ -5016,23 +5081,32 @@
           (let ((private-dir (xal-prepare-cache-dir cache-dir)))
             (if (null private-dir)
               (values nil "XAO cache must be a private, user-owned directory containing regular cache files")
-              (bind (dir err) (xal-output-staging out-elf)
-                (if err
-                  (values nil err)
-                  (let* ((snapshot (xal-path-join dir "compiler"))
-                         (key (xal-compiler-cache-key ntgt bytes))
-                         (written (xa-try (lambda () (bytes-write-file bytes snapshot 448)))))
-                    (if (eq (at written 0) 'ok)
-                      (bind (secret serr) (xal-resolve-cache-secret)
-                          (if serr
-                            (progn (xal-rm-temp-dir dir) (values nil serr))
-                            (bind (stats build-err)
-                                (xal-build-manifest-private manifest-path out-elf (vec snapshot key compiler-bin secret ntgt) private-dir wb-pair)
-                              (xal-rm-temp-dir dir)
-                              (values stats build-err))))
-                      (progn
-                        (xal-rm-temp-dir dir)
-                        (values nil "Cannot write the native compiler snapshot")))))))))))))
+              (bind (secret key-path serr) (xal-resolve-cache-secret-with-path)
+                (if serr
+                  (values nil serr)
+                  (let ((plan-path (xal-path-join private-dir (xal-plan-file-name-for ntgt))))
+                    (bind (calias cerr) (xal-output-cache-alias out-elf private-dir key-path plan-path nil)
+                      (cond
+                        (cerr (values nil cerr))
+                        (calias (values nil calias))
+                        (t
+                         (bind (dir err) (xal-output-staging out-elf)
+                           (if err
+                             (values nil err)
+                             (let* ((snapshot (xal-path-join dir "compiler"))
+                                    (key (xal-compiler-cache-key ntgt bytes))
+                                    (written (xa-try (lambda () (bytes-write-file bytes snapshot 448)))))
+                               (if (eq (at written 0) 'ok)
+                                 (bind (stats build-err)
+                                     (xal-build-manifest-private
+                                       manifest-path out-elf
+                                       (vec snapshot key compiler-bin secret ntgt key-path dir)
+                                       private-dir wb-pair)
+                                   (xal-rm-temp-dir dir)
+                                   (values stats build-err))
+                                 (progn
+                                   (xal-rm-temp-dir dir)
+                                   (values nil "Cannot write the native compiler snapshot")))))))))))))))))))
 
 (def xal-build-manifest (manifest-path out-elf compiler-bin cache-dir wb-pair) (!io !fs !exec !actors !try)
   (xal-build-manifest-target manifest-path out-elf compiler-bin cache-dir wb-pair "x86_64-linux"))
@@ -5129,6 +5203,8 @@
          (compiler-label (at compiler 2))
          (secret (at compiler 3))
          (raw-target (if (fx> (len compiler) 4) (at compiler 4) "x86_64-linux"))
+         (key-path (if (fx> (len compiler) 5) (at compiler 5) nil))
+         (staging-dir (if (fx> (len compiler) 6) (at compiler 6) nil))
          (target (xal-norm-target (if (or (null raw-target) (equal raw-target "")) "x86_64-linux" raw-target)))
          (is-a64 (equal target "aarch64-linux")))
     (cond
@@ -5140,61 +5216,66 @@
        (values nil "Invalid bss-size (must be 0..268435456)"))
       (t
        (let* ((nw (if (fx<= workers 0) 4 workers))
-              (t-scan0 (sys-time-ns)))
-         (bind (user-paths merr) (xal-read-manifest manifest-path)
-           (bind (alias alias-err)
-               (if (and (not merr) (sys-stat out-elf))
-                 (xal-output-input-alias out-elf (cons compiler-label (cons manifest-path user-paths)))
-                 (values nil nil))
-             (let ((dup-err (if merr nil (xal-manifest-dup-err user-paths))))
-             (cond
-               (merr (values nil merr))
-               ((stringp dup-err) (values nil dup-err))
-               (alias-err (values nil alias-err))
-               (alias (values nil (cat "XAO output aliases a build input: " alias)))
-               (t
-                ;; 1. Parallel content-hash of every manifest file (0-alloc main heap!)
-                (bind (fstats ferr) (xal-hash-all-sources user-paths nw)
-                  (if ferr
-                    (values nil ferr)
-                    (let* ((n-user (xal-list-len user-paths))
-                           (mkey (xal-manifest-key comp-key fstats))
-                           (plan-path (xal-path-join cache-dir (xal-plan-file-name-for target))))
-                      ;; Fast path: manifest-level content-verified plan cache hit!
-                      (bind (plan-ok p-inc-std p-x2s) (xal-try-load-plan secret plan-path mkey cache-dir)
-                        (if plan-ok
-                          (let* ((scan-ns (fx- (sys-time-ns) t-scan0))
-                                 (n-all (xal-list-len p-x2s))
-                                 (meta (vec out-elf manifest-path compiler-label cache-dir
-                                            n-user p-inc-std n-all 0 n-user 0 t t nw bss-size secret)))
-                            (xal-finish-build p-x2s meta t-tot0 scan-ns 0))
-                          ;; Pipeline _runtime compilation concurrently with mexp / sig-scan / _stdlib / iface / user-xao
-                          (let* ((rt-x2 (xal-path-join cache-dir (cat "_runtime_" comp-key ".xao2")))
-                                 (rt-hit (xal-authentic-p secret rt-x2))
-                                 (rt-entry (if is-a64 "xa-compile-rt-xao-a64" "xa-compile-rt-xao"))
-                                 (rt-job (if (not rt-hit)
-                                           (vec 'base compiler-bin rt-entry "_runtime" cache-dir rt-x2 200000 secret)
-                                           nil))
-                                 (rt-pid (if (and rt-job (fx> nw 1))
-                                           (spawn xal-rt-compile-worker (list (self) rt-job))
-                                           nil))
-                                 (rt-seq-job (if (and rt-job (fx<= nw 1)) rt-job nil))
-                                 (pres (xal-incr-pipeline
-                                         user-paths fstats rt-x2 rt-hit rt-seq-job
-                                         manifest-path out-elf compiler-bin comp-key compiler-label
-                                         secret target is-a64 cache-dir nw bss-size t-scan0))
-                                 (rt-err (xal-join-rt-actor rt-pid))
-                                 (pipe-err (at pres 4)))
-                            (cond
-                              (pipe-err (values nil pipe-err))
-                              (rt-err (values nil rt-err))
-                              (t
-                               (let* ((all-x2s (at pres 0))
-                                      (meta (at pres 1))
-                                      (scan-ns (at pres 2))
-                                      (comp-ns (fx- (sys-time-ns) (at pres 3)))
-                                      (_sp (xal-save-plan secret plan-path mkey (at meta 5) all-x2s)))
-                                 (xal-finish-build all-x2s meta t-tot0 scan-ns comp-ns))))))))))))))))))))
+              (t-scan0 (sys-time-ns))
+              (plan-path (xal-path-join cache-dir (xal-plan-file-name-for target))))
+         (bind (calias cerr) (xal-output-cache-alias out-elf cache-dir key-path plan-path staging-dir)
+           (cond
+             (cerr (values nil cerr))
+             (calias (values nil calias))
+             (t
+              (bind (user-paths merr) (xal-read-manifest manifest-path)
+                (bind (alias alias-err)
+                    (if (not merr)
+                      (xal-output-input-alias out-elf (cons compiler-label (cons manifest-path user-paths)))
+                      (values nil nil))
+                  (let ((dup-err (if merr nil (xal-manifest-dup-err user-paths))))
+                  (cond
+                    (merr (values nil merr))
+                    ((stringp dup-err) (values nil dup-err))
+                    (alias-err (values nil alias-err))
+                    (alias (values nil (cat "XAO output aliases a build input: " alias)))
+                    (t
+                     ;; 1. Parallel content-hash of every manifest file (0-alloc main heap!)
+                     (bind (fstats ferr) (xal-hash-all-sources user-paths nw)
+                       (if ferr
+                         (values nil ferr)
+                         (let* ((n-user (xal-list-len user-paths))
+                                (mkey (xal-manifest-key comp-key fstats)))
+                           ;; Fast path: manifest-level content-verified plan cache hit!
+                           (bind (plan-ok p-inc-std p-x2s) (xal-try-load-plan secret plan-path mkey cache-dir)
+                             (if plan-ok
+                               (let* ((scan-ns (fx- (sys-time-ns) t-scan0))
+                                      (n-all (xal-list-len p-x2s))
+                                      (meta (vec out-elf manifest-path compiler-label cache-dir
+                                                 n-user p-inc-std n-all 0 n-user 0 t t nw bss-size secret)))
+                                 (xal-finish-build p-x2s meta t-tot0 scan-ns 0))
+                               ;; Pipeline _runtime compilation concurrently with mexp / sig-scan / _stdlib / iface / user-xao
+                               (let* ((rt-x2 (xal-path-join cache-dir (cat "_runtime_" comp-key ".xao2")))
+                                      (rt-hit (xal-authentic-p secret rt-x2))
+                                      (rt-entry (if is-a64 "xa-compile-rt-xao-a64" "xa-compile-rt-xao"))
+                                      (rt-job (if (not rt-hit)
+                                                (vec 'base compiler-bin rt-entry "_runtime" cache-dir rt-x2 200000 secret)
+                                                nil))
+                                      (rt-pid (if (and rt-job (fx> nw 1))
+                                                (spawn xal-rt-compile-worker (list (self) rt-job))
+                                                nil))
+                                      (rt-seq-job (if (and rt-job (fx<= nw 1)) rt-job nil))
+                                      (pres (xal-incr-pipeline
+                                              user-paths fstats rt-x2 rt-hit rt-seq-job
+                                              manifest-path out-elf compiler-bin comp-key compiler-label
+                                              secret target is-a64 cache-dir nw bss-size t-scan0))
+                                      (rt-err (xal-join-rt-actor rt-pid))
+                                      (pipe-err (at pres 4)))
+                                 (cond
+                                   (pipe-err (values nil pipe-err))
+                                   (rt-err (values nil rt-err))
+                                   (t
+                                    (let* ((all-x2s (at pres 0))
+                                           (meta (at pres 1))
+                                           (scan-ns (at pres 2))
+                                           (comp-ns (fx- (sys-time-ns) (at pres 3)))
+                                           (_sp (xal-save-plan secret plan-path mkey (at meta 5) all-x2s)))
+                                      (xal-finish-build all-x2s meta t-tot0 scan-ns comp-ns)))))))))))))))))))))))
 
 ;;; ============================================================================
 ;;; 10. Built-in Self-Test (--self-test: XAO1 + XAO2 + ELF64 + rc==42 + Sig Scan)
@@ -6069,7 +6150,156 @@
       ((null (sys-stat o1)) "refused-dir self-test: old-format file deleted in a refused dir")
       (t nil))))
 
-(def xal-st-cache-checks () (!fs !exec !try)
+(def xal-st-alias-expect-hit (label out cdir kfile pfile sdir want-sub) !exec
+  (bind (hit err) (xal-output-cache-alias out cdir kfile pfile sdir)
+    (cond
+      (err (cat "cache-alias self-test (" label "): unexpected check error: " err))
+      ((null hit) (cat "cache-alias self-test (" label "): aliased output was accepted: " out))
+      ((fx< (string-find hit want-sub 0) 0)
+       (cat "cache-alias self-test (" label "): expected '" want-sub "' in: " hit))
+      (t nil))))
+
+(def xal-st-alias-expect-ok (label out cdir kfile pfile sdir) !exec
+  (bind (hit err) (xal-output-cache-alias out cdir kfile pfile sdir)
+    (cond
+      (err (cat "cache-alias self-test (" label "): unexpected check error: " err))
+      (hit (cat "cache-alias self-test (" label "): valid output rejected: " hit))
+      (t nil))))
+
+(def xal-st-cli-alias-reject (label exe kf man comp cdir out want-sub) !exec
+  (let* ((cmd (if kf
+                (list "/usr/bin/env" (cat "ALIEN_XAO_KEY_FILE=" kf) exe
+                      "--manifest" man "--out-elf" out "--compiler" comp "--cache-dir" cdir)
+                (list exe "--manifest" man "--out-elf" out "--compiler" comp "--cache-dir" cdir)))
+         (r (sys-exec cmd ""))
+         (comb (cat (cadr r) (nth 2 r))))
+    (cond
+      ((fx= (car r) 0) (cat "cache-alias CLI (" label "): accepted aliased --out-elf " out))
+      ((fx< (string-find comb want-sub 0) 0)
+       (cat "cache-alias CLI (" label "): expected '" want-sub "', got: " (xal-tail-str comb 200)))
+      (t nil))))
+
+(def xal-st-cache-alias-checks (td) (!io !fs !exec !actors !try)
+  (let* ((exe (car (sys-argv)))
+         (cdir (xal-path-join td "acache"))
+         (cdir2 (xal-path-join td "acache2"))
+         (cdir-sym (xal-path-join td "acache_sym"))
+         (kdir (xal-path-join td "akeys"))
+         (kfile (xal-path-join kdir "cache.key"))
+         (sdir (xal-path-join td ".alien-xao.fake"))
+         (fhome (xal-path-join td "fhome"))
+         (defkey (xal-path-join fhome ".config/alien/xao-cache.key"))
+         (comp (xal-path-join td "fake_comp"))
+         (src (xal-path-join td "u.aln"))
+         (man (xal-path-join td "m.manifest"))
+         (plan (xal-path-join cdir (xal-plan-file-name)))
+         (sym-cdir (xal-path-join td "sym_cache"))
+         (sym-plan (xal-path-join td "sym_plan"))
+         (sym-new (xal-path-join td "sym_new"))
+         (sym-key (xal-path-join td "sym_key"))
+         (sym-in (xal-path-join td "sym_in"))
+         (sym-dang-in (xal-path-join td "sym_dang_in"))
+         (sym-dir (xal-path-join td "sym_dir"))
+         (out-in-cache (xal-path-join cdir-sym "out_link"))
+         (setup
+           (sys-exec
+             (list "/bin/sh" "-c"
+                   (cat "set -eu; umask 077; "
+                        "mkdir -m 700 -- \"$1\" \"$2\" \"$3\" \"$4\" \"$5\" \"$6\"; "
+                        "printf '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' > \"$7\"; chmod 600 -- \"$7\"; "
+                        "ln -s -- \"$1\" \"$8\"; "
+                        "ln -s -- \"$1/_plan_v2.bin\" \"$9\"; "
+                        "ln -s -- \"$1/nonexistent.xao2\" \"${10}\"; "
+                        "ln -s -- \"$7\" \"${11}\"; "
+                        "ln -s -- \"${12}\" \"${13}\"; "
+                        "ln -s -- \"${14}/not_yet.aln\" \"${15}\"; "
+                        "ln -s -- \"${14}\" \"${16}\"; "
+                        "ln -s -- \"${14}/safe_out\" \"${17}\"")
+                   "_" cdir cdir2 cdir-sym kdir sdir fhome kfile
+                   sym-cdir sym-plan sym-new sym-key src sym-in td sym-dang-in sym-dir out-in-cache)
+             ""))
+         (wc (xa-try (lambda () (bytes-write-file "fake-compiler-bytes" comp 448))))
+         (ws (xa-try (lambda () (bytes-write-file "(def xa-cli-main () 0)\n" src 384))))
+         (wm (xa-try (lambda () (bytes-write-file (cat src "\n") man 384)))))
+    (if (not (and (fx= (car setup) 0) (eq (at wc 0) 'ok) (eq (at ws 0) 'ok) (eq (at wm 0) 'ok)))
+      "cache-alias self-test: cannot create fixtures"
+      (or
+        ;; Direct cache dir / trailing slash / dot / symlink to cache dir
+        (xal-st-alias-expect-hit "cache-dir" cdir cdir kfile plan sdir "cache directory")
+        (xal-st-alias-expect-hit "cache-dir-slash" (cat cdir "/") cdir kfile plan sdir "cache directory")
+        (xal-st-alias-expect-hit "cache-dir-dot" (xal-path-join cdir ".") cdir kfile plan sdir "cache directory")
+        (xal-st-alias-expect-hit "cache-dir-dotdot" (xal-path-join cdir "..") cdir kfile plan sdir "cache directory")
+        (xal-st-alias-expect-hit "cache-dir-sub-dotdot2" (xal-path-join cdir "sub/../..") cdir kfile plan sdir "cache directory")
+        (xal-st-alias-expect-hit "cache-dir-sym" sym-cdir cdir kfile plan sdir "cache directory")
+        ;; Key file direct and symlink
+        (xal-st-alias-expect-hit "key-file" kfile cdir kfile plan sdir "cache key file")
+        (xal-st-alias-expect-hit "key-sym" sym-key cdir kfile plan sdir "cache key file")
+        ;; Non-existent plan file direct and via dangling symlink
+        (xal-st-alias-expect-hit "plan-missing" plan cdir kfile plan sdir "plan file")
+        (xal-st-alias-expect-hit "plan-dangling-sym" sym-plan cdir kfile plan sdir "plan file")
+        ;; Non-existent file/subdir inside cache dir & via symlinked cache dir & dangling symlink into cache
+        (xal-st-alias-expect-hit "cache-new-file" (xal-path-join cdir "new.elf") cdir kfile plan sdir "cache directory")
+        (xal-st-alias-expect-hit "cache-new-sub" (xal-path-join cdir "sub/new.elf") cdir kfile plan sdir "cache directory")
+        (xal-st-alias-expect-hit "cache-sym-new" (xal-path-join sym-cdir "new.elf") cdir kfile plan sdir "cache directory")
+        (xal-st-alias-expect-hit "cache-dangling-sym" sym-new cdir kfile plan sdir "cache directory")
+        (xal-st-alias-expect-hit "cache-sym-pointing-out" out-in-cache cdir-sym kfile "" sdir "cache directory")
+        ;; Private staging dir & file inside it
+        (xal-st-alias-expect-hit "stage-dir" sdir cdir kfile plan sdir "staging directory")
+        (xal-st-alias-expect-hit "stage-file" (xal-path-join sdir "compiler") cdir kfile plan sdir "staging directory")
+        (xal-st-alias-expect-hit "stage-new" (xal-path-join sdir "new.elf") cdir kfile plan sdir "staging directory")
+        ;; Non-aliasing valid paths (including prefix-similar sibling acache2)
+        (xal-st-alias-expect-ok "normal-new" (xal-path-join td "normal.elf") cdir kfile plan sdir)
+        (xal-st-alias-expect-ok "sibling-prefix" (xal-path-join cdir2 "sibling.elf") cdir kfile plan sdir)
+        (xal-st-alias-expect-ok "new-parent-dir" (xal-path-join td "fresh_out/normal.elf") cdir kfile plan sdir)
+        ;; Input alias check works even for symlinks and non-existent target paths
+        (bind (a1 e1) (xal-output-input-alias sym-in (list comp man src))
+          (bind (a2 e2) (xal-output-input-alias sym-dang-in (list (xal-path-join td "not_yet.aln")))
+            (bind (a3 e3) (xal-output-input-alias (xal-path-join sym-dir "u.aln") (list comp man src))
+              (bind (a4 e4) (xal-output-input-alias (xal-path-join td "brand_new.elf") (list comp man src))
+                (cond
+                  ((or e1 (not (equal a1 src))) "cache-alias self-test: symlink to input was not caught")
+                  ((or e2 (null a2)) "cache-alias self-test: dangling symlink to non-existent input was not caught")
+                  ((or e3 (not (equal a3 src))) "cache-alias self-test: symlinked-dir path to input was not caught")
+                  ((or e4 a4) "cache-alias self-test: non-existent non-aliasing output falsely flagged")
+                  (t nil))))))
+        ;; Direct xal-build-manifest-private rejects non-existent plan/cache/key/staging aliases
+        (let ((fake-comp (vec comp "ck" comp "0123456789abcdef0123456789abcdef" "x86_64-linux" kfile sdir)))
+          (bind (_s1 b1) (xal-build-manifest-private man plan fake-comp cdir (cons 1 65536))
+            (bind (_s2 b2) (xal-build-manifest-private man sym-plan fake-comp cdir (cons 1 65536))
+              (bind (_s3 b3) (xal-build-manifest-private man kfile fake-comp cdir (cons 1 65536))
+                (bind (_s4 b4) (xal-build-manifest-private man (xal-path-join sdir "new.elf") fake-comp cdir (cons 1 65536))
+                  (cond
+                    ((or (null b1) (fx< (string-find b1 "plan file" 0) 0)) "cache-alias private: plan file not rejected")
+                    ((or (null b2) (fx< (string-find b2 "plan file" 0) 0)) "cache-alias private: dangling plan symlink not rejected")
+                    ((or (null b3) (fx< (string-find b3 "key file" 0) 0)) "cache-alias private: key file not rejected")
+                    ((or (null b4) (fx< (string-find b4 "staging directory" 0) 0)) "cache-alias private: staging path not rejected")
+                    (t nil)))))))
+        ;; End-to-end CLI checks (ALIEN_XAO_KEY_FILE + default key file + non-existent cache/plan/subdir)
+        (xal-st-cli-alias-reject "cli-cdir" exe kfile man comp cdir cdir "XAO output aliases")
+        (xal-st-cli-alias-reject "cli-key" exe kfile man comp cdir kfile "cache key file")
+        (xal-st-cli-alias-reject "cli-sym-key" exe kfile man comp cdir sym-key "cache key file")
+        (xal-st-cli-alias-reject "cli-plan" exe kfile man comp cdir plan "plan file")
+        (xal-st-cli-alias-reject "cli-sym-plan" exe kfile man comp cdir sym-plan "plan file")
+        (xal-st-cli-alias-reject "cli-sym-new" exe kfile man comp cdir sym-new "cache directory")
+        (xal-st-cli-alias-reject "cli-sub-in-cache" exe kfile man comp cdir (xal-path-join cdir "sub/evil") "cache directory")
+        ;; Verify sub/ was NEVER created inside cache-dir before rejection
+        (if (sys-stat (xal-path-join cdir "sub"))
+          "cache-alias CLI: staging created subdirectory inside cache-dir before rejecting --out-elf"
+          nil)
+        ;; Default key file (no ALIEN_XAO_KEY_FILE, custom HOME)
+        (let* ((rd (sys-exec (list "/usr/bin/env" "-u" "ALIEN_XAO_KEY_FILE" "-u" "XDG_CONFIG_HOME"
+                                   (cat "HOME=" fhome) exe
+                                   "--manifest" man "--out-elf" defkey "--compiler" comp "--cache-dir" cdir) ""))
+               (comb (cat (cadr rd) (nth 2 rd))))
+          (cond
+            ((fx= (car rd) 0) "cache-alias CLI (default-key): accepted default key file as --out-elf")
+            ((fx< (string-find comb "cache key file" 0) 0)
+             (cat "cache-alias CLI (default-key): expected 'cache key file', got: " (xal-tail-str comb 200)))
+            ((not (equal (read-file kfile) "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"))
+             "cache-alias CLI: key file content was modified")
+            (t nil)))))))
+
+(def xal-st-cache-checks () (!io !fs !exec !actors !try)
   (let ((e1 (xal-st-cache-checks-1)))
     (if e1
       e1
@@ -6077,7 +6307,8 @@
         (if td-err
           td-err
           (let* ((e2a (xal-st-cache-dir-checks td))
-                 (e2 (if e2a e2a (xal-st-refused-dir-check td))))
+                 (e2b (if e2a e2a (xal-st-refused-dir-check td)))
+                 (e2 (if e2b e2b (xal-st-cache-alias-checks td))))
             (xal-rm-temp-dir td)
             e2))))))
 

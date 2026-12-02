@@ -167,76 +167,124 @@
       (xae-raise (cat who ": expected proper list, got " (xae-format-sexp xs)))
       n)))
 
+(def xae-type-name (v)
+  (cond
+    ((null v) "nil")
+    ((numberp v) "integer")
+    ((pairp v) "pair")
+    ((stringp v) "string")
+    ((symbolp v) "symbol")
+    ((xae-futurep v) "object")
+    ((functionp v) "function")
+    ((f64p v) "f64")
+    ((vecp v) "vec")
+    ((mapp v) "map")
+    ((slicep v) "slice")
+    ((pidp v) "pid")
+    ((i64-vecp v) "i64-vec")
+    ((f64-vecp v) "f64-vec")
+    ((f32-vecp v) "f32-vec")
+    ((i32-vecp v) "i32-vec")
+    ((u8-vecp v) "u8-vec")
+    (t "object")))
+
+(def xae-arity-display-name (fn-name)
+  (if (or (null fn-name) (equal fn-name "") (equal fn-name "<lambda>") (equal fn-name "<future>"))
+    "function"
+    fn-name))
+
+(def xae-raise-arity (fn-name expected got)
+  (xae-raise (cat "Arity mismatch: " (xae-arity-display-name fn-name)
+                  " expects " (str expected)
+                  (if (fx= expected 1) " argument, got " " arguments, got ")
+                  (str got))))
+
+(def xae-raise-arity-min (fn-name min-n got)
+  (xae-raise (cat "Arity mismatch: " (xae-arity-display-name fn-name)
+                  " expects at least " (str min-n)
+                  (if (fx= min-n 1) " argument, got " " arguments, got ")
+                  (str got))))
+
+(def xae-len-gt-p (xs lim)
+  (cond
+    ((fx<= lim 0) (pairp xs))
+    ((pairp xs) (xae-len-gt-p (cdr xs) (fx- lim 1)))
+    (t nil)))
+
 (def xae-arity0 (args name)
   (if (null args)
     nil
-    (xae-raise (cat name " expects 0 arg(s)"))))
+    (xae-raise-arity name 0 (xae-proper-list-len-loop args 0))))
 
 (def xae-arity1 (args name)
   (if (and (pairp args) (null (cdr args)))
     (car args)
-    (xae-raise (cat name " expects 1 arg(s)"))))
+    (xae-raise-arity name 1 (xae-proper-list-len-loop args 0))))
 
 (def xae-arity2 (args name)
   (if (and (pairp args) (pairp (cdr args)) (null (cddr args)))
     args
-    (xae-raise (cat name " expects 2 arg(s)"))))
+    (xae-raise-arity name 2 (xae-proper-list-len-loop args 0))))
 
 (def xae-arity3 (args name)
   (if (and (pairp args) (pairp (cdr args)) (pairp (cddr args)) (null (cdr (cddr args))))
     args
-    (xae-raise (cat name " expects 3 arg(s)"))))
+    (xae-raise-arity name 3 (xae-proper-list-len-loop args 0))))
 
 (def xae-arity4 (args name)
   (if (and (pairp args) (pairp (cdr args)) (pairp (cddr args))
            (pairp (cdr (cddr args))) (null (cddr (cddr args))))
     args
-    (xae-raise (cat name " expects 4 arg(s)"))))
+    (xae-raise-arity name 4 (xae-proper-list-len-loop args 0))))
 
 (def xae-expect-int (v name)
   (if (numberp v)
     v
-    (xae-raise (cat name " expects integer, got " (xae-format-sexp v)))))
+    (xae-raise "Expected integer")))
 
 (def xae-expect-idx (v name)
   (if (and (numberp v) (xae-fix61p v))
     v
-    (xae-raise (cat name " expects integer index, got " (xae-format-sexp v)))))
+    (xae-raise "Expected integer")))
 
 (def xae-expect-i64 (v name)
-  (if (xae-fix64p v)
-    v
-    (xae-raise (cat name " expects 64-bit integer, got " (xae-format-sexp v)))))
+  (cond
+    ((xae-fix64p v) v)
+    ((numberp v)
+     (xae-raise "i64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)"))
+    (t (xae-raise (cat "Type error: expected i64, got " (xae-type-name v))))))
 
 (def xae-expect-str (v name)
   (if (stringp v)
     v
-    (xae-raise (cat name " expects string, got " (xae-format-sexp v)))))
+    (xae-raise "Expected string")))
 
 (def xae-expect-vec (v name)
   (if (vecp v)
     v
-    (xae-raise (cat name " expects Vec, got " (xae-format-sexp v)))))
+    (if (or (equal name "vec-ref") (equal name "vec-set"))
+      (xae-raise (cat name " expects vec, got " (xae-type-name v)))
+      (xae-raise "Expected vector"))))
 
 (def xae-expect-map (v name)
   (if (mapp v)
     v
-    (xae-raise (cat name " expects PMap, got " (xae-format-sexp v)))))
+    (xae-raise "Expected map")))
 
 (def xae-expect-pid (v name)
   (if (pidp v)
     v
-    (xae-raise (cat name " expects Pid, got " (xae-format-sexp v)))))
+    (xae-raise "Expected pid")))
 
 (def xae-expect-slice (v name)
   (if (slicep v)
     v
-    (xae-raise (cat name " expects Slice, got " (xae-format-sexp v)))))
+    (xae-raise "Expected slice")))
 
 (def xae-expect-f64num (v name)
   (if (or (f64p v) (numberp v))
     v
-    (xae-raise (cat name " expects number or f64, got " (xae-format-sexp v)))))
+    (xae-raise "Expected integer")))
 
 (def xae-check-str-list (xs who)
   (cond
@@ -246,6 +294,15 @@
        (xae-expect-str (car xs) who)
        (xae-check-str-list (cdr xs) who)))
     (t (xae-raise (cat who " expects proper list of strings")))))
+
+(def xae-check-str-list-long (xs)
+  (cond
+    ((null xs) t)
+    ((pairp xs)
+     (if (stringp (car xs))
+       (xae-check-str-list-long (cdr xs))
+       (xae-raise (cat "string-append expects strings, got " (xae-type-name (car xs))))))
+    (t (xae-raise "Expected string"))))
 
 (def xae-check-sym-list (xs who)
   (cond
@@ -1149,23 +1206,64 @@
       (values (at caught 1) (xae-genv-with-barrier (xae-genv-with-chk (xae-genv-with-depth (at caught 2) d0) c0) b0))
       (return-val caught))))
 
-(def xae-bind-params (params args lenv fn-name)
+(def xae-bind-params-loop (params args lenv fn-name n-done)
   (cond
     ((null params)
      (if (null args)
        lenv
-       (xae-raise (cat "Too many args to function " fn-name))))
-    ((null args) (xae-raise (cat "Too few args to function " fn-name)))
+       (xae-raise-arity fn-name n-done (fx+ n-done (xae-proper-list-len-loop args 0)))))
+    ((null args)
+     (xae-raise-arity fn-name (fx+ n-done (xae-proper-list-len-loop params 0)) n-done))
     (t
-     (xae-bind-params (cdr params) (cdr args)
-       (cons (cons (car params) (car args)) lenv) fn-name))))
+     (xae-bind-params-loop (cdr params) (cdr args)
+       (cons (cons (car params) (car args)) lenv) fn-name (fx+ n-done 1)))))
 
-(def xae-flatten-apply-args (xs acc)
+(def xae-bind-params (params args lenv fn-name)
+  (xae-bind-params-loop params args lenv fn-name 0))
+
+(def xae-large-apply-builtin-p (fn)
+  (if (or (not (functionp fn)) (xae-futurep fn))
+    nil
+    (let ((desc (funcall fn)))
+      (if (eq (at desc 0) 'xae-builtin)
+        (let ((bn (at desc 1)))
+          (or (eq bn '+) (eq bn '*) (eq bn 'list) (eq bn 'vec)
+              (eq bn 'append) (eq bn 'string-append) (eq bn 'cat)))
+        nil))))
+
+(def xae-callee-apply-name (fn)
+  (let ((desc (funcall fn)))
+    (if (eq (at desc 0) 'xae-clo)
+      (xae-arity-display-name (at desc 5))
+      "function")))
+
+(def xae-raise-apply-limit (fn)
+  (if (or (not (functionp fn)) (xae-futurep fn))
+    (xae-raise "Not callable")
+    (xae-raise
+      (cat "Arity mismatch: apply of " (xae-callee-apply-name fn)
+           " with more than 1030 arguments exceeds the apply argument limit of 1030 (only +, *, list, vec, append and string-append accept longer lists)"))))
+
+(def xae-walk-apply-tail (cur cnt fn large-ok)
+  (cond
+    ((null cur) cnt)
+    ((pairp cur)
+     (let ((ncnt (fx+ cnt 1)))
+       (if (and (fx= ncnt 1031) (not large-ok))
+         (xae-raise-apply-limit fn)
+         (xae-walk-apply-tail (cdr cur) ncnt fn large-ok))))
+    (t (xae-raise (cat "apply expects a proper list as its last argument, got " (xae-type-name cur))))))
+
+(def xae-flatten-apply-args (fn xs acc npfx)
   (if (null (cdr xs))
-    (let ((last-l (car xs)))
-      (xae-check-proper-list last-l "apply")
+    (let* ((last-l (car xs))
+           (large-ok (xae-large-apply-builtin-p fn))
+           (_chk0 (if (and (fx> npfx 1030) (not large-ok))
+                    (xae-raise-apply-limit fn)
+                    nil))
+           (_tot (xae-walk-apply-tail last-l npfx fn large-ok)))
       (append (reverse acc) last-l))
-    (xae-flatten-apply-args (cdr xs) (cons (car xs) acc))))
+    (xae-flatten-apply-args fn (cdr xs) (cons (car xs) acc) (fx+ npfx 1))))
 
 (def xae-check-contract-list (exprs lenv genv kind cname) (!io !fs !net !exec !actors !jit !try)
   (if (null exprs)
@@ -1187,7 +1285,7 @@
 
 (def xae-apply-tail (fn arg-vals genv) (!io !fs !net !exec !actors !jit !try)
   (if (or (not (functionp fn)) (xae-futurep fn))
-    (xae-raise (cat "Not callable: " (xae-format-sexp fn)))
+    (xae-raise "Not callable")
     (let* ((desc (funcall fn))
            (kind (at desc 0)))
       (if (eq kind 'xae-builtin)
@@ -1195,12 +1293,12 @@
           (cond
             ((eq bname 'funcall)
              (if (null arg-vals)
-               (xae-raise "funcall requires at least 1 argument")
+               (xae-raise-arity-min "funcall" 1 0)
                (xae-apply-tail (car arg-vals) (cdr arg-vals) genv)))
             ((eq bname 'apply)
              (if (or (null arg-vals) (null (cdr arg-vals)))
-               (xae-raise "apply requires at least 2 arguments")
-               (xae-apply-tail (car arg-vals) (xae-flatten-apply-args (cdr arg-vals) nil) genv)))
+               (xae-raise-arity-min "apply" 2 (xae-proper-list-len-loop arg-vals 0))
+               (xae-apply-tail (car arg-vals) (xae-flatten-apply-args (car arg-vals) (cdr arg-vals) nil 0) genv)))
             (t (xae-dispatch-builtin bname arg-vals genv))))
         (let* ((params (at desc 1))
                (body (at desc 2))
@@ -1830,16 +1928,30 @@
     ((or (null pts) (null vals)) t)
     ((xae-type-ok-p (car pts) (car vals) smap)
      (xae-check-ptypes (cdr pts) (cdr vals) smap cname))
-    ((and (equal (car pts) 1) (numberp (car vals)))
-     (xae-raise "i64 overflow: value is outside the 61-bit i64 range (-1152921504606846976 to 1152921504606846975)"))
-    (t (xae-raise (cat "Runtime type error: argument to " cname)))))
+    ((equal (car pts) 1)
+     (if (numberp (car vals))
+       (xae-raise "i64 overflow: value is outside the 61-bit i64 range (-1152921504606846976 to 1152921504606846975)")
+       (xae-raise (cat "Type error: expected i64, got " (xae-type-name (car vals))))))
+    ((equal (car pts) "i64raw")
+     (if (numberp (car vals))
+       (xae-raise "i64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)")
+       (xae-raise (cat "Type error: expected i64, got " (xae-type-name (car vals))))))
+    (t (xae-raise "Runtime type error"))))
 
 (def xae-check-rets (pend v smap cname)
   (cond
     ((null pend) t)
     ((xae-type-ok-p (car pend) v smap)
      (xae-check-rets (cdr pend) v smap cname))
-    (t (xae-raise (cat "Runtime type error: return value of " cname)))))
+    ((equal (car pend) 1)
+     (if (numberp v)
+       (xae-raise "i64 overflow: value is outside the 61-bit i64 range (-1152921504606846976 to 1152921504606846975)")
+       (xae-raise (cat "Type error: expected i64, got " (xae-type-name v)))))
+    ((equal (car pend) "i64raw")
+     (if (numberp v)
+       (xae-raise "i64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)")
+       (xae-raise (cat "Type error: expected i64, got " (xae-type-name v)))))
+    (t (xae-raise "Runtime type error"))))
 
 (def xae-pt-trivial-p (pt)
   (or (null pt) (equal pt 0) (equal pt "bool")))
@@ -2582,7 +2694,10 @@
          (gsym `g#)
          (c-expr (xae-bmac-wrap-arg (list 'car asym) ckind bname))
          (i-expr (xae-bmac-wrap-arg (list 'cadr asym) ikind bname))
-         (oob (cat bname " index out of bounds")))
+         (is-pvec (equal bname "pvec-ref"))
+         (oob-expr (if is-pvec
+                     (list 'xae-raise-nonl "pvec-ref: index out of bounds")
+                     (list 'xae-raise "Index out of bounds"))))
     `(def ,fname (,asym ,gsym)
        (xae-arity2 ,asym ,bname)
        (let* ((v# ,c-expr)
@@ -2590,7 +2705,7 @@
               (n# (,len-fn v#))
               (ridx# (if (< idx# 0) (+ idx# n#) idx#)))
          (if (or (< ridx# 0) (>= ridx# n#))
-           (xae-raise ,oob)
+           ,oob-expr
            (,ref-fn v# ridx#))))))
 
 (defmacro xae-def-b-set (fname bname ckind vkind len-fn set-fn)
@@ -2599,7 +2714,10 @@
          (c-expr (xae-bmac-wrap-arg (list 'car asym) ckind bname))
          (i-expr (list 'xae-expect-int (list 'cadr asym) bname))
          (v-expr (xae-bmac-wrap-arg (list 'nth 2 asym) vkind bname))
-         (oob (cat bname " index out of bounds")))
+         (is-pvec (equal bname "pvec-set"))
+         (oob-expr (if is-pvec
+                     (list 'xae-raise-nonl "pvec-set: index out of bounds")
+                     (list 'xae-raise "Index out of bounds"))))
     `(def ,fname (,asym ,gsym)
        (xae-arity3 ,asym ,bname)
        (let* ((v# ,c-expr)
@@ -2608,7 +2726,7 @@
               (n# (,len-fn v#))
               (ridx# (if (< idx# 0) (+ idx# n#) idx#)))
          (if (or (< ridx# 0) (>= ridx# n#))
-           (xae-raise ,oob)
+           ,oob-expr
            (,set-fn v# ridx# val#))))))
 
 (defmacro xae-def-b-veclen2 (fname bname vkind len-fn op)
@@ -2616,7 +2734,9 @@
          (gsym `g#)
          (a-expr (xae-bmac-wrap-arg (list 'car asym) vkind bname))
          (b-expr (xae-bmac-wrap-arg (list 'cadr asym) vkind bname))
-         (mm (cat bname " length mismatch")))
+         (mm (if (or (equal bname "f32-vec-add") (equal bname "i32-vec-add"))
+               (cat bname " length mismatch")
+               "Index out of bounds")))
     `(def ,fname (,asym ,gsym)
        (xae-arity2 ,asym ,bname)
        (let ((x# ,a-expr)
@@ -2626,15 +2746,14 @@
            (,op x# y#))))))
 
 (defmacro xae-def-b-bytes-at (fname bname width op)
-  (let ((oob (cat bname " offset out of bounds")))
-    `(def ,fname (a# g#)
-       (xae-arity2 a# ,bname)
-       (let* ((s# (xae-expect-str (car a#) ,bname))
-              (off# (xae-expect-int (cadr a#) ,bname))
-              (n# (len s#)))
-         (if (or (< off# 0) (> (+ off# ,width) n#))
-           (xae-raise ,oob)
-           (,op s# off#))))))
+  `(def ,fname (a# g#)
+     (xae-arity2 a# ,bname)
+     (let* ((s# (xae-expect-str (car a#) ,bname))
+            (off# (xae-expect-int (cadr a#) ,bname))
+            (n# (len s#)))
+       (if (or (< off# 0) (> (+ off# ,width) n#))
+         (xae-raise "Index out of bounds")
+         (,op s# off#)))))
 
 ;; --- 8a. Pairs, Lists, Type Predicates & Equality ---
 
@@ -2644,13 +2763,13 @@
   (cond
     ((null x) nil)
     ((pairp x) (car x))
-    (t (xae-raise (cat who " on non-pair: " (xae-format-sexp x))))))
+    (t (xae-raise "Expected pair"))))
 
 (def xae-safe-cdr (x who)
   (cond
     ((null x) nil)
     ((pairp x) (cdr x))
-    (t (xae-raise (cat who " on non-pair: " (xae-format-sexp x))))))
+    (t (xae-raise "Expected pair"))))
 
 (def xae-b-car (args genv) (xae-safe-car (xae-arity1 args "car") "car"))
 (def xae-b-cdr (args genv) (xae-safe-cdr (xae-arity1 args "cdr") "cdr"))
@@ -2678,10 +2797,21 @@
       (xae-check-proper-list (car xs) "append")
       (xae-append-check-prefix (cdr xs)))))
 
+(def xae-append-chk-long-rev (rxs)
+  (if (null rxs)
+    t
+    (let ((a (car rxs)))
+      (if (or (null a) (pairp a))
+        (xae-append-chk-long-rev (cdr rxs))
+        (xae-raise (cat "append expects lists, got " (xae-type-name a)))))))
+
 (def xae-b-append (args genv)
-  (if (null args)
-    nil
-    (apply append args)))
+  (cond
+    ((null args) nil)
+    ((xae-len-gt-p args 1030)
+     (xae-append-chk-long-rev (cdr (reverse args)))
+     (apply append args))
+    (t (apply append args))))
 
 (xae-def-b xae-b-reverse "reverse" reverse any)
 (xae-def-b xae-b-length "length" length any)
@@ -2707,7 +2837,7 @@
        (let* ((n (len seq))
               (ridx (if (< idx 0) (+ idx n) idx)))
          (if (or (< ridx 0) (>= ridx n))
-           (xae-raise "elt string index out of bounds")
+           (xae-raise "Index out of bounds")
            (string-ref seq ridx))))
       (t (if (< idx 0) nil (xae-nth-walk idx seq))))))
 
@@ -2719,7 +2849,7 @@
 (def xae-expect-f64 (v name)
   (if (f64p v)
     v
-    (xae-raise (cat name " expects f64, got " (xae-format-sexp v)))))
+    (xae-raise (cat "expected an f64 value, got " (xae-type-name v)))))
 
 (def xae-add-loop (xs acc)
   (if (null xs)
@@ -2752,7 +2882,7 @@
 
 (def xae-b-sub (args genv)
   (if (null args)
-    (xae-raise "- expects at least 1 arg")
+    (xae-raise-arity-min "-" 1 0)
     (let ((a0 (car args)))
       (cond
         ((null (cdr args)) (- 0 (xae-expect-int a0 "-")))
@@ -2821,7 +2951,9 @@
 (xae-def-b xae-b-substring "substring" sub str idx idx)
 
 (def xae-b-string-append (args genv)
-  (xae-check-str-list args "string-append")
+  (if (xae-len-gt-p args 1030)
+    (xae-check-str-list-long args)
+    (xae-check-str-list args "string-append"))
   (bytes-concat args))
 
 (xae-def-b xae-b-sha256 "sha256" sha256 str)
@@ -2836,7 +2968,7 @@
       ((null x) "nil")
       ((symbolp x) (str x))
       (t
-       (xae-raise (cat "symbol-to-string expects symbol, got " (xae-format-sexp x)))))))
+       (xae-raise "Runtime type error")))))
 
 (xae-def-b xae-b-string-to-number "string-to-number" int str)
 (xae-def-b xae-b-number-to-string "number-to-string" str int)
@@ -2873,13 +3005,13 @@
 
 (def xae-b-funcall (args genv) (!io !fs !net !exec !actors !jit !try)
   (if (null args)
-    (xae-raise "funcall requires at least 1 argument")
+    (xae-raise-arity-min "funcall" 1 0)
     (xae-apply-tail (car args) (cdr args) genv)))
 
 (def xae-b-apply (args genv) (!io !fs !net !exec !actors !jit !try)
   (if (or (null args) (null (cdr args)))
-    (xae-raise "apply requires at least 2 arguments")
-    (xae-apply-tail (car args) (xae-flatten-apply-args (cdr args) nil) genv)))
+    (xae-raise-arity-min "apply" 2 (xae-proper-list-len-loop args 0))
+    (xae-apply-tail (car args) (xae-flatten-apply-args (car args) (cdr args) nil 0) genv)))
 
 (def xae-b-read-file (args genv) !fs-ro
   (let ((p (xae-expect-str (xae-arity1 args "read-file") "read-file")))
@@ -2963,7 +3095,7 @@
          (u32 (xae-expect-int (nth 2 args) "bytes-patch-u32"))
          (n (len s)))
     (if (or (< off 0) (> (+ off 4) n))
-      (xae-raise "bytes-patch-u32 offset out of bounds")
+      (xae-raise "Index out of bounds")
       (bytes-patch-u32 s off (if (xae-fix61p u32) u32 (mod u32 4294967296))))))
 
 (xae-def-b-cap xae-b-bytes-write-file "bytes-write-file" !fs bytes-write-file str str idx)
@@ -2975,12 +3107,15 @@
 (xae-def-b xae-b-fx-add "fx+" fx+ idx idx)
 
 (def xae-b-fx-sub (args genv)
-  (if (and (pairp args) (null (cdr args)))
-    (fx- (xae-expect-idx (car args) "fx-"))
-    (progn
-      (xae-arity2 args "fx-")
-      (fx- (xae-expect-idx (car args) "fx-")
-           (xae-expect-idx (cadr args) "fx-")))))
+  (cond
+    ((and (pairp args) (null (cdr args)))
+     (fx- (xae-expect-idx (car args) "fx-")))
+    ((and (pairp args) (pairp (cdr args)) (null (cddr args)))
+     (fx- (xae-expect-idx (car args) "fx-")
+          (xae-expect-idx (cadr args) "fx-")))
+    (t
+     (xae-raise (cat "Arity mismatch: fx- expects 1 to 2 arguments, got "
+                     (str (xae-proper-list-len-loop args 0)))))))
 
 (xae-def-b xae-b-fx-mul "fx*" fx* idx idx)
 
@@ -3014,7 +3149,7 @@
   (let ((fn (car args))
         (a-list (cadr args)))
     (if (or (not (functionp fn)) (xae-futurep fn))
-      (xae-raise (cat "spawn expects callable fn, got " (xae-format-sexp fn)))
+      (xae-raise "Not callable")
       (progn
         (xae-check-proper-list a-list "spawn")
         (xae-check-pure a-list "spawn")
@@ -6273,7 +6408,7 @@
   (let ((fn (car args))
         (xs (cadr args)))
     (if (or (not (functionp fn)) (xae-futurep fn))
-      (xae-raise (cat "pmap expects callable fn, got " (xae-format-sexp fn)))
+      (xae-raise "Not callable")
       (xae-pmap-loop fn xs genv nil))))
 
 (def xae-b-force (args genv) (!io !fs !net !exec !actors !jit !try)
@@ -6308,7 +6443,7 @@
   (let ((fn (car args))
         (v (xae-expect-vec (cadr args) "pmap-vec")))
     (if (or (not (functionp fn)) (xae-futurep fn))
-      (xae-raise (cat "pmap-vec expects callable fn, got " (xae-format-sexp fn)))
+      (xae-raise "Not callable")
       (xae-pmap-vec-loop fn v 0 (len v) genv nil))))
 
 (def xae-pfold-step (fn combine el acc genv) (!io !fs !net !exec !actors !jit !try)
@@ -6366,9 +6501,9 @@
         (coll (nth 3 args)))
     (cond
       ((or (not (functionp fn)) (xae-futurep fn))
-       (xae-raise (cat "pfold expects callable fn, got " (xae-format-sexp fn))))
+       (xae-raise "Not callable"))
       ((or (not (functionp combine)) (xae-futurep combine))
-       (xae-raise (cat "pfold expects callable combine, got " (xae-format-sexp combine))))
+       (xae-raise "Not callable"))
       ((vecp coll) (xae-pfold-run fn combine init coll 'vec (len coll) genv))
       ((i64-vecp coll) (xae-pfold-run fn combine init coll 'i64 (i64-vec-len coll) genv))
       ((f32-vecp coll) (xae-pfold-run fn combine init coll 'f32 (f32-vec-len coll) genv))
@@ -6393,11 +6528,11 @@
          (n (cond
               ((stringp src) (len src))
               ((slicep src) (len src))
-              (t (xae-raise (cat "slice expects string or slice, got " (xae-format-sexp src))))))
+              (t (xae-raise "Expected string"))))
          (st (xae-expect-int (cadr args) "slice"))
          (en (xae-expect-int (nth 2 args) "slice")))
     (if (or (< st 0) (> st en) (> en n))
-      (xae-raise "slice bounds out of range")
+      (xae-raise "Index out of bounds")
       (slice src st en))))
 
 (xae-def-b xae-b-slicep "slicep" slicep any)
@@ -6435,7 +6570,7 @@
 (def xae-expect-f64vec (v name)
   (if (f64-vecp v)
     v
-    (xae-raise (cat "f64-vec operation expects an f64-vec, got " (xae-format-sexp v)))))
+    (xae-raise (cat "f64-vec operation expects an f64-vec, got " (xae-type-name v)))))
 
 (xae-def-b xae-b-f64-vecp "f64-vecp" f64-vecp any)
 
@@ -6459,13 +6594,13 @@
         (x (xae-expect-f64vec (cadr args) "f64-vec-axpy"))
         (y (xae-expect-f64vec (car (cddr args)) "f64-vec-axpy")))
     (if (not (fx= (f64-vec-len x) (f64-vec-len y)))
-      (xae-raise "f64-vec-axpy length mismatch")
+      (xae-raise "Index out of bounds")
       (f64-vec-add (f64-vec-scale x a) y))))
 
 (def xae-expect-i64vec (v name)
   (if (i64-vecp v)
     v
-    (xae-raise (cat name " expects i64-vec, got " (xae-format-sexp v)))))
+    (xae-raise (cat "i64-vec operation expects an i64-vec, got " (xae-type-name v)))))
 
 (def xae-check-i64-list (xs who)
   (cond
@@ -6474,19 +6609,19 @@
      (let ((x (xae-expect-int (car xs) who)))
        (if (xae-fix61p x)
          (xae-check-i64-list (cdr xs) who)
-         (xae-raise (cat who ": element out of fixnum range")))))
-    (t (xae-raise (cat who ": expected proper list")))))
+         (xae-raise "Expected integer"))))
+    (t (xae-raise "Expected pair"))))
 
 (xae-def-b xae-b-i64-vecp "i64-vecp" i64-vecp any)
 (xae-def-b xae-b-i64-vec-len "i64-vec-len" i64-vec-len i64vec)
 
 (def xae-b-i64-vec-make (args genv)
   (xae-arity2 args "i64-vec-make")
-  (let ((n (xae-expect-int (car args) "i64-vec-make"))
-        (fill (xae-expect-int (cadr args) "i64-vec-make")))
-    (if (or (< n 0) (not (xae-fix61p n)) (not (xae-fix61p fill)))
-      (xae-raise "i64-vec-make invalid length or fill")
-      (i64-vec-make n fill))))
+  (let ((n (xae-expect-idx (car args) "i64-vec-make")))
+    (if (or (< n 0) (> n 33554432))
+      (xae-raise "Vector size out of range (valid sizes are 0 to 33554432 elements)")
+      (let ((fill (xae-expect-idx (cadr args) "i64-vec-make")))
+        (i64-vec-make n fill)))))
 
 (def xae-b-i64-vec-from-list (args genv)
   (let ((xs (xae-arity1 args "i64-vec-from-list")))
@@ -6498,13 +6633,13 @@
 (def xae-b-i64-vec-set (args genv)
   (xae-arity3 args "i64-vec-set")
   (let* ((v (xae-expect-i64vec (car args) "i64-vec-set"))
-         (idx (xae-expect-int (cadr args) "i64-vec-set"))
-         (val (xae-expect-int (nth 2 args) "i64-vec-set"))
+         (idx (xae-expect-idx (cadr args) "i64-vec-set"))
          (n (i64-vec-len v))
          (ridx (if (< idx 0) (+ idx n) idx)))
-    (if (or (< ridx 0) (>= ridx n) (not (xae-fix61p val)))
-      (xae-raise "i64-vec-set index out of bounds or value invalid")
-      (i64-vec-set v ridx val))))
+    (if (or (< ridx 0) (>= ridx n))
+      (xae-raise "Index out of bounds")
+      (let ((val (xae-expect-idx (nth 2 args) "i64-vec-set")))
+        (i64-vec-set v ridx val)))))
 
 (xae-def-b xae-b-i64-vec-sum "i64-vec-sum" i64-vec-sum i64vec)
 
@@ -6513,29 +6648,29 @@
 (def xae-expect-f32vec (v name)
   (if (f32-vecp v)
     v
-    (xae-raise (cat name " expects f32-vec, got " (xae-format-sexp v)))))
+    (xae-raise (cat "f32-vec operation expects an f32-vec, got " (xae-type-name v)))))
 
 (def xae-expect-i32vec (v name)
   (if (i32-vecp v)
     v
-    (xae-raise (cat name " expects i32-vec, got " (xae-format-sexp v)))))
+    (xae-raise (cat "i32-vec operation expects an i32-vec, got " (xae-type-name v)))))
 
 (def xae-expect-u8vec (v name)
   (if (u8-vecp v)
     v
-    (xae-raise (cat name " expects u8-vec, got " (xae-format-sexp v)))))
+    (xae-raise (cat "u8-vec operation expects a u8-vec, got " (xae-type-name v)))))
 
 (def xae-expect-i32 (v name)
   (let ((n (xae-expect-int v name)))
     (if (and (>= n -2147483648) (<= n 2147483647))
       n
-      (xae-raise (cat name ": i32 element out of range: " (str n))))))
+      (xae-raise "i32 element out of range (expected -2147483648..2147483647)"))))
 
 (def xae-expect-u8 (v name)
   (let ((n (xae-expect-int v name)))
     (if (and (>= n 0) (<= n 255))
       n
-      (xae-raise (cat name ": u8 element out of range: " (str n))))))
+      (xae-raise "u8 element out of range (expected 0..255)"))))
 
 (def xae-check-i32-list (xs who cnt)
   (cond
@@ -6575,11 +6710,11 @@
 
 (def xae-b-f32-vec-make (args genv)
   (xae-arity2 args "f32-vec-make")
-  (let ((n (xae-expect-int (car args) "f32-vec-make"))
-        (fill (xae-expect-f64num (cadr args) "f32-vec-make")))
+  (let ((n (xae-expect-idx (car args) "f32-vec-make")))
     (if (or (< n 0) (> n 134217724))
-      (xae-raise "f32-vec-make invalid length")
-      (f32-vec-make n fill))))
+      (xae-raise "Vector size out of range (valid sizes are 0 to 134217724 elements)")
+      (let ((fill (xae-expect-f64num (cadr args) "f32-vec-make")))
+        (f32-vec-make n fill)))))
 
 (def xae-b-f32-vec-from-list (args genv)
   (let ((xs (xae-arity1 args "f32-vec-from-list")))
@@ -6598,11 +6733,11 @@
 
 (def xae-b-i32-vec-make (args genv)
   (xae-arity2 args "i32-vec-make")
-  (let ((n (xae-expect-int (car args) "i32-vec-make"))
-        (fill (xae-expect-i32 (cadr args) "i32-vec-make")))
+  (let ((n (xae-expect-idx (car args) "i32-vec-make")))
     (if (or (< n 0) (> n 134217724))
-      (xae-raise "i32-vec-make invalid length")
-      (i32-vec-make n fill))))
+      (xae-raise "Vector size out of range (valid sizes are 0 to 134217724 elements)")
+      (let ((fill (xae-expect-i32 (cadr args) "i32-vec-make")))
+        (i32-vec-make n fill)))))
 
 (def xae-b-i32-vec-from-list (args genv)
   (let ((xs (xae-arity1 args "i32-vec-from-list")))
@@ -6625,7 +6760,7 @@
   (let ((a (xae-expect-i32vec (car args) "i32-vec-dot"))
         (b (xae-expect-i32vec (cadr args) "i32-vec-dot")))
     (if (not (fx= (i32-vec-len a) (i32-vec-len b)))
-      (xae-raise "i32-vec-dot length mismatch")
+      (xae-raise "Index out of bounds")
       (xae-i32-dot-loop a b 0 (i32-vec-len a) 0))))
 
 (xae-def-b xae-b-i32-vec-sum "i32-vec-sum" i32-vec-sum i32vec)
@@ -6635,11 +6770,11 @@
 
 (def xae-b-u8-vec-make (args genv)
   (xae-arity2 args "u8-vec-make")
-  (let ((n (xae-expect-int (car args) "u8-vec-make"))
-        (fill (xae-expect-u8 (cadr args) "u8-vec-make")))
+  (let ((n (xae-expect-idx (car args) "u8-vec-make")))
     (if (or (< n 0) (> n 268435456))
-      (xae-raise "u8-vec-make invalid length")
-      (u8-vec-make n fill))))
+      (xae-raise "Vector size out of range (valid sizes are 0 to 268435456 elements)")
+      (let ((fill (xae-expect-u8 (cadr args) "u8-vec-make")))
+        (u8-vec-make n fill)))))
 
 (def xae-b-u8-vec-from-list (args genv)
   (let ((xs (xae-arity1 args "u8-vec-from-list")))
@@ -6656,7 +6791,7 @@
          (st (xae-expect-int (nth 2 args) "u8-vec-find"))
          (n (u8-vec-len v)))
     (if (or (< st 0) (> st n))
-      (xae-raise "u8-vec-find start index out of bounds")
+      (xae-raise "Index out of bounds")
       (u8-vec-find v b st))))
 
 (xae-def-b xae-b-u8-vec-sum "u8-vec-sum" u8-vec-sum u8vec)
@@ -6665,7 +6800,7 @@
   (let ((v (xae-arity1 args "f64")))
     (if (or (numberp v) (f64p v) (stringp v))
       (f64 v)
-      (xae-raise (cat "f64 expects number, f64, or string, got " (xae-format-sexp v))))))
+      (xae-raise "Expected integer"))))
 
 (xae-def-b xae-b-f64-to-int "f64->int" f64->int f64num)
 (xae-def-b xae-b-f64-to-str "f64->str" f64->str f64num)
@@ -6682,7 +6817,7 @@
 (def xae-expect-pvec (v name)
   (if (pvecp v)
     v
-    (xae-raise (cat name " expects PVec, got " (xae-format-sexp v)))))
+    (xae-raise-nonl (cat name ": expected pvec"))))
 
 (xae-def-b xae-b-pvec-empty "pvec-empty" pvec-empty)
 (xae-def-b xae-b-pvecp "pvecp" pvecp any)
@@ -6718,7 +6853,7 @@
       ((slicep x) (len x))
       ((pvecp x) (pvec-len x))
       ((pairp x) (len x))
-      (t (xae-raise (cat "len expects str, vec, map, slice, or list, got " (xae-format-sexp x)))))))
+      (t (xae-raise (cat "len expects str, vec, map, slice, or list, got " (xae-type-name x)))))))
 
 (def xae-b-at (args genv)
   (xae-arity2 args "at")
@@ -6738,7 +6873,7 @@
          (if (< idx 0)
            nil
            (xae-nth-walk idx seq))))
-      (t (xae-raise (cat "at expects str, vec, slice, pvec, or list, got " (xae-format-sexp seq)))))))
+      (t (xae-raise (cat "at expects str, list, vec, typed vec, or slice, got " (xae-type-name seq)))))))
 
 (def xae-b-put (args genv)
   (xae-arity3 args "put")
@@ -6752,7 +6887,7 @@
       ((u8-vecp col) (xae-b-u8-vec-set args genv))
       ((pvecp col) (xae-b-pvec-set args genv))
       ((f64-vecp col) (xae-b-f64-vec-set args genv))
-      (t (xae-raise (cat "put expects map or vec, got " (xae-format-sexp col)))))))
+      (t (xae-raise (cat "put expects vec, typed vec, f64-vec, or map, got " (xae-type-name col)))))))
 
 (def xae-b-str (args genv)
   (let ((x (xae-arity1 args "str")))
@@ -6772,7 +6907,7 @@
       ((symbolp x) x)
       ((stringp x) (sym x))
       ((slicep x) (sym x))
-      (t (xae-raise (cat "sym expects str, slice, or sym, got " (xae-format-sexp x)))))))
+      (t (xae-raise (cat "sym expects str, sym, or slice, got " (xae-type-name x)))))))
 
 (def xae-b-int (args genv)
   (let ((x (xae-arity1 args "int")))
@@ -6781,7 +6916,7 @@
       ((f64p x) (int x))
       ((stringp x)
        (int x))
-      (t (xae-raise (cat "int expects int, f64, or str, got " (xae-format-sexp x)))))))
+      (t (xae-raise (cat "int expects integer, str, or f64, got " (xae-type-name x)))))))
 
 (def xae-b-byte (args genv)
   (xae-arity2 args "byte")
@@ -6804,8 +6939,8 @@
 
 (def xae-b-xa-try (args genv) (!io !fs !net !exec !actors !jit !try)
   (let ((f (xae-arity1 args "xa-try")))
-    (if (not (functionp f))
-      (xae-raise "xa-try expects a 0-arg function")
+    (if (or (not (functionp f)) (xae-futurep f))
+      (xae-raise "Not callable")
       (xae-try-unwrap
         (xa-try (lambda ()
                   (catch-return
@@ -8293,6 +8428,74 @@
         (list 3000 3000 5) env))))
 
 ;; Suite 15: compiled-runtime parity regressions (reference evaluator must agree with AOT)
+;; Error-message wording parity with the compiled runtime (DF-7 / DF-11 / apply limit / arity / string-append).
+(def xae-parity-error-wording () (!io !fs !net !exec !actors !jit !try)
+  (xae-assert-run "par-err-wording"
+    "(def id (x) x)
+     (def two (a b) (+ a b))
+     (def ti ((x i64)) (+ x 1))
+     (def il (n acc) (if (<= n 0) acc (il (- n 1) (cons n acc))))
+     (def rt-msg (e) (if (and (vecp e) (eq (at e 0) 'err)) (at e 1) e))
+     (list
+       (rt-msg (xa-try (lambda () (parse-lisp (id nil)))))
+       (rt-msg (xa-try (lambda () (apply two (il 1031 nil)))))
+       (rt-msg (xa-try (lambda () (apply (lambda (x) x) 1 (il 1031 nil)))))
+       (rt-msg (xa-try (lambda () (apply (id car) (il 1031 nil)))))
+       (rt-msg (xa-try (lambda () (apply string-append (il 1100 nil)))))
+       (rt-msg (xa-try (lambda () (apply cat (il 1100 nil)))))
+       (rt-msg (xa-try (lambda () (apply append (il 1 nil) (il 1100 nil)))))
+       (rt-msg (xa-try (lambda () (string-append (id 5) \"a\"))))
+       (rt-msg (xa-try (lambda () (cat (id 5)))))
+       (rt-msg (xa-try (lambda () (funcall (id two) 1))))
+       (rt-msg (xa-try (lambda () (funcall (id two) 1 2 3))))
+       (rt-msg (xa-try (lambda () (funcall (lambda (a) a)))))
+       (rt-msg (xa-try (lambda () ((id (lambda (a) a)) 1 2))))
+       (rt-msg (xa-try (lambda () (apply (id two) (cons 1 2)))))
+       (rt-msg (xa-try (lambda () ((id 5) 1))))
+       (rt-msg (xa-try (lambda () (ti (id \"s\")))))
+       (rt-msg (xa-try (lambda () (vec-ref (vec 1 2) (id 5)))))
+       (rt-msg (xa-try (lambda () (+ 1 (id \"a\")))))
+       (rt-msg (xa-try (lambda () (map-get (id 5) 1))))
+       (rt-msg (xa-try (lambda () (i64-vec-make (id -1) 0))))
+       (rt-msg (xa-try (lambda () (u8-vec-make (id 999999999) 0))))
+       (rt-msg (xa-try (lambda () (i64-vec-ref (id (vec 1)) 0))))
+       (rt-msg (xa-try (lambda () (f64-vec-sum (id 5)))))
+       (rt-msg (xa-try (lambda () (u8-vec-ref (id \"s\") 0))))
+       (rt-msg (xa-try (lambda () (f64-vec-scale (f64-vec-from-list (list 1.5)) (id 2)))))
+       (rt-msg (xa-try (lambda () (f64-vec-axpy (id \"s\") (f64-vec-from-list (list 1.5)) (f64-vec-from-list (list 1.5))))))
+       (rt-msg (xa-try (lambda () (len (id 5)))))
+       (rt-msg (xa-try (lambda () (error \"user boom\")))))"
+    (list
+      "Expected string\n"
+      "Arity mismatch: apply of two with more than 1030 arguments exceeds the apply argument limit of 1030 (only +, *, list, vec, append and string-append accept longer lists)\n"
+      "Arity mismatch: apply of function with more than 1030 arguments exceeds the apply argument limit of 1030 (only +, *, list, vec, append and string-append accept longer lists)\n"
+      "Arity mismatch: apply of function with more than 1030 arguments exceeds the apply argument limit of 1030 (only +, *, list, vec, append and string-append accept longer lists)\n"
+      "string-append expects strings, got integer\n"
+      "string-append expects strings, got integer\n"
+      "append expects lists, got integer\n"
+      "Expected string\n"
+      "Expected string\n"
+      "Arity mismatch: two expects 2 arguments, got 1\n"
+      "Arity mismatch: two expects 2 arguments, got 3\n"
+      "Arity mismatch: function expects 1 argument, got 0\n"
+      "Arity mismatch: function expects 1 argument, got 2\n"
+      "apply expects a proper list as its last argument, got integer\n"
+      "Not callable\n"
+      "Type error: expected i64, got string\n"
+      "Index out of bounds\n"
+      "Expected integer\n"
+      "Expected map\n"
+      "Vector size out of range (valid sizes are 0 to 33554432 elements)\n"
+      "Vector size out of range (valid sizes are 0 to 268435456 elements)\n"
+      "i64-vec operation expects an i64-vec, got vec\n"
+      "f64-vec operation expects an f64-vec, got integer\n"
+      "u8-vec operation expects a u8-vec, got string\n"
+      "expected an f64 value, got integer\n"
+      "expected an f64 value, got string\n"
+      "len expects str, vec, map, slice, or list, got integer\n"
+      "user boom")
+    (xae-make-env)))
+
 (def xae-test-parity () (!io !fs !net !exec !actors !jit !try)
   (and
     (xae-assert-run "par-seq-nonlist"
@@ -8526,7 +8729,8 @@
       "(list (f64p (car `(2.0))) (f64p (car `(,2.0))) (f64p (vec-ref `#(2.0) 0)))"
       (list nil t t)
       (xae-make-env))
-    (xae-parity-state-reuse)))
+    (xae-parity-state-reuse)
+    (xae-parity-error-wording)))
 
 (def xae-run-all-suites (suites passed failed) (!io !fs !net !exec !actors !jit !try)
   (if (null suites)

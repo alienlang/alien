@@ -505,7 +505,7 @@
        (xa-std-attach closed (cdr stk) (cdr kstk) (cdr qstk) rem)))))
 
 (def xa-std-parse-lisp (src)
-  (let ((toks (xa-std-tok-loop src 0 (len src) nil)))
+  (let ((toks (xa-std-tok-loop src 0 (string-length src) nil)))
     (xa-std-parse-loop toks (list nil) (list 0) (list nil))))
 
 ;; ---- Symbol printing: |bars| only when the plain name would not read back as the same symbol ----
