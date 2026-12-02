@@ -8112,7 +8112,8 @@
     (list 'lbl "a64_opt_gcstats") (list 'u64 0)
     (list 'lbl "a64_opt_raw") (list 'u64 0)
     (list 'lbl "a64_bench_t0") (list 'zeros 16)
-    (list 'lbl "a64_bench_t1") (list 'zeros 16)))
+    (list 'lbl "a64_bench_t1") (list 'zeros 16)
+    (list 'lbl "rt_has_avx2_fma") (list 'u64 1)))
 
 (def xa-be-a64-rt-data-globals ()
   (xa-append-fast

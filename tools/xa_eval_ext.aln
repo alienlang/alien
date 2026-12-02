@@ -2991,15 +2991,24 @@
          (rst (if (< st 0) 0 st)))
     (string-find s pat rst)))
 
+(def xae-check-join-list (xs)
+  (cond
+    ((null xs) t)
+    ((pairp xs)
+     (if (stringp (car xs))
+       (xae-check-join-list (cdr xs))
+       (xae-raise "Expected string")))
+    (t (xae-raise "Expected pair"))))
+
 (def xae-b-string-join (args genv)
   (xae-arity2 args "string-join")
   (let ((xs (car args))
-        (sep (xae-expect-str (cadr args) "string-join")))
-    (if (or (null xs) (pairp xs))
+        (sep (cadr args)))
+    (if (not (stringp sep))
+      (xae-raise "Expected string")
       (progn
-        (xae-check-str-list xs "string-join")
-        (string-join xs sep))
-      "")))
+        (xae-check-join-list xs)
+        (string-join xs sep)))))
 
 ;; --- 8d. Higher-Order, I/O, Formatting & Errors ---
 
@@ -3082,11 +3091,8 @@
 
 (def xae-b-bytes-concat (args genv)
   (let ((xs (xae-arity1 args "bytes-concat")))
-    (if (or (null xs) (pairp xs))
-      (progn
-        (xae-check-str-list xs "bytes-concat")
-        (bytes-concat xs))
-      "")))
+    (xae-check-join-list xs)
+    (bytes-concat xs)))
 
 (def xae-b-bytes-patch-u32 (args genv)
   (xae-arity3 args "bytes-patch-u32")
@@ -6540,7 +6546,14 @@
 (xae-def-b-ref xae-b-slice-ref "slice-ref" slice int len at)
 (xae-def-b xae-b-slice-to-string "slice-to-string" str slice)
 (xae-def-b xae-b-slice-to-symbol "slice-to-symbol" sym slice)
-(xae-def-b xae-b-slice-eq "slice-eq" slice-eq any any)
+(def xae-b-slice-eq (args genv)
+  (xae-arity2 args "slice-eq")
+  (let ((a (car args))
+        (b (cadr args)))
+    (if (and (or (stringp a) (slicep a))
+             (or (stringp b) (slicep b)))
+      (slice-eq a b)
+      (xae-raise "Expected string"))))
 
 (def xae-check-alist (xs who)
   (cond
@@ -8507,8 +8520,26 @@
       (list 12 0 0 12 12 0 1 5 0 12 0 99999999999999999999999 -123456789012345678901234567890 12 0 -5 5 1 0)
       (xae-make-env))
     (xae-assert-run "par-lenient-lists"
-      "(list (f64->str 1) (f64->int 7) (f64-vec-ref (f64-vec-from-list (list 1 2 3)) -1) (bytes-concat 5) (string-join 5 \",\") (mapp (map-from-pairs 5)) (eq \"ab\" \"ab\") (eq 100000000000000000000 100000000000000000000) (eq (cat \"a\" \"b\") \"ab\"))"
-      (list "1.0" 7 (f64 "3.0") "" "" t t t nil)
+      "(list (f64->str 1) (f64->int 7) (f64-vec-ref (f64-vec-from-list (list 1 2 3)) -1) (mapp (map-from-pairs 5)) (eq \"ab\" \"ab\") (eq 100000000000000000000 100000000000000000000) (eq (cat \"a\" \"b\") \"ab\"))"
+      (list "1.0" 7 (f64 "3.0") t t t nil)
+      (xae-make-env))
+    (xae-assert-err "par-df10-bytes-concat-nonlist"
+      "(bytes-concat 5)"
+      (xae-make-env))
+    (xae-assert-err "par-df10-bytes-concat-improper"
+      "(bytes-concat (cons \"a\" 5))"
+      (xae-make-env))
+    (xae-assert-err "par-df10-string-join-nonlist"
+      "(string-join 5 \",\")"
+      (xae-make-env))
+    (xae-assert-err "par-df10-string-join-improper"
+      "(string-join (cons \"a\" 5) \",\")"
+      (xae-make-env))
+    (xae-assert-err "par-df10-slice-eq-nonstring-a"
+      "(slice-eq 1 \"a\")"
+      (xae-make-env))
+    (xae-assert-err "par-df10-slice-eq-nonstring-b"
+      "(slice-eq \"a\" 1)"
       (xae-make-env))
     (xae-assert-err "par-bigidx-nth"
       "(nth 100000000000000000000 (list 1 2))"
