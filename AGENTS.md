@@ -47,14 +47,26 @@ Each worker gets an isolated git worktree/branch, a disjoint file scope where po
 
 - **Runtime routines may be written in Alien-S** (`xa-sys-fn-onto`, `xa-sys-*` in `src/xa_ir_asm.aln`; the header comment and `docs/internals.md` "Alien-S: Unsafe Systems Dialect" state exactly what is and is not enforced). It lowers to the same `xa-asm` instruction lists, so a port must stay **byte-identical**: keep the original hand-written list as an oracle (`xa-sys-ref-*` in `tests/alien_s_selftest.aln`, never in the shipped compiler source), register the routine in `xa-sys-ported-routines` (with its emission group; `xa-sys-fn-onto` refuses unregistered routines), compare against the old hand list with `xa-sys-eq-mod-labels` when local labels were renamed, extend `tests/alien_s_selftest.aln` (including a mutant that must differ), and run `sh tests/alien_s_selftest.sh` (appends `tests/alien_s_selftest.aln` to the compiler source, builds a scratch binary, must print `alien-s selftest ok`). The shipped compiler does not re-run the Alien-S frontend on every compile: it emits PRE-LOWERED instruction lists generated from the registry (the generated region at the end of `src/xa_rt_prims.aln`, `xa-sys-lowered-*`). After changing any registry routine or the frontend run `make lowered` (= `sh tests/alien_s_gen_lowered.sh` + `make assemble`, needs a working compiler; the cold C-VM bootstrap just reads the committed text); never edit or merge that region by hand (resolve conflicts by regenerating). `sh tests/alien_s_selftest.sh` fails if the artifact is stale and asserts it equals the live lowering (full lint) of every registered group. Registers are named explicitly (no allocator); a routine calling or jumping to a GC-capable routine must be `(may-gc)`; spilling and reloading live pointers around that call, and caller-saved registers live across calls, are NOT checked, so review them by hand. `nogc`/`fatal` ABI claims (tables or `(extern x nogc|fatal)` in a registered routine) are machine-checked against the emitted runtime by the selftest. `raw` accepts only the whitelist of straight-line ops. Lint rules to remember when porting: push/pop depth is tracked across local jumps and labels (all paths into a label must agree); `prologue` may follow only straight-line frameless code (no label, jump/call to a local label, callee-saved write without `(clobbers ...)`, or `rbp` memory access); a jump to a machine-checked `fatal` routine is allowed from inside a frame; `(jump-r r fatal)` is an unchecked noreturn assertion; `jump-if ovf` is for `jump-if` only; new state slots in `xa-sys-compile` must be named (`xa-sys-slot-*`), never bare numbers. Do not grow macro helper sets: the compiler's macro sandbox caps them at 10000 source elements, so Alien-S is a function, not a macro.
 
-## Documentation Maintenance Rule
+## Documentation & Docblock Best Practices
 
-- **Keep `README.md` Concise & Human-Friendly**: `README.md` is the landing page (highlights, short runnable examples, quickstart, headline benchmark table, and links). Do not append long technical specifications, edge-case paragraphs, register/TLS details, or bug lists to `README.md`.
-- **Route Technical Details to `docs/`**:
-  - Language rules, macro/reader/numeric/tail-call/`map-keys` semantics -> `docs/language-guide.md`
-  - Builtin signatures, collections, SIMD, syscalls, `lib/macros.aln` -> `docs/api-reference.md`
+- **Keep `README.md` Concise & Human-Friendly**: `README.md` is the landing page for humans discovering Alien — lead with highlights, short verified runnable examples, quickstart commands, the headline benchmark table, a documentation map, and an accurate repository layout. Do not dump raw compiler specs, opcode lists, TLS offsets, edge-case paragraphs, or bug lists onto `README.md`.
+- **Route Detailed Documentation to `docs/`**:
+  - Language rules, syntax, macro/reader/numeric/tail-call/`map-keys` semantics -> `docs/language-guide.md`
+  - Builtin signatures, collections, SIMD vectors, syscalls, `lib/macros.aln` -> `docs/api-reference.md`
   - CLI options, runtime binary flags, daemon/XAO/deps/formatting/rendering -> `docs/cli-and-tooling.md`
   - Contracts, Lean 4 / `alien-verify` model fidelity, E-graph optimizer, capabilities, sandboxes, TCP auth -> `docs/verification-and-security.md`
   - Compiler passes, GC/symtab, extended benchmarks, Alien-S dialect updates, Known Issues & Open Work -> `docs/internals.md`
   - Portable AIR IR & backend design -> `docs/AIR.md`
+- **Verify Before Pushing Docs**:
+  - Test every new or modified `.aln` example and CLI flag against the live `build/alien*` binaries (never copy stale counts or guess argument order).
+  - Verify all relative Markdown links and `#anchor` fragments resolve with zero broken links.
+  - Keep counts (`COMPILER_MODULES`, tools, builtins, test phases, theorems) and Known Issues synced with `main` when fixes land.
+- **Source Code Docblocks (`.aln` files)**:
+  - Place a concise 1–2 line `;;` docblock directly above every top-level (and module-level) `def`, `def-`, `defun`, `defun-local`, and `defmacro` with no blank line between the docblock and the definition (so `alien-render` automatically carries it into rendered views).
+  - Explain briefly **why** the function exists (its role in the pass, pipeline, or invariant) and **what** it does (behavior, return contract, sentinel values, failure modes).
+  - **Do not repeat basic signatures** already visible on the definition line (never write "Takes x and y and returns bool" or restate parameter names/types).
+  - Keep docblocks factually grounded in the implementation, preserve existing section banners, and **never hand-edit generated regions** (`src/xa_rt_prims.aln` from `;; ==== BEGIN GENERATED` to EOF, or assembled `src/xa_compiler_all.aln`).
+- **Rendered Source Views (`src_rendered/`)**:
+  - Never hand-edit generated files under `src_rendered/`; regenerate changed sources incrementally via `make render-src` (`sh scripts/render-src.sh`) or `make all`.
+
 
