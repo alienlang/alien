@@ -7389,6 +7389,78 @@
   (let ((r (xa-air-lower-to-l-text "src_mod" src)))
     (if (xa-air-err-p r) (error (cdr r)) (cdr r))))
 
+;; Dump AIR-H, AIR-L, and AIR-lowered x86-64 MIR for external machine verification (alien-ir-verify --air).
+;; Format:
+;;   (xa-air-mir-dump <mode-str> <air-h-mod> <air-l-mod> ((<fn-lbl> <n-gc-slots> <tot-bytes> <noguard-p> <insts>) ...))
+(def xa-dump-air-mir-fns-loop (funcs fn-lbl-map data-map cmod acc)
+  (if (null funcs)
+    (xa-join-rev (cons ")" acc))
+    (let* ((afn (car funcs))
+           (res (xa-be-x64-compile-fn-opts afn fn-lbl-map data-map cmod nil t)))
+      (if (xa-air-err-p res)
+        (error (cdr res))
+        (let* ((payload (cdr res))
+               (ir-list (nth 0 payload))
+               (new-cmod (nth 1 payload))
+               (meta (nth 2 payload))
+               (n-gc-slots (nth 1 meta))
+               (tot-bytes (nth 2 meta))
+               (noguard-p (xa-air-v-has-attr-p (xa-air-fn-attrs afn) "noguard"))
+               (opt (xa-peephole-for-mod ir-list new-cmod))
+               (ninsts (xa-norm-insts opt))
+               (flbl (xa-be-x64-fn-lbl (xa-air-fn-name afn) fn-lbl-map))
+               (entry (xa-cat5
+                        (xa-cat5 "(" (xa-ir-sexp-esc flbl) " " (str n-gc-slots) " ")
+                        (str tot-bytes)
+                        (if noguard-p " t\n" " nil\n")
+                        (xa-ir-sexp-list ninsts)
+                        ")\n")))
+          (xa-dump-air-mir-fns-loop (cdr funcs) fn-lbl-map data-map new-cmod (cons entry acc)))))))
+
+(def xa-dump-air-mir-sexp-core (forms m4b-p o2) !jit
+  (let* ((cmod0 (if m4b-p
+                  (xa-air-prep-cmod-opts forms "all" t nil t o2 nil nil t)
+                  (xa-air-prep-cmod forms "all" nil nil t o2 nil nil)))
+         (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
+         (fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
+         (lr (xa-air-l-lower-mod-cmod-opts cmod0 top-fn (list "module" t nil)))
+         (hmod (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr)))
+         (hfuncs0 (xa-air-mod-funcs hmod))
+         (mod-data (xa-air-mod-data hmod))
+         (fn-lbl-map (xa-air-reg-lifted-lams-loop hfuncs0 fn-lbl-map0 0))
+         (cmod0b (xa-air-emit-lam-clos hfuncs0 fn-lbl-map top-fn cmod0))
+         (data-map (xa-air-build-data-map-loop mod-data (map)))
+         (lmod (xa-air-opt-compile-hmod nil hmod))
+         (sh (xa-air-print-mod hmod))
+         (sl (xa-air-print-mod lmod))
+         (smir (xa-dump-air-mir-fns-loop (xa-air-mod-funcs lmod) fn-lbl-map data-map cmod0b (cons "(\n" nil)))
+         (mode-str
+           (cond
+             (m4b-p (if o2 "\"air-m4b-o2\"" "\"air-m4b\""))
+             (o2 "\"air-o2\"")
+             (t "\"air\""))))
+    (xa-cat5
+      (xa-cat4 "(xa-air-mir-dump " mode-str "\n" sh)
+      "\n"
+      sl
+      "\n"
+      (cat smir ")\n"))))
+
+(def xa-dump-air-mir-to (forms out-path) (!fs-rw !jit)
+  (let* ((src (xa-dump-air-mir-sexp-core forms nil nil))
+         (_ (write-file out-path src)))
+    "OK"))
+
+(def xa-dump-air-mir-o2-to (forms out-path) (!fs-rw !jit)
+  (let* ((src (xa-dump-air-mir-sexp-core forms nil t))
+         (_ (write-file out-path src)))
+    "OK"))
+
+(def xa-dump-air-m4b-mir-to (forms out-path) (!fs-rw !jit)
+  (let* ((src (xa-dump-air-mir-sexp-core forms t nil))
+         (_ (write-file out-path src)))
+    "OK"))
+
 (def xa-air-compile-fns-loop (funcs fn-lbl-map data-map cmod fast-ra-p sst)
   (if (null funcs)
     (cons cmod sst)

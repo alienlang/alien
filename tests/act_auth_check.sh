@@ -12,9 +12,39 @@
 #     node-connect raise with the matching diagnostic and the connector never sends a frame to the unauthenticated peer.
 #   Cookie env: missing, 15-byte and 257-byte ALIEN_NODE_COOKIE are refused by node-listen and node-connect (16 and 256 work);
 #     an invalid ALIEN_NODE_BIND is refused.
-# Usage: sh tests/act_auth_check.sh [work-dir]    (loopback only; run from the repository root)
+# Usage: [BACKEND=elf|air-m4b|aarch64] sh tests/act_auth_check.sh [--backend elf|air-m4b|aarch64] [work-dir]
 set -eu
-W="${1:-build/act_auth_check}"; mkdir -p "$W"
+BACKEND="${BACKEND:-elf}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --backend)
+      [ "$#" -ge 2 ] || { echo "ERROR: --backend requires elf|air-m4b|aarch64" >&2; exit 2; }
+      BACKEND="$2"; shift 2 ;;
+    --backend=*) BACKEND="${1#--backend=}"; shift ;;
+    --) shift; break ;;
+    -*) echo "ERROR: unknown option '$1'" >&2; exit 2 ;;
+    *) break ;;
+  esac
+done
+RUN_PFX=""
+case "$BACKEND" in
+  elf) COMP_CALL="xa-compile-to-elf-packed" ;;
+  air-m4b) COMP_CALL="xa-compile-air-m4b-elf-packed" ;;
+  aarch64)
+    COMP_CALL="xa-compile-air-a64-to-elf-packed"
+    if command -v qemu-aarch64 >/dev/null 2>&1; then RUN_PFX="$(command -v qemu-aarch64)"
+    elif command -v qemu-aarch64-static >/dev/null 2>&1; then RUN_PFX="$(command -v qemu-aarch64-static)"
+    elif [ -n "${HOME:-}" ] && [ -x "$HOME/.local/bin/qemu-aarch64" ]; then RUN_PFX="$HOME/.local/bin/qemu-aarch64"
+    elif [ -n "${HOME:-}" ] && [ -x "$HOME/.local/bin/qemu-aarch64-static" ]; then RUN_PFX="$HOME/.local/bin/qemu-aarch64-static"
+    else echo "[SKIP] act_auth_check (aarch64): qemu-aarch64 not found"; exit 0
+    fi ;;
+  *) echo "ERROR: unknown BACKEND '$BACKEND' (expected elf, air-m4b, or aarch64)" >&2; exit 2 ;;
+esac
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "[SKIP] act_auth_check ($BACKEND): python3 not found"; exit 0
+fi
+if [ "$BACKEND" = elf ]; then W_DEF="build/act_auth_check"; else W_DEF="build/act_auth_check_$BACKEND"; fi
+W="${1:-$W_DEF}"; mkdir -p "$W"
 COMP="${COMPILER:-build/alien-compiler}"
 export ALIEN_NODE_COOKIE="${ALIEN_NODE_COOKIE:-0123456789abcdef0123456789abcdef}"
 cat > "$W/srv.aln" <<'AL'
@@ -136,7 +166,7 @@ sys.exit(bad)
 PY
 cat > "$W/cl_cases.py" <<'PY'
 import socket,hmac,hashlib,os,sys,subprocess,threading,time
-CL=sys.argv[1]; COOKIE=os.environ['ALIEN_NODE_COOKIE'].encode()
+CL=sys.argv[1]; RUNNER=[sys.argv[2]] if len(sys.argv)>2 and sys.argv[2] else []; COOKIE=os.environ['ALIEN_NODE_COOKIE'].encode()
 def mac(c,l,a,b): return hmac.new(c,l+a+b,hashlib.sha256).digest()
 bad=0
 def recvn(s,n):
@@ -163,7 +193,7 @@ def run(name,behave,want,want_rc_ok):
             c.close()
         finally: ls.close()
     t=threading.Thread(target=srv); t.start()
-    p=subprocess.run([CL,'--call','main','--args','(%d)'%port],capture_output=True,text=True,timeout=40)
+    p=subprocess.run(RUNNER+[CL,'--call','main','--args','(%d)'%port],capture_output=True,text=True,timeout=40)
     t.join()
     out=p.stdout+p.stderr
     okmsg=(want in out)
@@ -215,12 +245,12 @@ run('silent listener times out',silent,'timed out waiting',False)
 sys.exit(bad)
 PY
 fail=0
-"$COMP" --call xa-compile-to-elf-packed --aln-file-arg "$W/srv.aln" --out-elf "$W/srv" >/dev/null
-"$COMP" --call xa-compile-to-elf-packed --aln-file-arg "$W/cl.aln" --out-elf "$W/cl" >/dev/null
-"$COMP" --call xa-compile-to-elf-packed --aln-file-arg "$W/ln.aln" --out-elf "$W/ln" >/dev/null
+"$COMP" --call "$COMP_CALL" --aln-file-arg "$W/srv.aln" --out-elf "$W/srv" >/dev/null
+"$COMP" --call "$COMP_CALL" --aln-file-arg "$W/cl.aln" --out-elf "$W/cl" >/dev/null
+"$COMP" --call "$COMP_CALL" --aln-file-arg "$W/ln.aln" --out-elf "$W/ln" >/dev/null
 # --- listener side ---
 P=$((21000 + $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 15000))
-"$W/srv" --call main --args "($P)" > "$W/srv.out" 2>&1 &
+${RUN_PFX:+"$RUN_PFX"} "$W/srv" --call main --args "($P)" > "$W/srv.out" 2>&1 &
 SP=$!
 sleep 0.5
 python3 -I "$W/srv_cases.py" "$P" || fail=1
@@ -231,11 +261,11 @@ done
 if grep -q "^(got 666)" "$W/srv.out"; then echo "FAIL: a frame from a peer that failed the handshake was delivered"; fail=1; fi
 [ "$(grep -c '^(got' "$W/srv.out")" -eq 4 ] || { echo "FAIL: unexpected number of delivered messages ($(grep -c '^(got' "$W/srv.out"), want 4: 111 three times + 222)"; fail=1; }
 # --- connector side ---
-python3 -I "$W/cl_cases.py" "$W/cl" || fail=1
+python3 -I "$W/cl_cases.py" "$W/cl" "$RUN_PFX" || fail=1
 # --- cookie / bind env validation (no sockets are opened when the check fails) ---
 envchk() { # name cookie-or-UNSET binary want-substring want-ok
-  if [ "$2" = UNSET ]; then out=$(env -u ALIEN_NODE_COOKIE "$3" --call main --args "($PORTX)" 2>&1 || true)
-  else out=$(env ALIEN_NODE_COOKIE="$2" "$3" --call main --args "($PORTX)" 2>&1 || true); fi
+  if [ "$2" = UNSET ]; then out=$(env -u ALIEN_NODE_COOKIE ${RUN_PFX:+"$RUN_PFX"} "$3" --call main --args "($PORTX)" 2>&1 || true)
+  else out=$(env ALIEN_NODE_COOKIE="$2" ${RUN_PFX:+"$RUN_PFX"} "$3" --call main --args "($PORTX)" 2>&1 || true); fi
   case "$out" in *"$4"*) echo "ok: $1";; *) echo "FAIL: $1 (got: $(printf %s "$out" | head -c 160))"; fail=1;; esac
 }
 PORTX=$((21000 + $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 15000))
@@ -247,7 +277,7 @@ envchk "node-connect 257-byte cookie refused" "$c257" "$W/cl" "require env ALIEN
 envchk "node-listen 257-byte cookie refused" "$c257" "$W/ln" "require env ALIEN_NODE_COOKIE"
 envchk "node-listen 16-byte cookie accepted" "$c16" "$W/ln" "listening"
 envchk "node-listen 256-byte cookie accepted" "$c256" "$W/ln" "listening"
-out=$(ALIEN_NODE_BIND=999.1.1.1 "$W/ln" --call main --args "($PORTX)" 2>&1 || true)
+out=$(ALIEN_NODE_BIND=999.1.1.1 ${RUN_PFX:+"$RUN_PFX"} "$W/ln" --call main --args "($PORTX)" 2>&1 || true)
 case "$out" in *"ALIEN_NODE_BIND must be a dotted-quad"*) echo "ok: invalid ALIEN_NODE_BIND refused";; *) echo "FAIL: invalid ALIEN_NODE_BIND (got: $(printf %s "$out" | head -c 160))"; fail=1;; esac
-[ $fail -eq 0 ] && echo "act_auth_check: PASS"
+[ $fail -eq 0 ] && echo "act_auth_check ($BACKEND): PASS"
 exit $fail

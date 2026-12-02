@@ -151,7 +151,7 @@ deps() {
   for t in as ld objdump ldd python3 node gcc; do
     p="$(sys_path "$t")" && echo "  found    $t: $p" || echo "  MISSING  $t (dependent checks will [SKIP]; checked /usr/bin, /bin, /usr/local/bin, ~/.local/bin)"
   done
-  for t in rustc cargo lean make timeout; do
+  for t in rustc cargo lean make timeout qemu-aarch64; do
     if have "$t"; then echo "  found    $t: $(command -v "$t")"; else echo "  MISSING  $t (dependent checks will [SKIP])"; fi
   done
   missing_req=""
@@ -538,25 +538,37 @@ assemble_atomicity_check() {
 
 # cli_flags_check / tcp_wire_check: script-level regressions (CLI flag handling; TCP int-tag range + remote mailbox cap)
 cli_flags_check() { sh tests/t2_cli_flags.sh; }
-tcp_wire_check() {
-  if ! have python3; then echo "[SKIP] tcp-wire-and-mailbox-cap: python3 not found"; return 0; fi
+tcp_wire_check_be() {
+  _tw_be="$1"
+  if [ "$_tw_be" != aarch64 ] && ! have python3; then echo "[SKIP] tcp-wire-and-mailbox-cap ($_tw_be): python3 not found"; return 0; fi
   _tw=$(mktemp -d "${TMPDIR:-/tmp}/acttcp.XXXXXX") || return 1
-  sh tests/act_tcp_check.sh "$_tw"; _twrc=$?
+  BACKEND="$_tw_be" sh tests/act_tcp_check.sh "$_tw"; _twrc=$?
   rm -rf -- "$_tw"; return "$_twrc"
 }
+tcp_wire_check() { tcp_wire_check_be elf; }
+tcp_wire_check_m4b() { tcp_wire_check_be air-m4b; }
+tcp_wire_check_a64() { tcp_wire_check_be aarch64; }
 
-tcp_auth_check() {
-  if ! have python3; then echo "[SKIP] tcp-handshake-negative-auth: python3 not found"; return 0; fi
+tcp_auth_check_be() {
+  _ta_be="$1"
+  if [ "$_ta_be" != aarch64 ] && ! have python3; then echo "[SKIP] tcp-handshake-negative-auth ($_ta_be): python3 not found"; return 0; fi
   _ta=$(mktemp -d "${TMPDIR:-/tmp}/actauth.XXXXXX") || return 1
-  sh tests/act_auth_check.sh "$_ta"; _tarc=$?
+  BACKEND="$_ta_be" sh tests/act_auth_check.sh "$_ta"; _tarc=$?
   rm -rf -- "$_ta"; return "$_tarc"
 }
+tcp_auth_check() { tcp_auth_check_be elf; }
+tcp_auth_check_m4b() { tcp_auth_check_be air-m4b; }
+tcp_auth_check_a64() { tcp_auth_check_be aarch64; }
 
-actor_oom_check() {
+actor_oom_check_be() {
+  _ao_be="$1"
   _ao=$(mktemp -d "${TMPDIR:-/tmp}/actoom.XXXXXX") || return 1
-  sh tests/act2_oom_check.sh "$_ao"; _aorc=$?
+  BACKEND="$_ao_be" sh tests/act2_oom_check.sh "$_ao"; _aorc=$?
   rm -rf -- "$_ao"; return "$_aorc"
 }
+actor_oom_check() { actor_oom_check_be elf; }
+actor_oom_check_m4b() { actor_oom_check_be air-m4b; }
+actor_oom_check_a64() { actor_oom_check_be aarch64; }
 
 # alien_s_check: the Alien-S systems dialect (src/xa_ir_asm.aln xa-sys-*) lowers the ported runtime routines to the
 # byte-identical instruction lists of the old hand-written xa-asm (1:1 ports) or to a documented rewrite of them (SHA-256
@@ -663,11 +675,15 @@ air_m5b_selftest_check() {
 }
 
 # node_auth_check: a wrong cookie and a one-bit-flipped MAC must be rejected by the TCP handshake (bash + hmac-sha256 builtin).
-node_auth_check() {
+node_auth_check_be() {
+  _na_be="$1"
   _na=$(mktemp -d "${TMPDIR:-/tmp}/nodeauth.XXXXXX") || return 1
-  sh tests/node_auth_check.sh "$_na"; _narc=$?
+  BACKEND="$_na_be" sh tests/node_auth_check.sh "$_na"; _narc=$?
   rm -rf -- "$_na"; return "$_narc"
 }
+node_auth_check() { node_auth_check_be elf; }
+node_auth_check_m4b() { node_auth_check_be air-m4b; }
+node_auth_check_a64() { node_auth_check_be aarch64; }
 
 tls_layout_check() {
   _tl=$(mktemp -d "${TMPDIR:-/tmp}/tlschk.XXXXXX") || return 1
@@ -781,6 +797,32 @@ ex_remote_jit() {
   ALIEN_NODE_COOKIE="$(cookie)" build/ex_remote_jit --call demo --args '("build/alien-compiler")'
 }
 
+ex_remote_jit_m4b() {
+  build/alien --backend air-m4b --file examples/remote_jit_tcp.aln --out-elf build/ex_remote_jit_m4b || return 1
+  _rj_out="$(ALIEN_NODE_COOKIE="$(cookie)" build/ex_remote_jit_m4b --call demo --args '("build/alien-compiler")')" || return 1
+  printf '%s\n' "$_rj_out"
+  case "$_rj_out" in
+    "(remote-jit-ok #<pid:1.1> (shipped-ast 2000000000000000000000000000000 4))") ;;
+    *) echo "FAIL: remote_jit_tcp air-m4b unexpected output: $_rj_out"; return 1 ;;
+  esac
+  # Full air-m4b server-side x86-64 AIR JIT check (ready once W6 x86-64 AIR JIT merges):
+  if grep -q '(def xa-compile-air-x64-to-jit ' src/xa_comp_mod.aln 2>/dev/null; then
+    (
+      _rj_d="$(mktemp -d "${TMPDIR:-/tmp}/rjitm4b.XXXXXX")" || exit 1
+      trap 'rm -rf -- "$_rj_d"' EXIT
+      trap 'rm -rf -- "$_rj_d"; trap - EXIT; exit 1' HUP INT TERM
+      build/alien --backend air-m4b --file src/xa_compiler_all.aln --out-elf "$_rj_d/air_comp_m4b" >/dev/null || exit 1
+      _rj_out2="$(ALIEN_NODE_COOKIE="$(cookie)" build/ex_remote_jit_m4b --call demo --args "(\"$_rj_d/air_comp_m4b\")")" || exit 1
+      case "$_rj_out2" in
+        "(remote-jit-ok #<pid:1.1> (shipped-ast 2000000000000000000000000000000 4))") ;;
+        *) echo "FAIL: remote_jit_tcp air-m4b server JIT unexpected output: $_rj_out2"; exit 1 ;;
+      esac
+    ) || return 1
+  else
+    echo "[SKIP] example: remote_jit_tcp.aln (air-m4b server JIT): xa-compile-air-x64-to-jit not found"
+  fi
+}
+
 ex_tcp_actors() {
   build/alien --file examples/tcp_actors.aln --out-elf build/ex_tcp_actors &&
   ALIEN_NODE_COOKIE="$(cookie)" build/ex_tcp_actors --call demo
@@ -800,8 +842,14 @@ do_test_body() {
     wave_add "no-duplicate-toplevel-defs" -- dup_defs_check
     wave_add "cli-flag-handling" -- cli_flags_check
     wave_add "tcp-wire-and-mailbox-cap" -- tcp_wire_check
+    wave_add "tcp-wire-and-mailbox-cap (air-m4b)" -- tcp_wire_check_m4b
+    wave_add "tcp-wire-and-mailbox-cap (aarch64)" -- tcp_wire_check_a64
     wave_add "tcp-handshake-negative-auth" -- tcp_auth_check
+    wave_add "tcp-handshake-negative-auth (air-m4b)" -- tcp_auth_check_m4b
+    wave_add "tcp-handshake-negative-auth (aarch64)" -- tcp_auth_check_a64
     wave_add "actor-oom-isolation" -- actor_oom_check
+    wave_add "actor-oom-isolation (air-m4b)" -- actor_oom_check_m4b
+    wave_add "actor-oom-isolation (aarch64)" -- actor_oom_check_a64
     wave_add "tls-layout-sandbox" -- tls_layout_check
     wave_add "alien-s-selftest" -- alien_s_check
     wave_add "air-selftest" -- air_selftest_check
@@ -816,6 +864,8 @@ do_test_body() {
     wave_add "alien-s-lowered-native-vs-vm" -- alien_s_lowered_check
     wave_add "alien-s-gen-fresh-after-one-run" -- alien_s_gen_fresh_check
     wave_add "node-auth-negative" -- node_auth_check
+    wave_add "node-auth-negative (air-m4b)" -- node_auth_check_m4b
+    wave_add "node-auth-negative (aarch64)" -- node_auth_check_a64
     wave_add "assemble-atomicity" -- assemble_atomicity_check
     wave_add "stage0-map-vs-vm" -- stage0_map_check
     wave_add "stage0_vm --self-test" -- stage0_vm_selftest
@@ -833,8 +883,14 @@ do_test_body() {
     run "no-duplicate-toplevel-defs" dup_defs_check
     run "cli-flag-handling" cli_flags_check
     run "tcp-wire-and-mailbox-cap" tcp_wire_check
+    run "tcp-wire-and-mailbox-cap (air-m4b)" tcp_wire_check_m4b
+    run "tcp-wire-and-mailbox-cap (aarch64)" tcp_wire_check_a64
     run "tcp-handshake-negative-auth" tcp_auth_check
+    run "tcp-handshake-negative-auth (air-m4b)" tcp_auth_check_m4b
+    run "tcp-handshake-negative-auth (aarch64)" tcp_auth_check_a64
     run "actor-oom-isolation" actor_oom_check
+    run "actor-oom-isolation (air-m4b)" actor_oom_check_m4b
+    run "actor-oom-isolation (aarch64)" actor_oom_check_a64
     run "tls-layout-sandbox" tls_layout_check
     run "alien-s-selftest" alien_s_check
     run "air-selftest" air_selftest_check
@@ -849,6 +905,8 @@ do_test_body() {
     run "alien-s-lowered-native-vs-vm" alien_s_lowered_check
     run "alien-s-gen-fresh-after-one-run" alien_s_gen_fresh_check
     run "node-auth-negative" node_auth_check
+    run "node-auth-negative (air-m4b)" node_auth_check_m4b
+    run "node-auth-negative (aarch64)" node_auth_check_a64
     run "assemble-atomicity" assemble_atomicity_check
     run "stage0-map-vs-vm" stage0_map_check
     run "stage0_vm --self-test" stage0_vm_selftest
@@ -897,6 +955,7 @@ do_examples_body() {
   run "example: macros_demo.aln" build/alien --lib-dir lib --file examples/macros_demo.aln --run demo
   run "example: multicore_actors.aln" build/alien --file examples/multicore_actors.aln --run demo
   run "example: remote_jit_tcp.aln" ex_remote_jit
+  run "example: remote_jit_tcp.aln (air-m4b)" ex_remote_jit_m4b
   run "example: tcp_actors.aln" ex_tcp_actors
 }
 

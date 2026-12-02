@@ -19,9 +19,43 @@
 #      cap plus the shared 32 MiB small-connection pool keeps max RSS under 340 MiB (stated bound 288 MiB + runtime); the
 #      refused/closed late connections are expected.
 #   Scenarios 5..8 run in the background alongside 1..4 (their servers/clients use their own ports).
-# Usage: sh tests/act_tcp_check.sh [work-dir]    (loopback, random high ports; run from the repository root)
+# Usage: [BACKEND=elf|air-m4b|aarch64] sh tests/act_tcp_check.sh [--backend elf|air-m4b|aarch64] [work-dir]
 set -eu
-W="${1:-build/act_tcp_check}"; mkdir -p "$W"
+BACKEND="${BACKEND:-elf}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --backend)
+      [ "$#" -ge 2 ] || { echo "ERROR: --backend requires elf|air-m4b|aarch64" >&2; exit 2; }
+      BACKEND="$2"; shift 2 ;;
+    --backend=*) BACKEND="${1#--backend=}"; shift ;;
+    --) shift; break ;;
+    -*) echo "ERROR: unknown option '$1'" >&2; exit 2 ;;
+    *) break ;;
+  esac
+done
+RUN_PFX=""
+FLOOD_RSS_MAX=80000
+STALE_RSS_MAX=348160
+case "$BACKEND" in
+  elf) COMP_CALL="xa-compile-to-elf-packed" ;;
+  air-m4b) COMP_CALL="xa-compile-air-m4b-elf-packed" ;;
+  aarch64)
+    COMP_CALL="xa-compile-air-a64-to-elf-packed"
+    if command -v qemu-aarch64 >/dev/null 2>&1; then RUN_PFX="$(command -v qemu-aarch64)"
+    elif command -v qemu-aarch64-static >/dev/null 2>&1; then RUN_PFX="$(command -v qemu-aarch64-static)"
+    elif [ -n "${HOME:-}" ] && [ -x "$HOME/.local/bin/qemu-aarch64" ]; then RUN_PFX="$HOME/.local/bin/qemu-aarch64"
+    elif [ -n "${HOME:-}" ] && [ -x "$HOME/.local/bin/qemu-aarch64-static" ]; then RUN_PFX="$HOME/.local/bin/qemu-aarch64-static"
+    else echo "[SKIP] act_tcp_check (aarch64): qemu-aarch64 not found"; exit 0
+    fi
+    FLOOD_RSS_MAX=160000
+    STALE_RSS_MAX=430080 ;;
+  *) echo "ERROR: unknown BACKEND '$BACKEND' (expected elf, air-m4b, or aarch64)" >&2; exit 2 ;;
+esac
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "[SKIP] act_tcp_check ($BACKEND): python3 not found"; exit 0
+fi
+if [ "$BACKEND" = elf ]; then W_DEF="build/act_tcp_check"; else W_DEF="build/act_tcp_check_$BACKEND"; fi
+W="${1:-$W_DEF}"; mkdir -p "$W"
 COMP="${COMPILER:-build/alien-compiler}"
 export ALIEN_NODE_COOKIE="${ALIEN_NODE_COOKIE:-0123456789abcdef0123456789abcdef}"
 cat > "$W/srv.aln" <<'AL'
@@ -79,8 +113,8 @@ try:
     for k in range(3000): s.sendall(one*1000); n+=1000
 except Exception as e: print('send stopped after',n,'frames:',e)
 PY
-"$COMP" --call xa-compile-to-elf-packed --aln-file-arg "$W/srv.aln" --out-elf "$W/srv" >/dev/null
-"$COMP" --call xa-compile-to-elf-packed --aln-file-arg "$W/slow.aln" --out-elf "$W/slow" >/dev/null
+"$COMP" --call "$COMP_CALL" --aln-file-arg "$W/srv.aln" --out-elf "$W/srv" >/dev/null
+"$COMP" --call "$COMP_CALL" --aln-file-arg "$W/slow.aln" --out-elf "$W/slow" >/dev/null
 fail=0
 # --- 5..7 (started now, collected at the end): slot generations, fair outer cap, abandoned blocked readers ---
 cat > "$W/hol2.aln" <<'AL'
@@ -168,18 +202,18 @@ for i in range(2000):
     time.sleep(0.003); s.close()
 print('accepted',ok)
 PY
-"$COMP" --call xa-compile-to-elf-packed --aln-file-arg "$W/stale.aln" --out-elf "$W/stale" >/dev/null
-"$COMP" --call xa-compile-to-elf-packed --aln-file-arg "$W/hol2.aln" --out-elf "$W/hol2" >/dev/null
-"$COMP" --call xa-compile-to-elf-packed --aln-file-arg "$W/long.aln" --out-elf "$W/long" >/dev/null
+"$COMP" --call "$COMP_CALL" --aln-file-arg "$W/stale.aln" --out-elf "$W/stale" >/dev/null
+"$COMP" --call "$COMP_CALL" --aln-file-arg "$W/hol2.aln" --out-elf "$W/hol2" >/dev/null
+"$COMP" --call "$COMP_CALL" --aln-file-arg "$W/long.aln" --out-elf "$W/long" >/dev/null
 PA=$((21000 + $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 5000)); PB=$((PA + 5000)); PC=$((PA + 10000))
-"$W/hol2" --call main --args "($PA)" > "$W/slot0.out" 2>&1 &
+${RUN_PFX:+"$RUN_PFX"} "$W/hol2" --call main --args "($PA)" > "$W/slot0.out" 2>&1 &
 SPA=$!
-"$W/hol2" --call main --args "($PB)" > "$W/outer.out" 2>&1 &
+${RUN_PFX:+"$RUN_PFX"} "$W/hol2" --call main --args "($PB)" > "$W/outer.out" 2>&1 &
 SPB=$!
-"$W/long" --call main --args "($PC)" > "$W/long.out" 2>&1 &
+${RUN_PFX:+"$RUN_PFX"} "$W/long" --call main --args "($PC)" > "$W/long.out" 2>&1 &
 SPC=$!
 PD=$((PA + 3000))
-/usr/bin/time -v "$W/stale" --call main --args "($PD)" > "$W/stale.out" 2>&1 &
+/usr/bin/time -v ${RUN_PFX:+"$RUN_PFX"} "$W/stale" --call main --args "($PD)" > "$W/stale.out" 2>&1 &
 SPD=$!
 sleep 0.7
 ( python3 -I "$W/stale.py" "$PD" "$W" > "$W/stale.cl" 2>&1 || true ) &
@@ -191,7 +225,7 @@ CLB=$!
 ( python3 -I "$W/aband.py" "$PC" "$W" "$SPC" > "$W/aband.cl" 2>&1 || true ) &
 CLC=$!
 P=$((21000 + $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 15000))
-"$W/srv" --call main --args "($P)" > "$W/srv.out" 2>&1 &
+${RUN_PFX:+"$RUN_PFX"} "$W/srv" --call main --args "($P)" > "$W/srv.out" 2>&1 &
 SP=$!
 sleep 0.5
 python3 -I "$W/ints.py" "$P" "$W" 5 -7 1152921504606846975 -1152921504606846976 \
@@ -205,14 +239,14 @@ for v in 1152921504606846976 -1152921504606846977 4611686018427387904 9223372036
   grep -q "(got (ok \. [-0-9]*))" "$W/srv.out" && [ "$(grep -c '^(got' "$W/srv.out")" -ne 4 ] && { echo "FAIL: extra message delivered"; fail=1; }
 done
 P=$((21000 + $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 15000))
-/usr/bin/time -v "$W/slow" --call main --args "($P)" > "$W/slow.out" 2>&1 &
+/usr/bin/time -v ${RUN_PFX:+"$RUN_PFX"} "$W/slow" --call main --args "($P)" > "$W/slow.out" 2>&1 &
 SP=$!
 sleep 0.5
 python3 -I "$W/flood.py" "$P" "$W" || true
 wait $SP || true
 rss=$(sed -n 's/.*Maximum resident set size (kbytes): //p' "$W/slow.out")
-echo "flooded listener max RSS: ${rss} KiB"
-[ "${rss:-999999999}" -lt 80000 ] || { echo "FAIL: listener RSS not bounded by the remote backpressure cap"; fail=1; }
+echo "flooded listener max RSS ($BACKEND): ${rss} KiB"
+[ "${rss:-999999999}" -lt "$FLOOD_RSS_MAX" ] || { echo "FAIL: listener RSS not bounded by the remote backpressure cap"; fail=1; }
 # --- 3. head-of-line blocking: connection 1 floods the busy main actor (never receives), connection 2 sends 2 MiB to actor B ---
 cat > "$W/hol.aln" <<'AL'
 (def spin ((until i64)) !io (if (> (sys-time-ns) until) 0 (spin until)))
@@ -235,9 +269,9 @@ s2=hs(port)
 s2.sendall(fr((1<<32)|2,b'\x03'+struct.pack('<I',2<<20)+b'z'*(2<<20)))
 time.sleep(3)
 PY
-"$COMP" --call xa-compile-to-elf-packed --aln-file-arg "$W/hol.aln" --out-elf "$W/hol" >/dev/null
+"$COMP" --call "$COMP_CALL" --aln-file-arg "$W/hol.aln" --out-elf "$W/hol" >/dev/null
 P=$((21000 + $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 15000))
-"$W/hol" --call main --args "($P)" > "$W/hol.out" 2>&1 &
+${RUN_PFX:+"$RUN_PFX"} "$W/hol" --call main --args "($P)" > "$W/hol.out" 2>&1 &
 SP=$!
 sleep 0.5
 python3 -I "$W/hol.py" "$P" "$W" > "$W/hol.cl" 2>&1 || true
@@ -270,9 +304,9 @@ time.sleep(0.3)
 ts.append(threading.Thread(target=run,args=((1<<32)|2,100))); ts[-1].start()
 for t in ts: t.join()
 PY
-"$COMP" --call xa-compile-to-elf-packed --aln-file-arg "$W/leak.aln" --out-elf "$W/leak" >/dev/null
+"$COMP" --call "$COMP_CALL" --aln-file-arg "$W/leak.aln" --out-elf "$W/leak" >/dev/null
 P=$((21000 + $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 15000))
-"$W/leak" --call main --args "($P)" > "$W/leak.out" 2>&1 &
+${RUN_PFX:+"$RUN_PFX"} "$W/leak" --call main --args "($P)" > "$W/leak.out" 2>&1 &
 SP=$!
 sleep 0.5
 python3 -I "$W/leak.py" "$P" "$W" > "$W/leak.cl" 2>&1 || true
@@ -289,7 +323,7 @@ grep -q "^handshake after timeout: OK\$" "$W/aband.cl" || { echo "FAIL: abandone
 at=$(sed -n 's/^threads after 35s //p' "$W/aband.cl")
 [ "${at:-9999}" -lt 30 ] || { echo "FAIL: abandoned reader threads not released ($at left)"; fail=1; }
 srss=$(sed -n 's/.*Maximum resident set size (kbytes): //p' "$W/stale.out")
-echo "stale-orphan listener max RSS: ${srss} KiB"
-[ "${srss:-999999999}" -lt 348160 ] || { echo "FAIL: orphaned remote bytes not hard-bounded (RSS ${srss} KiB, $(cat "$W/stale.cl" 2>/dev/null))"; fail=1; }
-[ $fail -eq 0 ] && echo "act_tcp_check: PASS"
+echo "stale-orphan listener max RSS ($BACKEND): ${srss} KiB"
+[ "${srss:-999999999}" -lt "$STALE_RSS_MAX" ] || { echo "FAIL: orphaned remote bytes not hard-bounded (RSS ${srss} KiB, $(cat "$W/stale.cl" 2>/dev/null))"; fail=1; }
+[ $fail -eq 0 ] && echo "act_tcp_check ($BACKEND): PASS"
 exit $fail
