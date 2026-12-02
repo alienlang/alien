@@ -2854,6 +2854,8 @@
     (mov-rm 10 10 15)
     (jmp "rt_sj_sum")
     (label "rt_sj_chk")
+    (cmp-ri 10 7)
+    (jcc "ne" "rt_err_pair")
     (cmp-ri 9 0)
     (jcc "ne" "rt_sj_chk1")
     (mov-rrip 0 "rt_val_empty_str")
