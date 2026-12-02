@@ -362,7 +362,10 @@ render_one_job() {
     _cur_tmp=""
 
     # Clean up any in-flight temp file if interrupted.
-    trap '[ -z "$_cur_tmp" ] || rm -f -- "$_cur_tmp"' EXIT INT TERM HUP
+    trap '[ -z "$_cur_tmp" ] || rm -f -- "$_cur_tmp"' EXIT
+    trap '[ -z "$_cur_tmp" ] || rm -f -- "$_cur_tmp"; exit 130' INT
+    trap '[ -z "$_cur_tmp" ] || rm -f -- "$_cur_tmp"; exit 143' TERM
+    trap '[ -z "$_cur_tmp" ] || rm -f -- "$_cur_tmp"; exit 129' HUP
 
     for _jlang in $LANGS_CANON; do
         set_lang_info "$_jlang"
@@ -377,7 +380,7 @@ render_one_job() {
             break
         fi
 
-        _jtmp=$(mktemp "$_jdir/.tmp.render.XXXXXX") || {
+        _jtmp=$(mktemp -- "$_jdir/.tmp.render.XXXXXX") || {
             printf 'mktemp failed in %s\n' "$_jdir" > "$RUN_TMP/err.${_jid}"
             _jfail=1
             break
@@ -408,7 +411,7 @@ render_one_job() {
     done
 
     if [ "$_jfail" -eq 0 ]; then
-        _stmp=$(mktemp "$STAMP_DIR/.tmp.stamp.XXXXXX") || {
+        _stmp=$(mktemp -- "$STAMP_DIR/.tmp.stamp.XXXXXX") || {
             printf 'mktemp failed in %s\n' "$STAMP_DIR" > "$RUN_TMP/err.${_jid}"
             printf '1\n' > "$RUN_TMP/rc.${_jid}"
             trap - EXIT INT TERM HUP
@@ -459,7 +462,7 @@ if [ "$NEED_COUNT" -gt 0 ]; then
     fi
 
     if [ "$_nworkers" -eq 1 ]; then
-        worker_loop || FAILED=1
+        ( worker_loop ) || FAILED=1
     else
         _w=1
         while [ "$_w" -le "$_nworkers" ]; do
