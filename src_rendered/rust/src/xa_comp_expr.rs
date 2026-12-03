@@ -482,7 +482,8 @@ pub fn xa_cg_atom_pure_p(expr: Val, ctx: Val) -> Val {
     } else if stringp(expr) {
         true
     } else if symbolp(expr) {
-        (xa_avl_get(expr.to_string(), xa_fnctx_xfcmut(ctx))).is_none()
+        let sname = expr.to_string();
+        ((xa_avl_get(sname, xa_fnctx_xfcmut(ctx))).is_none() && (xa_avl_get(sname, xa_fnctx_xfcboxed(ctx))).is_none())
     } else if (pairp(expr) && symbolp(head(expr)) && (head(expr).to_string() == "quote")) {
         true
     } else {
@@ -518,7 +519,7 @@ pub fn xa_cg_pair_args(e1: Val, e2: Val, ctx: Val, mod_: Val) -> Val {
 /// Evaluate a two-argument pair directly into rax (0) and rsi (6) for binary ALU operations without mov-rr 0 7 trampolines.
 pub fn xa_cg_pair_args_alu(e1: Val, e2: Val, ctx: Val, mod_: Val) -> Val {
     if al_truthy(xa_atom_in_p(e2, ctx)) {
-        if al_truthy(xa_atom_p(e1)) {
+        if al_truthy(xa_atom_in_p(e1, ctx)) {
             let __th_1 = mod_;
             let __th_2 = xa_emit_atom_into(e1, 0, ctx, __th_1);
             let __th_3 = xa_emit_atom_into(e2, 6, ctx, __th_2);

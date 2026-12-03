@@ -346,7 +346,9 @@
     ((numberp expr) t)
     ((stringp expr) t)
     ((symbolp expr)
-     (null (xa-avl-get (str expr) (xa-fnctx-xfcmut ctx))))
+     (let ((sname (str expr)))
+       (and (null (xa-avl-get sname (xa-fnctx-xfcmut ctx)))
+            (null (xa-avl-get sname (xa-fnctx-xfcboxed ctx))))))
     ((and (pairp expr) (symbolp (car expr)) (equal (str (car expr)) "quote")) t)
     (t nil)))
 
@@ -380,7 +382,7 @@
 (def xa-cg-pair-args-alu (e1 e2 ctx mod)
   (cond
     ((xa-atom-in-p e2 ctx)
-     (if (xa-atom-p e1)
+     (if (xa-atom-in-p e1 ctx)
        (->> mod
          (xa-emit-atom-into e1 0 ctx)
          (xa-emit-atom-into e2 6 ctx)
