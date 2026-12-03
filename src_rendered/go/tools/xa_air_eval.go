@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 385 fns, 0 structs | 17 effectful]
+// [Alien pure view (go) | 387 fns, 0 structs | 18 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4984,6 +4984,35 @@ func xaireReqFixnum(v any, dgen XaaeGenSet, opname string) any {
 	}
 }
 
+// Evaluate string-find with the same index boundaries as the native runtime.
+func xaireRtStringFind(vals XaaeAnyList, dgen XaaeGenSet) (any, any) {
+	if (!(xaireListLen(vals) == 3)) {
+		return nil, []any{alSym("trap"), "arity", "rt_b_string_find expects 3 args"}
+	} else {
+		okh, hay := xaireDeref(nth(0, vals), dgen)
+		if (okh == nil) {
+			return nil, hay
+		} else {
+			okn, needle := xaireDeref(nth(1, vals), dgen)
+			if (okn == nil) {
+				return nil, needle
+			} else if (!(stringp(hay) && stringp(needle))) {
+				return nil, []any{alSym("trap"), "type", "rt_b_string_find expects strings"}
+			} else {
+				oki, start := xaireReqFixnum(nth(2, vals), dgen, "rt_b_string_find")
+				if (oki == nil) {
+					return nil, start
+				} else if (start > alLen(hay)) {
+					return true, []any{-1}
+				} else {
+					from := func() any { if (start < 0) { return 0 }; return start }()
+					return true, []any{stringFind(hay, needle, from)}
+				}
+			}
+		}
+	}
+}
+
 // Wraps a negative string index by adding length and clamps the result into [0, slen] for `rt_b_substring`.
 func xaireClampStrIdx(idx int64, slen int64) int64 {
 	i1 := func() any { if (idx < 0) { return (idx + slen) }; return idx }()
@@ -5327,6 +5356,8 @@ func xaireCallRt(rname string, vals XaaeAnyList, st XaaeAnyList) any {
 		} else {
 			return alValues(nil, []any{alSym("trap"), "arity", "rt_b_string_length expects 1 arg"})
 		}
+	} else if alEqual(rname, "rt_b_string_find") {
+		return xaireRtStringFind(vals, dgen)
 	} else if alEqual(rname, "rt_b_char_code_at") {
 		if (xaireListLen(vals) == 2) {
 			okd, dv := xaireDeref(nth(0, vals), dgen)
@@ -8000,6 +8031,8 @@ func xaireCallBuiltinVals(bname string, vals XaaeAnyList, st XaaeAnyList) any {
 		return xaireCallRt("rt_b_vec_set", vals, st)
 	} else if alEqual(bname, "string-length") {
 		return xaireCallRt("rt_b_string_length", vals, st)
+	} else if alEqual(bname, "string-find") {
+		return xaireCallRt("rt_b_string_find", vals, st)
 	} else if alEqual(bname, "string-ref") {
 		return xaireCallRt("rt_b_string_ref", vals, st)
 	} else if alEqual(bname, "char-code") {
@@ -11005,9 +11038,28 @@ func xaireUsageErr(msg string) int64 {
 	return 2
 }
 
-// Exported CLI entrypoint (`!io !fs-ro`) dispatching `--help`, `--self-test`, or module
-// execution with `--expect-trap` exit-code matching.
-// !caps: (!io !fs-ro)
+// Read an AIR module from a regular file, mapping stat/read failures to a CLI diagnostic.
+// !caps: (!fs-ro !try)
+func xaireReadCliFile(fp string) XaaeParseRes {
+	r := xaTry(func() any {
+	st := sysStat(fp)
+	if (st == nil) {
+		return xaireErr(alCat("file not found: ", fp))
+	} else if (!((nth(2, st) & 61440) == 32768)) {
+		return xaireErr(alCat("not a regular file: ", fp))
+	} else {
+		return xaireOk(readFile(fp))
+	}
+})
+	if alEq(alAt(r, 0), alSym("ok")) {
+		return alAt(r, 1)
+	} else {
+		return xaireErr(alCat("could not read file: ", fp, ": ", alStr(alAt(r, 1))))
+	}
+}
+
+// Exported CLI entrypoint dispatching --help, --self-test, or a module run with --expect-trap.
+// !caps: (!io !fs-ro !try)
 func xaCliMain() int64 {
 	pres := xaireParseCli(alTail(sysArgv()), xaireDefaultCfg())
 	if (alHead(pres) == nil) {
@@ -11023,18 +11075,7 @@ func xaCliMain() int64 {
 		} else if ((!(alGet(cfg, "file") == nil)) && (!(alGet(cfg, "eval") == nil))) {
 			return xaireUsageErr("cannot specify both --file and --eval")
 		} else {
-			srcRes := func() any {
-	if (!(alGet(cfg, "eval") == nil)) {
-		return xaireOk(alGet(cfg, "eval"))
-	} else {
-		fp := alGet(cfg, "file")
-		if (sysStat(fp) == nil) {
-			return xaireErr(alCat("file not found: ", fp))
-		} else {
-			return xaireOk(readFile(fp))
-		}
-	}
-}()
+			srcRes := func() any { if (!(alGet(cfg, "eval") == nil)) { return xaireOk(alGet(cfg, "eval")) }; return xaireReadCliFile(alGet(cfg, "file")) }()
 			if alTruthy(xaireErrP(srcRes)) {
 				printErr(alCat("xa_air_eval: error: ", alTail(srcRes)))
 				return 1

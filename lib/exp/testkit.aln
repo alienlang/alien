@@ -381,28 +381,34 @@
             (collect-explicit-skips (cdr lines) (cons norm acc)))
           (collect-explicit-skips (cdr lines) acc)))))
 
-  ;; Synthesize `[SKIP] elf_vs_gas cross-check: ...` lines from `elf_vs_gas=SKIPPED(...)` occurrences.
-  (def- collect-gas-skips-loop ((text str) (pos i64) (n i64) (acc StrList)) -> StrList
+  ;; Recognizes the explicit encoder skip that the legacy summary repeats, without dropping unrelated skips.
+  (def- detailed-gas-skip-p ((reason str) (explicit StrList)) -> bool
+    (or (not (null (member (cat "[SKIP] encoder ELF64-vs-GAS cross-check: " reason) explicit)))
+        (not (null (member (cat "[SKIP] encoder ELF64-vs-objdump (and GAS) cross-check: " reason) explicit)))))
+
+  ;; Synthesizes missing GAS skip lines from legacy summaries; detailed encoder messages take precedence.
+  (def- collect-gas-skips-loop ((text str) (pos i64) (explicit StrList) (acc StrList)) -> StrList
     (let ((hit (string-find text "elf_vs_gas=SKIPPED(" pos)))
       (if (fx< hit 0)
-        (reverse acc)
+        acc
         (let* ((inner-start (fx+ hit 19))
                (close (bytes-find-byte text inner-start 41)))
           (if (fx< close 0)
-            (reverse acc)
-            (let ((msg (cat "[SKIP] elf_vs_gas cross-check: " (sub text inner-start close))))
-              (collect-gas-skips-loop text (fx+ close 1) n (cons msg acc))))))))
+            acc
+            (let* ((reason (sub text inner-start close))
+                   (next (if (detailed-gas-skip-p reason explicit)
+                           acc
+                           (cons (cat "[SKIP] elf_vs_gas cross-check: " reason) acc))))
+              (collect-gas-skips-loop text (fx+ close 1) explicit next)))))))
 
-  ;; Extract sorted, unique, normalized `[SKIP]` lines from test output, matching tools/xa_run_tests.aln; raises on a
-  ;; non-string (e.g. a whole exec result vector) instead of silently reporting "no skips".
+  ;; Extracts sorted, unique skips, combining explicit lines and legacy GAS summaries without double counting.
+  ;; Raises on a non-string (e.g. a whole exec result vector) instead of silently reporting "no skips".
   (def skip-scan (text) -> StrList
     (if (not (stringp text))
       (error "exp.testkit/skip-scan: text must be a string (pass the captured output, not the result vector)")
       (let* ((lines (split-lines-loop text 0 (len text) nil))
              (explicit (collect-explicit-skips lines nil)))
-        (if (not (null explicit))
-          (sort-uniq-strs explicit)
-          (sort-uniq-strs (collect-gas-skips-loop text 0 (len text) nil))))))
+        (sort-uniq-strs (collect-gas-skips-loop text 0 explicit explicit)))))
 
   ;; Test whether byte c belongs to the tool-name character class `[A-Za-z0-9_/.-]`.
   (def- tool-char-p ((c i64)) -> bool
@@ -463,12 +469,18 @@
       (vec nil label (cat label ": expected output containing " (format-sexp needle)
                           ", got " (if (stringp haystack) (format-sexp (trunc-str haystack 160)) (format-sexp haystack))))))
 
-  ;; Assert a process result vector #(rc out err ...), list (rc out err), or int rc equals expected-rc.
+  ;; Extracts a numeric status from a process record with stdout and stderr, or from a bare status.
+  (def- process-status (res)
+    (cond
+      ((vecp res)
+       (if (fx>= (vec-len res) 3) (vec-ref res 0) nil))
+      ((pairp res)
+       (if (and (pairp (cdr res)) (pairp (cddr res)) (null (cdr (cddr res)))) (car res) nil))
+      (t res)))
+
+  ;; Asserts an integer exit status from a result vector #(rc out err ...), list (rc out err), or bare integer.
   (def expect-rc ((label str) res expected-rc) -> CheckRes
-    (let* ((rc (cond
-                 ((vecp res) (vec-get-or res 0 nil))
-                 ((pairp res) (car res))
-                 (t res)))
+    (let* ((rc (process-status res))
            (out (cond
                   ((vecp res) (vec-get-or res 1 ""))
                   ((and (pairp res) (pairp (cdr res))) (cadr res))
@@ -477,13 +489,18 @@
                   ((vecp res) (vec-get-or res 2 ""))
                   ((and (pairp res) (pairp (cdr res)) (pairp (cdr (cdr res)))) (nth 2 res))
                   (t ""))))
-      (if (equal rc expected-rc)
-        (vec t label "")
-        (vec nil label (cat label ": expected rc=" (str expected-rc)
-                            ", got rc=" (str rc)
-                            (if (and (stringp err) (fx> (len err) 0))
-                              (cat " stderr=" (trunc-str err 160))
-                              "")
-                            (if (and (stringp out) (fx> (len out) 0))
-                              (cat " stdout=" (trunc-str out 120))
-                              "")))))))
+      (cond
+        ((not (numberp expected-rc))
+         (vec nil label (cat label ": expected an integer exit status, got " (format-sexp expected-rc))))
+        ((not (numberp rc))
+         (vec nil label (cat label ": result is missing an integer exit status")))
+        ((equal rc expected-rc) (vec t label ""))
+        (t
+         (vec nil label (cat label ": expected rc=" (str expected-rc)
+                             ", got rc=" (str rc)
+                             (if (and (stringp err) (fx> (len err) 0))
+                               (cat " stderr=" (trunc-str err 160))
+                               "")
+                             (if (and (stringp out) (fx> (len out) 0))
+                               (cat " stdout=" (trunc-str out 120))
+                               ""))))))))

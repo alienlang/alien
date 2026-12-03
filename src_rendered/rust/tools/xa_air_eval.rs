@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 385 fns, 0 structs | 17 effectful]
+// [Alien pure view (rust) | 387 fns, 0 structs | 18 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -4601,6 +4601,35 @@ pub fn xaire_req_fixnum(v: Val, dgen: XaaeGenSet, opname: String) -> Val {
     }
 }
 
+/// Evaluate string-find with the same index boundaries as the native runtime.
+pub fn xaire_rt_string_find(vals: XaaeAnyList, dgen: XaaeGenSet) -> Val {
+    if (!(xaire_list_len(vals) == 3)) {
+        (None, vec![sym("trap"), "arity", "rt_b_string_find expects 3 args"])
+    } else {
+        let (okh, hay) = xaire_deref(nth(0, vals), dgen);
+        if okh.is_none() {
+            (None, hay)
+        } else {
+            let (okn, needle) = xaire_deref(nth(1, vals), dgen);
+            if okn.is_none() {
+                (None, needle)
+            } else if (!(stringp(hay) && stringp(needle))) {
+                (None, vec![sym("trap"), "type", "rt_b_string_find expects strings"])
+            } else {
+                let (oki, start) = xaire_req_fixnum(nth(2, vals), dgen, "rt_b_string_find");
+                if oki.is_none() {
+                    (None, start)
+                } else if (start > hay.len()) {
+                    (true, vec![-1])
+                } else {
+                    let from = (if (start < 0) { 0 } else { start });
+                    (true, vec![string_find(hay, needle, from)])
+                }
+            }
+        }
+    }
+}
+
 /// Wraps a negative string index by adding length and clamps the result into [0, slen] for `rt_b_substring`.
 pub fn xaire_clamp_str_idx(idx: i64, slen: i64) -> i64 {
     let i1 = (if (idx < 0) { (idx + slen) } else { idx });
@@ -4926,6 +4955,8 @@ pub fn xaire_call_rt(rname: String, vals: XaaeAnyList, st: XaaeAnyList) -> Val {
         } else {
             (None, vec![sym("trap"), "arity", "rt_b_string_length expects 1 arg"])
         }
+    } else if (rname == "rt_b_string_find") {
+        xaire_rt_string_find(vals, dgen)
     } else if (rname == "rt_b_char_code_at") {
         if (xaire_list_len(vals) == 2) {
             let (okd, dv) = xaire_deref(nth(0, vals), dgen);
@@ -7381,6 +7412,8 @@ pub fn xaire_call_builtin_vals(bname: String, vals: XaaeAnyList, st: XaaeAnyList
         xaire_call_rt("rt_b_vec_set", vals, st)
     } else if (bname == "string-length") {
         xaire_call_rt("rt_b_string_length", vals, st)
+    } else if (bname == "string-find") {
+        xaire_call_rt("rt_b_string_find", vals, st)
     } else if (bname == "string-ref") {
         xaire_call_rt("rt_b_string_ref", vals, st)
     } else if (bname == "char-code") {
@@ -10248,9 +10281,28 @@ pub fn xaire_usage_err(msg: String) -> i64 {
     2
 }
 
-/// Exported CLI entrypoint (`!io !fs-ro`) dispatching `--help`, `--self-test`, or module
-/// execution with `--expect-trap` exit-code matching.
-// !caps: (!io !fs-ro)
+/// Read an AIR module from a regular file, mapping stat/read failures to a CLI diagnostic.
+// !caps: (!fs-ro !try)
+pub fn xaire_read_cli_file(fp: String) -> XaaeParseRes {
+    let r = xa_try((|| {
+    let st = sys_stat(fp);
+    if st.is_none() {
+        xaire_err(concat("file not found: ", fp))
+    } else if (!((nth(2, st) & 61440) == 32768)) {
+        xaire_err(concat("not a regular file: ", fp))
+    } else {
+        xaire_ok(read_file(fp))
+    }
+}));
+    if al_eq(al_at(r, 0), sym("ok")) {
+        al_at(r, 1)
+    } else {
+        xaire_err(concat("could not read file: ", fp, ": ", (al_at(r, 1)).to_string()))
+    }
+}
+
+/// Exported CLI entrypoint dispatching --help, --self-test, or a module run with --expect-trap.
+// !caps: (!io !fs-ro !try)
 pub fn xa_cli_main() -> i64 {
     let pres = xaire_parse_cli(tail(sys_argv()), xaire_default_cfg());
     if head(pres).is_none() {
@@ -10266,14 +10318,7 @@ pub fn xa_cli_main() -> i64 {
         } else if ((!cfg.get("file").is_none()) && (!cfg.get("eval").is_none())) {
             xaire_usage_err("cannot specify both --file and --eval")
         } else {
-            let src_res = (if (!cfg.get("eval").is_none()) { xaire_ok(cfg.get("eval")) } else { {
-    let fp = cfg.get("file");
-    if sys_stat(fp).is_none() {
-        xaire_err(concat("file not found: ", fp))
-    } else {
-        xaire_ok(read_file(fp))
-    }
-} });
+            let src_res = (if (!cfg.get("eval").is_none()) { xaire_ok(cfg.get("eval")) } else { xaire_read_cli_file(cfg.get("file")) });
             if al_truthy(xaire_err_p(src_res)) {
                 print_err(concat("xa_air_eval: error: ", tail(src_res)));
                 1

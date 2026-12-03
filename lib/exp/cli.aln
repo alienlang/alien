@@ -407,10 +407,14 @@
         (cat "  " sh-norm ", --" name meta)
         (cat "      --" name meta))))
 
-  ;; Formats the right description/default column for one option spec (flags defaulting to t name --no-<flag>).
-  (def- fmt-opt-rhs ((name str) (kind sym) default opt-desc) -> str
+  ;; Formats description/default text, advertising a flag's negation only if the parser can use it.
+  (def- fmt-opt-rhs ((name str) (kind sym) default opt-desc (by-long SpecMap)) -> str
     (let* ((def-str (cond
-                      ((eq kind 'flag) (if default (cat "(default: true; --no-" name " disables)") ""))
+                      ((eq kind 'flag)
+                       (cond
+                         ((null default) "")
+                         ((has by-long (cat "no-" name)) "(default: true)")
+                         (t (cat "(default: true; --no-" name " disables)"))))
                       ((null default) "")
                       ((stringp default) (cat "(default: \"" default "\")"))
                       (t (cat "(default: " (str default) ")"))))
@@ -424,7 +428,7 @@
         (t ""))))
 
   ;; Builds (lhs . rhs) usage rows for validated specs, omitting -h from synthesized --help if already claimed.
-  (def- build-usage-rows ((specs (list any)) (has-help bool) (has-short-h bool) (acc UsageRows)) -> UsageRows
+  (def- build-usage-rows ((specs (list any)) (by-long SpecMap) (has-help bool) (has-short-h bool) (acc UsageRows)) -> UsageRows
     (if (null specs)
       (let* ((help-lhs (if has-short-h "      --help" "  -h, --help"))
              (acc2 (if has-help
@@ -438,8 +442,8 @@
              (default (nth 3 sp))
              (opt-desc (if (fx>= (length sp) 5) (nth 4 sp) nil))
              (row (cons (fmt-opt-lhs name kind sh-norm)
-                        (fmt-opt-rhs name kind default opt-desc))))
-        (build-usage-rows (cdr specs)
+                        (fmt-opt-rhs name kind default opt-desc by-long))))
+        (build-usage-rows (cdr specs) by-long
           (or has-help (equal name "help"))
           (or has-short-h (and sh-norm (equal sh-norm "-h")))
           (cons row acc)))))
@@ -469,7 +473,7 @@
       (let ((idx (index-specs-loop specs (map) (map) (map))))
         (if (not (ok-p idx))
           (error (cat "exp.cli/format-usage: " (cdr idx)))
-          (let* ((rows (build-usage-rows specs nil nil nil))
+          (let* ((rows (build-usage-rows specs (at (cdr idx) 0) nil nil nil))
                  (width (max-lhs-width rows 0))
                  (opt-lines (render-usage-rows rows width nil))
                  (hdr (cat "Usage: " prog " [OPTIONS] [ARGS...]"))

@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 439 fns, 0 structs | 172 effectful]
-# effects: sys-exec=60, io=3
+# [Alien pure view (python) | 442 fns, 0 structs | 174 effectful]
+# effects: sys-exec=62, io=3
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1650,11 +1650,14 @@ def xac_compiler_fingerprint(compiler: str) -> Any:
     else:
         return None
 
-# Query the running daemon's (identity) and confirm it matches the selected compiler fingerprint.
+# Compare an identity RPC reply with the selected compiler fingerprint.
+def xac_daemon_identity_matches_p(reply: XacResult[str], fingerprint: str) -> bool:
+    return (al_equal(tail(reply), ("PONG " + fingerprint)) if al_truthy(head(reply)) else None)
+
+# Confirm the selected compiler fingerprint before sending a build request.
 # !caps: !exec
 def xac_daemon_matches_p(sock: str, fingerprint: str) -> bool:
-    r = xac_ux_rpc_control(sock, "(identity)")
-    return (al_equal(tail(r), ("PONG " + fingerprint)) if al_truthy(head(r)) else None)
+    return xac_daemon_identity_matches_p(xac_ux_rpc_control(sock, "(identity)"), fingerprint)
 
 # Poll briefly until a newly spawned compile daemon binds, listens, and reports the expected compiler identity.
 # !caps: !exec
@@ -1735,7 +1738,24 @@ def xac_launch_daemon(ddir: str, sock: str, pidfile: str, compiler: str, fingerp
     else:
         return cons(None, "compile daemon failed to report its compiler identity")
 
-# Under the start lock, verify socket trust and either reuse a matching daemon or launch a fresh `entry` daemon.
+# The start lock serializes CLI writers. Recheck the socket inode before unlinking it.
+# !caps: !exec
+def xac_daemon_socket_id(sock: str) -> Any:
+    r = sys_exec(["/usr/bin/stat", "-c", "%d:%i:%u:%f", "--", sock], "")
+    if al_num_eq(head(r), 0):
+        return head(tail(r))
+    else:
+        return None
+
+# A failed unix-connect conflates several errors. Also require the trusted inode to have no
+# bound socket in the kernel table (including a daemon that has bound but not called listen).
+# !caps: !exec
+def xac_reap_stale_daemon_sock(sock: str, socket_id: str) -> bool:
+    cmd = ("set -eu; PATH=/usr/bin:/bin; " + "[ -S \"$1\" ] && [ ! -L \"$1\" ] && [ -w \"$1\" ] || exit 1; " + "[ \"$(stat -c '%u' -- \"$1\")\" = \"$(id -u)\" ] || exit 1; " + "paths=$(awk 'NR>1 && index($0,\"alien.sock\") && NF>=8 {for(i=0;i<7;i++) sub(/^[^[:space:]]+[[:space:]]+/,\"\"); print}' /proc/net/unix) || exit 1; " + "while IFS= read -r p; do case \"$p\" in " + "/*) if [ \"$p\" = \"$1\" ] || [ \"$p\" -ef \"$1\" ]; then exit 1; fi ;; " + "alien.sock|*/alien.sock) exit 1 ;; esac; done <<EOF\n$paths\nEOF\n" + "[ \"$(stat -c '%d:%i:%u:%f' -- \"$1\")\" = \"$2\" ] && [ ! -L \"$1\" ] && [ -S \"$1\" ] && rm -- \"$1\"")
+    ex = sys_exec(["/bin/sh", "-c", cmd, "_", sock, xac_trim(socket_id)], "")
+    return al_bool(al_num_eq(head(ex), 0))
+
+# Under the start lock, reuse a matching daemon or replace only a confirmed stale socket.
 # !caps: (!fs !exec)
 def xac_daemon_start_locked(ddir: str, sock: str, pidfile: str, compiler: str, fingerprint: str, entry: str) -> XacResult[Any]:
     sock_st = xac_check_daemon_sock(ddir, sock)
@@ -1743,14 +1763,19 @@ def xac_daemon_start_locked(ddir: str, sock: str, pidfile: str, compiler: str, f
         return cons(None, "untrusted daemon socket ownership or symlink")
     elif al_equal(sock_st, "missing"):
         return xac_launch_daemon(ddir, sock, pidfile, compiler, fingerprint, entry)
-    elif al_truthy(xac_daemon_matches_p(sock, fingerprint)):
-        fl = xac_daemon_flavor(sock)
-        if al_equal(fl, xac_entry_flavor(entry)):
-            return cons(True, None)
-        else:
-            return cons(None, ("running daemon serves --backend " + fl + "; use --daemon-stop before starting a --backend " + xac_entry_flavor(entry) + " daemon"))
     else:
-        return cons(None, "daemon identity mismatch or daemon unresponsive (use --daemon-stop before retrying)")
+        socket_id = xac_daemon_socket_id(sock)
+        reply = xac_ux_rpc_control(sock, "(identity)")
+        if al_truthy(xac_daemon_identity_matches_p(reply, fingerprint)):
+            fl = xac_daemon_flavor(sock)
+            if al_equal(fl, xac_entry_flavor(entry)):
+                return cons(True, None)
+            else:
+                return cons(None, ("running daemon serves --backend " + fl + "; use --daemon-stop before starting a --backend " + xac_entry_flavor(entry) + " daemon"))
+        elif ((head(reply) is None) and al_equal(tail(reply), "daemon not running") and al_truthy(socket_id) and al_truthy(xac_reap_stale_daemon_sock(sock, socket_id))):
+            return xac_launch_daemon(ddir, sock, pidfile, compiler, fingerprint, entry)
+        else:
+            return cons(None, "daemon identity mismatch or daemon unresponsive (use --daemon-stop before retrying)")
 
 # Handle --daemon-start: validate AF_UNIX sun_path length, acquire start lock, launch daemon, and report status.
 # !caps: (!io !fs !exec !try)

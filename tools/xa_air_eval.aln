@@ -3372,6 +3372,27 @@
       ((xaire-fixnum-p dv) (values t dv))
       (t (values nil (list 'trap "type" (cat opname ": index must be fixnum")))))))
 
+;; Evaluate string-find with the same index boundaries as the native runtime.
+(def xaire-rt-string-find ((vals xaae-any-list) (dgen xaae-gen-set))
+  (if (not (= (xaire-list-len vals) 3))
+    (values nil (list 'trap "arity" "rt_b_string_find expects 3 args"))
+    (bind (okh hay) (xaire-deref (nth 0 vals) dgen)
+      (if (null okh)
+        (values nil hay)
+        (bind (okn needle) (xaire-deref (nth 1 vals) dgen)
+          (cond
+            ((null okn) (values nil needle))
+            ((not (and (stringp hay) (stringp needle)))
+             (values nil (list 'trap "type" "rt_b_string_find expects strings")))
+            (t
+             (bind (oki start) (xaire-req-fixnum (nth 2 vals) dgen "rt_b_string_find")
+               (cond
+                 ((null oki) (values nil start))
+                 ((> start (len hay)) (values t (list -1)))
+                 (t
+                  (let ((from (if (< start 0) 0 start)))
+                    (values t (list (string-find hay needle from))))))))))))))
+
 ;; Wraps a negative string index by adding length and clamps the result into [0, slen] for `rt_b_substring`.
 (def xaire-clamp-str-idx ((idx i64) (slen i64)) -> i64
   (let ((i1 (if (< idx 0) (+ idx slen) idx)))
@@ -3607,6 +3628,7 @@
              ((stringp dv) (values t (list (len dv))))
              (t (values nil (list 'trap "type" "rt_b_string_length expects string")))))
          (values nil (list 'trap "arity" "rt_b_string_length expects 1 arg"))))
+      ((equal rname "rt_b_string_find") (xaire-rt-string-find vals dgen))
       ((equal rname "rt_b_char_code_at")
        (if (= (xaire-list-len vals) 2)
          (bind (okd dv) (xaire-deref (nth 0 vals) dgen)
@@ -5447,6 +5469,7 @@
       ((equal bname "vec-ref") (xaire-call-rt "rt_b_vec_ref" vals st))
       ((equal bname "vec-set") (xaire-call-rt "rt_b_vec_set" vals st))
       ((equal bname "string-length") (xaire-call-rt "rt_b_string_length" vals st))
+      ((equal bname "string-find") (xaire-call-rt "rt_b_string_find" vals st))
       ((equal bname "string-ref") (xaire-call-rt "rt_b_string_ref" vals st))
       ((equal bname "char-code") (xaire-call-rt "rt_b_char_code" vals st))
       ((or (equal bname "sub") (equal bname "substring")) (xaire-call-rt "rt_b_substring" vals st))
@@ -8624,9 +8647,21 @@
     (print-err (cat "xa_air_eval: error: " msg))
     2))
 
-;; Exported CLI entrypoint (`!io !fs-ro`) dispatching `--help`, `--self-test`, or module
-;; execution with `--expect-trap` exit-code matching.
-(def xa-cli-main () -> i64 (!io !fs-ro)
+;; Read an AIR module from a regular file, mapping stat/read failures to a CLI diagnostic.
+(def xaire-read-cli-file ((fp str)) -> xaae-parse-res (!fs-ro !try)
+  (let ((r (xa-try (lambda ()
+                    (let ((st (sys-stat fp)))
+                      (cond
+                        ((null st) (xaire-err (cat "file not found: " fp)))
+                        ((not (fx= (fxand (nth 2 st) 61440) 32768))
+                         (xaire-err (cat "not a regular file: " fp)))
+                        (t (xaire-ok (read-file fp)))))))))
+    (if (eq (at r 0) 'ok)
+      (at r 1)
+      (xaire-err (cat "could not read file: " fp ": " (str (at r 1)))))))
+
+;; Exported CLI entrypoint dispatching --help, --self-test, or a module run with --expect-trap.
+(def xa-cli-main () -> i64 (!io !fs-ro !try)
   (let ((pres (xaire-parse-cli (cdr (sys-argv)) (xaire-default-cfg))))
     (if (null (car pres))
       (xaire-usage-err (cdr pres))
@@ -8643,10 +8678,7 @@
            (let ((src-res
                    (if (not (null (get cfg "eval")))
                      (xaire-ok (get cfg "eval"))
-                     (let ((fp (get cfg "file")))
-                       (if (null (sys-stat fp))
-                         (xaire-err (cat "file not found: " fp))
-                         (xaire-ok (read-file fp)))))))
+                     (xaire-read-cli-file (get cfg "file")))))
              (if (xaire-err-p src-res)
                (progn (print-err (cat "xa_air_eval: error: " (cdr src-res))) 1)
                (let ((ar (xaire-parse-cli-args-str (get cfg "args"))))
