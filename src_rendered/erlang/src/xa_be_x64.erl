@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 422 fns, 0 structs | 2 effectful]
+% [Alien pure view (erlang) | 456 fns, 0 structs | 2 effectful]
 -module(alien_mod).
--export([xa_be_x64_fixnum_fits/1, xa_be_x64_i32_fits/1, xa_be_x64_align_up/2, xa_be_x64_max2/2, xa_be_x64_in_list_p/2, xa_be_x64_join_errs_loop/2, xa_be_x64_join_errs/1, xa_be_x64_hex_digit/1, xa_be_x64_parse_hex_loop/4, xa_be_x64_u64_to_i64/1, xa_be_x64_parse_hex_i64/1, xa_be_x64_float_special_bits/1, xa_be_x64_norm_qval_push_vec/4, xa_be_x64_norm_qval_map_alist/3, xa_be_x64_norm_qval_loop/2, xa_be_x64_norm_qval_take/4, xa_be_x64_norm_qval/1, xa_be_x64_fn_lbl/2, xa_be_x64_clo_lbl/2, xa_be_x64_fn_arity/2, xa_be_x64_c_clobbers/0, xa_be_x64_rt_variadic_p/1, xa_be_x64_rt_nogc_p/1, xa_be_x64_rt_fixed_arity_1/1, xa_be_x64_rt_fixed_arity_2/1, xa_be_x64_rt_abi/1, xa_be_x64_gpr_id/1, xa_be_x64_xmm_id/1, xa_be_x64_fr_counted_p/1, xa_be_x64_fr_frameless_p/1, xa_be_x64_fr_n_gc_ra/1, xa_be_x64_fr_max_stage/1, xa_be_x64_fr_n_tot/1, xa_be_x64_fr_stage_start/1, xa_be_x64_fr_saved_roots/1, xa_be_x64_fr_saved_raw_offs/1, xa_be_x64_fr_raw_map/1, xa_be_x64_fr_tmp0/1, xa_be_x64_fr_tmp1/1, xa_be_x64_fr_tmp2/1, xa_be_x64_fr_tmp3/1, xa_be_x64_fr_raw_sub/1, xa_be_x64_fr_tot_bytes/1, xa_be_x64_fr_vrep_m/1, xa_be_x64_fr_has_simd/1, xa_be_x64_fr_live_m/1, xa_be_x64_fr_prof_fid/1, xa_be_x64_fr_prof_off/1, xa_be_x64_fr_alloca_base/1, xa_be_x64_fr_alloca_map/1, xa_be_x64_fr_pos_after_prof/1, xa_be_x64_fr_top_used/1, xa_be_x64_fr_xloc_map/1, xa_be_x64_attr_flag_p/2, xa_be_x64_switch_jtbl_scan/5, xa_be_x64_switch_jtbl_info/2, xa_be_x64_scan_raw_slots/6, xa_be_x64_vregs_has_simd_p/3, xa_be_x64_split_raw_slots/5, xa_be_x64_map_16b_slots/3, xa_be_x64_map_8b_slots/3, xa_be_x64_extract_root_regs/2, xa_be_x64_map_saved_regs/3, xa_be_x64_count_params_kinds/3, xa_be_x64_count_args_kinds/4, xa_be_x64_extra_args_need_p/2, xa_be_x64_movs_need_tmp_p/1, xa_be_x64_parcopies_need_tmp_p/1, xa_be_x64_fn_has_any_call_p/3, xa_be_x64_insts_have_call_p/3, xa_be_x64_inst_stage_need/1, xa_be_x64_term_stage_need/1, xa_be_x64_blk_max_stage/4, xa_be_x64_inst_may_use_tmp_p/1, xa_be_x64_term_may_use_tmp_p/2, xa_be_x64_blk_uses_tmp_p/3, xa_be_x64_fn_uses_tmp_p/4, xa_be_x64_fn_max_stage/4, xa_be_x64_scan_blk_frame/5, xa_be_x64_scan_fn_frame/5, xa_be_x64_build_xloc_map/8, xa_be_x64_build_frame_opts/5, xa_be_x64_build_frame/4, xa_be_x64_resolve_loc_typed/3, xa_be_x64_resolve_loc/2, xa_be_x64_gc_slot_off/1, xa_be_x64_stage_slot_off/2, xa_be_x64_stage_argv_off/2, xa_be_x64_emit/2, xa_be_x64_emit_cold/2, xa_be_x64_new_lbl/2, xa_be_x64_op_gpr_id/1, xa_be_x64_op_xmm_id/1, xa_be_x64_pick_temp_loop/2, xa_be_x64_pick_gpr_temp/1, xa_be_x64_pick_xmm_temp/1, xa_be_x64_load_gpr/3, xa_be_x64_store_gpr/3, xa_be_x64_load_xmm/4, xa_be_x64_xmm_save_ins/4, xa_be_x64_xmm_rest_ins/4, xa_be_x64_store_xmm/4, xa_be_x64_mov_xloc/4, xa_be_x64_emit_parcopy_movs/3, xa_be_x64_new_data_lbl/2, xa_be_x64_emit_static_f64_box/3, xa_be_x64_emit_raw_str_data/3, xa_be_x64_raw_str_align_ok_p/1, xa_be_x64_bclo_align_ok_p/0, xa_be_x64_emit_byte_list_data/2, xa_be_x64_emit_i64_list_data/2, xa_be_x64_emit_i32_list_data/2, xa_be_x64_vec_to_list_loop/4, xa_be_x64_vec_to_list/1, xa_be_x64_load_const_reg/5, xa_be_x64_vreg_loc/4, xa_be_x64_load_op_gpr/8, xa_be_x64_load_op_xmm/7, xa_be_x64_const_i32_if_ok/3, xa_be_x64_store_const_xloc/5, xa_be_x64_move_op_to_xloc/8, xa_be_x64_mir_use_kind/1, xa_be_x64_mir_mk_use_cfg/5, xa_be_x64_mir_add_uses_nofixed/4, xa_be_x64_mir_add_uses_raw/9, xa_be_x64_mir_2addr_p/1, xa_be_x64_mir_def_fixed0/1, xa_be_x64_mir_build_defs_loop/12, xa_be_x64_mir_build_defs/11, xa_be_x64_mir_inst/5, xa_be_x64_collect_clo_self_insts/5, xa_be_x64_collect_clo_self_blks/5, xa_be_x64_mir_insts_loop/8, xa_be_x64_mir_insts_rev/9, xa_be_x64_mir_blocks_loop/14, xa_be_x64_build_mir/2, xa_be_x64_push_nil_slots/2, xa_be_x64_push_roots/2, xa_be_x64_save_raw_roots/2, xa_be_x64_restore_roots_counted/3, xa_be_x64_restore_roots_raw/2, xa_be_x64_emit_prof_entry/2, xa_be_x64_emit_prof_exit/2, xa_be_x64_collect_entry_names/2, xa_be_x64_fn_entry_aliases/2, xa_be_x64_emit_entry_aliases/2, xa_be_x64_emit_sb_fuel/1, xa_be_x64_emit_sb_fuel_loop/2, xa_be_x64_emit_prologue_opts/5, xa_be_x64_emit_prologue/3, xa_be_x64_emit_epilogue/2, xa_be_x64_live_vids_map/2, xa_be_x64_extra_arg_slot_ok_p/2, xa_be_x64_entry_param_split/10, xa_be_x64_load_extra_params/3, xa_be_x64_load_extra_params_loop/3, xa_be_x64_clo_self_pairs/4, xa_be_x64_emit_entry_params/8, xa_be_x64_mul_lea_sc/1, xa_be_x64_pow2_shift_loop/2, xa_be_x64_pow2_shift/1, xa_be_x64_w64_p/1, xa_be_x64_emit_alu_gpr/11, xa_be_x64_emit_alu_ovf_core/12, xa_be_x64_emit_alu_ovf/11, xa_be_x64_test0_cc/1, xa_be_x64_swap_cc/1, xa_be_x64_emit_cmp_flags_cc/9, xa_be_x64_emit_cmp_flags/8, xa_be_x64_emit_cmp_b1/9, xa_be_x64_emit_shift/12, xa_be_x64_wrap_reg_width/4, xa_be_x64_emit_divrem/10, xa_be_x64_emit_addr_add/8, xa_be_x64_load_from_mem/6, xa_be_x64_load_i16_safe/5, xa_be_x64_load_i16_atomic/8, xa_be_x64_emit_load_ex/10, xa_be_x64_emit_load/9, xa_be_x64_emit_sc_fence/2, xa_be_x64_store_to_mem/10, xa_be_x64_emit_store/7, xa_be_x64_emit_idx_addr_clean/10, xa_be_x64_sib_disp_val/1, xa_be_x64_imm_scale/1, xa_be_x64_sib_regs_ok_p/2, xa_be_x64_emit_loadx_ex/9, xa_be_x64_emit_loadx/8, xa_be_x64_emit_storex/7, xa_be_x64_emit_store_wb/6, xa_be_x64_emit_alloc_hdr/3, xa_be_x64_emit_alloc_const_fast/6, xa_be_x64_emit_alloc/10, xa_be_x64_emit_fill_clo_env/4, xa_be_x64_stage_args_loop/8, xa_be_x64_stage_argv_loop/8, xa_be_x64_scrub_stage_slots/3, xa_be_x64_scrub_stage_slots_loop/4, xa_be_x64_emit_clo_new/8, xa_be_x64_split_call_args/10, xa_be_x64_store_extra_call_args/7, xa_be_x64_store_extra_call_args_loop/8, xa_be_x64_load_imm_call_args/6, xa_be_x64_emit_fixed_args_setup/8, xa_be_x64_mv_reg_for_idx/1, xa_be_x64_emit_recv_fill_nil_xlocs/3, xa_be_x64_mv_build_parcopy_123/4, xa_be_x64_mv_off_ok_p/1, xa_be_x64_fp_ret_count_ok_p/1, xa_be_x64_emit_recv_mv_extra_4plus/5, xa_be_x64_drop_first_n/2, xa_be_x64_emit_mv_gpr_recv_core/6, xa_be_x64_vname_live_p/3, xa_be_x64_split_recv_dsts/9, xa_be_x64_emit_recv_results/5, xa_be_x64_args_all_gpr_p/2, xa_be_x64_emit_call_clo/8, xa_be_x64_emit_call_rt/8, xa_be_x64_emit_scrub_list/3, xa_be_x64_find_scrub_locs/2, xa_be_x64_move_stage_to_dsts/7, xa_be_x64_emit_arena_exit/9, xa_be_x64_emit_catch_enter/4, xa_be_x64_emit_clz_clean/7, xa_be_x64_load_op_xmm_typed/8, xa_be_x64_emit_xmm_binop_ex/12, xa_be_x64_emit_fcmp_flags/7, xa_be_x64_emit_fcmp/8, xa_be_x64_emit_cpuid_bit/8, xa_be_x64_emit_cpu_has/4, xa_be_x64_emit_tc_load/8, xa_be_x64_emit_tc_store_direct/7, xa_be_x64_emit_tc_store/6, xa_be_x64_sub64_mask/1, xa_be_x64_emit_sub64_atomic/9, xa_be_x64_vec_info/1, xa_be_x64_emit_v_load/8, xa_be_x64_emit_v_store/7, xa_be_x64_emit_v_broadcast/8, xa_be_x64_simd_lane_step/9, xa_be_x64_simd_lane_loop/11, xa_be_x64_emit_v_lane_op/11, xa_be_x64_emit_v_binop/9, xa_be_x64_op_xmm_reg/4, xa_be_x64_emit_soft_fma/11, xa_be_x64_emit_hw_fma/11, xa_be_x64_emit_hw_fma_core/11, xa_be_x64_emit_v_fma/8, xa_be_x64_pack_movemask_loop/6, xa_be_x64_emit_v_movemask/8, xa_be_x64_simd_red_float_step/6, xa_be_x64_simd_red_float_loop/9, xa_be_x64_simd_red_int_loop/8, xa_be_x64_emit_v_reduce/8, xa_be_x64_cmp_op_p/1, xa_be_x64_cmp_op_cc/1, xa_be_x64_sel_op_gpr/4, xa_be_x64_sel_arm_ok_p/4, xa_be_x64_const_flags_safe_p/1, xa_be_x64_emit_sel_load_gpr/5, xa_be_x64_emit_sel_cmov/7, xa_be_x64_emit_sel_branch/9, xa_be_x64_emit_select/9, xa_be_x64_emit_memcpy_imm_qwords/3, xa_be_x64_emit_memcpy_imm_bytes/3, xa_be_x64_emit_memcpy_imm/3, xa_be_x64_lower_inst/5, xa_be_x64_sys_num/1, xa_be_x64_emit_fma/10, xa_be_x64_bref_var_pairs/6, xa_be_x64_bref_edge_movs/3, xa_be_x64_const_edge_args/7, xa_be_x64_edge_has_const_p/1, xa_be_x64_bref_has_copies_p/3, xa_be_x64_emit_edge_copies_movs/5, xa_be_x64_emit_edge_copies/5, xa_be_x64_emit_jump_to_bref/6, xa_be_x64_load_imm_typed_args/6, xa_be_x64_partition_ret_args/5, xa_be_x64_typed_reg_pairs/7, xa_be_x64_store_mv_extra_typed/7, xa_be_x64_emit_ret/4, xa_be_x64_store_mv_extra/8, xa_be_x64_mv_reg_pairs_typed/7, xa_be_x64_emit_mv_fwd_epilogue/2, xa_be_x64_retguard_code/1, xa_be_x64_emit_tailcall_clo/5, xa_be_x64_emit_switch_arms/9, xa_be_x64_jtbl_prep_arms/6, xa_be_x64_emit_jtbl_data/5, xa_be_x64_emit_jtbl_tramps/5, xa_be_x64_emit_switch_jtbl/6, xa_be_x64_invert_cc/1, xa_be_x64_emit_cc_br/8, xa_be_x64_emit_fcmp2_br/8, xa_be_x64_count_ops_wl/2, xa_be_x64_count_insts_uses/4, xa_be_x64_count_fn_uses_blks/4, xa_be_x64_bref_var_count_loop/3, xa_be_x64_bref_subst_safe_loop/3, xa_be_x64_bref_subst_safe_p/4, xa_be_x64_bref_subst_args/4, xa_be_x64_bref_subst/3, xa_be_x64_and_test_info/6, xa_be_x64_fusible_br_kind/7, xa_be_x64_fusible_br_p/4, xa_be_x64_lower_fused_and_br/8, xa_be_x64_lower_fused_br/7, xa_be_x64_emit_trap_call/3, xa_be_x64_emit_trap_call_cold/3, xa_be_x64_trap_label/1, xa_be_x64_lower_term/6, xa_be_x64_collect_handler_params/7, xa_be_x64_emit_handler_entry/3, xa_be_x64_fusible_load_zext_p/3, xa_be_x64_lower_blk_insts/7, xa_be_x64_bool_join_info/3, xa_be_x64_build_bool_joins/5, xa_be_x64_resolve_bref/3, xa_be_x64_norm_term_bjoin/2, xa_be_x64_lower_blks_loop/4, xa_be_x64_partition_cold_order_ex/5, xa_be_x64_partition_cold_order/4, xa_be_x64_alloc_blk_lbls/4, xa_be_x64_chk_reg_p/1, xa_be_x64_chk_cc_p/1, xa_be_x64_chk_one_inst/3, xa_be_x64_chk_neg_rbp_p/1, xa_be_x64_ir_uses_neg_rbp_p/1, xa_be_x64_chk_scan_loop/10, xa_be_x64_chk_local_refs/3, xa_be_x64_check_ir_opts/4, xa_be_x64_ir_first_pushi/1, xa_be_x64_check_ir/3, xa_be_x64_peep_al_get/2, xa_be_x64_peep_al_del_copy/3, xa_be_x64_peep_al_del_and/3, xa_be_x64_peep_al_del_slot_reg/3, xa_be_x64_peep_al_del_slot_off/3, xa_be_x64_peep_local_lbl_p/1, xa_be_x64_peep_label_info/3, xa_be_x64_peep_flag_sink_p/1, xa_be_x64_peep_flag_transp_p/1, xa_be_x64_peep_flags_dead_next_p/3, xa_be_x64_peep_leading_lbl_p/2, xa_be_x64_peep_overwrites_gpr_p/2, xa_be_x64_peep_trim_acc_lbl/2, xa_be_x64_peep_single_gpr_def_p/1, xa_be_x64_peep_logic_op_p/1, xa_be_x64_peep_addsub_op_p/1, xa_be_x64_peep_fold_lea_load/2, xa_be_x64_peep_fold_lea_copy/2, xa_be_x64_peep_run/9, xa_be_x64_fn_has_jtbl_or_fp_p/5, xa_be_x64_blk_has_fp_get_p/3, xa_be_x64_peephole/4, xa_be_x64_ins_rbp_below_p/2, xa_be_x64_ir_uses_rbp_below_p/2, xa_be_x64_patch_prologue_sub/5, xa_be_x64_trim_frame/2, xa_be_x64_emit_fn_body_ex/18, xa_be_x64_gcd_split/6, xa_be_x64_gcd_skip_nils/3, xa_be_x64_gcd/5, xa_be_x64_gcd_last/1, xa_be_x64_gcd_cold_idx/3, xa_be_x64_gcd_set_count/4, xa_be_x64_emit_fn_body/17, xa_be_x64_compile_fn_with_tgt/7, xa_be_x64_compile_fn_opts/6, xa_be_x64_compile_fn/5, xa_be_x64_build_data_map_loop/2, xa_be_x64_compile_mod_loop_tgt/8, xa_be_x64_compile_mod_loop_opts/7, xa_be_x64_compile_mod_loop/6, xa_be_x64_compile_mod_full_opts/7, xa_be_x64_compile_mod_opts/5, xa_be_x64_compile_mod/4, xa_be_x64_jit_ext_tbl/2, xa_be_x64_jit_seed_tbl/3, xa_be_x64_jit_lookup_ext/2, xa_be_x64_jit_rel32_safe_p/2, xa_be_x64_jit_collect_lbls/2, xa_be_x64_jit_collect_irs_lbls/2, xa_be_x64_jit_norm_irs/2, xa_be_x64_jit_ext_target/2, xa_be_x64_cmod_reset_code/1, xa_be_x64_cmod_reset_hot/1, xa_be_x64_cmod_set_pure_o2/2, xa_be_x64_jit_free_ven_id/3, xa_be_x64_jit_add_veneer/5, xa_be_x64_jit_rw_branch/8, xa_be_x64_jit_rw_ins/6, xa_be_x64_jit_rw_loop/6, xa_be_x64_jit_rewrite_data/4, xa_be_x64_jit_stream_irs/6, xa_be_x64_emit_jit/6, xa_be_x64_jit_init_program_ir/3, xa_be_x64_jit_compile_irs/9, xa_be_x64_compile_jit_from_cmod/3, xa_be_x64_compile_jit/3, xa_be_x64_compile_jit_sandbox/4, xa_be_x64_check_all_fns_ir/2, xa_be_x64_ir_has_pushi_p/1, xa_be_x64_ir_has_op_p/2, xa_be_x64_ir_has_exact_op_p/2, xa_be_x64_ir_index_exact/3, xa_be_x64_ir_has_r10_copy_p/1, xa_be_x64_ir_has_lbl_ref_p/2, xa_be_x64_ir_has_lbl_def_p/2, xa_be_x64_ir_has_mov_reg_p/2, xa_be_x64_ir_has_src_reg_p/2, xa_be_x64_ir_count_op/3, xa_be_x64_tail_frame_test_loop/4, xa_be_x64_tail_frame_selftest/1, xa_be_x64_ir_fuel_tick_tgts/2, xa_be_x64_ir_has_fuel_stub_p/2, xa_be_x64_fuel_loop_tgts_ok_p/3, xa_be_x64_fuel_ticks_ok_p/3, xa_be_x64_ir_refs_fuel_p/1, xa_be_x64_jit_selftest/1, xa_be_x64_selftest/0]).
+-export([xa_be_x64_fixnum_fits/1, xa_be_x64_i32_fits/1, xa_be_x64_align_up/2, xa_be_x64_max2/2, xa_be_x64_in_list_p/2, xa_be_x64_join_errs_loop/2, xa_be_x64_join_errs/1, xa_be_x64_hex_digit/1, xa_be_x64_parse_hex_loop/4, xa_be_x64_u64_to_i64/1, xa_be_x64_parse_hex_i64/1, xa_be_x64_float_special_bits/1, xa_be_x64_norm_qval_push_vec/4, xa_be_x64_norm_qval_map_alist/3, xa_be_x64_norm_qval_loop/2, xa_be_x64_norm_qval_take/4, xa_be_x64_norm_qval/1, xa_be_x64_fn_lbl/2, xa_be_x64_clo_lbl/2, xa_be_x64_fn_arity/2, xa_be_x64_c_clobbers/0, xa_be_x64_rt_variadic_p/1, xa_be_x64_rt_nogc_p/1, xa_be_x64_rt_fixed_arity_1/1, xa_be_x64_rt_fixed_arity_2/1, xa_be_x64_rt_abi/1, xa_be_x64_gpr_id/1, xa_be_x64_xmm_id/1, xa_be_x64_ymm_id/1, xa_be_x64_ymm_loc/1, xa_be_x64_fr_counted_p/1, xa_be_x64_fr_frameless_p/1, xa_be_x64_fr_n_gc_ra/1, xa_be_x64_fr_max_stage/1, xa_be_x64_fr_n_tot/1, xa_be_x64_fr_stage_start/1, xa_be_x64_fr_saved_roots/1, xa_be_x64_fr_saved_raw_offs/1, xa_be_x64_fr_raw_map/1, xa_be_x64_fr_tmp0/1, xa_be_x64_fr_tmp1/1, xa_be_x64_fr_tmp2/1, xa_be_x64_fr_tmp3/1, xa_be_x64_fr_raw_sub/1, xa_be_x64_fr_tot_bytes/1, xa_be_x64_fr_vrep_m/1, xa_be_x64_fr_has_simd/1, xa_be_x64_fr_live_m/1, xa_be_x64_fr_prof_fid/1, xa_be_x64_fr_prof_off/1, xa_be_x64_fr_alloca_base/1, xa_be_x64_fr_alloca_map/1, xa_be_x64_fr_pos_after_prof/1, xa_be_x64_fr_top_used/1, xa_be_x64_fr_xloc_map/1, xa_be_x64_attr_flag_p/2, xa_be_x64_switch_jtbl_scan/5, xa_be_x64_switch_jtbl_info/2, xa_be_x64_scan_raw_slots/6, xa_be_x64_vregs_has_simd_p/3, xa_be_x64_split_raw_slots/5, xa_be_x64_map_16b_slots/3, xa_be_x64_map_8b_slots/3, xa_be_x64_extract_root_regs/2, xa_be_x64_map_saved_regs/3, xa_be_x64_count_params_kinds/3, xa_be_x64_count_args_kinds/4, xa_be_x64_extra_args_need_p/2, xa_be_x64_movs_need_tmp_p/1, xa_be_x64_parcopies_need_tmp_p/1, xa_be_x64_fn_has_any_call_p/3, xa_be_x64_insts_have_call_p/3, xa_be_x64_inst_stage_need/1, xa_be_x64_term_stage_need/1, xa_be_x64_blk_max_stage/4, xa_be_x64_inst_may_use_tmp_p/1, xa_be_x64_term_may_use_tmp_p/2, xa_be_x64_blk_uses_tmp_p/3, xa_be_x64_fn_uses_tmp_p/4, xa_be_x64_fn_max_stage/4, xa_be_x64_scan_blk_frame/5, xa_be_x64_scan_fn_frame/5, xa_be_x64_build_xloc_map/8, xa_be_x64_build_frame_opts/5, xa_be_x64_build_frame/4, xa_be_x64_resolve_loc_typed/3, xa_be_x64_resolve_loc/2, xa_be_x64_gc_slot_off/1, xa_be_x64_stage_slot_off/2, xa_be_x64_stage_argv_off/2, xa_be_x64_emit/2, xa_be_x64_emit_cold/2, xa_be_x64_new_lbl/2, xa_be_x64_op_gpr_id/1, xa_be_x64_op_xmm_id/1, xa_be_x64_pick_temp_loop/2, xa_be_x64_pick_gpr_temp/1, xa_be_x64_pick_xmm_temp/1, xa_be_x64_load_gpr/3, xa_be_x64_store_gpr/3, xa_be_x64_load_xmm/4, xa_be_x64_xmm_save_ins/4, xa_be_x64_xmm_rest_ins/4, xa_be_x64_store_xmm/4, xa_be_x64_narrow_xloc/1, xa_be_x64_mov_xloc/4, xa_be_x64_emit_parcopy_movs/3, xa_be_x64_new_data_lbl/2, xa_be_x64_emit_static_f64_box/3, xa_be_x64_emit_raw_str_data/3, xa_be_x64_raw_str_align_ok_p/1, xa_be_x64_bclo_align_ok_p/0, xa_be_x64_emit_byte_list_data/2, xa_be_x64_emit_i64_list_data/2, xa_be_x64_emit_i32_list_data/2, xa_be_x64_vec_to_list_loop/4, xa_be_x64_vec_to_list/1, xa_be_x64_load_const_reg/5, xa_be_x64_vreg_loc/4, xa_be_x64_load_op_gpr/8, xa_be_x64_load_op_xmm/7, xa_be_x64_const_i32_if_ok/3, xa_be_x64_store_const_xloc/5, xa_be_x64_move_op_to_xloc/8, xa_be_x64_mir_use_kind/1, xa_be_x64_mir_mk_use_cfg/5, xa_be_x64_mir_add_uses_nofixed/4, xa_be_x64_mir_add_uses_raw/9, xa_be_x64_mir_2addr_p/1, xa_be_x64_mir_v_tie_idx/3, xa_be_x64_mir_def_fixed0/1, xa_be_x64_mir_build_defs_loop/12, xa_be_x64_mir_build_defs/11, xa_be_x64_mir_inst/5, xa_be_x64_collect_clo_self_insts/5, xa_be_x64_collect_clo_self_blks/5, xa_be_x64_mir_insts_loop/8, xa_be_x64_mir_insts_rev/9, xa_be_x64_mir_blocks_loop/14, xa_be_x64_build_mir/2, xa_be_x64_push_nil_slots/2, xa_be_x64_push_roots/2, xa_be_x64_save_raw_roots/2, xa_be_x64_restore_roots_counted/3, xa_be_x64_restore_roots_raw/2, xa_be_x64_emit_prof_entry/2, xa_be_x64_emit_prof_exit/2, xa_be_x64_collect_entry_names/2, xa_be_x64_fn_entry_aliases/2, xa_be_x64_emit_entry_aliases/2, xa_be_x64_emit_sb_fuel/1, xa_be_x64_emit_sb_fuel_loop/2, xa_be_x64_emit_prologue_opts/5, xa_be_x64_emit_prologue/3, xa_be_x64_emit_epilogue/2, xa_be_x64_live_vids_map/2, xa_be_x64_extra_arg_slot_ok_p/2, xa_be_x64_entry_param_split/10, xa_be_x64_load_extra_params/3, xa_be_x64_load_extra_params_loop/3, xa_be_x64_clo_self_pairs/4, xa_be_x64_emit_entry_params/8, xa_be_x64_mul_lea_sc/1, xa_be_x64_pow2_shift_loop/2, xa_be_x64_pow2_shift/1, xa_be_x64_w64_p/1, xa_be_x64_emit_alu_gpr/11, xa_be_x64_emit_alu_ovf_core/12, xa_be_x64_emit_alu_ovf/11, xa_be_x64_test0_cc/1, xa_be_x64_swap_cc/1, xa_be_x64_emit_cmp_flags_cc/9, xa_be_x64_emit_cmp_flags/8, xa_be_x64_emit_cmp_b1/9, xa_be_x64_emit_shift/12, xa_be_x64_wrap_reg_width/4, xa_be_x64_emit_divrem/10, xa_be_x64_emit_addr_add/8, xa_be_x64_load_from_mem/6, xa_be_x64_load_i16_safe/5, xa_be_x64_load_i16_atomic/8, xa_be_x64_emit_load_ex/10, xa_be_x64_emit_load/9, xa_be_x64_emit_sc_fence/2, xa_be_x64_store_to_mem/10, xa_be_x64_emit_store/7, xa_be_x64_emit_idx_addr_clean/10, xa_be_x64_sib_disp_val/1, xa_be_x64_imm_scale/1, xa_be_x64_sib_regs_ok_p/2, xa_be_x64_emit_loadx_ex/9, xa_be_x64_emit_loadx/8, xa_be_x64_emit_storex/7, xa_be_x64_emit_store_wb/6, xa_be_x64_emit_alloc_hdr/3, xa_be_x64_emit_alloc_const_fast/6, xa_be_x64_emit_alloc/10, xa_be_x64_emit_fill_clo_env/4, xa_be_x64_stage_args_loop/8, xa_be_x64_stage_argv_loop/8, xa_be_x64_scrub_stage_slots/3, xa_be_x64_scrub_stage_slots_loop/4, xa_be_x64_emit_clo_new/8, xa_be_x64_split_call_args/10, xa_be_x64_store_extra_call_args/7, xa_be_x64_store_extra_call_args_loop/8, xa_be_x64_load_imm_call_args/6, xa_be_x64_emit_fixed_args_setup/8, xa_be_x64_mv_reg_for_idx/1, xa_be_x64_emit_recv_fill_nil_xlocs/3, xa_be_x64_mv_build_parcopy_123/4, xa_be_x64_mv_off_ok_p/1, xa_be_x64_fp_ret_count_ok_p/1, xa_be_x64_emit_recv_mv_extra_4plus/5, xa_be_x64_drop_first_n/2, xa_be_x64_emit_mv_gpr_recv_core/6, xa_be_x64_vname_live_p/3, xa_be_x64_split_recv_dsts/9, xa_be_x64_emit_recv_results/5, xa_be_x64_args_all_gpr_p/2, xa_be_x64_emit_call_clo/8, xa_be_x64_emit_call_rt/8, xa_be_x64_emit_scrub_list/3, xa_be_x64_find_scrub_locs/2, xa_be_x64_move_stage_to_dsts/7, xa_be_x64_emit_arena_exit/9, xa_be_x64_emit_catch_enter/4, xa_be_x64_emit_clz_clean/7, xa_be_x64_load_op_xmm_typed/8, xa_be_x64_emit_xmm_binop_ex/12, xa_be_x64_emit_fcmp_flags/7, xa_be_x64_emit_fcmp/8, xa_be_x64_emit_cpuid_bit/8, xa_be_x64_emit_cpu_has/4, xa_be_x64_emit_tc_load/8, xa_be_x64_emit_tc_store_direct/7, xa_be_x64_emit_tc_store/6, xa_be_x64_sub64_mask/1, xa_be_x64_emit_sub64_atomic/9, xa_be_x64_vec_info/1, xa_be_x64_emit_v_load/8, xa_be_x64_emit_v_store/7, xa_be_x64_emit_v_broadcast/8, xa_be_x64_simd_lane_step/9, xa_be_x64_simd_lane_loop/11, xa_be_x64_emit_v_lane_op/11, xa_be_x64_emit_v_binop/9, xa_be_x64_op_xmm_reg/4, xa_be_x64_emit_soft_fma/11, xa_be_x64_emit_hw_fma/11, xa_be_x64_emit_hw_fma_core/11, xa_be_x64_emit_v_fma/8, xa_be_x64_pack_movemask_loop/6, xa_be_x64_emit_v_movemask/8, xa_be_x64_simd_red_float_step/6, xa_be_x64_simd_red_float_loop/9, xa_be_x64_simd_red_int_loop/8, xa_be_x64_emit_v_reduce/8, xa_be_x64_cmp_op_p/1, xa_be_x64_cmp_op_cc/1, xa_be_x64_sel_op_gpr/4, xa_be_x64_sel_arm_ok_p/4, xa_be_x64_const_flags_safe_p/1, xa_be_x64_emit_sel_load_gpr/5, xa_be_x64_emit_sel_cmov/7, xa_be_x64_emit_sel_branch/9, xa_be_x64_emit_select/9, xa_be_x64_emit_memcpy_imm_qwords/3, xa_be_x64_emit_memcpy_imm_bytes/3, xa_be_x64_emit_memcpy_imm/3, xa_be_x64_v_op_xid/4, xa_be_x64_v_bytes/1, xa_be_x64_v_addr/6, xa_be_x64_v_binop_opc/3, xa_be_x64_v_fast_binop/9, xa_be_x64_v_float_p/1, xa_be_x64_v_fast_fma/7, xa_be_x64_v_fast_broadcast/7, xa_be_x64_emit_v_fast/9, xa_be_x64_v_fast_extract/9, xa_be_x64_v_wide_inst_p/4, xa_be_x64_emit_v_extract_mem/10, xa_be_x64_emit_v_widen_mem/8, xa_be_x64_emit_v_widen_lanes/7, xa_be_x64_wide_ty_p/1, xa_be_x64_wide_ops_p/2, xa_be_x64_wide_params_p/1, xa_be_x64_wide_tys_p/1, xa_be_x64_wide_dsts_p/1, xa_be_x64_call_op_p/1, xa_be_x64_wide_abi_site/1, xa_be_x64_wide_abi_blks/4, xa_be_x64_wide_abi_insts/4, xa_be_x64_lower_inst/5, xa_be_x64_sys_num/1, xa_be_x64_emit_fma/10, xa_be_x64_bref_var_pairs/6, xa_be_x64_pairs_have_ymm_p/1, xa_be_x64_pairs_widen/2, xa_be_x64_bref_edge_movs/3, xa_be_x64_const_edge_args/7, xa_be_x64_edge_has_const_p/1, xa_be_x64_bref_has_copies_p/3, xa_be_x64_emit_edge_copies_movs/5, xa_be_x64_emit_edge_copies/5, xa_be_x64_emit_jump_to_bref/6, xa_be_x64_load_imm_typed_args/6, xa_be_x64_partition_ret_args/5, xa_be_x64_typed_reg_pairs/7, xa_be_x64_store_mv_extra_typed/7, xa_be_x64_emit_ret/4, xa_be_x64_store_mv_extra/8, xa_be_x64_mv_reg_pairs_typed/7, xa_be_x64_emit_mv_fwd_epilogue/2, xa_be_x64_retguard_code/1, xa_be_x64_emit_tailcall_clo/5, xa_be_x64_emit_switch_arms/9, xa_be_x64_jtbl_prep_arms/6, xa_be_x64_emit_jtbl_data/5, xa_be_x64_emit_jtbl_tramps/5, xa_be_x64_emit_switch_jtbl/6, xa_be_x64_invert_cc/1, xa_be_x64_emit_cc_br/8, xa_be_x64_emit_fcmp2_br/8, xa_be_x64_count_ops_wl/2, xa_be_x64_count_insts_uses/4, xa_be_x64_count_fn_uses_blks/4, xa_be_x64_bref_var_count_loop/3, xa_be_x64_bref_subst_safe_loop/3, xa_be_x64_bref_subst_safe_p/4, xa_be_x64_bref_subst_args/4, xa_be_x64_bref_subst/3, xa_be_x64_and_test_info/6, xa_be_x64_fusible_br_kind/7, xa_be_x64_fusible_br_p/4, xa_be_x64_lower_fused_and_br/8, xa_be_x64_lower_fused_br/7, xa_be_x64_emit_trap_call/3, xa_be_x64_emit_trap_call_cold/3, xa_be_x64_trap_label/1, xa_be_x64_lower_term/6, xa_be_x64_collect_handler_params/7, xa_be_x64_emit_handler_entry/3, xa_be_x64_fusible_load_zext_p/3, xa_be_x64_lower_blk_insts/7, xa_be_x64_try_vload_widen/4, xa_be_x64_bool_join_info/3, xa_be_x64_build_bool_joins/5, xa_be_x64_resolve_bref/3, xa_be_x64_norm_term_bjoin/2, xa_be_x64_lower_blks_loop/4, xa_be_x64_partition_cold_order_ex/5, xa_be_x64_partition_cold_order/4, xa_be_x64_alloc_blk_lbls/4, xa_be_x64_chk_reg_p/1, xa_be_x64_chk_cc_p/1, xa_be_x64_chk_one_inst/3, xa_be_x64_chk_neg_rbp_p/1, xa_be_x64_ir_uses_neg_rbp_p/1, xa_be_x64_chk_scan_loop/10, xa_be_x64_chk_local_refs/3, xa_be_x64_check_ir_opts/4, xa_be_x64_ir_first_pushi/1, xa_be_x64_check_ir/3, xa_be_x64_peep_al_get/2, xa_be_x64_peep_al_del_copy/3, xa_be_x64_peep_al_del_and/3, xa_be_x64_peep_al_del_slot_reg/3, xa_be_x64_peep_al_del_slot_off/3, xa_be_x64_peep_skip_unref_lbls/2, xa_be_x64_peep_local_lbl_p/1, xa_be_x64_peep_label_info/3, xa_be_x64_peep_flag_sink_p/1, xa_be_x64_peep_flag_transp_p/1, xa_be_x64_peep_flags_dead_next_p/3, xa_be_x64_peep_leading_lbl_p/2, xa_be_x64_peep_overwrites_gpr_p/2, xa_be_x64_peep_trim_acc_lbl/2, xa_be_x64_peep_single_gpr_def_p/1, xa_be_x64_peep_logic_op_p/1, xa_be_x64_peep_addsub_op_p/1, xa_be_x64_peep_fold_lea_load/2, xa_be_x64_peep_fold_lea_copy/2, xa_be_x64_peep_run/9, xa_be_x64_fn_has_jtbl_or_fp_p/5, xa_be_x64_blk_has_fp_get_p/3, xa_be_x64_peephole/4, xa_be_x64_ins_rbp_below_p/2, xa_be_x64_ir_uses_rbp_below_p/2, xa_be_x64_patch_prologue_sub/5, xa_be_x64_trim_frame/2, xa_be_x64_emit_fn_body_ex/18, xa_be_x64_gcd_split/6, xa_be_x64_gcd_skip_nils/3, xa_be_x64_gcd/5, xa_be_x64_gcd_last/1, xa_be_x64_gcd_cold_idx/3, xa_be_x64_gcd_set_count/4, xa_be_x64_emit_fn_body/17, xa_be_x64_compile_fn_with_tgt/7, xa_be_x64_compile_fn_ra/7, xa_be_x64_compile_fn_opts/6, xa_be_x64_compile_fn/5, xa_be_x64_build_data_map_loop/2, xa_be_x64_compile_mod_loop_tgt/8, xa_be_x64_compile_mod_loop_opts/7, xa_be_x64_compile_mod_loop/6, xa_be_x64_compile_mod_full_opts/7, xa_be_x64_compile_mod_opts/5, xa_be_x64_compile_mod/4, xa_be_x64_jit_ext_tbl/2, xa_be_x64_jit_seed_tbl/3, xa_be_x64_jit_lookup_ext/2, xa_be_x64_jit_rel32_safe_p/2, xa_be_x64_jit_collect_lbls/2, xa_be_x64_jit_collect_irs_lbls/2, xa_be_x64_jit_norm_irs/2, xa_be_x64_jit_ext_target/2, xa_be_x64_cmod_reset_code/1, xa_be_x64_cmod_reset_hot/1, xa_be_x64_cmod_set_pure_o2/2, xa_be_x64_jit_free_ven_id/3, xa_be_x64_jit_add_veneer/5, xa_be_x64_jit_rw_branch/8, xa_be_x64_jit_rw_ins/6, xa_be_x64_jit_rw_loop/6, xa_be_x64_jit_rewrite_data/4, xa_be_x64_jit_stream_irs/6, xa_be_x64_emit_jit/6, xa_be_x64_jit_init_program_ir/3, xa_be_x64_jit_compile_irs/9, xa_be_x64_compile_jit_from_cmod/3, xa_be_x64_compile_jit/3, xa_be_x64_compile_jit_sandbox/4, xa_be_x64_check_all_fns_ir/2, xa_be_x64_ir_has_pushi_p/1, xa_be_x64_ir_has_op_p/2, xa_be_x64_ir_has_exact_op_p/2, xa_be_x64_ir_index_exact/3, xa_be_x64_ir_has_r10_copy_p/1, xa_be_x64_ir_has_lbl_ref_p/2, xa_be_x64_ir_has_lbl_def_p/2, xa_be_x64_ir_has_mov_reg_p/2, xa_be_x64_ir_has_src_reg_p/2, xa_be_x64_ir_count_op/3, xa_be_x64_tail_frame_test_loop/4, xa_be_x64_tail_frame_selftest/1, xa_be_x64_ir_fuel_tick_tgts/2, xa_be_x64_ir_has_fuel_stub_p/2, xa_be_x64_fuel_loop_tgts_ok_p/3, xa_be_x64_fuel_ticks_ok_p/3, xa_be_x64_ir_refs_fuel_p/1, xa_be_x64_jit_selftest/1, xa_be_x64_simd_selftest/0, xa_be_x64_simd_st_nonnil/2, xa_be_x64_selftest/0]).
 -export_type([xa_be_x64_str_list/0, xa_be_x64_i64_list/0, xa_be_x64_i64_pair/0, xa_be_x64_slot_map/0, xa_be_x64_reg_off_list/0, xa_be_x64_alist/2]).
 
 %% Backend x86-64 type aliases (Wave 1+2 parameterized containers).
@@ -398,6 +398,39 @@ xa_be_x64_xmm_id(Rname) ->
             end
     end.
 
+%% Parse a 256-bit "ymmN" edge-copy location name (tagged by `xa-be-x64-ymm-loc` for 32-byte vector vregs) to its
+%% register id, or -1.
+xa_be_x64_ymm_id(Rname) ->
+    case (not is_list(Rname)) of
+        true -> -1;
+        false ->
+            N = al_len(Rname),
+            case ((N =:= 4) andalso (al_at(Rname, 0) =:= 121) andalso (al_at(Rname, 1) =:= 109) andalso (al_at(Rname, 2) =:= 109)) of
+                true -> C3 = al_at(Rname, 3),
+                case ((C3 >= 48) andalso (C3 =< 57)) of
+                    true -> al_wrap((C3 - 48));
+                    false -> -1
+                end;
+                false -> case ((N =:= 5) andalso (al_at(Rname, 0) =:= 121) andalso (al_at(Rname, 1) =:= 109) andalso (al_at(Rname, 2) =:= 109) andalso (al_at(Rname, 3) =:= 49)) of
+                    true -> C4 = al_at(Rname, 4),
+                    case ((C4 >= 48) andalso (C4 =< 53)) of
+                        true -> al_wrap((10 + al_wrap((C4 - 48))));
+                        false -> -1
+                    end;
+                    false -> -1
+                end
+            end
+    end.
+
+%% Retag an XMM register location of a 32-byte vector vreg as "ymmN" so parallel copies move all 256 bits; a
+%% 256-bit vector is never spilled (its 16-byte slots cannot hold it), so any other location fails closed.
+xa_be_x64_ymm_loc(Loc) ->
+    Xid = xa_be_x64_xmm_id(Loc),
+    case (Xid >= 0) of
+        true -> ("ymm" ++ al_str(Xid));
+        false -> error(("x64 SIMD: 256-bit vector not register-resident at a block edge: " ++ format_sexp(Loc)))
+    end.
+
 %% Frame descriptor:
 %% (vec 'x64-frame counted-p frameless-p n-gc-ra max-stage-slots n-tot
 %%      stage-start saved-roots-regs saved-raw-offs raw-off-map
@@ -696,7 +729,7 @@ xa_be_x64_movs_need_tmp_p(Movs) ->
         false -> case al_truthy(begin
     D = al_nth(1, al_car(Movs)),
     S = al_nth(2, al_car(Movs)),
-    (((is_list(D) andalso D =/= []) andalso ((al_car(D) =:= 'scratch-slot') orelse (al_car(D) =:= 'fp-tmp') orelse (al_car(D) =:= 'fp-tmp2') orelse (al_car(D) =:= 'simd-tmp') orelse (al_car(D) =:= 'simd-tmp2'))) orelse ((is_list(S) andalso S =/= []) andalso ((al_car(S) =:= 'scratch-slot') orelse (al_car(S) =:= 'fp-tmp') orelse (al_car(S) =:= 'fp-tmp2') orelse (al_car(S) =:= 'simd-tmp') orelse (al_car(S) =:= 'simd-tmp2'))))
+    (((is_list(D) andalso D =/= []) andalso ((al_car(D) =:= 'scratch-slot') orelse (al_car(D) =:= 'fp-tmp') orelse (al_car(D) =:= 'fp-tmp2') orelse (al_car(D) =:= 'simd-tmp') orelse (al_car(D) =:= 'simd-tmp2') orelse (al_car(D) =:= 'ymm-tmp'))) orelse ((is_list(S) andalso S =/= []) andalso ((al_car(S) =:= 'scratch-slot') orelse (al_car(S) =:= 'fp-tmp') orelse (al_car(S) =:= 'fp-tmp2') orelse (al_car(S) =:= 'simd-tmp') orelse (al_car(S) =:= 'simd-tmp2') orelse (al_car(S) =:= 'ymm-tmp'))))
 end) of
             true -> true;
             false -> xa_be_x64_movs_need_tmp_p(al_cdr(Movs))
@@ -1187,7 +1220,12 @@ xa_be_x64_resolve_loc_typed(Loc, SimdP, Fr) ->
                 Xid = xa_be_x64_xmm_id(Loc),
                 case (Xid >= 0) of
                     true -> [xmm | Xid];
-                    false -> error(("Unknown x64 register: " ++ Loc))
+                    false ->
+                        Yid = xa_be_x64_ymm_id(Loc),
+                        case (Yid >= 0) of
+                            true -> [ymm | Yid];
+                            false -> error(("Unknown x64 register: " ++ Loc))
+                        end
                 end
         end;
         false -> case (is_list(Loc) andalso Loc =/= []) of
@@ -1220,7 +1258,10 @@ end | Off]
                                         true -> ['mem-simd' | xa_be_x64_fr_tmp0(Fr)];
                                         false -> case (Tag =:= 'simd-tmp2') of
                                             true -> ['mem-simd' | xa_be_x64_fr_tmp1(Fr)];
-                                            false -> error(("Unsupported loc: " ++ format_sexp(Loc)))
+                                            false -> case (Tag =:= 'ymm-tmp') of
+                                                true -> ['mem-ymm' | xa_be_x64_fr_tmp3(Fr)];
+                                                false -> error(("Unsupported loc: " ++ format_sexp(Loc)))
+                                            end
                                         end
                                     end
                                 end
@@ -1299,38 +1340,58 @@ xa_be_x64_pick_gpr_temp(Forbid) ->
 xa_be_x64_pick_xmm_temp(Forbid) ->
     xa_be_x64_pick_temp_loop([15, 14, 0, 1, 2, 3], Forbid).
 
-%% Emit a move loading a resolved GPR, rbp-relative slot, or XMM operand into a target GPR.
+%% Emit a move loading a resolved GPR, any rbp-relative slot (8 bytes), or XMM operand into a target GPR; a dead
+%% (nil) location is a no-op and any other location fails closed.
 xa_be_x64_load_gpr(Xloc, Reg, St) ->
-    Tag = al_car(Xloc),
-    Val = al_cdr(Xloc),
+    Tag = case (is_list(Xloc) andalso Xloc =/= []) of
+        true -> al_car(Xloc);
+        false -> nil
+    end,
+    Val = case (is_list(Xloc) andalso Xloc =/= []) of
+        true -> al_cdr(Xloc);
+        false -> nil
+    end,
     case (Tag =:= gpr) of
         true -> case (Val =:= Reg) of
             true -> St;
             false -> xa_be_x64_emit([1, Reg, Val], St)
         end;
-        false -> case (Tag =:= mem) of
+        false -> case ((Tag =:= mem) orelse (Tag =:= 'mem-simd') orelse (Tag =:= 'mem-16tmp') orelse (Tag =:= 'mem-ymm')) of
             true -> xa_be_x64_emit([2, Reg, 5, Val], St);
             false -> case (Tag =:= xmm) of
                 true -> xa_be_x64_emit([80, Reg, Val], St);
-                false -> St
+                false -> case (Tag =:= nil orelse Tag =:= []) of
+                    true -> St;
+                    false -> error(("x64: GPR load from unsupported location " ++ format_sexp(Xloc)))
+                end
             end
         end
     end.
 
-%% Emit a move storing a GPR value into a resolved GPR, rbp-relative slot, or XMM operand.
+%% Emit a move storing a GPR value into a resolved GPR, any rbp-relative slot (8 bytes), or XMM operand; a dead
+%% (nil) location is a no-op and any other location fails closed.
 xa_be_x64_store_gpr(Xloc, Reg, St) ->
-    Tag = al_car(Xloc),
-    Val = al_cdr(Xloc),
+    Tag = case (is_list(Xloc) andalso Xloc =/= []) of
+        true -> al_car(Xloc);
+        false -> nil
+    end,
+    Val = case (is_list(Xloc) andalso Xloc =/= []) of
+        true -> al_cdr(Xloc);
+        false -> nil
+    end,
     case (Tag =:= gpr) of
         true -> case (Val =:= Reg) of
             true -> St;
             false -> xa_be_x64_emit([1, Val, Reg], St)
         end;
-        false -> case (Tag =:= mem) of
+        false -> case ((Tag =:= mem) orelse (Tag =:= 'mem-simd') orelse (Tag =:= 'mem-16tmp') orelse (Tag =:= 'mem-ymm')) of
             true -> xa_be_x64_emit([3, 5, Val, Reg], St);
             false -> case (Tag =:= xmm) of
                 true -> xa_be_x64_emit([79, Val, Reg], St);
-                false -> St
+                false -> case (Tag =:= nil orelse Tag =:= []) of
+                    true -> St;
+                    false -> error(("x64: GPR store to unsupported location " ++ format_sexp(Xloc)))
+                end
             end
         end
     end.
@@ -1357,7 +1418,10 @@ xa_be_x64_load_xmm(Xloc, Xreg, Fr, St) ->
                 true -> xa_be_x64_emit([97, Xreg, 5, Val], St);
                 false -> case (Tag =:= gpr) of
                     true -> xa_be_x64_emit([79, Xreg, Val], St);
-                    false -> St
+                    false -> case ((Tag =:= ymm) orelse (Tag =:= 'mem-ymm')) of
+                        true -> error(("x64 SIMD: 128-bit load from a 256-bit location " ++ format_sexp(Xloc)));
+                        false -> St
+                    end
                 end
             end
         end
@@ -1398,14 +1462,28 @@ xa_be_x64_store_xmm(Xloc, Xreg, Fr, St) ->
                 true -> xa_be_x64_emit([98, 5, Val, Xreg], St);
                 false -> case (Tag =:= gpr) of
                     true -> xa_be_x64_emit([80, Val, Xreg], St);
-                    false -> St
+                    false -> case ((Tag =:= ymm) orelse (Tag =:= 'mem-ymm')) of
+                        true -> error(("x64 SIMD: 128-bit store to a 256-bit location " ++ format_sexp(Xloc)));
+                        false -> St
+                    end
                 end
             end
         end
     end.
 
+%% Narrow a widened 256-bit location to its 128-bit view: `ymm` -> `xmm` register, `mem-ymm` temp -> `mem-simd`.
+xa_be_x64_narrow_xloc(Xloc) ->
+    case (al_car(Xloc) =:= ymm) of
+        true -> [xmm | al_cdr(Xloc)];
+        false -> case (al_car(Xloc) =:= 'mem-ymm') of
+            true -> ['mem-simd' | al_cdr(Xloc)];
+            false -> Xloc
+        end
+    end.
+
 %% Emit a move between any two resolved x86-64 locations, routing mem-to-mem copies through
-%% unallocated scratch r11 (two 8-byte moves for 16-byte SIMD slots).
+%% unallocated scratch r11 (two 8-byte moves for 16-byte SIMD slots). 256-bit `ymm` registers move to each other
+%% (`vmovapd`) and to the 32-byte `mem-ymm` cycle temp (`vmovupd`); any other `ymm`/`mem-ymm` move is narrowed.
 xa_be_x64_mov_xloc(DstXloc, SrcXloc, Fr, St) ->
     case (DstXloc =:= SrcXloc) of
         true -> St;
@@ -1414,23 +1492,38 @@ xa_be_x64_mov_xloc(DstXloc, SrcXloc, Fr, St) ->
             Dv = al_cdr(DstXloc),
             ST = al_car(SrcXloc),
             Sv = al_cdr(SrcXloc),
-            case (Dt =:= gpr) of
-                true -> xa_be_x64_load_gpr(SrcXloc, Dv, St);
-                false -> case (ST =:= gpr) of
-                    true -> xa_be_x64_store_gpr(DstXloc, Sv, St);
-                    false -> case (Dt =:= xmm) of
-                        true -> xa_be_x64_load_xmm(SrcXloc, Dv, Fr, St);
-                        false -> case (ST =:= xmm) of
-                            true -> xa_be_x64_store_xmm(DstXloc, Sv, Fr, St);
-                            false -> case (((Dt =:= 'mem-simd') orelse (Dt =:= 'mem-16tmp')) andalso ((ST =:= 'mem-simd') orelse (ST =:= 'mem-16tmp'))) of
-                                true -> _Th1 = St,
-                                _Th2 = xa_be_x64_emit([2, 11, 5, Sv], _Th1),
-                                _Th3 = xa_be_x64_emit([3, 5, Dv, 11], _Th2),
-                                _Th4 = xa_be_x64_emit([2, 11, 5, al_wrap((Sv + 8))], _Th3),
-                                xa_be_x64_emit([3, 5, al_wrap((Dv + 8)), 11], _Th4);
-                                false -> _Th1_1 = St,
-                                _Th2_1 = xa_be_x64_emit([2, 11, 5, Sv], _Th1_1),
-                                xa_be_x64_emit([3, 5, Dv, 11], _Th2_1)
+            case ((Dt =:= ymm) orelse (ST =:= ymm) orelse (Dt =:= 'mem-ymm') orelse (ST =:= 'mem-ymm')) of
+                true -> case ((Dt =:= ymm) andalso (ST =:= ymm)) of
+                    true -> xa_be_x64_emit([164, Dv, Sv], St);
+                    false -> case ((Dt =:= ymm) andalso (ST =:= 'mem-ymm')) of
+                        true -> xa_be_x64_emit([106, Dv, 5, Sv], St);
+                        false -> case ((Dt =:= 'mem-ymm') andalso (ST =:= ymm)) of
+                            true -> xa_be_x64_emit([107, 5, Dv, Sv], St);
+                            false -> case ((Dt =:= 'mem-ymm') andalso (ST =:= 'mem-ymm')) of
+                                true -> error("x64 SIMD: 256-bit cycle temp copied onto itself");
+                                false -> xa_be_x64_mov_xloc(xa_be_x64_narrow_xloc(DstXloc), xa_be_x64_narrow_xloc(SrcXloc), Fr, St)
+                            end
+                        end
+                    end
+                end;
+                false -> case (Dt =:= gpr) of
+                    true -> xa_be_x64_load_gpr(SrcXloc, Dv, St);
+                    false -> case (ST =:= gpr) of
+                        true -> xa_be_x64_store_gpr(DstXloc, Sv, St);
+                        false -> case (Dt =:= xmm) of
+                            true -> xa_be_x64_load_xmm(SrcXloc, Dv, Fr, St);
+                            false -> case (ST =:= xmm) of
+                                true -> xa_be_x64_store_xmm(DstXloc, Sv, Fr, St);
+                                false -> case (((Dt =:= 'mem-simd') orelse (Dt =:= 'mem-16tmp')) andalso ((ST =:= 'mem-simd') orelse (ST =:= 'mem-16tmp'))) of
+                                    true -> _Th1 = St,
+                                    _Th2 = xa_be_x64_emit([2, 11, 5, Sv], _Th1),
+                                    _Th3 = xa_be_x64_emit([3, 5, Dv, 11], _Th2),
+                                    _Th4 = xa_be_x64_emit([2, 11, 5, al_wrap((Sv + 8))], _Th3),
+                                    xa_be_x64_emit([3, 5, al_wrap((Dv + 8)), 11], _Th4);
+                                    false -> _Th1_1 = St,
+                                    _Th2_1 = xa_be_x64_emit([2, 11, 5, Sv], _Th1_1),
+                                    xa_be_x64_emit([3, 5, Dv, 11], _Th2_1)
+                                end
                             end
                         end
                     end
@@ -2128,8 +2221,37 @@ xa_be_x64_mir_2addr_p(Opstr) ->
                 111 -> (Opstr =:= "l.or");
                 120 -> (Opstr =:= "l.xor");
                 102 -> ((Opstr =:= "l.fadd") orelse (Opstr =:= "l.fsub") orelse (Opstr =:= "l.fmul") orelse (Opstr =:= "l.fdiv"));
+                112 -> (Opstr =:= "l.ptr.add");
                 _ -> nil
             end
+    end.
+
+%% Use index the destination of a SIMD op prefers to share (RA `tied` hint), or nil: `v.fma` accumulates into its
+%% addend (vfmadd231 dst = a*b + dst), 128-bit `v.add`/`v.mul`/`v.cmpeq` are 2-address SSE (dst op= src), and a
+%% `v.extract`/`v.widen` reusing its dying source register needs no copy.
+xa_be_x64_mir_v_tie_idx(Opstr, RawArgs, Dsts) ->
+    case (Opstr =:= "v.fma") of
+        true -> case ((xa_list_len(RawArgs) =:= 3) andalso (xa_air_v_op_tag(al_nth(0, RawArgs)) =:= var) andalso (xa_air_v_op_tag(al_nth(1, RawArgs)) =:= var) andalso (xa_air_v_op_tag(al_nth(2, RawArgs)) =:= var)) of
+            true -> 2;
+            false -> nil
+        end;
+        false -> case ((Opstr =:= "v.add") orelse (Opstr =:= "v.mul") orelse (Opstr =:= "v.cmpeq") orelse (Opstr =:= "v.or")) of
+            true -> case ((is_list(RawArgs) andalso RawArgs =/= []) andalso (xa_air_v_op_tag(al_car(RawArgs)) =:= var) andalso (is_list(Dsts) andalso Dsts =/= []) andalso (xa_air_type_bytes(xa_air_v_dst_type(al_car(Dsts))) =< 16)) of
+                true -> 0;
+                false -> nil
+            end;
+            false -> case ((Opstr =:= "v.extract") orelse (Opstr =:= "v.widen")) of
+                true -> Src = case ((is_list(RawArgs) andalso RawArgs =/= []) andalso (xa_air_v_op_tag(al_car(RawArgs)) =:= 'imm-type')) of
+                    true -> al_cdr(RawArgs);
+                    false -> RawArgs
+                end,
+                case ((is_list(Src) andalso Src =/= []) andalso (xa_air_v_op_tag(al_car(Src)) =:= var)) of
+                    true -> 0;
+                    false -> nil
+                end;
+                false -> nil
+            end
+        end
     end.
 
 %% Attach x86-64 RA definition constraints (fixed rax/rdx for div/rem/mulh/cas/cycles/sys,
@@ -2178,7 +2300,10 @@ xa_be_x64_mir_build_defs_loop(Dvids, Idx, VrepM, Fixed0, Trets, NTrets, Tfp, Cal
             Con = case ((Idx =:= 0) andalso (not (Fixed0 =:= nil orelse Fixed0 =:= []))) of
                 true -> [fixed, Fixed0];
                 false -> case ((Idx =:= 0) andalso al_truthy(Tied0Ok)) of
-                    true -> [tied, 0];
+                    true -> [tied, case is_number(Tied0Ok) of
+    true -> Tied0Ok;
+    false -> 0
+end];
                     false -> case al_truthy(CallOrRet) of
                         true -> case al_truthy(FpOrSimd) of
                             true -> case (Fidx < 8) of
@@ -2316,9 +2441,13 @@ xa_be_x64_mir_inst(Ins, Vmap, VrepM, Target, AllCallerClobs) ->
         xa_air_ra_mk_minst(Opstr, Uses, Defs, Clobbers, Flags);
         false -> case (C0 =:= 118) of
             true -> Uses_1 = xa_be_x64_mir_add_uses_nofixed(RawArgs, Vmap, VrepM, nil),
+            Tie = case ((is_list(Uses_1) andalso Uses_1 =/= []) andalso (is_list(DefVids) andalso DefVids =/= [])) of
+                true -> xa_be_x64_mir_v_tie_idx(Opstr, RawArgs, xa_air_inst_dsts(Ins));
+                false -> nil
+            end,
             Defs_1 = case (DefVids =:= nil orelse DefVids =:= []) of
                 true -> nil;
-                false -> xa_be_x64_mir_build_defs_loop(DefVids, 0, VrepM, nil, nil, 0, nil, nil, nil, 0, 0, nil)
+                false -> xa_be_x64_mir_build_defs_loop(DefVids, 0, VrepM, nil, nil, 0, nil, nil, Tie, 0, 0, nil)
             end,
             xa_air_ra_mk_minst(Opstr, Uses_1, Defs_1, nil, 0);
             false -> Attrs = xa_air_inst_attrs(Ins),
@@ -7504,6 +7633,676 @@ xa_be_x64_emit_memcpy_imm(Off, Rem, St) ->
     end,
     xa_be_x64_emit_memcpy_imm_bytes(Off2, Rem2, St2).
 
+%% XMM register id of a vector var operand, or -1 (a spilled vreg or a constant).
+xa_be_x64_v_op_xid(Op, LocMap, Vmap, Fr) ->
+    case ((is_list(Op) andalso Op =/= []) andalso (xa_air_v_op_tag(Op) =:= var)) of
+        true -> xa_be_x64_op_xmm_id(xa_be_x64_vreg_loc(xa_air_v_op_arg1(Op), LocMap, Vmap, Fr));
+        false -> -1
+    end.
+
+%% Byte width of an AIR vector type, or 0 for a non-vector type.
+xa_be_x64_v_bytes(Vty) ->
+    case ((is_list(Vty) andalso Vty =/= []) andalso (al_car(Vty) =:= vec)) of
+        true -> al_nth(3, xa_be_x64_vec_info(Vty));
+        false -> 0
+    end.
+
+%% Resolve a register-resident SIMD address `base + off` (base in a GPR) to `(list base-reg disp st)`: an i32
+%% immediate offset folds into the displacement, a GPR offset is summed into scratch r11 with one lea. Returns nil
+%% when the base or offset is not register-resident, leaving the memory-staged lowering to handle it.
+xa_be_x64_v_addr(OpBase, OpOff, LocMap, Vmap, Fr, St) ->
+    Bg = xa_be_x64_sel_op_gpr(OpBase, LocMap, Vmap, Fr),
+    case (Bg < 0) of
+        true -> nil;
+        false -> case ((xa_air_v_op_tag(OpOff) =:= 'imm-i') andalso al_truthy(xa_be_x64_i32_fits(xa_air_v_op_arg1(OpOff)))) of
+            true -> [Bg, xa_air_v_op_arg1(OpOff), St];
+            false -> Og = xa_be_x64_sel_op_gpr(OpOff, LocMap, Vmap, Fr),
+            case ((Og < 0) orelse (Og =:= 4)) of
+                true -> nil;
+                false -> [11, 0, xa_be_x64_emit([148, 11, Bg, Og, 0, 0], St)]
+            end
+        end
+    end.
+
+%% Opcode of a register-resident vector binop: 3-operand VEX for 32-byte vectors (AVX/AVX2) and 2-address SSE2/SSE
+%% for 16-byte vectors; nil for a lane type without a native form (the lane-emulation lowering handles it).
+xa_be_x64_v_binop_opc(Opstr, Ety, Tb) ->
+    case (Tb =:= 32) of
+        true -> case (Opstr =:= "v.add") of
+            true -> case (Ety =:= "f64") of
+                true -> 108;
+                false -> case (Ety =:= "f32") of
+                    true -> 123;
+                    false -> case (Ety =:= "i32") of
+                        true -> 129;
+                        false -> case (Ety =:= "i64") of
+                            true -> 172;
+                            false -> nil
+                        end
+                    end
+                end
+            end;
+            false -> case (Opstr =:= "v.mul") of
+                true -> case (Ety =:= "f64") of
+                    true -> 109;
+                    false -> case (Ety =:= "f32") of
+                        true -> 124;
+                        false -> case (Ety =:= "i32") of
+                            true -> 130;
+                            false -> nil
+                        end
+                    end
+                end;
+                false -> case (Opstr =:= "v.cmpeq") of
+                    true -> case (Ety =:= "i8") of
+                        true -> 131;
+                        false -> nil
+                    end;
+                    false -> case (Opstr =:= "v.or") of
+                        true -> 174;
+                        false -> nil
+                    end
+                end
+            end
+        end;
+        false -> case (Tb =:= 16) of
+            true -> case (Opstr =:= "v.add") of
+                true -> case (Ety =:= "f64") of
+                    true -> 99;
+                    false -> case (Ety =:= "f32") of
+                        true -> 169;
+                        false -> case (Ety =:= "i32") of
+                            true -> 154;
+                            false -> nil
+                        end
+                    end
+                end;
+                false -> case (Opstr =:= "v.mul") of
+                    true -> case (Ety =:= "f64") of
+                        true -> 100;
+                        false -> case (Ety =:= "f32") of
+                            true -> 170;
+                            false -> nil
+                        end
+                    end;
+                    false -> case (Opstr =:= "v.cmpeq") of
+                        true -> case (Ety =:= "i8") of
+                            true -> 82;
+                            false -> nil
+                        end;
+                        false -> case (Opstr =:= "v.or") of
+                            true -> 83;
+                            false -> nil
+                        end
+                    end
+                end
+            end;
+            false -> nil
+        end
+    end.
+
+%% Register-resident vector binop: 32-byte forms are 3-operand VEX; 16-byte forms are 2-address SSE, computing
+%% `a op b` in place when dst = a, after a register copy when dst is distinct, and commuted for integer lanes or the
+%% bitwise `v.or` when dst = b (float arithmetic keeps the `a op b` operand order, so NaN-payload selection matches
+%% the scalar path).
+xa_be_x64_v_fast_binop(Opstr, Args, D0Xloc, D0Ty, Valtbl, LocMap, Vmap, Fr, St) ->
+    OpA = al_nth(0, Args),
+    OpB = al_nth(1, Args),
+    Vty = xa_air_v_op_type(OpA, Valtbl),
+    Vi = xa_be_x64_vec_info(Vty),
+    Ety = al_nth(0, Vi),
+    Tb = xa_be_x64_v_bytes(Vty),
+    Opc = xa_be_x64_v_binop_opc(Opstr, Ety, Tb),
+    Dx = xa_be_x64_op_xmm_id(D0Xloc),
+    Ax = xa_be_x64_v_op_xid(OpA, LocMap, Vmap, Fr),
+    Bx = xa_be_x64_v_op_xid(OpB, LocMap, Vmap, Fr),
+    case ((Opc =:= nil orelse Opc =:= []) orelse (Dx < 0) orelse (Ax < 0) orelse (Bx < 0)) of
+        true -> nil;
+        false -> case (Tb =:= 32) of
+            true -> xa_be_x64_emit([Opc, Dx, Ax, Bx], St);
+            false -> case (Dx =:= Ax) of
+                true -> xa_be_x64_emit([Opc, Dx, Bx], St);
+                false -> case (not (Dx =:= Bx)) of
+                    true -> _Th1 = St,
+                    _Th2 = xa_be_x64_emit([152, Dx, Ax], _Th1),
+                    xa_be_x64_emit([Opc, Dx, Bx], _Th2);
+                    false -> case (al_truthy(xa_be_x64_v_float_p(Ety)) andalso (not (Opstr =:= "v.or"))) of
+                        true -> nil;
+                        false -> xa_be_x64_emit([Opc, Dx, Ax], St)
+                    end
+                end
+            end
+        end
+    end.
+
+%% Whether a vector lane element type is floating point.
+xa_be_x64_v_float_p(Ety) ->
+    ((Ety =:= "f64") orelse (Ety =:= "f32")).
+
+%% Register-resident 32-byte `v.fma` (dst = a*b + c) as `vfmadd231` accumulating into the addend's register: the RA
+%% ties dst to c, otherwise c is first copied into a distinct dst. The 231 form keeps the operand order of the
+%% legacy kernels (and of their NaN-payload selection). When the RA gives dst a dying multiplicand's register
+%% instead (c stays live), `vfmadd213` computes the same single-rounding a*b + c in place.
+xa_be_x64_v_fast_fma(Args, D0Xloc, D0Ty, LocMap, Vmap, Fr, St) ->
+    Vi = xa_be_x64_vec_info(D0Ty),
+    Ety = al_nth(0, Vi),
+    Tb = al_nth(3, Vi),
+    Opc = case (Tb =:= 32) of
+        true ->
+            case (Ety =:= "f64") of
+                true -> 110;
+                false -> case (Ety =:= "f32") of
+                    true -> 125;
+                    false -> nil
+                end
+            end;
+        false -> nil
+    end,
+    Opc213 = case (Ety =:= "f64") of
+        true -> 175;
+        false -> 176
+    end,
+    Dx = xa_be_x64_op_xmm_id(D0Xloc),
+    Ax = xa_be_x64_v_op_xid(al_nth(0, Args), LocMap, Vmap, Fr),
+    Bx = xa_be_x64_v_op_xid(al_nth(1, Args), LocMap, Vmap, Fr),
+    Cx = xa_be_x64_v_op_xid(al_nth(2, Args), LocMap, Vmap, Fr),
+    case ((Opc =:= nil orelse Opc =:= []) orelse (Dx < 0) orelse (Ax < 0) orelse (Bx < 0) orelse (Cx < 0)) of
+        true -> nil;
+        false -> case (Dx =:= Cx) of
+            true -> xa_be_x64_emit([Opc, Dx, Ax, Bx], St);
+            false -> case (Dx =:= Ax) of
+                true -> xa_be_x64_emit([Opc213, Dx, Bx, Cx], St);
+                false -> case (Dx =:= Bx) of
+                    true -> xa_be_x64_emit([Opc213, Dx, Ax, Cx], St);
+                    false -> _Th1 = St,
+                    _Th2 = xa_be_x64_emit([164, Dx, Cx], _Th1),
+                    xa_be_x64_emit([Opc, Dx, Ax, Bx], _Th2)
+                end
+            end
+        end
+    end.
+
+%% Register-resident `v.broadcast`: a zero splat is the xor idiom; 32-byte f64/f32/i8 splats are AVX2
+%% vbroadcastsd/vbroadcastss/vpbroadcastb from a register; a 16-byte i8 splat multiplies the low byte by 0x01010101
+%% in r11 and pshufd-replicates the dword; a 16-byte f64 splat is unpcklpd. Other forms return nil.
+xa_be_x64_v_fast_broadcast(SrcOp, D0Xloc, D0Ty, LocMap, Vmap, Fr, St) ->
+    Vi = xa_be_x64_vec_info(D0Ty),
+    Ety = al_nth(0, Vi),
+    Tb = al_nth(3, Vi),
+    Dx = xa_be_x64_op_xmm_id(D0Xloc),
+    Tag = xa_air_v_op_tag(SrcOp),
+    ZeroP = (((Tag =:= 'imm-i') andalso (xa_air_v_op_arg1(SrcOp) =:= 0)) orelse ((Tag =:= 'imm-f') andalso (xa_air_v_op_arg1(SrcOp) =:= "0.0"))),
+    case (Dx < 0) of
+        true -> nil;
+        false -> case al_truthy(ZeroP) of
+            true -> case (Tb =:= 32) of
+                true -> xa_be_x64_emit([113, Dx, Dx, Dx], St);
+                false -> case (Tb =:= 16) of
+                    true -> xa_be_x64_emit([168, Dx, Dx], St);
+                    false -> nil
+                end
+            end;
+            false -> case ((Tb =:= 32) andalso ((Ety =:= "f64") orelse (Ety =:= "f32"))) of
+                true -> Sx = xa_be_x64_v_op_xid(SrcOp, LocMap, Vmap, Fr),
+                case (Sx < 0) of
+                    true -> nil;
+                    false ->
+                        xa_be_x64_emit([case (Ety =:= "f64") of
+    true -> 165;
+    false -> 166
+end, Dx, Sx], St)
+                end;
+                false -> case ((Tb =:= 32) andalso (Ety =:= "i8")) of
+                    true -> Sg = xa_be_x64_sel_op_gpr(SrcOp, LocMap, Vmap, Fr),
+                    case (Sg < 0) of
+                        true -> nil;
+                        false ->
+                            _Th1 = St,
+                            _Th2 = xa_be_x64_emit([79, Dx, Sg], _Th1),
+                            xa_be_x64_emit([133, Dx, Dx], _Th2)
+                    end;
+                    false -> case ((Tb =:= 16) andalso (Ety =:= "i8")) of
+                        true -> Sg_1 = xa_be_x64_sel_op_gpr(SrcOp, LocMap, Vmap, Fr),
+                        case (Sg_1 < 0) of
+                            true -> nil;
+                            false ->
+                                _Th1_1 = St,
+                                _Th2_1 = xa_be_x64_emit([1, 11, Sg_1], _Th1_1),
+                                _Th3 = xa_be_x64_emit([31, 11, 255], _Th2_1),
+                                _Th4 = xa_be_x64_emit([77, 11, 11, 16843009], _Th3),
+                                _Th5 = xa_be_x64_emit([79, Dx, 11], _Th4),
+                                xa_be_x64_emit([155, Dx, Dx, 0], _Th5)
+                        end;
+                        false -> case ((Tb =:= 16) andalso (Ety =:= "f64")) of
+                            true -> Sx_1 = xa_be_x64_v_op_xid(SrcOp, LocMap, Vmap, Fr),
+                            case (Sx_1 < 0) of
+                                true -> nil;
+                                false -> case (Sx_1 =:= Dx) of
+                                    true -> xa_be_x64_emit([101, Dx, Dx], St);
+                                    false -> _Th1_2 = St,
+                                    _Th2_2 = xa_be_x64_emit([152, Dx, Sx_1], _Th1_2),
+                                    xa_be_x64_emit([101, Dx, Dx], _Th2_2)
+                                end
+                            end;
+                            false -> case ((Tb =:= 16) andalso (Ety =:= "f32")) of
+                                true -> Sx_2 = xa_be_x64_v_op_xid(SrcOp, LocMap, Vmap, Fr),
+                                case (Sx_2 < 0) of
+                                    true -> nil;
+                                    false -> xa_be_x64_emit([155, Dx, Sx_2, 0], St)
+                                end;
+                                false -> nil
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Register-resident SIMD lowering (the hot path of the runtime vector kernels): vector operands in XMM/YMM
+%% registers and addresses as a base GPR plus an i32 immediate or a GPR offset, so each v.* op is one or two
+%% instructions with no stack staging. Returns nil when an operand is spilled or a form has no native encoding;
+%% the caller then uses the memory-staged 128-bit lowering, and fails closed for 256-bit vectors.
+xa_be_x64_emit_v_fast(Opstr, Args, D0Xloc, D0Ty, Valtbl, LocMap, Vmap, Fr, St) ->
+    HasTy = ((is_list(Args) andalso Args =/= []) andalso (xa_air_v_op_tag(al_car(Args)) =:= 'imm-type')),
+    Rem = case al_truthy(HasTy) of
+        true -> al_cdr(Args);
+        false -> Args
+    end,
+    case (Opstr =:= "v.load") of
+        true -> Vi = xa_be_x64_vec_info(D0Ty),
+        Fl = xa_be_x64_v_float_p(al_nth(0, Vi)),
+        Tb = al_nth(3, Vi),
+        Dx = xa_be_x64_op_xmm_id(D0Xloc),
+        Opc = case (Tb =:= 32) of
+            true -> case al_truthy(Fl) of
+                true -> 106;
+                false -> 127
+            end;
+            false -> case (Tb =:= 16) of
+                true -> case al_truthy(Fl) of
+                    true -> 97;
+                    false -> 81
+                end;
+                false -> nil
+            end
+        end,
+        Ad = case ((Opc =:= nil orelse Opc =:= []) orelse (Dx < 0)) of
+            true -> nil;
+            false -> xa_be_x64_v_addr(al_nth(0, Rem), al_nth(1, Rem), LocMap, Vmap, Fr, St)
+        end,
+        case (Ad =:= nil orelse Ad =:= []) of
+            true -> nil;
+            false -> xa_be_x64_emit([Opc, Dx, al_nth(0, Ad), al_nth(1, Ad)], al_nth(2, Ad))
+        end;
+        false -> case (Opstr =:= "v.store") of
+            true -> Vty = case al_truthy(HasTy) of
+                true -> xa_air_v_op_arg1(al_car(Args));
+                false -> xa_air_v_op_type(al_nth(2, Rem), Valtbl)
+            end,
+            Vi_1 = xa_be_x64_vec_info(Vty),
+            Fl_1 = xa_be_x64_v_float_p(al_nth(0, Vi_1)),
+            Tb_1 = xa_be_x64_v_bytes(Vty),
+            Sx = xa_be_x64_v_op_xid(al_nth(2, Rem), LocMap, Vmap, Fr),
+            Opc_1 = case (Tb_1 =:= 32) of
+                true -> case al_truthy(Fl_1) of
+                    true -> 107;
+                    false -> 128
+                end;
+                false -> case (Tb_1 =:= 16) of
+                    true -> case al_truthy(Fl_1) of
+                        true -> 98;
+                        false -> 151
+                    end;
+                    false -> nil
+                end
+            end,
+            Ad_1 = case ((Opc_1 =:= nil orelse Opc_1 =:= []) orelse (Sx < 0)) of
+                true -> nil;
+                false -> xa_be_x64_v_addr(al_nth(0, Rem), al_nth(1, Rem), LocMap, Vmap, Fr, St)
+            end,
+            case (Ad_1 =:= nil orelse Ad_1 =:= []) of
+                true -> nil;
+                false -> xa_be_x64_emit([Opc_1, al_nth(0, Ad_1), al_nth(1, Ad_1), Sx], al_nth(2, Ad_1))
+            end;
+            false -> case ((Opstr =:= "v.add") orelse (Opstr =:= "v.mul") orelse (Opstr =:= "v.cmpeq") orelse (Opstr =:= "v.or")) of
+                true -> xa_be_x64_v_fast_binop(Opstr, Args, D0Xloc, D0Ty, Valtbl, LocMap, Vmap, Fr, St);
+                false -> case (Opstr =:= "v.fma") of
+                    true -> xa_be_x64_v_fast_fma(Args, D0Xloc, D0Ty, LocMap, Vmap, Fr, St);
+                    false -> case (Opstr =:= "v.broadcast") of
+                        true -> xa_be_x64_v_fast_broadcast(al_car(Rem), D0Xloc, D0Ty, LocMap, Vmap, Fr, St);
+                        false -> case (Opstr =:= "v.movemask") of
+                            true -> SrcOp = al_car(Rem),
+                            Sty = xa_air_v_op_type(SrcOp, Valtbl),
+                            Ety = al_nth(0, xa_be_x64_vec_info(Sty)),
+                            Tb_2 = xa_be_x64_v_bytes(Sty),
+                            Sx_1 = xa_be_x64_v_op_xid(SrcOp, LocMap, Vmap, Fr),
+                            Opc_2 = case (not (Ety =:= "i8")) of
+                                true -> nil;
+                                false -> case (Tb_2 =:= 32) of
+                                    true -> 132;
+                                    false -> case (Tb_2 =:= 16) of
+                                        true -> 84;
+                                        false -> nil
+                                    end
+                                end
+                            end,
+                            Dg = xa_be_x64_op_gpr_id(D0Xloc),
+                            case ((Opc_2 =:= nil orelse Opc_2 =:= []) orelse (Sx_1 < 0)) of
+                                true -> nil;
+                                false -> case (Dg >= 0) of
+                                    true -> xa_be_x64_emit([Opc_2, Dg, Sx_1], St);
+                                    false -> _Th1 = St,
+                                    _Th2 = xa_be_x64_emit([Opc_2, 11, Sx_1], _Th1),
+                                    xa_be_x64_store_gpr(D0Xloc, 11, _Th2)
+                                end
+                            end;
+                            false -> case (Opstr =:= "v.widen") of
+                                true -> Tb_3 = xa_be_x64_v_bytes(D0Ty),
+                                Ety_1 = al_nth(0, xa_be_x64_vec_info(D0Ty)),
+                                Dx_1 = xa_be_x64_op_xmm_id(D0Xloc),
+                                Sx_2 = xa_be_x64_v_op_xid(al_car(Rem), LocMap, Vmap, Fr),
+                                case ((Tb_3 =:= 32) andalso (Dx_1 >= 0) andalso (Sx_2 >= 0)) of
+                                    true ->
+                                        xa_be_x64_emit([case (Ety_1 =:= "f64") of
+    true -> 167;
+    false -> 173
+end, Dx_1, Sx_2], St);
+                                    false -> nil
+                                end;
+                                false -> case (Opstr =:= "v.zeroupper") of
+                                    true -> xa_be_x64_emit([105], St);
+                                    false -> case (Opstr =:= "v.extract") of
+                                        true -> xa_be_x64_v_fast_extract(al_car(Rem), xa_air_v_op_arg1(al_nth(1, Rem)), D0Xloc, D0Ty, Valtbl, LocMap, Vmap, Fr, St);
+                                        false -> nil
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Register-resident `v.extract`: the high 16-byte half of a 32-byte vector is vextractf128 (the low half is the
+%% register itself, copied with a VEX move); f64 lane k is half k/2 then unpckhpd for odd k; f32 lane k is half k/4
+%% then pshufd. Copies of 16-byte sources stay legacy-SSE (valid on SSE2-only hosts). Other forms return nil.
+xa_be_x64_v_fast_extract(SrcOp, K, D0Xloc, D0Ty, Valtbl, LocMap, Vmap, Fr, St) ->
+    Sty = xa_air_v_op_type(SrcOp, Valtbl),
+    Sb = xa_be_x64_v_bytes(Sty),
+    Ety = al_nth(0, xa_be_x64_vec_info(Sty)),
+    Sx = xa_be_x64_v_op_xid(SrcOp, LocMap, Vmap, Fr),
+    Dx = xa_be_x64_op_xmm_id(D0Xloc),
+    CopyOp = case (Sb =:= 32) of
+        true -> 164;
+        false -> 152
+    end,
+    case ((Sx < 0) orelse (Dx < 0) orelse (not is_number(K))) of
+        true -> nil;
+        false -> case ((is_list(D0Ty) andalso D0Ty =/= []) andalso (al_car(D0Ty) =:= vec)) of
+            true -> case (not ((xa_be_x64_v_bytes(D0Ty) =:= 16) andalso (Sb =:= 32))) of
+                true -> nil;
+                false -> case (K =:= 0) of
+                    true -> case (Dx =:= Sx) of
+                        true -> St;
+                        false -> xa_be_x64_emit([164, Dx, Sx], St)
+                    end;
+                    false -> case (K =:= 1) of
+                        true -> xa_be_x64_emit([112, Dx, Sx, 1], St);
+                        false -> nil
+                    end
+                end
+            end;
+            false -> case (Ety =:= "f64") of
+                true -> HiP = ((Sb =:= 32) andalso (K >= 2)),
+                S1 = case al_truthy(HiP) of
+                    true -> xa_be_x64_emit([112, Dx, Sx, 1], St);
+                    false -> case (Dx =:= Sx) of
+                        true -> St;
+                        false -> xa_be_x64_emit([CopyOp, Dx, Sx], St)
+                    end
+                end,
+                case ((K band 1) =:= 1) of
+                    true -> xa_be_x64_emit([102, Dx, Dx], S1);
+                    false -> S1
+                end;
+                false -> case (Ety =:= "f32") of
+                    true -> HiP_1 = ((Sb =:= 32) andalso (K >= 4)),
+                    S1_1 = case al_truthy(HiP_1) of
+                        true -> xa_be_x64_emit([112, Dx, Sx, 1], St);
+                        false -> St
+                    end,
+                    Src = case al_truthy(HiP_1) of
+                        true -> Dx;
+                        false -> Sx
+                    end,
+                    Kk = (K band 3),
+                    case (not (Kk =:= 0)) of
+                        true -> xa_be_x64_emit([155, Dx, Src, Kk], S1_1);
+                        false -> case (Dx =:= Src) of
+                            true -> S1_1;
+                            false -> xa_be_x64_emit([CopyOp, Dx, Src], S1_1)
+                        end
+                    end;
+                    false -> nil
+                end
+            end
+        end
+    end.
+
+%% Whether a SIMD instruction touches a 32-byte vector (its result, stored value or movemask source), whose only
+%% lowering is the register-resident fast path: the 16-byte memory-staged paths would silently truncate it.
+xa_be_x64_v_wide_inst_p(Opstr, Args, D0Ty, Valtbl) ->
+    case xa_be_x64_wide_ty_p(D0Ty) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> xa_be_x64_wide_ops_p(Args, Valtbl) end.
+
+%% Memory-staged `v.extract` from a source of at most 16 bytes in any location (spilled vector, integer lane, 16-byte
+%% sub-vector): the source is staged into tmp0 through a saved XMM temp; a float lane or a 4/8/16-byte sub-vector is
+%% loaded from tmp0 into the destination through that temp, an integer lane loads 8 bytes into r11 and is
+%% sign-extended from its width (the AArch64 lowering's convention). 256-bit sources never get here (fail closed).
+xa_be_x64_emit_v_extract_mem(SrcOp, K, D0Xloc, D0Ty, Valtbl, LocMap, Vmap, Fr, DataMap, St) ->
+    Sty = xa_air_v_op_type(SrcOp, Valtbl),
+    Svi = xa_be_x64_vec_info(Sty),
+    Ety = al_nth(0, Svi),
+    Eb = al_nth(2, Svi),
+    VecP = ((is_list(D0Ty) andalso D0Ty =/= []) andalso (al_car(D0Ty) =:= vec)),
+    Db = case al_truthy(VecP) of
+        true -> xa_be_x64_v_bytes(D0Ty);
+        false -> Eb
+    end,
+    Tmp0 = xa_be_x64_fr_tmp0(Fr),
+    Off = al_wrap((Tmp0 + al_wrap((K * Db)))),
+    Dx = xa_be_x64_op_xmm_id(D0Xloc),
+    Tx = xa_be_x64_pick_xmm_temp(case (Dx >= 0) of
+    true -> [Dx];
+    false -> nil
+end),
+    S0 = begin
+        _Th1 = St,
+        _Th2 = xa_be_x64_emit([12, 4, 16], _Th1),
+        _Th3 = xa_be_x64_emit([98, 4, 0, Tx], _Th2),
+        _Th4 = xa_be_x64_load_op_xmm(SrcOp, Tx, LocMap, Vmap, Fr, DataMap, _Th3),
+        xa_be_x64_emit([98, 5, Tmp0, Tx], _Th4)
+    end,
+    S1 = case (al_truthy(VecP) orelse al_truthy(xa_be_x64_v_float_p(Ety))) of
+        true ->
+            Ld = case (Db =:= 16) of
+                true -> 97;
+                false -> case (Db =:= 8) of
+                    true -> 95;
+                    false -> case (Db =:= 4) of
+                        true -> 114;
+                        false -> error(("x64 SIMD: v.extract of a " ++ (al_str(Db) ++ "-byte part is unsupported")))
+                    end
+                end
+            end,
+            _Th1_1 = S0,
+            _Th2_1 = xa_be_x64_emit([Ld, Tx, 5, Off], _Th1_1),
+            xa_be_x64_store_xmm(D0Xloc, Tx, Fr, _Th2_1);
+        false ->
+            Sh = al_wrap((64 - al_wrap((8 * Eb)))),
+            S2 = xa_be_x64_emit([2, 11, 5, Off], S0),
+            S3 = case (Sh > 0) of
+                true ->
+                    _Th1_2 = S2,
+                    _Th2_2 = xa_be_x64_emit([34, 11, Sh], _Th1_2),
+                    xa_be_x64_emit([36, 11, Sh], _Th2_2);
+                false -> S2
+            end,
+            xa_be_x64_store_gpr(D0Xloc, 11, S3)
+    end,
+    _Th1_3 = S1,
+    _Th2_3 = xa_be_x64_emit([97, Tx, 4, 0], _Th1_3),
+    xa_be_x64_emit([12, 4, -16], _Th2_3).
+
+%% Memory-staged `v.widen` into a destination of at most 16 bytes (f32 lanes to f64, i32 lanes to i64, sign-extended)
+%% for operands in any location: the source is staged into tmp0 through a saved XMM temp, each low lane is
+%% converted into tmp1 (cvtss2sd, or an r11 shl/sar sign extension), and tmp1 is stored to the destination.
+xa_be_x64_emit_v_widen_mem(SrcOp, D0Xloc, D0Ty, LocMap, Vmap, Fr, DataMap, St) ->
+    Vi = xa_be_x64_vec_info(D0Ty),
+    Lanes = al_nth(1, Vi),
+    FlP = (al_nth(0, Vi) =:= "f64"),
+    Tmp0 = xa_be_x64_fr_tmp0(Fr),
+    Tmp1 = xa_be_x64_fr_tmp1(Fr),
+    Dx = xa_be_x64_op_xmm_id(D0Xloc),
+    Tx = xa_be_x64_pick_xmm_temp(case (Dx >= 0) of
+    true -> [Dx];
+    false -> nil
+end),
+    _Th1_1 = begin
+        _Th1 = St,
+        _Th2 = xa_be_x64_emit([12, 4, 16], _Th1),
+        _Th3 = xa_be_x64_emit([98, 4, 0, Tx], _Th2),
+        _Th4 = xa_be_x64_load_op_xmm(SrcOp, Tx, LocMap, Vmap, Fr, DataMap, _Th3),
+        xa_be_x64_emit([98, 5, Tmp0, Tx], _Th4)
+    end,
+    _Th2_1 = xa_be_x64_emit_v_widen_lanes(0, Lanes, FlP, Tmp0, Tmp1, Tx, _Th1_1),
+    _Th3_1 = xa_be_x64_emit([97, Tx, 5, Tmp1], _Th2_1),
+    _Th4_1 = xa_be_x64_store_xmm(D0Xloc, Tx, Fr, _Th3_1),
+    _Th5 = xa_be_x64_emit([97, Tx, 4, 0], _Th4_1),
+    xa_be_x64_emit([12, 4, -16], _Th5).
+
+%% Converts staged lanes k..lanes-1 of `xa-be-x64-emit-v-widen-mem` (4-byte sources in tmp0, 8-byte results in tmp1).
+xa_be_x64_emit_v_widen_lanes(K, Lanes, FlP, Tmp0, Tmp1, Tx, St) ->
+    case (K >= Lanes) of
+        true -> St;
+        false ->
+            xa_be_x64_emit_v_widen_lanes(al_wrap((K + 1)), Lanes, FlP, Tmp0, Tmp1, Tx, case al_truthy(FlP) of
+    true ->
+        _Th1 = St,
+        _Th2 = xa_be_x64_emit([114, Tx, 5, al_wrap((Tmp0 + al_wrap((4 * K))))], _Th1),
+        _Th3 = xa_be_x64_emit([116, Tx, Tx], _Th2),
+        xa_be_x64_emit([96, 5, al_wrap((Tmp1 + al_wrap((8 * K)))), Tx], _Th3);
+    false ->
+        _Th1_1 = St,
+        _Th2_1 = xa_be_x64_emit([2, 11, 5, al_wrap((Tmp0 + al_wrap((4 * K))))], _Th1_1),
+        _Th3_1 = xa_be_x64_emit([34, 11, 32], _Th2_1),
+        _Th4 = xa_be_x64_emit([36, 11, 32], _Th3_1),
+        xa_be_x64_emit([3, 5, al_wrap((Tmp1 + al_wrap((8 * K)))), 11], _Th4)
+end)
+    end.
+
+%% Whether an AIR type is a vector wider than 16 bytes (a 256-bit AVX value).
+xa_be_x64_wide_ty_p(Ty) ->
+    (xa_be_x64_v_bytes(Ty) > 16).
+
+%% Whether any operand is a 256-bit vector: an `imm-type` payload, or a variable whose declared type is one.
+xa_be_x64_wide_ops_p(Ops, Valtbl) ->
+    case (not (is_list(Ops) andalso Ops =/= [])) of
+        true -> nil;
+        false -> case al_truthy(begin
+    Op = al_car(Ops),
+    case (is_list(Op) andalso Op =/= []) of true -> case case (xa_air_v_op_tag(Op) =:= 'imm-type') of true -> xa_be_x64_wide_ty_p(xa_air_v_op_arg1(Op)); false -> nil end of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> case (xa_air_v_op_tag(Op) =:= var) of true -> xa_be_x64_wide_ty_p(xa_air_v_op_type(Op, Valtbl)); false -> nil end end; false -> nil end
+end) of
+            true -> true;
+            false -> xa_be_x64_wide_ops_p(al_cdr(Ops), Valtbl)
+        end
+    end.
+
+%% Whether any parameter entry has a 256-bit vector type.
+xa_be_x64_wide_params_p(Ps) ->
+    case (not (is_list(Ps) andalso Ps =/= [])) of
+        true -> nil;
+        false -> case al_truthy(xa_be_x64_wide_ty_p(xa_air_v_param_type(al_car(Ps)))) of
+            true -> true;
+            false -> xa_be_x64_wide_params_p(al_cdr(Ps))
+        end
+    end.
+
+%% Whether any type of a list is a 256-bit vector.
+xa_be_x64_wide_tys_p(Ts) ->
+    case (not (is_list(Ts) andalso Ts =/= [])) of
+        true -> nil;
+        false -> case al_truthy(xa_be_x64_wide_ty_p(al_car(Ts))) of
+            true -> true;
+            false -> xa_be_x64_wide_tys_p(al_cdr(Ts))
+        end
+    end.
+
+%% Whether any (name type) destination has a 256-bit vector type.
+xa_be_x64_wide_dsts_p(Ds) ->
+    case (not (is_list(Ds) andalso Ds =/= [])) of
+        true -> nil;
+        false -> case al_truthy(xa_be_x64_wide_ty_p(xa_air_v_dst_type(al_car(Ds)))) of
+            true -> true;
+            false -> xa_be_x64_wide_dsts_p(al_cdr(Ds))
+        end
+    end.
+
+%% Whether an AIR-L instruction op transfers values through the call ABI (arguments in registers or gs:[512..]).
+xa_be_x64_call_op_p(Opstr) ->
+    ((Opstr =:= "call") orelse (Opstr =:= "call.u") orelse (Opstr =:= "call.rt") orelse (Opstr =:= "call.clo") orelse (Opstr =:= "h.mv.call")).
+
+%% Names the first place where air-fn would pass a 256-bit vector across a function boundary (a parameter, a return
+%% type, a call argument or result, a tail-call or return operand), or returns nil. The SysV parameter, return and
+%% overflow-slot lowering moves at most 128 bits per SIMD value, so such code fails closed (256-bit values are
+%% leaf-local: register-resident inside one function, crossing only block edges).
+xa_be_x64_wide_abi_site(AirFn) ->
+    Valtbl = xa_air_fn_valtbl(AirFn),
+    Blks = xa_air_fn_blocks(AirFn),
+    case al_truthy(xa_be_x64_wide_params_p(xa_air_fn_params(AirFn))) of
+        true -> "a parameter";
+        false -> case al_truthy(xa_be_x64_wide_tys_p(xa_air_fn_rets(AirFn))) of
+            true -> "a return value";
+            false -> xa_be_x64_wide_abi_blks(Blks, 0, xa_air_v_nblks(Blks), Valtbl)
+        end
+    end.
+
+%% Scans blocks b..nb-1 for a call, tail-call or return that would carry a 256-bit vector; returns its description.
+xa_be_x64_wide_abi_blks(Blks, B, Nb, Valtbl) ->
+    case (B >= Nb) of
+        true -> nil;
+        false ->
+            Blk = xa_air_v_blk_at(Blks, B),
+            Insts = xa_air_blk_insts(Blk),
+            Hit = xa_be_x64_wide_abi_insts(Insts, 0, xa_air_v_ninsts(Insts), Valtbl),
+            Tm = xa_air_blk_term(Blk),
+            Top = case (is_list(Tm) andalso Tm =/= []) of
+                true -> al_str(xa_air_term_op(Tm));
+                false -> ""
+            end,
+            case (not (Hit =:= nil orelse Hit =:= [])) of
+                true -> Hit;
+                false -> case (((Top =:= "ret") orelse al_truthy(xa_air_v_tailcall_op_p(Top))) andalso al_truthy(xa_be_x64_wide_ops_p(xa_air_term_args(Tm), Valtbl))) of
+                    true -> ("a " ++ (Top ++ " operand"));
+                    false -> xa_be_x64_wide_abi_blks(Blks, al_wrap((B + 1)), Nb, Valtbl)
+                end
+            end
+    end.
+
+%% Scans instructions i..n-1 for a call whose argument or result is a 256-bit vector; returns its description.
+xa_be_x64_wide_abi_insts(Insts, I, N, Valtbl) ->
+    case (I >= N) of
+        true -> nil;
+        false ->
+            Ins = xa_air_v_inst_at(Insts, I),
+            Opstr = al_str(xa_air_inst_op(Ins)),
+            case (al_truthy(xa_be_x64_call_op_p(Opstr)) andalso (al_truthy(xa_be_x64_wide_dsts_p(xa_air_inst_dsts(Ins))) orelse al_truthy(xa_be_x64_wide_ops_p(xa_air_inst_args(Ins), Valtbl)))) of
+                true -> ("a " ++ (Opstr ++ " argument or result"));
+                false -> xa_be_x64_wide_abi_insts(Insts, al_wrap((I + 1)), N, Valtbl)
+            end
+    end.
+
 %% Fast first-char dispatch in main per-instruction lowering dispatcher
 xa_be_x64_lower_inst(Ins, Ipos, AirFn, Ctx, St) ->
     Op0 = xa_air_inst_op(Ins),
@@ -7591,45 +8390,71 @@ xa_be_x64_lower_inst(Ins, Ipos, AirFn, Ctx, St) ->
                 end
             end;
             false -> case (C0 =:= 118) of
-                true -> case (Opstr =:= "v.load") of
-                    true -> HasTy = ((is_list(Args) andalso Args =/= []) andalso (xa_air_v_op_tag(al_car(Args)) =:= 'imm-type')),
-                    Rem = case al_truthy(HasTy) of
-                        true -> al_cdr(Args);
-                        false -> Args
-                    end,
-                    xa_be_x64_emit_v_load(D0Xloc, D0Ty, Rem, LocMap, Vmap, Fr, DataMap, St);
-                    false -> case (Opstr =:= "v.store") of
-                        true -> HasTy_1 = ((is_list(Args) andalso Args =/= []) andalso (xa_air_v_op_tag(al_car(Args)) =:= 'imm-type')),
-                        Rem_1 = case al_truthy(HasTy_1) of
-                            true -> al_cdr(Args);
-                            false -> Args
-                        end,
-                        Vty = case al_truthy(HasTy_1) of
-                            true -> xa_air_v_op_arg1(al_car(Args));
-                            false -> xa_air_v_op_type(al_nth(2, Rem_1), Valtbl)
-                        end,
-                        xa_be_x64_emit_v_store(Vty, Rem_1, LocMap, Vmap, Fr, DataMap, St);
-                        false -> case ((Opstr =:= "v.add") orelse (Opstr =:= "v.mul") orelse (Opstr =:= "v.cmpeq")) of
-                            true -> xa_be_x64_emit_v_binop(Opstr, D0Xloc, Args, Valtbl, LocMap, Vmap, Fr, DataMap, St);
-                            false -> case (Opstr =:= "v.fma") of
-                                true -> xa_be_x64_emit_v_fma(D0Xloc, Args, Valtbl, LocMap, Vmap, Fr, DataMap, St);
-                                false -> case (Opstr =:= "v.movemask") of
-                                    true -> HasTy_2 = ((is_list(Args) andalso Args =/= []) andalso (xa_air_v_op_tag(al_car(Args)) =:= 'imm-type')),
-                                    SrcOp = case al_truthy(HasTy_2) of
-                                        true -> al_nth(1, Args);
-                                        false -> al_car(Args)
-                                    end,
-                                    xa_be_x64_emit_v_movemask(D0Xloc, SrcOp, Valtbl, LocMap, Vmap, Fr, DataMap, St);
-                                    false -> case (Opstr =:= "v.broadcast") of
-                                        true -> HasTy_3 = ((is_list(Args) andalso Args =/= []) andalso (xa_air_v_op_tag(al_car(Args)) =:= 'imm-type')),
-                                        SrcOp_1 = case al_truthy(HasTy_3) of
-                                            true -> al_nth(1, Args);
-                                            false -> al_car(Args)
-                                        end,
-                                        xa_be_x64_emit_v_broadcast(D0Xloc, D0Ty, SrcOp_1, LocMap, Vmap, Fr, DataMap, St);
-                                        false -> case (Opstr =:= "v.reduce") of
-                                            true -> xa_be_x64_emit_v_reduce(D0Xloc, Args, Valtbl, LocMap, Vmap, Fr, DataMap, St);
-                                            false -> error(("Unsupported AIR-L instruction in xa_be_x64: " ++ Opstr))
+                true -> Fast = xa_be_x64_emit_v_fast(Opstr, Args, D0Xloc, D0Ty, Valtbl, LocMap, Vmap, Fr, St),
+                case (not (Fast =:= nil orelse Fast =:= [])) of
+                    true -> Fast;
+                    false -> case al_truthy(xa_be_x64_v_wide_inst_p(Opstr, Args, D0Ty, Valtbl)) of
+                        true -> error(("x64 SIMD: 256-bit " ++ (Opstr ++ (" has no lowering for these operands (it needs register-resident vectors and a supported op and lane type): dst " ++ (format_sexp(D0Xloc) ++ (" args " ++ format_sexp(Args)))))));
+                        false -> case (Opstr =:= "v.load") of
+                            true -> HasTy = ((is_list(Args) andalso Args =/= []) andalso (xa_air_v_op_tag(al_car(Args)) =:= 'imm-type')),
+                            Rem = case al_truthy(HasTy) of
+                                true -> al_cdr(Args);
+                                false -> Args
+                            end,
+                            xa_be_x64_emit_v_load(D0Xloc, D0Ty, Rem, LocMap, Vmap, Fr, DataMap, St);
+                            false -> case (Opstr =:= "v.store") of
+                                true -> HasTy_1 = ((is_list(Args) andalso Args =/= []) andalso (xa_air_v_op_tag(al_car(Args)) =:= 'imm-type')),
+                                Rem_1 = case al_truthy(HasTy_1) of
+                                    true -> al_cdr(Args);
+                                    false -> Args
+                                end,
+                                Vty = case al_truthy(HasTy_1) of
+                                    true -> xa_air_v_op_arg1(al_car(Args));
+                                    false -> xa_air_v_op_type(al_nth(2, Rem_1), Valtbl)
+                                end,
+                                xa_be_x64_emit_v_store(Vty, Rem_1, LocMap, Vmap, Fr, DataMap, St);
+                                false -> case ((Opstr =:= "v.add") orelse (Opstr =:= "v.mul") orelse (Opstr =:= "v.cmpeq")) of
+                                    true -> xa_be_x64_emit_v_binop(Opstr, D0Xloc, Args, Valtbl, LocMap, Vmap, Fr, DataMap, St);
+                                    false -> case (Opstr =:= "v.fma") of
+                                        true -> xa_be_x64_emit_v_fma(D0Xloc, Args, Valtbl, LocMap, Vmap, Fr, DataMap, St);
+                                        false -> case (Opstr =:= "v.movemask") of
+                                            true -> HasTy_2 = ((is_list(Args) andalso Args =/= []) andalso (xa_air_v_op_tag(al_car(Args)) =:= 'imm-type')),
+                                            SrcOp = case al_truthy(HasTy_2) of
+                                                true -> al_nth(1, Args);
+                                                false -> al_car(Args)
+                                            end,
+                                            xa_be_x64_emit_v_movemask(D0Xloc, SrcOp, Valtbl, LocMap, Vmap, Fr, DataMap, St);
+                                            false -> case (Opstr =:= "v.broadcast") of
+                                                true -> HasTy_3 = ((is_list(Args) andalso Args =/= []) andalso (xa_air_v_op_tag(al_car(Args)) =:= 'imm-type')),
+                                                SrcOp_1 = case al_truthy(HasTy_3) of
+                                                    true -> al_nth(1, Args);
+                                                    false -> al_car(Args)
+                                                end,
+                                                xa_be_x64_emit_v_broadcast(D0Xloc, D0Ty, SrcOp_1, LocMap, Vmap, Fr, DataMap, St);
+                                                false -> case (Opstr =:= "v.reduce") of
+                                                    true -> xa_be_x64_emit_v_reduce(D0Xloc, Args, Valtbl, LocMap, Vmap, Fr, DataMap, St);
+                                                    false -> case (Opstr =:= "v.or") of
+                                                        true -> xa_be_x64_emit_xmm_binop_ex(83, D0Xloc, al_nth(0, Args), al_nth(1, Args), LocMap, Vmap, Fr, DataMap, St, "i64", nil, true);
+                                                        false -> case (Opstr =:= "v.widen") of
+                                                            true -> HasTy_4 = ((is_list(Args) andalso Args =/= []) andalso (xa_air_v_op_tag(al_car(Args)) =:= 'imm-type')),
+                                                            SrcOp_2 = case al_truthy(HasTy_4) of
+                                                                true -> al_nth(1, Args);
+                                                                false -> al_car(Args)
+                                                            end,
+                                                            xa_be_x64_emit_v_widen_mem(SrcOp_2, D0Xloc, D0Ty, LocMap, Vmap, Fr, DataMap, St);
+                                                            false -> case (Opstr =:= "v.extract") of
+                                                                true -> HasTy_5 = ((is_list(Args) andalso Args =/= []) andalso (xa_air_v_op_tag(al_car(Args)) =:= 'imm-type')),
+                                                                Rem_2 = case al_truthy(HasTy_5) of
+                                                                    true -> al_cdr(Args);
+                                                                    false -> Args
+                                                                end,
+                                                                xa_be_x64_emit_v_extract_mem(al_nth(0, Rem_2), xa_air_v_op_arg1(al_nth(1, Rem_2)), D0Xloc, D0Ty, Valtbl, LocMap, Vmap, Fr, DataMap, St);
+                                                                false -> error(("Unsupported AIR-L instruction in xa_be_x64: " ++ Opstr))
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            end
                                         end
                                     end
                                 end
@@ -7742,13 +8567,13 @@ xa_be_x64_lower_inst(Ins, Ipos, AirFn, Ctx, St) ->
                                                                                                                 xa_be_x64_store_gpr(D0Xloc, RD_3, _Th3_2)
                                                                                                         end;
                                                                                                         false -> case (Opstr =:= "l.bitcast") of
-                                                                                                            true -> HasTy_4 = ((is_list(Args) andalso Args =/= []) andalso (xa_air_v_op_tag(al_car(Args)) =:= 'imm-type')),
-                                                                                                            SrcOp_2 = case al_truthy(HasTy_4) of
+                                                                                                            true -> HasTy_6 = ((is_list(Args) andalso Args =/= []) andalso (xa_air_v_op_tag(al_car(Args)) =:= 'imm-type')),
+                                                                                                            SrcOp_3 = case al_truthy(HasTy_6) of
                                                                                                                 true -> al_nth(1, Args);
                                                                                                                 false -> al_car(Args)
                                                                                                             end,
                                                                                                             Dty = al_str(D0Ty),
-                                                                                                            case ((Dty =:= "f32") andalso (xa_air_v_op_tag(SrcOp_2) =:= 'imm-f')) of
+                                                                                                            case ((Dty =:= "f32") andalso (xa_air_v_op_tag(SrcOp_3) =:= 'imm-f')) of
                                                                                                                 true -> Dx = xa_be_x64_op_xmm_id(D0Xloc),
                                                                                                                 Tx = case (Dx >= 0) of
                                                                                                                     true -> Dx;
@@ -7761,7 +8586,7 @@ xa_be_x64_lower_inst(Ins, Ipos, AirFn, Ctx, St) ->
                                                                                                                 end,
                                                                                                                 S1 = begin
                                                                                                                     _Th1_7 = S0,
-                                                                                                                    _Th2_7 = xa_be_x64_load_op_xmm_typed(SrcOp_2, "f32", Tx, LocMap, Vmap, Fr, DataMap, _Th1_7),
+                                                                                                                    _Th2_7 = xa_be_x64_load_op_xmm_typed(SrcOp_3, "f32", Tx, LocMap, Vmap, Fr, DataMap, _Th1_7),
                                                                                                                     xa_be_x64_store_xmm(D0Xloc, Tx, Fr, _Th2_7)
                                                                                                                 end,
                                                                                                                 case (Dx < 0) of
@@ -7769,7 +8594,7 @@ xa_be_x64_lower_inst(Ins, Ipos, AirFn, Ctx, St) ->
                                                                                                                     false -> S1
                                                                                                                 end;
                                                                                                                 false -> case (Dty =:= "i32") of
-                                                                                                                    true -> S1_1 = xa_be_x64_move_op_to_xloc(D0Xloc, SrcOp_2, LocMap, Vmap, Fr, nil, DataMap, St),
+                                                                                                                    true -> S1_1 = xa_be_x64_move_op_to_xloc(D0Xloc, SrcOp_3, LocMap, Vmap, Fr, nil, DataMap, St),
                                                                                                                     Dg_3 = xa_be_x64_op_gpr_id(D0Xloc),
                                                                                                                     case (Dg_3 >= 0) of
                                                                                                                         true -> xa_be_x64_wrap_reg_width(Dg_3, "i32", true, S1_1);
@@ -7779,24 +8604,24 @@ xa_be_x64_lower_inst(Ins, Ipos, AirFn, Ctx, St) ->
                                                                                                                             _Th3_3 = xa_be_x64_wrap_reg_width(11, "i32", true, _Th2_8),
                                                                                                                             xa_be_x64_store_gpr(D0Xloc, 11, _Th3_3)
                                                                                                                     end;
-                                                                                                                    false -> xa_be_x64_move_op_to_xloc(D0Xloc, SrcOp_2, LocMap, Vmap, Fr, nil, DataMap, St)
+                                                                                                                    false -> xa_be_x64_move_op_to_xloc(D0Xloc, SrcOp_3, LocMap, Vmap, Fr, nil, DataMap, St)
                                                                                                                 end
                                                                                                             end;
                                                                                                             false -> case (Opstr =:= "l.zext") of
-                                                                                                                true -> HasTy_5 = ((is_list(Args) andalso Args =/= []) andalso (xa_air_v_op_tag(al_car(Args)) =:= 'imm-type')),
-                                                                                                                SrcOp_3 = case al_truthy(HasTy_5) of
+                                                                                                                true -> HasTy_7 = ((is_list(Args) andalso Args =/= []) andalso (xa_air_v_op_tag(al_car(Args)) =:= 'imm-type')),
+                                                                                                                SrcOp_4 = case al_truthy(HasTy_7) of
                                                                                                                     true -> al_nth(1, Args);
                                                                                                                     false -> al_car(Args)
                                                                                                                 end,
-                                                                                                                Sty = al_str(xa_air_v_op_type(SrcOp_3, Valtbl)),
+                                                                                                                Sty = al_str(xa_air_v_op_type(SrcOp_4, Valtbl)),
                                                                                                                 RD_4 = case (xa_be_x64_op_gpr_id(D0Xloc) >= 0) of
                                                                                                                     true -> xa_be_x64_op_gpr_id(D0Xloc);
                                                                                                                     false -> 11
                                                                                                                 end,
-                                                                                                                St1_2 = xa_be_x64_load_op_gpr(SrcOp_3, RD_4, LocMap, Vmap, Fr, nil, DataMap, St),
+                                                                                                                St1_2 = xa_be_x64_load_op_gpr(SrcOp_4, RD_4, LocMap, Vmap, Fr, nil, DataMap, St),
                                                                                                                 _Th1_9 = case (not (Sty =:= "b1")) of
                                                                                                                     true -> xa_be_x64_wrap_reg_width(RD_4, Sty, nil, St1_2);
-                                                                                                                    false -> case al_truthy(xa_air_opt_l_cmp_result_p(SrcOp_3, Valtbl)) of
+                                                                                                                    false -> case al_truthy(xa_air_opt_l_cmp_result_p(SrcOp_4, Valtbl)) of
                                                                                                                         true -> St1_2;
                                                                                                                         false -> xa_be_x64_emit([31, RD_4, 1], St1_2)
                                                                                                                     end
@@ -7804,12 +8629,12 @@ xa_be_x64_lower_inst(Ins, Ipos, AirFn, Ctx, St) ->
                                                                                                                 _Th2_9 = xa_be_x64_wrap_reg_width(RD_4, al_str(D0Ty), true, _Th1_9),
                                                                                                                 xa_be_x64_store_gpr(D0Xloc, RD_4, _Th2_9);
                                                                                                                 false -> case (Opstr =:= "l.sext") of
-                                                                                                                    true -> HasTy_6 = ((is_list(Args) andalso Args =/= []) andalso (xa_air_v_op_tag(al_car(Args)) =:= 'imm-type')),
-                                                                                                                    SrcOp_4 = case al_truthy(HasTy_6) of
+                                                                                                                    true -> HasTy_8 = ((is_list(Args) andalso Args =/= []) andalso (xa_air_v_op_tag(al_car(Args)) =:= 'imm-type')),
+                                                                                                                    SrcOp_5 = case al_truthy(HasTy_8) of
                                                                                                                         true -> al_nth(1, Args);
                                                                                                                         false -> al_car(Args)
                                                                                                                     end,
-                                                                                                                    Sty_1 = al_str(xa_air_v_op_type(SrcOp_4, Valtbl)),
+                                                                                                                    Sty_1 = al_str(xa_air_v_op_type(SrcOp_5, Valtbl)),
                                                                                                                     W = case (Sty_1 =:= "i8") of
                                                                                                                         true -> 8;
                                                                                                                         false -> case (Sty_1 =:= "i16") of
@@ -7825,8 +8650,8 @@ xa_be_x64_lower_inst(Ins, Ipos, AirFn, Ctx, St) ->
                                                                                                                         true -> Dg_4;
                                                                                                                         false -> 11
                                                                                                                     end,
-                                                                                                                    Sg = case (xa_air_v_op_tag(SrcOp_4) =:= var) of
-                                                                                                                        true -> xa_be_x64_op_gpr_id(xa_be_x64_vreg_loc(xa_air_v_op_arg1(SrcOp_4), LocMap, Vmap, Fr));
+                                                                                                                    Sg = case (xa_air_v_op_tag(SrcOp_5) =:= var) of
+                                                                                                                        true -> xa_be_x64_op_gpr_id(xa_be_x64_vreg_loc(xa_air_v_op_arg1(SrcOp_5), LocMap, Vmap, Fr));
                                                                                                                         false -> -1
                                                                                                                     end,
                                                                                                                     case (W > 0) of
@@ -7838,15 +8663,15 @@ xa_be_x64_lower_inst(Ins, Ipos, AirFn, Ctx, St) ->
                                                                                                                                     xa_be_x64_store_gpr(D0Xloc, RD_5, _Th2_10);
                                                                                                                                 false ->
                                                                                                                                     _Th1_11 = St,
-                                                                                                                                    _Th2_11 = xa_be_x64_load_op_gpr(SrcOp_4, RD_5, LocMap, Vmap, Fr, nil, DataMap, _Th1_11),
+                                                                                                                                    _Th2_11 = xa_be_x64_load_op_gpr(SrcOp_5, RD_5, LocMap, Vmap, Fr, nil, DataMap, _Th1_11),
                                                                                                                                     _Th3_4 = xa_be_x64_emit([145, W, RD_5, RD_5], _Th2_11),
                                                                                                                                     xa_be_x64_store_gpr(D0Xloc, RD_5, _Th3_4)
                                                                                                                             end;
-                                                                                                                        false -> xa_be_x64_move_op_to_xloc(D0Xloc, SrcOp_4, LocMap, Vmap, Fr, nil, DataMap, St)
+                                                                                                                        false -> xa_be_x64_move_op_to_xloc(D0Xloc, SrcOp_5, LocMap, Vmap, Fr, nil, DataMap, St)
                                                                                                                     end;
                                                                                                                     false -> case (Opstr =:= "l.trunc") of
-                                                                                                                        true -> HasTy_7 = ((is_list(Args) andalso Args =/= []) andalso (xa_air_v_op_tag(al_car(Args)) =:= 'imm-type')),
-                                                                                                                        SrcOp_5 = case al_truthy(HasTy_7) of
+                                                                                                                        true -> HasTy_9 = ((is_list(Args) andalso Args =/= []) andalso (xa_air_v_op_tag(al_car(Args)) =:= 'imm-type')),
+                                                                                                                        SrcOp_6 = case al_truthy(HasTy_9) of
                                                                                                                             true -> al_nth(1, Args);
                                                                                                                             false -> al_car(Args)
                                                                                                                         end,
@@ -7855,7 +8680,7 @@ xa_be_x64_lower_inst(Ins, Ipos, AirFn, Ctx, St) ->
                                                                                                                             false -> 11
                                                                                                                         end,
                                                                                                                         _Th1_12 = St,
-                                                                                                                        _Th2_12 = xa_be_x64_load_op_gpr(SrcOp_5, RD_6, LocMap, Vmap, Fr, nil, DataMap, _Th1_12),
+                                                                                                                        _Th2_12 = xa_be_x64_load_op_gpr(SrcOp_6, RD_6, LocMap, Vmap, Fr, nil, DataMap, _Th1_12),
                                                                                                                         _Th3_5 = xa_be_x64_wrap_reg_width(RD_6, al_str(D0Ty), true, _Th2_12),
                                                                                                                         xa_be_x64_store_gpr(D0Xloc, RD_6, _Th3_5);
                                                                                                                         false -> case (Opstr =:= "l.mul") of
@@ -7935,17 +8760,17 @@ end, 11], _Th3_8),
                                                                                                                                                                                         false -> case (Opstr =:= "l.loadx") of
                                                                                                                                                                                             true -> xa_be_x64_emit_loadx(D0Xloc, Args, D0Ty, LocMap, Vmap, Fr, DataMap, St);
                                                                                                                                                                                             false -> case ((Opstr =:= "l.store.rel") orelse (Opstr =:= "l.store.sc")) of
-                                                                                                                                                                                                true -> HasTy_8 = ((is_list(Args) andalso Args =/= []) andalso (xa_air_v_op_tag(al_car(Args)) =:= 'imm-type')),
-                                                                                                                                                                                                Mty = case al_truthy(HasTy_8) of
+                                                                                                                                                                                                true -> HasTy_10 = ((is_list(Args) andalso Args =/= []) andalso (xa_air_v_op_tag(al_car(Args)) =:= 'imm-type')),
+                                                                                                                                                                                                Mty = case al_truthy(HasTy_10) of
                                                                                                                                                                                                     true -> al_str(xa_air_v_op_arg1(al_car(Args)));
                                                                                                                                                                                                     false -> "i64"
                                                                                                                                                                                                 end,
-                                                                                                                                                                                                Rem_2 = case al_truthy(HasTy_8) of
+                                                                                                                                                                                                Rem_3 = case al_truthy(HasTy_10) of
                                                                                                                                                                                                     true -> al_cdr(Args);
                                                                                                                                                                                                     false -> Args
                                                                                                                                                                                                 end,
                                                                                                                                                                                                 case ((Mty =:= "i16") andalso ((Opstr =:= "l.store.rel") orelse (Opstr =:= "l.store.sc"))) of
-                                                                                                                                                                                                    true -> xa_be_x64_emit_sub64_atomic("store", "i16", nil, Rem_2, LocMap, Vmap, Fr, DataMap, St);
+                                                                                                                                                                                                    true -> xa_be_x64_emit_sub64_atomic("store", "i16", nil, Rem_3, LocMap, Vmap, Fr, DataMap, St);
                                                                                                                                                                                                     false -> xa_be_x64_emit_store(Args, (Opstr =:= "l.store.sc"), LocMap, Vmap, Fr, DataMap, St)
                                                                                                                                                                                                 end;
                                                                                                                                                                                                 false -> case (Opstr =:= "l.storex") of
@@ -8405,12 +9230,12 @@ end, F32P_3, nil);
                                                                                                                                                                                                                                                                                                         false -> case (Opstr =:= "l.spin-hint") of
                                                                                                                                                                                                                                                                                                             true -> xa_be_x64_emit([75], St);
                                                                                                                                                                                                                                                                                                             false -> case ((Opstr =:= "l.xchg") orelse (Opstr =:= "l.xadd")) of
-                                                                                                                                                                                                                                                                                                                true -> HasTy_9 = ((is_list(Args) andalso Args =/= []) andalso (xa_air_v_op_tag(al_car(Args)) =:= 'imm-type')),
-                                                                                                                                                                                                                                                                                                                Mty_1 = case al_truthy(HasTy_9) of
+                                                                                                                                                                                                                                                                                                                true -> HasTy_11 = ((is_list(Args) andalso Args =/= []) andalso (xa_air_v_op_tag(al_car(Args)) =:= 'imm-type')),
+                                                                                                                                                                                                                                                                                                                Mty_1 = case al_truthy(HasTy_11) of
                                                                                                                                                                                                                                                                                                                     true -> al_str(xa_air_v_op_arg1(al_car(Args)));
                                                                                                                                                                                                                                                                                                                     false -> al_str(D0Ty)
                                                                                                                                                                                                                                                                                                                 end,
-                                                                                                                                                                                                                                                                                                                Rem_3 = case al_truthy(HasTy_9) of
+                                                                                                                                                                                                                                                                                                                Rem_4 = case al_truthy(HasTy_11) of
                                                                                                                                                                                                                                                                                                                     true -> al_cdr(Args);
                                                                                                                                                                                                                                                                                                                     false -> Args
                                                                                                                                                                                                                                                                                                                 end,
@@ -8419,11 +9244,11 @@ end, F32P_3, nil);
                                                                                                                                                                                                                                                                                                                         xa_be_x64_emit_sub64_atomic(case (Opstr =:= "l.xchg") of
     true -> "xchg";
     false -> "xadd"
-end, Mty_1, Dsts, Rem_3, LocMap, Vmap, Fr, DataMap, St);
+end, Mty_1, Dsts, Rem_4, LocMap, Vmap, Fr, DataMap, St);
                                                                                                                                                                                                                                                                                                                     false ->
-                                                                                                                                                                                                                                                                                                                        OpBase = al_nth(0, Rem_3),
-                                                                                                                                                                                                                                                                                                                        OpOff = al_nth(1, Rem_3),
-                                                                                                                                                                                                                                                                                                                        OpVal = al_nth(2, Rem_3),
+                                                                                                                                                                                                                                                                                                                        OpBase = al_nth(0, Rem_4),
+                                                                                                                                                                                                                                                                                                                        OpOff = al_nth(1, Rem_4),
+                                                                                                                                                                                                                                                                                                                        OpVal = al_nth(2, Rem_4),
                                                                                                                                                                                                                                                                                                                         Dg_6 = xa_be_x64_op_gpr_id(D0Xloc),
                                                                                                                                                                                                                                                                                                                         T0_2 = case (Dg_6 >= 0) of
                                                                                                                                                                                                                                                                                                                             true -> Dg_6;
@@ -8451,22 +9276,22 @@ end, Mty_1, Dsts, Rem_3, LocMap, Vmap, Fr, DataMap, St);
                                                                                                                                                                                                                                                                                                                         end
                                                                                                                                                                                                                                                                                                                 end;
                                                                                                                                                                                                                                                                                                                 false -> case (Opstr =:= "l.cas") of
-                                                                                                                                                                                                                                                                                                                    true -> HasTy_10 = ((is_list(Args) andalso Args =/= []) andalso (xa_air_v_op_tag(al_car(Args)) =:= 'imm-type')),
-                                                                                                                                                                                                                                                                                                                    Mty_2 = case al_truthy(HasTy_10) of
+                                                                                                                                                                                                                                                                                                                    true -> HasTy_12 = ((is_list(Args) andalso Args =/= []) andalso (xa_air_v_op_tag(al_car(Args)) =:= 'imm-type')),
+                                                                                                                                                                                                                                                                                                                    Mty_2 = case al_truthy(HasTy_12) of
                                                                                                                                                                                                                                                                                                                         true -> al_str(xa_air_v_op_arg1(al_car(Args)));
                                                                                                                                                                                                                                                                                                                         false -> al_str(D0Ty)
                                                                                                                                                                                                                                                                                                                     end,
-                                                                                                                                                                                                                                                                                                                    Rem_4 = case al_truthy(HasTy_10) of
+                                                                                                                                                                                                                                                                                                                    Rem_5 = case al_truthy(HasTy_12) of
                                                                                                                                                                                                                                                                                                                         true -> al_cdr(Args);
                                                                                                                                                                                                                                                                                                                         false -> Args
                                                                                                                                                                                                                                                                                                                     end,
                                                                                                                                                                                                                                                                                                                     case ((Mty_2 =:= "b1") orelse (Mty_2 =:= "i8") orelse (Mty_2 =:= "i16") orelse (Mty_2 =:= "i32") orelse (Mty_2 =:= "f32")) of
-                                                                                                                                                                                                                                                                                                                        true -> xa_be_x64_emit_sub64_atomic("cas", Mty_2, Dsts, Rem_4, LocMap, Vmap, Fr, DataMap, St);
+                                                                                                                                                                                                                                                                                                                        true -> xa_be_x64_emit_sub64_atomic("cas", Mty_2, Dsts, Rem_5, LocMap, Vmap, Fr, DataMap, St);
                                                                                                                                                                                                                                                                                                                         false ->
-                                                                                                                                                                                                                                                                                                                            OpBase_1 = al_nth(0, Rem_4),
-                                                                                                                                                                                                                                                                                                                            OpOff_1 = al_nth(1, Rem_4),
-                                                                                                                                                                                                                                                                                                                            OpOld = al_nth(2, Rem_4),
-                                                                                                                                                                                                                                                                                                                            OpNew = al_nth(3, Rem_4),
+                                                                                                                                                                                                                                                                                                                            OpBase_1 = al_nth(0, Rem_5),
+                                                                                                                                                                                                                                                                                                                            OpOff_1 = al_nth(1, Rem_5),
+                                                                                                                                                                                                                                                                                                                            OpOld = al_nth(2, Rem_5),
+                                                                                                                                                                                                                                                                                                                            OpNew = al_nth(3, Rem_5),
                                                                                                                                                                                                                                                                                                                             Og = case (xa_air_v_op_tag(OpOld) =:= var) of
                                                                                                                                                                                                                                                                                                                                 true -> xa_be_x64_op_gpr_id(xa_be_x64_vreg_loc(xa_air_v_op_arg1(OpOld), LocMap, Vmap, Fr));
                                                                                                                                                                                                                                                                                                                                 false -> -1
@@ -8848,7 +9673,8 @@ xa_be_x64_emit_fma(DstXloc, D0Ty, OpA, OpB, OpC, LocMap, Vmap, Fr, DataMap, St) 
     end,
     xa_be_x64_emit_hw_fma_core(nil, Ety, DstXloc, OpA, OpB, OpC, LocMap, Vmap, Fr, DataMap, St).
 
-%% Collect (dst-param-loc . src-arg-loc) parallel-copy pairs for variable arguments on a block edge.
+%% Collect (dst-param-loc . src-arg-loc) parallel-copy pairs for variable arguments on a block edge; 32-byte vector
+%% params move as "ymmN" register pairs (all 256 bits), never through 16-byte slots.
 xa_be_x64_bref_var_pairs(Bparams, ArgOps, Vmap, LocMap, VrepM, Acc) ->
     case ((Bparams =:= nil orelse Bparams =:= []) orelse (ArgOps =:= nil orelse ArgOps =:= [])) of
         true -> lists:reverse(Acc);
@@ -8867,10 +9693,44 @@ xa_be_x64_bref_var_pairs(Bparams, ArgOps, Vmap, LocMap, VrepM, Acc) ->
                             Sloc = maps:get(Svid, LocMap, nil),
                             case ((Dloc =:= nil orelse Dloc =:= []) orelse (Sloc =:= nil orelse Sloc =:= [])) of
                                 true -> xa_be_x64_bref_var_pairs(al_cdr(Bparams), al_cdr(ArgOps), Vmap, LocMap, VrepM, Acc);
-                                false -> xa_be_x64_bref_var_pairs(al_cdr(Bparams), al_cdr(ArgOps), Vmap, LocMap, VrepM, [[xa_air_ra_parcopy_tag_loc(Dvid, Dloc, VrepM) | xa_air_ra_parcopy_tag_loc(Svid, Sloc, VrepM)] | Acc])
+                                false -> case (xa_be_x64_v_bytes(xa_air_v_param_type(P)) > 16) of
+                                    true -> xa_be_x64_bref_var_pairs(al_cdr(Bparams), al_cdr(ArgOps), Vmap, LocMap, VrepM, [[xa_be_x64_ymm_loc(Dloc) | xa_be_x64_ymm_loc(Sloc)] | Acc]);
+                                    false -> xa_be_x64_bref_var_pairs(al_cdr(Bparams), al_cdr(ArgOps), Vmap, LocMap, VrepM, [[xa_air_ra_parcopy_tag_loc(Dvid, Dloc, VrepM) | xa_air_ra_parcopy_tag_loc(Svid, Sloc, VrepM)] | Acc])
+                                end
                             end
                     end
             end
+    end.
+
+%% Whether any edge-copy pair moves a 256-bit "ymmN" register location.
+xa_be_x64_pairs_have_ymm_p(Pairs) ->
+    case (Pairs =:= nil orelse Pairs =:= []) of
+        true -> nil;
+        false -> case ((xa_be_x64_ymm_id(al_car(al_car(Pairs))) >= 0) orelse (xa_be_x64_ymm_id(al_cdr(al_car(Pairs))) >= 0)) of
+            true -> true;
+            false -> xa_be_x64_pairs_have_ymm_p(al_cdr(Pairs))
+        end
+    end.
+
+%% Rename every "xmmN" register location of an edge holding a 256-bit copy to "ymmN", so the parallel-copy
+%% scheduler sees one name per physical register (its dependency order compares names) and register moves copy
+%% all 256 bits; a narrower value moving to or from a slot keeps its XMM width (see `xa-be-x64-mov-xloc`).
+xa_be_x64_pairs_widen(Pairs, Acc) ->
+    case (Pairs =:= nil orelse Pairs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            P = al_car(Pairs),
+            D = al_car(P),
+            S = al_cdr(P),
+            D1 = case (xa_be_x64_xmm_id(D) >= 0) of
+                true -> ("ymm" ++ al_str(xa_be_x64_xmm_id(D)));
+                false -> D
+            end,
+            S1 = case (xa_be_x64_xmm_id(S) >= 0) of
+                true -> ("ymm" ++ al_str(xa_be_x64_xmm_id(S)));
+                false -> S
+            end,
+            xa_be_x64_pairs_widen(al_cdr(Pairs), [[D1 | S1] | Acc])
     end.
 
 %% Resolve SSA block-argument variable transfers on an outgoing edge into a cycle-free move list.
@@ -8885,7 +9745,11 @@ xa_be_x64_bref_edge_movs(Bref, AirFn, Ctx) ->
             LocMap = al_at(Ctx, 2),
             Vmap = al_at(Ctx, 3),
             VrepM = xa_be_x64_fr_vrep_m(al_at(Ctx, 4)),
-            Pairs = xa_be_x64_bref_var_pairs(xa_air_blk_params(Dblk), Bargs, Vmap, LocMap, VrepM, nil),
+            Pairs0 = xa_be_x64_bref_var_pairs(xa_air_blk_params(Dblk), Bargs, Vmap, LocMap, VrepM, nil),
+            Pairs = case al_truthy(xa_be_x64_pairs_have_ymm_p(Pairs0)) of
+                true -> xa_be_x64_pairs_widen(Pairs0, nil);
+                false -> Pairs0
+            end,
             case (Pairs =:= nil orelse Pairs =:= []) of
                 true -> nil;
                 false ->
@@ -9567,7 +10431,7 @@ xa_be_x64_invert_cc(Cc) ->
                                                         true -> "ns";
                                                         false -> case (Cc =:= "ns") of
                                                             true -> "s";
-                                                            false -> "ne"
+                                                            false -> error(("x64: cannot invert condition code " ++ al_str(Cc)))
                                                         end
                                                     end
                                                 end
@@ -10463,9 +11327,14 @@ xa_be_x64_lower_blk_insts(Insts, I, N, Bstart, AirFn, Ctx, St) ->
         true -> St;
         false ->
             Ins = xa_air_v_inst_at(Insts, I),
-            case ((al_wrap((I + 1)) < N) andalso al_truthy(xa_be_x64_fusible_load_zext_p(Ins, xa_air_v_inst_at(Insts, al_wrap((I + 1))), al_at(Ctx, 8)))) of
-                true ->
-                    Ins1 = xa_air_v_inst_at(Insts, al_wrap((I + 1))),
+            Vfused = case (al_wrap((I + 1)) < N) of
+                true -> xa_be_x64_try_vload_widen(Ins, xa_air_v_inst_at(Insts, al_wrap((I + 1))), Ctx, St);
+                false -> nil
+            end,
+            case (not (Vfused =:= nil orelse Vfused =:= [])) of
+                true -> xa_be_x64_lower_blk_insts(Insts, al_wrap((I + 2)), N, Bstart, AirFn, Ctx, Vfused);
+                false -> case ((al_wrap((I + 1)) < N) andalso al_truthy(xa_be_x64_fusible_load_zext_p(Ins, xa_air_v_inst_at(Insts, al_wrap((I + 1))), al_at(Ctx, 8)))) of
+                    true -> Ins1 = xa_air_v_inst_at(Insts, al_wrap((I + 1))),
                     Op0Raw = xa_air_inst_op(Ins),
                     Op0 = case is_list(Op0Raw) of
                         true -> Op0Raw;
@@ -10479,8 +11348,7 @@ xa_be_x64_lower_blk_insts(Insts, I, N, Bstart, AirFn, Ctx, St) ->
                         false -> xa_be_x64_emit_load_ex(Zd0Xloc, xa_air_inst_args(Ins), Dty0, ((Op0 =:= "l.load.acq") orelse (Op0 =:= "l.load.sc")), true, al_at(Ctx, 2), al_at(Ctx, 3), al_at(Ctx, 4), al_at(Ctx, 1), St)
                     end,
                     xa_be_x64_lower_blk_insts(Insts, al_wrap((I + 2)), N, Bstart, AirFn, Ctx, St1);
-                false ->
-                    Ipos = al_wrap((Bstart + al_wrap((2 * al_wrap((I + 1)))))),
+                    false -> Ipos = al_wrap((Bstart + al_wrap((2 * al_wrap((I + 1)))))),
                     Op0Raw_1 = xa_air_inst_op(Ins),
                     Opstr = case is_list(Op0Raw_1) of
                         true -> Op0Raw_1;
@@ -10495,6 +11363,48 @@ xa_be_x64_lower_blk_insts(Insts, I, N, Bstart, AirFn, Ctx, St) ->
                         false -> xa_be_x64_lower_inst(Ins, Ipos, AirFn, Ctx, St)
                     end,
                     xa_be_x64_lower_blk_insts(Insts, al_wrap((I + 1)), N, Bstart, AirFn, Ctx, St1_1)
+                end
+            end
+    end.
+
+%% Fuse `t = v.load (vec f32 4)|(vec i32 4) base off` with a following `v.widen` to 32 bytes of t (t's only use)
+%% into one widening load (vcvtps2pd / vpmovsxdq ymm, m128, as the legacy kernels do). Returns the new codegen state,
+%% or nil when the pair does not match or an operand is not register-resident (both are then lowered separately).
+xa_be_x64_try_vload_widen(Ins0, Ins1, Ctx, St) ->
+    case (not ((al_str(xa_air_inst_op(Ins0)) =:= "v.load") andalso (al_str(xa_air_inst_op(Ins1)) =:= "v.widen"))) of
+        true -> nil;
+        false ->
+            D0s = xa_air_inst_dsts(Ins0),
+            D1s = xa_air_inst_dsts(Ins1),
+            A0 = xa_air_inst_args(Ins0),
+            A1 = xa_air_inst_args(Ins1),
+            Rem0 = case ((is_list(A0) andalso A0 =/= []) andalso (xa_air_v_op_tag(al_car(A0)) =:= 'imm-type')) of
+                true -> al_cdr(A0);
+                false -> A0
+            end,
+            Src1 = case ((is_list(A1) andalso A1 =/= []) andalso (xa_air_v_op_tag(al_car(A1)) =:= 'imm-type')) of
+                true -> al_nth(1, A1);
+                false -> al_car(A1)
+            end,
+            case (not ((is_list(D0s) andalso D0s =/= []) andalso al_null(al_cdr(D0s)) andalso (is_list(D1s) andalso D1s =/= []) andalso al_null(al_cdr(D1s)) andalso (is_list(Src1) andalso Src1 =/= []) andalso (xa_air_v_op_tag(Src1) =:= var) andalso (xa_air_v_op_arg1(Src1) =:= xa_air_v_dst_name(al_car(D0s))) andalso (maps:get(xa_air_v_dst_name(al_car(D0s)), al_at(Ctx, 8), nil) =:= 1) andalso (xa_be_x64_v_bytes(xa_air_v_dst_type(al_car(D0s))) =:= 16) andalso (xa_be_x64_v_bytes(xa_air_v_dst_type(al_car(D1s))) =:= 32))) of
+                true -> nil;
+                false ->
+                    LocMap = al_at(Ctx, 2),
+                    Vmap = al_at(Ctx, 3),
+                    Fr = al_at(Ctx, 4),
+                    Opc = case (al_nth(0, xa_be_x64_vec_info(xa_air_v_dst_type(al_car(D1s)))) =:= "f64") of
+                        true -> 134;
+                        false -> 171
+                    end,
+                    Dx = xa_be_x64_op_xmm_id(xa_be_x64_vreg_loc(xa_air_v_dst_name(al_car(D1s)), LocMap, Vmap, Fr)),
+                    Ad = case (Dx < 0) of
+                        true -> nil;
+                        false -> xa_be_x64_v_addr(al_nth(0, Rem0), al_nth(1, Rem0), LocMap, Vmap, Fr, St)
+                    end,
+                    case (Ad =:= nil orelse Ad =:= []) of
+                        true -> nil;
+                        false -> xa_be_x64_emit([Opc, Dx, al_nth(0, Ad), al_nth(1, Ad)], al_nth(2, Ad))
+                    end
             end
     end.
 
@@ -10750,8 +11660,8 @@ xa_be_x64_chk_one_inst(Ins, Idx, Errs) ->
             Op = al_car(Ins),
             case (not is_number(Op)) of
                 true -> [("non-integer opcode at #" ++ al_str(Idx)) | Errs];
-                false -> case ((Op < 0) orelse (Op > 163) orelse (Op =:= 146) orelse (Op =:= 147) orelse (Op =:= 149)) of
-                    true -> [("opcode out of range 0..163 at #" ++ al_str(Idx)) | Errs];
+                false -> case ((Op < 0) orelse (Op > 176) orelse (Op =:= 146) orelse (Op =:= 147) orelse (Op =:= 149)) of
+                    true -> [("opcode out of range 0..176 at #" ++ al_str(Idx)) | Errs];
                     false -> case (Op =:= 0) of
                         true -> case al_null(al_nth(1, Ins)) of
                             true -> [("missing label name at #" ++ al_str(Idx)) | Errs];
@@ -10817,7 +11727,7 @@ xa_be_x64_chk_one_inst(Ins, Idx, Errs) ->
                                                                             true -> Errs;
                                                                             false -> [("invalid imul-rri operand at #" ++ al_str(Idx)) | Errs]
                                                                         end;
-                                                                        false -> case ((Op =:= 1) orelse (Op =:= 22) orelse (Op =:= 23) orelse (Op =:= 24) orelse (Op =:= 25) orelse (Op =:= 26) orelse (Op =:= 27) orelse (Op =:= 28) orelse (Op =:= 29) orelse (Op =:= 30) orelse (Op =:= 37) orelse (Op =:= 56) orelse (Op =:= 69) orelse (Op =:= 78) orelse (Op =:= 79) orelse (Op =:= 80) orelse (Op =:= 82) orelse (Op =:= 83) orelse (Op =:= 84) orelse (Op =:= 85) orelse (Op =:= 86) orelse (Op =:= 87) orelse (Op =:= 88) orelse (Op =:= 89) orelse (Op =:= 90) orelse (Op =:= 91) orelse (Op =:= 92) orelse (Op =:= 93) orelse (Op =:= 94) orelse (Op =:= 99) orelse (Op =:= 100) orelse (Op =:= 101) orelse (Op =:= 102) orelse (Op =:= 116) orelse (Op =:= 117) orelse (Op =:= 118) orelse (Op =:= 119) orelse (Op =:= 132) orelse (Op =:= 133) orelse (Op =:= 139) orelse (Op =:= 163) orelse (Op =:= 152) orelse (Op =:= 153) orelse (Op =:= 154) orelse (Op =:= 156) orelse (Op =:= 158) orelse (Op =:= 159) orelse (Op =:= 160)) of
+                                                                        false -> case ((Op =:= 1) orelse (Op =:= 22) orelse (Op =:= 23) orelse (Op =:= 24) orelse (Op =:= 25) orelse (Op =:= 26) orelse (Op =:= 27) orelse (Op =:= 28) orelse (Op =:= 29) orelse (Op =:= 30) orelse (Op =:= 37) orelse (Op =:= 56) orelse (Op =:= 69) orelse (Op =:= 78) orelse (Op =:= 79) orelse (Op =:= 80) orelse (Op =:= 82) orelse (Op =:= 83) orelse (Op =:= 84) orelse (Op =:= 85) orelse (Op =:= 86) orelse (Op =:= 87) orelse (Op =:= 88) orelse (Op =:= 89) orelse (Op =:= 90) orelse (Op =:= 91) orelse (Op =:= 92) orelse (Op =:= 93) orelse (Op =:= 94) orelse (Op =:= 99) orelse (Op =:= 100) orelse (Op =:= 101) orelse (Op =:= 102) orelse (Op =:= 116) orelse (Op =:= 117) orelse (Op =:= 118) orelse (Op =:= 119) orelse (Op =:= 132) orelse (Op =:= 133) orelse (Op =:= 139) orelse (Op =:= 163) orelse (Op =:= 152) orelse (Op =:= 153) orelse (Op =:= 154) orelse (Op =:= 156) orelse (Op =:= 158) orelse (Op =:= 159) orelse (Op =:= 160) orelse (Op =:= 164) orelse (Op =:= 165) orelse (Op =:= 166) orelse (Op =:= 167) orelse (Op =:= 168) orelse (Op =:= 169) orelse (Op =:= 170) orelse (Op =:= 173)) of
                                                                             true -> case (al_truthy(xa_be_x64_chk_reg_p(al_nth(1, Ins))) andalso al_truthy(xa_be_x64_chk_reg_p(al_nth(2, Ins)))) of
                                                                                 true -> Errs;
                                                                                 false -> [("invalid reg operand at #" ++ al_str(Idx)) | Errs]
@@ -10827,7 +11737,7 @@ xa_be_x64_chk_one_inst(Ins, Idx, Errs) ->
                                                                                     true -> Errs;
                                                                                     false -> [("invalid xxi imm8 operand at #" ++ al_str(Idx)) | Errs]
                                                                                 end;
-                                                                                false -> case ((Op =:= 2) orelse (Op =:= 14) orelse (Op =:= 38) orelse (Op =:= 81) orelse (Op =:= 95) orelse (Op =:= 97) orelse (Op =:= 114) orelse (Op =:= 135) orelse (Op =:= 143) orelse (Op =:= 106) orelse (Op =:= 111) orelse (Op =:= 121) orelse (Op =:= 126) orelse (Op =:= 127) orelse (Op =:= 134)) of
+                                                                                false -> case ((Op =:= 2) orelse (Op =:= 14) orelse (Op =:= 38) orelse (Op =:= 81) orelse (Op =:= 95) orelse (Op =:= 97) orelse (Op =:= 114) orelse (Op =:= 135) orelse (Op =:= 143) orelse (Op =:= 106) orelse (Op =:= 111) orelse (Op =:= 121) orelse (Op =:= 126) orelse (Op =:= 127) orelse (Op =:= 134) orelse (Op =:= 171)) of
                                                                                     true -> case (al_truthy(xa_be_x64_chk_reg_p(al_nth(1, Ins))) andalso al_truthy(xa_be_x64_chk_reg_p(al_nth(2, Ins))) andalso is_number(al_nth(3, Ins))) of
                                                                                         true -> Errs;
                                                                                         false -> [("invalid mem load operand at #" ++ al_str(Idx)) | Errs]
@@ -10892,7 +11802,7 @@ xa_be_x64_chk_one_inst(Ins, Idx, Errs) ->
                                                                                                                             end
                                                                                                                         end
                                                                                                                     end;
-                                                                                                                    false -> case ((Op =:= 108) orelse (Op =:= 109) orelse (Op =:= 110) orelse (Op =:= 113) orelse (Op =:= 123) orelse (Op =:= 124) orelse (Op =:= 125) orelse (Op =:= 129) orelse (Op =:= 130) orelse (Op =:= 131) orelse (Op =:= 161) orelse (Op =:= 162)) of
+                                                                                                                    false -> case ((Op =:= 108) orelse (Op =:= 109) orelse (Op =:= 110) orelse (Op =:= 113) orelse (Op =:= 123) orelse (Op =:= 124) orelse (Op =:= 125) orelse (Op =:= 129) orelse (Op =:= 130) orelse (Op =:= 131) orelse (Op =:= 161) orelse (Op =:= 162) orelse (Op =:= 172) orelse (Op =:= 174) orelse (Op =:= 175) orelse (Op =:= 176)) of
                                                                                                                         true -> case (al_truthy(xa_be_x64_chk_reg_p(al_nth(1, Ins))) andalso al_truthy(xa_be_x64_chk_reg_p(al_nth(2, Ins))) andalso al_truthy(xa_be_x64_chk_reg_p(al_nth(3, Ins)))) of
                                                                                                                             true -> Errs;
                                                                                                                             false -> [("invalid 3-reg AVX operand at #" ++ al_str(Idx)) | Errs]
@@ -10945,9 +11855,9 @@ xa_be_x64_chk_neg_rbp_p(Ins) ->
         true -> nil;
         false ->
             Op = al_car(Ins),
-            case ((Op =:= 2) orelse (Op =:= 14) orelse (Op =:= 38) orelse (Op =:= 81) orelse (Op =:= 95) orelse (Op =:= 97) orelse (Op =:= 114) orelse (Op =:= 135) orelse (Op =:= 143) orelse (Op =:= 106) orelse (Op =:= 111) orelse (Op =:= 121) orelse (Op =:= 126) orelse (Op =:= 127) orelse (Op =:= 134)) of
+            case ((Op =:= 2) orelse (Op =:= 14) orelse (Op =:= 38) orelse (Op =:= 81) orelse (Op =:= 95) orelse (Op =:= 97) orelse (Op =:= 114) orelse (Op =:= 135) orelse (Op =:= 143) orelse (Op =:= 106) orelse (Op =:= 111) orelse (Op =:= 121) orelse (Op =:= 126) orelse (Op =:= 127) orelse (Op =:= 134) orelse (Op =:= 171)) of
                 true -> ((al_nth(2, Ins) =:= 5) andalso is_number(al_nth(3, Ins)) andalso (al_nth(3, Ins) < 0));
-                false -> case ((Op =:= 3) orelse (Op =:= 39) orelse (Op =:= 72) orelse (Op =:= 73) orelse (Op =:= 74) orelse (Op =:= 96) orelse (Op =:= 98) orelse (Op =:= 115) orelse (Op =:= 136) orelse (Op =:= 142) orelse (Op =:= 144) orelse (Op =:= 107) orelse (Op =:= 122) orelse (Op =:= 128)) of
+                false -> case ((Op =:= 3) orelse (Op =:= 39) orelse (Op =:= 72) orelse (Op =:= 73) orelse (Op =:= 74) orelse (Op =:= 96) orelse (Op =:= 98) orelse (Op =:= 115) orelse (Op =:= 136) orelse (Op =:= 142) orelse (Op =:= 144) orelse (Op =:= 107) orelse (Op =:= 122) orelse (Op =:= 128) orelse (Op =:= 151)) of
                     true -> ((al_nth(1, Ins) =:= 5) andalso is_number(al_nth(2, Ins)) andalso (al_nth(2, Ins) < 0));
                     false -> case (Op =:= 148) of
                         true -> ((al_nth(2, Ins) =:= 5) andalso is_number(al_nth(5, Ins)) andalso (al_nth(5, Ins) < 0));
@@ -11127,6 +12037,14 @@ xa_be_x64_peep_al_del_slot_off(Off, Al, Acc) ->
                 true -> xa_be_x64_peep_al_del_slot_off(Off, al_cdr(Al), Acc);
                 false -> xa_be_x64_peep_al_del_slot_off(Off, al_cdr(Al), [P | Acc])
             end
+    end.
+
+%% Drops leading local labels that no jump references (fallthrough-only block entries) from an IR suffix
+%% (`ref-m` is the `(referenced-labels . flag-users)` pair of `xa-be-x64-peep-label-info`).
+xa_be_x64_peep_skip_unref_lbls(Xs, RefM) ->
+    case ((is_list(Xs) andalso Xs =/= []) andalso (al_car(al_car(Xs)) =:= 0) andalso al_truthy(xa_be_x64_peep_local_lbl_p(al_nth(1, al_car(Xs)))) andalso (not maps:is_key(al_nth(1, al_car(Xs)), al_car(RefM)))) of
+        true -> xa_be_x64_peep_skip_unref_lbls(al_cdr(Xs), RefM);
+        false -> Xs
     end.
 
 xa_be_x64_peep_local_lbl_p(Lbl) ->
@@ -11480,12 +12398,16 @@ end],
                     true -> xa_be_x64_peep_run(R1, RefM, SafeSlotMin, HasJtblP, Cm1_4, Am1_4, Sm1_5, [logic | R_2], [[163, R_2, R_2] | Acc]);
                     false -> xa_be_x64_peep_run(R1, RefM, SafeSlotMin, HasJtblP, Cm1_4, Am1_4, Sm1_5, nil, [Ins | Acc])
                 end;
-                5 -> case al_truthy(xa_be_x64_peep_leading_lbl_p(R1, al_nth(2, Ins))) of
+                5 -> R1s = case al_truthy(HasJtblP) of
+                    true -> R1;
+                    false -> xa_be_x64_peep_skip_unref_lbls(R1, RefM)
+                end,
+                case al_truthy(xa_be_x64_peep_leading_lbl_p(R1, al_nth(2, Ins))) of
                     true -> xa_be_x64_peep_run(R1, RefM, SafeSlotMin, HasJtblP, CopyM, AndM, SlotM, nil, Acc);
-                    false -> case ((is_list(R1) andalso R1 =/= []) andalso (al_car(al_car(R1)) =:= 7) andalso al_truthy(xa_be_x64_peep_leading_lbl_p(al_cdr(R1), al_nth(2, Ins)))) of
-                        true -> Tgt2 = al_nth(1, al_car(R1)),
+                    false -> case ((is_list(R1s) andalso R1s =/= []) andalso (al_car(al_car(R1s)) =:= 7) andalso al_truthy(xa_be_x64_peep_leading_lbl_p(al_cdr(R1s), al_nth(2, Ins)))) of
+                        true -> Tgt2 = al_nth(1, al_car(R1s)),
                         Inv = [5, xa_be_x64_invert_cc(al_nth(1, Ins)), Tgt2],
-                        xa_be_x64_peep_run(al_cdr(R1), RefM, SafeSlotMin, HasJtblP, CopyM, AndM, SlotM, nil, case al_truthy(xa_be_x64_peep_leading_lbl_p(al_cdr(R1), Tgt2)) of
+                        xa_be_x64_peep_run(al_cdr(R1s), RefM, SafeSlotMin, HasJtblP, CopyM, AndM, SlotM, nil, case al_truthy(xa_be_x64_peep_leading_lbl_p(al_cdr(R1s), Tgt2)) of
     true -> Acc;
     false -> [Inv | Acc]
 end);
@@ -11738,7 +12660,7 @@ xa_be_x64_ins_rbp_below_p(Ins, Limit) ->
         true -> nil;
         false ->
             Op = al_car(Ins),
-            case ((Op =:= 2) orelse (Op =:= 14) orelse (Op =:= 38) orelse (Op =:= 81) orelse (Op =:= 95) orelse (Op =:= 97) orelse (Op =:= 114) orelse (Op =:= 135) orelse (Op =:= 143) orelse (Op =:= 106) orelse (Op =:= 111) orelse (Op =:= 121) orelse (Op =:= 126) orelse (Op =:= 127) orelse (Op =:= 134)) of
+            case ((Op =:= 2) orelse (Op =:= 14) orelse (Op =:= 38) orelse (Op =:= 81) orelse (Op =:= 95) orelse (Op =:= 97) orelse (Op =:= 114) orelse (Op =:= 135) orelse (Op =:= 143) orelse (Op =:= 106) orelse (Op =:= 111) orelse (Op =:= 121) orelse (Op =:= 126) orelse (Op =:= 127) orelse (Op =:= 134) orelse (Op =:= 171)) of
                 true -> ((al_nth(2, Ins) =:= 5) andalso is_number(al_nth(3, Ins)) andalso (al_nth(3, Ins) < Limit));
                 false -> case ((Op =:= 3) orelse (Op =:= 39) orelse (Op =:= 72) orelse (Op =:= 73) orelse (Op =:= 74) orelse (Op =:= 96) orelse (Op =:= 98) orelse (Op =:= 115) orelse (Op =:= 136) orelse (Op =:= 142) orelse (Op =:= 144) orelse (Op =:= 107) orelse (Op =:= 122) orelse (Op =:= 128) orelse (Op =:= 151)) of
                     true -> ((al_nth(1, Ins) =:= 5) andalso is_number(al_nth(2, Ins)) andalso (al_nth(2, Ins) < Limit));
@@ -11940,9 +12862,18 @@ xa_be_x64_gcd_set_count(Xs, K, C, Acc) ->
 xa_be_x64_emit_fn_body(AirLFn, RaRes, LocMap, Vmap, Fr, FnLblMap, DataMap, FnLbl, EntryAliases, NoguardP, BlkLblMap, Bmap, UseCntM, EmitOrd, Target, CloSelfVids, Cmod1) ->
     xa_be_x64_emit_fn_body_ex(AirLFn, RaRes, LocMap, Vmap, Fr, FnLblMap, DataMap, FnLbl, EntryAliases, NoguardP, BlkLblMap, Bmap, UseCntM, nil, EmitOrd, Target, CloSelfVids, Cmod1).
 
-%% Compile one AIR-L function to x86-64 IR: MIR build, full or fast RA, optional post-RA check,
-%% optimistic frameless emission with automatic framed retry on negative-rbp access, and IR check.
+%% Compile one AIR-L function to x86-64 IR, returning an error value (fail closed) when a 256-bit vector would cross
+%% a function boundary, which the SysV lowering cannot carry; otherwise `xa-be-x64-compile-fn-ra` does the work.
 xa_be_x64_compile_fn_with_tgt(AirLFn, FnLblMap, DataMap, Cmod, FastRaP, CheckP, Target) ->
+    WideSite = xa_be_x64_wide_abi_site(AirLFn),
+    case (WideSite =:= nil orelse WideSite =:= []) of
+        true -> xa_be_x64_compile_fn_ra(AirLFn, FnLblMap, DataMap, Cmod, FastRaP, CheckP, Target);
+        false -> xa_air_err(("x64 SIMD: 256-bit vector crosses a function boundary as " ++ (WideSite ++ (" in " ++ al_str(xa_air_fn_name(AirLFn))))))
+    end.
+
+%% Lower one ABI-checked AIR-L function: MIR build, full or fast RA, optional post-RA check, optimistic frameless
+%% emission with automatic framed retry on negative-rbp access, and IR check.
+xa_be_x64_compile_fn_ra(AirLFn, FnLblMap, DataMap, Cmod, FastRaP, CheckP, Target) ->
     MirRes = xa_be_x64_build_mir(AirLFn, Target),
     Mfn = al_nth(0, MirRes),
     Vmap = al_nth(1, MirRes),
@@ -12760,6 +13691,71 @@ end, case al_truthy(xa_air_err_p(PlRes)) of
 end], framed, xa_be_x64_ir_fuel_tick_tgts(FrIr, nil), leaf, [xa_be_x64_ir_has_exact_op_p(LfIr, [18, 5]), xa_be_x64_ir_fuel_tick_tgts(LfIr, nil)], rw, RwOk, far, al_nth(0, Far)]
     end.
 
+%% Regression checks for the AIR SIMD backend fixes: memory-staged v.or/v.widen/v.extract, vfmadd213 aliasing,
+%% the post-emission opcode range, and fail-closed 256-bit function boundaries and operands. Returns t or failures.
+xa_be_x64_simd_selftest() ->
+    PosSrc = "(air-module simd_pos (attrs privileged)\n              (func t_vz ((p ptr)) -> ()\n                (attrs (effects read write) noguard)\n                (block b0 ((p ptr))\n                  (= (z (vec f32 4)) (v.broadcast (type (vec f32 4)) (f 0.0)))\n                  (v.store (type (vec f32 4)) p (i 0) z)\n                  (ret)))\n              (func t_or ((p ptr)) -> ()\n                (attrs (effects read write) noguard)\n                (block b0 ((p ptr))\n                  (= (v0 (vec i8 16)) (v.load (type (vec i8 16)) p (i 0)))\n                  (= (v1 (vec i8 16)) (v.load (type (vec i8 16)) p (i 16)))\n                  (= (v2 (vec i8 16)) (v.load (type (vec i8 16)) p (i 32)))\n                  (= (v3 (vec i8 16)) (v.load (type (vec i8 16)) p (i 48)))\n                  (= (v4 (vec i8 16)) (v.load (type (vec i8 16)) p (i 64)))\n                  (= (v5 (vec i8 16)) (v.load (type (vec i8 16)) p (i 80)))\n                  (= (v6 (vec i8 16)) (v.load (type (vec i8 16)) p (i 96)))\n                  (= (v7 (vec i8 16)) (v.load (type (vec i8 16)) p (i 112)))\n                  (= (v8 (vec i8 16)) (v.load (type (vec i8 16)) p (i 128)))\n                  (= (v9 (vec i8 16)) (v.load (type (vec i8 16)) p (i 144)))\n                  (= (v10 (vec i8 16)) (v.load (type (vec i8 16)) p (i 160)))\n                  (= (v11 (vec i8 16)) (v.load (type (vec i8 16)) p (i 176)))\n                  (= (v12 (vec i8 16)) (v.load (type (vec i8 16)) p (i 192)))\n                  (= (v13 (vec i8 16)) (v.load (type (vec i8 16)) p (i 208)))\n                  (= (v14 (vec i8 16)) (v.load (type (vec i8 16)) p (i 224)))\n                  (= (v15 (vec i8 16)) (v.load (type (vec i8 16)) p (i 240)))\n                  (= (v16 (vec i8 16)) (v.load (type (vec i8 16)) p (i 256)))\n                  (= (v17 (vec i8 16)) (v.load (type (vec i8 16)) p (i 272)))\n                  (= (o1 (vec i8 16)) (v.or v17 v16))\n                  (= (o2 (vec i8 16)) (v.or o1 v15))\n                  (= (o3 (vec i8 16)) (v.or o2 v14))\n                  (= (o4 (vec i8 16)) (v.or o3 v13))\n                  (= (o5 (vec i8 16)) (v.or o4 v12))\n                  (= (o6 (vec i8 16)) (v.or o5 v11))\n                  (= (o7 (vec i8 16)) (v.or o6 v10))\n                  (= (o8 (vec i8 16)) (v.or o7 v9))\n                  (= (o9 (vec i8 16)) (v.or o8 v8))\n                  (= (o10 (vec i8 16)) (v.or o9 v7))\n                  (= (o11 (vec i8 16)) (v.or o10 v6))\n                  (= (o12 (vec i8 16)) (v.or o11 v5))\n                  (= (o13 (vec i8 16)) (v.or o12 v4))\n                  (= (o14 (vec i8 16)) (v.or o13 v3))\n                  (= (o15 (vec i8 16)) (v.or o14 v2))\n                  (= (o16 (vec i8 16)) (v.or o15 v1))\n                  (= (o17 (vec i8 16)) (v.or o16 v0))\n                  (v.store (type (vec i8 16)) p (i 0) o17)\n                  (ret)))\n              (func t_we ((p ptr)) -> (i64)\n                (attrs (effects read write) noguard)\n                (block b0 ((p ptr))\n                  (= (a (vec f32 4)) (v.load (type (vec f32 4)) p (i 0)))\n                  (= (w (vec f64 2)) (v.widen (type (vec f64 2)) a))\n                  (v.store (type (vec f64 2)) p (i 16) w)\n                  (= (b (vec i32 4)) (v.load (type (vec i32 4)) p (i 32)))\n                  (= (wi (vec i64 2)) (v.widen (type (vec i64 2)) b))\n                  (v.store (type (vec i64 2)) p (i 48) wi)\n                  (= (h (vec f64 2)) (v.extract (type (vec f64 2)) w (i 0)))\n                  (v.store (type (vec f64 2)) p (i 64) h)\n                  (= (e i32) (v.extract (type i32) b (i 2)))\n                  (= (r i64) (l.sext (type i64) e))\n                  (ret r)))\n              (func t_fma ((p ptr)) -> ()\n                (attrs (effects read write sync) noguard)\n                (block b0 ((p ptr))\n                  (= (a (vec f64 4)) (v.load (type (vec f64 4)) p (i 0)))\n                  (= (b (vec f64 4)) (v.load (type (vec f64 4)) p (i 32)))\n                  (= (c (vec f64 4)) (v.load (type (vec f64 4)) p (i 64)))\n                  (= (d (vec f64 4)) (v.fma a b c))\n                  (= (e (vec f64 4)) (v.add d c))\n                  (v.store (type (vec f64 4)) p (i 96) e)\n                  (v.zeroupper)\n                  (ret))))",
+    NegSrc = "(air-module simd_neg (attrs privileged)\n              (func t_p256 ((v (vec f64 4))) -> ()\n                (attrs noguard)\n                (block b0 ((v (vec f64 4)))\n                  (ret))))",
+    PosPr = xa_air_parse_str(PosSrc),
+    NegPr = xa_air_parse_str(NegSrc),
+    PosRes = case al_truthy(al_car(PosPr)) of
+        true -> xa_be_x64_compile_mod_full_opts(al_cdr(PosPr), #{}, xa_cmod_new(), nil, true, true, true);
+        false -> xa_air_err(("parse: " ++ al_str(al_cdr(PosPr))))
+    end,
+    NegRes = case al_truthy(al_car(NegPr)) of
+        true -> xa_be_x64_compile_mod_full_opts(al_cdr(NegPr), #{}, xa_cmod_new(), nil, true, true, true);
+        false -> xa_air_err(("parse: " ++ al_str(al_cdr(NegPr))))
+    end,
+    NegMsg = case al_truthy(xa_air_err_p(NegRes)) of
+        true -> al_str(al_cdr(NegRes));
+        false -> ""
+    end,
+    V4 = [vec, "f64", 4],
+    V2 = [vec, "f64", 2],
+    Vt = al_put(al_put(#{}, "n", ["n", V2]), "w", ["w", V4]),
+    RedWide = xa_be_x64_v_wide_inst_p("v.reduce", [['imm-sym', "add"], [var, "w"]], "f64", Vt),
+    RedNarrow = xa_be_x64_v_wide_inst_p("v.reduce", [['imm-sym', "add"], [var, "n"]], "f64", Vt),
+    LgIr = lists:reverse(al_nth(0, xa_be_x64_load_gpr(['mem-ymm' | -64], 0, [nil, nil, xa_cmod_new()]))),
+    SgIr = lists:reverse(al_nth(0, xa_be_x64_store_gpr(['mem-simd' | -48], 2, [nil, nil, xa_cmod_new()]))),
+    Fails = begin
+        _Th1 = nil,
+        _Th2 = [case al_truthy(xa_air_err_p(PosRes)) of
+    true -> [pos, al_cdr(PosRes)];
+    false -> nil
+end | _Th1],
+        _Th3 = [case (al_truthy(xa_air_err_p(NegRes)) andalso al_truthy(string_find(NegMsg, "crosses a function boundary", 0))) of
+    true -> nil;
+    false -> ['neg-abi', NegMsg]
+end | _Th2],
+        _Th4 = [case (al_truthy(RedWide) andalso (not al_truthy(RedNarrow))) of
+    true -> nil;
+    false -> ['wide-reduce', RedWide, RedNarrow]
+end | _Th3],
+        _Th5 = [case (al_truthy(xa_be_a64_v_wide_ty_p(V4)) andalso (not al_truthy(xa_be_a64_v_wide_ty_p(V2)))) of
+    true -> nil;
+    false -> ['a64-wide']
+end | _Th4],
+        [case ((LgIr =:= [[2, 0, 5, -64]]) andalso (SgIr =:= [[3, 5, -48, 2]])) of
+    true -> nil;
+    false -> ['gpr-slot-moves', LgIr, SgIr]
+end | _Th5]
+    end,
+    Bad = xa_be_x64_simd_st_nonnil(Fails, nil),
+    case (Bad =:= nil orelse Bad =:= []) of
+        true -> true;
+        false -> Bad
+    end.
+
+%% Collects the non-nil entries of a failure list.
+xa_be_x64_simd_st_nonnil(Xs, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case al_null(al_car(Xs)) of
+            true -> xa_be_x64_simd_st_nonnil(al_cdr(Xs), Acc);
+            false -> xa_be_x64_simd_st_nonnil(al_cdr(Xs), [al_car(Xs) | Acc])
+        end
+    end.
+
 %% Comprehensive built-in self-test covering runtime ABIs, full/fast RA codegen, SIMD/FP/atomics,
 %% arenas/catches, privileged ops, SIB addressing, branch fusion, jump tables, and frameless retry.
 xa_be_x64_selftest() ->
@@ -13133,10 +14129,12 @@ xa_be_x64_selftest() ->
     RawOk = case al_truthy(xa_be_x64_raw_str_align_ok_p(24)) of true -> xa_be_x64_bclo_align_ok_p(); false -> nil end,
     JitRes = xa_be_x64_jit_selftest(Cmod0),
     JitOk = (JitRes =:= true),
-    AllOk = case al_truthy(AbiOk) of true -> case al_truthy(ParsedOk) of true -> case al_truthy(FullOk) of true -> case al_truthy(FastOk) of true -> case al_truthy(M3Checks) of true -> case al_truthy(PeepOk) of true -> case al_truthy(VbOk) of true -> case al_truthy(CsOk) of true -> case al_truthy(ParLblOk) of true -> case al_truthy(NegOk) of true -> case al_truthy(H2Ok) of true -> case al_truthy(SelfCountedOk) of true -> case al_truthy(PrivOk) of true -> case al_truthy(M4bOk) of true -> case al_truthy(ShOk) of true -> case al_truthy(LimOk) of true -> case al_truthy(SxOk) of true -> case al_truthy(R3Ok) of true -> case al_truthy(R4eOk) of true -> case al_truthy(R5Ok) of true -> case al_truthy(AdvOk) of true -> case al_truthy(RawOk) of true -> JitOk; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end,
+    SimdSt = xa_be_x64_simd_selftest(),
+    SimdOk = (SimdSt =:= true),
+    AllOk = case al_truthy(AbiOk) of true -> case al_truthy(ParsedOk) of true -> case al_truthy(FullOk) of true -> case al_truthy(FastOk) of true -> case al_truthy(M3Checks) of true -> case al_truthy(PeepOk) of true -> case al_truthy(VbOk) of true -> case al_truthy(CsOk) of true -> case al_truthy(ParLblOk) of true -> case al_truthy(NegOk) of true -> case al_truthy(H2Ok) of true -> case al_truthy(SelfCountedOk) of true -> case al_truthy(PrivOk) of true -> case al_truthy(M4bOk) of true -> case al_truthy(ShOk) of true -> case al_truthy(LimOk) of true -> case al_truthy(SxOk) of true -> case al_truthy(R3Ok) of true -> case al_truthy(R4eOk) of true -> case al_truthy(R5Ok) of true -> case al_truthy(AdvOk) of true -> case al_truthy(RawOk) of true -> case al_truthy(JitOk) of true -> SimdOk; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end,
     case al_truthy(AllOk) of
         true ->
-            xa_air_ok([abi, AbiOk, full, FullOk, fast, FastOk, m3, M3Checks, peephole, PeepOk, 'val-bits', VbOk, 'clo-self', CsOk, 'par-lbl', ParLblOk, 'neg-caught', NegOk, 'h2-big-shift', H2Ok, priv, PrivOk, m4b, M4bOk, 'shift-clobber', ShOk, limits, LimOk, 'sib-loadx-storex', SxOk, r3, R3Ok, r4e, R4eOk, r5, R5Ok, 'raw-data', RawOk, jit, JitOk, 'n-funcs', case al_truthy(FullOk) of
+            xa_air_ok([abi, AbiOk, full, FullOk, fast, FastOk, m3, M3Checks, peephole, PeepOk, 'val-bits', VbOk, 'clo-self', CsOk, 'par-lbl', ParLblOk, 'neg-caught', NegOk, 'h2-big-shift', H2Ok, priv, PrivOk, m4b, M4bOk, 'shift-clobber', ShOk, limits, LimOk, 'sib-loadx-storex', SxOk, r3, R3Ok, r4e, R4eOk, r5, R5Ok, 'raw-data', RawOk, jit, JitOk, simd, SimdOk, 'n-funcs', case al_truthy(FullOk) of
     true -> xa_list_len(al_nth(0, al_cdr(ResFull)));
     false -> 0
 end]);
@@ -13180,7 +14178,7 @@ end, r4e, case al_truthy(xa_air_err_p(R4eRes)) of
 end, r5, case al_truthy(xa_air_err_p(R5Res)) of
     true -> al_cdr(R5Res);
     false -> R5Ok
-end, 'raw-data', RawOk, jit, JitRes])
+end, 'raw-data', RawOk, jit, JitRes, simd, SimdSt])
     end.
 
 %% Alien semantics helpers

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 559 fns, 0 structs | 6 effectful]
+// [Alien pure view (go) | 567 fns, 0 structs | 6 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -8022,6 +8022,170 @@ func xaBeA64PackMovemaskLoop(idx any, lanes any, eb any, rd any, tmp0 any, st an
 	}
 }
 
+// Fails closed on a vector wider than one 128-bit Q register (the x86-64-only AVX forms).
+func xaBeA64VChkWidth(vty any, what any) any {
+	if (nth(3, xaBeA64VecInfo(vty)) > 16) {
+		panic(alCat("xa_be_a64: ", alCat(what, " of a vector wider than 128 bits is x86-64 AVX only")))
+	} else {
+		return true
+	}
+}
+
+// Fails closed (raises) when a `v.*` instruction's result or any operand (variable or `imm-type`) is a vector wider
+// than 128 bits: the AArch64 lowering stages vectors through 16-byte temps. Returns t otherwise.
+func xaBeA64VChkInst(opstr any, args any, d0Ty any, valtbl any) any {
+	if (alTruthy(xaBeA64VWideTyP(d0Ty)) || alTruthy(xaBeA64VWideOpsP(args, valtbl))) {
+		panic(alCat("xa_be_a64: ", alCat(opstr, " of a vector wider than 128 bits is x86-64 AVX only")))
+	} else {
+		return true
+	}
+}
+
+// Whether an AIR type is a vector wider than 16 bytes.
+func xaBeA64VWideTyP(ty any) any {
+	return (pairp(ty) && alEq(alHead(ty), alSym("vec")) && (nth(3, xaBeA64VecInfo(ty)) > 16))
+}
+
+// Whether any operand is a vector wider than 16 bytes (an `imm-type` payload or a variable's declared type).
+func xaBeA64VWideOpsP(ops any, valtbl any) any {
+	if (!pairp(ops)) {
+		return nil
+	} else if alTruthy(func() any {
+	op := alHead(ops)
+	return alAnd(pairp(op), func() any { return alOr(alAnd(alEq(xaAirVOpTag(op), alSym("imm-type")), func() any { return xaBeA64VWideTyP(xaAirVOpArg1(op)) }), func() any { return alAnd(alEq(xaAirVOpTag(op), alSym("var")), func() any { return xaBeA64VWideTyP(xaAirVOpType(op, valtbl)) }) }) })
+}()) {
+		return true
+	} else {
+		return xaBeA64VWideOpsP(alTail(ops), valtbl)
+	}
+}
+
+// Lower `v.or` as two 64-bit ORs over the operands staged in `tmp0`/`tmp1` (the live temp saved in `tmp3`).
+func xaBeA64EmitVOr(d0Xloc any, vty any, opA any, opB any, locMap any, vmap any, fr any, dataMap any, st any) any {
+	chk := xaBeA64VChkWidth(vty, "v.or")
+	tmp0 := xaBeA64FrTmp0(fr)
+	tmp1 := xaBeA64FrTmp1(fr)
+	tmp3 := xaBeA64FrTmp3(fr)
+	t0 := xaBeA64PickGprTemp(nil)
+	s0 := func() any {
+	__th_1 := st
+	__th_2 := xaBeA64LoadOpFpr(opA, 30, locMap, vmap, fr, dataMap, __th_1)
+	__th_3 := xaBeA64EmitStoreOff(alSym("q"), 30, 29, tmp0, 17, __th_2)
+	__th_4 := xaBeA64LoadOpFpr(opB, 30, locMap, vmap, fr, dataMap, __th_3)
+	__th_5 := xaBeA64EmitStoreOff(alSym("q"), 30, 29, tmp1, 17, __th_4)
+	__th_6 := xaBeA64EmitStoreOff(alSym("x"), t0, 29, tmp3, 17, __th_5)
+	__th_7 := xaBeA64EmitLoadOff(alSym("x"), 16, 29, tmp0, 17, __th_6)
+	__th_8 := xaBeA64EmitLoadOff(alSym("x"), t0, 29, tmp1, 17, __th_7)
+	__th_9 := xaBeA64Emit([]any{alSym("orr-r"), 16, 16, t0}, __th_8)
+	__th_10 := xaBeA64EmitStoreOff(alSym("x"), 16, 29, tmp0, 17, __th_9)
+	__th_11 := xaBeA64EmitLoadOff(alSym("x"), 16, 29, alWrap((tmp0 + 8)), 17, __th_10)
+	__th_12 := xaBeA64EmitLoadOff(alSym("x"), t0, 29, alWrap((tmp1 + 8)), 17, __th_11)
+	__th_13 := xaBeA64Emit([]any{alSym("orr-r"), 16, 16, t0}, __th_12)
+	__th_14 := xaBeA64EmitStoreOff(alSym("x"), 16, 29, alWrap((tmp0 + 8)), 17, __th_13)
+	return xaBeA64EmitLoadOff(alSym("x"), t0, 29, tmp3, 17, __th_14)
+}()
+	dx := xaBeA64OpFprId(d0Xloc)
+	if (dx >= 0) {
+		return xaBeA64EmitLoadOff(alSym("q"), dx, 29, tmp0, 17, s0)
+	} else {
+		return xaBeA64MovXloc(d0Xloc, alCons(alSym("mem-simd"), tmp0), fr, s0)
+	}
+}
+
+// Unroll `v.widen` lanes: lane i of the source in `tmp0` (f32 or sign-extended i32) widened into `tmp1`.
+func xaBeA64EmitVWidenLoop(idx any, lanes any, flP any, tmp0 any, tmp1 any, st any) any {
+	if (idx >= lanes) {
+		return st
+	} else {
+		return xaBeA64EmitVWidenLoop(alWrap((idx + 1)), lanes, flP, tmp0, tmp1, func() any {
+	if alTruthy(flP) {
+		__th_1 := st
+		__th_2 := xaBeA64EmitLoadOff(alSym("s"), 30, 29, alWrap((tmp0 + alWrap((idx * 4)))), 17, __th_1)
+		__th_3 := xaBeA64Emit([]any{alSym("fcvt-ds"), 30, 30}, __th_2)
+		return xaBeA64EmitStoreOff(alSym("d"), 30, 29, alWrap((tmp1 + alWrap((idx * 8)))), 17, __th_3)
+	} else {
+		__th_1 := st
+		__th_2 := xaBeA64EmitLoadOff(alSym("sw"), 16, 29, alWrap((tmp0 + alWrap((idx * 4)))), 17, __th_1)
+		return xaBeA64EmitStoreOff(alSym("x"), 16, 29, alWrap((tmp1 + alWrap((idx * 8)))), 17, __th_2)
+	}
+}())
+	}
+}
+
+// Lower `v.widen` (low f32 lanes -> f64 exactly, low i32 lanes -> sign-extended i64) through `tmp0`/`tmp1`.
+func xaBeA64EmitVWiden(d0Xloc any, d0Ty any, srcOp any, locMap any, vmap any, fr any, dataMap any, st any) any {
+	chk := xaBeA64VChkWidth(d0Ty, "v.widen")
+	vi := xaBeA64VecInfo(d0Ty)
+	tmp0 := xaBeA64FrTmp0(fr)
+	tmp1 := xaBeA64FrTmp1(fr)
+	s0 := func() any {
+	__th_1 := st
+	__th_2 := xaBeA64LoadOpFpr(srcOp, 30, locMap, vmap, fr, dataMap, __th_1)
+	__th_3 := xaBeA64EmitStoreOff(alSym("q"), 30, 29, tmp0, 17, __th_2)
+	return xaBeA64EmitVWidenLoop(0, nth(1, vi), alEqual(nth(0, vi), "f64"), tmp0, tmp1, __th_3)
+}()
+	dx := xaBeA64OpFprId(d0Xloc)
+	if (dx >= 0) {
+		return xaBeA64EmitLoadOff(alSym("q"), dx, 29, tmp1, 17, s0)
+	} else {
+		return xaBeA64MovXloc(d0Xloc, alCons(alSym("mem-simd"), tmp1), fr, s0)
+	}
+}
+
+// Lower `v.extract` (lane k to a scalar, or the k-th 8-byte half to a 64-bit vector) from the source in `tmp0`.
+func xaBeA64EmitVExtract(d0Xloc any, d0Ty any, srcOp any, k any, valtbl any, locMap any, vmap any, fr any, dataMap any, st any) any {
+	sty := xaAirVOpType(srcOp, valtbl)
+	chk := xaBeA64VChkWidth(sty, "v.extract")
+	svi := xaBeA64VecInfo(sty)
+	ety := nth(0, svi)
+	eb := nth(2, svi)
+	tmp0 := xaBeA64FrTmp0(fr)
+	vecP := (pairp(d0Ty) && alEq(alHead(d0Ty), alSym("vec")))
+	db := func() any { if alTruthy(vecP) { return nth(3, xaBeA64VecInfo(d0Ty)) }; return eb }()
+	off := alWrap((tmp0 + alWrap((k * db))))
+	s0 := func() any {
+	__th_1 := st
+	__th_2 := xaBeA64LoadOpFpr(srcOp, 30, locMap, vmap, fr, dataMap, __th_1)
+	return xaBeA64EmitStoreOff(alSym("q"), 30, 29, tmp0, 17, __th_2)
+}()
+	if (alTruthy(vecP) || alEqual(ety, "f64") || alEqual(ety, "f32")) {
+		wk := func() any {
+	if (db == 16) {
+		return alSym("q")
+	} else if (db == 8) {
+		return alSym("d")
+	} else if (db == 4) {
+		return alSym("s")
+	} else {
+		panic(alCat("xa_be_a64: v.extract of a ", alCat(alStr(db), "-byte part is unsupported")))
+	}
+}()
+		dx := xaBeA64OpFprId(d0Xloc)
+		if (dx >= 0) {
+			return xaBeA64EmitLoadOff(wk, dx, 29, off, 17, s0)
+		} else {
+			__th_1 := s0
+			__th_2 := xaBeA64EmitLoadOff(wk, 30, 29, off, 17, __th_1)
+			return xaBeA64StoreFpr(d0Xloc, 30, fr, __th_2)
+		}
+	} else {
+		wk := func() any {
+	if alEqual(ety, "i8") {
+		return alSym("sb")
+	} else if alEqual(ety, "i16") {
+		return alSym("sh")
+	} else if alEqual(ety, "i32") {
+		return alSym("sw")
+	} else {
+		return alSym("x")
+	}
+}()
+		__th_1 := s0
+		__th_2 := xaBeA64EmitLoadOff(wk, 16, 29, off, 17, __th_1)
+		return xaBeA64StoreGpr(d0Xloc, 16, __th_2)
+	}
+}
+
 // Lower `v.movemask` by spilling the vector to `tmp0` and packing per-lane sign bits into a GPR.
 func xaBeA64EmitVMovemask(d0Xloc any, srcOp any, valtbl any, locMap any, vmap any, fr any, dataMap any, st any) any {
 	vty := xaAirVOpType(srcOp, valtbl)
@@ -8537,7 +8701,9 @@ func xaBeA64LowerInst(ins any, ipos any, airFn any, ctx any, st any) any {
 			panic(alCat("Unsupported AIR-L instruction in xa_be_a64: ", opstr))
 		}
 	} else if (c0 == 118) {
-		if alEqual(opstr, "v.load") {
+		if (!(alTruthy(xaBeA64VChkInst(opstr, args, d0Ty, valtbl)))) {
+			return st
+		} else if alEqual(opstr, "v.load") {
 			hasTy := (pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-type")))
 			rem := func() any { if alTruthy(hasTy) { return alTail(args) }; return args }()
 			return xaBeA64EmitVLoad(d0Xloc, d0Ty, rem, locMap, vmap, fr, dataMap, st)
@@ -8567,6 +8733,18 @@ func xaBeA64LowerInst(ins any, ipos any, airFn any, ctx any, st any) any {
 			return xaBeA64EmitVBroadcast(d0Xloc, d0Ty, srcOp, locMap, vmap, fr, dataMap, st)
 		} else if alEqual(opstr, "v.reduce") {
 			return xaBeA64EmitVReduce(d0Xloc, args, valtbl, locMap, vmap, fr, dataMap, st)
+		} else if alEqual(opstr, "v.or") {
+			return xaBeA64EmitVOr(d0Xloc, xaAirVOpType(nth(0, args), valtbl), nth(0, args), nth(1, args), locMap, vmap, fr, dataMap, st)
+		} else if alEqual(opstr, "v.widen") {
+			hasTy := (pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-type")))
+			srcOp := func() any { if alTruthy(hasTy) { return nth(1, args) }; return alHead(args) }()
+			return xaBeA64EmitVWiden(d0Xloc, d0Ty, srcOp, locMap, vmap, fr, dataMap, st)
+		} else if alEqual(opstr, "v.extract") {
+			hasTy := (pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-type")))
+			rem := func() any { if alTruthy(hasTy) { return alTail(args) }; return args }()
+			return xaBeA64EmitVExtract(d0Xloc, d0Ty, nth(0, rem), xaAirVOpArg1(nth(1, rem)), valtbl, locMap, vmap, fr, dataMap, st)
+		} else if alEqual(opstr, "v.zeroupper") {
+			return st
 		} else {
 			panic(alCat("Unsupported AIR-L instruction in xa_be_a64: ", opstr))
 		}

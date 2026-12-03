@@ -1128,7 +1128,8 @@
 (def xal-type-expr-head-p (expr tmap)
   (xal-type-expr-p expr tmap))
 
-;; Tail-recursive worklist scan checking whether a return-refinement expression mentions unquoted `result` in value position.
+;; Tail-recursive worklist mirror of the compiler's xa-ret-mentions-result-loop: does an unquoted `result` occur
+;; anywhere in a return-refinement candidate, call heads included (V-03: the compiler splits on any mention)?
 (def xal-ret-mentions-result-loop (stk)
   (if (null stk)
     nil
@@ -1141,17 +1142,11 @@
            (xal-ret-mentions-result-loop rem)))
         ((pairp expr)
          (let ((hd (car expr)))
-           (cond
-             ((and (symbolp hd)
-                   (or (equal (string-downcase (str hd)) "quote")
-                       (equal (str hd) "__xa_vec_lit")))
-              (xal-ret-mentions-result-loop rem))
-             ((symbolp hd)
-              (if (xal-proper-list-p (cdr expr))
-                (xal-ret-mentions-result-loop (xal-rev-append (cdr expr) rem))
-                (xal-ret-mentions-result-loop (cons (cdr expr) rem))))
-             (t
-              (xal-ret-mentions-result-loop (cons hd (cons (cdr expr) rem)))))))
+           (if (and (symbolp hd)
+                    (or (equal (string-downcase (str hd)) "quote")
+                        (equal (str hd) "__xa_vec_lit")))
+             (xal-ret-mentions-result-loop rem)
+             (xal-ret-mentions-result-loop (cons hd (cons (cdr expr) rem))))))
         (t (xal-ret-mentions-result-loop rem))))))
 
 ;; Detects whether a candidate return refinement mentions `result` (skipping quoted datums).
@@ -1178,36 +1173,29 @@
     ((equal (string-downcase (str (car tps))) name) t)
     (t (xal-tparams-has-name-p (cdr tps) name))))
 
-;; Splits a return type `(ty pred)` into base type and postcondition without mis-splitting invalid container/generic types.
+;; Splits a return type `(ty pred)` into base type and postcondition exactly like the compiler's return splitter
+;; (xa-split-ret-refinement-tp), so a refinement the compiler checks at runtime is never read as a type (V-03).
 (def xal-split-ret-refinement-in (rawret tmap res-is-tp)
   (if (and (pairp rawret) (fx= (xal-proper-list-len rawret) 2))
     (let* ((t0 (car rawret))
-           (p0 (nth 1 rawret)))
+           (p0 (nth 1 rawret))
+           (mres (and (not res-is-tp) (xal-ret-mentions-result-p p0))))
       (cond
-        ((and (eq p0 'result) (not res-is-tp) (not (xal-type-expr-p-with p0 tmap nil t))) (cons t0 p0))
         ((not (pairp p0)) (cons rawret nil))
-        ((symbolp t0)
+        ((not (symbolp t0)) (cons t0 p0))
+        (t
          (let* ((ts (string-downcase (str t0)))
-                (mres (and (not res-is-tp) (xal-ret-mentions-result-p p0))))
+                (nt (if (or (null tmap) (not (has tmap t0))) 0 (get tmap t0))))
            (cond
-             ((or (equal ts "values") (equal ts "fn") (equal ts "function") (equal ts "struct"))
-              (cons rawret nil))
-             ((or (equal ts "list") (equal ts "vec") (equal ts "pvec") (equal ts "!vec")
-                  (equal ts "map") (equal ts "!map") (equal ts "pair"))
-              (if (or mres (xal-ret-pred-head-p p0))
-                (cons t0 p0)
-                (cons rawret nil)))
-             (t
-              (let ((nt (if (null tmap) 0 (get-or tmap t0 0))))
-                (cond
-                  ((fx> nt 0)
-                   (cond
-                     ((and (fx= nt 1) (not mres) (xal-type-expr-p-with p0 tmap nil t))
-                      (cons rawret nil))
-                     (mres (cons t0 p0))
-                     (t (cons rawret nil))))
-                  (t (cons t0 p0))))))))
-        (t (cons t0 p0))))
+             ((or (equal ts "values") (equal ts "fn") (equal ts "struct")) (cons rawret nil))
+             ((fx> nt 0)
+              (cond
+                ((and (fx= nt 1) (not mres) (xal-type-expr-p-with p0 tmap nil t)) (cons rawret nil))
+                (mres (cons t0 p0))
+                (t (cons rawret nil))))
+             ((or (equal ts "list") (equal ts "vec") (equal ts "pvec") (equal ts "!vec"))
+              (if (or mres (xal-ret-pred-head-p p0)) (cons t0 p0) (cons rawret nil)))
+             (t (cons t0 p0)))))))
     (cons rawret nil)))
 
 ;; Splits a return type `(ty pred)` when `result` is not shadowed by a generic type parameter.
@@ -4638,6 +4626,7 @@
 ;; Renders an internal type-kind descriptor to Lean 4 type syntax, parenthesizing compound types in arg position.
 (def xal-kind-lean-type-inner (k top-p)
   (cond
+    ((and (pairp k) (xaln-tag-p k 'utd)) (xal-kind-lean-type-inner (cdr k) top-p))
     ((eq k 'int) "Int")
     ((eq k 'float) "Float")
     ((or (eq k 'bool) (eq k 'tbool)) "Bool")
@@ -4955,15 +4944,24 @@
          (fdefs (xal-struct-acc-fns sn tag fields ftypes gfn 1 nil)))
     (cat sdef mk-def p-def fdefs "\n")))
 
-;; Formats an ADT variant's fields as Lean `(field : Type)` inductive constructor parameters.
+;; Formats an ADT variant's fields as Lean `(field : Type)` ctor params, renaming a binder that spells a type
+;; parameter (it would capture it in the result type, e.g. `(Err (err err))`; fields are positional).
 (def xal-data-ctor-params ((fields xal-SymList) (ftypes (list any)) tpset smap dmap (acc xal-StrList)) -> xal-StrList
   (if (null fields)
     (reverse acc)
-    (let* ((fn (xal-lean-ident (car fields)))
+    (let* ((fn0 (xal-lean-ident (car fields)))
+           (fn (if (xal-tparam-ident-clash-p fn0 tpset) (cat "__xal_f_" fn0) fn0))
            (ft (list-head-or ftypes nil))
            (lt (xal-type-to-lean-inner ft tpset smap dmap t))
            (seg (cat "(" fn " : " lt ")")))
       (xal-data-ctor-params (cdr fields) (if (pairp ftypes) (cdr ftypes) nil) tpset smap dmap (cons seg acc)))))
+
+;; Does a Lean identifier coincide with the Lean name of one of a declaration's type parameters?
+(def xal-tparam-ident-clash-p (ident tps)
+  (cond
+    ((not (pairp tps)) nil)
+    ((equal ident (xal-lean-ident (car tps))) t)
+    (t (xal-tparam-ident-clash-p ident (cdr tps)))))
 
 ;; Emits all `| Ctor ... : TypeName` constructor lines of a Lean `inductive` ADT declaration.
 (def xal-data-variant-lines (tret-str vs tpset smap dmap acc)
@@ -6070,7 +6068,8 @@
     (t
      (xal-resolve-targs-from-map (cdr tps) tp-env (cons (get tp-env (car tps)) acc)))))
 
-;; Type-checks constructor arguments while unifying polymorphic type parameters left-to-right for typed emission.
+;; Type-checks constructor arguments while unifying polymorphic type parameters left-to-right for typed emission
+;; (an unvalidated argument unifies by its shape; generic payloads are read back as unvalidated).
 (def xal-typed-infer-ctor-args (args ftypes tps tp-env vt tsigs tenv astrs)
   (cond
     ((and (null args) (null ftypes)) (cons t (cons tp-env (reverse astrs))))
@@ -6085,10 +6084,10 @@
        (if (null ar)
          (cons nil nil)
          (xal-let-ok-or xal-fail-cons
-             ((ur (xal-unify-type-term ft (car ar) tps tp-env (xal-tenv-smap tenv) (xal-tenv-dmap tenv))))
+             ((ur (xal-unify-type-term ft (xal-strip-utd (car ar)) tps tp-env (xal-tenv-smap tenv) (xal-tenv-dmap tenv))))
            (xal-typed-infer-ctor-args (cdr args) (cdr ftypes) tps ur vt tsigs tenv (cons (cdr ar) astrs))))))))
 
-;; Type-checks constructor arguments inside contract terms while unifying generic type parameters.
+;; Type-checks constructor arguments inside contract terms while unifying generic type parameters (by shape).
 (def xal-contract-infer-ctor-args (args ftypes tps tp-env vt tsigs tenv astrs)
   (cond
     ((and (null args) (null ftypes)) (cons t (cons tp-env (reverse astrs))))
@@ -6103,7 +6102,7 @@
        (if (null ar)
          (cons nil nil)
          (xal-let-ok-or xal-fail-cons
-             ((ur (xal-unify-type-term ft (car ar) tps tp-env (xal-tenv-smap tenv) (xal-tenv-dmap tenv))))
+             ((ur (xal-unify-type-term ft (xal-strip-utd (car ar)) tps tp-env (xal-tenv-smap tenv) (xal-tenv-dmap tenv))))
            (xal-contract-infer-ctor-args (cdr args) (cdr ftypes) tps ur vt tsigs tenv (cons (cdr ar) astrs))))))))
 
 ;; PROOF-1: the runtime never checks `bool` guards, so a bool-typed input (param, struct field,
@@ -6114,6 +6113,67 @@
 ;; Taints untrusted stored/input `bool` kinds into `'tbool` because the runtime does not enforce boolean tags.
 (def xal-taint-kind (k)
   (if (eq k 'bool) 'tbool k))
+
+;; UNVALIDATED VALUES (V-01/V-02/V-05): runtime guards check only a value's top-level shape. ADT payloads, struct
+;; pattern fields and generic struct fields are never checked (and boxed structs/ADTs are forgeable with vec-set),
+;; so such a read gets kind (utd . K), rendered as K's Lean type. A (utd . int) may combine with a validated int
+;; in arithmetic/comparisons (the runtime traps on any non-integer operand there) and is accepted at re-validating
+;; boundaries (typed call arguments, monomorphic constructor fields, the function result); every other use
+;; (equal/eq, if tests, fx ops, null/len, joins with unrelated kinds) fails closed.
+
+;; True for an unvalidated (utd . K) kind.
+(def xal-utd-p (k)
+  (and (pairp k) (xaln-tag-p k 'utd)))
+
+;; Strip a top-level unvalidated wrapper.
+(def xal-strip-utd (k)
+  (if (xal-utd-p k) (cdr k) k))
+
+;; Kind of a value read from an unchecked position (`bool` keeps the truthiness-only 'tbool taint).
+(def xal-utd-kind (k)
+  (cond
+    ((or (eq k 'bool) (eq k 'tbool)) 'tbool)
+    ((or (null k) (eq k 'aval) (xal-utd-p k)) k)
+    (t (cons 'utd k))))
+
+;; True for an unvalidated int.
+(def xal-utd-int-p (k)
+  (and (xal-utd-p k) (eq (cdr k) 'int)))
+
+;; May a value of kind `actual` flow where `expected` is required at a re-validating boundary? Exact kinds, an
+;; unvalidated value of the expected (non-bool) kind, or a truthiness-only bool where the receiver re-taints it.
+(def xal-kind-boundary-ok-p (actual expected allow-tbool)
+  (or (equal actual expected)
+      (and (xal-utd-p actual) (equal (cdr actual) expected) (not (eq expected 'bool)))
+      (and allow-tbool (eq actual 'tbool) (eq expected 'bool))))
+
+;; Join of two branch kinds at a control-flow merge: equal kinds, or K with (utd . K) -> (utd . K); nil otherwise.
+(def xal-kind-join (a b)
+  (cond
+    ((equal a b) a)
+    ((and (xal-utd-p a) (equal (cdr a) b)) a)
+    ((and (xal-utd-p b) (equal (cdr b) a)) b)
+    (t nil)))
+
+;; Are two operand kinds admissible for an int arithmetic op or comparison? Both validated ints, or exactly one
+;; unvalidated (non-fx only): the runtime raises "Expected integer" on a mixed int/float or non-number operand.
+(def xal-int-operand-pair-ok-p (ka kb is-fx)
+  (or (and (eq ka 'int) (eq kb 'int))
+      (and (not is-fx)
+           (or (and (eq ka 'int) (xal-utd-int-p kb))
+               (and (xal-utd-int-p ka) (eq kb 'int))))))
+
+;; Result kind of a non-fx int arithmetic op over operand kinds: a validated int when any operand is validated
+;; (mixed int/float operands trap), else an unvalidated int (float + float does not trap).
+(def xal-int-arith-kind (ks)
+  (if (null (member 'int ks)) (cons 'utd 'int) 'int))
+
+;; Check that every operand kind is 'int or an unvalidated int.
+(def xal-int-kinds-loop (ks)
+  (cond
+    ((null ks) t)
+    ((or (eq (car ks) 'int) (xal-utd-int-p (car ks))) (xal-int-kinds-loop (cdr ks)))
+    (t nil)))
 
 ;; Checks whether a typed expression result carries either a trusted `'bool` or truthiness-only `'tbool` kind.
 (def xal-boolish-p (r)
@@ -6212,14 +6272,25 @@
         (cons nil nil)
         (xal-typed-expr-list (cdr args) vt tsigs tenv expected-k (cons (cdr r) acc))))))
 
-;; Translates call arguments against a typed callee's parameter kinds, requiring exact kind agreement.
+;; Translates int-operator operands in typed mode: each must be an int or an unvalidated int (the result kind is
+;; xal-int-arith-kind of the returned kinds) -> (cons t (cons kinds lean-strs)) | (cons nil nil).
+(def xal-int-args-typed (args vt tsigs tenv ks ss)
+  (if (null args)
+    (cons t (cons (reverse ks) (reverse ss)))
+    (let ((r (xal-typed-expr (car args) vt tsigs tenv nil 'int)))
+      (if (or (null r) (not (or (eq (car r) 'int) (xal-utd-int-p (car r)))))
+        (cons nil nil)
+        (xal-int-args-typed (cdr args) vt tsigs tenv (cons (car r) ks) (cons (cdr r) ss))))))
+
+;; Translates call arguments against a typed callee's parameter kinds: exact kinds, or an unvalidated value the
+;; callee's entry guard (or a constructor's field check) re-validates (xal-kind-boundary-ok-p).
 (def xal-typed-call-args (args param-kinds vt tsigs tenv acc)
   (cond
     ((and (null args) (null param-kinds)) (cons t (reverse acc)))
     ((or (null args) (null param-kinds)) (cons nil nil))
     (t
      (let ((r (xal-typed-expr (car args) vt tsigs tenv nil (car param-kinds))))
-       (if (or (null r) (not (equal (car r) (car param-kinds))))
+       (if (or (null r) (not (xal-kind-boundary-ok-p (car r) (car param-kinds) t)))
          (cons nil nil)
          (xal-typed-call-args (cdr args) (cdr param-kinds) vt tsigs tenv (cons (cdr r) acc)))))))
 
@@ -6333,8 +6404,8 @@
                     (xal-boolish-p rc)
                     (not (null rb))
                     (not (null rr))
-                    (equal (car rb) (car rr)))
-                (cons (car rb) (cat "(if _h : " (cdr rc) " then " (cdr rb) " else " (cdr rr) ")"))
+                    (not (null (xal-kind-join (car rb) (car rr)))))
+                (cons (xal-kind-join (car rb) (car rr)) (cat "(if _h : " (cdr rc) " then " (cdr rb) " else " (cdr rr) ")"))
                 nil))))))))
 
 ;; Checks whether every sub-pattern in a struct/constructor argument list is irrefutable.
@@ -6343,6 +6414,16 @@
     ((null pats) t)
     ((xal-pat-irrefutable-p (car pats) tenv)
      (xal-pat-list-irrefutable-p (cdr pats) tenv))
+    (t nil)))
+
+;; Is a top-level match pattern a catch-all (`_`, `else`, `t`, or a variable binder rather than a nullary
+;; constructor)? Used to fail closed on unvalidated ADT/struct scrutinees.
+(def xal-pat-catch-all-like-p (pat tenv)
+  (cond
+    ((or (eq pat '_) (eq pat 'else) (eq pat t)) t)
+    ((and (symbolp pat) (not (null pat)))
+     (let ((vmap (xal-tenv-vmap tenv)))
+       (not (and (not (null vmap)) (has vmap pat) (null (at (get vmap pat) 2))))))
     (t nil)))
 
 ;; Determines whether a pattern always matches (wildcard, variable binder, or irrefutable single-ctor struct).
@@ -6422,7 +6503,8 @@
       (xal-filter-missing-unguarded (cdr seen) rem-ctors
         (if (has rem-ctors vn) acc (cons cl acc))))))
 
-;; Translates constructor/struct pattern arguments into Lean patterns, parenthesizing nested applications.
+;; Translates constructor/struct pattern arguments into Lean patterns, parenthesizing nested applications. Field
+;; binders are unvalidated (utd): `match` never checks payload or struct-pattern field types.
 (def xal-typed-match-subpats (pats ftypes tp-env vt tenv acc)
   (cond
     ((and (null pats) (null ftypes)) (cons t (vec (reverse acc) vt)))
@@ -6430,7 +6512,7 @@
     (t
      (let* ((smap (xal-tenv-smap tenv))
             (dmap (xal-tenv-dmap tenv))
-            (fk (xal-taint-kind (xal-field-type-kind-in (car ftypes) tp-env smap dmap))))
+            (fk (xal-utd-kind (xal-field-type-kind-in (car ftypes) tp-env smap dmap))))
        (xal-let-ok-or xal-fail-cons
            ((pinfo (xal-typed-match-pat (car pats) fk vt tenv nil nil)))
          (let* ((pstr (at pinfo 0))
@@ -6438,8 +6520,14 @@
                 (seg (if (xal-str-contains-p pstr " ") (cat "(" pstr ")") pstr)))
            (xal-typed-match-subpats (cdr pats) (cdr ftypes) tp-env vt1 tenv (cons seg acc))))))))
 
-;; Compiles a typed Alien `match` pattern into native Lean pattern syntax and extends `vt` with bound vars.
+;; Compiles a typed Alien `match` pattern into native Lean pattern syntax and extends `vt` with bound vars. An
+;; unvalidated (utd) scrutinee is matched on its stripped kind while variable binders keep the utd kind.
 (def xal-typed-match-pat (pat expected-k vt tenv top-p is-last)
+  (xal-typed-match-pat-core pat (xal-strip-utd expected-k) expected-k vt tenv top-p is-last))
+
+;; Pattern compiler behind xal-typed-match-pat: `expected-k` drives the structural checks, `bind-k` is the kind a
+;; variable pattern binds (the possibly-unvalidated scrutinee kind).
+(def xal-typed-match-pat-core (pat expected-k bind-k vt tenv top-p is-last)
   (cond
     ((and top-p
        (or (eq pat '_)
@@ -6468,7 +6556,7 @@
           (let ((vi (get vmap pat)))
             (cons t (vec (cat "." (xal-lean-variant-ident (at vi 1))) vt))))
          (t
-          (cons t (vec (xal-lean-var pat) (xal-vt-put-var vt pat expected-k)))))))
+          (cons t (vec (xal-lean-var pat) (xal-vt-put-var vt pat bind-k)))))))
     ((and (pairp pat) (xal-proper-list-p pat) (symbolp (car pat)))
      (let ((hd (car pat))
            (args (cdr pat))
@@ -6554,10 +6642,120 @@
             (xal-all-variants-covered-p (at drec 1) seen-ctors))))
     (t nil)))
 
+;; True iff pattern `p` is catch-all-like (including inside `(or ...)` alternatives) for V-05 nested-payload checks.
+(def xal-pat-wild-or-p (p tenv)
+  (cond
+    ((xal-pat-catch-all-like-p p tenv) t)
+    ((and (pairp p) (xal-proper-list-p p) (xaln-tag-p p 'or)) (xal-pats-any-wild-or-p (cdr p) tenv))
+    (t nil)))
+
+;; True iff any pattern in `ps` satisfies `xal-pat-wild-or-p`.
+(def xal-pats-any-wild-or-p (ps tenv)
+  (cond
+    ((not (pairp ps)) nil)
+    ((xal-pat-wild-or-p (car ps) tenv) t)
+    (t (xal-pats-any-wild-or-p (cdr ps) tenv))))
+
+;; True iff pattern `p` is a refutable ADT/struct constructor pattern (directly or inside `(or ...)`).
+(def xal-pat-ctor-refut-p (p tenv)
+  (let ((vmap (xal-tenv-vmap tenv))
+        (smap (xal-tenv-smap tenv)))
+    (cond
+      ((and (symbolp p) (not (null p)) (not (null vmap)) (has vmap p) (null (at (get vmap p) 2))) t)
+      ((and (pairp p) (xal-proper-list-p p) (xaln-tag-p p 'or)) (xal-pats-any-ctor-refut-p (cdr p) tenv))
+      ((and (pairp p) (xal-proper-list-p p) (symbolp (car p))
+            (or (and (not (null vmap)) (has vmap (car p))) (and (not (null smap)) (has smap (car p))))) t)
+      (t nil))))
+
+;; True iff any pattern in `ps` is a refutable ADT/struct constructor pattern.
+(def xal-pats-any-ctor-refut-p (ps tenv)
+  (cond
+    ((not (pairp ps)) nil)
+    ((xal-pat-ctor-refut-p (car ps) tenv) t)
+    (t (xal-pats-any-ctor-refut-p (cdr ps) tenv))))
+
+;; Record `"C:idx"` keys in `marks` for every constructor field position holding a nested ADT/struct constructor pattern.
+(def xal-pat-mark-nested-ctors (pat tenv marks)
+  (let ((vmap (xal-tenv-vmap tenv))
+        (smap (xal-tenv-smap tenv)))
+    (cond
+      ((and (pairp pat) (xal-proper-list-p pat) (xaln-tag-p pat 'or))
+       (xal-pat-mark-nested-or (cdr pat) tenv marks))
+      ((and (pairp pat) (xal-proper-list-p pat) (symbolp (car pat))
+            (or (and (not (null vmap)) (has vmap (car pat))) (and (not (null smap)) (has smap (car pat)))))
+       (xal-pat-mark-nested-args (str (car pat)) (cdr pat) 0 tenv marks))
+      (t marks))))
+
+;; Fold `xal-pat-mark-nested-ctors` over `(or ...)` pattern alternatives.
+(def xal-pat-mark-nested-or (ps tenv marks)
+  (if (not (pairp ps))
+    marks
+    (xal-pat-mark-nested-or (cdr ps) tenv (xal-pat-mark-nested-ctors (car ps) tenv marks))))
+
+;; Walk constructor sub-patterns `args` at position `idx`, marking `"cname:idx"` when a sub-pattern refutes an ADT/struct.
+(def xal-pat-mark-nested-args (cname args idx tenv marks)
+  (if (not (pairp args))
+    marks
+    (let ((a (car args)))
+      (->>
+        (if (xal-pat-ctor-refut-p a tenv)
+          (put marks (cat cname (cat ":" (str idx))) t)
+          marks)
+        (xal-pat-mark-nested-ctors a tenv)
+        (xal-pat-mark-nested-args cname (cdr args) (fx+ idx 1) tenv)))))
+
+;; Return t iff `pat` places a catch-all-like sub-pattern at any marked `"C:idx"` nested ADT/struct field position.
+(def xal-pat-hits-marked-wild-p (pat tenv marks)
+  (let ((vmap (xal-tenv-vmap tenv))
+        (smap (xal-tenv-smap tenv)))
+    (cond
+      ((and (pairp pat) (xal-proper-list-p pat) (xaln-tag-p pat 'or))
+       (xal-pats-any-marked-wild-p (cdr pat) tenv marks))
+      ((and (pairp pat) (xal-proper-list-p pat) (symbolp (car pat))
+            (or (and (not (null vmap)) (has vmap (car pat))) (and (not (null smap)) (has smap (car pat)))))
+       (xal-pat-args-marked-wild-p (str (car pat)) (cdr pat) 0 tenv marks))
+      (t nil))))
+
+;; True iff any alternative in `(or ...)` places a catch-all at a marked nested ADT/struct field position.
+(def xal-pats-any-marked-wild-p (ps tenv marks)
+  (cond
+    ((not (pairp ps)) nil)
+    ((xal-pat-hits-marked-wild-p (car ps) tenv marks) t)
+    (t (xal-pats-any-marked-wild-p (cdr ps) tenv marks))))
+
+;; Walk constructor sub-patterns `args`, returning t if position `idx` is marked and wild-like (or recursively inside).
+(def xal-pat-args-marked-wild-p (cname args idx tenv marks)
+  (if (not (pairp args))
+    nil
+    (let ((a (car args))
+          (k (cat cname (cat ":" (str idx)))))
+      (cond
+        ((and (has marks k) (xal-pat-wild-or-p a tenv)) t)
+        ((xal-pat-hits-marked-wild-p a tenv marks) t)
+        (t (xal-pat-args-marked-wild-p cname (cdr args) (fx+ idx 1) tenv marks))))))
+
+;; Return t iff a match clause list has a catch-all arm (outer or nested) after a refutable nested ADT/struct pattern
+;; over an unvalidated payload, which forged payloads can reach at runtime contrary to Lean's inductive model.
+(def xal-match-has-unsafe-nested-catchall-p (clauses tenv marks)
+  (if (null clauses)
+    nil
+    (let* ((item (car clauses))
+           (cl (if (vecp item) (at item 0) item))
+           (sr (xal-split-match-clause cl)))
+      (if (or (null (at sr 0)) (null (at sr 4)))
+        nil
+        (let* ((pat (at sr 1))
+               (wild-p (xal-pat-wild-or-p pat tenv)))
+          (cond
+            ((and (fx> (map-len marks) 0) wild-p) t)
+            ((and (fx> (map-len marks) 0) (xal-pat-hits-marked-wild-p pat tenv marks)) t)
+            (t (xal-match-has-unsafe-nested-catchall-p (cdr clauses) tenv (xal-pat-mark-nested-ctors pat tenv marks)))))))))
+
 ;; Lowers typed `match` arms (including `:when` guards and `or` patterns) into exhaustive Lean `match` clauses.
 (def xal-typed-match-clauses-with (clauses scrut-str sk vt tsigs tenv ret-k acc seen-ctors seen-ung cov-wild syn-ctors syn-wild)
+  (let ((bk (xal-strip-utd sk)))
   (if (null clauses)
-    (if (or (null ret-k) (not (xal-match-cov-complete-p sk seen-ctors cov-wild tenv)))
+    (if (or (null ret-k) (not (xal-match-cov-complete-p bk seen-ctors cov-wild tenv)))
       (cons nil nil)
       (cons ret-k (reverse acc)))
     (let* ((item (car clauses))
@@ -6578,7 +6776,11 @@
                 (xal-match-expand-or-tagged-rev (reverse (cdr pat)) (cdr cl) (cdr clauses))
                 scrut-str sk vt tsigs tenv ret-k acc seen-ctors seen-ung cov-wild syn-ctors syn-wild))
             (let ((is-or-t-else (and from-or (xal-pat-t-or-else-p pat))))
-              (if (and is-or-t-else (pairp sk) (xaln-tag-p sk 'data))
+              (if (or (and is-or-t-else (pairp bk) (xaln-tag-p bk 'data))
+                      ;; A forged/foreign unvalidated ADT/struct value reaches a catch-all arm that Lean (and the
+                      ;; constructor-coverage check) deems unreachable: only explicit constructor arms are modelled.
+                      (and (xal-utd-p sk) (pairp bk) (or (xaln-tag-p bk 'data) (xaln-tag-p bk 'struct))
+                           (xal-pat-catch-all-like-p pat tenv)))
                 (cons nil nil)
                 (xal-let-ok-or xal-fail-cons
                     ((pinfo (xal-typed-match-pat pat sk vt tenv (not from-or) is-last)))
@@ -6586,16 +6788,17 @@
                          (vt1 (at pinfo 1))
                          (irref (if is-or-t-else nil (xal-pat-irrefutable-p pat tenv))))
                     (if (null hasg)
-                      (let ((br (xal-typed-progn body vt1 tsigs tenv ret-k)))
-                        (if (or (null br) (and (not (null ret-k)) (not (equal (car br) ret-k))))
+                      (let* ((br (xal-typed-progn body vt1 tsigs tenv ret-k))
+                             (jk (cond ((null br) nil) ((null ret-k) (car br)) (t (xal-kind-join ret-k (car br))))))
+                        (if (null jk)
                           (cons nil nil)
-                          (let* ((rk (if (null ret-k) (car br) ret-k))
+                          (let* ((rk jk)
                                  (arm (cat "| " pstr " => " (cdr br)))
-                                 (is-wild-cov (or irref (and (not from-or) (eq pat t) (pairp sk) (eq (car sk) 'data))))
+                                 (is-wild-cov (or irref (and (not from-or) (eq pat t) (pairp bk) (eq (car bk) 'data))))
                                  (cv
                                    (cond
-                                     ((eq sk 'bool) (xal-pat-bool-lit pat))
-                                     ((and (eq pat t) (pairp sk) (eq (car sk) 'data))
+                                     ((eq bk 'bool) (xal-pat-bool-lit pat))
+                                     ((and (eq pat t) (pairp bk) (eq (car bk) 'data))
                                       nil)
                                      (t (xal-pat-top-ctor-covered pat tenv))))
                                  (sc2 (if (null cv) seen-ctors (put seen-ctors cv t)))
@@ -6606,39 +6809,42 @@
                               syc2 (or syn-wild is-wild-cov)))))
                       (let* ((gr (xal-typed-expr guard vt1 tsigs tenv t 'bool))
                              (vt-body (xal-vt-add-nz-from-pred guard vt1))
-                             (br (xal-typed-progn body vt-body tsigs tenv ret-k)))
-                        (if (or (not (xal-boolish-p gr))
-                                (null br) (and (not (null ret-k)) (not (equal (car br) ret-k))))
+                             (br (xal-typed-progn body vt-body tsigs tenv ret-k))
+                             (jk (cond ((null br) nil) ((null ret-k) (car br)) (t (xal-kind-join ret-k (car br))))))
+                        (if (or (not (xal-boolish-p gr)) (null jk))
                           (cons nil nil)
-                          (let ((rk (if (null ret-k) (car br) ret-k)))
+                          (let ((rk jk))
                             (if (null (cdr clauses))
                               (cons nil nil)
                               (let* ((vt-rem (if irref (xal-vt-add-nz-from-pred (list 'not guard) vt) vt))
                                      (rem0 (cdr clauses))
-                                     (rem-cls (if (and (pairp sk) (eq (car sk) 'data)
+                                     (rem-cls (if (and (pairp bk) (eq (car bk) 'data)
                                                        (not (xal-clauses-have-fallback-p rem0 tenv)))
                                                 (let ((rct (xal-clauses-collect-top-ctors rem0 tenv (map))))
                                                   (xal-append-fast (xal-filter-missing-unguarded (reverse seen-ung) rct nil) rem0))
                                                 rem0)))
-                                (xal-let-ok-or xal-fail-cons
-                                    ((rcr (xal-typed-match-clauses-with rem-cls scrut-str sk vt-rem tsigs tenv rk nil (map) nil nil (map) nil)))
-                                  (let* ((rem-str (cat "(match " scrut-str " with " (xal-join rcr " ") ")"))
+                                (let ((rcr0 (xal-typed-match-clauses-with rem-cls scrut-str sk vt-rem tsigs tenv rk nil (map) nil nil (map) nil)))
+                                  (if (null (car rcr0))
+                                    (cons nil nil)
+                                  (let* ((rcr (cdr rcr0))
+                                         (rem-str (cat "(match " scrut-str " with " (xal-join rcr " ") ")"))
                                          (garm (cat "| " pstr " => (if _h_wg : " (cdr gr) " then " (cdr br) " else " rem-str ")"))
                                          (cv
                                            (cond
-                                             ((eq sk 'bool)
+                                             ((eq bk 'bool)
                                               (xal-pat-bool-lit pat))
-                                             ((and (eq pat t) (pairp sk) (eq (car sk) 'data))
+                                             ((and (eq pat t) (pairp bk) (eq (car bk) 'data))
                                               nil)
                                              (t
                                               (xal-pat-top-ctor-covered pat tenv))))
                                          (syc2 (if (null cv) syn-ctors (put syn-ctors cv t)))
-                                         (is-wild-syn (or irref (and (not from-or) (eq pat t) (pairp sk) (eq (car sk) 'data))))
-                                         (all-syn (xal-match-cov-complete-p sk syc2 (or syn-wild is-wild-syn) tenv))
+                                         (is-wild-syn (or irref (and (not from-or) (eq pat t) (pairp bk) (eq (car bk) 'data))))
+                                         (all-syn (xal-match-cov-complete-p bk syc2 (or syn-wild is-wild-syn) tenv))
                                          (acc2 (if all-syn
                                                  (cons garm acc)
                                                  (cons (cat "| _ => " rem-str) (cons garm acc)))))
-                                    (cons rk (reverse acc2))))))))))))))))))))
+                                    ;; The remaining arms were joined starting from rk: their kind is the match's kind.
+                                    (cons (car rcr0) (reverse acc2))))))))))))))))))))))
 
 ;; Translates a typed `match` expression into Lean `match`, binding non-symbol scrutinees once in `__xal_tm`.
 (def xal-typed-match (scrut clauses vt tsigs tenv expected-k)
@@ -6650,7 +6856,10 @@
         (let* ((sstr (cdr rs))
                (use-let (not (symbolp scrut)))
                (sc-id (if use-let "__xal_tm" sstr))
-               (cr (xal-typed-match-clauses-with (xal-tag-match-clauses clauses nil nil) sc-id (car rs) vt tsigs tenv expected-k nil (map) nil nil (map) nil)))
+               (tcls (xal-tag-match-clauses clauses nil nil))
+               (cr (if (xal-match-has-unsafe-nested-catchall-p tcls tenv (map))
+                     (cons nil nil)
+                     (xal-typed-match-clauses-with tcls sc-id (car rs) vt tsigs tenv expected-k nil (map) nil nil (map) nil))))
           (cond
             ((null (car cr)) nil)
             (use-let
@@ -6766,7 +6975,7 @@
 
 ;; Translates an expression into native Lean typed syntax and taints untrusted `bool` results into `'tbool`.
 (def xal-typed-expr (expr vt tsigs tenv prop-ctx expected-k)
-  (xal-taint-result expr tsigs (xal-typed-expr-core expr vt tsigs tenv prop-ctx expected-k)))
+  (xal-taint-result expr tsigs (xal-typed-expr-core expr vt tsigs tenv prop-ctx (xal-strip-utd expected-k))))
 
 ;; Core native typed translator lowering scalars, structs, ADTs, typed vectors, and control flow to Lean terms.
 (def xal-typed-expr-core (expr vt tsigs tenv prop-ctx expected-k)
@@ -6815,8 +7024,9 @@
              (if (or (not (fx= len 2))
                      (not (xal-div-divisor-safe-p (nth 1 args) vt nil)))
                nil
-               (xal-let-ok-nil ((rs (xal-typed-expr-list args vt tsigs tenv 'int nil)))
-                 (cons 'int (cat "(" aop " " (nth 0 rs) " " (nth 1 rs) ")")))))
+               (xal-let-ok-nil ((ir (xal-int-args-typed args vt tsigs tenv nil nil)))
+                 (let ((rs (cdr ir)))
+                   (cons (xal-int-arith-kind (car ir)) (cat "(" aop " " (nth 0 rs) " " (nth 1 rs) ")"))))))
             ((fx= len 0)
              (cond ((equal aop "+") (cons 'int "0"))
                    ((equal aop "*") (cons 'int "1"))
@@ -6824,12 +7034,13 @@
             ((fx= len 1)
              (let ((r (xal-typed-expr (car args) vt tsigs tenv nil 'int)))
                (cond
-                 ((or (null r) (not (xaln-tag-p r 'int))) nil)
+                 ((or (null r) (not (or (xaln-tag-p r 'int) (xal-utd-int-p (car r))))) nil)
                  ((equal aop "-") (cons 'int (cat "(0 - " (cdr r) ")")))
                  (t r))))
             (t
-             (xal-let-ok-nil ((rs (xal-typed-expr-list args vt tsigs tenv 'int nil)))
-               (cons 'int (xal-fold-infix aop (cdr rs) (car rs)))))))
+             (xal-let-ok-nil ((ir (xal-int-args-typed args vt tsigs tenv nil nil)))
+               (let ((rs (cdr ir)))
+                 (cons (xal-int-arith-kind (car ir)) (xal-fold-infix aop (cdr rs) (car rs))))))))
          ((not (null fxop))
           (cond
             ((not (xal-fix61-expr-list-p args vt)) nil)
@@ -6860,8 +7071,7 @@
             (let ((r0 (xal-typed-expr (nth 0 args) vt tsigs tenv nil nil))
                   (r1 (xal-typed-expr (nth 1 args) vt tsigs tenv nil nil)))
               (if (and (not (null r0)) (not (null r1))
-                       (equal (car r0) (car r1))
-                       (xal-comparison-kind-p hd (car r0) tenv))
+                       (xal-int-operand-pair-ok-p (car r0) (car r1) (xal-fx-cmp-op-p hd)))
                 (let* ((is-fx (xal-fx-cmp-op-p hd))
                        (s0 (if is-fx (cat "(aFxWrap " (cdr r0) ")") (cdr r0)))
                        (s1 (if is-fx (cat "(aFxWrap " (cdr r1) ")") (cdr r1)))
@@ -7214,8 +7424,8 @@
                   (not (null rt))
                   (not (null rf))
                   (xal-boolish-p rc)
-                  (equal (car rt) (car rf)))
-              (cons (car rt) (cat "(if _h : " (cdr rc) " then " (cdr rt) " else " (cdr rf) ")"))
+                  (not (null (xal-kind-join (car rt) (car rf)))))
+              (cons (xal-kind-join (car rt) (car rf)) (cat "(if _h : " (cdr rc) " then " (cdr rt) " else " (cdr rf) ")"))
               nil)))
          ((or (eq hd 'progn) (eq hd 'with-arena))
           (xal-typed-progn args vt tsigs tenv expected-k))
@@ -7312,26 +7522,29 @@
                                   (cons rk (cat "(" app " : " (xal-kind-lean-type rk) ")")))))))))))))
               ((and (eq okind 'get) (fx= len 1))
                (let ((r0 (xal-typed-expr (car args) vt tsigs tenv nil nil)))
+                 ;; The accessor checks the struct tag (an unvalidated receiver is fine); a monomorphic accessor
+                 ;; re-checks the field type, a generic one does not (its read is unvalidated, V-02).
                  (if (or (null r0)
-                       (not (pairp (car r0)))
-                       (not (xaln-tag-p (car r0) 'struct))
-                       (not (eq (cadr (car r0)) sn)))
+                       (not (pairp (xal-strip-utd (car r0))))
+                       (not (xaln-tag-p (xal-strip-utd (car r0)) 'struct))
+                       (not (eq (cadr (xal-strip-utd (car r0))) sn)))
                    nil
-                   (let* ((tp-env (xal-make-tp-env tps (xal-kind-targs (car r0)) (map)))
-                          (fk (xal-field-type-kind-in (at opinfo 3) tp-env smap dmap)))
+                   (let* ((tp-env (xal-make-tp-env tps (xal-kind-targs (xal-strip-utd (car r0))) (map)))
+                          (fk0 (xal-field-type-kind-in (at opinfo 3) tp-env smap dmap))
+                          (fk (if (null tps) fk0 (xal-utd-kind fk0))))
                      (cons fk (cat (cdr r0) "." (xal-lean-ident (at opinfo 2))))))))
               ((and (eq okind 'set) (fx= len 2))
                (let ((r0 (xal-typed-expr (nth 0 args) vt tsigs tenv nil nil)))
                  (if (or (null r0)
-                       (not (pairp (car r0)))
-                       (not (xaln-tag-p (car r0) 'struct))
-                       (not (eq (cadr (car r0)) sn)))
+                       (not (pairp (xal-strip-utd (car r0))))
+                       (not (xaln-tag-p (xal-strip-utd (car r0)) 'struct))
+                       (not (eq (cadr (xal-strip-utd (car r0))) sn)))
                    nil
-                   (let* ((tp-env (xal-make-tp-env tps (xal-kind-targs (car r0)) (map)))
+                   (let* ((tp-env (xal-make-tp-env tps (xal-kind-targs (xal-strip-utd (car r0))) (map)))
                           (fk (xal-field-type-kind-in (at opinfo 3) tp-env smap dmap))
                           (r1 (xal-typed-expr (nth 1 args) vt tsigs tenv nil fk)))
-                     (if (and (not (null r1)) (equal (car r1) fk))
-                       (cons (car r0)
+                     (if (and (not (null r1)) (xal-kind-boundary-ok-p (car r1) fk t))
+                       (cons (xal-strip-utd (car r0))
                              (cat "{ " (cdr r0) " with " (xal-lean-ident (at opinfo 2)) " := " (cdr r1) " }"))
                        nil)))))
               (t nil))))
@@ -7445,11 +7658,14 @@
          nil)))
     (t nil)))
 
-;; Checks whether `eq`, `equal`, or numeric comparison is faithfully modelled by Lean's native relation on a kind.
+;; Checks whether `eq`, `equal` or a numeric comparison is faithfully modelled by Lean's relation on a kind; `equal`
+;; on lists/structs/ADTs is excluded (unchecked elements and payloads can make it non-reflexive, V-01/V-05).
 (def xal-comparison-kind-p (op kind tenv)
   (case op
     (eq (eq kind 'bool))
-    (equal (and (xal-kind-decidable-eq-p kind (xal-tenv-smap tenv) (xal-tenv-dmap tenv))
+    (equal (and (or (eq kind 'int) (eq kind 'str) (eq kind 'bool)
+                    (eq kind 'i64vec) (eq kind 'i32vec) (eq kind 'u8vec))
+                (xal-kind-decidable-eq-p kind (xal-tenv-smap tenv) (xal-tenv-dmap tenv))
                 (xal-kind-avalfree-p kind (xal-tenv-smap tenv) (xal-tenv-dmap tenv))))
     (else (eq kind 'int))))
 
@@ -7472,6 +7688,15 @@
         (cons nil nil)
         (xal-contract-term-list (cdr args) vt tsigs tenv expected-k (cons (cdr r) acc))))))
 
+;; Translates int-operator operands inside a contract (same admissibility as xal-int-args-typed).
+(def xal-int-args-contract (args vt tsigs tenv ks ss)
+  (if (null args)
+    (cons t (cons (reverse ks) (reverse ss)))
+    (let ((r (xal-contract-term (car args) vt tsigs tenv 'int)))
+      (if (or (null r) (not (or (eq (car r) 'int) (xal-utd-int-p (car r)))))
+        (cons nil nil)
+        (xal-int-args-contract (cdr args) vt tsigs tenv (cons (car r) ks) (cons (cdr r) ss))))))
+
 ;; Translates function call arguments inside a contract against a typed callee's parameter kinds.
 (def xal-contract-call-args (args param-kinds vt tsigs tenv acc)
   (cond
@@ -7479,7 +7704,7 @@
     ((or (null args) (null param-kinds)) (cons nil nil))
     (t
      (let ((r (xal-contract-term (car args) vt tsigs tenv (car param-kinds))))
-       (if (or (null r) (not (equal (car r) (car param-kinds))))
+       (if (or (null r) (not (xal-kind-boundary-ok-p (car r) (car param-kinds) t)))
          (cons nil nil)
          (xal-contract-call-args (cdr args) (cdr param-kinds) vt tsigs tenv (cons (cdr r) acc)))))))
 
@@ -7557,7 +7782,7 @@
 
 ;; Translates an Alien expression inside a contract (`requires`/`ensures`/`decreases`) and taints untrusted bools.
 (def xal-contract-term (expr vt tsigs tenv expected-k)
-  (xal-taint-result expr tsigs (xal-contract-term-core expr vt tsigs tenv expected-k)))
+  (xal-taint-result expr tsigs (xal-contract-term-core expr vt tsigs tenv (xal-strip-utd expected-k))))
 
 ;; Core contract term translator lowering arithmetic, vectors, structs, ADTs, and typed calls into Lean terms.
 (def xal-contract-term-core (expr vt tsigs tenv expected-k)
@@ -7606,8 +7831,9 @@
              (if (or (not (fx= len 2))
                      (not (xal-div-divisor-safe-p (nth 1 args) vt nil)))
                nil
-               (xal-let-ok-nil ((rs (xal-contract-term-list args vt tsigs tenv 'int nil)))
-                 (cons 'int (cat "(" aop " " (nth 0 rs) " " (nth 1 rs) ")")))))
+               (xal-let-ok-nil ((ir (xal-int-args-contract args vt tsigs tenv nil nil)))
+                 (let ((rs (cdr ir)))
+                   (cons (xal-int-arith-kind (car ir)) (cat "(" aop " " (nth 0 rs) " " (nth 1 rs) ")"))))))
             ((fx= len 0)
              (cond ((equal aop "+") (cons 'int "0"))
                    ((equal aop "*") (cons 'int "1"))
@@ -7615,12 +7841,13 @@
             ((fx= len 1)
              (let ((r (xal-contract-term (car args) vt tsigs tenv 'int)))
                (cond
-                 ((or (null r) (not (xaln-tag-p r 'int))) nil)
+                 ((or (null r) (not (or (xaln-tag-p r 'int) (xal-utd-int-p (car r))))) nil)
                  ((equal aop "-") (cons 'int (cat "(0 - " (cdr r) ")")))
                  (t r))))
             (t
-             (xal-let-ok-nil ((rs (xal-contract-term-list args vt tsigs tenv 'int nil)))
-               (cons 'int (xal-fold-infix aop (cdr rs) (car rs)))))))
+             (xal-let-ok-nil ((ir (xal-int-args-contract args vt tsigs tenv nil nil)))
+               (let ((rs (cdr ir)))
+                 (cons (xal-int-arith-kind (car ir)) (xal-fold-infix aop (cdr rs) (car rs))))))))
          ((not (null fxop))
           (cond
             ((not (xal-fix61-expr-list-p args vt)) nil)
@@ -7943,8 +8170,8 @@
                        (xal-contract-term (nth 1 args) vt-t tsigs tenv (car rf))
                        rt0)))
             (if (and (not (null pc)) (not (null rt)) (not (null rf))
-                     (equal (car rt) (car rf)))
-              (cons (car rt) (cat "(if _h : " pc " then " (cdr rt) " else " (cdr rf) ")"))
+                     (not (null (xal-kind-join (car rt) (car rf)))))
+              (cons (xal-kind-join (car rt) (car rf)) (cat "(if _h : " pc " then " (cdr rt) " else " (cdr rf) ")"))
               nil)))
          ((and (or (eq hd 'let) (eq hd 'par-let) (eq hd 'let*)) (fx= len 2) (xal-proper-list-p (car args)))
           (let ((seq-p (eq hd 'let*)))
@@ -8035,26 +8262,28 @@
                                   (cons rk (cat "(" app " : " (xal-kind-lean-type rk) ")")))))))))))))
               ((and (eq okind 'get) (fx= len 1))
                (let ((r0 (xal-contract-term (car args) vt tsigs tenv nil)))
+                 ;; Same field-trust rule as the typed accessor: generic struct fields are unvalidated.
                  (if (or (null r0)
-                       (not (pairp (car r0)))
-                       (not (xaln-tag-p (car r0) 'struct))
-                       (not (eq (cadr (car r0)) sn)))
+                       (not (pairp (xal-strip-utd (car r0))))
+                       (not (xaln-tag-p (xal-strip-utd (car r0)) 'struct))
+                       (not (eq (cadr (xal-strip-utd (car r0))) sn)))
                    nil
-                   (let* ((tp-env (xal-make-tp-env tps (xal-kind-targs (car r0)) (map)))
-                          (fk (xal-field-type-kind-in (at opinfo 3) tp-env smap dmap)))
+                   (let* ((tp-env (xal-make-tp-env tps (xal-kind-targs (xal-strip-utd (car r0))) (map)))
+                          (fk0 (xal-field-type-kind-in (at opinfo 3) tp-env smap dmap))
+                          (fk (if (null tps) fk0 (xal-utd-kind fk0))))
                      (cons fk (cat (cdr r0) "." (xal-lean-ident (at opinfo 2))))))))
               ((and (eq okind 'set) (fx= len 2))
                (let ((r0 (xal-contract-term (nth 0 args) vt tsigs tenv nil)))
                  (if (or (null r0)
-                       (not (pairp (car r0)))
-                       (not (xaln-tag-p (car r0) 'struct))
-                       (not (eq (cadr (car r0)) sn)))
+                       (not (pairp (xal-strip-utd (car r0))))
+                       (not (xaln-tag-p (xal-strip-utd (car r0)) 'struct))
+                       (not (eq (cadr (xal-strip-utd (car r0))) sn)))
                    nil
-                   (let* ((tp-env (xal-make-tp-env tps (xal-kind-targs (car r0)) (map)))
+                   (let* ((tp-env (xal-make-tp-env tps (xal-kind-targs (xal-strip-utd (car r0))) (map)))
                           (fk (xal-field-type-kind-in (at opinfo 3) tp-env smap dmap))
                           (r1 (xal-contract-term (nth 1 args) vt tsigs tenv fk)))
-                     (if (and (not (null r1)) (equal (car r1) fk))
-                       (cons (car r0)
+                     (if (and (not (null r1)) (xal-kind-boundary-ok-p (car r1) fk t))
+                       (cons (xal-strip-utd (car r0))
                              (cat "{ " (cdr r0) " with " (xal-lean-ident (at opinfo 2)) " := " (cdr r1) " }"))
                        nil)))))
               (t nil))))
@@ -8149,8 +8378,10 @@
                          (xal-contract-term (nth 0 args) vt tsigs tenv (car r1))
                          r0a)))
               (if (and (not (null r0)) (not (null r1))
-                       (equal (car r0) (car r1))
-                       (xal-comparison-kind-p hd (car r0) tenv))
+                       (if (or (eq hd 'eq) (eq hd 'equal))
+                         (and (equal (car r0) (car r1))
+                              (xal-comparison-kind-p hd (car r0) tenv))
+                         (xal-int-operand-pair-ok-p (car r0) (car r1) (xal-fx-cmp-op-p hd))))
                 (let* ((is-fx (xal-fx-cmp-op-p hd))
                        (s0 (if is-fx (cat "(aFxWrap " (cdr r0) ")") (cdr r0)))
                        (s1 (if is-fx (cat "(aFxWrap " (cdr r1) ")") (cdr r1))))
@@ -8347,6 +8578,14 @@
            (cat "sizeOf " s))
           (t nil))))))
 
+;; `(>= m 0)` obligations for every int-kinded `decreases` measure (list/vector/ADT sizes are never negative).
+(def xal-dec-nonneg-obligations (decs vt tsigs tenv acc)
+  (if (null decs)
+    (reverse acc)
+    (let ((r (xal-typed-expr (car decs) vt tsigs tenv nil nil)))
+      (xal-dec-nonneg-obligations (cdr decs) vt tsigs tenv
+        (if (and (not (null r)) (eq (car r) 'int)) (cons (list '>= (car decs) 0) acc) acc)))))
+
 ;; Translates all expressions in a `(decreases ...)` clause into Lean termination measure components.
 (def xal-dec-list (decs vt tsigs tenv acc)
   (if (null decs)
@@ -8427,7 +8666,9 @@
                   (let* ((vt (xal-vt-add-nz-from-preds reqs vt0))
                          (tsigs-body (put tsigs nm (cons ret-k pkinds)))
                          (bres (xal-typed-progn body vt tsigs-body tenv1 ret-k)))
-                    (if (or (null bres) (not (equal (car bres) ret-k)))
+                    ;; The return guard re-validates the declared top-level type, so an unvalidated result of that
+                    ;; kind is admissible; `bool` results are never checked and must be canonical.
+                    (if (or (null bres) (not (xal-kind-boundary-ok-p (car bres) ret-k nil)))
                       (if has-contract (vec nil fail-msg tsigs) (vec t "" tsigs))
                       (let* ((measure (if (null decs) "" (xal-emit-termination-by decs vt tsigs-body tenv1)))
                              (term-str (if is-rec measure "")))
@@ -8446,8 +8687,12 @@
                                  (tdef (if (fx= (len all-pstr) 0)
                                          (cat "def " lname "_typed : " rstr " :=\n  " emit-body term-str "\n\n")
                                          (cat "def " lname "_typed " all-pstr " : " rstr " :=\n  " emit-body term-str "\n\n")))
-                                 (spec-thm (xal-try-emit-spec-theorem lname nm params pkinds reqs ens ret-k vt0 tsigs-body tenv1 cg nf is-rec has-reqs)))
-                            (if (and has-ens (fx= (len spec-thm) 0))
+                                 ;; V-06: the compiled `decreases` check traps unless every int measure is >= 0 on
+                                 ;; entry, so the spec theorem also proves that (recursive or not) under the requires.
+                                 (mens (xal-dec-nonneg-obligations decs vt0 tsigs-body tenv1 nil))
+                                 (spec-ens (xal-append-fast ens mens))
+                                 (spec-thm (xal-try-emit-spec-theorem lname nm params pkinds reqs spec-ens ret-k vt0 tsigs-body tenv1 cg nf is-rec has-reqs)))
+                            (if (and (not (null spec-ens)) (fx= (len spec-thm) 0))
                               (vec nil fail-msg tsigs)
                               (vec t (cat tdef spec-thm) tsigs-body))))))))))))))))
 
@@ -12421,8 +12666,8 @@
                "    (None d)\n"
                "    ((Some n) :when (> n 0) n)\n"
                "    ((Some _) 0)))\n"
-               "(def nested-res ((flag bool) (x i64)) -> (Option (Result i64 str))\n"
-               "  (if flag (Some (Ok x)) (None)))\n"
+               "(def nested-res ((flag bool) (x i64)) -> (Option (Box i64))\n"
+               "  (if flag (Some (make-Box x)) (None)))\n"
                "(def when-fallthrough ((x i64)) -> (i64 (>= result 0))\n"
                "  (match x\n"
                "    (v :when (> v 10) (* v 2))\n"
@@ -12439,8 +12684,9 @@
                "           (b (i64-vec-ref xs 1))\n"
                "           (d (+ (i32-vec-len ys) (u8-vec-len zs))))\n"
                "      (+ (+ a b) d))))\n"
+               "(def str-len-ok ((s str)) -> (i64 (>= result 0)) (len s))\n"
                "(def box-str-len ((b (Box str))) -> (i64 (>= result 0))\n"
-               "  (len (Box-val b)))\n"
+               "  (str-len-ok (Box-val b)))\n"
                "(def packed-aval-smoke (dummy)\n"
                "  (let* ((fv0 (f32-vec-make 2 3))\n"
                "         (fv1 (f32-vec-set fv0 1 4))\n"
@@ -12531,7 +12777,7 @@
                        "#print axioms Sprint234Test.use_req_contract_spec\n"
                        "#print axioms Sprint234Test.par_let_shadow_spec\n"
                        "#print axioms Sprint234Test.law_math_add_zero\n"
-                       "theorem st_nested_res : Sprint234Test.nested_res_typed true 42 = .math_some (.math_ok 42) ∧ Sprint234Test.nested_res_typed false 42 = .math_none := by decide\n"
+                       "theorem st_nested_res : Sprint234Test.nested_res_typed true 42 = .math_some ⟨42⟩ ∧ Sprint234Test.nested_res_typed false 42 = .math_none := by decide\n"
                        "theorem st_when_fall : Sprint234Test.when_fallthrough_typed 12 = 24 ∧ Sprint234Test.when_fallthrough_typed 5 = 5 ∧ Sprint234Test.when_fallthrough_typed (-3) = 0 := by decide\n"
                        "theorem st_when_or : Sprint234Test.when_or_test_typed 2 = 12 ∧ Sprint234Test.when_or_test_typed 9 = 1 := by decide\n"
                        "theorem st_packed_smoke : Sprint234Test.packed_aval_smoke .nil = Sprint234Test.aList [.int 2, .int 32, .int 1, .int 160] := by decide\n"
@@ -13505,6 +13751,156 @@
              (cat "exit=0 sorry=0 warns=0 neg_rejected=68 defuns=" (str dcnt))
              (cat "rc=" (str rc) " has_specs=" (if has-specs "t" "nil") " err=" err " out=" out))))))))
 
+;; Types-audit (V-01..V-10) sound positives: payload/field arithmetic with validated ints, guarded boundaries, bool
+;; truthiness, explicit-ctor matches, non-negative decreases, inductive binder capture, double-paren structs.
+(def xal-st-ta-pos-src ()
+  (cat
+    "(data (Opt a) (ONone) (OSome (val a)))\n"
+    "(struct (Bx a) (val a))\n"
+    "(data Lst (Empty) (Link (h i64) (tl Lst)))\n"
+    "(data Tk (TNum (n i64)) (TStr (s str)))\n"
+    "(data (Res ok err) (ROk (val ok)) (RErr (err err)))\n"
+    "(struct Pt2 ((x i64) (y i64)))\n"
+    "(type (Wrap a) (list a))\n"
+    "(def opt-clamp ((o (Opt i64))) -> (i64 (>= result 0)) (match o ((ONone) 0) ((OSome n) (if (< n 0) 0 n))))\n"
+    "(def opt-sum2 ((o (Opt i64)) (p (Opt i64))) -> (i64 (>= result 0))\n"
+    "  (match o ((ONone) 0) ((OSome a) (match p ((ONone) 0) ((OSome b) (let ((s (+ a b))) (if (< s 0) 0 s)))))))\n"
+    "(def opt-add ((o (Opt i64)) (k i64 (and (>= k 0) (< k 10)))) -> (i64 (>= result 0))\n"
+    "  (match o ((ONone) k) ((OSome n) (if (< n 0) k (+ n k)))))\n"
+    "(def bx-clamp ((b (Bx i64))) -> (i64 (>= result 1)) (let ((x (Bx-val b))) (if (< x 1) 1 x)))\n"
+    "(def str-len-ok2 ((s str)) -> (i64 (>= result 0)) (len s))\n"
+    "(def bx-str-len ((b (Bx str))) -> (i64 (>= result 0)) (str-len-ok2 (Bx-val b)))\n"
+    "(def b-truth ((b bool) (x i64 (and (>= x 0) (< x 1000)))) -> (i64 (>= result 0)) (if b x (+ x 1)))\n"
+    "(def lst-len ((x Lst)) -> (i64 (>= result 0)) (match x ((Empty) 0) ((Link h tl) (+ 1 (lst-len tl)))))\n"
+    "(def tk-lit ((x Tk)) -> (i64 (>= result 0)) (match x ((TNum n) 0) ((TStr \"a\") 1) ((TStr _) 2)))\n"
+    "(def res-or ((r (Res i64 str))) -> (i64 (>= result 0)) (match r ((ROk v) (if (< v 0) 0 v)) ((RErr _) 0)))\n"
+    "(def nr-dec ((x i64)) -> (i64 (= result x)) (requires (>= x 0)) (decreases x) x)\n"
+    "(def down ((n i64)) -> (i64 (= result 0)) (requires (>= n 0)) (decreases n) (if (<= n 0) 0 (down (- n 1))))\n"
+    "(def pt2-x0 ((p Pt2)) -> (i64 (>= result 0)) (requires (>= (pt2-x p) 0)) (pt2-x p))\n"
+    "(def wrap-id ((xs (Wrap i64))) -> (Wrap i64) xs)\n"))
+
+;; Types-audit negatives refused at extraction: equal/eq and two-unvalidated arithmetic on payloads/fields/bools,
+;; catch-all arms and `len` on unvalidated values, and compiler-split refinements mentioning `result` (V-03).
+(def xal-st-ta-extract-negs ()
+  (list
+    "(def f ((xs (list i64))) -> (i64 (= result 1)) (if (equal xs xs) 1 0))"
+    "(type Nums (list i64)) (def f ((xs Nums)) -> (i64 (= result 1)) (if (equal xs xs) 1 0))"
+    "(struct Holder (xs (list i64))) (def f ((h Holder)) -> (i64 (= result 1)) (if (equal h h) 1 0))"
+    "(data Wrap (Mk (xs (list i64)))) (def f ((w Wrap)) -> (i64 (= result 1)) (if (equal w w) 1 0))"
+    "(struct (Bx a) (val a)) (def f ((b (Bx i64))) -> (i64 (= result 1)) (if (equal (Bx-val b) (Bx-val b)) 1 0))"
+    "(data (Opt a) (ONone) (OSome (val a))) (def f ((o (Opt i64))) -> (i64 (= result 1)) (match o ((ONone) 1) ((OSome n) (if (= n n) 1 0))))"
+    "(data (Opt a) (ONone) (OSome (val a))) (def f ((o (Opt i64)) (p (Opt i64))) -> (i64 (= result 1)) (match o ((ONone) 1) ((OSome a) (match p ((ONone) 1) ((OSome b) (if (= (+ a b) (+ b a)) 1 0))))))"
+    "(def f ((b bool)) -> (i64 (= result 1)) (if (equal b b) 1 0))"
+    "(def f ((a bool) (b bool)) -> (i64 (= result 1)) (if (equal a b) (if (eq a b) 1 0) 1))"
+    "(struct Mixed (n i64) (tag str)) (def f ((m Mixed)) -> (i64 (= result 1)) (if (equal m m) 1 0))"
+    "(data Tok (Num (n i64)) (NilTok)) (def f ((x Tok)) -> (i64 (= result 1)) (if (equal x x) 1 0))"
+    "(data Tok2 (Num2 (n i64)) (Str2 (s str))) (def f ((x Tok2)) -> (i64 (= result 1)) (match x ((Num2 n) 1) ((Str2 s) (if (equal s s) 1 0))))"
+    "(struct P2 (a i64) (b i64)) (def f ((p P2)) -> (i64 (= result 1)) (if (equal p p) 1 0))"
+    "(data Lst (Empty) (Link (h i64) (tl Lst))) (def f ((x Lst)) -> (i64 (= result 1)) (match x ((Empty) 1) ((Link h tl) (match tl ((Empty) 1) ((Link a b) 1) (_ 0)))))"
+    "(data Lst (Empty) (Link (h i64) (tl Lst))) (def f ((x Lst)) -> (i64 (= result 1)) (match x ((Empty) 1) ((Link h (Empty)) 1) ((Link h (Link a b)) 1) ((Link h _) 0)))"
+    "(data Flag (FA) (FB)) (data Wrap (Mk (fl Flag))) (def f ((w Wrap)) -> (i64 (= result 1)) (match w ((Mk (FA)) :when (= 1 1) 1) ((Mk (FB)) 1) ((Mk _) 0)))"
+    "(struct (Bx a) (val a)) (def f ((b (Bx str))) -> (i64 (>= result 0)) (len (Bx-val b)))"
+    "(type result i64) (type (fail a) i64) (def fail ((xs (list i64))) -> bool nil) (def (bad z) ((x z)) -> (list (fail result)) nil)"
+    "(type (result a) i64) (def result ((x i64)) -> bool nil) (def (bad a) ((a i64)) -> (list (result a)) nil)"
+    "(data (Result o e) (Ok (v o)) (Err (e e))) (data (Opt a) (ONone) (OSome (val a))) (def f ((x i64)) -> (Opt (Result i64 str)) (ONone))"))
+
+;; Negatives that extract but whose spec theorem the Lean kernel must refute: no fix61 range on payloads or generic
+;; fields (V-02/V-05), and decreases measures that are not provably non-negative on entry (V-06).
+(def xal-st-ta-kernel-negs ()
+  (list
+    "(data (Opt a) (ONone) (OSome (val a))) (def f ((o (Opt i64))) -> (i64 (= result 0)) (match o ((ONone) 0) ((OSome n) (if (> n 1152921504606846975) 1 0))))"
+    "(struct (Bx a) (val a)) (def f ((b (Bx i64))) -> (i64 (= result 0)) (if (> (Bx-val b) 1152921504606846975) 1 0))"
+    "(data Tok (Num (n i64)) (NilTok)) (def f ((x Tok)) -> (i64 (= result 0)) (match x ((NilTok) 0) ((Num n) (if (> n 1152921504606846975) 1 0))))"
+    "(def f ((x i64)) -> (i64 (= result x)) (decreases -1) x)"
+    "(def f ((n i64)) -> (i64 (= result 0)) (decreases n) (if (<= n 0) 0 (f (- n 1))))"
+    "(def f ((n i64)) -> i64 (requires (>= n 0)) (decreases (- n 10)) n)"))
+
+;; Writes one Lean file per kernel negative -> (cons jobs keys); a key is nil when the source failed to extract
+;; (the finish step requires every kernel negative to reach, and be refuted by, the kernel).
+(def xal-st-ta-prep-negs (srcs tmp-dir idx use-pre jobs keys) !fs
+  (if (null srcs)
+    (cons (reverse jobs) (reverse keys))
+    (let ((pr (xal-parse-lisp (car srcs))))
+      (if (null (car pr))
+        (xal-st-ta-prep-negs (cdr srcs) tmp-dir (fx+ idx 1) use-pre jobs (cons nil keys))
+        (bind (ok code _dc _lc) (xal-translate-program-opts (cdr pr) (cat "TaNeg" (str idx)) use-pre)
+          (if (null ok)
+            (xal-st-ta-prep-negs (cdr srcs) tmp-dir (fx+ idx 1) use-pre jobs (cons nil keys))
+            (let* ((key (cat "types_audit_neg" (str idx)))
+                   (path (cat tmp-dir "/" key ".lean")))
+              (progn
+                (write-file path code)
+                (xal-st-ta-prep-negs (cdr srcs) tmp-dir (fx+ idx 1) use-pre
+                  (cons (list key path) jobs) (cons (cons key path) keys))))))))))
+
+;; Did the kernel refute every kernel negative with a genuine proof failure (not a parse or elaboration error)?
+(def xal-st-ta-negs-refuted-p (lean-bin tmp-dir res-map keys use-pre) !exec
+  (cond
+    ((null keys) t)
+    ((null (car keys)) nil)
+    (t
+     (let* ((kp (car keys))
+            (rx (xal-st-get-lean-res lean-bin tmp-dir res-map (car kp) (cdr kp) use-pre))
+            (all (cat (nth 1 rx) "\n" (nth 2 rx))))
+       (and (not (fx= (nth 0 rx) 0))
+            (xal-str-contains-p all "error")
+            (xal-st-err-kinds-ok all)
+            (xal-st-ta-negs-refuted-p lean-bin tmp-dir res-map (cdr keys) use-pre))))))
+
+;; Prepares the types-audit soundness suite: the positive Lean file, one file per kernel negative, and the
+;; extraction-time rejection check.
+(def xal-st-prep-types-audit (lean-bin tmp-dir use-pre) !fs
+  (if (null lean-bin)
+    (vec 'skip)
+    (let* ((ex-rej (xal-st-all-rejected-p (xal-st-ta-extract-negs)))
+           (pres (xal-parse-lisp (xal-st-ta-pos-src))))
+      (if (null (car pres))
+        (vec 'done nil (cdr pres))
+        (bind (ok lean-code dcnt _lcnt) (xal-translate-program-opts (cdr pres) "TypesAuditTest" use-pre)
+          (if (null ok)
+            (vec 'done nil (cat "positive suite failed to extract: " lean-code))
+            (let* ((ppath (cat tmp-dir "/types_audit.lean"))
+                   (has-specs (and (xal-str-contains-p lean-code "theorem opt_clamp_spec")
+                                   (xal-str-contains-p lean-code "theorem nr_dec_spec")
+                                   (xal-str-contains-p lean-code "theorem down_spec")
+                                   (xal-str-contains-p lean-code "theorem res_or_spec")
+                                   (xal-str-contains-p lean-code "theorem pt2_x0_spec")))
+                   (no-sorry-src (not (xal-str-contains-p lean-code "sorry")))
+                   (nr (progn (write-file ppath lean-code)
+                              (xal-st-ta-prep-negs (xal-st-ta-kernel-negs) tmp-dir 0 use-pre nil nil))))
+              (vec 'run (cons (list "types_audit" ppath) (car nr))
+                   (vec ppath dcnt no-sorry-src has-specs ex-rej (cdr nr))))))))))
+
+;; Checks the types-audit suite: positive specs kernel-proved without sorry, every extraction negative refused, and
+;; every kernel negative refuted by the Lean kernel.
+(def xal-st-finish-types-audit (lean-bin tmp-dir prep res-map use-pre) (!io !exec)
+  (let ((tag (at prep 0)))
+    (cond
+      ((eq tag 'skip) (xal-st-skip "types-audit-v01-v10-lean4"))
+      ((eq tag 'done) (xal-st-report "types-audit-v01-v10-lean4" (at prep 1) (at prep 2)))
+      (t
+       (let* ((st (at prep 2))
+              (ppath (at st 0))
+              (dcnt (at st 1))
+              (no-sorry-src (at st 2))
+              (has-specs (at st 3))
+              (ex-rej (at st 4))
+              (nkeys (at st 5))
+              (rx (xal-st-get-lean-res lean-bin tmp-dir res-map "types_audit" ppath use-pre))
+              (rc (nth 0 rx))
+              (out (nth 1 rx))
+              (err (nth 2 rx))
+              (no-sorry-ax (xal-st-no-sorry-ax-p out err))
+              (kern-ok (xal-st-ta-negs-refuted-p lean-bin tmp-dir res-map nkeys use-pre))
+              (pass (and (fx= rc 0) no-sorry-src no-sorry-ax has-specs ex-rej kern-ok)))
+         (xal-st-report "types-audit-v01-v10-lean4" pass
+           (if pass
+             (cat "exit=0 sorry=0 defuns=" (str dcnt) " extract_rejected="
+                  (str (xal-proper-list-len (xal-st-ta-extract-negs)))
+                  " kernel_refuted=" (str (xal-proper-list-len nkeys)))
+             (cat "rc=" (str rc) " has_specs=" (if has-specs "t" "nil") " extract_rejected=" (if ex-rej "t" "nil")
+                  " kernel_refuted=" (if kern-ok "t" "nil") " err=" err " out=" out))))))))
+
 ;; Runs all offline and Lean-kernel self-test suites sequentially using the precompiled AlienPrelude .olean (when Lean is present).
 (def xal-run-self-test-serial (lean-bin tmp-dir) (!io !fs !exec)
   (let* ((pre-ok (if (null lean-bin) t (xal-st-build-prelude lean-bin tmp-dir 4)))
@@ -13525,8 +13921,9 @@
              (k12 (xal-st-finish-soundness2 lean-bin tmp-dir (xal-st-prep-soundness2 lean-bin tmp-dir use-pre) nil use-pre))
              (k13 (xal-st-finish-thread lean-bin tmp-dir (xal-st-prep-thread lean-bin tmp-dir use-pre) nil use-pre))
              (k14 (xal-st-r5-soundness))
-             (k15 (xal-st-finish-wave2 lean-bin tmp-dir (xal-st-prep-wave2 lean-bin tmp-dir use-pre) nil use-pre)))
-        (and (xal-st-callgraph-cycles) k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15)))))
+             (k15 (xal-st-finish-wave2 lean-bin tmp-dir (xal-st-prep-wave2 lean-bin tmp-dir use-pre) nil use-pre))
+             (k16 (xal-st-finish-types-audit lean-bin tmp-dir (xal-st-prep-types-audit lean-bin tmp-dir use-pre) nil use-pre)))
+        (and (xal-st-callgraph-cycles) k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15 k16)))))
 
 ;; Precompiles AlienPrelude.olean once, prepares all Lean self-test files, verifies them concurrently via bounded-thread workers, and reports in order.
 (def xal-run-self-test-parallel (lean-bin tmp-dir njobs) (!io !fs !exec !actors !try)
@@ -13546,8 +13943,9 @@
              (p12 (xal-st-prep-soundness2 lean-bin tmp-dir t))
              (p13 (xal-st-prep-thread lean-bin tmp-dir t))
              (p15 (xal-st-prep-wave2 lean-bin tmp-dir t))
+             (p16 (xal-st-prep-types-audit lean-bin tmp-dir t))
              ;; Schedule largest Lean suites first (LPT) so worker pool finishes with minimal tail latency.
-             (all-jobs (xal-st-collect-jobs (list p8 p15 p9 p12 p3 p4 p7 p6 p2 p5 p13) nil))
+             (all-jobs (xal-st-collect-jobs (list p8 p15 p9 p12 p3 p4 p7 p16 p6 p2 p5 p13) nil))
              (res-map (xal-st-run-lean-pool lean-bin tmp-dir all-jobs njobs wthreads t))
              (k2 (xal-st-finish-live lean-bin tmp-dir p2 res-map t))
              (k3 (xal-st-finish-typed lean-bin tmp-dir p3 res-map t))
@@ -13562,8 +13960,9 @@
              (k12 (xal-st-finish-soundness2 lean-bin tmp-dir p12 res-map t))
              (k13 (xal-st-finish-thread lean-bin tmp-dir p13 res-map t))
              (k14 (xal-st-r5-soundness))
-             (k15 (xal-st-finish-wave2 lean-bin tmp-dir p15 res-map t)))
-        (and (xal-st-callgraph-cycles) k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15)))))
+             (k15 (xal-st-finish-wave2 lean-bin tmp-dir p15 res-map t))
+             (k16 (xal-st-finish-types-audit lean-bin tmp-dir p16 res-map t)))
+        (and (xal-st-callgraph-cycles) k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15 k16)))))
 
 ;; Resolves Lean, selects serial or parallel self-test execution, and prints the summary banner with elapsed time.
 (def xal-run-self-test-in ((opts (map str any)) (tmp-dir str)) -> i64 (!io !fs !exec !actors !try)
@@ -13575,8 +13974,8 @@
                    (xal-run-self-test-parallel lean-bin tmp-dir njobs)))
          (ms (xal-format-ms (- (sys-time-ns) t0))))
     (progn
-      (print (cat "SELF-TEST " (if all-ok (if (null lean-bin) "PASSED WITH 11 SKIPPED CHECKS (lean not found)" "ALL PASSED") "FAILED") " in " ms " ms"
-                  (if (null lean-bin) " (11 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)" "")))
+      (print (cat "SELF-TEST " (if all-ok (if (null lean-bin) "PASSED WITH 12 SKIPPED CHECKS (lean not found)" "ALL PASSED") "FAILED") " in " ms " ms"
+                  (if (null lean-bin) " (12 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)" "")))
       (if all-ok 0 1))))
 
 ;; Creates a private `0700` temp directory via `mktemp -d`, runs the self-test under `xa-try`, and cleans up unconditionally.

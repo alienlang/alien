@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 494 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 495 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1316,7 +1316,9 @@ func xaAirOpInfoL(op any) any {
 	}
 }
 
-// Operation metadata table for AIR-L SIMD vector ops (v.*).
+// Operation metadata table for AIR-L SIMD vector ops (v.*). `v.widen` widens the low lanes of a vector to
+// double-width lanes (f32 -> f64 exactly, i32 -> i64 sign-extended); `v.or` is the lane-wise bitwise OR; `v.extract` reads lane k (scalar type) or the k-th narrower sub-vector (vector type);
+// `v.zeroupper` marks the end of a 256-bit region (x86-64 `vzeroupper`, a no-op elsewhere).
 func xaAirOpInfoV(op any) any {
 	if alEqual(op, "v.load") {
 		return []any{"l", "op", 3, 3, 1, 16}
@@ -1325,6 +1327,8 @@ func xaAirOpInfoV(op any) any {
 	} else if alEqual(op, "v.add") {
 		return []any{"l", "op", 2, 2, 0, 0}
 	} else if alEqual(op, "v.mul") {
+		return []any{"l", "op", 2, 2, 0, 0}
+	} else if alEqual(op, "v.or") {
 		return []any{"l", "op", 2, 2, 0, 0}
 	} else if alEqual(op, "v.fma") {
 		return []any{"l", "op", 3, 3, 0, 0}
@@ -1336,6 +1340,12 @@ func xaAirOpInfoV(op any) any {
 		return []any{"l", "op", 1, 2, 0, 0}
 	} else if alEqual(op, "v.reduce") {
 		return []any{"l", "op", 1, 3, 0, 0}
+	} else if alEqual(op, "v.widen") {
+		return []any{"l", "op", 1, 2, 0, 0}
+	} else if alEqual(op, "v.extract") {
+		return []any{"l", "op", 3, 3, 0, 0}
+	} else if alEqual(op, "v.zeroupper") {
+		return []any{"l", "op", 0, 0, 128, 0}
 	} else {
 		return nil
 	}
@@ -2286,7 +2296,7 @@ func xaAirParseTcArgs(op any, a0 any, rest any, n any) any {
 
 // Identifies conversion and broadcast ops that accept an optional leading target-type argument.
 func xaAirParseOptWidthOpP(op any) any {
-	return (alEqual(op, "l.zext") || alEqual(op, "l.sext") || alEqual(op, "l.trunc") || alEqual(op, "l.bitcast") || alEqual(op, "v.broadcast") || alEqual(op, "v.movemask"))
+	return (alEqual(op, "l.zext") || alEqual(op, "l.sext") || alEqual(op, "l.trunc") || alEqual(op, "l.bitcast") || alEqual(op, "v.broadcast") || alEqual(op, "v.movemask") || alEqual(op, "v.widen") || alEqual(op, "v.extract"))
 }
 
 // Dispatches op-specific argument parsing so bare types, symbols, kinds, facts, and h.case arms normalize cleanly.
@@ -4179,6 +4189,24 @@ func xaAirVVecTypeP(ty any) any {
 	return (pairp(ty) && alEqual(alHead(ty), alSym("vec")) && pairp(alTail(ty)) && pairp(alTail(alTail(ty))))
 }
 
+// Whether a `v.extract` sub-vector result is 4, 8 or 16 bytes (the part sizes both backends move as one unit).
+func xaAirVExtractPartBytesOkP(vty any) any {
+	ety := alStr(nth(1, vty))
+	eb := func() any {
+	if (alEqual(ety, "i8") || alEqual(ety, "u8")) {
+		return 1
+	} else if alEqual(ety, "i16") {
+		return 2
+	} else if (alEqual(ety, "i32") || alEqual(ety, "f32")) {
+		return 4
+	} else {
+		return 8
+	}
+}()
+	nb := (eb * nth(2, vty))
+	return ((nb == 4) || (nb == 8) || (nb == 16))
+}
+
 // Tests whether a type belongs to the FP/SIMD register class (scalar float or vector).
 func xaAirVFpTypeP(ty any) any {
 	return alOr(xaAirVFloatTypeP(ty), func() any { return xaAirVVecTypeP(ty) })
@@ -5627,18 +5655,63 @@ func xaAirVCheckInstTyping(inst any, valtbl any, blocks any, dataMap any, fnMap 
 		} else {
 			return xaAirVPushErr(e3, fnName, blkName, src, "v.store value must be vec matching imm-type")
 		}
-	} else if (alEqual(opstr, "v.add") || alEqual(opstr, "v.mul") || alEqual(opstr, "v.fma") || alEqual(opstr, "v.cmpeq")) {
+	} else if (alEqual(opstr, "v.add") || alEqual(opstr, "v.mul") || alEqual(opstr, "v.fma") || alEqual(opstr, "v.cmpeq") || alEqual(opstr, "v.or")) {
 		e1 := func() any { if ((ndsts == 1) && alTruthy(xaAirVVecTypeP(d0ty))) { return errs }; return xaAirVPushErr(errs, fnName, blkName, src, alCat(opstr, " must produce vec dst")) }()
 		return xaAirVCheckAllArgsType(args, d0ty, valtbl, fnName, blkName, src, opstr, e1)
 	} else if alEqual(opstr, "v.broadcast") {
 		hasTy := (pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-type")))
 		srcOp := func() any { if alTruthy(hasTy) { return func() any { if pairp(alTail(args)) { return nth(1, args) }; return nil }() }; return alHead(args) }()
 		sty := xaAirVOpType(srcOp, valtbl)
+		ety := func() any { if alTruthy(xaAirVVecTypeP(d0ty)) { return nth(1, d0ty) }; return nil }()
 		e1 := func() any { if ((ndsts == 1) && alTruthy(xaAirVVecTypeP(d0ty))) { return errs }; return xaAirVPushErr(errs, fnName, blkName, src, "v.broadcast must produce vec dst") }()
-		if (alTruthy(xaAirVVecTypeP(d0ty)) && (!(sty == nil)) && alTruthy(xaAirTypeEqP(sty, nth(1, d0ty)))) {
+		if ((!(ety == nil)) && (!(sty == nil)) && (alTruthy(xaAirTypeEqP(sty, ety)) || (alTruthy(xaAirVTypeIsP(sty, "i64")) && (alEqual(ety, "i8") || alEqual(ety, "i16") || alEqual(ety, "i32"))) || (alEqual(ety, "f32") && alEq(xaAirVOpTag(srcOp), alSym("imm-f"))))) {
 			return e1
 		} else {
 			return xaAirVPushErr(e1, fnName, blkName, src, "v.broadcast arg must match vec element type")
+		}
+	} else if alEqual(opstr, "v.widen") {
+		hasTy := (pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-type")))
+		mty := func() any { if alTruthy(hasTy) { return xaAirVOpArg1(alHead(args)) }; return nil }()
+		rem := func() any { if alTruthy(hasTy) { return alTail(args) }; return args }()
+		srcOp := func() any { if pairp(rem) { return alHead(rem) }; return nil }()
+		sty := xaAirVOpType(srcOp, valtbl)
+		pairOk := alAnd(xaAirVVecTypeP(sty), func() any { return alAnd(xaAirVVecTypeP(d0ty), func() any { return (((alEqual(nth(1, sty), "f32") && alEqual(nth(1, d0ty), "f64")) || (alEqual(nth(1, sty), "i32") && alEqual(nth(1, d0ty), "i64"))) && (nth(2, sty) >= nth(2, d0ty))) }) })
+		e0 := func() any { if (pairp(rem) && (alTail(rem) == nil)) { return errs }; return xaAirVPushErr(errs, fnName, blkName, src, "v.widen expects exactly 1 vector operand") }()
+		e1 := func() any { if (ndsts == 1) { return e0 }; return xaAirVPushErr(e0, fnName, blkName, src, "v.widen must produce one vec dst") }()
+		e2 := func() any { if ((mty == nil) || (d0ty == nil) || alTruthy(xaAirTypeEqP(d0ty, mty))) { return e1 }; return xaAirVPushErr(e1, fnName, blkName, src, "v.widen dst mismatches imm-type") }()
+		if alTruthy(pairOk) {
+			return e2
+		} else {
+			return xaAirVPushErr(e2, fnName, blkName, src, "v.widen needs (vec f32 M)->(vec f64 N) or (vec i32 M)->(vec i64 N), M >= N")
+		}
+	} else if alEqual(opstr, "v.extract") {
+		hasTy := (pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-type")))
+		mty := func() any { if alTruthy(hasTy) { return xaAirVOpArg1(alHead(args)) }; return nil }()
+		rem := func() any { if alTruthy(hasTy) { return alTail(args) }; return args }()
+		srcOp := func() any { if pairp(rem) { return alHead(rem) }; return nil }()
+		kOp := func() any { if (pairp(rem) && pairp(alTail(rem))) { return nth(1, rem) }; return nil }()
+		sty := xaAirVOpType(srcOp, valtbl)
+		k := func() any { if ((!(kOp == nil)) && alEq(xaAirVOpTag(kOp), alSym("imm-i"))) { return xaAirVOpArg1(kOp) }; return -1 }()
+		e0 := func() any { if (alTruthy(hasTy) && (ndsts == 1) && (!(d0ty == nil)) && alTruthy(xaAirTypeEqP(d0ty, mty))) { return errs }; return xaAirVPushErr(errs, fnName, blkName, src, "v.extract needs one dst of its imm-type") }()
+		e1 := func() any { if (pairp(rem) && pairp(alTail(rem)) && (alTail(alTail(rem)) == nil) && (k >= 0)) { return e0 }; return xaAirVPushErr(e0, fnName, blkName, src, "v.extract expects a vector and an immediate index") }()
+		if (!alTruthy(xaAirVVecTypeP(sty))) {
+			return xaAirVPushErr(e1, fnName, blkName, src, "v.extract arg must be vec")
+		} else if alTruthy(xaAirVVecTypeP(d0ty)) {
+			if (alEqual(nth(1, d0ty), nth(1, sty)) && (alWrap((nth(2, d0ty) * alWrap((k + 1)))) <= nth(2, sty)) && alTruthy(xaAirVExtractPartBytesOkP(d0ty))) {
+				return e1
+			} else {
+				return xaAirVPushErr(e1, fnName, blkName, src, "v.extract sub-vector out of range, element mismatch, or not 4, 8 or 16 bytes")
+			}
+		} else if ((!(d0ty == nil)) && alTruthy(xaAirTypeEqP(d0ty, nth(1, sty))) && (k < nth(2, sty))) {
+			return e1
+		} else {
+			return xaAirVPushErr(e1, fnName, blkName, src, "v.extract lane out of range or element mismatch")
+		}
+	} else if alEqual(opstr, "v.zeroupper") {
+		if ((ndsts == 0) && (args == nil)) {
+			return errs
+		} else {
+			return xaAirVPushErr(errs, fnName, blkName, src, "v.zeroupper takes no operands and no dsts")
 		}
 	} else if alEqual(opstr, "v.movemask") {
 		hasTy := (pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-type")))

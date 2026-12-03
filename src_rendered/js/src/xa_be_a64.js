@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 559 fns, 0 structs | 6 effectful]
+// [Alien pure view (js) | 567 fns, 0 structs | 6 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -8384,6 +8384,150 @@ function xaBeA64PackMovemaskLoop(idx, lanes, eb, rd, tmp0, st) {
   }
 }
 
+/** Fails closed on a vector wider than one 128-bit Q register (the x86-64-only AVX forms). */
+function xaBeA64VChkWidth(vty, what) {
+  if ((nth(3n, xaBeA64VecInfo(vty)) > 16n)) {
+    throw new Error(("xa_be_a64: " + (what + " of a vector wider than 128 bits is x86-64 AVX only")));
+  } else {
+    return true;
+  }
+}
+
+/**
+ * Fails closed (raises) when a `v.*` instruction's result or any operand (variable or `imm-type`) is a vector wider
+ * than 128 bits: the AArch64 lowering stages vectors through 16-byte temps. Returns t otherwise.
+ */
+function xaBeA64VChkInst(opstr, args, d0Ty, valtbl) {
+  if ((al_truthy(xaBeA64VWideTyP(d0Ty)) || al_truthy(xaBeA64VWideOpsP(args, valtbl)))) {
+    throw new Error(("xa_be_a64: " + (opstr + " of a vector wider than 128 bits is x86-64 AVX only")));
+  } else {
+    return true;
+  }
+}
+
+/** Whether an AIR type is a vector wider than 16 bytes. */
+function xaBeA64VWideTyP(ty) {
+  return (pairp(ty) && (al_eq(head(ty), sym("vec")) && al_bool((nth(3n, xaBeA64VecInfo(ty)) > 16n))));
+}
+
+/** Whether any operand is a vector wider than 16 bytes (an `imm-type` payload or a variable's declared type). */
+function xaBeA64VWideOpsP(ops, valtbl) {
+  if ((!pairp(ops))) {
+    return null;
+  } else if (al_truthy((() => {
+  const op = head(ops);
+  return (pairp(op) ? al_or((al_eq(xaAirVOpTag(op), sym("imm-type")) ? xaBeA64VWideTyP(xaAirVOpArg1(op)) : null), () => (al_eq(xaAirVOpTag(op), sym("var")) ? xaBeA64VWideTyP(xaAirVOpType(op, valtbl)) : null)) : null);
+})())) {
+    return true;
+  } else {
+    return xaBeA64VWideOpsP(tail(ops), valtbl);
+  }
+}
+
+/** Lower `v.or` as two 64-bit ORs over the operands staged in `tmp0`/`tmp1` (the live temp saved in `tmp3`). */
+function xaBeA64EmitVOr(d0Xloc, vty, opA, opB, locMap, vmap, fr, dataMap, st) {
+  const chk = xaBeA64VChkWidth(vty, "v.or");
+  const tmp0 = xaBeA64FrTmp0(fr);
+  const tmp1 = xaBeA64FrTmp1(fr);
+  const tmp3 = xaBeA64FrTmp3(fr);
+  const t0 = xaBeA64PickGprTemp(null);
+  const s0 = (() => {
+  const __th_1 = st;
+  const __th_2 = xaBeA64LoadOpFpr(opA, 30n, locMap, vmap, fr, dataMap, __th_1);
+  const __th_3 = xaBeA64EmitStoreOff(sym("q"), 30n, 29n, tmp0, 17n, __th_2);
+  const __th_4 = xaBeA64LoadOpFpr(opB, 30n, locMap, vmap, fr, dataMap, __th_3);
+  const __th_5 = xaBeA64EmitStoreOff(sym("q"), 30n, 29n, tmp1, 17n, __th_4);
+  const __th_6 = xaBeA64EmitStoreOff(sym("x"), t0, 29n, tmp3, 17n, __th_5);
+  const __th_7 = xaBeA64EmitLoadOff(sym("x"), 16n, 29n, tmp0, 17n, __th_6);
+  const __th_8 = xaBeA64EmitLoadOff(sym("x"), t0, 29n, tmp1, 17n, __th_7);
+  const __th_9 = xaBeA64Emit([sym("orr-r"), 16n, 16n, t0], __th_8);
+  const __th_10 = xaBeA64EmitStoreOff(sym("x"), 16n, 29n, tmp0, 17n, __th_9);
+  const __th_11 = xaBeA64EmitLoadOff(sym("x"), 16n, 29n, al_wrap((tmp0 + 8n)), 17n, __th_10);
+  const __th_12 = xaBeA64EmitLoadOff(sym("x"), t0, 29n, al_wrap((tmp1 + 8n)), 17n, __th_11);
+  const __th_13 = xaBeA64Emit([sym("orr-r"), 16n, 16n, t0], __th_12);
+  const __th_14 = xaBeA64EmitStoreOff(sym("x"), 16n, 29n, al_wrap((tmp0 + 8n)), 17n, __th_13);
+  return xaBeA64EmitLoadOff(sym("x"), t0, 29n, tmp3, 17n, __th_14);
+})();
+  const dx = xaBeA64OpFprId(d0Xloc);
+  if ((dx >= 0n)) {
+    return xaBeA64EmitLoadOff(sym("q"), dx, 29n, tmp0, 17n, s0);
+  } else {
+    return xaBeA64MovXloc(d0Xloc, cons(sym("mem-simd"), tmp0), fr, s0);
+  }
+}
+
+/** Unroll `v.widen` lanes: lane i of the source in `tmp0` (f32 or sign-extended i32) widened into `tmp1`. */
+function xaBeA64EmitVWidenLoop(idx, lanes, flP, tmp0, tmp1, st) {
+  if ((idx >= lanes)) {
+    return st;
+  } else {
+    return xaBeA64EmitVWidenLoop(al_wrap((idx + 1n)), lanes, flP, tmp0, tmp1, (al_truthy(flP) ? (() => {
+  const __th_1 = st;
+  const __th_2 = xaBeA64EmitLoadOff(sym("s"), 30n, 29n, al_wrap((tmp0 + al_wrap((idx * 4n)))), 17n, __th_1);
+  const __th_3 = xaBeA64Emit([sym("fcvt-ds"), 30n, 30n], __th_2);
+  return xaBeA64EmitStoreOff(sym("d"), 30n, 29n, al_wrap((tmp1 + al_wrap((idx * 8n)))), 17n, __th_3);
+})() : (() => {
+  const __th_1 = st;
+  const __th_2 = xaBeA64EmitLoadOff(sym("sw"), 16n, 29n, al_wrap((tmp0 + al_wrap((idx * 4n)))), 17n, __th_1);
+  return xaBeA64EmitStoreOff(sym("x"), 16n, 29n, al_wrap((tmp1 + al_wrap((idx * 8n)))), 17n, __th_2);
+})()));
+  }
+}
+
+/** Lower `v.widen` (low f32 lanes -> f64 exactly, low i32 lanes -> sign-extended i64) through `tmp0`/`tmp1`. */
+function xaBeA64EmitVWiden(d0Xloc, d0Ty, srcOp, locMap, vmap, fr, dataMap, st) {
+  const chk = xaBeA64VChkWidth(d0Ty, "v.widen");
+  const vi = xaBeA64VecInfo(d0Ty);
+  const tmp0 = xaBeA64FrTmp0(fr);
+  const tmp1 = xaBeA64FrTmp1(fr);
+  const s0 = (() => {
+  const __th_1 = st;
+  const __th_2 = xaBeA64LoadOpFpr(srcOp, 30n, locMap, vmap, fr, dataMap, __th_1);
+  const __th_3 = xaBeA64EmitStoreOff(sym("q"), 30n, 29n, tmp0, 17n, __th_2);
+  return xaBeA64EmitVWidenLoop(0n, nth(1n, vi), al_equal(nth(0n, vi), "f64"), tmp0, tmp1, __th_3);
+})();
+  const dx = xaBeA64OpFprId(d0Xloc);
+  if ((dx >= 0n)) {
+    return xaBeA64EmitLoadOff(sym("q"), dx, 29n, tmp1, 17n, s0);
+  } else {
+    return xaBeA64MovXloc(d0Xloc, cons(sym("mem-simd"), tmp1), fr, s0);
+  }
+}
+
+/** Lower `v.extract` (lane k to a scalar, or the k-th 8-byte half to a 64-bit vector) from the source in `tmp0`. */
+function xaBeA64EmitVExtract(d0Xloc, d0Ty, srcOp, k, valtbl, locMap, vmap, fr, dataMap, st) {
+  const sty = xaAirVOpType(srcOp, valtbl);
+  const chk = xaBeA64VChkWidth(sty, "v.extract");
+  const svi = xaBeA64VecInfo(sty);
+  const ety = nth(0n, svi);
+  const eb = nth(2n, svi);
+  const tmp0 = xaBeA64FrTmp0(fr);
+  const vecP = (pairp(d0Ty) && al_eq(head(d0Ty), sym("vec")));
+  const db = (al_truthy(vecP) ? nth(3n, xaBeA64VecInfo(d0Ty)) : eb);
+  const off = al_wrap((tmp0 + al_wrap((k * db))));
+  const s0 = (() => {
+  const __th_1 = st;
+  const __th_2 = xaBeA64LoadOpFpr(srcOp, 30n, locMap, vmap, fr, dataMap, __th_1);
+  return xaBeA64EmitStoreOff(sym("q"), 30n, 29n, tmp0, 17n, __th_2);
+})();
+  if ((al_truthy(vecP) || al_equal(ety, "f64") || al_equal(ety, "f32"))) {
+    const wk = ((db === 16n) ? sym("q") : ((db === 8n) ? sym("d") : ((db === 4n) ? sym("s") : (() => { throw new Error(("xa_be_a64: v.extract of a " + (String(db) + "-byte part is unsupported"))); })())));
+    const dx = xaBeA64OpFprId(d0Xloc);
+    if ((dx >= 0n)) {
+      return xaBeA64EmitLoadOff(wk, dx, 29n, off, 17n, s0);
+    } else {
+      const __th_1 = s0;
+      const __th_2 = xaBeA64EmitLoadOff(wk, 30n, 29n, off, 17n, __th_1);
+      return xaBeA64StoreFpr(d0Xloc, 30n, fr, __th_2);
+    }
+  } else {
+    const wk = (al_equal(ety, "i8") ? sym("sb") : (al_equal(ety, "i16") ? sym("sh") : (al_equal(ety, "i32") ? sym("sw") : sym("x"))));
+    const __th_1 = s0;
+    const __th_2 = xaBeA64EmitLoadOff(wk, 16n, 29n, off, 17n, __th_1);
+    return xaBeA64StoreGpr(d0Xloc, 16n, __th_2);
+  }
+}
+
 /** Lower `v.movemask` by spilling the vector to `tmp0` and packing per-lane sign bits into a GPR. */
 function xaBeA64EmitVMovemask(d0Xloc, srcOp, valtbl, locMap, vmap, fr, dataMap, st) {
   const vty = xaAirVOpType(srcOp, valtbl);
@@ -8854,7 +8998,9 @@ function xaBeA64LowerInst(ins, ipos, airFn, ctx, st) {
       throw new Error(("Unsupported AIR-L instruction in xa_be_a64: " + opstr));
     }
   } else if ((c0 === 118n)) {
-    if (al_equal(opstr, "v.load")) {
+    if ((!(al_truthy(xaBeA64VChkInst(opstr, args, d0Ty, valtbl))))) {
+      return st;
+    } else if (al_equal(opstr, "v.load")) {
       const hasTy = (pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-type")));
       const rem = (al_truthy(hasTy) ? tail(args) : args);
       return xaBeA64EmitVLoad(d0Xloc, d0Ty, rem, locMap, vmap, fr, dataMap, st);
@@ -8884,6 +9030,18 @@ function xaBeA64LowerInst(ins, ipos, airFn, ctx, st) {
       return xaBeA64EmitVBroadcast(d0Xloc, d0Ty, srcOp, locMap, vmap, fr, dataMap, st);
     } else if (al_equal(opstr, "v.reduce")) {
       return xaBeA64EmitVReduce(d0Xloc, args, valtbl, locMap, vmap, fr, dataMap, st);
+    } else if (al_equal(opstr, "v.or")) {
+      return xaBeA64EmitVOr(d0Xloc, xaAirVOpType(nth(0n, args), valtbl), nth(0n, args), nth(1n, args), locMap, vmap, fr, dataMap, st);
+    } else if (al_equal(opstr, "v.widen")) {
+      const hasTy = (pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-type")));
+      const srcOp = (al_truthy(hasTy) ? nth(1n, args) : head(args));
+      return xaBeA64EmitVWiden(d0Xloc, d0Ty, srcOp, locMap, vmap, fr, dataMap, st);
+    } else if (al_equal(opstr, "v.extract")) {
+      const hasTy = (pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-type")));
+      const rem = (al_truthy(hasTy) ? tail(args) : args);
+      return xaBeA64EmitVExtract(d0Xloc, d0Ty, nth(0n, rem), xaAirVOpArg1(nth(1n, rem)), valtbl, locMap, vmap, fr, dataMap, st);
+    } else if (al_equal(opstr, "v.zeroupper")) {
+      return st;
     } else {
       throw new Error(("Unsupported AIR-L instruction in xa_be_a64: " + opstr));
     }

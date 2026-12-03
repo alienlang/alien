@@ -82,7 +82,10 @@ function xaAirRtLblStr(x) {
   }
 }
 
-/** Parses and validates an Alien-S v2 type designator against the AIR type system. */
+/**
+ * Parses and validates an Alien-S v2 type designator against the AIR type system: a scalar type name, or a
+ * `(vec ELEM LANES)` SIMD vector type (canonicalized by the AIR type parser).
+ */
 function xaAirRtParseTy(x) {
   if (symbolp(x)) {
     const s = symbolToString(x);
@@ -97,8 +100,15 @@ function xaAirRtParseTy(x) {
     } else {
       throw new Error(("xa-air-rt: invalid type " + x));
     }
+  } else if (pairp(x)) {
+    const r = xaAirParseType(x);
+    if (al_truthy(xaAirErrP(r))) {
+      throw new Error(tail(r));
+    } else {
+      return tail(r);
+    }
   } else {
-    throw new Error("xa-air-rt: type must be symbol or string");
+    throw new Error("xa-air-rt: type must be symbol, string or (vec ELEM LANES)");
   }
 }
 
@@ -2462,6 +2472,20 @@ function xaAirRtFinishExprCall(kind, extra, vals, st) {
   } else if (al_equal(kind, sym("sys-expr"))) {
     const ops = xaAirRtCollectOps(vals, null);
     return xaAirRtEmit1("sy_", "i64", "l.sys", cons([sym("imm-sym"), extra], ops), st);
+  } else if (al_equal(kind, sym("vload"))) {
+    return xaAirRtEmit1("vl_", extra, "v.load", [[sym("imm-type"), extra], head(nth(0n, vals)), head(nth(1n, vals))], st);
+  } else if (al_equal(kind, sym("vbin"))) {
+    return xaAirRtEmit1("vb_", tail(nth(0n, vals)), extra, [head(nth(0n, vals)), head(nth(1n, vals))], st);
+  } else if (al_equal(kind, sym("vfma"))) {
+    return xaAirRtEmit1("vf_", tail(nth(2n, vals)), "v.fma", [head(nth(0n, vals)), head(nth(1n, vals)), head(nth(2n, vals))], st);
+  } else if (al_equal(kind, sym("vbcast"))) {
+    return xaAirRtEmit1("vc_", extra, "v.broadcast", [[sym("imm-type"), extra], head(nth(0n, vals))], st);
+  } else if (al_equal(kind, sym("vmask"))) {
+    return xaAirRtEmit1("vm_", "i64", "v.movemask", [[sym("imm-type"), tail(nth(0n, vals))], head(nth(0n, vals))], st);
+  } else if (al_equal(kind, sym("vwiden"))) {
+    return xaAirRtEmit1("vw_", extra, "v.widen", [[sym("imm-type"), extra], head(nth(0n, vals))], st);
+  } else if (al_equal(kind, sym("vget"))) {
+    return xaAirRtEmit1("vg_", head(extra), "v.extract", [[sym("imm-type"), head(extra)], head(nth(0n, vals)), [sym("imm-i"), tail(extra)]], st);
   } else {
     throw new Error("xa-air-rt: unknown expr call kind");
   }
@@ -2566,6 +2590,8 @@ function xaAirRtFinishStmtCall(kind, extra, vals, st) {
     }
   } else if (al_equal(kind, sym("tailcall-clo"))) {
     return xaAirRtCloseBlk(xaAirMkTerm("tailcall.clo", xaAirRtCollectOps(vals, null), null, null), st);
+  } else if (al_equal(kind, sym("vstore"))) {
+    return xaAirRtEmit0("v.store", [[sym("imm-type"), extra], head(nth(0n, vals)), head(nth(1n, vals)), head(nth(2n, vals))], st);
   } else {
     throw new Error("xa-air-rt: unknown stmt call kind");
   }
@@ -3110,6 +3136,31 @@ function xaAirRtStepExpr(form, kstk, st) {
       return xaAirRtEvalArgs(sym("call-rt-expr"), xaAirRtLblStr(nth(1n, form)), tail(tail(form)), null, kstk, st);
     } else if (al_equal(hd, "sys")) {
       return xaAirRtEvalArgs(sym("sys-expr"), xaAirRtLblStr(nth(1n, form)), tail(tail(form)), null, kstk, st);
+    } else if (al_equal(hd, "vload")) {
+      return xaAirRtEvalArgs(sym("vload"), xaAirRtParseTy(nth(1n, form)), [nth(2n, form), nth(3n, form)], null, kstk, st);
+    } else if ((al_equal(hd, "vadd") || al_equal(hd, "vmul") || al_equal(hd, "veq") || al_equal(hd, "vor"))) {
+      return xaAirRtEvalArgs(sym("vbin"), (al_equal(hd, "vadd") ? "v.add" : (al_equal(hd, "vmul") ? "v.mul" : (al_equal(hd, "vor") ? "v.or" : "v.cmpeq"))), [nth(1n, form), nth(2n, form)], null, kstk, st);
+    } else if (al_equal(hd, "vfma")) {
+      return xaAirRtEvalArgs(sym("vfma"), null, [nth(1n, form), nth(2n, form), nth(3n, form)], null, kstk, st);
+    } else if (al_equal(hd, "vbcast")) {
+      return xaAirRtEvalArgs(sym("vbcast"), xaAirRtParseTy(nth(1n, form)), [nth(2n, form)], null, kstk, st);
+    } else if (al_equal(hd, "vzero")) {
+      const vty = xaAirRtParseTy(nth(1n, form));
+      const chk = (al_truthy(xaAirVVecTypeP(vty)) ? true : (() => { throw new Error("xa-air-rt: vzero expects (vec ELEM LANES)"); })());
+      const z = (al_truthy(xaAirVFloatTypeP(nth(1n, vty))) ? [sym("imm-f"), "0.0"] : [sym("imm-i"), 0n]);
+      const res = xaAirRtEmit1("vz_", vty, "v.broadcast", [[sym("imm-type"), vty], z], st);
+      return xaAirRtApplyKVal(head(res), kstk, tail(res));
+    } else if (al_equal(hd, "vmask")) {
+      return xaAirRtEvalArgs(sym("vmask"), null, [nth(1n, form)], null, kstk, st);
+    } else if (al_equal(hd, "vwiden")) {
+      return xaAirRtEvalArgs(sym("vwiden"), xaAirRtParseTy(nth(1n, form)), [nth(2n, form)], null, kstk, st);
+    } else if (al_equal(hd, "vget")) {
+      const k = nth(3n, form);
+      if ((!(numberp(k) && (k >= 0n) && (k < 64n)))) {
+        throw new Error("xa-air-rt: vget lane/half index must be a literal 0..63");
+      } else {
+        return xaAirRtEvalArgs(sym("vget"), cons(xaAirRtParseTy(nth(1n, form)), k), [nth(2n, form)], null, kstk, st);
+      }
     } else {
       throw new Error(("xa-air-rt: unsupported expr op " + (stringp(hd) ? hd : formatSexp(form))));
     }
@@ -3300,6 +3351,10 @@ function xaAirRtStepStmt(form, kstk, st) {
       } else {
         return xaAirRtStep([sym("stmt"), cons(sym("progn"), branch)], kstk, st);
       }
+    } else if (al_equal(hd, "vstore")) {
+      return xaAirRtEvalArgs(sym("vstore"), xaAirRtParseTy(nth(1n, form)), [nth(2n, form), nth(3n, form), nth(4n, form)], true, kstk, st);
+    } else if (al_equal(hd, "vzeroupper")) {
+      return xaAirRtApplyKUnit(kstk, xaAirRtEmit0("v.zeroupper", null, st));
     } else {
       throw new Error(("xa-air-rt: unsupported stmt op " + hd));
     }

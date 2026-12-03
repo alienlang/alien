@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 532 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 533 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -238,6 +238,8 @@ function xaOpIdA(op) {
     return 99n;
   } else if (al_equal(op, "addss-xx")) {
     return 118n;
+  } else if (al_equal(op, "addps-xx")) {
+    return 169n;
   } else {
     return xaOpIdBad(op);
   }
@@ -346,6 +348,8 @@ function xaOpIdM2(op) {
     return 115n;
   } else if (al_equal(op, "mulss-xx")) {
     return 119n;
+  } else if (al_equal(op, "mulps-xx")) {
+    return 170n;
   } else if (al_equal(op, "movsxd-rx32")) {
     return 120n;
   } else if (al_equal(op, "mov-rm32")) {
@@ -404,6 +408,8 @@ function xaOpIdP(op) {
     return 156n;
   } else if (al_equal(op, "palignr-xxi")) {
     return 157n;
+  } else if (al_equal(op, "pxor-xx")) {
+    return 168n;
   } else {
     return xaOpIdBad(op);
   }
@@ -510,6 +516,26 @@ function xaOpIdV2(op) {
     return 133n;
   } else if (al_equal(op, "vcvtps2pd-ym")) {
     return 134n;
+  } else if (al_equal(op, "vmovapd-yy")) {
+    return 164n;
+  } else if (al_equal(op, "vbroadcastsd-yx")) {
+    return 165n;
+  } else if (al_equal(op, "vbroadcastss-yx")) {
+    return 166n;
+  } else if (al_equal(op, "vcvtps2pd-yx")) {
+    return 167n;
+  } else if (al_equal(op, "vpmovsxdq-ym")) {
+    return 171n;
+  } else if (al_equal(op, "vpaddq-yyy")) {
+    return 172n;
+  } else if (al_equal(op, "vpmovsxdq-yx")) {
+    return 173n;
+  } else if (al_equal(op, "vpor-yyy")) {
+    return 174n;
+  } else if (al_equal(op, "vfmadd213pd-yyy")) {
+    return 175n;
+  } else if (al_equal(op, "vfmadd213ps-yyy")) {
+    return 176n;
   } else {
     return xaOpIdBad(op);
   }
@@ -4455,6 +4481,19 @@ function xaPeepOpModifiesRegP(ins, reg) {
     case 134n:
     case 161n:
     case 162n:
+    case 164n:
+    case 165n:
+    case 166n:
+    case 167n:
+    case 168n:
+    case 169n:
+    case 170n:
+    case 171n:
+    case 172n:
+    case 173n:
+    case 174n:
+    case 175n:
+    case 176n:
     {
       return null;
     }
@@ -5031,6 +5070,7 @@ function xaGcdMemop(ins) {
     case 126n:
     case 127n:
     case 134n:
+    case 171n:
     {
       return [nth(2n, ins), nth(3n, ins), (() => {
   switch (op) {
@@ -5043,6 +5083,7 @@ function xaGcdMemop(ins) {
     case 81n:
     case 97n:
     case 134n:
+    case 171n:
     {
       return 16n;
     }
@@ -5330,6 +5371,19 @@ function xaGcdRegpos(op) {
     case 160n:
     case 161n:
     case 162n:
+    case 164n:
+    case 165n:
+    case 166n:
+    case 167n:
+    case 168n:
+    case 169n:
+    case 170n:
+    case 171n:
+    case 172n:
+    case 173n:
+    case 174n:
+    case 175n:
+    case 176n:
     {
       return null;
     }
@@ -6875,6 +6929,58 @@ function xaGasInst(ins) {
     {
       return xaCat5("  xor ", xaReg32Name(nth(1n, ins)), ", ", xaReg32Name(nth(2n, ins)), "\n");
     }
+    case 164n:
+    {
+      return xaCat5("  vmovapd ", xaYmmName(nth(1n, ins)), ", ", xaYmmName(nth(2n, ins)), "\n");
+    }
+    case 165n:
+    {
+      return xaCat5("  vbroadcastsd ", xaYmmName(nth(1n, ins)), ", ", xaXmmName(nth(2n, ins)), "\n");
+    }
+    case 166n:
+    {
+      return xaCat5("  vbroadcastss ", xaYmmName(nth(1n, ins)), ", ", xaXmmName(nth(2n, ins)), "\n");
+    }
+    case 167n:
+    {
+      return xaCat5("  vcvtps2pd ", xaYmmName(nth(1n, ins)), ", ", xaXmmName(nth(2n, ins)), "\n");
+    }
+    case 168n:
+    {
+      return xaGasXx("  pxor ", nth(1n, ins), nth(2n, ins));
+    }
+    case 169n:
+    {
+      return xaGasXx("  addps ", nth(1n, ins), nth(2n, ins));
+    }
+    case 170n:
+    {
+      return xaGasXx("  mulps ", nth(1n, ins), nth(2n, ins));
+    }
+    case 171n:
+    {
+      return xaGasYm("  vpmovsxdq ", "xmmword ptr ", nth(1n, ins), nth(2n, ins), nth(3n, ins));
+    }
+    case 172n:
+    {
+      return xaGasYyy("  vpaddq ", nth(1n, ins), nth(2n, ins), nth(3n, ins));
+    }
+    case 173n:
+    {
+      return xaCat5("  vpmovsxdq ", xaYmmName(nth(1n, ins)), ", ", xaXmmName(nth(2n, ins)), "\n");
+    }
+    case 174n:
+    {
+      return xaGasYyy("  vpor ", nth(1n, ins), nth(2n, ins), nth(3n, ins));
+    }
+    case 175n:
+    {
+      return xaGasYyy("  vfmadd213pd ", nth(1n, ins), nth(2n, ins), nth(3n, ins));
+    }
+    case 176n:
+    {
+      return xaGasYyy("  vfmadd213ps ", nth(1n, ins), nth(2n, ins), nth(3n, ins));
+    }
     default:
     {
       return xaGasAluLine(("  " + xaGasAluOp(op)), xaRegName(nth(1n, ins)), xaRegName(nth(2n, ins)));
@@ -7431,6 +7537,39 @@ function xaInstSize(ins, pos) {
       } else {
         return 4n;
       }
+    }
+    case 164n:
+    case 165n:
+    case 166n:
+    case 167n:
+    case 172n:
+    case 173n:
+    case 174n:
+    case 175n:
+    case 176n:
+    {
+      return 5n;
+    }
+    case 168n:
+    {
+      if (((nth(1n, ins) >= 8n) || (nth(2n, ins) >= 8n))) {
+        return 5n;
+      } else {
+        return 4n;
+      }
+    }
+    case 169n:
+    case 170n:
+    {
+      if (((nth(1n, ins) >= 8n) || (nth(2n, ins) >= 8n))) {
+        return 4n;
+      } else {
+        return 3n;
+      }
+    }
+    case 171n:
+    {
+      return al_wrap((4n + xaMemTailLen(nth(2n, ins), nth(3n, ins))));
     }
     case 155n:
     case 156n:
@@ -8315,6 +8454,58 @@ function xaEncInstRaw(ins, vaddr, lbls, acc) {
     {
       return xaEncXorrr32Raw(nth(1n, ins), nth(2n, ins), acc);
     }
+    case 164n:
+    {
+      return xaEncVexYyPpRaw(1n, 1n, 40n, nth(1n, ins), nth(2n, ins), acc);
+    }
+    case 165n:
+    {
+      return xaEncVexYyPpRaw(2n, 1n, 25n, nth(1n, ins), nth(2n, ins), acc);
+    }
+    case 166n:
+    {
+      return xaEncVexYyPpRaw(2n, 1n, 24n, nth(1n, ins), nth(2n, ins), acc);
+    }
+    case 167n:
+    {
+      return xaEncVexYyPpRaw(1n, 0n, 90n, nth(1n, ins), nth(2n, ins), acc);
+    }
+    case 168n:
+    {
+      return xaEncXxRaw(102n, 239n, nth(1n, ins), nth(2n, ins), acc);
+    }
+    case 169n:
+    {
+      return xaEnc0fXxRaw(88n, nth(1n, ins), nth(2n, ins), acc);
+    }
+    case 170n:
+    {
+      return xaEnc0fXxRaw(89n, nth(1n, ins), nth(2n, ins), acc);
+    }
+    case 171n:
+    {
+      return xaEncVexYmemPpRaw(2n, 1n, 37n, nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
+    }
+    case 172n:
+    {
+      return xaEncVexYyyPpRaw(1n, 1n, 0n, 212n, nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
+    }
+    case 173n:
+    {
+      return xaEncVexYyPpRaw(2n, 1n, 37n, nth(1n, ins), nth(2n, ins), acc);
+    }
+    case 174n:
+    {
+      return xaEncVexYyyPpRaw(1n, 1n, 0n, 235n, nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
+    }
+    case 175n:
+    {
+      return xaEncVexYyyRaw(2n, 1n, 168n, nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
+    }
+    case 176n:
+    {
+      return xaEncVexYyyPpRaw(2n, 1n, 0n, 168n, nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
+    }
     default:
     {
       return xaEncUnaryRaw(op, nth(1n, ins), acc);
@@ -8644,6 +8835,20 @@ function xaEnc0f38XxRaw(opc3, xdst, xsrc, acc) {
     return cons(xaPk5(xaRex(0n, dhi, 0n, shi), 15n, 56n, opc3, mrm), acc);
   } else {
     return cons(xaPk4(15n, 56n, opc3, mrm), acc);
+  }
+}
+
+/** Encode unprefixed 2-byte 0x0F XMM-to-XMM packed-single SSE ops ([REX] 0x0F opc2 ModRM: addps/mulps). */
+function xaEnc0fXxRaw(opc2, xdst, xsrc, acc) {
+  const d = xaChkReg16(xdst, "0f-xx");
+  const s = xaChkReg16(xsrc, "0f-xx");
+  const dhi = xaRegHi(d);
+  const shi = xaRegHi(s);
+  const mrm = xaModrm(3n, xaRegLo(d), xaRegLo(s));
+  if (((dhi === 1n) || (shi === 1n))) {
+    return cons(xaPk4(xaRex(0n, dhi, 0n, shi), 15n, opc2, mrm), acc);
+  } else {
+    return cons(xaPk3(15n, opc2, mrm), acc);
   }
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 494 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 495 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1303,7 +1303,11 @@ function xaAirOpInfoL(op) {
   }
 }
 
-/** Operation metadata table for AIR-L SIMD vector ops (v.*). */
+/**
+ * Operation metadata table for AIR-L SIMD vector ops (v.*). `v.widen` widens the low lanes of a vector to
+ * double-width lanes (f32 -> f64 exactly, i32 -> i64 sign-extended); `v.or` is the lane-wise bitwise OR; `v.extract` reads lane k (scalar type) or the k-th narrower sub-vector (vector type);
+ * `v.zeroupper` marks the end of a 256-bit region (x86-64 `vzeroupper`, a no-op elsewhere).
+ */
 function xaAirOpInfoV(op) {
   if (al_equal(op, "v.load")) {
     return ["l", "op", 3n, 3n, 1n, 16n];
@@ -1312,6 +1316,8 @@ function xaAirOpInfoV(op) {
   } else if (al_equal(op, "v.add")) {
     return ["l", "op", 2n, 2n, 0n, 0n];
   } else if (al_equal(op, "v.mul")) {
+    return ["l", "op", 2n, 2n, 0n, 0n];
+  } else if (al_equal(op, "v.or")) {
     return ["l", "op", 2n, 2n, 0n, 0n];
   } else if (al_equal(op, "v.fma")) {
     return ["l", "op", 3n, 3n, 0n, 0n];
@@ -1323,6 +1329,12 @@ function xaAirOpInfoV(op) {
     return ["l", "op", 1n, 2n, 0n, 0n];
   } else if (al_equal(op, "v.reduce")) {
     return ["l", "op", 1n, 3n, 0n, 0n];
+  } else if (al_equal(op, "v.widen")) {
+    return ["l", "op", 1n, 2n, 0n, 0n];
+  } else if (al_equal(op, "v.extract")) {
+    return ["l", "op", 3n, 3n, 0n, 0n];
+  } else if (al_equal(op, "v.zeroupper")) {
+    return ["l", "op", 0n, 0n, 128n, 0n];
   } else {
     return null;
   }
@@ -2273,7 +2285,7 @@ function xaAirParseTcArgs(op, a0, rest, n) {
 
 /** Identifies conversion and broadcast ops that accept an optional leading target-type argument. */
 function xaAirParseOptWidthOpP(op) {
-  return (al_equal(op, "l.zext") || (al_equal(op, "l.sext") || (al_equal(op, "l.trunc") || (al_equal(op, "l.bitcast") || (al_equal(op, "v.broadcast") || al_equal(op, "v.movemask"))))));
+  return (al_equal(op, "l.zext") || (al_equal(op, "l.sext") || (al_equal(op, "l.trunc") || (al_equal(op, "l.bitcast") || (al_equal(op, "v.broadcast") || (al_equal(op, "v.movemask") || (al_equal(op, "v.widen") || al_equal(op, "v.extract"))))))));
 }
 
 /** Dispatches op-specific argument parsing so bare types, symbols, kinds, facts, and h.case arms normalize cleanly. */
@@ -4175,6 +4187,14 @@ function xaAirVVecTypeP(ty) {
   return (pairp(ty) && (al_equal(head(ty), sym("vec")) && (pairp(tail(ty)) && pairp(tail(tail(ty))))));
 }
 
+/** Whether a `v.extract` sub-vector result is 4, 8 or 16 bytes (the part sizes both backends move as one unit). */
+function xaAirVExtractPartBytesOkP(vty) {
+  const ety = String(nth(1n, vty));
+  const eb = ((al_equal(ety, "i8") || al_equal(ety, "u8")) ? 1n : (al_equal(ety, "i16") ? 2n : ((al_equal(ety, "i32") || al_equal(ety, "f32")) ? 4n : 8n)));
+  const nb = (eb * nth(2n, vty));
+  return (al_bool((nb === 4n)) || (al_bool((nb === 8n)) || al_bool((nb === 16n))));
+}
+
 /** Tests whether a type belongs to the FP/SIMD register class (scalar float or vector). */
 function xaAirVFpTypeP(ty) {
   return al_or(xaAirVFloatTypeP(ty), () => xaAirVVecTypeP(ty));
@@ -5611,18 +5631,63 @@ function xaAirVCheckInstTyping(inst, valtbl, blocks, dataMap, fnMap, privP, fnNa
     } else {
       return xaAirVPushErr(e3, fnName, blkName, src, "v.store value must be vec matching imm-type");
     }
-  } else if ((al_equal(opstr, "v.add") || al_equal(opstr, "v.mul") || al_equal(opstr, "v.fma") || al_equal(opstr, "v.cmpeq"))) {
+  } else if ((al_equal(opstr, "v.add") || al_equal(opstr, "v.mul") || al_equal(opstr, "v.fma") || al_equal(opstr, "v.cmpeq") || al_equal(opstr, "v.or"))) {
     const e1 = (((ndsts === 1n) && al_truthy(xaAirVVecTypeP(d0ty))) ? errs : xaAirVPushErr(errs, fnName, blkName, src, (opstr + " must produce vec dst")));
     return xaAirVCheckAllArgsType(args, d0ty, valtbl, fnName, blkName, src, opstr, e1);
   } else if (al_equal(opstr, "v.broadcast")) {
     const hasTy = (pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-type")));
     const srcOp = (al_truthy(hasTy) ? (pairp(tail(args)) ? nth(1n, args) : null) : head(args));
     const sty = xaAirVOpType(srcOp, valtbl);
+    const ety = (al_truthy(xaAirVVecTypeP(d0ty)) ? nth(1n, d0ty) : null);
     const e1 = (((ndsts === 1n) && al_truthy(xaAirVVecTypeP(d0ty))) ? errs : xaAirVPushErr(errs, fnName, blkName, src, "v.broadcast must produce vec dst"));
-    if ((al_truthy(xaAirVVecTypeP(d0ty)) && (!(sty === null)) && al_truthy(xaAirTypeEqP(sty, nth(1n, d0ty))))) {
+    if (((!(ety === null)) && (!(sty === null)) && (al_truthy(xaAirTypeEqP(sty, ety)) || (al_truthy(xaAirVTypeIsP(sty, "i64")) && (al_equal(ety, "i8") || al_equal(ety, "i16") || al_equal(ety, "i32"))) || (al_equal(ety, "f32") && al_eq(xaAirVOpTag(srcOp), sym("imm-f")))))) {
       return e1;
     } else {
       return xaAirVPushErr(e1, fnName, blkName, src, "v.broadcast arg must match vec element type");
+    }
+  } else if (al_equal(opstr, "v.widen")) {
+    const hasTy = (pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-type")));
+    const mty = (al_truthy(hasTy) ? xaAirVOpArg1(head(args)) : null);
+    const rem = (al_truthy(hasTy) ? tail(args) : args);
+    const srcOp = (pairp(rem) ? head(rem) : null);
+    const sty = xaAirVOpType(srcOp, valtbl);
+    const pairOk = (al_truthy(xaAirVVecTypeP(sty)) ? (al_truthy(xaAirVVecTypeP(d0ty)) ? (((al_equal(nth(1n, sty), "f32") && al_equal(nth(1n, d0ty), "f64")) || (al_equal(nth(1n, sty), "i32") && al_equal(nth(1n, d0ty), "i64"))) && al_bool((nth(2n, sty) >= nth(2n, d0ty)))) : null) : null);
+    const e0 = ((pairp(rem) && (tail(rem) === null)) ? errs : xaAirVPushErr(errs, fnName, blkName, src, "v.widen expects exactly 1 vector operand"));
+    const e1 = ((ndsts === 1n) ? e0 : xaAirVPushErr(e0, fnName, blkName, src, "v.widen must produce one vec dst"));
+    const e2 = (((mty === null) || (d0ty === null) || al_truthy(xaAirTypeEqP(d0ty, mty))) ? e1 : xaAirVPushErr(e1, fnName, blkName, src, "v.widen dst mismatches imm-type"));
+    if (al_truthy(pairOk)) {
+      return e2;
+    } else {
+      return xaAirVPushErr(e2, fnName, blkName, src, "v.widen needs (vec f32 M)->(vec f64 N) or (vec i32 M)->(vec i64 N), M >= N");
+    }
+  } else if (al_equal(opstr, "v.extract")) {
+    const hasTy = (pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-type")));
+    const mty = (al_truthy(hasTy) ? xaAirVOpArg1(head(args)) : null);
+    const rem = (al_truthy(hasTy) ? tail(args) : args);
+    const srcOp = (pairp(rem) ? head(rem) : null);
+    const kOp = ((pairp(rem) && pairp(tail(rem))) ? nth(1n, rem) : null);
+    const sty = xaAirVOpType(srcOp, valtbl);
+    const k = (((!(kOp === null)) && al_eq(xaAirVOpTag(kOp), sym("imm-i"))) ? xaAirVOpArg1(kOp) : -1n);
+    const e0 = ((al_truthy(hasTy) && (ndsts === 1n) && (!(d0ty === null)) && al_truthy(xaAirTypeEqP(d0ty, mty))) ? errs : xaAirVPushErr(errs, fnName, blkName, src, "v.extract needs one dst of its imm-type"));
+    const e1 = ((pairp(rem) && pairp(tail(rem)) && (tail(tail(rem)) === null) && (k >= 0n)) ? e0 : xaAirVPushErr(e0, fnName, blkName, src, "v.extract expects a vector and an immediate index"));
+    if ((!al_truthy(xaAirVVecTypeP(sty)))) {
+      return xaAirVPushErr(e1, fnName, blkName, src, "v.extract arg must be vec");
+    } else if (al_truthy(xaAirVVecTypeP(d0ty))) {
+      if ((al_equal(nth(1n, d0ty), nth(1n, sty)) && (al_wrap((nth(2n, d0ty) * al_wrap((k + 1n)))) <= nth(2n, sty)) && al_truthy(xaAirVExtractPartBytesOkP(d0ty)))) {
+        return e1;
+      } else {
+        return xaAirVPushErr(e1, fnName, blkName, src, "v.extract sub-vector out of range, element mismatch, or not 4, 8 or 16 bytes");
+      }
+    } else if (((!(d0ty === null)) && al_truthy(xaAirTypeEqP(d0ty, nth(1n, sty))) && (k < nth(2n, sty)))) {
+      return e1;
+    } else {
+      return xaAirVPushErr(e1, fnName, blkName, src, "v.extract lane out of range or element mismatch");
+    }
+  } else if (al_equal(opstr, "v.zeroupper")) {
+    if (((ndsts === 0n) && (args === null))) {
+      return errs;
+    } else {
+      return xaAirVPushErr(errs, fnName, blkName, src, "v.zeroupper takes no operands and no dsts");
     }
   } else if (al_equal(opstr, "v.movemask")) {
     const hasTy = (pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-type")));

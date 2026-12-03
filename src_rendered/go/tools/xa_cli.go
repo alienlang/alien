@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 411 fns, 0 structs | 168 effectful]
+// [Alien pure view (go) | 433 fns, 0 structs | 169 effectful]
 // effects: sys-exec=60, io=3
 package alien
 
@@ -5527,7 +5527,7 @@ func xacApplyImpTypes(f struct{ Head any; Tail any }, curMod any, tmap XacStrInt
 	}
 }
 
-// Collect struct/data type arities and imported type bindings across top-level and module forms.
+// Collect struct/data/type-alias arities and imported type bindings across top-level and module forms.
 func xacCollectTdeclsLoop(forms []any, curMod any, tmap XacStrIntMap, mexps XacOpts, mtyps XacModTypeMap) XacStrIntMap {
 	if (forms == nil) {
 		return tmap
@@ -5542,7 +5542,7 @@ func xacCollectTdeclsLoop(forms []any, curMod any, tmap XacStrIntMap, mexps XacO
 				mname := stringDowncase(alStr(alHead(alTail(f))))
 				inTmap := xacCollectTdeclsLoop(alTail(alTail(f)), mname, tmap, mexps, mtyps)
 				return xacCollectTdeclsLoop(rem, curMod, inTmap, mexps, mtyps)
-			} else if ((alEqual(hn, "struct") || alEqual(hn, "defstruct") || alEqual(hn, "data")) && pairp(alTail(f))) {
+			} else if ((alEqual(hn, "struct") || alEqual(hn, "defstruct") || alEqual(hn, "data") || alEqual(hn, "type")) && pairp(alTail(f))) {
 				nm := xacTypeHdrName(alHead(alTail(f)))
 				if (nm == nil) {
 					return xacCollectTdeclsLoop(rem, curMod, tmap, mexps, mtyps)
@@ -5608,7 +5608,7 @@ func xacTypeExprP(expr any, tmap XacStrIntMap) bool {
 		args := alTail(expr)
 		s := xacUnbangStr(hd)
 		n := xacProperListLenLoop(args, 0)
-		if (alEqual(s, "list") || alEqual(s, "vec")) {
+		if (alEqual(s, "list") || alEqual(s, "vec") || alEqual(s, "pvec")) {
 			return alAnd((n == 1), func() any { return xacTypeExprP(alHead(args), tmap) })
 		} else if (alEqual(s, "map") || alEqual(s, "pair")) {
 			return alAnd((n == 2), func() any { return xacTypeExprListP(args, tmap) })
@@ -5628,20 +5628,89 @@ func xacTypeExprP(expr any, tmap XacStrIntMap) bool {
 	}
 }
 
-// Detect whether a function's return type carries a refinement predicate rather than a plain parameterized type.
-func xacRetHasRefinementP(rawret any, tmap XacStrIntMap) bool {
-	if (pairp(rawret) && (xacProperListLenLoop(rawret, 0) == 2)) {
-		p0 := alHead(alTail(rawret))
-		if alEq(p0, alSym("result")) {
-			return true
-		} else if ((!pairp(p0)) || alTruthy(xacTypeExprP(rawret, tmap))) {
-			return nil
+// Explicit-stack mirror of the compiler's xa-ret-mentions-result-loop: true when an unquoted `result`
+// symbol occurs anywhere in a form, call heads included (skips quote and __xa_vec_lit subforms).
+func xacRetMentionsResultLoop(stk []any) bool {
+	if (stk == nil) {
+		return nil
+	} else {
+		e := alHead(stk)
+		rem := alTail(stk)
+		if symbolp(e) {
+			if alEqual(stringDowncase(alStr(e)), "result") {
+				return true
+			} else {
+				return xacRetMentionsResultLoop(rem)
+			}
+		} else if pairp(e) {
+			hd := alHead(e)
+			if (symbolp(hd) && (alEqual(stringDowncase(alStr(hd)), "quote") || alEqual(alStr(hd), "__xa_vec_lit"))) {
+				return xacRetMentionsResultLoop(rem)
+			} else {
+				return xacRetMentionsResultLoop(alCons(alHead(e), alCons(alTail(e), rem)))
+			}
 		} else {
+			return xacRetMentionsResultLoop(rem)
+		}
+	}
+}
+
+// Mirror of the compiler's xa-ret-pred-head-p: does a return spec's second item start with a refinement predicate?
+func xacRetPredHeadP(p0 any) bool {
+	return alAnd(pairp(p0), func() any { return alAnd(symbolp(alHead(p0)), func() any { return func() any {
+	s := stringDowncase(alStr(alHead(p0)))
+	return (alEqual(s, "=") || alEqual(s, "<") || alEqual(s, ">") || alEqual(s, "<=") || alEqual(s, ">=") || alEqual(s, "fx=") || alEqual(s, "fx<") || alEqual(s, "fx>") || alEqual(s, "fx<=") || alEqual(s, "fx>=") || alEqual(s, "f64=") || alEqual(s, "f64<") || alEqual(s, "f64>") || alEqual(s, "and") || alEqual(s, "or") || alEqual(s, "not") || alEqual(s, "eq") || alEqual(s, "equal") || alEqual(s, "null") || alEqual(s, "pairp") || alEqual(s, "vecp") || alEqual(s, "pvecp") || alEqual(s, "mapp") || alEqual(s, "numberp") || alEqual(s, "stringp") || alEqual(s, "symbolp"))
+}() }) })
+}
+
+// Mirror the compiler's return splitter (xa-split-ret-refinement-tp): is a 2-element return spec `(T0 P0)` a
+// refinement (runtime ensures P0)? Keeps the anti-skip contract count >= the contracts the compiler emits.
+func xacRetHasRefinementP(rawret any, tmap XacStrIntMap, resIsTp bool) bool {
+	if (pairp(rawret) && (xacProperListLenLoop(rawret, 0) == 2)) {
+		t0 := alHead(rawret)
+		p0 := alHead(alTail(rawret))
+		ment := alAnd((!alTruthy(resIsTp)), func() any { return xacRetMentionsResultLoop([]any{p0}) })
+		if (!pairp(p0)) {
+			return nil
+		} else if (!symbolp(t0)) {
 			return true
+		} else {
+			ts := stringDowncase(alStr(t0))
+			ar := alMapGetOr(tmap, ts, -1)
+			if (alEqual(ts, "values") || alEqual(ts, "fn") || alEqual(ts, "struct")) {
+				return nil
+			} else if (ar > 0) {
+				return ment
+			} else if (alEqual(ts, "list") || alEqual(ts, "vec") || alEqual(ts, "pvec") || alEqual(ts, "!vec")) {
+				return alOr(ment, func() any { return xacRetPredHeadP(p0) })
+			} else {
+				return true
+			}
 		}
 	} else {
 		return nil
 	}
+}
+
+// Return true when a function header's type-parameter list declares a parameter named `result` (case-insensitive).
+func xacHdrResultTparamP(hdr any) bool {
+	return alAnd(pairp(hdr), func() any { return xacSymListHasResultP(alTail(hdr)) })
+}
+
+// Scan a (possibly improper) list for a symbol spelled `result` in any letter case.
+func xacSymListHasResultP(xs any) bool {
+	if (!pairp(xs)) {
+		return nil
+	} else if (symbolp(alHead(xs)) && alEqual(stringDowncase(alStr(alHead(xs))), "result")) {
+		return true
+	} else {
+		return xacSymListHasResultP(alTail(xs))
+	}
+}
+
+// Accept a plain `name` or polymorphic `(name tp ...)` function header (the compiler emits contracts for both).
+func xacDefHeaderP(hdr any) bool {
+	return (symbolp(hdr) || (pairp(hdr) && symbolp(alHead(hdr))))
 }
 
 // Scan leading requires/ensures/decreases contract clauses to check if any non-empty ensures clause is present.
@@ -5660,14 +5729,15 @@ func xacSplitContractsHasEnsP(forms any, hasEns bool) bool {
 	}
 }
 
-// Determine whether a top-level function definition declares a return refinement or ensures postcondition.
+// Determine whether a top-level function definition (plain or polymorphic header) declares a return refinement or ensures postcondition.
 func xacDefunHasEnsuresWith(f any, tmap XacStrIntMap) bool {
-	if (pairp(f) && (alEq(alHead(f), alSym("defun")) || alEq(alHead(f), alSym("defun-local")) || alEq(alHead(f), alSym("def")) || alEq(alHead(f), alSym("def-"))) && (xacProperListLenLoop(f, 0) >= 4) && symbolp(alHead(alTail(f)))) {
+	if (pairp(f) && (alEq(alHead(f), alSym("defun")) || alEq(alHead(f), alSym("defun-local")) || alEq(alHead(f), alSym("def")) || alEq(alHead(f), alSym("def-"))) && (xacProperListLenLoop(f, 0) >= 4) && alTruthy(xacDefHeaderP(alHead(alTail(f))))) {
 		after := alTail(alTail(alTail(f)))
+		resTp := xacHdrResultTparamP(alHead(alTail(f)))
 		if (pairp(after) && alTruthy(xacArrowSymP(alHead(after)))) {
 			if (xacProperListLenLoop(after, 0) >= 3) {
 				rawret := alHead(alTail(after))
-				if alTruthy(xacRetHasRefinementP(rawret, tmap)) {
+				if alTruthy(xacRetHasRefinementP(rawret, tmap, resTp)) {
 					return true
 				} else {
 					return xacSplitContractsHasEnsP(xacSkipCapSpec(alTail(alTail(after))), nil)
@@ -5710,7 +5780,7 @@ func xacCountContractsLoop(forms []any, acc int64, curMod any, baseTmap XacStrIn
 	}
 }
 
-// Collect all declared struct/data type arities and per-module type sets across a parsed program.
+// Collect all declared struct/data/type-alias arities and per-module type sets across a parsed program.
 func xacCollectModTdeclsState(forms []any, curMod any, tmap XacStrIntMap, mtyps XacModTypeMap) struct{ Head XacStrIntMap; Tail XacModTypeMap } {
 	if (forms == nil) {
 		return alCons(tmap, mtyps)
@@ -5725,7 +5795,7 @@ func xacCollectModTdeclsState(forms []any, curMod any, tmap XacStrIntMap, mtyps 
 				mname := stringDowncase(alStr(alHead(alTail(f))))
 				sub := xacCollectModTdeclsState(alTail(alTail(f)), mname, tmap, mtyps)
 				return xacCollectModTdeclsState(rem, curMod, alHead(sub), alTail(sub))
-			} else if ((alEqual(hn, "struct") || alEqual(hn, "defstruct") || alEqual(hn, "data")) && pairp(alTail(f))) {
+			} else if ((alEqual(hn, "struct") || alEqual(hn, "defstruct") || alEqual(hn, "data") || alEqual(hn, "type")) && pairp(alTail(f))) {
 				nm := xacTypeHdrName(alHead(alTail(f)))
 				if (nm == nil) {
 					return xacCollectModTdeclsState(rem, curMod, tmap, mtyps)
@@ -5781,17 +5851,18 @@ func xacSplitContractsHasAnyP(forms any, hasC bool) bool {
 	}
 }
 
-// Determine whether a function definition carries any parameter/return refinement or contract clause.
+// Determine whether a function definition (plain or polymorphic header) carries any parameter/return refinement or contract clause.
 func xacDefunHasAnyContractWith(f any, tmap XacStrIntMap) bool {
-	if (pairp(f) && (alEq(alHead(f), alSym("defun")) || alEq(alHead(f), alSym("defun-local")) || alEq(alHead(f), alSym("def")) || alEq(alHead(f), alSym("def-"))) && (xacProperListLenLoop(f, 0) >= 4) && symbolp(alHead(alTail(f)))) {
+	if (pairp(f) && (alEq(alHead(f), alSym("defun")) || alEq(alHead(f), alSym("defun-local")) || alEq(alHead(f), alSym("def")) || alEq(alHead(f), alSym("def-"))) && (xacProperListLenLoop(f, 0) >= 4) && alTruthy(xacDefHeaderP(alHead(alTail(f))))) {
 		params := nth(2, f)
 		after := alTail(alTail(alTail(f)))
+		resTp := xacHdrResultTparamP(alHead(alTail(f)))
 		if alTruthy(xacParamsHaveRefinementP(params)) {
 			return true
 		} else if (pairp(after) && alTruthy(xacArrowSymP(alHead(after)))) {
 			if (xacProperListLenLoop(after, 0) >= 3) {
 				rawret := alHead(alTail(after))
-				if alTruthy(xacRetHasRefinementP(rawret, tmap)) {
+				if alTruthy(xacRetHasRefinementP(rawret, tmap, resTp)) {
 					return true
 				} else {
 					return xacSplitContractsHasAnyP(xacSkipCapSpec(alTail(alTail(after))), nil)
@@ -5851,6 +5922,223 @@ func xacVerifyProjectForms(forms []any, acc []any, laws int64, seen XacSymSet) X
 			return xacVerifyProjectForms(rem, alCons(f, acc), laws, seen)
 		}
 	}
+}
+
+// Lowercased base name of a symbol after its last '/' module qualifier.
+func xacSymBaseName(s any) string {
+	low := stringDowncase(alStr(s))
+	i := xacLastSlashIdx(low, 0, -1)
+	if (i < 0) {
+		return low
+	} else {
+		return alSub(low, alWrap((i + 1)), alLen(low))
+	}
+}
+
+// Push every element of a vector literal onto an explicit scan stack.
+func xacPushVecElems(v any, i int64, stk []any) []any {
+	if (i < 0) {
+		return stk
+	} else {
+		return xacPushVecElems(v, alWrap((i - 1)), alCons(alAt(v, i), stk))
+	}
+}
+
+// Add the base name of every symbol occurring in a form (quoted data included, conservatively) to a set.
+func xacPruneScanSyms(stk []any, acc XacStrSet) XacStrSet {
+	if (stk == nil) {
+		return acc
+	} else {
+		e := alHead(stk)
+		rem := alTail(stk)
+		if symbolp(e) {
+			return xacPruneScanSyms(rem, alPut(acc, xacSymBaseName(e), true))
+		} else if pairp(e) {
+			return xacPruneScanSyms(alCons(alHead(e), alCons(alTail(e), rem)), acc)
+		} else if vecp(e) {
+			return xacPruneScanSyms(xacPushVecElems(e, alWrap((alLen(e) - 1)), rem), acc)
+		} else {
+			return xacPruneScanSyms(rem, acc)
+		}
+	}
+}
+
+// Base name of a def/def-/defun/defun-local form's (plain or polymorphic) header, or nil for other forms.
+func xacPruneDefName(f any) any {
+	if (pairp(f) && (alEq(alHead(f), alSym("def")) || alEq(alHead(f), alSym("def-")) || alEq(alHead(f), alSym("defun")) || alEq(alHead(f), alSym("defun-local"))) && (xacProperListLenLoop(f, 0) >= 4)) {
+		hdr := alHead(alTail(f))
+		if symbolp(hdr) {
+			return xacSymBaseName(hdr)
+		} else if (pairp(hdr) && symbolp(alHead(hdr))) {
+			return xacSymBaseName(alHead(hdr))
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Conservative syntactic test: could a def carry any contract (3-element param, 2-element return spec
+// with a compound second item, or a requires/ensures/decreases clause)? Such defs are never pruned.
+func xacPruneMaybeContractP(f any) bool {
+	after := alTail(alTail(alTail(f)))
+	return alOr(xacParamsHaveRefinementP(nth(2, f)), func() any { return alOr(alAnd(pairp(after), func() any { return alAnd(xacArrowSymP(alHead(after)), func() any { return alAnd(pairp(alTail(after)), func() any { return func() any {
+	rr := alHead(alTail(after))
+	return (pairp(rr) && (xacProperListLenLoop(rr, 0) == 2) && pairp(alHead(alTail(rr))))
+}() }) }) }), func() any { return xacSplitContractsHasAnyP(xacSkipCapSpec(func() any { if (pairp(after) && alTruthy(xacArrowSymP(alHead(after))) && pairp(alTail(after))) { return alTail(alTail(after)) }; return after }()), nil) }) })
+}
+
+// Is a module-body form a prunable candidate (a contract-free def)?
+func xacPruneCandidateP(f any) bool {
+	return ((!(xacPruneDefName(f) == nil)) && (!alTruthy(xacPruneMaybeContractP(f))))
+}
+
+// Split top-level forms into (candidates . roots): candidates are contract-free defs directly inside
+// (module ...) forms; roots are every other form (module export lists excluded).
+func xacPruneSplitLoop(forms []any, cands []any, roots []any) struct{ Head []any; Tail []any } {
+	if (forms == nil) {
+		return alCons(cands, roots)
+	} else {
+		f := alHead(forms)
+		if (pairp(f) && alEq(alHead(f), alSym("module")) && pairp(alTail(f))) {
+			sub := xacPruneSplitBody(alTail(alTail(f)), cands, roots)
+			return xacPruneSplitLoop(alTail(forms), alHead(sub), alTail(sub))
+		} else {
+			return xacPruneSplitLoop(alTail(forms), cands, alCons(f, roots))
+		}
+	}
+}
+
+// Classify the forms of one module body for xac-prune-split-loop.
+func xacPruneSplitBody(body any, cands []any, roots []any) struct{ Head []any; Tail []any } {
+	if (!pairp(body)) {
+		return alCons(cands, roots)
+	} else if alTruthy(xacPruneCandidateP(alHead(body))) {
+		return xacPruneSplitBody(alTail(body), alCons(alHead(body), cands), roots)
+	} else if (pairp(alHead(body)) && alEq(alHead(alHead(body)), alSym("export"))) {
+		return xacPruneSplitBody(alTail(body), cands, roots)
+	} else {
+		return xacPruneSplitBody(alTail(body), cands, alCons(alHead(body), roots))
+	}
+}
+
+// One pass of the reachability fixpoint over indexed candidates: keep (and scan) every candidate whose base
+// name is referenced. Returns (changed kept-ids names).
+func xacPrunePass(cands []any, idx int64, keptIds map[int64]bool, names XacStrSet, changed bool) []any {
+	if (cands == nil) {
+		return []any{changed, keptIds, names}
+	} else {
+		f := alHead(cands)
+		nm := xacPruneDefName(f)
+		if (alHas(keptIds, idx) || (!(alHas(names, nm)))) {
+			return xacPrunePass(alTail(cands), alWrap((idx + 1)), keptIds, names, changed)
+		} else {
+			return xacPrunePass(alTail(cands), alWrap((idx + 1)), alPut(keptIds, idx, true), xacPruneScanSyms([]any{f}, names), true)
+		}
+	}
+}
+
+// Iterate xac-prune-pass to a fixpoint; returns the final referenced-name set (kept candidates are exactly
+// those whose base name it contains).
+func xacPruneFix(cands []any, keptIds map[int64]bool, names XacStrSet) XacStrSet {
+	r := xacPrunePass(cands, 0, keptIds, names, nil)
+	if alTruthy(alAt(r, 0)) {
+		return xacPruneFix(cands, alAt(r, 1), alAt(r, 2))
+	} else {
+		return alAt(r, 2)
+	}
+}
+
+// Base names of all candidates (kept or not) for export-list filtering.
+func xacPruneCandNames(cands []any, acc XacStrSet) XacStrSet {
+	if (cands == nil) {
+		return acc
+	} else {
+		return xacPruneCandNames(alTail(cands), alPut(acc, xacPruneDefName(alHead(cands)), true))
+	}
+}
+
+// Drop exported names that only refer to pruned defs.
+func xacPruneExportSyms(xs any, dropped XacStrSet, acc []any) []any {
+	if (!pairp(xs)) {
+		return reverse(acc)
+	} else if (symbolp(alHead(xs)) && alHas(dropped, xacSymBaseName(alHead(xs)))) {
+		return xacPruneExportSyms(alTail(xs), dropped, acc)
+	} else {
+		return xacPruneExportSyms(alTail(xs), dropped, alCons(alHead(xs), acc))
+	}
+}
+
+// Rewrite one module body, dropping pruned candidate defs and their export entries.
+func xacPruneBody(body any, kept XacStrSet, dropped XacStrSet, acc []any) []any {
+	if (!pairp(body)) {
+		return reverse(acc)
+	} else if (alTruthy(xacPruneCandidateP(alHead(body))) && (!(alHas(kept, xacPruneDefName(alHead(body)))))) {
+		return xacPruneBody(alTail(body), kept, dropped, acc)
+	} else if (pairp(alHead(body)) && alEq(alHead(alHead(body)), alSym("export"))) {
+		return xacPruneBody(alTail(body), kept, dropped, alCons(alCons(alSym("export"), xacPruneExportSyms(alTail(alHead(body)), dropped, nil)), acc))
+	} else {
+		return xacPruneBody(alTail(body), kept, dropped, alCons(alHead(body), acc))
+	}
+}
+
+// Rewrite top-level forms with every module body pruned.
+func xacPruneFormsLoop(forms []any, kept XacStrSet, dropped XacStrSet, acc []any) []any {
+	if (forms == nil) {
+		return reverse(acc)
+	} else {
+		f := alHead(forms)
+		return xacPruneFormsLoop(alTail(forms), kept, dropped, alCons(func() any { if (pairp(f) && alEq(alHead(f), alSym("module")) && pairp(alTail(f))) { return alCons(alSym("module"), alCons(alHead(alTail(f)), xacPruneBody(alTail(alTail(f)), kept, dropped, nil))) }; return f }(), acc))
+	}
+}
+
+// Names of pruned (unreachable) candidates that no kept candidate shares a base name with.
+func xacPruneDropped(names []string, kept XacStrSet, acc XacStrSet) XacStrSet {
+	if (names == nil) {
+		return acc
+	} else if alHas(kept, alHead(names)) {
+		return xacPruneDropped(alTail(names), kept, acc)
+	} else {
+		return xacPruneDropped(alTail(names), kept, alPut(acc, alHead(names), true))
+	}
+}
+
+// Prune a parsed program: returns (cons pruned-forms dropped-count).
+func xacPruneVerifyForms(forms []any) struct{ Head []any; Tail int64 } {
+	sp := xacPruneSplitLoop(forms, nil, nil)
+	cands := alHead(sp)
+	names0 := xacPruneScanSyms(alTail(sp), map[any]any{})
+	kept := xacPruneFix(cands, map[any]any{}, names0)
+	dropped := xacPruneDropped(mapKeys(xacPruneCandNames(cands, map[any]any{})), kept, map[any]any{})
+	if (mapKeys(dropped) == nil) {
+		return alCons(forms, 0)
+	} else {
+		return alCons(xacPruneFormsLoop(forms, kept, dropped, nil), alLen(mapKeys(dropped)))
+	}
+}
+
+// Write the pruned extractor input next to `src` (or return `src` unchanged when nothing is pruned),
+// failing closed unless the pruned program round-trips through the reader.
+// !caps: !fs
+func xacPruneVerifyFile(src string, dir string, tag string) XacResult[any] {
+	return xacLetOkWith(e(alCons(nil, alCat("parse error in ", src, ": ", e))), forms(xacParseLisp(readFile(src)))(), func() any {
+	pr := xacPruneVerifyForms(forms)
+	if (alTail(pr) == 0) {
+		return alCons(true, src)
+	} else {
+		text := formatProgram(alHead(pr))
+		dest := xacPathJoin(dir, alCat(tag, "_pruned.aln"))
+		return xacLetOk(roundtrip(xacParseLisp(text))(), func() any {
+	if alEqual(roundtrip, alHead(pr)) {
+		writeFile(dest, text)
+		return alCons(true, dest)
+	} else {
+		return alCons(nil, "pruned verification source changed a kept form")
+	}
+}())
+	}
+}())
 }
 
 // Strip top-level proof law declarations into a verified round-trippable runtime source file for pure compilation.
@@ -6394,12 +6682,13 @@ func xacEmitVerifyOk(opts XacOpts, path string, source string, contracts int64, 
 	}
 }
 
-// Extract source via alien-lean, check forbidden tokens and theorem counts, append #print axioms, and run the Lean 4 kernel.
+// Extract the (module-helper-pruned) source via alien-lean, check forbidden tokens and theorem counts, append #print axioms, and run the Lean 4 kernel.
 // !caps: (!io !fs !exec)
 func xacVerifyLeanKernel(opts XacOpts, fileP string, leanBin string, leanExe string, workSrc string, contractsCnt int64, lawsCnt int64, optThms int64, t0 int64, emitOk bool) int64 {
 	return xacLetOkWith(e(xacErrOpts(opts, "verify", e, 1, t0)), leanDir(xacMktempDir("xa_ver_lean"))(), func() any {
 	tmpLean := xacPathJoin(leanDir, "verify.lean")
-	exGen := sysExec([]any{leanBin, "--file", workSrc, "--out", tmpLean, "--stats"}, "")
+	pr := xacPruneVerifyFile(workSrc, leanDir, "lean_input")
+	exGen := func() any { if alTruthy(alHead(pr)) { return sysExec([]any{leanBin, "--file", alTail(pr), "--out", tmpLean, "--stats"}, "") }; return []any{1, "", alTail(pr)} }()
 	rcGen := nth(0, exGen)
 	outGen := nth(1, exGen)
 	errGen := nth(2, exGen)
@@ -6578,7 +6867,7 @@ func xacEmitVerifyNativeOk(opts XacOpts, path string, source string, contracts i
 	}
 }
 
-// Pure-compile projected runtime source with --caps none and invoke alien-verify, checking spec/law/VC/cert counts.
+// Pure-compile projected runtime source with --caps none and invoke alien-verify on the module-helper-pruned source, checking spec/law/VC/cert counts.
 // !caps: (!io !fs !exec)
 func xacVerifyNativeFile(opts XacOpts, compiler string, verifyBin string, source string, label string, dir string, contractsCnt int64, lawsCnt int64, optRw int64, optCerts int64, t0 int64, emitOk bool) int64 {
 	return xacLetOkWith(e(xacErrOpts(opts, "verify-native", e, 1, t0)), (runtimeSource(xacVerifyRuntimeSource(source, dir)))(), func() any {
@@ -6590,7 +6879,8 @@ func xacVerifyNativeFile(opts XacOpts, compiler string, verifyBin string, source
 	if ((!(rc == 0)) || (!alTruthy(xacRegularFileP(tmpBin)))) {
 		return xacErrOpts(opts, "verify-native", xacPickErrMsg(alHead(alTail(ex)), nth(2, ex), "pure compilation failed"), func() any { if (rc == 0) { return 1 }; return xacNormRc(rc) }(), t0)
 	} else {
-		exV := sysExec([]any{verifyBin, "--file", source, "--stats"}, "")
+		pr := xacPruneVerifyFile(source, dir, "native_input")
+		exV := func() any { if alTruthy(alHead(pr)) { return sysExec([]any{verifyBin, "--file", alTail(pr), "--stats"}, "") }; return []any{1, "", alTail(pr)} }()
 		rcV := nth(0, exV)
 		outV := nth(1, exV)
 		errV := nth(2, exV)

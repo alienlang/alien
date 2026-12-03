@@ -2168,6 +2168,26 @@ func xavInstRwMasks(ins any) any {
 		} else {
 			return alValues(0, 0, (xavBit(s1) | xavBit(s2)), xavBit(d))
 		}
+	case 164, 165, 166, 167, 173:
+		return alValues(0, 0, xavBit(nth(2, ins)), xavBit(nth(1, ins)))
+	case 168:
+		d := nth(1, ins)
+		s := nth(2, ins)
+		if (d == s) {
+			return alValues(0, 0, 0, xavBit(d))
+		} else {
+			return alValues(0, 0, (xavBit(d) | xavBit(s)), xavBit(d))
+		}
+	case 169, 170:
+		d := nth(1, ins)
+		s := nth(2, ins)
+		return alValues(0, 0, (xavBit(d) | xavBit(s)), xavBit(d))
+	case 171:
+		return alValues(xavBit(nth(2, ins)), 0, 0, xavBit(nth(1, ins)))
+	case 172, 174:
+		return alValues(0, 0, (xavBit(nth(2, ins)) | xavBit(nth(3, ins))), xavBit(nth(1, ins)))
+	case 175, 176:
+		return alValues(0, 0, (xavBit(nth(1, ins)) | (xavBit(nth(2, ins)) | xavBit(nth(3, ins)))), xavBit(nth(1, ins)))
 	default:
 		return alValues(0, 0, 0, 0)
 	}
@@ -2350,6 +2370,8 @@ func xavMemAccessInfo(ins any) any {
 	case 121:
 		return alValues(2, nth(2, ins), nth(3, ins), 32)
 	case 134:
+		return alValues(2, nth(2, ins), nth(3, ins), 16)
+	case 171:
 		return alValues(2, nth(2, ins), nth(3, ins), 16)
 	case 126:
 		return alValues(2, nth(2, ins), nth(3, ins), 4)
@@ -3997,7 +4019,13 @@ func xavGenR5Ops(ccs XaiStrList, a0 []any) []any {
 	__th_20 := xavGenCross(157, []any{[]any{0, 7, 8, 15}, []any{0, 7, 8, 15}, []any{0, 4, 8, 12, 16, 255}}, __th_19)
 	__th_21 := xavGenCross(161, []any{[]any{0, 7, 8, 15}, []any{0, 7, 8, 15}, []any{0, 7, 8, 15}}, __th_20)
 	__th_22 := xavGenCross(162, []any{[]any{0, 7, 8, 15}, []any{0, 7, 8, 15}, []any{0, 7, 8, 15}}, __th_21)
-	return xavGenCross(163, []any{regs16, regs16}, __th_22)
+	__th_23 := xavGenCross(163, []any{regs16, regs16}, __th_22)
+	__th_24 := xavGenRrOps([]any{164, 165, 166, 167, 168, 169, 170, 173}, []any{alCons(0, 1), alCons(0, 7), alCons(7, 8), alCons(8, 12), alCons(12, 15), alCons(15, 0)}, __th_23)
+	__th_25 := xavGenSseMem(171, []any{0, 7, 8, 12, 15}, []any{0, 4, 5, 12, 13}, []any{0, 16, -16, 256}, __th_24)
+	__th_26 := xavGenCross(172, []any{[]any{0, 8, 15}, []any{0, 7, 12}, []any{0, 8, 15}}, __th_25)
+	__th_27 := xavGenCross(174, []any{[]any{0, 8, 15}, []any{0, 7, 12}, []any{0, 8, 15}}, __th_26)
+	__th_28 := xavGenCross(175, []any{[]any{0, 8, 15}, []any{0, 7, 12}, []any{0, 8, 15}}, __th_27)
+	return xavGenCross(176, []any{[]any{0, 8, 15}, []any{0, 7, 12}, []any{0, 8, 15}}, __th_28)
 }
 
 // Build exhaustive executable IR covering ALL 109 executable opcodes (0..45, 51..113)
@@ -5969,15 +5997,33 @@ func xavAirVerifyMod(modForm any) (any, any, any) {
 	}
 }
 
-// Check structure and operand bounds for AIR-emitted x86-64 MIR, including extended opcodes.
+// Check structure and operand bounds for AIR-emitted x86-64 MIR, including extended opcodes (AIR SIMD 164..176).
 func xavAmirCheckInstBounds(ins any, fnName string, idx int64, localLbls XaiStrSet, fnEntries XaiStrSet) any {
 	if (!pairp(ins)) {
 		return alCat(fnName, "@", alStr(idx), ": MIR instruction is not a list")
 	} else {
 		op := alHead(ins)
 		alen := xavListLen(ins)
-		if ((!numberp(op)) || (op < 0) || (op > 163) || (op == 146) || (op == 147) || (op == 149)) {
-			return alCat(fnName, "@", alStr(idx), ": MIR opcode out of range 0..163: ", alStr(op))
+		if ((!numberp(op)) || (op < 0) || (op > 176) || (op == 146) || (op == 147) || (op == 149)) {
+			return alCat(fnName, "@", alStr(idx), ": MIR opcode out of range 0..176: ", alStr(op))
+		} else if (((op >= 164) && (op <= 170)) || (op == 173)) {
+			if ((alen == 3) && alTruthy(xavRegOkP(nth(1, ins))) && alTruthy(xavRegOkP(nth(2, ins)))) {
+				return nil
+			} else {
+				return alCat(fnName, "@", alStr(idx), ": invalid SIMD reg-reg operand in op ", alStr(op))
+			}
+		} else if (op == 171) {
+			if ((alen == 4) && alTruthy(xavRegOkP(nth(1, ins))) && alTruthy(xavRegOkP(nth(2, ins))) && alTruthy(xavI32OkP(nth(3, ins)))) {
+				return nil
+			} else {
+				return alCat(fnName, "@", alStr(idx), ": invalid vpmovsxdq-ym operand in op 171")
+			}
+		} else if ((op == 172) || (op == 174) || (op == 175) || (op == 176)) {
+			if ((alen == 4) && alTruthy(xavRegOkP(nth(1, ins))) && alTruthy(xavRegOkP(nth(2, ins))) && alTruthy(xavRegOkP(nth(3, ins)))) {
+				return nil
+			} else {
+				return alCat(fnName, "@", alStr(idx), ": invalid VEX yyy operand in op ", alStr(op))
+			}
 		} else if ((op == 40) || (op == 42) || (op == 44) || (op == 120)) {
 			if (!(((alen == 4) || (alen == 5)) && alTruthy(xavRegOkP(nth(1, ins))) && alTruthy(xavRegOkP(nth(2, ins))) && alTruthy(xavRegOkP(nth(3, ins))) && ((alen == 4) || alTruthy(xavI32OkP(nth(4, ins)))))) {
 				return alCat(fnName, "@", alStr(idx), ": invalid SIB load operand in op ", alStr(op))

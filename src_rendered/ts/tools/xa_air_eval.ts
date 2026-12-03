@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 360 fns, 0 structs | 4 effectful]
+// [Alien pure view (ts) | 364 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3531,7 +3531,9 @@ export function xaireParseOpArgs(op: string, rawArgs: XaaeAnyList): XaaeParseRes
       }
     } else if ((al_equal(op, "l.store.wb") && (n === 4n) && al_truthy(xaireTypeFormP(a0)))) {
       return xaireParseTyped0Rest(a0, rest);
-    } else if (((al_equal(op, "l.zext") || al_equal(op, "l.sext") || al_equal(op, "l.trunc") || al_equal(op, "l.bitcast") || al_equal(op, "v.broadcast") || al_equal(op, "v.movemask")) && (n === 2n) && al_truthy(xaireTypeFormP(a0)))) {
+    } else if (((al_equal(op, "l.zext") || al_equal(op, "l.sext") || al_equal(op, "l.trunc") || al_equal(op, "l.bitcast") || al_equal(op, "v.broadcast") || al_equal(op, "v.movemask") || al_equal(op, "v.widen")) && (n === 2n) && al_truthy(xaireTypeFormP(a0)))) {
+      return xaireParseTyped0Rest(a0, rest);
+    } else if ((al_equal(op, "v.extract") && (n === 3n) && al_truthy(xaireTypeFormP(a0)))) {
       return xaireParseTyped0Rest(a0, rest);
     } else if (al_truthy(xaireOpTakesSym0P(op))) {
       return xaireParseSym0Rest(a0, rest);
@@ -5787,6 +5789,46 @@ export function xaireSimdMap2(op: string, ety: string, xs: XaaeAnyList, ys: Xaae
   }
 }
 
+/** Applies `v.or` lane-wise: integer lanes OR their width-wrapped bits, float lanes OR their raw bit patterns. */
+export function xaireSimdOrLoop(ety: unknown, xs: unknown, ys: unknown, acc: unknown): unknown {
+  if (((xs === null) || (ys === null))) {
+    return reverse(acc);
+  } else {
+    const r = ((al_equal(ety, "f64") || al_equal(ety, "f32")) ? xaireU64Or(head(xs), head(ys)) : (() => {
+  const w = xaireTypeBits(ety);
+  return xaireIntWrap(xaireU64Or(xaireUwrap(head(xs), w), xaireUwrap(head(ys), w)), w);
+})());
+    return xaireSimdOrLoop(ety, tail(xs), tail(ys), cons(r, acc));
+  }
+}
+
+/** Widens the n low lanes for `v.widen`: f32 bit patterns to f64 bit patterns, i32 lanes (already sign-wrapped) to i64. */
+export function xaireSimdWidenLoop(sety: unknown, dety: unknown, xs: unknown, n: unknown, acc: unknown): unknown {
+  if (((n <= 0n) || (xs === null))) {
+    return reverse(acc);
+  } else {
+    return xaireSimdWidenLoop(sety, dety, tail(xs), (n - 1n), cons((al_equal(dety, "f64") ? xaireSimdF64ToLane("f64", xaireSimdLaneToF64(sety, head(xs))) : head(xs)), acc));
+  }
+}
+
+/** Drops the first k lanes of a lane list. */
+export function xaireSimdDrop(xs: unknown, k: unknown): unknown {
+  if (((k <= 0n) || (xs === null))) {
+    return xs;
+  } else {
+    return xaireSimdDrop(tail(xs), (k - 1n));
+  }
+}
+
+/** Takes the first n lanes of a lane list. */
+export function xaireSimdTake(xs: unknown, n: unknown, acc: unknown): unknown {
+  if (((n <= 0n) || (xs === null))) {
+    return reverse(acc);
+  } else {
+    return xaireSimdTake(tail(xs), (n - 1n), cons(head(xs), acc));
+  }
+}
+
 /** Applies `xaire-simd-lane-fma` element-wise across three SIMD lane lists for `v.fma`. */
 export function xaireSimdMap3(ety: string, xs: XaaeAnyList, ys: XaaeAnyList, zs: XaaeAnyList, acc: XaaeAnyList): XaaeAnyList {
   if (((xs === null) || (ys === null) || (zs === null))) {
@@ -6486,8 +6528,8 @@ export function xaireAllocFillLoop(mem: XaaeMemMap, base: unknown, off: unknown,
 }
 
 /**
- * Executes AIR-L SIMD vector instructions (`v.load`, `v.store`, `v.broadcast`, `v.add`,
- * `v.mul`, `v.fma`, `v.cmpeq`, `v.movemask`, and `v.reduce`).
+ * Executes AIR-L SIMD vector instructions (`v.load`, `v.store`, `v.broadcast`, `v.add`, `v.mul`, `v.fma`,
+ * `v.cmpeq`, `v.movemask`, `v.reduce`, `v.or`, `v.widen`, `v.extract`, and the no-op `v.zeroupper`).
  */
 export function xaireEvalSimd(inst: XaaeAnyList, st: XaaeAnyList): unknown {
   const op = nth(2n, inst);
@@ -6737,6 +6779,91 @@ export function xaireEvalSimd(inst: XaaeAnyList, st: XaaeAnyList): unknown {
         }
       }
     }
+  } else if (al_equal(op, "v.or")) {
+    if ((xaireListLen(args) < 2n)) {
+      return [null, [sym("trap"), "arity", "v.or expects 2 vectors"]];
+    } else {
+      const [ok, vals] = xaireEvalOpsLoop(args, env, mdata, vt, null);
+      if ((ok === null)) {
+        return [null, vals];
+      } else {
+        const v0 = nth(0n, vals);
+        const v1 = nth(1n, vals);
+        if (((!(al_truthy(xaireTagHeadP(v0, sym("xaire-vec"))))) || (!(al_truthy(xaireTagHeadP(v1, sym("xaire-vec"))))) || (!(al_equal(nth(1n, v0), nth(1n, v1)))) || (!(xaireListLen(nth(2n, v0)) === xaireListLen(nth(2n, v1)))))) {
+          return [null, [sym("trap"), "type", "v.or expects matching xaire-vec operands"]];
+        } else {
+          const ety = nth(1n, v0);
+          const res = xaireMkVec(ety, xaireSimdOrLoop(ety, nth(2n, v0), nth(2n, v1), null));
+          const [ok2, nenv] = xaireBindDstsLoop(dsts, [res], env, facts, chkf, dgen, mem, nth(1n, fn));
+          if ((ok2 === null)) {
+            return [null, nenv];
+          } else {
+            return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+          }
+        }
+      }
+    }
+  } else if (al_equal(op, "v.widen")) {
+    const mr = xaireExtractMtyAndRest(args, d0ty);
+    const vty = head(mr);
+    const rem = tail(mr);
+    if (((!(pairp(vty) && al_eq(head(vty), sym("vec")))) || (!(xaireListLen(rem) === 1n)))) {
+      return [null, [sym("trap"), "type", "v.widen invalid vector type or args"]];
+    } else {
+      const [ok, vals] = xaireEvalOpsLoop(rem, env, mdata, vt, null);
+      if ((ok === null)) {
+        return [null, vals];
+      } else {
+        const v0 = nth(0n, vals);
+        if (((!(al_truthy(xaireTagHeadP(v0, sym("xaire-vec"))))) || (xaireListLen(nth(2n, v0)) < nth(2n, vty)))) {
+          return [null, [sym("trap"), "type", "v.widen expects a xaire-vec with enough lanes"]];
+        } else {
+          const res = xaireMkVec(nth(1n, vty), xaireSimdWidenLoop(nth(1n, v0), nth(1n, vty), nth(2n, v0), nth(2n, vty), null));
+          const [ok2, nenv] = xaireBindDstsLoop(dsts, [res], env, facts, chkf, dgen, mem, nth(1n, fn));
+          if ((ok2 === null)) {
+            return [null, nenv];
+          } else {
+            return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+          }
+        }
+      }
+    }
+  } else if (al_equal(op, "v.extract")) {
+    const mr = xaireExtractMtyAndRest(args, d0ty);
+    const rty = head(mr);
+    const rem = tail(mr);
+    const kOp = ((pairp(rem) && pairp(tail(rem))) ? nth(1n, rem) : null);
+    const k = ((pairp(kOp) && al_eq(head(kOp), sym("imm-i"))) ? nth(1n, kOp) : -1n);
+    if (((rty === null) || (k < 0n) || (!(xaireListLen(rem) === 2n)))) {
+      return [null, [sym("trap"), "type", "v.extract expects a type, a vector and an immediate index"]];
+    } else {
+      const [ok, vals] = xaireEvalOpsLoop([head(rem)], env, mdata, vt, null);
+      if ((ok === null)) {
+        return [null, vals];
+      } else {
+        const v0 = nth(0n, vals);
+        const ety = (al_truthy(xaireTagHeadP(v0, sym("xaire-vec"))) ? nth(1n, v0) : null);
+        const es = ((ety === null) ? null : nth(2n, v0));
+        const vecP = (pairp(rty) && al_eq(head(rty), sym("vec")));
+        const m = (al_truthy(vecP) ? nth(2n, rty) : 1n);
+        const first = (k * m);
+        if (((ety === null) || ((first + m) > xaireListLen(es)))) {
+          return [null, [sym("trap"), "type", "v.extract lane or part out of range"]];
+        } else {
+          const part = xaireSimdTake(xaireSimdDrop(es, first), m, null);
+          const lane = head(part);
+          const res = (al_truthy(vecP) ? xaireMkVec(ety, part) : ((al_equal(ety, "f64") || al_equal(ety, "f32")) ? xaireMkF64(xaireSimdLaneToF64(ety, lane)) : xaireMkIntTyped(lane, ety)));
+          const [ok2, nenv] = xaireBindDstsLoop(dsts, [res], env, facts, chkf, dgen, mem, nth(1n, fn));
+          if ((ok2 === null)) {
+            return [null, nenv];
+          } else {
+            return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+          }
+        }
+      }
+    }
+  } else if (al_equal(op, "v.zeroupper")) {
+    return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), env)];
   } else {
     return [null, [sym("trap"), "user", ("unknown simd op " + op)]];
   }
@@ -8794,7 +8921,7 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeAnyList): unknown {
     return [null, [sym("trap"), "cap", ("l.sys syscall not permitted in interpreter: " + sname)]];
   } else if ((al_equal(op, "l.alloc") || al_equal(op, "l.alloc.fill") || al_equal(op, "l.tag") || al_equal(op, "l.addr") || al_equal(op, "l.load") || al_equal(op, "l.load.imm") || al_equal(op, "l.load.vol") || al_equal(op, "l.store") || al_equal(op, "l.loadx") || al_equal(op, "l.storex") || al_equal(op, "l.store.wb") || al_equal(op, "l.memcpy") || al_equal(op, "l.memset") || al_equal(op, "l.tc.load") || al_equal(op, "l.tc.store") || al_equal(op, "l.load.acq") || al_equal(op, "l.load.sc") || al_equal(op, "l.store.rel") || al_equal(op, "l.store.sc") || al_equal(op, "l.cas") || al_equal(op, "l.xchg") || al_equal(op, "l.xadd"))) {
     return xaireEvalLMem(inst, st);
-  } else if ((al_equal(op, "v.load") || al_equal(op, "v.store") || al_equal(op, "v.add") || al_equal(op, "v.mul") || al_equal(op, "v.fma") || al_equal(op, "v.broadcast") || al_equal(op, "v.cmpeq") || al_equal(op, "v.movemask") || al_equal(op, "v.reduce"))) {
+  } else if ((al_equal(op, "v.load") || al_equal(op, "v.store") || al_equal(op, "v.add") || al_equal(op, "v.mul") || al_equal(op, "v.fma") || al_equal(op, "v.broadcast") || al_equal(op, "v.cmpeq") || al_equal(op, "v.movemask") || al_equal(op, "v.reduce") || al_equal(op, "v.or") || al_equal(op, "v.widen") || al_equal(op, "v.extract") || al_equal(op, "v.zeroupper"))) {
     return xaireEvalSimd(inst, st);
   } else {
     return [null, [sym("trap"), "user", ("unsupported instruction: " + op)]];
@@ -9409,77 +9536,79 @@ export function xaireRunAllSelfTests(): XaaeAnyList {
   const acc_34 = xaireStCheck("32.fma_sticky_f32subnorm_directf32", m32, "xa_main", null, 1000n, null, sym("done"), "(values 4608308318706860034 4194304 1065353217 1073741826)", acc_33);
   const m33 = "(air-module m33\n                 (func xa_main () -> (i64 i64 i64)\n                   (block entry ()\n                     (= (va (v f64 2)) (v.broadcast (type (v f64 2)) (f 2.5)))\n                     (= (vb (v f64 2)) (v.broadcast (type (v f64 2)) (f 2.5)))\n                     (= (vc (v f64 2)) (v.cmpeq va vb))\n                     (= (m64 i64) (v.movemask vc))\n                     (= (fa (v f32 4)) (v.broadcast (type (v f32 4)) (f 1.5)))\n                     (= (fb (v f32 4)) (v.broadcast (type (v f32 4)) (f 1.5)))\n                     (= (fc (v f32 4)) (v.cmpeq fa fb))\n                     (= (m32 i64) (v.movemask (type (v f32 4)) fc))\n                     (= (rmin f64) (v.reduce (sym min) (type (v f64 2)) va))\n                     (= (ri i64) (l.cvt.i64.f64 rmin))\n                     (ret m64 m32 ri))))";
   const acc_35 = xaireStCheck("33.simd_float_cmpeq_movemask", m33, "xa_main", null, 1000n, null, sym("done"), "(values 3 15 2)", acc_34);
+  const m33a = "(air-module m33a\n                  (func xa_main () -> (i64 i64 i64 i64)\n                    (block entry ()\n                      (= (p ptr) (l.alloc (i 24) (i 8)))\n                      (l.store i64 p (i 0) (i 34359738363))\n                      (l.store i64 p (i 8) (i 47244640265))\n                      (= (a (v i32 4)) (v.load (type (v i32 4)) p (i 0)))\n                      (= (b (v i32 4)) (v.broadcast (type (v i32 4)) (i 16)))\n                      (= (o (v i32 4)) (v.or a b))\n                      (= (o0 i32) (v.extract (type i32) o (i 0)))\n                      (= (o1 i32) (v.extract (type i32) o (i 1)))\n                      (= (w (v i64 2)) (v.widen (type (v i64 2)) o))\n                      (= (w0 i64) (v.extract (type i64) w (i 0)))\n                      (= (fv (v f32 4)) (v.broadcast (type (v f32 4)) (f 1.5)))\n                      (= (fw (v f64 2)) (v.widen (type (v f64 2)) fv))\n                      (= (fr f64) (v.reduce add fw))\n                      (= (fri i64) (l.cvt.i64.f64 fr))\n                      (v.zeroupper)\n                      (= (o0w i64) (l.sext i64 o0))\n                      (= (o1w i64) (l.sext i64 o1))\n                      (ret o0w o1w w0 fri))))";
+  const acc_36 = xaireStCheck("33a.simd_or_widen_extract", m33a, "xa_main", null, 1000n, null, sym("done"), "(values -5 23 -5 3)", acc_35);
   const m33b = "(air-module m33b\n                  (func xa_main () -> (i64)\n                    (block entry ()\n                      (= (p ptr) (l.alloc (i 24) (i 8)))\n                      (l.store i64 p (i 0) (i 10))\n                      (l.store i64 p (i 8) (i 3))\n                      (= (v (v i64 2)) (v.load (type (v i64 2)) p (i 0)))\n                      (= (r i64) (v.reduce \"MIN\" v))\n                      (ret r))))";
-  const acc_36 = xaireStCheck("33b.vreduce_upper_min", m33b, "xa_main", null, 1000n, null, sym("done"), "3", acc_35);
+  const acc_37 = xaireStCheck("33b.vreduce_upper_min", m33b, "xa_main", null, 1000n, null, sym("done"), "3", acc_36);
   const m33c = "(air-module m33c\n                  (func xa_main () -> (f64)\n                    (block entry ()\n                      (= (vf (v f64 2)) (v.broadcast (type (v f64 2)) (f 2.5)))\n                      (= (r f64) (v.reduce (sym and) vf))\n                      (ret r))))";
-  const acc_37 = xaireStCheck("33c.vreduce_float_and_trap", m33c, "xa_main", null, 1000n, null, sym("trap"), "type", acc_36);
+  const acc_38 = xaireStCheck("33c.vreduce_float_and_trap", m33c, "xa_main", null, 1000n, null, sym("trap"), "type", acc_37);
   const m33d = "(air-module m33d\n                  (func xa_main () -> (i64)\n                    (block entry ()\n                      (= (v (v i64 2)) (v.broadcast (type (v i64 2)) (i 5)))\n                      (= (r i64) (v.reduce (sym bogus) v))\n                      (ret r))))";
-  const acc_38 = xaireStCheck("33d.vreduce_bogus_op_trap", m33d, "xa_main", null, 1000n, null, sym("trap"), "type", acc_37);
+  const acc_39 = xaireStCheck("33d.vreduce_bogus_op_trap", m33d, "xa_main", null, 1000n, null, sym("trap"), "type", acc_38);
   const m33e = "(air-module m33e\n                  (func xa_main () -> (i64)\n                    (block entry ()\n                      (= (v (v i64 2)) (v.broadcast (type (v i64 2)) (i 5)))\n                      (= (m i64) (v.movemask v (i 999)))\n                      (ret m))))";
-  const acc_39 = xaireStCheck("33e.vmovemask_extra_arg_trap", m33e, "xa_main", null, 1000n, null, sym("trap"), "arity", acc_38);
+  const acc_40 = xaireStCheck("33e.vmovemask_extra_arg_trap", m33e, "xa_main", null, 1000n, null, sym("trap"), "arity", acc_39);
   const m33f = "(air-module m33f\n                  (func xa_main () -> (i64)\n                    (block entry ()\n                      (= (v (v i64 2)) (v.broadcast (type (v i64 2)) (i 5)))\n                      (= (m i64) (v.movemask (type (v i32 4)) v))\n                      (ret m))))";
-  const acc_40 = xaireStCheck("33f.vmovemask_bad_mty_trap", m33f, "xa_main", null, 1000n, null, sym("trap"), "type", acc_39);
+  const acc_41 = xaireStCheck("33f.vmovemask_bad_mty_trap", m33f, "xa_main", null, 1000n, null, sym("trap"), "type", acc_40);
   const m33g = "(air-module m33g\n                  (func xa_main () -> (i64)\n                    (block entry ()\n                      (= (v (v i64 2)) (v.broadcast (type (v i64 2)) (i 5)))\n                      (= (r i64) (v.reduce (sym min) (type (v i32 4)) v))\n                      (ret r))))";
-  const acc_41 = xaireStCheck("33g.vreduce_bad_mty_trap", m33g, "xa_main", null, 1000n, null, sym("trap"), "type", acc_40);
+  const acc_42 = xaireStCheck("33g.vreduce_bad_mty_trap", m33g, "xa_main", null, 1000n, null, sym("trap"), "type", acc_41);
   const m34a = "(air-module m34a (func xa_main () -> (val) (block entry () (h.fuel -1) (= r (h.const 0)) (ret r))))";
-  const acc_42 = xaireStCheck("34a.hfuel_neg_bounds", m34a, "xa_main", null, 100n, null, sym("trap"), "bounds", acc_41);
+  const acc_43 = xaireStCheck("34a.hfuel_neg_bounds", m34a, "xa_main", null, 100n, null, sym("trap"), "bounds", acc_42);
   const m34b = "(air-module m34b (func xa_main () -> (val) (block entry () (= (p ptr) (l.alloc.fill (i 8000) (i 8) (i 0))) (= r (h.const 1)) (ret r))))";
-  const acc_43 = xaireStCheck("34b.alloc_fill_fuel", m34b, "xa_main", null, 50n, null, sym("trap"), "fuel", acc_42);
+  const acc_44 = xaireStCheck("34b.alloc_fill_fuel", m34b, "xa_main", null, 50n, null, sym("trap"), "fuel", acc_43);
   const m34c = "(air-module m34c (func xa_main () -> (val) (block entry () (= (p ptr) (l.alloc (i 16) (i 8))) (l.memset p (i 0) (i 1000)) (= r (h.const 1)) (ret r))))";
-  const acc_44 = xaireStCheck("34c.memset_fuel", m34c, "xa_main", null, 50n, null, sym("trap"), "fuel", acc_43);
+  const acc_45 = xaireStCheck("34c.memset_fuel", m34c, "xa_main", null, 50n, null, sym("trap"), "fuel", acc_44);
   const m34d = "(air-module m34d (func xa_main () -> (val) (block entry () (= (p ptr) (l.alloc (i 16) (i 8))) (l.memcpy p p (i 1000)) (= r (h.const 1)) (ret r))))";
-  const acc_45 = xaireStCheck("34d.memcpy_fuel", m34d, "xa_main", null, 50n, null, sym("trap"), "fuel", acc_44);
+  const acc_46 = xaireStCheck("34d.memcpy_fuel", m34d, "xa_main", null, 50n, null, sym("trap"), "fuel", acc_45);
   const m35a = "(air-module m35a\n                  (func xa_main () -> (val)\n                    (block entry ()\n                      (= c1 (h.const 1)) (= c2 (h.const 2)) (= cnil (h.const nil))\n                      (h.arena.enter)\n                      (= x (h.cons c1 cnil))\n                      (= c0 (h.const 0))\n                      (= _k (h.arena.exit c0))\n                      (= w1 (h.cons x c2))\n                      (= w2 (h.cons x c2))\n                      (= (eq? b1) (h.equal w1 w2))\n                      (ret eq?))))";
-  const acc_46 = xaireStCheck("35a.nested_dead_hequal", m35a, "xa_main", null, 1000n, null, sym("trap"), "arena-use-after-free", acc_45);
+  const acc_47 = xaireStCheck("35a.nested_dead_hequal", m35a, "xa_main", null, 1000n, null, sym("trap"), "arena-use-after-free", acc_46);
   const m35b = "(air-module m35b\n                  (func xa_main () -> (val)\n                    (block entry ()\n                      (= c1 (h.const 1)) (= c2 (h.const 2)) (= cnil (h.const nil))\n                      (h.arena.enter)\n                      (= tl (h.cons c2 cnil))\n                      (= c0 (h.const 0))\n                      (= _k (h.arena.exit c0))\n                      (= lst (h.cons c1 tl))\n                      (= r (h.rev.reuse lst))\n                      (ret r))))";
-  const acc_47 = xaireStCheck("35b.nested_dead_rev_reuse", m35b, "xa_main", null, 1000n, null, sym("trap"), "arena-use-after-free", acc_46);
+  const acc_48 = xaireStCheck("35b.nested_dead_rev_reuse", m35b, "xa_main", null, 1000n, null, sym("trap"), "arena-use-after-free", acc_47);
   const m35c = "(air-module m35c\n                  (func f ((a val) (b val)) -> (val) (block entry ((a val) (b val)) (= s (h.add a b)) (ret s)))\n                  (func xa_main () -> (b1 b1)\n                    (block entry ()\n                      (= c1k (h.const 1))\n                      (= c1 (h.clo.new f c1k))\n                      (= c2 (h.clo.new f c1k))\n                      (= (same b1) (h.equal c1 c1))\n                      (= (diff b1) (h.equal c1 c2))\n                      (ret same diff))))";
-  const acc_48 = xaireStCheck("35c.closure_hequal_eq", m35c, "xa_main", null, 1000n, null, sym("done"), "(values t nil)", acc_47);
+  const acc_49 = xaireStCheck("35c.closure_hequal_eq", m35c, "xa_main", null, 1000n, null, sym("done"), "(values t nil)", acc_48);
   const m36a = "(air-module m36a (func xa_main () -> (i64) (block entry () (= (x i64) (l.add (i 1) (i 2))) (= r (h.refine x (tag 1))) (ret r))))";
-  const acc_49 = xaireStCheck("36a.facts_raw_not_tag1", m36a, "xa_main", null, 1000n, true, sym("fact-fail"), "", acc_48);
+  const acc_50 = xaireStCheck("36a.facts_raw_not_tag1", m36a, "xa_main", null, 1000n, true, sym("fact-fail"), "", acc_49);
   const m36b = "(air-module m36b (func xa_main () -> (val) (block entry () (= s (h.struct.new raw-i64-struct (i 1))) (= r (h.refine s (kind raw-f64-struct))) (ret r))))";
-  const acc_50 = xaireStCheck("36b.facts_struct_kind", m36b, "xa_main", null, 1000n, true, sym("fact-fail"), "", acc_49);
+  const acc_51 = xaireStCheck("36b.facts_struct_kind", m36b, "xa_main", null, 1000n, true, sym("fact-fail"), "", acc_50);
   const m36c = "(air-module m36c (func xa_main () -> (val) (block entry () (= (p ptr) (l.alloc (i 24) (i 0))) (= (v val) (l.tag p (i 1))) (= r (h.refine v (kind pair))) (ret r))))";
-  const acc_51 = xaireStCheck("36c.facts_uninit_href", m36c, "xa_main", null, 1000n, true, sym("fact-fail"), "", acc_50);
+  const acc_52 = xaireStCheck("36c.facts_uninit_href", m36c, "xa_main", null, 1000n, true, sym("fact-fail"), "", acc_51);
   const m36d = "(air-module m36d\n                  (func xa_main () -> (val)\n                    (block entry ()\n                      (= c1 (h.const 1)) (= c2 (h.const 2))\n                      (= v0 (h.vec.new c1 c2))\n                      (= n0 (h.const 2))\n                      (jump lp n0 v0))\n                    (block lp ((n val (len-of v)) (v val))\n                      (= k2 (h.const 2))\n                      (= (c b1) (h.fx.eq n k2))\n                      (br c step done))\n                    (block step ()\n                      (= c9 (h.const 9))\n                      (= v1 (h.vec.new c9))\n                      (= n1 (h.const 1))\n                      (jump lp n1 v1))\n                    (block done () (ret n))))";
-  const acc_52 = xaireStCheck("36d.facts_backedge_len_of", m36d, "xa_main", null, 1000n, true, sym("done"), "1", acc_51);
+  const acc_53 = xaireStCheck("36d.facts_backedge_len_of", m36d, "xa_main", null, 1000n, true, sym("done"), "1", acc_52);
   const m36e = "(air-module m36e (func xa_main () -> (val) (block entry () (= c1 (h.const 1)) (= (b b1) (h.eq c1 c1)) (= r (h.refine b (range 0 10))) (ret r))))";
-  const acc_53 = xaireStCheck("36e.facts_reject_b1_range", m36e, "xa_main", null, 1000n, true, sym("fact-fail"), "", acc_52);
+  const acc_54 = xaireStCheck("36e.facts_reject_b1_range", m36e, "xa_main", null, 1000n, true, sym("fact-fail"), "", acc_53);
   const m36f = "(air-module m36f\n                  (func xa_main () -> (i64 b1)\n                    (block entry ()\n                      (= ((s i64) (ov b1)) (l.add.ovf (i 5) (i 6)) (facts (range 0 100)))\n                      (ret s ov))))";
-  const acc_54 = xaireStCheck("36f.facts_dst0_only_ovf", m36f, "xa_main", null, 1000n, true, sym("done"), "(values 11 nil)", acc_53);
-  const acc_55 = xaireStCheck("37a.parse_dangling_quote", "(air-module m '", "xa_main", null, 100n, null, sym("trap"), "parse", acc_54);
-  const acc_56 = xaireStCheck("37b.parse_bad_float", "(air-module m (func xa_main () -> (f64) (block entry () (ret (f \"not_a_float\")))))", "xa_main", null, 100n, null, sym("trap"), "parse", acc_55);
+  const acc_55 = xaireStCheck("36f.facts_dst0_only_ovf", m36f, "xa_main", null, 1000n, true, sym("done"), "(values 11 nil)", acc_54);
+  const acc_56 = xaireStCheck("37a.parse_dangling_quote", "(air-module m '", "xa_main", null, 100n, null, sym("trap"), "parse", acc_55);
+  const acc_57 = xaireStCheck("37b.parse_bad_float", "(air-module m (func xa_main () -> (f64) (block entry () (ret (f \"not_a_float\")))))", "xa_main", null, 100n, null, sym("trap"), "parse", acc_56);
   const m37c = "(air-module m37c (func xa_main () -> (i32) (block entry () (= (r i32) (l.sdiv (i 7) (i 4294967296))) (ret r))))";
-  const acc_57 = xaireStCheck("37c.sdiv_i32_wrap_div0", m37c, "xa_main", null, 1000n, null, sym("trap"), "div0", acc_56);
+  const acc_58 = xaireStCheck("37c.sdiv_i32_wrap_div0", m37c, "xa_main", null, 1000n, null, sym("trap"), "div0", acc_57);
   const m38 = "(air-module m38\n                 (func xa_main () -> (i32 b1 val i64 val)\n                   (block entry ()\n                     (= (p ptr) (l.alloc (i 16) (i 8)))\n                     (l.store i32 p (i 8) (i 5))\n                     (= ((old i32) (ok b1)) (l.cas i32 p (i 8) (i 4294967301) (i 99)))\n                     (= (p1 ptr) (l.alloc (i 16) (i 8)))\n                     (= s_ok (h.const (str \"ok\")))\n                     (l.store val p1 (i 8) s_ok)\n                     (= (p2 ptr) (l.alloc (i 16) (i 8)))\n                     (l.memcpy p2 p1 (i 16))\n                     (= copied (l.load val p2 (i 8)))\n                     (= ct (h.const t))\n                     (= (tw i64) (l.bitcast i64 ct))\n                     (= tv (l.bitcast val (i 19)))\n                     (ret old ok copied tw tv))))";
-  const acc_58 = xaireStCheck("38.cas_memcpy_wval_t_tag3", m38, "xa_main", null, 1000n, null, sym("done"), "(values 5 t \"ok\" 19 t)", acc_57);
+  const acc_59 = xaireStCheck("38.cas_memcpy_wval_t_tag3", m38, "xa_main", null, 1000n, null, sym("done"), "(values 5 t \"ok\" 19 t)", acc_58);
   const m39a = "(air-module m39a\n                  (func xa_main () -> (val)\n                    (block entry ()\n                      (h.arena.enter)\n                      (= (p ptr) (l.alloc (i 24) (i 8)))\n                      (= c123 (h.const 123))\n                      (l.store val p (i 8) c123)\n                      (= (v val) (l.tag p (i 1)))\n                      (= v2 (h.arena.exit v))\n                      (= out (l.load val v2 (i 7)))\n                      (ret out))))";
-  const acc_59 = xaireStCheck("39a.arena_evac_href", m39a, "xa_main", null, 1000n, null, sym("done"), "123", acc_58);
+  const acc_60 = xaireStCheck("39a.arena_evac_href", m39a, "xa_main", null, 1000n, null, sym("done"), "123", acc_59);
   const m39b = "(air-module m39b\n                  (func xa_main () -> (i64)\n                    (block entry ()\n                      (h.arena.enter)\n                      (= (p ptr) (l.alloc (i 24) (i 8)))\n                      (l.store i64 p (i 8) (i 123))\n                      (= c0 (h.const 0))\n                      (= _k (h.arena.exit c0))\n                      (= (boom i64) (l.load i64 p (i 8)))\n                      (ret boom))))";
-  const acc_60 = xaireStCheck("39b.arena_interior_uaf", m39b, "xa_main", null, 1000n, null, sym("trap"), "arena-use-after-free", acc_59);
+  const acc_61 = xaireStCheck("39b.arena_interior_uaf", m39b, "xa_main", null, 1000n, null, sym("trap"), "arena-use-after-free", acc_60);
   const m39c = "(air-module m39c\n                  (func xa_main () -> (val)\n                    (block entry ()\n                      (h.arena.enter)\n                      (= a (h.const 1152921504606846976))\n                      (= big (h.mul a a))\n                      (= c0 (h.const 0))\n                      (= _k (h.arena.exit c0))\n                      (= c1 (h.const 1))\n                      (= boom (h.add big c1))\n                      (ret boom))))";
-  const acc_61 = xaireStCheck("39c.arena_bigint_uaf", m39c, "xa_main", null, 1000n, null, sym("trap"), "arena-use-after-free", acc_60);
+  const acc_62 = xaireStCheck("39c.arena_bigint_uaf", m39c, "xa_main", null, 1000n, null, sym("trap"), "arena-use-after-free", acc_61);
   const m40 = "(air-module m40\n                 (data dstr string \"frozen\")\n                 (func xa_main ((m val)) -> (val b1 b1 b1 val b1 b1 val)\n                   (block entry ((m val))\n                     (= knil (h.const nil))\n                     (h.case knil ((nil bnil)) (default bdef)))\n                   (block bdef ()\n                     (= z0 (h.const 0))\n                     (= b0 (l.eq (i 0) (i 1)))\n                     (ret z0 b0 b0 b0 z0 b0 b0 z0))\n                   (block bnil ()\n                     (= big1 (h.const 1152921504606846976))\n                     (= big2 (h.const 1152921504606846976))\n                     (= (neq b1) (h.num.eq big1 big2))\n                     (= c3 (h.const 3)) (= c5 (h.const 5))\n                     (= (flt b1) (h.fx.lt c3 c5))\n                     (= c7 (h.const 7))\n                     (= (isf b1) (h.is fix c7))\n                     (= c55 (h.const 55))\n                     (= m1 (call.rt rt_b_put m (sym k) c55))\n                     (= mv (h.map.get m1 (sym k)))\n                     (= (p ptr) (l.alloc (i 16) (i 8)))\n                     (= (pi i64) (l.bitcast i64 p))\n                     (= (p_ok b1) (l.gt pi (i 0)))\n                     (= s1 (h.const (data dstr)))\n                     (= s2 (h.const (data dstr)))\n                     (= (deq b1) (h.eq s1 s2))\n                     (= stv (h.struct.new raw-i64-struct (i 7)))\n                     (ret mv neq flt isf m1 p_ok deq stv))))";
-  const acc_62 = xaireStCheck("40.hcase_nil_newops_rtbput_fmt", m40, "xa_main", [new Map()], 1000n, null, sym("done"), "(values 55 t t t #{k:55} t t #<struct raw-i64-struct 7>)", acc_61);
+  const acc_63 = xaireStCheck("40.hcase_nil_newops_rtbput_fmt", m40, "xa_main", [new Map()], 1000n, null, sym("done"), "(values 55 t t t #{k:55} t t #<struct raw-i64-struct 7>)", acc_62);
   const m40b = "(air-module m40b\n                  (func helper () -> (val) (block entry () (= r1 (h.const 1)) (ret r1)))\n                  (func xa_main () -> (val)\n                    (block entry ()\n                      (h.catch.enter (blk h))\n                      (tailcall helper))\n                    (block h () (= r2 (h.const 2)) (ret r2))))";
-  const acc_63 = xaireStCheck("40b.tailcall_inside_catch_trap", m40b, "xa_main", null, 1000n, null, sym("trap"), "user", acc_62);
+  const acc_64 = xaireStCheck("40b.tailcall_inside_catch_trap", m40b, "xa_main", null, 1000n, null, sym("trap"), "user", acc_63);
   const m41 = "(air-module m41\n                 (func vec ((x val)) -> (val) (block entry ((x val)) (= r (h.add x x)) (ret r)))\n                 (func xa_main () -> (val val b1 b1 b1 b1 val val i64 i64 val val b1 val)\n                   (block entry ()\n                     (= cnil (h.const nil))\n                     (= nc (h.car cnil))\n                     (= nd (h.cdr cnil))\n                     (= sa (h.const (sym a)))\n                     (= sb (h.const (sym b)))\n                     (= (wa i64) (l.val.bits sa))\n                     (= (wb i64) (l.val.bits sb))\n                     (= (sym-diff b1) (l.ne wa wb))\n                     (= (sym-same b1) (l.eq wa wa))\n                     (= (lnil b1) (h.is list cnil))\n                     (= c1 (h.const 1))\n                     (= p (h.cons c1 cnil))\n                     (= (lpair b1) (h.is list p))\n                     (= hd (l.load val p (i 7)))\n                     (= tl (l.load val p (i 15)))\n                     (= v (call.rt rt_b_vec c1 c1))\n                     (= (vh i64) (l.load i64 v (i -5)))\n                     (= (vh_k i64) (l.and vh (i 248)))\n                     (= fv (h.f64.box (f 1.5)))\n                     (= (fh i64) (l.load i64 fv (i -5)))\n                     (= (fh_k i64) (l.and fh (i 248)))\n                     (= fnp (call.rt rt_b_numberp fv))\n                     (= inp (call.rt rt_b_numberp c1))\n                     (= (fnum b1) (h.is number fv))\n                     (= bclo (h.clo.new __xa_b_vec))\n                     (= bv (call.clo bclo c1 c1))\n                     (ret nc nd sym-diff sym-same lnil lpair hd tl vh_k fh_k fnp inp fnum bv))))";
-  const acc_64 = xaireStCheck("41.m2_neon_eval_fixes", m41, "xa_main", null, 1000n, null, sym("done"), "(values nil nil t t t t 1 nil 104 216 nil t t #(1 1))", acc_63);
+  const acc_65 = xaireStCheck("41.m2_neon_eval_fixes", m41, "xa_main", null, 1000n, null, sym("done"), "(values nil nil t t t t 1 nil 104 216 nil t t #(1 1))", acc_64);
   const m41b = "(air-module m41b\n                  (func xa_main () -> (val)\n                    (block entry ()\n                      (= c42 (h.const 42))\n                      (= r (h.car c42))\n                      (ret r))))";
-  const acc_65 = xaireStCheck("41b.hcar_int_trap", m41b, "xa_main", null, 1000n, null, sym("trap"), "type", acc_64);
+  const acc_66 = xaireStCheck("41b.hcar_int_trap", m41b, "xa_main", null, 1000n, null, sym("trap"), "type", acc_65);
   const m42 = "(air-module m42\n                 (func add_caps ((x val)) -> (val)\n                   (block entry ((x val))\n                     (= sc (l.clo.self))\n                     (= c0 (l.load val sc (i 36)))\n                     (= c1 (l.load val sc (i 44)))\n                     (= s0 (h.add c0 c1))\n                     (= s1 (h.add s0 x))\n                     (ret s1)))\n                 (func xa_main () -> (val)\n                   (block entry ()\n                     (= a (h.const 10))\n                     (= b (h.const 20))\n                     (= x (h.const 12))\n                     (= clo (h.clo.new add_caps a b))\n                     (= r (call.clo clo x))\n                     (ret r))))";
-  const acc_66 = xaireStCheck("42.l_clo_self", m42, "xa_main", null, 1000n, null, sym("done"), "42", acc_65);
+  const acc_67 = xaireStCheck("42.l_clo_self", m42, "xa_main", null, 1000n, null, sym("done"), "42", acc_66);
   const m43 = "(air-module m43\n                 (attrs privileged)\n                 (data d_bytes bytes \"abc\")\n                 (data d_raw raw (1 2 3))\n                 (func xa_main () -> (val val val i64 b1 b1 b1 b1 b1 i64)\n                   (block entry ()\n                     (= (hp0 i64) (l.hp.get))\n                     (= (hl0 i64) (l.hl.get))\n                     (= (fp0 i64) (l.fp.get))\n                     (= (fp_ok b1) (l.ne fp0 (i 0)))\n                     (= (sa1 i64) (l.sym.addr (sym rt_symtab)))\n                     (= (sa2 i64) (l.sym.addr (sym rt_symtab)))\n                     (= (sa3 i64) (l.sym.addr (sym rt_other)))\n                     (= (sa_eq b1) (l.eq sa1 sa2))\n                     (= (sa_ne b1) (l.ne sa1 sa3))\n                     (= (p0 ptr) (l.i64.to.ptr hp0))\n                     (= (p1 ptr) (l.ptr.add p0 (i 8)))\n                     (= (p2 ptr) (l.ptr.add p0 (i 16)))\n                     (= (i1 i64) (l.ptr.to.i64 p1))\n                     (= (delta i64) (l.sub i1 hp0))\n                     (l.store i64 p0 (i 0) (i 6152))\n                     (= c10 (h.const 10))\n                     (= c20 (h.const 20))\n                     (l.store val p1 (i 0) c10)\n                     (l.store val p2 (i 0) c20)\n                     (= (nhp i64) (l.add hp0 (i 24)))\n                     (l.hp.set nhp)\n                     (= (hp1 i64) (l.hp.get))\n                     (= (hp_ok b1) (l.eq hp1 nhp))\n                     (= (nhl i64) (l.add hl0 (i 4096)))\n                     (l.hl.set nhl)\n                     (= (hl1 i64) (l.hl.get))\n                     (= (hl_ok b1) (l.eq hl1 nhl))\n                     (= (tagw i64) (l.add hp0 (i 1)))\n                     (= (pv val) (l.val.from.i64 tagw))\n                     (= (v7 val) (l.val.from.i64 (i 56)))\n                     (= (vnil val) (l.val.from.i64 (i 7)))\n                     (l.tc.store i64 (sym gc-minor-cnt) (i 42))\n                     (= (mc i64) (l.tc.load i64 (sym gc-minor-cnt)))\n                     (ret pv v7 vnil delta fp_ok hp_ok sa_eq sa_ne hl_ok mc))))";
-  const acc_67 = xaireStCheck("43.m4a_priv_ops_and_tc", m43, "xa_main", null, 1000n, null, sym("done"), "(values (10 . 20) 7 nil 8 t t t t t 42)", acc_66);
+  const acc_68 = xaireStCheck("43.m4a_priv_ops_and_tc", m43, "xa_main", null, 1000n, null, sym("done"), "(values (10 . 20) 7 nil 8 t t t t t 42)", acc_67);
   const m44 = "(air-module m44\n                 (func xa_main () -> (val)\n                   (block entry ()\n                     (= (v val) (l.tc.load extra-args (i -1)))\n                     (ret v))))";
-  const acc_68 = xaireStCheck("44.tc_oob_trap", m44, "xa_main", null, 1000n, null, sym("trap"), "bounds", acc_67);
+  const acc_69 = xaireStCheck("44.tc_oob_trap", m44, "xa_main", null, 1000n, null, sym("trap"), "bounds", acc_68);
   const m45 = "(air-module m45\n                 (data db bytes (65 66 67))\n                 (func xa_main () -> (val)\n                   (block entry ()\n                     (= b (h.const (data db)))\n                     (ret b))))";
-  const acc_69 = xaireStCheck("45.data_bytes_list", m45, "xa_main", null, 1000n, null, sym("done"), "\"ABC\"", acc_68);
+  const acc_70 = xaireStCheck("45.data_bytes_list", m45, "xa_main", null, 1000n, null, sym("done"), "\"ABC\"", acc_69);
   const m46 = "(air-module m46\n                 (data dr raw (10 20 30 40))\n                 (func xa_main () -> (i64)\n                   (block entry ()\n                     (= (b0 i8) (l.load i8 (data dr) (i 0)))\n                     (= (b2 i8) (l.load i8 (data dr) (i 2)))\n                     (= (w0 i64) (l.zext i64 b0))\n                     (= (w2 i64) (l.zext i64 b2))\n                     (= (s i64) (l.add w0 w2))\n                     (ret s))))";
-  const acc_70 = xaireStCheck("46.data_raw_bytes", m46, "xa_main", null, 1000n, null, sym("done"), "40", acc_69);
+  const acc_71 = xaireStCheck("46.data_raw_bytes", m46, "xa_main", null, 1000n, null, sym("done"), "40", acc_70);
   const m47 = "(air-module m47\n                 (attrs privileged)\n                 (func xa_main () -> (i64 i64 i64 i64 b1)\n                   (attrs (effects read write sync) (caps))\n                   (block entry ()\n                     (= (buf ptr) (l.alloca (i 24)))\n                     (= (z0 i64) (l.load i64 buf (i 0)))\n                     (= (z1 i64) (l.load i64 buf (i 16)))\n                     (l.store i64 buf (i 0) (i 12345))\n                     (l.store i64 buf (i 8) (i 67890))\n                     (= (v0 i64) (l.load i64 buf (i 0)))\n                     (= (v1 i64) (l.load i64 buf (i 8)))\n                     (= (addr i64) (l.ptr.to.i64 buf))\n                     (= (rem i64) (l.urem addr (i 16)))\n                     (= (aligned b1) (l.eq rem (i 0)))\n                     (l.icache.flush addr (i 32))\n                     (ret z0 z1 v0 v1 aligned))))";
-  const acc_71 = xaireStCheck("47.m4b_alloca_icache", m47, "xa_main", null, 1000n, null, sym("done"), "(values 0 0 12345 67890 t)", acc_70);
-  return reverse(acc_71);
+  const acc_72 = xaireStCheck("47.m4b_alloca_icache", m47, "xa_main", null, 1000n, null, sym("done"), "(values 0 0 12345 67890 t)", acc_71);
+  return reverse(acc_72);
 }
 
 /** Prints failing self-test diagnostics to stderr, prints the pass/total summary, and returns exit code 0 or 1. */

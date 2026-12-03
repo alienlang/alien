@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 494 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 495 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1122,7 +1122,9 @@ def xa_air_op_info_l(op):
         else:
             return xa_air_op_info_l_tz(op)
 
-# Operation metadata table for AIR-L SIMD vector ops (v.*).
+# Operation metadata table for AIR-L SIMD vector ops (v.*). `v.widen` widens the low lanes of a vector to
+# double-width lanes (f32 -> f64 exactly, i32 -> i64 sign-extended); `v.or` is the lane-wise bitwise OR; `v.extract` reads lane k (scalar type) or the k-th narrower sub-vector (vector type);
+# `v.zeroupper` marks the end of a 256-bit region (x86-64 `vzeroupper`, a no-op elsewhere).
 def xa_air_op_info_v(op):
     if al_equal(op, "v.load"):
         return ["l", "op", 3, 3, 1, 16]
@@ -1131,6 +1133,8 @@ def xa_air_op_info_v(op):
     elif al_equal(op, "v.add"):
         return ["l", "op", 2, 2, 0, 0]
     elif al_equal(op, "v.mul"):
+        return ["l", "op", 2, 2, 0, 0]
+    elif al_equal(op, "v.or"):
         return ["l", "op", 2, 2, 0, 0]
     elif al_equal(op, "v.fma"):
         return ["l", "op", 3, 3, 0, 0]
@@ -1142,6 +1146,12 @@ def xa_air_op_info_v(op):
         return ["l", "op", 1, 2, 0, 0]
     elif al_equal(op, "v.reduce"):
         return ["l", "op", 1, 3, 0, 0]
+    elif al_equal(op, "v.widen"):
+        return ["l", "op", 1, 2, 0, 0]
+    elif al_equal(op, "v.extract"):
+        return ["l", "op", 3, 3, 0, 0]
+    elif al_equal(op, "v.zeroupper"):
+        return ["l", "op", 0, 0, 128, 0]
     else:
         return None
 
@@ -1924,7 +1934,7 @@ def xa_air_parse_tc_args(op, a0, rest, n):
 
 # Identifies conversion and broadcast ops that accept an optional leading target-type argument.
 def xa_air_parse_opt_width_op_p(op):
-    return (al_equal(op, "l.zext") or (al_equal(op, "l.sext") or (al_equal(op, "l.trunc") or (al_equal(op, "l.bitcast") or (al_equal(op, "v.broadcast") or al_equal(op, "v.movemask"))))))
+    return (al_equal(op, "l.zext") or (al_equal(op, "l.sext") or (al_equal(op, "l.trunc") or (al_equal(op, "l.bitcast") or (al_equal(op, "v.broadcast") or (al_equal(op, "v.movemask") or (al_equal(op, "v.widen") or al_equal(op, "v.extract"))))))))
 
 # Dispatches op-specific argument parsing so bare types, symbols, kinds, facts, and h.case arms normalize cleanly.
 def xa_air_parse_op_args(op, raw_args):
@@ -3462,6 +3472,13 @@ def xa_air_v_float_type_p(ty):
 def xa_air_v_vec_type_p(ty):
     return (pairp(ty) and (al_equal(head(ty), sym("vec")) and (pairp(tail(ty)) and pairp(tail(tail(ty))))))
 
+# Whether a `v.extract` sub-vector result is 4, 8 or 16 bytes (the part sizes both backends move as one unit).
+def xa_air_v_extract_part_bytes_ok_p(vty):
+    ety = str(nth(1, vty))
+    eb = (1 if (al_equal(ety, "i8") or al_equal(ety, "u8")) else (2 if al_equal(ety, "i16") else (4 if (al_equal(ety, "i32") or al_equal(ety, "f32")) else 8)))
+    nb = (eb * nth(2, vty))
+    return (al_bool(al_num_eq(nb, 4)) or (al_bool(al_num_eq(nb, 8)) or al_bool(al_num_eq(nb, 16))))
+
 # Tests whether a type belongs to the FP/SIMD register class (scalar float or vector).
 def xa_air_v_fp_type_p(ty):
     return al_or(xa_air_v_float_type_p(ty), lambda: xa_air_v_vec_type_p(ty))
@@ -4669,18 +4686,59 @@ def xa_air_v_check_inst_typing(inst, valtbl, blocks, data_map, fn_map, priv_p, f
             return e3
         else:
             return xa_air_v_push_err(e3, fn_name, blk_name, src, "v.store value must be vec matching imm-type")
-    elif (al_equal(opstr, "v.add") or al_equal(opstr, "v.mul") or al_equal(opstr, "v.fma") or al_equal(opstr, "v.cmpeq")):
+    elif (al_equal(opstr, "v.add") or al_equal(opstr, "v.mul") or al_equal(opstr, "v.fma") or al_equal(opstr, "v.cmpeq") or al_equal(opstr, "v.or")):
         e1 = (errs if (al_num_eq(ndsts, 1) and al_truthy(xa_air_v_vec_type_p(d0ty))) else xa_air_v_push_err(errs, fn_name, blk_name, src, (opstr + " must produce vec dst")))
         return xa_air_v_check_all_args_type(args, d0ty, valtbl, fn_name, blk_name, src, opstr, e1)
     elif al_equal(opstr, "v.broadcast"):
         has_ty = (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")))
         src_op = ((nth(1, args) if pairp(tail(args)) else None) if al_truthy(has_ty) else head(args))
         sty = xa_air_v_op_type(src_op, valtbl)
+        ety = (nth(1, d0ty) if al_truthy(xa_air_v_vec_type_p(d0ty)) else None)
         e1 = (errs if (al_num_eq(ndsts, 1) and al_truthy(xa_air_v_vec_type_p(d0ty))) else xa_air_v_push_err(errs, fn_name, blk_name, src, "v.broadcast must produce vec dst"))
-        if (al_truthy(xa_air_v_vec_type_p(d0ty)) and (not (sty is None)) and al_truthy(xa_air_type_eq_p(sty, nth(1, d0ty)))):
+        if ((not (ety is None)) and (not (sty is None)) and (al_truthy(xa_air_type_eq_p(sty, ety)) or (al_truthy(xa_air_v_type_is_p(sty, "i64")) and (al_equal(ety, "i8") or al_equal(ety, "i16") or al_equal(ety, "i32"))) or (al_equal(ety, "f32") and al_eq(xa_air_v_op_tag(src_op), sym("imm-f"))))):
             return e1
         else:
             return xa_air_v_push_err(e1, fn_name, blk_name, src, "v.broadcast arg must match vec element type")
+    elif al_equal(opstr, "v.widen"):
+        has_ty = (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")))
+        mty = (xa_air_v_op_arg1(head(args)) if al_truthy(has_ty) else None)
+        rem = (tail(args) if al_truthy(has_ty) else args)
+        src_op = (head(rem) if pairp(rem) else None)
+        sty = xa_air_v_op_type(src_op, valtbl)
+        pair_ok = (((((al_equal(nth(1, sty), "f32") and al_equal(nth(1, d0ty), "f64")) or (al_equal(nth(1, sty), "i32") and al_equal(nth(1, d0ty), "i64"))) and al_bool((nth(2, sty) >= nth(2, d0ty)))) if al_truthy(xa_air_v_vec_type_p(d0ty)) else None) if al_truthy(xa_air_v_vec_type_p(sty)) else None)
+        e0 = (errs if (pairp(rem) and (tail(rem) is None)) else xa_air_v_push_err(errs, fn_name, blk_name, src, "v.widen expects exactly 1 vector operand"))
+        e1 = (e0 if al_num_eq(ndsts, 1) else xa_air_v_push_err(e0, fn_name, blk_name, src, "v.widen must produce one vec dst"))
+        e2 = (e1 if ((mty is None) or (d0ty is None) or al_truthy(xa_air_type_eq_p(d0ty, mty))) else xa_air_v_push_err(e1, fn_name, blk_name, src, "v.widen dst mismatches imm-type"))
+        if al_truthy(pair_ok):
+            return e2
+        else:
+            return xa_air_v_push_err(e2, fn_name, blk_name, src, "v.widen needs (vec f32 M)->(vec f64 N) or (vec i32 M)->(vec i64 N), M >= N")
+    elif al_equal(opstr, "v.extract"):
+        has_ty = (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")))
+        mty = (xa_air_v_op_arg1(head(args)) if al_truthy(has_ty) else None)
+        rem = (tail(args) if al_truthy(has_ty) else args)
+        src_op = (head(rem) if pairp(rem) else None)
+        k_op = (nth(1, rem) if (pairp(rem) and pairp(tail(rem))) else None)
+        sty = xa_air_v_op_type(src_op, valtbl)
+        k = (xa_air_v_op_arg1(k_op) if ((not (k_op is None)) and al_eq(xa_air_v_op_tag(k_op), sym("imm-i"))) else -1)
+        e0 = (errs if (al_truthy(has_ty) and al_num_eq(ndsts, 1) and (not (d0ty is None)) and al_truthy(xa_air_type_eq_p(d0ty, mty))) else xa_air_v_push_err(errs, fn_name, blk_name, src, "v.extract needs one dst of its imm-type"))
+        e1 = (e0 if (pairp(rem) and pairp(tail(rem)) and (tail(tail(rem)) is None) and (k >= 0)) else xa_air_v_push_err(e0, fn_name, blk_name, src, "v.extract expects a vector and an immediate index"))
+        if (not al_truthy(xa_air_v_vec_type_p(sty))):
+            return xa_air_v_push_err(e1, fn_name, blk_name, src, "v.extract arg must be vec")
+        elif al_truthy(xa_air_v_vec_type_p(d0ty)):
+            if (al_equal(nth(1, d0ty), nth(1, sty)) and (al_wrap((nth(2, d0ty) * al_wrap((k + 1)))) <= nth(2, sty)) and al_truthy(xa_air_v_extract_part_bytes_ok_p(d0ty))):
+                return e1
+            else:
+                return xa_air_v_push_err(e1, fn_name, blk_name, src, "v.extract sub-vector out of range, element mismatch, or not 4, 8 or 16 bytes")
+        elif ((not (d0ty is None)) and al_truthy(xa_air_type_eq_p(d0ty, nth(1, sty))) and (k < nth(2, sty))):
+            return e1
+        else:
+            return xa_air_v_push_err(e1, fn_name, blk_name, src, "v.extract lane out of range or element mismatch")
+    elif al_equal(opstr, "v.zeroupper"):
+        if (al_num_eq(ndsts, 0) and (args is None)):
+            return errs
+        else:
+            return xa_air_v_push_err(errs, fn_name, blk_name, src, "v.zeroupper takes no operands and no dsts")
     elif al_equal(opstr, "v.movemask"):
         has_ty = (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")))
         mty = (xa_air_v_op_arg1(head(args)) if al_truthy(has_ty) else None)

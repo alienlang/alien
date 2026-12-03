@@ -2035,6 +2035,46 @@
     ((and (eq actual 'empty-list) (xan-list-kind-p expected)) t)
     (t nil)))
 
+;; ---- Unvalidated value kinds (soundness fixes V-01/V-02/V-04/V-05) ----
+;; Runtime guards (params, returns, accessors, constructors) check only a value's top-level shape: container
+;; elements, ADT payloads, generic struct fields and every `bool` are never checked, and boxed structs/ADTs can
+;; be forged with vec-set. A value read from such a position gets kind (utd . K). Arithmetic and comparisons
+;; with a validated int operand (which trap on any non-integer) and re-validating boundaries accept it; every
+;; other use (equal/eq, fx ops, truthiness of non-bools, element reads, ...) fails closed.
+
+;; True for an unvalidated (utd . K) kind.
+(def xan-utd-p (k)
+  (and (pairp k) (eq (car k) 'utd)))
+
+;; Strip a top-level unvalidated wrapper, leaving validated kinds unchanged.
+(def xan-strip-utd (k)
+  (if (xan-utd-p k) (cdr k) k))
+
+;; Kind of a value read from an unchecked position; opaque type parameters and 'any are left unchanged.
+(def xan-utd-kind (k)
+  (cond
+    ((or (null k) (eq k 'any) (xan-utd-p k)) k)
+    ((and (pairp k) (eq (car k) 'tparam)) k)
+    (t (cons 'utd k))))
+
+;; True for an unvalidated int, which may hold a BigInt, a float, nil or any other value at runtime.
+(def xan-utd-int-p (k)
+  (and (xan-utd-p k) (eq (cdr k) 'int)))
+
+;; True for a canonical or unvalidated bool, usable only in truthiness positions.
+(def xan-boolish-kind-p (k)
+  (or (eq k 'bool) (and (xan-utd-p k) (eq (cdr k) 'bool))))
+
+;; Kind compatibility at a runtime-checked boundary (call arg, ctor/updater field, result): the guard re-validates
+;; the top-level shape, so (utd . K) passes where K is expected; an unchecked bool passes only with allow-bool.
+(def xan-kind-guard-compat-p (actual expected allow-bool)
+  (cond
+    ((xan-kind-compat-p actual expected) t)
+    ((and (xan-utd-p actual) (not (xan-utd-p expected)))
+     (and (or allow-bool (not (eq (cdr actual) 'bool)))
+          (xan-kind-compat-p (cdr actual) expected)))
+    (t nil)))
+
 ;; First pass: collect type arities (tmap: sym -> arity) and raw type aliases (amap: sym -> (vec tparams target)),
 ;; rejecting case-insensitive duplicate type names across struct, data, and type declarations.
 (def xan-collect-type-arities (forms tmap amap anames seen-low)
@@ -2460,6 +2500,56 @@
            (vec (reverse reqs) (reverse ens) (reverse decs) rest)))
         (vec (reverse reqs) (reverse ens) (reverse decs) rest)))))
 
+;; Explicit-stack mirror of the compiler's xa-ret-mentions-result-loop: does an unquoted `result` symbol occur
+;; anywhere in a form, call heads included (quote and __xa_vec_lit subforms skipped)?
+(def xan-cc-ret-mentions-result-loop (stk)
+  (if (null stk)
+    nil
+    (let ((e (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((symbolp e)
+         (if (equal (string-downcase (str e)) "result") t (xan-cc-ret-mentions-result-loop rem)))
+        ((pairp e)
+         (let ((hd (car e)))
+           (if (and (symbolp hd)
+                    (or (equal (string-downcase (str hd)) "quote") (equal (str hd) "__xa_vec_lit")))
+             (xan-cc-ret-mentions-result-loop rem)
+             (xan-cc-ret-mentions-result-loop (cons (car e) (cons (cdr e) rem))))))
+        (t (xan-cc-ret-mentions-result-loop rem))))))
+
+;; Mirror of the compiler's xa-ret-pred-head-p (second return-spec item starts with a refinement predicate).
+(def xan-cc-ret-pred-head-p (p0)
+  (and (pairp p0)
+       (symbolp (car p0))
+       (let ((s (string-downcase (str (car p0)))))
+         (or (equal s "=") (equal s "<") (equal s ">") (equal s "<=") (equal s ">=")
+             (equal s "fx=") (equal s "fx<") (equal s "fx>") (equal s "fx<=") (equal s "fx>=")
+             (equal s "f64=") (equal s "f64<") (equal s "f64>")
+             (equal s "and") (equal s "or") (equal s "not") (equal s "eq") (equal s "equal")
+             (equal s "null") (equal s "pairp") (equal s "vecp") (equal s "pvecp") (equal s "mapp")
+             (equal s "numberp") (equal s "stringp") (equal s "symbolp")))))
+
+;; Decide exactly like the compiler's return splitter whether `(T0 P0)` is a refinement (type T0 plus runtime
+;; ensures P0), so no contract the compiler emits is dropped (e.g. `(list (fail result))`, V-03).
+(def xan-cc-ret-split-p (rawret tmap tp-set)
+  (if (not (and (pairp rawret) (fx= (xan-proper-list-len rawret) 2) (pairp (cadr rawret))))
+    nil
+    (let* ((t0 (car rawret))
+           (p0 (cadr rawret))
+           (ment (and (not (has tp-set 'result)) (xan-cc-ret-mentions-result-loop (list p0)))))
+      (if (not (symbolp t0))
+        t
+        (let ((ts (string-downcase (str t0))))
+          (cond
+            ((or (equal ts "values") (equal ts "fn") (equal ts "struct")) nil)
+            ;; A declared type with type parameters splits only when P0 mentions `result`; arity 0 always splits.
+            ((and (not (null tmap)) (has tmap t0))
+             (if (fx> (get tmap t0) 0) ment t))
+            ((or (equal ts "list") (equal ts "vec") (equal ts "pvec") (equal ts "!vec"))
+             (or ment (xan-cc-ret-pred-head-p p0)))
+            (t t)))))))
+
 ;; Parse a plain or polymorphic def/defun/def- form ->
 ;; (cons t (vec nm pnames ptypes ret-ty cap-mode cap-spec reqs ens decs body fn-tparams))
 (def xan-parse-defun (f tmap norm-amap)
@@ -2486,12 +2576,15 @@
                     (rest0 (cddr (cdr f)))
                     (has-ret (and (pairp rest0) (xan-arrow-sym-p (car rest0)) (pairp (cdr rest0))))
                     (ret-spec (if has-ret (cadr rest0) nil))
-                    (ret-is-ref (and has-ret (not (xan-type-expr-p ret-spec tmap tp-set))
-                                     (pairp ret-spec) (fx= (xan-proper-list-len ret-spec) 2)
-                                     (pairp (cadr ret-spec))))
+                    (ret-is-ref (and has-ret (xan-cc-ret-split-p ret-spec tmap tp-set)))
                     (raw-ret-ty (if has-ret (if ret-is-ref (car ret-spec) ret-spec) nil))
                     (iens (if ret-is-ref (list (cadr ret-spec)) nil)))
-               (xan-let-ok ((ret-ty (if has-ret
+               (xan-let-ok ((_amb (if (and ret-is-ref (xan-type-expr-p ret-spec tmap tp-set))
+                                    (cons nil (cat "Ambiguous return spec in " (str nm)
+                                                   ": the compiler treats it as a refinement because it mentions `result`"
+                                                   " (rename the `result`/`Result` type or alias)"))
+                                    (cons t nil)))
+                            (ret-ty (if has-ret
                                       (xan-resolve-type-expr raw-ret-ty tmap norm-amap tp-set (cat "return type of " (str nm)))
                                       (cons t nil))))
                  (let* ((rest1 (if has-ret (cddr rest0) rest0))
@@ -5728,8 +5821,10 @@
     m
     (xan-bind-tparams (cdr tps) (cdr ks) (put m (car tps) (car ks)))))
 
-;; Unify formal type expression against actual kind to infer polymorphic type parameters.
-(def xan-unify-one (fty ak tp-set bind)
+;; Unify formal type expression against actual kind to infer polymorphic type parameters (an unvalidated actual
+;; binds through its validated shape; trust is tracked on values, never inside type arguments).
+(def xan-unify-one (fty ak0 tp-set bind)
+  (let ((ak (xan-strip-utd ak0)))
   (cond
     ((and (symbolp fty) (has tp-set fty))
      (if (has bind fty)
@@ -5765,7 +5860,7 @@
                (eq (car fty) (cadr ak)))
           (xan-unify-list (cdr fty) (cddr ak) tp-set bind))
          (t (cons t bind)))))
-    (t (cons t bind))))
+    (t (cons t bind)))))
 
 ;; Pointwise-unify formal field types against actual argument kinds to infer generic type parameters.
 (def xan-unify-list (ftys aks tp-set bind)
@@ -5941,7 +6036,7 @@
        (let* ((bk (get env expr))
               (vid (car bk))
               (k (cdr bk)))
-         (if (not (eq k 'bool))
+         (if (not (xan-boolish-kind-p k))
            (xan-err-cat "Non-bool variable used as condition: " (str expr))
            (xan-let-ok ((t-pr (xan-vc-prune-states (list (xan-st-add-tne st vid (xan-st-false-id))) nil))
                         (f-pr (xan-vc-prune-states (list (xan-st-add-teq st vid (xan-st-false-id))) nil)))
@@ -6049,11 +6144,27 @@
            (vid (at b 0))
            (k (at b 1))
            (st (at b 2)))
-      (if (not (eq k 'bool))
+      (if (not (xan-boolish-kind-p k))
         (xan-err-cat "Expected bool expression in condition, got " (str k))
         (xan-vc-cond-from-bool-brs (cdr brs)
           (cons (xan-st-add-tne st vid (xan-st-false-id)) tacc)
           (cons (xan-st-add-teq st vid (xan-st-false-id)) facc))))))
+
+;; Admissible int operand kinds for a comparison (or a validated-result arithmetic op): both validated, or exactly
+;; one unvalidated and non-fx (the runtime traps on any non-integer operand there, so exact integer semantics hold).
+(def xan-int-operands-ok-p (ka kb is-fx)
+  (or (and (eq ka 'int) (eq kb 'int))
+      (and (not is-fx)
+           (or (and (eq ka 'int) (xan-utd-int-p kb))
+               (and (xan-utd-int-p ka) (eq kb 'int))))))
+
+;; Result kind of a non-fx int arithmetic op, or nil when inadmissible: two unvalidated operands give an unvalidated
+;; result (float + float does not trap), any validated operand gives a validated int (mixed operands trap).
+(def xan-arith-result-kind (ka kb is-fx)
+  (cond
+    ((xan-int-operands-ok-p ka kb is-fx) 'int)
+    ((and (not is-fx) (xan-utd-int-p ka) (xan-utd-int-p kb)) (cons 'utd 'int))
+    (t nil)))
 
 ;; Split numeric comparison branches (<, <=, >, >=, =, fx*) into true/false linear constraints, proving fixnum bounds on fx*.
 (def xan-vc-cond-cmp-brs (op is-fx brs tacc facc)
@@ -6065,7 +6176,7 @@
            (a (nth 0 (at b 0))) (v2 (nth 1 (at b 0)))
            (ka (nth 0 (at b 1))) (kb (nth 1 (at b 1)))
            (st0 (at b 2)))
-      (if (not (and (eq ka 'int) (eq kb 'int)))
+      (if (not (xan-int-operands-ok-p ka kb is-fx))
         (cons nil (cat "Numeric comparison '" (str op) "' requires int operands, got " (str ka) " and " (str kb)))
         (xan-let-ok ((sr (if is-fx
                            (xan-let-ok ((r1 (xan-vc-prove-range st0 a (xan-fx-min) (xan-fx-max) (cat (str op) " lhs fixnum"))))
@@ -6145,6 +6256,12 @@
             (xan-data-variants-decidable-eq-p (at drec 1) tp-bind smap dmap (put seen key t)))))))
     (t nil)))
 
+;; May runtime `equal` on validated values of kind k be modelled as term equality? Only for scalars: elements,
+;; fields and payloads are never checked (NaN, floats, forged slots), so structural equal can be non-reflexive.
+(def xan-kind-runtime-equal-p (k)
+  (or (eq k 'int) (eq k 'bool) (eq k 'str) (eq k 'sym) (eq k 'empty-list)
+      (eq k 'i64vec) (eq k 'i32vec) (eq k 'u8vec)))
+
 ;; Split (equal a b) branches into equality and disequality states, failing closed on floats or mismatched types.
 (def xan-vc-cond-equal-brs (brs genv tacc facc)
   (if (null brs)
@@ -6156,11 +6273,14 @@
            (ka (nth 0 (at b 1))) (kb (nth 1 (at b 1)))
            (st (at b 2)))
       (cond
+        ((or (xan-utd-p ka) (xan-utd-p kb))
+         (cons nil (cat "equal is unmodeled on an unvalidated value (container element, ADT payload, generic field or bool): " (str ka) " / " (str kb))))
         ((not (or (xan-kind-compat-p ka kb) (xan-kind-compat-p kb ka)))
          (cons nil (cat "equal requires matching types, got " (str ka) " and " (str kb))))
-        ((not (and (xan-kind-decidable-eq-p ka (xan-ge-smap genv) (xan-ge-dmap genv) (map))
-                   (xan-kind-decidable-eq-p kb (xan-ge-smap genv) (xan-ge-dmap genv) (map))))
-         (cons nil (cat "equal is unmodeled on float/opaque type: " (str ka) " / " (str kb))))
+        ((not (or (and (eq ka 'empty-list) (xan-list-kind-p kb))
+                  (and (eq kb 'empty-list) (xan-list-kind-p ka))
+                  (and (xan-kind-runtime-equal-p ka) (xan-kind-runtime-equal-p kb))))
+         (cons nil (cat "equal is unmodeled on float/container/struct/ADT type: " (str ka) " / " (str kb))))
         ((eq ka 'int)
          (let ((d-ab (xan-lin-sub (xan-lin-var a) (xan-lin-var v2)))
                (d-ba (xan-lin-sub (xan-lin-var v2) (xan-lin-var a))))
@@ -6212,7 +6332,7 @@
            (k (at b 1))
            (st (at b 2)))
       (cond
-        ((and (eq op 'null) (eq k 'bool))
+        ((and (eq op 'null) (xan-boolish-kind-p k))
          (xan-vc-cond-list-pred op (cdr brs)
            (cons (xan-st-add-teq st vid (xan-st-false-id)) tacc)
            (cons (xan-st-add-tne st vid (xan-st-false-id)) facc)))
@@ -6318,6 +6438,22 @@
           (xan-vc-prove-int-args-range (cdr aids) (cdr ks) lo hi r desc))
         (xan-vc-prove-int-args-range (cdr aids) (cdr ks) lo hi st desc)))))
 
+;; Discharge the i64 range of int boundary args: prove it for validated actuals; assume it for unvalidated ones where
+;; the boundary has a runtime guard (per-arg flag in gs; the guard traps otherwise) and leave it open elsewhere.
+(def xan-vc-guard-int-args (aids aks ks gs lo hi st desc)
+  (if (null aids)
+    (cons t st)
+    (let ((aid (car aids)) (ak (car aks)) (k (car ks)) (g (car gs)))
+      (cond
+        ((not (eq k 'int))
+         (xan-vc-guard-int-args (cdr aids) (cdr aks) (cdr ks) (cdr gs) lo hi st desc))
+        ((xan-utd-int-p ak)
+         (xan-vc-guard-int-args (cdr aids) (cdr aks) (cdr ks) (cdr gs) lo hi
+           (if g (xan-st-assume-range st aid lo hi) st) desc))
+        (t
+         (xan-let-ok ((r (xan-vc-prove-range st aid lo hi desc)))
+           (xan-vc-guard-int-args (cdr aids) (cdr aks) (cdr ks) (cdr gs) lo hi r desc)))))))
+
 ;; Symbolically evaluate exact and fixnum arithmetic (+, -, *, /, mod, fx*, fxshl), generating overflow and div!=0 VCs.
 (def xan-vc-eval-arith-op (op is-fx brs acc)
   (if (null brs)
@@ -6325,8 +6461,9 @@
     (let* ((b (car brs))
            (ids (at b 0)) (ks (at b 1)) (st0 (at b 2))
            (a (nth 0 ids)) (v2 (nth 1 ids))
-           (ka (nth 0 ks)) (kb (nth 1 ks)))
-      (if (not (and (eq ka 'int) (eq kb 'int)))
+           (ka (nth 0 ks)) (kb (nth 1 ks))
+           (rk (xan-arith-result-kind ka kb is-fx)))
+      (if (null rk)
         (cons nil (cat "Arithmetic op '" (str op) "' requires int operands, got " (str ka) " and " (str kb)))
         (xan-let-ok ((st (if is-fx
                            (xan-let-ok ((r1 (xan-vc-prove-range st0 a (xan-fx-min) (xan-fx-max) (cat (str op) " lhs fixnum"))))
@@ -6339,14 +6476,14 @@
                     (s1 (xan-st-add-eq-int (cdr ar)
                           (xan-lin-sub (xan-lin-var rid) (xan-lin-add (xan-lin-var a) (xan-lin-var v2))))))
                (xan-let-ok ((sr1 (if is-fx (xan-vc-prove-range s1 rid (xan-fx-min) (xan-fx-max) "fx+ result fixnum") (cons t s1))))
-                 (xan-vc-eval-arith-op op is-fx (cdr brs) (cons (vec rid 'int sr1) acc)))))
+                 (xan-vc-eval-arith-op op is-fx (cdr brs) (cons (vec rid rk sr1) acc)))))
             ((or (eq op '-) (eq op 'fx-))
              (let* ((ar (xan-st-alloc-fresh st (vec 'var "__sub" 'int)))
                     (rid (car ar))
                     (s1 (xan-st-add-eq-int (cdr ar)
                           (xan-lin-sub (xan-lin-var rid) (xan-lin-sub (xan-lin-var a) (xan-lin-var v2))))))
                (xan-let-ok ((sr1 (if is-fx (xan-vc-prove-range s1 rid (xan-fx-min) (xan-fx-max) "fx- result fixnum") (cons t s1))))
-                 (xan-vc-eval-arith-op op is-fx (cdr brs) (cons (vec rid 'int sr1) acc)))))
+                 (xan-vc-eval-arith-op op is-fx (cdr brs) (cons (vec rid rk sr1) acc)))))
             ((or (eq op '*) (eq op 'fx*))
              (let* ((ca (xan-vc-known-const a (at st 3)))
                     (cb (xan-vc-known-const v2 (at st 3)))
@@ -6368,7 +6505,7 @@
                     (rid (car res-pair))
                     (s1 (cdr res-pair)))
                (xan-let-ok ((sr1 (if is-fx (xan-vc-prove-range s1 rid (xan-fx-min) (xan-fx-max) "fx* result fixnum") (cons t s1))))
-                 (xan-vc-eval-arith-op op is-fx (cdr brs) (cons (vec rid 'int sr1) acc)))))
+                 (xan-vc-eval-arith-op op is-fx (cdr brs) (cons (vec rid rk sr1) acc)))))
             ((or (eq op '/) (eq op 'mod) (eq op 'fx/) (eq op 'fxmod))
              (xan-let-ok ((s1 (xan-vc-prove-nz st v2 (cat (str op) " divisor != 0"))))
                (let* ((cd (xan-vc-known-const v2 (at s1 3)))
@@ -6390,7 +6527,7 @@
                       (rid (car pair))
                       (s2 (cdr pair)))
                  (xan-let-ok ((sr1 (if is-fx (xan-vc-prove-range s2 rid (xan-fx-min) (xan-fx-max) (cat (str op) " result fixnum")) (cons t s2))))
-                   (xan-vc-eval-arith-op op is-fx (cdr brs) (cons (vec rid 'int sr1) acc))))))
+                   (xan-vc-eval-arith-op op is-fx (cdr brs) (cons (vec rid rk sr1) acc))))))
             ((eq op 'fxshl)
              (let ((ck (xan-vc-known-const v2 (at st 3))))
                (if (or (null ck) (< ck 0) (> ck 60))
@@ -6400,7 +6537,7 @@
                         (rid (car ar))
                         (s1 (xan-st-add-eq-int (cdr ar) (xan-lin-sub (xan-lin-var rid) (xan-lin-var-c a mult)))))
                    (xan-let-ok ((sr1 (xan-vc-prove-range s1 rid (xan-fx-min) (xan-fx-max) "fxshl result fixnum")))
-                     (xan-vc-eval-arith-op op is-fx (cdr brs) (cons (vec rid 'int sr1) acc)))))))
+                     (xan-vc-eval-arith-op op is-fx (cdr brs) (cons (vec rid rk sr1) acc)))))))
             (t (cons nil (cat "Unsupported arithmetic op: " (str op))))))))))
 
 ;; Evaluate typed vector operations with FULL runtime bounds, cap & domain safety VCs
@@ -6617,8 +6754,8 @@
                (xan-vc-eval-vec-op op (cdr brs) (cons (vec rid 'int s1) acc))))))
         (t (xan-err-cat "Unsupported vector op: " (str op)))))))
 
-;; Symbolically evaluate safe stdlib helpers (map-get-or, get-or, vec-get-or, pvec-get-or, list-head-or, try-parse-lisp)
-;; strictly checking container/key/index/default types and fix61 default bounds, emitting opaque deterministic terms.
+;; Symbolically evaluate safe stdlib helpers (map-get-or, get-or, vec-get-or, pvec-get-or, list-head-or, try-parse-lisp),
+;; checking argument types and fix61 defaults; element results are opaque terms of unvalidated (utd) kind.
 (def xan-vc-eval-safe-stdlib (op brs acc)
   (if (null brs)
     (cons t (reverse acc))
@@ -6644,9 +6781,9 @@
                                       (xan-vc-prove-range st (nth 2 ids) (xan-fx-min) (xan-fx-max) (cat (str op) " default fix61"))
                                       (cons t st))))
                      (let* ((ar (xan-st-app s1 "map-get-or" 'map-get-or ids exp-vk))
-                            (rid (car ar))
-                            (s2 (if (eq exp-vk 'int) (xan-st-assume-range (cdr ar) rid (xan-fx-min) (xan-fx-max)) (cdr ar))))
-                       (xan-vc-eval-safe-stdlib op (cdr brs) (cons (vec rid exp-vk s2) acc))))))))))
+                            (rid (car ar)))
+                       ;; The stored value is never checked against V (BigInt, float, NaN, ...): unvalidated.
+                       (xan-vc-eval-safe-stdlib op (cdr brs) (cons (vec rid (xan-utd-kind exp-vk) (cdr ar)) acc))))))))))
         ((eq op 'vec-get-or)
          (if (not (fx= nargs 3))
            (cons nil "vec-get-or requires 3 args")
@@ -6662,9 +6799,8 @@
                                       (xan-vc-prove-range st (nth 2 ids) (xan-fx-min) (xan-fx-max) "vec-get-or default fix61")
                                       (cons t st))))
                      (let* ((ar (xan-st-app s1 "vec-get-or" 'vec-get-or ids ek))
-                            (rid (car ar))
-                            (s2 (if (eq ek 'int) (xan-st-assume-range (cdr ar) rid (xan-fx-min) (xan-fx-max)) (cdr ar))))
-                       (xan-vc-eval-safe-stdlib op (cdr brs) (cons (vec rid ek s2) acc))))))))))
+                            (rid (car ar)))
+                       (xan-vc-eval-safe-stdlib op (cdr brs) (cons (vec rid (xan-utd-kind ek) (cdr ar)) acc))))))))))
         ((eq op 'pvec-get-or)
          (if (not (fx= nargs 3))
            (cons nil "pvec-get-or requires 3 args")
@@ -6680,9 +6816,8 @@
                                       (xan-vc-prove-range st (nth 2 ids) (xan-fx-min) (xan-fx-max) "pvec-get-or default fix61")
                                       (cons t st))))
                      (let* ((ar (xan-st-app s1 "pvec-get-or" 'pvec-get-or ids ek))
-                            (rid (car ar))
-                            (s2 (if (eq ek 'int) (xan-st-assume-range (cdr ar) rid (xan-fx-min) (xan-fx-max)) (cdr ar))))
-                       (xan-vc-eval-safe-stdlib op (cdr brs) (cons (vec rid ek s2) acc))))))))))
+                            (rid (car ar)))
+                       (xan-vc-eval-safe-stdlib op (cdr brs) (cons (vec rid (xan-utd-kind ek) (cdr ar)) acc))))))))))
         ((eq op 'list-head-or)
          (if (not (fx= nargs 2))
            (cons nil "list-head-or requires 2 args")
@@ -6699,9 +6834,8 @@
                                        (xan-vc-prove-range st (nth 1 ids) (xan-fx-min) (xan-fx-max) "list-head-or default fix61")
                                        (cons t st))))
                       (let* ((ar (xan-st-app s1 "list-head-or" 'list-head-or ids ek))
-                             (rid (car ar))
-                             (s2 (if (eq ek 'int) (xan-st-assume-range (cdr ar) rid (xan-fx-min) (xan-fx-max)) (cdr ar))))
-                        (xan-vc-eval-safe-stdlib op (cdr brs) (cons (vec rid ek s2) acc)))))))
+                             (rid (car ar)))
+                        (xan-vc-eval-safe-stdlib op (cdr brs) (cons (vec rid (xan-utd-kind ek) (cdr ar)) acc)))))))
                (t (cons nil "list-head-or requires parameterized (list T) container"))))))
         ((eq op 'try-parse-lisp)
          (if (not (and (fx= nargs 1) (eq (nth 0 ks) 'str)))
@@ -6738,10 +6872,33 @@
   (let ((c0 (xan-vc-ctor-info-of sv (at st 1))))
     (if (not (null c0)) c0 (xan-vc-find-bound-ctor-loop sv (at st 4) (at st 1)))))
 
-;; Evaluate pattern match arm against scrutinee (sv, sk)
-;; Returns (cons t (vec matched-env-sts fallthrough-sts)) | (cons nil err)
-(def xan-vc-match-pat (pat sv sk env st genv from-or is-top)
+;; Is a match pattern catch-all-like (_, else, t, a binding variable, or an (or ...) with such an alternative)?
+(def xan-pat-wild-like-p (pat vmap)
   (cond
+    ((or (eq pat '_) (eq pat 'else) (eq pat t)) t)
+    ((and (symbolp pat) (not (null pat)))
+     (not (and (has vmap pat) (null (at (get vmap pat) 2)))))
+    ((and (pairp pat) (eq (car pat) 'or)) (xan-pats-any-wild-like-p (cdr pat) vmap))
+    (t nil)))
+
+;; Does any pattern in a list look like a catch-all (see xan-pat-wild-like-p)?
+(def xan-pats-any-wild-like-p (ps vmap)
+  (cond
+    ((not (pairp ps)) nil)
+    ((xan-pat-wild-like-p (car ps) vmap) t)
+    (t (xan-pats-any-wild-like-p (cdr ps) vmap))))
+
+;; Match an arm against scrutinee (sv, sk0) -> (cons t (vec matched-env-sts fallthrough-sts)) | (cons nil err); a utd
+;; scrutinee matches on its stripped kind, binders stay utd, and catch-all or t/nil arms on it fail closed.
+(def xan-vc-match-pat (pat sv sk0 env st genv from-or is-top)
+  (let* ((u (xan-utd-p sk0))
+         (sk (xan-strip-utd sk0)))
+  (cond
+    ((and u is-top (pairp sk) (or (eq (car sk) 'data) (eq (car sk) 'struct))
+          (xan-pat-wild-like-p pat (xan-ge-vmap genv)))
+     (cons nil (cat "Catch-all match arm on an unvalidated ADT/struct value (payload, element or generic field) is unmodeled; match every constructor explicitly: " (str sk))))
+    ((and u (or (eq pat t) (null pat)))
+     (cons nil (cat "Pattern t/nil on an unvalidated value is unmodeled: " (str sk))))
     ((or (eq pat '_) (and (eq pat 'else) (not from-or)))
      (cons t (vec (list (cons env st)) nil)))
     ((and (eq pat 'else) from-or)
@@ -6765,8 +6922,8 @@
                  (xan-let-ok ((mp (xan-vc-prune-states (list m-st) nil))
                               (fp (xan-vc-prune-states (list f-st) nil)))
                    (cons t (vec (xan-vc-tag-env env mp nil) fp)))))))
-         ;; Irrefutable pattern variable
-         (cons t (vec (list (cons (put env pat (cons sv sk)) st)) nil)))))
+         ;; Irrefutable pattern variable (keeps an unvalidated scrutinee's utd kind)
+         (cons t (vec (list (cons (put env pat (cons sv sk0)) st)) nil)))))
     ((eq pat t)
      (cond
        ((eq sk 'bool)
@@ -6812,7 +6969,7 @@
      (let ((hd (car pat)))
        (cond
          ((eq hd 'or)
-          (xan-vc-match-or-alts (cdr pat) sv sk env (list st) genv nil))
+          (xan-vc-match-or-alts (cdr pat) sv sk0 env (list st) genv nil))
          ((has (xan-ge-vmap genv) hd)
           ;; ADT Constructor pattern (C p1 ... pk)
           (let* ((vrec (get (xan-ge-vmap genv) hd))
@@ -6846,7 +7003,7 @@
                                      (fp (xan-vc-prune-states (list f-st) nil)))
                           (xan-vc-match-subpats (cdr pat) fids fks (xan-vc-tag-env env mp nil) fp genv))))))))))
          (t (xan-err-cat "Unsupported match pattern: " (str hd))))))
-    (t (cons nil "Unsupported match pattern"))))
+    (t (cons nil "Unsupported match pattern")))))
 
 ;; Pair a symbolic environment with every state in a list.
 (def xan-vc-tag-env (env sts acc)
@@ -6859,15 +7016,14 @@
     (let ((k (xan-type-kind (cdr (car fspecs)) smap dmap tp-bind)))
       (if (null k) (cons nil nil) (xan-vc-field-kinds (cdr fspecs) smap dmap tp-bind (cons k acc))))))
 
-;; Allocate fresh symbolic variables for unpacked ADT constructor fields, assuming fix61 bounds on i64 fields.
+;; Allocate fresh symbolic variables for unpacked ADT constructor fields. No range is assumed: payloads are never
+;; checked by `match` (a forged or generic payload may be a BigInt, float or any other value).
 (def xan-vc-alloc-adt-fields (pats fks st acc)
   (if (null fks)
     (cons (reverse acc) st)
     (let* ((fk (car fks))
-           (ar (xan-st-alloc-fresh st (vec 'var "__adt_f" fk)))
-           (fid (car ar))
-           (s1 (if (eq fk 'int) (xan-st-assume-range (cdr ar) fid (xan-fx-min) (xan-fx-max)) (cdr ar))))
-      (xan-vc-alloc-adt-fields (cdr pats) (cdr fks) s1 (cons fid acc)))))
+           (ar (xan-st-alloc-fresh st (vec 'var "__adt_f" fk))))
+      (xan-vc-alloc-adt-fields (cdr pats) (cdr fks) (cdr ar) (cons (car ar) acc)))))
 
 ;; Constrain sizeof(ctor) = 1 + sum(sizeof(adt_field_i)) to enable structural termination proofs.
 (def xan-vc-add-adt-sizeof-eq (sv-sz fids fks st)
@@ -6893,6 +7049,7 @@
       (xan-vc-match-subpats (cdr pats) (cdr fids) (cdr fks) (at r 0) (at r 1) genv))))
 
 ;; Match one constructor field pattern, expanding nested ADT fields into disjoint variants when refutable.
+;; The field value is bound as unvalidated (utd): `match` never checks payload types.
 (def xan-vc-match-subpat-one (pat fid fk ests genv macc facc)
   (if (null ests)
     (cons t (vec (reverse macc) facc))
@@ -6904,7 +7061,7 @@
       (xan-let-ok ((er (if need-exp
                          (xan-vc-expand-adt-sts fid fk (list st1) genv nil)
                          (cons t (list st1))))
-                   (sr (xan-vc-match-arm-sts pat fid fk env1 er genv nil nil nil)))
+                   (sr (xan-vc-match-arm-sts pat fid (xan-utd-kind fk) env1 er genv nil nil nil)))
         (xan-vc-match-subpat-one pat fid fk (cdr ests) genv
           (xan-rev-append (at sr 0) macc)
           (xan-rev-append (at sr 1) facc))))))
@@ -6959,12 +7116,106 @@
             (xan-vc-expand-adt-sts sv sk (cdr sts) genv (xan-rev-append er acc))))
         (xan-vc-expand-adt-sts sv sk (cdr sts) genv (cons st acc))))))
 
-;; Match arm dispatcher across all clauses (expands ADT scrutinee into exact disjoint variants!)
+;; Check if pattern `p` is a refutable ADT/struct constructor pattern (directly or inside `(or ...)`).
+(def xan-pat-is-ctor-refut-p (p vmap smap)
+  (cond
+    ((and (symbolp p) (not (null p)) (has vmap p) (null (at (get vmap p) 2))) t)
+    ((and (pairp p) (eq (car p) 'or)) (xan-pats-any-ctor-refut-p (cdr p) vmap smap))
+    ((and (pairp p) (symbolp (car p)) (or (has vmap (car p)) (has smap (car p)))) t)
+    (t nil)))
+
+;; True iff any pattern in `ps` is a refutable ADT/struct constructor pattern.
+(def xan-pats-any-ctor-refut-p (ps vmap smap)
+  (cond
+    ((not (pairp ps)) nil)
+    ((xan-pat-is-ctor-refut-p (car ps) vmap smap) t)
+    (t (xan-pats-any-ctor-refut-p (cdr ps) vmap smap))))
+
+;; Record `"C:idx"` keys in `marks` for every constructor field position holding a nested ADT/struct constructor pattern.
+(def xan-pat-mark-nested-ctors (pat vmap smap marks)
+  (cond
+    ((and (pairp pat) (eq (car pat) 'or))
+     (xan-pat-mark-nested-or (cdr pat) vmap smap marks))
+    ((and (pairp pat) (symbolp (car pat)) (or (has vmap (car pat)) (has smap (car pat))))
+     (xan-pat-mark-nested-args (str (car pat)) (cdr pat) 0 vmap smap marks))
+    (t marks)))
+
+;; Fold `xan-pat-mark-nested-ctors` over `(or ...)` pattern alternatives.
+(def xan-pat-mark-nested-or (ps vmap smap marks)
+  (if (not (pairp ps))
+    marks
+    (xan-pat-mark-nested-or (cdr ps) vmap smap (xan-pat-mark-nested-ctors (car ps) vmap smap marks))))
+
+;; Walk constructor sub-patterns `args` at position `idx`, marking `"cname:idx"` when a sub-pattern refutes an ADT/struct.
+(def xan-pat-mark-nested-args (cname args idx vmap smap marks)
+  (if (not (pairp args))
+    marks
+    (let ((a (car args)))
+      (->>
+        (if (xan-pat-is-ctor-refut-p a vmap smap)
+          (put marks (cat cname (cat ":" (str idx))) t)
+          marks)
+        (xan-pat-mark-nested-ctors a vmap smap)
+        (xan-pat-mark-nested-args cname (cdr args) (fx+ idx 1) vmap smap)))))
+
+;; Return t iff `pat` places a catch-all-like sub-pattern at any marked `"C:idx"` nested ADT/struct field position.
+(def xan-pat-hits-marked-wild-p (pat vmap smap marks)
+  (cond
+    ((and (pairp pat) (eq (car pat) 'or))
+     (xan-pats-any-marked-wild-p (cdr pat) vmap smap marks))
+    ((and (pairp pat) (symbolp (car pat)) (or (has vmap (car pat)) (has smap (car pat))))
+     (xan-pat-args-marked-wild-p (str (car pat)) (cdr pat) 0 vmap smap marks))
+    (t nil)))
+
+;; True iff any alternative in `(or ...)` places a catch-all at a marked nested ADT/struct field position.
+(def xan-pats-any-marked-wild-p (ps vmap smap marks)
+  (cond
+    ((not (pairp ps)) nil)
+    ((xan-pat-hits-marked-wild-p (car ps) vmap smap marks) t)
+    (t (xan-pats-any-marked-wild-p (cdr ps) vmap smap marks))))
+
+;; Walk constructor sub-patterns `args`, returning t if position `idx` is marked and `wild-like` (or recursively inside).
+(def xan-pat-args-marked-wild-p (cname args idx vmap smap marks)
+  (if (not (pairp args))
+    nil
+    (let ((a (car args))
+          (k (cat cname (cat ":" (str idx)))))
+      (cond
+        ((and (has marks k) (xan-pat-wild-like-p a vmap)) t)
+        ((xan-pat-hits-marked-wild-p a vmap smap marks) t)
+        (t (xan-pat-args-marked-wild-p cname (cdr args) (fx+ idx 1) vmap smap marks))))))
+
+;; Pre-scan ALL clauses of a match before state-reduction short-circuiting so V-05 rejects:
+;; (1) any catch-all arm on an unvalidated ADT/struct scrutinee (even trailing after exhaustive constructors), and
+;; (2) any catch-all arm (outer or nested sub-pattern) following a refutable nested ADT/struct constructor pattern.
+(def xan-vc-prescan-match-utd (cls sk utd-adt-p vmap smap marks)
+  (if (null cls)
+    (cons t nil)
+    (let ((sr (xan-split-match-clause (car cls))))
+      (if (null (at sr 0))
+        (cons nil "Malformed match clause")
+        (let* ((pat (at sr 1))
+               (wild-p (xan-pat-wild-like-p pat vmap)))
+          (cond
+            ((and utd-adt-p wild-p)
+             (cons nil (cat "Catch-all match arm on an unvalidated ADT/struct value (payload, element or generic field) is unmodeled; match every constructor explicitly: " (str sk))))
+            ((and (fx> (map-len marks) 0) wild-p)
+             (cons nil "Catch-all match arm after a nested ADT/struct payload pattern is unmodeled (forged payload fallthrough); match every constructor explicitly"))
+            ((and (fx> (map-len marks) 0) (xan-pat-hits-marked-wild-p pat vmap smap marks))
+             (cons nil "Nested catch-all sub-pattern on an unvalidated ADT/struct payload is unmodeled; match every constructor explicitly"))
+            (t
+             (let ((marks2 (xan-pat-mark-nested-ctors pat vmap smap marks)))
+               (xan-vc-prescan-match-utd (cdr cls) sk utd-adt-p vmap smap marks2)))))))))
+
+;; Match arm dispatcher across all clauses (pre-scans all arms for V-05 soundness, then expands ADT scrutinee!)
 (def xan-vc-eval-match-clauses (cls sv sk env sts cov-adts genv exp-k acc-brs)
-  (xan-let-ok ((er (if (and (pairp sk) (eq (car sk) 'data))
-                     (xan-vc-expand-adt-sts sv sk sts genv nil)
-                     (cons t sts))))
-    (xan-vc-eval-match-clauses-loop cls sv sk env er cov-adts genv exp-k acc-brs)))
+  (let* ((bk (xan-strip-utd sk))
+         (utd-adt-p (and (xan-utd-p sk) (pairp bk) (or (eq (car bk) 'data) (eq (car bk) 'struct)))))
+    (xan-let-ok ((_chk (xan-vc-prescan-match-utd cls bk utd-adt-p (xan-ge-vmap genv) (xan-ge-smap genv) (map))))
+      (xan-let-ok ((er (if (and (pairp bk) (eq (car bk) 'data))
+                         (xan-vc-expand-adt-sts sv bk sts genv nil)
+                         (cons t sts))))
+        (xan-vc-eval-match-clauses-loop cls sv sk env er cov-adts genv exp-k acc-brs)))))
 
 ;; Walk match clauses, evaluating :when guards and bodies on matched states and failing on reachable fallthrough.
 (def xan-vc-eval-match-clauses-loop (cls sv sk env sts cov-adts genv exp-k acc-brs)
@@ -7047,6 +7298,24 @@
     (xan-let-ok ((r (xan-vc-prove-le st (xan-lin-var-c (car ids) -1) (cat desc " >= 0"))))
       (xan-vc-prove-all-nonneg (cdr ids) r desc))))
 
+;; V-06: the compiled `decreases` check traps unless every int measure is >= 0 on entry, so prove that under the
+;; requires for recursive and non-recursive functions alike (list/vector lengths and ADT sizes are never negative).
+(def xan-vc-prove-entry-measures (decs env st genv nm)
+  (if (null decs)
+    (cons t st)
+    (xan-let-ok ((er (xan-vc-eval (car decs) env st genv nil)))
+      (if (not (fx= (xan-proper-list-len er) 1))
+        (cons nil "decreases measure must be deterministic (single branch)")
+        (let* ((b (car er))
+               (id (at b 0))
+               (k (at b 1))
+               (s1 (at b 2)))
+          (if (eq k 'int)
+            (xan-let-ok ((s2 (xan-vc-prove-le s1 (xan-lin-var-c id -1)
+                               (cat "decreases measure >= 0 on entry to " (str nm)))))
+              (xan-vc-prove-entry-measures (cdr decs) env s2 genv nm))
+            (xan-vc-prove-entry-measures (cdr decs) env s1 genv nm)))))))
+
 ;; Preserve updated VC and certificate counters from a sub-proof without leaking temporary path hypotheses.
 (def xan-st-with-counts (st n-vc n-cert)
   (vec (at st 0) (at st 1) (at st 2) (at st 3)
@@ -7097,20 +7366,56 @@
            (st1 (at sv 2)))
       (xan-vc-prove-lex-dec cids aids st1))))
 
-;; Bind function parameters to argument IDs/kinds
-(def xan-vc-bind-call-env (pnames aids aks env)
+;; Bind callee params to argument ids/kinds: a guarded non-bool param (gs flag) binds an unvalidated argument with
+;; the formal kind (its entry guard re-validated it); bare type-parameter and bool params keep the actual kind.
+(def xan-vc-bind-call-env (pnames aids aks pks gs env)
   (if (null pnames)
     env
-    (xan-vc-bind-call-env (cdr pnames) (cdr aids) (cdr aks)
-      (put env (car pnames) (cons (car aids) (car aks))))))
+    (let* ((ak (car aks))
+           (pk (car pks))
+           (bk (if (and (xan-utd-p ak) (car gs) (not (null pk)) (not (eq pk 'bool))) pk ak)))
+      (xan-vc-bind-call-env (cdr pnames) (cdr aids) (cdr aks) (cdr pks) (cdr gs)
+        (put env (car pnames) (cons (car aids) bk))))))
 
-;; Verify call argument count and strict semantic kind compatibility against a function or constructor signature.
+;; Per-parameter runtime-guard flags of a signature: a parameter whose declared type is a bare type parameter of the
+;; function is never checked at entry.
+(def xan-sig-param-guards (sig)
+  (let ((tps (at sig 8))
+        (ptys (at sig 9)))
+    (if (null tps)
+      (xan-repeat-kind (xan-proper-list-len (at sig 0)) t nil)
+      (xan-list-map (lambda (pt) (not (and (symbolp pt) (not (null (member pt tps)))))) ptys))))
+
+;; Does a signature declare a bare type-parameter return type (no runtime return guard; may return a payload)?
+(def xan-sig-ret-bare-tparam-p (sig)
+  (let ((tps (at sig 8))
+        (rt (at sig 10)))
+    (and (not (null tps)) (symbolp rt) (not (null (member rt tps))))))
+
+;; Apply an inlined callee's runtime return guard to its result branches: an unvalidated result of the guarded
+;; declared kind is validated by the guard (an int result then lies in the fix61 range); unguarded results stay utd.
+(def xan-vc-guard-ret-brs (brs ret-k guarded acc)
+  (if (null brs)
+    (reverse acc)
+    (let* ((b (car brs))
+           (k (at b 1)))
+      (if (and guarded (xan-utd-p k) (not (eq ret-k 'bool)) (xan-kind-compat-p (cdr k) ret-k))
+        (xan-vc-guard-ret-brs (cdr brs) ret-k guarded
+          (cons (vec (at b 0) ret-k
+                     (if (eq ret-k 'int)
+                       (xan-st-assume-range (at b 2) (at b 0) (xan-fx-min) (xan-fx-max))
+                       (at b 2)))
+                acc))
+        (xan-vc-guard-ret-brs (cdr brs) ret-k guarded (cons b acc))))))
+
+;; Verify call argument count and kind compatibility against a function or constructor signature; the callee's
+;; or constructor's runtime guard re-validates an unvalidated (utd) argument's top-level shape.
 (def xan-vc-check-arg-kinds (aks pkinds fn-nm)
   (cond
     ((and (null aks) (null pkinds)) (cons t nil))
     ((or (null aks) (null pkinds))
      (xan-err-cat "Arity mismatch in call to " (str fn-nm)))
-    ((not (xan-kind-compat-p (car aks) (car pkinds)))
+    ((not (xan-kind-guard-compat-p (car aks) (car pkinds) t))
      (cons nil (cat "Type mismatch in call to " (str fn-nm) ": expected " (str (car pkinds)) ", got " (str (car aks)))))
     (t (xan-vc-check-arg-kinds (cdr aks) (cdr pkinds) fn-nm))))
 
@@ -7130,11 +7435,11 @@
            (vid (at b 0))
            (k (at b 1))
            (s1 (at b 2)))
-      (if (not (eq k 'bool))
+      (if (not (xan-boolish-kind-p k))
         (xan-err-cat "Expected bool operand in value-position 'or', got " (str k))
         (xan-let-ok ((t-pr (xan-vc-prune-states (list (xan-st-add-tne s1 vid (xan-st-false-id))) nil))
                      (f-pr (xan-vc-prune-states (list (xan-st-add-teq s1 vid (xan-st-false-id))) nil)))
-          (let ((tbrs (xan-vc-sts-to-brs t-pr vid 'bool nil)))
+          (let ((tbrs (xan-vc-sts-to-brs t-pr vid k nil)))
             (xan-vc-eval-or-split-brs (cdr brs)
               (xan-rev-append tbrs tbr-acc)
               (xan-rev-append f-pr fst-acc))))))))
@@ -7493,14 +7798,15 @@
         ((not (xan-list-kind-p tk))
          (xan-err-cat "cons tail must be a list in verified function, got "
            (str tk)))
-        ((and (pairp tk) (eq (car tk) 'list) (not (xan-kind-compat-p hk (cdr tk))))
+        ((and (pairp tk) (eq (car tk) 'list) (not (xan-kind-compat-p (xan-strip-utd hk) (cdr tk))))
          (cons nil (cat "cons element type mismatch: expected " (str (cdr tk)) ", got " (str hk))))
         (t
-         ;; Only literal 'empty-list promotes to (list . hk); raw 'list stays 'list!
-         (let* ((lk (cond ((eq tk 'empty-list) (cons 'list hk))
+         ;; Only literal 'empty-list promotes to (list . hk); raw 'list stays 'list! List elements are read back
+         ;; as unvalidated, so an unvalidated head is stored by its shape and needs no range proof.
+         (let* ((lk (cond ((eq tk 'empty-list) (cons 'list (xan-strip-utd hk)))
                           ((eq tk 'list) 'list)
                           (t tk))))
-           (xan-let-ok ((s0 (if (and (pairp lk) (eq (car lk) 'list) (eq (cdr lk) 'int))
+           (xan-let-ok ((s0 (if (and (pairp lk) (eq (car lk) 'list) (eq (cdr lk) 'int) (not (xan-utd-p hk)))
                               (xan-vc-prove-range st hid (xan-fx-min) (xan-fx-max) "cons i64 element fix61")
                               (cons t st))))
              (let* ((ar (xan-st-app s0 "cons" 'cons (list hid tid) lk))
@@ -7545,13 +7851,16 @@
                   (if (or (null (car fkr)) (null (car (xan-vc-check-arg-kinds aks (cdr fkr) cname))))
                     (xan-err-cat "Field type mismatch in ADT constructor "
                       (str cname))
-                    (xan-let-ok ((brng (xan-vc-prove-int-args-range aids (cdr fkr) (xan-fx-min) (xan-fx-max) st
+                    ;; A monomorphic constructor range-checks i64 fields at runtime; generic payloads are unchecked.
+                    (xan-let-ok ((brng (xan-vc-guard-int-args aids aks (cdr fkr)
+                                         (xan-repeat-kind (xan-proper-list-len aids) (null tps) nil)
+                                         (xan-fx-min) (xan-fx-max) st
                                          (cat "ADT " (str cname) " i64 field fix61"))))
                       (let* ((rk (cons 'data (cons dname targs)))
                              (ar (xan-st-app brng (cat "ctor:" (str cname)) (cons 'ctor cname) aids rk))
                              (cid (car ar))
                              (sr (xan-st-sizeof (cdr ar) cid))
-                             (s2 (xan-vc-add-adt-sizeof-eq (car sr) aids aks (cdr sr))))
+                             (s2 (xan-vc-add-adt-sizeof-eq (car sr) aids (xan-list-map (lambda (k) (xan-strip-utd k)) aks) (cdr sr))))
                         (xan-vc-eval-adt-ctor cname (cdr brs) genv exp-k (cons (vec cid rk s2) acc))))))))))))))
 
 ;; Struct ops: make-S, S-f, S-with-f
@@ -7633,7 +7942,10 @@
                           (fkr (xan-vc-field-kinds fspecs (xan-ge-smap genv) (xan-ge-dmap genv) tp-bind nil)))
                      (if (or (null (car fkr)) (null (car (xan-vc-check-arg-kinds aks (cdr fkr) sn))))
                        (xan-err-cat "Field type mismatch in make-" (str sn))
-                       (xan-let-ok ((brng (xan-vc-prove-int-args-range aids (cdr fkr) int-lo int-hi st
+                       ;; A monomorphic constructor range-checks i64 fields at runtime; generic fields are unchecked.
+                       (xan-let-ok ((brng (xan-vc-guard-int-args aids aks (cdr fkr)
+                                            (xan-repeat-kind (xan-proper-list-len aids) (null tps) nil)
+                                            int-lo int-hi st
                                             (cat "make-" (str sn) (if is-raw " i64 raw64" " i64 fix61")))))
                          (let* ((rk (cons 'struct (cons sn targs)))
                                 (ar (xan-st-app brng (cat "smake:" (str sn)) (cons 'smake sn) aids rk)))
@@ -7641,7 +7953,8 @@
         ((eq kind 'get)
          (if (not (fx= (xan-proper-list-len aids) 1))
            (xan-err-cat "Struct accessor expects 1 arg for " (str sn))
-           (let ((sk (nth 0 aks))
+           ;; The accessor checks the struct tag, so an unvalidated receiver is accepted by its shape.
+           (let ((sk (xan-strip-utd (nth 0 aks)))
                  (sid (nth 0 aids))
                  (fidx (at sinfo 3))
                  (fty (at sinfo 4)))
@@ -7651,20 +7964,24 @@
                       (fk (xan-type-kind fty (xan-ge-smap genv) (xan-ge-dmap genv) tp-bind)))
                  (if (null fk)
                    (cons nil "Could not resolve struct field type")
-                   (let* ((ar (xan-st-app st (cat "sget:" (str sn) ":" (str fidx)) (cons 'sget (cons sn fidx)) (list sid) fk))
+                   ;; Monomorphic accessors re-check the field's top-level type (never `bool`); generic struct
+                   ;; fields are never checked, so their reads are unvalidated and carry no range.
+                   (let* ((checked (and (null tps) (not (eq fk 'bool))))
+                          (rk (if checked fk (xan-utd-kind fk)))
+                          (ar (xan-st-app st (cat "sget:" (str sn) ":" (str fidx)) (cons 'sget (cons sn fidx)) (list sid) fk))
                           (gid (car ar)) (s1 (cdr ar))
-                          (s1b (if (eq fk 'int) (xan-st-assume-range s1 gid int-lo int-hi) s1))
+                          (s1b (if (and checked (eq fk 'int)) (xan-st-assume-range s1 gid int-lo int-hi) s1))
                           ;; If sid is directly smake, also link teq immediately
                           (sd (get (at s1b 1) sid))
                           (s2 (if (and (eq (at sd 0) 'app) (pairp (at sd 1)) (eq (car (at sd 1)) 'smake)
                                        (eq (cdr (at sd 1)) sn))
                                 (xan-st-add-teq s1b gid (nth fidx (at sd 2)))
                                 s1b)))
-                     (xan-vc-eval-struct-op sinfo (cdr brs) genv exp-k (cons (vec gid fk s2) acc)))))))))
+                     (xan-vc-eval-struct-op sinfo (cdr brs) genv exp-k (cons (vec gid rk s2) acc)))))))))
         ((eq kind 'with)
          (if (not (fx= (xan-proper-list-len aids) 2))
            (xan-err-cat "Struct updater expects 2 args for " (str sn))
-           (let ((sk (nth 0 aks))
+           (let ((sk (xan-strip-utd (nth 0 aks)))
                  (sid (nth 0 aids))
                  (vid (nth 1 aids))
                  (vk (nth 1 aks))
@@ -7674,13 +7991,12 @@
                (xan-err-cat "Struct updater type mismatch for " (str sn))
                (let* ((tp-bind (xan-bind-tparams tps (cddr sk) (map)))
                       (fk (xan-type-kind fty (xan-ge-smap genv) (xan-ge-dmap genv) tp-bind)))
-                 (if (or (null fk) (not (xan-kind-compat-p vk fk)))
+                 (if (or (null fk) (not (xan-kind-guard-compat-p vk fk t)))
                    (xan-err-cat "Struct updater value type mismatch for "
                      (str sn))
-                   (xan-let-ok ((brng (if (eq fk 'int)
-                                        (xan-vc-prove-range st vid int-lo int-hi
-                                          (cat (str sn) "-with i64" (if is-raw " raw64" " fix61")))
-                                        (cons t st)))
+                   (xan-let-ok ((brng (xan-vc-guard-int-args (list vid) (list vk) (list fk) (list (null tps))
+                                        int-lo int-hi st
+                                        (cat (str sn) "-with i64" (if is-raw " raw64" " fix61"))))
                                 (fr (xan-vc-build-updated-fields sn fspecs tp-bind sid fidx vid 0 brng genv nil)))
                      ;; Lower S-with-f(s, v) to make-S(s.f0, ..., v, ..., s.fk) so all projections work automatically!
                      (let* ((fids (car fr)) (s1 (cdr fr))
@@ -7741,12 +8057,15 @@
            (decs (at sig 5))
            (is-rec (at sig 6)))
       (xan-let-ok ((inst (xan-vc-inst-fn-sig sig aks exp-k (xan-ge-smap genv) (xan-ge-dmap genv) fname)))
-        (let ((pkinds (car inst))
-              (ret-k (cdr inst)))
+        (let* ((pkinds (car inst))
+               (ret-k (cdr inst))
+               (gs (xan-sig-param-guards sig))
+               ;; A bare type-parameter result has no return guard and may be a payload of an argument.
+               (res-k (if (xan-sig-ret-bare-tparam-p sig) (xan-utd-kind ret-k) ret-k)))
           (xan-let-ok ((tchk (xan-vc-check-arg-kinds aks pkinds fname))
-                       (st-a (xan-vc-prove-int-args-range aids pkinds (xan-fx-min) (xan-fx-max) st0
+                       (st-a (xan-vc-guard-int-args aids aks pkinds gs (xan-fx-min) (xan-fx-max) st0
                                (cat "call to " (str fname) " i64 arg fix61"))))
-            (let ((cenv (xan-vc-bind-call-env pnames aids aks (map))))
+            (let ((cenv (xan-vc-bind-call-env pnames aids aks pkinds gs (map))))
               ;; 1. ALWAYS prove callee preconditions at call site!
               (xan-let-ok ((st1 (xan-vc-prove-preds-on-st reqs cenv st-a genv (cat "requires of " (str fname)))))
                 (cond
@@ -7763,28 +8082,31 @@
                      (let* ((ar (xan-st-app s3 (cat "fn:" (str fname)) (cons 'fn fname) aids ret-k))
                             (rid (car ar)) (s4a (cdr ar))
                             (s4 (if (eq formal-ret-k 'int) (xan-st-assume-range s4a rid (xan-fx-min) (xan-fx-max)) s4a))
-                            (ih-env (put cenv 'result (cons rid ret-k))))
+                            (ih-env (put cenv 'result (cons rid res-k))))
                        (xan-let-ok ((ihr (xan-vc-assume-preds ens ih-env (list s4) genv)))
                          (xan-vc-eval-fn-call fname (cdr brs) genv exp-k
-                           (xan-rev-append (xan-vc-sts-to-brs ihr rid ret-k nil) acc))))))
+                           (xan-rev-append (xan-vc-sts-to-brs ihr rid res-k nil) acc))))))
                   ;; Non-recursive callee: inline up to depth 4 for exact semantics!
                   ((and (not is-rec) (fx< (xan-ge-idepth genv) 4) (has (xan-ge-fnmap genv) fname))
                    (let* ((d (get (xan-ge-fnmap genv) fname))
                           (genv-in (xan-ge-with-idepth genv (fx+ (xan-ge-idepth genv) 1))))
                      (xan-let-ok ((ir (xan-vc-eval-progn (at d 9) cenv st1 genv-in ret-k)))
-                       (xan-vc-eval-fn-call fname (cdr brs) genv exp-k (xan-rev-append ir acc)))))
+                       (xan-vc-eval-fn-call fname (cdr brs) genv exp-k
+                         (xan-rev-append
+                           (xan-vc-guard-ret-brs ir ret-k (not (xan-sig-ret-bare-tparam-p sig)) nil)
+                           acc)))))
                   ;; Other recursive callee (or deep non-rec): opaque deterministic term + proved ensures!
                   (t
                    (let* ((ar (xan-st-app st1 (cat "fn:" (str fname)) (cons 'fn fname) aids ret-k))
                           (rid (car ar)) (s2a (cdr ar))
                           (s2 (if (eq formal-ret-k 'int) (xan-st-assume-range s2a rid (xan-fx-min) (xan-fx-max)) s2a))
-                          (e-env (put cenv 'result (cons rid ret-k))))
+                          (e-env (put cenv 'result (cons rid res-k))))
                      (xan-let-ok ((er (xan-vc-assume-preds ens e-env (list s2) genv)))
                        (xan-vc-eval-fn-call fname (cdr brs) genv exp-k
-                         (xan-rev-append (xan-vc-sts-to-brs er rid ret-k nil) acc))))))))))))))
+                         (xan-rev-append (xan-vc-sts-to-brs er rid res-k nil) acc))))))))))))))
 
-;; Verify one typed pure defun!
-;; Allocate fresh symbolic variables for a function's parameters, optionally assuming fix61 bounds on i64 params.
+;; Allocate fresh symbolic variables for a function's parameters, optionally assuming fix61 bounds on i64 params;
+;; a `bool` parameter is never checked at entry, so it is bound as unvalidated (V-04).
 (def xan-vc-alloc-params (pnames pkinds idx st env pids adt-ps bound-i64-p)
   (if (null pnames)
     (vec st env (reverse pids) (reverse adt-ps))
@@ -7797,19 +8119,21 @@
                  (cdr ar)))
            (nadt (if (and (pairp pk) (eq (car pk) 'data)) (cons (cons idx vid) adt-ps) adt-ps)))
       (xan-vc-alloc-params (cdr pnames) (cdr pkinds) (fx+ idx 1) s1
-        (put env pn (cons vid pk)) (cons vid pids) nadt bound-i64-p))))
+        (put env pn (cons vid (if (eq pk 'bool) (xan-utd-kind pk) pk))) (cons vid pids) nadt bound-i64-p))))
 
-;; Check return type, fix61 return bounds, and all ensures postconditions on every symbolic exit branch.
+;; Check return type, fix61 return bounds and ensures on every exit branch; an unvalidated result of the declared
+;; kind passes (the return guard re-checks it, so an int lies in fix61), an unchecked bool result does not.
 (def xan-vc-check-ensures-on-brs (brs ret-k ens base-env genv nm vc-acc cert-acc)
   (if (null brs)
     (cons t (cons vc-acc cert-acc))
     (let* ((b (car brs))
            (rid (at b 0)) (rk (at b 1)) (st (at b 2)))
-      (if (not (xan-kind-compat-p rk ret-k))
+      (if (not (xan-kind-guard-compat-p rk ret-k nil))
         (cons nil (cat "Return type mismatch in " (str nm) ": expected " (str ret-k) ", got " (str rk)))
-        (xan-let-ok ((st-r (if (eq ret-k 'int)
-                             (xan-vc-prove-range st rid (xan-fx-min) (xan-fx-max) (cat "return i64 fix61 in " (str nm)))
-                             (cons t st))))
+        (xan-let-ok ((st-r (cond
+                             ((not (eq ret-k 'int)) (cons t st))
+                             ((xan-utd-p rk) (cons t (xan-st-assume-range st rid (xan-fx-min) (xan-fx-max))))
+                             (t (xan-vc-prove-range st rid (xan-fx-min) (xan-fx-max) (cat "return i64 fix61 in " (str nm)))))))
           ;; Note: (put base-env 'result ...) cleanly shadows any parameter named 'result!
           (let ((eenv (put base-env 'result (cons rid ret-k))))
             (xan-let-ok ((sf (xan-vc-prove-preds-on-st ens eenv st-r genv (cat "ensures in " (str nm)))))
@@ -7871,9 +8195,9 @@
     (cons t (vec (or (not (null (at sig 3))) (not (null ens)) (not (null decs))) vc-acc cert-acc))
     (let* ((nm (at d 0))
            (st (car req-sts)))
-      (xan-let-ok ((mr (if (not (null decs)) (xan-vc-eval-measures decs env0 st g-ct nil) (cons t (cons nil st)))))
+      (xan-let-ok ((mr (if (not (null decs)) (xan-vc-eval-measures decs env0 st g-ct nil) (cons t (cons nil st))))
+                   (st-m (if (null decs) (cons t (cdr mr)) (xan-vc-prove-entry-measures decs env0 (cdr mr) g-ct nm))))
         (let* ((cur-decs (car mr))
-               (st-m (cdr mr))
                (g1 (vec (at g0 0) (at g0 1) (at g0 2) (at g0 3) (at g0 4) (at g0 5)
                         (at g0 6) (at g0 7) cur-decs (at g0 9) 0 (at g0 11))))
           (xan-let-ok ((br (xan-vc-eval-progn (at d 9) env0 st-m g1 ret-k))
@@ -8437,9 +8761,31 @@
       (xan-verify-all-laws (cdr laws) smap dmap vmap fnmap tsigs cg sopmap
         (fx+ lcnt 1) (fx+ vcs (car vr)) (fx+ certs (cdr vr))))))
 
+;; Normalize one struct/defstruct form's parenthesized field list `(struct S ((f T) ...))` (as emitted by the
+;; `newtype` macro) into the flat `(struct S (f T) ...)` shape, mirroring the compiler's field-list reader.
+(def xan-norm-struct-form (f)
+  (if (and (pairp f) (or (eq (car f) 'struct) (eq (car f) 'defstruct))
+           (pairp (cdr f)) (pairp (cddr f)) (null (cdr (cddr f))))
+    (let ((f0 (car (cddr f))))
+      (if (and (pairp f0) (xan-proper-list-p f0) (pairp (car f0)))
+        (cons (car f) (cons (cadr f) f0))
+        f))
+    f))
+
+;; Apply xan-norm-struct-form to every top-level form and to every form directly inside a module body.
+(def xan-norm-struct-forms (forms acc)
+  (if (not (pairp forms))
+    (reverse acc)
+    (let ((f (car forms)))
+      (xan-norm-struct-forms (cdr forms)
+        (cons (if (and (pairp f) (eq (car f) 'module) (pairp (cdr f)) (xan-proper-list-p f))
+                (cons 'module (cons (cadr f) (xan-norm-struct-forms (cddr f) nil)))
+                (xan-norm-struct-form f))
+              acc)))))
+
 ;; Prepare & audit parsed AST forms -> (cons t (vec smap dmap vmap defuns fnmap laws tsigs cg sopmap recursion)) | (cons nil err)
 (def xan-prepare-forms (raw-forms)
-  (xan-let-ok ((flat (xan-flatten-modules raw-forms))
+  (xan-let-ok ((flat (xan-flatten-modules (xan-norm-struct-forms raw-forms nil)))
                (forms (xan-expand-thread-forms flat))
                (tav (xan-collect-type-arities forms (map) (map) nil (map)))
                (norm-amap (xan-validate-and-norm-aliases (at tav 2) (at tav 0) (at tav 1)))
@@ -8497,7 +8843,8 @@
          (t expr))))
     (t expr)))
 
-;; Verify each optimized exit branch matches an original exit branch's type, fix61 range, and certified value equality.
+;; Verify each optimized exit branch matches an original exit branch's type (an unvalidated result is re-checked by
+;; the return guard), fix61 range, and certified value equality.
 (def xan-vc-check-equiv-brs2 (id1 k1 brs2 ret-k smap dmap nm poly-ok vc-acc cert-acc)
   (if (null brs2)
     (cons t (cons vc-acc cert-acc))
@@ -8506,15 +8853,17 @@
            (k2 (at b2 1))
            (st2 (at b2 2)))
       (cond
-        ((not (and (xan-kind-compat-p k2 ret-k)
-                   (or (xan-kind-compat-p k1 k2) (xan-kind-compat-p k2 k1))))
+        ((not (and (xan-kind-guard-compat-p k2 ret-k nil)
+                   (or (xan-kind-compat-p (xan-strip-utd k1) (xan-strip-utd k2))
+                       (xan-kind-compat-p (xan-strip-utd k2) (xan-strip-utd k1)))))
          (cons nil (cat "Equivalence failed in " (str nm) ": optimized branch type mismatch")))
         (t
-         (xan-let-ok ((st2b (if (eq ret-k 'int)
-                              (xan-vc-prove-range st2 id2 (xan-fx-min) (xan-fx-max) (cat "opt return i64 fix61 in " (str nm)))
-                              (cons t st2))))
+         (xan-let-ok ((st2b (cond
+                              ((not (eq ret-k 'int)) (cons t st2))
+                              ((xan-utd-p k2) (cons t (xan-st-assume-range st2 id2 (xan-fx-min) (xan-fx-max))))
+                              (t (xan-vc-prove-range st2 id2 (xan-fx-min) (xan-fx-max) (cat "opt return i64 fix61 in " (str nm)))))))
            (cond
-             ((eq k1 'int)
+             ((eq (xan-strip-utd k1) 'int)
               (let ((eqr (xan-vc-prove-int-eq st2b id1 id2 (cat "opt equivalence in " (str nm)))))
                 (cond
                   ((car eqr)
@@ -8528,7 +8877,7 @@
              ((fx= id1 id2)
               (xan-vc-check-equiv-brs2 id1 k1 (cdr brs2) ret-k smap dmap nm poly-ok
                 (fx+ vc-acc (fx+ (at st2b 6) 1)) (fx+ cert-acc (fx+ (at st2b 7) 1))))
-             ((xan-kind-decidable-eq-p k1 smap dmap (map))
+             ((xan-kind-decidable-eq-p (xan-strip-utd k1) smap dmap (map))
               (let ((dr (xan-st-check-dead (xan-st-add-tne st2b id1 id2))))
                 (cond
                   ((eq (car dr) 'dead)
@@ -8545,11 +8894,12 @@
     (cons t (cons vc-acc cert-acc))
     (let* ((b1 (car brs1))
            (id1 (at b1 0)) (k1 (at b1 1)) (st1 (at b1 2)))
-      (if (not (xan-kind-compat-p k1 ret-k))
+      (if (not (xan-kind-guard-compat-p k1 ret-k nil))
         (cons nil (cat "Equivalence failed in " (str nm) ": original branch type mismatch"))
-        (xan-let-ok ((rrng (if (eq ret-k 'int)
-                             (xan-vc-prove-range st1 id1 (xan-fx-min) (xan-fx-max) (cat "orig return i64 fix61 in " (str nm)))
-                             (cons t st1)))
+        (xan-let-ok ((rrng (cond
+                             ((not (eq ret-k 'int)) (cons t st1))
+                             ((xan-utd-p k1) (cons t (xan-st-assume-range st1 id1 (xan-fx-min) (xan-fx-max))))
+                             (t (xan-vc-prove-range st1 id1 (xan-fx-min) (xan-fx-max) (cat "orig return i64 fix61 in " (str nm))))))
                      (br2 (xan-vc-eval-progn body2 env0 rrng g-eq ret-k))
                      (er (xan-vc-check-equiv-brs2 id1 k1 br2 ret-k smap dmap nm poly-ok 0 0)))
           (xan-vc-check-equiv-brs1 (cdr brs1) body2 env0 g-eq ret-k smap dmap nm poly-ok
@@ -8917,13 +9267,6 @@
              "  (match a\n"
              "    (Z (match b (Z 0) ((S b1) (let ((r (+ 1 (nat-lex (Z) b1)))) (if (> r 1000000) 1000000 r)))))\n"
              "    ((S a1) (let ((r (+ 1 (nat-lex a1 (S b))))) (if (> r 1000000) 1000000 r)))))\n"
-             "(data Wrap7 (WLeaf (v i64)) (W1 (x Wrap7)) (W2 (x Wrap7)) (W3 (x Wrap7))\n"
-             "            (W4 (x Wrap7)) (W5 (x Wrap7)) (W6 (x Wrap7)) (W7 (x Wrap7)))\n"
-             "(def deep-adt-congr ((a Wrap7) (b Wrap7)) -> i64\n"
-             "  (requires (equal a b))\n"
-             "  (ensures (equal (W7 (W6 (W5 (W4 (W3 (W2 (W1 a)))))))\n"
-             "                  (W7 (W6 (W5 (W4 (W3 (W2 (W1 b)))))))))\n"
-             "  0)\n"
              "(def nl-rsum14 ((v1 i64) (v2 i64) (v3 i64) (v4 i64) (v5 i64) (v6 i64) (v7 i64)\n"
              "                (v8 i64) (v9 i64) (v10 i64) (v11 i64) (v12 i64) (v13 i64) (v14 i64)) -> i64\n"
              "  (requires (and (>= v1 0) (>= v2 0) (>= v3 0) (>= v4 0) (>= v5 0) (>= v6 0) (>= v7 0)\n"
@@ -8973,7 +9316,7 @@
          (untyped (xan-verify-source "(def first (n) (second n)) (def second (n) (first n))"))
          (direct (xan-verify-source
                    "(def direct (n) (progn (next n) (direct n))) (def next (n) (leaf n)) (def leaf (n) n)"))
-         (ok (and (car diamond) (equal (cdr diamond) (vec 4 4 0 43 30))
+         (ok (and (car diamond) (equal (cdr diamond) (vec 4 4 0 45 32))
                   (not (car mutual)) (xan-str-contains-p (cdr mutual) "in entry: mutually recursive typed function")
                   (not (car self)) (xan-str-contains-p (cdr self) "inside requires/ensures/decreases")
                   (not (car untyped)) (xan-str-contains-p (cdr untyped) "in first: recursive untyped pure function")
@@ -9554,10 +9897,10 @@
              "(def (mk-empty a) ((n i64)) -> (list a) (requires (>= n 0)) (decreases n) (if (= n 0) '() (mk-empty (- n 1))))\n"
              "(def get-f64-list () -> (list f64) (mk-empty 0))\n"
              "(def get-i64-list () -> (list i64) (mk-empty 0))\n"
-             "(def use-poly-inst () -> i64 (ensures (= result 1)) (let ((fa (get-f64-list)) (ib (get-i64-list))) (if (equal ib (get-i64-list)) 1 0)))\n"
+             "(def use-poly-inst () -> i64 (ensures (>= result 0)) (let ((fa (get-f64-list)) (ib (get-i64-list))) (len ib)))\n"
              "(def get-none-f64 () -> (Maybe f64) (Nothing))\n"
              "(def get-none-i64 () -> (Maybe i64) (Nothing))\n"
-             "(def use-none-inst () -> i64 (ensures (= result 1)) (let ((fa (get-none-f64)) (ib (get-none-i64))) (if (equal ib (get-none-i64)) 1 0)))\n"
+             "(def use-none-inst () -> i64 (ensures (= result 1)) (let ((fa (get-none-f64)) (ib (get-none-i64))) (match ib ((Nothing) 1) ((Just _) 1))))\n"
              ;; M2.1 positive: top-level type alias is not hijacked by unqualified module import of same name
              "(module m21 (export Pos21) (type Pos21 str))\n"
              "(import m21)\n"
@@ -9671,7 +10014,104 @@
         ((null (car ok-r)) (cat "positive suite failed: " (cdr ok-r)))
         (t (cdr bad-r))))))
 
-;; Execute all 11 built-in self-test suites (kernel forgeries, contracts, ADTs, modules, gaps, hardening, equiv, reader, CG, hygiene, W2).
+;; Test 12: Opus types audit V-01..V-06/V-08/V-10 regressions -- each false pass must fail closed, while the
+;; sound variants (validated-operand arithmetic, return/param guards, explicit-constructor matches) still verify.
+(def xan-st-types-audit-soundness () !io
+  (let* ((ok-src
+           (cat
+             "(data (Opt a) (ONone) (OSome (val a)))\n"
+             "(struct (Bx a) (val a))\n"
+             "(data Lst (Empty) (Link (h i64) (tl Lst)))\n"
+             "(data Tk (TNum (n i64)) (TStr (s str)))\n"
+             ;; V-01/V-02 sound: an unvalidated element compared with / added to a validated int
+             "(def vg-clamp ((v (vec i64))) -> (i64 (>= result 0)) (let ((u (vec-get-or v 0 0))) (if (> u 0) u 0)))\n"
+             "(def vg-ret ((v (vec i64)) (i i64)) -> i64 (vec-get-or v i 0))\n"
+             "(def opt-clamp ((o (Opt i64))) -> (i64 (>= result 0)) (match o ((ONone) 0) ((OSome n) (if (< n 0) 0 n))))\n"
+             "(def opt-sum2 ((o (Opt i64)) (p (Opt i64))) -> (i64 (>= result 0))\n"
+             "  (match o ((ONone) 0) ((OSome a) (match p ((ONone) 0) ((OSome b) (let ((s (+ a b))) (if (< s 0) 0 s)))))))\n"
+             "(def bx-clamp ((b (Bx i64))) -> (i64 (>= result 1)) (let ((x (bx-val b))) (if (< x 1) 1 x)))\n"
+             "(def nil-test ((xs (list i64))) -> (i64 (>= result 0)) (if (equal xs '()) 0 1))\n"
+             ;; V-04 sound: a bool param used only for truthiness; canonical bool results
+             "(def b-truth ((b bool) (x i64)) -> (i64 (>= result 0)) (requires (>= x 0) (< x 1000)) (if b x (+ x 1)))\n"
+             "(def b-canon ((b bool)) -> bool (if b t nil))\n"
+             ;; V-05 sound: structural recursion and literal arms on unvalidated payloads, explicit constructors only
+             "(def lst-len ((x Lst)) -> (i64 (>= result 0)) (match x ((Empty) 0) ((Link h tl) (let ((r (+ 1 (lst-len tl)))) (if (> r 1000000) 1000000 r)))))\n"
+             "(def tk-lit ((x Tk)) -> (i64 (>= result 0)) (match x ((TNum n) 0) ((TStr \"a\") 1) ((TStr _) 2)))\n"
+             ;; V-06 sound: decreases proven non-negative from requires (recursive and non-recursive)
+             "(def nr-dec ((x i64)) -> (i64 (= result x)) (requires (>= x 0)) (decreases x) x)\n"
+             "(def down ((n i64)) -> (i64 (= result 0)) (requires (>= n 0)) (decreases n) (if (<= n 0) 0 (down (- n 1))))\n"
+             ;; V-08 / V-10 sound: pvec-of-vec and alias returns, double-parenthesized struct fields
+             "(def pv-of-v ((pv (pvec (vec i64)))) -> (pvec (vec i64)) pv)\n"
+             "(type (Boxed a) (list a))\n"
+             "(def boxed-id ((xs (Boxed (list i64)))) -> (Boxed (list i64)) xs)\n"
+             "(struct Pt2 ((x i64) (y i64)))\n"
+             "(def pt2-get-x ((p Pt2)) -> (i64 (>= result 0)) (requires (>= (pt2-x p) 0) (< (pt2-x p) 100)) (pt2-x p))\n"
+             ;; V-03 sound: a contract on a polymorphic header is extracted
+             "(def (poly-pos a) ((x a) (n i64 (and (>= n 0) (< n 100)))) -> (i64 (>= result 0)) (+ n 1))\n"))
+         (ok-r (xan-verify-source ok-src))
+         (bad-srcs
+           (list
+             ;; V-01: equal / = / arithmetic on unvalidated container elements and payloads (NaN, floats)
+             "(def f ((xs (list i64))) -> (i64 (= result 1)) (if (equal xs xs) 1 0))"
+             "(type Nums (list i64)) (def f ((xs Nums)) -> (i64 (= result 1)) (if (equal xs xs) 1 0))"
+             "(struct Holder (xs (list i64))) (def f ((h Holder)) -> (i64 (= result 1)) (if (equal h h) 1 0))"
+             "(data Wrap (Mk (xs (list i64)))) (def f ((w Wrap)) -> (i64 (= result 1)) (if (equal w w) 1 0))"
+             "(struct (Box a) (val a)) (def f ((b (Box i64))) -> (i64 (= result 1)) (if (equal (box-val b) (box-val b)) 1 0))"
+             "(data (Option a) (None) (Some (val a))) (def f ((o (Option i64))) -> (i64 (= result 1)) (match o ((None) 1) ((Some n) (if (equal n n) 1 0))))"
+             "(def f ((v (vec i64))) -> (i64 (= result 1)) (if (= (vec-get-or v 0 0) (vec-get-or v 0 0)) 1 0))"
+             "(def f ((v (vec i64))) -> (i64 (= result 1)) (let ((a (vec-get-or v 0 0)) (b (vec-get-or v 1 0))) (if (= (- (+ a b) b) a) 1 0)))"
+             "(def f ((v (vec i64))) -> (i64 (= result 1)) (let ((a (vec-get-or v 0 0)) (b (vec-get-or v 1 0))) (if (= (+ a b) (+ b a)) 1 0)))"
+             "(def f ((v (vec i64))) -> (i64 (= result 1)) (if (vec-get-or v 0 0) 1 0))"
+             "(data (Option a) (None) (Some (val a))) (def (id a) ((x a)) -> a x) (def f ((o (Option i64))) -> (i64 (= result 1)) (match o ((Some n) (let ((m (id n))) (if (= m m) 1 0))) ((None) 1)))"
+             "(data (Lst a) (Empty) (Link (h a) (tl (Lst a)))) (def (last-or a) ((xs (Lst a)) (d a)) -> a (match xs ((Empty) d) ((Link h tl) (match tl ((Empty) h) ((Link _ _) (last-or tl d)))))) (def g ((xs (Lst i64))) -> (i64 (= result 1)) (let ((r (last-or xs 0))) (if (= r r) 1 0)))"
+             "(def (mk-e a) ((n i64)) -> (list a) (requires (>= n 0)) (decreases n) (if (= n 0) '() (mk-e (- n 1)))) (def gi () -> (list i64) (mk-e 0)) (def f () -> i64 (ensures (= result 1)) (if (equal (gi) (gi)) 1 0))"
+             "(data Wrap7 (WLeaf (v i64)) (W1 (x Wrap7)) (W2 (x Wrap7))) (def f ((a Wrap7) (b Wrap7)) -> i64 (requires (equal a b)) (ensures (equal (W2 (W1 a)) (W2 (W1 b)))) 0)"
+             ;; V-02: no fix61 range on values read from containers / generic fields / payloads
+             "(def f ((v (vec i64))) -> (i64 (= result 0)) (if (> (vec-get-or v 0 0) 1152921504606846975) 1 0))"
+             "(def f ((m (map str i64))) -> (i64 (= result 0)) (if (> (map-get-or m \"k\" 0) 1152921504606846975) 1 0))"
+             "(def f ((m (map str i64))) -> (i64 (= result 0)) (if (> (get-or m \"k\" 0) 1152921504606846975) 1 0))"
+             "(def f ((pv (pvec i64))) -> (i64 (= result 0)) (if (> (pvec-get-or pv 0 0) 1152921504606846975) 1 0))"
+             "(def f ((xs (list i64))) -> (i64 (= result 0)) (if (> (list-head-or xs 0) 1152921504606846975) 1 0))"
+             "(struct (Box a) (val a)) (def f ((b (Box i64))) -> (i64 (= result 0)) (if (> (box-val b) 1152921504606846975) 1 0))"
+             "(data (Option a) (None) (Some (val a))) (def f ((o (Option i64))) -> (i64 (= result 0)) (match o ((None) 0) ((Some n) (if (> n 1152921504606846975) 1 0))))"
+             "(def f ((v (vec i64))) -> i64 (fx+ (vec-get-or v 0 0) 1))"
+             ;; V-03: refinements the compiler emits are never dropped (polymorphic header, `result`-named aliases)
+             "(type result i64) (type (fail a) i64) (def fail ((xs (list i64))) -> bool nil) (def (bad z) ((x z)) -> (list (fail result)) nil)"
+             "(type (result a) i64) (def result ((x i64)) -> bool nil) (def (bad a) ((a i64)) -> (list (result a)) nil)"
+             ;; V-04: bool params/fields are never canonical t/nil
+             "(def f ((a bool) (b bool)) -> (i64 (= result 1)) (if (equal a b) (if (eq a b) 1 0) 1))"
+             "(def f ((b bool)) -> (i64 (= result 1)) (if (equal b b) 1 0))"
+             "(def f ((b bool)) -> (i64 (= result 1)) (if (eq b t) 1 (if b 0 1)))"
+             "(def f ((b bool)) -> bool b)"
+             "(def f ((b bool)) -> bool (or b nil))"
+             "(struct M (n i64) (flag bool)) (def f ((m M)) -> (i64 (= result 1)) (if (eq (m-flag m) t) 1 (if (m-flag m) 0 1)))"
+             "(data (Option a) (None) (Some (val a))) (def f ((o (Option bool))) -> (i64 (= result 1)) (match o ((Some t) 1) ((Some _) 1) ((None) 1)))"
+             ;; V-05: forgeable boxed structs / ADTs: no structural equal, no trusted payload, no catch-all on payloads
+             "(struct Mixed (n i64) (tag str)) (def f ((m Mixed)) -> (i64 (= result 1)) (if (equal m m) 1 0))"
+             "(data Tok (Num (n i64)) (NilTok)) (def f ((x Tok)) -> (i64 (= result 1)) (if (equal x x) 1 0))"
+             "(data Tok (Num (n i64)) (NilTok)) (def f ((x Tok)) -> (i64 (= result 0)) (match x ((NilTok) 0) ((Num n) (if (> n 1152921504606846975) 1 0))))"
+             "(data Tok2 (Num2 (n i64)) (Str2 (s str))) (def f ((x Tok2)) -> (i64 (= result 1)) (match x ((Num2 n) 1) ((Str2 s) (if (equal s s) 1 0))))"
+             "(struct P2 (a i64) (b i64)) (def f ((p P2)) -> (i64 (= result 1)) (if (equal p p) 1 0))"
+             "(data Lst (Empty) (Link (h i64) (tl Lst))) (def f ((x Lst)) -> (i64 (= result 1)) (match x ((Empty) 1) ((Link h tl) (match tl ((Empty) 1) (_ (match tl ((Link a b) 1) (_ 0)))))))"
+             "(data Lst (Empty) (Link (h i64) (tl Lst))) (def f ((x Lst)) -> (i64 (= result 1)) (match x ((Empty) 1) ((Link h tl) (match tl ((Empty) 1) ((Link a b) 1) (_ 0)))))"
+             "(data Lst (Empty) (Link (h i64) (tl Lst))) (def f ((x Lst)) -> (i64 (= result 1)) (match x ((Empty) 1) ((Link h (Empty)) 1) ((Link h (Link a b)) 1) ((Link h _) 0)))"
+             "(data Flag (FA) (FB)) (data Wrap (Mk (fl Flag))) (def f ((w Wrap)) -> (i64 (= result 1)) (match w ((Mk (FA)) :when (= 1 1) 1) ((Mk (FB)) 1) ((Mk _) 0)))"
+             ;; V-06: decreases measures must be provably non-negative on entry
+             "(def f ((x i64)) -> (i64 (= result x)) (decreases -1) x)"
+             "(def f ((n i64)) -> (i64 (= result 0)) (decreases n) (if (<= n 0) 0 (f (- n 1))))"
+             "(def f ((n i64)) -> i64 (requires (>= n 0)) (decreases (- n 10)) n)"))
+         (bad-r (xan-st-all-rejected bad-srcs 0))
+         (ok (and (car ok-r) (car bad-r))))
+    (xan-st-report "types-audit-v01-v10-soundness" ok
+      (cond
+        (ok
+         (let ((v (cdr ok-r)))
+           (cat "defuns=" (str (at v 0)) " specs=" (str (at v 1))
+                " vcs=" (str (at v 3)) " rejected=" (str (cdr bad-r)) "/" (str (xan-proper-list-len bad-srcs)))))
+        ((null (car ok-r)) (cat "positive suite failed: " (cdr ok-r)))
+        (t (cdr bad-r))))))
+
+;; Execute all 12 built-in self-test suites (kernel forgeries, contracts, ADTs, modules, gaps, hardening, equiv, reader, CG, hygiene, W2, types-audit).
 (def xan-run-self-test () (!io !try)
   (let* ((t0 (sys-time-ns))
          (p1 (xan-st-kernel-forgeries))
@@ -9685,7 +10125,8 @@
          (p9 (xan-st-call-graph))
          (p10 (xan-st-r5-or-hygiene))
          (p11 (xan-st-w2-aliases-poly-containers))
-         (ok (and p1 p2 p3 p4 p5 p6 p7 p8 p9 p10 p11))
+         (p12 (xan-st-types-audit-soundness))
+         (ok (and p1 p2 p3 p4 p5 p6 p7 p8 p9 p10 p11 p12))
          (ms (xan-format-ms (- (sys-time-ns) t0))))
     (progn
       (print (cat (if ok "SELF-TEST ALL PASSED in " "SELF-TEST FAILED in ") ms " ms"))
