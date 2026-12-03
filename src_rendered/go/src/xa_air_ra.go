@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 393 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 396 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -420,10 +420,10 @@ func xaAirRaCmpIntLt(a int64, b int64) bool {
 
 // Strict-less-than comparator ordering live intervals by start position, breaking ties by vreg ID.
 func xaAirRaCmpIvStartLt(a []any, b []any) bool {
-	sa := nth(2, a)
-	sb := nth(2, b)
+	sa := alVecRef(a, 2)
+	sb := alVecRef(b, 2)
 	if (sa == sb) {
-		return (nth(0, a) < nth(0, b))
+		return (alVecRef(a, 0) < alVecRef(b, 0))
 	} else {
 		return (sa < sb)
 	}
@@ -582,7 +582,7 @@ func xaAirRaIsetFromList(xs XaAirRaIset) XaAirRaIset {
 	}
 }
 
-// Iterative tail-recursive skew min-heap: node = (list key val left right)
+// Iterative tail-recursive skew min-heap: node = (vec key val left right)
 // Min-heap ordering comparator breaking key ties deterministically on numeric values.
 func xaAirRaHeapLt(k1 int64, v1 any, k2 int64, v2 any) bool {
 	if (k1 == k2) {
@@ -597,30 +597,30 @@ func xaAirRaHeapLt(k1 int64, v1 any, k2 int64, v2 any) bool {
 }
 
 // Rebuilds skew-heap nodes along the merge spine while swapping children to preserve amortized balance.
-func xaAirRaHeapUp(acc []any, stk []any) []any {
+func xaAirRaHeapUp(acc any, stk []any) any {
 	if (stk == nil) {
 		return acc
 	} else {
 		fr := alHead(stk)
-		return xaAirRaHeapUp([]any{nth(0, fr), nth(1, fr), acc, nth(2, fr)}, alTail(stk))
+		return xaAirRaHeapUp([]any{alVecRef(fr, 0), alVecRef(fr, 1), acc, alVecRef(fr, 2)}, alTail(stk))
 	}
 }
 
 // Iteratively descends the right spines of two skew heaps onto an explicit continuation stack.
-func xaAirRaHeapDown(h1 []any, h2 []any, stk []any) []any {
+func xaAirRaHeapDown(h1 any, h2 any, stk []any) any {
 	if (h1 == nil) {
 		return xaAirRaHeapUp(h2, stk)
 	} else if (h2 == nil) {
 		return xaAirRaHeapUp(h1, stk)
-	} else if alTruthy(xaAirRaHeapLt(nth(0, h1), nth(1, h1), nth(0, h2), nth(1, h2))) {
-		return xaAirRaHeapDown(nth(3, h1), h2, alCons([]any{nth(0, h1), nth(1, h1), nth(2, h1)}, stk))
+	} else if alTruthy(xaAirRaHeapLt(alVecRef(h1, 0), alVecRef(h1, 1), alVecRef(h2, 0), alVecRef(h2, 1))) {
+		return xaAirRaHeapDown(alVecRef(h1, 3), h2, alCons([]any{alVecRef(h1, 0), alVecRef(h1, 1), alVecRef(h1, 2)}, stk))
 	} else {
-		return xaAirRaHeapDown(h1, nth(3, h2), alCons([]any{nth(0, h2), nth(1, h2), nth(2, h2)}, stk))
+		return xaAirRaHeapDown(h1, alVecRef(h2, 3), alCons([]any{alVecRef(h2, 0), alVecRef(h2, 1), alVecRef(h2, 2)}, stk))
 	}
 }
 
 // Merges two skew min-heaps in amortized O(log n) for spill-slot expiration and recycling.
-func xaAirRaHeapMerge(h1 []any, h2 []any) []any {
+func xaAirRaHeapMerge(h1 any, h2 any) any {
 	if (h1 == nil) {
 		return h2
 	} else if (h2 == nil) {
@@ -631,23 +631,23 @@ func xaAirRaHeapMerge(h1 []any, h2 []any) []any {
 }
 
 // Inserts a `(key, val)` entry into the skew min-heap by merging a singleton node.
-func xaAirRaHeapPush(h []any, k int64, v any) []any {
+func xaAirRaHeapPush(h any, k int64, v any) []any {
 	return xaAirRaHeapMerge(h, []any{k, v, nil, nil})
 }
 
 // Reads the minimum key at the root of a non-empty skew min-heap.
 func xaAirRaHeapMinKey(h []any) int64 {
-	return nth(0, h)
+	return alVecRef(h, 0)
 }
 
 // Reads the payload value associated with the root of a non-empty skew min-heap.
 func xaAirRaHeapMinVal(h []any) any {
-	return nth(1, h)
+	return alVecRef(h, 1)
 }
 
 // Removes the minimum root node by merging its left and right sub-heaps.
-func xaAirRaHeapPop(h []any) []any {
-	return xaAirRaHeapMerge(nth(2, h), nth(3, h))
+func xaAirRaHeapPop(h []any) any {
+	return xaAirRaHeapMerge(alVecRef(h, 2), alVecRef(h, 3))
 }
 
 // Binary search on sorted int vector: returns t iff any x in v satisfies lo < x < hi
@@ -684,112 +684,112 @@ func xaAirRaMkTarget(name string, root XaAirRaRegList, rawsave XaAirRaRegList, s
 
 // Accessor for the target architecture name (e.g. `"x86-64"` or `"aarch64"`).
 func xaAirRaTgtName(tgt []any) string {
-	return alAt(tgt, 1)
+	return alVecRef(tgt, 1)
 }
 
 // Accessor for callee-saved GPRs scanned as GC roots across safepoints.
 func xaAirRaTgtRoot(tgt []any) XaAirRaRegList {
-	return alAt(tgt, 2)
+	return alVecRef(tgt, 2)
 }
 
 // Accessor for callee-saved GPRs reserved for raw non-GC integers across calls/safepoints.
 func xaAirRaTgtRawsave(tgt []any) XaAirRaRegList {
-	return alAt(tgt, 3)
+	return alVecRef(tgt, 3)
 }
 
 // Accessor for caller-saved GPRs clobbered across calls and safepoints.
 func xaAirRaTgtScratch(tgt []any) XaAirRaRegList {
-	return alAt(tgt, 4)
+	return alVecRef(tgt, 4)
 }
 
 // Accessor for caller-saved FP/SIMD registers clobbered across calls and safepoints.
 func xaAirRaTgtFp(tgt []any) XaAirRaRegList {
-	return alAt(tgt, 5)
+	return alVecRef(tgt, 5)
 }
 
 // Accessor for callee-saved FP registers preserved across calls and safepoints.
 func xaAirRaTgtFpsave(tgt []any) XaAirRaRegList {
-	return alAt(tgt, 6)
+	return alVecRef(tgt, 6)
 }
 
 // Accessor for ABI/runtime-pinned registers (e.g. heap/frame/stack pointers) never allocatable.
 func xaAirRaTgtPinned(tgt []any) XaAirRaRegList {
-	return alAt(tgt, 7)
+	return alVecRef(tgt, 7)
 }
 
 // Accessor for dedicated scratch registers reserved for parallel-copy cycle breaking and fixups.
 func xaAirRaTgtReserved(tgt []any) XaAirRaRegList {
-	return alAt(tgt, 8)
+	return alVecRef(tgt, 8)
 }
 
 // Accessor for the target's minimum stack frame alignment in bytes (8 on x86-64, 16 on AArch64).
 func xaAirRaTgtStackAlign(tgt []any) int64 {
-	return alAt(tgt, 9)
+	return alVecRef(tgt, 9)
 }
 
 // Accessor for the ordered integer ABI argument registers used when lowering call uses.
 func xaAirRaTgtArgs(tgt []any) XaAirRaRegList {
-	return alAt(tgt, 10)
+	return alVecRef(tgt, 10)
 }
 
 // Accessor for the ordered integer ABI return registers used when lowering call/ret defs.
 func xaAirRaTgtRets(tgt []any) XaAirRaRegList {
-	return alAt(tgt, 11)
+	return alVecRef(tgt, 11)
 }
 
 // Accessor for the pre-concatenated `scratch + root` register pool for non-crossing GC values.
 func xaAirRaTgtValUnprot(tgt []any) XaAirRaRegList {
-	return alAt(tgt, 19)
+	return alVecRef(tgt, 19)
 }
 
 // Accessor for the pre-concatenated `scratch + rawsave` register pool for non-crossing raw ints.
 func xaAirRaTgtRawUnprot(tgt []any) XaAirRaRegList {
-	return alAt(tgt, 20)
+	return alVecRef(tgt, 20)
 }
 
 // Accessor for the pre-concatenated `fp + fpsave` register pool for non-crossing FP values.
 func xaAirRaTgtFpUnprot(tgt []any) XaAirRaRegList {
-	return alAt(tgt, 21)
+	return alVecRef(tgt, 21)
 }
 
 // Accessor for the pre-concatenated `scratch + fp` caller-saved register clobber list.
 func xaAirRaTgtAllCaller(tgt []any) XaAirRaRegList {
-	return alAt(tgt, 22)
+	return alVecRef(tgt, 22)
 }
 
 // O(1) predicate testing whether a physical register belongs to the target's GC root class.
 func xaAirRaTgtIsRootP(tgt []any, r any) bool {
-	return alHas(alAt(tgt, 12), r)
+	return alHas(alVecRef(tgt, 12), r)
 }
 
 // O(1) predicate testing whether a physical register belongs to the callee-saved raw GPR class.
 func xaAirRaTgtIsRawsaveP(tgt []any, r any) bool {
-	return alHas(alAt(tgt, 13), r)
+	return alHas(alVecRef(tgt, 13), r)
 }
 
 // O(1) predicate testing whether a physical register belongs to the caller-saved GPR class.
 func xaAirRaTgtIsScratchP(tgt []any, r any) bool {
-	return alHas(alAt(tgt, 14), r)
+	return alHas(alVecRef(tgt, 14), r)
 }
 
 // O(1) predicate testing whether a physical register belongs to the caller-saved FP/SIMD class.
 func xaAirRaTgtIsFpP(tgt []any, r any) bool {
-	return alHas(alAt(tgt, 15), r)
+	return alHas(alVecRef(tgt, 15), r)
 }
 
 // O(1) predicate testing whether a physical register belongs to the callee-saved FP class.
 func xaAirRaTgtIsFpsaveP(tgt []any, r any) bool {
-	return alHas(alAt(tgt, 16), r)
+	return alHas(alVecRef(tgt, 16), r)
 }
 
 // O(1) predicate testing whether a physical register is runtime-pinned and forbidden to RA.
 func xaAirRaTgtIsPinnedP(tgt []any, r any) bool {
-	return alHas(alAt(tgt, 17), r)
+	return alHas(alVecRef(tgt, 17), r)
 }
 
 // O(1) predicate testing whether a physical register is reserved for lowering temporaries.
 func xaAirRaTgtIsReservedP(tgt []any, r any) bool {
-	return alHas(alAt(tgt, 18), r)
+	return alHas(alVecRef(tgt, 18), r)
 }
 
 // Classifies a physical register name into its target register class symbol for legality checks.
@@ -823,7 +823,7 @@ func xaAirRaTargetA64() any {
 	return xaAirRaMkTarget("aarch64", []any{"x19", "x20", "x21", "x22"}, []any{"x23", "x24", "x25"}, []any{"x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15"}, []any{"d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "d16", "d17", "d18", "d19", "d20", "d21", "d22", "d23", "d24", "d25", "d26", "d27", "d28", "d29"}, []any{"d8", "d9", "d10", "d11", "d12", "d13", "d14", "d15"}, []any{"x26", "x27", "x28", "x29", "x30", "sp", "x18"}, []any{"x16", "x17"}, 16, []any{"x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"}, []any{"x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"})
 }
 
-// vreg: (list vid name rep-type)
+// vreg: (vec vid name rep-type)
 // Constructs a virtual register record after normalizing its AIR representation type.
 func xaAirRaMkVreg(vid any, name any, repType any) any {
 	return []any{vid, name, xaAirRaNormRep(repType)}
@@ -831,17 +831,17 @@ func xaAirRaMkVreg(vid any, name any, repType any) any {
 
 // Accessor for the dense integer virtual register ID.
 func xaAirRaVregId(v any) any {
-	return nth(0, v)
+	return alVecRef(v, 0)
 }
 
 // Accessor for the source AIR variable name associated with a vreg.
 func xaAirRaVregName(v any) any {
-	return nth(1, v)
+	return alVecRef(v, 1)
 }
 
 // Accessor for the normalized representation string (`"val"`, `"i64"`, `"f64"`, `"ptr"`, `"b1"`, `"simd"`).
 func xaAirRaVregRep(v any) any {
-	return nth(2, v)
+	return alVecRef(v, 2)
 }
 
 // use / def operands
@@ -857,15 +857,15 @@ func xaAirRaMkDef(vid any, constraint any) any {
 
 // Accessor for the vreg ID inside a MIR use or def operand.
 func xaAirRaOpndVid(o any) any {
-	return nth(1, o)
+	return alVecRef(o, 1)
 }
 
 // Accessor for the allocation constraint (`'any`, `'fp`, `'scratch`, `'early`, `(fixed r)`, `(tied i)`) on an operand.
 func xaAirRaOpndCon(o any) any {
-	return nth(2, o)
+	return alVecRef(o, 2)
 }
 
-// minst: (list op uses defs clobbers flags)
+// minst: (vec op uses defs clobbers flags)
 // flags bitmask: 1=safepoint, 2=call, 4=flag-def, 8=flag-use,
 //                16=arena-enter, 32=arena-exit, 64=catch-enter, 128=catch-exit
 func xaAirRaMkMinst(op any, uses any, defs any, clobbers any, flags any) any {
@@ -874,86 +874,81 @@ func xaAirRaMkMinst(op any, uses any, defs any, clobbers any, flags any) any {
 
 // Accessor for the MIR instruction opcode string.
 func xaAirRaMinstOp(mi any) any {
-	return nth(0, mi)
+	return alVecRef(mi, 0)
 }
 
 // Accessor for the MIR instruction's list of use operands.
 func xaAirRaMinstUses(mi any) any {
-	return nth(1, mi)
+	return alVecRef(mi, 1)
 }
 
 // Accessor for the MIR instruction's list of def operands.
 func xaAirRaMinstDefs(mi any) any {
-	return nth(2, mi)
+	return alVecRef(mi, 2)
 }
 
 // Accessor for the list of physical registers explicitly clobbered by a MIR instruction.
 func xaAirRaMinstClobbers(mi any) any {
-	return nth(3, mi)
+	return alVecRef(mi, 3)
 }
 
 // Accessor for the MIR instruction's effect/control bitmask (safepoint, call, flags, arena, catch).
 func xaAirRaMinstFlags(mi any) any {
-	return nth(4, mi)
+	return alVecRef(mi, 4)
 }
 
-// mblk: (list bid name cold-p params minsts succs edge-copies [handler-p])
+// mblk: (vec bid name cold-p params minsts succs edge-copies handler-p)
 // Constructs a standard (non-handler) MIR basic block with its instructions stored as a vector.
 func xaAirRaMkMblk(bid any, name any, coldP any, params any, minsts any, succs any, edgeCopies any) any {
-	return []any{bid, name, coldP, params, xaAirRaToVec(minsts), succs, edgeCopies}
+	return []any{bid, name, coldP, params, xaAirRaToVec(minsts), succs, edgeCopies, nil}
 }
 
 // Constructs a MIR basic block with an explicit catch-handler flag for must-spill enforcement.
 func xaAirRaMkMblkH(bid any, name any, coldP any, handlerP any, params any, minsts any, succs any, edgeCopies any) any {
-	return []any{bid, name, coldP, params, xaAirRaToVec(minsts), succs, edgeCopies, handlerP}
+	return []any{bid, name, coldP, params, xaAirRaToVec(minsts), succs, edgeCopies, (!(handlerP == nil))}
 }
 
 // Accessor for the dense integer block ID.
 func xaAirRaMblkId(b any) any {
-	return nth(0, b)
+	return alVecRef(b, 0)
 }
 
 // Accessor for the symbolic/string block label name.
 func xaAirRaMblkName(b any) any {
-	return nth(1, b)
+	return alVecRef(b, 1)
 }
 
 // Accessor for the cold-block attribute used to push slow paths to the end of RPO layout.
 func xaAirRaMblkColdP(b any) any {
-	return nth(2, b)
+	return alVecRef(b, 2)
 }
 
 // Accessor for the block's SSA parameter vreg IDs.
 func xaAirRaMblkParams(b any) any {
-	return nth(3, b)
+	return alVecRef(b, 3)
 }
 
 // Accessor for the block's vector of MIR instructions (including its lowered terminator).
 func xaAirRaMblkMinsts(b any) any {
-	return nth(4, b)
+	return alVecRef(b, 4)
 }
 
 // Accessor for the block's sorted successor block IDs (including abnormal catch edges).
 func xaAirRaMblkSuccs(b any) any {
-	return nth(5, b)
+	return alVecRef(b, 5)
 }
 
 // Accessor for outgoing SSA block-argument parallel copies `((succ-bid ((dst . src) ...)) ...)`.
 func xaAirRaMblkEdgeCopies(b any) any {
-	return nth(6, b)
+	return alVecRef(b, 6)
 }
 
-// Returns true if the block carries the optional catch-handler flag at index 7.
+// Returns true if the block carries the catch-handler flag at index 7.
 func xaAirRaMblkHandlerP(b any) any {
-	t7 := alTail(alTail(alTail(alTail(alTail(alTail(alTail(b)))))))
-	if pairp(t7) {
-		return (!(alHead(t7) == nil))
-	} else {
-		return nil
-	}
+	return alVecRef(b, 7)
 }
 
-// mfn: (list 'ra-mfn name vregs blks has-safepoint has-catch attrs)
+// mfn: (vec 'ra-mfn name vregs blks has-safepoint has-catch attrs)
 // Constructs a MIR function record with vreg and block vectors plus safepoint/catch summary flags.
 func xaAirRaMkMfn(name any, vregs any, blks any, hasSafepoint any, hasCatch any, attrs any) any {
 	return []any{alSym("ra-mfn"), name, xaAirRaToVec(vregs), xaAirRaToVec(blks), hasSafepoint, hasCatch, attrs}
@@ -961,32 +956,32 @@ func xaAirRaMkMfn(name any, vregs any, blks any, hasSafepoint any, hasCatch any,
 
 // Accessor for the MIR function name.
 func xaAirRaMfnName(f any) any {
-	return nth(1, f)
+	return alVecRef(f, 1)
 }
 
 // Accessor for the MIR function's vreg descriptor vector.
 func xaAirRaMfnVregs(f any) any {
-	return nth(2, f)
+	return alVecRef(f, 2)
 }
 
 // Accessor for the MIR function's MIR basic block vector.
 func xaAirRaMfnBlks(f any) any {
-	return nth(3, f)
+	return alVecRef(f, 3)
 }
 
 // Accessor for whether the function contains any safepoint (forcing a GC-counted frame).
 func xaAirRaMfnHasSafepoint(f any) any {
-	return nth(4, f)
+	return alVecRef(f, 4)
 }
 
 // Accessor for whether the function uses exception catching (forcing full callee-saved preservation).
 func xaAirRaMfnHasCatch(f any) any {
-	return nth(5, f)
+	return alVecRef(f, 5)
 }
 
 // Accessor for the function-level AIR attributes propagated onto the MIR function.
 func xaAirRaMfnAttrs(f any) any {
-	return nth(6, f)
+	return alVecRef(f, 6)
 }
 
 // Canonicalizes AIR value types (including narrow ints, f32/f64, and vector forms) to allocator rep strings.
@@ -1058,7 +1053,7 @@ func xaAirRaBridgeVregsLoop(vars any, valtbl any, vid any, vmap any, vrepM any, 
 		nm := alHead(vars)
 		ty := xaAirVValType(nm, valtbl)
 		rep := xaAirRaNormRep(func() any { if (ty == nil) { return "val" }; return ty }())
-		return xaAirRaBridgeVregsLoop(alTail(vars), valtbl, alWrap((vid + 1)), xaSbPut(nm, vid, vmap), xaSbPut(vid, rep, vrepM), alCons(xaAirRaMkVreg(vid, nm, rep), acc))
+		return xaAirRaBridgeVregsLoop(alTail(vars), valtbl, alWrap((vid + 1)), alPut(vmap, nm, vid), alPut(vrepM, vid, rep), alCons(xaAirRaMkVreg(vid, nm, rep), acc))
 	}
 }
 
@@ -1069,7 +1064,7 @@ func xaAirRaBridgeBlkMapLoop(blocks any, i any, n any, bmap any) any {
 	} else {
 		blk := xaAirVBlkAt(blocks, i)
 		bname := xaAirBlkName(blk)
-		return xaAirRaBridgeBlkMapLoop(blocks, alWrap((i + 1)), n, xaSbPut(bname, i, bmap))
+		return xaAirRaBridgeBlkMapLoop(blocks, alWrap((i + 1)), n, alPut(bmap, bname, i))
 	}
 }
 
@@ -1079,7 +1074,7 @@ func xaAirRaBridgeParamVids(params any, vmap any, acc any) any {
 		return reverse(acc)
 	} else {
 		nm := xaAirVParamName(alHead(params))
-		vid := xaSbGetVal(nm, vmap)
+		vid := alGet(vmap, nm)
 		return xaAirRaBridgeParamVids(alTail(params), vmap, func() any { if (vid == nil) { return acc }; return alCons(vid, acc) }())
 	}
 }
@@ -1114,7 +1109,7 @@ func xaAirRaBridgeDstVids(dsts any, vmap any, acc any) any {
 	if (dsts == nil) {
 		return reverse(acc)
 	} else {
-		vid := xaSbGetVal(xaAirVDstName(alHead(dsts)), vmap)
+		vid := alGet(vmap, xaAirVDstName(alHead(dsts)))
 		return xaAirRaBridgeDstVids(alTail(dsts), vmap, func() any { if (vid == nil) { return acc }; return alCons(vid, acc) }())
 	}
 }
@@ -1129,11 +1124,11 @@ func xaAirRaBridgeBuildUsesRaw(rawArgs any, rawIdx any, vmap any, vrepM any, ops
 		if (!(alEq(xaAirVOpTag(a), alSym("var")))) {
 			return xaAirRaBridgeBuildUsesRaw(alTail(rawArgs), alWrap((rawIdx + 1)), vmap, vrepM, opstr, target, callP, cloCallP, x64P, gidx, fidx, acc)
 		} else {
-			vid := xaSbGetVal(xaAirVOpArg1(a), vmap)
+			vid := alGet(vmap, xaAirVOpArg1(a))
 			if (vid == nil) {
 				return xaAirRaBridgeBuildUsesRaw(alTail(rawArgs), alWrap((rawIdx + 1)), vmap, vrepM, opstr, target, callP, cloCallP, x64P, gidx, fidx, acc)
 			} else {
-				rep0 := xaSbGetVal(vid, vrepM)
+				rep0 := alGet(vrepM, vid)
 				rep := func() any { if (rep0 == nil) { return "val" }; return rep0 }()
 				rk := xaAirRaRepKind(rep)
 				targs := xaAirRaTgtArgs(target)
@@ -1187,7 +1182,7 @@ func xaAirRaBridgeBuildDefs(dvids any, idx any, vrepM any, opstr any, target any
 		return reverse(acc)
 	} else {
 		vid := alHead(dvids)
-		rep0 := xaSbGetVal(vid, vrepM)
+		rep0 := alGet(vrepM, vid)
 		rep := func() any { if (rep0 == nil) { return "val" }; return rep0 }()
 		rk := xaAirRaRepKind(rep)
 		trets := xaAirRaTgtRets(target)
@@ -1268,7 +1263,7 @@ func xaAirRaBridgeInst(ins any, vmap any, vrepM any, target any) any {
 	sysP := alEqual(opstr, "l.sys")
 	clobbers := func() any {
 	if (alTruthy(callP) || alTruthy(arenaExitP) || alTruthy(safepointP) || alTruthy(arenaEnterP)) {
-		return xaAppendFast(xaAirRaTgtScratch(target), xaAirRaTgtFp(target))
+		return xaAirRaTgtAllCaller(target)
 	} else if (alTruthy(x64P) && alTruthy(sysP)) {
 		return []any{"rax", "rcx", "r11"}
 	} else if alTruthy(sysP) {
@@ -1302,7 +1297,7 @@ func xaAirRaBridgeEdgePairs(params any, args any, vmap any, acc any) any {
 		pvid := alHead(params)
 		aop := alHead(args)
 		if alEq(xaAirVOpTag(aop), alSym("var")) {
-			vid := xaSbGetVal(xaAirVOpArg1(aop), vmap)
+			vid := alGet(vmap, xaAirVOpArg1(aop))
 			if (vid == nil) {
 				return xaAirRaBridgeEdgePairs(alTail(params), alTail(args), vmap, acc)
 			} else {
@@ -1324,7 +1319,7 @@ func xaAirRaBridgeBlkRefsLoop(xs any, bmap any, bpvids any, vmap any, succsAcc a
 		if alEq(xaAirVOpTag(bref), alSym("blk-ref")) {
 			bname := xaAirVOpArg1(bref)
 			bargs := xaAirVOpArg2(bref)
-			sbid := xaSbGetVal(bname, bmap)
+			sbid := alGet(bmap, bname)
 			if (sbid == nil) {
 				return xaAirRaBridgeBlkRefsLoop(alTail(xs), bmap, bpvids, vmap, succsAcc, ecAcc)
 			} else {
@@ -1402,8 +1397,8 @@ func xaAirRaBridgeCatchWlPush(targets any, cstk any, cstkIn any, q any, vis any)
 		return []any{cstkIn, q, vis}
 	} else {
 		tb := alHead(targets)
-		if (!(alTruthy(xaSbHasP(tb, vis)))) {
-			return xaAirRaBridgeCatchWlPush(alTail(targets), cstk, xaSbPut(tb, cstk, cstkIn), xaAirRaQPush(tb, q), xaSbPut(tb, true, vis))
+		if (!(alHas(vis, tb))) {
+			return xaAirRaBridgeCatchWlPush(alTail(targets), cstk, alPut(cstkIn, tb, cstk), xaAirRaQPush(tb, q), alPut(vis, tb, true))
 		} else {
 			return xaAirRaBridgeCatchWlPush(alTail(targets), cstk, cstkIn, q, vis)
 		}
@@ -1433,14 +1428,13 @@ func xaAirRaBridgeCatchWl(q any, vis any, blocks any, bmap any, cstkIn any, abnE
 		insts := xaAirBlkInsts(blk)
 		term := xaAirBlkTerm(blk)
 		tmOp := func() any { if (term == nil) { return "" }; return alStr(xaAirTermOp(term)) }()
-		inH := xaSbGet(bid, cstkIn)
-		stk0 := func() any { if (inH == nil) { return nil }; return alTail(inH) }()
+		stk0 := alGet(cstkIn, bid)
 		sr := xaAirRaBridgeCatchStepInsts(insts, 0, xaAirVNinsts(insts), bmap, stk0, nil, nil, nil)
 		stk1 := nth(0, sr)
 		abn0 := nth(1, sr)
 		htargets := nth(2, sr)
 		abn2 := func() any { if (pairp(stk1) && alEqual(tmOp, "h.catch-ret")) { return xaAppendFast(stk1, abn0) }; return abn0 }()
-		abnM1 := func() any { if (abn2 == nil) { return abnEdgesM }; return xaSbPut(bid, xaAirRaIsetFromList(abn2), abnEdgesM) }()
+		abnM1 := func() any { if (abn2 == nil) { return abnEdgesM }; return alPut(abnEdgesM, bid, xaAirRaIsetFromList(abn2)) }()
 		succs := xaAirRaBridgeCatchSuccs(blocks, blk, bmap)
 		pr1 := xaAirRaBridgeCatchWlPush(succs, stk1, cstkIn, q1, vis)
 		pr2 := xaAirRaBridgeCatchPropHandlers(htargets, nth(0, pr1), nth(1, pr1), nth(2, pr1))
@@ -1488,7 +1482,7 @@ func xaAirRaBridgeBlocksLoop(blocks any, i any, n any, bmap any, bpvids any, vma
 		minsts := xaAppendFast(minstsBody, []any{tmMinst})
 		hcaseRefs := xaAirRaBridgeHcaseRefsInsts(insts, 0, xaAirVNinsts(insts), bmap, bpvids, vmap, nil, nil)
 		trefs := xaAirRaBridgeBlkRefsLoop(tmArgs, bmap, bpvids, vmap, nil, nil)
-		abnSuccs := xaSbGetVal(i, abnEdgesM)
+		abnSuccs := alGet(abnEdgesM, i)
 		succs := xaAirRaIsetFromList(xaAppendFast(abnSuccs, xaAppendFast(alHead(hcaseRefs), alHead(trefs))))
 		ecs := xaAppendFast(alTail(hcaseRefs), alTail(trefs))
 		blkCatch := alOr(handlerP, func() any { return alOr(xaAirRaBridgeAnyFlagP(minsts, 64), func() any { return alOr(xaAirRaBridgeAnyFlagP(minsts, 128), func() any { return cretP }) }) })
@@ -1521,7 +1515,7 @@ func xaAirRaFromAirFn(airFn any, target any) any {
 	vregs := nth(2, vr)
 	bmap := xaAirRaBridgeBlkMapLoop(blocks, 0, nblks, map[any]any{})
 	bpvids := xaAirRaBridgeBlkParamVidsLoop(blocks, 0, nblks, vmap, nil)
-	abnEdgesM := func() any { if ((nblks == 0) || (!(alTruthy(xaAirRaBlocksHaveHandlerP(blocks, 0, nblks))))) { return map[any]any{} }; return xaAirRaBridgeCatchWl(xaAirRaQPush(0, alCons(nil, nil)), xaSbPut(0, true, map[any]any{}), blocks, bmap, xaSbPut(0, nil, map[any]any{}), map[any]any{}) }()
+	abnEdgesM := func() any { if ((nblks == 0) || (!(alTruthy(xaAirRaBlocksHaveHandlerP(blocks, 0, nblks))))) { return map[any]any{} }; return xaAirRaBridgeCatchWl(xaAirRaQPush(0, alCons(nil, nil)), alPut(map[any]any{}, 0, true), blocks, bmap, alPut(map[any]any{}, 0, nil), map[any]any{}) }()
 	bres := xaAirRaBridgeBlocksLoop(blocks, 0, nblks, bmap, bpvids, vmap, vrepM, abnEdgesM, target, nil, nil, nil)
 	return xaAirRaMkMfn(xaAirFnName(airFn), vregs, nth(0, bres), nth(1, bres), nth(2, bres), xaAirFnAttrs(airFn))
 }
@@ -1583,9 +1577,9 @@ func xaAirRaRpoDfsLoop(stk any, blks any, coldV any, nblks any, vis any, rpo any
 		} else {
 			s := alHead(remSuccs)
 			nstk := alCons(alCons(bid, alTail(remSuccs)), remStk)
-			if ((s >= 0) && (s < nblks) && (!(alTruthy(xaSbHasP(s, vis))))) {
+			if ((s >= 0) && (s < nblks) && (!(alHas(vis, s)))) {
 				ssuccs := xaAirRaRpoSplitSuccs(xaAirRaMblkSuccs(alVecRef(blks, s)), coldV, nil, nil)
-				return xaAirRaRpoDfsLoop(alCons(alCons(s, ssuccs), nstk), blks, coldV, nblks, xaSbPut(s, true, vis), rpo)
+				return xaAirRaRpoDfsLoop(alCons(alCons(s, ssuccs), nstk), blks, coldV, nblks, alPut(vis, s, true), rpo)
 			} else {
 				return xaAirRaRpoDfsLoop(nstk, blks, coldV, nblks, vis, rpo)
 			}
@@ -1597,9 +1591,9 @@ func xaAirRaRpoDfsLoop(stk any, blks any, coldV any, nblks any, vis any, rpo any
 func xaAirRaRpoUnreachedLoop(i any, nblks any, blks any, coldV any, vis any, acc any) any {
 	if (i >= nblks) {
 		return acc
-	} else if (!(alTruthy(xaSbHasP(i, vis)))) {
+	} else if (!(alHas(vis, i))) {
 		ssuccs := xaAirRaRpoSplitSuccs(xaAirRaMblkSuccs(alVecRef(blks, i)), coldV, nil, nil)
-		res := xaAirRaRpoDfsLoop([]any{alCons(i, ssuccs)}, blks, coldV, nblks, xaSbPut(i, true, vis), nil)
+		res := xaAirRaRpoDfsLoop([]any{alCons(i, ssuccs)}, blks, coldV, nblks, alPut(vis, i, true), nil)
 		return xaAirRaRpoUnreachedLoop(alWrap((i + 1)), nblks, blks, coldV, alHead(res), xaAppendFast(acc, alTail(res)))
 	} else {
 		return xaAirRaRpoUnreachedLoop(alWrap((i + 1)), nblks, blks, coldV, vis, acc)
@@ -1630,7 +1624,7 @@ func xaAirRaRpoOrder(mfn any) any {
 	} else {
 		coldV := xaAirRaRpoColdVecLoop(blks, 0, nblks, nil)
 		s0 := xaAirRaRpoSplitSuccs(xaAirRaMblkSuccs(alVecRef(blks, 0)), coldV, nil, nil)
-		res0 := xaAirRaRpoDfsLoop([]any{alCons(0, s0)}, blks, coldV, nblks, xaSbPut(0, true, map[any]any{}), nil)
+		res0 := xaAirRaRpoDfsLoop([]any{alCons(0, s0)}, blks, coldV, nblks, alPut(map[any]any{}, 0, true), nil)
 		reachRpo := alTail(res0)
 		allRpo := xaAirRaRpoUnreachedLoop(1, nblks, blks, coldV, alHead(res0), reachRpo)
 		return allRpo
@@ -1652,8 +1646,8 @@ func xaAirRaLivScanUses(uvids any, defM any, useM any, useAcc any) any {
 		return alCons(useM, useAcc)
 	} else {
 		v := alHead(uvids)
-		if ((!(alTruthy(xaSbHasP(v, defM)))) && (!(alTruthy(xaSbHasP(v, useM))))) {
-			return xaAirRaLivScanUses(alTail(uvids), defM, xaSbPut(v, true, useM), alCons(v, useAcc))
+		if ((!(alHas(defM, v))) && (!(alHas(useM, v)))) {
+			return xaAirRaLivScanUses(alTail(uvids), defM, alPut(useM, v, true), alCons(v, useAcc))
 		} else {
 			return xaAirRaLivScanUses(alTail(uvids), defM, useM, useAcc)
 		}
@@ -1666,8 +1660,8 @@ func xaAirRaLivScanDefs(dvids any, defM any, defAcc any) any {
 		return alCons(defM, defAcc)
 	} else {
 		v := alHead(dvids)
-		if (!(alTruthy(xaSbHasP(v, defM)))) {
-			return xaAirRaLivScanDefs(alTail(dvids), xaSbPut(v, true, defM), alCons(v, defAcc))
+		if (!(alHas(defM, v))) {
+			return xaAirRaLivScanDefs(alTail(dvids), alPut(defM, v, true), alCons(v, defAcc))
 		} else {
 			return xaAirRaLivScanDefs(alTail(dvids), defM, defAcc)
 		}
@@ -1731,9 +1725,9 @@ func xaAirRaLivEcMapLoop(ecs any, ecMap any) any {
 		e := alHead(ecs)
 		sbid := nth(0, e)
 		srcs := xaAirRaIsetFromList(xaAirRaLivEcSrcs(nth(1, e), nil))
-		prev := xaSbGetVal(sbid, ecMap)
+		prev := alGet(ecMap, sbid)
 		merged := func() any { if (prev == nil) { return srcs }; return xaAirRaIsetUnion(prev, srcs) }()
-		return xaAirRaLivEcMapLoop(alTail(ecs), xaSbPut(sbid, merged, ecMap))
+		return xaAirRaLivEcMapLoop(alTail(ecs), alPut(ecMap, sbid, merged))
 	}
 }
 
@@ -1744,9 +1738,9 @@ func xaAirRaLivAddPreds(succs any, bid any, nblks any, predsMap any) any {
 	} else {
 		s := alHead(succs)
 		if ((s >= 0) && (s < nblks)) {
-			cur := xaSbGetVal(s, predsMap)
+			cur := alGet(predsMap, s)
 			upd := func() any { if alTruthy(xaAirRaInListP(bid, cur)) { return cur }; return alCons(bid, cur) }()
-			return xaAirRaLivAddPreds(alTail(succs), bid, nblks, xaSbPut(s, upd, predsMap))
+			return xaAirRaLivAddPreds(alTail(succs), bid, nblks, alPut(predsMap, s, upd))
 		} else {
 			return xaAirRaLivAddPreds(alTail(succs), bid, nblks, predsMap)
 		}
@@ -1773,7 +1767,7 @@ func xaAirRaLivPredsVecLoop(i any, nblks any, predsMap any, acc any) any {
 	if (i >= nblks) {
 		return xaAirListToVec(reverse(acc))
 	} else {
-		cur := xaSbGetVal(i, predsMap)
+		cur := alGet(predsMap, i)
 		return xaAirRaLivPredsVecLoop(alWrap((i + 1)), nblks, predsMap, alCons(func() any { if (cur == nil) { return nil }; return reverse(cur) }(), acc))
 	}
 }
@@ -1784,8 +1778,8 @@ func xaAirRaLivQPush(bs any, q any, inWl any) any {
 		return alCons(q, inWl)
 	} else {
 		b := alHead(bs)
-		if (!(alTruthy(xaSbHasP(b, inWl)))) {
-			return xaAirRaLivQPush(alTail(bs), xaAirRaQPush(b, q), xaSbPut(b, true, inWl))
+		if (!(alHas(inWl, b))) {
+			return xaAirRaLivQPush(alTail(bs), xaAirRaQPush(b, q), alPut(inWl, b, true))
 		} else {
 			return xaAirRaLivQPush(alTail(bs), q, inWl)
 		}
@@ -1844,7 +1838,7 @@ func xaAirRaLivMapToVecLoop(i any, n any, m any, acc any) any {
 	if (i >= n) {
 		return xaAirListToVec(reverse(acc))
 	} else {
-		return xaAirRaLivMapToVecLoop(alWrap((i + 1)), n, m, alCons(xaSbGetVal(i, m), acc))
+		return xaAirRaLivMapToVecLoop(alWrap((i + 1)), n, m, alCons(alGet(m, i), acc))
 	}
 }
 
@@ -1942,9 +1936,9 @@ func xaAirRaLivBmEcMapLoop(ecs any, ecMap any) any {
 		if (srcs < 0) {
 			return nil
 		} else {
-			prev := xaSbGetVal(sbid, ecMap)
+			prev := alGet(ecMap, sbid)
 			merged := func() any { if (prev == nil) { return srcs }; return (prev | srcs) }()
-			return xaAirRaLivBmEcMapLoop(alTail(ecs), xaSbPut(sbid, merged, ecMap))
+			return xaAirRaLivBmEcMapLoop(alTail(ecs), alPut(ecMap, sbid, merged))
 		}
 	}
 }
@@ -2053,7 +2047,7 @@ func xaAirRaLivBmMapToVecLoop(i any, n any, m any, acc any) any {
 	if (i >= n) {
 		return xaAirListToVec(reverse(acc))
 	} else {
-		return xaAirRaLivBmMapToVecLoop(alWrap((i + 1)), n, m, alCons(xaAirRaBmToList(xaSbGetVal(i, m)), acc))
+		return xaAirRaLivBmMapToVecLoop(alWrap((i + 1)), n, m, alCons(xaAirRaBmToList(alGet(m, i)), acc))
 	}
 }
 
@@ -2118,97 +2112,97 @@ func xaAirRaLiveness(mfn any, order any, maxIters any) any {
 
 // Accessor for the virtual register ID of a live interval.
 func xaAirRaIvVid(iv any) any {
-	return nth(0, iv)
+	return alVecRef(iv, 0)
 }
 
 // Accessor for the normalized representation string of a live interval.
 func xaAirRaIvRep(iv any) any {
-	return nth(1, iv)
+	return alVecRef(iv, 1)
 }
 
 // Accessor for the first linear program position where the interval is live (`-1` if unreferenced).
 func xaAirRaIvStart(iv any) any {
-	return nth(2, iv)
+	return alVecRef(iv, 2)
 }
 
 // Accessor for the last linear program position where the interval is live.
 func xaAirRaIvEnd(iv any) any {
-	return nth(3, iv)
+	return alVecRef(iv, 3)
 }
 
 // Accessor for whether the interval strictly spans at least one GC safepoint position.
 func xaAirRaIvCrossesSp(iv any) any {
-	return nth(4, iv)
+	return alVecRef(iv, 4)
 }
 
 // Accessor for whether the interval strictly spans at least one call position.
 func xaAirRaIvCrossesCall(iv any) any {
-	return nth(5, iv)
+	return alVecRef(iv, 5)
 }
 
 // Accessor for the interval's first fixed physical-register preference hint, or `nil`.
 func xaAirRaIvFixed(iv any) any {
-	return nth(6, iv)
+	return alVecRef(iv, 6)
 }
 
 // Accessor for the source vreg ID that this interval prefers to coalesce with for two-address ops.
 func xaAirRaIvTied(iv any) any {
-	return nth(7, iv)
+	return alVecRef(iv, 7)
 }
 
 // Accessor for the positive arena region ID where this vreg was defined, used for arena-exit scrubbing.
 func xaAirRaIvArenaBorn(iv any) any {
-	return nth(8, iv)
+	return alVecRef(iv, 8)
 }
 
 // Accessor for whether this vreg must reside in a stack slot (e.g. catch-handler live-in).
 func xaAirRaIvMustSpill(iv any) any {
-	return nth(9, iv)
+	return alVecRef(iv, 9)
 }
 
 // Accessor for the list of all built live intervals inside an `ra-ivinfo` bundle.
 func xaAirRaIvinfoIvs(info any) any {
-	return nth(1, info)
+	return alVecRef(info, 1)
 }
 
 // Accessor for the list of `(start . end)` hardware condition-flag live ranges.
 func xaAirRaIvinfoFlagRanges(info any) any {
-	return nth(2, info)
+	return alVecRef(info, 2)
 }
 
 // Accessor for the ordered list of linear safepoint instruction positions.
 func xaAirRaIvinfoSafepoints(info any) any {
-	return nth(3, info)
+	return alVecRef(info, 3)
 }
 
 // Accessor for the ordered list of linear non-tail call instruction positions.
 func xaAirRaIvinfoCalls(info any) any {
-	return nth(4, info)
+	return alVecRef(info, 4)
 }
 
 // Accessor for explicit `(pos . reg-list)` clobber records collected during interval numbering.
 func xaAirRaIvinfoClobbers(info any) any {
-	return nth(5, info)
+	return alVecRef(info, 5)
 }
 
 // Accessor for `(ae-pos res-vids closing-rid)` descriptors driving arena-exit root scrubbing.
 func xaAirRaIvinfoArenaExits(info any) any {
-	return nth(6, info)
+	return alVecRef(info, 6)
 }
 
 // Accessor for the map from block ID to `(blk-start . blk-end)` linear position bounds.
 func xaAirRaIvinfoBlkSpans(info any) any {
-	return nth(7, info)
+	return alVecRef(info, 7)
 }
 
 // Accessor for the set map of vregs forced to spill due to catch-handler live-in requirements.
 func xaAirRaIvinfoMustSpillM(info any) any {
-	return nth(8, info)
+	return alVecRef(info, 8)
 }
 
 // Accessor for linear positions where a MIR op illegally clobbers live hardware flags.
 func xaAirRaIvinfoFlagClobs(info any) any {
-	return nth(9, info)
+	return alVecRef(info, 9)
 }
 
 // Assign unique deterministic integer region IDs (1, 2, ...) to each arena-enter site (bid . idx)
@@ -2224,7 +2218,7 @@ func xaAirRaAssignArenaIdsInsts(minsts any, i any, n any, bid any, nextRid any, 
 	} else {
 		fl := xaAirRaMinstFlags(alVecRef(minsts, i))
 		if (!((fl & 16) == 0)) {
-			return xaAirRaAssignArenaIdsInsts(minsts, alWrap((i + 1)), n, bid, alWrap((nextRid + 1)), xaSbPut(xaAirRaArenaIdKey(bid, i), nextRid, idMap))
+			return xaAirRaAssignArenaIdsInsts(minsts, alWrap((i + 1)), n, bid, alWrap((nextRid + 1)), alPut(idMap, xaAirRaArenaIdKey(bid, i), nextRid))
 		} else {
 			return xaAirRaAssignArenaIdsInsts(minsts, alWrap((i + 1)), n, bid, nextRid, idMap)
 		}
@@ -2251,7 +2245,7 @@ func xaAirRaArenaBlkDeltaStk(minsts any, i any, n any, bid any, idMap any, stk a
 	} else {
 		fl := xaAirRaMinstFlags(alVecRef(minsts, i))
 		if (!((fl & 16) == 0)) {
-			rid0 := xaSbGetVal(xaAirRaArenaIdKey(bid, i), idMap)
+			rid0 := alGet(idMap, xaAirRaArenaIdKey(bid, i))
 			rid := func() any { if (rid0 == nil) { return 1 }; return rid0 }()
 			return xaAirRaArenaBlkDeltaStk(minsts, alWrap((i + 1)), n, bid, idMap, alCons(rid, stk))
 		} else if (!((fl & 32) == 0)) {
@@ -2268,8 +2262,8 @@ func xaAirRaArenaPropSuccs(succs any, outStk any, nblks any, arenaIn any, q any,
 		return []any{arenaIn, q, vis}
 	} else {
 		s := alHead(succs)
-		if ((s >= 0) && (s < nblks) && (!(alTruthy(xaSbHasP(s, vis))))) {
-			return xaAirRaArenaPropSuccs(alTail(succs), outStk, nblks, xaSbPut(s, outStk, arenaIn), xaAirRaQPush(s, q), xaSbPut(s, true, vis))
+		if ((s >= 0) && (s < nblks) && (!(alHas(vis, s)))) {
+			return xaAirRaArenaPropSuccs(alTail(succs), outStk, nblks, alPut(arenaIn, s, outStk), xaAirRaQPush(s, q), alPut(vis, s, true))
 		} else {
 			return xaAirRaArenaPropSuccs(alTail(succs), outStk, nblks, arenaIn, q, vis)
 		}
@@ -2285,8 +2279,7 @@ func xaAirRaArenaWlLoop(q any, vis any, blks any, nblks any, idMap any, arenaIn 
 		bid := alHead(pop)
 		q1 := alTail(pop)
 		blk := alVecRef(blks, bid)
-		inH := xaSbGet(bid, arenaIn)
-		inStk := func() any { if (inH == nil) { return nil }; return alTail(inH) }()
+		inStk := alGet(arenaIn, bid)
 		minsts := xaAirRaMblkMinsts(blk)
 		outStk := xaAirRaArenaBlkDeltaStk(minsts, 0, alLen(minsts), bid, idMap, inStk)
 		res := xaAirRaArenaPropSuccs(xaAirRaMblkSuccs(blk), outStk, nblks, arenaIn, q1, vis)
@@ -2305,8 +2298,8 @@ func xaAirRaComputeArenaCfg(blks any, order any) any {
 			return alCons(idMap, map[any]any{})
 		} else {
 			initQ := xaAirRaQPush(0, alCons(nil, nil))
-			initVis := xaSbPut(0, true, map[any]any{})
-			arenaIn := xaAirRaArenaWlLoop(initQ, initVis, blks, nblks, idMap, xaSbPut(0, nil, map[any]any{}))
+			initVis := alPut(map[any]any{}, 0, true)
+			arenaIn := xaAirRaArenaWlLoop(initQ, initVis, blks, nblks, idMap, alPut(map[any]any{}, 0, nil))
 			return alCons(idMap, arenaIn)
 		}
 	}
@@ -2384,9 +2377,9 @@ func xaAirRaIvNoteStart(vid int64, pos int64, starts XaAirRaIntMap) XaAirRaIntMa
 // Start update for an early-clobber def at `ipos`: the only event that can sit below an already-recorded start,
 // namely a normal def (`ipos+1`) of the same vreg listed earlier in the same instruction; keeps the minimum.
 func xaAirRaIvNoteStartMin(vid any, pos any, starts any) any {
-	cur := xaSbGetVal(vid, starts)
+	cur := alGet(starts, vid)
 	if ((cur == nil) || (pos < cur)) {
-		return xaSbPut(vid, pos, starts)
+		return alPut(starts, vid, pos)
 	} else {
 		return starts
 	}
@@ -2448,7 +2441,7 @@ func xaAirRaIvMarkVidsArena(vids any, rid any, arenaM any) any {
 	if ((vids == nil) || (rid == nil)) {
 		return arenaM
 	} else {
-		return xaAirRaIvMarkVidsArena(alTail(vids), rid, xaSbPut(alHead(vids), rid, arenaM))
+		return xaAirRaIvMarkVidsArena(alTail(vids), rid, alPut(arenaM, alHead(vids), rid))
 	}
 }
 
@@ -2486,17 +2479,17 @@ func xaAirRaIvWalkInsts(minsts any, i any, n any, blkStart any, bid any, idMap a
 		closingRid := func() any { if (alTruthy(aexitP) && pairp(astk)) { return alHead(astk) }; return nil }()
 		astkAfterExit := func() any { if (alTruthy(aexitP) && pairp(astk)) { return alTail(astk) }; return astk }()
 		defRid := func() any { if pairp(astkAfterExit) { return alHead(astkAfterExit) }; return nil }()
-		ur := xaAirRaIvExtendUses(uses, ipos, spans, fixedM)
-		sp1 := alHead(ur)
-		fm1 := alTail(ur)
-		dr := xaAirRaIvExtendDefs(defs, uses, ipos, defRid, sp1, fm1, tiedM, arenaM)
-		sp2 := nth(0, dr)
-		fm2 := nth(1, dr)
-		tm2 := xaAirRaIvCopyHint(xaAirRaMinstOp(mi), uses, defs, nth(2, dr))
-		am2 := nth(3, dr)
+		ur := func() any { if (uses == nil) { return nil }; return xaAirRaIvExtendUses(uses, ipos, spans, fixedM) }()
+		sp1 := func() any { if (uses == nil) { return spans }; return alHead(ur) }()
+		fm1 := func() any { if (uses == nil) { return fixedM }; return alTail(ur) }()
+		dr := func() any { if (defs == nil) { return nil }; return xaAirRaIvExtendDefs(defs, uses, ipos, defRid, sp1, fm1, tiedM, arenaM) }()
+		sp2 := func() any { if (defs == nil) { return sp1 }; return alVecRef(dr, 0) }()
+		fm2 := func() any { if (defs == nil) { return fm1 }; return alVecRef(dr, 1) }()
+		tm2 := func() any { if (defs == nil) { return tiedM }; return xaAirRaIvCopyHint(xaAirRaMinstOp(mi), uses, defs, alVecRef(dr, 2)) }()
+		am2 := func() any { if (defs == nil) { return arenaM }; return alVecRef(dr, 3) }()
 		astkNext := func() any {
 	if alTruthy(aenterP) {
-		rid0 := xaSbGetVal(xaAirRaArenaIdKey(bid, i), idMap)
+		rid0 := alGet(idMap, xaAirRaArenaIdKey(bid, i))
 		rid := func() any { if (rid0 == nil) { return 1 }; return rid0 }()
 		return alCons(rid, astkAfterExit)
 	} else {
@@ -2513,7 +2506,7 @@ func xaAirRaIvWalkInsts(minsts any, i any, n any, blkStart any, bid any, idMap a
 
 // Returns true for AIR-L ops that only re-type a register (the backend lowers them to a move or nothing).
 func xaAirRaCopyOpP(op any) any {
-	return (alEqual(op, "l.i64.to.ptr") || alEqual(op, "l.ptr.to.i64") || alEqual(op, "l.val.bits") || alEqual(op, "l.val.from.i64"))
+	return ((alLen(op) >= 10) && (alAt(op, 0) == 108) && (alEqual(op, "l.i64.to.ptr") || alEqual(op, "l.ptr.to.i64") || alEqual(op, "l.val.bits") || alEqual(op, "l.val.from.i64")))
 }
 
 // Records a coalescing preference for a re-typing op with one def and one use: the def prefers the source's
@@ -2522,8 +2515,8 @@ func xaAirRaIvCopyHint(op any, uses any, defs any, tiedM any) any {
 	if (pairp(defs) && (alTail(defs) == nil) && pairp(uses) && (alTail(uses) == nil) && alTruthy(xaAirRaCopyOpP(op))) {
 		dv := xaAirRaOpndVid(alHead(defs))
 		uv := xaAirRaOpndVid(alHead(uses))
-		if (numberp(dv) && numberp(uv) && (uv >= 0) && (!(alTruthy(xaSbHasP(dv, tiedM))))) {
-			return xaSbPut(dv, uv, tiedM)
+		if (numberp(dv) && numberp(uv) && (uv >= 0) && (!(alHas(tiedM, dv)))) {
+			return alPut(tiedM, dv, uv)
 		} else {
 			return tiedM
 		}
@@ -2544,25 +2537,25 @@ func xaAirRaIvWalkBlks(ord any, blks any, liveIn any, liveOut any, idMap any, ar
 		outVids := alVecRef(liveOut, bid)
 		params := xaAirRaMblkParams(blk)
 		minsts := xaAirRaMblkMinsts(blk)
-		astk := xaSbGetVal(bid, arenaIn)
+		astk := func() any { if (alLen(arenaIn) == 0) { return nil }; return alGet(arenaIn, bid) }()
 		inRid := func() any { if pairp(astk) { return alHead(astk) }; return nil }()
 		sp0 := xaAirRaIvNoteStartVids(inVids, blkStart, spans)
 		sp1 := xaAirRaIvNoteStartVids(params, blkStart, sp0)
 		am0 := xaAirRaIvMarkVidsArena(params, inRid, arenaM)
 		wres := xaAirRaIvWalkInsts(minsts, 0, alLen(minsts), blkStart, bid, idMap, astk, sp1, fixedM, tiedM, am0, nil, frAcc, spAcc, callAcc, clobAcc, aeAcc, fclobAcc)
-		blkEnd := nth(0, wres)
-		sp2 := xaAirRaIvNoteStartVids(outVids, blkEnd, nth(1, wres))
-		bs1 := xaSbPut(bid, alCons(blkStart, blkEnd), blkSpans)
-		return xaAirRaIvWalkBlks(alTail(ord), blks, liveIn, liveOut, idMap, arenaIn, blkEnd, sp2, nth(2, wres), nth(3, wres), nth(4, wres), nth(5, wres), nth(6, wres), nth(7, wres), nth(8, wres), nth(9, wres), nth(10, wres), bs1)
+		blkEnd := alVecRef(wres, 0)
+		sp2 := xaAirRaIvNoteStartVids(outVids, blkEnd, alVecRef(wres, 1))
+		bs1 := alPut(blkSpans, bid, alCons(blkStart, blkEnd))
+		return xaAirRaIvWalkBlks(alTail(ord), blks, liveIn, liveOut, idMap, arenaIn, blkEnd, sp2, alVecRef(wres, 2), alVecRef(wres, 3), alVecRef(wres, 4), alVecRef(wres, 5), alVecRef(wres, 6), alVecRef(wres, 7), alVecRef(wres, 8), alVecRef(wres, 9), alVecRef(wres, 10), bs1)
 	}
 }
 
 // Records a vreg's final `(start . end)` span at its first sighting in the reverse walk (= its last forward position).
 func xaAirRaIvNoteEnd(vid any, pos any, starts any, spans any) any {
-	if alTruthy(xaSbHasP(vid, spans)) {
+	if alHas(spans, vid) {
 		return spans
 	} else {
-		return xaSbPut(vid, alCons(xaSbGetVal(vid, starts), pos), spans)
+		return alPut(spans, vid, alCons(alGet(starts, vid), pos))
 	}
 }
 
@@ -2587,11 +2580,11 @@ func xaAirRaIvNoteEndUses(uses any, pos any, starts any, spans any) any {
 // Reverse-walk end update for a normal def at `ipos+1`: the only event that can sit above an already-recorded end,
 // namely an early-clobber def (`ipos`) of the same vreg listed earlier in the same instruction; keeps the maximum.
 func xaAirRaIvNoteEndMax(vid any, pos any, starts any, spans any) any {
-	cur := xaSbGetVal(vid, spans)
+	cur := alGet(spans, vid)
 	if (cur == nil) {
-		return xaSbPut(vid, alCons(xaSbGetVal(vid, starts), pos), spans)
+		return alPut(spans, vid, alCons(alGet(starts, vid), pos))
 	} else if (alTail(cur) < pos) {
-		return xaSbPut(vid, alCons(alHead(cur), pos), spans)
+		return alPut(spans, vid, alCons(alHead(cur), pos))
 	} else {
 		return spans
 	}
@@ -2627,7 +2620,7 @@ func xaAirRaIvRevBlks(rord any, blks any, liveIn any, liveOut any, blkSpans any,
 	} else {
 		bid := alHead(rord)
 		blk := alVecRef(blks, bid)
-		bs := xaSbGetVal(bid, blkSpans)
+		bs := alGet(blkSpans, bid)
 		blkStart := alHead(bs)
 		minsts := xaAirRaMblkMinsts(blk)
 		s1 := xaAirRaIvNoteEndVids(alVecRef(liveOut, bid), alTail(bs), starts, spans)
@@ -2653,7 +2646,7 @@ func xaAirRaIvBackedgeEcs(ecs any, srcEnd any, blkSpans any, spans any) any {
 	} else {
 		e := alHead(ecs)
 		sbid := nth(0, e)
-		sh := xaSbGetVal(sbid, blkSpans)
+		sh := alGet(blkSpans, sbid)
 		if (sh == nil) {
 			return xaAirRaIvBackedgeEcs(alTail(ecs), srcEnd, blkSpans, spans)
 		} else {
@@ -2673,7 +2666,7 @@ func xaAirRaIvBackedgeSuccs(succs any, srcEnd any, blkSpans any, liveIn any, spa
 		return spans
 	} else {
 		sbid := alHead(succs)
-		sh := xaSbGetVal(sbid, blkSpans)
+		sh := alGet(blkSpans, sbid)
 		if (sh == nil) {
 			return xaAirRaIvBackedgeSuccs(alTail(succs), srcEnd, blkSpans, liveIn, spans)
 		} else {
@@ -2695,12 +2688,68 @@ func xaAirRaIvBackedgeLoop(ord any, blks any, blkSpans any, liveIn any, spans an
 	} else {
 		bid := alHead(ord)
 		blk := alVecRef(blks, bid)
-		bh := xaSbGetVal(bid, blkSpans)
+		bh := alGet(blkSpans, bid)
 		srcEnd := func() any { if (bh == nil) { return 0 }; return alTail(bh) }()
 		__th_1 := spans
 		__th_2 := xaAirRaIvBackedgeSuccs(xaAirRaMblkSuccs(blk), srcEnd, blkSpans, liveIn, __th_1)
 		__th_3 := xaAirRaIvBackedgeEcs(xaAirRaMblkEdgeCopies(blk), srcEnd, blkSpans, __th_2)
 		return xaAirRaIvBackedgeLoop(alTail(ord), blks, blkSpans, liveIn, __th_3)
+	}
+}
+
+// Records non-overlapping edge-copy coalescing hints in `tied-m` from `(dst . src)` pairs on one CFG edge.
+// Hints the later-starting vreg toward the earlier-ending one only when their intervals do not overlap.
+func xaAirRaIvEcHintPairs(pairs any, spans any, tiedM any) any {
+	if (pairs == nil) {
+		return tiedM
+	} else {
+		p := alHead(pairs)
+		dst := alHead(p)
+		src := alTail(p)
+		if (dst == src) {
+			return xaAirRaIvEcHintPairs(alTail(pairs), spans, tiedM)
+		} else {
+			spDst := alGet(spans, dst)
+			spSrc := alGet(spans, src)
+			if ((spDst == nil) || (spSrc == nil)) {
+				return xaAirRaIvEcHintPairs(alTail(pairs), spans, tiedM)
+			} else {
+				sDst := alHead(spDst)
+				eDst := alTail(spDst)
+				sSrc := alHead(spSrc)
+				eSrc := alTail(spSrc)
+				if ((eSrc < sDst) && (!(alHas(tiedM, dst)))) {
+					return xaAirRaIvEcHintPairs(alTail(pairs), spans, alPut(tiedM, dst, src))
+				} else if ((eDst < sSrc) && (!(alHas(tiedM, src)))) {
+					return xaAirRaIvEcHintPairs(alTail(pairs), spans, alPut(tiedM, src, dst))
+				} else {
+					return xaAirRaIvEcHintPairs(alTail(pairs), spans, tiedM)
+				}
+			}
+		}
+	}
+}
+
+// Collects edge-copy coalescing hints across all outgoing edges of one basic block.
+func xaAirRaIvEcHintEcs(ecs any, spans any, tiedM any) any {
+	if (ecs == nil) {
+		return tiedM
+	} else {
+		return xaAirRaIvEcHintEcs(alTail(ecs), spans, xaAirRaIvEcHintPairs(nth(1, alHead(ecs)), spans, tiedM))
+	}
+}
+
+// Walks blocks in RPO order to add edge-copy coalescing hints to `tied-m` after final spans are known.
+func xaAirRaIvEcHintsLoop(ord any, blks any, spans any, tiedM any) any {
+	if (ord == nil) {
+		return tiedM
+	} else {
+		ecs := xaAirRaMblkEdgeCopies(alVecRef(blks, alHead(ord)))
+		if (ecs == nil) {
+			return xaAirRaIvEcHintsLoop(alTail(ord), blks, spans, tiedM)
+		} else {
+			return xaAirRaIvEcHintsLoop(alTail(ord), blks, spans, xaAirRaIvEcHintEcs(ecs, spans, tiedM))
+		}
 	}
 }
 
@@ -2712,16 +2761,16 @@ func xaAirRaIvBuildListLoop(vregs any, i any, n any, spans any, fixedM any, tied
 		vr := alVecRef(vregs, i)
 		vid := xaAirRaVregId(vr)
 		rep := xaAirRaVregRep(vr)
-		sph := xaSbGetVal(vid, spans)
+		sph := alGet(spans, vid)
 		s := func() any { if (sph == nil) { return -1 }; return alHead(sph) }()
 		e := func() any { if (sph == nil) { return -1 }; return alTail(sph) }()
 		crossSp := func() any { if ((!alTruthy(hasSp)) || (s < 0)) { return nil }; return xaAirRaVecAnyBetweenP(spVec, s, e) }()
 		crossCall := func() any { if ((!alTruthy(hasCall)) || (s < 0)) { return nil }; return xaAirRaVecAnyBetweenP(callVec, s, e) }()
-		fh := func() any { if alTruthy(hasFixed) { return xaSbGetVal(vid, fixedM) }; return nil }()
-		th := func() any { if alTruthy(hasTied) { return xaSbGetVal(vid, tiedM) }; return nil }()
-		ah := func() any { if alTruthy(hasArena) { return xaSbGetVal(vid, arenaM) }; return nil }()
-		msh := func() any { if alTruthy(hasMs) { return xaSbHasP(vid, mustSpillM) }; return nil }()
-		return xaAirRaIvBuildListLoop(vregs, alWrap((i + 1)), n, spans, fixedM, tiedM, arenaM, mustSpillM, spVec, callVec, hasSp, hasCall, hasFixed, hasTied, hasArena, hasMs, alCons([]any{vid, rep, s, e, crossSp, crossCall, fh, th, ah, msh}, acc))
+		fh := func() any { if alTruthy(hasFixed) { return alGet(fixedM, vid) }; return nil }()
+		th := func() any { if alTruthy(hasTied) { return alGet(tiedM, vid) }; return nil }()
+		ah := func() any { if alTruthy(hasArena) { return alGet(arenaM, vid) }; return nil }()
+		msh := func() any { if alTruthy(hasMs) { return alHas(mustSpillM, vid) }; return nil }()
+		return xaAirRaIvBuildListLoop(vregs, alWrap((i + 1)), n, spans, fixedM, tiedM, arenaM, mustSpillM, spVec, callVec, hasSp, hasCall, hasFixed, hasTied, hasArena, hasMs, alCons([]any{vid, rep, s, e, crossSp, crossCall, fh, th, ah, msh, nil}, acc))
 	}
 }
 
@@ -2741,21 +2790,22 @@ func xaAirRaBuildIntervalsCore(mfn any, order any, liveIn any, liveOut any, sing
 	arenaIn := alTail(acfg)
 	mustSpillM := func() any { if (alTruthy(singleBlkP) || (xaAirRaMfnHasCatch(mfn) == nil)) { return map[any]any{} }; return xaAirRaComputeMustSpillLoop(blks, order, liveIn, map[any]any{}) }()
 	wres := xaAirRaIvWalkBlks(order, blks, liveIn, liveOut, idMap, arenaIn, 0, map[any]any{}, map[any]any{}, map[any]any{}, map[any]any{}, nil, nil, nil, nil, nil, nil, map[any]any{})
-	fixedM := nth(1, wres)
-	tiedM := nth(2, wres)
-	arenaM := nth(3, wres)
-	frList := nth(4, wres)
-	spList := nth(5, wres)
-	callList := nth(6, wres)
-	clobList := nth(7, wres)
-	aeList := nth(8, wres)
-	fclobList := nth(9, wres)
-	blkSpans := nth(10, wres)
-	spans0 := xaAirRaIvRevBlks(reverse(order), blks, liveIn, liveOut, blkSpans, nth(0, wres), map[any]any{})
+	fixedM := alVecRef(wres, 1)
+	tiedM := alVecRef(wres, 2)
+	arenaM := alVecRef(wres, 3)
+	frList := alVecRef(wres, 4)
+	spList := alVecRef(wres, 5)
+	callList := alVecRef(wres, 6)
+	clobList := alVecRef(wres, 7)
+	aeList := alVecRef(wres, 8)
+	fclobList := alVecRef(wres, 9)
+	blkSpans := alVecRef(wres, 10)
+	spans0 := xaAirRaIvRevBlks(reverse(order), blks, liveIn, liveOut, blkSpans, alVecRef(wres, 0), map[any]any{})
 	spans1 := func() any { if alTruthy(singleBlkP) { return spans0 }; return xaAirRaIvBackedgeLoop(order, blks, blkSpans, liveIn, spans0) }()
+	tiedM1 := func() any { if alTruthy(singleBlkP) { return tiedM }; return xaAirRaIvEcHintsLoop(order, blks, spans1, tiedM) }()
 	spVec := xaAirListToVec(spList)
 	callVec := xaAirListToVec(callList)
-	ivs := xaAirRaIvBuildListLoop(vregs, 0, alLen(vregs), spans1, fixedM, tiedM, arenaM, mustSpillM, spVec, callVec, (alLen(spVec) > 0), (alLen(callVec) > 0), (alLen(fixedM) > 0), (alLen(tiedM) > 0), (alLen(arenaM) > 0), (alLen(mustSpillM) > 0), nil)
+	ivs := xaAirRaIvBuildListLoop(vregs, 0, alLen(vregs), spans1, fixedM, tiedM1, arenaM, mustSpillM, spVec, callVec, (alLen(spVec) > 0), (alLen(callVec) > 0), (alLen(fixedM) > 0), (alLen(tiedM1) > 0), (alLen(arenaM) > 0), (alLen(mustSpillM) > 0), nil)
 	return []any{alSym("ra-ivinfo"), ivs, frList, spList, callList, clobList, aeList, blkSpans, mustSpillM, fclobList}
 }
 
@@ -2805,10 +2855,10 @@ func xaAirRaParcopyValidate(copies any, tmpReg any, dsts any) any {
 		s := alTail(p)
 		if (alEqual(d, tmpReg) || alEqual(s, tmpReg)) {
 			return []any{alSym("err"), alCat("parcopy tmp-reg conflict: ", formatSexp(tmpReg))}
-		} else if alTruthy(xaSbHasP(d, dsts)) {
+		} else if alHas(dsts, d) {
 			return []any{alSym("err"), alCat("parcopy duplicate destination: ", formatSexp(d))}
 		} else {
-			return xaAirRaParcopyValidate(alTail(copies), tmpReg, xaSbPut(d, true, dsts))
+			return xaAirRaParcopyValidate(alTail(copies), tmpReg, alPut(dsts, d, true))
 		}
 	}
 }
@@ -2854,7 +2904,7 @@ func xaAirRaParcopySeed(copies any, fpLocs any, fpSimdAcc any, gprAcc any) any {
 		d := alHead(p)
 		s := alTail(p)
 		if (alTruthy(xaAirRaParcopyFpSimdP(d)) || alTruthy(xaAirRaParcopyFpSimdP(s))) {
-			return xaAirRaParcopySeed(alTail(copies), xaSbPut(s, true, xaSbPut(d, true, fpLocs)), alCons(p, fpSimdAcc), gprAcc)
+			return xaAirRaParcopySeed(alTail(copies), alPut(alPut(fpLocs, d, true), s, true), alCons(p, fpSimdAcc), gprAcc)
 		} else {
 			return xaAirRaParcopySeed(alTail(copies), fpLocs, fpSimdAcc, alCons(p, gprAcc))
 		}
@@ -2873,8 +2923,8 @@ func xaAirRaParcopyExpand(rem any, fpLocs any, fpSimdAcc any, gprAcc any, change
 		p := alHead(rem)
 		d := alHead(p)
 		s := alTail(p)
-		if (alTruthy(xaSbHasP(d, fpLocs)) || alTruthy(xaSbHasP(s, fpLocs))) {
-			return xaAirRaParcopyExpand(alTail(rem), xaSbPut(s, true, xaSbPut(d, true, fpLocs)), alCons(p, fpSimdAcc), gprAcc, true)
+		if (alHas(fpLocs, d) || alHas(fpLocs, s)) {
+			return xaAirRaParcopyExpand(alTail(rem), alPut(alPut(fpLocs, d, true), s, true), alCons(p, fpSimdAcc), gprAcc, true)
 		} else {
 			return xaAirRaParcopyExpand(alTail(rem), fpLocs, fpSimdAcc, alCons(p, gprAcc), changed)
 		}
@@ -2893,9 +2943,9 @@ func xaAirRaParcopySrcCounts(rem any, counts any) any {
 		return counts
 	} else {
 		s := alTail(alHead(rem))
-		c0 := xaSbGetVal(s, counts)
+		c0 := alGet(counts, s)
 		c := func() any { if (c0 == nil) { return 0 }; return c0 }()
-		return xaAirRaParcopySrcCounts(alTail(rem), xaSbPut(s, alWrap((c + 1)), counts))
+		return xaAirRaParcopySrcCounts(alTail(rem), alPut(counts, s, alWrap((c + 1))))
 	}
 }
 
@@ -2906,7 +2956,7 @@ func xaAirRaParcopyFindReady(rem any, counts any, prevRev any) any {
 	} else {
 		p := alHead(rem)
 		d := alHead(p)
-		c0 := xaSbGetVal(d, counts)
+		c0 := alGet(counts, d)
 		c := func() any { if (c0 == nil) { return 0 }; return c0 }()
 		if (c == 0) {
 			return alCons(p, xaRevPrepend(prevRev, alTail(rem)))
@@ -3020,87 +3070,87 @@ func xaAirRaResolveParcopy(copies any, tmpReg any) any {
 }
 
 // Result record:
-// (list 'ra-result mode target-name loc-map loc-vec counted-p n-gc-slots
-//       saved-roots saved-rawsave saved-fpsave raw-bytes total-frame-bytes
-//       scrub-plan parcopies moves order ivinfo)
+// (vec 'ra-result mode target-name loc-map loc-vec counted-p n-gc-slots
+//      saved-roots saved-rawsave saved-fpsave raw-bytes total-frame-bytes
+//      scrub-plan parcopies moves order ivinfo)
 // Accessor for the allocator mode (`'full` or `'fast`) recorded in an `ra-result`.
 func xaAirRaResMode(r any) any {
-	return nth(1, r)
+	return alVecRef(r, 1)
 }
 
 // Accessor for the target architecture name recorded in an `ra-result`.
 func xaAirRaResTargetName(r any) any {
-	return nth(2, r)
+	return alVecRef(r, 2)
 }
 
 // Accessor for the vreg-ID-to-location map (physical register or stack slot) in an `ra-result`.
 func xaAirRaResLocMap(r any) any {
-	return nth(3, r)
+	return alVecRef(r, 3)
 }
 
 // Accessor for the dense vreg-index-ordered location vector in an `ra-result`.
 func xaAirRaResLocVec(r any) any {
-	return nth(4, r)
+	return alVecRef(r, 4)
 }
 
 // Accessor for whether the function requires a GC-counted root frame.
 func xaAirRaResCountedP(r any) any {
-	return nth(5, r)
+	return alVecRef(r, 5)
 }
 
 // Accessor for the total number of GC root slots (saved roots plus GC spills and alignment padding).
 func xaAirRaResNGcSlots(r any) any {
-	return nth(6, r)
+	return alVecRef(r, 6)
 }
 
 // Accessor for callee-saved root registers (paired with GC slot indices when counted, bare names otherwise).
 func xaAirRaResSavedRoots(r any) any {
-	return nth(7, r)
+	return alVecRef(r, 7)
 }
 
 // Accessor for callee-saved raw GPRs that must be preserved in the raw frame area.
 func xaAirRaResSavedRawsave(r any) any {
-	return nth(8, r)
+	return alVecRef(r, 8)
 }
 
 // Accessor for callee-saved FP registers that must be preserved in the raw frame area.
 func xaAirRaResSavedFpsave(r any) any {
-	return nth(9, r)
+	return alVecRef(r, 9)
 }
 
 // Accessor for the aligned byte size of the non-GC raw spill and callee-save frame area.
 func xaAirRaResRawBytes(r any) any {
-	return nth(10, r)
+	return alVecRef(r, 10)
 }
 
 // Accessor for the aligned total stack frame size (GC header + GC slots + raw area).
 func xaAirRaResTotalFrameBytes(r any) any {
-	return nth(11, r)
+	return alVecRef(r, 11)
 }
 
 // Accessor for the per-`h.arena.exit` list of dead root locations to zero before releasing an arena.
 func xaAirRaResScrubPlan(r any) any {
-	return nth(12, r)
+	return alVecRef(r, 12)
 }
 
 // Accessor for the resolved per-edge sequentialized move lists for all CFG block arguments.
 func xaAirRaResParcopies(r any) any {
-	return nth(13, r)
+	return alVecRef(r, 13)
 }
 
 // Accessor for pre/post-instruction constraint fixup, reload, spill, and tied-copy move records.
 func xaAirRaResMoves(r any) any {
-	return nth(14, r)
+	return alVecRef(r, 14)
 }
 
 // Accessor for the RPO block order used to linearize and allocate the function.
 func xaAirRaResOrder(r any) any {
-	return nth(15, r)
+	return alVecRef(r, 15)
 }
 
 // Accessor for the `ra-ivinfo` interval and instruction metadata bundle.
 func xaAirRaResIvinfo(r any) any {
-	return nth(16, r)
+	return alVecRef(r, 16)
 }
 
 // Returns true if a location is a GC-traced stack slot `(gc-slot idx)`.
@@ -3189,7 +3239,7 @@ func xaAirRaInFlagPostSortedP(pos any, frs any) any {
 	}
 }
 
-// Build compact clobber structure: (list target call-sp-vec explicit-clob-map)
+// Build compact clobber structure: (vec target call-sp-vec explicit-clob-map)
 // Calls and default safepoints (safepoints without explicit clobbers) share one sorted vector
 // for all scratch+fp regs instead of duplicating & sorting 24+ times per function.
 func xaAirRaClobAddRegs(regs any, pos any, cmap any) any {
@@ -3197,8 +3247,8 @@ func xaAirRaClobAddRegs(regs any, pos any, cmap any) any {
 		return cmap
 	} else {
 		r := alHead(regs)
-		cur := xaSbGetVal(r, cmap)
-		return xaAirRaClobAddRegs(alTail(regs), pos, xaSbPut(r, alCons(pos, cur), cmap))
+		cur := alGet(cmap, r)
+		return xaAirRaClobAddRegs(alTail(regs), pos, alPut(cmap, r, alCons(pos, cur)))
 	}
 }
 
@@ -3211,11 +3261,11 @@ func xaAirRaClobAddExplicit(clobList any, tgtAll any, allPtr any, allPos any, cm
 		pos := alHead(it)
 		regs := alTail(it)
 		if ((!(allPtr == nil)) && alEq(regs, allPtr)) {
-			return xaAirRaClobAddExplicit(alTail(clobList), tgtAll, allPtr, alCons(pos, allPos), cmap, xaSbPut(pos, true, posM))
+			return xaAirRaClobAddExplicit(alTail(clobList), tgtAll, allPtr, alCons(pos, allPos), cmap, alPut(posM, pos, true))
 		} else if alEqual(regs, tgtAll) {
-			return xaAirRaClobAddExplicit(alTail(clobList), tgtAll, regs, alCons(pos, allPos), cmap, xaSbPut(pos, true, posM))
+			return xaAirRaClobAddExplicit(alTail(clobList), tgtAll, regs, alCons(pos, allPos), cmap, alPut(posM, pos, true))
 		} else {
-			return xaAirRaClobAddExplicit(alTail(clobList), tgtAll, allPtr, allPos, xaAirRaClobAddRegs(regs, pos, cmap), xaSbPut(pos, true, posM))
+			return xaAirRaClobAddExplicit(alTail(clobList), tgtAll, allPtr, allPos, xaAirRaClobAddRegs(regs, pos, cmap), alPut(posM, pos, true))
 		}
 	}
 }
@@ -3226,7 +3276,7 @@ func xaAirRaClobFilterSps(sps any, explicitPosM any, acc any) any {
 		return reverse(acc)
 	} else {
 		p := alHead(sps)
-		if alTruthy(xaSbHasP(p, explicitPosM)) {
+		if alHas(explicitPosM, p) {
 			return xaAirRaClobFilterSps(alTail(sps), explicitPosM, acc)
 		} else {
 			return xaAirRaClobFilterSps(alTail(sps), explicitPosM, alCons(p, acc))
@@ -3262,12 +3312,12 @@ func xaAirRaClobFinalizeRegs(regs any, cmap any, out any) any {
 		return out
 	} else {
 		r := alHead(regs)
-		h := xaSbGetVal(r, cmap)
+		h := alGet(cmap, r)
 		if (h == nil) {
 			return xaAirRaClobFinalizeRegs(alTail(regs), cmap, out)
 		} else {
 			sorted := xaAirRaIsetFromList(h)
-			return xaAirRaClobFinalizeRegs(alTail(regs), cmap, xaSbPut(r, xaAirListToVec(sorted), out))
+			return xaAirRaClobFinalizeRegs(alTail(regs), cmap, alPut(out, r, xaAirListToVec(sorted)))
 		}
 	}
 }
@@ -3293,15 +3343,15 @@ func xaAirRaRegClobberedP(preg any, s any, e any, clobMap any) any {
 	if (s < 0) {
 		return nil
 	} else {
-		tgt := nth(0, clobMap)
-		cspV := nth(1, clobMap)
-		expM := nth(2, clobMap)
+		tgt := alVecRef(clobMap, 0)
+		cspV := alVecRef(clobMap, 1)
+		expM := alVecRef(clobMap, 2)
 		if ((!(cspV == nil)) && (alTruthy(xaAirRaTgtIsScratchP(tgt, preg)) || alTruthy(xaAirRaTgtIsFpP(tgt, preg))) && alTruthy(xaAirRaVecAnyBetweenP(cspV, s, e))) {
 			return true
 		} else if (alLen(expM) == 0) {
 			return nil
 		} else {
-			v := xaSbGetVal(preg, expM)
+			v := alGet(expM, preg)
 			if (v == nil) {
 				return nil
 			} else {
@@ -3367,7 +3417,7 @@ func xaAirRaCandRegs(iv any, target any) any {
 
 // Returns true if physical register `preg` has no active interval overlapping start position `s`.
 func xaAirRaRegFreeAtP(preg any, s any, activeRegs any) any {
-	info := xaSbGetVal(preg, activeRegs)
+	info := alGet(activeRegs, preg)
 	if (info == nil) {
 		return true
 	} else {
@@ -3416,7 +3466,7 @@ func xaAirRaAllocSlot(actHeap any, freeHeap any, nextIdx any, s any, e any) any 
 }
 
 // State for linear scan:
-// (list loc-map active-regs gc-act gc-free gc-next raw-act raw-free raw-next raw-sizes)
+// (vec loc-map active-regs gc-act gc-free gc-next raw-act raw-free raw-next raw-sizes)
 // Note: 16-byte SIMD raw slots are tracked separately in raw-sizes (sz=16) vs scalar (sz=8),
 // and we never share a 16-byte raw slot with an 8-byte slot unless sized >= 16; even cleaner:
 // separate raw-free / raw-simd or track max size in raw-sizes!
@@ -3426,29 +3476,29 @@ func xaAirRaLsSpillIv(iv any, allowGcP any, st any) any {
 	rk := xaAirRaRepKind(xaAirRaIvRep(iv))
 	s := xaAirRaIvStart(iv)
 	e := xaAirRaIvEnd(iv)
-	locMap := nth(0, st)
-	activeRegs := nth(1, st)
-	gcAct := nth(2, st)
-	gcFree := nth(3, st)
-	gcNext := nth(4, st)
-	rawAct := nth(5, st)
-	rawFree := nth(6, st)
-	rawNext := nth(7, st)
-	rawSizes := nth(8, st)
+	locMap := alVecRef(st, 0)
+	activeRegs := alVecRef(st, 1)
+	gcAct := alVecRef(st, 2)
+	gcFree := alVecRef(st, 3)
+	gcNext := alVecRef(st, 4)
+	rawAct := alVecRef(st, 5)
+	rawFree := alVecRef(st, 6)
+	rawNext := alVecRef(st, 7)
+	rawSizes := alVecRef(st, 8)
 	if (alTruthy(allowGcP) && alEq(rk, alSym("val"))) {
 		ar := xaAirRaAllocSlot(gcAct, gcFree, gcNext, s, e)
 		slot := nth(0, ar)
 		loc := []any{alSym("gc-slot"), slot}
-		return []any{xaSbPut(vid, loc, locMap), activeRegs, nth(1, ar), nth(2, ar), nth(3, ar), rawAct, rawFree, rawNext, rawSizes}
+		return []any{alPut(locMap, vid, loc), activeRegs, nth(1, ar), nth(2, ar), nth(3, ar), rawAct, rawFree, rawNext, rawSizes}
 	} else {
 		ar := xaAirRaAllocSlot(rawAct, rawFree, rawNext, s, e)
 		slot := nth(0, ar)
 		loc := []any{alSym("raw-slot"), slot}
 		sz := func() any { if alEq(rk, alSym("simd")) { return 16 }; return 8 }()
-		prevSz0 := xaSbGetVal(slot, rawSizes)
+		prevSz0 := alGet(rawSizes, slot)
 		prevSz := func() any { if (prevSz0 == nil) { return 0 }; return prevSz0 }()
-		rs1 := func() any { if (sz > prevSz) { return xaSbPut(slot, sz, rawSizes) }; return rawSizes }()
-		return []any{xaSbPut(vid, loc, locMap), activeRegs, gcAct, gcFree, gcNext, nth(1, ar), nth(2, ar), nth(3, ar), rs1}
+		rs1 := func() any { if (sz > prevSz) { return alPut(rawSizes, slot, sz) }; return rawSizes }()
+		return []any{alPut(locMap, vid, loc), activeRegs, gcAct, gcFree, gcNext, nth(1, ar), nth(2, ar), nth(3, ar), rs1}
 	}
 }
 
@@ -3456,16 +3506,16 @@ func xaAirRaLsSpillIv(iv any, allowGcP any, st any) any {
 func xaAirRaLsEvictAndTake(iv any, preg any, allowGcP any, st any) any {
 	vid := xaAirRaIvVid(iv)
 	e := xaAirRaIvEnd(iv)
-	locMap := nth(0, st)
-	activeRegs := nth(1, st)
-	gcAct := nth(2, st)
-	gcFree := nth(3, st)
-	gcNext := nth(4, st)
-	rawAct := nth(5, st)
-	rawFree := nth(6, st)
-	rawNext := nth(7, st)
-	rawSizes := nth(8, st)
-	ah := xaSbGetVal(preg, activeRegs)
+	locMap := alVecRef(st, 0)
+	activeRegs := alVecRef(st, 1)
+	gcAct := alVecRef(st, 2)
+	gcFree := alVecRef(st, 3)
+	gcNext := alVecRef(st, 4)
+	rawAct := alVecRef(st, 5)
+	rawFree := alVecRef(st, 6)
+	rawNext := alVecRef(st, 7)
+	rawSizes := alVecRef(st, 8)
+	ah := alGet(activeRegs, preg)
 	otherEnd := alHead(ah)
 	otherIv := alTail(ah)
 	otherVid := xaAirRaIvVid(otherIv)
@@ -3476,17 +3526,17 @@ func xaAirRaLsEvictAndTake(iv any, preg any, allowGcP any, st any) any {
 		slot := gcNext
 		oloc := []any{alSym("gc-slot"), slot}
 		gcAct1 := xaAirRaHeapPush(gcAct, otherEnd, slot)
-		lm1 := xaSbPut(otherVid, oloc, xaSbPut(vid, preg, locMap))
-		ar1 := xaSbPut(preg, alCons(e, iv), activeRegs)
+		lm1 := alPut(alPut(locMap, vid, preg), otherVid, oloc)
+		ar1 := alPut(activeRegs, preg, alCons(e, iv))
 		return []any{lm1, ar1, gcAct1, gcFree, alWrap((gcNext + 1)), rawAct, rawFree, rawNext, rawSizes}
 	} else {
 		slot := rawNext
 		oloc := []any{alSym("raw-slot"), slot}
 		sz := func() any { if alEq(otherRk, alSym("simd")) { return 16 }; return 8 }()
-		rs1 := xaSbPut(slot, sz, rawSizes)
+		rs1 := alPut(rawSizes, slot, sz)
 		rawAct1 := xaAirRaHeapPush(rawAct, otherEnd, slot)
-		lm1 := xaSbPut(otherVid, oloc, xaSbPut(vid, preg, locMap))
-		ar1 := xaSbPut(preg, alCons(e, iv), activeRegs)
+		lm1 := alPut(alPut(locMap, vid, preg), otherVid, oloc)
+		ar1 := alPut(activeRegs, preg, alCons(e, iv))
 		return []any{lm1, ar1, gcAct, gcFree, gcNext, rawAct1, rawFree, alWrap((rawNext + 1)), rs1}
 	}
 }
@@ -3496,7 +3546,7 @@ func xaAirRaOrdPosLoop(ord any, idx any, m any) any {
 	if (ord == nil) {
 		return m
 	} else {
-		return xaAirRaOrdPosLoop(alTail(ord), alWrap((idx + 1)), xaSbPut(alHead(ord), idx, m))
+		return xaAirRaOrdPosLoop(alTail(ord), alWrap((idx + 1)), alPut(m, alHead(ord), idx))
 	}
 }
 
@@ -3506,9 +3556,9 @@ func xaAirRaBeSuccsLoop(succs any, srcPos any, ordPos any, beAcc any, hdrM any) 
 		return alCons(beAcc, hdrM)
 	} else {
 		sbid := alHead(succs)
-		spos := xaSbGetVal(sbid, ordPos)
+		spos := alGet(ordPos, sbid)
 		if ((!(spos == nil)) && (spos <= srcPos)) {
-			return xaAirRaBeSuccsLoop(alTail(succs), srcPos, ordPos, alCons(alCons(spos, srcPos), beAcc), xaSbPut(sbid, true, hdrM))
+			return xaAirRaBeSuccsLoop(alTail(succs), srcPos, ordPos, alCons(alCons(spos, srcPos), beAcc), alPut(hdrM, sbid, true))
 		} else {
 			return xaAirRaBeSuccsLoop(alTail(succs), srcPos, ordPos, beAcc, hdrM)
 		}
@@ -3522,7 +3572,7 @@ func xaAirRaCollectBackedges(ord any, blks any, ordPos any, beAcc any, hdrM any)
 	} else {
 		bid := alHead(ord)
 		blk := alVecRef(blks, bid)
-		srcPos := xaSbGetVal(bid, ordPos)
+		srcPos := alGet(ordPos, bid)
 		sr := xaAirRaBeSuccsLoop(xaAirRaMblkSuccs(blk), srcPos, ordPos, beAcc, hdrM)
 		return xaAirRaCollectBackedges(alTail(ord), blks, ordPos, alHead(sr), alTail(sr))
 	}
@@ -3544,8 +3594,8 @@ func xaAirRaLoopDepth(pos any, backedges any, depth any) any {
 
 // Adds `delta` to `vid`'s accumulated spill weight in `wm`.
 func xaAirRaWAdd(vid any, delta any, wm any) any {
-	cur := xaSbGetVal(vid, wm)
-	return xaSbPut(vid, func() any { if (cur == nil) { return delta }; return alWrap((cur + delta)) }(), wm)
+	cur := alGet(wm, vid)
+	return alPut(wm, vid, func() any { if (cur == nil) { return delta }; return alWrap((cur + delta)) }())
 }
 
 // Adds `delta` spill weight for every operand vreg in `opnds`.
@@ -3605,7 +3655,7 @@ func xaAirRaWBlks(ord any, blks any, ordPos any, backedges any, hdrM any, wm any
 	} else {
 		bid := alHead(ord)
 		blk := alVecRef(blks, bid)
-		pos := xaSbGetVal(bid, ordPos)
+		pos := alGet(ordPos, bid)
 		bw := func() any {
 	if alTruthy(xaAirRaMblkColdP(blk)) {
 		return 1
@@ -3623,7 +3673,7 @@ func xaAirRaWBlks(ord any, blks any, ordPos any, backedges any, hdrM any, wm any
 	}
 }()
 		params := xaAirRaMblkParams(blk)
-		wm0 := func() any { if (pairp(params) && alTruthy(xaSbHasP(bid, hdrM))) { return xaAirRaWVids(params, alWrap((2 * bw)), wm) }; return xaAirRaWVids(params, bw, wm) }()
+		wm0 := func() any { if (pairp(params) && alHas(hdrM, bid)) { return xaAirRaWVids(params, alWrap((2 * bw)), wm) }; return xaAirRaWVids(params, bw, wm) }()
 		minsts := xaAirRaMblkMinsts(blk)
 		__th_1 := wm0
 		__th_2 := xaAirRaWInsts(minsts, 0, alLen(minsts), bw, __th_1)
@@ -3644,7 +3694,7 @@ func xaAirRaIvWeight(vid any, weightM any) any {
 	if (weightM == nil) {
 		return 0
 	} else {
-		w := xaSbGetVal(vid, weightM)
+		w := alGet(weightM, vid)
 		if (w == nil) {
 			return 0
 		} else {
@@ -3675,9 +3725,9 @@ func xaAirRaIvDensity(iv any, weightM any) any {
 func xaAirRaLsAssignReg(iv any, preg any, st any) any {
 	vid := xaAirRaIvVid(iv)
 	e := xaAirRaIvEnd(iv)
-	lm1 := alPut(nth(0, st), vid, preg)
-	ar1 := alPut(nth(1, st), preg, alCons(e, iv))
-	return []any{lm1, ar1, nth(2, st), nth(3, st), nth(4, st), nth(5, st), nth(6, st), nth(7, st), nth(8, st)}
+	lm1 := alPut(alVecRef(st, 0), vid, preg)
+	ar1 := alPut(alVecRef(st, 1), preg, alCons(e, iv))
+	return []any{lm1, ar1, alVecRef(st, 2), alVecRef(st, 3), alVecRef(st, 4), alVecRef(st, 5), alVecRef(st, 6), alVecRef(st, 7), alVecRef(st, 8)}
 }
 
 // Spill-density eviction heuristic picking the lowest-density (farthest-end tie-break) non-fixed, unclobbered
@@ -3703,10 +3753,9 @@ func xaAirRaLsFindEvictCand(cands any, s any, e any, ivW any, activeRegs any, cl
 	}
 }
 
-// Accessor for an interval's soft register preference (an entry parameter's incoming ABI register), or `nil`
-// (`nth` past the end of a 10-field interval yields nil).
+// Accessor for an interval's soft register preference (an entry parameter's incoming ABI register), or `nil`.
 func xaAirRaIvPref(iv any) any {
-	return nth(10, iv)
+	return alVecRef(iv, 10)
 }
 
 // Representation of vreg vid (vregs are indexed by their dense IDs), or nil when the vector disagrees.
@@ -3751,22 +3800,23 @@ func xaAirRaParamPrefs(params any, vregs any, target any, gidx any, fidx any, m 
 		return nil
 	}
 }()
-			return xaAirRaParamPrefs(alTail(params), vregs, target, func() any { if alTruthy(fpP) { return gidx }; return alWrap((gidx + 1)) }(), func() any { if alTruthy(fpP) { return alWrap((fidx + 1)) }; return fidx }(), func() any { if (reg == nil) { return m }; return xaSbPut(vid, reg, m) }())
+			return xaAirRaParamPrefs(alTail(params), vregs, target, func() any { if alTruthy(fpP) { return gidx }; return alWrap((gidx + 1)) }(), func() any { if alTruthy(fpP) { return alWrap((fidx + 1)) }; return fidx }(), func() any { if (reg == nil) { return m }; return alPut(m, vid, reg) }())
 		}
 	}
 }
 
-// Appends a soft register preference as the 11th field of the intervals in pref-m, copying only the list prefix
+// Stores a soft register preference in slot 10 of the intervals in pref-m, copying only the list prefix
 // up to the last annotated interval (left counts the preferences still to place).
 func xaAirRaAddPrefs(ivs any, prefM any, left any, acc any) any {
 	if ((ivs == nil) || (left <= 0)) {
 		return xaRevPrepend(acc, ivs)
 	} else {
-		p := xaSbGetVal(xaAirRaIvVid(alHead(ivs)), prefM)
+		iv := alHead(ivs)
+		p := alGet(prefM, xaAirRaIvVid(iv))
 		if (p == nil) {
-			return xaAirRaAddPrefs(alTail(ivs), prefM, left, alCons(alHead(ivs), acc))
+			return xaAirRaAddPrefs(alTail(ivs), prefM, left, alCons(iv, acc))
 		} else {
-			return xaAirRaAddPrefs(alTail(ivs), prefM, alWrap((left - 1)), alCons(xaAppendFast(alHead(ivs), []any{p}), acc))
+			return xaAirRaAddPrefs(alTail(ivs), prefM, alWrap((left - 1)), alCons([]any{alVecRef(iv, 0), alVecRef(iv, 1), alVecRef(iv, 2), alVecRef(iv, 3), alVecRef(iv, 4), alVecRef(iv, 5), alVecRef(iv, 6), alVecRef(iv, 7), alVecRef(iv, 8), alVecRef(iv, 9), p}, acc))
 		}
 	}
 }
@@ -3788,13 +3838,14 @@ func xaAirRaPreferEntryParams(ivs any, mfn any, target any) any {
 func xaAirRaLsStep(iv any, target any, clobMap any, allowGcP any, allowRawRootP any, weightM any, st any) any {
 	s := xaAirRaIvStart(iv)
 	e := xaAirRaIvEnd(iv)
-	ivW := xaAirRaIvDensity(iv, weightM)
 	cands := xaAirRaCandRegsOpt(iv, target, allowRawRootP)
 	fixed := xaAirRaIvFixed(iv)
 	tied := xaAirRaIvTied(iv)
 	mustSpill := xaAirRaIvMustSpill(iv)
-	activeRegs := nth(1, st)
-	locMap := nth(0, st)
+	activeRegs := alVecRef(st, 1)
+	locMap := alVecRef(st, 0)
+	tloc := func() any { if (tied == nil) { return nil }; return alGet(locMap, tied) }()
+	pref := xaAirRaIvPref(iv)
 	if (alTruthy(mustSpill) || (cands == nil)) {
 		return xaAirRaLsSpillIv(iv, allowGcP, st)
 	} else if (s < 0) {
@@ -3807,7 +3858,8 @@ func xaAirRaLsStep(iv any, target any, clobMap any, allowGcP any, allowRawRootP 
 			if (!(alt == nil)) {
 				return xaAirRaLsAssignReg(iv, alt, st)
 			} else {
-				finfo := xaSbGetVal(fixed, activeRegs)
+				ivW := xaAirRaIvDensity(iv, weightM)
+				finfo := alGet(activeRegs, fixed)
 				canEvFixed := alAnd((!(finfo == nil)), func() any { return func() any {
 	foend := alHead(finfo)
 	foiv := alTail(finfo)
@@ -3827,21 +3879,16 @@ func xaAirRaLsStep(iv any, target any, clobMap any, allowGcP any, allowRawRootP 
 				}
 			}
 		}
-	} else if ((!(tied == nil)) && alTruthy(func() any {
-	tloc := xaSbGetVal(tied, locMap)
-	return alAnd(stringp(tloc), func() any { return alAnd(xaAirRaInListP(tloc, cands), func() any { return alAnd(xaAirRaRegFreeAtP(tloc, s, activeRegs), func() any { return (!(alTruthy(xaAirRaRegClobberedP(tloc, s, e, clobMap)))) }) }) })
-}())) {
-		return xaAirRaLsAssignReg(iv, xaSbGetVal(tied, locMap), st)
-	} else if alTruthy(func() any {
-	p := xaAirRaIvPref(iv)
-	return alAnd((!(p == nil)), func() any { return alAnd(xaAirRaInListP(p, cands), func() any { return alAnd(xaAirRaRegFreeAtP(p, s, activeRegs), func() any { return (!(alTruthy(xaAirRaRegClobberedP(p, s, e, clobMap)))) }) }) })
-}()) {
-		return xaAirRaLsAssignReg(iv, xaAirRaIvPref(iv), st)
+	} else if (stringp(tloc) && alTruthy(xaAirRaInListP(tloc, cands)) && alTruthy(xaAirRaRegFreeAtP(tloc, s, activeRegs)) && (!(alTruthy(xaAirRaRegClobberedP(tloc, s, e, clobMap))))) {
+		return xaAirRaLsAssignReg(iv, tloc, st)
+	} else if ((!(pref == nil)) && alTruthy(xaAirRaInListP(pref, cands)) && alTruthy(xaAirRaRegFreeAtP(pref, s, activeRegs)) && (!(alTruthy(xaAirRaRegClobberedP(pref, s, e, clobMap))))) {
+		return xaAirRaLsAssignReg(iv, pref, st)
 	} else {
 		reg := xaAirRaPickFreeReg(cands, s, e, activeRegs, clobMap)
 		if (!(reg == nil)) {
 			return xaAirRaLsAssignReg(iv, reg, st)
 		} else {
+			ivW := xaAirRaIvDensity(iv, weightM)
 			evReg := xaAirRaLsFindEvictCand(cands, s, e, ivW, activeRegs, clobMap, weightM, nil, 0, -1)
 			if (!(evReg == nil)) {
 				ev := xaAirRaLsEvictAndTake(iv, evReg, allowGcP, st)
@@ -3901,9 +3948,9 @@ func xaAirRaOffsetGcLocMap(vregs any, i any, n any, k any, locMap any, accM any,
 		return alCons(accM, xaAirListToVec(reverse(accList)))
 	} else {
 		vid := xaAirRaVregId(alVecRef(vregs, i))
-		loc := xaSbGetVal(vid, locMap)
+		loc := alGet(locMap, vid)
 		nloc := func() any { if ((k > 0) && alTruthy(xaAirRaGcSlotP(loc))) { return []any{alSym("gc-slot"), alWrap((k + nth(1, loc)))} }; return loc }()
-		return xaAirRaOffsetGcLocMap(vregs, alWrap((i + 1)), n, k, locMap, xaSbPut(vid, nloc, accM), alCons(nloc, accList))
+		return xaAirRaOffsetGcLocMap(vregs, alWrap((i + 1)), n, k, locMap, alPut(accM, vid, nloc), alCons(nloc, accList))
 	}
 }
 
@@ -3920,7 +3967,7 @@ func xaAirRaLowerUses(uses any, ipos any, locMap any, inFlPre any, acc any) any 
 		u := alHead(uses)
 		vid := xaAirRaOpndVid(u)
 		con := xaAirRaOpndCon(u)
-		loc := xaSbGetVal(vid, locMap)
+		loc := alGet(locMap, vid)
 		if (pairp(con) && alEq(alHead(con), alSym("fixed"))) {
 			preg := nth(1, con)
 			if alEqual(loc, preg) {
@@ -3945,14 +3992,14 @@ func xaAirRaLowerDefs(defs any, uses any, ipos any, locMap any, frCur any, inFlP
 		dvid := xaAirRaOpndVid(d)
 		con := xaAirRaOpndCon(d)
 		dpos := func() any { if alEq(con, alSym("early")) { return ipos }; return alWrap((ipos + 1)) }()
-		dloc := xaSbGetVal(dvid, locMap)
+		dloc := alGet(locMap, dvid)
 		inFlPost := xaAirRaInFlagPostSortedP(dpos, frCur)
 		acc1 := func() any {
 	if (pairp(con) && alEq(alHead(con), alSym("tied")) && pairp(alTail(con))) {
 		uidx := nth(1, con)
 		if (numberp(uidx) && (uidx >= 0) && (uidx < xaListLen(uses))) {
 			uvid := xaAirRaOpndVid(nth(uidx, uses))
-			uloc := xaSbGetVal(uvid, locMap)
+			uloc := alGet(locMap, uvid)
 			if alEqual(dloc, uloc) {
 				return acc
 			} else {
@@ -4008,7 +4055,7 @@ func xaAirRaLowerConstraintsBlks(blks any, ord any, blkSpans any, locMap any, fr
 	} else {
 		bid := alHead(ord)
 		blk := alVecRef(blks, bid)
-		bstart := alHead(xaSbGetVal(bid, blkSpans))
+		bstart := alHead(alGet(blkSpans, bid))
 		minsts := xaAirRaMblkMinsts(blk)
 		ir := xaAirRaLowerInsts(minsts, 0, alLen(minsts), bstart, locMap, frCur, acc)
 		return xaAirRaLowerConstraintsBlks(blks, alTail(ord), blkSpans, locMap, alTail(ir), alHead(ir))
@@ -4020,7 +4067,7 @@ func xaAirRaRawLayoutStats(i any, rawNext any, rawSizes any, n16 any, n8 any) an
 	if (i >= rawNext) {
 		return alCons(n16, n8)
 	} else {
-		sz0 := xaSbGetVal(i, rawSizes)
+		sz0 := alGet(rawSizes, i)
 		sz := func() any { if (sz0 == nil) { return 8 }; return sz0 }()
 		if (sz > 8) {
 			return xaAirRaRawLayoutStats(alWrap((i + 1)), rawNext, rawSizes, alWrap((n16 + 1)), n8)
@@ -4054,9 +4101,9 @@ func xaAirRaLiveAcrossAeLocs(ivs any, aePos any, locMap any, accM any) any {
 		e := xaAirRaIvEnd(iv)
 		liveP := ((s >= 0) && (s < aePos) && (aePos < e))
 		if (alTruthy(liveP) && alEq(rk, alSym("val"))) {
-			loc := xaSbGetVal(vid, locMap)
+			loc := alGet(locMap, vid)
 			if (!(loc == nil)) {
-				return xaAirRaLiveAcrossAeLocs(alTail(ivs), aePos, locMap, xaSbPut(loc, true, accM))
+				return xaAirRaLiveAcrossAeLocs(alTail(ivs), aePos, locMap, alPut(accM, loc, true))
 			} else {
 				return xaAirRaLiveAcrossAeLocs(alTail(ivs), aePos, locMap, accM)
 			}
@@ -4077,13 +4124,13 @@ func xaAirRaScrubLocsForAe(ivs any, closingRid any, resVids any, liveLocs any, l
 		abRid := xaAirRaIvArenaBorn(iv)
 		matchesRegion := ((!(abRid == nil)) && ((closingRid == nil) || (abRid == closingRid)))
 		if (alTruthy(matchesRegion) && alEq(rk, alSym("val")) && (!(alTruthy(xaAirRaInListP(vid, resVids))))) {
-			loc := xaSbGetVal(vid, locMap)
+			loc := alGet(locMap, vid)
 			if (loc == nil) {
 				return xaAirRaScrubLocsForAe(alTail(ivs), closingRid, resVids, liveLocs, locMap, target, seen, acc)
 			} else {
 				scrubbable := alOr(xaAirRaGcSlotP(loc), func() any { return alAnd(stringp(loc), func() any { return xaAirRaTgtIsRootP(target, loc) }) })
-				if (alTruthy(scrubbable) && (!(alTruthy(xaSbHasP(loc, liveLocs)))) && (!(alTruthy(xaSbHasP(loc, seen))))) {
-					return xaAirRaScrubLocsForAe(alTail(ivs), closingRid, resVids, liveLocs, locMap, target, xaSbPut(loc, true, seen), alCons(loc, acc))
+				if (alTruthy(scrubbable) && (!(alHas(liveLocs, loc))) && (!(alHas(seen, loc)))) {
+					return xaAirRaScrubLocsForAe(alTail(ivs), closingRid, resVids, liveLocs, locMap, target, alPut(seen, loc, true), alCons(loc, acc))
 				} else {
 					return xaAirRaScrubLocsForAe(alTail(ivs), closingRid, resVids, liveLocs, locMap, target, seen, acc)
 				}
@@ -4112,9 +4159,13 @@ func xaAirRaBuildScrubPlan(aeList any, ivs any, locMap any, target any, acc any)
 // Resolve edge-copies on all blocks using loc-map, tagging SIMD slots for class-safe cycle breaking
 // Re-tags raw stack slots belonging to `simd` vregs as `simd-slot` so parallel-copy resolution uses 16-byte temps.
 func xaAirRaParcopyTagLoc(vid any, loc any, vrepM any) any {
-	rep := xaSbGetVal(vid, vrepM)
-	if ((!(rep == nil)) && alEqual(rep, "simd") && alTruthy(xaAirRaRawSlotP(loc))) {
-		return []any{alSym("simd-slot"), nth(1, loc)}
+	if (alTruthy(xaAirRaRawSlotP(loc)) && (!(vrepM == nil))) {
+		rep := alGet(vrepM, vid)
+		if ((!(rep == nil)) && alEqual(rep, "simd")) {
+			return []any{alSym("simd-slot"), nth(1, loc)}
+		} else {
+			return loc
+		}
 	} else {
 		return loc
 	}
@@ -4128,8 +4179,8 @@ func xaAirRaMapEcPairs(pairs any, locMap any, vrepM any, acc any) any {
 		p := alHead(pairs)
 		dvid := alHead(p)
 		svid := alTail(p)
-		dloc := xaSbGetVal(dvid, locMap)
-		sloc := xaSbGetVal(svid, locMap)
+		dloc := alGet(locMap, dvid)
+		sloc := alGet(locMap, svid)
 		if ((!(dloc == nil)) && (!(sloc == nil))) {
 			return xaAirRaMapEcPairs(alTail(pairs), locMap, vrepM, alCons(alCons(xaAirRaParcopyTagLoc(dvid, dloc, vrepM), xaAirRaParcopyTagLoc(svid, sloc, vrepM)), acc))
 		} else {
@@ -4168,9 +4219,9 @@ func xaAirRaOffsetGcLocOnly(vregs any, i any, n any, k any, locMap any) any {
 		return locMap
 	} else {
 		vid := xaAirRaVregId(alVecRef(vregs, i))
-		loc := xaSbGetVal(vid, locMap)
+		loc := alGet(locMap, vid)
 		if alTruthy(xaAirRaGcSlotP(loc)) {
-			return xaAirRaOffsetGcLocOnly(vregs, alWrap((i + 1)), n, k, xaSbPut(vid, []any{alSym("gc-slot"), alWrap((k + nth(1, loc)))}, locMap))
+			return xaAirRaOffsetGcLocOnly(vregs, alWrap((i + 1)), n, k, alPut(locMap, vid, []any{alSym("gc-slot"), alWrap((k + nth(1, loc)))}))
 		} else {
 			return xaAirRaOffsetGcLocOnly(vregs, alWrap((i + 1)), n, k, locMap)
 		}
@@ -4184,7 +4235,7 @@ func xaAirRaBuildSimdVrepMap(vregs any, i any, n any, m any) any {
 		vr := alVecRef(vregs, i)
 		rep := xaAirRaVregRep(vr)
 		if alEqual(rep, "simd") {
-			return xaAirRaBuildSimdVrepMap(vregs, alWrap((i + 1)), n, xaSbPut(xaAirRaVregId(vr), rep, m))
+			return xaAirRaBuildSimdVrepMap(vregs, alWrap((i + 1)), n, alPut(m, xaAirRaVregId(vr), rep))
 		} else {
 			return xaAirRaBuildSimdVrepMap(vregs, alWrap((i + 1)), n, m)
 		}
@@ -4207,7 +4258,7 @@ func xaAirRaBuildVrepMap(vregs any, i any, n any, m any) any {
 		return m
 	} else {
 		vr := alVecRef(vregs, i)
-		return xaAirRaBuildVrepMap(vregs, alWrap((i + 1)), n, xaSbPut(xaAirRaVregId(vr), xaAirRaVregRep(vr), m))
+		return xaAirRaBuildVrepMap(vregs, alWrap((i + 1)), n, alPut(m, xaAirRaVregId(vr), xaAirRaVregRep(vr)))
 	}
 }
 
@@ -4283,7 +4334,7 @@ func xaAirRaScanAllocasInsts(insts any, i any, n any, tot any, offsM any) any {
 			sz := func() any { if ((!(a0 == nil)) && alEq(xaAirVOpTag(a0), alSym("imm-i"))) { return xaAirVOpArg1(a0) }; return 0 }()
 			asz := func() any { if (sz > 0) { return xaAirRaAlignUp(sz, 16) }; return 0 }()
 			if ((!(d0 == nil)) && (asz > 0)) {
-				return xaAirRaScanAllocasInsts(insts, alWrap((i + 1)), n, alWrap((tot + asz)), xaSbPut(d0, tot, offsM))
+				return xaAirRaScanAllocasInsts(insts, alWrap((i + 1)), n, alWrap((tot + asz)), alPut(offsM, d0, tot))
 			} else {
 				return xaAirRaScanAllocasInsts(insts, alWrap((i + 1)), n, tot, offsM)
 			}
@@ -4385,7 +4436,7 @@ func xaAirRaAllocateOpts(mfn any, target any, needMovesP any) any {
 		allowRawRootP := ((!alTruthy(allowGcP)) && (!alTruthy(xaAirRaMfnMayStageP(mfn))))
 		initSt := []any{map[any]any{}, map[any]any{}, nil, nil, 0, nil, nil, 0, map[any]any{}}
 		st := xaAirRaLsLoop(sortedIvs, target, clobMap, allowGcP, allowRawRootP, nil, initSt)
-		return xaAirRaFinalizeFrameAndResOpts(alSym("full"), mfn, target, order, ivinfo, ivs, nth(0, st), nth(4, st), nth(7, st), nth(8, st), true, needMovesP)
+		return xaAirRaFinalizeFrameAndResOpts(alSym("full"), mfn, target, order, ivinfo, ivs, alVecRef(st, 0), alVecRef(st, 4), alVecRef(st, 7), alVecRef(st, 8), true, needMovesP)
 	} else {
 		order := xaAirRaRpoOrder(mfn)
 		liv := xaAirRaLiveness(mfn, order, 0)
@@ -4403,7 +4454,7 @@ func xaAirRaAllocateOpts(mfn any, target any, needMovesP any) any {
 			weightM := xaAirRaComputeWeights(order, xaAirRaMfnBlks(mfn))
 			initSt := []any{map[any]any{}, map[any]any{}, nil, nil, 0, nil, nil, 0, map[any]any{}}
 			st := xaAirRaLsLoop(sortedIvs, target, clobMap, allowGcP, allowRawRootP, weightM, initSt)
-			return xaAirRaFinalizeFrameAndResOpts(alSym("full"), mfn, target, order, ivinfo, ivs, nth(0, st), nth(4, st), nth(7, st), nth(8, st), nil, needMovesP)
+			return xaAirRaFinalizeFrameAndResOpts(alSym("full"), mfn, target, order, ivinfo, ivs, alVecRef(st, 0), alVecRef(st, 4), alVecRef(st, 7), alVecRef(st, 8), nil, needMovesP)
 		}
 	}
 }
@@ -4428,7 +4479,7 @@ func xaAirRaFastMarkEcPairs(pairs any, crossM any) any {
 		return crossM
 	} else {
 		p := alHead(pairs)
-		cm1 := xaSbPut(alHead(p), true, xaSbPut(alTail(p), true, crossM))
+		cm1 := alPut(alPut(crossM, alTail(p), true), alHead(p), true)
 		return xaAirRaFastMarkEcPairs(alTail(pairs), cm1)
 	}
 }
@@ -4441,14 +4492,14 @@ func xaAirRaFastScanUses(uses any, ipos any, bid any, spCnt any, callCnt any, de
 		u := alHead(uses)
 		vid := xaAirRaOpndVid(u)
 		con := xaAirRaOpndCon(u)
-		db := xaSbGetVal(vid, defBlk)
+		db := alGet(defBlk, vid)
 		crossP := ((db == nil) || (!(db == bid)))
-		cm1 := func() any { if alTruthy(crossP) { return xaSbPut(vid, true, crossM) }; return crossM }()
-		dsp := xaSbGetVal(vid, defSpM)
-		dc := xaSbGetVal(vid, defCallM)
-		spm1 := func() any { if ((!(dsp == nil)) && (spCnt > dsp)) { return xaSbPut(vid, true, spCrossM) }; return spCrossM }()
-		clm1 := func() any { if ((!(dc == nil)) && (callCnt > dc)) { return xaSbPut(vid, true, callCrossM) }; return callCrossM }()
-		fm1 := func() any { if (pairp(con) && alEq(alHead(con), alSym("fixed")) && (!(alTruthy(xaSbHasP(vid, fixedM))))) { return xaSbPut(vid, nth(1, con), fixedM) }; return fixedM }()
+		cm1 := func() any { if alTruthy(crossP) { return alPut(crossM, vid, true) }; return crossM }()
+		dsp := alGet(defSpM, vid)
+		dc := alGet(defCallM, vid)
+		spm1 := func() any { if ((!(dsp == nil)) && (spCnt > dsp)) { return alPut(spCrossM, vid, true) }; return spCrossM }()
+		clm1 := func() any { if ((!(dc == nil)) && (callCnt > dc)) { return alPut(callCrossM, vid, true) }; return callCrossM }()
+		fm1 := func() any { if (pairp(con) && alEq(alHead(con), alSym("fixed")) && (!(alHas(fixedM, vid)))) { return alPut(fixedM, vid, nth(1, con)) }; return fixedM }()
 		sp1 := xaAirRaIvExtendSpan(vid, ipos, spans)
 		return xaAirRaFastScanUses(alTail(uses), ipos, bid, spCnt, callCnt, defBlk, cm1, spm1, clm1, defSpM, defCallM, fm1, sp1)
 	}
@@ -4463,12 +4514,12 @@ func xaAirRaFastScanDefs(defs any, ipos any, bid any, spCnt any, callCnt any, cu
 		vid := xaAirRaOpndVid(d)
 		con := xaAirRaOpndCon(d)
 		dpos := func() any { if alEq(con, alSym("early")) { return ipos }; return alWrap((ipos + 1)) }()
-		cm1 := func() any { if alTruthy(xaSbHasP(vid, defBlk)) { return xaSbPut(vid, true, crossM) }; return crossM }()
-		db1 := xaSbPut(vid, bid, defBlk)
-		dsp1 := xaSbPut(vid, spCnt, defSpM)
-		dc1 := xaSbPut(vid, callCnt, defCallM)
-		am1 := func() any { if (!(curRid == nil)) { return xaSbPut(vid, curRid, arenaM) }; return arenaM }()
-		fm1 := func() any { if (pairp(con) && alEq(alHead(con), alSym("fixed")) && (!(alTruthy(xaSbHasP(vid, fixedM))))) { return xaSbPut(vid, nth(1, con), fixedM) }; return fixedM }()
+		cm1 := func() any { if alHas(defBlk, vid) { return alPut(crossM, vid, true) }; return crossM }()
+		db1 := alPut(defBlk, vid, bid)
+		dsp1 := alPut(defSpM, vid, spCnt)
+		dc1 := alPut(defCallM, vid, callCnt)
+		am1 := func() any { if (!(curRid == nil)) { return alPut(arenaM, vid, curRid) }; return arenaM }()
+		fm1 := func() any { if (pairp(con) && alEq(alHead(con), alSym("fixed")) && (!(alHas(fixedM, vid)))) { return alPut(fixedM, vid, nth(1, con)) }; return fixedM }()
 		sp1 := xaAirRaIvExtendSpan(vid, dpos, spans)
 		return xaAirRaFastScanDefs(alTail(defs), ipos, bid, spCnt, callCnt, curRid, db1, cm1, dsp1, dc1, am1, fm1, sp1)
 	}
@@ -4526,7 +4577,7 @@ func xaAirRaFastScanInsts(minsts any, i any, n any, blkStart any, bid any, idMap
 		spans2 := nth(6, dr)
 		astkNext := func() any {
 	if alTruthy(aenterP) {
-		rid0 := xaSbGetVal(xaAirRaArenaIdKey(bid, i), idMap)
+		rid0 := alGet(idMap, xaAirRaArenaIdKey(bid, i))
 		rid := func() any { if (rid0 == nil) { return 1 }; return rid0 }()
 		return alCons(rid, astkAfterExit)
 	} else {
@@ -4548,7 +4599,7 @@ func xaAirRaFastScanParams(params any, bid any, spCnt any, callCnt any, blkStart
 	} else {
 		vid := alHead(params)
 		sp1 := xaAirRaIvExtendSpan(vid, blkStart, xaAirRaIvExtendSpan(vid, alWrap((blkStart + 1)), spans))
-		return xaAirRaFastScanParams(alTail(params), bid, spCnt, callCnt, blkStart, inRid, xaSbPut(vid, bid, defBlk), xaSbPut(vid, true, crossM), xaSbPut(vid, spCnt, defSpM), xaSbPut(vid, callCnt, defCallM), func() any { if (!(inRid == nil)) { return xaSbPut(vid, inRid, arenaM) }; return arenaM }(), sp1)
+		return xaAirRaFastScanParams(alTail(params), bid, spCnt, callCnt, blkStart, inRid, alPut(defBlk, vid, bid), alPut(crossM, vid, true), alPut(defSpM, vid, spCnt), alPut(defCallM, vid, callCnt), func() any { if (!(inRid == nil)) { return alPut(arenaM, vid, inRid) }; return arenaM }(), sp1)
 	}
 }
 
@@ -4560,14 +4611,14 @@ func xaAirRaFastScanBlks(blks any, ord any, idMap any, arenaIn any, curPos any, 
 		bid := alHead(ord)
 		blk := alVecRef(blks, bid)
 		blkStart := curPos
-		astk := xaSbGetVal(bid, arenaIn)
+		astk := alGet(arenaIn, bid)
 		inRid := func() any { if pairp(astk) { return alHead(astk) }; return nil }()
 		pr := xaAirRaFastScanParams(xaAirRaMblkParams(blk), bid, 0, 0, blkStart, inRid, defBlk, crossM, defSpM, defCallM, arenaM, spans)
 		cm1 := xaAirRaFastMarkEcs(xaAirRaMblkEdgeCopies(blk), nth(1, pr))
 		minsts := xaAirRaMblkMinsts(blk)
 		ir := xaAirRaFastScanInsts(minsts, 0, alLen(minsts), blkStart, bid, idMap, 0, 0, astk, nil, nth(0, pr), cm1, spCrossM, callCrossM, nth(2, pr), nth(3, pr), nth(4, pr), fixedM, nth(5, pr), frAcc, spAcc, callAcc, clobAcc, aeAcc, fclobAcc)
 		blkEnd := nth(0, ir)
-		bs1 := xaSbPut(bid, alCons(blkStart, blkEnd), blkSpans)
+		bs1 := alPut(blkSpans, bid, alCons(blkStart, blkEnd))
 		return xaAirRaFastScanBlks(blks, alTail(ord), idMap, arenaIn, blkEnd, nth(1, ir), nth(2, ir), nth(3, ir), nth(4, ir), nth(5, ir), nth(6, ir), nth(7, ir), nth(8, ir), nth(9, ir), nth(10, ir), nth(11, ir), nth(12, ir), nth(13, ir), nth(14, ir), nth(15, ir), bs1)
 	}
 }
@@ -4595,43 +4646,43 @@ func xaAirRaFastAssignSafe(vregs any, i any, n any, target any, crossM any, spCr
 		vid := xaAirRaVregId(vr)
 		rep := xaAirRaVregRep(vr)
 		rk := xaAirRaRepKind(rep)
-		sph := xaSbGetVal(vid, spans)
+		sph := alGet(spans, vid)
 		s := func() any { if (sph == nil) { return -1 }; return alHead(sph) }()
 		e := func() any { if (sph == nil) { return -1 }; return alTail(sph) }()
-		crossBlkP := xaSbHasP(vid, crossM)
-		crossSpP := alOr(crossBlkP, func() any { return xaSbHasP(vid, spCrossM) })
-		crossCallP := alOr(crossBlkP, func() any { return xaSbHasP(vid, callCrossM) })
-		abRid := xaSbGetVal(vid, arenaM)
-		fixed := xaSbGetVal(vid, fixedM)
-		iv := []any{vid, rep, s, e, crossSpP, crossCallP, fixed, nil, abRid, crossBlkP}
-		myBlk0 := xaSbGetVal(vid, defBlk)
+		crossBlkP := alHas(crossM, vid)
+		crossSpP := alOr(crossBlkP, func() any { return alHas(spCrossM, vid) })
+		crossCallP := alOr(crossBlkP, func() any { return alHas(callCrossM, vid) })
+		abRid := alGet(arenaM, vid)
+		fixed := alGet(fixedM, vid)
+		iv := []any{vid, rep, s, e, crossSpP, crossCallP, fixed, nil, abRid, crossBlkP, nil}
+		myBlk0 := alGet(defBlk, vid)
 		myBlk := func() any { if (myBlk0 == nil) { return -1 }; return myBlk0 }()
-		ph := xaSbGetVal(myBlk, blkPools)
+		ph := alGet(blkPools, myBlk)
 		lscr := func() any { if (ph == nil) { return xaAirRaTgtScratch(target) }; return alHead(ph) }()
 		lfp := func() any { if (ph == nil) { return xaAirRaTgtFp(target) }; return alTail(ph) }()
 		if (alTruthy(crossBlkP) || alTruthy(crossSpP) || alTruthy(crossCallP) || (s < 0)) {
 			if (alTruthy(allowGcP) && alEq(rk, alSym("val"))) {
-				return xaAirRaFastAssignSafe(vregs, alWrap((i + 1)), n, target, crossM, spCrossM, callCrossM, arenaM, fixedM, spans, defBlk, clobMap, allowGcP, xaSbPut(vid, []any{alSym("gc-slot"), gcNext}, locMap), alWrap((gcNext + 1)), rawNext, rawSizes, alCons(iv, ivAcc), blkPools)
+				return xaAirRaFastAssignSafe(vregs, alWrap((i + 1)), n, target, crossM, spCrossM, callCrossM, arenaM, fixedM, spans, defBlk, clobMap, allowGcP, alPut(locMap, vid, []any{alSym("gc-slot"), gcNext}), alWrap((gcNext + 1)), rawNext, rawSizes, alCons(iv, ivAcc), blkPools)
 			} else {
 				sz := func() any { if alEq(rk, alSym("simd")) { return 16 }; return 8 }()
-				return xaAirRaFastAssignSafe(vregs, alWrap((i + 1)), n, target, crossM, spCrossM, callCrossM, arenaM, fixedM, spans, defBlk, clobMap, allowGcP, xaSbPut(vid, []any{alSym("raw-slot"), rawNext}, locMap), gcNext, alWrap((rawNext + 1)), xaSbPut(rawNext, sz, rawSizes), alCons(iv, ivAcc), blkPools)
+				return xaAirRaFastAssignSafe(vregs, alWrap((i + 1)), n, target, crossM, spCrossM, callCrossM, arenaM, fixedM, spans, defBlk, clobMap, allowGcP, alPut(locMap, vid, []any{alSym("raw-slot"), rawNext}), gcNext, alWrap((rawNext + 1)), alPut(rawSizes, rawNext, sz), alCons(iv, ivAcc), blkPools)
 			}
 		} else if (alEq(rk, alSym("fp")) || alEq(rk, alSym("simd"))) {
 			pick := xaAirRaFastPickLocal(lfp, s, e, clobMap)
 			if (!(pick == nil)) {
-				return xaAirRaFastAssignSafe(vregs, alWrap((i + 1)), n, target, crossM, spCrossM, callCrossM, arenaM, fixedM, spans, defBlk, clobMap, allowGcP, xaSbPut(vid, alHead(pick), locMap), gcNext, rawNext, rawSizes, alCons(iv, ivAcc), xaSbPut(myBlk, alCons(lscr, alTail(pick)), blkPools))
+				return xaAirRaFastAssignSafe(vregs, alWrap((i + 1)), n, target, crossM, spCrossM, callCrossM, arenaM, fixedM, spans, defBlk, clobMap, allowGcP, alPut(locMap, vid, alHead(pick)), gcNext, rawNext, rawSizes, alCons(iv, ivAcc), alPut(blkPools, myBlk, alCons(lscr, alTail(pick))))
 			} else {
 				sz := func() any { if alEq(rk, alSym("simd")) { return 16 }; return 8 }()
-				return xaAirRaFastAssignSafe(vregs, alWrap((i + 1)), n, target, crossM, spCrossM, callCrossM, arenaM, fixedM, spans, defBlk, clobMap, allowGcP, xaSbPut(vid, []any{alSym("raw-slot"), rawNext}, locMap), gcNext, alWrap((rawNext + 1)), xaSbPut(rawNext, sz, rawSizes), alCons(iv, ivAcc), blkPools)
+				return xaAirRaFastAssignSafe(vregs, alWrap((i + 1)), n, target, crossM, spCrossM, callCrossM, arenaM, fixedM, spans, defBlk, clobMap, allowGcP, alPut(locMap, vid, []any{alSym("raw-slot"), rawNext}), gcNext, alWrap((rawNext + 1)), alPut(rawSizes, rawNext, sz), alCons(iv, ivAcc), blkPools)
 			}
 		} else {
 			pick := xaAirRaFastPickLocal(lscr, s, e, clobMap)
 			if (!(pick == nil)) {
-				return xaAirRaFastAssignSafe(vregs, alWrap((i + 1)), n, target, crossM, spCrossM, callCrossM, arenaM, fixedM, spans, defBlk, clobMap, allowGcP, xaSbPut(vid, alHead(pick), locMap), gcNext, rawNext, rawSizes, alCons(iv, ivAcc), xaSbPut(myBlk, alCons(alTail(pick), lfp), blkPools))
+				return xaAirRaFastAssignSafe(vregs, alWrap((i + 1)), n, target, crossM, spCrossM, callCrossM, arenaM, fixedM, spans, defBlk, clobMap, allowGcP, alPut(locMap, vid, alHead(pick)), gcNext, rawNext, rawSizes, alCons(iv, ivAcc), alPut(blkPools, myBlk, alCons(alTail(pick), lfp)))
 			} else if (alTruthy(allowGcP) && alEq(rk, alSym("val"))) {
-				return xaAirRaFastAssignSafe(vregs, alWrap((i + 1)), n, target, crossM, spCrossM, callCrossM, arenaM, fixedM, spans, defBlk, clobMap, allowGcP, xaSbPut(vid, []any{alSym("gc-slot"), gcNext}, locMap), alWrap((gcNext + 1)), rawNext, rawSizes, alCons(iv, ivAcc), blkPools)
+				return xaAirRaFastAssignSafe(vregs, alWrap((i + 1)), n, target, crossM, spCrossM, callCrossM, arenaM, fixedM, spans, defBlk, clobMap, allowGcP, alPut(locMap, vid, []any{alSym("gc-slot"), gcNext}), alWrap((gcNext + 1)), rawNext, rawSizes, alCons(iv, ivAcc), blkPools)
 			} else {
-				return xaAirRaFastAssignSafe(vregs, alWrap((i + 1)), n, target, crossM, spCrossM, callCrossM, arenaM, fixedM, spans, defBlk, clobMap, allowGcP, xaSbPut(vid, []any{alSym("raw-slot"), rawNext}, locMap), gcNext, alWrap((rawNext + 1)), xaSbPut(rawNext, 8, rawSizes), alCons(iv, ivAcc), blkPools)
+				return xaAirRaFastAssignSafe(vregs, alWrap((i + 1)), n, target, crossM, spCrossM, callCrossM, arenaM, fixedM, spans, defBlk, clobMap, allowGcP, alPut(locMap, vid, []any{alSym("raw-slot"), rawNext}), gcNext, alWrap((rawNext + 1)), alPut(rawSizes, rawNext, 8), alCons(iv, ivAcc), blkPools)
 			}
 		}
 	}
@@ -4751,7 +4802,7 @@ func xaAirRaChkSavedRootsSet(savedRoots any, countedP any, m any) any {
 	} else {
 		it := alHead(savedRoots)
 		r := func() any { if (alTruthy(countedP) && pairp(it)) { return alTail(it) }; return it }()
-		return xaAirRaChkSavedRootsSet(alTail(savedRoots), countedP, xaSbPut(r, true, m))
+		return xaAirRaChkSavedRootsSet(alTail(savedRoots), countedP, alPut(m, r, true))
 	}
 }
 
@@ -4761,7 +4812,7 @@ func xaAirRaChkAllPresent(regs any, savedM any, label any, errs any) any {
 		return errs
 	} else {
 		r := alHead(regs)
-		if (!(alTruthy(xaSbHasP(r, savedM)))) {
+		if (!(alHas(savedM, r))) {
 			return xaAirRaChkAllPresent(alTail(regs), savedM, label, alCons(alCat(label, alCat(": missing saved reg ", r)), errs))
 		} else {
 			return xaAirRaChkAllPresent(alTail(regs), savedM, label, errs)
@@ -4775,7 +4826,7 @@ func xaAirRaChkLocVec(vregs any, i any, n any, locVec any, locMap any, errs any)
 		return errs
 	} else {
 		vid := xaAirRaVregId(alVecRef(vregs, i))
-		mloc := xaSbGetVal(vid, locMap)
+		mloc := alGet(locMap, vid)
 		vloc := alVecRef(locVec, i)
 		if alEqual(mloc, vloc) {
 			return xaAirRaChkLocVec(vregs, alWrap((i + 1)), n, locVec, locMap, errs)
@@ -4798,7 +4849,7 @@ func xaAirRaChkIvsLoop(ivs any, locMap any, target any, countedP any, kRoots any
 		crossSp := xaAirRaIvCrossesSp(iv)
 		crossCall := xaAirRaIvCrossesCall(iv)
 		mustSpill := xaAirRaIvMustSpill(iv)
-		loc := xaSbGetVal(vid, locMap)
+		loc := alGet(locMap, vid)
 		if (loc == nil) {
 			return xaAirRaChkIvsLoop(alTail(ivs), locMap, target, countedP, kRoots, nGcSlots, savedRootM, savedRawM, savedFpM, clobMap, buckets, rawSizes, alCons(alCat("missing allocation for vreg ", alStr(vid)), errs))
 		} else {
@@ -4807,11 +4858,11 @@ func xaAirRaChkIvsLoop(ivs any, locMap any, target any, countedP any, kRoots any
 			errs3 := func() any { if (alTruthy(mustSpill) && (!alTruthy(xaAirRaAnySlotP(loc)))) { return alCons(alCat("catch handler live-in not spilled for vreg ", alStr(vid)), errs2) }; return errs2 }()
 			errs4 := func() any {
 	if stringp(loc) {
-		if (alTruthy(xaAirRaTgtIsRootP(target, loc)) && (!(alTruthy(xaSbHasP(loc, savedRootM))))) {
+		if (alTruthy(xaAirRaTgtIsRootP(target, loc)) && (!(alHas(savedRootM, loc)))) {
 			return alCons(alCat("R4 violation: used root reg not in saved-roots: ", loc), errs3)
-		} else if (alTruthy(xaAirRaTgtIsRawsaveP(target, loc)) && (!(alTruthy(xaSbHasP(loc, savedRawM))))) {
+		} else if (alTruthy(xaAirRaTgtIsRawsaveP(target, loc)) && (!(alHas(savedRawM, loc)))) {
 			return alCons(alCat("used rawsave reg not in saved-rawsave: ", loc), errs3)
-		} else if (alTruthy(xaAirRaTgtIsFpsaveP(target, loc)) && (!(alTruthy(xaSbHasP(loc, savedFpM))))) {
+		} else if (alTruthy(xaAirRaTgtIsFpsaveP(target, loc)) && (!(alHas(savedFpM, loc)))) {
 			return alCons(alCat("used fpsave reg not in saved-fpsave: ", loc), errs3)
 		} else {
 			return errs3
@@ -4826,10 +4877,10 @@ func xaAirRaChkIvsLoop(ivs any, locMap any, target any, countedP any, kRoots any
 	if alTruthy(xaAirRaRawSlotP(loc)) {
 		slot := nth(1, loc)
 		sz := func() any { if alEq(rk, alSym("simd")) { return 16 }; return 8 }()
-		prevSz0 := xaSbGetVal(slot, rawSizes)
+		prevSz0 := alGet(rawSizes, slot)
 		prevSz := func() any { if (prevSz0 == nil) { return 0 }; return prevSz0 }()
 		if (sz > prevSz) {
-			return xaSbPut(slot, sz, rawSizes)
+			return alPut(rawSizes, slot, sz)
 		} else {
 			return rawSizes
 		}
@@ -4839,8 +4890,8 @@ func xaAirRaChkIvsLoop(ivs any, locMap any, target any, countedP any, kRoots any
 }()
 			buckets1 := func() any {
 	if (s >= 0) {
-		cur := xaSbGetVal(loc, buckets)
-		return xaSbPut(loc, alCons(iv, cur), buckets)
+		cur := alGet(buckets, loc)
+		return alPut(buckets, loc, alCons(iv, cur))
 	} else {
 		return buckets
 	}
@@ -4870,7 +4921,7 @@ func xaAirRaChkAllBuckets(keys any, buckets any, errs any) any {
 		return errs
 	} else {
 		loc := alHead(keys)
-		ivs := xaSbGetVal(loc, buckets)
+		ivs := alGet(buckets, loc)
 		sorted := xaAirRaSort(ivs, alSym("iv-start"))
 		errs1 := xaAirRaChkBucketSorted(sorted, nil, loc, errs)
 		return xaAirRaChkAllBuckets(alTail(keys), buckets, errs1)
@@ -4927,7 +4978,7 @@ func xaAirRaChkIndexMoves(moves any, m any) any {
 	} else {
 		mv := alHead(moves)
 		k := []any{nth(0, mv), nth(1, mv), nth(2, mv)}
-		return xaAirRaChkIndexMoves(alTail(moves), xaSbPut(k, mv, m))
+		return xaAirRaChkIndexMoves(alTail(moves), alPut(m, k, mv))
 	}
 }
 
@@ -4941,11 +4992,11 @@ func xaAirRaChkInstUsesCon(uses any, ipos any, locMap any, mvMap any, errs any) 
 		con := xaAirRaOpndCon(u)
 		if (pairp(con) && alEq(alHead(con), alSym("fixed"))) {
 			preg := nth(1, con)
-			loc := xaSbGetVal(vid, locMap)
+			loc := alGet(locMap, vid)
 			if alEqual(loc, preg) {
 				return xaAirRaChkInstUsesCon(alTail(uses), ipos, locMap, mvMap, errs)
 			} else {
-				mv := xaSbGetVal([]any{ipos, vid, alSym("fixup-in")}, mvMap)
+				mv := alGet(mvMap, []any{ipos, vid, alSym("fixup-in")})
 				if ((!(mv == nil)) && alEqual(nth(3, mv), preg) && alEqual(nth(4, mv), loc)) {
 					return xaAirRaChkInstUsesCon(alTail(uses), ipos, locMap, mvMap, errs)
 				} else {
@@ -4967,13 +5018,13 @@ func xaAirRaChkInstDefsCon(defs any, uses any, ipos any, locMap any, mvMap any, 
 		dvid := xaAirRaOpndVid(d)
 		con := xaAirRaOpndCon(d)
 		dpos := func() any { if alEq(con, alSym("early")) { return ipos }; return alWrap((ipos + 1)) }()
-		dloc := xaSbGetVal(dvid, locMap)
+		dloc := alGet(locMap, dvid)
 		if (pairp(con) && alEq(alHead(con), alSym("fixed"))) {
 			preg := nth(1, con)
 			if alEqual(dloc, preg) {
 				return xaAirRaChkInstDefsCon(alTail(defs), uses, ipos, locMap, mvMap, errs)
 			} else {
-				mv := xaSbGetVal([]any{dpos, dvid, alSym("fixup-out")}, mvMap)
+				mv := alGet(mvMap, []any{dpos, dvid, alSym("fixup-out")})
 				if ((!(mv == nil)) && alEqual(nth(3, mv), dloc) && alEqual(nth(4, mv), preg)) {
 					return xaAirRaChkInstDefsCon(alTail(defs), uses, ipos, locMap, mvMap, errs)
 				} else {
@@ -4984,11 +5035,11 @@ func xaAirRaChkInstDefsCon(defs any, uses any, ipos any, locMap any, mvMap any, 
 			uidx := nth(1, con)
 			if (numberp(uidx) && (uidx >= 0) && (uidx < xaListLen(uses))) {
 				uvid := xaAirRaOpndVid(nth(uidx, uses))
-				uloc := xaSbGetVal(uvid, locMap)
+				uloc := alGet(locMap, uvid)
 				if alEqual(dloc, uloc) {
 					return xaAirRaChkInstDefsCon(alTail(defs), uses, ipos, locMap, mvMap, errs)
 				} else {
-					mv := xaSbGetVal([]any{ipos, dvid, alSym("tied-copy")}, mvMap)
+					mv := alGet(mvMap, []any{ipos, dvid, alSym("tied-copy")})
 					if ((!(mv == nil)) && alEqual(nth(3, mv), dloc) && alEqual(nth(4, mv), uloc)) {
 						return xaAirRaChkInstDefsCon(alTail(defs), uses, ipos, locMap, mvMap, errs)
 					} else {
@@ -5027,7 +5078,7 @@ func xaAirRaChkConstraintsBlks(blks any, ord any, blkSpans any, locMap any, mvMa
 	} else {
 		bid := alHead(ord)
 		blk := alVecRef(blks, bid)
-		bh := xaSbGetVal(bid, blkSpans)
+		bh := alGet(blkSpans, bid)
 		bstart := func() any { if (bh == nil) { return 0 }; return alHead(bh) }()
 		minsts := xaAirRaMblkMinsts(blk)
 		return xaAirRaChkConstraintsBlks(blks, alTail(ord), blkSpans, locMap, mvMap, xaAirRaChkConstraintsInsts(minsts, 0, alLen(minsts), bstart, locMap, mvMap, errs))
@@ -5051,7 +5102,7 @@ func xaAirRaChkAeMissing(expected any, scrubM any, aePos any, errs any) any {
 		return errs
 	} else {
 		loc := alHead(expected)
-		if (!(alTruthy(xaSbHasP(loc, scrubM)))) {
+		if (!(alHas(scrubM, loc))) {
 			return xaAirRaChkAeMissing(alTail(expected), scrubM, aePos, alCons(alCat("arena-exit scrub missing loc ", alCat(formatSexp(loc), alCat(" at pos ", alStr(aePos)))), errs))
 		} else {
 			return xaAirRaChkAeMissing(alTail(expected), scrubM, aePos, errs)
@@ -5065,7 +5116,7 @@ func xaAirRaChkAeLive(scrubLocs any, liveLocs any, aePos any, errs any) any {
 		return errs
 	} else {
 		loc := alHead(scrubLocs)
-		if alTruthy(xaSbHasP(loc, liveLocs)) {
+		if alHas(liveLocs, loc) {
 			return xaAirRaChkAeLive(alTail(scrubLocs), liveLocs, aePos, alCons(alCat("arena-exit scrub overwrites live loc ", alCat(formatSexp(loc), alCat(" at pos ", alStr(aePos)))), errs))
 		} else {
 			return xaAirRaChkAeLive(alTail(scrubLocs), liveLocs, aePos, errs)
@@ -5421,9 +5472,8 @@ func xaAirRaSimParcopyApply(movs any, env any) any {
 		m := alHead(movs)
 		dst := nth(1, m)
 		src := nth(2, m)
-		vh := xaSbGet(src, env)
-		val := func() any { if (vh == nil) { return src }; return alTail(vh) }()
-		return xaAirRaSimParcopyApply(alTail(movs), xaSbPut(dst, val, env))
+		val := func() any { if alHas(env, src) { return alGet(env, src) }; return src }()
+		return xaAirRaSimParcopyApply(alTail(movs), alPut(env, dst, val))
 	}
 }
 
@@ -5435,8 +5485,8 @@ func xaAirRaSimInitEnv(copies any, env any) any {
 		p := alHead(copies)
 		d := alHead(p)
 		s := alTail(p)
-		e1 := func() any { if (xaSbGet(d, env) == nil) { return xaSbPut(d, alCat("V_", formatSexp(d)), env) }; return env }()
-		e2 := func() any { if (xaSbGet(s, e1) == nil) { return xaSbPut(s, alCat("V_", formatSexp(s)), e1) }; return e1 }()
+		e1 := func() any { if alHas(env, d) { return env }; return alPut(env, d, alCat("V_", formatSexp(d))) }()
+		e2 := func() any { if alHas(e1, s) { return e1 }; return alPut(e1, s, alCat("V_", formatSexp(s))) }()
 		return xaAirRaSimInitEnv(alTail(copies), e2)
 	}
 }
@@ -5449,8 +5499,8 @@ func xaAirRaSimVerifyCopies(copies any, initEnv any, endEnv any) any {
 		p := alHead(copies)
 		d := alHead(p)
 		s := alTail(p)
-		want := alTail(xaSbGet(s, initEnv))
-		got := alTail(xaSbGet(d, endEnv))
+		want := alGet(initEnv, s)
+		got := alGet(endEnv, d)
 		if alEqual(want, got) {
 			return xaAirRaSimVerifyCopies(alTail(copies), initEnv, endEnv)
 		} else {
@@ -5530,9 +5580,9 @@ func xaAirRaBenchSuite() any {
 	acX64 := xaAirRaCheckResult(amfn, tx64, arX64)
 	arFast := xaAirRaAllocateFast(amfn, tx64)
 	acFast := xaAirRaCheckResult(amfn, tx64, arFast)
-	v2Loc := alTail(xaSbGet(2, xaAirRaResLocMap(arX64)))
-	v0Loc := alTail(xaSbGet(0, xaAirRaResLocMap(arX64)))
-	v1Loc := alTail(xaSbGet(1, xaAirRaResLocMap(arX64)))
+	v2Loc := alGet(xaAirRaResLocMap(arX64), 2)
+	v0Loc := alGet(xaAirRaResLocMap(arX64), 0)
+	v1Loc := alGet(xaAirRaResLocMap(arX64), 1)
 	ae0Scrubs := nth(1, nth(0, xaAirRaResScrubPlan(arX64)))
 	arenaNestedOk := alAnd(nth(0, acX64), func() any { return alAnd(nth(0, acFast), func() any { return alAnd(xaAirRaInListP(v2Loc, ae0Scrubs), func() any { return ((!(alTruthy(xaAirRaInListP(v0Loc, ae0Scrubs)))) && (!(alTruthy(xaAirRaInListP(v1Loc, ae0Scrubs))))) }) }) })
 	airCatch := "(func catch_test ((x val) (n i64)) -> (val)\n                       (attrs (effects alloc trap) (caps))\n                       (block entry ((x val) (n i64))\n                         (h.catch.enter (blk hblk))\n                         (= (sh i64) (l.shl (i 1) n))\n                         (= y (call.clo x sh))\n                         (h.catch.exit)\n                         (ret y))\n                       (block hblk () (attrs handler)\n                         (= r (h.cons x x))\n                         (ret r)))"
@@ -5545,18 +5595,18 @@ func xaAirRaBenchSuite() any {
 	ccX64 := xaAirRaCheckResult(mcX64, tx64, rcX64)
 	ccA64 := xaAirRaCheckResult(mcA64, ta64, rcA64)
 	ccFast := xaAirRaCheckResult(mcX64, tx64, rcFast)
-	catchOk := alAnd(nth(0, ccX64), func() any { return alAnd(nth(0, ccA64), func() any { return alAnd(nth(0, ccFast), func() any { return alAnd(xaAirRaResCountedP(rcX64), func() any { return alAnd((xaListLen(xaAirRaResSavedRoots(rcA64)) == 4), func() any { return alAnd((xaListLen(xaAirRaResSavedRawsave(rcA64)) == 3), func() any { return alAnd((xaListLen(xaAirRaResSavedFpsave(rcA64)) == 8), func() any { return xaAirRaGcSlotP(alTail(xaSbGet(0, xaAirRaResLocMap(rcX64)))) }) }) }) }) }) }) })
+	catchOk := alAnd(nth(0, ccX64), func() any { return alAnd(nth(0, ccA64), func() any { return alAnd(nth(0, ccFast), func() any { return alAnd(xaAirRaResCountedP(rcX64), func() any { return alAnd((xaListLen(xaAirRaResSavedRoots(rcA64)) == 4), func() any { return alAnd((xaListLen(xaAirRaResSavedRawsave(rcA64)) == 3), func() any { return alAnd((xaListLen(xaAirRaResSavedFpsave(rcA64)) == 8), func() any { return xaAirRaGcSlotP(alGet(xaAirRaResLocMap(rcX64), 0)) }) }) }) }) }) }) })
 	lvregs := xaAirListToVec([]any{xaAirRaMkVreg(0, "a", "val"), xaAirRaMkVreg(1, "b", "i64"), xaAirRaMkVreg(2, "c", "f64")})
 	linsts := xaAirListToVec([]any{xaAirRaMkMinst("h.cons", []any{xaAirRaMkUse(0, alSym("any"))}, []any{xaAirRaMkDef(0, alSym("any"))}, nil, 1), xaAirRaMkMinst("ret", []any{xaAirRaMkUse(0, alSym("any")), xaAirRaMkUse(1, alSym("any")), xaAirRaMkUse(2, alSym("fp"))}, nil, nil, 0)})
 	rawSpMfn := xaAirRaMkMfn("raw_across_sp", lvregs, xaAirListToVec([]any{xaAirRaMkMblk(0, "entry", nil, []any{0, 1, 2}, linsts, nil, nil)}), true, nil, nil)
 	rspX64 := xaAirRaAllocate(rawSpMfn, tx64)
 	rspA64 := xaAirRaAllocate(rawSpMfn, ta64)
-	rawSpOk := alAnd(nth(0, xaAirRaCheckResult(rawSpMfn, tx64, rspX64)), func() any { return alAnd(nth(0, xaAirRaCheckResult(rawSpMfn, ta64, rspA64)), func() any { return alAnd(xaAirRaRawSlotP(alTail(xaSbGet(1, xaAirRaResLocMap(rspX64)))), func() any { return xaAirRaRawSlotP(alTail(xaSbGet(2, xaAirRaResLocMap(rspX64)))) }) }) })
+	rawSpOk := alAnd(nth(0, xaAirRaCheckResult(rawSpMfn, tx64, rspX64)), func() any { return alAnd(nth(0, xaAirRaCheckResult(rawSpMfn, ta64, rspA64)), func() any { return alAnd(xaAirRaRawSlotP(alGet(xaAirRaResLocMap(rspX64), 1)), func() any { return xaAirRaRawSlotP(alGet(xaAirRaResLocMap(rspX64), 2)) }) }) })
 	unrMfn := xaAirRaMkMfn("unreach", xaAirListToVec([]any{xaAirRaMkVreg(0, "v0", "val")}), xaAirListToVec([]any{xaAirRaMkMblk(0, "entry", nil, []any{0}, []any{xaAirRaMkMinst("jump", nil, nil, nil, 0)}, []any{2}, nil), xaAirRaMkMblk(1, "dead", nil, nil, []any{xaAirRaMkMinst("ret", nil, nil, nil, 0)}, nil, nil), xaAirRaMkMblk(2, "exit", nil, nil, []any{xaAirRaMkMinst("ret", []any{xaAirRaMkUse(0, alSym("any"))}, nil, nil, 0)}, nil, nil)}), nil, nil, nil)
 	unrOrd := xaAirRaRpoOrder(unrMfn)
 	rpoOk := alEqual(unrOrd, []any{0, 2, 1})
 	rX64 := xaAirRaAllocate(mfnX64, tx64)
-	badLm := xaSbPut(1, "rax", xaAirRaResLocMap(rX64))
+	badLm := alPut(xaAirRaResLocMap(rX64), 1, "rax")
 	badRes := []any{alSym("ra-result"), alSym("full"), "x86-64", badLm, xaAirRaResLocVec(rX64), true, xaAirRaResNGcSlots(rX64), xaAirRaResSavedRoots(rX64), nil, nil, xaAirRaResRawBytes(rX64), xaAirRaResTotalFrameBytes(rX64), xaAirRaResScrubPlan(rX64), xaAirRaResParcopies(rX64), xaAirRaResMoves(rX64), xaAirRaResOrder(rX64), xaAirRaResIvinfo(rX64)}
 	negChk := xaAirRaCheckResult(mfnX64, tx64, badRes)
 	airAlloca := "(func alloca_test ((n i64)) -> (i64)\n                        (attrs (effects sync) (caps))\n                        (block entry ((n i64))\n                          (= (b0 ptr) (l.alloca (i 24)))\n                          (= (b1 ptr) (l.alloca (i 8)))\n                          (= (a0 i64) (l.ptr.to.i64 b0))\n                          (l.icache.flush a0 n)\n                          (ret a0)))"
@@ -5568,7 +5618,7 @@ func xaAirRaBenchSuite() any {
 	maA64 := xaAirRaFromAirFn(afAlloca, ta64)
 	baX64 := xaAirRaBenchRun(maX64, tx64)
 	baA64 := xaAirRaBenchRun(maA64, ta64)
-	allocaOk := alAnd((alTot == 48), func() any { return alAnd(alEqual(xaSbGet("b0", alM), alCons(true, 0)), func() any { return alAnd(alEqual(xaSbGet("b1", alM), alCons(true, 32)), func() any { return alAnd(nth(0, baX64), func() any { return alAnd(nth(1, baX64), func() any { return alAnd(nth(0, baA64), func() any { return nth(1, baA64) }) }) }) }) }) })
+	allocaOk := alAnd((alTot == 48), func() any { return alAnd(alHas(alM, "b0"), func() any { return alAnd((alGet(alM, "b0") == 0), func() any { return alAnd(alHas(alM, "b1"), func() any { return alAnd((alGet(alM, "b1") == 32), func() any { return alAnd(nth(0, baX64), func() any { return alAnd(nth(1, baX64), func() any { return alAnd(nth(0, baA64), func() any { return nth(1, baA64) }) }) }) }) }) }) }) })
 	stress := xaAirRaGenStressMfn(100, 10)
 	bStressX64 := xaAirRaBenchRun(stress, tx64)
 	bStressA64 := xaAirRaBenchRun(stress, ta64)
@@ -5581,11 +5631,11 @@ func xaAirRaBenchSuite() any {
 	tcIvs := xaAirRaIvinfoIvs(xaAirRaResIvinfo(rtcX64))
 	tcOk := alAnd(nth(0, ctcX64), func() any { return (alEqual(tcOrd, []any{0, 2, 1}) && (xaAirRaIvinfoCalls(xaAirRaResIvinfo(rtcX64)) == nil) && (xaAirRaIvCrossesCall(nth(1, tcIvs)) == nil)) })
 	ngVregs := xaAirListToVec([]any{xaAirRaMkVreg(0, "a", "i64"), xaAirRaMkVreg(1, "b", "i64")})
-	ngInsts := xaAirListToVec([]any{xaAirRaMkMinst("call.rt", []any{xaAirRaMkUse(0, []any{alSym("fixed"), "rdi"})}, []any{xaAirRaMkDef(0, []any{alSym("fixed"), "rax"})}, xaAppendFast(xaAirRaTgtScratch(tx64), xaAirRaTgtFp(tx64)), 2), xaAirRaMkMinst("l.add", []any{xaAirRaMkUse(0, alSym("any")), xaAirRaMkUse(1, alSym("any"))}, []any{xaAirRaMkDef(0, alSym("any"))}, nil, 0), xaAirRaMkMinst("ret", []any{xaAirRaMkUse(0, []any{alSym("fixed"), "rax"})}, nil, nil, 0)})
+	ngInsts := xaAirListToVec([]any{xaAirRaMkMinst("call.rt", []any{xaAirRaMkUse(0, []any{alSym("fixed"), "rdi"})}, []any{xaAirRaMkDef(0, []any{alSym("fixed"), "rax"})}, xaAirRaTgtAllCaller(tx64), 2), xaAirRaMkMinst("l.add", []any{xaAirRaMkUse(0, alSym("any")), xaAirRaMkUse(1, alSym("any"))}, []any{xaAirRaMkDef(0, alSym("any"))}, nil, 0), xaAirRaMkMinst("ret", []any{xaAirRaMkUse(0, []any{alSym("fixed"), "rax"})}, nil, nil, 0)})
 	ngMfn := xaAirRaMkMfn("nogc_raw_root", ngVregs, xaAirListToVec([]any{xaAirRaMkMblk(0, "entry", nil, []any{0, 1}, ngInsts, nil, nil)}), nil, nil, nil)
 	rngX64 := xaAirRaAllocate(ngMfn, tx64)
 	cngX64 := xaAirRaCheckResult(ngMfn, tx64, rngX64)
-	locB := xaSbGetVal(1, xaAirRaResLocMap(rngX64))
+	locB := alGet(xaAirRaResLocMap(rngX64), 1)
 	badNgRes := []any{alSym("ra-result"), alSym("full"), "x86-64", xaAirRaResLocMap(rngX64), xaAirRaResLocVec(rngX64), true, 1, []any{alCons(0, locB)}, nil, nil, 0, 16, nil, nil, nil, xaAirRaResOrder(rngX64), xaAirRaResIvinfo(rngX64)}
 	negRawRoot := xaAirRaCheckResult(ngMfn, tx64, badNgRes)
 	rawRootOk := alAnd(nth(0, cngX64), func() any { return alAnd((!alTruthy(xaAirRaResCountedP(rngX64))), func() any { return alAnd(stringp(locB), func() any { return alAnd(xaAirRaTgtIsRootP(tx64, locB), func() any { return alAnd(xaAirRaInListP(locB, xaAirRaResSavedRoots(rngX64)), func() any { return (nth(0, negRawRoot) == nil) }) }) }) }) })
