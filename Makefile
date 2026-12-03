@@ -186,7 +186,7 @@ build/alien-link: tools/xa_xao_linker.aln $(COMPILER) | build
 	@$(call compile-native-tool,xa-compile-to-elf-packed)
 
 build/alien-eval: tools/xa_eval_ext.aln $(COMPILER) | build
-	@$(call compile-native-tool,xa-compile-to-elf-packed)
+	@$(call compile-native-tool,xa-compile-to-elf-eval)
 
 build/alien-air-eval: tools/xa_air_eval.aln $(COMPILER) | build
 	@$(call compile-native-tool,xa-compile-to-elf-packed)

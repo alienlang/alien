@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 617 fns, 0 structs | 22 effectful]
+# [Alien pure view (python) | 618 fns, 0 structs | 22 effectful]
 # effects: pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -7396,6 +7396,21 @@ def xan_vc_eval_match_clauses(cls, sv, sk, env, sts, cov_adts, genv, exp_k, acc_
     utd_adt_p = ((pairp(bk) and (al_eq(head(bk), sym("data")) or al_eq(head(bk), sym("struct")))) if al_truthy(xan_utd_p(sk)) else None)
     return xan_let_ok((_chk(xan_vc_prescan_match_utd(cls, bk, utd_adt_p, xan_ge_vmap(genv), xan_ge_smap(genv), {})))(), xan_let_ok((er((xan_vc_expand_adt_sts(sv, bk, sts, genv, None) if (pairp(bk) and al_eq(head(bk), sym("data"))) else cons(True, sts))))(), xan_vc_eval_match_clauses_loop(cls, sv, sk, env, er, cov_adts, genv, exp_k, acc_brs)))
 
+# Retype a matched-ADT branch returning a known constructor `vn` from `(data D s1..sn)` to `exp-k = (data D t1..tn)`
+# when `vn`'s instantiated field kinds are identical under both parameter lists (e.g. `(Err e)` / `(None)` short-circuit).
+def xan_vc_retype_ctor_brs(brs, exp_k, genv, acc):
+    if (brs is None):
+        return reverse(acc)
+    else:
+        b = head(brs)
+        rid = al_at(b, 0)
+        rk = al_at(b, 1)
+        st = al_at(b, 2)
+        bk = xan_strip_utd(rk)
+        ek = xan_strip_utd(exp_k)
+        b2 = ((lambda ci: (b if (ci is None) else (lambda vn: (lambda drec: (lambda vrec: (b if (vrec is None) else (lambda fspecs: (lambda tp_b: (lambda tp_e: (lambda fkb: (lambda fke: ([rid, (xan_utd_kind(ek) if al_truthy(xan_utd_p(rk)) else ek), st] if (al_truthy(head(fkb)) and al_truthy(head(fke)) and al_equal(tail(fkb), tail(fke))) else b))(xan_vc_field_kinds(fspecs, xan_ge_smap(genv), xan_ge_dmap(genv), tp_e, None)))(xan_vc_field_kinds(fspecs, xan_ge_smap(genv), xan_ge_dmap(genv), tp_b, None)))(xan_bind_tparams(al_at(drec, 0), tail(tail(ek)), {})))(xan_bind_tparams(al_at(drec, 0), tail(tail(bk)), {})))(tail(vrec))))((None if (drec is None) else assoc(vn, al_at(drec, 1)))))(xan_ge_dmap(genv).get(head(tail(bk)))))(head(ci))))(xan_vc_find_bound_ctor(rid, st)) if (pairp(bk) and al_eq(head(bk), sym("data")) and pairp(ek) and al_eq(head(ek), sym("data")) and al_eq(head(tail(bk)), head(tail(ek))) and (not al_equal(bk, ek))) else b)
+        return xan_vc_retype_ctor_brs(tail(brs), exp_k, genv, cons(b2, acc))
+
 # Walk match clauses, evaluating :when guards and bodies on matched states and failing on reachable fallthrough.
 def xan_vc_eval_match_clauses_loop(cls, sv, sk, env, sts, cov_adts, genv, exp_k, acc_brs):
     if (sts is None):
@@ -7411,7 +7426,7 @@ def xan_vc_eval_match_clauses_loop(cls, sv, sk, env, sts, cov_adts, genv, exp_k,
             hasg = al_at(sr, 2)
             guard = al_at(sr, 3)
             body = al_at(sr, 4)
-            return xan_let_ok((mr(xan_vc_match_arm_sts(pat, sv, sk, env, sts, genv, True, None, None)))(), (lambda m_ests: (lambda f_sts: xan_let_ok((gr((xan_vc_eval_guard_ests(guard, m_ests, genv, None, None) if al_truthy(hasg) else cons(True, cons(m_ests, None)))))(), (lambda run_ests: (lambda gfail_sts: xan_let_ok((br(xan_vc_eval_over_ests(body, run_ests, genv, exp_k, None)))(), (lambda next_sts: (lambda cv: (lambda ncov: xan_vc_eval_match_clauses_loop(tail(cls), sv, sk, env, next_sts, ncov, genv, exp_k, xan_rev_append(br, acc_brs)))((cov_adts if (cv is None) else map_put(cov_adts, cv, True))))((None if al_truthy(hasg) else xan_pat_top_ctor_covered(pat, xan_ge_vmap(genv)))))(xan_append_fast(f_sts, gfail_sts))))(tail(gr)))(head(gr))))(al_at(mr, 1)))(al_at(mr, 0)))
+            return xan_let_ok((mr(xan_vc_match_arm_sts(pat, sv, sk, env, sts, genv, True, None, None)))(), (lambda m_ests: (lambda f_sts: xan_let_ok((gr((xan_vc_eval_guard_ests(guard, m_ests, genv, None, None) if al_truthy(hasg) else cons(True, cons(m_ests, None)))))(), (lambda run_ests: (lambda gfail_sts: xan_let_ok((br0(xan_vc_eval_over_ests(body, run_ests, genv, exp_k, None)))(), (lambda br: (lambda next_sts: (lambda cv: (lambda ncov: xan_vc_eval_match_clauses_loop(tail(cls), sv, sk, env, next_sts, ncov, genv, exp_k, xan_rev_append(br, acc_brs)))((cov_adts if (cv is None) else map_put(cov_adts, cv, True))))((None if al_truthy(hasg) else xan_pat_top_ctor_covered(pat, xan_ge_vmap(genv)))))(xan_append_fast(f_sts, gfail_sts)))((br0 if (exp_k is None) else xan_vc_retype_ctor_brs(br0, exp_k, genv, None)))))(tail(gr)))(head(gr))))(al_at(mr, 1)))(al_at(mr, 0)))
 
 # Match a single clause's top-level pattern against every currently surviving fallthrough state.
 def xan_vc_match_arm_sts(pat, sv, sk, env, sts, genv, is_top, macc, facc):

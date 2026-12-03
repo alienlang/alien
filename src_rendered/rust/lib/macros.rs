@@ -149,7 +149,7 @@ pub mod macros {
             let rsym = string_to_symbol(concat(rgs.to_string(), concat("_", idx.to_string())));
             let vsym = string_to_symbol(concat(vgs.to_string(), concat("_", idx.to_string())));
             let rest = expand_let_ok(tail(bnds), body, rgs, vgs, (idx + 1));
-            vec![sym("let"), vec![vec![rsym, expr]], vec![sym("if"), vec![sym("match"), rsym, vec![vec![sym("or"), vec![sym("cons"), vec![sym("quote"), sym("err")], sym("_")], vec![sym("cons"), None, sym("_")], vec![sym("vec"), vec![sym("quote"), sym("err")], sym("_")]], vec![sym("quote"), true]], vec![sym("_"), None]], rsym, vec![sym("let"), vec![vec![var, vec![sym("match"), rsym, vec![vec![sym("cons"), vec![sym("quote"), sym("ok")], vsym], vsym], vec![vec![sym("cons"), true, vsym], vsym], vec![vec![sym("vec"), vec![sym("quote"), sym("ok")], vsym], vsym], vec![sym("_"), vec![sym("error"), "let-ok: expected ok/err result"]]]]], rest]]]
+            vec![sym("let"), vec![vec![rsym, expr]], vec![sym("if"), vec![sym("match"), rsym, vec![vec![sym("or"), vec![sym("cons"), vec![sym("quote"), sym("err")], sym("_")], vec![sym("cons"), None, sym("_")], vec![sym("vec"), vec![sym("quote"), sym("err")], sym("_")]], vec![sym("quote"), true]], vec![sym("_"), None]], rsym, vec![sym("let"), vec![vec![var, vec![sym("match"), rsym, vec![vec![sym("cons"), vec![sym("quote"), sym("ok")], vsym], vsym], vec![vec![sym("cons"), true, vsym], vsym], vec![vec![sym("vec"), vec![sym("quote"), sym("ok")], vsym], vsym], vec![sym("_"), quasiquote(panic!("{}", "let-ok: expected ok/err result"))]]]], rest]]]
         }
     }
 
@@ -279,9 +279,9 @@ pub mod macros {
         }
     }
 
-    /// Expands let-result into nested hygienic match forms that short-circuit and re-wrap Err values.
+    /// Expands let-result into nested hygienic match forms that short-circuit Err values without re-invoking err-ctor.
     // local
-    fn expand_let_result(bnds: Val, body: Val, rgs: Val, egs: Val, idx: Val, ok_ctor: Val, err_ctor: Val) -> Val {
+    fn expand_let_result(bnds: Val, body: Val, rgs: Val, idx: Val, ok_ctor: Val, err_ctor: Val) -> Val {
         if bnds.is_none() {
             seq_body(body)
         } else {
@@ -289,13 +289,12 @@ pub mod macros {
             let var = head(b);
             let expr = nth(1, b);
             let rsym = string_to_symbol(concat(rgs.to_string(), concat("_", idx.to_string())));
-            let esym = string_to_symbol(concat(egs.to_string(), concat("_", idx.to_string())));
-            let rest = expand_let_result(tail(bnds), body, rgs, egs, (idx + 1), ok_ctor, err_ctor);
-            vec![sym("let"), vec![vec![rsym, expr]], vec![sym("match"), rsym, vec![vec![err_ctor, esym], vec![err_ctor, esym]], vec![vec![ok_ctor, var], rest]]]
+            let rest = expand_let_result(tail(bnds), body, rgs, (idx + 1), ok_ctor, err_ctor);
+            vec![sym("let"), vec![vec![rsym, expr]], vec![sym("match"), rsym, vec![vec![err_ctor, sym("_")], rsym], vec![vec![ok_ctor, var], rest]]]
         }
     }
 
-    /// Expands let-some into nested hygienic match forms that short-circuit and re-emit None.
+    /// Expands let-some into nested hygienic match forms that short-circuit None values without re-invoking none-ctor.
     // local
     fn expand_let_some(bnds: Val, body: Val, ogs: Val, idx: Val, some_ctor: Val, none_ctor: Val) -> Val {
         if bnds.is_none() {
@@ -306,7 +305,7 @@ pub mod macros {
             let expr = nth(1, b);
             let osym = string_to_symbol(concat(ogs.to_string(), concat("_", idx.to_string())));
             let rest = expand_let_some(tail(bnds), body, ogs, (idx + 1), some_ctor, none_ctor);
-            vec![sym("let"), vec![vec![osym, expr]], vec![sym("match"), osym, vec![vec![none_ctor], vec![none_ctor]], vec![vec![some_ctor, var], rest]]]
+            vec![sym("let"), vec![vec![osym, expr]], vec![sym("match"), osym, vec![vec![none_ctor], osym], vec![vec![some_ctor, var], rest]]]
         }
     }
 
@@ -399,21 +398,17 @@ pub mod macros {
         }
     }
 
-    /// Right-folds do-with bindings into nested bind calls with fresh hygienic gensyms for '_' discards.
+    /// Right-folds do-with bindings into nested direct bind calls with fresh hygienic gensyms for '_' discards.
     // local
-    fn expand_do_with(bf: Val, dir: Val, bnds: Val, body: Val, dgs: Val, idx: Val) -> Val {
+    fn expand_do_with(bf: Val, bnds: Val, body: Val, dgs: Val, idx: Val) -> Val {
         if bnds.is_none() {
             seq_body(body)
         } else {
             let b = head(bnds);
             let var = head(b);
             let p = (if (var.to_string() == "_") { string_to_symbol(concat(dgs.to_string(), concat("_", idx.to_string()))) } else { var });
-            let k = vec![sym("lambda"), vec![p], expand_do_with(bf, dir, tail(bnds), body, dgs, (idx + 1))];
-            if al_truthy(dir) {
-                vec![bf, nth(1, b), k]
-            } else {
-                vec![sym("funcall"), bf, nth(1, b), k]
-            }
+            let k = vec![sym("lambda"), vec![p], expand_do_with(bf, tail(bnds), body, dgs, (idx + 1))];
+            vec![bf, nth(1, b), k]
         }
     }
 
@@ -534,7 +529,7 @@ pub mod macros {
     /// or accepts an explicit leading (OkCtor ErrCtor) pair for custom or module-local Result types.
     defmacro(let_result, arg1(_rest, rest), {
         let p = parse_adt_let(arg1, rest, "result/Ok", "result/Err", "let-result");
-        expand_let_result(nth(2, p), nth(3, p), quasiquote(r_), quasiquote(e_), 0, nth(0, p), nth(1, p))
+        expand_let_result(nth(2, p), nth(3, p), quasiquote(r_), 0, nth(0, p), nth(1, p))
     });
 
     /// Short-circuiting sequential binder over Option ADTs; defaults to result/Some and result/None,
@@ -567,10 +562,10 @@ pub mod macros {
         if bindings.is_none() {
             vec![sym("let"), vec![vec![quasiquote(bf_), bind_fn]], seq_body(body)]
         } else if (symbolp(bind_fn) && (do_with_shadowed_p(string_downcase(bind_fn.to_string()), bindings)).is_none()) {
-            expand_do_with(bind_fn, true, bindings, body, quasiquote(d_), 0)
+            expand_do_with(bind_fn, bindings, body, quasiquote(d_), 0)
         } else {
             let bfsym = quasiquote(bf_);
-            vec![sym("let"), vec![vec![bfsym, bind_fn]], expand_do_with(bfsym, None, bindings, body, quasiquote(d_), 0)]
+            vec![sym("let"), vec![vec![bfsym, bind_fn]], expand_do_with(bfsym, bindings, body, quasiquote(d_), 0)]
         }
     } }) }) }) }));
 

@@ -6751,6 +6751,73 @@
             ((and (fx> (map-len marks) 0) (xal-pat-hits-marked-wild-p pat tenv marks)) t)
             (t (xal-match-has-unsafe-nested-catchall-p (cdr clauses) tenv (xal-pat-mark-nested-ctors pat tenv marks)))))))))
 
+;; Resolve each constructor field type list under `tp-env` for eta-retyping compatibility checks.
+(def xal-eta-field-kinds (ftypes tp-env tenv acc)
+  (if (null ftypes)
+    (cons t (reverse acc))
+    (let ((fk (xal-field-type-kind-in (car ftypes) tp-env (xal-tenv-smap tenv) (xal-tenv-dmap tenv))))
+      (if (null fk)
+        (cons nil nil)
+        (xal-eta-field-kinds (cdr ftypes) tp-env tenv (cons fk acc))))))
+
+;; Check that every constructor sub-pattern is `_` or a variable symbol (no nested constructors/literals), returning
+;; Lean binder identifiers (generating `__xal_rc<idx>` for `_`).
+(def xal-eta-flat-binders (args idx vmap acc)
+  (if (null args)
+    (cons t (reverse acc))
+    (let ((a (car args)))
+      (cond
+        ((eq a '_)
+         (xal-eta-flat-binders (cdr args) (fx+ idx 1) vmap (cons (cat "__xal_rc" (str idx)) acc)))
+        ((and (symbolp a) (not (null a)) (not (eq a t)) (not (eq a 'else))
+              (not (and (not (null vmap)) (has vmap a) (null (at (get vmap a) 2)))))
+         (xal-eta-flat-binders (cdr args) (fx+ idx 1) vmap (cons (xal-lean-var a) acc)))
+        (t (cons nil nil))))))
+
+;; When a type-changing ADT match arm `((C p1..pk) scrut)` returns the scrutinee directly (e.g. hygienic `let-result`
+;; / `let-some`) and `C`'s field types are identical under both `bk` and `ret-k`, emit the eta-equivalent Lean
+;; constructor arm `(cons pstr bstr)` (`| .C b0.. => (D.C b0.. : D T1..Tn)`) so Lean 4 typechecks the retyping.
+(def xal-typed-match-ctor-eta (pat body scrut-str bk ret-k tenv)
+  (if (not (and (pairp bk) (xaln-tag-p bk 'data)
+                (pairp ret-k) (xaln-tag-p ret-k 'data)
+                (eq (cadr bk) (cadr ret-k))
+                (not (equal bk ret-k))
+                (pairp body) (null (cdr body)) (symbolp (car body))
+                (equal (xal-lean-var (car body)) scrut-str)))
+    nil
+    (let* ((vmap (xal-tenv-vmap tenv))
+           (hd (cond
+                 ((and (pairp pat) (xal-proper-list-p pat) (symbolp (car pat))) (car pat))
+                 ((and (symbolp pat) (not (null pat))) pat)
+                 (t nil)))
+           (args (if (pairp pat) (cdr pat) nil)))
+      (if (or (null hd) (null vmap) (not (has vmap hd)))
+        nil
+        (let* ((vi (get vmap hd))
+               (tname (at vi 0))
+               (vname (at vi 1))
+               (fields (at vi 2))
+               (ftypes (at vi 3))
+               (tps (at vi 4)))
+          (if (not (and (eq tname (cadr bk))
+                        (fx= (xal-proper-list-len args) (xal-proper-list-len fields))))
+            nil
+            (let* ((tp-b (xal-make-tp-env tps (xal-kind-targs bk) (map)))
+                   (tp-r (xal-make-tp-env tps (xal-kind-targs ret-k) (map)))
+                   (fkb (xal-eta-field-kinds ftypes tp-b tenv nil))
+                   (fkr (xal-eta-field-kinds ftypes tp-r tenv nil))
+                   (bnds (xal-eta-flat-binders args 0 vmap nil)))
+              (if (not (and (car fkb) (car fkr) (equal (cdr fkb) (cdr fkr)) (car bnds)))
+                nil
+                (let* ((vn (xal-lean-variant-ident vname))
+                       (tn (xal-lean-type-ident tname))
+                       (cname (cat tn "." vn))
+                       (bs (cdr bnds))
+                       (pstr (if (null bs) (cat "." vn) (cat "." vn " " (xal-join bs " "))))
+                       (app (if (null bs) cname (cat cname " " (xal-join bs " "))))
+                       (bstr (cat "(" app " : " (xal-kind-lean-type ret-k) ")")))
+                  (cons pstr bstr))))))))))
+
 ;; Lowers typed `match` arms (including `:when` guards and `or` patterns) into exhaustive Lean `match` clauses.
 (def xal-typed-match-clauses-with (clauses scrut-str sk vt tsigs tenv ret-k acc seen-ctors seen-ung cov-wild syn-ctors syn-wild)
   (let ((bk (xal-strip-utd sk)))
@@ -6788,12 +6855,16 @@
                          (vt1 (at pinfo 1))
                          (irref (if is-or-t-else nil (xal-pat-irrefutable-p pat tenv))))
                     (if (null hasg)
-                      (let* ((br (xal-typed-progn body vt1 tsigs tenv ret-k))
+                      (let* ((eta (xal-typed-match-ctor-eta pat body scrut-str bk ret-k tenv))
+                             (pstr-use (if (null eta) pstr (car eta)))
+                             (br (if (null eta)
+                                   (xal-typed-progn body vt1 tsigs tenv ret-k)
+                                   (cons ret-k (cdr eta))))
                              (jk (cond ((null br) nil) ((null ret-k) (car br)) (t (xal-kind-join ret-k (car br))))))
                         (if (null jk)
                           (cons nil nil)
                           (let* ((rk jk)
-                                 (arm (cat "| " pstr " => " (cdr br)))
+                                 (arm (cat "| " pstr-use " => " (cdr br)))
                                  (is-wild-cov (or irref (and (not from-or) (eq pat t) (pairp bk) (eq (car bk) 'data))))
                                  (cv
                                    (cond

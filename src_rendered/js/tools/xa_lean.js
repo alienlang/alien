@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 791 fns, 0 structs | 58 effectful]
+// [Alien pure view (js) | 794 fns, 0 structs | 58 effectful]
 // effects: sys-exec=6, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -8734,6 +8734,85 @@ function xalMatchHasUnsafeNestedCatchallP(clauses, tenv, marks) {
   }
 }
 
+/** Resolve each constructor field type list under `tp-env` for eta-retyping compatibility checks. */
+function xalEtaFieldKinds(ftypes, tpEnv, tenv, acc) {
+  if ((ftypes === null)) {
+    return cons(true, reverse(acc));
+  } else {
+    const fk = xalFieldTypeKindIn(head(ftypes), tpEnv, xalTenvSmap(tenv), xalTenvDmap(tenv));
+    if ((fk === null)) {
+      return cons(null, null);
+    } else {
+      return xalEtaFieldKinds(tail(ftypes), tpEnv, tenv, cons(fk, acc));
+    }
+  }
+}
+
+/**
+ * Check that every constructor sub-pattern is `_` or a variable symbol (no nested constructors/literals), returning
+ * Lean binder identifiers (generating `__xal_rc<idx>` for `_`).
+ */
+function xalEtaFlatBinders(args, idx, vmap, acc) {
+  if ((args === null)) {
+    return cons(true, reverse(acc));
+  } else {
+    const a = head(args);
+    if (al_eq(a, sym("_"))) {
+      return xalEtaFlatBinders(tail(args), al_wrap((idx + 1n)), vmap, cons(("__xal_rc" + String(idx)), acc));
+    } else if ((symbolp(a) && (!(a === null)) && (!(al_eq(a, true))) && (!(al_eq(a, sym("else")))) && (!((!(vmap === null)) && vmap.has(a) && (al_at(vmap.get(a), 2n) === null))))) {
+      return xalEtaFlatBinders(tail(args), al_wrap((idx + 1n)), vmap, cons(xalLeanVar(a), acc));
+    } else {
+      return cons(null, null);
+    }
+  }
+}
+
+/**
+ * When a type-changing ADT match arm `((C p1..pk) scrut)` returns the scrutinee directly (e.g. hygienic `let-result`
+ * / `let-some`) and `C`'s field types are identical under both `bk` and `ret-k`, emit the eta-equivalent Lean
+ * constructor arm `(cons pstr bstr)` (`| .C b0.. => (D.C b0.. : D T1..Tn)`) so Lean 4 typechecks the retyping.
+ */
+function xalTypedMatchCtorEta(pat, body, scrutStr, bk, retK, tenv) {
+  if ((!(pairp(bk) && al_truthy(xalnTagP(bk, sym("data"))) && pairp(retK) && al_truthy(xalnTagP(retK, sym("data"))) && al_eq(head(tail(bk)), head(tail(retK))) && (!(al_equal(bk, retK))) && pairp(body) && (tail(body) === null) && symbolp(head(body)) && al_equal(xalLeanVar(head(body)), scrutStr)))) {
+    return null;
+  } else {
+    const vmap = xalTenvVmap(tenv);
+    const hd = ((pairp(pat) && al_truthy(xalProperListP(pat)) && symbolp(head(pat))) ? head(pat) : ((symbolp(pat) && (!(pat === null))) ? pat : null));
+    const args = (pairp(pat) ? tail(pat) : null);
+    if (((hd === null) || (vmap === null) || (!vmap.has(hd)))) {
+      return null;
+    } else {
+      const vi = vmap.get(hd);
+      const tname = al_at(vi, 0n);
+      const vname = al_at(vi, 1n);
+      const fields = al_at(vi, 2n);
+      const ftypes = al_at(vi, 3n);
+      const tps = al_at(vi, 4n);
+      if ((!(al_eq(tname, head(tail(bk))) && (xalProperListLen(args) === xalProperListLen(fields))))) {
+        return null;
+      } else {
+        const tpB = xalMakeTpEnv(tps, xalKindTargs(bk), new Map());
+        const tpR = xalMakeTpEnv(tps, xalKindTargs(retK), new Map());
+        const fkb = xalEtaFieldKinds(ftypes, tpB, tenv, null);
+        const fkr = xalEtaFieldKinds(ftypes, tpR, tenv, null);
+        const bnds = xalEtaFlatBinders(args, 0n, vmap, null);
+        if ((!(al_truthy(head(fkb)) && al_truthy(head(fkr)) && al_equal(tail(fkb), tail(fkr)) && al_truthy(head(bnds))))) {
+          return null;
+        } else {
+          const vn = xalLeanVariantIdent(vname);
+          const tn = xalLeanTypeIdent(tname);
+          const cname = (tn + "." + vn);
+          const bs = tail(bnds);
+          const pstr = ((bs === null) ? ("." + vn) : ("." + vn + " " + xalJoin(bs, " ")));
+          const app = ((bs === null) ? cname : (cname + " " + xalJoin(bs, " ")));
+          const bstr = ("(" + app + " : " + xalKindLeanType(retK) + ")");
+          return cons(pstr, bstr);
+        }
+      }
+    }
+  }
+}
+
 /** Lowers typed `match` arms (including `:when` guards and `or` patterns) into exhaustive Lean `match` clauses. */
 function xalTypedMatchClausesWith(clauses, scrutStr, sk, vt, tsigs, tenv, retK, acc, seenCtors, seenUng, covWild, synCtors, synWild) {
   const bk = xalStripUtd(sk);
@@ -8772,13 +8851,15 @@ function xalTypedMatchClausesWith(clauses, scrutStr, sk, vt, tsigs, tenv, retK, 
   const vt1 = al_at(pinfo, 1n);
   const irref = (al_truthy(isOrTElse) ? null : xalPatIrrefutableP(pat, tenv));
   if ((hasg === null)) {
-    const br = xalTypedProgn(body, vt1, tsigs, tenv, retK);
+    const eta = xalTypedMatchCtorEta(pat, body, scrutStr, bk, retK, tenv);
+    const pstrUse = ((eta === null) ? pstr : head(eta));
+    const br = ((eta === null) ? xalTypedProgn(body, vt1, tsigs, tenv, retK) : cons(retK, tail(eta)));
     const jk = ((br === null) ? null : ((retK === null) ? head(br) : xalKindJoin(retK, head(br))));
     if ((jk === null)) {
       return cons(null, null);
     } else {
       const rk = jk;
-      const arm = ("| " + pstr + " => " + tail(br));
+      const arm = ("| " + pstrUse + " => " + tail(br));
       const isWildCov = (al_truthy(irref) ? irref : (al_bool((!al_truthy(fromOr))) && (al_eq(pat, true) && (pairp(bk) && al_eq(head(bk), sym("data"))))));
       const cv = (al_eq(bk, sym("bool")) ? xalPatBoolLit(pat) : ((al_eq(pat, true) && pairp(bk) && al_eq(head(bk), sym("data"))) ? null : xalPatTopCtorCovered(pat, tenv)));
       const sc2 = ((cv === null) ? seenCtors : mapPut(seenCtors, cv, true));

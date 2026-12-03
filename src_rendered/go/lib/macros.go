@@ -243,7 +243,7 @@ func expandLetOk(bnds any, body any, rgs any, vgs any, idx any) any {
 		rsym := alSym(alCat(alStr(rgs), alCat("_", alStr(idx))))
 		vsym := alSym(alCat(alStr(vgs), alCat("_", alStr(idx))))
 		rest := expandLetOk(alTail(bnds), body, rgs, vgs, (idx + 1))
-		return []any{alSym("let"), []any{[]any{rsym, expr}}, []any{alSym("if"), []any{alSym("match"), rsym, []any{[]any{alSym("or"), []any{alSym("cons"), []any{alSym("quote"), alSym("err")}, alSym("_")}, []any{alSym("cons"), nil, alSym("_")}, []any{alSym("vec"), []any{alSym("quote"), alSym("err")}, alSym("_")}}, []any{alSym("quote"), true}}, []any{alSym("_"), nil}}, rsym, []any{alSym("let"), []any{[]any{var_, []any{alSym("match"), rsym, []any{[]any{alSym("cons"), []any{alSym("quote"), alSym("ok")}, vsym}, vsym}, []any{[]any{alSym("cons"), true, vsym}, vsym}, []any{[]any{alSym("vec"), []any{alSym("quote"), alSym("ok")}, vsym}, vsym}, []any{alSym("_"), []any{alSym("error"), "let-ok: expected ok/err result"}}}}}, rest}}}
+		return []any{alSym("let"), []any{[]any{rsym, expr}}, []any{alSym("if"), []any{alSym("match"), rsym, []any{[]any{alSym("or"), []any{alSym("cons"), []any{alSym("quote"), alSym("err")}, alSym("_")}, []any{alSym("cons"), nil, alSym("_")}, []any{alSym("vec"), []any{alSym("quote"), alSym("err")}, alSym("_")}}, []any{alSym("quote"), true}}, []any{alSym("_"), nil}}, rsym, []any{alSym("let"), []any{[]any{var_, []any{alSym("match"), rsym, []any{[]any{alSym("cons"), []any{alSym("quote"), alSym("ok")}, vsym}, vsym}, []any{[]any{alSym("cons"), true, vsym}, vsym}, []any{[]any{alSym("vec"), []any{alSym("quote"), alSym("ok")}, vsym}, vsym}, []any{alSym("_"), alQuasiquote(alList(alSym("error"), "let-ok: expected ok/err result"))}}}}, rest}}}
 	}
 }
 
@@ -373,9 +373,9 @@ func parseAdtLet(arg1 any, rest any, defC1 any, defC2 any, who any) any {
 	}
 }
 
-// Expands let-result into nested hygienic match forms that short-circuit and re-wrap Err values.
+// Expands let-result into nested hygienic match forms that short-circuit Err values without re-invoking err-ctor.
 // local
-func expandLetResult(bnds any, body any, rgs any, egs any, idx any, okCtor any, errCtor any) any {
+func expandLetResult(bnds any, body any, rgs any, idx any, okCtor any, errCtor any) any {
 	if (bnds == nil) {
 		return seqBody(body)
 	} else {
@@ -383,13 +383,12 @@ func expandLetResult(bnds any, body any, rgs any, egs any, idx any, okCtor any, 
 		var_ := alHead(b)
 		expr := nth(1, b)
 		rsym := alSym(alCat(alStr(rgs), alCat("_", alStr(idx))))
-		esym := alSym(alCat(alStr(egs), alCat("_", alStr(idx))))
-		rest := expandLetResult(alTail(bnds), body, rgs, egs, (idx + 1), okCtor, errCtor)
-		return []any{alSym("let"), []any{[]any{rsym, expr}}, []any{alSym("match"), rsym, []any{[]any{errCtor, esym}, []any{errCtor, esym}}, []any{[]any{okCtor, var_}, rest}}}
+		rest := expandLetResult(alTail(bnds), body, rgs, (idx + 1), okCtor, errCtor)
+		return []any{alSym("let"), []any{[]any{rsym, expr}}, []any{alSym("match"), rsym, []any{[]any{errCtor, alSym("_")}, rsym}, []any{[]any{okCtor, var_}, rest}}}
 	}
 }
 
-// Expands let-some into nested hygienic match forms that short-circuit and re-emit None.
+// Expands let-some into nested hygienic match forms that short-circuit None values without re-invoking none-ctor.
 // local
 func expandLetSome(bnds any, body any, ogs any, idx any, someCtor any, noneCtor any) any {
 	if (bnds == nil) {
@@ -400,7 +399,7 @@ func expandLetSome(bnds any, body any, ogs any, idx any, someCtor any, noneCtor 
 		expr := nth(1, b)
 		osym := alSym(alCat(alStr(ogs), alCat("_", alStr(idx))))
 		rest := expandLetSome(alTail(bnds), body, ogs, (idx + 1), someCtor, noneCtor)
-		return []any{alSym("let"), []any{[]any{osym, expr}}, []any{alSym("match"), osym, []any{[]any{noneCtor}, []any{noneCtor}}, []any{[]any{someCtor, var_}, rest}}}
+		return []any{alSym("let"), []any{[]any{osym, expr}}, []any{alSym("match"), osym, []any{[]any{noneCtor}, osym}, []any{[]any{someCtor, var_}, rest}}}
 	}
 }
 
@@ -493,21 +492,17 @@ func doWithShadowedP(bfLow any, bnds any) any {
 	}
 }
 
-// Right-folds do-with bindings into nested bind calls with fresh hygienic gensyms for '_' discards.
+// Right-folds do-with bindings into nested direct bind calls with fresh hygienic gensyms for '_' discards.
 // local
-func expandDoWith(bf any, dir any, bnds any, body any, dgs any, idx any) any {
+func expandDoWith(bf any, bnds any, body any, dgs any, idx any) any {
 	if (bnds == nil) {
 		return seqBody(body)
 	} else {
 		b := alHead(bnds)
 		var_ := alHead(b)
 		p := func() any { if alEqual(alStr(var_), "_") { return alSym(alCat(alStr(dgs), alCat("_", alStr(idx)))) }; return var_ }()
-		k := []any{alSym("lambda"), []any{p}, expandDoWith(bf, dir, alTail(bnds), body, dgs, (idx + 1))}
-		if alTruthy(dir) {
-			return []any{bf, nth(1, b), k}
-		} else {
-			return []any{alSym("funcall"), bf, nth(1, b), k}
-		}
+		k := []any{alSym("lambda"), []any{p}, expandDoWith(bf, alTail(bnds), body, dgs, (idx + 1))}
+		return []any{bf, nth(1, b), k}
 	}
 }
 
@@ -658,7 +653,7 @@ func andLetStar(bindings any, body ...any) any {
 // macro
 func letResult(arg1 any, rest ...any) any {
 	p := parseAdtLet(arg1, rest, "result/Ok", "result/Err", "let-result")
-	return expandLetResult(nth(2, p), nth(3, p), alQuasiquote(alSym("r#")), alQuasiquote(alSym("e#")), 0, nth(0, p), nth(1, p))
+	return expandLetResult(nth(2, p), nth(3, p), alQuasiquote(alSym("r#")), 0, nth(0, p), nth(1, p))
 }
 
 // Short-circuiting sequential binder over Option ADTs; defaults to result/Some and result/None,
@@ -709,10 +704,10 @@ func doWith(bindFn any, bindings any, body ...any) any {
 		if (bindings == nil) {
 			return []any{alSym("let"), []any{[]any{alQuasiquote(alSym("bf#")), bindFn}}, seqBody(body)}
 		} else if (symbolp(bindFn) && (doWithShadowedP(stringDowncase(alStr(bindFn)), bindings) == nil)) {
-			return expandDoWith(bindFn, true, bindings, body, alQuasiquote(alSym("d#")), 0)
+			return expandDoWith(bindFn, bindings, body, alQuasiquote(alSym("d#")), 0)
 		} else {
 			bfsym := alQuasiquote(alSym("bf#"))
-			return []any{alSym("let"), []any{[]any{bfsym, bindFn}}, expandDoWith(bfsym, nil, bindings, body, alQuasiquote(alSym("d#")), 0)}
+			return []any{alSym("let"), []any{[]any{bfsym, bindFn}}, expandDoWith(bfsym, bindings, body, alQuasiquote(alSym("d#")), 0)}
 		}
 	}
 }

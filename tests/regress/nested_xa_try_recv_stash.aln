@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k
+;; regress: modes=o1,o2,gc64k,eval
 ;; MergeRev-W1-Core H1: xa-try unwind must preserve actor selective-receive stash (TLS[65480]).
 (def worker1 ((parent pid)) (!actors !try)
   (let* ((r (xa-try (lambda ()

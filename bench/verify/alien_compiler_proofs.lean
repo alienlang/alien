@@ -1855,13 +1855,16 @@ theorem fitsI64OrU64B_iff (v : Int) : fitsI64OrU64B v = true ↔ fitsI64OrU64 v 
   simp [fitsI64OrU64B, fitsI64OrU64]
 
 /-- Exact raw x86-64 IR encoding check record emitted by `xa-dump-ir-lean` for every
-    lowered machine instruction in a compiled Alien program. -/
+    lowered machine instruction in a compiled Alien program. `memImm32` models the
+    store-immediate form `mov qword [base+disp32], imm32` (`REX.W C7 /0 id`, IR opcode 142
+    `mov-mi64`, encoded by `xa-enc-mov-mi64-raw`), whose imm32 the CPU sign-extends to 64 bits. -/
 inductive RawEncCheck where
   | movImm64   (dst : Nat) (imm : Int)
   | shiftImm   (op dst : Nat) (imm : Int)
   | aluImm32   (op dst : Nat) (imm : Int)
   | regReg     (op dst src : Nat)
   | regMem     (op reg base : Nat) (disp : Int)
+  | memImm32   (op base : Nat) (disp imm : Int)
   | sibOp      (op reg base idx scale : Nat) (disp : Int)
   | vexOp      (op dst src1 src2 : Nat)
   | vexImm     (op : Nat) (dst : Nat) (src : Nat) (imm : Nat)
@@ -1877,6 +1880,7 @@ inductive RawEncCheck where
   | .aluImm32 _ dst imm               => dst < 16 ∧ fitsI32 imm
   | .regReg _ dst src                 => dst < 16 ∧ src < 16
   | .regMem _ reg base disp           => reg < 16 ∧ base < 16 ∧ fitsI32 disp
+  | .memImm32 _ base disp imm         => base < 16 ∧ fitsI32 disp ∧ fitsI32 imm
   | .sibOp _ reg base idx scale disp  =>
       reg < 16 ∧ base < 16 ∧ idx < 16 ∧ idx ≠ 4 ∧ scale < 4 ∧ fitsI32 disp
   | .vexOp _ dst src1 src2            => dst < 16 ∧ src1 < 16 ∧ src2 < 16
@@ -1897,6 +1901,8 @@ inductive RawEncCheck where
       decide (dst < 16) && decide (src < 16)
   | .regMem _ reg base disp =>
       decide (reg < 16) && decide (base < 16) && fitsI32B disp
+  | .memImm32 _ base disp imm =>
+      decide (base < 16) && fitsI32B disp && fitsI32B imm
   | .sibOp _ reg base idx scale disp =>
       decide (reg < 16) && decide (base < 16) && decide (idx < 16) &&
       decide (idx ≠ 4) && decide (scale < 4) && fitsI32B disp
@@ -1928,7 +1934,8 @@ theorem rawEncBoundsOKB_iff (c : RawEncCheck) :
 
 /-- Soundness of `verifyRawIRStream`: whenever `verifyRawIRStream cs = true`, EVERY raw IR
     instruction in the dumped live stream satisfies x86-64 register, 64-bit immediate, shift-count,
-    SIB `idx ≠ rsp`, scale `< 4`, VEX imm8 `< 256`, `rel32`/`rel8` bounds, and valid-opcode checks! -/
+    SIB `idx ≠ rsp`, scale `< 4`, VEX imm8 `< 256`, store-immediate disp32/imm32, `rel32`/`rel8`
+    bounds, and valid-opcode checks! -/
 theorem verifyRawIRStream_sound (cs : List RawEncCheck)
     (h : verifyRawIRStream cs = true) :
     allRawEncBoundsOK cs := by
@@ -1937,6 +1944,58 @@ theorem verifyRawIRStream_sound (cs : List RawEncCheck)
   | cons c rest ih =>
       simp only [verifyRawIRStream, Bool.and_eq_true] at h
       exact ⟨(rawEncBoundsOKB_iff c).mp h.1, ih h.2⟩
+
+/-- Membership projection of the whole-stream invariant: every record of a stream satisfying
+    `allRawEncBoundsOK` individually satisfies `rawEncBoundsOK`. -/
+theorem allRawEncBoundsOK_mem {cs : List RawEncCheck} {c : RawEncCheck}
+    (h : allRawEncBoundsOK cs) (hc : c ∈ cs) : rawEncBoundsOK c := by
+  induction cs with
+  | nil => cases hc
+  | cons d rest ih =>
+      simp only [allRawEncBoundsOK] at h
+      rcases List.mem_cons.mp hc with heq | hrest
+      · rw [heq]; exact h.1
+      · exact ih h.2 hrest
+
+/-- Exact acceptance condition of the opcode-142 `mov-mi64` record: a single `.memImm32`
+    check passes iff its base is a GPR (`< 16`) and both its displacement and its
+    sign-extended immediate fit in signed 32 bits (the same three range checks that
+    `xa-enc-mov-mi64-raw` performs via `xa-chk-reg16`, the memory tail, and `xa-chk-i32`). -/
+theorem memImm32_accept_iff (op base : Nat) (disp imm : Int) :
+    verifyRawIRStream [.memImm32 op base disp imm] = true ↔
+      base < 16 ∧ fitsI32 disp ∧ fitsI32 imm := by
+  have h := rawEncBoundsOKB_iff (.memImm32 op base disp imm)
+  simp only [verifyRawIRStream, Bool.and_true]
+  exact h
+
+/-- Stream-level soundness of every accepted store-immediate record: in ANY stream accepted by
+    `verifyRawIRStream` (in particular the live `-O2` dynamic GC slot-count stores
+    `mov qword [rbp-8], count` and slot nil fills `mov qword [rbp-16-8i], 7` that
+    `xa-gcd-rewrite` / `xa-rt-pro-dyn` emit), each `.memImm32` names a valid GPR base and its
+    disp32 and imm32 fields survive the little-endian two's-complement encoding exactly, so the
+    CPU's sign extension of the imm32 stores precisely `imm` at precisely `base + disp`. -/
+theorem verifyRawIRStream_memImm32_exact (cs : List RawEncCheck)
+    (h : verifyRawIRStream cs = true) (op base : Nat) (disp imm : Int)
+    (hmem : RawEncCheck.memImm32 op base disp imm ∈ cs) :
+    base < 16 ∧ decodeI32 (encodeI32 disp) = disp ∧ decodeI32 (encodeI32 imm) = imm := by
+  have hb : base < 16 ∧ fitsI32 disp ∧ fitsI32 imm :=
+    allRawEncBoundsOK_mem (verifyRawIRStream_sound cs h) hmem
+  exact ⟨hb.1, decodeI32_encodeI32 disp hb.2.1, decodeI32_encodeI32 imm hb.2.2⟩
+
+/-- The signed imm32 bound of `.memImm32` is tight: the first value above it, `2^31`, would be
+    stored by the CPU's sign extension as `-2^31`, so accepting it would silently corrupt the qword. -/
+theorem memImm32_imm_bound_tight :
+    decodeI32 (encodeI32 2147483648) = -2147483648 ∧
+    verifyRawIRStream [.memImm32 142 5 (-8) 2147483648] = false := by
+  decide
+
+/-- Completeness witness for the dynamic `-O2` GC slot-count pass (`xa-gcd-run` declines frames
+    with more than 50 GC slots): every count store `mov qword [rbp-8], n` with `n ≤ 50` and
+    every slot nil fill `mov qword [rbp-16-8i], 7` with `i < 50` passes `verifyRawIRStream`. -/
+theorem gcd_frame_stores_accepted :
+    (∀ n : Fin 51, verifyRawIRStream [.memImm32 142 5 (-8) (n.val : Int)] = true) ∧
+    (∀ i : Fin 50, verifyRawIRStream [.memImm32 142 5 (-16 - 8 * (i.val : Int)) 7] = true) := by
+  decide
 
 /-- Any out-of-range short relative branch (`rel8 ∉ [-128, 127]`) is unconditionally rejected. -/
 theorem branchRel8_oob_rejected (op : Nat) (rel : Int)
@@ -1955,8 +2014,9 @@ theorem invalidOp_rejected (op : Nat) :
   ⟨rfl, id⟩
 
 /-- Negative rejection certification: `verifyRawIRStream` strictly rejects invalid GPR/YMM indices,
-    out-of-range 64-bit immediates, shift counts, `i32`/`rel32`/`rel8` overflows, VEX `imm8 ≥ 256`,
-    SIB `idx = rsp (4)`, invalid SIB scales, and unknown opcodes. -/
+    out-of-range 64-bit immediates, shift counts, `i32`/`rel32`/`rel8` overflows, store-immediate
+    bases `≥ 16` and disp32/imm32 overflows, VEX `imm8 ≥ 256`, SIB `idx = rsp (4)`, invalid SIB
+    scales, and unknown opcodes. -/
 theorem verifyRawIRStream_rejects_bad :
     verifyRawIRStream [.movImm64 16 0] = false ∧
     verifyRawIRStream [.movImm64 0 (-9223372036854775809)] = false ∧
@@ -1968,6 +2028,11 @@ theorem verifyRawIRStream_rejects_bad :
     verifyRawIRStream [.regReg 0 0 16] = false ∧
     verifyRawIRStream [.regMem 0 0 16 0] = false ∧
     verifyRawIRStream [.regMem 0 0 0 (-2147483649)] = false ∧
+    verifyRawIRStream [.memImm32 142 16 (-8) 7] = false ∧
+    verifyRawIRStream [.memImm32 142 5 2147483648 7] = false ∧
+    verifyRawIRStream [.memImm32 142 5 (-2147483649) 7] = false ∧
+    verifyRawIRStream [.memImm32 142 5 (-8) 4294967295] = false ∧
+    verifyRawIRStream [.memImm32 142 5 (-8) (-2147483649)] = false ∧
     verifyRawIRStream [.sibOp 0 0 0 4 0 0] = false ∧
     verifyRawIRStream [.sibOp 0 0 0 1 4 0] = false ∧
     verifyRawIRStream [.vexOp 0 16 0 0] = false ∧
@@ -2034,6 +2099,11 @@ theorem verifyRawIRStream_rejects_bad :
 #print axioms fitsI64OrU64B_iff
 #print axioms rawEncBoundsOKB_iff
 #print axioms verifyRawIRStream_sound
+#print axioms allRawEncBoundsOK_mem
+#print axioms memImm32_accept_iff
+#print axioms verifyRawIRStream_memImm32_exact
+#print axioms memImm32_imm_bound_tight
+#print axioms gcd_frame_stores_accepted
 #print axioms branchRel8_oob_rejected
 #print axioms invalidOp_rejected
 #print axioms verifyRawIRStream_rejects_bad

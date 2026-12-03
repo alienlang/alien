@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 617 fns, 0 structs | 22 effectful]
+// [Alien pure view (rust) | 618 fns, 0 structs | 22 effectful]
 // effects: pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -9242,6 +9242,46 @@ pub fn xan_vc_eval_match_clauses(cls: Val, sv: Val, sk: Val, env: Val, sts: Val,
     xan_let_ok((_chk(xan_vc_prescan_match_utd(cls, bk, utd_adt_p, xan_ge_vmap(genv), xan_ge_smap(genv), HashMap::new())))(), xan_let_ok((er((if (pairp(bk) && al_eq(head(bk), sym("data"))) { xan_vc_expand_adt_sts(sv, bk, sts, genv, None) } else { cons(true, sts) })))(), xan_vc_eval_match_clauses_loop(cls, sv, sk, env, er, cov_adts, genv, exp_k, acc_brs)))
 }
 
+/// Retype a matched-ADT branch returning a known constructor `vn` from `(data D s1..sn)` to `exp-k = (data D t1..tn)`
+/// when `vn`'s instantiated field kinds are identical under both parameter lists (e.g. `(Err e)` / `(None)` short-circuit).
+pub fn xan_vc_retype_ctor_brs(brs: Val, exp_k: Val, genv: Val, acc: Val) -> Val {
+    if brs.is_none() {
+        reverse(acc)
+    } else {
+        let b = head(brs);
+        let rid = al_at(b, 0);
+        let rk = al_at(b, 1);
+        let st = al_at(b, 2);
+        let bk = xan_strip_utd(rk);
+        let ek = xan_strip_utd(exp_k);
+        let b2 = (if (pairp(bk) && al_eq(head(bk), sym("data")) && pairp(ek) && al_eq(head(ek), sym("data")) && al_eq(head(tail(bk)), head(tail(ek))) && (!(bk == ek))) { {
+    let ci = xan_vc_find_bound_ctor(rid, st);
+    if ci.is_none() {
+        b
+    } else {
+        let vn = head(ci);
+        let drec = xan_ge_dmap(genv).get(head(tail(bk)));
+        let vrec = (if drec.is_none() { None } else { assoc(vn, al_at(drec, 1)) });
+        if vrec.is_none() {
+            b
+        } else {
+            let fspecs = tail(vrec);
+            let tp_b = xan_bind_tparams(al_at(drec, 0), tail(tail(bk)), HashMap::new());
+            let tp_e = xan_bind_tparams(al_at(drec, 0), tail(tail(ek)), HashMap::new());
+            let fkb = xan_vc_field_kinds(fspecs, xan_ge_smap(genv), xan_ge_dmap(genv), tp_b, None);
+            let fke = xan_vc_field_kinds(fspecs, xan_ge_smap(genv), xan_ge_dmap(genv), tp_e, None);
+            if (al_truthy(head(fkb)) && al_truthy(head(fke)) && (tail(fkb) == tail(fke))) {
+                vec![rid, (if al_truthy(xan_utd_p(rk)) { xan_utd_kind(ek) } else { ek }), st]
+            } else {
+                b
+            }
+        }
+    }
+} } else { b });
+        xan_vc_retype_ctor_brs(tail(brs), exp_k, genv, cons(b2, acc))
+    }
+}
+
 /// Walk match clauses, evaluating :when guards and bodies on matched states and failing on reachable fallthrough.
 pub fn xan_vc_eval_match_clauses_loop(cls: Val, sv: Val, sk: Val, env: Val, sts: Val, cov_adts: Val, genv: Val, exp_k: Val, acc_brs: Val) -> Val {
     if sts.is_none() {
@@ -9263,7 +9303,8 @@ pub fn xan_vc_eval_match_clauses_loop(cls: Val, sv: Val, sk: Val, env: Val, sts:
     xan_let_ok((gr((if al_truthy(hasg) { xan_vc_eval_guard_ests(guard, m_ests, genv, None, None) } else { cons(true, cons(m_ests, None)) })))(), {
     let run_ests = head(gr);
     let gfail_sts = tail(gr);
-    xan_let_ok((br(xan_vc_eval_over_ests(body, run_ests, genv, exp_k, None)))(), {
+    xan_let_ok((br0(xan_vc_eval_over_ests(body, run_ests, genv, exp_k, None)))(), {
+    let br = (if exp_k.is_none() { br0 } else { xan_vc_retype_ctor_brs(br0, exp_k, genv, None) });
     let next_sts = xan_append_fast(f_sts, gfail_sts);
     let cv = (if al_truthy(hasg) { None } else { xan_pat_top_ctor_covered(pat, xan_ge_vmap(genv)) });
     let ncov = (if cv.is_none() { cov_adts } else { map_put(cov_adts, cv, true) });

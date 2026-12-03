@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 791 fns, 0 structs | 58 effectful]
+// [Alien pure view (go) | 794 fns, 0 structs | 58 effectful]
 // effects: sys-exec=6, spawn=1
 package alien
 
@@ -8036,6 +8036,89 @@ func xalMatchHasUnsafeNestedCatchallP(clauses any, tenv any, marks any) any {
 	}
 }
 
+// Resolve each constructor field type list under `tp-env` for eta-retyping compatibility checks.
+func xalEtaFieldKinds(ftypes any, tpEnv any, tenv any, acc any) any {
+	if (ftypes == nil) {
+		return alCons(true, reverse(acc))
+	} else {
+		fk := xalFieldTypeKindIn(alHead(ftypes), tpEnv, xalTenvSmap(tenv), xalTenvDmap(tenv))
+		if (fk == nil) {
+			return alCons(nil, nil)
+		} else {
+			return xalEtaFieldKinds(alTail(ftypes), tpEnv, tenv, alCons(fk, acc))
+		}
+	}
+}
+
+// Check that every constructor sub-pattern is `_` or a variable symbol (no nested constructors/literals), returning
+// Lean binder identifiers (generating `__xal_rc<idx>` for `_`).
+func xalEtaFlatBinders(args any, idx any, vmap any, acc any) any {
+	if (args == nil) {
+		return alCons(true, reverse(acc))
+	} else {
+		a := alHead(args)
+		if alEq(a, alSym("_")) {
+			return xalEtaFlatBinders(alTail(args), alWrap((idx + 1)), vmap, alCons(alCat("__xal_rc", alStr(idx)), acc))
+		} else if (symbolp(a) && (!(a == nil)) && (!(alEq(a, true))) && (!(alEq(a, alSym("else")))) && (!((!(vmap == nil)) && alHas(vmap, a) && (alAt(alGet(vmap, a), 2) == nil)))) {
+			return xalEtaFlatBinders(alTail(args), alWrap((idx + 1)), vmap, alCons(xalLeanVar(a), acc))
+		} else {
+			return alCons(nil, nil)
+		}
+	}
+}
+
+// When a type-changing ADT match arm `((C p1..pk) scrut)` returns the scrutinee directly (e.g. hygienic `let-result`
+// / `let-some`) and `C`'s field types are identical under both `bk` and `ret-k`, emit the eta-equivalent Lean
+// constructor arm `(cons pstr bstr)` (`| .C b0.. => (D.C b0.. : D T1..Tn)`) so Lean 4 typechecks the retyping.
+func xalTypedMatchCtorEta(pat any, body any, scrutStr any, bk any, retK any, tenv any) any {
+	if (!(pairp(bk) && alTruthy(xalnTagP(bk, alSym("data"))) && pairp(retK) && alTruthy(xalnTagP(retK, alSym("data"))) && alEq(alHead(alTail(bk)), alHead(alTail(retK))) && (!(alEqual(bk, retK))) && pairp(body) && (alTail(body) == nil) && symbolp(alHead(body)) && alEqual(xalLeanVar(alHead(body)), scrutStr))) {
+		return nil
+	} else {
+		vmap := xalTenvVmap(tenv)
+		hd := func() any {
+	if (pairp(pat) && alTruthy(xalProperListP(pat)) && symbolp(alHead(pat))) {
+		return alHead(pat)
+	} else if (symbolp(pat) && (!(pat == nil))) {
+		return pat
+	} else {
+		return nil
+	}
+}()
+		args := func() any { if pairp(pat) { return alTail(pat) }; return nil }()
+		if ((hd == nil) || (vmap == nil) || (!(alHas(vmap, hd)))) {
+			return nil
+		} else {
+			vi := alGet(vmap, hd)
+			tname := alAt(vi, 0)
+			vname := alAt(vi, 1)
+			fields := alAt(vi, 2)
+			ftypes := alAt(vi, 3)
+			tps := alAt(vi, 4)
+			if (!(alEq(tname, alHead(alTail(bk))) && (xalProperListLen(args) == xalProperListLen(fields)))) {
+				return nil
+			} else {
+				tpB := xalMakeTpEnv(tps, xalKindTargs(bk), map[any]any{})
+				tpR := xalMakeTpEnv(tps, xalKindTargs(retK), map[any]any{})
+				fkb := xalEtaFieldKinds(ftypes, tpB, tenv, nil)
+				fkr := xalEtaFieldKinds(ftypes, tpR, tenv, nil)
+				bnds := xalEtaFlatBinders(args, 0, vmap, nil)
+				if (!(alTruthy(alHead(fkb)) && alTruthy(alHead(fkr)) && alEqual(alTail(fkb), alTail(fkr)) && alTruthy(alHead(bnds)))) {
+					return nil
+				} else {
+					vn := xalLeanVariantIdent(vname)
+					tn := xalLeanTypeIdent(tname)
+					cname := alCat(tn, ".", vn)
+					bs := alTail(bnds)
+					pstr := func() any { if (bs == nil) { return alCat(".", vn) }; return alCat(".", vn, " ", xalJoin(bs, " ")) }()
+					app := func() any { if (bs == nil) { return cname }; return alCat(cname, " ", xalJoin(bs, " ")) }()
+					bstr := alCat("(", app, " : ", xalKindLeanType(retK), ")")
+					return alCons(pstr, bstr)
+				}
+			}
+		}
+	}
+}
+
 // Lowers typed `match` arms (including `:when` guards and `or` patterns) into exhaustive Lean `match` clauses.
 func xalTypedMatchClausesWith(clauses any, scrutStr any, sk any, vt any, tsigs any, tenv any, retK any, acc any, seenCtors any, seenUng any, covWild any, synCtors any, synWild any) any {
 	bk := xalStripUtd(sk)
@@ -8074,7 +8157,9 @@ func xalTypedMatchClausesWith(clauses any, scrutStr any, sk any, vt any, tsigs a
 	vt1 := alAt(pinfo, 1)
 	irref := func() any { if alTruthy(isOrTElse) { return nil }; return xalPatIrrefutableP(pat, tenv) }()
 	if (hasg == nil) {
-		br := xalTypedProgn(body, vt1, tsigs, tenv, retK)
+		eta := xalTypedMatchCtorEta(pat, body, scrutStr, bk, retK, tenv)
+		pstrUse := func() any { if (eta == nil) { return pstr }; return alHead(eta) }()
+		br := func() any { if (eta == nil) { return xalTypedProgn(body, vt1, tsigs, tenv, retK) }; return alCons(retK, alTail(eta)) }()
 		jk := func() any {
 	if (br == nil) {
 		return nil
@@ -8088,7 +8173,7 @@ func xalTypedMatchClausesWith(clauses any, scrutStr any, sk any, vt any, tsigs a
 			return alCons(nil, nil)
 		} else {
 			rk := jk
-			arm := alCat("| ", pstr, " => ", alTail(br))
+			arm := alCat("| ", pstrUse, " => ", alTail(br))
 			isWildCov := alOr(irref, func() any { return ((!alTruthy(fromOr)) && alEq(pat, true) && pairp(bk) && alEq(alHead(bk), alSym("data"))) })
 			cv := func() any {
 	if alEq(bk, alSym("bool")) {

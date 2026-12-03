@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 764 fns, 0 structs | 139 effectful]
+// [Alien pure view (js) | 763 fns, 0 structs | 138 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -147,11 +147,6 @@ function xaeMvSentinel() {
 /** Unforgeable vector-slot-0 marker identifying interpreted future thunks. */
 function xaeFutureSentinel() {
   return null;
-}
-
-/** Internal actor message tag sent by crashed child actors so monitors report down/error. */
-function xaeCrashTag() {
-  return sym("__xae_internal_actor_crash_9c4e21");
 }
 
 /** Unwinds evaluation to the enclosing evaluator boundary with an error envelope. */
@@ -1857,63 +1852,33 @@ function xaeActorEntry(fnSnap, args, genvSnap, spawnerPid) {
     return _rv;
   }
 })();
-  if ((pairp(res) && al_eq(head(res), xaeErrSentinel))) {
-    send(spawnerPid, [xaeCrashTag(), self()]);
+  if ((pairp(res) && al_eq(head(res), xaeOkSentinel))) {
+    null;
+  } else {
+    throw new Error("actor-crash");
   }
   return null;
 }
 
-/** Rewrites a native (down pid normal) monitor message to (down pid error) if that child sent an internal crash tag. */
-function xaeAdjustDownMsg(msg, genv) {
-  if ((pairp(msg) && al_eq(head(msg), sym("down")) && pairp(tail(msg)) && pairp(tail(tail(msg))) && (tail(tail(tail(msg))) === null) && al_eq(nth(2n, msg), sym("normal")))) {
-    const cmap = xaeGenvCrashed(genv);
-    const pid = head(tail(msg));
-    if (cmap.has(pid)) {
-      return [[sym("down"), pid, sym("error")], xaeGenvWithCrashed(genv, mapDel(cmap, pid))];
-    } else {
-      return [msg, genv];
-    }
-  } else {
-    return [msg, genv];
-  }
-}
-
-/** Blocking mailbox receive that intercepts internal child crash tags before delivering user messages. */
+/** Blocking mailbox receive pulling directly from the host actor TLS[65480] stash and MPSC mailbox. */
 /** @caps !actors */
 function xaeRecvRawBlocking(genv) {
-  const msg = recv();
-  if ((pairp(msg) && al_eq(head(msg), xaeCrashTag()) && pairp(tail(msg)))) {
-    return xaeRecvRawBlocking(xaeGenvWithCrashed(genv, mapPut(xaeGenvCrashed(genv), head(tail(msg)), true)));
-  } else {
-    return xaeAdjustDownMsg(msg, genv);
-  }
+  return [recv(), genv];
 }
 
-/** Timed mailbox receive that intercepts internal child crash tags and tags delivered messages as (ok . msg). */
+/** Timed mailbox receive pulling directly from the host actor TLS[65480] stash and MPSC mailbox. */
 /** @caps !actors */
 function xaeRecvRawTimeout(ms, genv) {
-  const res = recvTimeout(ms);
-  if ((res === null)) {
-    return [null, genv];
-  } else {
-    const msg = tail(res);
-    if ((pairp(msg) && al_eq(head(msg), xaeCrashTag()) && pairp(tail(msg)))) {
-      return xaeRecvRawTimeout(ms, xaeGenvWithCrashed(genv, mapPut(xaeGenvCrashed(genv), head(tail(msg)), true)));
-    } else {
-      const [adj, ng] = xaeAdjustDownMsg(msg, genv);
-      return [cons(sym("ok"), adj), ng];
-    }
-  }
+  return [recvTimeout(ms), genv];
 }
 
 /** Polls the actor mailbox until a monotonic nanosecond deadline (or indefinitely if negative) for recv-match. */
 /** @caps (!io !actors) */
 function xaeRecvMboxUntil(deadline, genv) {
   if ((deadline < 0n)) {
-    const [m, ng] = xaeRecvRawBlocking(genv);
-    return [cons(sym("ok"), m), ng];
+    return [cons(sym("ok"), recv()), genv];
   } else if ((deadline === 0n)) {
-    return xaeRecvRawTimeout(0n, genv);
+    return [recvTimeout(0n), genv];
   } else {
     const rem = (deadline - sysTimeNs());
     if ((rem <= 0n)) {
@@ -1921,36 +1886,26 @@ function xaeRecvMboxUntil(deadline, genv) {
     } else {
       const wms0 = al_div(rem, 1000000n);
       const wms = ((wms0 <= 0n) ? 1n : wms0);
-      const [hit, ng] = xaeRecvRawTimeout(wms, genv);
+      const hit = recvTimeout(wms);
       if ((hit === null)) {
-        return xaeRecvMboxUntil(deadline, ng);
+        return xaeRecvMboxUntil(deadline, genv);
       } else {
-        return [hit, ng];
+        return [hit, genv];
       }
     }
   }
 }
 
-/** Serves (recv) from the selective-receive stash first before blocking on the native actor mailbox. */
+/** Serves (recv) directly via the host actor mailbox and TLS[65480] stash so unwinds preserve FIFO order. */
 /** @caps !actors */
 function xaeRecvLoop(genv) {
-  const st = xaeGenvStash(genv);
-  if (pairp(st)) {
-    return [head(st), xaeGenvWithStash(genv, tail(st))];
-  } else {
-    return xaeRecvRawBlocking(genv);
-  }
+  return xaeRecvRawBlocking(genv);
 }
 
-/** Serves (recv-timeout) from the selective-receive stash first before waiting on the native mailbox. */
+/** Serves (recv-timeout) directly via the host actor mailbox and TLS[65480] stash so unwinds preserve FIFO order. */
 /** @caps !actors */
 function xaeRecvTimeoutLoop(ms, genv) {
-  const st = xaeGenvStash(genv);
-  if (pairp(st)) {
-    return [cons(sym("ok"), head(st)), xaeGenvWithStash(genv, tail(st))];
-  } else {
-    return xaeRecvRawTimeout(ms, genv);
-  }
+  return xaeRecvRawTimeout(ms, genv);
 }
 
 /** Returns the non-tail recursion ceiling (lower in child actor threads with smaller OS stacks). */
@@ -4858,11 +4813,41 @@ function xaeRecvCheckPcls(pcls, genv, isAdt) {
   }
 }
 
-/** Tries recv-match arms and their :when guards against one message using unboxed depth `d`. */
+/**
+ * Reconciles host TLS[65480] after a :when guard touched the mailbox, matching the skipped prefix first so
+ * duplicate eq messages preserve exact FIFO order and consumed peeked messages are flagged stolen.
+ */
+function xaeRecvReconcileLoop(sf, pre, cur, msg, post) {
+  if ((!pairp(cur))) {
+    return [null, post, true];
+  } else if ((pairp(sf) && al_eq(head(cur), head(sf)))) {
+    return xaeRecvReconcileLoop(tail(sf), cons(head(cur), pre), tail(cur), msg, post);
+  } else if (pairp(sf)) {
+    return xaeRecvReconcileLoop(tail(sf), pre, cur, msg, post);
+  } else if (al_eq(head(cur), msg)) {
+    return [pre, tail(cur), null];
+  } else {
+    return xaeRecvReconcileLoop(null, cons(head(cur), pre), tail(cur), msg, post);
+  }
+}
+
+/** Reconciles post-guard host stash against the pre-guard snapshot with an O(1) fast path when unchanged. */
+function xaeRecvReconcile(post, saved, skRev, msg, q) {
+  if (al_eq(post, saved)) {
+    return [skRev, q, null];
+  } else {
+    return xaeRecvReconcileLoop(((skRev === null) ? null : reverse(skRev)), null, post, msg, post);
+  }
+}
+
+/**
+ * Tries recv-match arms and their :when guards against one message using unboxed depth `d`, preserving
+ * host TLS[65480] FIFO stash across guard unwinds and threading genv updates across falsy guards.
+ */
 /** @param {bigint} d @caps (!io !fs !net !exec !actors !jit !try) */
-function xaeRecvMatchFirstArmD(pcls, msg, lenv, genv, isAdt, d) {
+function xaeRecvMatchFirstArmD(pcls, msg, lenv, genv, isAdt, skRev, q, d) {
   if ((pcls === null)) {
-    return [null, genv];
+    return [null, genv, skRev, q, null];
   } else {
     const sc = head(pcls);
     const pat = al_at(sc, 0n);
@@ -4871,81 +4856,76 @@ function xaeRecvMatchFirstArmD(pcls, msg, lenv, genv, isAdt, d) {
     const body = al_at(sc, 3n);
     const res = xaeMatchPat(xaeNormTopPat(pat, isAdt), msg, lenv, genv);
     if ((res === null)) {
-      return xaeRecvMatchFirstArmD(tail(pcls), msg, lenv, genv, isAdt, d);
+      return xaeRecvMatchFirstArmD(tail(pcls), msg, lenv, genv, isAdt, skRev, q, d);
     } else if ((!al_truthy(hasg))) {
-      return [cons(tail(res), body), genv];
+      return [cons(tail(res), body), genv, skRev, q, null];
     } else {
+      const saved = xaeRevAppend(skRev, cons(msg, q));
+      __xa_recv_stash_put(saved);
       const [gv, ng] = xaeEvalNtD(guard, tail(res), genv, d);
+      const post = __xa_recv_stash_take();
+      const [nsk, nq, stolen] = xaeRecvReconcile(post, saved, skRev, msg, q);
       if (al_truthy(gv)) {
-        return [cons(tail(res), body), ng];
+        return [cons(tail(res), body), ng, nsk, nq, stolen];
+      } else if (al_truthy(stolen)) {
+        return [null, ng, nsk, nq, true];
       } else {
-        return xaeRecvMatchFirstArmD(tail(pcls), msg, lenv, ng, isAdt, d);
+        return xaeRecvMatchFirstArmD(tail(pcls), msg, lenv, ng, isAdt, nsk, nq, d);
       }
     }
   }
 }
 
-/** Tries recv-match arms and their :when guards against one message, returning the winning (lenv . body) pair. */
-/** @caps (!io !fs !net !exec !actors !jit !try) */
-function xaeRecvMatchFirstArm(pcls, msg, lenv, genv, isAdt) {
-  return xaeRecvMatchFirstArmD(pcls, msg, lenv, genv, isAdt, xaeGenvDepth(genv));
-}
-
-/** Prepends skipped unmatched messages ahead of any existing stash to preserve FIFO actor mailbox order. */
-function xaeRecvStashRestore(q, skRev, genv) {
-  const front = ((skRev === null) ? q : append(reverse(skRev), q));
-  const cur = xaeGenvStash(genv);
-  if ((cur === null)) {
-    return xaeGenvWithStash(genv, front);
-  } else {
-    return xaeGenvWithStash(genv, append(front, cur));
-  }
-}
-
-/** Scans stashed then newly arriving mailbox messages with explicit depth `d`, preserving tail-call optimization for matched bodies. */
+/**
+ * Scans host TLS[65480] stashed then newly arriving mailbox messages with explicit depth `d`, preserving
+ * FIFO stash across xa-try/catch-return/guard unwinds and tail-call optimization for matched bodies.
+ */
 /** @param {bigint} d @caps (!io !fs !net !exec !actors !jit !try) */
 function xaeRecvMatchLoopD(pcls, isAdt, deadline, q, skRev, hasAfter, abody, lenv, genv, d) {
   if (pairp(q)) {
     const msg = head(q);
     const nq = tail(q);
-    const [hit, ng] = xaeRecvMatchFirstArmD(pcls, msg, lenv, genv, isAdt, d);
+    const [hit, ng, nsk, nq2, stolen] = xaeRecvMatchFirstArmD(pcls, msg, lenv, genv, isAdt, skRev, nq, d);
     if (al_truthy(hit)) {
-      const rg = xaeRecvStashRestore(nq, skRev, ng);
+      __xa_recv_stash_put(xaeRevAppend(nsk, nq2));
       if ((tail(hit) === null)) {
-        return [null, rg];
+        return [null, ng];
       } else {
-        return xaeEvalSeqD(tail(hit), head(hit), rg, d);
+        return xaeEvalSeqD(tail(hit), head(hit), ng, d);
       }
     } else {
-      return xaeRecvMatchLoopD(pcls, isAdt, deadline, nq, cons(msg, skRev), hasAfter, abody, lenv, ng, d);
+      return xaeRecvMatchLoopD(pcls, isAdt, deadline, nq2, (al_truthy(stolen) ? nsk : cons(msg, nsk)), hasAfter, abody, lenv, ng, d);
     }
   } else {
     const [got, ng1] = xaeRecvMboxUntil(deadline, genv);
     if ((got === null)) {
-      const rg = xaeRecvStashRestore(null, skRev, ng1);
+      __xa_recv_stash_put(((skRev === null) ? null : reverse(skRev)));
       if ((abody === null)) {
-        return [null, rg];
+        return [null, ng1];
       } else {
-        return xaeEvalSeqD(abody, lenv, rg, d);
+        return xaeEvalSeqD(abody, lenv, ng1, d);
       }
     } else {
       const msg = tail(got);
-      const [hit, ng2] = xaeRecvMatchFirstArmD(pcls, msg, lenv, ng1, isAdt, d);
+      const [hit, ng2, nsk, nq2, stolen] = xaeRecvMatchFirstArmD(pcls, msg, lenv, ng1, isAdt, skRev, null, d);
       if (al_truthy(hit)) {
-        const rg = xaeRecvStashRestore(null, skRev, ng2);
+        __xa_recv_stash_put(xaeRevAppend(nsk, nq2));
         if ((tail(hit) === null)) {
-          return [null, rg];
+          return [null, ng2];
         } else {
-          return xaeEvalSeqD(tail(hit), head(hit), rg, d);
+          return xaeEvalSeqD(tail(hit), head(hit), ng2, d);
         }
       } else {
-        return xaeRecvMatchLoopD(pcls, isAdt, deadline, null, cons(msg, skRev), hasAfter, abody, lenv, ng2, d);
+        return xaeRecvMatchLoopD(pcls, isAdt, deadline, nq2, (al_truthy(stolen) ? nsk : cons(msg, nsk)), hasAfter, abody, lenv, ng2, d);
       }
     }
   }
 }
 
-/** Evaluates selective actor receive (recv-match ...) with explicit depth `d`, preserving tail-call optimization for arm bodies. */
+/**
+ * Evaluates selective actor receive (recv-match ...) with explicit depth `d`, host TLS[65480] stash
+ * preservation across unwinds, fixnum :after timeout parity, and TCO for arm bodies.
+ */
 /** @param {bigint} d @caps (!io !fs !net !exec !actors !jit !try) */
 function xaeEvalRecvMatchD(clauses, lenv, genv, d) {
   const parsed = xaeParseRecvClausesLoop(clauses, null, null, null);
@@ -4956,16 +4936,20 @@ function xaeEvalRecvMatchD(clauses, lenv, genv, d) {
   xaeRecvCheckPcls(pcls, genv, isAdt);
   const [ams, ng1] = (al_truthy(hasAfter) ? (() => {
   const [av, ng0] = xaeEvalNtD(head(aspec), lenv, genv, d);
-  return [xaeExpectInt(av, "recv-match :after"), ng0];
+  const iv = xaeExpectInt(av, "recv-match :after");
+  if (al_truthy(xaeFix61p(iv))) {
+    return [iv, ng0];
+  } else {
+    return xaeRaise("Expected integer");
+  }
 })() : [-1n, genv]);
-  const deadline = ((ams < 0n) ? -1n : ((ams === 0n) ? 0n : (() => {
+  const deadline = ((!al_truthy(hasAfter)) ? -1n : ((ams <= 0n) ? 0n : (() => {
   const cms = ((ams > 1000000000n) ? 1000000000n : ams);
   return (sysTimeNs() + (cms * 1000000n));
 })()));
   const abody = (al_truthy(hasAfter) ? tail(aspec) : null);
-  const q = xaeGenvStash(ng1);
-  const ng2 = xaeGenvWithStash(ng1, null);
-  return xaeRecvMatchLoopD(pcls, isAdt, deadline, q, null, hasAfter, abody, lenv, ng2, d);
+  const q = __xa_recv_stash_take();
+  return xaeRecvMatchLoopD(pcls, isAdt, deadline, q, null, hasAfter, abody, lenv, ng1, d);
 }
 
 /** Evaluates selective actor receive (recv-match ...) with pattern guards, mailbox stashing, and bounded timeouts. */
@@ -5595,6 +5579,16 @@ function xaeEvalSpecialD(hd, args, lenv, genv, d) {
     case sym("__xa_vec_lit"):
     {
       return [vec(...args), genv];
+    }
+    case sym("__xa_b_xa-try"):
+    {
+      const [argVals, ng1] = xaeEvalArgsD(args, lenv, genv, d);
+      return xaeDispatchBuiltinD(sym("xa-try"), argVals, ng1, d);
+    }
+    case sym("__xa_b_error"):
+    {
+      const [argVals, ng1] = xaeEvalArgsD(args, lenv, genv, d);
+      return xaeDispatchBuiltinD(sym("error"), argVals, ng1, d);
     }
     case sym("fxshl"):
     case sym("fxshr"):
@@ -8478,6 +8472,21 @@ function xaeMtpMatchCls(cls, isrecv, sc, mlex, env, acc) {
   }
 }
 
+/** Qualifies a macro-template call head, rewriting unshadowed xa-try/error builtins to unshadowable __xa_b_* aliases. */
+function xaeMtpCallHead(s, sc, env) {
+  const r = xaeMtpSym(s, sc, env);
+  if ((symbolp(r) && al_eq(r, s) && (!(s === null)))) {
+    const nm = stringDowncase(String(s));
+    if (((al_bool(sc.has(nm)) === null) && (al_equal(nm, "xa-try") || al_equal(nm, "error")))) {
+      return stringToSymbol(("__xa_b_" + nm));
+    } else {
+      return r;
+    }
+  } else {
+    return r;
+  }
+}
+
 /** Main scope-aware quasiquote template rewriter qualifying free module symbols without capturing template binders. */
 function xaeMtpExpr(f, sc, mlex, env) {
   if (vecp(f)) {
@@ -8525,7 +8534,7 @@ function xaeMtpExpr(f, sc, mlex, env) {
     } else if ((al_equal(hn, "if") || al_equal(hn, "and") || al_equal(hn, "or") || al_equal(hn, "progn") || al_equal(hn, "__xa_while") || al_equal(hn, "catch-return") || al_equal(hn, "return-val") || al_equal(hn, "values") || al_equal(hn, "with-arena") || al_equal(hn, "future") || al_equal(hn, "->>"))) {
       return cons(head(f), xaeMtpList(tail(f), sc, mlex, env));
     } else {
-      return cons(xaeMtpSym(head(f), sc, env), xaeMtpList(tail(f), sc, mlex, env));
+      return cons(xaeMtpCallHead(head(f), sc, env), xaeMtpList(tail(f), sc, mlex, env));
     }
   }
 }
@@ -9335,10 +9344,10 @@ function xaePvBadValSymP(s) {
   return (al_equal(low, "__xa_vec_lit") ? true : al_or(xaePvInternalOpP(low), () => al_or(xaeMacXamPfxP(low), () => (al_truthy(xaePvXaPfxP(low)) ? al_bool((xaePvLicmPfxP(low) === null)) : null))));
 }
 
-/** Rejects forbidden internal compiler symbols in call-head position (permitting __xa_vec_lit). */
+/** Rejects forbidden internal compiler symbols in call-head position (permitting __xa_vec_lit and safe hygienic builtin aliases). */
 function xaePvBadOpHeadP(s) {
   const low = stringDowncase(s);
-  return al_or(xaePvInternalOpP(low), () => al_or(xaeMacXamPfxP(low), () => (al_truthy(xaePvXaPfxP(low)) ? al_bool((!(al_equal(low, "__xa_vec_lit")))) : null)));
+  return al_or(xaePvInternalOpP(low), () => al_or(xaeMacXamPfxP(low), () => (al_truthy(xaePvXaPfxP(low)) ? (al_bool((!(al_equal(low, "__xa_vec_lit")))) && (al_bool((!(al_equal(low, "__xa_b_xa-try")))) && al_bool((!(al_equal(low, "__xa_b_error")))))) : null)));
 }
 
 /** Raises the compiler-parity error for forbidden internal compiler operators in user code. */
@@ -10421,7 +10430,10 @@ function xaeMacChkOutLoop(stk, args, mid, am, dids, gm) {
         return xaeMacChkOutLoop(rem, args, mid, am, dids, gm);
       }
     } else if (pairp(x)) {
-      if ((symbolp(head(x)) && al_equal(stringDowncase(String(head(x))), "__xa_vec_lit"))) {
+      if ((symbolp(head(x)) && al_truthy((() => {
+  const sh = stringDowncase(String(head(x)));
+  return (al_equal(sh, "__xa_vec_lit") || (al_equal(sh, "__xa_b_xa-try") || al_equal(sh, "__xa_b_error")));
+})()))) {
         return xaeMacChkOutLoop(cons(tail(x), rem), args, mid, am, dids, gm);
       } else {
         return xaeMacChkOutLoop(cons(head(x), cons(tail(x), rem)), args, mid, am, dids, gm);

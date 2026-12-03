@@ -114,7 +114,7 @@
                         (list (list 'cons ''ok vsym) vsym)
                         (list (list 'cons t vsym) vsym)
                         (list (list 'vec ''ok vsym) vsym)
-                        (list '_ (list 'error "let-ok: expected ok/err result")))))
+                        (list '_ `(error "let-ok: expected ok/err result")))))
               rest))))))
 
   ;; Expands cond-let into nested hygienic let/if checks, requiring (else ...) to be last
@@ -220,22 +220,21 @@
         ((null body) (error (cat who ": expected body")))
         (t (let ((_ok (check-bnds-for bnds who))) (list c1 c2 bnds body))))))
 
-  ;; Expands let-result into nested hygienic match forms that short-circuit and re-wrap Err values.
-  (def- expand-let-result (bnds body rgs egs idx ok-ctor err-ctor)
+  ;; Expands let-result into nested hygienic match forms that short-circuit Err values without re-invoking err-ctor.
+  (def- expand-let-result (bnds body rgs idx ok-ctor err-ctor)
     (if (null bnds)
       (seq-body body)
       (let* ((b (car bnds))
              (var (car b))
              (expr (nth 1 b))
              (rsym (sym (cat (str rgs) (cat "_" (str idx)))))
-             (esym (sym (cat (str egs) (cat "_" (str idx)))))
-             (rest (expand-let-result (cdr bnds) body rgs egs (+ idx 1) ok-ctor err-ctor)))
+             (rest (expand-let-result (cdr bnds) body rgs (+ idx 1) ok-ctor err-ctor)))
         (list 'let (list (list rsym expr))
           (list 'match rsym
-            (list (list err-ctor esym) (list err-ctor esym))
+            (list (list err-ctor '_) rsym)
             (list (list ok-ctor var) rest))))))
 
-  ;; Expands let-some into nested hygienic match forms that short-circuit and re-emit None.
+  ;; Expands let-some into nested hygienic match forms that short-circuit None values without re-invoking none-ctor.
   (def- expand-let-some (bnds body ogs idx some-ctor none-ctor)
     (if (null bnds)
       (seq-body body)
@@ -246,7 +245,7 @@
              (rest (expand-let-some (cdr bnds) body ogs (+ idx 1) some-ctor none-ctor)))
         (list 'let (list (list osym expr))
           (list 'match osym
-            (list (list none-ctor) (list none-ctor))
+            (list (list none-ctor) osym)
             (list (list some-ctor var) rest))))))
 
   ;; Builds the short-circuiting let/if chain for and-let*, yielding the last bound value when
@@ -315,15 +314,15 @@
       (or (equal (string-downcase (str (car (car bnds)))) bf-low)
           (do-with-shadowed-p bf-low (cdr bnds)))))
 
-  ;; Right-folds do-with bindings into nested bind calls with fresh hygienic gensyms for '_' discards.
-  (def- expand-do-with (bf dir bnds body dgs idx)
+  ;; Right-folds do-with bindings into nested direct bind calls with fresh hygienic gensyms for '_' discards.
+  (def- expand-do-with (bf bnds body dgs idx)
     (if (null bnds)
       (seq-body body)
       (let* ((b (car bnds))
              (var (car b))
              (p (if (equal (str var) "_") (sym (cat (str dgs) (cat "_" (str idx)))) var))
-             (k (list 'lambda (list p) (expand-do-with bf dir (cdr bnds) body dgs (+ idx 1)))))
-        (if dir (list bf (nth 1 b) k) (list 'funcall bf (nth 1 b) k)))))
+             (k (list 'lambda (list p) (expand-do-with bf (cdr bnds) body dgs (+ idx 1)))))
+        (list bf (nth 1 b) k))))
 
   ;; Evaluates body forms in sequence when cond is truthy and returns nil otherwise.
   (defmacro when (cond &rest body)
@@ -438,7 +437,7 @@
   ;; or accepts an explicit leading (OkCtor ErrCtor) pair for custom or module-local Result types.
   (defmacro let-result (arg1 &rest rest)
     (let ((p (parse-adt-let arg1 rest "result/Ok" "result/Err" "let-result")))
-      (expand-let-result (nth 2 p) (nth 3 p) `r# `e# 0 (nth 0 p) (nth 1 p))))
+      (expand-let-result (nth 2 p) (nth 3 p) `r# 0 (nth 0 p) (nth 1 p))))
 
   ;; Short-circuiting sequential binder over Option ADTs; defaults to result/Some and result/None,
   ;; or accepts an explicit leading (SomeCtor NoneCtor) pair for custom or module-local Option types.
@@ -481,7 +480,7 @@
          (cond
            ((null bindings) (list 'let (list (list `bf# bind-fn)) (seq-body body)))
            ((and (symbolp bind-fn) (null (do-with-shadowed-p (string-downcase (str bind-fn)) bindings)))
-            (expand-do-with bind-fn t bindings body `d# 0))
+            (expand-do-with bind-fn bindings body `d# 0))
            (t (let ((bfsym `bf#))
                 (list 'let (list (list bfsym bind-fn))
-                  (expand-do-with bfsym nil bindings body `d# 0))))))))))
+                  (expand-do-with bfsym bindings body `d# 0))))))))))

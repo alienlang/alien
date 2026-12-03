@@ -956,6 +956,7 @@
                 (put "aluImm32" t)
                 (put "regReg" t)
                 (put "regMem" t)
+                (put "memImm32" t)
                 (put "sibOp" t)
                 (put "vexOp" t)
                 (put "vexImm" t)
@@ -1681,6 +1682,40 @@
              (h1-ok (rv-parse-and-verify-axioms "'foo'' does not depend on any axioms\n" 1 "h1-ok" (list "foo'")))
              (ok (rv-st-check ok (and (eq (car h1-bad) 'err) (eq (car h1-ok) 'ok))
                    "primed theorem names like foo' must be audited by rv-parse-and-verify-axioms"))
+             ;; Live IR prep gate: .memImm32/.regMem records are counted; fail-closed .invalidOp records are rejected by opcode
+             (_ (rv-try-write-file (sh/path-join tdir "live_ok.lean")
+                  (cat "def liveIRChecks : List RawEncCheck :=\n"
+                       "  [ .memImm32 142 5 (-8) 4\n"
+                       "  , .regMem 135 0 7 14\n"
+                       "  ]\n")))
+             (_ (rv-try-write-file (sh/path-join tdir "live_inv.lean")
+                  (cat "def liveIRChecks : List RawEncCheck :=\n"
+                       "  [ .memImm32 142 5 (-8) 4\n"
+                       "  , .invalidOp 142\n"
+                       "  , .invalidOp 135\n"
+                       "  , .invalidOp 142\n"
+                       "  ]\n")))
+             (_ (rv-try-write-file (sh/path-join tdir "live_cmt.lean")
+                  (cat "-- a comment naming .invalidOp 142 is not a record\n"
+                       "def liveIRChecks : List RawEncCheck :=\n"
+                       "  [ .memImm32 142 5 (-16) 7 ]\n")))
+             (_ (rv-try-write-file (sh/path-join tdir "live_empty_cmt.lean")
+                  (cat "-- .memImm32 142 5 (-16) 7 in a comment is not an entry\n"
+                       "def liveIRChecks : List RawEncCheck := []\n")))
+             (lv-ok (rv-validate-live-ir-prep (sh/path-join tdir "live_ok.lean") "fixture"))
+             (lv-inv (rv-validate-live-ir-prep (sh/path-join tdir "live_inv.lean") "fixture"))
+             (lv-cmt (rv-validate-live-ir-prep (sh/path-join tdir "live_cmt.lean") "fixture"))
+             (lv-empty (rv-validate-live-ir-prep (sh/path-join tdir "live_empty_cmt.lean") "fixture"))
+             (ok (rv-st-check ok (and (eq (car lv-ok) 'ok) (fx= (at (cdr lv-ok) 0) 2))
+                   "live IR prep must accept and count .memImm32/.regMem records"))
+             (ok (rv-st-check ok (and (eq (car lv-inv) 'err)
+                                      (s/contains (cdr lv-inv) "3 fail-closed .invalidOp")
+                                      (s/contains (cdr lv-inv) "[135, 142]"))
+                   "live IR prep must reject .invalidOp records and name every unmodeled opcode"))
+             (ok (rv-st-check ok (and (eq (car lv-cmt) 'ok) (fx= (at (cdr lv-cmt) 0) 1))
+                   "live IR prep must ignore .invalidOp text inside Lean comments and count only real entries"))
+             (ok (rv-st-check ok (and (eq (car lv-empty) 'err) (s/contains (cdr lv-empty) "contained 0 RawEncCheck entries"))
+                   "an empty live IR list must fail closed even when a comment names a record"))
              (_rm (sh/rm-rf tdir)))
         (if ok
           (progn (print "[PASS] run_verify.aln summary-selftest") 0)
@@ -1807,7 +1842,22 @@
     ((not (has proved-map (car reqs))) (car reqs))
     (t (rv-first-missing-proved (cdr reqs) proved-map))))
 
-;; Validate a prepped Live IR Lean file (exists, non-empty, 0 forbidden tokens, >0 RawEncCheck entries).
+;; Collect the opcode token of every fail-closed `.invalidOp <N>` record in stripped live-IR Lean code (nil when none).
+(def rv-live-ir-invalid-ops-loop (code i n acc)
+  (let ((hit (string-find code ".invalidOp" i)))
+    (if (fx< hit 0)
+      acc
+      (let ((ed (fx+ hit 10)))
+        (if (not (rv-word-end-p code ed n))
+          (rv-live-ir-invalid-ops-loop code ed n acc)
+          (let* ((p (rv-skip-ws code ed n))
+                 (de (rv-scan-digits code p n)))
+            (rv-live-ir-invalid-ops-loop code ed n (cons (if (fx> de p) (sub code p de) "?") acc))))))))
+
+;; Validate a prepped Live IR Lean file (exists, non-empty, 0 forbidden tokens, 0 `.invalidOp` records, >0 RawEncCheck entries).
+;; The scans run on comment/string-stripped code so commented-out records can neither hide nor fake entries. A `.invalidOp`
+;; record (the dot-prefixed form `xa-lean-push-invalid` emits) marks an IR opcode the exporter does not model; the Lean
+;; kernel stays authoritative and rejects it too, but failing here names every unmodeled opcode instead of a bare `decide` failure.
 (def rv-validate-live-ir-prep (ir-path dump-fn) (!fs-ro !try)
   (if (not (and (sh/file-p ir-path) (> (sh/file-size ir-path) 0)))
     (cons 'err (cat dump-fn " produced empty output!"))
@@ -1821,10 +1871,17 @@
             (cons 'err (cat "Found forbidden tokens ["
                             (string-join (s/uniq-sorted (s/sort-strings bad)) ", ")
                             "] in " (sh/basename ir-path) "!"))
-            (let ((cnt (rv-count-raw-enc-checks raw)))
-              (if (fx<= cnt 0)
-                (cons 'err (cat (sh/basename ir-path) " contained 0 RawEncCheck entries!"))
-                (cons 'ok (vec cnt stripped))))))))))
+            (let ((inv (rv-live-ir-invalid-ops-loop stripped 0 (len stripped) nil)))
+              (if (not (null inv))
+                (cons 'err (cat (sh/basename ir-path) " has " (str (length inv))
+                                " fail-closed .invalidOp record(s) for unmodeled IR opcode(s) ["
+                                (string-join (s/uniq-sorted (s/sort-strings inv)) ", ")
+                                "]: model them in xa-lean-inst-checks (src/xa_comp_mod.aln) and RawEncCheck"
+                                " (bench/verify/alien_compiler_proofs.lean)"))
+                (let ((cnt (rv-count-raw-enc-checks stripped)))
+                  (if (fx<= cnt 0)
+                    (cons 'err (cat (sh/basename ir-path) " contained 0 RawEncCheck entries!"))
+                    (cons 'ok (vec cnt stripped))))))))))))
 
 ;; Validate a prepped opt-cert Lean file (exists, non-empty, 0 forbidden tokens) and return stripped code.
 (def rv-validate-opt-cert-prep (oc-path) (!fs-ro !try)

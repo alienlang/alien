@@ -287,9 +287,9 @@ parse_adt_let(Arg1, Rest, DefC1, DefC2, Who) ->
         end
     end.
 
-%% Expands let-result into nested hygienic match forms that short-circuit and re-wrap Err values.
+%% Expands let-result into nested hygienic match forms that short-circuit Err values without re-invoking err-ctor.
 % local
-expand_let_result(Bnds, Body, Rgs, Egs, Idx, OkCtor, ErrCtor) ->
+expand_let_result(Bnds, Body, Rgs, Idx, OkCtor, ErrCtor) ->
     case (Bnds =:= nil orelse Bnds =:= []) of
         true -> seq_body(Body);
         false ->
@@ -297,12 +297,11 @@ expand_let_result(Bnds, Body, Rgs, Egs, Idx, OkCtor, ErrCtor) ->
             Var = al_car(B),
             Expr = al_nth(1, B),
             Rsym = al_sym((al_str(Rgs) ++ ("_" ++ al_str(Idx)))),
-            Esym = al_sym((al_str(Egs) ++ ("_" ++ al_str(Idx)))),
-            Rest = expand_let_result(al_cdr(Bnds), Body, Rgs, Egs, (Idx + 1), OkCtor, ErrCtor),
-            ['let', [[Rsym, Expr]], [match, Rsym, [[ErrCtor, Esym], [ErrCtor, Esym]], [[OkCtor, Var], Rest]]]
+            Rest = expand_let_result(al_cdr(Bnds), Body, Rgs, (Idx + 1), OkCtor, ErrCtor),
+            ['let', [[Rsym, Expr]], [match, Rsym, [[ErrCtor, '_'], Rsym], [[OkCtor, Var], Rest]]]
     end.
 
-%% Expands let-some into nested hygienic match forms that short-circuit and re-emit None.
+%% Expands let-some into nested hygienic match forms that short-circuit None values without re-invoking none-ctor.
 % local
 expand_let_some(Bnds, Body, Ogs, Idx, SomeCtor, NoneCtor) ->
     case (Bnds =:= nil orelse Bnds =:= []) of
@@ -313,7 +312,7 @@ expand_let_some(Bnds, Body, Ogs, Idx, SomeCtor, NoneCtor) ->
             Expr = al_nth(1, B),
             Osym = al_sym((al_str(Ogs) ++ ("_" ++ al_str(Idx)))),
             Rest = expand_let_some(al_cdr(Bnds), Body, Ogs, (Idx + 1), SomeCtor, NoneCtor),
-            ['let', [[Osym, Expr]], [match, Osym, [[NoneCtor], [NoneCtor]], [[SomeCtor, Var], Rest]]]
+            ['let', [[Osym, Expr]], [match, Osym, [[NoneCtor], Osym], [[SomeCtor, Var], Rest]]]
     end.
 
 %% Builds the short-circuiting let/if chain for and-let*, yielding the last bound value when
@@ -405,9 +404,9 @@ do_with_shadowed_p(BfLow, Bnds) ->
         false -> case (string:lowercase(al_str(al_car(al_car(Bnds)))) =:= BfLow) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> do_with_shadowed_p(BfLow, al_cdr(Bnds)) end
     end.
 
-%% Right-folds do-with bindings into nested bind calls with fresh hygienic gensyms for '_' discards.
+%% Right-folds do-with bindings into nested direct bind calls with fresh hygienic gensyms for '_' discards.
 % local
-expand_do_with(Bf, Dir, Bnds, Body, Dgs, Idx) ->
+expand_do_with(Bf, Bnds, Body, Dgs, Idx) ->
     case (Bnds =:= nil orelse Bnds =:= []) of
         true -> seq_body(Body);
         false ->
@@ -417,11 +416,8 @@ expand_do_with(Bf, Dir, Bnds, Body, Dgs, Idx) ->
                 true -> al_sym((al_str(Dgs) ++ ("_" ++ al_str(Idx))));
                 false -> Var
             end,
-            K = [lambda, [P], expand_do_with(Bf, Dir, al_cdr(Bnds), Body, Dgs, (Idx + 1))],
-            case al_truthy(Dir) of
-                true -> [Bf, al_nth(1, B), K];
-                false -> [funcall, Bf, al_nth(1, B), K]
-            end
+            K = [lambda, [P], expand_do_with(Bf, al_cdr(Bnds), Body, Dgs, (Idx + 1))],
+            [Bf, al_nth(1, B), K]
     end.
 
 %% Evaluates body forms in sequence when cond is truthy and returns nil otherwise.
@@ -568,7 +564,7 @@ and_let_star_(Bindings, Body) ->
 % @macro
 let_result(Arg1, Rest) ->
     P = parse_adt_let(Arg1, Rest, "result/Ok", "result/Err", "let-result"),
-    expand_let_result(al_nth(2, P), al_nth(3, P), 'r#', 'e#', 0, al_nth(0, P), al_nth(1, P)).
+    expand_let_result(al_nth(2, P), al_nth(3, P), 'r#', 0, al_nth(0, P), al_nth(1, P)).
 
 %% Short-circuiting sequential binder over Option ADTs; defaults to result/Some and result/None,
 %% or accepts an explicit leading (SomeCtor NoneCtor) pair for custom or module-local Option types.
@@ -615,9 +611,9 @@ do_with(BindFn, Bindings, Body) ->
                     case (Bindings =:= nil orelse Bindings =:= []) of
                         true -> ['let', [['bf#', BindFn]], seq_body(Body)];
                         false -> case (is_atom(BindFn) andalso al_null(do_with_shadowed_p(string:lowercase(al_str(BindFn)), Bindings))) of
-                            true -> expand_do_with(BindFn, true, Bindings, Body, 'd#', 0);
+                            true -> expand_do_with(BindFn, Bindings, Body, 'd#', 0);
                             false -> Bfsym = 'bf#',
-                            ['let', [[Bfsym, BindFn]], expand_do_with(Bfsym, nil, Bindings, Body, 'd#', 0)]
+                            ['let', [[Bfsym, BindFn]], expand_do_with(Bfsym, Bindings, Body, 'd#', 0)]
                         end
                     end
                 end

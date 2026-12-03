@@ -4212,8 +4212,87 @@
         (list '__xa_setq sksym (list '__xa_b_cdr sksym))))
     (list '__xa_recv_stash_put qsym)))
 
+;; Wraps a `recv-match` `:when` guard so skipped, peeked, and remaining stashed messages are stored in
+;; `TLS[65480]` in FIFO order before evaluating `rguard`, surviving `xa-try` and `catch-return` unwinds,
+;; matching `sksym` prefix positions on nested `recv` and flagging `stlsym` if the guard consumes `mgsym`.
+(def xa-mac-recv-guard-wrap (rguard mgsym qsym sksym stlsym gid)
+  (let* ((g0 (xa-mac-gensym gid))
+         (accsym (car g0))
+         (g1 (xa-mac-gensym (cdr g0)))
+         (tmpsym (car g1))
+         (g2 (xa-mac-gensym (cdr g1)))
+         (savedsym (car g2))
+         (g3 (xa-mac-gensym (cdr g2)))
+         (gvsym (car g3))
+         (g4 (xa-mac-gensym (cdr g3)))
+         (postsym (car g4))
+         (g5 (xa-mac-gensym (cdr g4)))
+         (presym (car g5))
+         (g6 (xa-mac-gensym (cdr g5)))
+         (cursym (car g6))
+         (g7 (xa-mac-gensym (cdr g6)))
+         (fndsym (car g7))
+         (g8 (xa-mac-gensym (cdr g7)))
+         (sfsym (car g8))
+         (build-saved
+           (list 'let
+             (list
+               (list accsym (list '__xa_b_cons mgsym qsym))
+               (list tmpsym sksym))
+             (list '__xa_while (list '__xa_b_pairp tmpsym)
+               (list 'progn
+                 (list '__xa_setq accsym (list '__xa_b_cons (list '__xa_b_car tmpsym) accsym))
+                 (list '__xa_setq tmpsym (list '__xa_b_cdr tmpsym))))
+             accsym))
+         (reconcile
+           (list 'let
+             (list
+               (list sfsym (list 'if (list '__xa_b_null sksym) nil (list '__xa_b_reverse sksym)))
+               (list presym nil)
+               (list cursym postsym)
+               (list fndsym nil))
+             (list '__xa_while (list 'and (list '__xa_b_not fndsym) (list '__xa_b_pairp cursym))
+               (list 'if (list 'and (list '__xa_b_pairp sfsym)
+                           (list '__xa_b_eq (list '__xa_b_car cursym) (list '__xa_b_car sfsym)))
+                 (list 'progn
+                   (list '__xa_setq presym (list '__xa_b_cons (list '__xa_b_car cursym) presym))
+                   (list '__xa_setq cursym (list '__xa_b_cdr cursym))
+                   (list '__xa_setq sfsym (list '__xa_b_cdr sfsym)))
+                 (list 'if (list '__xa_b_pairp sfsym)
+                   (list '__xa_setq sfsym (list '__xa_b_cdr sfsym))
+                   (list 'if (list '__xa_b_eq (list '__xa_b_car cursym) mgsym)
+                     (list 'progn
+                       (list '__xa_setq fndsym t)
+                       (list '__xa_setq cursym (list '__xa_b_cdr cursym)))
+                     (list 'progn
+                       (list '__xa_setq presym (list '__xa_b_cons (list '__xa_b_car cursym) presym))
+                       (list '__xa_setq cursym (list '__xa_b_cdr cursym)))))))
+             (list 'if fndsym
+               (list 'progn
+                 (list '__xa_setq sksym presym)
+                 (list '__xa_setq qsym cursym))
+               (list 'progn
+                 (list '__xa_setq stlsym t)
+                 (list '__xa_setq sksym nil)
+                 (list '__xa_setq qsym postsym)))))
+         (wrapped
+           (list 'let (list (list savedsym build-saved))
+             (list '__xa_recv_stash_put savedsym)
+             (list 'let (list (list gvsym rguard))
+               (list 'let (list (list postsym (list '__xa_recv_stash_take)))
+                 (list 'if (list '__xa_b_eq postsym savedsym) nil reconcile))
+               gvsym))))
+    (cons wrapped (cdr g8))))
+
+;; Checks whether any parsed `recv-match` pattern clause carries a `:when` guard.
+(def xa-mac-recv-has-guard-p (pcls)
+  (cond
+    ((null pcls) nil)
+    ((nth 1 (car (car pcls))) t)
+    (t (xa-mac-recv-has-guard-p (cdr pcls)))))
+
 ;; Compiles `recv-match` arms into pattern tests that restore skipped messages, store the result, and stop the loop.
-(def xa-mac-recv-clauses-loop (rcls mgsym qsym sksym rssym dnsym allow-adt stbl gid acc)
+(def xa-mac-recv-clauses-loop (rcls mgsym qsym sksym rssym dnsym stlsym any-g allow-adt stbl gid acc)
   (if (null rcls)
     (cond
       ((null acc) (cons nil gid))
@@ -4223,7 +4302,7 @@
            (hdr (car cl))
            (pat (car hdr))
            (hasg (nth 1 hdr))
-           (rguard (car (cdr cl)))
+           (rguard0 (car (cdr cl)))
            (rbody (cdr (cdr cl)))
            (_dup (xa-mac-pat-dup-loop (list pat) nil nil allow-adt stbl 1 0 0))
            (_orok (xa-mac-check-or-vars-pat pat allow-adt stbl))
@@ -4233,8 +4312,10 @@
                   (list '__xa_setq rssym bexpr0)
                   (list '__xa_setq dnsym t)
                   t))
-           (mr (xa-mac-match-clause-one pat hasg rguard act mgsym allow-adt stbl gid nil)))
-      (xa-mac-recv-clauses-loop (cdr rcls) mgsym qsym sksym rssym dnsym allow-adt stbl (cdr mr) (cons (car mr) acc)))))
+           (gw (if hasg (xa-mac-recv-guard-wrap rguard0 mgsym qsym sksym stlsym gid) (cons rguard0 gid)))
+           (mr (xa-mac-match-clause-one pat hasg (car gw) act mgsym allow-adt stbl (cdr gw) nil))
+           (cl-expr (if any-g (list 'if stlsym nil (car mr)) (car mr))))
+      (xa-mac-recv-clauses-loop (cdr rcls) mgsym qsym sksym rssym dnsym stlsym any-g allow-adt stbl (cdr mr) (cons cl-expr acc)))))
 
 ;; Lowers `recv-match` into an actor mailbox-scanning `__xa_while` loop with stash preservation and optional deadline.
 (def xa-mac-expand-recv-match (rws stbl gid)
@@ -4242,6 +4323,7 @@
          (pcls (car sp))
          (hasafter (nth 1 sp))
          (aspec (nth 2 sp))
+         (any-g (xa-mac-recv-has-guard-p pcls))
          (allow-adt (or (not (null (xa-mac-adt-detect-recv pcls stbl))) (xa-mac-has-any-adt-p pcls stbl)))
          (g0 (xa-mac-gensym gid))
          (dlsym (car g0))
@@ -4259,7 +4341,9 @@
          (mgsym (car g6))
          (g7 (xa-mac-gensym (cdr g6)))
          (gotsym (car g7))
-         (cr (xa-mac-recv-clauses-loop (reverse pcls) mgsym qsym sksym rssym dnsym allow-adt stbl (cdr g7) nil))
+         (g8 (xa-mac-gensym (cdr g7)))
+         (stlsym (car g8))
+         (cr (xa-mac-recv-clauses-loop (reverse pcls) mgsym qsym sksym rssym dnsym stlsym any-g allow-adt stbl (cdr g8) nil))
          (match-expr (car cr))
          (gid-f (cdr cr))
          (ams (if hasafter (car aspec) nil))
@@ -4274,16 +4358,21 @@
              (list 'progn
                (list '__xa_setq mgsym (list '__xa_b_car qsym))
                (list '__xa_setq qsym (list '__xa_b_cdr qsym))
+               (list '__xa_setq stlsym nil)
                (list '__xa_setq hvsym t))
              (list 'let (list (list gotsym (list '__xa_recv_mbox_raw dlsym)))
                (list 'if (list '__xa_b_null gotsym)
                  to-act
                  (list 'progn
                    (list '__xa_setq mgsym (list '__xa_b_cdr gotsym))
+                   (list '__xa_setq stlsym nil)
                    (list '__xa_setq hvsym t))))))
          (disp (if (null match-expr)
                  (list '__xa_setq sksym (list '__xa_b_cons mgsym sksym))
-                 (list 'if match-expr nil (list '__xa_setq sksym (list '__xa_b_cons mgsym sksym)))))
+                 (list 'if match-expr nil
+                   (if any-g
+                     (list 'if stlsym nil (list '__xa_setq sksym (list '__xa_b_cons mgsym sksym)))
+                     (list '__xa_setq sksym (list '__xa_b_cons mgsym sksym))))))
          (wloop (list '__xa_while (list '__xa_b_not dnsym)
                   (list 'progn
                     pop-or-wait
@@ -4296,7 +4385,8 @@
                    (list dnsym nil)
                    (list rssym nil)
                    (list hvsym nil)
-                   (list mgsym nil))
+                   (list mgsym nil)
+                   (list stlsym nil))
                  wloop
                  rssym))
          (_chk (xa-mac-sbx-chk form stbl)))
@@ -4815,14 +4905,23 @@
     nil))
 
 ;; Rejects call-head uses of internal compiler ops or reserved `__xa_` symbols (allowing reader-generated
-;; `__xa_vec_lit`).
-(def xa-chk-bad-op-head-p (s)
+;; `__xa_vec_lit`, safe hygienic macro builtin aliases, and stash hooks only in trusted evaluator builds).
+(def xa-chk-bad-op-head-opts (s allow-stash)
   (if (and (fx>= (len s) 5) (fx= (at s 0) 95) (fx= (at s 1) 95))
     (let ((low (string-downcase s)))
-      (if (xa-internal-op-name-p low)
-        t
-        (and (equal (sub low 0 5) "__xa_") (not (equal low "__xa_vec_lit")))))
+      (cond
+        ((and allow-stash (or (equal low "__xa_recv_stash_take") (equal low "__xa_recv_stash_put"))) nil)
+        ((xa-internal-op-name-p low) t)
+        (t
+         (and (equal (sub low 0 5) "__xa_")
+           (not (equal low "__xa_vec_lit"))
+           (not (equal low "__xa_b_xa-try"))
+           (not (equal low "__xa_b_error"))))))
     nil))
+
+;; Rejects call-head uses of internal compiler ops or reserved `__xa_` symbols in normal user code.
+(def xa-chk-bad-op-head-p (s)
+  (xa-chk-bad-op-head-opts s nil))
 
 ;; Pushes all elements (including any improper dotted tail) of a list onto an explicit validation worklist.
 (def xa-chk-push-list (xs acc)
@@ -4927,7 +5026,7 @@
                (cond
                  ((or (equal hn "quote") (equal hn "__xa_vec_lit"))
                   (xa-chk-pat-loop rem))
-                 ((xa-chk-bad-op-head-p hn)
+                 ((xa-chk-bad-bind-p hn nil)
                   (error (cat "Forbidden internal compiler op in user code: " (str hd))))
                  (t (xa-chk-pat-loop (xa-chk-push-list (cdr p) rem)))))
              (xa-chk-pat-loop (xa-chk-push-list p rem)))))))))
@@ -5249,17 +5348,17 @@
     t))
 
 ;; Runs shape, duplicate-binder, and internal-op checks on a compound user form before macro expansion.
-(def xa-chk-internal-form (hd hn args istop rem)
+(def xa-chk-internal-form (hd hn args istop rem allow-stash)
   (let ((_shape (xa-chk-shape-form hn args)))
     (cond
-      ((equal hn "quote") (xa-check-internal-loop rem))
+      ((equal hn "quote") (xa-check-internal-loop rem allow-stash))
       ((equal hn "__xa_vec_lit")
        (if (< (xa-chk-plen args 0) 0)
          (error "Malformed vector literal: improper argument list")
-         (xa-check-internal-loop rem)))
+         (xa-check-internal-loop rem allow-stash)))
       (t
        (let ((_dup (xa-chk-dup-form hn args)))
-         (xa-chk-internal-form-b hd hn args istop rem))))))
+         (xa-chk-internal-form-b hd hn args istop rem allow-stash))))))
 
 ;; Extracts depth-0 `,` and `,@` unquoted expressions from a `quasiquote` template onto the top-level-tagged
 ;; check stack.
@@ -5331,53 +5430,53 @@
     (t t)))
 
 ;; Dispatches per-special-form traversal rules for the pre-expansion internal-op security and hygiene check.
-(def xa-chk-internal-form-b (hd hn args istop rem)
+(def xa-chk-internal-form-b (hd hn args istop rem allow-stash)
   (cond
     ((or (equal hn "quote") (equal hn "__xa_vec_lit"))
-     (xa-check-internal-loop rem))
+     (xa-check-internal-loop rem allow-stash))
     ((equal hn "quasiquote")
      (if (and (pairp args) (null (cdr args)))
-       (xa-check-internal-loop (xa-chk-push-qq-unq (list (cons (car args) 0)) rem))
-       (xa-check-internal-loop rem)))
+       (xa-check-internal-loop (xa-chk-push-qq-unq (list (cons (car args) 0)) rem) allow-stash)
+       (xa-check-internal-loop rem allow-stash)))
     ((and istop (equal hn "defmacro"))
      (if (and (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args))))
        (let* ((_mok (if (and (symbolp (car args)) (xa-chk-bad-bind-p (str (car args)) nil))
                       (error (cat "Forbidden internal compiler op in user code: " (str (car args))))
                       t))
               (_pok (xa-chk-defmacro-params-bad (nth 1 args))))
-         (xa-check-internal-loop (xa-chk-push-exprs (cdr (cdr args)) nil rem)))
-       (xa-check-internal-loop rem)))
-    ((xa-chk-bad-op-head-p hn)
+         (xa-check-internal-loop (xa-chk-push-exprs (cdr (cdr args)) nil rem) allow-stash))
+       (xa-check-internal-loop rem allow-stash)))
+    ((xa-chk-bad-op-head-opts hn allow-stash)
      (error (cat "Forbidden internal compiler op in user code: " (str hd))))
     ((or (equal hn "let") (equal hn "par-let") (equal hn "let*"))
      (if (pairp args)
-       (xa-check-internal-loop (xa-chk-push-exprs (cdr args) nil (xa-chk-let-bnds (car args) rem)))
-       (xa-check-internal-loop (xa-chk-push-exprs args nil rem))))
-    ((equal hn "cond") (xa-check-internal-loop (xa-chk-cond-cls args rem)))
+       (xa-check-internal-loop (xa-chk-push-exprs (cdr args) nil (xa-chk-let-bnds (car args) rem)) allow-stash)
+       (xa-check-internal-loop (xa-chk-push-exprs args nil rem) allow-stash)))
+    ((equal hn "cond") (xa-check-internal-loop (xa-chk-cond-cls args rem) allow-stash))
     ((equal hn "case")
      (if (pairp args)
-       (xa-check-internal-loop (cons (cons (car args) nil) (xa-chk-case-cls (cdr args) rem)))
-       (xa-check-internal-loop (xa-chk-push-exprs args nil rem))))
+       (xa-check-internal-loop (cons (cons (car args) nil) (xa-chk-case-cls (cdr args) rem)) allow-stash)
+       (xa-check-internal-loop (xa-chk-push-exprs args nil rem) allow-stash)))
     ((equal hn "match")
      (if (pairp args)
-       (xa-check-internal-loop (cons (cons (car args) nil) (xa-chk-match-cls (cdr args) rem)))
-       (xa-check-internal-loop (xa-chk-push-exprs args nil rem))))
+       (xa-check-internal-loop (cons (cons (car args) nil) (xa-chk-match-cls (cdr args) rem)) allow-stash)
+       (xa-check-internal-loop (xa-chk-push-exprs args nil rem) allow-stash)))
     ((equal hn "recv-match")
-     (xa-check-internal-loop (xa-chk-recv-cls args rem)))
+     (xa-check-internal-loop (xa-chk-recv-cls args rem) allow-stash))
     ((or (equal hn "lambda") (equal hn "mv-let") (equal hn "bind"))
      (if (pairp args)
        (let ((rem1 (xa-chk-syms-or-exprs (car args) nil rem)))
-         (xa-check-internal-loop (xa-chk-push-exprs (cdr args) nil rem1)))
-       (xa-check-internal-loop (xa-chk-push-exprs args nil rem))))
+         (xa-check-internal-loop (xa-chk-push-exprs (cdr args) nil rem1) allow-stash))
+       (xa-check-internal-loop (xa-chk-push-exprs args nil rem) allow-stash)))
     ((or (equal hn "setq") (equal hn "defvar"))
      (if (pairp args)
        (let ((vn (car args)))
          (if (symbolp vn)
            (if (xa-chk-bad-bind-p (str vn) (equal hn "setq"))
              (error (cat "Forbidden internal compiler op in user code: " (str vn)))
-             (xa-check-internal-loop (xa-chk-push-exprs (cdr args) nil rem)))
-           (xa-check-internal-loop (xa-chk-push-exprs args nil rem))))
-       (xa-check-internal-loop (xa-chk-push-exprs args nil rem))))
+             (xa-check-internal-loop (xa-chk-push-exprs (cdr args) nil rem) allow-stash))
+           (xa-check-internal-loop (xa-chk-push-exprs args nil rem) allow-stash)))
+       (xa-check-internal-loop (xa-chk-push-exprs args nil rem) allow-stash)))
     ((and istop
        (or (equal hn "defun")
          (equal hn "def")
@@ -5395,20 +5494,20 @@
                 (rest (cdr (cdr args))))
            (if (xa-defun-has-ret-p rest)
              (let ((_rok (xa-chk-decl-loop (list (nth 1 rest)))))
-               (xa-check-internal-loop (xa-chk-push-exprs (cdr (cdr rest)) nil rem)))
-             (xa-check-internal-loop (xa-chk-push-exprs rest nil rem))))
-         (xa-check-internal-loop (xa-chk-push-exprs args nil rem)))))
+               (xa-check-internal-loop (xa-chk-push-exprs (cdr (cdr rest)) nil rem) allow-stash))
+             (xa-check-internal-loop (xa-chk-push-exprs rest nil rem) allow-stash)))
+         (xa-check-internal-loop (xa-chk-push-exprs args nil rem) allow-stash))))
     ((and istop
        (or (equal hn "defstruct") (equal hn "struct") (equal hn "data") (equal hn "type")))
      (let ((_dok (xa-chk-decl-loop (xa-chk-push-list args nil))))
-       (xa-check-internal-loop rem)))
+       (xa-check-internal-loop rem allow-stash)))
     ((and istop (equal hn "export"))
-     (xa-check-internal-loop (xa-chk-syms-or-exprs args nil rem)))
-    (t (xa-check-internal-loop (xa-chk-push-exprs args nil rem)))))
+     (xa-check-internal-loop (xa-chk-syms-or-exprs args nil rem) allow-stash))
+    (t (xa-check-internal-loop (xa-chk-push-exprs args nil rem) allow-stash))))
 
 ;; Explicit-stack driver checking all user forms for malformed special forms, duplicate binders, and
 ;; forbidden `__xa_*` ops.
-(def xa-check-internal-loop (stk)
+(def xa-check-internal-loop (stk allow-stash)
   (if (null stk)
     t
     (let* ((top (car stk))
@@ -5420,22 +5519,27 @@
          (let ((sn (str expr)))
            (if (xa-chk-bad-val-sym-p sn)
              (error (cat "Forbidden internal compiler op in user code: " sn))
-             (xa-check-internal-loop rem))))
-        ((null (pairp expr)) (xa-check-internal-loop rem))
+             (xa-check-internal-loop rem allow-stash))))
+        ((null (pairp expr)) (xa-check-internal-loop rem allow-stash))
         (t
          (let ((hd (car expr)))
            (if (symbolp hd)
-             (xa-chk-internal-form hd (string-downcase (str hd)) (cdr expr) istop rem)
-             (xa-check-internal-loop (xa-chk-push-exprs expr nil rem)))))))))
+             (xa-chk-internal-form hd (string-downcase (str hd)) (cdr expr) istop rem allow-stash)
+             (xa-check-internal-loop (xa-chk-push-exprs expr nil rem) allow-stash))))))))
+
+;; Preflight gate ensuring forms contain no malformed special forms, duplicate binders, or internal ops
+;; (optionally allowing host stash ops in trusted evaluator builds).
+(def xa-check-no-internal-ops-opts (forms allow-stash)
+  (xa-check-internal-loop (xa-chk-push-exprs forms t nil) allow-stash))
 
 ;; Preflight gate ensuring raw user code contains no malformed special forms, duplicate binders, or internal
 ;; `__xa_*` ops.
 (def xa-check-no-internal-ops (forms)
-  (xa-check-internal-loop (xa-chk-push-exprs forms t nil)))
+  (xa-check-no-internal-ops-opts forms nil))
 
 ;; Lightweight explicit-stack scan rejecting forbidden `__xa_*` symbols without re-running full special-form
 ;; shape checks.
-(def xa-chk-int-syms-loop (stk)
+(def xa-chk-int-syms-loop (stk allow-stash)
   (if (null stk)
     t
     (let ((e (car stk))
@@ -5445,8 +5549,8 @@
          (let ((sn (str e)))
            (if (xa-chk-bad-val-sym-p sn)
              (error (cat "Forbidden internal compiler op in user code: " sn))
-             (xa-chk-int-syms-loop rem))))
-        ((null (pairp e)) (xa-chk-int-syms-loop rem))
+             (xa-chk-int-syms-loop rem allow-stash))))
+        ((null (pairp e)) (xa-chk-int-syms-loop rem allow-stash))
         (t
          (let ((hd (car e))
                (tl (cdr e)))
@@ -5454,19 +5558,24 @@
              (let ((hn (string-downcase (str hd))))
                (cond
                  ((or (equal hn "quote") (equal hn "__xa_vec_lit"))
-                  (xa-chk-int-syms-loop rem))
+                  (xa-chk-int-syms-loop rem allow-stash))
                  ((equal hn "quasiquote")
                   (if (and (pairp tl) (null (cdr tl)))
-                    (xa-chk-int-syms-loop (xa-chk-push-qq-unq-raw (list (cons (car tl) 0)) rem))
-                    (xa-chk-int-syms-loop rem)))
-                 ((xa-chk-bad-op-head-p hn)
+                    (xa-chk-int-syms-loop (xa-chk-push-qq-unq-raw (list (cons (car tl) 0)) rem) allow-stash)
+                    (xa-chk-int-syms-loop rem allow-stash)))
+                 ((xa-chk-bad-op-head-opts hn allow-stash)
                   (error (cat "Forbidden internal compiler op in user code: " (str hd))))
-                 (t (xa-chk-int-syms-loop (xa-chk-push-list tl rem)))))
-             (xa-chk-int-syms-loop (xa-chk-push-list e rem)))))))))
+                 (t (xa-chk-int-syms-loop (xa-chk-push-list tl rem) allow-stash))))
+             (xa-chk-int-syms-loop (xa-chk-push-list e rem) allow-stash))))))))
+
+;; Post-module/macro guard ensuring expanded code introduces no forbidden `__xa_*` references
+;; (optionally allowing host stash ops in trusted evaluator builds).
+(def xa-check-no-internal-syms-only-opts (forms allow-stash)
+  (xa-chk-int-syms-loop (xa-chk-push-list forms nil) allow-stash))
 
 ;; Post-module/macro guard ensuring expanded code introduces no forbidden user-facing `__xa_*` symbol references.
 (def xa-check-no-internal-syms-only (forms)
-  (xa-chk-int-syms-loop (xa-chk-push-list forms nil)))
+  (xa-check-no-internal-syms-only-opts forms nil))
 
 ;; Recognizes reserved `xa-std-*` stdlib and `__xa_*` internal names that sandboxed code may not redefine.
 (def xa-sb-std-or-int-name-p (s)
@@ -5479,7 +5588,8 @@
 (def xa-sb-check-no-std-redef (forms)
   (if (null forms)
     t
-    (let ((f (car forms)))
+    (let* ((f0 (car forms))
+           (f (if (and (pairp f0) (equal (car f0) '__xa_mod_top) (pairp (cdr (cdr f0)))) (nth 2 f0) f0)))
       (if (and (pairp f) (symbolp (car f)))
         (let ((hn (string-downcase (str (car f)))))
           (if (or (equal hn "defun")
@@ -5487,11 +5597,11 @@
                 (equal hn "def")
                 (equal hn "def-")
                 (equal hn "defvar"))
-            (if (and (pairp (cdr f))
-                  (symbolp (nth 1 f))
-                  (xa-sb-std-or-int-name-p (str (nth 1 f))))
-              (error "Sandbox forbids redefining stdlib/internal functions")
-              (xa-sb-check-no-std-redef (cdr forms)))
+            (let ((nm (if (pairp (cdr f)) (xa-def-hdr-name (nth 1 f)) nil)))
+              (if (and (not (null nm))
+                    (xa-sb-std-or-int-name-p (str nm)))
+                (error "Sandbox forbids redefining stdlib/internal functions")
+                (xa-sb-check-no-std-redef (cdr forms))))
             (xa-sb-check-no-std-redef (cdr forms))))
         (xa-sb-check-no-std-redef (cdr forms))))))
 
@@ -7292,6 +7402,17 @@
                 (cons (car pr) (xa-mtp-list (cdr cl) (cdr pr) mlex env)))))
            acc))))))
 
+;; Qualifies a macro-template call head, rewriting unshadowed `xa-try`/`error` builtins to unshadowable `__xa_b_*` aliases.
+(def xa-mtp-call-head (s sc env)
+  (let ((r (xa-mtp-sym s sc env)))
+    (if (and (symbolp r) (eq r s) (not (null s)))
+      (let ((nm (string-downcase (str s))))
+        (if (and (null (xa-sb-has-p nm sc))
+                 (or (equal nm "xa-try") (equal nm "error")))
+          (sym (cat "__xa_b_" nm))
+          r))
+      r)))
+
 ;; Core scope-aware macro-template walker qualifying free module symbols while leaving binders, quotes, and
 ;; decls intact.
 (def xa-mtp-expr (f sc mlex env)
@@ -7337,7 +7458,7 @@
               (equal hn "values") (equal hn "with-arena") (equal hn "future") (equal hn "->>"))
           (cons (car f) (xa-mtp-list (cdr f) sc mlex env)))
          (t
-          (cons (xa-mtp-sym (car f) sc env) (xa-mtp-list (cdr f) sc mlex env))))))))
+          (cons (xa-mtp-call-head (car f) sc env) (xa-mtp-list (cdr f) sc mlex env))))))))
 
 ;; names a template defines itself (def/defun/defmacro heads at any depth): they belong to the use site
 (def xa-mtp-def-names (stk sc)
@@ -9195,7 +9316,8 @@
 (def xa-prep-user-std-defs (forms acc)
   (if (null forms)
     acc
-    (let ((f (car forms)))
+    (let* ((f0 (car forms))
+           (f (if (and (pairp f0) (equal (car f0) '__xa_mod_top) (pairp (cdr (cdr f0)))) (nth 2 f0) f0)))
       (if (and (pairp f) (symbolp (car f)))
         (if (and (xa-prep-def-head-p (string-downcase (str (car f))))
               (pairp (cdr f))
@@ -9222,28 +9344,29 @@
 (def xa-prep-first-std-def (forms)
   (if (null forms)
     "xa-std-"
-    (let ((f (car forms)))
-      (if (and (pairp f)
-            (symbolp (car f))
+    (let* ((f0 (car forms))
+           (f (if (and (pairp f0) (equal (car f0) '__xa_mod_top) (pairp (cdr (cdr f0)))) (nth 2 f0) f0))
+           (nm (if (and (pairp f) (symbolp (car f)) (pairp (cdr f))) (xa-def-hdr-name (nth 1 f)) nil)))
+      (if (and (not (null nm))
             (xa-prep-def-head-p (string-downcase (str (car f))))
-            (pairp (cdr f))
-            (symbolp (nth 1 f))
-            (xa-prep-std-name-p (str (nth 1 f))))
-        (str (nth 1 f))
+            (xa-prep-std-name-p (str nm)))
+        (str nm)
         (xa-prep-first-std-def (cdr forms))))))
 
-;; User programs may redefine builtin names (reverse, get, str, ...). The embedded stdlib is compiled in the same
-;; namespace, so its calls to such builtins are respelled __xa_b_<name> (always the real builtin) before it is parsed.
+;; User programs may redefine builtin names (reverse, get, str, ...), including via generic headers
+;; `(def (name tv...) ...)`. The embedded stdlib is compiled in the same namespace, so its calls to such
+;; builtins are respelled __xa_b_<name> (always the real builtin) before it is parsed.
 ;; Collects builtin names redefined by user code so embedded-stdlib calls to them can be respelled `__xa_b_<name>`.
 (def xa-prep-shadow-names (forms acc)
   (if (null forms)
     acc
-    (let ((f (car forms)))
-      (if (and (pairp f) (symbolp (car f)) (pairp (cdr f)) (symbolp (nth 1 f)))
-        (if (and (xa-prep-def-head-p (string-downcase (str (car f))))
-                 (null (null (xa-builtin-info (string-downcase (str (nth 1 f)))))))
-          (xa-prep-shadow-names (cdr forms) (cons (string-downcase (str (nth 1 f))) acc))
-          (xa-prep-shadow-names (cdr forms) acc))
+    (let* ((f0 (car forms))
+           (f (if (and (pairp f0) (equal (car f0) '__xa_mod_top) (pairp (cdr (cdr f0)))) (nth 2 f0) f0))
+           (nm (if (and (pairp f) (symbolp (car f)) (pairp (cdr f))) (xa-def-hdr-name (nth 1 f)) nil)))
+      (if (and (not (null nm))
+               (xa-prep-def-head-p (string-downcase (str (car f))))
+               (null (null (xa-builtin-info (string-downcase (str nm))))))
+        (xa-prep-shadow-names (cdr forms) (cons (string-downcase (str nm)) acc))
         (xa-prep-shadow-names (cdr forms) acc)))))
 
 ;; Tests whether the byte following a candidate builtin name in stdlib source text is a Lisp token delimiter.
@@ -9730,7 +9853,7 @@
               (f1 (xa-fe-flag-set flags 1 (and (equal (fxand flags 1) 0) (xa-nvl-has-vec (list (car args) (nth 1 args)))))))
          (xa-fe-scan-loop (xa-chk-push-exprs (cdr (cdr args)) nil rem) f1))
        (xa-fe-scan-loop rem flags)))
-    ((xa-chk-bad-op-head-p hn)
+    ((xa-chk-bad-op-head-opts hn (not (equal (fxand flags 8) 0)))
      (error (cat "Forbidden internal compiler op in user code: " (str hd))))
     ((equal hn "defvar")
      (let ((_ok (if (and (pairp args) (symbolp (car args)) (xa-chk-bad-bind-p (str (car args)) nil))
@@ -9891,9 +10014,13 @@
                     (xa-fe-scan-form hd (string-downcase raw) args istop rem flags)))))
              (xa-fe-scan-loop (xa-chk-push-exprs expr nil rem) flags))))))))
 
+;; Entry point executing the fused frontend validation and feature-flag scan (flag bit 8 allows host stash ops).
+(def xa-fe-scan-forms-opts (forms allow-stash)
+  (xa-fe-scan-loop (xa-chk-push-exprs forms t nil) (if allow-stash 8 0)))
+
 ;; Entry point executing the fused frontend validation and feature-flag scan over raw user forms.
 (def xa-fe-scan-forms (forms)
-  (xa-fe-scan-loop (xa-chk-push-exprs forms t nil) 0))
+  (xa-fe-scan-forms-opts forms nil))
 
 ;; Sandbox frontend pipeline: fused scan, conditional literal/module/macro expansion with node cap, and
 ;; stdlib prepending.
@@ -9913,9 +10040,10 @@
                    (xa-prep-embed-std expanded))))
     (cons expanded pforms)))
 
-;; Standard frontend pipeline running only the passes flagged by `xa-fe-scan-forms`, optionally embedding the stdlib.
-(def xa-prep-forms-with (forms0 embed)
-  (let* ((flags (xa-fe-scan-forms forms0))
+;; Frontend pipeline running only the passes flagged by `xa-fe-scan-forms-opts`, optionally embedding stdlib
+;; and allowing host stash ops in trusted evaluator builds.
+(def xa-prep-forms-opts (forms0 embed allow-stash)
+  (let* ((flags (xa-fe-scan-forms-opts forms0 allow-stash))
          (forms (if (not (equal (fxand flags 1) 0)) (xa-nvl-forms forms0) forms0))
          (hasmod (not (equal (fxand flags 2) 0)))
          (modded (if hasmod (xa-expand-modules forms) forms))
@@ -9926,6 +10054,10 @@
               (xa-expand-macros-body modded 0))
              (t modded))))
     (if embed (xa-prep-embed-std expanded) expanded)))
+
+;; Standard frontend pipeline running only the passes flagged by `xa-fe-scan-forms`, optionally embedding the stdlib.
+(def xa-prep-forms-with (forms0 embed)
+  (xa-prep-forms-opts forms0 embed nil))
 
 ;; Default frontend preparation entry point running full expansion and embedding the stdlib.
 (def xa-prep-forms (forms0)
@@ -13681,12 +13813,45 @@
 (def xa-gtyp-join2 (t1 t2 dyn)
   (xa-gtyp-join-eval t1 t2 nil dyn 0))
 
-;; Updates a variable's generic type in `(type-map . variant-fields-map)` and clears any stale ADT variant
-;; refinement for that name.
+;; Updates a variable's generic type in `(type-map . variant-fields-map)`, bumps its binding version to
+;; invalidate older aliases on shadowing, and clears any stale ADT variant refinement or alias for that name.
 (def xa-gtyp-env-put (vn tp env)
   (let* ((tm (xa-avl-put vn tp (car env)))
-         (vt (if (null (cdr env)) nil (xa-avl-put vn nil (cdr env)))))
-    (cons tm vt)))
+         (vt0 (cdr env))
+         (vkey (cat " ?ver:" vn))
+         (vh (if (null vt0) nil (xa-avl-get vkey vt0)))
+         (nver (if (null vh) 1 (+ (cdr vh) 1)))
+         (vt1 (xa-avl-put vkey nver (xa-avl-put (cat " ?al:" vn) nil (xa-avl-put vn nil vt0)))))
+    (cons tm vt1)))
+
+;; Binds `vn` to `tp` and records a version-checked immutable alias to `rhs` when `rhs` is an unmutated local symbol.
+(def xa-gtyp-env-put-alias (vn tp rhs evalenv mset cenv)
+  (let ((e1 (xa-gtyp-env-put vn tp cenv)))
+    (if (and (symbolp rhs) (not (null rhs)) (null (xa-sb-has-p vn mset)))
+      (let ((rnm (str rhs)))
+        (if (and (not (equal rnm vn))
+              (null (xa-sb-has-p rnm mset))
+              (not (null (xa-avl-get rnm (car evalenv)))))
+          (let* ((evh (if (null (cdr evalenv)) nil (xa-avl-get (cat " ?ver:" rnm) (cdr evalenv))))
+                 (rver (if (null evh) 0 (cdr evh))))
+            (cons (car e1) (xa-avl-put (cat " ?al:" vn) (cons rnm rver) (cdr e1))))
+          e1))
+      e1)))
+
+;; Propagates an ADT variant refinement along version-checked immutable `let` aliases (e.g., `match` scrutinee temps).
+(def xa-gtyp-refine-alias-chain (cur rt vfields env1 vt1 steps)
+  (let* ((env2 (if (null rt) env1 (xa-avl-put cur rt env1)))
+         (vt2 (xa-avl-put cur vfields vt1))
+         (ahit (if (<= steps 0) nil (xa-avl-get (cat " ?al:" cur) vt2))))
+    (if (or (null ahit) (null (cdr ahit)))
+      (cons env2 vt2)
+      (let* ((tgt (car (cdr ahit)))
+             (ever (cdr (cdr ahit)))
+             (vh (xa-avl-get (cat " ?ver:" tgt) vt2))
+             (aver (if (null vh) 0 (cdr vh))))
+        (if (equal aver ever)
+          (xa-gtyp-refine-alias-chain tgt rt vfields env2 vt2 (- steps 1))
+          (cons env2 vt2))))))
 
 ;; Shadows a list of newly bound variable names to `nil` (`any`) in the generic type environment.
 (def xa-gtyp-env-shadow (syms env)
@@ -13726,25 +13891,43 @@
                     (if (and (>= idx 0) (< idx (xa-list-len rawvars)))
                       (let* ((rawfields (cdr (nth idx rawvars)))
                              (tmap (if isgen (xa-gtyp-bind-tmap tparams targs nil) nil))
-                             (vfields (xa-gtyp-raw-list rawfields tmap st0 nil)))
-                        (cons (car env) (xa-avl-put vnm vfields (cdr env))))
+                             (vfields (xa-gtyp-raw-list rawfields tmap st0 nil))
+                             (rt (if isgen
+                                   (let* ((vtmap (xa-gtyp-variant-tmap tparams rawfields tmap))
+                                          (ntargs (xa-gtyp-uvs-from-tmap tparams vtmap nil)))
+                                     (list "g" tname ntargs))
+                                   nil)))
+                        (xa-gtyp-refine-alias-chain vnm rt vfields (car env) (cdr env) 16))
                       env))
                   env))
               env))
           env)))))
 
-;; Extracts `(var-name . tag-int)` from an ADT discriminant equality test `(eq|fx=|= (vec-ref|__xa_b_vec-ref v 0) k)`.
-(def xa-gtyp-tag-eq-pair (condexpr)
+;; Verifies a builtin operator symbol in a refinement guard is unshadowed (either a `__xa_b_` alias or absent
+;; from lexical `env` and module `funs`).
+(def xa-gtyp-unshadowed-bi-p (raw-hn env state)
+  (or (xa-bi-alias-p raw-hn)
+    (and (null (xa-avl-get raw-hn (car env)))
+      (null (xa-sb-get raw-hn (nth 1 state))))))
+
+;; Extracts `(var-name . tag-int)` from an unshadowed ADT discriminant equality test `(eq|fx=|= (vec-ref v 0) k)`.
+(def xa-gtyp-tag-eq-pair (condexpr env state)
   (if (and (pairp condexpr) (symbolp (car condexpr)) (equal (xa-list-len (cdr condexpr)) 2))
-    (let ((hn (xa-bi-name (str (car condexpr)))))
-      (if (or (equal hn "eq") (equal hn "fx=") (equal hn "="))
+    (let* ((rhn (str (car condexpr)))
+           (hn (xa-bi-name rhn)))
+      (if (and (or (equal hn "eq") (equal hn "fx=") (equal hn "="))
+            (xa-gtyp-unshadowed-bi-p rhn env state))
         (let ((a (nth 1 condexpr))
               (b (nth 2 condexpr)))
           (cond
-            ((and (pairp a) (symbolp (car a)) (equal (xa-bi-name (str (car a))) "vec-ref")
+            ((and (pairp a) (symbolp (car a))
+                  (equal (xa-bi-name (str (car a))) "vec-ref")
+                  (xa-gtyp-unshadowed-bi-p (str (car a)) env state)
                   (equal (xa-list-len (cdr a)) 2) (symbolp (nth 1 a)) (equal (nth 2 a) 0) (numberp b))
              (cons (str (nth 1 a)) b))
-            ((and (pairp b) (symbolp (car b)) (equal (xa-bi-name (str (car b))) "vec-ref")
+            ((and (pairp b) (symbolp (car b))
+                  (equal (xa-bi-name (str (car b))) "vec-ref")
+                  (xa-gtyp-unshadowed-bi-p (str (car b)) env state)
                   (equal (xa-list-len (cdr b)) 2) (symbolp (nth 1 b)) (equal (nth 2 b) 0) (numberp a))
              (cons (str (nth 1 b)) a))
             (t nil)))
@@ -13771,11 +13954,13 @@
       (cond
         ((and (pairp c) (symbolp (car c)) (equal (str (car c)) "and"))
          (xa-gtyp-if-then-env-loop (xa-rev-prepend (cdr c) rem) env state dyn))
-        ((and (pairp c) (symbolp (car c)) (equal (xa-bi-name (str (car c))) "pairp")
+        ((and (pairp c) (symbolp (car c))
+              (equal (xa-bi-name (str (car c))) "pairp")
+              (xa-gtyp-unshadowed-bi-p (str (car c)) env state)
               (pairp (cdr c)) (null (cdr (cdr c))) (symbolp (nth 1 c)))
          (xa-gtyp-if-then-env-loop rem (xa-gtyp-refine-pairp-var (str (nth 1 c)) env dyn) state dyn))
         (t
-         (let ((pr (xa-gtyp-tag-eq-pair c)))
+         (let ((pr (xa-gtyp-tag-eq-pair c env state)))
            (if (null pr)
              (xa-gtyp-if-then-env-loop rem env state dyn)
              (xa-gtyp-if-then-env-loop rem (xa-gtyp-refine-adt-var (car pr) (cdr pr) env state dyn) state dyn))))))))
@@ -13784,23 +13969,26 @@
 (def xa-gtyp-if-then-env (condexpr env state dyn)
   (xa-gtyp-if-then-env-loop (list condexpr) env state dyn))
 
-;; Refines a generic or concrete ADT scrutinee's per-field types inside a `case` arm (supporting both bare
-;; `(vec-ref v 0)` and `match`-generated `(if _ (__xa_b_vec-ref v 0) -1)` scrutinees).
+;; Refines a generic or concrete ADT scrutinee's per-field types inside a `case` arm (supporting unshadowed
+;; `(vec-ref v 0)` and `match`-generated `(if _ (__xa_b_vec-ref v 0) -1)` scrutinees with non-negative tag).
 (def xa-gtyp-case-arm-env (scrut cl env state dyn)
-  (let* ((s0 (if (and (pairp scrut) (symbolp (car scrut)) (equal (str (car scrut)) "if")
-                      (equal (xa-list-len (cdr scrut)) 3))
-               (nth 2 scrut)
-               scrut))
-         (shn (if (and (pairp s0) (symbolp (car s0))) (xa-bi-name (str (car s0))) "")))
-    (if (and (equal shn "vec-ref")
-          (equal (xa-list-len (cdr s0)) 2)
-          (symbolp (nth 1 s0))
-          (equal (nth 2 s0) 0)
-          (pairp (car cl))
-          (null (cdr (car cl)))
-          (numberp (car (car cl))))
-      (xa-gtyp-refine-adt-var (str (nth 1 s0)) (car (car cl)) env state dyn)
-      env)))
+  (if (and (pairp (car cl)) (null (cdr (car cl))) (numberp (car (car cl))))
+    (let* ((tagk (car (car cl)))
+           (is-if (and (pairp scrut) (symbolp (car scrut)) (equal (str (car scrut)) "if")
+                    (equal (xa-list-len (cdr scrut)) 3)))
+           (s0 (if is-if
+                 (if (and (>= tagk 0) (equal (nth 3 scrut) -1)) (nth 2 scrut) nil)
+                 scrut))
+           (rhn (if (and (pairp s0) (symbolp (car s0))) (str (car s0)) ""))
+           (shn (xa-bi-name rhn)))
+      (if (and (equal shn "vec-ref")
+            (xa-gtyp-unshadowed-bi-p rhn env state)
+            (equal (xa-list-len (cdr s0)) 2)
+            (symbolp (nth 1 s0))
+            (equal (nth 2 s0) 0))
+        (xa-gtyp-refine-adt-var (str (nth 1 s0)) tagk env state dyn)
+        env))
+    env))
 
 ;; Unifies actual call argument types against expected parameter types during generic checking, raising on mismatch.
 (def xa-gtyp-chk-arg-pairs (hn args exps state dyn)
@@ -15580,11 +15768,12 @@
                       (xa-gtyp-eval bprog env kstk state dyn)
                       (let* ((b0 (car bnds))
                              (v0 (str (xa-mac-bnd-var b0)))
+                             (r0 (nth 1 b0))
                              (bgid (cdr dyn))
                              (fr (if (equal hn "let*")
-                                   (list 3 v0 (cdr bnds) bprog env bgid)
-                                   (list 2 v0 (cdr bnds) bprog env env bgid))))
-                        (xa-gtyp-eval (nth 1 b0) env (cons fr kstk) state dyn)))))))
+                                   (list 3 v0 (cdr bnds) bprog env bgid r0)
+                                   (list 2 v0 (cdr bnds) bprog env env bgid r0))))
+                        (xa-gtyp-eval r0 env (cons fr kstk) state dyn)))))))
              ((equal hn "mv-let")
               (let* ((body (cdr (cdr args)))
                      (nenv (xa-gtyp-env-shadow (car args) env)))
@@ -15690,28 +15879,32 @@
                 (oenv (nth 4 fr))
                 (cenv (nth 5 fr))
                 (bgid (nth 6 fr))
+                (rhs0 (nth 7 fr))
                 (mset (nth 4 state))
                 (btyp (xa-gtyp-bind-val-type vn val bgid mset (car dyn)))
-                (nenv (xa-gtyp-env-put vn btyp cenv)))
+                (nenv (xa-gtyp-env-put-alias vn btyp rhs0 oenv mset cenv)))
            (if (null btodo)
              (xa-gtyp-eval bprog nenv rem state dyn)
              (let* ((bn (car btodo))
-                    (nvn (str (xa-mac-bnd-var bn))))
-               (xa-gtyp-eval (nth 1 bn) oenv (cons (list 2 nvn (cdr btodo) bprog oenv nenv (cdr dyn)) rem) state dyn)))))
+                    (nvn (str (xa-mac-bnd-var bn)))
+                    (nrhs (nth 1 bn)))
+               (xa-gtyp-eval nrhs oenv (cons (list 2 nvn (cdr btodo) bprog oenv nenv (cdr dyn) nrhs) rem) state dyn)))))
         ((equal kind 3)
          (let* ((vn (nth 1 fr))
                 (btodo (nth 2 fr))
                 (bprog (nth 3 fr))
                 (cenv (nth 4 fr))
                 (bgid (nth 5 fr))
+                (rhs0 (nth 6 fr))
                 (mset (nth 4 state))
                 (btyp (xa-gtyp-bind-val-type vn val bgid mset (car dyn)))
-                (nenv (xa-gtyp-env-put vn btyp cenv)))
+                (nenv (xa-gtyp-env-put-alias vn btyp rhs0 cenv mset cenv)))
            (if (null btodo)
              (xa-gtyp-eval bprog nenv rem state dyn)
              (let* ((bn (car btodo))
-                    (nvn (str (xa-mac-bnd-var bn))))
-               (xa-gtyp-eval (nth 1 bn) nenv (cons (list 3 nvn (cdr btodo) bprog nenv (cdr dyn)) rem) state dyn)))))
+                    (nvn (str (xa-mac-bnd-var bn)))
+                    (nrhs (nth 1 bn)))
+               (xa-gtyp-eval nrhs nenv (cons (list 3 nvn (cdr btodo) bprog nenv (cdr dyn) nrhs) rem) state dyn)))))
         ((equal kind 4)
          (let* ((todo (nth 1 fr))
                 (keep (nth 2 fr))
@@ -15845,7 +16038,7 @@
            (tb (car er))
            (dyn1 (cdr er))
            (tbind (xa-gtyp-bind-val-type vn tb bgid (nth 4 state) (car dyn1))))
-      (xa-gtyp-chk-let-bnds (cdr bnds) isstar oenv (xa-gtyp-env-put vn tbind cenv) state dyn1))))
+      (xa-gtyp-chk-let-bnds (cdr bnds) isstar oenv (xa-gtyp-env-put-alias vn tbind (nth 1 b) evalenv (nth 4 state) cenv) state dyn1))))
 
 ;; Checks reachable `cond` tests and queues bodies with the refinements of their own paths.
 (def xa-gtyp-chk-cond-cls (cls env exp state dyn stk)
@@ -26006,27 +26199,28 @@
   (xa-fncap-st-uniq-bit st 1))
 
 ;; Classifies higher-order builtins (`spawn`=0, `xa-try`=1, `pmap`=2, `funcall`/`apply`=3, `pmap-vec`=4,
-;; `pfold`=5, `__xa_future`=6, `__xa_par_run`=7).
-(def xa-fncap-ho-kind (hn)
-  (if (fx< (len hn) 4)
-    nil
-    (case (at hn 0)
-      (95
-       (cond
-         ((equal hn "__xa_future") 6)
-         ((equal hn "__xa_par_run") 7)
-         (t nil)))
-      (97 (if (equal hn "apply") 3 nil))
-      (102 (if (equal hn "funcall") 3 nil))
-      (112
-       (cond
-         ((equal hn "pmap") 2)
-         ((equal hn "pmap-vec") 4)
-         ((equal hn "pfold") 5)
-         (t nil)))
-      (115 (if (equal hn "spawn") 0 nil))
-      (120 (if (equal hn "xa-try") 1 nil))
-      (else nil))))
+;; `pfold`=5, `__xa_future`=6, `__xa_par_run`=7), stripping `__xa_b_` builtin aliases.
+(def xa-fncap-ho-kind (hn0)
+  (let ((hn (xa-bi-name hn0)))
+    (if (fx< (len hn) 4)
+      nil
+      (case (at hn 0)
+        (95
+         (cond
+           ((equal hn "__xa_future") 6)
+           ((equal hn "__xa_par_run") 7)
+           (t nil)))
+        (97 (if (equal hn "apply") 3 nil))
+        (102 (if (equal hn "funcall") 3 nil))
+        (112
+         (cond
+           ((equal hn "pmap") 2)
+           ((equal hn "pmap-vec") 4)
+           ((equal hn "pfold") 5)
+           (t nil)))
+        (115 (if (equal hn "spawn") 0 nil))
+        (120 (if (equal hn "xa-try") 1 nil))
+        (else nil)))))
 
 ;; Returns the capability required directly by a higher-order op (`"actors"` for `spawn`/`pmap`, `"try"` for `xa-try`).
 (def xa-fncap-ho-req (kind)
@@ -26616,26 +26810,369 @@
          (error (cat "Capability error in " (cat fn ": pmap target cannot perform dynamic closure call when module has escaping effectful closures"))))
         (t (or has-pi l-ind f-ind))))))
 
+;; Maps each parameter symbol of a function to its 0-based positional index (keyed by name string) in an AVL table.
+(def xa-fncap-param-idx-map (pnames idx acc)
+  (if (null pnames)
+    acc
+    (xa-fncap-param-idx-map (cdr pnames) (+ idx 1) (xa-avl-put (str (car pnames)) idx acc))))
+
+;; Checks whether an integer parameter index is already recorded in `xs`.
+(def xa-fncap-int-in-list-p (x xs)
+  (cond
+    ((null xs) nil)
+    ((equal x (car xs)) t)
+    (t (xa-fncap-int-in-list-p x (cdr xs)))))
+
+;; Walks a function body to verify all dynamic calls target unshadowed parameters of the function directly,
+;; returning the list of invoked parameter indices or `'bad` if any other indirect call occurs.
+(def xa-fncap-param-ind-loop (stk pmap pset funs info globs pidxs)
+  (if (null stk)
+    pidxs
+    (let* ((it (car stk))
+           (rem (cdr stk))
+           (expr (car it))
+           (sh (cdr it)))
+      (if (null (pairp expr))
+        (xa-fncap-param-ind-loop rem pmap pset funs info globs pidxs)
+        (let ((hd (car expr))
+              (args (cdr expr)))
+          (if (null (symbolp hd))
+            'bad
+            (case hd
+              (quote (xa-fncap-param-ind-loop rem pmap pset funs info globs pidxs))
+              (let
+               (if (or (null (pairp args)) (null (pairp (cdr args))))
+                 (xa-fncap-param-ind-loop rem pmap pset funs info globs pidxs)
+                 (let* ((bnds (car args))
+                        (s1 (xa-fncap-push-let-rhss bnds sh rem))
+                        (nsh (xa-sym-set-add-list (xa-o2-let-bnd-names bnds nil) sh)))
+                   (xa-fncap-param-ind-loop (xa-push-exprs-with nsh s1 (cdr args)) pmap pset funs info globs pidxs))))
+              (let*
+               (if (or (null (pairp args)) (null (pairp (cdr args))))
+                 (xa-fncap-param-ind-loop rem pmap pset funs info globs pidxs)
+                 (let ((lr (xa-fncap-push-letstar (car args) sh rem)))
+                   (xa-fncap-param-ind-loop (xa-push-exprs-with (car lr) (cdr lr) (cdr args)) pmap pset funs info globs pidxs))))
+              ((mv-let bind)
+               (if (or (null (pairp args)) (null (pairp (cdr args))) (null (pairp (cdr (cdr args)))))
+                 (xa-fncap-param-ind-loop rem pmap pset funs info globs pidxs)
+                 (let* ((nsh (xa-sym-set-add-list (xa-pure-param-names (car args) nil) sh))
+                        (s1 (cons (cons (nth 1 args) sh) (xa-push-exprs-with nsh rem (cdr (cdr args))))))
+                   (xa-fncap-param-ind-loop s1 pmap pset funs info globs pidxs))))
+              (lambda
+               (if (null (pairp args))
+                 (xa-fncap-param-ind-loop rem pmap pset funs info globs pidxs)
+                 (let* ((allb (xa-sym-set-add-list (xa-pure-param-names (car args) nil) (xa-sym-set-add-list pset sh)))
+                        (lr (xa-fncap-analyze-lam-work (list (list allb (cdr args))) funs 0 nil nil nil nil nil nil nil 0)))
+                   (if (or (nth 1 lr) (xa-fncap-has-unknown-ext-p (nth 3 lr) funs globs))
+                     'bad
+                     (xa-fncap-param-ind-loop rem pmap pset funs info globs pidxs)))))
+              (cond
+               (xa-fncap-param-ind-loop (xa-fncap-push-cond args sh rem) pmap pset funs info globs pidxs))
+              (case
+               (if (null (pairp args))
+                 (xa-fncap-param-ind-loop rem pmap pset funs info globs pidxs)
+                 (xa-fncap-param-ind-loop (cons (cons (car args) sh) (xa-fncap-push-case (cdr args) sh rem)) pmap pset funs info globs pidxs)))
+              ((if and or progn catch-return return-val values with-arena)
+               (xa-fncap-param-ind-loop (xa-push-exprs-with sh rem args) pmap pset funs info globs pidxs))
+              (else
+               (let ((hn (str hd)))
+                 (cond
+                   ((equal hn "__xa_vec_lit")
+                    (xa-fncap-param-ind-loop rem pmap pset funs info globs pidxs))
+                   ((or (equal hn "__xa_setq") (equal hn "__xa_uniq"))
+                    (let ((s1 (if (pairp (cdr args)) (cons (cons (nth 1 args) sh) rem) rem)))
+                      (xa-fncap-param-ind-loop s1 pmap pset funs info globs pidxs)))
+                   ((equal hn "__xa_while")
+                    (xa-fncap-param-ind-loop (xa-push-exprs-with sh rem args) pmap pset funs info globs pidxs))
+                   ((xa-sb-has-p hn sh) 'bad)
+                   ((not (null (xa-avl-get hn pmap)))
+                    (let* ((pidx (cdr (xa-avl-get hn pmap)))
+                           (np (if (xa-fncap-int-in-list-p pidx pidxs) pidxs (cons pidx pidxs))))
+                      (xa-fncap-param-ind-loop (xa-push-exprs-with sh rem args) pmap pset funs info globs np)))
+                   ((not (null (xa-sb-get-val hn funs)))
+                    (let ((frec (xa-sb-get-val hn funs)))
+                      (if (and (fx= (xa-list-len args) (nth 1 frec)) (null (xa-fncap-unknown-ext-p hn funs info globs)))
+                        (xa-fncap-param-ind-loop (xa-push-exprs-with sh rem args) pmap pset funs info globs pidxs)
+                        'bad)))
+                   (t
+                    (let ((hk (xa-fncap-ho-kind hn)))
+                      (cond
+                        ((null hk)
+                         (xa-fncap-param-ind-loop (xa-push-exprs-with sh rem args) pmap pset funs info globs pidxs))
+                        ((equal hk 3)
+                         (if (null (pairp args))
+                           'bad
+                           (let ((t0 (car args))
+                                 (s1 (xa-push-exprs-with sh rem (cdr args))))
+                             (cond
+                               ((and (symbolp t0) (null (xa-sb-has-p (str t0) sh)))
+                                (let* ((tn (str t0))
+                                       (ph (xa-avl-get tn pmap)))
+                                  (cond
+                                    ((not (null ph))
+                                     (let* ((pidx (cdr ph))
+                                            (np (if (xa-fncap-int-in-list-p pidx pidxs) pidxs (cons pidx pidxs))))
+                                       (xa-fncap-param-ind-loop s1 pmap pset funs info globs np)))
+                                    ((and (xa-sb-has-p tn funs) (null (xa-fncap-unknown-ext-p tn funs info globs)))
+                                     (xa-fncap-param-ind-loop s1 pmap pset funs info globs pidxs))
+                                    ((and (not (null (xa-builtin-info (xa-bi-name tn)))) (null (xa-fncap-ho-kind tn)))
+                                     (xa-fncap-param-ind-loop s1 pmap pset funs info globs pidxs))
+                                    (t 'bad))))
+                               ((xa-fncap-is-inline-lam-p t0)
+                                (let ((nsh (xa-sym-set-add-list (xa-pure-param-names (car (cdr t0)) nil) sh)))
+                                  (xa-fncap-param-ind-loop (xa-push-exprs-with nsh s1 (cdr (cdr t0))) pmap pset funs info globs pidxs)))
+                               (t 'bad)))))
+                        ((or (equal hk 0) (equal hk 1))
+                         (if (null (pairp args))
+                           'bad
+                           (let ((t0 (car args))
+                                 (s1 (xa-push-exprs-with sh rem (cdr args))))
+                             (cond
+                               ((xa-fncap-is-inline-lam-p t0)
+                                (let ((nsh (xa-sym-set-add-list (xa-pure-param-names (car (cdr t0)) nil) sh)))
+                                  (xa-fncap-param-ind-loop (xa-push-exprs-with nsh s1 (cdr (cdr t0))) pmap pset funs info globs pidxs)))
+                               ((and (symbolp t0) (null (xa-sb-has-p (str t0) sh))
+                                     (xa-sb-has-p (str t0) funs) (null (xa-fncap-unknown-ext-p (str t0) funs info globs)))
+                                (xa-fncap-param-ind-loop s1 pmap pset funs info globs pidxs))
+                               (t 'bad)))))
+                        (t
+                         (xa-fncap-param-ind-loop (xa-push-exprs-with sh rem args) pmap pset funs info globs pidxs)))))))))))))))
+
+;; Seeds candidate non-`!dyn` indirect-calling functions whose only dynamic calls target unshadowed parameters.
+(def xa-fncap-init-cands (names fncaps funs info globs acc)
+  (if (null names)
+    acc
+    (let* ((fn (car names))
+           (rec (xa-sb-get-val fn info)))
+      (if (or (null rec) (null (nth 1 rec)))
+        (xa-fncap-init-cands (cdr names) fncaps funs info globs acc)
+        (let* ((chit (xa-sb-get fn fncaps))
+               (cspec (if (or (null chit) (null (cdr chit))) nil (cdr chit)))
+               (dcaps (if (null cspec) nil (car cspec)))
+               (hasdyn (xa-str-in-list-p "dyn" dcaps)))
+          (if hasdyn
+            (xa-fncap-init-cands (cdr names) fncaps funs info globs acc)
+            (let ((frec (xa-sb-get-val fn funs)))
+              (if (or (null frec) (null (nth 3 frec)))
+                (xa-fncap-init-cands (cdr names) fncaps funs info globs acc)
+                (let* ((pnames (xa-pure-param-names (nth 2 frec) nil))
+                       (pmap (xa-fncap-param-idx-map pnames 0 nil))
+                       (pidxs (xa-fncap-param-ind-loop (xa-push-exprs-with nil nil (nth 3 frec)) pmap pnames funs info globs nil)))
+                  (if (or (eq pidxs 'bad) (null pidxs))
+                    (xa-fncap-init-cands (cdr names) fncaps funs info globs acc)
+                    (xa-fncap-init-cands (cdr names) fncaps funs info globs (xa-sb-put fn (cons t pidxs) acc))))))))))))
+
+;; Pushes a list of expressions tagged with `(sh . all-lex)` onto the call-site verification stack.
+(def xa-fncap-s-push (exprs sh all-lex stk)
+  (if (null exprs)
+    stk
+    (xa-fncap-s-push (cdr exprs) sh all-lex (cons (list (car exprs) sh all-lex) stk))))
+
+;; Pushes `let` RHS expressions onto the call-site verification stack.
+(def xa-fncap-s-push-let-rhss (bnds sh all-lex stk)
+  (if (null bnds)
+    stk
+    (let* ((b (car bnds))
+           (s1 (if (and (pairp b) (pairp (cdr b)))
+                 (cons (list (nth 1 b) sh all-lex) stk)
+                 stk)))
+      (xa-fncap-s-push-let-rhss (cdr bnds) sh all-lex s1))))
+
+;; Pushes sequential `let*` RHS expressions onto the call-site verification stack, returning `(final-sh final-lex . stk)`.
+(def xa-fncap-s-push-letstar (bnds sh all-lex stk)
+  (if (null bnds)
+    (cons (cons sh all-lex) stk)
+    (let* ((b (car bnds))
+           (s1 (if (and (pairp b) (pairp (cdr b)))
+                 (cons (list (nth 1 b) sh all-lex) stk)
+                 stk))
+           (bns (xa-o2-let-bnd-names (list b) nil))
+           (nsh (xa-sym-set-add-list bns sh))
+           (nlex (xa-sym-set-add-list bns all-lex)))
+      (xa-fncap-s-push-letstar (cdr bnds) nsh nlex s1))))
+
+;; Pushes `cond` clause expressions onto the call-site verification stack.
+(def xa-fncap-s-push-cond (cls sh all-lex stk)
+  (if (null cls)
+    stk
+    (let* ((cl (car cls))
+           (s1 (if (pairp cl) (xa-fncap-s-push cl sh all-lex stk) stk)))
+      (xa-fncap-s-push-cond (cdr cls) sh all-lex s1))))
+
+;; Pushes `case` arm bodies onto the call-site verification stack.
+(def xa-fncap-s-push-case (cls sh all-lex stk)
+  (if (null cls)
+    stk
+    (let* ((cl (car cls))
+           (s1 (if (pairp cl) (xa-fncap-s-push (cdr cl) sh all-lex stk) stk)))
+      (xa-fncap-s-push-case (cdr cls) sh all-lex s1))))
+
+;; Tests whether one argument passed to a candidate pure HO function is statically pure and indirection-free.
+(def xa-fncap-pure-ho-arg-p (arg sh all-lex cur-fn cur-pmap target-fn target-idx funs info globs fncaps)
+  (cond
+    ((and (not (null cur-fn)) (equal cur-fn target-fn) (symbolp arg) (null (xa-sb-has-p (str arg) sh)))
+     (let ((ph (xa-avl-get (str arg) cur-pmap)))
+       (and (not (null ph)) (equal (cdr ph) target-idx))))
+    ((xa-fncap-is-inline-lam-p arg)
+     (let* ((nbnd (xa-sym-set-add-list (xa-pure-param-names (car (cdr arg)) nil) all-lex))
+            (lr (xa-fncap-analyze-lam-work (list (list nbnd (cdr (cdr arg)))) funs 0 nil nil nil nil nil nil nil 0)))
+       (and (null (nth 1 lr))
+         (null (xa-fncap-lam-eff-p lr funs info globs fncaps))
+         (null (xa-fncap-has-unknown-ext-p (nth 3 lr) funs globs)))))
+    ((and (symbolp arg) (null (xa-sb-has-p (str arg) all-lex)))
+     (let ((anm (str arg)))
+       (if (xa-sb-has-p anm funs)
+         (let ((arec (xa-sb-get-val anm info)))
+           (and (equal (xa-fncap-fn-mask anm info globs) 0)
+             (null (xa-fncap-unknown-ext-p anm funs info globs))
+             (null (xa-fncap-fn-hasdyn-p anm fncaps info globs))
+             (not (null arec))
+             (null (nth 1 arec))))
+         (and (not (null (xa-builtin-info (xa-bi-name anm))))
+           (null (xa-op-required-cap anm))
+           (null (xa-fncap-ho-kind anm))))))
+    (t nil)))
+
+;; Verifies every dynamically-called parameter index of `target-fn` receives a statically pure argument at one call site.
+(def xa-fncap-cand-args-ok-p (pidxs args sh all-lex cur-fn cur-pmap target-fn funs info globs fncaps)
+  (cond
+    ((null pidxs) t)
+    ((xa-fncap-pure-ho-arg-p (nth (car pidxs) args) sh all-lex cur-fn cur-pmap target-fn (car pidxs) funs info globs fncaps)
+     (xa-fncap-cand-args-ok-p (cdr pidxs) args sh all-lex cur-fn cur-pmap target-fn funs info globs fncaps))
+    (t nil)))
+
+;; Walks expressions to disqualify any candidate HO function that escapes as a value or receives a non-pure arg.
+(def xa-fncap-verify-sites-loop (stk cur-fn cur-pmap funs info globs fncaps cands)
+  (if (or (null stk) (null cands))
+    cands
+    (let* ((it (car stk))
+           (rem (cdr stk))
+           (expr (nth 0 it))
+           (sh (nth 1 it))
+           (all-lex (nth 2 it)))
+      (cond
+        ((symbolp expr)
+         (let ((nm (str expr)))
+           (if (and (null (xa-sb-has-p nm all-lex)) (not (null (xa-sb-get-val nm cands))))
+             (xa-fncap-verify-sites-loop rem cur-fn cur-pmap funs info globs fncaps (xa-sb-put nm nil cands))
+             (xa-fncap-verify-sites-loop rem cur-fn cur-pmap funs info globs fncaps cands))))
+        ((null (pairp expr))
+         (xa-fncap-verify-sites-loop rem cur-fn cur-pmap funs info globs fncaps cands))
+        (t
+         (let ((hd (car expr))
+               (args (cdr expr)))
+           (if (null (symbolp hd))
+             (xa-fncap-verify-sites-loop (xa-fncap-s-push expr sh all-lex rem) cur-fn cur-pmap funs info globs fncaps cands)
+             (case hd
+               (quote (xa-fncap-verify-sites-loop rem cur-fn cur-pmap funs info globs fncaps cands))
+               (let
+                (if (or (null (pairp args)) (null (pairp (cdr args))))
+                  (xa-fncap-verify-sites-loop rem cur-fn cur-pmap funs info globs fncaps cands)
+                  (let* ((bnds (car args))
+                         (s1 (xa-fncap-s-push-let-rhss bnds sh all-lex rem))
+                         (bns (xa-o2-let-bnd-names bnds nil))
+                         (nsh (xa-sym-set-add-list bns sh))
+                         (nlex (xa-sym-set-add-list bns all-lex)))
+                    (xa-fncap-verify-sites-loop (xa-fncap-s-push (cdr args) nsh nlex s1) cur-fn cur-pmap funs info globs fncaps cands))))
+               (let*
+                (if (or (null (pairp args)) (null (pairp (cdr args))))
+                  (xa-fncap-verify-sites-loop rem cur-fn cur-pmap funs info globs fncaps cands)
+                  (let* ((lr (xa-fncap-s-push-letstar (car args) sh all-lex rem))
+                         (nsh (car (car lr)))
+                         (nlex (cdr (car lr))))
+                    (xa-fncap-verify-sites-loop (xa-fncap-s-push (cdr args) nsh nlex (cdr lr)) cur-fn cur-pmap funs info globs fncaps cands))))
+               ((mv-let bind)
+                (if (or (null (pairp args)) (null (pairp (cdr args))) (null (pairp (cdr (cdr args)))))
+                  (xa-fncap-verify-sites-loop rem cur-fn cur-pmap funs info globs fncaps cands)
+                  (let* ((pns (xa-pure-param-names (car args) nil))
+                         (nsh (xa-sym-set-add-list pns sh))
+                         (nlex (xa-sym-set-add-list pns all-lex))
+                         (s1 (cons (list (nth 1 args) sh all-lex) (xa-fncap-s-push (cdr (cdr args)) nsh nlex rem))))
+                    (xa-fncap-verify-sites-loop s1 cur-fn cur-pmap funs info globs fncaps cands))))
+               (lambda
+                (if (null (pairp args))
+                  (xa-fncap-verify-sites-loop rem cur-fn cur-pmap funs info globs fncaps cands)
+                  (let* ((pns (xa-pure-param-names (car args) nil))
+                         (nsh (xa-sym-set-add-list pns sh))
+                         (nlex (xa-sym-set-add-list pns all-lex)))
+                    (xa-fncap-verify-sites-loop (xa-fncap-s-push (cdr args) nsh nlex rem) cur-fn cur-pmap funs info globs fncaps cands))))
+               (cond
+                (xa-fncap-verify-sites-loop (xa-fncap-s-push-cond args sh all-lex rem) cur-fn cur-pmap funs info globs fncaps cands))
+               (case
+                (if (null (pairp args))
+                  (xa-fncap-verify-sites-loop rem cur-fn cur-pmap funs info globs fncaps cands)
+                  (xa-fncap-verify-sites-loop (cons (list (car args) sh all-lex) (xa-fncap-s-push-case (cdr args) sh all-lex rem)) cur-fn cur-pmap funs info globs fncaps cands)))
+               ((if and or progn catch-return return-val values with-arena)
+                (xa-fncap-verify-sites-loop (xa-fncap-s-push args sh all-lex rem) cur-fn cur-pmap funs info globs fncaps cands))
+               (else
+                (let ((hn (str hd)))
+                  (cond
+                    ((equal hn "__xa_vec_lit")
+                     (xa-fncap-verify-sites-loop rem cur-fn cur-pmap funs info globs fncaps cands))
+                    ((or (equal hn "__xa_setq") (equal hn "__xa_uniq"))
+                     (let ((s1 (if (pairp (cdr args)) (cons (list (nth 1 args) sh all-lex) rem) rem)))
+                       (xa-fncap-verify-sites-loop s1 cur-fn cur-pmap funs info globs fncaps cands)))
+                    ((equal hn "__xa_while")
+                     (xa-fncap-verify-sites-loop (xa-fncap-s-push args sh all-lex rem) cur-fn cur-pmap funs info globs fncaps cands))
+                    ((and (null (xa-sb-has-p hn all-lex)) (not (null (xa-sb-get-val hn cands))))
+                     (let* ((ce (xa-sb-get-val hn cands))
+                            (frec (xa-sb-get-val hn funs))
+                            (ok (and (not (null frec))
+                                  (fx= (xa-list-len args) (nth 1 frec))
+                                  (xa-fncap-cand-args-ok-p (cdr ce) args sh all-lex cur-fn cur-pmap hn funs info globs fncaps)))
+                            (cands1 (if ok cands (xa-sb-put hn nil cands))))
+                       (xa-fncap-verify-sites-loop (xa-fncap-s-push args sh all-lex rem) cur-fn cur-pmap funs info globs fncaps cands1)))
+                    (t
+                     (xa-fncap-verify-sites-loop (xa-fncap-s-push args sh all-lex rem) cur-fn cur-pmap funs info globs fncaps cands)))))))))))))
+
+;; Runs call-site and escape verification for candidate pure HO functions across all module function bodies.
+(def xa-fncap-verify-all-fns (names funs info globs fncaps cands)
+  (if (or (null names) (null cands))
+    cands
+    (let* ((fn (car names))
+           (frec (xa-sb-get-val fn funs)))
+      (if (or (null frec) (null (nth 3 frec)))
+        (xa-fncap-verify-all-fns (cdr names) funs info globs fncaps cands)
+        (let* ((pnames (xa-pure-param-names (nth 2 frec) nil))
+               (pmap (xa-fncap-param-idx-map pnames 0 nil))
+               (plex (xa-sym-set-add-list pnames nil))
+               (cands1 (xa-fncap-verify-sites-loop (xa-fncap-s-push (nth 3 frec) nil plex nil) fn pmap funs info globs fncaps cands)))
+          (xa-fncap-verify-all-fns (cdr names) funs info globs fncaps cands1))))))
+
+;; Computes verified pure-HO candidates for whole-program `has-ee` builds (functions whose only dynamic calls
+;; target unshadowed parameters, never escape as values, and receive only statically pure indirection-free args).
+(def xa-fncap-safe-ind-info (names funs info globs fncaps xcmtops)
+  (->> nil
+    (xa-fncap-init-cands names fncaps funs info globs)
+    (xa-fncap-verify-all-fns names funs info globs fncaps)
+    (xa-fncap-verify-sites-loop (xa-fncap-s-push xcmtops nil nil nil)
+      nil
+      nil
+      funs
+      info
+      globs
+      fncaps)))
+
 ;; Pass 2 of capability enforcement: requires `!dyn` on any function making dynamic closure calls when `has-ee` is set.
-(def xa-fncap-pass2-loop (names fncaps info has-ee has-pi)
+(def xa-fncap-pass2-loop (names fncaps info has-ee has-pi safe-info)
   (if (null names)
     has-pi
     (let* ((fn (car names))
            (rec (xa-sb-get-val fn info)))
       (if (null rec)
-        (xa-fncap-pass2-loop (cdr names) fncaps info has-ee has-pi)
+        (xa-fncap-pass2-loop (cdr names) fncaps info has-ee has-pi safe-info)
         (let ((pi0 (xa-fncap-check-pmap-ind fn (nth 6 rec) (nth 7 rec) info has-ee has-pi)))
           (if (null (nth 1 rec))
-            (xa-fncap-pass2-loop (cdr names) fncaps info has-ee pi0)
+            (xa-fncap-pass2-loop (cdr names) fncaps info has-ee pi0 safe-info)
             (let* ((chit (xa-sb-get fn fncaps))
                    (cspec (if (or (null chit) (null (cdr chit))) nil (cdr chit)))
                    (dcaps (if (null cspec) nil (car cspec)))
                    (hasdyn (xa-str-in-list-p "dyn" dcaps)))
               (if has-ee
-                (if hasdyn
-                  (xa-fncap-pass2-loop (cdr names) fncaps info has-ee pi0)
+                (if (or hasdyn (and (not (null safe-info)) (not (null (xa-sb-get-val fn safe-info)))))
+                  (xa-fncap-pass2-loop (cdr names) fncaps info has-ee pi0 safe-info)
                   (error (cat "Capability error in " (cat fn ": dynamic closure call requires !dyn when module has escaping effectful closures"))))
-                (xa-fncap-pass2-loop (cdr names) fncaps info has-ee (or pi0 (null hasdyn)))))))))))
+                (xa-fncap-pass2-loop (cdr names) fncaps info has-ee (or pi0 (null hasdyn)) safe-info)))))))))
 
 ;; Top-level per-function capability verifier enforcing pure-by-default, `!dyn` isolation, worker purity,
 ;; and `.xao2` ` ?xf`/` ?xe`/` ?xi` metadata.
@@ -26671,7 +27208,10 @@
                     (if (not (equal (fxand tmask 256) 0))
                       (error "Capability error in <top-level>: requires !dyn (top-level has no !dyn declaration)")
                       t))))
-         (pi1 (xa-fncap-pass2-loop names fncaps info1 has-ee pi0))
+         (safe-info (if (and has-ee (equal (xa-cmod-xcmobjpfx mod) ""))
+                      (xa-fncap-safe-ind-info names funs info1 globs0 fncaps (xa-cmod-xcmtops mod))
+                      nil))
+         (pi1 (xa-fncap-pass2-loop names fncaps info1 has-ee pi0 safe-info))
          (has-pi (or pi1 (nth 1 trec)))
          (globs2 (xa-sb-put " ?xi " (if has-pi 1 0) (xa-sb-put " ?xe " (if has-ee 1 0) globs1)))
          (mod1 (xa-cmod-with-v mod (put (cdr (cdr (cdr mod))) 2 globs2)))
@@ -27243,7 +27783,7 @@
                    (xa-uq-eval-fn-args args 0 pu hn env dead uid (cons (list 'ret-fn ru) kstk) state))
                  (let ((argc (xa-list-len args)))
                    (cond
-                     ((equal hn "error")
+                     ((or (equal hn "error") (equal hn "__xa_b_error"))
                       (xa-uq-eval-fn-args args 0 nil nil env dead uid (cons (list 'ret-err) kstk) state))
                      ((or (and (equal argc 1) (xa-uq-ro-1arg-p hn))
                         (and (equal argc 2) (xa-uq-ro-2arg-p hn))

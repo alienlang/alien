@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k
+;; X7 soundness: version-checked ADT alias refinement must not refine a shadowed same-name local.
+(data (Res a b) (Ok (v a)) (Err (e b)))
+
+(def bad ((r (Res i64 str))) -> (Res str str)
+  (let* ((g r)
+         (r (Ok 99)))
+    (match g
+      ((Err _) r)
+      ((Ok _) (Ok "hi")))))
+
+(def main () (bad (Err "e")))

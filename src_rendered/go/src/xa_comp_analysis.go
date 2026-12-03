@@ -1,4 +1,5 @@
-// [Alien pure view (go) | 1738 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 1763 fns, 0 structs | 0 effectful]
+// effects: pmap=2
 package alien
 
 // Alien semantics helpers used below
@@ -5720,8 +5721,47 @@ func xaMacRecvStashExpr(qsym any, sksym any) any {
 	return []any{alSym("progn"), []any{alSym("__xa_while"), []any{alSym("__xa_b_pairp"), sksym}, []any{alSym("progn"), []any{alSym("__xa_setq"), qsym, []any{alSym("__xa_b_cons"), []any{alSym("__xa_b_car"), sksym}, qsym}}, []any{alSym("__xa_setq"), sksym, []any{alSym("__xa_b_cdr"), sksym}}}}, []any{alSym("__xa_recv_stash_put"), qsym}}
 }
 
+// Wraps a `recv-match` `:when` guard so skipped, peeked, and remaining stashed messages are stored in
+// `TLS[65480]` in FIFO order before evaluating `rguard`, surviving `xa-try` and `catch-return` unwinds,
+// matching `sksym` prefix positions on nested `recv` and flagging `stlsym` if the guard consumes `mgsym`.
+func xaMacRecvGuardWrap(rguard any, mgsym any, qsym any, sksym any, stlsym any, gid any) any {
+	g0 := xaMacGensym(gid)
+	accsym := alHead(g0)
+	g1 := xaMacGensym(alTail(g0))
+	tmpsym := alHead(g1)
+	g2 := xaMacGensym(alTail(g1))
+	savedsym := alHead(g2)
+	g3 := xaMacGensym(alTail(g2))
+	gvsym := alHead(g3)
+	g4 := xaMacGensym(alTail(g3))
+	postsym := alHead(g4)
+	g5 := xaMacGensym(alTail(g4))
+	presym := alHead(g5)
+	g6 := xaMacGensym(alTail(g5))
+	cursym := alHead(g6)
+	g7 := xaMacGensym(alTail(g6))
+	fndsym := alHead(g7)
+	g8 := xaMacGensym(alTail(g7))
+	sfsym := alHead(g8)
+	buildSaved := []any{alSym("let"), []any{[]any{accsym, []any{alSym("__xa_b_cons"), mgsym, qsym}}, []any{tmpsym, sksym}}, []any{alSym("__xa_while"), []any{alSym("__xa_b_pairp"), tmpsym}, []any{alSym("progn"), []any{alSym("__xa_setq"), accsym, []any{alSym("__xa_b_cons"), []any{alSym("__xa_b_car"), tmpsym}, accsym}}, []any{alSym("__xa_setq"), tmpsym, []any{alSym("__xa_b_cdr"), tmpsym}}}}, accsym}
+	reconcile := []any{alSym("let"), []any{[]any{sfsym, []any{alSym("if"), []any{alSym("__xa_b_null"), sksym}, nil, []any{alSym("__xa_b_reverse"), sksym}}}, []any{presym, nil}, []any{cursym, postsym}, []any{fndsym, nil}}, []any{alSym("__xa_while"), []any{alSym("and"), []any{alSym("__xa_b_not"), fndsym}, []any{alSym("__xa_b_pairp"), cursym}}, []any{alSym("if"), []any{alSym("and"), []any{alSym("__xa_b_pairp"), sfsym}, []any{alSym("__xa_b_eq"), []any{alSym("__xa_b_car"), cursym}, []any{alSym("__xa_b_car"), sfsym}}}, []any{alSym("progn"), []any{alSym("__xa_setq"), presym, []any{alSym("__xa_b_cons"), []any{alSym("__xa_b_car"), cursym}, presym}}, []any{alSym("__xa_setq"), cursym, []any{alSym("__xa_b_cdr"), cursym}}, []any{alSym("__xa_setq"), sfsym, []any{alSym("__xa_b_cdr"), sfsym}}}, []any{alSym("if"), []any{alSym("__xa_b_pairp"), sfsym}, []any{alSym("__xa_setq"), sfsym, []any{alSym("__xa_b_cdr"), sfsym}}, []any{alSym("if"), []any{alSym("__xa_b_eq"), []any{alSym("__xa_b_car"), cursym}, mgsym}, []any{alSym("progn"), []any{alSym("__xa_setq"), fndsym, true}, []any{alSym("__xa_setq"), cursym, []any{alSym("__xa_b_cdr"), cursym}}}, []any{alSym("progn"), []any{alSym("__xa_setq"), presym, []any{alSym("__xa_b_cons"), []any{alSym("__xa_b_car"), cursym}, presym}}, []any{alSym("__xa_setq"), cursym, []any{alSym("__xa_b_cdr"), cursym}}}}}}}, []any{alSym("if"), fndsym, []any{alSym("progn"), []any{alSym("__xa_setq"), sksym, presym}, []any{alSym("__xa_setq"), qsym, cursym}}, []any{alSym("progn"), []any{alSym("__xa_setq"), stlsym, true}, []any{alSym("__xa_setq"), sksym, nil}, []any{alSym("__xa_setq"), qsym, postsym}}}}
+	wrapped := []any{alSym("let"), []any{[]any{savedsym, buildSaved}}, []any{alSym("__xa_recv_stash_put"), savedsym}, []any{alSym("let"), []any{[]any{gvsym, rguard}}, []any{alSym("let"), []any{[]any{postsym, []any{alSym("__xa_recv_stash_take")}}}, []any{alSym("if"), []any{alSym("__xa_b_eq"), postsym, savedsym}, nil, reconcile}}, gvsym}}
+	return alCons(wrapped, alTail(g8))
+}
+
+// Checks whether any parsed `recv-match` pattern clause carries a `:when` guard.
+func xaMacRecvHasGuardP(pcls any) any {
+	if (pcls == nil) {
+		return nil
+	} else if alTruthy(nth(1, alHead(alHead(pcls)))) {
+		return true
+	} else {
+		return xaMacRecvHasGuardP(alTail(pcls))
+	}
+}
+
 // Compiles `recv-match` arms into pattern tests that restore skipped messages, store the result, and stop the loop.
-func xaMacRecvClausesLoop(rcls any, mgsym any, qsym any, sksym any, rssym any, dnsym any, allowAdt any, stbl any, gid any, acc any) any {
+func xaMacRecvClausesLoop(rcls any, mgsym any, qsym any, sksym any, rssym any, dnsym any, stlsym any, anyG any, allowAdt any, stbl any, gid any, acc any) any {
 	if (rcls == nil) {
 		if (acc == nil) {
 			return alCons(nil, gid)
@@ -5735,14 +5775,16 @@ func xaMacRecvClausesLoop(rcls any, mgsym any, qsym any, sksym any, rssym any, d
 		hdr := alHead(cl)
 		pat := alHead(hdr)
 		hasg := nth(1, hdr)
-		rguard := alHead(alTail(cl))
+		rguard0 := alHead(alTail(cl))
 		rbody := alTail(alTail(cl))
 		_dup := xaMacPatDupLoop([]any{pat}, nil, nil, allowAdt, stbl, 1, 0, 0)
 		_orok := xaMacCheckOrVarsPat(pat, allowAdt, stbl)
 		bexpr0 := xaMacMkProgn(rbody)
 		act := []any{alSym("progn"), xaMacRecvStashExpr(qsym, sksym), []any{alSym("__xa_setq"), rssym, bexpr0}, []any{alSym("__xa_setq"), dnsym, true}, true}
-		mr := xaMacMatchClauseOne(pat, hasg, rguard, act, mgsym, allowAdt, stbl, gid, nil)
-		return xaMacRecvClausesLoop(alTail(rcls), mgsym, qsym, sksym, rssym, dnsym, allowAdt, stbl, alTail(mr), alCons(alHead(mr), acc))
+		gw := func() any { if alTruthy(hasg) { return xaMacRecvGuardWrap(rguard0, mgsym, qsym, sksym, stlsym, gid) }; return alCons(rguard0, gid) }()
+		mr := xaMacMatchClauseOne(pat, hasg, alHead(gw), act, mgsym, allowAdt, stbl, alTail(gw), nil)
+		clExpr := func() any { if alTruthy(anyG) { return []any{alSym("if"), stlsym, nil, alHead(mr)} }; return alHead(mr) }()
+		return xaMacRecvClausesLoop(alTail(rcls), mgsym, qsym, sksym, rssym, dnsym, stlsym, anyG, allowAdt, stbl, alTail(mr), alCons(clExpr, acc))
 	}
 }
 
@@ -5752,6 +5794,7 @@ func xaMacExpandRecvMatch(rws any, stbl any, gid any) any {
 	pcls := alHead(sp)
 	hasafter := nth(1, sp)
 	aspec := nth(2, sp)
+	anyG := xaMacRecvHasGuardP(pcls)
 	allowAdt := alOr((!(xaMacAdtDetectRecv(pcls, stbl) == nil)), func() any { return xaMacHasAnyAdtP(pcls, stbl) })
 	g0 := xaMacGensym(gid)
 	dlsym := alHead(g0)
@@ -5769,16 +5812,18 @@ func xaMacExpandRecvMatch(rws any, stbl any, gid any) any {
 	mgsym := alHead(g6)
 	g7 := xaMacGensym(alTail(g6))
 	gotsym := alHead(g7)
-	cr := xaMacRecvClausesLoop(reverse(pcls), mgsym, qsym, sksym, rssym, dnsym, allowAdt, stbl, alTail(g7), nil)
+	g8 := xaMacGensym(alTail(g7))
+	stlsym := alHead(g8)
+	cr := xaMacRecvClausesLoop(reverse(pcls), mgsym, qsym, sksym, rssym, dnsym, stlsym, anyG, allowAdt, stbl, alTail(g8), nil)
 	matchExpr := alHead(cr)
 	gidF := alTail(cr)
 	ams := func() any { if alTruthy(hasafter) { return alHead(aspec) }; return nil }()
 	abody := func() any { if alTruthy(hasafter) { return xaMacMkProgn(alTail(aspec)) }; return nil }()
 	toAct := []any{alSym("progn"), []any{alSym("__xa_recv_stash_put"), []any{alSym("if"), []any{alSym("__xa_b_null"), sksym}, nil, []any{alSym("__xa_b_reverse"), sksym}}}, []any{alSym("__xa_setq"), rssym, abody}, []any{alSym("__xa_setq"), hvsym, nil}, []any{alSym("__xa_setq"), dnsym, true}}
-	popOrWait := []any{alSym("if"), []any{alSym("__xa_b_pairp"), qsym}, []any{alSym("progn"), []any{alSym("__xa_setq"), mgsym, []any{alSym("__xa_b_car"), qsym}}, []any{alSym("__xa_setq"), qsym, []any{alSym("__xa_b_cdr"), qsym}}, []any{alSym("__xa_setq"), hvsym, true}}, []any{alSym("let"), []any{[]any{gotsym, []any{alSym("__xa_recv_mbox_raw"), dlsym}}}, []any{alSym("if"), []any{alSym("__xa_b_null"), gotsym}, toAct, []any{alSym("progn"), []any{alSym("__xa_setq"), mgsym, []any{alSym("__xa_b_cdr"), gotsym}}, []any{alSym("__xa_setq"), hvsym, true}}}}}
-	disp := func() any { if (matchExpr == nil) { return []any{alSym("__xa_setq"), sksym, []any{alSym("__xa_b_cons"), mgsym, sksym}} }; return []any{alSym("if"), matchExpr, nil, []any{alSym("__xa_setq"), sksym, []any{alSym("__xa_b_cons"), mgsym, sksym}}} }()
+	popOrWait := []any{alSym("if"), []any{alSym("__xa_b_pairp"), qsym}, []any{alSym("progn"), []any{alSym("__xa_setq"), mgsym, []any{alSym("__xa_b_car"), qsym}}, []any{alSym("__xa_setq"), qsym, []any{alSym("__xa_b_cdr"), qsym}}, []any{alSym("__xa_setq"), stlsym, nil}, []any{alSym("__xa_setq"), hvsym, true}}, []any{alSym("let"), []any{[]any{gotsym, []any{alSym("__xa_recv_mbox_raw"), dlsym}}}, []any{alSym("if"), []any{alSym("__xa_b_null"), gotsym}, toAct, []any{alSym("progn"), []any{alSym("__xa_setq"), mgsym, []any{alSym("__xa_b_cdr"), gotsym}}, []any{alSym("__xa_setq"), stlsym, nil}, []any{alSym("__xa_setq"), hvsym, true}}}}}
+	disp := func() any { if (matchExpr == nil) { return []any{alSym("__xa_setq"), sksym, []any{alSym("__xa_b_cons"), mgsym, sksym}} }; return []any{alSym("if"), matchExpr, nil, func() any { if alTruthy(anyG) { return []any{alSym("if"), stlsym, nil, []any{alSym("__xa_setq"), sksym, []any{alSym("__xa_b_cons"), mgsym, sksym}}} }; return []any{alSym("__xa_setq"), sksym, []any{alSym("__xa_b_cons"), mgsym, sksym}} }()} }()
 	wloop := []any{alSym("__xa_while"), []any{alSym("__xa_b_not"), dnsym}, []any{alSym("progn"), popOrWait, []any{alSym("if"), hvsym, disp, nil}}}
-	form := []any{alSym("let"), []any{[]any{dlsym, []any{alSym("__xa_recv_deadline"), ams}}, []any{qsym, []any{alSym("__xa_recv_stash_take")}}, []any{sksym, nil}, []any{dnsym, nil}, []any{rssym, nil}, []any{hvsym, nil}, []any{mgsym, nil}}, wloop, rssym}
+	form := []any{alSym("let"), []any{[]any{dlsym, []any{alSym("__xa_recv_deadline"), ams}}, []any{qsym, []any{alSym("__xa_recv_stash_take")}}, []any{sksym, nil}, []any{dnsym, nil}, []any{rssym, nil}, []any{hvsym, nil}, []any{mgsym, nil}, []any{stlsym, nil}}, wloop, rssym}
 	_chk := xaMacSbxChk(form, stbl)
 	return alCons(form, gidF)
 }
@@ -6408,18 +6453,25 @@ func xaChkBadValSymP(s any) any {
 }
 
 // Rejects call-head uses of internal compiler ops or reserved `__xa_` symbols (allowing reader-generated
-// `__xa_vec_lit`).
-func xaChkBadOpHeadP(s any) any {
+// `__xa_vec_lit`, safe hygienic macro builtin aliases, and stash hooks only in trusted evaluator builds).
+func xaChkBadOpHeadOpts(s any, allowStash any) any {
 	if ((alLen(s) >= 5) && (alAt(s, 0) == 95) && (alAt(s, 1) == 95)) {
 		low := stringDowncase(s)
-		if alTruthy(xaInternalOpNameP(low)) {
+		if (alTruthy(allowStash) && (alEqual(low, "__xa_recv_stash_take") || alEqual(low, "__xa_recv_stash_put"))) {
+			return nil
+		} else if alTruthy(xaInternalOpNameP(low)) {
 			return true
 		} else {
-			return (alEqual(alSub(low, 0, 5), "__xa_") && (!(alEqual(low, "__xa_vec_lit"))))
+			return (alEqual(alSub(low, 0, 5), "__xa_") && (!(alEqual(low, "__xa_vec_lit"))) && (!(alEqual(low, "__xa_b_xa-try"))) && (!(alEqual(low, "__xa_b_error"))))
 		}
 	} else {
 		return nil
 	}
+}
+
+// Rejects call-head uses of internal compiler ops or reserved `__xa_` symbols in normal user code.
+func xaChkBadOpHeadP(s any) any {
+	return xaChkBadOpHeadOpts(s, nil)
 }
 
 // Pushes all elements (including any improper dotted tail) of a list onto an explicit validation worklist.
@@ -6558,7 +6610,7 @@ func xaChkPatLoop(pstk any) any {
 				hn := stringDowncase(alStr(hd))
 				if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit")) {
 					return xaChkPatLoop(rem)
-				} else if alTruthy(xaChkBadOpHeadP(hn)) {
+				} else if alTruthy(xaChkBadBindP(hn, nil)) {
 					panic(alCat("Forbidden internal compiler op in user code: ", alStr(hd)))
 				} else {
 					return xaChkPatLoop(xaChkPushList(alTail(p), rem))
@@ -7067,19 +7119,19 @@ func xaChkShapeForm(hn any, args any) any {
 }
 
 // Runs shape, duplicate-binder, and internal-op checks on a compound user form before macro expansion.
-func xaChkInternalForm(hd any, hn any, args any, istop any, rem any) any {
+func xaChkInternalForm(hd any, hn any, args any, istop any, rem any, allowStash any) any {
 	_shape := xaChkShapeForm(hn, args)
 	if alEqual(hn, "quote") {
-		return xaCheckInternalLoop(rem)
+		return xaCheckInternalLoop(rem, allowStash)
 	} else if alEqual(hn, "__xa_vec_lit") {
 		if (xaChkPlen(args, 0) < 0) {
 			panic("Malformed vector literal: improper argument list")
 		} else {
-			return xaCheckInternalLoop(rem)
+			return xaCheckInternalLoop(rem, allowStash)
 		}
 	} else {
 		_dup := xaChkDupForm(hn, args)
-		return xaChkInternalFormB(hd, hn, args, istop, rem)
+		return xaChkInternalFormB(hd, hn, args, istop, rem, allowStash)
 	}
 }
 
@@ -7162,53 +7214,53 @@ func xaChkDefmacroParamsBad(ps any) any {
 }
 
 // Dispatches per-special-form traversal rules for the pre-expansion internal-op security and hygiene check.
-func xaChkInternalFormB(hd any, hn any, args any, istop any, rem any) any {
+func xaChkInternalFormB(hd any, hn any, args any, istop any, rem any, allowStash any) any {
 	if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit")) {
-		return xaCheckInternalLoop(rem)
+		return xaCheckInternalLoop(rem, allowStash)
 	} else if alEqual(hn, "quasiquote") {
 		if (pairp(args) && (alTail(args) == nil)) {
-			return xaCheckInternalLoop(xaChkPushQqUnq([]any{alCons(alHead(args), 0)}, rem))
+			return xaCheckInternalLoop(xaChkPushQqUnq([]any{alCons(alHead(args), 0)}, rem), allowStash)
 		} else {
-			return xaCheckInternalLoop(rem)
+			return xaCheckInternalLoop(rem, allowStash)
 		}
 	} else if (alTruthy(istop) && alEqual(hn, "defmacro")) {
 		if (pairp(args) && pairp(alTail(args)) && pairp(alTail(alTail(args)))) {
 			_mok := func() any { if (symbolp(alHead(args)) && alTruthy(xaChkBadBindP(alStr(alHead(args)), nil))) { return func() any { panic(alCat("Forbidden internal compiler op in user code: ", alStr(alHead(args)))) }() }; return true }()
 			_pok := xaChkDefmacroParamsBad(nth(1, args))
-			return xaCheckInternalLoop(xaChkPushExprs(alTail(alTail(args)), nil, rem))
+			return xaCheckInternalLoop(xaChkPushExprs(alTail(alTail(args)), nil, rem), allowStash)
 		} else {
-			return xaCheckInternalLoop(rem)
+			return xaCheckInternalLoop(rem, allowStash)
 		}
-	} else if alTruthy(xaChkBadOpHeadP(hn)) {
+	} else if alTruthy(xaChkBadOpHeadOpts(hn, allowStash)) {
 		panic(alCat("Forbidden internal compiler op in user code: ", alStr(hd)))
 	} else if (alEqual(hn, "let") || alEqual(hn, "par-let") || alEqual(hn, "let*")) {
 		if pairp(args) {
-			return xaCheckInternalLoop(xaChkPushExprs(alTail(args), nil, xaChkLetBnds(alHead(args), rem)))
+			return xaCheckInternalLoop(xaChkPushExprs(alTail(args), nil, xaChkLetBnds(alHead(args), rem)), allowStash)
 		} else {
-			return xaCheckInternalLoop(xaChkPushExprs(args, nil, rem))
+			return xaCheckInternalLoop(xaChkPushExprs(args, nil, rem), allowStash)
 		}
 	} else if alEqual(hn, "cond") {
-		return xaCheckInternalLoop(xaChkCondCls(args, rem))
+		return xaCheckInternalLoop(xaChkCondCls(args, rem), allowStash)
 	} else if alEqual(hn, "case") {
 		if pairp(args) {
-			return xaCheckInternalLoop(alCons(alCons(alHead(args), nil), xaChkCaseCls(alTail(args), rem)))
+			return xaCheckInternalLoop(alCons(alCons(alHead(args), nil), xaChkCaseCls(alTail(args), rem)), allowStash)
 		} else {
-			return xaCheckInternalLoop(xaChkPushExprs(args, nil, rem))
+			return xaCheckInternalLoop(xaChkPushExprs(args, nil, rem), allowStash)
 		}
 	} else if alEqual(hn, "match") {
 		if pairp(args) {
-			return xaCheckInternalLoop(alCons(alCons(alHead(args), nil), xaChkMatchCls(alTail(args), rem)))
+			return xaCheckInternalLoop(alCons(alCons(alHead(args), nil), xaChkMatchCls(alTail(args), rem)), allowStash)
 		} else {
-			return xaCheckInternalLoop(xaChkPushExprs(args, nil, rem))
+			return xaCheckInternalLoop(xaChkPushExprs(args, nil, rem), allowStash)
 		}
 	} else if alEqual(hn, "recv-match") {
-		return xaCheckInternalLoop(xaChkRecvCls(args, rem))
+		return xaCheckInternalLoop(xaChkRecvCls(args, rem), allowStash)
 	} else if (alEqual(hn, "lambda") || alEqual(hn, "mv-let") || alEqual(hn, "bind")) {
 		if pairp(args) {
 			rem1 := xaChkSymsOrExprs(alHead(args), nil, rem)
-			return xaCheckInternalLoop(xaChkPushExprs(alTail(args), nil, rem1))
+			return xaCheckInternalLoop(xaChkPushExprs(alTail(args), nil, rem1), allowStash)
 		} else {
-			return xaCheckInternalLoop(xaChkPushExprs(args, nil, rem))
+			return xaCheckInternalLoop(xaChkPushExprs(args, nil, rem), allowStash)
 		}
 	} else if (alEqual(hn, "setq") || alEqual(hn, "defvar")) {
 		if pairp(args) {
@@ -7217,13 +7269,13 @@ func xaChkInternalFormB(hd any, hn any, args any, istop any, rem any) any {
 				if alTruthy(xaChkBadBindP(alStr(vn), alEqual(hn, "setq"))) {
 					panic(alCat("Forbidden internal compiler op in user code: ", alStr(vn)))
 				} else {
-					return xaCheckInternalLoop(xaChkPushExprs(alTail(args), nil, rem))
+					return xaCheckInternalLoop(xaChkPushExprs(alTail(args), nil, rem), allowStash)
 				}
 			} else {
-				return xaCheckInternalLoop(xaChkPushExprs(args, nil, rem))
+				return xaCheckInternalLoop(xaChkPushExprs(args, nil, rem), allowStash)
 			}
 		} else {
-			return xaCheckInternalLoop(xaChkPushExprs(args, nil, rem))
+			return xaCheckInternalLoop(xaChkPushExprs(args, nil, rem), allowStash)
 		}
 	} else if (alTruthy(istop) && (alEqual(hn, "defun") || alEqual(hn, "def") || alEqual(hn, "def-") || alEqual(hn, "defun-local"))) {
 		fn := func() any { if pairp(args) { return xaDefHdrName(alHead(args)) }; return nil }()
@@ -7234,26 +7286,26 @@ func xaChkInternalFormB(hd any, hn any, args any, istop any, rem any) any {
 			rest := alTail(alTail(args))
 			if alTruthy(xaDefunHasRetP(rest)) {
 				_rok := xaChkDeclLoop([]any{nth(1, rest)})
-				return xaCheckInternalLoop(xaChkPushExprs(alTail(alTail(rest)), nil, rem))
+				return xaCheckInternalLoop(xaChkPushExprs(alTail(alTail(rest)), nil, rem), allowStash)
 			} else {
-				return xaCheckInternalLoop(xaChkPushExprs(rest, nil, rem))
+				return xaCheckInternalLoop(xaChkPushExprs(rest, nil, rem), allowStash)
 			}
 		} else {
-			return xaCheckInternalLoop(xaChkPushExprs(args, nil, rem))
+			return xaCheckInternalLoop(xaChkPushExprs(args, nil, rem), allowStash)
 		}
 	} else if (alTruthy(istop) && (alEqual(hn, "defstruct") || alEqual(hn, "struct") || alEqual(hn, "data") || alEqual(hn, "type"))) {
 		_dok := xaChkDeclLoop(xaChkPushList(args, nil))
-		return xaCheckInternalLoop(rem)
+		return xaCheckInternalLoop(rem, allowStash)
 	} else if (alTruthy(istop) && alEqual(hn, "export")) {
-		return xaCheckInternalLoop(xaChkSymsOrExprs(args, nil, rem))
+		return xaCheckInternalLoop(xaChkSymsOrExprs(args, nil, rem), allowStash)
 	} else {
-		return xaCheckInternalLoop(xaChkPushExprs(args, nil, rem))
+		return xaCheckInternalLoop(xaChkPushExprs(args, nil, rem), allowStash)
 	}
 }
 
 // Explicit-stack driver checking all user forms for malformed special forms, duplicate binders, and
 // forbidden `__xa_*` ops.
-func xaCheckInternalLoop(stk any) any {
+func xaCheckInternalLoop(stk any, allowStash any) any {
 	if (stk == nil) {
 		return true
 	} else {
@@ -7266,30 +7318,36 @@ func xaCheckInternalLoop(stk any) any {
 			if alTruthy(xaChkBadValSymP(sn)) {
 				panic(alCat("Forbidden internal compiler op in user code: ", sn))
 			} else {
-				return xaCheckInternalLoop(rem)
+				return xaCheckInternalLoop(rem, allowStash)
 			}
 		} else if (pairp(expr) == nil) {
-			return xaCheckInternalLoop(rem)
+			return xaCheckInternalLoop(rem, allowStash)
 		} else {
 			hd := alHead(expr)
 			if symbolp(hd) {
-				return xaChkInternalForm(hd, stringDowncase(alStr(hd)), alTail(expr), istop, rem)
+				return xaChkInternalForm(hd, stringDowncase(alStr(hd)), alTail(expr), istop, rem, allowStash)
 			} else {
-				return xaCheckInternalLoop(xaChkPushExprs(expr, nil, rem))
+				return xaCheckInternalLoop(xaChkPushExprs(expr, nil, rem), allowStash)
 			}
 		}
 	}
 }
 
+// Preflight gate ensuring forms contain no malformed special forms, duplicate binders, or internal ops
+// (optionally allowing host stash ops in trusted evaluator builds).
+func xaCheckNoInternalOpsOpts(forms any, allowStash any) any {
+	return xaCheckInternalLoop(xaChkPushExprs(forms, true, nil), allowStash)
+}
+
 // Preflight gate ensuring raw user code contains no malformed special forms, duplicate binders, or internal
 // `__xa_*` ops.
 func xaCheckNoInternalOps(forms any) any {
-	return xaCheckInternalLoop(xaChkPushExprs(forms, true, nil))
+	return xaCheckNoInternalOpsOpts(forms, nil)
 }
 
 // Lightweight explicit-stack scan rejecting forbidden `__xa_*` symbols without re-running full special-form
 // shape checks.
-func xaChkIntSymsLoop(stk any) any {
+func xaChkIntSymsLoop(stk any, allowStash any) any {
 	if (stk == nil) {
 		return true
 	} else {
@@ -7300,38 +7358,44 @@ func xaChkIntSymsLoop(stk any) any {
 			if alTruthy(xaChkBadValSymP(sn)) {
 				panic(alCat("Forbidden internal compiler op in user code: ", sn))
 			} else {
-				return xaChkIntSymsLoop(rem)
+				return xaChkIntSymsLoop(rem, allowStash)
 			}
 		} else if (pairp(e) == nil) {
-			return xaChkIntSymsLoop(rem)
+			return xaChkIntSymsLoop(rem, allowStash)
 		} else {
 			hd := alHead(e)
 			tl := alTail(e)
 			if symbolp(hd) {
 				hn := stringDowncase(alStr(hd))
 				if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit")) {
-					return xaChkIntSymsLoop(rem)
+					return xaChkIntSymsLoop(rem, allowStash)
 				} else if alEqual(hn, "quasiquote") {
 					if (pairp(tl) && (alTail(tl) == nil)) {
-						return xaChkIntSymsLoop(xaChkPushQqUnqRaw([]any{alCons(alHead(tl), 0)}, rem))
+						return xaChkIntSymsLoop(xaChkPushQqUnqRaw([]any{alCons(alHead(tl), 0)}, rem), allowStash)
 					} else {
-						return xaChkIntSymsLoop(rem)
+						return xaChkIntSymsLoop(rem, allowStash)
 					}
-				} else if alTruthy(xaChkBadOpHeadP(hn)) {
+				} else if alTruthy(xaChkBadOpHeadOpts(hn, allowStash)) {
 					panic(alCat("Forbidden internal compiler op in user code: ", alStr(hd)))
 				} else {
-					return xaChkIntSymsLoop(xaChkPushList(tl, rem))
+					return xaChkIntSymsLoop(xaChkPushList(tl, rem), allowStash)
 				}
 			} else {
-				return xaChkIntSymsLoop(xaChkPushList(e, rem))
+				return xaChkIntSymsLoop(xaChkPushList(e, rem), allowStash)
 			}
 		}
 	}
 }
 
+// Post-module/macro guard ensuring expanded code introduces no forbidden `__xa_*` references
+// (optionally allowing host stash ops in trusted evaluator builds).
+func xaCheckNoInternalSymsOnlyOpts(forms any, allowStash any) any {
+	return xaChkIntSymsLoop(xaChkPushList(forms, nil), allowStash)
+}
+
 // Post-module/macro guard ensuring expanded code introduces no forbidden user-facing `__xa_*` symbol references.
 func xaCheckNoInternalSymsOnly(forms any) any {
-	return xaChkIntSymsLoop(xaChkPushList(forms, nil))
+	return xaCheckNoInternalSymsOnlyOpts(forms, nil)
 }
 
 // Recognizes reserved `xa-std-*` stdlib and `__xa_*` internal names that sandboxed code may not redefine.
@@ -7345,11 +7409,13 @@ func xaSbCheckNoStdRedef(forms any) any {
 	if (forms == nil) {
 		return true
 	} else {
-		f := alHead(forms)
+		f0 := alHead(forms)
+		f := func() any { if (pairp(f0) && alEqual(alHead(f0), alSym("__xa_mod_top")) && pairp(alTail(alTail(f0)))) { return nth(2, f0) }; return f0 }()
 		if (pairp(f) && symbolp(alHead(f))) {
 			hn := stringDowncase(alStr(alHead(f)))
 			if (alEqual(hn, "defun") || alEqual(hn, "defun-local") || alEqual(hn, "def") || alEqual(hn, "def-") || alEqual(hn, "defvar")) {
-				if (pairp(alTail(f)) && symbolp(nth(1, f)) && alTruthy(xaSbStdOrIntNameP(alStr(nth(1, f))))) {
+				nm := func() any { if pairp(alTail(f)) { return xaDefHdrName(nth(1, f)) }; return nil }()
+				if ((!(nm == nil)) && alTruthy(xaSbStdOrIntNameP(alStr(nm)))) {
 					panic("Sandbox forbids redefining stdlib/internal functions")
 				} else {
 					return xaSbCheckNoStdRedef(alTail(forms))
@@ -9652,6 +9718,21 @@ func xaMtpMatchCls(cls any, isrecv any, sc any, mlex any, env any, acc any) any 
 	}
 }
 
+// Qualifies a macro-template call head, rewriting unshadowed `xa-try`/`error` builtins to unshadowable `__xa_b_*` aliases.
+func xaMtpCallHead(s any, sc any, env any) any {
+	r := xaMtpSym(s, sc, env)
+	if (symbolp(r) && alEq(r, s) && (!(s == nil))) {
+		nm := stringDowncase(alStr(s))
+		if ((xaSbHasP(nm, sc) == nil) && (alEqual(nm, "xa-try") || alEqual(nm, "error"))) {
+			return alSym(alCat("__xa_b_", nm))
+		} else {
+			return r
+		}
+	} else {
+		return r
+	}
+}
+
 // Core scope-aware macro-template walker qualifying free module symbols while leaving binders, quotes, and
 // decls intact.
 func xaMtpExpr(f any, sc any, mlex any, env any) any {
@@ -9698,7 +9779,7 @@ func xaMtpExpr(f any, sc any, mlex any, env any) any {
 		} else if (alEqual(hn, "if") || alEqual(hn, "and") || alEqual(hn, "or") || alEqual(hn, "progn") || alEqual(hn, "__xa_while") || alEqual(hn, "catch-return") || alEqual(hn, "return-val") || alEqual(hn, "values") || alEqual(hn, "with-arena") || alEqual(hn, "future") || alEqual(hn, "->>")) {
 			return alCons(alHead(f), xaMtpList(alTail(f), sc, mlex, env))
 		} else {
-			return alCons(xaMtpSym(alHead(f), sc, env), xaMtpList(alTail(f), sc, mlex, env))
+			return alCons(xaMtpCallHead(alHead(f), sc, env), xaMtpList(alTail(f), sc, mlex, env))
 		}
 	}
 }
@@ -11972,7 +12053,8 @@ func xaPrepUserStdDefs(forms any, acc any) any {
 	if (forms == nil) {
 		return acc
 	} else {
-		f := alHead(forms)
+		f0 := alHead(forms)
+		f := func() any { if (pairp(f0) && alEqual(alHead(f0), alSym("__xa_mod_top")) && pairp(alTail(alTail(f0)))) { return nth(2, f0) }; return f0 }()
 		if (pairp(f) && symbolp(alHead(f))) {
 			if (alTruthy(xaPrepDefHeadP(stringDowncase(alStr(alHead(f))))) && pairp(alTail(f)) && (!(xaDefHdrName(nth(1, f)) == nil)) && alTruthy(xaPrepStdNameP(alStr(xaDefHdrName(nth(1, f)))))) {
 				return xaPrepUserStdDefs(alTail(forms), xaAvlPut(stringDowncase(alStr(xaDefHdrName(nth(1, f)))), true, acc))
@@ -12008,29 +12090,30 @@ func xaPrepFirstStdDef(forms any) any {
 	if (forms == nil) {
 		return "xa-std-"
 	} else {
-		f := alHead(forms)
-		if (pairp(f) && symbolp(alHead(f)) && alTruthy(xaPrepDefHeadP(stringDowncase(alStr(alHead(f))))) && pairp(alTail(f)) && symbolp(nth(1, f)) && alTruthy(xaPrepStdNameP(alStr(nth(1, f))))) {
-			return alStr(nth(1, f))
+		f0 := alHead(forms)
+		f := func() any { if (pairp(f0) && alEqual(alHead(f0), alSym("__xa_mod_top")) && pairp(alTail(alTail(f0)))) { return nth(2, f0) }; return f0 }()
+		nm := func() any { if (pairp(f) && symbolp(alHead(f)) && pairp(alTail(f))) { return xaDefHdrName(nth(1, f)) }; return nil }()
+		if ((!(nm == nil)) && alTruthy(xaPrepDefHeadP(stringDowncase(alStr(alHead(f))))) && alTruthy(xaPrepStdNameP(alStr(nm)))) {
+			return alStr(nm)
 		} else {
 			return xaPrepFirstStdDef(alTail(forms))
 		}
 	}
 }
 
-// User programs may redefine builtin names (reverse, get, str, ...). The embedded stdlib is compiled in the same
-// namespace, so its calls to such builtins are respelled __xa_b_<name> (always the real builtin) before it is parsed.
+// User programs may redefine builtin names (reverse, get, str, ...), including via generic headers
+// `(def (name tv...) ...)`. The embedded stdlib is compiled in the same namespace, so its calls to such
+// builtins are respelled __xa_b_<name> (always the real builtin) before it is parsed.
 // Collects builtin names redefined by user code so embedded-stdlib calls to them can be respelled `__xa_b_<name>`.
 func xaPrepShadowNames(forms any, acc any) any {
 	if (forms == nil) {
 		return acc
 	} else {
-		f := alHead(forms)
-		if (pairp(f) && symbolp(alHead(f)) && pairp(alTail(f)) && symbolp(nth(1, f))) {
-			if (alTruthy(xaPrepDefHeadP(stringDowncase(alStr(alHead(f))))) && ((xaBuiltinInfo(stringDowncase(alStr(nth(1, f)))) == nil) == nil)) {
-				return xaPrepShadowNames(alTail(forms), alCons(stringDowncase(alStr(nth(1, f))), acc))
-			} else {
-				return xaPrepShadowNames(alTail(forms), acc)
-			}
+		f0 := alHead(forms)
+		f := func() any { if (pairp(f0) && alEqual(alHead(f0), alSym("__xa_mod_top")) && pairp(alTail(alTail(f0)))) { return nth(2, f0) }; return f0 }()
+		nm := func() any { if (pairp(f) && symbolp(alHead(f)) && pairp(alTail(f))) { return xaDefHdrName(nth(1, f)) }; return nil }()
+		if ((!(nm == nil)) && alTruthy(xaPrepDefHeadP(stringDowncase(alStr(alHead(f))))) && ((xaBuiltinInfo(stringDowncase(alStr(nm))) == nil) == nil)) {
+			return xaPrepShadowNames(alTail(forms), alCons(stringDowncase(alStr(nm)), acc))
 		} else {
 			return xaPrepShadowNames(alTail(forms), acc)
 		}
@@ -12663,7 +12746,7 @@ func xaFeScanFormB(hd any, hn any, args any, istop any, rem any, flags any) any 
 		} else {
 			return xaFeScanLoop(rem, flags)
 		}
-	} else if alTruthy(xaChkBadOpHeadP(hn)) {
+	} else if alTruthy(xaChkBadOpHeadOpts(hn, (!(alEqual((flags & 8), 0))))) {
 		panic(alCat("Forbidden internal compiler op in user code: ", alStr(hd)))
 	} else if alEqual(hn, "defvar") {
 		_ok := func() any { if (pairp(args) && symbolp(alHead(args)) && alTruthy(xaChkBadBindP(alStr(alHead(args)), nil))) { return func() any { panic(alCat("Forbidden internal compiler op in user code: ", alStr(alHead(args)))) }() }; return true }()
@@ -12854,9 +12937,14 @@ func xaFeScanLoop(stk any, flags any) any {
 	}
 }
 
+// Entry point executing the fused frontend validation and feature-flag scan (flag bit 8 allows host stash ops).
+func xaFeScanFormsOpts(forms any, allowStash any) any {
+	return xaFeScanLoop(xaChkPushExprs(forms, true, nil), func() any { if alTruthy(allowStash) { return 8 }; return 0 }())
+}
+
 // Entry point executing the fused frontend validation and feature-flag scan over raw user forms.
 func xaFeScanForms(forms any) any {
-	return xaFeScanLoop(xaChkPushExprs(forms, true, nil), 0)
+	return xaFeScanFormsOpts(forms, nil)
 }
 
 // Sandbox frontend pipeline: fused scan, conditional literal/module/macro expansion with node cap, and
@@ -12879,9 +12967,10 @@ func xaPrepFormsSandbox(forms0 any, nodelim any) any {
 	return alCons(expanded, pforms)
 }
 
-// Standard frontend pipeline running only the passes flagged by `xa-fe-scan-forms`, optionally embedding the stdlib.
-func xaPrepFormsWith(forms0 any, embed any) any {
-	flags := xaFeScanForms(forms0)
+// Frontend pipeline running only the passes flagged by `xa-fe-scan-forms-opts`, optionally embedding stdlib
+// and allowing host stash ops in trusted evaluator builds.
+func xaPrepFormsOpts(forms0 any, embed any, allowStash any) any {
+	flags := xaFeScanFormsOpts(forms0, allowStash)
 	forms := func() any { if (!(alEqual((flags & 1), 0))) { return xaNvlForms(forms0) }; return forms0 }()
 	hasmod := (!(alEqual((flags & 2), 0)))
 	modded := func() any { if alTruthy(hasmod) { return xaExpandModules(forms) }; return forms }()
@@ -12899,6 +12988,11 @@ func xaPrepFormsWith(forms0 any, embed any) any {
 	} else {
 		return expanded
 	}
+}
+
+// Standard frontend pipeline running only the passes flagged by `xa-fe-scan-forms`, optionally embedding the stdlib.
+func xaPrepFormsWith(forms0 any, embed any) any {
+	return xaPrepFormsOpts(forms0, embed, nil)
 }
 
 // Default frontend preparation entry point running full expansion and embedding the stdlib.
@@ -17690,12 +17784,53 @@ func xaGtypJoin2(t1 any, t2 any, dyn any) any {
 	return xaGtypJoinEval(t1, t2, nil, dyn, 0)
 }
 
-// Updates a variable's generic type in `(type-map . variant-fields-map)` and clears any stale ADT variant
-// refinement for that name.
+// Updates a variable's generic type in `(type-map . variant-fields-map)`, bumps its binding version to
+// invalidate older aliases on shadowing, and clears any stale ADT variant refinement or alias for that name.
 func xaGtypEnvPut(vn any, tp any, env any) any {
 	tm := xaAvlPut(vn, tp, alHead(env))
-	vt := func() any { if (alTail(env) == nil) { return nil }; return xaAvlPut(vn, nil, alTail(env)) }()
-	return alCons(tm, vt)
+	vt0 := alTail(env)
+	vkey := alCat(" ?ver:", vn)
+	vh := func() any { if (vt0 == nil) { return nil }; return xaAvlGet(vkey, vt0) }()
+	nver := func() any { if (vh == nil) { return 1 }; return (alTail(vh) + 1) }()
+	vt1 := xaAvlPut(vkey, nver, xaAvlPut(alCat(" ?al:", vn), nil, xaAvlPut(vn, nil, vt0)))
+	return alCons(tm, vt1)
+}
+
+// Binds `vn` to `tp` and records a version-checked immutable alias to `rhs` when `rhs` is an unmutated local symbol.
+func xaGtypEnvPutAlias(vn any, tp any, rhs any, evalenv any, mset any, cenv any) any {
+	e1 := xaGtypEnvPut(vn, tp, cenv)
+	if (symbolp(rhs) && (!(rhs == nil)) && (xaSbHasP(vn, mset) == nil)) {
+		rnm := alStr(rhs)
+		if ((!(alEqual(rnm, vn))) && (xaSbHasP(rnm, mset) == nil) && (!(xaAvlGet(rnm, alHead(evalenv)) == nil))) {
+			evh := func() any { if (alTail(evalenv) == nil) { return nil }; return xaAvlGet(alCat(" ?ver:", rnm), alTail(evalenv)) }()
+			rver := func() any { if (evh == nil) { return 0 }; return alTail(evh) }()
+			return alCons(alHead(e1), xaAvlPut(alCat(" ?al:", vn), alCons(rnm, rver), alTail(e1)))
+		} else {
+			return e1
+		}
+	} else {
+		return e1
+	}
+}
+
+// Propagates an ADT variant refinement along version-checked immutable `let` aliases (e.g., `match` scrutinee temps).
+func xaGtypRefineAliasChain(cur any, rt any, vfields any, env1 any, vt1 any, steps any) any {
+	env2 := func() any { if (rt == nil) { return env1 }; return xaAvlPut(cur, rt, env1) }()
+	vt2 := xaAvlPut(cur, vfields, vt1)
+	ahit := func() any { if (steps <= 0) { return nil }; return xaAvlGet(alCat(" ?al:", cur), vt2) }()
+	if ((ahit == nil) || (alTail(ahit) == nil)) {
+		return alCons(env2, vt2)
+	} else {
+		tgt := alHead(alTail(ahit))
+		ever := alTail(alTail(ahit))
+		vh := xaAvlGet(alCat(" ?ver:", tgt), vt2)
+		aver := func() any { if (vh == nil) { return 0 }; return alTail(vh) }()
+		if alEqual(aver, ever) {
+			return xaGtypRefineAliasChain(tgt, rt, vfields, env2, vt2, (steps - 1))
+		} else {
+			return alCons(env2, vt2)
+		}
+	}
 }
 
 // Shadows a list of newly bound variable names to `nil` (`any`) in the generic type environment.
@@ -17743,7 +17878,16 @@ func xaGtypRefineAdtVar(vnm any, tagk any, env any, state any, dyn any) any {
 						rawfields := alTail(nth(idx, rawvars))
 						tmap := func() any { if alTruthy(isgen) { return xaGtypBindTmap(tparams, targs, nil) }; return nil }()
 						vfields := xaGtypRawList(rawfields, tmap, st0, nil)
-						return alCons(alHead(env), xaAvlPut(vnm, vfields, alTail(env)))
+						rt := func() any {
+	if alTruthy(isgen) {
+		vtmap := xaGtypVariantTmap(tparams, rawfields, tmap)
+		ntargs := xaGtypUvsFromTmap(tparams, vtmap, nil)
+		return []any{"g", tname, ntargs}
+	} else {
+		return nil
+	}
+}()
+						return xaGtypRefineAliasChain(vnm, rt, vfields, alHead(env), alTail(env), 16)
 					} else {
 						return env
 					}
@@ -17759,16 +17903,23 @@ func xaGtypRefineAdtVar(vnm any, tagk any, env any, state any, dyn any) any {
 	}
 }
 
-// Extracts `(var-name . tag-int)` from an ADT discriminant equality test `(eq|fx=|= (vec-ref|__xa_b_vec-ref v 0) k)`.
-func xaGtypTagEqPair(condexpr any) any {
+// Verifies a builtin operator symbol in a refinement guard is unshadowed (either a `__xa_b_` alias or absent
+// from lexical `env` and module `funs`).
+func xaGtypUnshadowedBiP(rawHn any, env any, state any) any {
+	return alOr(xaBiAliasP(rawHn), func() any { return ((xaAvlGet(rawHn, alHead(env)) == nil) && (xaSbGet(rawHn, nth(1, state)) == nil)) })
+}
+
+// Extracts `(var-name . tag-int)` from an unshadowed ADT discriminant equality test `(eq|fx=|= (vec-ref v 0) k)`.
+func xaGtypTagEqPair(condexpr any, env any, state any) any {
 	if (pairp(condexpr) && symbolp(alHead(condexpr)) && alEqual(xaListLen(alTail(condexpr)), 2)) {
-		hn := xaBiName(alStr(alHead(condexpr)))
-		if (alEqual(hn, "eq") || alEqual(hn, "fx=") || alEqual(hn, "=")) {
+		rhn := alStr(alHead(condexpr))
+		hn := xaBiName(rhn)
+		if ((alEqual(hn, "eq") || alEqual(hn, "fx=") || alEqual(hn, "=")) && alTruthy(xaGtypUnshadowedBiP(rhn, env, state))) {
 			a := nth(1, condexpr)
 			b := nth(2, condexpr)
-			if (pairp(a) && symbolp(alHead(a)) && alEqual(xaBiName(alStr(alHead(a))), "vec-ref") && alEqual(xaListLen(alTail(a)), 2) && symbolp(nth(1, a)) && alEqual(nth(2, a), 0) && numberp(b)) {
+			if (pairp(a) && symbolp(alHead(a)) && alEqual(xaBiName(alStr(alHead(a))), "vec-ref") && alTruthy(xaGtypUnshadowedBiP(alStr(alHead(a)), env, state)) && alEqual(xaListLen(alTail(a)), 2) && symbolp(nth(1, a)) && alEqual(nth(2, a), 0) && numberp(b)) {
 				return alCons(alStr(nth(1, a)), b)
-			} else if (pairp(b) && symbolp(alHead(b)) && alEqual(xaBiName(alStr(alHead(b))), "vec-ref") && alEqual(xaListLen(alTail(b)), 2) && symbolp(nth(1, b)) && alEqual(nth(2, b), 0) && numberp(a)) {
+			} else if (pairp(b) && symbolp(alHead(b)) && alEqual(xaBiName(alStr(alHead(b))), "vec-ref") && alTruthy(xaGtypUnshadowedBiP(alStr(alHead(b)), env, state)) && alEqual(xaListLen(alTail(b)), 2) && symbolp(nth(1, b)) && alEqual(nth(2, b), 0) && numberp(a)) {
 				return alCons(alStr(nth(1, b)), a)
 			} else {
 				return nil
@@ -17801,10 +17952,10 @@ func xaGtypIfThenEnvLoop(stk any, env any, state any, dyn any) any {
 		rem := alTail(stk)
 		if (pairp(c) && symbolp(alHead(c)) && alEqual(alStr(alHead(c)), "and")) {
 			return xaGtypIfThenEnvLoop(xaRevPrepend(alTail(c), rem), env, state, dyn)
-		} else if (pairp(c) && symbolp(alHead(c)) && alEqual(xaBiName(alStr(alHead(c))), "pairp") && pairp(alTail(c)) && (alTail(alTail(c)) == nil) && symbolp(nth(1, c))) {
+		} else if (pairp(c) && symbolp(alHead(c)) && alEqual(xaBiName(alStr(alHead(c))), "pairp") && alTruthy(xaGtypUnshadowedBiP(alStr(alHead(c)), env, state)) && pairp(alTail(c)) && (alTail(alTail(c)) == nil) && symbolp(nth(1, c))) {
 			return xaGtypIfThenEnvLoop(rem, xaGtypRefinePairpVar(alStr(nth(1, c)), env, dyn), state, dyn)
 		} else {
-			pr := xaGtypTagEqPair(c)
+			pr := xaGtypTagEqPair(c, env, state)
 			if (pr == nil) {
 				return xaGtypIfThenEnvLoop(rem, env, state, dyn)
 			} else {
@@ -17819,13 +17970,20 @@ func xaGtypIfThenEnv(condexpr any, env any, state any, dyn any) any {
 	return xaGtypIfThenEnvLoop([]any{condexpr}, env, state, dyn)
 }
 
-// Refines a generic or concrete ADT scrutinee's per-field types inside a `case` arm (supporting both bare
-// `(vec-ref v 0)` and `match`-generated `(if _ (__xa_b_vec-ref v 0) -1)` scrutinees).
+// Refines a generic or concrete ADT scrutinee's per-field types inside a `case` arm (supporting unshadowed
+// `(vec-ref v 0)` and `match`-generated `(if _ (__xa_b_vec-ref v 0) -1)` scrutinees with non-negative tag).
 func xaGtypCaseArmEnv(scrut any, cl any, env any, state any, dyn any) any {
-	s0 := func() any { if (pairp(scrut) && symbolp(alHead(scrut)) && alEqual(alStr(alHead(scrut)), "if") && alEqual(xaListLen(alTail(scrut)), 3)) { return nth(2, scrut) }; return scrut }()
-	shn := func() any { if (pairp(s0) && symbolp(alHead(s0))) { return xaBiName(alStr(alHead(s0))) }; return "" }()
-	if (alEqual(shn, "vec-ref") && alEqual(xaListLen(alTail(s0)), 2) && symbolp(nth(1, s0)) && alEqual(nth(2, s0), 0) && pairp(alHead(cl)) && (alTail(alHead(cl)) == nil) && numberp(alHead(alHead(cl)))) {
-		return xaGtypRefineAdtVar(alStr(nth(1, s0)), alHead(alHead(cl)), env, state, dyn)
+	if (pairp(alHead(cl)) && (alTail(alHead(cl)) == nil) && numberp(alHead(alHead(cl)))) {
+		tagk := alHead(alHead(cl))
+		isIf := (pairp(scrut) && symbolp(alHead(scrut)) && alEqual(alStr(alHead(scrut)), "if") && alEqual(xaListLen(alTail(scrut)), 3))
+		s0 := func() any { if alTruthy(isIf) { return func() any { if ((tagk >= 0) && alEqual(nth(3, scrut), -1)) { return nth(2, scrut) }; return nil }() }; return scrut }()
+		rhn := func() any { if (pairp(s0) && symbolp(alHead(s0))) { return alStr(alHead(s0)) }; return "" }()
+		shn := xaBiName(rhn)
+		if (alEqual(shn, "vec-ref") && alTruthy(xaGtypUnshadowedBiP(rhn, env, state)) && alEqual(xaListLen(alTail(s0)), 2) && symbolp(nth(1, s0)) && alEqual(nth(2, s0), 0)) {
+			return xaGtypRefineAdtVar(alStr(nth(1, s0)), tagk, env, state, dyn)
+		} else {
+			return env
+		}
 	} else {
 		return env
 	}
@@ -19860,9 +20018,10 @@ func xaGtypEval(expr any, env any, kstk any, state any, dyn any) any {
 					} else {
 						b0 := alHead(bnds)
 						v0 := alStr(xaMacBndVar(b0))
+						r0 := nth(1, b0)
 						bgid := alTail(dyn)
-						fr := func() any { if alEqual(hn, "let*") { return []any{3, v0, alTail(bnds), bprog, env, bgid} }; return []any{2, v0, alTail(bnds), bprog, env, env, bgid} }()
-						return xaGtypEval(nth(1, b0), env, alCons(fr, kstk), state, dyn)
+						fr := func() any { if alEqual(hn, "let*") { return []any{3, v0, alTail(bnds), bprog, env, bgid, r0} }; return []any{2, v0, alTail(bnds), bprog, env, env, bgid, r0} }()
+						return xaGtypEval(r0, env, alCons(fr, kstk), state, dyn)
 					}
 				}
 			} else if alEqual(hn, "mv-let") {
@@ -19985,15 +20144,17 @@ func xaGtypContAt(val any, env any, kstk any, state any, dyn any) any {
 			oenv := nth(4, fr)
 			cenv := nth(5, fr)
 			bgid := nth(6, fr)
+			rhs0 := nth(7, fr)
 			mset := nth(4, state)
 			btyp := xaGtypBindValType(vn, val, bgid, mset, alHead(dyn))
-			nenv := xaGtypEnvPut(vn, btyp, cenv)
+			nenv := xaGtypEnvPutAlias(vn, btyp, rhs0, oenv, mset, cenv)
 			if (btodo == nil) {
 				return xaGtypEval(bprog, nenv, rem, state, dyn)
 			} else {
 				bn := alHead(btodo)
 				nvn := alStr(xaMacBndVar(bn))
-				return xaGtypEval(nth(1, bn), oenv, alCons([]any{2, nvn, alTail(btodo), bprog, oenv, nenv, alTail(dyn)}, rem), state, dyn)
+				nrhs := nth(1, bn)
+				return xaGtypEval(nrhs, oenv, alCons([]any{2, nvn, alTail(btodo), bprog, oenv, nenv, alTail(dyn), nrhs}, rem), state, dyn)
 			}
 		} else if alEqual(kind, 3) {
 			vn := nth(1, fr)
@@ -20001,15 +20162,17 @@ func xaGtypContAt(val any, env any, kstk any, state any, dyn any) any {
 			bprog := nth(3, fr)
 			cenv := nth(4, fr)
 			bgid := nth(5, fr)
+			rhs0 := nth(6, fr)
 			mset := nth(4, state)
 			btyp := xaGtypBindValType(vn, val, bgid, mset, alHead(dyn))
-			nenv := xaGtypEnvPut(vn, btyp, cenv)
+			nenv := xaGtypEnvPutAlias(vn, btyp, rhs0, cenv, mset, cenv)
 			if (btodo == nil) {
 				return xaGtypEval(bprog, nenv, rem, state, dyn)
 			} else {
 				bn := alHead(btodo)
 				nvn := alStr(xaMacBndVar(bn))
-				return xaGtypEval(nth(1, bn), nenv, alCons([]any{3, nvn, alTail(btodo), bprog, nenv, alTail(dyn)}, rem), state, dyn)
+				nrhs := nth(1, bn)
+				return xaGtypEval(nrhs, nenv, alCons([]any{3, nvn, alTail(btodo), bprog, nenv, alTail(dyn), nrhs}, rem), state, dyn)
 			}
 		} else if alEqual(kind, 4) {
 			todo := nth(1, fr)
@@ -20161,7 +20324,7 @@ func xaGtypChkLetBnds(bnds any, isstar any, oenv any, cenv any, state any, dyn a
 		tb := alHead(er)
 		dyn1 := alTail(er)
 		tbind := xaGtypBindValType(vn, tb, bgid, nth(4, state), alHead(dyn1))
-		return xaGtypChkLetBnds(alTail(bnds), isstar, oenv, xaGtypEnvPut(vn, tbind, cenv), state, dyn1)
+		return xaGtypChkLetBnds(alTail(bnds), isstar, oenv, xaGtypEnvPutAlias(vn, tbind, nth(1, b), evalenv, nth(4, state), cenv), state, dyn1)
 	}
 }
 
@@ -32752,8 +32915,9 @@ func xaFncapStUniq(st any) any {
 }
 
 // Classifies higher-order builtins (`spawn`=0, `xa-try`=1, `pmap`=2, `funcall`/`apply`=3, `pmap-vec`=4,
-// `pfold`=5, `__xa_future`=6, `__xa_par_run`=7).
-func xaFncapHoKind(hn any) any {
+// `pfold`=5, `__xa_future`=6, `__xa_par_run`=7), stripping `__xa_b_` builtin aliases.
+func xaFncapHoKind(hn0 any) any {
+	hn := xaBiName(hn0)
 	if (alLen(hn) < 4) {
 		return nil
 	} else {
@@ -33523,32 +33687,452 @@ func xaFncapCheckPmapInd(fn any, pmapfns any, pelams any, info any, hasEe any, h
 	}
 }
 
+// Maps each parameter symbol of a function to its 0-based positional index (keyed by name string) in an AVL table.
+func xaFncapParamIdxMap(pnames any, idx any, acc any) any {
+	if (pnames == nil) {
+		return acc
+	} else {
+		return xaFncapParamIdxMap(alTail(pnames), (idx + 1), xaAvlPut(alStr(alHead(pnames)), idx, acc))
+	}
+}
+
+// Checks whether an integer parameter index is already recorded in `xs`.
+func xaFncapIntInListP(x any, xs any) any {
+	if (xs == nil) {
+		return nil
+	} else if alEqual(x, alHead(xs)) {
+		return true
+	} else {
+		return xaFncapIntInListP(x, alTail(xs))
+	}
+}
+
+// Walks a function body to verify all dynamic calls target unshadowed parameters of the function directly,
+// returning the list of invoked parameter indices or `'bad` if any other indirect call occurs.
+func xaFncapParamIndLoop(stk any, pmap any, pset any, funs any, info any, globs any, pidxs any) any {
+	if (stk == nil) {
+		return pidxs
+	} else {
+		it := alHead(stk)
+		rem := alTail(stk)
+		expr := alHead(it)
+		sh := alTail(it)
+		if (pairp(expr) == nil) {
+			return xaFncapParamIndLoop(rem, pmap, pset, funs, info, globs, pidxs)
+		} else {
+			hd := alHead(expr)
+			args := alTail(expr)
+			if (symbolp(hd) == nil) {
+				return alSym("bad")
+			} else {
+				__xar_case_k := hd
+				switch __xar_case_k {
+				case alSym("quote"):
+					return xaFncapParamIndLoop(rem, pmap, pset, funs, info, globs, pidxs)
+				case alSym("let"):
+					if ((pairp(args) == nil) || (pairp(alTail(args)) == nil)) {
+						return xaFncapParamIndLoop(rem, pmap, pset, funs, info, globs, pidxs)
+					} else {
+						bnds := alHead(args)
+						s1 := xaFncapPushLetRhss(bnds, sh, rem)
+						nsh := xaSymSetAddList(xaO2LetBndNames(bnds, nil), sh)
+						return xaFncapParamIndLoop(xaPushExprsWith(nsh, s1, alTail(args)), pmap, pset, funs, info, globs, pidxs)
+					}
+				case alSym("let*"):
+					if ((pairp(args) == nil) || (pairp(alTail(args)) == nil)) {
+						return xaFncapParamIndLoop(rem, pmap, pset, funs, info, globs, pidxs)
+					} else {
+						lr := xaFncapPushLetstar(alHead(args), sh, rem)
+						return xaFncapParamIndLoop(xaPushExprsWith(alHead(lr), alTail(lr), alTail(args)), pmap, pset, funs, info, globs, pidxs)
+					}
+				case alSym("mv-let"), alSym("bind"):
+					if ((pairp(args) == nil) || (pairp(alTail(args)) == nil) || (pairp(alTail(alTail(args))) == nil)) {
+						return xaFncapParamIndLoop(rem, pmap, pset, funs, info, globs, pidxs)
+					} else {
+						nsh := xaSymSetAddList(xaPureParamNames(alHead(args), nil), sh)
+						s1 := alCons(alCons(nth(1, args), sh), xaPushExprsWith(nsh, rem, alTail(alTail(args))))
+						return xaFncapParamIndLoop(s1, pmap, pset, funs, info, globs, pidxs)
+					}
+				case alSym("lambda"):
+					if (pairp(args) == nil) {
+						return xaFncapParamIndLoop(rem, pmap, pset, funs, info, globs, pidxs)
+					} else {
+						allb := xaSymSetAddList(xaPureParamNames(alHead(args), nil), xaSymSetAddList(pset, sh))
+						lr := xaFncapAnalyzeLamWork([]any{[]any{allb, alTail(args)}}, funs, 0, nil, nil, nil, nil, nil, nil, nil, 0)
+						if (alTruthy(nth(1, lr)) || alTruthy(xaFncapHasUnknownExtP(nth(3, lr), funs, globs))) {
+							return alSym("bad")
+						} else {
+							return xaFncapParamIndLoop(rem, pmap, pset, funs, info, globs, pidxs)
+						}
+					}
+				case alSym("cond"):
+					return xaFncapParamIndLoop(xaFncapPushCond(args, sh, rem), pmap, pset, funs, info, globs, pidxs)
+				case alSym("case"):
+					if (pairp(args) == nil) {
+						return xaFncapParamIndLoop(rem, pmap, pset, funs, info, globs, pidxs)
+					} else {
+						return xaFncapParamIndLoop(alCons(alCons(alHead(args), sh), xaFncapPushCase(alTail(args), sh, rem)), pmap, pset, funs, info, globs, pidxs)
+					}
+				case alSym("if"), alSym("and"), alSym("or"), alSym("progn"), alSym("catch-return"), alSym("return-val"), alSym("values"), alSym("with-arena"):
+					return xaFncapParamIndLoop(xaPushExprsWith(sh, rem, args), pmap, pset, funs, info, globs, pidxs)
+				default:
+					hn := alStr(hd)
+					if alEqual(hn, "__xa_vec_lit") {
+						return xaFncapParamIndLoop(rem, pmap, pset, funs, info, globs, pidxs)
+					} else if (alEqual(hn, "__xa_setq") || alEqual(hn, "__xa_uniq")) {
+						s1 := func() any { if pairp(alTail(args)) { return alCons(alCons(nth(1, args), sh), rem) }; return rem }()
+						return xaFncapParamIndLoop(s1, pmap, pset, funs, info, globs, pidxs)
+					} else if alEqual(hn, "__xa_while") {
+						return xaFncapParamIndLoop(xaPushExprsWith(sh, rem, args), pmap, pset, funs, info, globs, pidxs)
+					} else if alTruthy(xaSbHasP(hn, sh)) {
+						return alSym("bad")
+					} else if (!(xaAvlGet(hn, pmap) == nil)) {
+						pidx := alTail(xaAvlGet(hn, pmap))
+						np := func() any { if alTruthy(xaFncapIntInListP(pidx, pidxs)) { return pidxs }; return alCons(pidx, pidxs) }()
+						return xaFncapParamIndLoop(xaPushExprsWith(sh, rem, args), pmap, pset, funs, info, globs, np)
+					} else if (!(xaSbGetVal(hn, funs) == nil)) {
+						frec := xaSbGetVal(hn, funs)
+						if ((xaListLen(args) == nth(1, frec)) && (xaFncapUnknownExtP(hn, funs, info, globs) == nil)) {
+							return xaFncapParamIndLoop(xaPushExprsWith(sh, rem, args), pmap, pset, funs, info, globs, pidxs)
+						} else {
+							return alSym("bad")
+						}
+					} else {
+						hk := xaFncapHoKind(hn)
+						if (hk == nil) {
+							return xaFncapParamIndLoop(xaPushExprsWith(sh, rem, args), pmap, pset, funs, info, globs, pidxs)
+						} else if alEqual(hk, 3) {
+							if (pairp(args) == nil) {
+								return alSym("bad")
+							} else {
+								t0 := alHead(args)
+								s1 := xaPushExprsWith(sh, rem, alTail(args))
+								if (symbolp(t0) && (xaSbHasP(alStr(t0), sh) == nil)) {
+									tn := alStr(t0)
+									ph := xaAvlGet(tn, pmap)
+									if (!(ph == nil)) {
+										pidx := alTail(ph)
+										np := func() any { if alTruthy(xaFncapIntInListP(pidx, pidxs)) { return pidxs }; return alCons(pidx, pidxs) }()
+										return xaFncapParamIndLoop(s1, pmap, pset, funs, info, globs, np)
+									} else if (alTruthy(xaSbHasP(tn, funs)) && (xaFncapUnknownExtP(tn, funs, info, globs) == nil)) {
+										return xaFncapParamIndLoop(s1, pmap, pset, funs, info, globs, pidxs)
+									} else if ((!(xaBuiltinInfo(xaBiName(tn)) == nil)) && (xaFncapHoKind(tn) == nil)) {
+										return xaFncapParamIndLoop(s1, pmap, pset, funs, info, globs, pidxs)
+									} else {
+										return alSym("bad")
+									}
+								} else if alTruthy(xaFncapIsInlineLamP(t0)) {
+									nsh := xaSymSetAddList(xaPureParamNames(alHead(alTail(t0)), nil), sh)
+									return xaFncapParamIndLoop(xaPushExprsWith(nsh, s1, alTail(alTail(t0))), pmap, pset, funs, info, globs, pidxs)
+								} else {
+									return alSym("bad")
+								}
+							}
+						} else if (alEqual(hk, 0) || alEqual(hk, 1)) {
+							if (pairp(args) == nil) {
+								return alSym("bad")
+							} else {
+								t0 := alHead(args)
+								s1 := xaPushExprsWith(sh, rem, alTail(args))
+								if alTruthy(xaFncapIsInlineLamP(t0)) {
+									nsh := xaSymSetAddList(xaPureParamNames(alHead(alTail(t0)), nil), sh)
+									return xaFncapParamIndLoop(xaPushExprsWith(nsh, s1, alTail(alTail(t0))), pmap, pset, funs, info, globs, pidxs)
+								} else if (symbolp(t0) && (xaSbHasP(alStr(t0), sh) == nil) && alTruthy(xaSbHasP(alStr(t0), funs)) && (xaFncapUnknownExtP(alStr(t0), funs, info, globs) == nil)) {
+									return xaFncapParamIndLoop(s1, pmap, pset, funs, info, globs, pidxs)
+								} else {
+									return alSym("bad")
+								}
+							}
+						} else {
+							return xaFncapParamIndLoop(xaPushExprsWith(sh, rem, args), pmap, pset, funs, info, globs, pidxs)
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// Seeds candidate non-`!dyn` indirect-calling functions whose only dynamic calls target unshadowed parameters.
+func xaFncapInitCands(names any, fncaps any, funs any, info any, globs any, acc any) any {
+	if (names == nil) {
+		return acc
+	} else {
+		fn := alHead(names)
+		rec := xaSbGetVal(fn, info)
+		if ((rec == nil) || (nth(1, rec) == nil)) {
+			return xaFncapInitCands(alTail(names), fncaps, funs, info, globs, acc)
+		} else {
+			chit := xaSbGet(fn, fncaps)
+			cspec := func() any { if ((chit == nil) || (alTail(chit) == nil)) { return nil }; return alTail(chit) }()
+			dcaps := func() any { if (cspec == nil) { return nil }; return alHead(cspec) }()
+			hasdyn := xaStrInListP("dyn", dcaps)
+			if alTruthy(hasdyn) {
+				return xaFncapInitCands(alTail(names), fncaps, funs, info, globs, acc)
+			} else {
+				frec := xaSbGetVal(fn, funs)
+				if ((frec == nil) || (nth(3, frec) == nil)) {
+					return xaFncapInitCands(alTail(names), fncaps, funs, info, globs, acc)
+				} else {
+					pnames := xaPureParamNames(nth(2, frec), nil)
+					pmap := xaFncapParamIdxMap(pnames, 0, nil)
+					pidxs := xaFncapParamIndLoop(xaPushExprsWith(nil, nil, nth(3, frec)), pmap, pnames, funs, info, globs, nil)
+					if (alEq(pidxs, alSym("bad")) || (pidxs == nil)) {
+						return xaFncapInitCands(alTail(names), fncaps, funs, info, globs, acc)
+					} else {
+						return xaFncapInitCands(alTail(names), fncaps, funs, info, globs, xaSbPut(fn, alCons(true, pidxs), acc))
+					}
+				}
+			}
+		}
+	}
+}
+
+// Pushes a list of expressions tagged with `(sh . all-lex)` onto the call-site verification stack.
+func xaFncapSPush(exprs any, sh any, allLex any, stk any) any {
+	if (exprs == nil) {
+		return stk
+	} else {
+		return xaFncapSPush(alTail(exprs), sh, allLex, alCons([]any{alHead(exprs), sh, allLex}, stk))
+	}
+}
+
+// Pushes `let` RHS expressions onto the call-site verification stack.
+func xaFncapSPushLetRhss(bnds any, sh any, allLex any, stk any) any {
+	if (bnds == nil) {
+		return stk
+	} else {
+		b := alHead(bnds)
+		s1 := func() any { if (pairp(b) && pairp(alTail(b))) { return alCons([]any{nth(1, b), sh, allLex}, stk) }; return stk }()
+		return xaFncapSPushLetRhss(alTail(bnds), sh, allLex, s1)
+	}
+}
+
+// Pushes sequential `let*` RHS expressions onto the call-site verification stack, returning `(final-sh final-lex . stk)`.
+func xaFncapSPushLetstar(bnds any, sh any, allLex any, stk any) any {
+	if (bnds == nil) {
+		return alCons(alCons(sh, allLex), stk)
+	} else {
+		b := alHead(bnds)
+		s1 := func() any { if (pairp(b) && pairp(alTail(b))) { return alCons([]any{nth(1, b), sh, allLex}, stk) }; return stk }()
+		bns := xaO2LetBndNames([]any{b}, nil)
+		nsh := xaSymSetAddList(bns, sh)
+		nlex := xaSymSetAddList(bns, allLex)
+		return xaFncapSPushLetstar(alTail(bnds), nsh, nlex, s1)
+	}
+}
+
+// Pushes `cond` clause expressions onto the call-site verification stack.
+func xaFncapSPushCond(cls any, sh any, allLex any, stk any) any {
+	if (cls == nil) {
+		return stk
+	} else {
+		cl := alHead(cls)
+		s1 := func() any { if pairp(cl) { return xaFncapSPush(cl, sh, allLex, stk) }; return stk }()
+		return xaFncapSPushCond(alTail(cls), sh, allLex, s1)
+	}
+}
+
+// Pushes `case` arm bodies onto the call-site verification stack.
+func xaFncapSPushCase(cls any, sh any, allLex any, stk any) any {
+	if (cls == nil) {
+		return stk
+	} else {
+		cl := alHead(cls)
+		s1 := func() any { if pairp(cl) { return xaFncapSPush(alTail(cl), sh, allLex, stk) }; return stk }()
+		return xaFncapSPushCase(alTail(cls), sh, allLex, s1)
+	}
+}
+
+// Tests whether one argument passed to a candidate pure HO function is statically pure and indirection-free.
+func xaFncapPureHoArgP(arg any, sh any, allLex any, curFn any, curPmap any, targetFn any, targetIdx any, funs any, info any, globs any, fncaps any) any {
+	if ((!(curFn == nil)) && alEqual(curFn, targetFn) && symbolp(arg) && (xaSbHasP(alStr(arg), sh) == nil)) {
+		ph := xaAvlGet(alStr(arg), curPmap)
+		return ((!(ph == nil)) && alEqual(alTail(ph), targetIdx))
+	} else if alTruthy(xaFncapIsInlineLamP(arg)) {
+		nbnd := xaSymSetAddList(xaPureParamNames(alHead(alTail(arg)), nil), allLex)
+		lr := xaFncapAnalyzeLamWork([]any{[]any{nbnd, alTail(alTail(arg))}}, funs, 0, nil, nil, nil, nil, nil, nil, nil, 0)
+		return ((nth(1, lr) == nil) && (xaFncapLamEffP(lr, funs, info, globs, fncaps) == nil) && (xaFncapHasUnknownExtP(nth(3, lr), funs, globs) == nil))
+	} else if (symbolp(arg) && (xaSbHasP(alStr(arg), allLex) == nil)) {
+		anm := alStr(arg)
+		if alTruthy(xaSbHasP(anm, funs)) {
+			arec := xaSbGetVal(anm, info)
+			return (alEqual(xaFncapFnMask(anm, info, globs), 0) && (xaFncapUnknownExtP(anm, funs, info, globs) == nil) && (xaFncapFnHasdynP(anm, fncaps, info, globs) == nil) && (!(arec == nil)) && (nth(1, arec) == nil))
+		} else {
+			return ((!(xaBuiltinInfo(xaBiName(anm)) == nil)) && (xaOpRequiredCap(anm) == nil) && (xaFncapHoKind(anm) == nil))
+		}
+	} else {
+		return nil
+	}
+}
+
+// Verifies every dynamically-called parameter index of `target-fn` receives a statically pure argument at one call site.
+func xaFncapCandArgsOkP(pidxs any, args any, sh any, allLex any, curFn any, curPmap any, targetFn any, funs any, info any, globs any, fncaps any) any {
+	if (pidxs == nil) {
+		return true
+	} else if alTruthy(xaFncapPureHoArgP(nth(alHead(pidxs), args), sh, allLex, curFn, curPmap, targetFn, alHead(pidxs), funs, info, globs, fncaps)) {
+		return xaFncapCandArgsOkP(alTail(pidxs), args, sh, allLex, curFn, curPmap, targetFn, funs, info, globs, fncaps)
+	} else {
+		return nil
+	}
+}
+
+// Walks expressions to disqualify any candidate HO function that escapes as a value or receives a non-pure arg.
+func xaFncapVerifySitesLoop(stk any, curFn any, curPmap any, funs any, info any, globs any, fncaps any, cands any) any {
+	if ((stk == nil) || (cands == nil)) {
+		return cands
+	} else {
+		it := alHead(stk)
+		rem := alTail(stk)
+		expr := nth(0, it)
+		sh := nth(1, it)
+		allLex := nth(2, it)
+		if symbolp(expr) {
+			nm := alStr(expr)
+			if ((xaSbHasP(nm, allLex) == nil) && (!(xaSbGetVal(nm, cands) == nil))) {
+				return xaFncapVerifySitesLoop(rem, curFn, curPmap, funs, info, globs, fncaps, xaSbPut(nm, nil, cands))
+			} else {
+				return xaFncapVerifySitesLoop(rem, curFn, curPmap, funs, info, globs, fncaps, cands)
+			}
+		} else if (pairp(expr) == nil) {
+			return xaFncapVerifySitesLoop(rem, curFn, curPmap, funs, info, globs, fncaps, cands)
+		} else {
+			hd := alHead(expr)
+			args := alTail(expr)
+			if (symbolp(hd) == nil) {
+				return xaFncapVerifySitesLoop(xaFncapSPush(expr, sh, allLex, rem), curFn, curPmap, funs, info, globs, fncaps, cands)
+			} else {
+				__xar_case_k := hd
+				switch __xar_case_k {
+				case alSym("quote"):
+					return xaFncapVerifySitesLoop(rem, curFn, curPmap, funs, info, globs, fncaps, cands)
+				case alSym("let"):
+					if ((pairp(args) == nil) || (pairp(alTail(args)) == nil)) {
+						return xaFncapVerifySitesLoop(rem, curFn, curPmap, funs, info, globs, fncaps, cands)
+					} else {
+						bnds := alHead(args)
+						s1 := xaFncapSPushLetRhss(bnds, sh, allLex, rem)
+						bns := xaO2LetBndNames(bnds, nil)
+						nsh := xaSymSetAddList(bns, sh)
+						nlex := xaSymSetAddList(bns, allLex)
+						return xaFncapVerifySitesLoop(xaFncapSPush(alTail(args), nsh, nlex, s1), curFn, curPmap, funs, info, globs, fncaps, cands)
+					}
+				case alSym("let*"):
+					if ((pairp(args) == nil) || (pairp(alTail(args)) == nil)) {
+						return xaFncapVerifySitesLoop(rem, curFn, curPmap, funs, info, globs, fncaps, cands)
+					} else {
+						lr := xaFncapSPushLetstar(alHead(args), sh, allLex, rem)
+						nsh := alHead(alHead(lr))
+						nlex := alTail(alHead(lr))
+						return xaFncapVerifySitesLoop(xaFncapSPush(alTail(args), nsh, nlex, alTail(lr)), curFn, curPmap, funs, info, globs, fncaps, cands)
+					}
+				case alSym("mv-let"), alSym("bind"):
+					if ((pairp(args) == nil) || (pairp(alTail(args)) == nil) || (pairp(alTail(alTail(args))) == nil)) {
+						return xaFncapVerifySitesLoop(rem, curFn, curPmap, funs, info, globs, fncaps, cands)
+					} else {
+						pns := xaPureParamNames(alHead(args), nil)
+						nsh := xaSymSetAddList(pns, sh)
+						nlex := xaSymSetAddList(pns, allLex)
+						s1 := alCons([]any{nth(1, args), sh, allLex}, xaFncapSPush(alTail(alTail(args)), nsh, nlex, rem))
+						return xaFncapVerifySitesLoop(s1, curFn, curPmap, funs, info, globs, fncaps, cands)
+					}
+				case alSym("lambda"):
+					if (pairp(args) == nil) {
+						return xaFncapVerifySitesLoop(rem, curFn, curPmap, funs, info, globs, fncaps, cands)
+					} else {
+						pns := xaPureParamNames(alHead(args), nil)
+						nsh := xaSymSetAddList(pns, sh)
+						nlex := xaSymSetAddList(pns, allLex)
+						return xaFncapVerifySitesLoop(xaFncapSPush(alTail(args), nsh, nlex, rem), curFn, curPmap, funs, info, globs, fncaps, cands)
+					}
+				case alSym("cond"):
+					return xaFncapVerifySitesLoop(xaFncapSPushCond(args, sh, allLex, rem), curFn, curPmap, funs, info, globs, fncaps, cands)
+				case alSym("case"):
+					if (pairp(args) == nil) {
+						return xaFncapVerifySitesLoop(rem, curFn, curPmap, funs, info, globs, fncaps, cands)
+					} else {
+						return xaFncapVerifySitesLoop(alCons([]any{alHead(args), sh, allLex}, xaFncapSPushCase(alTail(args), sh, allLex, rem)), curFn, curPmap, funs, info, globs, fncaps, cands)
+					}
+				case alSym("if"), alSym("and"), alSym("or"), alSym("progn"), alSym("catch-return"), alSym("return-val"), alSym("values"), alSym("with-arena"):
+					return xaFncapVerifySitesLoop(xaFncapSPush(args, sh, allLex, rem), curFn, curPmap, funs, info, globs, fncaps, cands)
+				default:
+					hn := alStr(hd)
+					if alEqual(hn, "__xa_vec_lit") {
+						return xaFncapVerifySitesLoop(rem, curFn, curPmap, funs, info, globs, fncaps, cands)
+					} else if (alEqual(hn, "__xa_setq") || alEqual(hn, "__xa_uniq")) {
+						s1 := func() any { if pairp(alTail(args)) { return alCons([]any{nth(1, args), sh, allLex}, rem) }; return rem }()
+						return xaFncapVerifySitesLoop(s1, curFn, curPmap, funs, info, globs, fncaps, cands)
+					} else if alEqual(hn, "__xa_while") {
+						return xaFncapVerifySitesLoop(xaFncapSPush(args, sh, allLex, rem), curFn, curPmap, funs, info, globs, fncaps, cands)
+					} else if ((xaSbHasP(hn, allLex) == nil) && (!(xaSbGetVal(hn, cands) == nil))) {
+						ce := xaSbGetVal(hn, cands)
+						frec := xaSbGetVal(hn, funs)
+						ok := alAnd((!(frec == nil)), func() any { return alAnd((xaListLen(args) == nth(1, frec)), func() any { return xaFncapCandArgsOkP(alTail(ce), args, sh, allLex, curFn, curPmap, hn, funs, info, globs, fncaps) }) })
+						cands1 := func() any { if alTruthy(ok) { return cands }; return xaSbPut(hn, nil, cands) }()
+						return xaFncapVerifySitesLoop(xaFncapSPush(args, sh, allLex, rem), curFn, curPmap, funs, info, globs, fncaps, cands1)
+					} else {
+						return xaFncapVerifySitesLoop(xaFncapSPush(args, sh, allLex, rem), curFn, curPmap, funs, info, globs, fncaps, cands)
+					}
+				}
+			}
+		}
+	}
+}
+
+// Runs call-site and escape verification for candidate pure HO functions across all module function bodies.
+func xaFncapVerifyAllFns(names any, funs any, info any, globs any, fncaps any, cands any) any {
+	if ((names == nil) || (cands == nil)) {
+		return cands
+	} else {
+		fn := alHead(names)
+		frec := xaSbGetVal(fn, funs)
+		if ((frec == nil) || (nth(3, frec) == nil)) {
+			return xaFncapVerifyAllFns(alTail(names), funs, info, globs, fncaps, cands)
+		} else {
+			pnames := xaPureParamNames(nth(2, frec), nil)
+			pmap := xaFncapParamIdxMap(pnames, 0, nil)
+			plex := xaSymSetAddList(pnames, nil)
+			cands1 := xaFncapVerifySitesLoop(xaFncapSPush(nth(3, frec), nil, plex, nil), fn, pmap, funs, info, globs, fncaps, cands)
+			return xaFncapVerifyAllFns(alTail(names), funs, info, globs, fncaps, cands1)
+		}
+	}
+}
+
+// Computes verified pure-HO candidates for whole-program `has-ee` builds (functions whose only dynamic calls
+// target unshadowed parameters, never escape as values, and receive only statically pure indirection-free args).
+func xaFncapSafeIndInfo(names any, funs any, info any, globs any, fncaps any, xcmtops any) any {
+	__th_1 := nil
+	__th_2 := xaFncapInitCands(names, fncaps, funs, info, globs, __th_1)
+	__th_3 := xaFncapVerifyAllFns(names, funs, info, globs, fncaps, __th_2)
+	return xaFncapVerifySitesLoop(xaFncapSPush(xcmtops, nil, nil, nil), nil, nil, funs, info, globs, fncaps, __th_3)
+}
+
 // Pass 2 of capability enforcement: requires `!dyn` on any function making dynamic closure calls when `has-ee` is set.
-func xaFncapPass2Loop(names any, fncaps any, info any, hasEe any, hasPi any) any {
+func xaFncapPass2Loop(names any, fncaps any, info any, hasEe any, hasPi any, safeInfo any) any {
 	if (names == nil) {
 		return hasPi
 	} else {
 		fn := alHead(names)
 		rec := xaSbGetVal(fn, info)
 		if (rec == nil) {
-			return xaFncapPass2Loop(alTail(names), fncaps, info, hasEe, hasPi)
+			return xaFncapPass2Loop(alTail(names), fncaps, info, hasEe, hasPi, safeInfo)
 		} else {
 			pi0 := xaFncapCheckPmapInd(fn, nth(6, rec), nth(7, rec), info, hasEe, hasPi)
 			if (nth(1, rec) == nil) {
-				return xaFncapPass2Loop(alTail(names), fncaps, info, hasEe, pi0)
+				return xaFncapPass2Loop(alTail(names), fncaps, info, hasEe, pi0, safeInfo)
 			} else {
 				chit := xaSbGet(fn, fncaps)
 				cspec := func() any { if ((chit == nil) || (alTail(chit) == nil)) { return nil }; return alTail(chit) }()
 				dcaps := func() any { if (cspec == nil) { return nil }; return alHead(cspec) }()
 				hasdyn := xaStrInListP("dyn", dcaps)
 				if alTruthy(hasEe) {
-					if alTruthy(hasdyn) {
-						return xaFncapPass2Loop(alTail(names), fncaps, info, hasEe, pi0)
+					if (alTruthy(hasdyn) || ((!(safeInfo == nil)) && (!(xaSbGetVal(fn, safeInfo) == nil)))) {
+						return xaFncapPass2Loop(alTail(names), fncaps, info, hasEe, pi0, safeInfo)
 					} else {
 						panic(alCat("Capability error in ", alCat(fn, ": dynamic closure call requires !dyn when module has escaping effectful closures")))
 					}
 				} else {
-					return xaFncapPass2Loop(alTail(names), fncaps, info, hasEe, alOr(pi0, func() any { return (hasdyn == nil) }))
+					return xaFncapPass2Loop(alTail(names), fncaps, info, hasEe, alOr(pi0, func() any { return (hasdyn == nil) }), safeInfo)
 				}
 			}
 		}
@@ -33595,7 +34179,8 @@ func xaCheckFnCapsMod(mod any, checkModP any) any {
 		}
 	}
 }()
-	pi1 := xaFncapPass2Loop(names, fncaps, info1, hasEe, pi0)
+	safeInfo := func() any { if (alTruthy(hasEe) && alEqual(xaCmodXcmobjpfx(mod), "")) { return xaFncapSafeIndInfo(names, funs, info1, globs0, fncaps, xaCmodXcmtops(mod)) }; return nil }()
+	pi1 := xaFncapPass2Loop(names, fncaps, info1, hasEe, pi0, safeInfo)
 	hasPi := alOr(pi1, func() any { return nth(1, trec) })
 	globs2 := xaSbPut(" ?xi ", func() any { if alTruthy(hasPi) { return 1 }; return 0 }(), xaSbPut(" ?xe ", func() any { if alTruthy(hasEe) { return 1 }; return 0 }(), globs1))
 	mod1 := xaCmodWithV(mod, alPut(alTail(alTail(alTail(mod))), 2, globs2))
@@ -34276,7 +34861,7 @@ func xaUqEvalCall(hn any, args any, borrowP any, env any, dead any, uid any, kst
 					return xaUqEvalFnArgs(args, 0, pu, hn, env, dead, uid, alCons([]any{alSym("ret-fn"), ru}, kstk), state)
 				} else {
 					argc := xaListLen(args)
-					if alEqual(hn, "error") {
+					if (alEqual(hn, "error") || alEqual(hn, "__xa_b_error")) {
 						return xaUqEvalFnArgs(args, 0, nil, nil, env, dead, uid, alCons([]any{alSym("ret-err")}, kstk), state)
 					} else if ((alEqual(argc, 1) && alTruthy(xaUqRo1argP(hn))) || (alEqual(argc, 2) && alTruthy(xaUqRo2argP(hn))) || (alEqual(argc, 3) && alEqual(hn, "u8-vec-find"))) {
 						return xaUqEvalRoArgs(args, env, dead, uid, kstk, state)
