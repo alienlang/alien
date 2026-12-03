@@ -4649,7 +4649,7 @@ pub fn xa_xao_chk_ifitems(xs: Val) -> Val {
     let m = nth(1, it);
     (if pairp(m) { (if symbolp(head(m)) { {
     let mh = string_downcase(head(m).to_string());
-    ((mh == "__xa_struct_meta") || ((mh == "__xa_data_meta") || (mh == "__xa_type_meta")))
+    (if (mh == "__xa_struct_meta") { true } else { (if (mh == "__xa_data_meta") { true } else { (if (mh == "__xa_type_meta") { xa_ta_valid_meta_p(m) } else { None }) }) })
 } } else { None }) } else { None })
 })) {
                 xa_xao_chk_ifitems(tail(xs))

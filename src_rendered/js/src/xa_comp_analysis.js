@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 1619 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 1633 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -11161,7 +11161,7 @@ function xaTaHasAliasP(forms, ifm) {
     }
   } else if (pairp(ifm)) {
     const m = head(ifm);
-    if ((pairp(m) && al_equal(head(m), sym("__xa_type_meta")))) {
+    if ((pairp(m) && symbolp(head(m)) && al_equal(stringDowncase(String(head(m))), "__xa_type_meta"))) {
       return true;
     } else {
       return xaTaHasAliasP(null, tail(ifm));
@@ -11194,16 +11194,65 @@ function xaTaCollectSdLoop(forms, acc) {
   }
 }
 
-/** Seeds the type-alias table from sibling-module `(__xa_type_meta name arity tparams target)` XIF records. */
-function xaTaSeedMetas(ifm, tamap) {
+/** Validates that a `__xa_type_meta` type-parameter list is a proper list of distinct non-reserved strings. */
+function xaTaValidTparamsP(tps, seen) {
+  if ((tps === null)) {
+    return true;
+  } else if ((pairp(tps) === null)) {
+    return null;
+  } else {
+    const p = head(tps);
+    if ((stringp(p) === null)) {
+      return null;
+    } else {
+      const low = stringDowncase(p);
+      if ((al_equal(al_len(p), 0n) || al_equal(al_at(p, 0n), 33n) || (stringFind(p, "/", 0n) >= 0n) || al_truthy(xaBuiltinTypeNameP(low)))) {
+        return null;
+      } else if ((!(xaSbHasP(low, seen) === null))) {
+        return null;
+      } else {
+        return xaTaValidTparamsP(tail(tps), xaAvlPut(low, true, seen));
+      }
+    }
+  }
+}
+
+/** Validates the shape and invariants of an `(__xa_type_meta name arity tparams target)` XIF record. */
+function xaTaValidMetaP(m) {
+  return (pairp(m) ? (al_truthy(xaProperListP(m)) ? (al_equal(xaListLen(m), 5n) ? (symbolp(head(m)) ? (al_equal(stringDowncase(String(head(m))), "__xa_type_meta") ? (() => {
+  const nm = nth(1n, m);
+  const ar = nth(2n, m);
+  const tps = nth(3n, m);
+  return (stringp(nm) ? ((al_len(nm) > 0n) ? ((!(al_equal(al_at(nm, 0n), 33n))) ? ((xaBuiltinTypeNameP(stringDowncase(nm)) === null) ? (numberp(ar) ? (al_truthy(xaFixnumFits(ar)) ? ((ar >= 0n) ? (al_truthy(xaTaValidTparamsP(tps, null)) ? al_equal(xaListLen(tps), ar) : null) : null) : null) : null) : null) : null) : null) : null);
+})() : null) : null) : null) : null) : null);
+}
+
+/**
+ * Seeds the type-alias table from sibling-module `(__xa_type_meta name arity tparams target)` XIF records,
+ * rejecting malformed records, builtin hijacks, and struct/data collisions.
+ */
+function xaTaSeedMetas(ifm, sdmap, tamap) {
   if ((ifm === null)) {
     return tamap;
   } else {
     const m = head(ifm);
-    if ((pairp(m) && al_equal(head(m), sym("__xa_type_meta")) && pairp(tail(tail(tail(tail(m))))))) {
-      return xaTaSeedMetas(tail(ifm), xaAvlPut(nth(1n, m), [nth(2n, m), nth(3n, m), nth(4n, m)], tamap));
+    if ((pairp(m) && symbolp(head(m)) && al_equal(stringDowncase(String(head(m))), "__xa_type_meta"))) {
+      if ((xaTaValidMetaP(m) === null)) {
+        throw new Error("Type error: malformed __xa_type_meta record");
+      } else {
+        const nm = stringDowncase(nth(1n, m));
+        const ent = [nth(2n, m), nth(3n, m), nth(4n, m)];
+        const prev = xaAvlGet(nm, tamap);
+        if ((!(xaSbHasP(nm, sdmap) === null))) {
+          throw new Error(("Type error: type alias " + (nm + " conflicts with struct/data definition")));
+        } else if (((!(prev === null)) && (!(al_equal(tail(prev), ent))))) {
+          throw new Error(("Type error: duplicate type alias " + nm));
+        } else {
+          return xaTaSeedMetas(tail(ifm), sdmap, xaAvlPut(nm, ent, tamap));
+        }
+      }
     } else {
-      return xaTaSeedMetas(tail(ifm), tamap);
+      return xaTaSeedMetas(tail(ifm), sdmap, tamap);
     }
   }
 }
@@ -11735,7 +11784,7 @@ function xaExpandTypeAliasesIf(forms, ifm) {
     return forms;
   } else {
     const sdmap = xaTaCollectSdLoop(ifm, xaTaCollectSdLoop(forms, null));
-    const ta0 = xaTaSeedMetas(ifm, null);
+    const ta0 = xaTaSeedMetas(ifm, sdmap, null);
     const col = xaTaCollectAliases(forms, sdmap, ta0, null);
     const tamap = head(col);
     const order = tail(col);
@@ -13133,7 +13182,7 @@ function xaScanPreHoLoop(stk, best) {
         }
       } else {
         const hn = xaBiName(String(hd));
-        if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
+        if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit") || al_equal(hn, "xa-try"))) {
           return xaScanPreHoLoop(rem, best);
         } else if ((al_equal(hn, "funcall") || al_equal(hn, "pfold") || al_equal(hn, "pmap") || al_equal(hn, "pmap-vec"))) {
           return 2n;
@@ -13264,9 +13313,21 @@ function xaScanPreMarkHo(mod) {
   }
 }
 
+/** Records `" ?has_ho_strong"` (without setting `" ?has_gen"`) for modules using `funcall`, `pmap`, `pfold`, or local-var calls. */
+function xaScanPreMarkHoStrong(mod) {
+  const tt = xaCmodTyptbl(mod);
+  const ft = ((tt === null) ? null : head(tt));
+  const st = ((tt === null) ? null : head(tail(tt)));
+  if (((!(st === null)) && (al_truthy(xaSbHasP(" ?has_gen", st)) || al_truthy(xaSbHasP(" ?has_ho_strong", st))))) {
+    return mod;
+  } else {
+    return xaCmodSetTyptbl(mod, [ft, xaSbPut(" ?has_ho_strong", true, st)]);
+  }
+}
+
 /**
  * Tail-recursive pre-pass registering `__xa_struct_meta`/`__xa_data_meta`, tracking user defs shadowing
- * stdlib names outside `__xa_std_begin`/`__xa_std_end`, and setting `" ?has_gen"` / `" ?has_ho"`.
+ * stdlib names outside `__xa_std_begin`/`__xa_std_end`, and setting `" ?has_gen"` / `" ?has_ho"` / `" ?has_ho_strong"`.
  */
 function xaScanPreMetasLoop(forms, mod, instd) {
   if ((forms === null)) {
@@ -13294,7 +13355,7 @@ function xaScanPreMetasLoop(forms, mod, instd) {
       } else if ((instd === null)) {
         const hk = xaScanPreDefunHo(f);
         if (al_equal(hk, 2n)) {
-          return xaScanPreMetasLoop(tail(forms), xaScanPreMarkGen(mod1), instd);
+          return xaScanPreMetasLoop(tail(forms), xaScanPreMarkHoStrong(mod1), instd);
         } else if (al_equal(hk, 1n)) {
           return xaScanPreMetasLoop(tail(forms), xaScanPreMarkHo(mod1), instd);
         } else {
@@ -13309,7 +13370,7 @@ function xaScanPreMetasLoop(forms, mod, instd) {
       if (((instd === null) && ((st === null) || (xaSbHasP(" ?has_gen", st) === null)))) {
         const hk = xaScanPreHoLoop([cons(f, null)], 0n);
         if (al_equal(hk, 2n)) {
-          return xaScanPreMetasLoop(tail(forms), xaScanPreMarkGen(mod), instd);
+          return xaScanPreMetasLoop(tail(forms), xaScanPreMarkHoStrong(mod), instd);
         } else if (al_equal(hk, 1n)) {
           return xaScanPreMetasLoop(tail(forms), xaScanPreMarkHo(mod), instd);
         } else {
@@ -16592,21 +16653,79 @@ function xaTypChkFnArgs(hn, args, ptypes, env, state) {
   }
 }
 
-/** Verifies every builtin call argument's inferred gradual type matches `xa-typ-builtin-arg-type`. */
+/** Tests whether a non-generic gradual type is statically known to be non-numeric. */
+function xaTypNonNumP(ta) {
+  return (al_bool((!(al_equal(ta, 0n)))) && (al_bool((!(al_equal(ta, 1n)))) && (al_bool((!(al_equal(ta, "f64")))) && al_bool((!(al_equal(ta, "__err__")))))));
+}
+
+/** Tests whether a non-generic gradual type is statically known not to be a pair or list. */
+function xaTypNonPairP(ta) {
+  return (al_bool((!(al_equal(ta, 0n)))) && (al_bool((!(al_equal(ta, "__err__")))) && (al_bool((!(al_equal(ta, "pair")))) && al_bool((!(al_equal(ta, "list")))))));
+}
+
+/** Refines variables guarded by `(pairp v)` (including inside nested `and` conditions) to `"pair"` in `env`. */
+function xaTypPairpEnvLoop(stk, env) {
+  if ((stk === null)) {
+    return env;
+  } else {
+    const c = head(stk);
+    const rem = tail(stk);
+    if ((pairp(c) && symbolp(head(c)) && al_equal(String(head(c)), "and"))) {
+      return xaTypPairpEnvLoop(xaRevPrepend(tail(c), rem), env);
+    } else if ((pairp(c) && symbolp(head(c)) && al_equal(xaBiName(String(head(c))), "pairp") && pairp(tail(c)) && (tail(tail(c)) === null) && symbolp(nth(1n, c)))) {
+      const vn = String(nth(1n, c));
+      const cur = xaTypEnvGet(vn, env);
+      return xaTypPairpEnvLoop(rem, ((al_equal(cur, "pair") || al_equal(cur, "list")) ? env : xaAvlPut(vn, "pair", env)));
+    } else {
+      return xaTypPairpEnvLoop(rem, env);
+    }
+  }
+}
+
+/** Pushes `and` operands onto `xa-typ-chk-loop`'s worklist while threading `(pairp v)` type refinements left-to-right. */
+function xaTypChkPushAnd(xs, env, stk, acc) {
+  if ((xs === null)) {
+    return xaRevPrepend(acc, stk);
+  } else {
+    const e = head(xs);
+    const nenv = xaTypPairpEnvLoop([e], env);
+    return xaTypChkPushAnd(tail(xs), nenv, stk, cons([e, env, 0n], acc));
+  }
+}
+
+/**
+ * Verifies every builtin call argument's inferred gradual type matches `xa-typ-builtin-arg-type` (allowing
+ * `"bool"` for `symbol-to-string` and rejecting known non-numeric / non-pair arguments).
+ */
 function xaTypChkBiArgs(hn, argc, args, idx, env, state) {
   if ((args === null)) {
     return true;
   } else {
     const tk = xaTypBuiltinArgType(hn, argc, idx);
-    if (al_equal(tk, 0n)) {
-      return xaTypChkBiArgs(hn, argc, tail(args), (idx + 1n), env, state);
-    } else {
+    if ((!(al_equal(tk, 0n)))) {
       const ta = xaTypInferVal(head(args), env, state);
-      if (al_truthy(xaTypCompatP(ta, tk))) {
+      const ok = ((al_equal(hn, "symbol-to-string") && al_equal(argc, 1n)) ? al_or(xaTypCompatP(ta, "sym"), () => xaTypCompatP(ta, "bool")) : xaTypCompatP(ta, tk));
+      if (al_truthy(ok)) {
         return xaTypChkBiArgs(hn, argc, tail(args), (idx + 1n), env, state);
       } else {
         throw new Error(("Type error in " + (head(state) + (": argument to " + (hn + (" expected " + (xaTypName(tk) + (", got " + xaTypName(ta)))))))));
       }
+    } else if (al_truthy(xaStrIn(hn, "+", "-", "*", "/", "<", "<=", ">", ">="))) {
+      const ta = xaTypInferVal(head(args), env, state);
+      if (al_truthy(xaTypNonNumP(ta))) {
+        throw new Error(("Type error in " + (head(state) + (": argument to " + (hn + (" expected numeric, got " + xaTypName(ta)))))));
+      } else {
+        return xaTypChkBiArgs(hn, argc, tail(args), (idx + 1n), env, state);
+      }
+    } else if (((al_equal(hn, "car") || al_equal(hn, "cdr")) && al_equal(argc, 1n) && (!numberp(head(args))))) {
+      const ta = xaTypInferVal(head(args), env, state);
+      if (al_truthy(xaTypNonPairP(ta))) {
+        throw new Error(("Type error in " + (head(state) + (": argument to " + (hn + (" expected pair/list, got " + xaTypName(ta)))))));
+      } else {
+        return xaTypChkBiArgs(hn, argc, tail(args), (idx + 1n), env, state);
+      }
+    } else {
+      return xaTypChkBiArgs(hn, argc, tail(args), (idx + 1n), env, state);
     }
   }
 }
@@ -16738,10 +16857,19 @@ function xaTypChkLoop(stk, state) {
           }
           case sym("if"):
           {
+            const tenv = (pairp(args) ? xaTypPairpEnvLoop([head(args)], env) : env);
             const s1 = (pairp(tail(tail(args))) ? cons([nth(2n, args), env, exp], rem) : rem);
-            const s2 = (pairp(tail(args)) ? cons([nth(1n, args), env, exp], s1) : s1);
+            const s2 = (pairp(tail(args)) ? cons([nth(1n, args), tenv, exp], s1) : s1);
             const s3 = (pairp(args) ? cons([head(args), env, 0n], s2) : s2);
             return xaTypChkLoop(s3, state);
+          }
+          case sym("and"):
+          {
+            if (al_truthy(xaTypChkRet(expr, env, exp, state))) {
+              return xaTypChkLoop(xaTypChkPushAnd(args, env, rem, null), state);
+            } else {
+              return null;
+            }
           }
           case sym("cond"):
           {
@@ -17530,7 +17658,18 @@ function xaGtypTagEqPair(condexpr) {
   }
 }
 
-/** Refines ADT variant field types in `env` for the then-branch of an `if` whose condition checks discriminant tags. */
+/** Refines `vnm` to `"pair"` in `env` inside a `(pairp vnm)` guard unless it already has a more specific pair/list type. */
+function xaGtypRefinePairpVar(vnm, env, dyn) {
+  const hit = xaAvlGet(vnm, head(env));
+  const cur = ((hit === null) ? null : xaGtypDeref(tail(hit), head(dyn)));
+  if ((al_equal(cur, "pair") || al_equal(cur, "list") || (pairp(cur) && (al_equal(head(cur), "g") || al_equal(head(cur), "h")) && (al_equal(nth(1n, cur), "pair") || al_equal(nth(1n, cur), "list"))))) {
+    return env;
+  } else {
+    return xaGtypEnvPut(vnm, "pair", env);
+  }
+}
+
+/** Refines ADT variant field types and `(pairp v)` guards in `env` for the then-branch of an `if` or later `and` operands. */
 function xaGtypIfThenEnvLoop(stk, env, state, dyn) {
   if ((stk === null)) {
     return env;
@@ -17539,6 +17678,8 @@ function xaGtypIfThenEnvLoop(stk, env, state, dyn) {
     const rem = tail(stk);
     if ((pairp(c) && symbolp(head(c)) && al_equal(String(head(c)), "and"))) {
       return xaGtypIfThenEnvLoop(xaRevPrepend(tail(c), rem), env, state, dyn);
+    } else if ((pairp(c) && symbolp(head(c)) && al_equal(xaBiName(String(head(c))), "pairp") && pairp(tail(c)) && (tail(tail(c)) === null) && symbolp(nth(1n, c)))) {
+      return xaGtypIfThenEnvLoop(rem, xaGtypRefinePairpVar(String(nth(1n, c)), env, dyn), state, dyn);
     } else {
       const pr = xaGtypTagEqPair(c);
       if ((pr === null)) {
@@ -17589,7 +17730,10 @@ function xaGtypChkArgPairs(hn, args, exps, state, dyn) {
   }
 }
 
-/** Unifies builtin call arguments against expected builtin parameter types during generic checking. */
+/**
+ * Unifies builtin call arguments against expected builtin parameter types during generic checking
+ * (allowing `"bool"` alongside `"sym"` for `symbol-to-string`).
+ */
 function xaGtypChkBiArgs(hn, argc, args, idx, state, dyn) {
   if ((args === null)) {
     return dyn;
@@ -17599,11 +17743,16 @@ function xaGtypChkBiArgs(hn, argc, args, idx, state, dyn) {
       return xaGtypChkBiArgs(hn, argc, tail(args), (idx + 1n), state, dyn);
     } else {
       const ta = head(args);
-      const ur = xaGtypUnifyOne(ta, tk, dyn);
-      if (al_truthy(head(ur))) {
-        return xaGtypChkBiArgs(hn, argc, tail(args), (idx + 1n), state, tail(ur));
+      const da = xaGtypDeref(ta, head(dyn));
+      if ((al_equal(hn, "symbol-to-string") && al_equal(argc, 1n) && al_equal(da, "bool"))) {
+        return xaGtypChkBiArgs(hn, argc, tail(args), (idx + 1n), state, dyn);
       } else {
-        throw new Error(("Type error in " + (nth(0n, state) + (": argument to " + (hn + (" expected " + (xaGtypFmtEval(tk, head(dyn), null) + (", got " + xaGtypFmtEval(ta, head(dyn), null)))))))));
+        const ur = xaGtypUnifyOne(ta, tk, dyn);
+        if (al_truthy(head(ur))) {
+          return xaGtypChkBiArgs(hn, argc, tail(args), (idx + 1n), state, tail(ur));
+        } else {
+          throw new Error(("Type error in " + (nth(0n, state) + (": argument to " + (hn + (" expected " + (xaGtypFmtEval(tk, head(dyn), null) + (", got " + xaGtypFmtEval(ta, head(dyn), null)))))))));
+        }
       }
     }
   }
@@ -17628,6 +17777,8 @@ function xaGtypJoinListLoop(xs, acc, hasany, dyn) {
       return xaGtypJoinListLoop(tail(xs), d1, true, dyn);
     } else if ((d1 === null)) {
       return xaGtypJoinListLoop(tail(xs), d2, true, dyn);
+    } else if ((((pairp(d1) && al_equal(head(d1), "uv")) || (pairp(d2) && al_equal(head(d2), "uv"))) && (!(al_equal(d1, d2))))) {
+      return xaGtypJoinListLoop(tail(xs), d1, true, dyn);
     } else {
       const ur = xaGtypUnifyOne(d1, d2, dyn);
       if (al_truthy(head(ur))) {
@@ -17840,6 +17991,8 @@ function xaGtypEvalVecref(hn, args_orig, arg_vals, env, state, dyn) {
   } else if (al_equal(t0, "vec")) {
     const dyn1 = xaGtypChkArgPairs(hn, [nth(1n, arg_vals)], ["i64"], state, dyn);
     return cons(null, dyn1);
+  } else if ((pairp(t0) && al_equal(head(t0), "tp"))) {
+    throw new Error(("Type error in " + (nth(0n, state) + (": argument to " + (hn + ((al_equal(hn, "at") ? " expected indexable, got " : " expected vec, got ") + xaGtypFmtEval(t0, head(dyn), null)))))));
   } else if ((al_equal(hn, "vec-ref") && ((pairp(t0) && al_equal(head(t0), "fn")) || (pairp(t0) && (al_equal(head(t0), "g") || al_equal(head(t0), "m")) && (al_equal(nth(1n, t0), "map") || al_equal(nth(1n, t0), "pair"))) || (stringp(t0) && (!al_truthy(xaTypIsStructP(t0))))))) {
     throw new Error(("Type error in " + (nth(0n, state) + (": argument to vec-ref expected vec, got " + xaGtypFmtEval(t0, head(dyn), null)))));
   } else if ((numberp(idx) && (idx >= 1n))) {
@@ -17911,7 +18064,7 @@ function xaGtypEvalVecset(hn, args_orig, arg_vals, state, dyn) {
     } else {
       throw new Error(("Type error in " + (nth(0n, state) + ": argument to vec-set expected vec, got map")));
     }
-  } else if ((al_equal(t0, "list") || al_equal(t0, "pair") || (pairp(t0) && al_equal(head(t0), "fn")) || (pairp(t0) && al_equal(head(t0), "h") && al_equal(nth(1n, t0), "list")) || (pairp(t0) && al_equal(head(t0), "g") && (al_equal(nth(1n, t0), "list") || al_equal(nth(1n, t0), "pair"))) || al_truthy(xaGtypScalarStrP(t0)))) {
+  } else if ((al_equal(t0, "list") || al_equal(t0, "pair") || (pairp(t0) && al_equal(head(t0), "tp")) || (pairp(t0) && al_equal(head(t0), "fn")) || (pairp(t0) && al_equal(head(t0), "h") && al_equal(nth(1n, t0), "list")) || (pairp(t0) && al_equal(head(t0), "g") && (al_equal(nth(1n, t0), "list") || al_equal(nth(1n, t0), "pair"))) || al_truthy(xaGtypScalarStrP(t0)))) {
     throw new Error(("Type error in " + (nth(0n, state) + (": argument to " + (hn + ((al_equal(hn, "put") ? " expected vec/map/packed-vec, got " : " expected vec, got ") + xaGtypFmtEval(t0, head(dyn), null)))))));
   } else if (al_truthy(xaGtypPackedVecStrP(t0))) {
     if (al_equal(hn, "put")) {
@@ -18094,6 +18247,70 @@ function xaGtypEvalAppend(arg_vals, dyn) {
   }
 }
 
+/** Tests whether a dereferenced generic type term is statically known not to be a pair or list. */
+function xaGtypNonPairP(t0) {
+  if (((t0 === null) || al_equal(t0, "__err__") || al_equal(t0, "pair") || al_equal(t0, "list"))) {
+    return null;
+  } else if ((pairp(t0) && al_equal(head(t0), "uv"))) {
+    return null;
+  } else if ((pairp(t0) && al_equal(head(t0), "h"))) {
+    return al_bool((!(al_equal(nth(1n, t0), "list") || al_equal(nth(1n, t0), "pair"))));
+  } else if ((pairp(t0) && al_equal(head(t0), "g"))) {
+    return al_bool((!(al_equal(nth(1n, t0), "list") || al_equal(nth(1n, t0), "pair"))));
+  } else if ((pairp(t0) && al_equal(head(t0), "u"))) {
+    return (al_truthy(xaGtypNonPairP(nth(1n, t0))) ? xaGtypNonPairP(nth(2n, t0)) : null);
+  } else {
+    return true;
+  }
+}
+
+/** Tests whether a dereferenced generic type term is statically known to be non-numeric. */
+function xaGtypNonNumP(t0) {
+  if (((t0 === null) || al_equal(t0, "__err__") || al_equal(t0, "i64") || al_equal(t0, "f64"))) {
+    return null;
+  } else if ((pairp(t0) && al_equal(head(t0), "uv"))) {
+    return null;
+  } else if ((pairp(t0) && al_equal(head(t0), "u"))) {
+    return al_or(xaGtypNonNumP(nth(1n, t0)), () => xaGtypNonNumP(nth(2n, t0)));
+  } else {
+    return true;
+  }
+}
+
+/** Rejects any known non-numeric argument (including rigid `"tp"` vars) to `+`/`-`/`*`/`/`/`<`/`<=`/`>`/`>=`. */
+function xaGtypChkNumArgs(hn, args, state, dyn) {
+  if ((args === null)) {
+    return dyn;
+  } else {
+    const t0 = xaGtypDeref(head(args), head(dyn));
+    if (al_truthy(xaGtypNonNumP(t0))) {
+      throw new Error(("Type error in " + (nth(0n, state) + (": argument to " + (hn + (" expected numeric, got " + xaGtypFmtEval(t0, head(dyn), null)))))));
+    } else {
+      return xaGtypChkNumArgs(hn, tail(args), state, dyn);
+    }
+  }
+}
+
+/** Infers the numeric result type (`"i64"` if all args are `"i64"`, `"f64"` if all `"i64"`/`"f64"` with at least one `"f64"`, else `nil`). */
+function xaGtypNumResType(args, subst, hasf) {
+  if ((args === null)) {
+    if (al_truthy(hasf)) {
+      return "f64";
+    } else {
+      return "i64";
+    }
+  } else {
+    const t0 = xaGtypDeref(head(args), subst);
+    if (al_equal(t0, "i64")) {
+      return xaGtypNumResType(tail(args), subst, hasf);
+    } else if (al_equal(t0, "f64")) {
+      return xaGtypNumResType(tail(args), subst, true);
+    } else {
+      return null;
+    }
+  }
+}
+
 /** Identifies public stdlib helpers given built-in polymorphic container signatures in `xa-gtyp-eval-std-poly`. */
 function xaGtypStdPolyP(hn) {
   return xaStrIn(hn, "pvec-empty", "pvecp", "pvec-len", "pvec-ref", "pvec-set", "pvec-push", "map-get-or", "get-or", "vec-get-or", "pvec-get-or", "list-head-or", "try-parse-lisp");
@@ -18249,6 +18466,8 @@ function xaGtypEvalBiPoly(hn, argc, args_orig, arg_vals, state, dyn) {
       return cons(nth(0n, nth(2n, t0)), dyn);
     } else if ((pairp(t0) && al_equal(head(t0), "g") && al_equal(nth(1n, t0), "list") && al_equal(xaListLen(nth(2n, t0)), 1n))) {
       return cons(nth(0n, nth(2n, t0)), dyn);
+    } else if ((al_truthy(xaGtypNonPairP(t0)) && (!(numberp(head(args_orig)) && (xaSbHasP(" ?has_gen", nth(3n, state)) === null) && (xaSbGetVal(nth(0n, state), nth(2n, state)) === null) && (xaSbGetVal((" ?gfn:" + nth(0n, state)), nth(3n, state)) === null))))) {
+      throw new Error(("Type error in " + (nth(0n, state) + (": argument to car expected pair/list, got " + xaGtypFmtEval(t0, head(dyn), null)))));
     } else {
       return cons(null, dyn);
     }
@@ -18258,6 +18477,8 @@ function xaGtypEvalBiPoly(hn, argc, args_orig, arg_vals, state, dyn) {
       return cons(nth(1n, nth(2n, t0)), dyn);
     } else if ((pairp(t0) && al_equal(head(t0), "g") && al_equal(nth(1n, t0), "list") && al_equal(xaListLen(nth(2n, t0)), 1n))) {
       return cons(t0, dyn);
+    } else if ((al_truthy(xaGtypNonPairP(t0)) && (!(numberp(head(args_orig)) && (xaSbHasP(" ?has_gen", nth(3n, state)) === null) && (xaSbGetVal(nth(0n, state), nth(2n, state)) === null) && (xaSbGetVal((" ?gfn:" + nth(0n, state)), nth(3n, state)) === null))))) {
+      throw new Error(("Type error in " + (nth(0n, state) + (": argument to cdr expected pair/list, got " + xaGtypFmtEval(t0, head(dyn), null)))));
     } else {
       return cons(null, dyn);
     }
@@ -18414,21 +18635,51 @@ function xaGtypEvalBiPoly(hn, argc, args_orig, arg_vals, state, dyn) {
       return cons(["g", "list", [rk]], dyn2);
     }
   } else if ((al_equal(hn, "map-merge") && al_equal(argc, 2n))) {
-    const gid = tail(dyn);
-    const uk = ["uv", gid];
-    const uv = ["uv", (gid + 1n)];
-    const mexp = ["g", "map", [uk, uv]];
-    const dyn1 = cons(head(dyn), (gid + 2n));
-    const dyn2 = xaGtypChkArgPairs(hn, arg_vals, [mexp, mexp], state, dyn1);
-    return cons(xaGtypResolveEval(mexp, head(dyn2), null), dyn2);
+    const t0 = xaGtypDeref(nth(0n, arg_vals), head(dyn));
+    const t1 = xaGtypDeref(nth(1n, arg_vals), head(dyn));
+    if (((t0 === null) || al_equal(t0, "__err__") || al_equal(t0, "map") || (t1 === null) || al_equal(t1, "__err__") || al_equal(t1, "map"))) {
+      const gid = tail(dyn);
+      const m0 = ["g", "map", [["uv", gid], ["uv", (gid + 1n)]]];
+      const m1 = ["g", "map", [["uv", (gid + 2n)], ["uv", (gid + 3n)]]];
+      const __th_1 = cons(head(dyn), (gid + 4n));
+      const __th_2 = xaGtypChkArgPairs(hn, arg_vals, [m0, m1], state, __th_1);
+      return cons("map", __th_2);
+    } else if ((pairp(t0) && al_equal(head(t0), "m") && al_equal(nth(1n, t0), "map") && pairp(t1) && al_equal(head(t1), "m") && al_equal(nth(1n, t1), "map"))) {
+      const ur = xaGtypUnifyOne(t0, t1, dyn);
+      if (al_truthy(head(ur))) {
+        const dyn1 = tail(ur);
+        return cons(xaGtypResolveEval(t0, head(dyn1), null), dyn1);
+      } else {
+        return cons("map", dyn);
+      }
+    } else {
+      const gid = tail(dyn);
+      const uk = ["uv", gid];
+      const uv = ["uv", (gid + 1n)];
+      const mexp = ["g", "map", [uk, uv]];
+      const dyn1 = cons(head(dyn), (gid + 2n));
+      const dyn2 = xaGtypChkArgPairs(hn, arg_vals, [mexp, mexp], state, dyn1);
+      return cons(xaGtypResolveEval(mexp, head(dyn2), null), dyn2);
+    }
   } else if ((al_equal(hn, "map-from-pairs") && al_equal(argc, 1n))) {
-    const gid = tail(dyn);
-    const uk = ["uv", gid];
-    const uv = ["uv", (gid + 1n)];
-    const pexp = ["g", "list", [["g", "pair", [uk, uv]]]];
-    const dyn1 = cons(head(dyn), (gid + 2n));
-    const dyn2 = xaGtypChkArgPairs(hn, arg_vals, [pexp], state, dyn1);
-    return cons(xaGtypResolveEval(["g", "map", [uk, uv]], head(dyn2), null), dyn2);
+    const t0 = xaGtypDeref(head(arg_vals), head(dyn));
+    if (((t0 === null) || al_equal(t0, "__err__") || al_equal(t0, "list") || (pairp(t0) && al_equal(head(t0), "h") && al_equal(nth(1n, t0), "list")))) {
+      return cons("map", dyn);
+    } else {
+      const gid = tail(dyn);
+      const uk = ["uv", gid];
+      const uv = ["uv", (gid + 1n)];
+      const pexp = ["g", "list", [["g", "pair", [uk, uv]]]];
+      const dyn1 = cons(head(dyn), (gid + 2n));
+      const dyn2 = xaGtypChkArgPairs(hn, arg_vals, [pexp], state, dyn1);
+      const rk = xaGtypResolveEval(uk, head(dyn2), null);
+      const rv = xaGtypResolveEval(uv, head(dyn2), null);
+      if (((xaGtypOwnUvOrNil(rk, gid) === null) || (xaGtypOwnUvOrNil(rv, (gid + 1n)) === null))) {
+        return cons("map", dyn2);
+      } else {
+        return cons(["g", "map", [rk, rv]], dyn2);
+      }
+    }
   } else {
     return null;
   }
@@ -19041,10 +19292,12 @@ function xaGtypApplyCallVal(hn, args_orig, arg_vals, env, state, dyn) {
             if ((al_equal(hn_2, "int") && al_equal(argc, 1n))) {
               const t0 = xaGtypDeref(head(arg_vals), head(dyn1));
               return cons(((al_equal(t0, "f64") || al_equal(t0, "i64")) ? "i64" : null), dyn1);
-            } else if ((al_equal(argc, 2n) && (al_equal(hn_2, "+") || al_equal(hn_2, "-") || al_equal(hn_2, "*") || al_equal(hn_2, "/")))) {
-              const t0 = xaGtypDeref(nth(0n, arg_vals), head(dyn1));
-              const t1 = xaGtypDeref(nth(1n, arg_vals), head(dyn1));
-              return cons(((al_equal(t0, "f64") && al_equal(t1, "f64")) ? "f64" : null), dyn1);
+            } else if (al_truthy(xaStrIn(hn_2, "+", "-", "*", "/"))) {
+              const dyn2 = xaGtypChkNumArgs(hn_2, arg_vals, state, dyn1);
+              return cons(((argc > 0n) ? xaGtypNumResType(arg_vals, head(dyn2), null) : "i64"), dyn2);
+            } else if (al_truthy(xaStrIn(hn_2, "<", "<=", ">", ">="))) {
+              const dyn2 = xaGtypChkNumArgs(hn_2, arg_vals, state, dyn1);
+              return cons("bool", dyn2);
             } else {
               return cons(xaGtypNormBase(xaTypBuiltinRet(hn_2, argc)), dyn1);
             }
@@ -19138,6 +19391,17 @@ function xaGtypPushPairsEnvLoop(xs, env, acc) {
 /** @template A, B @param {readonly A[]} xs @param {B} env @returns {XaCompAnaPairList<A, B>} */
 function xaGtypPushPairsEnv(xs, env) {
   return xaGtypPushPairsEnvLoop(xs, env, null);
+}
+
+/** Pairs `and` operands with left-to-right narrowed environments from `(pairp v)` and ADT tag checks. */
+function xaGtypPushAndEnv(xs, env, state, dyn, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    const e = head(xs);
+    const nenv = xaGtypIfThenEnv(e, env, state, dyn);
+    return xaGtypPushAndEnv(tail(xs), nenv, state, dyn, cons(cons(e, env), acc));
+  }
 }
 
 /**
@@ -19282,7 +19546,8 @@ function xaGtypEval(expr, env, kstk, state, dyn) {
         } else if ((tail(args) === null)) {
           return xaGtypEval(head(args), env, cons([9n, env], kstk), state, dyn);
         } else {
-          return xaGtypEval(head(args), env, cons([4n, xaGtypPushPairsEnv(tail(args), env), true, [9n, env]], kstk), state, dyn);
+          const nenv = xaGtypIfThenEnv(head(args), env, state, dyn);
+          return xaGtypEval(head(args), env, cons([4n, xaGtypPushAndEnv(tail(args), nenv, state, dyn, null), true, [9n, env]], kstk), state, dyn);
         }
       } else if (al_equal(hn, "or")) {
         if ((args === null)) {
@@ -19296,6 +19561,8 @@ function xaGtypEval(expr, env, kstk, state, dyn) {
         } else {
           return xaGtypEval(head(args), env, cons([4n, xaGtypPushPairsEnv(tail(args), env), null], kstk), state, dyn);
         }
+      } else if ((al_equal(xaBiName(hn), "xa-try") && (xaSbHasP(hn, head(env)) === null) && (xaSbHasP(hn, nth(1n, state)) === null) && pairp(args) && (tail(args) === null) && pairp(head(args)) && symbolp(head(head(args))) && al_equal(String(head(head(args))), "lambda"))) {
+        return xaGtypCont("vec", env, kstk, state, dyn);
       } else if ((args === null)) {
         return xaGtypApplyCall(hn, null, null, env, kstk, state, dyn);
       } else {
@@ -19729,12 +19996,25 @@ function xaTypChkDefuns(names, funs, ftypes, stypes) {
   }
 }
 
-/** Fast-path check testing whether both `ftypes` and `stypes` have no type/generic metadata (ignoring soft `" ?has_ho"`). */
-function xaTypTableEmptyP(tt) {
-  return ((tt === null) ? true : ((head(tt) === null) ? (() => {
-  const st = head(tail(tt));
-  return (al_bool((st === null)) || (mapp(st) && (al_equal(al_len(st), 1n) && al_bool(st.has(" ?has_ho")))));
+/** Tests whether `stypes` holds no real type/generic/struct/data metadata (ignoring soft `" ?has_ho"` and `" ?has_ho_strong"` flags). */
+function xaTypStHasOnlyHoP(st) {
+  return ((st === null) ? true : (mapp(st) ? (() => {
+  const n = al_len(st);
+  if (al_equal(n, 0n)) {
+    return true;
+  } else if (al_equal(n, 1n)) {
+    return (al_bool(st.has(" ?has_ho")) || al_bool(st.has(" ?has_ho_strong")));
+  } else if (al_equal(n, 2n)) {
+    return (al_bool(st.has(" ?has_ho")) && al_bool(st.has(" ?has_ho_strong")));
+  } else {
+    return null;
+  }
 })() : null));
+}
+
+/** Fast-path check testing whether both `ftypes` and `stypes` have no type/generic metadata (ignoring HO pre-scan flags). */
+function xaTypTableEmptyP(tt) {
+  return ((tt === null) ? true : ((head(tt) === null) ? xaTypStHasOnlyHoP(head(tail(tt))) : null));
 }
 
 /** Explicit-stack list walker helper for `xa-strip-la-eval` removing post-typecheck let-annotation wrappers. */
@@ -19931,8 +20211,10 @@ function xaStripLetAnnMod(mod) {
 function xaInferTypesMod(mod) {
   const tt0 = xaCmodTyptbl(mod);
   const hasexp = al_bool((!al_truthy(xaTypTableEmptyP(tt0))));
+  const st0pre = ((tt0 === null) ? null : head(tail(tt0)));
+  const untyped_ho = ((hasexp === null) ? ((!(st0pre === null)) ? (al_truthy(xaSbHasP(" ?has_ho_strong", st0pre)) ? (al_bool((xaCmodSandboxP(mod) === null)) && al_bool((xaSbHasP(" ?o2_transformed", st0pre) === null))) : null) : null) : null);
   const fixp0 = xaCmodXcmfixparams(mod);
-  if (((hasexp === null) && (xaCmodO2P(mod) === null))) {
+  if (((hasexp === null) && (untyped_ho === null) && (xaCmodO2P(mod) === null))) {
     if ((fixp0 === null)) {
       return mod;
     } else {
@@ -19953,19 +20235,27 @@ function xaInferTypesMod(mod) {
     const notc = al_bool((!(xaNthSafe(6n, xaCmodCflags(mod)) === null)));
     const ft1 = (al_truthy(notc) ? ft0s : xaTypInferRound(names, funs, ft0s, st0));
     const ft2 = ((al_truthy(notc) || al_eq(ft1, ft0s)) ? ft1 : xaTypInferRound(names, funs, ft1, st0));
-    const ftc = (al_truthy(notc) ? ft2 : xaXifMergeExtft(ft2, st0));
+    const ftc0 = ((al_truthy(notc) || al_eq(ft0s, ft0)) ? ft2 : (() => {
+  const fc1 = xaTypInferRound(names, funs, ft0, st0);
+  if (al_eq(fc1, ft0)) {
+    return fc1;
+  } else {
+    return xaTypInferRound(names, funs, fc1, st0);
+  }
+})());
+    const ftc = (al_truthy(notc) ? ft2 : xaXifMergeExtft(ftc0, st0));
     const ok = ((al_truthy(hasexp) && (notc === null)) ? (al_truthy(xaTypChkDefuns(names, funs, ftc, st0)) ? (() => {
   const tops = xaCmodXcmtops(mod);
   const oktop = ((tops === null) ? true : (() => {
   const tmset = xaTypScanMsetLoop(tops, null);
   return xaTypChkLoop(xaTypChkPushAll0(tops, null, null), ["<top>", ftc, st0, tmset, null, funs]);
 })());
-  if ((al_truthy(oktop) && (al_truthy(xaSbHasP(" ?has_gen", st0)) || al_truthy(xaSbHasP(" ?has_ho", st0))) && (xaSbHasP(" ?o2_transformed", st0) === null))) {
+  if ((al_truthy(oktop) && (al_truthy(xaSbHasP(" ?has_gen", st0)) || al_truthy(xaSbHasP(" ?has_ho", st0)) || al_truthy(xaSbHasP(" ?has_ho_strong", st0))) && (xaSbHasP(" ?o2_transformed", st0) === null))) {
     return xaGtypCheckMod(names, funs, tops, ftc, st0);
   } else {
     return oktop;
   }
-})() : null) : true);
+})() : null) : ((al_truthy(untyped_ho) && (notc === null)) ? xaGtypCheckMod(names, funs, xaCmodXcmtops(mod), ftc, st0) : true));
     if (al_truthy(ok)) {
       const v = tail(tail(tail(mod)));
       const mod1 = xaCmodWithV(mod, mapPut(v, 17n, tail(synced)));
@@ -29404,7 +29694,8 @@ function xaO2TransformMod(mod0) {
   const tt0 = xaCmodTyptbl(mod0);
   const st0 = ((tt0 === null) ? null : head(tail(tt0)));
   const notc = al_bool((!(xaNthSafe(6n, xaCmodCflags(mod0)) === null)));
-  const _gchk = (((notc === null) && (!(st0 === null)) && al_truthy(xaSbHasP(" ?has_gen", st0)) && (xaSbHasP(" ?o2_transformed", st0) === null)) ? xaInferTypesMod(xaInferFixparams(mod0)) : null);
+  const hasgen0 = ((!(st0 === null)) ? al_or(xaSbHasP(" ?has_gen", st0), () => al_or((al_truthy(xaSbHasP(" ?has_ho_strong", st0)) ? (al_bool((!al_truthy(xaTypTableEmptyP(tt0)))) || al_bool((xaCmodSandboxP(mod0) === null))) : null), () => (al_truthy(xaSbHasP(" ?has_ho", st0)) ? al_bool((!al_truthy(xaTypTableEmptyP(tt0)))) : null))) : null);
+  const _gchk = (((notc === null) && al_truthy(hasgen0) && (xaSbHasP(" ?o2_transformed", st0) === null)) ? xaInferTypesMod(xaInferFixparams(mod0)) : null);
   const mod = xaStripLetAnnMod(mod0);
   const names = xaCmodXcmfunord(mod);
   const totaltbl0 = xaO2ComputeTotaltbl(mod);
@@ -29418,7 +29709,7 @@ function xaO2TransformMod(mod0) {
   const mod1a = (al_truthy(rwchg) ? xaCmodWithV(mod, mapPut(v, 0n, nfuns)) : mod);
   const tt1 = xaCmodTyptbl(mod1a);
   const st1 = ((tt1 === null) ? null : head(tail(tt1)));
-  const mod1 = (((!(st1 === null)) && al_truthy(xaSbHasP(" ?has_gen", st1))) ? xaCmodSetTyptbl(mod1a, [head(tt1), xaSbPut(" ?o2_transformed", true, st1)]) : mod1a);
+  const mod1 = (((!(st1 === null)) && al_truthy(hasgen0)) ? xaCmodSetTyptbl(mod1a, [head(tt1), xaSbPut(" ?o2_transformed", true, st1)]) : mod1a);
   const lintbl = xaO2ComputeLintblWith(mod1, al_bool((rwchg === null)), noalloc0, totaltbl0);
   return xaCmodSetLintbl(xaCmodSetO2(mod1, [true, null, xaCmodTyptbl(mod1), xaCmodCflags(mod1), xaCmodRetguard(mod1), xaCmodExtra(mod1)]), lintbl);
 }

@@ -3996,7 +3996,7 @@ def xa_xao_chk_ifitems(xs):
     else:
         it = head(xs)
         if al_truthy(xa_xif_item_kind_p(it, "xif-meta")):
-            if (pairp(tail(it)) and (tail(tail(it)) is None) and al_truthy((lambda m: (((lambda mh: (al_equal(mh, "__xa_struct_meta") or (al_equal(mh, "__xa_data_meta") or al_equal(mh, "__xa_type_meta"))))(string_downcase(str(head(m)))) if symbolp(head(m)) else None) if pairp(m) else None))(nth(1, it)))):
+            if (pairp(tail(it)) and (tail(tail(it)) is None) and al_truthy((lambda m: (((lambda mh: (True if al_equal(mh, "__xa_struct_meta") else (True if al_equal(mh, "__xa_data_meta") else (xa_ta_valid_meta_p(m) if al_equal(mh, "__xa_type_meta") else None))))(string_downcase(str(head(m)))) if symbolp(head(m)) else None) if pairp(m) else None))(nth(1, it)))):
                 return xa_xao_chk_ifitems(tail(xs))
             else:
                 raise RuntimeError("Malformed XAO interface meta item")

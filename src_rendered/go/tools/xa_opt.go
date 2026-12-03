@@ -3104,9 +3104,14 @@ func xaoParseLawFormsLoop(forms []any, bmap XaoSymSet, acc [][]any) struct{ Head
 	}
 }
 
-// Parse and sanity-check a list of custom law forms against the built-in law name table.
+// Parse and sanity-check a list of custom law forms against the built-in law name table, rejecting improper/dotted lists.
 func xaoParseLawForms(forms []any) struct{ Head bool; Tail any } {
-	return xaoParseLawFormsLoop(forms, xaoBuiltinLawNamesMap(), nil)
+	bad := xaoImproperCode(forms)
+	if (!(bad == nil)) {
+		return alCons(nil, alCat("invalid law form (improper/dotted list not allowed): ", formatSexp(bad)))
+	} else {
+		return xaoParseLawFormsLoop(forms, xaoBuiltinLawNamesMap(), nil)
+	}
 }
 
 // Read, parse, and sanity-check a custom --laws file.
@@ -8733,14 +8738,14 @@ func xaoTakeStr(flag string, rest XaoStrList, opts XaoOptsMap, key string) struc
 	}
 }
 
-// Consume and parse a required non-negative integer option value during CLI argument parsing.
+// Consume, parse, and range-check a required non-negative integer option value (0..1000000) during CLI argument parsing.
 func xaoTakeUint(flag string, rest XaoStrList, opts XaoOptsMap, key string) struct{ Head bool; Tail any } {
 	if (rest == nil) {
 		return alCons(nil, alCat("missing integer value for ", flag))
 	} else {
 		val := xaoParseUint(alHead(rest))
-		if (val == nil) {
-			return alCons(nil, alCat("invalid non-negative integer for ", flag, ": ", alHead(rest)))
+		if ((val == nil) || (val > 1000000)) {
+			return alCons(nil, alCat("invalid non-negative integer for ", flag, " (expected 0..1000000): ", alHead(rest)))
 		} else {
 			return xaoParseArgsLoop(alTail(rest), alPut(opts, key, val))
 		}

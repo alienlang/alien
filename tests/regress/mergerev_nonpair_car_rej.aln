@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k
+;; Rev1-H5: car rejects statically typed non-pair parameter.
+(def bad ((x i64)) (car x))
+(def main () (bad 1))

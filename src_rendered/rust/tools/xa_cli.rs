@@ -666,7 +666,7 @@ pub fn xac_format_ms(dt_ns: i64) -> String {
 }
 
 /// Tail-recursively parse unsigned base-10 ASCII digits, returning nil on non-digits.
-pub fn xac_parse_uint_loop(s: String, i: i64, n: i64, acc: i64) -> Val {
+pub fn xac_parse_uint_loop(s: String, i: i64, n: i64, acc: Val) -> Val {
     if (i >= n) {
         acc
     } else {

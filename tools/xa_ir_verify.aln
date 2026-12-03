@@ -458,8 +458,8 @@
   (if flag (xav-nfx-set nfx r) (xav-nfx-clr nfx r)))
 
 ;; Collect all .text code labels (0 lbl) across a list of instructions / functions (M2).
-(def xav-collect-code-lbls-insts ((insts list) (m xai-str-set)) -> xai-str-set
-  (if (null insts)
+(def xav-collect-code-lbls-insts ((insts any) (m xai-str-set)) -> xai-str-set
+  (if (not (pairp insts))
     m
     (let ((ins (car insts)))
       (xav-collect-code-lbls-insts (cdr insts)
@@ -468,14 +468,16 @@
           m)))))
 
 ;; Collect all .text code labels defined across a list of `(fn-name . insts)` entries.
-(def xav-collect-code-lbls-fns ((fns list) (m xai-str-set)) -> xai-str-set
-  (if (null fns)
+(def xav-collect-code-lbls-fns ((fns any) (m xai-str-set)) -> xai-str-set
+  (if (not (pairp fns))
     m
-    (xav-collect-code-lbls-fns (cdr fns) (xav-collect-code-lbls-insts (cdr (car fns)) m))))
+    (let ((f (car fns)))
+      (xav-collect-code-lbls-fns (cdr fns)
+        (if (pairp f) (xav-collect-code-lbls-insts (cdr f) m) m)))))
 
 ;; Collect all .text code labels from AIR MIR function entries `(fn-lbl meta-ngc bytes noguard insts)`.
-(def xav-amir-collect-code-lbls ((fents list) (m xai-str-set)) -> xai-str-set
-  (if (null fents)
+(def xav-amir-collect-code-lbls ((fents any) (m xai-str-set)) -> xai-str-set
+  (if (not (pairp fents))
     m
     (let* ((fe (car fents))
            (m1 (if (and (pairp fe) (not (null (nth 0 fe))))
@@ -4008,18 +4010,38 @@
                   (equal h "attr")
                   (equal h "attrs"))))))
 
-;; Strip trailing (facts ...) / (src ...) / (attr ...) clauses, returning (cons core-args clauses)
-(def xav-air-split-clauses-loop ((xs list) (args list) (cls list)) -> (pair list list)
-  (if (null xs)
-    (cons (reverse args) (reverse cls))
-    (let ((x (car xs)))
-      (if (xav-air-tail-clause-p x)
-        (xav-air-split-clauses-loop (cdr xs) args (cons x cls))
-        (xav-air-split-clauses-loop (cdr xs) (cons x args) cls)))))
+;; Verify every element of a list of AIR clauses or subforms is either atomic or a proper list.
+(def xav-air-clauses-proper-p (cls) -> bool
+  (cond
+    ((null cls) t)
+    ((not (pairp cls)) nil)
+    ((and (pairp (car cls)) (fx< (xav-list-len (car cls)) 0)) nil)
+    (t (xav-air-clauses-proper-p (cdr cls)))))
 
-;; Check whether clause list contains (attr key val) or bare key inside (attrs ...)
-(def xav-air-clauses-has-attr-p ((cls list) (key str)) -> bool
-  (if (null cls)
+;; Strip trailing (facts ...) / (src ...) / (attr ...) clauses, returning (values ok-p core-args clauses err).
+(def xav-air-split-clauses-loop ((xs any) (args list) (cls list))
+  (cond
+    ((null xs)
+     (values t (reverse args) (reverse cls) nil))
+    ((not (pairp xs))
+     (values nil nil nil "malformed AIR instruction (dotted tail)"))
+    (t
+     (let ((x (car xs)))
+       (cond
+         ((xav-air-tail-clause-p x)
+          (if (or (fx< (xav-list-len x) 1) (not (xav-air-clauses-proper-p (cdr x))))
+            (values nil nil nil "malformed AIR tail clause (dotted tail)")
+            (xav-air-split-clauses-loop (cdr xs) args (cons x cls))))
+         ((and (pairp x)
+               (or (equal (xav-air-id (car x)) "blk") (equal (xav-air-id (car x)) "default"))
+               (fx< (xav-list-len x) 2))
+          (values nil nil nil "malformed AIR block/default operand (dotted tail)"))
+         (t
+          (xav-air-split-clauses-loop (cdr xs) (cons x args) cls)))))))
+
+;; Check whether clause list contains (attr key val) or bare key inside (attrs ...).
+(def xav-air-clauses-has-attr-p ((cls any) (key str)) -> bool
+  (if (not (pairp cls))
     nil
     (let* ((c (car cls))
            (h (if (pairp c) (xav-air-id (car c)) nil)))
@@ -4031,17 +4053,17 @@
         (t (xav-air-clauses-has-attr-p (cdr cls) key))))))
 
 ;; Check whether an AIR attribute list contains `key` as a bare flag or as a truthy `(key val)` pair.
-(def xav-air-list-has-id-p ((xs list) (key str)) -> bool
+(def xav-air-list-has-id-p ((xs any) (key str)) -> bool
   (cond
-    ((null xs) nil)
+    ((not (pairp xs)) nil)
     ((equal (xav-air-id (car xs)) key) t)
     ((and (pairp (car xs)) (equal (xav-air-id (car (car xs))) key))
      (if (pairp (cdr (car xs))) (not (null (nth 1 (car xs)))) t))
     (t (xav-air-list-has-id-p (cdr xs) key))))
 
-;; Extract effect names from function attrs list ((effects ...) ...)
-(def xav-air-fn-has-alloc-eff-p ((attrs list)) -> bool
-  (if (null attrs)
+;; Extract effect names from function attrs list ((effects ...) ...).
+(def xav-air-fn-has-alloc-eff-p ((attrs any)) -> bool
+  (if (not (pairp attrs))
     nil
     (let* ((a (car attrs))
            (h (if (pairp a) (xav-air-id (car a)) nil)))
@@ -4060,19 +4082,23 @@
     (t "unknown")))
 
 ;; Parse parameter list ((name ty ...) ...) -> (values ok-p ((name . ty-str) ...) err)
-(def xav-air-parse-params-loop ((ps list) (acc xai-str-pair-list))
-  (if (null ps)
-    (values t (reverse acc) nil)
-    (let ((p (car ps)))
-      (cond
-        ((and (symbolp p) (not (null p)) (not (eq p t)))
-         (xav-air-parse-params-loop (cdr ps) (cons (cons (str p) "val") acc)))
-        ((and (pairp p) (pairp (cdr p)))
-         (let ((nm (xav-air-id (nth 0 p))))
-           (if (or (null nm) (equal nm "t"))
-             (values nil nil "invalid AIR parameter name")
-             (xav-air-parse-params-loop (cdr ps) (cons (cons nm (xav-air-type-str (nth 1 p))) acc)))))
-        (t (values nil nil "malformed AIR parameter"))))))
+(def xav-air-parse-params-loop ((ps any) (acc xai-str-pair-list))
+  (cond
+    ((null ps)
+     (values t (reverse acc) nil))
+    ((not (pairp ps))
+     (values nil nil "malformed AIR parameter list (dotted tail)"))
+    (t
+     (let ((p (car ps)))
+       (cond
+         ((and (symbolp p) (not (null p)) (not (eq p t)))
+          (xav-air-parse-params-loop (cdr ps) (cons (cons (str p) "val") acc)))
+         ((and (pairp p) (fx>= (xav-list-len p) 2))
+          (let ((nm (xav-air-id (nth 0 p))))
+            (if (or (null nm) (equal nm "t"))
+              (values nil nil "invalid AIR parameter name")
+              (xav-air-parse-params-loop (cdr ps) (cons (cons nm (xav-air-type-str (nth 1 p))) acc)))))
+         (t (values nil nil "malformed AIR parameter")))))))
 
 ;; Parse instruction destination spec: either (v ty ...) or ((v1 t1 ...) (v2 t2 ...) ...)
 (def xav-air-parse-dsts (dspec)
@@ -4080,7 +4106,7 @@
     ((not (pairp dspec)) (values nil nil "malformed '=' destination"))
     ((pairp (car dspec)) (xav-air-parse-params-loop dspec nil))
     (t
-     (if (not (pairp (cdr dspec)))
+     (if (fx< (xav-list-len dspec) 2)
        (values nil nil "malformed single '=' destination")
        (let ((nm (xav-air-id (nth 0 dspec))))
          (if (or (null nm) (equal nm "t"))
@@ -4089,8 +4115,8 @@
 
 ;; Parse a single AIR instruction form -> (values ok-p (list dsts op args clauses) err)
 (def xav-air-parse-inst (form)
-  (if (not (pairp form))
-    (values nil nil "AIR instruction is not a list")
+  (if (or (not (pairp form)) (fx< (xav-list-len form) 1))
+    (values nil nil "AIR instruction is not a proper list")
     (let ((hd (xav-air-id (car form))))
       (cond
         ((equal hd "=")
@@ -4101,26 +4127,32 @@
                (values nil nil err-d)
                (let ((rhs (nth 2 form))
                      (tcls (cdr (cdr (cdr form)))))
-                 (if (not (pairp rhs))
-                   (values nil nil "malformed '=' RHS")
-                   (let* ((op (xav-air-id (car rhs)))
-                          (sp (xav-air-split-clauses-loop (cdr rhs) nil nil))
-                          (args (car sp))
-                          (cls (xav-append-fast (cdr sp) tcls)))
-                     (if (null op)
-                       (values nil nil "missing op in '=' RHS")
-                       (values t (list dsts op args cls) nil)))))))))
+                 (cond
+                   ((or (not (pairp rhs)) (fx< (xav-list-len rhs) 1))
+                    (values nil nil "malformed '=' RHS"))
+                   ((not (xav-air-clauses-proper-p tcls))
+                    (values nil nil "malformed '=' trailing clause (dotted tail)"))
+                   (t
+                    (let ((op (xav-air-id (car rhs))))
+                      (if (null op)
+                        (values nil nil "missing op in '=' RHS")
+                        (bind (ok-s args cls0 err-s) (xav-air-split-clauses-loop (cdr rhs) nil nil)
+                          (if (null ok-s)
+                            (values nil nil err-s)
+                            (values t (list dsts op args (xav-append-fast cls0 tcls)) nil))))))))))))
         ((null hd) (values nil nil "missing op in AIR instruction"))
         (t
-         (let ((sp (xav-air-split-clauses-loop (cdr form) nil nil)))
-           (values t (list nil hd (car sp) (cdr sp)) nil)))))))
+         (bind (ok-s args cls err-s) (xav-air-split-clauses-loop (cdr form) nil nil)
+           (if (null ok-s)
+             (values nil nil err-s)
+             (values t (list nil hd args cls) nil))))))))
 
 ;; Parse block-ref in br/switch: bare sym or (bname arg...) -> (values ok-p (cons bname args) err)
 (def xav-air-parse-blk-ref (x)
   (cond
     ((and (symbolp x) (not (null x)) (not (eq x t)))
      (values t (cons (str x) nil) nil))
-    ((and (pairp x) (not (null (xav-air-id (car x)))))
+    ((and (pairp x) (fx>= (xav-list-len x) 1) (not (null (xav-air-id (car x)))))
      (values t (cons (xav-air-id (car x)) (cdr x)) nil))
     (t (values nil nil "malformed block reference"))))
 
@@ -4152,33 +4184,37 @@
     (t acc)))
 
 ;; Collect all SSA value-variable names referenced across a list of AIR instruction operands into `acc`.
-(def xav-air-opnds-vars-loop ((xs list) (acc xai-str-list)) -> xai-str-list
-  (if (null xs)
+(def xav-air-opnds-vars-loop ((xs any) (acc xai-str-list)) -> xai-str-list
+  (if (not (pairp xs))
     acc
     (xav-air-opnds-vars-loop (cdr xs) (xav-air-opnd-vars (car xs) acc))))
 
 ;; Extract all (blk bname arg...) handler/branch block refs embedded in instruction args
-(def xav-air-collect-blk-opnds-loop ((args list) (acc (list (pair str list)))) -> (list (pair str list))
-  (if (null args)
+(def xav-air-collect-blk-opnds-loop ((args any) (acc (list (pair str list)))) -> (list (pair str list))
+  (if (not (pairp args))
     (reverse acc)
     (let ((x (car args)))
-      (if (and (pairp x) (equal (xav-air-id (car x)) "blk") (pairp (cdr x)))
+      (if (and (pairp x) (equal (xav-air-id (car x)) "blk") (fx>= (xav-list-len x) 2))
         (let ((bn (xav-air-id (nth 1 x))))
           (xav-air-collect-blk-opnds-loop (cdr args)
             (if (null bn) acc (cons (cons bn (cdr (cdr x))) acc))))
         (xav-air-collect-blk-opnds-loop (cdr args) acc)))))
 
 ;; Extract switch arm targets: ((k1 tgt1) ...) -> (values ok-p ((bname . args) ...) err)
-(def xav-air-parse-sw-arms (arms acc)
-  (if (null arms)
-    (values t (reverse acc) nil)
-    (let ((a (car arms)))
-      (if (not (and (pairp a) (fx= (xav-list-len a) 2)))
-        (values nil nil "malformed switch arm")
-        (bind (ok-r bref err-r) (xav-air-parse-blk-ref (nth 1 a))
-          (if (null ok-r)
-            (values nil nil err-r)
-            (xav-air-parse-sw-arms (cdr arms) (cons bref acc))))))))
+(def xav-air-parse-sw-arms ((arms any) acc)
+  (cond
+    ((null arms)
+     (values t (reverse acc) nil))
+    ((not (pairp arms))
+     (values nil nil "malformed switch arms list (dotted tail)"))
+    (t
+     (let ((a (car arms)))
+       (if (not (and (pairp a) (fx= (xav-list-len a) 2)))
+         (values nil nil "malformed switch arm")
+         (bind (ok-r bref err-r) (xav-air-parse-blk-ref (nth 1 a))
+           (if (null ok-r)
+             (values nil nil err-r)
+             (xav-air-parse-sw-arms (cdr arms) (cons bref acc)))))))))
 
 ;; Extract terminator CFG targets and value operands:
 ;; Returns (values ok-p targets-list val-vars err)
@@ -4243,59 +4279,70 @@
 ;; Parse all blocks of a function:
 ;; Returns (values ok-p blks-list bname->id bname->arity err)
 ;; Each parsed block is: (list bid bname bparams insts-list term)
-(def xav-air-parse-blk-body ((forms list) (insts-acc list) (fn-name str) (bname str))
-  (if (null forms)
-    (values nil nil nil (cat fn-name "/" bname ": empty block missing terminator"))
-    (let ((f (car forms))
-          (rem (cdr forms)))
-      (bind (ok-i pi err-i) (xav-air-parse-inst f)
-        (if (null ok-i)
-          (values nil nil nil (cat fn-name "/" bname ": " err-i))
-          (let ((op (nth 1 pi))
-                (has-dsts (not (null (nth 0 pi)))))
-            (cond
-              ((null rem)
-               (if (or has-dsts (not (xav-air-term-op-p op)))
-                 (values nil nil nil (cat fn-name "/" bname ": block does not end in a valid terminator (got " op ")"))
-                 (values t (reverse insts-acc) pi nil)))
-              ((and (not has-dsts) (xav-air-term-op-p op))
-               (values nil nil nil (cat fn-name "/" bname ": terminator '" op "' in middle of block")))
-              (t
-               (xav-air-parse-blk-body rem (cons pi insts-acc) fn-name bname)))))))))
+(def xav-air-parse-blk-body ((forms any) (insts-acc list) (fn-name str) (bname str))
+  (cond
+    ((null forms)
+     (values nil nil nil (cat fn-name "/" bname ": empty block missing terminator")))
+    ((not (pairp forms))
+     (values nil nil nil (cat fn-name "/" bname ": malformed block body (dotted tail)")))
+    (t
+     (let ((f (car forms))
+           (rem (cdr forms)))
+       (bind (ok-i pi err-i) (xav-air-parse-inst f)
+         (if (null ok-i)
+           (values nil nil nil (cat fn-name "/" bname ": " err-i))
+           (let ((op (nth 1 pi))
+                 (has-dsts (not (null (nth 0 pi)))))
+             (cond
+               ((null rem)
+                (if (or has-dsts (not (xav-air-term-op-p op)))
+                  (values nil nil nil (cat fn-name "/" bname ": block does not end in a valid terminator (got " op ")"))
+                  (values t (reverse insts-acc) pi nil)))
+               ((not (pairp rem))
+                (values nil nil nil (cat fn-name "/" bname ": malformed block body (dotted tail)")))
+               ((and (not has-dsts) (xav-air-term-op-p op))
+                (values nil nil nil (cat fn-name "/" bname ": terminator '" op "' in middle of block")))
+               (t
+                (xav-air-parse-blk-body rem (cons pi insts-acc) fn-name bname))))))))))
 
 ;; Parse an AIR function's `(block <name> (<params>...) ...)` list, rejecting duplicate names or empty functions while populating block ID and arity maps.
-(def xav-air-parse-blocks-loop ((forms list) (bid i64) (blks list) (b2i xai-str-int-map) (b2a xai-str-int-map) (fn-name str))
-  (if (null forms)
-    (if (fx= bid 0)
-      (values nil nil nil nil (cat fn-name ": function has zero blocks"))
-      (values t (reverse blks) b2i b2a nil))
-    (let ((f (car forms)))
-      (if (not (and (pairp f) (equal (xav-air-id (car f)) "block") (fx>= (xav-list-len f) 3)))
-        (values nil nil nil nil (cat fn-name ": expected (block <name> (<params>...) ...)"))
-        (let ((bname (xav-air-id (nth 1 f)))
-              (pform (nth 2 f))
-              (body0 (cdr (cdr (cdr f)))))
-          (cond
-            ((null bname)
-             (values nil nil nil nil (cat fn-name ": invalid block name")))
-            ((has b2i bname)
-             (values nil nil nil nil (cat fn-name ": duplicate block name " bname)))
-            (t
-             (bind (ok-p bparams err-p)
-               (if (null pform) (values t nil nil) (xav-air-parse-params-loop pform nil))
-               (if (null ok-p)
-                 (values nil nil nil nil (cat fn-name "/" bname ": " err-p))
-                 (let ((body (if (and (pairp body0) (pairp (car body0)) (equal (xav-air-id (car (car body0))) "attrs"))
-                               (cdr body0)
-                               body0)))
-                   (bind (ok-b insts term err-b) (xav-air-parse-blk-body body nil fn-name bname)
-                     (if (null ok-b)
-                       (values nil nil nil nil err-b)
-                       (xav-air-parse-blocks-loop (cdr forms) (fx+ bid 1)
-                         (cons (list bid bname bparams insts term) blks)
-                         (put b2i bname bid)
-                         (put b2a bname (xav-list-len bparams))
-                         fn-name)))))))))))))
+(def xav-air-parse-blocks-loop ((forms any) (bid i64) (blks list) (b2i xai-str-int-map) (b2a xai-str-int-map) (fn-name str))
+  (cond
+    ((null forms)
+     (if (fx= bid 0)
+       (values nil nil nil nil (cat fn-name ": function has zero blocks"))
+       (values t (reverse blks) b2i b2a nil)))
+    ((not (pairp forms))
+     (values nil nil nil nil (cat fn-name ": malformed block list (dotted tail)")))
+    (t
+     (let ((f (car forms)))
+       (if (not (and (pairp f) (equal (xav-air-id (car f)) "block") (fx>= (xav-list-len f) 3)))
+         (values nil nil nil nil (cat fn-name ": expected (block <name> (<params>...) ...)"))
+         (let ((bname (xav-air-id (nth 1 f)))
+               (pform (nth 2 f))
+               (body0 (cdr (cdr (cdr f)))))
+           (cond
+             ((null bname)
+              (values nil nil nil nil (cat fn-name ": invalid block name")))
+             ((has b2i bname)
+              (values nil nil nil nil (cat fn-name ": duplicate block name " bname)))
+             (t
+              (bind (ok-p bparams err-p)
+                (if (null pform) (values t nil nil) (xav-air-parse-params-loop pform nil))
+                (if (null ok-p)
+                  (values nil nil nil nil (cat fn-name "/" bname ": " err-p))
+                  (let ((has-battrs (and (pairp body0) (pairp (car body0)) (equal (xav-air-id (car (car body0))) "attrs"))))
+                    (if (and has-battrs (or (fx< (xav-list-len (car body0)) 1) (not (xav-air-clauses-proper-p (cdr (car body0))))))
+                      (values nil nil nil nil (cat fn-name "/" bname ": malformed block (attrs ...)"))
+                      (let ((body (if has-battrs (cdr body0) body0)))
+                        (bind (ok-b insts term err-b) (xav-air-parse-blk-body body nil fn-name bname)
+                          (if (null ok-b)
+                            (values nil nil nil nil err-b)
+                            (xav-air-parse-blocks-loop (cdr forms) (fx+ bid 1)
+                              (cons (list bid bname bparams insts term) blks)
+                              (put b2i bname bid)
+                              (put b2a bname (xav-list-len bparams))
+                              fn-name))))))))))))))))
 
 ;; Check all block targets in a block (terminator + embedded (blk ...) ops) & build succs/preds
 (def xav-air-check-tgt-list ((tgts (list (pair str list))) (b2i xai-str-int-map) (b2a xai-str-int-map) (fn-name str) (bname str) (succs-acc xai-int-list))
@@ -4795,19 +4842,27 @@
 (def xav-air-init-fp-ty ((ps xai-str-pair-list) (m xai-str-str-map)) -> xai-str-str-map
   (xav-list-fold (lambda (acc p) (put acc (car p) (cdr p))) m ps))
 
-;; Collect function effect summary map (fname -> alloc/move/hp-p) and list of func forms
-(def xav-air-scan-mod-items ((items list) (fns list) (fn-eff-map xai-str-set))
-  (if (null items)
-    (values (reverse fns) fn-eff-map)
-    (let ((it (car items)))
-      (if (and (pairp it) (equal (xav-air-id (car it)) "func") (fx>= (xav-list-len it) 6))
-        (let* ((fn-name (xav-air-id (nth 1 it)))
-               (body0 (cdr (cdr (cdr (cdr (cdr it))))))
-               (has-attrs (and (pairp body0) (pairp (car body0)) (equal (xav-air-id (car (car body0))) "attrs")))
-               (alloc-p (if has-attrs (xav-air-fn-has-alloc-eff-p (cdr (car body0))) nil)))
-          (xav-air-scan-mod-items (cdr items) (cons it fns)
-            (if (null fn-name) fn-eff-map (put fn-eff-map fn-name alloc-p))))
-        (xav-air-scan-mod-items (cdr items) fns fn-eff-map)))))
+;; Collect function effect summary map (fname -> alloc/move/hp-p) and list of func forms, rejecting dotted tails.
+(def xav-air-scan-mod-items ((items any) (fns list) (fn-eff-map xai-str-set))
+  (cond
+    ((null items)
+     (values t (reverse fns) fn-eff-map nil))
+    ((not (pairp items))
+     (values nil nil fn-eff-map "malformed air-module item list (dotted tail)"))
+    (t
+     (let ((it (car items)))
+       (if (and (pairp it) (equal (xav-air-id (car it)) "func"))
+         (if (fx< (xav-list-len it) 6)
+           (values nil nil fn-eff-map "malformed (func ...) form")
+           (let* ((fn-name (xav-air-id (nth 1 it)))
+                  (body0 (cdr (cdr (cdr (cdr (cdr it))))))
+                  (has-attrs (and (pairp body0) (pairp (car body0)) (equal (xav-air-id (car (car body0))) "attrs"))))
+             (if (and has-attrs (or (fx< (xav-list-len (car body0)) 1) (not (xav-air-clauses-proper-p (cdr (car body0))))))
+               (values nil nil fn-eff-map "malformed function (attrs ...) form")
+               (let ((alloc-p (if has-attrs (xav-air-fn-has-alloc-eff-p (cdr (car body0))) nil)))
+                 (xav-air-scan-mod-items (cdr items) (cons it fns)
+                   (if (null fn-name) fn-eff-map (put fn-eff-map fn-name alloc-p)))))))
+         (xav-air-scan-mod-items (cdr items) fns fn-eff-map))))))
 
 ;; Verify every AIR `(func ...)` form in a module against `fn-eff-map`, stopping on the first failure and counting verified functions.
 (def xav-air-verify-fns-loop ((fns list) (fn-eff-map xai-str-set) (cnt i64))
@@ -4829,16 +4884,16 @@
             (xav-air-term-is-safepoint-p ins fn-eff-map))))))
 
 ;; Scan a block's raw statements to detect whether any instruction or terminator may reach a GC safepoint under `fn-eff-map`.
-(def xav-air-eff-scan-stmts ((stmts list) (fn-eff-map xai-str-set)) -> bool
+(def xav-air-eff-scan-stmts ((stmts any) (fn-eff-map xai-str-set)) -> bool
   (cond
-    ((null stmts) nil)
+    ((not (pairp stmts)) nil)
     ((xav-air-eff-raw-inst-sp-p (car stmts) fn-eff-map) t)
     (t (xav-air-eff-scan-stmts (cdr stmts) fn-eff-map))))
 
 ;; Scan all `(block ...)` forms of a function to test whether its body contains any direct or transitive safepoint.
-(def xav-air-eff-scan-blks ((blks list) (fn-eff-map xai-str-set)) -> bool
+(def xav-air-eff-scan-blks ((blks any) (fn-eff-map xai-str-set)) -> bool
   (cond
-    ((null blks) nil)
+    ((not (pairp blks)) nil)
     ((and (pairp (car blks)) (equal (xav-air-id (car (car blks))) "block")
           (fx>= (xav-list-len (car blks)) 4)
           (xav-air-eff-scan-stmts (cdr (cdr (cdr (car blks)))) fn-eff-map))
@@ -4879,15 +4934,21 @@
 
 ;; Verify a parsed (air-module ...) S-expression
 (def xav-air-verify-mod (mod-form)
-  (if (not (and (pairp mod-form) (equal (xav-air-id (car mod-form)) "air-module") (pairp (cdr mod-form))))
+  (if (or (not (pairp mod-form))
+          (not (equal (xav-air-id (car mod-form)) "air-module"))
+          (fx< (xav-list-len mod-form) 2))
     (values nil "expected (air-module <name> ...)" 0)
-    (bind (fns fn-eff0) (xav-air-scan-mod-items (cdr (cdr mod-form)) nil (map))
-      (if (null fns)
-        (values nil "air-module contains zero functions" 0)
-        (bind (ok-e fn-eff-map err-e) (xav-air-eff-fixpt fns fn-eff0 (fx+ (xav-list-len fns) 4))
-          (if (null ok-e)
-            (values nil err-e 0)
-            (xav-air-verify-fns-loop fns fn-eff-map 0)))))))
+    (bind (ok-s fns fn-eff0 err-s) (xav-air-scan-mod-items (cdr (cdr mod-form)) nil (map))
+      (cond
+        ((null ok-s)
+         (values nil err-s 0))
+        ((null fns)
+         (values nil "air-module contains zero functions" 0))
+        (t
+         (bind (ok-e fn-eff-map err-e) (xav-air-eff-fixpt fns fn-eff0 (fx+ (xav-list-len fns) 4))
+           (if (null ok-e)
+             (values nil err-e 0)
+             (xav-air-verify-fns-loop fns fn-eff-map 0))))))))
 
 ;;; ============================================================================
 ;;; Section 12: AIR-Lowered x86-64 MIR CFG & R1-R4 Frame/GC-Root Verifier
@@ -5862,7 +5923,7 @@
            (noguard-p (nth 3 fent))
            (insts (nth 4 fent)))
       (cond
-        ((or (null insts) (not (pairp (car insts))) (not (equal (car (car insts)) 0)))
+        ((or (null insts) (fx< (xav-list-len insts) 1) (not (pairp (car insts))) (not (equal (car (car insts)) 0)))
          (values nil (cat fn-name ": AIR MIR function must start with (0 fn-lbl)") 0))
         ((and (null noguard-p) (not (xav-amir-has-guard-p insts)))
          (values nil (cat fn-name ": missing entry stack guard (gs:[504])") 0))
@@ -5920,22 +5981,28 @@
              (hmod (nth 2 form))
              (lmod (nth 3 form))
              (mir-fns (nth 4 form)))
-         (bind (ok-h msg-h nf-h) (if (null hmod) (values t "OK" 0) (xav-air-verify-mod hmod))
+         (bind (ok-h msg-h nf-h)
+           (if (null hmod) (values t "OK" 0) (xav-air-verify-mod hmod))
            (if (null ok-h)
              (values nil (cat "[" (str mode) " AIR-H] " msg-h) 0 0 0)
-             (bind (ok-l msg-l nf-l) (if (null lmod) (values t "OK" 0) (xav-air-verify-mod lmod))
-               (if (null ok-l)
-                 (values nil (cat "[" (str mode) " AIR-L] " msg-l) nf-h 0 0)
-                 (let ((fn-entries (xav-amir-collect-entries mir-fns (map)))
-                       (code-lbls (xav-amir-collect-code-lbls mir-fns (map)))
-                       (rt-tbls (xav-make-rt-tables)))
-                   (bind (ok-m msg-m m-fns m-insts)
-                     (if (null mir-fns)
-                       (values t "OK" 0 0)
-                       (xav-amir-verify-fns-loop mir-fns fn-entries rt-tbls code-lbls 0 0))
-                     (if (null ok-m)
-                       (values nil (cat "[" (str mode) " MIR] " msg-m) (fx+ nf-h nf-l) m-fns m-insts)
-                       (values t "OK" (fx+ nf-h nf-l) m-fns m-insts)))))))))))
+             (bind (ok-l msg-l nf-l)
+               (if (null lmod) (values t "OK" 0) (xav-air-verify-mod lmod))
+               (cond
+                 ((null ok-l)
+                  (values nil (cat "[" (str mode) " AIR-L] " msg-l) nf-h 0 0))
+                 ((and (not (null mir-fns)) (fx< (xav-list-len mir-fns) 0))
+                  (values nil (cat "[" (str mode) " MIR] malformed mir-fns list (dotted tail)") (fx+ nf-h nf-l) 0 0))
+                 (t
+                  (let ((fn-entries (xav-amir-collect-entries mir-fns (map)))
+                        (code-lbls (xav-amir-collect-code-lbls mir-fns (map)))
+                        (rt-tbls (xav-make-rt-tables)))
+                    (bind (ok-m msg-m m-fns m-insts)
+                      (if (null mir-fns)
+                        (values t "OK" 0 0)
+                        (xav-amir-verify-fns-loop mir-fns fn-entries rt-tbls code-lbls 0 0))
+                      (if (null ok-m)
+                        (values nil (cat "[" (str mode) " MIR] " msg-m) (fx+ nf-h nf-l) m-fns m-insts)
+                        (values t "OK" (fx+ nf-h nf-l) m-fns m-insts))))))))))))
     (t
      (values nil (cat "unknown AIR dump head: " (str (car form))) 0 0 0))))
 

@@ -381,8 +381,8 @@ func xalReadU32At(buf string, pos int64) int64 {
 	return bytesU32At(buf, pos)
 }
 
-// Bounds-check and read a little-endian u64 from a binary buffer at pos.
-func xalReadU64At(buf string, pos int64) int64 {
+// Bounds-check and read a little-endian u64 from a binary buffer at pos (returns BigInt for values >= 2^60).
+func xalReadU64At(buf string, pos int64) any {
 	xalCheckRange(buf, pos, 8, "u64")
 	return bytesU64At(buf, pos)
 }
@@ -3026,7 +3026,7 @@ func xalPackImportsLoop(keys XalStrList, selfMods XalStrSet, acc XalStrList) str
 // Compact cached signature summary vec (10 slots — top-ord, ext-cands, imports, decls-h16, uniq-bin & cap-bin):
 // 0:size 1:mtime 2:src-hash16 3:has-std-parse 4:top-ord-bin 5:ext-cands-bin 6:imports-bin 7:decls-h16 8:uniq-bin 9:cap-bin
 // Scan a source file inside a temporary arena and pack its 10-slot XSG7 cached signature summary vector.
-func xalScanSummary(src string, sz int64, mt int64, hash16 string) []any {
+func xalScanSummary(src string, sz any, mt any, hash16 string) []any {
 	// with-arena
 	sig := xalScanSigs(src)
 	defuns := alAt(sig, 0)
@@ -5888,7 +5888,7 @@ func xalPrepSources(origPaths XalStrList, fstats XalVecList, sigCache XalVecMap,
 		mt := alAt(fs, 3)
 		h16 := alAt(fs, 4)
 		ent := alGet(sigCache, origP)
-		if (alTruthy(ent) && (alAt(ent, 0) == sz) && (alAt(ent, 1) == mt) && alEqual(alAt(ent, 2), h16)) {
+		if (alTruthy(ent) && alEqual(alAt(ent, 0), sz) && alEqual(alAt(ent, 1), mt) && alEqual(alAt(ent, 2), h16)) {
 			return xalPrepSources(alTail(origPaths), alTail(fstats), sigCache, alCons(h16, hashesRev), alCons(sz, sizesRev), alPut(hitsMap, idx, ent), missesRev)
 		} else {
 			return xalPrepSources(alTail(origPaths), alTail(fstats), sigCache, alCons(h16, hashesRev), alCons(sz, sizesRev), hitsMap, alCons([]any{idx, readP, sz, mt, h16, origP}, missesRev))

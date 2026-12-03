@@ -2916,9 +2916,14 @@ pub fn xao_parse_law_forms_loop(forms: Vec<Val>, bmap: XaoSymSet, acc: Vec<Vec<V
     }
 }
 
-/// Parse and sanity-check a list of custom law forms against the built-in law name table.
+/// Parse and sanity-check a list of custom law forms against the built-in law name table, rejecting improper/dotted lists.
 pub fn xao_parse_law_forms(forms: Vec<Val>) -> (bool, Val) {
-    xao_parse_law_forms_loop(forms, xao_builtin_law_names_map(), None)
+    let bad = xao_improper_code(forms);
+    if (!bad.is_none()) {
+        cons(None, concat("invalid law form (improper/dotted list not allowed): ", format_sexp(bad)))
+    } else {
+        xao_parse_law_forms_loop(forms, xao_builtin_law_names_map(), None)
+    }
 }
 
 /// Read, parse, and sanity-check a custom --laws file.
@@ -8459,14 +8464,14 @@ pub fn xao_take_str(flag: String, rest: XaoStrList, opts: XaoOptsMap, key: Strin
     }
 }
 
-/// Consume and parse a required non-negative integer option value during CLI argument parsing.
+/// Consume, parse, and range-check a required non-negative integer option value (0..1000000) during CLI argument parsing.
 pub fn xao_take_uint(flag: String, rest: XaoStrList, opts: XaoOptsMap, key: String) -> (bool, Val) {
     if rest.is_none() {
         cons(None, concat("missing integer value for ", flag))
     } else {
         let val = xao_parse_uint(head(rest));
-        if val.is_none() {
-            cons(None, concat("invalid non-negative integer for ", flag, ": ", head(rest)))
+        if (val.is_none() || (val > 1000000)) {
+            cons(None, concat("invalid non-negative integer for ", flag, " (expected 0..1000000): ", head(rest)))
         } else {
             xao_parse_args_loop(tail(rest), map_put(opts, key, val))
         }

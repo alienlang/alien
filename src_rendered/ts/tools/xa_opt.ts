@@ -3168,9 +3168,14 @@ export function xaoParseLawFormsLoop(forms: readonly unknown[], bmap: XaoSymSet,
   }
 }
 
-/** Parse and sanity-check a list of custom law forms against the built-in law name table. */
+/** Parse and sanity-check a list of custom law forms against the built-in law name table, rejecting improper/dotted lists. */
 export function xaoParseLawForms(forms: readonly unknown[]): [boolean, unknown] {
-  return xaoParseLawFormsLoop(forms, xaoBuiltinLawNamesMap(), null);
+  const bad = xaoImproperCode(forms);
+  if ((!(bad === null))) {
+    return cons(null, ("invalid law form (improper/dotted list not allowed): " + formatSexp(bad)));
+  } else {
+    return xaoParseLawFormsLoop(forms, xaoBuiltinLawNamesMap(), null);
+  }
 }
 
 /** Read, parse, and sanity-check a custom --laws file. */
@@ -9059,14 +9064,14 @@ export function xaoTakeStr(flag: string, rest: XaoStrList, opts: XaoOptsMap, key
   }
 }
 
-/** Consume and parse a required non-negative integer option value during CLI argument parsing. */
+/** Consume, parse, and range-check a required non-negative integer option value (0..1000000) during CLI argument parsing. */
 export function xaoTakeUint(flag: string, rest: XaoStrList, opts: XaoOptsMap, key: string): [boolean, unknown] {
   if ((rest === null)) {
     return cons(null, ("missing integer value for " + flag));
   } else {
     const val = xaoParseUint(head(rest));
-    if ((val === null)) {
-      return cons(null, ("invalid non-negative integer for " + flag + ": " + head(rest)));
+    if (((val === null) || (val > 1000000n))) {
+      return cons(null, ("invalid non-negative integer for " + flag + " (expected 0..1000000): " + head(rest)));
     } else {
       return xaoParseArgsLoop(tail(rest), mapPut(opts, key, val));
     }

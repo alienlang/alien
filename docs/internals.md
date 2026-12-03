@@ -56,30 +56,30 @@ The compiler source is organized into **22 modular `.aln` files** listed in `COM
 
 | Role | Module | Lines | Responsibility |
 |---|---|---:|---|
-| **Legacy x86-64 IR & Assembler** | `src/xa_ir_asm.aln` | 3,973 | x86-64 IR (`opcodes 0..150`), Alien-S milestone-1 frontend (`xa-sys-*`), 4-way radix trie, hash-AVL, GAS emitter, Direct ELF64 & W^X JIT streaming assembler |
-| **Legacy x86-64 Runtime** | `src/xa_rt_gc_io.aln` | 11,571 | Zero-libc Linux syscalls, `gs:` TLS, const-frozen 2-gen Cheney GC, weak-symbol GC, native parser, W^X JIT & REPL |
-| | `src/xa_rt_num.aln` | 2,491 | Exact 61-bit fixnum + base-2^32 BigInt engine + unchecked `fx*` & bitwise ops |
-| | `src/xa_rt_prims.aln` | 16,405 | Pairs, bulk lists/reverse, structural `equal`/hash, flat vectors, persistent 32-way HAMT maps, SSE2/L1-LUT byte scanners, zero-copy slices, packed vectors, builtin descriptors, and pre-lowered Alien-S region (`xa-sys-lowered-*`) |
-| | `src/xa_rt_actors.aln` | 9,152 | Native `clone` actors, lock-free MPSC mailboxes, `futex` blocking, binary codec, zero-copy `>= 4 KB` binaries & authenticated loopback TCP |
-| **Embedded Standard Library** | `src/xa_stdlib.aln` | 996 | 100% tail-recursive Lisp parser (`parse-lisp`), `format-sexp`, 88-column `format-program`, canonical `map-keys` merge sort (`xa-std-sort-keys`), persistent `pvec-*` |
-| | `src/xa_stdlib_embed.aln` | 284 | Embedded stdlib S-expression AST serialized for standalone ELF64/XAO linking |
-| **Portable AIR Core & Lowering** | `src/xa_air.aln` | 7,115 | Target-neutral AIR-H / AIR-L data structures, op tables, verifier, parser & canonical printer |
-| | `src/xa_air_lower.aln` | 7,188 | AST -> AIR-H lowering (`xa-air-l-*` / `xa-air-lower-*`) |
-| **Portable AIR Runtime (Alien-S v2)** | `src/xa_air_rt.aln` | 4,209 | Alien-S v2 privileged IR compiler & core portable runtime (M4a) |
-| | `src/xa_air_rt_w1_num.aln` | 2,335 | M4b Wave 1 numerics: BigInt, IEEE-754 `f64`, Ryu shortest-decimal printer & Eisel-Lemire parser |
-| | `src/xa_air_rt_w1_data.aln` | 4,806 | M4b Wave 1 data structures, slices, packed vectors (incl. FMA/4-chunk `f64-vec` parity), bytes & SHA-256/HMAC-SHA256 |
-| | `src/xa_air_rt_w1_sys.aln` | 3,404 | M4b Wave 1 closures, HOFs, arenas, 2-gen/remset GC upgrades, OS/file/`AF_UNIX` syscalls & native S-exp parser/formatter |
-| | `src/xa_air_rt_w2_sb.aln` | 2,920 | M4b Wave 2 sandbox, fuel metering, `seccomp-bpf` & portable W^X JIT |
-| | `src/xa_air_rt_w2_par.aln` | 4,827 | M4b Wave 2 concurrency, work-stealing pool, futures, actors, monitors & distributed TCP |
-| **Portable AIR Opt & Regalloc** | `src/xa_air_opt.aln` | 4,087 | Target-neutral AIR-H & AIR-L optimization passes (`xa-air-opt-*`) |
-| | `src/xa_air_ra.aln` | 4,005 | Shared AIR MIR register allocator, liveness analysis & parallel-copy resolver (`xa-air-ra-*`) |
-| **Target Backend Kits** | `src/xa_be_x64.aln` | 7,755 | x86-64 AIR-L backend kit (MIR builder, instruction selection, RA, frame, emitter, checker) |
-| | `src/xa_be_a64.aln` | 11,639 | AArch64 AIR-L backend kit (encoder, ELF64 emitter, MIR, instruction selection, frame, emitter, checker) |
-| **Frontend & Module Driver** | `src/xa_comp_analysis.aln` | 21,091 | Module/context structs, builtin table, `struct`/`data`/`match` expansion, free-var/purity/caps/uniqueness/leaf/inlining/shake/fixparam & `-O2` AST analyses |
-| | `src/xa_comp_expr.aln` | 12,391 | Legacy x86-64 expression codegen: `values`/`mv-let`, O(1) `case` jump tables, inline `fx*`/vec/map/pid, TCO & register-`let` |
-| | `src/xa_comp_mod.aln` | 10,226 | Function/module/XAO/streaming ELF64 & W^X JIT compiler entrypoints and AIR driver hooks |
+| **Legacy x86-64 IR & Assembler** | `src/xa_ir_asm.aln` | 4,914 | x86-64 IR (`opcodes 0..150`), Alien-S milestone-1 frontend (`xa-sys-*`), 4-way radix trie, hash-AVL, GAS emitter, Direct ELF64 & W^X JIT streaming assembler |
+| **Legacy x86-64 Runtime** | `src/xa_rt_gc_io.aln` | 12,993 | Zero-libc Linux syscalls, `gs:` TLS, const-frozen 2-gen Cheney GC, weak-symbol GC, native parser, W^X JIT & REPL |
+| | `src/xa_rt_num.aln` | 2,602 | Exact 61-bit fixnum + base-2^32 BigInt engine + unchecked `fx*` & bitwise ops |
+| | `src/xa_rt_prims.aln` | 16,902 | Pairs, bulk lists/reverse, structural `equal`/hash, flat vectors, persistent 32-way HAMT maps, SSE2/L1-LUT byte scanners, zero-copy slices, packed vectors, builtin descriptors, and pre-lowered Alien-S region (`xa-sys-lowered-*`) |
+| | `src/xa_rt_actors.aln` | 9,674 | Native `clone` actors, lock-free MPSC mailboxes, `futex` blocking, binary codec, zero-copy `>= 4 KB` binaries & authenticated loopback TCP |
+| **Embedded Standard Library** | `src/xa_stdlib.aln` | 1,147 | 100% tail-recursive Lisp parser (`parse-lisp`), `format-sexp`, 88-column `format-program`, canonical `map-keys` merge sort (`xa-std-sort-keys`), persistent `pvec-*` |
+| | `src/xa_stdlib_embed.aln` | 291 | Embedded stdlib S-expression AST serialized for standalone ELF64/XAO linking |
+| **Portable AIR Core & Lowering** | `src/xa_air.aln` | 8,125 | Target-neutral AIR-H / AIR-L data structures, op tables, verifier, parser & canonical printer |
+| | `src/xa_air_lower.aln` | 8,202 | AST -> AIR-H lowering (`xa-air-l-*` / `xa-air-lower-*`) |
+| **Portable AIR Runtime (Alien-S v2)** | `src/xa_air_rt.aln` | 5,897 | Alien-S v2 privileged IR compiler & core portable runtime (M4a) |
+| | `src/xa_air_rt_w1_num.aln` | 2,428 | M4b Wave 1 numerics: BigInt, IEEE-754 `f64`, Ryu shortest-decimal printer & Eisel-Lemire parser |
+| | `src/xa_air_rt_w1_data.aln` | 5,379 | M4b Wave 1 data structures, slices, packed vectors (incl. FMA/4-chunk `f64-vec` parity), bytes & SHA-256/HMAC-SHA256 |
+| | `src/xa_air_rt_w1_sys.aln` | 4,064 | M4b Wave 1 closures, HOFs, arenas, 2-gen/remset GC upgrades, OS/file/`AF_UNIX` syscalls & native S-exp parser/formatter |
+| | `src/xa_air_rt_w2_sb.aln` | 3,057 | M4b Wave 2 sandbox, fuel metering, `seccomp-bpf` & portable W^X JIT |
+| | `src/xa_air_rt_w2_par.aln` | 5,001 | M4b Wave 2 concurrency, work-stealing pool, futures, actors, monitors & distributed TCP |
+| **Portable AIR Opt & Regalloc** | `src/xa_air_opt.aln` | 5,124 | Target-neutral AIR-H & AIR-L optimization passes (`xa-air-opt-*`) |
+| | `src/xa_air_ra.aln` | 4,815 | Shared AIR MIR register allocator, liveness analysis & parallel-copy resolver (`xa-air-ra-*`) |
+| **Target Backend Kits** | `src/xa_be_x64.aln` | 9,371 | x86-64 AIR-L backend kit (MIR builder, instruction selection, RA, frame, emitter, checker) |
+| | `src/xa_be_a64.aln` | 13,382 | AArch64 AIR-L backend kit (encoder, ELF64 emitter, MIR, instruction selection, frame, emitter, checker) |
+| **Frontend & Module Driver** | `src/xa_comp_analysis.aln` | 25,945 | Module/context structs, builtin table, `struct`/`data`/`match` expansion, free-var/purity/caps/uniqueness/leaf/inlining/shake/fixparam & `-O2` AST analyses |
+| | `src/xa_comp_expr.aln` | 13,297 | Legacy x86-64 expression codegen: `values`/`mv-let`, O(1) `case` jump tables, inline `fx*`/vec/map/pid, TCO & register-`let` |
+| | `src/xa_comp_mod.aln` | 12,015 | Function/module/XAO/streaming ELF64 & W^X JIT compiler entrypoints and AIR driver hooks |
 
-*(Assembled file: `src/xa_compiler_all.aln`, ~153.0k lines / ~6.19 MB. Incremental dev builds of the modular compiler are also supported via `make compiler-fast`, which invokes `build/alien-link` with per-module `.xao` caching.)*
+*(Assembled file: `src/xa_compiler_all.aln`, ~174.6k lines / ~7.63 MB. Incremental dev builds of the modular compiler are also supported via `make compiler-fast`, which invokes `build/alien-link` with per-module `.xao` caching.)*
 
 ### Bootstrap & Stage-2 == Stage-3 Fixed Point
 
@@ -100,13 +100,13 @@ bootstrap/stage0_vm.c  (C11 + libm, one-time)
 
 - `make compiler` (`build/alien-compiler`) always verifies `cmp stage2 stage3` on cache miss and stores the SHA-256-checked binary in `.build_cache/` (`NO_CACHE=1` forces full re-verification).
 - After Stage-1 exists, `gcc`, `as`, `ld`, `libc`, and Python are never used to compile the compiler or tools.
-- **Stage-0 C VM & Phase 0 Wave 1 + Wave 2 typing syntax**: Both `bootstrap/stage0_vm.c` and Phase 0 of `alien-test` support `(type ...)` aliases, explicit function-level type parameters `(def (name a b) ...)`, parameterized containers (`(vec T)`, `(list T)`, `(pvec T)`, `(map K V)`, `(!vec T)`, `(!map K V)`), and typed `let`/`let*`/`lambda` annotations so compiler modules (`src/xa_*.aln`) can adopt them while remaining cold-bootstrappable.
+- **Stage-0 C VM & Phase 0 Wave 1 + Wave 2 typing syntax**: Both `bootstrap/stage0_vm.c` and Phase 0 of `alien-test` support `(type ...)` aliases, explicit function-level type parameters `(def (name a b) ...)`, parameterized containers (`(vec T)`, `(list T)`, `(pvec T)`, `(map K V)`, `(!vec T)`, `(!map K V)`), and typed `let`/`let*` annotations so compiler modules (`src/xa_*.aln`) can adopt them while remaining cold-bootstrappable.
 
 ### Typechecker & Frontend Pipeline
 
 Alien's frontend (`src/xa_comp_analysis.aln`, `src/xa_comp_mod.aln`, `src/xa_air_lower.aln`) pairs gradual offline unification checking with unconditionally enforced runtime guards across all three backends:
 
-- **Type alias expansion (`xa-ta-*`)**: Runs **before `xa-mac-collect-structs`**, validating alias headers, rejecting direct/mutual cycles and arity mismatches, and expanding `(type ...)` references across `struct`, `data`, `def`, `let`/`let*`/`par-let`, and `lambda` annotations before macro/struct expansion.
+- **Type alias expansion (`xa-ta-*`)**: Runs **before `xa-mac-collect-structs`**, validating alias headers, rejecting direct/mutual cycles and arity mismatches, and expanding `(type ...)` references across `struct`, `data`, `def`, and `let`/`let*`/`par-let` annotations before macro/struct expansion.
 - **Unified generic & parameterized checker (`xa-gtyp-*`)**: Runs unification-based checking (`xa-gtyp-check-mod`) over parameterized containers (`(vec T)`, `(list T)`, `(pvec T)`, `(map K V)`, `(pair A B)`, `(!vec T)`, `(!map K V)`), generic `struct`/`data` declarations, and explicit function-level type parameters stored under scoped `?gfntp:` metadata keys.
 - **Bidirectional `(fn (A ...) R)` & heterogeneous container tracking**: Checks higher-order calls and `lambda` arguments bidirectionally against `(fn (A ...) R)` signatures, and tracks statically heterogeneous list/vector literals as `("h" C)` so gradual interop with bare `list`/`vec` stays sound without silently unifying conflicting element types into a homogeneous `(list T)`/`(vec T)`.
 - **`pvec` runtime guards across all backends**: Parameter/return/struct `pvec` runtime guards are emitted consistently across legacy x86-64 (`xa-emit-tg-pvec` in `src/xa_comp_mod.aln`), AIR x86-64 (`xa-air-l-cmod-struct-guard-expr` in `src/xa_air_lower.aln` + `xa-air-struct-guard-expr` in `src/xa_comp_mod.aln`), and AArch64 (`src/xa_be_a64.aln`).

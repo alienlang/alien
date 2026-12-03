@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k
+;; Rev1-H5: arithmetic rejects rigid generic type variable.
+(def (bad a) ((x a)) -> a (+ x 1))
+(def main () (bad 1))

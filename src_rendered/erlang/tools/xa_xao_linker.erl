@@ -214,8 +214,8 @@ xal_read_u32_at(Buf, Pos) ->
     xal_check_range(Buf, Pos, 4, "u32"),
     bytes_u32_at(Buf, Pos).
 
-%% Bounds-check and read a little-endian u64 from a binary buffer at pos.
-% -spec xal_read_u64_at(string(), integer()) -> integer().
+%% Bounds-check and read a little-endian u64 from a binary buffer at pos (returns BigInt for values >= 2^60).
+% -spec xal_read_u64_at(string(), integer()) -> any().
 xal_read_u64_at(Buf, Pos) ->
     xal_check_range(Buf, Pos, 8, "u64"),
     bytes_u64_at(Buf, Pos).
@@ -3054,7 +3054,7 @@ xal_pack_imports_loop(Keys, SelfMods, Acc) ->
 %% Compact cached signature summary vec (10 slots — top-ord, ext-cands, imports, decls-h16, uniq-bin & cap-bin):
 %% 0:size 1:mtime 2:src-hash16 3:has-std-parse 4:top-ord-bin 5:ext-cands-bin 6:imports-bin 7:decls-h16 8:uniq-bin 9:cap-bin
 %% Scan a source file inside a temporary arena and pack its 10-slot XSG7 cached signature summary vector.
-% -spec xal_scan_summary(string(), integer(), integer(), string()) -> list().
+% -spec xal_scan_summary(string(), any(), any(), string()) -> list().
 xal_scan_summary(Src, Sz, Mt, Hash16) ->
     % with-arena
     Sig = xal_scan_sigs(Src),

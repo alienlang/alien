@@ -4757,7 +4757,7 @@ xa_xao_chk_ifitems(Xs) ->
     M = al_nth(1, It),
     case (is_list(M) andalso M =/= []) of true -> case is_atom(al_car(M)) of true -> begin
         Mh = string:lowercase(al_str(al_car(M))),
-        ((Mh =:= "__xa_struct_meta") orelse (Mh =:= "__xa_data_meta") orelse (Mh =:= "__xa_type_meta"))
+        case (Mh =:= "__xa_struct_meta") of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> case (Mh =:= "__xa_data_meta") of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> case (Mh =:= "__xa_type_meta") of true -> xa_ta_valid_meta_p(M); false -> nil end end end
     end; false -> nil end; false -> nil end
 end)) of
                     true -> xa_xao_chk_ifitems(al_cdr(Xs));

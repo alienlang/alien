@@ -4402,7 +4402,7 @@ static void compile_expr_inner(Compiler *c, Val expr, bool tail) {
             return;
         }
 
-        /* (lambda (params...) [-> T] body...) */
+        /* (lambda (params...) body...) */
         if (hid == ss->sym_lambda) {
             if (!is_pair(args) || !is_pair(as_pair(args)->cdr)) {
                 vm_errorf(vm, "lambda requires params and body");
@@ -4416,7 +4416,14 @@ static void compile_expr_inner(Compiler *c, Val expr, bool tail) {
             vm_cleanup_push(vm, &cc_par, NULL);
             Val pc = plist;
             while (is_pair(pc)) {
-                uint32_t psid = extract_param_sym(vm, as_pair(pc)->car, "lambda");
+                Val pe = as_pair(pc)->car;
+                if (!is_sym(pe)) {
+                    if (is_pair(pe)) {
+                        vm_errorf(vm, "Malformed lambda form: typed parameters are not supported in lambda/bind");
+                    }
+                    vm_errorf(vm, "Malformed lambda params");
+                }
+                uint32_t psid = sym_id(pe);
                 if (np == pcap) {
                     size_t nc = pcap * 2u;
                     uint32_t *np2 = xmalloc(nc * sizeof(uint32_t));
@@ -4434,7 +4441,7 @@ static void compile_expr_inner(Compiler *c, Val expr, bool tail) {
             if (is_pair(body) && is_sym(as_pair(body)->car) &&
                 sym_id(as_pair(body)->car) == ss->sym_arrow &&
                 is_pair(as_pair(body)->cdr) && is_pair(as_pair(as_pair(body)->cdr)->cdr)) {
-                body = as_pair(as_pair(body)->cdr)->cdr;
+                vm_errorf(vm, "Malformed lambda form: typed parameters are not supported in lambda/bind");
             }
             Proto *sub = compile_fn_proto(c, "<lambda>", np ? params : NULL, (uint16_t)np, body);
             vm_cleanup_pop(vm, &cc_par);
@@ -4901,13 +4908,7 @@ static bool s0_has_defmacro_p(VM *vm, Val forms) {
                 }
                 if (hid == ss->sym_lambda) {
                     if (is_pair(tl)) {
-                        Val rest = as_pair(tl)->cdr;
-                        if (is_pair(rest) && is_sym(as_pair(rest)->car) &&
-                            sym_id(as_pair(rest)->car) == ss->sym_arrow &&
-                            is_pair(as_pair(rest)->cdr) && is_pair(as_pair(as_pair(rest)->cdr)->cdr)) {
-                            rest = as_pair(as_pair(rest)->cdr)->cdr;
-                        }
-                        DPUSH_ELEMS(rest, 0);
+                        DPUSH_ELEMS(as_pair(tl)->cdr, 0);
                     }
                     continue;
                 }
@@ -8495,27 +8496,12 @@ static Val s0_expand_expr_inner(VM *vm, Val expr, int step) {
                 Val pc = plist;
                 while (is_pair(pc)) {
                     Val p = as_pair(pc)->car;
-                    Val s = is_pair(p) ? as_pair(p)->car : p;
-                    if (is_sym(s)) s0_lex_push(vm, sym_id(s));
+                    if (is_sym(p)) s0_lex_push(vm, sym_id(p));
                     pc = as_pair(pc)->cdr;
                 }
-                size_t hdr_start = vm->root_top;
-                root_push(vm, hd);
-                root_push(vm, plist);
-                if (is_pair(rest) && is_sym(as_pair(rest)->car) &&
-                    sym_id(as_pair(rest)->car) == ss->sym_arrow &&
-                    is_pair(as_pair(rest)->cdr) && is_pair(as_pair(as_pair(rest)->cdr)->cdr)) {
-                    root_push(vm, as_pair(rest)->car);
-                    root_push(vm, as_pair(as_pair(rest)->cdr)->car);
-                    rest = as_pair(as_pair(rest)->cdr)->cdr;
-                }
-                size_t hdr_end = vm->root_top;
                 Val nbody = s0_expand_list_items(vm, rest, false, 0);
                 vm->expand_lex_top = lex_save;
-                Val res = nbody;
-                for (size_t k = hdr_end; k > hdr_start; k--) {
-                    res = alloc_pair(vm, vm->roots[k - 1], res);
-                }
+                Val res = alloc_pair(vm, hd, alloc_pair(vm, plist, nbody));
                 vm->root_top = rsave;
                 return res;
             }
@@ -9565,7 +9551,7 @@ static int run_self_test(bool gc_stress) {
         "  (assert-eq \"m2-sb-bigvec\" sb-bigvec #(err \"Sandbox memory limit exceeded\"))\n"
         "  (assert-eq \"m2-sb-str-oom\" sb-str-oom #(err \"Sandbox memory limit exceeded\"))\n"
         "  (assert-eq \"m2-sb-small-ok\" sb-small-ok #(ok 42)))\n"
-        ";; 12. Wave 1+2 typing syntax (type aliases, generic def headers, typed let/let*/lambda, macro+sandbox)\n"
+        ";; 12. Wave 1+2 typing syntax (type aliases, generic def headers, typed let/let*, macro+sandbox)\n"
         "(type Score i64)\n"
         "(type (Tbl v) (map str v))\n"
         "(type (FnPair a b) (fn ((pair a b)) (pair b a)))\n"
@@ -9575,7 +9561,7 @@ static int run_self_test(bool gc_stress) {
         "(def- (w2-swap a b) ((p (pair a b))) -> (pair b a) (cons (cdr p) (car p)))\n"
         "(def w2-typed-let ((xs (vec i64))) -> i64\n"
         "  (let (((v (!vec i64)) xs)\n"
-        "        ((f (fn (i64) i64)) (lambda ((k i64)) -> i64 (+ k 1))))\n"
+        "        ((f (fn (i64) i64)) (lambda (k) (+ k 1))))\n"
         "    (let* (((n i64) (vec-len v))\n"
         "           ((m (!map str i64)) (put (map) \"n\" (funcall f n))))\n"
         "      (get m \"n\"))))\n"
@@ -9624,7 +9610,10 @@ static int run_self_test(bool gc_stress) {
         "(def bad-p3 ((x i64 (> x 0) extra)) x)",
         "((lambda ((x)) x) 1)",
         "((lambda ((x . 123)) x) 1)",
-        "((lambda ((x i64 (> x 0) extra)) x) 1)"
+        "((lambda ((x i64 (> x 0) extra)) x) 1)",
+        "((lambda ((x i64)) x) 1)",
+        "((lambda (x) -> i64 x) 1)",
+        "((lambda ((x i64)) -> i64 x) 1)"
     };
     for (size_t bi = 0; bi < sizeof(bad_macros) / sizeof(bad_macros[0]); bi++) {
         VM bvm;

@@ -6106,10 +6106,12 @@ function xaeModCheckNoSlashSym(sym_2, what) {
 }
 
 /** Registers generated struct field accessors (S-f) and updaters (S-with-f) in a module's local def table. */
-/** @param {string} nstr @param {readonly unknown[]} fields @param {XaeStrSet} defmap @returns {XaeStrSet} */
+/** @param {string} nstr @param {unknown} fields @param {XaeStrSet} defmap @returns {XaeStrSet} */
 function xaeModAddStructDefs(nstr, fields, defmap) {
   if ((fields === null)) {
     return defmap;
+  } else if ((!pairp(fields))) {
+    return xaeRaise(("Module error: invalid field list in struct " + nstr));
   } else {
     const f0 = head(fields);
     const fsym = (pairp(f0) ? head(f0) : f0);
@@ -6121,10 +6123,12 @@ function xaeModAddStructDefs(nstr, fields, defmap) {
 }
 
 /** Registers generated ADT variant field accessors (V-f) in a module's local def table. */
-/** @param {string} vname @param {readonly unknown[]} fspecs @param {XaeStrSet} defmap @returns {XaeStrSet} */
+/** @param {string} vname @param {unknown} fspecs @param {XaeStrSet} defmap @returns {XaeStrSet} */
 function xaeModAddDataVarDefs(vname, fspecs, defmap) {
   if ((fspecs === null)) {
     return defmap;
+  } else if ((!pairp(fspecs))) {
+    return xaeRaise(("Module error: invalid field list in variant " + vname));
   } else {
     const f0 = head(fspecs);
     const fsym = (pairp(f0) ? head(f0) : f0);
@@ -6134,15 +6138,18 @@ function xaeModAddDataVarDefs(vname, fspecs, defmap) {
 }
 
 /** Registers ADT variant constructors, predicates, accessors, and nullary/ctor tags for a module's data decl. */
-/** @param {string} tname @param {readonly unknown[]} vars @param {XaeStrSet} defmap @param {ReadonlyMap<string, string>} adtset @returns {[XaeStrSet, ReadonlyMap<string, string>]} */
+/** @param {string} tname @param {unknown} vars @param {XaeStrSet} defmap @param {ReadonlyMap<string, string>} adtset @returns {[XaeStrSet, ReadonlyMap<string, string>]} */
 function xaeModAddDataVars(tname, vars, defmap, adtset) {
   if ((vars === null)) {
     return cons(defmap, adtset);
+  } else if ((!pairp(vars))) {
+    return xaeRaise(("Module error: invalid variant list in data type " + tname));
   } else {
     const v = head(vars);
     const vsym = (symbolp(v) ? v : (pairp(v) ? head(v) : null));
     const vn = xaeModCheckNoSlashSym(vsym, ("variant of " + tname));
     const fspecs = (symbolp(v) ? null : tail(v));
+    const _chk = (al_truthy(xaeProperListP(fspecs)) ? true : xaeRaise(("Module error: invalid field list in variant " + vn + " of " + tname)));
     const d1 = mapPut(mapPut(defmap, vn, true), (vn + "-p"), true);
     const d2 = xaeModAddDataVarDefs(vn, fspecs, d1);
     const a1 = mapPut(adtset, vn, ((fspecs === null) ? sym("nullary") : sym("ctor")));
@@ -6241,7 +6248,7 @@ function xaeModScanBody(body, mname, exps, defmap, typmap, adtset) {
       } else if (al_equal(hn, "defvar")) {
         return xaeRaise("Pure error: Alien is strictly pure; defvar is not supported");
       } else if ((al_equal(hn, "struct") || al_equal(hn, "defstruct"))) {
-        if ((!pairp(tail(f)))) {
+        if (((!pairp(tail(f))) || (!al_truthy(xaeProperListP(f))))) {
           return xaeRaise(("Module error: invalid struct in module " + mname));
         } else {
           const hinfo = xaeParseTypeHdr(head(tail(f)), "Struct error");
@@ -6250,12 +6257,13 @@ function xaeModScanBody(body, mname, exps, defmap, typmap, adtset) {
           const _chk = ((stringFind(sname, "/", 0n) >= 0n) ? xaeRaise(("Module error: struct name cannot contain '/': " + sname)) : true);
           const tpset = xaeTparamSet(al_at(hinfo, 2n), new Map());
           const fields = xaeModRawStructFields(tail(tail(f)), tpset, typmap);
+          const _fchk = (al_truthy(xaeProperListP(fields)) ? true : xaeRaise(("Module error: invalid struct fields in module " + mname)));
           const d0 = mapPut(mapPut(mapPut(defmap, sname, true), ("make-" + sname), true), (sname + "-p"), true);
           const d1 = xaeModAddStructDefs(sname, fields, d0);
           return xaeModScanBody(tail(body), mname, exps, d1, mapPut(typmap, sname, ntparams), adtset);
         }
       } else if (al_equal(hn, "data")) {
-        if ((!pairp(tail(f)))) {
+        if (((!pairp(tail(f))) || (!al_truthy(xaeProperListP(f))))) {
           return xaeRaise(("Module error: invalid data type in module " + mname));
         } else {
           const hinfo = xaeParseTypeHdr(head(tail(f)), "Data error");
@@ -6357,18 +6365,26 @@ function xaeModCollectLoop(forms, modmap, topdefs, toptypes, topadt) {
       } else if (al_equal(hn, "defvar")) {
         return xaeRaise("Pure error: Alien is strictly pure; defvar is not supported");
       } else if ((al_equal(hn, "struct") || al_equal(hn, "defstruct"))) {
-        const hinfo = xaeParseTypeHdr(head(tail(f)), "Struct error");
-        const sname = al_at(hinfo, 0n);
-        const ntparams = al_at(hinfo, 1n);
-        const _chk = ((stringFind(sname, "/", 0n) >= 0n) ? xaeRaise(("Module error: identifier cannot contain '/': " + sname)) : true);
-        return xaeModCollectLoop(tail(forms), modmap, topdefs, mapPut(toptypes, sname, ntparams), topadt);
+        if (((!pairp(tail(f))) || (!al_truthy(xaeProperListP(f))))) {
+          return xaeRaise("Struct error: invalid struct form");
+        } else {
+          const hinfo = xaeParseTypeHdr(head(tail(f)), "Struct error");
+          const sname = al_at(hinfo, 0n);
+          const ntparams = al_at(hinfo, 1n);
+          const _chk = ((stringFind(sname, "/", 0n) >= 0n) ? xaeRaise(("Module error: identifier cannot contain '/': " + sname)) : true);
+          return xaeModCollectLoop(tail(forms), modmap, topdefs, mapPut(toptypes, sname, ntparams), topadt);
+        }
       } else if (al_equal(hn, "data")) {
-        const hinfo = xaeParseTypeHdr(head(tail(f)), "Data error");
-        const tname = al_at(hinfo, 0n);
-        const ntparams = al_at(hinfo, 1n);
-        const _chk = ((stringFind(tname, "/", 0n) >= 0n) ? xaeRaise(("Module error: identifier cannot contain '/': " + tname)) : true);
-        const res = xaeModAddDataVars(tname, tail(tail(f)), topdefs, topadt);
-        return xaeModCollectLoop(tail(forms), modmap, head(res), mapPut(toptypes, tname, ntparams), tail(res));
+        if (((!pairp(tail(f))) || (!al_truthy(xaeProperListP(f))))) {
+          return xaeRaise("Data error: invalid data form");
+        } else {
+          const hinfo = xaeParseTypeHdr(head(tail(f)), "Data error");
+          const tname = al_at(hinfo, 0n);
+          const ntparams = al_at(hinfo, 1n);
+          const _chk = ((stringFind(tname, "/", 0n) >= 0n) ? xaeRaise(("Module error: identifier cannot contain '/': " + tname)) : true);
+          const res = xaeModAddDataVars(tname, tail(tail(f)), topdefs, topadt);
+          return xaeModCollectLoop(tail(forms), modmap, head(res), mapPut(toptypes, tname, ntparams), tail(res));
+        }
       } else {
         return xaeModCollectLoop(tail(forms), modmap, topdefs, toptypes, topadt);
       }
@@ -9521,7 +9537,7 @@ function xaeMacDerivedP(s, am, i, n) {
 }
 
 /** Audits macro expansion output, rejecting emitted __xa_/__xam_ internals and forged/colliding __mg_ gensyms; returns updated global gensym map. */
-/** @param {readonly unknown[]} stk @param {bigint} mid @param {XaeStrList} dids @param {XaeStrIntMap} gm @returns {XaeStrIntMap} */
+/** @param {readonly unknown[]} stk @param {XaeStrList} dids @param {ReadonlyMap<string, unknown>} gm @returns {ReadonlyMap<string, unknown>} */
 function xaeMacChkOutLoop(stk, args, mid, am, dids, gm) {
   if ((stk === null)) {
     return gm;
@@ -10634,8 +10650,8 @@ function xaeNflListTail(x) {
   }
 }
 
-/** Pops n reconstructed child values from a value stack onto a target tail list. */
-/** @template A @param {bigint} n @param {readonly A[]} vals @param {readonly A[]} acc @returns {[readonly A[], readonly A[]]} */
+/** Pops n reconstructed child values from a value stack onto a target tail (list or dotted atom). */
+/** @param {bigint} n @param {readonly unknown[]} vals @returns {[unknown, unknown]} */
 function xaeNflPopN(n, vals, acc) {
   if ((n === 0n)) {
     return cons(acc, vals);
