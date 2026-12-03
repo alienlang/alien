@@ -17,19 +17,19 @@ Alien compiles pure S-expression ASTs directly into standalone, static, zero-lib
 ## Highlights
 
 - **Zero Syntax Overhead**: Pure S-expression ASTs eliminate parser ceremony and syntax edge cases, letting AI agents generate, edit, and transform code reliably while compiling directly to native x86-64 and AArch64 machine code.
-- **Immutable & Effect-Safe by Default**: All values are strictly immutable and functions are pure unless explicitly tagged with transitive capabilities (`!io`, `!net`, `!try`), preventing hidden side effects, shared-state bugs, and silent privilege escalation.
-- **Optional Strong Static Typing**: Gradual static typing (generic ADTs, parameterized collections, checked function types, and affine uniqueness `!T`) catches bugs early and unlocks unboxed native speed, zero-allocation in-place updates, and AVX2 SIMD, while staying optional and turnable off (`--no-typecheck`) for fast iteration and compilation ([Language Guide](docs/language-guide.md#data-types-generics-struct-data-and-match)).
-- **Explicit, Contained Error Handling**: Replaces unchecked exceptions with three clear layers (safe default lookups, pure `Option`/`Result` values, and isolated `!try` / Erlang-style actor supervision) so expected errors stay explicit and unexpected faults stay contained ([Error Handling Model](docs/language-guide.md#error-handling-model-rusterlang-3-layer-split)).
+- **Immutable & Effect-Safe by Default**: All values are strictly immutable and functions are pure unless explicitly tagged with [transitive capabilities](docs/verification-and-security.md#5-static-effect--capability-system-caps--dyn) (`!io`, `!net`, `!try`), preventing hidden side effects, shared-state bugs, and silent privilege escalation.
+- **Optional Strong Static Typing**: Gradual static typing (generic ADTs, parameterized collections, checked function types, and affine uniqueness [`!T`](docs/language-guide.md#explicit-affine-unique-types-t)) catches bugs early and unlocks unboxed native speed, zero-allocation in-place updates, and AVX2 SIMD, while staying optional and turnable off ([`--no-typecheck`](docs/cli-and-tooling.md#--no-typecheck-reference--compatibility)) for fast iteration and compilation ([Language Guide](docs/language-guide.md#data-types-generics-struct-data-and-match)).
+- **Explicit, Contained Error Handling**: Replaces unchecked exceptions with three clear layers (safe default lookups, pure [`Option`](lib/result.aln#L19)/[`Result`](lib/result.aln#L22) values, and isolated [`!try`](docs/language-guide.md#layer-3-nestable-try-fault-boundaries-xa-try--actor-supervision) / Erlang-style actor supervision) so expected errors stay explicit and unexpected faults stay contained ([Error Handling Model](docs/language-guide.md#error-handling-model-rusterlang-3-layer-split)).
 - **Built-In Formal Verification (Beyond Rust-Style Safety)**: Write a function with an inline contract and get free mathematical guarantees against regressions across **every possible input**, not just tested cases or memory safety alone (`0` static hazards vs `145` in Rust; **13/13** auto-proved freebie theorems in [`contracts_demo.lean`](bench/verify/contracts_demo.lean) plus **512** kernel-checked Lean 4 theorems with `0 sorry`).
 <!-- BENCH:HIGHLIGHTS_SPEED:START -->
 - **Fast Compilation & Native Speed**: Compiles **5.7x–13.8x faster** than C `-O2` / Rust `-O` (~596 ms cold, ~29 ms warm daemon); in steady-state runtime, `-O2` beats `rustc -O` by up to **1.62x**, Go by up to **1.71x**, and `gcc -O2` by **5.1x** on AVX2 SIMD ([benchmarks](#benchmarks-at-a-glance)).
 <!-- BENCH:HIGHLIGHTS_SPEED:END -->
-- **Unified Concurrency & Distribution**: Strict immutability unifies zero-copy multicore parallelism and Erlang-style local or networked actors under one message-passing model, eliminating locks, data races, and separate RPC layers.
+- **Unified Concurrency & Distribution**: Strict immutability unifies [zero-copy multicore parallelism](docs/language-guide.md#zero-capability-pure-fork-join-par-let-pmap-vec-pfold-future) and [Erlang-style local or networked actors](docs/language-guide.md#erlang-style-os-thread-actors-actors) under one message-passing model, eliminating locks, data races, and separate RPC layers.
 <!-- BENCH:HIGHLIGHTS_TOKENS:START -->
 - **Lowest Agent Token Cost**: Most compact of all 6 benchmarked languages, using **1.5x–1.9x fewer LLM tokens** than Go, Rust, and C11 (and fewer than Python) with zero ownership boilerplate ([charts](#verifiability--token-efficiency)).
 <!-- BENCH:HIGHLIGHTS_TOKENS:END -->
 - **Human Code Review Views**: Keep the repo 100% pure S-expressions for agents while rendering readable **Python**, **TypeScript**, **JavaScript**, **Rust**, **Go**, or **Erlang** views on demand, in `git diff`, or under [`src_rendered/`](src_rendered/), so humans do not need to read Lisp to review code.
-- **Hardened Sandboxing**: Safely run untrusted or agent-generated code in-process with W^X, fuel, and memory limits, or inside an OS-isolated `seccomp-bpf` subprocess.
+- **Hardened Sandboxing**: Safely run untrusted or agent-generated code [in-process with W^X, fuel, and memory limits](docs/verification-and-security.md#tier-1-hardened-in-process-sandbox-xa-jit-sandbox--xa-jit-sandbox-stats----sandbox), or inside an [OS-isolated `seccomp-bpf` subprocess](docs/verification-and-security.md#tier-2-os-isolated-subprocess-sandbox-xa-jit-sandbox-isolated----safe-jit).
 - **Self-Hosted & Zero-Dependency**: The entire compiler and all 14 native tools are self-hosted in pure Alien with zero external runtime dependencies, verified to a byte-identical **Stage-2 == Stage-3** fixed point and 512 Lean 4 theorems.
 
 ---
@@ -40,11 +40,11 @@ Alien spans the full latency-vs-assurance spectrum in **one language and runtime
 
 | Tier | Mode / Flags | Typical Latency | Checking & Safety |
 |---|---|---:|---|
-| **1. Fast scripting / dev loop** | `alien-run` · `--eval-fast` · `--jit-aln` *(optional `--no-typecheck`)* | `~0.7 ms` warm RPC | Optional `--no-typecheck` defers offline static typing; syntax, arity, runtime type/memory guards, `!T` uniqueness & `--caps` stay active |
-| **2. Warm daemon AOT** | `--fast` *(`-O1`/`-O2`, optional `--no-typecheck`)* | `~29 ms` warm RPC | Full static typing by default (or per-request `--no-typecheck`), emitting zero-fork static ELF64 |
+| **1. Fast scripting / dev loop** | [`alien-run`](tools/xa_run.aln) · [`--eval-fast`](docs/cli-and-tooling.md#5-warm-af_unix-compile-daemon---daemon----fast---eval-fast) · [`--jit-aln`](docs/cli-and-tooling.md#execution-flags---run----call----jit-aln) *(optional [`--no-typecheck`](docs/cli-and-tooling.md#--no-typecheck-reference--compatibility))* | `~0.7 ms` warm RPC | Optional `--no-typecheck` defers offline static typing; syntax, arity, runtime type/memory guards, `!T` uniqueness & `--caps` stay active |
+| **2. Warm daemon AOT** | [`--fast`](docs/cli-and-tooling.md#5-warm-af_unix-compile-daemon---daemon----fast---eval-fast) *(`-O1`/`-O2`, optional `--no-typecheck`)* | `~29 ms` warm RPC | Full static typing by default (or per-request `--no-typecheck`), emitting zero-fork static ELF64 |
 | **3. Default `-O1` AOT** | `alien --file app.aln` | `~149 ms` cold | Full static unification typing (parameterized containers, generic fns/ADTs, checked `(fn ...)`) + fast native code |
 | **4. Release `-O2` AOT** | `alien --file app.aln -O2` | `~240 ms` cold | Full static typing enabling unboxed `$f64` ABI, BCE/SRA, FBIP & 256-bit AVX2+FMA3 SIMD |
-| **5. Proof-carrying & verified** | `--opt` + `--verify-native` / `--verify` | `~4–6 ms` extract + prover | Always statically checked (rejects `--no-typecheck`); E-graph laws + `0 sorry` Lean 4 proofs |
+| **5. Proof-carrying & verified** | [`--opt`](docs/verification-and-security.md#4-proof-carrying-parallel-e-graph-optimizer---opt--alien-opt) + [`--verify-native`](docs/verification-and-security.md#3-zero-dependency-native-certifying-verifier---verify-native--alien-verify) / [`--verify`](docs/verification-and-security.md#2-mechanized-lean-4-extraction--alien---verify) | `~4–6 ms` extract + prover | Always statically checked (rejects `--no-typecheck`); E-graph laws + `0 sorry` Lean 4 proofs |
 
 ---
 
@@ -52,7 +52,7 @@ Alien spans the full latency-vs-assurance spectrum in **one language and runtime
 
 ### 1. Generic ADTs, Exhaustive `match` & Verified Refinements
 
-Define generic algebraic data types, guard patterns with `:when`, and attach inline refinement contracts that are checked statically by the native verifier or discharged automatically in Lean 4:
+Define generic algebraic data types, guard patterns with `:when`, and attach inline refinement contracts that are checked statically by the [native verifier](docs/verification-and-security.md#3-zero-dependency-native-certifying-verifier---verify-native--alien-verify) or discharged automatically in [Lean 4](docs/verification-and-security.md#2-mechanized-lean-4-extraction--alien---verify):
 
 ```lisp
 (data (Option a)
@@ -86,7 +86,7 @@ build/alien --file unwrap.aln --lean --out unwrap.lean
 build/alien --file unwrap.aln --verify --json
 ```
 
-`--lean` automatically generates self-contained, zero-`partial`, zero-Mathlib Lean 4 definitions and auto-discharged contract theorems directly from unmodified pure Alien functions:
+[`--lean`](docs/verification-and-security.md#2-mechanized-lean-4-extraction--alien---verify) automatically generates self-contained, zero-`partial`, zero-Mathlib Lean 4 definitions and auto-discharged contract theorems directly from unmodified pure Alien functions:
 
 ```lean
 inductive OptionVal (a : Type) where
@@ -120,7 +120,7 @@ Normal unit tests with `spend <= balance` still pass, yet `alien --verify-native
 
 ### 2. Parameterized Containers, Polymorphic Functions & Typed `Result`
 
-Combine zero-cost `(type ...)` aliases, statically unified containers like `(map str i64)` and `(pair a b)`, explicit function-level type parameters `(def (swap a b) ...)`, and pure `Option`/`Result` propagation with `let-result`:
+Combine zero-cost [`(type ...)`](docs/language-guide.md#type-aliases-type) aliases, statically unified containers like `(map str i64)` and `(pair a b)`, explicit function-level type parameters `(def (swap a b) ...)`, and pure [`Option`](lib/result.aln#L19)/[`Result`](lib/result.aln#L22) propagation with [`let-result`](lib/macros.aln#L417):
 
 ```lisp
 (import result)
@@ -269,7 +269,7 @@ def unwrap_positive(opt: Option[int], fallback: int) -> int:
 # ... (demo() omitted for brevity)
 ```
 
-Configure Git so `git diff` automatically renders `.aln` files in your preferred language:
+Configure Git ([`--setup-git-diff`](docs/cli-and-tooling.md#git-human-readable-diffs---setup-git-diff)) so `git diff` automatically renders `.aln` files in your preferred language:
 
 ```bash
 build/alien --setup-git-diff py   # or js | ts | rust | go | erl
@@ -277,7 +277,7 @@ build/alien --setup-git-diff py   # or js | ts | rust | go | erl
 
 ### 4. Pure by Default & Static Capability Checking
 
-Functions with no capability annotation are pure. Any side effect must be declared and propagates transitively, so you can lock down a module with `--caps`:
+Functions with no capability annotation are pure. Any side effect must be declared and propagates transitively, so you can lock down a module with [`--caps`](docs/verification-and-security.md#5-static-effect--capability-system-caps--dyn):
 
 ```lisp
 ;; Zero capability tags -> guaranteed pure
@@ -302,7 +302,7 @@ build/alien --file effects.aln --caps none --out-elf /tmp/effects
 
 ### 5. Pure Parallelism & Erlang-Style Actors
 
-Because values are strictly immutable, fork-join parallelism (`par-let`, `pmap-vec`, deterministic `pfold`) needs zero locks and even passes `--caps none`:
+Because values are strictly immutable, fork-join parallelism ([`par-let`](docs/api-reference.md#zero-capability-pure-concurrency), [`pmap-vec`](docs/api-reference.md#zero-capability-pure-concurrency), deterministic [`pfold`](docs/api-reference.md#zero-capability-pure-concurrency)) needs zero locks and even passes `--caps none`:
 
 ```lisp
 (def- fib ((n i64) (a i64) (b i64)) -> i64
@@ -320,7 +320,7 @@ build/alien --file parallel.aln --caps none --run main
 # => (9227465 14930352 55)
 ```
 
-For message-passing concurrency, spawn lean OS-thread actors with private heaps and selective `recv-match`. Like Erlang, strict immutability lets Alien unify local multicore concurrency and distributed multi-node messaging (`node-listen`, `node-connect`, `make-pid`) under the exact same `send` / `recv-match` paradigm. Languages like Go and Rust cannot provide this location-transparent model natively because of mutable shared memory and ownership constraints:
+For message-passing concurrency, spawn lean OS-thread actors with private heaps and selective [`recv-match`](docs/api-reference.md#os-thread-actors--distributed-tcp-nodes). Like Erlang, strict immutability lets Alien unify local multicore concurrency and distributed multi-node messaging ([`node-listen`](docs/api-reference.md#os-thread-actors--distributed-tcp-nodes), [`node-connect`](docs/api-reference.md#os-thread-actors--distributed-tcp-nodes), [`make-pid`](docs/api-reference.md#os-thread-actors--distributed-tcp-nodes)) under the exact same `send` / `recv-match` paradigm. Languages like Go and Rust cannot provide this location-transparent model natively because of mutable shared memory and ownership constraints:
 
 **Alien (`actors.aln`):**
 
@@ -379,7 +379,7 @@ build/alien --file actors.aln --run main
 # => 369
 ```
 
-> **Shorter with hygienic macros (token efficiency):** Because Alien compiles pure S-expressions with staged hygienic `defmacro` (`var#` auto-gensyms prevent variable capture), recurring concurrency patterns collapse into reusable one-liners with zero runtime overhead. A single 2-worker example does not save many tokens on its own, but `await-sum` is a generic macro that scales to arbitrarily many workers or repetitive spawn/receive patterns across a codebase without repeating `spawn` or `recv-match`:
+> **Shorter with hygienic macros (token efficiency):** Because Alien compiles pure S-expressions with staged hygienic [`defmacro`](docs/language-guide.md#staged-hygienic-macros-defmacro) (`var#` auto-gensyms prevent variable capture), recurring concurrency patterns collapse into reusable one-liners with zero runtime overhead. A single 2-worker example does not save many tokens on its own, but `await-sum` is a generic macro that scales to arbitrarily many workers or repetitive spawn/receive patterns across a codebase without repeating `spawn` or `recv-match`:
 >
 > ```lisp
 > (defmacro await-sum (fn ms &rest jobs)
@@ -394,11 +394,11 @@ build/alien --file actors.aln --run main
 >   (await-sum worker 2000 (1 12) (2 15)))  ; => 369 (scales to N workers)
 > ```
 
-See [`examples/`](examples/) for full runnable demos covering modules/arenas/SIMD ([`hello_pure.aln`](examples/hello_pure.aln)), hygienic macros ([`macros_demo.aln`](examples/macros_demo.aln)), zero-copy multicore actors ([`multicore_actors.aln`](examples/multicore_actors.aln) / [rendered Erlang](src_rendered/erlang/examples/multicore_actors.erl)), authenticated TCP actors ([`tcp_actors.aln`](examples/tcp_actors.aln) / [rendered Erlang](src_rendered/erlang/examples/tcp_actors.erl)), and sandboxed remote JIT ([`remote_jit_tcp.aln`](examples/remote_jit_tcp.aln)).
+See [`examples/`](examples/) for full runnable demos covering modules/[arenas](docs/language-guide.md#scoped-pure-bump-arenas-with-arena)/SIMD ([`hello_pure.aln`](examples/hello_pure.aln)), hygienic macros ([`macros_demo.aln`](examples/macros_demo.aln)), zero-copy multicore actors ([`multicore_actors.aln`](examples/multicore_actors.aln) / [rendered Erlang](src_rendered/erlang/examples/multicore_actors.erl)), authenticated TCP actors ([`tcp_actors.aln`](examples/tcp_actors.aln) / [rendered Erlang](src_rendered/erlang/examples/tcp_actors.erl)), and sandboxed remote JIT ([`remote_jit_tcp.aln`](examples/remote_jit_tcp.aln)).
 
 ### 6. Fast Edit-Eval Loop & Hardened Sandboxes
 
-Run untrusted code under W^X + fuel + memory caps (`--sandbox`) or inside an OS-isolated `seccomp-bpf` subprocess (`--safe-jit`), or keep a warm `AF_UNIX` daemon running for sub-millisecond snippet evaluation:
+Run untrusted code under W^X + fuel + memory caps ([`--sandbox`](docs/verification-and-security.md#tier-1-hardened-in-process-sandbox-xa-jit-sandbox--xa-jit-sandbox-stats----sandbox)) or inside an OS-isolated `seccomp-bpf` subprocess ([`--safe-jit`](docs/verification-and-security.md#tier-2-os-isolated-subprocess-sandbox-xa-jit-sandbox-isolated----safe-jit)), or keep a [warm `AF_UNIX` daemon](docs/cli-and-tooling.md#5-warm-af_unix-compile-daemon---daemon----fast---eval-fast) running ([`--daemon-start`](docs/cli-and-tooling.md#5-warm-af_unix-compile-daemon---daemon----fast---eval-fast) / [`--eval-fast`](docs/cli-and-tooling.md#5-warm-af_unix-compile-daemon---daemon----fast---eval-fast)) for sub-millisecond snippet evaluation:
 
 ```bash
 # Tier-1 in-process W^X sandbox and Tier-2 fork + seccomp-bpf sandbox
@@ -457,7 +457,7 @@ build/alien-link --manifest app.manifest --out-elf build/app \
 build/alien --target aarch64-linux --file app.aln --out-elf build/app_arm64
 ```
 
-> **Dependencies**: Compiled binaries and the compiler itself need only the Linux kernel; the day-to-day toolchain also assumes a POSIX shell and standard coreutils/findutils. Exactly two tasks need external tools: the one-time cold `make bootstrap` needs a C11 compiler + `libm`, and `make verify` needs only `lean` (zero `python3`; failing closed if `lean` is missing). Run `./scripts/setup-deps.sh --check` to inspect optional cross-check tools (`as`/`ld`, `objdump`, `node`, `gcc`, `rustc`, `lean`). See [CLI & Tooling: Dependencies](docs/cli-and-tooling.md#2-dependencies--optional-tools) for the full matrix.
+> **Dependencies**: Compiled binaries and the compiler itself need only the Linux kernel; the day-to-day toolchain also assumes a POSIX shell and standard coreutils/findutils. Exactly two tasks need external tools: the one-time cold `make bootstrap` needs a C11 compiler + `libm`, and `make verify` needs only `lean` (zero `python3`; failing closed if `lean` is missing). Run [`./scripts/setup-deps.sh`](scripts/setup-deps.sh) `--check` to inspect optional cross-check tools (`as`/`ld`, `objdump`, `node`, `gcc`, `rustc`, `lean`). See [CLI & Tooling: Dependencies](docs/cli-and-tooling.md#2-dependencies--optional-tools) for the full matrix.
 
 ---
 
@@ -506,25 +506,26 @@ For full 6-language steady-state, verification-surface, token, and binary-footpr
 | Guide | What's Inside |
 |---|---|
 | **[Documentation Index](docs/README.md)** | Overview and navigation map for all Alien docs |
-| **[Language Guide](docs/language-guide.md)** | Syntax, reader rules, parameterized containers & Haskell-style gradual typing (`(vec T)`, `(def (swap a b) ...)`, `(fn ...)`, `type`, `newtype`, `do-with`), ADTs & `match`, 3-layer error handling, `!unique` & arenas, modules, hygienic macros, concurrency/actors, and exact parity semantics (floats, tail calls, `map-keys`) |
+| **[Language Guide](docs/language-guide.md)** | Syntax, reader rules, parameterized containers & Haskell-style gradual typing (`(vec T)`, `(def (swap a b) ...)`, `(fn ...)`, `type`, `newtype`, `do-with`), ADTs & `match`, 3-layer error handling, `!unique` & [`with-arena`](docs/language-guide.md#scoped-pure-bump-arenas-with-arena), modules, hygienic macros, concurrency/actors, exact parity semantics (floats, tail calls, `map-keys`), and **[Coding Best Practices](docs/language-guide.md#coding-best-practices)** |
 | **[API & Builtins Reference](docs/api-reference.md)** | Complete reference for canonical builtins, 12 embedded stdlib functions (6 `pvec-*` + 6 safe lookup/parse helpers), 1-token polymorphic ops, HAMT/`pvec`/SIMD vectors, crypto, JIT/sandbox, Linux syscalls, [`lib/macros.aln`](lib/macros.aln) (`16` macros), [`lib/result.aln`](lib/result.aln) / [`lib/result_io.aln`](lib/result_io.aln), and [`lib/exp/`](lib/exp/SCRIPTING.md) |
 | **[CLI & Tooling](docs/cli-and-tooling.md)** | Execution & Checking Tradeoff Continuum, `--no-typecheck`, `alien` CLI modes, compiled-binary runtime flags, warm `AF_UNIX` daemon, `alien-link` `.xao` builds, `--render` & Git diffs, `alien-fmt` macro discovery, build targets & dependencies |
 | **[Verification & Security](docs/verification-and-security.md)** | Contracts & refinements, Lean 4 extraction & model-fidelity policy, native certifying verifier (`--verify-native`), proof-carrying E-graph optimizer, capabilities, W^X + `seccomp-bpf` sandboxing & authenticated TCP actors |
-| **[Compiler Internals & Known Issues](docs/internals.md)** | 23-module compiler layout, typechecker & frontend pipeline, `-O1`/`-O2` pass inventory, adaptive GC & symtab, nestable `xa-try` runtime internals, extended performance table, **Alien-S** unsafe runtime dialect, and current known issues / AIR roadmap |
+| **[Compiler Internals & Known Issues](docs/internals.md)** | 23-module compiler layout, typechecker & frontend pipeline, `-O1`/`-O2` pass inventory, adaptive GC & symtab, nestable [`xa-try`](docs/api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) runtime internals, extended performance table, **Alien-S** unsafe runtime dialect, and current known issues / AIR roadmap |
 | **[AIR Design Spec](docs/AIR.md)** | Target-neutral Alien Intermediate Representation (`x86-64` & `aarch64`) design document |
+| **[Alien Concurrent Runtime (ACR)](docs/ACR.md)** | Opt-in M:N preemptive green-actor runtime (`experiments/acr/`) with zero stock cost, isolated actor heaps, link/supervisor fault handling, nonblocking dirty I/O, and benchmarks |
 | **[Benchmarks & Charts](docs/benchmarks.md)** | Auto-updated SVG benchmark charts, 6-language & Lean 4 tables, token efficiency, SIMD/FBIP/daemon numbers, and reproduction commands (full methodology in [`bench/BENCHMARK.md`](bench/BENCHMARK.md)) |
 
 ---
 
 ## Repository Layout
 
-- [`src/`](src/): 23 modular Alien compiler sources (legacy x86-64 IR/runtime, stdlib, portable AIR IR/runtime/optimizer/regalloc, x86-64 & AArch64 backends, frontend) + assembled `xa_compiler_all.aln`.
-- [`tools/`](tools/): 14 self-hosted native tools (`alien`, `alien-link`, `alien-opt`, `alien-lean`, `alien-verify`, `alien-fmt`, `alien-ir-verify`, `alien-render`, `alien-eval`, `alien-air-eval`, `alien-fuzz`, `alien-test`, `alien-run`, `alien-runner`).
-- [`lib/`](lib/): Standard pure, hygienic libraries: [`macros.aln`](lib/macros.aln) (`16` macros: `when`, `unless`, `if-let`, `when-let`, `->`, `doto`, `let-ok`, `cond-let`, `some->`, `as->`, `cond->`, `and-let*`, `let-result`, `let-some`, `newtype`, `do-with`), pure [`result.aln`](lib/result.aln) (`Option`/`Result` + combinators & safe lookups), effectful [`result_io.aln`](lib/result_io.aln) (`!try`/`!fs`/`!exec` wrappers), and opt-in experimental modules under [`lib/exp/`](lib/exp/README.md) (JSON/path/JSONL/confinement/SSE/JSON-RPC plus scripting extensions `exp.{str,sjson,cli,sh,bench,testkit}`; see [`lib/exp/SCRIPTING.md`](lib/exp/SCRIPTING.md)).
-- [`examples/`](examples/): 5 runnable demos (`hello_pure.aln`, `macros_demo.aln`, `multicore_actors.aln`, `tcp_actors.aln`, `remote_jit_tcp.aln`).
-- [`src_rendered/`](src_rendered/): Auto-generated multi-language views (`py/`, `js/`, `ts/`, `rust/`, `go/`, `erlang/`) of all modular Alien sources, incrementally kept up to date by `make all` / `make render-src`.
-- [`docs/`](docs/): User guides, API reference, verification & security specs, compiler internals, AIR design, and brand/benchmark assets ([`docs/assets/`](docs/assets/)).
-- [`bench/`](bench/): 6-language Mini-Alien benchmark suite (`make bench`) and Workload 5 Lean 4 verification suite (`bench/verify/`, `make verify`).
+- [`src/`](src/): 23 modular Alien compiler sources (legacy x86-64 IR/runtime, stdlib, portable AIR IR/runtime/optimizer/regalloc, x86-64 & AArch64 backends, frontend) + assembled [`xa_compiler_all.aln`](src/xa_compiler_all.aln).
+- [`tools/`](tools/): 14 self-hosted native tools ([`alien`](tools/xa_cli.aln), [`alien-link`](tools/xa_xao_linker.aln), [`alien-opt`](tools/xa_opt.aln), [`alien-lean`](tools/xa_lean.aln), [`alien-verify`](tools/xa_verify.aln), [`alien-fmt`](tools/xa_fmt.aln), [`alien-ir-verify`](tools/xa_ir_verify.aln), [`alien-render`](tools/xa_render.aln), [`alien-eval`](tools/xa_eval_ext.aln), [`alien-air-eval`](tools/xa_air_eval.aln), [`alien-fuzz`](tools/xa_fuzz.aln), [`alien-test`](tools/xa_self_test.aln), [`alien-run`](tools/xa_run.aln), [`alien-runner`](tools/xa_run_tests.aln)).
+- [`lib/`](lib/): Standard pure, hygienic libraries: [`macros.aln`](lib/macros.aln) (`16` macros: [`when`](lib/macros.aln#L322), [`unless`](lib/macros.aln#L326), [`if-let`](lib/macros.aln#L331), [`when-let`](lib/macros.aln#L342), [`->`](lib/macros.aln#L349), [`doto`](lib/macros.aln#L353), [`let-ok`](lib/macros.aln#L361), [`cond-let`](lib/macros.aln#L368), [`some->`](lib/macros.aln#L372), [`as->`](lib/macros.aln#L378), [`cond->`](lib/macros.aln#L390), [`and-let*`](lib/macros.aln#L407), [`let-result`](lib/macros.aln#L417), [`let-some`](lib/macros.aln#L423), [`newtype`](lib/macros.aln#L429), [`do-with`](lib/macros.aln#L450)), pure [`result.aln`](lib/result.aln) ([`Option`](lib/result.aln#L19)/[`Result`](lib/result.aln#L22) + combinators & safe lookups), effectful [`result_io.aln`](lib/result_io.aln) (`!try`/`!fs`/`!exec` wrappers), and opt-in experimental modules under [`lib/exp/`](lib/exp/README.md) (JSON/path/JSONL/confinement/SSE/JSON-RPC plus scripting extensions [`exp.str`](lib/exp/str.aln), [`exp.sjson`](lib/exp/sjson.aln), [`exp.cli`](lib/exp/cli.aln), [`exp.sh`](lib/exp/sh.aln), [`exp.bench`](lib/exp/bench.aln), [`exp.testkit`](lib/exp/testkit.aln); see [`lib/exp/SCRIPTING.md`](lib/exp/SCRIPTING.md)).
+- [`examples/`](examples/): 5 runnable demos ([`hello_pure.aln`](examples/hello_pure.aln), [`macros_demo.aln`](examples/macros_demo.aln), [`multicore_actors.aln`](examples/multicore_actors.aln), [`tcp_actors.aln`](examples/tcp_actors.aln), [`remote_jit_tcp.aln`](examples/remote_jit_tcp.aln)).
+- [`src_rendered/`](src_rendered/): Auto-generated multi-language views ([`py/`](src_rendered/py/), [`js/`](src_rendered/js/), [`ts/`](src_rendered/ts/), [`rust/`](src_rendered/rust/), [`go/`](src_rendered/go/), [`erlang/`](src_rendered/erlang/)) of all modular Alien sources, incrementally kept up to date by `make all` / `make render-src`.
+- [`docs/`](docs/): User guides, API reference, verification & security specs, compiler internals, AIR design, ACR runtime, and brand/benchmark assets ([`docs/assets/`](docs/assets/)).
+- [`bench/`](bench/): 6-language Mini-Alien benchmark suite (`make bench`) and Workload 5 Lean 4 verification suite ([`bench/verify/`](bench/verify/), `make verify`).
 - [`tests/regress/`](tests/regress/README): Regression test corpus executed by the 24-phase `alien-test` suite.
 - [`bootstrap/`](bootstrap/): Minimal Stage-0 C11 bootstrapper used once on a host with no prebuilt compiler binary.
-- [`AGENTS.md`](AGENTS.md): Compiler invariants, branch/worktree workflow, documentation routing, and adversarial review policy.
+- [`AGENTS.md`](AGENTS.md): Compiler invariants, branch/worktree workflow, coding best practices, documentation routing, and adversarial review policy.
