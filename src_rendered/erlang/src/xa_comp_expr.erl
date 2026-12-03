@@ -8667,7 +8667,7 @@ xa_static_type_kind(Ty, Mod) ->
                                     true -> "raw-f64-struct";
                                     false -> case al_truthy(xa_raw_i64_struct_p(Ty, Mod)) of
                                         true -> "raw-i64-struct";
-                                        false -> case (al_truthy(xa_adt_type_p(Ty, Mod)) orelse is_number(xa_typ_struct_nf(Ty, Mod)) orelse ((al_len(Ty) >= 7) andalso (al_sub(Ty, 0, 7) =:= "struct:"))) of
+                                        false -> case (al_truthy(xa_adt_type_p(Ty, Mod)) orelse is_number(xa_typ_struct_nf(Ty, Mod))) of
                                             true -> "vec";
                                             false -> nil
                                         end

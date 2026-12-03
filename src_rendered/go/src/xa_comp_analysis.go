@@ -23069,12 +23069,12 @@ func xaO2FunsPureRawP(fname any, funs any, fncaps any, globs any, tfn any) any {
 }
 
 // Verifies an inferred argument type satisfies a callee parameter type without risking a runtime type trap.
-func xaO2TfTypMatchP(arg any, atyp any, pt any) any {
+func xaO2TfTypMatchP(arg any, atyp any, pt any, stypes any) any {
 	if ((pt == nil) || alEqual(pt, 0) || alEqual(pt, "bool")) {
 		return true
 	} else if alEqual(atyp, pt) {
 		return true
-	} else if (alEqual(pt, "vec") && alTruthy(xaTypIsStructP(atyp))) {
+	} else if (alEqual(pt, "vec") && alTruthy(xaTypIsStructP(atyp)) && (!(xaTypStypesRec(atyp, stypes) == nil))) {
 		return true
 	} else {
 		return (alEqual(pt, "list") && (alEqual(atyp, "pair") || (arg == nil)))
@@ -23413,7 +23413,7 @@ func xaO2TfArgsMatchP(args any, ptypes any, sfenv any, lex any, tenv any, tstate
 	} else if alEqual(pt, 1) {
 		return xaO2StrictFixnumP(a0, sfenv, lex, tenv, tstate, totalset, globs)
 	} else {
-		return xaO2TfTypMatchP(a0, xaTypInferVal(a0, tenv, tstate), pt)
+		return xaO2TfTypMatchP(a0, xaTypInferVal(a0, tenv, tstate), pt, nth(2, tstate))
 	}
 }()
 		if alTruthy(ok) {
@@ -31377,7 +31377,7 @@ func xaO2F64abiGprArgOkP(arg any, pt any, kenv any, tenv any, ftypes any, stypes
 	} else {
 		at := xaO2F64abiExprTyp(arg, tenv, ftypes, stypes, funs, fn)
 		if alEqual(pt, "vec") {
-			return alOr(alEqual(at, "vec"), func() any { return xaTypIsStructP(at) })
+			return alOr(alEqual(at, "vec"), func() any { return alAnd(xaTypIsStructP(at), func() any { return (!(xaTypStypesRec(at, stypes) == nil)) }) })
 		} else if alEqual(pt, "list") {
 			return (alEqual(at, "list") || alEqual(at, "pair") || (arg == nil) || (pairp(arg) && symbolp(alHead(arg)) && alEqual(alStr(alHead(arg)), "quote") && (nth(1, arg) == nil)))
 		} else {

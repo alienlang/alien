@@ -881,8 +881,12 @@
               (let* ((em i64 (and enc -8))
                      (fl i64 (load i64 (i64->ptr em) 16))
                      (eab i64 (load i64 (i64->ptr em) 8))
+                     ;; deferred to rt_w2p_fut_drain_dead (rt_w2p_msg_free) when freeing the payload must release
+                     ;; references: wire-codec SHARED_BINs/futures (bit 60), remote pending credit (61), or the
+                     ;; SHARED_BIN / future block references a task-value image holds (bit 58)
                      (need_w2p b1 (or (and (== (and (shr fl 62) 1) 0) (!= (and (shr fl 60) 1) 0))
-                                      (!= (and (shr fl 61) 1) 0))))
+                                      (!= (and (shr fl 61) 1) 0)
+                                      (!= (and (shr fl 58) 1) 0))))
                 (if (and need_w2p (!= tab 0))
                   (progn
                     (store i64 (i64->ptr blk) 0 (load i64 (i64->ptr tab) 16))
