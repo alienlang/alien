@@ -2412,16 +2412,16 @@
         (t ins)))))
 
 ;; O2 peephole rule folding dead lea overwrites and combining lea + mov-rm/lea displacements within i32.
-(def xa-peep-o2-fold-lea (prev ins op2 acc)
+(def xa-peep-o2-fold-lea (prev ins op2 acc next-ins)
   (if (fx= (nth 1 prev) (nth 1 ins))
     (cond
-      ((fx= op2 4) (xa-peep-o2-emit ins (cdr acc)))
+      ((fx= op2 4) (xa-peep-o2-emit ins (cdr acc) next-ins))
       ((and (fx= op2 1) (not (fx= (nth 2 ins) (nth 1 ins))))
-       (xa-peep-o2-emit ins (cdr acc)))
+       (xa-peep-o2-emit ins (cdr acc) next-ins))
       ((and (or (fx= op2 2) (fx= op2 14)) (fx= (nth 1 prev) (nth 2 ins)))
        (let ((sum (+ (nth 3 prev) (nth 3 ins))))
          (if (xa-i32-fits sum)
-           (xa-peep-o2-emit (list op2 (nth 1 ins) (nth 2 prev) sum) (cdr acc))
+           (xa-peep-o2-emit (list op2 (nth 1 ins) (nth 2 prev) sum) (cdr acc) next-ins)
            (cons ins acc))))
       (t (cons ins acc)))
     (cons ins acc)))
@@ -2429,40 +2429,60 @@
 ;; Test whether an instruction writes a register or imposes a barrier to cross-instruction peephole copy tracking.
 (def xa-peep-op-modifies-reg-p (ins reg)
   (let ((op (car ins)))
-    (cond
-      ((or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8)
-         (fx= op 9) (fx= op 18) (fx= op 19) (fx= op 21) (fx= op 50)
-         (fx= op 60) (fx= op 62) (fx= op 63))
-       t)
-      ((or (fx= op 1) (fx= op 2) (fx= op 4) (fx= op 14) (fx= op 16)
-         (fx= op 38) (fx= op 40) (fx= op 42) (fx= op 44) (fx= op 70)
-         (fx= op 80) (fx= op 94) (fx= op 11) (fx= op 12) (fx= op 23)
-         (fx= op 24) (fx= op 25) (fx= op 26) (fx= op 27) (fx= op 31)
-         (fx= op 32) (fx= op 33) (fx= op 34) (fx= op 35) (fx= op 36))
+    (case op
+      ((3 10 13 17 22 28 39 41 43 45 71 75 136 142 144 150
+        79 81 82 83 85 86 87 88 89 90 91 92 94 95 96 97 98 99 100 101 102
+        105 106 107 108 109 110 111 112 113 114 115 116 117 118 119
+        121 122 123 124 125 126 127 128 129 130 131 133 134)
+       nil)
+      ((1 2 4 11 12 14 15 16 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44
+        56 57 58 61 62 67 69 70 77 78 80 84 93 120 132 135 137 138 139 141 143 145 148)
        (fx= (nth 1 ins) reg))
-      (t nil))))
+      ((76 140)
+       (fx= (nth 2 ins) reg))
+      (t t))))
+
+;; Test whether a lookahead instruction is statically proven to clobber or not read EFLAGS.
+(def xa-peep-eflags-safe-next-p (ins)
+  (if (null (pairp ins))
+    nil
+    (let ((op (car ins)))
+      (case op
+        ((1 2 3 4 7 8 9 10 11 12 13 16 17 21 22 23 24 25 26 27 28 31 32 33 59 60)
+         t)
+        (else nil)))))
+
+;; Scan lookahead instruction stream skipping nops and align directives to find the next real instruction.
+(def xa-peep-next-real-ins (xs)
+  (cond
+    ((null xs) nil)
+    ((xa-peep-nop-p (car xs)) (xa-peep-next-real-ins (cdr xs)))
+    ((let ((op (car (car xs))))
+       (or (fx= op 50) (fx= op 51)))
+     (xa-peep-next-real-ins (cdr xs)))
+    (t (car xs))))
 
 ;; Process mov-rr against immediate previous instruction in O2 peephole pass.
-(def xa-peep-o2-emit-mov (prev ins acc)
+(def xa-peep-o2-emit-mov (prev ins acc next-ins)
   (let ((op1 (car prev)))
     (cond
-      ((fx= op1 1) (xa-peep-o2-fold-movmov prev ins acc))
-      ((fx= op1 14) (xa-peep-o2-fold-lea prev ins 1 acc))
+      ((fx= op1 1) (xa-peep-o2-fold-movmov prev ins acc next-ins))
+      ((fx= op1 14) (xa-peep-o2-fold-lea prev ins 1 acc next-ins))
       ((and (fx= op1 4) (fx= (nth 1 prev) (nth 1 ins)) (not (fx= (nth 2 ins) (nth 1 ins))))
-       (xa-peep-o2-emit ins (cdr acc)))
+       (xa-peep-o2-emit ins (cdr acc) next-ins))
       ((and (fx= op1 2) (fx= (nth 2 prev) 5) (fx= (nth 1 prev) (nth 1 ins)) (not (fx= (nth 2 ins) (nth 1 ins))))
-       (xa-peep-o2-emit ins (cdr acc)))
+       (xa-peep-o2-emit ins (cdr acc) next-ins))
       (t (cons ins acc)))))
 
 ;; Primary O2 streaming peephole emitter adding label branch-fallthrough elimination, base forwarding, and lea folding.
-(def xa-peep-o2-emit (ins acc)
+(def xa-peep-o2-emit (ins acc next-ins)
   (if (null acc)
     (cons ins acc)
     (let* ((prev (car acc))
            (op1 (car prev))
            (op2 (car ins)))
       (case op2
-        (0 (xa-peep-o2-emit-lbl ins acc))
+        (0 (xa-peep-o2-emit-lbl ins acc next-ins))
         (1
          (cond
            ((fx= (nth 1 ins) (nth 2 ins)) acc)
@@ -2477,17 +2497,17 @@
                        (null (xa-peep-op-modifies-reg-p prev rA))
                        (null (xa-peep-op-modifies-reg-p prev rB)))
                 acc
-                (xa-peep-o2-emit-mov prev ins acc))))
-           (t (xa-peep-o2-emit-mov prev ins acc))))
+                (xa-peep-o2-emit-mov prev ins acc next-ins))))
+           (t (xa-peep-o2-emit-mov prev ins acc next-ins))))
         (2
          (cond
            ((fx= op1 1)
             (if (and (fx= (nth 1 prev) (nth 1 ins)) (fx= (nth 1 prev) (nth 2 ins)))
-              (xa-peep-o2-emit (list 2 (nth 1 ins) (nth 2 prev) (nth 3 ins)) (cdr acc))
-              (xa-peep-o2-emit-copy3 prev ins acc)))
-           ((fx= op1 14) (xa-peep-o2-fold-lea prev ins 2 acc))
+              (xa-peep-o2-emit (list 2 (nth 1 ins) (nth 2 prev) (nth 3 ins)) (cdr acc) next-ins)
+              (xa-peep-o2-emit-copy3 prev ins acc next-ins)))
+           ((fx= op1 14) (xa-peep-o2-fold-lea prev ins 2 acc next-ins))
            ((and (fx= op1 3) (fx= (nth 1 prev) 5) (fx= (nth 2 ins) 5) (fx= (nth 2 prev) (nth 3 ins)))
-            (xa-peep-o2-fold-storeload (nth 3 prev) (nth 1 ins) acc))
+            (xa-peep-o2-fold-storeload (nth 3 prev) (nth 1 ins) acc next-ins))
            ((and (fx= op1 2)
               (fx= (nth 1 prev) (nth 1 ins))
               (fx= (nth 2 prev) (nth 2 ins))
@@ -2505,73 +2525,77 @@
               (not (fx= (nth 1 prev) 5)))
             acc)
            ((and (fx= op1 3) (fx= (nth 1 prev) 5) (fx= (nth 1 ins) 5) (fx= (nth 2 prev) (nth 2 ins)))
-            (xa-peep-o2-emit ins (cdr acc)))
+            (xa-peep-o2-emit ins (cdr acc) next-ins))
            (t (cons ins acc))))
         (4
          (cond
-           ((fx= op1 14) (xa-peep-o2-fold-lea prev ins 4 acc))
+           ((fx= op1 14) (xa-peep-o2-fold-lea prev ins 4 acc next-ins))
            ((and (fx= op1 4) (fx= (nth 1 prev) (nth 1 ins)))
-            (xa-peep-o2-emit ins (cdr acc)))
+            (xa-peep-o2-emit ins (cdr acc) next-ins))
            ((fx= op1 1)
             (if (fx= (nth 1 prev) (nth 1 ins))
-              (xa-peep-o2-emit ins (cdr acc))
-              (xa-peep-o2-emit-copy3 prev ins acc)))
+              (xa-peep-o2-emit ins (cdr acc) next-ins)
+              (xa-peep-o2-emit-copy3 prev ins acc next-ins)))
            ((and (fx= op1 2) (fx= (nth 2 prev) 5) (fx= (nth 1 prev) (nth 1 ins)))
-            (xa-peep-o2-emit ins (cdr acc)))
+            (xa-peep-o2-emit ins (cdr acc) next-ins))
            (t (cons ins acc))))
         (11
           (cond
-            ((equal (nth 2 ins) 0) acc)
-            ((and (fx= op1 11) (fx= (nth 1 prev) (nth 1 ins)))
+            ((and (equal (nth 2 ins) 0) (xa-peep-eflags-safe-next-p next-ins)) acc)
+            ((and (fx= op1 11) (fx= (nth 1 prev) (nth 1 ins)) (xa-peep-eflags-safe-next-p next-ins))
              (let ((sum (+ (nth 2 prev) (nth 2 ins))))
                (cond
                  ((equal sum 0) (cdr acc))
-                 ((xa-i32-fits sum) (xa-peep-o2-emit (list 11 (nth 1 ins) sum) (cdr acc)))
+                 ((xa-i32-fits sum) (xa-peep-o2-emit (list 11 (nth 1 ins) sum) (cdr acc) next-ins))
                  (t (cons ins acc)))))
             (t (cons ins acc))))
         (12
           (cond
-            ((equal (nth 2 ins) 0) acc)
-            ((and (fx= op1 12) (fx= (nth 1 prev) (nth 1 ins)))
+            ((and (equal (nth 2 ins) 0) (xa-peep-eflags-safe-next-p next-ins)) acc)
+            ((and (fx= op1 12) (fx= (nth 1 prev) (nth 1 ins)) (xa-peep-eflags-safe-next-p next-ins))
              (let ((sum (+ (nth 2 prev) (nth 2 ins))))
                (cond
                  ((equal sum 0) (cdr acc))
-                 ((xa-i32-fits sum) (xa-peep-o2-emit (list 12 (nth 1 ins) sum) (cdr acc)))
+                 ((xa-i32-fits sum) (xa-peep-o2-emit (list 12 (nth 1 ins) sum) (cdr acc) next-ins))
                  (t (cons ins acc)))))
             (t (cons ins acc))))
         (14
          (cond
            ((fx= op1 1)
             (if (and (fx= (nth 1 prev) (nth 1 ins)) (fx= (nth 1 prev) (nth 2 ins)))
-              (xa-peep-o2-emit (list 14 (nth 1 ins) (nth 2 prev) (nth 3 ins)) (cdr acc))
-              (xa-peep-o2-emit-copy3 prev ins acc)))
-           ((fx= op1 14) (xa-peep-o2-fold-lea prev ins 14 acc))
+              (xa-peep-o2-emit (list 14 (nth 1 ins) (nth 2 prev) (nth 3 ins)) (cdr acc) next-ins)
+              (xa-peep-o2-emit-copy3 prev ins acc next-ins)))
+           ((fx= op1 14) (xa-peep-o2-fold-lea prev ins 14 acc next-ins))
            (t (cons ins acc))))
         (16
-         (if (fx= op1 1) (xa-peep-o2-emit-copy3 prev ins acc) (cons ins acc)))
+         (if (fx= op1 1) (xa-peep-o2-emit-copy3 prev ins acc next-ins) (cons ins acc)))
         (19
-         (if (fx= op1 18) (xa-peep-o2-fold-pp (nth 1 prev) (nth 1 ins) (cdr acc)) (cons ins acc)))
+         (if (fx= op1 18) (xa-peep-o2-fold-pp (nth 1 prev) (nth 1 ins) (cdr acc) next-ins) (cons ins acc)))
         (31
          (if (and (fx= op1 31) (fx= (nth 1 prev) (nth 1 ins)))
            (let ((k (fxand (nth 2 prev) (nth 2 ins))))
-             (xa-peep-o2-emit (list 31 (nth 1 ins) k) (cdr acc)))
+             (xa-peep-o2-emit (list 31 (nth 1 ins) k) (cdr acc) next-ins))
            (cons ins acc)))
         (34
           (cond
             ((equal (nth 2 ins) 0) acc)
             ((and (fx= op1 34) (fx= (nth 1 prev) (nth 1 ins)))
-             (let ((sum (+ (nth 2 prev) (nth 2 ins))))
-               (if (< sum 64)
-                 (xa-peep-o2-emit (list 34 (nth 1 ins) sum) (cdr acc))
+             (let* ((k1 (nth 2 prev))
+                    (k2 (nth 2 ins))
+                    (sum (+ k1 k2)))
+               (if (and (> k1 0) (< k1 64) (> k2 0) (< k2 64) (< sum 64))
+                 (xa-peep-o2-emit (list 34 (nth 1 ins) sum) (cdr acc) next-ins)
                  (cons ins acc))))
             (t (cons ins acc))))
         (36
           (cond
             ((equal (nth 2 ins) 0) acc)
             ((and (fx= op1 36) (fx= (nth 1 prev) (nth 1 ins)))
-             (let ((sum (+ (nth 2 prev) (nth 2 ins))))
-               (if (< sum 64)
-                 (xa-peep-o2-emit (list 36 (nth 1 ins) sum) (cdr acc))
+             (let* ((k1 (nth 2 prev))
+                    (k2 (nth 2 ins))
+                    (sum (+ k1 k2)))
+               (if (and (> k1 0) (< k1 64) (> k2 0) (< k2 64) (< sum 64))
+                 (xa-peep-o2-emit (list 36 (nth 1 ins) sum) (cdr acc) next-ins)
                  (cons ins acc))))
             (t (cons ins acc))))
         ((32 33 35)
@@ -2594,15 +2618,15 @@
         (else (cons ins acc))))))
 
 ;; Drop redundant jumps/conditional branches immediately preceding their target label (even across align16).
-(def xa-peep-o2-emit-lbl (ins acc)
+(def xa-peep-o2-emit-lbl (ins acc next-ins)
   (let* ((lbl (nth 1 ins))
          (prev (car acc)))
     (cond
-      ((xa-o2-branch-to-p prev lbl) (xa-peep-o2-emit ins (cdr acc)))
+      ((xa-o2-branch-to-p prev lbl) (xa-peep-o2-emit ins (cdr acc) next-ins))
       ((and (fx= (car prev) 51)
          (not (null (cdr acc)))
          (xa-o2-branch-to-p (car (cdr acc)) lbl))
-       (xa-peep-o2-emit ins (cons prev (cdr (cdr acc)))))
+       (xa-peep-o2-emit ins (cons prev (cdr (cdr acc))) next-ins))
       (t (cons ins acc)))))
 
 ;; Identify single-destination producer ops (mov/lea/mov-rrip) eligible for O2 3-instruction copy retargeting.
@@ -2617,7 +2641,7 @@
       (list op2a rC (nth 2 prev2)))))
 
 ;; O2 3-instruction window collapsing prod rB; mov rC, rB; kill rB directly into prod rC.
-(def xa-peep-o2-emit-copy3 (prev ins acc)
+(def xa-peep-o2-emit-copy3 (prev ins acc next-ins)
   (if (and (not (null (cdr acc))) (fx= (car prev) 1))
     (let* ((prev2 (car (cdr acc)))
            (op2a (car prev2)))
@@ -2627,13 +2651,13 @@
             (xa-o2-overwrites-reg-p ins (nth 1 prev2)))
         (let ((rC (nth 1 prev)))
           (if (and (fx= op2a 1) (fx= rC (nth 2 prev2)))
-            (xa-peep-o2-emit ins (cdr (cdr acc)))
-            (xa-peep-o2-emit ins (cons (xa-peep-o2-copy3-rewrite prev2 rC) (cdr (cdr acc))))))
+            (xa-peep-o2-emit ins (cdr (cdr acc)) next-ins)
+            (xa-peep-o2-emit ins (cons (xa-peep-o2-copy3-rewrite prev2 rC) (cdr (cdr acc))) next-ins)))
         (cons ins acc)))
     (cons ins acc)))
 
 ;; O2 peephole rule canceling redundant/inverse mov-rr pairs or delegating to 3-instruction copy folding.
-(def xa-peep-o2-fold-movmov (prev ins acc)
+(def xa-peep-o2-fold-movmov (prev ins acc next-ins)
   (let ((p1 (nth 1 prev))
         (p2 (nth 2 prev))
         (i1 (nth 1 ins))
@@ -2643,17 +2667,17 @@
       ((fx= p1 i1)
        (cond
          ((fx= p2 i2) acc)
-         ((not (fx= i2 i1)) (xa-peep-o2-emit ins (cdr acc)))
+         ((not (fx= i2 i1)) (xa-peep-o2-emit ins (cdr acc) next-ins))
          (t (cons ins acc))))
-      (t (xa-peep-o2-emit-copy3 prev ins acc)))))
+      (t (xa-peep-o2-emit-copy3 prev ins acc next-ins)))))
 
 ;; Fold push src; pop dst into nothing or mov-rr dst, src during O2 peephole.
-(def xa-peep-o2-fold-pp (src dst acc)
-  (if (fx= src dst) acc (xa-peep-o2-emit (list 1 dst src) acc)))
+(def xa-peep-o2-fold-pp (src dst acc next-ins)
+  (if (fx= src dst) acc (xa-peep-o2-emit (list 1 dst src) acc next-ins)))
 
 ;; Forward a stored rbp stack value directly into a subsequent reload during O2 peephole.
-(def xa-peep-o2-fold-storeload (sreg dreg acc)
-  (if (fx= sreg dreg) acc (xa-peep-o2-emit (list 1 dreg sreg) acc)))
+(def xa-peep-o2-fold-storeload (sreg dreg acc next-ins)
+  (if (fx= sreg dreg) acc (xa-peep-o2-emit (list 1 dreg sreg) acc next-ins)))
 
 ;; Canonicalize zero-offset (lea-rm dst src 0) into (mov-rr dst src) so O2 copy folds apply.
 (def xa-peep-o2-norm-lea (ins)
@@ -2668,15 +2692,16 @@
     (let* ((orig (car xs))
            (i0 (xa-peep-o2-norm-lea orig))
            (r1 (cdr xs))
+           (next-ins (xa-peep-next-real-ins r1))
            (op0 (car i0)))
       (cond
         (dead
          (cond
            ((fx= op0 0)
-            (let ((a1 (xa-peep-o2-emit i0 acc)))
+            (let ((a1 (xa-peep-o2-emit i0 acc next-ins)))
               (xa-peep-o2-loop r1 a1 ftbl nil (or chg (not (and (eq i0 orig) (pairp a1) (eq (car a1) orig) (eq (cdr a1) acc)))))))
            ((xa-o2-pseudo-p op0)
-            (let ((a1 (xa-peep-o2-emit i0 acc)))
+            (let ((a1 (xa-peep-o2-emit i0 acc next-ins)))
               (xa-peep-o2-loop r1 a1 ftbl t (or chg (not (and (eq i0 orig) (pairp a1) (eq (car a1) orig) (eq (cdr a1) acc)))))))
            (t (xa-peep-o2-loop r1 acc ftbl t t))))
         ((xa-peep-nop-p i0) (xa-peep-o2-loop r1 acc ftbl nil t))
@@ -2685,7 +2710,7 @@
                       (xa-o2-thread-inst i0 ftbl)
                       i0))
                 (top (car ti))
-                (a1 (xa-peep-o2-emit ti acc))
+                (a1 (xa-peep-o2-emit ti acc next-ins))
                 (nchg (or chg (not (and (eq ti orig) (pairp a1) (eq (car a1) orig) (eq (cdr a1) acc))))))
            (xa-peep-o2-loop r1 a1 ftbl (xa-o2-term-p top) nchg)))))))
 
@@ -142718,7 +142743,9 @@
     ((numberp expr) t)
     ((stringp expr) t)
     ((symbolp expr)
-     (null (xa-avl-get (str expr) (xa-fnctx-xfcmut ctx))))
+     (let ((sname (str expr)))
+       (and (null (xa-avl-get sname (xa-fnctx-xfcmut ctx)))
+            (null (xa-avl-get sname (xa-fnctx-xfcboxed ctx))))))
     ((and (pairp expr) (symbolp (car expr)) (equal (str (car expr)) "quote")) t)
     (t nil)))
 
@@ -142752,7 +142779,7 @@
 (def xa-cg-pair-args-alu (e1 e2 ctx mod)
   (cond
     ((xa-atom-in-p e2 ctx)
-     (if (xa-atom-p e1)
+     (if (xa-atom-in-p e1 ctx)
        (->> mod
          (xa-emit-atom-into e1 0 ctx)
          (xa-emit-atom-into e2 6 ctx)

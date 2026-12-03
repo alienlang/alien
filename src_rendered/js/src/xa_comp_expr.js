@@ -542,7 +542,8 @@ function xaCgAtomPureP(expr, ctx) {
   } else if (stringp(expr)) {
     return true;
   } else if (symbolp(expr)) {
-    return al_bool((xaAvlGet(String(expr), xaFnctxXfcmut(ctx)) === null));
+    const sname = String(expr);
+    return (al_bool((xaAvlGet(sname, xaFnctxXfcmut(ctx)) === null)) && al_bool((xaAvlGet(sname, xaFnctxXfcboxed(ctx)) === null)));
   } else if ((pairp(expr) && symbolp(head(expr)) && al_equal(String(head(expr)), "quote"))) {
     return true;
   } else {
@@ -578,7 +579,7 @@ function xaCgPairArgs(e1, e2, ctx, mod) {
 /** Evaluate a two-argument pair directly into rax (0) and rsi (6) for binary ALU operations without mov-rr 0 7 trampolines. */
 function xaCgPairArgsAlu(e1, e2, ctx, mod) {
   if (al_truthy(xaAtomInP(e2, ctx))) {
-    if (al_truthy(xaAtomP(e1))) {
+    if (al_truthy(xaAtomInP(e1, ctx))) {
       const __th_1 = mod;
       const __th_2 = xaEmitAtomInto(e1, 0n, ctx, __th_1);
       const __th_3 = xaEmitAtomInto(e2, 6n, ctx, __th_2);

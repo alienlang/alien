@@ -448,7 +448,8 @@ xa_cg_atom_pure_p(Expr, Ctx) ->
             false -> case is_list(Expr) of
                 true -> true;
                 false -> case is_atom(Expr) of
-                    true -> al_null(xa_avl_get(al_str(Expr), xa_fnctx_xfcmut(Ctx)));
+                    true -> Sname = al_str(Expr),
+                    (al_null(xa_avl_get(Sname, xa_fnctx_xfcmut(Ctx))) andalso al_null(xa_avl_get(Sname, xa_fnctx_xfcboxed(Ctx))));
                     false -> case ((is_list(Expr) andalso Expr =/= []) andalso is_atom(al_car(Expr)) andalso (al_str(al_car(Expr)) =:= "quote")) of
                         true -> true;
                         false -> nil
@@ -485,7 +486,7 @@ xa_cg_pair_args(E1, E2, Ctx, Mod) ->
 %% Evaluate a two-argument pair directly into rax (0) and rsi (6) for binary ALU operations without mov-rr 0 7 trampolines.
 xa_cg_pair_args_alu(E1, E2, Ctx, Mod) ->
     case al_truthy(xa_atom_in_p(E2, Ctx)) of
-        true -> case al_truthy(xa_atom_p(E1)) of
+        true -> case al_truthy(xa_atom_in_p(E1, Ctx)) of
             true ->
                 _Th1 = Mod,
                 _Th2 = xa_emit_atom_into(E1, 0, Ctx, _Th1),

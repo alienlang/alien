@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 464 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 468 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -3240,16 +3240,16 @@ def xa_o2_thread_inst(ins, ftbl):
             return ins
 
 # O2 peephole rule folding dead lea overwrites and combining lea + mov-rm/lea displacements within i32.
-def xa_peep_o2_fold_lea(prev, ins, op2, acc):
+def xa_peep_o2_fold_lea(prev, ins, op2, acc, next_ins):
     if al_num_eq(nth(1, prev), nth(1, ins)):
         if al_num_eq(op2, 4):
-            return xa_peep_o2_emit(ins, tail(acc))
+            return xa_peep_o2_emit(ins, tail(acc), next_ins)
         elif (al_num_eq(op2, 1) and (not al_num_eq(nth(2, ins), nth(1, ins)))):
-            return xa_peep_o2_emit(ins, tail(acc))
+            return xa_peep_o2_emit(ins, tail(acc), next_ins)
         elif ((al_num_eq(op2, 2) or al_num_eq(op2, 14)) and al_num_eq(nth(1, prev), nth(2, ins))):
             sum_2 = (nth(3, prev) + nth(3, ins))
             if al_truthy(xa_i32_fits(sum_2)):
-                return xa_peep_o2_emit([op2, nth(1, ins), nth(2, prev), sum_2], tail(acc))
+                return xa_peep_o2_emit([op2, nth(1, ins), nth(2, prev), sum_2], tail(acc), next_ins)
             else:
                 return cons(ins, acc)
         else:
@@ -3257,8 +3257,58 @@ def xa_peep_o2_fold_lea(prev, ins, op2, acc):
     else:
         return cons(ins, acc)
 
+# Test whether an instruction writes a register or imposes a barrier to cross-instruction peephole copy tracking.
+def xa_peep_op_modifies_reg_p(ins, reg):
+    op = head(ins)
+    __xar_case_k = op
+    if al_equal(__xar_case_k, 3) or al_equal(__xar_case_k, 10) or al_equal(__xar_case_k, 13) or al_equal(__xar_case_k, 17) or al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 39) or al_equal(__xar_case_k, 41) or al_equal(__xar_case_k, 43) or al_equal(__xar_case_k, 45) or al_equal(__xar_case_k, 71) or al_equal(__xar_case_k, 75) or al_equal(__xar_case_k, 136) or al_equal(__xar_case_k, 142) or al_equal(__xar_case_k, 144) or al_equal(__xar_case_k, 150) or al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 81) or al_equal(__xar_case_k, 82) or al_equal(__xar_case_k, 83) or al_equal(__xar_case_k, 85) or al_equal(__xar_case_k, 86) or al_equal(__xar_case_k, 87) or al_equal(__xar_case_k, 88) or al_equal(__xar_case_k, 89) or al_equal(__xar_case_k, 90) or al_equal(__xar_case_k, 91) or al_equal(__xar_case_k, 92) or al_equal(__xar_case_k, 94) or al_equal(__xar_case_k, 95) or al_equal(__xar_case_k, 96) or al_equal(__xar_case_k, 97) or al_equal(__xar_case_k, 98) or al_equal(__xar_case_k, 99) or al_equal(__xar_case_k, 100) or al_equal(__xar_case_k, 101) or al_equal(__xar_case_k, 102) or al_equal(__xar_case_k, 105) or al_equal(__xar_case_k, 106) or al_equal(__xar_case_k, 107) or al_equal(__xar_case_k, 108) or al_equal(__xar_case_k, 109) or al_equal(__xar_case_k, 110) or al_equal(__xar_case_k, 111) or al_equal(__xar_case_k, 112) or al_equal(__xar_case_k, 113) or al_equal(__xar_case_k, 114) or al_equal(__xar_case_k, 115) or al_equal(__xar_case_k, 116) or al_equal(__xar_case_k, 117) or al_equal(__xar_case_k, 118) or al_equal(__xar_case_k, 119) or al_equal(__xar_case_k, 121) or al_equal(__xar_case_k, 122) or al_equal(__xar_case_k, 123) or al_equal(__xar_case_k, 124) or al_equal(__xar_case_k, 125) or al_equal(__xar_case_k, 126) or al_equal(__xar_case_k, 127) or al_equal(__xar_case_k, 128) or al_equal(__xar_case_k, 129) or al_equal(__xar_case_k, 130) or al_equal(__xar_case_k, 131) or al_equal(__xar_case_k, 133) or al_equal(__xar_case_k, 134):
+        return None
+    elif al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 57) or al_equal(__xar_case_k, 58) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 67) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 70) or al_equal(__xar_case_k, 77) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 84) or al_equal(__xar_case_k, 93) or al_equal(__xar_case_k, 120) or al_equal(__xar_case_k, 132) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 137) or al_equal(__xar_case_k, 138) or al_equal(__xar_case_k, 139) or al_equal(__xar_case_k, 141) or al_equal(__xar_case_k, 143) or al_equal(__xar_case_k, 145) or al_equal(__xar_case_k, 148):
+        return al_bool(al_num_eq(nth(1, ins), reg))
+    elif al_equal(__xar_case_k, 76) or al_equal(__xar_case_k, 140):
+        return al_bool(al_num_eq(nth(2, ins), reg))
+    else:
+        return True
+
+# Test whether a lookahead instruction is statically proven to clobber or not read EFLAGS.
+def xa_peep_eflags_safe_next_p(ins):
+    if (pairp(ins) is None):
+        return None
+    else:
+        op = head(ins)
+        __xar_case_k = op
+        if al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 3) or al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 8) or al_equal(__xar_case_k, 9) or al_equal(__xar_case_k, 10) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 13) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 17) or al_equal(__xar_case_k, 21) or al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 59) or al_equal(__xar_case_k, 60):
+            return True
+        else:
+            return None
+
+# Scan lookahead instruction stream skipping nops and align directives to find the next real instruction.
+def xa_peep_next_real_ins(xs):
+    if (xs is None):
+        return None
+    elif al_truthy(xa_peep_nop_p(head(xs))):
+        return xa_peep_next_real_ins(tail(xs))
+    elif al_truthy((lambda op: (al_bool(al_num_eq(op, 50)) or al_bool(al_num_eq(op, 51))))(head(head(xs)))):
+        return xa_peep_next_real_ins(tail(xs))
+    else:
+        return head(xs)
+
+# Process mov-rr against immediate previous instruction in O2 peephole pass.
+def xa_peep_o2_emit_mov(prev, ins, acc, next_ins):
+    op1 = head(prev)
+    if al_num_eq(op1, 1):
+        return xa_peep_o2_fold_movmov(prev, ins, acc, next_ins)
+    elif al_num_eq(op1, 14):
+        return xa_peep_o2_fold_lea(prev, ins, 1, acc, next_ins)
+    elif (al_num_eq(op1, 4) and al_num_eq(nth(1, prev), nth(1, ins)) and (not al_num_eq(nth(2, ins), nth(1, ins)))):
+        return xa_peep_o2_emit(ins, tail(acc), next_ins)
+    elif (al_num_eq(op1, 2) and al_num_eq(nth(2, prev), 5) and al_num_eq(nth(1, prev), nth(1, ins)) and (not al_num_eq(nth(2, ins), nth(1, ins)))):
+        return xa_peep_o2_emit(ins, tail(acc), next_ins)
+    else:
+        return cons(ins, acc)
+
 # Primary O2 streaming peephole emitter adding label branch-fallthrough elimination, base forwarding, and lea folding.
-def xa_peep_o2_emit(ins, acc):
+def xa_peep_o2_emit(ins, acc, next_ins):
     if (acc is None):
         return cons(ins, acc)
     else:
@@ -3267,28 +3317,32 @@ def xa_peep_o2_emit(ins, acc):
         op2 = head(ins)
         __xar_case_k = op2
         if al_equal(__xar_case_k, 0):
-            return xa_peep_o2_emit_lbl(ins, acc)
+            return xa_peep_o2_emit_lbl(ins, acc, next_ins)
         elif al_equal(__xar_case_k, 1):
-            if al_num_eq(op1, 1):
-                return xa_peep_o2_fold_movmov(prev, ins, acc)
-            elif al_num_eq(op1, 14):
-                return xa_peep_o2_fold_lea(prev, ins, 1, acc)
-            elif (al_num_eq(op1, 4) and al_num_eq(nth(1, prev), nth(1, ins)) and (not al_num_eq(nth(2, ins), nth(1, ins)))):
-                return xa_peep_o2_emit(ins, tail(acc))
-            elif (al_num_eq(op1, 2) and al_num_eq(nth(2, prev), 5) and al_num_eq(nth(1, prev), nth(1, ins)) and (not al_num_eq(nth(2, ins), nth(1, ins)))):
-                return xa_peep_o2_emit(ins, tail(acc))
+            if al_num_eq(nth(1, ins), nth(2, ins)):
+                return acc
+            elif ((not (tail(acc) is None)) and al_num_eq(head(head(tail(acc))), 1)):
+                prev2 = head(tail(acc))
+                ra = nth(1, prev2)
+                rb = nth(2, prev2)
+                i1 = nth(1, ins)
+                i2 = nth(2, ins)
+                if (((al_num_eq(i1, rb) and al_num_eq(i2, ra)) or (al_num_eq(i1, ra) and al_num_eq(i2, rb))) and (xa_peep_op_modifies_reg_p(prev, ra) is None) and (xa_peep_op_modifies_reg_p(prev, rb) is None)):
+                    return acc
+                else:
+                    return xa_peep_o2_emit_mov(prev, ins, acc, next_ins)
             else:
-                return cons(ins, acc)
+                return xa_peep_o2_emit_mov(prev, ins, acc, next_ins)
         elif al_equal(__xar_case_k, 2):
             if al_num_eq(op1, 1):
                 if (al_num_eq(nth(1, prev), nth(1, ins)) and al_num_eq(nth(1, prev), nth(2, ins))):
-                    return xa_peep_o2_emit([2, nth(1, ins), nth(2, prev), nth(3, ins)], tail(acc))
+                    return xa_peep_o2_emit([2, nth(1, ins), nth(2, prev), nth(3, ins)], tail(acc), next_ins)
                 else:
-                    return xa_peep_o2_emit_copy3(prev, ins, acc)
+                    return xa_peep_o2_emit_copy3(prev, ins, acc, next_ins)
             elif al_num_eq(op1, 14):
-                return xa_peep_o2_fold_lea(prev, ins, 2, acc)
+                return xa_peep_o2_fold_lea(prev, ins, 2, acc, next_ins)
             elif (al_num_eq(op1, 3) and al_num_eq(nth(1, prev), 5) and al_num_eq(nth(2, ins), 5) and al_num_eq(nth(2, prev), nth(3, ins))):
-                return xa_peep_o2_fold_storeload(nth(3, prev), nth(1, ins), acc)
+                return xa_peep_o2_fold_storeload(nth(3, prev), nth(1, ins), acc, next_ins)
             elif (al_num_eq(op1, 2) and al_num_eq(nth(1, prev), nth(1, ins)) and al_num_eq(nth(2, prev), nth(2, ins)) and al_num_eq(nth(3, prev), nth(3, ins)) and (not al_num_eq(nth(1, prev), nth(2, prev)))):
                 return acc
             else:
@@ -3297,41 +3351,104 @@ def xa_peep_o2_emit(ins, acc):
             if (al_num_eq(op1, 2) and al_num_eq(nth(2, prev), 5) and al_num_eq(nth(1, ins), 5) and al_num_eq(nth(1, prev), nth(3, ins)) and al_num_eq(nth(3, prev), nth(2, ins)) and (not al_num_eq(nth(1, prev), 5))):
                 return acc
             elif (al_num_eq(op1, 3) and al_num_eq(nth(1, prev), 5) and al_num_eq(nth(1, ins), 5) and al_num_eq(nth(2, prev), nth(2, ins))):
-                return xa_peep_o2_emit(ins, tail(acc))
+                return xa_peep_o2_emit(ins, tail(acc), next_ins)
             else:
                 return cons(ins, acc)
         elif al_equal(__xar_case_k, 4):
             if al_num_eq(op1, 14):
-                return xa_peep_o2_fold_lea(prev, ins, 4, acc)
+                return xa_peep_o2_fold_lea(prev, ins, 4, acc, next_ins)
             elif (al_num_eq(op1, 4) and al_num_eq(nth(1, prev), nth(1, ins))):
-                return xa_peep_o2_emit(ins, tail(acc))
+                return xa_peep_o2_emit(ins, tail(acc), next_ins)
             elif al_num_eq(op1, 1):
                 if al_num_eq(nth(1, prev), nth(1, ins)):
-                    return xa_peep_o2_emit(ins, tail(acc))
+                    return xa_peep_o2_emit(ins, tail(acc), next_ins)
                 else:
-                    return xa_peep_o2_emit_copy3(prev, ins, acc)
+                    return xa_peep_o2_emit_copy3(prev, ins, acc, next_ins)
             elif (al_num_eq(op1, 2) and al_num_eq(nth(2, prev), 5) and al_num_eq(nth(1, prev), nth(1, ins))):
-                return xa_peep_o2_emit(ins, tail(acc))
+                return xa_peep_o2_emit(ins, tail(acc), next_ins)
+            else:
+                return cons(ins, acc)
+        elif al_equal(__xar_case_k, 11):
+            if (al_equal(nth(2, ins), 0) and al_truthy(xa_peep_eflags_safe_next_p(next_ins))):
+                return acc
+            elif (al_num_eq(op1, 11) and al_num_eq(nth(1, prev), nth(1, ins)) and al_truthy(xa_peep_eflags_safe_next_p(next_ins))):
+                sum_2 = (nth(2, prev) + nth(2, ins))
+                if al_equal(sum_2, 0):
+                    return tail(acc)
+                elif al_truthy(xa_i32_fits(sum_2)):
+                    return xa_peep_o2_emit([11, nth(1, ins), sum_2], tail(acc), next_ins)
+                else:
+                    return cons(ins, acc)
+            else:
+                return cons(ins, acc)
+        elif al_equal(__xar_case_k, 12):
+            if (al_equal(nth(2, ins), 0) and al_truthy(xa_peep_eflags_safe_next_p(next_ins))):
+                return acc
+            elif (al_num_eq(op1, 12) and al_num_eq(nth(1, prev), nth(1, ins)) and al_truthy(xa_peep_eflags_safe_next_p(next_ins))):
+                sum_2 = (nth(2, prev) + nth(2, ins))
+                if al_equal(sum_2, 0):
+                    return tail(acc)
+                elif al_truthy(xa_i32_fits(sum_2)):
+                    return xa_peep_o2_emit([12, nth(1, ins), sum_2], tail(acc), next_ins)
+                else:
+                    return cons(ins, acc)
             else:
                 return cons(ins, acc)
         elif al_equal(__xar_case_k, 14):
             if al_num_eq(op1, 1):
                 if (al_num_eq(nth(1, prev), nth(1, ins)) and al_num_eq(nth(1, prev), nth(2, ins))):
-                    return xa_peep_o2_emit([14, nth(1, ins), nth(2, prev), nth(3, ins)], tail(acc))
+                    return xa_peep_o2_emit([14, nth(1, ins), nth(2, prev), nth(3, ins)], tail(acc), next_ins)
                 else:
-                    return xa_peep_o2_emit_copy3(prev, ins, acc)
+                    return xa_peep_o2_emit_copy3(prev, ins, acc, next_ins)
             elif al_num_eq(op1, 14):
-                return xa_peep_o2_fold_lea(prev, ins, 14, acc)
+                return xa_peep_o2_fold_lea(prev, ins, 14, acc, next_ins)
             else:
                 return cons(ins, acc)
         elif al_equal(__xar_case_k, 16):
             if al_num_eq(op1, 1):
-                return xa_peep_o2_emit_copy3(prev, ins, acc)
+                return xa_peep_o2_emit_copy3(prev, ins, acc, next_ins)
             else:
                 return cons(ins, acc)
         elif al_equal(__xar_case_k, 19):
             if al_num_eq(op1, 18):
-                return xa_peep_o2_fold_pp(nth(1, prev), nth(1, ins), tail(acc))
+                return xa_peep_o2_fold_pp(nth(1, prev), nth(1, ins), tail(acc), next_ins)
+            else:
+                return cons(ins, acc)
+        elif al_equal(__xar_case_k, 31):
+            if (al_num_eq(op1, 31) and al_num_eq(nth(1, prev), nth(1, ins))):
+                k = (nth(2, prev) & nth(2, ins))
+                return xa_peep_o2_emit([31, nth(1, ins), k], tail(acc), next_ins)
+            else:
+                return cons(ins, acc)
+        elif al_equal(__xar_case_k, 34):
+            if al_equal(nth(2, ins), 0):
+                return acc
+            elif (al_num_eq(op1, 34) and al_num_eq(nth(1, prev), nth(1, ins))):
+                k1 = nth(2, prev)
+                k2 = nth(2, ins)
+                sum_2 = (k1 + k2)
+                if ((k1 > 0) and (k1 < 64) and (k2 > 0) and (k2 < 64) and (sum_2 < 64)):
+                    return xa_peep_o2_emit([34, nth(1, ins), sum_2], tail(acc), next_ins)
+                else:
+                    return cons(ins, acc)
+            else:
+                return cons(ins, acc)
+        elif al_equal(__xar_case_k, 36):
+            if al_equal(nth(2, ins), 0):
+                return acc
+            elif (al_num_eq(op1, 36) and al_num_eq(nth(1, prev), nth(1, ins))):
+                k1 = nth(2, prev)
+                k2 = nth(2, ins)
+                sum_2 = (k1 + k2)
+                if ((k1 > 0) and (k1 < 64) and (k2 > 0) and (k2 < 64) and (sum_2 < 64)):
+                    return xa_peep_o2_emit([36, nth(1, ins), sum_2], tail(acc), next_ins)
+                else:
+                    return cons(ins, acc)
+            else:
+                return cons(ins, acc)
+        elif al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 35):
+            if al_equal(nth(2, ins), 0):
+                return acc
             else:
                 return cons(ins, acc)
         elif al_equal(__xar_case_k, 79):
@@ -3353,13 +3470,13 @@ def xa_peep_o2_emit(ins, acc):
             return cons(ins, acc)
 
 # Drop redundant jumps/conditional branches immediately preceding their target label (even across align16).
-def xa_peep_o2_emit_lbl(ins, acc):
+def xa_peep_o2_emit_lbl(ins, acc, next_ins):
     lbl = nth(1, ins)
     prev = head(acc)
     if al_truthy(xa_o2_branch_to_p(prev, lbl)):
-        return xa_peep_o2_emit(ins, tail(acc))
+        return xa_peep_o2_emit(ins, tail(acc), next_ins)
     elif (al_num_eq(head(prev), 51) and (not (tail(acc) is None)) and al_truthy(xa_o2_branch_to_p(head(tail(acc)), lbl))):
-        return xa_peep_o2_emit(ins, cons(prev, tail(tail(acc))))
+        return xa_peep_o2_emit(ins, cons(prev, tail(tail(acc))), next_ins)
     else:
         return cons(ins, acc)
 
@@ -3376,23 +3493,23 @@ def xa_peep_o2_copy3_rewrite(prev2, rc):
         return [op2a, rc, nth(2, prev2)]
 
 # O2 3-instruction window collapsing prod rB; mov rC, rB; kill rB directly into prod rC.
-def xa_peep_o2_emit_copy3(prev, ins, acc):
+def xa_peep_o2_emit_copy3(prev, ins, acc, next_ins):
     if ((not (tail(acc) is None)) and al_num_eq(head(prev), 1)):
         prev2 = head(tail(acc))
         op2a = head(prev2)
         if (al_truthy(xa_peep_o2_copy3_src_p(op2a)) and al_num_eq(nth(2, prev), nth(1, prev2)) and (not al_num_eq(nth(1, prev), nth(2, prev))) and al_truthy(xa_o2_overwrites_reg_p(ins, nth(1, prev2)))):
             rc = nth(1, prev)
             if (al_num_eq(op2a, 1) and al_num_eq(rc, nth(2, prev2))):
-                return xa_peep_o2_emit(ins, tail(tail(acc)))
+                return xa_peep_o2_emit(ins, tail(tail(acc)), next_ins)
             else:
-                return xa_peep_o2_emit(ins, cons(xa_peep_o2_copy3_rewrite(prev2, rc), tail(tail(acc))))
+                return xa_peep_o2_emit(ins, cons(xa_peep_o2_copy3_rewrite(prev2, rc), tail(tail(acc))), next_ins)
         else:
             return cons(ins, acc)
     else:
         return cons(ins, acc)
 
 # O2 peephole rule canceling redundant/inverse mov-rr pairs or delegating to 3-instruction copy folding.
-def xa_peep_o2_fold_movmov(prev, ins, acc):
+def xa_peep_o2_fold_movmov(prev, ins, acc, next_ins):
     p1 = nth(1, prev)
     p2 = nth(2, prev)
     i1 = nth(1, ins)
@@ -3403,25 +3520,25 @@ def xa_peep_o2_fold_movmov(prev, ins, acc):
         if al_num_eq(p2, i2):
             return acc
         elif (not al_num_eq(i2, i1)):
-            return xa_peep_o2_emit(ins, tail(acc))
+            return xa_peep_o2_emit(ins, tail(acc), next_ins)
         else:
             return cons(ins, acc)
     else:
-        return xa_peep_o2_emit_copy3(prev, ins, acc)
+        return xa_peep_o2_emit_copy3(prev, ins, acc, next_ins)
 
 # Fold push src; pop dst into nothing or mov-rr dst, src during O2 peephole.
-def xa_peep_o2_fold_pp(src, dst, acc):
+def xa_peep_o2_fold_pp(src, dst, acc, next_ins):
     if al_num_eq(src, dst):
         return acc
     else:
-        return xa_peep_o2_emit([1, dst, src], acc)
+        return xa_peep_o2_emit([1, dst, src], acc, next_ins)
 
 # Forward a stored rbp stack value directly into a subsequent reload during O2 peephole.
-def xa_peep_o2_fold_storeload(sreg, dreg, acc):
+def xa_peep_o2_fold_storeload(sreg, dreg, acc, next_ins):
     if al_num_eq(sreg, dreg):
         return acc
     else:
-        return xa_peep_o2_emit([1, dreg, sreg], acc)
+        return xa_peep_o2_emit([1, dreg, sreg], acc, next_ins)
 
 # Canonicalize zero-offset (lea-rm dst src 0) into (mov-rr dst src) so O2 copy folds apply.
 def xa_peep_o2_norm_lea(ins):
@@ -3438,13 +3555,14 @@ def xa_peep_o2_loop(xs, acc, ftbl, dead, chg):
         orig = head(xs)
         i0 = xa_peep_o2_norm_lea(orig)
         r1 = tail(xs)
+        next_ins = xa_peep_next_real_ins(r1)
         op0 = head(i0)
         if al_truthy(dead):
             if al_num_eq(op0, 0):
-                a1 = xa_peep_o2_emit(i0, acc)
+                a1 = xa_peep_o2_emit(i0, acc, next_ins)
                 return xa_peep_o2_loop(r1, a1, ftbl, None, (chg if al_truthy(chg) else al_bool((not (al_eq(i0, orig) and pairp(a1) and al_eq(head(a1), orig) and al_eq(tail(a1), acc))))))
             elif al_truthy(xa_o2_pseudo_p(op0)):
-                a1 = xa_peep_o2_emit(i0, acc)
+                a1 = xa_peep_o2_emit(i0, acc, next_ins)
                 return xa_peep_o2_loop(r1, a1, ftbl, True, (chg if al_truthy(chg) else al_bool((not (al_eq(i0, orig) and pairp(a1) and al_eq(head(a1), orig) and al_eq(tail(a1), acc))))))
             else:
                 return xa_peep_o2_loop(r1, acc, ftbl, True, True)
@@ -3453,7 +3571,7 @@ def xa_peep_o2_loop(xs, acc, ftbl, dead, chg):
         else:
             ti = (xa_o2_thread_inst(i0, ftbl) if ((not (ftbl is None)) and (al_num_eq(op0, 7) or al_num_eq(op0, 8) or al_num_eq(op0, 5) or al_num_eq(op0, 6))) else i0)
             top = head(ti)
-            a1 = xa_peep_o2_emit(ti, acc)
+            a1 = xa_peep_o2_emit(ti, acc, next_ins)
             nchg = (chg if al_truthy(chg) else al_bool((not (al_eq(ti, orig) and pairp(a1) and al_eq(head(a1), orig) and al_eq(tail(a1), acc)))))
             return xa_peep_o2_loop(r1, a1, ftbl, xa_o2_term_p(top), nchg)
 

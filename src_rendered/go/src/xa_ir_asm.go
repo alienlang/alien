@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 466 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 468 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3825,16 +3825,16 @@ func xaO2ThreadInst(ins any, ftbl any) any {
 }
 
 // O2 peephole rule folding dead lea overwrites and combining lea + mov-rm/lea displacements within i32.
-func xaPeepO2FoldLea(prev any, ins any, op2 any, acc any) any {
+func xaPeepO2FoldLea(prev any, ins any, op2 any, acc any, nextIns any) any {
 	if (nth(1, prev) == nth(1, ins)) {
 		if (op2 == 4) {
-			return xaPeepO2Emit(ins, alTail(acc))
+			return xaPeepO2Emit(ins, alTail(acc), nextIns)
 		} else if ((op2 == 1) && (!(nth(2, ins) == nth(1, ins)))) {
-			return xaPeepO2Emit(ins, alTail(acc))
+			return xaPeepO2Emit(ins, alTail(acc), nextIns)
 		} else if (((op2 == 2) || (op2 == 14)) && (nth(1, prev) == nth(2, ins))) {
 			sum := (nth(3, prev) + nth(3, ins))
 			if alTruthy(xaI32Fits(sum)) {
-				return xaPeepO2Emit([]any{op2, nth(1, ins), nth(2, prev), sum}, alTail(acc))
+				return xaPeepO2Emit([]any{op2, nth(1, ins), nth(2, prev), sum}, alTail(acc), nextIns)
 			} else {
 				return alCons(ins, acc)
 			}
@@ -3849,33 +3849,69 @@ func xaPeepO2FoldLea(prev any, ins any, op2 any, acc any) any {
 // Test whether an instruction writes a register or imposes a barrier to cross-instruction peephole copy tracking.
 func xaPeepOpModifiesRegP(ins any, reg any) any {
 	op := alHead(ins)
-	if ((op == 0) || (op == 5) || (op == 6) || (op == 7) || (op == 8) || (op == 9) || (op == 18) || (op == 19) || (op == 21) || (op == 50) || (op == 60) || (op == 62) || (op == 63)) {
-		return true
-	} else if ((op == 1) || (op == 2) || (op == 4) || (op == 14) || (op == 16) || (op == 38) || (op == 40) || (op == 42) || (op == 44) || (op == 70) || (op == 80) || (op == 94) || (op == 11) || (op == 12) || (op == 23) || (op == 24) || (op == 25) || (op == 26) || (op == 27) || (op == 31) || (op == 32) || (op == 33) || (op == 34) || (op == 35) || (op == 36)) {
-		return (nth(1, ins) == reg)
-	} else {
+	__xar_case_k := op
+	switch __xar_case_k {
+	case 3, 10, 13, 17, 22, 28, 39, 41, 43, 45, 71, 75, 136, 142, 144, 150, 79, 81, 82, 83, 85, 86, 87, 88, 89, 90, 91, 92, 94, 95, 96, 97, 98, 99, 100, 101, 102, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 133, 134:
 		return nil
+	case 1, 2, 4, 11, 12, 14, 15, 16, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 56, 57, 58, 61, 62, 67, 69, 70, 77, 78, 80, 84, 93, 120, 132, 135, 137, 138, 139, 141, 143, 145, 148:
+		return (nth(1, ins) == reg)
+	case 76, 140:
+		return (nth(2, ins) == reg)
+	default:
+		return true
+	}
+}
+
+// Test whether a lookahead instruction is statically proven to clobber or not read EFLAGS.
+func xaPeepEflagsSafeNextP(ins any) any {
+	if (pairp(ins) == nil) {
+		return nil
+	} else {
+		op := alHead(ins)
+		__xar_case_k := op
+		switch __xar_case_k {
+		case 1, 2, 3, 4, 7, 8, 9, 10, 11, 12, 13, 16, 17, 21, 22, 23, 24, 25, 26, 27, 28, 31, 32, 33, 59, 60:
+			return true
+		default:
+			return nil
+		}
+	}
+}
+
+// Scan lookahead instruction stream skipping nops and align directives to find the next real instruction.
+func xaPeepNextRealIns(xs any) any {
+	if (xs == nil) {
+		return nil
+	} else if alTruthy(xaPeepNopP(alHead(xs))) {
+		return xaPeepNextRealIns(alTail(xs))
+	} else if alTruthy(func() any {
+	op := alHead(alHead(xs))
+	return ((op == 50) || (op == 51))
+}()) {
+		return xaPeepNextRealIns(alTail(xs))
+	} else {
+		return alHead(xs)
 	}
 }
 
 // Process mov-rr against immediate previous instruction in O2 peephole pass.
-func xaPeepO2EmitMov(prev any, ins any, acc any) any {
+func xaPeepO2EmitMov(prev any, ins any, acc any, nextIns any) any {
 	op1 := alHead(prev)
 	if (op1 == 1) {
-		return xaPeepO2FoldMovmov(prev, ins, acc)
+		return xaPeepO2FoldMovmov(prev, ins, acc, nextIns)
 	} else if (op1 == 14) {
-		return xaPeepO2FoldLea(prev, ins, 1, acc)
+		return xaPeepO2FoldLea(prev, ins, 1, acc, nextIns)
 	} else if ((op1 == 4) && (nth(1, prev) == nth(1, ins)) && (!(nth(2, ins) == nth(1, ins)))) {
-		return xaPeepO2Emit(ins, alTail(acc))
+		return xaPeepO2Emit(ins, alTail(acc), nextIns)
 	} else if ((op1 == 2) && (nth(2, prev) == 5) && (nth(1, prev) == nth(1, ins)) && (!(nth(2, ins) == nth(1, ins)))) {
-		return xaPeepO2Emit(ins, alTail(acc))
+		return xaPeepO2Emit(ins, alTail(acc), nextIns)
 	} else {
 		return alCons(ins, acc)
 	}
 }
 
 // Primary O2 streaming peephole emitter adding label branch-fallthrough elimination, base forwarding, and lea folding.
-func xaPeepO2Emit(ins any, acc any) any {
+func xaPeepO2Emit(ins any, acc any, nextIns any) any {
 	if (acc == nil) {
 		return alCons(ins, acc)
 	} else {
@@ -3885,7 +3921,7 @@ func xaPeepO2Emit(ins any, acc any) any {
 		__xar_case_k := op2
 		switch __xar_case_k {
 		case 0:
-			return xaPeepO2EmitLbl(ins, acc)
+			return xaPeepO2EmitLbl(ins, acc, nextIns)
 		case 1:
 			if (nth(1, ins) == nth(2, ins)) {
 				return acc
@@ -3898,22 +3934,22 @@ func xaPeepO2Emit(ins any, acc any) any {
 				if ((((i1 == rb) && (i2 == ra)) || ((i1 == ra) && (i2 == rb))) && (xaPeepOpModifiesRegP(prev, ra) == nil) && (xaPeepOpModifiesRegP(prev, rb) == nil)) {
 					return acc
 				} else {
-					return xaPeepO2EmitMov(prev, ins, acc)
+					return xaPeepO2EmitMov(prev, ins, acc, nextIns)
 				}
 			} else {
-				return xaPeepO2EmitMov(prev, ins, acc)
+				return xaPeepO2EmitMov(prev, ins, acc, nextIns)
 			}
 		case 2:
 			if (op1 == 1) {
 				if ((nth(1, prev) == nth(1, ins)) && (nth(1, prev) == nth(2, ins))) {
-					return xaPeepO2Emit([]any{2, nth(1, ins), nth(2, prev), nth(3, ins)}, alTail(acc))
+					return xaPeepO2Emit([]any{2, nth(1, ins), nth(2, prev), nth(3, ins)}, alTail(acc), nextIns)
 				} else {
-					return xaPeepO2EmitCopy3(prev, ins, acc)
+					return xaPeepO2EmitCopy3(prev, ins, acc, nextIns)
 				}
 			} else if (op1 == 14) {
-				return xaPeepO2FoldLea(prev, ins, 2, acc)
+				return xaPeepO2FoldLea(prev, ins, 2, acc, nextIns)
 			} else if ((op1 == 3) && (nth(1, prev) == 5) && (nth(2, ins) == 5) && (nth(2, prev) == nth(3, ins))) {
-				return xaPeepO2FoldStoreload(nth(3, prev), nth(1, ins), acc)
+				return xaPeepO2FoldStoreload(nth(3, prev), nth(1, ins), acc, nextIns)
 			} else if ((op1 == 2) && (nth(1, prev) == nth(1, ins)) && (nth(2, prev) == nth(2, ins)) && (nth(3, prev) == nth(3, ins)) && (!(nth(1, prev) == nth(2, prev)))) {
 				return acc
 			} else {
@@ -3923,35 +3959,35 @@ func xaPeepO2Emit(ins any, acc any) any {
 			if ((op1 == 2) && (nth(2, prev) == 5) && (nth(1, ins) == 5) && (nth(1, prev) == nth(3, ins)) && (nth(3, prev) == nth(2, ins)) && (!(nth(1, prev) == 5))) {
 				return acc
 			} else if ((op1 == 3) && (nth(1, prev) == 5) && (nth(1, ins) == 5) && (nth(2, prev) == nth(2, ins))) {
-				return xaPeepO2Emit(ins, alTail(acc))
+				return xaPeepO2Emit(ins, alTail(acc), nextIns)
 			} else {
 				return alCons(ins, acc)
 			}
 		case 4:
 			if (op1 == 14) {
-				return xaPeepO2FoldLea(prev, ins, 4, acc)
+				return xaPeepO2FoldLea(prev, ins, 4, acc, nextIns)
 			} else if ((op1 == 4) && (nth(1, prev) == nth(1, ins))) {
-				return xaPeepO2Emit(ins, alTail(acc))
+				return xaPeepO2Emit(ins, alTail(acc), nextIns)
 			} else if (op1 == 1) {
 				if (nth(1, prev) == nth(1, ins)) {
-					return xaPeepO2Emit(ins, alTail(acc))
+					return xaPeepO2Emit(ins, alTail(acc), nextIns)
 				} else {
-					return xaPeepO2EmitCopy3(prev, ins, acc)
+					return xaPeepO2EmitCopy3(prev, ins, acc, nextIns)
 				}
 			} else if ((op1 == 2) && (nth(2, prev) == 5) && (nth(1, prev) == nth(1, ins))) {
-				return xaPeepO2Emit(ins, alTail(acc))
+				return xaPeepO2Emit(ins, alTail(acc), nextIns)
 			} else {
 				return alCons(ins, acc)
 			}
 		case 11:
-			if alEqual(nth(2, ins), 0) {
+			if (alEqual(nth(2, ins), 0) && alTruthy(xaPeepEflagsSafeNextP(nextIns))) {
 				return acc
-			} else if ((op1 == 11) && (nth(1, prev) == nth(1, ins))) {
+			} else if ((op1 == 11) && (nth(1, prev) == nth(1, ins)) && alTruthy(xaPeepEflagsSafeNextP(nextIns))) {
 				sum := (nth(2, prev) + nth(2, ins))
 				if alEqual(sum, 0) {
 					return alTail(acc)
 				} else if alTruthy(xaI32Fits(sum)) {
-					return xaPeepO2Emit([]any{11, nth(1, ins), sum}, alTail(acc))
+					return xaPeepO2Emit([]any{11, nth(1, ins), sum}, alTail(acc), nextIns)
 				} else {
 					return alCons(ins, acc)
 				}
@@ -3959,14 +3995,14 @@ func xaPeepO2Emit(ins any, acc any) any {
 				return alCons(ins, acc)
 			}
 		case 12:
-			if alEqual(nth(2, ins), 0) {
+			if (alEqual(nth(2, ins), 0) && alTruthy(xaPeepEflagsSafeNextP(nextIns))) {
 				return acc
-			} else if ((op1 == 12) && (nth(1, prev) == nth(1, ins))) {
+			} else if ((op1 == 12) && (nth(1, prev) == nth(1, ins)) && alTruthy(xaPeepEflagsSafeNextP(nextIns))) {
 				sum := (nth(2, prev) + nth(2, ins))
 				if alEqual(sum, 0) {
 					return alTail(acc)
 				} else if alTruthy(xaI32Fits(sum)) {
-					return xaPeepO2Emit([]any{12, nth(1, ins), sum}, alTail(acc))
+					return xaPeepO2Emit([]any{12, nth(1, ins), sum}, alTail(acc), nextIns)
 				} else {
 					return alCons(ins, acc)
 				}
@@ -3976,31 +4012,31 @@ func xaPeepO2Emit(ins any, acc any) any {
 		case 14:
 			if (op1 == 1) {
 				if ((nth(1, prev) == nth(1, ins)) && (nth(1, prev) == nth(2, ins))) {
-					return xaPeepO2Emit([]any{14, nth(1, ins), nth(2, prev), nth(3, ins)}, alTail(acc))
+					return xaPeepO2Emit([]any{14, nth(1, ins), nth(2, prev), nth(3, ins)}, alTail(acc), nextIns)
 				} else {
-					return xaPeepO2EmitCopy3(prev, ins, acc)
+					return xaPeepO2EmitCopy3(prev, ins, acc, nextIns)
 				}
 			} else if (op1 == 14) {
-				return xaPeepO2FoldLea(prev, ins, 14, acc)
+				return xaPeepO2FoldLea(prev, ins, 14, acc, nextIns)
 			} else {
 				return alCons(ins, acc)
 			}
 		case 16:
 			if (op1 == 1) {
-				return xaPeepO2EmitCopy3(prev, ins, acc)
+				return xaPeepO2EmitCopy3(prev, ins, acc, nextIns)
 			} else {
 				return alCons(ins, acc)
 			}
 		case 19:
 			if (op1 == 18) {
-				return xaPeepO2FoldPp(nth(1, prev), nth(1, ins), alTail(acc))
+				return xaPeepO2FoldPp(nth(1, prev), nth(1, ins), alTail(acc), nextIns)
 			} else {
 				return alCons(ins, acc)
 			}
 		case 31:
 			if ((op1 == 31) && (nth(1, prev) == nth(1, ins))) {
 				k := (nth(2, prev) & nth(2, ins))
-				return xaPeepO2Emit([]any{31, nth(1, ins), k}, alTail(acc))
+				return xaPeepO2Emit([]any{31, nth(1, ins), k}, alTail(acc), nextIns)
 			} else {
 				return alCons(ins, acc)
 			}
@@ -4008,9 +4044,11 @@ func xaPeepO2Emit(ins any, acc any) any {
 			if alEqual(nth(2, ins), 0) {
 				return acc
 			} else if ((op1 == 34) && (nth(1, prev) == nth(1, ins))) {
-				sum := (nth(2, prev) + nth(2, ins))
-				if (sum < 64) {
-					return xaPeepO2Emit([]any{34, nth(1, ins), sum}, alTail(acc))
+				k1 := nth(2, prev)
+				k2 := nth(2, ins)
+				sum := (k1 + k2)
+				if ((k1 > 0) && (k1 < 64) && (k2 > 0) && (k2 < 64) && (sum < 64)) {
+					return xaPeepO2Emit([]any{34, nth(1, ins), sum}, alTail(acc), nextIns)
 				} else {
 					return alCons(ins, acc)
 				}
@@ -4021,9 +4059,11 @@ func xaPeepO2Emit(ins any, acc any) any {
 			if alEqual(nth(2, ins), 0) {
 				return acc
 			} else if ((op1 == 36) && (nth(1, prev) == nth(1, ins))) {
-				sum := (nth(2, prev) + nth(2, ins))
-				if (sum < 64) {
-					return xaPeepO2Emit([]any{36, nth(1, ins), sum}, alTail(acc))
+				k1 := nth(2, prev)
+				k2 := nth(2, ins)
+				sum := (k1 + k2)
+				if ((k1 > 0) && (k1 < 64) && (k2 > 0) && (k2 < 64) && (sum < 64)) {
+					return xaPeepO2Emit([]any{36, nth(1, ins), sum}, alTail(acc), nextIns)
 				} else {
 					return alCons(ins, acc)
 				}
@@ -4061,13 +4101,13 @@ func xaPeepO2Emit(ins any, acc any) any {
 }
 
 // Drop redundant jumps/conditional branches immediately preceding their target label (even across align16).
-func xaPeepO2EmitLbl(ins any, acc any) any {
+func xaPeepO2EmitLbl(ins any, acc any, nextIns any) any {
 	lbl := nth(1, ins)
 	prev := alHead(acc)
 	if alTruthy(xaO2BranchToP(prev, lbl)) {
-		return xaPeepO2Emit(ins, alTail(acc))
+		return xaPeepO2Emit(ins, alTail(acc), nextIns)
 	} else if ((alHead(prev) == 51) && (!(alTail(acc) == nil)) && alTruthy(xaO2BranchToP(alHead(alTail(acc)), lbl))) {
-		return xaPeepO2Emit(ins, alCons(prev, alTail(alTail(acc))))
+		return xaPeepO2Emit(ins, alCons(prev, alTail(alTail(acc))), nextIns)
 	} else {
 		return alCons(ins, acc)
 	}
@@ -4089,16 +4129,16 @@ func xaPeepO2Copy3Rewrite(prev2 any, rc any) any {
 }
 
 // O2 3-instruction window collapsing prod rB; mov rC, rB; kill rB directly into prod rC.
-func xaPeepO2EmitCopy3(prev any, ins any, acc any) any {
+func xaPeepO2EmitCopy3(prev any, ins any, acc any, nextIns any) any {
 	if ((!(alTail(acc) == nil)) && (alHead(prev) == 1)) {
 		prev2 := alHead(alTail(acc))
 		op2a := alHead(prev2)
 		if (alTruthy(xaPeepO2Copy3SrcP(op2a)) && (nth(2, prev) == nth(1, prev2)) && (!(nth(1, prev) == nth(2, prev))) && alTruthy(xaO2OverwritesRegP(ins, nth(1, prev2)))) {
 			rc := nth(1, prev)
 			if ((op2a == 1) && (rc == nth(2, prev2))) {
-				return xaPeepO2Emit(ins, alTail(alTail(acc)))
+				return xaPeepO2Emit(ins, alTail(alTail(acc)), nextIns)
 			} else {
-				return xaPeepO2Emit(ins, alCons(xaPeepO2Copy3Rewrite(prev2, rc), alTail(alTail(acc))))
+				return xaPeepO2Emit(ins, alCons(xaPeepO2Copy3Rewrite(prev2, rc), alTail(alTail(acc))), nextIns)
 			}
 		} else {
 			return alCons(ins, acc)
@@ -4109,7 +4149,7 @@ func xaPeepO2EmitCopy3(prev any, ins any, acc any) any {
 }
 
 // O2 peephole rule canceling redundant/inverse mov-rr pairs or delegating to 3-instruction copy folding.
-func xaPeepO2FoldMovmov(prev any, ins any, acc any) any {
+func xaPeepO2FoldMovmov(prev any, ins any, acc any, nextIns any) any {
 	p1 := nth(1, prev)
 	p2 := nth(2, prev)
 	i1 := nth(1, ins)
@@ -4120,30 +4160,30 @@ func xaPeepO2FoldMovmov(prev any, ins any, acc any) any {
 		if (p2 == i2) {
 			return acc
 		} else if (!(i2 == i1)) {
-			return xaPeepO2Emit(ins, alTail(acc))
+			return xaPeepO2Emit(ins, alTail(acc), nextIns)
 		} else {
 			return alCons(ins, acc)
 		}
 	} else {
-		return xaPeepO2EmitCopy3(prev, ins, acc)
+		return xaPeepO2EmitCopy3(prev, ins, acc, nextIns)
 	}
 }
 
 // Fold push src; pop dst into nothing or mov-rr dst, src during O2 peephole.
-func xaPeepO2FoldPp(src any, dst any, acc any) any {
+func xaPeepO2FoldPp(src any, dst any, acc any, nextIns any) any {
 	if (src == dst) {
 		return acc
 	} else {
-		return xaPeepO2Emit([]any{1, dst, src}, acc)
+		return xaPeepO2Emit([]any{1, dst, src}, acc, nextIns)
 	}
 }
 
 // Forward a stored rbp stack value directly into a subsequent reload during O2 peephole.
-func xaPeepO2FoldStoreload(sreg any, dreg any, acc any) any {
+func xaPeepO2FoldStoreload(sreg any, dreg any, acc any, nextIns any) any {
 	if (sreg == dreg) {
 		return acc
 	} else {
-		return xaPeepO2Emit([]any{1, dreg, sreg}, acc)
+		return xaPeepO2Emit([]any{1, dreg, sreg}, acc, nextIns)
 	}
 }
 
@@ -4164,13 +4204,14 @@ func xaPeepO2Loop(xs any, acc any, ftbl any, dead any, chg any) any {
 		orig := alHead(xs)
 		i0 := xaPeepO2NormLea(orig)
 		r1 := alTail(xs)
+		nextIns := xaPeepNextRealIns(r1)
 		op0 := alHead(i0)
 		if alTruthy(dead) {
 			if (op0 == 0) {
-				a1 := xaPeepO2Emit(i0, acc)
+				a1 := xaPeepO2Emit(i0, acc, nextIns)
 				return xaPeepO2Loop(r1, a1, ftbl, nil, alOr(chg, func() any { return (!(alEq(i0, orig) && pairp(a1) && alEq(alHead(a1), orig) && alEq(alTail(a1), acc))) }))
 			} else if alTruthy(xaO2PseudoP(op0)) {
-				a1 := xaPeepO2Emit(i0, acc)
+				a1 := xaPeepO2Emit(i0, acc, nextIns)
 				return xaPeepO2Loop(r1, a1, ftbl, true, alOr(chg, func() any { return (!(alEq(i0, orig) && pairp(a1) && alEq(alHead(a1), orig) && alEq(alTail(a1), acc))) }))
 			} else {
 				return xaPeepO2Loop(r1, acc, ftbl, true, true)
@@ -4180,7 +4221,7 @@ func xaPeepO2Loop(xs any, acc any, ftbl any, dead any, chg any) any {
 		} else {
 			ti := func() any { if ((!(ftbl == nil)) && ((op0 == 7) || (op0 == 8) || (op0 == 5) || (op0 == 6))) { return xaO2ThreadInst(i0, ftbl) }; return i0 }()
 			top := alHead(ti)
-			a1 := xaPeepO2Emit(ti, acc)
+			a1 := xaPeepO2Emit(ti, acc, nextIns)
 			nchg := alOr(chg, func() any { return (!(alEq(ti, orig) && pairp(a1) && alEq(alHead(a1), orig) && alEq(alTail(a1), acc))) })
 			return xaPeepO2Loop(r1, a1, ftbl, xaO2TermP(top), nchg)
 		}
