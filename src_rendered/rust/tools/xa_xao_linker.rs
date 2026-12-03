@@ -6427,7 +6427,7 @@ pub fn xal_xif_unesc_line(s: String, a: i64, b: i64) -> Val {
     }
 }
 
-/// Validate that an unescaped XIF1 'M' payload parses as exactly one __xa_struct_meta or __xa_data_meta form.
+/// Validate that an unescaped XIF1 'M' payload parses as one __xa_struct_meta, __xa_data_meta, or 5-elem __xa_type_meta form.
 pub fn xal_xif_valid_meta_p(m: String) -> bool {
     let r = try_parse_lisp(m);
     if (!(al_eq(al_at(r, 0), sym("ok")))) {
@@ -6438,13 +6438,19 @@ pub fn xal_xif_valid_meta_p(m: String) -> bool {
     let f = head(fs);
     (if pairp(f) { (if symbolp(head(f)) { {
     let h = string_downcase(head(f).to_string());
-    ((h == "__xa_struct_meta") || (h == "__xa_data_meta"))
+    if ((h == "__xa_struct_meta") || (h == "__xa_data_meta")) {
+        true
+    } else if (h == "__xa_type_meta") {
+        (pairp(tail(f)) && (pairp(tail(tail(f))) && (pairp(tail(tail(tail(f)))) && (pairp(tail(tail(tail(tail(f))))) && (tail(tail(tail(tail(tail(f))))).is_none() && (stringp(nth(1, f)) && (((nth(1, f)).len() > 0) && (numberp(nth(2, f)) && (nth(2, f) >= 0)))))))))
+    } else {
+        None
+    }
 } } else { None }) } else { None })
 } } else { None }) } else { None })
     }
 }
 
-/// Validate that an unescaped XIF1 'S' stub parses as exactly one def/defun matching the declared signature name.
+/// Validate that an unescaped XIF1 'S' stub parses as one plain or generic def/defun matching the declared signature name.
 pub fn xal_xif_valid_stub_p(name: String, stub: String) -> bool {
     let r = try_parse_lisp(stub);
     if (!(al_eq(al_at(r, 0), sym("ok")))) {
@@ -6456,7 +6462,16 @@ pub fn xal_xif_valid_stub_p(name: String, stub: String) -> bool {
     (if pairp(f) { (if symbolp(head(f)) { (if al_truthy({
     let h = string_downcase(head(f).to_string());
     ((h == "def") || (h == "defun"))
-}) { (pairp(tail(f)) && (symbolp(nth(1, f)) && (pairp(tail(tail(f))) && (string_downcase((nth(1, f)).to_string()) == string_downcase(name))))) } else { None }) } else { None }) } else { None })
+}) { (if pairp(tail(f)) { (if pairp(tail(tail(f))) { {
+    let hdr = nth(1, f);
+    if symbolp(hdr) {
+        (string_downcase(hdr.to_string()) == string_downcase(name))
+    } else if (pairp(hdr) && symbolp(head(hdr)) && pairp(tail(hdr))) {
+        (string_downcase(head(hdr).to_string()) == string_downcase(name))
+    } else {
+        None
+    }
+} } else { None }) } else { None }) } else { None }) } else { None }) } else { None })
 } } else { None }) } else { None })
     }
 }

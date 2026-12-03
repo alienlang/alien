@@ -6574,7 +6574,7 @@ export function xalXifUnescLine(s: string, a: bigint, b: bigint): unknown {
   }
 }
 
-/** Validate that an unescaped XIF1 'M' payload parses as exactly one __xa_struct_meta or __xa_data_meta form. */
+/** Validate that an unescaped XIF1 'M' payload parses as one __xa_struct_meta, __xa_data_meta, or 5-elem __xa_type_meta form. */
 export function xalXifValidMetaP(m: string): boolean {
   const r = tryParseLisp(m);
   if ((!(al_eq(al_at(r, 0n), sym("ok"))))) {
@@ -6585,13 +6585,19 @@ export function xalXifValidMetaP(m: string): boolean {
   const f = head(fs);
   return (pairp(f) ? (symbolp(head(f)) ? (() => {
   const h = stringDowncase(String(head(f)));
-  return (al_equal(h, "__xa_struct_meta") || al_equal(h, "__xa_data_meta"));
+  if ((al_equal(h, "__xa_struct_meta") || al_equal(h, "__xa_data_meta"))) {
+    return true;
+  } else if (al_equal(h, "__xa_type_meta")) {
+    return (pairp(tail(f)) && (pairp(tail(tail(f))) && (pairp(tail(tail(tail(f)))) && (pairp(tail(tail(tail(tail(f))))) && (al_bool((tail(tail(tail(tail(tail(f))))) === null)) && (stringp(nth(1n, f)) && (al_bool((al_len(nth(1n, f)) > 0n)) && (numberp(nth(2n, f)) && al_bool((nth(2n, f) >= 0n))))))))));
+  } else {
+    return null;
+  }
 })() : null) : null);
 })() : null) : null);
   }
 }
 
-/** Validate that an unescaped XIF1 'S' stub parses as exactly one def/defun matching the declared signature name. */
+/** Validate that an unescaped XIF1 'S' stub parses as one plain or generic def/defun matching the declared signature name. */
 export function xalXifValidStubP(name: string, stub: string): boolean {
   const r = tryParseLisp(stub);
   if ((!(al_eq(al_at(r, 0n), sym("ok"))))) {
@@ -6603,7 +6609,16 @@ export function xalXifValidStubP(name: string, stub: string): boolean {
   return (pairp(f) ? (symbolp(head(f)) ? (al_truthy((() => {
   const h = stringDowncase(String(head(f)));
   return (al_equal(h, "def") || al_equal(h, "defun"));
-})()) ? (pairp(tail(f)) && (symbolp(nth(1n, f)) && (pairp(tail(tail(f))) && al_equal(stringDowncase(String(nth(1n, f))), stringDowncase(name))))) : null) : null) : null);
+})()) ? (pairp(tail(f)) ? (pairp(tail(tail(f))) ? (() => {
+  const hdr = nth(1n, f);
+  if (symbolp(hdr)) {
+    return al_equal(stringDowncase(String(hdr)), stringDowncase(name));
+  } else if ((pairp(hdr) && symbolp(head(hdr)) && pairp(tail(hdr)))) {
+    return al_equal(stringDowncase(String(head(hdr))), stringDowncase(name));
+  } else {
+    return null;
+  }
+})() : null) : null) : null) : null) : null);
 })() : null) : null);
   }
 }

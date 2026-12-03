@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 736 fns, 0 structs | 123 effectful]
+// [Alien pure view (rust) | 738 fns, 0 structs | 123 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -4054,6 +4054,27 @@ pub fn xae_opt_pts(pts: Vec<Val>) -> Vec<Val> {
     }
 }
 
+/// Extracts lowercase symbol strings from a generic struct/data tparam list without raising on malformed items.
+pub fn xae_collect_sym_strs(xs: Val, acc: XaeStrList) -> XaeStrList {
+    if (!pairp(xs)) {
+        acc
+    } else if (symbolp(head(xs)) && (!head(xs).is_none())) {
+        xae_collect_sym_strs(tail(xs), cons(string_downcase(head(xs).to_string()), acc))
+    } else {
+        xae_collect_sym_strs(tail(xs), acc)
+    }
+}
+
+/// Records generic struct/data type-parameter strings in smap under '__all_tparams (matching compiler legacy implicit scope).
+pub fn xae_smap_add_all_tparams(smap: XaeSymMap, tps: XaeStrList) -> XaeSymMap {
+    if tps.is_none() {
+        smap
+    } else {
+        let cur = al_map_get_or(smap, sym("__all_tparams"), HashMap::new());
+        map_put(smap, sym("__all_tparams"), xae_tparam_set(tps, cur))
+    }
+}
+
 /// Builds a lookup set map from a list of keys to erase generic type parameters during normalization.
 pub fn xae_tparam_set<K>(tps: Vec<K>, acc: HashMap<K, bool>) -> HashMap<K, bool> {
     if tps.is_none() {
@@ -4090,7 +4111,7 @@ pub fn xae_eval_defstruct(args: Val, genv: Val) -> Val {
         let tpset = xae_tparam_set(tparams, HashMap::new());
         let sname = string_to_symbol(nstr);
         let smap = xae_genv_structs(genv);
-        let smap0 = map_put(smap, string_to_symbol(concat("__typ_decl:", nstr)), ntparams);
+        let smap0 = xae_smap_add_all_tparams(map_put(smap, string_to_symbol(concat("__typ_decl:", nstr)), ntparams), tparams);
         let r2 = tail(args);
         let raw_fields = xae_defstruct_raw_fields(r2, tpset, smap0);
         let fields = xae_strip_param_types(raw_fields, "defstruct", smap0, tpset);
@@ -4209,7 +4230,7 @@ pub fn xae_eval_data(args: Val, genv: Val) -> Val {
                 xae_raise(concat("Data error: tag hash collision for ", tlow))
             }
         } else {
-            let smap0 = map_put(smap, string_to_symbol(concat("__typ_decl:", tlow)), ntparams);
+            let smap0 = xae_smap_add_all_tparams(map_put(smap, string_to_symbol(concat("__typ_decl:", tlow)), ntparams), al_at(hinfo, 2));
             let vspecs = xae_data_validate_loop(tlow, tail(args), 0, smap0, HashMap::new(), None, xae_tparam_set(al_at(hinfo, 2), HashMap::new()));
             let g1 = xae_genv_with_structs(genv, map_put(map_put(smap0, bkey, tlow), string_to_symbol(concat("__dtype:", tlow)), cons(base_tag, xae_proper_list_len_loop(vspecs, 0))));
             let (arities, g2) = xae_data_commit_loop(vspecs, base_tag, 0, g1, None, xae_struct_pt(tlow));
@@ -4548,8 +4569,8 @@ pub fn xae_eval_special(hd: Val, args: Val, lenv: Val, genv: Val) -> Val {
         } else {
             let hinfo = xae_parse_fn_hdr(head(args));
             let fname = al_at(hinfo, 0);
-            let tpset = al_at(hinfo, 2);
             let smap = xae_genv_structs(genv);
+            let tpset = (if (al_at(hinfo, 1)).is_none() { al_map_get_or(smap, sym("__all_tparams"), HashMap::new()) } else { al_at(hinfo, 2) });
             let pinfo = xae_parse_params_with_reqs(head(tail(args)), "defun", smap, tpset);
             let params = head(pinfo);
             let preqs = tail(pinfo);
@@ -7979,10 +8000,11 @@ pub fn xae_prescan_collect_loop(forms: Val, smap: Val, sd_seen: Val, al_seen: Va
                 } else if (pairp(hdr) && symbolp(head(hdr)) && (!head(hdr).is_none()) && (xae_proper_list_len_loop(tail(hdr), 0) > 0)) {
                     let nm = string_downcase(head(hdr).to_string());
                     let ar = xae_proper_list_len_loop(tail(hdr), 0);
+                    let tps = xae_collect_sym_strs(tail(hdr), None);
                     if al_seen.contains_key(nm) {
                         xae_raise(concat("Type error: duplicate type definition ", nm))
                     } else {
-                        xae_prescan_collect_loop(tail(forms), map_put(smap, string_to_symbol(concat("__typ_decl:", nm)), ar), map_put(sd_seen, nm, true), al_seen, al_names)
+                        xae_prescan_collect_loop(tail(forms), xae_smap_add_all_tparams(map_put(smap, string_to_symbol(concat("__typ_decl:", nm)), ar), tps), map_put(sd_seen, nm, true), al_seen, al_names)
                     }
                 } else {
                     xae_prescan_collect_loop(tail(forms), smap, sd_seen, al_seen, al_names)

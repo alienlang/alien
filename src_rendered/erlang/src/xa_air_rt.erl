@@ -2327,9 +2327,9 @@ xa_air_rt_s_guarded(Specs, St) ->
     end,
     Err = xa_air_rt_fresh_blk("soob_", St),
     R = xa_air_rt_s_guards_loop(Specs, nil, ['blk-ref', al_car(Err), nil], nil, al_cdr(Err)),
-    St1 = xa_air_rt_open_blk(al_car(Err), nil, ["cold"], al_cdr(R)),
-    St2 = xa_air_rt_close_blk(xa_air_mk_term("trap", [['imm-sym', "bounds"]], nil, nil), St1),
-    xa_air_rt_open_blk(al_car(R), nil, nil, St2).
+    _Th1 = xa_air_rt_open_blk(al_car(Err), nil, ["cold"], al_cdr(R)),
+    _Th2 = xa_air_rt_close_blk(xa_air_mk_term("trap", [['imm-sym', "bounds"]], nil, nil), _Th1),
+    xa_air_rt_open_blk(al_car(R), nil, nil, _Th2).
 
 %% Guard specs for a w-byte (1 or 8) access at idx under check mode "both", "neg" (only idx >= 0 unproven),
 %% "end" (only idx + w <= len unproven) or "none" (index proven; put! keeps its value guard); other modes are

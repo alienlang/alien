@@ -6879,7 +6879,7 @@ xal_xif_unesc_line(S, A, B) ->
         false -> xal_xif_unesc_line_loop(S, A, B, A, nil)
     end.
 
-%% Validate that an unescaped XIF1 'M' payload parses as exactly one __xa_struct_meta or __xa_data_meta form.
+%% Validate that an unescaped XIF1 'M' payload parses as one __xa_struct_meta, __xa_data_meta, or 5-elem __xa_type_meta form.
 % -spec xal_xif_valid_meta_p(string()) -> boolean().
 xal_xif_valid_meta_p(M) ->
     R = al_try_parse_lisp(M),
@@ -6891,12 +6891,18 @@ xal_xif_valid_meta_p(M) ->
                 F = al_car(Fs),
                 case (is_list(F) andalso F =/= []) of true -> case is_atom(al_car(F)) of true -> begin
                     H = string:lowercase(al_str(al_car(F))),
-                    ((H =:= "__xa_struct_meta") orelse (H =:= "__xa_data_meta"))
+                    case ((H =:= "__xa_struct_meta") orelse (H =:= "__xa_data_meta")) of
+                        true -> true;
+                        false -> case (H =:= "__xa_type_meta") of
+                            true -> (al_pairp(al_cdr(F)) andalso al_pairp(al_cdr(al_cdr(F))) andalso al_pairp(al_cdr(al_cdr(al_cdr(F)))) andalso al_pairp(al_cdr(al_cdr(al_cdr(al_cdr(F))))) andalso al_null(al_cdr(al_cdr(al_cdr(al_cdr(al_cdr(F)))))) andalso is_list(al_nth(1, F)) andalso (al_len(al_nth(1, F)) > 0) andalso is_number(al_nth(2, F)) andalso (al_nth(2, F) >= 0));
+                            false -> nil
+                        end
+                    end
                 end; false -> nil end; false -> nil end
             end; false -> nil end; false -> nil end
     end.
 
-%% Validate that an unescaped XIF1 'S' stub parses as exactly one def/defun matching the declared signature name.
+%% Validate that an unescaped XIF1 'S' stub parses as one plain or generic def/defun matching the declared signature name.
 % -spec xal_xif_valid_stub_p(string(), string()) -> boolean().
 xal_xif_valid_stub_p(Name, Stub) ->
     R = al_try_parse_lisp(Stub),
@@ -6909,7 +6915,16 @@ xal_xif_valid_stub_p(Name, Stub) ->
                 case (is_list(F) andalso F =/= []) of true -> case is_atom(al_car(F)) of true -> case al_truthy(begin
     H = string:lowercase(al_str(al_car(F))),
     ((H =:= "def") orelse (H =:= "defun"))
-end) of true -> (al_pairp(al_cdr(F)) andalso is_atom(al_nth(1, F)) andalso al_pairp(al_cdr(al_cdr(F))) andalso (string:lowercase(al_str(al_nth(1, F))) =:= string:lowercase(Name))); false -> nil end; false -> nil end; false -> nil end
+end) of true -> case al_pairp(al_cdr(F)) of true -> case al_pairp(al_cdr(al_cdr(F))) of true -> begin
+                    Hdr = al_nth(1, F),
+                    case is_atom(Hdr) of
+                        true -> (string:lowercase(al_str(Hdr)) =:= string:lowercase(Name));
+                        false -> case ((is_list(Hdr) andalso Hdr =/= []) andalso is_atom(al_car(Hdr)) andalso al_pairp(al_cdr(Hdr))) of
+                            true -> (string:lowercase(al_str(al_car(Hdr))) =:= string:lowercase(Name));
+                            false -> nil
+                        end
+                    end
+                end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end
             end; false -> nil end; false -> nil end
     end.
 

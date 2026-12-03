@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1696 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 1702 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -14526,6 +14526,15 @@ def xa_gtyp_eval_vec_elems(arg_vals, dyn):
         else:
             return cons(["g", "vec", [jt]], dyn1)
 
+# Replaces any unbound unification variables `("uv" ...)` left after constructor argument unification with
+# `nil` (`any`) while preserving phantom bottom `"__err__"` slots (e.g. `None`) and concrete types.
+def xa_gtyp_erase_unbound_uvs(uvs, subst, acc):
+    if (uvs is None):
+        return reverse(acc)
+    else:
+        d = xa_gtyp_deref(head(uvs), subst)
+        return xa_gtyp_erase_unbound_uvs(tail(uvs), subst, cons((None if (pairp(d) and al_equal(head(d), "uv")) else d), acc))
+
 # Infers and checks generic struct or ADT constructor `(vec tag ...)` calls by allocating fresh type
 # variables and unifying fields, or infers untagged vector element types.
 def xa_gtyp_eval_vec(hn, args_orig, arg_vals, state, dyn):
@@ -14553,7 +14562,8 @@ def xa_gtyp_eval_vec(hn, args_orig, arg_vals, state, dyn):
                     uvs = xa_gtyp_uvs_from_tmap(tps, xa_gtyp_variant_tmap(tps, nth(2, tm), tmap1), None)
                     exps = xa_gtyp_raw_list(nth(2, tm), tmap1, st0, None)
                     dyn2 = xa_gtyp_chk_arg_pairs(hn, tail(arg_vals), exps, state, dyn1)
-                    return cons(xa_gtyp_resolve_eval(["g", sname, uvs], head(dyn2), None), dyn2)
+                    euvs = xa_gtyp_erase_unbound_uvs(uvs, head(dyn2), None)
+                    return cons(xa_gtyp_resolve_eval(["g", sname, euvs], head(dyn2), None), dyn2)
         else:
             return xa_gtyp_eval_vec_elems(arg_vals, dyn)
     elif (pairp(args_orig) and numberp(head(args_orig))):
@@ -14587,7 +14597,8 @@ def xa_gtyp_eval_vec(hn, args_orig, arg_vals, state, dyn):
                     uvs = xa_gtyp_uvs_from_tmap(tps, xa_gtyp_variant_tmap(tps, fields, tmap1), None)
                     exps = xa_gtyp_raw_list(fields, tmap1, st0, None)
                     dyn2 = xa_gtyp_chk_arg_pairs(hn, tail(arg_vals), exps, state, dyn1)
-                    return cons(xa_gtyp_resolve_eval(["g", tname, uvs], head(dyn2), None), dyn2)
+                    euvs = xa_gtyp_erase_unbound_uvs(uvs, head(dyn2), None)
+                    return cons(xa_gtyp_resolve_eval(["g", tname, euvs], head(dyn2), None), dyn2)
     else:
         return xa_gtyp_eval_vec_elems(arg_vals, dyn)
 
@@ -14865,31 +14876,55 @@ def xa_gtyp_eval_append(arg_vals, dyn):
             else:
                 return cons(["g", "list", [rt]], dyn2)
 
+# Tail-recursive explicit-stack helper testing whether every branch of a union/type term is known non-pair/non-list.
+def xa_gtyp_non_pair_loop(stk):
+    if (stk is None):
+        return True
+    else:
+        t0 = head(stk)
+        rem = tail(stk)
+        if ((t0 is None) or al_equal(t0, "__err__") or al_equal(t0, "pair") or al_equal(t0, "list")):
+            return None
+        elif (pairp(t0) and al_equal(head(t0), "uv")):
+            return None
+        elif (pairp(t0) and al_equal(head(t0), "h")):
+            if (al_equal(nth(1, t0), "list") or al_equal(nth(1, t0), "pair")):
+                return None
+            else:
+                return xa_gtyp_non_pair_loop(rem)
+        elif (pairp(t0) and al_equal(head(t0), "g")):
+            if (al_equal(nth(1, t0), "list") or al_equal(nth(1, t0), "pair")):
+                return None
+            else:
+                return xa_gtyp_non_pair_loop(rem)
+        elif (pairp(t0) and al_equal(head(t0), "u")):
+            return xa_gtyp_non_pair_loop(cons(nth(1, t0), cons(nth(2, t0), rem)))
+        else:
+            return xa_gtyp_non_pair_loop(rem)
+
 # Tests whether a dereferenced generic type term is statically known not to be a pair or list.
 def xa_gtyp_non_pair_p(t0):
-    if ((t0 is None) or al_equal(t0, "__err__") or al_equal(t0, "pair") or al_equal(t0, "list")):
+    return xa_gtyp_non_pair_loop([t0])
+
+# Tail-recursive explicit-stack helper testing whether any branch of a union/type term is statically non-numeric.
+def xa_gtyp_non_num_loop(stk):
+    if (stk is None):
         return None
-    elif (pairp(t0) and al_equal(head(t0), "uv")):
-        return None
-    elif (pairp(t0) and al_equal(head(t0), "h")):
-        return al_bool((not (al_equal(nth(1, t0), "list") or al_equal(nth(1, t0), "pair"))))
-    elif (pairp(t0) and al_equal(head(t0), "g")):
-        return al_bool((not (al_equal(nth(1, t0), "list") or al_equal(nth(1, t0), "pair"))))
-    elif (pairp(t0) and al_equal(head(t0), "u")):
-        return (xa_gtyp_non_pair_p(nth(2, t0)) if al_truthy(xa_gtyp_non_pair_p(nth(1, t0))) else None)
     else:
-        return True
+        t0 = head(stk)
+        rem = tail(stk)
+        if ((t0 is None) or al_equal(t0, "__err__") or al_equal(t0, "i64") or al_equal(t0, "f64")):
+            return xa_gtyp_non_num_loop(rem)
+        elif (pairp(t0) and al_equal(head(t0), "uv")):
+            return xa_gtyp_non_num_loop(rem)
+        elif (pairp(t0) and al_equal(head(t0), "u")):
+            return xa_gtyp_non_num_loop(cons(nth(1, t0), cons(nth(2, t0), rem)))
+        else:
+            return True
 
 # Tests whether a dereferenced generic type term is statically known to be non-numeric.
 def xa_gtyp_non_num_p(t0):
-    if ((t0 is None) or al_equal(t0, "__err__") or al_equal(t0, "i64") or al_equal(t0, "f64")):
-        return None
-    elif (pairp(t0) and al_equal(head(t0), "uv")):
-        return None
-    elif (pairp(t0) and al_equal(head(t0), "u")):
-        return al_or(xa_gtyp_non_num_p(nth(1, t0)), lambda: xa_gtyp_non_num_p(nth(2, t0)))
-    else:
-        return True
+    return xa_gtyp_non_num_loop([t0])
 
 # Rejects any known non-numeric argument (including rigid `"tp"` vars) to `+`/`-`/`*`/`/`/`<`/`<=`/`>`/`>=`.
 def xa_gtyp_chk_num_args(hn, args, state, dyn):
@@ -15058,7 +15093,7 @@ def xa_gtyp_eval_bi_poly(hn, argc, args_orig, arg_vals, state, dyn):
             return cons(nth(0, nth(2, t0)), dyn)
         elif (pairp(t0) and al_equal(head(t0), "g") and al_equal(nth(1, t0), "list") and al_equal(xa_list_len(nth(2, t0)), 1)):
             return cons(nth(0, nth(2, t0)), dyn)
-        elif (al_truthy(xa_gtyp_non_pair_p(t0)) and (not (numberp(head(args_orig)) and (xa_sb_has_p(" ?has_gen", nth(3, state)) is None) and (xa_sb_get_val(nth(0, state), nth(2, state)) is None) and (xa_sb_get_val((" ?gfn:" + nth(0, state)), nth(3, state)) is None)))):
+        elif (al_truthy(xa_gtyp_non_pair_p(t0)) and ((not (xa_sb_has_p(" ?has_gen", nth(3, state)) is None)) or (not (xa_sb_get_val(nth(0, state), nth(2, state)) is None)) or (not (xa_sb_get_val((" ?gfn:" + nth(0, state)), nth(3, state)) is None)))):
             raise RuntimeError(("Type error in " + (nth(0, state) + (": argument to car expected pair/list, got " + xa_gtyp_fmt_eval(t0, head(dyn), None)))))
         else:
             return cons(None, dyn)
@@ -15068,7 +15103,7 @@ def xa_gtyp_eval_bi_poly(hn, argc, args_orig, arg_vals, state, dyn):
             return cons(nth(1, nth(2, t0)), dyn)
         elif (pairp(t0) and al_equal(head(t0), "g") and al_equal(nth(1, t0), "list") and al_equal(xa_list_len(nth(2, t0)), 1)):
             return cons(t0, dyn)
-        elif (al_truthy(xa_gtyp_non_pair_p(t0)) and (not (numberp(head(args_orig)) and (xa_sb_has_p(" ?has_gen", nth(3, state)) is None) and (xa_sb_get_val(nth(0, state), nth(2, state)) is None) and (xa_sb_get_val((" ?gfn:" + nth(0, state)), nth(3, state)) is None)))):
+        elif (al_truthy(xa_gtyp_non_pair_p(t0)) and ((not (xa_sb_has_p(" ?has_gen", nth(3, state)) is None)) or (not (xa_sb_get_val(nth(0, state), nth(2, state)) is None)) or (not (xa_sb_get_val((" ?gfn:" + nth(0, state)), nth(3, state)) is None)))):
             raise RuntimeError(("Type error in " + (nth(0, state) + (": argument to cdr expected pair/list, got " + xa_gtyp_fmt_eval(t0, head(dyn), None)))))
         else:
             return cons(None, dyn)
@@ -15672,6 +15707,73 @@ def xa_gtyp_apply_call(hn, args_orig, arg_vals, env, kstk, state, dyn):
     res = xa_gtyp_apply_call_val(hn, args_orig, arg_vals, env, state, dyn)
     return xa_gtyp_cont(head(res), env, kstk, state, tail(res))
 
+# Collects unification variable ids present in a call's instantiated parameter types `iptypes` into an AVL set.
+def xa_gtyp_collect_uvs_loop(stk, acc):
+    if (stk is None):
+        return acc
+    else:
+        x = head(stk)
+        rem = tail(stk)
+        if (not pairp(x)):
+            return xa_gtyp_collect_uvs_loop(rem, acc)
+        elif al_equal(head(x), "uv"):
+            return xa_gtyp_collect_uvs_loop(rem, xa_avl_put(str(nth(1, x)), True, acc))
+        else:
+            return xa_gtyp_collect_uvs_loop(cons(head(x), cons(tail(x), rem)), acc)
+
+# Replaces any unbound UV in `uvset` (introduced by an untyped `nil` call argument) with `nil` (`any`) in a resolved return type.
+def xa_gtyp_erase_uvset_eval(t0, uvset, kstk):
+    if (not pairp(t0)):
+        return xa_gtyp_erase_uvset_cont(t0, uvset, kstk)
+    elif al_equal(head(t0), "uv"):
+        return xa_gtyp_erase_uvset_cont((None if al_truthy(xa_sb_has_p(str(nth(1, t0)), uvset)) else t0), uvset, kstk)
+    elif (al_equal(head(t0), "g") or al_equal(head(t0), "m")):
+        as_ = nth(2, t0)
+        if (as_ is None):
+            return xa_gtyp_erase_uvset_cont(t0, uvset, kstk)
+        else:
+            return xa_gtyp_erase_uvset_eval(head(as_), uvset, cons([0, head(t0), nth(1, t0), None, tail(as_)], kstk))
+    elif al_equal(head(t0), "fn"):
+        ps = nth(1, t0)
+        rt = nth(2, t0)
+        if (ps is None):
+            return xa_gtyp_erase_uvset_eval(rt, uvset, cons([2, None], kstk))
+        else:
+            return xa_gtyp_erase_uvset_eval(head(ps), uvset, cons([1, None, tail(ps), rt], kstk))
+    elif al_equal(head(t0), "u"):
+        return xa_gtyp_erase_uvset_eval(nth(1, t0), uvset, cons([3, nth(2, t0)], kstk))
+    else:
+        return xa_gtyp_erase_uvset_cont(t0, uvset, kstk)
+
+# Continuation dispatcher for `xa-gtyp-erase-uvset-eval`.
+def xa_gtyp_erase_uvset_cont(val, uvset, kstk):
+    if (kstk is None):
+        return val
+    else:
+        fr = head(kstk)
+        rem = tail(kstk)
+        kind = head(fr)
+        if al_equal(kind, 0):
+            ndone = cons(val, nth(3, fr))
+            rest = nth(4, fr)
+            if (rest is None):
+                return xa_gtyp_erase_uvset_cont([nth(1, fr), nth(2, fr), reverse(ndone)], uvset, rem)
+            else:
+                return xa_gtyp_erase_uvset_eval(head(rest), uvset, cons([0, nth(1, fr), nth(2, fr), ndone, tail(rest)], rem))
+        elif al_equal(kind, 1):
+            ndone = cons(val, nth(1, fr))
+            rest = nth(2, fr)
+            if (rest is None):
+                return xa_gtyp_erase_uvset_eval(nth(3, fr), uvset, cons([2, reverse(ndone)], rem))
+            else:
+                return xa_gtyp_erase_uvset_eval(head(rest), uvset, cons([1, ndone, tail(rest), nth(3, fr)], rem))
+        elif al_equal(kind, 2):
+            return xa_gtyp_erase_uvset_cont(["fn", nth(1, fr), val], uvset, rem)
+        elif al_equal(kind, 3):
+            return xa_gtyp_erase_uvset_eval(nth(1, fr), uvset, cons([4, val], rem))
+        else:
+            return xa_gtyp_erase_uvset_cont(["u", nth(1, fr), val], uvset, rem)
+
 # Recognizes a generated constructor's tagged vector body before marking absent return parameters.
 def xa_gtyp_call_ret_tmap(hn, rawret, tmap, rawps, funs, st0):
     if (pairp(rawret) and symbolp(head(rawret))):
@@ -15764,7 +15866,9 @@ def xa_gtyp_apply_call_val(hn, args_orig, arg_vals, env, state, dyn):
                     if (not (rawret is None)):
                         rtmap = xa_gtyp_call_ret_tmap(hn, rawret, tmap1, rawps, funs, st0)
                         iret = xa_gtyp_raw_eval(rawret, rtmap, st0, None)
-                        return cons(xa_gtyp_resolve_eval(iret, head(dyn2), None), dyn2)
+                        r0 = xa_gtyp_resolve_eval(iret, head(dyn2), None)
+                        uvset = xa_gtyp_collect_uvs_loop(iptypes, None)
+                        return cons((r0 if (uvset is None) else xa_gtyp_erase_uvset_eval(r0, uvset, None)), dyn2)
                     elif (not (grhit is None)):
                         ufr = xa_gtyp_fresh_uvs_eval(grhit, tmap1, None, None, tail(dyn2))
                         dyn3 = cons(head(dyn2), nth(2, ufr))

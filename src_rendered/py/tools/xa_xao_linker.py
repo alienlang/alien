@@ -5272,23 +5272,23 @@ def xal_xif_unesc_line(s: str, a: int, b: int):
     else:
         return xal_xif_unesc_line_loop(s, a, b, a, None)
 
-# Validate that an unescaped XIF1 'M' payload parses as exactly one __xa_struct_meta or __xa_data_meta form.
+# Validate that an unescaped XIF1 'M' payload parses as one __xa_struct_meta, __xa_data_meta, or 5-elem __xa_type_meta form.
 def xal_xif_valid_meta_p(m: str) -> bool:
     r = try_parse_lisp(m)
     if (not al_eq(al_at(r, 0), sym("ok"))):
         return None
     else:
         fs = al_at(r, 1)
-        return (((lambda f: (((lambda h: (al_equal(h, "__xa_struct_meta") or al_equal(h, "__xa_data_meta")))(string_downcase(str(head(f)))) if symbolp(head(f)) else None) if pairp(f) else None))(head(fs)) if (tail(fs) is None) else None) if pairp(fs) else None)
+        return (((lambda f: (((lambda h: (True if (al_equal(h, "__xa_struct_meta") or al_equal(h, "__xa_data_meta")) else ((pairp(tail(f)) and (pairp(tail(tail(f))) and (pairp(tail(tail(tail(f)))) and (pairp(tail(tail(tail(tail(f))))) and (al_bool((tail(tail(tail(tail(tail(f))))) is None)) and (stringp(nth(1, f)) and (al_bool((al_len(nth(1, f)) > 0)) and (numberp(nth(2, f)) and al_bool((nth(2, f) >= 0)))))))))) if al_equal(h, "__xa_type_meta") else None)))(string_downcase(str(head(f)))) if symbolp(head(f)) else None) if pairp(f) else None))(head(fs)) if (tail(fs) is None) else None) if pairp(fs) else None)
 
-# Validate that an unescaped XIF1 'S' stub parses as exactly one def/defun matching the declared signature name.
+# Validate that an unescaped XIF1 'S' stub parses as one plain or generic def/defun matching the declared signature name.
 def xal_xif_valid_stub_p(name: str, stub: str) -> bool:
     r = try_parse_lisp(stub)
     if (not al_eq(al_at(r, 0), sym("ok"))):
         return None
     else:
         fs = al_at(r, 1)
-        return (((lambda f: ((((pairp(tail(f)) and (symbolp(nth(1, f)) and (pairp(tail(tail(f))) and al_equal(string_downcase(str(nth(1, f))), string_downcase(name))))) if al_truthy((lambda h: (al_equal(h, "def") or al_equal(h, "defun")))(string_downcase(str(head(f))))) else None) if symbolp(head(f)) else None) if pairp(f) else None))(head(fs)) if (tail(fs) is None) else None) if pairp(fs) else None)
+        return (((lambda f: ((((((lambda hdr: (al_equal(string_downcase(str(hdr)), string_downcase(name)) if symbolp(hdr) else (al_equal(string_downcase(str(head(hdr))), string_downcase(name)) if (pairp(hdr) and symbolp(head(hdr)) and pairp(tail(hdr))) else None)))(nth(1, f)) if pairp(tail(tail(f))) else None) if pairp(tail(f)) else None) if al_truthy((lambda h: (al_equal(h, "def") or al_equal(h, "defun")))(string_downcase(str(head(f))))) else None) if symbolp(head(f)) else None) if pairp(f) else None))(head(fs)) if (tail(fs) is None) else None) if pairp(fs) else None)
 
 # S line body "name arity stub": returns (vec name arity stub-text) or nil
 def xal_xif_parse_sig(body: str):

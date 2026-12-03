@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 736 fns, 0 structs | 123 effectful]
+# [Alien pure view (python) | 738 fns, 0 structs | 123 effectful]
 # effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -3391,6 +3391,23 @@ def xae_opt_pts(pts: list[Any]) -> list[Any]:
     else:
         return pts
 
+# Extracts lowercase symbol strings from a generic struct/data tparam list without raising on malformed items.
+def xae_collect_sym_strs(xs, acc: XaeStrList) -> XaeStrList:
+    if (not pairp(xs)):
+        return acc
+    elif (symbolp(head(xs)) and (not (head(xs) is None))):
+        return xae_collect_sym_strs(tail(xs), cons(string_downcase(str(head(xs))), acc))
+    else:
+        return xae_collect_sym_strs(tail(xs), acc)
+
+# Records generic struct/data type-parameter strings in smap under '__all_tparams (matching compiler legacy implicit scope).
+def xae_smap_add_all_tparams(smap: XaeSymMap, tps: XaeStrList) -> XaeSymMap:
+    if (tps is None):
+        return smap
+    else:
+        cur = al_map_get_or(smap, sym("__all_tparams"), {})
+        return map_put(smap, sym("__all_tparams"), xae_tparam_set(tps, cur))
+
 # Builds a lookup set map from a list of keys to erase generic type parameters during normalization.
 def xae_tparam_set[K](tps: list[K], acc: dict[K, bool]) -> dict[K, bool]:
     if (tps is None):
@@ -3423,7 +3440,7 @@ def xae_eval_defstruct(args, genv):
         tpset = xae_tparam_set(tparams, {})
         sname = string_to_symbol(nstr)
         smap = xae_genv_structs(genv)
-        smap0 = map_put(smap, string_to_symbol(("__typ_decl:" + nstr)), ntparams)
+        smap0 = xae_smap_add_all_tparams(map_put(smap, string_to_symbol(("__typ_decl:" + nstr)), ntparams), tparams)
         r2 = tail(args)
         raw_fields = xae_defstruct_raw_fields(r2, tpset, smap0)
         fields = xae_strip_param_types(raw_fields, "defstruct", smap0, tpset)
@@ -3528,7 +3545,7 @@ def xae_eval_data(args, genv):
             else:
                 return xae_raise(("Data error: tag hash collision for " + tlow))
         else:
-            smap0 = map_put(smap, string_to_symbol(("__typ_decl:" + tlow)), ntparams)
+            smap0 = xae_smap_add_all_tparams(map_put(smap, string_to_symbol(("__typ_decl:" + tlow)), ntparams), al_at(hinfo, 2))
             vspecs = xae_data_validate_loop(tlow, tail(args), 0, smap0, {}, None, xae_tparam_set(al_at(hinfo, 2), {}))
             g1 = xae_genv_with_structs(genv, map_put(map_put(smap0, bkey, tlow), string_to_symbol(("__dtype:" + tlow)), cons(base_tag, xae_proper_list_len_loop(vspecs, 0))))
             arities, g2 = xae_data_commit_loop(vspecs, base_tag, 0, g1, None, xae_struct_pt(tlow))
@@ -3809,8 +3826,8 @@ def xae_eval_special(hd, args, lenv, genv):
         else:
             hinfo = xae_parse_fn_hdr(head(args))
             fname = al_at(hinfo, 0)
-            tpset = al_at(hinfo, 2)
             smap = xae_genv_structs(genv)
+            tpset = (al_map_get_or(smap, sym("__all_tparams"), {}) if (al_at(hinfo, 1) is None) else al_at(hinfo, 2))
             pinfo = xae_parse_params_with_reqs(head(tail(args)), "defun", smap, tpset)
             params = head(pinfo)
             preqs = tail(pinfo)
@@ -6643,10 +6660,11 @@ def xae_prescan_collect_loop(forms, smap, sd_seen, al_seen, al_names):
                 elif (pairp(hdr) and symbolp(head(hdr)) and (not (head(hdr) is None)) and (xae_proper_list_len_loop(tail(hdr), 0) > 0)):
                     nm = string_downcase(str(head(hdr)))
                     ar = xae_proper_list_len_loop(tail(hdr), 0)
+                    tps = xae_collect_sym_strs(tail(hdr), None)
                     if (nm in al_seen):
                         return xae_raise(("Type error: duplicate type definition " + nm))
                     else:
-                        return xae_prescan_collect_loop(tail(forms), map_put(smap, string_to_symbol(("__typ_decl:" + nm)), ar), map_put(sd_seen, nm, True), al_seen, al_names)
+                        return xae_prescan_collect_loop(tail(forms), xae_smap_add_all_tparams(map_put(smap, string_to_symbol(("__typ_decl:" + nm)), ar), tps), map_put(sd_seen, nm, True), al_seen, al_names)
                 else:
                     return xae_prescan_collect_loop(tail(forms), smap, sd_seen, al_seen, al_names)
             elif al_equal(hn, "type"):

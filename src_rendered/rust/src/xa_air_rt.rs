@@ -2244,9 +2244,9 @@ pub fn xa_air_rt_s_guarded(specs: Val, st: Val) -> Val {
     let chk = (if specs.is_none() { panic!("{}", "xa-air-rt: checked access without guards") } else { true });
     let err = xa_air_rt_fresh_blk("soob_", st);
     let r = xa_air_rt_s_guards_loop(specs, None, vec![sym("blk-ref"), head(err), None], None, tail(err));
-    let st1 = xa_air_rt_open_blk(head(err), None, vec!["cold"], tail(r));
-    let st2 = xa_air_rt_close_blk(xa_air_mk_term("trap", vec![vec![sym("imm-sym"), "bounds"]], None, None), st1);
-    xa_air_rt_open_blk(head(r), None, None, st2)
+    let __th_1 = xa_air_rt_open_blk(head(err), None, vec!["cold"], tail(r));
+    let __th_2 = xa_air_rt_close_blk(xa_air_mk_term("trap", vec![vec![sym("imm-sym"), "bounds"]], None, None), __th_1);
+    xa_air_rt_open_blk(head(r), None, None, __th_2)
 }
 
 /// Guard specs for a w-byte (1 or 8) access at idx under check mode "both", "neg" (only idx >= 0 unproven),
