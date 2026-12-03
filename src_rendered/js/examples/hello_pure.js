@@ -45,18 +45,21 @@ function al_vec_get_or(v, i, d) { // negative i counts from the end; out of rang
 
 // export: option, none, some, option-p, none-p, some-p, some-val, result, ok, err, result-p, ok-p, err-p, ok-val, err-msg, box, make-box, box-p, box-val, box-with-val, unwrap-or, score-result
 
+/** Optional value ADT representing either absence (`None`) or a present payload (`Some`). */
 /** @template A @typedef {{ tag: "AdtCore__None" } | { tag: "AdtCore__Some", val: A }} AdtCore__Option */
 /** @template A @returns {AdtCore__Option<A>} */
 function AdtCore__None() { return { tag: "AdtCore__None" }; }
 /** @param {A} val @template A @returns {AdtCore__Option<A>} */
 function AdtCore__Some(val) { return { tag: "AdtCore__Some", val }; }
 
+/** Fallible outcome ADT representing either a success value (`Ok`) or an error message (`Err`). */
 /** @template Ok, Err @typedef {{ tag: "AdtCore__Ok", val: Ok } | { tag: "AdtCore__Err", msg: Err }} AdtCore__Result */
 /** @param {Ok} val @template Ok, Err @returns {AdtCore__Result<Ok, Err>} */
 function AdtCore__Ok(val) { return { tag: "AdtCore__Ok", val }; }
 /** @param {Err} msg @template Ok, Err @returns {AdtCore__Result<Ok, Err>} */
 function AdtCore__Err(msg) { return { tag: "AdtCore__Err", msg }; }
 
+/** Generic single-field immutable wrapper struct. */
 /** @template A */
 class AdtCore__Box {
   constructor(val) {
@@ -113,10 +116,13 @@ function adt_core__scoreResult(opt) {
   return null;
 }
 
+/** Fixed-element integer vector representing one agent's `(index, index^2)` entry. */
 /** @typedef {readonly bigint[]} EntryVec */
 
+/** Map associating string keys with 64-bit integer scores. */
 /** @typedef {ReadonlyMap<string, bigint>} ScoreMap */
 
+/** Map indexing agent name strings to their `EntryVec` pairs. */
 /** @typedef {ReadonlyMap<string, EntryVec>} EntryIndex */
 
 /** Generic polymorphic pair swap demonstrating explicit function-level type parameters. */

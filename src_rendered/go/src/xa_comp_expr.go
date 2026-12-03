@@ -100,11 +100,13 @@ func alList(xs ...any) []any { return xs }
 func alQuasiquote(x any) any { return x }
 func alUnquote(x any) any { return x }
 
-// Expression-codegen type aliases (Wave 1+2 parameterized containers).
+// List of integer hardware register indices for expression codegen.
 type XaCompExprRegList = []int64
 
+// List of strings used for expression codegen labels and identifiers.
 type XaCompExprStrList = []string
 
+// Generic list of `(a . b)` pairs for expression codegen binding tables.
 type XaCompExprPairList[A any, B any] = []struct{ Head A; Tail B }
 
 // Discovered pure macro (via alien-fmt --discover-macros)
@@ -12177,7 +12179,7 @@ func xaCgNum1Checked(arg any, intail any, ctx any, mod any) any {
 			jcc("e", lok),
 			leaRm(1, 0, -6),
 			testRi(1, 7),
-			jcc("ne", "rt_err_type"),
+			jcc("ne", "rt_err_not_num"),
 			label(lok),
 			xaFinishTail(intail, ctx1),
 		))

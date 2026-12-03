@@ -2407,8 +2407,8 @@ function xaAirRtFoldMem(mty, baseForm, offForm) {
 }
 
 /**
- * Lowers boolean conditions directly into CFG branches—inverting `not`, short-circuiting `b1` `and`/`or`,
- * and eliding constant-true tests—before falling back to value evaluation.
+ * Lowers boolean conditions directly into CFG branches (inverting `not`, short-circuiting `b1` `and`/`or`,
+ * and eliding constant-true tests) before falling back to value evaluation.
  */
 function xaAirRtStepCond(condE, tb, targs, fb, fargs, kstk, st) {
   if (al_truthy(xaAirRtConstTrueP(condE))) {
@@ -4812,6 +4812,30 @@ function xaAirRtCoreIoErrRoutines() {
     ],
     [
       sym("routine"),
+      "rt_clo_name_in_table",
+      [[sym("w"), sym("i64")], [sym("tbl"), sym("i64")]],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("let"),
+        [[sym("cur"), sym("i64"), sym("tbl")]],
+        [sym("if"), [sym("=="), sym("cur"), 0n], [sym("ret"), 0n]],
+        [
+          sym("while"),
+          [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0n], 0n],
+          [
+            sym("if"),
+            [sym("=="), [sym("+"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 8n], 4n], sym("w")],
+            [sym("ret"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0n]]
+          ],
+          [sym("set!"), sym("cur"), [sym("+"), sym("cur"), 24n]]
+        ],
+        [sym("ret"), 0n]
+      ]
+    ],
+    [
+      sym("routine"),
       "rt_clo_name",
       [[sym("clo"), sym("val")]],
       sym("->"),
@@ -4820,22 +4844,58 @@ function xaAirRtCoreIoErrRoutines() {
         sym("let*"),
         [
           [sym("w"), sym("i64"), [sym("val->i64"), sym("clo")]],
-          [sym("cur"), sym("i64"), [sym("sym-addr"), "xa_exports_table"]],
-          [sym("name"), sym("i64"), 0n]
+          [
+            sym("name"),
+            sym("i64"),
+            [sym("call"), "rt_clo_name_in_table", sym("w"), [sym("sym-addr"), "xa_exports_table"]]
+          ],
+          [sym("tc"), sym("i64"), [sym("tc-load"), sym("base")]]
         ],
         [
-          sym("while"),
-          [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0n], 0n],
+          sym("if"),
+          [sym("and"), [sym("=="), sym("name"), 0n], [sym("!="), sym("tc"), 0n]],
           [
-            sym("if"),
-            [sym("=="), [sym("+"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 8n], 4n], sym("w")],
+            sym("progn"),
             [
-              sym("progn"),
-              [sym("set!"), sym("name"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0n]],
-              [sym("break")]
+              sym("set!"),
+              sym("name"),
+              [
+                sym("call"),
+                "rt_clo_name_in_table",
+                sym("w"),
+                [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 296n]], 0n]
+              ]
+            ],
+            [
+              sym("let"),
+              [
+                [
+                  sym("node"),
+                  sym("i64"),
+                  [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 400n]], 0n]
+                ]
+              ],
+              [
+                sym("while"),
+                [sym("and"), [sym("=="), sym("name"), 0n], [sym("!="), sym("node"), 0n]],
+                [
+                  sym("set!"),
+                  sym("name"),
+                  [
+                    sym("call"),
+                    "rt_clo_name_in_table",
+                    sym("w"),
+                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("node"), 33554376n]], 0n]
+                  ]
+                ],
+                [
+                  sym("set!"),
+                  sym("node"),
+                  [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("node"), 33554424n]], 0n]
+                ]
+              ]
             ]
-          ],
-          [sym("set!"), sym("cur"), [sym("+"), sym("cur"), 24n]]
+          ]
         ],
         [
           sym("let"),
@@ -8378,7 +8438,12 @@ function xaAirRtCoreStrRoutines() {
               [sym("!="), [sym("and"), sym("ws"), 7n], 2n],
               [
                 sym("progn"),
-                [sym("call-void"), "rt_err_expects", [sym("data"), "rt_d_efs_sapp"], sym("ws")],
+                [
+                  sym("if"),
+                  [sym(">"), sym("argc"), 1030n],
+                  [sym("call-void"), "rt_err_expects", [sym("data"), "rt_d_efs_sapp"], sym("ws")],
+                  [sym("call-void"), "rt_err_not_str"]
+                ],
                 [sym("ret"), [null]]
               ]
             ],
@@ -12182,6 +12247,7 @@ function xaAirRtBcloRefsFromFnLists(fnLists, data, cmod, tbl) {
   return reverse(tail(r3));
 }
 
+/** Pre-shakes and lowers the portable runtime from a user AIR module's references with optional effect fixup. */
 function xaAirRtShakenModAndLblMapOpts(target, userLmod, extraRoots, fixEffP) {
   const uRefs = ((userLmod === null) ? null : xaAirRtShakeScanModFns(xaAirModFuncs(userLmod), null));
   return xaAirRtShakenModFromRefsOpts(target, uRefs, extraRoots, fixEffP);

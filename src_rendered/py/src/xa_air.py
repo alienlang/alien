@@ -3839,6 +3839,7 @@ def xa_air_v_op_type(op, valtbl):
 def xa_air_v_type_is_p(ty, name):
     return (al_bool((not (ty is None))) and al_equal(str(ty), name))
 
+# Checks whether a static data kind represents a tagged heap `val` constant.
 def xa_air_v_data_kind_val_p(kind):
     return (
         al_equal(kind, "string") or
@@ -3863,6 +3864,7 @@ def xa_air_v_data_kind_val_p(kind):
         )
     )
 
+# Checks whether an operand evaluates to a tagged `val`, resolving `imm-data` via the module data-kind map.
 def xa_air_v_op_is_val_p(op, valtbl, data_map):
     if al_eq(xa_air_v_op_tag(op), sym("imm-data")):
         kind = xa_sb_get_val(xa_air_v_op_arg1(op), data_map)
@@ -4807,6 +4809,7 @@ def xa_air_v_check_tc_idx(idx_op, opstr, sname, qwords, priv_p, valtbl, fn_name,
         return e0
 
 # Verifies l.tc.load/l.tc.store slot existence, privilege level, GC-scanned val typing, and index bounds.
+# Sandboxed builtin fast paths may read the sandbox mode, but only privileged code can write it.
 def xa_air_v_check_tc_op(opstr, args, dsts, valtbl, priv_p, fn_name, blk_name, src, errs):
     if (not (al_equal(opstr, "l.tc.load") or al_equal(opstr, "l.tc.store"))):
         return errs
@@ -4823,9 +4826,22 @@ def xa_air_v_check_tc_op(opstr, args, dsts, valtbl, priv_p, fn_name, blk_name, s
             scanned_p = nth(1, sinfo)
             qwords = xa_air_tc_slot_qwords(sname)
             nrem = xa_list_len(rem)
+            read_sandbox_p = (
+                (
+                    (
+                        (xa_air_v_type_is_p(xa_air_v_dst_type(head(dsts)), "i64") if pairp(dsts) else None)
+                        if al_num_eq(nrem, 1)
+                        else None
+                    )
+                    if al_equal(opstr, "l.tc.load")
+                    else None
+                )
+                if al_equal(sname, "sandbox")
+                else None
+            )
             ep = (
                 xa_air_v_push_err(errs, fn_name, blk_name, src, ("l.tc.load/store on privileged TC slot requires privileged module: " + sname))
-                if ((priv_p is None) and (xa_air_tc_slot_public_p(sname) is None))
+                if ((priv_p is None) and (xa_air_tc_slot_public_p(sname) is None) and (read_sandbox_p is None))
                 else errs
             )
             if al_equal(opstr, "l.tc.load"):
@@ -8810,6 +8826,7 @@ def xa_air_v_hdr_kind_valid_p(kind):
         )
     )
 
+# Identifies heap object header kinds that contain at least one GC-traced `val` field.
 def xa_air_v_hdr_kind_has_val_p(kind):
     return (
         al_bool(al_num_eq(kind, 8)) or
@@ -8840,6 +8857,7 @@ def xa_air_v_hdr_kind_has_val_p(kind):
         )
     )
 
+# Validates that an allocation byte size satisfies the exact or minimum size rule for a heap header kind.
 def xa_air_v_hdr_kind_size_ok_p(kind, sz):
     if al_num_eq(kind, 8):
         return al_bool(al_num_eq(sz, 24))
@@ -8867,6 +8885,7 @@ def xa_air_v_hdr_kind_size_ok_p(kind, sz):
     else:
         return None
 
+# Identifies internal runtime header kinds whose allocation is restricted to privileged modules.
 def xa_air_v_hdr_kind_priv_alloc_p(kind):
     return (
         al_bool(al_num_eq(kind, 24)) or
@@ -8882,12 +8901,14 @@ def xa_air_v_hdr_kind_priv_alloc_p(kind):
         )
     )
 
+# Identifies header kinds with non-`val` payload fields that cannot be initialized solely via `l.alloc.fill`.
 def xa_air_v_hdr_kind_no_fill_p(kind):
     return al_or(
         xa_air_v_hdr_kind_priv_alloc_p(kind),
         lambda: (al_bool(al_num_eq(kind, 120)) or al_bool(al_num_eq(kind, 152)))
     )
 
+# Checks whether a byte range `[off, off + width)` overlaps any GC-traced `val` field for a header kind and size.
 def xa_air_v_hdr_range_hits_val_p(kind, hsz, off, width):
     end = (off + width)
     if al_num_eq(kind, 8):
@@ -8908,6 +8929,7 @@ def xa_air_v_hdr_range_hits_val_p(kind, hsz, off, width):
     else:
         return None
 
+# Extracts the destination base-pointer operand from bulk, indexed, vector, or atomic write ops, or nil.
 def xa_air_v_write_base_op(opstr, args):
     if (al_equal(opstr, "l.memset") or al_equal(opstr, "l.memcpy")):
         if pairp(args):
@@ -9129,6 +9151,7 @@ def xa_air_v_check_untagged_store(opstr, args, st, valtbl, data_map, priv_p, fn_
         else:
             return cons(st, errs)
 
+# Steps through one block tracking untagged `l.alloc` pointers and checking pre-`l.tag` init and safepoint safety.
 def xa_air_v_step_alloc_insts(insts, i, n, rstk, untagged, valtbl, data_map, fn_map, priv_p, ordered_vars, emit_p, fn_name, blk_name, errs):
     if (i >= n):
         return [rstk, untagged, errs]
@@ -10143,6 +10166,7 @@ def xa_air_v_build_data_map_opts(data_list, data_map, priv_p, errs):
         )
         return xa_air_v_build_data_map_opts(tail(data_list), xa_sb_put(lbl, kind, data_map), priv_p, e4)
 
+# Builds the module static-data kind map with privileged data kinds enabled by default.
 def xa_air_v_build_data_map(data_list, data_map, errs):
     return xa_air_v_build_data_map_opts(data_list, data_map, True, errs)
 
@@ -10303,6 +10327,7 @@ def xa_air_m4a_check_reject_all(cases, priv_opt, errs):
         )
         return xa_air_m4a_check_reject_all(tail(cases), priv_opt, e1)
 
+# Self-test helper asserting that every positive AIR test case parses and passes verification cleanly.
 def xa_air_m4a_check_pass_all(cases, priv_opt, errs):
     if (cases is None):
         return errs
@@ -10448,6 +10473,14 @@ def xa_air_m4a_selftest():
         [
             "unpriv-tc-caps-mask",
             "(air-module m (func f ((n i64)) -> (i64) (attrs (effects write) (caps)) (block entry ((n i64)) (l.tc.store caps-mask n) (ret n))))"
+        ],
+        [
+            "unpriv-tc-sandbox-store",
+            "(air-module m (func f ((n i64)) -> (i64) (attrs (effects write) (caps)) (block entry ((n i64)) (l.tc.store sandbox n) (ret n))))"
+        ],
+        [
+            "unpriv-tc-sandbox-index",
+            "(air-module m (func f ((n i64)) -> (i64) (attrs (effects read) (caps)) (block entry ((n i64)) (= (r i64) (l.tc.load sandbox n)) (ret r))))"
         ],
         [
             "unpriv-tc-neg-idx",

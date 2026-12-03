@@ -25,6 +25,7 @@ import macros
 
 import result as result
 
+# Map associating string keys with 64-bit integer scores for lookup demos.
 type ScoreMap = dict[str, int]
 
 newtype(score, i64)

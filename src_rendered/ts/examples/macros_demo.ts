@@ -27,6 +27,7 @@ import * as macros from "./macros";
 
 import * as result from "./result";
 
+/** Map associating string keys with 64-bit integer scores for lookup demos. */
 export type ScoreMap = ReadonlyMap<string, bigint>;
 
 newtype(score, i64);

@@ -61,11 +61,13 @@ function al_mod(a: any, b: any): any { // integer floored modulo: result has the
 }
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
-/** Expression-codegen type aliases (Wave 1+2 parameterized containers). */
+/** List of integer hardware register indices for expression codegen. */
 export type XaCompExprRegList = readonly bigint[];
 
+/** List of strings used for expression codegen labels and identifiers. */
 export type XaCompExprStrList = readonly string[];
 
+/** Generic list of `(a . b)` pairs for expression codegen binding tables. */
 export type XaCompExprPairList<A, B> = readonly [A, B][];
 
 /**
@@ -12481,7 +12483,7 @@ export function xaCgNum1Checked(arg: unknown, intail: unknown, ctx: unknown, mod
         jcc("e", lok),
         leaRm(1n, 0n, -6n),
         testRi(1n, 7n),
-        jcc("ne", "rt_err_type"),
+        jcc("ne", "rt_err_not_num"),
         label(lok),
         xaFinishTail(intail, ctx1)
       )

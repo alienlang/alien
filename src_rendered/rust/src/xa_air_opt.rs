@@ -992,6 +992,7 @@ pub fn xa_air_opt_prune_unreachable_with_rpo(blocks: Val, blkidx: Val, rr_opt: V
     }
 }
 
+/// Prunes unreachable blocks without a precomputed RPO, returning `(blocks blkidx changed-p)`.
 pub fn xa_air_opt_prune_unreachable_core(blocks: Val, blkidx: Val) -> Val {
     let pr = xa_air_opt_prune_unreachable_with_rpo(blocks, blkidx, None);
     vec![nth(0, pr), nth(1, pr), nth(2, pr)]
@@ -2932,6 +2933,7 @@ pub fn xa_air_opt_h_facts_with_rpo(blocks: Val, blkidx: Val) -> Val {
     }
 }
 
+/// Runs AIR-H fact propagation over raw block arrays and returns `(blocks . changed-p)`.
 pub fn xa_air_opt_h_facts_core(blocks: Val, blkidx: Val) -> Val {
     let r = xa_air_opt_h_facts_with_rpo(blocks, blkidx);
     cons(nth(0, r), nth(1, r))
@@ -3203,6 +3205,7 @@ pub fn xa_air_opt_h_cfold_with_rpo(blocks: Val, blkidx: Val, rpo_opt: Val) -> Va
     }
 }
 
+/// Runs AIR-H constant folding and branch simplification without a cached RPO, returning `(blocks . changed-p)`.
 pub fn xa_air_opt_h_cfold_core(blocks: Val, blkidx: Val) -> Val {
     xa_air_opt_h_cfold_with_rpo(blocks, blkidx, None)
 }
@@ -3267,6 +3270,7 @@ pub fn xa_air_opt_dce_with_rpo(blocks: Val, blkidx: Val, rpo_opt: Val) -> Val {
     }
 }
 
+/// Runs reverse-RPO effect-safe DCE without a cached RPO, returning `(blocks . changed-p)`.
 pub fn xa_air_opt_dce_core(blocks: Val, blkidx: Val) -> Val {
     xa_air_opt_dce_with_rpo(blocks, blkidx, None)
 }
@@ -6321,6 +6325,7 @@ pub fn xa_air_opt_l_sr_with_rpo(blocks: Val, valtbl: Val, blkidx: Val) -> Val {
     xa_air_opt_l_sr_with_rpo_opt(blocks, valtbl, blkidx, (if (nb <= 1) { None } else { xa_air_opt_has_handler_p(blocks, 0, nb) }))
 }
 
+/// Runs AIR-L strength reduction and algebraic simplification over raw block arrays, returning `(blocks . changed-p)`.
 pub fn xa_air_opt_l_sr_core(blocks: Val, valtbl: Val, blkidx: Val) -> Val {
     let sr = xa_air_opt_l_sr_with_rpo(blocks, valtbl, blkidx);
     cons(nth(0, sr), nth(1, sr))

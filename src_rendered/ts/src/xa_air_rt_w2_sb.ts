@@ -5120,6 +5120,13 @@ export function xaAirRtW2sSbRoutines(): unknown {
               [sym("ret"), [null]]
             ]
           ],
+          [
+            sym("store"),
+            sym("i64"),
+            [sym("i64->ptr"), [sym("+"), sym("jit_buf"), 33554376n]],
+            0n,
+            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 296n]], 0n]
+          ],
           [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("jit_buf"), 33554408n]], 0n, 0n],
           [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("jit_buf"), 33554416n]], 0n, 0n],
           [
@@ -5232,7 +5239,7 @@ export function xaAirRtW2sSbRoutines(): unknown {
                     sym("or"),
                     [sym("<="), sym("code_len"), 0n],
                     [sym("u>"), sym("code_len"), 33488896n],
-                    [sym("u>"), sym("tot_sz"), 33554408n],
+                    [sym("u>"), sym("tot_sz"), 33554352n],
                     [sym("u>"), sym("code_len"), sym("tot_sz")],
                     [
                       sym("!="),
@@ -5241,7 +5248,7 @@ export function xaAirRtW2sSbRoutines(): unknown {
                         "rt_w2s_unpack_chunks",
                         sym("jit_buf"),
                         sym("chunks"),
-                        [sym("+"), sym("jit_buf"), 33554408n]
+                        [sym("+"), sym("jit_buf"), 33554352n]
                       ],
                       0n
                     ]

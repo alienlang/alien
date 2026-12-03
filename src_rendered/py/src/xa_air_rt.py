@@ -1986,8 +1986,8 @@ def xa_air_rt_fold_mem(mty, base_form, off_form):
         else:
             return [sym("load"), base_form, off_form]
 
-# Lowers boolean conditions directly into CFG branches—inverting `not`, short-circuiting `b1` `and`/`or`,
-# and eliding constant-true tests—before falling back to value evaluation.
+# Lowers boolean conditions directly into CFG branches (inverting `not`, short-circuiting `b1` `and`/`or`,
+# and eliding constant-true tests) before falling back to value evaluation.
 def xa_air_rt_step_cond(cond_e, tb, targs, fb, fargs, kstk, st):
     if al_truthy(xa_air_rt_const_true_p(cond_e)):
         return xa_air_rt_apply_k_unit(kstk, xa_air_rt_close_with_jump(tb, targs, st))
@@ -4263,6 +4263,30 @@ def xa_air_rt_core_io_err_routines():
         ],
         [
             sym("routine"),
+            "rt_clo_name_in_table",
+            [[sym("w"), sym("i64")], [sym("tbl"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let"),
+                [[sym("cur"), sym("i64"), sym("tbl")]],
+                [sym("if"), [sym("=="), sym("cur"), 0], [sym("ret"), 0]],
+                [
+                    sym("while"),
+                    [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0], 0],
+                    [
+                        sym("if"),
+                        [sym("=="), [sym("+"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 8], 4], sym("w")],
+                        [sym("ret"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0]]
+                    ],
+                    [sym("set!"), sym("cur"), [sym("+"), sym("cur"), 24]]
+                ],
+                [sym("ret"), 0]
+            ]
+        ],
+        [
+            sym("routine"),
             "rt_clo_name",
             [[sym("clo"), sym("val")]],
             sym("->"),
@@ -4271,22 +4295,58 @@ def xa_air_rt_core_io_err_routines():
                 sym("let*"),
                 [
                     [sym("w"), sym("i64"), [sym("val->i64"), sym("clo")]],
-                    [sym("cur"), sym("i64"), [sym("sym-addr"), "xa_exports_table"]],
-                    [sym("name"), sym("i64"), 0]
+                    [
+                        sym("name"),
+                        sym("i64"),
+                        [sym("call"), "rt_clo_name_in_table", sym("w"), [sym("sym-addr"), "xa_exports_table"]]
+                    ],
+                    [sym("tc"), sym("i64"), [sym("tc-load"), sym("base")]]
                 ],
                 [
-                    sym("while"),
-                    [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0], 0],
+                    sym("if"),
+                    [sym("and"), [sym("=="), sym("name"), 0], [sym("!="), sym("tc"), 0]],
                     [
-                        sym("if"),
-                        [sym("=="), [sym("+"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 8], 4], sym("w")],
+                        sym("progn"),
                         [
-                            sym("progn"),
-                            [sym("set!"), sym("name"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0]],
-                            [sym("break")]
+                            sym("set!"),
+                            sym("name"),
+                            [
+                                sym("call"),
+                                "rt_clo_name_in_table",
+                                sym("w"),
+                                [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 296]], 0]
+                            ]
+                        ],
+                        [
+                            sym("let"),
+                            [
+                                [
+                                    sym("node"),
+                                    sym("i64"),
+                                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 400]], 0]
+                                ]
+                            ],
+                            [
+                                sym("while"),
+                                [sym("and"), [sym("=="), sym("name"), 0], [sym("!="), sym("node"), 0]],
+                                [
+                                    sym("set!"),
+                                    sym("name"),
+                                    [
+                                        sym("call"),
+                                        "rt_clo_name_in_table",
+                                        sym("w"),
+                                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("node"), 33554376]], 0]
+                                    ]
+                                ],
+                                [
+                                    sym("set!"),
+                                    sym("node"),
+                                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("node"), 33554424]], 0]
+                                ]
+                            ]
                         ]
-                    ],
-                    [sym("set!"), sym("cur"), [sym("+"), sym("cur"), 24]]
+                    ]
                 ],
                 [
                     sym("let"),
@@ -7783,7 +7843,12 @@ def xa_air_rt_core_str_routines():
                             [sym("!="), [sym("and"), sym("ws"), 7], 2],
                             [
                                 sym("progn"),
-                                [sym("call-void"), "rt_err_expects", [sym("data"), "rt_d_efs_sapp"], sym("ws")],
+                                [
+                                    sym("if"),
+                                    [sym(">"), sym("argc"), 1030],
+                                    [sym("call-void"), "rt_err_expects", [sym("data"), "rt_d_efs_sapp"], sym("ws")],
+                                    [sym("call-void"), "rt_err_not_str"]
+                                ],
                                 [sym("ret"), [None]]
                             ]
                         ],
@@ -11464,6 +11529,7 @@ def xa_air_rt_bclo_refs_from_fn_lists(fn_lists, data, cmod, tbl):
     )
     return reverse(tail(r3))
 
+# Pre-shakes and lowers the portable runtime from a user AIR module's references with optional effect fixup.
 def xa_air_rt_shaken_mod_and_lbl_map_opts(target, user_lmod, extra_roots, fix_eff_p):
     u_refs = (
         None

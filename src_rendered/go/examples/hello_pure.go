@@ -101,6 +101,7 @@ func alAssert(ok bool, kind string) { if !ok { panic(kind + " contract failed") 
 
 // export: option, none, some, option-p, none-p, some-p, some-val, result, ok, err, result-p, ok-p, err-p, ok-val, err-msg, box, make-box, box-p, box-val, box-with-val, unwrap-or, score-result
 
+// Optional value ADT representing either absence (`None`) or a present payload (`Some`).
 type AdtCore__Option[A any] interface {
 	isAdtCore__Option()
 }
@@ -115,6 +116,7 @@ type AdtCore__Some[A any] struct {
 
 func (AdtCore__Some[A]) isAdtCore__Option() {}
 
+// Fallible outcome ADT representing either a success value (`Ok`) or an error message (`Err`).
 type AdtCore__Result[Ok any, Err any] interface {
 	isAdtCore__Result()
 }
@@ -131,6 +133,7 @@ type AdtCore__Err[Ok any, Err any] struct {
 
 func (AdtCore__Err[Ok, Err]) isAdtCore__Result() {}
 
+// Generic single-field immutable wrapper struct.
 type AdtCore__Box[A any] struct {
 	Val A
 }
@@ -202,10 +205,13 @@ func adt_core__scoreResult(opt AdtCore__Option[AdtCore__Result[int64, string]]) 
 	return result
 }
 
+// Fixed-element integer vector representing one agent's `(index, index^2)` entry.
 type EntryVec = []int64
 
+// Map associating string keys with 64-bit integer scores.
 type ScoreMap = map[string]int64
 
+// Map indexing agent name strings to their `EntryVec` pairs.
 type EntryIndex = map[string]EntryVec
 
 // Generic polymorphic pair swap demonstrating explicit function-level type parameters.

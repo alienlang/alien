@@ -33,6 +33,7 @@ def al_vec_get_or(v, i, d):  # negative i counts from the end; out of range retu
 
 # export: option, none, some, option-p, none-p, some-p, some-val, result, ok, err, result-p, ok-p, err-p, ok-val, err-msg, box, make-box, box-p, box-val, box-with-val, unwrap-or, score-result
 
+# Optional value ADT representing either absence (`None`) or a present payload (`Some`).
 @dataclass(frozen=True)
 class AdtCore__None(Generic[A]):
     pass
@@ -43,6 +44,7 @@ class AdtCore__Some(Generic[A]):
 
 AdtCore__Option = AdtCore__None[A] | AdtCore__Some[A]
 
+# Fallible outcome ADT representing either a success value (`Ok`) or an error message (`Err`).
 @dataclass(frozen=True)
 class AdtCore__Ok(Generic[Ok, Err]):
     val: Ok
@@ -53,6 +55,7 @@ class AdtCore__Err(Generic[Ok, Err]):
 
 AdtCore__Result = AdtCore__Ok[Ok, Err] | AdtCore__Err[Ok, Err]
 
+# Generic single-field immutable wrapper struct.
 @dataclass(frozen=True)
 class AdtCore__Box(Generic[A]):
     val: A
@@ -86,10 +89,13 @@ def adt_core__score_result(opt: AdtCore__Option[AdtCore__Result[int, str]]) -> i
     assert (result >= 0), "ensures"
     return result
 
+# Fixed-element integer vector representing one agent's `(index, index^2)` entry.
 type EntryVec = list[int]
 
+# Map associating string keys with 64-bit integer scores.
 type ScoreMap = dict[str, int]
 
+# Map indexing agent name strings to their `EntryVec` pairs.
 type EntryIndex = dict[str, EntryVec]
 
 # Generic polymorphic pair swap demonstrating explicit function-level type parameters.

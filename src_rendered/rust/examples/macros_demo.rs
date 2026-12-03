@@ -11,6 +11,7 @@ use macros::*;
 
 use result as result;
 
+/// Map associating string keys with 64-bit integer scores for lookup demos.
 pub type ScoreMap = HashMap<String, i64>;
 
 newtype(score, i64);

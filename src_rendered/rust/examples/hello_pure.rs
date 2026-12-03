@@ -9,18 +9,21 @@ pub mod adt {
     pub mod core {
         // export: option, none, some, option-p, none-p, some-p, some-val, result, ok, err, result-p, ok-p, err-p, ok-val, err-msg, box, make-box, box-p, box-val, box-with-val, unwrap-or, score-result
 
+        /// Optional value ADT representing either absence (`None`) or a present payload (`Some`).
         #[derive(Debug, Clone, PartialEq)]
         pub enum Option<A> {
             None,
             Some(A),
         }
 
+        /// Fallible outcome ADT representing either a success value (`Ok`) or an error message (`Err`).
         #[derive(Debug, Clone, PartialEq)]
         pub enum Result<Ok, Err> {
             Ok(Ok),
             Err(Err),
         }
 
+        /// Generic single-field immutable wrapper struct.
         pub struct Box<A> {
             pub val: A,
         }
@@ -75,10 +78,13 @@ pub mod adt {
 
 use crate::adt::core as adt;
 
+/// Fixed-element integer vector representing one agent's `(index, index^2)` entry.
 pub type EntryVec = Vec<i64>;
 
+/// Map associating string keys with 64-bit integer scores.
 pub type ScoreMap = HashMap<String, i64>;
 
+/// Map indexing agent name strings to their `EntryVec` pairs.
 pub type EntryIndex = HashMap<String, EntryVec>;
 
 /// Generic polymorphic pair swap demonstrating explicit function-level type parameters.

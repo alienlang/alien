@@ -635,7 +635,6 @@ xan_special_head_p(Op) ->
         struct -> true;
         defstruct -> true;
         data -> true;
-        type -> true;
         law -> true;
         'bidi-law' -> true;
         'verify-theorem' -> true;
@@ -2687,7 +2686,6 @@ xan_thread_bad_head_p(Hn) ->
         (Hn =:= "struct") orelse
         (Hn =:= "defstruct") orelse
         (Hn =:= "data") orelse
-        (Hn =:= "type") orelse
         (Hn =:= "module") orelse
         (Hn =:= "import") orelse
         (Hn =:= "export") orelse

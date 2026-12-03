@@ -4150,6 +4150,7 @@ pub fn xa_air_ra_clob_filter_sps(sps: Val, explicit_pos_m: Val, acc: Val) -> Val
     }
 }
 
+/// Checks whether an integer list is already strictly ascending after `prev`.
 pub fn xa_air_ra_strict_asc_loop(xs: Val, prev: Val) -> Val {
     if xs.is_none() {
         true
@@ -4160,6 +4161,7 @@ pub fn xa_air_ra_strict_asc_loop(xs: Val, prev: Val) -> Val {
     }
 }
 
+/// Normalizes an integer list into a strictly ascending sorted set, returning it unchanged when already canonical.
 pub fn xa_air_ra_ensure_iset(xs: Val) -> Val {
     if xs.is_none() {
         None
@@ -5472,6 +5474,7 @@ pub fn xa_air_ra_resolve_all_parcopies(ord: Val, blks: Val, loc_map: Val, vrep_m
     }
 }
 
+/// Shifts every `gc-slot` index in `loc-map` up by `k` to make room for saved-root GC slots.
 pub fn xa_air_ra_offset_gc_loc_only(vregs: Val, i: Val, n: Val, k: Val, loc_map: Val) -> Val {
     if (i >= n) {
         loc_map
@@ -5486,6 +5489,7 @@ pub fn xa_air_ra_offset_gc_loc_only(vregs: Val, i: Val, n: Val, k: Val, loc_map:
     }
 }
 
+/// Builds a sparse vreg-ID map containing only `"simd"` entries for fast edge-copy slot tagging.
 pub fn xa_air_ra_build_simd_vrep_map(vregs: Val, i: Val, n: Val, m: Val) -> Val {
     if (i >= n) {
         m
@@ -5500,6 +5504,7 @@ pub fn xa_air_ra_build_simd_vrep_map(vregs: Val, i: Val, n: Val, m: Val) -> Val 
     }
 }
 
+/// Returns true if any block in `ord` carries parallel edge copies requiring resolution.
 pub fn xa_air_ra_has_any_ecs_p(ord: Val, blks: Val) -> Val {
     if ord.is_none() {
         None
@@ -5764,6 +5769,7 @@ pub fn xa_air_ra_finalize_frame_and_res_opts(mode: Val, mfn: Val, target: Val, o
     ]
 }
 
+/// Finalizes frame layout and RA result with optional parcopy skipping while always building move lists.
 pub fn xa_air_ra_finalize_frame_and_res_opt(mode: Val, mfn: Val, target: Val, order: Val, ivinfo: Val, ivs: Val, loc_map: Val, gc_next: Val, raw_next: Val, raw_sizes: Val, skip_parcopy_p: Val) -> Val {
     xa_air_ra_finalize_frame_and_res_opts(mode, mfn, target, order, ivinfo, ivs, loc_map, gc_next, raw_next, raw_sizes, skip_parcopy_p, true)
 }
@@ -6145,6 +6151,7 @@ pub fn xa_air_ra_allocate_opts(mfn: Val, target: Val, need_moves_p: Val) -> Val 
     }
 }
 
+/// Full linear-scan register allocator entry point with move-list generation enabled.
 pub fn xa_air_ra_allocate(mfn: Val, target: Val) -> Val {
     xa_air_ra_allocate_opts(mfn, target, true)
 }
@@ -6471,6 +6478,7 @@ pub fn xa_air_ra_allocate_fast_opts(mfn: Val, target: Val, need_moves_p: Val) ->
     xa_air_ra_finalize_frame_and_res_opts(sym("fast"), mfn, target, order, ivinfo, ivs, nth(0, ares), nth(1, ares), nth(2, ares), nth(3, ares), None, need_moves_p)
 }
 
+/// Fast O(N) sandbox register allocator entry point with move-list generation enabled.
 pub fn xa_air_ra_allocate_fast(mfn: Val, target: Val) -> Val {
     xa_air_ra_allocate_fast_opts(mfn, target, true)
 }

@@ -5620,6 +5620,7 @@ func xaRtEmitEqbExtraOnto(acc any) any {
 		movRm(9, 6, 3),
 		cmpRr(8, 9),
 		jcc("ne", "rt_eqb_no"),
+		xaRtEmitSimdFuelOnto(8, 9, "rt_eqbi64v_fok"),
 		leaRm(7, 7, 11),
 		leaRm(6, 6, 11),
 		movRi(1, 0),
@@ -5649,15 +5650,17 @@ func xaRtEmitEqbPvecDispOnto(acc any) any {
 	)
 }
 
-// Emits length-checked raw byte-equality dispatch for i32-vec and u8-vec by reusing the 8-byte string loop.
+// Emits length-checked raw byte-equality dispatch for i32-vec and u8-vec by reusing the 8-byte string loop. The jump
+// enters past the string path's fuel charge, so it charges n/64 + 1 Tier-1 fuel (n = elements) itself first.
 func xaRtEmitEqbRawpvecOnto(lbl any, shift any, acc any) any {
 	buf := xaAsm(acc, label(lbl))
 	buf_2 := xaAsm(buf, movRm(8, 7, 3))
 	buf_3 := xaAsm(buf_2, movRm(9, 6, 3))
 	buf_4 := xaAsm(buf_3, cmpRr(8, 9))
 	buf_5 := xaAsm(buf_4, jcc("ne", "rt_eqb_no"))
+	buf_6 := xaRtEmitSimdFuelOnto(8, 9, alCat(lbl, "_fok"), buf_5)
 	return xaAsm(
-		func() any { if (shift > 0) { return xaAsm(buf_5, shlRi(8, shift)) }; return buf_5 }(),
+		func() any { if (shift > 0) { return xaAsm(buf_6, shlRi(8, shift)) }; return buf_6 }(),
 		leaRm(7, 7, 11),
 		leaRm(6, 6, 11),
 		jmp("rt_eqb_str8"),
@@ -8792,8 +8795,8 @@ func xaRtEmitMapOpsOnto(acc any) any {
 	return xaRtEmitMapExtraOnto(__th_7)
 }
 
-// Emits the common signed, unsigned, raw-struct, and packed i64-vec integer unboxer.
-// r10 selects the range and overflow diagnostic: 0=i64(oob), 1=u64(oob), 2=raw-struct(i64raw_ovf), 4=i64-vec(not_num).
+// Emit the shared signed integer unboxer and a separate modulo-2^64 unboxer for byte encoding.
+// For signed values, r10 selects the overflow diagnostic: 0=i64(oob), 2=raw-struct(i64raw_ovf), 4=i64-vec(not_num).
 func xaRtEmitValToNumOnto(acc any) any {
 	return xaAsm(
 		acc,
@@ -8821,16 +8824,32 @@ func xaRtEmitValToNumOnto(acc any) any {
 		label("rt_v2raw_big"),
 		movRi(10, 2),
 		jmp("rt_v2n_big"),
-		label("rt_val_to_u64"),
+		label("rt_val_to_low_u64"),
 		testRi(7, 7),
-		jcc("ne", "rt_v2u_big"),
-		cmpRi(7, 0),
-		jcc("l", "rt_prim_oob"),
+		jcc("e", "rt_v2i_fix"),
 		movRr(0, 7),
-		sarRi(0, 3),
+		andRi(0, 7),
+		cmpRi(0, 6),
+		jcc("ne", "rt_v2u_err"),
+		movRm(1, 7, 10),
+		movRi(0, 0),
+		cmpRi(1, 0),
+		jcc("le", "rt_v2u_low_sign"),
+		leaRm(8, 7, 18),
+		movRi(9, 0),
+		movRx32(0, 8, 9),
+		cmpRi(1, 1),
+		jcc("e", "rt_v2u_low_sign"),
+		movRi(9, 1),
+		movRx32(2, 8, 9),
+		shlRi(2, 32),
+		orRr(0, 2),
+		label("rt_v2u_low_sign"),
+		movRm(1, 7, 2),
+		cmpRi(1, 0),
+		jcc("ge", "rt_v2n_ret"),
+		negR(0),
 		ret(),
-		label("rt_v2u_big"),
-		movRi(10, 1),
 		label("rt_v2n_big"),
 		movRr(0, 7),
 		andRi(0, 7),
@@ -8855,20 +8874,16 @@ func xaRtEmitValToNumOnto(acc any) any {
 		movRm(1, 7, 2),
 		cmpRi(1, 0),
 		jcc("l", "rt_v2n_neg"),
-		cmpRi(10, 1),
-		jcc("e", "rt_v2u_ret"),
 		testRr(0, 0),
 		jcc("s", "rt_v2n_ovf"),
+		label("rt_v2n_ret"),
 		ret(),
 		label("rt_v2n_neg"),
-		cmpRi(10, 1),
-		jcc("e", "rt_v2n_ovf"),
 		movRi(2, 1),
 		shlRi(2, 63),
 		cmpRr(0, 2),
 		jcc("a", "rt_v2n_ovf"),
 		negR(0),
-		label("rt_v2u_ret"),
 		ret(),
 		label("rt_v2n_ovf"),
 		cmpRi(10, 2),
@@ -8896,7 +8911,7 @@ func xaRtEmitBytesOpsOnto(acc any) any {
 		sarRi(7, 3),
 		jmp("rt_bb_go"),
 		label("rt_bb_big"),
-		call("rt_val_to_u64"),
+		call("rt_val_to_low_u64"),
 		movRr(7, 0),
 		label("rt_bb_go"),
 		andRi(7, 255),
@@ -8911,7 +8926,7 @@ func xaRtEmitBytesOpsOnto(acc any) any {
 		sarRi(2, 3),
 		jmp("rt_bu32_go"),
 		label("rt_bu32_big"),
-		call("rt_val_to_u64"),
+		call("rt_val_to_low_u64"),
 		movRr(2, 0),
 		label("rt_bu32_go"),
 		xaRtProWith(3, 16),
@@ -8935,7 +8950,7 @@ func xaRtEmitBytesOpsOnto(acc any) any {
 		sarRi(2, 3),
 		jmp("rt_bu64_go"),
 		label("rt_bu64_big"),
-		call("rt_val_to_u64"),
+		call("rt_val_to_low_u64"),
 		movRr(2, 0),
 		label("rt_bu64_go"),
 		xaRtProWith(3, 16),
@@ -8988,7 +9003,7 @@ func xaRtEmitBytesPatchIoOnto(acc any) any {
 		push(7),
 		push(6),
 		movRr(7, 2),
-		call("rt_val_to_u64"),
+		call("rt_val_to_low_u64"),
 		movRr(2, 0),
 		pop(6),
 		pop(7),
@@ -10868,7 +10883,7 @@ func xaRtEmitI64vecOpsOnto(acc any) any {
 		ret(),
 		label("rt_b_i64_vec_make"),
 		testRi(7, 7),
-		jcc("ne", "rt_prim_oob"),
+		jcc("ne", "rt_err_not_num"),
 		sarRi(7, 3),
 		cmpRi(7, 0),
 		xaRtEmitI64vmCapOnto,
