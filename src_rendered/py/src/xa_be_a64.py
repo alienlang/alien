@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 544 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 547 fns, 0 structs | 4 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -3106,6 +3106,38 @@ def xa_be_a64_emit_static_f64_box(bits, reg, st):
     __th_3 = xa_be_a64_emit([sym("adr-lbl"), reg, lbl], __th_2)
     return xa_be_a64_emit([sym("add-i"), reg, reg, 5], __th_3)
 
+# Append a raw string .data record: 8-aligned label, the bytes, then 1..8 NULs so it stays NUL-terminated AND ends
+# 8-aligned. Records after it assume an aligned start (a static closure at an odd address tags as 5, "Not callable").
+def xa_be_a64_emit_raw_str_data(lbl, payload, cm):
+    n = al_len(payload)
+    __th_1 = cm
+    __th_2 = xa_cmod_emit_data([50], __th_1)
+    __th_3 = xa_cmod_emit_data([0, lbl], __th_2)
+    __th_4 = xa_cmod_emit_data([48, payload], __th_3)
+    return xa_cmod_emit_data([49, (xa_be_a64_align_up((n + 1), 8) - n)], __th_4)
+
+# Self-test helper: a (data "rs" "raw" s) operand of every length n..0, materialized by xa-be-a64-load-const-reg and laid
+# out by the AArch64 data pipeline from an odd offset, must get an 8-aligned label and >= 1 NUL, and end 8-aligned.
+def xa_be_a64_raw_str_align_ok_p(n):
+    if (n < 0):
+        return True
+    else:
+        dm = xa_sb_put("rs", ["raw", al_sub("0123456789abcdefghijklmnopqrstuvwxyz", 0, n)], {})
+        st = xa_be_a64_load_const_reg([sym("imm-data"), "rs"], 0, None, dm, [None, None, xa_cmod_new()])
+        forms = xa_be_a64_x86data_to_a64_loop(reverse(xa_cmod_xcmdata(nth(2, st))), None)
+        lay = xa_be_a64_layout_loop(forms, 3, 0, None, {})
+        li = nth(1, forms)
+        if (al_eq(head(li), sym("lbl")) and al_num_eq(xa_be_a64_lookup_lbl(nth(1, li), tail(lay), None), 8) and al_num_eq(head(lay), (8 + xa_be_a64_align_up((n + 1), 8)))):
+            return xa_be_a64_raw_str_align_ok_p((n - 1))
+        else:
+            return None
+
+# Self-test helper: an xa-rt-data-bclo static closure record, converted and laid out like AArch64 .data from an odd
+# offset, must self-align to 8 (its tagged value is address + 4) and span exactly 40 bytes.
+def xa_be_a64_bclo_align_ok_p():
+    lay = xa_be_a64_layout_loop(xa_be_a64_x86data_to_a64_loop(reverse(xa_rt_data_bclo("c", "f", 1, None)), None), 3, 0, None, {})
+    return (al_bool(al_num_eq(xa_be_a64_lookup_lbl("c", tail(lay), None), 8)) and al_bool(al_num_eq(head(lay), 48)))
+
 # Pack a list of bytes little-endian into 64-bit data words in the module data section.
 def xa_be_a64_emit_byte_list_data(xs, cm):
     if (xs is None):
@@ -3249,8 +3281,7 @@ def xa_be_a64_load_const_reg(op, reg, box_int_p, data_map, st):
                     lp = xa_be_a64_new_data_lbl("xba_dr_", st)
                     lbl = head(lp)
                     st1 = tail(lp)
-                    pad = al_wrap((xa_be_a64_align_up(al_len(payload), 8) - al_len(payload)))
-                    cm1 = (lambda __th_1: (lambda __th_2: (lambda __th_3: (lambda __th_4: xa_cmod_emit_data([49, (pad if (pad > 0) else 1)], __th_4))(xa_cmod_emit_data([48, payload], __th_3)))(xa_cmod_emit_data([0, lbl], __th_2)))(xa_cmod_emit_data([50], __th_1)))(nth(2, st1))
+                    cm1 = xa_be_a64_emit_raw_str_data(lbl, payload, nth(2, st1))
                     return xa_be_a64_emit([sym("adr-lbl"), reg, lbl], [nth(0, st1), nth(1, st1), cm1])
                 elif (pairp(payload) or vecp(payload)):
                     lp = xa_be_a64_new_data_lbl("xba_dr_", st)
@@ -9639,6 +9670,7 @@ def xa_be_a64_selftest():
     _e4f = (None if (al_truthy(xa_be_a64_ir_has_exact_op_p(cas_ir, [sym("stp-pre"), 14, 15, 31, -2])) and al_truthy(xa_be_a64_ir_has_exact_op_p(cas_ir, [sym("ldp-post"), 14, 15, 31, 2])) and (not al_truthy(xa_be_a64_ir_has_exact_op_p(cas_ir, [sym("stur-x"), 14, 29, -80])))) else raise_err("emit-atomic t2/t3 stack save check failed"))
     sp_off_ir = reverse(xa_be_a64_emit_store_off_onto(sym("x"), 17, 31, -300, 31, None))
     _e4g = (None if al_truthy(xa_be_a64_ir_has_exact_op_p(sp_off_ir, [sym("sub-i"), 15, 31, 284])) else raise_err("emit-store-off-onto rn=31 offset adjust check failed"))
+    _e4h = (None if (al_truthy(xa_be_a64_raw_str_align_ok_p(24)) and al_truthy(xa_be_a64_bclo_align_ok_p())) else raise_err("raw string / static closure .data 8-byte alignment check failed"))
     bad_chk = xa_be_a64_check_ir_opts([[sym("lbl"), "f"], [sym("ret")]], None, 0, None)
     bad_big = xa_be_a64_check_ir_opts([[sym("lbl"), "f"], [sym("movz"), 0, 184467440737095516160, 0], [sym("ret")]], None, 0, True)
     bad_stl = xa_be_a64_check_ir_opts([[sym("lbl"), "f"], [sym("stlxr-x"), 8, 8, 9], [sym("ret")]], None, 0, True)

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 375 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 378 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1572,6 +1572,43 @@ func xaBeX64EmitStaticF64Box(bits any, reg any, st any) any {
 	return xaBeX64Emit([]any{11, reg, 5}, __th_3)
 }
 
+// Append a raw string .data record: 8-aligned label, the bytes, then 1..8 NULs so it stays NUL-terminated AND ends
+// 8-aligned. Records after it assume an aligned start (a static closure at an odd address tags as 5, "Not callable").
+func xaBeX64EmitRawStrData(lbl any, payload any, cm any) any {
+	n := alLen(payload)
+	__th_1 := cm
+	__th_2 := xaCmodEmitData([]any{50}, __th_1)
+	__th_3 := xaCmodEmitData([]any{0, lbl}, __th_2)
+	__th_4 := xaCmodEmitData([]any{48, payload}, __th_3)
+	return xaCmodEmitData([]any{49, alWrap((xaBeX64AlignUp(alWrap((n + 1)), 8) - n))}, __th_4)
+}
+
+// Self-test helper: a (data "rs" "raw" s) operand of every length n..0, materialized by xa-be-x64-load-const-reg and laid
+// out from an odd offset, must get an 8-aligned label and >= 1 NUL, and end 8-aligned.
+func xaBeX64RawStrAlignOkP(n any) any {
+	if (n < 0) {
+		return true
+	} else {
+		dm := xaSbPut("rs", []any{"raw", alSub("0123456789abcdefghijklmnopqrstuvwxyz", 0, n)}, map[any]any{})
+		st := xaBeX64LoadConstReg([]any{alSym("imm-data"), "rs"}, 0, nil, dm, []any{nil, nil, xaCmodNew()})
+		items := reverse(xaCmodXcmdata(nth(2, st)))
+		p1 := xaPass1Loop(items, 3, 0, nil)
+		li := nth(1, items)
+		if ((alHead(li) == 0) && (xaLookupLabel(nth(1, li), alTail(p1)) == 8) && (alHead(p1) == alWrap((8 + xaBeX64AlignUp(alWrap((n + 1)), 8))))) {
+			return xaBeX64RawStrAlignOkP(alWrap((n - 1)))
+		} else {
+			return nil
+		}
+	}
+}
+
+// Self-test helper: an xa-rt-data-bclo static closure record laid out from an odd offset must self-align to 8 (its
+// tagged value is address + 4) and span exactly 40 bytes.
+func xaBeX64BcloAlignOkP() any {
+	p1 := xaPass1Loop(reverse(xaRtDataBclo("c", "f", 1, nil)), 3, 0, nil)
+	return ((xaLookupLabel("c", alTail(p1)) == 8) && (alHead(p1) == 48))
+}
+
 // Pack a list of byte values little-endian into 64-bit data words in the module data section.
 func xaBeX64EmitByteListData(xs any, cm any) any {
 	if (xs == nil) {
@@ -1750,14 +1787,7 @@ func xaBeX64LoadConstReg(op any, reg any, boxIntP any, dataMap any, st any) any 
 					lp := xaBeX64NewDataLbl("xbx_dr_", st)
 					lbl := alHead(lp)
 					st1 := alTail(lp)
-					pad := alWrap((xaBeX64AlignUp(alLen(payload), 8) - alLen(payload)))
-					cm1 := func() any {
-	__th_1 := nth(2, st1)
-	__th_2 := xaCmodEmitData([]any{50}, __th_1)
-	__th_3 := xaCmodEmitData([]any{0, lbl}, __th_2)
-	__th_4 := xaCmodEmitData([]any{48, payload}, __th_3)
-	return xaCmodEmitData([]any{49, func() any { if (pad > 0) { return pad }; return 1 }()}, __th_4)
-}()
+					cm1 := xaBeX64EmitRawStrData(lbl, payload, nth(2, st1))
 					return xaBeX64Emit([]any{15, reg, lbl}, []any{nth(0, st1), nth(1, st1), cm1})
 				} else if (pairp(payload) || vecp(payload)) {
 					lp := xaBeX64NewDataLbl("xbx_dr_", st)
@@ -10516,9 +10546,10 @@ func xaBeX64Selftest() any {
 	biBjOk := (xaBeX64BoolJoinInfo([]any{alSym("air-blk"), 1, "j", []any{[]any{"p", "i64", nil}}, xaAirListToVec([]any{xaAirMkInst([]any{[]any{"q", "b1"}}, "l.eq", []any{[]any{alSym("var"), "p"}, []any{alSym("imm-i"), -9223372036854775808}}, nil, nil, nil)}), xaAirMkTerm(alSym("br"), []any{[]any{alSym("var"), "q"}, []any{alSym("blk-ref"), "t", nil}, []any{alSym("blk-ref"), "f", nil}}, nil, nil), nil}, 1, xaSbPut("p", 1, xaSbPut("q", 1, map[any]any{}))) == nil)
 	flPeep := xaBeX64PeepRun([]any{[]any{23, 0, 1}, []any{28, 0, 0}, []any{5, "e", 10}, []any{1, 2, 3}, []any{76, "o", 2, 1}, []any{0, 10}}, xaSbPut(10, true, map[any]any{}), -1000000000, true, nil, nil, nil, nil, nil)
 	advOk := alAnd((!alTruthy(xaAirErrP(bjRes))), func() any { return alAnd(xaBeX64IrHasOpP(bjIr, 140), func() any { return alAnd(biAndOk, func() any { return alAnd(biBjOk, func() any { return xaBeX64IrHasExactOpP(flPeep, []any{28, 0, 0}) }) }) }) })
-	allOk := alAnd(abiOk, func() any { return alAnd(parsedOk, func() any { return alAnd(fullOk, func() any { return alAnd(fastOk, func() any { return alAnd(m3Checks, func() any { return alAnd(peepOk, func() any { return alAnd(vbOk, func() any { return alAnd(csOk, func() any { return alAnd(parLblOk, func() any { return alAnd(negOk, func() any { return alAnd(h2Ok, func() any { return alAnd(selfCountedOk, func() any { return alAnd(privOk, func() any { return alAnd(m4bOk, func() any { return alAnd(shOk, func() any { return alAnd(limOk, func() any { return alAnd(sxOk, func() any { return alAnd(r3Ok, func() any { return alAnd(r4eOk, func() any { return alAnd(r5Ok, func() any { return advOk }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) })
+	rawOk := alAnd(xaBeX64RawStrAlignOkP(24), func() any { return xaBeX64BcloAlignOkP() })
+	allOk := alAnd(abiOk, func() any { return alAnd(parsedOk, func() any { return alAnd(fullOk, func() any { return alAnd(fastOk, func() any { return alAnd(m3Checks, func() any { return alAnd(peepOk, func() any { return alAnd(vbOk, func() any { return alAnd(csOk, func() any { return alAnd(parLblOk, func() any { return alAnd(negOk, func() any { return alAnd(h2Ok, func() any { return alAnd(selfCountedOk, func() any { return alAnd(privOk, func() any { return alAnd(m4bOk, func() any { return alAnd(shOk, func() any { return alAnd(limOk, func() any { return alAnd(sxOk, func() any { return alAnd(r3Ok, func() any { return alAnd(r4eOk, func() any { return alAnd(r5Ok, func() any { return alAnd(advOk, func() any { return rawOk }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) })
 	if alTruthy(allOk) {
-		return xaAirOk([]any{alSym("abi"), abiOk, alSym("full"), fullOk, alSym("fast"), fastOk, alSym("m3"), m3Checks, alSym("peephole"), peepOk, alSym("val-bits"), vbOk, alSym("clo-self"), csOk, alSym("par-lbl"), parLblOk, alSym("neg-caught"), negOk, alSym("h2-big-shift"), h2Ok, alSym("priv"), privOk, alSym("m4b"), m4bOk, alSym("shift-clobber"), shOk, alSym("limits"), limOk, alSym("sib-loadx-storex"), sxOk, alSym("r3"), r3Ok, alSym("r4e"), r4eOk, alSym("r5"), r5Ok, alSym("n-funcs"), func() any { if alTruthy(fullOk) { return xaListLen(nth(0, alTail(resFull))) }; return 0 }()})
+		return xaAirOk([]any{alSym("abi"), abiOk, alSym("full"), fullOk, alSym("fast"), fastOk, alSym("m3"), m3Checks, alSym("peephole"), peepOk, alSym("val-bits"), vbOk, alSym("clo-self"), csOk, alSym("par-lbl"), parLblOk, alSym("neg-caught"), negOk, alSym("h2-big-shift"), h2Ok, alSym("priv"), privOk, alSym("m4b"), m4bOk, alSym("shift-clobber"), shOk, alSym("limits"), limOk, alSym("sib-loadx-storex"), sxOk, alSym("r3"), r3Ok, alSym("r4e"), r4eOk, alSym("r5"), r5Ok, alSym("raw-data"), rawOk, alSym("n-funcs"), func() any { if alTruthy(fullOk) { return xaListLen(nth(0, alTail(resFull))) }; return 0 }()})
 	} else {
 		return xaAirErr([]any{alSym("abi"), abiOk, alSym("parsed"), func() any { if alTruthy(parsedOk) { return true }; return alTail(pr) }(), alSym("full"), func() any { if alTruthy(xaAirErrP(resFull)) { return alTail(resFull) }; return fullOk }(), alSym("fast"), func() any { if alTruthy(xaAirErrP(resFast)) { return alTail(resFast) }; return fastOk }(), alSym("m3"), m3Checks, alSym("peephole"), peepOk, alSym("val-bits"), func() any { if alTruthy(xaAirErrP(vbRes)) { return alTail(vbRes) }; return vbOk }(), alSym("clo-self"), func() any { if alTruthy(xaAirErrP(csResFull)) { return alTail(csResFull) }; return csOk }(), alSym("par-lbl"), parLblOk, alSym("neg-caught"), negOk, alSym("h2-big-shift"), func() any { if alTruthy(xaAirErrP(h2Res)) { return alTail(h2Res) }; return h2Ok }(), alSym("priv"), func() any { if alTruthy(xaAirErrP(privResFull)) { return alTail(privResFull) }; return privOk }(), alSym("m4b"), func() any {
 	if alTruthy(xaAirErrP(m4bRes)) {
@@ -10536,7 +10567,7 @@ func xaBeX64Selftest() any {
 	} else {
 		return []any{alSym("nogc"), r3NogcOk, alSym("chk"), xaBeX64CheckAllFnsIr(r3Irs, xaAirModFuncs(r3Mod)), alSym("clz"), []any{xaBeX64IrHasOpP(r3ClzIr, 139), (!(alTruthy(xaBeX64IrHasOpP(r3ClzIr, 18))))}, alSym("mem"), []any{xaBeX64IrHasExactOpP(r3MemIr, []any{4, 0, 72340172838076673}), xaBeX64IrHasOpP(r3MemIr, 37), xaBeX64IrHasExactOpP(r3MemIr, []any{3, 7, 0, 0}), xaBeX64IrHasOpP(r3MemIr, 39), xaBeX64IrHasOpP(r3MemIr, 55), xaBeX64IrHasOpP(r3MemIr, 54)}, alSym("sel"), []any{xaBeX64IrHasOpP(r3SelIr, 76), xaBeX64IrCountOp(r3SelIr, 5, 0), (!(alTruthy(xaBeX64IrHasOpP(r3SelIr, 7)))), (!(alTruthy(xaBeX64IrHasOpP(r3SelIr, 18)))), xaBeX64IrHasExactOpP(selCAlias, []any{28, 0, 0}), xaBeX64IrHasExactOpP(selCAlias, []any{76, "ne", 0, 1}), xaBeX64IrHasExactOpP(selTAlias, []any{76, "e", 1, 11}), xaBeX64IrHasExactOpP(selFAlias, []any{76, "ne", 2, 11}), xaBeX64IrHasOpP(selStrC, 5)}, alSym("frameless"), []any{(!(alTruthy(xaBeX64IrHasOpP(r3LoadIr, 18)))), xaBeX64IrHasOpP(r3BswIr, 18)}}
 	}
-}(), alSym("r4e"), func() any { if alTruthy(xaAirErrP(r4eRes)) { return alTail(r4eRes) }; return r4eOk }(), alSym("r5"), func() any { if alTruthy(xaAirErrP(r5Res)) { return alTail(r5Res) }; return r5Ok }()})
+}(), alSym("r4e"), func() any { if alTruthy(xaAirErrP(r4eRes)) { return alTail(r4eRes) }; return r4eOk }(), alSym("r5"), func() any { if alTruthy(xaAirErrP(r5Res)) { return alTail(r5Res) }; return r5Ok }(), alSym("raw-data"), rawOk})
 	}
 }
 
