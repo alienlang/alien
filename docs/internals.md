@@ -217,7 +217,7 @@ A future Alien runtime/backend targeting massively concurrent server workloads (
 
 ## Additional Measured Performance
 
-*(Linux x86-64; see [Benchmarks & Charts](benchmarks.md#7-additional-measured-performance-linux-x86-64) for SVG charts and auto-updated Mini-Alien / Lean 4 tables, and [`../bench/BENCHMARK.md`](../bench/BENCHMARK.md) for full methodology, hardware notes, and optimization history.)*
+*(Linux x86-64; see [Benchmarks & Charts](benchmarks.md#6-additional-measured-performance-linux-x86-64) for SVG charts and auto-updated Mini-Alien / Lean 4 tables, and [`../bench/BENCHMARK.md`](../bench/BENCHMARK.md) for full methodology, hardware notes, and optimization history.)*
 
 | Benchmark | Baseline | Alien Native ELF64 | Speedup |
 |---|---:|---:|---:|

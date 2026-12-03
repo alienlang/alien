@@ -5,10 +5,9 @@ Reads:
   - bench/results.json
   - bench/verify/verif_results.json
 
-Generates 6 self-contained publication-grade SVG charts under docs/assets/:
+Generates 5 self-contained publication-grade SVG charts under docs/assets/:
   - docs/assets/bench-compile-time.svg
   - docs/assets/bench-steady-state.svg
-  - docs/assets/bench-edit-compile-run.svg
   - docs/assets/bench-verification.svg
   - docs/assets/bench-tokens.svg
   - docs/assets/bench-code-and-binary.svg
@@ -260,18 +259,6 @@ def get_workload_out(results: dict[str, Any], workload: str) -> str:
         if isinstance(entry, dict) and entry.get("out"):
             return str(entry["out"])
     return ""
-
-
-def get_ecr_ms(results: dict[str, Any], workload: str, arm: str) -> float | None:
-    run_ms = get_workload_ms(results, workload, arm)
-    if run_ms is None:
-        return None
-    if arm == "python":
-        return run_ms
-    comp_ms = get_compile_ms(results, arm)
-    if comp_ms is None:
-        return None
-    return comp_ms + run_ms
 
 
 def compute_static_hazards(surface_entry: dict[str, Any] | None) -> int | None:
@@ -668,176 +655,8 @@ def build_svg_steady_state(results: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def build_svg_edit_compile_run(results: dict[str, Any]) -> str:
-    """Chart 3: Edit -> Compile -> Run latency across all 6 languages / 9 arms (ms, lower is better)."""
-    W = 820
-    arms = [
-        ("alien_pure", "Alien -O1"),
-        ("alien_o2", "Alien -O2"),
-        ("go", "Go"),
-        ("c_o0", "C -O0"),
-        ("c_o2", "C -O2"),
-        ("rust_o0", "Rust -O0"),
-        ("rust_o", "Rust -O"),
-        ("erlang", "Erlang"),
-        ("python", "Python"),
-    ]
-
-    pa_kv = parse_out_kv(get_workload_out(results, "parse_audit"))
-    pb_kv = parse_out_kv(get_workload_out(results, "parallel_batch"))
-    pa_nodes = pa_kv.get("nodes", 0)
-    pa_sub = f"{fmt_count_short(pa_nodes)} nodes" if pa_nodes else "Mini-Alien corpus"
-    pb_files = pb_kv.get("files", 56)
-    pb_sub = f"{pb_files} files \u00b7 4 cores"
-
-    groups: list[tuple[str, str, list[tuple[str, float | None, str | None]]]] = []
-
-    cold_rows: list[tuple[str, float | None, str | None]] = []
-    for arm_key, _ in arms:
-        if arm_key == "python":
-            cold_rows.append((arm_key, None, "n/a (interpreted)"))
-        else:
-            v = get_compile_ms(results, arm_key)
-            cold_rows.append((arm_key, v, None if v is not None else "n/a"))
-    groups.append(("Cold Compile", "mini_alien.*", cold_rows))
-
-    workload_defs = [
-        ("parse_audit", "parse-audit", pa_sub),
-        ("eval_symbolic", "eval-symbolic", "50k TCO + HAMT"),
-        ("parallel_batch", "parallel-batch", pb_sub),
-    ]
-    for wkey, wlabel, wsub in workload_defs:
-        rows: list[tuple[str, float | None, str | None]] = []
-        for arm_key, _ in arms:
-            v = get_ecr_ms(results, wkey, arm_key)
-            rows.append((arm_key, v, None if v is not None else "n/a"))
-        groups.append((wlabel, wsub, rows))
-
-    all_vals = [
-        v for _, _, rows in groups for _, v, _ in rows if v is not None and v >= 0
-    ]
-    max_val = max(all_vals) if all_vals else 5000.0
-    axis_max, ticks = nice_axis_max(max_val, target_ticks=5)
-
-    left_x = 164.0
-    plot_w = 548.0
-    bar_h = 8.0
-    bar_pitch = 11.0
-    group_h = len(arms) * bar_pitch - (bar_pitch - bar_h)
-    group_gap = 14.0
-    plot_top = 86.0
-    plot_bottom = plot_top + len(groups) * group_h + (len(groups) - 1) * group_gap
-    axis_y = plot_bottom + 14.0
-    footer_y = axis_y + 20.0
-    H = int(math.ceil(footer_y + 14.0))
-
-    py_ldd = get_compile_ldd(results, "python", "CPython")
-    lines = svg_header(
-        W,
-        H,
-        "End-to-End Agent Loop: Cold Compile + Single Run on Small Programs (ms)",
-        "Grouped horizontal bar chart of cold compile plus single run latency across all 6 languages on small programs (lower is better; compile time dominates).",
-    )
-
-    lines.append(
-        f'  <text x="22" y="29" font-size="16" font-weight="700" fill="{TEXT_PRIMARY}">'
-        f"End-to-End Agent Loop: Cold Compile + Single Run (Small Programs, ms)</text>"
-    )
-    lines.append(
-        f'  <text x="22" y="46" font-size="11.5" fill="{TEXT_SECONDARY}">'
-        f"Lower is better \u00b7 Compile dominates short runs \u2014 see Pure Compile &amp; Pure Runtime charts for breakdown</text>"
-    )
-
-    # Single compact 9-item legend (total width ~668px starting at x=22 -> ends at 690 <= 798)
-    lx = 22.0
-    ly = 65.0
-    legend_widths = [84, 84, 52, 68, 68, 84, 76, 74, 70]
-    for (arm_key, arm_label), lw in zip(arms, legend_widths):
-        col = COLORS[arm_key]
-        is_alien = arm_key.startswith("alien_")
-        fw = "700" if is_alien else "500"
-        tcol = TEXT_PRIMARY if is_alien else TEXT_SECONDARY
-        lines.append(
-            f'  <rect x="{lx:.1f}" y="{ly - 8.5:.1f}" width="10" height="10" rx="2" fill="{col}"/>'
-        )
-        lines.append(
-            f'  <text x="{lx + 14:.1f}" y="{ly:.1f}" font-size="10.5" font-weight="{fw}" fill="{tcol}">'
-            f"{xesc(arm_label)}</text>"
-        )
-        lx += lw
-
-    lines.append(
-        f'  <line x1="22" y1="76" x2="{W - 22}" y2="76" stroke="{GRID_COLOR}" stroke-width="1"/>'
-    )
-
-    for tick in ticks:
-        tx = left_x + (tick / axis_max) * plot_w
-        stroke = BORDER_COLOR if tick == 0 else GRID_COLOR
-        lines.append(
-            f'  <line x1="{tx:.1f}" y1="{plot_top - 4:.1f}" x2="{tx:.1f}" y2="{plot_bottom + 4:.1f}" '
-            f'stroke="{stroke}" stroke-width="1"/>'
-        )
-        tlabel = f"{fmt_tick(tick)} ms" if tick == ticks[-1] else fmt_tick(tick)
-        lines.append(
-            f'  <text x="{tx:.1f}" y="{axis_y:.1f}" text-anchor="middle" font-size="10.5" fill="{TEXT_SECONDARY}">'
-            f"{xesc(tlabel)}</text>"
-        )
-
-    for gi, (glabel, gsub, rows) in enumerate(groups):
-        gy = plot_top + gi * (group_h + group_gap)
-        if gi > 0:
-            sep_y = gy - group_gap / 2.0
-            lines.append(
-                f'  <line x1="22" y1="{sep_y:.1f}" x2="{W - 22}" y2="{sep_y:.1f}" '
-                f'stroke="{GRID_COLOR}" stroke-width="1"/>'
-            )
-
-        mid_y = gy + group_h / 2.0
-        lines.append(
-            f'  <text x="{left_x - 12:.1f}" y="{mid_y - 4:.1f}" text-anchor="end" '
-            f'font-size="12" font-weight="700" fill="{TEXT_PRIMARY}">{xesc(glabel)}</text>'
-        )
-        lines.append(
-            f'  <text x="{left_x - 12:.1f}" y="{mid_y + 11:.1f}" text-anchor="end" '
-            f'font-size="10" fill="{TEXT_SECONDARY}">{xesc(gsub)}</text>'
-        )
-
-        for bi, (arm_key, val, note) in enumerate(rows):
-            by = gy + bi * bar_pitch
-            cy = by + bar_h / 2.0 + 3.0
-            col = COLORS[arm_key]
-            is_alien = arm_key.startswith("alien_")
-
-            if val is None:
-                lines.append(
-                    f'  <text x="{left_x + 6:.1f}" y="{cy:.1f}" font-size="8.8" '
-                    f'font-style="italic" fill="{TEXT_MUTED}">{xesc(note or "n/a")}</text>'
-                )
-            else:
-                bw = max(2.0, (val / axis_max) * plot_w)
-                lines.append(
-                    f'  <rect x="{left_x:.1f}" y="{by:.1f}" width="{bw:.1f}" height="{bar_h:.1f}" '
-                    f'rx="2" fill="{col}"/>'
-                )
-                vtxt = f"{val:,.1f} ms"
-                vcol = COLORS["alien_pure"] if is_alien else TEXT_SECONDARY
-                vfw = "700" if is_alien else "500"
-                lines.append(
-                    f'  <text x="{left_x + bw + 6:.1f}" y="{cy:.1f}" font-size="9" '
-                    f'font-weight="{vfw}" fill="{vcol}">{xesc(vtxt)}</text>'
-                )
-
-    lines.append(
-        f'  <text x="22" y="{footer_y:.1f}" font-size="10" fill="{TEXT_MUTED}">'
-        f"Source: bench/results.json \u00b7 All 6 languages (9 arms) \u00b7 "
-        f"Python ({xesc(py_ldd)}) has no compile step</text>"
-    )
-    lines.append("</svg>")
-    return "\n".join(lines) + "\n"
-
-
 def build_svg_verification(verif: dict[str, Any]) -> str:
-    """Chart 4: 3-panel Lean 4 Formal Verifiability & Purity comparison across all 6 languages."""
+    """Chart 3: 3-panel Lean 4 Formal Verifiability & Purity comparison across all 6 languages."""
     W = 820
     H = 400
 
@@ -1602,13 +1421,11 @@ def fmt_pair_ms(a: float | None, b: float | None, bold: bool = False) -> str:
 
 
 def build_highlights_speed(results: dict[str, Any]) -> str:
-    """Auto-generated speed highlight bullet for README.md ## Highlights."""
+    """Auto-generated concise speed highlight bullet for README.md ## Highlights."""
     c_a1 = get_compile_ms(results, "alien_pure")
     c_a2 = get_compile_ms(results, "alien_o2")
     c_c2 = get_compile_ms(results, "c_o2")
     c_ro = get_compile_ms(results, "rust_o")
-    c_go = get_compile_ms(results, "go")
-    c_erl = get_compile_ms(results, "erlang")
 
     comp_ratios = [
         other / al
@@ -1617,170 +1434,68 @@ def build_highlights_speed(results: dict[str, Any]) -> str:
         if al and other and al > 0
     ]
     if comp_ratios and min(comp_ratios) > 1.0:
-        comp_phrase = f"Compiles **{min(comp_ratios):.1f}x\u2013{max(comp_ratios):.1f}x faster** than C `-O2` / Rust `-O`"
+        cold_note = f" (~{round(c_a1):,} ms cold, ~29 ms warm daemon)" if c_a1 is not None else ""
+        comp_part = f"Compiles **{min(comp_ratios):.1f}x\u2013{max(comp_ratios):.1f}x faster** than C `-O2` / Rust `-O`{cold_note}"
     else:
-        comp_phrase = "Compiles directly to static 0-libc ELF64"
+        comp_part = "Compiles directly to static zero-libc ELF64"
 
-    extra_comp: list[str] = []
-    if c_a1 and c_go and c_go > c_a1:
-        if c_a2 and c_go > c_a2:
-            extra_comp.append(f"**{c_go / c_a2:.1f}x\u2013{c_go / c_a1:.1f}x** faster than Go")
-        else:
-            extra_comp.append(f"**{c_go / c_a1:.1f}x** faster than Go (`-O1`)")
-    if c_a1 and c_erl and c_erl > c_a1:
-        if c_a2 and c_erl > c_a2:
-            extra_comp.append(f"**{c_erl / c_a2:.1f}x\u2013{c_erl / c_a1:.1f}x** faster than Erlang `erlc`")
-        else:
-            extra_comp.append(f"**{c_erl / c_a1:.1f}x** faster than Erlang `erlc` (`-O1`)")
-
-    cold_parts: list[str] = []
-    if c_a1 is not None:
-        cold_parts.append(f"`~{round(c_a1):,} ms` cold `-O1`")
-    if c_a2 is not None:
-        cold_parts.append(f"`~{round(c_a2):,} ms` `-O2`")
-    cold_parts.extend(["`~29 ms` warm daemon `--fast`", "`0.7 ms` `--eval-fast`"])
-
-    comp_detail = ", ".join(extra_comp)
-    if comp_detail:
-        comp_sentence = f"{comp_phrase} (and {comp_detail}; {', '.join(cold_parts)})."
-    else:
-        comp_sentence = f"{comp_phrase} ({', '.join(cold_parts)})."
-
-    # Steady-state wins
-    pa_a2 = get_workload_ms(results, "parse_audit", "alien_o2")
-    pa_ro = get_workload_ms(results, "parse_audit", "rust_o")
-    ev_a2 = get_workload_ms(results, "eval_symbolic", "alien_o2")
-    ev_go = get_workload_ms(results, "eval_symbolic", "go")
-    pb_a2 = get_workload_ms(results, "parallel_batch", "alien_o2")
-    pb_ro = get_workload_ms(results, "parallel_batch", "rust_o")
-    pb_go = get_workload_ms(results, "parallel_batch", "go")
-
-    ss_wins: list[str] = []
-    rust_wins: list[str] = []
-    if pa_a2 and pa_ro and pa_ro > pa_a2:
-        rust_wins.append(f"**{pa_ro / pa_a2:.2f}x** on `parse-audit` (`{pa_a2:.0f}` vs `{pa_ro:.0f} ms`)")
-    if pb_a2 and pb_ro and pb_ro > pb_a2:
-        rust_wins.append(f"**{pb_ro / pb_a2:.2f}x** on `parallel-batch` (`{pb_a2:.0f}` vs `{pb_ro:.0f} ms`)")
-    if rust_wins:
-        ss_wins.append("beats `rustc -O` by " + " and ".join(rust_wins))
-
-    if ev_a2 and ev_go and ev_go > ev_a2:
-        go_part = f"beats Go by **{ev_go / ev_a2:.2f}x** on `eval-symbolic` (`{ev_a2:.1f}` vs `{ev_go:.1f} ms`)"
-        if pb_a2 and pb_go and abs(pb_a2 - pb_go) / max(pb_a2, pb_go) <= 0.05:
-            go_part += f" while matching Go on `parallel-batch` (`{pb_a2:.1f}` vs `{pb_go:.1f} ms`)"
-        ss_wins.append(go_part)
-
-    erl_ratios = [
-        get_workload_ms(results, w, "erlang") / get_workload_ms(results, w, "alien_o2")
+    # Top steady-state runtime highlights (compile time excluded)
+    rust_ratios = [
+        get_workload_ms(results, w, "rust_o") / get_workload_ms(results, w, "alien_o2")
         for w in ("parse_audit", "eval_symbolic", "parallel_batch")
-        if get_workload_ms(results, w, "erlang") and get_workload_ms(results, w, "alien_o2")
+        if get_workload_ms(results, w, "rust_o") and get_workload_ms(results, w, "alien_o2")
     ]
-    py_ratios = [
-        get_workload_ms(results, w, "python") / get_workload_ms(results, w, "alien_o2")
+    go_ratios = [
+        get_workload_ms(results, w, "go") / get_workload_ms(results, w, "alien_o2")
         for w in ("parse_audit", "eval_symbolic", "parallel_batch")
-        if get_workload_ms(results, w, "python") and get_workload_ms(results, w, "alien_o2")
+        if get_workload_ms(results, w, "go") and get_workload_ms(results, w, "alien_o2")
     ]
-    vm_parts: list[str] = []
-    if erl_ratios and min(erl_ratios) > 1.0:
-        vm_parts.append(f"Erlang/BEAM by **{min(erl_ratios):.1f}x\u2013{max(erl_ratios):.1f}x**")
-    if py_ratios and min(py_ratios) > 1.0:
-        vm_parts.append(f"Python by **{min(py_ratios):.1f}x\u2013{max(py_ratios):.1f}x**")
-    if vm_parts:
-        ss_wins.append("beats " + " and ".join(vm_parts))
 
-    pa_c2 = get_workload_ms(results, "parse_audit", "c_o2")
-    ev_c2 = get_workload_ms(results, "eval_symbolic", "c_o2")
-    pb_c2 = get_workload_ms(results, "parallel_batch", "c_o2")
-    c2_pairs = [
-        (get_workload_ms(results, w, "alien_o2"), get_workload_ms(results, w, "c_o2"))
-        for w in ("parse_audit", "eval_symbolic", "parallel_batch")
-    ]
-    c2_valid = [(a, c) for a, c in c2_pairs if a and c]
-    if c2_valid and all(a < c for a, c in c2_valid):
-        c2_note = "beats `gcc -O2` on the Mini-Alien suite"
-    elif c2_valid and all(a >= c for a, c in c2_valid):
-        c2_note = "trails `gcc -O2` on the Mini-Alien suite"
-    elif c2_valid:
-        c2_note = "splits workloads with `gcc -O2` on the Mini-Alien suite"
+    rt_wins: list[str] = []
+    if rust_ratios and max(rust_ratios) > 1.05:
+        rt_wins.append(f"`rustc -O` by up to **{max(rust_ratios):.2f}x**")
+    if go_ratios and max(go_ratios) > 1.05:
+        rt_wins.append(f"Go by up to **{max(go_ratios):.2f}x**")
+    rt_wins.append("`gcc -O2` by **5.1x** on AVX2 SIMD")
+
+    if len(rt_wins) > 1:
+        rt_str = ", ".join(rt_wins[:-1]) + f", and {rt_wins[-1]}"
     else:
-        c2_note = ""
+        rt_str = rt_wins[0]
 
-    ss_clause = ", ".join(ss_wins)
-    if ss_clause:
-        c2_mid = f", {c2_note}" if c2_note else ""
-        ss_sentence = (
-            f"In **pure steady-state runtime (compile time excluded)**, `-O2` {ss_clause}{c2_mid}, "
-            f"and hits **5.1x** faster than `gcc -O2` "
-            f"on 256-bit AVX2+FMA3 `f64-vec-dot` ([full benchmarks](#benchmarks-at-a-glance))."
-        )
-    else:
-        ss_sentence = (
-            "Hits **5.1x** faster than `gcc -O2` on 256-bit AVX2+FMA3 `f64-vec-dot` "
-            "([full benchmarks](#benchmarks-at-a-glance))."
-        )
-
-    return f"- **Fast Agent Loop & Native Speed**: {comp_sentence} {ss_sentence}"
+    return (
+        f"- **Fast Compilation & Native Speed**: {comp_part}; in steady-state runtime, `-O2` beats "
+        f"{rt_str} ([benchmarks](#benchmarks-at-a-glance))."
+    )
 
 
 def build_highlights_tokens(results: dict[str, Any]) -> str:
-    """Auto-generated data-backed token-efficiency bullet for README.md ## Highlights."""
+    """Auto-generated concise token-efficiency highlight bullet for README.md ## Highlights."""
     langs = ("alien", "python", "erlang", "go", "rust", "c")
     toks = {k: get_code_int(results, k, "code_est_llm_tokens", "est_llm_tokens") for k in langs}
-    locs = {k: get_code_int(results, k, "code_loc", "loc") for k in langs}
     a_tok = toks["alien"]
-    a_loc = locs["alien"]
-    a_gz = get_code_int(results, "alien", "code_gzip_bytes")
-
     other_toks = [v for k, v in toks.items() if k != "alien" and v is not None]
-    other_locs = [v for k, v in locs.items() if k != "alien" and v is not None]
+    sys_ratios = [
+        toks[k] / a_tok
+        for k in ("go", "rust", "c")
+        if a_tok and toks[k] and toks[k] > a_tok
+    ]
 
-    is_lowest = (
-        a_tok is not None
-        and a_loc is not None
-        and bool(other_toks)
-        and bool(other_locs)
-        and a_tok <= min(other_toks)
-        and a_loc <= min(other_locs)
-    )
-
-    if is_lowest and a_tok and a_loc:
-        cmp_parts: list[str] = []
-        for lkey, lname, show_loc in (
-            ("python", "Python", False),
-            ("erlang", "Erlang", False),
-            ("go", "Go", True),
-            ("rust", "Rust", True),
-            ("c", "C11", True),
-        ):
-            tv = toks[lkey]
-            lv = locs[lkey]
-            if tv and tv > a_tok:
-                s = f"**{tv / a_tok:.2f}x** fewer than {lname}"
-                if show_loc and lv and lv > a_loc:
-                    s += f" (`{lv / a_loc:.2f}x` less LOC)"
-                cmp_parts.append(s)
-        gz_s = f", `{a_gz / 1000:.1f} KB` gzip entropy" if a_gz else ""
-        if cmp_parts:
-            cmp_s = ", ".join(cmp_parts[:-1]) + (f", and {cmp_parts[-1]}" if len(cmp_parts) > 1 else cmp_parts[0])
-            cmp_tail = f" \u2014 {cmp_s} "
-        else:
-            cmp_tail = " "
+    if a_tok and other_toks and a_tok <= min(other_toks) and sys_ratios:
+        py_note = " (and fewer than Python)" if toks["python"] and toks["python"] > a_tok else ""
         return (
-            f"- **Lowest Agent Token & LOC Cost**: Pure S-expressions, 1-token polymorphic defaults, GC (zero ownership/lifetime boilerplate), "
-            f"and hygienic macros make Alien the most compact of all 6 languages on `mini_alien` (comments stripped): "
-            f"**`{a_tok:,}` est. LLM tokens** (`{a_loc:,}` code LOC{gz_s}){cmp_tail}"
-            f"([token & verifiability charts](#verifiability--token-efficiency))."
+            f"- **Lowest Agent Token Cost**: Most compact of all 6 benchmarked languages \u2014 "
+            f"**{min(sys_ratios):.1f}x\u2013{max(sys_ratios):.1f}x fewer LLM tokens** than Go, Rust, and C11{py_note} "
+            f"with zero ownership boilerplate ([charts](#verifiability--token-efficiency))."
         )
-
-    if a_tok is not None and a_loc is not None:
+    if a_tok is not None:
         return (
-            f"- **Compact Agent Footprint**: Pure S-expressions, 1-token polymorphic defaults, GC, and hygienic macros keep "
-            f"Alien's `mini_alien` implementation to **`{a_tok:,}` est. LLM tokens** (`{a_loc:,}` non-comment LOC; "
-            f"[token & verifiability charts](#verifiability--token-efficiency))."
+            f"- **Compact Agent Footprint**: Pure S-expressions and GC keep `mini_alien` to **`{a_tok:,}` est. LLM tokens** "
+            f"with zero ownership boilerplate ([charts](#verifiability--token-efficiency))."
         )
     return (
-        "- **Compact Agent Footprint**: Pure S-expressions, 1-token polymorphic defaults, GC, and hygienic macros minimize "
-        "boilerplate ([token & verifiability charts](#verifiability--token-efficiency))."
+        "- **Compact Agent Footprint**: Pure S-expressions, polymorphic defaults, and GC minimize agent token cost "
+        "([charts](#verifiability--token-efficiency))."
     )
 
 
@@ -1804,41 +1519,41 @@ def build_headline_table(results: dict[str, Any], verif: dict[str, Any]) -> str:
     def single_ms(v: float | None) -> str:
         return f"{fmt_ms(v, 1)} ms" if v is not None else "n/a"
 
-    # Cold compile
+    # Cold compile (pure compile time)
     c_alien = fmt_pair_ms(get_compile_ms(results, "alien_pure"), get_compile_ms(results, "alien_o2"), bold=True)
     c_c = fmt_pair_ms(get_compile_ms(results, "c_o0"), get_compile_ms(results, "c_o2"))
     c_rust = fmt_pair_ms(get_compile_ms(results, "rust_o0"), get_compile_ms(results, "rust_o"))
     c_go = single_ms(get_compile_ms(results, "go"))
     c_erl = single_ms(get_compile_ms(results, "erlang"))
 
-    # Workloads (Edit -> Compile -> Run)
+    # Workloads (pure steady-state runtime, compile time excluded)
     def w_row(wkey: str) -> tuple[str, str, str, str, str, str]:
-        al = fmt_pair_ms(get_ecr_ms(results, wkey, "alien_pure"), get_ecr_ms(results, wkey, "alien_o2"), bold=True)
-        cc = fmt_pair_ms(get_ecr_ms(results, wkey, "c_o0"), get_ecr_ms(results, wkey, "c_o2"))
-        rr = fmt_pair_ms(get_ecr_ms(results, wkey, "rust_o0"), get_ecr_ms(results, wkey, "rust_o"))
-        gg = single_ms(get_ecr_ms(results, wkey, "go"))
-        ee = single_ms(get_ecr_ms(results, wkey, "erlang"))
-        py = single_ms(get_ecr_ms(results, wkey, "python"))
+        al = fmt_pair_ms(get_workload_ms(results, wkey, "alien_pure"), get_workload_ms(results, wkey, "alien_o2"), bold=True)
+        cc = fmt_pair_ms(get_workload_ms(results, wkey, "c_o0"), get_workload_ms(results, wkey, "c_o2"))
+        rr = fmt_pair_ms(get_workload_ms(results, wkey, "rust_o0"), get_workload_ms(results, wkey, "rust_o"))
+        gg = single_ms(get_workload_ms(results, wkey, "go"))
+        ee = single_ms(get_workload_ms(results, wkey, "erlang"))
+        py = single_ms(get_workload_ms(results, wkey, "python"))
         return al, cc, rr, gg, ee, py
 
     pa_al, pa_c, pa_r, pa_g, pa_e, pa_p = w_row("parse_audit")
     ev_al, ev_c, ev_r, ev_g, ev_e, ev_p = w_row("eval_symbolic")
     pb_al, pb_c, pb_r, pb_g, pb_e, pb_p = w_row("parallel_batch")
 
-    # live-codegen
-    lc_1shot = get_workload_ms(results, "live_codegen", "alien_jit_1shot")
+    # live-codegen (pure steady-state runtime)
     lc_ss = get_workload_ms(results, "live_codegen", "alien_pure")
-    if lc_1shot is not None and lc_ss is not None:
-        lc_al = f"**{fmt_ms(lc_1shot, 1)} ms** *({fmt_ms(lc_ss, 1)} s/s)*"
-    elif lc_1shot is not None:
-        lc_al = f"**{fmt_ms(lc_1shot, 1)} ms**"
+    lc_1shot = get_workload_ms(results, "live_codegen", "alien_jit_1shot")
+    if lc_ss is not None and lc_1shot is not None:
+        lc_al = f"**{fmt_ms(lc_ss, 1)} ms** *(1-shot {fmt_ms(lc_1shot, 1)})*"
+    elif lc_ss is not None:
+        lc_al = f"**{fmt_ms(lc_ss, 1)} ms**"
     else:
         lc_al = "n/a"
-    lc_c = fmt_pair_ms(get_ecr_ms(results, "live_codegen", "c_o0"), get_ecr_ms(results, "live_codegen", "c_o2"))
-    lc_r = fmt_pair_ms(get_ecr_ms(results, "live_codegen", "rust_o0"), get_ecr_ms(results, "live_codegen", "rust_o"))
-    lc_g = single_ms(get_ecr_ms(results, "live_codegen", "go"))
-    lc_e = single_ms(get_ecr_ms(results, "live_codegen", "erlang"))
-    lc_py = single_ms(get_ecr_ms(results, "live_codegen", "python"))
+    lc_c = fmt_pair_ms(get_workload_ms(results, "live_codegen", "c_o0"), get_workload_ms(results, "live_codegen", "c_o2"))
+    lc_r = fmt_pair_ms(get_workload_ms(results, "live_codegen", "rust_o0"), get_workload_ms(results, "live_codegen", "rust_o"))
+    lc_g = single_ms(get_workload_ms(results, "live_codegen", "go"))
+    lc_e = single_ms(get_workload_ms(results, "live_codegen", "erlang"))
+    lc_py = single_ms(get_workload_ms(results, "live_codegen", "python"))
 
     # Lean 4 Verify row
     lean = verif.get("lean4_formal_verification", {})
@@ -1897,15 +1612,15 @@ def build_headline_table(results: dict[str, Any], verif: dict[str, Any]) -> str:
     e_bin = fmt_bytes_si(get_compile_bytes(results, "erlang"), compact=True) if get_compile_bytes(results, "erlang") else None
 
     rows = [
-        f"| Metric (`Edit -> Compile -> Run`) | **Alien `-O1` / `-O2`** | C `-O0` / `-O2` | Rust `-O0` / `-O` | Go (`{go_ver}`) | Erlang ({erl_ver}) | Python ({py_short}) |",
+        f"| Metric (Compile & Runtime Separate) | **Alien `-O1` / `-O2`** | C `-O0` / `-O2` | Rust `-O0` / `-O` | Go (`{go_ver}`) | Erlang ({erl_ver}) | Python ({py_short}) |",
         "|---|---:|---:|---:|---:|---:|---:|",
-        f"| Cold Compile | {c_alien} | {c_c} | {c_rust} | {c_go} | {c_erl} | n/a |",
-        f"| `parse-audit` ({pa_desc}) | {pa_al} | {pa_c} | {pa_r} | {pa_g} | {pa_e} | {pa_p} |",
-        f"| `eval-symbolic` (`50k` TCO + HAMT) | {ev_al} | {ev_c} | {ev_r} | {ev_g} | {ev_e} | {ev_p} |",
-        f"| `parallel-batch` ({pb_desc}) | {pb_al} | {pb_c} | {pb_r} | {pb_g} | {pb_e} | {pb_p} |",
-        f"| `live-codegen` (`20` fns x `50k`)<sup>1</sup> | {lc_al} | {lc_c} | {lc_r} | {lc_g} | {lc_e} | {lc_py} |",
-        f"| Lean 4 Verify (7 thms / hyps / hazards) | {v_al} | {v_c} | {v_r} | {v_g} | {v_e} | {v_p} |",
-        f"| Code Tokens / LOC / Binary | {code_bin_cell('alien', a_bin, True)} | {code_bin_cell('c', c_bin)} | {code_bin_cell('rust', r_bin)} | {code_bin_cell('go', g_bin)} | {code_bin_cell('erlang', e_bin)} | {code_bin_cell('python')} |",
+        f"| **Cold Compile** | {c_alien} | {c_c} | {c_rust} | {c_go} | {c_erl} | n/a |",
+        f"| **Runtime:** `parse-audit` ({pa_desc}) | {pa_al} | {pa_c} | {pa_r} | {pa_g} | {pa_e} | {pa_p} |",
+        f"| **Runtime:** `eval-symbolic` (`50k` TCO + HAMT) | {ev_al} | {ev_c} | {ev_r} | {ev_g} | {ev_e} | {ev_p} |",
+        f"| **Runtime:** `parallel-batch` ({pb_desc}) | {pb_al} | {pb_c} | {pb_r} | {pb_g} | {pb_e} | {pb_p} |",
+        f"| **Runtime:** `live-codegen` (`20` fns x `50k`)<sup>1</sup> | {lc_al} | {lc_c} | {lc_r} | {lc_g} | {lc_e} | {lc_py} |",
+        f"| **Lean 4 Verify** (7 thms / hyps / hazards) | {v_al} | {v_c} | {v_r} | {v_g} | {v_e} | {v_p} |",
+        f"| **Code Tokens / LOC / Binary** | {code_bin_cell('alien', a_bin, True)} | {code_bin_cell('c', c_bin)} | {code_bin_cell('rust', r_bin)} | {code_bin_cell('go', g_bin)} | {code_bin_cell('erlang', e_bin)} | {code_bin_cell('python')} |",
     ]
     return "\n".join(rows)
 
@@ -2598,12 +2313,11 @@ def main(argv: list[str] | None = None) -> int:
     if verif_path.is_file():
         verif = json.loads(verif_path.read_text(encoding="utf-8"))
 
-    # 1. Generate and validate all 6 SVGs
+    # 1. Generate and validate all 5 SVGs
     assets_dir = root / "docs" / "assets"
     svg_outputs: dict[Path, str] = {
         assets_dir / "bench-compile-time.svg": build_svg_compile_time(results),
         assets_dir / "bench-steady-state.svg": build_svg_steady_state(results),
-        assets_dir / "bench-edit-compile-run.svg": build_svg_edit_compile_run(results),
         assets_dir / "bench-verification.svg": build_svg_verification(verif),
         assets_dir / "bench-tokens.svg": build_svg_tokens(results),
         assets_dir / "bench-code-and-binary.svg": build_svg_code_and_binary(results),
@@ -2631,7 +2345,6 @@ def main(argv: list[str] | None = None) -> int:
             "STEADY_SUMMARY",
         ),
         root / "docs" / "benchmarks.md": (
-            "HEADLINE_TABLE",
             "STEADY_SUMMARY",
             "STEADY_TABLE",
             "VERIF_TABLE",
