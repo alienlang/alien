@@ -34,8 +34,8 @@ Each worker gets an isolated git worktree/branch, a disjoint file scope where po
 
 ## Mandatory Adversarial Review Rule (2026-11-27)
 
-- **Adversarial Review After Authoring**: After author/implementation agent(s) write or modify code (especially x86-64 IR/assembly, runtime/GC/memory-safety, syscalls/sandboxing, optimizer/FBIP/aliasing passes, typechecker, or Lean 4 proof extraction), ALWAYS spin up independent **adversarial review subagent(s)** (read-only red-team auditors that did NOT author the code) before finalizing, committing, or pushing. **Exception — no recursive review loops**: adversarial review is only required for changes that did **not** come from an adversarial review itself; edits made solely to resolve findings from an adversarial review do not require another adversarial review.
-- **Adversarial Review Before Pushing Merges to `main`**: Whenever merging branch(es) into `main`, the merging agent MUST run independent read-only **adversarial review subagent(s)** (incoming branch diffs already underwent post-authoring review) over the full merged code (auditing cross-branch interactions, adapted conventions, soundness, security, and regressions across the combined tree—not only conflict hunks) and resolve every valid CRITICAL/HIGH/MEDIUM finding before pushing to `main`.
+- **Adversarial Review After Authoring**: After author/implementation agent(s) write or modify code (especially x86-64 IR/assembly, runtime/GC/memory-safety, syscalls/sandboxing, optimizer/FBIP/aliasing passes, typechecker, or Lean 4 proof extraction), ALWAYS spin up independent **adversarial review subagent(s)** (read-only red-team auditors that did NOT author the code) before finalizing, committing, or pushing. **Exception (no recursive review loops)**: adversarial review is only required for changes that did **not** come from an adversarial review itself; edits made solely to resolve findings from an adversarial review do not require another adversarial review.
+- **Adversarial Review Before Pushing Merges to `main`**: Whenever merging branch(es) into `main`, the merging agent MUST run independent read-only **adversarial review subagent(s)** (incoming branch diffs already underwent post-authoring review) over the full merged code (auditing cross-branch interactions, adapted conventions, soundness, security, and regressions across the combined tree, not only conflict hunks) and resolve every valid CRITICAL/HIGH/MEDIUM finding before pushing to `main`.
 - **Audit Scope**: Reviewers must actively try to break the new code and produce concrete triggers/counterexamples for:
   - Register clobbers, ABI/stack alignment, REX/ModRM/VEX encoding edge cases (`rsp`/`r12`/`rbp`/`r13`/`xmm8..15`/`ymm`), and CPUID/OSXSAVE feature gating.
   - GC rooting across allocations, write barriers, forwarding/const-freezing, aliasing/FBIP linear-ownership soundness, bounds/overflow/BigInt edge cases, and fd/memory leaks.
@@ -49,7 +49,8 @@ Each worker gets an isolated git worktree/branch, a disjoint file scope where po
 
 ## Documentation & Docblock Best Practices
 
-- **Keep `README.md` Concise & Human-Friendly**: `README.md` is the landing page for humans discovering Alien — lead with highlights, short verified runnable examples, quickstart commands, the headline benchmark table, a documentation map, and an accurate repository layout. Do not dump raw compiler specs, opcode lists, TLS offsets, edge-case paragraphs, or bug lists onto `README.md`.
+- **Keep `README.md` Concise & Human-Friendly**: `README.md` is the landing page for humans discovering Alien. Lead with highlights, short verified runnable examples, quickstart commands, the headline benchmark table, a documentation map, and an accurate repository layout. Do not dump raw compiler specs, opcode lists, TLS offsets, edge-case paragraphs, or bug lists onto `README.md`.
+- **Minimize Em Dashes**: Avoid em dashes (`—`) in prose, headings, list items, chart titles, and docblocks. Prefer periods, commas, colons, parentheses, or shorter sentences instead (using `—` sparingly as an empty-value placeholder inside Markdown tables is fine).
 - **Route Detailed Documentation to `docs/`**:
   - Language rules, syntax, macro/reader/numeric/tail-call/`map-keys` semantics -> `docs/language-guide.md`
   - Builtin signatures, collections, SIMD vectors, syscalls, `lib/macros.aln` -> `docs/api-reference.md`
@@ -75,7 +76,7 @@ Each worker gets an isolated git worktree/branch, a disjoint file scope where po
 
 ## Alien-First Scripting Rule (2026-12-02)
 
-- **Prefer Executable Alien (`.aln`) Over Bash/Python**: Write all new repository scripts, test harnesses, benchmarks, doc/chart generators, and developer tooling in Alien (`.aln`, `chmod +x`, line 1 `#!/usr/bin/env alien-run`, defining `(def xa-cli-main () ...)` and using the opt-in `lib/exp/{str,sjson,cli,sh,bench,testkit}` extensions via `--lib-dir lib` — see `lib/exp/SCRIPTING.md`). Do not add new `.sh` or `.py` scripts unless the task strongly benefits from running outside Alien.
+- **Prefer Executable Alien (`.aln`) Over Bash/Python**: Write all new repository scripts, test harnesses, benchmarks, doc/chart generators, and developer tooling in Alien (`.aln`, `chmod +x`, line 1 `#!/usr/bin/env alien-run`, defining `(def xa-cli-main () ...)` and using the opt-in `lib/exp/{str,sjson,cli,sh,bench,testkit}` extensions via `--lib-dir lib`; see `lib/exp/SCRIPTING.md`). Do not add new `.sh` or `.py` scripts unless the task strongly benefits from running outside Alien.
 - **Stated Non-Alien Exceptions**: Keep or write non-Alien code only when it genuinely needs to run outside Alien:
   - Cold bootstrap and fresh-host setup before `build/alien-compiler` exists (`bootstrap/stage0_vm.c`, `scripts/setup-deps.sh`, `tests/alien_s_gen_lowered.sh`).
   - The top-level `Makefile` build facade.

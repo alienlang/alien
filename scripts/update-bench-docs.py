@@ -300,7 +300,7 @@ def svg_header(width: int, height: int, title: str, desc: str) -> list[str]:
 
 
 def build_svg_compile_time(results: dict[str, Any]) -> str:
-    """Chart 1: Pure Compile Time — Cold Build Only (all 8 compiled arms, ms, lower is better)."""
+    """Chart 1: Pure Compile Time: Cold Build Only (all 8 compiled arms, ms, lower is better)."""
     W = 820
     go_ver = get_go_version_short(results, "go build")
     erl_ver = get_erlang_label(results, "BEAM OTP")
@@ -356,13 +356,13 @@ def build_svg_compile_time(results: dict[str, Any]) -> str:
     lines = svg_header(
         W,
         H,
-        "Pure Compile Time — Cold Build Only (ms)",
+        "Pure Compile Time: Cold Build Only (ms)",
         "Horizontal bar chart of cold compilation time across 8 compiled arms (execution excluded, lower is better).",
     )
 
     lines.append(
         f'  <text x="22" y="29" font-size="16" font-weight="700" fill="{TEXT_PRIMARY}">'
-        f"Pure Compile Time \u2014 Cold Build Only (ms)</text>"
+        f"Pure Compile Time: Cold Build Only (ms)</text>"
     )
     lines.append(
         f'  <text x="22" y="46" font-size="11.5" fill="{TEXT_SECONDARY}">'
@@ -452,7 +452,7 @@ def build_svg_compile_time(results: dict[str, Any]) -> str:
 
 
 def build_svg_steady_state(results: dict[str, Any]) -> str:
-    """Chart 2: Pure Runtime — Steady-State Execution Only (5 native arms plotted; Erlang & Python in footer)."""
+    """Chart 2: Pure Runtime: Steady-State Execution Only (5 native arms plotted; Erlang & Python in footer)."""
     W = 820
     go_ver = get_go_version_short(results, "go")
     erl_ver = get_erlang_label(results, "BEAM OTP")
@@ -521,13 +521,13 @@ def build_svg_steady_state(results: dict[str, Any]) -> str:
     lines = svg_header(
         W,
         H,
-        "Pure Runtime — Steady-State Execution Only (Compile Time Excluded, ms)",
+        "Pure Runtime: Steady-State Execution Only (Compile Time Excluded, ms)",
         "Grouped horizontal bar chart of pure steady-state execution time in milliseconds across 5 native compiled arms, with Erlang and Python medians reported in the footer (lower is better).",
     )
 
     lines.append(
         f'  <text x="22" y="29" font-size="16" font-weight="700" fill="{TEXT_PRIMARY}">'
-        f"Pure Runtime \u2014 Steady-State Execution Only (Compile Time Excluded, ms)</text>"
+        f"Pure Runtime: Steady-State Execution Only (Compile Time Excluded, ms)</text>"
     )
     lines.append(
         f'  <text x="22" y="46" font-size="11.5" fill="{TEXT_SECONDARY}">'
@@ -1484,7 +1484,7 @@ def build_highlights_tokens(results: dict[str, Any]) -> str:
     if a_tok and other_toks and a_tok <= min(other_toks) and sys_ratios:
         py_note = " (and fewer than Python)" if toks["python"] and toks["python"] > a_tok else ""
         return (
-            f"- **Lowest Agent Token Cost**: Most compact of all 6 benchmarked languages \u2014 "
+            f"- **Lowest Agent Token Cost**: Most compact of all 6 benchmarked languages, using "
             f"**{min(sys_ratios):.1f}x\u2013{max(sys_ratios):.1f}x fewer LLM tokens** than Go, Rust, and C11{py_note} "
             f"with zero ownership boilerplate ([charts](#verifiability--token-efficiency))."
         )
@@ -1886,7 +1886,7 @@ def build_verif_table(verif: dict[str, Any]) -> str:
     ext_cell = fmt_bool_cell(al, "direct_lean4_extraction", yes_s=al_ext_yes, no_s="no")
 
     t1 = [
-        "#### Static Verification-Surface Audit (`bench/mini_alien.*` — All 6 Languages)",
+        "#### Static Verification-Surface Audit (`bench/mini_alien.*`, All 6 Languages)",
         "",
         "| Verification-Surface Metric | **Alien `--pure`** | Erlang/OTP | Python | Rust | Go | C11 |",
         "|---|---:|---:|---:|---:|---:|---:|",
