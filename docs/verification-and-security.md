@@ -55,11 +55,13 @@ build/alien-lean --self-test
 - `match` expressions -> native Lean 4 **`match`**
 - `par-let` -> direct pure Lean 4 extraction
 - Typed scalar `def` -> native **`_typed`** Lean definitions
+- `(type ...)` aliases (cycle-checked and arity-checked expansion), explicit function-level type parameters `(def (name a b) ...)`, parameterized/unique containers `(pvec T)`, `(!vec T)`, `(!map K V)`, and `(fn (A ...) R)` type validation (rejecting nested `!` and invalid type arguments)
+- Safe stdlib helpers: `map-get-or` / `get-or` (`aMapGetOr` + `aMapGetOrList_remove_ne` with key-safety and NaN guards), `vec-get-or` (`aVecGetOr` with an `aUnmodelled` ADT-tag guard), and `list-head-or` (`aListHeadOr`)
 - Inline refinements and `requires`/`ensures`/`decreases` -> auto-discharged **`termination_by`** + **`theorem <fn>_spec`**
 - Enforces **lexical hygiene**, **value-position effect blocking**, and **contract domain checking**.
 - On Workload 5 (`bench/verify/`), Alien requires **5.3x less proof LOC** and **53x fewer hypotheses** than C11 (`97 LOC / 1 hypothesis / 0 hazards` vs C11 `514 LOC / 53 hypotheses / 967 hazards` across 7 theorems).
 
-*(CLI note: `--verify` does not allow `--xao-cache`, `--backend gas`, or `--backend air*`; `--verify --opt` rejects `--opt-laws` because custom uncertified rewrite laws cannot be kernel-certified.)*
+*(CLI note: `--verify`, `--verify-native`, and `--lean` all reject `--no-typecheck` fail-closed; `--verify` also disallows `--xao-cache`, `--backend gas`, and `--backend air*`, and `--verify --opt` rejects `--opt-laws` because custom uncertified rewrite laws cannot be kernel-certified.)*
 
 ### Model-Fidelity Policy
 
@@ -82,6 +84,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
    - Contracts over string or symbol operations.
    - **Float literals** anywhere in a program (parse error: `"not modelled"`).
    - **`f64-vecp` and all `f64-vec` operations** (fail closed as `"unmodeled op"` because the Lean 4 model has no `f64-vec` constructor).
+   - **`pvec-get-or` and `try-parse-lisp`** (fail closed as unmodeled; `map-get-or`/`get-or`, `vec-get-or`, and `list-head-or` are modeled via `aMapGetOr`, `aVecGetOr`, and `aListHeadOr`).
    - Programs whose result depends on **`eq` of two BigInts or heap values** (`eq` on heap objects is implementation-defined pointer identity; use `equal` instead).
    - **Functions used as bare values** — call a zero-argument function explicitly with `(f)`.
 5. **Map, `assoc`, and `member` key rules**:
@@ -120,8 +123,9 @@ build/alien-verify --self-test
 ### Architecture & Checks
 
 - **Untrusted solver + independent kernel**: An untrusted solver combining **linear integer arithmetic (LIA)**, **congruence closure (CC)**, and **polynomial reasoning** produces proof objects that are independently checked by a small trusted kernel.
+- **Wave 1 + Wave 2 typing & safe stdlib support**: Expands `(type ...)` aliases with capture-avoiding substitution and cycle detection, verifies polymorphic `(def (name a b) ...)` functions by binding type parameters to opaque `(tparam . sym)` kinds, distinguishes `(pvec T)` from flat `(vec T)` via a dedicated kind, and emits sound verification conditions for all 6 safe stdlib helpers (`map-get-or`, `get-or`, `vec-get-or`, `pvec-get-or`, `list-head-or`, `try-parse-lisp`).
 - **Properties checked**: Purity, static capabilities, types, `match` exhaustiveness, `requires`/`ensures` contracts, termination (`decreases`), algebraic laws, and optimizer equivalence (`--equiv-orig`).
-- **CLI requirements**: Requires `--caps none` (or omitted), built-in optimizer laws only (disallows `--opt-laws`), a single `--file` (no `--aln-manifest`), and no `--backend gas` or `--backend air*`.
+- **CLI requirements**: Requires `--caps none` (or omitted), built-in optimizer laws only (disallows `--opt-laws`), a single `--file` (no `--aln-manifest`), rejects `--no-typecheck` (fail-closed), and disallows `--backend gas` or `--backend air*`.
 
 ---
 
@@ -143,7 +147,8 @@ build/alien --file app.aln --opt --opt-stats --bin build/app
 
 ### Certified Built-in Rewrites & Safety Guarantees
 
-- **53 formally certified `eq`-safe built-in laws**: Verified live against `alien_opt_rules.lean` via `opt_law_obligations.py`.
+- **53 formally certified `eq`-safe built-in laws**: Verified live against `alien_opt_rules.lean` via `opt_law_obligations.py` (53/53 unchanged across Wave 1 + Wave 2 additions).
+- **Typing & safe stdlib handling**: Preserves `(type ...)` declarations and explicit `(def (name a b) ...)` polymorphic headers, recognizes `(pvec T)`, `(!vec T)`, `(!map K V)`, and `(fn (A ...) R)` types, and classifies all 6 safe stdlib helpers (`map-get-or`, `get-or`, `vec-get-or`, `pvec-get-or`, `list-head-or`, `try-parse-lisp`) as **pure non-total** operations so they are never dropped or reordered across potential traps while remaining eligible for sound pure rewrites.
 - **Optimization passes**: Greedy-trap escape, `fx*` strength reduction, dead-branch elimination, and stream fusion.
 - **Inter-procedural side-effect guards**: Prevents hoisting, reordering, or eliminating effectful expressions.
 - **Macro-calling functions untouched**: Because `alien-opt` operates on pre-expansion source, any `def`/`def-` that calls macros is left untouched.
@@ -229,7 +234,9 @@ build/alien --jit-aln untrusted.aln --safe-jit --timeout-ms 5000 --run entry
 - **Isolated sandbox stack**: Runs on a dedicated **16 MiB `mmap`** stack.
 - **Pre- and post-macro AST/expansion budgets**: Caps input and expanded ASTs at **`<= 10,000` pre-expansion**, **`<= 20,000` post-expansion**, and **`<= 64` `or`-branches**.
 - **Uniqueness entry guard**: Rejects affine unique (`!`) parameters on host-callable JIT/sandbox entry functions.
-- **No escape primitives**: Refuses `xa-jit-call`, nested `xa-jit-sandbox`, `xa-jit-sandbox-isolated`, and `xa-try` inside the sandbox (a sandbox can never be granted the `jit` capability).
+- **No escape primitives & `!try` nesting boundaries**:
+  - `xa-try` is **nestable outside sandboxes** (active mode `TC+320 == 3` saves and restores the enclosing unwind frame) and remains **strictly forbidden inside `xa-jit-sandbox`** (raising `"xa-try is not available inside a sandbox"`).
+  - `xa-jit-call`, `xa-jit-sandbox`, and `xa-jit-sandbox-isolated` remain non-nestable inside both sandboxes and `xa-try` (a sandbox can never be granted the `jit` capability).
 - **Macro expansion sandbox**: Compile-time `defmacro` expansion runs natively inside `xa-jit-sandbox` with `--caps none` (depth 256, 200,000 expansions, `5e7` base steps + bounded call-site bonus, `2e8`–`1e9` compilation step pool, 64 MiB batch allocation; see [Language Guide](language-guide.md)).
 
 ### Tier 2: OS-Isolated Subprocess Sandbox (`xa-jit-sandbox-isolated` / `--safe-jit`)
@@ -239,6 +246,7 @@ For high-risk untrusted code, Tier 2 wraps Tier 1 execution inside an OS-isolate
 - **Linux `fork` + `RLIMIT_*`**: Isolates address space and kernel resource limits from the host process.
 - **Strict 35-instruction `seccomp-bpf` filter**: Installed before running guest code and verified by the **Live `seccomp-bpf` Bytecode Parity Gate** against **Lean 4 Invariant 9** (`make verify`).
 - **Wall-clock deadline (`timeout-ms`)**: Hard wall-clock timeout (CLI `--timeout-ms`, default `5000` ms) with `--caps none`.
+- **`--no-typecheck` compatibility**: `--jit-aln --safe-jit --no-typecheck` propagates `--no-typecheck` to the Tier 2 `fork` + `RLIMIT_*` + `seccomp-bpf` worker to skip offline static typechecking without weakening any isolation boundary or runtime guard.
 
 ---
 
