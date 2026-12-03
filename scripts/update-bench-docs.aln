@@ -522,6 +522,22 @@
       "n/a"
       (cat (fmt-f64-dec (f64/ n d) decimals nil) "x"))))
 
+;; Formats percentage reduction (baseline - target) / baseline * 100 as "<N>%" when target < baseline, or nil otherwise.
+(def- fmt-pct-better (target baseline)
+  (let ((t-val (valid-nonneg-float target))
+        (b-val (valid-pos-float baseline)))
+    (cond
+      ((or (null t-val) (null b-val) (f64-ge t-val b-val)) nil)
+      ((f64= t-val 0.0) "100%")
+      (t
+       (let ((pct (f64* (f64/ (f64- b-val t-val) b-val) 100.0)))
+         (cond
+           ((f64-ge pct 99.95) ">99%")
+           ((f64-ge pct 99.5) (cat (fmt1 pct) "%"))
+           (t
+            (let ((rounded (f64->int (f64+ pct 0.5))))
+              (if (fx<= rounded 0) nil (cat (str rounded) "%"))))))))))
+
 ;; Formats a pair of optional millisecond values for headline/unoptimized table cells.
 (def- fmt-pair-ms (a b bold)
   (let ((sa (fmt-ms a 1))
@@ -962,10 +978,10 @@
         (cons l2 (cons l1 acc))))))
 
 ;; ===========================================================================
-;; Chart 1: Pure Compile Time -- Cold Build Only
+;; Chart 1: Compile Time (All 6 Languages)
 ;; ===========================================================================
 
-;; Collects compile-time chart rows #(ak label sub val) and valid non-nil f64 values.
+;; Collects compile-time chart rows #(ak label sub val) and valid positive f64 values (Python has no AOT compile step).
 (def- collect-compile-rows (arms results rows-rev vals-rev)
   (if (null arms)
     (cons (reverse rows-rev) (reverse vals-rev))
@@ -973,12 +989,13 @@
            (ak (at a 0))
            (lbl (at a 1))
            (sublbl (at a 2))
-           (v (get-compile-ms results ak))
+           (v0 (if (equal ak "python") nil (get-compile-ms results ak)))
+           (v (if (and (not (null v0)) (f64> v0 0.0)) v0 nil))
            (row (vec ak lbl sublbl v))
            (v2 (if (null v) vals-rev (cons v vals-rev))))
       (collect-compile-rows (cdr arms) results (cons row rows-rev) v2))))
 
-;; Collects valid non-negative LOC ints for the compiled languages in results.code.
+;; Collects valid non-negative LOC ints for the comparison languages in results.code.
 (def- collect-code-locs (code keys acc)
   (if (null keys)
     (reverse acc)
@@ -986,7 +1003,7 @@
            (v (if (mapp entry) (valid-nonneg-int (jget-raw entry "loc")) nil)))
       (collect-code-locs code (cdr keys) (if (null v) acc (cons v acc))))))
 
-;; Emits all 8 rows (labels, bars, values, and Alien speedup badges) for Chart 1.
+;; Emits all compile-time rows (labels, bars, values, and Alien percent-faster badges) for Chart 1.
 (def- emit-compile-rows (rows idx left-x plot-w plot-top bar-h bar-pitch axis-max w-lim c-c2 c-ro acc)
   (if (null rows)
     acc
@@ -1009,9 +1026,10 @@
                        "\">" (xesc sublbl) "</text>"))
            (acc1 (cons sub-l (cons lbl-l acc))))
       (if (null val)
-        (let ((na-l (cat "  <text x=\"" (fmt1 (f64+ left-x 6.0)) "\" y=\"" (fmt1 cy)
-                         "\" font-size=\"10\" font-style=\"italic\" fill=\"" (text-muted)
-                         "\">n/a</text>")))
+        (let* ((na-txt (if (equal ak "python") "interpreted (no compile step)" "n/a"))
+               (na-l (cat "  <text x=\"" (fmt1 (f64+ left-x 6.0)) "\" y=\"" (fmt1 cy)
+                          "\" font-size=\"10\" font-style=\"italic\" fill=\"" (text-muted)
+                          "\">" (xesc na-txt) "</text>")))
           (emit-compile-rows (cdr rows) (fx+ idx 1) left-x plot-w plot-top bar-h bar-pitch
             axis-max w-lim c-c2 c-ro (cons na-l acc1)))
         (let* ((bw (f64-max 2.0 (f64* (f64/ val axis-max) plot-w)))
@@ -1027,11 +1045,13 @@
                            "\">" (xesc vtxt) "</text>"))
                (acc2 (cons val-l (cons bar-l acc1)))
                (acc3 (if (and is-alien (f64> val 0.0))
-                       (let* ((bp1 (if (and (pos-f64-p c-ro) (f64> c-ro val))
-                                     (list (cat (fmt1 (f64/ c-ro val)) "x vs Rust -O"))
+                       (let* ((p-c2 (fmt-pct-better val c-c2))
+                              (p-ro (fmt-pct-better val c-ro))
+                              (bp1 (if (not (null p-ro))
+                                     (list (cat p-ro (if (null p-c2) " faster vs Rust -O" " vs Rust -O")))
                                      nil))
-                              (bparts (if (and (pos-f64-p c-c2) (f64> c-c2 val))
-                                        (cons (cat (fmt1 (f64/ c-c2 val)) "x vs C -O2") bp1)
+                              (bparts (if (not (null p-c2))
+                                        (cons (cat p-c2 " faster vs C -O2") bp1)
                                         bp1)))
                          (if (null bparts)
                            acc2
@@ -1053,20 +1073,22 @@
           (emit-compile-rows (cdr rows) (fx+ idx 1) left-x plot-w plot-top bar-h bar-pitch
             axis-max w-lim c-c2 c-ro acc3))))))
 
-;; Builds Chart 1: Pure Compile Time -- Cold Build Only across all 8 compiled arms.
+;; Builds Chart 1: Compile Time across all 6 languages.
 (def- build-svg-compile-time (results)
   (let* ((w 820)
          (go-ver (get-go-version-short results "go build"))
          (erl-ver (get-erlang-label results "BEAM OTP"))
+         (py-short (get-py-short results))
          (arms (list
                  (vec "alien_pure" "Alien -O1" "static, 0 libc")
                  (vec "alien_o2" "Alien -O2" "static, 0 libc")
-                 (vec "c_o0" "C -O0" "gcc -O0")
                  (vec "go" "Go" go-ver)
+                 (vec "c_o0" "C -O0" "gcc -O0")
                  (vec "rust_o0" "Rust -O0" "rustc -O0")
-                 (vec "erlang" "Erlang (erlc)" erl-ver)
                  (vec "c_o2" "C -O2" "gcc -O2")
-                 (vec "rust_o" "Rust -O" "rustc -O")))
+                 (vec "erlang" "Erlang (erlc)" erl-ver)
+                 (vec "rust_o" "Rust -O" "rustc -O")
+                 (vec "python" "Python" py-short)))
          (rv (collect-compile-rows arms results nil nil))
          (rows (car rv))
          (vals (cdr rv))
@@ -1075,7 +1097,7 @@
          (axis-max (car ax))
          (ticks (cdr ax))
          (code (j/jget-map results "code" (map)))
-         (vlocs (collect-code-locs code (list "alien" "c" "rust" "go" "erlang") nil))
+         (vlocs (collect-code-locs code (list "alien" "c" "rust" "go" "erlang" "python") nil))
          (loc-range (if (>= (length vlocs) 2)
                       (cat (s/fmt-commas (s/min-i64 vlocs)) (u-ndash)
                            (s/fmt-commas (s/max-i64 vlocs)) " LOC")
@@ -1093,8 +1115,8 @@
          (axis-y (f64+ plot-bottom 18.0))
          (footer-y (f64+ axis-y 20.0))
          (h (f64->int (f64-ceil (f64+ footer-y 14.0))))
-         (title "Pure Compile Time: Cold Build Only (ms)")
-         (desc "Horizontal bar chart of cold compilation time across 8 compiled arms (execution excluded, lower is better).")
+         (title "Compile Time (ms)")
+         (desc "Horizontal bar chart of compilation time across all 6 languages (lower is better).")
          (acc0 (svg-header-rev w h title desc))
          (acc1 (push-lines
                  (list
@@ -1102,7 +1124,7 @@
                         (text-primary) "\">" title "</text>")
                    (cat "  <text x=\"22\" y=\"46\" font-size=\"11.5\" fill=\"" (text-secondary)
                         "\">Lower is better " (u-mdot) " Mini-Alien core (" (xesc loc-range)
-                        ") " (u-mdot) " Compile only " (u-mdot) " Alien emits static 0-libc ELF64</text>")
+                        ") " (u-mdot) " All 6 languages " (u-mdot) " Alien emits static 0-libc ELF64</text>")
                    (cat "  <line x1=\"22\" y1=\"60\" x2=\"" (str (- w 22))
                         "\" y2=\"60\" stroke=\"" (grid-color) "\" stroke-width=\"1\"/>"))
                  acc0))
@@ -1115,10 +1137,10 @@
     (svg-finish (cons foot acc3))))
 
 ;; ===========================================================================
-;; Chart 2: Pure Runtime -- Steady-State Execution Only
+;; Chart 2: Runtime Comparison (All 6 Languages)
 ;; ===========================================================================
 
-;; Collects (arm-key . med-ms) rows for one steady-state workload group.
+;; Collects (arm-key . med-ms) rows for one runtime workload group.
 (def- collect-arm-workload-rows (arms results wkey rows-rev vals-rev)
   (if (null arms)
     (cons (reverse rows-rev) vals-rev)
@@ -1127,32 +1149,33 @@
            (v2 (if (null v) vals-rev (cons v vals-rev))))
       (collect-arm-workload-rows (cdr arms) results wkey (cons (cons ak v) rows-rev) v2))))
 
-;; Collects all steady-state chart groups, off-scale Erlang/Python notes, and plotted f64 values.
-(def- collect-steady-groups (wdefs arms results groups-rev vals-rev erl-rev py-rev)
+;; Collects runtime chart groups with per-group linear scales and percentage-faster callout badges.
+(def- collect-steady-groups (wdefs arms results groups-rev)
   (if (null wdefs)
-    (vec (reverse groups-rev) vals-rev (reverse erl-rev) (reverse py-rev))
+    (reverse groups-rev)
     (let* ((wd (car wdefs))
            (wkey (at wd 0))
            (wlabel (at wd 1))
            (wsub (at wd 2))
            (cmp-arm (at wd 3))
            (cmp-label (at wd 4))
-           (rv (collect-arm-workload-rows arms results wkey nil vals-rev))
+           (rv (collect-arm-workload-rows arms results wkey nil nil))
            (rows (car rv))
-           (vals2 (cdr rv))
-           (erl-v (get-workload-ms results wkey "erlang"))
-           (erl2 (if (null erl-v) erl-rev (cons (cat wlabel " " (fmt1c erl-v) " ms") erl-rev)))
-           (py-v (get-workload-ms results wkey "python"))
-           (py2 (if (null py-v) py-rev (cons (cat wlabel " " (fmt1c py-v) " ms") py-rev)))
+           (gvals (cdr rv))
+           (gmax (if (null gvals) 600.0 (list-max-f64 gvals)))
+           (ax (nice-axis-max gmax 5))
+           (axis-max (car ax))
+           (ticks (cdr ax))
            (a2 (get-workload-ms results wkey "alien_o2"))
            (cmp-v (get-workload-ms results wkey cmp-arm))
-           (badge (if (and (pos-f64-p a2) (not (null cmp-v)) (f64> cmp-v a2))
-                    (cat (fmt2 (f64/ cmp-v a2)) "x vs " cmp-label)
+           (pct (fmt-pct-better a2 cmp-v))
+           (badge (if (not (null pct))
+                    (cat pct " faster vs " cmp-label)
                     nil))
-           (grp (vec wlabel wsub rows badge)))
-      (collect-steady-groups (cdr wdefs) arms results (cons grp groups-rev) vals2 erl2 py2))))
+           (grp (vec wlabel wsub rows badge axis-max ticks)))
+      (collect-steady-groups (cdr wdefs) arms results (cons grp groups-rev)))))
 
-;; Emits all bar rows inside one steady-state workload group.
+;; Emits all bar rows inside one runtime workload group.
 (def- emit-steady-bars (rows bi gy left-x plot-w bar-h bar-pitch axis-max w-lim badge acc)
   (if (null rows)
     acc
@@ -1160,12 +1183,12 @@
            (ak (car ent))
            (val (cdr ent))
            (by (f64+ gy (f64* (f64 bi) bar-pitch)))
-           (cy (f64+ (f64+ by (f64/ bar-h 2.0)) 3.4))
+           (cy (f64+ (f64+ by (f64/ bar-h 2.0)) 3.2))
            (col (arm-color ak))
            (is-alien (s/starts-with ak "alien_")))
       (if (null val)
         (let ((na-l (cat "  <text x=\"" (fmt1 (f64+ left-x 6.0)) "\" y=\"" (fmt1 cy)
-                         "\" font-size=\"10\" font-style=\"italic\" fill=\"" (text-muted)
+                         "\" font-size=\"9.8\" font-style=\"italic\" fill=\"" (text-muted)
                          "\">n/a</text>")))
           (emit-steady-bars (cdr rows) (fx+ bi 1) gy left-x plot-w bar-h bar-pitch
             axis-max w-lim badge (cons na-l acc)))
@@ -1176,15 +1199,15 @@
                (vtxt (cat (fmt1c val) " ms"))
                (vcol (if is-alien (arm-color "alien_pure") (text-secondary)))
                (vfw (if is-alien "700" "500"))
-               (vx (f64+ (f64+ left-x bw) 7.0))
+               (vx (f64+ (f64+ left-x bw) 6.0))
                (val-l (cat "  <text x=\"" (fmt1 vx) "\" y=\"" (fmt1 cy)
-                           "\" font-size=\"10\" font-weight=\"" vfw "\" fill=\"" vcol
+                           "\" font-size=\"9.8\" font-weight=\"" vfw "\" fill=\"" vcol
                            "\">" (xesc vtxt) "</text>"))
                (acc1 (cons val-l (cons bar-l acc)))
                (acc2 (if (and (equal ak "alien_o2") (not (null badge)))
-                       (let* ((val-approx-w (f64+ (f64* (f64 (utf8-char-len vtxt)) 6.2) 10.0))
+                       (let* ((val-approx-w (f64+ (f64* (f64 (utf8-char-len vtxt)) 6.0) 9.0))
                               (bx (f64+ vx val-approx-w))
-                              (pill-w (f64+ (f64* (f64 (utf8-char-len badge)) 5.6) 16.0)))
+                              (pill-w (f64+ (f64* (f64 (utf8-char-len badge)) 5.5) 14.0)))
                          (if (f64-le (f64+ bx pill-w) w-lim)
                            (let ((br (cat "  <rect x=\"" (fmt1 bx) "\" y=\"" (fmt1 (f64- by 1.0))
                                           "\" width=\"" (fmt1 pill-w) "\" height=\"" (fmt1 (f64+ bar-h 2.0))
@@ -1192,7 +1215,7 @@
                                           "\" stroke-width=\"0.8\"/>"))
                                  (bt (cat "  <text x=\"" (fmt1 (f64+ bx (f64/ pill-w 2.0)))
                                           "\" y=\"" (fmt1 (f64- cy 0.2))
-                                          "\" text-anchor=\"middle\" font-size=\"9.2\" font-weight=\"700\" fill=\""
+                                          "\" text-anchor=\"middle\" font-size=\"9.0\" font-weight=\"700\" fill=\""
                                           (badge-text) "\">" (xesc badge) "</text>")))
                              (cons bt (cons br acc1)))
                            acc1))
@@ -1200,8 +1223,8 @@
           (emit-steady-bars (cdr rows) (fx+ bi 1) gy left-x plot-w bar-h bar-pitch
             axis-max w-lim badge acc2))))))
 
-;; Emits all steady-state workload groups with dividers and labels onto acc.
-(def- emit-steady-groups (groups gi w left-x plot-w plot-top bar-h bar-pitch group-h group-gap axis-max acc)
+;; Emits all runtime workload groups with per-group linear axes, dividers, and labels onto acc.
+(def- emit-steady-groups (groups gi w left-x plot-w plot-top bar-h bar-pitch group-h group-gap acc)
   (if (null groups)
     acc
     (let* ((grp (car groups))
@@ -1209,14 +1232,19 @@
            (gsub (at grp 1))
            (rows (at grp 2))
            (badge (at grp 3))
+           (axis-max (at grp 4))
+           (ticks (at grp 5))
            (gy (f64+ plot-top (f64* (f64 gi) (f64+ group-h group-gap))))
+           (gbot (f64+ gy group-h))
+           (axis-y (f64+ gbot 13.0))
            (acc1 (if (fx> gi 0)
-                   (let ((sep-y (f64- gy (f64/ group-gap 2.0))))
+                   (let ((sep-y (f64- gy 8.0)))
                      (cons (cat "  <line x1=\"22\" y1=\"" (fmt1 sep-y) "\" x2=\"" (str (- w 22))
                                 "\" y2=\"" (fmt1 sep-y) "\" stroke=\"" (grid-color)
                                 "\" stroke-width=\"1\"/>")
                            acc))
                    acc))
+           (acc2 (emit-axis-ticks ticks axis-max left-x plot-w gy gbot axis-y acc1))
            (mid-y (f64+ gy (f64/ group-h 2.0)))
            (gl1 (cat "  <text x=\"" (fmt1 (f64- left-x 12.0)) "\" y=\"" (fmt1 (f64- mid-y 4.0))
                      "\" text-anchor=\"end\" font-size=\"12\" font-weight=\"700\" fill=\""
@@ -1224,23 +1252,25 @@
            (gl2 (cat "  <text x=\"" (fmt1 (f64- left-x 12.0)) "\" y=\"" (fmt1 (f64+ mid-y 11.0))
                      "\" text-anchor=\"end\" font-size=\"10\" fill=\""
                      (text-secondary) "\">" (xesc gsub) "</text>"))
-           (acc2 (emit-steady-bars rows 0 gy left-x plot-w bar-h bar-pitch
-                   axis-max (f64 (- w 16)) badge (cons gl2 (cons gl1 acc1)))))
+           (acc3 (emit-steady-bars rows 0 gy left-x plot-w bar-h bar-pitch
+                   axis-max (f64 (- w 16)) badge (cons gl2 (cons gl1 acc2)))))
       (emit-steady-groups (cdr groups) (fx+ gi 1) w left-x plot-w plot-top
-        bar-h bar-pitch group-h group-gap axis-max acc2))))
+        bar-h bar-pitch group-h group-gap acc3))))
 
-;; Builds Chart 2: Pure Runtime -- Steady-State Execution Only across 5 native arms plus footers.
+;; Builds Chart 2: Runtime Comparison across all 6 languages (7 bars per workload, per-workload linear scale).
 (def- build-svg-steady-state (results)
   (let* ((w 820)
          (go-ver (get-go-version-short results "go"))
          (erl-ver (get-erlang-label results "BEAM OTP"))
-         (py-ldd (get-compile-ldd results "python" "CPython"))
+         (py-short (get-py-short results))
          (arms (list
                  (vec "alien_pure" "Alien -O1")
                  (vec "alien_o2" "Alien -O2")
                  (vec "c_o2" "C -O2")
                  (vec "go" (cat "Go (" go-ver ")"))
-                 (vec "rust_o" "Rust -O")))
+                 (vec "rust_o" "Rust -O")
+                 (vec "erlang" "Erlang")
+                 (vec "python" "Python")))
          (pa-kv (parse-out-kv (get-workload-out results "parse_audit")))
          (pb-kv (parse-out-kv (get-workload-out results "parallel_batch")))
          (pa-nodes (j/jget-int pa-kv "nodes" 0))
@@ -1251,67 +1281,42 @@
                   (vec "parse_audit" "parse-audit" pa-sub "rust_o" "Rust -O")
                   (vec "eval_symbolic" "eval-symbolic" "50k TCO + HAMT" "go" "Go")
                   (vec "parallel_batch" "parallel-batch" pb-sub "rust_o" "Rust -O")))
-         (cg (collect-steady-groups wdefs arms results nil nil nil nil))
-         (groups (at cg 0))
-         (all-vals (at cg 1))
-         (erl-notes (at cg 2))
-         (py-notes (at cg 3))
-         (max-val (if (null all-vals) 600.0 (list-max-f64 all-vals)))
-         (ax (nice-axis-max max-val 5))
-         (axis-max (car ax))
-         (ticks (cdr ax))
-         (left-x 164.0)
-         (plot-w 548.0)
-         (bar-h 12.0)
-         (bar-pitch 16.0)
+         (groups (collect-steady-groups wdefs arms results nil))
+         (left-x 160.0)
+         (plot-w 544.0)
+         (bar-h 11.0)
+         (bar-pitch 14.5)
          (group-h (f64- (f64* (f64 (length arms)) bar-pitch) (f64- bar-pitch bar-h)))
-         (group-gap 18.0)
+         (group-gap 30.0)
          (plot-top 86.0)
          (ng (length groups))
          (plot-bottom (f64+ plot-top
                             (f64+ (f64* (f64 ng) group-h)
                                   (f64* (f64 (- ng 1)) group-gap))))
-         (axis-y (f64+ plot-bottom 16.0))
-         (footer1-y (f64+ axis-y 20.0))
-         (footer2-y (f64+ footer1-y 14.0))
-         (footer3-y (f64+ footer2-y 14.0))
-         (h (f64->int (f64-ceil (f64+ footer3-y 14.0))))
-         (title "Pure Runtime: Steady-State Execution Only (Compile Time Excluded, ms)")
-         (desc "Grouped horizontal bar chart of pure steady-state execution time in milliseconds across 5 native compiled arms, with Erlang and Python medians reported in the footer (lower is better).")
+         (footer-y (f64+ plot-bottom 32.0))
+         (h (f64->int (f64-ceil (f64+ footer-y 14.0))))
+         (title "Runtime Comparison (ms)")
+         (desc "Grouped horizontal bar chart of runtime in milliseconds across all 6 languages (lower is better).")
          (acc0 (svg-header-rev w h title desc))
          (acc1 (push-lines
                  (list
                    (cat "  <text x=\"22\" y=\"29\" font-size=\"16\" font-weight=\"700\" fill=\""
                         (text-primary) "\">" title "</text>")
                    (cat "  <text x=\"22\" y=\"46\" font-size=\"11.5\" fill=\"" (text-secondary)
-                        "\">Lower is better " (u-mdot) " Excludes all compile time " (u-mdot)
-                        " Median of 5 runs (5 native arms) " (u-mdot) " Bit-for-bit identical stdout</text>"))
+                        "\">Lower is better " (u-mdot) " Median of 5 runs " (u-mdot)
+                        " All 6 languages (per-workload linear scale) " (u-mdot) " Bit-for-bit identical stdout</text>"))
                  acc0))
-         (acc2 (emit-legend-loop arms (list 94 94 78 114 86) 22.0 65.0 "11" acc1))
+         (acc2 (emit-legend-loop arms (list 86 86 68 112 76 74 74) 22.0 65.0 "10.8" acc1))
          (acc3 (cons (cat "  <line x1=\"22\" y1=\"76\" x2=\"" (str (- w 22))
                           "\" y2=\"76\" stroke=\"" (grid-color) "\" stroke-width=\"1\"/>")
                      acc2))
-         (acc4 (emit-axis-ticks ticks axis-max left-x plot-w plot-top plot-bottom axis-y acc3))
-         (acc5 (emit-steady-groups groups 0 w left-x plot-w plot-top
-                 bar-h bar-pitch group-h group-gap axis-max acc4))
-         (mdot-sep (cat " " (u-mdot) " "))
-         (erl-line (if (not (null erl-notes))
-                     (cat "Erlang (" erl-ver ", +S 4:4, off-scale): " (string-join erl-notes mdot-sep))
-                     (cat "Erlang (" erl-ver ") steady-state values are shown in the table below")))
-         (py-line (if (not (null py-notes))
-                    (cat "Python (" py-ldd ", off-scale): " (string-join py-notes mdot-sep))
-                    (cat "Python (" py-ldd ") steady-state values are shown in the table below")))
-         (acc6 (push-lines
-                 (list
-                   (cat "  <text x=\"22\" y=\"" (fmt1 footer1-y) "\" font-size=\"9.8\" fill=\""
-                        (text-secondary) "\">" (xesc erl-line) "</text>")
-                   (cat "  <text x=\"22\" y=\"" (fmt1 footer2-y) "\" font-size=\"9.8\" fill=\""
-                        (text-secondary) "\">" (xesc py-line) "</text>")
-                   (cat "  <text x=\"22\" y=\"" (fmt1 footer3-y) "\" font-size=\"9.8\" fill=\""
-                        (text-muted) "\">Source: bench/results.json " (u-mdot)
-                        " live-codegen omitted here (JIT vs compiler fork; see table below)</text>"))
-                 acc5)))
-    (svg-finish acc6)))
+         (acc4 (emit-steady-groups groups 0 w left-x plot-w plot-top
+                 bar-h bar-pitch group-h group-gap acc3))
+         (foot (cat "  <text x=\"22\" y=\"" (fmt1 footer-y) "\" font-size=\"9.8\" fill=\""
+                    (text-muted) "\">Source: bench/results.json " (u-mdot) " Erlang ("
+                    (xesc erl-ver) ", +S 4:4) " (u-mdot) " Python (" (xesc py-short) ") " (u-mdot)
+                    " live-codegen in table below</text>")))
+    (svg-finish (cons foot acc4))))
 
 ;; ===========================================================================
 ;; Chart 3: Formal Verifiability with Lean 4 (3-Panel)
@@ -1484,7 +1489,7 @@
                      ((eq (jget-bool-tri alien-l "mechanical_extraction") 'true)
                       "Mechanical AST extraction")
                      (t "n/a")))
-         (acc3 (emit-verif-track-bar p1 panel-w (f64+ panel-y 72.0) "Alien (--pure)"
+         (acc3 (emit-verif-track-bar p1 panel-w (f64+ panel-y 72.0) "Alien"
                  (if (null alien-proof-loc) "n/a" (cat (s/fmt-commas alien-proof-loc) " LOC"))
                  (if (null alien-proof-loc) nil (f64 alien-proof-loc))
                  p1-max (arm-color "alien_pure") t ext-note nil acc2))
@@ -1495,14 +1500,14 @@
                  (if (null c-proof-loc) "n/a" "Manual heap + int64 UB model") nil acc3))
          (acc5 (if (and (pos-int-p alien-proof-loc) (not (null c-proof-loc)))
                  (emit-verif-panel-badge p1 panel-y panel-w panel-h
-                   (cond
-                     ((> c-proof-loc alien-proof-loc)
-                      (cat (fmt1 (f64/ (f64 c-proof-loc) (f64 alien-proof-loc)))
-                           "x less handwritten Lean"))
-                     ((= c-proof-loc alien-proof-loc)
-                      (cat "Equal handwritten Lean (" (s/fmt-commas alien-proof-loc) " LOC)"))
-                     (t (cat "Handwritten Lean: " (s/fmt-commas alien-proof-loc) " vs "
-                             (s/fmt-commas c-proof-loc) " LOC")))
+                   (let ((pct (fmt-pct-better alien-proof-loc c-proof-loc)))
+                     (cond
+                       ((not (null pct))
+                        (cat pct " less handwritten Lean"))
+                       ((= c-proof-loc alien-proof-loc)
+                        (cat "Equal handwritten Lean (" (s/fmt-commas alien-proof-loc) " LOC)"))
+                       (t (cat "Handwritten Lean: " (s/fmt-commas alien-proof-loc) " vs "
+                               (s/fmt-commas c-proof-loc) " LOC"))))
                    acc4)
                  acc4))
          (p2-sub (if (not (null al-total))
@@ -1519,7 +1524,7 @@
                         ((not (null alien-hyps))
                          "Explicit theorem preconditions")
                         (t "n/a")))
-         (acc7 (emit-verif-track-bar p2 panel-w (f64+ panel-y 72.0) "Alien (--pure)"
+         (acc7 (emit-verif-track-bar p2 panel-w (f64+ panel-y 72.0) "Alien"
                  (if (null alien-hyps) "n/a" (s/fmt-commas alien-hyps))
                  (if (null alien-hyps) nil (f64 alien-hyps))
                  p2-max (arm-color "alien_pure") t al-hyp-note nil acc6))
@@ -1530,23 +1535,23 @@
                  (if (null c-hyps) "n/a" "validPtr, nonAliasing, MemFrame, UB") nil acc7))
          (acc9 (if (and (not (null alien-hyps)) (not (null c-hyps)))
                  (emit-verif-panel-badge p2 panel-y panel-w panel-h
-                   (cond
-                     ((= alien-hyps 0)
-                      (cat "0 vs " (s/fmt-commas c-hyps) " proof preconditions"))
-                     ((> c-hyps alien-hyps)
-                      (cat (fmt0 (f64/ (f64 c-hyps) (f64 alien-hyps)))
-                           "x fewer proof preconditions"))
-                     ((= c-hyps alien-hyps)
-                      (cat "Equal preconditions (" (s/fmt-commas alien-hyps) " vs "
-                           (s/fmt-commas c-hyps) ")"))
-                     (t (cat "Preconditions: " (s/fmt-commas alien-hyps) " vs "
-                             (s/fmt-commas c-hyps))))
+                   (let ((pct (fmt-pct-better alien-hyps c-hyps)))
+                     (cond
+                       ((and (= alien-hyps 0) (> c-hyps 0))
+                        (cat "100% fewer proof preconditions (0 vs " (s/fmt-commas c-hyps) ")"))
+                       ((not (null pct))
+                        (cat pct " fewer proof preconditions"))
+                       ((= c-hyps alien-hyps)
+                        (cat "Equal preconditions (" (s/fmt-commas alien-hyps) " vs "
+                             (s/fmt-commas c-hyps) ")"))
+                       (t (cat "Preconditions: " (s/fmt-commas alien-hyps) " vs "
+                               (s/fmt-commas c-hyps)))))
                    acc8)
                  acc8))
          (acc10 (emit-panel-frame p3 panel-y panel-w panel-h
                   "Static Verification Hazards" "6 langs: mut, ptr, alloc, unsafe, FFI, UB" acc9))
          (haz-rows (list
-                     (vec "Alien (--pure)" haz-alien (arm-color "alien_pure") t)
+                     (vec "Alien" haz-alien (arm-color "alien_pure") t)
                      (vec "Erlang (OTP)" haz-erl (arm-color "erlang") nil)
                      (vec "Python" haz-py (arm-color "python") nil)
                      (vec "Rust" haz-rust (arm-color "rust_o") nil)
@@ -1744,14 +1749,17 @@
          (rs-tok (get-code-int results "rust" "code_est_llm_tokens" "est_llm_tokens"))
          (c-tok (get-code-int results "c" "code_est_llm_tokens" "est_llm_tokens"))
          (acc4 (if (pos-int-p a-tok)
-                 (let* ((tp1 (if (and (pos-int-p c-tok) (> c-tok a-tok))
-                               (list (cat (fmt2 (f64/ (f64 c-tok) (f64 a-tok))) "x vs C"))
+                 (let* ((p-go (fmt-pct-better a-tok go-tok))
+                        (p-rs (fmt-pct-better a-tok rs-tok))
+                        (p-c (fmt-pct-better a-tok c-tok))
+                        (tp1 (if (not (null p-c))
+                               (list (cat p-c (if (and (null p-go) (null p-rs)) " fewer vs C" " vs C")))
                                nil))
-                        (tp2 (if (and (pos-int-p rs-tok) (> rs-tok a-tok))
-                               (cons (cat (fmt2 (f64/ (f64 rs-tok) (f64 a-tok))) "x vs Rust") tp1)
+                        (tp2 (if (not (null p-rs))
+                               (cons (cat p-rs (if (null p-go) " fewer vs Rust" " vs Rust")) tp1)
                                tp1))
-                        (tparts (if (and (pos-int-p go-tok) (> go-tok a-tok))
-                                  (cons (cat (fmt2 (f64/ (f64 go-tok) (f64 a-tok))) "x fewer vs Go") tp2)
+                        (tparts (if (not (null p-go))
+                                  (cons (cat p-go " fewer vs Go") tp2)
                                   tp2)))
                    (if (null tparts)
                      acc3
@@ -1760,7 +1768,7 @@
                  acc3))
          (acc5 (emit-panel-frame p2 panel-y panel-w panel-h
                  "Non-Comment Code LOC"
-                 "Pure S-expressions + 1-token defaults + GC (no boilerplate)" acc4))
+                 "S-expressions + 1-token defaults + GC (no boilerplate)" acc4))
          (loc-vals (collect-pos-row-vals loc-rows nil))
          (loc-max (if (null loc-vals) 1.0 (list-max-f64 loc-vals)))
          (acc6 (emit-token-panel-rows loc-rows 0 p2 panel-y panel-w loc-max "LOC" acc5))
@@ -1769,14 +1777,17 @@
          (c-loc (get-code-int results "c" "code_loc" "loc"))
          (go-loc (get-code-int results "go" "code_loc" "loc"))
          (acc7 (if (pos-int-p a-loc)
-                 (let* ((lp1 (if (and (pos-int-p go-loc) (> go-loc a-loc))
-                               (list (cat (fmt2 (f64/ (f64 go-loc) (f64 a-loc))) "x vs Go"))
+                 (let* ((p-rs (fmt-pct-better a-loc rs-loc))
+                        (p-c (fmt-pct-better a-loc c-loc))
+                        (p-go (fmt-pct-better a-loc go-loc))
+                        (lp1 (if (not (null p-go))
+                               (list (cat p-go (if (and (null p-rs) (null p-c)) " less vs Go" " vs Go")))
                                nil))
-                        (lp2 (if (and (pos-int-p c-loc) (> c-loc a-loc))
-                               (cons (cat (fmt2 (f64/ (f64 c-loc) (f64 a-loc))) "x vs C") lp1)
+                        (lp2 (if (not (null p-c))
+                               (cons (cat p-c (if (null p-rs) " less vs C" " vs C")) lp1)
                                lp1))
-                        (lparts (if (and (pos-int-p rs-loc) (> rs-loc a-loc))
-                                  (cons (cat (fmt2 (f64/ (f64 rs-loc) (f64 a-loc))) "x less vs Rust") lp2)
+                        (lparts (if (not (null p-rs))
+                                  (cons (cat p-rs " less vs Rust") lp2)
                                   lp2)))
                    (if (null lparts)
                      acc6
@@ -1848,7 +1859,7 @@
     (let ((b (at (car rows) 1)))
       (collect-bin-vals (cdr rows) (if (pos-int-p b) (cons (f64 b) acc) acc)))))
 
-;; Emits all 6 binary/bytecode size bars into Panel 2 of Chart 6.
+;; Emits all binary/bytecode size rows (including Python interpreted status) into Panel 2 of Chart 6.
 (def- emit-bin-size-rows (rows idx p2 panel-y panel-w bin-max acc)
   (if (null rows)
     acc
@@ -1859,16 +1870,20 @@
            (bold (at r 3))
            (ry (f64+ (f64+ panel-y 58.0) (f64* (f64 idx) 30.0)))
            (fv (if (null bsz) nil (f64 bsz)))
-           (acc1 (emit-two-panel-bar p2 panel-w ry lbl (fmt-bytes-si bsz nil)
+           (vstr (if (and (null bsz) (s/starts-with lbl "Python"))
+                   "interpreted (n/a)"
+                   (fmt-bytes-si bsz nil)))
+           (acc1 (emit-two-panel-bar p2 panel-w ry lbl vstr
                    fv bin-max col bold "10.5" acc)))
       (emit-bin-size-rows (cdr rows) (fx+ idx 1) p2 panel-y panel-w bin-max acc1))))
 
-;; Builds Chart 6: 2-panel comparison of Source Size (LOC) and Compiled Binary / Bytecode Size.
+;; Builds Chart 6: 2-panel comparison of Source Size (LOC) and Compiled Binary / Bytecode Size across all 6 languages.
 (def- build-svg-code-and-binary (results)
   (let* ((w 820)
-         (h 362)
+         (h 392)
          (code (j/jget-map results "code" (map)))
          (go-ver (get-go-version-short results "go"))
+         (py-short (get-py-short results))
          (code-rows (list
                       (vec "Alien" (j/jget-map code "alien" (map)) (arm-color "alien_pure") t)
                       (vec "Erlang" (j/jget-map code "erlang" (map)) (arm-color "erlang") nil)
@@ -1888,7 +1903,9 @@
                      (vec (bin-arm-label results "Go" "go" go-ver)
                           (get-compile-bytes results "go") (arm-color "go") nil)
                      (vec (bin-arm-label results "Rust -O" "rust_o" "")
-                          (get-compile-bytes results "rust_o") (arm-color "rust_o") nil)))
+                          (get-compile-bytes results "rust_o") (arm-color "rust_o") nil)
+                     (vec (cat "Python (" py-short ")")
+                          nil (arm-color "python") nil)))
          (acc0 (svg-header-rev w h
                  "Code & Compiled Binary Footprint (6 Languages)"
                  "Two-panel comparison of source lines of code and compiled binary or bytecode sizes across all 6 languages (lower is better)."))
@@ -1901,7 +1918,7 @@
                         " Full 4-workload Mini-Alien implementation (bench/mini_alien.*)</text>"))
                  acc0))
          (panel-w 380.0)
-         (panel-h 266.0)
+         (panel-h 296.0)
          (panel-y 60.0)
          (p1 22.0)
          (p2 418.0)
@@ -1917,14 +1934,17 @@
          (c-loc (get-code-int results "c" "loc" nil))
          (g-loc (get-code-int results "go" "loc" nil))
          (acc4 (if (pos-int-p a-loc)
-                 (let* ((pp1 (if (and (pos-int-p g-loc) (> g-loc a-loc))
-                               (list (cat (fmt2 (f64/ (f64 g-loc) (f64 a-loc))) "x < Go"))
+                 (let* ((p-r (fmt-pct-better a-loc r-loc))
+                        (p-c (fmt-pct-better a-loc c-loc))
+                        (p-g (fmt-pct-better a-loc g-loc))
+                        (pp1 (if (not (null p-g))
+                               (list (cat p-g (if (and (null p-r) (null p-c)) " smaller vs Go" " vs Go")))
                                nil))
-                        (pp2 (if (and (pos-int-p c-loc) (> c-loc a-loc))
-                               (cons (cat (fmt2 (f64/ (f64 c-loc) (f64 a-loc))) "x < C") pp1)
+                        (pp2 (if (not (null p-c))
+                               (cons (cat p-c (if (null p-r) " smaller vs C" " vs C")) pp1)
                                pp1))
-                        (p1-parts (if (and (pos-int-p r-loc) (> r-loc a-loc))
-                                    (cons (cat (fmt2 (f64/ (f64 r-loc) (f64 a-loc))) "x < Rust") pp2)
+                        (p1-parts (if (not (null p-r))
+                                    (cons (cat p-r " smaller vs Rust") pp2)
                                     pp2)))
                    (if (null p1-parts)
                      acc3
@@ -1946,14 +1966,13 @@
          (acc7 (if (null alien-bs)
                  acc6
                  (let* ((hi-a (s/max-i64 alien-bs))
-                        (lo-a (s/min-i64 alien-bs))
-                        (bp1 (if (and (pos-int-p r-b) (> r-b hi-a))
-                               (list (cat (fmt0 (f64/ (f64 r-b) (f64 hi-a))) "x" (u-ndash)
-                                          (fmt0 (f64/ (f64 r-b) (f64 lo-a))) "x < Rust -O"))
+                        (p-g (fmt-pct-better hi-a g-b))
+                        (p-r (fmt-pct-better hi-a r-b))
+                        (bp1 (if (not (null p-r))
+                               (list (cat p-r (if (null p-g) " smaller vs Rust -O" " vs Rust -O")))
                                nil))
-                        (bparts (if (and (pos-int-p g-b) (> g-b hi-a))
-                                  (cons (cat (fmt0 (f64/ (f64 g-b) (f64 hi-a))) "x" (u-ndash)
-                                             (fmt0 (f64/ (f64 g-b) (f64 lo-a))) "x < Go") bp1)
+                        (bparts (if (not (null p-g))
+                                  (cons (cat p-g " smaller vs Go") bp1)
                                   bp1)))
                    (if (null bparts)
                      acc6
@@ -2902,8 +2921,8 @@
                         ""
                         (cat ", while compiling " (join-oxford comp-bits)))))
     (if (null clauses)
-      (cat "Steady-state execution summary for the " corpus-phrase " is unavailable.")
-      (cat "In pure steady-state runtime (compile time excluded) on the " corpus-phrase
+      (cat "Runtime summary for the " corpus-phrase " is unavailable.")
+      (cat "In runtime comparison on the " corpus-phrase
            ", Alien `-O2` " (string-join clauses ", ") comp-clause "."))))
 
 ;; ===========================================================================
@@ -3101,7 +3120,7 @@
          (t1 (list
                "#### Static Verification-Surface Audit (`bench/mini_alien.*`, All 6 Languages)"
                ""
-               "| Verification-Surface Metric | **Alien `--pure`** | Erlang/OTP | Python | Rust | Go | C11 |"
+               "| Verification-Surface Metric | **Alien** | Erlang/OTP | Python | Rust | Go | C11 |"
                "|---|---:|---:|---:|---:|---:|---:|"
                (cat "| Total LOC / Functions | " (verif-loc-fn al t) " | " (verif-loc-fn er nil)
                     " | " (verif-loc-fn py nil) " | " (verif-loc-fn rs nil)
@@ -3274,7 +3293,7 @@
                     ""
                     t2-heading
                     ""
-                    (cat "| " lean-ver-short " Metric | **Alien `--pure`** | C11 Machine Model | Ratio (C11 / Alien) |")
+                    (cat "| " lean-ver-short " Metric | **Alien** | C11 Machine Model | Ratio (C11 / Alien) |")
                     "|---|---:|---:|---:|"
                     (cat "| Mechanical AST -> Lean 4 extraction | " al-ext-cell " | " c-ext-cell " | " ratio-ext-cell " |")
                     (cat "| Handwritten Lean 4 proof/model LOC | " al-hw-cell " | " c-hw-cell " | " r-hw-cell " |")
