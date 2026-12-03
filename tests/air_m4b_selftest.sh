@@ -2294,18 +2294,28 @@ cat > "$W/r5_spawn_cap_err.aln" << 'EOF'
 (def nest-vec (n v)
   (if (<= n 0) v (nest-vec (- n 1) (vec v))))
 
-(def spawn-cap-errs (i n acc) (!actors !try)
+(def mk-dag (n node)
+  (if (<= n 0) node (mk-dag (- n 1) (cons node node))))
+
+(def spawn-arg-errs (i n acc) (!actors !try)
   (if (>= i n)
     acc
     (let* ((deep (nest-vec 260 i))
            (f (future (+ i 10)))
-           (r (xa-try (lambda () (spawn (lambda () (list deep f)) nil)))))
-      (spawn-cap-errs (+ i 1) n (+ acc (if (eq (vec-ref r 0) 'err) 1 0))))))
+           (r (xa-try (lambda () (spawn (lambda (x) (list x f)) (list deep))))))
+      (spawn-arg-errs (+ i 1) n (+ acc (if (eq (vec-ref r 0) 'err) 1 0))))))
 
 (def main () (!actors !try)
-  (let* ((ce (spawn-cap-errs 0 25 0))
+  (let* ((ce (spawn-arg-errs 0 25 0))
+         (me (self))
+         (deep (nest-vec 300 42))
+         (dag (mk-dag 32 1))
+         (_p1 (spawn (lambda () (send me (vecp deep))) nil))
+         (r1 (recv))
+         (_p2 (spawn (lambda () (send me (pairp dag))) nil))
+         (r2 (recv))
          (ok (force (future (+ ce 100)))))
-    (list ce ok)))
+    (list ce ok r1 r2)))
 
 (print (main))
 EOF
@@ -2313,13 +2323,13 @@ EOF
 "$ALIEN" --compiler "$COMP" --target aarch64-linux --file "$W/r5_spawn_cap_err.aln" --out-elf "$W/r5_spawn_cap_err.a64" >/dev/null
 for g in "" "--gc-size 65536"; do
   ce_x64=$("$W/r5_spawn_cap_err.x64" $g)
-  if [ "$ce_x64" != "(25 125)" ]; then
+  if [ "$ce_x64" != "(25 125 t t)" ]; then
     echo "FAIL: r5_spawn_cap_err x64 ($g) got '$ce_x64'"
     exit 1
   fi
   if [ -n "$QEMU" ]; then
     ce_a64=$("$QEMU" "$W/r5_spawn_cap_err.a64" $g)
-    if [ "$ce_a64" != "(25 125)" ]; then
+    if [ "$ce_a64" != "(25 125 t t)" ]; then
       echo "FAIL: r5_spawn_cap_err a64 ($g) got '$ce_a64'"
       exit 1
     fi

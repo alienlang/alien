@@ -8064,10 +8064,10 @@ export function xaeMacDerivedP(s: unknown, am: unknown, i: unknown, n: unknown):
   }
 }
 
-/** Audits macro expansion output, rejecting emitted __xa_/__xam_ internals and forged __mg_ gensyms. */
-export function xaeMacChkOutLoop(stk: unknown, args: unknown, mid: unknown, am: unknown, dids: unknown): unknown {
+/** Audits macro expansion output, rejecting emitted __xa_/__xam_ internals and forged/colliding __mg_ gensyms; returns updated global gensym map. */
+export function xaeMacChkOutLoop(stk: unknown, args: unknown, mid: unknown, am: unknown, dids: unknown, gm: unknown): unknown {
   if ((stk === null)) {
-    return true;
+    return gm;
   } else {
     const x = head(stk);
     const rem = tail(stk);
@@ -8077,29 +8077,36 @@ export function xaeMacChkOutLoop(stk: unknown, args: unknown, mid: unknown, am: 
         return xaeRaise(("Macro output cannot emit internal symbol " + String(x)));
       } else if (((al_len(s) >= 7n) && al_equal(al_sub(s, 0n, 5n), "__mg_"))) {
         const id = xaeMacMgidLoop(s, 5n, al_len(s), 0n);
-        if (((id < 0n) || (id === mid))) {
-          return xaeMacChkOutLoop(rem, args, mid, am, dids);
+        if ((id < 0n)) {
+          return xaeMacChkOutLoop(rem, args, mid, am, dids, gm);
+        } else if ((id === mid)) {
+          return xaeMacChkOutLoop(rem, args, mid, am, dids, mapPut(gm, s, mid));
         } else {
           const am2 = (numberp(am) ? xaeMacIdsPut(dids, xaeMacMgCollect([args], new Map())) : am);
-          if ((am2.has(s) || al_truthy(xaeMacDerivedP(s, am2, 7n, al_len(s))))) {
-            return xaeMacChkOutLoop(rem, args, mid, am2, dids);
+          if (am2.has(s)) {
+            return xaeMacChkOutLoop(rem, args, mid, am2, dids, gm);
+          } else if ((al_truthy(xaeMacDerivedP(s, am2, 7n, al_len(s))) && al_truthy((() => {
+  const ow = gm.get(s);
+  return (al_bool((ow === null)) || al_equal(ow, mid));
+})()))) {
+            return xaeMacChkOutLoop(rem, args, mid, am2, dids, mapPut(gm, s, mid));
           } else {
             return xaeRaise(("Macro output cannot emit reserved gensym symbol " + String(x)));
           }
         }
       } else {
-        return xaeMacChkOutLoop(rem, args, mid, am, dids);
+        return xaeMacChkOutLoop(rem, args, mid, am, dids, gm);
       }
     } else if (pairp(x)) {
       if ((symbolp(head(x)) && al_equal(stringDowncase(String(head(x))), "__xa_vec_lit"))) {
-        return xaeMacChkOutLoop(cons(tail(x), rem), args, mid, am, dids);
+        return xaeMacChkOutLoop(cons(tail(x), rem), args, mid, am, dids, gm);
       } else {
-        return xaeMacChkOutLoop(cons(head(x), cons(tail(x), rem)), args, mid, am, dids);
+        return xaeMacChkOutLoop(cons(head(x), cons(tail(x), rem)), args, mid, am, dids, gm);
       }
     } else if (vecp(x)) {
-      return xaeMacChkOutLoop(xaePushVecWork(x, al_wrap((al_len(x) - 1n)), rem), args, mid, am, dids);
+      return xaeMacChkOutLoop(xaePushVecWork(x, al_wrap((al_len(x) - 1n)), rem), args, mid, am, dids, gm);
     } else {
-      return xaeMacChkOutLoop(rem, args, mid, am, dids);
+      return xaeMacChkOutLoop(rem, args, mid, am, dids, gm);
     }
   }
 }
@@ -8521,9 +8528,9 @@ export function xaeMacBindArgs(fixed: unknown, restSym: unknown, args: unknown, 
   }
 }
 
-/** Executes one defmacro invocation in the sandboxed macro env with a fresh __xam_mid and audits its output. */
+/** Executes one defmacro invocation in the sandboxed macro env with a fresh __xam_mid and audits its output against gm. */
 /** @caps (!io !fs !net !exec !actors !jit !try) */
-export function xaeMacApply(mrec: unknown, args: unknown, mid: unknown, menv: unknown): unknown {
+export function xaeMacApply(mrec: unknown, args: unknown, mid: unknown, menv: unknown, gm: unknown): unknown {
   const mname = al_at(mrec, 0n);
   const fixed = al_at(mrec, 1n);
   const restSym = al_at(mrec, 2n);
@@ -8534,8 +8541,8 @@ export function xaeMacApply(mrec: unknown, args: unknown, mid: unknown, menv: un
   const _arity = ((nargs < 0n) ? true : (((restSym === null) && (!(nargs === nfix))) ? xaeRaise(("Macro " + mname + " expects " + String(nfix) + " arg(s)")) : (((!(restSym === null)) && (nargs < nfix)) ? xaeRaise(("Macro " + mname + " expects at least " + String(nfix) + " arg(s)")) : true)));
   const lenv = xaeMacBindArgs(fixed, restSym, args, lenv0, mname);
   const [res, _ng] = xaeEvalNt(body, lenv, menv);
-  xaeMacChkOutLoop([res], args, mid, 0n, ((al_len(mrec) > 4n) ? al_at(mrec, 4n) : null));
-  return res;
+  const gm2 = xaeMacChkOutLoop([res], args, mid, 0n, ((al_len(mrec) > 4n) ? al_at(mrec, 4n) : null), gm);
+  return [res, gm2];
 }
 
 /** Macro-expands a list of expressions left-to-right, threading the gensym counter and total expansion budget. */
@@ -8790,11 +8797,11 @@ export function xaeMacExpExpr(expr: unknown, mmap: unknown, lex: unknown, step: 
       } else if ((mmap.has(hn) && (!lex.has(hn)))) {
         if ((step >= 256n)) {
           return xaeRaise(("Macro expansion depth limit exceeded in " + hn));
-        } else if ((tot >= 200000n)) {
+        } else if ((head(tot) >= 200000n)) {
           return xaeRaise("Macro expansion count limit exceeded");
         } else {
-          const ex = xaeMacApply(mmap.get(hn), args, mid, menv);
-          return xaeMacExpExpr(ex, mmap, lex, al_wrap((step + 1n)), (mid + 1n), al_wrap((tot + 1n)), menv);
+          const [ex, gm2] = xaeMacApply(mmap.get(hn), args, mid, menv, tail(tot));
+          return xaeMacExpExpr(ex, mmap, lex, al_wrap((step + 1n)), (mid + 1n), cons(al_wrap((head(tot) + 1n)), gm2), menv);
         }
       } else {
         const [na, m1, t1] = xaeMacExpList(args, mmap, lex, mid, tot, menv, null);
@@ -8813,10 +8820,11 @@ export function xaeMacExpTopMac(f: unknown, mmap: unknown, step: unknown, mid: u
       return xaeRaise(("Malformed macro call in " + hn));
     } else if ((step >= 256n)) {
       return xaeRaise(("Macro expansion depth limit exceeded in " + hn));
-    } else if ((tot >= 200000n)) {
+    } else if ((head(tot) >= 200000n)) {
       return xaeRaise("Macro expansion count limit exceeded");
     } else {
-      return xaeMacExpTopMac(xaeMacApply(mmap.get(hn), tail(f), mid, menv), mmap, al_wrap((step + 1n)), (mid + 1n), al_wrap((tot + 1n)), menv);
+      const [ex, gm2] = xaeMacApply(mmap.get(hn), tail(f), mid, menv, tail(tot));
+      return xaeMacExpTopMac(ex, mmap, al_wrap((step + 1n)), (mid + 1n), cons(al_wrap((head(tot) + 1n)), gm2), menv);
     }
   } else {
     return [f, mid, tot];
@@ -9047,7 +9055,7 @@ export function xaeMacRunWaves(forms: unknown, startId: unknown, passNum: unknow
     if ((al_len(mmap) === 0n)) {
       return xaeRaise("Macro dependency cycle: no defmacro can expand without another active defmacro");
     } else {
-      const [nforms, nid, _tot] = xaeMacExpTopLoop(forms, mmap, startId, 0n, menv, null);
+      const [nforms, nid, _tot] = xaeMacExpTopLoop(forms, mmap, startId, cons(0n, xaeMacMgCollect([forms], new Map())), menv, null);
       return xaeMacRunWaves(nforms, nid, al_wrap((passNum + 1n)));
     }
   }
