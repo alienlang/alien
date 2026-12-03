@@ -1,0 +1,21 @@
+;; Fresh offline AArch64 AIR M5a parity fixture: fixnum-shifts
+;; Provenance: freshly authored replacement for the public snapshot (not an original origin/arm64 fixture).
+;; Semantics: fxshl and arithmetic fxshr across zero/small/wide shift counts, negative inputs, boxed and typed i64.
+
+;; Recursive helper defeating AIR-H inlining and fact propagation.
+(def- box-r ((n i64) x)
+  (if (<= n 0) x (box-r (fx- n 1) x)))
+
+;; Return x through an opaque runtime barrier.
+(def box (x) (box-r 1 x))
+
+;; Collect (k, fxshl v k, round-trip fxshr) tuples for k = 0, 4, ..., 20.
+(def- shift-sweep ((v i64) (k i64) acc)
+  (if (> k 20)
+    acc
+    (shift-sweep v (fx+ k 4) (cons (list k (fxshl v k) (fxshr (fxshl v k) k)) acc))))
+
+(print (fxshl (box 1) (box 0)) (fxshl (box 1) (box 1)) (fxshl (box 1) (box 16)) (fxshl (box 3) (box 32)) (fxshl (box -5) (box 4)))
+(print (fxshr (box 64) (box 0)) (fxshr (box 64) (box 3)) (fxshr (box -64) (box 3)) (fxshr (box -1) (box 1)) (fxshr (box -1) (box 40)) (fxshr (box -17) (box 2)))
+(print (fxshl (box 7) (box 5)) (fxshr (box -1024) (box 6)) (fxshr (box 1024) (box 6)))
+(print (shift-sweep (box -13) (box 0) nil))

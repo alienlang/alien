@@ -408,6 +408,219 @@
         (xa-air-rt-scan-mod-sigs (cdr forms) sigs)))))
 
 ;;; ============================================================================
+;;; 2a. Typed Alien-S leaf routines (surface syntax -> existing routine AST)
+;;;
+;;; Only unboxed i64 locals and borrowed byte-slice params are public here.
+;;; The expander is a whitelist, not a macro or a rewrite of Alien programs.
+;;; In particular it cannot insert calls, tagged values, allocation or safepoints.
+;;; Slice ABI: signed i64 address bits followed by signed i64 byte length,
+;;; unchanged for both read-only (slice u8) and opt-in writable (slice u8 mut).
+;;; Bitwise ops (bit-and/bit-or/bit-xor) and 64-bit shifts (shl/shr/sar, count
+;;; masked mod 64) operate on i64; let binds in parallel, let* sequentially.
+;;; ============================================================================
+
+;; Returns true if form x is a proper list of exact length n.
+(def xa-air-rt-s-form-p (x n)
+  (and (pairp x) (xa-air-proper-list-p x) (fx= (xa-list-len x) n)))
+
+;; Validates a typed Alien-S identifier symbol, rejecting empty, nil/t, and reserved xa-s- names.
+(def xa-air-rt-s-name (x)
+  (if (and (symbolp x) (not (null x)) (not (eq x t)))
+    (let ((s (symbol-to-string x)))
+      (cond
+        ((fx= (len s) 0) (error "Alien-S: empty identifier"))
+        ((and (fx>= (len s) 5) (equal (substring s 0 5) "xa-s-"))
+         (error "Alien-S: names beginning with xa-s- are reserved"))
+        (t s)))
+    (error "Alien-S: expected an identifier")))
+
+;; Looks up an identifier in the typed Alien-S lexical environment or fails on unbound names.
+(def xa-air-rt-s-binding (x env)
+  (let* ((nm (xa-air-rt-s-name x)) (entry (xa-sb-get nm env)))
+    (if (null entry) (error (cat "Alien-S: unbound name " nm)) (cdr entry))))
+
+;; Resolves a borrowed byte-slice parameter binding, rejecting scalar i64 locals.
+(def xa-air-rt-s-slice (x env)
+  (let ((b (xa-air-rt-s-binding x env)))
+    (if (pairp b) b (error "Alien-S: expected a (slice u8) parameter"))))
+
+;; Resolve a writable (slice u8 mut) parameter binding, rejecting read-only slices and scalars.
+(def xa-air-rt-s-mut-slice (x env)
+  (let ((b (xa-air-rt-s-binding x env)))
+    (if (and (pairp b) (nth 2 b)) b
+      (error "Alien-S: put! requires a (slice u8 mut) parameter"))))
+
+;; Parses typed Alien-S parameters into the lexical env, flattened 64-bit ABI params, and hoisted ptr binds.
+(def xa-air-rt-s-params (ps env abi-rev ptr-rev)
+  (if (null ps)
+    (list env (reverse abi-rev) (reverse ptr-rev))
+    (let* ((p (car ps))
+           (valid (if (xa-air-rt-s-form-p p 2) t (error "Alien-S: expected (name type) parameter")))
+           (nm (xa-air-rt-s-name (car p)))
+           (ty (nth 1 p)))
+      (cond
+        ((not (null (xa-sb-get nm env))) (error (cat "Alien-S: duplicate parameter " nm)))
+        ((eq ty 'i64)
+         (xa-air-rt-s-params (cdr ps) (xa-sb-put nm 'i64 env) (cons p abi-rev) ptr-rev))
+        ((or (equal ty '(slice u8)) (equal ty '(slice u8 mut)))
+         (let ((base (string-to-symbol (cat "xa-s-base-" nm)))
+               (len (string-to-symbol (cat "xa-s-len-" nm)))
+               (ptr (string-to-symbol (cat "xa-s-ptr-" nm)))
+               (mut (equal ty '(slice u8 mut))))
+           (xa-air-rt-s-params (cdr ps) (xa-sb-put nm (list ptr len mut) env)
+             (cons (list len 'i64) (cons (list base 'i64) abi-rev))
+             (cons (list ptr 'ptr (list 'i64->ptr base)) ptr-rev))))
+        (t (error "Alien-S: expected i64, (slice u8), or (slice u8 mut) parameter"))))))
+
+;; Typechecks and expands a typed Alien-S expression, enforcing that its inferred type equals want.
+(def xa-air-rt-s-expr (x want env)
+  (let* ((typed (xa-air-rt-s-expr-type x env))
+         (actual (car typed)))
+    (if (eq actual want) (cdr typed)
+      (error (cat "Alien-S: expected " (symbol-to-string want) ", got " (symbol-to-string actual))))))
+
+;; Infers type ('i64 or 'bool) and expands a whitelisted typed Alien-S expression into routine-DSL form.
+(def xa-air-rt-s-expr-type (x env)
+  (cond
+    ((and (numberp x) (not (f64p x)))
+     (if (or (< x -9223372036854775808) (> x 9223372036854775807))
+       (error "Alien-S: i64 literal out of range")
+       (cons 'i64 x)))
+    ((symbolp x)
+     (if (eq (xa-air-rt-s-binding x env) 'i64) (cons 'i64 x)
+       (error "Alien-S: a slice isn't a scalar; use len or at")))
+    ((and (pairp x) (xa-air-proper-list-p x))
+     (let ((op (car x)))
+       (cond
+         ((and (eq op 'len) (xa-air-rt-s-form-p x 2))
+          (cons 'i64 (nth 1 (xa-air-rt-s-slice (nth 1 x) env))))
+         ((and (or (eq op 'at) (eq op 'at-unchecked)) (xa-air-rt-s-form-p x 3))
+          (let* ((sl (xa-air-rt-s-slice (nth 1 x) env))
+                 (idx (xa-air-rt-s-expr (nth 2 x) 'i64 env)))
+            (cons 'i64 (if (eq op 'at)
+                         (list 'xa-s-byte-at (car sl) (nth 1 sl) idx)
+                         (list 'zext 'i64 (list 'load 'i8 (car sl) idx))))))
+         ((and (eq op 'if) (xa-air-rt-s-form-p x 4))
+          (let ((c (xa-air-rt-s-expr (nth 1 x) 'bool env))
+                (a (xa-air-rt-s-expr (nth 2 x) 'i64 env))
+                (b (xa-air-rt-s-expr (nth 3 x) 'i64 env)))
+            (cons 'i64 (list 'if c a b))))
+         ((and (xa-air-rt-s-form-p x 3) (xa-air-rt-s-binop-p op))
+          (let* ((math (xa-air-rt-in-list-p op '(+ - * bit-and bit-or bit-xor)))
+                 (a (xa-air-rt-s-expr (nth 1 x) 'i64 env))
+                 (b (xa-air-rt-s-expr (nth 2 x) 'i64 env)))
+            (cons (if math 'i64 'bool) (list (xa-air-rt-s-binop-target op) a b))))
+         ((and (xa-air-rt-s-form-p x 3) (xa-air-rt-s-shift-p op))
+          (let* ((a (xa-air-rt-s-expr (nth 1 x) 'i64 env))
+                 (b (xa-air-rt-s-expr (nth 2 x) 'i64 env)))
+            (cons 'i64 (list op a (xa-air-rt-s-shift-cnt b)))))
+         (t (error "Alien-S: unsupported expression or wrong operand count")))))
+    (t (error "Alien-S: expected an i64 expression"))))
+
+;; Returns true if op is a whitelisted binary arithmetic, bitwise, or comparison operator.
+(def xa-air-rt-s-binop-p (op)
+  (xa-air-rt-in-list-p op '(+ - * bit-and bit-or bit-xor = != < <= > >=)))
+
+;; Map a typed Alien-S binary operator symbol to the underlying routine-DSL operator.
+(def xa-air-rt-s-binop-target (op)
+  (cond
+    ((eq op 'bit-and) 'and)
+    ((eq op 'bit-or) 'or)
+    ((eq op 'bit-xor) 'xor)
+    ((eq op '=) '==)
+    (t op)))
+
+;; Return true if op is one of the 64-bit i64 shift operators (shl, shr, sar).
+(def xa-air-rt-s-shift-p (op)
+  (xa-air-rt-in-list-p op '(shl shr sar)))
+
+;; Mask an i64 shift count modulo 64 (0..63), folding integer literals at expansion time.
+(def xa-air-rt-s-shift-cnt (b)
+  (if (numberp b)
+    (mod (+ (mod b 64) 64) 64)
+    (list 'and b 63)))
+
+;; Expands sequential let* scalar bindings left-to-right, returning (bindings . extended-env).
+(def xa-air-rt-s-bindings (bs env acc)
+  (if (null bs)
+    (cons (reverse acc) env)
+    (let* ((b (car bs))
+           (valid (if (and (xa-air-rt-s-form-p b 3) (eq (nth 1 b) 'i64)) t
+                    (error "Alien-S: expected (name i64 initializer)")))
+           (nm (xa-air-rt-s-name (car b)))
+           (init (xa-air-rt-s-expr (nth 2 b) 'i64 env)))
+      (xa-air-rt-s-bindings (cdr bs) (xa-sb-put nm 'i64 env)
+        (cons (list (car b) 'i64 init) acc)))))
+
+;; Expand parallel let bindings in outer-env, rejecting duplicate names in the same binding list.
+(def xa-air-rt-s-let-bindings (bs outer-env body-env seen acc)
+  (if (null bs)
+    (cons (reverse acc) body-env)
+    (let* ((b (car bs))
+           (valid (if (and (xa-air-rt-s-form-p b 3) (eq (nth 1 b) 'i64)) t
+                    (error "Alien-S: expected (name i64 initializer)")))
+           (nm (xa-air-rt-s-name (car b)))
+           (dup (if (null (xa-sb-get nm seen)) t
+                  (error (cat "Alien-S: duplicate let binding " nm))))
+           (init (xa-air-rt-s-expr (nth 2 b) 'i64 outer-env)))
+      (xa-air-rt-s-let-bindings (cdr bs) outer-env (xa-sb-put nm 'i64 body-env)
+        (xa-sb-put nm t seen) (cons (list (car b) 'i64 init) acc)))))
+
+;; Expands a list of typed Alien-S statements in order under env.
+(def xa-air-rt-s-stmts (xs env acc)
+  (if (null xs)
+    (reverse acc)
+    (let ((s (xa-air-rt-s-stmt (car xs) env)))
+      (xa-air-rt-s-stmts (cdr xs) env (cons s acc)))))
+
+;; Typechecks and expands a single whitelisted typed Alien-S statement into routine-DSL form.
+(def xa-air-rt-s-stmt (x env)
+  (if (not (and (pairp x) (xa-air-proper-list-p x)))
+    (error "Alien-S: expected a statement")
+    (let* ((op (car x)) (n (xa-list-len x)))
+      (cond
+        ((and (eq op 'return) (fx= n 2))
+         (list 'ret (xa-air-rt-s-expr (nth 1 x) 'i64 env)))
+        ((and (eq op 'set!) (fx= n 3))
+         (let ((v (nth 1 x)))
+           (if (eq (xa-air-rt-s-binding v env) 'i64)
+             (list 'set! v (xa-air-rt-s-expr (nth 2 x) 'i64 env))
+             (error "Alien-S: slice parameters cannot be assigned"))))
+        ((and (eq op 'put!) (fx= n 4))
+         (let* ((sl (xa-air-rt-s-mut-slice (nth 1 x) env))
+                (idx (xa-air-rt-s-expr (nth 2 x) 'i64 env))
+                (val (xa-air-rt-s-expr (nth 3 x) 'i64 env)))
+           (list 'xa-s-byte-put (car sl) (nth 1 sl) idx val)))
+        ((and (eq op 'let) (fx>= n 3) (xa-air-proper-list-p (nth 1 x)))
+         (let ((b (xa-air-rt-s-let-bindings (nth 1 x) env env (map) nil)))
+           (cons 'let (cons (car b) (xa-air-rt-s-stmts (cdr (cdr x)) (cdr b) nil)))))
+        ((and (eq op 'let*) (fx>= n 3) (xa-air-proper-list-p (nth 1 x)))
+         (let ((b (xa-air-rt-s-bindings (nth 1 x) env nil)))
+           (cons 'let* (cons (car b) (xa-air-rt-s-stmts (cdr (cdr x)) (cdr b) nil)))))
+        ((and (eq op 'if) (or (fx= n 3) (fx= n 4)))
+          (let ((c (xa-air-rt-s-expr (nth 1 x) 'bool env))
+                (arms (xa-air-rt-s-stmts (cdr (cdr x)) env nil)))
+           (cons 'if (cons c arms))))
+        ((and (eq op 'while) (fx>= n 3))
+         (cons 'while (cons (xa-air-rt-s-expr (nth 1 x) 'bool env)
+                           (xa-air-rt-s-stmts (cdr (cdr x)) env nil))))
+        ((eq op 'progn) (cons 'progn (xa-air-rt-s-stmts (cdr x) env nil)))
+        (t (error "Alien-S: unsupported statement or wrong operand count"))))))
+
+;; Expands a typed Alien-S leaf `(def name (params...) -> i64 stmts...)` into a noguard routine form.
+(def xa-air-rt-s-expand (form)
+  (if (not (and (pairp form) (xa-air-proper-list-p form) (fx>= (xa-list-len form) 6)
+                (eq (car form) 'def) (xa-air-proper-list-p (nth 2 form))
+                (eq (nth 3 form) '->) (eq (nth 4 form) 'i64)))
+    (error "Alien-S: expected (def name (params...) -> i64 statements...)")
+    (let* ((name (xa-air-rt-s-name (nth 1 form)))
+           (p (xa-air-rt-s-params (nth 2 form) (map) nil nil))
+           (body (xa-air-rt-s-stmts (cdr (cdr (cdr (cdr (cdr form))))) (nth 0 p) nil))
+           (ptrs (nth 2 p))
+           (stmts (if (null ptrs) body (list (cons 'let (cons ptrs body))))))
+      (append (list 'routine name (nth 1 p) '-> '(i64) '(attrs noguard)) stmts))))
+
+;;; ============================================================================
 ;;; 3. Alien-S v2 Op Tables & Join / Branch Helpers
 ;;; ============================================================================
 
@@ -843,6 +1056,56 @@
          (xa-air-rt-emit1 "nt_" "b1" "l.eq" (list (car (car r1)) (list 'imm-i 0)) (cdr r1))))
       (t (error (cat "xa-air-rt: unknown unary op " hd))))))
 
+;; Emits a checked byte read for typed Alien-S `at`, trapping on idx < 0 or signed idx >= len
+;; (failing closed on negative ABI lengths) before zero-extending the loaded byte to i64.
+(def xa-air-rt-s-byte-at (ptr len idx st)
+  (let* ((neg (xa-air-rt-emit1 "neg_" "b1" "l.lt" (list idx (list 'imm-i 0)) st))
+         (err (xa-air-rt-fresh-blk "soob_" (cdr neg)))
+         (upper (xa-air-rt-fresh-blk "supper_" (cdr err)))
+         (ok (xa-air-rt-fresh-blk "sat_" (cdr upper)))
+         (err-ref (list 'blk-ref (car err) nil))
+         (neg-br (xa-air-mk-term "br"
+                   (list (car (car neg)) err-ref (list 'blk-ref (car upper) nil)) nil nil))
+         (st1 (xa-air-rt-close-blk neg-br (cdr ok)))
+         (st2 (xa-air-rt-open-blk (car upper) nil nil st1))
+         (end (xa-air-rt-emit1 "end_" "b1" "l.ge" (list idx len) st2))
+         (end-br (xa-air-mk-term "br"
+                   (list (car (car end)) err-ref (list 'blk-ref (car ok) nil)) nil nil))
+         (st3 (xa-air-rt-close-blk end-br (cdr end)))
+         (st4 (xa-air-rt-open-blk (car err) nil (list "cold") st3))
+         (st5 (xa-air-rt-close-blk (xa-air-mk-term "trap" (list (list 'imm-sym "bounds")) nil nil) st4))
+         (st6 (xa-air-rt-open-blk (car ok) nil nil st5))
+         (byte (xa-air-rt-emit1 "ld_" "i8" "l.load" (list (list 'imm-type "i8") ptr idx) st6)))
+    (xa-air-rt-emit1 "cv_" "i64" "l.zext" (list (list 'imm-type "i64") (car (car byte))) (cdr byte))))
+
+;; Checked byte store: traps on idx < 0, idx >= len (failing closed on negative len),
+;; or value outside 0..255 (unsigned > 255) before truncating and storing i8.
+(def xa-air-rt-s-byte-put (ptr len idx val st)
+  (let* ((neg (xa-air-rt-emit1 "neg_" "b1" "l.lt" (list idx (list 'imm-i 0)) st))
+         (err (xa-air-rt-fresh-blk "soob_" (cdr neg)))
+         (upper (xa-air-rt-fresh-blk "supper_" (cdr err)))
+         (rng (xa-air-rt-fresh-blk "srng_" (cdr upper)))
+         (ok (xa-air-rt-fresh-blk "sput_" (cdr rng)))
+         (err-ref (list 'blk-ref (car err) nil))
+         (neg-br (xa-air-mk-term "br"
+                   (list (car (car neg)) err-ref (list 'blk-ref (car upper) nil)) nil nil))
+         (st1 (xa-air-rt-close-blk neg-br (cdr ok)))
+         (st2 (xa-air-rt-open-blk (car upper) nil nil st1))
+         (end (xa-air-rt-emit1 "end_" "b1" "l.ge" (list idx len) st2))
+         (end-br (xa-air-mk-term "br"
+                   (list (car (car end)) err-ref (list 'blk-ref (car rng) nil)) nil nil))
+         (st3 (xa-air-rt-close-blk end-br (cdr end)))
+         (st4 (xa-air-rt-open-blk (car rng) nil nil st3))
+         (badv (xa-air-rt-emit1 "rng_" "b1" "l.ugt" (list val (list 'imm-i 255)) st4))
+         (rng-br (xa-air-mk-term "br"
+                   (list (car (car badv)) err-ref (list 'blk-ref (car ok) nil)) nil nil))
+         (st5 (xa-air-rt-close-blk rng-br (cdr badv)))
+         (st6 (xa-air-rt-open-blk (car err) nil (list "cold") st5))
+         (st7 (xa-air-rt-close-blk (xa-air-mk-term "trap" (list (list 'imm-sym "bounds")) nil nil) st6))
+         (st8 (xa-air-rt-open-blk (car ok) nil nil st7))
+         (bval (xa-air-rt-emit1 "cv_" "i8" "l.trunc" (list (list 'imm-type "i8") val) st8)))
+    (xa-air-rt-emit0 "l.store" (list (list 'imm-type "i8") ptr idx (car (car bval))) (cdr bval))))
+
 ;; Emits the AIR instruction for a value-producing Alien-S v2 form once all argument expressions are lowered.
 (def xa-air-rt-finish-expr-call (kind extra vals st)
   (cond
@@ -876,6 +1139,8 @@
     ((equal kind 'fma)
      (xa-air-rt-emit1 "fm_" extra "l.fma"
        (list (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals))) st))
+    ((equal kind 's-byte-at)
+     (xa-air-rt-s-byte-at (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)) st))
     ((equal kind 'load)
      (xa-air-rt-emit1 "ld_" extra "l.load"
        (list (list 'imm-type extra) (car (nth 0 vals)) (car (nth 1 vals))) st))
@@ -933,6 +1198,8 @@
 ;; Emits the AIR instruction or block terminator for a statement form once all argument expressions are lowered.
 (def xa-air-rt-finish-stmt-call (kind extra vals st)
   (cond
+    ((equal kind 's-byte-put)
+     (xa-air-rt-s-byte-put (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)) (car (nth 3 vals)) st))
     ((equal kind 'store)
      (xa-air-rt-emit0 "l.store"
        (list (list 'imm-type extra) (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)))
@@ -1587,6 +1854,8 @@
                 (xa-air-rt-step-cond ce then-b nil else-b nil
                   (cons (list 'k-if-expr-enter te ee pre-sids pre-vals then-b else-b) kstk)
                   (cdr bre))))))
+         ((equal hd "xa-s-byte-at")
+          (xa-air-rt-eval-args 's-byte-at nil (cdr form) nil kstk st))
          ((equal hd "load")
           (let* ((mty (xa-air-rt-parse-ty (nth 1 form)))
                  (fm (xa-air-rt-fold-mem mty (nth 2 form) (nth 3 form))))
@@ -1762,6 +2031,8 @@
          (xa-air-rt-eval-args 'tailcall (xa-air-rt-lbl-str (nth 1 form)) (cdr (cdr form)) t kstk st))
         ((equal hd "tailcall-clo")
          (xa-air-rt-eval-args 'tailcall-clo nil (cdr form) t kstk st))
+        ((equal hd "xa-s-byte-put")
+         (xa-air-rt-eval-args 's-byte-put nil (cdr form) t kstk st))
         ((equal hd "store")
          (let* ((mty (xa-air-rt-parse-ty (nth 1 form)))
                 (fm (xa-air-rt-fold-mem mty (nth 2 form) (nth 3 form))))
@@ -4326,6 +4597,9 @@
              ((or (equal hd "sdiv") (equal hd "udiv") (equal hd "srem") (equal hd "urem"))
               (xa-air-rt-raw-scan-body (xa-air-rt-raw-push-list (cdr form) rem) target bclo-tbl
                 (cons "rt_div_zero" acc)))
+             ((or (equal hd "xa-s-byte-at") (equal hd "xa-s-byte-put"))
+              (xa-air-rt-raw-scan-body (xa-air-rt-raw-push-list (cdr form) rem) target bclo-tbl
+                (cons "rt_prim_oob" acc)))
              ((equal hd "trap")
               (let ((kind (xa-air-rt-kw-str (nth 1 form))))
                 (xa-air-rt-raw-scan-body rem target bclo-tbl

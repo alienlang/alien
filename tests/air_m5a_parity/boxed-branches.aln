@@ -1,0 +1,39 @@
+;; Fresh offline AArch64 AIR M5a parity fixture: boxed-branches
+;; Provenance: freshly authored replacement for the public snapshot (not an original origin/arm64 fixture).
+;; Semantics: conditional branching on dynamically boxed values across all runtime tags and GC churn.
+
+;; Recursive helper defeating AIR-H inlining and fact propagation.
+(def- box-r ((n i64) x)
+  (if (<= n 0) x (box-r (fx- n 1) x)))
+
+;; Return x through an opaque runtime barrier.
+(def box (x) (box-r 1 x))
+
+;; Classify truthiness and runtime tag of boxed value v.
+(def- classify-truth (v)
+  (if v
+    (if (numberp v)
+      (if (= v 0) "zero-truthy" "int-truthy")
+      (if (stringp v) "str-truthy"
+        (if (pairp v) "pair-truthy"
+          (if (vecp v) "vec-truthy" "other-truthy"))))
+    "falsy-nil"))
+
+;; Select a or b by boxed flag after n iterations of heap churn.
+(def- choose-under-gc ((n i64) flag a b)
+  (if (<= n 0)
+    (if flag a b)
+    (let ((tmp (cons flag (vec a b))))
+      (choose-under-gc (- n 1) (car tmp) a b))))
+
+(print (classify-truth (box nil))
+       (classify-truth (box t))
+       (classify-truth (box 0))
+       (classify-truth (box -1))
+       (classify-truth (box ""))
+       (classify-truth (box (cons nil nil)))
+       (classify-truth (box (vec)))
+       (classify-truth (box (quote alpha))))
+(print (choose-under-gc 200 (box nil) "yes" "no")
+       (choose-under-gc 200 (box 0) "yes" "no")
+       (choose-under-gc 200 (box (cons 1 2)) "yes" "no"))

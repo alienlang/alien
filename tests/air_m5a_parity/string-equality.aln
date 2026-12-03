@@ -1,0 +1,21 @@
+;; Fresh offline AArch64 AIR M5a parity fixture: string-equality
+;; Provenance: freshly authored replacement for the public snapshot (not an original origin/arm64 fixture).
+;; Semantics: equal on static vs dynamic strings, differing lengths/bytes, empty strings, UTF-8 and escape sequences.
+
+;; Recursive helper defeating AIR-H inlining and fact propagation.
+(def- box-r ((n i64) x)
+  (if (<= n 0) x (box-r (fx- n 1) x)))
+
+;; Return x through an opaque runtime barrier.
+(def box (x) (box-r 1 x))
+
+(let* ((a (cat "al" "ien"))
+       (b (substring "xxalienyy" 2 7))
+       (c (cat "A\t" "B"))
+       (d (cat "A\t" "C"))
+       (u1 (cat "λ" "-" "Ω"))
+       (u2 "λ-Ω"))
+  (print (equal "alien" a) (equal a b) (equal "alien" "alief") (equal "alien" "alien!"))
+  (print (equal "" (cat)) (equal "" " ") (equal (box "abc") (box (cat "a" "bc"))))
+  (print (equal c "A\tB") (equal c d) (equal "A\tB" "A\tB\n"))
+  (print (equal u1 u2) (equal u1 "λ-ω")))

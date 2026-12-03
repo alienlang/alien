@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 185 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 204 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -443,6 +443,226 @@ def xa_air_rt_scan_mod_sigs(forms, sigs):
             return xa_air_rt_scan_mod_sigs(tail(forms), xa_sb_put(nth(0, hdr), nth(2, hdr), sigs))
         else:
             return xa_air_rt_scan_mod_sigs(tail(forms), sigs)
+
+# Returns true if form x is a proper list of exact length n.
+def xa_air_rt_s_form_p(x, n):
+    return (((xa_list_len(x) == n) if al_truthy(xa_air_proper_list_p(x)) else None) if pairp(x) else None)
+
+# Validates a typed Alien-S identifier symbol, rejecting empty, nil/t, and reserved xa-s- names.
+def xa_air_rt_s_name(x):
+    if (symbolp(x) and (not (x is None)) and (not al_eq(x, True))):
+        s = symbol_to_string(x)
+        if (al_len(s) == 0):
+            raise RuntimeError("Alien-S: empty identifier")
+        elif ((al_len(s) >= 5) and (al_sub(s, 0, 5) == "xa-s-")):
+            raise RuntimeError("Alien-S: names beginning with xa-s- are reserved")
+        else:
+            return s
+    else:
+        raise RuntimeError("Alien-S: expected an identifier")
+
+# Looks up an identifier in the typed Alien-S lexical environment or fails on unbound names.
+def xa_air_rt_s_binding(x, env):
+    nm = xa_air_rt_s_name(x)
+    entry = xa_sb_get(nm, env)
+    if (entry is None):
+        raise RuntimeError(("Alien-S: unbound name " + nm))
+    else:
+        return tail(entry)
+
+# Resolves a borrowed byte-slice parameter binding, rejecting scalar i64 locals.
+def xa_air_rt_s_slice(x, env):
+    b = xa_air_rt_s_binding(x, env)
+    if pairp(b):
+        return b
+    else:
+        raise RuntimeError("Alien-S: expected a (slice u8) parameter")
+
+# Resolve a writable (slice u8 mut) parameter binding, rejecting read-only slices and scalars.
+def xa_air_rt_s_mut_slice(x, env):
+    b = xa_air_rt_s_binding(x, env)
+    if (pairp(b) and al_truthy(nth(2, b))):
+        return b
+    else:
+        raise RuntimeError("Alien-S: put! requires a (slice u8 mut) parameter")
+
+# Parses typed Alien-S parameters into the lexical env, flattened 64-bit ABI params, and hoisted ptr binds.
+def xa_air_rt_s_params(ps, env, abi_rev, ptr_rev):
+    if (ps is None):
+        return [env, reverse(abi_rev), reverse(ptr_rev)]
+    else:
+        p = head(ps)
+        valid = (True if al_truthy(xa_air_rt_s_form_p(p, 2)) else raise_err("Alien-S: expected (name type) parameter"))
+        nm = xa_air_rt_s_name(head(p))
+        ty = nth(1, p)
+        if (not (xa_sb_get(nm, env) is None)):
+            raise RuntimeError(("Alien-S: duplicate parameter " + nm))
+        elif al_eq(ty, sym("i64")):
+            return xa_air_rt_s_params(tail(ps), xa_sb_put(nm, sym("i64"), env), cons(p, abi_rev), ptr_rev)
+        elif ((ty == [sym("slice"), sym("u8")]) or (ty == [sym("slice"), sym("u8"), sym("mut")])):
+            base = string_to_symbol(("xa-s-base-" + nm))
+            len_2 = string_to_symbol(("xa-s-len-" + nm))
+            ptr = string_to_symbol(("xa-s-ptr-" + nm))
+            mut = (ty == [sym("slice"), sym("u8"), sym("mut")])
+            return xa_air_rt_s_params(tail(ps), xa_sb_put(nm, [ptr, len_2, mut], env), cons([len_2, sym("i64")], cons([base, sym("i64")], abi_rev)), cons([ptr, sym("ptr"), [sym("i64->ptr"), base]], ptr_rev))
+        else:
+            raise RuntimeError("Alien-S: expected i64, (slice u8), or (slice u8 mut) parameter")
+
+# Typechecks and expands a typed Alien-S expression, enforcing that its inferred type equals want.
+def xa_air_rt_s_expr(x, want, env):
+    typed = xa_air_rt_s_expr_type(x, env)
+    actual = head(typed)
+    if al_eq(actual, want):
+        return tail(typed)
+    else:
+        raise RuntimeError(("Alien-S: expected " + symbol_to_string(want) + ", got " + symbol_to_string(actual)))
+
+# Infers type ('i64 or 'bool) and expands a whitelisted typed Alien-S expression into routine-DSL form.
+def xa_air_rt_s_expr_type(x, env):
+    if (numberp(x) and (not f64p(x))):
+        if ((x < -9223372036854775808) or (x > 9223372036854775807)):
+            raise RuntimeError("Alien-S: i64 literal out of range")
+        else:
+            return cons(sym("i64"), x)
+    elif symbolp(x):
+        if al_eq(xa_air_rt_s_binding(x, env), sym("i64")):
+            return cons(sym("i64"), x)
+        else:
+            raise RuntimeError("Alien-S: a slice isn't a scalar; use len or at")
+    elif (pairp(x) and al_truthy(xa_air_proper_list_p(x))):
+        op = head(x)
+        if (al_eq(op, sym("len")) and al_truthy(xa_air_rt_s_form_p(x, 2))):
+            return cons(sym("i64"), nth(1, xa_air_rt_s_slice(nth(1, x), env)))
+        elif ((al_eq(op, sym("at")) or al_eq(op, sym("at-unchecked"))) and al_truthy(xa_air_rt_s_form_p(x, 3))):
+            sl = xa_air_rt_s_slice(nth(1, x), env)
+            idx = xa_air_rt_s_expr(nth(2, x), sym("i64"), env)
+            return cons(sym("i64"), ([sym("xa-s-byte-at"), head(sl), nth(1, sl), idx] if al_eq(op, sym("at")) else [sym("zext"), sym("i64"), [sym("load"), sym("i8"), head(sl), idx]]))
+        elif (al_eq(op, sym("if")) and al_truthy(xa_air_rt_s_form_p(x, 4))):
+            c = xa_air_rt_s_expr(nth(1, x), sym("bool"), env)
+            a = xa_air_rt_s_expr(nth(2, x), sym("i64"), env)
+            b = xa_air_rt_s_expr(nth(3, x), sym("i64"), env)
+            return cons(sym("i64"), [sym("if"), c, a, b])
+        elif (al_truthy(xa_air_rt_s_form_p(x, 3)) and al_truthy(xa_air_rt_s_binop_p(op))):
+            math = xa_air_rt_in_list_p(op, [sym("+"), sym("-"), sym("*"), sym("bit-and"), sym("bit-or"), sym("bit-xor")])
+            a = xa_air_rt_s_expr(nth(1, x), sym("i64"), env)
+            b = xa_air_rt_s_expr(nth(2, x), sym("i64"), env)
+            return cons((sym("i64") if al_truthy(math) else sym("bool")), [xa_air_rt_s_binop_target(op), a, b])
+        elif (al_truthy(xa_air_rt_s_form_p(x, 3)) and al_truthy(xa_air_rt_s_shift_p(op))):
+            a = xa_air_rt_s_expr(nth(1, x), sym("i64"), env)
+            b = xa_air_rt_s_expr(nth(2, x), sym("i64"), env)
+            return cons(sym("i64"), [op, a, xa_air_rt_s_shift_cnt(b)])
+        else:
+            raise RuntimeError("Alien-S: unsupported expression or wrong operand count")
+    else:
+        raise RuntimeError("Alien-S: expected an i64 expression")
+
+# Returns true if op is a whitelisted binary arithmetic, bitwise, or comparison operator.
+def xa_air_rt_s_binop_p(op):
+    return xa_air_rt_in_list_p(op, [sym("+"), sym("-"), sym("*"), sym("bit-and"), sym("bit-or"), sym("bit-xor"), sym("="), sym("!="), sym("<"), sym("<="), sym(">"), sym(">=")])
+
+# Map a typed Alien-S binary operator symbol to the underlying routine-DSL operator.
+def xa_air_rt_s_binop_target(op):
+    if al_eq(op, sym("bit-and")):
+        return sym("and")
+    elif al_eq(op, sym("bit-or")):
+        return sym("or")
+    elif al_eq(op, sym("bit-xor")):
+        return sym("xor")
+    elif al_eq(op, sym("=")):
+        return sym("==")
+    else:
+        return op
+
+# Return true if op is one of the 64-bit i64 shift operators (shl, shr, sar).
+def xa_air_rt_s_shift_p(op):
+    return xa_air_rt_in_list_p(op, [sym("shl"), sym("shr"), sym("sar")])
+
+# Mask an i64 shift count modulo 64 (0..63), folding integer literals at expansion time.
+def xa_air_rt_s_shift_cnt(b):
+    if numberp(b):
+        return (((b % 64) + 64) % 64)
+    else:
+        return [sym("and"), b, 63]
+
+# Expands sequential let* scalar bindings left-to-right, returning (bindings . extended-env).
+def xa_air_rt_s_bindings(bs, env, acc):
+    if (bs is None):
+        return cons(reverse(acc), env)
+    else:
+        b = head(bs)
+        valid = (True if (al_truthy(xa_air_rt_s_form_p(b, 3)) and al_eq(nth(1, b), sym("i64"))) else raise_err("Alien-S: expected (name i64 initializer)"))
+        nm = xa_air_rt_s_name(head(b))
+        init = xa_air_rt_s_expr(nth(2, b), sym("i64"), env)
+        return xa_air_rt_s_bindings(tail(bs), xa_sb_put(nm, sym("i64"), env), cons([head(b), sym("i64"), init], acc))
+
+# Expand parallel let bindings in outer-env, rejecting duplicate names in the same binding list.
+def xa_air_rt_s_let_bindings(bs, outer_env, body_env, seen, acc):
+    if (bs is None):
+        return cons(reverse(acc), body_env)
+    else:
+        b = head(bs)
+        valid = (True if (al_truthy(xa_air_rt_s_form_p(b, 3)) and al_eq(nth(1, b), sym("i64"))) else raise_err("Alien-S: expected (name i64 initializer)"))
+        nm = xa_air_rt_s_name(head(b))
+        dup = (True if (xa_sb_get(nm, seen) is None) else raise_err(("Alien-S: duplicate let binding " + nm)))
+        init = xa_air_rt_s_expr(nth(2, b), sym("i64"), outer_env)
+        return xa_air_rt_s_let_bindings(tail(bs), outer_env, xa_sb_put(nm, sym("i64"), body_env), xa_sb_put(nm, True, seen), cons([head(b), sym("i64"), init], acc))
+
+# Expands a list of typed Alien-S statements in order under env.
+def xa_air_rt_s_stmts(xs, env, acc):
+    if (xs is None):
+        return reverse(acc)
+    else:
+        s = xa_air_rt_s_stmt(head(xs), env)
+        return xa_air_rt_s_stmts(tail(xs), env, cons(s, acc))
+
+# Typechecks and expands a single whitelisted typed Alien-S statement into routine-DSL form.
+def xa_air_rt_s_stmt(x, env):
+    if (not (pairp(x) and al_truthy(xa_air_proper_list_p(x)))):
+        raise RuntimeError("Alien-S: expected a statement")
+    else:
+        op = head(x)
+        n = xa_list_len(x)
+        if (al_eq(op, sym("return")) and (n == 2)):
+            return [sym("ret"), xa_air_rt_s_expr(nth(1, x), sym("i64"), env)]
+        elif (al_eq(op, sym("set!")) and (n == 3)):
+            v = nth(1, x)
+            if al_eq(xa_air_rt_s_binding(v, env), sym("i64")):
+                return [sym("set!"), v, xa_air_rt_s_expr(nth(2, x), sym("i64"), env)]
+            else:
+                raise RuntimeError("Alien-S: slice parameters cannot be assigned")
+        elif (al_eq(op, sym("put!")) and (n == 4)):
+            sl = xa_air_rt_s_mut_slice(nth(1, x), env)
+            idx = xa_air_rt_s_expr(nth(2, x), sym("i64"), env)
+            val = xa_air_rt_s_expr(nth(3, x), sym("i64"), env)
+            return [sym("xa-s-byte-put"), head(sl), nth(1, sl), idx, val]
+        elif (al_eq(op, sym("let")) and (n >= 3) and al_truthy(xa_air_proper_list_p(nth(1, x)))):
+            b = xa_air_rt_s_let_bindings(nth(1, x), env, env, {}, None)
+            return cons(sym("let"), cons(head(b), xa_air_rt_s_stmts(tail(tail(x)), tail(b), None)))
+        elif (al_eq(op, sym("let*")) and (n >= 3) and al_truthy(xa_air_proper_list_p(nth(1, x)))):
+            b = xa_air_rt_s_bindings(nth(1, x), env, None)
+            return cons(sym("let*"), cons(head(b), xa_air_rt_s_stmts(tail(tail(x)), tail(b), None)))
+        elif (al_eq(op, sym("if")) and ((n == 3) or (n == 4))):
+            c = xa_air_rt_s_expr(nth(1, x), sym("bool"), env)
+            arms = xa_air_rt_s_stmts(tail(tail(x)), env, None)
+            return cons(sym("if"), cons(c, arms))
+        elif (al_eq(op, sym("while")) and (n >= 3)):
+            return cons(sym("while"), cons(xa_air_rt_s_expr(nth(1, x), sym("bool"), env), xa_air_rt_s_stmts(tail(tail(x)), env, None)))
+        elif al_eq(op, sym("progn")):
+            return cons(sym("progn"), xa_air_rt_s_stmts(tail(x), env, None))
+        else:
+            raise RuntimeError("Alien-S: unsupported statement or wrong operand count")
+
+# Expands a typed Alien-S leaf `(def name (params...) -> i64 stmts...)` into a noguard routine form.
+def xa_air_rt_s_expand(form):
+    if (not (pairp(form) and al_truthy(xa_air_proper_list_p(form)) and (xa_list_len(form) >= 6) and al_eq(head(form), sym("def")) and al_truthy(xa_air_proper_list_p(nth(2, form))) and al_eq(nth(3, form), sym("->")) and al_eq(nth(4, form), sym("i64")))):
+        raise RuntimeError("Alien-S: expected (def name (params...) -> i64 statements...)")
+    else:
+        name = xa_air_rt_s_name(nth(1, form))
+        p = xa_air_rt_s_params(nth(2, form), {}, None, None)
+        body = xa_air_rt_s_stmts(tail(tail(tail(tail(tail(form))))), nth(0, p), None)
+        ptrs = nth(2, p)
+        stmts = (body if (ptrs is None) else [cons(sym("let"), cons(ptrs, body))])
+        return append([sym("routine"), name, nth(1, p), sym("->"), [sym("i64")], [sym("attrs"), sym("noguard")]], stmts)
 
 # Maps an Alien-S v2 integer/bitwise binary operator keyword to its AIR-L opcode.
 def xa_air_rt_bin_alu_op(hd):
@@ -928,6 +1148,51 @@ def xa_air_rt_apply_unop(hd, pair_op, st):
     else:
         raise RuntimeError(("xa-air-rt: unknown unary op " + hd))
 
+# Emits a checked byte read for typed Alien-S `at`, trapping on idx < 0 or signed idx >= len
+# (failing closed on negative ABI lengths) before zero-extending the loaded byte to i64.
+def xa_air_rt_s_byte_at(ptr, len_2, idx, st):
+    neg = xa_air_rt_emit1("neg_", "b1", "l.lt", [idx, [sym("imm-i"), 0]], st)
+    err = xa_air_rt_fresh_blk("soob_", tail(neg))
+    upper = xa_air_rt_fresh_blk("supper_", tail(err))
+    ok = xa_air_rt_fresh_blk("sat_", tail(upper))
+    err_ref = [sym("blk-ref"), head(err), None]
+    neg_br = xa_air_mk_term("br", [head(head(neg)), err_ref, [sym("blk-ref"), head(upper), None]], None, None)
+    st1 = xa_air_rt_close_blk(neg_br, tail(ok))
+    st2 = xa_air_rt_open_blk(head(upper), None, None, st1)
+    end = xa_air_rt_emit1("end_", "b1", "l.ge", [idx, len_2], st2)
+    end_br = xa_air_mk_term("br", [head(head(end)), err_ref, [sym("blk-ref"), head(ok), None]], None, None)
+    st3 = xa_air_rt_close_blk(end_br, tail(end))
+    st4 = xa_air_rt_open_blk(head(err), None, ["cold"], st3)
+    st5 = xa_air_rt_close_blk(xa_air_mk_term("trap", [[sym("imm-sym"), "bounds"]], None, None), st4)
+    st6 = xa_air_rt_open_blk(head(ok), None, None, st5)
+    byte = xa_air_rt_emit1("ld_", "i8", "l.load", [[sym("imm-type"), "i8"], ptr, idx], st6)
+    return xa_air_rt_emit1("cv_", "i64", "l.zext", [[sym("imm-type"), "i64"], head(head(byte))], tail(byte))
+
+# Checked byte store: traps on idx < 0, idx >= len (failing closed on negative len),
+# or value outside 0..255 (unsigned > 255) before truncating and storing i8.
+def xa_air_rt_s_byte_put(ptr, len_2, idx, val, st):
+    neg = xa_air_rt_emit1("neg_", "b1", "l.lt", [idx, [sym("imm-i"), 0]], st)
+    err = xa_air_rt_fresh_blk("soob_", tail(neg))
+    upper = xa_air_rt_fresh_blk("supper_", tail(err))
+    rng = xa_air_rt_fresh_blk("srng_", tail(upper))
+    ok = xa_air_rt_fresh_blk("sput_", tail(rng))
+    err_ref = [sym("blk-ref"), head(err), None]
+    neg_br = xa_air_mk_term("br", [head(head(neg)), err_ref, [sym("blk-ref"), head(upper), None]], None, None)
+    st1 = xa_air_rt_close_blk(neg_br, tail(ok))
+    st2 = xa_air_rt_open_blk(head(upper), None, None, st1)
+    end = xa_air_rt_emit1("end_", "b1", "l.ge", [idx, len_2], st2)
+    end_br = xa_air_mk_term("br", [head(head(end)), err_ref, [sym("blk-ref"), head(rng), None]], None, None)
+    st3 = xa_air_rt_close_blk(end_br, tail(end))
+    st4 = xa_air_rt_open_blk(head(rng), None, None, st3)
+    badv = xa_air_rt_emit1("rng_", "b1", "l.ugt", [val, [sym("imm-i"), 255]], st4)
+    rng_br = xa_air_mk_term("br", [head(head(badv)), err_ref, [sym("blk-ref"), head(ok), None]], None, None)
+    st5 = xa_air_rt_close_blk(rng_br, tail(badv))
+    st6 = xa_air_rt_open_blk(head(err), None, ["cold"], st5)
+    st7 = xa_air_rt_close_blk(xa_air_mk_term("trap", [[sym("imm-sym"), "bounds"]], None, None), st6)
+    st8 = xa_air_rt_open_blk(head(ok), None, None, st7)
+    bval = xa_air_rt_emit1("cv_", "i8", "l.trunc", [[sym("imm-type"), "i8"], val], st8)
+    return xa_air_rt_emit0("l.store", [[sym("imm-type"), "i8"], ptr, idx, head(head(bval))], tail(bval))
+
 # Emits the AIR instruction for a value-producing Alien-S v2 form once all argument expressions are lowered.
 def xa_air_rt_finish_expr_call(kind, extra, vals, st):
     if (kind == sym("unop")):
@@ -955,6 +1220,8 @@ def xa_air_rt_finish_expr_call(kind, extra, vals, st):
         return xa_air_rt_emit1("sl_", tail(nth(1, vals)), "l.select", [head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals))], st)
     elif (kind == sym("fma")):
         return xa_air_rt_emit1("fm_", extra, "l.fma", [head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals))], st)
+    elif (kind == sym("s-byte-at")):
+        return xa_air_rt_s_byte_at(head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals)), st)
     elif (kind == sym("load")):
         return xa_air_rt_emit1("ld_", extra, "l.load", [[sym("imm-type"), extra], head(nth(0, vals)), head(nth(1, vals))], st)
     elif (kind == sym("load-acq")):
@@ -1002,7 +1269,9 @@ def xa_air_rt_collect_ops(vals, acc):
 
 # Emits the AIR instruction or block terminator for a statement form once all argument expressions are lowered.
 def xa_air_rt_finish_stmt_call(kind, extra, vals, st):
-    if (kind == sym("store")):
+    if (kind == sym("s-byte-put")):
+        return xa_air_rt_s_byte_put(head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals)), head(nth(3, vals)), st)
+    elif (kind == sym("store")):
         return xa_air_rt_emit0("l.store", [[sym("imm-type"), extra], head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals))], st)
     elif (kind == sym("store-rel")):
         return xa_air_rt_emit0_attrs("l.store.rel", [[sym("imm-type"), extra], head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals))], [["ord", "rel"]], st)
@@ -1552,6 +1821,8 @@ def xa_air_rt_step_expr(form, kstk, st):
                 bre = xa_air_rt_fresh_blk("iee_", tail(brt))
                 else_b = head(bre)
                 return xa_air_rt_step_cond(ce, then_b, None, else_b, None, cons([sym("k-if-expr-enter"), te, ee, pre_sids, pre_vals, then_b, else_b], kstk), tail(bre))
+        elif (hd == "xa-s-byte-at"):
+            return xa_air_rt_eval_args(sym("s-byte-at"), None, tail(form), None, kstk, st)
         elif (hd == "load"):
             mty = xa_air_rt_parse_ty(nth(1, form))
             fm = xa_air_rt_fold_mem(mty, nth(2, form), nth(3, form))
@@ -1713,6 +1984,8 @@ def xa_air_rt_step_stmt(form, kstk, st):
             return xa_air_rt_eval_args(sym("tailcall"), xa_air_rt_lbl_str(nth(1, form)), tail(tail(form)), True, kstk, st)
         elif (hd == "tailcall-clo"):
             return xa_air_rt_eval_args(sym("tailcall-clo"), None, tail(form), True, kstk, st)
+        elif (hd == "xa-s-byte-put"):
+            return xa_air_rt_eval_args(sym("s-byte-put"), None, tail(form), True, kstk, st)
         elif (hd == "store"):
             mty = xa_air_rt_parse_ty(nth(1, form))
             fm = xa_air_rt_fold_mem(mty, nth(2, form), nth(3, form))
@@ -2428,6 +2701,8 @@ def xa_air_rt_raw_scan_body(stk, target, bclo_tbl, acc):
                 return xa_air_rt_raw_scan_body(xa_air_rt_raw_push_list(tail(form), rem), target, bclo_tbl, cons("rt_call_clo", acc))
             elif ((hd == "sdiv") or (hd == "udiv") or (hd == "srem") or (hd == "urem")):
                 return xa_air_rt_raw_scan_body(xa_air_rt_raw_push_list(tail(form), rem), target, bclo_tbl, cons("rt_div_zero", acc))
+            elif ((hd == "xa-s-byte-at") or (hd == "xa-s-byte-put")):
+                return xa_air_rt_raw_scan_body(xa_air_rt_raw_push_list(tail(form), rem), target, bclo_tbl, cons("rt_prim_oob", acc))
             elif (hd == "trap"):
                 kind = xa_air_rt_kw_str(nth(1, form))
                 return xa_air_rt_raw_scan_body(rem, target, bclo_tbl, cons(("rt_b_error" if (kind == "user") else xa_air_rt_trap_label(kind)), acc))

@@ -41,12 +41,7 @@ sh tests/alien_s_gen_lowered.sh --assembled >/dev/null || {
 [ -x "$COMP" ] || { echo "FAIL: missing $COMP (run make compiler)"; exit 1; }
 [ -x "$ALIEN" ] || { echo "FAIL: missing $ALIEN (run make tools)"; exit 1; }
 
-QEMU=""
-if command -v qemu-aarch64 >/dev/null 2>&1; then
-  QEMU=$(command -v qemu-aarch64)
-elif command -v qemu-aarch64-static >/dev/null 2>&1; then
-  QEMU=$(command -v qemu-aarch64-static)
-fi
+QEMU=$(PATH="$HOME/.local/bin:$PATH" command -v qemu-aarch64 || PATH="$HOME/.local/bin:$PATH" command -v qemu-aarch64-static || true)
 
 PASS_CNT=0
 
@@ -2408,5 +2403,381 @@ EOF
 else
   echo "[SKIP] r5_future_receiver: /proc/self/statm or timeout unavailable"
 fi
+
+# 12. Typed Alien-S rt_w1d_cmp_bytes live parity (strings, slices, 0/high bytes, empty, prefix, equal/first/last diffs)
+cat > "$W/typed_s_cmp_bytes.aln" << 'EOF'
+(def bytes-from-codes-rev (cs acc)
+  (if (null cs)
+    (bytes-concat (reverse acc))
+    (bytes-from-codes-rev (cdr cs) (cons (bytes-byte (car cs)) acc))))
+
+(def mk-bytes (cs)
+  (bytes-from-codes-rev cs nil))
+
+(def str->codes-loop (s i n acc)
+  (if (>= i n)
+    (reverse acc)
+    (str->codes-loop s (+ i 1) n (cons (char-code-at s i) acc))))
+
+(def str->codes (s)
+  (str->codes-loop s 0 (string-length s) nil))
+
+(def slice->codes-loop (sl i n acc)
+  (if (>= i n)
+    (reverse acc)
+    (slice->codes-loop sl (+ i 1) n (cons (slice-ref sl i) acc))))
+
+(def slice->codes (sl)
+  (slice->codes-loop sl 0 (slice-len sl) nil))
+
+(def map-put-all (ks idx m)
+  (if (null ks)
+    m
+    (map-put-all (cdr ks) (+ idx 1) (map-put m (car ks) idx))))
+
+(def map-str-codes (ks acc)
+  (if (null ks)
+    (reverse acc)
+    (map-str-codes (cdr ks) (cons (str->codes (car ks)) acc))))
+
+(def map-slice-codes (ks acc)
+  (if (null ks)
+    (reverse acc)
+    (map-slice-codes (cdr ks) (cons (slice->codes (car ks)) acc))))
+
+(def map-pair-codes (ks is-slice acc)
+  (if (null ks)
+    (reverse acc)
+    (let* ((p (car ks))
+           (c (if is-slice (slice->codes (car p)) (str->codes (car p)))))
+      (map-pair-codes (cdr ks) is-slice (cons (list c (cdr p)) acc)))))
+
+(def mk-guarded-slice (pre codes post)
+  (let* ((n (len codes))
+         (p (len pre))
+         (buf (bytes-concat (list (mk-bytes pre) (mk-bytes codes) (mk-bytes post)))))
+    (slice buf p (+ p n))))
+
+(def test-str-order ()
+  (let* ((p19 '(65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83))
+         (expected
+           (list
+             nil
+             '(0)
+             '(0 0)
+             '(0 1)
+             '(0 127)
+             '(0 128)
+             '(0 255)
+             '(0 255 255)
+             '(1 0 0)
+             p19
+             (append p19 '(0))
+             (append p19 '(127))
+             (append p19 '(128))
+             (append p19 '(255))
+             '(97)
+             '(97 0)
+             '(97 0 97)
+             '(97 0 98)
+             '(97 97)
+             '(97 98)
+             '(97 98 48 122)
+             '(97 98 49 97)
+             '(97 98 99)
+             '(97 98 100)
+             '(98)
+             '(98 98 99)
+             '(127)
+             '(127 255)
+             '(128)
+             '(128 0)
+             '(128 255)
+             '(254)
+             '(255)
+             '(255 0)
+             '(255 254)
+             '(255 255)))
+         (s-fwd (list
+                  (mk-bytes nil) (mk-bytes '(0)) (mk-bytes '(0 0)) (mk-bytes '(0 1))
+                  (mk-bytes '(0 127)) (mk-bytes '(0 128)) (mk-bytes '(0 255))
+                  (mk-bytes '(0 255 255)) (mk-bytes '(1 0 0))
+                  (mk-bytes p19) (mk-bytes (append p19 '(0))) (mk-bytes (append p19 '(127)))
+                  (mk-bytes (append p19 '(128))) (mk-bytes (append p19 '(255)))
+                  (mk-bytes '(97)) (mk-bytes '(97 0)) (mk-bytes '(97 0 97)) (mk-bytes '(97 0 98))
+                  (mk-bytes '(97 97)) (mk-bytes '(97 98)) (mk-bytes '(97 98 48 122))
+                  (mk-bytes '(97 98 49 97)) (mk-bytes '(97 98 99)) (mk-bytes '(97 98 100))
+                  (mk-bytes '(98)) (mk-bytes '(98 98 99))
+                  (mk-bytes '(127)) (mk-bytes '(127 255))
+                  (mk-bytes '(128)) (mk-bytes '(128 0)) (mk-bytes '(128 255))
+                  (mk-bytes '(254)) (mk-bytes '(255)) (mk-bytes '(255 0))
+                  (mk-bytes '(255 254)) (mk-bytes '(255 255))))
+         (m-fwd (map-put-all s-fwd 0 (make-map)))
+         (m-rev (map-put-all (reverse s-fwd) 0 (make-map)))
+         (k-fwd (map-str-codes (map-keys m-fwd) nil))
+         (k-rev (map-str-codes (map-keys m-rev) nil)))
+    (list (equal k-fwd expected) (equal k-rev expected) (len k-fwd))))
+
+(def test-slice-order ()
+  (let* ((p19 '(65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83))
+         (expected
+           (list
+             nil
+             '(0)
+             '(0 0)
+             '(0 127)
+             '(0 128)
+             '(0 255)
+             '(0 255 255)
+             '(1 0 0)
+             p19
+             (append p19 '(0))
+             (append p19 '(127))
+             (append p19 '(128))
+             (append p19 '(255))
+             '(97 98)
+             '(97 98 0)
+             '(97 98 99)
+             '(97 98 255)
+             '(127)
+             '(127 255 255)
+             '(128)
+             '(128 0 0)
+             '(255)
+             '(255 0 0)
+             '(255 255)))
+         ;; Alternate opposite guard bytes around every slice so any base/len over-read mis-orders.
+         (sl-fwd (list
+                   (mk-guarded-slice '(255 254) nil '(255 253))
+                   (mk-guarded-slice '(255) '(0) '(255))
+                   (mk-guarded-slice '(0 0) '(0 0) '(0 0))
+                   (mk-guarded-slice '(255) '(0 127) '(255))
+                   (mk-guarded-slice '(0) '(0 128) '(0))
+                   (mk-guarded-slice '(255 1 2) '(0 255) '(0))
+                   (mk-guarded-slice '(255) '(0 255 255) '(0))
+                   (mk-guarded-slice '(0) '(1 0 0) '(255))
+                   (mk-guarded-slice '(255 255 255) p19 '(255 255))
+                   (mk-guarded-slice '(0 1) (append p19 '(0)) '(255))
+                   (mk-guarded-slice '(255 0) (append p19 '(127)) '(0))
+                   (mk-guarded-slice '(0 255) (append p19 '(128)) '(255))
+                   (mk-guarded-slice '(254 253 252) (append p19 '(255)) '(0 1))
+                   (mk-guarded-slice '(255) '(97 98) '(255))
+                   (mk-guarded-slice '(0) '(97 98 0) '(0))
+                   (mk-guarded-slice '(255 255) '(97 98 99) '(0))
+                   (mk-guarded-slice '(0 0) '(97 98 255) '(255))
+                   (mk-guarded-slice '(255) '(127) '(255))
+                   (mk-guarded-slice '(0) '(127 255 255) '(0))
+                   (mk-guarded-slice '(255) '(128) '(0))
+                   (mk-guarded-slice '(0) '(128 0 0) '(255))
+                   (mk-guarded-slice '(0) '(255) '(255))
+                   (mk-guarded-slice '(255) '(255 0 0) '(0))
+                   (mk-guarded-slice '(0 1 2 3 4) '(255 255) '(0))))
+         (m-fwd (map-put-all sl-fwd 0 (make-map)))
+         (m-rev (map-put-all (reverse sl-fwd) 0 (make-map)))
+         (k-fwd (map-slice-codes (map-keys m-fwd) nil))
+         (k-rev (map-slice-codes (map-keys m-rev) nil)))
+    (list (equal k-fwd expected) (equal k-rev expected) (len k-fwd))))
+
+(def test-equal-tiebreakers ()
+  ;; Distinct-address equal strings & slices inside (cons payload tag) bypass
+  ;; rt_w1d_key_cmp pointer-equality shortcut and require rt_w1d_cmp_bytes == 0.
+  (let* ((p20 '(65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 255))
+         (es1 (substring "abc" 1 1))
+         (es2 (substring "xyz" 2 2))
+         (as1 (cat "ab" "cd"))
+         (as2 (cat "a" "bcd"))
+         (hb1 (mk-bytes '(0 127 128 255)))
+         (hb2 (mk-bytes '(0 127 128 255)))
+         (hb3 (mk-bytes '(0 127 128 255)))
+         (m-str (map-put-all
+                  (list (cons hb3 3) (cons as2 2) (cons es2 2)
+                        (cons hb1 1) (cons es1 1) (cons as1 1) (cons hb2 2))
+                  0 (make-map)))
+         (got-str (map-pair-codes (map-keys m-str) nil nil))
+         (exp-str (list (list nil 1) (list nil 2)
+                        (list '(0 127 128 255) 1) (list '(0 127 128 255) 2) (list '(0 127 128 255) 3)
+                        (list '(97 98 99 100) 1) (list '(97 98 99 100) 2)))
+         (esl1 (mk-guarded-slice '(255 255) nil '(255)))
+         (esl2 (mk-guarded-slice '(0) nil '(0 0)))
+         (hsl1 (mk-guarded-slice '(255) '(0 127 128 255) '(255)))
+         (hsl2 (mk-guarded-slice '(0 0) '(0 127 128 255) '(0)))
+         (lsl1 (mk-guarded-slice '(255 254) p20 '(255)))
+         (lsl2 (mk-guarded-slice '(0 1 2) p20 '(0)))
+         (m-sl (map-put-all
+                 (list (cons lsl2 2) (cons hsl2 2) (cons esl2 2)
+                       (cons esl1 1) (cons lsl1 1) (cons hsl1 1))
+                 0 (make-map)))
+         (got-sl (map-pair-codes (map-keys m-sl) t nil))
+         (exp-sl (list (list nil 1) (list nil 2)
+                       (list '(0 127 128 255) 1) (list '(0 127 128 255) 2)
+                       (list p20 1) (list p20 2))))
+    (list (equal got-str exp-str) (equal got-sl exp-sl))))
+
+(def test-sym-order ()
+  (let* ((syms (list (sym "ba") (sym "az") (sym "ab") (sym "aa") (sym "a") (sym "")))
+         (m (map-put-all syms 0 (make-map)))
+         (ks (map-keys m)))
+    (list (equal (str (nth 0 ks)) "")
+          (equal (str (nth 1 ks)) "a")
+          (equal (str (nth 2 ks)) "aa")
+          (equal (str (nth 3 ks)) "ab")
+          (equal (str (nth 4 ks)) "az")
+          (equal (str (nth 5 ks)) "ba"))))
+
+(print (list (test-str-order) (test-slice-order) (test-equal-tiebreakers) (test-sym-order)))
+EOF
+diff_file_dual "typed_s_cmp_bytes" "$W/typed_s_cmp_bytes.aln"
+ts_cmp_exp='((t t 36) (t t 24) (t t) (t t t t t t))'
+ts_cmp_got=$(cat -- "$W/typed_s_cmp_bytes.elf.out")
+if [ "$ts_cmp_got" != "$ts_cmp_exp" ]; then
+  echo "FAIL: typed_s_cmp_bytes expected '$ts_cmp_exp', got '$ts_cmp_got'"
+  exit 1
+fi
+"$W/typed_s_cmp_bytes.x64" --gc-size 65536 >"$W/typed_s_cmp_bytes.x64_64k.out"
+cmp -s "$W/typed_s_cmp_bytes.elf.out" "$W/typed_s_cmp_bytes.x64_64k.out" || {
+  echo "FAIL: typed_s_cmp_bytes x64 air-m4b GC64K mismatch"
+  exit 1
+}
+PASS_CNT=$((PASS_CNT + 1))
+if [ -n "$QEMU" ]; then
+  "$QEMU" "$W/typed_s_cmp_bytes.a64" --gc-size 65536 >"$W/typed_s_cmp_bytes.a64_64k.out"
+  cmp -s "$W/typed_s_cmp_bytes.elf.out" "$W/typed_s_cmp_bytes.a64_64k.out" || {
+    echo "FAIL: typed_s_cmp_bytes a64 GC64K mismatch"
+    exit 1
+  }
+  PASS_CNT=$((PASS_CNT + 1))
+else
+  echo "[SKIP] typed_s_cmp_bytes a64 GC64K: qemu-aarch64 not found"
+fi
+
+# 13. Typed Alien-S rt_w1d_eq_bytes_raw & rt_w1d_find_byte_raw live parity (-O1 and -O2 + sandbox fuel)
+diff_file_dual "typed_s_data_diff" "tests/alien_s_data_diff.aln"
+if [ "$elf_rc" != 0 ]; then
+  echo "FAIL: typed_s_data_diff (-O1) exited $elf_rc (expected 0)"
+  exit 1
+fi
+grep -Fq '((1 127 128 254) (1 127 128 255) (1 128 0 0))' "$W/typed_s_data_diff.elf.out" || {
+  echo "FAIL: typed_s_data_diff missing expected sorted high-byte order: $(cat -- "$W/typed_s_data_diff.elf.out")"
+  exit 1
+}
+"$W/typed_s_data_diff.x64" --gc-size 65536 >"$W/typed_s_data_diff.x64_64k.out"
+cmp -s "$W/typed_s_data_diff.elf.out" "$W/typed_s_data_diff.x64_64k.out" || {
+  echo "FAIL: typed_s_data_diff x64 air-m4b GC64K mismatch"
+  exit 1
+}
+PASS_CNT=$((PASS_CNT + 1))
+if [ -n "$QEMU" ]; then
+  "$QEMU" "$W/typed_s_data_diff.a64" --gc-size 65536 >"$W/typed_s_data_diff.a64_64k.out"
+  cmp -s "$W/typed_s_data_diff.elf.out" "$W/typed_s_data_diff.a64_64k.out" || {
+    echo "FAIL: typed_s_data_diff a64 GC64K mismatch"
+    exit 1
+  }
+  PASS_CNT=$((PASS_CNT + 1))
+else
+  echo "[SKIP] typed_s_data_diff a64 GC64K: qemu-aarch64 not found"
+fi
+# Also compile & run at -O2 so fused rt_str_range_eq and rt_map_get_str_range -> rt_w1d_slice_eq_range execute
+"$ALIEN" --compiler "$COMP" --lib-dir lib --backend elf -O2 --file tests/alien_s_data_diff.aln --out-elf "$W/typed_s_data_diff_o2.elf" >/dev/null
+"$ALIEN" --compiler "$COMP" --lib-dir lib --backend air-m4b -O2 --file tests/alien_s_data_diff.aln --out-elf "$W/typed_s_data_diff_o2.x64" >/dev/null
+"$ALIEN" --compiler "$COMP" --lib-dir lib --target aarch64-linux -O2 --file tests/alien_s_data_diff.aln --out-elf "$W/typed_s_data_diff_o2.a64" >/dev/null
+"$W/typed_s_data_diff_o2.elf" >"$W/typed_s_data_diff_o2.elf.out"
+cmp -s "$W/typed_s_data_diff.elf.out" "$W/typed_s_data_diff_o2.elf.out" || {
+  echo "FAIL: typed_s_data_diff -O1 vs -O2 elf mismatch"
+  exit 1
+}
+for gcf in "" "--gc-size 65536"; do
+  # shellcheck disable=SC2086
+  "$W/typed_s_data_diff_o2.x64" $gcf >"$W/typed_s_data_diff_o2.x64.out"
+  cmp -s "$W/typed_s_data_diff.elf.out" "$W/typed_s_data_diff_o2.x64.out" || {
+    echo "FAIL: typed_s_data_diff -O2 x64 mismatch ($gcf)"
+    exit 1
+  }
+  PASS_CNT=$((PASS_CNT + 1))
+  if [ -n "$QEMU" ]; then
+    # shellcheck disable=SC2086
+    "$QEMU" "$W/typed_s_data_diff_o2.a64" $gcf >"$W/typed_s_data_diff_o2.a64.out"
+    cmp -s "$W/typed_s_data_diff.elf.out" "$W/typed_s_data_diff_o2.a64.out" || {
+      echo "FAIL: typed_s_data_diff -O2 a64 mismatch ($gcf)"
+      exit 1
+    }
+    PASS_CNT=$((PASS_CNT + 1))
+  else
+    echo "[SKIP] typed_s_data_diff -O2 a64 ($gcf): qemu-aarch64 not found"
+  fi
+done
+# Verify rt_b_u8_vec_find sandbox fuel accounting LIVE on elf, air-m4b (x86-64), and aarch64-linux (qemu)
+# by invoking rt_b_u8_vec_find directly from each binary's own rt_jit_symtab inside xa-jit-sandbox.
+cat > "$W/typed_s_u8find_fuel.aln" << 'EOF'
+(def- mk-x64-u8find-pkg (find-addr jitvbase)
+  (let* ((tbytes (bytes-concat
+                   (list
+                     ;; offset 0: xa_init_program = ret + 15 nops
+                     (bytes-byte 195)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     ;; offset 16: find_u8(rdi=v, rsi=byte, rdx=start) -> tailcall rt_b_u8_vec_find
+                     (bytes-byte 72) (bytes-byte 184) (bytes-u64 find-addr) ;; movabs rax, rt_b_u8_vec_find
+                     (bytes-byte 255) (bytes-byte 224))))                   ;; jmp rax
+         (dataoff 65536)
+         (pad (- 0 (- dataoff (len tbytes))))
+         (dva (+ jitvbase dataoff))
+         (dbytes (bytes-concat
+                   (list
+                     "find_u8" (bytes-byte 0)
+                     (bytes-u64 10272) (bytes-u64 (+ jitvbase 16)) (bytes-u64 3) (bytes-u64 0) (bytes-u64 7)
+                     (bytes-u64 dva) (bytes-u64 (+ dva 8)) (bytes-u64 1)
+                     (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))))
+    (list (+ dataoff (len dbytes)) dataoff jitvbase (+ dva 48) (+ dva 96) (+ dva 96) (list tbytes pad dbytes))))
+
+(def- mk-a64-u8find-pkg (find-addr jitvbase)
+  (let* ((w0 (fxand find-addr 65535))
+         (w1 (fxand (fxshr find-addr 16) 65535))
+         (w2 (fxand (fxshr find-addr 32) 65535))
+         (w3 (fxand (fxshr find-addr 48) 65535))
+         (tbytes (bytes-concat
+                   (list
+                     ;; offset 0: xa_init_program = ret
+                     (bytes-u32 3596551104)
+                     ;; offset 4: find_u8(x0=v, x1=byte, x2=start) -> tailcall rt_b_u8_vec_find
+                     (bytes-u32 (+ 3531603984 (* w0 32))) ;; movz x16, #w0
+                     (bytes-u32 (+ 4070572048 (* w1 32))) ;; movk x16, #w1, lsl #16
+                     (bytes-u32 (+ 4072669200 (* w2 32))) ;; movk x16, #w2, lsl #32
+                     (bytes-u32 (+ 4074766352 (* w3 32))) ;; movk x16, #w3, lsl #48
+                     (bytes-u32 3592356352))))          ;; br x16
+         (dataoff 65536)
+         (pad (- 0 (- dataoff (len tbytes))))
+         (dva (+ jitvbase dataoff))
+         (dbytes (bytes-concat
+                   (list
+                     "find_u8" (bytes-byte 0)
+                     (bytes-u64 10272) (bytes-u64 (+ jitvbase 4)) (bytes-u64 3) (bytes-u64 0) (bytes-u64 7)
+                     (bytes-u64 dva) (bytes-u64 (+ dva 8)) (bytes-u64 1)
+                     (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))))
+    (list (+ dataoff (len dbytes)) dataoff jitvbase (+ dva 48) (+ dva 96) (+ dva 96) (list tbytes pad dbytes))))
+
+(def xa-jit-compile-sandbox (forms symalist jitvbase caps)
+  (let ((fh (assoc "rt_b_u8_vec_find" symalist)))
+    (if (null fh)
+      (error "missing rt_b_u8_vec_find in rt_jit_symtab")
+      (if (not (null (assoc "__xa_arch_a64" symalist)))
+        (mk-a64-u8find-pkg (cdr fh) jitvbase)
+        (mk-x64-u8find-pkg (cdr fh) jitvbase)))))
+
+(def main () !jit
+  (let* ((v (u8-vec-make 8000 1))
+         (ok-r (xa-jit-sandbox nil "find_u8" (list v 2 0) "none" 1048576 2000))
+         (low-r (xa-jit-sandbox nil "find_u8" (list v 2 0) "none" 1048576 50)))
+    (list (at ok-r 0) (at ok-r 1) (at low-r 0) (at low-r 1))))
+
+(print (main))
+EOF
+diff_file_dual "typed_s_u8find_fuel" "$W/typed_s_u8find_fuel.aln"
+fuel_got=$(cat -- "$W/typed_s_u8find_fuel.elf.out")
+[ "$fuel_got" = '(ok -1 err "Sandbox fuel limit exceeded")' ] || {
+  echo "FAIL: typed_s_u8find_fuel expected '(ok -1 err \"Sandbox fuel limit exceeded\")', got: $fuel_got"
+  exit 1
+}
+PASS_CNT=$((PASS_CNT + 1))
 
 echo "AIR-M4B SELFTEST: $PASS_CNT checks passed (x86-64 air-m4b + AArch64 qemu parity)"

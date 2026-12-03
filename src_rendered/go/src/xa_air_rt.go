@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 185 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 204 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -11,6 +11,7 @@ type AlPair struct {
 
 func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
+func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
 func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
@@ -53,6 +54,7 @@ func alEqual(a, b any) bool { // structural equality
 		return alEq(a, b)
 	}
 }
+func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
@@ -621,6 +623,264 @@ func xaAirRtScanModSigs(forms any, sigs any) any {
 	}
 }
 
+// Returns true if form x is a proper list of exact length n.
+func xaAirRtSFormP(x any, n any) any {
+	return alAnd(pairp(x), func() any { return alAnd(xaAirProperListP(x), func() any { return (xaListLen(x) == n) }) })
+}
+
+// Validates a typed Alien-S identifier symbol, rejecting empty, nil/t, and reserved xa-s- names.
+func xaAirRtSName(x any) any {
+	if (symbolp(x) && (!(x == nil)) && (!(alEq(x, true)))) {
+		s := symbolToString(x)
+		if (alLen(s) == 0) {
+			panic("Alien-S: empty identifier")
+		} else if ((alLen(s) >= 5) && alEqual(alSub(s, 0, 5), "xa-s-")) {
+			panic("Alien-S: names beginning with xa-s- are reserved")
+		} else {
+			return s
+		}
+	} else {
+		panic("Alien-S: expected an identifier")
+	}
+}
+
+// Looks up an identifier in the typed Alien-S lexical environment or fails on unbound names.
+func xaAirRtSBinding(x any, env any) any {
+	nm := xaAirRtSName(x)
+	entry := xaSbGet(nm, env)
+	if (entry == nil) {
+		panic(alCat("Alien-S: unbound name ", nm))
+	} else {
+		return alTail(entry)
+	}
+}
+
+// Resolves a borrowed byte-slice parameter binding, rejecting scalar i64 locals.
+func xaAirRtSSlice(x any, env any) any {
+	b := xaAirRtSBinding(x, env)
+	if pairp(b) {
+		return b
+	} else {
+		panic("Alien-S: expected a (slice u8) parameter")
+	}
+}
+
+// Resolve a writable (slice u8 mut) parameter binding, rejecting read-only slices and scalars.
+func xaAirRtSMutSlice(x any, env any) any {
+	b := xaAirRtSBinding(x, env)
+	if (pairp(b) && alTruthy(nth(2, b))) {
+		return b
+	} else {
+		panic("Alien-S: put! requires a (slice u8 mut) parameter")
+	}
+}
+
+// Parses typed Alien-S parameters into the lexical env, flattened 64-bit ABI params, and hoisted ptr binds.
+func xaAirRtSParams(ps any, env any, abiRev any, ptrRev any) any {
+	if (ps == nil) {
+		return []any{env, reverse(abiRev), reverse(ptrRev)}
+	} else {
+		p := alHead(ps)
+		valid := func() any { if alTruthy(xaAirRtSFormP(p, 2)) { return true }; return func() any { panic("Alien-S: expected (name type) parameter") }() }()
+		nm := xaAirRtSName(alHead(p))
+		ty := nth(1, p)
+		if (!(xaSbGet(nm, env) == nil)) {
+			panic(alCat("Alien-S: duplicate parameter ", nm))
+		} else if alEq(ty, alSym("i64")) {
+			return xaAirRtSParams(alTail(ps), xaSbPut(nm, alSym("i64"), env), alCons(p, abiRev), ptrRev)
+		} else if (alEqual(ty, []any{alSym("slice"), alSym("u8")}) || alEqual(ty, []any{alSym("slice"), alSym("u8"), alSym("mut")})) {
+			base := alSym(alCat("xa-s-base-", nm))
+			len_2 := alSym(alCat("xa-s-len-", nm))
+			ptr := alSym(alCat("xa-s-ptr-", nm))
+			mut := alEqual(ty, []any{alSym("slice"), alSym("u8"), alSym("mut")})
+			return xaAirRtSParams(alTail(ps), xaSbPut(nm, []any{ptr, len_2, mut}, env), alCons([]any{len_2, alSym("i64")}, alCons([]any{base, alSym("i64")}, abiRev)), alCons([]any{ptr, alSym("ptr"), []any{alSym("i64->ptr"), base}}, ptrRev))
+		} else {
+			panic("Alien-S: expected i64, (slice u8), or (slice u8 mut) parameter")
+		}
+	}
+}
+
+// Typechecks and expands a typed Alien-S expression, enforcing that its inferred type equals want.
+func xaAirRtSExpr(x any, want any, env any) any {
+	typed := xaAirRtSExprType(x, env)
+	actual := alHead(typed)
+	if alEq(actual, want) {
+		return alTail(typed)
+	} else {
+		panic(alCat("Alien-S: expected ", symbolToString(want), ", got ", symbolToString(actual)))
+	}
+}
+
+// Infers type ('i64 or 'bool) and expands a whitelisted typed Alien-S expression into routine-DSL form.
+func xaAirRtSExprType(x any, env any) any {
+	if (numberp(x) && (!f64p(x))) {
+		if ((x < -9223372036854775808) || (x > 9223372036854775807)) {
+			panic("Alien-S: i64 literal out of range")
+		} else {
+			return alCons(alSym("i64"), x)
+		}
+	} else if symbolp(x) {
+		if alEq(xaAirRtSBinding(x, env), alSym("i64")) {
+			return alCons(alSym("i64"), x)
+		} else {
+			panic("Alien-S: a slice isn't a scalar; use len or at")
+		}
+	} else if (pairp(x) && alTruthy(xaAirProperListP(x))) {
+		op := alHead(x)
+		if (alEq(op, alSym("len")) && alTruthy(xaAirRtSFormP(x, 2))) {
+			return alCons(alSym("i64"), nth(1, xaAirRtSSlice(nth(1, x), env)))
+		} else if ((alEq(op, alSym("at")) || alEq(op, alSym("at-unchecked"))) && alTruthy(xaAirRtSFormP(x, 3))) {
+			sl := xaAirRtSSlice(nth(1, x), env)
+			idx := xaAirRtSExpr(nth(2, x), alSym("i64"), env)
+			return alCons(alSym("i64"), func() any { if alEq(op, alSym("at")) { return []any{alSym("xa-s-byte-at"), alHead(sl), nth(1, sl), idx} }; return []any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i8"), alHead(sl), idx}} }())
+		} else if (alEq(op, alSym("if")) && alTruthy(xaAirRtSFormP(x, 4))) {
+			c := xaAirRtSExpr(nth(1, x), alSym("bool"), env)
+			a := xaAirRtSExpr(nth(2, x), alSym("i64"), env)
+			b := xaAirRtSExpr(nth(3, x), alSym("i64"), env)
+			return alCons(alSym("i64"), []any{alSym("if"), c, a, b})
+		} else if (alTruthy(xaAirRtSFormP(x, 3)) && alTruthy(xaAirRtSBinopP(op))) {
+			math := xaAirRtInListP(op, []any{alSym("+"), alSym("-"), alSym("*"), alSym("bit-and"), alSym("bit-or"), alSym("bit-xor")})
+			a := xaAirRtSExpr(nth(1, x), alSym("i64"), env)
+			b := xaAirRtSExpr(nth(2, x), alSym("i64"), env)
+			return alCons(func() any { if alTruthy(math) { return alSym("i64") }; return alSym("bool") }(), []any{xaAirRtSBinopTarget(op), a, b})
+		} else if (alTruthy(xaAirRtSFormP(x, 3)) && alTruthy(xaAirRtSShiftP(op))) {
+			a := xaAirRtSExpr(nth(1, x), alSym("i64"), env)
+			b := xaAirRtSExpr(nth(2, x), alSym("i64"), env)
+			return alCons(alSym("i64"), []any{op, a, xaAirRtSShiftCnt(b)})
+		} else {
+			panic("Alien-S: unsupported expression or wrong operand count")
+		}
+	} else {
+		panic("Alien-S: expected an i64 expression")
+	}
+}
+
+// Returns true if op is a whitelisted binary arithmetic, bitwise, or comparison operator.
+func xaAirRtSBinopP(op any) any {
+	return xaAirRtInListP(op, []any{alSym("+"), alSym("-"), alSym("*"), alSym("bit-and"), alSym("bit-or"), alSym("bit-xor"), alSym("="), alSym("!="), alSym("<"), alSym("<="), alSym(">"), alSym(">=")})
+}
+
+// Map a typed Alien-S binary operator symbol to the underlying routine-DSL operator.
+func xaAirRtSBinopTarget(op any) any {
+	if alEq(op, alSym("bit-and")) {
+		return alSym("and")
+	} else if alEq(op, alSym("bit-or")) {
+		return alSym("or")
+	} else if alEq(op, alSym("bit-xor")) {
+		return alSym("xor")
+	} else if alEq(op, alSym("=")) {
+		return alSym("==")
+	} else {
+		return op
+	}
+}
+
+// Return true if op is one of the 64-bit i64 shift operators (shl, shr, sar).
+func xaAirRtSShiftP(op any) any {
+	return xaAirRtInListP(op, []any{alSym("shl"), alSym("shr"), alSym("sar")})
+}
+
+// Mask an i64 shift count modulo 64 (0..63), folding integer literals at expansion time.
+func xaAirRtSShiftCnt(b any) any {
+	if numberp(b) {
+		return alMod((alMod(b, 64) + 64), 64)
+	} else {
+		return []any{alSym("and"), b, 63}
+	}
+}
+
+// Expands sequential let* scalar bindings left-to-right, returning (bindings . extended-env).
+func xaAirRtSBindings(bs any, env any, acc any) any {
+	if (bs == nil) {
+		return alCons(reverse(acc), env)
+	} else {
+		b := alHead(bs)
+		valid := func() any { if (alTruthy(xaAirRtSFormP(b, 3)) && alEq(nth(1, b), alSym("i64"))) { return true }; return func() any { panic("Alien-S: expected (name i64 initializer)") }() }()
+		nm := xaAirRtSName(alHead(b))
+		init := xaAirRtSExpr(nth(2, b), alSym("i64"), env)
+		return xaAirRtSBindings(alTail(bs), xaSbPut(nm, alSym("i64"), env), alCons([]any{alHead(b), alSym("i64"), init}, acc))
+	}
+}
+
+// Expand parallel let bindings in outer-env, rejecting duplicate names in the same binding list.
+func xaAirRtSLetBindings(bs any, outerEnv any, bodyEnv any, seen any, acc any) any {
+	if (bs == nil) {
+		return alCons(reverse(acc), bodyEnv)
+	} else {
+		b := alHead(bs)
+		valid := func() any { if (alTruthy(xaAirRtSFormP(b, 3)) && alEq(nth(1, b), alSym("i64"))) { return true }; return func() any { panic("Alien-S: expected (name i64 initializer)") }() }()
+		nm := xaAirRtSName(alHead(b))
+		dup := func() any { if (xaSbGet(nm, seen) == nil) { return true }; return func() any { panic(alCat("Alien-S: duplicate let binding ", nm)) }() }()
+		init := xaAirRtSExpr(nth(2, b), alSym("i64"), outerEnv)
+		return xaAirRtSLetBindings(alTail(bs), outerEnv, xaSbPut(nm, alSym("i64"), bodyEnv), xaSbPut(nm, true, seen), alCons([]any{alHead(b), alSym("i64"), init}, acc))
+	}
+}
+
+// Expands a list of typed Alien-S statements in order under env.
+func xaAirRtSStmts(xs any, env any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		s := xaAirRtSStmt(alHead(xs), env)
+		return xaAirRtSStmts(alTail(xs), env, alCons(s, acc))
+	}
+}
+
+// Typechecks and expands a single whitelisted typed Alien-S statement into routine-DSL form.
+func xaAirRtSStmt(x any, env any) any {
+	if (!(pairp(x) && alTruthy(xaAirProperListP(x)))) {
+		panic("Alien-S: expected a statement")
+	} else {
+		op := alHead(x)
+		n := xaListLen(x)
+		if (alEq(op, alSym("return")) && (n == 2)) {
+			return []any{alSym("ret"), xaAirRtSExpr(nth(1, x), alSym("i64"), env)}
+		} else if (alEq(op, alSym("set!")) && (n == 3)) {
+			v := nth(1, x)
+			if alEq(xaAirRtSBinding(v, env), alSym("i64")) {
+				return []any{alSym("set!"), v, xaAirRtSExpr(nth(2, x), alSym("i64"), env)}
+			} else {
+				panic("Alien-S: slice parameters cannot be assigned")
+			}
+		} else if (alEq(op, alSym("put!")) && (n == 4)) {
+			sl := xaAirRtSMutSlice(nth(1, x), env)
+			idx := xaAirRtSExpr(nth(2, x), alSym("i64"), env)
+			val := xaAirRtSExpr(nth(3, x), alSym("i64"), env)
+			return []any{alSym("xa-s-byte-put"), alHead(sl), nth(1, sl), idx, val}
+		} else if (alEq(op, alSym("let")) && (n >= 3) && alTruthy(xaAirProperListP(nth(1, x)))) {
+			b := xaAirRtSLetBindings(nth(1, x), env, env, map[any]any{}, nil)
+			return alCons(alSym("let"), alCons(alHead(b), xaAirRtSStmts(alTail(alTail(x)), alTail(b), nil)))
+		} else if (alEq(op, alSym("let*")) && (n >= 3) && alTruthy(xaAirProperListP(nth(1, x)))) {
+			b := xaAirRtSBindings(nth(1, x), env, nil)
+			return alCons(alSym("let*"), alCons(alHead(b), xaAirRtSStmts(alTail(alTail(x)), alTail(b), nil)))
+		} else if (alEq(op, alSym("if")) && ((n == 3) || (n == 4))) {
+			c := xaAirRtSExpr(nth(1, x), alSym("bool"), env)
+			arms := xaAirRtSStmts(alTail(alTail(x)), env, nil)
+			return alCons(alSym("if"), alCons(c, arms))
+		} else if (alEq(op, alSym("while")) && (n >= 3)) {
+			return alCons(alSym("while"), alCons(xaAirRtSExpr(nth(1, x), alSym("bool"), env), xaAirRtSStmts(alTail(alTail(x)), env, nil)))
+		} else if alEq(op, alSym("progn")) {
+			return alCons(alSym("progn"), xaAirRtSStmts(alTail(x), env, nil))
+		} else {
+			panic("Alien-S: unsupported statement or wrong operand count")
+		}
+	}
+}
+
+// Expands a typed Alien-S leaf `(def name (params...) -> i64 stmts...)` into a noguard routine form.
+func xaAirRtSExpand(form any) any {
+	if (!(pairp(form) && alTruthy(xaAirProperListP(form)) && (xaListLen(form) >= 6) && alEq(alHead(form), alSym("def")) && alTruthy(xaAirProperListP(nth(2, form))) && alEq(nth(3, form), alSym("->")) && alEq(nth(4, form), alSym("i64")))) {
+		panic("Alien-S: expected (def name (params...) -> i64 statements...)")
+	} else {
+		name := xaAirRtSName(nth(1, form))
+		p := xaAirRtSParams(nth(2, form), map[any]any{}, nil, nil)
+		body := xaAirRtSStmts(alTail(alTail(alTail(alTail(alTail(form))))), nth(0, p), nil)
+		ptrs := nth(2, p)
+		stmts := func() any { if (ptrs == nil) { return body }; return []any{alCons(alSym("let"), alCons(ptrs, body))} }()
+		return append([]any{alSym("routine"), name, nth(1, p), alSym("->"), []any{alSym("i64")}, []any{alSym("attrs"), alSym("noguard")}}, stmts)
+	}
+}
+
 // Maps an Alien-S v2 integer/bitwise binary operator keyword to its AIR-L opcode.
 func xaAirRtBinAluOp(hd any) any {
 	if alEqual(hd, "+") {
@@ -1176,6 +1436,53 @@ func xaAirRtApplyUnop(hd any, pairOp any, st any) any {
 	}
 }
 
+// Emits a checked byte read for typed Alien-S `at`, trapping on idx < 0 or signed idx >= len
+// (failing closed on negative ABI lengths) before zero-extending the loaded byte to i64.
+func xaAirRtSByteAt(ptr any, len_2 any, idx any, st any) any {
+	neg := xaAirRtEmit1("neg_", "b1", "l.lt", []any{idx, []any{alSym("imm-i"), 0}}, st)
+	err := xaAirRtFreshBlk("soob_", alTail(neg))
+	upper := xaAirRtFreshBlk("supper_", alTail(err))
+	ok := xaAirRtFreshBlk("sat_", alTail(upper))
+	errRef := []any{alSym("blk-ref"), alHead(err), nil}
+	negBr := xaAirMkTerm("br", []any{alHead(alHead(neg)), errRef, []any{alSym("blk-ref"), alHead(upper), nil}}, nil, nil)
+	st1 := xaAirRtCloseBlk(negBr, alTail(ok))
+	st2 := xaAirRtOpenBlk(alHead(upper), nil, nil, st1)
+	end := xaAirRtEmit1("end_", "b1", "l.ge", []any{idx, len_2}, st2)
+	endBr := xaAirMkTerm("br", []any{alHead(alHead(end)), errRef, []any{alSym("blk-ref"), alHead(ok), nil}}, nil, nil)
+	st3 := xaAirRtCloseBlk(endBr, alTail(end))
+	st4 := xaAirRtOpenBlk(alHead(err), nil, []any{"cold"}, st3)
+	st5 := xaAirRtCloseBlk(xaAirMkTerm("trap", []any{[]any{alSym("imm-sym"), "bounds"}}, nil, nil), st4)
+	st6 := xaAirRtOpenBlk(alHead(ok), nil, nil, st5)
+	byte_2 := xaAirRtEmit1("ld_", "i8", "l.load", []any{[]any{alSym("imm-type"), "i8"}, ptr, idx}, st6)
+	return xaAirRtEmit1("cv_", "i64", "l.zext", []any{[]any{alSym("imm-type"), "i64"}, alHead(alHead(byte_2))}, alTail(byte_2))
+}
+
+// Checked byte store: traps on idx < 0, idx >= len (failing closed on negative len),
+// or value outside 0..255 (unsigned > 255) before truncating and storing i8.
+func xaAirRtSBytePut(ptr any, len_2 any, idx any, val any, st any) any {
+	neg := xaAirRtEmit1("neg_", "b1", "l.lt", []any{idx, []any{alSym("imm-i"), 0}}, st)
+	err := xaAirRtFreshBlk("soob_", alTail(neg))
+	upper := xaAirRtFreshBlk("supper_", alTail(err))
+	rng := xaAirRtFreshBlk("srng_", alTail(upper))
+	ok := xaAirRtFreshBlk("sput_", alTail(rng))
+	errRef := []any{alSym("blk-ref"), alHead(err), nil}
+	negBr := xaAirMkTerm("br", []any{alHead(alHead(neg)), errRef, []any{alSym("blk-ref"), alHead(upper), nil}}, nil, nil)
+	st1 := xaAirRtCloseBlk(negBr, alTail(ok))
+	st2 := xaAirRtOpenBlk(alHead(upper), nil, nil, st1)
+	end := xaAirRtEmit1("end_", "b1", "l.ge", []any{idx, len_2}, st2)
+	endBr := xaAirMkTerm("br", []any{alHead(alHead(end)), errRef, []any{alSym("blk-ref"), alHead(rng), nil}}, nil, nil)
+	st3 := xaAirRtCloseBlk(endBr, alTail(end))
+	st4 := xaAirRtOpenBlk(alHead(rng), nil, nil, st3)
+	badv := xaAirRtEmit1("rng_", "b1", "l.ugt", []any{val, []any{alSym("imm-i"), 255}}, st4)
+	rngBr := xaAirMkTerm("br", []any{alHead(alHead(badv)), errRef, []any{alSym("blk-ref"), alHead(ok), nil}}, nil, nil)
+	st5 := xaAirRtCloseBlk(rngBr, alTail(badv))
+	st6 := xaAirRtOpenBlk(alHead(err), nil, []any{"cold"}, st5)
+	st7 := xaAirRtCloseBlk(xaAirMkTerm("trap", []any{[]any{alSym("imm-sym"), "bounds"}}, nil, nil), st6)
+	st8 := xaAirRtOpenBlk(alHead(ok), nil, nil, st7)
+	bval := xaAirRtEmit1("cv_", "i8", "l.trunc", []any{[]any{alSym("imm-type"), "i8"}, val}, st8)
+	return xaAirRtEmit0("l.store", []any{[]any{alSym("imm-type"), "i8"}, ptr, idx, alHead(alHead(bval))}, alTail(bval))
+}
+
 // Emits the AIR instruction for a value-producing Alien-S v2 form once all argument expressions are lowered.
 func xaAirRtFinishExprCall(kind any, extra any, vals any, st any) any {
 	if alEqual(kind, alSym("unop")) {
@@ -1203,6 +1510,8 @@ func xaAirRtFinishExprCall(kind any, extra any, vals any, st any) any {
 		return xaAirRtEmit1("sl_", alTail(nth(1, vals)), "l.select", []any{alHead(nth(0, vals)), alHead(nth(1, vals)), alHead(nth(2, vals))}, st)
 	} else if alEqual(kind, alSym("fma")) {
 		return xaAirRtEmit1("fm_", extra, "l.fma", []any{alHead(nth(0, vals)), alHead(nth(1, vals)), alHead(nth(2, vals))}, st)
+	} else if alEqual(kind, alSym("s-byte-at")) {
+		return xaAirRtSByteAt(alHead(nth(0, vals)), alHead(nth(1, vals)), alHead(nth(2, vals)), st)
 	} else if alEqual(kind, alSym("load")) {
 		return xaAirRtEmit1("ld_", extra, "l.load", []any{[]any{alSym("imm-type"), extra}, alHead(nth(0, vals)), alHead(nth(1, vals))}, st)
 	} else if alEqual(kind, alSym("load-acq")) {
@@ -1254,7 +1563,9 @@ func xaAirRtCollectOps(vals any, acc any) any {
 
 // Emits the AIR instruction or block terminator for a statement form once all argument expressions are lowered.
 func xaAirRtFinishStmtCall(kind any, extra any, vals any, st any) any {
-	if alEqual(kind, alSym("store")) {
+	if alEqual(kind, alSym("s-byte-put")) {
+		return xaAirRtSBytePut(alHead(nth(0, vals)), alHead(nth(1, vals)), alHead(nth(2, vals)), alHead(nth(3, vals)), st)
+	} else if alEqual(kind, alSym("store")) {
 		return xaAirRtEmit0("l.store", []any{[]any{alSym("imm-type"), extra}, alHead(nth(0, vals)), alHead(nth(1, vals)), alHead(nth(2, vals))}, st)
 	} else if alEqual(kind, alSym("store-rel")) {
 		return xaAirRtEmit0Attrs("l.store.rel", []any{[]any{alSym("imm-type"), extra}, alHead(nth(0, vals)), alHead(nth(1, vals)), alHead(nth(2, vals))}, []any{[]any{"ord", "rel"}}, st)
@@ -1840,6 +2151,8 @@ func xaAirRtStepExpr(form any, kstk any, st any) any {
 				elseB := alHead(bre)
 				return xaAirRtStepCond(ce, thenB, nil, elseB, nil, alCons([]any{alSym("k-if-expr-enter"), te, ee, preSids, preVals, thenB, elseB}, kstk), alTail(bre))
 			}
+		} else if alEqual(hd, "xa-s-byte-at") {
+			return xaAirRtEvalArgs(alSym("s-byte-at"), nil, alTail(form), nil, kstk, st)
 		} else if alEqual(hd, "load") {
 			mty := xaAirRtParseTy(nth(1, form))
 			fm := xaAirRtFoldMem(mty, nth(2, form), nth(3, form))
@@ -2010,6 +2323,8 @@ func xaAirRtStepStmt(form any, kstk any, st any) any {
 			return xaAirRtEvalArgs(alSym("tailcall"), xaAirRtLblStr(nth(1, form)), alTail(alTail(form)), true, kstk, st)
 		} else if alEqual(hd, "tailcall-clo") {
 			return xaAirRtEvalArgs(alSym("tailcall-clo"), nil, alTail(form), true, kstk, st)
+		} else if alEqual(hd, "xa-s-byte-put") {
+			return xaAirRtEvalArgs(alSym("s-byte-put"), nil, alTail(form), true, kstk, st)
 		} else if alEqual(hd, "store") {
 			mty := xaAirRtParseTy(nth(1, form))
 			fm := xaAirRtFoldMem(mty, nth(2, form), nth(3, form))
@@ -2845,6 +3160,8 @@ func xaAirRtRawScanBody(stk any, target any, bcloTbl any, acc any) any {
 				return xaAirRtRawScanBody(xaAirRtRawPushList(alTail(form), rem), target, bcloTbl, alCons("rt_call_clo", acc))
 			} else if (alEqual(hd, "sdiv") || alEqual(hd, "udiv") || alEqual(hd, "srem") || alEqual(hd, "urem")) {
 				return xaAirRtRawScanBody(xaAirRtRawPushList(alTail(form), rem), target, bcloTbl, alCons("rt_div_zero", acc))
+			} else if (alEqual(hd, "xa-s-byte-at") || alEqual(hd, "xa-s-byte-put")) {
+				return xaAirRtRawScanBody(xaAirRtRawPushList(alTail(form), rem), target, bcloTbl, alCons("rt_prim_oob", acc))
 			} else if alEqual(hd, "trap") {
 				kind := xaAirRtKwStr(nth(1, form))
 				return xaAirRtRawScanBody(rem, target, bcloTbl, alCons(func() any { if alEqual(kind, "user") { return "rt_b_error" }; return xaAirRtTrapLabel(kind) }(), acc))

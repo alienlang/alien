@@ -1,0 +1,39 @@
+# Typed Alien-S: a no-GC subset for native code
+
+Alien-S is intended to feel like Alien at the source level and like C at the memory boundary: typed, unboxed values; no garbage collector or implicit allocations; no need to know registers or instruction encodings. This prototype is a **trusted runtime authoring interface**, not a new CLI or a sandbox for untrusted code.
+
+```lisp
+(def count-zero ((bytes (slice u8))) -> i64
+  (let* ((i i64 0)
+         (count i64 0))
+    (while (< i (len bytes))
+      (if (= (at bytes i) 0)
+        (set! count (+ count 1)))
+      (set! i (+ i 1)))
+    (return count)))
+```
+
+- Parameters are `i64`, read-only `(slice u8)`, or opt-in writable `(slice u8 mut)`; locals and the single return are `i64`. Both slice forms are borrowed views with the same two-word internal ABI: an address word followed by a signed byte count. Passing a slice does not copy bytes or allocate, and it is not an Alien `slice` object.
+- `let` binds scalar locals in parallel (evaluating all initializers in the enclosing scope and rejecting duplicate names in one binding list); `let*` binds sequentially; `set!` updates a scalar binding local to the routine. `if`, `while`, `progn`, and `return` control execution. An expression `if` has two `i64` branches.
+- `+`, `-`, `*` use 64-bit wrapping arithmetic, with no BigInt promotion; `bit-and`, `bit-or`, and `bit-xor` are binary 64-bit bitwise operations; `shl`, `shr` (logical), and `sar` (arithmetic) are 64-bit shifts with the count masked modulo 64 (`0..63`); comparisons (`=`, `!=`, `<`, `<=`, `>`, `>=`) are signed. An `i64` literal must fit in 64 signed bits. Conditions are comparisons, not integer truthiness. Identifiers are nonempty symbols other than `nil` and `t`; the `xa-s-` prefix is reserved for generated names.
+- `(len bytes)` reads the supplied length. `(at bytes i)` checks `0 <= i < len` (failing closed on negative lengths) before reading; the byte is zero-extended to `i64`. `(at-unchecked bytes i)` omits the check and is only for code that already establishes the bound. `(put! dst i val)` requires a `(slice u8 mut)` parameter and checks `0 <= i < len` and `0 <= val <= 255` before storing the byte; read-only `(slice u8)` parameters reject `put!` at expansion time. The caller must provide a valid buffer of at least the claimed length and keep it alive for the entire call. Bounds checks cannot validate an arbitrary address or prevent a dangling borrow.
+- No calls, allocation, tagged values, raw pointer casts, or inline assembly in this typed slice. Every typed runtime routine is a `noguard` leaf with no GC safepoint on the normal path. The portable runtime's existing lower-level `routine` forms still handle allocation, tag operations, and target-specific intrinsics; the legacy x86-64 `xa-sys-*` path remains available for exact assembly emission.
+
+## How Alien builds with it
+
+```text
+Alien source → AIR-H ─── legalize ──┐
+                                    ├─ AIR-L → register allocation / ASM → ELF
+Typed Alien-S → runtime `routine` ──┘
+```
+
+`xa-air-rt-s-expand` converts the quoted typed body to the existing portable runtime DSL, enforcing the surface subset and splitting slice parameters into ABI words. The normal runtime lowerer produces AIR-L; the existing x86-64 and AArch64 backends then select instructions and allocate registers. There is no second backend, and no requirement to produce or reparse Alien-S text while compiling ordinary Alien. Keeping the paths separate also keeps Alien's GC, boxing, and effect semantics out of typed leaf routines.
+
+Migrated portable runtime leaves:
+
+- `src/xa_air_rt_w1_data.aln`: `rt_w1d_cmp_bytes` (unsigned lexicographic byte comparator for `map-keys` strings, symbols via `rt_w1d_cmp_str`, and slices), `rt_w1d_eq_bytes_raw` (shared across `rt_w1d_slice_eq_range`, `rt_b_slice_eq`, `rt_str_range_eq`, and `rt_b_string_eq_at`), and `rt_w1d_find_byte_raw` (called by `rt_b_u8_vec_find`).
+- `src/xa_air_rt_w1_num.aln`: `rt_w1n_parse_fixnum_fast` (shared by `rt_cstr_to_num` and `rt_b_string_to_number`) and `rt_w1n_scan_dec_exp` (shared by `rt_el_scan` and `rt_f64_parse_exact`).
+
+The legacy x86-64 runtime is unchanged. On the portable backend, runtime lowering still runs as part of compilation like the existing portable routines; this is not the legacy x86 `make lowered` pre-lowering registry.
+
+Next: add unsigned comparisons, `clz`/`umulh`, plain-data struct layouts, and typed leaf calls with explicit no-allocation boundaries so more of the numeric and data runtime can migrate without sacrificing hot-path codegen.

@@ -1,0 +1,21 @@
+;; Fresh offline AArch64 AIR M5a parity fixture: dynamic-strings
+;; Provenance: freshly authored replacement for the public snapshot (not an original origin/arm64 fixture).
+;; Semantics: runtime string building (cat, string-append, substring, string-downcase, str, string-ref) under 64KB GC.
+
+;; Build comma-separated "K1,K2,...,Kn" string via repeated cat allocations.
+(def- build-csv ((n i64) acc)
+  (if (<= n 0)
+    acc
+    (let ((tok (cat "K" (str n))))
+      (build-csv (- n 1) (if (= (len acc) 0) tok (cat tok "," acc))))))
+
+(let* ((s1 (build-csv 40 ""))
+       (s2 (string-append "Head:" (substring s1 0 11) ":Tail:" (substring s1 -7 (len s1))))
+       (s3 (string-downcase (cat "MiXeD-" "ASCII_123-" "λΩ")))
+       (s4 (cat "A\t" "B" "" "\nC")))
+  (print (len s1) s2)
+  (print s3 (len s3))
+  (print (len s4) (byte s4 0) (byte s4 1) (byte s4 2) (byte s4 3) (byte s4 4))
+  (print (substring "abcdef" 2 5) (substring "abcdef" -4 -1) (substring "abcdef" 5 2) (substring "" 0 0))
+  (print (char-code (string-ref "λaΩ" 0)) (string-ref "λaΩ" 2) (char-code (string-ref "λaΩ" -1)))
+  (print (cat) (str (list -99 "q\"w\\e" (quote Sym) nil t))))
