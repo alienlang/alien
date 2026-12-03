@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 808 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 817 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -716,7 +716,24 @@ func xaEnvHasXmmP(env any) any {
 	}
 }
 
-// Tail-recursive worklist verifier proving an expression tree consists solely of atoms and pure inline `fx*` ops.
+// Match an `-O2` typed `(i64-vec-ref v i)` or `(at v i)` where `v` is proven `i64-vec` and `i` is a fixnum.
+func xaO2TypedI64vecrefP(expr any, ctx any, mod any) any {
+	return alAnd(xaCmodO2P(mod), func() any { return alAnd(pairp(expr), func() any { return alAnd(symbolp(alHead(expr)), func() any { return func() any {
+	hn := alStr(alHead(expr))
+	args := alTail(expr)
+	return alAnd((alEqual(hn, "i64-vec-ref") || alEqual(hn, "at")), func() any { return alAnd(alEqual(xaListLen(args), 2), func() any { return alAnd(xaUnshadowedBuiltinP(hn, ctx, mod), func() any { return alAnd(alEqual(xaExprType(alHead(args), ctx, mod), "i64-vec"), func() any { return xaExprFixnumP(nth(1, args), ctx, mod) }) }) }) })
+}() }) }) })
+}
+
+// Match an `-O2` typed `u8-vec-ref`/`i32-vec-ref` or `(at v i)` on `u8-vec`/`i32-vec` with a fixnum index.
+func xaO2TypedPvecrefP(hn any, args any, argc any, ctx any, mod any) any {
+	return alAnd(xaCmodO2P(mod), func() any { return alAnd(alEqual(argc, 2), func() any { return alAnd(alOr((alEqual(hn, "u8-vec-ref") && alEqual(xaExprType(alHead(args), ctx, mod), "u8-vec")), func() any { return alOr((alEqual(hn, "i32-vec-ref") && alEqual(xaExprType(alHead(args), ctx, mod), "i32-vec")), func() any { return alAnd(alEqual(hn, "at"), func() any { return func() any {
+	vt := xaExprType(alHead(args), ctx, mod)
+	return (alEqual(vt, "u8-vec") || alEqual(vt, "i32-vec"))
+}() }) }) }), func() any { return xaExprFixnumP(nth(1, args), ctx, mod) }) }) })
+}
+
+// Tail-recursive worklist verifier proving an expression tree consists solely of atoms and pure inline `fx*` or zero-call typed-load ops.
 func xaCgFxTreeLoop(wl any, steps any, ctx any, mod any) any {
 	if (wl == nil) {
 		return true
@@ -736,8 +753,21 @@ func xaCgFxTreeLoop(wl any, steps any, ctx any, mod any) any {
 			if (xaUnshadowedBuiltinP(hn, ctx, mod) == nil) {
 				return nil
 			} else if (alEqual(argc, 1) && alEqual(hn, "fx-")) {
-				return xaCgFxTreeLoop(alCons(alHead(args), rem), (steps - 1), ctx, mod)
+				a0 := alHead(args)
+				if alTruthy(xaO2TypedI64vecrefP(a0, ctx, mod)) {
+					return xaCgFxTreeLoop(alCons(alHead(alTail(a0)), alCons(nth(1, alTail(a0)), rem)), (steps - 1), ctx, mod)
+				} else {
+					return xaCgFxTreeLoop(alCons(a0, rem), (steps - 1), ctx, mod)
+				}
 			} else if (alEqual(argc, 2) && (alEqual(hn, "fx+") || alEqual(hn, "fx-") || alEqual(hn, "fx*") || alEqual(hn, "fxand") || alEqual(hn, "fxor") || alEqual(hn, "fxxor") || alEqual(hn, "fxshl") || alEqual(hn, "fxshr"))) {
+				a1 := alHead(args)
+				a2 := nth(1, args)
+				w1 := func() any { if alTruthy(xaO2TypedI64vecrefP(a2, ctx, mod)) { return alCons(alHead(alTail(a2)), alCons(nth(1, alTail(a2)), rem)) }; return alCons(a2, rem) }()
+				w2 := func() any { if (alTruthy(xaAtomInP(a2, ctx)) && alTruthy(xaO2TypedI64vecrefP(a1, ctx, mod))) { return alCons(alHead(alTail(a1)), alCons(nth(1, alTail(a1)), w1)) }; return alCons(a1, w1) }()
+				return xaCgFxTreeLoop(w2, (steps - 1), ctx, mod)
+			} else if (alTruthy(xaCmodO2P(mod)) && alEqual(argc, 2) && alEqual(hn, "bytes-u32-at")) {
+				return xaCgFxTreeLoop(alCons(alHead(args), alCons(nth(1, args), rem)), (steps - 1), ctx, mod)
+			} else if alTruthy(xaO2TypedPvecrefP(hn, args, argc, ctx, mod)) {
 				return xaCgFxTreeLoop(alCons(alHead(args), alCons(nth(1, args), rem)), (steps - 1), ctx, mod)
 			} else {
 				return nil
@@ -746,10 +776,12 @@ func xaCgFxTreeLoop(wl any, steps any, ctx any, mod any) any {
 	}
 }
 
-// Test whether an expression is a bounded pure `fx*` tree safe to evaluate while holding a temporary in `r10`/`r9`/`r11`.
+// Test whether an expression is a bounded pure `fx*` tree (or direct typed `i64-vec` load) safe while holding a temporary in `r10`/`r9`/`r11`.
 func xaCgFxTreeP(expr any, ctx any, mod any) any {
 	if ((pairp(expr) == nil) || (symbolp(alHead(expr)) == nil)) {
 		return nil
+	} else if alTruthy(xaO2TypedI64vecrefP(expr, ctx, mod)) {
+		return xaCgFxTreeLoop([]any{alHead(alTail(expr)), nth(1, alTail(expr))}, 16, ctx, mod)
 	} else {
 		return xaCgFxTreeLoop([]any{expr}, 16, ctx, mod)
 	}
@@ -768,7 +800,7 @@ func xaCgPickAluTreg(env any) any {
 	}
 }
 
-// Tail-recursive worklist verifier proving an expression compiles via atomic/linear `fx*` ops without touching `r10`.
+// Tail-recursive worklist verifier proving an expression compiles via atomic/linear `fx*` or zero-call typed-load ops without touching `r10`.
 func xaCgR10FreeLoop(wl any, steps any, ctx any, mod any) any {
 	if (wl == nil) {
 		return true
@@ -788,17 +820,34 @@ func xaCgR10FreeLoop(wl any, steps any, ctx any, mod any) any {
 			if (xaUnshadowedBuiltinP(hn, ctx, mod) == nil) {
 				return nil
 			} else if (alEqual(argc, 1) && alEqual(hn, "fx-")) {
-				return xaCgR10FreeLoop(alCons(alHead(args), rem), (steps - 1), ctx, mod)
+				a0 := alHead(args)
+				if alTruthy(xaO2TypedI64vecrefP(a0, ctx, mod)) {
+					return xaCgR10FreeLoop(alCons(alHead(alTail(a0)), alCons(nth(1, alTail(a0)), rem)), (steps - 1), ctx, mod)
+				} else {
+					return xaCgR10FreeLoop(alCons(a0, rem), (steps - 1), ctx, mod)
+				}
 			} else if (alEqual(argc, 2) && (alEqual(hn, "fx+") || alEqual(hn, "fx-") || alEqual(hn, "fx*") || alEqual(hn, "fxand") || alEqual(hn, "fxor") || alEqual(hn, "fxxor") || alEqual(hn, "fxshl") || alEqual(hn, "fxshr"))) {
 				a1 := alHead(args)
 				a2 := nth(1, args)
 				if alTruthy(xaAtomInP(a2, ctx)) {
-					return xaCgR10FreeLoop(alCons(a1, rem), (steps - 1), ctx, mod)
+					if alTruthy(xaO2TypedI64vecrefP(a1, ctx, mod)) {
+						return xaCgR10FreeLoop(alCons(alHead(alTail(a1)), alCons(nth(1, alTail(a1)), rem)), (steps - 1), ctx, mod)
+					} else {
+						return xaCgR10FreeLoop(alCons(a1, rem), (steps - 1), ctx, mod)
+					}
 				} else if (alTruthy(xaAtomInP(a1, ctx)) && alTruthy(xaCgAtomPureP(a1, ctx))) {
-					return xaCgR10FreeLoop(alCons(a2, rem), (steps - 1), ctx, mod)
+					if alTruthy(xaO2TypedI64vecrefP(a2, ctx, mod)) {
+						return xaCgR10FreeLoop(alCons(alHead(alTail(a2)), alCons(nth(1, alTail(a2)), rem)), (steps - 1), ctx, mod)
+					} else {
+						return xaCgR10FreeLoop(alCons(a2, rem), (steps - 1), ctx, mod)
+					}
 				} else {
 					return nil
 				}
+			} else if (alTruthy(xaCmodO2P(mod)) && alEqual(argc, 2) && alEqual(hn, "bytes-u32-at")) {
+				return xaCgR10FreeLoop(alCons(alHead(args), alCons(nth(1, args), rem)), (steps - 1), ctx, mod)
+			} else if alTruthy(xaO2TypedPvecrefP(hn, args, argc, ctx, mod)) {
+				return xaCgR10FreeLoop(alCons(alHead(args), alCons(nth(1, args), rem)), (steps - 1), ctx, mod)
 			} else {
 				return nil
 			}
@@ -806,12 +855,102 @@ func xaCgR10FreeLoop(wl any, steps any, ctx any, mod any) any {
 	}
 }
 
-// Test whether an expression compiles via linear `fx*` ops (bounded depth) without clobbering `r10`.
+// Test whether an expression compiles via linear `fx*` or zero-call typed-load ops without clobbering `r10`.
 func xaCgR10FreeE2P(expr any, ctx any, mod any) any {
 	if ((pairp(expr) == nil) || (symbolp(alHead(expr)) == nil)) {
 		return nil
 	} else {
 		return xaCgR10FreeLoop([]any{expr}, 8, ctx, mod)
+	}
+}
+
+// Evaluate an expression into rax, using zero-call direct-trap fixnum loading for `-O2` typed `i64-vec` indexing.
+func xaCgExprFx(expr any, ctx any, mod any) any {
+	if alTruthy(xaO2TypedI64vecrefP(expr, ctx, mod)) {
+		return xaCgInlineI64vecrefFxOver(alTail(expr), nil, ctx, mod)
+	} else {
+		return xaCgExpr(expr, nil, ctx, mod)
+	}
+}
+
+// Evaluate a two-argument expression pair into rdi (7) and rsi (6) for fixnum-only ops, eliding BigInt boxing on terminal typed `i64-vec` loads.
+func xaCgPairArgsFx(e1 any, e2 any, ctx any, mod any) any {
+	if alTruthy(xaAtomInP(e2, ctx)) {
+		if alTruthy(xaAtomInP(e1, ctx)) {
+			__th_1 := mod
+			__th_2 := xaEmitAtomInto(e1, 7, ctx, __th_1)
+			__th_3 := xaEmitAtomInto(e2, 6, ctx, __th_2)
+			return alCons(ctx, __th_3)
+		} else {
+			saved := xaFnctxXfcslot(ctx)
+			r1 := xaCgExprFx(e1, ctx, mod)
+			ctx1 := xaCtxRestoreCar(saved, r1)
+			__th_1 := xaEmit(alTail(r1), movRr(7, 0))
+			__th_2 := xaEmitAtomInto(e2, 6, ctx1, __th_1)
+			return alCons(ctx1, __th_2)
+		}
+	} else if (alTruthy(xaAtomInP(e1, ctx)) && alTruthy(xaCgAtomPureP(e1, ctx))) {
+		saved := xaFnctxXfcslot(ctx)
+		r2 := xaCgExprFx(e2, ctx, mod)
+		ctx1 := xaCtxRestoreCar(saved, r2)
+		__th_1 := xaEmit(alTail(r2), movRr(6, 0))
+		__th_2 := xaEmitAtomInto(e1, 7, ctx1, __th_1)
+		return alCons(ctx1, __th_2)
+	} else {
+		saved := xaFnctxXfcslot(ctx)
+		sp := xaCtxAllocSlot(ctx)
+		s0 := alHead(sp)
+		ctx1 := alTail(sp)
+		r1 := xaCgExpr(e1, nil, ctx1, mod)
+		ctx2 := xaCtxRestoreCar(xaFnctxXfcslot(ctx1), r1)
+		m1 := xaEmit(alTail(r1), movMr(5, xaSlotOff(s0), 0))
+		r2 := xaCgExprFx(e2, ctx2, m1)
+		ctx3 := xaCtxRestoreCar(saved, r2)
+		return alCons(ctx3, xaEmit(xaEmit(alTail(r2), movRr(6, 0)), movRm(7, 5, xaSlotOff(s0))))
+	}
+}
+
+// Evaluate a two-argument pair into rax (0) and rsi (6) for binary fixnum ALU ops, eliding BigInt boxing on terminal typed `i64-vec` loads.
+func xaCgPairArgsAluFx(e1 any, e2 any, ctx any, mod any) any {
+	if alTruthy(xaAtomInP(e2, ctx)) {
+		if alTruthy(xaAtomInP(e1, ctx)) {
+			__th_1 := mod
+			__th_2 := xaEmitAtomInto(e1, 0, ctx, __th_1)
+			__th_3 := xaEmitAtomInto(e2, 6, ctx, __th_2)
+			return alCons(ctx, __th_3)
+		} else {
+			saved := xaFnctxXfcslot(ctx)
+			r1 := xaCgExprFx(e1, ctx, mod)
+			ctx1 := xaCtxRestoreCar(saved, r1)
+			m1 := xaEmitAtomInto(e2, 6, ctx1, alTail(r1))
+			return alCons(ctx1, m1)
+		}
+	} else if (alTruthy(xaAtomInP(e1, ctx)) && alTruthy(xaCgAtomPureP(e1, ctx))) {
+		saved := xaFnctxXfcslot(ctx)
+		r2 := xaCgExprFx(e2, ctx, mod)
+		ctx1 := xaCtxRestoreCar(saved, r2)
+		__th_1 := xaEmit(alTail(r2), movRr(6, 0))
+		__th_2 := xaEmitAtomInto(e1, 0, ctx1, __th_1)
+		return alCons(ctx1, __th_2)
+	} else if (alTruthy(xaCmodO2P(mod)) && (xaFnctxXfcleaf(ctx) == nil) && (xaEnvUsesRegP(xaFnctxXfcenv(ctx), 10) == nil) && alTruthy(func() any { if alTruthy(xaO2TypedI64vecrefP(e2, ctx, mod)) { return xaCgR10FreeLoop([]any{alHead(alTail(e2)), nth(1, alTail(e2))}, 8, ctx, mod) }; return xaCgR10FreeE2P(e2, ctx, mod) }())) {
+		saved := xaFnctxXfcslot(ctx)
+		r1 := xaCgExpr(e1, nil, ctx, mod)
+		ctx1 := xaCtxRestoreCar(saved, r1)
+		m1 := xaEmit(alTail(r1), movRr(10, 0))
+		r2 := xaCgExprFx(e2, ctx1, m1)
+		ctx2 := xaCtxRestoreCar(saved, r2)
+		return alCons(ctx2, xaEmit(xaEmit(alTail(r2), movRr(6, 0)), movRr(0, 10)))
+	} else {
+		saved := xaFnctxXfcslot(ctx)
+		sp := xaCtxAllocSlot(ctx)
+		s0 := alHead(sp)
+		ctx1 := alTail(sp)
+		r1 := xaCgExpr(e1, nil, ctx1, mod)
+		ctx2 := xaCtxRestoreCar(xaFnctxXfcslot(ctx1), r1)
+		m1 := xaEmit(alTail(r1), movMr(5, xaSlotOff(s0), 0))
+		r2 := xaCgExprFx(e2, ctx2, m1)
+		ctx3 := xaCtxRestoreCar(saved, r2)
+		return alCons(ctx3, xaEmit(xaEmit(alTail(r2), movRr(6, 0)), movRm(0, 5, xaSlotOff(s0))))
 	}
 }
 
@@ -3543,9 +3682,16 @@ func xaO2CfExtLoop(wl any, selffn any, allowcca any, mod any, mode any) any {
 							return xaO2CfExtLoop(alTail(pr), selffn, allowcca, mod, mode)
 						}
 					}
+				} else if (alEqual(hname, "values") && alEqual(tail, true) && (xaListLen(args) <= 8) && (xaLexLookup("values", xaFnctxXfcenv(ctx)) == nil)) {
+					return xaO2CfExtLoop(xaO2Cf2PushNontail(args, ctx, rem), selffn, allowcca, mod, mode)
 				} else {
 					argc := xaListLen(args)
-					if ((alLen(selffn) > 0) && alEqual(hname, selffn) && alTruthy(tail) && (xaLexLookup(hname, xaFnctxXfcenv(ctx)) == nil) && alEqual(argc, xaListLen(xaFnctxXfcparams(ctx)))) {
+					if ((alLen(selffn) > 0) && alEqual(hname, selffn) && alEqual(tail, true) && (xaLexLookup(hname, xaFnctxXfcenv(ctx)) == nil) && alEqual(argc, xaListLen(xaFnctxXfcparams(ctx)))) {
+						return xaO2CfExtLoop(xaO2Cf2PushNontail(args, ctx, rem), selffn, allowcca, mod, mode)
+					} else if (alEqual(tail, true) && alEqual(xaFnctxXfcinlinedepth(ctx), 0) && alEqual(xaCgArenaDepth(ctx), 0) && (xaCmodXcmprof(mod) == nil) && (xaFnctxXfcleaf(ctx) == nil) && (xaLexLookup(hname, xaFnctxXfcenv(ctx)) == nil) && alTruthy(func() any {
+	frec := xaSbGetVal(hname, xaCmodXcmfuns(mod))
+	return ((!(frec == nil)) && alEqual(argc, nth(1, frec)) && (xaO2FnF64abiP(hname, mod) == nil) && (alEqual(xaCmodDeclaredRetcnt(hname, mod), 1) || (xaSbGet(hname, xaCmodXcminline(mod)) == nil)))
+}())) {
 						return xaO2CfExtLoop(xaO2Cf2PushNontail(args, ctx, rem), selffn, allowcca, mod, mode)
 					} else if (xaUnshadowedBuiltinP(hname, ctx, mod) == nil) {
 						return nil
@@ -3692,9 +3838,32 @@ func xaO2CfPredP(hname any) any {
 	return (alEqual(hname, "null") || alEqual(hname, "not") || alEqual(hname, "pairp") || alEqual(hname, "symbolp") || alEqual(hname, "stringp") || alEqual(hname, "numberp") || alEqual(hname, "vecp") || alEqual(hname, "mapp") || alEqual(hname, "slicep") || alEqual(hname, "f64p") || alEqual(hname, "f64-vecp") || alEqual(hname, "i64-vecp") || alEqual(hname, "f32-vecp") || alEqual(hname, "i32-vecp") || alEqual(hname, "u8-vecp"))
 }
 
+// Queue arguments of a fixnum builtin for call-free analysis, unwrapping zero-call terminal typed `i64-vec` loads.
+func xaO2CfPushFxargs(args any, argc any, ctx any, mod any, wl any) any {
+	if alEqual(argc, 1) {
+		e1 := alHead(args)
+		if alTruthy(xaO2TypedI64vecrefP(e1, ctx, mod)) {
+			return xaO2CfPushList(alTail(e1), ctx, wl)
+		} else {
+			return alCons(alCons(e1, ctx), wl)
+		}
+	} else {
+		e1 := alHead(args)
+		e2 := nth(1, args)
+		wl1 := func() any { if alTruthy(xaO2TypedI64vecrefP(e2, ctx, mod)) { return xaO2CfPushList(alTail(e2), ctx, wl) }; return alCons(alCons(e2, ctx), wl) }()
+		if (alTruthy(xaAtomInP(e2, ctx)) && alTruthy(xaO2TypedI64vecrefP(e1, ctx, mod))) {
+			return xaO2CfPushList(alTail(e1), ctx, wl1)
+		} else {
+			return alCons(alCons(e1, ctx), wl1)
+		}
+	}
+}
+
 // Check whether a builtin call compiles completely inline (call-free) under current inferred argument types.
 func xaO2CfBuiltinP(hname any, args any, argc any, ctx any, mod any, wl any) any {
 	if alTruthy(xaO2CfFxopP(hname, argc)) {
+		return alCons(true, xaO2CfPushFxargs(args, argc, ctx, mod, wl))
+	} else if alTruthy(xaO2TypedPvecrefP(hname, args, argc, ctx, mod)) {
 		return alCons(true, xaO2CfPushList(args, ctx, wl))
 	} else if (alEqual(argc, 2) && alEqual(hname, "eq")) {
 		return alCons(true, xaO2CfPushList(args, ctx, wl))
@@ -4175,32 +4344,32 @@ func xaO2RegLiveInEnvP(env any, r any, remexprs any, seen any) any {
 	}
 }
 
-// Report whether scratch register `r` is unused in `savedenv` and holds no live binding in `remexprs`.
-func xaO2ScratchRegFreeP(r any, ctx any, savedenv any, remexprs any) any {
+// Report whether scratch register `r` is free or holds only bindings dead in `remexprs` (reclaiming dead `savedenv` regs in tail position).
+func xaO2ScratchRegFreeP(r any, ctx any, savedenv any, remexprs any, tailo2 any) any {
 	if (xaEnvUsesRegP(xaFnctxXfcenv(ctx), r) == nil) {
 		return true
-	} else if alTruthy(xaEnvUsesRegP(savedenv, r)) {
+	} else if ((alEqual(tailo2, true) == nil) && alTruthy(xaEnvUsesRegP(savedenv, r))) {
 		return nil
 	} else {
 		return (xaO2RegLiveInEnvP(xaFnctxXfcenv(ctx), r, remexprs, nil) == nil)
 	}
 }
 
-// Find `(first-free . first-non8)` available scratch registers (including dead intra-`let*` regs) in one scan.
-func xaPickFreeScratchPairDead(cands any, ctx any, savedenv any, remexprs any, firstFree any) any {
+// Find `(first-free . first-non8)` available scratch registers (including dead intra-`let*` and tail `savedenv` regs) in one scan.
+func xaPickFreeScratchPairDead(cands any, ctx any, savedenv any, remexprs any, tailo2 any, firstFree any) any {
 	if (cands == nil) {
 		return alCons(firstFree, nil)
 	} else {
 		r := alHead(cands)
-		if alTruthy(xaO2ScratchRegFreeP(r, ctx, savedenv, remexprs)) {
+		if alTruthy(xaO2ScratchRegFreeP(r, ctx, savedenv, remexprs, tailo2)) {
 			ff := func() any { if (firstFree == nil) { return r }; return firstFree }()
 			if (!(alEqual(r, 8))) {
 				return alCons(ff, r)
 			} else {
-				return xaPickFreeScratchPairDead(alTail(cands), ctx, savedenv, remexprs, ff)
+				return xaPickFreeScratchPairDead(alTail(cands), ctx, savedenv, remexprs, tailo2, ff)
 			}
 		} else {
-			return xaPickFreeScratchPairDead(alTail(cands), ctx, savedenv, remexprs, firstFree)
+			return xaPickFreeScratchPairDead(alTail(cands), ctx, savedenv, remexprs, tailo2, firstFree)
 		}
 	}
 }
@@ -4307,9 +4476,9 @@ func xaCgLetstarScratchOkP(vname any, isfix any, sreg any, rembnds any, body any
 	}
 }
 
-// Select the first available caller-saved scratch register (including dead intra-`let*` scratch regs) proven call-free over `vname`'s live range.
+// Select the first available caller-saved scratch register (including dead intra-`let*` and tail regs) proven call-free over `vname`'s live range.
 func xaCgLetstarPickScratch(cands any, vname any, isfix any, rembnds any, body any, ctx any, savedenv any, remexprs any, tailo2 any, mod any) any {
-	fp := xaPickFreeScratchPairDead(cands, ctx, savedenv, remexprs, nil)
+	fp := xaPickFreeScratchPairDead(cands, ctx, savedenv, remexprs, tailo2, nil)
 	ff := alHead(fp)
 	fn8 := alTail(fp)
 	if (ff == nil) {
@@ -7855,6 +8024,19 @@ func xaCgPvecTag5Chk(ispv any, sub any, reg any, lslow any, mod any) any {
 	}
 }
 
+// Emit `-O2` zero-call inline `i32-vec-ref` / `u8-vec-ref` load for proven typed vector and fixnum index, handling negative wraparound in a cold stub.
+func xaCgInlinePvecrefBodyO2(isi32 any, vreg any, ireg any, inb any, intail any, ctx any, mod any) any {
+	if alTruthy(inb) {
+		return alCons(ctx, xaEmit(mod, movRr(1, ireg), sarRi(1, 3), leaRm(2, vreg, 11), xaCmodEmit([]any{func() any { if alTruthy(isi32) { return 120 }; return 40 }(), 0, 2, 1}), shlRi(0, 3), xaFinishTail(intail, ctx)))
+	} else {
+		lp1 := xaCmodLabel(".Ln", mod)
+		lneg := alHead(lp1)
+		lp2 := xaCmodLabel(".Ll", alTail(lp1))
+		lload := alHead(lp2)
+		return alCons(ctx, xaEmit(alTail(lp2), movRr(1, ireg), sarRi(1, 3), movRm(2, vreg, 3), cmpRr(1, 2), jcc("ae", lneg), label(lload), leaRm(2, vreg, 11), xaCmodEmit([]any{func() any { if alTruthy(isi32) { return 120 }; return 40 }(), 0, 2, 1}), shlRi(0, 3), xaCmodEmitCold([]any{0, lneg}), xaCmodEmitCold([]any{10, 1, 0}), xaCmodEmitCold([]any{5, "ge", "rt_prim_oob"}), xaCmodEmitCold([]any{23, 1, 2}), xaCmodEmitCold([]any{10, 1, 0}), xaCmodEmitCold([]any{5, "l", "rt_prim_oob"}), xaCmodEmitCold([]any{7, lload}), xaFinishTail(intail, ctx)))
+	}
+}
+
 // Emit inline `i32-vec-ref` / `u8-vec-ref` indexed element load, eliding tag and bounds checks when proven by static types and BCE.
 func xaCgInlinePvecrefOver(ty any, sub any, isi32 any, slowlbl any, args any, intail any, ctx any, mod any) any {
 	vexpr := alHead(args)
@@ -7863,20 +8045,91 @@ func xaCgInlinePvecrefOver(ty any, sub any, isi32 any, slowlbl any, args any, in
 	ispv := alEqual(vt, ty)
 	ifix := xaExprFixnumP(iexpr, ctx, mod)
 	inb := xaBceInboundsP(vexpr, iexpr, ctx, mod)
-	pr := xaCgPairArgs(vexpr, iexpr, ctx, mod)
-	ctx1 := alHead(pr)
-	if (alTruthy(ispv) && alTruthy(ifix) && alTruthy(inb)) {
-		return alCons(ctx1, xaEmit(xaEmit(alTail(pr), movRr(1, 6)), sarRi(1, 3), leaRm(2, 7, 11), xaCmodEmit([]any{func() any { if alTruthy(isi32) { return 120 }; return 40 }(), 0, 2, 1}), shlRi(0, 3), xaFinishTail(intail, ctx1)))
+	if (alTruthy(xaCmodO2P(mod)) && alTruthy(ispv) && alTruthy(ifix)) {
+		rv := xaCgRegAtom(vexpr, ctx)
+		ri := xaCgRegAtom(iexpr, ctx)
+		if ((!(rv == nil)) && (!(ri == nil))) {
+			return xaCgInlinePvecrefBodyO2(isi32, rv, ri, inb, intail, ctx, mod)
+		} else if ((!(rv == nil)) && alTruthy(xaAtomInP(iexpr, ctx))) {
+			return xaCgInlinePvecrefBodyO2(isi32, rv, 0, inb, intail, ctx, xaEmitAtomInto(iexpr, 0, ctx, mod))
+		} else if ((!(rv == nil)) && alTruthy(xaCgCalleeSavedP(rv))) {
+			saved := xaFnctxXfcslot(ctx)
+			r1 := xaCgExpr(iexpr, nil, ctx, mod)
+			ctx1 := xaCtxRestoreCar(saved, r1)
+			return xaCgInlinePvecrefBodyO2(isi32, rv, 0, inb, intail, ctx1, alTail(r1))
+		} else {
+			pr := xaCgPairArgs(vexpr, iexpr, ctx, mod)
+			return xaCgInlinePvecrefBodyO2(isi32, 7, 6, inb, intail, alHead(pr), alTail(pr))
+		}
 	} else {
-		lp1 := xaCmodLabel(".Ls", alTail(pr))
-		lslow := alHead(lp1)
-		lp2 := xaCmodLabel(".Ld", alTail(lp1))
-		ldone := alHead(lp2)
-		m7 := xaCgPvecTag5Chk(ispv, sub, 7, lslow, alTail(lp2))
-		m8 := xaCgVecrefIdxTag(ifix, lslow, m7)
-		m9 := xaEmit(m8, movRr(1, 6))
-		m10 := xaEmit(m9, sarRi(1, 3))
-		return alCons(ctx1, xaEmit(func() any { if alTruthy(inb) { return m10 }; return xaEmit(m10, movRm(2, 7, 3), cmpRr(1, 2), jcc("ae", lslow)) }(), leaRm(2, 7, 11), xaCmodEmit([]any{func() any { if alTruthy(isi32) { return 120 }; return 40 }(), 0, 2, 1}), shlRi(0, 3), label(ldone), xaCmodEmitCold([]any{0, lslow}), xaCmodEmitCold([]any{9, slowlbl}), xaCmodEmitCold([]any{7, ldone}), xaFinishTail(intail, ctx1)))
+		pr := xaCgPairArgs(vexpr, iexpr, ctx, mod)
+		ctx1 := alHead(pr)
+		if (alTruthy(ispv) && alTruthy(ifix) && alTruthy(inb)) {
+			return alCons(ctx1, xaEmit(xaEmit(alTail(pr), movRr(1, 6)), sarRi(1, 3), leaRm(2, 7, 11), xaCmodEmit([]any{func() any { if alTruthy(isi32) { return 120 }; return 40 }(), 0, 2, 1}), shlRi(0, 3), xaFinishTail(intail, ctx1)))
+		} else {
+			lp1 := xaCmodLabel(".Ls", alTail(pr))
+			lslow := alHead(lp1)
+			lp2 := xaCmodLabel(".Ld", alTail(lp1))
+			ldone := alHead(lp2)
+			m7 := xaCgPvecTag5Chk(ispv, sub, 7, lslow, alTail(lp2))
+			m8 := xaCgVecrefIdxTag(ifix, lslow, m7)
+			m9 := xaEmit(m8, movRr(1, 6))
+			m10 := xaEmit(m9, sarRi(1, 3))
+			return alCons(ctx1, xaEmit(func() any { if alTruthy(inb) { return m10 }; return xaEmit(m10, movRm(2, 7, 3), cmpRr(1, 2), jcc("ae", lslow)) }(), leaRm(2, 7, 11), xaCmodEmit([]any{func() any { if alTruthy(isi32) { return 120 }; return 40 }(), 0, 2, 1}), shlRi(0, 3), label(ldone), xaCmodEmitCold([]any{0, lslow}), xaCmodEmitCold([]any{9, slowlbl}), xaCmodEmitCold([]any{7, ldone}), xaFinishTail(intail, ctx1)))
+		}
+	}
+}
+
+// Emit `-O2` typed `i64-vec` load with zero-call cold negative-index wraparound and either BigInt boxing or direct `rt_err_not_num` trap (`fxonly`).
+func xaCgInlineI64vecrefBodyO2(vreg any, ireg any, inb any, fxonly any, intail any, ctx any, mod any) any {
+	if alTruthy(inb) {
+		m0 := xaEmit(mod, leaRm(2, vreg, 11), addRr(2, ireg), movRm(0, 2, 0))
+		if alTruthy(fxonly) {
+			return alCons(ctx, xaEmit(m0, imulRri(0, 0, 8), jcc("o", "rt_err_not_num"), xaFinishTail(intail, ctx)))
+		} else {
+			lp := xaCmodLabel(".Ld", m0)
+			ldone := alHead(lp)
+			return alCons(ctx, xaEmit(alTail(lp), xaCgRawI64BoxRax(ldone), xaFinishTail(intail, ctx)))
+		}
+	} else {
+		m0 := func() any { if alEqual(ireg, 6) { return mod }; return xaEmit(mod, movRr(6, ireg)) }()
+		lp1 := xaCmodLabel(".Ln", m0)
+		lneg := alHead(lp1)
+		lp2 := xaCmodLabel(".Ll", alTail(lp1))
+		lload := alHead(lp2)
+		m1 := xaEmit(alTail(lp2), movRm(1, vreg, 3), shlRi(1, 3), cmpRr(6, 1), jcc("ae", lneg), label(lload), leaRm(2, vreg, 11), addRr(2, 6), movRm(0, 2, 0))
+		m2 := func() any {
+	if alTruthy(fxonly) {
+		return xaEmit(m1, imulRri(0, 0, 8), jcc("o", "rt_err_not_num"))
+	} else {
+		lp3 := xaCmodLabel(".Ld", m1)
+		ldone := alHead(lp3)
+		return xaCgRawI64BoxRax(ldone, alTail(lp3))
+	}
+}()
+		return alCons(ctx, xaEmit(m2, xaCmodEmitCold([]any{0, lneg}), xaCmodEmitCold([]any{10, 6, 0}), xaCmodEmitCold([]any{5, "ge", "rt_prim_oob"}), xaCmodEmitCold([]any{23, 6, 1}), xaCmodEmitCold([]any{10, 6, 0}), xaCmodEmitCold([]any{5, "l", "rt_prim_oob"}), xaCmodEmitCold([]any{7, lload}), xaFinishTail(intail, ctx)))
+	}
+}
+
+// Emit an `-O2` typed `i64-vec` element load that traps directly to `rt_err_not_num` on 61-bit fixnum overflow for fixnum-only consumers.
+func xaCgInlineI64vecrefFxOver(args any, intail any, ctx any, mod any) any {
+	vexpr := alHead(args)
+	iexpr := nth(1, args)
+	inb := xaBceInboundsP(vexpr, iexpr, ctx, mod)
+	rv := xaCgRegAtom(vexpr, ctx)
+	ri := xaCgRegAtom(iexpr, ctx)
+	if ((!(rv == nil)) && (!(ri == nil))) {
+		return xaCgInlineI64vecrefBodyO2(rv, ri, inb, true, intail, ctx, mod)
+	} else if ((!(rv == nil)) && alTruthy(xaAtomInP(iexpr, ctx))) {
+		return xaCgInlineI64vecrefBodyO2(rv, 6, inb, true, intail, ctx, xaEmitAtomInto(iexpr, 6, ctx, mod))
+	} else if ((!(rv == nil)) && alTruthy(xaCgCalleeSavedP(rv))) {
+		saved := xaFnctxXfcslot(ctx)
+		r1 := xaCgExpr(iexpr, nil, ctx, mod)
+		ctx1 := xaCtxRestoreCar(saved, r1)
+		return xaCgInlineI64vecrefBodyO2(rv, 0, inb, true, intail, ctx1, alTail(r1))
+	} else {
+		pr := xaCgPairArgs(vexpr, iexpr, ctx, mod)
+		return xaCgInlineI64vecrefBodyO2(7, 6, inb, true, intail, alHead(pr), alTail(pr))
 	}
 }
 
@@ -7888,18 +8141,36 @@ func xaCgInlineI64vecrefOver(args any, intail any, ctx any, mod any) any {
 	isi64v := alEqual(vt, "i64-vec")
 	ifix := xaExprFixnumP(iexpr, ctx, mod)
 	inb := xaBceInboundsP(vexpr, iexpr, ctx, mod)
-	pr := xaCgPairArgs(vexpr, iexpr, ctx, mod)
-	ctx1 := alHead(pr)
-	lp := xaCmodLabel(".Ld", alTail(pr))
-	ldone := alHead(lp)
-	if (alTruthy(isi64v) && alTruthy(ifix) && alTruthy(inb)) {
-		return alCons(ctx1, xaEmit(xaEmit(alTail(lp), leaRm(2, 7, 11)), addRr(2, 6), movRm(0, 2, 0), xaCgRawI64BoxRax(ldone), xaFinishTail(intail, ctx1)))
+	if (alTruthy(xaCmodO2P(mod)) && alTruthy(isi64v) && alTruthy(ifix)) {
+		rv := xaCgRegAtom(vexpr, ctx)
+		ri := xaCgRegAtom(iexpr, ctx)
+		if ((!(rv == nil)) && (!(ri == nil))) {
+			return xaCgInlineI64vecrefBodyO2(rv, ri, inb, nil, intail, ctx, mod)
+		} else if ((!(rv == nil)) && alTruthy(xaAtomInP(iexpr, ctx))) {
+			return xaCgInlineI64vecrefBodyO2(rv, 6, inb, nil, intail, ctx, xaEmitAtomInto(iexpr, 6, ctx, mod))
+		} else if ((!(rv == nil)) && alTruthy(xaCgCalleeSavedP(rv))) {
+			saved := xaFnctxXfcslot(ctx)
+			r1 := xaCgExpr(iexpr, nil, ctx, mod)
+			ctx1 := xaCtxRestoreCar(saved, r1)
+			return xaCgInlineI64vecrefBodyO2(rv, 0, inb, nil, intail, ctx1, alTail(r1))
+		} else {
+			pr := xaCgPairArgs(vexpr, iexpr, ctx, mod)
+			return xaCgInlineI64vecrefBodyO2(7, 6, inb, nil, intail, alHead(pr), alTail(pr))
+		}
 	} else {
-		lp1 := xaCmodLabel(".Ls", alTail(lp))
-		lslow := alHead(lp1)
-		m7 := xaCgI64vecTag5Chk(isi64v, 7, lslow, alTail(lp1))
-		m8 := xaCgVecrefIdxTag(ifix, lslow, m7)
-		return alCons(ctx1, xaEmit(func() any { if alTruthy(inb) { return m8 }; return xaEmit(m8, movRm(1, 7, 3), shlRi(1, 3), cmpRr(6, 1), jcc("ae", lslow)) }(), leaRm(2, 7, 11), addRr(2, 6), movRm(0, 2, 0), xaCgRawI64BoxRax(ldone), xaCmodEmitCold([]any{0, lslow}), xaCmodEmitCold([]any{9, "rt_b_i64_vec_ref"}), xaCmodEmitCold([]any{7, ldone}), xaFinishTail(intail, ctx1)))
+		pr := xaCgPairArgs(vexpr, iexpr, ctx, mod)
+		ctx1 := alHead(pr)
+		lp := xaCmodLabel(".Ld", alTail(pr))
+		ldone := alHead(lp)
+		if (alTruthy(isi64v) && alTruthy(ifix) && alTruthy(inb)) {
+			return alCons(ctx1, xaEmit(xaEmit(alTail(lp), leaRm(2, 7, 11)), addRr(2, 6), movRm(0, 2, 0), xaCgRawI64BoxRax(ldone), xaFinishTail(intail, ctx1)))
+		} else {
+			lp1 := xaCmodLabel(".Ls", alTail(lp))
+			lslow := alHead(lp1)
+			m7 := xaCgI64vecTag5Chk(isi64v, 7, lslow, alTail(lp1))
+			m8 := xaCgVecrefIdxTag(ifix, lslow, m7)
+			return alCons(ctx1, xaEmit(func() any { if alTruthy(inb) { return m8 }; return xaEmit(m8, movRm(1, 7, 3), shlRi(1, 3), cmpRr(6, 1), jcc("ae", lslow)) }(), leaRm(2, 7, 11), addRr(2, 6), movRm(0, 2, 0), xaCgRawI64BoxRax(ldone), xaCmodEmitCold([]any{0, lslow}), xaCmodEmitCold([]any{9, "rt_b_i64_vec_ref"}), xaCmodEmitCold([]any{7, ldone}), xaFinishTail(intail, ctx1)))
+		}
 	}
 }
 
@@ -11498,8 +11769,18 @@ func xaCgInlineBytesAtOver(width any, kind any, args any, intail any, ctx any, m
 	isidx := xaExprFixnumP(iexpr, ctx, mod)
 	rs := func() any { if alEqual(kind, 0) { return xaCgRegAtom(sexpr, ctx) }; return nil }()
 	ri := func() any { if alEqual(kind, 0) { return xaCgRegAtom(iexpr, ctx) }; return nil }()
-	if (((rs == nil) == nil) && ((ri == nil) == nil)) {
+	if (alEqual(kind, 0) && (!(rs == nil)) && numberp(iexpr) && (iexpr >= 0) && alTruthy(xaI32Fits((iexpr + 14)))) {
+		m1 := func() any { if alTruthy(isstr) { return mod }; return xaEmit(mod, leaRm(1, rs, -2), testRi(1, 7), jcc("ne", "rt_bytes_notstr")) }()
+		return alCons(ctx, xaEmit(m1, movRm(2, rs, 6), cmpRi(2, (iexpr + 4)), jcc("b", "rt_prim_oob"), movRm32(0, rs, (iexpr + 14)), shlRi(0, 3), xaFinishTail(intail, ctx)))
+	} else if (((rs == nil) == nil) && ((ri == nil) == nil)) {
 		return xaCgInlineBytesAtBody(width, kind, rs, ri, isstr, isidx, intail, ctx, mod)
+	} else if (alEqual(kind, 0) && (!(rs == nil)) && alTruthy(xaAtomInP(iexpr, ctx))) {
+		return xaCgInlineBytesAtBody(width, kind, rs, 0, isstr, isidx, intail, ctx, xaEmitAtomInto(iexpr, 0, ctx, mod))
+	} else if (alEqual(kind, 0) && (!(rs == nil)) && alTruthy(xaCgCalleeSavedP(rs))) {
+		saved := xaFnctxXfcslot(ctx)
+		r1 := xaCgExpr(iexpr, nil, ctx, mod)
+		ctx1 := xaCtxRestoreCar(saved, r1)
+		return xaCgInlineBytesAtBody(width, kind, rs, 0, isstr, isidx, intail, ctx1, alTail(r1))
 	} else {
 		pr := xaCgPairArgs(sexpr, iexpr, ctx, mod)
 		ctx1 := alHead(pr)
@@ -11607,6 +11888,12 @@ func xaCgBranchFxCmp(cc any, e1 any, e2 any, wanttrue any, lbl any, ctx any, mod
 	if alTruthy(xaSmallFixImmP(e2)) {
 		if alTruthy(xaExprFixnumP(e1, ctx, mod)) {
 			return xaCgBranchCmpImmFast(jccuse, e1, e2, lbl, ctx, mod)
+		} else if alTruthy(xaO2TypedI64vecrefP(e1, ctx, mod)) {
+			saved := xaFnctxXfcslot(ctx)
+			r1 := xaCgExprFx(e1, ctx, mod)
+			ctx1 := xaCtxRestoreCar(saved, r1)
+			k8 := (e2 * 8)
+			return alCons(ctx1, xaEmit(alTail(r1), cmpRi(0, k8), jcc(jccuse, lbl)))
 		} else {
 			saved := xaFnctxXfcslot(ctx)
 			r1 := xaCgExpr(e1, nil, ctx, mod)
@@ -11616,12 +11903,14 @@ func xaCgBranchFxCmp(cc any, e1 any, e2 any, wanttrue any, lbl any, ctx any, mod
 			return alCons(ctx1, xaEmit(m0, cmpRi(0, k8), jcc(jccuse, lbl)))
 		}
 	} else {
-		isf1 := xaExprFixnumP(e1, ctx, mod)
-		isf2 := xaExprFixnumP(e2, ctx, mod)
-		if (alTruthy(isf1) && alTruthy(isf2)) {
+		usefx1 := alAnd(xaAtomInP(e2, ctx), func() any { return xaO2TypedI64vecrefP(e1, ctx, mod) })
+		usefx2 := xaO2TypedI64vecrefP(e2, ctx, mod)
+		isf1 := alOr(xaExprFixnumP(e1, ctx, mod), func() any { return usefx1 })
+		isf2 := alOr(xaExprFixnumP(e2, ctx, mod), func() any { return usefx2 })
+		if (alTruthy(isf1) && alTruthy(isf2) && (usefx1 == nil) && (usefx2 == nil)) {
 			return xaCgBranchCmpFast(jccuse, e1, e2, lbl, ctx, mod)
 		} else {
-			pr := xaCgPairArgs(e1, e2, ctx, mod)
+			pr := xaCgPairArgsFx(e1, e2, ctx, mod)
 			return alCons(alHead(pr), xaEmit(alTail(pr), xaCgChkFix2(isf1, isf2), cmpRr(7, 6), jcc(jccuse, lbl)))
 		}
 	}
@@ -11634,6 +11923,12 @@ func xaCgInlineFxcmp(cc any, args any, intail any, ctx any, mod any) any {
 	if alTruthy(xaSmallFixImmP(e2)) {
 		if alTruthy(xaExprFixnumP(e1, ctx, mod)) {
 			return xaCgInlineCmpImmFast(cc, e1, e2, intail, ctx, mod)
+		} else if alTruthy(xaO2TypedI64vecrefP(e1, ctx, mod)) {
+			saved := xaFnctxXfcslot(ctx)
+			r1 := xaCgExprFx(e1, ctx, mod)
+			ctx1 := xaCtxRestoreCar(saved, r1)
+			k8 := (e2 * 8)
+			return alCons(ctx1, xaEmit(alTail(r1), cmpRi(0, k8), xaEmitBoolCmov(cc), xaFinishTail(intail, ctx1)))
 		} else {
 			saved := xaFnctxXfcslot(ctx)
 			r1 := xaCgExpr(e1, nil, ctx, mod)
@@ -11643,12 +11938,14 @@ func xaCgInlineFxcmp(cc any, args any, intail any, ctx any, mod any) any {
 			return alCons(ctx1, xaEmit(m0, cmpRi(0, k8), xaEmitBoolCmov(cc), xaFinishTail(intail, ctx1)))
 		}
 	} else {
-		isf1 := xaExprFixnumP(e1, ctx, mod)
-		isf2 := xaExprFixnumP(e2, ctx, mod)
-		if (alTruthy(isf1) && alTruthy(isf2)) {
+		usefx1 := alAnd(xaAtomInP(e2, ctx), func() any { return xaO2TypedI64vecrefP(e1, ctx, mod) })
+		usefx2 := xaO2TypedI64vecrefP(e2, ctx, mod)
+		isf1 := alOr(xaExprFixnumP(e1, ctx, mod), func() any { return usefx1 })
+		isf2 := alOr(xaExprFixnumP(e2, ctx, mod), func() any { return usefx2 })
+		if (alTruthy(isf1) && alTruthy(isf2) && (usefx1 == nil) && (usefx2 == nil)) {
 			return xaCgInlineCmpFast(cc, e1, e2, intail, ctx, mod)
 		} else {
-			pr := xaCgPairArgs(e1, e2, ctx, mod)
+			pr := xaCgPairArgsFx(e1, e2, ctx, mod)
 			m0 := xaCgChkFix2(isf1, isf2, alTail(pr))
 			m1 := xaEmit(m0, cmpRr(7, 6))
 			m2 := xaEmitBoolCmov(cc, m1)
@@ -11659,9 +11956,10 @@ func xaCgInlineFxcmp(cc any, args any, intail any, ctx any, mod any) any {
 
 // Compile unary `(fx- x)` inline with a fixnum tag check and wrapping `neg rax`.
 func xaCgInlineFxnegOn(e1 any, intail any, ctx any, mod any) any {
-	isf1 := xaExprFixnumP(e1, ctx, mod)
+	usefx1 := xaO2TypedI64vecrefP(e1, ctx, mod)
+	isf1 := alOr(xaExprFixnumP(e1, ctx, mod), func() any { return usefx1 })
 	saved := xaFnctxXfcslot(ctx)
-	r1 := xaCgExpr(e1, nil, ctx, mod)
+	r1 := xaCgExprFx(e1, ctx, mod)
 	ctx1 := xaCtxRestoreCar(saved, r1)
 	__th_1 := r1
 	__th_2 := alTail(__th_1)
@@ -11673,16 +11971,19 @@ func xaCgInlineFxnegOn(e1 any, intail any, ctx any, mod any) any {
 
 // Emit a binary fixnum ALU op (`add`/`sub`/`or`/`and`/`xor`) using direct reg-reg or reserved scratch-reg (`r10`/`r9`/`r11`) targeting when safe.
 func xaCgInlineFxbinAlu(rrop any, comm any, e1 any, e2 any, intail any, ctx any, mod any) any {
-	isf1 := xaExprFixnumP(e1, ctx, mod)
-	isf2 := xaExprFixnumP(e2, ctx, mod)
+	usefx1 := alAnd(xaAtomInP(e2, ctx), func() any { return xaO2TypedI64vecrefP(e1, ctx, mod) })
+	usefx2 := xaO2TypedI64vecrefP(e2, ctx, mod)
+	isf1 := alOr(xaExprFixnumP(e1, ctx, mod), func() any { return usefx1 })
+	isf2 := alOr(xaExprFixnumP(e2, ctx, mod), func() any { return usefx2 })
+	r1 := func() any { if alTruthy(comm) { return xaCgRegAtom(e1, ctx) }; return nil }()
 	r2 := xaCgRegAtom(e2, ctx)
-	if (((r2 == nil) == nil) && (alTruthy(xaAtomInP(e1, ctx)) || alTruthy(xaCgCalleeSavedP(r2)))) {
+	if (((r2 == nil) == nil) && (alTruthy(xaAtomInP(e1, ctx)) || alTruthy(xaCgCalleeSavedP(r2)) || (alTruthy(xaCmodO2P(mod)) && alTruthy(xaCgFxTreeP(e1, ctx, mod))))) {
 		saved := xaFnctxXfcslot(ctx)
 		ev := func() any {
 	if alTruthy(xaAtomInP(e1, ctx)) {
 		return alCons(ctx, xaEmitAtomInto(e1, 0, ctx, mod))
 	} else {
-		rr := xaCgExpr(e1, nil, ctx, mod)
+		rr := xaCgExprFx(e1, ctx, mod)
 		return alCons(xaCtxRestoreCar(saved, rr), alTail(rr))
 	}
 }()
@@ -11694,21 +11995,39 @@ func xaCgInlineFxbinAlu(rrop any, comm any, e1 any, e2 any, intail any, ctx any,
 		__th_5 := xaCmodEmit([]any{rrop, 0, r2}, __th_4)
 		__th_6 := xaFinishTail(intail, ctx1, __th_5)
 		return alCons(ctx1, __th_6)
+	} else if (alTruthy(comm) && ((r1 == nil) == nil) && (alTruthy(xaAtomInP(e2, ctx)) || alTruthy(xaCgCalleeSavedP(r1)) || (alTruthy(xaCmodO2P(mod)) && alTruthy(xaCgFxTreeP(e2, ctx, mod))))) {
+		saved := xaFnctxXfcslot(ctx)
+		ev := func() any {
+	if alTruthy(xaAtomInP(e2, ctx)) {
+		return alCons(ctx, xaEmitAtomInto(e2, 0, ctx, mod))
+	} else {
+		rr := xaCgExprFx(e2, ctx, mod)
+		return alCons(xaCtxRestoreCar(saved, rr), alTail(rr))
+	}
+}()
+		ctx1 := alHead(ev)
+		__th_1 := ev
+		__th_2 := alTail(__th_1)
+		__th_3 := xaCgChkFixReg(0, isf2, __th_2)
+		__th_4 := xaCgChkFixReg(r1, isf1, __th_3)
+		__th_5 := xaCmodEmit([]any{rrop, 0, r1}, __th_4)
+		__th_6 := xaFinishTail(intail, ctx1, __th_5)
+		return alCons(ctx1, __th_6)
 	} else if (alTruthy(xaCmodO2P(mod)) && (xaFnctxXfcleaf(ctx) == nil) && (xaAtomInP(e1, ctx) == nil) && (xaAtomInP(e2, ctx) == nil) && (!(xaCgPickAluTreg(xaFnctxXfcenv(ctx)) == nil)) && alTruthy(xaCgFxTreeP(e2, ctx, mod))) {
 		treg := xaCgPickAluTreg(xaFnctxXfcenv(ctx))
 		saved := xaFnctxXfcslot(ctx)
-		r1 := xaCgExpr(e1, nil, ctx, mod)
-		ctx1 := xaCtxRestoreCar(saved, r1)
+		r1ev := xaCgExpr(e1, nil, ctx, mod)
+		ctx1 := xaCtxRestoreCar(saved, r1ev)
 		oldenv := xaFnctxXfcenv(ctx1)
 		resctx := xaCtxReserveReg(ctx1, treg)
-		m1 := xaEmit(alTail(r1), movRr(treg, 0))
-		r2ev := xaCgExpr(e2, nil, resctx, m1)
+		m1 := xaEmit(alTail(r1ev), movRr(treg, 0))
+		r2ev := xaCgExprFx(e2, resctx, m1)
 		ctx2 := xaCtxWithEnv(xaCtxRestoreCar(saved, r2ev), oldenv)
-		m2 := xaCgChkFixReg(0, isf2, xaCgChkFixReg(treg, isf1, alTail(r2ev)))
+		m2 := xaCgChkFixReg(0, isf2, xaCgChkFixReg(treg, xaExprFixnumP(e1, ctx, mod), alTail(r2ev)))
 		m3 := func() any { if alTruthy(comm) { return xaCmodEmit([]any{rrop, 0, treg}, m2) }; return xaCmodEmit([]any{rrop, 0, 6}, xaEmit(xaEmit(m2, movRr(6, 0)), movRr(0, treg))) }()
 		return alCons(ctx2, xaFinishTail(intail, ctx2, m3))
 	} else {
-		pr := xaCgPairArgsAlu(e1, e2, ctx, mod)
+		pr := xaCgPairArgsAluFx(e1, e2, ctx, mod)
 		m0 := xaCgChkFixAlu(isf1, isf2, alTail(pr))
 		m1 := xaCmodEmit([]any{rrop, 0, 6}, m0)
 		return alCons(alHead(pr), xaFinishTail(intail, alHead(pr), m1))
@@ -11728,9 +12047,10 @@ func xaCgInlineFxaddsub(rrop any, riop any, e1 any, e2 any, intail any, ctx any,
 
 // Emit an immediate fixnum arithmetic or bitwise instruction (`add`/`sub`/`and`/`or`/`xor` with `k * 8`), eliding no-op 0.
 func xaCgInlineFxRiop(riop any, e1 any, k any, intail any, ctx any, mod any) any {
-	isf1 := xaExprFixnumP(e1, ctx, mod)
+	usefx1 := xaO2TypedI64vecrefP(e1, ctx, mod)
+	isf1 := alOr(xaExprFixnumP(e1, ctx, mod), func() any { return usefx1 })
 	saved := xaFnctxXfcslot(ctx)
-	r1 := xaCgExpr(e1, nil, ctx, mod)
+	r1 := xaCgExprFx(e1, ctx, mod)
 	ctx1 := xaCtxRestoreCar(saved, r1)
 	m0 := xaCgChkFixReg(0, isf1, alTail(r1))
 	if (alEqual(k, 0) && (!(alEqual(riop, 31)))) {
@@ -11760,9 +12080,11 @@ func xaCgInlineFxmulOn(e1 any, e2 any, intail any, ctx any, mod any) any {
 	} else if alTruthy(xaMulConstOkP(e1)) {
 		return xaCgInlineFxmulConstOn(e2, e1, intail, ctx, mod)
 	} else {
-		isf1 := xaExprFixnumP(e1, ctx, mod)
-		isf2 := xaExprFixnumP(e2, ctx, mod)
-		pr := xaCgPairArgsAlu(e1, e2, ctx, mod)
+		usefx1 := alAnd(xaAtomInP(e2, ctx), func() any { return xaO2TypedI64vecrefP(e1, ctx, mod) })
+		usefx2 := xaO2TypedI64vecrefP(e2, ctx, mod)
+		isf1 := alOr(xaExprFixnumP(e1, ctx, mod), func() any { return usefx1 })
+		isf2 := alOr(xaExprFixnumP(e2, ctx, mod), func() any { return usefx2 })
+		pr := xaCgPairArgsAluFx(e1, e2, ctx, mod)
 		m0 := xaCgChkFixAlu(isf1, isf2, alTail(pr))
 		m1 := xaEmit(m0, sarRi(0, 3))
 		m2 := xaEmit(m1, imulRr(0, 6))
@@ -11772,9 +12094,10 @@ func xaCgInlineFxmulOn(e1 any, e2 any, intail any, ctx any, mod any) any {
 
 // Compile wrapping `fx*` by a constant using `0`/`1`/`-1`, power-of-two `shl`, `imul-rri`, or 64-bit `imul-rr`.
 func xaCgInlineFxmulConstOn(e1 any, k any, intail any, ctx any, mod any) any {
-	isf1 := xaExprFixnumP(e1, ctx, mod)
+	usefx1 := xaO2TypedI64vecrefP(e1, ctx, mod)
+	isf1 := alOr(xaExprFixnumP(e1, ctx, mod), func() any { return usefx1 })
 	saved := xaFnctxXfcslot(ctx)
-	r1 := xaCgExpr(e1, nil, ctx, mod)
+	r1 := xaCgExprFx(e1, ctx, mod)
 	ctx1 := xaCtxRestoreCar(saved, r1)
 	m0 := xaCgChkFixReg(0, isf1, alTail(r1))
 	if alEqual(k, 1) {
@@ -11839,9 +12162,11 @@ func xaCgInlineFxshlOn(e1 any, e2 any, intail any, ctx any, cmod any) any {
 	if numberp(e2) {
 		return xaCgInlineFxshlConstOn(e1, alMod(e2, 64), intail, ctx, cmod)
 	} else {
-		isf1 := xaExprFixnumP(e1, ctx, cmod)
-		isf2 := xaExprFixnumP(e2, ctx, cmod)
-		pr := xaCgPairArgs(e1, e2, ctx, cmod)
+		usefx1 := alAnd(xaAtomInP(e2, ctx), func() any { return xaO2TypedI64vecrefP(e1, ctx, cmod) })
+		usefx2 := xaO2TypedI64vecrefP(e2, ctx, cmod)
+		isf1 := alOr(xaExprFixnumP(e1, ctx, cmod), func() any { return usefx1 })
+		isf2 := alOr(xaExprFixnumP(e2, ctx, cmod), func() any { return usefx2 })
+		pr := xaCgPairArgsFx(e1, e2, ctx, cmod)
 		m0 := xaCgChkFix2(isf1, isf2, alTail(pr))
 		m1 := xaEmit(m0, movRr(1, 6))
 		m2 := xaEmit(m1, sarRi(1, 3))
@@ -11853,9 +12178,10 @@ func xaCgInlineFxshlOn(e1 any, e2 any, intail any, ctx any, cmod any) any {
 
 // Emit a constant-shift `fxshl` on a tag-checked fixnum (no-op when shift is 0).
 func xaCgInlineFxshlConstOn(e1 any, sh any, intail any, ctx any, mod any) any {
-	isf1 := xaExprFixnumP(e1, ctx, mod)
+	usefx1 := xaO2TypedI64vecrefP(e1, ctx, mod)
+	isf1 := alOr(xaExprFixnumP(e1, ctx, mod), func() any { return usefx1 })
 	saved := xaFnctxXfcslot(ctx)
-	r1 := xaCgExpr(e1, nil, ctx, mod)
+	r1 := xaCgExprFx(e1, ctx, mod)
 	ctx1 := xaCtxRestoreCar(saved, r1)
 	m0 := xaCgChkFixReg(0, isf1, alTail(r1))
 	if alEqual(sh, 0) {
@@ -11871,9 +12197,11 @@ func xaCgInlineFxshrOn(e1 any, e2 any, intail any, ctx any, cmod any) any {
 	if numberp(e2) {
 		return xaCgInlineFxshrConstOn(e1, alMod(e2, 64), intail, ctx, cmod)
 	} else {
-		isf1 := xaExprFixnumP(e1, ctx, cmod)
-		isf2 := xaExprFixnumP(e2, ctx, cmod)
-		pr := xaCgPairArgs(e1, e2, ctx, cmod)
+		usefx1 := alAnd(xaAtomInP(e2, ctx), func() any { return xaO2TypedI64vecrefP(e1, ctx, cmod) })
+		usefx2 := xaO2TypedI64vecrefP(e2, ctx, cmod)
+		isf1 := alOr(xaExprFixnumP(e1, ctx, cmod), func() any { return usefx1 })
+		isf2 := alOr(xaExprFixnumP(e2, ctx, cmod), func() any { return usefx2 })
+		pr := xaCgPairArgsFx(e1, e2, ctx, cmod)
 		m0 := xaCgChkFix2(isf1, isf2, alTail(pr))
 		m1 := xaEmit(m0, movRr(1, 6))
 		m2 := xaEmit(m1, sarRi(1, 3))
@@ -11887,9 +12215,10 @@ func xaCgInlineFxshrOn(e1 any, e2 any, intail any, ctx any, cmod any) any {
 
 // Emit a constant arithmetic right shift on a fixnum using fast shift+mask when `sh <= 60`.
 func xaCgInlineFxshrConstOn(e1 any, sh any, intail any, ctx any, mod any) any {
-	isf1 := xaExprFixnumP(e1, ctx, mod)
+	usefx1 := xaO2TypedI64vecrefP(e1, ctx, mod)
+	isf1 := alOr(xaExprFixnumP(e1, ctx, mod), func() any { return usefx1 })
 	saved := xaFnctxXfcslot(ctx)
-	r1 := xaCgExpr(e1, nil, ctx, mod)
+	r1 := xaCgExprFx(e1, ctx, mod)
 	ctx1 := xaCtxRestoreCar(saved, r1)
 	m0 := xaCgChkFixReg(0, isf1, alTail(r1))
 	if alEqual(sh, 0) {
