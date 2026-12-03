@@ -22597,12 +22597,12 @@ pub fn xa_o2_funs_pure_raw_p(fname: Val, funs: Val, fncaps: Val, globs: Val, tfn
 }
 
 /// Verifies an inferred argument type satisfies a callee parameter type without risking a runtime type trap.
-pub fn xa_o2_tf_typ_match_p(arg: Val, atyp: Val, pt: Val) -> Val {
+pub fn xa_o2_tf_typ_match_p(arg: Val, atyp: Val, pt: Val, stypes: Val) -> Val {
     if (pt.is_none() || (pt == 0) || (pt == "bool")) {
         true
     } else if (atyp == pt) {
         true
-    } else if ((pt == "vec") && al_truthy(xa_typ_is_struct_p(atyp))) {
+    } else if ((pt == "vec") && al_truthy(xa_typ_is_struct_p(atyp)) && (!(xa_typ_stypes_rec(atyp, stypes)).is_none())) {
         true
     } else {
         ((pt == "list") && ((atyp == "pair") || arg.is_none()))
@@ -22927,7 +22927,7 @@ pub fn xa_o2_tf_args_match_p(args: Val, ptypes: Val, sfenv: Val, lex: Val, tenv:
         let pt = (if ptypes.is_none() { 0 } else { head(ptypes) });
         let rpt = (if ptypes.is_none() { None } else { tail(ptypes) });
         let a0 = head(args);
-        let ok = (if (pt.is_none() || (pt == 0) || (pt == "bool")) { true } else { (if (pt == 1) { xa_o2_strict_fixnum_p(a0, sfenv, lex, tenv, tstate, totalset, globs) } else { xa_o2_tf_typ_match_p(a0, xa_typ_infer_val(a0, tenv, tstate), pt) }) });
+        let ok = (if (pt.is_none() || (pt == 0) || (pt == "bool")) { true } else { (if (pt == 1) { xa_o2_strict_fixnum_p(a0, sfenv, lex, tenv, tstate, totalset, globs) } else { xa_o2_tf_typ_match_p(a0, xa_typ_infer_val(a0, tenv, tstate), pt, nth(2, tstate)) }) });
         if al_truthy(ok) {
             xa_o2_tf_args_match_p(tail(args), rpt, sfenv, lex, tenv, tstate, totalset, globs)
         } else {
@@ -30720,7 +30720,7 @@ pub fn xa_o2_f64abi_gpr_arg_ok_p(arg: Val, pt: Val, kenv: Val, tenv: Val, ftypes
     } else {
         let at = xa_o2_f64abi_expr_typ(arg, tenv, ftypes, stypes, funs, fn_);
         if (pt == "vec") {
-            (if (at == "vec") { true } else { xa_typ_is_struct_p(at) })
+            (if (at == "vec") { true } else { (if al_truthy(xa_typ_is_struct_p(at)) { (!(xa_typ_stypes_rec(at, stypes)).is_none()) } else { None }) })
         } else if (pt == "list") {
             ((at == "list") || ((at == "pair") || (arg.is_none() || (pairp(arg) && (symbolp(head(arg)) && ((head(arg).to_string() == "quote") && (nth(1, arg)).is_none()))))))
         } else {

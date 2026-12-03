@@ -8633,7 +8633,7 @@ func xaStaticTypeKind(ty any, mod any) any {
 		return "raw-f64-struct"
 	} else if alTruthy(xaRawI64StructP(ty, mod)) {
 		return "raw-i64-struct"
-	} else if (alTruthy(xaAdtTypeP(ty, mod)) || numberp(xaTypStructNf(ty, mod)) || ((alLen(ty) >= 7) && alEqual(alSub(ty, 0, 7), "struct:"))) {
+	} else if (alTruthy(xaAdtTypeP(ty, mod)) || numberp(xaTypStructNf(ty, mod))) {
 		return "vec"
 	} else {
 		return nil

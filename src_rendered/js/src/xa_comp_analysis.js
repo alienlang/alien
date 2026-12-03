@@ -23360,12 +23360,12 @@ function xaO2FunsPureRawP(fname, funs, fncaps, globs, tfn) {
 }
 
 /** Verifies an inferred argument type satisfies a callee parameter type without risking a runtime type trap. */
-function xaO2TfTypMatchP(arg, atyp, pt) {
+function xaO2TfTypMatchP(arg, atyp, pt, stypes) {
   if (((pt === null) || al_equal(pt, 0n) || al_equal(pt, "bool"))) {
     return true;
   } else if (al_equal(atyp, pt)) {
     return true;
-  } else if ((al_equal(pt, "vec") && al_truthy(xaTypIsStructP(atyp)))) {
+  } else if ((al_equal(pt, "vec") && al_truthy(xaTypIsStructP(atyp)) && (!(xaTypStypesRec(atyp, stypes) === null)))) {
     return true;
   } else {
     return (al_equal(pt, "list") && (al_equal(atyp, "pair") || al_bool((arg === null))));
@@ -23702,7 +23702,7 @@ function xaO2TfArgsMatchP(args, ptypes, sfenv, lex, tenv, tstate, totalset, glob
     const pt = ((ptypes === null) ? 0n : head(ptypes));
     const rpt = ((ptypes === null) ? null : tail(ptypes));
     const a0 = head(args);
-    const ok = (((pt === null) || al_equal(pt, 0n) || al_equal(pt, "bool")) ? true : (al_equal(pt, 1n) ? xaO2StrictFixnumP(a0, sfenv, lex, tenv, tstate, totalset, globs) : xaO2TfTypMatchP(a0, xaTypInferVal(a0, tenv, tstate), pt)));
+    const ok = (((pt === null) || al_equal(pt, 0n) || al_equal(pt, "bool")) ? true : (al_equal(pt, 1n) ? xaO2StrictFixnumP(a0, sfenv, lex, tenv, tstate, totalset, globs) : xaO2TfTypMatchP(a0, xaTypInferVal(a0, tenv, tstate), pt, nth(2n, tstate))));
     if (al_truthy(ok)) {
       return xaO2TfArgsMatchP(tail(args), rpt, sfenv, lex, tenv, tstate, totalset, globs);
     } else {
@@ -31757,7 +31757,7 @@ function xaO2F64abiGprArgOkP(arg, pt, kenv, tenv, ftypes, stypes, funs, fn) {
   } else {
     const at = xaO2F64abiExprTyp(arg, tenv, ftypes, stypes, funs, fn);
     if (al_equal(pt, "vec")) {
-      return (al_equal(at, "vec") ? true : xaTypIsStructP(at));
+      return (al_equal(at, "vec") ? true : (al_truthy(xaTypIsStructP(at)) ? al_bool((!(xaTypStypesRec(at, stypes) === null))) : null));
     } else if (al_equal(pt, "list")) {
       return (al_equal(at, "list") || (al_equal(at, "pair") || (al_bool((arg === null)) || (pairp(arg) && (symbolp(head(arg)) && (al_equal(String(head(arg)), "quote") && al_bool((nth(1n, arg) === null))))))));
     } else {

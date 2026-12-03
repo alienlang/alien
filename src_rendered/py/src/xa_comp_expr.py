@@ -7265,7 +7265,7 @@ def xa_static_type_kind(ty, mod):
         return "raw-f64-struct"
     elif al_truthy(xa_raw_i64_struct_p(ty, mod)):
         return "raw-i64-struct"
-    elif (al_truthy(xa_adt_type_p(ty, mod)) or numberp(xa_typ_struct_nf(ty, mod)) or ((al_len(ty) >= 7) and al_equal(al_sub(ty, 0, 7), "struct:"))):
+    elif (al_truthy(xa_adt_type_p(ty, mod)) or numberp(xa_typ_struct_nf(ty, mod))):
         return "vec"
     else:
         return None
