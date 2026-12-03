@@ -515,7 +515,7 @@ The [`lib/exp/`](../lib/exp/README.md) directory provides an **opt-in experiment
 **Key Invariants**:
 - **Not part of core embedded stdlib**: modules add zero bytes to compiler executables, embedded stdlib images, or runtime builtin tables.
 - **Opt-in via `--lib-dir lib`**: imported explicitly via `(import exp.<name>)` or `(import exp.<name> :as <alias>)`. Unimported packages are never compiled into user binaries.
-- **Pure & `--caps none` compatible**: `exp.json`, `exp.path`, and `exp.jsonl` require zero capabilities and are safe inside sandboxes. `exp.fs_safe` requires `!fs-ro` for Linux syscalls (`sys-lstat`, `sys-readlink`, `sys-getcwd`).
+- **Pure & `--caps none` compatible**: `exp.json`, `exp.path`, `exp.jsonl`, `exp.sse`, and `exp.jsonrpc` require zero capabilities and are safe inside sandboxes. `exp.fs_safe` requires `!fs-ro` for Linux syscalls (`sys-lstat`, `sys-readlink`, `sys-getcwd`).
 
 ```bash
 # Compile and run with experimental libraries enabled
@@ -579,5 +579,43 @@ Syscall-backed canonical filesystem confinement and directory traversal (`!fs-ro
 | `realpath-m` | `(realpath-m p)` | `!fs-ro` | Canonicalize path `p` (relative or absolute), resolving all intermediate symlinks to root (bounded to 40 hops to detect cycles), returning `(cons t canonical-path)` or `(cons nil err-msg)`. |
 | `resolve-canonical` | `(resolve-canonical workspace raw-path)` | `!fs-ro` | Validate path confinement against `workspace` root, resolving all symlinks to prevent escapes, returning `(cons t clean-path)` or `(cons nil err-msg)`. |
 | `walk-files-safe` | `(walk-files-safe dir workspace)` | `!fs-ro` | Recursively traverse directory `dir` confined strictly within `workspace`, collecting regular files while safely skipping escaping symlinks, dangling symlinks, and directory loops. |
+
+### `exp.sse` (`lib/exp/sse.aln`)
+
+Pure WHATWG Server-Sent Events (SSE) parser and OpenAI Chat Completions streaming accumulator (`--caps none` compatible, depends on `exp.json`).
+
+| Function | Signature | Cap | Description |
+|---|---|---|---|
+| `parse-chunk-line` | `(parse-chunk-line line)` | `pure` | Classify one SSE line into `(cons kind val)` (`'blank`, `'comment`, `'data`, `'event`, `'id`, or `'other`), stripping trailing `\r`/`\n` and one optional space after `:`. |
+| `sse-state-init` | `(sse-state-init)` | `pure` | Create an empty incremental SSE parser state map. |
+| `sse-feed-line` | `(sse-feed-line st line)` | `pure` | Feed one raw SSE line into `st`, returning `(cons next-st event-or-nil)` (emits an event map on blank line when data is buffered; ignores comments and NUL `id:` values). |
+| `sse-flush` | `(sse-flush st)` | `pure` | Flush any buffered `data:` lines at EOF, returning `(cons next-st event-or-nil)`. |
+| `parse-events` | `(parse-events raw-text)` | `pure` | Parse full WHATWG SSE text (CRLF/LF/CR, optional UTF-8 BOM, multi-line `data:`, `event:`, persistent `id:`, comments) into a list of event maps, flushing on blank lines and EOF. |
+| `openai-state-init` | `(openai-state-init)` | `pure` | Create an empty OpenAI Chat Completions stream accumulator state map. |
+| `openai-state-content` | `(openai-state-content state)` | `pure` | Join all accumulated `choices[0].delta.content` chunks into the complete text string. |
+| `openai-state-tool-calls` | `(openai-state-tool-calls state)` | `pure` | Return merged tool-call maps sorted in ascending numeric `index` order (carrying `"index"`, `"id"`, `"type"`, `"name"`, `"arguments"`, and nested `"function"`). |
+| `openai-done-p` | `(openai-done-p state)` | `pure` | Return `t` once the `[DONE]` sentinel has been processed. |
+| `openai-finish-reason` | `(openai-finish-reason state)` | `pure` | Return the last non-empty `choices[0].finish_reason` string, or `""`. |
+| `accumulate-openai-event` | `(accumulate-openai-event state data-str)` | `pure` | Pure incremental state fold over one OpenAI SSE `data:` payload, returning `(cons t (list next-state delta-str))` or `(cons nil err-msg)`. Handles `[DONE]`, in-stream `{"error": ...}`, malformed JSON, immediate content deltas, and sparse/split `tool_calls`. |
+| `parse-openai-stream` | `(parse-openai-stream raw-sse)` | `pure` | Full-stream helper over `parse-events` + `accumulate-openai-event`, returning `(cons t (list content tool-calls))` or `(cons nil err-msg)`, rejecting premature streams missing `[DONE]`. |
+
+### `exp.jsonrpc` (`lib/exp/jsonrpc.aln`)
+
+Pure, strict JSON-RPC 2.0 frame parser, validator, and single-line encoder (`--caps none` compatible, depends on `exp.json`).
+
+| Function | Signature | Cap | Description |
+|---|---|---|---|
+| `err-parse` | `(err-parse)` | `pure` | Returns JSON-RPC 2.0 Parse error code `-32700`. |
+| `err-invalid-request` | `(err-invalid-request)` | `pure` | Returns JSON-RPC 2.0 Invalid Request error code `-32600`. |
+| `err-method-not-found` | `(err-method-not-found)` | `pure` | Returns JSON-RPC 2.0 Method not found error code `-32601`. |
+| `err-invalid-params` | `(err-invalid-params)` | `pure` | Returns JSON-RPC 2.0 Invalid params error code `-32602`. |
+| `err-internal` | `(err-internal)` | `pure` | Returns JSON-RPC 2.0 Internal error code `-32603`. |
+| `valid-id-p` | `(valid-id-p v)` | `pure` | Predicate accepting only fixnum integers, strings, `nil`, or `'json-null` (rejects floats, booleans, arrays, lists, maps, and out-of-range BigInts). |
+| `parse-frame` | `(parse-frame line)` | `pure` | Parse and strictly validate one JSON-RPC 2.0 frame into `(cons t frame-map)` (`'request`, `'notification`, or `'response`) or `(cons nil (map "code" ... "message" ... "id" safe-id))` (`-32700` / `-32600`). |
+| `encode-request` | `(encode-request id method params)` | `pure` | Encode a single-line JSON-RPC 2.0 request frame (omits `"params"` when `nil` or `'json-null`). |
+| `encode-notification` | `(encode-notification method params)` | `pure` | Encode a single-line JSON-RPC 2.0 notification frame with no `"id"` field. |
+| `encode-result` | `(encode-result id result)` | `pure` | Encode a single-line JSON-RPC 2.0 success response frame. |
+| `encode-error` | `(encode-error id code message)` | `pure` | Encode a single-line JSON-RPC 2.0 error response frame, coercing any invalid `id` to `null`. |
+| `encode-error-data` | `(encode-error-data id code message data)` | `pure` | Encode a single-line JSON-RPC 2.0 error response frame with an additional `"data"` payload. |
 
 

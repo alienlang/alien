@@ -100,6 +100,22 @@ run_test "exp_fs_safe -O1 GC64K stress" \
 run_test "exp_fs_safe -O2 GC64K stress" \
   "$ALIEN" -O2 --gc-size 65536 --lib-dir lib --file tests/exp_fs_safe_test.aln --run main
 
+# 10. exp.sse & exp.jsonrpc functional & adversarial test suite under -O1 and --caps none
+run_test "exp_sse_jsonrpc -O1 --caps none" \
+  "$ALIEN" -O1 --caps none --lib-dir lib --file tests/exp_sse_jsonrpc_test.aln --run main
+
+# 11. exp.sse & exp.jsonrpc functional & adversarial test suite under -O2 and --caps none
+run_test "exp_sse_jsonrpc -O2 --caps none" \
+  "$ALIEN" -O2 --caps none --lib-dir lib --file tests/exp_sse_jsonrpc_test.aln --run main
+
+# 12. exp.sse & exp.jsonrpc GC64K stress under -O1 and --caps none
+run_test "exp_sse_jsonrpc -O1 GC64K stress" \
+  "$ALIEN" -O1 --caps none --gc-size 65536 --lib-dir lib --file tests/exp_sse_jsonrpc_test.aln --run main
+
+# 13. exp.sse & exp.jsonrpc GC64K stress under -O2 and --caps none
+run_test "exp_sse_jsonrpc -O2 GC64K stress" \
+  "$ALIEN" -O2 --caps none --gc-size 65536 --lib-dir lib --file tests/exp_sse_jsonrpc_test.aln --run main
+
 echo ""
 echo "=== Test Summary: $pass_cnt passed, $fail failed ==="
 if [ "$fail" -eq 0 ]; then
