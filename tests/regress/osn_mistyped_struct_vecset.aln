@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k
+;; Regression: mistyped struct vec-set widens to vec (kind=13) and is rejected statically in -O1 and -O2.
+(struct Acct (bal i64) (own str))
+
+(def bad ((a Acct)) -> i64
+  (let ((b (vec-set a 1 "bogus")))
+    (acct-bal b)))
+
+(def main () (bad (make-acct 1 "hi")))

@@ -929,14 +929,14 @@ def xa_std_f64_scan_digits(s, i, n):
         else:
             return i
 
-# Parses an unsigned exponent, saturating past 10^6 to avoid huge BigInt exponents while preserving overflow/underflow.
+# Parses an unsigned exponent, saturating past 10^14 to avoid huge BigInt exponents while preserving overflow/underflow.
 def xa_std_f64_exp_val(s, i, n, acc):
     if (i >= n):
         return acc
     else:
         c = al_at(s, i)
         if ((c >= 48) and (c <= 57)):
-            return xa_std_f64_exp_val(s, (i + 1), n, (acc if (acc > 1000000) else ((acc * 10) + (c - 48))))
+            return xa_std_f64_exp_val(s, (i + 1), n, (acc if (acc > 100000000000000) else ((acc * 10) + (c - 48))))
         else:
             return acc
 

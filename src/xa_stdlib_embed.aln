@@ -264,7 +264,7 @@
     (cons
       "pws s `+ i 1$ n$\n        i$$$$\n\n`defun xa-std-f64-scan-digits `s i n$\n  `if `>= i n$\n    i\n    `let ``c `char-code-at s i$$$\n      `if `and `>= c 48$ `<= c 57$$ `xa-std-f64-scan-digits s `+ i 1$ n$ i$$$$\n\n`defun xa-std-f64-exp-val `s i n acc$\n  `if `>= i n$\n    acc\n    `let ``c `char-code-at s i$$$\n")
     (cons
-      "      `if `and `>= c 48$ `<= c 57$$\n        `xa-std-f64-exp-val s `+ i 1$ n `if `> acc 1000000$ acc `+ `* acc 10$ `- c 48$$$$\n        acc$$$$\n\n`defun xa-std-f64-exp `s i n$\n  `if `and `< i n$ `or `equal `char-code-at s i$ 101$ `equal `char-code-at s i$ 69$$$\n    `let ``c `if `< `+ i 1$ n$ `char-code")
+      "      `if `and `>= c 48$ `<= c 57$$\n        `xa-std-f64-exp-val s `+ i 1$ n `if `> acc 100000000000000$ acc `+ `* acc 10$ `- c 48$$$$\n        acc$$$$\n\n`defun xa-std-f64-exp `s i n$\n  `if `and `< i n$ `or `equal `char-code-at s i$ 101$ `equal `char-code-at s i$ 69$$$\n    `let ``c `if `< `+ i 1$ n$ `char-code")
     (cons
       "-at s `+ i 1$$ 0$$$\n      `if `equal c 45$\n        `- 0 `xa-std-f64-exp-val s `+ i 2$ n 0$$\n        `if `equal c 43$\n          `xa-std-f64-exp-val s `+ i 2$ n 0$\n          `xa-std-f64-exp-val s `+ i 1$ n 0$$$$\n    0$$\n\n`defun xa-std-f64-lead0 `s i n$\n  `if `and `< i n$ `equal `char-code-at s i$ 48$$")
     (cons

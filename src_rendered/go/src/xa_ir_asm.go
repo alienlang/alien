@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 481 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 482 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1095,9 +1095,14 @@ func xaSysSlotRbpuse() any {
 	return 21
 }
 
-// Expected tuple length (22) of the Alien-S compile state vector, verified by selftest.
-func xaSysStateSize() any {
+// Named index (22) recording an explicit (caller-frame lo hi) window for frameless rbp stores.
+func xaSysSlotCframe() any {
 	return 22
+}
+
+// Expected tuple length (23) of the Alien-S compile state vector, verified by selftest.
+func xaSysStateSize() any {
+	return 23
 }
 
 // Tail-recursively rebuild the Alien-S compile state list with one slot replaced.
@@ -1534,7 +1539,7 @@ func xaSysMemrole(mn any) any {
 }
 
 // index of a register operand whose VALUE is copied into another register / pushed
-// Enforce Alien-S memory safety rules: forbid rsp stores/lea and out-of-window or indexed rbp accesses.
+// Enforce Alien-S memory safety rules: forbid rsp stores/lea, frameless rbp stores/lea (unless caller-frame bounded), and out-of-window or indexed rbp accesses.
 func xaSysMemErr(what any, mn any, args any, st any) any {
 	r := xaSysMemrole(mn)
 	if (r == nil) {
@@ -1547,6 +1552,17 @@ func xaSysMemErr(what any, mn any, args any, st any) any {
 			return alCat(what, ": stores through rsp are rejected (the return address lives there)")
 		} else if (alEqual(b, 4) && alEqual(k, "lea")) {
 			return alCat(what, ": lea of rsp is rejected (stack aliasing)")
+		} else if (alEqual(b, 5) && (nth(9, st) == nil) && (alEqual(k, "store") || alEqual(k, "lea"))) {
+			cf := nth(xaSysSlotCframe(), st)
+			if (cf == nil) {
+				return alCat(what, func() any { if alEqual(k, "lea") { return ": lea through rbp in a frameless routine is rejected (use prologue, frame-enter, or caller-frame)" }; return ": stores through rbp in a frameless routine are rejected (use prologue, frame-enter, or caller-frame)" }())
+			} else if (off == nil) {
+				return alCat(what, ": an indexed store with an rbp base in a frameless routine cannot be window-checked (rejected)")
+			} else if (!((off >= alHead(cf)) && (off <= alTail(cf)))) {
+				return alCat(what, func() any { if alEqual(k, "lea") { return ": rbp lea offset outside the declared caller-frame window" }; return ": rbp store offset outside the declared caller-frame window" }())
+			} else {
+				return nil
+			}
 		} else if (alEqual(b, 5) && alTruthy(nth(9, st)) && (off == nil)) {
 			return alCat(what, ": an indexed access with an rbp base inside a frame cannot be window-checked (rejected)")
 		} else if (alEqual(b, 5) && alTruthy(nth(9, st)) && (!((off <= nth(18, st)) && (off >= (0 - nth(14, st)))))) {
@@ -1583,13 +1599,13 @@ func xaSysCompareOpP(mn any) any {
 	return xaSysMemq(mn, []any{"cmp-ri", "cmp-rr", "test-ri", "test-rr"})
 }
 
-// STRUCTURAL rule: rsp (and rbp in a prologued routine) may appear as a register operand only as the destination,
-// as a memory base (the memory checks above then apply) or in a compare; every other read of it is rejected, so no
-// op can copy or combine it into another register (this covers imul-rri, mul/div, cmov, push, call-r, ...).
+// STRUCTURAL rule: rsp and rbp may appear as a register operand only as the destination,
+// as a memory base (the memory checks above then apply), in a compare, or (for frameless rbp) in push;
+// every other read is rejected so no op can copy or combine it into another register.
 func xaSysCopyScan(spec any, args any, i any, mn any, st any) any {
 	if (args == nil) {
 		return nil
-	} else if (alEqual(alSub(spec, i, (i + 1)), "r") && (alEqual(alHead(args), 4) || (alEqual(alHead(args), 5) && alTruthy(nth(9, st)))) && (!(alEqual(i, xaSysDestIdx(mn)))) && (!(alTruthy(xaSysMemrole(mn)) && alEqual(i, nth(0, xaSysMemrole(mn))))) && (!alTruthy(xaSysCompareOpP(mn)))) {
+	} else if (alEqual(alSub(spec, i, (i + 1)), "r") && (alEqual(alHead(args), 4) || (alEqual(alHead(args), 5) && (alTruthy(nth(9, st)) || (!(alEqual(mn, "push")))))) && (!(alEqual(i, xaSysDestIdx(mn)))) && (!(alTruthy(xaSysMemrole(mn)) && alEqual(i, nth(0, xaSysMemrole(mn))))) && (!alTruthy(xaSysCompareOpP(mn)))) {
 		return true
 	} else {
 		return xaSysCopyScan(spec, alTail(args), (i + 1), mn, st)
@@ -2205,6 +2221,8 @@ func xaSysHPrologue(f any, st any) any {
 		return xaSysErr(st, "prologue: a jump, call or address-of a local label before the prologue could skip it")
 	} else if (!(xaSysClobberBad(nth(4, st), st) == nil)) {
 		return xaSysErr(st, "prologue: the frameless prefix writes a callee-saved register without (clobbers ...) (the prologue would save the modified value)")
+	} else if (!(nth(xaSysSlotCframe(), st) == nil)) {
+		return xaSysErr(st, "prologue: incompatible with (caller-frame ...)")
 	} else if alTruthy(nth(xaSysSlotRbpuse(), st)) {
 		return xaSysErr(st, "prologue: the frameless prefix addresses memory through rbp (the caller's frame; unchecked)")
 	} else if ((n < 3) || (n > 4096)) {
@@ -2224,6 +2242,8 @@ func xaSysHFrameEnter(f any, st any) any {
 		return xaSysErr(st, "frame-enter: expected (frame-enter <bytes>)")
 	} else if (!(alEqual(xaListLen(nth(0, st)), 1))) {
 		return xaSysErr(st, "frame-enter must be the first statement (and appear once)")
+	} else if (!(nth(xaSysSlotCframe(), st) == nil)) {
+		return xaSysErr(st, "frame-enter: incompatible with (caller-frame ...)")
 	} else if ((n < 8) || (n > 1048576) || (!(alEqual(alMod(n, 8), 0)))) {
 		return xaSysErr(st, "frame-enter: bytes must be a multiple of 8 in 8..1048576")
 	} else {
@@ -2776,6 +2796,22 @@ func xaSysAttrs(fs any, st any) any {
 		} else {
 			return xaSysAttrs(alTail(fs), xaSysStSet(st, 11, xaSysRevapp(rs, nth(11, st))))
 		}
+	} else if alEqual(h, "caller-frame") {
+		if (!(alEqual(xaListLen(alHead(fs)), 3))) {
+			return alCons("caller-frame: expected (caller-frame <lo> <hi>)", nil)
+		} else {
+			lo := nth(1, alHead(fs))
+			hi := nth(2, alHead(fs))
+			if (!(alTruthy(xaSysIntP(lo)) && alTruthy(xaSysIntP(hi)))) {
+				return alCons("caller-frame: expected (caller-frame <lo> <hi>)", nil)
+			} else if ((lo < -1048576) || (hi > -40) || (lo > hi)) {
+				return alCons("caller-frame: window must satisfy -1048576 <= lo <= hi <= -40", nil)
+			} else if (!(nth(xaSysSlotCframe(), st) == nil)) {
+				return alCons("caller-frame: duplicate declaration", nil)
+			} else {
+				return xaSysAttrs(alTail(fs), xaSysStSet(st, xaSysSlotCframe(), alCons(lo, hi)))
+			}
+		}
 	} else {
 		return []any{st, fs}
 	}
@@ -2843,7 +2879,7 @@ func xaSysNameBadP(nm any) any {
 // (xa-sys-compile name params forms) -> ("ok" steps) | ("err" message)
 // the initial compile state; its length must equal xa-sys-state-size (asserted by the selftest)
 func xaSysSt0(nameOp any, env any) any {
-	return []any{nil, 0, nil, func() any { if stringp(env) { return nil }; return env }(), nil, nil, nil, nil, nil, nil, nameOp, nil, nil, nil, nil, 0, true, 0, nil, nil, nil, nil}
+	return []any{nil, 0, nil, func() any { if stringp(env) { return nil }; return env }(), nil, nil, nil, nil, nil, nil, nameOp, nil, nil, nil, nil, 0, true, 0, nil, nil, nil, nil, nil}
 }
 
 // Compile and lint one Alien-S routine into ("ok" steps) or ("err" message) without touching accumulators.

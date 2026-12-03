@@ -3132,8 +3132,8 @@
       (attrs noguard noreturn)
       (call-void "rt_write_cstr" 2 (data "rt_d_err_pfx"))
       (call-void "rt_write_cstr" 2 msg)
-      (if (== (call "rt_print_backtrace") 0)
-        (call-void "rt_fatal_nl" msg))
+      (call-void "rt_fatal_nl" msg)
+      (call-void "rt_print_backtrace")
       (sys-void exit_group 1)
       (ret))
 
@@ -5812,7 +5812,7 @@
                         "rt_arena_stack" "rt_rem_head"
                         "rt_cli_argc" "rt_cli_argv" "rt_cli_envp" "rt_main_stk_limit"
                         "rt_const_frozen" "rt_perm_lock" "rt_perm_ptr" "rt_perm_end"
-                        "rt_sym_lock" "rt_sym_buckets" "rt_semi_size" "rt_multicore_active"
+                        "rt_sym_lock" "rt_sym_buckets" "rt_semi_size" "rt_multicore_active" "rt_weak_swept"
                         "rt_node_id" "rt_next_local_id" "rt_actor_lock" "rt_actor_buckets"
                         "rt_mon_fl_lock" "rt_mon_freelist" "rt_msg_slab_lock"
                         "rt_msg_slab_head" "rt_msg_slab_cnt" "rt_dead_thr_lock"
