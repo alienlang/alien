@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 864 fns, 0 structs | 133 effectful]
+// [Alien pure view (go) | 867 fns, 0 structs | 133 effectful]
 // effects: sys-exec=2, xa-jit-call=2, io=8
 package alien
 
@@ -2321,108 +2321,157 @@ func xaInitPreinternQuotes(quos any, slot any, maxs any, totw any, wacc any, mod
 	}
 }
 
-// Emit a pre-interned string literal load into register `reg` directly onto a reverse IR accumulator.
+// Emit a pre-interned string literal load into register `reg` as pre-normalized numeric IR onto a reverse accumulator.
 func xaInitEmitStrBuf(s any, reg any, qenv any, acc any) any {
 	if (alLen(s) == 0) {
-		return xaAsm(acc, movRrip(reg, "rt_val_empty_str"))
+		return alCons([]any{16, reg, "rt_val_empty_str"}, acc)
 	} else {
-		lbl := xaInitQenvLbl("xstr_", xaSbGetVal(s, alAt(qenv, 1)), alAt(qenv, 3))
-		return xaAsm(acc, leaRip(reg, lbl), addRi(reg, 2))
+		lbl := xaInitQenvLbl("xstr_", alGet(alAt(qenv, 1), s), alAt(qenv, 3))
+		return alCons([]any{11, reg, 2}, alCons([]any{15, reg, lbl}, acc))
 	}
 }
 
-// Emit a quoted map literal onto a reverse IR accumulator without touching `mod` or `fnctx`.
-func xaInitEmitQmapBuf(pairs any, slot any, qenv any, acc any) any {
-	a1 := xaInitEmitQvalBuf(pairs, slot, qenv, acc)
-	return xaAsm(a1, movRr(7, 0), call("rt_b_map_from_pairs"))
+// Test whether a quoted datum can load directly into any GPR without runtime calls, GC, or clobbering rax/rsi.
+func xaInitQvalAtomP(qv any) any {
+	return ((qv == nil) || (numberp(qv) && (!f64p(qv))) || stringp(qv) || symbolp(qv))
 }
 
-// Emit quoted vector elements into descending stack slots directly onto a reverse IR accumulator.
+// Emit a quoted map literal into rax as pre-normalized numeric IR onto a reverse accumulator.
+func xaInitEmitQmapBuf(pairs any, slot any, qenv any, acc any) any {
+	a1 := xaInitEmitQvalDst(pairs, 7, slot, qenv, acc)
+	return alCons([]any{9, "rt_b_map_from_pairs"}, a1)
+}
+
+// Emit quoted vector elements into descending stack slots as pre-normalized numeric IR onto a reverse accumulator.
 func xaInitEmitQvecLoopBuf(elems any, sl any, slot1 any, qenv any, acc any) any {
 	if (elems == nil) {
 		return acc
 	} else {
-		a1 := xaInitEmitQvalBuf(alHead(elems), slot1, qenv, acc)
-		a2 := xaAsm(a1, movMr(5, xaSlotOff(sl), 0))
-		return xaInitEmitQvecLoopBuf(alTail(elems), alWrap((sl - 1)), slot1, qenv, a2)
+		__th_1 := acc
+		__th_2 := xaInitEmitQvalDst(alHead(elems), 0, slot1, qenv, __th_1)
+		__th_3 := alCons([]any{3, 5, xaSlotOff(sl), 0}, __th_2)
+		return xaInitEmitQvecLoopBuf(alTail(elems), alWrap((sl - 1)), slot1, qenv, __th_3)
 	}
 }
 
-// Emit a quoted vector literal `#(...)` directly onto a reverse IR accumulator.
+// Emit a quoted vector literal `#(...)` into rax as pre-normalized numeric IR onto a reverse accumulator.
 func xaInitEmitQvecBuf(elems any, slot any, qenv any, acc any) any {
 	n := xaListLen(elems)
 	if (n == 0) {
-		return xaAsm(acc, movRi(7, 0), movRi(6, 0), call("rt_b_vec"))
+		return alCons([]any{9, "rt_b_vec"}, alCons([]any{4, 6, 0}, alCons([]any{4, 7, 0}, acc)))
 	} else {
 		slot1 := alWrap((slot + n))
 		topsl := alWrap((slot1 - 1))
 		a1 := xaInitEmitQvecLoopBuf(elems, topsl, slot1, qenv, acc)
-		return xaAsm(a1, movRi(7, n), leaRm(6, 5, xaSlotOff(topsl)), call("rt_b_vec"))
+		return alCons([]any{9, "rt_b_vec"}, alCons([]any{14, 6, 5, xaSlotOff(topsl)}, alCons([]any{4, 7, n}, a1)))
 	}
 }
 
-// Emit a quoted list's right-to-left `rt_b_cons` loop directly onto a reverse IR accumulator.
+// Emit a quoted list's right-to-left `rt_b_cons` loop directly as pre-normalized numeric IR, keeping atom-car
+// steps in registers (`mov rsi, rax`) and spilling to GC-rooted `[rbp+toff]` only before compound-car calls.
 func xaInitEmitQlistConsBuf(revs any, toff any, slot1 any, qenv any, acc any) any {
 	if (revs == nil) {
 		return acc
 	} else {
-		a1 := xaInitEmitQvalBuf(alHead(revs), slot1, qenv, acc)
-		a2 := xaAsm(a1, movRr(7, 0), movRm(6, 5, toff), call("rt_b_cons"))
-		if (alTail(revs) == nil) {
-			return a2
+		el := alHead(revs)
+		if alTruthy(xaInitQvalAtomP(el)) {
+			__th_1 := acc
+			__th_2 := alCons([]any{1, 6, 0}, __th_1)
+			__th_3 := xaInitEmitQvalDst(el, 7, slot1, qenv, __th_2)
+			__th_4 := alCons([]any{9, "rt_b_cons"}, __th_3)
+			return xaInitEmitQlistConsBuf(alTail(revs), toff, slot1, qenv, __th_4)
 		} else {
-			return xaInitEmitQlistConsBuf(alTail(revs), toff, slot1, qenv, xaAsm(a2, movMr(5, toff, 0)))
+			a1 := alCons([]any{3, 5, toff, 0}, acc)
+			a2 := xaInitEmitQvalDst(el, 7, slot1, qenv, a1)
+			a3 := alCons([]any{9, "rt_b_cons"}, alCons([]any{2, 6, 5, toff}, a2))
+			return xaInitEmitQlistConsBuf(alTail(revs), toff, slot1, qenv, a3)
 		}
 	}
 }
 
-// Emit a quoted list spine directly onto a reverse IR accumulator without `xa-cmod` or `xa-fnctx` allocations.
+// Emit a quoted list spine into rax as pre-normalized numeric IR without `xa-cmod` or `xa-fnctx` allocations.
 func xaInitEmitQlistBuf(qv any, slot any, qenv any, acc any) any {
 	sp := xaQpairSplit(qv, nil)
 	revs := alHead(sp)
 	tail := alTail(sp)
 	toff := xaSlotOff(slot)
 	slot1 := alWrap((slot + 1))
-	a1 := xaInitEmitQvalBuf(tail, slot1, qenv, acc)
-	a2 := xaAsm(a1, movMr(5, toff, 0))
-	return xaInitEmitQlistConsBuf(revs, toff, slot1, qenv, a2)
+	el0 := alHead(revs)
+	if alTruthy(xaInitQvalAtomP(el0)) {
+		__th_1 := acc
+		__th_2 := xaInitEmitQvalDst(tail, 6, slot1, qenv, __th_1)
+		__th_3 := xaInitEmitQvalDst(el0, 7, slot1, qenv, __th_2)
+		__th_4 := alCons([]any{9, "rt_b_cons"}, __th_3)
+		return xaInitEmitQlistConsBuf(alTail(revs), toff, slot1, qenv, __th_4)
+	} else {
+		a1 := xaInitEmitQvalDst(tail, 0, slot1, qenv, acc)
+		a2 := alCons([]any{3, 5, toff, 0}, a1)
+		a3 := xaInitEmitQvalDst(el0, 7, slot1, qenv, a2)
+		a4 := alCons([]any{9, "rt_b_cons"}, alCons([]any{2, 6, 5, toff}, a3))
+		return xaInitEmitQlistConsBuf(alTail(revs), toff, slot1, qenv, a4)
+	}
+}
+
+// Emit pre-normalized numeric IR materializing a pre-interned quoted datum into GPR `dst` (0=rax, 6=rsi, 7=rdi).
+func xaInitEmitQvalDst(qv any, dst any, slot any, qenv any, acc any) any {
+	if (qv == nil) {
+		return alCons([]any{4, dst, 7}, acc)
+	} else if (numberp(qv) && (!f64p(qv))) {
+		if alTruthy(xaFixnumFits(qv)) {
+			return alCons([]any{4, dst, (qv * 8)}, acc)
+		} else {
+			lbl := xaInitQenvLbl("xbig_", alGet(alAt(qenv, 2), alStr(qv)), alAt(qenv, 3))
+			return alCons([]any{16, dst, lbl}, acc)
+		}
+	} else if stringp(qv) {
+		return xaInitEmitStrBuf(qv, dst, qenv, acc)
+	} else if symbolp(qv) {
+		low := stringDowncase(alStr(qv))
+		if alEqual(low, "t") {
+			return alCons([]any{16, dst, "rt_val_t"}, acc)
+		} else {
+			lbl := xaInitQenvLbl("xsym_", alGet(alAt(qenv, 0), low), alAt(qenv, 3))
+			return alCons([]any{16, dst, lbl}, acc)
+		}
+	} else if f64p(qv) {
+		a1 := alCons([]any{9, "rt_b_f64"}, xaInitEmitStrBuf(f64ToStr(qv), 7, qenv, acc))
+		if (dst == 0) {
+			return a1
+		} else {
+			return alCons([]any{1, dst, 0}, a1)
+		}
+	} else if (pairp(qv) == nil) {
+		panic(alCat("Unsupported quoted literal value: ", formatSexp(qv)))
+	} else if (symbolp(alHead(qv)) && alEqual(alStr(alHead(qv)), "__xa_vec_lit")) {
+		a1 := xaInitEmitQvecBuf(alTail(qv), slot, qenv, acc)
+		if (dst == 0) {
+			return a1
+		} else {
+			return alCons([]any{1, dst, 0}, a1)
+		}
+	} else if (symbolp(alHead(qv)) && alEqual(alStr(alHead(qv)), "__xa_map_lit")) {
+		a1 := xaInitEmitQmapBuf(alTail(qv), slot, qenv, acc)
+		if (dst == 0) {
+			return a1
+		} else {
+			return alCons([]any{1, dst, 0}, a1)
+		}
+	} else {
+		a1 := xaInitEmitQlistBuf(qv, slot, qenv, acc)
+		if (dst == 0) {
+			return a1
+		} else {
+			return alCons([]any{1, dst, 0}, a1)
+		}
+	}
 }
 
 // Emit IR materializing a pre-interned quoted datum into `rax` directly onto a reverse IR accumulator.
 func xaInitEmitQvalBuf(qv any, slot any, qenv any, acc any) any {
-	if (qv == nil) {
-		return xaAsm(acc, movRi(0, 7))
-	} else if numberp(qv) {
-		if alTruthy(xaFixnumFits(qv)) {
-			return xaAsm(acc, movRi(0, (qv * 8)))
-		} else {
-			lbl := xaInitQenvLbl("xbig_", xaSbGetVal(alStr(qv), alAt(qenv, 2)), alAt(qenv, 3))
-			return xaAsm(acc, movRrip(0, lbl))
-		}
-	} else if stringp(qv) {
-		return xaInitEmitStrBuf(qv, 0, qenv, acc)
-	} else if symbolp(qv) {
-		low := stringDowncase(alStr(qv))
-		if alEqual(low, "t") {
-			return xaAsm(acc, movRrip(0, "rt_val_t"))
-		} else {
-			lbl := xaInitQenvLbl("xsym_", xaSbGetVal(low, alAt(qenv, 0)), alAt(qenv, 3))
-			return xaAsm(acc, movRrip(0, lbl))
-		}
-	} else if f64p(qv) {
-		return xaAsm(xaInitEmitStrBuf(f64ToStr(qv), 7, qenv, acc), call("rt_b_f64"))
-	} else if (pairp(qv) == nil) {
-		panic(alCat("Unsupported quoted literal value: ", formatSexp(qv)))
-	} else if (symbolp(alHead(qv)) && alEqual(alStr(alHead(qv)), "__xa_vec_lit")) {
-		return xaInitEmitQvecBuf(alTail(qv), slot, qenv, acc)
-	} else if (symbolp(alHead(qv)) && alEqual(alStr(alHead(qv)), "__xa_map_lit")) {
-		return xaInitEmitQmapBuf(alTail(qv), slot, qenv, acc)
-	} else {
-		return xaInitEmitQlistBuf(qv, slot, qenv, acc)
-	}
+	return xaInitEmitQvalDst(qv, 0, slot, qenv, acc)
 }
 
-// Stream-compile a slice of quotes one quote at a time (emit -> peephole -> assemble) into a local assembler state.
+// Stream-compile a slice of quotes one quote at a time directly from pre-normalized label-free IR into `csst`.
 func xaInitParQuotesLoop(quos any, slot any, o2p any, qenv any, csst any) any {
 	if (quos == nil) {
 		return csst
@@ -2431,11 +2480,10 @@ func xaInitParQuotesLoop(quos any, slot any, o2p any, qenv any, csst any) any {
 		qid := alHead(ent)
 		qv := alTail(ent)
 		qlbl := xaInitQenvLbl("xq_", qid, alAt(qenv, 3))
-		a1 := xaInitEmitQvalBuf(qv, slot, qenv, nil)
-		a2 := xaAsm(a1, movRipr(qlbl, 0))
+		a1 := xaInitEmitQvalDst(qv, 0, slot, qenv, nil)
+		a2 := alCons([]any{17, qlbl, 0}, a1)
 		ir := reverse(a2)
-		opt := func() any { if alTruthy(o2p) { return xaPeepholeO2(ir) }; return xaPeephole(ir) }()
-		nsst := xaStreamAddFnIr(opt, 0, csst)
+		nsst := xaStreamAddFnIrNorm(ir, alHead(csst), 0, nth(1, csst), nth(2, csst))
 		return xaInitParQuotesLoop(alTail(quos), slot, o2p, qenv, nsst)
 	}
 }
@@ -12795,6 +12843,11 @@ func xaAirM4bDataBclos(refs any, tbl any, acc any) any {
 	}
 }
 
+// Emit a labeled zero-initialized byte block of size `n` in M4b `.data`.
+func xaAirM4bDataZ(lbl any, n any, acc any) any {
+	return xaAsm(acc, label(lbl), zeroBytes(n))
+}
+
 // Emit all mutable runtime global scalars, spinlocks, actor/pool/networking state, and CLI option slots for M4b.
 func xaAirM4bRtDataScalars(acc any) any {
 	__th_1 := acc
@@ -12820,8 +12873,8 @@ func xaAirM4bRtDataScalars(acc any) any {
 	__th_21 := xaRtDataQ("rt_msg_slab_head", 0, __th_20)
 	__th_22 := xaRtDataQ("rt_msg_slab_cnt", 0, __th_21)
 	__th_23 := xaRtDataQ("rt_xf_blk_lock", 0, __th_22)
-	__th_24 := xaRtDataQ("rt_xf_blk_head", 0, __th_23)
-	__th_25 := xaRtDataQ("rt_xf_blk_cnt", 0, __th_24)
+	__th_24 := xaAirM4bDataZ("rt_xf_blk_head", 40, __th_23)
+	__th_25 := xaAirM4bDataZ("rt_xf_blk_cnt", 40, __th_24)
 	__th_26 := xaRtDataQ("rt_dead_thr_lock", 0, __th_25)
 	__th_27 := xaRtDataQ("rt_dead_thr_head", 0, __th_26)
 	__th_28 := xaRtDataQ("rt_pool_lock", 0, __th_27)

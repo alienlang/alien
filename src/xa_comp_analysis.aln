@@ -2076,14 +2076,26 @@
            (nacc (list 'if (list '__xa_contract_nonnegative (car revs) 0) acc (list '__xa_contract_fail msg))))
       (xa-wrap-decreases-loop (cdr revs) fname nacc))))
 
-;; Lowers `requires`/`decreases`/`ensures` clauses into nested runtime checks, binding `result` for postconditions.
-(def xa-wrap-contracts (fname reqs enss decs body)
+;; Generates `(result __xa_cr1 ... __xa_cr<N-1>)` binder names for multi-value `ensures` contract checks.
+(def xa-contract-result-names (n idx acc)
+  (if (fx>= idx n)
+    (reverse acc)
+    (xa-contract-result-names n (fx+ idx 1)
+      (cons (if (fx= idx 0) 'result (sym (cat "__xa_cr" (str idx)))) acc))))
+
+;; Lowers `requires`/`decreases`/`ensures` clauses into nested runtime checks, preserving all `retcnt` return values.
+(def xa-wrap-contracts-mv (fname reqs enss decs body retcnt)
   (let* ((body1
            (if (null enss)
              body
              (let* ((bexpr (if (null (cdr body)) (car body) (cons 'let (cons nil body))))
-                    (checks (xa-wrap-ensures-loop (reverse enss) fname 'result)))
-               (list (list 'let (list (list 'result bexpr)) checks)))))
+                    (ncap (if (fx> retcnt 8) 8 retcnt))
+                    (results (if (fx<= ncap 1) nil (xa-contract-result-names ncap 0 nil)))
+                    (ret-expr (if (fx<= ncap 1) 'result (cons 'values results)))
+                    (checks (xa-wrap-ensures-loop (reverse enss) fname ret-expr)))
+               (if (fx<= ncap 1)
+                 (list (list 'let (list (list 'result bexpr)) checks))
+                 (list (list 'mv-let results bexpr checks))))))
          (body2 (if (null decs)
                   body1
                   (let ((inner1 (if (null (cdr body1)) (car body1) (cons 'let (cons nil body1)))))
@@ -2092,6 +2104,10 @@
       body2
       (let ((inner2 (if (null (cdr body2)) (car body2) (cons 'let (cons nil body2)))))
         (list (xa-wrap-requires-loop (reverse reqs) fname inner2))))))
+
+;; Lowers `requires`/`decreases`/`ensures` clauses into nested runtime checks, binding `result` for postconditions.
+(def xa-wrap-contracts (fname reqs enss decs body)
+  (xa-wrap-contracts-mv fname reqs enss decs body 1))
 
 ;; Checks whether any typed parameter default expression contains macro/sugar forms needing expansion.
 (def xa-mac-params-need-p (ps)
@@ -10381,8 +10397,9 @@
 ;; Walks already-expanded top-level forms to register functions, exports, and top-level expressions in `xa-cmod`.
 (def xa-scan-top-raw (forms mod)
   (if (null forms)
-    (let ((v (cdr (cdr (cdr mod)))))
-      (xa-cmod-with-v mod (put (put (put v 1 (reverse (at v 1))) 4 (reverse (at v 4))) 16 (reverse (at v 16)))))
+    (let* ((v (cdr (cdr (cdr mod))))
+           (mod1 (xa-cmod-with-v mod (put (put (put v 1 (reverse (at v 1))) 4 (reverse (at v 4))) 16 (reverse (at v 16))))))
+      (xa-scan-finish-pending-contracts mod1))
     (let* ((f (car forms))
            (rem (cdr forms)))
       (cond
@@ -10525,13 +10542,82 @@
 ;; Records a function's declared `values` return arity in `cflags` slot 5 for multi-value codegen and checks.
 (def xa-scan-record-declared-retcnt (fname hasret rawret mod)
   (let* ((cf (xa-cmod-cflags mod))
-         (declared (xa-nth-safe 5 cf)))
+         (declared (xa-nth-safe 5 cf))
+         (pend (xa-nth-safe 7 cf)))
     (if (and (null hasret) (not (xa-sb-has-p fname declared)))
       mod
       (let* ((arity (if hasret (xa-air-l-ret-count-from-type rawret) nil))
-             (updated (xa-sb-put fname arity declared)))
+             (updated (xa-sb-put fname arity declared))
+             (ncf (if (null pend)
+                    (list (nth 0 cf) (nth 1 cf) (nth 2 cf) (nth 3 cf) nil updated (xa-nth-safe 6 cf))
+                    (list (nth 0 cf) (nth 1 cf) (nth 2 cf) (nth 3 cf) nil updated (xa-nth-safe 6 cf) pend))))
+        (xa-cmod-set-cflags mod ncf)))))
+
+;; Records or clears a deferred multi-value `ensures` contract spec in `cflags` slot 7 until all module functions are scanned.
+(def xa-scan-record-pending-contract (fname spec mod)
+  (let* ((cf (xa-cmod-cflags mod))
+         (pend (xa-nth-safe 7 cf)))
+    (if (and (null spec) (or (null pend) (not (xa-sb-has-p fname pend))))
+      mod
+      (let ((updated (xa-sb-put fname spec pend)))
         (xa-cmod-set-cflags mod
-          (list (nth 0 cf) (nth 1 cf) (nth 2 cf) (nth 3 cf) nil updated (xa-nth-safe 6 cf)))))))
+          (list (nth 0 cf) (nth 1 cf) (nth 2 cf) (nth 3 cf)
+                (xa-nth-safe 4 cf) (xa-nth-safe 5 cf) (xa-nth-safe 6 cf) updated))))))
+
+;; Builds AIR return-arity definition records from scanned module functions for deferred multi-value contract wrapping.
+(def xa-contract-retcnt-defs (names funs declarations acc)
+  (if (null names)
+    acc
+    (let* ((name (car names))
+           (fn (xa-sb-get-val name funs))
+           (body (nth 3 fn))
+           (extern-p (null body))
+           (params (xa-param-names-list (nth 2 fn) nil))
+           (scalar-p (equal (xa-sb-get-val name declarations) 1))
+           (arity (if (and extern-p (not scalar-p)) -1 1))
+           (item (list name nil arity 0 body nil nil nil (or extern-p scalar-p) params)))
+      (xa-contract-retcnt-defs (cdr names) funs declarations (cons item acc)))))
+
+;; Wraps each deferred `ensures` function body using its converged return count so multi-value returns stay intact.
+(def xa-wrap-pending-contracts-loop (names pend counts declarations funs)
+  (if (null names)
+    funs
+    (let* ((fname (car names))
+           (spec (xa-sb-get-val fname pend)))
+      (if (null spec)
+        (xa-wrap-pending-contracts-loop (cdr names) pend counts declarations funs)
+        (let* ((frec (xa-sb-get-val fname funs))
+               (params (nth 2 frec))
+               (real-body (nth 3 frec))
+               (decl (xa-sb-get-val fname declarations))
+               (inf-rc (xa-air-l-retcnt-capacity
+                         (xa-air-l-infer-fn-retcnt real-body (xa-param-names-list params nil) counts)))
+               (retcnt (cond
+                         ((equal decl 1) 1)
+                         ((and (not (null decl)) (fx> decl inf-rc)) decl)
+                         (t inf-rc)))
+               (wbody (xa-wrap-contracts-mv fname (nth 0 spec) (nth 1 spec) (nth 2 spec) real-body retcnt))
+               (nfrec (list (nth 0 frec) (nth 1 frec) params wbody)))
+          (xa-wrap-pending-contracts-loop (cdr names) pend counts declarations (xa-sb-put fname nfrec funs)))))))
+
+;; Wraps deferred `ensures` contracts once all module functions and return declarations are scanned, clearing slot 7.
+(def xa-scan-finish-pending-contracts (mod)
+  (let* ((cf (xa-cmod-cflags mod))
+         (pend (xa-nth-safe 7 cf)))
+    (if (null pend)
+      mod
+      (let* ((funs (xa-cmod-xcmfuns mod))
+             (names (xa-cmod-xcmfunord mod))
+             (declarations (xa-nth-safe 5 cf))
+             (defs (xa-contract-retcnt-defs names funs declarations nil))
+             (seed (xa-air-l-fnsigs-to-retmap-defs defs (map)))
+             (counts (xa-air-l-retcnt-fp-loop defs seed (fx+ (xa-list-len defs) 2)))
+             (nfuns (xa-wrap-pending-contracts-loop names pend counts declarations funs))
+             (v (cdr (cdr (cdr mod))))
+             (mod1 (xa-cmod-with-v mod (put v 0 nfuns))))
+        (xa-cmod-set-cflags mod1
+          (list (nth 0 cf) (nth 1 cf) (nth 2 cf) (nth 3 cf)
+                (xa-nth-safe 4 cf) declarations (xa-nth-safe 6 cf)))))))
 
 ;; Scans a `defun`/`defun-local`: enforces sandbox redef bans, parses types/caps/contracts, wraps runtime
 ;; checks, strips function-level type params after recording them, and registers the plain `defun`.
@@ -10576,7 +10662,9 @@
          (decs (nth 2 cr))
          (real-body (nth 3 cr))
          (hascon (or (not (null reqs)) (not (null enss)) (not (null decs))))
-         (body (if (and (xa-cmod-contracts-p mod) hascon)
+         (decl-rc (if (car sig) (xa-air-l-ret-count-from-type rawret) nil))
+         (defer-ens (and (xa-cmod-contracts-p mod) (not (null enss)) (not (equal decl-rc 1))))
+         (body (if (and (xa-cmod-contracts-p mod) hascon (null defer-ens))
                  (xa-wrap-contracts fname reqs enss decs real-body)
                  real-body))
          (arity (xa-list-len params))
@@ -10586,7 +10674,8 @@
          (mod0g (xa-scan-record-fntparams fname fntparams mod0a))
          (mod0b (xa-scan-record-raw-fntype fname rawptypes rawret (car sig) mod0g))
          (mod0t (xa-scan-record-declared-retcnt fname (car sig) rawret mod0b))
-         (mod0 (xa-scan-record-fnmeta fname (cons (cdr pu) (car pu)) runiq cspec mod0t))
+         (mod0p (xa-scan-record-pending-contract fname (if defer-ens (list reqs enss decs) nil) mod0t))
+         (mod0 (xa-scan-record-fnmeta fname (cons (cdr pu) (car pu)) runiq cspec mod0p))
          (hit (xa-sb-get fname (xa-cmod-xcmfuns mod0))))
     (if (null (null hit))
       (xa-scan-defun-update fname (cdr hit) arity params body rem mod0)
@@ -16146,29 +16235,41 @@
                 (t
                  (xa-gtyp-chk-loop rem state (xa-gtyp-chk-ret expr env exp state dyn)))))))))))
 
+;; Precomputes per-function mutable-variable (`setq`) sets once for reuse across generic inference and checking.
+(def xa-gtyp-build-msets (names funs acc)
+  (if (null names)
+    acc
+    (let* ((fn (car names))
+           (frec (get funs fn))
+           (body (nth 3 frec)))
+      (if (null body)
+        (xa-gtyp-build-msets (cdr names) funs acc)
+        (let ((ms (xa-typ-scan-mset-loop body nil)))
+          (xa-gtyp-build-msets (cdr names) funs (if (null ms) acc (put acc fn ms))))))))
+
 ;; Runs one inter-procedural generic return-type inference pass over functions without explicit return annotations.
 ;; With a work budget `wlim` (Tier-1 sandbox) the work clock `w` carries over between functions; returns `(grtbl . w)`.
-(def xa-gtyp-infer-round (names funs ft2 st0 grtbl wlim w)
+(def xa-gtyp-infer-round (names funs ft2 st0 has-gen msets grtbl wlim w)
   (if (null names)
     (cons grtbl w)
     (let* ((fn (car names))
-           (frec (xa-sb-get-val fn funs))
+           (frec (get funs fn))
            (params (nth 2 frec))
            (body (nth 3 frec)))
       (if (null body)
-        (xa-gtyp-infer-round (cdr names) funs ft2 st0 grtbl wlim w)
-        (let* ((ghit (xa-sb-get-val (cat " ?gfn:" fn) st0))
+        (xa-gtyp-infer-round (cdr names) funs ft2 st0 has-gen msets grtbl wlim w)
+        (let* ((ghit (if has-gen (xa-sb-get-val (cat " ?gfn:" fn) st0) nil))
                (rawps (if (null ghit) nil (car ghit)))
                (rawret (if (null ghit) nil (cdr ghit))))
           (if (not (null rawret))
-            (xa-gtyp-infer-round (cdr names) funs ft2 st0 grtbl wlim w)
-            (let* ((fntps (xa-sb-get-val (cat " ?gfntp:" fn) st0))
-                   (sktmap (xa-gtyp-skolem-tmap fntps nil))
+            (xa-gtyp-infer-round (cdr names) funs ft2 st0 has-gen msets grtbl wlim w)
+            (let* ((fntps (if has-gen (xa-sb-get-val (cat " ?gfntp:" fn) st0) nil))
+                   (sktmap (if (null fntps) nil (xa-gtyp-skolem-tmap fntps nil)))
                    (fhit (xa-sb-get-val fn ft2))
                    (ptypes (if (null ghit)
                              (if (null fhit) nil (xa-gtyp-norm-list (car fhit) nil))
                              (xa-gtyp-raw-list rawps sktmap st0 nil)))
-                   (mset (xa-typ-scan-mset-loop body nil))
+                   (mset (get msets fn))
                    (env0 (xa-gtyp-env-bind-params params ptypes (cons nil nil)))
                    (state (list fn funs ft2 st0 mset grtbl t sktmap wlim))
                    (er (xa-gtyp-eval (xa-typ-last-expr body) env0 nil state (cons nil (if (null wlim) 1 w))))
@@ -16178,44 +16279,44 @@
                           "fn"
                           inf0)))
               (if (or (null inf) (equal inf "__err__"))
-                (xa-gtyp-infer-round (cdr names) funs ft2 st0 grtbl wlim w1)
-                (xa-gtyp-infer-round (cdr names) funs ft2 st0 (xa-sb-put fn inf grtbl) wlim w1)))))))))
+                (xa-gtyp-infer-round (cdr names) funs ft2 st0 has-gen msets grtbl wlim w1)
+                (xa-gtyp-infer-round (cdr names) funs ft2 st0 has-gen msets (xa-sb-put fn inf grtbl) wlim w1)))))))))
 
 ;; Runs generic bidirectional typechecking across every function in the module using inferred `grtbl` return types,
 ;; carrying the sandbox work clock `w` across functions when `wlim` is set; returns the final clock.
-(def xa-gtyp-chk-defuns (names funs ft2 st0 grtbl wlim w)
+(def xa-gtyp-chk-defuns (names funs ft2 st0 has-gen msets grtbl wlim w)
   (if (null names)
     w
     (let* ((fn (car names))
-           (frec (xa-sb-get-val fn funs))
+           (frec (get funs fn))
            (params (nth 2 frec))
            (body (nth 3 frec)))
       (if (null body)
-        (xa-gtyp-chk-defuns (cdr names) funs ft2 st0 grtbl wlim w)
-        (let* ((ghit (xa-sb-get-val (cat " ?gfn:" fn) st0))
+        (xa-gtyp-chk-defuns (cdr names) funs ft2 st0 has-gen msets grtbl wlim w)
+        (let* ((ghit (if has-gen (xa-sb-get-val (cat " ?gfn:" fn) st0) nil))
                (rawps (if (null ghit) nil (car ghit)))
                (rawret (if (null ghit) nil (cdr ghit)))
-               (fntps (xa-sb-get-val (cat " ?gfntp:" fn) st0))
-               (sktmap (xa-gtyp-skolem-tmap fntps nil))
+               (fntps (if has-gen (xa-sb-get-val (cat " ?gfntp:" fn) st0) nil))
+               (sktmap (if (null fntps) nil (xa-gtyp-skolem-tmap fntps nil)))
                (fhit (xa-sb-get-val fn ft2))
                (ptypes (if (null ghit)
                          (if (null fhit) nil (xa-gtyp-norm-list (car fhit) nil))
                          (xa-gtyp-raw-list rawps sktmap st0 nil)))
-               (ret0 (xa-gtyp-raw-eval rawret sktmap st0 nil))
+               (ret0 (if (null rawret) nil (xa-gtyp-raw-eval rawret sktmap st0 nil)))
                (rbase (if (null fhit) nil (xa-gtyp-norm-base (cdr fhit))))
                (ret
                  (cond
                    ((not (null rawret)) ret0)
-                   ((xa-typ-stypes-generic-p rbase st0) nil)
+                   ((and has-gen (xa-typ-stypes-generic-p rbase st0)) nil)
                    (t rbase)))
-               (mset (xa-typ-scan-mset-loop body nil))
+               (mset (get msets fn))
                (env0 (xa-gtyp-env-bind-params params ptypes (cons nil nil)))
                (state (list fn funs ft2 st0 mset grtbl nil sktmap wlim))
                (dyn (xa-gtyp-chk-loop (xa-gtyp-chk-push-seq body env0 ret nil) state (cons nil (if (null wlim) 1 w)))))
-          (xa-gtyp-chk-defuns (cdr names) funs ft2 st0 grtbl wlim (if (null wlim) w (cdr dyn))))))))
+          (xa-gtyp-chk-defuns (cdr names) funs ft2 st0 has-gen msets grtbl wlim (if (null wlim) w (cdr dyn))))))))
 
-;; Whole-module generic typechecking pass: runs two return-inference rounds then checks all functions and
-;; top-level forms.
+;; Whole-module generic typechecking pass: caches mutable sets once, runs two return-inference rounds, then checks
+;; all functions and top-level forms.
 (def xa-gtyp-check-mod (names funs tops ft2 st0)
   (xa-gtyp-check-mod-lim names funs tops ft2 st0 nil))
 
@@ -16223,11 +16324,13 @@
 ;; sub-expression type charges its size to one clock (`xa-gtyp-charge`), so reusing a near-limit inferred type
 ;; thousands of times fails fast instead of costing seconds.
 (def xa-gtyp-check-mod-lim (names funs tops ft2 st0 wlim)
-  (let* ((r1 (xa-gtyp-infer-round names funs ft2 st0 nil wlim 1))
+  (let* ((has-gen (xa-sb-has-p " ?has_gen" st0))
+         (msets (xa-gtyp-build-msets names funs (map)))
+         (r1 (xa-gtyp-infer-round names funs ft2 st0 has-gen msets nil wlim 1))
          (gr1 (car r1))
-         (r2 (if (null gr1) r1 (xa-gtyp-infer-round names funs ft2 st0 gr1 wlim (cdr r1))))
+         (r2 (if (null gr1) r1 (xa-gtyp-infer-round names funs ft2 st0 has-gen msets gr1 wlim (cdr r1))))
          (gr2 (car r2))
-         (w3 (xa-gtyp-chk-defuns names funs ft2 st0 gr2 wlim (cdr r2))))
+         (w3 (xa-gtyp-chk-defuns names funs ft2 st0 has-gen msets gr2 wlim (cdr r2))))
     (if (null tops)
       t
       (let* ((tmset (xa-typ-scan-mset-loop tops nil))

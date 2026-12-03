@@ -691,17 +691,27 @@
   (and (not (null st))
        (fx= (fxand (nth 2 st) 61440) 40960)))
 
+;; Probe sys-stat under xa-try, returning nil on I/O errors (e.g. EACCES, ELOOP) so runner checks print clean diagnostics.
+(def xar-try-stat ((path str)) -> any (!fs-ro !try)
+  (let ((r (xa-try (lambda () (sys-stat path)))))
+    (if (eq (at r 0) 'ok) (at r 1) nil)))
+
+;; Probe sys-lstat under xa-try, returning nil on I/O errors (e.g. EACCES, ELOOP) so symlink/path checks fail closed.
+(def xar-try-lstat ((path str)) -> any (!fs-ro !try)
+  (let ((r (xa-try (lambda () (sys-lstat path)))))
+    (if (eq (at r 0) 'ok) (at r 1) nil)))
+
 ;; Check via sys-stat that a path exists and is a regular file (S_IFREG).
-(def xar-regular-file-p ((path str)) -> bool !fs-ro
-  (xar-reg-stat-p (sys-stat path)))
+(def xar-regular-file-p ((path str)) -> bool (!fs-ro !try)
+  (xar-reg-stat-p (xar-try-stat path)))
 
 ;; Check via sys-stat that a path exists and is a directory.
-(def xar-dir-p ((path str)) -> bool !fs-ro
-  (xar-dir-stat-p (sys-stat path)))
+(def xar-dir-p ((path str)) -> bool (!fs-ro !try)
+  (xar-dir-stat-p (xar-try-stat path)))
 
 ;; Check via sys-stat that a non-directory path has at least one execute permission bit.
-(def xar-executable-p ((path str)) -> bool !fs-ro
-  (let ((st (sys-stat path)))
+(def xar-executable-p ((path str)) -> bool (!fs-ro !try)
+  (let ((st (xar-try-stat path)))
     (and (not (null st))
          (not (nth 3 st))
          (not (fx= (fxand (nth 2 st) 73) 0)))))
@@ -712,7 +722,7 @@
 
 ;; Check that path is an executable regular file, avoiding a fork when all exec bits (0111) are set on an exec-capable mount.
 (def xar-exec-ok-p ((path str) (mnts any)) -> bool (!fs-ro !exec !try)
-  (let ((st (sys-stat path)))
+  (let ((st (xar-try-stat path)))
     (cond
       ((not (xar-reg-stat-p st)) nil)
       ((fx= (fxand (nth 2 st) 73) 0) nil)
@@ -731,11 +741,11 @@
       nil)))
 
 ;; Iteratively resolve path segments from root '/', enforcing intermediate directory existence, trailing-slash directory semantics, and following symlinks up to 40 hops.
-(def xar-realpath-loop ((cur str) (segs xar-StrList) (hops i64) (want-dir bool)) -> any !fs-ro
+(def xar-realpath-loop ((cur str) (segs xar-StrList) (hops i64) (want-dir bool)) -> any (!fs-ro !try)
   (cond
     ((fx> hops 40) nil)
     ((null segs)
-     (if (and want-dir (not (xar-dir-stat-p (sys-lstat cur))))
+     (if (and want-dir (not (xar-dir-stat-p (xar-try-lstat cur))))
        nil
        cur))
     (t
@@ -745,12 +755,12 @@
          ((or (equal seg "") (equal seg "."))
           (xar-realpath-loop cur rem hops want-dir))
          ((equal seg "..")
-          (if (not (xar-dir-stat-p (sys-lstat cur)))
+          (if (not (xar-dir-stat-p (xar-try-lstat cur)))
             nil
             (xar-realpath-loop (xar-dirname cur) rem hops want-dir)))
          (t
           (let* ((next (xar-path-join cur seg))
-                 (st (sys-lstat next)))
+                 (st (xar-try-lstat next)))
             (cond
               ((xar-symlink-stat-p st)
                (let ((tgt (sys-readlink next)))
@@ -800,7 +810,7 @@
           phys)))))
 
 ;; Incrementally walk an absolute path's segments with a normalized prefix stack, lstat-checking every pushed component before any '..' can pop it.
-(def xar-walk-abs-symlink-stack ((segs xar-StrList) (stk xar-StrList)) -> any !fs-ro
+(def xar-walk-abs-symlink-stack ((segs xar-StrList) (stk xar-StrList)) -> any (!fs-ro !try)
   (if (null segs)
     nil
     (let ((seg (car segs))
@@ -812,13 +822,13 @@
          (xar-walk-abs-symlink-stack rem (if (null stk) nil (cdr stk))))
         (t
          (let* ((next (if (null stk) (cat "/" seg) (cat (car stk) "/" seg)))
-                (st (sys-lstat next)))
+                (st (xar-try-lstat next)))
            (if (xar-symlink-stat-p st)
              next
              (xar-walk-abs-symlink-stack rem (cons next stk)))))))))
 
 ;; Incrementally walk a relative path's segments with a normalized stack (preserving leading '..'), lstat-checking every pushed component before '..' can pop it.
-(def xar-walk-rel-symlink-stack ((segs xar-StrList) (stk any)) -> any !fs-ro
+(def xar-walk-rel-symlink-stack ((segs xar-StrList) (stk any)) -> any (!fs-ro !try)
   (if (null segs)
     nil
     (let ((seg (car segs))
@@ -833,21 +843,21 @@
              (xar-walk-rel-symlink-stack rem (cons (cons ".." next) stk)))))
         (t
          (let* ((next (if (null stk) seg (cat (cdr (car stk)) "/" seg)))
-                (st (sys-lstat next)))
+                (st (xar-try-lstat next)))
            (if (xar-symlink-stat-p st)
              next
              (xar-walk-rel-symlink-stack rem (cons (cons seg next) stk)))))))))
 
 ;; Check every incrementally-pushed prefix of an absolute path so ghost/../sym/.. traversal cannot evade symlink guards.
-(def xar-check-abs-symlink-hit ((abs-path str)) -> any !fs-ro
+(def xar-check-abs-symlink-hit ((abs-path str)) -> any (!fs-ro !try)
   (xar-walk-abs-symlink-stack (xar-split-slashes abs-path) nil))
 
 ;; Check every incrementally-pushed prefix of a relative path without prepending $PWD.
-(def xar-check-rel-symlink-hit ((rel-path str)) -> any !fs-ro
+(def xar-check-rel-symlink-hit ((rel-path str)) -> any (!fs-ro !try)
   (xar-walk-rel-symlink-stack (xar-split-slashes rel-path) nil))
 
 ;; Walk prefix components of a read-only module or --lib-dir path via sys-lstat without prepending $PWD for relative paths.
-(def xar-mod-path-symlink-hit ((path any)) -> any !fs-ro
+(def xar-mod-path-symlink-hit ((path any)) -> any (!fs-ro !try)
   (cond
     ((or (null path) (fx= (len path) 0)) nil)
     ((xar-has-bad-ctrl-p path) path)
@@ -889,7 +899,7 @@
       "")))
 
 ;; Resolve a binary name on PATH, accepting only absolute executable hits to prevent CWD hijacking.
-(def xar-which ((name str)) -> any (!fs-ro !exec)
+(def xar-which ((name str)) -> any (!fs-ro !exec !try)
   (let* ((ex (sys-exec
                (list "/bin/sh" "-c"
                      "p=$(command -v \"$1\" 2>/dev/null); case \"$p\" in /*) [ -x \"$p\" ] && printf %s \"$p\" ;; esac"
@@ -921,7 +931,7 @@
         (xar-probe-exec (cdr paths) mnts)))))
 
 ;; Search candidate binary names on trusted PATH and return the first hit.
-(def xar-which-first ((names xar-StrList)) -> any (!fs-ro !exec)
+(def xar-which-first ((names xar-StrList)) -> any (!fs-ro !exec !try)
   (if (null names)
     nil
     (let ((hit (xar-which (car names))))
@@ -968,7 +978,7 @@
       (t nil))))
 
 ;; Validate an explicit --lib-dir or auto-detect <repo>/lib when present and symlink-free.
-(def xar-resolve-lib-dir ((explicit any) (repo-root any)) -> xar-Result !fs-ro
+(def xar-resolve-lib-dir ((explicit any) (repo-root any)) -> xar-Result (!fs-ro !try)
   (cond
     ((not (null explicit))
      (cond
@@ -1239,10 +1249,10 @@
   (xar-split-mod-segs-loop name 0 (len name) 0 nil))
 
 ;; Walk module segments below an already-validated root via sys-lstat, refusing symlinks and non-regular leaves.
-(def xar-probe-mod-segs-loop ((cur str) (segs xar-StrList)) -> xar-TagResult !fs-ro
+(def xar-probe-mod-segs-loop ((cur str) (segs xar-StrList)) -> xar-TagResult (!fs-ro !try)
   (if (null (cdr segs))
     (let* ((leaf (xar-path-join cur (cat (car segs) ".aln")))
-           (st (sys-lstat leaf)))
+           (st (xar-try-lstat leaf)))
       (cond
         ((null st) (cons 'missing nil))
         ((xar-symlink-stat-p st)
@@ -1251,7 +1261,7 @@
          (cons 'sec (cat "Security error: module path is not a regular file: " leaf)))
         (t (cons 'ok leaf))))
     (let* ((next (xar-path-join cur (car segs)))
-           (st (sys-lstat next)))
+           (st (xar-try-lstat next)))
       (cond
         ((null st) (cons 'missing nil))
         ((xar-symlink-stat-p st)
@@ -1260,20 +1270,20 @@
         (t (xar-probe-mod-segs-loop next (cdr segs)))))))
 
 ;; Probe a single search root for a module with zero subprocess forks, enforcing symlink-free prefix and leaf checks.
-(def xar-probe-one-mod-root ((root any) (segs xar-StrList)) -> xar-TagResult !fs-ro
+(def xar-probe-one-mod-root ((root any) (segs xar-StrList)) -> xar-TagResult (!fs-ro !try)
   (if (or (null root) (fx= (len root) 0))
     (cons 'missing nil)
     (let* ((clean (xar-strip-trailing-slashes root (len root)))
            (shit (xar-mod-path-symlink-hit clean)))
       (if (not (null shit))
         (cons 'sec (cat "Security error: refusing symlinked module path: " shit))
-        (let ((st (sys-lstat clean)))
+        (let ((st (xar-try-lstat clean)))
           (if (not (xar-dir-stat-p st))
             (cons 'missing nil)
             (xar-probe-mod-segs-loop clean segs)))))))
 
 ;; Safely probe a module under entry-dir first and optional lib-dir second using zero-fork sys-lstat checks.
-(def xar-probe-mod-roots ((entry-dir str) (lib-dir any) (segs xar-StrList)) -> xar-TagResult !fs-ro
+(def xar-probe-mod-roots ((entry-dir str) (lib-dir any) (segs xar-StrList)) -> xar-TagResult (!fs-ro !try)
   (cond
     ((xar-has-bad-ctrl-p entry-dir)
      (cons 'sec (cat "Security error: invalid search root: " entry-dir)))
@@ -1287,7 +1297,7 @@
          (t (cons 'missing nil)))))))
 
 ;; Locate an imported module file by probing the script's directory first and --lib-dir second.
-(def xar-find-mod-file ((mod-name str) (entry-dir str) (lib-dir any)) -> xar-TagResult !fs-ro
+(def xar-find-mod-file ((mod-name str) (entry-dir str) (lib-dir any)) -> xar-TagResult (!fs-ro !try)
   (if (not (xar-valid-mod-name-p mod-name))
     (cons 'err (cat "Security error: invalid module name: " mod-name))
     (let* ((segs (xar-split-mod-segs mod-name))

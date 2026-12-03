@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 182 fns, 0 structs | 79 effectful]
+// [Alien pure view (go) | 184 fns, 0 structs | 81 effectful]
 // effects: sys-exec=34, io=1
 package alien
 
@@ -1069,22 +1069,48 @@ func xarSymlinkStatP(st any) any {
 	return ((!(st == nil)) && ((nth(2, st) & 61440) == 40960))
 }
 
+// Probe sys-stat under xa-try, returning nil on I/O errors (e.g. EACCES, ELOOP) so runner checks print clean diagnostics.
+// !caps: (!fs-ro !try)
+func xarTryStat(path string) any {
+	r := xaTry(func() any {
+	return sysStat(path)
+})
+	if alEq(alAt(r, 0), alSym("ok")) {
+		return alAt(r, 1)
+	} else {
+		return nil
+	}
+}
+
+// Probe sys-lstat under xa-try, returning nil on I/O errors (e.g. EACCES, ELOOP) so symlink/path checks fail closed.
+// !caps: (!fs-ro !try)
+func xarTryLstat(path string) any {
+	r := xaTry(func() any {
+	return sysLstat(path)
+})
+	if alEq(alAt(r, 0), alSym("ok")) {
+		return alAt(r, 1)
+	} else {
+		return nil
+	}
+}
+
 // Check via sys-stat that a path exists and is a regular file (S_IFREG).
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 func xarRegularFileP(path string) bool {
-	return xarRegStatP(sysStat(path))
+	return xarRegStatP(xarTryStat(path))
 }
 
 // Check via sys-stat that a path exists and is a directory.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 func xarDirP(path string) bool {
-	return xarDirStatP(sysStat(path))
+	return xarDirStatP(xarTryStat(path))
 }
 
 // Check via sys-stat that a non-directory path has at least one execute permission bit.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 func xarExecutableP(path string) bool {
-	st := sysStat(path)
+	st := xarTryStat(path)
 	return ((!(st == nil)) && (!(alTruthy(nth(3, st)))) && (!((nth(2, st) & 73) == 0)))
 }
 
@@ -1097,7 +1123,7 @@ func xarExecOkSlowP(path string) bool {
 // Check that path is an executable regular file, avoiding a fork when all exec bits (0111) are set on an exec-capable mount.
 // !caps: (!fs-ro !exec !try)
 func xarExecOkP(path string, mnts any) bool {
-	st := sysStat(path)
+	st := xarTryStat(path)
 	if (!alTruthy(xarRegStatP(st))) {
 		return nil
 	} else if ((nth(2, st) & 73) == 0) {
@@ -1128,12 +1154,12 @@ func xarTryGetcwd() any {
 }
 
 // Iteratively resolve path segments from root '/', enforcing intermediate directory existence, trailing-slash directory semantics, and following symlinks up to 40 hops.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 func xarRealpathLoop(cur string, segs XarStrList, hops int64, wantDir bool) any {
 	if (hops > 40) {
 		return nil
 	} else if (segs == nil) {
-		if (alTruthy(wantDir) && (!alTruthy(xarDirStatP(sysLstat(cur))))) {
+		if (alTruthy(wantDir) && (!alTruthy(xarDirStatP(xarTryLstat(cur))))) {
 			return nil
 		} else {
 			return cur
@@ -1144,14 +1170,14 @@ func xarRealpathLoop(cur string, segs XarStrList, hops int64, wantDir bool) any 
 		if (alEqual(seg, "") || alEqual(seg, ".")) {
 			return xarRealpathLoop(cur, rem, hops, wantDir)
 		} else if alEqual(seg, "..") {
-			if (!alTruthy(xarDirStatP(sysLstat(cur)))) {
+			if (!alTruthy(xarDirStatP(xarTryLstat(cur)))) {
 				return nil
 			} else {
 				return xarRealpathLoop(xarDirname(cur), rem, hops, wantDir)
 			}
 		} else {
 			next := xarPathJoin(cur, seg)
-			st := sysLstat(next)
+			st := xarTryLstat(next)
 			if alTruthy(xarSymlinkStatP(st)) {
 				tgt := sysReadlink(next)
 				if ((tgt == nil) || (alLen(tgt) == 0) || alTruthy(xarHasBadCtrlP(tgt))) {
@@ -1223,7 +1249,7 @@ func xarLogicalCwd(procEnv any) any {
 }
 
 // Incrementally walk an absolute path's segments with a normalized prefix stack, lstat-checking every pushed component before any '..' can pop it.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 func xarWalkAbsSymlinkStack(segs XarStrList, stk XarStrList) any {
 	if (segs == nil) {
 		return nil
@@ -1236,7 +1262,7 @@ func xarWalkAbsSymlinkStack(segs XarStrList, stk XarStrList) any {
 			return xarWalkAbsSymlinkStack(rem, func() any { if (stk == nil) { return nil }; return alTail(stk) }())
 		} else {
 			next := func() any { if (stk == nil) { return alCat("/", seg) }; return alCat(alHead(stk), "/", seg) }()
-			st := sysLstat(next)
+			st := xarTryLstat(next)
 			if alTruthy(xarSymlinkStatP(st)) {
 				return next
 			} else {
@@ -1247,7 +1273,7 @@ func xarWalkAbsSymlinkStack(segs XarStrList, stk XarStrList) any {
 }
 
 // Incrementally walk a relative path's segments with a normalized stack (preserving leading '..'), lstat-checking every pushed component before '..' can pop it.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 func xarWalkRelSymlinkStack(segs XarStrList, stk any) any {
 	if (segs == nil) {
 		return nil
@@ -1265,7 +1291,7 @@ func xarWalkRelSymlinkStack(segs XarStrList, stk any) any {
 			}
 		} else {
 			next := func() any { if (stk == nil) { return seg }; return alCat(alTail(alHead(stk)), "/", seg) }()
-			st := sysLstat(next)
+			st := xarTryLstat(next)
 			if alTruthy(xarSymlinkStatP(st)) {
 				return next
 			} else {
@@ -1276,19 +1302,19 @@ func xarWalkRelSymlinkStack(segs XarStrList, stk any) any {
 }
 
 // Check every incrementally-pushed prefix of an absolute path so ghost/../sym/.. traversal cannot evade symlink guards.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 func xarCheckAbsSymlinkHit(absPath string) any {
 	return xarWalkAbsSymlinkStack(xarSplitSlashes(absPath), nil)
 }
 
 // Check every incrementally-pushed prefix of a relative path without prepending $PWD.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 func xarCheckRelSymlinkHit(relPath string) any {
 	return xarWalkRelSymlinkStack(xarSplitSlashes(relPath), nil)
 }
 
 // Walk prefix components of a read-only module or --lib-dir path via sys-lstat without prepending $PWD for relative paths.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 func xarModPathSymlinkHit(path any) any {
 	if ((path == nil) || (alLen(path) == 0)) {
 		return nil
@@ -1356,7 +1382,7 @@ func xarRealSelfDir(argv0 string) string {
 }
 
 // Resolve a binary name on PATH, accepting only absolute executable hits to prevent CWD hijacking.
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 func xarWhich(name string) any {
 	ex := sysExec([]any{"/bin/sh", "-c", "p=$(command -v \"$1\" 2>/dev/null); case \"$p\" in /*) [ -x \"$p\" ] && printf %s \"$p\" ;; esac", "_", name}, "")
 	rc := nth(0, ex)
@@ -1399,7 +1425,7 @@ func xarProbeExec(paths XarStrList, mnts any) any {
 }
 
 // Search candidate binary names on trusted PATH and return the first hit.
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 func xarWhichFirst(names XarStrList) any {
 	if (names == nil) {
 		return nil
@@ -1461,7 +1487,7 @@ func xarDetectRepoRoot(selfDir string, cliPath string) any {
 }
 
 // Validate an explicit --lib-dir or auto-detect <repo>/lib when present and symlink-free.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 func xarResolveLibDir(explicit any, repoRoot any) XarResult {
 	if (!(explicit == nil)) {
 		if ((alLen(explicit) == 0) || alTruthy(xarHasBadCtrlP(explicit))) {
@@ -1792,11 +1818,11 @@ func xarSplitModSegs(name string) XarStrList {
 }
 
 // Walk module segments below an already-validated root via sys-lstat, refusing symlinks and non-regular leaves.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 func xarProbeModSegsLoop(cur string, segs XarStrList) XarTagResult {
 	if (alTail(segs) == nil) {
 		leaf := xarPathJoin(cur, alCat(alHead(segs), ".aln"))
-		st := sysLstat(leaf)
+		st := xarTryLstat(leaf)
 		if (st == nil) {
 			return alCons(alSym("missing"), nil)
 		} else if alTruthy(xarSymlinkStatP(st)) {
@@ -1808,7 +1834,7 @@ func xarProbeModSegsLoop(cur string, segs XarStrList) XarTagResult {
 		}
 	} else {
 		next := xarPathJoin(cur, alHead(segs))
-		st := sysLstat(next)
+		st := xarTryLstat(next)
 		if (st == nil) {
 			return alCons(alSym("missing"), nil)
 		} else if alTruthy(xarSymlinkStatP(st)) {
@@ -1822,7 +1848,7 @@ func xarProbeModSegsLoop(cur string, segs XarStrList) XarTagResult {
 }
 
 // Probe a single search root for a module with zero subprocess forks, enforcing symlink-free prefix and leaf checks.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 func xarProbeOneModRoot(root any, segs XarStrList) XarTagResult {
 	if ((root == nil) || (alLen(root) == 0)) {
 		return alCons(alSym("missing"), nil)
@@ -1832,7 +1858,7 @@ func xarProbeOneModRoot(root any, segs XarStrList) XarTagResult {
 		if (!(shit == nil)) {
 			return alCons(alSym("sec"), alCat("Security error: refusing symlinked module path: ", shit))
 		} else {
-			st := sysLstat(clean)
+			st := xarTryLstat(clean)
 			if (!alTruthy(xarDirStatP(st))) {
 				return alCons(alSym("missing"), nil)
 			} else {
@@ -1843,7 +1869,7 @@ func xarProbeOneModRoot(root any, segs XarStrList) XarTagResult {
 }
 
 // Safely probe a module under entry-dir first and optional lib-dir second using zero-fork sys-lstat checks.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 func xarProbeModRoots(entryDir string, libDir any, segs XarStrList) XarTagResult {
 	if alTruthy(xarHasBadCtrlP(entryDir)) {
 		return alCons(alSym("sec"), alCat("Security error: invalid search root: ", entryDir))
@@ -1862,7 +1888,7 @@ func xarProbeModRoots(entryDir string, libDir any, segs XarStrList) XarTagResult
 }
 
 // Locate an imported module file by probing the script's directory first and --lib-dir second.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 func xarFindModFile(modName string, entryDir string, libDir any) XarTagResult {
 	if (!alTruthy(xarValidModNameP(modName))) {
 		return alCons(alSym("err"), alCat("Security error: invalid module name: ", modName))

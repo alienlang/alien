@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 182 fns, 0 structs | 79 effectful]
+# [Alien pure view (python) | 184 fns, 0 structs | 81 effectful]
 # effects: sys-exec=34, io=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -771,20 +771,38 @@ def xar_dir_stat_p(st):
 def xar_symlink_stat_p(st):
     return (al_bool((not (st is None))) and al_bool(al_num_eq((nth(2, st) & 61440), 40960)))
 
+# Probe sys-stat under xa-try, returning nil on I/O errors (e.g. EACCES, ELOOP) so runner checks print clean diagnostics.
+# !caps: (!fs-ro !try)
+def xar_try_stat(path: str) -> Any:
+    r = xa_try((lambda : sys_stat(path)))
+    if al_eq(al_at(r, 0), sym("ok")):
+        return al_at(r, 1)
+    else:
+        return None
+
+# Probe sys-lstat under xa-try, returning nil on I/O errors (e.g. EACCES, ELOOP) so symlink/path checks fail closed.
+# !caps: (!fs-ro !try)
+def xar_try_lstat(path: str) -> Any:
+    r = xa_try((lambda : sys_lstat(path)))
+    if al_eq(al_at(r, 0), sym("ok")):
+        return al_at(r, 1)
+    else:
+        return None
+
 # Check via sys-stat that a path exists and is a regular file (S_IFREG).
-# !caps: !fs-ro
+# !caps: (!fs-ro !try)
 def xar_regular_file_p(path: str) -> bool:
-    return xar_reg_stat_p(sys_stat(path))
+    return xar_reg_stat_p(xar_try_stat(path))
 
 # Check via sys-stat that a path exists and is a directory.
-# !caps: !fs-ro
+# !caps: (!fs-ro !try)
 def xar_dir_p(path: str) -> bool:
-    return xar_dir_stat_p(sys_stat(path))
+    return xar_dir_stat_p(xar_try_stat(path))
 
 # Check via sys-stat that a non-directory path has at least one execute permission bit.
-# !caps: !fs-ro
+# !caps: (!fs-ro !try)
 def xar_executable_p(path: str) -> bool:
-    st = sys_stat(path)
+    st = xar_try_stat(path)
     return (al_bool((not (st is None))) and (al_bool((not al_truthy(nth(3, st)))) and al_bool((not al_num_eq((nth(2, st) & 73), 0)))))
 
 # Verify via shell test -x that the current user actually has execute permission on path.
@@ -795,7 +813,7 @@ def xar_exec_ok_slow_p(path: str) -> bool:
 # Check that path is an executable regular file, avoiding a fork when all exec bits (0111) are set on an exec-capable mount.
 # !caps: (!fs-ro !exec !try)
 def xar_exec_ok_p(path: str, mnts: Any) -> bool:
-    st = sys_stat(path)
+    st = xar_try_stat(path)
     if (not al_truthy(xar_reg_stat_p(st))):
         return None
     elif al_num_eq((nth(2, st) & 73), 0):
@@ -819,12 +837,12 @@ def xar_try_getcwd() -> Any:
         return None
 
 # Iteratively resolve path segments from root '/', enforcing intermediate directory existence, trailing-slash directory semantics, and following symlinks up to 40 hops.
-# !caps: !fs-ro
+# !caps: (!fs-ro !try)
 def xar_realpath_loop(cur: str, segs: XarStrList, hops: int, want_dir: bool) -> Any:
     if (hops > 40):
         return None
     elif (segs is None):
-        if (al_truthy(want_dir) and (not al_truthy(xar_dir_stat_p(sys_lstat(cur))))):
+        if (al_truthy(want_dir) and (not al_truthy(xar_dir_stat_p(xar_try_lstat(cur))))):
             return None
         else:
             return cur
@@ -834,13 +852,13 @@ def xar_realpath_loop(cur: str, segs: XarStrList, hops: int, want_dir: bool) -> 
         if (al_equal(seg, "") or al_equal(seg, ".")):
             return xar_realpath_loop(cur, rem, hops, want_dir)
         elif al_equal(seg, ".."):
-            if (not al_truthy(xar_dir_stat_p(sys_lstat(cur)))):
+            if (not al_truthy(xar_dir_stat_p(xar_try_lstat(cur)))):
                 return None
             else:
                 return xar_realpath_loop(xar_dirname(cur), rem, hops, want_dir)
         else:
             next = xar_path_join(cur, seg)
-            st = sys_lstat(next)
+            st = xar_try_lstat(next)
             if al_truthy(xar_symlink_stat_p(st)):
                 tgt = sys_readlink(next)
                 if ((tgt is None) or al_num_eq(al_len(tgt), 0) or al_truthy(xar_has_bad_ctrl_p(tgt))):
@@ -897,7 +915,7 @@ def xar_logical_cwd(proc_env: Any) -> Any:
             return phys
 
 # Incrementally walk an absolute path's segments with a normalized prefix stack, lstat-checking every pushed component before any '..' can pop it.
-# !caps: !fs-ro
+# !caps: (!fs-ro !try)
 def xar_walk_abs_symlink_stack(segs: XarStrList, stk: XarStrList) -> Any:
     if (segs is None):
         return None
@@ -910,14 +928,14 @@ def xar_walk_abs_symlink_stack(segs: XarStrList, stk: XarStrList) -> Any:
             return xar_walk_abs_symlink_stack(rem, (None if (stk is None) else tail(stk)))
         else:
             next = (("/" + seg) if (stk is None) else (head(stk) + "/" + seg))
-            st = sys_lstat(next)
+            st = xar_try_lstat(next)
             if al_truthy(xar_symlink_stat_p(st)):
                 return next
             else:
                 return xar_walk_abs_symlink_stack(rem, cons(next, stk))
 
 # Incrementally walk a relative path's segments with a normalized stack (preserving leading '..'), lstat-checking every pushed component before '..' can pop it.
-# !caps: !fs-ro
+# !caps: (!fs-ro !try)
 def xar_walk_rel_symlink_stack(segs: XarStrList, stk: Any) -> Any:
     if (segs is None):
         return None
@@ -934,24 +952,24 @@ def xar_walk_rel_symlink_stack(segs: XarStrList, stk: Any) -> Any:
                 return xar_walk_rel_symlink_stack(rem, cons(cons("..", next), stk))
         else:
             next = (seg if (stk is None) else (tail(head(stk)) + "/" + seg))
-            st = sys_lstat(next)
+            st = xar_try_lstat(next)
             if al_truthy(xar_symlink_stat_p(st)):
                 return next
             else:
                 return xar_walk_rel_symlink_stack(rem, cons(cons(seg, next), stk))
 
 # Check every incrementally-pushed prefix of an absolute path so ghost/../sym/.. traversal cannot evade symlink guards.
-# !caps: !fs-ro
+# !caps: (!fs-ro !try)
 def xar_check_abs_symlink_hit(abs_path: str) -> Any:
     return xar_walk_abs_symlink_stack(xar_split_slashes(abs_path), None)
 
 # Check every incrementally-pushed prefix of a relative path without prepending $PWD.
-# !caps: !fs-ro
+# !caps: (!fs-ro !try)
 def xar_check_rel_symlink_hit(rel_path: str) -> Any:
     return xar_walk_rel_symlink_stack(xar_split_slashes(rel_path), None)
 
 # Walk prefix components of a read-only module or --lib-dir path via sys-lstat without prepending $PWD for relative paths.
-# !caps: !fs-ro
+# !caps: (!fs-ro !try)
 def xar_mod_path_symlink_hit(path: Any) -> Any:
     if ((path is None) or al_num_eq(al_len(path), 0)):
         return None
@@ -1007,7 +1025,7 @@ def xar_real_self_dir(argv0: str) -> str:
         return ""
 
 # Resolve a binary name on PATH, accepting only absolute executable hits to prevent CWD hijacking.
-# !caps: (!fs-ro !exec)
+# !caps: (!fs-ro !exec !try)
 def xar_which(name: str) -> Any:
     ex = sys_exec(["/bin/sh", "-c", "p=$(command -v \"$1\" 2>/dev/null); case \"$p\" in /*) [ -x \"$p\" ] && printf %s \"$p\" ;; esac", "_", name], "")
     rc = nth(0, ex)
@@ -1042,7 +1060,7 @@ def xar_probe_exec(paths: XarStrList, mnts: Any) -> Any:
             return xar_probe_exec(tail(paths), mnts)
 
 # Search candidate binary names on trusted PATH and return the first hit.
-# !caps: (!fs-ro !exec)
+# !caps: (!fs-ro !exec !try)
 def xar_which_first(names: XarStrList) -> Any:
     if (names is None):
         return None
@@ -1093,7 +1111,7 @@ def xar_detect_repo_root(self_dir: str, cli_path: str) -> Any:
         return None
 
 # Validate an explicit --lib-dir or auto-detect <repo>/lib when present and symlink-free.
-# !caps: !fs-ro
+# !caps: (!fs-ro !try)
 def xar_resolve_lib_dir(explicit: Any, repo_root: Any) -> XarResult:
     if (not (explicit is None)):
         if (al_num_eq(al_len(explicit), 0) or al_truthy(xar_has_bad_ctrl_p(explicit))):
@@ -1366,11 +1384,11 @@ def xar_split_mod_segs(name: str) -> XarStrList:
     return xar_split_mod_segs_loop(name, 0, al_len(name), 0, None)
 
 # Walk module segments below an already-validated root via sys-lstat, refusing symlinks and non-regular leaves.
-# !caps: !fs-ro
+# !caps: (!fs-ro !try)
 def xar_probe_mod_segs_loop(cur: str, segs: XarStrList) -> XarTagResult:
     if (tail(segs) is None):
         leaf = xar_path_join(cur, (head(segs) + ".aln"))
-        st = sys_lstat(leaf)
+        st = xar_try_lstat(leaf)
         if (st is None):
             return cons(sym("missing"), None)
         elif al_truthy(xar_symlink_stat_p(st)):
@@ -1381,7 +1399,7 @@ def xar_probe_mod_segs_loop(cur: str, segs: XarStrList) -> XarTagResult:
             return cons(sym("ok"), leaf)
     else:
         next = xar_path_join(cur, head(segs))
-        st = sys_lstat(next)
+        st = xar_try_lstat(next)
         if (st is None):
             return cons(sym("missing"), None)
         elif al_truthy(xar_symlink_stat_p(st)):
@@ -1392,7 +1410,7 @@ def xar_probe_mod_segs_loop(cur: str, segs: XarStrList) -> XarTagResult:
             return xar_probe_mod_segs_loop(next, tail(segs))
 
 # Probe a single search root for a module with zero subprocess forks, enforcing symlink-free prefix and leaf checks.
-# !caps: !fs-ro
+# !caps: (!fs-ro !try)
 def xar_probe_one_mod_root(root: Any, segs: XarStrList) -> XarTagResult:
     if ((root is None) or al_num_eq(al_len(root), 0)):
         return cons(sym("missing"), None)
@@ -1402,14 +1420,14 @@ def xar_probe_one_mod_root(root: Any, segs: XarStrList) -> XarTagResult:
         if (not (shit is None)):
             return cons(sym("sec"), ("Security error: refusing symlinked module path: " + shit))
         else:
-            st = sys_lstat(clean)
+            st = xar_try_lstat(clean)
             if (not al_truthy(xar_dir_stat_p(st))):
                 return cons(sym("missing"), None)
             else:
                 return xar_probe_mod_segs_loop(clean, segs)
 
 # Safely probe a module under entry-dir first and optional lib-dir second using zero-fork sys-lstat checks.
-# !caps: !fs-ro
+# !caps: (!fs-ro !try)
 def xar_probe_mod_roots(entry_dir: str, lib_dir: Any, segs: XarStrList) -> XarTagResult:
     if al_truthy(xar_has_bad_ctrl_p(entry_dir)):
         return cons(sym("sec"), ("Security error: invalid search root: " + entry_dir))
@@ -1425,7 +1443,7 @@ def xar_probe_mod_roots(entry_dir: str, lib_dir: Any, segs: XarStrList) -> XarTa
             return cons(sym("missing"), None)
 
 # Locate an imported module file by probing the script's directory first and --lib-dir second.
-# !caps: !fs-ro
+# !caps: (!fs-ro !try)
 def xar_find_mod_file(mod_name: str, entry_dir: str, lib_dir: Any) -> XarTagResult:
     if (not al_truthy(xar_valid_mod_name_p(mod_name))):
         return cons(sym("err"), ("Security error: invalid module name: " + mod_name))

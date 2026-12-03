@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1764 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 1771 fns, 0 structs | 0 effectful]
 # effects: pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -2390,15 +2390,26 @@ def xa_wrap_decreases_loop(revs, fname, acc):
         nacc = [sym("if"), [sym("__xa_contract_nonnegative"), head(revs), 0], acc, [sym("__xa_contract_fail"), msg]]
         return xa_wrap_decreases_loop(tail(revs), fname, nacc)
 
-# Lowers `requires`/`decreases`/`ensures` clauses into nested runtime checks, binding `result` for postconditions.
-def xa_wrap_contracts(fname, reqs, enss, decs, body):
-    body1 = (body if (enss is None) else (lambda bexpr: (lambda checks: [[sym("let"), [[sym("result"), bexpr]], checks]])(xa_wrap_ensures_loop(reverse(enss), fname, sym("result"))))((head(body) if (tail(body) is None) else cons(sym("let"), cons(None, body)))))
+# Generates `(result __xa_cr1 ... __xa_cr<N-1>)` binder names for multi-value `ensures` contract checks.
+def xa_contract_result_names(n, idx, acc):
+    if (idx >= n):
+        return reverse(acc)
+    else:
+        return xa_contract_result_names(n, al_wrap((idx + 1)), cons((sym("result") if al_num_eq(idx, 0) else string_to_symbol(("__xa_cr" + str(idx)))), acc))
+
+# Lowers `requires`/`decreases`/`ensures` clauses into nested runtime checks, preserving all `retcnt` return values.
+def xa_wrap_contracts_mv(fname, reqs, enss, decs, body, retcnt):
+    body1 = (body if (enss is None) else (lambda bexpr: (lambda ncap: (lambda results: (lambda ret_expr: (lambda checks: ([[sym("let"), [[sym("result"), bexpr]], checks]] if (ncap <= 1) else [[sym("mv-let"), results, bexpr, checks]]))(xa_wrap_ensures_loop(reverse(enss), fname, ret_expr)))((sym("result") if (ncap <= 1) else cons(sym("values"), results))))((None if (ncap <= 1) else xa_contract_result_names(ncap, 0, None))))((8 if (retcnt > 8) else retcnt)))((head(body) if (tail(body) is None) else cons(sym("let"), cons(None, body)))))
     body2 = (body1 if (decs is None) else (lambda inner1: [xa_wrap_decreases_loop(reverse(decs), fname, inner1)])((head(body1) if (tail(body1) is None) else cons(sym("let"), cons(None, body1)))))
     if (reqs is None):
         return body2
     else:
         inner2 = (head(body2) if (tail(body2) is None) else cons(sym("let"), cons(None, body2)))
         return [xa_wrap_requires_loop(reverse(reqs), fname, inner2)]
+
+# Lowers `requires`/`decreases`/`ensures` clauses into nested runtime checks, binding `result` for postconditions.
+def xa_wrap_contracts(fname, reqs, enss, decs, body):
+    return xa_wrap_contracts_mv(fname, reqs, enss, decs, body, 1)
 
 # Checks whether any typed parameter default expression contains macro/sugar forms needing expansion.
 def xa_mac_params_need_p(ps):
@@ -10913,7 +10924,8 @@ def xa_scan_top_loop_pre(forms, mod):
 def xa_scan_top_raw(forms, mod):
     if (forms is None):
         v = tail(tail(tail(mod)))
-        return xa_cmod_with_v(mod, map_put(map_put(map_put(v, 1, reverse(al_at(v, 1))), 4, reverse(al_at(v, 4))), 16, reverse(al_at(v, 16))))
+        mod1 = xa_cmod_with_v(mod, map_put(map_put(map_put(v, 1, reverse(al_at(v, 1))), 4, reverse(al_at(v, 4))), 16, reverse(al_at(v, 16))))
+        return xa_scan_finish_pending_contracts(mod1)
     else:
         f = head(forms)
         rem = tail(forms)
@@ -11067,12 +11079,77 @@ def xa_cmod_declared_retcnt(fname, mod):
 def xa_scan_record_declared_retcnt(fname, hasret, rawret, mod):
     cf = xa_cmod_cflags(mod)
     declared = xa_nth_safe(5, cf)
+    pend = xa_nth_safe(7, cf)
     if ((hasret is None) and (not al_truthy(xa_sb_has_p(fname, declared)))):
         return mod
     else:
         arity = (xa_air_l_ret_count_from_type(rawret) if al_truthy(hasret) else None)
         updated = xa_sb_put(fname, arity, declared)
-        return xa_cmod_set_cflags(mod, [nth(0, cf), nth(1, cf), nth(2, cf), nth(3, cf), None, updated, xa_nth_safe(6, cf)])
+        ncf = ([nth(0, cf), nth(1, cf), nth(2, cf), nth(3, cf), None, updated, xa_nth_safe(6, cf)] if (pend is None) else [nth(0, cf), nth(1, cf), nth(2, cf), nth(3, cf), None, updated, xa_nth_safe(6, cf), pend])
+        return xa_cmod_set_cflags(mod, ncf)
+
+# Records or clears a deferred multi-value `ensures` contract spec in `cflags` slot 7 until all module functions are scanned.
+def xa_scan_record_pending_contract(fname, spec, mod):
+    cf = xa_cmod_cflags(mod)
+    pend = xa_nth_safe(7, cf)
+    if ((spec is None) and ((pend is None) or (not al_truthy(xa_sb_has_p(fname, pend))))):
+        return mod
+    else:
+        updated = xa_sb_put(fname, spec, pend)
+        return xa_cmod_set_cflags(mod, [nth(0, cf), nth(1, cf), nth(2, cf), nth(3, cf), xa_nth_safe(4, cf), xa_nth_safe(5, cf), xa_nth_safe(6, cf), updated])
+
+# Builds AIR return-arity definition records from scanned module functions for deferred multi-value contract wrapping.
+def xa_contract_retcnt_defs(names, funs, declarations, acc):
+    if (names is None):
+        return acc
+    else:
+        name = head(names)
+        fn = xa_sb_get_val(name, funs)
+        body = nth(3, fn)
+        extern_p = al_bool((body is None))
+        params = xa_param_names_list(nth(2, fn), None)
+        scalar_p = al_equal(xa_sb_get_val(name, declarations), 1)
+        arity = (-1 if (al_truthy(extern_p) and (not al_truthy(scalar_p))) else 1)
+        item = [name, None, arity, 0, body, None, None, None, (extern_p if al_truthy(extern_p) else scalar_p), params]
+        return xa_contract_retcnt_defs(tail(names), funs, declarations, cons(item, acc))
+
+# Wraps each deferred `ensures` function body using its converged return count so multi-value returns stay intact.
+def xa_wrap_pending_contracts_loop(names, pend, counts, declarations, funs):
+    if (names is None):
+        return funs
+    else:
+        fname = head(names)
+        spec = xa_sb_get_val(fname, pend)
+        if (spec is None):
+            return xa_wrap_pending_contracts_loop(tail(names), pend, counts, declarations, funs)
+        else:
+            frec = xa_sb_get_val(fname, funs)
+            params = nth(2, frec)
+            real_body = nth(3, frec)
+            decl = xa_sb_get_val(fname, declarations)
+            inf_rc = xa_air_l_retcnt_capacity(xa_air_l_infer_fn_retcnt(real_body, xa_param_names_list(params, None), counts))
+            retcnt = (1 if al_equal(decl, 1) else (decl if ((not (decl is None)) and (decl > inf_rc)) else inf_rc))
+            wbody = xa_wrap_contracts_mv(fname, nth(0, spec), nth(1, spec), nth(2, spec), real_body, retcnt)
+            nfrec = [nth(0, frec), nth(1, frec), params, wbody]
+            return xa_wrap_pending_contracts_loop(tail(names), pend, counts, declarations, xa_sb_put(fname, nfrec, funs))
+
+# Wraps deferred `ensures` contracts once all module functions and return declarations are scanned, clearing slot 7.
+def xa_scan_finish_pending_contracts(mod):
+    cf = xa_cmod_cflags(mod)
+    pend = xa_nth_safe(7, cf)
+    if (pend is None):
+        return mod
+    else:
+        funs = xa_cmod_xcmfuns(mod)
+        names = xa_cmod_xcmfunord(mod)
+        declarations = xa_nth_safe(5, cf)
+        defs = xa_contract_retcnt_defs(names, funs, declarations, None)
+        seed = xa_air_l_fnsigs_to_retmap_defs(defs, {})
+        counts = xa_air_l_retcnt_fp_loop(defs, seed, al_wrap((xa_list_len(defs) + 2)))
+        nfuns = xa_wrap_pending_contracts_loop(names, pend, counts, declarations, funs)
+        v = tail(tail(tail(mod)))
+        mod1 = xa_cmod_with_v(mod, map_put(v, 0, nfuns))
+        return xa_cmod_set_cflags(mod1, [nth(0, cf), nth(1, cf), nth(2, cf), nth(3, cf), xa_nth_safe(4, cf), declarations, xa_nth_safe(6, cf)])
 
 # Scans a `defun`/`defun-local`: enforces sandbox redef bans, parses types/caps/contracts, wraps runtime
 # checks, strips function-level type params after recording them, and registers the plain `defun`.
@@ -11106,7 +11183,9 @@ def xa_scan_defun(f, isloc, rem, mod):
     decs = nth(2, cr)
     real_body = nth(3, cr)
     hascon = (al_bool((not (reqs is None))) or (al_bool((not (enss is None))) or al_bool((not (decs is None)))))
-    body = (xa_wrap_contracts(fname, reqs, enss, decs, real_body) if (al_truthy(xa_cmod_contracts_p(mod)) and al_truthy(hascon)) else real_body)
+    decl_rc = (xa_air_l_ret_count_from_type(rawret) if al_truthy(head(sig)) else None)
+    defer_ens = ((al_bool((not (enss is None))) and al_bool((not al_equal(decl_rc, 1)))) if al_truthy(xa_cmod_contracts_p(mod)) else None)
+    body = (xa_wrap_contracts(fname, reqs, enss, decs, real_body) if (al_truthy(xa_cmod_contracts_p(mod)) and al_truthy(hascon) and (defer_ens is None)) else real_body)
     arity = xa_list_len(params)
     v0 = tail(tail(tail(mod)))
     nlocs = xa_scan_defun_locflag(fname, isloc, al_at(v0, 15))
@@ -11114,7 +11193,8 @@ def xa_scan_defun(f, isloc, rem, mod):
     mod0g = xa_scan_record_fntparams(fname, fntparams, mod0a)
     mod0b = xa_scan_record_raw_fntype(fname, rawptypes, rawret, head(sig), mod0g)
     mod0t = xa_scan_record_declared_retcnt(fname, head(sig), rawret, mod0b)
-    mod0 = xa_scan_record_fnmeta(fname, cons(tail(pu), head(pu)), runiq, cspec, mod0t)
+    mod0p = xa_scan_record_pending_contract(fname, ([reqs, enss, decs] if al_truthy(defer_ens) else None), mod0t)
+    mod0 = xa_scan_record_fnmeta(fname, cons(tail(pu), head(pu)), runiq, cspec, mod0p)
     hit = xa_sb_get(fname, xa_cmod_xcmfuns(mod0))
     if (al_bool((hit is None)) is None):
         return xa_scan_defun_update(fname, tail(hit), arity, params, body, rem, mod0)
@@ -16804,30 +16884,44 @@ def xa_gtyp_chk_loop(stk, state, dyn):
                 else:
                     return xa_gtyp_chk_loop(rem, state, xa_gtyp_chk_ret(expr, env, exp, state, dyn))
 
+# Precomputes per-function mutable-variable (`setq`) sets once for reuse across generic inference and checking.
+def xa_gtyp_build_msets(names, funs, acc):
+    if (names is None):
+        return acc
+    else:
+        fn = head(names)
+        frec = funs.get(fn)
+        body = nth(3, frec)
+        if (body is None):
+            return xa_gtyp_build_msets(tail(names), funs, acc)
+        else:
+            ms = xa_typ_scan_mset_loop(body, None)
+            return xa_gtyp_build_msets(tail(names), funs, (acc if (ms is None) else map_put(acc, fn, ms)))
+
 # Runs one inter-procedural generic return-type inference pass over functions without explicit return annotations.
 # With a work budget `wlim` (Tier-1 sandbox) the work clock `w` carries over between functions; returns `(grtbl . w)`.
-def xa_gtyp_infer_round(names, funs, ft2, st0, grtbl, wlim, w):
+def xa_gtyp_infer_round(names, funs, ft2, st0, has_gen, msets, grtbl, wlim, w):
     if (names is None):
         return cons(grtbl, w)
     else:
         fn = head(names)
-        frec = xa_sb_get_val(fn, funs)
+        frec = funs.get(fn)
         params = nth(2, frec)
         body = nth(3, frec)
         if (body is None):
-            return xa_gtyp_infer_round(tail(names), funs, ft2, st0, grtbl, wlim, w)
+            return xa_gtyp_infer_round(tail(names), funs, ft2, st0, has_gen, msets, grtbl, wlim, w)
         else:
-            ghit = xa_sb_get_val((" ?gfn:" + fn), st0)
+            ghit = (xa_sb_get_val((" ?gfn:" + fn), st0) if al_truthy(has_gen) else None)
             rawps = (None if (ghit is None) else head(ghit))
             rawret = (None if (ghit is None) else tail(ghit))
             if (not (rawret is None)):
-                return xa_gtyp_infer_round(tail(names), funs, ft2, st0, grtbl, wlim, w)
+                return xa_gtyp_infer_round(tail(names), funs, ft2, st0, has_gen, msets, grtbl, wlim, w)
             else:
-                fntps = xa_sb_get_val((" ?gfntp:" + fn), st0)
-                sktmap = xa_gtyp_skolem_tmap(fntps, None)
+                fntps = (xa_sb_get_val((" ?gfntp:" + fn), st0) if al_truthy(has_gen) else None)
+                sktmap = (None if (fntps is None) else xa_gtyp_skolem_tmap(fntps, None))
                 fhit = xa_sb_get_val(fn, ft2)
                 ptypes = ((None if (fhit is None) else xa_gtyp_norm_list(head(fhit), None)) if (ghit is None) else xa_gtyp_raw_list(rawps, sktmap, st0, None))
-                mset = xa_typ_scan_mset_loop(body, None)
+                mset = msets.get(fn)
                 env0 = xa_gtyp_env_bind_params(params, ptypes, cons(None, None))
                 state = [fn, funs, ft2, st0, mset, grtbl, True, sktmap, wlim]
                 er = xa_gtyp_eval(xa_typ_last_expr(body), env0, None, state, cons(None, (1 if (wlim is None) else w)))
@@ -16835,41 +16929,41 @@ def xa_gtyp_infer_round(names, funs, ft2, st0, grtbl, wlim, w):
                 inf0 = xa_gtyp_resolve_eval(head(er), head(tail(er)), None)
                 inf = ("fn" if (pairp(inf0) and al_equal(head(inf0), "fn") and (xa_gtyp_fn_has_concrete_p(inf0, head(tail(er))) is None)) else inf0)
                 if ((inf is None) or al_equal(inf, "__err__")):
-                    return xa_gtyp_infer_round(tail(names), funs, ft2, st0, grtbl, wlim, w1)
+                    return xa_gtyp_infer_round(tail(names), funs, ft2, st0, has_gen, msets, grtbl, wlim, w1)
                 else:
-                    return xa_gtyp_infer_round(tail(names), funs, ft2, st0, xa_sb_put(fn, inf, grtbl), wlim, w1)
+                    return xa_gtyp_infer_round(tail(names), funs, ft2, st0, has_gen, msets, xa_sb_put(fn, inf, grtbl), wlim, w1)
 
 # Runs generic bidirectional typechecking across every function in the module using inferred `grtbl` return types,
 # carrying the sandbox work clock `w` across functions when `wlim` is set; returns the final clock.
-def xa_gtyp_chk_defuns(names, funs, ft2, st0, grtbl, wlim, w):
+def xa_gtyp_chk_defuns(names, funs, ft2, st0, has_gen, msets, grtbl, wlim, w):
     if (names is None):
         return w
     else:
         fn = head(names)
-        frec = xa_sb_get_val(fn, funs)
+        frec = funs.get(fn)
         params = nth(2, frec)
         body = nth(3, frec)
         if (body is None):
-            return xa_gtyp_chk_defuns(tail(names), funs, ft2, st0, grtbl, wlim, w)
+            return xa_gtyp_chk_defuns(tail(names), funs, ft2, st0, has_gen, msets, grtbl, wlim, w)
         else:
-            ghit = xa_sb_get_val((" ?gfn:" + fn), st0)
+            ghit = (xa_sb_get_val((" ?gfn:" + fn), st0) if al_truthy(has_gen) else None)
             rawps = (None if (ghit is None) else head(ghit))
             rawret = (None if (ghit is None) else tail(ghit))
-            fntps = xa_sb_get_val((" ?gfntp:" + fn), st0)
-            sktmap = xa_gtyp_skolem_tmap(fntps, None)
+            fntps = (xa_sb_get_val((" ?gfntp:" + fn), st0) if al_truthy(has_gen) else None)
+            sktmap = (None if (fntps is None) else xa_gtyp_skolem_tmap(fntps, None))
             fhit = xa_sb_get_val(fn, ft2)
             ptypes = ((None if (fhit is None) else xa_gtyp_norm_list(head(fhit), None)) if (ghit is None) else xa_gtyp_raw_list(rawps, sktmap, st0, None))
-            ret0 = xa_gtyp_raw_eval(rawret, sktmap, st0, None)
+            ret0 = (None if (rawret is None) else xa_gtyp_raw_eval(rawret, sktmap, st0, None))
             rbase = (None if (fhit is None) else xa_gtyp_norm_base(tail(fhit)))
-            ret = (ret0 if (not (rawret is None)) else (None if al_truthy(xa_typ_stypes_generic_p(rbase, st0)) else rbase))
-            mset = xa_typ_scan_mset_loop(body, None)
+            ret = (ret0 if (not (rawret is None)) else (None if (al_truthy(has_gen) and al_truthy(xa_typ_stypes_generic_p(rbase, st0))) else rbase))
+            mset = msets.get(fn)
             env0 = xa_gtyp_env_bind_params(params, ptypes, cons(None, None))
             state = [fn, funs, ft2, st0, mset, grtbl, None, sktmap, wlim]
             dyn = xa_gtyp_chk_loop(xa_gtyp_chk_push_seq(body, env0, ret, None), state, cons(None, (1 if (wlim is None) else w)))
-            return xa_gtyp_chk_defuns(tail(names), funs, ft2, st0, grtbl, wlim, (w if (wlim is None) else tail(dyn)))
+            return xa_gtyp_chk_defuns(tail(names), funs, ft2, st0, has_gen, msets, grtbl, wlim, (w if (wlim is None) else tail(dyn)))
 
-# Whole-module generic typechecking pass: runs two return-inference rounds then checks all functions and
-# top-level forms.
+# Whole-module generic typechecking pass: caches mutable sets once, runs two return-inference rounds, then checks
+# all functions and top-level forms.
 def xa_gtyp_check_mod(names, funs, tops, ft2, st0):
     return xa_gtyp_check_mod_lim(names, funs, tops, ft2, st0, None)
 
@@ -16877,11 +16971,13 @@ def xa_gtyp_check_mod(names, funs, tops, ft2, st0):
 # sub-expression type charges its size to one clock (`xa-gtyp-charge`), so reusing a near-limit inferred type
 # thousands of times fails fast instead of costing seconds.
 def xa_gtyp_check_mod_lim(names, funs, tops, ft2, st0, wlim):
-    r1 = xa_gtyp_infer_round(names, funs, ft2, st0, None, wlim, 1)
+    has_gen = xa_sb_has_p(" ?has_gen", st0)
+    msets = xa_gtyp_build_msets(names, funs, {})
+    r1 = xa_gtyp_infer_round(names, funs, ft2, st0, has_gen, msets, None, wlim, 1)
     gr1 = head(r1)
-    r2 = (r1 if (gr1 is None) else xa_gtyp_infer_round(names, funs, ft2, st0, gr1, wlim, tail(r1)))
+    r2 = (r1 if (gr1 is None) else xa_gtyp_infer_round(names, funs, ft2, st0, has_gen, msets, gr1, wlim, tail(r1)))
     gr2 = head(r2)
-    w3 = xa_gtyp_chk_defuns(names, funs, ft2, st0, gr2, wlim, tail(r2))
+    w3 = xa_gtyp_chk_defuns(names, funs, ft2, st0, has_gen, msets, gr2, wlim, tail(r2))
     if (tops is None):
         return True
     else:

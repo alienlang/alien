@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 864 fns, 0 structs | 133 effectful]
+# [Alien pure view (python) | 867 fns, 0 structs | 133 effectful]
 # effects: sys-exec=2, xa-jit-call=2, io=8
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1887,93 +1887,135 @@ def xa_init_preintern_quotes(quos, slot, maxs, totw, wacc, mod):
         nmod = nth(2, r)
         return xa_init_preintern_quotes(tail(quos), slot, nmax, al_wrap((totw + qw)), cons(cons(qw, ent), wacc), nmod)
 
-# Emit a pre-interned string literal load into register `reg` directly onto a reverse IR accumulator.
+# Emit a pre-interned string literal load into register `reg` as pre-normalized numeric IR onto a reverse accumulator.
 def xa_init_emit_str_buf(s, reg, qenv, acc):
     if al_num_eq(al_len(s), 0):
-        return xa_asm(acc, mov_rrip(reg, "rt_val_empty_str"))
+        return cons([16, reg, "rt_val_empty_str"], acc)
     else:
-        lbl = xa_init_qenv_lbl("xstr_", xa_sb_get_val(s, al_at(qenv, 1)), al_at(qenv, 3))
-        return xa_asm(acc, lea_rip(reg, lbl), add_ri(reg, 2))
+        lbl = xa_init_qenv_lbl("xstr_", (al_at(qenv, 1)).get(s), al_at(qenv, 3))
+        return cons([11, reg, 2], cons([15, reg, lbl], acc))
 
-# Emit a quoted map literal onto a reverse IR accumulator without touching `mod` or `fnctx`.
+# Test whether a quoted datum can load directly into any GPR without runtime calls, GC, or clobbering rax/rsi.
+def xa_init_qval_atom_p(qv):
+    return (al_bool((qv is None)) or ((numberp(qv) and al_bool((not f64p(qv)))) or (stringp(qv) or symbolp(qv))))
+
+# Emit a quoted map literal into rax as pre-normalized numeric IR onto a reverse accumulator.
 def xa_init_emit_qmap_buf(pairs, slot, qenv, acc):
-    a1 = xa_init_emit_qval_buf(pairs, slot, qenv, acc)
-    return xa_asm(a1, mov_rr(7, 0), call("rt_b_map_from_pairs"))
+    a1 = xa_init_emit_qval_dst(pairs, 7, slot, qenv, acc)
+    return cons([9, "rt_b_map_from_pairs"], a1)
 
-# Emit quoted vector elements into descending stack slots directly onto a reverse IR accumulator.
+# Emit quoted vector elements into descending stack slots as pre-normalized numeric IR onto a reverse accumulator.
 def xa_init_emit_qvec_loop_buf(elems, sl, slot1, qenv, acc):
     if (elems is None):
         return acc
     else:
-        a1 = xa_init_emit_qval_buf(head(elems), slot1, qenv, acc)
-        a2 = xa_asm(a1, mov_mr(5, xa_slot_off(sl), 0))
-        return xa_init_emit_qvec_loop_buf(tail(elems), al_wrap((sl - 1)), slot1, qenv, a2)
+        __th_1 = acc
+        __th_2 = xa_init_emit_qval_dst(head(elems), 0, slot1, qenv, __th_1)
+        __th_3 = cons([3, 5, xa_slot_off(sl), 0], __th_2)
+        return xa_init_emit_qvec_loop_buf(tail(elems), al_wrap((sl - 1)), slot1, qenv, __th_3)
 
-# Emit a quoted vector literal `#(...)` directly onto a reverse IR accumulator.
+# Emit a quoted vector literal `#(...)` into rax as pre-normalized numeric IR onto a reverse accumulator.
 def xa_init_emit_qvec_buf(elems, slot, qenv, acc):
     n = xa_list_len(elems)
     if al_num_eq(n, 0):
-        return xa_asm(acc, mov_ri(7, 0), mov_ri(6, 0), call("rt_b_vec"))
+        return cons([9, "rt_b_vec"], cons([4, 6, 0], cons([4, 7, 0], acc)))
     else:
         slot1 = al_wrap((slot + n))
         topsl = al_wrap((slot1 - 1))
         a1 = xa_init_emit_qvec_loop_buf(elems, topsl, slot1, qenv, acc)
-        return xa_asm(a1, mov_ri(7, n), lea_rm(6, 5, xa_slot_off(topsl)), call("rt_b_vec"))
+        return cons([9, "rt_b_vec"], cons([14, 6, 5, xa_slot_off(topsl)], cons([4, 7, n], a1)))
 
-# Emit a quoted list's right-to-left `rt_b_cons` loop directly onto a reverse IR accumulator.
+# Emit a quoted list's right-to-left `rt_b_cons` loop directly as pre-normalized numeric IR, keeping atom-car
+# steps in registers (`mov rsi, rax`) and spilling to GC-rooted `[rbp+toff]` only before compound-car calls.
 def xa_init_emit_qlist_cons_buf(revs, toff, slot1, qenv, acc):
     if (revs is None):
         return acc
     else:
-        a1 = xa_init_emit_qval_buf(head(revs), slot1, qenv, acc)
-        a2 = xa_asm(a1, mov_rr(7, 0), mov_rm(6, 5, toff), call("rt_b_cons"))
-        if (tail(revs) is None):
-            return a2
+        el = head(revs)
+        if al_truthy(xa_init_qval_atom_p(el)):
+            __th_1 = acc
+            __th_2 = cons([1, 6, 0], __th_1)
+            __th_3 = xa_init_emit_qval_dst(el, 7, slot1, qenv, __th_2)
+            __th_4 = cons([9, "rt_b_cons"], __th_3)
+            return xa_init_emit_qlist_cons_buf(tail(revs), toff, slot1, qenv, __th_4)
         else:
-            return xa_init_emit_qlist_cons_buf(tail(revs), toff, slot1, qenv, xa_asm(a2, mov_mr(5, toff, 0)))
+            a1 = cons([3, 5, toff, 0], acc)
+            a2 = xa_init_emit_qval_dst(el, 7, slot1, qenv, a1)
+            a3 = cons([9, "rt_b_cons"], cons([2, 6, 5, toff], a2))
+            return xa_init_emit_qlist_cons_buf(tail(revs), toff, slot1, qenv, a3)
 
-# Emit a quoted list spine directly onto a reverse IR accumulator without `xa-cmod` or `xa-fnctx` allocations.
+# Emit a quoted list spine into rax as pre-normalized numeric IR without `xa-cmod` or `xa-fnctx` allocations.
 def xa_init_emit_qlist_buf(qv, slot, qenv, acc):
     sp = xa_qpair_split(qv, None)
     revs = head(sp)
     tail_2 = tail(sp)
     toff = xa_slot_off(slot)
     slot1 = al_wrap((slot + 1))
-    a1 = xa_init_emit_qval_buf(tail_2, slot1, qenv, acc)
-    a2 = xa_asm(a1, mov_mr(5, toff, 0))
-    return xa_init_emit_qlist_cons_buf(revs, toff, slot1, qenv, a2)
+    el0 = head(revs)
+    if al_truthy(xa_init_qval_atom_p(el0)):
+        __th_1 = acc
+        __th_2 = xa_init_emit_qval_dst(tail_2, 6, slot1, qenv, __th_1)
+        __th_3 = xa_init_emit_qval_dst(el0, 7, slot1, qenv, __th_2)
+        __th_4 = cons([9, "rt_b_cons"], __th_3)
+        return xa_init_emit_qlist_cons_buf(tail(revs), toff, slot1, qenv, __th_4)
+    else:
+        a1 = xa_init_emit_qval_dst(tail_2, 0, slot1, qenv, acc)
+        a2 = cons([3, 5, toff, 0], a1)
+        a3 = xa_init_emit_qval_dst(el0, 7, slot1, qenv, a2)
+        a4 = cons([9, "rt_b_cons"], cons([2, 6, 5, toff], a3))
+        return xa_init_emit_qlist_cons_buf(tail(revs), toff, slot1, qenv, a4)
 
-# Emit IR materializing a pre-interned quoted datum into `rax` directly onto a reverse IR accumulator.
-def xa_init_emit_qval_buf(qv, slot, qenv, acc):
+# Emit pre-normalized numeric IR materializing a pre-interned quoted datum into GPR `dst` (0=rax, 6=rsi, 7=rdi).
+def xa_init_emit_qval_dst(qv, dst, slot, qenv, acc):
     if (qv is None):
-        return xa_asm(acc, mov_ri(0, 7))
-    elif numberp(qv):
+        return cons([4, dst, 7], acc)
+    elif (numberp(qv) and (not f64p(qv))):
         if al_truthy(xa_fixnum_fits(qv)):
-            return xa_asm(acc, mov_ri(0, (qv * 8)))
+            return cons([4, dst, (qv * 8)], acc)
         else:
-            lbl = xa_init_qenv_lbl("xbig_", xa_sb_get_val(str(qv), al_at(qenv, 2)), al_at(qenv, 3))
-            return xa_asm(acc, mov_rrip(0, lbl))
+            lbl = xa_init_qenv_lbl("xbig_", (al_at(qenv, 2)).get(str(qv)), al_at(qenv, 3))
+            return cons([16, dst, lbl], acc)
     elif stringp(qv):
-        return xa_init_emit_str_buf(qv, 0, qenv, acc)
+        return xa_init_emit_str_buf(qv, dst, qenv, acc)
     elif symbolp(qv):
         low = string_downcase(str(qv))
         if al_equal(low, "t"):
-            return xa_asm(acc, mov_rrip(0, "rt_val_t"))
+            return cons([16, dst, "rt_val_t"], acc)
         else:
-            lbl = xa_init_qenv_lbl("xsym_", xa_sb_get_val(low, al_at(qenv, 0)), al_at(qenv, 3))
-            return xa_asm(acc, mov_rrip(0, lbl))
+            lbl = xa_init_qenv_lbl("xsym_", (al_at(qenv, 0)).get(low), al_at(qenv, 3))
+            return cons([16, dst, lbl], acc)
     elif f64p(qv):
-        return xa_asm(xa_init_emit_str_buf(f64_to_str(qv), 7, qenv, acc), call("rt_b_f64"))
+        a1 = cons([9, "rt_b_f64"], xa_init_emit_str_buf(f64_to_str(qv), 7, qenv, acc))
+        if al_num_eq(dst, 0):
+            return a1
+        else:
+            return cons([1, dst, 0], a1)
     elif (pairp(qv) is None):
         raise RuntimeError(("Unsupported quoted literal value: " + format_sexp(qv)))
     elif (symbolp(head(qv)) and al_equal(str(head(qv)), "__xa_vec_lit")):
-        return xa_init_emit_qvec_buf(tail(qv), slot, qenv, acc)
+        a1 = xa_init_emit_qvec_buf(tail(qv), slot, qenv, acc)
+        if al_num_eq(dst, 0):
+            return a1
+        else:
+            return cons([1, dst, 0], a1)
     elif (symbolp(head(qv)) and al_equal(str(head(qv)), "__xa_map_lit")):
-        return xa_init_emit_qmap_buf(tail(qv), slot, qenv, acc)
+        a1 = xa_init_emit_qmap_buf(tail(qv), slot, qenv, acc)
+        if al_num_eq(dst, 0):
+            return a1
+        else:
+            return cons([1, dst, 0], a1)
     else:
-        return xa_init_emit_qlist_buf(qv, slot, qenv, acc)
+        a1 = xa_init_emit_qlist_buf(qv, slot, qenv, acc)
+        if al_num_eq(dst, 0):
+            return a1
+        else:
+            return cons([1, dst, 0], a1)
 
-# Stream-compile a slice of quotes one quote at a time (emit -> peephole -> assemble) into a local assembler state.
+# Emit IR materializing a pre-interned quoted datum into `rax` directly onto a reverse IR accumulator.
+def xa_init_emit_qval_buf(qv, slot, qenv, acc):
+    return xa_init_emit_qval_dst(qv, 0, slot, qenv, acc)
+
+# Stream-compile a slice of quotes one quote at a time directly from pre-normalized label-free IR into `csst`.
 def xa_init_par_quotes_loop(quos, slot, o2p, qenv, csst):
     if (quos is None):
         return csst
@@ -1982,11 +2024,10 @@ def xa_init_par_quotes_loop(quos, slot, o2p, qenv, csst):
         qid = head(ent)
         qv = tail(ent)
         qlbl = xa_init_qenv_lbl("xq_", qid, al_at(qenv, 3))
-        a1 = xa_init_emit_qval_buf(qv, slot, qenv, None)
-        a2 = xa_asm(a1, mov_ripr(qlbl, 0))
+        a1 = xa_init_emit_qval_dst(qv, 0, slot, qenv, None)
+        a2 = cons([17, qlbl, 0], a1)
         ir = reverse(a2)
-        opt = (xa_peephole_o2(ir) if al_truthy(o2p) else xa_peephole(ir))
-        nsst = xa_stream_add_fn_ir(opt, 0, csst)
+        nsst = xa_stream_add_fn_ir_norm(ir, head(csst), 0, nth(1, csst), nth(2, csst))
         return xa_init_par_quotes_loop(tail(quos), slot, o2p, qenv, nsst)
 
 # `pmap-vec` worker compiling one contiguous weight-balanced quote chunk into packed `(cpos plen pvec rels)` bytes.
@@ -10445,6 +10486,10 @@ def xa_air_m4b_data_bclos(refs, tbl, acc):
             arity = nth(1, spec)
             return xa_air_m4b_data_bclos(tail(refs), tbl, xa_rt_data_bclo(clbl, flbl, arity, acc))
 
+# Emit a labeled zero-initialized byte block of size `n` in M4b `.data`.
+def xa_air_m4b_data_z(lbl, n, acc):
+    return xa_asm(acc, label(lbl), zero_bytes(n))
+
 # Emit all mutable runtime global scalars, spinlocks, actor/pool/networking state, and CLI option slots for M4b.
 def xa_air_m4b_rt_data_scalars(acc):
     __th_1 = acc
@@ -10470,8 +10515,8 @@ def xa_air_m4b_rt_data_scalars(acc):
     __th_21 = xa_rt_data_q("rt_msg_slab_head", 0, __th_20)
     __th_22 = xa_rt_data_q("rt_msg_slab_cnt", 0, __th_21)
     __th_23 = xa_rt_data_q("rt_xf_blk_lock", 0, __th_22)
-    __th_24 = xa_rt_data_q("rt_xf_blk_head", 0, __th_23)
-    __th_25 = xa_rt_data_q("rt_xf_blk_cnt", 0, __th_24)
+    __th_24 = xa_air_m4b_data_z("rt_xf_blk_head", 40, __th_23)
+    __th_25 = xa_air_m4b_data_z("rt_xf_blk_cnt", 40, __th_24)
     __th_26 = xa_rt_data_q("rt_dead_thr_lock", 0, __th_25)
     __th_27 = xa_rt_data_q("rt_dead_thr_head", 0, __th_26)
     __th_28 = xa_rt_data_q("rt_pool_lock", 0, __th_27)

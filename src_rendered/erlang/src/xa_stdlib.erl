@@ -21,19 +21,13 @@ xa_std_join_pass(Xs, Acc) ->
         end
     end.
 
-%% Repeatedly pairs and concatenates string chunks into one string without quadratic copying.
+%% Joins a list of string chunks in one linear O(N) pass via native string-join.
 xa_std_join_chunks(Xs) ->
-    case (Xs =:= nil orelse Xs =:= []) of
-        true -> "";
-        false -> case al_null(al_cdr(Xs)) of
-            true -> al_car(Xs);
-            false -> xa_std_join_chunks(xa_std_join_pass(Xs, nil))
-        end
-    end.
+    string_join(Xs, "").
 
-%% Reverses an accumulated chunk list and joins it via balanced-tree concatenation.
+%% Reverses an accumulated chunk list and joins it in one linear O(N) pass via native string-join.
 xa_std_join_rev(Rxs) ->
-    xa_std_join_chunks(lists:reverse(Rxs)).
+    string_join(lists:reverse(Rxs), "").
 
 %% Builds an indentation string in 8-space chunks then single spaces to minimize conses.
 xa_std_spaces_loop(N, Acc) ->

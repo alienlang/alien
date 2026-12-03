@@ -3550,7 +3550,7 @@
     (t (split-rel-segs-loop rel (fx+ i 1) n start acc))))
 
 ;; Walks every path component from cur down through segs, rejecting any symlink or traversal segment.
-(def- check-no-symlinks-loop (cur segs) !fs-ro
+(def- check-no-symlinks-loop (cur segs) (!fs-ro !try)
   (if (null segs)
     (cons 'ok t)
     (let ((seg (car segs)))
@@ -3562,14 +3562,14 @@
             (check-no-symlinks-loop nxt (cdr segs))))))))
 
 ;; Walks upward from dir until an existing filesystem entry is found, stopping at '/'.
-(def- find-existing-ancestor (dir) !fs-ro
+(def- find-existing-ancestor (dir) (!fs-ro !try)
   (if (or (sh/exists-p dir) (fs/symlink-p dir))
     dir
     (let ((par (sh/dirname dir)))
       (if (equal par dir) dir (find-existing-ancestor par)))))
 
 ;; Verifies target stays inside resolved-root and no component from root to target is a symlink.
-(def- ensure-safe-output-path (target resolved-root) !fs-ro
+(def- ensure-safe-output-path (target resolved-root) (!fs-ro !try)
   (let ((rel (rel-to-root target resolved-root)))
     (if (or (null rel) (fx= (len rel) 0))
       (cons 'err (cat "Refusing to write outside root " resolved-root ": " target))
@@ -3700,7 +3700,7 @@
        (if (equal par dir) nil (walk-up-repo par))))))
 
 ;; Resolves the parent directory of argv[0] canonically via exp.fs_safe/realpath-m, or nil if unavailable.
-(def- resolved-argv0-dir () (!io !fs-ro)
+(def- resolved-argv0-dir () (!io !fs-ro !try)
   (let ((argv0 (car (sys-argv))))
     (if (and (stringp argv0) (fx> (len argv0) 0))
       (let ((rp (fs/realpath-m argv0)))
@@ -3708,7 +3708,7 @@
       nil)))
 
 ;; Resolves the parent directory of ALIEN_SCRIPT_PATH canonically via exp.fs_safe/realpath-m, or nil if unset.
-(def- resolved-script-dir () (!fs-ro !exec)
+(def- resolved-script-dir () (!fs-ro !exec !try)
   (let ((sp (sh/getenv "ALIEN_SCRIPT_PATH")))
     (if (and (stringp sp) (fx> (len sp) 0))
       (let ((rp (fs/realpath-m sp)))
@@ -3716,7 +3716,7 @@
       nil)))
 
 ;; Resolves the default --root preferring dirs with bench/results.json (CWD, ALIEN_SCRIPT_PATH, then argv[0]), else README+benchmarks, else CWD.
-(def- find-default-root () (!io !fs-ro !exec)
+(def- find-default-root () (!io !fs-ro !exec !try)
   (let* ((cwd (sys-getcwd))
          (script-dir (resolved-script-dir))
          (bin-dir (resolved-argv0-dir))
@@ -3729,7 +3729,7 @@
     (if (not (null r6)) r6 cwd)))
 
 ;; Resolves path p canonically via exp.fs_safe/realpath-m, returning (ok . canon) or (err . msg).
-(def- resolve-path-strict (p) !fs-ro
+(def- resolve-path-strict (p) (!fs-ro !try)
   (let ((r (fs/realpath-m p)))
     (if (null (car r))
       (cons 'err (cat "failed to resolve path '" p "': " (cdr r)))
@@ -3825,7 +3825,7 @@
           (t (cons 'ok (cdr dec))))))))
 
 ;; Preflights output path safety for every planned output before writing any file to disk.
-(def- preflight-safe-outputs (outputs root) !fs-ro
+(def- preflight-safe-outputs (outputs root) (!fs-ro !try)
   (if (null outputs)
     (cons 'ok t)
     (let ((r (ensure-safe-output-path (car (car outputs)) root)))

@@ -30,20 +30,14 @@ pub fn xa_std_join_pass(xs: Val, acc: Val) -> Val {
     }
 }
 
-/// Repeatedly pairs and concatenates string chunks into one string without quadratic copying.
+/// Joins a list of string chunks in one linear O(N) pass via native string-join.
 pub fn xa_std_join_chunks(xs: Val) -> Val {
-    if xs.is_none() {
-        ""
-    } else if tail(xs).is_none() {
-        head(xs)
-    } else {
-        xa_std_join_chunks(xa_std_join_pass(xs, None))
-    }
+    string_join(xs, "")
 }
 
-/// Reverses an accumulated chunk list and joins it via balanced-tree concatenation.
+/// Reverses an accumulated chunk list and joins it in one linear O(N) pass via native string-join.
 pub fn xa_std_join_rev(rxs: Val) -> Val {
-    xa_std_join_chunks(reverse(rxs))
+    string_join(reverse(rxs), "")
 }
 
 /// Builds an indentation string in 8-space chunks then single spaces to minimize conses.

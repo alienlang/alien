@@ -59,7 +59,7 @@
     (rep-list s (fx- n 1) (cons s acc))))
 
 ;; Tests symlink-p on regular files, directories, symlinks, dangling links, loops, and NUL bytes.
-(def test-symlink-p (ws outside) (!fs-ro)
+(def test-symlink-p (ws outside) (!fs-ro !try)
   (let ((reg-f (cat ws "/f1.txt"))
         (sub-d (cat ws "/subdir"))
         (sym-f (cat ws "/link_f1"))
@@ -79,10 +79,12 @@
     (assert-true "symlink-p on escaping symlink" (fs/symlink-p esc))
     ;; Embedded NUL byte and empty path handling
     (assert-false "symlink-p on NUL path returns nil" (fs/symlink-p nul-p))
-    (assert-false "symlink-p on empty path returns nil" (fs/symlink-p ""))))
+    (assert-false "symlink-p on empty path returns nil" (fs/symlink-p ""))
+    ;; ELOOP through symlink-loop intermediate returns nil instead of throwing
+    (assert-false "symlink-p through symlink loop returns nil" (fs/symlink-p (cat loop1 "/child")))))
 
 ;; Tests realpath-m on empty paths, relative, '.', '..', nested symlinks, dangling, loops, and NUL.
-(def test-realpath-m (ws outside) (!fs-ro)
+(def test-realpath-m (ws outside) (!fs-ro !try)
   ;; Empty path
   (let ((r-empty (fs/realpath-m "")))
     (assert-false "realpath-m empty path fails" (car r-empty)))
@@ -124,7 +126,7 @@
     (assert-equal "realpath-m on NUL error message" "path contains NUL byte" (cdr r-nul))))
 
 ;; Tests resolve-canonical confinement, detecting escaping symlinks, symlink parents, and loops.
-(def test-resolve-canonical (ws outside base-dir) (!fs-ro)
+(def test-resolve-canonical (ws outside base-dir) (!fs-ro !try)
   ;; Normal file inside workspace
   (let ((res-f1 (fs/resolve-canonical ws "f1.txt")))
     (assert-true "resolve-canonical f1 ok" (car res-f1))
@@ -182,7 +184,7 @@
     (assert-false "resolve-canonical loop fails" (car res-loop))))
 
 ;; Tests walk-files-safe traversal filtering out escapes, dangling links, FIFOs, and directory loops.
-(def test-walk-files-safe (ws outside) (!fs-ro)
+(def test-walk-files-safe (ws outside) (!fs-ro !try)
   (let ((res (fs/walk-files-safe ws ws)))
     (assert-true "walk-files-safe ok" (car res))
     (assert-all-under "walk-files-safe containment" (cdr res) ws)
@@ -240,7 +242,7 @@
 
 ;; [LOW 12] Non-directory intermediates fail like the kernel's ENOTDIR; missing components resolve lexically and
 ;; re-enter real directories after "..", where symlinks are resolved again.
-(def test-resolution-edges (ws) !fs-ro
+(def test-resolution-edges (ws) (!fs-ro !try)
   (assert-fail-msg "realpath-m file/.. fails" (fs/realpath-m (cat ws "/f1.txt/..")) "not a directory")
   (assert-fail-msg "resolve-canonical f1.txt/.. fails" (fs/resolve-canonical ws "f1.txt/..") "not a directory")
   (assert-false "resolve-canonical through file fails" (car (fs/resolve-canonical ws "subdir/f2.txt/deeper/x")))
@@ -339,9 +341,10 @@
     (sh-ok (list "/bin/ln" "-s" outside (cat priv "/out_link")))
     ;; mode 000: neither listable nor searchable
     (sh-ok (list "/bin/chmod" "000" priv))
+    (assert-false "M-2 symlink-p under unsearchable dir returns nil" (fs/symlink-p (cat priv "/inner.txt")))
     (assert-fail-msg "H2 unsearchable dir denies escaping path"
                      (fs/resolve-canonical pw "priv/out_link/secret.txt") "cannot read directory")
-    (assert-false "H2 realpath-m fails closed" (car (fs/realpath-m (cat priv "/out_link/secret.txt"))))
+    (assert-fail-msg "H2 realpath-m fails closed" (fs/realpath-m (cat priv "/out_link/secret.txt")) "cannot read directory")
     (assert-false "H2 missing entry under unsearchable dir fails closed" (car (fs/resolve-canonical pw "priv/nope.txt")))
     (assert-fail-msg "M15 walk with unreadable subdir fails" (fs/walk-files-safe pw pw) priv)
     ;; mode 0444: names listable, entries not stat-able
