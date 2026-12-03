@@ -1946,6 +1946,84 @@
 ;; (shared by the legacy code generator and the buffer-based init/quote emitters).
 (def xa-slot-off ((slot i64)) -> i64 (let ((s8 (* slot 8))) (- -40 s8)))
 
+;; Emits one static 40-byte first-class builtin closure descriptor (header 10272, entry label, arity, nenv=0, self=nil),
+;; self-aligned to 8 bytes: its tagged value is address + 4, so an odd start after an unaligned record reads as tag 5.
+(def xa-rt-data-bclo (clbl flbl arity acc)
+  (xa-asm acc
+    (align8)
+    (label clbl)
+    (quad-data 10272)
+    (quad-label flbl)
+    (quad-data arity)
+    (quad-data 0)
+    (quad-data 7)))
+
+;; Pack an even-length list of 32-bit unsigned constants into little-endian 64-bit .data quad words.
+(def xa-rt-act-emit-u32s-onto (xs acc)
+  (if (null xs)
+    acc
+    (let* ((w0 (car xs))
+           (w1 (nth 1 xs))
+           (q (+ (* w1 4294967296) w0)))
+      (xa-rt-act-emit-u32s-onto (cdr (cdr xs)) (xa-asm acc (quad-data q))))))
+
+;; Return the 64 FIPS 180-4 SHA-256 round constants K[0..63].
+(def xa-rt-act-sha-k-list ()
+  '(1116352408 1899447441 3049323471 3921009573 961987163 1508970993 2453635748 2870763221
+    3624381080 310598401 607225278 1426881987 1925078388 2162078206 2614888103 3248222580
+    3835390401 4022224774 264347078 604807628 770255983 1249150122 1555081692 1996064986
+    2554220882 2821834349 2952996808 3210313671 3336571891 3584528711 113926993 338241895
+    666307205 773529912 1294757372 1396182291 1695183700 1986661051 2177026350 2456956037
+    2730485921 2820302411 3259730800 3345764771 3516065817 3600352804 4094571909 275423344
+    430227734 506948616 659060556 883997877 958139571 1322822218 1537002063 1747873779
+    1955562222 2024104815 2227730452 2361852424 2428436474 2756734187 3204031479 3329325298))
+
+;; Emit one 4-round Intel SHA-NI group g (0..15) with interleaved message schedule expansion.
+;; Expects rsi=block64, r8=&K32[0], xmm1=STATE0[A,B,E,F], xmm2=STATE1[C,D,G,H], xmm8=SHUF_MASK.
+(def xa-rt-act-emit-shani-group-onto (g acc)
+  (let* ((m0 (+ 3 (fxand g 3)))
+         (m1 (+ 3 (fxand (+ g 1) 3)))
+         (m3 (+ 3 (fxand (+ g 3) 3)))
+         (koff (* g 16))
+         (a1 (if (< g 4)
+               (xa-asm acc
+                 (movdqu-xm m0 6 koff)
+                 (pshufb-xx m0 8))
+               acc))
+         (a2 (xa-asm a1
+               (movdqu-xm 0 8 koff)
+               (paddd-xx 0 m0)
+               (sha256rnds2-xx 2 1)))
+         (a3 (if (and (>= g 3) (<= g 14))
+               (xa-asm a2
+                 (movdqa-xx 7 m0)
+                 (palignr-xxi 7 m3 4)
+                 (paddd-xx m1 7)
+                 (sha256msg2-xx m1 m0))
+               a2))
+         (a4 (xa-asm a3
+               (pshufd-xxi 0 0 14)
+               (sha256rnds2-xx 1 2))))
+    (if (and (>= g 1) (<= g 12))
+      (xa-asm a4 (sha256msg1-xx m3 m0))
+      a4)))
+
+;; Tail-recursively emit all 16 4-round SHA-NI groups (rounds 0..63).
+(def xa-rt-act-emit-shani-groups-loop (g acc)
+  (if (>= g 16)
+    acc
+    (xa-rt-act-emit-shani-groups-loop (+ g 1) (xa-rt-act-emit-shani-group-onto g acc))))
+
+;; Emit the shared 64-round SHA-NI block compression core (saves initial STATE0/STATE1 in xmm9/xmm10 and adds back).
+;; Preserves all GPRs and xmm8; clobbers xmm0, xmm3..7, xmm9..10 and updates xmm1/xmm2 in place.
+(def xa-rt-act-emit-shani-64rounds-onto (acc)
+  (->> (xa-asm acc
+         (movdqa-xx 9 1)
+         (movdqa-xx 10 2))
+    (xa-rt-act-emit-shani-groups-loop 0)
+    (xa-op2 "paddd-xx" 1 9)
+    (xa-op2 "paddd-xx" 2 10)))
+
 ;; Compare two equal-length strings right-to-left so label suffixes (e.g. .L123) diverge immediately.
 (def xa-str-cmp-rev ((s1 str) (s2 str) (idx i64)) -> i64
   (if (fx< idx 0)
@@ -33110,18 +33188,6 @@
     (mov-rr 0 14)
     xa-rt-epi-onto))
 
-;; Emits one static 40-byte first-class builtin closure descriptor (header 10272, entry label, arity, nenv=0, self=nil),
-;; self-aligned to 8 bytes: its tagged value is address + 4, so an odd start after an unaligned record reads as tag 5.
-(def xa-rt-data-bclo (clbl flbl arity acc)
-  (xa-asm acc
-    (align8)
-    (label clbl)
-    (quad-data 10272)
-    (quad-label flbl)
-    (quad-data arity)
-    (quad-data 0)
-    (quad-data 7)))
-
 ;; Macro helper expanding one (suffix arity [target-label]) spec into a threaded xa-rt-data-bclo emitter call.
 (def- xa-rt-bclo-step (spec)
   (cond
@@ -45198,26 +45264,6 @@
     acc
     (xa-rt-act-emit-quads-onto (cdr xs) (xa-asm acc (quad-data (car xs))))))
 
-;; Pack an even-length list of 32-bit unsigned constants into little-endian 64-bit .data quad words.
-(def xa-rt-act-emit-u32s-onto (xs acc)
-  (if (null xs)
-    acc
-    (let* ((w0 (car xs))
-           (w1 (nth 1 xs))
-           (q (+ (* w1 4294967296) w0)))
-      (xa-rt-act-emit-u32s-onto (cdr (cdr xs)) (xa-asm acc (quad-data q))))))
-
-;; Return the 64 FIPS 180-4 SHA-256 round constants K[0..63].
-(def xa-rt-act-sha-k-list ()
-  '(1116352408 1899447441 3049323471 3921009573 961987163 1508970993 2453635748 2870763221
-    3624381080 310598401 607225278 1426881987 1925078388 2162078206 2614888103 3248222580
-    3835390401 4022224774 264347078 604807628 770255983 1249150122 1555081692 1996064986
-    2554220882 2821834349 2952996808 3210313671 3336571891 3584528711 113926993 338241895
-    666307205 773529912 1294757372 1396182291 1695183700 1986661051 2177026350 2456956037
-    2730485921 2820302411 3259730800 3345764771 3516065817 3600352804 4094571909 275423344
-    430227734 506948616 659060556 883997877 958139571 1322822218 1537002063 1747873779
-    1955562222 2024104815 2227730452 2361852424 2428436474 2756734187 3204031479 3329325298))
-
 ;; Return the 8 FIPS 180-4 SHA-256 initial hash state words H0[0..7].
 (def xa-rt-act-sha-h0-list ()
   '(1779033703 3144134277 1013904242 2773480762 1359893119 2600822924 528734635 1541459225))
@@ -45293,52 +45339,6 @@
 ;;; Builtins (sha256 str) and (hmac-sha256 key msg): 32-byte raw digest as an immutable string (no capability required).
 ;;; Inside xa-jit-sandbox (gs:320 == 2) they charge step fuel of 1 + len/64 (one unit per SHA-256 block) so hashing cannot hide CPU time.
 ;;; (xa-rt-act-emit-sha-builtins-onto continued, part 2)
-;; Emit one 4-round Intel SHA-NI group g (0..15) with interleaved message schedule expansion.
-;; Expects rsi=block64, r8=&K32[0], xmm1=STATE0[A,B,E,F], xmm2=STATE1[C,D,G,H], xmm8=SHUF_MASK.
-(def xa-rt-act-emit-shani-group-onto (g acc)
-  (let* ((m0 (+ 3 (fxand g 3)))
-         (m1 (+ 3 (fxand (+ g 1) 3)))
-         (m3 (+ 3 (fxand (+ g 3) 3)))
-         (koff (* g 16))
-         (a1 (if (< g 4)
-               (xa-asm acc
-                 (movdqu-xm m0 6 koff)
-                 (pshufb-xx m0 8))
-               acc))
-         (a2 (xa-asm a1
-               (movdqu-xm 0 8 koff)
-               (paddd-xx 0 m0)
-               (sha256rnds2-xx 2 1)))
-         (a3 (if (and (>= g 3) (<= g 14))
-               (xa-asm a2
-                 (movdqa-xx 7 m0)
-                 (palignr-xxi 7 m3 4)
-                 (paddd-xx m1 7)
-                 (sha256msg2-xx m1 m0))
-               a2))
-         (a4 (xa-asm a3
-               (pshufd-xxi 0 0 14)
-               (sha256rnds2-xx 1 2))))
-    (if (and (>= g 1) (<= g 12))
-      (xa-asm a4 (sha256msg1-xx m3 m0))
-      a4)))
-
-;; Tail-recursively emit all 16 4-round SHA-NI groups (rounds 0..63).
-(def xa-rt-act-emit-shani-groups-loop (g acc)
-  (if (>= g 16)
-    acc
-    (xa-rt-act-emit-shani-groups-loop (+ g 1) (xa-rt-act-emit-shani-group-onto g acc))))
-
-;; Emit the shared 64-round SHA-NI block compression core (saves initial STATE0/STATE1 in xmm9/xmm10 and adds back).
-;; Preserves all GPRs and xmm8; clobbers xmm0, xmm3..7, xmm9..10 and updates xmm1/xmm2 in place.
-(def xa-rt-act-emit-shani-64rounds-onto (acc)
-  (->> (xa-asm acc
-         (movdqa-xx 9 1)
-         (movdqa-xx 10 2))
-    (xa-rt-act-emit-shani-groups-loop 0)
-    (xa-op2 "paddd-xx" 1 9)
-    (xa-op2 "paddd-xx" 2 10)))
-
 ;; Emit legacy rt_nsec_sha_block(rdi=ctx, rsi=block64): CPUID-gated SHA-NI fast path with scalar fallback.
 ;; Frameless leaf: clobbers only rax, rcx, r8, and xmm0..xmm10; preserves all callee-saved registers.
 (def xa-rt-act-emit-shani-block-onto (acc)
@@ -152997,6 +152997,14 @@
     (xa-o2-uniq-param-names (cdr params) (cdr pu)
       (if (null (car pu)) acc (xa-avl-put (str (car params)) t acc)))))
 
+;; Recognize a compiler-internal `(__xa_uniq ...)` wrapper marking a uniquely owned FBIP value.
+(def xa-uq-wrap-p (expr)
+  (and (pairp expr)
+    (symbolp (car expr))
+    (equal (str (car expr)) "__xa_uniq")
+    (pairp (cdr expr))
+    (pairp (cdr (cdr expr)))))
+
 ;; Adds the binders of a `let`/`let*` binding list whose initializer is a `(__xa_uniq <base> ...)` cast.
 (def xa-o2-uniq-bnds-add (bnds acc)
   (if (null (pairp bnds))
@@ -161846,26 +161854,6 @@
 (type xa-comp-expr-str-list (list str))
 (type (xa-comp-expr-pair-list a b) (list (pair a b)))
 
-;; Reserve one stack spill slot in the function context and advance the high-water max-slot watermark.
-(def xa-ctx-alloc-slot (ctx)
-  (let* ((s (xa-fnctx-xfcslot ctx))
-         (ns (+ s 1))
-         (mx (xa-max2 (xa-fnctx-xfcmaxslot ctx) ns))
-         (nctx (xa-fnctx-upd ctx :slot ns :maxslot mx)))
-    (cons s nctx)))
-
-;; Reserve a contiguous run of stack spill slots in the function context and update the max-slot watermark.
-(def xa-ctx-alloc-slots (cnt ctx)
-  (let* ((s (xa-fnctx-xfcslot ctx))
-         (ns (+ s cnt))
-         (mx (xa-max2 (xa-fnctx-xfcmaxslot ctx) ns))
-         (nctx (xa-fnctx-upd ctx :slot ns :maxslot mx)))
-    (cons s nctx)))
-
-;; Rewind the active stack-slot cursor after a scoped subexpression while preserving the max-slot watermark.
-(def xa-ctx-restore-slot (saved ctx)
-  (xa-fnctx-upd ctx :slot saved))
-
 ;; Discovered pure macro (via alien-fmt --discover-macros)
 ;; Convenience macro that rewinds the slot cursor on the context returned in the car of a codegen result pair.
 (defmacro xa-ctx-restore-car (saved res)
@@ -162015,83 +162003,11 @@
       ((equal kind 4) (xa-emit mod (mov-mr 4 (* idx 8) reg)))
       (t (xa-emit mod (mov-mr 5 (xa-slot-off idx) reg))))))
 
-;; Build a module-scoped or XAO-prefixed internal symbol label for literals, strings, symbols, or quotes.
-(def xa-obj-sym (pfx id mod)
-  (let ((op (xa-cmod-xcmobjpfx mod)))
-    (if (equal (len op) 0)
-      (cat pfx (str id))
-      (xa-cat3 op pfx (str id)))))
-
-;; Check whether a function name is module-private (`defun-local`/`def-`) in the current compilation unit.
-(def xa-is-local-fn-p (fname mod)
-  (let ((hit (xa-sb-get fname (xa-cmod-xcmlocals mod)))) (if (null hit) nil (cdr hit))))
-
-;; Resolve the assembly/link label for a function entry point in standalone or XAO object-module mode.
-(def xa-fn-lbl-of (fid fname mod)
-  (let ((op (xa-cmod-xcmobjpfx mod)))
-    (cond
-      ((equal (len op) 0) (cat "xfn_" (str fid)))
-      ((xa-is-local-fn-p fname mod) (xa-cat3 op "xfn:" fname))
-      (t (cat "xfn:" fname)))))
-
-;; Resolve the static closure-object label for a top-level function in standalone or XAO object-module mode.
-(def xa-clo-lbl-of (fid fname mod)
-  (let ((op (xa-cmod-xcmobjpfx mod)))
-    (cond
-      ((equal (len op) 0) (cat "xclo_" (str fid)))
-      ((xa-is-local-fn-p fname mod) (xa-cat3 op "xclo:" fname))
-      (t (cat "xclo:" fname)))))
-
 ;; Resolve the data label for a top-level global variable slot in standalone or XAO mode.
 (def xa-glob-lbl-of (gid gname mod)
   (if (equal (len (xa-cmod-xcmobjpfx mod)) 0)
     (cat "xg_" (str gid))
     (cat "xg:" gname)))
-
-;; Materialize an integer literal into a target register, using a tagged fixnum immediate or an interned bignum load.
-(def xa-cg-int-into (n reg mod)
-  (if (xa-fixnum-fits n)
-    (xa-cg-int-fix-into n reg mod)
-    (let* ((pair (xa-cmod-intern-big (str n) mod))
-           (bid (car pair))
-           (mod2 (cdr pair))
-           (lbl (xa-obj-sym "xbig_" bid mod2)))
-      (xa-emit mod2 (mov-rrip reg lbl)))))
-
-;; Load a small integer literal as a shifted tagged fixnum (n * 8) directly into a register.
-(def xa-cg-int-fix-into (n reg mod)
-  (let ((n8 (* n 8))) (xa-emit mod (mov-ri reg n8))))
-
-;; Materialize an integer literal into the primary result register rax.
-(def xa-cg-int (n mod) (xa-cg-int-into n 0 mod))
-
-;; Materialize a string literal into a register, loading the static empty-string singleton or an interned tagged string pointer.
-(def xa-cg-str-into (s reg mod)
-  (if (equal (len s) 0)
-    (xa-emit mod (mov-rrip reg "rt_val_empty_str"))
-    (let* ((pair (xa-cmod-intern-str s mod))
-           (sid (car pair))
-           (mod2 (cdr pair))
-           (lbl (xa-obj-sym "xstr_" sid mod2))
-           (mod3 (xa-emit mod2 (lea-rip reg lbl))))
-      (xa-emit mod3 (add-ri reg 2)))))
-
-;; Materialize a string literal into rax.
-(def xa-cg-str (s mod) (xa-cg-str-into s 0 mod))
-
-;; Materialize a case-folded symbol literal into a register from the interned symbol table or rt_val_t.
-(def xa-cg-sym-lit-into (sname reg mod)
-  (let ((low (string-downcase sname)))
-    (if (equal low "t")
-      (xa-emit mod (mov-rrip reg "rt_val_t"))
-      (let* ((pair (xa-cmod-intern-sym low mod))
-             (sid (car pair))
-             (mod2 (cdr pair))
-             (lbl (xa-obj-sym "xsym_" sid mod2)))
-        (xa-emit mod2 (mov-rrip reg lbl))))))
-
-;; Materialize a symbol literal into rax.
-(def xa-cg-sym-lit (sname mod) (xa-cg-sym-lit-into sname 0 mod))
 
 ;; Materialize any quoted datum into a register, using immediate encodings for atoms and interned quote slots for aggregates.
 (def xa-cg-quote-into (qval reg mod)
@@ -162592,14 +162508,6 @@
 (def xa-cg-arena-depth (ctx)
   (let ((d (xa-lex-lookup "__xa_arena_depth" (xa-fnctx-xfcfix ctx))))
     (if (numberp d) d 0)))
-
-;; Recognize a compiler-internal `(__xa_uniq ...)` wrapper marking a uniquely owned FBIP value.
-(def xa-uq-wrap-p (expr)
-  (and (pairp expr)
-    (symbolp (car expr))
-    (equal (str (car expr)) "__xa_uniq")
-    (pairp (cdr expr))
-    (pairp (cdr (cdr expr)))))
 
 ;; Record or clear FBIP unique-ownership metadata (tagged with arena depth) for a newly bound variable.
 (def xa-uq-fix-extend (vn rhs adepth fix)
@@ -177714,6 +177622,104 @@
     (xa-emit-hook-alias "xfn___xa_sort_keys" "xa-std-sort-keys")
     (xa-emit-hook-alias "xfn___xa_f64_parse" "xa-std-f64-parse")))
 
+;;; ---------------------------------------------------------------------------
+;;; Shared codegen helpers (moved out of the legacy xa_comp_expr.aln): object / function / closure labels,
+;;; frame-slot bookkeeping and literal materialization, used by the startup quote builder, the data and XAO
+;;; emitters and both AIR backends as well as the legacy expression compiler.
+;;; ---------------------------------------------------------------------------
+
+;; Build a module-scoped or XAO-prefixed internal symbol label for literals, strings, symbols, or quotes.
+(def xa-obj-sym (pfx id mod)
+  (let ((op (xa-cmod-xcmobjpfx mod)))
+    (if (equal (len op) 0)
+      (cat pfx (str id))
+      (xa-cat3 op pfx (str id)))))
+
+;; Check whether a function name is module-private (`defun-local`/`def-`) in the current compilation unit.
+(def xa-is-local-fn-p (fname mod)
+  (let ((hit (xa-sb-get fname (xa-cmod-xcmlocals mod)))) (if (null hit) nil (cdr hit))))
+
+;; Resolve the assembly/link label for a function entry point in standalone or XAO object-module mode.
+(def xa-fn-lbl-of (fid fname mod)
+  (let ((op (xa-cmod-xcmobjpfx mod)))
+    (cond
+      ((equal (len op) 0) (cat "xfn_" (str fid)))
+      ((xa-is-local-fn-p fname mod) (xa-cat3 op "xfn:" fname))
+      (t (cat "xfn:" fname)))))
+
+;; Resolve the static closure-object label for a top-level function in standalone or XAO object-module mode.
+(def xa-clo-lbl-of (fid fname mod)
+  (let ((op (xa-cmod-xcmobjpfx mod)))
+    (cond
+      ((equal (len op) 0) (cat "xclo_" (str fid)))
+      ((xa-is-local-fn-p fname mod) (xa-cat3 op "xclo:" fname))
+      (t (cat "xclo:" fname)))))
+
+;; Reserve one stack spill slot in the function context and advance the high-water max-slot watermark.
+(def xa-ctx-alloc-slot (ctx)
+  (let* ((s (xa-fnctx-xfcslot ctx))
+         (ns (+ s 1))
+         (mx (xa-max2 (xa-fnctx-xfcmaxslot ctx) ns))
+         (nctx (xa-fnctx-upd ctx :slot ns :maxslot mx)))
+    (cons s nctx)))
+
+;; Reserve a contiguous run of stack spill slots in the function context and update the max-slot watermark.
+(def xa-ctx-alloc-slots (cnt ctx)
+  (let* ((s (xa-fnctx-xfcslot ctx))
+         (ns (+ s cnt))
+         (mx (xa-max2 (xa-fnctx-xfcmaxslot ctx) ns))
+         (nctx (xa-fnctx-upd ctx :slot ns :maxslot mx)))
+    (cons s nctx)))
+
+;; Rewind the active stack-slot cursor after a scoped subexpression while preserving the max-slot watermark.
+(def xa-ctx-restore-slot (saved ctx)
+  (xa-fnctx-upd ctx :slot saved))
+
+;; Materialize an integer literal into a target register, using a tagged fixnum immediate or an interned bignum load.
+(def xa-cg-int-into (n reg mod)
+  (if (xa-fixnum-fits n)
+    (xa-cg-int-fix-into n reg mod)
+    (let* ((pair (xa-cmod-intern-big (str n) mod))
+           (bid (car pair))
+           (mod2 (cdr pair))
+           (lbl (xa-obj-sym "xbig_" bid mod2)))
+      (xa-emit mod2 (mov-rrip reg lbl)))))
+
+;; Load a small integer literal as a shifted tagged fixnum (n * 8) directly into a register.
+(def xa-cg-int-fix-into (n reg mod)
+  (let ((n8 (* n 8))) (xa-emit mod (mov-ri reg n8))))
+
+;; Materialize an integer literal into the primary result register rax.
+(def xa-cg-int (n mod) (xa-cg-int-into n 0 mod))
+
+;; Materialize a string literal into a register, loading the static empty-string singleton or an interned tagged string pointer.
+(def xa-cg-str-into (s reg mod)
+  (if (equal (len s) 0)
+    (xa-emit mod (mov-rrip reg "rt_val_empty_str"))
+    (let* ((pair (xa-cmod-intern-str s mod))
+           (sid (car pair))
+           (mod2 (cdr pair))
+           (lbl (xa-obj-sym "xstr_" sid mod2))
+           (mod3 (xa-emit mod2 (lea-rip reg lbl))))
+      (xa-emit mod3 (add-ri reg 2)))))
+
+;; Materialize a string literal into rax.
+(def xa-cg-str (s mod) (xa-cg-str-into s 0 mod))
+
+;; Materialize a case-folded symbol literal into a register from the interned symbol table or rt_val_t.
+(def xa-cg-sym-lit-into (sname reg mod)
+  (let ((low (string-downcase sname)))
+    (if (equal low "t")
+      (xa-emit mod (mov-rrip reg "rt_val_t"))
+      (let* ((pair (xa-cmod-intern-sym low mod))
+             (sid (car pair))
+             (mod2 (cdr pair))
+             (lbl (xa-obj-sym "xsym_" sid mod2)))
+        (xa-emit mod2 (mov-rrip reg lbl))))))
+
+;; Materialize a symbol literal into rax.
+(def xa-cg-sym-lit (sname mod) (xa-cg-sym-lit-into sname 0 mod))
+
 ;; Emit startup code interning every module symbol literal directly onto a reverse IR accumulator without copying `mod`.
 (def xa-init-syms-buf (symord objpfx buf)
   (if (null symord)
@@ -177998,13 +178004,14 @@
         (xa-init-bigs-loop (cdr bigord))))))
 
 ;; Emit startup initialization code materializing an arbitrary quoted datum (atoms, f64, vectors, maps, and lists) into rax.
+;; An f64 is rebuilt from its shortest decimal text by `rt_b_f64` (string in rdi), exactly like `xa-init-emit-qval-buf`.
 (def xa-init-build-qval (qv ctx mod)
   (cond
     ((null qv) (cons ctx (xa-emit mod (mov-ri 0 7))))
     ((numberp qv) (cons ctx (xa-cg-int qv mod)))
     ((stringp qv) (cons ctx (xa-cg-str qv mod)))
     ((symbolp qv) (cons ctx (xa-cg-sym-lit (str qv) mod)))
-    ((f64p qv) (xa-cg-expr (list '__xa_b_f64 (f64->str qv)) nil ctx mod))
+    ((f64p qv) (cons ctx (xa-emit (xa-cg-str-into (f64->str qv) 7 mod) (call "rt_b_f64"))))
     ((null (pairp qv)) (error (cat "Unsupported quoted literal value: " (format-sexp qv))))
     ((and
        (symbolp (car qv))
@@ -181366,23 +181373,39 @@
 (def xa-uxd-absolute-path-p (path)
   (and (stringp path) (> (len path) 0) (equal (char-code-at path 0) 47)))
 
-;; Validate a 13- or 14-element `compile-v2` daemon request, check compiler binary fingerprint, and read/parse its source or manifest.
-(def xa-uxd-read-compile-req (req fingerprint) !fs
-  (let ((rlen (xa-list-len req)))
-    (if (or (and (not (equal rlen 13)) (not (equal rlen 14))) (not (equal (nth 11 req) fingerprint)))
-      (cons nil "bad compile request or compiler identity mismatch")
-      (let* ((src-path (nth 1 req))
-             (out-path (nth 2 req))
-             (is-man (nth 9 req)))
-        (cond
-          ((or (null (xa-uxd-absolute-path-p src-path))
-             (null (xa-uxd-absolute-path-p out-path))
-             (null (xa-uxd-absolute-path-p (nth 12 req))))
-           (cons nil "bad compile paths"))
-          (is-man (xa-uxd-read-manifest src-path (nth 12 req)))
-          ((null (xa-uxd-regfile-p src-path))
-           (cons nil "file not found"))
-          (t (cons t (xa-std-parse-lisp (read-file src-path)))))))))
+;; Backend a `compile-v2` request selects: its optional 15th element ("elf" or "air-m4b"), "elf" for the 13- and
+;; 14-element forms, or nil for any other value.
+(def xa-uxd-req-backend (req)
+  (let ((b (xa-nth-safe 14 req)))
+    (cond
+      ((or (null b) (equal b "elf")) "elf")
+      ((equal b "air-m4b") "air-m4b")
+      (t nil))))
+
+;; Validate a 13-, 14- or 15-element `compile-v2` daemon request (compiler binary fingerprint, a backend this daemon
+;; serves: `elf` needs the legacy daemon, `legacy-p`) and read/parse its source or manifest.
+(def xa-uxd-read-compile-req (req fingerprint legacy-p) !fs
+  (let ((rlen (xa-list-len req))
+        (backend (xa-uxd-req-backend req)))
+    (cond
+      ((or (and (not (equal rlen 13)) (not (equal rlen 14)) (not (equal rlen 15))) (not (equal (nth 11 req) fingerprint)))
+       (cons nil "bad compile request or compiler identity mismatch"))
+      ((null backend) (cons nil "unsupported compile backend"))
+      ((and (equal backend "elf") (not legacy-p))
+       (cons nil "backend elf unavailable: this daemon serves --backend air-m4b only"))
+      (t
+       (let* ((src-path (nth 1 req))
+              (out-path (nth 2 req))
+              (is-man (nth 9 req)))
+         (cond
+           ((or (null (xa-uxd-absolute-path-p src-path))
+              (null (xa-uxd-absolute-path-p out-path))
+              (null (xa-uxd-absolute-path-p (nth 12 req))))
+            (cons nil "bad compile paths"))
+           (is-man (xa-uxd-read-manifest src-path (nth 12 req)))
+           ((null (xa-uxd-regfile-p src-path))
+            (cons nil "file not found"))
+           (t (cons t (xa-std-parse-lisp (read-file src-path))))))))))
 
 ;; Compile pre-macro-expanded forms for a daemon `compile-v2` request against the cached runtime prefix and write the ELF output.
 (def xa-uxd-handle-compile-pre (forms req pfx) !fs
@@ -181406,23 +181429,41 @@
          (_ (xa-write-elf-raw out-path packed)))
     (cat "OK " (cat (str (car packed)) "\n"))))
 
-;; Execute a daemon `compile-v2` request inside `xa-try`, replying `OK <bytes>` or single-line `ERR <msg>`.
-(def xa-uxd-handle-compile (cfd req pfx fingerprint) (!try !fs !net !jit)
-  (let ((rres (xa-try (lambda () (xa-uxd-read-compile-req req fingerprint)))))
-    (if (not (equal (at rres 0) 'ok))
-      (let ((emsg (if (stringp (at rres 1)) (at rres 1) (format-sexp (at rres 1)))))
-        (xa-uxd-reply-close cfd (cat "ERR " (cat (xa-uxd-one-line emsg) "\n"))))
-      (let ((fres (at rres 1)))
-        (if (null (car fres))
-          (xa-uxd-reply-close cfd (cat "ERR " (cat (xa-uxd-one-line (cdr fres)) "\n")))
-          (let ((ures (xa-expand-user-macros-try (cdr fres))))
-            (if (null (car ures))
-              (xa-uxd-reply-close cfd (cat "ERR " (cat (xa-uxd-one-line (cdr ures)) "\n")))
-              (let ((res (xa-try (lambda () (xa-uxd-handle-compile-pre (cdr ures) req pfx)))))
-                (if (equal (at res 0) 'ok)
-                  (xa-uxd-reply-close cfd (at res 1))
-                  (let ((emsg (if (stringp (at res 1)) (at res 1) (format-sexp (at res 1)))))
-                    (xa-uxd-reply-close cfd (cat "ERR " (cat (xa-uxd-one-line emsg) "\n")))))))))))))
+;; Compile pre-macro-expanded forms for an `air-m4b` daemon request through the portable M4b pipeline (request caps,
+;; shake, -O2, contracts, trace and `--no-typecheck`, as the cold `alien --backend air-m4b` build) and write the ELF.
+(def xa-uxd-handle-compile-air (forms req) (!jit !try !fs)
+  (let* ((caps (nth 3 req))
+         (trace-fn (nth 8 req))
+         (tfn (if (and (stringp trace-fn) (> (len trace-fn) 0)) trace-fn nil))
+         (cmod (xa-air-prep-cmod-tc forms (if (null caps) "all" caps) (nth 4 req) (nth 10 req) (nth 5 req) (nth 6 req)
+                 (nth 7 req) tfn t (not (null (xa-nth-safe 13 req))) t))
+         (packed (xa-compile-air-m4b-cmod-elf cmod (nth 10 req)))
+         (_ (xa-write-elf-raw (nth 2 req) packed)))
+    (cat "OK " (cat (str (car packed)) "\n"))))
+
+;; Error payload of a failed `xa-try` (or an error message) as text.
+(def xa-uxd-err-text (v)
+  (if (stringp v) v (format-sexp v)))
+
+;; Single-line `ERR <msg>` daemon reply for an error payload.
+(def xa-uxd-err-line (v)
+  (cat "ERR " (cat (xa-uxd-one-line (xa-uxd-err-text v)) "\n")))
+
+;; Compile a prepared `air-m4b` request inside `xa-try` and return its `OK <bytes>` / `ERR <msg>` reply line.
+(def xa-uxd-compile-air-reply (req forms) (!jit !try !fs)
+  (let ((res (xa-try (lambda () (xa-uxd-handle-compile-air forms req)))))
+    (if (equal (at res 0) 'ok) (at res 1) (xa-uxd-err-line (at res 1)))))
+
+;; Compile a prepared `elf` request against the legacy runtime prefix `pfx` (built under `xa-try` on the first `elf`
+;; request), reply, and return the prefix boxed in a list so the daemon keeps it warm for later `elf` requests.
+(def xa-uxd-compile-elf-reply (cfd req forms pfx) (!try !fs !net)
+  (let ((pres (if (null pfx) (xa-try (lambda () (xa-rt-stream-prefix))) (vec 'ok pfx))))
+    (if (not (equal (at pres 0) 'ok))
+      (let ((_ (xa-uxd-reply-close cfd (xa-uxd-err-line (at pres 1))))) (list nil))
+      (let* ((p (at pres 1))
+             (res (xa-try (lambda () (xa-uxd-handle-compile-pre forms req p))))
+             (_ (xa-uxd-reply-close cfd (if (equal (at res 0) 'ok) (at res 1) (xa-uxd-err-line (at res 1))))))
+        (list p)))))
 
 ;; Parse and clamp a 7- or 8-element daemon `(eval ...)` request (checking capability safety, mem/step caps, and optional `no-tc`).
 (def xa-uxd-eval-parse (req)
@@ -181493,68 +181534,123 @@
       (xa-uxd-reply-close cfd (cat (xa-uxd-one-line out) "\n"))
       (xa-uxd-reply-close cfd "ERR eval worker failed or exceeded a resource limit\n"))))
 
-;; Parse a `(compile-v2 ...)` wire line safely via pure `xa-std-parse-lisp-try` and hand it off to `xa-uxd-handle-compile`.
-(def xa-uxd-dispatch-compile (cfd (line str) pfx fingerprint) (!try !fs !net !jit)
+;; Parse one `(compile-v2 ...)` wire line (pure `xa-std-parse-lisp-try`), validate it under `xa-try` (`legacy-p`: this
+;; daemon also serves `elf`), read its sources and expand user macros: `(t req . forms)` or `(nil . err-msg)`.
+(def xa-uxd-prep-compile ((line str) fingerprint legacy-p) (!try !fs !jit)
   (let ((pres (xa-std-parse-lisp-try line)))
     (if (not (eq (at pres 0) 'ok))
-      (xa-uxd-reply-close cfd "ERR parse error\n")
+      (cons nil "parse error")
       (let ((parsed (at pres 1)))
-        (if (and (pairp (car parsed))
-              (null (cdr parsed))
-              (eq (car (car parsed)) 'compile-v2))
-          (xa-uxd-handle-compile cfd (car parsed) pfx fingerprint)
-          (xa-uxd-reply-close cfd "ERR bad compile request\n"))))))
+        (if (not (and (pairp (car parsed)) (null (cdr parsed)) (eq (car (car parsed)) 'compile-v2)))
+          (cons nil "bad compile request")
+          (let* ((req (car parsed))
+                 (rres (xa-try (lambda () (xa-uxd-read-compile-req req fingerprint legacy-p)))))
+            (cond
+              ((not (equal (at rres 0) 'ok)) (cons nil (xa-uxd-err-text (at rres 1))))
+              ((null (car (at rres 1))) (cons nil (cdr (at rres 1))))
+              (t
+               (let ((ures (xa-expand-user-macros-try (cdr (at rres 1)))))
+                 (if (null (car ures)) ures (cons t (cons req (cdr ures)))))))))))))
 
-;; Route one Unix-socket daemon command (`(ping)`, `(identity)`, `(quit)`, `(eval ...)`, `(compile-v2 ...)`).
-(def xa-uxd-dispatch (cfd line pfx fingerprint) (!exec !net !try !fs !jit)
+;; Handle the backend-neutral daemon commands of one request line (`(ping)`, `(identity)`, `(flavor)` (the backend the
+;; daemon compiles: "elf" or "air-m4b"), `(eval ...)`, oversized and unknown requests reply and return t; `(quit)`
+;; replies and returns nil); a `(compile-v2 ...)` line returns 'compile.
+(def xa-uxd-dispatch-control (cfd line fingerprint flavor) (!exec !net)
   (cond
     ((equal line "(ping)") (let ((_ (xa-uxd-reply-close cfd "PONG\n"))) t))
     ((equal line "(identity)")
      (let ((_ (xa-uxd-reply-close cfd (cat "PONG " (cat fingerprint "\n"))))) t))
+    ((equal line "(flavor)") (let ((_ (xa-uxd-reply-close cfd (cat "FLAVOR " (cat flavor "\n"))))) t))
     ((equal line "(quit)") (let ((_ (xa-uxd-reply-close cfd "BYE\n"))) nil))
-    (t
-     (let ((_
-             (cond
-               ((> (len line) 65535)
-                (xa-uxd-reply-close cfd "ERR daemon request too large\n"))
-               ((string-eq-at line 0 "(eval ") (xa-uxd-handle-eval cfd line))
-               ((string-eq-at line 0 "(compile-v2 ")
-                (xa-uxd-dispatch-compile cfd line pfx fingerprint))
-               (t (xa-uxd-reply-close cfd "ERR unknown command\n")))))
-       t))))
+    ((> (len line) 65535) (let ((_ (xa-uxd-reply-close cfd "ERR daemon request too large\n"))) t))
+    ((string-eq-at line 0 "(eval ") (let ((_ (xa-uxd-handle-eval cfd line))) t))
+    ((string-eq-at line 0 "(compile-v2 ") 'compile)
+    (t (let ((_ (xa-uxd-reply-close cfd "ERR unknown command\n"))) t))))
 
-;; Accept loop for the warm Unix-socket compiler daemon, cleaning up socket file and fd on `(quit)` or accept failure.
-(def xa-uxd-loop (lfd sock-path pfx fingerprint) (!exec !net !try !fs !jit)
+;; Route one portable-daemon request: control and eval commands plus `air-m4b` compiles (an `elf` compile is refused,
+;; so the client falls back to a cold compile); returns nil after `(quit)`.
+(def xa-uxd-dispatch-air (cfd line fingerprint) (!exec !net !try !fs !jit)
+  (let ((ctl (xa-uxd-dispatch-control cfd line fingerprint "air-m4b")))
+    (if (not (eq ctl 'compile))
+      ctl
+      (let* ((pr (xa-uxd-prep-compile line fingerprint nil))
+             (_ (xa-uxd-reply-close cfd
+                  (if (car pr) (xa-uxd-compile-air-reply (car (cdr pr)) (cdr (cdr pr))) (xa-uxd-err-line (cdr pr))))))
+        t))))
+
+;; Route one legacy-daemon request like `xa-uxd-dispatch-air`, also serving `elf` compiles against the lazily built
+;; legacy runtime prefix `pfx`; returns nil after `(quit)`, else the (possibly new) prefix boxed in a list.
+(def xa-uxd-dispatch (cfd line pfx fingerprint) (!exec !net !try !fs !jit)
+  (let ((ctl (xa-uxd-dispatch-control cfd line fingerprint "elf")))
+    (cond
+      ((null ctl) nil)
+      ((not (eq ctl 'compile)) (list pfx))
+      (t
+       (let ((pr (xa-uxd-prep-compile line fingerprint t)))
+         (cond
+           ((null (car pr)) (let ((_ (xa-uxd-reply-close cfd (xa-uxd-err-line (cdr pr))))) (list pfx)))
+           ((equal (xa-uxd-req-backend (car (cdr pr))) "air-m4b")
+            (let ((_ (xa-uxd-reply-close cfd (xa-uxd-compile-air-reply (car (cdr pr)) (cdr (cdr pr)))))) (list pfx)))
+           (t (xa-uxd-compile-elf-reply cfd (car (cdr pr)) (cdr (cdr pr)) pfx))))))))
+
+;; Close the daemon's listening socket and unlink its path (after `(quit)` or an accept failure), returning 0.
+(def xa-uxd-shutdown (lfd sock-path) (!net !fs)
+  (let* ((_ (unix-close lfd))
+         (_2 (sys-unlink sock-path)))
+    0))
+
+;; Accept loop of the portable warm daemon: serve one bounded request line per connection until `(quit)`.
+(def xa-uxd-loop-air (lfd sock-path fingerprint) (!exec !net !try !fs !jit)
   (let ((cfd (unix-accept lfd)))
     (if (null cfd)
-      (let* ((_ (unix-close lfd))
-             (_2 (sys-unlink sock-path)))
-        0)
+      (xa-uxd-shutdown lfd sock-path)
       (let ((line (unix-read-line-bounded cfd 65535 2000)))
         (cond
           ((or (null line) (equal (len line) 0))
-           (let ((_ (unix-close cfd))) (xa-uxd-loop lfd sock-path pfx fingerprint)))
-          ((xa-uxd-dispatch cfd line pfx fingerprint)
-           (xa-uxd-loop lfd sock-path pfx fingerprint))
-          (t
-           (let* ((_ (unix-close lfd))
-                  (_2 (sys-unlink sock-path)))
-             0)))))))
+           (let ((_ (unix-close cfd))) (xa-uxd-loop-air lfd sock-path fingerprint)))
+          ((xa-uxd-dispatch-air cfd line fingerprint) (xa-uxd-loop-air lfd sock-path fingerprint))
+          (t (xa-uxd-shutdown lfd sock-path)))))))
 
-;; Start the warm compiler daemon on `sock-path`: fingerprint `/proc/$PPID/exe`, pre-build runtime prefix, and serve requests.
-(def xa-unix-daemon-serve (sock-path) (!exec !net !try !fs !jit)
+;; Accept loop of the legacy warm daemon, threading the lazily built legacy runtime prefix `pfx` between requests.
+(def xa-uxd-loop (lfd sock-path pfx fingerprint) (!exec !net !try !fs !jit)
+  (let ((cfd (unix-accept lfd)))
+    (if (null cfd)
+      (xa-uxd-shutdown lfd sock-path)
+      (let ((line (unix-read-line-bounded cfd 65535 2000)))
+        (if (or (null line) (equal (len line) 0))
+          (let ((_ (unix-close cfd))) (xa-uxd-loop lfd sock-path pfx fingerprint))
+          (let ((st (xa-uxd-dispatch cfd line pfx fingerprint)))
+            (if (null st)
+              (xa-uxd-shutdown lfd sock-path)
+              (xa-uxd-loop lfd sock-path (car st) fingerprint))))))))
+
+;; Fingerprint this daemon's own executable (`stat` of `/proc/$PPID/exe` from a child shell) as `dev:ino:size:mtime:ctime`.
+(def xa-uxd-self-fingerprint () !exec
   (let ((identity (sys-exec
                    (list "/bin/sh" "-c"
                      "exec /usr/bin/stat -Lc '%d:%i:%s:%Y:%Z' -- \"/proc/$PPID/exe\"")
                    "")))
     (if (not (equal (car identity) 0))
       (error "could not fingerprint running compiler")
-      (let* ((fingerprint (cadr identity))
-             (pfx (xa-rt-stream-prefix))
-             (lfd (unix-listen sock-path)))
-        (if (null lfd)
-          (error (cat "unix-listen failed: " sock-path))
-          (xa-uxd-loop lfd sock-path pfx (sub fingerprint 0 (- (len fingerprint) 1))))))))
+      (let ((fp (cadr identity))) (sub fp 0 (- (len fp) 1))))))
+
+;; Portable warm compiler daemon (`alien --backend air-m4b --daemon-start`): listens on `sock-path` and serves
+;; `air-m4b` compiles, evals and control requests with zero legacy x86-64 codegen.
+(def xa-unix-daemon-serve-air (sock-path) (!exec !net !try !fs !jit)
+  (let* ((fingerprint (xa-uxd-self-fingerprint))
+         (lfd (unix-listen sock-path)))
+    (if (null lfd)
+      (error (cat "unix-listen failed: " sock-path))
+      (xa-uxd-loop-air lfd sock-path fingerprint))))
+
+;; Legacy warm compiler daemon (`alien --daemon-start`): like `xa-unix-daemon-serve-air`, plus `elf` compiles against
+;; the legacy runtime prefix, built on the first `elf` request.
+(def xa-unix-daemon-serve (sock-path) (!exec !net !try !fs !jit)
+  (let* ((fingerprint (xa-uxd-self-fingerprint))
+         (lfd (unix-listen sock-path)))
+    (if (null lfd)
+      (error (cat "unix-listen failed: " sock-path))
+      (xa-uxd-loop lfd sock-path nil fingerprint))))
 
 ;;; --- Live Compiler IR Exporter for Lean 4 Certified Validator ---
 
@@ -184920,15 +185016,19 @@
 
 ;; Run the shared frontend (macro expand, conditional stdlib embed, scan, uniqueness/caps, shake, `-O2` precheck/transforms, types) for AIR.
 (def xa-air-prep-cmod-opts (forms caps-str shk prof pure o2 contracts trace-fn no-std-hooks-p) (!jit !io !try)
+  (xa-air-prep-cmod-tc forms caps-str shk prof pure o2 contracts trace-fn no-std-hooks-p (xa-cli-no-typecheck-p) nil))
+
+;; `xa-air-prep-cmod-opts` with an explicit `no-tc` instead of the process argv `--no-typecheck` (so it needs no `!io`)
+;; and `pre-p` for forms whose user macros are already expanded: the warm daemon passes both per request.
+(def xa-air-prep-cmod-tc (forms caps-str shk prof pure o2 contracts trace-fn no-std-hooks-p no-tc pre-p) (!jit !try)
   (let* ((cspec (xa-parse-caps-spec caps-str))
          (tfn (if (and (stringp trace-fn) (> (len trace-fn) 0)) trace-fn nil))
-         (no-tc (xa-cli-no-typecheck-p))
          (cflags0
            (if (or contracts (not (null cspec)) (not (null tfn)))
              (list contracts cspec nil tfn)
              nil))
          (cflags (xa-cflags-with-no-tc cflags0 no-tc))
-         (uforms (xa-expand-user-macros forms))
+         (uforms (if pre-p forms (xa-expand-user-macros forms)))
          (hmask (xa-air-hook-mask (list uforms) 0))
          (has-user-std (not (null (xa-prep-user-std-defs uforms nil))))
          (need-embed (or (null no-std-hooks-p)
@@ -189044,8 +189144,12 @@
 ;; Compile forms into a full-featured M4b x86-64 ELF64 binary backed completely by the AIR-compiled runtime, honoring
 ;; `--profile` (per-function fids; the sequential path also disables inlining), `--check-contracts`, and `--trace`.
 (def xa-compile-air-m4b-elf-full-prof (forms caps-str shk prof pure o2 contracts trace-fn) (!jit !io !try)
-  (let* ((cmod0 (xa-air-prep-cmod-opts forms caps-str shk prof pure o2 contracts trace-fn t))
-         (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
+  (xa-compile-air-m4b-cmod-elf (xa-air-prep-cmod-opts forms caps-str shk prof pure o2 contracts trace-fn t) prof))
+
+;; Back end of `xa-compile-air-m4b-elf-full-prof` on an already prepared module `cmod0` (the warm compile daemon prepares
+;; it with a per-request `--no-typecheck`), returning the packed ELF64; `prof` enables per-function profiler fids.
+(def xa-compile-air-m4b-cmod-elf (cmod0 prof) (!jit !try)
+  (let* ((top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
          (n-f0 (fx+ (xa-list-len (xa-cmod-xcmfunord cmod0)) (xa-list-len (xa-cmod-xcmtops cmod0))))
          (sb (xa-cmod-sandbox-p cmod0))
          (verify-p (or sb (not (null (xa-cmod-caps cmod0)))))

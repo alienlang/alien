@@ -340,6 +340,12 @@ air-m6-selftest: build/alien-compiler build/alien build/alien-link build/alien-r
 air-m6-selfhost: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/air_m6_selfhost.aln
 
+# Static + live legacy-decoupling gate: zero references from air-m4b/aarch64/AIR XAO/portable-daemon/tool entrypoints
+# into src/xa_comp_expr.aln and src/xa_rt_*.aln, and the pruned post-deletion compiler builds and matches byte for byte
+.PHONY: legacy-callgraph-check
+legacy-callgraph-check: build/alien-compiler build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/legacy_callgraph_check.aln --live
+
 # Run the consolidated full verification gate (test + examples + verify, zero duplicate runs)
 check: all
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" CC="$(CC)" MAKE="$(MAKE)" build/alien-runner all

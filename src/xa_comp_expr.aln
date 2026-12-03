@@ -6,26 +6,6 @@
 (type xa-comp-expr-str-list (list str))
 (type (xa-comp-expr-pair-list a b) (list (pair a b)))
 
-;; Reserve one stack spill slot in the function context and advance the high-water max-slot watermark.
-(def xa-ctx-alloc-slot (ctx)
-  (let* ((s (xa-fnctx-xfcslot ctx))
-         (ns (+ s 1))
-         (mx (xa-max2 (xa-fnctx-xfcmaxslot ctx) ns))
-         (nctx (xa-fnctx-upd ctx :slot ns :maxslot mx)))
-    (cons s nctx)))
-
-;; Reserve a contiguous run of stack spill slots in the function context and update the max-slot watermark.
-(def xa-ctx-alloc-slots (cnt ctx)
-  (let* ((s (xa-fnctx-xfcslot ctx))
-         (ns (+ s cnt))
-         (mx (xa-max2 (xa-fnctx-xfcmaxslot ctx) ns))
-         (nctx (xa-fnctx-upd ctx :slot ns :maxslot mx)))
-    (cons s nctx)))
-
-;; Rewind the active stack-slot cursor after a scoped subexpression while preserving the max-slot watermark.
-(def xa-ctx-restore-slot (saved ctx)
-  (xa-fnctx-upd ctx :slot saved))
-
 ;; Discovered pure macro (via alien-fmt --discover-macros)
 ;; Convenience macro that rewinds the slot cursor on the context returned in the car of a codegen result pair.
 (defmacro xa-ctx-restore-car (saved res)
@@ -175,83 +155,11 @@
       ((equal kind 4) (xa-emit mod (mov-mr 4 (* idx 8) reg)))
       (t (xa-emit mod (mov-mr 5 (xa-slot-off idx) reg))))))
 
-;; Build a module-scoped or XAO-prefixed internal symbol label for literals, strings, symbols, or quotes.
-(def xa-obj-sym (pfx id mod)
-  (let ((op (xa-cmod-xcmobjpfx mod)))
-    (if (equal (len op) 0)
-      (cat pfx (str id))
-      (xa-cat3 op pfx (str id)))))
-
-;; Check whether a function name is module-private (`defun-local`/`def-`) in the current compilation unit.
-(def xa-is-local-fn-p (fname mod)
-  (let ((hit (xa-sb-get fname (xa-cmod-xcmlocals mod)))) (if (null hit) nil (cdr hit))))
-
-;; Resolve the assembly/link label for a function entry point in standalone or XAO object-module mode.
-(def xa-fn-lbl-of (fid fname mod)
-  (let ((op (xa-cmod-xcmobjpfx mod)))
-    (cond
-      ((equal (len op) 0) (cat "xfn_" (str fid)))
-      ((xa-is-local-fn-p fname mod) (xa-cat3 op "xfn:" fname))
-      (t (cat "xfn:" fname)))))
-
-;; Resolve the static closure-object label for a top-level function in standalone or XAO object-module mode.
-(def xa-clo-lbl-of (fid fname mod)
-  (let ((op (xa-cmod-xcmobjpfx mod)))
-    (cond
-      ((equal (len op) 0) (cat "xclo_" (str fid)))
-      ((xa-is-local-fn-p fname mod) (xa-cat3 op "xclo:" fname))
-      (t (cat "xclo:" fname)))))
-
 ;; Resolve the data label for a top-level global variable slot in standalone or XAO mode.
 (def xa-glob-lbl-of (gid gname mod)
   (if (equal (len (xa-cmod-xcmobjpfx mod)) 0)
     (cat "xg_" (str gid))
     (cat "xg:" gname)))
-
-;; Materialize an integer literal into a target register, using a tagged fixnum immediate or an interned bignum load.
-(def xa-cg-int-into (n reg mod)
-  (if (xa-fixnum-fits n)
-    (xa-cg-int-fix-into n reg mod)
-    (let* ((pair (xa-cmod-intern-big (str n) mod))
-           (bid (car pair))
-           (mod2 (cdr pair))
-           (lbl (xa-obj-sym "xbig_" bid mod2)))
-      (xa-emit mod2 (mov-rrip reg lbl)))))
-
-;; Load a small integer literal as a shifted tagged fixnum (n * 8) directly into a register.
-(def xa-cg-int-fix-into (n reg mod)
-  (let ((n8 (* n 8))) (xa-emit mod (mov-ri reg n8))))
-
-;; Materialize an integer literal into the primary result register rax.
-(def xa-cg-int (n mod) (xa-cg-int-into n 0 mod))
-
-;; Materialize a string literal into a register, loading the static empty-string singleton or an interned tagged string pointer.
-(def xa-cg-str-into (s reg mod)
-  (if (equal (len s) 0)
-    (xa-emit mod (mov-rrip reg "rt_val_empty_str"))
-    (let* ((pair (xa-cmod-intern-str s mod))
-           (sid (car pair))
-           (mod2 (cdr pair))
-           (lbl (xa-obj-sym "xstr_" sid mod2))
-           (mod3 (xa-emit mod2 (lea-rip reg lbl))))
-      (xa-emit mod3 (add-ri reg 2)))))
-
-;; Materialize a string literal into rax.
-(def xa-cg-str (s mod) (xa-cg-str-into s 0 mod))
-
-;; Materialize a case-folded symbol literal into a register from the interned symbol table or rt_val_t.
-(def xa-cg-sym-lit-into (sname reg mod)
-  (let ((low (string-downcase sname)))
-    (if (equal low "t")
-      (xa-emit mod (mov-rrip reg "rt_val_t"))
-      (let* ((pair (xa-cmod-intern-sym low mod))
-             (sid (car pair))
-             (mod2 (cdr pair))
-             (lbl (xa-obj-sym "xsym_" sid mod2)))
-        (xa-emit mod2 (mov-rrip reg lbl))))))
-
-;; Materialize a symbol literal into rax.
-(def xa-cg-sym-lit (sname mod) (xa-cg-sym-lit-into sname 0 mod))
 
 ;; Materialize any quoted datum into a register, using immediate encodings for atoms and interned quote slots for aggregates.
 (def xa-cg-quote-into (qval reg mod)
@@ -752,14 +660,6 @@
 (def xa-cg-arena-depth (ctx)
   (let ((d (xa-lex-lookup "__xa_arena_depth" (xa-fnctx-xfcfix ctx))))
     (if (numberp d) d 0)))
-
-;; Recognize a compiler-internal `(__xa_uniq ...)` wrapper marking a uniquely owned FBIP value.
-(def xa-uq-wrap-p (expr)
-  (and (pairp expr)
-    (symbolp (car expr))
-    (equal (str (car expr)) "__xa_uniq")
-    (pairp (cdr expr))
-    (pairp (cdr (cdr expr)))))
 
 ;; Record or clear FBIP unique-ownership metadata (tagged with arena depth) for a newly bound variable.
 (def xa-uq-fix-extend (vn rhs adepth fix)

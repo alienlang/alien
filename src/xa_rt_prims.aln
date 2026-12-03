@@ -11220,18 +11220,6 @@
     (mov-rr 0 14)
     xa-rt-epi-onto))
 
-;; Emits one static 40-byte first-class builtin closure descriptor (header 10272, entry label, arity, nenv=0, self=nil),
-;; self-aligned to 8 bytes: its tagged value is address + 4, so an odd start after an unaligned record reads as tag 5.
-(def xa-rt-data-bclo (clbl flbl arity acc)
-  (xa-asm acc
-    (align8)
-    (label clbl)
-    (quad-data 10272)
-    (quad-label flbl)
-    (quad-data arity)
-    (quad-data 0)
-    (quad-data 7)))
-
 ;; Macro helper expanding one (suffix arity [target-label]) spec into a threaded xa-rt-data-bclo emitter call.
 (def- xa-rt-bclo-step (spec)
   (cond

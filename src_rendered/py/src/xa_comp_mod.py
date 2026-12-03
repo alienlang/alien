@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 835 fns, 0 structs | 123 effectful]
-# effects: sys-exec=2, xa-jit-call=2, io=6
+# [Alien pure view (python) | 862 fns, 0 structs | 133 effectful]
+# effects: sys-exec=2, xa-jit-call=2, io=8
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1674,6 +1674,114 @@ def xa_emit_stdlib_hooks_in(mod):
     __th_5 = xa_emit_hook_alias("xfn___xa_sort_keys", "xa-std-sort-keys", __th_4)
     return xa_emit_hook_alias("xfn___xa_f64_parse", "xa-std-f64-parse", __th_5)
 
+# Build a module-scoped or XAO-prefixed internal symbol label for literals, strings, symbols, or quotes.
+def xa_obj_sym(pfx, id, mod):
+    op = xa_cmod_xcmobjpfx(mod)
+    if al_equal(al_len(op), 0):
+        return (pfx + str(id))
+    else:
+        return xa_cat3(op, pfx, str(id))
+
+# Check whether a function name is module-private (`defun-local`/`def-`) in the current compilation unit.
+def xa_is_local_fn_p(fname, mod):
+    hit = xa_sb_get(fname, xa_cmod_xcmlocals(mod))
+    if (hit is None):
+        return None
+    else:
+        return tail(hit)
+
+# Resolve the assembly/link label for a function entry point in standalone or XAO object-module mode.
+def xa_fn_lbl_of(fid, fname, mod):
+    op = xa_cmod_xcmobjpfx(mod)
+    if al_equal(al_len(op), 0):
+        return ("xfn_" + str(fid))
+    elif al_truthy(xa_is_local_fn_p(fname, mod)):
+        return xa_cat3(op, "xfn:", fname)
+    else:
+        return ("xfn:" + fname)
+
+# Resolve the static closure-object label for a top-level function in standalone or XAO object-module mode.
+def xa_clo_lbl_of(fid, fname, mod):
+    op = xa_cmod_xcmobjpfx(mod)
+    if al_equal(al_len(op), 0):
+        return ("xclo_" + str(fid))
+    elif al_truthy(xa_is_local_fn_p(fname, mod)):
+        return xa_cat3(op, "xclo:", fname)
+    else:
+        return ("xclo:" + fname)
+
+# Reserve one stack spill slot in the function context and advance the high-water max-slot watermark.
+def xa_ctx_alloc_slot(ctx):
+    s = xa_fnctx_xfcslot(ctx)
+    ns = (s + 1)
+    mx = xa_max2(xa_fnctx_xfcmaxslot(ctx), ns)
+    nctx = xa_fnctx_upd(ctx, _slot, ns, _maxslot, mx)
+    return cons(s, nctx)
+
+# Reserve a contiguous run of stack spill slots in the function context and update the max-slot watermark.
+def xa_ctx_alloc_slots(cnt, ctx):
+    s = xa_fnctx_xfcslot(ctx)
+    ns = (s + cnt)
+    mx = xa_max2(xa_fnctx_xfcmaxslot(ctx), ns)
+    nctx = xa_fnctx_upd(ctx, _slot, ns, _maxslot, mx)
+    return cons(s, nctx)
+
+# Rewind the active stack-slot cursor after a scoped subexpression while preserving the max-slot watermark.
+def xa_ctx_restore_slot(saved, ctx):
+    return xa_fnctx_upd(ctx, _slot, saved)
+
+# Materialize an integer literal into a target register, using a tagged fixnum immediate or an interned bignum load.
+def xa_cg_int_into(n, reg, mod):
+    if al_truthy(xa_fixnum_fits(n)):
+        return xa_cg_int_fix_into(n, reg, mod)
+    else:
+        pair = xa_cmod_intern_big(str(n), mod)
+        bid = head(pair)
+        mod2 = tail(pair)
+        lbl = xa_obj_sym("xbig_", bid, mod2)
+        return xa_emit(mod2, mov_rrip(reg, lbl))
+
+# Load a small integer literal as a shifted tagged fixnum (n * 8) directly into a register.
+def xa_cg_int_fix_into(n, reg, mod):
+    n8 = (n * 8)
+    return xa_emit(mod, mov_ri(reg, n8))
+
+# Materialize an integer literal into the primary result register rax.
+def xa_cg_int(n, mod):
+    return xa_cg_int_into(n, 0, mod)
+
+# Materialize a string literal into a register, loading the static empty-string singleton or an interned tagged string pointer.
+def xa_cg_str_into(s, reg, mod):
+    if al_equal(al_len(s), 0):
+        return xa_emit(mod, mov_rrip(reg, "rt_val_empty_str"))
+    else:
+        pair = xa_cmod_intern_str(s, mod)
+        sid = head(pair)
+        mod2 = tail(pair)
+        lbl = xa_obj_sym("xstr_", sid, mod2)
+        mod3 = xa_emit(mod2, lea_rip(reg, lbl))
+        return xa_emit(mod3, add_ri(reg, 2))
+
+# Materialize a string literal into rax.
+def xa_cg_str(s, mod):
+    return xa_cg_str_into(s, 0, mod)
+
+# Materialize a case-folded symbol literal into a register from the interned symbol table or rt_val_t.
+def xa_cg_sym_lit_into(sname, reg, mod):
+    low = string_downcase(sname)
+    if al_equal(low, "t"):
+        return xa_emit(mod, mov_rrip(reg, "rt_val_t"))
+    else:
+        pair = xa_cmod_intern_sym(low, mod)
+        sid = head(pair)
+        mod2 = tail(pair)
+        lbl = xa_obj_sym("xsym_", sid, mod2)
+        return xa_emit(mod2, mov_rrip(reg, lbl))
+
+# Materialize a symbol literal into rax.
+def xa_cg_sym_lit(sname, mod):
+    return xa_cg_sym_lit_into(sname, 0, mod)
+
 # Emit startup code interning every module symbol literal directly onto a reverse IR accumulator without copying `mod`.
 def xa_init_syms_buf(symord, objpfx, buf):
     if (symord is None):
@@ -1964,6 +2072,7 @@ def xa_init_bigs_loop(bigord, mod):
         return xa_emit(mod, lea_rip(7, nlbl), mov_ri(6, al_len(dec)), call("rt_cstr_to_num"), mov_ripr(blbl, 0), xa_init_bigs_loop(tail(bigord)))
 
 # Emit startup initialization code materializing an arbitrary quoted datum (atoms, f64, vectors, maps, and lists) into rax.
+# An f64 is rebuilt from its shortest decimal text by `rt_b_f64` (string in rdi), exactly like `xa-init-emit-qval-buf`.
 def xa_init_build_qval(qv, ctx, mod):
     if (qv is None):
         return cons(ctx, xa_emit(mod, mov_ri(0, 7)))
@@ -1974,7 +2083,7 @@ def xa_init_build_qval(qv, ctx, mod):
     elif symbolp(qv):
         return cons(ctx, xa_cg_sym_lit(str(qv), mod))
     elif f64p(qv):
-        return xa_cg_expr([sym("__xa_b_f64"), f64_to_str(qv)], None, ctx, mod)
+        return cons(ctx, xa_emit(xa_cg_str_into(f64_to_str(qv), 7, mod), call("rt_b_f64")))
     elif (pairp(qv) is None):
         raise RuntimeError(("Unsupported quoted literal value: " + format_sexp(qv)))
     elif (symbolp(head(qv)) and al_equal(str(head(qv)), "__xa_vec_lit")):
@@ -5397,12 +5506,29 @@ def xa_uxd_eval_caps_ok_p(caps):
 def xa_uxd_absolute_path_p(path):
     return (stringp(path) and (al_bool((al_len(path) > 0)) and al_equal(al_at(path, 0), 47)))
 
-# Validate a 13- or 14-element `compile-v2` daemon request, check compiler binary fingerprint, and read/parse its source or manifest.
+# Backend a `compile-v2` request selects: its optional 15th element ("elf" or "air-m4b"), "elf" for the 13- and
+# 14-element forms, or nil for any other value.
+def xa_uxd_req_backend(req):
+    b = xa_nth_safe(14, req)
+    if ((b is None) or al_equal(b, "elf")):
+        return "elf"
+    elif al_equal(b, "air-m4b"):
+        return "air-m4b"
+    else:
+        return None
+
+# Validate a 13-, 14- or 15-element `compile-v2` daemon request (compiler binary fingerprint, a backend this daemon
+# serves: `elf` needs the legacy daemon, `legacy-p`) and read/parse its source or manifest.
 # !caps: !fs
-def xa_uxd_read_compile_req(req, fingerprint):
+def xa_uxd_read_compile_req(req, fingerprint, legacy_p):
     rlen = xa_list_len(req)
-    if (((not al_equal(rlen, 13)) and (not al_equal(rlen, 14))) or (not al_equal(nth(11, req), fingerprint))):
+    backend = xa_uxd_req_backend(req)
+    if (((not al_equal(rlen, 13)) and (not al_equal(rlen, 14)) and (not al_equal(rlen, 15))) or (not al_equal(nth(11, req), fingerprint))):
         return cons(None, "bad compile request or compiler identity mismatch")
+    elif (backend is None):
+        return cons(None, "unsupported compile backend")
+    elif (al_equal(backend, "elf") and (not al_truthy(legacy_p))):
+        return cons(None, "backend elf unavailable: this daemon serves --backend air-m4b only")
     else:
         src_path = nth(1, req)
         out_path = nth(2, req)
@@ -5436,28 +5562,51 @@ def xa_uxd_handle_compile_pre(forms, req, pfx):
     _ = xa_write_elf_raw(out_path, packed)
     return ("OK " + (str(head(packed)) + "\n"))
 
-# Execute a daemon `compile-v2` request inside `xa-try`, replying `OK <bytes>` or single-line `ERR <msg>`.
-# !caps: (!try !fs !net !jit)
-def xa_uxd_handle_compile(cfd, req, pfx, fingerprint):
-    rres = xa_try((lambda : xa_uxd_read_compile_req(req, fingerprint)))
-    if (not al_equal(al_at(rres, 0), sym("ok"))):
-        emsg = (al_at(rres, 1) if stringp(al_at(rres, 1)) else format_sexp(al_at(rres, 1)))
-        return xa_uxd_reply_close(cfd, ("ERR " + (xa_uxd_one_line(emsg) + "\n")))
+# Compile pre-macro-expanded forms for an `air-m4b` daemon request through the portable M4b pipeline (request caps,
+# shake, -O2, contracts, trace and `--no-typecheck`, as the cold `alien --backend air-m4b` build) and write the ELF.
+# !caps: (!jit !try !fs)
+def xa_uxd_handle_compile_air(forms, req):
+    caps = nth(3, req)
+    trace_fn = nth(8, req)
+    tfn = (trace_fn if (stringp(trace_fn) and (al_len(trace_fn) > 0)) else None)
+    cmod = xa_air_prep_cmod_tc(forms, ("all" if (caps is None) else caps), nth(4, req), nth(10, req), nth(5, req), nth(6, req), nth(7, req), tfn, True, al_bool((not (xa_nth_safe(13, req) is None))), True)
+    packed = xa_compile_air_m4b_cmod_elf(cmod, nth(10, req))
+    _ = xa_write_elf_raw(nth(2, req), packed)
+    return ("OK " + (str(head(packed)) + "\n"))
+
+# Error payload of a failed `xa-try` (or an error message) as text.
+def xa_uxd_err_text(v):
+    if stringp(v):
+        return v
     else:
-        fres = al_at(rres, 1)
-        if (head(fres) is None):
-            return xa_uxd_reply_close(cfd, ("ERR " + (xa_uxd_one_line(tail(fres)) + "\n")))
-        else:
-            ures = xa_expand_user_macros_try(tail(fres))
-            if (head(ures) is None):
-                return xa_uxd_reply_close(cfd, ("ERR " + (xa_uxd_one_line(tail(ures)) + "\n")))
-            else:
-                res = xa_try((lambda : xa_uxd_handle_compile_pre(tail(ures), req, pfx)))
-                if al_equal(al_at(res, 0), sym("ok")):
-                    return xa_uxd_reply_close(cfd, al_at(res, 1))
-                else:
-                    emsg = (al_at(res, 1) if stringp(al_at(res, 1)) else format_sexp(al_at(res, 1)))
-                    return xa_uxd_reply_close(cfd, ("ERR " + (xa_uxd_one_line(emsg) + "\n")))
+        return format_sexp(v)
+
+# Single-line `ERR <msg>` daemon reply for an error payload.
+def xa_uxd_err_line(v):
+    return ("ERR " + (xa_uxd_one_line(xa_uxd_err_text(v)) + "\n"))
+
+# Compile a prepared `air-m4b` request inside `xa-try` and return its `OK <bytes>` / `ERR <msg>` reply line.
+# !caps: (!jit !try !fs)
+def xa_uxd_compile_air_reply(req, forms):
+    res = xa_try((lambda : xa_uxd_handle_compile_air(forms, req)))
+    if al_equal(al_at(res, 0), sym("ok")):
+        return al_at(res, 1)
+    else:
+        return xa_uxd_err_line(al_at(res, 1))
+
+# Compile a prepared `elf` request against the legacy runtime prefix `pfx` (built under `xa-try` on the first `elf`
+# request), reply, and return the prefix boxed in a list so the daemon keeps it warm for later `elf` requests.
+# !caps: (!try !fs !net)
+def xa_uxd_compile_elf_reply(cfd, req, forms, pfx):
+    pres = (xa_try((lambda : xa_rt_stream_prefix())) if (pfx is None) else [sym("ok"), pfx])
+    if (not al_equal(al_at(pres, 0), sym("ok"))):
+        _ = xa_uxd_reply_close(cfd, xa_uxd_err_line(al_at(pres, 1)))
+        return [None]
+    else:
+        p = al_at(pres, 1)
+        res = xa_try((lambda : xa_uxd_handle_compile_pre(forms, req, p)))
+        _ = xa_uxd_reply_close(cfd, (al_at(res, 1) if al_equal(al_at(res, 0), sym("ok")) else xa_uxd_err_line(al_at(res, 1))))
+        return [p]
 
 # Parse and clamp a 7- or 8-element daemon `(eval ...)` request (checking capability safety, mem/step caps, and optional `no-tc`).
 def xa_uxd_eval_parse(req):
@@ -5530,69 +5679,164 @@ def xa_uxd_handle_eval(cfd, line: str):
     else:
         return xa_uxd_reply_close(cfd, "ERR eval worker failed or exceeded a resource limit\n")
 
-# Parse a `(compile-v2 ...)` wire line safely via pure `xa-std-parse-lisp-try` and hand it off to `xa-uxd-handle-compile`.
-# !caps: (!try !fs !net !jit)
-def xa_uxd_dispatch_compile(cfd, line: str, pfx, fingerprint):
+# Parse one `(compile-v2 ...)` wire line (pure `xa-std-parse-lisp-try`), validate it under `xa-try` (`legacy-p`: this
+# daemon also serves `elf`), read its sources and expand user macros: `(t req . forms)` or `(nil . err-msg)`.
+# !caps: (!try !fs !jit)
+def xa_uxd_prep_compile(line: str, fingerprint, legacy_p):
     pres = xa_std_parse_lisp_try(line)
     if (not al_eq(al_at(pres, 0), sym("ok"))):
-        return xa_uxd_reply_close(cfd, "ERR parse error\n")
+        return cons(None, "parse error")
     else:
         parsed = al_at(pres, 1)
-        if (pairp(head(parsed)) and (tail(parsed) is None) and al_eq(head(head(parsed)), sym("compile-v2"))):
-            return xa_uxd_handle_compile(cfd, head(parsed), pfx, fingerprint)
+        if (not (pairp(head(parsed)) and (tail(parsed) is None) and al_eq(head(head(parsed)), sym("compile-v2")))):
+            return cons(None, "bad compile request")
         else:
-            return xa_uxd_reply_close(cfd, "ERR bad compile request\n")
+            req = head(parsed)
+            rres = xa_try((lambda : xa_uxd_read_compile_req(req, fingerprint, legacy_p)))
+            if (not al_equal(al_at(rres, 0), sym("ok"))):
+                return cons(None, xa_uxd_err_text(al_at(rres, 1)))
+            elif (head(al_at(rres, 1)) is None):
+                return cons(None, tail(al_at(rres, 1)))
+            else:
+                ures = xa_expand_user_macros_try(tail(al_at(rres, 1)))
+                if (head(ures) is None):
+                    return ures
+                else:
+                    return cons(True, cons(req, tail(ures)))
 
-# Route one Unix-socket daemon command (`(ping)`, `(identity)`, `(quit)`, `(eval ...)`, `(compile-v2 ...)`).
-# !caps: (!exec !net !try !fs !jit)
-def xa_uxd_dispatch(cfd, line, pfx, fingerprint):
+# Handle the backend-neutral daemon commands of one request line (`(ping)`, `(identity)`, `(flavor)` (the backend the
+# daemon compiles: "elf" or "air-m4b"), `(eval ...)`, oversized and unknown requests reply and return t; `(quit)`
+# replies and returns nil); a `(compile-v2 ...)` line returns 'compile.
+# !caps: (!exec !net)
+def xa_uxd_dispatch_control(cfd, line, fingerprint, flavor):
     if al_equal(line, "(ping)"):
         _ = xa_uxd_reply_close(cfd, "PONG\n")
         return True
     elif al_equal(line, "(identity)"):
         _ = xa_uxd_reply_close(cfd, ("PONG " + (fingerprint + "\n")))
         return True
+    elif al_equal(line, "(flavor)"):
+        _ = xa_uxd_reply_close(cfd, ("FLAVOR " + (flavor + "\n")))
+        return True
     elif al_equal(line, "(quit)"):
         _ = xa_uxd_reply_close(cfd, "BYE\n")
         return None
+    elif (al_len(line) > 65535):
+        _ = xa_uxd_reply_close(cfd, "ERR daemon request too large\n")
+        return True
+    elif al_truthy(string_eq_at(line, 0, "(eval ")):
+        _ = xa_uxd_handle_eval(cfd, line)
+        return True
+    elif al_truthy(string_eq_at(line, 0, "(compile-v2 ")):
+        return sym("compile")
     else:
-        _ = (xa_uxd_reply_close(cfd, "ERR daemon request too large\n") if (al_len(line) > 65535) else (xa_uxd_handle_eval(cfd, line) if al_truthy(string_eq_at(line, 0, "(eval ")) else (xa_uxd_dispatch_compile(cfd, line, pfx, fingerprint) if al_truthy(string_eq_at(line, 0, "(compile-v2 ")) else xa_uxd_reply_close(cfd, "ERR unknown command\n"))))
+        _ = xa_uxd_reply_close(cfd, "ERR unknown command\n")
         return True
 
-# Accept loop for the warm Unix-socket compiler daemon, cleaning up socket file and fd on `(quit)` or accept failure.
+# Route one portable-daemon request: control and eval commands plus `air-m4b` compiles (an `elf` compile is refused,
+# so the client falls back to a cold compile); returns nil after `(quit)`.
+# !caps: (!exec !net !try !fs !jit)
+def xa_uxd_dispatch_air(cfd, line, fingerprint):
+    ctl = xa_uxd_dispatch_control(cfd, line, fingerprint, "air-m4b")
+    if (not al_eq(ctl, sym("compile"))):
+        return ctl
+    else:
+        pr = xa_uxd_prep_compile(line, fingerprint, None)
+        _ = xa_uxd_reply_close(cfd, (xa_uxd_compile_air_reply(head(tail(pr)), tail(tail(pr))) if al_truthy(head(pr)) else xa_uxd_err_line(tail(pr))))
+        return True
+
+# Route one legacy-daemon request like `xa-uxd-dispatch-air`, also serving `elf` compiles against the lazily built
+# legacy runtime prefix `pfx`; returns nil after `(quit)`, else the (possibly new) prefix boxed in a list.
+# !caps: (!exec !net !try !fs !jit)
+def xa_uxd_dispatch(cfd, line, pfx, fingerprint):
+    ctl = xa_uxd_dispatch_control(cfd, line, fingerprint, "elf")
+    if (ctl is None):
+        return None
+    elif (not al_eq(ctl, sym("compile"))):
+        return [pfx]
+    else:
+        pr = xa_uxd_prep_compile(line, fingerprint, True)
+        if (head(pr) is None):
+            _ = xa_uxd_reply_close(cfd, xa_uxd_err_line(tail(pr)))
+            return [pfx]
+        elif al_equal(xa_uxd_req_backend(head(tail(pr))), "air-m4b"):
+            _ = xa_uxd_reply_close(cfd, xa_uxd_compile_air_reply(head(tail(pr)), tail(tail(pr))))
+            return [pfx]
+        else:
+            return xa_uxd_compile_elf_reply(cfd, head(tail(pr)), tail(tail(pr)), pfx)
+
+# Close the daemon's listening socket and unlink its path (after `(quit)` or an accept failure), returning 0.
+# !caps: (!net !fs)
+def xa_uxd_shutdown(lfd, sock_path):
+    _ = unix_close(lfd)
+    _2 = sys_unlink(sock_path)
+    return 0
+
+# Accept loop of the portable warm daemon: serve one bounded request line per connection until `(quit)`.
+# !caps: (!exec !net !try !fs !jit)
+def xa_uxd_loop_air(lfd, sock_path, fingerprint):
+    cfd = unix_accept(lfd)
+    if (cfd is None):
+        return xa_uxd_shutdown(lfd, sock_path)
+    else:
+        line = unix_read_line_bounded(cfd, 65535, 2000)
+        if ((line is None) or al_equal(al_len(line), 0)):
+            _ = unix_close(cfd)
+            return xa_uxd_loop_air(lfd, sock_path, fingerprint)
+        elif al_truthy(xa_uxd_dispatch_air(cfd, line, fingerprint)):
+            return xa_uxd_loop_air(lfd, sock_path, fingerprint)
+        else:
+            return xa_uxd_shutdown(lfd, sock_path)
+
+# Accept loop of the legacy warm daemon, threading the lazily built legacy runtime prefix `pfx` between requests.
 # !caps: (!exec !net !try !fs !jit)
 def xa_uxd_loop(lfd, sock_path, pfx, fingerprint):
     cfd = unix_accept(lfd)
     if (cfd is None):
-        _ = unix_close(lfd)
-        _2 = sys_unlink(sock_path)
-        return 0
+        return xa_uxd_shutdown(lfd, sock_path)
     else:
         line = unix_read_line_bounded(cfd, 65535, 2000)
         if ((line is None) or al_equal(al_len(line), 0)):
             _ = unix_close(cfd)
             return xa_uxd_loop(lfd, sock_path, pfx, fingerprint)
-        elif al_truthy(xa_uxd_dispatch(cfd, line, pfx, fingerprint)):
-            return xa_uxd_loop(lfd, sock_path, pfx, fingerprint)
         else:
-            _ = unix_close(lfd)
-            _2 = sys_unlink(sock_path)
-            return 0
+            st = xa_uxd_dispatch(cfd, line, pfx, fingerprint)
+            if (st is None):
+                return xa_uxd_shutdown(lfd, sock_path)
+            else:
+                return xa_uxd_loop(lfd, sock_path, head(st), fingerprint)
 
-# Start the warm compiler daemon on `sock-path`: fingerprint `/proc/$PPID/exe`, pre-build runtime prefix, and serve requests.
-# !caps: (!exec !net !try !fs !jit)
-def xa_unix_daemon_serve(sock_path):
+# Fingerprint this daemon's own executable (`stat` of `/proc/$PPID/exe` from a child shell) as `dev:ino:size:mtime:ctime`.
+# !caps: !exec
+def xa_uxd_self_fingerprint():
     identity = sys_exec(["/bin/sh", "-c", "exec /usr/bin/stat -Lc '%d:%i:%s:%Y:%Z' -- \"/proc/$PPID/exe\""], "")
     if (not al_equal(head(identity), 0)):
         raise RuntimeError("could not fingerprint running compiler")
     else:
-        fingerprint = head(tail(identity))
-        pfx = xa_rt_stream_prefix()
-        lfd = unix_listen(sock_path)
-        if (lfd is None):
-            raise RuntimeError(("unix-listen failed: " + sock_path))
-        else:
-            return xa_uxd_loop(lfd, sock_path, pfx, al_sub(fingerprint, 0, (al_len(fingerprint) - 1)))
+        fp = head(tail(identity))
+        return al_sub(fp, 0, (al_len(fp) - 1))
+
+# Portable warm compiler daemon (`alien --backend air-m4b --daemon-start`): listens on `sock-path` and serves
+# `air-m4b` compiles, evals and control requests with zero legacy x86-64 codegen.
+# !caps: (!exec !net !try !fs !jit)
+def xa_unix_daemon_serve_air(sock_path):
+    fingerprint = xa_uxd_self_fingerprint()
+    lfd = unix_listen(sock_path)
+    if (lfd is None):
+        raise RuntimeError(("unix-listen failed: " + sock_path))
+    else:
+        return xa_uxd_loop_air(lfd, sock_path, fingerprint)
+
+# Legacy warm compiler daemon (`alien --daemon-start`): like `xa-unix-daemon-serve-air`, plus `elf` compiles against
+# the legacy runtime prefix, built on the first `elf` request.
+# !caps: (!exec !net !try !fs !jit)
+def xa_unix_daemon_serve(sock_path):
+    fingerprint = xa_uxd_self_fingerprint()
+    lfd = unix_listen(sock_path)
+    if (lfd is None):
+        raise RuntimeError(("unix-listen failed: " + sock_path))
+    else:
+        return xa_uxd_loop(lfd, sock_path, None, fingerprint)
 
 # Tail-recursive generic list filter retaining elements satisfying `pred` in original order.
 def xa_comp_filter_list[A](pred: XaCompPred[A], xs: list[A], acc: list[A]) -> list[A]:
@@ -9139,12 +9383,17 @@ def xa_air_shake_mod(mod, force_2, std_roots, keep_all_std_p):
 # Run the shared frontend (macro expand, conditional stdlib embed, scan, uniqueness/caps, shake, `-O2` precheck/transforms, types) for AIR.
 # !caps: (!jit !io !try)
 def xa_air_prep_cmod_opts(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, no_std_hooks_p):
+    return xa_air_prep_cmod_tc(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, no_std_hooks_p, xa_cli_no_typecheck_p(), None)
+
+# `xa-air-prep-cmod-opts` with an explicit `no-tc` instead of the process argv `--no-typecheck` (so it needs no `!io`)
+# and `pre-p` for forms whose user macros are already expanded: the warm daemon passes both per request.
+# !caps: (!jit !try)
+def xa_air_prep_cmod_tc(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, no_std_hooks_p, no_tc, pre_p):
     cspec = xa_parse_caps_spec(caps_str)
     tfn = (trace_fn if (stringp(trace_fn) and (al_len(trace_fn) > 0)) else None)
-    no_tc = xa_cli_no_typecheck_p()
     cflags0 = ([contracts, cspec, None, tfn] if (al_truthy(contracts) or (not (cspec is None)) or (not (tfn is None))) else None)
     cflags = xa_cflags_with_no_tc(cflags0, no_tc)
-    uforms = xa_expand_user_macros(forms)
+    uforms = (forms if al_truthy(pre_p) else xa_expand_user_macros(forms))
     hmask = xa_air_hook_mask([uforms], 0)
     has_user_std = al_bool((not (xa_prep_user_std_defs(uforms, None) is None)))
     need_embed = (True if (no_std_hooks_p is None) else (has_user_std if al_truthy(has_user_std) else (al_bool((not (tfn is None))) or al_bool((not al_num_eq((hmask & 32), 0))))))
@@ -10711,7 +10960,12 @@ def xa_air_m4b_stage3_compile(lfuncs, fn_lbl_map, data_map, cmod0d, top_fn, sst2
 # `--profile` (per-function fids; the sequential path also disables inlining), `--check-contracts`, and `--trace`.
 # !caps: (!jit !io !try)
 def xa_compile_air_m4b_elf_full_prof(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn):
-    cmod0 = xa_air_prep_cmod_opts(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, True)
+    return xa_compile_air_m4b_cmod_elf(xa_air_prep_cmod_opts(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, True), prof)
+
+# Back end of `xa-compile-air-m4b-elf-full-prof` on an already prepared module `cmod0` (the warm compile daemon prepares
+# it with a per-request `--no-typecheck`), returning the packed ELF64; `prof` enables per-function profiler fids.
+# !caps: (!jit !try)
+def xa_compile_air_m4b_cmod_elf(cmod0, prof):
     top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0)
     n_f0 = al_wrap((xa_list_len(xa_cmod_xcmfunord(cmod0)) + xa_list_len(xa_cmod_xcmtops(cmod0))))
     sb = xa_cmod_sandbox_p(cmod0)

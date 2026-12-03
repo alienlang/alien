@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 261 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 256 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -862,23 +862,6 @@ func xaRtActEmitQuadsOnto(xs any, acc any) any {
 	}
 }
 
-// Pack an even-length list of 32-bit unsigned constants into little-endian 64-bit .data quad words.
-func xaRtActEmitU32sOnto(xs any, acc any) any {
-	if (xs == nil) {
-		return acc
-	} else {
-		w0 := alHead(xs)
-		w1 := nth(1, xs)
-		q := ((w1 * 4294967296) + w0)
-		return xaRtActEmitU32sOnto(alTail(alTail(xs)), xaAsm(acc, quadData(q)))
-	}
-}
-
-// Return the 64 FIPS 180-4 SHA-256 round constants K[0..63].
-func xaRtActShaKList() any {
-	return []any{1116352408, 1899447441, 3049323471, 3921009573, 961987163, 1508970993, 2453635748, 2870763221, 3624381080, 310598401, 607225278, 1426881987, 1925078388, 2162078206, 2614888103, 3248222580, 3835390401, 4022224774, 264347078, 604807628, 770255983, 1249150122, 1555081692, 1996064986, 2554220882, 2821834349, 2952996808, 3210313671, 3336571891, 3584528711, 113926993, 338241895, 666307205, 773529912, 1294757372, 1396182291, 1695183700, 1986661051, 2177026350, 2456956037, 2730485921, 2820302411, 3259730800, 3345764771, 3516065817, 3600352804, 4094571909, 275423344, 430227734, 506948616, 659060556, 883997877, 958139571, 1322822218, 1537002063, 1747873779, 1955562222, 2024104815, 2227730452, 2361852424, 2428436474, 2756734187, 3204031479, 3329325298}
-}
-
 // Return the 8 FIPS 180-4 SHA-256 initial hash state words H0[0..7].
 func xaRtActShaH0List() any {
 	return []any{1779033703, 3144134277, 1013904242, 2773480762, 1359893119, 2600822924, 528734635, 1541459225}
@@ -924,42 +907,6 @@ func xaRtActEmitClientHsOnto(acc any) any {
 // Builtins (sha256 str) and (hmac-sha256 key msg): 32-byte raw digest as an immutable string (no capability required).
 // Inside xa-jit-sandbox (gs:320 == 2) they charge step fuel of 1 + len/64 (one unit per SHA-256 block) so hashing cannot hide CPU time.
 // (xa-rt-act-emit-sha-builtins-onto continued, part 2)
-// Emit one 4-round Intel SHA-NI group g (0..15) with interleaved message schedule expansion.
-// Expects rsi=block64, r8=&K32[0], xmm1=STATE0[A,B,E,F], xmm2=STATE1[C,D,G,H], xmm8=SHUF_MASK.
-func xaRtActEmitShaniGroupOnto(g any, acc any) any {
-	m0 := (3 + (g & 3))
-	m1 := (3 + ((g + 1) & 3))
-	m3 := (3 + ((g + 3) & 3))
-	koff := (g * 16)
-	a1 := func() any { if (g < 4) { return xaAsm(acc, movdquXm(m0, 6, koff), pshufbXx(m0, 8)) }; return acc }()
-	a2 := xaAsm(a1, movdquXm(0, 8, koff), padddXx(0, m0), sha256rnds2Xx(2, 1))
-	a3 := func() any { if ((g >= 3) && (g <= 14)) { return xaAsm(a2, movdqaXx(7, m0), palignrXxi(7, m3, 4), padddXx(m1, 7), sha256msg2Xx(m1, m0)) }; return a2 }()
-	a4 := xaAsm(a3, pshufdXxi(0, 0, 14), sha256rnds2Xx(1, 2))
-	if ((g >= 1) && (g <= 12)) {
-		return xaAsm(a4, sha256msg1Xx(m3, m0))
-	} else {
-		return a4
-	}
-}
-
-// Tail-recursively emit all 16 4-round SHA-NI groups (rounds 0..63).
-func xaRtActEmitShaniGroupsLoop(g any, acc any) any {
-	if (g >= 16) {
-		return acc
-	} else {
-		return xaRtActEmitShaniGroupsLoop((g + 1), xaRtActEmitShaniGroupOnto(g, acc))
-	}
-}
-
-// Emit the shared 64-round SHA-NI block compression core (saves initial STATE0/STATE1 in xmm9/xmm10 and adds back).
-// Preserves all GPRs and xmm8; clobbers xmm0, xmm3..7, xmm9..10 and updates xmm1/xmm2 in place.
-func xaRtActEmitShani64roundsOnto(acc any) any {
-	__th_1 := xaAsm(acc, movdqaXx(9, 1), movdqaXx(10, 2))
-	__th_2 := xaRtActEmitShaniGroupsLoop(0, __th_1)
-	__th_3 := xaOp2("paddd-xx", 1, 9, __th_2)
-	return xaOp2("paddd-xx", 2, 10, __th_3)
-}
-
 // Emit legacy rt_nsec_sha_block(rdi=ctx, rsi=block64): CPUID-gated SHA-NI fast path with scalar fallback.
 // Frameless leaf: clobbers only rax, rcx, r8, and xmm0..xmm10; preserves all callee-saved registers.
 func xaRtActEmitShaniBlockOnto(acc any) any {

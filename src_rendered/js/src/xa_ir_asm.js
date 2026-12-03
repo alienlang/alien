@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 533 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 539 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3154,6 +3154,71 @@ function xaRtDataQ(lbl, val, acc) {
 function xaSlotOff(slot) {
   const s8 = (slot * 8n);
   return (-40n - s8);
+}
+
+/**
+ * Emits one static 40-byte first-class builtin closure descriptor (header 10272, entry label, arity, nenv=0, self=nil),
+ * self-aligned to 8 bytes: its tagged value is address + 4, so an odd start after an unaligned record reads as tag 5.
+ */
+function xaRtDataBclo(clbl, flbl, arity, acc) {
+  return xaAsm(acc, align8(), label(clbl), quadData(10272n), quadLabel(flbl), quadData(arity), quadData(0n), quadData(7n));
+}
+
+/** Pack an even-length list of 32-bit unsigned constants into little-endian 64-bit .data quad words. */
+function xaRtActEmitU32sOnto(xs, acc) {
+  if ((xs === null)) {
+    return acc;
+  } else {
+    const w0 = head(xs);
+    const w1 = nth(1n, xs);
+    const q = ((w1 * 4294967296n) + w0);
+    return xaRtActEmitU32sOnto(tail(tail(xs)), xaAsm(acc, quadData(q)));
+  }
+}
+
+/** Return the 64 FIPS 180-4 SHA-256 round constants K[0..63]. */
+function xaRtActShaKList() {
+  return [1116352408n, 1899447441n, 3049323471n, 3921009573n, 961987163n, 1508970993n, 2453635748n, 2870763221n, 3624381080n, 310598401n, 607225278n, 1426881987n, 1925078388n, 2162078206n, 2614888103n, 3248222580n, 3835390401n, 4022224774n, 264347078n, 604807628n, 770255983n, 1249150122n, 1555081692n, 1996064986n, 2554220882n, 2821834349n, 2952996808n, 3210313671n, 3336571891n, 3584528711n, 113926993n, 338241895n, 666307205n, 773529912n, 1294757372n, 1396182291n, 1695183700n, 1986661051n, 2177026350n, 2456956037n, 2730485921n, 2820302411n, 3259730800n, 3345764771n, 3516065817n, 3600352804n, 4094571909n, 275423344n, 430227734n, 506948616n, 659060556n, 883997877n, 958139571n, 1322822218n, 1537002063n, 1747873779n, 1955562222n, 2024104815n, 2227730452n, 2361852424n, 2428436474n, 2756734187n, 3204031479n, 3329325298n];
+}
+
+/**
+ * Emit one 4-round Intel SHA-NI group g (0..15) with interleaved message schedule expansion.
+ * Expects rsi=block64, r8=&K32[0], xmm1=STATE0[A,B,E,F], xmm2=STATE1[C,D,G,H], xmm8=SHUF_MASK.
+ */
+function xaRtActEmitShaniGroupOnto(g, acc) {
+  const m0 = (3n + (g & 3n));
+  const m1 = (3n + ((g + 1n) & 3n));
+  const m3 = (3n + ((g + 3n) & 3n));
+  const koff = (g * 16n);
+  const a1 = ((g < 4n) ? xaAsm(acc, movdquXm(m0, 6n, koff), pshufbXx(m0, 8n)) : acc);
+  const a2 = xaAsm(a1, movdquXm(0n, 8n, koff), padddXx(0n, m0), sha256rnds2Xx(2n, 1n));
+  const a3 = (((g >= 3n) && (g <= 14n)) ? xaAsm(a2, movdqaXx(7n, m0), palignrXxi(7n, m3, 4n), padddXx(m1, 7n), sha256msg2Xx(m1, m0)) : a2);
+  const a4 = xaAsm(a3, pshufdXxi(0n, 0n, 14n), sha256rnds2Xx(1n, 2n));
+  if (((g >= 1n) && (g <= 12n))) {
+    return xaAsm(a4, sha256msg1Xx(m3, m0));
+  } else {
+    return a4;
+  }
+}
+
+/** Tail-recursively emit all 16 4-round SHA-NI groups (rounds 0..63). */
+function xaRtActEmitShaniGroupsLoop(g, acc) {
+  if ((g >= 16n)) {
+    return acc;
+  } else {
+    return xaRtActEmitShaniGroupsLoop((g + 1n), xaRtActEmitShaniGroupOnto(g, acc));
+  }
+}
+
+/**
+ * Emit the shared 64-round SHA-NI block compression core (saves initial STATE0/STATE1 in xmm9/xmm10 and adds back).
+ * Preserves all GPRs and xmm8; clobbers xmm0, xmm3..7, xmm9..10 and updates xmm1/xmm2 in place.
+ */
+function xaRtActEmitShani64roundsOnto(acc) {
+  const __th_1 = xaAsm(acc, movdqaXx(9n, 1n), movdqaXx(10n, 2n));
+  const __th_2 = xaRtActEmitShaniGroupsLoop(0n, __th_1);
+  const __th_3 = xaOp2("paddd-xx", 1n, 9n, __th_2);
+  return xaOp2("paddd-xx", 2n, 10n, __th_3);
 }
 
 /** Compare two equal-length strings right-to-left so label suffixes (e.g. .L123) diverge immediately. */

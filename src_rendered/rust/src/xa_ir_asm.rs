@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 533 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 539 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2996,6 +2996,65 @@ pub fn xa_rt_data_q(lbl: Val, val: Val, acc: Val) -> Val {
 pub fn xa_slot_off(slot: i64) -> i64 {
     let s8 = (slot * 8);
     (-40 - s8)
+}
+
+/// Emits one static 40-byte first-class builtin closure descriptor (header 10272, entry label, arity, nenv=0, self=nil),
+/// self-aligned to 8 bytes: its tagged value is address + 4, so an odd start after an unaligned record reads as tag 5.
+pub fn xa_rt_data_bclo(clbl: Val, flbl: Val, arity: Val, acc: Val) -> Val {
+    xa_asm(acc, align8(), label(clbl), quad_data(10272), quad_label(flbl), quad_data(arity), quad_data(0), quad_data(7))
+}
+
+/// Pack an even-length list of 32-bit unsigned constants into little-endian 64-bit .data quad words.
+pub fn xa_rt_act_emit_u32s_onto(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        acc
+    } else {
+        let w0 = head(xs);
+        let w1 = nth(1, xs);
+        let q = ((w1 * 4294967296) + w0);
+        xa_rt_act_emit_u32s_onto(tail(tail(xs)), xa_asm(acc, quad_data(q)))
+    }
+}
+
+/// Return the 64 FIPS 180-4 SHA-256 round constants K[0..63].
+pub fn xa_rt_act_sha_k_list() -> Val {
+    vec![1116352408, 1899447441, 3049323471, 3921009573, 961987163, 1508970993, 2453635748, 2870763221, 3624381080, 310598401, 607225278, 1426881987, 1925078388, 2162078206, 2614888103, 3248222580, 3835390401, 4022224774, 264347078, 604807628, 770255983, 1249150122, 1555081692, 1996064986, 2554220882, 2821834349, 2952996808, 3210313671, 3336571891, 3584528711, 113926993, 338241895, 666307205, 773529912, 1294757372, 1396182291, 1695183700, 1986661051, 2177026350, 2456956037, 2730485921, 2820302411, 3259730800, 3345764771, 3516065817, 3600352804, 4094571909, 275423344, 430227734, 506948616, 659060556, 883997877, 958139571, 1322822218, 1537002063, 1747873779, 1955562222, 2024104815, 2227730452, 2361852424, 2428436474, 2756734187, 3204031479, 3329325298]
+}
+
+/// Emit one 4-round Intel SHA-NI group g (0..15) with interleaved message schedule expansion.
+/// Expects rsi=block64, r8=&K32[0], xmm1=STATE0[A,B,E,F], xmm2=STATE1[C,D,G,H], xmm8=SHUF_MASK.
+pub fn xa_rt_act_emit_shani_group_onto(g: Val, acc: Val) -> Val {
+    let m0 = (3 + (g & 3));
+    let m1 = (3 + ((g + 1) & 3));
+    let m3 = (3 + ((g + 3) & 3));
+    let koff = (g * 16);
+    let a1 = (if (g < 4) { xa_asm(acc, movdqu_xm(m0, 6, koff), pshufb_xx(m0, 8)) } else { acc });
+    let a2 = xa_asm(a1, movdqu_xm(0, 8, koff), paddd_xx(0, m0), sha256rnds2_xx(2, 1));
+    let a3 = (if ((g >= 3) && (g <= 14)) { xa_asm(a2, movdqa_xx(7, m0), palignr_xxi(7, m3, 4), paddd_xx(m1, 7), sha256msg2_xx(m1, m0)) } else { a2 });
+    let a4 = xa_asm(a3, pshufd_xxi(0, 0, 14), sha256rnds2_xx(1, 2));
+    if ((g >= 1) && (g <= 12)) {
+        xa_asm(a4, sha256msg1_xx(m3, m0))
+    } else {
+        a4
+    }
+}
+
+/// Tail-recursively emit all 16 4-round SHA-NI groups (rounds 0..63).
+pub fn xa_rt_act_emit_shani_groups_loop(g: Val, acc: Val) -> Val {
+    if (g >= 16) {
+        acc
+    } else {
+        xa_rt_act_emit_shani_groups_loop((g + 1), xa_rt_act_emit_shani_group_onto(g, acc))
+    }
+}
+
+/// Emit the shared 64-round SHA-NI block compression core (saves initial STATE0/STATE1 in xmm9/xmm10 and adds back).
+/// Preserves all GPRs and xmm8; clobbers xmm0, xmm3..7, xmm9..10 and updates xmm1/xmm2 in place.
+pub fn xa_rt_act_emit_shani_64rounds_onto(acc: Val) -> Val {
+    let __th_1 = xa_asm(acc, movdqa_xx(9, 1), movdqa_xx(10, 2));
+    let __th_2 = xa_rt_act_emit_shani_groups_loop(0, __th_1);
+    let __th_3 = xa_op2("paddd-xx", 1, 9, __th_2);
+    xa_op2("paddd-xx", 2, 10, __th_3)
 }
 
 /// Compare two equal-length strings right-to-left so label suffixes (e.g. .L123) diverge immediately.

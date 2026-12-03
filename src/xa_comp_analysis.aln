@@ -19376,6 +19376,14 @@
     (xa-o2-uniq-param-names (cdr params) (cdr pu)
       (if (null (car pu)) acc (xa-avl-put (str (car params)) t acc)))))
 
+;; Recognize a compiler-internal `(__xa_uniq ...)` wrapper marking a uniquely owned FBIP value.
+(def xa-uq-wrap-p (expr)
+  (and (pairp expr)
+    (symbolp (car expr))
+    (equal (str (car expr)) "__xa_uniq")
+    (pairp (cdr expr))
+    (pairp (cdr (cdr expr)))))
+
 ;; Adds the binders of a `let`/`let*` binding list whose initializer is a `(__xa_uniq <base> ...)` cast.
 (def xa-o2-uniq-bnds-add (bnds acc)
   (if (null (pairp bnds))

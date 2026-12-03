@@ -3,7 +3,9 @@
 ;;;   1. --check-contracts, 2. --trace <fn>|'*', 3. --profile / --profile-json / ALIEN_PROFILE_JSON=1 (incl. >=160-fn
 ;;;      fused parallel builds and JSON symbol escaping), 4. portable CLI driver flags (--aln-manifest, REPL,
 ;;;      --format-program, --compile-daemon neutral hooks, unknown/invalid flag exit 2), 5. x86-64 AIR XAO6 via
-;;;      alien-link / --xao-cache (incl. the whole compiler linked through AIR XAO6), 6. stage0_vm.c --bootstrap-entry.
+;;;      alien-link / --xao-cache (incl. the whole compiler linked through AIR XAO6), 6. stage0_vm.c --bootstrap-entry,
+;;;   7. the warm AF_UNIX daemon: `--fast --backend air-m4b` served byte-identically to cold builds by the portable
+;;;      (`--backend air-m4b --daemon-start`) and legacy daemons, protocol refusals, and --daemon-dir symlink guards.
 ;;; AArch64 runs need qemu-aarch64 and the stage0_vm.c checks need cc; each prints [SKIP] when its tool is missing.
 ;;; Usage: PATH="$PWD/build:$PATH" ./tests/air_m6_features_test.aln [work-dir]
 
@@ -699,10 +701,160 @@
           (chk (fx= (at rout 0) 2) "stage0_vm rejects --bootstrap-entry outside --bootstrap" (both rout) f5))))))
 
 ;; ============================================================================
+;; Section 7: warm AF_UNIX compile daemon with `--fast --backend air-m4b`
+;; ============================================================================
+
+;; Fast-path fixture: typed function, quoted f64 / vector / string / symbol data and an !io entry point.
+(def- fast-src ()
+  (cat "(def fast-scale ((x i64)) -> i64 (* x 3))\n(def fast-show (x) !io (print (format-sexp x)))\n"
+       "(def main () !io\n  (fast-show (list (fast-scale 14) '(1.5 #(2 3.25) \"q\" sym)))\n  0)\n"))
+
+;; Program whose only defect is a static type error (accepted by `--no-typecheck`).
+(def- fast-tyerr-src ()
+  "(def fast-bad ((x i64)) -> i64 (cat \"a\" x))\n(def main () 7)\n")
+
+;; Run `alien --compiler <comp> <flags...>` and return #(rc stdout stderr).
+(def- alien-run (ctx flags) !exec
+  (run (append (list (ctx-alien ctx) "--compiler" (ctx-comp ctx)) flags)))
+
+;; One `--fast --json` build plus the matching cold build; t when the daemon served it byte-identically to cold.
+(def- fast-pair-ok-p (ctx dd flags src fb cb) (!fs-ro !exec !try)
+  (let* ((rf (alien-run ctx (append (list "--fast" "--daemon-dir" dd "--json") (append flags (list "--file" src "--bin" fb)))))
+         (rc (alien-run ctx (append flags (list "--file" src "--bin" cb)))))
+    (and (fx= (at rf 0) 0) (s/contains (at rf 1) "\"backend\":\"daemon\"") (fx= (at rc 0) 0) (sh/files-equal-p fb cb))))
+
+;; Send one raw request line to the daemon socket via `alien --internal-daemon-rpc` (30 s budget, like `--fast`).
+(def- daemon-rpc (ctx sock req) !exec
+  (run-in (list (ctx-alien ctx) "--internal-daemon-rpc" sock "30000") (cat req "\n")))
+
+;; `compile-v2` request line for `src` with fingerprint `fp` and a 15th backend element (no `--no-typecheck`).
+(def- fast-req (src out fp backend)
+  (cat "(compile-v2 \"" src "\" \"" out "\" \"all\" t t nil nil nil nil nil \"" fp "\" \"/tmp\" nil \"" backend "\")"))
+
+;; Daemon flavour flags: the portable daemon is started (and compiles) with `--backend air-m4b`, the legacy one without.
+(def- flavor-flags (portable)
+  (if portable (list "--backend" "air-m4b") nil))
+
+;; Build / protocol / flavour checks against a running daemon (`dd`, socket under it); `wd` holds the outputs.
+(def- fast-daemon-checks (ctx tag dd wd fail) (!io !fs !exec !try)
+  (let* ((portable (equal tag "portable"))
+         (src (wpath ctx "fast_src.aln"))
+         (tsrc (wpath ctx "fast_ty.aln"))
+         (man (sh/path-join wd "fast.man"))
+         (fb (sh/path-join wd "fast_m4b"))
+         (ok1 (fast-pair-ok-p ctx dd (list "--backend" "air-m4b") src fb (sh/path-join wd "cold_m4b")))
+         (rr (run (list fb "--call" "main")))
+         (f1 (chk (and ok1 (s/contains (at rr 1) "(42 (1.5 #(2 3.25) \"q\" sym))"))
+                  (cat "--fast --backend air-m4b is daemon-served and byte-identical to the cold build (" tag ")")
+                  (both rr) fail))
+         (ok2 (fast-pair-ok-p ctx dd (list "--backend" "air-m4b" "-O2" "--check-contracts" "--no-shake") src
+                (sh/path-join wd "fast_o2") (sh/path-join wd "cold_o2")))
+         (f2 (chk ok2 (cat "--fast --backend air-m4b -O2 --check-contracts --no-shake matches cold (" tag ")") "" f1))
+         (ok3 (fast-pair-ok-p ctx dd (list "--backend" "air-m4b" "--no-typecheck") tsrc
+                (sh/path-join wd "fast_notc") (sh/path-join wd "cold_notc")))
+         (sock (sh/path-join dd "alien.sock"))
+         (fp (s/trim (at (sh/exec-cmd (list "/usr/bin/stat" "-Lc" "%d:%i:%s:%Y:%Z" "--" (ctx-comp ctx)) "") 1)))
+         (tb (sh/path-join wd "rpc_tyerr"))
+         (rt (daemon-rpc ctx sock (fast-req tsrc tb fp "air-m4b")))
+         (f3 (chk (and ok3 (s/starts-with (at rt 1) "ERR ") (s/contains (at rt 1) "Type error") (not (sh/exists-p tb)))
+                  (cat "air-m4b daemon type-checks unless the request sets --no-typecheck (" tag ")") (both rt) f2))
+         (_m (write-file man (cat "# fast manifest\n" src "\n")))
+         (mf (sh/path-join wd "fast_man"))
+         (mc (sh/path-join wd "cold_man"))
+         (rmf (alien-run ctx (list "--fast" "--daemon-dir" dd "--json" "--backend" "air-m4b" "--aln-manifest" man "--bin" mf)))
+         (rmc (alien-run ctx (list "--backend" "air-m4b" "--aln-manifest" man "--bin" mc)))
+         (f4 (chk (and (fx= (at rmf 0) 0) (s/contains (at rmf 1) "\"backend\":\"daemon\"") (fx= (at rmc 0) 0)
+                       (sh/files-equal-p mf mc))
+                  (cat "--fast --backend air-m4b --aln-manifest matches cold (" tag ")") (cat (both rmf) (both rmc)) f3))
+         (eb (sh/path-join wd "fast_elf"))
+         (re (alien-run ctx (list "--fast" "--daemon-dir" dd "--json" "--file" src "--bin" eb)))
+         (rer (run (list eb "--call" "main")))
+         (want-be (if portable "\"backend\":\"elf\"" "\"backend\":\"daemon\""))
+         (f5 (chk (and (fx= (at re 0) 0) (s/contains (at re 1) want-be)
+                       (s/contains (at rer 1) "(42 (1.5 #(2 3.25) \"q\" sym))"))
+                  (cat "--fast --backend elf " (if portable "falls back to a cold build" "is daemon-served")
+                       " (" tag " daemon)")
+                  (cat (both re) (both rer)) f4))
+         (ro (sh/path-join wd "rpc_out"))
+         (r-bad (daemon-rpc ctx sock (fast-req src ro "0:0:0:0:0" "air-m4b")))
+         (r-be (daemon-rpc ctx sock (fast-req src ro fp "rv64")))
+         (r-elf (daemon-rpc ctx sock (fast-req src ro fp "elf")))
+         (f6 (chk (and (s/contains (at r-bad 1) "ERR bad compile request or compiler identity mismatch")
+                       (s/contains (at r-be 1) "ERR unsupported compile backend")
+                       (if portable
+                         (and (s/contains (at r-elf 1) "ERR backend elf unavailable") (not (sh/exists-p ro)))
+                         (s/starts-with (at r-elf 1) "OK ")))
+                  (cat "daemon refuses forged identity and unknown backends; elf requests "
+                       (if portable "refused" "served") " (" tag ")")
+                  (cat (both r-bad) (both r-be) (both r-elf)) f5))
+         (r-same (alien-run ctx (append (flavor-flags portable) (list "--daemon-start" "--daemon-dir" dd "--json"))))
+         (r-other (alien-run ctx (append (flavor-flags (not portable)) (list "--daemon-start" "--daemon-dir" dd "--json"))))
+         (flavor (if portable "air-m4b" "elf"))
+         (f7 (chk (and (fx= (at r-same 0) 0) (not (fx= (at r-other 0) 0))
+                       (s/contains (both r-other) (cat "running daemon serves --backend " flavor)))
+                  (cat "--daemon-start reuses a same-flavour daemon and refuses the other flavour (" tag ")")
+                  (cat (both r-same) (both r-other)) f6))
+         (rst (alien-run ctx (list "--daemon-status" "--daemon-dir" dd "--json"))))
+    (chk (and (s/contains (at rst 1) "\"running\":true") (s/contains (at rst 1) (cat "\"backend\":\"" flavor "\"")))
+         (cat "--daemon-status reports the running " flavor " daemon (" tag ")") (both rst) f7)))
+
+;; Start one daemon flavour in a short private dir, check its process entry, run `fast-daemon-checks` under `xa-try`,
+;; and always stop the daemon (verifying the process and socket are gone).
+(def- fast-daemon-run (ctx tag fail) (!io !fs !exec !try)
+  (let* ((portable (equal tag "portable"))
+         (wd (sh/mktemp-dir "afd"))
+         (dd (sh/path-join wd "d"))
+         (rs (alien-run ctx (append (flavor-flags portable) (list "--daemon-start" "--daemon-dir" dd "--json"))))
+         (pid (count-after (at rs 1) "\"pid\":"))
+         (cmd (if (fx> (len pid) 0) (sh/read-file-or (cat "/proc/" pid "/cmdline") "") ""))
+         (entry-ok (if portable
+                     (s/contains cmd "xa-unix-daemon-serve-air")
+                     (and (s/contains cmd "xa-unix-daemon-serve") (not (s/contains cmd "xa-unix-daemon-serve-air")))))
+         (f1 (chk (and (fx= (at rs 0) 0) (s/contains (at rs 1) "\"ok\":true") entry-ok)
+                  (cat "--daemon-start launches the " tag " daemon entry" (if portable " (xa-unix-daemon-serve-air)" ""))
+                  (cat (both rs) " cmdline=" cmd) fail))
+         (cres (if (fx> f1 fail) (vec 'ok f1) (xa-try (lambda () (fast-daemon-checks ctx tag dd wd f1)))))
+         (f2 (if (equal (at cres 0) 'ok)
+               (at cres 1)
+               (chk nil (cat "daemon checks raised (" tag ")") (format-sexp (at cres 1)) f1)))
+         (rsp (alien-run ctx (list "--daemon-stop" "--daemon-dir" dd "--json")))
+         (cmd2 (if (fx> (len pid) 0) (sh/read-file-or (cat "/proc/" pid "/cmdline") "") ""))
+         (f3 (chk (and (fx= (at rsp 0) 0) (s/contains (at rsp 1) "\"ok\":true")
+                       (not (sh/exists-p (sh/path-join dd "alien.sock"))) (not (s/contains cmd2 "xa-unix-daemon-serve")))
+                  (cat "--daemon-stop stops the " tag " daemon and removes its socket") (both rsp) f2))
+         (_rm (sh/rm-rf wd)))
+    f3))
+
+;; `--daemon-dir` symlink guards also cover the portable daemon: start is refused and `--fast` compiles cold.
+(def- fast-security (ctx fail) (!io !fs !exec !try)
+  (let* ((wd (sh/mktemp-dir "afs"))
+         (real (sh/path-join wd "real"))
+         (lnk (sh/path-join wd "link"))
+         (_m (sh/mkdir-p real))
+         (_l (sh/exec-cmd (list "/bin/ln" "-s" real lnk) ""))
+         (rs (alien-run ctx (list "--backend" "air-m4b" "--daemon-start" "--daemon-dir" lnk)))
+         (f1 (chk (and (not (fx= (at rs 0) 0)) (s/contains (both rs) "symlinked --daemon-dir"))
+                  "--backend air-m4b --daemon-start refuses a symlinked --daemon-dir" (both rs) fail))
+         (fb (sh/path-join wd "fast_sym_m4b"))
+         (rf (alien-run ctx (list "--fast" "--daemon-dir" lnk "--json" "--backend" "air-m4b" "--file" (wpath ctx "fast_src.aln")
+                                  "--bin" fb)))
+         (f2 (chk (and (fx= (at rf 0) 0) (s/contains (at rf 1) "\"backend\":\"air-m4b\"")
+                       (not (sh/exists-p (sh/path-join real "alien.sock"))))
+                  "--fast --backend air-m4b with a symlinked --daemon-dir falls back to a cold build" (both rf) f1))
+         (_rm (sh/rm-rf wd)))
+    f2))
+
+;; Run section 7: the portable (`--backend air-m4b --daemon-start`) and legacy daemons, then the daemon-dir guards.
+(def- section-fast (ctx fail) (!io !fs !exec !try)
+  (let* ((_s (write-file (wpath ctx "fast_src.aln") (fast-src)))
+         (_t (write-file (wpath ctx "fast_ty.aln") (fast-tyerr-src))))
+    (fast-security ctx (fast-daemon-run ctx "legacy" (fast-daemon-run ctx "portable" fail)))))
+
+;; ============================================================================
 ;; Entry point
 ;; ============================================================================
 
-;; Resolve tools, create (or reuse) the work directory, run all six sections, and exit 0 only when every check passed.
+;; Resolve tools, create (or reuse) the work directory, run all seven sections, and exit 0 only when every check passed.
 (def xa-cli-main () (!io !fs !exec !try)
   (let* ((args (cdr (sys-argv)))
          (repo (sh/cwd))
@@ -728,7 +880,8 @@
               (f4 (section-driver ctx f3))
               (f5 (section-xao ctx f4))
               (f6 (section-stage0 ctx f5))
+              (f7 (section-fast ctx f6))
               (_rm (if own-w (sh/rm-rf w0) nil)))
-         (if (fx= f6 0)
+         (if (fx= f7 0)
            (progn (print "[PASS] air-m6 features suite") 0)
-           (progn (print (cat "[FAIL] air-m6 features suite: " (str f6) " check(s) failed")) 1)))))))
+           (progn (print (cat "[FAIL] air-m6 features suite: " (str f7) " check(s) failed")) 1)))))))

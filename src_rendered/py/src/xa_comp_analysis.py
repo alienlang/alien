@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1763 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 1764 fns, 0 structs | 0 effectful]
 # effects: pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -20119,6 +20119,10 @@ def xa_o2_uniq_param_names(params, pu, acc):
         return acc
     else:
         return xa_o2_uniq_param_names(tail(params), tail(pu), (acc if (head(pu) is None) else xa_avl_put(str(head(params)), True, acc)))
+
+# Recognize a compiler-internal `(__xa_uniq ...)` wrapper marking a uniquely owned FBIP value.
+def xa_uq_wrap_p(expr):
+    return (pairp(expr) and (symbolp(head(expr)) and (al_equal(str(head(expr)), "__xa_uniq") and (pairp(tail(expr)) and pairp(tail(tail(expr)))))))
 
 # Adds the binders of a `let`/`let*` binding list whose initializer is a `(__xa_uniq <base> ...)` cast.
 def xa_o2_uniq_bnds_add(bnds, acc):

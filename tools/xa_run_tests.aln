@@ -1409,7 +1409,8 @@
                         "tests/run_exp_pkg_test.aln" "tests/run_exp_fs_safe_test.aln"
                         "tests/exp_script_pure_test.aln" "tests/exp_script_os_test.aln"
                         "tests/exp_script_raises_test.aln" "tests/exp_pkg_test.aln"
-                        "tests/exp_fs_safe_test.aln" "tests/exp_sse_jsonrpc_test.aln")))
+                        "tests/exp_fs_safe_test.aln" "tests/exp_sse_jsonrpc_test.aln"
+                        "tests/legacy_callgraph_check.aln")))
     (append src-fs
       (append tool-fs
         (append lib-fs
@@ -1434,6 +1435,8 @@
         (list (cons "PATH" script-path) (cons "ALIEN_TEST_JOBS" nil)) wd nil)
       (xrt-mk-job 'verify-selftest "run_verify --summary-selftest" "" (vec repo need-cd script-path))
       (xrt-mk-job 'dup-defs "no-duplicate-toplevel-defs" "" repo)
+      (xrt-cmd-job "legacy-callgraph-gate" ""
+        (xrt-aln-script repo "tests/legacy_callgraph_check.aln" (list "--live")) env-s wd nil)
       (xrt-cmd-job "cli-flag-handling" ""
         (xrt-aln-script repo "tests/t2_cli_flags.aln" nil) env-s wd nil)
       (xrt-mk-job 'tcp-check "tcp-wire-and-mailbox-cap" "" (vec repo need-cd script-path "wire" "elf"))

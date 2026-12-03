@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1763 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 1764 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -24058,6 +24058,11 @@ pub fn xa_o2_uniq_param_names(params: Val, pu: Val, acc: Val) -> Val {
     } else {
         xa_o2_uniq_param_names(tail(params), tail(pu), (if head(pu).is_none() { acc } else { xa_avl_put(head(params).to_string(), true, acc) }))
     }
+}
+
+/// Recognize a compiler-internal `(__xa_uniq ...)` wrapper marking a uniquely owned FBIP value.
+pub fn xa_uq_wrap_p(expr: Val) -> Val {
+    (pairp(expr) && (symbolp(head(expr)) && ((head(expr).to_string() == "__xa_uniq") && (pairp(tail(expr)) && pairp(tail(tail(expr)))))))
 }
 
 /// Adds the binders of a `let`/`let*` binding list whose initializer is a `(__xa_uniq <base> ...)` cast.

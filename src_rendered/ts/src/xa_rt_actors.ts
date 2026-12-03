@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 261 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 256 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 
@@ -895,23 +895,6 @@ export function xaRtActEmitQuadsOnto(xs: unknown, acc: unknown): unknown {
   }
 }
 
-/** Pack an even-length list of 32-bit unsigned constants into little-endian 64-bit .data quad words. */
-export function xaRtActEmitU32sOnto(xs: unknown, acc: unknown): unknown {
-  if ((xs === null)) {
-    return acc;
-  } else {
-    const w0 = head(xs);
-    const w1 = nth(1n, xs);
-    const q = ((w1 * 4294967296n) + w0);
-    return xaRtActEmitU32sOnto(tail(tail(xs)), xaAsm(acc, quadData(q)));
-  }
-}
-
-/** Return the 64 FIPS 180-4 SHA-256 round constants K[0..63]. */
-export function xaRtActShaKList(): unknown {
-  return [1116352408n, 1899447441n, 3049323471n, 3921009573n, 961987163n, 1508970993n, 2453635748n, 2870763221n, 3624381080n, 310598401n, 607225278n, 1426881987n, 1925078388n, 2162078206n, 2614888103n, 3248222580n, 3835390401n, 4022224774n, 264347078n, 604807628n, 770255983n, 1249150122n, 1555081692n, 1996064986n, 2554220882n, 2821834349n, 2952996808n, 3210313671n, 3336571891n, 3584528711n, 113926993n, 338241895n, 666307205n, 773529912n, 1294757372n, 1396182291n, 1695183700n, 1986661051n, 2177026350n, 2456956037n, 2730485921n, 2820302411n, 3259730800n, 3345764771n, 3516065817n, 3600352804n, 4094571909n, 275423344n, 430227734n, 506948616n, 659060556n, 883997877n, 958139571n, 1322822218n, 1537002063n, 1747873779n, 1955562222n, 2024104815n, 2227730452n, 2361852424n, 2428436474n, 2756734187n, 3204031479n, 3329325298n];
-}
-
 /** Return the 8 FIPS 180-4 SHA-256 initial hash state words H0[0..7]. */
 export function xaRtActShaH0List(): unknown {
   return [1779033703n, 3144134277n, 1013904242n, 2773480762n, 1359893119n, 2600822924n, 528734635n, 1541459225n];
@@ -966,46 +949,6 @@ export function xaRtActEmitClientHsOnto(acc: unknown): unknown {
  * Builtins (sha256 str) and (hmac-sha256 key msg): 32-byte raw digest as an immutable string (no capability required).
  * Inside xa-jit-sandbox (gs:320 == 2) they charge step fuel of 1 + len/64 (one unit per SHA-256 block) so hashing cannot hide CPU time.
  * (xa-rt-act-emit-sha-builtins-onto continued, part 2)
- * Emit one 4-round Intel SHA-NI group g (0..15) with interleaved message schedule expansion.
- * Expects rsi=block64, r8=&K32[0], xmm1=STATE0[A,B,E,F], xmm2=STATE1[C,D,G,H], xmm8=SHUF_MASK.
- */
-export function xaRtActEmitShaniGroupOnto(g: unknown, acc: unknown): unknown {
-  const m0 = (3n + (g & 3n));
-  const m1 = (3n + ((g + 1n) & 3n));
-  const m3 = (3n + ((g + 3n) & 3n));
-  const koff = (g * 16n);
-  const a1 = ((g < 4n) ? xaAsm(acc, movdquXm(m0, 6n, koff), pshufbXx(m0, 8n)) : acc);
-  const a2 = xaAsm(a1, movdquXm(0n, 8n, koff), padddXx(0n, m0), sha256rnds2Xx(2n, 1n));
-  const a3 = (((g >= 3n) && (g <= 14n)) ? xaAsm(a2, movdqaXx(7n, m0), palignrXxi(7n, m3, 4n), padddXx(m1, 7n), sha256msg2Xx(m1, m0)) : a2);
-  const a4 = xaAsm(a3, pshufdXxi(0n, 0n, 14n), sha256rnds2Xx(1n, 2n));
-  if (((g >= 1n) && (g <= 12n))) {
-    return xaAsm(a4, sha256msg1Xx(m3, m0));
-  } else {
-    return a4;
-  }
-}
-
-/** Tail-recursively emit all 16 4-round SHA-NI groups (rounds 0..63). */
-export function xaRtActEmitShaniGroupsLoop(g: unknown, acc: unknown): unknown {
-  if ((g >= 16n)) {
-    return acc;
-  } else {
-    return xaRtActEmitShaniGroupsLoop((g + 1n), xaRtActEmitShaniGroupOnto(g, acc));
-  }
-}
-
-/**
- * Emit the shared 64-round SHA-NI block compression core (saves initial STATE0/STATE1 in xmm9/xmm10 and adds back).
- * Preserves all GPRs and xmm8; clobbers xmm0, xmm3..7, xmm9..10 and updates xmm1/xmm2 in place.
- */
-export function xaRtActEmitShani64roundsOnto(acc: unknown): unknown {
-  const __th_1 = xaAsm(acc, movdqaXx(9n, 1n), movdqaXx(10n, 2n));
-  const __th_2 = xaRtActEmitShaniGroupsLoop(0n, __th_1);
-  const __th_3 = xaOp2("paddd-xx", 1n, 9n, __th_2);
-  return xaOp2("paddd-xx", 2n, 10n, __th_3);
-}
-
-/**
  * Emit legacy rt_nsec_sha_block(rdi=ctx, rsi=block64): CPUID-gated SHA-NI fast path with scalar fallback.
  * Frameless leaf: clobbers only rax, rcx, r8, and xmm0..xmm10; preserves all callee-saved registers.
  */

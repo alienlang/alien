@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 817 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 802 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -52,26 +52,6 @@ type XaCompExprRegList = list[int]
 type XaCompExprStrList = list[str]
 
 type XaCompExprPairList[A, B] = list[tuple[A, B]]
-
-# Reserve one stack spill slot in the function context and advance the high-water max-slot watermark.
-def xa_ctx_alloc_slot(ctx):
-    s = xa_fnctx_xfcslot(ctx)
-    ns = (s + 1)
-    mx = xa_max2(xa_fnctx_xfcmaxslot(ctx), ns)
-    nctx = xa_fnctx_upd(ctx, _slot, ns, _maxslot, mx)
-    return cons(s, nctx)
-
-# Reserve a contiguous run of stack spill slots in the function context and update the max-slot watermark.
-def xa_ctx_alloc_slots(cnt, ctx):
-    s = xa_fnctx_xfcslot(ctx)
-    ns = (s + cnt)
-    mx = xa_max2(xa_fnctx_xfcmaxslot(ctx), ns)
-    nctx = xa_fnctx_upd(ctx, _slot, ns, _maxslot, mx)
-    return cons(s, nctx)
-
-# Rewind the active stack-slot cursor after a scoped subexpression while preserving the max-slot watermark.
-def xa_ctx_restore_slot(saved, ctx):
-    return xa_fnctx_upd(ctx, _slot, saved)
 
 # Discovered pure macro (via alien-fmt --discover-macros)
 # Convenience macro that rewinds the slot cursor on the context returned in the car of a codegen result pair.
@@ -250,100 +230,12 @@ def xa_emit_store_loc(loc, reg, mod):
     else:
         return xa_emit(mod, mov_mr(5, xa_slot_off(idx), reg))
 
-# Build a module-scoped or XAO-prefixed internal symbol label for literals, strings, symbols, or quotes.
-def xa_obj_sym(pfx, id, mod):
-    op = xa_cmod_xcmobjpfx(mod)
-    if al_equal(al_len(op), 0):
-        return (pfx + str(id))
-    else:
-        return xa_cat3(op, pfx, str(id))
-
-# Check whether a function name is module-private (`defun-local`/`def-`) in the current compilation unit.
-def xa_is_local_fn_p(fname, mod):
-    hit = xa_sb_get(fname, xa_cmod_xcmlocals(mod))
-    if (hit is None):
-        return None
-    else:
-        return tail(hit)
-
-# Resolve the assembly/link label for a function entry point in standalone or XAO object-module mode.
-def xa_fn_lbl_of(fid, fname, mod):
-    op = xa_cmod_xcmobjpfx(mod)
-    if al_equal(al_len(op), 0):
-        return ("xfn_" + str(fid))
-    elif al_truthy(xa_is_local_fn_p(fname, mod)):
-        return xa_cat3(op, "xfn:", fname)
-    else:
-        return ("xfn:" + fname)
-
-# Resolve the static closure-object label for a top-level function in standalone or XAO object-module mode.
-def xa_clo_lbl_of(fid, fname, mod):
-    op = xa_cmod_xcmobjpfx(mod)
-    if al_equal(al_len(op), 0):
-        return ("xclo_" + str(fid))
-    elif al_truthy(xa_is_local_fn_p(fname, mod)):
-        return xa_cat3(op, "xclo:", fname)
-    else:
-        return ("xclo:" + fname)
-
 # Resolve the data label for a top-level global variable slot in standalone or XAO mode.
 def xa_glob_lbl_of(gid, gname, mod):
     if al_equal(al_len(xa_cmod_xcmobjpfx(mod)), 0):
         return ("xg_" + str(gid))
     else:
         return ("xg:" + gname)
-
-# Materialize an integer literal into a target register, using a tagged fixnum immediate or an interned bignum load.
-def xa_cg_int_into(n, reg, mod):
-    if al_truthy(xa_fixnum_fits(n)):
-        return xa_cg_int_fix_into(n, reg, mod)
-    else:
-        pair = xa_cmod_intern_big(str(n), mod)
-        bid = head(pair)
-        mod2 = tail(pair)
-        lbl = xa_obj_sym("xbig_", bid, mod2)
-        return xa_emit(mod2, mov_rrip(reg, lbl))
-
-# Load a small integer literal as a shifted tagged fixnum (n * 8) directly into a register.
-def xa_cg_int_fix_into(n, reg, mod):
-    n8 = (n * 8)
-    return xa_emit(mod, mov_ri(reg, n8))
-
-# Materialize an integer literal into the primary result register rax.
-def xa_cg_int(n, mod):
-    return xa_cg_int_into(n, 0, mod)
-
-# Materialize a string literal into a register, loading the static empty-string singleton or an interned tagged string pointer.
-def xa_cg_str_into(s, reg, mod):
-    if al_equal(al_len(s), 0):
-        return xa_emit(mod, mov_rrip(reg, "rt_val_empty_str"))
-    else:
-        pair = xa_cmod_intern_str(s, mod)
-        sid = head(pair)
-        mod2 = tail(pair)
-        lbl = xa_obj_sym("xstr_", sid, mod2)
-        mod3 = xa_emit(mod2, lea_rip(reg, lbl))
-        return xa_emit(mod3, add_ri(reg, 2))
-
-# Materialize a string literal into rax.
-def xa_cg_str(s, mod):
-    return xa_cg_str_into(s, 0, mod)
-
-# Materialize a case-folded symbol literal into a register from the interned symbol table or rt_val_t.
-def xa_cg_sym_lit_into(sname, reg, mod):
-    low = string_downcase(sname)
-    if al_equal(low, "t"):
-        return xa_emit(mod, mov_rrip(reg, "rt_val_t"))
-    else:
-        pair = xa_cmod_intern_sym(low, mod)
-        sid = head(pair)
-        mod2 = tail(pair)
-        lbl = xa_obj_sym("xsym_", sid, mod2)
-        return xa_emit(mod2, mov_rrip(reg, lbl))
-
-# Materialize a symbol literal into rax.
-def xa_cg_sym_lit(sname, mod):
-    return xa_cg_sym_lit_into(sname, 0, mod)
 
 # Materialize any quoted datum into a register, using immediate encodings for atoms and interned quote slots for aggregates.
 def xa_cg_quote_into(qval, reg, mod):
@@ -837,10 +729,6 @@ def xa_cg_arena_depth(ctx):
         return d
     else:
         return 0
-
-# Recognize a compiler-internal `(__xa_uniq ...)` wrapper marking a uniquely owned FBIP value.
-def xa_uq_wrap_p(expr):
-    return (pairp(expr) and (symbolp(head(expr)) and (al_equal(str(head(expr)), "__xa_uniq") and (pairp(tail(expr)) and pairp(tail(tail(expr)))))))
 
 # Record or clear FBIP unique-ownership metadata (tagged with arena depth) for a newly bound variable.
 def xa_uq_fix_extend(vn, rhs, adepth, fix):

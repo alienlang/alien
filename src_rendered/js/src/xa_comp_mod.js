@@ -1,5 +1,5 @@
-// [Alien pure view (js) | 835 fns, 0 structs | 123 effectful]
-// effects: sys-exec=2, xa-jit-call=2, io=6
+// [Alien pure view (js) | 862 fns, 0 structs | 133 effectful]
+// effects: sys-exec=2, xa-jit-call=2, io=8
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1977,6 +1977,135 @@ function xaEmitStdlibHooksIn(mod) {
   return xaEmitHookAlias("xfn___xa_f64_parse", "xa-std-f64-parse", __th_5);
 }
 
+/** Build a module-scoped or XAO-prefixed internal symbol label for literals, strings, symbols, or quotes. */
+function xaObjSym(pfx, id, mod) {
+  const op = xaCmodXcmobjpfx(mod);
+  if (al_equal(al_len(op), 0n)) {
+    return (pfx + String(id));
+  } else {
+    return xaCat3(op, pfx, String(id));
+  }
+}
+
+/** Check whether a function name is module-private (`defun-local`/`def-`) in the current compilation unit. */
+function xaIsLocalFnP(fname, mod) {
+  const hit = xaSbGet(fname, xaCmodXcmlocals(mod));
+  if ((hit === null)) {
+    return null;
+  } else {
+    return tail(hit);
+  }
+}
+
+/** Resolve the assembly/link label for a function entry point in standalone or XAO object-module mode. */
+function xaFnLblOf(fid, fname, mod) {
+  const op = xaCmodXcmobjpfx(mod);
+  if (al_equal(al_len(op), 0n)) {
+    return ("xfn_" + String(fid));
+  } else if (al_truthy(xaIsLocalFnP(fname, mod))) {
+    return xaCat3(op, "xfn:", fname);
+  } else {
+    return ("xfn:" + fname);
+  }
+}
+
+/** Resolve the static closure-object label for a top-level function in standalone or XAO object-module mode. */
+function xaCloLblOf(fid, fname, mod) {
+  const op = xaCmodXcmobjpfx(mod);
+  if (al_equal(al_len(op), 0n)) {
+    return ("xclo_" + String(fid));
+  } else if (al_truthy(xaIsLocalFnP(fname, mod))) {
+    return xaCat3(op, "xclo:", fname);
+  } else {
+    return ("xclo:" + fname);
+  }
+}
+
+/** Reserve one stack spill slot in the function context and advance the high-water max-slot watermark. */
+function xaCtxAllocSlot(ctx) {
+  const s = xaFnctxXfcslot(ctx);
+  const ns = (s + 1n);
+  const mx = xaMax2(xaFnctxXfcmaxslot(ctx), ns);
+  const nctx = xaFnctxUpd(ctx, _slot, ns, _maxslot, mx);
+  return cons(s, nctx);
+}
+
+/** Reserve a contiguous run of stack spill slots in the function context and update the max-slot watermark. */
+function xaCtxAllocSlots(cnt, ctx) {
+  const s = xaFnctxXfcslot(ctx);
+  const ns = (s + cnt);
+  const mx = xaMax2(xaFnctxXfcmaxslot(ctx), ns);
+  const nctx = xaFnctxUpd(ctx, _slot, ns, _maxslot, mx);
+  return cons(s, nctx);
+}
+
+/** Rewind the active stack-slot cursor after a scoped subexpression while preserving the max-slot watermark. */
+function xaCtxRestoreSlot(saved, ctx) {
+  return xaFnctxUpd(ctx, _slot, saved);
+}
+
+/** Materialize an integer literal into a target register, using a tagged fixnum immediate or an interned bignum load. */
+function xaCgIntInto(n, reg, mod) {
+  if (al_truthy(xaFixnumFits(n))) {
+    return xaCgIntFixInto(n, reg, mod);
+  } else {
+    const pair = xaCmodInternBig(String(n), mod);
+    const bid = head(pair);
+    const mod2 = tail(pair);
+    const lbl = xaObjSym("xbig_", bid, mod2);
+    return xaEmit(mod2, movRrip(reg, lbl));
+  }
+}
+
+/** Load a small integer literal as a shifted tagged fixnum (n * 8) directly into a register. */
+function xaCgIntFixInto(n, reg, mod) {
+  const n8 = (n * 8n);
+  return xaEmit(mod, movRi(reg, n8));
+}
+
+/** Materialize an integer literal into the primary result register rax. */
+function xaCgInt(n, mod) {
+  return xaCgIntInto(n, 0n, mod);
+}
+
+/** Materialize a string literal into a register, loading the static empty-string singleton or an interned tagged string pointer. */
+function xaCgStrInto(s, reg, mod) {
+  if (al_equal(al_len(s), 0n)) {
+    return xaEmit(mod, movRrip(reg, "rt_val_empty_str"));
+  } else {
+    const pair = xaCmodInternStr(s, mod);
+    const sid = head(pair);
+    const mod2 = tail(pair);
+    const lbl = xaObjSym("xstr_", sid, mod2);
+    const mod3 = xaEmit(mod2, leaRip(reg, lbl));
+    return xaEmit(mod3, addRi(reg, 2n));
+  }
+}
+
+/** Materialize a string literal into rax. */
+function xaCgStr(s, mod) {
+  return xaCgStrInto(s, 0n, mod);
+}
+
+/** Materialize a case-folded symbol literal into a register from the interned symbol table or rt_val_t. */
+function xaCgSymLitInto(sname, reg, mod) {
+  const low = stringDowncase(sname);
+  if (al_equal(low, "t")) {
+    return xaEmit(mod, movRrip(reg, "rt_val_t"));
+  } else {
+    const pair = xaCmodInternSym(low, mod);
+    const sid = head(pair);
+    const mod2 = tail(pair);
+    const lbl = xaObjSym("xsym_", sid, mod2);
+    return xaEmit(mod2, movRrip(reg, lbl));
+  }
+}
+
+/** Materialize a symbol literal into rax. */
+function xaCgSymLit(sname, mod) {
+  return xaCgSymLitInto(sname, 0n, mod);
+}
+
 /** Emit startup code interning every module symbol literal directly onto a reverse IR accumulator without copying `mod`. */
 function xaInitSymsBuf(symord, objpfx, buf) {
   if ((symord === null)) {
@@ -2320,7 +2449,10 @@ function xaInitBigsLoop(bigord, mod) {
   }
 }
 
-/** Emit startup initialization code materializing an arbitrary quoted datum (atoms, f64, vectors, maps, and lists) into rax. */
+/**
+ * Emit startup initialization code materializing an arbitrary quoted datum (atoms, f64, vectors, maps, and lists) into rax.
+ * An f64 is rebuilt from its shortest decimal text by `rt_b_f64` (string in rdi), exactly like `xa-init-emit-qval-buf`.
+ */
 function xaInitBuildQval(qv, ctx, mod) {
   if ((qv === null)) {
     return cons(ctx, xaEmit(mod, movRi(0n, 7n)));
@@ -2331,7 +2463,7 @@ function xaInitBuildQval(qv, ctx, mod) {
   } else if (symbolp(qv)) {
     return cons(ctx, xaCgSymLit(String(qv), mod));
   } else if (f64p(qv)) {
-    return xaCgExpr([sym("__xa_b_f64"), f64ToStr(qv)], null, ctx, mod);
+    return cons(ctx, xaEmit(xaCgStrInto(f64ToStr(qv), 7n, mod), call("rt_b_f64")));
   } else if ((pairp(qv) === null)) {
     throw new Error(("Unsupported quoted literal value: " + formatSexp(qv)));
   } else if ((symbolp(head(qv)) && al_equal(String(head(qv)), "__xa_vec_lit"))) {
@@ -6434,12 +6566,35 @@ function xaUxdAbsolutePathP(path) {
   return (stringp(path) && (al_bool((al_len(path) > 0n)) && al_equal(al_at(path, 0n), 47n)));
 }
 
-/** Validate a 13- or 14-element `compile-v2` daemon request, check compiler binary fingerprint, and read/parse its source or manifest. */
+/**
+ * Backend a `compile-v2` request selects: its optional 15th element ("elf" or "air-m4b"), "elf" for the 13- and
+ * 14-element forms, or nil for any other value.
+ */
+function xaUxdReqBackend(req) {
+  const b = xaNthSafe(14n, req);
+  if (((b === null) || al_equal(b, "elf"))) {
+    return "elf";
+  } else if (al_equal(b, "air-m4b")) {
+    return "air-m4b";
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Validate a 13-, 14- or 15-element `compile-v2` daemon request (compiler binary fingerprint, a backend this daemon
+ * serves: `elf` needs the legacy daemon, `legacy-p`) and read/parse its source or manifest.
+ */
 /** @caps !fs */
-function xaUxdReadCompileReq(req, fingerprint) {
+function xaUxdReadCompileReq(req, fingerprint, legacyP) {
   const rlen = xaListLen(req);
-  if ((((!(al_equal(rlen, 13n))) && (!(al_equal(rlen, 14n)))) || (!(al_equal(nth(11n, req), fingerprint))))) {
+  const backend = xaUxdReqBackend(req);
+  if ((((!(al_equal(rlen, 13n))) && (!(al_equal(rlen, 14n))) && (!(al_equal(rlen, 15n)))) || (!(al_equal(nth(11n, req), fingerprint))))) {
     return cons(null, "bad compile request or compiler identity mismatch");
+  } else if ((backend === null)) {
+    return cons(null, "unsupported compile backend");
+  } else if ((al_equal(backend, "elf") && (!al_truthy(legacyP)))) {
+    return cons(null, "backend elf unavailable: this daemon serves --backend air-m4b only");
   } else {
     const srcPath = nth(1n, req);
     const outPath = nth(2n, req);
@@ -6477,35 +6632,67 @@ function xaUxdHandleCompilePre(forms, req, pfx) {
   return ("OK " + (String(head(packed)) + "\n"));
 }
 
-/** Execute a daemon `compile-v2` request inside `xa-try`, replying `OK <bytes>` or single-line `ERR <msg>`. */
-/** @caps (!try !fs !net !jit) */
-function xaUxdHandleCompile(cfd, req, pfx, fingerprint) {
-  const rres = xaTry((() => {
-  return xaUxdReadCompileReq(req, fingerprint);
-}));
-  if ((!(al_equal(al_at(rres, 0n), sym("ok"))))) {
-    const emsg = (stringp(al_at(rres, 1n)) ? al_at(rres, 1n) : formatSexp(al_at(rres, 1n)));
-    return xaUxdReplyClose(cfd, ("ERR " + (xaUxdOneLine(emsg) + "\n")));
+/**
+ * Compile pre-macro-expanded forms for an `air-m4b` daemon request through the portable M4b pipeline (request caps,
+ * shake, -O2, contracts, trace and `--no-typecheck`, as the cold `alien --backend air-m4b` build) and write the ELF.
+ */
+/** @caps (!jit !try !fs) */
+function xaUxdHandleCompileAir(forms, req) {
+  const caps = nth(3n, req);
+  const traceFn = nth(8n, req);
+  const tfn = ((stringp(traceFn) && (al_len(traceFn) > 0n)) ? traceFn : null);
+  const cmod = xaAirPrepCmodTc(forms, ((caps === null) ? "all" : caps), nth(4n, req), nth(10n, req), nth(5n, req), nth(6n, req), nth(7n, req), tfn, true, al_bool((!(xaNthSafe(13n, req) === null))), true);
+  const packed = xaCompileAirM4bCmodElf(cmod, nth(10n, req));
+  const _ = xaWriteElfRaw(nth(2n, req), packed);
+  return ("OK " + (String(head(packed)) + "\n"));
+}
+
+/** Error payload of a failed `xa-try` (or an error message) as text. */
+function xaUxdErrText(v) {
+  if (stringp(v)) {
+    return v;
   } else {
-    const fres = al_at(rres, 1n);
-    if ((head(fres) === null)) {
-      return xaUxdReplyClose(cfd, ("ERR " + (xaUxdOneLine(tail(fres)) + "\n")));
-    } else {
-      const ures = xaExpandUserMacrosTry(tail(fres));
-      if ((head(ures) === null)) {
-        return xaUxdReplyClose(cfd, ("ERR " + (xaUxdOneLine(tail(ures)) + "\n")));
-      } else {
-        const res = xaTry((() => {
-  return xaUxdHandleCompilePre(tail(ures), req, pfx);
+    return formatSexp(v);
+  }
+}
+
+/** Single-line `ERR <msg>` daemon reply for an error payload. */
+function xaUxdErrLine(v) {
+  return ("ERR " + (xaUxdOneLine(xaUxdErrText(v)) + "\n"));
+}
+
+/** Compile a prepared `air-m4b` request inside `xa-try` and return its `OK <bytes>` / `ERR <msg>` reply line. */
+/** @caps (!jit !try !fs) */
+function xaUxdCompileAirReply(req, forms) {
+  const res = xaTry((() => {
+  return xaUxdHandleCompileAir(forms, req);
 }));
-        if (al_equal(al_at(res, 0n), sym("ok"))) {
-          return xaUxdReplyClose(cfd, al_at(res, 1n));
-        } else {
-          const emsg = (stringp(al_at(res, 1n)) ? al_at(res, 1n) : formatSexp(al_at(res, 1n)));
-          return xaUxdReplyClose(cfd, ("ERR " + (xaUxdOneLine(emsg) + "\n")));
-        }
-      }
-    }
+  if (al_equal(al_at(res, 0n), sym("ok"))) {
+    return al_at(res, 1n);
+  } else {
+    return xaUxdErrLine(al_at(res, 1n));
+  }
+}
+
+/**
+ * Compile a prepared `elf` request against the legacy runtime prefix `pfx` (built under `xa-try` on the first `elf`
+ * request), reply, and return the prefix boxed in a list so the daemon keeps it warm for later `elf` requests.
+ */
+/** @caps (!try !fs !net) */
+function xaUxdCompileElfReply(cfd, req, forms, pfx) {
+  const pres = ((pfx === null) ? xaTry((() => {
+  return xaRtStreamPrefix();
+})) : [sym("ok"), pfx]);
+  if ((!(al_equal(al_at(pres, 0n), sym("ok"))))) {
+    const _ = xaUxdReplyClose(cfd, xaUxdErrLine(al_at(pres, 1n)));
+    return [null];
+  } else {
+    const p = al_at(pres, 1n);
+    const res = xaTry((() => {
+  return xaUxdHandleCompilePre(forms, req, p);
+}));
+    const _ = xaUxdReplyClose(cfd, (al_equal(al_at(res, 0n), sym("ok")) ? al_at(res, 1n) : xaUxdErrLine(al_at(res, 1n))));
+    return [p];
   }
 }
 
@@ -6601,78 +6788,202 @@ function xaUxdHandleEval(cfd, line) {
   }
 }
 
-/** Parse a `(compile-v2 ...)` wire line safely via pure `xa-std-parse-lisp-try` and hand it off to `xa-uxd-handle-compile`. */
-/** @param {string} line @caps (!try !fs !net !jit) */
-function xaUxdDispatchCompile(cfd, line, pfx, fingerprint) {
+/**
+ * Parse one `(compile-v2 ...)` wire line (pure `xa-std-parse-lisp-try`), validate it under `xa-try` (`legacy-p`: this
+ * daemon also serves `elf`), read its sources and expand user macros: `(t req . forms)` or `(nil . err-msg)`.
+ */
+/** @param {string} line @caps (!try !fs !jit) */
+function xaUxdPrepCompile(line, fingerprint, legacyP) {
   const pres = xaStdParseLispTry(line);
   if ((!(al_eq(al_at(pres, 0n), sym("ok"))))) {
-    return xaUxdReplyClose(cfd, "ERR parse error\n");
+    return cons(null, "parse error");
   } else {
     const parsed = al_at(pres, 1n);
-    if ((pairp(head(parsed)) && (tail(parsed) === null) && al_eq(head(head(parsed)), sym("compile-v2")))) {
-      return xaUxdHandleCompile(cfd, head(parsed), pfx, fingerprint);
+    if ((!(pairp(head(parsed)) && (tail(parsed) === null) && al_eq(head(head(parsed)), sym("compile-v2"))))) {
+      return cons(null, "bad compile request");
     } else {
-      return xaUxdReplyClose(cfd, "ERR bad compile request\n");
+      const req = head(parsed);
+      const rres = xaTry((() => {
+  return xaUxdReadCompileReq(req, fingerprint, legacyP);
+}));
+      if ((!(al_equal(al_at(rres, 0n), sym("ok"))))) {
+        return cons(null, xaUxdErrText(al_at(rres, 1n)));
+      } else if ((head(al_at(rres, 1n)) === null)) {
+        return cons(null, tail(al_at(rres, 1n)));
+      } else {
+        const ures = xaExpandUserMacrosTry(tail(al_at(rres, 1n)));
+        if ((head(ures) === null)) {
+          return ures;
+        } else {
+          return cons(true, cons(req, tail(ures)));
+        }
+      }
     }
   }
 }
 
-/** Route one Unix-socket daemon command (`(ping)`, `(identity)`, `(quit)`, `(eval ...)`, `(compile-v2 ...)`). */
-/** @caps (!exec !net !try !fs !jit) */
-function xaUxdDispatch(cfd, line, pfx, fingerprint) {
+/**
+ * Handle the backend-neutral daemon commands of one request line (`(ping)`, `(identity)`, `(flavor)` (the backend the
+ * daemon compiles: "elf" or "air-m4b"), `(eval ...)`, oversized and unknown requests reply and return t; `(quit)`
+ * replies and returns nil); a `(compile-v2 ...)` line returns 'compile.
+ */
+/** @caps (!exec !net) */
+function xaUxdDispatchControl(cfd, line, fingerprint, flavor) {
   if (al_equal(line, "(ping)")) {
     const _ = xaUxdReplyClose(cfd, "PONG\n");
     return true;
   } else if (al_equal(line, "(identity)")) {
     const _ = xaUxdReplyClose(cfd, ("PONG " + (fingerprint + "\n")));
     return true;
+  } else if (al_equal(line, "(flavor)")) {
+    const _ = xaUxdReplyClose(cfd, ("FLAVOR " + (flavor + "\n")));
+    return true;
   } else if (al_equal(line, "(quit)")) {
     const _ = xaUxdReplyClose(cfd, "BYE\n");
     return null;
+  } else if ((al_len(line) > 65535n)) {
+    const _ = xaUxdReplyClose(cfd, "ERR daemon request too large\n");
+    return true;
+  } else if (al_truthy(stringEqAt(line, 0n, "(eval "))) {
+    const _ = xaUxdHandleEval(cfd, line);
+    return true;
+  } else if (al_truthy(stringEqAt(line, 0n, "(compile-v2 "))) {
+    return sym("compile");
   } else {
-    const _ = ((al_len(line) > 65535n) ? xaUxdReplyClose(cfd, "ERR daemon request too large\n") : (al_truthy(stringEqAt(line, 0n, "(eval ")) ? xaUxdHandleEval(cfd, line) : (al_truthy(stringEqAt(line, 0n, "(compile-v2 ")) ? xaUxdDispatchCompile(cfd, line, pfx, fingerprint) : xaUxdReplyClose(cfd, "ERR unknown command\n"))));
+    const _ = xaUxdReplyClose(cfd, "ERR unknown command\n");
     return true;
   }
 }
 
-/** Accept loop for the warm Unix-socket compiler daemon, cleaning up socket file and fd on `(quit)` or accept failure. */
+/**
+ * Route one portable-daemon request: control and eval commands plus `air-m4b` compiles (an `elf` compile is refused,
+ * so the client falls back to a cold compile); returns nil after `(quit)`.
+ */
+/** @caps (!exec !net !try !fs !jit) */
+function xaUxdDispatchAir(cfd, line, fingerprint) {
+  const ctl = xaUxdDispatchControl(cfd, line, fingerprint, "air-m4b");
+  if ((!(al_eq(ctl, sym("compile"))))) {
+    return ctl;
+  } else {
+    const pr = xaUxdPrepCompile(line, fingerprint, null);
+    const _ = xaUxdReplyClose(cfd, (al_truthy(head(pr)) ? xaUxdCompileAirReply(head(tail(pr)), tail(tail(pr))) : xaUxdErrLine(tail(pr))));
+    return true;
+  }
+}
+
+/**
+ * Route one legacy-daemon request like `xa-uxd-dispatch-air`, also serving `elf` compiles against the lazily built
+ * legacy runtime prefix `pfx`; returns nil after `(quit)`, else the (possibly new) prefix boxed in a list.
+ */
+/** @caps (!exec !net !try !fs !jit) */
+function xaUxdDispatch(cfd, line, pfx, fingerprint) {
+  const ctl = xaUxdDispatchControl(cfd, line, fingerprint, "elf");
+  if ((ctl === null)) {
+    return null;
+  } else if ((!(al_eq(ctl, sym("compile"))))) {
+    return [pfx];
+  } else {
+    const pr = xaUxdPrepCompile(line, fingerprint, true);
+    if ((head(pr) === null)) {
+      const _ = xaUxdReplyClose(cfd, xaUxdErrLine(tail(pr)));
+      return [pfx];
+    } else if (al_equal(xaUxdReqBackend(head(tail(pr))), "air-m4b")) {
+      const _ = xaUxdReplyClose(cfd, xaUxdCompileAirReply(head(tail(pr)), tail(tail(pr))));
+      return [pfx];
+    } else {
+      return xaUxdCompileElfReply(cfd, head(tail(pr)), tail(tail(pr)), pfx);
+    }
+  }
+}
+
+/** Close the daemon's listening socket and unlink its path (after `(quit)` or an accept failure), returning 0. */
+/** @caps (!net !fs) */
+function xaUxdShutdown(lfd, sockPath) {
+  const _ = unixClose(lfd);
+  const _2 = sysUnlink(sockPath);
+  return 0n;
+}
+
+/** Accept loop of the portable warm daemon: serve one bounded request line per connection until `(quit)`. */
+/** @caps (!exec !net !try !fs !jit) */
+function xaUxdLoopAir(lfd, sockPath, fingerprint) {
+  const cfd = unixAccept(lfd);
+  if ((cfd === null)) {
+    return xaUxdShutdown(lfd, sockPath);
+  } else {
+    const line = unixReadLineBounded(cfd, 65535n, 2000n);
+    if (((line === null) || al_equal(al_len(line), 0n))) {
+      const _ = unixClose(cfd);
+      return xaUxdLoopAir(lfd, sockPath, fingerprint);
+    } else if (al_truthy(xaUxdDispatchAir(cfd, line, fingerprint))) {
+      return xaUxdLoopAir(lfd, sockPath, fingerprint);
+    } else {
+      return xaUxdShutdown(lfd, sockPath);
+    }
+  }
+}
+
+/** Accept loop of the legacy warm daemon, threading the lazily built legacy runtime prefix `pfx` between requests. */
 /** @caps (!exec !net !try !fs !jit) */
 function xaUxdLoop(lfd, sockPath, pfx, fingerprint) {
   const cfd = unixAccept(lfd);
   if ((cfd === null)) {
-    const _ = unixClose(lfd);
-    const _2 = sysUnlink(sockPath);
-    return 0n;
+    return xaUxdShutdown(lfd, sockPath);
   } else {
     const line = unixReadLineBounded(cfd, 65535n, 2000n);
     if (((line === null) || al_equal(al_len(line), 0n))) {
       const _ = unixClose(cfd);
       return xaUxdLoop(lfd, sockPath, pfx, fingerprint);
-    } else if (al_truthy(xaUxdDispatch(cfd, line, pfx, fingerprint))) {
-      return xaUxdLoop(lfd, sockPath, pfx, fingerprint);
     } else {
-      const _ = unixClose(lfd);
-      const _2 = sysUnlink(sockPath);
-      return 0n;
+      const st = xaUxdDispatch(cfd, line, pfx, fingerprint);
+      if ((st === null)) {
+        return xaUxdShutdown(lfd, sockPath);
+      } else {
+        return xaUxdLoop(lfd, sockPath, head(st), fingerprint);
+      }
     }
   }
 }
 
-/** Start the warm compiler daemon on `sock-path`: fingerprint `/proc/$PPID/exe`, pre-build runtime prefix, and serve requests. */
-/** @caps (!exec !net !try !fs !jit) */
-function xaUnixDaemonServe(sockPath) {
+/** Fingerprint this daemon's own executable (`stat` of `/proc/$PPID/exe` from a child shell) as `dev:ino:size:mtime:ctime`. */
+/** @caps !exec */
+function xaUxdSelfFingerprint() {
   const identity = sysExec(["/bin/sh", "-c", "exec /usr/bin/stat -Lc '%d:%i:%s:%Y:%Z' -- \"/proc/$PPID/exe\""], "");
   if ((!(al_equal(head(identity), 0n)))) {
     throw new Error("could not fingerprint running compiler");
   } else {
-    const fingerprint = head(tail(identity));
-    const pfx = xaRtStreamPrefix();
-    const lfd = unixListen(sockPath);
-    if ((lfd === null)) {
-      throw new Error(("unix-listen failed: " + sockPath));
-    } else {
-      return xaUxdLoop(lfd, sockPath, pfx, al_sub(fingerprint, 0n, (al_len(fingerprint) - 1n)));
-    }
+    const fp = head(tail(identity));
+    return al_sub(fp, 0n, (al_len(fp) - 1n));
+  }
+}
+
+/**
+ * Portable warm compiler daemon (`alien --backend air-m4b --daemon-start`): listens on `sock-path` and serves
+ * `air-m4b` compiles, evals and control requests with zero legacy x86-64 codegen.
+ */
+/** @caps (!exec !net !try !fs !jit) */
+function xaUnixDaemonServeAir(sockPath) {
+  const fingerprint = xaUxdSelfFingerprint();
+  const lfd = unixListen(sockPath);
+  if ((lfd === null)) {
+    throw new Error(("unix-listen failed: " + sockPath));
+  } else {
+    return xaUxdLoopAir(lfd, sockPath, fingerprint);
+  }
+}
+
+/**
+ * Legacy warm compiler daemon (`alien --daemon-start`): like `xa-unix-daemon-serve-air`, plus `elf` compiles against
+ * the legacy runtime prefix, built on the first `elf` request.
+ */
+/** @caps (!exec !net !try !fs !jit) */
+function xaUnixDaemonServe(sockPath) {
+  const fingerprint = xaUxdSelfFingerprint();
+  const lfd = unixListen(sockPath);
+  if ((lfd === null)) {
+    throw new Error(("unix-listen failed: " + sockPath));
+  } else {
+    return xaUxdLoop(lfd, sockPath, null, fingerprint);
   }
 }
 
@@ -11176,12 +11487,20 @@ function xaAirShakeMod(mod, force_2, stdRoots, keepAllStdP) {
 /** Run the shared frontend (macro expand, conditional stdlib embed, scan, uniqueness/caps, shake, `-O2` precheck/transforms, types) for AIR. */
 /** @caps (!jit !io !try) */
 function xaAirPrepCmodOpts(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, noStdHooksP) {
+  return xaAirPrepCmodTc(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, noStdHooksP, xaCliNoTypecheckP(), null);
+}
+
+/**
+ * `xa-air-prep-cmod-opts` with an explicit `no-tc` instead of the process argv `--no-typecheck` (so it needs no `!io`)
+ * and `pre-p` for forms whose user macros are already expanded: the warm daemon passes both per request.
+ */
+/** @caps (!jit !try) */
+function xaAirPrepCmodTc(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, noStdHooksP, noTc, preP) {
   const cspec = xaParseCapsSpec(capsStr);
   const tfn = ((stringp(traceFn) && (al_len(traceFn) > 0n)) ? traceFn : null);
-  const noTc = xaCliNoTypecheckP();
   const cflags0 = ((al_truthy(contracts) || (!(cspec === null)) || (!(tfn === null))) ? [contracts, cspec, null, tfn] : null);
   const cflags = xaCflagsWithNoTc(cflags0, noTc);
-  const uforms = xaExpandUserMacros(forms);
+  const uforms = (al_truthy(preP) ? forms : xaExpandUserMacros(forms));
   const hmask = xaAirHookMask([uforms], 0n);
   const hasUserStd = al_bool((!(xaPrepUserStdDefs(uforms, null) === null)));
   const needEmbed = ((noStdHooksP === null) ? true : (al_truthy(hasUserStd) ? hasUserStd : (al_bool((!(tfn === null))) || al_bool((!((hmask & 32n) === 0n))))));
@@ -13202,7 +13521,15 @@ function xaAirM4bStage3Compile(lfuncs, fnLblMap, dataMap, cmod0d, topFn, sst2) {
  */
 /** @caps (!jit !io !try) */
 function xaCompileAirM4bElfFullProf(forms, capsStr, shk, prof, pure, o2, contracts, traceFn) {
-  const cmod0 = xaAirPrepCmodOpts(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, true);
+  return xaCompileAirM4bCmodElf(xaAirPrepCmodOpts(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, true), prof);
+}
+
+/**
+ * Back end of `xa-compile-air-m4b-elf-full-prof` on an already prepared module `cmod0` (the warm compile daemon prepares
+ * it with a per-request `--no-typecheck`), returning the packed ELF64; `prof` enables per-function profiler fids.
+ */
+/** @caps (!jit !try) */
+function xaCompileAirM4bCmodElf(cmod0, prof) {
   const topFn = xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0n);
   const nF0 = al_wrap((xaListLen(xaCmodXcmfunord(cmod0)) + xaListLen(xaCmodXcmtops(cmod0))));
   const sb = xaCmodSandboxP(cmod0);
