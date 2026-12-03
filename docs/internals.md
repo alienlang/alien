@@ -46,9 +46,9 @@ For user-facing documentation, see the [Docs Index](README.md), [Language Guide]
 
 ## Compiler Architecture & Self-Hosting
 
-Alien compiles pure S-expression ASTs directly into standalone, static, zero-libc Linux ELF64 executables, strict W^X in-process JIT machine code, and kernel-checked Lean 4 proofs. The entire compiler (`src/xa_compiler_all.aln`) and every native tool in `tools/` — the CLI (`xa_cli.aln`), parallel HMAC-SHA256-authenticated `XAO6`/`XSG7`/`XPL2`/`XIF1` linker (`xa_xao_linker.aln`), proof-carrying parallel E-graph optimizer (`xa_opt.aln`), Lean 4 extractor (`xa_lean.aln`), native certifying formal verifier (`xa_verify.aln`), comment-preserving formatter (`xa_fmt.aln`), live CFG/GC-root IR verifier + encoder cross-checker (`xa_ir_verify.aln`), human code-review & compact renderer (`xa_render.aln`), reference interpreter (`xa_eval_ext.aln`), AIR interpreter (`xa_air_eval.aln`), differential fuzzer (`xa_fuzz.aln`), and 24-phase self-test runner (`xa_self_test.aln`) — are written in pure-by-default Alien itself (zero mutable variables, dogfooding `!map`, `with-arena`, and `pmap-vec`).
+Alien compiles pure S-expression ASTs directly into standalone, static, zero-libc Linux ELF64 executables, strict W^X in-process JIT machine code, and kernel-checked Lean 4 proofs. The entire compiler (`src/xa_compiler_all.aln`) and all 14 native tools in `tools/` (the CLI `xa_cli.aln`, parallel HMAC-SHA256-authenticated `XAO6`/`XSG7`/`XPL2`/`XIF1` linker `xa_xao_linker.aln`, proof-carrying parallel E-graph optimizer `xa_opt.aln`, Lean 4 extractor `xa_lean.aln`, native certifying formal verifier `xa_verify.aln`, comment-preserving formatter `xa_fmt.aln`, live CFG/GC-root IR verifier + encoder cross-checker `xa_ir_verify.aln`, human code-review & compact renderer `xa_render.aln`, reference interpreter `xa_eval_ext.aln`, AIR interpreter `xa_air_eval.aln`, differential fuzzer `xa_fuzz.aln`, 24-phase self-test harness `xa_self_test.aln`, executable script runner `xa_run.aln`, and parallel test/examples/verify runner `xa_run_tests.aln`) are written in pure-by-default Alien itself (zero mutable variables, dogfooding `!map`, `with-arena`, and `pmap-vec`).
 
-Compiled Alien binaries and the compiler itself require **only the Linux kernel**. Day-to-day developer tooling (incremental XAO cache, test runner) additionally assumes a POSIX shell and standard coreutils/findutils. There are exactly two exceptions in the entire repo: the one-time cold `make bootstrap` needs a C11 compiler + `libm`, and `make verify` needs `python3` + `lean` (failing closed without them). See [CLI & Tooling](cli-and-tooling.md) for the full dependency matrix.
+Compiled Alien binaries and the compiler itself require **only the Linux kernel**. Day-to-day developer tooling (incremental XAO cache, script/test runners) additionally assumes a POSIX shell and standard coreutils/findutils. There are exactly two exceptions in the entire repo: the one-time cold `make bootstrap` needs a C11 compiler + `libm`, and `make verify` (`./bench/verify/run_verify.aln`) needs only `lean` (zero `python3`; failing closed without `lean`). See [CLI & Tooling](cli-and-tooling.md) for the full dependency matrix.
 
 ### 22-Module Source Layout (`src/`)
 
@@ -110,7 +110,7 @@ Alien's frontend (`src/xa_comp_analysis.aln`, `src/xa_comp_mod.aln`, `src/xa_air
 - **Unified generic & parameterized checker (`xa-gtyp-*`)**: Runs unification-based checking (`xa-gtyp-check-mod`) over parameterized containers (`(vec T)`, `(list T)`, `(pvec T)`, `(map K V)`, `(pair A B)`, `(!vec T)`, `(!map K V)`), generic `struct`/`data` declarations, and explicit function-level type parameters stored under scoped `?gfntp:` metadata keys.
 - **Bidirectional `(fn (A ...) R)` & heterogeneous container tracking**: Checks higher-order calls and `lambda` arguments bidirectionally against `(fn (A ...) R)` signatures, and tracks statically heterogeneous list/vector literals as `("h" C)` so gradual interop with bare `list`/`vec` stays sound without silently unifying conflicting element types into a homogeneous `(list T)`/`(vec T)`.
 - **`pvec` runtime guards across all backends**: Parameter/return/struct `pvec` runtime guards are emitted consistently across legacy x86-64 (`xa-emit-tg-pvec` in `src/xa_comp_mod.aln`), AIR x86-64 (`xa-air-l-cmod-struct-guard-expr` in `src/xa_air_lower.aln` + `xa-air-struct-guard-expr` in `src/xa_comp_mod.aln`), and AArch64 (`src/xa_be_a64.aln`).
-- **`--no-typecheck` control (`cflags` slot 6)**: `--no-typecheck` sets slot 6 (`no-tc`) of the compiler `cflags` tuple (`xa-cflags-with-no-tc` / `xa-cmod-no-typecheck-p`), skipping offline type-inference rounds (`xa-typ-infer-round`), `XIF1` type merges, static typechecking (`xa-typ-chk-defuns`, `xa-gtyp-check-mod`, `xa-o2-precheck-types`), and `-O2` `$f64` unboxed ABI attachment (`xa-o2-attach-f64abi`) — while keeping syntax, arity, `!T` uniqueness, `--caps`, and all runtime parameter/return/struct/`pvec` guards enabled.
+- **`--no-typecheck` control (`cflags` slot 6)**: `--no-typecheck` sets slot 6 (`no-tc`) of the compiler `cflags` tuple (`xa-cflags-with-no-tc` / `xa-cmod-no-typecheck-p`), skipping offline type-inference rounds (`xa-typ-infer-round`), `XIF1` type merges, static typechecking (`xa-typ-chk-defuns`, `xa-gtyp-check-mod`, `xa-o2-precheck-types`), and `-O2` `$f64` unboxed ABI attachment (`xa-o2-attach-f64abi`), while keeping syntax, arity, `!T` uniqueness, `--caps`, and all runtime parameter/return/struct/`pvec` guards enabled.
 
 ### Direct x86-64 Machine Code Generation
 
@@ -167,7 +167,7 @@ Every `-O2` optimization has **zero impact on pure-by-default semantics or Lean 
 
 ### Strict Immutability & Const-Frozen Globals
 
-Legacy `defvar`, `setq`, `while`, `TAG_CELL` mutable closure boxes, `!pure`, and `--pure` are permanently removed from the language. Because user values are strictly immutable:
+Alien has no mutable variables, no mutable globals, and no heap write barriers. Because user values are strictly immutable:
 
 - There are **zero mutable globals** and **zero heap write barriers** anywhere in compiled code.
 - Post-initialization constant globals are moved into **immortal read-only memory** (`0` static const roots scanned during GC).
@@ -196,7 +196,7 @@ Each execution context owns a private `gs:` TLS heap (eliminating global stop-th
 
 ### Nestable `xa-try` Runtime Internals
 
-Outside sandboxes, `xa-try` is arbitrarily nestable (`TC+320 == 3`) across all three compiled runtimes — legacy x86-64 (`src/xa_rt_gc_io.aln`), AIR x86-64 (`src/xa_comp_mod.aln`), and AArch64 (`src/xa_be_a64.aln`), coordinated with the portable sandbox/unwind layer (`src/xa_air_rt_w2_sb.aln`):
+Outside sandboxes, `xa-try` is arbitrarily nestable (`TC+320 == 3`) across all three compiled runtimes (legacy x86-64 in `src/xa_rt_gc_io.aln`, AIR x86-64 in `src/xa_comp_mod.aln`, and AArch64 in `src/xa_be_a64.aln`), coordinated with the portable sandbox/unwind layer (`src/xa_air_rt_w2_sb.aln`):
 
 - **Per-frame TLS save/restore**: Each `rt_b_xa_try` frame stack-saves and restores the enclosing unwind and runtime slots on both normal return and error catch: `TC+320` (active trap/sandbox mode), `TC+344..392` (host `fp`/`sp`, unwind target `rt_try_catch`, and callee-saved register slots), `TC+208`/`TC+224` (`catch-return` barrier chain), `TC+496` (capability mask), `TC+504` (stack red-zone limit), `TC+63400` (sandbox `map-keys` sorter pointer), `TC+63408` (per-try JIT arena chain stop pointer), `TC+65496` (arena stack top, unwound on error via `rt_arena_unwind_to`), and `TC+65528` / `TC+69656..69696` (evacuation budget & parallel-job tracking).
 - **GC-safe callee-saved root reload**: Because allocations or Cheney collections may run inside the `xa-try` thunk before an error unwinds, the catch path reloads GC-updated callee-saved roots from the rooted `rt_b_xa_try` stack frame rather than relying on stale pre-call register copies.
@@ -218,9 +218,9 @@ Pure-by-default semantics unlock **zero-copy borrowed fork-join parallelism**:
   - `pmap`: powers `parallel-batch` (`2.30x` faster than `rustc -O`).
   - `par-let`: zero-annotation structured concurrency with 2-level nested divide-and-conquer, `!T` unique bindings, and direct Lean 4 extraction.
   - `pmap-vec`: chunked parallel map over vectors (also drives the compiler's own 4-chunk parallel codegen and `alien-opt`'s per-defun E-graph saturation).
-  - `pfold`: deterministic parallel fold (**`3.14x`** on 4 vCPUs). For `(pfold f c e xs)` with `n = len(xs)`: `n = 0` returns `e`; otherwise `K = clamp(n / 32, 1, 4096)` chunks `[floor(j*n/K), floor((j+1)*n/K))` are each folded left from `e` as `c(acc, f(x))`, and the chunk results are folded left with `c`. Because this reduction tree depends only on `n` — never on CPU count or thread scheduling — the result is bit-identical on every machine and in `alien-eval` for any combiner, and equals the plain left fold `c(...c(c(e, f(x0)), f(x1))..., f(xn-1))` whenever `n < 64` or `c` is associative with identity `e`.
+  - `pfold`: deterministic parallel fold (**`3.14x`** on 4 vCPUs). For `(pfold f c e xs)` with `n = len(xs)`: `n = 0` returns `e`; otherwise `K = clamp(n / 32, 1, 4096)` chunks `[floor(j*n/K), floor((j+1)*n/K))` are each folded left from `e` as `c(acc, f(x))`, and the chunk results are folded left with `c`. Because this reduction tree depends only on `n` (never on CPU count or thread scheduling), the result is bit-identical on every machine and in `alien-eval` for any combiner, and equals the plain left fold `c(...c(c(e, f(x0)), f(x1))..., f(xn-1))` whenever `n < 64` or `c` is associative with identity `e`.
   - `future` / `force` / `futurep`: lazy async tasks with deterministic sandbox fallback.
-- **`catch-return` barrier invariant**: a task body (`pmap`, `pmap-vec`, `pfold`, `par-let`, `future`) is a hard barrier for `catch-return` — `return-val` inside a task body cannot exit an enclosing `catch-return` and raises `return-val outside catch-return` in every mode. The barrier does not count toward the `1709`-level `catch-return` nesting limit.
+- **`catch-return` barrier invariant**: a task body (`pmap`, `pmap-vec`, `pfold`, `par-let`, `future`) is a hard barrier for `catch-return`: `return-val` inside a task body cannot exit an enclosing `catch-return` and raises `return-val outside catch-return` in every mode. The barrier does not count toward the `1709`-level `catch-return` nesting limit.
 
 ### Native Linux `clone` Actors & Remote TCP Transport
 
@@ -231,7 +231,7 @@ Pure-by-default semantics unlock **zero-copy borrowed fork-join parallelism**:
 
 ### Future Massive-Concurrency Server Runtime
 
-Alien intentionally ships with lean native OS-thread (`clone`) actors first because massive green-thread concurrency (hundreds of thousands of lightweight processes) is primarily a server-application need rather than a universal requirement for CLI tools, client apps, and scripts — and keeping native execution as the default avoids scheduler, preemption-check, and runtime-footprint overhead where it is not needed.
+Alien intentionally ships with lean native OS-thread (`clone`) actors first because massive green-thread concurrency (hundreds of thousands of lightweight processes) is primarily a server-application need rather than a universal requirement for CLI tools, client apps, and scripts. Keeping native execution as the default avoids scheduler, preemption-check, and runtime-footprint overhead where it is not needed.
 
 A future Alien runtime/backend targeting massively concurrent server workloads (for example, BEAM-style preemptive green actors) may be added as an opt-in mode. Because Alien already exposes Erlang-style message-passing concurrency primitives (`spawn`, `send`, `recv`, `recv-timeout`, `recv-match`, `monitor`, `self`) over strictly immutable values, existing actor programs are designed to run on it with little or no code rewrite.
 
@@ -290,13 +290,13 @@ It lives in `src/xa_ir_asm.aln` (`xa-sys-*`, Stage-0 compliant, cold-bootstrappa
 - **Arithmetic, bitwise & system**: `add`, `sub`, `and`, `or`, `xor`, `shl`, `shr`, `sar`, `mul`, `mul3` (3-operand `imul r, s, imm32`), `adc`, `sbb`, `cmp`, `test`, `neg`, `not`, `shl-cl`, `shr-cl`, `sar-cl`, `mul-wide`, `imul-wide`, `div`, `idiv`, `cqo`, `syscall`, `push`, `pop`.
 - **Atomics**: `lock-xadd`, `lock-xchg`, `lock-cmpxchg` (`lock op [P+OFF], V`; `cmpxchg` compares with and writes `rax`).
 - **SHA-256 IR additions**: `load32` (`mov r32,[m]`), `store32` (`mov [m],r32`), `ror32` (`ror r32,imm`; a left rotate is `ror32` by `32-n`), and `bswap32` (`bswap r32`). There is still **no** IR op for `rol`/`ror` by `cl`, 64-bit rotate/`bswap`, or 16-bit loads in Alien-S milestone 1.
-- **Control flow & frames**: `jump`, `jump-if` (including `sign`/`nosign` and `ovf` — `ovf` is only valid in `jump-if`, not in `if`/`while`/`break-if` conditions, which compare with `cmp` first, and not as a `cmov` condition), `call`, `tail-call`, `call-r`, `jump-r`, `(jump-r r fatal)` (an unchecked noreturn assertion, the only indirect jump allowed in a frame), `label`, `entry`, `ret`, `prologue`, `epilogue`, `epilogue-tail`, leaf frame `frame-enter`/`frame-leave`, `alloca`, `falls-into`.
+- **Control flow & frames**: `jump`, `jump-if` (including `sign`/`nosign` and `ovf`; `ovf` is only valid in `jump-if`, not in `if`/`while`/`break-if` conditions, which compare with `cmp` first, and not as a `cmov` condition), `call`, `tail-call`, `call-r`, `jump-r`, `(jump-r r fatal)` (an unchecked noreturn assertion, the only indirect jump allowed in a frame), `label`, `entry`, `ret`, `prologue`, `epilogue`, `epilogue-tail`, leaf frame `frame-enter`/`frame-leave`, `alloca`, `falls-into`.
 - **Structured control flow**: `if`, `while`, `loop`, `break`, `continue`, `break-if` (generated labels `NAME.L<n>` from a per-routine counter, so output is deterministic).
 - **Escape hatch & aliases**: `(raw (mov-rr 0 1))` for the whitelist of straight-line IR ops; `heap-ptr` aliases `r12` and `heap-limit` aliases `r13`.
 
 ### Scope & What the Frontend Enforces
 
-**Scope**: Alien-S is an authoring discipline for **trusted compiler source** — a lint that catches the classes of mistakes found in review. It is **not** a security boundary against hostile input and does not verify the emitted machine code.
+**Scope**: Alien-S is an authoring discipline for **trusted compiler source**, acting as a lint that catches the classes of mistakes found in review. It is **not** a security boundary against hostile input and does not verify the emitted machine code.
 
 What the frontend **enforces** (each item has regression tests in `xa-sys-selftest`; nothing else is claimed):
 
@@ -306,7 +306,7 @@ What the frontend **enforces** (each item has regression tests in `xa-sys-selfte
 - **Callee-saved clobbers**: writes to callee-saved registers (`rbx`, `rsp`, `rbp`, `r12`–`r15`) not listed in `(clobbers ...)`, including through `raw`, are rejected.
 - **Per-path stack discipline & `rsp`/`rbp` restrictions**: `push`/`pop` depth must be `0` at `ret`, external jumps, tail-calls, and epilogues. A `jump` or `jump-if` to a local label records the depth it arrives with, and every path into that label (jumps, fall-through, backward jumps) must agree (so a value pushed before a forward jump may be popped after the merge); `if` arms and loop exits must agree (unreachable arms are ignored). `rsp` (and `rbp` in a prologued routine) may appear only as a destination, a memory base, or a compare operand, so no op can copy or combine it into another register; stores with base `rsp` and `lea` of `rsp` are rejected.
 - **Reachability**: a statement after a terminator (`ret`, `jump`, `tail-call`, `epilogue`, `epilogue-tail`, `jump-r`, `break`, `continue`, or a call to a `fatal` routine) is rejected until the next label, and a routine whose end is reachable is rejected.
-- **Frame rules**: `prologue` may appear once at top level, preceded only by straight-line frameless code (no `label`/`entry`, no push outstanding, no jump, call, or address-of a label of this routine, no write to a callee-saved register without `(clobbers ...)`, and no memory access through `rbp` — that would be the caller's frame — so a cap check or argument test may come first), never after an `entry`. A jump to a machine-checked `fatal` ABI routine (e.g. `rt_io_err`, `rt_prim_oob`) is allowed from inside a frame since it never returns. `rbp` is never written; direct `rbp`-relative accesses (sys and raw) must hit local slots `-40 .. -(8*(N+1)+RAW)`. `ret` and any jump to a non-local target are rejected in a prologued routine (use `epilogue` / `epilogue-tail T` with `T` outside the routine). Because existing hand assembly does not 16-byte align frames, raw bytes need only be a multiple of 8.
+- **Frame rules**: `prologue` may appear once at top level, preceded only by straight-line frameless code (no `label`/`entry`, no push outstanding, no jump, call, or address-of a label of this routine, no write to a callee-saved register without `(clobbers ...)`, and no memory access through `rbp`, which would hit the caller's frame; a cap check or argument test may come first), never after an `entry`. A jump to a machine-checked `fatal` ABI routine (e.g. `rt_io_err`, `rt_prim_oob`) is allowed from inside a frame since it never returns. `rbp` is never written; direct `rbp`-relative accesses (sys and raw) must hit local slots `-40 .. -(8*(N+1)+RAW)`. `ret` and any jump to a non-local target are rejected in a prologued routine (use `epilogue` / `epilogue-tail T` with `T` outside the routine). Because existing hand assembly does not 16-byte align frames, raw bytes need only be a multiple of 8.
 
 ### What the Frontend Does Not Check
 
@@ -326,7 +326,7 @@ The shipped compiler emits the **pre-lowered** instruction lists rather than run
 
 - `make lowered` (`tests/alien_s_gen_lowered.sh` + `make assemble`) lowers every registry group with the live frontend (full lint) into the generated `xa-sys-lowered-*` region at the end of `src/xa_rt_prims.aln`.
 - `make lowered-vm` regenerates the same artifact via the cold C Stage-0 VM (~0.5 s); `make lowered-check` verifies `native == C VM == committed`.
-- The one-time generation takes seconds; per-invocation compiles do zero Alien-S lowering. `tests/alien_s_selftest.sh` fails if the committed artifact is stale or differs from fresh live lowering.
+- The one-time generation takes seconds; per-invocation compiles do zero Alien-S lowering. `./tests/run_alien_s_selftest.aln` fails if the committed artifact is stale or differs from fresh live lowering.
 
 ### Ported Routines, SHA-256 Milestones & Self-Test
 
@@ -334,16 +334,16 @@ All ported routines live in one registry (`xa-sys-ported-routines`):
 
 - **Core pairs, predicates, lists & vectors**: `rt_b_cons`, `rt_cons_slow`, `rt_b_car`, `rt_b_cdr`, `rt_ret_nil`, `rt_ret_t`, `rt_err_pair`, the `cxr` family, `rt_b_null`/`rt_b_not`, `rt_b_pairp`/`symbolp`/`stringp`/`numberp`/`functionp`, `rt_b_eq`, `rt_b_length`, `rt_b_member`, plus (1:1 and byte-identical) `rt_b_list`/`rt_bl_slow`, `rt_b_reverse`/`rt_rev_slow`, `rt_fbip_reverse`/`rt_frev_copy`, `rt_b_nth`, `rt_b_elt`, `rt_prim_oob`, `rt_vec_rem_chk`, `rt_b_vec_ref`, `rt_b_vec_len`, `rt_b_vecp` (fast path and slow path are separate routines because only straight-line frameless code may precede `prologue`).
 - **SHA-256 / HMAC-SHA256 & node auth**: `rt_nsec_sha_init`/`sha_block`/`sha_update`/`sha_final`/`hmac`/`ct_eq`, the `sha256` / `hmac-sha256` builtins, and the `nsec`/handshake routines (`rt_nsec_env_get`, cookie, bind address, MAC, `rt_nsec_server_hs`/`client_hs`, `rt_hs_reg`/`rt_hs_rel`; negative-auth tests in `tests/act_auth_check.sh` [Python] and `tests/node_auth_check.sh` [bash + `hmac-sha256` builtin, no Python, proving a wrong cookie and a 1-bit-flipped MAC are rejected]).
-- **Float printing/parsing**: `rt_ryu` (Ryu shortest-decimal printer) and `rt_el_scan` (Eisel-Lemire parser), 1:1 (`bench/f64_bench.sh`, edge cases in `tests/regress/f64_edge_parse.aln`).
+- **Float printing/parsing**: `rt_ryu` (Ryu shortest-decimal printer) and `rt_el_scan` (Eisel-Lemire parser), 1:1 (`bench/f64_bench_run.aln`, edge cases in `tests/regress/f64_edge_parse.aln`).
 - **Cold syscall wrappers**: `rt_b_sys_argv`/`stat`/`mkdir`/`rename`/`unlink`/`time_ns`/`readdir`/`exec`, `rt_os_close_gt2`/`mmap_buf`/`grow_buf`, `rt_sexec_try_pfx`, `rt_b_unix_write`/`close`/`write_bounded` (groups `os-cold`, `ux-write-*`; regress `cold_sys_exec`, `cold_sys_fs`, `cold_unix_write`).
 
 **Milestone 1 / 2a / 2b SHA-256 notes**:
 
 - Milestone 1 and the 1:1 SHA-256/HMAC port (Milestone 2a) emit bytes identical to the old hand assembly; only eight internal label names in `rt_b_length` and `rt_b_member` changed, so those oracles are compared modulo consistent local-label renaming (`xa-sys-eq-mod-labels`).
 - The shipped SHA-256 core (**Milestone 2b**) is digest-identical but intentionally **not** byte-identical: `rt_nsec_sha_block` and `rt_nsec_sha_final` use `ror32`/`load32`/`bswap32`/`store32` (all other SHA/HMAC routines match the 1:1 port). The 1:1 port stays as the selftest baseline, and the shipped group must equal it plus exactly three documented rewrites (rotate, big-endian load, big-endian store).
-- **Measured SHA-256/HMAC speedup (`bench/hmac_bench.sh`)**: on 64 MiB in 1 MiB chunks / 300,000 small MACs (pinned, interleaved), median wall time is **~29% faster on bulk** and **~16% faster on small messages** (independent reproduction; the author's own runs measured 26% / 23%).
+- **Measured SHA-256/HMAC speedup (`bench/hmac_bench_run.aln`)**: on 64 MiB in 1 MiB chunks / 300,000 small MACs (pinned, interleaved), median wall time is **~29% faster on bulk** and **~16% faster on small messages** (independent reproduction; the author's own runs measured 26% / 23%).
 
-**Self-test (`tests/alien_s_selftest.aln`)**: run via `sh tests/alien_s_selftest.sh` (the `alien-s-selftest` step of `tools/run_tests.sh`), appended to compiler source and run in a scratch binary (never shipped). Asserts exact equivalence against hand-written reference lists (`xa-sys-ref-*`), mutant detection, deterministic lowering with unique generated labels, machine-checked `nogc`/`fatal` call-graph claims, and **~200 negative cases** (non-`may-gc` allocation, bad register, unknown op, unbalanced `if`, `raw` escapes, push/ret and `rsp`/`rbp` stack tricks, frame and label misuse, out-of-range immediates, duplicate routine definitions).
+**Self-test (`tests/alien_s_selftest.aln`)**: run via `./tests/run_alien_s_selftest.aln` (the `alien-s-selftest` step of `build/alien-runner` / `tools/xa_run_tests.aln`), appended to compiler source and run in a scratch binary (never shipped). Asserts exact equivalence against hand-written reference lists (`xa-sys-ref-*`), mutant detection, deterministic lowering with unique generated labels, machine-checked `nogc`/`fatal` call-graph claims, and **~200 negative cases** (non-`may-gc` allocation, bad register, unknown op, unbalanced `if`, `raw` escapes, push/ret and `rsp`/`rbp` stack tricks, frame and label misuse, out-of-range immediates, duplicate routine definitions).
 
 ---
 
@@ -377,7 +377,7 @@ Alien-S v2 ──►  AIR-L (portable machine words, explicit traps/safepoints/e
 
 Status verified against `main` after W1+W4+W8+P1+P2+P3+P4+W2 merges (2026-12-02). IDs refer to the 2026-12-02 adversarial review.
 
-[`../tests/regress/KNOWN_AIR_DIVERGENCES`](../tests/regress/KNOWN_AIR_DIVERGENCES) is the exact machine-checked list of regress divergences on the AIR/AArch64 modes (`alien-test` phase 23 reports listed entries as `[KNOWN]`, never `PASS`, and **fails** the phase with `[FIXED-KNOWN]` as soon as a listed case starts passing so the fixing commit must delete its entry). Only **2 entries** remain — both for `INTENTIONAL-futures-in-messages` (all 12 `BE-4/OPT-7` entries are resolved).
+[`../tests/regress/KNOWN_AIR_DIVERGENCES`](../tests/regress/KNOWN_AIR_DIVERGENCES) is the exact machine-checked list of regress divergences on the AIR/AArch64 modes (`alien-test` phase 23 reports listed entries as `[KNOWN]`, never `PASS`, and **fails** the phase with `[FIXED-KNOWN]` as soon as a listed case starts passing so the fixing commit must delete its entry). Only **2 entries** remain, both for `INTENTIONAL-futures-in-messages` (all 12 `BE-4/OPT-7` entries are resolved).
 
 ### Correctness & Parity (Open)
 
@@ -395,7 +395,7 @@ Status verified against `main` after W1+W4+W8+P1+P2+P3+P4+W2 merges (2026-12-02)
 | Finding / Item | Resolution | Commits & Regression Tests |
 |---|---|---|
 | **`P5` + `Codex-Perf`: AIR x64/A64 codegen peephole & frame trim + XAO/eval perf** | MIR-to-IR peephole, frame trimming, bool-join threading, 2-insn `test + jcc` fusion, SIB/register-offset addressing, and fast MIR emit across x86-64 & AArch64 (`-1.01 MiB` / `-8.2%` AIR compiler binary, `-15%`–`-27%` runtime cycles, `-13%` compile cycles, `0` bad opcodes); plus batched XAO alias checks (`-17.4%` warm link) and `alien-eval` fast paths (`-18.8%` `eval-symbolic`). | `f35fa03`, P5 merge (`xa-be-{x64,a64}-selftest`, `alien-ir-verify --self-test`) |
-| **`W5`: AIR compile-time, RSS & portable-runtime perf + `bench/air_perf_gate.sh`** | Persistent-LCA O(\|Δ\|) H-opt fact maps, compact shared RA clobber vectors, single-pass fused parallel `air-m4b`, 4096-bucket SWAR symbol table + `weak-sym-dirty` GC sweep, SWAR `parse-lisp`/`slice-to-symbol`, cutting `air-m4b` self-compile from `3.53× -> 1.45×` (`-1.75 GB` RSS) and `parse-audit` to `0.80–0.86×` vs legacy; added `bench/air_perf_gate.sh`. | W5 merge (`bench/air_perf_gate.sh`) |
+| **`W5`: AIR compile-time, RSS & portable-runtime perf + `bench/air_perf_gate.aln`** | Persistent-LCA O(\|Δ\|) H-opt fact maps, compact shared RA clobber vectors, single-pass fused parallel `air-m4b`, 4096-bucket SWAR symbol table + `weak-sym-dirty` GC sweep, SWAR `parse-lisp`/`slice-to-symbol`, cutting `air-m4b` self-compile from `3.53× -> 1.45×` (`-1.75 GB` RSS) and `parse-audit` to `0.80–0.86×` vs legacy; added `bench/air_perf_gate.aln`. | W5 merge (`bench/air_perf_gate.aln`) |
 | **`BE-4`: Portable/AIR backtraces & sandbox fuel `< 0` parity (W2)** | Implemented portable `rt_print_backtrace`, in-bounds `[cur+8]` `BTBL` symbol table (incl. lifted lambda attribution), frameless cold trap frames on x86-64/AArch64, `parse-lisp` newline parity, `prev_fp` delta cap, and aligned `rt_sandbox_tick` to `< 0`. Cleared **all 12 `BE-4/OPT-7` entries** from `KNOWN_AIR_DIVERGENCES`. | W2 merge (`w2_air_backtraces`, `w2_air_inline_trap_bt`, `w2_air_bt_rev_fixes`, `w2_air_bt_jit_poison`, `w2_air_bt_fp_cap`, `w2_sandbox_fuel_boundary`) |
 | **P1–P4 Performance Wave** | `alien-verify` 28–91× faster, `alien-opt` 1.3–1.8×, `alien-lean` 1.6–3.2×, `alien-test` ~1.8× (Phase 23 176s → 66.6s w/ live `qemu-aarch64`), `alien-render` 3.4–3.9×, `alien-fmt` 2.0× macro discovery, frontend/assembler -27% self-compile wall, portable runtime 5.0× `parallel-batch` & 3.7× lock-free SWAR symbol interning (both beating legacy). | `02f2722`, `5a6b4be` |
 | **`DF-8`: `f64-vec-sum` / `f64-vec-dot` / `f64-vec-axpy` FMA & 4-chunk parity** | Added `l.fma` (`fma`/`f32-fma`) to AIR / Alien-S v2, runtime `rt_has_avx2_fma` feature detection on `air-m4b` (and `1` on AArch64), matching 4-chunk + 16-acc/4-lane FMA reduction kernels in `src/xa_air_rt_w1_data.aln`, and fused `f64-vec-axpy` delegation in `alien-eval`. | `c33ff61`, `8bd40c4` (`w4_f64vec_order`, `w4_f64vec_axpy_fma`) |
@@ -403,7 +403,7 @@ Status verified against `main` after W1+W4+W8+P1+P2+P3+P4+W2 merges (2026-12-02)
 | **`DF-11`: `--jit-aln` `(parse-lisp nil)`** | Switched `xa-std-parse-lisp` from `(len src)` to `(string-length src)` so non-string inputs consistently raise `Expected string` across AOT, `--jit-aln`, and `alien-eval`. | `e47e2e2` (`w1_df11_parse_lisp_nil`) |
 | **`alien-eval` error-message wording parity** | Aligned `tools/xa_eval_ext.aln` diagnostics with compiled code (apply limit, `string-append`/`cat`, arity messages, `-`/`fx-`, packed vector element & improper-list errors, `vec-len`/`pmap-vec`/`xa-try`). | `e47e2e2`, `8bd40c4` (`w1_eval_error_wording_parity`, `w1w4_rev_fixes`) |
 | **`alien-link` / `--xao-cache` output alias guard** | Added `xal-output-cache-alias` in `tools/xa_xao_linker.aln` rejecting `--out-elf` paths (existing or not yet created, including symlinks, dangling symlinks, and trailing slashes) that alias the XAO cache key file, plan file, cache directory, or private staging directory. | `e47e2e2`, `8bd40c4` (`xal-st-alias-expect-hit` self-tests) |
-| **W8: AIR/AArch64 TCP/actor coverage, `alien-ir-verify --air`, and deterministic symbol hash test** | Extended `act_tcp_check`, `act_auth_check`, `node_auth_check`, `act2_oom_check`, and `run_tests.sh` to `air-m4b` + live AArch64 (fixing 4 portable TCP/actor bugs in `src/xa_air_rt_w2_par.aln`), added AIR-H/AIR-L/MIR CFG verification (`alien-ir-verify --air` / `--air-file`, 34/34 negative AIR faults), and added deterministic `rt2_symbol_intern_hash_safety` across all 8 modes. | `dbcee75` (`rt2_symbol_intern_hash_safety`, `alien-ir-verify --self-test`) |
+| **W8: AIR/AArch64 TCP/actor coverage, `alien-ir-verify --air`, and deterministic symbol hash test** | Extended `act_tcp_check`, `act_auth_check`, `node_auth_check`, `act2_oom_check.aln`, and `build/alien-runner` (`tools/xa_run_tests.aln`) to `air-m4b` + live AArch64 (fixing 4 portable TCP/actor bugs in `src/xa_air_rt_w2_par.aln`), added AIR-H/AIR-L/MIR CFG verification (`alien-ir-verify --air` / `--air-file`, 34/34 negative AIR faults), and added deterministic `rt2_symbol_intern_hash_safety` across all 8 modes. | `dbcee75` (`rt2_symbol_intern_hash_safety`, `alien-ir-verify --self-test`) |
 
 ### Test-Coverage Gaps
 
@@ -421,15 +421,15 @@ AIR is not yet Pareto-optimal against the legacy x86-64 backend, so the legacy b
   - `--aln-manifest`, REPL, and compile-daemon flags in binaries built on the portable runtime.
   - `--jit-aln` for `--target aarch64-linux` at the CLI (the AArch64 binary itself already has a working JIT).
 - **No legacy-free self-host**:
-  - The AIR fixed-point check (`tests/air_m3_selftest.sh`) still links the legacy runtime.
+  - The AIR fixed-point check (`tests/run_air_m3_selftest.aln`) still links the legacy runtime.
   - No script yet builds the compiler on the portable runtime.
   - The AArch64 full-compiler test runs a one-hop self-compile only.
   - `bootstrap/stage0_vm.c` is hard-wired to the legacy `xa-compile-to-elf-packed`.
 - **Speed & compile-time gate** (`AIR.md` M3 target: *"bench <= 5% slower, self-compile <= 1.5x"*):
-  - Automated gate added in `bench/air_perf_gate.sh` (W5).
+  - Automated gate added in `bench/air_perf_gate.aln` (W5).
   - W5 + P3 + P4 reduced `air-m4b` single-stage self-compile from `3.53×` (`2.49 GB` RSS) to **`~1.45×` (`-1.75 GB` RSS)**, eliminated H-optimizer superlinear fact-map joins via persistent-LCA maps, and brought `parse-audit` (`0.80–0.86×` vs legacy) and `parallel-batch` ahead of legacy. Small-program cold AIR compile overhead (`1.8–4×`) remains under active optimization.
 - **Retirement roadmap (~10k new lines, then ~55k legacy lines deleted)**:
-  1. ~~Add automated performance and compile-time gates~~ (`bench/air_perf_gate.sh` landed in W5).
+  1. ~~Add automated performance and compile-time gates~~ (`bench/air_perf_gate.aln` landed in W5).
   2. Move shared helpers out of the legacy `src/xa_rt_*.aln` / `src/xa_ir_asm.aln` modules.
   3. Implement the x86-64 AIR JIT.
   4. Close portable-runtime feature gaps (`--profile`, `--trace`, `--check-contracts`, `--aln-manifest`).

@@ -128,7 +128,7 @@ check_deps_table() {
   local missing=0
   # name:kind:purpose  (kind REQUIRED|OPTIONAL)
   local rows=(
-    "sh:REQUIRED:POSIX shell (tools/run_tests.sh, wrappers)"
+    "sh:REQUIRED:POSIX shell (build/alien-runner, wrappers)"
     "find:REQUIRED:XAO cache validation (alien-link)"
     "stat:REQUIRED:XAO cache validation, test runner"
     "mkdir:REQUIRED:XAO cache directory (alien-link)"
@@ -139,7 +139,7 @@ check_deps_table() {
     "realpath:REQUIRED:test runner / alien-test path normalisation"
     "id:REQUIRED:XAO cache ownership/permission checks (alien-link)"
     "getent:REQUIRED:XAO cache private-group trust check (alien-link)"
-    "python3:OPTIONAL:make verify proof harness (embedded Python), Node installer helpers"
+    "python3:OPTIONAL:render/bench Python arms, raw-socket wire checks, rootless libc relocation"
     "git:OPTIONAL:source checkout / branch workflow"
     "curl:OPTIONAL:setup-deps.sh downloads"
     "ldd:OPTIONAL:static-binary assertion in alien-test"

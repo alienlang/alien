@@ -1,5 +1,5 @@
 ;;; tests/alien_s_selftest.aln -- Alien-S self-test, oracles and mutation guards.
-;;; NOT part of the shipped compiler: tools/run_tests.sh appends this file to src/xa_compiler_all.aln, compiles that to a
+;;; NOT part of the shipped compiler: tests/run_alien_s_selftest.aln (and build/alien-runner) appends this file to src/xa_compiler_all.aln, compiles that to a
 ;;; scratch binary and runs `--call xa-sys-selftest` (must print "ok"). It holds the original hand-written assembly that
 ;;; the ported routines are compared against, the 1:1 SHA-256 baseline and every regression for the dialect.
 ;;; Run from the repository root (it scans src/xa_rt_*.aln).
@@ -5676,20 +5676,47 @@
     ((and (equal (nth 0 (car rs)) nm) (equal (nth 3 (car rs)) group)) (car rs))
     (t (xa-sys-t-find-routine nm group (cdr rs)))))
 
-;; The unchanged wrappers and the compressor retain their original instruction-level oracle.
+;; Rename local label prefix "rt_nsec_sha_block." -> "rt_nsec_sha_block_scalar." on one string atom.
+(def xa-sys-rw-lbl-atom (x)
+  (if (and (stringp x) (>= (len x) 18) (equal (sub x 0 18) "rt_nsec_sha_block."))
+    (cat "rt_nsec_sha_block_scalar." (sub x 18 (len x)))
+    x))
+
+;; Tail-recursively apply local label prefix renaming to every operand of one Alien-S statement.
+(def xa-sys-rw-lbl-stmt (xs acc)
+  (if (null xs)
+    (reverse acc)
+    (xa-sys-rw-lbl-stmt (cdr xs) (cons (xa-sys-rw-lbl-atom (car xs)) acc))))
+
+;; Tail-recursively apply local label prefix renaming across all statements of a routine body.
+(def xa-sys-rw-lbl-pfx-loop (stmts acc)
+  (if (null stmts)
+    (reverse acc)
+    (let ((s (car stmts)))
+      (xa-sys-rw-lbl-pfx-loop (cdr stmts)
+        (cons (if (pairp s) (xa-sys-rw-lbl-stmt s nil) (xa-sys-rw-lbl-atom s)) acc)))))
+
+;; Rewrite all "rt_nsec_sha_block.*" labels in an Alien-S routine body to "rt_nsec_sha_block_scalar.*".
+(def xa-sys-rw-lbl-pfx (stmts) (xa-sys-rw-lbl-pfx-loop stmts nil))
+
+;; The unchanged wrappers and the scalar compressor retain their original instruction-level oracle.
 (def xa-sys-t-sha-names () (list "rt_nsec_sha_init" "rt_nsec_sha_block" "rt_nsec_hmac" "rt_nsec_ct_eq"))
 
 ;; Compare a retained routine after applying the known compression rewrites to the original port.
 (def xa-sys-t-sha-guard1 (nm)
-  (let ((opt (xa-sys-t-find-routine nm "sha-core" (xa-sys-ported-routines)))
-        (one (xa-sys-t-find-routine nm "sha-core-1to1" (xa-sys-t-1to1-routines)))
-        (changed (equal nm "rt_nsec_sha_block")))
+  (let* ((opt-nm (if (equal nm "rt_nsec_sha_block") "rt_nsec_sha_block_scalar" nm))
+         (opt (xa-sys-t-find-routine opt-nm "sha-core" (xa-sys-ported-routines)))
+         (one (xa-sys-t-find-routine nm "sha-core-1to1" (xa-sys-t-1to1-routines)))
+         (changed (equal nm "rt_nsec_sha_block"))
+         (exp (if (equal nm "rt_nsec_sha_block")
+                (xa-sys-rw-lbl-pfx (xa-sys-rw (nth 2 one) nil))
+                (xa-sys-rw (nth 2 one) nil))))
     (cond
       ((or (null opt) (null one)) (cat "sha guard: " nm " missing from sha-core or the 1:1 baseline"))
-      ((not (equal (nth 2 opt) (xa-sys-rw (nth 2 one) nil)))
-       (cat "sha guard: emitted " nm " is not the 1:1 port plus the three documented rewrites"))
-      ((and changed (equal (nth 2 opt) (nth 2 one))) (cat "sha guard: " nm " should differ from the 1:1 port"))
-      ((and (not changed) (not (equal (nth 2 opt) (nth 2 one)))) (cat "sha guard: " nm " must be identical to the 1:1 port"))
+      ((not (equal (nth 2 opt) exp))
+       (cat "sha guard: emitted " opt-nm " is not the 1:1 port plus the three documented rewrites"))
+      ((and changed (equal (nth 2 opt) (nth 2 one))) (cat "sha guard: " opt-nm " should differ from the 1:1 port"))
+      ((and (not changed) (not (equal (nth 2 opt) (nth 2 one)))) (cat "sha guard: " opt-nm " must be identical to the 1:1 port"))
       (t nil))))
 
 (def xa-sys-t-sha-guard-loop (ns acc)

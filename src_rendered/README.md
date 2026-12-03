@@ -1,6 +1,6 @@
 # Rendered Alien Source Views (`src_rendered/`)
 
-This directory contains **auto-generated, human-readable views** of Alien's own modular `.aln` source files — rendered directly by `build/alien-render` with `;;` docblocks preserved — so developers can browse or review the compiler, tools, standard macro library, and examples in their preferred language while the repository stays 100% pure S-expression Alien.
+This directory contains **auto-generated, human-readable views** of Alien's own modular `.aln` source files, rendered directly by `build/alien-render` with `;;` docblocks preserved. Developers can browse or review the compiler, tools, standard macro library, and examples in their preferred language while the repository stays 100% pure S-expression Alien.
 
 > **Do not edit files in `src_rendered/` by hand.** Edit the canonical `.aln` sources (`src/`, `tools/`, `lib/`, `examples/`) and regenerate incrementally.
 
@@ -19,12 +19,12 @@ Each language subdirectory mirrors the modular source layout (`src/` excluding a
 
 ## Incremental Regeneration
 
-`make all` automatically re-renders any changed `.aln` source files via `scripts/render-src.sh` (pass `NO_RENDER=1` to skip). You can also invoke it directly:
+`make all` automatically re-renders any changed `.aln` source files via `./scripts/render-src.aln` (pass `NO_RENDER=1` to skip). You can also invoke it directly:
 
 ```bash
 make render-src                              # incremental update (changed files only, -j 4)
-sh scripts/render-src.sh --force -j 8        # force full regeneration
-sh scripts/render-src.sh --langs "py go"     # render selected languages only
+./scripts/render-src.aln --force -j 8        # force full regeneration
+./scripts/render-src.aln --langs "py go"     # render selected languages only
 ```
 
-See [CLI & Tooling — Human Code-Review Rendering](../docs/cli-and-tooling.md#7-human-code-review-rendering--git-diffs-alien-render) for details.
+See [CLI & Tooling: Human Code-Review Rendering](../docs/cli-and-tooling.md#7-human-code-review-rendering--git-diffs-alien-render) for details.

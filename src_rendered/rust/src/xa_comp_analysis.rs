@@ -996,6 +996,14 @@ pub fn xa_builtin_info_p(name: Val) -> Val {
         vec![4, "rt_b_pfold", "rt_clo_pfold"]
     } else if (name == "parse-lisp") {
         vec![1, "rt_b_parse_lisp", "rt_clo_parse_lisp"]
+    } else if (name == "proc-spawn") {
+        vec![1, "rt_b_proc_spawn", "rt_clo_proc_spawn"]
+    } else if (name == "proc-write") {
+        vec![2, "rt_b_proc_write", "rt_clo_proc_write"]
+    } else if (name == "proc-read-line") {
+        vec![1, "rt_b_proc_read_line", "rt_clo_proc_read_line"]
+    } else if (name == "proc-wait") {
+        vec![1, "rt_b_proc_wait", "rt_clo_proc_wait"]
     } else {
         None
     }
@@ -12567,6 +12575,8 @@ pub fn xa_op_required_cap(hname0: Val) -> Val {
                     "io"
                 } else if (nm == "pmap") {
                     "actors"
+                } else if ((nm == "proc-spawn") || (nm == "proc-write") || (nm == "proc-read-line") || (nm == "proc-wait")) {
+                    "exec"
                 } else {
                     None
                 }

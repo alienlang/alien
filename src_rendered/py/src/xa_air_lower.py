@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 461 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 462 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1674,6 +1674,14 @@ def xa_air_l_rt_builtin(hn):
         return [0, -1, "rt_b_print_err", "io"]
     elif al_equal(hn, "read-line"):
         return [0, 0, "rt_b_read_line", "io"]
+    elif al_equal(hn, "proc-spawn"):
+        return [1, 1, "rt_b_proc_spawn", "exec"]
+    elif al_equal(hn, "proc-write"):
+        return [2, 2, "rt_b_proc_write", "exec"]
+    elif al_equal(hn, "proc-read-line"):
+        return [1, 1, "rt_b_proc_read_line", "exec"]
+    elif al_equal(hn, "proc-wait"):
+        return [1, 1, "rt_b_proc_wait", "exec"]
     elif al_equal(hn, "sys-argv"):
         return [0, 0, "rt_b_sys_argv", "io"]
     elif al_equal(hn, "cli-args"):
@@ -4515,8 +4523,9 @@ def xa_air_l_lower_defs_loop(defs, st, acc):
             return xa_air_l_lower_defs_loop(tail(defs), st1, cons(tail(fres), acc))
 
 # Accumulate the local effect bitmask of one AIR op/terminator (including non-tail call trap bit 32 and
-# self-recursion divergence bit 64) and record intra-module callees.
-def xa_air_l_op_local_eff(op, args, attrs, fn_name, fn_map, acc_eff, callees):
+# self-recursion divergence bit 64) and record intra-module callees. Explicit `(eff ...)` overrides on
+# `call.rt`/`tailcall.rt` are honored only when `priv-p` is true, matching `xa-air-v-check-op-caps-eff`.
+def xa_air_l_op_local_eff(op, args, attrs, fn_name, fn_map, priv_p, acc_eff, callees):
     opstr = str(op)
     info = xa_air_op_info(op)
     op_eff = xa_air_v_op_eff(info)
@@ -4533,32 +4542,34 @@ def xa_air_l_op_local_eff(op, args, attrs, fn_name, fn_map, acc_eff, callees):
             return cons((((acc_eff | attr_eff) | call_trap) | rec_div), cons(cname, callees))
     elif (al_equal(opstr, "call.rt") or al_equal(opstr, "tailcall.rt")):
         call_trap = (32 if al_equal(opstr, "call.rt") else 0)
-        return cons((((acc_eff | op_eff) | attr_eff) | call_trap), callees)
+        ae = xa_air_v_attr_eff_mask(attrs, 0, None)
+        use_eff = (tail(ae) if (al_truthy(priv_p) and al_truthy(head(ae))) else (op_eff | tail(ae)))
+        return cons(((acc_eff | use_eff) | call_trap), callees)
     elif (al_equal(opstr, "call.clo") or al_equal(opstr, "h.mv.call")):
         return cons((((acc_eff | op_eff) | attr_eff) | 32), callees)
     else:
         return cons(((acc_eff | op_eff) | attr_eff), callees)
 
 # Scan a block's instruction vector to aggregate local effects and intra-module call targets.
-def xa_air_l_scan_insts_eff(insts, i, n, fn_name, fn_map, eff, callees):
+def xa_air_l_scan_insts_eff(insts, i, n, fn_name, fn_map, priv_p, eff, callees):
     if (i >= n):
         return cons(eff, callees)
     else:
         ins = al_vec_ref(insts, i)
-        r = xa_air_l_op_local_eff(xa_air_inst_op(ins), xa_air_inst_args(ins), xa_air_inst_attrs(ins), fn_name, fn_map, eff, callees)
-        return xa_air_l_scan_insts_eff(insts, al_wrap((i + 1)), n, fn_name, fn_map, head(r), tail(r))
+        r = xa_air_l_op_local_eff(xa_air_inst_op(ins), xa_air_inst_args(ins), xa_air_inst_attrs(ins), fn_name, fn_map, priv_p, eff, callees)
+        return xa_air_l_scan_insts_eff(insts, al_wrap((i + 1)), n, fn_name, fn_map, priv_p, head(r), tail(r))
 
 # Scan all blocks and terminators of a function to collect its local effect bitmask and intra-module callee list.
-def xa_air_l_scan_blks_eff(blocks, b, nb, fn_name, fn_map, eff, callees):
+def xa_air_l_scan_blks_eff(blocks, b, nb, fn_name, fn_map, priv_p, eff, callees):
     if (b >= nb):
         return cons(eff, callees)
     else:
         blk = al_vec_ref(blocks, b)
         insts = xa_air_blk_insts(blk)
-        r1 = xa_air_l_scan_insts_eff(insts, 0, al_len(insts), fn_name, fn_map, eff, callees)
+        r1 = xa_air_l_scan_insts_eff(insts, 0, al_len(insts), fn_name, fn_map, priv_p, eff, callees)
         term = xa_air_blk_term(blk)
-        r2 = (r1 if (term is None) else xa_air_l_op_local_eff(xa_air_term_op(term), xa_air_term_args(term), xa_air_term_attrs(term), fn_name, fn_map, head(r1), tail(r1)))
-        return xa_air_l_scan_blks_eff(blocks, al_wrap((b + 1)), nb, fn_name, fn_map, head(r2), tail(r2))
+        r2 = (r1 if (term is None) else xa_air_l_op_local_eff(xa_air_term_op(term), xa_air_term_args(term), xa_air_term_attrs(term), fn_name, fn_map, priv_p, head(r1), tail(r1)))
+        return xa_air_l_scan_blks_eff(blocks, al_wrap((b + 1)), nb, fn_name, fn_map, priv_p, head(r2), tail(r2))
 
 # Extract successor block indices referenced by `blk-ref` and `sw-arm` operands of a block terminator.
 def xa_air_l_term_succs(args, blkidx, acc):
@@ -4637,12 +4648,12 @@ def xa_air_l_has_back_edge_fast_p(blocks, blkidx):
 
 # Compute `(fn-name local-eff callees)` for one AIR function, adding divergence bit 64 when its CFG has
 # a back-edge.
-def xa_air_l_fn_local_info(fn, fn_map):
+def xa_air_l_fn_local_info(fn, fn_map, priv_p):
     fname = xa_air_fn_name(fn)
     blocks = xa_air_fn_blocks(fn)
     nb = al_len(blocks)
     blkidx = xa_air_fn_blkidx(fn)
-    r = xa_air_l_scan_blks_eff(blocks, 0, nb, fname, fn_map, 0, None)
+    r = xa_air_l_scan_blks_eff(blocks, 0, nb, fname, fn_map, priv_p, 0, None)
     leff0 = head(r)
     loop_div = (0 if ((nb <= 0) or (not al_num_eq((leff0 & 64), 0))) else (64 if al_truthy(xa_air_l_has_back_edge_fast_p(blocks, blkidx)) else 0))
     return [fname, (leff0 | loop_div), tail(r)]
@@ -4656,11 +4667,11 @@ def xa_air_l_build_fn_map(fns, m):
         return xa_air_l_build_fn_map(tail(fns), xa_sb_put(xa_air_fn_name(fn), fn, m))
 
 # Compute local effect masks and callee lists for every function in the module.
-def xa_air_l_collect_local_infos(fns, fn_map, info_acc):
+def xa_air_l_collect_local_infos(fns, fn_map, priv_p, info_acc):
     if (fns is None):
         return reverse(info_acc)
     else:
-        return xa_air_l_collect_local_infos(tail(fns), fn_map, cons(xa_air_l_fn_local_info(head(fns), fn_map), info_acc))
+        return xa_air_l_collect_local_infos(tail(fns), fn_map, priv_p, cons(xa_air_l_fn_local_info(head(fns), fn_map, priv_p), info_acc))
 
 # Split per-function local info records into separate `name -> local-eff` and call-graph adjacency maps.
 def xa_air_l_build_leff_adj(infos, leff_m, adj_m):
@@ -4787,13 +4798,17 @@ def xa_air_l_apply_effs(fns, eff_m, acc):
         nfn = xa_air_mk_fn(fname, xa_air_fn_params(fn), xa_air_fn_rets(fn), eff, xa_air_fn_caps(fn), xa_air_fn_blocks(fn), xa_air_fn_valtbl(fn), xa_air_fn_valord(fn), xa_air_fn_blkidx(fn), xa_air_fn_attrs(fn))
         return xa_air_l_apply_effs(tail(fns), eff_m, cons(nfn, acc))
 
-# Run the call-graph SCC effect summary fixpoint pass and attach exact effect masks to all module functions.
-def xa_air_l_fix_effects(fns):
+# Run the call-graph SCC effect summary fixpoint pass with explicit privilege flag (`priv-p`).
+def xa_air_l_fix_effects_opts(fns, priv_p):
     fn_map = xa_air_l_build_fn_map(fns, {})
-    infos = xa_air_l_collect_local_infos(fns, fn_map, None)
+    infos = xa_air_l_collect_local_infos(fns, fn_map, priv_p, None)
     maps = xa_air_l_build_leff_adj(infos, {}, {})
     eff_m = xa_air_l_tarjan_outer(infos, head(maps), tail(maps), {}, {}, 0, None, {}, {})
     return xa_air_l_apply_effs(fns, eff_m, None)
+
+# Run the call-graph SCC effect summary fixpoint pass (unprivileged default) and attach effect masks to all functions.
+def xa_air_l_fix_effects(fns):
+    return xa_air_l_fix_effects_opts(fns, None)
 
 # Lower a module's top-level S-expression forms into an AIR-H module, supporting custom entry name,
 # pure-closure flag, and external function signatures.
@@ -7565,7 +7580,8 @@ def xa_air_h2l_fns_loop(fns, data_map, acc):
 def xa_air_h2l_mod(hmod):
     data_map = xa_air_h2l_build_data_kinds(xa_air_mod_data(hmod), {})
     fns1 = xa_air_h2l_fns_loop(xa_air_mod_funcs(hmod), data_map, None)
-    fns = xa_air_l_fix_effects(fns1)
+    priv_p = xa_air_v_has_attr_p(xa_air_mod_attrs(hmod), "privileged")
+    fns = xa_air_l_fix_effects_opts(fns1, priv_p)
     return xa_air_ok(xa_air_mk_mod(xa_air_mod_name(hmod), xa_air_mod_data(hmod), fns, xa_air_mod_attrs(hmod)))
 
 # Public API: lower module forms to AIR-H, verify, legalize to AIR-L, and verify the resulting AIR-L module.

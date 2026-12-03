@@ -3311,7 +3311,7 @@ def evalBpf (prog : List BpfInsn) (d : SeccompData) : Nat :=
 
 /-- Concrete 35-instruction Linux x86-64 `seccomp-bpf` filter — bit-for-bit identical to
     `rt_iso_seccomp_bpf` in `src/xa_rt_actors.aln` (enforced by automated parity gate in
-    `bench/verify/run_verify.sh`):
+    `bench/verify/run_verify.aln`):
     1. Enforce `arch == AUDIT_ARCH_X86_64` (blocks x32 / ia32 syscall-table confusion).
     2. Allow `read (0)` ONLY on stdin (`arg0Hi == 0 ∧ arg0Lo == 0`).
     3. Allow `write (1)` ONLY on stdout (`arg0Hi == 0 ∧ arg0Lo == 1`).

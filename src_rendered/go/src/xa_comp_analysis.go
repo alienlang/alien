@@ -1109,6 +1109,14 @@ func xaBuiltinInfoP(name any) any {
 		return []any{4, "rt_b_pfold", "rt_clo_pfold"}
 	} else if alEqual(name, "parse-lisp") {
 		return []any{1, "rt_b_parse_lisp", "rt_clo_parse_lisp"}
+	} else if alEqual(name, "proc-spawn") {
+		return []any{1, "rt_b_proc_spawn", "rt_clo_proc_spawn"}
+	} else if alEqual(name, "proc-write") {
+		return []any{2, "rt_b_proc_write", "rt_clo_proc_write"}
+	} else if alEqual(name, "proc-read-line") {
+		return []any{1, "rt_b_proc_read_line", "rt_clo_proc_read_line"}
+	} else if alEqual(name, "proc-wait") {
+		return []any{1, "rt_b_proc_wait", "rt_clo_proc_wait"}
 	} else {
 		return nil
 	}
@@ -12819,6 +12827,8 @@ func xaOpRequiredCap(hname0 any) any {
 				return "io"
 			} else if alEqual(nm, "pmap") {
 				return "actors"
+			} else if (alEqual(nm, "proc-spawn") || alEqual(nm, "proc-write") || alEqual(nm, "proc-read-line") || alEqual(nm, "proc-wait")) {
+				return "exec"
 			} else {
 				return nil
 			}
