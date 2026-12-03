@@ -27,50 +27,50 @@
   <line x1="712.0" y1="82.0" x2="712.0" y2="354.0" stroke="#eaeef2" stroke-width="1"/>
   <text x="712.0" y="366.0" text-anchor="middle" font-size="10.5" fill="#57606a">600 ms</text>
   <text x="152.0" y="120.0" text-anchor="end" font-size="12" font-weight="700" fill="#1f2328">parse-audit</text>
-  <text x="152.0" y="135.0" text-anchor="end" font-size="10" fill="#57606a">1.04M nodes</text>
-  <rect x="164.0" y="86.0" width="502.9" height="12.0" rx="2.5" fill="#0f766e"/>
-  <text x="673.9" y="95.4" font-size="10" font-weight="700" fill="#0f766e">550.6 ms</text>
-  <rect x="164.0" y="102.0" width="312.9" height="12.0" rx="2.5" fill="#14b8a6"/>
-  <text x="483.9" y="111.4" font-size="10" font-weight="700" fill="#0f766e">342.6 ms</text>
-  <rect x="543.5" y="101.0" width="105.6" height="14.0" rx="4" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.8"/>
-  <text x="596.3" y="111.2" text-anchor="middle" font-size="9.2" font-weight="700" fill="#0f766e">1.40x vs Rust -O</text>
-  <rect x="164.0" y="118.0" width="173.4" height="12.0" rx="2.5" fill="#475569"/>
-  <text x="344.4" y="127.4" font-size="10" font-weight="500" fill="#57606a">189.9 ms</text>
-  <rect x="164.0" y="134.0" width="122.4" height="12.0" rx="2.5" fill="#0284c7"/>
-  <text x="293.4" y="143.4" font-size="10" font-weight="500" fill="#57606a">134.0 ms</text>
-  <rect x="164.0" y="150.0" width="439.5" height="12.0" rx="2.5" fill="#b45309"/>
-  <text x="610.5" y="159.4" font-size="10" font-weight="500" fill="#57606a">481.2 ms</text>
+  <text x="152.0" y="135.0" text-anchor="end" font-size="10" fill="#57606a">1.05M nodes</text>
+  <rect x="164.0" y="86.0" width="359.6" height="12.0" rx="2.5" fill="#0f766e"/>
+  <text x="530.6" y="95.4" font-size="10" font-weight="700" fill="#0f766e">393.8 ms</text>
+  <rect x="164.0" y="102.0" width="270.6" height="12.0" rx="2.5" fill="#14b8a6"/>
+  <text x="441.6" y="111.4" font-size="10" font-weight="700" fill="#0f766e">296.2 ms</text>
+  <rect x="501.2" y="101.0" width="105.6" height="14.0" rx="4" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.8"/>
+  <text x="554.0" y="111.2" text-anchor="middle" font-size="9.2" font-weight="700" fill="#0f766e">1.49x vs Rust -O</text>
+  <rect x="164.0" y="118.0" width="174.0" height="12.0" rx="2.5" fill="#475569"/>
+  <text x="345.0" y="127.4" font-size="10" font-weight="500" fill="#57606a">190.6 ms</text>
+  <rect x="164.0" y="134.0" width="200.9" height="12.0" rx="2.5" fill="#0284c7"/>
+  <text x="371.9" y="143.4" font-size="10" font-weight="500" fill="#57606a">220.0 ms</text>
+  <rect x="164.0" y="150.0" width="402.6" height="12.0" rx="2.5" fill="#b45309"/>
+  <text x="573.6" y="159.4" font-size="10" font-weight="500" fill="#57606a">440.8 ms</text>
   <line x1="22" y1="171.0" x2="798" y2="171.0" stroke="#eaeef2" stroke-width="1"/>
   <text x="152.0" y="214.0" text-anchor="end" font-size="12" font-weight="700" fill="#1f2328">eval-symbolic</text>
   <text x="152.0" y="229.0" text-anchor="end" font-size="10" fill="#57606a">50k TCO + HAMT</text>
-  <rect x="164.0" y="180.0" width="31.3" height="12.0" rx="2.5" fill="#0f766e"/>
-  <text x="202.3" y="189.4" font-size="10" font-weight="700" fill="#0f766e">34.2 ms</text>
-  <rect x="164.0" y="196.0" width="31.0" height="12.0" rx="2.5" fill="#14b8a6"/>
-  <text x="202.0" y="205.4" font-size="10" font-weight="700" fill="#0f766e">33.9 ms</text>
-  <rect x="255.4" y="195.0" width="77.6" height="14.0" rx="4" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.8"/>
-  <text x="294.2" y="205.2" text-anchor="middle" font-size="9.2" font-weight="700" fill="#0f766e">1.33x vs Go</text>
-  <rect x="164.0" y="212.0" width="25.1" height="12.0" rx="2.5" fill="#475569"/>
-  <text x="196.1" y="221.4" font-size="10" font-weight="500" fill="#57606a">27.5 ms</text>
-  <rect x="164.0" y="228.0" width="41.1" height="12.0" rx="2.5" fill="#0284c7"/>
-  <text x="212.1" y="237.4" font-size="10" font-weight="500" fill="#57606a">45.0 ms</text>
-  <rect x="164.0" y="244.0" width="28.1" height="12.0" rx="2.5" fill="#b45309"/>
-  <text x="199.1" y="253.4" font-size="10" font-weight="500" fill="#57606a">30.7 ms</text>
+  <rect x="164.0" y="180.0" width="49.7" height="12.0" rx="2.5" fill="#0f766e"/>
+  <text x="220.7" y="189.4" font-size="10" font-weight="700" fill="#0f766e">54.4 ms</text>
+  <rect x="164.0" y="196.0" width="35.3" height="12.0" rx="2.5" fill="#14b8a6"/>
+  <text x="206.3" y="205.4" font-size="10" font-weight="700" fill="#0f766e">38.6 ms</text>
+  <rect x="259.7" y="195.0" width="77.6" height="14.0" rx="4" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.8"/>
+  <text x="298.5" y="205.2" text-anchor="middle" font-size="9.2" font-weight="700" fill="#0f766e">1.94x vs Go</text>
+  <rect x="164.0" y="212.0" width="35.4" height="12.0" rx="2.5" fill="#475569"/>
+  <text x="206.4" y="221.4" font-size="10" font-weight="500" fill="#57606a">38.7 ms</text>
+  <rect x="164.0" y="228.0" width="68.5" height="12.0" rx="2.5" fill="#0284c7"/>
+  <text x="239.5" y="237.4" font-size="10" font-weight="500" fill="#57606a">75.0 ms</text>
+  <rect x="164.0" y="244.0" width="33.4" height="12.0" rx="2.5" fill="#b45309"/>
+  <text x="204.4" y="253.4" font-size="10" font-weight="500" fill="#57606a">36.6 ms</text>
   <line x1="22" y1="265.0" x2="798" y2="265.0" stroke="#eaeef2" stroke-width="1"/>
   <text x="152.0" y="308.0" text-anchor="end" font-size="12" font-weight="700" fill="#1f2328">parallel-batch</text>
   <text x="152.0" y="323.0" text-anchor="end" font-size="10" fill="#57606a">56 files · 4 cores</text>
-  <rect x="164.0" y="274.0" width="143.6" height="12.0" rx="2.5" fill="#0f766e"/>
-  <text x="314.6" y="283.4" font-size="10" font-weight="700" fill="#0f766e">157.2 ms</text>
-  <rect x="164.0" y="290.0" width="90.9" height="12.0" rx="2.5" fill="#14b8a6"/>
-  <text x="261.9" y="299.4" font-size="10" font-weight="700" fill="#0f766e">99.5 ms</text>
-  <rect x="315.3" y="289.0" width="105.6" height="14.0" rx="4" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.8"/>
-  <text x="368.1" y="299.2" text-anchor="middle" font-size="9.2" font-weight="700" fill="#0f766e">2.02x vs Rust -O</text>
-  <rect x="164.0" y="306.0" width="69.1" height="12.0" rx="2.5" fill="#475569"/>
-  <text x="240.1" y="315.4" font-size="10" font-weight="500" fill="#57606a">75.7 ms</text>
-  <rect x="164.0" y="322.0" width="89.0" height="12.0" rx="2.5" fill="#0284c7"/>
-  <text x="260.0" y="331.4" font-size="10" font-weight="500" fill="#57606a">97.5 ms</text>
-  <rect x="164.0" y="338.0" width="183.9" height="12.0" rx="2.5" fill="#b45309"/>
-  <text x="354.9" y="347.4" font-size="10" font-weight="500" fill="#57606a">201.4 ms</text>
-  <text x="22" y="386.0" font-size="9.8" fill="#57606a">Erlang (BEAM OTP 26, +S 4:4, off-scale): parse-audit 929.1 ms · eval-symbolic 327.9 ms · parallel-batch 874.2 ms</text>
-  <text x="22" y="400.0" font-size="9.8" fill="#57606a">Python (CPython 3.12.16, off-scale): parse-audit 2,151.0 ms · eval-symbolic 860.7 ms · parallel-batch 1,824.6 ms</text>
+  <rect x="164.0" y="274.0" width="140.1" height="12.0" rx="2.5" fill="#0f766e"/>
+  <text x="311.1" y="283.4" font-size="10" font-weight="700" fill="#0f766e">153.4 ms</text>
+  <rect x="164.0" y="290.0" width="101.3" height="12.0" rx="2.5" fill="#14b8a6"/>
+  <text x="272.3" y="299.4" font-size="10" font-weight="700" fill="#0f766e">110.9 ms</text>
+  <rect x="331.9" y="289.0" width="105.6" height="14.0" rx="4" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.8"/>
+  <text x="384.7" y="299.2" text-anchor="middle" font-size="9.2" font-weight="700" fill="#0f766e">1.87x vs Rust -O</text>
+  <rect x="164.0" y="306.0" width="76.9" height="12.0" rx="2.5" fill="#475569"/>
+  <text x="247.9" y="315.4" font-size="10" font-weight="500" fill="#57606a">84.2 ms</text>
+  <rect x="164.0" y="322.0" width="145.2" height="12.0" rx="2.5" fill="#0284c7"/>
+  <text x="316.2" y="331.4" font-size="10" font-weight="500" fill="#57606a">159.0 ms</text>
+  <rect x="164.0" y="338.0" width="189.1" height="12.0" rx="2.5" fill="#b45309"/>
+  <text x="360.1" y="347.4" font-size="10" font-weight="500" fill="#57606a">207.1 ms</text>
+  <text x="22" y="386.0" font-size="9.8" fill="#57606a">Erlang (BEAM OTP 26, +S 4:4, off-scale): parse-audit 1,306.7 ms · eval-symbolic 430.0 ms · parallel-batch 879.1 ms</text>
+  <text x="22" y="400.0" font-size="9.8" fill="#57606a">Python (CPython 3.12.16, off-scale): parse-audit 3,160.3 ms · eval-symbolic 959.4 ms · parallel-batch 1,765.4 ms</text>
   <text x="22" y="414.0" font-size="9.8" fill="#6e7781">Source: bench/results.json · live-codegen omitted here (JIT vs compiler fork; see table below)</text>
 </svg>
