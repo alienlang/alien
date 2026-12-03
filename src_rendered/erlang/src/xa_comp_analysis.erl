@@ -1408,7 +1408,10 @@ xa_builtin_info(Name) ->
                 118 -> xa_builtin_info_v(Name);
                 119 -> case (Name =:= "write-file") of
                     true -> [2, "rt_b_write_file", "rt_clo_write_file"];
-                    false -> nil
+                    false -> case (Name =:= "write-stdout") of
+                        true -> [1, "rt_b_write_stdout", "rt_clo_write_stdout"];
+                        false -> nil
+                    end
                 end;
                 120 -> case (Name =:= "xa-jit-call") of
                     true -> [3, "rt_b_xa_jit_call", "rt_clo_xa_jit_call"];
@@ -14384,7 +14387,10 @@ xa_op_required_cap(Hname0) ->
                 end;
                 119 -> case (Nm =:= "write-file") of
                     true -> "fs-rw";
-                    false -> nil
+                    false -> case (Nm =:= "write-stdout") of
+                        true -> "io";
+                        false -> nil
+                    end
                 end;
                 120 -> case (Nm =:= "xa-try") of
                     true -> "try";

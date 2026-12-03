@@ -1223,6 +1223,8 @@ def xa_builtin_info(name):
         elif al_equal(__xar_case_k, 119):
             if al_equal(name, "write-file"):
                 return [2, "rt_b_write_file", "rt_clo_write_file"]
+            elif al_equal(name, "write-stdout"):
+                return [1, "rt_b_write_stdout", "rt_clo_write_stdout"]
             else:
                 return None
         elif al_equal(__xar_case_k, 120):
@@ -11586,6 +11588,8 @@ def xa_op_required_cap(hname0):
         elif al_equal(__xar_case_k, 119):
             if al_equal(nm, "write-file"):
                 return "fs-rw"
+            elif al_equal(nm, "write-stdout"):
+                return "io"
             else:
                 return None
         elif al_equal(__xar_case_k, 120):

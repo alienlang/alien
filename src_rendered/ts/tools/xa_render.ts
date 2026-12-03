@@ -1,5 +1,5 @@
-// [Alien pure view (ts) | 951 fns, 0 structs | 76 effectful]
-// effects: sys-exec=32, spawn=1
+// [Alien pure view (ts) | 952 fns, 0 structs | 77 effectful]
+// effects: sys-exec=37, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -166,36 +166,26 @@ export type XarMapFn<A, B> = ((a0: A) => B);
 
 export type XarPred<A> = ((a0: A) => boolean);
 
-/**
- * Print a string to stdout, stripping a single trailing newline so `print` does not double-terminate
- * lines.
- */
+/** Write rendered output bytes directly to stdout (fd 1) without appending an extraneous trailing newline. */
 /** @caps !io */
 export function xarWriteStdout(s: string): unknown {
-  const n = al_len(s);
-  if ((n === 0n)) {
+  if ((al_len(s) === 0n)) {
     return null;
-  } else if ((al_at(s, -1n) === 10n)) {
-    return print(al_sub(s, 0n, al_wrap((n - 1n))));
   } else {
-    return print(s);
+    return writeStdout(s);
   }
 }
 
-/** Write a diagnostic to stderr when `/dev/stderr` is available, falling back to stdout otherwise. */
-/** @caps (!io !fs) */
+/** Write a diagnostic directly to stderr (fd 2), never falling back to stdout. */
+/** @caps !io */
 export function xarWriteStderr(s: string): unknown {
   const n = al_len(s);
   if ((n === 0n)) {
     return null;
-  } else if ((!(sysStat("/dev/stderr") === null))) {
-    if ((al_at(s, -1n) === 10n)) {
-      return printErr(al_sub(s, 0n, al_wrap((n - 1n))));
-    } else {
-      return printErr(s);
-    }
+  } else if ((al_at(s, -1n) === 10n)) {
+    return printErr(al_sub(s, 0n, al_wrap((n - 1n))));
   } else {
-    return xarWriteStdout(s);
+    return printErr(s);
   }
 }
 
@@ -16801,7 +16791,32 @@ export function xarStWave2Typing(td: unknown): unknown {
   }
 }
 
-/** Dispatch one numbered self-test case (1..29) in an isolated temp directory for `--st-case` worker subprocesses. */
+/** Sol-1 + Rev-H1: CLI compact stdout must preserve EOF-only `#!` (exact bytes 23 21) on pipe, file, compound redirect, unlinked fd (0 files created), and socketpair. */
+/** @caps (!io !fs !exec !try) */
+export function xarStSol1ShebangEof(td: unknown): unknown {
+  const selfR = xaTry((() => {
+  return sysReadlink("/proc/self/exe");
+}));
+  const selfExe = ((al_eq(al_at(selfR, 0n), sym("ok")) && stringp(al_at(selfR, 1n)) && (al_len(al_at(selfR, 1n)) > 0n)) ? al_at(selfR, 1n) : head(sysArgv()));
+  const fSb = xarPathJoin(td, "shebang.aln");
+  const fOut = xarPathJoin(td, "out.bin");
+  const fCmp = xarPathJoin(td, "cmp.bin");
+  const uDir = xarPathJoin(td, "u");
+  const _w = writeFile(fSb, "#!");
+  const _mu = sysMkdir(uDir);
+  const rPipe = sysExec([selfExe, "--lang", "compact", "--file", fSb], "");
+  const rFile = sysExec(["/bin/sh", "-c", "\"$1\" --lang compact --file \"$2\" > \"$3\"", "_", selfExe, fSb, fOut], "");
+  const fileBytes = ((head(rFile) === 0n) ? readFile(fOut) : "");
+  const rCmp = sysExec(["/bin/sh", "-c", "(\"$1\" --lang compact --file \"$2\"; printf 'AFTER\\n') > \"$3\"", "_", selfExe, fSb, fCmp], "");
+  const cmpBytes = ((head(rCmp) === 0n) ? readFile(fCmp) : "");
+  const rUnlk = sysExec(["/bin/sh", "-c", "exec 3<>\"$3/t\"; rm -f -- \"$3/t\"; \"$1\" --lang compact --file \"$2\" >&3 || exit 1; cat /proc/self/fd/3; exec 3>&-", "_", selfExe, fSb, uDir], "");
+  const uEntries = sysReaddir(uDir);
+  const rSock = sysExec(["/bin/sh", "-c", "if command -v python3 >/dev/null 2>&1; then python3 -c 'import socket,subprocess,sys; a,b=socket.socketpair(); subprocess.run([sys.argv[1],\"--lang\",\"compact\",\"--file\",sys.argv[2]],stdout=b,check=True); b.close(); data=a.recv(64); a.close(); sys.exit(0 if data==b\"#!\" else 1)' \"$1\" \"$2\"; else exit 0; fi", "_", selfExe, fSb], "");
+  const ok = (al_bool((head(rPipe) === 0n)) && (al_equal(head(tail(rPipe)), "#!") && (al_bool((head(rFile) === 0n)) && (al_equal(fileBytes, "#!") && (al_bool((head(rCmp) === 0n)) && (al_equal(cmpBytes, "#!AFTER\n") && (al_bool((head(rUnlk) === 0n)) && (al_equal(head(tail(rUnlk)), "#!") && (al_bool((uEntries === null)) && al_bool((head(rSock) === 0n)))))))))));
+  return xarStReport("sol-1-shebang-eof-stdout", ok, (al_truthy(ok) ? "compact CLI stdout preserves exact EOF-only #! bytes (23 21) on pipe, file, compound redirect, unlinked fd, and socketpair" : ("pipe=" + formatSexp(head(tail(rPipe))) + " file=" + formatSexp(fileBytes) + " cmp=" + formatSexp(cmpBytes) + " unlk=" + formatSexp(head(tail(rUnlk))) + " u-ent=" + formatSexp(uEntries) + " sock-rc=" + String(head(rSock)))));
+}
+
+/** Dispatch one numbered self-test case (1..30) in an isolated temp directory for `--st-case` worker subprocesses. */
 /** @caps (!io !fs !exec !try) */
 export function xarStRunOne(idx: unknown, td: unknown): unknown {
   switch (idx) {
@@ -16920,6 +16935,10 @@ export function xarStRunOne(idx: unknown, td: unknown): unknown {
     case 29n:
     {
       return xarStWave2Typing(td);
+    }
+    case 30n:
+    {
+      return xarStSol1ShebangEof(td);
     }
     default:
     {
@@ -17062,11 +17081,11 @@ export function xarRunSelfTest(): unknown {
     const t0 = sysTimeNs();
     const argv0 = head(sysArgv());
     const selfExe = ((stringp(argv0) && (stringFind(argv0, "/", 0n) >= 0n)) ? argv0 : "/proc/self/exe");
-    const order = [15n, 6n, 10n, 12n, 16n, 21n, 22n, 28n, 29n, 3n, 2n, 20n, 14n, 8n, 9n, 4n, 19n, 1n, 7n, 13n, 17n, 18n, 23n, 24n, 25n, 26n, 27n, 5n, 11n];
+    const order = [15n, 6n, 10n, 12n, 16n, 21n, 22n, 28n, 29n, 30n, 3n, 2n, 20n, 14n, 8n, 9n, 4n, 19n, 1n, 7n, 13n, 17n, 18n, 23n, 24n, 25n, 26n, 27n, 5n, 11n];
     const pids = xarStSpawnWorkers(self(), selfExe, td, 6n, null);
     const [rem, pend, active] = xarStDispatchInit(pids, order, 0n, new Map());
     const rmap = xarStPoolLoop(rem, pend, 6n, new Map(), active);
-    const [allOk, nskip] = xarStCollect(1n, 29n, td, rmap, true, 0n);
+    const [allOk, nskip] = xarStCollect(1n, 30n, td, rmap, true, 0n);
     const ms = xarFormatMs((sysTimeNs() - t0));
     print(("SUMMARY: " + (al_truthy(allOk) ? "all checks PASS" : "FAIL present") + "; SKIP=" + String(nskip) + " optional-tool checks skipped (not counted as PASS)"));
     xarRmTempDir(td);
@@ -17265,8 +17284,8 @@ export function xaCliMain(): unknown {
       return xarErr(("invalid --st-case index: " + sidx));
     } else {
       const idx = al_int(sidx);
-      if (((idx < 1n) || (idx > 29n))) {
-        return xarErr(("invalid --st-case index (expected 1..29): " + sidx));
+      if (((idx < 1n) || (idx > 30n))) {
+        return xarErr(("invalid --st-case index (expected 1..30): " + sidx));
       } else if (al_truthy(xarStRunOne(idx, nth(2n, args)))) {
         return 0n;
       } else {

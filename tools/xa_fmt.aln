@@ -6536,6 +6536,59 @@
       (progn (print "  [PASS] in-place writer refuses hard-linked and read-only files") t)
       (progn (print "[FAIL] in-place writer guards (hard link / read-only)") nil))))
 
+;; Regression (Sol #1 + Rev-H1): CLI stdout preserves EOF-only `#!` (exact bytes 23 21) on pipe, file, compound redirect, unlinked fd (0 files created), and socketpair, and separates multi-file stdout.
+(def xaf-st-shebang-eof-stdout () (!io !fs !exec !try)
+  (let* ((d0 (sys-exec (list "/bin/sh" "-c" "PATH=/usr/bin:/bin; d=$(mktemp -d \"${TMPDIR:-/tmp}/xaf_sb.XXXXXX\") && printf %s \"$d\"") ""))
+         (d (nth 1 d0))
+         (self-r (xa-try (lambda () (sys-readlink "/proc/self/exe"))))
+         (self-exe (if (and (eq (at self-r 0) 'ok) (stringp (at self-r 1)) (fx> (len (at self-r 1)) 0))
+                     (at self-r 1)
+                     (car (sys-argv))))
+         (f-sb (cat d "/shebang.aln"))
+         (f-ok (cat d "/ok.aln"))
+         (f-out (cat d "/out.bin"))
+         (f-cmp (cat d "/cmp.bin"))
+         (u-dir (cat d "/u"))
+         (_w1 (write-file f-sb "#!"))
+         (_w2 (write-file f-ok "(def f () 1)\n"))
+         (_mu (sys-mkdir u-dir))
+         (r-pipe (sys-exec (list self-exe f-sb) ""))
+         (r-file (sys-exec (list "/bin/sh" "-c" "\"$1\" \"$2\" > \"$3\"" "_" self-exe f-sb f-out) ""))
+         (file-bytes (if (fx= (nth 0 r-file) 0) (read-file f-out) ""))
+         (r-cmp (sys-exec (list "/bin/sh" "-c" "(\"$1\" \"$2\"; printf 'AFTER\\n') > \"$3\"" "_" self-exe f-sb f-cmp) ""))
+         (cmp-bytes (if (fx= (nth 0 r-cmp) 0) (read-file f-cmp) ""))
+         (r-unlk (sys-exec (list "/bin/sh" "-c"
+                                 "exec 3<>\"$3/t\"; rm -f -- \"$3/t\"; \"$1\" \"$2\" >&3 || exit 1; cat /proc/self/fd/3; exec 3>&-"
+                                 "_" self-exe f-sb u-dir)
+                           ""))
+         (u-entries (sys-readdir u-dir))
+         (r-sock (sys-exec (list "/bin/sh" "-c"
+                                 "if command -v python3 >/dev/null 2>&1; then python3 -c 'import socket,subprocess,sys; a,b=socket.socketpair(); subprocess.run([sys.argv[1],sys.argv[2]],stdout=b,check=True); b.close(); data=a.recv(64); a.close(); sys.exit(0 if data==b\"#!\" else 1)' \"$1\" \"$2\"; else exit 0; fi"
+                                 "_" self-exe f-sb)
+                           ""))
+         (r-multi (sys-exec (list self-exe f-sb f-ok) ""))
+         (_rm (sys-exec (list "/bin/sh" "-c" "PATH=/usr/bin:/bin; rm -rf -- \"$1\"" "_" d) ""))
+         (ok (and (fx= (nth 0 d0) 0)
+                  (fx= (nth 0 r-pipe) 0)
+                  (equal (nth 1 r-pipe) "#!")
+                  (fx= (nth 0 r-file) 0)
+                  (equal file-bytes "#!")
+                  (fx= (nth 0 r-cmp) 0)
+                  (equal cmp-bytes "#!AFTER\n")
+                  (fx= (nth 0 r-unlk) 0)
+                  (equal (nth 1 r-unlk) "#!")
+                  (null u-entries)
+                  (fx= (nth 0 r-sock) 0)
+                  (fx= (nth 0 r-multi) 0)
+                  (equal (nth 1 r-multi) "#!\n(def f () 1)\n"))))
+    (if ok
+      (progn (print "  [PASS] cli-stdout-preserves-eof-only-shebang") t)
+      (progn (print (cat "[FAIL] cli-stdout-preserves-eof-only-shebang (pipe=" (format-sexp (nth 1 r-pipe))
+                         " file=" (format-sexp file-bytes) " cmp=" (format-sexp cmp-bytes)
+                         " unlk=" (format-sexp (nth 1 r-unlk)) " u-ent=" (format-sexp u-entries)
+                         " sock-rc=" (str (nth 0 r-sock)) " multi=" (format-sexp (nth 1 r-multi)) ")"))
+             nil))))
+
 ;; Self-test suite verifying Wave 2 Haskell-style typing parity: type aliases, explicit fn type params, and checked `(fn ...)` types.
 (def xaf-run-wave2-typing-self-tests () (!io !fs !exec)
   (let ((all (vec t t t t nil nil))
@@ -6605,7 +6658,7 @@
         all))))
 
 ;; Master `--self-test` suite exercising flattening, comment preservation, reader parity, atomic writes, folding, and discovery.
-(def xaf-run-self-test () (!io !fs !exec)
+(def xaf-run-self-test () (!io !fs !exec !try)
   (let* ((all (vec t t t t nil nil))
          (ok
            (xaf-all-pass
@@ -6822,25 +6875,22 @@
                     " #!/bin/sh (\n(def f () 1)\n"
                     all))
              (xaf-st-atomic-guards)
+             (xaf-st-shebang-eof-stdout)
              (xaf-run-fold-self-tests)
              (xaf-run-discover-self-tests)
              (xaf-run-audit-regression-tests)
              (xaf-run-wave2-typing-self-tests))))
     (if ok
-      (progn (print "[PASS] alien-fmt self-test: 151/151 cases passed") 0)
+      (progn (print "[PASS] alien-fmt self-test: 152/152 cases passed") 0)
       (progn (print "[FAIL] alien-fmt self-test failed") (error "alien-fmt self-test failed")))))
 
 ;;; ============================================================================
 ;;; Section 7: CLI Entrypoint
 ;;; ============================================================================
 
-;; Print formatted source to stdout without introducing an extra trailing blank line.
+;; Write formatted source bytes directly to stdout (fd 1) without appending an extraneous trailing newline.
 (def xaf-write-stdout ((s str)) !io
-  (let ((n (len s)))
-    (cond
-      ((fx= n 0) nil)
-      ((fx= (at s -1) 10) (print (sub s 0 (fx- n 1))))
-      (t (print s)))))
+  (if (fx= (len s) 0) nil (write-stdout s)))
 
 ;; Check via shell test whether a path is a symlink or non-regular file so `-i` refuses to clobber it.
 (def xaf-not-regular-p ((path str)) -> bool !exec
@@ -6890,9 +6940,12 @@
                    (xaf-process-files (cdr files) in-place check-only flags (fx+ changed-cnt 1)))
                  (xaf-process-files (cdr files) in-place check-only flags changed-cnt)))
               (t
-               (progn
-                 (xaf-write-stdout out)
-                 (xaf-process-files (cdr files) in-place check-only flags changed-cnt))))))))))
+               (let ((has-more (not (null (cdr files)))))
+                 (progn
+                   (if (and has-more (fx> (len out) 0) (not (fx= (at out -1) 10)))
+                     (xaf-write-stdout (cat out "\n"))
+                     (xaf-write-stdout out))
+                   (xaf-process-files (cdr files) in-place check-only flags changed-cnt)))))))))))
 
 ;; Collect all remaining arguments after `--` as literal file paths.
 (def xaf-parse-cli-files ((args xaf-StrList) (files xaf-StrList)) -> xaf-StrList
@@ -6978,7 +7031,7 @@
     0))
 
 ;; Top-level `alien-fmt` CLI entrypoint dispatching help, self-test, macro discovery, and file formatting.
-(def xa-cli-main () -> i64 (!io !fs !exec)
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((argv (sys-argv))
          (args (if (null argv) nil (cdr argv)))
          (cfg (xaf-parse-cli args nil nil nil (vec t t t t nil nil) (vec nil "auto-mac-" 25 15 nil) nil))

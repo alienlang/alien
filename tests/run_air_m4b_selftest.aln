@@ -3428,6 +3428,80 @@ send_wire_file \"done.bin\" 0
                       ra
                       (cons t (fx+ pass 2)))))))))))))
 
+;; Helper executing m3_statx_fallback under systemd-run --user with ~statx for one errno (EPERM/ENOSYS) on x64 and optional a64.
+(def- check-m3-statx-eno (ctx sd-bin eno want pass) (!io !exec)
+  (let* ((w (ctx-w ctx))
+         (x64-bin (sh/path-join w "m3_statx_fallback.x64"))
+         (a64-bin (sh/path-join w "m3_statx_fallback.a64"))
+         (r-x64 (sh/exec-cmd (list sd-bin "--user" "--pipe" "--quiet" "-p" "SystemCallFilter=~statx"
+                                   "-p" (cat "SystemCallErrorNumber=" eno) x64-bin)
+                             ""))
+         (o-x64 (s/trim-right (at r-x64 1))))
+    (if (or (not (fx= (at r-x64 0) 0)) (not (equal o-x64 want)))
+      (cons nil (cat "FAIL: m3_statx_fallback x64 under ~statx (" eno "): rc=" (str (at r-x64 0)) " got=" o-x64 " want=" want))
+      (let ((p1 (fx+ pass 1))
+            (qemu (ctx-qemu ctx)))
+        (if (or (null qemu) (fx= (len qemu) 0))
+          (cons t p1)
+          (let* ((r-a64 (sh/exec-cmd (list sd-bin "--user" "--pipe" "--quiet" "-p" "SystemCallFilter=~statx"
+                                           "-p" (cat "SystemCallErrorNumber=" eno) qemu a64-bin)
+                                     ""))
+                 (o-a64 (s/trim-right (at r-a64 1))))
+            (if (or (not (fx= (at r-a64 0) 0)) (not (equal o-a64 want)))
+              (cons nil (cat "FAIL: m3_statx_fallback a64 under ~statx (" eno "): rc=" (str (at r-a64 0)) " got=" o-a64 " want=" want))
+              (cons t (fx+ p1 1)))))))))
+
+;; Section 17: M3 regression verifying sys-stat/sys-lstat fallback from statx to newfstatat (EPERM/ENOSYS) and ENOENT/ENOTDIR vs EACCES parity.
+(def- sec-17-m3-statx-fallback (ctx pass) (!io !fs-ro !fs !exec)
+  (let* ((w (ctx-w ctx))
+         (fxdir (sh/path-join w "m3fx"))
+         (noperm (sh/path-join fxdir "noperm"))
+         (_mk (sh/mkdir-p noperm))
+         (_w1 (write-file (sh/path-join fxdir "reg") "hello\n"))
+         (_w2 (write-file (sh/path-join noperm "in") "secret\n"))
+         (_ln (sh/exec-cmd (list "/bin/ln" "-s" "reg" (sh/path-join fxdir "sym")) ""))
+         (_ch0 (sh/chmod 0 noperm))
+         (src (write-src ctx "m3_statx_fallback.aln"
+                (cat "(def main () (!io !fs-ro !try)\n"
+                     "  (let* ((d \"" fxdir "/\")\n"
+                     "         (ls (sys-lstat (cat d \"sym\")))\n"
+                     "         (st (sys-stat (cat d \"sym\")))\n"
+                     "         (miss (sys-lstat (cat d \"missing\")))\n"
+                     "         (nd (sys-lstat (cat d \"reg/sub\")))\n"
+                     "         (ea-l (xa-try (lambda () (sys-lstat (cat d \"noperm/in\")))))\n"
+                     "         (ea-s (xa-try (lambda () (sys-stat (cat d \"noperm/in\"))))))\n"
+                     "    (list (if ls (list (car ls) (fxand (nth 2 ls) 61440) (nth 3 ls)) nil)\n"
+                     "          (if st (list (car st) (fxand (nth 2 st) 61440) (nth 3 st)) nil)\n"
+                     "          miss nd (at ea-l 0) (at ea-s 0))))\n"
+                     "(print (main))\n")))
+         (want "((3 40960 nil) (6 32768 nil) nil nil err err)")
+         (dr (diff-file-dual ctx "m3_statx_fallback" src nil))
+         (res (if (not (car dr))
+                (cons nil (cadr dr))
+                (let ((got (s/trim-right (nth 2 dr))))
+                  (if (not (equal got want))
+                    (cons nil (cat "FAIL: m3_statx_fallback expected " want ", got " got))
+                    (let* ((p1 (fx+ pass (nth 3 dr)))
+                           (sd (sh/which "systemd-run"))
+                           (sd-ok (and (stringp sd) (fx> (len sd) 0)
+                                       (fx= (at (sh/exec-cmd (list sd "--user" "--pipe" "--quiet"
+                                                                   "-p" "SystemCallFilter=~statx"
+                                                                   "-p" "SystemCallErrorNumber=EPERM"
+                                                                   "/bin/true")
+                                                             "")
+                                                0)
+                                            0))))
+                      (if (not sd-ok)
+                        (progn
+                          (print "[SKIP] air-m4b m3_statx_fallback seccomp ~statx check: systemd-run --user not available")
+                          (cons t p1))
+                        (let ((r1 (check-m3-statx-eno ctx sd "EPERM" want p1)))
+                          (if (car r1)
+                            (check-m3-statx-eno ctx sd "ENOSYS" want (cdr r1))
+                            r1))))))))
+         (_ch7 (sh/chmod 448 noperm)))
+    res))
+
 ;; ============================================================================
 ;; Modular Suite Driver & CLI Entrypoint
 ;; ============================================================================
@@ -3487,7 +3561,8 @@ send_wire_file \"done.bin\" 0
          (st (if (car st) (sec-14-r2-gc-alias ctx (cdr st)) st))
          (st (if (car st) (sec-15-fbip-arena ctx (cdr st)) st))
          (st (if (car st) (sec-16-o2audit-o2 ctx (cdr st)) st))
-         (st (if (car st) (sec-16-arena-growth ctx (cdr st)) st)))
+         (st (if (car st) (sec-16-arena-growth ctx (cdr st)) st))
+         (st (if (car st) (sec-17-m3-statx-fallback ctx (cdr st)) st)))
     st))
 
 ;; Resolves optional positional work-dir or creates an owned temp dir, returning #(ok w own-w err).

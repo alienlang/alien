@@ -670,7 +670,7 @@
         "unix-listen" "unix-accept" "unix-connect"
         "unix-read-line" "unix-read-line-bounded" "unix-write" "unix-write-bounded" "unix-close"
         "sys-argv" "sys-stat" "sys-lstat" "sys-readlink" "sys-getcwd" "sys-unlink" "sys-exec"
-        "proc-spawn" "proc-write" "proc-read-line" "proc-wait" "append-file"))
+        "proc-spawn" "proc-write" "proc-read-line" "proc-wait" "append-file" "write-stdout"))
 
 ;; Build the combined lookup set of Stage-0 VM primitives and native-only compiler builtins.
 (def xat-stage0-builtins-map ()

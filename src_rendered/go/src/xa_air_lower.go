@@ -2084,6 +2084,8 @@ func xaAirLRtBuiltin(hn any) any {
 		return []any{1, 1, "rt_b_read_file", "fs-ro"}
 	} else if alEqual(hn, "write-file") {
 		return []any{2, 2, "rt_b_write_file", "fs-rw"}
+	} else if alEqual(hn, "write-stdout") {
+		return []any{1, 1, "rt_b_write_stdout", "io"}
 	} else if alEqual(hn, "append-file") {
 		return []any{2, 2, "rt_b_append_file", "fs-rw"}
 	} else if alEqual(hn, "xa-try") {

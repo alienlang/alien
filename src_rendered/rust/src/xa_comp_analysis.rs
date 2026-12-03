@@ -1444,6 +1444,8 @@ pub fn xa_builtin_info(name: Val) -> Val {
             119 => {
                 if (name == "write-file") {
                     vec![2, "rt_b_write_file", "rt_clo_write_file"]
+                } else if (name == "write-stdout") {
+                    vec![1, "rt_b_write_stdout", "rt_clo_write_stdout"]
                 } else {
                     None
                 }
@@ -13931,6 +13933,8 @@ pub fn xa_op_required_cap(hname0: Val) -> Val {
             119 => {
                 if (nm == "write-file") {
                     "fs-rw"
+                } else if (nm == "write-stdout") {
+                    "io"
                 } else {
                     None
                 }

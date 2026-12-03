@@ -1525,6 +1525,8 @@ func xaBuiltinInfo(name any) any {
 		case 119:
 			if alEqual(name, "write-file") {
 				return []any{2, "rt_b_write_file", "rt_clo_write_file"}
+			} else if alEqual(name, "write-stdout") {
+				return []any{1, "rt_b_write_stdout", "rt_clo_write_stdout"}
 			} else {
 				return nil
 			}
@@ -14218,6 +14220,8 @@ func xaOpRequiredCap(hname0 any) any {
 		case 119:
 			if alEqual(nm, "write-file") {
 				return "fs-rw"
+			} else if alEqual(nm, "write-stdout") {
+				return "io"
 			} else {
 				return nil
 			}

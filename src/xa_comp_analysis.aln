@@ -985,7 +985,11 @@
       (115 (xa-builtin-info-s name))
       (117 (xa-builtin-info-u name))
       (118 (xa-builtin-info-v name))
-      (119 (if (equal name "write-file") (list 2 "rt_b_write_file" "rt_clo_write_file") nil))
+      (119
+        (cond
+          ((equal name "write-file") (list 2 "rt_b_write_file" "rt_clo_write_file"))
+          ((equal name "write-stdout") (list 1 "rt_b_write_stdout" "rt_clo_write_stdout"))
+          (t nil)))
       (120
         (cond
           ((equal name "xa-jit-call")
@@ -10964,7 +10968,11 @@
                (equal nm "unix-write") (equal nm "unix-write-bounded") (equal nm "unix-close"))
            "net"
            nil))
-        (119 (if (equal nm "write-file") "fs-rw" nil))
+        (119
+         (cond
+           ((equal nm "write-file") "fs-rw")
+           ((equal nm "write-stdout") "io")
+           (t nil)))
         (120
          (cond
            ((equal nm "xa-try") "try")

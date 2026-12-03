@@ -1,5 +1,5 @@
-// [Alien pure view (rust) | 951 fns, 0 structs | 76 effectful]
-// effects: sys-exec=32, spawn=1
+// [Alien pure view (rust) | 952 fns, 0 structs | 77 effectful]
+// effects: sys-exec=37, spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -85,34 +85,26 @@ pub type XarMapFn<A, B> = Box<dyn Fn(A) -> B>;
 
 pub type XarPred<A> = Box<dyn Fn(A) -> bool>;
 
-/// Print a string to stdout, stripping a single trailing newline so `print` does not double-terminate
-/// lines.
+/// Write rendered output bytes directly to stdout (fd 1) without appending an extraneous trailing newline.
 // !caps: !io
 pub fn xar_write_stdout(s: String) -> Val {
-    let n = s.len();
-    if (n == 0) {
+    if (s.len() == 0) {
         None
-    } else if (al_at(s, -1) == 10) {
-        print((&s[0..al_wrap((n - 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
     } else {
-        print(s)
+        write_stdout(s)
     }
 }
 
-/// Write a diagnostic to stderr when `/dev/stderr` is available, falling back to stdout otherwise.
-// !caps: (!io !fs)
+/// Write a diagnostic directly to stderr (fd 2), never falling back to stdout.
+// !caps: !io
 pub fn xar_write_stderr(s: String) -> Val {
     let n = s.len();
     if (n == 0) {
         None
-    } else if (!sys_stat("/dev/stderr").is_none()) {
-        if (al_at(s, -1) == 10) {
-            print_err((&s[0..al_wrap((n - 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
-        } else {
-            print_err(s)
-        }
+    } else if (al_at(s, -1) == 10) {
+        print_err((&s[0..al_wrap((n - 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
     } else {
-        xar_write_stdout(s)
+        print_err(s)
     }
 }
 
@@ -16007,7 +15999,32 @@ pub fn xar_st_wave2_typing(td: Val) -> Val {
     }
 }
 
-/// Dispatch one numbered self-test case (1..29) in an isolated temp directory for `--st-case` worker subprocesses.
+/// Sol-1 + Rev-H1: CLI compact stdout must preserve EOF-only `#!` (exact bytes 23 21) on pipe, file, compound redirect, unlinked fd (0 files created), and socketpair.
+// !caps: (!io !fs !exec !try)
+pub fn xar_st_sol_1_shebang_eof(td: Val) -> Val {
+    let self_r = xa_try((|| {
+    sys_readlink("/proc/self/exe")
+}));
+    let self_exe = (if (al_eq(al_at(self_r, 0), sym("ok")) && stringp(al_at(self_r, 1)) && ((al_at(self_r, 1)).len() > 0)) { al_at(self_r, 1) } else { head(sys_argv()) });
+    let f_sb = xar_path_join(td, "shebang.aln");
+    let f_out = xar_path_join(td, "out.bin");
+    let f_cmp = xar_path_join(td, "cmp.bin");
+    let u_dir = xar_path_join(td, "u");
+    let _w = write_file(f_sb, "#!");
+    let _mu = sys_mkdir(u_dir);
+    let r_pipe = sys_exec(vec![self_exe, "--lang", "compact", "--file", f_sb], "");
+    let r_file = sys_exec(vec!["/bin/sh", "-c", "\"$1\" --lang compact --file \"$2\" > \"$3\"", "_", self_exe, f_sb, f_out], "");
+    let file_bytes = (if (head(r_file) == 0) { read_file(f_out) } else { "" });
+    let r_cmp = sys_exec(vec!["/bin/sh", "-c", "(\"$1\" --lang compact --file \"$2\"; printf 'AFTER\\n') > \"$3\"", "_", self_exe, f_sb, f_cmp], "");
+    let cmp_bytes = (if (head(r_cmp) == 0) { read_file(f_cmp) } else { "" });
+    let r_unlk = sys_exec(vec!["/bin/sh", "-c", "exec 3<>\"$3/t\"; rm -f -- \"$3/t\"; \"$1\" --lang compact --file \"$2\" >&3 || exit 1; cat /proc/self/fd/3; exec 3>&-", "_", self_exe, f_sb, u_dir], "");
+    let u_entries = sys_readdir(u_dir);
+    let r_sock = sys_exec(vec!["/bin/sh", "-c", "if command -v python3 >/dev/null 2>&1; then python3 -c 'import socket,subprocess,sys; a,b=socket.socketpair(); subprocess.run([sys.argv[1],\"--lang\",\"compact\",\"--file\",sys.argv[2]],stdout=b,check=True); b.close(); data=a.recv(64); a.close(); sys.exit(0 if data==b\"#!\" else 1)' \"$1\" \"$2\"; else exit 0; fi", "_", self_exe, f_sb], "");
+    let ok = ((head(r_pipe) == 0) && ((head(tail(r_pipe)) == "#!") && ((head(r_file) == 0) && ((file_bytes == "#!") && ((head(r_cmp) == 0) && ((cmp_bytes == "#!AFTER\n") && ((head(r_unlk) == 0) && ((head(tail(r_unlk)) == "#!") && (u_entries.is_none() && (head(r_sock) == 0))))))))));
+    xar_st_report("sol-1-shebang-eof-stdout", ok, (if al_truthy(ok) { "compact CLI stdout preserves exact EOF-only #! bytes (23 21) on pipe, file, compound redirect, unlinked fd, and socketpair" } else { concat("pipe=", format_sexp(head(tail(r_pipe))), " file=", format_sexp(file_bytes), " cmp=", format_sexp(cmp_bytes), " unlk=", format_sexp(head(tail(r_unlk))), " u-ent=", format_sexp(u_entries), " sock-rc=", head(r_sock).to_string()) }))
+}
+
+/// Dispatch one numbered self-test case (1..30) in an isolated temp directory for `--st-case` worker subprocesses.
 // !caps: (!io !fs !exec !try)
 pub fn xar_st_run_one(idx: Val, td: Val) -> Val {
     match idx {
@@ -16097,6 +16114,9 @@ pub fn xar_st_run_one(idx: Val, td: Val) -> Val {
         }
         29 => {
             xar_st_wave2_typing(td)
+        }
+        30 => {
+            xar_st_sol_1_shebang_eof(td)
         }
         _ => {
             None
@@ -16236,11 +16256,11 @@ pub fn xar_run_self_test() -> Val {
         let t0 = sys_time_ns();
         let argv0 = head(sys_argv());
         let self_exe = (if (stringp(argv0) && (string_find(argv0, "/", 0) >= 0)) { argv0 } else { "/proc/self/exe" });
-        let order = vec![15, 6, 10, 12, 16, 21, 22, 28, 29, 3, 2, 20, 14, 8, 9, 4, 19, 1, 7, 13, 17, 18, 23, 24, 25, 26, 27, 5, 11];
+        let order = vec![15, 6, 10, 12, 16, 21, 22, 28, 29, 30, 3, 2, 20, 14, 8, 9, 4, 19, 1, 7, 13, 17, 18, 23, 24, 25, 26, 27, 5, 11];
         let pids = xar_st_spawn_workers(self_(), self_exe, td, 6, None);
         let (rem, pend, active) = xar_st_dispatch_init(pids, order, 0, HashMap::new());
         let rmap = xar_st_pool_loop(rem, pend, 6, HashMap::new(), active);
-        let (all_ok, nskip) = xar_st_collect(1, 29, td, rmap, true, 0);
+        let (all_ok, nskip) = xar_st_collect(1, 30, td, rmap, true, 0);
         let ms = xar_format_ms((sys_time_ns() - t0));
         print(concat("SUMMARY: ", (if al_truthy(all_ok) { "all checks PASS" } else { "FAIL present" }), "; SKIP=", nskip.to_string(), " optional-tool checks skipped (not counted as PASS)"));
         xar_rm_temp_dir(td);
@@ -16429,8 +16449,8 @@ pub fn xa_cli_main() -> Val {
             xar_err(concat("invalid --st-case index: ", sidx))
         } else {
             let idx = (sidx as i64);
-            if ((idx < 1) || (idx > 29)) {
-                xar_err(concat("invalid --st-case index (expected 1..29): ", sidx))
+            if ((idx < 1) || (idx > 30)) {
+                xar_err(concat("invalid --st-case index (expected 1..30): ", sidx))
             } else if al_truthy(xar_st_run_one(idx, nth(2, args))) {
                 0
             } else {
