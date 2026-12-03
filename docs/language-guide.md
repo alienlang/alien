@@ -248,6 +248,28 @@ Parameters and return types may also carry **inline refinements** `(x i64 (> x 0
 
 **Execution & checking tradeoff continuum**: Static type checking runs on every compilation by default, while `--no-typecheck` lets fast-iteration scripts opt out when needed (keeping runtime type guards intact); see [CLI & Tooling](cli-and-tooling.md#execution--checking-tradeoff-continuum) for execution modes (`alien-run`, `--eval-fast`, `--jit-aln`, `--fast`, `-O1`/`-O2`, `--no-typecheck`, `--check-contracts`, and `--verify`).
 
+### Reading Alien Types: TypeScript, Rust & Lean 4 Mental Translation
+
+If you are coming from TypeScript, Rust, or another mainstream typed language, Alien's type syntax follows one uniform rule: **generic type parameters attach directly to the declared name as `(Name tp1 tp2 ...)`**, while value parameters (for `def`/`def-`) or fields (for `struct`/`data`) come immediately after. In particular, `(def (swap a b) ((p (pair a b))) -> (pair b a) ...)` is **not** a two-argument untyped function: `(swap a b)` corresponds to `swap<A, B>`, and `((p (pair a b)))` is its single typed value parameter `(p: [A, B])`.
+
+Use this table as a mental translation (you can also run `build/alien --file app.aln --render ts` or `--render rust` on any Alien file to view it in familiar syntax live):
+
+| Alien Form | TypeScript Equivalent (`--render ts`) | Where Rust or Lean 4 Is More Expressive |
+|---|---|---|
+| `(vec T)`, `(list T)`, `(pvec T)` | `readonly T[]` | Rust distinguishes `Vec<T>` vs linked/persistent collections |
+| `(map K V)`, `(pair A B)` | `ReadonlyMap<K, V>`, `[A, B]` | Rust: `HashMap<K, V>`, `(A, B)` |
+| `(def (swap a b) ((p (pair a b))) -> (pair b a) ...)` | `function swap<A, B>(p: [A, B]): [B, A]` | Rust: `fn swap<A, B>(p: (A, B)) -> (B, A)` |
+| `(fn (A B) R)`, `(fn () R)` | `(a0: A, a1: B) => R`, `() => R` | Rust: `impl Fn(A, B) -> R` / `Box<dyn Fn(A, B) -> R>` |
+| `(type (Table v) (map str v))` | `type Table<V> = ReadonlyMap<string, V>` | Rust: `type Table<V> = HashMap<String, V>;` |
+| `(struct (Box a) (val a))` | `interface Box<A> { readonly val: A }` | Rust: `struct Box<A> { pub val: A }` |
+| `(data (Option a) (None) (Some (val a)))` | `type Option<A> = { tag: "None" } \| { tag: "Some"; val: A }` | **Rust** `enum Option<A> { None, Some(A) }` matches ADTs + guarded `match` directly |
+| `(newtype UserId i64)` | Structural TS has no native nominal primitive (needs a brand) | **Rust** tuple struct `struct UserId(i64);` (distinct type, unboxed 64-bit) |
+| `(!vec T)`, `(!map K V)` | No ownership types (`--render ts` emits `/** @unique ... */` + `readonly T[]`) | **Rust** move-only ownership: `fn bump(v: Vec<i64>) -> Vec<i64>` (vs `&Vec<i64>` for read-only borrows like `vec-get-or`) |
+| `(x i64 (> x 0)) -> (i64 (>= result 0))` | Runtime guards only (`if (!(x > 0)) throw ...`) | **Lean 4** (`--lean` / `--verify`) expresses statically proved refinements as propositions (`(_h_req : x > 0) ... result ≥ 0`) |
+| `(values i64 str)` | `[bigint, string]` | Rust: `(i64, String)` |
+
+Note that `alien-render --lang ts` maps Alien's arbitrary-precision integers (`i64`) to `bigint` and `f64` to `number`.
+
 ### Parameterized Built-In Containers
 
 Built-in containers support static type parameters:
@@ -270,9 +292,25 @@ Built-in containers support static type parameters:
     (vec-set v 0 (+ x 1))))
 ```
 
+TypeScript rendering (`--render ts`, with Rust move-ownership equivalent for `!vec`):
+
+```ts
+export function sumVec(v: readonly bigint[]): bigint {
+  return (al_vec_ref(v, 0n) + al_at(v, 1n));
+}
+
+/** @unique v: (!vec i64), -> (!vec i64) */
+// In Rust (which expresses affine ownership natively):
+//   pub fn bump_first(mut v: Vec<i64>) -> Vec<i64> { ... }
+export function bumpFirst(v: readonly bigint[]): readonly bigint[] {
+  const x = al_vec_get_or(v, 0n, 0n);
+  return vecSet(v, 0n, (x + 1n));
+}
+```
+
 ### Explicit Function-Level Type Parameters
 
-`def`, `def-`, `defun`, and `defun-local` accept explicit function-level type parameters by writing the header name as `(name tp1 tp2 ...)`:
+`def`, `def-`, `defun`, and `defun-local` accept explicit function-level type parameters by writing the header name as `(name tp1 tp2 ...)` (just like `name<Tp1, Tp2, ...>` in TypeScript or Rust, followed by the value parameter list):
 
 ```lisp
 (def (id a) ((x a)) -> a x)
@@ -281,6 +319,23 @@ Built-in containers support static type parameters:
   (cons (cdr p) (car p)))
 
 (def- (const-fn a b) ((x a) (y b)) -> a x)
+```
+
+TypeScript rendering (`--render ts`):
+
+```ts
+export function id<A>(x: A): A {
+  return x;
+}
+
+export function swap<A, B>(p: [A, B]): [B, A] {
+  return cons(tail(p), head(p));
+}
+
+// local (def-)
+function constFn<A, B>(x: A, y: B): A {
+  return x;
+}
 ```
 
 - **Strict function scoping**: Inside the function body, each declared type parameter behaves as a **rigid skolem** (for example, `(def (bad a b) ((x a)) -> b x)` is a compile error: `return expected b, got a`), and declared type parameters never leak into sibling definitions.
@@ -299,6 +354,18 @@ Function values can be annotated with explicit parameter and return types using 
   (g (f x)))
 ```
 
+TypeScript rendering (`--render ts`):
+
+```ts
+export function applyTwice<A>(f: ((a0: A) => A), x: A): A {
+  return f(f(x));
+}
+
+export function compose<A, B, C>(g: ((a0: B) => C), f: ((a0: A) => B), x: A): C {
+  return g(f(x));
+}
+```
+
 - **Checked call & value sites**: Checked across top-level function references (e.g., `add1`), fixed-arity builtins (e.g., `string-length`), lambdas (with bidirectional parameter type checking from the expected `(fn ...)` type), `funcall`, Lisp-1 local function calls `(f x)`, `pmap-vec`, `pmap`, and `pfold`.
 - **Gradual compatibility**: Bare `fn` remains gradually compatible with any `(fn (...) R)` type in both directions.
 
@@ -315,13 +382,26 @@ Function values can be annotated with explicit parameter and return types using 
 (struct Player (s Score))   ; still unboxed RAW_I64_STRUCT!
 ```
 
+TypeScript rendering (`--render ts`):
+
+```ts
+export type Score = bigint;
+export type Env = ReadonlyMap<string, bigint>;
+export type Table<V> = ReadonlyMap<string, V>;
+export type Predicate<A> = ((a0: A) => boolean);
+
+export interface Player {
+  readonly s: Score;
+}
+```
+
 - **Zero runtime cost & raw-struct preservation**: Aliases expand before `struct` and `data` lowering, so numeric aliases like `(type Score i64)` or `(type Coord f64)` preserve unboxed `RAW_I64_STRUCT` and `RAW_F64_STRUCT` storage.
 - **Static validation**: Expansion is capture-avoiding and statically rejects cyclic aliases, arity mismatches, and collisions with existing types or builtins.
 - **Modules & interfaces**: Type aliases can be defined in `(module ...)` blocks, listed in `(export ...)`, imported qualified or unqualified (e.g., `(mt/MTable mt/MScore)`), and serialized through `XIF1` interfaces.
 
 ### Immutable Records (`struct`)
 
-`(struct Name (field1 Type1) ...)` defines an immutable typed record, optionally parametric as `(struct (Box a) (val a))`.
+`(struct Name (field1 Type1) ...)` defines an immutable typed record, optionally parametric as `(struct (Box a) (val a))` (TypeScript: `export interface Point { readonly x: number; readonly y: number }` and `export interface Box<A> { readonly val: A }`).
 
 Defining `(struct Point (x f64) (y f64))` generates:
 
@@ -359,6 +439,29 @@ Defining `(struct Point (x f64) (y f64))` generates:
     ((Some (Err _msg)) 0)))
 ```
 
+TypeScript rendering (`--render ts`, using tagged unions) and Rust mental model (native `enum` + guarded `match`, plus Lean 4 for the `>= 0` refinement):
+
+```ts
+export type Option<A> = { tag: "None" } | { tag: "Some"; val: A };
+export type Result<Ok, Err> = { tag: "Ok"; val: Ok } | { tag: "Err"; msg: Err };
+```
+
+```rust
+// Rust expresses ADTs and `:when` guards directly (refinement `result >= 0` is verified in Lean 4):
+pub enum Option<A> { None, Some(A) }
+pub enum Result<Ok, Err> { Ok(Ok), Err(Err) }
+
+pub fn score_result(opt: Option<Result<i64, String>>) -> i64 {
+    match opt {
+        Option::None => 0,
+        Option::Some(Result::Ok(n)) if n > 10 => n * 2,
+        Option::Some(Result::Ok(n)) if n > 0 => n,
+        Option::Some(Result::Ok(_)) => 0,
+        Option::Some(Result::Err(_msg)) => 0,
+    }
+}
+```
+
 `match` supports:
 - **Deep nested patterns** over ADTs, `cons` pairs, `vec` structures, wildcard `_`, variable binders, and literals (including `f64` literals compared with `equal`).
 - **`:when` guards** for conditional arms (guarded arms do not satisfy exhaustiveness on their own, so a fallback arm is required).
@@ -376,6 +479,15 @@ Concrete (non-generic) `struct` and `data` declarations may hold instantiated ge
 (data MyData (Nums (xs (list i64))) EmptyData)
 ```
 
+TypeScript rendering (`--render ts`):
+
+```ts
+export interface MaybeId { readonly val: Option<bigint>; }
+export interface Scores  { readonly xs: readonly bigint[]; }
+export interface NamedFn { readonly f: ((a0: bigint) => bigint); }
+export type MyData = { tag: "Nums"; xs: readonly bigint[] } | { tag: "EmptyData" };
+```
+
 Field types are checked statically across constructors (`make-maybeid`, `Nums`), accessors (`scores-xs`, `namedfn-f`), functional `-with-` updaters (`maybeid-with-val`, `scores-with-xs`), and `match` destructuring.
 
 ### Nominal `newtype` & Generic `do-with` Macros
@@ -388,6 +500,13 @@ Field types are checked statically across constructors (`make-maybeid`, `Nums`),
   (newtype Price f64 amount)        ; unboxed RAW_F64_STRUCT; make-price / price-amount
   (newtype (Tagged a) a)            ; generic single-field struct
   (newtype Scores (vec i64))        ; nominal wrapper over parameterized container
+  ```
+  TypeScript is structurally typed (so nominal primitives need branded types), whereas Rust's tuple-struct newtype pattern matches Alien's nominal safety and unboxed storage directly:
+  ```rust
+  struct UserId(i64);              // distinct from i64; unboxed 64-bit
+  struct Price { amount: f64 }     // distinct from f64; unboxed 64-bit
+  struct Tagged<A>(A);
+  struct Scores(Vec<i64>);
   ```
   `newtype` provides full nominal type safety (a `UserId` cannot be passed where a plain `i64` is expected), preserves unboxed `RAW_I64_STRUCT`/`RAW_F64_STRUCT` layout for `i64`/`f64`, and rejects field name `p` (which would collide with the generated `<name>-p` predicate) as well as `_`. Because `(module ...)` declarations expand before user macros, write `(struct Name ((field BaseType)))` directly inside modules.
 - **Generic `do-with` notation**: Haskell-style `do`-notation parameterized by any binary bind function (`option-and-then`, `result-and-then`, or custom monads):
