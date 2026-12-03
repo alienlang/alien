@@ -101,13 +101,28 @@
        (cons ,ret-ty (cat ,pfx (cdr v0#) " " (cdr v1#) ")"))
        nil)))
 
+;; Type aliases for common Alien-to-Lean extractor container, result, and predicate shapes.
+(type xal-StrList (list str))
+(type xal-SymList (list sym))
+(type xal-StrMap (map str str))
+(type xal-StrSet (map str bool))
+(type xal-SymSet (map sym bool))
+(type xal-SymUSet (!map sym bool))
+(type xal-SymIntUMap (!map sym i64))
+(type xal-SymAnyUMap (!map sym any))
+(type xal-SymListUMap (!map sym (list sym)))
+(type xal-StrPair (pair str str))
+(type xal-ResPair (pair bool any))
+(type (xal-Res a) (pair bool a))
+(type (xal-Pred a) (fn (a) bool))
+
 ;; Discards an error message and returns the empty failure sentinel (nil . nil).
-(def xal-fail-cons (_msg) (cons nil nil))
+(def xal-fail-cons (_msg) -> (pair bool any) (cons nil nil))
 ;; Packs an extraction failure message into a 3-slot result vector for callers expecting a triple.
-(def xal-fail-vec3 (msg) (vec nil msg nil))
+(def xal-fail-vec3 ((msg str)) -> (vec any) (vec nil msg nil))
 
 ;; Writes a string to stdout, stripping a trailing newline because Alien's print appends one.
-(def xal-write-stdout (s) !io
+(def xal-write-stdout ((s str)) !io
   (let ((n (len s)))
     (cond
       ((fx= n 0) nil)
@@ -115,7 +130,7 @@
       (t (print s)))))
 
 ;; Writes diagnostics to stderr when /dev/stderr exists, falling back to stdout otherwise.
-(def xal-write-stderr (s) (!io !fs)
+(def xal-write-stderr ((s str)) (!io !fs)
   (let ((n (len s)))
     (cond
       ((fx= n 0) nil)
@@ -126,46 +141,63 @@
       (t (xal-write-stdout s)))))
 
 ;; Prints a prefixed alien-lean error diagnostic to stderr and returns the specified exit status.
-(def xal-err-code (msg code) (!io !fs)
+(def xal-err-code ((msg str) (code i64)) -> i64 (!io !fs)
   (progn
     (xal-write-stderr (cat "alien-lean: error: " msg "\n"))
     code))
 
 ;; Prints a prefixed alien-lean error diagnostic to stderr and returns exit code 1.
-(def xal-err (msg) (!io !fs)
+(def xal-err ((msg str)) -> i64 (!io !fs)
   (xal-err-code msg 1))
 
 ;; Returns the smaller of two fixnums.
-(def xal-min2 (a b)
+(def xal-min2 ((a i64) (b i64)) -> i64
   (if (fx< a b) a b))
 
 ;; Tail-recursively prepends a reversed list onto a tail list without stack growth.
-(def xal-rev-append (rxs tail)
+(def (xal-rev-append a) ((rxs (list a)) (tail (list a))) -> (list a)
   (if (null rxs)
     tail
     (xal-rev-append (cdr rxs) (cons (car rxs) tail))))
 
 ;; Concatenates two lists in linear time using tail-recursive reversal.
-(def xal-append-fast (a b)
-  (xal-rev-append (reverse a) b))
+(def (xal-append-fast a) ((xs (list a)) (ys (list a))) -> (list a)
+  (xal-rev-append (reverse xs) ys))
+
+;; Tail-recursively checks that every element of a list satisfies a predicate function.
+(def (xal-list-all-p a) ((pred (xal-Pred a)) (xs (list a))) -> bool
+  (cond
+    ((null xs) t)
+    ((pred (car xs)) (xal-list-all-p pred (cdr xs)))
+    (t nil)))
+
+;; Tail-recursively maps a function over a list into a reversed accumulator.
+(def (xal-list-map-rev a b) ((f (fn (a) b)) (xs (list a)) (acc (list b))) -> (list b)
+  (if (null xs)
+    (reverse acc)
+    (xal-list-map-rev f (cdr xs) (cons (f (car xs)) acc))))
+
+;; Maps a pure function over a list in linear time preserving element order.
+(def (xal-list-map a b) ((f (fn (a) b)) (xs (list a))) -> (list b)
+  (xal-list-map-rev f xs nil))
 
 ;; Tail-recursively counts elements of a proper list, returning -1 if an improper tail is encountered.
-(def xal-proper-list-len-loop (xs acc)
+(def xal-proper-list-len-loop ((xs any) (acc i64)) -> i64
   (cond
     ((null xs) acc)
     ((pairp xs) (xal-proper-list-len-loop (cdr xs) (fx+ acc 1)))
     (t -1)))
 
 ;; Returns the length of a proper list, or -1 for dotted/non-list values.
-(def xal-proper-list-len (xs)
+(def xal-proper-list-len ((xs any)) -> i64
   (xal-proper-list-len-loop xs 0))
 
 ;; Tests whether a value is a nil-terminated proper list.
-(def xal-proper-list-p (xs)
+(def xal-proper-list-p ((xs any)) -> bool
   (fx>= (xal-proper-list-len xs) 0))
 
 ;; Validates that a value is a proper list whose elements are all symbols (e.g. law binder lists).
-(def xal-all-symbols-p (xs)
+(def xal-all-symbols-p ((xs any)) -> bool
   (cond
     ((null xs) t)
     ((and (pairp xs) (symbolp (car xs))) (xal-all-symbols-p (cdr xs)))
@@ -195,20 +227,20 @@
     (cat (str whole) "." (str frac))))
 
 ;; Checks via sys-stat that a path exists and is not a directory.
-(def xal-regular-file-p (path) !fs-ro
+(def xal-regular-file-p ((path str)) -> bool !fs-ro
   (let ((st (sys-stat path)))
     (and (not (null st))
          (not (nth 3 st)))))
 
 ;; Checks that a path is a regular file with any POSIX execute permission bit (0o111) set.
-(def xal-executable-p (path) !fs-ro
+(def xal-executable-p ((path str)) -> bool !fs-ro
   (let ((st (sys-stat path)))
     (and (not (null st))
          (not (nth 3 st))
          (not (fx= (fxand (nth 2 st) 73) 0)))))
 
 ;; Scans backwards to strip trailing ASCII space, tab, CR, and LF bytes from a string.
-(def xal-trim-ws-right (s i)
+(def xal-trim-ws-right ((s str) (i i64)) -> str
   (if (fx<= i 0)
     ""
     (let ((c (at s (fx- i 1))))
@@ -217,18 +249,18 @@
         (sub s 0 i)))))
 
 ;; Trims trailing ASCII whitespace from a string.
-(def xal-trim-right (s)
+(def xal-trim-right ((s str)) -> str
   (xal-trim-ws-right s (len s)))
 
 ;; Tail-recursively counts newline bytes in a string using fast byte-search scans.
-(def xal-count-lines-loop (s i n acc)
+(def xal-count-lines-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
   (let ((hit (bytes-find-byte s i 10)))
     (if (fx< hit 0)
       acc
       (xal-count-lines-loop s (fx+ hit 1) n (fx+ acc 1)))))
 
 ;; Counts display lines in emitted Lean source, counting a non-newline-terminated final line.
-(def xal-count-lines (s)
+(def xal-count-lines ((s str)) -> i64
   (let ((n (len s)))
     (if (fx= n 0)
       0
@@ -236,7 +268,7 @@
         (if (fx= (at s (fx- n 1)) 10) nls (fx+ nls 1))))))
 
 ;; Verifies byte-for-byte equality of a needle against a haystack starting at a given offset.
-(def xal-match-at-loop (hay pos needle j nlen)
+(def xal-match-at-loop ((hay str) (pos i64) (needle str) (j i64) (nlen i64)) -> bool
   (cond
     ((fx>= j nlen) t)
     ((fx= (at hay (fx+ pos j)) (at needle j))
@@ -244,7 +276,7 @@
     (t nil)))
 
 ;; Scans haystack positions up to maxpos looking for a literal substring match.
-(def xal-str-contains-loop (hay pos maxpos needle nlen b0)
+(def xal-str-contains-loop ((hay str) (pos i64) (maxpos i64) (needle str) (nlen i64) (b0 i64)) -> bool
   (if (fx> pos maxpos)
     nil
     (let ((hit (bytes-find-byte hay pos b0)))
@@ -254,7 +286,7 @@
         (t (xal-str-contains-loop hay (fx+ hit 1) maxpos needle nlen b0))))))
 
 ;; Reports whether a string contains a literal substring without regex overhead.
-(def xal-str-contains-p (hay needle)
+(def xal-str-contains-p ((hay str) (needle str)) -> bool
   (let ((hlen (len hay))
         (nlen (len needle)))
     (cond
@@ -263,7 +295,7 @@
       (t (xal-str-contains-loop hay 0 (fx- hlen nlen) needle nlen (at needle 0))))))
 
 ;; Reports whether a string starts with a given literal byte prefix.
-(def xal-str-starts-with-p (s pfx)
+(def xal-str-starts-with-p ((s str) (pfx str)) -> bool
   (let ((slen (len s))
         (plen (len pfx)))
     (if (fx< slen plen)
@@ -271,26 +303,26 @@
       (xal-match-at-loop s 0 pfx 0 plen))))
 
 ;; Tail-recursively interleaves separator strings into an accumulator for linear-time joining.
-(def xal-join-loop (items sep first acc)
+(def xal-join-loop ((items xal-StrList) (sep str) (first bool) (acc xal-StrList)) -> str
   (if (null items)
     (bytes-concat (reverse acc))
     (let ((acc1 (if first acc (cons sep acc))))
       (xal-join-loop (cdr items) sep nil (cons (car items) acc1)))))
 
 ;; Joins a list of strings with a separator string using a single final bytes-concat.
-(def xal-join (items sep)
+(def xal-join ((items xal-StrList) (sep str)) -> str
   (if (null items)
     ""
     (xal-join-loop items sep t nil)))
 
 ;; Walks a vector backwards to construct its element list in original order.
-(def xal-vec-to-list-loop (v i acc)
+(def (xal-vec-to-list-loop a) ((v (vec a)) (i i64) (acc (list a))) -> (list a)
   (if (fx< i 0)
     acc
     (xal-vec-to-list-loop v (fx- i 1) (cons (at v i) acc))))
 
 ;; Converts a vector into a proper list for uniform AST traversal.
-(def xal-vec-to-list (v)
+(def (xal-vec-to-list a) ((v (vec a))) -> (list a)
   (xal-vec-to-list-loop v (fx- (len v) 1) nil))
 
 ;;; ============================================================================
@@ -300,12 +332,12 @@
 ;; Source reader.  The extractor MUST read a program exactly as the compiler does, so it uses the builtin `parse-lisp`
 ;; (the compiler's own reader: `|...|` escaped symbols, string escapes, `#(..)`, quote/quasiquote chains, dotted tails,
 ;; ASCII case folding of symbols) instead of a private re-implementation; a re-implementation drifted (it did not know
-;; `|"|`, so `(quote |"|)` read as two atoms and a one-argument `eq` was extracted).  A reader error raises (see xal-parse-lisp-guarded).
+;; `|"|`, so `(quote |"|)` read as two atoms and a one-argument `eq` was extracted).  Guarded parsing uses pure `try-parse-lisp`.
 ;; f64 values have no faithful Lean model (a Lean Float is not the runtime's IEEE double under every operation and the
 ;; printed form is only opaque), so a float literal anywhere in a program -- code or quoted data -- is rejected here
 ;; rather than modelled as exact.  (`|1.5|` is a symbol, not a float literal, and is accepted.)
 ;; Checks that every byte in a string slice is an ASCII decimal digit.
-(def xal-all-digits (s idx n)
+(def xal-all-digits ((s str) (idx i64) (n i64)) -> bool
   (if (fx>= idx n)
     t
     (let ((cc (at s idx)))
@@ -314,7 +346,7 @@
         (xal-all-digits s (fx+ idx 1) n)))))
 
 ;; Recognizes signed or unsigned base-10 integer spellings to distinguish exact ints from floats.
-(def xal-is-int-str (s)
+(def xal-is-int-str ((s str)) -> bool
   (let ((n (len s)))
     (if (fx= n 0)
       nil
@@ -324,7 +356,7 @@
           (xal-all-digits s 0 n))))))
 
 ;; Iteratively walks parsed S-expressions and vectors to detect any unmodelled f64 literal.
-(def xal-has-f64-p (stk)
+(def xal-has-f64-p ((stk (list any))) -> bool
   (if (null stk)
     nil
     (let ((x (car stk))
@@ -336,19 +368,20 @@
         (t (xal-has-f64-p rest))))))
 
 ;; Parses Alien source via the compiler's own parse-lisp reader and fails closed on any f64 literal.
-(def xal-parse-lisp (src)
+(def xal-parse-lisp ((src str)) -> xal-ResPair
   (let ((forms (parse-lisp src)))
     (if (xal-has-f64-p (list forms))
       (cons nil "float literal is not modelled by the Lean extractor (f64 values are unmodelled; extraction fails closed)")
       (cons t forms))))
 
-;; parse-lisp RAISES on malformed source (unbalanced parens, unterminated string or |symbol|, ...).  xa-try cannot nest
-;; (the self-test already runs under one), so only the single top-level extraction entry catches it.
-(def xal-parse-lisp-guarded (src) !try
-  (let ((r (xa-try (lambda () (xal-parse-lisp src)))))
-    (if (eq (at r 0) 'ok)
-      (at r 1)
-      (cons nil (cat "parse error: " (str (at r 1)))))))
+;; Parses Alien source with pure `try-parse-lisp`, returning `(t . forms)` or `(nil . msg)` without `!try`.
+(def xal-parse-lisp-guarded ((src str)) -> xal-ResPair
+  (let ((r (try-parse-lisp src)))
+    (cond
+      ((not (eq (at r 0) 'ok)) (cons nil (cat "parse error: " (str (at r 1)))))
+      ((xal-has-f64-p (list (at r 1)))
+       (cons nil "float literal is not modelled by the Lean extractor (f64 values are unmodelled; extraction fails closed)"))
+      (t (cons t (at r 1))))))
 
 ;;; ============================================================================
 ;;; Section 3: Static Purity Verifier (Refuses defvar / setq Everywhere)
@@ -458,7 +491,7 @@
     (else nil)))
 
 ;; Formats a compiler-compatible arity mismatch diagnostic from a builtin's (min . max) range.
-(def xal-arity-error-text (name rng argc)
+(def xal-arity-error-text ((name str) (rng (pair i64 i64)) (argc i64)) -> str
   (cat "Arity mismatch: " name " expects "
        (cond
          ((fx= (car rng) (cdr rng))
@@ -573,13 +606,13 @@
          nil)))))
 
 ;; Records a bindable symbol in the lexical-scope map while ignoring nil and t constants.
-(def xal-pure-add-sym (s bnd)
+(def xal-pure-add-sym ((s any) (bnd xal-SymSet)) -> xal-SymSet
   (if (and (symbolp s) (not (null s)) (not (eq s t)))
     (put bnd s t)
     bnd))
 
 ;; Inserts a list of parameter or binder symbols into the purity checker's lexical environment.
-(def xal-pure-add-syms (syms bnd)
+(def xal-pure-add-syms ((syms (list any)) (bnd xal-SymSet)) -> xal-SymSet
   (if (null syms)
     bnd
     (xal-pure-add-syms (cdr syms) (xal-pure-add-sym (car syms) bnd))))
@@ -910,21 +943,18 @@
 
 ;; Field guards of a constructor: raw (all-i64) structs accept the full 64-bit range, every other typed i64 field the 61-bit range.
 ;; Detects all-i64 ('raw') structs whose fields allow full signed 64-bit integers instead of 61-bit fixnums.
-(def xal-all-i64-types-p (ftypes)
-  (cond
-    ((null ftypes) t)
-    ((xal-i64-type-p (car ftypes)) (xal-all-i64-types-p (cdr ftypes)))
-    (t nil)))
+(def xal-all-i64-types-p ((ftypes (list any))) -> bool
+  (xal-list-all-p (lambda (ty) (xal-i64-type-p ty)) ftypes))
 
 ;; Builds `aIn61` or `aIn64` guard predicates for all i64-typed fields of a struct or data constructor.
-(def xal-field-conds (ftypes names guard-fn acc)
+(def xal-field-conds ((ftypes (list any)) (names xal-StrList) (guard-fn str) (acc xal-StrList)) -> xal-StrList
   (if (or (null names) (not (pairp ftypes)))
     (reverse acc)
     (xal-field-conds (cdr ftypes) (cdr names) guard-fn
       (if (xal-i64-type-p (car ftypes)) (cons (cat guard-fn " " (car names)) acc) acc))))
 
 ;; data-constructor application: bind the already-emitted arguments so the guard and the value share one evaluation.
-(def xal-data-ctor-wrap (tag ftypes es)
+(def xal-data-ctor-wrap ((tag str) (ftypes (list any)) (es xal-StrList)) -> str
   (let* ((names (xal-data-ctor-names (xal-proper-list-len es) 1 nil))
          (conds (xal-field-conds ftypes names "aIn61" nil))
          (elems (cons (cat "AVal.err " (xal-lean-str tag)) names))
@@ -933,13 +963,13 @@
     (cat "(" (xal-data-ctor-lets names es) inner ")")))
 
 ;; Generates temporary Lean let-binder names (__xg1, __xg2, ...) to evaluate constructor args once.
-(def xal-data-ctor-names (n i acc)
+(def xal-data-ctor-names ((n i64) (i i64) (acc xal-StrList)) -> xal-StrList
   (if (fx> i n)
     (reverse acc)
     (xal-data-ctor-names n (fx+ i 1) (cons (cat "__xg" (str i)) acc))))
 
 ;; Formats chained Lean `let __xgN := expr;` bindings preceding a guarded data constructor vector.
-(def xal-data-ctor-lets (names es)
+(def xal-data-ctor-lets ((names xal-StrList) (es xal-StrList)) -> str
   (if (null names)
     ""
     (cat "let " (car names) " := " (car es) "; " (xal-data-ctor-lets (cdr names) (cdr es)))))
@@ -1085,7 +1115,7 @@
                (xal-type-expr-list-p (car args) tmap nil)
                (xal-type-expr-p-with (cadr args) tmap nil t)))
          (t
-          (let ((nt (if (and (not (null tmap)) (has tmap hd)) (get tmap hd) 0)))
+          (let ((nt (if (null tmap) 0 (get-or tmap hd 0))))
             (and (fx> nt 0) (fx= n nt) (xal-type-expr-list-p args tmap nil)))))))
     (t nil)))
 
@@ -1167,7 +1197,7 @@
                 (cons t0 p0)
                 (cons rawret nil)))
              (t
-              (let ((nt (if (and (not (null tmap)) (has tmap t0)) (get tmap t0) 0)))
+              (let ((nt (if (null tmap) 0 (get-or tmap t0 0))))
                 (cond
                   ((fx> nt 0)
                    (cond
@@ -1359,7 +1389,7 @@
     (t nil)))
 
 ;; Pre-scans top-level struct/data forms to map each user type name to its generic arity.
-(def xal-collect-type-names-loop (forms (tmap !map)) -> !map
+(def xal-collect-type-names-loop ((forms (list any)) (tmap xal-SymIntUMap)) -> xal-SymIntUMap
   (if (null forms)
     tmap
     (let ((f (car forms)))
@@ -1450,13 +1480,13 @@
     nil))
 
 ;; Finds the index of the final `/` byte in a module-qualified identifier string.
-(def xal-last-slash-loop (s i last)
+(def xal-last-slash-loop ((s str) (i i64) (last i64)) -> i64
   (if (fx>= i (len s))
     last
     (xal-last-slash-loop s (fx+ i 1) (if (fx= (at s i) 47) i last))))
 
 ;; Splits 'mod/name -> (cons "mod/" "name"), 'name -> (cons "" "name")
-(def xal-mod-split-prefix (sym)
+(def xal-mod-split-prefix ((sym any)) -> xal-StrPair
   (let* ((s (str sym))
          (sl (xal-last-slash-loop s 0 -1)))
     (if (fx< sl 0)
@@ -1464,7 +1494,7 @@
       (cons (sub s 0 (fx+ sl 1)) (sub s (fx+ sl 1) (len s))))))
 
 ;; Interns a freshly sliced copy of a string as a permanent symbol safe across arena lifetimes.
-(def xal-sym-perm (s)
+(def xal-sym-perm ((s str)) -> sym
   (sym (slice s 0 (len s))))
 
 ;; Synthesizes the module-preserving constructor symbol `mod/make-Name` for a struct.
@@ -1531,7 +1561,7 @@
          (xal-collect-allowed-ops-loop (cdr forms) tmap allowed effects (cons (vec 'other f nil) parsed)))))))
 
 ;; Populate the ADT variant-constructor map from already-parsed `'data` entries so purity checks recognize constructors without re-parsing.
-(def xal-collect-vmap-from-parsed (parsed (acc !map)) -> !map
+(def xal-collect-vmap-from-parsed ((parsed (list any)) (acc xal-SymAnyUMap)) -> xal-SymAnyUMap
   (if (null parsed)
     acc
     (let ((it (car parsed)))
@@ -2078,7 +2108,7 @@
 ;;; ============================================================================
 
 ;; Inserts each variant of a `data` declaration into the extractor's variant metadata map.
-(def xal-reg-variants-loop (tname vs tparams (vmap !map)) -> !map
+(def xal-reg-variants-loop ((tname sym) (vs (list any)) (tparams xal-SymList) (vmap xal-SymAnyUMap)) -> xal-SymAnyUMap
   (if (null vs)
     vmap
     (let* ((v (car vs))
@@ -2089,20 +2119,20 @@
         (put vmap vname (vec tname vname fields ftypes tparams))))))
 
 ;; Registers typed struct field getters and functional updaters in the struct-op dispatch table.
-(def xal-reg-struct-ops-fields (sn fields ftypes tparams (sop-map !map)) -> !map
+(def xal-reg-struct-ops-fields ((sn sym) (fields xal-SymList) (ftypes (list any)) (tparams xal-SymList) (sop-map xal-SymAnyUMap)) -> xal-SymAnyUMap
   (if (null fields)
     sop-map
     (let* ((fn (car fields))
-           (ft (if (pairp ftypes) (car ftypes) nil))
+           (ft (list-head-or ftypes nil))
            (gsym (xal-struct-op-sym-get sn fn))
            (ssym (xal-struct-op-sym-set sn fn))
-           ((m1 !map) (put sop-map gsym (vec 'get sn fn ft tparams)))
-           ((m2 !map) (put m1 ssym (vec 'set sn fn ft tparams))))
+           ((m1 xal-SymAnyUMap) (put sop-map gsym (vec 'get sn fn ft tparams)))
+           ((m2 xal-SymAnyUMap) (put m1 ssym (vec 'set sn fn ft tparams))))
       (xal-reg-struct-ops-fields sn (cdr fields)
         (if (pairp ftypes) (cdr ftypes) nil) tparams m2))))
 
 ;; Registers constructor and field ops for typed structs so the typed Lean emitter can lower them directly.
-(def xal-reg-struct-ops (srec (sop-map !map)) -> !map
+(def xal-reg-struct-ops ((srec (vec any)) (sop-map xal-SymAnyUMap)) -> xal-SymAnyUMap
   (if (null (at srec 3))
     sop-map
     (let* ((sn (at srec 0))
@@ -2110,11 +2140,11 @@
            (ftypes (at srec 2))
            (tparams (at srec 4))
            (mksym (xal-struct-op-sym-make sn))
-           ((m1 !map) (put sop-map mksym (vec 'make sn fields ftypes tparams))))
+           ((m1 xal-SymAnyUMap) (put sop-map mksym (vec 'make sn fields ftypes tparams))))
       (xal-reg-struct-ops-fields sn fields ftypes tparams m1))))
 
 ;; Partition pre-parsed top-level records into pure defuns, type declarations, laws, and other expressions while indexing def/struct/data/variant/struct-op maps.
-(def xal-collect-parsed-loop (parsed defuns tdecls laws top-other (def-map !map) (struct-map !map) (data-map !map) (variant-map !map) (sop-map !map))
+(def xal-collect-parsed-loop ((parsed (list any)) (defuns (list any)) (tdecls (list any)) (laws (list any)) (top-other (list any)) (def-map xal-SymAnyUMap) (struct-map xal-SymAnyUMap) (data-map xal-SymAnyUMap) (variant-map xal-SymAnyUMap) (sop-map xal-SymAnyUMap))
   (if (null parsed)
     (values (reverse defuns) (reverse tdecls) (reverse laws) def-map
             (vec struct-map data-map variant-map sop-map) (reverse top-other))
@@ -2162,7 +2192,7 @@
                                   def-map struct-map data-map variant-map sop-map))))))
 
 ;; Prepends an element to a small list only if it is not already present.
-(def xal-add-uniq (x xs)
+(def (xal-add-uniq a) ((x a) (xs (list a))) -> (list a)
   (if (member x xs) xs (cons x xs)))
 
 ;; Walks an expression worklist to collect all distinct user-defined functions called in a body.
@@ -2207,7 +2237,7 @@
                  (xal-collect-calls-loop rem def-map acc1))))))))))
 
 ;; Omit functions without callees so the SCC pass can skip terminal edges.
-(def xal-build-callgraph-loop (defuns def-map (cg !map)) -> !map
+(def xal-build-callgraph-loop ((defuns (list any)) def-map (cg xal-SymListUMap)) -> xal-SymListUMap
   (if (null defuns)
     cg
     (let* ((d (car defuns))
@@ -2300,8 +2330,8 @@
 (def xal-find-cycles (defuns cg)
   (xal-find-cycles-loop defuns cg (map) (map)))
 
-;; Reports whether any symbol in a list is present as a key in a map.
-(def xal-any-in-map-p (xs m)
+;; Reports whether any key in a list is present in a map.
+(def (xal-any-in-map-p k v) ((xs (list k)) (m (map k v))) -> bool
   (cond
     ((null xs) nil)
     ((has m (car xs)) t)
@@ -2361,7 +2391,7 @@
 
 ;; Topological sort for acyclic subsets of defuns
 ;; Checks whether all tracked dependencies of a function or type have already been emitted.
-(def xal-deps-ready-p (deps allowed emitted)
+(def (xal-deps-ready-p k v) ((deps (list k)) (allowed (map k v)) (emitted (map k v))) -> bool
   (if (null deps)
     t
     (let ((d (car deps)))
@@ -2396,7 +2426,7 @@
               (xal-topo-sort-loop (cdr pick) allowed (put emitted nm t) cg (cons d acc)))))))))
 
 ;; Indexes the names of a defun subset into a fast membership map for topological sorting.
-(def xal-build-allowed-map (defuns (m !map)) -> !map
+(def xal-build-allowed-map ((defuns (list any)) (m xal-SymUSet)) -> xal-SymUSet
   (if (null defuns)
     m
     (xal-build-allowed-map (cdr defuns) (put m (at (car defuns) 0) t))))
@@ -2437,7 +2467,7 @@
   (at (cdr td) 0))
 
 ;; Maps every declared struct/data type name to t for type-dependency resolution.
-(def xal-build-tdecl-name-map (tdecls (m !map)) -> !map
+(def xal-build-tdecl-name-map ((tdecls (list any)) (m xal-SymUSet)) -> xal-SymUSet
   (if (null tdecls)
     m
     (xal-build-tdecl-name-map (cdr tdecls) (put m (xal-tdecl-name (car tdecls)) t))))
@@ -2468,7 +2498,7 @@
       (xal-collect-tylist-deps (at (car vs) 2) self-name tmap acc))))
 
 ;; Constructs the dependency graph among user-declared struct and data types for emission ordering.
-(def xal-build-tdecl-deps (tdecls tmap (depmap !map)) -> !map
+(def xal-build-tdecl-deps ((tdecls (list any)) (tmap xal-SymSet) (depmap xal-SymListUMap)) -> xal-SymListUMap
   (if (null tdecls)
     depmap
     (let* ((td (car tdecls))
@@ -4751,11 +4781,11 @@
     (t t)))
 
 ;; Formats parameter types into arrow-separated segments for Lean `/-- Alien type: ... -/` doc comments.
-(def xal-fmt-doc-params-loop (params ptypes tpset smap dmap acc)
+(def xal-fmt-doc-params-loop ((params xal-SymList) (ptypes (list any)) tpset smap dmap (acc xal-StrList)) -> xal-StrList
   (if (null params)
     (reverse acc)
     (let* ((pn (xal-lean-ident (car params)))
-           (pt (if (pairp ptypes) (car ptypes) nil))
+           (pt (list-head-or ptypes nil))
            (pt-str (xal-type-to-lean-inner pt tpset smap dmap t))
            (seg (cat "(" pn " : " pt-str ") -> ")))
       (xal-fmt-doc-params-loop (cdr params) (if (pairp ptypes) (cdr ptypes) nil) tpset smap dmap (cons seg acc)))))
@@ -4788,20 +4818,18 @@
       (cons (cat " " (xal-lean-ident (car tps))) acc))))
 
 ;; Emits Lean `structure` field declarations (`field : LeanType`) for a typed `defstruct`.
-(def xal-struct-field-lines (fields ftypes tpset smap dmap acc)
+(def xal-struct-field-lines ((fields xal-SymList) (ftypes (list any)) tpset smap dmap (acc xal-StrList)) -> str
   (if (null fields)
     (bytes-concat (reverse acc))
     (let* ((fn (xal-lean-ident (car fields)))
-           (ft (if (pairp ftypes) (car ftypes) nil))
+           (ft (list-head-or ftypes nil))
            (lt (xal-type-to-lean-inner ft tpset smap dmap t))
            (ln (cat "  " fn " : " lt "\n")))
       (xal-struct-field-lines (cdr fields) (if (pairp ftypes) (cdr ftypes) nil) tpset smap dmap (cons ln acc)))))
 
 ;; Encodes struct field names as Lean parameter variables for the `AVal` vector constructor.
-(def xal-struct-mk-elems (fields acc)
-  (if (null fields)
-    (reverse acc)
-    (xal-struct-mk-elems (cdr fields) (cons (xal-lean-var (car fields)) acc))))
+(def xal-struct-mk-elems ((fields xal-SymList) (acc xal-StrList)) -> xal-StrList
+  (xal-rev-append acc (xal-list-map (lambda (f) (xal-lean-var f)) fields)))
 
 ;; Emits `AVal` struct getter (`aVecRef`) and i64-range-guarded functional updater (`aVecSet`) definitions.
 (def xal-struct-acc-fns (sn tag fields ftypes gfn idx acc)
@@ -4818,7 +4846,7 @@
       (xal-struct-acc-fns sn tag (cdr fields) (if (pairp ftypes) (cdr ftypes) nil) gfn (fx+ idx 1) (cons udef (cons adef acc))))))
 
 ;; Builds a list of `_` wildcard patterns matching the field arity of a struct type predicate.
-(def xal-struct-wilds (n acc)
+(def xal-struct-wilds ((n i64) (acc xal-StrList)) -> xal-StrList
   (if (fx<= n 0)
     acc
     (xal-struct-wilds (fx- n 1) (cons "_" acc))))
@@ -4861,11 +4889,11 @@
     (cat sdef mk-def p-def fdefs "\n")))
 
 ;; Formats an ADT variant's fields as Lean `(field : Type)` inductive constructor parameters.
-(def xal-data-ctor-params (fields ftypes tpset smap dmap acc)
+(def xal-data-ctor-params ((fields xal-SymList) (ftypes (list any)) tpset smap dmap (acc xal-StrList)) -> xal-StrList
   (if (null fields)
     (reverse acc)
     (let* ((fn (xal-lean-ident (car fields)))
-           (ft (if (pairp ftypes) (car ftypes) nil))
+           (ft (list-head-or ftypes nil))
            (lt (xal-type-to-lean-inner ft tpset smap dmap t))
            (seg (cat "(" fn " : " lt ")")))
       (xal-data-ctor-params (cdr fields) (if (pairp ftypes) (cdr ftypes) nil) tpset smap dmap (cons seg acc)))))
@@ -4922,32 +4950,30 @@
 
 ;; Non-zero divisor tracking inside vt (integer keys 0=nz-int, 1=nz-fx, disjoint from symbol keys)
 ;; Retrieves the map of symbols proven nonzero (either unbounded int or mod-2^61 fixnum) from the value-typing env.
-(def xal-vt-get-nz-map (vt is-fx)
-  (let ((m (get vt (if is-fx 1 0))))
-    (if (null m) (map) m)))
+(def xal-vt-get-nz-map ((vt (map any any)) (is-fx bool)) -> (map any any)
+  (get-or vt (if is-fx 1 0) (map)))
 
 ;; Tests whether a variable symbol is statically known to be nonzero in the current branch.
-(def xal-vt-is-nz-p (vt sym is-fx)
+(def xal-vt-is-nz-p ((vt (map any any)) (sym any) (is-fx bool)) -> bool
   (and (symbolp sym)
        (has (xal-vt-get-nz-map vt is-fx) sym)))
 
 ;; Records that a variable symbol is proven nonzero under the current branch condition.
-(def xal-vt-mark-nz (vt sym is-fx)
+(def xal-vt-mark-nz ((vt (map any any)) (sym any) (is-fx bool)) -> (map any any)
   (let ((k (if is-fx 1 0)))
     (put vt k (put (xal-vt-get-nz-map vt is-fx) sym t))))
 
 ;; Retrieves the map of variables proven to lie inside the 61-bit signed fixnum range from `vt`.
-(def xal-vt-get-fix-map (vt)
-  (let ((m (get vt 2)))
-    (if (null m) (map) m)))
+(def xal-vt-get-fix-map ((vt (map any any))) -> (map any any)
+  (get-or vt 2 (map)))
 
 ;; Tests whether a variable is statically known to be a valid 61-bit fixnum.
-(def xal-vt-is-fix-p (vt sym)
+(def xal-vt-is-fix-p ((vt (map any any)) (sym any)) -> bool
   (and (symbolp sym)
        (has (xal-vt-get-fix-map vt) sym)))
 
 ;; Records that a variable is proven to be within the 61-bit signed fixnum range.
-(def xal-vt-mark-fix (vt sym)
+(def xal-vt-mark-fix ((vt (map any any)) (sym any)) -> (map any any)
   (put vt 2 (put (xal-vt-get-fix-map vt) sym t)))
 
 ;; Vector bounds & integer interval tracking inside vt (integer keys:
@@ -4968,9 +4994,8 @@
 (def xal-i32-max-val () 2147483647)
 
 ;; Fetches a keyed sub-map from the `vt` refinement environment, defaulting to an empty map.
-(def xal-vt-get-map-k (vt k)
-  (let ((m (get vt k)))
-    (if (null m) (map) m)))
+(def xal-vt-get-map-k ((vt (map any any)) (k i64)) -> (map any any)
+  (get-or vt k (map)))
 
 ;; Fetches a keyed association list (e.g. `<`/`<=` length relations) from the `vt` refinement environment.
 (def xal-vt-get-list-k (vt k)
@@ -9095,11 +9120,11 @@
 
 ;; Soundness audit for i64-vec-make / i64-vec-ref / i64-vec-set across BOTH typed & untyped defs
 ;; Seeds `vt` with known parameter types and 61-bit fixnum facts for the standalone typed-vector safety audit.
-(def xal-bind-i64-params-only (params ptypes vt smap dmap allow-big)
+(def xal-bind-i64-params-only ((params xal-SymList) (ptypes (list any)) (vt (map any any)) smap dmap (allow-big bool)) -> (map any any)
   (if (null params)
     vt
     (let* ((p (car params))
-           (pt (if (pairp ptypes) (car ptypes) nil))
+           (pt (list-head-or ptypes nil))
            (k (if (null pt) nil (xal-type-kind pt smap dmap)))
            (vt0 (if (null k) vt (put vt p k)))
            (vt1 (if (and (eq k 'int) (null allow-big))
@@ -11159,12 +11184,8 @@
           nil)))))
 
 ;; Verifies that every invalid-literal snippet (such as f64 floats) fails closed in `xal-parse-lisp`.
-(def xal-st-all-parse-fail-p (srcs)
-  (cond
-    ((null srcs) t)
-    ((null (car (xal-parse-lisp (car srcs))))
-     (xal-st-all-parse-fail-p (cdr srcs)))
-    (t nil)))
+(def xal-st-all-parse-fail-p ((srcs xal-StrList)) -> bool
+  (xal-list-all-p (lambda (s) (null (car (xal-parse-lisp s)))) srcs))
 
 ;; Self-test verifying rejection of impure ops, malformed bindings, builtin shadowing, arity errors, and f64 literals.
 (def xal-st-purity-reject () !io
@@ -12736,13 +12757,12 @@
   (list "1.5" "-0.0" "'(a 1e5)" "#(1 2.5e3)" "(f (list 2E-3 +1.25 1.0e+22))" "'(a . 1.5)"))
 
 ;; Verifies `xal-parse-lisp` returns ASTs `equal` to the compiler's builtin `parse-lisp` on every corpus snippet.
-(def xal-st-reader-all-agree-p (srcs)
-  (if (null srcs)
-    t
-    (let ((r (xal-parse-lisp (car srcs))))
-      (if (and (car r) (equal (cdr r) (parse-lisp (car srcs))))
-        (xal-st-reader-all-agree-p (cdr srcs))
-        nil))))
+(def xal-st-reader-all-agree-p ((srcs xal-StrList)) -> bool
+  (xal-list-all-p
+    (lambda (s)
+      (let ((r (xal-parse-lisp s)))
+        (and (car r) (equal (cdr r) (parse-lisp s)))))
+    srcs))
 
 ;; Offline self-test verifying reader parity with `parse-lisp`, bar-escaped symbol extraction, and f64 literal rejection.
 (def xal-st-reader-parity () !io
@@ -13378,10 +13398,10 @@
     (and (xal-st-callgraph-cycles) k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15)))
 
 ;; Resolves Lean, selects serial or parallel self-test execution, and prints the summary banner with elapsed time.
-(def xal-run-self-test-in (opts tmp-dir) (!io !fs !exec !actors !try)
+(def xal-run-self-test-in ((opts (map str any)) (tmp-dir str)) -> i64 (!io !fs !exec !actors !try)
   (let* ((t0 (sys-time-ns))
-         (lean-bin (xal-resolve-lean (get opts "lean")))
-         (njobs (or (get opts "jobs") 6))
+         (lean-bin (xal-resolve-lean (get-or opts "lean" nil)))
+         (njobs (get-or opts "jobs" 6))
          (all-ok (if (or (null lean-bin) (fx<= njobs 1))
                    (xal-run-self-test-serial lean-bin tmp-dir)
                    (xal-run-self-test-parallel lean-bin tmp-dir njobs)))
@@ -13427,17 +13447,17 @@
     0))
 
 ;; Builds the default CLI options map (`module="AlienExtracted"`, `jobs=6`).
-(def xal-default-opts ()
+(def xal-default-opts () -> (map str any)
   (put (put (map) "module" "AlienExtracted") "jobs" 6))
 
 ;; Consumes a required string argument following a CLI flag and resumes argument parsing.
-(def xal-take-str (flag rest opts key)
+(def xal-take-str ((flag str) (rest xal-StrList) (opts (map str any)) (key str)) -> xal-ResPair
   (if (null rest)
     (cons nil (cat "missing value for " flag))
     (xal-parse-args-loop (cdr rest) (put opts key (car rest)))))
 
 ;; Parses and bounds-checks the `--jobs` worker count string as an integer in `1..16`.
-(def xal-parse-jobs-str (s)
+(def xal-parse-jobs-str ((s str))
   (let ((n (len s)))
     (if (or (fx= n 0) (not (xal-all-digits s 0 n)))
       nil
@@ -13447,7 +13467,7 @@
           nil)))))
 
 ;; Consumes and validates the `--jobs` flag value, returning exit code 2 on missing or out-of-range values.
-(def xal-take-jobs (rest opts)
+(def xal-take-jobs ((rest xal-StrList) (opts (map str any))) -> xal-ResPair
   (if (null rest)
     (cons nil (cons "missing value for --jobs" 2))
     (let ((v (xal-parse-jobs-str (car rest))))
@@ -13456,7 +13476,7 @@
         (xal-parse-args-loop (cdr rest) (put opts "jobs" v))))))
 
 ;; Tail-recursively parses `alien-lean` CLI flags into an options map or an error diagnostic.
-(def xal-parse-args-loop (args opts)
+(def xal-parse-args-loop ((args xal-StrList) (opts (map str any))) -> xal-ResPair
   (if (null args)
     (cons t opts)
     (let ((a (car args))
@@ -13492,8 +13512,8 @@
     " ms=" (str ms)))
 
 ;; Reads an Alien source file, extracts it to Lean 4, writes to `--out` or stdout, and optionally prints stats.
-(def xal-run-extract-file (opts) (!io !fs !try)
-  (let ((in-path (get opts "file")))
+(def xal-run-extract-file ((opts (map str any))) -> i64 (!io !fs)
+  (let ((in-path (get-or opts "file" nil)))
     (cond
       ((null in-path)
        (xal-err "missing --file <in.aln> (or pass --self-test / --help)"))
@@ -13504,9 +13524,9 @@
               (pres (xal-parse-lisp-guarded (read-file in-path))))
          (if (null (car pres))
            (xal-err (cat "parse error in " in-path ": " (cdr pres)))
-           (let ((mod-name (get opts "module"))
-                 (out-path (get opts "out"))
-                 (want-stats (get opts "stats")))
+           (let ((mod-name (get-or opts "module" "AlienExtracted"))
+                 (out-path (get-or opts "out" nil))
+                 (want-stats (get-or opts "stats" nil)))
              (bind (ok res dcnt lcnt) (xal-translate-program (cdr pres) mod-name)
                (if (null ok)
                  (xal-err res)
