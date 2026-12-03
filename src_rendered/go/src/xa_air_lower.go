@@ -2031,6 +2031,14 @@ func xaAirLRtBuiltin(hn any) any {
 		return []any{0, -1, "rt_b_print_err", "io"}
 	} else if alEqual(hn, "read-line") {
 		return []any{0, 0, "rt_b_read_line", "io"}
+	} else if alEqual(hn, "proc-spawn") {
+		return []any{1, 1, "rt_b_proc_spawn", "exec"}
+	} else if alEqual(hn, "proc-write") {
+		return []any{2, 2, "rt_b_proc_write", "exec"}
+	} else if alEqual(hn, "proc-read-line") {
+		return []any{1, 1, "rt_b_proc_read_line", "exec"}
+	} else if alEqual(hn, "proc-wait") {
+		return []any{1, 1, "rt_b_proc_wait", "exec"}
 	} else if alEqual(hn, "sys-argv") {
 		return []any{0, 0, "rt_b_sys_argv", "io"}
 	} else if alEqual(hn, "cli-args") {

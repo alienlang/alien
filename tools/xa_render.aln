@@ -1686,13 +1686,15 @@
     ((pairp xs) (xar-push-list-rev (cdr xs) (cons (car xs) stk)))
     (t (cons xs stk))))
 
-;; Test whether a callee name is an mmap or Unix-socket I/O primitive counted in the render summary
-;; banner.
+;; Test whether a callee name is an mmap, Unix-socket, or streaming subprocess pipe I/O primitive
+;; counted in the render summary banner.
 (def xar-is-io-builtin-p (hn)
   (or (equal hn "mmap-file") (equal hn "unix-listen")
       (equal hn "unix-accept") (equal hn "unix-connect")
       (equal hn "unix-read-line") (equal hn "unix-write")
-      (equal hn "unix-close")))
+      (equal hn "unix-close") (equal hn "proc-spawn")
+      (equal hn "proc-write") (equal hn "proc-read-line")
+      (equal hn "proc-wait")))
 
 ;; Tail-recursive AST walk counting effectful primitives (`sys-exec`, JIT, `spawn`, `pmap`,
 ;; mmap/socket I/O) outside quotes.

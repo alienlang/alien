@@ -1920,6 +1920,14 @@ pub fn xa_air_l_rt_builtin(hn: Val) -> Val {
         vec![0, -1, "rt_b_print_err", "io"]
     } else if (hn == "read-line") {
         vec![0, 0, "rt_b_read_line", "io"]
+    } else if (hn == "proc-spawn") {
+        vec![1, 1, "rt_b_proc_spawn", "exec"]
+    } else if (hn == "proc-write") {
+        vec![2, 2, "rt_b_proc_write", "exec"]
+    } else if (hn == "proc-read-line") {
+        vec![1, 1, "rt_b_proc_read_line", "exec"]
+    } else if (hn == "proc-wait") {
+        vec![1, 1, "rt_b_proc_wait", "exec"]
     } else if (hn == "sys-argv") {
         vec![0, 0, "rt_b_sys_argv", "io"]
     } else if (hn == "cli-args") {

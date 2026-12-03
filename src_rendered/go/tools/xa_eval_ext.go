@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 671 fns, 0 structs | 116 effectful]
-// effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=1
+// [Alien pure view (go) | 675 fns, 0 structs | 120 effectful]
+// effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 package alien
 
 // Alien semantics helpers used below
@@ -9604,6 +9604,45 @@ func xaeBSysExec(args any, genv any) any {
 	}
 }
 
+// Builtin handler for proc-spawn validating a non-empty string argv list before spawning piped child.
+// !caps: !exec
+func xaeBProcSpawn(args any, genv any) any {
+	argv := xaeArity1(args, "proc-spawn")
+	if (!pairp(argv)) {
+		return xaeRaise("proc-spawn expects non-empty argv list")
+	} else {
+		xaeCheckStrList(argv, "proc-spawn")
+		return procSpawn(argv)
+	}
+}
+
+// Builtin handler for proc-write writing a binary-safe string or closing child stdin on nil.
+// !caps: !exec
+func xaeBProcWrite(args any, genv any) any {
+	xaeArity2(args, "proc-write")
+	h := alHead(args)
+	data := alHead(alTail(args))
+	if (!((data == nil) || stringp(data))) {
+		return xaeRaise("Expected string")
+	} else {
+		return procWrite(h, data)
+	}
+}
+
+// Builtin handler for proc-read-line reading one dynamic newline-delimited line from child stdout.
+// !caps: !exec
+func xaeBProcReadLine(args any, genv any) any {
+	h := xaeArity1(args, "proc-read-line")
+	return procReadLine(h)
+}
+
+// Builtin handler for proc-wait closing pipes, reaping the child, and returning normalized exit status.
+// !caps: !exec
+func xaeBProcWait(args any, genv any) any {
+	h := xaeArity1(args, "proc-wait")
+	return procWait(h)
+}
+
 // Sequentially evaluates pmap over a proper list under the non-tail task barrier, preserving compiled error parity.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaePmapLoop(fn any, xs any, genv any, acc any) any {
@@ -11048,6 +11087,14 @@ func xaeDispatchBuiltin(bname any, argVals any, genv any) any {
 		return alValues(xaeBSysReaddir(argVals, genv), genv)
 	case alSym("sys-exec"):
 		return alValues(xaeBSysExec(argVals, genv), genv)
+	case alSym("proc-spawn"):
+		return alValues(xaeBProcSpawn(argVals, genv), genv)
+	case alSym("proc-write"):
+		return alValues(xaeBProcWrite(argVals, genv), genv)
+	case alSym("proc-read-line"):
+		return alValues(xaeBProcReadLine(argVals, genv), genv)
+	case alSym("proc-wait"):
+		return alValues(xaeBProcWait(argVals, genv), genv)
 	case alSym("pmap"):
 		return xaeBPmap(argVals, genv)
 	case alSym("xa-try"):
@@ -11077,7 +11124,7 @@ func xaeRegBuiltins(m any, specs any) any {
 func xaeMakeEnvEx(isChild any) any {
 	m0 := map[any]any{}
 	m1 := xaeRegBuiltins(m0, []any{alSym("cons"), alSym("car"), alSym("cdr"), alSym("cadr"), alSym("cddr"), alSym("caar"), alSym("cdar"), alSym("list"), alSym("null"), alSym("not"), alSym("pairp"), alSym("symbolp"), alSym("stringp"), alSym("numberp"), alSym("functionp"), alSym("eq"), alSym("equal"), alSym("append"), alSym("reverse"), alSym("length"), alSym("nth"), alSym("elt"), alSym("assoc"), alSym("member"), alSym("+"), alSym("-"), alSym("*"), alSym("/"), alSym("mod"), alSym("<"), alSym(">"), alSym("<="), alSym(">="), alSym("="), alSym("string-length"), alSym("string-ref"), alSym("substring"), alSym("string-append"), alSym("string-downcase"), alSym("sha256"), alSym("hmac-sha256"), alSym("char-code"), alSym("string-to-symbol"), alSym("symbol-to-string"), alSym("string-to-number"), alSym("number-to-string"), alSym("funcall"), alSym("apply"), alSym("read-file"), alSym("mmap-file"), alSym("write-file"), alSym("append-file"), alSym("read-line"), alSym("cli-args"), alSym("format-sexp"), alSym("format-program"), alSym("parse-lisp"), alSym("print"), alSym("print-err"), alSym("error")})
-	m2 := xaeRegBuiltins(m1, []any{alSym("vec"), alSym("vec-ref"), alSym("vec-set"), alSym("vec-len"), alSym("vecp"), alSym("make-map"), alSym("map-get"), alSym("map-put"), alSym("map-del"), alSym("map-has"), alSym("map-len"), alSym("map-keys"), alSym("mapp"), alSym("bytes-byte"), alSym("bytes-u32"), alSym("bytes-u64"), alSym("bytes-concat"), alSym("bytes-patch-u32"), alSym("bytes-write-file"), alSym("bytes-u32-at"), alSym("bytes-u64-at"), alSym("char-code-at"), alSym("string-eq-at"), alSym("string-find"), alSym("string-join"), alSym("fx+"), alSym("fx-"), alSym("fx*"), alSym("fx/"), alSym("fxmod"), alSym("fx<"), alSym("fx>"), alSym("fx<="), alSym("fx>="), alSym("fx="), alSym("fxand"), alSym("fxor"), alSym("fxxor"), alSym("fxshl"), alSym("fxshr"), alSym("spawn"), alSym("self"), alSym("pidp"), alSym("make-pid"), alSym("send"), alSym("recv"), alSym("recv-timeout"), alSym("monitor"), alSym("node-listen"), alSym("node-connect"), alSym("xa-jit-call"), alSym("sys-argv"), alSym("sys-stat"), alSym("sys-lstat"), alSym("sys-readlink"), alSym("sys-getcwd"), alSym("sys-mkdir"), alSym("sys-rename"), alSym("sys-unlink"), alSym("sys-time-ns"), alSym("sys-readdir"), alSym("sys-exec"), alSym("pmap"), alSym("pmap-vec"), alSym("pfold"), alSym("force"), alSym("futurep"), alSym("bytes-skip-ws"), alSym("bytes-scan-atom"), alSym("bytes-find-byte"), alSym("bytes-i64-at"), alSym("slice"), alSym("slicep"), alSym("slice-len"), alSym("slice-ref"), alSym("slice-to-string"), alSym("slice-to-symbol"), alSym("slice-eq"), alSym("map-from-pairs"), alSym("map-merge"), alSym("f64-vec-from-list"), alSym("f64-vec-len"), alSym("f64-vec-ref"), alSym("f64-vec-set"), alSym("f64-vec-dot"), alSym("f64-vec-add"), alSym("f64-vec-mul"), alSym("f64-vec-scale"), alSym("f64-vec-sum"), alSym("f64-vecp"), alSym("f64-vec-axpy"), alSym("i64-vec-make"), alSym("i64-vec-from-list"), alSym("i64-vec-len"), alSym("i64-vec-ref"), alSym("i64-vec-set"), alSym("i64-vec-sum"), alSym("i64-vecp"), alSym("f32-vec-make"), alSym("f32-vec-from-list"), alSym("f32-vecp"), alSym("f32-vec-len"), alSym("f32-vec-ref"), alSym("f32-vec-set"), alSym("f32-vec-dot"), alSym("f32-vec-add"), alSym("f32-vec-scale"), alSym("f32-vec-sum"), alSym("i32-vec-make"), alSym("i32-vec-from-list"), alSym("i32-vecp"), alSym("i32-vec-len"), alSym("i32-vec-ref"), alSym("i32-vec-set"), alSym("i32-vec-add"), alSym("i32-vec-dot"), alSym("i32-vec-sum"), alSym("u8-vec-make"), alSym("u8-vec-from-list"), alSym("u8-vecp"), alSym("u8-vec-len"), alSym("u8-vec-ref"), alSym("u8-vec-set"), alSym("u8-vec-find"), alSym("u8-vec-sum"), alSym("f64"), alSym("f64->int"), alSym("f64->str"), alSym("f64p"), alSym("f64+"), alSym("f64-"), alSym("f64*"), alSym("f64/"), alSym("f64sqrt"), alSym("f64<"), alSym("f64>"), alSym("f64="), alSym("pvec-empty"), alSym("pvecp"), alSym("pvec-len"), alSym("pvec-ref"), alSym("pvec-set"), alSym("pvec-push"), alSym("map"), alSym("len"), alSym("at"), alSym("put"), alSym("str"), alSym("sym"), alSym("int"), alSym("cat"), alSym("sub"), alSym("byte"), alSym("xa-try"), alSym("get"), alSym("has"), alSym("del")})
+	m2 := xaeRegBuiltins(m1, []any{alSym("vec"), alSym("vec-ref"), alSym("vec-set"), alSym("vec-len"), alSym("vecp"), alSym("make-map"), alSym("map-get"), alSym("map-put"), alSym("map-del"), alSym("map-has"), alSym("map-len"), alSym("map-keys"), alSym("mapp"), alSym("bytes-byte"), alSym("bytes-u32"), alSym("bytes-u64"), alSym("bytes-concat"), alSym("bytes-patch-u32"), alSym("bytes-write-file"), alSym("bytes-u32-at"), alSym("bytes-u64-at"), alSym("char-code-at"), alSym("string-eq-at"), alSym("string-find"), alSym("string-join"), alSym("fx+"), alSym("fx-"), alSym("fx*"), alSym("fx/"), alSym("fxmod"), alSym("fx<"), alSym("fx>"), alSym("fx<="), alSym("fx>="), alSym("fx="), alSym("fxand"), alSym("fxor"), alSym("fxxor"), alSym("fxshl"), alSym("fxshr"), alSym("spawn"), alSym("self"), alSym("pidp"), alSym("make-pid"), alSym("send"), alSym("recv"), alSym("recv-timeout"), alSym("monitor"), alSym("node-listen"), alSym("node-connect"), alSym("xa-jit-call"), alSym("sys-argv"), alSym("sys-stat"), alSym("sys-lstat"), alSym("sys-readlink"), alSym("sys-getcwd"), alSym("sys-mkdir"), alSym("sys-rename"), alSym("sys-unlink"), alSym("sys-time-ns"), alSym("sys-readdir"), alSym("sys-exec"), alSym("proc-spawn"), alSym("proc-write"), alSym("proc-read-line"), alSym("proc-wait"), alSym("pmap"), alSym("pmap-vec"), alSym("pfold"), alSym("force"), alSym("futurep"), alSym("bytes-skip-ws"), alSym("bytes-scan-atom"), alSym("bytes-find-byte"), alSym("bytes-i64-at"), alSym("slice"), alSym("slicep"), alSym("slice-len"), alSym("slice-ref"), alSym("slice-to-string"), alSym("slice-to-symbol"), alSym("slice-eq"), alSym("map-from-pairs"), alSym("map-merge"), alSym("f64-vec-from-list"), alSym("f64-vec-len"), alSym("f64-vec-ref"), alSym("f64-vec-set"), alSym("f64-vec-dot"), alSym("f64-vec-add"), alSym("f64-vec-mul"), alSym("f64-vec-scale"), alSym("f64-vec-sum"), alSym("f64-vecp"), alSym("f64-vec-axpy"), alSym("i64-vec-make"), alSym("i64-vec-from-list"), alSym("i64-vec-len"), alSym("i64-vec-ref"), alSym("i64-vec-set"), alSym("i64-vec-sum"), alSym("i64-vecp"), alSym("f32-vec-make"), alSym("f32-vec-from-list"), alSym("f32-vecp"), alSym("f32-vec-len"), alSym("f32-vec-ref"), alSym("f32-vec-set"), alSym("f32-vec-dot"), alSym("f32-vec-add"), alSym("f32-vec-scale"), alSym("f32-vec-sum"), alSym("i32-vec-make"), alSym("i32-vec-from-list"), alSym("i32-vecp"), alSym("i32-vec-len"), alSym("i32-vec-ref"), alSym("i32-vec-set"), alSym("i32-vec-add"), alSym("i32-vec-dot"), alSym("i32-vec-sum"), alSym("u8-vec-make"), alSym("u8-vec-from-list"), alSym("u8-vecp"), alSym("u8-vec-len"), alSym("u8-vec-ref"), alSym("u8-vec-set"), alSym("u8-vec-find"), alSym("u8-vec-sum"), alSym("f64"), alSym("f64->int"), alSym("f64->str"), alSym("f64p"), alSym("f64+"), alSym("f64-"), alSym("f64*"), alSym("f64/"), alSym("f64sqrt"), alSym("f64<"), alSym("f64>"), alSym("f64="), alSym("pvec-empty"), alSym("pvecp"), alSym("pvec-len"), alSym("pvec-ref"), alSym("pvec-set"), alSym("pvec-push"), alSym("map"), alSym("len"), alSym("at"), alSym("put"), alSym("str"), alSym("sym"), alSym("int"), alSym("cat"), alSym("sub"), alSym("byte"), alSym("xa-try"), alSym("get"), alSym("has"), alSym("del")})
 	return []any{m2, 0, map[any]any{}, map[any]any{}, isChild, map[any]any{}, nil, alCons(alSym("env-id"), isChild), 0, nil, nil, alCons(0, map[any]any{}), nil}
 }
 
@@ -11093,7 +11140,7 @@ func xaeDelSyms(m any, syms any) any {
 // Constructs a sandboxed pure evaluator environment for macro expansion by stripping all IO/FS/net/actor/JIT builtins.
 func xaeMakePureEnv() any {
 	env := xaeMakeEnvEx(nil)
-	bm := xaeDelSyms(xaeGenvBindings(env), []any{alSym("read-file"), alSym("mmap-file"), alSym("write-file"), alSym("append-file"), alSym("read-line"), alSym("cli-args"), alSym("print"), alSym("print-err"), alSym("bytes-write-file"), alSym("spawn"), alSym("self"), alSym("make-pid"), alSym("send"), alSym("recv"), alSym("recv-timeout"), alSym("monitor"), alSym("node-listen"), alSym("node-connect"), alSym("xa-jit-call"), alSym("sys-argv"), alSym("sys-stat"), alSym("sys-lstat"), alSym("sys-readlink"), alSym("sys-getcwd"), alSym("sys-mkdir"), alSym("sys-rename"), alSym("sys-unlink"), alSym("sys-time-ns"), alSym("sys-readdir"), alSym("sys-exec"), alSym("xa-try")})
+	bm := xaeDelSyms(xaeGenvBindings(env), []any{alSym("read-file"), alSym("mmap-file"), alSym("write-file"), alSym("append-file"), alSym("read-line"), alSym("cli-args"), alSym("print"), alSym("print-err"), alSym("bytes-write-file"), alSym("spawn"), alSym("self"), alSym("make-pid"), alSym("send"), alSym("recv"), alSym("recv-timeout"), alSym("monitor"), alSym("node-listen"), alSym("node-connect"), alSym("xa-jit-call"), alSym("sys-argv"), alSym("sys-stat"), alSym("sys-lstat"), alSym("sys-readlink"), alSym("sys-getcwd"), alSym("sys-mkdir"), alSym("sys-rename"), alSym("sys-unlink"), alSym("sys-time-ns"), alSym("sys-readdir"), alSym("sys-exec"), alSym("proc-spawn"), alSym("proc-write"), alSym("proc-read-line"), alSym("proc-wait"), alSym("xa-try")})
 	return xaeGenvWithBindings(env, bm)
 }
 

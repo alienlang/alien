@@ -10352,7 +10352,9 @@
     ("sys_stat" 1) ("sys_lstat" 1) ("sys_readlink" 1) ("sys_getcwd" 0)
     ("append_file" 2)
     ("sys_mkdir" 1) ("sys_rename" 2) ("sys_unlink" 1)
-    ("sys_time_ns" 0) ("sys_readdir" 1) ("sys_exec" 2) ("bytes_u32_at" 2)
+    ("sys_time_ns" 0) ("sys_readdir" 1) ("sys_exec" 2)
+    ("proc_spawn" 1) ("proc_write" 2) ("proc_read_line" 1) ("proc_wait" 1)
+    ("bytes_u32_at" 2)
     ("bytes_u64_at" 2) ("mmap_file" 1) ("f64_vec_axpy" 3)
     ("xa_jit_sandbox_stats" -1) ("unix_listen" 1) ("unix_accept" 1)
     ("unix_connect" 1) ("unix_read_line_bounded" 3) ("unix_read_line" 1)
@@ -10503,6 +10505,7 @@
   "fx_eq" "fxand" "fxor" "fxxor" "fxshl" "fxshr" "sys_argv" "sys_stat"
   "sys_lstat" "sys_readlink" "sys_getcwd" "append_file"
   "sys_mkdir" "sys_rename" "sys_unlink" "sys_time_ns" "sys_readdir" "sys_exec"
+  "proc_spawn" "proc_write" "proc_read_line" "proc_wait"
   "bytes_u32_at" "bytes_u64_at")
 
 (xa-rt-def-jit-bc-group xa-rt-jit-syms-b5 xa-rt-jit-syms-c5

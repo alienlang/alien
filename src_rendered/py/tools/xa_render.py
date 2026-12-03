@@ -1814,10 +1814,10 @@ def xar_push_list_rev(xs, stk):
     else:
         return cons(xs, stk)
 
-# Test whether a callee name is an mmap or Unix-socket I/O primitive counted in the render summary
-# banner.
+# Test whether a callee name is an mmap, Unix-socket, or streaming subprocess pipe I/O primitive
+# counted in the render summary banner.
 def xar_is_io_builtin_p(hn):
-    return (al_equal(hn, "mmap-file") or (al_equal(hn, "unix-listen") or (al_equal(hn, "unix-accept") or (al_equal(hn, "unix-connect") or (al_equal(hn, "unix-read-line") or (al_equal(hn, "unix-write") or al_equal(hn, "unix-close")))))))
+    return (al_equal(hn, "mmap-file") or (al_equal(hn, "unix-listen") or (al_equal(hn, "unix-accept") or (al_equal(hn, "unix-connect") or (al_equal(hn, "unix-read-line") or (al_equal(hn, "unix-write") or (al_equal(hn, "unix-close") or (al_equal(hn, "proc-spawn") or (al_equal(hn, "proc-write") or (al_equal(hn, "proc-read-line") or al_equal(hn, "proc-wait")))))))))))
 
 # Tail-recursive AST walk counting effectful primitives (`sys-exec`, JIT, `spawn`, `pmap`,
 # mmap/socket I/O) outside quotes.
