@@ -89,7 +89,11 @@ pub fn demo() -> Val {
     let e = _to_(3, 4, dbl);
     let f = doto(vec![1, 2], car(), cdr());
     let g = let_ok(x(parse_positive(7))(y(parse_positive((x + 3)))), cons(sym("ok"), (y * 2)));
-    let h = cond_let(v(lookup_pos(scores, "beta"), (v + 100)), v(lookup_pos(scores, "alpha"), (v + 5)), else_(0));
+    let h = cond_let(
+        v(lookup_pos(scores, "beta"), (v + 100)),
+        v(lookup_pos(scores, "alpha"), (v + 5)),
+        else_(0)
+    );
     let i = some_to_(scores, lookup_pos("alpha"), safe_half, inc);
     let j = some_to_(scores, lookup_pos("beta"), safe_half, inc);
     let k = as_to_(3, n, (n + 7), (n * 2), (100 - n));
@@ -98,7 +102,26 @@ pub fn demo() -> Val {
     let nt = score_val(make_score(42));
     let lr = let_result(x(check_pos_res(7))(y(check_pos_res((x + 3)))), result::ok((y * 2)));
     let ls = let_some((x(lookup_pos_opt(scores, "alpha")))(y(result::some(5))), result::some((x + y)));
-    let dw = do_with(result::option_and_then, (x(lookup_pos_opt(scores, "alpha")))(_(result::some(0)), y(result::some(2))), result::some((x * y)));
-    vec![sym("macros-ok"), vec![sym("when"), a, sym("unless"), b, sym("if-let"), c, sym("when-let"), d], vec![sym("thread"), e, sym("doto"), f, sym("let-ok"), g, sym("cond-let"), h], vec![sym("some-ok"), i, sym("some-nil"), j, sym("as"), k, sym("cond"), l, sym("and-let"), m], vec![sym("newtype"), nt, sym("let-result"), result::result_unwrap_or(lr, 0), sym("let-some"), result::option_unwrap_or(ls, 0), sym("do-with"), result::option_unwrap_or(dw, 0)]]
+    let dw = do_with(
+        result::option_and_then,
+        (x(lookup_pos_opt(scores, "alpha")))(_(result::some(0)), y(result::some(2))),
+        result::some((x * y))
+    );
+    vec![
+        sym("macros-ok"),
+        vec![sym("when"), a, sym("unless"), b, sym("if-let"), c, sym("when-let"), d],
+        vec![sym("thread"), e, sym("doto"), f, sym("let-ok"), g, sym("cond-let"), h],
+        vec![sym("some-ok"), i, sym("some-nil"), j, sym("as"), k, sym("cond"), l, sym("and-let"), m],
+        vec![
+            sym("newtype"),
+            nt,
+            sym("let-result"),
+            result::result_unwrap_or(lr, 0),
+            sym("let-some"),
+            result::option_unwrap_or(ls, 0),
+            sym("do-with"),
+            result::option_unwrap_or(dw, 0)
+        ]
+    ]
 }
 

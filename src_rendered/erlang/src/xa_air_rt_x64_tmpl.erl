@@ -68,9 +68,9 @@ xa_air_m4b_tmpl_digits_p(S, I, J) ->
     case (I >= J) of
         true -> true;
         false -> case al_truthy(begin
-    C = al_at(S, I),
-    ((C >= 48) andalso (C =< 57))
-end) of
+            C = al_at(S, I),
+            ((C >= 48) andalso (C =< 57))
+        end) of
             true -> xa_air_m4b_tmpl_digits_p(S, al_wrap((I + 1)), J);
             false -> nil
         end
@@ -115,7 +115,15 @@ xa_air_m4b_tmpl_w48(Lut, S, I) ->
 xa_air_m4b_tmpl_wpart(Lut, S, I, J, Shift, Acc) ->
     case (I >= J) of
         true -> Acc;
-        false -> xa_air_m4b_tmpl_wpart(Lut, S, al_wrap((I + 1)), J, al_wrap((Shift + 6)), (Acc bor al_wrap((xa_air_m4b_tmpl_ch(Lut, S, I) bsl Shift))))
+        false ->
+            xa_air_m4b_tmpl_wpart(
+                Lut,
+                S,
+                al_wrap((I + 1)),
+                J,
+                al_wrap((Shift + 6)),
+                (Acc bor al_wrap((xa_air_m4b_tmpl_ch(Lut, S, I) bsl Shift)))
+            )
     end.
 
 %% Return the number of bytes held by the code run [i, j).
@@ -126,7 +134,14 @@ xa_air_m4b_tmpl_run_len(I, J) ->
 %% rejecting impossible tail lengths and non-canonical padding bits.
 xa_air_m4b_tmpl_run(Lut, S, I, J, Acc) ->
     case (al_wrap((I + 8)) =< J) of
-        true -> xa_air_m4b_tmpl_run(Lut, S, al_wrap((I + 8)), J, [(432345564227567616 bor xa_air_m4b_tmpl_w48(Lut, S, I)) | Acc]);
+        true ->
+            xa_air_m4b_tmpl_run(
+                Lut,
+                S,
+                al_wrap((I + 8)),
+                J,
+                [(432345564227567616 bor xa_air_m4b_tmpl_w48(Lut, S, I)) | Acc]
+            );
         false ->
             Nc = al_wrap((J - I)),
             case (Nc =:= 0) of
@@ -134,7 +149,8 @@ xa_air_m4b_tmpl_run(Lut, S, I, J, Acc) ->
                 false ->
                     Nb = (al_wrap((Nc * 3)) bsr 2),
                     W = xa_air_m4b_tmpl_wpart(Lut, S, I, J, 0, 0),
-                    case ((Nb =:= (al_wrap((al_wrap((Nc - 1)) * 3)) bsr 2)) orelse (W >= al_wrap((1 bsl al_wrap((Nb * 8)))))) of
+                    case ((Nb =:= (al_wrap((al_wrap((Nc - 1)) * 3)) bsr 2)) orelse
+                        (W >= al_wrap((1 bsl al_wrap((Nb * 8)))))) of
                         true -> xa_air_m4b_tmpl_corrupt();
                         false -> [(al_wrap((Nb bsl 56)) bor W) | Acc]
                     end
@@ -161,7 +177,13 @@ xa_air_m4b_tmpl_pieces(Lut, S, I, End, Acc) ->
         false ->
             J = xa_air_m4b_tmpl_tok_end(S, I, End),
             Words = lists:reverse(xa_air_m4b_tmpl_run(Lut, S, I, J, nil)),
-            xa_air_m4b_tmpl_pieces(Lut, S, al_wrap((J + 1)), End, [[xa_air_m4b_tmpl_run_len(I, J) | Words] | Acc])
+            xa_air_m4b_tmpl_pieces(
+                Lut,
+                S,
+                al_wrap((J + 1)),
+                End,
+                [[xa_air_m4b_tmpl_run_len(I, J) | Words] | Acc]
+            )
     end.
 
 %% Map each routine name to the offset of its record (after the * of an -O2 variant line). Returns (o1 . o2) maps.
@@ -204,7 +226,14 @@ xa_air_m4b_tmpl_index(Text) ->
                 false ->
                     Dict = xa_air_list_to_vec(xa_air_m4b_tmpl_words(Text, 0, E1, nil)),
                     Recs = xa_air_m4b_tmpl_records(Lut, Text, al_wrap((E2 + 1)), N, Dict, #{}, #{}),
-                    al_vec([Text, Dict, xa_air_m4b_tmpl_pieces(Lut, Text, al_wrap((E1 + 1)), E2, nil), al_car(Recs), Lut, al_cdr(Recs)])
+                    al_vec([
+                        Text,
+                        Dict,
+                        xa_air_m4b_tmpl_pieces(Lut, Text, al_wrap((E1 + 1)), E2, nil),
+                        al_car(Recs),
+                        Lut,
+                        al_cdr(Recs)
+                    ])
             end
     end.
 
@@ -293,10 +322,27 @@ xa_air_m4b_tmpl_events(Lut, S, I, End, Dict, NextId, Mod, Labels) ->
             case (Id < NextId) of
                 true -> xa_air_m4b_tmpl_corrupt();
                 false ->
-                    Ev = xa_air_m4b_tmpl_event(Lut, S, C, Colon, J, Dict, xa_air_m4b_cmod_set_id(Mod, al_wrap((xa_cmod_xcmid(Mod) + al_wrap((Id - NextId)))))),
+                    Ev = xa_air_m4b_tmpl_event(
+                        Lut,
+                        S,
+                        C,
+                        Colon,
+                        J,
+                        Dict,
+                        xa_air_m4b_cmod_set_id(Mod, al_wrap((xa_cmod_xcmid(Mod) + al_wrap((Id - NextId)))))
+                    ),
                     Pfx = al_car(Ev),
                     M1 = al_nth(2, Ev),
-                    xa_air_m4b_tmpl_events(Lut, S, al_wrap((J + 1)), End, Dict, al_wrap((Id + 1)), M1, xa_sb_put((Pfx ++ al_str(Id)), xa_obj_sym(Pfx, al_nth(1, Ev), M1), Labels))
+                    xa_air_m4b_tmpl_events(
+                        Lut,
+                        S,
+                        al_wrap((J + 1)),
+                        End,
+                        Dict,
+                        al_wrap((Id + 1)),
+                        M1,
+                        xa_sb_put((Pfx ++ al_str(Id)), xa_obj_sym(Pfx, al_nth(1, Ev), M1), Labels)
+                    )
             end
     end.
 
@@ -316,7 +362,15 @@ xa_air_m4b_tmpl_bclos(Lut, S, I, End, Dict, Acc) ->
         false ->
             J = xa_air_m4b_tmpl_tok_end(S, I, End),
             case (al_wrap((J - I)) =:= 3) of
-                true -> xa_air_m4b_tmpl_bclos(Lut, S, al_wrap((J + 1)), End, Dict, [al_at(Dict, xa_air_m4b_tmpl_idx(Lut, S, al_wrap((I + 1)))) | Acc]);
+                true ->
+                    xa_air_m4b_tmpl_bclos(
+                        Lut,
+                        S,
+                        al_wrap((J + 1)),
+                        End,
+                        Dict,
+                        [al_at(Dict, xa_air_m4b_tmpl_idx(Lut, S, al_wrap((I + 1)))) | Acc]
+                    );
                 false -> xa_air_m4b_tmpl_corrupt()
             end
     end.
@@ -330,7 +384,17 @@ xa_air_m4b_tmpl_defs(Lut, S, I, End, Dict, Labels, Pos, Gtbl, Sdefs) ->
             J = xa_air_m4b_tmpl_tok_end(S, I, End),
             Label = xa_air_m4b_tmpl_label(Dict, xa_air_m4b_tmpl_idx(Lut, S, al_wrap((I + 1))), Labels),
             Addr = al_wrap((Pos + xa_air_m4b_tmpl_num(S, al_wrap((I + 3)), J))),
-            xa_air_m4b_tmpl_defs(Lut, S, al_wrap((J + 1)), End, Dict, Labels, Pos, xa_lbl_put(Label, Addr, Gtbl), [[Label | Addr] | Sdefs])
+            xa_air_m4b_tmpl_defs(
+                Lut,
+                S,
+                al_wrap((J + 1)),
+                End,
+                Dict,
+                Labels,
+                Pos,
+                xa_lbl_put(Label, Addr, Gtbl),
+                [[Label | Addr] | Sdefs]
+            )
     end.
 
 %% Decode one data token [i, j) into the x86-64 data instruction a live compile of the routine appends.
@@ -365,7 +429,15 @@ xa_air_m4b_tmpl_data(Lut, S, I, End, Dict, Labels, Mod) ->
         true -> [I | Mod];
         false ->
             J = xa_air_m4b_tmpl_tok_end(S, I, End),
-            xa_air_m4b_tmpl_data(Lut, S, al_wrap((J + 1)), End, Dict, Labels, xa_cmod_emit_data(xa_air_m4b_tmpl_data_ins(Lut, S, I, J, Dict, Labels), Mod))
+            xa_air_m4b_tmpl_data(
+                Lut,
+                S,
+                al_wrap((J + 1)),
+                End,
+                Dict,
+                Labels,
+                xa_cmod_emit_data(xa_air_m4b_tmpl_data_ins(Lut, S, I, J, Dict, Labels), Mod)
+            )
     end.
 
 %% Append a record's code runs, pool pieces and deferred rel32 references at the chunk position. Returns (pos . acc).
@@ -387,10 +459,28 @@ xa_air_m4b_tmpl_code(Lut, S, I, End, Index, Pos, Labels, Acc) ->
                     true -> case (al_wrap((J - I)) =:= 3) of
                         true ->
                             Piece = al_at(al_at(Index, 2), xa_air_m4b_tmpl_idx(Lut, S, al_wrap((I + 1)))),
-                            xa_air_m4b_tmpl_code(Lut, S, al_wrap((J + 1)), End, Index, al_wrap((Pos + al_car(Piece))), Labels, xa_rev_prepend(al_cdr(Piece), Acc));
+                            xa_air_m4b_tmpl_code(
+                                Lut,
+                                S,
+                                al_wrap((J + 1)),
+                                End,
+                                Index,
+                                al_wrap((Pos + al_car(Piece))),
+                                Labels,
+                                xa_rev_prepend(al_cdr(Piece), Acc)
+                            );
                         false -> xa_air_m4b_tmpl_corrupt()
                     end;
-                    false -> xa_air_m4b_tmpl_code(Lut, S, al_wrap((J + 1)), End, Index, al_wrap((Pos + xa_air_m4b_tmpl_run_len(I, J))), Labels, xa_air_m4b_tmpl_run(Lut, S, I, J, Acc))
+                    false -> xa_air_m4b_tmpl_code(
+                        Lut,
+                        S,
+                        al_wrap((J + 1)),
+                        End,
+                        Index,
+                        al_wrap((Pos + xa_air_m4b_tmpl_run_len(I, J))),
+                        Labels,
+                        xa_air_m4b_tmpl_run(Lut, S, I, J, Acc)
+                    )
                 end
             end
     end.
@@ -423,7 +513,13 @@ xa_air_m4b_tmpl_link(Index, Start, Mod, Sst, Sdefs) ->
     Gap = al_wrap((xa_air_m4b_tmpl_num(S, al_wrap((H + 1)), Hend) - al_nth(3, Ev))),
     case (Gap < 0) of
         true -> xa_air_m4b_tmpl_corrupt();
-        false -> [xa_air_m4b_cmod_set_id(M1, al_wrap((xa_cmod_xcmid(M1) + Gap))), [al_car(Code), al_nth(1, Df), al_cdr(Code)], al_nth(2, Df), al_cdr(Bc)]
+        false ->
+            [
+                xa_air_m4b_cmod_set_id(M1, al_wrap((xa_cmod_xcmid(M1) + Gap))),
+                [al_car(Code), al_nth(1, Df), al_cdr(Code)],
+                al_nth(2, Df),
+                al_cdr(Bc)
+            ]
     end.
 
 %% BEGIN GENERATED AIR-M4B RUNTIME

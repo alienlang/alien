@@ -42,12 +42,12 @@ export namespace result {
     const __xar_m = o;
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "None")) {
       return default_;
-    } else if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Some")) {
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Some")) {
       const v = __xar_m.val;
       return v;
-    } else {
-      return null;
     }
+    return null;
   }
 
   /** Transforms a Some payload with a pure unary function while preserving None. */
@@ -55,12 +55,12 @@ export namespace result {
     const __xar_m = o;
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "None")) {
       return None();
-    } else if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Some")) {
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Some")) {
       const v = __xar_m.val;
       return Some(f(v));
-    } else {
-      return null;
     }
+    return null;
   }
 
   /** Chains a fallible Option-returning step over Some, short-circuiting on None. */
@@ -68,12 +68,12 @@ export namespace result {
     const __xar_m = o;
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "None")) {
       return None();
-    } else if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Some")) {
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Some")) {
       const v = __xar_m.val;
       return f(v);
-    } else {
-      return null;
     }
+    return null;
   }
 
   /** Returns the primary Option when present, falling back to an alternative Option on None. */
@@ -81,11 +81,11 @@ export namespace result {
     const __xar_m = o;
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "None")) {
       return alt;
-    } else if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Some")) {
-      return o;
-    } else {
-      return null;
     }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Some")) {
+      return o;
+    }
+    return null;
   }
 
   /** Extracts the payload from Ok or yields the fallback on Err without raising. */
@@ -94,12 +94,12 @@ export namespace result {
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Ok")) {
       const v = __xar_m.val;
       return v;
-    } else if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Err")) {
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Err")) {
       const _e = __xar_m.err;
       return default_;
-    } else {
-      return null;
     }
+    return null;
   }
 
   /** Transforms an Ok payload with a pure unary function while re-wrapping Err unchanged. */
@@ -108,12 +108,12 @@ export namespace result {
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Ok")) {
       const v = __xar_m.val;
       return Ok(f(v));
-    } else if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Err")) {
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Err")) {
       const e = __xar_m.err;
       return Err(e);
-    } else {
-      return null;
     }
+    return null;
   }
 
   /** Transforms an Err payload with a pure unary function while re-wrapping Ok unchanged. */
@@ -122,12 +122,12 @@ export namespace result {
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Ok")) {
       const v = __xar_m.val;
       return Ok(v);
-    } else if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Err")) {
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Err")) {
       const e = __xar_m.err;
       return Err(f(e));
-    } else {
-      return null;
     }
+    return null;
   }
 
   /** Chains a fallible Result-returning step over Ok, short-circuiting and re-wrapping Err. */
@@ -136,12 +136,12 @@ export namespace result {
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Ok")) {
       const v = __xar_m.val;
       return f(v);
-    } else if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Err")) {
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Err")) {
       const e = __xar_m.err;
       return Err(e);
-    } else {
-      return null;
     }
+    return null;
   }
 
   /** Converts Ok to Some and discards any Err payload as None. */
@@ -150,12 +150,12 @@ export namespace result {
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Ok")) {
       const v = __xar_m.val;
       return Some(v);
-    } else if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Err")) {
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Err")) {
       const _e = __xar_m.err;
       return None();
-    } else {
-      return null;
     }
+    return null;
   }
 
   /** Promotes an Option into a Result, supplying the given error value when absent. */
@@ -163,12 +163,12 @@ export namespace result {
     const __xar_m = o;
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "None")) {
       return Err(e);
-    } else if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Some")) {
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Some")) {
       const v = __xar_m.val;
       return Ok(v);
-    } else {
-      return null;
     }
+    return null;
   }
 
   /** Safe map lookup returning Some even when the stored value is nil, or None if absent. */

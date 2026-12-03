@@ -144,16 +144,19 @@ func adt_core__unwrapOr(opt AdtCore__Option[int64], fallback int64) int64 {
 	alAssert((fallback >= 0), "requires")
 	result := func() int64 {
 		__xar_m := opt
-		if func() bool { _, ok := __xar_m.(AdtCore__None); return ok }() {
+		if _, ok := __xar_m.(AdtCore__None); ok {
 			return fallback
-		} else if func() bool { _, ok := __xar_m.(AdtCore__Some); return ok }() && func(v any) bool { return (v > 0) }(__xar_m.(AdtCore__Some).Val) {
-			v := __xar_m.(AdtCore__Some).Val
-			return v
-		} else if func() bool { _, ok := __xar_m.(AdtCore__Some); return ok }() {
-			return fallback
-		} else {
-			return nil
 		}
+		if __xar_v, ok := __xar_m.(AdtCore__Some); ok {
+			v := __xar_v.Val
+			if (v > 0) {
+				return v
+			}
+		}
+		if _, ok := __xar_m.(AdtCore__Some); ok {
+			return fallback
+		}
+		return nil
 	}()
 	alAssert((result >= 0), "ensures")
 	return result
@@ -163,22 +166,37 @@ func adt_core__unwrapOr(opt AdtCore__Option[int64], fallback int64) int64 {
 func adt_core__scoreResult(opt AdtCore__Option[AdtCore__Result[int64, string]]) int64 {
 	result := func() int64 {
 		__xar_m := opt
-		if func() bool { _, ok := __xar_m.(AdtCore__None); return ok }() {
+		if _, ok := __xar_m.(AdtCore__None); ok {
 			return 0
-		} else if (func() bool { _, ok := __xar_m.(AdtCore__Some); return ok }() && func() bool { _, ok := __xar_m.(AdtCore__Some).Val.(AdtCore__Ok); return ok }()) && func(n any) bool { return (n > 10) }(__xar_m.(AdtCore__Some).Val.(AdtCore__Ok).Val) {
-			n := __xar_m.(AdtCore__Some).Val.(AdtCore__Ok).Val
-			return (n * 2)
-		} else if (func() bool { _, ok := __xar_m.(AdtCore__Some); return ok }() && func() bool { _, ok := __xar_m.(AdtCore__Some).Val.(AdtCore__Ok); return ok }()) && func(n any) bool { return (n > 0) }(__xar_m.(AdtCore__Some).Val.(AdtCore__Ok).Val) {
-			n := __xar_m.(AdtCore__Some).Val.(AdtCore__Ok).Val
-			return n
-		} else if (func() bool { _, ok := __xar_m.(AdtCore__Some); return ok }() && func() bool { _, ok := __xar_m.(AdtCore__Some).Val.(AdtCore__Ok); return ok }()) {
-			return 0
-		} else if (func() bool { _, ok := __xar_m.(AdtCore__Some); return ok }() && func() bool { _, ok := __xar_m.(AdtCore__Some).Val.(AdtCore__Err); return ok }()) {
-			_msg := __xar_m.(AdtCore__Some).Val.(AdtCore__Err).Msg
-			return 0
-		} else {
-			return nil
 		}
+		if __xar_v, ok := __xar_m.(AdtCore__Some); ok {
+			if func() bool { _, ok := __xar_v.Val.(AdtCore__Ok); return ok }() {
+				n := __xar_v.Val.(AdtCore__Ok).Val
+				if (n > 10) {
+					return (n * 2)
+				}
+			}
+		}
+		if __xar_v, ok := __xar_m.(AdtCore__Some); ok {
+			if func() bool { _, ok := __xar_v.Val.(AdtCore__Ok); return ok }() {
+				n := __xar_v.Val.(AdtCore__Ok).Val
+				if (n > 0) {
+					return n
+				}
+			}
+		}
+		if __xar_v, ok := __xar_m.(AdtCore__Some); ok {
+			if func() bool { _, ok := __xar_v.Val.(AdtCore__Ok); return ok }() {
+				return 0
+			}
+		}
+		if __xar_v, ok := __xar_m.(AdtCore__Some); ok {
+			if func() bool { _, ok := __xar_v.Val.(AdtCore__Err); return ok }() {
+				_msg := __xar_v.Val.(AdtCore__Err).Msg
+				return 0
+			}
+		}
+		return nil
 	}()
 	alAssert((result >= 0), "ensures")
 	return result
@@ -274,26 +292,59 @@ func defaultScore(m ScoreMap, key string) int64 {
 func demo() any {
 	seedPair := swap(alCons(0, 19))
 	seedVal := applyTwice(func(n any) any {
-	return (n + 1)
-}, alHead(seedPair))
+		return (n + 1)
+	}, alHead(seedPair))
 	boxed := adt_core__makeBox(clampPos(seedVal))
 	optHit := AdtCore__Some{Val: AdtCore__Ok{Val: adt_core__boxVal(boxed)}}
 	optMiss := AdtCore__None{}
 	var defaults ScoreMap = map[any]any{"fallback": 7}
 	fallback := defaultScore(defaults, "fallback")
 	arenaRes := func() any {
-	// with-arena
-	var m0 map[string]EntryVec = map[any]any{} // !unique
-	var m1 map[string]EntryVec = buildUniqueIndex(0, 100, m0) // !unique
-	origCnt := alLen(m1)
-	var m2 map[string]EntryVec = alDel(m1, "agent-0") // !unique
-	sScore := adt_core__scoreResult(optHit)
-	sNone := adt_core__unwrapOr(optMiss, fallback)
-	cnt, id, sq := stats(m2, "agent-42")
-	return []any{origCnt, cnt, id, sq, sScore, sNone}
-}()
+		// with-arena
+		var m0 map[string]EntryVec = map[any]any{} // !unique
+		var m1 map[string]EntryVec = buildUniqueIndex(0, 100, m0) // !unique
+		origCnt := alLen(m1)
+		var m2 map[string]EntryVec = alDel(m1, "agent-0") // !unique
+		sScore := adt_core__scoreResult(optHit)
+		sNone := adt_core__unwrapOr(optMiss, fallback)
+		cnt, id, sq := stats(m2, "agent-42")
+		return []any{origCnt, cnt, id, sq, sScore, sNone}
+	}()
 	hdr := bytesConcat([]any{"ALIN", bytesU32(1), bytesU64(42)})
 	simd := simdSummary()
-	return []any{alSym("pure-ok"), []any{alSym("orig-len"), nth(0, arenaRes), alSym("after-del"), nth(1, arenaRes), alSym("id"), nth(2, arenaRes), alSym("sq"), nth(3, arenaRes)}, []any{alSym("adt-score"), nth(4, arenaRes), alSym("adt-none"), nth(5, arenaRes)}, []any{alSym("simd-f32-dot"), nth(0, simd), alSym("i32-sum"), nth(1, simd), alSym("u8-find"), nth(2, simd), alSym("u8-sum"), nth(3, simd)}, []any{alSym("bytes-len"), alLen(hdr), alSym("magic"), alSub(hdr, 0, 4), alSym("ver"), bytesU32At(hdr, 4), alSym("val"), bytesU64At(hdr, 8)}}
+	return []any{
+		alSym("pure-ok"),
+		[]any{
+			alSym("orig-len"),
+			nth(0, arenaRes),
+			alSym("after-del"),
+			nth(1, arenaRes),
+			alSym("id"),
+			nth(2, arenaRes),
+			alSym("sq"),
+			nth(3, arenaRes),
+		},
+		[]any{alSym("adt-score"), nth(4, arenaRes), alSym("adt-none"), nth(5, arenaRes)},
+		[]any{
+			alSym("simd-f32-dot"),
+			nth(0, simd),
+			alSym("i32-sum"),
+			nth(1, simd),
+			alSym("u8-find"),
+			nth(2, simd),
+			alSym("u8-sum"),
+			nth(3, simd),
+		},
+		[]any{
+			alSym("bytes-len"),
+			alLen(hdr),
+			alSym("magic"),
+			alSub(hdr, 0, 4),
+			alSym("ver"),
+			bytesU32At(hdr, 4),
+			alSym("val"),
+			bytesU64At(hdr, 8),
+		},
+	}
 }
 

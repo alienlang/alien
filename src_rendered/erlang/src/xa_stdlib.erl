@@ -501,10 +501,16 @@ xa_std_read_delimited(S, Idx, N, Term) ->
             true -> [al_wrap((End + 1)) | al_sub(S, Idx, End)];
             false -> case (al_wrap((End + 1)) >= N) of
                 true -> xa_std_unclosed_token(Term);
-                false -> xa_std_scan_str_esc(S, End, N, case (End > Idx) of
-    true -> [al_sub(S, Idx, End)];
-    false -> nil
-end, Term)
+                false -> xa_std_scan_str_esc(
+                    S,
+                    End,
+                    N,
+                    case (End > Idx) of
+                        true -> [al_sub(S, Idx, End)];
+                        false -> nil
+                    end,
+                    Term
+                )
             end
         end
     end.
@@ -628,7 +634,11 @@ xa_std_fl_lit_p(S) ->
                 true -> nil;
                 false ->
                     E3 = xa_std_fl_exp_end(S, E2, N),
-                    case (E3 =:= N) of true -> case Dot of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> (E3 > E2) end; false -> nil end
+                    case (E3 =:= N) of
+                        true ->
+                            case Dot of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> (E3 > E2) end;
+                        false -> nil
+                    end
             end
     end.
 
@@ -699,7 +709,19 @@ xa_std_build_list_rev(Ritems, Acc) ->
 
 %% Checks whether a reversed frame has >= 3 items with a bare dot sentinel in penultimate position.
 xa_std_dot_penult_p(Ritems) ->
-    case (is_list(Ritems) andalso Ritems =/= []) of true -> case al_pairp(al_cdr(Ritems)) of true -> case al_pairp(al_cdr(al_cdr(Ritems))) of true -> xa_std_dot_p(al_nth(1, Ritems)); false -> nil end; false -> nil end; false -> nil end.
+    case (is_list(Ritems) andalso Ritems =/= []) of
+        true ->
+            case al_pairp(al_cdr(Ritems)) of
+                true ->
+                    case al_pairp(al_cdr(al_cdr(Ritems))) of
+                        true ->
+                            xa_std_dot_p(al_nth(1, Ritems));
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
 
 %% Closes a (...) frame into a dotted pair list when penultimate is a bare dot, else a proper list.
 xa_std_close_list(Ritems) ->
@@ -759,10 +781,19 @@ xa_std_parse_delimited(S, Idx, N, Items, Pfx, Kind, Parents, Cc) ->
     case al_null(al_car(Tok)) of
         true -> al_vec([err, al_cdr(Tok)]);
         false ->
-            xa_std_attach(case (Cc =:= 124) of
-    true -> al_sym(al_cdr(Tok));
-    false -> al_cdr(Tok)
-end, S, al_car(Tok), N, Items, Pfx, Kind, Parents)
+            xa_std_attach(
+                case (Cc =:= 124) of
+                    true -> al_sym(al_cdr(Tok));
+                    false -> al_cdr(Tok)
+                end,
+                S,
+                al_car(Tok),
+                N,
+                Items,
+                Pfx,
+                Kind,
+                Parents
+            )
     end.
 
 %% Reads directly into reversed frame elements instead of building and then walking a token list.
@@ -834,7 +865,11 @@ xa_std_parse_lisp(Src) ->
 %% as \| and \\ (every other byte raw). Both readers read |...| (at the start of a token) as that symbol.
 %% Tests whether a byte requires bar quoting, using the same delimiter set as the reader.
 xa_std_sym_bad_char(Cc) ->
-    case xa_std_is_delim(Cc) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> ((Cc =:= 124) orelse (Cc =:= 92)) end.
+    case xa_std_is_delim(Cc) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            ((Cc =:= 124) orelse (Cc =:= 92))
+    end.
 
 %% Scans a symbol's bytes to detect any character that forces |...| bar-quoting.
 xa_std_sym_scan(S, I, N) ->
@@ -853,7 +888,35 @@ xa_std_sym_needs_bar(S) ->
         true -> 0;
         false -> al_at(S, 0)
     end,
-    case (N =:= 0) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> case (Cc =:= 35) of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> case ((Cc =:= 46) andalso (N =:= 1)) of AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3; _ -> case (S =:= "nil") of AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4; _ -> case case ((Cc =:= 45) orelse (Cc =:= 43) orelse ((Cc >= 48) andalso (Cc =< 57))) of true -> case xa_std_is_int_str(S) of AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5; _ -> xa_std_fl_lit_p(S) end; false -> nil end of AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6; _ -> xa_std_sym_scan(S, 0, N) end end end end end.
+    case (N =:= 0) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case (Cc =:= 35) of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case ((Cc =:= 46) andalso (N =:= 1)) of
+                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                        _ ->
+                            case (S =:= "nil") of
+                                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                _ ->
+                                    case case ((Cc =:= 45) orelse (Cc =:= 43) orelse ((Cc >= 48) andalso (Cc =< 57))) of
+                                        true ->
+                                            case xa_std_is_int_str(S) of
+                                                AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                                _ ->
+                                                    xa_std_fl_lit_p(S)
+                                            end;
+                                        false -> nil
+                                    end of
+                                        AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
+                                        _ ->
+                                            xa_std_sym_scan(S, 0, N)
+                                    end
+                            end
+                    end
+            end
+    end.
 
 %% Scans ahead inside a bar-quoted symbol name to the next '|' or '\' requiring a backslash escape.
 xa_std_sym_bar_run(S, I, N) ->
@@ -877,10 +940,15 @@ xa_std_sym_bar_esc(S, I, N, Acc) ->
     case (E >= N) of
         true -> xa_std_join_rev(["|" | Acc2]);
         false ->
-            xa_std_sym_bar_esc(S, (E + 1), N, [case (al_at(S, E) =:= 124) of
-    true -> "\\|";
-    false -> "\\\\"
-end | Acc2])
+            xa_std_sym_bar_esc(
+                S,
+                (E + 1),
+                N,
+                [case (al_at(S, E) =:= 124) of
+                    true -> "\\|";
+                    false -> "\\\\"
+                end | Acc2]
+            )
     end.
 
 %% Returns a symbol's round-trip-safe printed form, bar-quoting only when plain syntax would misparse.
@@ -964,16 +1032,20 @@ xa_std_f64_round(Num, Den, K, Neg) ->
     Dd = al_cdr(Nd),
     Q = al_div(Nn, Dd),
     R2 = (al_mod(Nn, Dd) * 2),
-    xa_std_f64_build(case (R2 > Dd) of
-    true -> (Q + 1);
-    false -> case (R2 < Dd) of
-        true -> Q;
-        false -> case (al_mod(Q, 2) =:= 1) of
+    xa_std_f64_build(
+        case (R2 > Dd) of
             true -> (Q + 1);
-            false -> Q
-        end
-    end
-end, K, Neg).
+            false -> case (R2 < Dd) of
+                true -> Q;
+                false -> case (al_mod(Q, 2) =:= 1) of
+                    true -> (Q + 1);
+                    false -> Q
+                end
+            end
+        end,
+        K,
+        Neg
+    ).
 
 %% Picks the binary shift placing num/den into the 53-bit normal significand band (clamping at subnormal 1074).
 xa_std_f64_from_ratio(Num, Den, Neg) ->
@@ -984,10 +1056,15 @@ xa_std_f64_from_ratio(Num, Den, Neg) ->
         true -> (K0 + 1);
         false -> K0
     end,
-    xa_std_f64_round(Num, Den, case (K1 > 1074) of
-    true -> 1074;
-    false -> K1
-end, Neg).
+    xa_std_f64_round(
+        Num,
+        Den,
+        case (K1 > 1074) of
+            true -> 1074;
+            false -> K1
+        end,
+        Neg
+    ).
 
 %% Converts decimal d * 10^e to f64, short-circuiting guaranteed overflow/underflow before exact BigInt scaling.
 xa_std_f64_conv(D, E, L, Neg) ->
@@ -1040,10 +1117,15 @@ xa_std_f64_exp_val(S, I, N, Acc) ->
             C = al_at(S, I),
             case ((C >= 48) andalso (C =< 57)) of
                 true ->
-                    xa_std_f64_exp_val(S, (I + 1), N, case (Acc > 100000000000000) of
-    true -> Acc;
-    false -> ((Acc * 10) + (C - 48))
-end);
+                    xa_std_f64_exp_val(
+                        S,
+                        (I + 1),
+                        N,
+                        case (Acc > 100000000000000) of
+                            true -> Acc;
+                            false -> ((Acc * 10) + (C - 48))
+                        end
+                    );
                 false -> Acc
             end
     end.
@@ -1128,7 +1210,12 @@ xa_std_f64_parse(S) ->
         true -> al_sub(S, (E1 + 1), E2);
         false -> ""
     end,
-    xa_std_f64_from_digits((al_sub(S, I1, E1) ++ Fs), al_len(Fs), xa_std_f64_exp(S, E2, N), ((C0 =:= 45) andalso ((E1 > I1) orelse (E2 > (E1 + 1))))).
+    xa_std_f64_from_digits(
+        (al_sub(S, I1, E1) ++ Fs),
+        al_len(Fs),
+        xa_std_f64_exp(S, E2, N),
+        ((C0 =:= 45) andalso ((E1 > I1) orelse (E2 > (E1 + 1))))
+    ).
 
 %% Maps a 4-bit nibble (0..15) to its lowercase hex digit for JSON \u00xx escapes.
 xa_std_jx_hex(D) ->
@@ -1159,20 +1246,40 @@ xa_std_jx_in(S, I, N, Lo, Hi) ->
 %% Validates a 4-byte UTF-8 sequence (0xF0..0xF4), rejecting overlong encodings and > U+10FFFF.
 xa_std_jx_seq4(S, I, N, C) ->
     case al_truthy(case (C =:= 240) of
-    true -> xa_std_jx_in(S, al_wrap((I + 1)), N, 144, 191);
-    false -> case (C =:= 244) of
-        true -> xa_std_jx_in(S, al_wrap((I + 1)), N, 128, 143);
-        false -> xa_std_jx_cont(S, al_wrap((I + 1)), N)
-    end
-end) of true -> case al_truthy(xa_std_jx_cont(S, al_wrap((I + 2)), N)) of true -> xa_std_jx_cont(S, al_wrap((I + 3)), N); false -> nil end; false -> nil end.
+        true -> xa_std_jx_in(S, al_wrap((I + 1)), N, 144, 191);
+        false -> case (C =:= 244) of
+            true -> xa_std_jx_in(S, al_wrap((I + 1)), N, 128, 143);
+            false -> xa_std_jx_cont(S, al_wrap((I + 1)), N)
+        end
+    end) of
+        true ->
+            case al_truthy(xa_std_jx_cont(S, al_wrap((I + 2)), N)) of
+                true ->
+                    xa_std_jx_cont(S, al_wrap((I + 3)), N);
+                false -> nil
+            end;
+        false -> nil
+    end.
 
 %% Validates a 3-byte UTF-8 sequence (0xE0..0xEF), rejecting overlong encodings and UTF-16 surrogates.
 xa_std_jx_seq3(S, I, N, C) ->
     case (C =:= 224) of
-        true -> case al_truthy(xa_std_jx_in(S, al_wrap((I + 1)), N, 160, 191)) of true -> xa_std_jx_cont(S, al_wrap((I + 2)), N); false -> nil end;
+        true -> case al_truthy(xa_std_jx_in(S, al_wrap((I + 1)), N, 160, 191)) of
+            true ->
+                xa_std_jx_cont(S, al_wrap((I + 2)), N);
+            false -> nil
+        end;
         false -> case (C =:= 237) of
-            true -> case al_truthy(xa_std_jx_in(S, al_wrap((I + 1)), N, 128, 159)) of true -> xa_std_jx_cont(S, al_wrap((I + 2)), N); false -> nil end;
-            false -> case al_truthy(xa_std_jx_cont(S, al_wrap((I + 1)), N)) of true -> xa_std_jx_cont(S, al_wrap((I + 2)), N); false -> nil end
+            true -> case al_truthy(xa_std_jx_in(S, al_wrap((I + 1)), N, 128, 159)) of
+                true ->
+                    xa_std_jx_cont(S, al_wrap((I + 2)), N);
+                false -> nil
+            end;
+            false -> case al_truthy(xa_std_jx_cont(S, al_wrap((I + 1)), N)) of
+                true ->
+                    xa_std_jx_cont(S, al_wrap((I + 2)), N);
+                false -> nil
+            end
         end
     end.
 
@@ -1674,12 +1781,12 @@ xa_std_ms_merge(A, B, Acc, Dir) ->
         false -> case (B =:= nil orelse B =:= []) of
             true -> xa_std_ms_rev_onto(A, Acc);
             false -> case al_truthy(begin
-    C = xa_std_dcmp(al_car(A), al_car(B)),
-    case (Dir =:= 1) of
-        true -> (C =< 0);
-        false -> (C >= 0)
-    end
-end) of
+                C = xa_std_dcmp(al_car(A), al_car(B)),
+                case (Dir =:= 1) of
+                    true -> (C =< 0);
+                    false -> (C >= 0)
+                end
+            end) of
                 true -> xa_std_ms_merge(al_cdr(A), B, [al_car(A) | Acc], Dir);
                 false -> xa_std_ms_merge(A, al_cdr(B), [al_car(B) | Acc], Dir)
             end
@@ -1692,7 +1799,11 @@ xa_std_ms_pass(Runs, Dir, Acc) ->
         true -> Acc;
         false -> case al_null(al_cdr(Runs)) of
             true -> [lists:reverse(al_car(Runs)) | Acc];
-            false -> xa_std_ms_pass(al_cdr(al_cdr(Runs)), Dir, [xa_std_ms_merge(al_car(Runs), al_car(al_cdr(Runs)), nil, Dir) | Acc])
+            false -> xa_std_ms_pass(
+                al_cdr(al_cdr(Runs)),
+                Dir,
+                [xa_std_ms_merge(al_car(Runs), al_car(al_cdr(Runs)), nil, Dir) | Acc]
+            )
         end
     end.
 
@@ -1707,10 +1818,13 @@ xa_std_undeco_rev(Xs, Acc) ->
 xa_std_ms_loop(Runs, Dir) ->
     case al_null(al_cdr(Runs)) of
         true ->
-            xa_std_undeco_rev(case (Dir =:= 1) of
-    true -> lists:reverse(al_car(Runs));
-    false -> al_car(Runs)
-end, nil);
+            xa_std_undeco_rev(
+                case (Dir =:= 1) of
+                    true -> lists:reverse(al_car(Runs));
+                    false -> al_car(Runs)
+                end,
+                nil
+            );
         false -> xa_std_ms_loop(xa_std_ms_pass(Runs, Dir, nil), al_wrap((0 - Dir)))
     end.
 
@@ -1894,7 +2008,10 @@ xa_std_sms_pass_asc(Runs, Acc) ->
         true -> Acc;
         false -> case al_null(al_cdr(Runs)) of
             true -> [lists:reverse(al_car(Runs)) | Acc];
-            false -> xa_std_sms_pass_asc(al_cdr(al_cdr(Runs)), [xa_std_sms_merge_asc(al_car(Runs), al_car(al_cdr(Runs)), nil) | Acc])
+            false -> xa_std_sms_pass_asc(
+                al_cdr(al_cdr(Runs)),
+                [xa_std_sms_merge_asc(al_car(Runs), al_car(al_cdr(Runs)), nil) | Acc]
+            )
         end
     end.
 
@@ -1904,7 +2021,10 @@ xa_std_sms_pass_desc(Runs, Acc) ->
         true -> Acc;
         false -> case al_null(al_cdr(Runs)) of
             true -> [lists:reverse(al_car(Runs)) | Acc];
-            false -> xa_std_sms_pass_desc(al_cdr(al_cdr(Runs)), [xa_std_sms_merge_desc(al_car(Runs), al_car(al_cdr(Runs)), nil) | Acc])
+            false -> xa_std_sms_pass_desc(
+                al_cdr(al_cdr(Runs)),
+                [xa_std_sms_merge_desc(al_car(Runs), al_car(al_cdr(Runs)), nil) | Acc]
+            )
         end
     end.
 
@@ -1961,17 +2081,25 @@ xa_std_sort_str_keys(A, B, C, D, R4) ->
             T6 = al_cdr(T5),
             case (T6 =:= nil orelse T6 =:= []) of
                 true ->
-                    xa_std_sms_merge_desc(xa_std_sort4_str_desc(A, B, C, D), case (xa_std_cmp_str(E, F) >= 0) of
-    true -> R4;
-    false -> [F | [E]]
-end, nil);
+                    xa_std_sms_merge_desc(
+                        xa_std_sort4_str_desc(A, B, C, D),
+                        case (xa_std_cmp_str(E, F) >= 0) of
+                            true -> R4;
+                            false -> [F | [E]]
+                        end,
+                        nil
+                    );
                 false ->
                     G = al_car(T6),
                     T7 = al_cdr(T6),
                     case (T7 =:= nil orelse T7 =:= []) of
                         true -> xa_std_sms_merge_desc(xa_std_sort4_str_desc(A, B, C, D), xa_std_sort3_str_desc(E, F, G), nil);
                         false -> case al_null(al_cdr(T7)) of
-                            true -> xa_std_sms_merge_desc(xa_std_sort4_str_desc(A, B, C, D), xa_std_sort4_str_desc(E, F, G, al_car(T7)), nil);
+                            true -> xa_std_sms_merge_desc(
+                                xa_std_sort4_str_desc(A, B, C, D),
+                                xa_std_sort4_str_desc(E, F, G, al_car(T7)),
+                                nil
+                            );
                             false -> xa_std_sms_loop(xa_std_sms_runs4(R4, [xa_std_sort4_str(A, B, C, D)]), true)
                         end
                     end
@@ -2009,7 +2137,11 @@ xa_std_sort_keys(Ks) ->
                                             true -> xa_std_sort4_str(A, B, C, D);
                                             false -> xa_std_ms_loop(xa_std_ms_singles(Ks, nil), 1)
                                         end;
-                                        false -> case (is_list(A) andalso is_list(B) andalso is_list(C) andalso is_list(D) andalso al_truthy(xa_std_all_str_p(T4))) of
+                                        false -> case (is_list(A) andalso
+                                            is_list(B) andalso
+                                            is_list(C) andalso
+                                            is_list(D) andalso
+                                            al_truthy(xa_std_all_str_p(T4))) of
                                             true -> xa_std_sort_str_keys(A, B, C, D, T4);
                                             false -> xa_std_ms_loop(xa_std_ms_singles(Ks, nil), 1)
                                         end

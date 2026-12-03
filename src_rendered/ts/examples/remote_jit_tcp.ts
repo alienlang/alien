@@ -115,7 +115,31 @@ function astBoundedP(form: unknown, maxNodes: bigint, maxDepth: bigint): boolean
  */
 // local
 function validReqFieldsP(replyPid: unknown, replyPort: unknown, code: unknown, fnName: unknown): boolean {
-  return (al_truthy(pidp(replyPid)) ? (numberp(replyPort) ? ((replyPort >= 1024n) ? ((replyPort <= 65535n) ? (pairp(code) ? (al_truthy(astBoundedP(code, 4096n, 64n)) ? (stringp(fnName) && (al_bool((al_len(fnName) > 0n)) && al_bool((al_len(fnName) <= 128n)))) : null) : null) : null) : null) : null) : null);
+  return (
+    al_truthy(pidp(replyPid))
+      ? (
+        numberp(replyPort)
+          ? (
+            (replyPort >= 1024n)
+              ? (
+                (replyPort <= 65535n)
+                  ? (
+                    pairp(code)
+                      ? (
+                        al_truthy(astBoundedP(code, 4096n, 64n))
+                          ? (stringp(fnName) && (al_bool((al_len(fnName) > 0n)) && al_bool((al_len(fnName) <= 128n))))
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
 }
 
 /** Strips trailing CR/LF characters from sys-exec stdout strings such as mktemp paths and ports. */
@@ -161,22 +185,30 @@ export function srvLoop(): unknown {
     const __xar_m = __xar_msg[1];
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "JitBye")) {
       return sym("bye");
-    } else if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "JitReq") && ((replyPid, replyPort, code, fnName, payload) => al_truthy(validReqFieldsP(replyPid, replyPort, code, fnName)))(__xar_m.replyPid, __xar_m.replyPort, __xar_m.code, __xar_m.fnName, __xar_m.payload)) {
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "JitReq")) {
       const replyPid = __xar_m.replyPid;
       const replyPort = __xar_m.replyPort;
       const code = __xar_m.code;
       const fnName = __xar_m.fnName;
       const payload = __xar_m.payload;
-      const sbRes = xaJitSandbox(code, fnName, [payload], "none", 1048576n, 100000n);
-      const jitAns = ((vecp(sbRes) && al_eq(al_at(sbRes, 0n), sym("ok"))) ? al_at(sbRes, 1n) : [sym("sandbox-err"), sbRes]);
-      xaTry((() => {
-  nodeConnect(2n, "127.0.0.1", replyPort);
-  return send(replyPid, JitResp(sym("remote-jit-ok"), self(), jitAns));
-}));
-      return srvLoop();
-    } else {
-      return srvLoop();
+      if (al_truthy(validReqFieldsP(replyPid, replyPort, code, fnName))) {
+        const sbRes = xaJitSandbox(code, fnName, [payload], "none", 1048576n, 100000n);
+        const jitAns = (
+          (vecp(sbRes) && al_eq(al_at(sbRes, 0n), sym("ok")))
+            ? al_at(sbRes, 1n)
+            : [sym("sandbox-err"), sbRes]
+        );
+        xaTry(
+          (() => {
+            nodeConnect(2n, "127.0.0.1", replyPort);
+            return send(replyPid, JitResp(sym("remote-jit-ok"), self(), jitAns));
+          })
+        );
+        return srvLoop();
+      }
     }
+    return srvLoop();
   }
 }
 
@@ -192,25 +224,40 @@ export function runServer(port: Port): unknown {
 export function runClient(srvPort: Port, cliPort: Port): readonly unknown[] {
   nodeConnect(1n, "127.0.0.1", srvPort);
   const remoteMain = makePid(1n, 1n);
-  const code = [[sym("def"), sym("agent-task"), [sym("m")], [sym("list"), [sym("get"), sym("m"), [sym("quote"), sym("kind")]], [sym("*"), [sym("get"), sym("m"), [sym("quote"), sym("n")]], 2n], [sym("len"), [sym("get"), sym("m"), [sym("quote"), sym("v")]]]]]];
-  const m: PayloadMap = new Map([[sym("kind"), sym("shipped-ast")], [sym("n"), 1000000000000000000000000000000n], [sym("v"), [10n, 20n, 30n, 40n]]]);
+  const code = [
+    [
+      sym("def"),
+      sym("agent-task"),
+      [sym("m")],
+      [
+        sym("list"),
+        [sym("get"), sym("m"), [sym("quote"), sym("kind")]],
+        [sym("*"), [sym("get"), sym("m"), [sym("quote"), sym("n")]], 2n],
+        [sym("len"), [sym("get"), sym("m"), [sym("quote"), sym("v")]]]
+      ]
+    ]
+  ];
+  const m: PayloadMap = new Map([
+    [sym("kind"), sym("shipped-ast")],
+    [sym("n"), 1000000000000000000000000000000n],
+    [sym("v"), [10n, 20n, 30n, 40n]]
+  ]);
   const _s = send(remoteMain, JitReq(self(), cliPort, code, "agent-task", m));
   const ans = (() => {
-  const __xar_msg = recvTimeout(5000n); // recv-match
-  if (__xar_msg === null) {
-    throw new Error("Remote JIT client timed out");
-  } else {
-    const __xar_m = __xar_msg[1];
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "JitResp")) {
-      const tag = __xar_m.tag;
-      const worker = __xar_m.worker;
-      const res = __xar_m.ans;
-      return [tag, worker, res];
+    const __xar_msg = recvTimeout(5000n); // recv-match
+    if (__xar_msg === null) {
+      throw new Error("Remote JIT client timed out");
     } else {
+      const __xar_m = __xar_msg[1];
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "JitResp")) {
+        const tag = __xar_m.tag;
+        const worker = __xar_m.worker;
+        const res = __xar_m.ans;
+        return [tag, worker, res];
+      }
       return null;
     }
-  }
-})();
+  })();
   send(remoteMain, JitBye());
   return ans;
 }
@@ -218,14 +265,27 @@ export function runClient(srvPort: Port, cliPort: Port): readonly unknown[] {
 /** Background actor that launches the separate JIT server process via sys-exec and reports its exit tuple. */
 /** @caps (!actors !exec) */
 export function spawnSrv(parent: Pid, comp: string, srvLp: string, port: Port): unknown {
-  return send(parent, sysExec([comp, "--jit-aln", srvLp, "--call", "run-server", "--args", ("(" + String(port) + ")")], ""));
+  return send(
+    parent,
+    sysExec(
+      [comp, "--jit-aln", srvLp, "--call", "run-server", "--args", ("(" + String(port) + ")")],
+      ""
+    )
+  );
 }
 
 /** Creates a private 0700 temp directory (umask 077) for staging the server script, failing on bad output. */
 // local
 /** @caps !exec */
 function mkPrivDir(): string {
-  const ex = sysExec(["/bin/sh", "-c", "PATH=/usr/bin:/bin; umask 077; mktemp -d \"${TMPDIR:-/tmp}/alien_tcp_srv.XXXXXXXX\""], "");
+  const ex = sysExec(
+    [
+      "/bin/sh",
+      "-c",
+      "PATH=/usr/bin:/bin; umask 077; mktemp -d \"${TMPDIR:-/tmp}/alien_tcp_srv.XXXXXXXX\""
+    ],
+    ""
+  );
   const rc = nth(0n, ex);
   const td = rstripNlLoop(nth(1n, ex), al_len(nth(1n, ex)));
   if (((rc === 0n) && (al_len(td) > 0n) && (al_at(td, 0n) === 47n))) {
@@ -239,7 +299,14 @@ function mkPrivDir(): string {
 // local
 /** @caps !exec */
 function randomPort(): Port {
-  const r = sysExec(["/bin/sh", "-c", "PATH=/usr/bin:/bin; echo $((20000 + $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 12000))"], "");
+  const r = sysExec(
+    [
+      "/bin/sh",
+      "-c",
+      "PATH=/usr/bin:/bin; echo $((20000 + $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 12000))"
+    ],
+    ""
+  );
   const out = rstripNlLoop(nth(1n, r), al_len(nth(1n, r)));
   if (((nth(0n, r) === 0n) && (al_len(out) > 0n))) {
     return al_int(out);
@@ -262,21 +329,20 @@ export function demo(compilerBin: string): unknown {
   const _wait = recvTimeout(400n);
   const res = runClient(p1, p2);
   const _srvDone = (() => {
-  const __xar_msg = recvTimeout(2000n); // recv-match
-  if (__xar_msg === null) {
-    return null;
-  } else {
-    const __xar_m = __xar_msg[1];
-    if ((isPair(__xar_m) && true && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
-      const _rc = head(__xar_m);
-      const _out = head(tail(__xar_m));
-      const _err = head(tail(tail(__xar_m)));
-      return true;
+    const __xar_msg = recvTimeout(2000n); // recv-match
+    if (__xar_msg === null) {
+      return null;
     } else {
+      const __xar_m = __xar_msg[1];
+      if ((isPair(__xar_m) && true && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
+        const _rc = head(__xar_m);
+        const _out = head(tail(__xar_m));
+        const _err = head(tail(tail(__xar_m)));
+        return true;
+      }
       return null;
     }
-  }
-})();
+  })();
   const _rm = sysExec(["/bin/rm", "-rf", "--", td], "");
   return res;
 }

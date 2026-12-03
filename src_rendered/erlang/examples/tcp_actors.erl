@@ -15,7 +15,9 @@
 % local
 % -spec valid_tcp_req_p(any(), any()) -> boolean().
 valid_tcp_req_p(N, Vals) ->
-    (is_number(N) andalso (not is_float(N)) andalso (is_tuple(Vals) andalso element(1, Vals) =:= al_vec)).
+    (is_number(N) andalso
+        (not is_float(N)) andalso
+        (is_tuple(Vals) andalso element(1, Vals) =:= al_vec)).
 
 %% Builds the TcpOk reply carrying twice the received integer and the vector's element count.
 % local
@@ -57,7 +59,16 @@ run_client(ServerPort) ->
 % !caps: (!actors !exec)
 % -spec spawn_server(pid(), string(), port(), port()) -> any().
 spawn_server(Parent, Program, ServerPort, ClientPort) ->
-    (Parent ! sys_exec([Program, "--call", "run-server", "--args", ("(" ++ al_str(ServerPort) ++ " " ++ al_str(ClientPort) ++ ")")], "")).
+    (Parent ! sys_exec(
+    [
+        Program,
+        "--call",
+        "run-server",
+        "--args",
+        ("(" ++ al_str(ServerPort) ++ " " ++ al_str(ClientPort) ++ ")")
+    ],
+    ""
+)).
 
 %% Picks a local port pair, listens as node 2, spawns the server process, and verifies the client round-trip.
 % !caps: (!io !net !exec !actors)
@@ -83,7 +94,9 @@ demo() ->
     after 2000 ->
         -1
     end,
-    case ((is_list(Result) andalso Result =/= []) andalso (al_car(Result) =:= 'tcp-actors-ok') andalso (ServerRc == 0)) of
+    case ((is_list(Result) andalso Result =/= []) andalso
+        (al_car(Result) =:= 'tcp-actors-ok') andalso
+        (ServerRc == 0)) of
         true -> Result;
         false -> error("Actor exchange did not complete")
     end.

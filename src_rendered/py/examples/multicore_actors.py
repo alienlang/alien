@@ -142,5 +142,20 @@ def demo():
     b2 = nth(2, r2)
     fv1 = nth(3, r1)
     uv1 = nth(4, r1)
-    return [sym("actors-ok"), [sym("workers"), 4, sym("fib30x4"), total], [sym("zerocopy-bytes"), nth(0, r1), sym("ptr-eq-1"), al_eq(sb, b1), sym("ptr-eq-2"), al_eq(b1, b2), sym("f32-sum"), f64_to_int(sum(fv1)), sym("u8-sum"), sum(uv1)]]
+    return [
+        sym("actors-ok"),
+        [sym("workers"), 4, sym("fib30x4"), total],
+        [
+            sym("zerocopy-bytes"),
+            nth(0, r1),
+            sym("ptr-eq-1"),
+            al_eq(sb, b1),
+            sym("ptr-eq-2"),
+            al_eq(b1, b2),
+            sym("f32-sum"),
+            f64_to_int(sum(fv1)),
+            sym("u8-sum"),
+            sum(uv1)
+        ]
+    ]
 

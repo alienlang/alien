@@ -123,9 +123,9 @@ func xaAirM4bTmplDigitsP(s any, i any, j any) any {
 	if (i >= j) {
 		return true
 	} else if alTruthy(func() any {
-	c := alAt(s, i)
-	return ((c >= 48) && (c <= 57))
-}()) {
+		c := alAt(s, i)
+		return ((c >= 48) && (c <= 57))
+	}()) {
 		return xaAirM4bTmplDigitsP(s, alWrap((i + 1)), j)
 	} else {
 		return nil
@@ -267,7 +267,14 @@ func xaAirM4bTmplIndex(text any) any {
 		} else {
 			dict := xaAirListToVec(xaAirM4bTmplWords(text, 0, e1, nil))
 			recs := xaAirM4bTmplRecords(lut, text, alWrap((e2 + 1)), n, dict, map[any]any{}, map[any]any{})
-			return []any{text, dict, xaAirM4bTmplPieces(lut, text, alWrap((e1 + 1)), e2, nil), alHead(recs), lut, alTail(recs)}
+			return []any{
+				text,
+				dict,
+				xaAirM4bTmplPieces(lut, text, alWrap((e1 + 1)), e2, nil),
+				alHead(recs),
+				lut,
+				alTail(recs),
+			}
 		}
 	}
 }
@@ -473,14 +480,14 @@ func xaAirM4bTmplLink(index any, start any, mod any, sst any, sdefs any) any {
 	labels := nth(2, ev)
 	bc := xaAirM4bTmplBclos(lut, s, alHead(ev), end, dict, nil)
 	sst1 := func() any {
-	if (kind == 65) {
-		return xaAirM4bTmplAlign(sst)
-	} else if (kind == 85) {
-		return sst
-	} else {
-		return xaAirM4bTmplCorrupt()
-	}
-}()
+		if (kind == 65) {
+			return xaAirM4bTmplAlign(sst)
+		} else if (kind == 85) {
+			return sst
+		} else {
+			return xaAirM4bTmplCorrupt()
+		}
+	}()
 	pos := alHead(sst1)
 	df := xaAirM4bTmplDefs(lut, s, alHead(bc), end, dict, labels, pos, nth(1, sst1), sdefs)
 	dt := xaAirM4bTmplData(lut, s, alHead(df), end, dict, labels, nth(1, ev))
@@ -490,7 +497,12 @@ func xaAirM4bTmplLink(index any, start any, mod any, sst any, sdefs any) any {
 	if (gap < 0) {
 		return xaAirM4bTmplCorrupt()
 	} else {
-		return []any{xaAirM4bCmodSetId(m1, alWrap((xaCmodXcmid(m1) + gap))), []any{alHead(code), nth(1, df), alTail(code)}, nth(2, df), alTail(bc)}
+		return []any{
+			xaAirM4bCmodSetId(m1, alWrap((xaCmodXcmid(m1) + gap))),
+			[]any{alHead(code), nth(1, df), alTail(code)},
+			nth(2, df),
+			alTail(bc),
+		}
 	}
 }
 

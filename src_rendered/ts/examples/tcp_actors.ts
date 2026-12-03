@@ -74,14 +74,15 @@ export function runServer(serverPort: Port, clientPort: Port): unknown {
     throw new Error("Actor server timed out");
   } else {
     const __xar_m = __xar_msg[1];
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "TcpReq") && ((n, vals) => al_truthy(validTcpReqP(n, vals)))(__xar_m.n, __xar_m.values)) {
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "TcpReq")) {
       const n = __xar_m.n;
       const vals = __xar_m.values;
-      nodeConnect(2n, "127.0.0.1", clientPort);
-      return send(makePid(2n, 1n), buildTcpReply(n, vals));
-    } else {
-      throw new Error("Invalid actor request");
+      if (al_truthy(validTcpReqP(n, vals))) {
+        nodeConnect(2n, "127.0.0.1", clientPort);
+        return send(makePid(2n, 1n), buildTcpReply(n, vals));
+      }
     }
+    throw new Error("Invalid actor request");
   }
 }
 
@@ -95,21 +96,34 @@ export function runClient(serverPort: Port): readonly unknown[] {
     throw new Error("Actor client timed out");
   } else {
     const __xar_m = __xar_msg[1];
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "TcpOk") && ((tag, doubled, count) => al_eq(tag, sym("tcp-actors-ok")))(__xar_m.tag, __xar_m.doubled, __xar_m.count)) {
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "TcpOk")) {
       const tag = __xar_m.tag;
       const doubled = __xar_m.doubled;
       const count = __xar_m.count;
-      return [tag, doubled, count];
-    } else {
-      return null;
+      if (al_eq(tag, sym("tcp-actors-ok"))) {
+        return [tag, doubled, count];
+      }
     }
+    return null;
   }
 }
 
 /** Background actor that re-execs this binary with --call run-server and forwards its exit tuple. */
 /** @caps (!actors !exec) */
 export function spawnServer(parent: Pid, program: string, serverPort: Port, clientPort: Port): unknown {
-  return send(parent, sysExec([program, "--call", "run-server", "--args", ("(" + String(serverPort) + " " + String(clientPort) + ")")], ""));
+  return send(
+    parent,
+    sysExec(
+      [
+        program,
+        "--call",
+        "run-server",
+        "--args",
+        ("(" + String(serverPort) + " " + String(clientPort) + ")")
+      ],
+      ""
+    )
+  );
 }
 
 /** Picks a local port pair, listens as node 2, spawns the server process, and verifies the client round-trip. */
@@ -123,38 +137,36 @@ export function demo(): unknown {
   const program = al_list_head_or(sysArgv(), "");
   const _worker = spawn(spawnServer, [parent, program, serverPort, clientPort]);
   const earlyExit = (() => {
-  const __xar_msg = recvTimeout(200n); // recv-match
-  if (__xar_msg === null) {
-    return null;
-  } else {
-    const __xar_m = __xar_msg[1];
-    if ((isPair(__xar_m) && true && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
-      const rc = head(__xar_m);
-      const _out = head(tail(__xar_m));
-      const _err = head(tail(tail(__xar_m)));
-      throw new Error(("Actor server exited early with code " + String(rc)));
+    const __xar_msg = recvTimeout(200n); // recv-match
+    if (__xar_msg === null) {
+      return null;
     } else {
+      const __xar_m = __xar_msg[1];
+      if ((isPair(__xar_m) && true && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
+        const rc = head(__xar_m);
+        const _out = head(tail(__xar_m));
+        const _err = head(tail(tail(__xar_m)));
+        throw new Error(("Actor server exited early with code " + String(rc)));
+      }
       return null;
     }
-  }
-})();
+  })();
   const result = (al_truthy(earlyExit) ? earlyExit : runClient(serverPort));
   const serverRc = (() => {
-  const __xar_msg = recvTimeout(2000n); // recv-match
-  if (__xar_msg === null) {
-    return -1n;
-  } else {
-    const __xar_m = __xar_msg[1];
-    if ((isPair(__xar_m) && true && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
-      const rc = head(__xar_m);
-      const _out = head(tail(__xar_m));
-      const _err = head(tail(tail(__xar_m)));
-      return rc;
+    const __xar_msg = recvTimeout(2000n); // recv-match
+    if (__xar_msg === null) {
+      return -1n;
     } else {
+      const __xar_m = __xar_msg[1];
+      if ((isPair(__xar_m) && true && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
+        const rc = head(__xar_m);
+        const _out = head(tail(__xar_m));
+        const _err = head(tail(tail(__xar_m)));
+        return rc;
+      }
       return null;
     }
-  }
-})();
+  })();
   if ((pairp(result) && al_eq(head(result), sym("tcp-actors-ok")) && (serverRc === 0n))) {
     return result;
   } else {

@@ -96,13 +96,14 @@ function collectResults(k: bigint, acc: bigint): bigint {
       throw new Error("Timed out waiting for actor worker result");
     } else {
       const __xar_m = __xar_msg[1];
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "WorkResult") && ((id, val) => (id > 0n))(__xar_m.id, __xar_m.val)) {
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "WorkResult")) {
         const id = __xar_m.id;
         const val = __xar_m.val;
-        return collectResults((k - 1n), (acc + val));
-      } else {
-        return null;
+        if ((id > 0n)) {
+          return collectResults((k - 1n), (acc + val));
+        }
       }
+      return null;
     }
   }
 }
@@ -121,9 +122,8 @@ function echoBin(parent: Pid): unknown {
       const fv = __xar_m.f32s;
       const uv = __xar_m.u8s;
       return send(parent, EchoReply(al_len(b), al_at(b, 0n), b, fv, uv));
-    } else {
-      return null;
     }
+    return null;
   }
 }
 
@@ -136,16 +136,17 @@ function recvEcho(): EchoTuple {
     throw new Error("Timed out waiting for EchoReply");
   } else {
     const __xar_m = __xar_msg[1];
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "EchoReply") && ((nb, b0, buf, fv, uv) => (nb > 0n))(__xar_m.nbytes, __xar_m.b0, __xar_m.buf, __xar_m.f32s, __xar_m.u8s)) {
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "EchoReply")) {
       const nb = __xar_m.nbytes;
       const b0 = __xar_m.b0;
       const buf = __xar_m.buf;
       const fv = __xar_m.f32s;
       const uv = __xar_m.u8s;
-      return [nb, b0, buf, fv, uv];
-    } else {
-      return null;
+      if ((nb > 0n)) {
+        return [nb, b0, buf, fv, uv];
+      }
     }
+    return null;
   }
 }
 
@@ -170,6 +171,21 @@ export function demo(): unknown {
   const b2 = nth(2n, r2);
   const fv1 = nth(3n, r1);
   const uv1 = nth(4n, r1);
-  return [sym("actors-ok"), [sym("workers"), 4n, sym("fib30x4"), total], [sym("zerocopy-bytes"), nth(0n, r1), sym("ptr-eq-1"), al_eq(sb, b1), sym("ptr-eq-2"), al_eq(b1, b2), sym("f32-sum"), f64ToInt(fv1.reduce((a, b) => a + b, 0)), sym("u8-sum"), uv1.reduce((a, b) => a + BigInt(b), 0n)]];
+  return [
+    sym("actors-ok"),
+    [sym("workers"), 4n, sym("fib30x4"), total],
+    [
+      sym("zerocopy-bytes"),
+      nth(0n, r1),
+      sym("ptr-eq-1"),
+      al_eq(sb, b1),
+      sym("ptr-eq-2"),
+      al_eq(b1, b2),
+      sym("f32-sum"),
+      f64ToInt(fv1.reduce((a, b) => a + b, 0)),
+      sym("u8-sum"),
+      uv1.reduce((a, b) => a + BigInt(b), 0n)
+    ]
+  ];
 }
 

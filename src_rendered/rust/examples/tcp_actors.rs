@@ -59,7 +59,10 @@ pub fn run_server(server_port: Port, client_port: Port) -> Val {
 // !caps: (!actors !net)
 pub fn run_client(server_port: Port) -> Vec<Val> {
     node_connect(1, "127.0.0.1", server_port);
-    send(make_pid(1, 1), TcpMsg::TcpReq(bigint("1000000000000000000000000000000"), vec![10, 20, 30, 40]));
+    send(
+        make_pid(1, 1),
+        TcpMsg::TcpReq(bigint("1000000000000000000000000000000"), vec![10, 20, 30, 40])
+    );
     let __xar_msg = recv_timeout(2000); // recv-match
     match __xar_msg {
         None => {
@@ -79,7 +82,19 @@ pub fn run_client(server_port: Port) -> Vec<Val> {
 /// Background actor that re-execs this binary with --call run-server and forwards its exit tuple.
 // !caps: (!actors !exec)
 pub fn spawn_server(parent: Pid, program: String, server_port: Port, client_port: Port) -> Val {
-    send(parent, sys_exec(vec![program, "--call", "run-server", "--args", concat("(", server_port.to_string(), " ", client_port.to_string(), ")")], ""))
+    send(
+        parent,
+        sys_exec(
+            vec![
+                program,
+                "--call",
+                "run-server",
+                "--args",
+                concat("(", server_port.to_string(), " ", client_port.to_string(), ")")
+            ],
+            ""
+        )
+    )
 }
 
 /// Picks a local port pair, listens as node 2, spawns the server process, and verifies the client round-trip.
@@ -93,42 +108,42 @@ pub fn demo() -> Val {
     let program = al_list_head_or(sys_argv(), "");
     let _worker = spawn(spawn_server, vec![parent, program, server_port, client_port]);
     let early_exit = {
-    let __xar_msg = recv_timeout(200); // recv-match
-    match __xar_msg {
-        None => {
-            None
-        }
-        Some(__xar_m) => {
-            if (is_pair(__xar_m) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) {
-                let rc = head(__xar_m);
-                let _out = head(tail(__xar_m));
-                let _err = head(tail(tail(__xar_m)));
-                panic!("{}", concat("Actor server exited early with code ", rc.to_string()));
-            } else {
+        let __xar_msg = recv_timeout(200); // recv-match
+        match __xar_msg {
+            None => {
                 None
             }
+            Some(__xar_m) => {
+                if (is_pair(__xar_m) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) {
+                    let rc = head(__xar_m);
+                    let _out = head(tail(__xar_m));
+                    let _err = head(tail(tail(__xar_m)));
+                    panic!("{}", concat("Actor server exited early with code ", rc.to_string()));
+                } else {
+                    None
+                }
+            }
         }
-    }
-};
+    };
     let result = (if al_truthy(early_exit) { early_exit } else { run_client(server_port) });
     let server_rc = {
-    let __xar_msg = recv_timeout(2000); // recv-match
-    match __xar_msg {
-        None => {
-            -1
-        }
-        Some(__xar_m) => {
-            if (is_pair(__xar_m) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) {
-                let rc = head(__xar_m);
-                let _out = head(tail(__xar_m));
-                let _err = head(tail(tail(__xar_m)));
-                rc
-            } else {
-                None
+        let __xar_msg = recv_timeout(2000); // recv-match
+        match __xar_msg {
+            None => {
+                -1
+            }
+            Some(__xar_m) => {
+                if (is_pair(__xar_m) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) {
+                    let rc = head(__xar_m);
+                    let _out = head(tail(__xar_m));
+                    let _err = head(tail(tail(__xar_m)));
+                    rc
+                } else {
+                    None
+                }
             }
         }
-    }
-};
+    };
     if (pairp(result) && al_eq(head(result), sym("tcp-actors-ok")) && (server_rc == 0)) {
         result
     } else {

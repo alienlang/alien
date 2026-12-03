@@ -122,14 +122,15 @@ func runServer(serverPort Port, clientPort Port) any {
 		panic("Actor server timed out")
 	} else {
 		__xar_m := alAt(__xar_msg, 1)
-		if func() bool { _, ok := __xar_m.(TcpReq); return ok }() && func(n any, vals any) bool { return alTruthy(validTcpReqP(n, vals)) }(__xar_m.(TcpReq).N, __xar_m.(TcpReq).Values) {
-			n := __xar_m.(TcpReq).N
-			vals := __xar_m.(TcpReq).Values
-			nodeConnect(2, "127.0.0.1", clientPort)
-			return send(makePid(2, 1), buildTcpReply(n, vals))
-		} else {
-			panic("Invalid actor request")
+		if __xar_v, ok := __xar_m.(TcpReq); ok {
+			n := __xar_v.N
+			vals := __xar_v.Values
+			if alTruthy(validTcpReqP(n, vals)) {
+				nodeConnect(2, "127.0.0.1", clientPort)
+				return send(makePid(2, 1), buildTcpReply(n, vals))
+			}
 		}
+		panic("Invalid actor request")
 	}
 }
 
@@ -137,27 +138,43 @@ func runServer(serverPort Port, clientPort Port) any {
 // !caps: (!actors !net)
 func runClient(serverPort Port) []any {
 	nodeConnect(1, "127.0.0.1", serverPort)
-	send(makePid(1, 1), TcpReq{N: alBigInt("1000000000000000000000000000000"), Values: []any{10, 20, 30, 40}})
+	send(
+		makePid(1, 1),
+		TcpReq{N: alBigInt("1000000000000000000000000000000"), Values: []any{10, 20, 30, 40}},
+	)
 	__xar_msg := alRecvTimeout(2000) // recv-match
 	if __xar_msg == nil {
 		panic("Actor client timed out")
 	} else {
 		__xar_m := alAt(__xar_msg, 1)
-		if func() bool { _, ok := __xar_m.(TcpOk); return ok }() && func(tag any, doubled any, count any) bool { return alEq(tag, alSym("tcp-actors-ok")) }(__xar_m.(TcpOk).Tag, __xar_m.(TcpOk).Doubled, __xar_m.(TcpOk).Count) {
-			tag := __xar_m.(TcpOk).Tag
-			doubled := __xar_m.(TcpOk).Doubled
-			count := __xar_m.(TcpOk).Count
-			return []any{tag, doubled, count}
-		} else {
-			return nil
+		if __xar_v, ok := __xar_m.(TcpOk); ok {
+			tag := __xar_v.Tag
+			doubled := __xar_v.Doubled
+			count := __xar_v.Count
+			if alEq(tag, alSym("tcp-actors-ok")) {
+				return []any{tag, doubled, count}
+			}
 		}
+		return nil
 	}
 }
 
 // Background actor that re-execs this binary with --call run-server and forwards its exit tuple.
 // !caps: (!actors !exec)
 func spawnServer(parent AlPid, program string, serverPort Port, clientPort Port) any {
-	return send(parent, sysExec([]any{program, "--call", "run-server", "--args", alCat("(", alStr(serverPort), " ", alStr(clientPort), ")")}, ""))
+	return send(
+		parent,
+		sysExec(
+			[]any{
+				program,
+				"--call",
+				"run-server",
+				"--args",
+				alCat("(", alStr(serverPort), " ", alStr(clientPort), ")"),
+			},
+			"",
+		),
+	)
 }
 
 // Picks a local port pair, listens as node 2, spawns the server process, and verifies the client round-trip.
@@ -171,38 +188,40 @@ func demo() any {
 	program := alListHeadOr(sysArgv(), "")
 	_worker := spawn(spawnServer, []any{parent, program, serverPort, clientPort})
 	earlyExit := func() any {
-	__xar_msg := alRecvTimeout(200) // recv-match
-	if __xar_msg == nil {
-		return nil
-	} else {
-		__xar_m := alAt(__xar_msg, 1)
-		if (alIsPair(__xar_m) && true && (alIsPair(alTail(__xar_m)) && true && (alIsPair(alTail(alTail(__xar_m))) && true && (alTail(alTail(alTail(__xar_m))) == nil)))) {
-			rc := alHead(__xar_m)
-			_out := alHead(alTail(__xar_m))
-			_err := alHead(alTail(alTail(__xar_m)))
-			panic(alCat("Actor server exited early with code ", alStr(rc)))
+		__xar_msg := alRecvTimeout(200) // recv-match
+		if __xar_msg == nil {
+			return nil
 		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if (alIsPair(__xar_m) &&
+				(alIsPair(alTail(__xar_m)) &&
+					(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+				rc := alHead(__xar_m)
+				_out := alHead(alTail(__xar_m))
+				_err := alHead(alTail(alTail(__xar_m)))
+				panic(alCat("Actor server exited early with code ", alStr(rc)))
+			}
 			return nil
 		}
-	}
-}()
+	}()
 	result := func() any { if alTruthy(earlyExit) { return earlyExit }; return runClient(serverPort) }()
 	serverRc := func() any {
-	__xar_msg := alRecvTimeout(2000) // recv-match
-	if __xar_msg == nil {
-		return -1
-	} else {
-		__xar_m := alAt(__xar_msg, 1)
-		if (alIsPair(__xar_m) && true && (alIsPair(alTail(__xar_m)) && true && (alIsPair(alTail(alTail(__xar_m))) && true && (alTail(alTail(alTail(__xar_m))) == nil)))) {
-			rc := alHead(__xar_m)
-			_out := alHead(alTail(__xar_m))
-			_err := alHead(alTail(alTail(__xar_m)))
-			return rc
+		__xar_msg := alRecvTimeout(2000) // recv-match
+		if __xar_msg == nil {
+			return -1
 		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if (alIsPair(__xar_m) &&
+				(alIsPair(alTail(__xar_m)) &&
+					(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+				rc := alHead(__xar_m)
+				_out := alHead(alTail(__xar_m))
+				_err := alHead(alTail(alTail(__xar_m)))
+				return rc
+			}
 			return nil
 		}
-	}
-}()
+	}()
 	if (pairp(result) && alEq(alHead(result), alSym("tcp-actors-ok")) && (serverRc == 0)) {
 		return result
 	} else {

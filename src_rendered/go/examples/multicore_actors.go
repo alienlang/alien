@@ -142,13 +142,14 @@ func collectResults(k int64, acc int64) int64 {
 			panic("Timed out waiting for actor worker result")
 		} else {
 			__xar_m := alAt(__xar_msg, 1)
-			if func() bool { _, ok := __xar_m.(WorkResult); return ok }() && func(id any, val any) bool { return (id > 0) }(__xar_m.(WorkResult).Id, __xar_m.(WorkResult).Val) {
-				id := __xar_m.(WorkResult).Id
-				val := __xar_m.(WorkResult).Val
-				return collectResults((k - 1), (acc + val))
-			} else {
-				return nil
+			if __xar_v, ok := __xar_m.(WorkResult); ok {
+				id := __xar_v.Id
+				val := __xar_v.Val
+				if (id > 0) {
+					return collectResults((k - 1), (acc + val))
+				}
 			}
+			return nil
 		}
 	}
 }
@@ -162,14 +163,13 @@ func echoBin(parent AlPid) any {
 		panic("Timed out waiting for BinBatch")
 	} else {
 		__xar_m := alAt(__xar_msg, 1)
-		if func() bool { _, ok := __xar_m.(BinBatch); return ok }() {
-			b := __xar_m.(BinBatch).Buf
-			fv := __xar_m.(BinBatch).F32s
-			uv := __xar_m.(BinBatch).U8s
+		if __xar_v, ok := __xar_m.(BinBatch); ok {
+			b := __xar_v.Buf
+			fv := __xar_v.F32s
+			uv := __xar_v.U8s
 			return send(parent, EchoReply{Nbytes: alLen(b), B0: alAt(b, 0), Buf: b, F32s: fv, U8s: uv})
-		} else {
-			return nil
 		}
+		return nil
 	}
 }
 
@@ -182,16 +182,17 @@ func recvEcho() EchoTuple {
 		panic("Timed out waiting for EchoReply")
 	} else {
 		__xar_m := alAt(__xar_msg, 1)
-		if func() bool { _, ok := __xar_m.(EchoReply); return ok }() && func(nb any, b0 any, buf any, fv any, uv any) bool { return (nb > 0) }(__xar_m.(EchoReply).Nbytes, __xar_m.(EchoReply).B0, __xar_m.(EchoReply).Buf, __xar_m.(EchoReply).F32s, __xar_m.(EchoReply).U8s) {
-			nb := __xar_m.(EchoReply).Nbytes
-			b0 := __xar_m.(EchoReply).B0
-			buf := __xar_m.(EchoReply).Buf
-			fv := __xar_m.(EchoReply).F32s
-			uv := __xar_m.(EchoReply).U8s
-			return []any{nb, b0, buf, fv, uv}
-		} else {
-			return nil
+		if __xar_v, ok := __xar_m.(EchoReply); ok {
+			nb := __xar_v.Nbytes
+			b0 := __xar_v.B0
+			buf := __xar_v.Buf
+			fv := __xar_v.F32s
+			uv := __xar_v.U8s
+			if (nb > 0) {
+				return []any{nb, b0, buf, fv, uv}
+			}
 		}
+		return nil
 	}
 }
 
@@ -216,6 +217,21 @@ func demo() any {
 	b2 := nth(2, r2)
 	fv1 := nth(3, r1)
 	uv1 := nth(4, r1)
-	return []any{alSym("actors-ok"), []any{alSym("workers"), 4, alSym("fib30x4"), total}, []any{alSym("zerocopy-bytes"), nth(0, r1), alSym("ptr-eq-1"), alEq(sb, b1), alSym("ptr-eq-2"), alEq(b1, b2), alSym("f32-sum"), f64ToInt(f32VecSum(fv1)), alSym("u8-sum"), u8VecSum(uv1)}}
+	return []any{
+		alSym("actors-ok"),
+		[]any{alSym("workers"), 4, alSym("fib30x4"), total},
+		[]any{
+			alSym("zerocopy-bytes"),
+			nth(0, r1),
+			alSym("ptr-eq-1"),
+			alEq(sb, b1),
+			alSym("ptr-eq-2"),
+			alEq(b1, b2),
+			alSym("f32-sum"),
+			f64ToInt(f32VecSum(fv1)),
+			alSym("u8-sum"),
+			u8VecSum(uv1),
+		},
+	}
 }
 

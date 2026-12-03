@@ -29,18 +29,18 @@ pub mod adt {
         pub fn unwrap_or(opt: Option<i64>, fallback: i64) -> i64 {
             debug_assert!((fallback >= 0));
             let result = {
-            match opt {
-                adt::core::Option::None => {
-                    fallback
+                match opt {
+                    adt::core::Option::None => {
+                        fallback
+                    }
+                    adt::core::Option::Some(v) if (v > 0) => {
+                        v
+                    }
+                    adt::core::Option::Some(_) => {
+                        fallback
+                    }
                 }
-                adt::core::Option::Some(v) if (v > 0) => {
-                    v
-                }
-                adt::core::Option::Some(_) => {
-                    fallback
-                }
-            }
-        };
+            };
             debug_assert!((result >= 0));
             result
         }
@@ -48,24 +48,24 @@ pub mod adt {
         /// Demonstrates nested Option/Result pattern matching with :when guards and a non-negative refinement.
         pub fn score_result(opt: Option<Result<i64, String>>) -> i64 {
             let result = {
-            match opt {
-                adt::core::Option::None => {
-                    0
+                match opt {
+                    adt::core::Option::None => {
+                        0
+                    }
+                    adt::core::Option::Some(adt::core::Result::Ok(n)) if (n > 10) => {
+                        (n * 2)
+                    }
+                    adt::core::Option::Some(adt::core::Result::Ok(n)) if (n > 0) => {
+                        n
+                    }
+                    adt::core::Option::Some(adt::core::Result::Ok(_)) => {
+                        0
+                    }
+                    adt::core::Option::Some(adt::core::Result::Err(_msg)) => {
+                        0
+                    }
                 }
-                adt::core::Option::Some(adt::core::Result::Ok(n)) if (n > 10) => {
-                    (n * 2)
-                }
-                adt::core::Option::Some(adt::core::Result::Ok(n)) if (n > 0) => {
-                    n
-                }
-                adt::core::Option::Some(adt::core::Result::Ok(_)) => {
-                    0
-                }
-                adt::core::Option::Some(adt::core::Result::Err(_msg)) => {
-                    0
-                }
-            }
-        };
+            };
             debug_assert!((result >= 0));
             result
         }
@@ -159,25 +159,58 @@ fn default_score(m: ScoreMap, key: String) -> i64 {
 pub fn demo() -> Val {
     let seed_pair = swap(cons(0, 19));
     let seed_val = apply_twice((|n| {
-    (n + 1)
-}), head(seed_pair));
+        (n + 1)
+    }), head(seed_pair));
     let boxed = adt::make_box(clamp_pos(seed_val));
     let opt_hit = adt::core::Option::adt::Some(adt::core::Result::adt::Ok(adt::box_val(boxed)));
     let opt_miss = adt::core::Option::adt::None;
     let defaults: ScoreMap = HashMap::from([("fallback", 7)]);
     let fallback = default_score(defaults, "fallback");
     let arena_res = {
-    let m0: HashMap<String, EntryVec> = HashMap::new(); // !unique
-    let m1: HashMap<String, EntryVec> = build_unique_index(0, 100, m0); // !unique
-    let orig_cnt = m1.len();
-    let m2: HashMap<String, EntryVec> = map_del(m1, "agent-0"); // !unique
-    let s_score = adt::score_result(opt_hit);
-    let s_none = adt::unwrap_or(opt_miss, fallback);
-    let (cnt, id, sq) = stats(m2, "agent-42");
-    vec![orig_cnt, cnt, id, sq, s_score, s_none]
-};
+        let m0: HashMap<String, EntryVec> = HashMap::new(); // !unique
+        let m1: HashMap<String, EntryVec> = build_unique_index(0, 100, m0); // !unique
+        let orig_cnt = m1.len();
+        let m2: HashMap<String, EntryVec> = map_del(m1, "agent-0"); // !unique
+        let s_score = adt::score_result(opt_hit);
+        let s_none = adt::unwrap_or(opt_miss, fallback);
+        let (cnt, id, sq) = stats(m2, "agent-42");
+        vec![orig_cnt, cnt, id, sq, s_score, s_none]
+    };
     let hdr = bytes_concat(vec!["ALIN", bytes_u32(1), bytes_u64(42)]);
     let simd = simd_summary();
-    vec![sym("pure-ok"), vec![sym("orig-len"), nth(0, arena_res), sym("after-del"), nth(1, arena_res), sym("id"), nth(2, arena_res), sym("sq"), nth(3, arena_res)], vec![sym("adt-score"), nth(4, arena_res), sym("adt-none"), nth(5, arena_res)], vec![sym("simd-f32-dot"), nth(0, simd), sym("i32-sum"), nth(1, simd), sym("u8-find"), nth(2, simd), sym("u8-sum"), nth(3, simd)], vec![sym("bytes-len"), hdr.len(), sym("magic"), (&hdr[0..4] /* approximate: byte-string sub, panics off a UTF-8 boundary */), sym("ver"), bytes_u32_at(hdr, 4), sym("val"), bytes_u64_at(hdr, 8)]]
+    vec![
+        sym("pure-ok"),
+        vec![
+            sym("orig-len"),
+            nth(0, arena_res),
+            sym("after-del"),
+            nth(1, arena_res),
+            sym("id"),
+            nth(2, arena_res),
+            sym("sq"),
+            nth(3, arena_res)
+        ],
+        vec![sym("adt-score"), nth(4, arena_res), sym("adt-none"), nth(5, arena_res)],
+        vec![
+            sym("simd-f32-dot"),
+            nth(0, simd),
+            sym("i32-sum"),
+            nth(1, simd),
+            sym("u8-find"),
+            nth(2, simd),
+            sym("u8-sum"),
+            nth(3, simd)
+        ],
+        vec![
+            sym("bytes-len"),
+            hdr.len(),
+            sym("magic"),
+            (&hdr[0..4] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+            sym("ver"),
+            bytes_u32_at(hdr, 4),
+            sym("val"),
+            bytes_u64_at(hdr, 8)
+        ]
+    ]
 }
 

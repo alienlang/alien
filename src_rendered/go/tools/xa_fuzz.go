@@ -412,7 +412,18 @@ func xafRngPick[A any](seed int64, xs []A) (any, any) {
 
 // Pool of integer literals emphasizing zero, small values, and signed 61-bit fixnum extremes.
 func xafIntBoundaryPool() XafzStrList {
-	return []any{"0", "1", "-1", "2", "-3", "7", "42", "1000", "1152921504606846975", "-1152921504606846976"}
+	return []any{
+		"0",
+		"1",
+		"-1",
+		"2",
+		"-3",
+		"7",
+		"42",
+		"1000",
+		"1152921504606846975",
+		"-1152921504606846976",
+	}
 }
 
 // Pool of small integer constants used for ADT leaves, struct fields, and stress parameters.
@@ -525,7 +536,13 @@ func xafGenIntProg(seed int64) (any, any) {
 	s3, v2, arg1 := xafGenIntExpr(s2, 2, nil, v1, true)
 	s4, v3, arg2 := xafGenIntExpr(s3, 2, nil, v2, true)
 	s5, v4, mbody := xafGenIntExpr(s4, 3, nil, v3, nil)
-	src := stringJoin([]any{alCat("(def f-help ((a i64) (b i64)) ", hbody, ")"), alCat("(def fuzz-main () (+ (f-help ", arg1, " ", arg2, ") ", mbody, "))")}, "\n")
+	src := stringJoin(
+		[]any{
+			alCat("(def f-help ((a i64) (b i64)) ", hbody, ")"),
+			alCat("(def fuzz-main () (+ (f-help ", arg1, " ", arg2, ") ", mbody, "))"),
+		},
+		"\n",
+	)
 	return s5, src
 }
 
@@ -566,7 +583,33 @@ func xafGenAdtProg(seed int64) (any, any) {
 	s9, useUpdate := xafRngRange(s8, 2)
 	wildTok := func() any { if (wildKind == 0) { return "_" }; return "t" }()
 	pExpr := func() any { if (useUpdate == 0) { return alCat("(make-fpair ", w1, " ", w2, ")") }; return alCat("(fpair-with-a (make-fpair ", w1, " ", w2, ") ", w3, ")") }()
-	src := stringJoin([]any{"(data FTree (FZero) (FLeaf (v i64)) (FNode (l FTree) (r FTree)))", "(struct FPair (a i64) (b i64))", "(def eval-ft ((tr FTree)) -> i64", "  (match tr", alCat("    ((FZero) ", w1, ")"), "    ((FLeaf v) v)", alCat("    ((FNode (FLeaf x) (FLeaf y)) (+ ", w2, " (+ x y)))"), alCat("    ((FNode (FLeaf x) _) (+ ", w3, " x))"), "    ((FNode l r) (+ (eval-ft l) (eval-ft r)))))", "(def mix-fp ((p FPair) (k i64)) -> i64", "  (+ (fpair-a p) (+ (fpair-b p) k)))", "(def nested-chk ((tr FTree)) -> i64", "  (match tr", alCat("    ((FNode (FNode (FLeaf a) _) _) (+ a ", w4, "))"), "    ((FNode _ (FLeaf b)) b)", "    ((FLeaf v) v)", alCat("    (", wildTok, " ", w1, ")))"), "(def fuzz-main () -> i64", alCat("  (let* ((tr1 ", t1, ")"), alCat("         (tr2 ", t2, ")"), alCat("         (fp ", pExpr, "))"), "    (+ (eval-ft tr1) (+ (nested-chk tr2) (mix-fp fp (eval-ft tr2))))))"}, "\n")
+	src := stringJoin(
+		[]any{
+			"(data FTree (FZero) (FLeaf (v i64)) (FNode (l FTree) (r FTree)))",
+			"(struct FPair (a i64) (b i64))",
+			"(def eval-ft ((tr FTree)) -> i64",
+			"  (match tr",
+			alCat("    ((FZero) ", w1, ")"),
+			"    ((FLeaf v) v)",
+			alCat("    ((FNode (FLeaf x) (FLeaf y)) (+ ", w2, " (+ x y)))"),
+			alCat("    ((FNode (FLeaf x) _) (+ ", w3, " x))"),
+			"    ((FNode l r) (+ (eval-ft l) (eval-ft r)))))",
+			"(def mix-fp ((p FPair) (k i64)) -> i64",
+			"  (+ (fpair-a p) (+ (fpair-b p) k)))",
+			"(def nested-chk ((tr FTree)) -> i64",
+			"  (match tr",
+			alCat("    ((FNode (FNode (FLeaf a) _) _) (+ a ", w4, "))"),
+			"    ((FNode _ (FLeaf b)) b)",
+			"    ((FLeaf v) v)",
+			alCat("    (", wildTok, " ", w1, ")))"),
+			"(def fuzz-main () -> i64",
+			alCat("  (let* ((tr1 ", t1, ")"),
+			alCat("         (tr2 ", t2, ")"),
+			alCat("         (fp ", pExpr, "))"),
+			"    (+ (eval-ft tr1) (+ (nested-chk tr2) (mix-fp fp (eval-ft tr2))))))",
+		},
+		"\n",
+	)
 	return s9, src
 }
 
@@ -583,7 +626,51 @@ func xafGenO2StressProgEx(seed int64, forJit bool) (any, any) {
 	iters := alWrap((12 + itRaw))
 	ln := alWrap((3 + licmN))
 	licmBind := func() any { if alTruthy(forJit) { return "    (let ((licm-tmp (f64 999))" }; return "    (let ((__xa_licm_0 (f64 999))" }()
-	src := stringJoin([]any{"(def- o2-let-shad ((x i64) (y i64) (z i64) g)", "  (let ((a (cons x y)) (fx+ g))", "    (fx+ (fx+ x y) (fx+ (car a) z))))", "(def- o2-let-clo ((x i64) (k i64))", "  (let* ((a (cons x k))", "         (f (let ((c (car a))) (lambda (u) (+ u c))))", "         (k (fx+ k 7)))", "    (list (funcall f k) (cdr a))))", "(def- o2-iv-loop ((i i64) (n i64) (v i64-vec) (m i64)) -> i64-vec", "  (if (fx>= i n) v", "    (o2-iv-loop (fx+ i 1) n (i64-vec-set v (fxmod i m) (fx+ i 1)) m)))", "(def- o2-fv-loop ((i i64) (n i64) (v f64-vec) (m i64)) -> f64-vec", "  (if (fx>= i n) v", "    (o2-fv-loop (fx+ i 1) n (f64-vec-set v (fxmod i m) (f64 (fx+ i 2))) m)))", "(def- o2-vv-loop ((i i64) (n i64) (v vec) (m i64)) -> vec", "  (if (fx>= i n) v", "    (o2-vv-loop (fx+ i 1) n (vec-set v (fxmod i m) (fx+ i 3)) m)))", "(def- o2-mk-f64-list ((n i64) (acc list)) -> list", "  (if (fx<= n 0) acc (o2-mk-f64-list (fx- n 1) (cons (f64 1) acc))))", "(def- o2-vec-sum ((v vec) (i i64) (n i64) (acc i64)) -> i64", "  (if (fx>= i n) acc (o2-vec-sum v (fx+ i 1) n (fx+ acc (vec-ref v i)))))", "(def- o2-licm-loop ((a f64) (b f64) (c f64) (n i64)) -> f64", "  (if (fx<= n 0) a", licmBind, "          (inv (f64+ (f64+ b b) (f64* c (f64 2)))))", "      (o2-licm-loop (f64+ a inv) b c (fx- n 1)))))", "(def fuzz-main ()", alCat("  (let* ((sh (o2-let-shad ", k1, " ", k2, " ", k3, " (lambda (u v) (+ u (* v 2)))))"), alCat("         (cl (o2-let-clo ", k1, " ", k2, "))"), alCat("         (iv0 (i64-vec-make ", alStr(vlen), " 5))"), alCat("         (iv1 (o2-iv-loop 0 ", alStr(iters), " iv0 ", alStr(vlen), "))"), alCat("         (fv0 (f64-vec-from-list (o2-mk-f64-list ", alStr(vlen), " nil)))"), alCat("         (fv1 (o2-fv-loop 0 ", alStr(iters), " fv0 ", alStr(vlen), "))"), "         (vv0 (vec 0 0 0 0 0 0 0 0))", alCat("         (vv1 (o2-vv-loop 0 ", alStr(iters), " vv0 8))"), "         (al0 (i64-vec-make 4 7))", "         (al1 (o2-iv-loop 0 4 al0 4))", alCat("         (lc (f64->int (o2-licm-loop (f64 0) (f64 ", k1, ") (f64 ", k2, ") ", alStr(ln), "))))"), "    (list sh cl (i64-vec-sum iv1) (f64->int (f64-vec-sum fv1))", "          (o2-vec-sum vv1 0 8 0) (i64-vec-ref al0 0) (i64-vec-ref al1 0) lc)))"}, "\n")
+	src := stringJoin(
+		[]any{
+			"(def- o2-let-shad ((x i64) (y i64) (z i64) g)",
+			"  (let ((a (cons x y)) (fx+ g))",
+			"    (fx+ (fx+ x y) (fx+ (car a) z))))",
+			"(def- o2-let-clo ((x i64) (k i64))",
+			"  (let* ((a (cons x k))",
+			"         (f (let ((c (car a))) (lambda (u) (+ u c))))",
+			"         (k (fx+ k 7)))",
+			"    (list (funcall f k) (cdr a))))",
+			"(def- o2-iv-loop ((i i64) (n i64) (v i64-vec) (m i64)) -> i64-vec",
+			"  (if (fx>= i n) v",
+			"    (o2-iv-loop (fx+ i 1) n (i64-vec-set v (fxmod i m) (fx+ i 1)) m)))",
+			"(def- o2-fv-loop ((i i64) (n i64) (v f64-vec) (m i64)) -> f64-vec",
+			"  (if (fx>= i n) v",
+			"    (o2-fv-loop (fx+ i 1) n (f64-vec-set v (fxmod i m) (f64 (fx+ i 2))) m)))",
+			"(def- o2-vv-loop ((i i64) (n i64) (v vec) (m i64)) -> vec",
+			"  (if (fx>= i n) v",
+			"    (o2-vv-loop (fx+ i 1) n (vec-set v (fxmod i m) (fx+ i 3)) m)))",
+			"(def- o2-mk-f64-list ((n i64) (acc list)) -> list",
+			"  (if (fx<= n 0) acc (o2-mk-f64-list (fx- n 1) (cons (f64 1) acc))))",
+			"(def- o2-vec-sum ((v vec) (i i64) (n i64) (acc i64)) -> i64",
+			"  (if (fx>= i n) acc (o2-vec-sum v (fx+ i 1) n (fx+ acc (vec-ref v i)))))",
+			"(def- o2-licm-loop ((a f64) (b f64) (c f64) (n i64)) -> f64",
+			"  (if (fx<= n 0) a",
+			licmBind,
+			"          (inv (f64+ (f64+ b b) (f64* c (f64 2)))))",
+			"      (o2-licm-loop (f64+ a inv) b c (fx- n 1)))))",
+			"(def fuzz-main ()",
+			alCat("  (let* ((sh (o2-let-shad ", k1, " ", k2, " ", k3, " (lambda (u v) (+ u (* v 2)))))"),
+			alCat("         (cl (o2-let-clo ", k1, " ", k2, "))"),
+			alCat("         (iv0 (i64-vec-make ", alStr(vlen), " 5))"),
+			alCat("         (iv1 (o2-iv-loop 0 ", alStr(iters), " iv0 ", alStr(vlen), "))"),
+			alCat("         (fv0 (f64-vec-from-list (o2-mk-f64-list ", alStr(vlen), " nil)))"),
+			alCat("         (fv1 (o2-fv-loop 0 ", alStr(iters), " fv0 ", alStr(vlen), "))"),
+			"         (vv0 (vec 0 0 0 0 0 0 0 0))",
+			alCat("         (vv1 (o2-vv-loop 0 ", alStr(iters), " vv0 8))"),
+			"         (al0 (i64-vec-make 4 7))",
+			"         (al1 (o2-iv-loop 0 4 al0 4))",
+			alCat("         (lc (f64->int (o2-licm-loop (f64 0) (f64 ", k1, ") (f64 ", k2, ") ", alStr(ln), "))))"),
+			"    (list sh cl (i64-vec-sum iv1) (f64->int (f64-vec-sum fv1))",
+			"          (o2-vec-sum vv1 0 8 0) (i64-vec-ref al0 0) (i64-vec-ref al1 0) lc)))",
+		},
+		"\n",
+	)
 	return s7, src
 }
 
@@ -608,38 +695,38 @@ func xafAdvPickOne(seed int64, idx int64) (any, any) {
 	s3, bad := xafRngPick(s2, xafAdvBadPool())
 	s4, kind := xafRngRange(s3, 14)
 	expr := func() any {
-	__xar_case_k := kind
-	switch __xar_case_k {
-	case 0:
-		return alCat("(adv-err-p (xa-try (lambda () (string-ref \"a\" ", oob, "))))")
-	case 1:
-		return alCat("(adv-err-p (xa-try (lambda () (char-code-at \"abc\" ", oob, "))))")
-	case 2:
-		return alCat("(adv-err-p (xa-try (lambda () (vec-ref (vec 1 2) ", oob, "))))")
-	case 3:
-		return alCat("(adv-err-p (xa-try (lambda () (i64-vec-ref (i64-vec-make 2 7) ", oob, "))))")
-	case 4:
-		return alCat("(adv-err-p (xa-try (lambda () (f64-vec-ref (f64-vec-from-list (list (f64 1) (f64 1))) ", oob, "))))")
-	case 5:
-		return alCat("(stringp (substring \"abc\" ", oob, " 2))")
-	case 6:
-		return alCat("(adv-err-p (xa-try (lambda () (string-ref (adv-dyn ", bad, ") 0))))")
-	case 7:
-		return alCat("(adv-err-p (xa-try (lambda () (substring (adv-dyn ", bad, ") 0 1))))")
-	case 8:
-		return alCat("(adv-err-p (xa-try (lambda () (string-length (adv-dyn ", bad, ")))))")
-	case 9:
-		return alCat("(adv-err-p (xa-try (lambda () (char-code (adv-dyn ", bad, ")))))")
-	case 10:
-		return alCat("(adv-err-p (xa-try (lambda () (string-downcase (adv-dyn ", bad, ")))))")
-	case 11:
-		return alCat("(adv-err-p (xa-try (lambda () (string-append (adv-dyn ", bad, ") \"x\"))))")
-	case 12:
-		return alCat("(adv-err-p (xa-try (lambda () (string-eq-at (adv-dyn ", bad, ") 0 \"a\"))))")
-	default:
-		return alCat("(adv-err-p (xa-try (lambda () (string-find (adv-dyn ", bad, ") \"a\" 0))))")
-	}
-}()
+		__xar_case_k := kind
+		switch __xar_case_k {
+		case 0:
+			return alCat("(adv-err-p (xa-try (lambda () (string-ref \"a\" ", oob, "))))")
+		case 1:
+			return alCat("(adv-err-p (xa-try (lambda () (char-code-at \"abc\" ", oob, "))))")
+		case 2:
+			return alCat("(adv-err-p (xa-try (lambda () (vec-ref (vec 1 2) ", oob, "))))")
+		case 3:
+			return alCat("(adv-err-p (xa-try (lambda () (i64-vec-ref (i64-vec-make 2 7) ", oob, "))))")
+		case 4:
+			return alCat("(adv-err-p (xa-try (lambda () (f64-vec-ref (f64-vec-from-list (list (f64 1) (f64 1))) ", oob, "))))")
+		case 5:
+			return alCat("(stringp (substring \"abc\" ", oob, " 2))")
+		case 6:
+			return alCat("(adv-err-p (xa-try (lambda () (string-ref (adv-dyn ", bad, ") 0))))")
+		case 7:
+			return alCat("(adv-err-p (xa-try (lambda () (substring (adv-dyn ", bad, ") 0 1))))")
+		case 8:
+			return alCat("(adv-err-p (xa-try (lambda () (string-length (adv-dyn ", bad, ")))))")
+		case 9:
+			return alCat("(adv-err-p (xa-try (lambda () (char-code (adv-dyn ", bad, ")))))")
+		case 10:
+			return alCat("(adv-err-p (xa-try (lambda () (string-downcase (adv-dyn ", bad, ")))))")
+		case 11:
+			return alCat("(adv-err-p (xa-try (lambda () (string-append (adv-dyn ", bad, ") \"x\"))))")
+		case 12:
+			return alCat("(adv-err-p (xa-try (lambda () (string-eq-at (adv-dyn ", bad, ") 0 \"a\"))))")
+		default:
+			return alCat("(adv-err-p (xa-try (lambda () (string-find (adv-dyn ", bad, ") \"a\" 0))))")
+		}
+	}()
 	return s4, expr
 }
 
@@ -657,13 +744,29 @@ func xafAdvGenList(seed int64, k int64, acc XafzStrList) (any, any) {
 func xafGenAdvProg(seed int64) (any, any) {
 	s2, checks := xafAdvGenList(seed, 7, nil)
 	allChks := alCons("(adv-err-p (xa-try (lambda () (string-length (adv-dyn 0)))))", alCons("(adv-err-p (xa-try (lambda () (char-code (adv-dyn 0)))))", alCons("(adv-err-p (xa-try (lambda () (symbol-to-string (adv-dyn 0)))))", alCons("(adv-err-p (xa-try (lambda () (string-to-number (adv-dyn 0)))))", checks))))
-	src := stringJoin([]any{"(def adv-dyn (x) x)", "(def adv-err-p (r) (and (vecp r) (eq (at r 0) 'err)))", "(def fuzz-main () !try", alCat("  (list ", stringJoin(allChks, " "), "))")}, "\n")
+	src := stringJoin(
+		[]any{
+			"(def adv-dyn (x) x)",
+			"(def adv-err-p (r) (and (vecp r) (eq (at r 0) 'err)))",
+			"(def fuzz-main () !try",
+			alCat("  (list ", stringJoin(allChks, " "), "))"),
+		},
+		"\n",
+	)
 	return s2, src
 }
 
 // Pool of large f64 factors whose product overflows fixnum into BigInt during f64->int conversion.
 func xafBigF64MulPool() XafzStrList {
-	return []any{"1500000000", "2000000000", "2500000000", "3000000000", "4000000000", "-2000000000", "-3000000000"}
+	return []any{
+		"1500000000",
+		"2000000000",
+		"2500000000",
+		"3000000000",
+		"4000000000",
+		"-2000000000",
+		"-3000000000",
+	}
 }
 
 // Pool of small prime multipliers for closure and multi-value stress expressions.
@@ -718,13 +821,208 @@ func xafGenJitStressProg(seed int64) (any, any) {
 	tcoIters := alWrap((120 + itRaw))
 	topShDef := func() any { if (topShKind == 0) { return "(def i64-vec-len (x) (cat \"sh:\" (str x)))" }; return "(def i64-vec-len (x) (list \"sh\" x (+ x 1)))" }()
 	biClo := func() any { if (biShKind == 0) { return alCat("(lambda (v) (cat \"v:\" (str (+ (* v ", c1, ") ", c2, "))))") }; return alCat("(lambda (v) (+ (* v ", c1, ") ", c2, "))") }()
-	src := stringJoin([]any{topShDef, alCat("(def error (x) (if (numberp x) (+ x ", k1, ") 0))"), "(def- f-id (v) v)", "(def f-typed-id ((n int)) -> int n)", "(def f-shad-bi (vec-len x) (vec-len x))", "(def f-shad-fx (fx+ x y) (fx+ x y))", "(def f-shad-fx2 (fx+ x) (progn (fx+ x \"ok\") x))", "(def- f-mv2 ((a i64) (b i64))", "  (values (+ a b) (- a b)))", "(def- f-mv3 ((n i64) (s i64) (p i64))", "  (if (fx<= n 0)", "    (values s p (+ s p))", alCat("    (f-mv3 (fx- n 1) (+ s n) (+ p (fx* n ", c2, ")))))"), "(def- f-mk-clo ((base i64) (mult i64))", "  (let ((tag (cons base mult)))", "    (lambda (u v) (+ (* (+ u (car tag)) (cdr tag)) v))))", "(def- f-gc-tco ((i i64) (n i64) (lacc list) (vacc vec) (macc map) (sacc i64))", "  (if (fx>= i n)", "    (list sacc (len lacc) (vec-ref vacc 0) (vec-ref vacc 3) (len macc))", "    (let* ((nv (vec i (fx+ i 1) (fx+ i 2) (fx+ i 3) (fx+ i 4) (fx+ i 5)))", "           (nl (cons (fx+ i (vec-ref nv 2)) lacc))", "           (nm (put macc (fxmod i 16) (vec-ref nv 1))))", "      (f-gc-tco (fx+ i 1) n nl nv nm (fx+ sacc (vec-ref nv 4))))))", "(def fuzz-main ()", alCat("  (bind (mv-a mv-b) (f-mv2 ", k1, " ", k2, ")"), alCat("    (bind (mv-s mv-p mv-t) (f-mv3 ", alStr(mvN), " mv-a mv-b)"), alCat("      (let* ((sh-top (f-id (i64-vec-len ", k2, ")))"), alCat("             (sh-err (if nil \"dead\" (error ", k3, ")))"), alCat("             (sh-bi (f-shad-bi ", biClo, " ", k1, "))"), alCat("             (sh-fx (f-shad-fx (lambda (u v) (+ u (* v ", c3, "))) ", k2, " ", k3, "))"), alCat("             (sh-fx2 (f-shad-fx2 (lambda (u s) s) (f-typed-id ", k2, ")))"), alCat("             (clo (f-mk-clo ", k1, " ", c2, "))"), alCat("             (fc1 (funcall clo ", k2, " ", k3, "))"), alCat("             (fc2 (apply clo (list ", k3, " ", k1, ")))"), alCat("             (m0 (map ", sk1, " ", k1, " ", ik1, " ", k2, "))"), alCat("             (m1 (put (put m0 ", sk2, " ", k3, ") ", ik2, " (+ ", k1, " ", k2, ")))"), alCat("             (m2 (del m1 ", sk1, "))"), alCat("             (m3 (put (del m2 ", ik1, ") ", sk3, " (+ ", k2, " ", k3, ")))"), alCat("             (m-res (list (get m0 ", sk1, ") (has m2 ", sk1, ") (has m1 ", sk1, ")"), alCat("                          (get m3 ", sk2, ") (get m3 ", sk3, ") (has m3 ", ik1, ")"), alCat("                          (get m3 ", ik2, ") (len m3)))"), alCat("             (fi-sm (f64->int (f64+ (f64 ", k1, ") (f64* (f64 ", k2, ") (f64 ", c3, ")))))"), alCat("             (ii-sm (int (f64- (f64 ", k3, ") (f64 ", k1, "))))"), alCat("             (fb-big (f64* (f64 1000000000) (f64 ", bigMul, ")))"), "             (bi1 (f64->int fb-big))", "             (bi2 (int fb-big))", alCat("             (bi-res (list bi1 (+ bi1 ", k1, ") bi2 (- bi2 ", k2, ") (+ bi1 bi2)))"), alCat("             (tco-res (f-gc-tco 0 ", alStr(tcoIters), " nil (vec 0 0 0 0) (map) 0)))"), "        (list sh-top sh-err sh-bi sh-fx sh-fx2", "              (list mv-a mv-b mv-s mv-p mv-t)", "              (list fc1 fc2) m-res", "              (list fi-sm ii-sm) bi-res tco-res)))))"}, "\n")
+	src := stringJoin(
+		[]any{
+			topShDef,
+			alCat("(def error (x) (if (numberp x) (+ x ", k1, ") 0))"),
+			"(def- f-id (v) v)",
+			"(def f-typed-id ((n int)) -> int n)",
+			"(def f-shad-bi (vec-len x) (vec-len x))",
+			"(def f-shad-fx (fx+ x y) (fx+ x y))",
+			"(def f-shad-fx2 (fx+ x) (progn (fx+ x \"ok\") x))",
+			"(def- f-mv2 ((a i64) (b i64))",
+			"  (values (+ a b) (- a b)))",
+			"(def- f-mv3 ((n i64) (s i64) (p i64))",
+			"  (if (fx<= n 0)",
+			"    (values s p (+ s p))",
+			alCat("    (f-mv3 (fx- n 1) (+ s n) (+ p (fx* n ", c2, ")))))"),
+			"(def- f-mk-clo ((base i64) (mult i64))",
+			"  (let ((tag (cons base mult)))",
+			"    (lambda (u v) (+ (* (+ u (car tag)) (cdr tag)) v))))",
+			"(def- f-gc-tco ((i i64) (n i64) (lacc list) (vacc vec) (macc map) (sacc i64))",
+			"  (if (fx>= i n)",
+			"    (list sacc (len lacc) (vec-ref vacc 0) (vec-ref vacc 3) (len macc))",
+			"    (let* ((nv (vec i (fx+ i 1) (fx+ i 2) (fx+ i 3) (fx+ i 4) (fx+ i 5)))",
+			"           (nl (cons (fx+ i (vec-ref nv 2)) lacc))",
+			"           (nm (put macc (fxmod i 16) (vec-ref nv 1))))",
+			"      (f-gc-tco (fx+ i 1) n nl nv nm (fx+ sacc (vec-ref nv 4))))))",
+			"(def fuzz-main ()",
+			alCat("  (bind (mv-a mv-b) (f-mv2 ", k1, " ", k2, ")"),
+			alCat("    (bind (mv-s mv-p mv-t) (f-mv3 ", alStr(mvN), " mv-a mv-b)"),
+			alCat("      (let* ((sh-top (f-id (i64-vec-len ", k2, ")))"),
+			alCat("             (sh-err (if nil \"dead\" (error ", k3, ")))"),
+			alCat("             (sh-bi (f-shad-bi ", biClo, " ", k1, "))"),
+			alCat("             (sh-fx (f-shad-fx (lambda (u v) (+ u (* v ", c3, "))) ", k2, " ", k3, "))"),
+			alCat("             (sh-fx2 (f-shad-fx2 (lambda (u s) s) (f-typed-id ", k2, ")))"),
+			alCat("             (clo (f-mk-clo ", k1, " ", c2, "))"),
+			alCat("             (fc1 (funcall clo ", k2, " ", k3, "))"),
+			alCat("             (fc2 (apply clo (list ", k3, " ", k1, ")))"),
+			alCat("             (m0 (map ", sk1, " ", k1, " ", ik1, " ", k2, "))"),
+			alCat("             (m1 (put (put m0 ", sk2, " ", k3, ") ", ik2, " (+ ", k1, " ", k2, ")))"),
+			alCat("             (m2 (del m1 ", sk1, "))"),
+			alCat("             (m3 (put (del m2 ", ik1, ") ", sk3, " (+ ", k2, " ", k3, ")))"),
+			alCat("             (m-res (list (get m0 ", sk1, ") (has m2 ", sk1, ") (has m1 ", sk1, ")"),
+			alCat("                          (get m3 ", sk2, ") (get m3 ", sk3, ") (has m3 ", ik1, ")"),
+			alCat("                          (get m3 ", ik2, ") (len m3)))"),
+			alCat("             (fi-sm (f64->int (f64+ (f64 ", k1, ") (f64* (f64 ", k2, ") (f64 ", c3, ")))))"),
+			alCat("             (ii-sm (int (f64- (f64 ", k3, ") (f64 ", k1, "))))"),
+			alCat("             (fb-big (f64* (f64 1000000000) (f64 ", bigMul, ")))"),
+			"             (bi1 (f64->int fb-big))",
+			"             (bi2 (int fb-big))",
+			alCat("             (bi-res (list bi1 (+ bi1 ", k1, ") bi2 (- bi2 ", k2, ") (+ bi1 bi2)))"),
+			alCat("             (tco-res (f-gc-tco 0 ", alStr(tcoIters), " nil (vec 0 0 0 0) (map) 0)))"),
+			"        (list sh-top sh-err sh-bi sh-fx sh-fx2",
+			"              (list mv-a mv-b mv-s mv-p mv-t)",
+			"              (list fc1 fc2) m-res",
+			"              (list fi-sm ii-sm) bi-res tco-res)))))",
+		},
+		"\n",
+	)
 	return s16, src
 }
 
 // Return the 5 deterministic curated regression programs run under --self-test across all generator families.
 func xafCuratedCases() XafzJobList {
-	return []any{[]any{0, "curated-int-boundary", stringJoin([]any{"(def f-help ((a i64) (b i64)) -> i64", "  (if (fx< a b) (fx+ a 1) (fx- b 1)))", "(def fuzz-main ()", "  (let* ((x 1152921504606846975)", "         (y (- 0 1152921504606846976))", "         (z (fx+ x 1)))", "    (+ (+ x y) (+ z (f-help x 0)))))"}, "\n")}, []any{1, "curated-adt-struct", stringJoin([]any{"(data FTree (FZero) (FLeaf (v i64)) (FNode (l FTree) (r FTree)))", "(struct FPair (a i64) (b i64))", "(def eval-ft ((tr FTree)) -> i64", "  (match tr", "    ((FZero) 0)", "    ((FLeaf v) v)", "    ((FNode (FLeaf x) (FLeaf y)) (+ x y))", "    ((FNode l r) (+ (eval-ft l) (eval-ft r)))))", "(def fuzz-main () -> i64", "  (let ((p (fpair-with-a (make-fpair 10 20) 30))", "        (tr (FNode (FLeaf 7) (FNode (FLeaf 8) (FZero)))))", "    (match tr", "      ((FNode (FLeaf a) (FNode (FLeaf b) _)) (+ (+ a b) (+ (fpair-a p) (fpair-b p))))", "      (t (eval-ft tr)))))"}, "\n")}, []any{2, "curated-o2-stress", stringJoin([]any{"(def- o2-shad ((x i64) (y i64) (z i64) g)", "  (let ((a (cons x y)) (fx+ g))", "    (fx+ (fx+ x y) (fx+ (car a) z))))", "(def- o2-iv ((i i64) (n i64) (v i64-vec)) -> i64-vec", "  (if (fx>= i n) v (o2-iv (fx+ i 1) n (i64-vec-set v i (fx* i 2)))))", "(def- o2-licm ((a f64) (b f64) (n i64)) -> f64", "  (if (fx<= n 0) a (let ((__xa_licm_0 (f64 777))) (o2-licm (f64+ a (f64+ b b)) b (fx- n 1)))))", "(def fuzz-main ()", "  (let ((v (o2-iv 0 10 (i64-vec-make 10 0))))", "    (list (o2-shad 3 4 5 (lambda (u v) (+ u (* v 2)))) (i64-vec-sum v) (f64->int (o2-licm (f64 0) (f64 3) 4)))))"}, "\n")}, []any{3, "curated-adv-safety", stringJoin([]any{"(def adv-dyn (x) x)", "(def adv-err-p (r) (and (vecp r) (eq (at r 0) 'err)))", "(def fuzz-main () !try", "  (list", "    (adv-err-p (xa-try (lambda () (string-ref \"a\" 1000))))", "    (adv-err-p (xa-try (lambda () (string-ref \"a\" -1000))))", "    (adv-err-p (xa-try (lambda () (string-ref (adv-dyn 0) 0))))", "    (adv-err-p (xa-try (lambda () (string-length (adv-dyn 0)))))", "    (adv-err-p (xa-try (lambda () (char-code (adv-dyn 0)))))", "    (adv-err-p (xa-try (lambda () (substring (adv-dyn 0) 0 1))))", "    (adv-err-p (xa-try (lambda () (char-code-at \"abc\" 99))))", "    (adv-err-p (xa-try (lambda () (vec-ref (vec 1 2) 9))))))"}, "\n")}, []any{4, "curated-jit-shadow-hamt-mv", stringJoin([]any{"(def i64-vec-len (x) (cat \"sh:\" (str x)))", "(def error (x) (if (numberp x) (+ x 11) 0))", "(def- f-id (v) v)", "(def f-typed-id ((n int)) -> int n)", "(def f-shad-bi (vec-len x) (vec-len x))", "(def f-shad-fx (fx+ x y) (fx+ x y))", "(def f-shad-fx2 (fx+ x) (progn (fx+ x \"ok\") x))", "(def- f-mv2 ((a i64) (b i64)) (values (+ a b) (- a b)))", "(def- f-mv3 ((n i64) (s i64) (p i64))", "  (if (fx<= n 0) (values s p (+ s p))", "    (f-mv3 (fx- n 1) (+ s n) (+ p (fx* n 3)))))", "(def- f-mk-clo ((base i64) (mult i64))", "  (let ((tag (cons base mult)))", "    (lambda (u v) (+ (* (+ u (car tag)) (cdr tag)) v))))", "(def- f-gc-tco ((i i64) (n i64) (lacc list) (vacc vec) (macc map) (sacc i64))", "  (if (fx>= i n)", "    (list sacc (len lacc) (vec-ref vacc 0) (vec-ref vacc 3) (len macc))", "    (let* ((nv (vec i (fx+ i 1) (fx+ i 2) (fx+ i 3) (fx+ i 4) (fx+ i 5)))", "           (nl (cons (fx+ i (vec-ref nv 2)) lacc))", "           (nm (put macc (fxmod i 16) (vec-ref nv 1))))", "      (f-gc-tco (fx+ i 1) n nl nv nm (fx+ sacc (vec-ref nv 4))))))", "(def fuzz-main ()", "  (bind (mv-a mv-b) (f-mv2 17 5)", "    (bind (mv-s mv-p mv-t) (f-mv3 10 mv-a mv-b)", "      (let* ((sh-top (f-id (i64-vec-len 42)))", "             (sh-err (if nil \"dead\" (error 9)))", "             (sh-bi (f-shad-bi (lambda (v) (cat \"v:\" (str (+ v 5)))) 7))", "             (sh-fx (f-shad-fx (lambda (u v) (+ u (* v 3))) 4 6))", "             (sh-fx2 (f-shad-fx2 (lambda (u s) s) (f-typed-id 7)))", "             (clo (f-mk-clo 10 3))", "             (fc1 (funcall clo 4 5))", "             (fc2 (apply clo (list 6 7)))", "             (m0 (map \"alpha\" 10 -7 20))", "             (m1 (put (put m0 \"beta\" 30) 202 40))", "             (m2 (del m1 \"alpha\"))", "             (m3 (put (del m2 -7) \"gamma\" 50))", "             (m-res (list (get m0 \"alpha\") (has m2 \"alpha\") (has m1 \"alpha\")", "                          (get m3 \"beta\") (get m3 \"gamma\") (has m3 -7)", "                          (get m3 202) (len m3)))", "             (fi-sm (f64->int (f64+ (f64 7) (f64* (f64 11) (f64 3)))))", "             (ii-sm (int (f64- (f64 42) (f64 17))))", "             (fb-big (f64* (f64 1000000000) (f64 2000000000)))", "             (bi1 (f64->int fb-big))", "             (bi2 (int fb-big))", "             (bi-res (list bi1 (+ bi1 1) bi2 (+ bi2 2) (+ bi1 bi2)))", "             (tco-res (f-gc-tco 0 180 nil (vec 0 0 0 0) (map) 0)))", "        (list sh-top sh-err sh-bi sh-fx sh-fx2", "              (list mv-a mv-b mv-s mv-p mv-t)", "              (list fc1 fc2) m-res", "              (list fi-sm ii-sm) bi-res tco-res)))))"}, "\n")}}
+	return []any{
+		[]any{
+			0,
+			"curated-int-boundary",
+			stringJoin(
+				[]any{
+					"(def f-help ((a i64) (b i64)) -> i64",
+					"  (if (fx< a b) (fx+ a 1) (fx- b 1)))",
+					"(def fuzz-main ()",
+					"  (let* ((x 1152921504606846975)",
+					"         (y (- 0 1152921504606846976))",
+					"         (z (fx+ x 1)))",
+					"    (+ (+ x y) (+ z (f-help x 0)))))",
+				},
+				"\n",
+			),
+		},
+		[]any{
+			1,
+			"curated-adt-struct",
+			stringJoin(
+				[]any{
+					"(data FTree (FZero) (FLeaf (v i64)) (FNode (l FTree) (r FTree)))",
+					"(struct FPair (a i64) (b i64))",
+					"(def eval-ft ((tr FTree)) -> i64",
+					"  (match tr",
+					"    ((FZero) 0)",
+					"    ((FLeaf v) v)",
+					"    ((FNode (FLeaf x) (FLeaf y)) (+ x y))",
+					"    ((FNode l r) (+ (eval-ft l) (eval-ft r)))))",
+					"(def fuzz-main () -> i64",
+					"  (let ((p (fpair-with-a (make-fpair 10 20) 30))",
+					"        (tr (FNode (FLeaf 7) (FNode (FLeaf 8) (FZero)))))",
+					"    (match tr",
+					"      ((FNode (FLeaf a) (FNode (FLeaf b) _)) (+ (+ a b) (+ (fpair-a p) (fpair-b p))))",
+					"      (t (eval-ft tr)))))",
+				},
+				"\n",
+			),
+		},
+		[]any{
+			2,
+			"curated-o2-stress",
+			stringJoin(
+				[]any{
+					"(def- o2-shad ((x i64) (y i64) (z i64) g)",
+					"  (let ((a (cons x y)) (fx+ g))",
+					"    (fx+ (fx+ x y) (fx+ (car a) z))))",
+					"(def- o2-iv ((i i64) (n i64) (v i64-vec)) -> i64-vec",
+					"  (if (fx>= i n) v (o2-iv (fx+ i 1) n (i64-vec-set v i (fx* i 2)))))",
+					"(def- o2-licm ((a f64) (b f64) (n i64)) -> f64",
+					"  (if (fx<= n 0) a (let ((__xa_licm_0 (f64 777))) (o2-licm (f64+ a (f64+ b b)) b (fx- n 1)))))",
+					"(def fuzz-main ()",
+					"  (let ((v (o2-iv 0 10 (i64-vec-make 10 0))))",
+					"    (list (o2-shad 3 4 5 (lambda (u v) (+ u (* v 2)))) (i64-vec-sum v) (f64->int (o2-licm (f64 0) (f64 3) 4)))))",
+				},
+				"\n",
+			),
+		},
+		[]any{
+			3,
+			"curated-adv-safety",
+			stringJoin(
+				[]any{
+					"(def adv-dyn (x) x)",
+					"(def adv-err-p (r) (and (vecp r) (eq (at r 0) 'err)))",
+					"(def fuzz-main () !try",
+					"  (list",
+					"    (adv-err-p (xa-try (lambda () (string-ref \"a\" 1000))))",
+					"    (adv-err-p (xa-try (lambda () (string-ref \"a\" -1000))))",
+					"    (adv-err-p (xa-try (lambda () (string-ref (adv-dyn 0) 0))))",
+					"    (adv-err-p (xa-try (lambda () (string-length (adv-dyn 0)))))",
+					"    (adv-err-p (xa-try (lambda () (char-code (adv-dyn 0)))))",
+					"    (adv-err-p (xa-try (lambda () (substring (adv-dyn 0) 0 1))))",
+					"    (adv-err-p (xa-try (lambda () (char-code-at \"abc\" 99))))",
+					"    (adv-err-p (xa-try (lambda () (vec-ref (vec 1 2) 9))))))",
+				},
+				"\n",
+			),
+		},
+		[]any{
+			4,
+			"curated-jit-shadow-hamt-mv",
+			stringJoin(
+				[]any{
+					"(def i64-vec-len (x) (cat \"sh:\" (str x)))",
+					"(def error (x) (if (numberp x) (+ x 11) 0))",
+					"(def- f-id (v) v)",
+					"(def f-typed-id ((n int)) -> int n)",
+					"(def f-shad-bi (vec-len x) (vec-len x))",
+					"(def f-shad-fx (fx+ x y) (fx+ x y))",
+					"(def f-shad-fx2 (fx+ x) (progn (fx+ x \"ok\") x))",
+					"(def- f-mv2 ((a i64) (b i64)) (values (+ a b) (- a b)))",
+					"(def- f-mv3 ((n i64) (s i64) (p i64))",
+					"  (if (fx<= n 0) (values s p (+ s p))",
+					"    (f-mv3 (fx- n 1) (+ s n) (+ p (fx* n 3)))))",
+					"(def- f-mk-clo ((base i64) (mult i64))",
+					"  (let ((tag (cons base mult)))",
+					"    (lambda (u v) (+ (* (+ u (car tag)) (cdr tag)) v))))",
+					"(def- f-gc-tco ((i i64) (n i64) (lacc list) (vacc vec) (macc map) (sacc i64))",
+					"  (if (fx>= i n)",
+					"    (list sacc (len lacc) (vec-ref vacc 0) (vec-ref vacc 3) (len macc))",
+					"    (let* ((nv (vec i (fx+ i 1) (fx+ i 2) (fx+ i 3) (fx+ i 4) (fx+ i 5)))",
+					"           (nl (cons (fx+ i (vec-ref nv 2)) lacc))",
+					"           (nm (put macc (fxmod i 16) (vec-ref nv 1))))",
+					"      (f-gc-tco (fx+ i 1) n nl nv nm (fx+ sacc (vec-ref nv 4))))))",
+					"(def fuzz-main ()",
+					"  (bind (mv-a mv-b) (f-mv2 17 5)",
+					"    (bind (mv-s mv-p mv-t) (f-mv3 10 mv-a mv-b)",
+					"      (let* ((sh-top (f-id (i64-vec-len 42)))",
+					"             (sh-err (if nil \"dead\" (error 9)))",
+					"             (sh-bi (f-shad-bi (lambda (v) (cat \"v:\" (str (+ v 5)))) 7))",
+					"             (sh-fx (f-shad-fx (lambda (u v) (+ u (* v 3))) 4 6))",
+					"             (sh-fx2 (f-shad-fx2 (lambda (u s) s) (f-typed-id 7)))",
+					"             (clo (f-mk-clo 10 3))",
+					"             (fc1 (funcall clo 4 5))",
+					"             (fc2 (apply clo (list 6 7)))",
+					"             (m0 (map \"alpha\" 10 -7 20))",
+					"             (m1 (put (put m0 \"beta\" 30) 202 40))",
+					"             (m2 (del m1 \"alpha\"))",
+					"             (m3 (put (del m2 -7) \"gamma\" 50))",
+					"             (m-res (list (get m0 \"alpha\") (has m2 \"alpha\") (has m1 \"alpha\")",
+					"                          (get m3 \"beta\") (get m3 \"gamma\") (has m3 -7)",
+					"                          (get m3 202) (len m3)))",
+					"             (fi-sm (f64->int (f64+ (f64 7) (f64* (f64 11) (f64 3)))))",
+					"             (ii-sm (int (f64- (f64 42) (f64 17))))",
+					"             (fb-big (f64* (f64 1000000000) (f64 2000000000)))",
+					"             (bi1 (f64->int fb-big))",
+					"             (bi2 (int fb-big))",
+					"             (bi-res (list bi1 (+ bi1 1) bi2 (+ bi2 2) (+ bi1 bi2)))",
+					"             (tco-res (f-gc-tco 0 180 nil (vec 0 0 0 0) (map) 0)))",
+					"        (list sh-top sh-err sh-bi sh-fx sh-fx2",
+					"              (list mv-a mv-b mv-s mv-p mv-t)",
+					"              (list fc1 fc2) m-res",
+					"              (list fi-sm ii-sm) bi-res tco-res)))))",
+				},
+				"\n",
+			),
+		},
+	}
 }
 
 // Locate an executable Lean 4 binary from an explicit path, owner-verified ~/.local/~/.elan installs, or PATH.
@@ -776,8 +1074,8 @@ func xafFormatLeanInt(s string) string {
 // Scan forward from an offset to the next LF byte or end of string.
 func xafFindNl(s string, i int64, n int64) int64 {
 	return xafScanLeftWhile(s, i, n, func(c any) any {
-	return (!(c == 10))
-})
+		return (!(c == 10))
+	})
 }
 
 // Whitelist standard Lean 4 kernel axioms (propext, Classical.choice, Quot.sound) for oracle proofs.
@@ -876,7 +1174,9 @@ func xafVerifyLeanOracle(cfg XafzCfg, td string, caseId string, lp string, nativ
 					return alCat(caseId, " lean SIGNAL CRASH rc=", alStr(rc))
 				} else if (!(rc == 0)) {
 					return alCat(caseId, " lean oracle mismatch rc=", alStr(rc), " expected=", nativeOut, " err=", xafTrunc(err, 240), " out=", xafTrunc(out, 240))
-				} else if (alTruthy(xafContains(fullOut, "sorryAx")) || alTruthy(xafContains(fullOut, "uses 'sorry'")) || alTruthy(xafContains(fullOut, btSorry))) {
+				} else if (alTruthy(xafContains(fullOut, "sorryAx")) ||
+					alTruthy(xafContains(fullOut, "uses 'sorry'")) ||
+					alTruthy(xafContains(fullOut, btSorry))) {
 					return alCat(caseId, " lean oracle used sorryAx/sorry")
 				} else {
 					axChk := xafVerifyOracleAxiomsLoop(fullOut, 0, alLen(fullOut), nil)
@@ -999,46 +1299,46 @@ func xafVerifyPureCase(cfg XafzCfg, td string, caseId string, mode int64, lp str
 							return alCat(caseId, " -O2 vs GC64K mismatch: O2=", s2, " GC=", sg)
 						} else {
 							eOpt := func() any {
-	if (!alTruthy(xafFileExistsP(optBin))) {
-		return alCat(caseId, " alien-opt binary not found: ", optBin)
-	} else {
-		oko, mo := xafRunCmd([]any{optBin, "--file", lp, "--out", lpOpt}, alCat(caseId, " alien-opt"))
-		if (oko == nil) {
-			return mo
-		} else {
-			okco, mco := xafRunCmd([]any{comp, "--call", "xa-compile-to-elf-o2", "--aln-file-arg", lpOpt, "--out-elf", bpOpt}, alCat(caseId, " compile opt-O2"))
-			if (okco == nil) {
-				return mco
-			} else {
-				okro, outo := xafRunCmd([]any{bpOpt, "--call", "fuzz-main"}, alCat(caseId, " run opt-O2"))
-				if (okro == nil) {
-					return outo
-				} else if alEqual(xafTrim(outo), s1) {
-					return nil
-				} else {
-					return alCat(caseId, " OPT-O2 mismatch: O1=", s1, " OPT=", xafTrim(outo))
-				}
-			}
-		}
-	}
-}()
+								if (!alTruthy(xafFileExistsP(optBin))) {
+									return alCat(caseId, " alien-opt binary not found: ", optBin)
+								} else {
+									oko, mo := xafRunCmd([]any{optBin, "--file", lp, "--out", lpOpt}, alCat(caseId, " alien-opt"))
+									if (oko == nil) {
+										return mo
+									} else {
+										okco, mco := xafRunCmd([]any{comp, "--call", "xa-compile-to-elf-o2", "--aln-file-arg", lpOpt, "--out-elf", bpOpt}, alCat(caseId, " compile opt-O2"))
+										if (okco == nil) {
+											return mco
+										} else {
+											okro, outo := xafRunCmd([]any{bpOpt, "--call", "fuzz-main"}, alCat(caseId, " run opt-O2"))
+											if (okro == nil) {
+												return outo
+											} else if alEqual(xafTrim(outo), s1) {
+												return nil
+											} else {
+												return alCat(caseId, " OPT-O2 mismatch: O1=", s1, " OPT=", xafTrim(outo))
+											}
+										}
+									}
+								}
+							}()
 							if (!(eOpt == nil)) {
 								return eOpt
 							} else {
 								eEv := func() any {
-	if (!alTruthy(xafFileExistsP(evalBin))) {
-		return alCat(caseId, " alien-eval binary not found: ", evalBin)
-	} else {
-		okev, outev := xafRunCmd([]any{evalBin, "--eval-file", lp, "--call", "fuzz-main"}, alCat(caseId, " alien-eval"))
-		if (okev == nil) {
-			return outev
-		} else if alEqual(xafTrim(outev), s1) {
-			return nil
-		} else {
-			return alCat(caseId, " eval mismatch: O1=", s1, " EVAL=", xafTrim(outev))
-		}
-	}
-}()
+									if (!alTruthy(xafFileExistsP(evalBin))) {
+										return alCat(caseId, " alien-eval binary not found: ", evalBin)
+									} else {
+										okev, outev := xafRunCmd([]any{evalBin, "--eval-file", lp, "--call", "fuzz-main"}, alCat(caseId, " alien-eval"))
+										if (okev == nil) {
+											return outev
+										} else if alEqual(xafTrim(outev), s1) {
+											return nil
+										} else {
+											return alCat(caseId, " eval mismatch: O1=", s1, " EVAL=", xafTrim(outev))
+										}
+									}
+								}()
 								if (!(eEv == nil)) {
 									return eEv
 								} else {
@@ -1162,7 +1462,48 @@ func xafGenJitBatchLoop(i int64, n int64, seed int64, accLines XafzStrList, eval
 
 // Return the Alien driver source executed inside --jit-aln to run Tier-1 JIT and sampled Tier-2 seccomp-bpf parity checks.
 func xafJitBatchDriverSrc() string {
-	return stringJoin([]any{"(def xaf-jb-ok-p (r)", "  (and (vecp r) (and (fx>= (len r) 2) (eq (at r 0) 'ok))))", "(def xaf-jb-loop (cases idx total t2-cnt) (!io !jit)", "  (if (null cases)", "    (progn", "      (print (cat \"BATCH_OK \" (str total) \" \" (str t2-cnt)))", "      0)", "    (let* ((ent (car cases))", "           (cid (nth 0 ent))", "           (src-str (nth 1 ent))", "           (forms (nth 2 ent))", "           (r1 (xa-jit-sandbox forms \"fuzz-main\" nil \"none\" 16777216 500000)))", "      (if (not (xaf-jb-ok-p r1))", "        (progn", "          (print (cat \"BATCH_ERR jit_batch_\" (str cid) \" Tier1 JIT failed: \" (format-sexp r1)))", "          1)", "        (let ((s1 (format-sexp (at r1 1)))", "              (do-t2 (fx= (fxmod idx 4) (fxmod (fxshr idx 2) 4))))", "          (if (not do-t2)", "            (progn", "              (print (cat \"CASE \" (str cid) \" \" s1))", "              (xaf-jb-loop (cdr cases) (fx+ idx 1) (fx+ total 1) t2-cnt))", "            (let ((r2 (xa-jit-sandbox-isolated src-str \"fuzz-main\" nil \"none\" 16777216 500000 5000)))", "              (if (not (xaf-jb-ok-p r2))", "                (progn", "                  (print (cat \"BATCH_ERR jit_batch_\" (str cid) \" Tier2 seccomp JIT failed: \" (format-sexp r2)))", "                  1)", "                (let ((s2 (format-sexp (at r2 1))))", "                  (if (not (equal s1 s2))", "                    (progn", "                      (print (cat \"BATCH_ERR jit_batch_\" (str cid) \" Tier1 vs Tier2 seccomp mismatch: T1=\" s1 \" T2=\" s2))", "                      1)", "                    (progn", "                      (print (cat \"CASE \" (str cid) \" \" s1))", "                      (xaf-jb-loop (cdr cases) (fx+ idx 1) (fx+ total 1) (fx+ t2-cnt 1)))))))))))))", "(def xaf-jit-batch-run (cases) (!io !jit)", "  (xaf-jb-loop cases 0 0 0))"}, "\n")
+	return stringJoin(
+		[]any{
+			"(def xaf-jb-ok-p (r)",
+			"  (and (vecp r) (and (fx>= (len r) 2) (eq (at r 0) 'ok))))",
+			"(def xaf-jb-loop (cases idx total t2-cnt) (!io !jit)",
+			"  (if (null cases)",
+			"    (progn",
+			"      (print (cat \"BATCH_OK \" (str total) \" \" (str t2-cnt)))",
+			"      0)",
+			"    (let* ((ent (car cases))",
+			"           (cid (nth 0 ent))",
+			"           (src-str (nth 1 ent))",
+			"           (forms (nth 2 ent))",
+			"           (r1 (xa-jit-sandbox forms \"fuzz-main\" nil \"none\" 16777216 500000)))",
+			"      (if (not (xaf-jb-ok-p r1))",
+			"        (progn",
+			"          (print (cat \"BATCH_ERR jit_batch_\" (str cid) \" Tier1 JIT failed: \" (format-sexp r1)))",
+			"          1)",
+			"        (let ((s1 (format-sexp (at r1 1)))",
+			"              (do-t2 (fx= (fxmod idx 4) (fxmod (fxshr idx 2) 4))))",
+			"          (if (not do-t2)",
+			"            (progn",
+			"              (print (cat \"CASE \" (str cid) \" \" s1))",
+			"              (xaf-jb-loop (cdr cases) (fx+ idx 1) (fx+ total 1) t2-cnt))",
+			"            (let ((r2 (xa-jit-sandbox-isolated src-str \"fuzz-main\" nil \"none\" 16777216 500000 5000)))",
+			"              (if (not (xaf-jb-ok-p r2))",
+			"                (progn",
+			"                  (print (cat \"BATCH_ERR jit_batch_\" (str cid) \" Tier2 seccomp JIT failed: \" (format-sexp r2)))",
+			"                  1)",
+			"                (let ((s2 (format-sexp (at r2 1))))",
+			"                  (if (not (equal s1 s2))",
+			"                    (progn",
+			"                      (print (cat \"BATCH_ERR jit_batch_\" (str cid) \" Tier1 vs Tier2 seccomp mismatch: T1=\" s1 \" T2=\" s2))",
+			"                      1)",
+			"                    (progn",
+			"                      (print (cat \"CASE \" (str cid) \" \" s1))",
+			"                      (xaf-jb-loop (cdr cases) (fx+ idx 1) (fx+ total 1) (fx+ t2-cnt 1)))))))))))))",
+			"(def xaf-jit-batch-run (cases) (!io !jit)",
+			"  (xaf-jb-loop cases 0 0 0))",
+		},
+		"\n",
+	)
 }
 
 // Parse CASE, BATCH_OK, and BATCH_ERR lines from the JIT batch driver and verify exact case and Tier-2 counts.
@@ -1279,7 +1620,17 @@ func xafRunJitBatch(cfg XafzCfg, td string, jitN int64, seed int64) (any, any, a
 			if (pok1 == nil) {
 				return alCat("jit-batch Run 1 failed: ", perr1), 0, 0
 			} else {
-				ok2, out2 := xafRunCmd([]any{comp, "--gc-size", "65536", "--jit-aln", drvLp, "--call", "xaf-jit-batch-run", "--aln-file-arg", dataLp}, "jit-batch Run 2 (GC64K Tier1 + Tier2 seccomp)")
+				ok2, out2 := xafRunCmd([]any{
+	comp,
+	"--gc-size",
+	"65536",
+	"--jit-aln",
+	drvLp,
+	"--call",
+	"xaf-jit-batch-run",
+	"--aln-file-arg",
+	dataLp,
+}, "jit-batch Run 2 (GC64K Tier1 + Tier2 seccomp)")
 				if (ok2 == nil) {
 					return out2, 0, 0
 				} else {
@@ -1354,28 +1705,29 @@ func xafJobMeta(job []any) []any {
 // !caps: (!actors !fs !exec !try)
 func xafPoolWorkerLoop(parent AlPid, cfg XafzCfg, td string) any {
 	cont := func() any {
-	__xar_msg := alRecv() // recv-match
-	if (__xar_msg == nil) {
-		return nil
-	} else {
+		__xar_msg := alRecv() // recv-match
+		if (__xar_msg == nil) {
+			return nil
+		}
 		job := __xar_msg
-		tr := xaTry(func() any {
-	return xafExecPoolJob(cfg, td, job)
-})
+		tr := xaTry(
+			func() any {
+				return xafExecPoolJob(cfg, td, job)
+			},
+		)
 		res := func() any {
-	if (vecp(tr) && alEq(alVecGetOr(tr, 0, nil), alSym("ok"))) {
-		return alVecGetOr(tr, 1, nil)
-	} else {
-		meta := xafJobMeta(job)
-		idx := nth(0, meta)
-		cid := nth(1, meta)
-		return []any{idx, cid, alCat("fuzz worker exception: ", alStr(alVecGetOr(tr, 1, nil))), 0, 0}
-	}
-}()
+			if (vecp(tr) && alEq(alVecGetOr(tr, 0, nil), alSym("ok"))) {
+				return alVecGetOr(tr, 1, nil)
+			} else {
+				meta := xafJobMeta(job)
+				idx := nth(0, meta)
+				cid := nth(1, meta)
+				return []any{idx, cid, alCat("fuzz worker exception: ", alStr(alVecGetOr(tr, 1, nil))), 0, 0}
+			}
+		}()
 		send(parent, alCons(self(), res))
 		return true
-	}
-}()
+	}()
 	if alTruthy(cont) {
 		return xafPoolWorkerLoop(parent, cfg, td)
 	} else {
@@ -1396,7 +1748,21 @@ func xafSpawnPoolWorkers(parent AlPid, n int64, td string, cfg XafzCfg, acc Xafz
 	if (n <= 0) {
 		return acc
 	} else {
-		pid := spawn(xafPoolWorker, []any{parent, td, alGet(cfg, "compiler"), alGet(cfg, "opt"), alGet(cfg, "eval"), alGet(cfg, "ir-verifier"), alGet(cfg, "ir-verify"), alGet(cfg, "lean"), alGet(cfg, "lean-bin"), alGet(cfg, "lean-oracle")})
+		pid := spawn(
+			xafPoolWorker,
+			[]any{
+				parent,
+				td,
+				alGet(cfg, "compiler"),
+				alGet(cfg, "opt"),
+				alGet(cfg, "eval"),
+				alGet(cfg, "ir-verifier"),
+				alGet(cfg, "ir-verify"),
+				alGet(cfg, "lean"),
+				alGet(cfg, "lean-bin"),
+				alGet(cfg, "lean-oracle"),
+			},
+		)
 		monitor(pid)
 		return xafSpawnPoolWorkers(parent, alWrap((n - 1)), td, cfg, alCons(pid, acc))
 	}
@@ -1810,7 +2176,14 @@ func xafRstripNl(s string) string {
 // Create a private (umask 077) temporary workspace directory for per-run fuzz artifacts.
 // !caps: !exec
 func xafMktempDir() XafzOkStr {
-	ex := sysExec([]any{"/bin/sh", "-c", "PATH=/usr/bin:/bin; umask 077; mktemp -d \"${TMPDIR:-/tmp}/xa_fuzz.XXXXXXXX\""}, "")
+	ex := sysExec(
+		[]any{
+			"/bin/sh",
+			"-c",
+			"PATH=/usr/bin:/bin; umask 077; mktemp -d \"${TMPDIR:-/tmp}/xa_fuzz.XXXXXXXX\"",
+		},
+		"",
+	)
 	rc := nth(0, ex)
 	td := xafRstripNl(nth(1, ex))
 	if ((rc == 0) && (alLen(td) > 0) && (alAt(td, 0) == 47)) {
@@ -1857,22 +2230,32 @@ func xaCliMain() int64 {
 			rawJb := alGet(cfg0, "jit-batch")
 			jitN := func() any { if (rawJb == nil) { return func() any { if alTruthy(selfTest) { return 40 }; return 60 }() }; return rawJb }()
 			leanBin := xafResolveLean(alGet(cfg0, "lean-bin"))
-			leanSkip := alAnd((leanBin == nil), func() any { return alOr(alGet(cfg0, "lean-oracle"), func() any { return selfTest }) })
+			leanSkip := alAnd(
+				(leanBin == nil),
+				func() any {
+					return alOr(alGet(cfg0, "lean-oracle"), func() any { return selfTest })
+				},
+			)
 			_lsk := func() any { if alTruthy(leanSkip) { return print("[SKIP] Lean 4 differential oracle: lean not found") }; return nil }()
-			wantLean := alAnd((!(leanBin == nil)), func() any { return alOr(alGet(cfg0, "lean-oracle"), func() any { return selfTest }) })
+			wantLean := alAnd(
+				(!(leanBin == nil)),
+				func() any {
+					return alOr(alGet(cfg0, "lean-oracle"), func() any { return selfTest })
+				},
+			)
 			irVer := alGet(cfg0, "ir-verifier")
 			irMode0 := alGet(cfg0, "ir-verify-mode")
 			irMode := func() any { if (alTruthy(selfTest) && alEq(irMode0, alSym("auto"))) { return alSym("on") }; return irMode0 }()
 			irAvail := xafExecutableP(irVer)
 			wantIr := func() any {
-	if alEq(irMode, alSym("on")) {
-		return true
-	} else if alEq(irMode, alSym("off")) {
-		return nil
-	} else {
-		return irAvail
-	}
-}()
+				if alEq(irMode, alSym("on")) {
+					return true
+				} else if alEq(irMode, alSym("off")) {
+					return nil
+				} else {
+					return irAvail
+				}
+			}()
 			cfg1 := alPut(cfg0, "lean-bin", leanBin)
 			cfg2 := alPut(cfg1, "lean-oracle", wantLean)
 			cfg := alPut(cfg2, "ir-verify", wantIr)
