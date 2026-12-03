@@ -1,6 +1,11 @@
 ;;; xa_comp_analysis.aln -- Compiler module/ctx structs, 142-builtin table, defstruct/match macros, free-var/purity/leaf/inlining/shake/fixparam analyses
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
 
+;; Compiler-analysis type aliases (Wave 1+2 parameterized containers).
+(type xa-comp-ana-str-list (list str))
+(type xa-comp-ana-str-pair (pair str str))
+(type (xa-comp-ana-pair-list a b) (list (pair a b)))
+
 ;; Constructs the 25-field compiler module state (hot/cold code streams, label counter, and 22-slot metadata vector).
 (def make-xa-cmod (xcmcode xcmcold xcmid xcmfuns xcmfunord xcmglobs xcmglobord xcmtops xcmlams xcmsyms xcmsymord xcmstrs xcmstrord xcmbigs xcmbigord xcmquos xcmdata xcminline xcmlocals xcmexports xcmfixparams xcmprof xcmobjpfx xcmpure xcmo2)
   (cons
@@ -168,7 +173,7 @@
       nil)))
 
 ;; Tests whether a function name matches the `--trace` filter; wildcard `*` excludes `xa-std-` helpers.
-(def xa-trace-matches-p (tfn fname)
+(def xa-trace-matches-p (tfn (fname str)) -> bool
   (cond
     ((or (null tfn) (equal (len tfn) 0) (equal (len fname) 0)) nil)
     ((equal tfn "*")
@@ -1109,7 +1114,7 @@
     "function" "values" "struct" "data" "type" "module" "import"))
 
 ;; Tail-recursive scan locating the final `/` in a qualified name to separate module prefix from local name.
-(def xa-split-mod-prefix-loop (s i last)
+(def xa-split-mod-prefix-loop ((s str) (i i64) (last i64)) -> xa-comp-ana-str-pair
   (if (>= i (len s))
     (if (< last 0)
       (cons "" s)
@@ -1117,7 +1122,7 @@
     (xa-split-mod-prefix-loop s (+ i 1) (if (equal (at s i) 47) i last))))
 
 ;; Splits a qualified name into `(mod-prefix-with-slash . base-name)` so generated helpers preserve module scope.
-(def xa-split-mod-prefix (s)
+(def xa-split-mod-prefix ((s str)) -> xa-comp-ana-str-pair
   (xa-split-mod-prefix-loop s 0 -1))
 
 ;; Builds an AVL membership set from a list of strings for O(log n) type-parameter and name lookups.
@@ -10805,7 +10810,7 @@
 (def xa-pure-expr-p (expr ctx mod) (xa-pure-expr-loop (list expr) ctx mod))
 
 ;; Linear string membership test used by capability allowlists and stdlib shadow detection.
-(def xa-str-in-list-p (s xs)
+(def xa-str-in-list-p ((s str) (xs xa-comp-ana-str-list)) -> bool
   (cond
     ((null xs) nil)
     ((equal s (car xs)) t)
@@ -10873,7 +10878,7 @@
 
 ;; A sandbox can never be granted "jit": xa-jit-call / nested xa-jit-sandbox would compile code outside the
 ;; sandbox's caps + pure + fuel/memory limits (they are also refused at runtime while sandboxed code runs).
-(def xa-caps-drop-jit (xs acc)
+(def xa-caps-drop-jit ((xs xa-comp-ana-str-list) (acc xa-comp-ana-str-list)) -> xa-comp-ana-str-list
   (cond
     ((null xs) (reverse acc))
     ((equal (car xs) "jit") (xa-caps-drop-jit (cdr xs) acc))
@@ -10881,7 +10886,7 @@
 
 ;; Checks whether a required capability is granted by an allowlist, including hierarchy rules (`fs` implies
 ;; `fs-ro`/`fs-rw`).
-(def xa-cap-allowed-p (reqcap allowed-list)
+(def xa-cap-allowed-p ((reqcap str) (allowed-list xa-comp-ana-str-list)) -> bool
   (cond
     ((xa-str-in-list-p reqcap allowed-list) t)
     ((equal reqcap "fs-ro")
@@ -10893,7 +10898,7 @@
        (xa-str-in-list-p "fs-rw" allowed-list)))))
 
 ;; Tail-recursive splitter breaking a comma-delimited `--caps` string into non-empty capability tokens.
-(def xa-split-comma-loop (s n start i acc)
+(def xa-split-comma-loop ((s str) (n i64) (start i64) (i i64) (acc xa-comp-ana-str-list)) -> xa-comp-ana-str-list
   (cond
     ((>= i n)
      (let ((part (sub s start n)))
@@ -10905,11 +10910,11 @@
     (t (xa-split-comma-loop s n start (+ i 1) acc))))
 
 ;; Splits a comma-separated capability specification string into a list of capability names.
-(def xa-split-comma (s)
+(def xa-split-comma ((s str)) -> xa-comp-ana-str-list
   (xa-split-comma-loop s (len s) 0 0 nil))
 
 ;; Converts a list of capability symbols or strings into plain strings.
-(def xa-caps-to-strs (xs acc)
+(def xa-caps-to-strs (xs (acc xa-comp-ana-str-list)) -> xa-comp-ana-str-list
   (if (null xs)
     (reverse acc)
     (let* ((x (car xs))
@@ -12948,14 +12953,14 @@
         (t (xa-gtyp-occurs-p uid rem subst))))))
 
 ;; Zips two parallel type-argument lists onto the unification constraint stack.
-(def xa-gtyp-push-pairs (xs ys stk)
+(def (xa-gtyp-push-pairs a b) ((xs (list a)) (ys (list b)) (stk (xa-comp-ana-pair-list a b))) -> (xa-comp-ana-pair-list a b)
   (if (or (null xs) (null ys))
     stk
     (xa-gtyp-push-pairs (cdr xs) (cdr ys) (cons (cons (car xs) (car ys)) stk))))
 
 ;; Tests gradual compatibility between a parameterized container `("g"|"m" ctor args)` and a bare
 ;; container base name (`vec`, `list`/`pair`, `map`, `pvec`).
-(def xa-gtyp-gradual-compat-p (g s)
+(def xa-gtyp-gradual-compat-p (g (s str)) -> bool
   (let ((c (nth 1 g)))
     (cond
       ((equal c "vec") (equal s "vec"))
@@ -12967,7 +12972,7 @@
 
 ;; Tests gradual compatibility between a statically heterogeneous container `("h" ctor)` and a bare
 ;; container base string (allowing `"pair"` for `"list"`).
-(def xa-gtyp-het-compat-str-p (h s)
+(def xa-gtyp-het-compat-str-p (h (s str)) -> bool
   (let ((c (nth 1 h)))
     (or (equal c s)
       (and (equal c "list") (equal s "pair")))))
@@ -14222,7 +14227,7 @@
     (t (xa-gtyp-all-zero-p (cdr xs)))))
 
 ;; Builds a list of `n` `nil` (`any`) parameter slots for unannotated fixed-arity user functions.
-(def xa-gtyp-mk-nils (n acc)
+(def xa-gtyp-mk-nils ((n i64) (acc (list any))) -> (list any)
   (if (<= n 0) acc (xa-gtyp-mk-nils (- n 1) (cons nil acc))))
 
 ;; Collects expected normalized parameter types for a fixed-arity builtin used as a first-class value.
@@ -14649,13 +14654,13 @@
         (xa-gtyp-push-cond-tests (cdr cls) env acc)))))
 
 ;; Tail-recursive helper pairing each expression in a list with its active generic type environment.
-(def xa-gtyp-push-pairs-env-loop (xs env acc)
+(def (xa-gtyp-push-pairs-env-loop a b) ((xs (list a)) (env b) (acc (xa-comp-ana-pair-list a b))) -> (xa-comp-ana-pair-list a b)
   (if (null xs)
     (reverse acc)
     (xa-gtyp-push-pairs-env-loop (cdr xs) env (cons (cons (car xs) env) acc))))
 
 ;; Pairs a list of expressions with `env` for sequential generic type evaluation.
-(def xa-gtyp-push-pairs-env (xs env)
+(def (xa-gtyp-push-pairs-env a b) ((xs (list a)) (env b)) -> (xa-comp-ana-pair-list a b)
   (xa-gtyp-push-pairs-env-loop xs env nil))
 
 ;; Explicit-stack generic type inferencer/checker evaluating literals, `let*`, `case` ADT refinements,
@@ -22943,7 +22948,7 @@
     (xa-cmod-set-lintbl (xa-cmod-set-o2 mod1 (list t nil (xa-cmod-typtbl mod1) (xa-cmod-cflags mod1) (xa-cmod-retguard mod1) (xa-cmod-extra mod1))) lintbl)))
 
 ;; Linear string membership test used when querying FBIP linear-ownership parameter lists.
-(def xa-o2-str-in-list-p (s xs)
+(def xa-o2-str-in-list-p ((s str) (xs xa-comp-ana-str-list)) -> bool
   (cond
     ((null xs) nil)
     ((equal s (car xs)) t)
