@@ -718,6 +718,8 @@ export function xaBuiltinInfoA(name: unknown): unknown {
     return [2n, "rt_b_at", "rt_clo_at"];
   } else if (al_equal(name, "append")) {
     return [-1n, "rt_b_append", "rt_clo_append"];
+  } else if (al_equal(name, "append-file")) {
+    return [2n, "rt_b_append_file", "rt_clo_append_file"];
   } else if (al_equal(name, "assoc")) {
     return [2n, "rt_b_assoc", "rt_clo_assoc"];
   } else if (al_equal(name, "apply")) {
@@ -1112,6 +1114,12 @@ export function xaBuiltinInfoSy(name: unknown): unknown {
     return [0n, "rt_b_sys_argv", "rt_clo_sys_argv"];
   } else if (al_equal(name, "sys-stat")) {
     return [1n, "rt_b_sys_stat", "rt_clo_sys_stat"];
+  } else if (al_equal(name, "sys-lstat")) {
+    return [1n, "rt_b_sys_lstat", "rt_clo_sys_lstat"];
+  } else if (al_equal(name, "sys-readlink")) {
+    return [1n, "rt_b_sys_readlink", "rt_clo_sys_readlink"];
+  } else if (al_equal(name, "sys-getcwd")) {
+    return [0n, "rt_b_sys_getcwd", "rt_clo_sys_getcwd"];
   } else if (al_equal(name, "sys-mkdir")) {
     return [1n, "rt_b_sys_mkdir", "rt_clo_sys_mkdir"];
   } else if (al_equal(name, "sys-rename")) {
@@ -12994,6 +13002,14 @@ export function xaOpRequiredCap(hname0: unknown): unknown {
           return null;
         }
       }
+      case 97n:
+      {
+        if (al_equal(nm, "append-file")) {
+          return "fs-rw";
+        } else {
+          return null;
+        }
+      }
       case 98n:
       {
         if (al_equal(nm, "bytes-write-file")) {
@@ -13056,7 +13072,7 @@ export function xaOpRequiredCap(hname0: unknown): unknown {
       {
         if ((al_equal(nm, "sys-argv") || al_equal(nm, "sys-time-ns"))) {
           return "io";
-        } else if ((al_equal(nm, "sys-stat") || al_equal(nm, "sys-readdir"))) {
+        } else if ((al_equal(nm, "sys-stat") || al_equal(nm, "sys-readdir") || al_equal(nm, "sys-lstat") || al_equal(nm, "sys-readlink") || al_equal(nm, "sys-getcwd"))) {
           return "fs-ro";
         } else if ((al_equal(nm, "sys-mkdir") || al_equal(nm, "sys-rename") || al_equal(nm, "sys-unlink"))) {
           return "fs-rw";

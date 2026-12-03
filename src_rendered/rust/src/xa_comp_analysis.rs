@@ -669,6 +669,8 @@ pub fn xa_builtin_info_a(name: Val) -> Val {
         vec![2, "rt_b_at", "rt_clo_at"]
     } else if (name == "append") {
         vec![-1, "rt_b_append", "rt_clo_append"]
+    } else if (name == "append-file") {
+        vec![2, "rt_b_append_file", "rt_clo_append_file"]
     } else if (name == "assoc") {
         vec![2, "rt_b_assoc", "rt_clo_assoc"]
     } else if (name == "apply") {
@@ -1057,6 +1059,12 @@ pub fn xa_builtin_info_sy(name: Val) -> Val {
         vec![0, "rt_b_sys_argv", "rt_clo_sys_argv"]
     } else if (name == "sys-stat") {
         vec![1, "rt_b_sys_stat", "rt_clo_sys_stat"]
+    } else if (name == "sys-lstat") {
+        vec![1, "rt_b_sys_lstat", "rt_clo_sys_lstat"]
+    } else if (name == "sys-readlink") {
+        vec![1, "rt_b_sys_readlink", "rt_clo_sys_readlink"]
+    } else if (name == "sys-getcwd") {
+        vec![0, "rt_b_sys_getcwd", "rt_clo_sys_getcwd"]
     } else if (name == "sys-mkdir") {
         vec![1, "rt_b_sys_mkdir", "rt_clo_sys_mkdir"]
     } else if (name == "sys-rename") {
@@ -12515,6 +12523,13 @@ pub fn xa_op_required_cap(hname0: Val) -> Val {
                     None
                 }
             }
+            97 => {
+                if (nm == "append-file") {
+                    "fs-rw"
+                } else {
+                    None
+                }
+            }
             98 => {
                 if (nm == "bytes-write-file") {
                     "fs-rw"
@@ -12570,7 +12585,7 @@ pub fn xa_op_required_cap(hname0: Val) -> Val {
             115 => {
                 if ((nm == "sys-argv") || (nm == "sys-time-ns")) {
                     "io"
-                } else if ((nm == "sys-stat") || (nm == "sys-readdir")) {
+                } else if ((nm == "sys-stat") || (nm == "sys-readdir") || (nm == "sys-lstat") || (nm == "sys-readlink") || (nm == "sys-getcwd")) {
                     "fs-ro"
                 } else if ((nm == "sys-mkdir") || (nm == "sys-rename") || (nm == "sys-unlink")) {
                     "fs-rw"

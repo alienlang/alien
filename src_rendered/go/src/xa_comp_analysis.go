@@ -787,6 +787,8 @@ func xaBuiltinInfoA(name any) any {
 		return []any{2, "rt_b_at", "rt_clo_at"}
 	} else if alEqual(name, "append") {
 		return []any{-1, "rt_b_append", "rt_clo_append"}
+	} else if alEqual(name, "append-file") {
+		return []any{2, "rt_b_append_file", "rt_clo_append_file"}
 	} else if alEqual(name, "assoc") {
 		return []any{2, "rt_b_assoc", "rt_clo_assoc"}
 	} else if alEqual(name, "apply") {
@@ -1170,6 +1172,12 @@ func xaBuiltinInfoSy(name any) any {
 		return []any{0, "rt_b_sys_argv", "rt_clo_sys_argv"}
 	} else if alEqual(name, "sys-stat") {
 		return []any{1, "rt_b_sys_stat", "rt_clo_sys_stat"}
+	} else if alEqual(name, "sys-lstat") {
+		return []any{1, "rt_b_sys_lstat", "rt_clo_sys_lstat"}
+	} else if alEqual(name, "sys-readlink") {
+		return []any{1, "rt_b_sys_readlink", "rt_clo_sys_readlink"}
+	} else if alEqual(name, "sys-getcwd") {
+		return []any{0, "rt_b_sys_getcwd", "rt_clo_sys_getcwd"}
 	} else if alEqual(name, "sys-mkdir") {
 		return []any{1, "rt_b_sys_mkdir", "rt_clo_sys_mkdir"}
 	} else if alEqual(name, "sys-rename") {
@@ -12772,6 +12780,12 @@ func xaOpRequiredCap(hname0 any) any {
 			} else {
 				return nil
 			}
+		case 97:
+			if alEqual(nm, "append-file") {
+				return "fs-rw"
+			} else {
+				return nil
+			}
 		case 98:
 			if alEqual(nm, "bytes-write-file") {
 				return "fs-rw"
@@ -12821,7 +12835,7 @@ func xaOpRequiredCap(hname0 any) any {
 		case 115:
 			if (alEqual(nm, "sys-argv") || alEqual(nm, "sys-time-ns")) {
 				return "io"
-			} else if (alEqual(nm, "sys-stat") || alEqual(nm, "sys-readdir")) {
+			} else if (alEqual(nm, "sys-stat") || alEqual(nm, "sys-readdir") || alEqual(nm, "sys-lstat") || alEqual(nm, "sys-readlink") || alEqual(nm, "sys-getcwd")) {
 				return "fs-ro"
 			} else if (alEqual(nm, "sys-mkdir") || alEqual(nm, "sys-rename") || alEqual(nm, "sys-unlink")) {
 				return "fs-rw"
