@@ -3012,20 +3012,26 @@ xa_o2_live_reg_mask(Env, Remexprs, Seen, Mask) ->
             true -> 7;
             false -> Ent = al_car(Env),
             Vname = al_car(Ent),
-            case al_null(al_null(xa_avl_get(Vname, Seen))) of
-                true -> xa_o2_live_reg_mask(al_cdr(Env), Remexprs, Seen, Mask);
-                false ->
-                    Nseen = xa_avl_put(Vname, true, Seen),
-                    Loc = al_cdr(Ent),
-                    case (al_car(Loc) =:= 0) of
+            case al_null(is_list(Vname)) of
+                true -> Loc = al_cdr(Ent),
+                case (al_car(Loc) =:= 0) of
+                    true -> xa_o2_live_reg_mask(al_cdr(Env), Remexprs, Seen, (Mask bor xa_o2_reg_bit(al_nth(1, Loc))));
+                    false -> xa_o2_live_reg_mask(al_cdr(Env), Remexprs, Seen, Mask)
+                end;
+                false -> case al_null(al_null(xa_avl_get(Vname, Seen))) of
+                    true -> xa_o2_live_reg_mask(al_cdr(Env), Remexprs, Seen, Mask);
+                    false -> Nseen = xa_avl_put(Vname, true, Seen),
+                    Loc_1 = al_cdr(Ent),
+                    case (al_car(Loc_1) =:= 0) of
                         true ->
-                            Bit = xa_o2_reg_bit(al_nth(1, Loc)),
+                            Bit = xa_o2_reg_bit(al_nth(1, Loc_1)),
                             case ((not (Bit =:= 0)) andalso al_truthy(xa_exprs_use_var_p(Remexprs, Vname))) of
                                 true -> xa_o2_live_reg_mask(al_cdr(Env), Remexprs, Nseen, (Mask bor Bit));
                                 false -> xa_o2_live_reg_mask(al_cdr(Env), Remexprs, Nseen, Mask)
                             end;
                         false -> xa_o2_live_reg_mask(al_cdr(Env), Remexprs, Nseen, Mask)
                     end
+                end
             end
         end
     end.
@@ -3898,9 +3904,9 @@ xa_cg_let_eval(Bnds, Outerctx, Ctx, Mod, Acc, Tailo2, Allowscr, Body) ->
             end
     end.
 
-%% Insert an anonymous placeholder binding into the context env to prevent inner allocations from reusing a claimed register.
+%% Insert an unforgeable non-string placeholder binding into the context env to prevent inner allocations from reusing a claimed register.
 xa_ctx_reserve_reg(Ctx, Reg) ->
-    xa_ctx_with_env(Ctx, [["" | [0, Reg, 0]] | xa_fnctx_xfcenv(Ctx)]).
+    xa_ctx_with_env(Ctx, [['__xa_reg_rsv' | [0, Reg, 0]] | xa_fnctx_xfcenv(Ctx)]).
 
 %% Evaluate a `let` binding RHS directly into a proven-safe caller-saved scratch register and reserve it in outerctx.
 xa_cg_let_eval_scratch(Vname, Rhs, Isfix, Sreg, Rembnds, Outerctx, Ctx, Mod, Acc, Tailo2, Allowscr, Body) ->
@@ -4048,7 +4054,7 @@ xa_o2_reg_live_in_env_p(Env, R, Remexprs, Seen) ->
             Ent = al_car(Env),
             Nm = al_car(Ent),
             Loc = al_cdr(Ent),
-            case (Nm =:= "") of
+            case al_null(is_list(Nm)) of
                 true -> case ((al_car(Loc) =:= 0) andalso (al_nth(1, Loc) =:= R)) of
                     true -> true;
                     false -> xa_o2_reg_live_in_env_p(al_cdr(Env), R, Remexprs, Seen)
@@ -5413,7 +5419,7 @@ xa_env_vars_at_loc(Env, Kind, Lidx, Seen, Acc) ->
         false ->
             Ent = al_car(Env),
             Vname = al_car(Ent),
-            case ((al_len(Vname) =:= 0) orelse al_null(al_null(xa_avl_get(Vname, Seen)))) of
+            case (al_null(is_list(Vname)) orelse al_null(al_null(xa_avl_get(Vname, Seen)))) of
                 true -> xa_env_vars_at_loc(al_cdr(Env), Kind, Lidx, Seen, Acc);
                 false ->
                     Nseen = xa_avl_put(Vname, true, Seen),
@@ -11649,7 +11655,7 @@ xa_cg_inline_fxbin_alu(Rrop, Comm, E1, E2, Intail, Ctx, Mod) ->
             R1 = xa_cg_expr(E1, nil, Ctx, Mod),
             Ctx1_1 = xa_ctx_restore_car(Saved_1, R1),
             Oldenv = xa_fnctx_xfcenv(Ctx1_1),
-            Resctx = xa_ctx_with_env(Ctx1_1, [["" | [0, Treg, 0]] | Oldenv]),
+            Resctx = xa_ctx_reserve_reg(Ctx1_1, Treg),
             M1 = xa_emit(al_cdr(R1), mov_rr(Treg, 0)),
             R2ev = xa_cg_expr(E2, nil, Resctx, M1),
             Ctx2 = xa_ctx_with_env(xa_ctx_restore_car(Saved_1, R2ev), Oldenv),

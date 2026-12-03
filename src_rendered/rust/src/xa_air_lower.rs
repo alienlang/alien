@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 471 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 472 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -721,17 +721,26 @@ pub fn xa_air_l_fresh_param_name(raw_nm: Val, idx: Val, seen: Val) -> Val {
     }
 }
 
+/// Extract an Alien source variable name from a symbol (allowing the empty symbol `||`).
+pub fn xa_air_l_var_sym_str(x: Val) -> Val {
+    if symbolp(x) {
+        symbol_to_string(x)
+    } else {
+        None
+    }
+}
+
 /// Parse a single untyped `x` or typed `(x Type)` parameter form into `(name . guard-kind)`.
 pub fn xa_air_l_parse_param(p: Val) -> Val {
     if symbolp(p) {
-        let nm = xa_air_ident_str(p);
+        let nm = xa_air_l_var_sym_str(p);
         if nm.is_none() {
             xa_air_err("air-lower: invalid parameter name")
         } else {
             xa_air_ok(cons(nm, None))
         }
     } else if (pairp(p) && al_truthy(xa_air_proper_list_p(p)) && (xa_list_len(p) >= 2)) {
-        let nm = xa_air_ident_str(head(p));
+        let nm = xa_air_l_var_sym_str(head(p));
         if nm.is_none() {
             xa_air_err("air-lower: invalid typed parameter name")
         } else {
@@ -905,26 +914,11 @@ pub fn xa_air_l_let_bind_name(b: Val) -> Val {
     if (!(pairp(b) && al_truthy(xa_air_proper_list_p(b)))) {
         None
     } else if ((xa_list_len(b) == 2) && symbolp(head(b))) {
-        let nm = xa_air_ident_str(head(b));
-        if al_truthy(nm) {
-            vec![nm, nth(1, b)]
-        } else {
-            None
-        }
+        vec![symbol_to_string(head(b)), nth(1, b)]
     } else if ((xa_list_len(b) == 2) && pairp(head(b)) && al_truthy(xa_air_proper_list_p(head(b))) && symbolp(head(head(b)))) {
-        let nm = xa_air_ident_str(head(head(b)));
-        if al_truthy(nm) {
-            vec![nm, nth(1, b)]
-        } else {
-            None
-        }
+        vec![symbol_to_string(head(head(b))), nth(1, b)]
     } else if ((xa_list_len(b) == 3) && symbolp(head(b)) && al_truthy(xa_air_l_bang_sym_p(nth(1, b)))) {
-        let nm = xa_air_ident_str(head(b));
-        if al_truthy(nm) {
-            vec![nm, nth(2, b)]
-        } else {
-            None
-        }
+        vec![symbol_to_string(head(b)), nth(2, b)]
     } else {
         None
     }
@@ -977,7 +971,7 @@ pub fn xa_air_l_bind_sym_names(vs: Val, env: Val) -> Val {
     if vs.is_none() {
         env
     } else {
-        let nm = xa_air_ident_str(head(vs));
+        let nm = xa_air_l_var_sym_str(head(vs));
         if nm.is_none() {
             xa_air_l_bind_sym_names(tail(vs), env)
         } else {
@@ -2105,7 +2099,7 @@ pub fn xa_air_l_check_mv_vars(vars: Val, seen: Val) -> Val {
         if (!symbolp(v)) {
             xa_air_err("air-lower: mv-let/bind target must be symbol")
         } else {
-            let nm = xa_air_ident_str(v);
+            let nm = xa_air_l_var_sym_str(v);
             if nm.is_none() {
                 xa_air_err("air-lower: invalid mv-let/bind variable")
             } else if al_truthy(xa_sb_has_p(nm, seen)) {
@@ -2157,7 +2151,7 @@ pub fn xa_air_l_bind_mv_env_st(vars: Val, vnames: Val, env: Val, st: Val) -> Val
     if vars.is_none() {
         cons(env, st)
     } else {
-        let nm = xa_air_ident_str(head(vars));
+        let nm = xa_air_l_var_sym_str(head(vars));
         if nm.is_none() {
             xa_air_l_bind_mv_env_st(tail(vars), tail(vnames), env, st)
         } else {
@@ -2182,7 +2176,7 @@ pub fn xa_air_l_bind_mv_env(vars: Val, vnames: Val, env: Val) -> Val {
     if vars.is_none() {
         env
     } else {
-        let nm = xa_air_ident_str(head(vars));
+        let nm = xa_air_l_var_sym_str(head(vars));
         if nm.is_none() {
             xa_air_l_bind_mv_env(tail(vars), tail(vnames), env)
         } else {
@@ -2606,8 +2600,8 @@ pub fn xa_air_l_eval_cond(test: Val, env: Val, true_blk: Val, false_blk: Val, al
             let pk = xa_air_l_pred_kind(hn);
             let a0 = head(args);
             let ref_sym = (if (al_truthy(allow_t) && (!(pk == "number")) && symbolp(a0)) { {
-    let sn = xa_air_ident_str(a0);
-    let vh = (if al_truthy(sn) { xa_sb_get_val(sn, env) } else { None });
+    let sn = symbol_to_string(a0);
+    let vh = xa_sb_get_val(sn, env);
     if stringp(vh) {
         sn
     } else {
@@ -3234,7 +3228,7 @@ pub fn xa_air_l_scan_setq_loop(stk: Val, acc: Val) -> Val {
             if ((hn == "quote") || (hn == "lambda")) {
                 xa_air_l_scan_setq_loop(rem, acc)
             } else if (hn == "__xa_setq") {
-                let nm = (if (pairp(args) && symbolp(head(args))) { xa_air_ident_str(head(args)) } else { None });
+                let nm = (if (pairp(args) && symbolp(head(args))) { symbol_to_string(head(args)) } else { None });
                 let nacc = (if nm.is_none() { acc } else { xa_sb_put(nm, true, acc) });
                 let nstk = (if pairp(tail(args)) { cons(nth(1, args), rem) } else { rem });
                 xa_air_l_scan_setq_loop(nstk, nacc)
@@ -3334,7 +3328,7 @@ pub fn xa_air_l_collect_mkeys_loop(stk: Val, env: Val, seen: Val, acc_rev: Val) 
             if ((hn == "quote") || (hn == "lambda")) {
                 xa_air_l_collect_mkeys_loop(rem, env, seen, acc_rev)
             } else if (hn == "__xa_setq") {
-                let nm = (if (pairp(args) && symbolp(head(args))) { xa_air_ident_str(head(args)) } else { None });
+                let nm = (if (pairp(args) && symbolp(head(args))) { symbol_to_string(head(args)) } else { None });
                 let vh = (if ((!nm.is_none()) && (xa_sb_has_p(nm, bnd)).is_none()) { xa_sb_get_val(nm, env) } else { None });
                 let mkey = (if (pairp(vh) && al_eq(head(vh), sym("mut"))) { nth(1, vh) } else { None });
                 let add_p = ((!mkey.is_none()) && (xa_sb_has_p(mkey, seen)).is_none());
@@ -3415,7 +3409,7 @@ pub fn xa_air_l_free_vars_loop(stk: Val, env: Val, st: Val, seen: Val, acc_rev: 
         let bnd = nth(1, it);
         if symbolp(e) {
             let nm = symbol_to_string(e);
-            if ((nm.len() > 0) && (!al_truthy(xa_bi_alias_p(nm))) && (xa_sb_has_p(nm, bnd)).is_none() && (xa_sb_has_p(nm, seen)).is_none()) {
+            if ((!al_truthy(xa_bi_alias_p(nm))) && (xa_sb_has_p(nm, bnd)).is_none() && (xa_sb_has_p(nm, seen)).is_none()) {
                 let ev = xa_sb_get_val(nm, env);
                 if (!ev.is_none()) {
                     let ssa = xa_air_l_lookup_var(ev, st);
@@ -6093,7 +6087,7 @@ pub fn xa_air_l_cmod_collect_params(ps: Val, ptypes: Val, allowbig: Val, seen: V
         if (!symbolp(p)) {
             xa_air_err("air-lower: malformed parameter")
         } else {
-            let nm = xa_air_ident_str(p);
+            let nm = xa_air_l_var_sym_str(p);
             if nm.is_none() {
                 xa_air_err("air-lower: invalid parameter name")
             } else if al_truthy(xa_sb_has_p(nm, seen)) {

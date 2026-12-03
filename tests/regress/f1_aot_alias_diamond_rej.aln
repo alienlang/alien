@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k
+;; F1: unused alias declarations whose eager expansion doubles at every level (2^32-leaf `D5` target) are rejected
+;; by the alias size budget in trusted builds too, instead of walking the expanded tree forever.
+(type (D0 a) (pair a a))
+(type (D1 a) (D0 (D0 a)))
+(type (D2 a) (D1 (D1 a)))
+(type (D3 a) (D2 (D2 a)))
+(type (D4 a) (D3 (D3 a)))
+(type (D5 a) (D4 (D4 a)))
+(def main () 1)

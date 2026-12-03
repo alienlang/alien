@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 471 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 472 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -827,17 +827,26 @@ func xaAirLFreshParamName(rawNm any, idx any, seen any) any {
 	}
 }
 
+// Extract an Alien source variable name from a symbol (allowing the empty symbol `||`).
+func xaAirLVarSymStr(x any) any {
+	if symbolp(x) {
+		return symbolToString(x)
+	} else {
+		return nil
+	}
+}
+
 // Parse a single untyped `x` or typed `(x Type)` parameter form into `(name . guard-kind)`.
 func xaAirLParseParam(p any) any {
 	if symbolp(p) {
-		nm := xaAirIdentStr(p)
+		nm := xaAirLVarSymStr(p)
 		if (nm == nil) {
 			return xaAirErr("air-lower: invalid parameter name")
 		} else {
 			return xaAirOk(alCons(nm, nil))
 		}
 	} else if (pairp(p) && alTruthy(xaAirProperListP(p)) && (xaListLen(p) >= 2)) {
-		nm := xaAirIdentStr(alHead(p))
+		nm := xaAirLVarSymStr(alHead(p))
 		if (nm == nil) {
 			return xaAirErr("air-lower: invalid typed parameter name")
 		} else {
@@ -1011,26 +1020,11 @@ func xaAirLLetBindName(b any) any {
 	if (!(pairp(b) && alTruthy(xaAirProperListP(b)))) {
 		return nil
 	} else if ((xaListLen(b) == 2) && symbolp(alHead(b))) {
-		nm := xaAirIdentStr(alHead(b))
-		if alTruthy(nm) {
-			return []any{nm, nth(1, b)}
-		} else {
-			return nil
-		}
+		return []any{symbolToString(alHead(b)), nth(1, b)}
 	} else if ((xaListLen(b) == 2) && pairp(alHead(b)) && alTruthy(xaAirProperListP(alHead(b))) && symbolp(alHead(alHead(b)))) {
-		nm := xaAirIdentStr(alHead(alHead(b)))
-		if alTruthy(nm) {
-			return []any{nm, nth(1, b)}
-		} else {
-			return nil
-		}
+		return []any{symbolToString(alHead(alHead(b))), nth(1, b)}
 	} else if ((xaListLen(b) == 3) && symbolp(alHead(b)) && alTruthy(xaAirLBangSymP(nth(1, b)))) {
-		nm := xaAirIdentStr(alHead(b))
-		if alTruthy(nm) {
-			return []any{nm, nth(2, b)}
-		} else {
-			return nil
-		}
+		return []any{symbolToString(alHead(b)), nth(2, b)}
 	} else {
 		return nil
 	}
@@ -1083,7 +1077,7 @@ func xaAirLBindSymNames(vs any, env any) any {
 	if (vs == nil) {
 		return env
 	} else {
-		nm := xaAirIdentStr(alHead(vs))
+		nm := xaAirLVarSymStr(alHead(vs))
 		if (nm == nil) {
 			return xaAirLBindSymNames(alTail(vs), env)
 		} else {
@@ -2225,7 +2219,7 @@ func xaAirLCheckMvVars(vars any, seen any) any {
 		if (!symbolp(v)) {
 			return xaAirErr("air-lower: mv-let/bind target must be symbol")
 		} else {
-			nm := xaAirIdentStr(v)
+			nm := xaAirLVarSymStr(v)
 			if (nm == nil) {
 				return xaAirErr("air-lower: invalid mv-let/bind variable")
 			} else if alTruthy(xaSbHasP(nm, seen)) {
@@ -2277,7 +2271,7 @@ func xaAirLBindMvEnvSt(vars any, vnames any, env any, st any) any {
 	if (vars == nil) {
 		return alCons(env, st)
 	} else {
-		nm := xaAirIdentStr(alHead(vars))
+		nm := xaAirLVarSymStr(alHead(vars))
 		if (nm == nil) {
 			return xaAirLBindMvEnvSt(alTail(vars), alTail(vnames), env, st)
 		} else {
@@ -2302,7 +2296,7 @@ func xaAirLBindMvEnv(vars any, vnames any, env any) any {
 	if (vars == nil) {
 		return env
 	} else {
-		nm := xaAirIdentStr(alHead(vars))
+		nm := xaAirLVarSymStr(alHead(vars))
 		if (nm == nil) {
 			return xaAirLBindMvEnv(alTail(vars), alTail(vnames), env)
 		} else {
@@ -2743,8 +2737,8 @@ func xaAirLEvalCond(test any, env any, trueBlk any, falseBlk any, allowT any, al
 			a0 := alHead(args)
 			refSym := func() any {
 	if (alTruthy(allowT) && (!(alEqual(pk, "number"))) && symbolp(a0)) {
-		sn := xaAirIdentStr(a0)
-		vh := func() any { if alTruthy(sn) { return xaSbGetVal(sn, env) }; return nil }()
+		sn := symbolToString(a0)
+		vh := xaSbGetVal(sn, env)
 		if stringp(vh) {
 			return sn
 		} else {
@@ -3406,7 +3400,7 @@ func xaAirLScanSetqLoop(stk any, acc any) any {
 			if (alEqual(hn, "quote") || alEqual(hn, "lambda")) {
 				return xaAirLScanSetqLoop(rem, acc)
 			} else if alEqual(hn, "__xa_setq") {
-				nm := func() any { if (pairp(args) && symbolp(alHead(args))) { return xaAirIdentStr(alHead(args)) }; return nil }()
+				nm := func() any { if (pairp(args) && symbolp(alHead(args))) { return symbolToString(alHead(args)) }; return nil }()
 				nacc := func() any { if (nm == nil) { return acc }; return xaSbPut(nm, true, acc) }()
 				nstk := func() any { if pairp(alTail(args)) { return alCons(nth(1, args), rem) }; return rem }()
 				return xaAirLScanSetqLoop(nstk, nacc)
@@ -3506,7 +3500,7 @@ func xaAirLCollectMkeysLoop(stk any, env any, seen any, accRev any) any {
 			if (alEqual(hn, "quote") || alEqual(hn, "lambda")) {
 				return xaAirLCollectMkeysLoop(rem, env, seen, accRev)
 			} else if alEqual(hn, "__xa_setq") {
-				nm := func() any { if (pairp(args) && symbolp(alHead(args))) { return xaAirIdentStr(alHead(args)) }; return nil }()
+				nm := func() any { if (pairp(args) && symbolp(alHead(args))) { return symbolToString(alHead(args)) }; return nil }()
 				vh := func() any { if ((!(nm == nil)) && (xaSbHasP(nm, bnd) == nil)) { return xaSbGetVal(nm, env) }; return nil }()
 				mkey := func() any { if (pairp(vh) && alEq(alHead(vh), alSym("mut"))) { return nth(1, vh) }; return nil }()
 				addP := ((!(mkey == nil)) && (xaSbHasP(mkey, seen) == nil))
@@ -3595,7 +3589,7 @@ func xaAirLFreeVarsLoop(stk any, env any, st any, seen any, accRev any) any {
 		bnd := nth(1, it)
 		if symbolp(e) {
 			nm := symbolToString(e)
-			if ((alLen(nm) > 0) && (!alTruthy(xaBiAliasP(nm))) && (xaSbHasP(nm, bnd) == nil) && (xaSbHasP(nm, seen) == nil)) {
+			if ((!alTruthy(xaBiAliasP(nm))) && (xaSbHasP(nm, bnd) == nil) && (xaSbHasP(nm, seen) == nil)) {
 				ev := xaSbGetVal(nm, env)
 				if (!(ev == nil)) {
 					ssa := xaAirLLookupVar(ev, st)
@@ -6317,7 +6311,7 @@ func xaAirLCmodCollectParams(ps any, ptypes any, allowbig any, seen any, rawsRev
 		if (!symbolp(p)) {
 			return xaAirErr("air-lower: malformed parameter")
 		} else {
-			nm := xaAirIdentStr(p)
+			nm := xaAirLVarSymStr(p)
 			if (nm == nil) {
 				return xaAirErr("air-lower: invalid parameter name")
 			} else if alTruthy(xaSbHasP(nm, seen)) {

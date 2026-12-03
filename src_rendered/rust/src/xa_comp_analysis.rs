@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1716 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 1738 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -11044,9 +11044,16 @@ pub fn xa_ta_bind_submap(tps: Val, vals: Val, acc: Val) -> Val {
 }
 
 /// Explicit-stack type-alias expander enforcing arity, capture-avoiding substitution (wrapping bare 0-arity
-/// struct/data names inside alias bodies as `(struct Name)`), cycle detection, and step bounds.
-pub fn xa_ta_exp_eval(texpr: Val, submap: Val, vis: Val, sdmap: Val, tamap: Val, kstk: Val, steps: Val) -> Val {
-    if (steps > 20000) {
+/// struct/data names inside alias bodies as `(struct Name)`), cycle detection, and a work bound: `steps0` starts at
+/// minus the budget and every visited node (plus every alias application) counts one step until it passes 0.
+pub fn xa_ta_exp_eval(texpr: Val, submap: Val, vis: Val, sdmap: Val, tamap: Val, kstk: Val, steps0: Val) -> Val {
+    let steps = (steps0 + 1);
+    xa_ta_exp_eval_at(texpr, submap, vis, sdmap, tamap, kstk, steps)
+}
+
+/// Dispatch body of `xa-ta-exp-eval` for one node once its visit has been charged to `steps`.
+pub fn xa_ta_exp_eval_at(texpr: Val, submap: Val, vis: Val, sdmap: Val, tamap: Val, kstk: Val, steps: Val) -> Val {
+    if (steps > 0) {
         panic!("{}", "Type error: type alias expansion limit exceeded");
     } else if symbolp(texpr) {
         let low = string_downcase(texpr.to_string());
@@ -11121,7 +11128,8 @@ pub fn xa_ta_exp_eval(texpr: Val, submap: Val, vis: Val, sdmap: Val, tamap: Val,
     }
 }
 
-/// Continuation machine for `xa-ta-exp-eval` rebuilding expanded type constructors, `fn` signatures, and alias instantiations.
+/// Continuation machine for `xa-ta-exp-eval` rebuilding expanded type constructors, `fn` signatures, and alias instantiations
+/// (a bottom `(4)` frame returns `(value . steps)` so callers can charge the work to a shared budget).
 pub fn xa_ta_exp_cont(val: Val, sdmap: Val, tamap: Val, kstk: Val, steps: Val) -> Val {
     if kstk.is_none() {
         val
@@ -11147,6 +11155,8 @@ pub fn xa_ta_exp_cont(val: Val, sdmap: Val, tamap: Val, kstk: Val, steps: Val) -
             }
         } else if (kind == 2) {
             xa_ta_exp_cont(vec![nth(1, fr), nth(2, fr), val], sdmap, tamap, rem, steps)
+        } else if (kind == 4) {
+            cons(val, steps)
         } else {
             let ndone = cons(val, nth(4, fr));
             let todo = nth(5, fr);
@@ -11160,9 +11170,41 @@ pub fn xa_ta_exp_cont(val: Val, sdmap: Val, tamap: Val, kstk: Val, steps: Val) -
     }
 }
 
-/// Expands all type aliases inside a single surface type expression under active type-parameter shadowing `submap`.
-pub fn xa_ta_rw_type(texpr: Val, submap: Val, sdmap: Val, tamap: Val) -> Val {
-    xa_ta_exp_eval(texpr, submap, None, sdmap, tamap, None, 0)
+/// Per-expansion type size/work cap (`tlim`): 2048 nodes in the Tier-1 sandbox (`nodelim` > 0), 100000 otherwise.
+pub fn xa_ta_type_lim(nodelim: Val) -> Val {
+    if (nodelim > 0) {
+        2048
+    } else {
+        100000
+    }
+}
+
+/// Total budget for eagerly expanding every declared alias (used or not): the sandbox node limit, else 1000000.
+pub fn xa_ta_total_lim(nodelim: Val) -> Val {
+    if (nodelim > 0) {
+        nodelim
+    } else {
+        1000000
+    }
+}
+
+/// Rejects an expanded type whose tree size (shared alias arguments counted once per occurrence) exceeds `lim`
+/// nodes, so every later tree walk over it stays bounded; returns the node count otherwise.
+pub fn xa_ta_chk_size(etgt: Val, lim: Val) -> Val {
+    let n = xa_mac_count_nodes_lim(vec![etgt], 0, lim);
+    if (n > lim) {
+        panic!("{}", "Type error: type alias expansion exceeds the type size budget");
+    } else {
+        n
+    }
+}
+
+/// Expands all type aliases inside a single surface type expression under active type-parameter shadowing `submap`,
+/// bounding both the expansion work and the expanded tree size by `tlim`.
+pub fn xa_ta_rw_type(texpr: Val, submap: Val, sdmap: Val, tamap: Val, tlim: Val) -> Val {
+    let et = xa_ta_exp_eval(texpr, submap, None, sdmap, tamap, None, (0 - tlim));
+    let _n = xa_ta_chk_size(et, tlim);
+    et
 }
 
 /// Validates a fully expanded type-alias target expression against declared types and the alias's own `tpset`.
@@ -11192,8 +11234,10 @@ pub fn xa_ta_check_target(etgt: Val, declstbl: Val, tpset: Val) -> Val {
     }
 }
 
-/// Eagerly expands every declared alias body to catch unused cycles/arity/unknown-type errors and builds `__xa_type_meta` records.
-pub fn xa_ta_validate_all(order: Val, sdmap: Val, declstbl: Val, tamap: Val, strict: Val, acc: Val) -> Val {
+/// Eagerly expands every declared alias body to catch unused cycles/arity/unknown-type errors and builds `__xa_type_meta`
+/// records. Expansion work plus expanded size of all aliases share one `budget` (each also capped by `tlim`), so even
+/// unused declarations (`(type (D1 a) (D0 (D0 a)))` chains) fail fast before any tree walk over their targets.
+pub fn xa_ta_validate_all(order: Val, sdmap: Val, declstbl: Val, tamap: Val, strict: Val, tlim: Val, budget: Val, acc: Val) -> Val {
     if order.is_none() {
         reverse(acc)
     } else {
@@ -11205,41 +11249,46 @@ pub fn xa_ta_validate_all(order: Val, sdmap: Val, declstbl: Val, tamap: Val, str
         let tpset = xa_str_list_to_avl(tps, None);
         let sub0 = xa_ta_tpset_submap(tps, None);
         let vis0 = xa_avl_put(nm, true, None);
-        let etgt = xa_ta_exp_eval(tgt, sub0, vis0, sdmap, tamap, None, 0);
+        let cap = (if (budget < tlim) { budget } else { tlim });
+        let r = xa_ta_exp_eval(tgt, sub0, vis0, sdmap, tamap, vec![vec![4]], (0 - cap));
+        let etgt = head(r);
+        let used = (cap + tail(r));
+        let rest = (budget - used);
+        let n = xa_ta_chk_size(etgt, (if (rest < tlim) { rest } else { tlim }));
         let _chk = (if al_truthy(strict) { xa_ta_check_target(etgt, declstbl, tpset) } else { true });
-        xa_ta_validate_all(tail(order), sdmap, declstbl, tamap, strict, cons(vec![sym("__xa_type_meta"), nm, ar, tps, etgt], acc))
+        xa_ta_validate_all(tail(order), sdmap, declstbl, tamap, strict, tlim, (rest - n), cons(vec![sym("__xa_type_meta"), nm, ar, tps, etgt], acc))
     }
 }
 
 /// Explicit-stack helper expanding alias types inside a list of expressions.
-pub fn xa_ta_rw_expr_list(xs: Val, submap: Val, sdmap: Val, tamap: Val, kstk: Val) -> Val {
+pub fn xa_ta_rw_expr_list(xs: Val, submap: Val, sdmap: Val, tamap: Val, tlim: Val, kstk: Val) -> Val {
     if xs.is_none() {
-        xa_ta_rw_expr_cont(None, submap, sdmap, tamap, kstk)
+        xa_ta_rw_expr_cont(None, submap, sdmap, tamap, tlim, kstk)
     } else {
-        xa_ta_rw_expr_eval(head(xs), submap, sdmap, tamap, cons(vec![0, None, tail(xs)], kstk))
+        xa_ta_rw_expr_eval(head(xs), submap, sdmap, tamap, tlim, cons(vec![0, None, tail(xs)], kstk))
     }
 }
 
 /// Explicit-stack helper expanding alias types inside `case`/`match`/`recv-match` clause bodies while keeping keys/patterns intact.
-pub fn xa_ta_rw_expr_clauses(cls: Val, isrecv: Val, submap: Val, sdmap: Val, tamap: Val, kstk: Val) -> Val {
+pub fn xa_ta_rw_expr_clauses(cls: Val, isrecv: Val, submap: Val, sdmap: Val, tamap: Val, tlim: Val, kstk: Val) -> Val {
     if cls.is_none() {
-        xa_ta_rw_expr_cont(None, submap, sdmap, tamap, kstk)
+        xa_ta_rw_expr_cont(None, submap, sdmap, tamap, tlim, kstk)
     } else {
         let cl0 = head(cls);
         if pairp(cl0).is_none() {
-            xa_ta_rw_expr_clauses(tail(cls), isrecv, submap, sdmap, tamap, kstk)
+            xa_ta_rw_expr_clauses(tail(cls), isrecv, submap, sdmap, tamap, tlim, kstk)
         } else if (al_truthy(isrecv) && pairp(head(cl0)) && symbolp(head(head(cl0))) && (string_downcase(head(head(cl0)).to_string()) == ":after") && pairp(tail(head(cl0)))) {
-            xa_ta_rw_expr_eval(nth(1, head(cl0)), submap, sdmap, tamap, cons(vec![5, None, tail(cls), tail(cl0), isrecv], kstk))
+            xa_ta_rw_expr_eval(nth(1, head(cl0)), submap, sdmap, tamap, tlim, cons(vec![5, None, tail(cls), tail(cl0), isrecv], kstk))
         } else {
-            xa_ta_rw_expr_list(tail(cl0), submap, sdmap, tamap, cons(vec![4, None, tail(cls), head(cl0), isrecv], kstk))
+            xa_ta_rw_expr_list(tail(cl0), submap, sdmap, tamap, tlim, cons(vec![4, None, tail(cls), head(cl0), isrecv], kstk))
         }
     }
 }
 
 /// Rewrites a single `let`/`let*`/`par-let` binding LHS to expand any type alias in `((x T) init)`.
-pub fn xa_ta_rw_bnd_lhs(b: Val, submap: Val, sdmap: Val, tamap: Val) -> Val {
+pub fn xa_ta_rw_bnd_lhs(b: Val, submap: Val, sdmap: Val, tamap: Val, tlim: Val) -> Val {
     if (pairp(b) && pairp(head(b)) && pairp(tail(head(b)))) {
-        vec![head(head(b)), xa_ta_rw_type(nth(1, head(b)), submap, sdmap, tamap)]
+        vec![head(head(b)), xa_ta_rw_type(nth(1, head(b)), submap, sdmap, tamap, tlim)]
     } else if pairp(b) {
         head(b)
     } else {
@@ -11248,57 +11297,57 @@ pub fn xa_ta_rw_bnd_lhs(b: Val, submap: Val, sdmap: Val, tamap: Val) -> Val {
 }
 
 /// Explicit-stack expression walker expanding type aliases in typed `let`/`let*`/`par-let` bindings across function bodies.
-pub fn xa_ta_rw_expr_eval(expr: Val, submap: Val, sdmap: Val, tamap: Val, kstk: Val) -> Val {
+pub fn xa_ta_rw_expr_eval(expr: Val, submap: Val, sdmap: Val, tamap: Val, tlim: Val, kstk: Val) -> Val {
     if pairp(expr).is_none() {
-        xa_ta_rw_expr_cont(expr, submap, sdmap, tamap, kstk)
+        xa_ta_rw_expr_cont(expr, submap, sdmap, tamap, tlim, kstk)
     } else {
         let hd = head(expr);
         let args = tail(expr);
         if symbolp(hd).is_none() {
-            xa_ta_rw_expr_list(expr, submap, sdmap, tamap, kstk)
+            xa_ta_rw_expr_list(expr, submap, sdmap, tamap, tlim, kstk)
         } else {
             let hn = string_downcase(hd.to_string());
             if ((hn == "quote") || (hn == "__xa_vec_lit") || (hn == "quasiquote")) {
-                xa_ta_rw_expr_cont(expr, submap, sdmap, tamap, kstk)
+                xa_ta_rw_expr_cont(expr, submap, sdmap, tamap, tlim, kstk)
             } else if ((hn == "let") || (hn == "let*") || ((hn == "par-let") && pairp(args) && al_truthy(xa_mod_bnds_pair_list_p(head(args))))) {
                 let bnds = head(args);
                 let body = tail(args);
                 if bnds.is_none() {
-                    xa_ta_rw_expr_list(body, submap, sdmap, tamap, cons(vec![1, vec![hd, None]], kstk))
+                    xa_ta_rw_expr_list(body, submap, sdmap, tamap, tlim, cons(vec![1, vec![hd, None]], kstk))
                 } else {
                     let b0 = head(bnds);
-                    let nlhs = xa_ta_rw_bnd_lhs(b0, submap, sdmap, tamap);
-                    xa_ta_rw_expr_eval(nth(1, b0), submap, sdmap, tamap, cons(vec![2, hd, None, tail(bnds), body, nlhs], kstk))
+                    let nlhs = xa_ta_rw_bnd_lhs(b0, submap, sdmap, tamap, tlim);
+                    xa_ta_rw_expr_eval(nth(1, b0), submap, sdmap, tamap, tlim, cons(vec![2, hd, None, tail(bnds), body, nlhs], kstk))
                 }
             } else if ((hn == "lambda") || (hn == "mv-let") || (hn == "bind") || (hn == "__xa_setq")) {
                 if pairp(args) {
-                    xa_ta_rw_expr_list(tail(args), submap, sdmap, tamap, cons(vec![1, vec![hd, head(args)]], kstk))
+                    xa_ta_rw_expr_list(tail(args), submap, sdmap, tamap, tlim, cons(vec![1, vec![hd, head(args)]], kstk))
                 } else {
-                    xa_ta_rw_expr_cont(expr, submap, sdmap, tamap, kstk)
+                    xa_ta_rw_expr_cont(expr, submap, sdmap, tamap, tlim, kstk)
                 }
             } else if (hn == "cond") {
                 if args.is_none() {
-                    xa_ta_rw_expr_cont(expr, submap, sdmap, tamap, kstk)
+                    xa_ta_rw_expr_cont(expr, submap, sdmap, tamap, tlim, kstk)
                 } else {
-                    xa_ta_rw_expr_list(head(args), submap, sdmap, tamap, cons(vec![3, None, tail(args)], cons(vec![1, vec![hd]], kstk)))
+                    xa_ta_rw_expr_list(head(args), submap, sdmap, tamap, tlim, cons(vec![3, None, tail(args)], cons(vec![1, vec![hd]], kstk)))
                 }
             } else if ((hn == "case") || (hn == "match")) {
                 if pairp(args) {
-                    xa_ta_rw_expr_eval(head(args), submap, sdmap, tamap, cons(vec![6, hd, tail(args)], kstk))
+                    xa_ta_rw_expr_eval(head(args), submap, sdmap, tamap, tlim, cons(vec![6, hd, tail(args)], kstk))
                 } else {
-                    xa_ta_rw_expr_cont(expr, submap, sdmap, tamap, kstk)
+                    xa_ta_rw_expr_cont(expr, submap, sdmap, tamap, tlim, kstk)
                 }
             } else if (hn == "recv-match") {
-                xa_ta_rw_expr_clauses(args, true, submap, sdmap, tamap, cons(vec![1, vec![hd]], kstk))
+                xa_ta_rw_expr_clauses(args, true, submap, sdmap, tamap, tlim, cons(vec![1, vec![hd]], kstk))
             } else {
-                xa_ta_rw_expr_list(args, submap, sdmap, tamap, cons(vec![1, vec![hd]], kstk))
+                xa_ta_rw_expr_list(args, submap, sdmap, tamap, tlim, cons(vec![1, vec![hd]], kstk))
             }
         }
     }
 }
 
 /// Continuation machine for `xa-ta-rw-expr-eval` reconstructing rewritten expression trees.
-pub fn xa_ta_rw_expr_cont(val: Val, submap: Val, sdmap: Val, tamap: Val, kstk: Val) -> Val {
+pub fn xa_ta_rw_expr_cont(val: Val, submap: Val, sdmap: Val, tamap: Val, tlim: Val, kstk: Val) -> Val {
     if kstk.is_none() {
         val
     } else {
@@ -11309,75 +11358,75 @@ pub fn xa_ta_rw_expr_cont(val: Val, submap: Val, sdmap: Val, tamap: Val, kstk: V
             let ndone = cons(val, nth(1, fr));
             let todo = nth(2, fr);
             if todo.is_none() {
-                xa_ta_rw_expr_cont(reverse(ndone), submap, sdmap, tamap, rem)
+                xa_ta_rw_expr_cont(reverse(ndone), submap, sdmap, tamap, tlim, rem)
             } else {
-                xa_ta_rw_expr_eval(head(todo), submap, sdmap, tamap, cons(vec![0, ndone, tail(todo)], rem))
+                xa_ta_rw_expr_eval(head(todo), submap, sdmap, tamap, tlim, cons(vec![0, ndone, tail(todo)], rem))
             }
         } else if (kind == 1) {
-            xa_ta_rw_expr_cont(xa_append_fast(nth(1, fr), val), submap, sdmap, tamap, rem)
+            xa_ta_rw_expr_cont(xa_append_fast(nth(1, fr), val), submap, sdmap, tamap, tlim, rem)
         } else if (kind == 2) {
             let hd = nth(1, fr);
             let ndone = cons(vec![nth(5, fr), val], nth(2, fr));
             let btodo = nth(3, fr);
             let body = nth(4, fr);
             if btodo.is_none() {
-                xa_ta_rw_expr_list(body, submap, sdmap, tamap, cons(vec![1, vec![hd, reverse(ndone)]], rem))
+                xa_ta_rw_expr_list(body, submap, sdmap, tamap, tlim, cons(vec![1, vec![hd, reverse(ndone)]], rem))
             } else {
                 let bn = head(btodo);
-                let nlhs = xa_ta_rw_bnd_lhs(bn, submap, sdmap, tamap);
-                xa_ta_rw_expr_eval(nth(1, bn), submap, sdmap, tamap, cons(vec![2, hd, ndone, tail(btodo), body, nlhs], rem))
+                let nlhs = xa_ta_rw_bnd_lhs(bn, submap, sdmap, tamap, tlim);
+                xa_ta_rw_expr_eval(nth(1, bn), submap, sdmap, tamap, tlim, cons(vec![2, hd, ndone, tail(btodo), body, nlhs], rem))
             }
         } else if (kind == 3) {
             let ndone = cons(val, nth(1, fr));
             let todo = nth(2, fr);
             if todo.is_none() {
-                xa_ta_rw_expr_cont(reverse(ndone), submap, sdmap, tamap, rem)
+                xa_ta_rw_expr_cont(reverse(ndone), submap, sdmap, tamap, tlim, rem)
             } else {
-                xa_ta_rw_expr_list(head(todo), submap, sdmap, tamap, cons(vec![3, ndone, tail(todo)], rem))
+                xa_ta_rw_expr_list(head(todo), submap, sdmap, tamap, tlim, cons(vec![3, ndone, tail(todo)], rem))
             }
         } else if (kind == 4) {
             let ndone = cons(cons(nth(3, fr), val), nth(1, fr));
             let todo = nth(2, fr);
             let isrecv = nth(4, fr);
             if todo.is_none() {
-                xa_ta_rw_expr_cont(reverse(ndone), submap, sdmap, tamap, rem)
+                xa_ta_rw_expr_cont(reverse(ndone), submap, sdmap, tamap, tlim, rem)
             } else {
                 let nxt = head(todo);
                 if (al_truthy(isrecv) && pairp(head(nxt)) && symbolp(head(head(nxt))) && (string_downcase(head(head(nxt)).to_string()) == ":after") && pairp(tail(head(nxt)))) {
-                    xa_ta_rw_expr_eval(nth(1, head(nxt)), submap, sdmap, tamap, cons(vec![5, ndone, tail(todo), tail(nxt), isrecv], rem))
+                    xa_ta_rw_expr_eval(nth(1, head(nxt)), submap, sdmap, tamap, tlim, cons(vec![5, ndone, tail(todo), tail(nxt), isrecv], rem))
                 } else {
-                    xa_ta_rw_expr_list(tail(nxt), submap, sdmap, tamap, cons(vec![4, ndone, tail(todo), head(nxt), isrecv], rem))
+                    xa_ta_rw_expr_list(tail(nxt), submap, sdmap, tamap, tlim, cons(vec![4, ndone, tail(todo), head(nxt), isrecv], rem))
                 }
             }
         } else if (kind == 5) {
-            xa_ta_rw_expr_list(nth(3, fr), submap, sdmap, tamap, cons(vec![4, nth(1, fr), nth(2, fr), vec![sym(":after"), val], nth(4, fr)], rem))
+            xa_ta_rw_expr_list(nth(3, fr), submap, sdmap, tamap, tlim, cons(vec![4, nth(1, fr), nth(2, fr), vec![sym(":after"), val], nth(4, fr)], rem))
         } else {
-            xa_ta_rw_expr_clauses(nth(2, fr), None, submap, sdmap, tamap, cons(vec![1, vec![nth(1, fr), val]], rem))
+            xa_ta_rw_expr_clauses(nth(2, fr), None, submap, sdmap, tamap, tlim, cons(vec![1, vec![nth(1, fr), val]], rem))
         }
     }
 }
 
 /// Expands type aliases across a function's formal parameter types and any inline refinement predicates.
-pub fn xa_ta_rw_params(ps: Val, submap: Val, sdmap: Val, tamap: Val, acc: Val) -> Val {
+pub fn xa_ta_rw_params(ps: Val, submap: Val, sdmap: Val, tamap: Val, tlim: Val, acc: Val) -> Val {
     if ps.is_none() {
         reverse(acc)
     } else {
         let p = head(ps);
         if (pairp(p) && pairp(tail(p))) {
-            let nt = xa_ta_rw_type(nth(1, p), submap, sdmap, tamap);
+            let nt = xa_ta_rw_type(nth(1, p), submap, sdmap, tamap, tlim);
             if pairp(tail(tail(p))) {
-                xa_ta_rw_params(tail(ps), submap, sdmap, tamap, cons(vec![head(p), nt, xa_ta_rw_expr_eval(nth(2, p), submap, sdmap, tamap, None)], acc))
+                xa_ta_rw_params(tail(ps), submap, sdmap, tamap, tlim, cons(vec![head(p), nt, xa_ta_rw_expr_eval(nth(2, p), submap, sdmap, tamap, tlim, None)], acc))
             } else {
-                xa_ta_rw_params(tail(ps), submap, sdmap, tamap, cons(vec![head(p), nt], acc))
+                xa_ta_rw_params(tail(ps), submap, sdmap, tamap, tlim, cons(vec![head(p), nt], acc))
             }
         } else {
-            xa_ta_rw_params(tail(ps), submap, sdmap, tamap, cons(p, acc))
+            xa_ta_rw_params(tail(ps), submap, sdmap, tamap, tlim, cons(p, acc))
         }
     }
 }
 
 /// Expands type aliases in a `->` return annotation, separating `(Type (pred result ...))` refinements from parameterized types.
-pub fn xa_ta_rw_ret(rawret: Val, submap: Val, sdmap: Val, tamap: Val) -> Val {
+pub fn xa_ta_rw_ret(rawret: Val, submap: Val, sdmap: Val, tamap: Val, tlim: Val) -> Val {
     if (pairp(rawret) && al_truthy(xa_proper_list_p(rawret)) && pairp(tail(rawret)) && tail(tail(rawret)).is_none() && pairp(nth(1, rawret))) {
         let t0 = head(rawret);
         let p0 = nth(1, rawret);
@@ -11386,62 +11435,62 @@ pub fn xa_ta_rw_ret(rawret: Val, submap: Val, sdmap: Val, tamap: Val) -> Val {
         if symbolp(t0) {
             let ts = string_downcase(t0.to_string());
             if ((ts == "values") || (ts == "fn") || (ts == "struct")) {
-                xa_ta_rw_type(rawret, submap, sdmap, tamap)
+                xa_ta_rw_type(rawret, submap, sdmap, tamap, tlim)
             } else if (!(xa_avl_get(ts, tamap)).is_none()) {
                 let ar = nth(0, tail(xa_avl_get(ts, tamap)));
                 if ((ar == 1) && ment_res.is_none()) {
-                    xa_ta_rw_type(rawret, submap, sdmap, tamap)
+                    xa_ta_rw_type(rawret, submap, sdmap, tamap, tlim)
                 } else {
-                    vec![xa_ta_rw_type(t0, submap, sdmap, tamap), xa_ta_rw_expr_eval(p0, submap, sdmap, tamap, None)]
+                    vec![xa_ta_rw_type(t0, submap, sdmap, tamap, tlim), xa_ta_rw_expr_eval(p0, submap, sdmap, tamap, tlim, None)]
                 }
             } else if (!(xa_avl_get(ts, sdmap)).is_none()) {
                 let ar = tail(xa_avl_get(ts, sdmap));
                 if ((ar == 1) && ment_res.is_none()) {
-                    xa_ta_rw_type(rawret, submap, sdmap, tamap)
+                    xa_ta_rw_type(rawret, submap, sdmap, tamap, tlim)
                 } else {
-                    vec![xa_ta_rw_type(t0, submap, sdmap, tamap), xa_ta_rw_expr_eval(p0, submap, sdmap, tamap, None)]
+                    vec![xa_ta_rw_type(t0, submap, sdmap, tamap, tlim), xa_ta_rw_expr_eval(p0, submap, sdmap, tamap, tlim, None)]
                 }
             } else if ((ts == "list") || (ts == "vec") || (ts == "pvec") || (ts == "!vec")) {
                 if (al_truthy(ment_res) || al_truthy(xa_ret_pred_head_p(p0))) {
-                    vec![xa_ta_rw_type(t0, submap, sdmap, tamap), xa_ta_rw_expr_eval(p0, submap, sdmap, tamap, None)]
+                    vec![xa_ta_rw_type(t0, submap, sdmap, tamap, tlim), xa_ta_rw_expr_eval(p0, submap, sdmap, tamap, tlim, None)]
                 } else {
-                    xa_ta_rw_type(rawret, submap, sdmap, tamap)
+                    xa_ta_rw_type(rawret, submap, sdmap, tamap, tlim)
                 }
             } else {
-                vec![xa_ta_rw_type(t0, submap, sdmap, tamap), xa_ta_rw_expr_eval(p0, submap, sdmap, tamap, None)]
+                vec![xa_ta_rw_type(t0, submap, sdmap, tamap, tlim), xa_ta_rw_expr_eval(p0, submap, sdmap, tamap, tlim, None)]
             }
         } else {
-            vec![xa_ta_rw_type(t0, submap, sdmap, tamap), xa_ta_rw_expr_eval(p0, submap, sdmap, tamap, None)]
+            vec![xa_ta_rw_type(t0, submap, sdmap, tamap, tlim), xa_ta_rw_expr_eval(p0, submap, sdmap, tamap, tlim, None)]
         }
     } else {
-        xa_ta_rw_type(rawret, submap, sdmap, tamap)
+        xa_ta_rw_type(rawret, submap, sdmap, tamap, tlim)
     }
 }
 
 /// Expands type aliases across `struct`/`defstruct` or ADT variant field type annotations.
-pub fn xa_ta_rw_struct_fields(fields: Val, submap: Val, sdmap: Val, tamap: Val, acc: Val) -> Val {
+pub fn xa_ta_rw_struct_fields(fields: Val, submap: Val, sdmap: Val, tamap: Val, tlim: Val, acc: Val) -> Val {
     if fields.is_none() {
         reverse(acc)
     } else {
         let sp = head(fields);
         if (pairp(sp) && pairp(tail(sp))) {
-            xa_ta_rw_struct_fields(tail(fields), submap, sdmap, tamap, cons(vec![head(sp), xa_ta_rw_type(nth(1, sp), submap, sdmap, tamap)], acc))
+            xa_ta_rw_struct_fields(tail(fields), submap, sdmap, tamap, tlim, cons(vec![head(sp), xa_ta_rw_type(nth(1, sp), submap, sdmap, tamap, tlim)], acc))
         } else {
-            xa_ta_rw_struct_fields(tail(fields), submap, sdmap, tamap, cons(sp, acc))
+            xa_ta_rw_struct_fields(tail(fields), submap, sdmap, tamap, tlim, cons(sp, acc))
         }
     }
 }
 
 /// Expands type aliases across all variant field lists of a `data` declaration.
-pub fn xa_ta_rw_data_vars(vars: Val, submap: Val, sdmap: Val, tamap: Val, acc: Val) -> Val {
+pub fn xa_ta_rw_data_vars(vars: Val, submap: Val, sdmap: Val, tamap: Val, tlim: Val, acc: Val) -> Val {
     if vars.is_none() {
         reverse(acc)
     } else {
         let v = head(vars);
         if pairp(v) {
-            xa_ta_rw_data_vars(tail(vars), submap, sdmap, tamap, cons(cons(head(v), xa_ta_rw_struct_fields(tail(v), submap, sdmap, tamap, None)), acc))
+            xa_ta_rw_data_vars(tail(vars), submap, sdmap, tamap, tlim, cons(cons(head(v), xa_ta_rw_struct_fields(tail(v), submap, sdmap, tamap, tlim, None)), acc))
         } else {
-            xa_ta_rw_data_vars(tail(vars), submap, sdmap, tamap, cons(v, acc))
+            xa_ta_rw_data_vars(tail(vars), submap, sdmap, tamap, tlim, cons(v, acc))
         }
     }
 }
@@ -11459,7 +11508,7 @@ pub fn xa_ta_put_decls(ks: Val, src: Val, ista: Val, stbl: Val) -> Val {
 }
 
 /// Top-level type-alias expansion driver: strips `(type ...)` forms and expands aliases in all type positions.
-pub fn xa_ta_rw_top_loop(forms: Val, sdmap: Val, declstbl: Val, tamap: Val, acc: Val) -> Val {
+pub fn xa_ta_rw_top_loop(forms: Val, sdmap: Val, declstbl: Val, tamap: Val, tlim: Val, acc: Val) -> Val {
     if forms.is_none() {
         reverse(acc)
     } else {
@@ -11467,12 +11516,12 @@ pub fn xa_ta_rw_top_loop(forms: Val, sdmap: Val, declstbl: Val, tamap: Val, acc:
         if (pairp(f) && symbolp(head(f))) {
             let hn = string_downcase(head(f).to_string());
             if ((hn == "type") || (hn == "__xa_type_meta")) {
-                xa_ta_rw_top_loop(tail(forms), sdmap, declstbl, tamap, acc)
+                xa_ta_rw_top_loop(tail(forms), sdmap, declstbl, tamap, tlim, acc)
             } else if ((hn == "export") || (hn == "__xa_mod_priv_meta") || (hn == "__xa_struct_meta") || (hn == "__xa_data_meta")) {
-                xa_ta_rw_top_loop(tail(forms), sdmap, declstbl, tamap, cons(f, acc))
+                xa_ta_rw_top_loop(tail(forms), sdmap, declstbl, tamap, tlim, cons(f, acc))
             } else if (hn == "__xa_mod_top") {
-                let ni = xa_ta_rw_expr_eval(nth(2, f), None, sdmap, tamap, None);
-                xa_ta_rw_top_loop(tail(forms), sdmap, declstbl, tamap, cons(vec![sym("__xa_mod_top"), nth(1, f), ni], acc))
+                let ni = xa_ta_rw_expr_eval(nth(2, f), None, sdmap, tamap, tlim, None);
+                xa_ta_rw_top_loop(tail(forms), sdmap, declstbl, tamap, tlim, cons(vec![sym("__xa_mod_top"), nth(1, f), ni], acc))
             } else if ((hn == "struct") || (hn == "defstruct")) {
                 let hdr = nth(1, f);
                 let hinfo = xa_parse_type_hdr(hdr, "Struct error");
@@ -11480,39 +11529,44 @@ pub fn xa_ta_rw_top_loop(forms: Val, sdmap: Val, declstbl: Val, tamap: Val, acc:
                 let tpset = xa_str_list_to_avl(tps, None);
                 let sub0 = xa_ta_tpset_submap(tps, None);
                 let fields = xa_mac_struct_fields_in_with(f, declstbl, tpset);
-                let nfields = xa_ta_rw_struct_fields(fields, sub0, sdmap, tamap, None);
-                xa_ta_rw_top_loop(tail(forms), sdmap, declstbl, tamap, cons(cons(head(f), cons(hdr, nfields)), acc))
+                let nfields = xa_ta_rw_struct_fields(fields, sub0, sdmap, tamap, tlim, None);
+                xa_ta_rw_top_loop(tail(forms), sdmap, declstbl, tamap, tlim, cons(cons(head(f), cons(hdr, nfields)), acc))
             } else if (hn == "data") {
                 let hdr = nth(1, f);
                 let hinfo = xa_parse_type_hdr(hdr, "Data error");
                 let sub0 = xa_ta_tpset_submap(nth(2, hinfo), None);
-                let nvs = xa_ta_rw_data_vars(tail(tail(f)), sub0, sdmap, tamap, None);
-                xa_ta_rw_top_loop(tail(forms), sdmap, declstbl, tamap, cons(cons(head(f), cons(hdr, nvs)), acc))
+                let nvs = xa_ta_rw_data_vars(tail(tail(f)), sub0, sdmap, tamap, tlim, None);
+                xa_ta_rw_top_loop(tail(forms), sdmap, declstbl, tamap, tlim, cons(cons(head(f), cons(hdr, nvs)), acc))
             } else if ((hn == "def") || (hn == "def-") || (hn == "defun") || (hn == "defun-local")) {
                 let hdr = nth(1, f);
                 let tps = (if pairp(hdr) { nth(2, xa_parse_type_hdr(hdr, "Function error")) } else { None });
                 let sub0 = xa_ta_tpset_submap(tps, None);
-                let nps = xa_ta_rw_params(nth(2, f), sub0, sdmap, tamap, None);
+                let nps = xa_ta_rw_params(nth(2, f), sub0, sdmap, tamap, tlim, None);
                 let sig = xa_split_defun_sig(tail(tail(tail(f))));
                 let hasret = nth(0, sig);
-                let nret = (if al_truthy(hasret) { xa_ta_rw_ret(nth(1, sig), sub0, sdmap, tamap) } else { None });
+                let nret = (if al_truthy(hasret) { xa_ta_rw_ret(nth(1, sig), sub0, sdmap, tamap, tlim) } else { None });
                 let hascap = nth(2, sig);
                 let rawcap = nth(3, sig);
-                let nbody = xa_ta_rw_expr_list(nth(4, sig), sub0, sdmap, tamap, None);
+                let nbody = xa_ta_rw_expr_list(nth(4, sig), sub0, sdmap, tamap, tlim, None);
                 let withcap = (if al_truthy(hascap) { cons(rawcap, nbody) } else { nbody });
                 let nrest = (if al_truthy(hasret) { cons(sym("->"), cons(nret, withcap)) } else { withcap });
-                xa_ta_rw_top_loop(tail(forms), sdmap, declstbl, tamap, cons(cons(head(f), cons(hdr, cons(nps, nrest))), acc))
+                xa_ta_rw_top_loop(tail(forms), sdmap, declstbl, tamap, tlim, cons(cons(head(f), cons(hdr, cons(nps, nrest))), acc))
             } else {
-                xa_ta_rw_top_loop(tail(forms), sdmap, declstbl, tamap, cons(xa_ta_rw_expr_eval(f, None, sdmap, tamap, None), acc))
+                xa_ta_rw_top_loop(tail(forms), sdmap, declstbl, tamap, tlim, cons(xa_ta_rw_expr_eval(f, None, sdmap, tamap, tlim, None), acc))
             }
         } else {
-            xa_ta_rw_top_loop(tail(forms), sdmap, declstbl, tamap, cons(f, acc))
+            xa_ta_rw_top_loop(tail(forms), sdmap, declstbl, tamap, tlim, cons(f, acc))
         }
     }
 }
 
 /// Expands all local and XIF-seeded type aliases across `forms` before struct/data collection and macro expansion.
 pub fn xa_expand_type_aliases_if(forms: Val, ifm: Val) -> Val {
+    xa_expand_type_aliases_lim(forms, ifm, 0)
+}
+
+/// Alias expansion under the size/work budgets selected by `nodelim` (> 0 in the Tier-1 sandbox, 0 for trusted builds).
+pub fn xa_expand_type_aliases_lim(forms: Val, ifm: Val, nodelim: Val) -> Val {
     if (xa_ta_has_alias_p(forms, ifm)).is_none() {
         forms
     } else {
@@ -11521,10 +11575,11 @@ pub fn xa_expand_type_aliases_if(forms: Val, ifm: Val) -> Val {
         let col = xa_ta_collect_aliases(forms, sdmap, ta0, None);
         let tamap = head(col);
         let order = tail(col);
+        let tlim = xa_ta_type_lim(nodelim);
         let dst0 = xa_ta_put_decls(xa_avl_keys_stk(vec![sdmap], None), sdmap, None, None);
         let dst1 = xa_ta_put_decls(xa_avl_keys_stk(vec![tamap], None), tamap, true, dst0);
-        let _val = xa_ta_validate_all(order, sdmap, dst0, tamap, true, None);
-        xa_ta_rw_top_loop(forms, sdmap, dst1, tamap, None)
+        let _val = xa_ta_validate_all(order, sdmap, dst0, tamap, true, tlim, xa_ta_total_lim(nodelim), None);
+        xa_ta_rw_top_loop(forms, sdmap, dst1, tamap, tlim, None)
     }
 }
 
@@ -11537,17 +11592,18 @@ pub fn xa_ta_xif_expand(forms: Val) -> Val {
         let col = xa_ta_collect_aliases(forms, sdmap, None, None);
         let tamap = head(col);
         let order = tail(col);
+        let tlim = xa_ta_type_lim(0);
         let dst0 = xa_ta_put_decls(xa_avl_keys_stk(vec![sdmap], None), sdmap, None, None);
         let dst1 = xa_ta_put_decls(xa_avl_keys_stk(vec![tamap], None), tamap, true, dst0);
-        let tmetas = xa_ta_validate_all(order, sdmap, dst0, tamap, None, None);
-        cons(xa_ta_rw_top_loop(forms, sdmap, dst1, tamap, None), tmetas)
+        let tmetas = xa_ta_validate_all(order, sdmap, dst0, tamap, None, tlim, xa_ta_total_lim(0), None);
+        cons(xa_ta_rw_top_loop(forms, sdmap, dst1, tamap, tlim, None), tmetas)
     }
 }
 
 /// Collects structs/ADTs, expands all top-level sugar/match/struct forms under an optional node budget, and
 /// enforces privacy.
 pub fn xa_expand_macros_body(forms0: Val, nodelim: Val) -> Val {
-    let forms = xa_expand_type_aliases_if(forms0, None);
+    let forms = xa_expand_type_aliases_lim(forms0, None, nodelim);
     let stbl0 = xa_mac_collect_structs(forms, None);
     let stbl = (if (nodelim > 0) { xa_avl_put("__sbx_nodelim", nodelim, stbl0) } else { stbl0 });
     let res = xa_mac_expand_top_loop(forms, stbl, cons(1, xa_mac_used_names(forms, None)), None);
@@ -13475,7 +13531,7 @@ pub fn xa_lexenv_to_set(lexenv: Val, acc: Val) -> Val {
         acc
     } else {
         let nm = head(head(lexenv));
-        let nacc = (if (nm.len() == 0) { acc } else { xa_avl_put(nm, true, acc) });
+        let nacc = (if stringp(nm).is_none() { acc } else { xa_avl_put(nm, true, acc) });
         xa_lexenv_to_set(tail(lexenv), nacc)
     }
 }
@@ -13782,7 +13838,8 @@ pub fn xa_pure_op_ext_p(hname: Val) -> Val {
     al_or(xa_str_in(hname, "vec-set", "bytes-skip-ws", "bytes-scan-atom", "bytes-find-byte", "bytes-i64-at", "slice", "sha256", "hmac-sha256", "slicep", "slice-len", "slice-ref", "slice-to-string", "slice-to-symbol", "slice-eq", "map-from-pairs", "map-merge", "f64-vec-from-list", "f64-vec-len", "f64-vec-ref", "f64-vecp", "f64-vec-dot", "f64-vec-add", "f64-vec-mul", "f64-vec-scale", "f64-vec-sum", "f64-vec-axpy", "f64-vec-set", "i64-vec-make", "i64-vec-from-list", "i64-vec-len", "i64-vec-ref", "i64-vec-set", "i64-vec-sum", "i64-vecp", "__xa_raw_f64_struct", "__xa_raw_f64_ref", "__xa_raw_i64_struct", "__xa_raw_i64_ref", "f64", "f64->int", "f64->str", "f64p", "f64+", "f64-", "f64*", "f64/", "f64sqrt", "f64<", "f64>", "f64=", "len", "at", "put", "str", "sym", "int", "cat", "sub", "byte", "get", "has", "del"), || xa_pure_op_vec3_p(hname))
 }
 
-/// Explicit-stack check verifying an expression calls only unshadowed pure builtins and pure control flow.
+/// Explicit-stack check verifying an expression calls only unshadowed pure builtins and pure control flow
+/// (updates lowered to in-place FBIP writes are never pure, see `xa-pure-fbip-inplace-p`).
 pub fn xa_pure_expr_loop(stk: Val, ctx: Val, mod_: Val) -> Val {
     if stk.is_none() {
         true
@@ -13807,11 +13864,25 @@ pub fn xa_pure_expr_loop(stk: Val, ctx: Val, mod_: Val) -> Val {
                     None
                 } else if xa_pure_op_p(hname).is_none() {
                     None
+                } else if al_truthy(xa_pure_fbip_inplace_p(hname, tail(expr), ctx, mod_)) {
+                    None
                 } else {
                     xa_pure_expr_loop(xa_rev_prepend(tail(expr), rem), ctx, mod_)
                 }
             }
         }
+    }
+}
+
+/// An update that codegen lowers to an in-place `rt_fbip_*` write on a uniquely owned container is not
+/// reorderable: self-TCO scheduling must never move it before a sibling argument that still reads the target.
+pub fn xa_pure_fbip_inplace_p(hname: Val, args: Val, ctx: Val, mod_: Val) -> Val {
+    if (!(xa_list_len(args) == 3)) {
+        None
+    } else if (hname == "put") {
+        (!(xa_cg_fbip_put_lbl(xa_cg_unique_expr_base(head(args), ctx, mod_))).is_none())
+    } else {
+        (!(xa_cg_fbip_3arg_lbl(hname, args, ctx, mod_)).is_none())
     }
 }
 
@@ -16789,29 +16860,98 @@ pub fn xa_gtyp_deref(tp: Val, subst: Val) -> Val {
     }
 }
 
-/// Explicit-stack deep substitution replacing all bound unification variables inside `"g"`, `"m"`, `"fn"`, and `"u"` types.
+/// Size budget (term nodes) for one resolved/unified generic type: resolution copies shared sub-terms per occurrence,
+/// so `(cons v v)` chains and nested generic calls (`(dup (dup ...))`) would otherwise grow exponentially.
+pub fn xa_gtyp_size_lim() -> Val {
+    4096
+}
+
+/// Rejects a generic type operation whose node count `n` passed the budget with a clean compile-time error.
+pub fn xa_gtyp_size_chk(n: Val, lim: Val) -> Val {
+    if (n > lim) {
+        panic!("{}", "Type error: inferred type exceeds the type size budget");
+    } else {
+        true
+    }
+}
+
+/// Module-wide generic inference work budget: 200000 charged type nodes in Tier-1 sandbox compiles (a typed program
+/// plus the stdlib uses about 20000-60000), else unbounded (nil).
+pub fn xa_gtyp_work_lim(mod_: Val) -> Val {
+    if al_truthy(xa_cmod_sandbox_p(mod_)) {
+        200000
+    } else {
+        None
+    }
+}
+
+/// Counts the nodes of generic type terms (dereferencing bound unification variables), stopping once past `lim`.
+pub fn xa_gtyp_size_n(stk: Val, subst: Val, n: Val, lim: Val) -> Val {
+    if (stk.is_none() || (n > lim)) {
+        n
+    } else {
+        let t0 = xa_gtyp_deref(head(stk), subst);
+        let rem = tail(stk);
+        if (pairp(t0) && ((head(t0) == "g") || (head(t0) == "m"))) {
+            xa_gtyp_size_n(xa_rev_prepend(nth(2, t0), rem), subst, (n + 1), lim)
+        } else if (pairp(t0) && (head(t0) == "fn")) {
+            xa_gtyp_size_n(cons(nth(2, t0), xa_rev_prepend(nth(1, t0), rem)), subst, (n + 1), lim)
+        } else if (pairp(t0) && (head(t0) == "u")) {
+            xa_gtyp_size_n(cons(nth(1, t0), cons(nth(2, t0), rem)), subst, (n + 1), lim)
+        } else if (pairp(t0) && (head(t0) == "poly")) {
+            xa_gtyp_size_n(cons(nth(2, t0), rem), subst, (n + 1), lim)
+        } else {
+            xa_gtyp_size_n(rem, subst, (n + 1), lim)
+        }
+    }
+}
+
+/// Charges a sub-expression's type size (capped by `xa-gtyp-size-lim`) to the work clock kept in the fresh-id counter
+/// of `dyn` (ids only stay monotone) whenever `state` carries a budget, failing once the clock passes it.
+pub fn xa_gtyp_charge(val: Val, state: Val, dyn_: Val) -> Val {
+    let wlim = xa_nth_safe(8, state);
+    if wlim.is_none() {
+        dyn_
+    } else {
+        let w = (tail(dyn_) + xa_gtyp_size_n(vec![val], head(dyn_), 0, xa_gtyp_size_lim()));
+        if (w > wlim) {
+            panic!("{}", "Type error: type inference exceeds the sandbox work budget");
+        } else {
+            cons(head(dyn_), w)
+        }
+    }
+}
+
+/// Explicit-stack deep substitution replacing all bound unification variables inside `"g"`, `"m"`, `"fn"`, and `"u"`
+/// types; every visited node counts toward `xa-gtyp-size-lim`.
 pub fn xa_gtyp_resolve_eval(tp: Val, subst: Val, kstk: Val) -> Val {
+    xa_gtyp_resolve_ev(tp, subst, kstk, 0)
+}
+
+/// Worker of `xa-gtyp-resolve-eval` threading the visited-node count `n`.
+pub fn xa_gtyp_resolve_ev(tp: Val, subst: Val, kstk: Val, n: Val) -> Val {
     let d = xa_gtyp_deref(tp, subst);
+    let _c = xa_gtyp_size_chk(n, xa_gtyp_size_lim());
     if (pairp(d) && ((head(d) == "g") || (head(d) == "m")) && pairp(nth(2, d))) {
         let args = nth(2, d);
-        xa_gtyp_resolve_eval(head(args), subst, cons(vec![0, head(d), nth(1, d), None, tail(args)], kstk))
+        xa_gtyp_resolve_ev(head(args), subst, cons(vec![0, head(d), nth(1, d), None, tail(args)], kstk), (n + 1))
     } else if (pairp(d) && (head(d) == "fn")) {
         let fps = nth(1, d);
         let fret = nth(2, d);
         if fps.is_none() {
-            xa_gtyp_resolve_eval(fret, subst, cons(vec![2, None], kstk))
+            xa_gtyp_resolve_ev(fret, subst, cons(vec![2, None], kstk), (n + 1))
         } else {
-            xa_gtyp_resolve_eval(head(fps), subst, cons(vec![1, None, tail(fps), fret], kstk))
+            xa_gtyp_resolve_ev(head(fps), subst, cons(vec![1, None, tail(fps), fret], kstk), (n + 1))
         }
     } else if (pairp(d) && (head(d) == "u")) {
-        xa_gtyp_resolve_eval(nth(1, d), subst, cons(vec![3, nth(2, d)], kstk))
+        xa_gtyp_resolve_ev(nth(1, d), subst, cons(vec![3, nth(2, d)], kstk), (n + 1))
     } else {
-        xa_gtyp_resolve_cont(d, subst, kstk)
+        xa_gtyp_resolve_cont(d, subst, kstk, (n + 1))
     }
 }
 
 /// Continuation step of `xa-gtyp-resolve-eval` rebuilding resolved `"g"`, `"fn"`, and `"u"` terms.
-pub fn xa_gtyp_resolve_cont(val: Val, subst: Val, kstk: Val) -> Val {
+pub fn xa_gtyp_resolve_cont(val: Val, subst: Val, kstk: Val, n: Val) -> Val {
     if kstk.is_none() {
         val
     } else {
@@ -16822,24 +16962,24 @@ pub fn xa_gtyp_resolve_cont(val: Val, subst: Val, kstk: Val) -> Val {
             let ndone = cons(val, nth(3, fr));
             let todo = nth(4, fr);
             if todo.is_none() {
-                xa_gtyp_resolve_cont(vec![nth(1, fr), nth(2, fr), reverse(ndone)], subst, rem)
+                xa_gtyp_resolve_cont(vec![nth(1, fr), nth(2, fr), reverse(ndone)], subst, rem, n)
             } else {
-                xa_gtyp_resolve_eval(head(todo), subst, cons(vec![0, nth(1, fr), nth(2, fr), ndone, tail(todo)], rem))
+                xa_gtyp_resolve_ev(head(todo), subst, cons(vec![0, nth(1, fr), nth(2, fr), ndone, tail(todo)], rem), n)
             }
         } else if (kind == 1) {
             let ndone = cons(val, nth(1, fr));
             let todo = nth(2, fr);
             if todo.is_none() {
-                xa_gtyp_resolve_eval(nth(3, fr), subst, cons(vec![2, reverse(ndone)], rem))
+                xa_gtyp_resolve_ev(nth(3, fr), subst, cons(vec![2, reverse(ndone)], rem), n)
             } else {
-                xa_gtyp_resolve_eval(head(todo), subst, cons(vec![1, ndone, tail(todo), nth(3, fr)], rem))
+                xa_gtyp_resolve_ev(head(todo), subst, cons(vec![1, ndone, tail(todo), nth(3, fr)], rem), n)
             }
         } else if (kind == 2) {
-            xa_gtyp_resolve_cont(vec!["fn", nth(1, fr), val], subst, rem)
+            xa_gtyp_resolve_cont(vec!["fn", nth(1, fr), val], subst, rem, n)
         } else if (kind == 3) {
-            xa_gtyp_resolve_eval(nth(1, fr), subst, cons(vec![4, val], rem))
+            xa_gtyp_resolve_ev(nth(1, fr), subst, cons(vec![4, val], rem), n)
         } else {
-            xa_gtyp_resolve_cont(vec!["u", nth(1, fr), val], subst, rem)
+            xa_gtyp_resolve_cont(vec!["u", nth(1, fr), val], subst, rem, n)
         }
     }
 }
@@ -16853,97 +16993,116 @@ pub fn xa_gtyp_resolve_list(xs: Val, subst: Val, acc: Val) -> Val {
     }
 }
 
-/// Explicit-stack pretty-printer formatting a generic/unifier/function/union type for diagnostics.
+/// Explicit-stack pretty-printer formatting a generic/unifier/function/union type for diagnostics (bounded at 256 visited nodes).
 pub fn xa_gtyp_fmt_eval(tp: Val, subst: Val, kstk: Val) -> Val {
-    let d = xa_gtyp_deref(tp, subst);
-    if d.is_none() {
-        xa_gtyp_fmt_cont("any", subst, kstk)
-    } else if (d == "__het__") {
-        xa_gtyp_fmt_cont("mixed", subst, kstk)
-    } else if (d == "__err__") {
-        xa_gtyp_fmt_cont("?", subst, kstk)
-    } else if stringp(d) {
-        xa_gtyp_fmt_cont(d, subst, kstk)
-    } else if (pairp(d) && (head(d) == "uv")) {
-        xa_gtyp_fmt_cont("?", subst, kstk)
-    } else if (pairp(d) && (head(d) == "tp")) {
-        xa_gtyp_fmt_cont(nth(1, d), subst, kstk)
-    } else if (pairp(d) && (head(d) == "h")) {
-        xa_gtyp_fmt_cont(concat(nth(1, d), " (heterogeneous)"), subst, kstk)
-    } else if (pairp(d) && ((head(d) == "g") || (head(d) == "m")) && pairp(nth(2, d))) {
-        let args = nth(2, d);
-        xa_gtyp_fmt_eval(head(args), subst, cons(vec![0, nth(1, d), "", tail(args)], kstk))
-    } else if (pairp(d) && (head(d) == "fn")) {
-        let fps = nth(1, d);
-        let fret = nth(2, d);
-        if fps.is_none() {
-            xa_gtyp_fmt_eval(fret, subst, cons(vec![2, ""], kstk))
-        } else {
-            xa_gtyp_fmt_eval(head(fps), subst, cons(vec![1, "", tail(fps), fret], kstk))
-        }
-    } else if (pairp(d) && (head(d) == "u")) {
-        xa_gtyp_fmt_eval(nth(1, d), subst, cons(vec![3, nth(2, d)], kstk))
+    xa_gtyp_fmt_eval_n(tp, subst, kstk, 0)
+}
+
+/// Worker of `xa-gtyp-fmt-eval` threading visited-node budget `n`, truncating huge DAGs to `"..."` once `n > 256`.
+pub fn xa_gtyp_fmt_eval_n(tp: Val, subst: Val, kstk: Val, n: Val) -> Val {
+    if (n > 256) {
+        xa_gtyp_fmt_cont_n("...", subst, kstk, n)
     } else {
-        xa_gtyp_fmt_cont("any", subst, kstk)
+        let d = xa_gtyp_deref(tp, subst);
+        let n1 = al_wrap((n + 1));
+        if d.is_none() {
+            xa_gtyp_fmt_cont_n("any", subst, kstk, n1)
+        } else if (d == "__het__") {
+            xa_gtyp_fmt_cont_n("mixed", subst, kstk, n1)
+        } else if (d == "__err__") {
+            xa_gtyp_fmt_cont_n("?", subst, kstk, n1)
+        } else if stringp(d) {
+            xa_gtyp_fmt_cont_n(d, subst, kstk, n1)
+        } else if (pairp(d) && (head(d) == "uv")) {
+            xa_gtyp_fmt_cont_n("?", subst, kstk, n1)
+        } else if (pairp(d) && (head(d) == "tp")) {
+            xa_gtyp_fmt_cont_n(nth(1, d), subst, kstk, n1)
+        } else if (pairp(d) && (head(d) == "h")) {
+            xa_gtyp_fmt_cont_n(concat(nth(1, d), " (heterogeneous)"), subst, kstk, n1)
+        } else if (pairp(d) && ((head(d) == "g") || (head(d) == "m")) && pairp(nth(2, d))) {
+            let args = nth(2, d);
+            xa_gtyp_fmt_eval_n(head(args), subst, cons(vec![0, nth(1, d), "", tail(args)], kstk), n1)
+        } else if (pairp(d) && (head(d) == "fn")) {
+            let fps = nth(1, d);
+            let fret = nth(2, d);
+            if fps.is_none() {
+                xa_gtyp_fmt_eval_n(fret, subst, cons(vec![2, ""], kstk), n1)
+            } else {
+                xa_gtyp_fmt_eval_n(head(fps), subst, cons(vec![1, "", tail(fps), fret], kstk), n1)
+            }
+        } else if (pairp(d) && (head(d) == "u")) {
+            xa_gtyp_fmt_eval_n(nth(1, d), subst, cons(vec![3, nth(2, d)], kstk), n1)
+        } else {
+            xa_gtyp_fmt_cont_n("any", subst, kstk, n1)
+        }
     }
 }
 
-/// Continuation step of `xa-gtyp-fmt-eval` formatting `(Name Arg1 Arg2)`, `(fn (A B) R)`, and `(union A B)`.
-pub fn xa_gtyp_fmt_cont(val: Val, subst: Val, kstk: Val) -> Val {
+/// Continuation step of `xa-gtyp-fmt-eval-n` formatting `(Name Arg1 Arg2)`, `(fn (A B) R)`, and `(union A B)`.
+pub fn xa_gtyp_fmt_cont_n(val: Val, subst: Val, kstk: Val, n: Val) -> Val {
     if kstk.is_none() {
         val
     } else {
         let fr = head(kstk);
         let rem = tail(kstk);
         let kind = head(fr);
-        if (kind == 0) {
+        if (n > 256) {
+            xa_gtyp_fmt_cont_n("...", subst, rem, n)
+        } else if (kind == 0) {
             let nacc = concat(nth(2, fr), concat(" ", val));
             let todo = nth(3, fr);
             if todo.is_none() {
-                xa_gtyp_fmt_cont(concat("(", concat(nth(1, fr), concat(nacc, ")"))), subst, rem)
+                xa_gtyp_fmt_cont_n(concat("(", concat(nth(1, fr), concat(nacc, ")"))), subst, rem, n)
             } else {
-                xa_gtyp_fmt_eval(head(todo), subst, cons(vec![0, nth(1, fr), nacc, tail(todo)], rem))
+                xa_gtyp_fmt_eval_n(head(todo), subst, cons(vec![0, nth(1, fr), nacc, tail(todo)], rem), n)
             }
         } else if (kind == 1) {
             let cur = nth(1, fr);
             let nacc = (if (cur.len() == 0) { val } else { concat(cur, concat(" ", val)) });
             let todo = nth(2, fr);
             if todo.is_none() {
-                xa_gtyp_fmt_eval(nth(3, fr), subst, cons(vec![2, nacc], rem))
+                xa_gtyp_fmt_eval_n(nth(3, fr), subst, cons(vec![2, nacc], rem), n)
             } else {
-                xa_gtyp_fmt_eval(head(todo), subst, cons(vec![1, nacc, tail(todo), nth(3, fr)], rem))
+                xa_gtyp_fmt_eval_n(head(todo), subst, cons(vec![1, nacc, tail(todo), nth(3, fr)], rem), n)
             }
         } else if (kind == 2) {
-            xa_gtyp_fmt_cont(concat("(fn (", concat(nth(1, fr), concat(") ", concat(val, ")")))), subst, rem)
+            xa_gtyp_fmt_cont_n(concat("(fn (", concat(nth(1, fr), concat(") ", concat(val, ")")))), subst, rem, n)
         } else if (kind == 3) {
-            xa_gtyp_fmt_eval(nth(1, fr), subst, cons(vec![4, val], rem))
+            xa_gtyp_fmt_eval_n(nth(1, fr), subst, cons(vec![4, val], rem), n)
         } else {
-            xa_gtyp_fmt_cont(concat("(union ", concat(nth(1, fr), concat(" ", concat(val, ")")))), subst, rem)
+            xa_gtyp_fmt_cont_n(concat("(union ", concat(nth(1, fr), concat(" ", concat(val, ")")))), subst, rem, n)
         }
     }
 }
 
-/// Explicit-stack occurs check preventing cyclic/infinite unification bindings.
+/// Explicit-stack occurs check preventing cyclic/infinite unification bindings (bounded by 4x `xa-gtyp-size-lim` nodes).
 pub fn xa_gtyp_occurs_p(uid: Val, stk: Val, subst: Val) -> Val {
+    xa_gtyp_occurs_n(uid, stk, subst, 0)
+}
+
+/// Worker of `xa-gtyp-occurs-p` threading the visited-node count `n`.
+pub fn xa_gtyp_occurs_n(uid: Val, stk: Val, subst: Val, n: Val) -> Val {
     if stk.is_none() {
         None
     } else {
         let t0 = xa_gtyp_deref(head(stk), subst);
         let rem = tail(stk);
+        let n1 = (n + 1);
+        let _c = xa_gtyp_size_chk(n1, (4 * xa_gtyp_size_lim()));
         if (pairp(t0) && (head(t0) == "uv")) {
             if (nth(1, t0) == uid) {
                 true
             } else {
-                xa_gtyp_occurs_p(uid, rem, subst)
+                xa_gtyp_occurs_n(uid, rem, subst, n1)
             }
         } else if (pairp(t0) && ((head(t0) == "g") || (head(t0) == "m"))) {
-            xa_gtyp_occurs_p(uid, xa_rev_prepend(nth(2, t0), rem), subst)
+            xa_gtyp_occurs_n(uid, xa_rev_prepend(nth(2, t0), rem), subst, n1)
         } else if (pairp(t0) && (head(t0) == "fn")) {
-            xa_gtyp_occurs_p(uid, cons(nth(2, t0), xa_rev_prepend(nth(1, t0), rem)), subst)
+            xa_gtyp_occurs_n(uid, cons(nth(2, t0), xa_rev_prepend(nth(1, t0), rem)), subst, n1)
         } else if (pairp(t0) && (head(t0) == "u")) {
-            xa_gtyp_occurs_p(uid, cons(nth(1, t0), cons(nth(2, t0), rem)), subst)
+            xa_gtyp_occurs_n(uid, cons(nth(1, t0), cons(nth(2, t0), rem)), subst, n1)
         } else {
-            xa_gtyp_occurs_p(uid, rem, subst)
+            xa_gtyp_occurs_n(uid, rem, subst, n1)
         }
     }
 }
@@ -17001,106 +17160,113 @@ pub fn xa_gtyp_het_compat_g_p(h: Val, g: Val, subst: Val) -> Val {
 /// Explicit-stack Hindley-Milner + gradual unifier supporting `nil` (`any`), `"uv"` vars with occurs check,
 /// `"tp"` skolems, structs, `"g"`/`"m"` apps, and `"h"` heterogeneous containers.
 pub fn xa_gtyp_unify_loop(stk: Val, subst: Val) -> Val {
+    xa_gtyp_unify_loop_n(stk, subst, 0)
+}
+
+/// Worker of `xa-gtyp-unify-loop` threading the processed-pair count `n` (bounded by 4x `xa-gtyp-size-lim`).
+pub fn xa_gtyp_unify_loop_n(stk: Val, subst: Val, n0: Val) -> Val {
     if stk.is_none() {
         cons(true, subst)
     } else {
         let pr = head(stk);
         let rem = tail(stk);
+        let n = (n0 + 1);
+        let _c = xa_gtyp_size_chk(n, (4 * xa_gtyp_size_lim()));
         let t1 = xa_gtyp_deref(head(pr), subst);
         let t2 = xa_gtyp_deref(tail(pr), subst);
         if (t1.is_none() || t2.is_none() || (t1 == "__err__") || (t2 == "__err__")) {
-            xa_gtyp_unify_loop(rem, subst)
+            xa_gtyp_unify_loop_n(rem, subst, n)
         } else if (pairp(t1) && (head(t1) == "uv")) {
             if (pairp(t2) && (head(t2) == "uv") && (nth(1, t1) == nth(1, t2))) {
-                xa_gtyp_unify_loop(rem, subst)
+                xa_gtyp_unify_loop_n(rem, subst, n)
             } else if al_truthy(xa_gtyp_occurs_p(nth(1, t1), vec![t2], subst)) {
                 cons(None, subst)
             } else {
-                xa_gtyp_unify_loop(rem, xa_avl_put((nth(1, t1)).to_string(), t2, subst))
+                xa_gtyp_unify_loop_n(rem, xa_avl_put((nth(1, t1)).to_string(), t2, subst), n)
             }
         } else if (pairp(t2) && (head(t2) == "uv")) {
             if al_truthy(xa_gtyp_occurs_p(nth(1, t2), vec![t1], subst)) {
                 cons(None, subst)
             } else {
-                xa_gtyp_unify_loop(rem, xa_avl_put((nth(1, t2)).to_string(), t1, subst))
+                xa_gtyp_unify_loop_n(rem, xa_avl_put((nth(1, t2)).to_string(), t1, subst), n)
             }
         } else if (stringp(t1) && stringp(t2)) {
             if (t1 == t2) {
-                xa_gtyp_unify_loop(rem, subst)
+                xa_gtyp_unify_loop_n(rem, subst, n)
             } else if ((al_truthy(xa_typ_is_struct_p(t1)) && (t2 == "vec")) || (al_truthy(xa_typ_is_struct_p(t2)) && (t1 == "vec")) || ((t1 == "list") && (t2 == "pair")) || ((t1 == "pair") && (t2 == "list"))) {
-                xa_gtyp_unify_loop(rem, subst)
+                xa_gtyp_unify_loop_n(rem, subst, n)
             } else {
                 cons(None, subst)
             }
         } else if (pairp(t1) && (head(t1) == "h") && pairp(t2) && (head(t2) == "h")) {
             if (nth(1, t1) == nth(1, t2)) {
-                xa_gtyp_unify_loop(rem, subst)
+                xa_gtyp_unify_loop_n(rem, subst, n)
             } else {
                 cons(None, subst)
             }
         } else if (pairp(t1) && (head(t1) == "h") && stringp(t2)) {
             if al_truthy(xa_gtyp_het_compat_str_p(t1, t2)) {
-                xa_gtyp_unify_loop(rem, subst)
+                xa_gtyp_unify_loop_n(rem, subst, n)
             } else {
                 cons(None, subst)
             }
         } else if (stringp(t1) && pairp(t2) && (head(t2) == "h")) {
             if al_truthy(xa_gtyp_het_compat_str_p(t2, t1)) {
-                xa_gtyp_unify_loop(rem, subst)
+                xa_gtyp_unify_loop_n(rem, subst, n)
             } else {
                 cons(None, subst)
             }
         } else if (pairp(t1) && (head(t1) == "h") && pairp(t2) && (head(t2) == "g")) {
             if al_truthy(xa_gtyp_het_compat_g_p(t1, t2, subst)) {
-                xa_gtyp_unify_loop(rem, subst)
+                xa_gtyp_unify_loop_n(rem, subst, n)
             } else {
                 cons(None, subst)
             }
         } else if (pairp(t1) && (head(t1) == "g") && pairp(t2) && (head(t2) == "h")) {
             if al_truthy(xa_gtyp_het_compat_g_p(t2, t1, subst)) {
-                xa_gtyp_unify_loop(rem, subst)
+                xa_gtyp_unify_loop_n(rem, subst, n)
             } else {
                 cons(None, subst)
             }
         } else if (pairp(t1) && ((head(t1) == "g") || (head(t1) == "m")) && stringp(t2)) {
             if al_truthy(xa_gtyp_gradual_compat_p(t1, t2)) {
-                xa_gtyp_unify_loop(rem, subst)
+                xa_gtyp_unify_loop_n(rem, subst, n)
             } else {
                 cons(None, subst)
             }
         } else if (stringp(t1) && pairp(t2) && ((head(t2) == "g") || (head(t2) == "m"))) {
             if al_truthy(xa_gtyp_gradual_compat_p(t2, t1)) {
-                xa_gtyp_unify_loop(rem, subst)
+                xa_gtyp_unify_loop_n(rem, subst, n)
             } else {
                 cons(None, subst)
             }
         } else if (pairp(t1) && (head(t1) == "u")) {
-            xa_gtyp_unify_loop(cons(cons(nth(1, t1), t2), cons(cons(nth(2, t1), t2), rem)), subst)
+            xa_gtyp_unify_loop_n(cons(cons(nth(1, t1), t2), cons(cons(nth(2, t1), t2), rem)), subst, n)
         } else if (pairp(t2) && (head(t2) == "u")) {
-            xa_gtyp_unify_loop(cons(cons(t1, nth(1, t2)), cons(cons(t1, nth(2, t2)), rem)), subst)
+            xa_gtyp_unify_loop_n(cons(cons(t1, nth(1, t2)), cons(cons(t1, nth(2, t2)), rem)), subst, n)
         } else if (pairp(t1) && (head(t1) == "fn") && (t2 == "fn")) {
-            xa_gtyp_unify_loop(rem, subst)
+            xa_gtyp_unify_loop_n(rem, subst, n)
         } else if ((t1 == "fn") && pairp(t2) && (head(t2) == "fn")) {
-            xa_gtyp_unify_loop(rem, subst)
+            xa_gtyp_unify_loop_n(rem, subst, n)
         } else if (pairp(t1) && (head(t1) == "fn") && pairp(t2) && (head(t2) == "fn")) {
             if (xa_list_len(nth(1, t1)) == xa_list_len(nth(1, t2))) {
-                xa_gtyp_unify_loop(cons(cons(nth(2, t1), nth(2, t2)), xa_gtyp_push_pairs(nth(1, t1), nth(1, t2), rem)), subst)
+                xa_gtyp_unify_loop_n(cons(cons(nth(2, t1), nth(2, t2)), xa_gtyp_push_pairs(nth(1, t1), nth(1, t2), rem)), subst, n)
             } else {
                 cons(None, subst)
             }
         } else if (pairp(t1) && pairp(t2) && (head(t1) == "tp") && (head(t2) == "tp")) {
             if (nth(1, t1) == nth(1, t2)) {
-                xa_gtyp_unify_loop(rem, subst)
+                xa_gtyp_unify_loop_n(rem, subst, n)
             } else {
                 cons(None, subst)
             }
         } else if (pairp(t1) && pairp(t2) && ((head(t1) == "g") || (head(t1) == "m")) && ((head(t2) == "g") || (head(t2) == "m"))) {
             if ((nth(1, t1) == nth(1, t2)) && (xa_list_len(nth(2, t1)) == xa_list_len(nth(2, t2)))) {
-                xa_gtyp_unify_loop(xa_gtyp_push_pairs(nth(2, t1), nth(2, t2), rem), subst)
+                xa_gtyp_unify_loop_n(xa_gtyp_push_pairs(nth(2, t1), nth(2, t2), rem), subst, n)
             } else if ((nth(1, t1) == "list") && (xa_list_len(nth(2, t1)) == 1) && (nth(1, t2) == "pair") && (xa_list_len(nth(2, t2)) == 2)) {
-                xa_gtyp_unify_loop(cons(cons(nth(0, nth(2, t1)), nth(0, nth(2, t2))), cons(cons(t1, nth(1, nth(2, t2))), rem)), subst)
+                xa_gtyp_unify_loop_n(cons(cons(nth(0, nth(2, t1)), nth(0, nth(2, t2))), cons(cons(t1, nth(1, nth(2, t2))), rem)), subst, n)
             } else if ((nth(1, t2) == "list") && (xa_list_len(nth(2, t2)) == 1) && (nth(1, t1) == "pair") && (xa_list_len(nth(2, t1)) == 2)) {
-                xa_gtyp_unify_loop(cons(cons(nth(0, nth(2, t2)), nth(0, nth(2, t1))), cons(cons(t2, nth(1, nth(2, t1))), rem)), subst)
+                xa_gtyp_unify_loop_n(cons(cons(nth(0, nth(2, t2)), nth(0, nth(2, t1))), cons(cons(t2, nth(1, nth(2, t1))), rem)), subst, n)
             } else {
                 cons(None, subst)
             }
@@ -17116,53 +17282,55 @@ pub fn xa_gtyp_unify_one(t1: Val, t2: Val, dyn_: Val) -> Val {
     cons(head(res), cons(tail(res), tail(dyn_)))
 }
 
-/// Explicit-stack gradual join of two types: widens `(any, T)` to `any` element-wise inside `"g"`/`"fn"` instead of
-/// spuriously narrowing `any` to `T`, preserves base-type joins (`pair`/`list`, `vec`/`struct:*`), and unifies `"uv"` placeholders.
-pub fn xa_gtyp_join_eval(t1: Val, t2: Val, kstk: Val, dyn_: Val) -> Val {
+/// Explicit-stack gradual join of two types (bounded by 4x `xa-gtyp-size-lim` visited nodes): widens `(any, T)` to `any`
+/// element-wise inside `"g"`/`"fn"` instead of spuriously narrowing `any` to `T`, preserves base-type joins, and unifies `"uv"`s.
+pub fn xa_gtyp_join_eval(t1: Val, t2: Val, kstk: Val, dyn_: Val, n: Val) -> Val {
+    let n1 = (n + 1);
+    let _c = xa_gtyp_size_chk(n1, (4 * xa_gtyp_size_lim()));
     let subst = head(dyn_);
     let d1 = xa_gtyp_deref(t1, subst);
     let d2 = xa_gtyp_deref(t2, subst);
     if (d1 == "__err__") {
-        xa_gtyp_join_cont(d2, kstk, dyn_)
+        xa_gtyp_join_cont(d2, kstk, dyn_, n1)
     } else if (d2 == "__err__") {
-        xa_gtyp_join_cont(d1, kstk, dyn_)
+        xa_gtyp_join_cont(d1, kstk, dyn_, n1)
     } else if (d1.is_none() || d2.is_none()) {
-        xa_gtyp_join_cont(None, kstk, dyn_)
+        xa_gtyp_join_cont(None, kstk, dyn_, n1)
     } else if ((pairp(d1) && (head(d1) == "uv")) || (pairp(d2) && (head(d2) == "uv"))) {
         let ur = xa_gtyp_unify_one(d1, d2, dyn_);
         if al_truthy(head(ur)) {
-            xa_gtyp_join_cont(xa_gtyp_resolve_eval(d1, head(tail(ur)), None), kstk, tail(ur))
+            xa_gtyp_join_cont(xa_gtyp_resolve_eval(d1, head(tail(ur)), None), kstk, tail(ur), n1)
         } else {
-            xa_gtyp_join_cont(None, kstk, dyn_)
+            xa_gtyp_join_cont(None, kstk, dyn_, n1)
         }
     } else if (stringp(d1) && stringp(d2)) {
         let s1 = xa_gtyp_norm_base(d1);
         let s2 = xa_gtyp_norm_base(d2);
-        xa_gtyp_join_cont((if (s1 == s2) { s1 } else { (if (((s1 == "pair") && (s2 == "list")) || ((s2 == "pair") && (s1 == "list"))) { "list" } else { (if (((s1 == "vec") && al_truthy(xa_typ_is_struct_p(s2))) || ((s2 == "vec") && al_truthy(xa_typ_is_struct_p(s1)))) { "vec" } else { None }) }) }), kstk, dyn_)
+        xa_gtyp_join_cont((if (s1 == s2) { s1 } else { (if (((s1 == "pair") && (s2 == "list")) || ((s2 == "pair") && (s1 == "list"))) { "list" } else { (if (((s1 == "vec") && al_truthy(xa_typ_is_struct_p(s2))) || ((s2 == "vec") && al_truthy(xa_typ_is_struct_p(s1)))) { "vec" } else { None }) }) }), kstk, dyn_, n1)
     } else if (pairp(d1) && pairp(d2) && (head(d1) == "g") && (head(d2) == "g") && (nth(1, d1) == nth(1, d2)) && (xa_list_len(nth(2, d1)) == xa_list_len(nth(2, d2))) && pairp(nth(2, d1))) {
         let a1 = nth(2, d1);
         let a2 = nth(2, d2);
-        xa_gtyp_join_eval(head(a1), head(a2), cons(vec![0, nth(1, d1), None, tail(a1), tail(a2)], kstk), dyn_)
+        xa_gtyp_join_eval(head(a1), head(a2), cons(vec![0, nth(1, d1), None, tail(a1), tail(a2)], kstk), dyn_, n1)
     } else if (pairp(d1) && pairp(d2) && (head(d1) == "fn") && (head(d2) == "fn") && (xa_list_len(nth(1, d1)) == xa_list_len(nth(1, d2)))) {
         let p1 = nth(1, d1);
         let p2 = nth(1, d2);
         if p1.is_none() {
-            xa_gtyp_join_eval(nth(2, d1), nth(2, d2), cons(vec![2, None], kstk), dyn_)
+            xa_gtyp_join_eval(nth(2, d1), nth(2, d2), cons(vec![2, None], kstk), dyn_, n1)
         } else {
-            xa_gtyp_join_eval(head(p1), head(p2), cons(vec![1, None, tail(p1), tail(p2), nth(2, d1), nth(2, d2)], kstk), dyn_)
+            xa_gtyp_join_eval(head(p1), head(p2), cons(vec![1, None, tail(p1), tail(p2), nth(2, d1), nth(2, d2)], kstk), dyn_, n1)
         }
     } else {
         let ur = xa_gtyp_unify_one(d1, d2, dyn_);
         if al_truthy(head(ur)) {
-            xa_gtyp_join_cont(xa_gtyp_resolve_eval(d1, head(tail(ur)), None), kstk, tail(ur))
+            xa_gtyp_join_cont(xa_gtyp_resolve_eval(d1, head(tail(ur)), None), kstk, tail(ur), n1)
         } else {
-            xa_gtyp_join_cont(None, kstk, dyn_)
+            xa_gtyp_join_cont(None, kstk, dyn_, n1)
         }
     }
 }
 
-/// Continuation step of `xa-gtyp-join-eval` rebuilding joined `"g"` and `"fn"` type terms.
-pub fn xa_gtyp_join_cont(val: Val, kstk: Val, dyn_: Val) -> Val {
+/// Continuation step of `xa-gtyp-join-eval` rebuilding joined `"g"` and `"fn"` type terms while threading node count `n`.
+pub fn xa_gtyp_join_cont(val: Val, kstk: Val, dyn_: Val, n: Val) -> Val {
     if kstk.is_none() {
         cons(val, dyn_)
     } else {
@@ -17174,28 +17342,28 @@ pub fn xa_gtyp_join_cont(val: Val, kstk: Val, dyn_: Val) -> Val {
             let r1 = nth(3, fr);
             let r2 = nth(4, fr);
             if r1.is_none() {
-                xa_gtyp_join_cont(vec!["g", nth(1, fr), reverse(ndone)], rem, dyn_)
+                xa_gtyp_join_cont(vec!["g", nth(1, fr), reverse(ndone)], rem, dyn_, n)
             } else {
-                xa_gtyp_join_eval(head(r1), head(r2), cons(vec![0, nth(1, fr), ndone, tail(r1), tail(r2)], rem), dyn_)
+                xa_gtyp_join_eval(head(r1), head(r2), cons(vec![0, nth(1, fr), ndone, tail(r1), tail(r2)], rem), dyn_, n)
             }
         } else if (kind == 1) {
             let ndone = cons(val, nth(1, fr));
             let r1 = nth(2, fr);
             let r2 = nth(3, fr);
             if r1.is_none() {
-                xa_gtyp_join_eval(nth(4, fr), nth(5, fr), cons(vec![2, reverse(ndone)], rem), dyn_)
+                xa_gtyp_join_eval(nth(4, fr), nth(5, fr), cons(vec![2, reverse(ndone)], rem), dyn_, n)
             } else {
-                xa_gtyp_join_eval(head(r1), head(r2), cons(vec![1, ndone, tail(r1), tail(r2), nth(4, fr), nth(5, fr)], rem), dyn_)
+                xa_gtyp_join_eval(head(r1), head(r2), cons(vec![1, ndone, tail(r1), tail(r2), nth(4, fr), nth(5, fr)], rem), dyn_, n)
             }
         } else {
-            xa_gtyp_join_cont(vec!["fn", nth(1, fr), val], rem, dyn_)
+            xa_gtyp_join_cont(vec!["fn", nth(1, fr), val], rem, dyn_, n)
         }
     }
 }
 
 /// Joins two branch types during generic inference: ignores `"__err__"`, unifies UVs, and widens gradual mismatches.
 pub fn xa_gtyp_join2(t1: Val, t2: Val, dyn_: Val) -> Val {
-    xa_gtyp_join_eval(t1, t2, None, dyn_)
+    xa_gtyp_join_eval(t1, t2, None, dyn_, 0)
 }
 
 /// Updates a variable's generic type in `(type-map . variant-fields-map)` and clears any stale ADT variant
@@ -19411,8 +19579,14 @@ pub fn xa_gtyp_eval(expr: Val, env: Val, kstk: Val, state: Val, dyn_: Val) -> Va
 }
 
 /// Continuation machine for `xa-gtyp-eval` managing call args, branch joins, `let*` scoping, `case`/`cond`
-/// arms, and `setq` checks.
-pub fn xa_gtyp_cont(val: Val, env: Val, kstk: Val, state: Val, dyn_: Val) -> Val {
+/// arms, and `setq` checks; each result type is first charged to the sandbox work clock (`xa-gtyp-charge`).
+pub fn xa_gtyp_cont(val: Val, env: Val, kstk: Val, state: Val, dyn0: Val) -> Val {
+    let dyn_ = xa_gtyp_charge(val, state, dyn0);
+    xa_gtyp_cont_at(val, env, kstk, state, dyn_)
+}
+
+/// Continuation dispatcher of `xa-gtyp-cont` once the sub-expression result has been charged to the work clock.
+pub fn xa_gtyp_cont_at(val: Val, env: Val, kstk: Val, state: Val, dyn_: Val) -> Val {
     if kstk.is_none() {
         cons(val, dyn_)
     } else {
@@ -19746,22 +19920,23 @@ pub fn xa_gtyp_chk_loop(stk: Val, state: Val, dyn_: Val) -> Val {
 }
 
 /// Runs one inter-procedural generic return-type inference pass over functions without explicit return annotations.
-pub fn xa_gtyp_infer_round(names: Val, funs: Val, ft2: Val, st0: Val, grtbl: Val) -> Val {
+/// With a work budget `wlim` (Tier-1 sandbox) the work clock `w` carries over between functions; returns `(grtbl . w)`.
+pub fn xa_gtyp_infer_round(names: Val, funs: Val, ft2: Val, st0: Val, grtbl: Val, wlim: Val, w: Val) -> Val {
     if names.is_none() {
-        grtbl
+        cons(grtbl, w)
     } else {
         let fn_ = head(names);
         let frec = xa_sb_get_val(fn_, funs);
         let params = nth(2, frec);
         let body = nth(3, frec);
         if body.is_none() {
-            xa_gtyp_infer_round(tail(names), funs, ft2, st0, grtbl)
+            xa_gtyp_infer_round(tail(names), funs, ft2, st0, grtbl, wlim, w)
         } else {
             let ghit = xa_sb_get_val(concat(" ?gfn:", fn_), st0);
             let rawps = (if ghit.is_none() { None } else { head(ghit) });
             let rawret = (if ghit.is_none() { None } else { tail(ghit) });
             if (!rawret.is_none()) {
-                xa_gtyp_infer_round(tail(names), funs, ft2, st0, grtbl)
+                xa_gtyp_infer_round(tail(names), funs, ft2, st0, grtbl, wlim, w)
             } else {
                 let fntps = xa_sb_get_val(concat(" ?gfntp:", fn_), st0);
                 let sktmap = xa_gtyp_skolem_tmap(fntps, None);
@@ -19769,31 +19944,33 @@ pub fn xa_gtyp_infer_round(names: Val, funs: Val, ft2: Val, st0: Val, grtbl: Val
                 let ptypes = (if ghit.is_none() { (if fhit.is_none() { None } else { xa_gtyp_norm_list(head(fhit), None) }) } else { xa_gtyp_raw_list(rawps, sktmap, st0, None) });
                 let mset = xa_typ_scan_mset_loop(body, None);
                 let env0 = xa_gtyp_env_bind_params(params, ptypes, cons(None, None));
-                let state = vec![fn_, funs, ft2, st0, mset, grtbl, true, sktmap];
-                let er = xa_gtyp_eval(xa_typ_last_expr(body), env0, None, state, cons(None, 1));
+                let state = vec![fn_, funs, ft2, st0, mset, grtbl, true, sktmap, wlim];
+                let er = xa_gtyp_eval(xa_typ_last_expr(body), env0, None, state, cons(None, (if wlim.is_none() { 1 } else { w })));
+                let w1 = (if wlim.is_none() { w } else { tail(tail(er)) });
                 let inf0 = xa_gtyp_resolve_eval(head(er), head(tail(er)), None);
                 let inf = (if (pairp(inf0) && (head(inf0) == "fn") && (xa_gtyp_fn_has_concrete_p(inf0, head(tail(er)))).is_none()) { "fn" } else { inf0 });
                 if (inf.is_none() || (inf == "__err__")) {
-                    xa_gtyp_infer_round(tail(names), funs, ft2, st0, grtbl)
+                    xa_gtyp_infer_round(tail(names), funs, ft2, st0, grtbl, wlim, w1)
                 } else {
-                    xa_gtyp_infer_round(tail(names), funs, ft2, st0, xa_sb_put(fn_, inf, grtbl))
+                    xa_gtyp_infer_round(tail(names), funs, ft2, st0, xa_sb_put(fn_, inf, grtbl), wlim, w1)
                 }
             }
         }
     }
 }
 
-/// Runs generic bidirectional typechecking across every function in the module using inferred `grtbl` return types.
-pub fn xa_gtyp_chk_defuns(names: Val, funs: Val, ft2: Val, st0: Val, grtbl: Val) -> Val {
+/// Runs generic bidirectional typechecking across every function in the module using inferred `grtbl` return types,
+/// carrying the sandbox work clock `w` across functions when `wlim` is set; returns the final clock.
+pub fn xa_gtyp_chk_defuns(names: Val, funs: Val, ft2: Val, st0: Val, grtbl: Val, wlim: Val, w: Val) -> Val {
     if names.is_none() {
-        true
+        w
     } else {
         let fn_ = head(names);
         let frec = xa_sb_get_val(fn_, funs);
         let params = nth(2, frec);
         let body = nth(3, frec);
         if body.is_none() {
-            xa_gtyp_chk_defuns(tail(names), funs, ft2, st0, grtbl)
+            xa_gtyp_chk_defuns(tail(names), funs, ft2, st0, grtbl, wlim, w)
         } else {
             let ghit = xa_sb_get_val(concat(" ?gfn:", fn_), st0);
             let rawps = (if ghit.is_none() { None } else { head(ghit) });
@@ -19807,9 +19984,9 @@ pub fn xa_gtyp_chk_defuns(names: Val, funs: Val, ft2: Val, st0: Val, grtbl: Val)
             let ret = (if (!rawret.is_none()) { ret0 } else { (if al_truthy(xa_typ_stypes_generic_p(rbase, st0)) { None } else { rbase }) });
             let mset = xa_typ_scan_mset_loop(body, None);
             let env0 = xa_gtyp_env_bind_params(params, ptypes, cons(None, None));
-            let state = vec![fn_, funs, ft2, st0, mset, grtbl, None, sktmap];
-            let _dyn = xa_gtyp_chk_loop(xa_gtyp_chk_push_seq(body, env0, ret, None), state, cons(None, 1));
-            xa_gtyp_chk_defuns(tail(names), funs, ft2, st0, grtbl)
+            let state = vec![fn_, funs, ft2, st0, mset, grtbl, None, sktmap, wlim];
+            let dyn_ = xa_gtyp_chk_loop(xa_gtyp_chk_push_seq(body, env0, ret, None), state, cons(None, (if wlim.is_none() { 1 } else { w })));
+            xa_gtyp_chk_defuns(tail(names), funs, ft2, st0, grtbl, wlim, (if wlim.is_none() { w } else { tail(dyn_) }))
         }
     }
 }
@@ -19817,14 +19994,23 @@ pub fn xa_gtyp_chk_defuns(names: Val, funs: Val, ft2: Val, st0: Val, grtbl: Val)
 /// Whole-module generic typechecking pass: runs two return-inference rounds then checks all functions and
 /// top-level forms.
 pub fn xa_gtyp_check_mod(names: Val, funs: Val, tops: Val, ft2: Val, st0: Val) -> Val {
-    let gr1 = xa_gtyp_infer_round(names, funs, ft2, st0, None);
-    let gr2 = (if gr1.is_none() { None } else { xa_gtyp_infer_round(names, funs, ft2, st0, gr1) });
-    let _ok = xa_gtyp_chk_defuns(names, funs, ft2, st0, gr2);
+    xa_gtyp_check_mod_lim(names, funs, tops, ft2, st0, None)
+}
+
+/// `xa-gtyp-check-mod` under an optional module-wide work budget `wlim` (Tier-1 sandbox compiles): every
+/// sub-expression type charges its size to one clock (`xa-gtyp-charge`), so reusing a near-limit inferred type
+/// thousands of times fails fast instead of costing seconds.
+pub fn xa_gtyp_check_mod_lim(names: Val, funs: Val, tops: Val, ft2: Val, st0: Val, wlim: Val) -> Val {
+    let r1 = xa_gtyp_infer_round(names, funs, ft2, st0, None, wlim, 1);
+    let gr1 = head(r1);
+    let r2 = (if gr1.is_none() { r1 } else { xa_gtyp_infer_round(names, funs, ft2, st0, gr1, wlim, tail(r1)) });
+    let gr2 = head(r2);
+    let w3 = xa_gtyp_chk_defuns(names, funs, ft2, st0, gr2, wlim, tail(r2));
     if tops.is_none() {
         true
     } else {
         let tmset = xa_typ_scan_mset_loop(tops, None);
-        let _dyn = xa_gtyp_chk_loop(xa_gtyp_chk_push_seq(tops, cons(None, None), None, None), vec!["<top>", funs, ft2, st0, tmset, gr2, None, None], cons(None, 1));
+        let _dyn = xa_gtyp_chk_loop(xa_gtyp_chk_push_seq(tops, cons(None, None), None, None), vec!["<top>", funs, ft2, st0, tmset, gr2, None, None, wlim], cons(None, (if wlim.is_none() { 1 } else { w3 })));
         true
     }
 }
@@ -20107,11 +20293,11 @@ pub fn xa_infer_types_mod_opts(mod_: Val, do_chk: Val, do_f64abi: Val) -> Val {
     xa_typ_chk_loop(xa_typ_chk_push_all0(tops, None, None), vec!["<top>", ftc, st0, tmset, None, funs])
 } });
     if (al_truthy(oktop) && (al_truthy(xa_sb_has_p(" ?has_gen", st0)) || al_truthy(xa_sb_has_p(" ?has_ho", st0)) || al_truthy(xa_sb_has_p(" ?has_ho_strong", st0))) && (xa_sb_has_p(" ?o2_transformed", st0)).is_none()) {
-        xa_gtyp_check_mod(names, funs, tops, ftc, st0)
+        xa_gtyp_check_mod_lim(names, funs, tops, ftc, st0, xa_gtyp_work_lim(mod_))
     } else {
         oktop
     }
-} } else { None }) } else { (if (al_truthy(do_chk) && al_truthy(untyped_ho) && notc.is_none()) { xa_gtyp_check_mod(names, funs, xa_cmod_xcmtops(mod_), ftc, st0) } else { true }) });
+} } else { None }) } else { (if (al_truthy(do_chk) && al_truthy(untyped_ho) && notc.is_none()) { xa_gtyp_check_mod_lim(names, funs, xa_cmod_xcmtops(mod_), ftc, st0, xa_gtyp_work_lim(mod_)) } else { true }) });
         if al_truthy(ok) {
             let v = tail(tail(tail(mod_)));
             let mod1 = xa_cmod_with_v(mod_, map_put(v, 17, tail(synced)));
@@ -23698,6 +23884,61 @@ pub fn xa_o2_copy_prop_sym_name(rhs: Val) -> Val {
     }
 }
 
+/// Names the `-O2` rewriter must never copy-propagate (ctxinfo slot 10): the function's `!T` parameters (from `utbl`)
+/// and every `let`/`let*` binder initialized by a `(__xa_uniq base ...)` cast anywhere in its body (by name).
+pub fn xa_o2_fn_uniq_names(fn_: Val, params: Val, body: Val, utbl: Val) -> Val {
+    let uhit = (if utbl.is_none() { None } else { xa_uq_utbl_get(fn_, utbl) });
+    let pu = (if (uhit.is_none() || tail(uhit).is_none()) { None } else { head(tail(uhit)) });
+    xa_o2_uniq_binders_loop(vec![body], xa_o2_uniq_param_names(params, pu, None))
+}
+
+/// Adds every parameter whose `utbl` uniqueness slot is non-nil to the unique-name set.
+pub fn xa_o2_uniq_param_names(params: Val, pu: Val, acc: Val) -> Val {
+    if (params.is_none() || pu.is_none()) {
+        acc
+    } else {
+        xa_o2_uniq_param_names(tail(params), tail(pu), (if head(pu).is_none() { acc } else { xa_avl_put(head(params).to_string(), true, acc) }))
+    }
+}
+
+/// Adds the binders of a `let`/`let*` binding list whose initializer is a `(__xa_uniq <base> ...)` cast.
+pub fn xa_o2_uniq_bnds_add(bnds: Val, acc: Val) -> Val {
+    if pairp(bnds).is_none() {
+        acc
+    } else {
+        let b = head(bnds);
+        xa_o2_uniq_bnds_add(tail(bnds), (if (pairp(b) && pairp(tail(b)) && al_truthy(xa_uq_wrap_p(nth(1, b))) && (!(nth(1, nth(1, b))).is_none())) { xa_avl_put(xa_mac_bnd_var(b).to_string(), true, acc) } else { acc }))
+    }
+}
+
+/// Explicit-stack walk collecting every unique (`__xa_uniq`-initialized) `let`/`let*` binder in a function body.
+pub fn xa_o2_uniq_binders_loop(stk: Val, acc: Val) -> Val {
+    if stk.is_none() {
+        acc
+    } else {
+        let x = head(stk);
+        let rem = tail(stk);
+        if pairp(x).is_none() {
+            xa_o2_uniq_binders_loop(rem, acc)
+        } else if (symbolp(head(x)) && ((head(x).to_string() == "quote") || (head(x).to_string() == "__xa_vec_lit"))) {
+            xa_o2_uniq_binders_loop(rem, acc)
+        } else if (symbolp(head(x)) && ((head(x).to_string() == "let") || (head(x).to_string() == "let*")) && pairp(tail(x))) {
+            xa_o2_uniq_binders_loop(cons(head(tail(x)), cons(tail(tail(x)), rem)), xa_o2_uniq_bnds_add(head(tail(x)), acc))
+        } else {
+            xa_o2_uniq_binders_loop(cons(head(x), cons(tail(x), rem)), acc)
+        }
+    }
+}
+
+/// Copy-propagating a unique variable would let every later use of its shared alias reach the consumed `!T`
+/// value, which codegen still updates in place (`rt_fbip_*`), so such bindings are kept as real copies.
+pub fn xa_o2_uniq_sym_p(rhs: Val, ctxinfo: Val) -> Val {
+    (if symbolp(rhs) { {
+    let uset = xa_nth_safe(10, ctxinfo);
+    ((!uset.is_none()) && (!(xa_sb_has_p(rhs.to_string(), uset)).is_none()))
+} } else { None })
+}
+
 /// Explicit-stack check ensuring a copy-propagated symbol `yn` is never shadowed or mutated inside the target scope.
 pub fn xa_o2_var_not_bound_loop(stk: Val, yn: Val) -> Val {
     if stk.is_none() {
@@ -24657,7 +24898,7 @@ pub fn xa_o2_simplify_let_loop(bnds: Val, allb: Val, idx: Val, body: Val, mset: 
             if (!rw.is_none()) {
                 xa_o2_simplify_let_loop(tail(bnds), allb, (idx + 1), rw, mset, globs, shad, bshad, otenv, osf, ctxinfo, kept)
             } else {
-                let cp = (if al_truthy(keep) { None } else { xa_o2_try_copy_prop_let(vname, rhs, allb, idx, body, mset, globs, xa_sb_has_p("t", shad), shad) });
+                let cp = (if (al_truthy(keep) || al_truthy(xa_o2_uniq_sym_p(rhs, ctxinfo))) { None } else { xa_o2_try_copy_prop_let(vname, rhs, allb, idx, body, mset, globs, xa_sb_has_p("t", shad), shad) });
                 if (!cp.is_none()) {
                     xa_o2_simplify_let_loop(tail(bnds), allb, (idx + 1), tail(cp), mset, globs, shad, bshad, otenv, osf, ctxinfo, kept)
                 } else {
@@ -24700,7 +24941,7 @@ pub fn xa_o2_simplify_letstar_loop(rbnds: Val, renvs: Val, curbody: Val, kept: V
             if (!rw.is_none()) {
                 xa_o2_simplify_letstar_loop(tail(rbnds), tail(renvs), rw, None, mset, globs, ctxinfo)
             } else {
-                let cp = (if pairp(head(b)) { None } else { xa_o2_try_copy_prop_letstar(vname, rhs, scope, mset, globs, xa_sb_has_p("t", shad), shad) });
+                let cp = (if (pairp(head(b)) || al_truthy(xa_o2_uniq_sym_p(rhs, ctxinfo))) { None } else { xa_o2_try_copy_prop_letstar(vname, rhs, scope, mset, globs, xa_sb_has_p("t", shad), shad) });
                 if (!cp.is_none()) {
                     xa_o2_simplify_letstar_loop(tail(rbnds), tail(renvs), tail(cp), None, mset, globs, ctxinfo)
                 } else {
@@ -25237,7 +25478,7 @@ pub fn xa_o2_rw_fixpt(body: Val, params: Val, fseed: Val, funs: Val, mset: Val, 
 }
 
 /// Rewrites every module function under `-O2`, reusing and updating cached `mres-tbl` entries, and returns `(list updated-funs changed-p updated-mres-tbl)`.
-pub fn xa_o2_rw_defuns_loop_mres(names: Val, funs: Val, globs: Val, fseed: Val, tfn: Val, typtbl: Val, totaltbl0: Val, noalloc0: Val, fncaps: Val, hasraw: Val, retcnts: Val, mres_tbl: Val, chg: Val) -> Val {
+pub fn xa_o2_rw_defuns_loop_mres(names: Val, funs: Val, globs: Val, fseed: Val, tfn: Val, typtbl: Val, totaltbl0: Val, noalloc0: Val, fncaps: Val, hasraw: Val, retcnts: Val, mres_tbl: Val, chg: Val, utbl: Val) -> Val {
     if names.is_none() {
         vec![funs, chg, mres_tbl]
     } else {
@@ -25254,27 +25495,27 @@ pub fn xa_o2_rw_defuns_loop_mres(names: Val, funs: Val, globs: Val, fseed: Val, 
         let allowbig = xa_o2_raw_i64_ctor_body_p(fn_, body, typtbl);
         let tenv0 = xa_typ_env_bind_params(params, ptypes, None);
         let sfenv0 = xa_o2_sfenv_init_params(params, ptypes, allowbig, mset, None);
-        let ctxinfo = vec![fn_, funs, tfn, typtbl, totaltbl0, noalloc0, fncaps, globs, hasraw, retcnts];
+        let ctxinfo = vec![fn_, funs, tfn, typtbl, totaltbl0, noalloc0, fncaps, globs, hasraw, retcnts, xa_o2_fn_uniq_names(fn_, params, body, utbl)];
         let pseed = xa_o2_bshad_names(params, xa_sym_set_add_list(params, fseed));
         let rw = xa_o2_rw_fixpt_pseed(body, pseed, funs, mset, globs, ctxinfo, tenv0, sfenv0, 0, None);
         let nbody = head(rw);
         let fchg = tail(rw);
         let nfuns = (if al_truthy(fchg) { xa_sb_put(fn_, vec![nth(0, frec), nth(1, frec), params, nbody], funs) } else { funs });
         let nmres = (if al_truthy(fchg) { xa_sb_put(fn_, xa_analyze_fn_body_with(params, nbody), mres_tbl) } else { mres_tbl });
-        xa_o2_rw_defuns_loop_mres(tail(names), nfuns, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, nmres, (if al_truthy(chg) { chg } else { fchg }))
+        xa_o2_rw_defuns_loop_mres(tail(names), nfuns, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, nmres, (if al_truthy(chg) { chg } else { fchg }), utbl)
     }
 }
 
 /// Rewrites every module function under `-O2` and returns `(updated-funs . changed-p)` so unchanged modules
 /// can reuse precomputed `noalloc`/`totaltbl` tables.
-pub fn xa_o2_rw_defuns_loop_chg(names: Val, funs: Val, globs: Val, fseed: Val, tfn: Val, typtbl: Val, totaltbl0: Val, noalloc0: Val, fncaps: Val, hasraw: Val, retcnts: Val, chg: Val) -> Val {
-    let res = xa_o2_rw_defuns_loop_mres(names, funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, None, chg);
+pub fn xa_o2_rw_defuns_loop_chg(names: Val, funs: Val, globs: Val, fseed: Val, tfn: Val, typtbl: Val, totaltbl0: Val, noalloc0: Val, fncaps: Val, hasraw: Val, retcnts: Val, chg: Val, utbl: Val) -> Val {
+    let res = xa_o2_rw_defuns_loop_mres(names, funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, None, chg, utbl);
     cons(nth(0, res), nth(1, res))
 }
 
 /// Runs `-O2` AST simplification across every function in the module with initialized `tenv`, `sfenv`, and `ctxinfo`.
-pub fn xa_o2_rw_defuns_loop(names: Val, funs: Val, globs: Val, fseed: Val, tfn: Val, typtbl: Val, totaltbl0: Val, noalloc0: Val, fncaps: Val, hasraw: Val) -> Val {
-    head(xa_o2_rw_defuns_loop_chg(names, funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, None, None))
+pub fn xa_o2_rw_defuns_loop(names: Val, funs: Val, globs: Val, fseed: Val, tfn: Val, typtbl: Val, totaltbl0: Val, noalloc0: Val, fncaps: Val, hasraw: Val, utbl: Val) -> Val {
+    head(xa_o2_rw_defuns_loop_chg(names, funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, None, None, utbl))
 }
 
 /// Recognizes `(cdr vname)` when tracking FBIP linear-spine list traversal.
@@ -29975,7 +30216,7 @@ pub fn xa_o2_rw_collect_items(names: Val, funs: Val, mres_tbl: Val, safe: Val, d
 
 /// Worker running `-O2` AST rewrites over one chunk of `(fn frec mres)` items using compact `stub-funs` and computing
 /// updated `mres` in parallel; returns `(fn nfrec nmres)` or `(deep . fn)` for >200-deep rewritten bodies.
-pub fn xa_o2_rw_chunk_loop(items: Val, stubs: Val, globs: Val, fseed: Val, tfn: Val, typtbl: Val, totaltbl0: Val, noalloc0: Val, fncaps: Val, hasraw: Val, retcnts: Val, acc: Val) -> Val {
+pub fn xa_o2_rw_chunk_loop(items: Val, stubs: Val, globs: Val, fseed: Val, tfn: Val, typtbl: Val, totaltbl0: Val, noalloc0: Val, fncaps: Val, hasraw: Val, retcnts: Val, utbl: Val, acc: Val) -> Val {
     if items.is_none() {
         reverse(acc)
     } else {
@@ -29992,7 +30233,7 @@ pub fn xa_o2_rw_chunk_loop(items: Val, stubs: Val, globs: Val, fseed: Val, tfn: 
         let allowbig = xa_o2_raw_i64_ctor_body_p(fn_, body, typtbl);
         let tenv0 = xa_typ_env_bind_params(params, ptypes, None);
         let sfenv0 = xa_o2_sfenv_init_params(params, ptypes, allowbig, mset, None);
-        let ctxinfo = vec![fn_, stubs, tfn, typtbl, totaltbl0, noalloc0, fncaps, globs, hasraw, retcnts];
+        let ctxinfo = vec![fn_, stubs, tfn, typtbl, totaltbl0, noalloc0, fncaps, globs, hasraw, retcnts, xa_o2_fn_uniq_names(fn_, params, body, utbl)];
         let pseed = xa_o2_bshad_names(params, xa_sym_set_add_list(params, fseed));
         let rw = xa_o2_rw_fixpt_pseed(body, pseed, stubs, mset, globs, ctxinfo, tenv0, sfenv0, 0, None);
         let nbody = head(rw);
@@ -30002,13 +30243,13 @@ pub fn xa_o2_rw_chunk_loop(items: Val, stubs: Val, globs: Val, fseed: Val, tfn: 
     let nmres = xa_analyze_fn_body_with(params, nbody);
     cons(vec![fn_, nfrec, nmres], acc)
 } }) } else { acc });
-        xa_o2_rw_chunk_loop(tail(items), stubs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, nacc)
+        xa_o2_rw_chunk_loop(tail(items), stubs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, utbl, nacc)
     }
 }
 
 /// `pmap-vec` worker entry rewriting one slice of functions under `-O2`.
 pub fn xa_o2_rw_chunk_worker(task: Val) -> Val {
-    xa_o2_rw_chunk_loop(nth(0, task), nth(1, task), nth(2, task), nth(3, task), nth(4, task), nth(5, task), nth(6, task), nth(7, task), nth(8, task), nth(9, task), nth(10, task), None)
+    xa_o2_rw_chunk_loop(nth(0, task), nth(1, task), nth(2, task), nth(3, task), nth(4, task), nth(5, task), nth(6, task), nth(7, task), nth(8, task), nth(9, task), nth(10, task), nth(11, task), None)
 }
 
 /// Split a name list into `k` contiguous slices for parallel `-O2` AST rewriting.
@@ -30023,11 +30264,11 @@ pub fn xa_o2_split_names_loop(names: Val, remk: Val, q: Val, r: Val, acc: Val) -
 }
 
 /// Build a vector of parallel worker tasks from split `(fn frec mres)` chunks and compact `stub-funs`.
-pub fn xa_o2_mk_rw_tasks_loop(chunks: Val, stubs: Val, globs: Val, fseed: Val, tfn: Val, typtbl: Val, totaltbl0: Val, noalloc0: Val, fncaps: Val, hasraw: Val, retcnts: Val, acc: Val) -> Val {
+pub fn xa_o2_mk_rw_tasks_loop(chunks: Val, stubs: Val, globs: Val, fseed: Val, tfn: Val, typtbl: Val, totaltbl0: Val, noalloc0: Val, fncaps: Val, hasraw: Val, retcnts: Val, utbl: Val, acc: Val) -> Val {
     if chunks.is_none() {
         xa_air_list_to_vec(reverse(acc))
     } else {
-        xa_o2_mk_rw_tasks_loop(tail(chunks), stubs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, cons(vec![head(chunks), stubs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts], acc))
+        xa_o2_mk_rw_tasks_loop(tail(chunks), stubs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, utbl, cons(vec![head(chunks), stubs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, utbl], acc))
     }
 }
 
@@ -30061,7 +30302,7 @@ pub fn xa_o2_merge_rw_vec_mres(res_vec: Val, idx: Val, n: Val, funs: Val, mres: 
 
 /// Run `-O2` AST rewrites across all functions (parallelizing via `pmap-vec` with compact `stub-funs` and 4/8/16 workers
 /// for non-sandbox modules with >=160 defs), reusing and updating `mres-tbl` and returning `(list funs chg mres1)`.
-pub fn xa_o2_rw_defuns_par_mres(names: Val, funs: Val, globs: Val, fseed: Val, tfn: Val, typtbl: Val, totaltbl0: Val, noalloc0: Val, fncaps: Val, hasraw: Val, retcnts: Val, mres_tbl: Val, sb: Val) -> Val {
+pub fn xa_o2_rw_defuns_par_mres(names: Val, funs: Val, globs: Val, fseed: Val, tfn: Val, typtbl: Val, totaltbl0: Val, noalloc0: Val, fncaps: Val, hasraw: Val, retcnts: Val, mres_tbl: Val, sb: Val, utbl: Val) -> Val {
     let n = xa_list_len(names);
     if (sb.is_none() && (n >= 160)) {
         let pr = xa_o2_rw_collect_items(names, funs, mres_tbl, None, None);
@@ -30069,13 +30310,13 @@ pub fn xa_o2_rw_defuns_par_mres(names: Val, funs: Val, globs: Val, fseed: Val, t
         let deep0 = tail(pr);
         let ns = xa_list_len(safe);
         if (ns < 80) {
-            xa_o2_rw_defuns_loop_mres(names, funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, mres_tbl, None)
+            xa_o2_rw_defuns_loop_mres(names, funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, mres_tbl, None, utbl)
         } else {
             let stubs = xa_o2_rw_build_stubs(names, funs, None);
             let retcnts1 = (if noalloc0.is_none() { retcnts } else { xa_o2_precompute_noalloc_retcnts(names, noalloc0, funs, globs, retcnts) });
             let nw = (if (ns >= 640) { 16 } else { (if (ns >= 320) { 8 } else { 4 }) });
             let chunks = xa_o2_split_names_loop(safe, nw, al_wrap(al_div(ns, nw)), al_mod(ns, nw), None);
-            let tasks = xa_o2_mk_rw_tasks_loop(chunks, stubs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts1, None);
+            let tasks = xa_o2_mk_rw_tasks_loop(chunks, stubs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts1, utbl, None);
             let res_vec = pmap_vec(xa_o2_rw_chunk_worker, tasks);
             let mr = xa_o2_merge_rw_vec_mres(res_vec, 0, res_vec.len(), funs, mres_tbl, None, None);
             let funs1 = nth(0, mr);
@@ -30085,17 +30326,17 @@ pub fn xa_o2_rw_defuns_par_mres(names: Val, funs: Val, globs: Val, fseed: Val, t
             if deep.is_none() {
                 vec![funs1, chg1, mres1]
             } else {
-                xa_o2_rw_defuns_loop_mres(deep, funs1, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts1, mres1, chg1)
+                xa_o2_rw_defuns_loop_mres(deep, funs1, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts1, mres1, chg1, utbl)
             }
         }
     } else {
-        xa_o2_rw_defuns_loop_mres(names, funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, mres_tbl, None)
+        xa_o2_rw_defuns_loop_mres(names, funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, mres_tbl, None, utbl)
     }
 }
 
 /// Run `-O2` AST rewrites across all functions, parallelizing via `pmap-vec` for non-sandbox modules with >=160 safe-depth defs.
-pub fn xa_o2_rw_defuns_par(names: Val, funs: Val, globs: Val, fseed: Val, tfn: Val, typtbl: Val, totaltbl0: Val, noalloc0: Val, fncaps: Val, hasraw: Val, retcnts: Val, sb: Val) -> Val {
-    let res = xa_o2_rw_defuns_par_mres(names, funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, None, sb);
+pub fn xa_o2_rw_defuns_par(names: Val, funs: Val, globs: Val, fseed: Val, tfn: Val, typtbl: Val, totaltbl0: Val, noalloc0: Val, fncaps: Val, hasraw: Val, retcnts: Val, sb: Val, utbl: Val) -> Val {
+    let res = xa_o2_rw_defuns_par_mres(names, funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, None, sb, utbl);
     cons(nth(0, res), nth(1, res))
 }
 
@@ -30117,7 +30358,7 @@ pub fn xa_o2_transform_mod_mres_opts(mod0: Val, mres0: Val, skip_gchk: Val) -> V
     let hasraw = xa_o2_mod_has_raw_struct_p(mod_);
     let sr0 = xa_o2_noalloc_seed_with(names, funs0, hasraw, mr0, None, None);
     let noalloc0 = xa_o2_noalloc_fixpt(tail(sr0), funs0, head(sr0), hasraw);
-    let rwr = xa_o2_rw_defuns_par_mres(names, funs0, xa_cmod_xcmglobs(mod_), fseed, xa_cmod_trace_fn(mod_), (if al_truthy(notc) { None } else { xa_cmod_typtbl(mod_) }), totaltbl0, noalloc0, xa_cmod_fncaps(mod_), hasraw, xa_nth_safe(5, xa_cmod_cflags(mod_)), mr0, sb);
+    let rwr = xa_o2_rw_defuns_par_mres(names, funs0, xa_cmod_xcmglobs(mod_), fseed, xa_cmod_trace_fn(mod_), (if al_truthy(notc) { None } else { xa_cmod_typtbl(mod_) }), totaltbl0, noalloc0, xa_cmod_fncaps(mod_), hasraw, xa_nth_safe(5, xa_cmod_cflags(mod_)), mr0, sb, xa_cmod_utbl(mod_));
     let nfuns = nth(0, rwr);
     let rwchg = nth(1, rwr);
     let mres1 = nth(2, rwr);
@@ -31412,7 +31653,8 @@ pub fn xa_o2_mv_lexical_shadow(env: Val, shad: Val) -> Val {
     if env.is_none() {
         shad
     } else {
-        xa_o2_mv_lexical_shadow(tail(env), xa_avl_put(head(head(env)), true, shad))
+        let nm = head(head(env));
+        xa_o2_mv_lexical_shadow(tail(env), (if stringp(nm) { xa_avl_put(nm, true, shad) } else { shad }))
     }
 }
 
@@ -33619,11 +33861,14 @@ pub fn xa_uq_cont4(kind: Val, fr: Val, val: Val, dead: Val, uid: Val, rem: Val, 
         let a2 = nth(2, fr);
         let env = nth(3, fr);
         let c = xa_uq_consume_any(val, env, dead, nth(3, state));
-        xa_uq_eval(a1, symbolp(a1), env, tail(c), uid, cons(vec![sym("upd-cmpd-axpy2"), a2, env], rem), state)
+        let bs = xa_uq_collect_ro_borrows(vec![a1], env, None);
+        xa_uq_eval(a1, symbolp(a1), env, tail(c), uid, cons(vec![sym("upd-cmpd-axpy2"), a2, env, bs], rem), state)
     } else if al_eq(kind, sym("upd-cmpd-axpy2")) {
         let env = nth(2, fr);
+        let bs = nth(3, fr);
         let c = xa_uq_consume_any(val, env, dead, nth(3, state));
-        xa_uq_eval(nth(1, fr), None, env, tail(c), uid, cons(vec![sym("upd-cmpd-axpy3"), env], rem), state)
+        let k3 = cons(vec![sym("upd-cmpd-axpy3"), env], rem);
+        xa_uq_eval(nth(1, fr), None, env, tail(c), uid, (if bs.is_none() { k3 } else { cons(vec![sym("chk-borrows"), bs], k3) }), state)
     } else if al_eq(kind, sym("upd-cmpd-axpy3")) {
         let env = nth(1, fr);
         let c = xa_uq_consume_any(val, env, dead, nth(3, state));

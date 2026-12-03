@@ -4607,7 +4607,7 @@ defmacro(xae_def_b_set, fname(bname, ckind, vkind, len_fn, set_fn), (lambda asym
 defmacro(xae_def_b_veclen2, fname(bname, vkind, len_fn, op), (lambda asym: (lambda gsym: (lambda a_expr: (lambda b_expr: (lambda mm: quasiquote(def_(unquote(fname), unquote(asym)(unquote(gsym)), xae_arity2(unquote(asym), unquote(bname)), (lambda x_, y_: (xae_raise(unquote(mm)) if (not al_num_eq(unquote(len_fn)(x_), unquote(len_fn)(y_))) else unquote(op)(x_, y_)))(unquote(a_expr), unquote(b_expr)))))(((bname + " length mismatch") if (al_equal(bname, "f32-vec-add") or al_equal(bname, "i32-vec-add")) else "Index out of bounds")))(xae_bmac_wrap_arg([sym("cadr"), asym], vkind, bname)))(xae_bmac_wrap_arg([sym("car"), asym], vkind, bname)))(quasiquote(g_)))(quasiquote(a_)))
 
 # Defines a fixed-width binary byte-buffer reader checking offset + width bounds against string length.
-defmacro(xae_def_b_bytes_at, fname(bname, width, op), quasiquote(def_(unquote(fname), a_(g_), xae_arity2(a_, unquote(bname)), (lambda s_: (lambda off_: (lambda n_: (xae_raise("Index out of bounds") if ((off_ < 0) or ((off_ + unquote(width)) > n_)) else unquote(op)(s_, off_)))(al_len(s_)))(xae_expect_int(head(tail(a_)), unquote(bname))))(xae_expect_str(head(a_), unquote(bname))))))
+defmacro(xae_def_b_bytes_at, fname(bname, width, op), quasiquote(def_(unquote(fname), a_(g_), xae_arity2(a_, unquote(bname)), (lambda s_: (lambda off_: (lambda n_: (xae_raise("Index out of bounds") if ((not (numberp(off_) and al_truthy(xae_fix61p(off_)))) or (off_ < 0) or ((off_ + unquote(width)) > n_)) else unquote(op)(s_, off_)))(al_len(s_)))(head(tail(a_))))(xae_expect_str(head(a_), unquote(bname))))))
 
 xae_def_b(xae_b_cons, "cons", cons, any, any)
 

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 471 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 472 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -643,16 +643,23 @@ def xa_air_l_fresh_param_name(raw_nm, idx, seen):
     else:
         return xa_air_l_fresh_param_name(raw_nm, al_wrap((idx + 1)), seen)
 
+# Extract an Alien source variable name from a symbol (allowing the empty symbol `||`).
+def xa_air_l_var_sym_str(x):
+    if symbolp(x):
+        return symbol_to_string(x)
+    else:
+        return None
+
 # Parse a single untyped `x` or typed `(x Type)` parameter form into `(name . guard-kind)`.
 def xa_air_l_parse_param(p):
     if symbolp(p):
-        nm = xa_air_ident_str(p)
+        nm = xa_air_l_var_sym_str(p)
         if (nm is None):
             return xa_air_err("air-lower: invalid parameter name")
         else:
             return xa_air_ok(cons(nm, None))
     elif (pairp(p) and al_truthy(xa_air_proper_list_p(p)) and (xa_list_len(p) >= 2)):
-        nm = xa_air_ident_str(head(p))
+        nm = xa_air_l_var_sym_str(head(p))
         if (nm is None):
             return xa_air_err("air-lower: invalid typed parameter name")
         else:
@@ -792,23 +799,11 @@ def xa_air_l_let_bind_name(b):
     if (not (pairp(b) and al_truthy(xa_air_proper_list_p(b)))):
         return None
     elif (al_num_eq(xa_list_len(b), 2) and symbolp(head(b))):
-        nm = xa_air_ident_str(head(b))
-        if al_truthy(nm):
-            return [nm, nth(1, b)]
-        else:
-            return None
+        return [symbol_to_string(head(b)), nth(1, b)]
     elif (al_num_eq(xa_list_len(b), 2) and pairp(head(b)) and al_truthy(xa_air_proper_list_p(head(b))) and symbolp(head(head(b)))):
-        nm = xa_air_ident_str(head(head(b)))
-        if al_truthy(nm):
-            return [nm, nth(1, b)]
-        else:
-            return None
+        return [symbol_to_string(head(head(b))), nth(1, b)]
     elif (al_num_eq(xa_list_len(b), 3) and symbolp(head(b)) and al_truthy(xa_air_l_bang_sym_p(nth(1, b)))):
-        nm = xa_air_ident_str(head(b))
-        if al_truthy(nm):
-            return [nm, nth(2, b)]
-        else:
-            return None
+        return [symbol_to_string(head(b)), nth(2, b)]
     else:
         return None
 
@@ -851,7 +846,7 @@ def xa_air_l_bind_sym_names(vs, env):
     if (vs is None):
         return env
     else:
-        nm = xa_air_ident_str(head(vs))
+        nm = xa_air_l_var_sym_str(head(vs))
         if (nm is None):
             return xa_air_l_bind_sym_names(tail(vs), env)
         else:
@@ -1834,7 +1829,7 @@ def xa_air_l_check_mv_vars(vars, seen):
         if (not symbolp(v)):
             return xa_air_err("air-lower: mv-let/bind target must be symbol")
         else:
-            nm = xa_air_ident_str(v)
+            nm = xa_air_l_var_sym_str(v)
             if (nm is None):
                 return xa_air_err("air-lower: invalid mv-let/bind variable")
             elif al_truthy(xa_sb_has_p(nm, seen)):
@@ -1876,7 +1871,7 @@ def xa_air_l_bind_mv_env_st(vars, vnames, env, st):
     if (vars is None):
         return cons(env, st)
     else:
-        nm = xa_air_ident_str(head(vars))
+        nm = xa_air_l_var_sym_str(head(vars))
         if (nm is None):
             return xa_air_l_bind_mv_env_st(tail(vars), tail(vnames), env, st)
         else:
@@ -1896,7 +1891,7 @@ def xa_air_l_bind_mv_env(vars, vnames, env):
     if (vars is None):
         return env
     else:
-        nm = xa_air_ident_str(head(vars))
+        nm = xa_air_l_var_sym_str(head(vars))
         if (nm is None):
             return xa_air_l_bind_mv_env(tail(vars), tail(vnames), env)
         else:
@@ -2266,7 +2261,7 @@ def xa_air_l_eval_cond(test, env, true_blk, false_blk, allow_t, allow_f, kstk, s
         elif ((not (xa_air_l_pred_kind(hn) is None)) and al_num_eq(xa_list_len(args), 1)):
             pk = xa_air_l_pred_kind(hn)
             a0 = head(args)
-            ref_sym = ((lambda sn: (lambda vh: (sn if stringp(vh) else None))((xa_sb_get_val(sn, env) if al_truthy(sn) else None)))(xa_air_ident_str(a0)) if (al_truthy(allow_t) and (not al_equal(pk, "number")) and symbolp(a0)) else None)
+            ref_sym = ((lambda sn: (lambda vh: (sn if stringp(vh) else None))(xa_sb_get_val(sn, env)))(symbol_to_string(a0)) if (al_truthy(allow_t) and (not al_equal(pk, "number")) and symbolp(a0)) else None)
             return xa_air_l_eval(a0, env, None, 1, cons([sym("cond-is"), pk, ref_sym, true_blk, false_blk, env], kstk), st)
         else:
             return xa_air_l_eval(test, env, None, 1, cons([sym("cond-val"), true_blk, false_blk, env], kstk), st)
@@ -2801,7 +2796,7 @@ def xa_air_l_scan_setq_loop(stk, acc):
             if (al_equal(hn, "quote") or al_equal(hn, "lambda")):
                 return xa_air_l_scan_setq_loop(rem, acc)
             elif al_equal(hn, "__xa_setq"):
-                nm = (xa_air_ident_str(head(args)) if (pairp(args) and symbolp(head(args))) else None)
+                nm = (symbol_to_string(head(args)) if (pairp(args) and symbolp(head(args))) else None)
                 nacc = (acc if (nm is None) else xa_sb_put(nm, True, acc))
                 nstk = (cons(nth(1, args), rem) if pairp(tail(args)) else rem)
                 return xa_air_l_scan_setq_loop(nstk, nacc)
@@ -2884,7 +2879,7 @@ def xa_air_l_collect_mkeys_loop(stk, env, seen, acc_rev):
             if (al_equal(hn, "quote") or al_equal(hn, "lambda")):
                 return xa_air_l_collect_mkeys_loop(rem, env, seen, acc_rev)
             elif al_equal(hn, "__xa_setq"):
-                nm = (xa_air_ident_str(head(args)) if (pairp(args) and symbolp(head(args))) else None)
+                nm = (symbol_to_string(head(args)) if (pairp(args) and symbolp(head(args))) else None)
                 vh = (xa_sb_get_val(nm, env) if ((not (nm is None)) and (xa_sb_has_p(nm, bnd) is None)) else None)
                 mkey = (nth(1, vh) if (pairp(vh) and al_eq(head(vh), sym("mut"))) else None)
                 add_p = (al_bool((not (mkey is None))) and al_bool((xa_sb_has_p(mkey, seen) is None)))
@@ -2953,7 +2948,7 @@ def xa_air_l_free_vars_loop(stk, env, st, seen, acc_rev):
         bnd = nth(1, it)
         if symbolp(e):
             nm = symbol_to_string(e)
-            if ((al_len(nm) > 0) and (not al_truthy(xa_bi_alias_p(nm))) and (xa_sb_has_p(nm, bnd) is None) and (xa_sb_has_p(nm, seen) is None)):
+            if ((not al_truthy(xa_bi_alias_p(nm))) and (xa_sb_has_p(nm, bnd) is None) and (xa_sb_has_p(nm, seen) is None)):
                 ev = xa_sb_get_val(nm, env)
                 if (not (ev is None)):
                     ssa = xa_air_l_lookup_var(ev, st)
@@ -5211,7 +5206,7 @@ def xa_air_l_cmod_collect_params(ps, ptypes, allowbig, seen, raws_rev):
         if (not symbolp(p)):
             return xa_air_err("air-lower: malformed parameter")
         else:
-            nm = xa_air_ident_str(p)
+            nm = xa_air_l_var_sym_str(p)
             if (nm is None):
                 return xa_air_err("air-lower: invalid parameter name")
             elif al_truthy(xa_sb_has_p(nm, seen)):

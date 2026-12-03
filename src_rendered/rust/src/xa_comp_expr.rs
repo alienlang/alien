@@ -2984,7 +2984,14 @@ pub fn xa_o2_live_reg_mask(env: Val, remexprs: Val, seen: Val, mask: Val) -> Val
     } else {
         let ent = head(env);
         let vname = head(ent);
-        if (xa_avl_get(vname, seen)).is_none().is_none() {
+        if stringp(vname).is_none() {
+            let loc = tail(ent);
+            if (head(loc) == 0) {
+                xa_o2_live_reg_mask(tail(env), remexprs, seen, (mask | xa_o2_reg_bit(nth(1, loc))))
+            } else {
+                xa_o2_live_reg_mask(tail(env), remexprs, seen, mask)
+            }
+        } else if (xa_avl_get(vname, seen)).is_none().is_none() {
             xa_o2_live_reg_mask(tail(env), remexprs, seen, mask)
         } else {
             let nseen = xa_avl_put(vname, true, seen);
@@ -3883,9 +3890,9 @@ pub fn xa_cg_let_eval(bnds: Val, outerctx: Val, ctx: Val, mod_: Val, acc: Val, t
     }
 }
 
-/// Insert an anonymous placeholder binding into the context env to prevent inner allocations from reusing a claimed register.
+/// Insert an unforgeable non-string placeholder binding into the context env to prevent inner allocations from reusing a claimed register.
 pub fn xa_ctx_reserve_reg(ctx: Val, reg: Val) -> Val {
-    xa_ctx_with_env(ctx, cons(cons("", vec![0, reg, 0]), xa_fnctx_xfcenv(ctx)))
+    xa_ctx_with_env(ctx, cons(cons(sym("__xa_reg_rsv"), vec![0, reg, 0]), xa_fnctx_xfcenv(ctx)))
 }
 
 /// Evaluate a `let` binding RHS directly into a proven-safe caller-saved scratch register and reserve it in outerctx.
@@ -4026,7 +4033,7 @@ pub fn xa_o2_reg_live_in_env_p(env: Val, r: Val, remexprs: Val, seen: Val) -> Va
         let ent = head(env);
         let nm = head(ent);
         let loc = tail(ent);
-        if (nm == "") {
+        if stringp(nm).is_none() {
             if ((head(loc) == 0) && (nth(1, loc) == r)) {
                 true
             } else {
@@ -5394,7 +5401,7 @@ pub fn xa_env_vars_at_loc(env: Val, kind: Val, lidx: Val, seen: Val, acc: Val) -
     } else {
         let ent = head(env);
         let vname = head(ent);
-        if ((vname.len() == 0) || (xa_avl_get(vname, seen)).is_none().is_none()) {
+        if (stringp(vname).is_none() || (xa_avl_get(vname, seen)).is_none().is_none()) {
             xa_env_vars_at_loc(tail(env), kind, lidx, seen, acc)
         } else {
             let nseen = xa_avl_put(vname, true, seen);
@@ -11508,7 +11515,7 @@ pub fn xa_cg_inline_fxbin_alu(rrop: Val, comm: Val, e1: Val, e2: Val, intail: Va
         let r1 = xa_cg_expr(e1, None, ctx, mod_);
         let ctx1 = xa_ctx_restore_car(saved, r1);
         let oldenv = xa_fnctx_xfcenv(ctx1);
-        let resctx = xa_ctx_with_env(ctx1, cons(cons("", vec![0, treg, 0]), oldenv));
+        let resctx = xa_ctx_reserve_reg(ctx1, treg);
         let m1 = xa_emit(tail(r1), mov_rr(treg, 0));
         let r2ev = xa_cg_expr(e2, None, resctx, m1);
         let ctx2 = xa_ctx_with_env(xa_ctx_restore_car(saved, r2ev), oldenv);

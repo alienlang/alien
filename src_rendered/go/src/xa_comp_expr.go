@@ -3099,7 +3099,14 @@ func xaO2LiveRegMask(env any, remexprs any, seen any, mask any) any {
 	} else {
 		ent := alHead(env)
 		vname := alHead(ent)
-		if ((xaAvlGet(vname, seen) == nil) == nil) {
+		if (stringp(vname) == nil) {
+			loc := alTail(ent)
+			if alEqual(alHead(loc), 0) {
+				return xaO2LiveRegMask(alTail(env), remexprs, seen, (mask | xaO2RegBit(nth(1, loc))))
+			} else {
+				return xaO2LiveRegMask(alTail(env), remexprs, seen, mask)
+			}
+		} else if ((xaAvlGet(vname, seen) == nil) == nil) {
 			return xaO2LiveRegMask(alTail(env), remexprs, seen, mask)
 		} else {
 			nseen := xaAvlPut(vname, true, seen)
@@ -3998,9 +4005,9 @@ func xaCgLetEval(bnds any, outerctx any, ctx any, mod any, acc any, tailo2 any, 
 	}
 }
 
-// Insert an anonymous placeholder binding into the context env to prevent inner allocations from reusing a claimed register.
+// Insert an unforgeable non-string placeholder binding into the context env to prevent inner allocations from reusing a claimed register.
 func xaCtxReserveReg(ctx any, reg any) any {
-	return xaCtxWithEnv(ctx, alCons(alCons("", []any{0, reg, 0}), xaFnctxXfcenv(ctx)))
+	return xaCtxWithEnv(ctx, alCons(alCons(alSym("__xa_reg_rsv"), []any{0, reg, 0}), xaFnctxXfcenv(ctx)))
 }
 
 // Evaluate a `let` binding RHS directly into a proven-safe caller-saved scratch register and reserve it in outerctx.
@@ -4149,7 +4156,7 @@ func xaO2RegLiveInEnvP(env any, r any, remexprs any, seen any) any {
 		ent := alHead(env)
 		nm := alHead(ent)
 		loc := alTail(ent)
-		if alEqual(nm, "") {
+		if (stringp(nm) == nil) {
 			if (alEqual(alHead(loc), 0) && alEqual(nth(1, loc), r)) {
 				return true
 			} else {
@@ -5525,7 +5532,7 @@ func xaEnvVarsAtLoc(env any, kind any, lidx any, seen any, acc any) any {
 	} else {
 		ent := alHead(env)
 		vname := alHead(ent)
-		if (alEqual(alLen(vname), 0) || ((xaAvlGet(vname, seen) == nil) == nil)) {
+		if ((stringp(vname) == nil) || ((xaAvlGet(vname, seen) == nil) == nil)) {
 			return xaEnvVarsAtLoc(alTail(env), kind, lidx, seen, acc)
 		} else {
 			nseen := xaAvlPut(vname, true, seen)
@@ -11693,7 +11700,7 @@ func xaCgInlineFxbinAlu(rrop any, comm any, e1 any, e2 any, intail any, ctx any,
 		r1 := xaCgExpr(e1, nil, ctx, mod)
 		ctx1 := xaCtxRestoreCar(saved, r1)
 		oldenv := xaFnctxXfcenv(ctx1)
-		resctx := xaCtxWithEnv(ctx1, alCons(alCons("", []any{0, treg, 0}), oldenv))
+		resctx := xaCtxReserveReg(ctx1, treg)
 		m1 := xaEmit(alTail(r1), movRr(treg, 0))
 		r2ev := xaCgExpr(e2, nil, resctx, m1)
 		ctx2 := xaCtxWithEnv(xaCtxRestoreCar(saved, r2ev), oldenv)

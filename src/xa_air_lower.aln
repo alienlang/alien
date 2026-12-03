@@ -608,16 +608,20 @@
       (cons cand (fx+ idx 1))
       (xa-air-l-fresh-param-name raw-nm (fx+ idx 1) seen))))
 
+;; Extract an Alien source variable name from a symbol (allowing the empty symbol `||`).
+(def xa-air-l-var-sym-str (x)
+  (if (symbolp x) (symbol-to-string x) nil))
+
 ;; Parse a single untyped `x` or typed `(x Type)` parameter form into `(name . guard-kind)`.
 (def xa-air-l-parse-param (p)
   (cond
     ((symbolp p)
-     (let ((nm (xa-air-ident-str p)))
+     (let ((nm (xa-air-l-var-sym-str p)))
        (if (null nm)
          (xa-air-err "air-lower: invalid parameter name")
          (xa-air-ok (cons nm nil)))))
     ((and (pairp p) (xa-air-proper-list-p p) (fx>= (xa-list-len p) 2))
-     (let ((nm (xa-air-ident-str (car p))))
+     (let ((nm (xa-air-l-var-sym-str (car p))))
        (if (null nm)
          (xa-air-err "air-lower: invalid typed parameter name")
          (xa-air-ok (cons nm (xa-air-l-guard-kind (nth 1 p)))))))
@@ -734,14 +738,11 @@
   (cond
     ((not (and (pairp b) (xa-air-proper-list-p b))) nil)
     ((and (fx= (xa-list-len b) 2) (symbolp (car b)))
-     (let ((nm (xa-air-ident-str (car b))))
-       (if nm (list nm (nth 1 b)) nil)))
+     (list (symbol-to-string (car b)) (nth 1 b)))
     ((and (fx= (xa-list-len b) 2) (pairp (car b)) (xa-air-proper-list-p (car b)) (symbolp (car (car b))))
-     (let ((nm (xa-air-ident-str (car (car b)))))
-       (if nm (list nm (nth 1 b)) nil)))
+     (list (symbol-to-string (car (car b))) (nth 1 b)))
     ((and (fx= (xa-list-len b) 3) (symbolp (car b)) (xa-air-l-bang-sym-p (nth 1 b)))
-     (let ((nm (xa-air-ident-str (car b))))
-       (if nm (list nm (nth 2 b)) nil)))
+     (list (symbol-to-string (car b)) (nth 2 b)))
     (t nil)))
 
 ;; Recognize special forms that are lowered structurally rather than called as ordinary functions or `->>` steps.
@@ -810,7 +811,7 @@
 (def xa-air-l-bind-sym-names (vs env)
   (if (null vs)
     env
-    (let ((nm (xa-air-ident-str (car vs))))
+    (let ((nm (xa-air-l-var-sym-str (car vs))))
       (if (null nm)
         (xa-air-l-bind-sym-names (cdr vs) env)
         (xa-air-l-bind-sym-names (cdr vs) (xa-sb-put nm t env))))))
@@ -1674,7 +1675,7 @@
     (let ((v (car vars)))
       (if (not (symbolp v))
         (xa-air-err "air-lower: mv-let/bind target must be symbol")
-        (let ((nm (xa-air-ident-str v)))
+        (let ((nm (xa-air-l-var-sym-str v)))
           (cond
             ((null nm) (xa-air-err "air-lower: invalid mv-let/bind variable"))
             ((xa-sb-has-p nm seen)
@@ -1714,7 +1715,7 @@
 (def xa-air-l-bind-mv-env-st (vars vnames env st)
   (if (null vars)
     (cons env st)
-    (let ((nm (xa-air-ident-str (car vars))))
+    (let ((nm (xa-air-l-var-sym-str (car vars))))
       (if (null nm)
         (xa-air-l-bind-mv-env-st (cdr vars) (cdr vnames) env st)
         (let ((br (xa-air-l-bind-lex nm (car vnames) env st)))
@@ -1731,7 +1732,7 @@
 (def xa-air-l-bind-mv-env (vars vnames env)
   (if (null vars)
     env
-    (let ((nm (xa-air-ident-str (car vars))))
+    (let ((nm (xa-air-l-var-sym-str (car vars))))
       (if (null nm)
         (xa-air-l-bind-mv-env (cdr vars) (cdr vnames) env)
         (xa-air-l-bind-mv-env (cdr vars) (cdr vnames) (xa-sb-put nm (car vnames) env))))))
@@ -2128,8 +2129,8 @@
          (let* ((pk (xa-air-l-pred-kind hn))
                 (a0 (car args))
                 (ref-sym (if (and allow-t (not (equal pk "number")) (symbolp a0))
-                           (let* ((sn (xa-air-ident-str a0))
-                                  (vh (if sn (xa-sb-get-val sn env) nil)))
+                           (let* ((sn (symbol-to-string a0))
+                                  (vh (xa-sb-get-val sn env)))
                              (if (stringp vh) sn nil))
                            nil)))
            (xa-air-l-eval a0 env nil 1
@@ -2748,7 +2749,7 @@
              ((or (equal hn "quote") (equal hn "lambda"))
               (xa-air-l-scan-setq-loop rem acc))
              ((equal hn "__xa_setq")
-              (let* ((nm (if (and (pairp args) (symbolp (car args))) (xa-air-ident-str (car args)) nil))
+              (let* ((nm (if (and (pairp args) (symbolp (car args))) (symbol-to-string (car args)) nil))
                      (nacc (if (null nm) acc (xa-sb-put nm t acc)))
                      (nstk (if (pairp (cdr args)) (cons (nth 1 args) rem) rem)))
                 (xa-air-l-scan-setq-loop nstk nacc)))
@@ -2825,7 +2826,7 @@
              ((or (equal hn "quote") (equal hn "lambda"))
               (xa-air-l-collect-mkeys-loop rem env seen acc-rev))
              ((equal hn "__xa_setq")
-              (let* ((nm (if (and (pairp args) (symbolp (car args))) (xa-air-ident-str (car args)) nil))
+              (let* ((nm (if (and (pairp args) (symbolp (car args))) (symbol-to-string (car args)) nil))
                      (vh (if (and (not (null nm)) (null (xa-sb-has-p nm bnd))) (xa-sb-get-val nm env) nil))
                      (mkey (if (and (pairp vh) (eq (car vh) 'mut))
                              (nth 1 vh)
@@ -2898,8 +2899,7 @@
       (cond
         ((symbolp e)
          (let ((nm (symbol-to-string e)))
-           (if (and (fx> (len nm) 0)
-                    (not (xa-bi-alias-p nm))
+           (if (and (not (xa-bi-alias-p nm))
                     (null (xa-sb-has-p nm bnd))
                     (null (xa-sb-has-p nm seen)))
              (let ((ev (xa-sb-get-val nm env)))
@@ -5498,7 +5498,7 @@
     (let ((p (car ps)))
       (if (not (symbolp p))
         (xa-air-err "air-lower: malformed parameter")
-        (let ((nm (xa-air-ident-str p)))
+        (let ((nm (xa-air-l-var-sym-str p)))
           (cond
             ((null nm) (xa-air-err "air-lower: invalid parameter name"))
             ((xa-sb-has-p nm seen) (xa-air-err (cat "air-lower: duplicate parameter " nm)))

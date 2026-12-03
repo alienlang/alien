@@ -4169,9 +4169,9 @@
   `(def ,fname (a# g#)
      (xae-arity2 a# ,bname)
      (let* ((s# (xae-expect-str (car a#) ,bname))
-            (off# (xae-expect-int (cadr a#) ,bname))
+            (off# (cadr a#))
             (n# (len s#)))
-       (if (or (< off# 0) (> (+ off# ,width) n#))
+       (if (or (not (and (numberp off#) (xae-fix61p off#))) (< off# 0) (> (+ off# ,width) n#))
          (xae-raise "Index out of bounds")
          (,op s# off#)))))
 

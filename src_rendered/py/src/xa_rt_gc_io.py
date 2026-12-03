@@ -364,7 +364,7 @@ def xa_rt_emit_hash_lower_step_onto(mix_lbl, acc):
 # Hash 8 pure-ASCII bytes per iteration using branchless SWAR A-Z lowercasing (falls back to byte loop if high bit set).
 def xa_rt_emit_hash_lower_swar_onto(pfx, acc):
     qloop = (pfx + "_qloop")
-    return xa_asm(acc, label(qloop), mov_rr(9, 6), sub_rr(9, 1), cmp_ri(9, 8), jcc("b", (pfx + "_loop")), mov_rr(2, 7), add_rr(2, 1), mov_rm(2, 2, 0), test_rr(2, 10), jcc("ne", (pfx + "_bchunk")), mov_ri(9, 4557430888798830399), add_rr(9, 2), mov_ri(11, 2676586395008836901), add_rr(11, 2), xor_rr(9, 11), and_rr(9, 10), shr_ri(9, 2), or_rr(2, 9), xor_rr(0, 2), imul_rr(0, 8), add_ri(1, 8), jmp(qloop))
+    return xa_asm(acc, label(qloop), mov_rr(9, 6), sub_rr(9, 1), cmp_ri(9, 8), jcc("b", (pfx + "_loop")), mov_rr(2, 7), add_rr(2, 1), mov_rm(2, 2, 0), test_rr(2, 10), jcc("ne", (pfx + "_bchunk")), mov_ri(9, 4557430888798830399), add_rr(9, 2), mov_ri(11, 2676586395008836901), add_rr(11, 2), xor_rr(9, 11), and_rr(9, 10), shr_ri(9, 2), or_rr(2, 9), mov_rrip(9, "rt_hash_seed"), xor_rr(2, 9), mov_ri(11, -1800455987208640293), xor_rr(0, 11), mul_r(2), xor_rr(0, 2), add_ri(1, 8), jmp(qloop))
 
 # Byte-by-byte fallback for an 8-byte chunk containing non-ASCII bytes (>=0x80) during case-insensitive symbol hashing.
 def xa_rt_emit_hash_lower_bchunk_onto(pfx, acc):

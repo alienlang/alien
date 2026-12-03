@@ -442,7 +442,7 @@ func xaRtEmitHashLowerStepOnto(mix_lbl any, acc any) any {
 // Hash 8 pure-ASCII bytes per iteration using branchless SWAR A-Z lowercasing (falls back to byte loop if high bit set).
 func xaRtEmitHashLowerSwarOnto(pfx any, acc any) any {
 	qloop := alCat(pfx, "_qloop")
-	return xaAsm(acc, label(qloop), movRr(9, 6), subRr(9, 1), cmpRi(9, 8), jcc("b", alCat(pfx, "_loop")), movRr(2, 7), addRr(2, 1), movRm(2, 2, 0), testRr(2, 10), jcc("ne", alCat(pfx, "_bchunk")), movRi(9, 4557430888798830399), addRr(9, 2), movRi(11, 2676586395008836901), addRr(11, 2), xorRr(9, 11), andRr(9, 10), shrRi(9, 2), orRr(2, 9), xorRr(0, 2), imulRr(0, 8), addRi(1, 8), jmp(qloop))
+	return xaAsm(acc, label(qloop), movRr(9, 6), subRr(9, 1), cmpRi(9, 8), jcc("b", alCat(pfx, "_loop")), movRr(2, 7), addRr(2, 1), movRm(2, 2, 0), testRr(2, 10), jcc("ne", alCat(pfx, "_bchunk")), movRi(9, 4557430888798830399), addRr(9, 2), movRi(11, 2676586395008836901), addRr(11, 2), xorRr(9, 11), andRr(9, 10), shrRi(9, 2), orRr(2, 9), movRrip(9, "rt_hash_seed"), xorRr(2, 9), movRi(11, -1800455987208640293), xorRr(0, 11), mulR(2), xorRr(0, 2), addRi(1, 8), jmp(qloop))
 }
 
 // Byte-by-byte fallback for an 8-byte chunk containing non-ASCII bytes (>=0x80) during case-insensitive symbol hashing.

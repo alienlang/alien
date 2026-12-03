@@ -5029,7 +5029,7 @@ pub fn xa_xao_chk_extalist(xs: Val) -> Val {
     }
 }
 
-/// Validate that every XAO interface item is a well-formed `(xif-meta ...)` or `(xif-sig ...)` tuple.
+/// Validate that every XAO interface item is a well-formed `(xif-meta ...)`, `(xif-sig ...)`, or `(xif-ustd "name")` tuple.
 pub fn xa_xao_chk_ifitems(xs: Val) -> Val {
     if xs.is_none() {
         true
@@ -5063,6 +5063,12 @@ pub fn xa_xao_chk_ifitems(xs: Val) -> Val {
                 xa_xao_chk_ifitems(tail(xs))
             } else {
                 panic!("{}", "Malformed XAO interface sig item");
+            }
+        } else if al_truthy(xa_xif_item_kind_p(it, "xif-ustd")) {
+            if (pairp(tail(it)) && tail(tail(it)).is_none() && stringp(nth(1, it)) && ((nth(1, it)).len() > 0)) {
+                xa_xao_chk_ifitems(tail(xs))
+            } else {
+                panic!("{}", "Malformed XAO interface ustd item");
             }
         } else {
             panic!("{}", "Unknown XAO interface item");
@@ -6100,7 +6106,8 @@ pub fn xa_xif_put_extft(name: Val, ptypes: Val, rtype: Val, hastyp: Val, mod_: V
     }
 }
 
-/// Tail-recursive worker applying all `xif-sig` items with seeded sibling `ifm` type-alias metadata.
+/// Tail-recursive worker applying all `xif-sig` items with seeded sibling `ifm` type-alias metadata, and marking every
+/// `xif-ustd` name (a sibling's user definition of a stdlib function) ` ?user_std:` like a same-unit override (U4).
 pub fn xa_xif_apply_sigs_loop(items: Val, ifm: Val, mod_: Val) -> Val {
     if items.is_none() {
         mod_
@@ -6108,6 +6115,8 @@ pub fn xa_xif_apply_sigs_loop(items: Val, ifm: Val, mod_: Val) -> Val {
         let it = head(items);
         if al_truthy(xa_xif_item_kind_p(it, "xif-sig")) {
             xa_xif_apply_sigs_loop(tail(items), ifm, xa_xif_apply_sig_if(nth(1, it), nth(3, it), ifm, mod_))
+        } else if al_truthy(xa_xif_item_kind_p(it, "xif-ustd")) {
+            xa_xif_apply_sigs_loop(tail(items), ifm, xa_scan_pre_mark_user_std(nth(1, it), mod_))
         } else {
             xa_xif_apply_sigs_loop(tail(items), ifm, mod_)
         }
@@ -12163,72 +12172,73 @@ pub fn xa_air_m4b_rt_data_scalars(acc: Val) -> Val {
     let __th_8 = xa_rt_data_q("rt_perm_ptr", 0, __th_7);
     let __th_9 = xa_rt_data_q("rt_perm_end", 0, __th_8);
     let __th_10 = xa_rt_data_q("rt_sym_lock", 0, __th_9);
-    let __th_11 = xa_rt_data_q("rt_semi_size", 33554432, __th_10);
-    let __th_12 = xa_rt_data_q("rt_multicore_active", 0, __th_11);
-    let __th_13 = xa_rt_data_q("rt_weak_swept", 0, __th_12);
-    let __th_14 = xa_rt_data_q("rt_node_id", 0, __th_13);
-    let __th_15 = xa_rt_data_q("rt_next_local_id", 2, __th_14);
-    let __th_16 = xa_rt_data_q("rt_actor_lock", 0, __th_15);
-    let __th_17 = xa_rt_data_q("rt_mon_fl_lock", 0, __th_16);
-    let __th_18 = xa_rt_data_q("rt_mon_freelist", 0, __th_17);
-    let __th_19 = xa_rt_data_q("rt_msg_slab_lock", 0, __th_18);
-    let __th_20 = xa_rt_data_q("rt_msg_slab_head", 0, __th_19);
-    let __th_21 = xa_rt_data_q("rt_msg_slab_cnt", 0, __th_20);
-    let __th_22 = xa_rt_data_q("rt_xf_blk_lock", 0, __th_21);
-    let __th_23 = xa_rt_data_q("rt_xf_blk_head", 0, __th_22);
-    let __th_24 = xa_rt_data_q("rt_xf_blk_cnt", 0, __th_23);
-    let __th_25 = xa_rt_data_q("rt_dead_thr_lock", 0, __th_24);
-    let __th_26 = xa_rt_data_q("rt_dead_thr_head", 0, __th_25);
-    let __th_27 = xa_rt_data_q("rt_pool_lock", 0, __th_26);
-    let __th_28 = xa_rt_data_q("rt_pool_inited", 0, __th_27);
-    let __th_29 = xa_rt_data_q("rt_pool_nworkers", 0, __th_28);
-    let __th_30 = xa_rt_data_q("rt_pool_wake_seq", 0, __th_29);
-    let __th_31 = xa_rt_data_q("rt_pool_l0_lock", 0, __th_30);
-    let __th_32 = xa_rt_data_q("rt_pool_l0_job", 0, __th_31);
-    let __th_33 = xa_rt_data_q("rt_pool_l0_gen", 0, __th_32);
-    let __th_34 = xa_rt_data_q("rt_pool_l0_done", 0, __th_33);
-    let __th_35 = xa_rt_data_q("rt_pool_l0_scratch", 0, __th_34);
-    let __th_36 = xa_rt_data_q("rt_pool_l1_lock", 0, __th_35);
-    let __th_37 = xa_rt_data_q("rt_pool_l1_job", 0, __th_36);
-    let __th_38 = xa_rt_data_q("rt_pool_l1_done", 0, __th_37);
-    let __th_39 = xa_rt_data_q("rt_pool_l1_helpers", 0, __th_38);
-    let __th_40 = xa_rt_data_q("rt_pool_fut_lock", 0, __th_39);
-    let __th_41 = xa_rt_data_q("rt_pool_fut_ring", 0, __th_40);
-    let __th_42 = xa_rt_data_q("rt_pool_fut_head", 0, __th_41);
-    let __th_43 = xa_rt_data_q("rt_pool_fut_tail", 0, __th_42);
-    let __th_44 = xa_rt_data_q("rt_peer_lock", 0, __th_43);
-    let __th_45 = xa_rt_data_q("rt_listen_fd", -1, __th_44);
-    let __th_46 = xa_rt_data_q("rt_listen_port", 0, __th_45);
-    let __th_47 = xa_rt_data_q("rt_tcp_conn_cnt", 0, __th_46);
-    let __th_48 = xa_rt_data_q("rt_remote_pend", 0, __th_47);
-    let __th_49 = xa_rt_data_q("rt_cpend_next", 0, __th_48);
-    let __th_50 = xa_rt_data_q("rt_hs_next", 0, __th_49);
-    let __th_51 = xa_rt_data_q("rt_ux_fd_lock", 0, __th_50);
-    let __th_52 = xa_rt_data_q("rt_ux_fd_generation", 0, __th_51);
-    let __th_53 = xa_rt_data_q("rt_proc_lock", 0, __th_52);
-    let __th_54 = xa_rt_data_q("rt_proc_generation", 0, __th_53);
-    let __th_55 = xa_rt_data_q("rt_opt_sbworker", 0, __th_54);
-    let __th_56 = xa_rt_data_q("m4b_opt_call_cstr", 0, __th_55);
-    let __th_57 = xa_rt_data_q("m4b_opt_out_cstr", 0, __th_56);
-    let __th_58 = xa_rt_data_q("m4b_opt_outelf_cstr", 0, __th_57);
-    let __th_59 = xa_rt_data_q("m4b_opt_outelfhex_cstr", 0, __th_58);
-    let __th_60 = xa_rt_data_q("m4b_opt_jit_cstr", 0, __th_59);
-    let __th_61 = xa_rt_data_q("m4b_opt_bench", 0, __th_60);
-    let __th_62 = xa_rt_data_q("m4b_opt_gcstats", 0, __th_61);
-    let __th_63 = xa_rt_data_q("m4b_opt_raw", 0, __th_62);
-    let __th_64 = xa_rt_data_q("m4b_opt_fmtprog", 0, __th_63);
-    let __th_65 = xa_rt_data_q("m4b_opt_profile", 0, __th_64);
-    let __th_66 = xa_rt_data_q("m4b_opt_profjson", 0, __th_65);
-    let __th_67 = xa_rt_data_q("m4b_opt_compd", 0, __th_66);
-    let __th_68 = xa_rt_data_q("m4b_opt_rinit", 0, __th_67);
-    let __th_69 = xa_rt_data_q("m4b_opt_rstep", 0, __th_68);
-    let __th_70 = xa_rt_data_q("m4b_opt_rreply", 0, __th_69);
-    let __th_71 = xa_rt_data_q("m4b_opt_tsep", 0, __th_70);
-    let __th_72 = xa_rt_data_q("m4b_opt_sfile", 0, __th_71);
-    let __th_73 = xa_rt_data_q("rt_has_avx2_fma", 0, __th_72);
-    let __th_74 = xa_rt_data_q("rt_has_sha_ni", 0, __th_73);
-    let __th_75 = xa_rt_data_q("rt_nur_rsv_base", 0, __th_74);
-    xa_rt_data_q("rt_nur_rsv_end", 0, __th_75)
+    let __th_11 = xa_rt_data_q("rt_hash_seed", 0, __th_10);
+    let __th_12 = xa_rt_data_q("rt_semi_size", 33554432, __th_11);
+    let __th_13 = xa_rt_data_q("rt_multicore_active", 0, __th_12);
+    let __th_14 = xa_rt_data_q("rt_weak_swept", 0, __th_13);
+    let __th_15 = xa_rt_data_q("rt_node_id", 0, __th_14);
+    let __th_16 = xa_rt_data_q("rt_next_local_id", 2, __th_15);
+    let __th_17 = xa_rt_data_q("rt_actor_lock", 0, __th_16);
+    let __th_18 = xa_rt_data_q("rt_mon_fl_lock", 0, __th_17);
+    let __th_19 = xa_rt_data_q("rt_mon_freelist", 0, __th_18);
+    let __th_20 = xa_rt_data_q("rt_msg_slab_lock", 0, __th_19);
+    let __th_21 = xa_rt_data_q("rt_msg_slab_head", 0, __th_20);
+    let __th_22 = xa_rt_data_q("rt_msg_slab_cnt", 0, __th_21);
+    let __th_23 = xa_rt_data_q("rt_xf_blk_lock", 0, __th_22);
+    let __th_24 = xa_rt_data_q("rt_xf_blk_head", 0, __th_23);
+    let __th_25 = xa_rt_data_q("rt_xf_blk_cnt", 0, __th_24);
+    let __th_26 = xa_rt_data_q("rt_dead_thr_lock", 0, __th_25);
+    let __th_27 = xa_rt_data_q("rt_dead_thr_head", 0, __th_26);
+    let __th_28 = xa_rt_data_q("rt_pool_lock", 0, __th_27);
+    let __th_29 = xa_rt_data_q("rt_pool_inited", 0, __th_28);
+    let __th_30 = xa_rt_data_q("rt_pool_nworkers", 0, __th_29);
+    let __th_31 = xa_rt_data_q("rt_pool_wake_seq", 0, __th_30);
+    let __th_32 = xa_rt_data_q("rt_pool_l0_lock", 0, __th_31);
+    let __th_33 = xa_rt_data_q("rt_pool_l0_job", 0, __th_32);
+    let __th_34 = xa_rt_data_q("rt_pool_l0_gen", 0, __th_33);
+    let __th_35 = xa_rt_data_q("rt_pool_l0_done", 0, __th_34);
+    let __th_36 = xa_rt_data_q("rt_pool_l0_scratch", 0, __th_35);
+    let __th_37 = xa_rt_data_q("rt_pool_l1_lock", 0, __th_36);
+    let __th_38 = xa_rt_data_q("rt_pool_l1_job", 0, __th_37);
+    let __th_39 = xa_rt_data_q("rt_pool_l1_done", 0, __th_38);
+    let __th_40 = xa_rt_data_q("rt_pool_l1_helpers", 0, __th_39);
+    let __th_41 = xa_rt_data_q("rt_pool_fut_lock", 0, __th_40);
+    let __th_42 = xa_rt_data_q("rt_pool_fut_ring", 0, __th_41);
+    let __th_43 = xa_rt_data_q("rt_pool_fut_head", 0, __th_42);
+    let __th_44 = xa_rt_data_q("rt_pool_fut_tail", 0, __th_43);
+    let __th_45 = xa_rt_data_q("rt_peer_lock", 0, __th_44);
+    let __th_46 = xa_rt_data_q("rt_listen_fd", -1, __th_45);
+    let __th_47 = xa_rt_data_q("rt_listen_port", 0, __th_46);
+    let __th_48 = xa_rt_data_q("rt_tcp_conn_cnt", 0, __th_47);
+    let __th_49 = xa_rt_data_q("rt_remote_pend", 0, __th_48);
+    let __th_50 = xa_rt_data_q("rt_cpend_next", 0, __th_49);
+    let __th_51 = xa_rt_data_q("rt_hs_next", 0, __th_50);
+    let __th_52 = xa_rt_data_q("rt_ux_fd_lock", 0, __th_51);
+    let __th_53 = xa_rt_data_q("rt_ux_fd_generation", 0, __th_52);
+    let __th_54 = xa_rt_data_q("rt_proc_lock", 0, __th_53);
+    let __th_55 = xa_rt_data_q("rt_proc_generation", 0, __th_54);
+    let __th_56 = xa_rt_data_q("rt_opt_sbworker", 0, __th_55);
+    let __th_57 = xa_rt_data_q("m4b_opt_call_cstr", 0, __th_56);
+    let __th_58 = xa_rt_data_q("m4b_opt_out_cstr", 0, __th_57);
+    let __th_59 = xa_rt_data_q("m4b_opt_outelf_cstr", 0, __th_58);
+    let __th_60 = xa_rt_data_q("m4b_opt_outelfhex_cstr", 0, __th_59);
+    let __th_61 = xa_rt_data_q("m4b_opt_jit_cstr", 0, __th_60);
+    let __th_62 = xa_rt_data_q("m4b_opt_bench", 0, __th_61);
+    let __th_63 = xa_rt_data_q("m4b_opt_gcstats", 0, __th_62);
+    let __th_64 = xa_rt_data_q("m4b_opt_raw", 0, __th_63);
+    let __th_65 = xa_rt_data_q("m4b_opt_fmtprog", 0, __th_64);
+    let __th_66 = xa_rt_data_q("m4b_opt_profile", 0, __th_65);
+    let __th_67 = xa_rt_data_q("m4b_opt_profjson", 0, __th_66);
+    let __th_68 = xa_rt_data_q("m4b_opt_compd", 0, __th_67);
+    let __th_69 = xa_rt_data_q("m4b_opt_rinit", 0, __th_68);
+    let __th_70 = xa_rt_data_q("m4b_opt_rstep", 0, __th_69);
+    let __th_71 = xa_rt_data_q("m4b_opt_rreply", 0, __th_70);
+    let __th_72 = xa_rt_data_q("m4b_opt_tsep", 0, __th_71);
+    let __th_73 = xa_rt_data_q("m4b_opt_sfile", 0, __th_72);
+    let __th_74 = xa_rt_data_q("rt_has_avx2_fma", 0, __th_73);
+    let __th_75 = xa_rt_data_q("rt_has_sha_ni", 0, __th_74);
+    let __th_76 = xa_rt_data_q("rt_nur_rsv_base", 0, __th_75);
+    xa_rt_data_q("rt_nur_rsv_end", 0, __th_76)
 }
 
 /// Emit CLI flag C-strings and tagged runtime error/bench/GC-stats messages for M4b.

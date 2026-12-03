@@ -5399,7 +5399,7 @@ xae_def_b_veclen2(Fname, Bname, Vkind, LenFn, Op) ->
 %% Defines a fixed-width binary byte-buffer reader checking offset + width bounds against string length.
 % @macro
 xae_def_b_bytes_at(Fname, Bname, Width, Op) ->
-    [def, Fname, ['a#', 'g#'], ['xae-arity2', 'a#', Bname], ['let*', [['s#', ['xae-expect-str', [car, 'a#'], Bname]], ['off#', ['xae-expect-int', [cadr, 'a#'], Bname]], ['n#', [len, 's#']]], ['if', ['or', ['<', 'off#', 0], ['>', ['+', 'off#', Width], 'n#']], ['xae-raise', "Index out of bounds"], [Op, 's#', 'off#']]]].
+    [def, Fname, ['a#', 'g#'], ['xae-arity2', 'a#', Bname], ['let*', [['s#', ['xae-expect-str', [car, 'a#'], Bname]], ['off#', [cadr, 'a#']], ['n#', [len, 's#']]], ['if', ['or', ['not', ['and', [numberp, 'off#'], ['xae-fix61p', 'off#']]], ['<', 'off#', 0], ['>', ['+', 'off#', Width], 'n#']], ['xae-raise', "Index out of bounds"], [Op, 's#', 'off#']]]].
 
 %% Implements nil-tolerant car matching compiled runtime semantics (nil -> nil, non-pair -> error).
 xae_safe_car(X, Who) ->
