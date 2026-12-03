@@ -5061,21 +5061,24 @@ xaire_call_rt(Rname, Vals, St) ->
                         end;
                     false -> {values, nil, [trap, "arity", "rt_f64_unbox expects 1 arg"]}
                 end;
-                false -> case (Rname =:= "rt_val_to_i64") of
+                false -> case ((Rname =:= "rt_val_to_i64") orelse (Rname =:= "rt_val_to_raw_i64")) of
                     true -> case (xaire_list_len(Vals) == 1) of
                         true ->
                             {values, Okd, Dv} = xaire_deref(al_nth(0, Vals), Dgen),
                             case (Okd =:= nil orelse Okd =:= []) of
                                 true -> {values, nil, Dv};
                                 false -> case (not is_number(Dv)) of
-                                    true -> {values, nil, [trap, "type", "rt_val_to_i64 expects integer"]};
+                                    true -> {values, nil, [trap, "type", (Rname ++ " expects integer")]};
                                     false -> case ((Dv < -9223372036854775808) orelse (Dv > 9223372036854775807)) of
-                                        true -> {values, nil, [trap, "overflow", "rt_val_to_i64 integer out of i64 range"]};
+                                        true -> {values, nil, [trap, "overflow", case (Rname =:= "rt_val_to_raw_i64") of
+    true -> "i64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)";
+    false -> "rt_val_to_i64 integer out of i64 range"
+end]};
                                         false -> {values, true, [xaire_mk_i64(Dv)]}
                                     end
                                 end
                             end;
-                        false -> {values, nil, [trap, "arity", "rt_val_to_i64 expects 1 arg"]}
+                        false -> {values, nil, [trap, "arity", (Rname ++ " expects 1 arg")]}
                     end;
                     false -> case (Rname =:= "rt_i64_to_val") of
                         true -> case (xaire_list_len(Vals) == 1) of
@@ -10543,15 +10546,9 @@ xaire_parse_cli_args_str(S) ->
                     Fs = al_cdr(Pr),
                     case (Fs =:= nil orelse Fs =:= []) of
                         true -> xaire_ok(nil);
-                        false -> case (al_null(al_cdr(Fs)) andalso (al_null(al_car(Fs)) orelse al_pairp(al_car(Fs)))) of
-                            true -> case al_truthy(xaire_proper_list_p(al_car(Fs))) of
-                                true -> xaire_ok(al_car(Fs));
-                                false -> xaire_err("improper list in --args")
-                            end;
-                            false -> case al_truthy(xaire_proper_list_p(Fs)) of
-                                true -> xaire_ok(Fs);
-                                false -> xaire_err("improper list in --args")
-                            end
+                        false -> case (al_null(al_cdr(Fs)) andalso al_truthy(xaire_proper_list_p(al_car(Fs)))) of
+                            true -> xaire_ok(al_car(Fs));
+                            false -> xaire_err("invalid --args: expected exactly one proper list")
                         end
                     end
             end

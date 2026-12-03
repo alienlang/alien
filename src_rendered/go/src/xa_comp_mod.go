@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 770 fns, 0 structs | 108 effectful]
+// [Alien pure view (go) | 800 fns, 0 structs | 108 effectful]
 // effects: sys-exec=2, xa-jit-call=2, io=6
 package alien
 
@@ -2047,6 +2047,321 @@ func xaEmitStdlibHooksIn(mod any) any {
 	return xaEmitHookAlias("xfn___xa_f64_parse", "xa-std-f64-parse", __th_5)
 }
 
+// Emit startup code interning every module symbol literal directly onto a reverse IR accumulator without copying `mod`.
+func xaInitSymsBuf(symord any, objpfx any, buf any) any {
+	if (symord == nil) {
+		return buf
+	} else {
+		ent := alHead(symord)
+		sid := alHead(ent)
+		nm := alTail(ent)
+		idstr := alStr(sid)
+		slbl := func() any { if (alLen(objpfx) == 0) { return alCat("xsym_", idstr) }; return xaCat3(objpfx, "xsym_", idstr) }()
+		nlbl := func() any { if (alLen(objpfx) == 0) { return alCat("xsymn_", idstr) }; return xaCat3(objpfx, "xsymn_", idstr) }()
+		b1 := xaAsm(buf, leaRip(7, nlbl), movRi(6, alLen(nm)), call("rt_intern_buf"), movRipr(slbl, 0))
+		return xaInitSymsBuf(alTail(symord), objpfx, b1)
+	}
+}
+
+// Emit startup code parsing every module bignum literal directly onto a reverse IR accumulator without copying `mod`.
+func xaInitBigsBuf(bigord any, objpfx any, buf any) any {
+	if (bigord == nil) {
+		return buf
+	} else {
+		ent := alHead(bigord)
+		bid := alHead(ent)
+		dec := alTail(ent)
+		idstr := alStr(bid)
+		blbl := func() any { if (alLen(objpfx) == 0) { return alCat("xbig_", idstr) }; return xaCat3(objpfx, "xbig_", idstr) }()
+		nlbl := func() any { if (alLen(objpfx) == 0) { return alCat("xbign_", idstr) }; return xaCat3(objpfx, "xbign_", idstr) }()
+		b1 := xaAsm(buf, leaRip(7, nlbl), movRi(6, alLen(dec)), call("rt_cstr_to_num"), movRipr(blbl, 0))
+		return xaInitBigsBuf(alTail(bigord), objpfx, b1)
+	}
+}
+
+// Format a quote/literal data label from prefix, numeric id, and optional XAO object prefix.
+func xaInitQenvLbl(pfx any, id any, objpfx any) any {
+	if (alLen(objpfx) == 0) {
+		return alCat(pfx, alStr(id))
+	} else {
+		return xaCat3(objpfx, pfx, alStr(id))
+	}
+}
+
+// Pre-intern literals inside elements of a quoted list or vector while tracking max spill slot and node weight.
+func xaInitPreinternQelems(xs any, slot any, maxs any, w any, mod any) any {
+	if (xs == nil) {
+		return []any{maxs, w, mod}
+	} else {
+		r := xaInitPreinternQval(alHead(xs), slot, maxs, w, mod)
+		return xaInitPreinternQelems(alTail(xs), slot, nth(0, r), nth(1, r), nth(2, r))
+	}
+}
+
+// Pre-intern a quoted map literal's key-value pair list in exact `xa-init-build-qmap` order.
+func xaInitPreinternQmap(pairs any, slot any, maxs any, w any, mod any) any {
+	return xaInitPreinternQval(pairs, slot, maxs, alWrap((w + 2)), mod)
+}
+
+// Pre-intern a quoted vector literal's elements and compute exact stack-slot watermark.
+func xaInitPreinternQvec(elems any, slot any, maxs any, w any, mod any) any {
+	if (xaChkPlen(elems, 0) < 0) {
+		panic("Malformed vector literal: improper argument list")
+	} else {
+		n := xaListLen(elems)
+		if (n == 0) {
+			return []any{maxs, alWrap((w + 3)), mod}
+		} else {
+			slot1 := alWrap((slot + n))
+			max1 := func() any { if (slot1 > maxs) { return slot1 }; return maxs }()
+			return xaInitPreinternQelems(elems, slot1, max1, alWrap((w + 3)), mod)
+		}
+	}
+}
+
+// Pre-intern a quoted list spine (tail first, then elements right-to-left) matching `xa-init-build-qlist-spine` exactly.
+func xaInitPreinternQlist(qv any, slot any, maxs any, w any, mod any) any {
+	sp := xaQpairSplit(qv, nil)
+	revs := alHead(sp)
+	tail := alTail(sp)
+	slot1 := alWrap((slot + 1))
+	max1 := func() any { if (slot1 > maxs) { return slot1 }; return maxs }()
+	rt := xaInitPreinternQval(tail, slot1, max1, alWrap((w + 1)), mod)
+	return xaInitPreinternQelems(revs, slot1, nth(0, rt), nth(1, rt), nth(2, rt))
+}
+
+// Pre-intern every symbol, string, and bignum inside a quoted datum and return `(maxs weight mod)` without emitting IR.
+func xaInitPreinternQval(qv any, slot any, maxs any, w any, mod any) any {
+	if (qv == nil) {
+		return []any{maxs, alWrap((w + 1)), mod}
+	} else if numberp(qv) {
+		return []any{maxs, alWrap((w + 1)), func() any { if alTruthy(xaFixnumFits(qv)) { return mod }; return alTail(xaCmodInternBig(alStr(qv), mod)) }()}
+	} else if stringp(qv) {
+		return []any{maxs, alWrap((w + 1)), func() any { if (alLen(qv) == 0) { return mod }; return alTail(xaCmodInternStr(qv, mod)) }()}
+	} else if symbolp(qv) {
+		low := stringDowncase(alStr(qv))
+		return []any{maxs, alWrap((w + 1)), func() any { if alEqual(low, "t") { return mod }; return alTail(xaCmodInternSym(low, mod)) }()}
+	} else if f64p(qv) {
+		fs := f64ToStr(qv)
+		return []any{maxs, alWrap((w + 2)), func() any { if (alLen(fs) == 0) { return mod }; return alTail(xaCmodInternStr(fs, mod)) }()}
+	} else if (pairp(qv) == nil) {
+		panic(alCat("Unsupported quoted literal value: ", formatSexp(qv)))
+	} else if (symbolp(alHead(qv)) && alEqual(alStr(alHead(qv)), "__xa_vec_lit")) {
+		return xaInitPreinternQvec(alTail(qv), slot, maxs, w, mod)
+	} else if (symbolp(alHead(qv)) && alEqual(alStr(alHead(qv)), "__xa_map_lit")) {
+		return xaInitPreinternQmap(alTail(qv), slot, maxs, w, mod)
+	} else {
+		return xaInitPreinternQlist(qv, slot, maxs, w, mod)
+	}
+}
+
+// Pre-intern all module quotes in emission order, returning `(maxs total-weight weighted-quos mod)`.
+func xaInitPreinternQuotes(quos any, slot any, maxs any, totw any, wacc any, mod any) any {
+	if (quos == nil) {
+		return []any{maxs, totw, reverse(wacc), mod}
+	} else {
+		ent := alHead(quos)
+		r := xaInitPreinternQval(alTail(ent), slot, maxs, 0, mod)
+		nmax := nth(0, r)
+		qw := nth(1, r)
+		nmod := nth(2, r)
+		return xaInitPreinternQuotes(alTail(quos), slot, nmax, alWrap((totw + qw)), alCons(alCons(qw, ent), wacc), nmod)
+	}
+}
+
+// Emit a pre-interned string literal load into register `reg` directly onto a reverse IR accumulator.
+func xaInitEmitStrBuf(s any, reg any, qenv any, acc any) any {
+	if (alLen(s) == 0) {
+		return xaAsm(acc, movRrip(reg, "rt_val_empty_str"))
+	} else {
+		lbl := xaInitQenvLbl("xstr_", xaSbGetVal(s, alAt(qenv, 1)), alAt(qenv, 3))
+		return xaAsm(acc, leaRip(reg, lbl), addRi(reg, 2))
+	}
+}
+
+// Emit a quoted map literal onto a reverse IR accumulator without touching `mod` or `fnctx`.
+func xaInitEmitQmapBuf(pairs any, slot any, qenv any, acc any) any {
+	a1 := xaInitEmitQvalBuf(pairs, slot, qenv, acc)
+	return xaAsm(a1, movRr(7, 0), call("rt_b_map_from_pairs"))
+}
+
+// Emit quoted vector elements into descending stack slots directly onto a reverse IR accumulator.
+func xaInitEmitQvecLoopBuf(elems any, sl any, slot1 any, qenv any, acc any) any {
+	if (elems == nil) {
+		return acc
+	} else {
+		a1 := xaInitEmitQvalBuf(alHead(elems), slot1, qenv, acc)
+		a2 := xaAsm(a1, movMr(5, xaSlotOff(sl), 0))
+		return xaInitEmitQvecLoopBuf(alTail(elems), alWrap((sl - 1)), slot1, qenv, a2)
+	}
+}
+
+// Emit a quoted vector literal `#(...)` directly onto a reverse IR accumulator.
+func xaInitEmitQvecBuf(elems any, slot any, qenv any, acc any) any {
+	n := xaListLen(elems)
+	if (n == 0) {
+		return xaAsm(acc, movRi(7, 0), movRi(6, 0), call("rt_b_vec"))
+	} else {
+		slot1 := alWrap((slot + n))
+		topsl := alWrap((slot1 - 1))
+		a1 := xaInitEmitQvecLoopBuf(elems, topsl, slot1, qenv, acc)
+		return xaAsm(a1, movRi(7, n), leaRm(6, 5, xaSlotOff(topsl)), call("rt_b_vec"))
+	}
+}
+
+// Emit a quoted list's right-to-left `rt_b_cons` loop directly onto a reverse IR accumulator.
+func xaInitEmitQlistConsBuf(revs any, toff any, slot1 any, qenv any, acc any) any {
+	if (revs == nil) {
+		return acc
+	} else {
+		a1 := xaInitEmitQvalBuf(alHead(revs), slot1, qenv, acc)
+		a2 := xaAsm(a1, movRr(7, 0), movRm(6, 5, toff), call("rt_b_cons"))
+		if (alTail(revs) == nil) {
+			return a2
+		} else {
+			return xaInitEmitQlistConsBuf(alTail(revs), toff, slot1, qenv, xaAsm(a2, movMr(5, toff, 0)))
+		}
+	}
+}
+
+// Emit a quoted list spine directly onto a reverse IR accumulator without `xa-cmod` or `xa-fnctx` allocations.
+func xaInitEmitQlistBuf(qv any, slot any, qenv any, acc any) any {
+	sp := xaQpairSplit(qv, nil)
+	revs := alHead(sp)
+	tail := alTail(sp)
+	toff := xaSlotOff(slot)
+	slot1 := alWrap((slot + 1))
+	a1 := xaInitEmitQvalBuf(tail, slot1, qenv, acc)
+	a2 := xaAsm(a1, movMr(5, toff, 0))
+	return xaInitEmitQlistConsBuf(revs, toff, slot1, qenv, a2)
+}
+
+// Emit IR materializing a pre-interned quoted datum into `rax` directly onto a reverse IR accumulator.
+func xaInitEmitQvalBuf(qv any, slot any, qenv any, acc any) any {
+	if (qv == nil) {
+		return xaAsm(acc, movRi(0, 7))
+	} else if numberp(qv) {
+		if alTruthy(xaFixnumFits(qv)) {
+			return xaAsm(acc, movRi(0, (qv * 8)))
+		} else {
+			lbl := xaInitQenvLbl("xbig_", xaSbGetVal(alStr(qv), alAt(qenv, 2)), alAt(qenv, 3))
+			return xaAsm(acc, movRrip(0, lbl))
+		}
+	} else if stringp(qv) {
+		return xaInitEmitStrBuf(qv, 0, qenv, acc)
+	} else if symbolp(qv) {
+		low := stringDowncase(alStr(qv))
+		if alEqual(low, "t") {
+			return xaAsm(acc, movRrip(0, "rt_val_t"))
+		} else {
+			lbl := xaInitQenvLbl("xsym_", xaSbGetVal(low, alAt(qenv, 0)), alAt(qenv, 3))
+			return xaAsm(acc, movRrip(0, lbl))
+		}
+	} else if f64p(qv) {
+		return xaAsm(xaInitEmitStrBuf(f64ToStr(qv), 7, qenv, acc), call("rt_b_f64"))
+	} else if (pairp(qv) == nil) {
+		panic(alCat("Unsupported quoted literal value: ", formatSexp(qv)))
+	} else if (symbolp(alHead(qv)) && alEqual(alStr(alHead(qv)), "__xa_vec_lit")) {
+		return xaInitEmitQvecBuf(alTail(qv), slot, qenv, acc)
+	} else if (symbolp(alHead(qv)) && alEqual(alStr(alHead(qv)), "__xa_map_lit")) {
+		return xaInitEmitQmapBuf(alTail(qv), slot, qenv, acc)
+	} else {
+		return xaInitEmitQlistBuf(qv, slot, qenv, acc)
+	}
+}
+
+// Stream-compile a slice of quotes one quote at a time (emit -> peephole -> assemble) into a local assembler state.
+func xaInitParQuotesLoop(quos any, slot any, o2p any, qenv any, csst any) any {
+	if (quos == nil) {
+		return csst
+	} else {
+		ent := alHead(quos)
+		qid := alHead(ent)
+		qv := alTail(ent)
+		qlbl := xaInitQenvLbl("xq_", qid, alAt(qenv, 3))
+		a1 := xaInitEmitQvalBuf(qv, slot, qenv, nil)
+		a2 := xaAsm(a1, movRipr(qlbl, 0))
+		ir := reverse(a2)
+		opt := func() any { if alTruthy(o2p) { return xaPeepholeO2(ir) }; return xaPeephole(ir) }()
+		nsst := xaStreamAddFnIr(opt, 0, csst)
+		return xaInitParQuotesLoop(alTail(quos), slot, o2p, qenv, nsst)
+	}
+}
+
+// `pmap-vec` worker compiling one contiguous weight-balanced quote chunk into packed `(cpos plen pvec rels)` bytes.
+func xaInitParQuoteChunk(task any) any {
+	quos := nth(0, task)
+	slot := nth(1, task)
+	o2p := nth(2, task)
+	qenv := nth(3, task)
+	csst := xaInitParQuotesLoop(quos, slot, o2p, qenv, xaStreamNew(0, nil))
+	cpos := alHead(csst)
+	packed := xaParPackCacc(nth(2, csst), 0, nil, nil)
+	return []any{cpos, nth(0, packed), nth(1, packed), nth(2, packed)}
+}
+
+// Partition weighted quotes into up to `remk` contiguous order-preserving chunks balanced by node weight.
+func xaInitSplitWquos(wquos any, remk any, target any, cur any, curw any, acc any) any {
+	if (wquos == nil) {
+		return reverse(func() any { if (cur == nil) { return acc }; return alCons(reverse(cur), acc) }())
+	} else if (remk <= 1) {
+		return xaInitSplitWquos(alTail(wquos), 1, target, alCons(alTail(alHead(wquos)), cur), curw, acc)
+	} else {
+		it := alHead(wquos)
+		w := alHead(it)
+		ent := alTail(it)
+		nw := alWrap((curw + w))
+		if ((!(cur == nil)) && (nw >= target)) {
+			return xaInitSplitWquos(alTail(wquos), alWrap((remk - 1)), target, []any{ent}, w, alCons(reverse(cur), acc))
+		} else {
+			return xaInitSplitWquos(alTail(wquos), remk, target, alCons(ent, cur), nw, acc)
+		}
+	}
+}
+
+// Build a vector of parallel quote-worker tasks from partitioned quote chunks.
+func xaInitMkQtasks(chunks any, slot any, o2p any, qenv any, acc any) any {
+	if (chunks == nil) {
+		return xaAirListToVec(reverse(acc))
+	} else {
+		return xaInitMkQtasks(alTail(chunks), slot, o2p, qenv, alCons([]any{alHead(chunks), slot, o2p, qenv}, acc))
+	}
+}
+
+// Append packed quote chunks onto streaming assembler state `sst` in exact order without unpacking into cons cells.
+func xaInitMergeQchunks(resVec any, idx any, n any, vbase any, pos any, gtbl any, acc any) any {
+	if (idx >= n) {
+		return []any{pos, gtbl, acc}
+	} else {
+		ch := alAt(resVec, idx)
+		cpos := nth(0, ch)
+		plen := nth(1, ch)
+		pvec := nth(2, ch)
+		rels := nth(3, ch)
+		cvbase := alWrap((vbase + pos))
+		nacc := func() any { if (plen == 0) { return acc }; return alCons([]any{pvec, plen, rels, cvbase}, acc) }()
+		return xaInitMergeQchunks(resVec, alWrap((idx + 1)), n, vbase, alWrap((pos + cpos)), gtbl, nacc)
+	}
+}
+
+// Compile pre-interned weighted quotes in parallel chunks and stream their packed byte chunks onto `sst`.
+func xaInitStreamParQuotes(wquos any, totw any, slot any, o2p any, mod any, vbase any, sst any) any {
+	nw := func() any { if (totw >= 4000) { return 8 }; return 4 }()
+	target := func() any {
+	t0 := alWrap(alDiv(alWrap((totw + alWrap((nw - 1)))), nw))
+	if (t0 < 1) {
+		return 1
+	} else {
+		return t0
+	}
+}()
+	chunks := xaInitSplitWquos(wquos, nw, target, nil, 0, nil)
+	qenv := []any{xaCmodXcmsyms(mod), xaCmodXcmstrs(mod), xaCmodXcmbigs(mod), xaCmodXcmobjpfx(mod)}
+	tasks := xaInitMkQtasks(chunks, slot, o2p, qenv, nil)
+	resVec := pmapVec(xaInitParQuoteChunk, tasks)
+	return xaInitMergeQchunks(resVec, 0, alLen(resVec), vbase, alHead(sst), nth(1, sst), nth(2, sst))
+}
+
 // Emit startup code interning every module symbol literal via `rt_intern_buf` into its `xsym_*` global slot.
 func xaInitSymsLoop(symord any, mod any) any {
 	if (symord == nil) {
@@ -3089,30 +3404,41 @@ func xaParMergeChunks(resVec any, idx any, mod1b any, vbase any, pos any, gtbl a
 	return xaParMergeChunksOpts(resVec, idx, mod1b, vbase, pos, gtbl, acc, cold, syms, symord, strs, strord, bigs, bigord, quos, data, nil)
 }
 
-// Compile top-level functions via 4-way `pmap-vec` parallelism when `>= 160` non-sandbox defuns exist, else stream sequentially.
+// Partition top-level function names into `nw` contiguous parallel codegen tasks with disjoint label ID ranges.
+func xaParMkDefunTasks(names any, idx any, nw any, q any, r any, id0 any, mod1p any, acc any) any {
+	if (idx >= nw) {
+		return xaAirListToVec(reverse(acc))
+	} else {
+		sz := alWrap((q + func() any { if (idx < r) { return 1 }; return 0 }()))
+		sp := xaTakeDrop(names, sz, nil)
+		baseId := (id0 + ((idx + 1) * 10000000))
+		return xaParMkDefunTasks(alTail(sp), alWrap((idx + 1)), nw, q, r, id0, mod1p, alCons([]any{baseId, alHead(sp), mod1p}, acc))
+	}
+}
+
+// Compile top-level functions via parallel `pmap-vec` workers (16-way work-stealing for >=640 defs, 8-way for >=320, 4-way for >=160) when non-sandbox, else stream sequentially.
 func xaParCompileDefuns(names any, mod1b any, vbase any, sst0 any) any {
 	nDefuns := xaListLen(names)
 	if ((nDefuns >= 160) && (xaCmodSandboxP(mod1b) == nil)) {
 		mod1p := xaParPreinternDefuns(names, mod1b)
-		q := alDiv(nDefuns, 4)
-		r := alMod(nDefuns, 4)
-		k0 := (q + func() any { if (0 < r) { return 1 }; return 0 }())
-		k1 := (q + func() any { if (1 < r) { return 1 }; return 0 }())
-		k2 := (q + func() any { if (2 < r) { return 1 }; return 0 }())
-		p0 := xaTakeDrop(names, k0, nil)
-		p1 := xaTakeDrop(alTail(p0), k1, nil)
-		p2 := xaTakeDrop(alTail(p1), k2, nil)
-		id0 := xaCmodXcmid(mod1p)
-		t0 := []any{(id0 + 10000000), alHead(p0), mod1p}
-		t1 := []any{(id0 + 20000000), alHead(p1), mod1p}
-		t2 := []any{(id0 + 30000000), alHead(p2), mod1p}
-		t3 := []any{(id0 + 40000000), alTail(p2), mod1p}
-		resVec := pmapVec(xaParCompileChunk, []any{t0, t1, t2, t3})
+		nw := func() any {
+	if (nDefuns >= 640) {
+		return 16
+	} else if (nDefuns >= 320) {
+		return 8
+	} else {
+		return 4
+	}
+}()
+		q := alWrap(alDiv(nDefuns, nw))
+		r := alMod(nDefuns, nw)
+		tasks := xaParMkDefunTasks(names, 0, nw, q, r, xaCmodXcmid(mod1p), mod1p, nil)
+		resVec := pmapVec(xaParCompileChunk, tasks)
 		pos0 := alHead(sst0)
 		pad0 := xaAlign16Pad(pos0)
 		pos0a := alWrap((pos0 + pad0))
 		acc0a := xaPushNops(pad0, nth(2, sst0))
-		return xaParMergeChunks(resVec, 0, mod1p, vbase, pos0a, nth(1, sst0), acc0a, xaCmodXcmcold(mod1p), xaCmodXcmsyms(mod1p), xaCmodXcmsymord(mod1p), xaCmodXcmstrs(mod1p), xaCmodXcmstrord(mod1p), xaCmodXcmbigs(mod1p), xaCmodXcmbigord(mod1p), xaCmodXcmquos(mod1p), xaCmodXcmdata(mod1p))
+		return xaParMergeChunksOpts(resVec, 0, mod1p, vbase, pos0a, nth(1, sst0), acc0a, xaCmodXcmcold(mod1p), xaCmodXcmsyms(mod1p), xaCmodXcmsymord(mod1p), xaCmodXcmstrs(mod1p), xaCmodXcmstrord(mod1p), xaCmodXcmbigs(mod1p), xaCmodXcmbigord(mod1p), xaCmodXcmquos(mod1p), xaCmodXcmdata(mod1p), true)
 	} else {
 		return xaStreamCompileDefuns(names, mod1b, vbase, sst0)
 	}
@@ -3164,30 +3490,53 @@ func xaStreamCompileInitAs(initlbl any, mod any, vbase any, sst any) any {
 		tmod3 := alHead(lpr)
 		sst1 := alTail(lpr)
 		qmod0 := xaCmodUpd(tmod3, _code, nil)
-		rq := xaInitQuotesLoop(reverse(xaCmodXcmquos(qmod0)), ctx1, qmod0)
-		ctx2 := alHead(rq)
-		qmod1 := alTail(rq)
-		quocode := reverse(xaCmodXcmcode(qmod1))
-		smod0 := xaCmodUpd(qmod1, _code, nil)
-		smod1 := xaInitSymsLoop(reverse(xaCmodXcmsymord(smod0)), smod0)
-		smod2 := xaInitBigsLoop(reverse(xaCmodXcmbigord(smod1)), smod1)
-		symbigcode := reverse(xaCmodXcmcode(smod2))
-		nslots := (3 + xaFnctxXfcmaxslot(ctx2))
-		buf := xaAsm(nil, label(initlbl))
-		buf_2 := xaEmitSandboxStackchk(smod2, nslots, buf)
-		buf_3 := xaRtProWith(nslots, 0, buf_2)
-		buf_4 := xaEmitSbSortHook(smod2, xaEmitPureFlag(initlbl, vbase, smod2, buf_3))
-		buf_5 := xaRevPrepend(symbigcode, buf_4)
-		buf_6 := xaRevPrepend(quocode, buf_5)
-		allowskip := ((xaCmodSandboxP(smod2) == nil) && alEqual(initlbl, "xa_init_program") && alEqual(vbase, 4194304))
-		tpr := xaEmitInitTopcode(topcode, allowskip, smod2, buf_6)
-		smod2b := alTail(tpr)
-		buf_7 := xaRtEpiOnto(alHead(tpr))
-		buf_8 := xaRevPrepend(topcold, buf_7)
-		opt := xaPeepholeForMod(reverse(buf_8), smod2b)
-		sst2 := xaStreamAddIr(opt, vbase, sst1)
-		smod3 := xaCmodUpd(smod2b, _code, nil)
-		return alCons(smod3, sst2)
+		rquos := reverse(xaCmodXcmquos(qmod0))
+		allowskip := ((xaCmodSandboxP(qmod0) == nil) && alEqual(initlbl, "xa_init_program") && alEqual(vbase, 4194304))
+		if ((xaCmodSandboxP(qmod0) == nil) && alEqual(vbase, 4194304) && (xaListLen(rquos) >= 16)) {
+			pi := xaInitPreinternQuotes(rquos, xaFnctxXfcslot(ctx1), xaFnctxXfcmaxslot(ctx1), 0, nil, qmod0)
+			maxs := nth(0, pi)
+			totw := nth(1, pi)
+			wquos := nth(2, pi)
+			smod2 := nth(3, pi)
+			nslots := (3 + maxs)
+			objpfx := xaCmodXcmobjpfx(smod2)
+			pbuf0 := xaAsm(nil, label(initlbl))
+			pbuf1 := xaRtProWith(nslots, 0, pbuf0)
+			pbuf2 := xaEmitSbSortHook(smod2, xaEmitPureFlag(initlbl, vbase, smod2, pbuf1))
+			pbuf3 := xaInitSymsBuf(reverse(xaCmodXcmsymord(smod2)), objpfx, pbuf2)
+			pbuf4 := xaInitBigsBuf(reverse(xaCmodXcmbigord(smod2)), objpfx, pbuf3)
+			sst2 := xaStreamAddIr(xaPeepholeForMod(reverse(pbuf4), smod2), vbase, sst1)
+			sst3 := xaInitStreamParQuotes(wquos, totw, xaFnctxXfcslot(ctx1), xaCmodO2P(smod2), smod2, vbase, sst2)
+			tpr := xaEmitInitTopcode(topcode, allowskip, smod2, nil)
+			smod2b := alTail(tpr)
+			tbuf := xaRevPrepend(topcold, xaRtEpiOnto(alHead(tpr)))
+			sst4 := xaStreamAddIr(xaPeepholeForMod(reverse(tbuf), smod2b), vbase, sst3)
+			smod3 := xaCmodUpd(smod2b, _code, nil)
+			return alCons(smod3, sst4)
+		} else {
+			rq := xaInitQuotesLoop(rquos, ctx1, qmod0)
+			ctx2 := alHead(rq)
+			qmod1 := alTail(rq)
+			quocode := reverse(xaCmodXcmcode(qmod1))
+			smod2 := xaCmodUpd(qmod1, _code, nil)
+			objpfx := xaCmodXcmobjpfx(smod2)
+			nslots := (3 + xaFnctxXfcmaxslot(ctx2))
+			buf := xaAsm(nil, label(initlbl))
+			buf_2 := xaEmitSandboxStackchk(smod2, nslots, buf)
+			buf_3 := xaRtProWith(nslots, 0, buf_2)
+			buf_4 := xaEmitSbSortHook(smod2, xaEmitPureFlag(initlbl, vbase, smod2, buf_3))
+			buf_5 := xaInitSymsBuf(reverse(xaCmodXcmsymord(smod2)), objpfx, buf_4)
+			buf_6 := xaInitBigsBuf(reverse(xaCmodXcmbigord(smod2)), objpfx, buf_5)
+			buf_7 := xaRevPrepend(quocode, buf_6)
+			tpr := xaEmitInitTopcode(topcode, allowskip, smod2, buf_7)
+			smod2b := alTail(tpr)
+			buf_8 := xaRtEpiOnto(alHead(tpr))
+			buf_9 := xaRevPrepend(topcold, buf_8)
+			opt := xaPeepholeForMod(reverse(buf_9), smod2b)
+			sst2 := xaStreamAddIr(opt, vbase, sst1)
+			smod3 := xaCmodUpd(smod2b, _code, nil)
+			return alCons(smod3, sst2)
+		}
 	}
 }
 
@@ -3203,13 +3552,27 @@ func xaCompileStreamOpts3Pre(forms any, pfx any, shk any, prof any, pure any, o2
 	return xaCompileStreamOpts3Core(forms, pfx, shk, prof, pure, o2, cflags)
 }
 
-// Type-check declared annotations on the un-rewritten module before `-O2` transforms can simplify expressions away.
-func xaO2PrecheckTypes(mod any) any {
+// Type-check declared annotations on the un-rewritten module before `-O2` transforms can simplify expressions away,
+// reusing precomputed `mres-tbl` entries during fixparam inference.
+func xaO2PrecheckTypesWith(mod any, mresTbl any) any {
 	if (alTruthy(xaCmodNoTypecheckP(mod)) || alTruthy(xaTypTableEmptyP(xaCmodTyptbl(mod)))) {
 		return nil
 	} else {
-		return xaInferTypesMod(xaInferFixparams(mod))
+		return xaInferTypesModOpts(xaInferFixparamsWith(mod, mresTbl), true, nil)
 	}
+}
+
+// Type-check declared annotations on the un-rewritten module before `-O2` transforms can simplify expressions away.
+func xaO2PrecheckTypes(mod any) any {
+	return xaO2PrecheckTypesWith(mod, nil)
+}
+
+// Transfer precomputed fixparams and inferred types from `prety` onto an unchanged `-O2` module and attach `$f64` ABI.
+func xaO2ReusePrety(mod1t any, prety any) any {
+	v := alTail(alTail(alTail(mod1t)))
+	mod1f := xaCmodWithV(mod1t, alPut(v, 17, xaCmodXcmfixparams(prety)))
+	mod1ty := xaCmodSetTyptbl(mod1f, xaCmodTyptbl(prety))
+	return xaO2AttachF64abi(mod1ty)
 }
 
 // Core streaming compilation pipeline: scan, uniqueness/caps/shake, `-O2` transforms, type/fixnum inference, parallel codegen, and ELF finish.
@@ -3222,11 +3585,14 @@ func xaCompileStreamOpts3Core(forms any, pfx any, shk any, prof any, pure any, o
 	mod1u := xaCheckUniqueMod(xaCheckFnCapsMod(mod1, (shk == nil)))
 	mod1s := xaShakeMod(mod1u, shk)
 	mod1c := xaCheckCapsMod(func() any { if ((shk == nil) || (xaCmodCaps(mod1s) == nil)) { return mod1s }; return xaCheckFnCapsMod(mod1s, true) }())
-	_prety := func() any { if alTruthy(o2) { return xaO2PrecheckTypes(mod1c) }; return nil }()
-	mod1pre := func() any { if alTruthy(o2) { return xaO2PrecheckMod(mod1c) }; return mod1c }()
-	mod1t := func() any { if alTruthy(o2) { return xaCheckCapsMod(xaCheckFnCapsMod(xaO2TransformMod(mod1pre), true)) }; return mod1pre }()
-	mod1f := xaInferFixparams(mod1t)
-	mod1ty := xaInferTypesMod(mod1f)
+	mres0 := func() any { if alTruthy(o2) { return xaO2MresBuild(xaCmodXcmfunord(mod1c), xaCmodXcmfuns(mod1c), nil) }; return nil }()
+	prety := func() any { if alTruthy(o2) { return xaO2PrecheckTypesWith(mod1c, mres0) }; return nil }()
+	mod1pre := func() any { if alTruthy(o2) { return xaO2PrecheckModWith(mod1c, mres0) }; return mod1c }()
+	tr := func() any { if alTruthy(o2) { return xaO2TransformModMresOpts(mod1pre, mres0, (!(prety == nil))) }; return []any{mod1pre, true, nil} }()
+	mod1t := nth(0, tr)
+	rwchg := nth(1, tr)
+	mres1 := nth(2, tr)
+	mod1ty := func() any { if (alTruthy(o2) && (!(prety == nil)) && (rwchg == nil)) { return xaO2ReusePrety(mod1t, prety) }; return xaInferTypesModOpts(xaInferFixparamsWith(mod1t, mres1), (prety == nil), true) }()
 	inltbl := xaBuildInlineTblMod(mod1ty, o2)
 	mod1b := xaCmodUpd(mod1ty, _inline, inltbl)
 	sst0 := alHead(pfx)
@@ -6326,7 +6692,7 @@ func xaBuildUserIrForLean(forms any, o2 any) any {
 	mod1 := xaScanTopLoopPre(pforms, mod0)
 	mod1s := xaShakeMod(xaCheckUniqueMod(xaCheckFnCapsMod(mod1, nil)), nil)
 	_prety := func() any { if alTruthy(o2) { return xaO2PrecheckTypes(mod1s) }; return nil }()
-	mod1t := func() any { if alTruthy(o2) { return xaCheckFnCapsMod(xaO2TransformMod(mod1s), nil) }; return mod1s }()
+	mod1t := func() any { if alTruthy(o2) { return nth(0, xaO2TransformModMresOpts(mod1s, nil, (!(_prety == nil)))) }; return mod1s }()
 	mod1f := xaInferFixparams(mod1t)
 	mod1ty := xaInferTypesMod(mod1f)
 	inltbl := xaBuildInlineTblMod(mod1ty, o2)
@@ -6926,11 +7292,16 @@ func xaUmacMaxMgLoop(stk any, best any) any {
 		x := alHead(stk)
 		rem := alTail(stk)
 		if symbolp(x) {
-			s := stringDowncase(alStr(x))
-			n := alLen(s)
-			if ((n > 6) && alEqual(alSub(s, 0, 5), "__mg_")) {
-				v := xaUmacParseMgIdLoop(s, 5, n, 0)
-				return xaUmacMaxMgLoop(rem, func() any { if (v > best) { return v }; return best }())
+			raw := alStr(x)
+			n := alLen(raw)
+			if ((n > 6) && (alAt(raw, 0) == 95) && (alAt(raw, 1) == 95)) {
+				s := stringDowncase(raw)
+				if alEqual(alSub(s, 0, 5), "__mg_") {
+					v := xaUmacParseMgIdLoop(s, 5, n, 0)
+					return xaUmacMaxMgLoop(rem, func() any { if (v > best) { return v }; return best }())
+				} else {
+					return xaUmacMaxMgLoop(rem, best)
+				}
 			} else {
 				return xaUmacMaxMgLoop(rem, best)
 			}
@@ -6952,11 +7323,16 @@ func xaUmacMgUniqLoop(stk any, seen any, acc any) any {
 		x := alHead(stk)
 		rem := alTail(stk)
 		if symbolp(x) {
-			s := stringDowncase(alStr(x))
-			n := alLen(s)
-			v := func() any { if ((n > 6) && alEqual(alSub(s, 0, 5), "__mg_")) { return xaUmacParseMgIdLoop(s, 5, n, 0) }; return -1 }()
-			if ((v >= 0) && (xaAvlGet(s, seen) == nil)) {
-				return xaUmacMgUniqLoop(rem, xaAvlPut(s, true, seen), alCons(s, acc))
+			raw := alStr(x)
+			n := alLen(raw)
+			if ((n > 6) && (alAt(raw, 0) == 95) && (alAt(raw, 1) == 95)) {
+				s := stringDowncase(raw)
+				v := func() any { if alEqual(alSub(s, 0, 5), "__mg_") { return xaUmacParseMgIdLoop(s, 5, n, 0) }; return -1 }()
+				if ((v >= 0) && (xaSbHasP(s, seen) == nil)) {
+					return xaUmacMgUniqLoop(rem, xaAvlPut(s, true, seen), alCons(s, acc))
+				} else {
+					return xaUmacMgUniqLoop(rem, seen, acc)
+				}
 			} else {
 				return xaUmacMgUniqLoop(rem, seen, acc)
 			}
@@ -6987,10 +7363,15 @@ func xaUmacMgIdsLoop(stk any, acc any) any {
 		x := alHead(stk)
 		rem := alTail(stk)
 		if symbolp(x) {
-			s := stringDowncase(alStr(x))
-			n := alLen(s)
-			v := func() any { if ((n > 6) && alEqual(alSub(s, 0, 5), "__mg_")) { return xaUmacParseMgIdLoop(s, 5, n, 0) }; return -1 }()
-			return xaUmacMgIdsLoop(rem, func() any { if (v >= 0) { return alCons(s, acc) }; return acc }())
+			raw := alStr(x)
+			n := alLen(raw)
+			if ((n > 6) && (alAt(raw, 0) == 95) && (alAt(raw, 1) == 95)) {
+				s := stringDowncase(raw)
+				v := func() any { if alEqual(alSub(s, 0, 5), "__mg_") { return xaUmacParseMgIdLoop(s, 5, n, 0) }; return -1 }()
+				return xaUmacMgIdsLoop(rem, func() any { if (v >= 0) { return alCons(s, acc) }; return acc }())
+			} else {
+				return xaUmacMgIdsLoop(rem, acc)
+			}
 		} else if pairp(x) {
 			return xaUmacMgIdsLoop(alCons(alHead(x), alCons(alTail(x), rem)), acc)
 		} else if vecp(x) {
@@ -7730,7 +8111,7 @@ func xaUmacMentionsAny(stk any, rset any) any {
 		x := alHead(stk)
 		rem := alTail(stk)
 		if symbolp(x) {
-			if (!(xaAvlGet(stringDowncase(alStr(x)), rset) == nil)) {
+			if alTruthy(xaSbHasP(stringDowncase(alStr(x)), rset)) {
 				return true
 			} else {
 				return xaUmacMentionsAny(rem, rset)
@@ -8093,7 +8474,31 @@ func xaUmacIsPrunableCandP(f any, cmap any, dups any) any {
 	return ((!(nm == nil)) && (!(xaAvlGet(nm, cmap) == nil)) && (xaAvlGet(nm, dups) == nil))
 }
 
-// Seed liveness pruning with all symbols referenced anywhere outside prunable private macro helpers.
+// Collect only symbols present in `cmap` from an AST worklist without allocating a full-program symbol list.
+func xaUmacAllSymsInLoop(stk any, cmap any, out any) any {
+	if (stk == nil) {
+		return out
+	} else {
+		e := alHead(stk)
+		rem := alTail(stk)
+		if symbolp(e) {
+			s := stringDowncase(alStr(e))
+			if alTruthy(xaSbHasP(s, cmap)) {
+				return xaUmacAllSymsInLoop(rem, cmap, alCons(s, out))
+			} else {
+				return xaUmacAllSymsInLoop(rem, cmap, out)
+			}
+		} else if pairp(e) {
+			return xaUmacAllSymsInLoop(alCons(alHead(e), alCons(alTail(e), rem)), cmap, out)
+		} else if vecp(e) {
+			return xaUmacAllSymsInLoop(xaUmacPushVec(e, 0, alLen(e), rem), cmap, out)
+		} else {
+			return xaUmacAllSymsInLoop(rem, cmap, out)
+		}
+	}
+}
+
+// Seed liveness pruning with candidate symbols referenced anywhere outside prunable private macro helpers.
 func xaUmacCollectNoncandSyms(forms any, cmap any, dups any, acc any) any {
 	if (forms == nil) {
 		return acc
@@ -8102,7 +8507,7 @@ func xaUmacCollectNoncandSyms(forms any, cmap any, dups any, acc any) any {
 		if alTruthy(xaUmacIsPrunableCandP(f, cmap, dups)) {
 			return xaUmacCollectNoncandSyms(alTail(forms), cmap, dups, acc)
 		} else {
-			return xaUmacCollectNoncandSyms(alTail(forms), cmap, dups, xaUmacAllSymsLoop([]any{f}, acc))
+			return xaUmacCollectNoncandSyms(alTail(forms), cmap, dups, xaUmacAllSymsInLoop([]any{f}, cmap, acc))
 		}
 	}
 }
@@ -9746,8 +10151,58 @@ func xaXaoMacroPrelude(units any) any {
 	}
 }
 
-// Parse a list of unit source strings into S-expression lists for `xa-xao-macro-prelude-srcs`.
+// Validate that every entry in `srcs` is a string and count the list length before parallel parsing.
+func xaXaoCheckUnitSrcs(srcs any, n any) any {
+	if (srcs == nil) {
+		return n
+	} else if (pairp(srcs) == nil) {
+		panic("Malformed XAO unit source entry")
+	} else if (stringp(alHead(srcs)) == nil) {
+		panic("Malformed XAO unit source entry")
+	} else {
+		return xaXaoCheckUnitSrcs(alTail(srcs), alWrap((n + 1)))
+	}
+}
+
+// Worker parsing one XAO unit source string, returning sentinel `'__xa_deep_unit` when AST nesting exceeds safe IPC depth 200.
+func xaXaoParseUnitWorker(s any) any {
+	parsed := xaStdParseLisp(s)
+	if alTruthy(xaAstExceedsDepthP(parsed, 200)) {
+		return alSym("__xa_deep_unit")
+	} else {
+		return parsed
+	}
+}
+
+// Reconstruct parsed unit list from worker results, sequentially re-parsing any unit flagged `'__xa_deep_unit` on the main thread.
+func xaXaoVecToListRev(v any, srcv any, i any, acc any) any {
+	if (i < 0) {
+		return acc
+	} else {
+		it := alAt(v, i)
+		val := func() any { if alEq(it, alSym("__xa_deep_unit")) { return xaStdParseLisp(alAt(srcv, i)) }; return it }()
+		return xaXaoVecToListRev(v, srcv, alWrap((i - 1)), alCons(val, acc))
+	}
+}
+
+// Parse a list of unit source strings into S-expression lists for `xa-xao-macro-prelude-srcs`, using `pmap-vec` for >=4 units.
 func xaXaoParseUnitSrcs(srcs any, acc any) any {
+	if ((acc == nil) && pairp(srcs)) {
+		n := xaXaoCheckUnitSrcs(srcs, 0)
+		if (n >= 4) {
+			srcv := xaAirListToVec(srcs)
+			pv := pmapVec(xaXaoParseUnitWorker, srcv)
+			return xaXaoVecToListRev(pv, srcv, alWrap((alLen(pv) - 1)), nil)
+		} else {
+			return xaXaoParseUnitSrcsSeq(srcs, nil)
+		}
+	} else {
+		return xaXaoParseUnitSrcsSeq(srcs, acc)
+	}
+}
+
+// Sequential fallback parsing unit source strings into S-expression lists.
+func xaXaoParseUnitSrcsSeq(srcs any, acc any) any {
 	if (srcs == nil) {
 		return reverse(acc)
 	} else if (pairp(srcs) == nil) {
@@ -9757,7 +10212,7 @@ func xaXaoParseUnitSrcs(srcs any, acc any) any {
 		if (stringp(s) == nil) {
 			panic("Malformed XAO unit source entry")
 		} else {
-			return xaXaoParseUnitSrcs(alTail(srcs), alCons(xaStdParseLisp(s), acc))
+			return xaXaoParseUnitSrcsSeq(alTail(srcs), alCons(xaStdParseLisp(s), acc))
 		}
 	}
 }
@@ -10251,10 +10706,11 @@ func xaAirPrepCmodOpts(forms any, capsStr any, shk any, prof any, pure any, o2 a
 	mod1u := xaCheckUniqueMod(xaCheckFnCapsMod(mod1, (shk == nil)))
 	mod1s := xaAirShakeMod(mod1u, shk, stdRoots, hasUserStd)
 	mod1c := xaCheckCapsMod(func() any { if ((shk == nil) || (xaCmodCaps(mod1s) == nil)) { return mod1s }; return xaCheckFnCapsMod(mod1s, true) }())
-	_prety := func() any { if alTruthy(o2) { return xaO2PrecheckTypes(mod1c) }; return nil }()
-	mod1pre := func() any { if alTruthy(o2) { return xaO2PrecheckMod(mod1c) }; return mod1c }()
-	mod1t := func() any { if alTruthy(o2) { return xaCheckCapsMod(xaCheckFnCapsMod(xaO2TransformMod(mod1pre), true)) }; return mod1pre }()
-	return xaTraceCacheRetcounts(xaInferTypesMod(mod1t))
+	mres0 := func() any { if alTruthy(o2) { return xaO2MresBuild(xaCmodXcmfunord(mod1c), xaCmodXcmfuns(mod1c), nil) }; return nil }()
+	prety := func() any { if alTruthy(o2) { return xaO2PrecheckTypesWith(mod1c, mres0) }; return nil }()
+	mod1pre := func() any { if alTruthy(o2) { return xaO2PrecheckModWith(mod1c, mres0) }; return mod1c }()
+	mod1t := func() any { if alTruthy(o2) { return nth(0, xaO2TransformModMresOpts(mod1pre, mres0, (!(prety == nil)))) }; return mod1pre }()
+	return xaTraceCacheRetcounts(xaInferTypesModOpts(mod1t, (prety == nil), true))
 }
 
 // Standard AIR frontend preparation wrapper with stdlib hooks enabled.
@@ -11629,7 +12085,9 @@ func xaAirM4bRtDataScalars(acc any) any {
 	__th_58 := xaRtDataQ("m4b_opt_gcstats", 0, __th_57)
 	__th_59 := xaRtDataQ("m4b_opt_raw", 0, __th_58)
 	__th_60 := xaRtDataQ("rt_has_avx2_fma", 0, __th_59)
-	return xaRtDataQ("rt_has_sha_ni", 0, __th_60)
+	__th_61 := xaRtDataQ("rt_has_sha_ni", 0, __th_60)
+	__th_62 := xaRtDataQ("rt_nur_rsv_base", 0, __th_61)
+	return xaRtDataQ("rt_nur_rsv_end", 0, __th_62)
 }
 
 // Emit CLI flag C-strings and tagged runtime error/bench/GC-stats messages for M4b.
@@ -11726,7 +12184,7 @@ func xaAirM4bCollectDataLbls(xs any, tbl any) any {
 
 // Assemble the complete M4b runtime `.data` section: GC root ranges, hash buckets, scalars, strings, builtin closures, and JIT symtab.
 func xaAirM4bRtDataOpts(bcloRefs any, jitSyms any) any {
-	__th_1 := xaAsm(nil, align8(), label("rt_static_roots_start"), label("rt_val_t"), quadData(7), label("rt_val_empty_str"), quadData(7), label("rt_user_cli_list"), quadData(7), label("rt_cli_call_args"), quadData(7), label("rt_static_roots_end"), label("rt_str_empty"), quadData(6160), quadData(0), quadData(0), label("m4b_bench_ts0"), zeroBytes(16), label("m4b_bench_ts1"), zeroBytes(16), label("rt_sym_buckets"), zeroBytes(32768), label("rt_actor_buckets"), zeroBytes(8192), label("rt_pool_l0_inline_job"), zeroBytes(2112), label("rt_pool_l1_inline_job"), zeroBytes(320), label("rt_peer_buckets"), zeroBytes(2048), label("rt_conn_pend"), zeroBytes(2048), label("rt_hs_slots"), zeroBytes(256), label("rt_unix_fd_tab"), zeroBytes(32768), label("rt_proc_tab"), zeroBytes(2048), align8(), label("m4b_shani_shuf"), xaRtActEmitU32sOnto([]any{66051, 67438087, 134810123, 202182159}), label("m4b_shani_k32"), xaRtActEmitU32sOnto(xaRtActShaKList()), align8())
+	__th_1 := xaAsm(nil, align8(), label("rt_static_roots_start"), label("rt_val_t"), quadData(7), label("rt_val_empty_str"), quadData(7), label("rt_user_cli_list"), quadData(7), label("rt_cli_call_args"), quadData(7), label("rt_static_roots_end"), label("rt_str_empty"), quadData(6160), quadData(0), quadData(0), label("m4b_bench_ts0"), zeroBytes(16), label("m4b_bench_ts1"), zeroBytes(16), label("rt_sym_buckets"), zeroBytes(8), label("rt_actor_buckets"), zeroBytes(8192), label("rt_pool_l0_inline_job"), zeroBytes(2112), label("rt_pool_l1_inline_job"), zeroBytes(320), label("rt_peer_buckets"), zeroBytes(2048), label("rt_conn_pend"), zeroBytes(2048), label("rt_hs_slots"), zeroBytes(256), label("rt_unix_fd_tab"), zeroBytes(32768), label("rt_proc_tab"), zeroBytes(2048), align8(), label("m4b_shani_shuf"), xaRtActEmitU32sOnto([]any{66051, 67438087, 134810123, 202182159}), label("m4b_shani_k32"), xaRtActEmitU32sOnto(xaRtActShaKList()), align8())
 	__th_2 := xaAirM4bRtDataScalars(__th_1)
 	__th_3 := xaAirM4bRtDataCstrs(__th_2)
 	__th_4 := xaAirM4bDataBclos(bcloRefs, xaAirRtBcloTable(), __th_3)
@@ -11741,7 +12199,7 @@ func xaAirM4bRtData(bcloRefs any) any {
 
 // Emit the M4b `_start` entry: pre-scan GC/worker flags, mmap TC+nursery, detect CPU features, run init, dispatch `xa-cli-main` or `--call`.
 func xaAirM4bTrampStartIr(acc any) any {
-	return xaAsm(acc, label("_start"), movRm(7, 4, 0), leaRm(6, 4, 8), movRipr("rt_cli_argc", 7), movRipr("rt_cli_argv", 6), movRr(2, 7), addRi(2, 1), shlRi(2, 3), addRr(2, 6), movRipr("rt_cli_envp", 2), andRi(4, -16), movRi(15, 1), label(".Lm4b_pre_lp"), movRrip(8, "rt_cli_argc"), cmpRr(15, 8), jcc("ge", ".Lm4b_pre_dn"), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 15), cmpRi(7, 0), jcc("e", ".Lm4b_pre_dn"), leaRip(6, "m4b_fl_dashdash"), call("m4b_cstr_eq"), cmpRi(0, 0), jcc("ne", ".Lm4b_pre_dn"), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 15), leaRip(6, "m4b_fl_sbworker"), call("m4b_cstr_eq"), cmpRi(0, 0), jcc("e", ".Lm4b_pre_gc"), movRi(0, 1), movRipr("rt_opt_sbworker", 0), jmp(".Lm4b_pre_nx"), label(".Lm4b_pre_gc"), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 15), leaRip(6, "m4b_fl_gcsize"), call("m4b_cstr_eq"), cmpRi(0, 0), jcc("ne", ".Lm4b_pre_gcsz"), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 15), leaRip(6, "m4b_fl_gcthresh"), call("m4b_cstr_eq"), cmpRi(0, 0), jcc("ne", ".Lm4b_pre_gcsz"), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 15), leaRip(6, "m4b_fl_gcs"), call("m4b_cstr_eq"), cmpRi(0, 0), jcc("e", ".Lm4b_pre_nx"), label(".Lm4b_pre_gcsz"), addRi(15, 1), movRrip(8, "rt_cli_argc"), cmpRr(15, 8), jcc("ge", ".Lm4b_pre_dn"), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 15), cmpRi(7, 0), jcc("e", ".Lm4b_pre_dn"), movRi(0, 0), movRi(1, 0), label(".Lm4b_num_lp"), movzxRx8(2, 7, 1), cmpRi(2, 0), jcc("e", ".Lm4b_num_dn"), subRi(2, 48), cmpRi(2, 0), jcc("l", ".Lm4b_pre_nx"), cmpRi(2, 9), jcc("g", ".Lm4b_pre_nx"), imulRri(0, 0, 10), addRr(0, 2), cmpRi(0, 1073741824), jcc("le", ".Lm4b_num_nx"), movRi(0, 1073741824), label(".Lm4b_num_nx"), addRi(1, 1), jmp(".Lm4b_num_lp"), label(".Lm4b_num_dn"), cmpRi(1, 0), jcc("e", ".Lm4b_pre_nx"), cmpRi(0, 65536), jcc("ae", ".Lm4b_num_ok"), movRi(0, 65536), label(".Lm4b_num_ok"), addRi(0, 4095), andRi(0, -4096), movRipr("rt_semi_size", 0), label(".Lm4b_pre_nx"), addRi(15, 1), jmp(".Lm4b_pre_lp"), label(".Lm4b_pre_dn"), movRi(7, 0), movRi(6, 131072), movRi(2, 3), movRi(10, 34), movRi(8, -1), movRi(9, 0), movRi(0, 9), syscall(), cmpRi(0, 0), jcc("le", ".Lm4b_oom"), movRr(14, 0), movRi(7, 4097), movRr(6, 14), movRi(0, 158), syscall(), cmpRi(0, 0), jcc("l", ".Lm4b_oom"), movGsr(0, 14), movRi(11, 7), movGsr(65480, 11), movRrip(3, "rt_semi_size"), movRi(7, 0), movRr(6, 3), movRi(2, 3), movRi(10, 34), movRi(8, -1), movRi(9, 0), movRi(0, 9), syscall(), cmpRi(0, 0), jcc("le", ".Lm4b_oom"), movRr(2, 0), addRr(2, 3), movGsr(16, 0), movGsr(24, 2), movGsr(32, 3), movRr(12, 0), movRr(13, 2), movRr(0, 4), subRi(0, 6291456), movGsr(504, 0), leaRip(0, "rt_str_empty"), addRi(0, 2), movRipr("rt_val_empty_str", 0), movRi(5, 0), movRi(3, 7), movRi(14, 7), movRi(15, 7), call("rt_sigaction_ign_pipe"), call("rt_init_main_stk"), call("m4b_detect_cpu_features"), leaRip(7, "m4b_str_t_raw"), movRi(6, 1), call("rt_intern_buf"), movRipr("rt_val_t", 0), call("m4b_parse_cli_dashdash"), call("xa_init_program"), call("rt_freeze_const_globals"), movRrip(0, "rt_opt_sbworker"), cmpRi(0, 0), jcc("e", ".Lm4b_chk_climain"), jmp("rt_sandbox_worker_main"), label(".Lm4b_chk_climain"), leaRip(7, "xa_exports_table"), leaRip(6, "m4b_cstr_xa_cli_main"), call("rt_find_export"), cmpRi(0, 0), jcc("e", ".Lm4b_nocli"), movRr(7, 0), movRi(6, 0), movRr(2, 4), call("rt_call_clo"), movRr(14, 0), movRrip(0, "m4b_opt_gcstats"), cmpRi(0, 0), jcc("e", ".Lm4b_climain_exit"), call("m4b_print_gc_stats"), label(".Lm4b_climain_exit"), movRi(7, 0), testRi(14, 7), jcc("ne", ".Lm4b_do_exit"), movRr(7, 14), sarRi(7, 3), jmp(".Lm4b_do_exit"), label(".Lm4b_nocli"), call("m4b_run_cli_call"), movRrip(0, "m4b_opt_gcstats"), cmpRi(0, 0), jcc("e", ".Lm4b_exit0"), call("m4b_print_gc_stats"), label(".Lm4b_exit0"), movRi(7, 0), label(".Lm4b_do_exit"), movRi(0, 231), syscall(), label(".Lm4b_oom"), movRi(7, 1), movRi(0, 231), syscall())
+	return xaAsm(acc, label("_start"), movRm(7, 4, 0), leaRm(6, 4, 8), movRipr("rt_cli_argc", 7), movRipr("rt_cli_argv", 6), movRr(2, 7), addRi(2, 1), shlRi(2, 3), addRr(2, 6), movRipr("rt_cli_envp", 2), andRi(4, -16), movRi(15, 1), label(".Lm4b_pre_lp"), movRrip(8, "rt_cli_argc"), cmpRr(15, 8), jcc("ge", ".Lm4b_pre_dn"), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 15), cmpRi(7, 0), jcc("e", ".Lm4b_pre_dn"), leaRip(6, "m4b_fl_dashdash"), call("m4b_cstr_eq"), cmpRi(0, 0), jcc("ne", ".Lm4b_pre_dn"), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 15), leaRip(6, "m4b_fl_sbworker"), call("m4b_cstr_eq"), cmpRi(0, 0), jcc("e", ".Lm4b_pre_gc"), movRi(0, 1), movRipr("rt_opt_sbworker", 0), jmp(".Lm4b_pre_nx"), label(".Lm4b_pre_gc"), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 15), leaRip(6, "m4b_fl_gcsize"), call("m4b_cstr_eq"), cmpRi(0, 0), jcc("ne", ".Lm4b_pre_gcsz"), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 15), leaRip(6, "m4b_fl_gcthresh"), call("m4b_cstr_eq"), cmpRi(0, 0), jcc("ne", ".Lm4b_pre_gcsz"), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 15), leaRip(6, "m4b_fl_gcs"), call("m4b_cstr_eq"), cmpRi(0, 0), jcc("e", ".Lm4b_pre_nx"), label(".Lm4b_pre_gcsz"), addRi(15, 1), movRrip(8, "rt_cli_argc"), cmpRr(15, 8), jcc("ge", ".Lm4b_pre_dn"), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 15), cmpRi(7, 0), jcc("e", ".Lm4b_pre_dn"), movRi(0, 0), movRi(1, 0), label(".Lm4b_num_lp"), movzxRx8(2, 7, 1), cmpRi(2, 0), jcc("e", ".Lm4b_num_dn"), subRi(2, 48), cmpRi(2, 0), jcc("l", ".Lm4b_pre_nx"), cmpRi(2, 9), jcc("g", ".Lm4b_pre_nx"), imulRri(0, 0, 10), addRr(0, 2), cmpRi(0, 1073741824), jcc("le", ".Lm4b_num_nx"), movRi(0, 1073741824), label(".Lm4b_num_nx"), addRi(1, 1), jmp(".Lm4b_num_lp"), label(".Lm4b_num_dn"), cmpRi(1, 0), jcc("e", ".Lm4b_pre_nx"), cmpRi(0, 65536), jcc("ae", ".Lm4b_num_ok"), movRi(0, 65536), label(".Lm4b_num_ok"), addRi(0, 4095), andRi(0, -4096), movRipr("rt_semi_size", 0), label(".Lm4b_pre_nx"), addRi(15, 1), jmp(".Lm4b_pre_lp"), label(".Lm4b_pre_dn"), movRi(7, 0), movRi(6, 131072), movRi(2, 3), movRi(10, 34), movRi(8, -1), movRi(9, 0), movRi(0, 9), syscall(), cmpRi(0, 0), jcc("le", ".Lm4b_oom"), movRr(14, 0), movRi(7, 4097), movRr(6, 14), movRi(0, 158), syscall(), cmpRi(0, 0), jcc("l", ".Lm4b_oom"), movGsr(0, 14), movRi(11, 7), movGsr(65480, 11), movRrip(3, "rt_semi_size"), movRr(7, 3), call("rt_w1s_init_heap"), cmpRi(0, 0), jcc("le", ".Lm4b_oom"), movRr(2, 0), addRr(2, 3), movGsr(16, 0), movGsr(24, 2), movGsr(32, 3), movRr(12, 0), movRr(13, 2), movRr(0, 4), subRi(0, 6291456), movGsr(504, 0), leaRip(0, "rt_str_empty"), addRi(0, 2), movRipr("rt_val_empty_str", 0), movRi(5, 0), movRi(3, 7), movRi(14, 7), movRi(15, 7), call("rt_sigaction_ign_pipe"), call("rt_init_main_stk"), call("m4b_detect_cpu_features"), leaRip(7, "m4b_str_t_raw"), movRi(6, 1), call("rt_intern_buf"), movRipr("rt_val_t", 0), call("m4b_parse_cli_dashdash"), call("xa_init_program"), call("rt_freeze_const_globals"), movRrip(0, "rt_opt_sbworker"), cmpRi(0, 0), jcc("e", ".Lm4b_chk_climain"), jmp("rt_sandbox_worker_main"), label(".Lm4b_chk_climain"), leaRip(7, "xa_exports_table"), leaRip(6, "m4b_cstr_xa_cli_main"), call("rt_find_export"), cmpRi(0, 0), jcc("e", ".Lm4b_nocli"), movRr(7, 0), movRi(6, 0), movRr(2, 4), call("rt_call_clo"), movRr(14, 0), movRrip(0, "m4b_opt_gcstats"), cmpRi(0, 0), jcc("e", ".Lm4b_climain_exit"), call("m4b_print_gc_stats"), label(".Lm4b_climain_exit"), movRi(7, 0), testRi(14, 7), jcc("ne", ".Lm4b_do_exit"), movRr(7, 14), sarRi(7, 3), jmp(".Lm4b_do_exit"), label(".Lm4b_nocli"), call("m4b_run_cli_call"), movRrip(0, "m4b_opt_gcstats"), cmpRi(0, 0), jcc("e", ".Lm4b_exit0"), call("m4b_print_gc_stats"), label(".Lm4b_exit0"), movRi(7, 0), label(".Lm4b_do_exit"), movRi(0, 231), syscall(), label(".Lm4b_oom"), movRi(7, 1), movRi(0, 231), syscall())
 }
 
 // Emit M4b low-level startup/CLI helpers (`m4b_detect_cpu_features`, `m4b_cstr_eq/len`, `m4b_write_u64`, `m4b_print_gc_stats`, `--` parser).
@@ -11751,7 +12209,7 @@ func xaAirM4bTrampCliHelpersIr(acc any) any {
 
 // Emit `m4b_run_cli_call` parsing `--call`, `--arg`, `--int-arg`, `--args`, `--file-arg`, `--jit-aln`, `--bench`, `--out*`, and invoking exports.
 func xaAirM4bTrampCliCallIr(acc any) any {
-	return xaAsm(acc, label("m4b_run_cli_call"), push(5), movRr(5, 4), pushI(3), pushI(7), pushI(7), pushI(7), subRi(4, 48), movRi(0, 1), movMr(5, -40, 0), label(".Lm4b_cf_lp"), movRm(1, 5, -40), movRrip(8, "rt_cli_argc"), cmpRr(1, 8), jcc("ge", ".Lm4b_cf_dn"), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 1), leaRip(6, "m4b_fl_dashdash"), call("m4b_cstr_eq"), cmpRi(0, 0), jcc("ne", ".Lm4b_cf_dn"), movRm(1, 5, -40), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 1), leaRip(6, "m4b_fl_call"), call("m4b_cstr_eq"), cmpRi(0, 0), jcc("e", ".Lm4b_cf_arg"), movRm(1, 5, -40), addRi(1, 1), movRrip(8, "rt_cli_argc"), cmpRr(1, 8), jcc("ge", ".Lm4b_cf_bad"), movMr(5, -40, 1), movRrip(9, "rt_cli_argv"), movRx64(0, 9, 1), movRipr("m4b_opt_call_cstr", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_arg"), movRm(1, 5, -40), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 1), leaRip(6, "m4b_fl_arg"), call("m4b_cstr_eq"), cmpRi(0, 0), jcc("e", ".Lm4b_cf_intarg"), movRm(1, 5, -40), addRi(1, 1), movRrip(8, "rt_cli_argc"), cmpRr(1, 8), jcc("ge", ".Lm4b_cf_bad"), movMr(5, -40, 1), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 1), call("rt_w1s_str_from_cstr"), movRr(7, 0), movRm(6, 5, -16), call("rt_b_cons"), movMr(5, -16, 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_intarg"), movRm(1, 5, -40), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 1), leaRip(6, "m4b_fl_intarg"), call("m4b_cstr_eq"), cmpRi(0, 0), jcc("e", ".Lm4b_cf_args"), movRm(1, 5, -40), addRi(1, 1), movRrip(8, "rt_cli_argc"), cmpRr(1, 8), jcc("ge", ".Lm4b_cf_bad"), movMr(5, -40, 1), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 1), movMr(5, -48, 7), call("m4b_cstr_len"), movRm(7, 5, -48), movRr(6, 0), call("rt_cstr_to_num"), movRr(7, 0), movRm(6, 5, -16), call("rt_b_cons"), movMr(5, -16, 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_args"), movRm(1, 5, -40), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 1), leaRip(6, "m4b_fl_args"), call("m4b_cstr_eq"), cmpRi(0, 0), jcc("e", ".Lm4b_cf_bench"), movRm(1, 5, -40), addRi(1, 1), movRrip(8, "rt_cli_argc"), cmpRr(1, 8), jcc("ge", ".Lm4b_cf_bad"), movMr(5, -40, 1), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 1), call("rt_w1s_str_from_cstr"), movRr(7, 0), call("rt_b_parse_lisp"), movRr(7, 0), call("rt_b_car"), movMr(5, -24, 0), label(".Lm4b_cfa_lp"), movRm(0, 5, -24), movRr(1, 0), andRi(1, 7), cmpRi(1, 1), jcc("ne", ".Lm4b_cf_nx"), movRm(7, 0, 7), movRm(2, 0, 15), movMr(5, -24, 2), movRm(6, 5, -16), call("rt_b_cons"), movMr(5, -16, 0), jmp(".Lm4b_cfa_lp"), label(".Lm4b_cf_bench"), movRm(1, 5, -40), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 1), leaRip(6, "m4b_fl_bench"), call("m4b_cstr_eq"), cmpRi(0, 0), jcc("e", ".Lm4b_cf_gcs"), movRm(1, 5, -40), addRi(1, 1), movRrip(8, "rt_cli_argc"), cmpRr(1, 8), jcc("ge", ".Lm4b_cf_bad"), movMr(5, -40, 1), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 1), movRi(0, 0), movRi(1, 0), label(".Lm4b_bn_lp"), movzxRx8(2, 7, 1), cmpRi(2, 0), jcc("e", ".Lm4b_bn_dn"), subRi(2, 48), cmpRi(2, 0), jcc("l", ".Lm4b_cf_bad"), cmpRi(2, 9), jcc("g", ".Lm4b_cf_bad"), imulRri(0, 0, 10), addRr(0, 2), addRi(1, 1), cmpRi(1, 12), jcc("g", ".Lm4b_cf_bad"), jmp(".Lm4b_bn_lp"), label(".Lm4b_bn_dn"), cmpRi(1, 0), jcc("e", ".Lm4b_cf_bad"), movRipr("m4b_opt_bench", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_gcs"), movRm(1, 5, -40), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 1), leaRip(6, "m4b_fl_gcstats"), call("m4b_cstr_eq"), cmpRi(0, 0), jcc("e", ".Lm4b_cf_raw"), movRi(0, 1), movRipr("m4b_opt_gcstats", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_raw"), movRm(1, 5, -40), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 1), leaRip(6, "m4b_fl_raw"), call("m4b_cstr_eq"), cmpRi(0, 0), jcc("e", ".Lm4b_cf_skipgc"), movRi(0, 1), movRipr("m4b_opt_raw", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_skipgc"), movRm(1, 5, -40), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 1), leaRip(6, "m4b_fl_filearg"), call("m4b_cstr_eq"), cmpRi(0, 0), jcc("e", ".Lm4b_cf_alnfilearg"), movRm(1, 5, -40), addRi(1, 1), movRrip(8, "rt_cli_argc"), cmpRr(1, 8), jcc("ge", ".Lm4b_cf_bad"), movMr(5, -40, 1), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 1), call("rt_cli_file_arg"), movRr(7, 0), movRm(6, 5, -16), call("rt_b_cons"), movMr(5, -16, 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_alnfilearg"), movRm(1, 5, -40), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 1), leaRip(6, "m4b_fl_alnfilearg"), call("m4b_cstr_eq"), cmpRi(0, 0), jcc("e", ".Lm4b_cf_out"), movRm(1, 5, -40), addRi(1, 1), movRrip(8, "rt_cli_argc"), cmpRr(1, 8), jcc("ge", ".Lm4b_cf_bad"), movMr(5, -40, 1), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 1), call("rt_cli_aln_file_arg"), movRr(7, 0), movRm(6, 5, -16), call("rt_b_cons"), movMr(5, -16, 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_out"), movRm(1, 5, -40), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 1), leaRip(6, "m4b_fl_out"), call("m4b_cstr_eq"), cmpRi(0, 0), jcc("e", ".Lm4b_cf_outelf"), movRm(1, 5, -40), addRi(1, 1), movRrip(8, "rt_cli_argc"), cmpRr(1, 8), jcc("ge", ".Lm4b_cf_bad"), movMr(5, -40, 1), movRrip(9, "rt_cli_argv"), movRx64(0, 9, 1), movRipr("m4b_opt_out_cstr", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_outelf"), movRm(1, 5, -40), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 1), leaRip(6, "m4b_fl_outelf"), call("m4b_cstr_eq"), cmpRi(0, 0), jcc("e", ".Lm4b_cf_outelfhex"), movRm(1, 5, -40), addRi(1, 1), movRrip(8, "rt_cli_argc"), cmpRr(1, 8), jcc("ge", ".Lm4b_cf_bad"), movMr(5, -40, 1), movRrip(9, "rt_cli_argv"), movRx64(0, 9, 1), movRipr("m4b_opt_outelf_cstr", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_outelfhex"), movRm(1, 5, -40), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 1), leaRip(6, "m4b_fl_outelfhex"), call("m4b_cstr_eq"), cmpRi(0, 0), jcc("e", ".Lm4b_cf_jitaln"), movRm(1, 5, -40), addRi(1, 1), movRrip(8, "rt_cli_argc"), cmpRr(1, 8), jcc("ge", ".Lm4b_cf_bad"), movMr(5, -40, 1), movRrip(9, "rt_cli_argv"), movRx64(0, 9, 1), movRipr("m4b_opt_outelfhex_cstr", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_jitaln"), movRm(1, 5, -40), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 1), leaRip(6, "m4b_fl_jitaln"), call("m4b_cstr_eq"), cmpRi(0, 0), jcc("e", ".Lm4b_cf_skgc2"), movRm(1, 5, -40), addRi(1, 1), movRrip(8, "rt_cli_argc"), cmpRr(1, 8), jcc("ge", ".Lm4b_cf_bad"), movMr(5, -40, 1), movRrip(9, "rt_cli_argv"), movRx64(0, 9, 1), movRipr("m4b_opt_jit_cstr", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_skgc2"), movRm(1, 5, -40), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 1), leaRip(6, "m4b_fl_gcsize"), call("m4b_cstr_eq"), cmpRi(0, 0), jcc("ne", ".Lm4b_cf_sk1"), movRm(1, 5, -40), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 1), leaRip(6, "m4b_fl_gcthresh"), call("m4b_cstr_eq"), cmpRi(0, 0), jcc("ne", ".Lm4b_cf_sk1"), movRm(1, 5, -40), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 1), leaRip(6, "m4b_fl_gcs"), call("m4b_cstr_eq"), cmpRi(0, 0), jcc("e", ".Lm4b_cf_nx"), label(".Lm4b_cf_sk1"), movRm(1, 5, -40), addRi(1, 1), movRrip(8, "rt_cli_argc"), cmpRr(1, 8), jcc("ge", ".Lm4b_cf_bad"), movMr(5, -40, 1), label(".Lm4b_cf_nx"), movRm(1, 5, -40), addRi(1, 1), movMr(5, -40, 1), jmp(".Lm4b_cf_lp"), label(".Lm4b_cf_dn"), movRm(7, 5, -16), call("rt_b_reverse"), movRipr("rt_cli_call_args", 0), movRrip(7, "m4b_opt_jit_cstr"), cmpRi(7, 0), jcc("e", ".Lm4b_rc_nojit"), call("rt_cli_aln_file_arg"), movRr(7, 0), movRrip(6, "m4b_opt_call_cstr"), movRrip(2, "rt_cli_call_args"), call("rt_w2s_jit_cli_exec"), movMr(5, -32, 0), movRrip(6, "m4b_opt_call_cstr"), cmpRi(6, 0), jcc("e", ".Lm4b_rc_ret"), jmp(".Lm4b_rc_out"), label(".Lm4b_rc_nojit"), movRrip(6, "m4b_opt_call_cstr"), cmpRi(6, 0), jcc("e", ".Lm4b_rc_ret"), leaRip(7, "xa_exports_table"), call("rt_find_export"), cmpRi(0, 0), jcc("ne", ".Lm4b_rc_found"), leaRip(7, "m4b_msg_bad_call"), addRi(7, 2), jmp("rt_fatal_str"), label(".Lm4b_rc_found"), movMr(5, -64, 0), movRrip(1, "m4b_opt_bench"), cmpRi(1, 0), jcc("g", ".Lm4b_rc_hi"), movRi(1, 1), label(".Lm4b_rc_hi"), movMr(5, -48, 1), movMr(5, -56, 1), movRrip(0, "m4b_opt_bench"), cmpRi(0, 0), jcc("le", ".Lm4b_rc_blp"), movRi(0, 228), movRi(7, 1), leaRip(6, "m4b_bench_ts0"), syscall(), label(".Lm4b_rc_blp"), movRm(7, 5, -64), movRrip(6, "rt_cli_call_args"), call("rt_apply_list"), movMr(5, -32, 0), movRm(1, 5, -56), subRi(1, 1), movMr(5, -56, 1), cmpRi(1, 0), jcc("g", ".Lm4b_rc_blp"), movRrip(0, "m4b_opt_bench"), cmpRi(0, 0), jcc("le", ".Lm4b_rc_out"), movRi(0, 228), movRi(7, 1), leaRip(6, "m4b_bench_ts1"), syscall(), movRrip(0, "m4b_bench_ts1"), movRrip(1, "m4b_bench_ts0"), subRr(0, 1), movRi(2, 1000000000), imulRr(0, 2), leaRip(8, "m4b_bench_ts1"), movRm(1, 8, 8), addRr(0, 1), leaRip(8, "m4b_bench_ts0"), movRm(1, 8, 8), subRr(0, 1), movRm(1, 5, -48), movRi(2, 1000), imulRr(1, 2), movRi(2, 0), divR(1), movRi(1, 1000), movRi(2, 0), divR(1), movMr(5, -72, 0), movMr(5, -80, 2), movRi(7, 2), leaRip(6, "m4b_msg_bench_pfx"), addRi(6, 2), call("rt_write_cstr"), movRm(6, 5, -72), movRi(7, 2), call("m4b_write_u64"), movRi(7, 2), leaRip(6, "m4b_msg_dot"), addRi(6, 2), call("rt_write_cstr"), movRm(6, 5, -80), movRi(7, 2), call("m4b_write_u64"), movRi(7, 2), leaRip(6, "m4b_msg_nl"), addRi(6, 2), call("rt_write_cstr"), label(".Lm4b_rc_out"), movRm(7, 5, -32), movRrip(6, "m4b_opt_raw"), movRrip(2, "m4b_opt_out_cstr"), movRrip(1, "m4b_opt_outelf_cstr"), movRrip(8, "m4b_opt_outelfhex_cstr"), call("rt_cli_emit_result"), call("rt_w2s_jit_cli_cleanup"), label(".Lm4b_rc_ret"), movRr(4, 5), pop(5), ret(), label(".Lm4b_cf_bad"), movRi(7, 2), leaRip(6, "m4b_msg_bad_cli"), addRi(6, 2), call("rt_write_cstr"), movRi(7, 2), movRi(0, 231), syscall())
+	return xaAsm(acc, label("m4b_run_cli_call"), push(5), movRr(5, 4), pushI(3), pushI(7), pushI(7), pushI(7), subRi(4, 48), movRi(0, 1), movMr(5, -40, 0), label(".Lm4b_cf_lp"), movRm(1, 5, -40), movRrip(8, "rt_cli_argc"), cmpRr(1, 8), jcc("ge", ".Lm4b_cf_dn"), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 1), leaRip(6, "m4b_fl_dashdash"), call("m4b_cstr_eq"), cmpRi(0, 0), jcc("ne", ".Lm4b_cf_dn"), movRm(1, 5, -40), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 1), leaRip(6, "m4b_fl_call"), call("m4b_cstr_eq"), cmpRi(0, 0), jcc("e", ".Lm4b_cf_arg"), movRm(1, 5, -40), addRi(1, 1), movRrip(8, "rt_cli_argc"), cmpRr(1, 8), jcc("ge", ".Lm4b_cf_bad"), movMr(5, -40, 1), movRrip(9, "rt_cli_argv"), movRx64(0, 9, 1), movRipr("m4b_opt_call_cstr", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_arg"), movRm(1, 5, -40), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 1), leaRip(6, "m4b_fl_arg"), call("m4b_cstr_eq"), cmpRi(0, 0), jcc("e", ".Lm4b_cf_intarg"), movRm(1, 5, -40), addRi(1, 1), movRrip(8, "rt_cli_argc"), cmpRr(1, 8), jcc("ge", ".Lm4b_cf_bad"), movMr(5, -40, 1), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 1), call("rt_w1s_str_from_cstr"), movRr(7, 0), movRm(6, 5, -16), call("rt_b_cons"), movMr(5, -16, 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_intarg"), movRm(1, 5, -40), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 1), leaRip(6, "m4b_fl_intarg"), call("m4b_cstr_eq"), cmpRi(0, 0), jcc("e", ".Lm4b_cf_args"), movRm(1, 5, -40), addRi(1, 1), movRrip(8, "rt_cli_argc"), cmpRr(1, 8), jcc("ge", ".Lm4b_cf_bad"), movMr(5, -40, 1), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 1), movMr(5, -48, 7), call("m4b_cstr_len"), movRm(7, 5, -48), movRr(6, 0), call("rt_cstr_to_num"), movRr(7, 0), movRm(6, 5, -16), call("rt_b_cons"), movMr(5, -16, 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_args"), movRm(1, 5, -40), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 1), leaRip(6, "m4b_fl_args"), call("m4b_cstr_eq"), cmpRi(0, 0), jcc("e", ".Lm4b_cf_bench"), movRm(1, 5, -40), addRi(1, 1), movRrip(8, "rt_cli_argc"), cmpRr(1, 8), jcc("ge", ".Lm4b_cf_bad"), movMr(5, -40, 1), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 1), call("rt_w1s_str_from_cstr"), movRr(7, 0), call("rt_b_parse_lisp"), movRr(7, 0), call("rt_cli_args_list"), movMr(5, -24, 0), label(".Lm4b_cfa_lp"), movRm(0, 5, -24), movRr(1, 0), andRi(1, 7), cmpRi(1, 1), jcc("ne", ".Lm4b_cf_nx"), movRm(7, 0, 7), movRm(2, 0, 15), movMr(5, -24, 2), movRm(6, 5, -16), call("rt_b_cons"), movMr(5, -16, 0), jmp(".Lm4b_cfa_lp"), label(".Lm4b_cf_bench"), movRm(1, 5, -40), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 1), leaRip(6, "m4b_fl_bench"), call("m4b_cstr_eq"), cmpRi(0, 0), jcc("e", ".Lm4b_cf_gcs"), movRm(1, 5, -40), addRi(1, 1), movRrip(8, "rt_cli_argc"), cmpRr(1, 8), jcc("ge", ".Lm4b_cf_bad"), movMr(5, -40, 1), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 1), movRi(0, 0), movRi(1, 0), label(".Lm4b_bn_lp"), movzxRx8(2, 7, 1), cmpRi(2, 0), jcc("e", ".Lm4b_bn_dn"), subRi(2, 48), cmpRi(2, 0), jcc("l", ".Lm4b_cf_bad"), cmpRi(2, 9), jcc("g", ".Lm4b_cf_bad"), imulRri(0, 0, 10), addRr(0, 2), addRi(1, 1), cmpRi(1, 12), jcc("g", ".Lm4b_cf_bad"), jmp(".Lm4b_bn_lp"), label(".Lm4b_bn_dn"), cmpRi(1, 0), jcc("e", ".Lm4b_cf_bad"), movRipr("m4b_opt_bench", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_gcs"), movRm(1, 5, -40), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 1), leaRip(6, "m4b_fl_gcstats"), call("m4b_cstr_eq"), cmpRi(0, 0), jcc("e", ".Lm4b_cf_raw"), movRi(0, 1), movRipr("m4b_opt_gcstats", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_raw"), movRm(1, 5, -40), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 1), leaRip(6, "m4b_fl_raw"), call("m4b_cstr_eq"), cmpRi(0, 0), jcc("e", ".Lm4b_cf_skipgc"), movRi(0, 1), movRipr("m4b_opt_raw", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_skipgc"), movRm(1, 5, -40), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 1), leaRip(6, "m4b_fl_filearg"), call("m4b_cstr_eq"), cmpRi(0, 0), jcc("e", ".Lm4b_cf_alnfilearg"), movRm(1, 5, -40), addRi(1, 1), movRrip(8, "rt_cli_argc"), cmpRr(1, 8), jcc("ge", ".Lm4b_cf_bad"), movMr(5, -40, 1), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 1), call("rt_cli_file_arg"), movRr(7, 0), movRm(6, 5, -16), call("rt_b_cons"), movMr(5, -16, 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_alnfilearg"), movRm(1, 5, -40), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 1), leaRip(6, "m4b_fl_alnfilearg"), call("m4b_cstr_eq"), cmpRi(0, 0), jcc("e", ".Lm4b_cf_out"), movRm(1, 5, -40), addRi(1, 1), movRrip(8, "rt_cli_argc"), cmpRr(1, 8), jcc("ge", ".Lm4b_cf_bad"), movMr(5, -40, 1), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 1), call("rt_cli_aln_file_arg"), movRr(7, 0), movRm(6, 5, -16), call("rt_b_cons"), movMr(5, -16, 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_out"), movRm(1, 5, -40), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 1), leaRip(6, "m4b_fl_out"), call("m4b_cstr_eq"), cmpRi(0, 0), jcc("e", ".Lm4b_cf_outelf"), movRm(1, 5, -40), addRi(1, 1), movRrip(8, "rt_cli_argc"), cmpRr(1, 8), jcc("ge", ".Lm4b_cf_bad"), movMr(5, -40, 1), movRrip(9, "rt_cli_argv"), movRx64(0, 9, 1), movRipr("m4b_opt_out_cstr", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_outelf"), movRm(1, 5, -40), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 1), leaRip(6, "m4b_fl_outelf"), call("m4b_cstr_eq"), cmpRi(0, 0), jcc("e", ".Lm4b_cf_outelfhex"), movRm(1, 5, -40), addRi(1, 1), movRrip(8, "rt_cli_argc"), cmpRr(1, 8), jcc("ge", ".Lm4b_cf_bad"), movMr(5, -40, 1), movRrip(9, "rt_cli_argv"), movRx64(0, 9, 1), movRipr("m4b_opt_outelf_cstr", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_outelfhex"), movRm(1, 5, -40), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 1), leaRip(6, "m4b_fl_outelfhex"), call("m4b_cstr_eq"), cmpRi(0, 0), jcc("e", ".Lm4b_cf_jitaln"), movRm(1, 5, -40), addRi(1, 1), movRrip(8, "rt_cli_argc"), cmpRr(1, 8), jcc("ge", ".Lm4b_cf_bad"), movMr(5, -40, 1), movRrip(9, "rt_cli_argv"), movRx64(0, 9, 1), movRipr("m4b_opt_outelfhex_cstr", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_jitaln"), movRm(1, 5, -40), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 1), leaRip(6, "m4b_fl_jitaln"), call("m4b_cstr_eq"), cmpRi(0, 0), jcc("e", ".Lm4b_cf_skgc2"), movRm(1, 5, -40), addRi(1, 1), movRrip(8, "rt_cli_argc"), cmpRr(1, 8), jcc("ge", ".Lm4b_cf_bad"), movMr(5, -40, 1), movRrip(9, "rt_cli_argv"), movRx64(0, 9, 1), movRipr("m4b_opt_jit_cstr", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_skgc2"), movRm(1, 5, -40), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 1), leaRip(6, "m4b_fl_gcsize"), call("m4b_cstr_eq"), cmpRi(0, 0), jcc("ne", ".Lm4b_cf_sk1"), movRm(1, 5, -40), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 1), leaRip(6, "m4b_fl_gcthresh"), call("m4b_cstr_eq"), cmpRi(0, 0), jcc("ne", ".Lm4b_cf_sk1"), movRm(1, 5, -40), movRrip(9, "rt_cli_argv"), movRx64(7, 9, 1), leaRip(6, "m4b_fl_gcs"), call("m4b_cstr_eq"), cmpRi(0, 0), jcc("e", ".Lm4b_cf_nx"), label(".Lm4b_cf_sk1"), movRm(1, 5, -40), addRi(1, 1), movRrip(8, "rt_cli_argc"), cmpRr(1, 8), jcc("ge", ".Lm4b_cf_bad"), movMr(5, -40, 1), label(".Lm4b_cf_nx"), movRm(1, 5, -40), addRi(1, 1), movMr(5, -40, 1), jmp(".Lm4b_cf_lp"), label(".Lm4b_cf_dn"), movRm(7, 5, -16), call("rt_b_reverse"), movRipr("rt_cli_call_args", 0), movRrip(7, "m4b_opt_jit_cstr"), cmpRi(7, 0), jcc("e", ".Lm4b_rc_nojit"), call("rt_cli_aln_file_arg"), movRr(7, 0), movRrip(6, "m4b_opt_call_cstr"), movRrip(2, "rt_cli_call_args"), call("rt_w2s_jit_cli_exec"), movMr(5, -32, 0), movRrip(6, "m4b_opt_call_cstr"), cmpRi(6, 0), jcc("e", ".Lm4b_rc_ret"), jmp(".Lm4b_rc_out"), label(".Lm4b_rc_nojit"), movRrip(6, "m4b_opt_call_cstr"), cmpRi(6, 0), jcc("e", ".Lm4b_rc_ret"), leaRip(7, "xa_exports_table"), call("rt_find_export"), cmpRi(0, 0), jcc("ne", ".Lm4b_rc_found"), leaRip(7, "m4b_msg_bad_call"), addRi(7, 2), jmp("rt_fatal_str"), label(".Lm4b_rc_found"), movMr(5, -64, 0), movRrip(1, "m4b_opt_bench"), cmpRi(1, 0), jcc("g", ".Lm4b_rc_hi"), movRi(1, 1), label(".Lm4b_rc_hi"), movMr(5, -48, 1), movMr(5, -56, 1), movRrip(0, "m4b_opt_bench"), cmpRi(0, 0), jcc("le", ".Lm4b_rc_blp"), movRi(0, 228), movRi(7, 1), leaRip(6, "m4b_bench_ts0"), syscall(), label(".Lm4b_rc_blp"), movRm(7, 5, -64), movRrip(6, "rt_cli_call_args"), call("rt_apply_list"), movMr(5, -32, 0), movRm(1, 5, -56), subRi(1, 1), movMr(5, -56, 1), cmpRi(1, 0), jcc("g", ".Lm4b_rc_blp"), movRrip(0, "m4b_opt_bench"), cmpRi(0, 0), jcc("le", ".Lm4b_rc_out"), movRi(0, 228), movRi(7, 1), leaRip(6, "m4b_bench_ts1"), syscall(), movRrip(0, "m4b_bench_ts1"), movRrip(1, "m4b_bench_ts0"), subRr(0, 1), movRi(2, 1000000000), imulRr(0, 2), leaRip(8, "m4b_bench_ts1"), movRm(1, 8, 8), addRr(0, 1), leaRip(8, "m4b_bench_ts0"), movRm(1, 8, 8), subRr(0, 1), movRm(1, 5, -48), movRi(2, 1000), imulRr(1, 2), movRi(2, 0), divR(1), movRi(1, 1000), movRi(2, 0), divR(1), movMr(5, -72, 0), movMr(5, -80, 2), movRi(7, 2), leaRip(6, "m4b_msg_bench_pfx"), addRi(6, 2), call("rt_write_cstr"), movRm(6, 5, -72), movRi(7, 2), call("m4b_write_u64"), movRi(7, 2), leaRip(6, "m4b_msg_dot"), addRi(6, 2), call("rt_write_cstr"), movRm(6, 5, -80), movRi(7, 2), call("m4b_write_u64"), movRi(7, 2), leaRip(6, "m4b_msg_nl"), addRi(6, 2), call("rt_write_cstr"), label(".Lm4b_rc_out"), movRm(7, 5, -32), movRrip(6, "m4b_opt_raw"), movRrip(2, "m4b_opt_out_cstr"), movRrip(1, "m4b_opt_outelf_cstr"), movRrip(8, "m4b_opt_outelfhex_cstr"), call("rt_cli_emit_result"), call("rt_w2s_jit_cli_cleanup"), label(".Lm4b_rc_ret"), movRr(4, 5), pop(5), ret(), label(".Lm4b_cf_bad"), movRi(7, 2), leaRip(6, "m4b_msg_bad_cli"), addRi(6, 2), call("rt_write_cstr"), movRi(7, 2), movRi(0, 231), syscall())
 }
 
 // Emit M4b assembly trampolines `rt_gc_entry`, `rt_call_clo` (with 6+ arg unpacker), and `rt_call_clo_vec`.
@@ -11794,28 +12252,52 @@ func xaAirM4bCompileInitProgram(cmod any, topFn any, sst any) any {
 	initregs := []any{3, 14, 15}
 	ctx0 := makeXaFnctx("", "", nil, nil, 0, 0, nil, nil, nil, nil, nil, initregs, 0, nil)
 	qmod0 := xaCmodUpd(cmod, _code, nil, _cold, nil)
-	rq := xaInitQuotesLoop(reverse(xaCmodXcmquos(qmod0)), ctx0, qmod0)
-	ctx2 := alHead(rq)
-	qmod1 := alTail(rq)
-	quocode := reverse(xaCmodXcmcode(qmod1))
-	smod0 := xaCmodUpd(qmod1, _code, nil)
-	smod1 := xaInitSymsLoop(reverse(xaCmodXcmsymord(smod0)), smod0)
-	smod2 := xaInitBigsLoop(reverse(xaCmodXcmbigord(smod1)), smod1)
-	symbigcode := reverse(xaCmodXcmcode(smod2))
-	nslots0 := (3 + xaFnctxXfcmaxslot(ctx2))
-	nslots := func() any { if ((nslots0 & 1) == 0) { return alWrap((nslots0 + 1)) }; return nslots0 }()
-	buf := xaAsm(nil, label("xa_init_program"))
-	buf_2 := xaRtProWith(nslots, 0, buf)
-	buf_3 := xaRevPrepend(symbigcode, buf_2)
-	buf_4 := xaRevPrepend(quocode, buf_3)
-	topcode := func() any { if (xaCmodXcmtops(smod2) == nil) { return nil }; return xaAsm(nil, call(alCat("xfn_", topFn))) }()
-	tpr := xaEmitInitTopcode(topcode, true, smod2, buf_4)
-	smod2b := alTail(tpr)
-	buf_5 := xaRtEpiOnto(alHead(tpr))
-	opt := xaPeepholeForMod(reverse(buf_5), smod2b)
-	sst2 := xaStreamAddIr(opt, 4194304, sst)
-	smod3 := xaCmodUpd(smod2b, _code, nil)
-	return alCons(smod3, sst2)
+	rquos := reverse(xaCmodXcmquos(qmod0))
+	if (xaListLen(rquos) >= 16) {
+		pi := xaInitPreinternQuotes(rquos, 0, 0, 0, nil, qmod0)
+		maxs := nth(0, pi)
+		totw := nth(1, pi)
+		wquos := nth(2, pi)
+		smod2 := nth(3, pi)
+		nslots0 := (3 + maxs)
+		nslots := func() any { if ((nslots0 & 1) == 0) { return alWrap((nslots0 + 1)) }; return nslots0 }()
+		objpfx := xaCmodXcmobjpfx(smod2)
+		pbuf0 := xaAsm(nil, label("xa_init_program"))
+		pbuf1 := xaRtProWith(nslots, 0, pbuf0)
+		pbuf2 := xaInitSymsBuf(reverse(xaCmodXcmsymord(smod2)), objpfx, pbuf1)
+		pbuf3 := xaInitBigsBuf(reverse(xaCmodXcmbigord(smod2)), objpfx, pbuf2)
+		sst1 := xaStreamAddIr(xaPeepholeForMod(reverse(pbuf3), smod2), 4194304, sst)
+		sst2 := xaInitStreamParQuotes(wquos, totw, 0, xaCmodO2P(smod2), smod2, 4194304, sst1)
+		topcode := func() any { if (xaCmodXcmtops(smod2) == nil) { return nil }; return xaAsm(nil, call(alCat("xfn_", topFn))) }()
+		tpr := xaEmitInitTopcode(topcode, true, smod2, nil)
+		smod2b := alTail(tpr)
+		tbuf := xaRtEpiOnto(alHead(tpr))
+		sst3 := xaStreamAddIr(xaPeepholeForMod(reverse(tbuf), smod2b), 4194304, sst2)
+		smod3 := xaCmodUpd(smod2b, _code, nil)
+		return alCons(smod3, sst3)
+	} else {
+		rq := xaInitQuotesLoop(rquos, ctx0, qmod0)
+		ctx2 := alHead(rq)
+		qmod1 := alTail(rq)
+		quocode := reverse(xaCmodXcmcode(qmod1))
+		smod2 := xaCmodUpd(qmod1, _code, nil)
+		objpfx := xaCmodXcmobjpfx(smod2)
+		nslots0 := (3 + xaFnctxXfcmaxslot(ctx2))
+		nslots := func() any { if ((nslots0 & 1) == 0) { return alWrap((nslots0 + 1)) }; return nslots0 }()
+		buf := xaAsm(nil, label("xa_init_program"))
+		buf_2 := xaRtProWith(nslots, 0, buf)
+		buf_3 := xaInitSymsBuf(reverse(xaCmodXcmsymord(smod2)), objpfx, buf_2)
+		buf_4 := xaInitBigsBuf(reverse(xaCmodXcmbigord(smod2)), objpfx, buf_3)
+		buf_5 := xaRevPrepend(quocode, buf_4)
+		topcode := func() any { if (xaCmodXcmtops(smod2) == nil) { return nil }; return xaAsm(nil, call(alCat("xfn_", topFn))) }()
+		tpr := xaEmitInitTopcode(topcode, true, smod2, buf_5)
+		smod2b := alTail(tpr)
+		buf_6 := xaRtEpiOnto(alHead(tpr))
+		opt := xaPeepholeForMod(reverse(buf_6), smod2b)
+		sst2 := xaStreamAddIr(opt, 4194304, sst)
+		smod3 := xaCmodUpd(smod2b, _code, nil)
+		return alCons(smod3, sst2)
+	}
 }
 
 // Resolve referenced builtin closure labels (`rt_clo_*`) to their underlying runtime function names as tree-shaking roots.
@@ -11853,7 +12335,7 @@ func xaAirM4bMergeBclos(a any, b any) any {
 
 // Build the set of runtime functions directly called by M4b trampolines, quote/bignum init, and builtin closures for RT tree-shaking.
 func xaAirM4bExtraRootsOpts(cmod any, bcloRefs any, bcloTbl any, usesJitP any) any {
-	r0a := []any{"rt_gc_run", "rt_intern_buf", "rt_err_notfn", "rt_err_arity", "rt_err_arity_clo", "rt_err_type", "rt_err_catch_depth", "rt_fatal_str", "rt_b_vec", "rt_arena_unwind_to", "rt_arena_unwind_to_depth", "rt_sigaction_ign_pipe", "rt_init_main_stk", "rt_freeze_const_globals", "rt_find_export", "rt_b_format_sexp", "rt_write_cstr", "rt_write_all", "rt_b_string_to_number", "rt_b_number_to_string", "rt_w1s_str_from_cstr", "rt_b_cons", "rt_b_reverse", "rt_b_parse_lisp", "rt_b_car", "rt_apply_list", "rt_cstr_to_num", "rt_w2s_cstr_len", "rt_prim_oob", "rt_sb_stack_err", "rt_alloc", "rt_alloc_slow", "rt_rem_slot", "rt_cli_file_arg", "rt_cli_aln_file_arg", "rt_cli_emit_result"}
+	r0a := []any{"rt_gc_run", "rt_intern_buf", "rt_err_notfn", "rt_err_arity", "rt_err_arity_clo", "rt_err_type", "rt_err_catch_depth", "rt_fatal_str", "rt_b_vec", "rt_arena_unwind_to", "rt_arena_unwind_to_depth", "rt_sigaction_ign_pipe", "rt_init_main_stk", "rt_w1s_init_heap", "rt_freeze_const_globals", "rt_find_export", "rt_b_format_sexp", "rt_write_cstr", "rt_write_all", "rt_b_string_to_number", "rt_b_number_to_string", "rt_w1s_str_from_cstr", "rt_b_cons", "rt_b_reverse", "rt_b_parse_lisp", "rt_cli_args_list", "rt_b_car", "rt_apply_list", "rt_cstr_to_num", "rt_w2s_cstr_len", "rt_prim_oob", "rt_sb_stack_err", "rt_alloc", "rt_alloc_slow", "rt_rem_slot", "rt_cli_file_arg", "rt_cli_aln_file_arg", "rt_cli_emit_result"}
 	r0 := func() any { if alTruthy(usesJitP) { return alCons("rt_sandbox_worker_main", alCons("rt_w2s_jit_cli_exec", alCons("rt_w2s_jit_cli_cleanup", r0a))) }; return r0a }()
 	r1 := func() any { if (xaCmodXcmbigord(cmod) == nil) { return r0 }; return alCons("rt_cstr_to_num", r0) }()
 	r2 := func() any { if (xaCmodXcmquos(cmod) == nil) { return r1 }; return alCons("rt_b_cons", alCons("rt_b_map_from_pairs", alCons("rt_b_f64", alCons("rt_cstr_to_num", r1)))) }()

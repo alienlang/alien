@@ -294,6 +294,7 @@
       (equal rt-name "rt_arena_unwind_to_depth")
       (equal rt-name "rt_f64_unbox")
       (equal rt-name "rt_val_to_i64")
+      (equal rt-name "rt_val_to_raw_i64")
       (equal rt-name "rt_b_recv_stash_take")
       (equal rt-name "rt_b_recv_stash_put")
       (equal rt-name "rt_b_recv_deadline")
@@ -372,7 +373,7 @@
          (equal rt-name "rt_neg") (equal rt-name "rt_arena_exit")
          (equal rt-name "rt_f64_unbox") (equal rt-name "rt_f64_box")
          (equal rt-name "rt_f64_box_slow")
-         (equal rt-name "rt_val_to_i64") (equal rt-name "rt_i64_to_val")
+         (equal rt-name "rt_val_to_i64") (equal rt-name "rt_val_to_raw_i64") (equal rt-name "rt_i64_to_val")
          (equal rt-name "rt_unwind_return") (equal rt-name "rt_fbip_reverse")
          (equal rt-name "rt_sb_longjmp") (equal rt-name "rt_u64_to_val"))
      1)
@@ -509,58 +510,61 @@
         (t -1)))))
 
 ;; Frame descriptor:
-;; (list 'x64-frame counted-p frameless-p n-gc-ra max-stage-slots n-tot
-;;       stage-start saved-roots-regs saved-raw-offs raw-off-map
-;;       tmp0-off tmp1-off tmp2-off tmp3-off raw-sub total-frame-bytes vrep-m has-simd live-m
-;;       prof-fid prof-off alloca-base alloca-map
-;;       [pos-after-prof top-used])
-;;       prof-fid prof-off alloca-base alloca-map)
+;; (vec 'x64-frame counted-p frameless-p n-gc-ra max-stage-slots n-tot
+;;      stage-start saved-roots-regs saved-raw-offs raw-off-map
+;;      tmp0-off tmp1-off tmp2-off tmp3-off raw-sub total-frame-bytes vrep-m has-simd live-m
+;;      prof-fid prof-off alloca-base alloca-map
+;;      pos-after-prof top-used xloc-map)
 ;; Frame accessor: whether the prologue emits a GC-scanned counted slot header.
-(def xa-be-x64-fr-counted-p (fr) (nth 1 fr))
+(def xa-be-x64-fr-counted-p (fr) (at fr 1))
 ;; Frame accessor: whether the function omits push rbp / mov rbp, rsp completely.
-(def xa-be-x64-fr-frameless-p (fr) (nth 2 fr))
+(def xa-be-x64-fr-frameless-p (fr) (at fr 2))
 ;; Frame accessor: count of RA-assigned GC spill slots plus saved callee-root slots.
-(def xa-be-x64-fr-n-gc-ra (fr) (nth 3 fr))
+(def xa-be-x64-fr-n-gc-ra (fr) (at fr 3))
 ;; Frame accessor: peak GC-rooted call/closure/arena staging slots needed in this function.
-(def xa-be-x64-fr-max-stage (fr) (nth 4 fr))
+(def xa-be-x64-fr-max-stage (fr) (at fr 4))
 ;; Frame accessor: total GC-scanned qwords pushed below rbp (RA GC slots + staging slots).
-(def xa-be-x64-fr-n-tot (fr) (nth 5 fr))
+(def xa-be-x64-fr-n-tot (fr) (at fr 5))
 ;; Frame accessor: starting GC-slot index of the reusable call/closure staging area.
-(def xa-be-x64-fr-stage-start (fr) (nth 6 fr))
+(def xa-be-x64-fr-stage-start (fr) (at fr 6))
 ;; Frame accessor: ordered list of callee-saved root GPR names preserved across the call.
-(def xa-be-x64-fr-saved-roots (fr) (nth 7 fr))
+(def xa-be-x64-fr-saved-roots (fr) (at fr 7))
 ;; Frame accessor: (reg . rbp-disp) pairs for saving callee-saved roots in uncounted frames.
-(def xa-be-x64-fr-saved-raw-offs (fr) (nth 8 fr))
+(def xa-be-x64-fr-saved-raw-offs (fr) (at fr 8))
 ;; Frame accessor: map from RA raw/SIMD spill slot index to negative rbp byte displacement.
-(def xa-be-x64-fr-raw-map (fr) (nth 9 fr))
+(def xa-be-x64-fr-raw-map (fr) (at fr 9))
 ;; Frame accessor: rbp offset of 16B-aligned backend scratch region tmp0.
-(def xa-be-x64-fr-tmp0 (fr) (nth 10 fr))
+(def xa-be-x64-fr-tmp0 (fr) (at fr 10))
 ;; Frame accessor: rbp offset of 16B-aligned backend scratch region tmp1.
-(def xa-be-x64-fr-tmp1 (fr) (nth 11 fr))
+(def xa-be-x64-fr-tmp1 (fr) (at fr 11))
 ;; Frame accessor: rbp offset of 16B-aligned backend scratch region tmp2.
-(def xa-be-x64-fr-tmp2 (fr) (nth 12 fr))
+(def xa-be-x64-fr-tmp2 (fr) (at fr 12))
 ;; Frame accessor: rbp offset of 16B-aligned backend scratch region tmp3.
-(def xa-be-x64-fr-tmp3 (fr) (nth 13 fr))
+(def xa-be-x64-fr-tmp3 (fr) (at fr 13))
 ;; Frame accessor: bytes to subtract from rsp below the pushed GC header+slots.
-(def xa-be-x64-fr-raw-sub (fr) (nth 14 fr))
+(def xa-be-x64-fr-raw-sub (fr) (at fr 14))
 ;; Frame accessor: total 16B-aligned frame bytes allocated below saved rbp.
-(def xa-be-x64-fr-tot-bytes (fr) (nth 15 fr))
+(def xa-be-x64-fr-tot-bytes (fr) (at fr 15))
 ;; Frame accessor: map from vreg id to normalized representation (e.g. "simd", "f64", "val").
-(def xa-be-x64-fr-vrep-m (fr) (nth 16 fr))
+(def xa-be-x64-fr-vrep-m (fr) (at fr 16))
 ;; Frame accessor: whether any vreg uses 128-bit SIMD, forcing 16-byte XMM save/restore.
-(def xa-be-x64-fr-has-simd (fr) (nth 17 fr))
+(def xa-be-x64-fr-has-simd (fr) (at fr 17))
 ;; Frame accessor: set of vreg ids with non-negative live intervals (filters dead defs/params).
-(def xa-be-x64-fr-live-m (fr) (nth 18 fr))
+(def xa-be-x64-fr-live-m (fr) (at fr 18))
 ;; Frame accessor: numeric profiler function id from (prof-fid N), or nil when unprofiled.
-(def xa-be-x64-fr-prof-fid (fr) (nth 19 fr))
+(def xa-be-x64-fr-prof-fid (fr) (at fr 19))
 ;; Frame accessor: rbp offset of the 8-byte RDTSC entry timestamp slot when profiling is enabled.
-(def xa-be-x64-fr-prof-off (fr) (nth 20 fr))
+(def xa-be-x64-fr-prof-off (fr) (at fr 20))
 ;; Frame accessor: lowest negative rbp displacement anchoring l.alloca raw stack buffers.
-(def xa-be-x64-fr-alloca-base (fr) (nth 21 fr))
+(def xa-be-x64-fr-alloca-base (fr) (at fr 21))
 ;; Frame accessor: map from l.alloca destination vreg name to byte offset from alloca-base.
-(def xa-be-x64-fr-alloca-map (fr) (nth 22 fr))
-(def xa-be-x64-fr-pos-after-prof (fr) (nth 23 fr))
-(def xa-be-x64-fr-top-used (fr) (nth 24 fr))
+(def xa-be-x64-fr-alloca-map (fr) (at fr 22))
+;; Frame accessor: frame byte offset immediately after the optional profiler timestamp slot.
+(def xa-be-x64-fr-pos-after-prof (fr) (at fr 23))
+;; Frame accessor: total bytes occupied by GC header and slots above the raw frame area.
+(def xa-be-x64-fr-top-used (fr) (at fr 24))
+;; Frame accessor: pre-resolved map from AIR vreg name directly to its concrete x86-64 operand.
+(def xa-be-x64-fr-xloc-map (fr) (at fr 25))
 
 ;; Test whether an AIR attribute list carries a truthy boolean flag (bare or (key val)).
 (def xa-be-x64-attr-flag-p (attrs key)
@@ -939,6 +943,45 @@
              (xa-be-x64-scan-fn-frame blks (fx+ i 1) n mx1 t))
             (t (xa-be-x64-scan-fn-frame blks (fx+ i 1) n mx1 hc1))))))))
 
+;; Pre-resolve every allocated vreg's concrete x86-64 operand into a single `vname -> xloc` map once per function.
+(def xa-be-x64-build-xloc-map (vregs i n loc-map rmap1 tmp0 tmp1 acc)
+  (if (fx>= i n)
+    acc
+    (let* ((vr (vec-ref vregs i))
+           (vid (xa-air-ra-vreg-id vr))
+           (loc (get loc-map vid)))
+      (if (null loc)
+        (xa-be-x64-build-xloc-map vregs (fx+ i 1) n loc-map rmap1 tmp0 tmp1 acc)
+        (let* ((vname (xa-air-ra-vreg-name vr))
+               (xloc (cond
+                       ((stringp loc)
+                        (let ((gid (xa-be-x64-gpr-id loc)))
+                          (if (fx>= gid 0)
+                            (cons 'gpr gid)
+                            (let ((xid (xa-be-x64-xmm-id loc)))
+                              (if (fx>= xid 0) (cons 'xmm xid) nil)))))
+                       ((pairp loc)
+                        (let ((tag (car loc)))
+                          (cond
+                            ((eq tag 'gc-slot) (cons 'mem (fx- -16 (fx* 8 (nth 1 loc)))))
+                            ((eq tag 'raw-slot)
+                             (let ((off (get rmap1 (nth 1 loc))))
+                               (if (null off)
+                                 nil
+                                 (cons (if (equal (xa-air-ra-vreg-rep vr) "simd") 'mem-simd 'mem) off))))
+                            ((eq tag 'simd-slot)
+                             (let ((off (get rmap1 (nth 1 loc))))
+                               (if (null off) nil (cons 'mem-simd off))))
+                            ((eq tag 'scratch-slot) (cons 'mem tmp0))
+                            ((eq tag 'fp-tmp) (cons 'mem-16tmp tmp0))
+                            ((eq tag 'fp-tmp2) (cons 'mem-16tmp tmp1))
+                            ((eq tag 'simd-tmp) (cons 'mem-simd tmp0))
+                            ((eq tag 'simd-tmp2) (cons 'mem-simd tmp1))
+                            (t nil))))
+                       (t nil)))
+               (nacc (if (null xloc) acc (put acc vname xloc))))
+          (xa-be-x64-build-xloc-map vregs (fx+ i 1) n loc-map rmap1 tmp0 tmp1 nacc))))))
+
 ;; Compute the complete x86-64 stack frame layout (counted vs uncounted vs frameless,
 ;; GC header/slots, 16B SIMD + 8B raw spill offsets, tmp0..tmp3, prof slot, and l.alloca area).
 (def xa-be-x64-build-frame-opts (air-fn mfn ra-res vrep-m frameless-mode)
@@ -1033,13 +1076,14 @@
              (frameless-p 0)
              (has-alloca alloca-end-pos)
              (t (xa-be-x64-align-up (fx+ tmp-base 64) 16))))
-         (raw-sub (if frameless-p 0 (fx- total-below top-used))))
-    (list 'x64-frame
+         (raw-sub (if frameless-p 0 (fx- total-below top-used)))
+         (xloc-map (xa-be-x64-build-xloc-map vregs 0 nv loc-map rmap1 tmp0-off tmp1-off (map))))
+    (vec 'x64-frame
       eff-counted frameless-p eff-ngc-ra max-stage n-tot stage-start
       saved-roots saved-raw-offs rmap1
       tmp0-off tmp1-off tmp2-off tmp3-off raw-sub total-below vrep-m has-simd live-m
       prof-fid prof-off alloca-base-rbp-off alloca-offs-map
-      pos-after-prof top-used)))
+      pos-after-prof top-used xloc-map)))
 
 ;; Build the default x86-64 frame descriptor using conservative frameless eligibility.
 (def xa-be-x64-build-frame (air-fn mfn ra-res vrep-m)
@@ -1103,7 +1147,7 @@
 ;; (list acc cold-acc cmod)
 ;; Prepend one x86-64 IR instruction onto the hot code accumulator in codegen state.
 (def xa-be-x64-emit (ins st)
-  (list (cons ins (nth 0 st)) (nth 1 st) (nth 2 st)))
+  (cons (cons ins (car st)) (cdr st)))
 
 ;; Prepend one x86-64 IR instruction onto the out-of-line cold code accumulator.
 (def xa-be-x64-emit-cold (ins st)
@@ -1475,26 +1519,29 @@
                (t (xa-be-x64-emit (list 4 reg 7) st)))))))
       (t (xa-be-x64-emit (list 4 reg 7) st)))))
 
-;; Look up an AIR vreg's allocated location and resolve it to a concrete x86-64 operand.
+;; Look up an AIR vreg's pre-resolved concrete x86-64 operand in O(1), falling back to exact error diagnostics on miss.
 (def xa-be-x64-vreg-loc (vname loc-map vmap fr)
-  (let ((vid (xa-sb-get-val vname vmap)))
-    (if (null vid)
-      (error (cat "Unknown AIR vreg: " vname))
-      (let ((loc (xa-sb-get-val vid loc-map)))
-        (cond
-          ((null loc) (error (cat "Unallocated AIR vreg: " vname)))
-          ((stringp loc)
-           (let ((gid (xa-be-x64-gpr-id loc)))
-             (if (fx>= gid 0)
-               (cons 'gpr gid)
-               (let ((xid (xa-be-x64-xmm-id loc)))
-                 (if (fx>= xid 0)
-                   (cons 'xmm xid)
-                   (error (cat "Unknown x64 register: " loc)))))))
-          (t
-           (let* ((rep (xa-sb-get-val vid (xa-be-x64-fr-vrep-m fr)))
-                  (simd-p (and (not (null rep)) (equal rep "simd"))))
-             (xa-be-x64-resolve-loc-typed loc simd-p fr))))))))
+  (let ((xloc (get (at fr 25) vname)))
+    (if (not (null xloc))
+      xloc
+      (let ((vid (xa-sb-get-val vname vmap)))
+        (if (null vid)
+          (error (cat "Unknown AIR vreg: " vname))
+          (let ((loc (xa-sb-get-val vid loc-map)))
+            (cond
+              ((null loc) (error (cat "Unallocated AIR vreg: " vname)))
+              ((stringp loc)
+               (let ((gid (xa-be-x64-gpr-id loc)))
+                 (if (fx>= gid 0)
+                   (cons 'gpr gid)
+                   (let ((xid (xa-be-x64-xmm-id loc)))
+                     (if (fx>= xid 0)
+                       (cons 'xmm xid)
+                       (error (cat "Unknown x64 register: " loc)))))))
+              (t
+               (let* ((rep (xa-sb-get-val vid (xa-be-x64-fr-vrep-m fr)))
+                      (simd-p (and (not (null rep)) (equal rep "simd"))))
+                 (xa-be-x64-resolve-loc-typed loc simd-p fr))))))))))
 
 ;; Load either a vreg or a constant AIR operand into a target GPR.
 (def xa-be-x64-load-op-gpr (op reg loc-map vmap fr box-int-p data-map st)
@@ -1928,7 +1975,7 @@
          (bmap (xa-air-ra-bridge-blk-map-loop blocks 0 nblks (map)))
          (bpvids (xa-air-ra-bridge-blk-param-vids-loop blocks 0 nblks vmap nil))
          (clo-self-vids (xa-be-x64-collect-clo-self-blks blocks 0 nblks vmap nil))
-         (all-caller-clobs (xa-append-fast (xa-air-ra-tgt-scratch target) (xa-air-ra-tgt-fp target)))
+         (all-caller-clobs (xa-air-ra-tgt-all-caller target))
          (abn-edges-m (if (or (fx= nblks 0)
                               (not (xa-air-ra-blocks-have-handler-p blocks 0 nblks)))
                         (map)
@@ -6750,8 +6797,8 @@
       (cond
         ((eq tag 'var)
          (let* ((vn (xa-air-v-op-arg1 op))
-                (c (xa-sb-get-val vn m)))
-           (xa-be-x64-count-ops-wl rest (xa-sb-put vn (if (null c) 1 (fx+ c 1)) m))))
+                (c (get m vn)))
+           (xa-be-x64-count-ops-wl rest (put m vn (if (null c) 1 (fx+ c 1))))))
         ((eq tag 'blk-ref)
          (xa-be-x64-count-ops-wl (xa-rev-prepend (xa-air-v-op-arg2 op) rest) m))
         ((eq tag 'sw-arm)
@@ -8946,7 +8993,7 @@
                 (car (xa-be-x64-check-ir-opts m4b-fl-ir nil 0 t))
                 (xa-be-x64-ir-has-op-p m4b-sy-ir 53)
                 (car (xa-be-x64-check-ir-opts m4b-sy-ir nil 0 t))))
-         (sh-fr (list 'x64-frame nil nil 0 0 0 0 nil nil (map) -16 -24 -32 -40 48 48 (map) nil (map) nil 0 0 (map)))
+         (sh-fr (vec 'x64-frame nil nil 0 0 0 0 nil nil (map) -16 -24 -32 -40 48 48 (map) nil (map) nil 0 0 (map) 0 0 (map)))
          (sh-vm (xa-sb-put "a" 0 (xa-sb-put "b" 1 (map))))
          (sh-lm (xa-sb-put 0 "rcx" (xa-sb-put 1 "rax" (map))))
          (sh-ir (reverse (nth 0 (xa-be-x64-emit-shift 57 57 "shl" "i64" (cons 'gpr 0) (list 'var "a") (list 'var "b") sh-lm sh-vm sh-fr (map) (list nil nil cmod0)))))

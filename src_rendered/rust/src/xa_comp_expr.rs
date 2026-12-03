@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 785 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 794 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -524,6 +524,37 @@ pub fn xa_cg_pair_args(e1: Val, e2: Val, ctx: Val, mod_: Val) -> Val {
     }
 }
 
+/// Check whether any active lexical binding in `env` lives in an unboxed XMM register (`kind 3`).
+pub fn xa_env_has_xmm_p(env: Val) -> Val {
+    if env.is_none() {
+        None
+    } else if (head(tail(head(env))) == 3) {
+        true
+    } else {
+        xa_env_has_xmm_p(tail(env))
+    }
+}
+
+/// Test whether an expression is an unshadowed `fx*` binary or unary op with atomic operands that never clobbers `r10`.
+pub fn xa_cg_r10_free_e2_p(expr: Val, ctx: Val, mod_: Val) -> Val {
+    if (pairp(expr).is_none() || symbolp(head(expr)).is_none()) {
+        None
+    } else {
+        let hn = head(expr).to_string();
+        let args = tail(expr);
+        let argc = xa_list_len(args);
+        if (xa_unshadowed_builtin_p(hn, ctx, mod_)).is_none() {
+            None
+        } else if ((argc == 1) && (hn == "fx-")) {
+            xa_atom_in_p(head(args), ctx)
+        } else if ((argc == 2) && ((hn == "fx+") || (hn == "fx-") || (hn == "fx*") || (hn == "fxand") || (hn == "fxor") || (hn == "fxxor") || (hn == "fxshl") || (hn == "fxshr"))) {
+            (if al_truthy(xa_atom_in_p(head(args), ctx)) { xa_atom_in_p(nth(1, args), ctx) } else { None })
+        } else {
+            None
+        }
+    }
+}
+
 /// Evaluate a two-argument pair directly into rax (0) and rsi (6) for binary ALU operations without mov-rr 0 7 trampolines.
 pub fn xa_cg_pair_args_alu(e1: Val, e2: Val, ctx: Val, mod_: Val) -> Val {
     if al_truthy(xa_atom_in_p(e2, ctx)) {
@@ -546,6 +577,14 @@ pub fn xa_cg_pair_args_alu(e1: Val, e2: Val, ctx: Val, mod_: Val) -> Val {
         let __th_1 = xa_emit(tail(r2), mov_rr(6, 0));
         let __th_2 = xa_emit_atom_into(e1, 0, ctx1, __th_1);
         cons(ctx1, __th_2)
+    } else if (al_truthy(xa_cmod_o2_p(mod_)) && xa_fnctx_xfcleaf(ctx).is_none() && (xa_env_uses_reg_p(xa_fnctx_xfcenv(ctx), 10)).is_none() && al_truthy(xa_cg_r10_free_e2_p(e2, ctx, mod_))) {
+        let saved = xa_fnctx_xfcslot(ctx);
+        let r1 = xa_cg_expr(e1, None, ctx, mod_);
+        let ctx1 = xa_ctx_restore_car(saved, r1);
+        let m1 = xa_emit(tail(r1), mov_rr(10, 0));
+        let r2 = xa_cg_expr(e2, None, ctx1, m1);
+        let ctx2 = xa_ctx_restore_car(saved, r2);
+        cons(ctx2, xa_emit(xa_emit(tail(r2), mov_rr(6, 0)), mov_rr(0, 10)))
     } else {
         let saved = xa_fnctx_xfcslot(ctx);
         let sp = xa_ctx_alloc_slot(ctx);
@@ -2304,10 +2343,10 @@ pub fn xa_expr_type_vecref(vexpr: Val, idx: Val, ctx: Val, mod_: Val) -> Val {
     }
 }
 
-/// Infer the element type returned by polymorphic `(at container idx)` (fixnum for str/slice/int-vecs, f64 for float-vecs/raw-f64 structs).
+/// Infer the element type returned by polymorphic `(at container idx)`, leaving packed i64 reads potentially boxed.
 pub fn xa_expr_type_at(args: Val, ctx: Val, mod_: Val) -> Val {
     let ct = xa_expr_type(head(args), ctx, mod_);
-    if ((ct == "str") || (ct == "slice") || (ct == "i64-vec") || (ct == "i32-vec") || (ct == "u8-vec")) {
+    if ((ct == "str") || (ct == "slice") || (ct == "i32-vec") || (ct == "u8-vec")) {
         1
     } else if ((ct == "f64-vec") || (ct == "f32-vec")) {
         "f64"
@@ -2639,7 +2678,7 @@ pub fn xa_expr_fixnum_builtin_p(hname: Val, args: Val, argc: Val, ctx: Val, mod_
         true
     } else if ((argc == 1) && ((hname == "map-len") || (hname == "i64-vec-len") || (hname == "f32-vec-len") || (hname == "i32-vec-len") || (hname == "u8-vec-len") || (hname == "u8-vec-sum"))) {
         true
-    } else if ((argc == 2) && ((hname == "char-code-at") || (hname == "byte") || (hname == "i64-vec-ref") || (hname == "i32-vec-ref") || (hname == "u8-vec-ref"))) {
+    } else if ((argc == 2) && ((hname == "char-code-at") || (hname == "byte") || (hname == "i32-vec-ref") || (hname == "u8-vec-ref"))) {
         true
     } else if ((argc == 2) && (hname == "at")) {
         (xa_expr_type_at(args, ctx, mod_) == 1)
@@ -3552,45 +3591,74 @@ pub fn xa_env_add_bnd_sibs(bnds: Val, env: Val, fix: Val) -> Val {
     }
 }
 
+/// Find `(first-free . first-non8)` unused candidate scratch registers in one scan so call-free analysis runs at most once.
+pub fn xa_pick_free_scratch_pair(cands: Val, env: Val, first_free: Val) -> Val {
+    if cands.is_none() {
+        cons(first_free, None)
+    } else {
+        let r = head(cands);
+        if (xa_env_uses_reg_p(env, r)).is_none() {
+            let ff = (if first_free.is_none() { r } else { first_free });
+            if (!(r == 8)) {
+                cons(ff, r)
+            } else {
+                xa_pick_free_scratch_pair(tail(cands), env, ff)
+            }
+        } else {
+            xa_pick_free_scratch_pair(tail(cands), env, first_free)
+        }
+    }
+}
+
+/// Run call-free analysis once for a `let` binding's remaining scope, returning `nil`, `'dyn-cca`, or `'safe`.
+pub fn xa_cg_let_scratch_res(vname: Val, isfix: Val, sreg: Val, acc: Val, rembnds: Val, body: Val, outerctx: Val, tailo2: Val, mod_: Val) -> Val {
+    let boxed = xa_fnctx_xfcboxed(outerctx);
+    if ((!(xa_avl_get(vname, boxed)).is_none()) || al_truthy(xa_acc_any_boxed_p(acc, boxed)) || al_truthy(xa_bnds_any_boxed_p(rembnds, boxed))) {
+        None
+    } else {
+        let wl1 = xa_o2_cf2_push_nontail(xa_bnds_rhss(rembnds, None), outerctx, None);
+        let p1 = xa_env_add_acc_sibs(reverse(acc), xa_fnctx_xfcenv(outerctx), xa_fnctx_xfcfix(outerctx));
+        let nenv1 = cons(cons(vname, vec![0, sreg, 0]), head(p1));
+        let nfix1 = cons(cons(vname, isfix), tail(p1));
+        let p2 = xa_env_add_bnd_sibs(rembnds, nenv1, nfix1);
+        let chkctx = xa_ctx_with_fix(xa_ctx_with_env(outerctx, head(p2)), tail(p2));
+        let wl2 = xa_o2_cf2_push_seq(body, chkctx, tailo2, wl1);
+        let selffn = (if (al_truthy(tailo2) && (xa_fnctx_xfcbodylbl(outerctx).len() > 0)) { xa_fnctx_xfcfn(outerctx) } else { "" });
+        xa_o2_cf_ext_loop(wl2, selffn, true, mod_, sym("safe"))
+    }
+}
+
 /// Prove it is safe to home a `let` variable in a caller-saved scratch register (`r8`/`r9`/`r11`) across remaining RHSs and body.
 pub fn xa_cg_let_scratch_ok_p(vname: Val, isfix: Val, sreg: Val, acc: Val, rembnds: Val, body: Val, outerctx: Val, tailo2: Val, mod_: Val) -> Val {
     if sreg.is_none() {
         None
     } else {
-        let boxed = xa_fnctx_xfcboxed(outerctx);
-        if ((!(xa_avl_get(vname, boxed)).is_none()) || al_truthy(xa_acc_any_boxed_p(acc, boxed)) || al_truthy(xa_bnds_any_boxed_p(rembnds, boxed))) {
+        let res = xa_cg_let_scratch_res(vname, isfix, sreg, acc, rembnds, body, outerctx, tailo2, mod_);
+        if res.is_none() {
+            None
+        } else if ((sreg == 8) && (res == sym("dyn-cca"))) {
             None
         } else {
-            let wl1 = xa_o2_cf2_push_nontail(xa_bnds_rhss(rembnds, None), outerctx, None);
-            let p1 = xa_env_add_acc_sibs(reverse(acc), xa_fnctx_xfcenv(outerctx), xa_fnctx_xfcfix(outerctx));
-            let nenv1 = cons(cons(vname, vec![0, sreg, 0]), head(p1));
-            let nfix1 = cons(cons(vname, isfix), tail(p1));
-            let p2 = xa_env_add_bnd_sibs(rembnds, nenv1, nfix1);
-            let chkctx = xa_ctx_with_fix(xa_ctx_with_env(outerctx, head(p2)), tail(p2));
-            let wl2 = xa_o2_cf2_push_seq(body, chkctx, tailo2, wl1);
-            let selffn = (if (al_truthy(tailo2) && (xa_fnctx_xfcbodylbl(outerctx).len() > 0)) { xa_fnctx_xfcfn(outerctx) } else { "" });
-            let res = xa_o2_cf_ext_loop(wl2, selffn, true, mod_, sym("safe"));
-            if res.is_none() {
-                None
-            } else if ((sreg == 8) && (res == sym("dyn-cca"))) {
-                None
-            } else {
-                true
-            }
+            true
         }
     }
 }
 
 /// Choose the first free caller-saved scratch register proven safe for a `let` binding across the remaining scope.
 pub fn xa_cg_let_pick_scratch(cands: Val, vname: Val, isfix: Val, acc: Val, rembnds: Val, body: Val, outerctx: Val, tailo2: Val, mod_: Val) -> Val {
-    if cands.is_none() {
+    let fp = xa_pick_free_scratch_pair(cands, xa_fnctx_xfcenv(outerctx), None);
+    let ff = head(fp);
+    let fn8 = tail(fp);
+    if ff.is_none() {
         None
     } else {
-        let r = head(cands);
-        if ((xa_env_uses_reg_p(xa_fnctx_xfcenv(outerctx), r)).is_none() && al_truthy(xa_cg_let_scratch_ok_p(vname, isfix, r, acc, rembnds, body, outerctx, tailo2, mod_))) {
-            r
+        let res = xa_cg_let_scratch_res(vname, isfix, ff, acc, rembnds, body, outerctx, tailo2, mod_);
+        if res.is_none() {
+            None
+        } else if (res == sym("dyn-cca")) {
+            fn8
         } else {
-            xa_cg_let_pick_scratch(tail(cands), vname, isfix, acc, rembnds, body, outerctx, tailo2, mod_)
+            ff
         }
     }
 }
@@ -3767,48 +3835,186 @@ pub fn xa_cg_let(args: Val, intail: Val, ctx: Val, mod_: Val) -> Val {
     cons(ctx3, tail(rb))
 }
 
-/// Prove a `let*` binding can safely live in a caller-saved scratch register across subsequent bindings and body.
-pub fn xa_cg_letstar_scratch_ok_p(vname: Val, isfix: Val, sreg: Val, rembnds: Val, body: Val, ctx: Val, tailo2: Val, mod_: Val) -> Val {
-    if sreg.is_none() {
+/// Check whether any active (unshadowed) binding in `env` currently occupying register `r` is referenced in `remexprs`.
+pub fn xa_o2_reg_live_in_env_p(env: Val, r: Val, remexprs: Val, seen: Val) -> Val {
+    if env.is_none() {
         None
     } else {
-        let boxed = xa_fnctx_xfcboxed(ctx);
-        if ((!(xa_avl_get(vname, boxed)).is_none()) || al_truthy(xa_bnds_any_boxed_p(rembnds, boxed))) {
-            None
-        } else {
-            let nenv = cons(cons(vname, vec![0, sreg, 0]), xa_fnctx_xfcenv(ctx));
-            let nfix = cons(cons(vname, isfix), xa_fnctx_xfcfix(ctx));
-            let chkctx = xa_ctx_with_fix(xa_ctx_with_env(ctx, nenv), nfix);
-            let wexpr = vec![sym("let*"), rembnds, cons(sym("progn"), body)];
-            let selffn = (if (al_truthy(tailo2) && (xa_fnctx_xfcbodylbl(ctx).len() > 0)) { xa_fnctx_xfcfn(ctx) } else { "" });
-            let res = xa_o2_cf_ext_loop(vec![vec![wexpr, chkctx, tailo2]], selffn, true, mod_, sym("safe"));
-            if res.is_none() {
-                None
-            } else if ((sreg == 8) && (res == sym("dyn-cca"))) {
-                None
-            } else {
+        let ent = head(env);
+        let nm = head(ent);
+        let loc = tail(ent);
+        if (nm == "") {
+            if ((head(loc) == 0) && (nth(1, loc) == r)) {
                 true
+            } else {
+                xa_o2_reg_live_in_env_p(tail(env), r, remexprs, seen)
+            }
+        } else if (!(xa_avl_get(nm, seen)).is_none()) {
+            xa_o2_reg_live_in_env_p(tail(env), r, remexprs, seen)
+        } else {
+            let nseen = xa_avl_put(nm, true, seen);
+            if ((head(loc) == 0) && (nth(1, loc) == r) && al_truthy(xa_exprs_use_var_p(remexprs, nm))) {
+                true
+            } else {
+                xa_o2_reg_live_in_env_p(tail(env), r, remexprs, nseen)
             }
         }
     }
 }
 
-/// Select the first unused caller-saved scratch register proven call-free for a `let*` binding's remaining scope.
-pub fn xa_cg_letstar_pick_scratch(cands: Val, vname: Val, isfix: Val, rembnds: Val, body: Val, ctx: Val, tailo2: Val, mod_: Val) -> Val {
-    if cands.is_none() {
+/// Report whether scratch register `r` is unused in `savedenv` and holds no live binding in `remexprs`.
+pub fn xa_o2_scratch_reg_free_p(r: Val, ctx: Val, savedenv: Val, remexprs: Val) -> Val {
+    if (xa_env_uses_reg_p(xa_fnctx_xfcenv(ctx), r)).is_none() {
+        true
+    } else if al_truthy(xa_env_uses_reg_p(savedenv, r)) {
         None
     } else {
+        (xa_o2_reg_live_in_env_p(xa_fnctx_xfcenv(ctx), r, remexprs, None)).is_none()
+    }
+}
+
+/// Find `(first-free . first-non8)` available scratch registers (including dead intra-`let*` regs) in one scan.
+pub fn xa_pick_free_scratch_pair_dead(cands: Val, ctx: Val, savedenv: Val, remexprs: Val, first_free: Val) -> Val {
+    if cands.is_none() {
+        cons(first_free, None)
+    } else {
         let r = head(cands);
-        if ((xa_env_uses_reg_p(xa_fnctx_xfcenv(ctx), r)).is_none() && al_truthy(xa_cg_letstar_scratch_ok_p(vname, isfix, r, rembnds, body, ctx, tailo2, mod_))) {
-            r
+        if al_truthy(xa_o2_scratch_reg_free_p(r, ctx, savedenv, remexprs)) {
+            let ff = (if first_free.is_none() { r } else { first_free });
+            if (!(r == 8)) {
+                cons(ff, r)
+            } else {
+                xa_pick_free_scratch_pair_dead(tail(cands), ctx, savedenv, remexprs, ff)
+            }
         } else {
-            xa_cg_letstar_pick_scratch(tail(cands), vname, isfix, rembnds, body, ctx, tailo2, mod_)
+            xa_pick_free_scratch_pair_dead(tail(cands), ctx, savedenv, remexprs, first_free)
+        }
+    }
+}
+
+/// Check whether a `let*` binding `vname` remains unshadowed through `rembnds` and is referenced in `body`.
+pub fn xa_cg_letstar_live_to_body_p(vname: Val, rembnds: Val, body: Val) -> Val {
+    if rembnds.is_none() {
+        xa_exprs_use_var_p(body, vname)
+    } else if (pairp(head(rembnds)) && symbolp(head(head(rembnds))) && (head(head(rembnds)).to_string() == vname)) {
+        None
+    } else {
+        xa_cg_letstar_live_to_body_p(vname, tail(rembnds), body)
+    }
+}
+
+/// Extract the shortest prefix of `rembnds` (stopping before any shadow of `vname`) containing all references to `vname`.
+pub fn xa_cg_letstar_live_prefix_loop(vname: Val, rembnds: Val, cur: Val, best: Val) -> Val {
+    if rembnds.is_none() {
+        reverse(best)
+    } else {
+        let b = head(rembnds);
+        if (pairp(b).is_none() || symbolp(head(b)).is_none() || pairp(tail(b)).is_none()) {
+            reverse(best)
+        } else {
+            let ncur = cons(b, cur);
+            let nbest = (if al_truthy(xa_exprs_use_var_p(vec![nth(1, b)], vname)) { ncur } else { best });
+            if (head(b).to_string() == vname) {
+                reverse(nbest)
+            } else {
+                xa_cg_letstar_live_prefix_loop(vname, tail(rembnds), ncur, nbest)
+            }
+        }
+    }
+}
+
+/// Recognize a terminal unshadowed 3-arg container-update builtin (`put`/`*-vec-set`/`map-put`) with atomic args so `sreg` is read into `rdi/rsi/rdx` before any call.
+pub fn xa_cg_atomic_call_rhs_p(rhs: Val, ctx: Val, mod_: Val) -> Val {
+    if (pairp(rhs).is_none() || symbolp(head(rhs)).is_none()) {
+        None
+    } else {
+        let hn = head(rhs).to_string();
+        let args = tail(rhs);
+        (if (xa_list_len(args) == 3) { (if ((hn == "put") || (hn == "i64-vec-set") || (hn == "vec-set") || (hn == "f64-vec-set") || (hn == "f32-vec-set") || (hn == "i32-vec-set") || (hn == "u8-vec-set") || (hn == "map-put")) { (if al_truthy(xa_unshadowed_builtin_p(hn, ctx, mod_)) { xa_all_atoms_in_p(args, ctx) } else { None }) } else { None }) } else { None })
+    }
+}
+
+/// Split a non-empty list into `(init . last)` via tail-recursive accumulation.
+pub fn xa_list_init_last(xs: Val, acc: Val) -> Val {
+    if tail(xs).is_none() {
+        cons(reverse(acc), head(xs))
+    } else {
+        xa_list_init_last(tail(xs), cons(head(xs), acc))
+    }
+}
+
+/// Run call-free analysis once over a `let*` binding's live range (full scope or live prefix), returning `nil`, `'dyn-cca`, or `'safe`.
+pub fn xa_cg_letstar_scratch_res(vname: Val, isfix: Val, sreg: Val, rembnds: Val, body: Val, ctx: Val, tailo2: Val, mod_: Val) -> Val {
+    let boxed = xa_fnctx_xfcboxed(ctx);
+    if ((!(xa_avl_get(vname, boxed)).is_none()) || al_truthy(xa_bnds_any_boxed_p(rembnds, boxed))) {
+        None
+    } else {
+        let nenv = cons(cons(vname, vec![0, sreg, 0]), xa_fnctx_xfcenv(ctx));
+        let nfix = cons(cons(vname, isfix), xa_fnctx_xfcfix(ctx));
+        let chkctx = xa_ctx_with_fix(xa_ctx_with_env(ctx, nenv), nfix);
+        let to_body = xa_cg_letstar_live_to_body_p(vname, rembnds, body);
+        if al_truthy(to_body) {
+            let wexpr = vec![sym("let*"), rembnds, cons(sym("progn"), body)];
+            let selffn = (if (al_truthy(tailo2) && (xa_fnctx_xfcbodylbl(ctx).len() > 0)) { xa_fnctx_xfcfn(ctx) } else { "" });
+            xa_o2_cf_ext_loop(vec![vec![wexpr, chkctx, tailo2]], selffn, true, mod_, sym("safe"))
+        } else {
+            let pref = xa_cg_letstar_live_prefix_loop(vname, rembnds, None, None);
+            if pref.is_none() {
+                sym("safe")
+            } else {
+                let il = xa_list_init_last(pref, None);
+                let initb = head(il);
+                let lastb = tail(il);
+                let step = xa_o2_cf2_letstar_step(initb, chkctx, mod_, None);
+                let lastctx = (if step.is_none() { None } else { head(step) });
+                let chk_pref = (if ((!lastctx.is_none()) && al_truthy(xa_cg_atomic_call_rhs_p(nth(1, lastb), lastctx, mod_))) { initb } else { pref });
+                if chk_pref.is_none() {
+                    sym("safe")
+                } else {
+                    xa_o2_cf_ext_loop(vec![vec![vec![sym("let*"), chk_pref, 0], chkctx, None]], "", true, mod_, sym("safe"))
+                }
+            }
+        }
+    }
+}
+
+/// Prove a `let*` binding can safely live in a caller-saved scratch register across its live range (or full remaining scope).
+pub fn xa_cg_letstar_scratch_ok_p(vname: Val, isfix: Val, sreg: Val, rembnds: Val, body: Val, ctx: Val, tailo2: Val, mod_: Val) -> Val {
+    if sreg.is_none() {
+        None
+    } else {
+        let res = xa_cg_letstar_scratch_res(vname, isfix, sreg, rembnds, body, ctx, tailo2, mod_);
+        if res.is_none() {
+            None
+        } else if ((sreg == 8) && (res == sym("dyn-cca"))) {
+            None
+        } else {
+            true
+        }
+    }
+}
+
+/// Select the first available caller-saved scratch register (including dead intra-`let*` scratch regs) proven call-free over `vname`'s live range.
+pub fn xa_cg_letstar_pick_scratch(cands: Val, vname: Val, isfix: Val, rembnds: Val, body: Val, ctx: Val, savedenv: Val, remexprs: Val, tailo2: Val, mod_: Val) -> Val {
+    let fp = xa_pick_free_scratch_pair_dead(cands, ctx, savedenv, remexprs, None);
+    let ff = head(fp);
+    let fn8 = tail(fp);
+    if ff.is_none() {
+        None
+    } else {
+        let res = xa_cg_letstar_scratch_res(vname, isfix, ff, rembnds, body, ctx, tailo2, mod_);
+        if res.is_none() {
+            None
+        } else if (res == sym("dyn-cca")) {
+            fn8
+        } else {
+            ff
         }
     }
 }
 
 /// Sequentially evaluate and bind `let*` bindings into free regs, reclaimed regs, scratch regs, or stack slots with BCE facts.
-pub fn xa_cg_letstar_loop(bnds: Val, tailo2: Val, allowscr: Val, body: Val, ctx: Val, mod_: Val) -> Val {
+pub fn xa_cg_letstar_loop(bnds: Val, tailo2: Val, allowscr: Val, body: Val, savedenv: Val, ctx: Val, mod_: Val) -> Val {
     if bnds.is_none() {
         cons(ctx, mod_)
     } else {
@@ -3819,15 +4025,16 @@ pub fn xa_cg_letstar_loop(bnds: Val, tailo2: Val, allowscr: Val, body: Val, ctx:
         let isbox = (xa_avl_get(vname, xa_fnctx_xfcboxed(ctx))).is_none().is_none();
         let ismut = (xa_avl_get(vname, xa_fnctx_xfcmut(ctx))).is_none().is_none();
         if (fregs.is_none().is_none() && isbox.is_none() && ismut.is_none()) {
-            xa_cg_letstar_reg(vname, rhs, head(fregs), tail(fregs), tail(bnds), tailo2, allowscr, body, ctx, mod_)
+            xa_cg_letstar_reg(vname, rhs, head(fregs), tail(fregs), tail(bnds), tailo2, allowscr, body, savedenv, ctx, mod_)
         } else if (al_truthy(tailo2) && isbox.is_none() && ismut.is_none()) {
-            xa_cg_letstar_reclaim(vname, rhs, tail(bnds), allowscr, body, ctx, mod_)
+            xa_cg_letstar_reclaim(vname, rhs, tail(bnds), allowscr, body, savedenv, ctx, mod_)
         } else {
             let iscapt = (xa_avl_get(vname, xa_fnctx_xfccapt(ctx))).is_none().is_none();
             let isfix = xa_fix_flag(isbox, ismut, rhs, ctx, mod_);
-            let sreg = (if (al_truthy(allowscr) && isbox.is_none() && ismut.is_none() && iscapt.is_none()) { xa_cg_letstar_pick_scratch(vec![8, 9, 11], vname, isfix, tail(bnds), body, ctx, tailo2, mod_) } else { None });
+            let remexprs = (if (al_truthy(allowscr) && isbox.is_none() && ismut.is_none() && iscapt.is_none()) { cons(rhs, xa_append_fast(xa_bnds_rhss(tail(bnds), None), body)) } else { None });
+            let sreg = (if (al_truthy(allowscr) && isbox.is_none() && ismut.is_none() && iscapt.is_none()) { xa_cg_letstar_pick_scratch(vec![8, 9, 11], vname, isfix, tail(bnds), body, ctx, savedenv, remexprs, tailo2, mod_) } else { None });
             if sreg.is_none().is_none() {
-                xa_cg_letstar_scratch(vname, rhs, isfix, sreg, tail(bnds), tailo2, allowscr, body, ctx, mod_)
+                xa_cg_letstar_scratch(vname, rhs, isfix, sreg, tail(bnds), tailo2, allowscr, body, savedenv, ctx, mod_)
             } else {
                 let sp = xa_ctx_alloc_slot(ctx);
                 let sl = head(sp);
@@ -3841,14 +4048,14 @@ pub fn xa_cg_letstar_loop(bnds: Val, tailo2: Val, allowscr: Val, body: Val, ctx:
                 let nfix0 = cons(cons(vname, isfix), xa_fnctx_xfcfix(ctx2));
                 let nfix = xa_bce_add_bnd(vname, loc, rhs, ctx, nenv, nfix0, mod2);
                 let ctx3 = xa_fnctx_upd(ctx2, _env, nenv, _fix, nfix);
-                xa_cg_letstar_loop(tail(bnds), tailo2, allowscr, body, ctx3, mod3)
+                xa_cg_letstar_loop(tail(bnds), tailo2, allowscr, body, savedenv, ctx3, mod3)
             }
         }
     }
 }
 
 /// Evaluate a `let*` binding into a caller-saved scratch register and install it immediately into the lexical environment.
-pub fn xa_cg_letstar_scratch(vname: Val, rhs: Val, isfix: Val, sreg: Val, rembnds: Val, tailo2: Val, allowscr: Val, body: Val, ctx: Val, mod_: Val) -> Val {
+pub fn xa_cg_letstar_scratch(vname: Val, rhs: Val, isfix: Val, sreg: Val, rembnds: Val, tailo2: Val, allowscr: Val, body: Val, savedenv: Val, ctx: Val, mod_: Val) -> Val {
     let saved = xa_fnctx_xfcslot(ctx);
     let ev = (if al_truthy(xa_atom_p(rhs)) { cons(ctx, xa_emit_atom_into(rhs, sreg, ctx, mod_)) } else { {
     let rr = xa_cg_expr(rhs, None, ctx, mod_);
@@ -3860,11 +4067,11 @@ pub fn xa_cg_letstar_scratch(vname: Val, rhs: Val, isfix: Val, sreg: Val, rembnd
     let nfix0 = cons(cons(vname, isfix), xa_fnctx_xfcfix(ctx1));
     let nfix = xa_bce_add_bnd(vname, loc, rhs, ctx, nenv, nfix0, tail(ev));
     let ctx2 = xa_ctx_with_fix(xa_ctx_with_env(ctx1, nenv), nfix);
-    xa_cg_letstar_loop(rembnds, tailo2, allowscr, body, ctx2, tail(ev))
+    xa_cg_letstar_loop(rembnds, tailo2, allowscr, body, savedenv, ctx2, tail(ev))
 }
 
 /// Evaluate a tail-position `-O2` `let*` binding and place it in a reclaimed dead register, scratch register, or stack slot.
-pub fn xa_cg_letstar_reclaim(vname: Val, rhs: Val, rembnds: Val, allowscr: Val, body: Val, ctx: Val, mod_: Val) -> Val {
+pub fn xa_cg_letstar_reclaim(vname: Val, rhs: Val, rembnds: Val, allowscr: Val, body: Val, savedenv: Val, ctx: Val, mod_: Val) -> Val {
     let isfix = xa_fix_flag(None, None, rhs, ctx, mod_);
     let saved = xa_fnctx_xfcslot(ctx);
     let ev = (if al_truthy(xa_atom_p(rhs)) { cons(ctx, xa_emit_atom_into(rhs, 0, ctx, mod_)) } else { {
@@ -3883,10 +4090,10 @@ pub fn xa_cg_letstar_reclaim(vname: Val, rhs: Val, rembnds: Val, allowscr: Val, 
         let nfix0 = cons(cons(vname, isfix), xa_fnctx_xfcfix(ctx1));
         let nfix = xa_bce_add_bnd(vname, loc, rhs, ctx, nenv, nfix0, mod2);
         let ctx2 = xa_fnctx_upd(ctx1, _env, nenv, _freeregs, tail(nfregs), _fix, nfix);
-        xa_cg_letstar_loop(rembnds, true, allowscr, body, ctx2, mod2)
+        xa_cg_letstar_loop(rembnds, true, allowscr, body, savedenv, ctx2, mod2)
     } else {
         let iscapt = (xa_avl_get(vname, xa_fnctx_xfccapt(ctx1))).is_none().is_none();
-        let sreg = (if (al_truthy(allowscr) && iscapt.is_none()) { xa_cg_letstar_pick_scratch(vec![8, 9, 11], vname, isfix, rembnds, body, ctx1, true, mod1) } else { None });
+        let sreg = (if (al_truthy(allowscr) && iscapt.is_none()) { xa_cg_letstar_pick_scratch(vec![8, 9, 11], vname, isfix, rembnds, body, ctx1, savedenv, remexprs, true, mod1) } else { None });
         if sreg.is_none().is_none() {
             let mod2 = xa_emit(mod1, mov_rr(sreg, 0));
             let loc = vec![0, sreg, 0];
@@ -3894,7 +4101,7 @@ pub fn xa_cg_letstar_reclaim(vname: Val, rhs: Val, rembnds: Val, allowscr: Val, 
             let nfix0 = cons(cons(vname, isfix), xa_fnctx_xfcfix(ctx1));
             let nfix = xa_bce_add_bnd(vname, loc, rhs, ctx, nenv, nfix0, mod2);
             let ctx2 = xa_ctx_with_fix(xa_ctx_with_env(ctx1, nenv), nfix);
-            xa_cg_letstar_loop(rembnds, true, allowscr, body, ctx2, mod2)
+            xa_cg_letstar_loop(rembnds, true, allowscr, body, savedenv, ctx2, mod2)
         } else {
             let sp = xa_ctx_alloc_slot(ctx1);
             let sl = head(sp);
@@ -3905,15 +4112,15 @@ pub fn xa_cg_letstar_reclaim(vname: Val, rhs: Val, rembnds: Val, allowscr: Val, 
             let nfix0 = cons(cons(vname, isfix), xa_fnctx_xfcfix(ctx2));
             let nfix = xa_bce_add_bnd(vname, loc, rhs, ctx, nenv, nfix0, mod2);
             let ctx3 = xa_fnctx_upd(ctx2, _env, nenv, _freeregs, None, _fix, nfix);
-            xa_cg_letstar_loop(rembnds, true, allowscr, body, ctx3, mod2)
+            xa_cg_letstar_loop(rembnds, true, allowscr, body, savedenv, ctx3, mod2)
         }
     }
 }
 
 /// Evaluate a `let*` binding into a free callee-saved register, using the atomic fast path when possible.
-pub fn xa_cg_letstar_reg(vname: Val, rhs: Val, reg: Val, remregs: Val, rembnds: Val, tailo2: Val, allowscr: Val, body: Val, ctx: Val, mod_: Val) -> Val {
+pub fn xa_cg_letstar_reg(vname: Val, rhs: Val, reg: Val, remregs: Val, rembnds: Val, tailo2: Val, allowscr: Val, body: Val, savedenv: Val, ctx: Val, mod_: Val) -> Val {
     if al_truthy(xa_atom_p(rhs)) {
-        xa_cg_letstar_reg_atom(vname, rhs, reg, remregs, rembnds, tailo2, allowscr, body, ctx, mod_)
+        xa_cg_letstar_reg_atom(vname, rhs, reg, remregs, rembnds, tailo2, allowscr, body, savedenv, ctx, mod_)
     } else {
         let isfix = xa_fix_flag(None, None, rhs, ctx, mod_);
         let saved = xa_fnctx_xfcslot(ctx);
@@ -3925,12 +4132,12 @@ pub fn xa_cg_letstar_reg(vname: Val, rhs: Val, reg: Val, remregs: Val, rembnds: 
         let nfix0 = cons(cons(vname, isfix), xa_fnctx_xfcfix(ctx1));
         let nfix = xa_bce_add_bnd(vname, loc, rhs, ctx, nenv, nfix0, mod2);
         let ctx2 = xa_fnctx_upd(ctx1, _env, nenv, _freeregs, remregs, _fix, nfix);
-        xa_cg_letstar_loop(rembnds, tailo2, allowscr, body, ctx2, mod2)
+        xa_cg_letstar_loop(rembnds, tailo2, allowscr, body, savedenv, ctx2, mod2)
     }
 }
 
 /// Fast path loading an atomic `let*` RHS directly into a callee-saved register and recording its BCE/type facts.
-pub fn xa_cg_letstar_reg_atom(vname: Val, rhs: Val, reg: Val, remregs: Val, rembnds: Val, tailo2: Val, allowscr: Val, body: Val, ctx: Val, mod_: Val) -> Val {
+pub fn xa_cg_letstar_reg_atom(vname: Val, rhs: Val, reg: Val, remregs: Val, rembnds: Val, tailo2: Val, allowscr: Val, body: Val, savedenv: Val, ctx: Val, mod_: Val) -> Val {
     let isfix = xa_fix_flag(None, None, rhs, ctx, mod_);
     let mod2 = xa_emit_atom_into(rhs, reg, ctx, mod_);
     let loc = vec![0, reg, 0];
@@ -3938,7 +4145,7 @@ pub fn xa_cg_letstar_reg_atom(vname: Val, rhs: Val, reg: Val, remregs: Val, remb
     let nfix0 = cons(cons(vname, isfix), xa_fnctx_xfcfix(ctx));
     let nfix = xa_bce_add_bnd(vname, loc, rhs, ctx, nenv, nfix0, mod2);
     let ctx2 = xa_fnctx_upd(ctx, _env, nenv, _freeregs, remregs, _fix, nfix);
-    xa_cg_letstar_loop(rembnds, tailo2, allowscr, body, ctx2, mod2)
+    xa_cg_letstar_loop(rembnds, tailo2, allowscr, body, savedenv, ctx2, mod2)
 }
 
 /// Compile `(let* ((v e) ...) body ...)` with sequential scoping, `-O2` register reclamation, and scope restoration on exit.
@@ -3953,7 +4160,7 @@ pub fn xa_cg_letstar(args: Val, intail: Val, ctx: Val, mod_: Val) -> Val {
     let allowscr = (if al_truthy(xa_cmod_o2_p(mod_)) { (xa_fnctx_xfcleaf(ctx).is_none() && (!(intail == 2))) } else { None });
     let initregs = (if al_truthy(tailo2) { xa_o2_reclaim_tail_regs(savedenv, savedregs, xa_append_fast(xa_bnds_rhss(bnds, None), body)) } else { savedregs });
     let ctx0 = (if al_truthy(tailo2) { xa_ctx_with_freeregs(ctx, initregs) } else { ctx });
-    let bd = xa_cg_letstar_loop(bnds, tailo2, allowscr, body, ctx0, mod_);
+    let bd = xa_cg_letstar_loop(bnds, tailo2, allowscr, body, savedenv, ctx0, mod_);
     let ctx1 = head(bd);
     let mod1 = tail(bd);
     let rb = xa_cg_seq(body, intail, ctx1, mod1);
@@ -6564,15 +6771,7 @@ pub fn xa_cg_branch_equal(e1: Val, e2: Val, wanttrue: Val, lbl: Val, ctx: Val, m
         xa_cg_branch_eq_cstr(e2, e1, wanttrue, lbl, ctx, mod_)
     } else {
         let pr = xa_cg_pair_args(e1, e2, ctx, mod_);
-        let ctx1 = head(pr);
-        let m0 = tail(pr);
-        if al_truthy(wanttrue) {
-            xa_cg_branch_equal_true_to(lbl, ctx1, m0)
-        } else {
-            let lp = xa_cmod_label(".Lk", m0);
-            let lok = head(lp);
-            cons(ctx1, xa_emit(xa_emit(tail(lp), cmp_rr(7, 6)), jcc("e", lok), call("rt_equal_bool"), cmp_ri(0, 0), jcc("e", lbl), label(lok)))
-        }
+        cons(head(pr), xa_emit(tail(pr), call("rt_equal_bool"), cmp_ri(0, 0), jcc(xa_pick_cc("ne", wanttrue), lbl)))
     }
 }
 
@@ -6618,11 +6817,6 @@ pub fn xa_cg_branch_eq_cstr_true_with(slen: Val, c0: Val, lbl: Val, ctx: Val, mo
     let lp = xa_cmod_label(".Lf", mod_);
     let lfail = head(lp);
     cons(ctx, xa_emit(xa_emit(tail(lp), cmp_rr(0, 6)), jcc("e", lbl), lea_rm(1, 0, -2), test_ri(1, 7), jcc("ne", lfail), mov_rm(1, 0, 6), cmp_ri(1, slen), jcc("ne", lfail), movzx_rm8(1, 0, 14), cmp_ri(1, c0), jcc("ne", lfail), mov_rr(7, 0), call("rt_equal_bool"), cmp_ri(0, 0), jcc("ne", lbl), label(lfail)))
-}
-
-/// Emit the jump-on-true general `(equal a b)` branch with pointer-equality fast path before `rt_equal_bool`.
-pub fn xa_cg_branch_equal_true_to(lbl: Val, ctx: Val, mod_: Val) -> Val {
-    cons(ctx, xa_emit(mod_, cmp_rr(7, 6), jcc("e", lbl), call("rt_equal_bool"), cmp_ri(0, 0), jcc("ne", lbl)))
 }
 
 /// Emit a completely inline equality branch against a 1-byte string literal (checking string tag, len == 1, and byte 0).
@@ -7101,6 +7295,12 @@ pub fn xa_cg_builtin_checked(hname: Val, binfo: Val, args: Val, argc: Val, intai
         } else {
             xa_cg_fixed2("rt_b_bytes_skip_ws", args, intail, ctx, mod_)
         }
+    } else if ((argc == 3) && (hname == "bytes-find-byte")) {
+        if (xa_env_has_xmm_p(xa_fnctx_xfcenv(ctx)).is_none() && (xa_expr_type(head(args), ctx, mod_) == "str") && al_truthy(xa_expr_fixnum_p(nth(1, args), ctx, mod_)) && al_truthy(xa_expr_fixnum_p(nth(2, args), ctx, mod_))) {
+            xa_cg_fixed3("rt_b_bytes_find_byte_raw", args, intail, ctx, mod_)
+        } else {
+            xa_cg_fixed3("rt_b_bytes_find_byte", args, intail, ctx, mod_)
+        }
     } else if ((argc == 1) && (hname == "reverse")) {
         if (al_truthy(xa_cmod_o2_p(mod_)) && symbolp(head(args)) && al_truthy(xa_unshadowed_builtin_p("reverse", ctx, mod_)) && al_truthy({
     let pname = head(args).to_string();
@@ -7283,7 +7483,7 @@ pub fn xa_cg_inline_pvecref_over(ty: Val, sub: Val, isi32: Val, slowlbl: Val, ar
     }
 }
 
-/// Emit inline `i64-vec-ref` indexed load with optional BCE bounds-check elision and cold-path fallback.
+/// Emits a checked packed i64 load, boxing it on fixnum overflow and eliding bounds checks when proven.
 pub fn xa_cg_inline_i64vecref_over(args: Val, intail: Val, ctx: Val, mod_: Val) -> Val {
     let vexpr = head(args);
     let iexpr = nth(1, args);
@@ -7293,16 +7493,16 @@ pub fn xa_cg_inline_i64vecref_over(args: Val, intail: Val, ctx: Val, mod_: Val) 
     let inb = xa_bce_inbounds_p(vexpr, iexpr, ctx, mod_);
     let pr = xa_cg_pair_args(vexpr, iexpr, ctx, mod_);
     let ctx1 = head(pr);
+    let lp = xa_cmod_label(".Ld", tail(pr));
+    let ldone = head(lp);
     if (al_truthy(isi64v) && al_truthy(ifix) && al_truthy(inb)) {
-        cons(ctx1, xa_emit(xa_emit(tail(pr), lea_rm(2, 7, 11)), add_rr(2, 6), mov_rm(0, 2, 0), shl_ri(0, 3), xa_finish_tail(intail, ctx1)))
+        cons(ctx1, xa_emit(xa_emit(tail(lp), lea_rm(2, 7, 11)), add_rr(2, 6), mov_rm(0, 2, 0), xa_cg_raw_i64_box_rax(ldone), xa_finish_tail(intail, ctx1)))
     } else {
-        let lp1 = xa_cmod_label(".Ls", tail(pr));
+        let lp1 = xa_cmod_label(".Ls", tail(lp));
         let lslow = head(lp1);
-        let lp2 = xa_cmod_label(".Ld", tail(lp1));
-        let ldone = head(lp2);
-        let m7 = xa_cg_i64vec_tag5_chk(isi64v, 7, lslow, tail(lp2));
+        let m7 = xa_cg_i64vec_tag5_chk(isi64v, 7, lslow, tail(lp1));
         let m8 = xa_cg_vecref_idx_tag(ifix, lslow, m7);
-        cons(ctx1, xa_emit((if al_truthy(inb) { m8 } else { xa_emit(m8, mov_rm(1, 7, 3), shl_ri(1, 3), cmp_rr(6, 1), jcc("ae", lslow)) }), lea_rm(2, 7, 11), add_rr(2, 6), mov_rm(0, 2, 0), shl_ri(0, 3), label(ldone), xa_cmod_emit_cold(vec![0, lslow]), xa_cmod_emit_cold(vec![9, "rt_b_i64_vec_ref"]), xa_cmod_emit_cold(vec![7, ldone]), xa_finish_tail(intail, ctx1)))
+        cons(ctx1, xa_emit((if al_truthy(inb) { m8 } else { xa_emit(m8, mov_rm(1, 7, 3), shl_ri(1, 3), cmp_rr(6, 1), jcc("ae", lslow)) }), lea_rm(2, 7, 11), add_rr(2, 6), mov_rm(0, 2, 0), xa_cg_raw_i64_box_rax(ldone), xa_cmod_emit_cold(vec![0, lslow]), xa_cmod_emit_cold(vec![9, "rt_b_i64_vec_ref"]), xa_cmod_emit_cold(vec![7, ldone]), xa_finish_tail(intail, ctx1)))
     }
 }
 
@@ -7854,13 +8054,34 @@ pub fn xa_cg_fixed2(flbl: Val, args: Val, intail: Val, ctx: Val, mod_: Val) -> V
     cons(head(pr), xa_finish_tail(intail, head(pr), m1))
 }
 
-/// Emit a 3-argument runtime helper call (`rdi`, `rsi`, `rdx`), spilling the first two only when the third is non-atomic.
-pub fn xa_cg_fixed3(flbl: Val, args: Val, intail: Val, ctx: Val, mod_: Val) -> Val {
-    let a1 = head(args);
-    let a2 = nth(1, args);
-    let a3 = nth(2, args);
+/// Check whether an atomic expression is pure, non-mutable, and guaranteed not to trap as an unbound global.
+pub fn xa_cg_atom_pure_local_p(expr: Val, ctx: Val) -> Val {
+    if (expr.is_none() || numberp(expr) || stringp(expr)) {
+        true
+    } else if symbolp(expr) {
+        let sname = expr.to_string();
+        ((xa_lex_lookup(sname, xa_fnctx_xfcenv(ctx))).is_none().is_none() && ((xa_avl_get(sname, xa_fnctx_xfcmut(ctx))).is_none() && (xa_avl_get(sname, xa_fnctx_xfcboxed(ctx))).is_none()))
+    } else if (pairp(expr) && symbolp(head(expr)) && (head(expr).to_string() == "quote")) {
+        true
+    } else {
+        None
+    }
+}
+
+/// Evaluate 3 arguments into `rdi` (7), `rsi` (6), `rdx` (2), avoiding stack spills when `a3` or both `(a1, a2)` are pure atoms.
+pub fn xa_cg_load3_args(a1: Val, a2: Val, a3: Val, ctx: Val, mod_: Val) -> Val {
     if al_truthy(xa_atom_in_p(a3, ctx)) {
-        xa_cg_fixed3_atom3(flbl, a1, a2, a3, intail, ctx, mod_)
+        let pr = xa_cg_pair_args(a1, a2, ctx, mod_);
+        let m1 = xa_emit_atom_into(a3, 2, head(pr), tail(pr));
+        cons(head(pr), m1)
+    } else if (al_truthy(xa_atom_in_p(a1, ctx)) && al_truthy(xa_cg_atom_pure_local_p(a1, ctx)) && al_truthy(xa_atom_in_p(a2, ctx)) && al_truthy(xa_cg_atom_pure_local_p(a2, ctx))) {
+        let saved = xa_fnctx_xfcslot(ctx);
+        let r3 = xa_cg_expr(a3, None, ctx, mod_);
+        let ctx1 = xa_ctx_restore_car(saved, r3);
+        let __th_1 = xa_emit(tail(r3), mov_rr(2, 0));
+        let __th_2 = xa_emit_atom_into(a1, 7, ctx1, __th_1);
+        let __th_3 = xa_emit_atom_into(a2, 6, ctx1, __th_2);
+        cons(ctx1, __th_3)
     } else {
         let saved = xa_fnctx_xfcslot(ctx);
         let sp = xa_ctx_alloc_slots(2, ctx);
@@ -7875,16 +8096,42 @@ pub fn xa_cg_fixed3(flbl: Val, args: Val, intail: Val, ctx: Val, mod_: Val) -> V
         let m2 = xa_emit(tail(r2), mov_mr(5, xa_slot_off(s1), 0));
         let r3 = xa_cg_expr(a3, None, ctx3, m2);
         let ctx4 = xa_ctx_restore_car(saved, r3);
-        cons(ctx4, xa_emit(xa_emit(tail(r3), mov_rr(2, 0)), mov_rm(7, 5, xa_slot_off(s0)), mov_rm(6, 5, xa_slot_off(s1)), call(flbl), xa_finish_tail(intail, ctx4)))
+        cons(ctx4, xa_emit(xa_emit(tail(r3), mov_rr(2, 0)), mov_rm(7, 5, xa_slot_off(s0)), mov_rm(6, 5, xa_slot_off(s1))))
     }
 }
 
-/// Fast path for 3-argument runtime calls when the third argument is atomic and can load directly into `rdx`.
-pub fn xa_cg_fixed3_atom3(flbl: Val, a1: Val, a2: Val, a3: Val, intail: Val, ctx: Val, mod_: Val) -> Val {
-    let pr = xa_cg_pair_args(a1, a2, ctx, mod_);
-    let m1 = xa_emit_atom_into(a3, 2, head(pr), tail(pr));
-    let m2 = xa_emit(m1, call(flbl));
-    cons(head(pr), xa_finish_tail(intail, head(pr), m2))
+/// Emit an `-O2` inline nursery fast path for FBIP `i64-vec-set` / `put`, falling back to cold `rt_fbip_i64_vec_set` when tenured/OOB/negative.
+pub fn xa_cg_inline_fbip_i64vecset(a1: Val, a2: Val, a3: Val, intail: Val, ctx: Val, mod_: Val) -> Val {
+    let isi64v = (xa_expr_type(a1, ctx, mod_) == "i64-vec");
+    let ifix = xa_expr_fixnum_p(a2, ctx, mod_);
+    let vfix = xa_expr_fixnum_p(a3, ctx, mod_);
+    let inb = xa_bce_inbounds_p(a1, a2, ctx, mod_);
+    let pr = xa_cg_load3_args(a1, a2, a3, ctx, mod_);
+    let ctx1 = head(pr);
+    let lp1 = xa_cmod_label(".Ls", tail(pr));
+    let lslow = head(lp1);
+    let lp2 = xa_cmod_label(".Ld", tail(lp1));
+    let ldone = head(lp2);
+    let m1 = xa_cg_i64vec_tag5_chk(isi64v, 7, lslow, tail(lp2));
+    let m2 = (if al_truthy(ifix) { m1 } else { xa_emit(m1, test_ri(6, 7), jcc("ne", lslow)) });
+    let m3 = (if al_truthy(vfix) { m2 } else { xa_emit(m2, test_ri(2, 7), jcc("ne", lslow)) });
+    let m4 = xa_emit(m3, mov_rgs(10, 320), cmp_ri(10, 2), jcc("e", lslow), mov_rgs(10, 16), mov_rgs(11, 65488), cmp_rr(10, 11), cmovcc("b", 10, 11), lea_rm(11, 7, -5), cmp_rr(11, 10), jcc("b", lslow), mov_rgs(10, 24), cmp_rr(11, 10), jcc("ae", lslow));
+    let m5 = (if al_truthy(inb) { m4 } else { xa_emit(m4, mov_rm(1, 7, 3), shl_ri(1, 3), cmp_rr(6, 1), jcc("ae", lslow)) });
+    cons(ctx1, xa_emit(m5, lea_rm(1, 7, 11), add_rr(1, 6), mov_rr(0, 2), sar_ri(0, 3), mov_mr(1, 0, 0), mov_rr(0, 7), label(ldone), xa_cmod_emit_cold(vec![0, lslow]), xa_cmod_emit_cold(vec![9, "rt_fbip_i64_vec_set"]), xa_cmod_emit_cold(vec![7, ldone]), xa_finish_tail(intail, ctx1)))
+}
+
+/// Emit a 3-argument runtime helper call (`rdi`, `rsi`, `rdx`), specializing `-O2` FBIP `i64-vec-set` inline and avoiding unnecessary spills.
+pub fn xa_cg_fixed3(flbl: Val, args: Val, intail: Val, ctx: Val, mod_: Val) -> Val {
+    let a1 = head(args);
+    let a2 = nth(1, args);
+    let a3 = nth(2, args);
+    if (al_truthy(xa_cmod_o2_p(mod_)) && (flbl == "rt_fbip_i64_vec_set") && xa_fnctx_xfcleaf(ctx).is_none()) {
+        xa_cg_inline_fbip_i64vecset(a1, a2, a3, intail, ctx, mod_)
+    } else {
+        let pr = xa_cg_load3_args(a1, a2, a3, ctx, mod_);
+        let m1 = xa_emit(tail(pr), call(flbl));
+        cons(head(pr), xa_finish_tail(intail, head(pr), m1))
+    }
 }
 
 /// Emit a 4-argument runtime helper call (`rdi`, `rsi`, `rdx`, `rcx`), spilling earlier args when args 3-4 are non-atomic.
@@ -8704,7 +8951,7 @@ pub fn xa_cg_raw_f64_ref(args: Val, intail: Val, ctx: Val, mod_: Val) -> Val {
     }
 }
 
-/// Unbox rax into a raw 64-bit integer field at `[r10+off]` via inline fixnum shift or cold `rt_val_to_i64` for bignums.
+/// Unbox rax into a raw 64-bit integer field via inline fixnum shift or checked bignum conversion.
 pub fn xa_cg_raw_i64_unbox_rax(isfix: Val, off: Val, mod_: Val) -> Val {
     if al_truthy(isfix) {
         let m1 = xa_emit(mod_, sar_ri(0, 3));
@@ -8714,7 +8961,7 @@ pub fn xa_cg_raw_i64_unbox_rax(isfix: Val, off: Val, mod_: Val) -> Val {
         let lslow = head(lp1);
         let lp2 = xa_cmod_label(".Li64s", tail(lp1));
         let lstore = head(lp2);
-        xa_emit(xa_emit(tail(lp2), test_ri(0, 7)), jcc("ne", lslow), sar_ri(0, 3), label(lstore), mov_mr(10, off, 0), xa_cmod_emit_cold(vec![0, lslow]), xa_cmod_emit_cold(vec![1, 7, 0]), xa_cmod_emit_cold(vec![18, 10]), xa_cmod_emit_cold(vec![18, 10]), xa_cmod_emit_cold(vec![9, "rt_val_to_i64"]), xa_cmod_emit_cold(vec![19, 10]), xa_cmod_emit_cold(vec![19, 10]), xa_cmod_emit_cold(vec![7, lstore]))
+        xa_emit(xa_emit(tail(lp2), test_ri(0, 7)), jcc("ne", lslow), sar_ri(0, 3), label(lstore), mov_mr(10, off, 0), xa_cmod_emit_cold(vec![0, lslow]), xa_cmod_emit_cold(vec![1, 7, 0]), xa_cmod_emit_cold(vec![18, 10]), xa_cmod_emit_cold(vec![18, 10]), xa_cmod_emit_cold(vec![9, "rt_val_to_raw_i64"]), xa_cmod_emit_cold(vec![19, 10]), xa_cmod_emit_cold(vec![19, 10]), xa_cmod_emit_cold(vec![7, lstore]))
     }
 }
 
@@ -8829,7 +9076,7 @@ pub fn xa_cg_inline_eq_imm(expr: Val, imm: Val, intail: Val, ctx: Val, mod_: Val
     cons(ctx1, __th_3)
 }
 
-/// Compile `(equal a b)` inline: reduce to `eq` for immediate/symbol literals, else pointer-eq fast path before `rt_equal_bool`.
+/// Reduce `equal` against immediate or symbol literals to `eq`, using structural equality otherwise.
 pub fn xa_cg_inline_equal_over(args: Val, intail: Val, ctx: Val, mod_: Val) -> Val {
     let e1 = head(args);
     let e2 = nth(1, args);
@@ -8837,16 +9084,9 @@ pub fn xa_cg_inline_equal_over(args: Val, intail: Val, ctx: Val, mod_: Val) -> V
         xa_cg_inline_eq_over(args, intail, ctx, mod_)
     } else {
         let pr = xa_cg_pair_args(e1, e2, ctx, mod_);
-        let lp = xa_cmod_label(".Ld", tail(pr));
-        let ldone = head(lp);
-        let m3 = xa_emit(tail(lp), mov_rrip(0, "rt_val_t"));
-        let m4 = xa_emit(m3, cmp_rr(7, 6));
-        let m5 = xa_emit(m4, jcc("e", ldone));
-        let m6 = xa_emit(m5, call("rt_equal_bool"));
-        let m7 = xa_emit(m6, cmp_ri(0, 0));
-        let m8 = xa_emit_bool_cmov("ne", m7);
-        let m9 = xa_emit(m8, label(ldone));
-        cons(head(pr), xa_finish_tail(intail, head(pr), m9))
+        let ctx1 = head(pr);
+        let m1 = xa_emit(tail(pr), call("rt_equal_bool"), cmp_ri(0, 0));
+        cons(ctx1, xa_finish_tail(intail, ctx1, xa_emit_bool_cmov("ne", m1)))
     }
 }
 
@@ -11596,7 +11836,7 @@ pub fn xa_licm_arg_inv_or_lit_p(a: Val, invset: Val, shad: Val, ctx: Val) -> Val
         true
     } else if (numberp(a) && al_truthy(xa_fixnum_fits(a))) {
         true
-    } else if (a.is_none() || al_eq(a, true) || stringp(a)) {
+    } else if (a.is_none() || stringp(a)) {
         true
     } else if symbolp(a) {
         let nm = a.to_string();
@@ -11714,8 +11954,8 @@ pub fn xa_licm_call_args_match_ptypes_p(args: Val, ptypes: Val, shad: Val, ctx: 
     }
 }
 
-/// Determine if a pure, non-allocating user call with invariant/literal args is safe to hoist to a loop preheader, returning its type.
-pub fn xa_licm_pure_call_type(hn: Val, args: Val, invset: Val, shad: Val, ctx: Val, mod_: Val, has_cfext: Val, has_xmm: Val, uncondok: Val) -> Val {
+/// Return the type of a scalar, total, non-allocating call whose arguments are safe to hoist.
+pub fn xa_licm_pure_call_type(hn: Val, args: Val, invset: Val, shad: Val, ctx: Val, mod_: Val, has_cfext: Val, has_xmm: Val) -> Val {
     if (al_truthy(has_cfext) || al_truthy(has_xmm) || al_truthy(xa_cmod_sandbox_p(mod_)) || (!xa_cmod_xcmprof(mod_).is_none()) || al_truthy(xa_trace_active_p(mod_))) {
         None
     } else if ((hn == xa_fnctx_xfcfn(ctx)) || (!(xa_avl_get(hn, shad)).is_none()) || (!(xa_lex_lookup(hn, xa_fnctx_xfcenv(ctx))).is_none())) {
@@ -11732,7 +11972,7 @@ pub fn xa_licm_pure_call_type(hn: Val, args: Val, invset: Val, shad: Val, ctx: V
                 None
             } else if (xa_licm_args_inv_or_lit_p(args, invset, shad, ctx)).is_none() {
                 None
-            } else if (if al_truthy(uncondok) { uncondok } else { (if al_truthy(xa_o2_fn_total_p(hn, mod_)) { xa_licm_call_args_match_ptypes_p(args, xa_typ_fn_params(hn, mod_), shad, ctx, mod_) } else { None }) }).is_none() {
+            } else if ((xa_o2_fn_total_p(hn, mod_)).is_none() || (xa_licm_call_args_match_ptypes_p(args, xa_typ_fn_params(hn, mod_), shad, ctx, mod_)).is_none() || (xa_o2_callee_single_ret_p(hn, mod_)).is_none()) {
                 None
             } else if al_truthy(xa_fn_returns_raw_i64_p(hn, mod_)) {
                 None
@@ -11750,34 +11990,8 @@ pub fn xa_licm_pure_call_type(hn: Val, args: Val, invset: Val, shad: Val, ctx: V
     }
 }
 
-/// Determine if an unconditional container read (`map-get`, `vec-ref`, `i32/u8-vec-ref`, `at`) on invariant args is hoistable into a GPR.
-pub fn xa_licm_pure_read_type(expr: Val, hn: Val, args: Val, invset: Val, shad: Val, ctx: Val, mod_: Val, has_cfext: Val, has_xmm: Val, uncondok: Val) -> Val {
-    if (uncondok.is_none() || al_truthy(has_cfext) || al_truthy(has_xmm) || (!(xa_avl_get(hn, shad)).is_none()) || (xa_unshadowed_builtin_p(hn, ctx, mod_)).is_none() || (!(xa_list_len(args) == 2))) {
-        None
-    } else {
-        let a0 = head(args);
-        let a1 = nth(1, args);
-        if (xa_licm_inv_param_p(a0, invset, shad, ctx)).is_none() {
-            None
-        } else {
-            let pt = xa_expr_type(a0, ctx, mod_);
-            let ok = (if ((hn == "map-get") || (hn == "get")) { (if (pt == "map") { xa_licm_arg_inv_or_lit_p(a1, invset, shad, ctx) } else { None }) } else { (if ((numberp(a1) && al_truthy(xa_fixnum_fits(a1))) || al_truthy(xa_licm_inv_param_p(a1, invset, shad, ctx))) { (if ((hn == "i32-vec-ref") || (hn == "u8-vec-ref")) { true } else { (if (hn == "vec-ref") { al_or(xa_boxed_vec_type_p(pt, mod_), || (xa_o2_mod_has_raw_struct_p(mod_).is_none() && ((pt == "vec") || (pt == 0)))) } else { (if (hn == "at") { al_or(xa_boxed_vec_type_p(pt, mod_), || (((pt == "vec") && xa_o2_mod_has_raw_struct_p(mod_).is_none()) || ((pt == "i32-vec") || (pt == "u8-vec")))) } else { None }) }) }) } else { None }) });
-            if al_truthy(ok) {
-                let et = xa_expr_type(expr, ctx, mod_);
-                if et.is_none() {
-                    0
-                } else {
-                    et
-                }
-            } else {
-                None
-            }
-        }
-    }
-}
-
-/// Classify an expression as a hoistable GPR LICM candidate (length, invariant fixnum expr, struct field read, pure call, or read).
-pub fn xa_licm_gpr_cand_type(expr: Val, invset: Val, shad: Val, ctx: Val, mod_: Val, has_cfext: Val, has_xmm: Val, uncondok: Val) -> Val {
+/// Classify an expression as a hoistable GPR LICM candidate (length, invariant fixnum expr, struct field read, or pure call).
+pub fn xa_licm_gpr_cand_type(expr: Val, invset: Val, shad: Val, ctx: Val, mod_: Val, has_cfext: Val, has_xmm: Val) -> Val {
     if (pairp(expr).is_none() || symbolp(head(expr)).is_none()) {
         None
     } else {
@@ -11790,28 +12004,23 @@ pub fn xa_licm_gpr_cand_type(expr: Val, invset: Val, shad: Val, ctx: Val, mod_: 
         } else if al_truthy(xa_licm_gpr_struct_ref_ok_p(hn, args, invset, shad, ctx, mod_)) {
             xa_expr_type(expr, ctx, mod_)
         } else {
-            let pct = xa_licm_pure_call_type(hn, args, invset, shad, ctx, mod_, has_cfext, has_xmm, uncondok);
-            if (!pct.is_none()) {
-                pct
-            } else {
-                xa_licm_pure_read_type(expr, hn, args, invset, shad, ctx, mod_, has_cfext, has_xmm, uncondok)
-            }
+            xa_licm_pure_call_type(hn, args, invset, shad, ctx, mod_, has_cfext, has_xmm)
         }
     }
 }
 
 /// Push a reversed list of expressions onto the LICM collection worklist preserving left-to-right execution order.
-pub fn xa_licm_push_seq_rev(rxs: Val, shad: Val, uncond: Val, stk: Val) -> Val {
+pub fn xa_licm_push_seq_rev(rxs: Val, shad: Val, stk: Val) -> Val {
     if rxs.is_none() {
         stk
     } else {
-        xa_licm_push_seq_rev(tail(rxs), shad, uncond, cons(vec![head(rxs), shad, uncond], stk))
+        xa_licm_push_seq_rev(tail(rxs), shad, cons(cons(head(rxs), shad), stk))
     }
 }
 
-/// Push a sequence of expressions onto the LICM worklist in evaluation order with shared shadow set and unconditionality flag.
-pub fn xa_licm_push_seq(xs: Val, shad: Val, uncond: Val, stk: Val) -> Val {
-    xa_licm_push_seq_rev(reverse(xs), shad, uncond, stk)
+/// Push a sequence of expressions onto the LICM worklist with shared lexical shadowing.
+pub fn xa_licm_push_seq(xs: Val, shad: Val, stk: Val) -> Val {
+    xa_licm_push_seq_rev(reverse(xs), shad, stk)
 }
 
 /// Collect parallel `let` RHS expressions in reverse order for pushing onto the LICM worklist.
@@ -11844,222 +12053,98 @@ pub fn xa_licm_letstar_rev(bnds: Val, shad: Val, acc: Val) -> Val {
     }
 }
 
-/// Push `(expr . shad)` pairs onto the LICM worklist with the given unconditionality flag.
-pub fn xa_licm_push_pairs(ps: Val, uncond: Val, stk: Val) -> Val {
+/// Push `(expr . shad)` pairs onto the LICM worklist in evaluation order.
+pub fn xa_licm_push_pairs(ps: Val, stk: Val) -> Val {
     if ps.is_none() {
         stk
     } else {
         let p = head(ps);
-        xa_licm_push_pairs(tail(ps), uncond, cons(vec![head(p), tail(p), uncond], stk))
+        xa_licm_push_pairs(tail(ps), cons(p, stk))
     }
 }
 
-/// Push `case` clause bodies onto the LICM worklist marked conditional (`uncond = nil`).
+/// Push `case` clause bodies onto the LICM worklist.
 pub fn xa_licm_push_case_rev(rcls: Val, shad: Val, stk: Val) -> Val {
     if rcls.is_none() {
         stk
     } else {
         let cl = head(rcls);
-        let ns = (if pairp(cl) { xa_licm_push_seq(tail(cl), shad, None, stk) } else { stk });
+        let ns = (if pairp(cl) { xa_licm_push_seq(tail(cl), shad, stk) } else { stk });
         xa_licm_push_case_rev(tail(rcls), shad, ns)
     }
 }
 
-/// Push `cond` clause expressions onto the LICM worklist marked conditional (`uncond = nil`).
+/// Push `cond` clause expressions onto the LICM worklist.
 pub fn xa_licm_push_cond_rev(rcls: Val, shad: Val, stk: Val) -> Val {
     if rcls.is_none() {
         stk
     } else {
         let cl = head(rcls);
-        let ns = (if pairp(cl) { xa_licm_push_seq(cl, shad, None, stk) } else { stk });
+        let ns = (if pairp(cl) { xa_licm_push_seq(cl, shad, stk) } else { stk });
         xa_licm_push_cond_rev(tail(rcls), shad, ns)
     }
 }
 
-/// Verify all arguments in a list are verified fixnum literals or fixnum-typed unshadowed locals.
-pub fn xa_licm_all_fixnum_args_p(args: Val, shad: Val, ctx: Val, mod_: Val) -> Val {
-    if args.is_none() {
-        true
-    } else if al_truthy(xa_licm_verified_fixnum_arg_p(head(args), shad, ctx)) {
-        xa_licm_all_fixnum_args_p(tail(args), shad, ctx, mod_)
-    } else {
-        None
-    }
-}
-
-/// Recognize wrapping `fx*` arithmetic, comparison, and bitwise builtins that never trap once operands are fixnums.
-pub fn xa_licm_trapfree_fxbi_p(hn: Val, argc: Val) -> Val {
-    if ((argc == 1) && (hn == "fx-")) {
-        true
-    } else {
-        ((argc == 2) && ((hn == "fx+") || ((hn == "fx-") || ((hn == "fx*") || ((hn == "fx<") || ((hn == "fx>") || ((hn == "fx<=") || ((hn == "fx>=") || ((hn == "fx=") || ((hn == "fxand") || ((hn == "fxor") || (hn == "fxxor"))))))))))))
-    }
-}
-
-/// Check whether a call cannot trap or exit early so subsequent statements remain unconditionally executed for LICM.
-pub fn xa_licm_trapfree_call_p(hn: Val, args: Val, shad: Val, ctx: Val, mod_: Val) -> Val {
-    if (!(xa_avl_get(hn, shad)).is_none()) {
-        None
-    } else if (!(xa_lex_lookup(hn, xa_fnctx_xfcenv(ctx))).is_none()) {
-        None
-    } else {
-        let argc = xa_list_len(args);
-        if al_truthy(xa_unshadowed_builtin_p(hn, ctx, mod_)) {
-            if (((argc == 2) && ((hn == "eq") || (hn == "equal"))) || ((argc == 1) && ((hn == "null") || (hn == "not") || (hn == "pairp") || (hn == "symbolp") || (hn == "stringp") || (hn == "numberp") || (hn == "vecp") || (hn == "mapp") || (hn == "slicep") || (hn == "f64p") || (hn == "functionp") || (hn == "futurep")))) {
-                true
-            } else {
-                (if al_truthy(xa_licm_trapfree_fxbi_p(hn, argc)) { xa_licm_all_fixnum_args_p(args, shad, ctx, mod_) } else { None })
-            }
-        } else {
-            let frec = xa_sb_get_val(hn, xa_cmod_xcmfuns(mod_));
-            if frec.is_none() {
-                None
-            } else {
-                (if (argc == nth(1, frec)) { (if al_truthy(xa_o2_fn_total_p(hn, mod_)) { xa_licm_call_args_match_ptypes_p(args, xa_typ_fn_params(hn, mod_), shad, ctx, mod_) } else { None }) } else { None })
-            }
-        }
-    }
-}
-
-/// Push a `'barrier` sentinel onto the LICM worklist to clear `uncondok` after any potentially trapping or branching form.
-pub fn xa_licm_push_barrier(uncondok: Val, rem: Val) -> Val {
-    if al_truthy(uncondok) {
-        cons(sym("barrier"), rem)
-    } else {
+/// Descend through expression positions while preserving lexical scopes and excluding syntax data.
+pub fn xa_licm_push_form(hn: Val, args: Val, shad: Val, rem: Val) -> Val {
+    if ((hn == "quote") || (hn == "__xa_vec_lit")) {
         rem
+    } else if (hn == "let") {
+        let bnds = head(args);
+        let nshad = xa_sym_set_add_list(xa_let_bind_names(bnds, None), shad);
+        let s1 = xa_licm_push_seq(tail(args), nshad, rem);
+        xa_licm_push_seq_rev(xa_licm_let_rhss_rev(bnds, None), shad, s1)
+    } else if (hn == "let*") {
+        let res = xa_licm_letstar_rev(head(args), shad, None);
+        xa_licm_push_pairs(tail(res), xa_licm_push_seq(tail(args), head(res), rem))
+    } else if (hn == "mv-let") {
+        let nshad = xa_sym_set_add_list(head(args), shad);
+        let s1 = xa_licm_push_seq(tail(tail(args)), nshad, rem);
+        cons(cons(nth(1, args), shad), s1)
+    } else if (hn == "lambda") {
+        let nshad = xa_sym_set_add_list(xa_param_names_list(head(args), None), shad);
+        xa_licm_push_seq(tail(args), nshad, rem)
+    } else if (hn == "case") {
+        cons(cons(head(args), shad), xa_licm_push_case_rev(reverse(tail(args)), shad, rem))
+    } else if (hn == "cond") {
+        xa_licm_push_cond_rev(reverse(args), shad, rem)
+    } else if ((hn == "__xa_uniq") || (hn == "__xa_setq")) {
+        if pairp(tail(args)) {
+            cons(cons(nth(1, args), shad), rem)
+        } else {
+            rem
+        }
+    } else {
+        xa_licm_push_seq(args, shad, rem)
     }
 }
 
-/// Traverse a self-TCO function body in execution order, harvesting up to 4 `f64` XMM and 6 GPR loop-invariant candidates.
-pub fn xa_licm_collect_loop(stk: Val, invset: Val, ctx: Val, mod_: Val, has_xmm: Val, has_cfext: Val, nf64: Val, ngpr: Val, uncondok: Val, cands: Val) -> Val {
+/// Collect trap-free, single-value expressions for the self-TCO preheader.
+pub fn xa_licm_collect_loop(stk: Val, invset: Val, ctx: Val, mod_: Val, has_xmm: Val, has_cfext: Val, nf64: Val, ngpr: Val, cands: Val) -> Val {
     if (stk.is_none() || ((has_xmm.is_none() || (nf64 >= 4)) && (ngpr >= 6))) {
         reverse(cands)
     } else {
-        let top = head(stk);
+        let expr = head(head(stk));
+        let shad = tail(head(stk));
         let rem = tail(stk);
-        if al_eq(top, sym("barrier")) {
-            xa_licm_collect_loop(rem, invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, None, cands)
-        } else {
-            let expr = nth(0, top);
-            let shad = nth(1, top);
-            let uncond = nth(2, top);
-            let effun = (if al_truthy(uncond) { uncondok } else { None });
-            if pairp(expr).is_none() {
-                xa_licm_collect_loop(rem, invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
+        if pairp(expr).is_none() {
+            xa_licm_collect_loop(rem, invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, cands)
+        } else if symbolp(head(expr)).is_none() {
+            xa_licm_collect_loop(xa_licm_push_seq(expr, shad, rem), invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, cands)
+        } else if (al_truthy(has_xmm) && (nf64 < 4) && al_truthy(xa_licm_hoistable_p(expr, invset, shad, ctx, mod_))) {
+            if al_truthy(xa_licm_cand_has_p(expr, cands)) {
+                xa_licm_collect_loop(rem, invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, cands)
             } else {
-                let hd = head(expr);
-                let args = tail(expr);
-                if symbolp(hd).is_none() {
-                    xa_licm_collect_loop(xa_licm_push_seq(expr, shad, effun, xa_licm_push_barrier(uncondok, rem)), invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                } else {
-                    let hn = hd.to_string();
-                    if ((hn == "quote") || (hn == "__xa_vec_lit")) {
-                        xa_licm_collect_loop(rem, invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                    } else if (hn == "let") {
-                        if (pairp(args) && pairp(tail(args))) {
-                            let bnds = head(args);
-                            let nshad = xa_sym_set_add_list(xa_let_bind_names(bnds, None), shad);
-                            let s1 = xa_licm_push_seq(tail(args), nshad, effun, rem);
-                            let s2 = xa_licm_push_seq_rev(xa_licm_let_rhss_rev(bnds, None), shad, effun, s1);
-                            xa_licm_collect_loop(s2, invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        } else {
-                            xa_licm_collect_loop(rem, invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        }
-                    } else if (hn == "let*") {
-                        if (pairp(args) && pairp(tail(args))) {
-                            let res = xa_licm_letstar_rev(head(args), shad, None);
-                            let s1 = xa_licm_push_seq(tail(args), head(res), effun, rem);
-                            xa_licm_collect_loop(xa_licm_push_pairs(tail(res), effun, s1), invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        } else {
-                            xa_licm_collect_loop(rem, invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        }
-                    } else if (hn == "mv-let") {
-                        if (pairp(args) && pairp(tail(args)) && pairp(tail(tail(args)))) {
-                            let nshad = xa_sym_set_add_list(head(args), shad);
-                            let s1 = xa_licm_push_seq(tail(tail(args)), nshad, effun, rem);
-                            xa_licm_collect_loop(cons(vec![nth(1, args), shad, effun], s1), invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        } else {
-                            xa_licm_collect_loop(rem, invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        }
-                    } else if (hn == "lambda") {
-                        if pairp(args) {
-                            let nshad = xa_sym_set_add_list(head(args), shad);
-                            xa_licm_collect_loop(xa_licm_push_seq(tail(args), nshad, None, rem), invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        } else {
-                            xa_licm_collect_loop(rem, invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        }
-                    } else if (hn == "if") {
-                        let argc = xa_list_len(args);
-                        if ((argc < 2) || (argc > 3)) {
-                            xa_licm_collect_loop(xa_licm_push_barrier(uncondok, rem), invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        } else {
-                            let s0 = xa_licm_push_barrier(uncondok, rem);
-                            let s1 = (if (argc == 3) { cons(vec![nth(2, args), shad, None], s0) } else { s0 });
-                            let s2 = cons(vec![nth(1, args), shad, None], s1);
-                            xa_licm_collect_loop(cons(vec![head(args), shad, effun], s2), invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        }
-                    } else if (hn == "case") {
-                        if pairp(args) {
-                            let s0 = xa_licm_push_case_rev(reverse(tail(args)), shad, xa_licm_push_barrier(uncondok, rem));
-                            xa_licm_collect_loop(cons(vec![head(args), shad, effun], s0), invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        } else {
-                            xa_licm_collect_loop(rem, invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        }
-                    } else if (hn == "cond") {
-                        if args.is_none() {
-                            xa_licm_collect_loop(rem, invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        } else {
-                            let cl0 = head(args);
-                            let s0 = xa_licm_push_cond_rev(reverse(tail(args)), shad, xa_licm_push_barrier(uncondok, rem));
-                            let s1 = (if pairp(cl0) { cons(vec![head(cl0), shad, effun], xa_licm_push_seq(tail(cl0), shad, None, s0)) } else { s0 });
-                            xa_licm_collect_loop(s1, invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        }
-                    } else if ((hn == "and") || (hn == "or")) {
-                        if args.is_none() {
-                            xa_licm_collect_loop(rem, invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        } else {
-                            let s0 = xa_licm_push_seq(tail(args), shad, None, xa_licm_push_barrier(uncondok, rem));
-                            xa_licm_collect_loop(cons(vec![head(args), shad, effun], s0), invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        }
-                    } else if (hn == "progn") {
-                        xa_licm_collect_loop(xa_licm_push_seq(args, shad, effun, rem), invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                    } else if (hn == "with-arena") {
-                        xa_licm_collect_loop(xa_licm_push_seq(args, shad, None, xa_licm_push_barrier(uncondok, rem)), invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                    } else if (hn == "__xa_uniq") {
-                        xa_licm_collect_loop((if pairp(tail(args)) { cons(vec![nth(1, args), shad, effun], rem) } else { rem }), invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                    } else if (hn == "__xa_setq") {
-                        if (pairp(args) && pairp(tail(args))) {
-                            xa_licm_collect_loop(cons(vec![nth(1, args), shad, effun], rem), invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        } else {
-                            xa_licm_collect_loop(rem, invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        }
-                    } else if ((hn == "catch-return") || (hn == "__xa_while")) {
-                        if args.is_none() {
-                            xa_licm_collect_loop(xa_licm_push_barrier(uncondok, rem), invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        } else {
-                            let s0 = xa_licm_push_seq(tail(args), shad, None, xa_licm_push_barrier(uncondok, rem));
-                            xa_licm_collect_loop(cons(vec![head(args), shad, effun], s0), invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        }
-                    } else if (al_truthy(has_xmm) && (nf64 < 4) && al_truthy(xa_licm_hoistable_p(expr, invset, shad, ctx, mod_))) {
-                        if al_truthy(xa_licm_cand_has_p(expr, cands)) {
-                            xa_licm_collect_loop(rem, invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        } else {
-                            xa_licm_collect_loop(rem, invset, ctx, mod_, has_xmm, has_cfext, (nf64 + 1), ngpr, uncondok, cons(vec![expr, 3, 0, "f64"], cands))
-                        }
-                    } else {
-                        let gty = (if (ngpr < 6) { xa_licm_gpr_cand_type(expr, invset, shad, ctx, mod_, has_cfext, has_xmm, effun) } else { None });
-                        if gty.is_none().is_none() {
-                            if al_truthy(xa_licm_cand_has_p(expr, cands)) {
-                                xa_licm_collect_loop(rem, invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                            } else {
-                                xa_licm_collect_loop(rem, invset, ctx, mod_, has_xmm, has_cfext, nf64, (ngpr + 1), uncondok, cons(vec![expr, 1, 0, gty], cands))
-                            }
-                        } else {
-                            let rem1 = (if al_truthy(xa_licm_trapfree_call_p(hn, args, shad, ctx, mod_)) { rem } else { xa_licm_push_barrier(uncondok, rem) });
-                            xa_licm_collect_loop(xa_licm_push_seq(args, shad, effun, rem1), invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        }
-                    }
-                }
+                xa_licm_collect_loop(rem, invset, ctx, mod_, has_xmm, has_cfext, (nf64 + 1), ngpr, cons(vec![expr, 3, 0, "f64"], cands))
+            }
+        } else {
+            let gty = (if (ngpr < 6) { xa_licm_gpr_cand_type(expr, invset, shad, ctx, mod_, has_cfext, has_xmm) } else { None });
+            if gty.is_none() {
+                xa_licm_collect_loop(xa_licm_push_form(head(expr).to_string(), tail(expr), shad, rem), invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, cands)
+            } else if al_truthy(xa_licm_cand_has_p(expr, cands)) {
+                xa_licm_collect_loop(rem, invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, cands)
+            } else {
+                xa_licm_collect_loop(rem, invset, ctx, mod_, has_xmm, has_cfext, nf64, (ngpr + 1), cons(vec![expr, 1, 0, gty], cands))
             }
         }
     }
@@ -12070,7 +12155,7 @@ pub fn xa_licm_collect_cands(body: Val, invset: Val, ctx: Val, mod_: Val) -> Val
     let parlocs = xa_fnctx_xfcparlocs(ctx);
     let has_xmm = xa_parlocs_has_kind3_p(parlocs);
     let has_cfext = xa_parlocs_has_ext_nonleaf_p(parlocs, None, None);
-    xa_licm_collect_loop(xa_licm_push_seq(body, None, true, None), invset, ctx, mod_, has_xmm, has_cfext, 0, 0, true, None)
+    xa_licm_collect_loop(xa_licm_push_seq(body, None, None), invset, ctx, mod_, has_xmm, has_cfext, 0, 0, None)
 }
 
 /// Verify no symbol occurring inside a candidate expression is shadowed at a substitution site.

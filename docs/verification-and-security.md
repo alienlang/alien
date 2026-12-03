@@ -8,6 +8,7 @@ This page documents Alien's formal verification pipeline (contracts, Lean 4 extr
 
 - [Why Formal Verification (and Why Lean 4)?](#why-formal-verification-and-why-lean-4)
   - [How Auto-Extracted Verification Catches Bugs (Example Workflows)](#how-auto-extracted-verification-catches-bugs-example-workflows)
+  - [What Happens When Requirements Change?](#what-happens-when-requirements-change)
   - [Beyond Rust: What Alien Proves That a Borrow Checker Cannot](#beyond-rust-what-alien-proves-that-a-borrow-checker-cannot)
   - [Real Extracted Theorems in This Repository](#real-extracted-theorems-in-this-repository)
 1. [Contracts & Inline Refinements](#1-contracts--inline-refinements)
@@ -101,6 +102,14 @@ For critical subsystems (parsers, compilers, authorization checks, financial led
 3. Lean 4 checks the untouched spec file [`bench/verify/alien_proofs.lean`](../bench/verify/alien_proofs.lean) against the new extracted definitions.
 
 Even if an agent completely changes an algorithm or introduces a subtle bug on one rare AST shape, the external theorem file cannot be silently weakened by editing `.aln` code, and Lean rejects the change.
+
+### What Happens When Requirements Change?
+
+A common concern is that formal checks will become tedious whenever product requirements change. In practice, Alien avoids proof churn through three design choices:
+
+- **Inline contracts update in one line, with zero proof maintenance**: Changing a rule on an auto-verified function (for example, allowing `debit-safe` to overdraft down to `-100` instead of `0`) is a single-line edit on the signature (`(>= result 0)` -> `(>= result -100)`), comparable to updating a type annotation in Rust or TypeScript. Both `--verify-native` and `--verify` re-prove the updated function automatically.
+- **Failed checks become a precise refactoring checklist**: When a requirement changes, the verifier immediately flags every **caller** whose own contract relied on the old guarantee (such as a downstream function assuming `debit-safe` is never negative), rather than letting stale assumptions slip into production or forcing you to rewrite brittle mock fixtures.
+- **Opt-in and gradual by design**: Contracts are completely optional. Put inline contracts on invariants that should hold across refactors (bounds, non-negativity, valid state transitions, non-zero divisors), skip them on rapidly churning glue code, and reserve separate handwritten `.lean` spec files (Workflow 2) for stable, high-stakes core subsystems (parsers, ledgers, security boundaries, compiler passes). If a change temporarily moves a property beyond automatic tactics (such as nonlinear arithmetic), you can keep the auto-provable part in the contract and check the rest with `--check-contracts` or unit tests.
 
 ### Beyond Rust: What Alien Proves That a Borrow Checker Cannot
 

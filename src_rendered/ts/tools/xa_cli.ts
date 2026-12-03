@@ -1,5 +1,5 @@
-// [Alien pure view (ts) | 372 fns, 0 structs | 144 effectful]
-// effects: sys-exec=63, io=2
+// [Alien pure view (ts) | 384 fns, 0 structs | 153 effectful]
+// effects: sys-exec=55, io=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -855,27 +855,161 @@ export function xacWhich(name: string): unknown {
   }
 }
 
-/** Canonical absolute path of PATH (symlinks resolved) or nil. */
-/** @caps !exec */
-export function xacRealpath(path: string): unknown {
-  const ex = sysExec(["/bin/sh", "-c", "/bin/readlink -f -- \"$1\" 2>/dev/null", "_", path], "");
-  const out = xacTrim(nth(1n, ex));
-  if (((nth(0n, ex) === 0n) && al_truthy(xacAbsPathP(out)))) {
-    return out;
+/** Strip trailing '/' characters from a non-root path so lstat inspects the link itself. */
+export function xacStripTrailingSlashesLoop(p: string, hi: bigint): string {
+  if (((hi > 1n) && (al_at(p, al_wrap((hi - 1n))) === 47n))) {
+    return xacStripTrailingSlashesLoop(p, al_wrap((hi - 1n)));
   } else {
-    return null;
+    return al_sub(p, 0n, hi);
   }
 }
 
-/**
- * Directory of the running binary, from the kernel (/proc/<our pid>/exe; the
- * helper shell's PPID is this process), never from argv[0]/CWD.  "" when unknown.
- */
-/** @caps !exec */
+/** Return path with any redundant trailing slashes removed while preserving root "/". */
+export function xacStripTrailingSlashes(p: string): string {
+  const n = al_len(p);
+  if ((n <= 1n)) {
+    return p;
+  } else {
+    return xacStripTrailingSlashesLoop(p, n);
+  }
+}
+
+/** Check via sys-lstat whether a path entry itself is a symbolic link (S_IFLNK = 0120000). */
+/** @caps !fs-ro */
+export function xacLstatSymlinkP(p: string): boolean {
+  const st = sysLstat(p);
+  return (al_bool((!(st === null))) && al_bool(((nth(2n, st) & 61440n) === 40960n)));
+}
+
+/** Check via sys-lstat whether a path entry itself is a non-symlink regular file (S_IFREG = 0100000). */
+/** @caps !fs-ro */
+export function xacLstatRegularP(p: string): boolean {
+  const st = sysLstat(p);
+  return (al_bool((!(st === null))) && al_bool(((nth(2n, st) & 61440n) === 32768n)));
+}
+
+/** Tail-recursively split a path string on '/' into non-empty path segments. */
+export function xacSplitPathSegsLoop(s: string, i: bigint, n: bigint, start: bigint, acc: XacStrList): XacStrList {
+  if ((i >= n)) {
+    return reverse(((i > start) ? cons(al_sub(s, start, i), acc) : acc));
+  } else if ((al_at(s, i) === 47n)) {
+    const acc2 = ((i > start) ? cons(al_sub(s, start, i), acc) : acc);
+    return xacSplitPathSegsLoop(s, al_wrap((i + 1n)), n, al_wrap((i + 1n)), acc2);
+  } else {
+    return xacSplitPathSegsLoop(s, al_wrap((i + 1n)), n, start, acc);
+  }
+}
+
+/** Split a POSIX path into its non-empty '/' delimited segments. */
+export function xacSplitPathSegs(s: string): XacStrList {
+  return xacSplitPathSegsLoop(s, 0n, al_len(s), 0n, null);
+}
+
+/** Pop the last component of a canonical absolute path, clamping at root "/". */
+export function xacPathParent(cur: string): string {
+  const n = al_len(cur);
+  if ((n <= 1n)) {
+    return "/";
+  } else {
+    const idx = xacLastSlash(cur, al_wrap((n - 1n)));
+    if ((idx <= 0n)) {
+      return "/";
+    } else {
+      return al_sub(cur, 0n, idx);
+    }
+  }
+}
+
+/** Walk canonical path segments via sys-lstat and sys-readlink (capped at 40 hops), matching readlink -f or -m. */
+/** @caps !fs-ro */
+export function xacRealpathLoop(cur: string, segs: XacStrList, hops: bigint, allowMissing: boolean, trail: boolean): unknown {
+  if ((hops > 40n)) {
+    return null;
+  } else if ((segs === null)) {
+    if (((!al_truthy(allowMissing)) && al_truthy(trail) && (!(al_equal(cur, "/"))))) {
+      const st = sysLstat(cur);
+      if (((!(st === null)) && (nth(3n, st) === null))) {
+        return null;
+      } else {
+        return cur;
+      }
+    } else {
+      return cur;
+    }
+  } else {
+    const seg = head(segs);
+    const rem = tail(segs);
+    if ((al_equal(seg, "") || al_equal(seg, "."))) {
+      return xacRealpathLoop(cur, rem, hops, allowMissing, trail);
+    } else if (al_equal(seg, "..")) {
+      return xacRealpathLoop(xacPathParent(cur), rem, hops, allowMissing, trail);
+    } else {
+      const nextP = (al_equal(cur, "/") ? ("/" + seg) : (cur + "/" + seg));
+      const st = sysLstat(nextP);
+      if (((!(st === null)) && ((nth(2n, st) & 61440n) === 40960n))) {
+        const target = sysReadlink(nextP);
+        if (((target === null) || (al_len(target) === 0n) || al_truthy(xacHasBadCtrlP(target)))) {
+          return null;
+        } else {
+          const ttrail = (al_bool((al_len(target) > 1n)) && al_bool((al_at(target, -1n) === 47n)));
+          const tsegs = xacSplitPathSegs(target);
+          const ntrail = ((rem === null) ? (al_truthy(trail) ? trail : ttrail) : trail);
+          const base = (al_truthy(xacAbsPathP(target)) ? "/" : cur);
+          return xacRealpathLoop(base, append(tsegs, rem), al_wrap((hops + 1n)), allowMissing, ntrail);
+        }
+      } else if (al_truthy(allowMissing)) {
+        return xacRealpathLoop(nextP, rem, hops, true, trail);
+      } else if ((rem === null)) {
+        return xacRealpathLoop(nextP, null, hops, null, trail);
+      } else if (((!(st === null)) && (!(nth(3n, st) === null)))) {
+        return xacRealpathLoop(nextP, rem, hops, null, trail);
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
+/** Canonicalize path using native syscalls without forking; allow-missing selects readlink -m vs -f rules. */
+/** @caps !fs-ro */
+export function xacRealpathCore(path: unknown, allowMissing: boolean): unknown {
+  if (((path === null) || (al_len(path) === 0n) || al_truthy(xacHasBadCtrlP(path)))) {
+    return null;
+  } else {
+    const trail = (al_bool((al_len(path) > 1n)) && al_bool((al_at(path, -1n) === 47n)));
+    const absP = (al_truthy(xacAbsPathP(path)) ? path : (() => {
+  const cwd = xacCurrentDir();
+  if ((cwd === null)) {
+    return null;
+  } else {
+    return xacPathJoin(cwd, path);
+  }
+})());
+    if ((absP === null)) {
+      return null;
+    } else {
+      return xacRealpathLoop("/", xacSplitPathSegs(absP), 0n, allowMissing, trail);
+    }
+  }
+}
+
+/** Canonical absolute path of PATH (symlinks resolved, matching readlink -f) or nil. */
+/** @caps !fs-ro */
+export function xacRealpath(path: unknown): unknown {
+  return xacRealpathCore(path, null);
+}
+
+/** Canonical absolute path of PATH allowing missing components (matching readlink -m) or nil. */
+/** @caps !fs-ro */
+export function xacRealpathMissing(path: unknown): unknown {
+  return xacRealpathCore(path, true);
+}
+
+/** Directory of the running binary, read directly from /proc/self/exe without forking, never from argv[0]/CWD. */
+/** @caps !fs-ro */
 export function xacRealSelfDir(argv0: string): string {
-  const ex = sysExec(["/bin/sh", "-c", "/bin/readlink -f \"/proc/$PPID/exe\" 2>/dev/null"], "");
-  const out = xacTrim(nth(1n, ex));
-  if (((nth(0n, ex) === 0n) && (al_len(out) > 1n) && al_truthy(xacAbsPathP(out)))) {
+  const out = sysReadlink("/proc/self/exe");
+  if (((!(out === null)) && (al_len(out) > 1n) && al_truthy(xacAbsPathP(out)))) {
     return xacDirname(out);
   } else if (al_truthy(xacAbsPathP(argv0))) {
     return xacDirname(argv0);
@@ -977,10 +1111,15 @@ export function xacExplicitPath(p: unknown): unknown {
   }
 }
 
-/** Verify via shell test -x that the current user actually has execute permission on path. */
-/** @caps !exec */
+/** Verify that the current user has execute permission on path, fast-pathing mode 0111 (u+x, g+x, o+x) via sys-stat. */
+/** @caps (!fs-ro !exec) */
 export function xacExecOkP(path: string): boolean {
-  return al_bool((nth(0n, sysExec(["/bin/sh", "-c", "[ -x \"$1\" ]", "_", path], "")) === 0n));
+  const st = sysStat(path);
+  if (((!(st === null)) && (!(al_truthy(nth(3n, st)))) && ((nth(2n, st) & 73n) === 73n))) {
+    return true;
+  } else {
+    return al_bool((nth(0n, sysExec(["/bin/sh", "-c", "[ -x \"$1\" ]", "_", path], "")) === 0n));
+  }
 }
 
 /** Resolve a helper tool binary from an explicit CLI override, sibling executable dir, or trusted PATH. */
@@ -1202,6 +1341,25 @@ export function xacTakeStr(flag: string, rest: XacStrList, opts: XacOpts, key: s
     return cons(null, ("missing value for " + flag));
   } else {
     return xacParseArgsLoop(tail(rest), mapPut(opts, key, head(rest)));
+  }
+}
+
+/** Validates one proper argument list, preserving its spelling and treating whitespace or comments as no arguments. */
+export function xacValidateArgs(raw: unknown): XacResult<unknown> {
+  if ((raw === null)) {
+    return cons(true, null);
+  } else {
+    const parsed = xacParseLisp(raw);
+    const forms = tail(parsed);
+    if ((head(parsed) === null)) {
+      return cons(null, ("invalid --args: " + forms));
+    } else if ((forms === null)) {
+      return cons(true, null);
+    } else if ((pairp(forms) && (tail(forms) === null) && (xacProperListLenLoop(head(forms), 0n) >= 0n))) {
+      return cons(true, raw);
+    } else {
+      return cons(null, "invalid --args: expected exactly one proper list");
+    }
   }
 }
 
@@ -1635,7 +1793,7 @@ export function xacDoAssemble(dir: string, opts: XacOpts, emitOk: boolean, t0: b
 }
 
 /** Resolve and ownership/mode-verify (0700, non-symlink) the background compile daemon directory. */
-/** @caps !exec */
+/** @caps (!fs-ro !exec) */
 export function xacResolveDaemonDir(opts: XacOpts, createP: boolean): XacResult<string> {
   const d = opts.get("daemon-dir");
   if (((!(d === null)) && ((al_len(d) === 0n) || al_truthy(xacHasBadCtrlP(d))))) {
@@ -1986,14 +2144,11 @@ export function xacDoDaemonStatus(opts: XacOpts, t0: bigint): bigint {
 })());
 }
 
-/**
- * True when .gitattributes exists but is a symlink (write-file would follow it and
- * modify the target) or is not a regular file.
- */
-/** @caps !exec */
+/** True when .gitattributes exists via lstat but is a symlink or not a regular file. */
+/** @caps !fs-ro */
 export function xacGitattributesUnsafeP(): boolean {
-  const ex = sysExec(["/bin/sh", "-c", "if [ -L .gitattributes ]; then exit 1; fi; if [ -e .gitattributes ] && [ ! -f .gitattributes ]; then exit 1; fi; exit 0"], "");
-  return al_bool((!(nth(0n, ex) === 0n)));
+  const st = sysLstat(".gitattributes");
+  return (al_bool((!(st === null))) && al_bool((!((nth(2n, st) & 61440n) === 32768n))));
 }
 
 /**
@@ -2103,78 +2258,6 @@ export function xacUnsupportedXaoFlagsErr(opts: XacOpts, mode: string): unknown 
   }
 }
 
-/** State-machine validator ensuring --args for sandboxed JIT is a single balanced, single-line parenthesized form. */
-export function xacScanSjitArgs(s: string, i: bigint, n: bigint, depth: bigint, inStr: boolean, esc: boolean, closed: boolean): boolean {
-  if ((i >= n)) {
-    return ((!al_truthy(inStr)) ? ((!al_truthy(esc)) ? ((depth === 0n) ? closed : null) : null) : null);
-  } else {
-    const cc = al_at(s, i);
-    if (al_truthy(inStr)) {
-      if (al_truthy(esc)) {
-        return xacScanSjitArgs(s, al_wrap((i + 1n)), n, depth, true, null, closed);
-      } else if ((cc === 92n)) {
-        return xacScanSjitArgs(s, al_wrap((i + 1n)), n, depth, true, true, closed);
-      } else if ((cc === 34n)) {
-        return xacScanSjitArgs(s, al_wrap((i + 1n)), n, depth, null, null, closed);
-      } else {
-        return xacScanSjitArgs(s, al_wrap((i + 1n)), n, depth, true, null, closed);
-      }
-    } else if (((cc === 10n) || (cc === 13n))) {
-      return null;
-    } else if ((cc === 59n)) {
-      return ((depth === 0n) ? closed : null);
-    } else if ((cc === 34n)) {
-      if (al_truthy(closed)) {
-        return null;
-      } else {
-        return xacScanSjitArgs(s, al_wrap((i + 1n)), n, depth, true, null, null);
-      }
-    } else if ((cc === 40n)) {
-      if (al_truthy(closed)) {
-        return null;
-      } else {
-        return xacScanSjitArgs(s, al_wrap((i + 1n)), n, al_wrap((depth + 1n)), null, null, null);
-      }
-    } else if ((cc === 41n)) {
-      if ((depth <= 0n)) {
-        return null;
-      } else {
-        const nd = al_wrap((depth - 1n));
-        return xacScanSjitArgs(s, al_wrap((i + 1n)), n, nd, null, null, al_bool((nd === 0n)));
-      }
-    } else if (((cc === 32n) || (cc === 9n))) {
-      return xacScanSjitArgs(s, al_wrap((i + 1n)), n, depth, null, null, closed);
-    } else {
-      if (al_truthy(closed)) {
-        return null;
-      } else {
-        return xacScanSjitArgs(s, al_wrap((i + 1n)), n, depth, null, null, null);
-      }
-    }
-  }
-}
-
-/** Validate and trim --args input before embedding it in a sandboxed JIT driver invocation. */
-export function xacValidateSjitArgs(argsRaw: unknown): XacResult<unknown> {
-  if ((argsRaw === null)) {
-    return cons(true, null);
-  } else {
-    const tr = xacTrim(argsRaw);
-    const n = al_len(tr);
-    if ((n === 0n)) {
-      return cons(true, null);
-    } else if ((al_truthy(xacStrContainsP(tr, "\n")) || al_truthy(xacStrContainsP(tr, "\r")))) {
-      return cons(null, "invalid --args: newlines are not allowed");
-    } else if ((!(al_at(tr, 0n) === 40n))) {
-      return cons(null, "invalid --args: expected parenthesized list starting with '('");
-    } else if (al_truthy(xacScanSjitArgs(tr, 0n, n, 0n, null, null, null))) {
-      return cons(true, tr);
-    } else {
-      return cons(null, "invalid --args: unbalanced parentheses, strings, comments, or trailing forms");
-    }
-  }
-}
-
 /** Build the Alien expression that unpacks validated --args and appends optional --file-arg/--aln-file-arg values. */
 export function xacSjitArgsExpr(fargSnap: unknown, hasLfarg: boolean): string {
   const e0 = "(if (and (pairp raw-args) (null (cdr raw-args)) (xac-proper-list-p (car raw-args))) (car raw-args) (error \"invalid --args: expected single proper list\"))";
@@ -2200,11 +2283,18 @@ export function xacSjitRunDriver(opts: XacOpts, compiler: string, jitPath: strin
   const inputPath = xacPathJoin(tmpDir, "input.aln");
   const driverPath = xacPathJoin(tmpDir, "driver.aln");
   const src = nth(0n, ioPack);
-  const argsTrim = nth(1n, ioPack);
+  const argsSrc = nth(1n, ioPack);
+  const argsBody = (al_truthy(argsSrc) ? (() => {
+  const sb = xacSkipShebang(argsSrc, al_len(argsSrc));
+  if ((sb > 0n)) {
+    return al_sub(argsSrc, sb, al_len(argsSrc));
+  } else {
+    return argsSrc;
+  }
+})() : null);
   const fargData = nth(2n, ioPack);
   const lfargData = nth(3n, ioPack);
-  const hasArgs = (al_bool((!(argsTrim === null))) && al_bool((al_len(argsTrim) > 0n)));
-  const wrappedArgs = (al_truthy(hasArgs) ? ("((" + argsTrim + "\n))") : "((nil))");
+  const wrappedArgs = (al_truthy(argsBody) ? ("((" + argsBody + "\n))") : "((nil))");
   const hasFarg = al_bool((!(fargData === null)));
   const hasLfarg = al_bool((!(lfargData === null)));
   const fargSnap = (al_truthy(hasFarg) ? xacPathJoin(tmpDir, "file_arg.dat") : null);
@@ -2255,7 +2345,6 @@ export function xacDoJitSandboxed(opts: XacOpts, selfDir: string, safeJit: boole
   const fnName = al_map_get_or(opts, "run", "main");
   const jitPath = opts.get("jit-aln");
   const argsRaw = opts.get("args");
-  const argsRes = xacValidateSjitArgs(argsRaw);
   const farg = opts.get("file-arg");
   const lfarg = opts.get("aln-file-arg");
   if (al_truthy(opts.get("check-contracts"))) {
@@ -2268,8 +2357,6 @@ export function xacDoJitSandboxed(opts: XacOpts, selfDir: string, safeJit: boole
     return xacErrOpts(opts, "jit", "unsafe control character or empty function name in safe-jit input", 1n, t0);
   } else if (((!(argsRaw === null)) && (al_len(argsRaw) > 1048576n))) {
     return xacErrOpts(opts, "jit", "--args exceeds 1048576 byte limit", 1n, t0);
-  } else if ((head(argsRes) === null)) {
-    return xacErrOpts(opts, "jit", tail(argsRes), 1n, t0);
   } else if ((!al_truthy(xacRegularFileP(jitPath)))) {
     return xacErrOpts(opts, "jit", ("JIT input file not found: " + jitPath), 1n, t0);
   } else if ((xacFileSize(jitPath) > 1048576n)) {
@@ -2279,7 +2366,7 @@ export function xacDoJitSandboxed(opts: XacOpts, selfDir: string, safeJit: boole
   } else if (((!(lfarg === null)) && ((!al_truthy(xacRegularFileP(lfarg))) || (xacFileSize(lfarg) > 1048576n)))) {
     return xacErrOpts(opts, "jit", ("--aln-file-arg missing or exceeds 1048576 byte limit: " + lfarg), 1n, t0);
   } else {
-    return xacLetOkWith(e(xacErrOpts(opts, "jit", e, 1n, t0)), (compiler(xacResolveCompiler(opts, selfDir)))(), (() => {
+    return xacLetOkWith(e(xacErrOpts(opts, "jit", e, 1n, t0)), argsSrc(xacValidateArgs(argsRaw))(compiler(xacResolveCompiler(opts, selfDir))), (() => {
   const src = readFile(jitPath);
   const fargData = ((farg === null) ? null : readFile(farg));
   const lfargData = ((lfarg === null) ? null : readFile(lfarg));
@@ -2290,7 +2377,7 @@ export function xacDoJitSandboxed(opts: XacOpts, selfDir: string, safeJit: boole
   } else if (((!(lfargData === null)) && (al_len(lfargData) > 1048576n))) {
     return xacErrOpts(opts, "jit", ("--aln-file-arg exceeds 1048576 byte limit: " + lfarg), 1n, t0);
   } else {
-    return xacSjitRunDriver(opts, compiler, jitPath, [src, tail(argsRes), fargData, lfargData], fnName, capsStr, maxBytes, maxSteps, timeoutMs, safeJit, t0);
+    return xacSjitRunDriver(opts, compiler, jitPath, [src, argsSrc, fargData, lfargData], fnName, capsStr, maxBytes, maxSteps, timeoutMs, safeJit, t0);
   }
 })());
   }
@@ -2593,13 +2680,12 @@ export function xacFastEligibleP(opts: XacOpts): boolean {
   return (al_bool((!(opts.get("fast") === null))) && (al_bool((!al_truthy(xacA64TargetP(opts)))) && (al_equal(opts.get("backend"), "elf") && (al_bool((opts.get("emit-air") === null)) && (al_bool((opts.get("emit-air-l") === null)) && (al_bool((opts.get("xao-cache") === null)) && (al_bool((opts.get("gc-size") === null)) && al_bool((opts.get("profile") === null)))))))));
 }
 
-/** Resolve the caller's physical working directory via /bin/pwd -P so daemon paths resolve reliably. */
-/** @caps !exec */
+/** Resolve the caller's physical working directory directly via getcwd(2) without forking. */
+/** @caps !fs-ro */
 export function xacCurrentDir(): unknown {
-  const ex = sysExec(["/bin/pwd", "-P"], "");
-  const out = head(tail(ex));
-  if (((head(ex) === 0n) && (al_len(out) > 1n))) {
-    return al_sub(out, 0n, al_wrap((al_len(out) - 1n)));
+  const d = sysGetcwd();
+  if (al_truthy(xacAbsPathP(d))) {
+    return d;
   } else {
     return null;
   }
@@ -2983,11 +3069,10 @@ export function xacDoRender(opts: XacOpts, selfDir: string, t0: bigint): bigint 
   }
 }
 
-/** Return true if a path is a symlink or not a regular file (used to guard --fmt-in-place against symlink overwrites). */
-/** @caps !exec */
-export function xacPathNotRegularP(path: string): boolean {
-  const ex = sysExec(["/bin/sh", "-c", "if [ -L \"$1\" ] || [ ! -f \"$1\" ]; then exit 0; else exit 1; fi", "_", path], "");
-  return al_bool((nth(0n, ex) === 0n));
+/** Return true if a path is a symlink or not a regular file via sys-lstat (guards --fmt-in-place without forking). */
+/** @caps !fs-ro */
+export function xacPathNotRegularP(path: unknown): boolean {
+  return ((path === null) ? true : ((al_len(path) === 0n) ? true : al_or(xacHasBadCtrlP(path), () => al_bool((!al_truthy(xacLstatRegularP(path)))))));
 }
 
 /** Tail-recursively replace every occurrence of needle in text with repl. */
@@ -3061,7 +3146,7 @@ export function xacDoFmt(opts: XacOpts, selfDir: string, t0: bigint): bigint {
 }
 
 /** Validate ownership/permissions along --xao-cache ancestors and atomically cache a SHA-256-keyed multi-file bundle. */
-/** @caps !exec */
+/** @caps (!fs-ro !exec) */
 export function xacEnsureBundleCached(xaoDir: unknown, bundleSrc: string): XacResult<string> {
   if (((xaoDir === null) || (al_len(xaoDir) === 0n) || al_truthy(xacHasBadCtrlP(xaoDir)))) {
     return cons(null, "invalid --xao-cache path");
@@ -3126,25 +3211,52 @@ export function xacDoCompileFile(opts: XacOpts, fileP: string, compiler: string,
   }
 }
 
-/** Check via shell test -ef whether two paths refer to the same inode/device to prevent clobbering compiler inputs. */
-/** @caps !exec */
+/** Check whether output (with precomputed sys-stat tuple out-st) aliases input, falling back to shell test -ef only for distinct canonical paths sharing size/mtime/mode (hard links). */
+/** @caps (!fs-ro !exec) */
+export function xacOutputAliasStP(output: unknown, outSt: unknown, input: unknown): boolean {
+  if (((output === null) || (outSt === null) || (input === null))) {
+    return null;
+  } else {
+    const inSt = sysStat(input);
+    if ((inSt === null)) {
+      return null;
+    } else if (((!(al_equal(nth(0n, outSt), nth(0n, inSt)))) || (!(al_equal(nth(1n, outSt), nth(1n, inSt)))) || (!(nth(2n, outSt) === nth(2n, inSt))))) {
+      return null;
+    } else {
+      const ro = xacRealpath(output);
+      const ri = xacRealpath(input);
+      if ((al_truthy(ro) && al_truthy(ri) && al_equal(ro, ri))) {
+        return true;
+      } else {
+        return al_bool((head(sysExec(["/bin/sh", "-c", "[ \"$1\" -ef \"$2\" ]", "_", output, input], "")) === 0n));
+      }
+    }
+  }
+}
+
+/** Check whether two existing paths refer to the same file without forking in the common non-hardlink case. */
+/** @caps (!fs-ro !exec) */
 export function xacOutputAliasP(output: unknown, input: unknown): boolean {
-  return (al_truthy(output) ? (al_truthy(input) ? al_bool((head(sysExec(["/bin/sh", "-c", "[ \"$1\" -ef \"$2\" ]", "_", output, input], "")) === 0n)) : null) : null);
+  if (((output === null) || (input === null))) {
+    return null;
+  } else {
+    return xacOutputAliasStP(output, sysStat(output), input);
+  }
 }
 
 /** Scan every non-comment manifest entry to ensure a build output path does not alias any manifest input file. */
 /** @caps (!exec !fs-ro) */
-export function xacManifestOutputAliasLoop(text: string, pos: bigint, output: string, manDir: unknown): boolean {
+export function xacManifestOutputAliasLoop(text: string, pos: bigint, output: string, outSt: unknown, manDir: unknown): boolean {
   if ((pos >= al_len(text))) {
     return null;
   } else {
     const nl = stringFind(text, "\n", pos);
     const end = ((nl < 0n) ? al_len(text) : nl);
     const entry = xacTrim(al_sub(text, pos, end));
-    if (((al_len(entry) > 0n) && (!(al_at(entry, 0n) === 35n)) && al_truthy(xacOutputAliasP(output, ((al_truthy(manDir) && (!al_truthy(xacAbsPathP(entry))) && (!al_truthy(xacRegularFileP(entry)))) ? xacPathJoin(manDir, entry) : entry))))) {
+    if (((al_len(entry) > 0n) && (!(al_at(entry, 0n) === 35n)) && al_truthy(xacOutputAliasStP(output, outSt, ((al_truthy(manDir) && (!al_truthy(xacAbsPathP(entry))) && (!al_truthy(xacRegularFileP(entry)))) ? xacPathJoin(manDir, entry) : entry))))) {
       return true;
     } else {
-      return xacManifestOutputAliasLoop(text, al_wrap((end + 1n)), output, manDir);
+      return xacManifestOutputAliasLoop(text, al_wrap((end + 1n)), output, outSt, manDir);
     }
   }
 }
@@ -3157,14 +3269,34 @@ export function xacGasAssemblyDestination(opts: XacOpts): unknown {
 /** Check whether a proposed build output aliases the compiler binary, source file, manifest, or any manifest member. */
 /** @caps (!exec !fs-ro) */
 export function xacBuildOutputAliasP(opts: XacOpts, output: unknown, compiler: string): boolean {
-  const manifest = opts.get("manifest");
-  return (al_truthy(output) ? al_or(xacOutputAliasP(output, compiler), () => al_or(xacOutputAliasP(output, opts.get("file")), () => al_or(xacOutputAliasP(output, manifest), () => (al_truthy(manifest) ? xacManifestOutputAliasLoop(readFile(manifest), 0n, output, (al_truthy(opts.get("xao-cache")) ? xacDirname(manifest) : null)) : null)))) : null);
+  if ((output === null)) {
+    return null;
+  } else {
+    const outSt = sysStat(output);
+    if ((outSt === null)) {
+      return null;
+    } else {
+      const manifest = opts.get("manifest");
+      return al_or(xacOutputAliasStP(output, outSt, compiler), () => al_or(xacOutputAliasStP(output, outSt, opts.get("file")), () => al_or(xacOutputAliasStP(output, outSt, manifest), () => (al_truthy(manifest) ? xacManifestOutputAliasLoop(readFile(manifest), 0n, output, outSt, (al_truthy(opts.get("xao-cache")) ? xacDirname(manifest) : null)) : null))));
+    }
+  }
 }
 
-/** Check whether two output paths (e.g., --bin and --out-s) resolve to the same file or canonical path. */
-/** @caps !exec */
+/**
+ * Check whether two output paths (e.g., --bin and --out-s) resolve to the same file or canonical path without forking,
+ * falling back to /bin/readlink -m only when native canonicalization hits a symlink loop (nil).
+ */
+/** @caps (!fs-ro !exec) */
 export function xacSameOutputPathP(a: unknown, b: unknown): boolean {
-  return (al_truthy(a) ? (al_truthy(b) ? al_or(xacOutputAliasP(a, b), () => al_bool((head(sysExec(["/bin/sh", "-c", "set -e; a=$(/bin/readlink -m -- \"$1\" && printf .); b=$(/bin/readlink -m -- \"$2\" && printf .); [ \"$a\" = \"$b\" ]", "_", a, b], "")) === 0n))) : null) : null);
+  return (al_truthy(a) ? (al_truthy(b) ? al_or(xacOutputAliasP(a, b), () => (() => {
+  const ra = xacRealpathMissing(a);
+  const rb = xacRealpathMissing(b);
+  if ((al_truthy(ra) && al_truthy(rb))) {
+    return al_equal(ra, rb);
+  } else {
+    return al_bool((head(sysExec(["/bin/sh", "-c", "set -e; a=$(/bin/readlink -m -- \"$1\" && printf .); b=$(/bin/readlink -m -- \"$2\" && printf .); [ \"$a\" = \"$b\" ]", "_", a, b], "")) === 0n));
+  }
+})()) : null) : null);
 }
 
 /**
@@ -3254,14 +3386,16 @@ export function xacDoCompile(opts: XacOpts, selfDir: string, t0: bigint): bigint
     return xacErrOpts(opts, "cli", ("input file not found: " + fileP), 1n, t0);
   } else if (((!(manP === null)) && (!al_truthy(xacRegularFileP(manP))))) {
     return xacErrOpts(opts, "cli", ("manifest file not found: " + manP), 1n, t0);
-  } else if (((!(manP === null)) && stringp(xacManifestDupErr(manP, al_bool((opts.get("xao-cache") === null)))))) {
-    return xacErrOpts(opts, "compile", xacManifestDupErr(manP, al_bool((opts.get("xao-cache") === null))), 1n, t0);
   } else {
-    const libErr = xacValidateLibDir(opts);
-    if ((!(libErr === null))) {
-      return xacErrOpts(opts, "cli", libErr, 1n, t0);
+    const dupErr = ((manP === null) ? null : xacManifestDupErr(manP, al_bool((opts.get("xao-cache") === null))));
+    if (stringp(dupErr)) {
+      return xacErrOpts(opts, "compile", dupErr, 1n, t0);
     } else {
-      return xacLetOkWith(e(xacErrOpts(opts, "compile", e, 1n, t0)), (compiler(xacResolveCompiler(opts, selfDir)))(), (() => {
+      const libErr = xacValidateLibDir(opts);
+      if ((!(libErr === null))) {
+        return xacErrOpts(opts, "cli", libErr, 1n, t0);
+      } else {
+        return xacLetOkWith(e(xacErrOpts(opts, "compile", e, 1n, t0)), (compiler(xacResolveCompiler(opts, selfDir)))(), (() => {
   const binary = opts.get("bin");
   const assembly = xacGasAssemblyDestination(opts);
   if ((al_truthy(xacBuildOutputAliasP(opts, binary, compiler)) || al_truthy(xacBuildOutputAliasP(opts, assembly, compiler)))) {
@@ -3274,6 +3408,7 @@ export function xacDoCompile(opts: XacOpts, selfDir: string, t0: bigint): bigint
     return xacDoCompileWith(opts, compiler, selfDir, t0);
   }
 })());
+      }
     }
   }
 }
@@ -4111,38 +4246,48 @@ export function xacSplitModSegs(name: string): XacStrList {
   return xacSplitModSegsLoop(name, 0n, al_len(name), 0n, null);
 }
 
-/** Test whether a path (with trailing slashes stripped) is itself a symbolic link. */
-/** @caps !exec */
+/** Test via sys-lstat whether a path (with trailing slashes stripped) is itself a symbolic link. */
+/** @caps !fs-ro */
 export function xacSymlinkP(path: unknown): boolean {
   if (((path === null) || (al_len(path) === 0n) || al_truthy(xacHasBadCtrlP(path)))) {
     return null;
   } else {
-    const shCmd = "p=\"$1\"; while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; [ -L \"$p\" ]";
-    const ex = sysExec(["/bin/sh", "-c", shCmd, "_", path], "");
-    return al_bool((nth(0n, ex) === 0n));
+    return xacLstatSymlinkP(xacStripTrailingSlashes(path));
   }
 }
 
-/** Walk every prefix component of a path and return the first symbolic link encountered (failing closed with path on control chars), or nil if clean. */
-/** @caps !exec */
+/** Tail-recursively walk path segments with sys-lstat and return the first symbolic link prefix, or nil if clean. */
+/** @caps !fs-ro */
+export function xacPathSymlinkHitLoop(cur: string, segs: XacStrList): unknown {
+  if ((segs === null)) {
+    return null;
+  } else {
+    const seg = head(segs);
+    const nextP = ((al_len(cur) === 0n) ? seg : (al_equal(cur, "/") ? ("/" + seg) : (cur + "/" + seg)));
+    if (al_truthy(xacLstatSymlinkP(nextP))) {
+      return nextP;
+    } else {
+      return xacPathSymlinkHitLoop(nextP, tail(segs));
+    }
+  }
+}
+
+/** Walk every prefix component of a path via sys-lstat and return the first symbolic link encountered (failing closed with path on control chars), or nil if clean. */
+/** @caps !fs-ro */
 export function xacPathSymlinkHit(path: unknown): unknown {
   if (((path === null) || (al_len(path) === 0n))) {
     return null;
   } else if (al_truthy(xacHasBadCtrlP(path))) {
     return path;
   } else {
-    const shCmd = ("PATH=/usr/bin:/bin; p=\"$1\"; " + "while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; " + "[ -n \"$p\" ] || exit 0; " + "case \"$p\" in /*) cur=\"/\"; p=\"${p#/}\";; *) cur=\"\";; esac; " + "while [ -n \"$p\" ]; do " + "seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; " + "[ -n \"$seg\" ] || continue; " + "if [ -z \"$cur\" ]; then cur=\"$seg\"; elif [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; " + "if [ -L \"$cur\" ]; then printf '%s' \"$cur\"; exit 2; fi; " + "done; exit 0");
-    const ex = sysExec(["/bin/sh", "-c", shCmd, "_", path], "");
-    if ((nth(0n, ex) === 2n)) {
-      return nth(1n, ex);
-    } else {
-      return null;
-    }
+    const p = xacStripTrailingSlashes(path);
+    const init = (al_truthy(xacAbsPathP(p)) ? "/" : "");
+    return xacPathSymlinkHitLoop(init, xacSplitPathSegs(p));
   }
 }
 
 /** Validate that --lib-dir has no control chars, contains no symlinks along its path, and is an existing directory. */
-/** @caps (!fs-ro !exec) */
+/** @caps !fs-ro */
 export function xacValidateLibDir(opts: XacOpts): unknown {
   const ld = opts.get("lib-dir");
   if ((ld === null)) {
@@ -4164,43 +4309,61 @@ export function xacValidateLibDir(opts: XacOpts): unknown {
   }
 }
 
-/** Convert module path segments into shell arguments, appending '.aln' to the final filename segment. */
-export function xacModProbeArgsLoop(segs: XacStrList, acc: XacStrList): XacStrList {
+/** Walk module segments under a verified root via sys-lstat, refusing symlinks and non-regular leaf files. */
+/** @caps !fs-ro */
+export function xacProbeModSegsLoop(cur: string, segs: XacStrList): XacTagged<unknown> {
   if ((segs === null)) {
-    return reverse(acc);
-  } else if ((tail(segs) === null)) {
-    return reverse(cons((head(segs) + ".aln"), acc));
+    return cons(sym("missing"), null);
   } else {
-    return xacModProbeArgsLoop(tail(segs), cons(head(segs), acc));
+    const lastP = al_bool((tail(segs) === null));
+    const seg = (al_truthy(lastP) ? (head(segs) + ".aln") : head(segs));
+    const nextP = ((al_at(cur, -1n) === 47n) ? (cur + seg) : (cur + "/" + seg));
+    const st = sysLstat(nextP);
+    if ((st === null)) {
+      return cons(sym("missing"), null);
+    } else if (((nth(2n, st) & 61440n) === 40960n)) {
+      return cons(sym("sec"), ("Security error: refusing symlinked module path: " + nextP));
+    } else if (al_truthy(lastP)) {
+      if (((nth(2n, st) & 61440n) === 32768n)) {
+        return cons(sym("ok"), nextP);
+      } else {
+        return cons(sym("sec"), ("Security error: module path is not a regular file: " + nextP));
+      }
+    } else if ((nth(3n, st) === null)) {
+      return cons(sym("missing"), null);
+    } else {
+      return xacProbeModSegsLoop(nextP, tail(segs));
+    }
   }
 }
 
-/** Safely resolve a module under a trusted root, refusing symlinks at any ancestor or leaf and requiring a regular file. */
-/** @caps !exec */
+/** Safely resolve a module under a trusted root via native sys-lstat, refusing symlinks at any ancestor or leaf and requiring a regular file. */
+/** @caps !fs-ro */
 export function xacProbeModInRoot(root: string, segs: XacStrList): XacTagged<unknown> {
   if (al_truthy(xacHasBadCtrlP(root))) {
     return cons(sym("sec"), ("Security error: invalid search root: " + root));
   } else {
-    const shCmd = ("PATH=/usr/bin:/bin; r=\"$1\"; shift; " + "while [ \"${#r}\" -gt 1 ]; do case \"$r\" in */) r=\"${r%/}\";; *) break;; esac; done; " + "[ -n \"$r\" ] || exit 1; " + "p=\"$r\"; case \"$p\" in /*) cur=\"/\"; p=\"${p#/}\";; *) cur=\"\";; esac; " + "while [ -n \"$p\" ]; do " + "seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; " + "[ -n \"$seg\" ] || continue; " + "if [ -z \"$cur\" ]; then cur=\"$seg\"; elif [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; " + "if [ -L \"$cur\" ]; then printf '%s' \"$cur\"; exit 2; fi; " + "done; " + "cur=\"$r\"; if [ ! -e \"$cur\" ] || [ ! -d \"$cur\" ]; then exit 1; fi; " + "while [ \"$#\" -gt 1 ]; do " + "case \"$cur\" in */) cur=\"${cur}$1\";; *) cur=\"${cur}/$1\";; esac; " + "if [ -L \"$cur\" ]; then printf '%s' \"$cur\"; exit 2; fi; " + "if [ ! -e \"$cur\" ] || [ ! -d \"$cur\" ]; then exit 1; fi; " + "shift; done; " + "case \"$cur\" in */) cur=\"${cur}$1\";; *) cur=\"${cur}/$1\";; esac; " + "if [ -L \"$cur\" ]; then printf '%s' \"$cur\"; exit 2; fi; " + "if [ ! -e \"$cur\" ]; then exit 1; fi; " + "if [ ! -f \"$cur\" ]; then printf '%s' \"$cur\"; exit 3; fi; " + "printf '%s' \"$cur\"; exit 0");
-    const args = xacModProbeArgsLoop(segs, null);
-    const cmd = append(["/bin/sh", "-c", shCmd, "_", root], args);
-    const ex = sysExec(cmd, "");
-    const rc = nth(0n, ex);
-    const out = nth(1n, ex);
-    if ((rc === 0n)) {
-      return cons(sym("ok"), out);
-    } else if ((rc === 2n)) {
-      return cons(sym("sec"), ("Security error: refusing symlinked module path: " + out));
-    } else if ((rc === 3n)) {
-      return cons(sym("sec"), ("Security error: module path is not a regular file: " + out));
-    } else {
+    const r = xacStripTrailingSlashes(root);
+    if ((al_len(r) === 0n)) {
       return cons(sym("missing"), null);
+    } else {
+      const shit = xacPathSymlinkHit(r);
+      if ((!(shit === null))) {
+        return cons(sym("sec"), ("Security error: refusing symlinked module path: " + shit));
+      } else {
+        const rst = sysLstat(r);
+        if (((rst === null) || (nth(3n, rst) === null))) {
+          return cons(sym("missing"), null);
+        } else {
+          return xacProbeModSegsLoop(r, segs);
+        }
+      }
     }
   }
 }
 
 /** Locate an imported module file by probing the entry directory first and optional --lib-dir second. */
-/** @caps !exec */
+/** @caps !fs-ro */
 export function xacFindModFile(modName: string, entryDir: string, libDir: unknown): XacTagged<string> {
   if ((!al_truthy(xacValidModNameP(modName)))) {
     return cons(sym("err"), ("Security error: invalid module name: " + modName));
@@ -4390,13 +4553,28 @@ export function xacResolveDfsLoop(stack: readonly unknown[], visiting: XacStrSet
   }
 }
 
+/** Tail-recursively check whether output (with precomputed sys-stat tuple out-st) aliases any resolved module path. */
+/** @caps (!fs-ro !exec) */
+export function xacModuleOutputAliasLoop(output: unknown, outSt: unknown, modules: unknown): unknown {
+  if ((modules === null)) {
+    return null;
+  } else {
+    return al_or(xacOutputAliasStP(output, outSt, head(head(modules))), () => xacModuleOutputAliasLoop(output, outSt, tail(modules)));
+  }
+}
+
 /** Check whether a build output path aliases any resolved imported module file. */
-/** @caps !exec */
+/** @caps (!fs-ro !exec) */
 export function xacModuleOutputAliasP(output: unknown, modules: readonly XacStrPair[]): boolean {
   if (((output === null) || (modules === null))) {
     return null;
   } else {
-    return al_or(xacOutputAliasP(output, head(head(modules))), () => xacModuleOutputAliasP(output, tail(modules)));
+    const outSt = sysStat(output);
+    if ((outSt === null)) {
+      return null;
+    } else {
+      return xacModuleOutputAliasLoop(output, outSt, modules);
+    }
   }
 }
 
@@ -6294,6 +6472,7 @@ export function xacRcCorpusPath(): unknown {
 export function xacReaderSelfTest(): bigint {
   const e1 = xacRcCheckAll(xacRcSnippets(), 0n);
   const impOk = (al_truthy(xacMayHaveImportP("(def a () '|\"|) (import m)")) ? (al_truthy(xacMayHaveImportP("(def a () '|;|) (IMPORT m)")) ? al_bool((!(al_truthy(xacMayHaveImportP("(def a () 1)"))))) : null) : null);
+  const argsOk = (al_truthy(head(xacValidateArgs(""))) ? (al_truthy(head(xacValidateArgs("  "))) ? (al_truthy(head(xacValidateArgs("; comment"))) ? (al_truthy(head(xacValidateArgs("()"))) ? (al_truthy(head(xacValidateArgs("(|a b| 2.5) ; comment"))) ? (al_bool((head(xacValidateArgs("(42) (43)")) === null)) && (al_bool((head(xacValidateArgs("(42) tail")) === null)) && al_bool((head(xacValidateArgs("(42 . 43)")) === null)))) : null) : null) : null) : null) : null);
   const cp = xacRcCorpusPath();
   const e2 = ((cp === null) ? null : xacRcCheck(readFile(cp)));
   const e3 = ((al_truthy(xacRcMustParseP()) && al_truthy(xacRcFormCountOkP())) ? null : "agreed reader syntax or whitespace bytes not accepted");
@@ -6317,7 +6496,8 @@ export function xacReaderSelfTest(): bigint {
   print((((e3 === null) ? "[PASS] " : "[FAIL] ") + "reader-agreed-syntax" + ((e3 === null) ? "" : (": " + e3))));
   print(((al_truthy(impOk) ? "[PASS] " : "[FAIL] ") + "import-prescan sees import after |...| tokens"));
   print(((al_truthy(bOk) ? "[PASS] " : "[FAIL] ") + "bundle-concat strips per-file byte-0 shebangs safely"));
-  if (((e1 === null) && (e2 === null) && (e3 === null) && al_truthy(impOk) && al_truthy(bOk))) {
+  print(((al_truthy(argsOk) ? "[PASS] " : "[FAIL] ") + "--args accepts one proper list"));
+  if (((e1 === null) && (e2 === null) && (e3 === null) && al_truthy(impOk) && al_truthy(bOk) && al_truthy(argsOk))) {
     return 0n;
   } else {
     return 1n;
@@ -6369,7 +6549,7 @@ export function xaCliMain(): bigint {
   } else if ((args === null)) {
     return xacErr("no arguments given (use --help for usage)");
   } else {
-    return xacLetOkWith(e((al_truthy(xacListContainsP(args, "--json")) ? xacEmitJsonErr("cli", e, 1n, t0) : xacErr(e))), (opts0(xacParseArgsLoop(args, xacDefaultOpts())))(), (() => {
+    return xacLetOkWith(e((al_truthy(xacListContainsP(args, "--json")) ? xacEmitJsonErr("cli", e, 1n, t0) : xacErr(e))), (opts0(xacParseArgsLoop(args, xacDefaultOpts())))(_args(xacValidateArgs(opts0.get("args")))), (() => {
   const preErr = (al_truthy(opts0.get("help")) ? null : ((al_truthy(opts0.get("native")) && (opts0.get("verify") === null) && (opts0.get("verify-native") === null)) ? cons("cli", "--native is only valid with --verify (use --verify --native or --verify-native)") : ((al_truthy(opts0.get("verify-native")) || (al_truthy(opts0.get("verify")) && al_truthy(opts0.get("native")))) ? (() => {
   const ce = xacVerifyNativeConflictErr(opts0);
   if ((ce === null)) {

@@ -1,6 +1,6 @@
 ;;; tests/exp_pkg_test.aln — Comprehensive test suite for lib/exp/*
 ;;;
-;;; Covers: exp.json, exp.path, exp.jsonl
+;;; Covers: exp.json, exp.path, exp.jsonl (including the wave-1 regressions M8, M10, M13, M14, M16, LOW 10-13)
 ;;; Tests all adversarial cases: bignums, 1.2e+999, unpaired surrogates,
 ;;; leading zeros, 1e+, empty workspace, root workspace, .. escapes, NUL bytes,
 ;;; truncated JSONL recovery, and round-trips.
@@ -203,6 +203,67 @@
          (s-inf (json/stringify inf-val)))
     (assert-equal "non-finite float stringifies to null" "null" s-inf)))
 
+;; Builds depth nested JSON arrays whose innermost array is empty ("[[...[]...]]", depth levels in total).
+(def- make-empty-nesting (depth)
+  (if (fx<= depth 1)
+    "[]"
+    (cat "[" (make-empty-nesting (fx- depth 1)) "]")))
+
+;; Builds n nested JSON objects {"k":...} around inner for object depth tests.
+(def- make-obj-nesting (depth inner)
+  (if (fx<= depth 0)
+    inner
+    (cat "{\"k\":" (make-obj-nesting (fx- depth 1) inner) "}")))
+
+;; Builds a string of n zero digits after a leading "1" (an (n+1)-digit integer literal).
+(def- one-then-zeros (n acc)
+  (if (fx<= n 0)
+    (cat "1" acc)
+    (one-then-zeros (fx- n 1) (cat acc "0"))))
+
+;; Wave-1 regressions for exp.json: safe accessors on non-objects (M8), no duplicate member names (M13), strict
+;; UTF-8 (LOW 11), an exact 128-level nesting limit (LOW 13), and the integer digit cap (M10).
+(def test-json-wave1 ()
+  ;; M8: accessors never crash on a document whose top level is not an object
+  (assert-equal "M8 get-str on array" "dflt" (json/get-str (cdr (json/parse "[1]")) "a" "dflt"))
+  (assert-equal "M8 get-int on string" -7 (json/get-int (cdr (json/parse "\"x\"")) "a" -7))
+  (assert-equal "M8 get-bool on number" t (json/get-bool (cdr (json/parse "7")) "a" t))
+  (assert-equal "M8 get-str on null" "d" (json/get-str (cdr (json/parse "null")) "a" "d"))
+  (assert-equal "M8 aliases on non-object" (list "d" 3 nil)
+                (list (json/json-get-str 42 "a" "d") (json/json-get-int nil "a" 3) (json/json-get-bool (vec 1) "a" nil)))
+  (assert-equal "M8 object still works" "v" (json/get-str (cdr (json/parse "{\"a\":\"v\"}")) "a" "d"))
+  ;; M13: non-string keys never duplicate a string member name (string keys win)
+  (assert-equal "M13 int vs string key" "{\"1\":\"str\"}" (json/stringify (put (put (map) 1 "int") "1" "str")))
+  (assert-equal "M13 symbol vs string key" "{\"a\":\"str\"}" (json/stringify (put (put (map) 'a "sym") "a" "str")))
+  (assert-equal "M13 coerced vs coerced key" 1
+                (map-len (cdr (json/parse (json/stringify (put (put (map) 1 "int") (string-to-symbol "1") "sym"))))))
+  (assert-equal "M13 distinct coerced keys kept" "{\"2\":\"two\",\"z\":0,\"b\":1}"
+                (json/stringify (put (put (put (map) 'b 1) 2 "two") "z" 0)))
+  ;; LOW 11: invalid UTF-8 and CESU-8 surrogates are rejected by parse; stringify escapes invalid bytes
+  (assert-false "LOW11 reject ff fe" (car (json/parse (cat "\"" (bytes-byte 255) (bytes-byte 254) "\""))))
+  (assert-false "LOW11 reject CESU-8 surrogate" (car (json/parse (cat "\"" (bytes-byte 237) (bytes-byte 160) (bytes-byte 128) "\""))))
+  (assert-false "LOW11 reject overlong NUL" (car (json/parse (cat "\"" (bytes-byte 192) (bytes-byte 128) "\""))))
+  (assert-false "LOW11 reject truncated sequence" (car (json/parse (cat "\"a" (bytes-byte 226) (bytes-byte 130) "\""))))
+  (assert-equal "LOW11 valid multibyte ok" (cons t (cat "x" (bytes-byte 195) (bytes-byte 169) (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128)))
+                (json/parse (cat "\"x" (bytes-byte 195) (bytes-byte 169) (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128) "\"")))
+  (assert-equal "LOW11 stringify escapes invalid byte" "\"\\u00ff\"" (json/stringify (bytes-byte 255)))
+  (assert-equal "LOW11 stringify keeps valid UTF-8" (cat "\"" (bytes-byte 195) (bytes-byte 169) "\"")
+                (json/stringify (cat (bytes-byte 195) (bytes-byte 169))))
+  ;; LOW 13: exactly 128 nested containers are accepted, whether or not the innermost one is empty
+  (assert-true "LOW13 128 arrays around scalar" (car (json/parse (make-nesting 128))))
+  (assert-false "LOW13 129 arrays around scalar" (car (json/parse (make-nesting 129))))
+  (assert-true "LOW13 128 arrays, innermost empty" (car (json/parse (make-empty-nesting 128))))
+  (assert-false "LOW13 129 arrays, innermost empty" (car (json/parse (make-empty-nesting 129))))
+  (assert-true "LOW13 128 objects" (car (json/parse (make-obj-nesting 128 "1"))))
+  (assert-false "LOW13 129 objects" (car (json/parse (make-obj-nesting 129 "1"))))
+  (assert-true "LOW13 128 objects innermost empty" (car (json/parse (make-obj-nesting 127 "{}"))))
+  (assert-false "LOW13 129 objects innermost empty" (car (json/parse (make-obj-nesting 128 "{}"))))
+  (assert-equal "LOW10 stringify 128 levels" (make-nesting 128) (json/stringify (cdr (json/parse (make-nesting 128)))))
+  ;; M10: integer literals are capped at 4300 digits (linear-time rejection)
+  (assert-true "M10 4300 digits ok" (car (json/parse (one-then-zeros 4299 ""))))
+  (assert-false "M10 4301 digits rejected" (car (json/parse (one-then-zeros 4300 ""))))
+  (assert-false "M10 -4301 digits rejected" (car (json/parse (cat "-" (one-then-zeros 4300 ""))))))
+
 ;; ---------------------------------------------------------------------------
 ;; 2. exp.path Tests
 ;; ---------------------------------------------------------------------------
@@ -238,7 +299,13 @@
   (assert-equal "norm rel basic" "a/c" (path/normalize-lexical "a/b/../c"))
   (assert-equal "norm rel escapes" ".." (path/normalize-lexical "a/b/../../.."))
   (assert-equal "norm rel leading dot" "a/b" (path/normalize-lexical "./a/b"))
-  (assert-equal "norm rel trailing dot" "a/b" (path/normalize-lexical "a/b/.")))
+  (assert-equal "norm rel trailing dot" "a/b" (path/normalize-lexical "a/b/."))
+  ;; [M16] balanced pairwise join: odd, even and single segment counts keep order
+  (assert-equal "norm join 1" "/a" (path/normalize-lexical "/a"))
+  (assert-equal "norm join 2" "a/b" (path/normalize-lexical "a//b"))
+  (assert-equal "norm join 3" "/a/b/c" (path/normalize-lexical "/a/b/c/"))
+  (assert-equal "norm join 5" "a/b/c/d/e" (path/normalize-lexical "./a/b/c/d/e"))
+  (assert-equal "norm join 7" "/1/2/3/4/5/6/7" (path/normalize-lexical "/1/2/x/../3/4/5/6/7")))
 
 ;; Tests relative path segment depth tracking and traversal boundary enforcement.
 (def test-path-segs-safe ()
@@ -285,8 +352,38 @@
     (assert-equal "root abs path" "/etc/hosts" (cdr r-root2))
     (assert-true "root exact ok" (car r-root3))
     (assert-equal "root exact path" "/" (cdr r-root3))
-    (assert-false "root rel .. escape" (car r-root4))
-    (assert-false "root abs /.. escape" (car r-root5)))
+    ;; [M14] ".." above "/" is "/" itself, exactly as resolve-canonical (realpath) resolves it.
+    (assert-equal "root rel .. stays at root" (cons t "/etc/hosts") r-root4)
+    (assert-equal "root abs /.. stays at root" (cons t "/etc/hosts") r-root5))
+
+  ;; [M14] Normalize first, then check containment: re-entrant paths are accepted like resolve-canonical does.
+  (assert-equal "M14 abs re-entry" (cons t "/a/b/y") (path/resolve-lexical "/a/b" "/a/b/x/../../b/y"))
+  (assert-equal "M14 rel re-entry" (cons t "/a/b/y") (path/resolve-lexical "/a/b" "x/../../b/y"))
+  (assert-equal "M14 /w/../w/x" (cons t "/w/x") (path/resolve-lexical "/w" "/w/../w/x"))
+  (assert-equal "M14 ws itself" (cons t "/a/b") (path/resolve-lexical "/a/b" "/a/b"))
+  (assert-equal "M14 dot is ws" (cons t "/a/b") (path/resolve-lexical "/a/b" "."))
+  (assert-equal "M14 x/.. is ws" (cons t "/a/b") (path/resolve-lexical "/a/b" "x/.."))
+  (assert-equal "M14 abs under prefix normalizing out"
+                (cons nil "path escapes workspace: /a/b/../c") (path/resolve-lexical "/a/b" "/a/b/../c"))
+  (assert-equal "M14 sibling prefix is outside"
+                (cons nil "path outside workspace: /a/bc/x") (path/resolve-lexical "/a/b" "/a/bc/x"))
+  (assert-equal "M14 bare .. escapes" (cons nil "path escapes workspace: ..") (path/resolve-lexical "/a/b" ".."))
+  (assert-equal "M14 rel ws re-entry" (cons t "w/x") (path/resolve-lexical "w" "../w/x"))
+  (assert-false "M14 rel ws escape" (car (path/resolve-lexical "w" "../x")))
+  (assert-false "M14 rel ws vs abs path" (car (path/resolve-lexical "w" "/w/x")))
+  (assert-equal "M14 dot ws inner" (cons t "b") (path/resolve-lexical "." "a/../b"))
+  (assert-false "M14 dot ws escape" (car (path/resolve-lexical "." "../b")))
+  (assert-false "M14 dot ws abs" (car (path/resolve-lexical "." "/abs")))
+  (assert-equal "M14 dotdot ws" (cons t "../x/y") (path/resolve-lexical "../x" "y"))
+  ;; [Neon H1] a workspace made only of ".." segments cannot be climbed out of with more ".." segments
+  (assert-equal "H1 .. ws + .." (cons nil "path escapes workspace: ..") (path/resolve-lexical ".." ".."))
+  (assert-false "H1 ../.. ws + ../y" (car (path/resolve-lexical "../.." "../y")))
+  (assert-false "H1 .. ws + ../../x" (car (path/resolve-lexical ".." "../../x")))
+  (assert-equal "H1 .. ws + x" (cons t "../x") (path/resolve-lexical ".." "x"))
+  (assert-equal "H1 .. ws + ." (cons t "..") (path/resolve-lexical ".." "."))
+  (assert-equal "H1 ../.. ws + a/b" (cons t "../../a/b") (path/resolve-lexical "../.." "a/b"))
+  (assert-equal "H1 .. ws + x/../y" (cons t "../y") (path/resolve-lexical ".." "x/../y"))
+  (assert-false "M14 dotdot ws sibling" (car (path/resolve-lexical "../x" "../../x/y")))
 
   ;; Standard workspace confinement
   (let ((r-ok1 (path/resolve-lexical "/home/user/app" "src/main.aln"))
@@ -390,6 +487,7 @@
     (test-json-compounds)
     (test-json-adversarial-rejects)
     (test-json-bignums-and-floats)
+    (test-json-wave1)
     (test-path-strip-slash)
     (test-path-split-segments)
     (test-path-normalize-lexical)

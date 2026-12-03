@@ -4936,20 +4936,20 @@ function xaireCallRt(rname, vals, st) {
     } else {
       return [null, [sym("trap"), "arity", "rt_f64_unbox expects 1 arg"]];
     }
-  } else if (al_equal(rname, "rt_val_to_i64")) {
+  } else if ((al_equal(rname, "rt_val_to_i64") || al_equal(rname, "rt_val_to_raw_i64"))) {
     if ((xaireListLen(vals) === 1n)) {
       const [okd, dv] = xaireDeref(nth(0n, vals), dgen);
       if ((okd === null)) {
         return [null, dv];
       } else if ((!numberp(dv))) {
-        return [null, [sym("trap"), "type", "rt_val_to_i64 expects integer"]];
+        return [null, [sym("trap"), "type", (rname + " expects integer")]];
       } else if (((dv < -9223372036854775808n) || (dv > 9223372036854775807n))) {
-        return [null, [sym("trap"), "overflow", "rt_val_to_i64 integer out of i64 range"]];
+        return [null, [sym("trap"), "overflow", (al_equal(rname, "rt_val_to_raw_i64") ? "i64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)" : "rt_val_to_i64 integer out of i64 range")]];
       } else {
         return [true, [xaireMkI64(dv)]];
       }
     } else {
-      return [null, [sym("trap"), "arity", "rt_val_to_i64 expects 1 arg"]];
+      return [null, [sym("trap"), "arity", (rname + " expects 1 arg")]];
     }
   } else if (al_equal(rname, "rt_i64_to_val")) {
     if ((xaireListLen(vals) === 1n)) {
@@ -9797,16 +9797,10 @@ function xaireParseCliArgsStr(s) {
       const fs = tail(pr);
       if ((fs === null)) {
         return xaireOk(null);
-      } else if (((tail(fs) === null) && ((head(fs) === null) || pairp(head(fs))))) {
-        if (al_truthy(xaireProperListP(head(fs)))) {
-          return xaireOk(head(fs));
-        } else {
-          return xaireErr("improper list in --args");
-        }
-      } else if (al_truthy(xaireProperListP(fs))) {
-        return xaireOk(fs);
+      } else if (((tail(fs) === null) && al_truthy(xaireProperListP(head(fs))))) {
+        return xaireOk(head(fs));
       } else {
-        return xaireErr("improper list in --args");
+        return xaireErr("invalid --args: expected exactly one proper list");
       }
     }
   }

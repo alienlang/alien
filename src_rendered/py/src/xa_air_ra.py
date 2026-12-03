@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 391 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 393 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -515,91 +515,91 @@ def xa_air_ra_mk_target(name: str, root: XaAirRaRegList, rawsave: XaAirRaRegList
 
 # Accessor for the target architecture name (e.g. `"x86-64"` or `"aarch64"`).
 def xa_air_ra_tgt_name(tgt: list[Any]) -> str:
-    return nth(1, tgt)
+    return al_at(tgt, 1)
 
 # Accessor for callee-saved GPRs scanned as GC roots across safepoints.
 def xa_air_ra_tgt_root(tgt: list[Any]) -> XaAirRaRegList:
-    return nth(2, tgt)
+    return al_at(tgt, 2)
 
 # Accessor for callee-saved GPRs reserved for raw non-GC integers across calls/safepoints.
 def xa_air_ra_tgt_rawsave(tgt: list[Any]) -> XaAirRaRegList:
-    return nth(3, tgt)
+    return al_at(tgt, 3)
 
 # Accessor for caller-saved GPRs clobbered across calls and safepoints.
 def xa_air_ra_tgt_scratch(tgt: list[Any]) -> XaAirRaRegList:
-    return nth(4, tgt)
+    return al_at(tgt, 4)
 
 # Accessor for caller-saved FP/SIMD registers clobbered across calls and safepoints.
 def xa_air_ra_tgt_fp(tgt: list[Any]) -> XaAirRaRegList:
-    return nth(5, tgt)
+    return al_at(tgt, 5)
 
 # Accessor for callee-saved FP registers preserved across calls and safepoints.
 def xa_air_ra_tgt_fpsave(tgt: list[Any]) -> XaAirRaRegList:
-    return nth(6, tgt)
+    return al_at(tgt, 6)
 
 # Accessor for ABI/runtime-pinned registers (e.g. heap/frame/stack pointers) never allocatable.
 def xa_air_ra_tgt_pinned(tgt: list[Any]) -> XaAirRaRegList:
-    return nth(7, tgt)
+    return al_at(tgt, 7)
 
 # Accessor for dedicated scratch registers reserved for parallel-copy cycle breaking and fixups.
 def xa_air_ra_tgt_reserved(tgt: list[Any]) -> XaAirRaRegList:
-    return nth(8, tgt)
+    return al_at(tgt, 8)
 
 # Accessor for the target's minimum stack frame alignment in bytes (8 on x86-64, 16 on AArch64).
 def xa_air_ra_tgt_stack_align(tgt: list[Any]) -> int:
-    return nth(9, tgt)
+    return al_at(tgt, 9)
 
 # Accessor for the ordered integer ABI argument registers used when lowering call uses.
 def xa_air_ra_tgt_args(tgt: list[Any]) -> XaAirRaRegList:
-    return nth(10, tgt)
+    return al_at(tgt, 10)
 
 # Accessor for the ordered integer ABI return registers used when lowering call/ret defs.
 def xa_air_ra_tgt_rets(tgt: list[Any]) -> XaAirRaRegList:
-    return nth(11, tgt)
+    return al_at(tgt, 11)
 
 # Accessor for the pre-concatenated `scratch + root` register pool for non-crossing GC values.
 def xa_air_ra_tgt_val_unprot(tgt: list[Any]) -> XaAirRaRegList:
-    return nth(19, tgt)
+    return al_at(tgt, 19)
 
 # Accessor for the pre-concatenated `scratch + rawsave` register pool for non-crossing raw ints.
 def xa_air_ra_tgt_raw_unprot(tgt: list[Any]) -> XaAirRaRegList:
-    return nth(20, tgt)
+    return al_at(tgt, 20)
 
 # Accessor for the pre-concatenated `fp + fpsave` register pool for non-crossing FP values.
 def xa_air_ra_tgt_fp_unprot(tgt: list[Any]) -> XaAirRaRegList:
-    return nth(21, tgt)
+    return al_at(tgt, 21)
 
-# Accessor for the combined caller-saved register pool (`scratch + fp`) clobbered across calls.
+# Accessor for the pre-concatenated `scratch + fp` caller-saved register clobber list.
 def xa_air_ra_tgt_all_caller(tgt: list[Any]) -> XaAirRaRegList:
-    return nth(22, tgt)
+    return al_at(tgt, 22)
 
 # O(1) predicate testing whether a physical register belongs to the target's GC root class.
 def xa_air_ra_tgt_is_root_p(tgt: list[Any], r) -> bool:
-    return xa_sb_has_p(r, nth(12, tgt))
+    return al_bool((r in al_at(tgt, 12)))
 
 # O(1) predicate testing whether a physical register belongs to the callee-saved raw GPR class.
 def xa_air_ra_tgt_is_rawsave_p(tgt: list[Any], r) -> bool:
-    return xa_sb_has_p(r, nth(13, tgt))
+    return al_bool((r in al_at(tgt, 13)))
 
 # O(1) predicate testing whether a physical register belongs to the caller-saved GPR class.
 def xa_air_ra_tgt_is_scratch_p(tgt: list[Any], r) -> bool:
-    return xa_sb_has_p(r, nth(14, tgt))
+    return al_bool((r in al_at(tgt, 14)))
 
 # O(1) predicate testing whether a physical register belongs to the caller-saved FP/SIMD class.
 def xa_air_ra_tgt_is_fp_p(tgt: list[Any], r) -> bool:
-    return xa_sb_has_p(r, nth(15, tgt))
+    return al_bool((r in al_at(tgt, 15)))
 
 # O(1) predicate testing whether a physical register belongs to the callee-saved FP class.
 def xa_air_ra_tgt_is_fpsave_p(tgt: list[Any], r) -> bool:
-    return xa_sb_has_p(r, nth(16, tgt))
+    return al_bool((r in al_at(tgt, 16)))
 
 # O(1) predicate testing whether a physical register is runtime-pinned and forbidden to RA.
 def xa_air_ra_tgt_is_pinned_p(tgt: list[Any], r) -> bool:
-    return xa_sb_has_p(r, nth(17, tgt))
+    return al_bool((r in al_at(tgt, 17)))
 
 # O(1) predicate testing whether a physical register is reserved for lowering temporaries.
 def xa_air_ra_tgt_is_reserved_p(tgt: list[Any], r) -> bool:
-    return xa_sb_has_p(r, nth(18, tgt))
+    return al_bool((r in al_at(tgt, 18)))
 
 # Classifies a physical register name into its target register class symbol for legality checks.
 def xa_air_ra_tgt_reg_class(tgt: list[Any], r) -> str:
@@ -1281,16 +1281,36 @@ def xa_air_ra_liv_scan_defs(dvids, def_m, def_acc):
         else:
             return xa_air_ra_liv_scan_defs(tail(dvids), def_m, def_acc)
 
+# Records upward-exposed uses directly from MIR use operands without allocating an intermediate vid list.
+def xa_air_ra_liv_scan_use_opnds(opnds, def_m, use_m, use_acc):
+    if (opnds is None):
+        return cons(use_m, use_acc)
+    else:
+        v = xa_air_ra_opnd_vid(head(opnds))
+        if ((not (v in def_m)) and (not (v in use_m))):
+            return xa_air_ra_liv_scan_use_opnds(tail(opnds), def_m, map_put(use_m, v, True), cons(v, use_acc))
+        else:
+            return xa_air_ra_liv_scan_use_opnds(tail(opnds), def_m, use_m, use_acc)
+
+# Records block definitions directly from MIR def operands without allocating an intermediate vid list.
+def xa_air_ra_liv_scan_def_opnds(opnds, def_m, def_acc):
+    if (opnds is None):
+        return cons(def_m, def_acc)
+    else:
+        v = xa_air_ra_opnd_vid(head(opnds))
+        if (not (v in def_m)):
+            return xa_air_ra_liv_scan_def_opnds(tail(opnds), map_put(def_m, v, True), cons(v, def_acc))
+        else:
+            return xa_air_ra_liv_scan_def_opnds(tail(opnds), def_m, def_acc)
+
 # Computes a block's sorted `(use-set . def-set)` summary by scanning its MIR instructions forward.
 def xa_air_ra_liv_blk_ud_insts(minsts, i, n, use_m, def_m, use_acc, def_acc):
     if (i >= n):
         return cons(xa_air_ra_iset_from_list(use_acc), xa_air_ra_iset_from_list(def_acc))
     else:
         mi = al_vec_ref(minsts, i)
-        uvids = xa_air_ra_liv_opnds_vids(xa_air_ra_minst_uses(mi), None)
-        dvids = xa_air_ra_liv_opnds_vids(xa_air_ra_minst_defs(mi), None)
-        r1 = xa_air_ra_liv_scan_uses(uvids, def_m, use_m, use_acc)
-        r2 = xa_air_ra_liv_scan_defs(dvids, def_m, def_acc)
+        r1 = xa_air_ra_liv_scan_use_opnds(xa_air_ra_minst_uses(mi), def_m, use_m, use_acc)
+        r2 = xa_air_ra_liv_scan_def_opnds(xa_air_ra_minst_defs(mi), def_m, def_acc)
         return xa_air_ra_liv_blk_ud_insts(minsts, al_wrap((i + 1)), n, head(r1), head(r2), tail(r1), tail(r2))
 
 # Collects source vreg IDs read by outgoing SSA edge copies on a single CFG edge.
@@ -1364,9 +1384,9 @@ def xa_air_ra_liv_compute_out(succs, nblks, live_in, param_vec, ec_map, acc):
     else:
         s = head(succs)
         if ((s >= 0) and (s < nblks)):
-            s_in = xa_sb_get_val(s, live_in)
+            s_in = live_in.get(s)
             s_params = al_vec_ref(param_vec, s)
-            ec_srcs = xa_sb_get_val(s, ec_map)
+            ec_srcs = ec_map.get(s)
             edge_live = xa_air_ra_iset_union(xa_air_ra_iset_diff(s_in, s_params), ec_srcs)
             return xa_air_ra_liv_compute_out(tail(succs), nblks, live_in, param_vec, ec_map, xa_air_ra_iset_union(acc, edge_live))
         else:
@@ -1388,13 +1408,13 @@ def xa_air_ra_liv_wl_loop(q, in_wl, blks, nblks, use_vec, def_vec, param_vec, ec
         ec_map = al_vec_ref(ec_vec, bid)
         new_out = xa_air_ra_liv_compute_out(succs, nblks, live_in, param_vec, ec_map, None)
         new_in = xa_air_ra_iset_union(al_vec_ref(use_vec, bid), xa_air_ra_iset_diff(new_out, al_vec_ref(def_vec, bid)))
-        old_in = xa_sb_get_val(bid, live_in)
-        old_out = xa_sb_get_val(bid, live_out)
-        live_out1 = (live_out if al_truthy(xa_air_ra_iset_eq_p(old_out, new_out)) else xa_sb_put(bid, new_out, live_out))
+        old_in = live_in.get(bid)
+        old_out = live_out.get(bid)
+        live_out1 = (live_out if al_truthy(xa_air_ra_iset_eq_p(old_out, new_out)) else map_put(live_out, bid, new_out))
         if al_truthy(xa_air_ra_iset_eq_p(old_in, new_in)):
             return xa_air_ra_liv_wl_loop(q1, in_wl1, blks, nblks, use_vec, def_vec, param_vec, ec_vec, preds_vec, live_in, live_out1, al_wrap((iters + 1)), max_iters)
         else:
-            live_in1 = xa_sb_put(bid, new_in, live_in)
+            live_in1 = map_put(live_in, bid, new_in)
             pr = xa_air_ra_liv_q_push(al_vec_ref(preds_vec, bid), q1, in_wl1)
             return xa_air_ra_liv_wl_loop(head(pr), tail(pr), blks, nblks, use_vec, def_vec, param_vec, ec_vec, preds_vec, live_in1, live_out1, al_wrap((iters + 1)), max_iters)
 
@@ -1515,10 +1535,10 @@ def xa_air_ra_liv_bm_compute_out(succs, nblks, live_in, param_vec, ec_map, acc):
     else:
         s = head(succs)
         if ((s >= 0) and (s < nblks)):
-            s_in0 = xa_sb_get_val(s, live_in)
+            s_in0 = live_in.get(s)
             s_in = (0 if (s_in0 is None) else s_in0)
             s_params = al_vec_ref(param_vec, s)
-            ec0 = xa_sb_get_val(s, ec_map)
+            ec0 = ec_map.get(s)
             ec_srcs = (0 if (ec0 is None) else ec0)
             edge_live = (xa_air_ra_bm_andnot(s_in, s_params) | ec_srcs)
             return xa_air_ra_liv_bm_compute_out(tail(succs), nblks, live_in, param_vec, ec_map, (acc | edge_live))
@@ -1537,8 +1557,8 @@ def xa_air_ra_liv_bm_q_push(bs, q, in_wl, bm_wl_p):
                 return xa_air_ra_liv_bm_q_push(tail(bs), xa_air_ra_q_push(b, q), (in_wl | bit), True)
             else:
                 return xa_air_ra_liv_bm_q_push(tail(bs), q, in_wl, True)
-        elif (not al_truthy(xa_sb_has_p(b, in_wl))):
-            return xa_air_ra_liv_bm_q_push(tail(bs), xa_air_ra_q_push(b, q), xa_sb_put(b, True, in_wl), None)
+        elif (not (b in in_wl)):
+            return xa_air_ra_liv_bm_q_push(tail(bs), xa_air_ra_q_push(b, q), map_put(in_wl, b, True), None)
         else:
             return xa_air_ra_liv_bm_q_push(tail(bs), q, in_wl, None)
 
@@ -1558,15 +1578,15 @@ def xa_air_ra_liv_bm_wl_loop(q, in_wl, bm_wl_p, blks, nblks, use_vec, def_vec, p
         ec_map = al_vec_ref(ec_vec, bid)
         new_out = xa_air_ra_liv_bm_compute_out(succs, nblks, live_in, param_vec, ec_map, 0)
         new_in = (al_vec_ref(use_vec, bid) | xa_air_ra_bm_andnot(new_out, al_vec_ref(def_vec, bid)))
-        old_in0 = xa_sb_get_val(bid, live_in)
+        old_in0 = live_in.get(bid)
         old_in = (0 if (old_in0 is None) else old_in0)
-        old_out0 = xa_sb_get_val(bid, live_out)
+        old_out0 = live_out.get(bid)
         old_out = (0 if (old_out0 is None) else old_out0)
-        live_out1 = (live_out if al_num_eq(old_out, new_out) else xa_sb_put(bid, new_out, live_out))
+        live_out1 = (live_out if al_num_eq(old_out, new_out) else map_put(live_out, bid, new_out))
         if al_num_eq(old_in, new_in):
             return xa_air_ra_liv_bm_wl_loop(q1, in_wl1, bm_wl_p, blks, nblks, use_vec, def_vec, param_vec, ec_vec, preds_vec, live_in, live_out1, al_wrap((iters + 1)), max_iters)
         else:
-            live_in1 = xa_sb_put(bid, new_in, live_in)
+            live_in1 = map_put(live_in, bid, new_in)
             pr = xa_air_ra_liv_bm_q_push(al_vec_ref(preds_vec, bid), q1, in_wl1, bm_wl_p)
             return xa_air_ra_liv_bm_wl_loop(head(pr), tail(pr), bm_wl_p, blks, nblks, use_vec, def_vec, param_vec, ec_vec, preds_vec, live_in1, live_out1, al_wrap((iters + 1)), max_iters)
 
@@ -1822,7 +1842,7 @@ def xa_air_ra_iv_extend_range(vid: int, lo: int, hi: int, spans: XaAirRaSpanMap)
         else:
             return map_put(spans, vid, cons(xa_air_ra_min2(s0, lo), xa_air_ra_max2(e0, hi)))
 
-# Extends linear spans over `[lo, hi]` for every vreg ID in a list.
+# Extends linear spans across `[lo, hi]` for every vreg ID in a list.
 def xa_air_ra_iv_extend_vids_range(vids: XaAirRaIset, lo: int, hi: int, spans: XaAirRaSpanMap) -> XaAirRaSpanMap:
     if (vids is None):
         return spans
@@ -1862,7 +1882,7 @@ def xa_air_ra_iv_extend_uses(uses, ipos, spans, fixed_m):
         vid = xa_air_ra_opnd_vid(u)
         con = xa_air_ra_opnd_con(u)
         sp1 = xa_air_ra_iv_note_start(vid, ipos, spans)
-        fm1 = (xa_sb_put(vid, nth(1, con), fixed_m) if (pairp(con) and al_eq(head(con), sym("fixed")) and (not al_truthy(xa_sb_has_p(vid, fixed_m)))) else fixed_m)
+        fm1 = (map_put(fixed_m, vid, nth(1, con)) if (pairp(con) and al_eq(head(con), sym("fixed")) and (not (vid in fixed_m))) else fixed_m)
         return xa_air_ra_iv_extend_uses(tail(uses), ipos, sp1, fm1)
 
 # Records span starts for def operands (at `ipos` for early-clobber, `ipos+1` otherwise) plus fixed, tied, and arena metadata.
@@ -1875,9 +1895,9 @@ def xa_air_ra_iv_extend_defs(defs, uses, ipos, cur_rid, spans, fixed_m, tied_m, 
         con = xa_air_ra_opnd_con(d)
         dpos = (ipos if al_eq(con, sym("early")) else al_wrap((ipos + 1)))
         sp1 = (xa_air_ra_iv_note_start_min(vid, dpos, spans) if al_eq(con, sym("early")) else xa_air_ra_iv_note_start(vid, dpos, spans))
-        fm1 = (xa_sb_put(vid, nth(1, con), fixed_m) if (pairp(con) and al_eq(head(con), sym("fixed")) and (not al_truthy(xa_sb_has_p(vid, fixed_m)))) else fixed_m)
-        tm1 = ((lambda uidx: (xa_sb_put(vid, xa_air_ra_opnd_vid(nth(uidx, uses)), tied_m) if (numberp(uidx) and (uidx >= 0) and (uidx < xa_list_len(uses))) else tied_m))(nth(1, con)) if (pairp(con) and al_eq(head(con), sym("tied")) and pairp(tail(con))) else tied_m)
-        am1 = (xa_sb_put(vid, cur_rid, arena_m) if (not (cur_rid is None)) else arena_m)
+        fm1 = (map_put(fixed_m, vid, nth(1, con)) if (pairp(con) and al_eq(head(con), sym("fixed")) and (not (vid in fixed_m))) else fixed_m)
+        tm1 = ((lambda uidx: (map_put(tied_m, vid, xa_air_ra_opnd_vid(nth(uidx, uses))) if (numberp(uidx) and (uidx >= 0) and (uidx < xa_list_len(uses))) else tied_m))(nth(1, con)) if (pairp(con) and al_eq(head(con), sym("tied")) and pairp(tail(con))) else tied_m)
+        am1 = (map_put(arena_m, vid, cur_rid) if (not (cur_rid is None)) else arena_m)
         return xa_air_ra_iv_extend_defs(tail(defs), uses, ipos, cur_rid, sp1, fm1, tm1, am1)
 
 # Tags a block's formal parameter vregs with the innermost enclosing arena region ID active on block entry.
@@ -2880,8 +2900,8 @@ def xa_air_ra_iv_density(iv, weight_m):
 def xa_air_ra_ls_assign_reg(iv, preg, st):
     vid = xa_air_ra_iv_vid(iv)
     e = xa_air_ra_iv_end(iv)
-    lm1 = xa_sb_put(vid, preg, nth(0, st))
-    ar1 = xa_sb_put(preg, cons(e, iv), nth(1, st))
+    lm1 = map_put(nth(0, st), vid, preg)
+    ar1 = map_put(nth(1, st), preg, cons(e, iv))
     return [lm1, ar1, nth(2, st), nth(3, st), nth(4, st), nth(5, st), nth(6, st), nth(7, st), nth(8, st)]
 
 # Spill-density eviction heuristic picking the lowest-density (farthest-end tie-break) non-fixed, unclobbered
@@ -2891,7 +2911,7 @@ def xa_air_ra_ls_find_evict_cand(cands, s, e, iv_w, active_regs, clob_map, weigh
         return best_preg
     else:
         r = head(cands)
-        info = xa_sb_get_val(r, active_regs)
+        info = active_regs.get(r)
         if ((not (info is None)) and (not al_truthy(xa_air_ra_reg_clobbered_p(r, s, e, clob_map)))):
             oend = head(info)
             oiv = tail(info)

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 391 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 393 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_ra_to_vec/1, xa_air_ra_vlen/1, xa_air_ra_vref/2, xa_air_ra_in_list_p/2, xa_air_ra_add_unique/2, xa_air_ra_filter_neq/3, xa_air_ra_map_from_list_loop/3, xa_air_ra_map_from_list/1, xa_air_ra_wl_set_loop/2, xa_air_ra_align_up/2, xa_air_ra_max2/2, xa_air_ra_min2/2, xa_air_ra_q_empty_p/1, xa_air_ra_q_push/2, xa_air_ra_q_push_list/2, xa_air_ra_q_pop/1, xa_air_ra_iset_union_loop/3, xa_air_ra_iset_union/2, xa_air_ra_iset_diff_loop/3, xa_air_ra_iset_diff/2, xa_air_ra_iset_eq_p/2, xa_air_ra_iset_has_p/2, xa_air_ra_bm_andnot/2, xa_air_ra_bm_from_list_loop/2, xa_air_ra_bm_to_list_loop/3, xa_air_ra_bm_to_list/1, xa_air_ra_cmp_int_lt/2, xa_air_ra_cmp_iv_start_lt/2, xa_air_ra_cmp_pair_car_lt/2, xa_air_ra_cmp_str_lt/2, xa_air_ra_cmp_lt/3, xa_air_ra_msort_merge_by/4, xa_air_ra_msort_merge/4, xa_air_ra_msort_wrap/2, xa_air_ra_msort_pass_by/3, xa_air_ra_msort_outer_by/2, xa_air_ra_sort_by/2, xa_air_ra_msort_pass/3, xa_air_ra_msort_outer/2, xa_air_ra_sort/2, xa_air_ra_dedup_sorted_int_loop/4, xa_air_ra_iset_from_list/1, xa_air_ra_heap_lt/4, xa_air_ra_heap_up/2, xa_air_ra_heap_down/3, xa_air_ra_heap_merge/2, xa_air_ra_heap_push/3, xa_air_ra_heap_min_key/1, xa_air_ra_heap_min_val/1, xa_air_ra_heap_pop/1, xa_air_ra_vec_any_between_loop/5, xa_air_ra_vec_any_between_p/3, xa_air_ra_mk_target/11, xa_air_ra_tgt_name/1, xa_air_ra_tgt_root/1, xa_air_ra_tgt_rawsave/1, xa_air_ra_tgt_scratch/1, xa_air_ra_tgt_fp/1, xa_air_ra_tgt_fpsave/1, xa_air_ra_tgt_pinned/1, xa_air_ra_tgt_reserved/1, xa_air_ra_tgt_stack_align/1, xa_air_ra_tgt_args/1, xa_air_ra_tgt_rets/1, xa_air_ra_tgt_val_unprot/1, xa_air_ra_tgt_raw_unprot/1, xa_air_ra_tgt_fp_unprot/1, xa_air_ra_tgt_all_caller/1, xa_air_ra_tgt_is_root_p/2, xa_air_ra_tgt_is_rawsave_p/2, xa_air_ra_tgt_is_scratch_p/2, xa_air_ra_tgt_is_fp_p/2, xa_air_ra_tgt_is_fpsave_p/2, xa_air_ra_tgt_is_pinned_p/2, xa_air_ra_tgt_is_reserved_p/2, xa_air_ra_tgt_reg_class/2, xa_air_ra_target_x64/0, xa_air_ra_target_a64/0, xa_air_ra_mk_vreg/3, xa_air_ra_vreg_id/1, xa_air_ra_vreg_name/1, xa_air_ra_vreg_rep/1, xa_air_ra_mk_use/2, xa_air_ra_mk_def/2, xa_air_ra_opnd_vid/1, xa_air_ra_opnd_con/1, xa_air_ra_mk_minst/5, xa_air_ra_minst_op/1, xa_air_ra_minst_uses/1, xa_air_ra_minst_defs/1, xa_air_ra_minst_clobbers/1, xa_air_ra_minst_flags/1, xa_air_ra_mk_mblk/7, xa_air_ra_mk_mblk_h/8, xa_air_ra_mblk_id/1, xa_air_ra_mblk_name/1, xa_air_ra_mblk_cold_p/1, xa_air_ra_mblk_params/1, xa_air_ra_mblk_minsts/1, xa_air_ra_mblk_succs/1, xa_air_ra_mblk_edge_copies/1, xa_air_ra_mblk_handler_p/1, xa_air_ra_mk_mfn/6, xa_air_ra_mfn_name/1, xa_air_ra_mfn_vregs/1, xa_air_ra_mfn_blks/1, xa_air_ra_mfn_has_safepoint/1, xa_air_ra_mfn_has_catch/1, xa_air_ra_mfn_attrs/1, xa_air_ra_norm_rep/1, xa_air_ra_norm_rep_slow/1, xa_air_ra_rep_kind/1, xa_air_ra_bridge_vregs_loop/6, xa_air_ra_bridge_blk_map_loop/4, xa_air_ra_bridge_param_vids/3, xa_air_ra_bridge_blk_param_vids_loop/5, xa_air_ra_bridge_is_h_gc_op_p/1, xa_air_ra_bridge_is_flag_def_op_p/1, xa_air_ra_bridge_is_x64_2addr_p/1, xa_air_ra_bridge_dst_vids/3, xa_air_ra_bridge_build_uses_raw/12, xa_air_ra_bridge_build_defs/12, xa_air_ra_bridge_raw_arg0_var_p/1, xa_air_ra_bridge_inst/4, xa_air_ra_bridge_insts_loop/7, xa_air_ra_bridge_edge_pairs/4, xa_air_ra_bridge_blk_refs_loop/6, xa_air_ra_bridge_hcase_refs_insts/8, xa_air_ra_bridge_catch_step_insts/8, xa_air_ra_bridge_catch_succs/3, xa_air_ra_bridge_catch_wl_push/5, xa_air_ra_bridge_catch_prop_handlers/4, xa_air_ra_bridge_catch_wl/6, xa_air_ra_bridge_any_flag_p/2, xa_air_ra_bridge_blocks_loop/12, xa_air_ra_blocks_have_handler_p/3, xa_air_ra_from_air_fn/2, xa_air_ra_str_has_p/2, xa_air_ra_rpo_cold_blk_p/1, xa_air_ra_rpo_cold_vec_loop/4, xa_air_ra_rpo_split_succs/4, xa_air_ra_rpo_dfs_loop/6, xa_air_ra_rpo_unreached_loop/6, xa_air_ra_rpo_partition_cold/4, xa_air_ra_rpo_order/1, xa_air_ra_liv_opnds_vids/2, xa_air_ra_liv_scan_uses/4, xa_air_ra_liv_scan_defs/3, xa_air_ra_liv_blk_ud_insts/7, xa_air_ra_liv_ec_srcs/2, xa_air_ra_liv_ec_map_loop/2, xa_air_ra_liv_add_preds/4, xa_air_ra_liv_precompute_loop/8, xa_air_ra_liv_preds_vec_loop/4, xa_air_ra_liv_q_push/3, xa_air_ra_liv_compute_out/6, xa_air_ra_liv_wl_loop/13, xa_air_ra_liv_map_to_vec_loop/4, xa_air_ra_liv_vregs_bm_ok_p/3, xa_air_ra_liv_bm_scan_uses/3, xa_air_ra_liv_bm_scan_defs/2, xa_air_ra_liv_bm_blk_ud_insts/5, xa_air_ra_liv_bm_ec_srcs/2, xa_air_ra_liv_bm_ec_map_loop/2, xa_air_ra_liv_bm_precompute_loop/8, xa_air_ra_liv_bm_compute_out/6, xa_air_ra_liv_bm_q_push/4, xa_air_ra_liv_bm_wl_loop/14, xa_air_ra_liv_bm_map_to_vec_loop/4, xa_air_ra_liveness_general/3, xa_air_ra_liveness/3, xa_air_ra_iv_vid/1, xa_air_ra_iv_rep/1, xa_air_ra_iv_start/1, xa_air_ra_iv_end/1, xa_air_ra_iv_crosses_sp/1, xa_air_ra_iv_crosses_call/1, xa_air_ra_iv_fixed/1, xa_air_ra_iv_tied/1, xa_air_ra_iv_arena_born/1, xa_air_ra_iv_must_spill/1, xa_air_ra_ivinfo_ivs/1, xa_air_ra_ivinfo_flag_ranges/1, xa_air_ra_ivinfo_safepoints/1, xa_air_ra_ivinfo_calls/1, xa_air_ra_ivinfo_clobbers/1, xa_air_ra_ivinfo_arena_exits/1, xa_air_ra_ivinfo_blk_spans/1, xa_air_ra_ivinfo_must_spill_m/1, xa_air_ra_ivinfo_flag_clobs/1, xa_air_ra_arena_id_key/2, xa_air_ra_assign_arena_ids_insts/6, xa_air_ra_assign_arena_ids_blks/5, xa_air_ra_arena_blk_delta_stk/6, xa_air_ra_arena_prop_succs/6, xa_air_ra_arena_wl_loop/6, xa_air_ra_compute_arena_cfg/2, xa_air_ra_compute_must_spill_loop/4, xa_air_ra_iv_extend_span/3, xa_air_ra_iv_extend_range/4, xa_air_ra_iv_extend_vids_range/4, xa_air_ra_iv_note_start/3, xa_air_ra_iv_note_start_min/3, xa_air_ra_iv_note_start_vids/3, xa_air_ra_iv_extend_uses/4, xa_air_ra_iv_extend_defs/8, xa_air_ra_iv_mark_vids_arena/3, xa_air_ra_iv_walk_insts/18, xa_air_ra_copy_op_p/1, xa_air_ra_iv_copy_hint/4, xa_air_ra_iv_walk_blks/18, xa_air_ra_iv_note_end/4, xa_air_ra_iv_note_end_vids/4, xa_air_ra_iv_note_end_uses/4, xa_air_ra_iv_note_end_max/4, xa_air_ra_iv_note_end_defs/4, xa_air_ra_iv_rev_insts/5, xa_air_ra_iv_rev_blks/7, xa_air_ra_iv_extend_ec_dsts/3, xa_air_ra_iv_backedge_ecs/4, xa_air_ra_iv_backedge_succs/5, xa_air_ra_iv_backedge_loop/5, xa_air_ra_iv_build_list_loop/17, xa_air_ra_build_intervals_core/5, xa_air_ra_build_intervals/4, xa_air_ra_parcopy_slot_p/1, xa_air_ra_parcopy_starts_with_p/2, xa_air_ra_parcopy_digit_p/1, xa_air_ra_parcopy_fp_reg_p/1, xa_air_ra_parcopy_simd_loc_p/1, xa_air_ra_parcopy_validate/3, xa_air_ra_parcopy_filter_self/2, xa_air_ra_parcopy_fp_simd_p/1, xa_air_ra_parcopy_has_simd_p/1, xa_air_ra_parcopy_seed/4, xa_air_ra_parcopy_expand/5, xa_air_ra_parcopy_partition/1, xa_air_ra_parcopy_src_counts/2, xa_air_ra_parcopy_find_ready/3, xa_air_ra_parcopy_find_slot_pair/1, xa_air_ra_parcopy_rewrite_src/4, xa_air_ra_parcopy_emit_mov/4, xa_air_ra_parcopy_loop/7, xa_air_ra_parcopy_run_part/4, xa_air_ra_resolve_parcopy/2, xa_air_ra_res_mode/1, xa_air_ra_res_target_name/1, xa_air_ra_res_loc_map/1, xa_air_ra_res_loc_vec/1, xa_air_ra_res_counted_p/1, xa_air_ra_res_n_gc_slots/1, xa_air_ra_res_saved_roots/1, xa_air_ra_res_saved_rawsave/1, xa_air_ra_res_saved_fpsave/1, xa_air_ra_res_raw_bytes/1, xa_air_ra_res_total_frame_bytes/1, xa_air_ra_res_scrub_plan/1, xa_air_ra_res_parcopies/1, xa_air_ra_res_moves/1, xa_air_ra_res_order/1, xa_air_ra_res_ivinfo/1, xa_air_ra_gc_slot_p/1, xa_air_ra_raw_slot_p/1, xa_air_ra_any_slot_p/1, xa_air_ra_in_flag_pre_p/2, xa_air_ra_in_flag_post_p/2, xa_air_ra_advance_fr/2, xa_air_ra_in_flag_pre_sorted_p/2, xa_air_ra_in_flag_post_sorted_p/2, xa_air_ra_clob_add_regs/3, xa_air_ra_clob_add_explicit/6, xa_air_ra_clob_filter_sps/3, xa_air_ra_strict_asc_loop/2, xa_air_ra_ensure_iset/1, xa_air_ra_clob_finalize_regs/3, xa_air_ra_build_clob_map/4, xa_air_ra_reg_clobbered_p/4, xa_air_ra_cand_regs_opt/3, xa_air_ra_cand_regs/2, xa_air_ra_reg_free_at_p/3, xa_air_ra_pick_free_reg/5, xa_air_ra_expire_slots/3, xa_air_ra_alloc_slot/5, xa_air_ra_ls_spill_iv/3, xa_air_ra_ls_evict_and_take/4, xa_air_ra_ord_pos_loop/3, xa_air_ra_be_succs_loop/5, xa_air_ra_collect_backedges/5, xa_air_ra_loop_depth/3, xa_air_ra_w_add/3, xa_air_ra_w_opnds/3, xa_air_ra_w_vids/3, xa_air_ra_w_ec_pairs/3, xa_air_ra_w_ecs/3, xa_air_ra_w_insts/5, xa_air_ra_w_blks/6, xa_air_ra_compute_weights/2, xa_air_ra_iv_weight/2, xa_air_ra_iv_density/2, xa_air_ra_ls_assign_reg/3, xa_air_ra_ls_find_evict_cand/10, xa_air_ra_iv_pref/1, xa_air_ra_vid_rep/2, xa_air_ra_param_prefs/6, xa_air_ra_add_prefs/4, xa_air_ra_prefer_entry_params/3, xa_air_ra_ls_step/7, xa_air_ra_ls_loop/7, xa_air_ra_collect_used_regs_map/5, xa_air_ra_filter_ordered_used/3, xa_air_ra_offset_gc_loc_map/7, xa_air_ra_lower_uses/5, xa_air_ra_lower_defs/7, xa_air_ra_lower_insts/7, xa_air_ra_lower_constraints_blks/6, xa_air_ra_raw_layout_stats/5, xa_air_ra_mk_saved_root_slots/3, xa_air_ra_live_across_ae_locs/4, xa_air_ra_scrub_locs_for_ae/8, xa_air_ra_build_scrub_plan/5, xa_air_ra_parcopy_tag_loc/3, xa_air_ra_map_ec_pairs/4, xa_air_ra_resolve_blk_ecs/6, xa_air_ra_resolve_all_parcopies/6, xa_air_ra_offset_gc_loc_only/5, xa_air_ra_build_simd_vrep_map/4, xa_air_ra_has_any_ecs_p/2, xa_air_ra_build_vrep_map/4, xa_air_ra_finalize_frame_and_res_opts/12, xa_air_ra_finalize_frame_and_res_opt/11, xa_air_ra_finalize_frame_and_res/10, xa_air_ra_scan_allocas_insts/5, xa_air_ra_scan_allocas_blks/5, xa_air_ra_scan_allocas/1, xa_air_ra_single_blk_p/1, xa_air_ra_uses_has_unfixed_p/1, xa_air_ra_insts_may_stage_p/3, xa_air_ra_blks_may_stage_p/3, xa_air_ra_mfn_may_stage_p/1, xa_air_ra_allocate_opts/3, xa_air_ra_allocate/2, xa_air_ra_fast_mark_ecs/2, xa_air_ra_fast_mark_ec_pairs/2, xa_air_ra_fast_scan_uses/13, xa_air_ra_fast_scan_defs/13, xa_air_ra_fast_scan_insts/25, xa_air_ra_fast_scan_params/12, xa_air_ra_fast_scan_blks/21, xa_air_ra_fast_pick_local/4, xa_air_ra_fast_assign_safe/19, xa_air_ra_allocate_fast_opts/3, xa_air_ra_allocate_fast/2, xa_air_ra_chk_loc_allowed_p/6, xa_air_ra_chk_saved_roots_set/3, xa_air_ra_chk_all_present/4, xa_air_ra_chk_loc_vec/6, xa_air_ra_chk_ivs_loop/13, xa_air_ra_chk_bucket_sorted/4, xa_air_ra_chk_all_buckets/3, xa_air_ra_chk_saved_root_slots_order/3, xa_air_ra_chk_moves_flags/3, xa_air_ra_chk_flag_clobs/2, xa_air_ra_chk_index_moves/2, xa_air_ra_chk_inst_uses_con/5, xa_air_ra_chk_inst_defs_con/6, xa_air_ra_chk_constraints_insts/7, xa_air_ra_chk_constraints_blks/6, xa_air_ra_chk_ae_find/2, xa_air_ra_chk_ae_missing/4, xa_air_ra_chk_ae_live/4, xa_air_ra_chk_arena_exits/6, xa_air_ra_chk_parcopy_movs/2, xa_air_ra_chk_parcopies/2, xa_air_ra_chk_sum_raw_sizes/4, xa_air_ra_check_result/3, xa_air_ra_gen_rep_for/1, xa_air_ra_gen_blk_vregs/4, xa_air_ra_gen_blk_insts/8, xa_air_ra_gen_vid_list/3, xa_air_ra_gen_stress_loop/10, xa_air_ra_gen_stress_mfn/2, xa_air_ra_count_parcopy_movs/2, xa_air_ra_bench_run/2, xa_air_ra_sim_parcopy_apply/2, xa_air_ra_sim_init_env/2, xa_air_ra_sim_verify_copies/3, xa_air_ra_sim_no_mem2mem/1, xa_air_ra_sim_parcopy_check_p/2, xa_air_ra_find_scrub_entry/2, xa_air_ra_has_move_kind_p/2, xa_air_ra_bench_suite/0]).
+-export([xa_air_ra_to_vec/1, xa_air_ra_vlen/1, xa_air_ra_vref/2, xa_air_ra_in_list_p/2, xa_air_ra_add_unique/2, xa_air_ra_filter_neq/3, xa_air_ra_map_from_list_loop/3, xa_air_ra_map_from_list/1, xa_air_ra_wl_set_loop/2, xa_air_ra_align_up/2, xa_air_ra_max2/2, xa_air_ra_min2/2, xa_air_ra_q_empty_p/1, xa_air_ra_q_push/2, xa_air_ra_q_push_list/2, xa_air_ra_q_pop/1, xa_air_ra_iset_union_loop/3, xa_air_ra_iset_union/2, xa_air_ra_iset_diff_loop/3, xa_air_ra_iset_diff/2, xa_air_ra_iset_eq_p/2, xa_air_ra_iset_has_p/2, xa_air_ra_bm_andnot/2, xa_air_ra_bm_from_list_loop/2, xa_air_ra_bm_to_list_loop/3, xa_air_ra_bm_to_list/1, xa_air_ra_cmp_int_lt/2, xa_air_ra_cmp_iv_start_lt/2, xa_air_ra_cmp_pair_car_lt/2, xa_air_ra_cmp_str_lt/2, xa_air_ra_cmp_lt/3, xa_air_ra_msort_merge_by/4, xa_air_ra_msort_merge/4, xa_air_ra_msort_wrap/2, xa_air_ra_msort_pass_by/3, xa_air_ra_msort_outer_by/2, xa_air_ra_sort_by/2, xa_air_ra_msort_pass/3, xa_air_ra_msort_outer/2, xa_air_ra_sort/2, xa_air_ra_dedup_sorted_int_loop/4, xa_air_ra_iset_from_list/1, xa_air_ra_heap_lt/4, xa_air_ra_heap_up/2, xa_air_ra_heap_down/3, xa_air_ra_heap_merge/2, xa_air_ra_heap_push/3, xa_air_ra_heap_min_key/1, xa_air_ra_heap_min_val/1, xa_air_ra_heap_pop/1, xa_air_ra_vec_any_between_loop/5, xa_air_ra_vec_any_between_p/3, xa_air_ra_mk_target/11, xa_air_ra_tgt_name/1, xa_air_ra_tgt_root/1, xa_air_ra_tgt_rawsave/1, xa_air_ra_tgt_scratch/1, xa_air_ra_tgt_fp/1, xa_air_ra_tgt_fpsave/1, xa_air_ra_tgt_pinned/1, xa_air_ra_tgt_reserved/1, xa_air_ra_tgt_stack_align/1, xa_air_ra_tgt_args/1, xa_air_ra_tgt_rets/1, xa_air_ra_tgt_val_unprot/1, xa_air_ra_tgt_raw_unprot/1, xa_air_ra_tgt_fp_unprot/1, xa_air_ra_tgt_all_caller/1, xa_air_ra_tgt_is_root_p/2, xa_air_ra_tgt_is_rawsave_p/2, xa_air_ra_tgt_is_scratch_p/2, xa_air_ra_tgt_is_fp_p/2, xa_air_ra_tgt_is_fpsave_p/2, xa_air_ra_tgt_is_pinned_p/2, xa_air_ra_tgt_is_reserved_p/2, xa_air_ra_tgt_reg_class/2, xa_air_ra_target_x64/0, xa_air_ra_target_a64/0, xa_air_ra_mk_vreg/3, xa_air_ra_vreg_id/1, xa_air_ra_vreg_name/1, xa_air_ra_vreg_rep/1, xa_air_ra_mk_use/2, xa_air_ra_mk_def/2, xa_air_ra_opnd_vid/1, xa_air_ra_opnd_con/1, xa_air_ra_mk_minst/5, xa_air_ra_minst_op/1, xa_air_ra_minst_uses/1, xa_air_ra_minst_defs/1, xa_air_ra_minst_clobbers/1, xa_air_ra_minst_flags/1, xa_air_ra_mk_mblk/7, xa_air_ra_mk_mblk_h/8, xa_air_ra_mblk_id/1, xa_air_ra_mblk_name/1, xa_air_ra_mblk_cold_p/1, xa_air_ra_mblk_params/1, xa_air_ra_mblk_minsts/1, xa_air_ra_mblk_succs/1, xa_air_ra_mblk_edge_copies/1, xa_air_ra_mblk_handler_p/1, xa_air_ra_mk_mfn/6, xa_air_ra_mfn_name/1, xa_air_ra_mfn_vregs/1, xa_air_ra_mfn_blks/1, xa_air_ra_mfn_has_safepoint/1, xa_air_ra_mfn_has_catch/1, xa_air_ra_mfn_attrs/1, xa_air_ra_norm_rep/1, xa_air_ra_norm_rep_slow/1, xa_air_ra_rep_kind/1, xa_air_ra_bridge_vregs_loop/6, xa_air_ra_bridge_blk_map_loop/4, xa_air_ra_bridge_param_vids/3, xa_air_ra_bridge_blk_param_vids_loop/5, xa_air_ra_bridge_is_h_gc_op_p/1, xa_air_ra_bridge_is_flag_def_op_p/1, xa_air_ra_bridge_is_x64_2addr_p/1, xa_air_ra_bridge_dst_vids/3, xa_air_ra_bridge_build_uses_raw/12, xa_air_ra_bridge_build_defs/12, xa_air_ra_bridge_raw_arg0_var_p/1, xa_air_ra_bridge_inst/4, xa_air_ra_bridge_insts_loop/7, xa_air_ra_bridge_edge_pairs/4, xa_air_ra_bridge_blk_refs_loop/6, xa_air_ra_bridge_hcase_refs_insts/8, xa_air_ra_bridge_catch_step_insts/8, xa_air_ra_bridge_catch_succs/3, xa_air_ra_bridge_catch_wl_push/5, xa_air_ra_bridge_catch_prop_handlers/4, xa_air_ra_bridge_catch_wl/6, xa_air_ra_bridge_any_flag_p/2, xa_air_ra_bridge_blocks_loop/12, xa_air_ra_blocks_have_handler_p/3, xa_air_ra_from_air_fn/2, xa_air_ra_str_has_p/2, xa_air_ra_rpo_cold_blk_p/1, xa_air_ra_rpo_cold_vec_loop/4, xa_air_ra_rpo_split_succs/4, xa_air_ra_rpo_dfs_loop/6, xa_air_ra_rpo_unreached_loop/6, xa_air_ra_rpo_partition_cold/4, xa_air_ra_rpo_order/1, xa_air_ra_liv_opnds_vids/2, xa_air_ra_liv_scan_uses/4, xa_air_ra_liv_scan_defs/3, xa_air_ra_liv_scan_use_opnds/4, xa_air_ra_liv_scan_def_opnds/3, xa_air_ra_liv_blk_ud_insts/7, xa_air_ra_liv_ec_srcs/2, xa_air_ra_liv_ec_map_loop/2, xa_air_ra_liv_add_preds/4, xa_air_ra_liv_precompute_loop/8, xa_air_ra_liv_preds_vec_loop/4, xa_air_ra_liv_q_push/3, xa_air_ra_liv_compute_out/6, xa_air_ra_liv_wl_loop/13, xa_air_ra_liv_map_to_vec_loop/4, xa_air_ra_liv_vregs_bm_ok_p/3, xa_air_ra_liv_bm_scan_uses/3, xa_air_ra_liv_bm_scan_defs/2, xa_air_ra_liv_bm_blk_ud_insts/5, xa_air_ra_liv_bm_ec_srcs/2, xa_air_ra_liv_bm_ec_map_loop/2, xa_air_ra_liv_bm_precompute_loop/8, xa_air_ra_liv_bm_compute_out/6, xa_air_ra_liv_bm_q_push/4, xa_air_ra_liv_bm_wl_loop/14, xa_air_ra_liv_bm_map_to_vec_loop/4, xa_air_ra_liveness_general/3, xa_air_ra_liveness/3, xa_air_ra_iv_vid/1, xa_air_ra_iv_rep/1, xa_air_ra_iv_start/1, xa_air_ra_iv_end/1, xa_air_ra_iv_crosses_sp/1, xa_air_ra_iv_crosses_call/1, xa_air_ra_iv_fixed/1, xa_air_ra_iv_tied/1, xa_air_ra_iv_arena_born/1, xa_air_ra_iv_must_spill/1, xa_air_ra_ivinfo_ivs/1, xa_air_ra_ivinfo_flag_ranges/1, xa_air_ra_ivinfo_safepoints/1, xa_air_ra_ivinfo_calls/1, xa_air_ra_ivinfo_clobbers/1, xa_air_ra_ivinfo_arena_exits/1, xa_air_ra_ivinfo_blk_spans/1, xa_air_ra_ivinfo_must_spill_m/1, xa_air_ra_ivinfo_flag_clobs/1, xa_air_ra_arena_id_key/2, xa_air_ra_assign_arena_ids_insts/6, xa_air_ra_assign_arena_ids_blks/5, xa_air_ra_arena_blk_delta_stk/6, xa_air_ra_arena_prop_succs/6, xa_air_ra_arena_wl_loop/6, xa_air_ra_compute_arena_cfg/2, xa_air_ra_compute_must_spill_loop/4, xa_air_ra_iv_extend_span/3, xa_air_ra_iv_extend_range/4, xa_air_ra_iv_extend_vids_range/4, xa_air_ra_iv_note_start/3, xa_air_ra_iv_note_start_min/3, xa_air_ra_iv_note_start_vids/3, xa_air_ra_iv_extend_uses/4, xa_air_ra_iv_extend_defs/8, xa_air_ra_iv_mark_vids_arena/3, xa_air_ra_iv_walk_insts/18, xa_air_ra_copy_op_p/1, xa_air_ra_iv_copy_hint/4, xa_air_ra_iv_walk_blks/18, xa_air_ra_iv_note_end/4, xa_air_ra_iv_note_end_vids/4, xa_air_ra_iv_note_end_uses/4, xa_air_ra_iv_note_end_max/4, xa_air_ra_iv_note_end_defs/4, xa_air_ra_iv_rev_insts/5, xa_air_ra_iv_rev_blks/7, xa_air_ra_iv_extend_ec_dsts/3, xa_air_ra_iv_backedge_ecs/4, xa_air_ra_iv_backedge_succs/5, xa_air_ra_iv_backedge_loop/5, xa_air_ra_iv_build_list_loop/17, xa_air_ra_build_intervals_core/5, xa_air_ra_build_intervals/4, xa_air_ra_parcopy_slot_p/1, xa_air_ra_parcopy_starts_with_p/2, xa_air_ra_parcopy_digit_p/1, xa_air_ra_parcopy_fp_reg_p/1, xa_air_ra_parcopy_simd_loc_p/1, xa_air_ra_parcopy_validate/3, xa_air_ra_parcopy_filter_self/2, xa_air_ra_parcopy_fp_simd_p/1, xa_air_ra_parcopy_has_simd_p/1, xa_air_ra_parcopy_seed/4, xa_air_ra_parcopy_expand/5, xa_air_ra_parcopy_partition/1, xa_air_ra_parcopy_src_counts/2, xa_air_ra_parcopy_find_ready/3, xa_air_ra_parcopy_find_slot_pair/1, xa_air_ra_parcopy_rewrite_src/4, xa_air_ra_parcopy_emit_mov/4, xa_air_ra_parcopy_loop/7, xa_air_ra_parcopy_run_part/4, xa_air_ra_resolve_parcopy/2, xa_air_ra_res_mode/1, xa_air_ra_res_target_name/1, xa_air_ra_res_loc_map/1, xa_air_ra_res_loc_vec/1, xa_air_ra_res_counted_p/1, xa_air_ra_res_n_gc_slots/1, xa_air_ra_res_saved_roots/1, xa_air_ra_res_saved_rawsave/1, xa_air_ra_res_saved_fpsave/1, xa_air_ra_res_raw_bytes/1, xa_air_ra_res_total_frame_bytes/1, xa_air_ra_res_scrub_plan/1, xa_air_ra_res_parcopies/1, xa_air_ra_res_moves/1, xa_air_ra_res_order/1, xa_air_ra_res_ivinfo/1, xa_air_ra_gc_slot_p/1, xa_air_ra_raw_slot_p/1, xa_air_ra_any_slot_p/1, xa_air_ra_in_flag_pre_p/2, xa_air_ra_in_flag_post_p/2, xa_air_ra_advance_fr/2, xa_air_ra_in_flag_pre_sorted_p/2, xa_air_ra_in_flag_post_sorted_p/2, xa_air_ra_clob_add_regs/3, xa_air_ra_clob_add_explicit/6, xa_air_ra_clob_filter_sps/3, xa_air_ra_strict_asc_loop/2, xa_air_ra_ensure_iset/1, xa_air_ra_clob_finalize_regs/3, xa_air_ra_build_clob_map/4, xa_air_ra_reg_clobbered_p/4, xa_air_ra_cand_regs_opt/3, xa_air_ra_cand_regs/2, xa_air_ra_reg_free_at_p/3, xa_air_ra_pick_free_reg/5, xa_air_ra_expire_slots/3, xa_air_ra_alloc_slot/5, xa_air_ra_ls_spill_iv/3, xa_air_ra_ls_evict_and_take/4, xa_air_ra_ord_pos_loop/3, xa_air_ra_be_succs_loop/5, xa_air_ra_collect_backedges/5, xa_air_ra_loop_depth/3, xa_air_ra_w_add/3, xa_air_ra_w_opnds/3, xa_air_ra_w_vids/3, xa_air_ra_w_ec_pairs/3, xa_air_ra_w_ecs/3, xa_air_ra_w_insts/5, xa_air_ra_w_blks/6, xa_air_ra_compute_weights/2, xa_air_ra_iv_weight/2, xa_air_ra_iv_density/2, xa_air_ra_ls_assign_reg/3, xa_air_ra_ls_find_evict_cand/10, xa_air_ra_iv_pref/1, xa_air_ra_vid_rep/2, xa_air_ra_param_prefs/6, xa_air_ra_add_prefs/4, xa_air_ra_prefer_entry_params/3, xa_air_ra_ls_step/7, xa_air_ra_ls_loop/7, xa_air_ra_collect_used_regs_map/5, xa_air_ra_filter_ordered_used/3, xa_air_ra_offset_gc_loc_map/7, xa_air_ra_lower_uses/5, xa_air_ra_lower_defs/7, xa_air_ra_lower_insts/7, xa_air_ra_lower_constraints_blks/6, xa_air_ra_raw_layout_stats/5, xa_air_ra_mk_saved_root_slots/3, xa_air_ra_live_across_ae_locs/4, xa_air_ra_scrub_locs_for_ae/8, xa_air_ra_build_scrub_plan/5, xa_air_ra_parcopy_tag_loc/3, xa_air_ra_map_ec_pairs/4, xa_air_ra_resolve_blk_ecs/6, xa_air_ra_resolve_all_parcopies/6, xa_air_ra_offset_gc_loc_only/5, xa_air_ra_build_simd_vrep_map/4, xa_air_ra_has_any_ecs_p/2, xa_air_ra_build_vrep_map/4, xa_air_ra_finalize_frame_and_res_opts/12, xa_air_ra_finalize_frame_and_res_opt/11, xa_air_ra_finalize_frame_and_res/10, xa_air_ra_scan_allocas_insts/5, xa_air_ra_scan_allocas_blks/5, xa_air_ra_scan_allocas/1, xa_air_ra_single_blk_p/1, xa_air_ra_uses_has_unfixed_p/1, xa_air_ra_insts_may_stage_p/3, xa_air_ra_blks_may_stage_p/3, xa_air_ra_mfn_may_stage_p/1, xa_air_ra_allocate_opts/3, xa_air_ra_allocate/2, xa_air_ra_fast_mark_ecs/2, xa_air_ra_fast_mark_ec_pairs/2, xa_air_ra_fast_scan_uses/13, xa_air_ra_fast_scan_defs/13, xa_air_ra_fast_scan_insts/25, xa_air_ra_fast_scan_params/12, xa_air_ra_fast_scan_blks/21, xa_air_ra_fast_pick_local/4, xa_air_ra_fast_assign_safe/19, xa_air_ra_allocate_fast_opts/3, xa_air_ra_allocate_fast/2, xa_air_ra_chk_loc_allowed_p/6, xa_air_ra_chk_saved_roots_set/3, xa_air_ra_chk_all_present/4, xa_air_ra_chk_loc_vec/6, xa_air_ra_chk_ivs_loop/13, xa_air_ra_chk_bucket_sorted/4, xa_air_ra_chk_all_buckets/3, xa_air_ra_chk_saved_root_slots_order/3, xa_air_ra_chk_moves_flags/3, xa_air_ra_chk_flag_clobs/2, xa_air_ra_chk_index_moves/2, xa_air_ra_chk_inst_uses_con/5, xa_air_ra_chk_inst_defs_con/6, xa_air_ra_chk_constraints_insts/7, xa_air_ra_chk_constraints_blks/6, xa_air_ra_chk_ae_find/2, xa_air_ra_chk_ae_missing/4, xa_air_ra_chk_ae_live/4, xa_air_ra_chk_arena_exits/6, xa_air_ra_chk_parcopy_movs/2, xa_air_ra_chk_parcopies/2, xa_air_ra_chk_sum_raw_sizes/4, xa_air_ra_check_result/3, xa_air_ra_gen_rep_for/1, xa_air_ra_gen_blk_vregs/4, xa_air_ra_gen_blk_insts/8, xa_air_ra_gen_vid_list/3, xa_air_ra_gen_stress_loop/10, xa_air_ra_gen_stress_mfn/2, xa_air_ra_count_parcopy_movs/2, xa_air_ra_bench_run/2, xa_air_ra_sim_parcopy_apply/2, xa_air_ra_sim_init_env/2, xa_air_ra_sim_verify_copies/3, xa_air_ra_sim_no_mem2mem/1, xa_air_ra_sim_parcopy_check_p/2, xa_air_ra_find_scrub_entry/2, xa_air_ra_has_move_kind_p/2, xa_air_ra_bench_suite/0]).
 -export_type([xa_air_ra_reg_list/0, xa_air_ra_iset/0, xa_air_ra_int_vec/0, xa_air_ra_reg_idx_map/0, xa_air_ra_int_set/0, xa_air_ra_str_set/0, xa_air_ra_int_map/0, xa_air_ra_int_pair/0, xa_air_ra_span_map/0, xa_air_ra_queue/1, xa_air_ra_cmp/1]).
 
 %% List of physical register names for target register descriptors and ABI pools.
@@ -573,117 +573,117 @@ xa_air_ra_vec_any_between_p(V, Lo, Hi) ->
 %% Constructs a target register descriptor with pre-indexed class maps and combined unprotected pools.
 % -spec xa_air_ra_mk_target(string(), xa_air_ra_reg_list(), xa_air_ra_reg_list(), xa_air_ra_reg_list(), xa_air_ra_reg_list(), xa_air_ra_reg_list(), xa_air_ra_reg_list(), xa_air_ra_reg_list(), integer(), xa_air_ra_reg_list(), xa_air_ra_reg_list()) -> list().
 xa_air_ra_mk_target(Name, Root, Rawsave, Scratch, Fp, Fpsave, Pinned, Reserved, StackAlign, Args, Rets) ->
-    ['ra-target', Name, Root, Rawsave, Scratch, Fp, Fpsave, Pinned, Reserved, StackAlign, Args, Rets, xa_air_ra_map_from_list(Root), xa_air_ra_map_from_list(Rawsave), xa_air_ra_map_from_list(Scratch), xa_air_ra_map_from_list(Fp), xa_air_ra_map_from_list(Fpsave), xa_air_ra_map_from_list(Pinned), xa_air_ra_map_from_list(Reserved), xa_append_fast(Scratch, Root), xa_append_fast(Scratch, Rawsave), xa_append_fast(Fp, Fpsave), xa_append_fast(Scratch, Fp)].
+    al_vec(['ra-target', Name, Root, Rawsave, Scratch, Fp, Fpsave, Pinned, Reserved, StackAlign, Args, Rets, xa_air_ra_map_from_list(Root), xa_air_ra_map_from_list(Rawsave), xa_air_ra_map_from_list(Scratch), xa_air_ra_map_from_list(Fp), xa_air_ra_map_from_list(Fpsave), xa_air_ra_map_from_list(Pinned), xa_air_ra_map_from_list(Reserved), xa_append_fast(Scratch, Root), xa_append_fast(Scratch, Rawsave), xa_append_fast(Fp, Fpsave), xa_append_fast(Scratch, Fp)]).
 
 %% Accessor for the target architecture name (e.g. `"x86-64"` or `"aarch64"`).
 % -spec xa_air_ra_tgt_name(list()) -> string().
 xa_air_ra_tgt_name(Tgt) ->
-    al_nth(1, Tgt).
+    al_at(Tgt, 1).
 
 %% Accessor for callee-saved GPRs scanned as GC roots across safepoints.
 % -spec xa_air_ra_tgt_root(list()) -> xa_air_ra_reg_list().
 xa_air_ra_tgt_root(Tgt) ->
-    al_nth(2, Tgt).
+    al_at(Tgt, 2).
 
 %% Accessor for callee-saved GPRs reserved for raw non-GC integers across calls/safepoints.
 % -spec xa_air_ra_tgt_rawsave(list()) -> xa_air_ra_reg_list().
 xa_air_ra_tgt_rawsave(Tgt) ->
-    al_nth(3, Tgt).
+    al_at(Tgt, 3).
 
 %% Accessor for caller-saved GPRs clobbered across calls and safepoints.
 % -spec xa_air_ra_tgt_scratch(list()) -> xa_air_ra_reg_list().
 xa_air_ra_tgt_scratch(Tgt) ->
-    al_nth(4, Tgt).
+    al_at(Tgt, 4).
 
 %% Accessor for caller-saved FP/SIMD registers clobbered across calls and safepoints.
 % -spec xa_air_ra_tgt_fp(list()) -> xa_air_ra_reg_list().
 xa_air_ra_tgt_fp(Tgt) ->
-    al_nth(5, Tgt).
+    al_at(Tgt, 5).
 
 %% Accessor for callee-saved FP registers preserved across calls and safepoints.
 % -spec xa_air_ra_tgt_fpsave(list()) -> xa_air_ra_reg_list().
 xa_air_ra_tgt_fpsave(Tgt) ->
-    al_nth(6, Tgt).
+    al_at(Tgt, 6).
 
 %% Accessor for ABI/runtime-pinned registers (e.g. heap/frame/stack pointers) never allocatable.
 % -spec xa_air_ra_tgt_pinned(list()) -> xa_air_ra_reg_list().
 xa_air_ra_tgt_pinned(Tgt) ->
-    al_nth(7, Tgt).
+    al_at(Tgt, 7).
 
 %% Accessor for dedicated scratch registers reserved for parallel-copy cycle breaking and fixups.
 % -spec xa_air_ra_tgt_reserved(list()) -> xa_air_ra_reg_list().
 xa_air_ra_tgt_reserved(Tgt) ->
-    al_nth(8, Tgt).
+    al_at(Tgt, 8).
 
 %% Accessor for the target's minimum stack frame alignment in bytes (8 on x86-64, 16 on AArch64).
 % -spec xa_air_ra_tgt_stack_align(list()) -> integer().
 xa_air_ra_tgt_stack_align(Tgt) ->
-    al_nth(9, Tgt).
+    al_at(Tgt, 9).
 
 %% Accessor for the ordered integer ABI argument registers used when lowering call uses.
 % -spec xa_air_ra_tgt_args(list()) -> xa_air_ra_reg_list().
 xa_air_ra_tgt_args(Tgt) ->
-    al_nth(10, Tgt).
+    al_at(Tgt, 10).
 
 %% Accessor for the ordered integer ABI return registers used when lowering call/ret defs.
 % -spec xa_air_ra_tgt_rets(list()) -> xa_air_ra_reg_list().
 xa_air_ra_tgt_rets(Tgt) ->
-    al_nth(11, Tgt).
+    al_at(Tgt, 11).
 
 %% Accessor for the pre-concatenated `scratch + root` register pool for non-crossing GC values.
 % -spec xa_air_ra_tgt_val_unprot(list()) -> xa_air_ra_reg_list().
 xa_air_ra_tgt_val_unprot(Tgt) ->
-    al_nth(19, Tgt).
+    al_at(Tgt, 19).
 
 %% Accessor for the pre-concatenated `scratch + rawsave` register pool for non-crossing raw ints.
 % -spec xa_air_ra_tgt_raw_unprot(list()) -> xa_air_ra_reg_list().
 xa_air_ra_tgt_raw_unprot(Tgt) ->
-    al_nth(20, Tgt).
+    al_at(Tgt, 20).
 
 %% Accessor for the pre-concatenated `fp + fpsave` register pool for non-crossing FP values.
 % -spec xa_air_ra_tgt_fp_unprot(list()) -> xa_air_ra_reg_list().
 xa_air_ra_tgt_fp_unprot(Tgt) ->
-    al_nth(21, Tgt).
+    al_at(Tgt, 21).
 
-%% Accessor for the combined caller-saved register pool (`scratch + fp`) clobbered across calls.
+%% Accessor for the pre-concatenated `scratch + fp` caller-saved register clobber list.
 % -spec xa_air_ra_tgt_all_caller(list()) -> xa_air_ra_reg_list().
 xa_air_ra_tgt_all_caller(Tgt) ->
-    al_nth(22, Tgt).
+    al_at(Tgt, 22).
 
 %% O(1) predicate testing whether a physical register belongs to the target's GC root class.
 % -spec xa_air_ra_tgt_is_root_p(list(), any()) -> boolean().
 xa_air_ra_tgt_is_root_p(Tgt, R) ->
-    xa_sb_has_p(R, al_nth(12, Tgt)).
+    maps:is_key(R, al_at(Tgt, 12)).
 
 %% O(1) predicate testing whether a physical register belongs to the callee-saved raw GPR class.
 % -spec xa_air_ra_tgt_is_rawsave_p(list(), any()) -> boolean().
 xa_air_ra_tgt_is_rawsave_p(Tgt, R) ->
-    xa_sb_has_p(R, al_nth(13, Tgt)).
+    maps:is_key(R, al_at(Tgt, 13)).
 
 %% O(1) predicate testing whether a physical register belongs to the caller-saved GPR class.
 % -spec xa_air_ra_tgt_is_scratch_p(list(), any()) -> boolean().
 xa_air_ra_tgt_is_scratch_p(Tgt, R) ->
-    xa_sb_has_p(R, al_nth(14, Tgt)).
+    maps:is_key(R, al_at(Tgt, 14)).
 
 %% O(1) predicate testing whether a physical register belongs to the caller-saved FP/SIMD class.
 % -spec xa_air_ra_tgt_is_fp_p(list(), any()) -> boolean().
 xa_air_ra_tgt_is_fp_p(Tgt, R) ->
-    xa_sb_has_p(R, al_nth(15, Tgt)).
+    maps:is_key(R, al_at(Tgt, 15)).
 
 %% O(1) predicate testing whether a physical register belongs to the callee-saved FP class.
 % -spec xa_air_ra_tgt_is_fpsave_p(list(), any()) -> boolean().
 xa_air_ra_tgt_is_fpsave_p(Tgt, R) ->
-    xa_sb_has_p(R, al_nth(16, Tgt)).
+    maps:is_key(R, al_at(Tgt, 16)).
 
 %% O(1) predicate testing whether a physical register is runtime-pinned and forbidden to RA.
 % -spec xa_air_ra_tgt_is_pinned_p(list(), any()) -> boolean().
 xa_air_ra_tgt_is_pinned_p(Tgt, R) ->
-    xa_sb_has_p(R, al_nth(17, Tgt)).
+    maps:is_key(R, al_at(Tgt, 17)).
 
 %% O(1) predicate testing whether a physical register is reserved for lowering temporaries.
 % -spec xa_air_ra_tgt_is_reserved_p(list(), any()) -> boolean().
 xa_air_ra_tgt_is_reserved_p(Tgt, R) ->
-    xa_sb_has_p(R, al_nth(18, Tgt)).
+    maps:is_key(R, al_at(Tgt, 18)).
 
 %% Classifies a physical register name into its target register class symbol for legality checks.
 % -spec xa_air_ra_tgt_reg_class(list(), any()) -> atom().
@@ -1592,16 +1592,38 @@ xa_air_ra_liv_scan_defs(Dvids, DefM, DefAcc) ->
             end
     end.
 
+%% Records upward-exposed uses directly from MIR use operands without allocating an intermediate vid list.
+xa_air_ra_liv_scan_use_opnds(Opnds, DefM, UseM, UseAcc) ->
+    case (Opnds =:= nil orelse Opnds =:= []) of
+        true -> [UseM | UseAcc];
+        false ->
+            V = xa_air_ra_opnd_vid(al_car(Opnds)),
+            case ((not maps:is_key(V, DefM)) andalso (not maps:is_key(V, UseM))) of
+                true -> xa_air_ra_liv_scan_use_opnds(al_cdr(Opnds), DefM, al_put(UseM, V, true), [V | UseAcc]);
+                false -> xa_air_ra_liv_scan_use_opnds(al_cdr(Opnds), DefM, UseM, UseAcc)
+            end
+    end.
+
+%% Records block definitions directly from MIR def operands without allocating an intermediate vid list.
+xa_air_ra_liv_scan_def_opnds(Opnds, DefM, DefAcc) ->
+    case (Opnds =:= nil orelse Opnds =:= []) of
+        true -> [DefM | DefAcc];
+        false ->
+            V = xa_air_ra_opnd_vid(al_car(Opnds)),
+            case (not maps:is_key(V, DefM)) of
+                true -> xa_air_ra_liv_scan_def_opnds(al_cdr(Opnds), al_put(DefM, V, true), [V | DefAcc]);
+                false -> xa_air_ra_liv_scan_def_opnds(al_cdr(Opnds), DefM, DefAcc)
+            end
+    end.
+
 %% Computes a block's sorted `(use-set . def-set)` summary by scanning its MIR instructions forward.
 xa_air_ra_liv_blk_ud_insts(Minsts, I, N, UseM, DefM, UseAcc, DefAcc) ->
     case (I >= N) of
         true -> [xa_air_ra_iset_from_list(UseAcc) | xa_air_ra_iset_from_list(DefAcc)];
         false ->
             Mi = al_at(Minsts, I),
-            Uvids = xa_air_ra_liv_opnds_vids(xa_air_ra_minst_uses(Mi), nil),
-            Dvids = xa_air_ra_liv_opnds_vids(xa_air_ra_minst_defs(Mi), nil),
-            R1 = xa_air_ra_liv_scan_uses(Uvids, DefM, UseM, UseAcc),
-            R2 = xa_air_ra_liv_scan_defs(Dvids, DefM, DefAcc),
+            R1 = xa_air_ra_liv_scan_use_opnds(xa_air_ra_minst_uses(Mi), DefM, UseM, UseAcc),
+            R2 = xa_air_ra_liv_scan_def_opnds(xa_air_ra_minst_defs(Mi), DefM, DefAcc),
             xa_air_ra_liv_blk_ud_insts(Minsts, al_wrap((I + 1)), N, al_car(R1), al_car(R2), al_cdr(R1), al_cdr(R2))
     end.
 
@@ -1692,9 +1714,9 @@ xa_air_ra_liv_compute_out(Succs, Nblks, LiveIn, ParamVec, EcMap, Acc) ->
             S = al_car(Succs),
             case ((S >= 0) andalso (S < Nblks)) of
                 true ->
-                    SIn = xa_sb_get_val(S, LiveIn),
+                    SIn = maps:get(S, LiveIn, nil),
                     SParams = al_at(ParamVec, S),
-                    EcSrcs = xa_sb_get_val(S, EcMap),
+                    EcSrcs = maps:get(S, EcMap, nil),
                     EdgeLive = xa_air_ra_iset_union(xa_air_ra_iset_diff(SIn, SParams), EcSrcs),
                     xa_air_ra_liv_compute_out(al_cdr(Succs), Nblks, LiveIn, ParamVec, EcMap, xa_air_ra_iset_union(Acc, EdgeLive));
                 false -> xa_air_ra_liv_compute_out(al_cdr(Succs), Nblks, LiveIn, ParamVec, EcMap, Acc)
@@ -1716,16 +1738,16 @@ xa_air_ra_liv_wl_loop(Q, InWl, Blks, Nblks, UseVec, DefVec, ParamVec, EcVec, Pre
             EcMap = al_at(EcVec, Bid),
             NewOut = xa_air_ra_liv_compute_out(Succs, Nblks, LiveIn, ParamVec, EcMap, nil),
             NewIn = xa_air_ra_iset_union(al_at(UseVec, Bid), xa_air_ra_iset_diff(NewOut, al_at(DefVec, Bid))),
-            OldIn = xa_sb_get_val(Bid, LiveIn),
-            OldOut = xa_sb_get_val(Bid, LiveOut),
+            OldIn = maps:get(Bid, LiveIn, nil),
+            OldOut = maps:get(Bid, LiveOut, nil),
             LiveOut1 = case al_truthy(xa_air_ra_iset_eq_p(OldOut, NewOut)) of
                 true -> LiveOut;
-                false -> xa_sb_put(Bid, NewOut, LiveOut)
+                false -> al_put(LiveOut, Bid, NewOut)
             end,
             case al_truthy(xa_air_ra_iset_eq_p(OldIn, NewIn)) of
                 true -> xa_air_ra_liv_wl_loop(Q1, InWl1, Blks, Nblks, UseVec, DefVec, ParamVec, EcVec, PredsVec, LiveIn, LiveOut1, al_wrap((Iters + 1)), MaxIters);
                 false ->
-                    LiveIn1 = xa_sb_put(Bid, NewIn, LiveIn),
+                    LiveIn1 = al_put(LiveIn, Bid, NewIn),
                     Pr = xa_air_ra_liv_q_push(al_at(PredsVec, Bid), Q1, InWl1),
                     xa_air_ra_liv_wl_loop(al_car(Pr), al_cdr(Pr), Blks, Nblks, UseVec, DefVec, ParamVec, EcVec, PredsVec, LiveIn1, LiveOut1, al_wrap((Iters + 1)), MaxIters)
             end
@@ -1866,13 +1888,13 @@ xa_air_ra_liv_bm_compute_out(Succs, Nblks, LiveIn, ParamVec, EcMap, Acc) ->
             S = al_car(Succs),
             case ((S >= 0) andalso (S < Nblks)) of
                 true ->
-                    SIn0 = xa_sb_get_val(S, LiveIn),
+                    SIn0 = maps:get(S, LiveIn, nil),
                     SIn = case (SIn0 =:= nil orelse SIn0 =:= []) of
                         true -> 0;
                         false -> SIn0
                     end,
                     SParams = al_at(ParamVec, S),
-                    Ec0 = xa_sb_get_val(S, EcMap),
+                    Ec0 = maps:get(S, EcMap, nil),
                     EcSrcs = case (Ec0 =:= nil orelse Ec0 =:= []) of
                         true -> 0;
                         false -> Ec0
@@ -1895,8 +1917,8 @@ xa_air_ra_liv_bm_q_push(Bs, Q, InWl, BmWlP) ->
                     true -> xa_air_ra_liv_bm_q_push(al_cdr(Bs), xa_air_ra_q_push(B, Q), (InWl bor Bit), true);
                     false -> xa_air_ra_liv_bm_q_push(al_cdr(Bs), Q, InWl, true)
                 end;
-                false -> case (not al_truthy(xa_sb_has_p(B, InWl))) of
-                    true -> xa_air_ra_liv_bm_q_push(al_cdr(Bs), xa_air_ra_q_push(B, Q), xa_sb_put(B, true, InWl), nil);
+                false -> case (not maps:is_key(B, InWl)) of
+                    true -> xa_air_ra_liv_bm_q_push(al_cdr(Bs), xa_air_ra_q_push(B, Q), al_put(InWl, B, true), nil);
                     false -> xa_air_ra_liv_bm_q_push(al_cdr(Bs), Q, InWl, nil)
                 end
             end
@@ -1920,24 +1942,24 @@ xa_air_ra_liv_bm_wl_loop(Q, InWl, BmWlP, Blks, Nblks, UseVec, DefVec, ParamVec, 
             EcMap = al_at(EcVec, Bid),
             NewOut = xa_air_ra_liv_bm_compute_out(Succs, Nblks, LiveIn, ParamVec, EcMap, 0),
             NewIn = (al_at(UseVec, Bid) bor xa_air_ra_bm_andnot(NewOut, al_at(DefVec, Bid))),
-            OldIn0 = xa_sb_get_val(Bid, LiveIn),
+            OldIn0 = maps:get(Bid, LiveIn, nil),
             OldIn = case (OldIn0 =:= nil orelse OldIn0 =:= []) of
                 true -> 0;
                 false -> OldIn0
             end,
-            OldOut0 = xa_sb_get_val(Bid, LiveOut),
+            OldOut0 = maps:get(Bid, LiveOut, nil),
             OldOut = case (OldOut0 =:= nil orelse OldOut0 =:= []) of
                 true -> 0;
                 false -> OldOut0
             end,
             LiveOut1 = case (OldOut =:= NewOut) of
                 true -> LiveOut;
-                false -> xa_sb_put(Bid, NewOut, LiveOut)
+                false -> al_put(LiveOut, Bid, NewOut)
             end,
             case (OldIn =:= NewIn) of
                 true -> xa_air_ra_liv_bm_wl_loop(Q1, InWl1, BmWlP, Blks, Nblks, UseVec, DefVec, ParamVec, EcVec, PredsVec, LiveIn, LiveOut1, al_wrap((Iters + 1)), MaxIters);
                 false ->
-                    LiveIn1 = xa_sb_put(Bid, NewIn, LiveIn),
+                    LiveIn1 = al_put(LiveIn, Bid, NewIn),
                     Pr = xa_air_ra_liv_bm_q_push(al_at(PredsVec, Bid), Q1, InWl1, BmWlP),
                     xa_air_ra_liv_bm_wl_loop(al_car(Pr), al_cdr(Pr), BmWlP, Blks, Nblks, UseVec, DefVec, ParamVec, EcVec, PredsVec, LiveIn1, LiveOut1, al_wrap((Iters + 1)), MaxIters)
             end
@@ -2238,7 +2260,7 @@ xa_air_ra_iv_extend_range(Vid, Lo, Hi, Spans) ->
             end
     end.
 
-%% Extends linear spans over `[lo, hi]` for every vreg ID in a list.
+%% Extends linear spans across `[lo, hi]` for every vreg ID in a list.
 % -spec xa_air_ra_iv_extend_vids_range(xa_air_ra_iset(), integer(), integer(), xa_air_ra_span_map()) -> xa_air_ra_span_map().
 xa_air_ra_iv_extend_vids_range(Vids, Lo, Hi, Spans) ->
     case (Vids =:= nil orelse Vids =:= []) of
@@ -2281,8 +2303,8 @@ xa_air_ra_iv_extend_uses(Uses, Ipos, Spans, FixedM) ->
             Vid = xa_air_ra_opnd_vid(U),
             Con = xa_air_ra_opnd_con(U),
             Sp1 = xa_air_ra_iv_note_start(Vid, Ipos, Spans),
-            Fm1 = case ((is_list(Con) andalso Con =/= []) andalso (al_car(Con) =:= fixed) andalso (not al_truthy(xa_sb_has_p(Vid, FixedM)))) of
-                true -> xa_sb_put(Vid, al_nth(1, Con), FixedM);
+            Fm1 = case ((is_list(Con) andalso Con =/= []) andalso (al_car(Con) =:= fixed) andalso (not maps:is_key(Vid, FixedM))) of
+                true -> al_put(FixedM, Vid, al_nth(1, Con));
                 false -> FixedM
             end,
             xa_air_ra_iv_extend_uses(al_cdr(Uses), Ipos, Sp1, Fm1)
@@ -2304,21 +2326,21 @@ xa_air_ra_iv_extend_defs(Defs, Uses, Ipos, CurRid, Spans, FixedM, TiedM, ArenaM)
                 true -> xa_air_ra_iv_note_start_min(Vid, Dpos, Spans);
                 false -> xa_air_ra_iv_note_start(Vid, Dpos, Spans)
             end,
-            Fm1 = case ((is_list(Con) andalso Con =/= []) andalso (al_car(Con) =:= fixed) andalso (not al_truthy(xa_sb_has_p(Vid, FixedM)))) of
-                true -> xa_sb_put(Vid, al_nth(1, Con), FixedM);
+            Fm1 = case ((is_list(Con) andalso Con =/= []) andalso (al_car(Con) =:= fixed) andalso (not maps:is_key(Vid, FixedM))) of
+                true -> al_put(FixedM, Vid, al_nth(1, Con));
                 false -> FixedM
             end,
             Tm1 = case ((is_list(Con) andalso Con =/= []) andalso (al_car(Con) =:= tied) andalso al_pairp(al_cdr(Con))) of
                 true ->
                     Uidx = al_nth(1, Con),
                     case (is_number(Uidx) andalso (Uidx >= 0) andalso (Uidx < xa_list_len(Uses))) of
-                        true -> xa_sb_put(Vid, xa_air_ra_opnd_vid(al_nth(Uidx, Uses)), TiedM);
+                        true -> al_put(TiedM, Vid, xa_air_ra_opnd_vid(al_nth(Uidx, Uses)));
                         false -> TiedM
                     end;
                 false -> TiedM
             end,
             Am1 = case (not (CurRid =:= nil orelse CurRid =:= [])) of
-                true -> xa_sb_put(Vid, CurRid, ArenaM);
+                true -> al_put(ArenaM, Vid, CurRid);
                 false -> ArenaM
             end,
             xa_air_ra_iv_extend_defs(al_cdr(Defs), Uses, Ipos, CurRid, Sp1, Fm1, Tm1, Am1)
@@ -3566,8 +3588,8 @@ xa_air_ra_iv_density(Iv, WeightM) ->
 xa_air_ra_ls_assign_reg(Iv, Preg, St) ->
     Vid = xa_air_ra_iv_vid(Iv),
     E = xa_air_ra_iv_end(Iv),
-    Lm1 = xa_sb_put(Vid, Preg, al_nth(0, St)),
-    Ar1 = xa_sb_put(Preg, [E | Iv], al_nth(1, St)),
+    Lm1 = al_put(al_nth(0, St), Vid, Preg),
+    Ar1 = al_put(al_nth(1, St), Preg, [E | Iv]),
     [Lm1, Ar1, al_nth(2, St), al_nth(3, St), al_nth(4, St), al_nth(5, St), al_nth(6, St), al_nth(7, St), al_nth(8, St)].
 
 %% Spill-density eviction heuristic picking the lowest-density (farthest-end tie-break) non-fixed, unclobbered
@@ -3577,7 +3599,7 @@ xa_air_ra_ls_find_evict_cand(Cands, S, E, IvW, ActiveRegs, ClobMap, WeightM, Bes
         true -> BestPreg;
         false ->
             R = al_car(Cands),
-            Info = xa_sb_get_val(R, ActiveRegs),
+            Info = maps:get(R, ActiveRegs, nil),
             case ((not (Info =:= nil orelse Info =:= [])) andalso (not al_truthy(xa_air_ra_reg_clobbered_p(R, S, E, ClobMap)))) of
                 true ->
                     Oend = al_car(Info),

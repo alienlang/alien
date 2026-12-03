@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 281 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 282 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -663,6 +663,30 @@ def xa_air_opt_all_dsts_unused_p(dsts: list[Any], uses_m: XaAirOptUseMap) -> boo
     else:
         return xa_air_opt_all_dsts_unused_p(tail(dsts), uses_m)
 
+# Increments SSA variable use counts directly from an operand worklist (descending into blk-ref and sw-arm args) without allocating an intermediate var list.
+def xa_air_opt_count_uses_ops(wl: list[Any], uses_m: XaAirOptUseMap) -> XaAirOptUseMap:
+    if (wl is None):
+        return uses_m
+    else:
+        op = head(wl)
+        rem = tail(wl)
+        tag = xa_air_v_op_tag(op)
+        if al_eq(tag, sym("var")):
+            v = xa_air_v_op_arg1(op)
+            c0 = uses_m.get(v)
+            c = (1 if (c0 is None) else al_wrap((c0 + 1)))
+            return xa_air_opt_count_uses_ops(rem, map_put(uses_m, v, c))
+        elif al_eq(tag, sym("blk-ref")):
+            return xa_air_opt_count_uses_ops(xa_rev_prepend(xa_air_v_op_arg2(op), rem), uses_m)
+        elif al_eq(tag, sym("sw-arm")):
+            bref = xa_air_v_op_arg2(op)
+            if al_eq(xa_air_v_op_tag(bref), sym("blk-ref")):
+                return xa_air_opt_count_uses_ops(xa_rev_prepend(xa_air_v_op_arg2(bref), rem), uses_m)
+            else:
+                return xa_air_opt_count_uses_ops(rem, uses_m)
+        else:
+            return xa_air_opt_count_uses_ops(rem, uses_m)
+
 # Increments use counts in the live use-count map for each SSA variable referenced by an op.
 def xa_air_opt_inc_vars_uses(vars: XaAirOptStrList, uses_m: XaAirOptUseMap) -> XaAirOptUseMap:
     if (vars is None):
@@ -686,13 +710,12 @@ def xa_air_opt_dec_vars_uses(vars: XaAirOptStrList, uses_m: XaAirOptUseMap) -> X
         else:
             return xa_air_opt_dec_vars_uses(tail(vars), (map_del(uses_m, v) if (c <= 1) else map_put(uses_m, v, al_wrap((c - 1)))))
 
-# Accumulates SSA variable use counts across all instructions in a basic block.
+# Accumulates SSA variable use counts across all instructions in a basic block without intermediate list allocation.
 def xa_air_opt_count_uses_insts(insts: list[Any], i: int, n: int, uses_m: XaAirOptUseMap) -> XaAirOptUseMap:
     if (i >= n):
         return uses_m
     else:
-        vars = xa_air_v_inst_vars(al_vec_ref(insts, i))
-        return xa_air_opt_count_uses_insts(insts, al_wrap((i + 1)), n, xa_air_opt_inc_vars_uses(vars, uses_m))
+        return xa_air_opt_count_uses_insts(insts, al_wrap((i + 1)), n, xa_air_opt_count_uses_ops(xa_air_inst_args(al_vec_ref(insts, i)), uses_m))
 
 # Computes whole-function SSA variable use counts across all instructions and terminators.
 def xa_air_opt_count_uses_blks(blocks: list[Any], b: int, nb: int, uses_m: XaAirOptUseMap) -> XaAirOptUseMap:
@@ -703,13 +726,13 @@ def xa_air_opt_count_uses_blks(blocks: list[Any], b: int, nb: int, uses_m: XaAir
         insts = xa_air_blk_insts(blk)
         u1 = xa_air_opt_count_uses_insts(insts, 0, al_len(insts), uses_m)
         term = xa_air_blk_term(blk)
-        u2 = (u1 if (term is None) else xa_air_opt_inc_vars_uses(xa_air_v_term_vars(term), u1))
+        u2 = (u1 if (term is None) else xa_air_opt_count_uses_ops(xa_air_term_args(term), u1))
         return xa_air_opt_count_uses_blks(blocks, al_wrap((b + 1)), nb, u2)
 
 # Sweeps a block's instructions backwards, deleting dead effect-safe ops and updating use counts.
 def xa_air_opt_dce_filter_rev(insts: list[Any], i: int, uses_m: XaAirOptUseMap, acc: list[Any], changed: bool) -> list[Any]:
     if (i < 0):
-        return [xa_air_list_to_vec(acc), uses_m, changed]
+        return [(xa_air_list_to_vec(acc) if al_truthy(changed) else insts), uses_m, changed]
     else:
         ins = al_vec_ref(insts, i)
         if al_truthy(xa_air_opt_dce_droppable_p(ins, uses_m)):

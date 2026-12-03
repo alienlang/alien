@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 373 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 375 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -353,14 +353,14 @@ export function xaBeX64RtVariadicP(rtName: string): boolean {
  * safepoint flags and avoid forcing a counted GC frame.
  */
 export function xaBeX64RtNogcP(rtName: string): boolean {
-  return (al_equal(rtName, "rt_b_fx_add") || (al_equal(rtName, "rt_b_fx_sub") || (al_equal(rtName, "rt_b_fx_mul") || (al_equal(rtName, "rt_b_fx_div") || (al_equal(rtName, "rt_b_fx_mod") || (al_equal(rtName, "rt_b_fx_lt") || (al_equal(rtName, "rt_b_fx_gt") || (al_equal(rtName, "rt_b_fx_le") || (al_equal(rtName, "rt_b_fx_ge") || (al_equal(rtName, "rt_b_fx_eq") || (al_equal(rtName, "rt_b_fxand") || (al_equal(rtName, "rt_b_fxor") || (al_equal(rtName, "rt_b_fxxor") || (al_equal(rtName, "rt_b_fxshl") || (al_equal(rtName, "rt_b_fxshr") || (al_equal(rtName, "rt_b_fx_sub_v") || (al_equal(rtName, "rt_b_null") || (al_equal(rtName, "rt_b_not") || (al_equal(rtName, "rt_b_pairp") || (al_equal(rtName, "rt_b_symbolp") || (al_equal(rtName, "rt_b_stringp") || (al_equal(rtName, "rt_b_numberp") || (al_equal(rtName, "rt_b_functionp") || (al_equal(rtName, "rt_b_vecp") || (al_equal(rtName, "rt_b_mapp") || (al_equal(rtName, "rt_b_pidp") || (al_equal(rtName, "rt_b_slicep") || (al_equal(rtName, "rt_b_futurep") || (al_equal(rtName, "rt_b_f64p") || (al_equal(rtName, "rt_b_f64_vecp") || (al_equal(rtName, "rt_b_i64_vecp") || (al_equal(rtName, "rt_b_f32_vecp") || (al_equal(rtName, "rt_b_i32_vecp") || (al_equal(rtName, "rt_b_u8_vecp") || (al_equal(rtName, "rt_b_eq") || (al_equal(rtName, "rt_b_equal") || (al_equal(rtName, "rt_equal_bool") || (al_equal(rtName, "rt_cmp") || (al_equal(rtName, "rt_cmp_i") || (al_equal(rtName, "rt_b_len") || (al_equal(rtName, "rt_b_length") || (al_equal(rtName, "rt_b_vec_len") || (al_equal(rtName, "rt_b_string_length") || (al_equal(rtName, "rt_b_slice_len") || (al_equal(rtName, "rt_b_map_len") || (al_equal(rtName, "rt_b_f64_vec_len") || (al_equal(rtName, "rt_b_i64_vec_len") || (al_equal(rtName, "rt_b_f32_vec_len") || (al_equal(rtName, "rt_b_i32_vec_len") || (al_equal(rtName, "rt_b_u8_vec_len") || (al_equal(rtName, "rt_b_char_code") || (al_equal(rtName, "rt_b_char_code_at") || (al_equal(rtName, "rt_b_string_eq_at") || (al_equal(rtName, "rt_b_string_find") || (al_equal(rtName, "rt_b_f64_lt") || (al_equal(rtName, "rt_b_f64_gt") || (al_equal(rtName, "rt_b_f64_eq") || (al_equal(rtName, "rt_b_i32_vec_ref") || (al_equal(rtName, "rt_b_u8_vec_ref") || (al_equal(rtName, "rt_b_u8_vec_find") || (al_equal(rtName, "rt_b_u8_vec_sum") || (al_equal(rtName, "rt_b_slice_ref") || (al_equal(rtName, "rt_b_slice_eq") || (al_equal(rtName, "rt_slice_chk") || (al_equal(rtName, "rt_map_get_str_range") || (al_equal(rtName, "rt_str_range_eq") || (al_equal(rtName, "rt_b_map_has") || (al_equal(rtName, "rt_b_map_get") || (al_equal(rtName, "rt_b_map_get_raw") || (al_equal(rtName, "rt_b_map_has_raw") || (al_equal(rtName, "rt_b_map_get_sym_raw") || (al_equal(rtName, "rt_b_map_has_sym_raw") || (al_equal(rtName, "rt_b_bytes_byte") || (al_equal(rtName, "rt_b_bytes_u32_at") || (al_equal(rtName, "rt_b_bytes_find_byte") || (al_equal(rtName, "rt_b_bytes_skip_ws") || (al_equal(rtName, "rt_b_unix_close") || (al_equal(rtName, "rt_rem_slot") || (al_equal(rtName, "rt_arena_enter") || (al_equal(rtName, "rt_arena_exit_mv") || (al_equal(rtName, "rt_arena_unwind_to") || (al_equal(rtName, "rt_arena_unwind_to_depth") || (al_equal(rtName, "rt_f64_unbox") || (al_equal(rtName, "rt_val_to_i64") || (al_equal(rtName, "rt_b_recv_stash_take") || (al_equal(rtName, "rt_b_recv_stash_put") || (al_equal(rtName, "rt_b_recv_deadline") || (al_equal(rtName, "rt_b_lt") || (al_equal(rtName, "rt_b_gt") || (al_equal(rtName, "rt_b_le") || (al_equal(rtName, "rt_b_ge") || (al_equal(rtName, "rt_b_num_eq") || (al_equal(rtName, "rt_b_nth") || (al_equal(rtName, "rt_f64_both") || (al_equal(rtName, "rt_big_cmp_abs") || (al_equal(rtName, "rt_el_core") || (al_equal(rtName, "rt_ryu_ent_mv") || al_equal(rtName, "rt_sha256_blocks_shani"))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))));
+  return (al_equal(rtName, "rt_b_fx_add") || (al_equal(rtName, "rt_b_fx_sub") || (al_equal(rtName, "rt_b_fx_mul") || (al_equal(rtName, "rt_b_fx_div") || (al_equal(rtName, "rt_b_fx_mod") || (al_equal(rtName, "rt_b_fx_lt") || (al_equal(rtName, "rt_b_fx_gt") || (al_equal(rtName, "rt_b_fx_le") || (al_equal(rtName, "rt_b_fx_ge") || (al_equal(rtName, "rt_b_fx_eq") || (al_equal(rtName, "rt_b_fxand") || (al_equal(rtName, "rt_b_fxor") || (al_equal(rtName, "rt_b_fxxor") || (al_equal(rtName, "rt_b_fxshl") || (al_equal(rtName, "rt_b_fxshr") || (al_equal(rtName, "rt_b_fx_sub_v") || (al_equal(rtName, "rt_b_null") || (al_equal(rtName, "rt_b_not") || (al_equal(rtName, "rt_b_pairp") || (al_equal(rtName, "rt_b_symbolp") || (al_equal(rtName, "rt_b_stringp") || (al_equal(rtName, "rt_b_numberp") || (al_equal(rtName, "rt_b_functionp") || (al_equal(rtName, "rt_b_vecp") || (al_equal(rtName, "rt_b_mapp") || (al_equal(rtName, "rt_b_pidp") || (al_equal(rtName, "rt_b_slicep") || (al_equal(rtName, "rt_b_futurep") || (al_equal(rtName, "rt_b_f64p") || (al_equal(rtName, "rt_b_f64_vecp") || (al_equal(rtName, "rt_b_i64_vecp") || (al_equal(rtName, "rt_b_f32_vecp") || (al_equal(rtName, "rt_b_i32_vecp") || (al_equal(rtName, "rt_b_u8_vecp") || (al_equal(rtName, "rt_b_eq") || (al_equal(rtName, "rt_b_equal") || (al_equal(rtName, "rt_equal_bool") || (al_equal(rtName, "rt_cmp") || (al_equal(rtName, "rt_cmp_i") || (al_equal(rtName, "rt_b_len") || (al_equal(rtName, "rt_b_length") || (al_equal(rtName, "rt_b_vec_len") || (al_equal(rtName, "rt_b_string_length") || (al_equal(rtName, "rt_b_slice_len") || (al_equal(rtName, "rt_b_map_len") || (al_equal(rtName, "rt_b_f64_vec_len") || (al_equal(rtName, "rt_b_i64_vec_len") || (al_equal(rtName, "rt_b_f32_vec_len") || (al_equal(rtName, "rt_b_i32_vec_len") || (al_equal(rtName, "rt_b_u8_vec_len") || (al_equal(rtName, "rt_b_char_code") || (al_equal(rtName, "rt_b_char_code_at") || (al_equal(rtName, "rt_b_string_eq_at") || (al_equal(rtName, "rt_b_string_find") || (al_equal(rtName, "rt_b_f64_lt") || (al_equal(rtName, "rt_b_f64_gt") || (al_equal(rtName, "rt_b_f64_eq") || (al_equal(rtName, "rt_b_i32_vec_ref") || (al_equal(rtName, "rt_b_u8_vec_ref") || (al_equal(rtName, "rt_b_u8_vec_find") || (al_equal(rtName, "rt_b_u8_vec_sum") || (al_equal(rtName, "rt_b_slice_ref") || (al_equal(rtName, "rt_b_slice_eq") || (al_equal(rtName, "rt_slice_chk") || (al_equal(rtName, "rt_map_get_str_range") || (al_equal(rtName, "rt_str_range_eq") || (al_equal(rtName, "rt_b_map_has") || (al_equal(rtName, "rt_b_map_get") || (al_equal(rtName, "rt_b_map_get_raw") || (al_equal(rtName, "rt_b_map_has_raw") || (al_equal(rtName, "rt_b_map_get_sym_raw") || (al_equal(rtName, "rt_b_map_has_sym_raw") || (al_equal(rtName, "rt_b_bytes_byte") || (al_equal(rtName, "rt_b_bytes_u32_at") || (al_equal(rtName, "rt_b_bytes_find_byte") || (al_equal(rtName, "rt_b_bytes_skip_ws") || (al_equal(rtName, "rt_b_unix_close") || (al_equal(rtName, "rt_rem_slot") || (al_equal(rtName, "rt_arena_enter") || (al_equal(rtName, "rt_arena_exit_mv") || (al_equal(rtName, "rt_arena_unwind_to") || (al_equal(rtName, "rt_arena_unwind_to_depth") || (al_equal(rtName, "rt_f64_unbox") || (al_equal(rtName, "rt_val_to_i64") || (al_equal(rtName, "rt_val_to_raw_i64") || (al_equal(rtName, "rt_b_recv_stash_take") || (al_equal(rtName, "rt_b_recv_stash_put") || (al_equal(rtName, "rt_b_recv_deadline") || (al_equal(rtName, "rt_b_lt") || (al_equal(rtName, "rt_b_gt") || (al_equal(rtName, "rt_b_le") || (al_equal(rtName, "rt_b_ge") || (al_equal(rtName, "rt_b_num_eq") || (al_equal(rtName, "rt_b_nth") || (al_equal(rtName, "rt_f64_both") || (al_equal(rtName, "rt_big_cmp_abs") || (al_equal(rtName, "rt_el_core") || (al_equal(rtName, "rt_ryu_ent_mv") || al_equal(rtName, "rt_sha256_blocks_shani")))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))));
 }
 
 /** Lookup table for 0- and 1-argument fixed-arity runtime helpers (delegates >=2 to -2). */
 export function xaBeX64RtFixedArity1(rtName: unknown): unknown {
   if ((al_equal(rtName, "rt_b_make_map") || al_equal(rtName, "rt_b_read_line") || al_equal(rtName, "rt_b_cli_args") || al_equal(rtName, "rt_b_sys_argv") || al_equal(rtName, "rt_b_sys_time_ns") || al_equal(rtName, "rt_b_sys_getcwd") || al_equal(rtName, "rt_b_self") || al_equal(rtName, "rt_b_recv") || al_equal(rtName, "rt_b_recv_stash_take") || al_equal(rtName, "rt_arena_enter") || al_equal(rtName, "rt_arena_exit_mv"))) {
     return 0n;
-  } else if ((al_equal(rtName, "rt_b_car") || al_equal(rtName, "rt_b_cdr") || al_equal(rtName, "rt_b_cadr") || al_equal(rtName, "rt_b_cddr") || al_equal(rtName, "rt_b_caar") || al_equal(rtName, "rt_b_cdar") || al_equal(rtName, "rt_b_null") || al_equal(rtName, "rt_b_not") || al_equal(rtName, "rt_b_pairp") || al_equal(rtName, "rt_b_symbolp") || al_equal(rtName, "rt_b_stringp") || al_equal(rtName, "rt_b_numberp") || al_equal(rtName, "rt_b_functionp") || al_equal(rtName, "rt_b_vecp") || al_equal(rtName, "rt_b_mapp") || al_equal(rtName, "rt_b_pidp") || al_equal(rtName, "rt_b_slicep") || al_equal(rtName, "rt_b_futurep") || al_equal(rtName, "rt_b_f64p") || al_equal(rtName, "rt_b_f64_vecp") || al_equal(rtName, "rt_b_i64_vecp") || al_equal(rtName, "rt_b_f32_vecp") || al_equal(rtName, "rt_b_i32_vecp") || al_equal(rtName, "rt_b_u8_vecp") || al_equal(rtName, "rt_b_len") || al_equal(rtName, "rt_b_length") || al_equal(rtName, "rt_b_vec_len") || al_equal(rtName, "rt_b_string_length") || al_equal(rtName, "rt_b_slice_len") || al_equal(rtName, "rt_b_map_len") || al_equal(rtName, "rt_b_map_keys") || al_equal(rtName, "rt_b_map_from_pairs") || al_equal(rtName, "rt_b_reverse") || al_equal(rtName, "rt_b_str") || al_equal(rtName, "rt_b_sym") || al_equal(rtName, "rt_b_int") || al_equal(rtName, "rt_b_char_code") || al_equal(rtName, "rt_b_string_downcase") || al_equal(rtName, "rt_b_string_to_symbol") || al_equal(rtName, "rt_b_symbol_to_string") || al_equal(rtName, "rt_b_string_to_number") || al_equal(rtName, "rt_b_number_to_string") || al_equal(rtName, "rt_b_f64") || al_equal(rtName, "rt_b_f64_to_int") || al_equal(rtName, "rt_b_f64_to_str") || al_equal(rtName, "rt_f64_to_str_raw") || al_equal(rtName, "rt_b_f64_sqrt") || al_equal(rtName, "rt_b_format_sexp") || al_equal(rtName, "rt_b_format_program") || al_equal(rtName, "rt_b_parse_lisp") || al_equal(rtName, "rt_b_sha256") || al_equal(rtName, "rt_b_read_file") || al_equal(rtName, "rt_b_mmap_file") || al_equal(rtName, "rt_b_sys_stat") || al_equal(rtName, "rt_b_sys_lstat") || al_equal(rtName, "rt_b_sys_readlink") || al_equal(rtName, "rt_b_sys_mkdir") || al_equal(rtName, "rt_b_sys_unlink") || al_equal(rtName, "rt_b_sys_readdir") || al_equal(rtName, "rt_b_xa_try") || al_equal(rtName, "rt_b_force") || al_equal(rtName, "rt_b_future") || al_equal(rtName, "rt_b_par_run") || al_equal(rtName, "rt_b_monitor") || al_equal(rtName, "rt_b_recv_timeout") || al_equal(rtName, "rt_b_recv_deadline") || al_equal(rtName, "rt_b_recv_mbox_raw") || al_equal(rtName, "rt_b_recv_stash_put") || al_equal(rtName, "rt_b_unix_listen") || al_equal(rtName, "rt_b_unix_accept") || al_equal(rtName, "rt_b_unix_connect") || al_equal(rtName, "rt_b_unix_read_line") || al_equal(rtName, "rt_b_unix_close") || al_equal(rtName, "rt_b_proc_spawn") || al_equal(rtName, "rt_b_proc_read_line") || al_equal(rtName, "rt_b_proc_wait") || al_equal(rtName, "rt_b_bytes_byte") || al_equal(rtName, "rt_b_bytes_u32") || al_equal(rtName, "rt_b_bytes_u64") || al_equal(rtName, "rt_b_bytes_concat") || al_equal(rtName, "rt_b_slice_to_string") || al_equal(rtName, "rt_b_slice_to_symbol") || al_equal(rtName, "rt_b_f64_vec_from_list") || al_equal(rtName, "rt_b_f64_vec_len") || al_equal(rtName, "rt_b_f64_vec_sum") || al_equal(rtName, "rt_b_i64_vec_from_list") || al_equal(rtName, "rt_b_i64_vec_len") || al_equal(rtName, "rt_b_i64_vec_sum") || al_equal(rtName, "rt_b_f32_vec_from_list") || al_equal(rtName, "rt_b_f32_vec_len") || al_equal(rtName, "rt_b_f32_vec_sum") || al_equal(rtName, "rt_b_i32_vec_from_list") || al_equal(rtName, "rt_b_i32_vec_len") || al_equal(rtName, "rt_b_i32_vec_sum") || al_equal(rtName, "rt_b_u8_vec_from_list") || al_equal(rtName, "rt_b_u8_vec_len") || al_equal(rtName, "rt_b_u8_vec_sum") || al_equal(rtName, "rt_alloc") || al_equal(rtName, "rt_neg") || al_equal(rtName, "rt_arena_exit") || al_equal(rtName, "rt_f64_unbox") || al_equal(rtName, "rt_f64_box") || al_equal(rtName, "rt_f64_box_slow") || al_equal(rtName, "rt_val_to_i64") || al_equal(rtName, "rt_i64_to_val") || al_equal(rtName, "rt_unwind_return") || al_equal(rtName, "rt_fbip_reverse") || al_equal(rtName, "rt_sb_longjmp") || al_equal(rtName, "rt_u64_to_val"))) {
+  } else if ((al_equal(rtName, "rt_b_car") || al_equal(rtName, "rt_b_cdr") || al_equal(rtName, "rt_b_cadr") || al_equal(rtName, "rt_b_cddr") || al_equal(rtName, "rt_b_caar") || al_equal(rtName, "rt_b_cdar") || al_equal(rtName, "rt_b_null") || al_equal(rtName, "rt_b_not") || al_equal(rtName, "rt_b_pairp") || al_equal(rtName, "rt_b_symbolp") || al_equal(rtName, "rt_b_stringp") || al_equal(rtName, "rt_b_numberp") || al_equal(rtName, "rt_b_functionp") || al_equal(rtName, "rt_b_vecp") || al_equal(rtName, "rt_b_mapp") || al_equal(rtName, "rt_b_pidp") || al_equal(rtName, "rt_b_slicep") || al_equal(rtName, "rt_b_futurep") || al_equal(rtName, "rt_b_f64p") || al_equal(rtName, "rt_b_f64_vecp") || al_equal(rtName, "rt_b_i64_vecp") || al_equal(rtName, "rt_b_f32_vecp") || al_equal(rtName, "rt_b_i32_vecp") || al_equal(rtName, "rt_b_u8_vecp") || al_equal(rtName, "rt_b_len") || al_equal(rtName, "rt_b_length") || al_equal(rtName, "rt_b_vec_len") || al_equal(rtName, "rt_b_string_length") || al_equal(rtName, "rt_b_slice_len") || al_equal(rtName, "rt_b_map_len") || al_equal(rtName, "rt_b_map_keys") || al_equal(rtName, "rt_b_map_from_pairs") || al_equal(rtName, "rt_b_reverse") || al_equal(rtName, "rt_b_str") || al_equal(rtName, "rt_b_sym") || al_equal(rtName, "rt_b_int") || al_equal(rtName, "rt_b_char_code") || al_equal(rtName, "rt_b_string_downcase") || al_equal(rtName, "rt_b_string_to_symbol") || al_equal(rtName, "rt_b_symbol_to_string") || al_equal(rtName, "rt_b_string_to_number") || al_equal(rtName, "rt_b_number_to_string") || al_equal(rtName, "rt_b_f64") || al_equal(rtName, "rt_b_f64_to_int") || al_equal(rtName, "rt_b_f64_to_str") || al_equal(rtName, "rt_f64_to_str_raw") || al_equal(rtName, "rt_b_f64_sqrt") || al_equal(rtName, "rt_b_format_sexp") || al_equal(rtName, "rt_b_format_program") || al_equal(rtName, "rt_b_parse_lisp") || al_equal(rtName, "rt_b_sha256") || al_equal(rtName, "rt_b_read_file") || al_equal(rtName, "rt_b_mmap_file") || al_equal(rtName, "rt_b_sys_stat") || al_equal(rtName, "rt_b_sys_lstat") || al_equal(rtName, "rt_b_sys_readlink") || al_equal(rtName, "rt_b_sys_mkdir") || al_equal(rtName, "rt_b_sys_unlink") || al_equal(rtName, "rt_b_sys_readdir") || al_equal(rtName, "rt_b_xa_try") || al_equal(rtName, "rt_b_force") || al_equal(rtName, "rt_b_future") || al_equal(rtName, "rt_b_par_run") || al_equal(rtName, "rt_b_monitor") || al_equal(rtName, "rt_b_recv_timeout") || al_equal(rtName, "rt_b_recv_deadline") || al_equal(rtName, "rt_b_recv_mbox_raw") || al_equal(rtName, "rt_b_recv_stash_put") || al_equal(rtName, "rt_b_unix_listen") || al_equal(rtName, "rt_b_unix_accept") || al_equal(rtName, "rt_b_unix_connect") || al_equal(rtName, "rt_b_unix_read_line") || al_equal(rtName, "rt_b_unix_close") || al_equal(rtName, "rt_b_proc_spawn") || al_equal(rtName, "rt_b_proc_read_line") || al_equal(rtName, "rt_b_proc_wait") || al_equal(rtName, "rt_b_bytes_byte") || al_equal(rtName, "rt_b_bytes_u32") || al_equal(rtName, "rt_b_bytes_u64") || al_equal(rtName, "rt_b_bytes_concat") || al_equal(rtName, "rt_b_slice_to_string") || al_equal(rtName, "rt_b_slice_to_symbol") || al_equal(rtName, "rt_b_f64_vec_from_list") || al_equal(rtName, "rt_b_f64_vec_len") || al_equal(rtName, "rt_b_f64_vec_sum") || al_equal(rtName, "rt_b_i64_vec_from_list") || al_equal(rtName, "rt_b_i64_vec_len") || al_equal(rtName, "rt_b_i64_vec_sum") || al_equal(rtName, "rt_b_f32_vec_from_list") || al_equal(rtName, "rt_b_f32_vec_len") || al_equal(rtName, "rt_b_f32_vec_sum") || al_equal(rtName, "rt_b_i32_vec_from_list") || al_equal(rtName, "rt_b_i32_vec_len") || al_equal(rtName, "rt_b_i32_vec_sum") || al_equal(rtName, "rt_b_u8_vec_from_list") || al_equal(rtName, "rt_b_u8_vec_len") || al_equal(rtName, "rt_b_u8_vec_sum") || al_equal(rtName, "rt_alloc") || al_equal(rtName, "rt_neg") || al_equal(rtName, "rt_arena_exit") || al_equal(rtName, "rt_f64_unbox") || al_equal(rtName, "rt_f64_box") || al_equal(rtName, "rt_f64_box_slow") || al_equal(rtName, "rt_val_to_i64") || al_equal(rtName, "rt_val_to_raw_i64") || al_equal(rtName, "rt_i64_to_val") || al_equal(rtName, "rt_unwind_return") || al_equal(rtName, "rt_fbip_reverse") || al_equal(rtName, "rt_sb_longjmp") || al_equal(rtName, "rt_u64_to_val"))) {
     return 1n;
   } else {
     return xaBeX64RtFixedArity2(rtName);
@@ -541,129 +541,135 @@ export function xaBeX64XmmId(rname: unknown): unknown {
 
 /**
  * Frame descriptor:
- * (list 'x64-frame counted-p frameless-p n-gc-ra max-stage-slots n-tot
- *       stage-start saved-roots-regs saved-raw-offs raw-off-map
- *       tmp0-off tmp1-off tmp2-off tmp3-off raw-sub total-frame-bytes vrep-m has-simd live-m
- *       prof-fid prof-off alloca-base alloca-map
- *       [pos-after-prof top-used])
- *       prof-fid prof-off alloca-base alloca-map)
+ * (vec 'x64-frame counted-p frameless-p n-gc-ra max-stage-slots n-tot
+ *      stage-start saved-roots-regs saved-raw-offs raw-off-map
+ *      tmp0-off tmp1-off tmp2-off tmp3-off raw-sub total-frame-bytes vrep-m has-simd live-m
+ *      prof-fid prof-off alloca-base alloca-map
+ *      pos-after-prof top-used xloc-map)
  * Frame accessor: whether the prologue emits a GC-scanned counted slot header.
  */
 export function xaBeX64FrCountedP(fr: unknown): unknown {
-  return nth(1n, fr);
+  return al_at(fr, 1n);
 }
 
 /** Frame accessor: whether the function omits push rbp / mov rbp, rsp completely. */
 export function xaBeX64FrFramelessP(fr: unknown): unknown {
-  return nth(2n, fr);
+  return al_at(fr, 2n);
 }
 
 /** Frame accessor: count of RA-assigned GC spill slots plus saved callee-root slots. */
 export function xaBeX64FrNGcRa(fr: unknown): unknown {
-  return nth(3n, fr);
+  return al_at(fr, 3n);
 }
 
 /** Frame accessor: peak GC-rooted call/closure/arena staging slots needed in this function. */
 export function xaBeX64FrMaxStage(fr: unknown): unknown {
-  return nth(4n, fr);
+  return al_at(fr, 4n);
 }
 
 /** Frame accessor: total GC-scanned qwords pushed below rbp (RA GC slots + staging slots). */
 export function xaBeX64FrNTot(fr: unknown): unknown {
-  return nth(5n, fr);
+  return al_at(fr, 5n);
 }
 
 /** Frame accessor: starting GC-slot index of the reusable call/closure staging area. */
 export function xaBeX64FrStageStart(fr: unknown): unknown {
-  return nth(6n, fr);
+  return al_at(fr, 6n);
 }
 
 /** Frame accessor: ordered list of callee-saved root GPR names preserved across the call. */
 export function xaBeX64FrSavedRoots(fr: unknown): unknown {
-  return nth(7n, fr);
+  return al_at(fr, 7n);
 }
 
 /** Frame accessor: (reg . rbp-disp) pairs for saving callee-saved roots in uncounted frames. */
 export function xaBeX64FrSavedRawOffs(fr: unknown): unknown {
-  return nth(8n, fr);
+  return al_at(fr, 8n);
 }
 
 /** Frame accessor: map from RA raw/SIMD spill slot index to negative rbp byte displacement. */
 export function xaBeX64FrRawMap(fr: unknown): unknown {
-  return nth(9n, fr);
+  return al_at(fr, 9n);
 }
 
 /** Frame accessor: rbp offset of 16B-aligned backend scratch region tmp0. */
 export function xaBeX64FrTmp0(fr: unknown): unknown {
-  return nth(10n, fr);
+  return al_at(fr, 10n);
 }
 
 /** Frame accessor: rbp offset of 16B-aligned backend scratch region tmp1. */
 export function xaBeX64FrTmp1(fr: unknown): unknown {
-  return nth(11n, fr);
+  return al_at(fr, 11n);
 }
 
 /** Frame accessor: rbp offset of 16B-aligned backend scratch region tmp2. */
 export function xaBeX64FrTmp2(fr: unknown): unknown {
-  return nth(12n, fr);
+  return al_at(fr, 12n);
 }
 
 /** Frame accessor: rbp offset of 16B-aligned backend scratch region tmp3. */
 export function xaBeX64FrTmp3(fr: unknown): unknown {
-  return nth(13n, fr);
+  return al_at(fr, 13n);
 }
 
 /** Frame accessor: bytes to subtract from rsp below the pushed GC header+slots. */
 export function xaBeX64FrRawSub(fr: unknown): unknown {
-  return nth(14n, fr);
+  return al_at(fr, 14n);
 }
 
 /** Frame accessor: total 16B-aligned frame bytes allocated below saved rbp. */
 export function xaBeX64FrTotBytes(fr: unknown): unknown {
-  return nth(15n, fr);
+  return al_at(fr, 15n);
 }
 
 /** Frame accessor: map from vreg id to normalized representation (e.g. "simd", "f64", "val"). */
 export function xaBeX64FrVrepM(fr: unknown): unknown {
-  return nth(16n, fr);
+  return al_at(fr, 16n);
 }
 
 /** Frame accessor: whether any vreg uses 128-bit SIMD, forcing 16-byte XMM save/restore. */
 export function xaBeX64FrHasSimd(fr: unknown): unknown {
-  return nth(17n, fr);
+  return al_at(fr, 17n);
 }
 
 /** Frame accessor: set of vreg ids with non-negative live intervals (filters dead defs/params). */
 export function xaBeX64FrLiveM(fr: unknown): unknown {
-  return nth(18n, fr);
+  return al_at(fr, 18n);
 }
 
 /** Frame accessor: numeric profiler function id from (prof-fid N), or nil when unprofiled. */
 export function xaBeX64FrProfFid(fr: unknown): unknown {
-  return nth(19n, fr);
+  return al_at(fr, 19n);
 }
 
 /** Frame accessor: rbp offset of the 8-byte RDTSC entry timestamp slot when profiling is enabled. */
 export function xaBeX64FrProfOff(fr: unknown): unknown {
-  return nth(20n, fr);
+  return al_at(fr, 20n);
 }
 
 /** Frame accessor: lowest negative rbp displacement anchoring l.alloca raw stack buffers. */
 export function xaBeX64FrAllocaBase(fr: unknown): unknown {
-  return nth(21n, fr);
+  return al_at(fr, 21n);
 }
 
 /** Frame accessor: map from l.alloca destination vreg name to byte offset from alloca-base. */
 export function xaBeX64FrAllocaMap(fr: unknown): unknown {
-  return nth(22n, fr);
+  return al_at(fr, 22n);
 }
 
+/** Frame accessor: frame byte offset immediately after the optional profiler timestamp slot. */
 export function xaBeX64FrPosAfterProf(fr: unknown): unknown {
-  return nth(23n, fr);
+  return al_at(fr, 23n);
 }
 
+/** Frame accessor: total bytes occupied by GC header and slots above the raw frame area. */
 export function xaBeX64FrTopUsed(fr: unknown): unknown {
-  return nth(24n, fr);
+  return al_at(fr, 24n);
+}
+
+/** Frame accessor: pre-resolved map from AIR vreg name directly to its concrete x86-64 operand. */
+export function xaBeX64FrXlocMap(fr: unknown): unknown {
+  return al_at(fr, 25n);
 }
 
 /** Test whether an AIR attribute list carries a truthy boolean flag (bare or (key val)). */
@@ -1127,6 +1133,68 @@ export function xaBeX64ScanFnFrame(blks: unknown, i: unknown, n: unknown, mx: un
   }
 }
 
+/** Pre-resolve every allocated vreg's concrete x86-64 operand into a single `vname -> xloc` map once per function. */
+export function xaBeX64BuildXlocMap(vregs: unknown, i: unknown, n: unknown, locMap: unknown, rmap1: unknown, tmp0: unknown, tmp1: unknown, acc: unknown): unknown {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    const vr = al_vec_ref(vregs, i);
+    const vid = xaAirRaVregId(vr);
+    const loc = locMap.get(vid);
+    if ((loc === null)) {
+      return xaBeX64BuildXlocMap(vregs, al_wrap((i + 1n)), n, locMap, rmap1, tmp0, tmp1, acc);
+    } else {
+      const vname = xaAirRaVregName(vr);
+      const xloc = (stringp(loc) ? (() => {
+  const gid = xaBeX64GprId(loc);
+  if ((gid >= 0n)) {
+    return cons(sym("gpr"), gid);
+  } else {
+    const xid = xaBeX64XmmId(loc);
+    if ((xid >= 0n)) {
+      return cons(sym("xmm"), xid);
+    } else {
+      return null;
+    }
+  }
+})() : (pairp(loc) ? (() => {
+  const tag = head(loc);
+  if (al_eq(tag, sym("gc-slot"))) {
+    return cons(sym("mem"), al_wrap((-16n - al_wrap((8n * nth(1n, loc))))));
+  } else if (al_eq(tag, sym("raw-slot"))) {
+    const off = rmap1.get(nth(1n, loc));
+    if ((off === null)) {
+      return null;
+    } else {
+      return cons((al_equal(xaAirRaVregRep(vr), "simd") ? sym("mem-simd") : sym("mem")), off);
+    }
+  } else if (al_eq(tag, sym("simd-slot"))) {
+    const off = rmap1.get(nth(1n, loc));
+    if ((off === null)) {
+      return null;
+    } else {
+      return cons(sym("mem-simd"), off);
+    }
+  } else if (al_eq(tag, sym("scratch-slot"))) {
+    return cons(sym("mem"), tmp0);
+  } else if (al_eq(tag, sym("fp-tmp"))) {
+    return cons(sym("mem-16tmp"), tmp0);
+  } else if (al_eq(tag, sym("fp-tmp2"))) {
+    return cons(sym("mem-16tmp"), tmp1);
+  } else if (al_eq(tag, sym("simd-tmp"))) {
+    return cons(sym("mem-simd"), tmp0);
+  } else if (al_eq(tag, sym("simd-tmp2"))) {
+    return cons(sym("mem-simd"), tmp1);
+  } else {
+    return null;
+  }
+})() : null));
+      const nacc = ((xloc === null) ? acc : mapPut(acc, vname, xloc));
+      return xaBeX64BuildXlocMap(vregs, al_wrap((i + 1n)), n, locMap, rmap1, tmp0, tmp1, nacc);
+    }
+  }
+}
+
 /**
  * Compute the complete x86-64 stack frame layout (counted vs uncounted vs frameless,
  * GC header/slots, 16B SIMD + 8B raw spill offsets, tmp0..tmp3, prof slot, and l.alloca area).
@@ -1197,7 +1265,8 @@ export function xaBeX64BuildFrameOpts(airFn: unknown, mfn: unknown, raRes: unkno
   const allocaBaseRbpOff = (al_truthy(hasAlloca) ? al_wrap((0n - allocaEndPos)) : 0n);
   const totalBelow = (al_truthy(framelessP) ? 0n : (al_truthy(hasAlloca) ? allocaEndPos : xaBeX64AlignUp(al_wrap((tmpBase + 64n)), 16n)));
   const rawSub = (al_truthy(framelessP) ? 0n : al_wrap((totalBelow - topUsed)));
-  return [sym("x64-frame"), effCounted, framelessP, effNgcRa, maxStage, nTot, stageStart, savedRoots, savedRawOffs, rmap1, tmp0Off, tmp1Off, tmp2Off, tmp3Off, rawSub, totalBelow, vrepM, hasSimd, liveM, profFid, profOff, allocaBaseRbpOff, allocaOffsMap, posAfterProf, topUsed];
+  const xlocMap = xaBeX64BuildXlocMap(vregs, 0n, nv, locMap, rmap1, tmp0Off, tmp1Off, new Map());
+  return [sym("x64-frame"), effCounted, framelessP, effNgcRa, maxStage, nTot, stageStart, savedRoots, savedRawOffs, rmap1, tmp0Off, tmp1Off, tmp2Off, tmp3Off, rawSub, totalBelow, vrepM, hasSimd, liveM, profFid, profOff, allocaBaseRbpOff, allocaOffsMap, posAfterProf, topUsed, xlocMap];
 }
 
 /** Build the default x86-64 frame descriptor using conservative frameless eligibility. */
@@ -1284,7 +1353,7 @@ export function xaBeX64StageArgvOff(fr: unknown, argc: unknown): unknown {
  * Prepend one x86-64 IR instruction onto the hot code accumulator in codegen state.
  */
 export function xaBeX64Emit(ins: unknown, st: unknown): unknown {
-  return [cons(ins, nth(0n, st)), nth(1n, st), nth(2n, st)];
+  return cons(cons(ins, head(st)), tail(st));
 }
 
 /** Prepend one x86-64 IR instruction onto the out-of-line cold code accumulator. */
@@ -1757,31 +1826,36 @@ export function xaBeX64LoadConstReg(op: unknown, reg: unknown, boxIntP: unknown,
   }
 }
 
-/** Look up an AIR vreg's allocated location and resolve it to a concrete x86-64 operand. */
+/** Look up an AIR vreg's pre-resolved concrete x86-64 operand in O(1), falling back to exact error diagnostics on miss. */
 export function xaBeX64VregLoc(vname: unknown, locMap: unknown, vmap: unknown, fr: unknown): unknown {
-  const vid = xaSbGetVal(vname, vmap);
-  if ((vid === null)) {
-    throw new Error(("Unknown AIR vreg: " + vname));
+  const xloc = (al_at(fr, 25n)).get(vname);
+  if ((!(xloc === null))) {
+    return xloc;
   } else {
-    const loc = xaSbGetVal(vid, locMap);
-    if ((loc === null)) {
-      throw new Error(("Unallocated AIR vreg: " + vname));
-    } else if (stringp(loc)) {
-      const gid = xaBeX64GprId(loc);
-      if ((gid >= 0n)) {
-        return cons(sym("gpr"), gid);
-      } else {
-        const xid = xaBeX64XmmId(loc);
-        if ((xid >= 0n)) {
-          return cons(sym("xmm"), xid);
-        } else {
-          throw new Error(("Unknown x64 register: " + loc));
-        }
-      }
+    const vid = xaSbGetVal(vname, vmap);
+    if ((vid === null)) {
+      throw new Error(("Unknown AIR vreg: " + vname));
     } else {
-      const rep = xaSbGetVal(vid, xaBeX64FrVrepM(fr));
-      const simdP = (al_bool((!(rep === null))) && al_equal(rep, "simd"));
-      return xaBeX64ResolveLocTyped(loc, simdP, fr);
+      const loc = xaSbGetVal(vid, locMap);
+      if ((loc === null)) {
+        throw new Error(("Unallocated AIR vreg: " + vname));
+      } else if (stringp(loc)) {
+        const gid = xaBeX64GprId(loc);
+        if ((gid >= 0n)) {
+          return cons(sym("gpr"), gid);
+        } else {
+          const xid = xaBeX64XmmId(loc);
+          if ((xid >= 0n)) {
+            return cons(sym("xmm"), xid);
+          } else {
+            throw new Error(("Unknown x64 register: " + loc));
+          }
+        }
+      } else {
+        const rep = xaSbGetVal(vid, xaBeX64FrVrepM(fr));
+        const simdP = (al_bool((!(rep === null))) && al_equal(rep, "simd"));
+        return xaBeX64ResolveLocTyped(loc, simdP, fr);
+      }
     }
   }
 }
@@ -2284,7 +2358,7 @@ export function xaBeX64BuildMir(airFn: unknown, target: unknown): unknown {
   const bmap = xaAirRaBridgeBlkMapLoop(blocks, 0n, nblks, new Map());
   const bpvids = xaAirRaBridgeBlkParamVidsLoop(blocks, 0n, nblks, vmap, null);
   const cloSelfVids = xaBeX64CollectCloSelfBlks(blocks, 0n, nblks, vmap, null);
-  const allCallerClobs = xaAppendFast(xaAirRaTgtScratch(target), xaAirRaTgtFp(target));
+  const allCallerClobs = xaAirRaTgtAllCaller(target);
   const abnEdgesM = (((nblks === 0n) || (!(al_truthy(xaAirRaBlocksHaveHandlerP(blocks, 0n, nblks))))) ? new Map() : xaAirRaBridgeCatchWl(xaAirRaQPush(0n, cons(null, null)), xaSbPut(0n, true, new Map()), blocks, bmap, xaSbPut(0n, null, new Map()), new Map()));
   const bres = xaBeX64MirBlocksLoop(blocks, 0n, nblks, bmap, bpvids, vmap, vrepM, abnEdgesM, target, allCallerClobs, cloSelfVids, null, null, null);
   return [xaAirRaMkMfn(xaAirFnName(airFn), vregs, nth(0n, bres), nth(1n, bres), nth(2n, bres), xaAirFnAttrs(airFn)), vmap, vrepM, bmap, cloSelfVids];
@@ -7809,8 +7883,8 @@ export function xaBeX64CountOpsWl(wl: unknown, m: unknown): unknown {
     const tag = xaAirVOpTag(op);
     if (al_eq(tag, sym("var"))) {
       const vn = xaAirVOpArg1(op);
-      const c = xaSbGetVal(vn, m);
-      return xaBeX64CountOpsWl(rest, xaSbPut(vn, ((c === null) ? 1n : al_wrap((c + 1n))), m));
+      const c = m.get(vn);
+      return xaBeX64CountOpsWl(rest, mapPut(m, vn, ((c === null) ? 1n : al_wrap((c + 1n)))));
     } else if (al_eq(tag, sym("blk-ref"))) {
       return xaBeX64CountOpsWl(xaRevPrepend(xaAirVOpArg2(op), rest), m);
     } else if (al_eq(tag, sym("sw-arm"))) {
@@ -9870,7 +9944,7 @@ export function xaBeX64Selftest(): unknown {
   const m4bFlIr = ((m4bIrs === null) ? null : nth(1n, m4bIrs));
   const m4bSyIr = ((m4bIrs === null) ? null : nth(2n, m4bIrs));
   const m4bOk = (al_truthy(m4bSysOk) ? ((!(m4bMod === null)) ? ((!al_truthy(xaAirErrP(m4bRes))) ? (al_truthy(xaBeX64IrHasOpP(m4bAlIr, 18n)) ? (al_truthy(xaBeX64IrHasOpP(m4bAlIr, 14n)) ? (al_truthy(head(xaBeX64CheckIrOpts(m4bAlIr, null, 0n, true))) ? ((!(al_truthy(xaBeX64IrHasOpP(m4bFlIr, 18n)))) ? (al_truthy(head(xaBeX64CheckIrOpts(m4bFlIr, null, 0n, true))) ? (al_truthy(xaBeX64IrHasOpP(m4bSyIr, 53n)) ? head(xaBeX64CheckIrOpts(m4bSyIr, null, 0n, true)) : null) : null) : null) : null) : null) : null) : null) : null) : null);
-  const shFr = [sym("x64-frame"), null, null, 0n, 0n, 0n, 0n, null, null, new Map(), -16n, -24n, -32n, -40n, 48n, 48n, new Map(), null, new Map(), null, 0n, 0n, new Map()];
+  const shFr = [sym("x64-frame"), null, null, 0n, 0n, 0n, 0n, null, null, new Map(), -16n, -24n, -32n, -40n, 48n, 48n, new Map(), null, new Map(), null, 0n, 0n, new Map(), 0n, 0n, new Map()];
   const shVm = xaSbPut("a", 0n, xaSbPut("b", 1n, new Map()));
   const shLm = xaSbPut(0n, "rcx", xaSbPut(1n, "rax", new Map()));
   const shIr = reverse(nth(0n, xaBeX64EmitShift(57n, 57n, "shl", "i64", cons(sym("gpr"), 0n), [sym("var"), "a"], [sym("var"), "b"], shLm, shVm, shFr, new Map(), [null, null, cmod0])));

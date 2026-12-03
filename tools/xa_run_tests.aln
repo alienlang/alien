@@ -1378,7 +1378,7 @@
 ;;; Section 8: Suite Construction & Command Runners (test, examples, verify, all, fuzz)
 ;;; ============================================================================
 
-;; Collect all source files checked by alien-fmt --check (excluding generated src/xa_compiler_all.aln and unrelated unformatted exp modules).
+;; Collect all source files checked by alien-fmt --check (excluding the generated src/xa_compiler_all.aln).
 (def xrt-fmt-check-files (repo-root) !fs-ro
   (let* ((src-fs (xrt-list-matching-files repo-root "src" "xa_" ".aln" "xa_compiler_all.aln"))
          (tool-fs (xrt-list-matching-files repo-root "tools" "xa_" ".aln" nil))
@@ -1386,7 +1386,8 @@
          (exp-fs (list "lib/exp/str.aln" "lib/exp/sjson.aln" "lib/exp/cli.aln"
                        "lib/exp/sh.aln" "lib/exp/bench.aln" "lib/exp/testkit.aln"
                        "lib/exp/json.aln" "lib/exp/jsonl.aln"
-                       "lib/exp/sse.aln" "lib/exp/jsonrpc.aln"))
+                       "lib/exp/sse.aln" "lib/exp/jsonrpc.aln"
+                       "lib/exp/fs_safe.aln" "lib/exp/path.aln"))
          (ex-fs (xrt-list-matching-files repo-root "examples" "" ".aln" nil))
          (bench-fs (list "bench/mini_alien.aln" "bench/workload_eval.aln"
                          "bench/f64_bench_run.aln" "bench/hmac_bench_run.aln"
@@ -1404,7 +1405,9 @@
                         "tests/run_air_m4a_selftest.aln" "tests/run_air_m4b_selftest.aln"
                         "tests/run_air_m5a_selftest.aln" "tests/run_air_m5b_selftest.aln"
                         "tests/run_exp_pkg_test.aln" "tests/run_exp_fs_safe_test.aln"
-                        "tests/exp_script_pure_test.aln" "tests/exp_script_os_test.aln")))
+                        "tests/exp_script_pure_test.aln" "tests/exp_script_os_test.aln"
+                        "tests/exp_script_raises_test.aln" "tests/exp_pkg_test.aln"
+                        "tests/exp_fs_safe_test.aln" "tests/exp_sse_jsonrpc_test.aln")))
     (append src-fs
       (append tool-fs
         (append lib-fs
@@ -1486,15 +1489,13 @@
         (vec repo need-cd "air-m5b"
              (xrt-aln-script repo "tests/run_air_m5b_selftest.aln" nil) env-m5b))
       (xrt-cmd-job "exp-pkg-test" ""
-        (xrt-aln-script repo "tests/run_exp_pkg_test.aln" nil) env-s wd nil)
+        (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "pkg")) env-s wd nil)
       (xrt-cmd-job "exp-fs-safe-test" ""
         (xrt-aln-script repo "tests/run_exp_fs_safe_test.aln" nil) env-s wd nil)
       (xrt-cmd-job "exp-script-pure-test" ""
-        (list "build/alien" "--lib-dir" "lib" "--caps" "none" "--file" "tests/exp_script_pure_test.aln" "--run" "main")
-        env-s wd nil)
+        (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "pure")) env-s wd nil)
       (xrt-cmd-job "exp-script-os-test" ""
-        (list "build/alien" "--lib-dir" "lib" "--file" "tests/exp_script_os_test.aln" "--run" "main")
-        env-s wd nil)
+        (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "os")) env-s wd nil)
       (xrt-cmd-job "alien-run --self-test" "" (list "build/alien-run" "--self-test") env-s wd nil)
       (xrt-cmd-job "alien-air-eval --self-test" "" (list "build/alien-air-eval" "--self-test") env-s wd nil)
       (xrt-cmd-job "alien-s-lowered-native-vs-vm" ""

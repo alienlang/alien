@@ -383,6 +383,36 @@
          (xa-emit (xa-emit (cdr r2) (mov-rr 6 0))
            (mov-rm 7 5 (xa-slot-off s0))))))))
 
+;; Check whether any active lexical binding in `env` lives in an unboxed XMM register (`kind 3`).
+(def xa-env-has-xmm-p (env)
+  (cond
+    ((null env) nil)
+    ((equal (car (cdr (car env))) 3) t)
+    (t (xa-env-has-xmm-p (cdr env)))))
+
+;; Test whether an expression is an unshadowed `fx*` binary or unary op with atomic operands that never clobbers `r10`.
+(def xa-cg-r10-free-e2-p (expr ctx mod)
+  (if (or (null (pairp expr)) (null (symbolp (car expr))))
+    nil
+    (let* ((hn (str (car expr)))
+           (args (cdr expr))
+           (argc (xa-list-len args)))
+      (cond
+        ((null (xa-unshadowed-builtin-p hn ctx mod)) nil)
+        ((and (equal argc 1) (equal hn "fx-"))
+         (xa-atom-in-p (car args) ctx))
+        ((and (equal argc 2)
+           (or (equal hn "fx+")
+             (equal hn "fx-")
+             (equal hn "fx*")
+             (equal hn "fxand")
+             (equal hn "fxor")
+             (equal hn "fxxor")
+             (equal hn "fxshl")
+             (equal hn "fxshr")))
+         (and (xa-atom-in-p (car args) ctx) (xa-atom-in-p (nth 1 args) ctx)))
+        (t nil)))))
+
 ;; Evaluate a two-argument pair directly into rax (0) and rsi (6) for binary ALU operations without mov-rr 0 7 trampolines.
 (def xa-cg-pair-args-alu (e1 e2 ctx mod)
   (cond
@@ -404,6 +434,19 @@
        (->> (xa-emit (cdr r2) (mov-rr 6 0))
          (xa-emit-atom-into e1 0 ctx1)
          (cons ctx1))))
+    ((and (xa-cmod-o2-p mod)
+       (null (xa-fnctx-xfcleaf ctx))
+       (null (xa-env-uses-reg-p (xa-fnctx-xfcenv ctx) 10))
+       (xa-cg-r10-free-e2-p e2 ctx mod))
+     (let* ((saved (xa-fnctx-xfcslot ctx))
+            (r1 (xa-cg-expr e1 nil ctx mod))
+            (ctx1 (xa-ctx-restore-car saved r1))
+            (m1 (xa-emit (cdr r1) (mov-rr 10 0)))
+            (r2 (xa-cg-expr e2 nil ctx1 m1))
+            (ctx2 (xa-ctx-restore-car saved r2)))
+       (cons ctx2
+         (xa-emit (xa-emit (cdr r2) (mov-rr 6 0))
+           (mov-rr 0 10)))))
     (t
      (let* ((saved (xa-fnctx-xfcslot ctx))
             (sp (xa-ctx-alloc-slot ctx))
@@ -1855,13 +1898,12 @@
           0))
       0)))
 
-;; Infer the element type returned by polymorphic `(at container idx)` (fixnum for str/slice/int-vecs, f64 for float-vecs/raw-f64 structs).
+;; Infer the element type returned by polymorphic `(at container idx)`, leaving packed i64 reads potentially boxed.
 (def xa-expr-type-at (args ctx mod)
   (let ((ct (xa-expr-type (car args) ctx mod)))
     (cond
       ((or (equal ct "str")
          (equal ct "slice")
-         (equal ct "i64-vec")
          (equal ct "i32-vec")
          (equal ct "u8-vec"))
        1)
@@ -2099,7 +2141,6 @@
     ((and (equal argc 2)
        (or (equal hname "char-code-at")
          (equal hname "byte")
-         (equal hname "i64-vec-ref")
          (equal hname "i32-vec-ref")
          (equal hname "u8-vec-ref")))
      t)
@@ -2823,38 +2864,57 @@
                                (cons (cons bn (list 0 0 0)) env)
                                (cons (cons bn 0) fix)))))))
 
+;; Find `(first-free . first-non8)` unused candidate scratch registers in one scan so call-free analysis runs at most once.
+(def xa-pick-free-scratch-pair (cands env first-free)
+  (if (null cands)
+    (cons first-free nil)
+    (let ((r (car cands)))
+      (if (null (xa-env-uses-reg-p env r))
+        (let ((ff (if (null first-free) r first-free)))
+          (if (not (equal r 8))
+            (cons ff r)
+            (xa-pick-free-scratch-pair (cdr cands) env ff)))
+        (xa-pick-free-scratch-pair (cdr cands) env first-free)))))
+
+;; Run call-free analysis once for a `let` binding's remaining scope, returning `nil`, `'dyn-cca`, or `'safe`.
+(def xa-cg-let-scratch-res (vname isfix sreg acc rembnds body outerctx tailo2 mod)
+  (let ((boxed (xa-fnctx-xfcboxed outerctx)))
+    (if (or (not (null (xa-avl-get vname boxed)))
+          (xa-acc-any-boxed-p acc boxed)
+          (xa-bnds-any-boxed-p rembnds boxed))
+      nil
+      (let* ((wl1 (xa-o2-cf2-push-nontail (xa-bnds-rhss rembnds nil) outerctx nil))
+             (p1 (xa-env-add-acc-sibs (reverse acc) (xa-fnctx-xfcenv outerctx) (xa-fnctx-xfcfix outerctx)))
+             (nenv1 (cons (cons vname (list 0 sreg 0)) (car p1)))
+             (nfix1 (cons (cons vname isfix) (cdr p1)))
+             (p2 (xa-env-add-bnd-sibs rembnds nenv1 nfix1))
+             (chkctx (xa-ctx-with-fix (xa-ctx-with-env outerctx (car p2)) (cdr p2)))
+             (wl2 (xa-o2-cf2-push-seq body chkctx tailo2 wl1))
+             (selffn (if (and tailo2 (> (len (xa-fnctx-xfcbodylbl outerctx)) 0)) (xa-fnctx-xfcfn outerctx) "")))
+        (xa-o2-cf-ext-loop wl2 selffn t mod 'safe)))))
+
 ;; Prove it is safe to home a `let` variable in a caller-saved scratch register (`r8`/`r9`/`r11`) across remaining RHSs and body.
 (def xa-cg-let-scratch-ok-p (vname isfix sreg acc rembnds body outerctx tailo2 mod)
   (if (null sreg)
     nil
-    (let ((boxed (xa-fnctx-xfcboxed outerctx)))
-      (if (or (not (null (xa-avl-get vname boxed)))
-            (xa-acc-any-boxed-p acc boxed)
-            (xa-bnds-any-boxed-p rembnds boxed))
-        nil
-        (let* ((wl1 (xa-o2-cf2-push-nontail (xa-bnds-rhss rembnds nil) outerctx nil))
-               (p1 (xa-env-add-acc-sibs (reverse acc) (xa-fnctx-xfcenv outerctx) (xa-fnctx-xfcfix outerctx)))
-               (nenv1 (cons (cons vname (list 0 sreg 0)) (car p1)))
-               (nfix1 (cons (cons vname isfix) (cdr p1)))
-               (p2 (xa-env-add-bnd-sibs rembnds nenv1 nfix1))
-               (chkctx (xa-ctx-with-fix (xa-ctx-with-env outerctx (car p2)) (cdr p2)))
-               (wl2 (xa-o2-cf2-push-seq body chkctx tailo2 wl1))
-               (selffn (if (and tailo2 (> (len (xa-fnctx-xfcbodylbl outerctx)) 0)) (xa-fnctx-xfcfn outerctx) ""))
-               (res (xa-o2-cf-ext-loop wl2 selffn t mod 'safe)))
-          (cond
-            ((null res) nil)
-            ((and (equal sreg 8) (equal res 'dyn-cca)) nil)
-            (t t)))))))
+    (let ((res (xa-cg-let-scratch-res vname isfix sreg acc rembnds body outerctx tailo2 mod)))
+      (cond
+        ((null res) nil)
+        ((and (equal sreg 8) (equal res 'dyn-cca)) nil)
+        (t t)))))
 
 ;; Choose the first free caller-saved scratch register proven safe for a `let` binding across the remaining scope.
 (def xa-cg-let-pick-scratch (cands vname isfix acc rembnds body outerctx tailo2 mod)
-  (if (null cands)
-    nil
-    (let ((r (car cands)))
-      (if (and (null (xa-env-uses-reg-p (xa-fnctx-xfcenv outerctx) r))
-               (xa-cg-let-scratch-ok-p vname isfix r acc rembnds body outerctx tailo2 mod))
-        r
-        (xa-cg-let-pick-scratch (cdr cands) vname isfix acc rembnds body outerctx tailo2 mod)))))
+  (let* ((fp (xa-pick-free-scratch-pair cands (xa-fnctx-xfcenv outerctx) nil))
+         (ff (car fp))
+         (fn8 (cdr fp)))
+    (if (null ff)
+      nil
+      (let ((res (xa-cg-let-scratch-res vname isfix ff acc rembnds body outerctx tailo2 mod)))
+        (cond
+          ((null res) nil)
+          ((equal res 'dyn-cca) fn8)
+          (t ff))))))
 
 ;; Evaluate parallel `let` binding RHSs into callee-saved regs, reclaimed tail regs, call-free scratch regs, or stack spill slots.
 (def xa-cg-let-eval (bnds outerctx ctx mod acc tailo2 allowscr body)
@@ -3015,37 +3075,145 @@
          (ctx3 (let ((__rec (car rb))) (xa-fnctx-upd __rec :env savedenv :slot savedslot :freeregs savedregs :fix savedfix))))
     (cons ctx3 (cdr rb))))
 
-;; Prove a `let*` binding can safely live in a caller-saved scratch register across subsequent bindings and body.
+;; Check whether any active (unshadowed) binding in `env` currently occupying register `r` is referenced in `remexprs`.
+(def xa-o2-reg-live-in-env-p (env r remexprs seen)
+  (if (null env)
+    nil
+    (let* ((ent (car env))
+           (nm (car ent))
+           (loc (cdr ent)))
+      (cond
+        ((equal nm "")
+         (if (and (equal (car loc) 0) (equal (nth 1 loc) r))
+           t
+           (xa-o2-reg-live-in-env-p (cdr env) r remexprs seen)))
+        ((not (null (xa-avl-get nm seen)))
+         (xa-o2-reg-live-in-env-p (cdr env) r remexprs seen))
+        (t
+         (let ((nseen (xa-avl-put nm t seen)))
+           (if (and (equal (car loc) 0) (equal (nth 1 loc) r) (xa-exprs-use-var-p remexprs nm))
+             t
+             (xa-o2-reg-live-in-env-p (cdr env) r remexprs nseen))))))))
+
+;; Report whether scratch register `r` is unused in `savedenv` and holds no live binding in `remexprs`.
+(def xa-o2-scratch-reg-free-p (r ctx savedenv remexprs)
+  (cond
+    ((null (xa-env-uses-reg-p (xa-fnctx-xfcenv ctx) r)) t)
+    ((xa-env-uses-reg-p savedenv r) nil)
+    (t (null (xa-o2-reg-live-in-env-p (xa-fnctx-xfcenv ctx) r remexprs nil)))))
+
+;; Find `(first-free . first-non8)` available scratch registers (including dead intra-`let*` regs) in one scan.
+(def xa-pick-free-scratch-pair-dead (cands ctx savedenv remexprs first-free)
+  (if (null cands)
+    (cons first-free nil)
+    (let ((r (car cands)))
+      (if (xa-o2-scratch-reg-free-p r ctx savedenv remexprs)
+        (let ((ff (if (null first-free) r first-free)))
+          (if (not (equal r 8))
+            (cons ff r)
+            (xa-pick-free-scratch-pair-dead (cdr cands) ctx savedenv remexprs ff)))
+        (xa-pick-free-scratch-pair-dead (cdr cands) ctx savedenv remexprs first-free)))))
+
+;; Check whether a `let*` binding `vname` remains unshadowed through `rembnds` and is referenced in `body`.
+(def xa-cg-letstar-live-to-body-p (vname rembnds body)
+  (cond
+    ((null rembnds) (xa-exprs-use-var-p body vname))
+    ((and (pairp (car rembnds)) (symbolp (car (car rembnds))) (equal (str (car (car rembnds))) vname))
+     nil)
+    (t (xa-cg-letstar-live-to-body-p vname (cdr rembnds) body))))
+
+;; Extract the shortest prefix of `rembnds` (stopping before any shadow of `vname`) containing all references to `vname`.
+(def xa-cg-letstar-live-prefix-loop (vname rembnds cur best)
+  (if (null rembnds)
+    (reverse best)
+    (let ((b (car rembnds)))
+      (if (or (null (pairp b)) (null (symbolp (car b))) (null (pairp (cdr b))))
+        (reverse best)
+        (let* ((ncur (cons b cur))
+               (nbest (if (xa-exprs-use-var-p (list (nth 1 b)) vname) ncur best)))
+          (if (equal (str (car b)) vname)
+            (reverse nbest)
+            (xa-cg-letstar-live-prefix-loop vname (cdr rembnds) ncur nbest)))))))
+
+;; Recognize a terminal unshadowed 3-arg container-update builtin (`put`/`*-vec-set`/`map-put`) with atomic args so `sreg` is read into `rdi/rsi/rdx` before any call.
+(def xa-cg-atomic-call-rhs-p (rhs ctx mod)
+  (if (or (null (pairp rhs)) (null (symbolp (car rhs))))
+    nil
+    (let ((hn (str (car rhs)))
+          (args (cdr rhs)))
+      (and (equal (xa-list-len args) 3)
+        (or (equal hn "put")
+          (equal hn "i64-vec-set")
+          (equal hn "vec-set")
+          (equal hn "f64-vec-set")
+          (equal hn "f32-vec-set")
+          (equal hn "i32-vec-set")
+          (equal hn "u8-vec-set")
+          (equal hn "map-put"))
+        (xa-unshadowed-builtin-p hn ctx mod)
+        (xa-all-atoms-in-p args ctx)))))
+
+;; Split a non-empty list into `(init . last)` via tail-recursive accumulation.
+(def xa-list-init-last (xs acc)
+  (if (null (cdr xs))
+    (cons (reverse acc) (car xs))
+    (xa-list-init-last (cdr xs) (cons (car xs) acc))))
+
+;; Run call-free analysis once over a `let*` binding's live range (full scope or live prefix), returning `nil`, `'dyn-cca`, or `'safe`.
+(def xa-cg-letstar-scratch-res (vname isfix sreg rembnds body ctx tailo2 mod)
+  (let ((boxed (xa-fnctx-xfcboxed ctx)))
+    (if (or (not (null (xa-avl-get vname boxed)))
+            (xa-bnds-any-boxed-p rembnds boxed))
+      nil
+      (let* ((nenv (cons (cons vname (list 0 sreg 0)) (xa-fnctx-xfcenv ctx)))
+             (nfix (cons (cons vname isfix) (xa-fnctx-xfcfix ctx)))
+             (chkctx (xa-ctx-with-fix (xa-ctx-with-env ctx nenv) nfix))
+             (to-body (xa-cg-letstar-live-to-body-p vname rembnds body)))
+        (if to-body
+          (let* ((wexpr (list 'let* rembnds (cons 'progn body)))
+                 (selffn (if (and tailo2 (> (len (xa-fnctx-xfcbodylbl ctx)) 0)) (xa-fnctx-xfcfn ctx) "")))
+            (xa-o2-cf-ext-loop (list (list wexpr chkctx tailo2)) selffn t mod 'safe))
+          (let ((pref (xa-cg-letstar-live-prefix-loop vname rembnds nil nil)))
+            (if (null pref)
+              'safe
+              (let* ((il (xa-list-init-last pref nil))
+                     (initb (car il))
+                     (lastb (cdr il))
+                     (step (xa-o2-cf2-letstar-step initb chkctx mod nil))
+                     (lastctx (if (null step) nil (car step)))
+                     (chk-pref (if (and (not (null lastctx))
+                                        (xa-cg-atomic-call-rhs-p (nth 1 lastb) lastctx mod))
+                                 initb
+                                 pref)))
+                (if (null chk-pref)
+                  'safe
+                  (xa-o2-cf-ext-loop (list (list (list 'let* chk-pref 0) chkctx nil)) "" t mod 'safe))))))))))
+
+;; Prove a `let*` binding can safely live in a caller-saved scratch register across its live range (or full remaining scope).
 (def xa-cg-letstar-scratch-ok-p (vname isfix sreg rembnds body ctx tailo2 mod)
   (if (null sreg)
     nil
-    (let ((boxed (xa-fnctx-xfcboxed ctx)))
-      (if (or (not (null (xa-avl-get vname boxed)))
-              (xa-bnds-any-boxed-p rembnds boxed))
-        nil
-        (let* ((nenv (cons (cons vname (list 0 sreg 0)) (xa-fnctx-xfcenv ctx)))
-               (nfix (cons (cons vname isfix) (xa-fnctx-xfcfix ctx)))
-               (chkctx (xa-ctx-with-fix (xa-ctx-with-env ctx nenv) nfix))
-               (wexpr (list 'let* rembnds (cons 'progn body)))
-               (selffn (if (and tailo2 (> (len (xa-fnctx-xfcbodylbl ctx)) 0)) (xa-fnctx-xfcfn ctx) ""))
-               (res (xa-o2-cf-ext-loop (list (list wexpr chkctx tailo2)) selffn t mod 'safe)))
-          (cond
-            ((null res) nil)
-            ((and (equal sreg 8) (equal res 'dyn-cca)) nil)
-            (t t)))))))
+    (let ((res (xa-cg-letstar-scratch-res vname isfix sreg rembnds body ctx tailo2 mod)))
+      (cond
+        ((null res) nil)
+        ((and (equal sreg 8) (equal res 'dyn-cca)) nil)
+        (t t)))))
 
-;; Select the first unused caller-saved scratch register proven call-free for a `let*` binding's remaining scope.
-(def xa-cg-letstar-pick-scratch (cands vname isfix rembnds body ctx tailo2 mod)
-  (if (null cands)
-    nil
-    (let ((r (car cands)))
-      (if (and (null (xa-env-uses-reg-p (xa-fnctx-xfcenv ctx) r))
-               (xa-cg-letstar-scratch-ok-p vname isfix r rembnds body ctx tailo2 mod))
-        r
-        (xa-cg-letstar-pick-scratch (cdr cands) vname isfix rembnds body ctx tailo2 mod)))))
+;; Select the first available caller-saved scratch register (including dead intra-`let*` scratch regs) proven call-free over `vname`'s live range.
+(def xa-cg-letstar-pick-scratch (cands vname isfix rembnds body ctx savedenv remexprs tailo2 mod)
+  (let* ((fp (xa-pick-free-scratch-pair-dead cands ctx savedenv remexprs nil))
+         (ff (car fp))
+         (fn8 (cdr fp)))
+    (if (null ff)
+      nil
+      (let ((res (xa-cg-letstar-scratch-res vname isfix ff rembnds body ctx tailo2 mod)))
+        (cond
+          ((null res) nil)
+          ((equal res 'dyn-cca) fn8)
+          (t ff))))))
 
 ;; Sequentially evaluate and bind `let*` bindings into free regs, reclaimed regs, scratch regs, or stack slots with BCE facts.
-(def xa-cg-letstar-loop (bnds tailo2 allowscr body ctx mod)
+(def xa-cg-letstar-loop (bnds tailo2 allowscr body savedenv ctx mod)
   (if (null bnds)
     (cons ctx mod)
     (let* ((b (car bnds))
@@ -3056,18 +3224,21 @@
            (ismut (null (null (xa-avl-get vname (xa-fnctx-xfcmut ctx))))))
       (cond
         ((and (null (null fregs)) (null isbox) (null ismut))
-         (xa-cg-letstar-reg vname rhs (car fregs) (cdr fregs) (cdr bnds) tailo2 allowscr body ctx mod))
+         (xa-cg-letstar-reg vname rhs (car fregs) (cdr fregs) (cdr bnds) tailo2 allowscr body savedenv ctx mod))
         ((and tailo2 (null isbox) (null ismut))
-         (xa-cg-letstar-reclaim vname rhs (cdr bnds) allowscr body ctx mod))
+         (xa-cg-letstar-reclaim vname rhs (cdr bnds) allowscr body savedenv ctx mod))
         (t
          (let* ((iscapt (null (null (xa-avl-get vname (xa-fnctx-xfccapt ctx)))))
                 (isfix (xa-fix-flag isbox ismut rhs ctx mod))
+                (remexprs (if (and allowscr (null isbox) (null ismut) (null iscapt))
+                            (cons rhs (xa-append-fast (xa-bnds-rhss (cdr bnds) nil) body))
+                            nil))
                 (sreg
                   (if (and allowscr (null isbox) (null ismut) (null iscapt))
-                    (xa-cg-letstar-pick-scratch (list 8 9 11) vname isfix (cdr bnds) body ctx tailo2 mod)
+                    (xa-cg-letstar-pick-scratch (list 8 9 11) vname isfix (cdr bnds) body ctx savedenv remexprs tailo2 mod)
                     nil)))
            (if (null (null sreg))
-             (xa-cg-letstar-scratch vname rhs isfix sreg (cdr bnds) tailo2 allowscr body ctx mod)
+             (xa-cg-letstar-scratch vname rhs isfix sreg (cdr bnds) tailo2 allowscr body savedenv ctx mod)
              (let* ((sp (xa-ctx-alloc-slot ctx))
                     (sl (car sp))
                     (ctx1 (cdr sp))
@@ -3080,10 +3251,10 @@
                     (nfix0 (cons (cons vname isfix) (xa-fnctx-xfcfix ctx2)))
                     (nfix (xa-bce-add-bnd vname loc rhs ctx nenv nfix0 mod2))
                     (ctx3 (xa-fnctx-upd ctx2 :env nenv :fix nfix)))
-               (xa-cg-letstar-loop (cdr bnds) tailo2 allowscr body ctx3 mod3)))))))))
+               (xa-cg-letstar-loop (cdr bnds) tailo2 allowscr body savedenv ctx3 mod3)))))))))
 
 ;; Evaluate a `let*` binding into a caller-saved scratch register and install it immediately into the lexical environment.
-(def xa-cg-letstar-scratch (vname rhs isfix sreg rembnds tailo2 allowscr body ctx mod)
+(def xa-cg-letstar-scratch (vname rhs isfix sreg rembnds tailo2 allowscr body savedenv ctx mod)
   (let* ((saved (xa-fnctx-xfcslot ctx))
          (ev
            (if (xa-atom-p rhs)
@@ -3097,10 +3268,10 @@
          (nfix0 (cons (cons vname isfix) (xa-fnctx-xfcfix ctx1)))
          (nfix (xa-bce-add-bnd vname loc rhs ctx nenv nfix0 (cdr ev)))
          (ctx2 (xa-ctx-with-fix (xa-ctx-with-env ctx1 nenv) nfix)))
-    (xa-cg-letstar-loop rembnds tailo2 allowscr body ctx2 (cdr ev))))
+    (xa-cg-letstar-loop rembnds tailo2 allowscr body savedenv ctx2 (cdr ev))))
 
 ;; Evaluate a tail-position `-O2` `let*` binding and place it in a reclaimed dead register, scratch register, or stack slot.
-(def xa-cg-letstar-reclaim (vname rhs rembnds allowscr body ctx mod)
+(def xa-cg-letstar-reclaim (vname rhs rembnds allowscr body savedenv ctx mod)
   (let* ((isfix (xa-fix-flag nil nil rhs ctx mod))
          (saved (xa-fnctx-xfcslot ctx))
          (ev
@@ -3120,10 +3291,10 @@
              (nfix0 (cons (cons vname isfix) (xa-fnctx-xfcfix ctx1)))
              (nfix (xa-bce-add-bnd vname loc rhs ctx nenv nfix0 mod2))
              (ctx2 (xa-fnctx-upd ctx1 :env nenv :freeregs (cdr nfregs) :fix nfix)))
-        (xa-cg-letstar-loop rembnds t allowscr body ctx2 mod2))
+        (xa-cg-letstar-loop rembnds t allowscr body savedenv ctx2 mod2))
       (let* ((iscapt (null (null (xa-avl-get vname (xa-fnctx-xfccapt ctx1)))))
              (sreg (if (and allowscr (null iscapt))
-                     (xa-cg-letstar-pick-scratch (list 8 9 11) vname isfix rembnds body ctx1 t mod1)
+                     (xa-cg-letstar-pick-scratch (list 8 9 11) vname isfix rembnds body ctx1 savedenv remexprs t mod1)
                      nil)))
         (if (null (null sreg))
           (let* ((mod2 (xa-emit mod1 (mov-rr sreg 0)))
@@ -3132,7 +3303,7 @@
                  (nfix0 (cons (cons vname isfix) (xa-fnctx-xfcfix ctx1)))
                  (nfix (xa-bce-add-bnd vname loc rhs ctx nenv nfix0 mod2))
                  (ctx2 (xa-ctx-with-fix (xa-ctx-with-env ctx1 nenv) nfix)))
-            (xa-cg-letstar-loop rembnds t allowscr body ctx2 mod2))
+            (xa-cg-letstar-loop rembnds t allowscr body savedenv ctx2 mod2))
           (let* ((sp (xa-ctx-alloc-slot ctx1))
                  (sl (car sp))
                  (ctx2 (cdr sp))
@@ -3142,12 +3313,12 @@
                  (nfix0 (cons (cons vname isfix) (xa-fnctx-xfcfix ctx2)))
                  (nfix (xa-bce-add-bnd vname loc rhs ctx nenv nfix0 mod2))
                  (ctx3 (xa-fnctx-upd ctx2 :env nenv :freeregs nil :fix nfix)))
-            (xa-cg-letstar-loop rembnds t allowscr body ctx3 mod2)))))))
+            (xa-cg-letstar-loop rembnds t allowscr body savedenv ctx3 mod2)))))))
 
 ;; Evaluate a `let*` binding into a free callee-saved register, using the atomic fast path when possible.
-(def xa-cg-letstar-reg (vname rhs reg remregs rembnds tailo2 allowscr body ctx mod)
+(def xa-cg-letstar-reg (vname rhs reg remregs rembnds tailo2 allowscr body savedenv ctx mod)
   (if (xa-atom-p rhs)
-    (xa-cg-letstar-reg-atom vname rhs reg remregs rembnds tailo2 allowscr body ctx mod)
+    (xa-cg-letstar-reg-atom vname rhs reg remregs rembnds tailo2 allowscr body savedenv ctx mod)
     (let* ((isfix (xa-fix-flag nil nil rhs ctx mod))
            (saved (xa-fnctx-xfcslot ctx))
            (rr (xa-cg-expr rhs nil ctx mod))
@@ -3158,10 +3329,10 @@
            (nfix0 (cons (cons vname isfix) (xa-fnctx-xfcfix ctx1)))
            (nfix (xa-bce-add-bnd vname loc rhs ctx nenv nfix0 mod2))
            (ctx2 (xa-fnctx-upd ctx1 :env nenv :freeregs remregs :fix nfix)))
-      (xa-cg-letstar-loop rembnds tailo2 allowscr body ctx2 mod2))))
+      (xa-cg-letstar-loop rembnds tailo2 allowscr body savedenv ctx2 mod2))))
 
 ;; Fast path loading an atomic `let*` RHS directly into a callee-saved register and recording its BCE/type facts.
-(def xa-cg-letstar-reg-atom (vname rhs reg remregs rembnds tailo2 allowscr body ctx mod)
+(def xa-cg-letstar-reg-atom (vname rhs reg remregs rembnds tailo2 allowscr body savedenv ctx mod)
   (let* ((isfix (xa-fix-flag nil nil rhs ctx mod))
          (mod2 (xa-emit-atom-into rhs reg ctx mod))
          (loc (list 0 reg 0))
@@ -3169,7 +3340,7 @@
          (nfix0 (cons (cons vname isfix) (xa-fnctx-xfcfix ctx)))
          (nfix (xa-bce-add-bnd vname loc rhs ctx nenv nfix0 mod2))
          (ctx2 (xa-fnctx-upd ctx :env nenv :freeregs remregs :fix nfix)))
-    (xa-cg-letstar-loop rembnds tailo2 allowscr body ctx2 mod2)))
+    (xa-cg-letstar-loop rembnds tailo2 allowscr body savedenv ctx2 mod2)))
 
 ;; Compile `(let* ((v e) ...) body ...)` with sequential scoping, `-O2` register reclamation, and scope restoration on exit.
 (def xa-cg-letstar (args intail ctx mod)
@@ -3189,7 +3360,7 @@
              (not (equal intail 2))))
          (initregs (if tailo2 (xa-o2-reclaim-tail-regs savedenv savedregs (xa-append-fast (xa-bnds-rhss bnds nil) body)) savedregs))
          (ctx0 (if tailo2 (xa-ctx-with-freeregs ctx initregs) ctx))
-         (bd (xa-cg-letstar-loop bnds tailo2 allowscr body ctx0 mod))
+         (bd (xa-cg-letstar-loop bnds tailo2 allowscr body savedenv ctx0 mod))
          (ctx1 (car bd))
          (mod1 (cdr bd))
          (rb (xa-cg-seq body intail ctx1 mod1))
@@ -5493,20 +5664,12 @@
     ((stringp e2) (xa-cg-branch-eq-cstr e1 e2 wanttrue lbl ctx mod))
     ((stringp e1) (xa-cg-branch-eq-cstr e2 e1 wanttrue lbl ctx mod))
     (t
-     (let* ((pr (xa-cg-pair-args e1 e2 ctx mod))
-            (ctx1 (car pr))
-            (m0 (cdr pr)))
-       (if wanttrue
-         (xa-cg-branch-equal-true-to lbl ctx1 m0)
-         (let* ((lp (xa-cmod-label ".Lk" m0))
-                (lok (car lp)))
-           (cons ctx1
-             (xa-emit (xa-emit (cdr lp) (cmp-rr 7 6))
-               (jcc "e" lok)
-               (call "rt_equal_bool")
-               (cmp-ri 0 0)
-               (jcc "e" lbl)
-               (label lok)))))))))
+     (let ((pr (xa-cg-pair-args e1 e2 ctx mod)))
+       (cons (car pr)
+         (xa-emit (cdr pr)
+           (call "rt_equal_bool")
+           (cmp-ri 0 0)
+           (jcc (xa-pick-cc "ne" wanttrue) lbl)))))))
 
 ;; Emit an inline empty-string equality branch checking string low tag (2) and zero byte length without calling `rt_equal_bool`.
 (def xa-cg-branch-eq-str0 (expr wanttrue lbl ctx mod)
@@ -5589,16 +5752,6 @@
         (cmp-ri 0 0)
         (jcc "ne" lbl)
         (label lfail)))))
-
-;; Emit the jump-on-true general `(equal a b)` branch with pointer-equality fast path before `rt_equal_bool`.
-(def xa-cg-branch-equal-true-to (lbl ctx mod)
-  (cons ctx
-    (xa-emit mod
-      (cmp-rr 7 6)
-      (jcc "e" lbl)
-      (call "rt_equal_bool")
-      (cmp-ri 0 0)
-      (jcc "ne" lbl))))
 
 ;; Emit a completely inline equality branch against a 1-byte string literal (checking string tag, len == 1, and byte 0).
 (def xa-cg-branch-eq-ch1 (expr chcode wanttrue lbl ctx mod)
@@ -6169,6 +6322,13 @@
        (if (xa-cmod-o2-p mod)
          (xa-cg-inline-bytes-skip-ws-over args intail ctx mod)
          (xa-cg-fixed2 "rt_b_bytes_skip_ws" args intail ctx mod)))
+      ((and (equal argc 3) (equal hname "bytes-find-byte"))
+       (if (and (null (xa-env-has-xmm-p (xa-fnctx-xfcenv ctx)))
+             (equal (xa-expr-type (car args) ctx mod) "str")
+             (xa-expr-fixnum-p (nth 1 args) ctx mod)
+             (xa-expr-fixnum-p (nth 2 args) ctx mod))
+         (xa-cg-fixed3 "rt_b_bytes_find_byte_raw" args intail ctx mod)
+         (xa-cg-fixed3 "rt_b_bytes_find_byte" args intail ctx mod)))
       ((and (equal argc 1) (equal hname "reverse"))
        (if (and (xa-cmod-o2-p mod)
              (symbolp (car args))
@@ -6378,7 +6538,7 @@
             (xa-cmod-emit-cold (list 7 ldone))
             (xa-finish-tail intail ctx1)))))))
 
-;; Emit inline `i64-vec-ref` indexed load with optional BCE bounds-check elision and cold-path fallback.
+;; Emits a checked packed i64 load, boxing it on fixnum overflow and eliding bounds checks when proven.
 (def xa-cg-inline-i64vecref-over (args intail ctx mod)
   (let* ((vexpr (car args))
          (iexpr (nth 1 args))
@@ -6387,19 +6547,19 @@
          (ifix (xa-expr-fixnum-p iexpr ctx mod))
          (inb (xa-bce-inbounds-p vexpr iexpr ctx mod))
          (pr (xa-cg-pair-args vexpr iexpr ctx mod))
-         (ctx1 (car pr)))
+         (ctx1 (car pr))
+         (lp (xa-cmod-label ".Ld" (cdr pr)))
+         (ldone (car lp)))
     (if (and isi64v ifix inb)
       (cons ctx1
-        (xa-emit (xa-emit (cdr pr) (lea-rm 2 7 11))
+        (xa-emit (xa-emit (cdr lp) (lea-rm 2 7 11))
           (add-rr 2 6)
           (mov-rm 0 2 0)
-          (shl-ri 0 3)
+          (xa-cg-raw-i64-box-rax ldone)
           (xa-finish-tail intail ctx1)))
-      (let* ((lp1 (xa-cmod-label ".Ls" (cdr pr)))
+      (let* ((lp1 (xa-cmod-label ".Ls" (cdr lp)))
              (lslow (car lp1))
-             (lp2 (xa-cmod-label ".Ld" (cdr lp1)))
-             (ldone (car lp2))
-             (m7 (xa-cg-i64vec-tag5-chk isi64v 7 lslow (cdr lp2)))
+             (m7 (xa-cg-i64vec-tag5-chk isi64v 7 lslow (cdr lp1)))
              (m8 (xa-cg-vecref-idx-tag ifix lslow m7)))
         (cons ctx1
           (xa-emit (if inb
@@ -6412,8 +6572,7 @@
             (lea-rm 2 7 11)
             (add-rr 2 6)
             (mov-rm 0 2 0)
-            (shl-ri 0 3)
-            (label ldone)
+            (xa-cg-raw-i64-box-rax ldone)
             (xa-cmod-emit-cold (list 0 lslow))
             (xa-cmod-emit-cold (list 9 "rt_b_i64_vec_ref"))
             (xa-cmod-emit-cold (list 7 ldone))
@@ -7059,39 +7218,117 @@
          (m1 (xa-emit (cdr pr) (call flbl))))
     (cons (car pr) (xa-finish-tail intail (car pr) m1))))
 
-;; Emit a 3-argument runtime helper call (`rdi`, `rsi`, `rdx`), spilling the first two only when the third is non-atomic.
+;; Check whether an atomic expression is pure, non-mutable, and guaranteed not to trap as an unbound global.
+(def xa-cg-atom-pure-local-p (expr ctx)
+  (cond
+    ((or (null expr) (numberp expr) (stringp expr)) t)
+    ((symbolp expr)
+     (let ((sname (str expr)))
+       (and (null (null (xa-lex-lookup sname (xa-fnctx-xfcenv ctx))))
+         (null (xa-avl-get sname (xa-fnctx-xfcmut ctx)))
+         (null (xa-avl-get sname (xa-fnctx-xfcboxed ctx))))))
+    ((and (pairp expr) (symbolp (car expr)) (equal (str (car expr)) "quote")) t)
+    (t nil)))
+
+;; Evaluate 3 arguments into `rdi` (7), `rsi` (6), `rdx` (2), avoiding stack spills when `a3` or both `(a1, a2)` are pure atoms.
+(def xa-cg-load3-args (a1 a2 a3 ctx mod)
+  (cond
+    ((xa-atom-in-p a3 ctx)
+     (let* ((pr (xa-cg-pair-args a1 a2 ctx mod))
+            (m1 (xa-emit-atom-into a3 2 (car pr) (cdr pr))))
+       (cons (car pr) m1)))
+    ((and (xa-atom-in-p a1 ctx)
+       (xa-cg-atom-pure-local-p a1 ctx)
+       (xa-atom-in-p a2 ctx)
+       (xa-cg-atom-pure-local-p a2 ctx))
+     (let* ((saved (xa-fnctx-xfcslot ctx))
+            (r3 (xa-cg-expr a3 nil ctx mod))
+            (ctx1 (xa-ctx-restore-car saved r3)))
+       (->> (xa-emit (cdr r3) (mov-rr 2 0))
+         (xa-emit-atom-into a1 7 ctx1)
+         (xa-emit-atom-into a2 6 ctx1)
+         (cons ctx1))))
+    (t
+     (let* ((saved (xa-fnctx-xfcslot ctx))
+            (sp (xa-ctx-alloc-slots 2 ctx))
+            (s0 (car sp))
+            (s1 (+ s0 1))
+            (ctx1 (cdr sp))
+            (r1 (xa-cg-expr a1 nil ctx1 mod))
+            (ctx2 (xa-ctx-restore-car (xa-fnctx-xfcslot ctx1) r1))
+            (m1 (xa-emit (cdr r1) (mov-mr 5 (xa-slot-off s0) 0)))
+            (r2 (xa-cg-expr a2 nil ctx2 m1))
+            (ctx3 (xa-ctx-restore-car (xa-fnctx-xfcslot ctx1) r2))
+            (m2 (xa-emit (cdr r2) (mov-mr 5 (xa-slot-off s1) 0)))
+            (r3 (xa-cg-expr a3 nil ctx3 m2))
+            (ctx4 (xa-ctx-restore-car saved r3)))
+       (cons ctx4
+         (xa-emit (xa-emit (cdr r3) (mov-rr 2 0))
+           (mov-rm 7 5 (xa-slot-off s0))
+           (mov-rm 6 5 (xa-slot-off s1))))))))
+
+;; Emit an `-O2` inline nursery fast path for FBIP `i64-vec-set` / `put`, falling back to cold `rt_fbip_i64_vec_set` when tenured/OOB/negative.
+(def xa-cg-inline-fbip-i64vecset (a1 a2 a3 intail ctx mod)
+  (let* ((isi64v (equal (xa-expr-type a1 ctx mod) "i64-vec"))
+         (ifix (xa-expr-fixnum-p a2 ctx mod))
+         (vfix (xa-expr-fixnum-p a3 ctx mod))
+         (inb (xa-bce-inbounds-p a1 a2 ctx mod))
+         (pr (xa-cg-load3-args a1 a2 a3 ctx mod))
+         (ctx1 (car pr))
+         (lp1 (xa-cmod-label ".Ls" (cdr pr)))
+         (lslow (car lp1))
+         (lp2 (xa-cmod-label ".Ld" (cdr lp1)))
+         (ldone (car lp2))
+         (m1 (xa-cg-i64vec-tag5-chk isi64v 7 lslow (cdr lp2)))
+         (m2 (if ifix m1 (xa-emit m1 (test-ri 6 7) (jcc "ne" lslow))))
+         (m3 (if vfix m2 (xa-emit m2 (test-ri 2 7) (jcc "ne" lslow))))
+         (m4 (xa-emit m3
+               (mov-rgs 10 320)
+               (cmp-ri 10 2)
+               (jcc "e" lslow)
+               (mov-rgs 10 16)
+               (mov-rgs 11 65488)
+               (cmp-rr 10 11)
+               (cmovcc "b" 10 11)
+               (lea-rm 11 7 -5)
+               (cmp-rr 11 10)
+               (jcc "b" lslow)
+               (mov-rgs 10 24)
+               (cmp-rr 11 10)
+               (jcc "ae" lslow)))
+         (m5 (if inb
+               m4
+               (xa-emit m4
+                 (mov-rm 1 7 3)
+                 (shl-ri 1 3)
+                 (cmp-rr 6 1)
+                 (jcc "ae" lslow)))))
+    (cons ctx1
+      (xa-emit m5
+        (lea-rm 1 7 11)
+        (add-rr 1 6)
+        (mov-rr 0 2)
+        (sar-ri 0 3)
+        (mov-mr 1 0 0)
+        (mov-rr 0 7)
+        (label ldone)
+        (xa-cmod-emit-cold (list 0 lslow))
+        (xa-cmod-emit-cold (list 9 "rt_fbip_i64_vec_set"))
+        (xa-cmod-emit-cold (list 7 ldone))
+        (xa-finish-tail intail ctx1)))))
+
+;; Emit a 3-argument runtime helper call (`rdi`, `rsi`, `rdx`), specializing `-O2` FBIP `i64-vec-set` inline and avoiding unnecessary spills.
 (def xa-cg-fixed3 (flbl args intail ctx mod)
   (let* ((a1 (car args))
          (a2 (nth 1 args))
          (a3 (nth 2 args)))
-    (if (xa-atom-in-p a3 ctx)
-      (xa-cg-fixed3-atom3 flbl a1 a2 a3 intail ctx mod)
-      (let* ((saved (xa-fnctx-xfcslot ctx))
-             (sp (xa-ctx-alloc-slots 2 ctx))
-             (s0 (car sp))
-             (s1 (+ s0 1))
-             (ctx1 (cdr sp))
-             (r1 (xa-cg-expr a1 nil ctx1 mod))
-             (ctx2 (xa-ctx-restore-car (xa-fnctx-xfcslot ctx1) r1))
-             (m1 (xa-emit (cdr r1) (mov-mr 5 (xa-slot-off s0) 0)))
-             (r2 (xa-cg-expr a2 nil ctx2 m1))
-             (ctx3 (xa-ctx-restore-car (xa-fnctx-xfcslot ctx1) r2))
-             (m2 (xa-emit (cdr r2) (mov-mr 5 (xa-slot-off s1) 0)))
-             (r3 (xa-cg-expr a3 nil ctx3 m2))
-             (ctx4 (xa-ctx-restore-car saved r3)))
-        (cons ctx4
-          (xa-emit (xa-emit (cdr r3) (mov-rr 2 0))
-            (mov-rm 7 5 (xa-slot-off s0))
-            (mov-rm 6 5 (xa-slot-off s1))
-            (call flbl)
-            (xa-finish-tail intail ctx4)))))))
-
-;; Fast path for 3-argument runtime calls when the third argument is atomic and can load directly into `rdx`.
-(def xa-cg-fixed3-atom3 (flbl a1 a2 a3 intail ctx mod)
-  (let* ((pr (xa-cg-pair-args a1 a2 ctx mod))
-         (m1 (xa-emit-atom-into a3 2 (car pr) (cdr pr)))
-         (m2 (xa-emit m1 (call flbl))))
-    (cons (car pr) (xa-finish-tail intail (car pr) m2))))
+    (if (and (xa-cmod-o2-p mod)
+          (equal flbl "rt_fbip_i64_vec_set")
+          (null (xa-fnctx-xfcleaf ctx)))
+      (xa-cg-inline-fbip-i64vecset a1 a2 a3 intail ctx mod)
+      (let* ((pr (xa-cg-load3-args a1 a2 a3 ctx mod))
+             (m1 (xa-emit (cdr pr) (call flbl))))
+        (cons (car pr) (xa-finish-tail intail (car pr) m1))))))
 
 ;; Emit a 4-argument runtime helper call (`rdi`, `rsi`, `rdx`, `rcx`), spilling earlier args when args 3-4 are non-atomic.
 (def xa-cg-fixed4 (flbl args intail ctx mod)
@@ -7938,7 +8175,7 @@
                  (ctx1 (xa-ctx-restore-car saved r1)))
             (xa-cg-raw-checked-ref 120 ci intail ctx1 (cdr r1))))))))
 
-;; Unbox rax into a raw 64-bit integer field at `[r10+off]` via inline fixnum shift or cold `rt_val_to_i64` for bignums.
+;; Unbox rax into a raw 64-bit integer field via inline fixnum shift or checked bignum conversion.
 (def xa-cg-raw-i64-unbox-rax (isfix off mod)
   (if isfix
     (let ((m1 (xa-emit mod (sar-ri 0 3))))
@@ -7956,7 +8193,7 @@
         (xa-cmod-emit-cold (list 1 7 0))
         (xa-cmod-emit-cold (list 18 10))
         (xa-cmod-emit-cold (list 18 10))
-        (xa-cmod-emit-cold (list 9 "rt_val_to_i64"))
+        (xa-cmod-emit-cold (list 9 "rt_val_to_raw_i64"))
         (xa-cmod-emit-cold (list 19 10))
         (xa-cmod-emit-cold (list 19 10))
         (xa-cmod-emit-cold (list 7 lstore))))))
@@ -8069,23 +8306,16 @@
       (xa-finish-tail intail ctx1)
       (cons ctx1))))
 
-;; Compile `(equal a b)` inline: reduce to `eq` for immediate/symbol literals, else pointer-eq fast path before `rt_equal_bool`.
+;; Reduce `equal` against immediate or symbol literals to `eq`, using structural equality otherwise.
 (def xa-cg-inline-equal-over (args intail ctx mod)
-  (let* ((e1 (car args))
-         (e2 (nth 1 args)))
+  (let ((e1 (car args))
+        (e2 (nth 1 args)))
     (if (or (xa-eq-only-lit-p e2 ctx) (xa-eq-only-lit-p e1 ctx))
       (xa-cg-inline-eq-over args intail ctx mod)
       (let* ((pr (xa-cg-pair-args e1 e2 ctx mod))
-             (lp (xa-cmod-label ".Ld" (cdr pr)))
-             (ldone (car lp))
-             (m3 (xa-emit (cdr lp) (mov-rrip 0 "rt_val_t")))
-             (m4 (xa-emit m3 (cmp-rr 7 6)))
-             (m5 (xa-emit m4 (jcc "e" ldone)))
-             (m6 (xa-emit m5 (call "rt_equal_bool")))
-             (m7 (xa-emit m6 (cmp-ri 0 0)))
-             (m8 (xa-emit-bool-cmov "ne" m7))
-             (m9 (xa-emit m8 (label ldone))))
-        (cons (car pr) (xa-finish-tail intail (car pr) m9))))))
+             (ctx1 (car pr))
+             (m1 (xa-emit (cdr pr) (call "rt_equal_bool") (cmp-ri 0 0))))
+        (cons ctx1 (xa-finish-tail intail ctx1 (xa-emit-bool-cmov "ne" m1)))))))
 
 ;; Compile generic numeric comparison (`<`, `>`, `<=`, `>=`, `=`) with inline fixnum fast path and cold `rt_cmp`/`rt_cmp_i` fallback.
 (def xa-cg-inline-cmp (cc args intail ctx mod)
@@ -10644,7 +10874,7 @@
   (cond
     ((xa-licm-inv-param-p a invset shad ctx) t)
     ((and (numberp a) (xa-fixnum-fits a)) t)
-    ((or (null a) (eq a t) (stringp a)) t)
+    ((or (null a) (stringp a)) t)
     ((symbolp a)
      (let ((nm (str a)))
        (and (or (equal nm "nil") (equal nm "t"))
@@ -10742,8 +10972,8 @@
         (xa-licm-call-args-match-ptypes-p (cdr args) rpt shad ctx mod)
         nil))))
 
-;; Determine if a pure, non-allocating user call with invariant/literal args is safe to hoist to a loop preheader, returning its type.
-(def xa-licm-pure-call-type (hn args invset shad ctx mod has-cfext has-xmm uncondok)
+;; Return the type of a scalar, total, non-allocating call whose arguments are safe to hoist.
+(def xa-licm-pure-call-type (hn args invset shad ctx mod has-cfext has-xmm)
   (cond
     ((or has-cfext
        has-xmm
@@ -10768,9 +10998,9 @@
             (cond
               ((and (not (null uhit)) (not (null (cdr uhit)))) nil)
               ((null (xa-licm-args-inv-or-lit-p args invset shad ctx)) nil)
-              ((null (or uncondok
-                         (and (xa-o2-fn-total-p hn mod)
-                              (xa-licm-call-args-match-ptypes-p args (xa-typ-fn-params hn mod) shad ctx mod))))
+              ((or (null (xa-o2-fn-total-p hn mod))
+                   (null (xa-licm-call-args-match-ptypes-p args (xa-typ-fn-params hn mod) shad ctx mod))
+                   (null (xa-o2-callee-single-ret-p hn mod)))
                nil)
               ((xa-fn-returns-raw-i64-p hn mod) nil)
               (t
@@ -10780,48 +11010,8 @@
                    ((null rt) 0)
                    (t rt))))))))))))
 
-;; Determine if an unconditional container read (`map-get`, `vec-ref`, `i32/u8-vec-ref`, `at`) on invariant args is hoistable into a GPR.
-(def xa-licm-pure-read-type (expr hn args invset shad ctx mod has-cfext has-xmm uncondok)
-  (if (or (null uncondok)
-        has-cfext
-        has-xmm
-        (not (null (xa-avl-get hn shad)))
-        (null (xa-unshadowed-builtin-p hn ctx mod))
-        (not (equal (xa-list-len args) 2)))
-    nil
-    (let* ((a0 (car args))
-           (a1 (nth 1 args)))
-      (if (null (xa-licm-inv-param-p a0 invset shad ctx))
-        nil
-        (let* ((pt (xa-expr-type a0 ctx mod))
-               (ok
-                 (cond
-                   ((or (equal hn "map-get") (equal hn "get"))
-                    (and (equal pt "map") (xa-licm-arg-inv-or-lit-p a1 invset shad ctx)))
-                   ((or (and (numberp a1) (xa-fixnum-fits a1))
-                        (xa-licm-inv-param-p a1 invset shad ctx))
-                    (cond
-                      ((or (equal hn "i32-vec-ref") (equal hn "u8-vec-ref"))
-                       t)
-                      ((equal hn "vec-ref")
-                       (or (xa-boxed-vec-type-p pt mod)
-                           (and (null (xa-o2-mod-has-raw-struct-p mod))
-                                (or (equal pt "vec")
-                                    (equal pt 0)))))
-                      ((equal hn "at")
-                       (or (xa-boxed-vec-type-p pt mod)
-                         (and (equal pt "vec")
-                              (null (xa-o2-mod-has-raw-struct-p mod)))
-                         (equal pt "i32-vec")
-                         (equal pt "u8-vec")))
-                      (t nil)))
-                   (t nil))))
-          (if ok
-            (let ((et (xa-expr-type expr ctx mod))) (if (null et) 0 et))
-            nil))))))
-
-;; Classify an expression as a hoistable GPR LICM candidate (length, invariant fixnum expr, struct field read, pure call, or read).
-(def xa-licm-gpr-cand-type (expr invset shad ctx mod has-cfext has-xmm uncondok)
+;; Classify an expression as a hoistable GPR LICM candidate (length, invariant fixnum expr, struct field read, or pure call).
+(def xa-licm-gpr-cand-type (expr invset shad ctx mod has-cfext has-xmm)
   (if (or (null (pairp expr)) (null (symbolp (car expr))))
     nil
     (let* ((hn (str (car expr)))
@@ -10831,21 +11021,17 @@
         ((xa-licm-gpr-fix-loop (list (cons expr 0)) invset shad ctx mod) 1)
         ((xa-licm-gpr-struct-ref-ok-p hn args invset shad ctx mod)
          (xa-expr-type expr ctx mod))
-        (t
-         (let ((pct (xa-licm-pure-call-type hn args invset shad ctx mod has-cfext has-xmm uncondok)))
-           (if (not (null pct))
-             pct
-             (xa-licm-pure-read-type expr hn args invset shad ctx mod has-cfext has-xmm uncondok))))))))
+        (t (xa-licm-pure-call-type hn args invset shad ctx mod has-cfext has-xmm))))))
 
 ;; Push a reversed list of expressions onto the LICM collection worklist preserving left-to-right execution order.
-(def xa-licm-push-seq-rev (rxs shad uncond stk)
+(def xa-licm-push-seq-rev (rxs shad stk)
   (if (null rxs)
     stk
-    (xa-licm-push-seq-rev (cdr rxs) shad uncond (cons (list (car rxs) shad uncond) stk))))
+    (xa-licm-push-seq-rev (cdr rxs) shad (cons (cons (car rxs) shad) stk))))
 
-;; Push a sequence of expressions onto the LICM worklist in evaluation order with shared shadow set and unconditionality flag.
-(def xa-licm-push-seq (xs shad uncond stk)
-  (xa-licm-push-seq-rev (reverse xs) shad uncond stk))
+;; Push a sequence of expressions onto the LICM worklist with shared lexical shadowing.
+(def xa-licm-push-seq (xs shad stk)
+  (xa-licm-push-seq-rev (reverse xs) shad stk))
 
 ;; Collect parallel `let` RHS expressions in reverse order for pushing onto the LICM worklist.
 (def xa-licm-let-rhss-rev (bnds acc)
@@ -10867,203 +11053,87 @@
           (xa-licm-letstar-rev (cdr bnds) nshad nacc))
         (xa-licm-letstar-rev (cdr bnds) shad acc)))))
 
-;; Push `(expr . shad)` pairs onto the LICM worklist with the given unconditionality flag.
-(def xa-licm-push-pairs (ps uncond stk)
+;; Push `(expr . shad)` pairs onto the LICM worklist in evaluation order.
+(def xa-licm-push-pairs (ps stk)
   (if (null ps)
     stk
     (let ((p (car ps)))
-      (xa-licm-push-pairs (cdr ps) uncond (cons (list (car p) (cdr p) uncond) stk)))))
+      (xa-licm-push-pairs (cdr ps) (cons p stk)))))
 
-;; Push `case` clause bodies onto the LICM worklist marked conditional (`uncond = nil`).
+;; Push `case` clause bodies onto the LICM worklist.
 (def xa-licm-push-case-rev (rcls shad stk)
   (if (null rcls)
     stk
     (let* ((cl (car rcls))
-           (ns (if (pairp cl) (xa-licm-push-seq (cdr cl) shad nil stk) stk)))
+           (ns (if (pairp cl) (xa-licm-push-seq (cdr cl) shad stk) stk)))
       (xa-licm-push-case-rev (cdr rcls) shad ns))))
 
-;; Push `cond` clause expressions onto the LICM worklist marked conditional (`uncond = nil`).
+;; Push `cond` clause expressions onto the LICM worklist.
 (def xa-licm-push-cond-rev (rcls shad stk)
   (if (null rcls)
     stk
     (let* ((cl (car rcls))
-           (ns (if (pairp cl) (xa-licm-push-seq cl shad nil stk) stk)))
+           (ns (if (pairp cl) (xa-licm-push-seq cl shad stk) stk)))
       (xa-licm-push-cond-rev (cdr rcls) shad ns))))
 
-;; Verify all arguments in a list are verified fixnum literals or fixnum-typed unshadowed locals.
-(def xa-licm-all-fixnum-args-p (args shad ctx mod)
+;; Descend through expression positions while preserving lexical scopes and excluding syntax data.
+(def xa-licm-push-form (hn args shad rem)
   (cond
-    ((null args) t)
-    ((xa-licm-verified-fixnum-arg-p (car args) shad ctx)
-     (xa-licm-all-fixnum-args-p (cdr args) shad ctx mod))
-    (t nil)))
+    ((or (equal hn "quote") (equal hn "__xa_vec_lit")) rem)
+    ((equal hn "let")
+     (let* ((bnds (car args))
+            (nshad (xa-sym-set-add-list (xa-let-bind-names bnds nil) shad))
+            (s1 (xa-licm-push-seq (cdr args) nshad rem)))
+       (xa-licm-push-seq-rev (xa-licm-let-rhss-rev bnds nil) shad s1)))
+    ((equal hn "let*")
+     (let ((res (xa-licm-letstar-rev (car args) shad nil)))
+       (xa-licm-push-pairs (cdr res) (xa-licm-push-seq (cdr args) (car res) rem))))
+    ((equal hn "mv-let")
+     (let* ((nshad (xa-sym-set-add-list (car args) shad))
+            (s1 (xa-licm-push-seq (cdr (cdr args)) nshad rem)))
+       (cons (cons (nth 1 args) shad) s1)))
+    ((equal hn "lambda")
+     (let ((nshad (xa-sym-set-add-list (xa-param-names-list (car args) nil) shad)))
+       (xa-licm-push-seq (cdr args) nshad rem)))
+    ((equal hn "case")
+     (cons (cons (car args) shad) (xa-licm-push-case-rev (reverse (cdr args)) shad rem)))
+    ((equal hn "cond") (xa-licm-push-cond-rev (reverse args) shad rem))
+    ((or (equal hn "__xa_uniq") (equal hn "__xa_setq"))
+     (if (pairp (cdr args)) (cons (cons (nth 1 args) shad) rem) rem))
+    (t (xa-licm-push-seq args shad rem))))
 
-;; Recognize wrapping `fx*` arithmetic, comparison, and bitwise builtins that never trap once operands are fixnums.
-(def xa-licm-trapfree-fxbi-p (hn argc)
-  (if (and (equal argc 1) (equal hn "fx-"))
-    t
-    (and (equal argc 2)
-      (or (equal hn "fx+")
-        (equal hn "fx-")
-        (equal hn "fx*")
-        (equal hn "fx<")
-        (equal hn "fx>")
-        (equal hn "fx<=")
-        (equal hn "fx>=")
-        (equal hn "fx=")
-        (equal hn "fxand")
-        (equal hn "fxor")
-        (equal hn "fxxor")))))
-
-;; Check whether a call cannot trap or exit early so subsequent statements remain unconditionally executed for LICM.
-(def xa-licm-trapfree-call-p (hn args shad ctx mod)
-  (cond
-    ((not (null (xa-avl-get hn shad))) nil)
-    ((not (null (xa-lex-lookup hn (xa-fnctx-xfcenv ctx)))) nil)
-    (t
-     (let ((argc (xa-list-len args)))
-       (if (xa-unshadowed-builtin-p hn ctx mod)
-         (if (or
-               (and (equal argc 2) (or (equal hn "eq") (equal hn "equal")))
-               (and (equal argc 1)
-                 (or (equal hn "null")
-                   (equal hn "not")
-                   (equal hn "pairp")
-                   (equal hn "symbolp")
-                   (equal hn "stringp")
-                   (equal hn "numberp")
-                   (equal hn "vecp")
-                   (equal hn "mapp")
-                   (equal hn "slicep")
-                   (equal hn "f64p")
-                   (equal hn "functionp")
-                   (equal hn "futurep"))))
-           t
-           (and (xa-licm-trapfree-fxbi-p hn argc)
-                (xa-licm-all-fixnum-args-p args shad ctx mod)))
-         (let ((frec (xa-sb-get-val hn (xa-cmod-xcmfuns mod))))
-           (if (null frec)
-             nil
-             (and (equal argc (nth 1 frec))
-               (xa-o2-fn-total-p hn mod)
-               (xa-licm-call-args-match-ptypes-p args (xa-typ-fn-params hn mod) shad ctx mod)))))))))
-
-;; Push a `'barrier` sentinel onto the LICM worklist to clear `uncondok` after any potentially trapping or branching form.
-(def xa-licm-push-barrier (uncondok rem)
-  (if uncondok (cons 'barrier rem) rem))
-
-;; Traverse a self-TCO function body in execution order, harvesting up to 4 `f64` XMM and 6 GPR loop-invariant candidates.
-(def xa-licm-collect-loop (stk invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands)
+;; Collect trap-free, single-value expressions for the self-TCO preheader.
+(def xa-licm-collect-loop (stk invset ctx mod has-xmm has-cfext nf64 ngpr cands)
   (if (or (null stk) (and (or (null has-xmm) (>= nf64 4)) (>= ngpr 6)))
     (reverse cands)
-    (let* ((top (car stk))
+    (let* ((expr (car (car stk)))
+           (shad (cdr (car stk)))
            (rem (cdr stk)))
-      (if (eq top 'barrier)
-        (xa-licm-collect-loop rem invset ctx mod has-xmm has-cfext nf64 ngpr nil cands)
-        (let* ((expr (nth 0 top))
-               (shad (nth 1 top))
-               (uncond (nth 2 top))
-               (effun (and uncond uncondok)))
-          (if (null (pairp expr))
-            (xa-licm-collect-loop rem invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands)
-            (let* ((hd (car expr))
-                   (args (cdr expr)))
-              (if (null (symbolp hd))
-                (xa-licm-collect-loop (xa-licm-push-seq expr shad effun (xa-licm-push-barrier uncondok rem)) invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands)
-                (let ((hn (str hd)))
-                  (cond
-                    ((or (equal hn "quote") (equal hn "__xa_vec_lit"))
-                     (xa-licm-collect-loop rem invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands))
-                    ((equal hn "let")
-                     (if (and (pairp args) (pairp (cdr args)))
-                       (let* ((bnds (car args))
-                              (nshad (xa-sym-set-add-list (xa-let-bind-names bnds nil) shad))
-                              (s1 (xa-licm-push-seq (cdr args) nshad effun rem))
-                              (s2 (xa-licm-push-seq-rev (xa-licm-let-rhss-rev bnds nil) shad effun s1)))
-                         (xa-licm-collect-loop s2 invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands))
-                       (xa-licm-collect-loop rem invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands)))
-                    ((equal hn "let*")
-                     (if (and (pairp args) (pairp (cdr args)))
-                       (let* ((res (xa-licm-letstar-rev (car args) shad nil))
-                              (s1 (xa-licm-push-seq (cdr args) (car res) effun rem)))
-                         (xa-licm-collect-loop (xa-licm-push-pairs (cdr res) effun s1) invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands))
-                       (xa-licm-collect-loop rem invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands)))
-                    ((equal hn "mv-let")
-                     (if (and (pairp args)
-                           (pairp (cdr args))
-                           (pairp (cdr (cdr args))))
-                       (let* ((nshad (xa-sym-set-add-list (car args) shad))
-                              (s1 (xa-licm-push-seq (cdr (cdr args)) nshad effun rem)))
-                         (xa-licm-collect-loop (cons (list (nth 1 args) shad effun) s1) invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands))
-                       (xa-licm-collect-loop rem invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands)))
-                    ((equal hn "lambda")
-                     (if (pairp args)
-                       (let ((nshad (xa-sym-set-add-list (car args) shad)))
-                         (xa-licm-collect-loop (xa-licm-push-seq (cdr args) nshad nil rem) invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands))
-                       (xa-licm-collect-loop rem invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands)))
-                    ((equal hn "if")
-                     (let ((argc (xa-list-len args)))
-                       (if (or (< argc 2) (> argc 3))
-                         (xa-licm-collect-loop (xa-licm-push-barrier uncondok rem) invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands)
-                         (let* ((s0 (xa-licm-push-barrier uncondok rem))
-                                (s1 (if (equal argc 3) (cons (list (nth 2 args) shad nil) s0) s0))
-                                (s2 (cons (list (nth 1 args) shad nil) s1)))
-                           (xa-licm-collect-loop (cons (list (car args) shad effun) s2) invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands)))))
-                    ((equal hn "case")
-                     (if (pairp args)
-                       (let ((s0 (xa-licm-push-case-rev (reverse (cdr args)) shad (xa-licm-push-barrier uncondok rem))))
-                         (xa-licm-collect-loop (cons (list (car args) shad effun) s0) invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands))
-                       (xa-licm-collect-loop rem invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands)))
-                    ((equal hn "cond")
-                     (if (null args)
-                       (xa-licm-collect-loop rem invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands)
-                       (let* ((cl0 (car args))
-                              (s0 (xa-licm-push-cond-rev (reverse (cdr args)) shad (xa-licm-push-barrier uncondok rem)))
-                              (s1 (if (pairp cl0)
-                                    (cons (list (car cl0) shad effun) (xa-licm-push-seq (cdr cl0) shad nil s0))
-                                    s0)))
-                         (xa-licm-collect-loop s1 invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands))))
-                    ((or (equal hn "and") (equal hn "or"))
-                     (if (null args)
-                       (xa-licm-collect-loop rem invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands)
-                       (let ((s0 (xa-licm-push-seq (cdr args) shad nil (xa-licm-push-barrier uncondok rem))))
-                         (xa-licm-collect-loop (cons (list (car args) shad effun) s0) invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands))))
-                    ((equal hn "progn")
-                     (xa-licm-collect-loop (xa-licm-push-seq args shad effun rem) invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands))
-                    ((equal hn "with-arena")
-                     (xa-licm-collect-loop (xa-licm-push-seq args shad nil (xa-licm-push-barrier uncondok rem)) invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands))
-                    ((equal hn "__xa_uniq")
-                     (xa-licm-collect-loop (if (pairp (cdr args)) (cons (list (nth 1 args) shad effun) rem) rem) invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands))
-                    ((equal hn "__xa_setq")
-                     (if (and (pairp args) (pairp (cdr args)))
-                       (xa-licm-collect-loop (cons (list (nth 1 args) shad effun) rem) invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands)
-                       (xa-licm-collect-loop rem invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands)))
-                    ((or (equal hn "catch-return") (equal hn "__xa_while"))
-                     (if (null args)
-                       (xa-licm-collect-loop (xa-licm-push-barrier uncondok rem) invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands)
-                       (let ((s0 (xa-licm-push-seq (cdr args) shad nil (xa-licm-push-barrier uncondok rem))))
-                         (xa-licm-collect-loop (cons (list (car args) shad effun) s0) invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands))))
-                    ((and has-xmm
-                       (< nf64 4)
-                       (xa-licm-hoistable-p expr invset shad ctx mod))
-                     (if (xa-licm-cand-has-p expr cands)
-                       (xa-licm-collect-loop rem invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands)
-                       (xa-licm-collect-loop rem invset ctx mod has-xmm has-cfext (+ nf64 1) ngpr uncondok (cons (list expr 3 0 "f64") cands))))
-                    (t
-                     (let ((gty (if (< ngpr 6) (xa-licm-gpr-cand-type expr invset shad ctx mod has-cfext has-xmm effun) nil)))
-                       (if (null (null gty))
-                         (if (xa-licm-cand-has-p expr cands)
-                           (xa-licm-collect-loop rem invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands)
-                           (xa-licm-collect-loop rem invset ctx mod has-xmm has-cfext nf64 (+ ngpr 1) uncondok (cons (list expr 1 0 gty) cands)))
-                           (let ((rem1 (if (xa-licm-trapfree-call-p hn args shad ctx mod) rem (xa-licm-push-barrier uncondok rem))))
-                             (xa-licm-collect-loop (xa-licm-push-seq args shad effun rem1) invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands)))))))))))))))
+      (cond
+        ((null (pairp expr))
+         (xa-licm-collect-loop rem invset ctx mod has-xmm has-cfext nf64 ngpr cands))
+        ((null (symbolp (car expr)))
+         (xa-licm-collect-loop (xa-licm-push-seq expr shad rem) invset ctx mod has-xmm has-cfext nf64 ngpr cands))
+        ((and has-xmm (< nf64 4) (xa-licm-hoistable-p expr invset shad ctx mod))
+         (if (xa-licm-cand-has-p expr cands)
+           (xa-licm-collect-loop rem invset ctx mod has-xmm has-cfext nf64 ngpr cands)
+           (xa-licm-collect-loop rem invset ctx mod has-xmm has-cfext (+ nf64 1) ngpr (cons (list expr 3 0 "f64") cands))))
+        (t
+         (let ((gty (if (< ngpr 6) (xa-licm-gpr-cand-type expr invset shad ctx mod has-cfext has-xmm) nil)))
+           (cond
+             ((null gty)
+              (xa-licm-collect-loop (xa-licm-push-form (str (car expr)) (cdr expr) shad rem) invset ctx mod has-xmm has-cfext nf64 ngpr cands))
+             ((xa-licm-cand-has-p expr cands)
+              (xa-licm-collect-loop rem invset ctx mod has-xmm has-cfext nf64 ngpr cands))
+             (t
+              (xa-licm-collect-loop rem invset ctx mod has-xmm has-cfext nf64 (+ ngpr 1) (cons (list expr 1 0 gty) cands))))))))))
 
 ;; Entry point collecting hoistable `f64` (XMM) and GPR loop-invariant expressions for a self-TCO function.
 (def xa-licm-collect-cands (body invset ctx mod)
   (let* ((parlocs (xa-fnctx-xfcparlocs ctx))
          (has-xmm (xa-parlocs-has-kind3-p parlocs))
          (has-cfext (xa-parlocs-has-ext-nonleaf-p parlocs nil nil)))
-    (xa-licm-collect-loop (xa-licm-push-seq body nil t nil) invset ctx mod has-xmm has-cfext 0 0 t nil)))
+    (xa-licm-collect-loop (xa-licm-push-seq body nil nil) invset ctx mod has-xmm has-cfext 0 0 nil)))
 
 ;; Verify no symbol occurring inside a candidate expression is shadowed at a substitution site.
 (def xa-licm-all-syms-unshad-loop (wl shad)

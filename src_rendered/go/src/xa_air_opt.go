@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 281 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 282 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -866,6 +866,34 @@ func xaAirOptAllDstsUnusedP(dsts []any, usesM XaAirOptUseMap) bool {
 	}
 }
 
+// Increments SSA variable use counts directly from an operand worklist (descending into blk-ref and sw-arm args) without allocating an intermediate var list.
+func xaAirOptCountUsesOps(wl []any, usesM XaAirOptUseMap) XaAirOptUseMap {
+	if (wl == nil) {
+		return usesM
+	} else {
+		op := alHead(wl)
+		rem := alTail(wl)
+		tag := xaAirVOpTag(op)
+		if alEq(tag, alSym("var")) {
+			v := xaAirVOpArg1(op)
+			c0 := alGet(usesM, v)
+			c := func() any { if (c0 == nil) { return 1 }; return alWrap((c0 + 1)) }()
+			return xaAirOptCountUsesOps(rem, alPut(usesM, v, c))
+		} else if alEq(tag, alSym("blk-ref")) {
+			return xaAirOptCountUsesOps(xaRevPrepend(xaAirVOpArg2(op), rem), usesM)
+		} else if alEq(tag, alSym("sw-arm")) {
+			bref := xaAirVOpArg2(op)
+			if alEq(xaAirVOpTag(bref), alSym("blk-ref")) {
+				return xaAirOptCountUsesOps(xaRevPrepend(xaAirVOpArg2(bref), rem), usesM)
+			} else {
+				return xaAirOptCountUsesOps(rem, usesM)
+			}
+		} else {
+			return xaAirOptCountUsesOps(rem, usesM)
+		}
+	}
+}
+
 // Increments use counts in the live use-count map for each SSA variable referenced by an op.
 func xaAirOptIncVarsUses(vars XaAirOptStrList, usesM XaAirOptUseMap) XaAirOptUseMap {
 	if (vars == nil) {
@@ -894,13 +922,12 @@ func xaAirOptDecVarsUses(vars XaAirOptStrList, usesM XaAirOptUseMap) XaAirOptUse
 	}
 }
 
-// Accumulates SSA variable use counts across all instructions in a basic block.
+// Accumulates SSA variable use counts across all instructions in a basic block without intermediate list allocation.
 func xaAirOptCountUsesInsts(insts []any, i int64, n int64, usesM XaAirOptUseMap) XaAirOptUseMap {
 	if (i >= n) {
 		return usesM
 	} else {
-		vars := xaAirVInstVars(alVecRef(insts, i))
-		return xaAirOptCountUsesInsts(insts, alWrap((i + 1)), n, xaAirOptIncVarsUses(vars, usesM))
+		return xaAirOptCountUsesInsts(insts, alWrap((i + 1)), n, xaAirOptCountUsesOps(xaAirInstArgs(alVecRef(insts, i)), usesM))
 	}
 }
 
@@ -913,7 +940,7 @@ func xaAirOptCountUsesBlks(blocks []any, b int64, nb int64, usesM XaAirOptUseMap
 		insts := xaAirBlkInsts(blk)
 		u1 := xaAirOptCountUsesInsts(insts, 0, alLen(insts), usesM)
 		term := xaAirBlkTerm(blk)
-		u2 := func() any { if (term == nil) { return u1 }; return xaAirOptIncVarsUses(xaAirVTermVars(term), u1) }()
+		u2 := func() any { if (term == nil) { return u1 }; return xaAirOptCountUsesOps(xaAirTermArgs(term), u1) }()
 		return xaAirOptCountUsesBlks(blocks, alWrap((b + 1)), nb, u2)
 	}
 }
@@ -921,7 +948,7 @@ func xaAirOptCountUsesBlks(blocks []any, b int64, nb int64, usesM XaAirOptUseMap
 // Sweeps a block's instructions backwards, deleting dead effect-safe ops and updating use counts.
 func xaAirOptDceFilterRev(insts []any, i int64, usesM XaAirOptUseMap, acc []any, changed bool) []any {
 	if (i < 0) {
-		return []any{xaAirListToVec(acc), usesM, changed}
+		return []any{func() any { if alTruthy(changed) { return xaAirListToVec(acc) }; return insts }(), usesM, changed}
 	} else {
 		ins := alVecRef(insts, i)
 		if alTruthy(xaAirOptDceDroppableP(ins, usesM)) {

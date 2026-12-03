@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 770 fns, 0 structs | 108 effectful]
+# [Alien pure view (python) | 800 fns, 0 structs | 108 effectful]
 # effects: sys-exec=2, xa-jit-call=2, io=6
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1660,6 +1660,271 @@ def xa_emit_stdlib_hooks_in(mod):
     __th_5 = xa_emit_hook_alias("xfn___xa_sort_keys", "xa-std-sort-keys", __th_4)
     return xa_emit_hook_alias("xfn___xa_f64_parse", "xa-std-f64-parse", __th_5)
 
+# Emit startup code interning every module symbol literal directly onto a reverse IR accumulator without copying `mod`.
+def xa_init_syms_buf(symord, objpfx, buf):
+    if (symord is None):
+        return buf
+    else:
+        ent = head(symord)
+        sid = head(ent)
+        nm = tail(ent)
+        idstr = str(sid)
+        slbl = (("xsym_" + idstr) if al_num_eq(al_len(objpfx), 0) else xa_cat3(objpfx, "xsym_", idstr))
+        nlbl = (("xsymn_" + idstr) if al_num_eq(al_len(objpfx), 0) else xa_cat3(objpfx, "xsymn_", idstr))
+        b1 = xa_asm(buf, lea_rip(7, nlbl), mov_ri(6, al_len(nm)), call("rt_intern_buf"), mov_ripr(slbl, 0))
+        return xa_init_syms_buf(tail(symord), objpfx, b1)
+
+# Emit startup code parsing every module bignum literal directly onto a reverse IR accumulator without copying `mod`.
+def xa_init_bigs_buf(bigord, objpfx, buf):
+    if (bigord is None):
+        return buf
+    else:
+        ent = head(bigord)
+        bid = head(ent)
+        dec = tail(ent)
+        idstr = str(bid)
+        blbl = (("xbig_" + idstr) if al_num_eq(al_len(objpfx), 0) else xa_cat3(objpfx, "xbig_", idstr))
+        nlbl = (("xbign_" + idstr) if al_num_eq(al_len(objpfx), 0) else xa_cat3(objpfx, "xbign_", idstr))
+        b1 = xa_asm(buf, lea_rip(7, nlbl), mov_ri(6, al_len(dec)), call("rt_cstr_to_num"), mov_ripr(blbl, 0))
+        return xa_init_bigs_buf(tail(bigord), objpfx, b1)
+
+# Format a quote/literal data label from prefix, numeric id, and optional XAO object prefix.
+def xa_init_qenv_lbl(pfx, id, objpfx):
+    if al_num_eq(al_len(objpfx), 0):
+        return (pfx + str(id))
+    else:
+        return xa_cat3(objpfx, pfx, str(id))
+
+# Pre-intern literals inside elements of a quoted list or vector while tracking max spill slot and node weight.
+def xa_init_preintern_qelems(xs, slot, maxs, w, mod):
+    if (xs is None):
+        return [maxs, w, mod]
+    else:
+        r = xa_init_preintern_qval(head(xs), slot, maxs, w, mod)
+        return xa_init_preintern_qelems(tail(xs), slot, nth(0, r), nth(1, r), nth(2, r))
+
+# Pre-intern a quoted map literal's key-value pair list in exact `xa-init-build-qmap` order.
+def xa_init_preintern_qmap(pairs, slot, maxs, w, mod):
+    return xa_init_preintern_qval(pairs, slot, maxs, al_wrap((w + 2)), mod)
+
+# Pre-intern a quoted vector literal's elements and compute exact stack-slot watermark.
+def xa_init_preintern_qvec(elems, slot, maxs, w, mod):
+    if (xa_chk_plen(elems, 0) < 0):
+        raise RuntimeError("Malformed vector literal: improper argument list")
+    else:
+        n = xa_list_len(elems)
+        if al_num_eq(n, 0):
+            return [maxs, al_wrap((w + 3)), mod]
+        else:
+            slot1 = al_wrap((slot + n))
+            max1 = (slot1 if (slot1 > maxs) else maxs)
+            return xa_init_preintern_qelems(elems, slot1, max1, al_wrap((w + 3)), mod)
+
+# Pre-intern a quoted list spine (tail first, then elements right-to-left) matching `xa-init-build-qlist-spine` exactly.
+def xa_init_preintern_qlist(qv, slot, maxs, w, mod):
+    sp = xa_qpair_split(qv, None)
+    revs = head(sp)
+    tail_2 = tail(sp)
+    slot1 = al_wrap((slot + 1))
+    max1 = (slot1 if (slot1 > maxs) else maxs)
+    rt = xa_init_preintern_qval(tail_2, slot1, max1, al_wrap((w + 1)), mod)
+    return xa_init_preintern_qelems(revs, slot1, nth(0, rt), nth(1, rt), nth(2, rt))
+
+# Pre-intern every symbol, string, and bignum inside a quoted datum and return `(maxs weight mod)` without emitting IR.
+def xa_init_preintern_qval(qv, slot, maxs, w, mod):
+    if (qv is None):
+        return [maxs, al_wrap((w + 1)), mod]
+    elif numberp(qv):
+        return [maxs, al_wrap((w + 1)), (mod if al_truthy(xa_fixnum_fits(qv)) else tail(xa_cmod_intern_big(str(qv), mod)))]
+    elif stringp(qv):
+        return [maxs, al_wrap((w + 1)), (mod if al_num_eq(al_len(qv), 0) else tail(xa_cmod_intern_str(qv, mod)))]
+    elif symbolp(qv):
+        low = string_downcase(str(qv))
+        return [maxs, al_wrap((w + 1)), (mod if al_equal(low, "t") else tail(xa_cmod_intern_sym(low, mod)))]
+    elif f64p(qv):
+        fs = f64_to_str(qv)
+        return [maxs, al_wrap((w + 2)), (mod if al_num_eq(al_len(fs), 0) else tail(xa_cmod_intern_str(fs, mod)))]
+    elif (pairp(qv) is None):
+        raise RuntimeError(("Unsupported quoted literal value: " + format_sexp(qv)))
+    elif (symbolp(head(qv)) and al_equal(str(head(qv)), "__xa_vec_lit")):
+        return xa_init_preintern_qvec(tail(qv), slot, maxs, w, mod)
+    elif (symbolp(head(qv)) and al_equal(str(head(qv)), "__xa_map_lit")):
+        return xa_init_preintern_qmap(tail(qv), slot, maxs, w, mod)
+    else:
+        return xa_init_preintern_qlist(qv, slot, maxs, w, mod)
+
+# Pre-intern all module quotes in emission order, returning `(maxs total-weight weighted-quos mod)`.
+def xa_init_preintern_quotes(quos, slot, maxs, totw, wacc, mod):
+    if (quos is None):
+        return [maxs, totw, reverse(wacc), mod]
+    else:
+        ent = head(quos)
+        r = xa_init_preintern_qval(tail(ent), slot, maxs, 0, mod)
+        nmax = nth(0, r)
+        qw = nth(1, r)
+        nmod = nth(2, r)
+        return xa_init_preintern_quotes(tail(quos), slot, nmax, al_wrap((totw + qw)), cons(cons(qw, ent), wacc), nmod)
+
+# Emit a pre-interned string literal load into register `reg` directly onto a reverse IR accumulator.
+def xa_init_emit_str_buf(s, reg, qenv, acc):
+    if al_num_eq(al_len(s), 0):
+        return xa_asm(acc, mov_rrip(reg, "rt_val_empty_str"))
+    else:
+        lbl = xa_init_qenv_lbl("xstr_", xa_sb_get_val(s, al_at(qenv, 1)), al_at(qenv, 3))
+        return xa_asm(acc, lea_rip(reg, lbl), add_ri(reg, 2))
+
+# Emit a quoted map literal onto a reverse IR accumulator without touching `mod` or `fnctx`.
+def xa_init_emit_qmap_buf(pairs, slot, qenv, acc):
+    a1 = xa_init_emit_qval_buf(pairs, slot, qenv, acc)
+    return xa_asm(a1, mov_rr(7, 0), call("rt_b_map_from_pairs"))
+
+# Emit quoted vector elements into descending stack slots directly onto a reverse IR accumulator.
+def xa_init_emit_qvec_loop_buf(elems, sl, slot1, qenv, acc):
+    if (elems is None):
+        return acc
+    else:
+        a1 = xa_init_emit_qval_buf(head(elems), slot1, qenv, acc)
+        a2 = xa_asm(a1, mov_mr(5, xa_slot_off(sl), 0))
+        return xa_init_emit_qvec_loop_buf(tail(elems), al_wrap((sl - 1)), slot1, qenv, a2)
+
+# Emit a quoted vector literal `#(...)` directly onto a reverse IR accumulator.
+def xa_init_emit_qvec_buf(elems, slot, qenv, acc):
+    n = xa_list_len(elems)
+    if al_num_eq(n, 0):
+        return xa_asm(acc, mov_ri(7, 0), mov_ri(6, 0), call("rt_b_vec"))
+    else:
+        slot1 = al_wrap((slot + n))
+        topsl = al_wrap((slot1 - 1))
+        a1 = xa_init_emit_qvec_loop_buf(elems, topsl, slot1, qenv, acc)
+        return xa_asm(a1, mov_ri(7, n), lea_rm(6, 5, xa_slot_off(topsl)), call("rt_b_vec"))
+
+# Emit a quoted list's right-to-left `rt_b_cons` loop directly onto a reverse IR accumulator.
+def xa_init_emit_qlist_cons_buf(revs, toff, slot1, qenv, acc):
+    if (revs is None):
+        return acc
+    else:
+        a1 = xa_init_emit_qval_buf(head(revs), slot1, qenv, acc)
+        a2 = xa_asm(a1, mov_rr(7, 0), mov_rm(6, 5, toff), call("rt_b_cons"))
+        if (tail(revs) is None):
+            return a2
+        else:
+            return xa_init_emit_qlist_cons_buf(tail(revs), toff, slot1, qenv, xa_asm(a2, mov_mr(5, toff, 0)))
+
+# Emit a quoted list spine directly onto a reverse IR accumulator without `xa-cmod` or `xa-fnctx` allocations.
+def xa_init_emit_qlist_buf(qv, slot, qenv, acc):
+    sp = xa_qpair_split(qv, None)
+    revs = head(sp)
+    tail_2 = tail(sp)
+    toff = xa_slot_off(slot)
+    slot1 = al_wrap((slot + 1))
+    a1 = xa_init_emit_qval_buf(tail_2, slot1, qenv, acc)
+    a2 = xa_asm(a1, mov_mr(5, toff, 0))
+    return xa_init_emit_qlist_cons_buf(revs, toff, slot1, qenv, a2)
+
+# Emit IR materializing a pre-interned quoted datum into `rax` directly onto a reverse IR accumulator.
+def xa_init_emit_qval_buf(qv, slot, qenv, acc):
+    if (qv is None):
+        return xa_asm(acc, mov_ri(0, 7))
+    elif numberp(qv):
+        if al_truthy(xa_fixnum_fits(qv)):
+            return xa_asm(acc, mov_ri(0, (qv * 8)))
+        else:
+            lbl = xa_init_qenv_lbl("xbig_", xa_sb_get_val(str(qv), al_at(qenv, 2)), al_at(qenv, 3))
+            return xa_asm(acc, mov_rrip(0, lbl))
+    elif stringp(qv):
+        return xa_init_emit_str_buf(qv, 0, qenv, acc)
+    elif symbolp(qv):
+        low = string_downcase(str(qv))
+        if al_equal(low, "t"):
+            return xa_asm(acc, mov_rrip(0, "rt_val_t"))
+        else:
+            lbl = xa_init_qenv_lbl("xsym_", xa_sb_get_val(low, al_at(qenv, 0)), al_at(qenv, 3))
+            return xa_asm(acc, mov_rrip(0, lbl))
+    elif f64p(qv):
+        return xa_asm(xa_init_emit_str_buf(f64_to_str(qv), 7, qenv, acc), call("rt_b_f64"))
+    elif (pairp(qv) is None):
+        raise RuntimeError(("Unsupported quoted literal value: " + format_sexp(qv)))
+    elif (symbolp(head(qv)) and al_equal(str(head(qv)), "__xa_vec_lit")):
+        return xa_init_emit_qvec_buf(tail(qv), slot, qenv, acc)
+    elif (symbolp(head(qv)) and al_equal(str(head(qv)), "__xa_map_lit")):
+        return xa_init_emit_qmap_buf(tail(qv), slot, qenv, acc)
+    else:
+        return xa_init_emit_qlist_buf(qv, slot, qenv, acc)
+
+# Stream-compile a slice of quotes one quote at a time (emit -> peephole -> assemble) into a local assembler state.
+def xa_init_par_quotes_loop(quos, slot, o2p, qenv, csst):
+    if (quos is None):
+        return csst
+    else:
+        ent = head(quos)
+        qid = head(ent)
+        qv = tail(ent)
+        qlbl = xa_init_qenv_lbl("xq_", qid, al_at(qenv, 3))
+        a1 = xa_init_emit_qval_buf(qv, slot, qenv, None)
+        a2 = xa_asm(a1, mov_ripr(qlbl, 0))
+        ir = reverse(a2)
+        opt = (xa_peephole_o2(ir) if al_truthy(o2p) else xa_peephole(ir))
+        nsst = xa_stream_add_fn_ir(opt, 0, csst)
+        return xa_init_par_quotes_loop(tail(quos), slot, o2p, qenv, nsst)
+
+# `pmap-vec` worker compiling one contiguous weight-balanced quote chunk into packed `(cpos plen pvec rels)` bytes.
+def xa_init_par_quote_chunk(task):
+    quos = nth(0, task)
+    slot = nth(1, task)
+    o2p = nth(2, task)
+    qenv = nth(3, task)
+    csst = xa_init_par_quotes_loop(quos, slot, o2p, qenv, xa_stream_new(0, None))
+    cpos = head(csst)
+    packed = xa_par_pack_cacc(nth(2, csst), 0, None, None)
+    return [cpos, nth(0, packed), nth(1, packed), nth(2, packed)]
+
+# Partition weighted quotes into up to `remk` contiguous order-preserving chunks balanced by node weight.
+def xa_init_split_wquos(wquos, remk, target, cur, curw, acc):
+    if (wquos is None):
+        return reverse((acc if (cur is None) else cons(reverse(cur), acc)))
+    elif (remk <= 1):
+        return xa_init_split_wquos(tail(wquos), 1, target, cons(tail(head(wquos)), cur), curw, acc)
+    else:
+        it = head(wquos)
+        w = head(it)
+        ent = tail(it)
+        nw = al_wrap((curw + w))
+        if ((not (cur is None)) and (nw >= target)):
+            return xa_init_split_wquos(tail(wquos), al_wrap((remk - 1)), target, [ent], w, cons(reverse(cur), acc))
+        else:
+            return xa_init_split_wquos(tail(wquos), remk, target, cons(ent, cur), nw, acc)
+
+# Build a vector of parallel quote-worker tasks from partitioned quote chunks.
+def xa_init_mk_qtasks(chunks, slot, o2p, qenv, acc):
+    if (chunks is None):
+        return xa_air_list_to_vec(reverse(acc))
+    else:
+        return xa_init_mk_qtasks(tail(chunks), slot, o2p, qenv, cons([head(chunks), slot, o2p, qenv], acc))
+
+# Append packed quote chunks onto streaming assembler state `sst` in exact order without unpacking into cons cells.
+def xa_init_merge_qchunks(res_vec, idx, n, vbase, pos, gtbl, acc):
+    if (idx >= n):
+        return [pos, gtbl, acc]
+    else:
+        ch = al_at(res_vec, idx)
+        cpos = nth(0, ch)
+        plen = nth(1, ch)
+        pvec = nth(2, ch)
+        rels = nth(3, ch)
+        cvbase = al_wrap((vbase + pos))
+        nacc = (acc if al_num_eq(plen, 0) else cons([pvec, plen, rels, cvbase], acc))
+        return xa_init_merge_qchunks(res_vec, al_wrap((idx + 1)), n, vbase, al_wrap((pos + cpos)), gtbl, nacc)
+
+# Compile pre-interned weighted quotes in parallel chunks and stream their packed byte chunks onto `sst`.
+def xa_init_stream_par_quotes(wquos, totw, slot, o2p, mod, vbase, sst):
+    nw = (8 if (totw >= 4000) else 4)
+    target = (lambda t0: (1 if (t0 < 1) else t0))(al_wrap((al_wrap((totw + al_wrap((nw - 1)))) // nw)))
+    chunks = xa_init_split_wquos(wquos, nw, target, None, 0, None)
+    qenv = [xa_cmod_xcmsyms(mod), xa_cmod_xcmstrs(mod), xa_cmod_xcmbigs(mod), xa_cmod_xcmobjpfx(mod)]
+    tasks = xa_init_mk_qtasks(chunks, slot, o2p, qenv, None)
+    res_vec = pmap_vec(xa_init_par_quote_chunk, tasks)
+    return xa_init_merge_qchunks(res_vec, 0, al_len(res_vec), vbase, head(sst), nth(1, sst), nth(2, sst))
+
 # Emit startup code interning every module symbol literal via `rt_intern_buf` into its `xsym_*` global slot.
 def xa_init_syms_loop(symord, mod):
     if (symord is None):
@@ -2553,30 +2818,31 @@ def xa_par_merge_chunks_opts(res_vec, idx, mod1b, vbase, pos, gtbl, acc, cold, s
 def xa_par_merge_chunks(res_vec, idx, mod1b, vbase, pos, gtbl, acc, cold, syms, symord, strs, strord, bigs, bigord, quos, data):
     return xa_par_merge_chunks_opts(res_vec, idx, mod1b, vbase, pos, gtbl, acc, cold, syms, symord, strs, strord, bigs, bigord, quos, data, None)
 
-# Compile top-level functions via 4-way `pmap-vec` parallelism when `>= 160` non-sandbox defuns exist, else stream sequentially.
+# Partition top-level function names into `nw` contiguous parallel codegen tasks with disjoint label ID ranges.
+def xa_par_mk_defun_tasks(names, idx, nw, q, r, id0, mod1p, acc):
+    if (idx >= nw):
+        return xa_air_list_to_vec(reverse(acc))
+    else:
+        sz = al_wrap((q + (1 if (idx < r) else 0)))
+        sp = xa_take_drop(names, sz, None)
+        base_id = (id0 + ((idx + 1) * 10000000))
+        return xa_par_mk_defun_tasks(tail(sp), al_wrap((idx + 1)), nw, q, r, id0, mod1p, cons([base_id, head(sp), mod1p], acc))
+
+# Compile top-level functions via parallel `pmap-vec` workers (16-way work-stealing for >=640 defs, 8-way for >=320, 4-way for >=160) when non-sandbox, else stream sequentially.
 def xa_par_compile_defuns(names, mod1b, vbase, sst0):
     n_defuns = xa_list_len(names)
     if ((n_defuns >= 160) and (xa_cmod_sandbox_p(mod1b) is None)):
         mod1p = xa_par_preintern_defuns(names, mod1b)
-        q = al_div(n_defuns, 4)
-        r = (n_defuns % 4)
-        k0 = (q + (1 if (0 < r) else 0))
-        k1 = (q + (1 if (1 < r) else 0))
-        k2 = (q + (1 if (2 < r) else 0))
-        p0 = xa_take_drop(names, k0, None)
-        p1 = xa_take_drop(tail(p0), k1, None)
-        p2 = xa_take_drop(tail(p1), k2, None)
-        id0 = xa_cmod_xcmid(mod1p)
-        t0 = [(id0 + 10000000), head(p0), mod1p]
-        t1 = [(id0 + 20000000), head(p1), mod1p]
-        t2 = [(id0 + 30000000), head(p2), mod1p]
-        t3 = [(id0 + 40000000), tail(p2), mod1p]
-        res_vec = pmap_vec(xa_par_compile_chunk, [t0, t1, t2, t3])
+        nw = (16 if (n_defuns >= 640) else (8 if (n_defuns >= 320) else 4))
+        q = al_wrap((n_defuns // nw))
+        r = (n_defuns % nw)
+        tasks = xa_par_mk_defun_tasks(names, 0, nw, q, r, xa_cmod_xcmid(mod1p), mod1p, None)
+        res_vec = pmap_vec(xa_par_compile_chunk, tasks)
         pos0 = head(sst0)
         pad0 = xa_align16_pad(pos0)
         pos0a = al_wrap((pos0 + pad0))
         acc0a = xa_push_nops(pad0, nth(2, sst0))
-        return xa_par_merge_chunks(res_vec, 0, mod1p, vbase, pos0a, nth(1, sst0), acc0a, xa_cmod_xcmcold(mod1p), xa_cmod_xcmsyms(mod1p), xa_cmod_xcmsymord(mod1p), xa_cmod_xcmstrs(mod1p), xa_cmod_xcmstrord(mod1p), xa_cmod_xcmbigs(mod1p), xa_cmod_xcmbigord(mod1p), xa_cmod_xcmquos(mod1p), xa_cmod_xcmdata(mod1p))
+        return xa_par_merge_chunks_opts(res_vec, 0, mod1p, vbase, pos0a, nth(1, sst0), acc0a, xa_cmod_xcmcold(mod1p), xa_cmod_xcmsyms(mod1p), xa_cmod_xcmsymord(mod1p), xa_cmod_xcmstrs(mod1p), xa_cmod_xcmstrord(mod1p), xa_cmod_xcmbigs(mod1p), xa_cmod_xcmbigord(mod1p), xa_cmod_xcmquos(mod1p), xa_cmod_xcmdata(mod1p), True)
     else:
         return xa_stream_compile_defuns(names, mod1b, vbase, sst0)
 
@@ -2621,30 +2887,52 @@ def xa_stream_compile_init_as(initlbl, mod, vbase, sst):
         tmod3 = head(lpr)
         sst1 = tail(lpr)
         qmod0 = xa_cmod_upd(tmod3, _code, None)
-        rq = xa_init_quotes_loop(reverse(xa_cmod_xcmquos(qmod0)), ctx1, qmod0)
-        ctx2 = head(rq)
-        qmod1 = tail(rq)
-        quocode = reverse(xa_cmod_xcmcode(qmod1))
-        smod0 = xa_cmod_upd(qmod1, _code, None)
-        smod1 = xa_init_syms_loop(reverse(xa_cmod_xcmsymord(smod0)), smod0)
-        smod2 = xa_init_bigs_loop(reverse(xa_cmod_xcmbigord(smod1)), smod1)
-        symbigcode = reverse(xa_cmod_xcmcode(smod2))
-        nslots = (3 + xa_fnctx_xfcmaxslot(ctx2))
-        buf = xa_asm(None, label(initlbl))
-        buf_2 = xa_emit_sandbox_stackchk(smod2, nslots, buf)
-        buf_3 = xa_rt_pro_with(nslots, 0, buf_2)
-        buf_4 = xa_emit_sb_sort_hook(smod2, xa_emit_pure_flag(initlbl, vbase, smod2, buf_3))
-        buf_5 = xa_rev_prepend(symbigcode, buf_4)
-        buf_6 = xa_rev_prepend(quocode, buf_5)
-        allowskip = (al_bool((xa_cmod_sandbox_p(smod2) is None)) and (al_equal(initlbl, "xa_init_program") and al_equal(vbase, 4194304)))
-        tpr = xa_emit_init_topcode(topcode, allowskip, smod2, buf_6)
-        smod2b = tail(tpr)
-        buf_7 = xa_rt_epi_onto(head(tpr))
-        buf_8 = xa_rev_prepend(topcold, buf_7)
-        opt = xa_peephole_for_mod(reverse(buf_8), smod2b)
-        sst2 = xa_stream_add_ir(opt, vbase, sst1)
-        smod3 = xa_cmod_upd(smod2b, _code, None)
-        return cons(smod3, sst2)
+        rquos = reverse(xa_cmod_xcmquos(qmod0))
+        allowskip = (al_bool((xa_cmod_sandbox_p(qmod0) is None)) and (al_equal(initlbl, "xa_init_program") and al_equal(vbase, 4194304)))
+        if ((xa_cmod_sandbox_p(qmod0) is None) and al_equal(vbase, 4194304) and (xa_list_len(rquos) >= 16)):
+            pi = xa_init_preintern_quotes(rquos, xa_fnctx_xfcslot(ctx1), xa_fnctx_xfcmaxslot(ctx1), 0, None, qmod0)
+            maxs = nth(0, pi)
+            totw = nth(1, pi)
+            wquos = nth(2, pi)
+            smod2 = nth(3, pi)
+            nslots = (3 + maxs)
+            objpfx = xa_cmod_xcmobjpfx(smod2)
+            pbuf0 = xa_asm(None, label(initlbl))
+            pbuf1 = xa_rt_pro_with(nslots, 0, pbuf0)
+            pbuf2 = xa_emit_sb_sort_hook(smod2, xa_emit_pure_flag(initlbl, vbase, smod2, pbuf1))
+            pbuf3 = xa_init_syms_buf(reverse(xa_cmod_xcmsymord(smod2)), objpfx, pbuf2)
+            pbuf4 = xa_init_bigs_buf(reverse(xa_cmod_xcmbigord(smod2)), objpfx, pbuf3)
+            sst2 = xa_stream_add_ir(xa_peephole_for_mod(reverse(pbuf4), smod2), vbase, sst1)
+            sst3 = xa_init_stream_par_quotes(wquos, totw, xa_fnctx_xfcslot(ctx1), xa_cmod_o2_p(smod2), smod2, vbase, sst2)
+            tpr = xa_emit_init_topcode(topcode, allowskip, smod2, None)
+            smod2b = tail(tpr)
+            tbuf = xa_rev_prepend(topcold, xa_rt_epi_onto(head(tpr)))
+            sst4 = xa_stream_add_ir(xa_peephole_for_mod(reverse(tbuf), smod2b), vbase, sst3)
+            smod3 = xa_cmod_upd(smod2b, _code, None)
+            return cons(smod3, sst4)
+        else:
+            rq = xa_init_quotes_loop(rquos, ctx1, qmod0)
+            ctx2 = head(rq)
+            qmod1 = tail(rq)
+            quocode = reverse(xa_cmod_xcmcode(qmod1))
+            smod2 = xa_cmod_upd(qmod1, _code, None)
+            objpfx = xa_cmod_xcmobjpfx(smod2)
+            nslots = (3 + xa_fnctx_xfcmaxslot(ctx2))
+            buf = xa_asm(None, label(initlbl))
+            buf_2 = xa_emit_sandbox_stackchk(smod2, nslots, buf)
+            buf_3 = xa_rt_pro_with(nslots, 0, buf_2)
+            buf_4 = xa_emit_sb_sort_hook(smod2, xa_emit_pure_flag(initlbl, vbase, smod2, buf_3))
+            buf_5 = xa_init_syms_buf(reverse(xa_cmod_xcmsymord(smod2)), objpfx, buf_4)
+            buf_6 = xa_init_bigs_buf(reverse(xa_cmod_xcmbigord(smod2)), objpfx, buf_5)
+            buf_7 = xa_rev_prepend(quocode, buf_6)
+            tpr = xa_emit_init_topcode(topcode, allowskip, smod2, buf_7)
+            smod2b = tail(tpr)
+            buf_8 = xa_rt_epi_onto(head(tpr))
+            buf_9 = xa_rev_prepend(topcold, buf_8)
+            opt = xa_peephole_for_mod(reverse(buf_9), smod2b)
+            sst2 = xa_stream_add_ir(opt, vbase, sst1)
+            smod3 = xa_cmod_upd(smod2b, _code, None)
+            return cons(smod3, sst2)
 
 # Expand user macros and compile forms into a streaming ELF/JIT image with full option flags (`pfx`, `shk`, `prof`, `pure`, `o2`, `cflags`).
 # !caps: (!jit !io !try)
@@ -2656,12 +2944,24 @@ def xa_compile_stream_opts3(forms, pfx, shk, prof, pure, o2, cflags):
 def xa_compile_stream_opts3_pre(forms, pfx, shk, prof, pure, o2, cflags):
     return xa_compile_stream_opts3_core(forms, pfx, shk, prof, pure, o2, cflags)
 
-# Type-check declared annotations on the un-rewritten module before `-O2` transforms can simplify expressions away.
-def xa_o2_precheck_types(mod):
+# Type-check declared annotations on the un-rewritten module before `-O2` transforms can simplify expressions away,
+# reusing precomputed `mres-tbl` entries during fixparam inference.
+def xa_o2_precheck_types_with(mod, mres_tbl):
     if (al_truthy(xa_cmod_no_typecheck_p(mod)) or al_truthy(xa_typ_table_empty_p(xa_cmod_typtbl(mod)))):
         return None
     else:
-        return xa_infer_types_mod(xa_infer_fixparams(mod))
+        return xa_infer_types_mod_opts(xa_infer_fixparams_with(mod, mres_tbl), True, None)
+
+# Type-check declared annotations on the un-rewritten module before `-O2` transforms can simplify expressions away.
+def xa_o2_precheck_types(mod):
+    return xa_o2_precheck_types_with(mod, None)
+
+# Transfer precomputed fixparams and inferred types from `prety` onto an unchanged `-O2` module and attach `$f64` ABI.
+def xa_o2_reuse_prety(mod1t, prety):
+    v = tail(tail(tail(mod1t)))
+    mod1f = xa_cmod_with_v(mod1t, map_put(v, 17, xa_cmod_xcmfixparams(prety)))
+    mod1ty = xa_cmod_set_typtbl(mod1f, xa_cmod_typtbl(prety))
+    return xa_o2_attach_f64abi(mod1ty)
 
 # Core streaming compilation pipeline: scan, uniqueness/caps/shake, `-O2` transforms, type/fixnum inference, parallel codegen, and ELF finish.
 def xa_compile_stream_opts3_core(forms, pfx, shk, prof, pure, o2, cflags):
@@ -2673,11 +2973,14 @@ def xa_compile_stream_opts3_core(forms, pfx, shk, prof, pure, o2, cflags):
     mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(mod1, al_bool((shk is None))))
     mod1s = xa_shake_mod(mod1u, shk)
     mod1c = xa_check_caps_mod((mod1s if ((shk is None) or (xa_cmod_caps(mod1s) is None)) else xa_check_fn_caps_mod(mod1s, True)))
-    _prety = (xa_o2_precheck_types(mod1c) if al_truthy(o2) else None)
-    mod1pre = (xa_o2_precheck_mod(mod1c) if al_truthy(o2) else mod1c)
-    mod1t = (xa_check_caps_mod(xa_check_fn_caps_mod(xa_o2_transform_mod(mod1pre), True)) if al_truthy(o2) else mod1pre)
-    mod1f = xa_infer_fixparams(mod1t)
-    mod1ty = xa_infer_types_mod(mod1f)
+    mres0 = (xa_o2_mres_build(xa_cmod_xcmfunord(mod1c), xa_cmod_xcmfuns(mod1c), None) if al_truthy(o2) else None)
+    prety = (xa_o2_precheck_types_with(mod1c, mres0) if al_truthy(o2) else None)
+    mod1pre = (xa_o2_precheck_mod_with(mod1c, mres0) if al_truthy(o2) else mod1c)
+    tr = (xa_o2_transform_mod_mres_opts(mod1pre, mres0, al_bool((not (prety is None)))) if al_truthy(o2) else [mod1pre, True, None])
+    mod1t = nth(0, tr)
+    rwchg = nth(1, tr)
+    mres1 = nth(2, tr)
+    mod1ty = (xa_o2_reuse_prety(mod1t, prety) if (al_truthy(o2) and (not (prety is None)) and (rwchg is None)) else xa_infer_types_mod_opts(xa_infer_fixparams_with(mod1t, mres1), al_bool((prety is None)), True))
     inltbl = xa_build_inline_tbl_mod(mod1ty, o2)
     mod1b = xa_cmod_upd(mod1ty, _inline, inltbl)
     sst0 = head(pfx)
@@ -5218,7 +5521,7 @@ def xa_build_user_ir_for_lean(forms, o2):
     mod1 = xa_scan_top_loop_pre(pforms, mod0)
     mod1s = xa_shake_mod(xa_check_unique_mod(xa_check_fn_caps_mod(mod1, None)), None)
     _prety = (xa_o2_precheck_types(mod1s) if al_truthy(o2) else None)
-    mod1t = (xa_check_fn_caps_mod(xa_o2_transform_mod(mod1s), None) if al_truthy(o2) else mod1s)
+    mod1t = (nth(0, xa_o2_transform_mod_mres_opts(mod1s, None, al_bool((not (_prety is None))))) if al_truthy(o2) else mod1s)
     mod1f = xa_infer_fixparams(mod1t)
     mod1ty = xa_infer_types_mod(mod1f)
     inltbl = xa_build_inline_tbl_mod(mod1ty, o2)
@@ -5706,11 +6009,15 @@ def xa_umac_max_mg_loop(stk, best):
         x = head(stk)
         rem = tail(stk)
         if symbolp(x):
-            s = string_downcase(str(x))
-            n = al_len(s)
-            if ((n > 6) and al_equal(al_sub(s, 0, 5), "__mg_")):
-                v = xa_umac_parse_mg_id_loop(s, 5, n, 0)
-                return xa_umac_max_mg_loop(rem, (v if (v > best) else best))
+            raw = str(x)
+            n = al_len(raw)
+            if ((n > 6) and al_num_eq(al_at(raw, 0), 95) and al_num_eq(al_at(raw, 1), 95)):
+                s = string_downcase(raw)
+                if al_equal(al_sub(s, 0, 5), "__mg_"):
+                    v = xa_umac_parse_mg_id_loop(s, 5, n, 0)
+                    return xa_umac_max_mg_loop(rem, (v if (v > best) else best))
+                else:
+                    return xa_umac_max_mg_loop(rem, best)
             else:
                 return xa_umac_max_mg_loop(rem, best)
         elif pairp(x):
@@ -5728,11 +6035,15 @@ def xa_umac_mg_uniq_loop(stk, seen, acc):
         x = head(stk)
         rem = tail(stk)
         if symbolp(x):
-            s = string_downcase(str(x))
-            n = al_len(s)
-            v = (xa_umac_parse_mg_id_loop(s, 5, n, 0) if ((n > 6) and al_equal(al_sub(s, 0, 5), "__mg_")) else -1)
-            if ((v >= 0) and (xa_avl_get(s, seen) is None)):
-                return xa_umac_mg_uniq_loop(rem, xa_avl_put(s, True, seen), cons(s, acc))
+            raw = str(x)
+            n = al_len(raw)
+            if ((n > 6) and al_num_eq(al_at(raw, 0), 95) and al_num_eq(al_at(raw, 1), 95)):
+                s = string_downcase(raw)
+                v = (xa_umac_parse_mg_id_loop(s, 5, n, 0) if al_equal(al_sub(s, 0, 5), "__mg_") else -1)
+                if ((v >= 0) and (xa_sb_has_p(s, seen) is None)):
+                    return xa_umac_mg_uniq_loop(rem, xa_avl_put(s, True, seen), cons(s, acc))
+                else:
+                    return xa_umac_mg_uniq_loop(rem, seen, acc)
             else:
                 return xa_umac_mg_uniq_loop(rem, seen, acc)
         elif pairp(x):
@@ -5757,10 +6068,14 @@ def xa_umac_mg_ids_loop(stk, acc):
         x = head(stk)
         rem = tail(stk)
         if symbolp(x):
-            s = string_downcase(str(x))
-            n = al_len(s)
-            v = (xa_umac_parse_mg_id_loop(s, 5, n, 0) if ((n > 6) and al_equal(al_sub(s, 0, 5), "__mg_")) else -1)
-            return xa_umac_mg_ids_loop(rem, (cons(s, acc) if (v >= 0) else acc))
+            raw = str(x)
+            n = al_len(raw)
+            if ((n > 6) and al_num_eq(al_at(raw, 0), 95) and al_num_eq(al_at(raw, 1), 95)):
+                s = string_downcase(raw)
+                v = (xa_umac_parse_mg_id_loop(s, 5, n, 0) if al_equal(al_sub(s, 0, 5), "__mg_") else -1)
+                return xa_umac_mg_ids_loop(rem, (cons(s, acc) if (v >= 0) else acc))
+            else:
+                return xa_umac_mg_ids_loop(rem, acc)
         elif pairp(x):
             return xa_umac_mg_ids_loop(cons(head(x), cons(tail(x), rem)), acc)
         elif vecp(x):
@@ -6347,7 +6662,7 @@ def xa_umac_mentions_any(stk, rset):
         x = head(stk)
         rem = tail(stk)
         if symbolp(x):
-            if (not (xa_avl_get(string_downcase(str(x)), rset) is None)):
+            if al_truthy(xa_sb_has_p(string_downcase(str(x)), rset)):
                 return True
             else:
                 return xa_umac_mentions_any(rem, rset)
@@ -6635,7 +6950,27 @@ def xa_umac_is_prunable_cand_p(f, cmap, dups):
     nm = xa_umac_priv_def_name(f)
     return (al_bool((not (nm is None))) and (al_bool((not (xa_avl_get(nm, cmap) is None))) and al_bool((xa_avl_get(nm, dups) is None))))
 
-# Seed liveness pruning with all symbols referenced anywhere outside prunable private macro helpers.
+# Collect only symbols present in `cmap` from an AST worklist without allocating a full-program symbol list.
+def xa_umac_all_syms_in_loop(stk, cmap, out):
+    if (stk is None):
+        return out
+    else:
+        e = head(stk)
+        rem = tail(stk)
+        if symbolp(e):
+            s = string_downcase(str(e))
+            if al_truthy(xa_sb_has_p(s, cmap)):
+                return xa_umac_all_syms_in_loop(rem, cmap, cons(s, out))
+            else:
+                return xa_umac_all_syms_in_loop(rem, cmap, out)
+        elif pairp(e):
+            return xa_umac_all_syms_in_loop(cons(head(e), cons(tail(e), rem)), cmap, out)
+        elif vecp(e):
+            return xa_umac_all_syms_in_loop(xa_umac_push_vec(e, 0, al_len(e), rem), cmap, out)
+        else:
+            return xa_umac_all_syms_in_loop(rem, cmap, out)
+
+# Seed liveness pruning with candidate symbols referenced anywhere outside prunable private macro helpers.
 def xa_umac_collect_noncand_syms(forms, cmap, dups, acc):
     if (forms is None):
         return acc
@@ -6644,7 +6979,7 @@ def xa_umac_collect_noncand_syms(forms, cmap, dups, acc):
         if al_truthy(xa_umac_is_prunable_cand_p(f, cmap, dups)):
             return xa_umac_collect_noncand_syms(tail(forms), cmap, dups, acc)
         else:
-            return xa_umac_collect_noncand_syms(tail(forms), cmap, dups, xa_umac_all_syms_loop([f], acc))
+            return xa_umac_collect_noncand_syms(tail(forms), cmap, dups, xa_umac_all_syms_in_loop([f], cmap, acc))
 
 # Compute the transitive set of private macro helpers still referenced by surviving runtime code.
 def xa_umac_live_priv_loop(todo, cmap, dups, live):
@@ -8018,8 +8353,49 @@ def xa_xao_macro_prelude(units):
             items = xa_xao_wrap_pre_items(xa_append_fast(helpers1, tmacs1), None)
             return xa_append_fast(items, xa_append_fast(mg_aliases, tail(pal)))
 
-# Parse a list of unit source strings into S-expression lists for `xa-xao-macro-prelude-srcs`.
+# Validate that every entry in `srcs` is a string and count the list length before parallel parsing.
+def xa_xao_check_unit_srcs(srcs, n):
+    if (srcs is None):
+        return n
+    elif (pairp(srcs) is None):
+        raise RuntimeError("Malformed XAO unit source entry")
+    elif (stringp(head(srcs)) is None):
+        raise RuntimeError("Malformed XAO unit source entry")
+    else:
+        return xa_xao_check_unit_srcs(tail(srcs), al_wrap((n + 1)))
+
+# Worker parsing one XAO unit source string, returning sentinel `'__xa_deep_unit` when AST nesting exceeds safe IPC depth 200.
+def xa_xao_parse_unit_worker(s):
+    parsed = xa_std_parse_lisp(s)
+    if al_truthy(xa_ast_exceeds_depth_p(parsed, 200)):
+        return sym("__xa_deep_unit")
+    else:
+        return parsed
+
+# Reconstruct parsed unit list from worker results, sequentially re-parsing any unit flagged `'__xa_deep_unit` on the main thread.
+def xa_xao_vec_to_list_rev(v, srcv, i, acc):
+    if (i < 0):
+        return acc
+    else:
+        it = al_at(v, i)
+        val = (xa_std_parse_lisp(al_at(srcv, i)) if al_eq(it, sym("__xa_deep_unit")) else it)
+        return xa_xao_vec_to_list_rev(v, srcv, al_wrap((i - 1)), cons(val, acc))
+
+# Parse a list of unit source strings into S-expression lists for `xa-xao-macro-prelude-srcs`, using `pmap-vec` for >=4 units.
 def xa_xao_parse_unit_srcs(srcs, acc):
+    if ((acc is None) and pairp(srcs)):
+        n = xa_xao_check_unit_srcs(srcs, 0)
+        if (n >= 4):
+            srcv = xa_air_list_to_vec(srcs)
+            pv = pmap_vec(xa_xao_parse_unit_worker, srcv)
+            return xa_xao_vec_to_list_rev(pv, srcv, al_wrap((al_len(pv) - 1)), None)
+        else:
+            return xa_xao_parse_unit_srcs_seq(srcs, None)
+    else:
+        return xa_xao_parse_unit_srcs_seq(srcs, acc)
+
+# Sequential fallback parsing unit source strings into S-expression lists.
+def xa_xao_parse_unit_srcs_seq(srcs, acc):
     if (srcs is None):
         return reverse(acc)
     elif (pairp(srcs) is None):
@@ -8029,7 +8405,7 @@ def xa_xao_parse_unit_srcs(srcs, acc):
         if (stringp(s) is None):
             raise RuntimeError("Malformed XAO unit source entry")
         else:
-            return xa_xao_parse_unit_srcs(tail(srcs), cons(xa_std_parse_lisp(s), acc))
+            return xa_xao_parse_unit_srcs_seq(tail(srcs), cons(xa_std_parse_lisp(s), acc))
 
 # Convenience entrypoint building the cross-unit XAO macro prelude directly from raw source strings.
 # !caps: !jit
@@ -8435,10 +8811,11 @@ def xa_air_prep_cmod_opts(forms, caps_str, shk, prof, pure, o2, contracts, trace
     mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(mod1, al_bool((shk is None))))
     mod1s = xa_air_shake_mod(mod1u, shk, std_roots, has_user_std)
     mod1c = xa_check_caps_mod((mod1s if ((shk is None) or (xa_cmod_caps(mod1s) is None)) else xa_check_fn_caps_mod(mod1s, True)))
-    _prety = (xa_o2_precheck_types(mod1c) if al_truthy(o2) else None)
-    mod1pre = (xa_o2_precheck_mod(mod1c) if al_truthy(o2) else mod1c)
-    mod1t = (xa_check_caps_mod(xa_check_fn_caps_mod(xa_o2_transform_mod(mod1pre), True)) if al_truthy(o2) else mod1pre)
-    return xa_trace_cache_retcounts(xa_infer_types_mod(mod1t))
+    mres0 = (xa_o2_mres_build(xa_cmod_xcmfunord(mod1c), xa_cmod_xcmfuns(mod1c), None) if al_truthy(o2) else None)
+    prety = (xa_o2_precheck_types_with(mod1c, mres0) if al_truthy(o2) else None)
+    mod1pre = (xa_o2_precheck_mod_with(mod1c, mres0) if al_truthy(o2) else mod1c)
+    mod1t = (nth(0, xa_o2_transform_mod_mres_opts(mod1pre, mres0, al_bool((not (prety is None))))) if al_truthy(o2) else mod1pre)
+    return xa_trace_cache_retcounts(xa_infer_types_mod_opts(mod1t, al_bool((prety is None)), True))
 
 # Standard AIR frontend preparation wrapper with stdlib hooks enabled.
 # !caps: (!jit !io !try)
@@ -9486,7 +9863,9 @@ def xa_air_m4b_rt_data_scalars(acc):
     __th_58 = xa_rt_data_q("m4b_opt_gcstats", 0, __th_57)
     __th_59 = xa_rt_data_q("m4b_opt_raw", 0, __th_58)
     __th_60 = xa_rt_data_q("rt_has_avx2_fma", 0, __th_59)
-    return xa_rt_data_q("rt_has_sha_ni", 0, __th_60)
+    __th_61 = xa_rt_data_q("rt_has_sha_ni", 0, __th_60)
+    __th_62 = xa_rt_data_q("rt_nur_rsv_base", 0, __th_61)
+    return xa_rt_data_q("rt_nur_rsv_end", 0, __th_62)
 
 # Emit CLI flag C-strings and tagged runtime error/bench/GC-stats messages for M4b.
 def xa_air_m4b_rt_data_cstrs(acc):
@@ -9571,7 +9950,7 @@ def xa_air_m4b_collect_data_lbls(xs, tbl):
 
 # Assemble the complete M4b runtime `.data` section: GC root ranges, hash buckets, scalars, strings, builtin closures, and JIT symtab.
 def xa_air_m4b_rt_data_opts(bclo_refs, jit_syms):
-    __th_1 = xa_asm(None, align8(), label("rt_static_roots_start"), label("rt_val_t"), quad_data(7), label("rt_val_empty_str"), quad_data(7), label("rt_user_cli_list"), quad_data(7), label("rt_cli_call_args"), quad_data(7), label("rt_static_roots_end"), label("rt_str_empty"), quad_data(6160), quad_data(0), quad_data(0), label("m4b_bench_ts0"), zero_bytes(16), label("m4b_bench_ts1"), zero_bytes(16), label("rt_sym_buckets"), zero_bytes(32768), label("rt_actor_buckets"), zero_bytes(8192), label("rt_pool_l0_inline_job"), zero_bytes(2112), label("rt_pool_l1_inline_job"), zero_bytes(320), label("rt_peer_buckets"), zero_bytes(2048), label("rt_conn_pend"), zero_bytes(2048), label("rt_hs_slots"), zero_bytes(256), label("rt_unix_fd_tab"), zero_bytes(32768), label("rt_proc_tab"), zero_bytes(2048), align8(), label("m4b_shani_shuf"), xa_rt_act_emit_u32s_onto([66051, 67438087, 134810123, 202182159]), label("m4b_shani_k32"), xa_rt_act_emit_u32s_onto(xa_rt_act_sha_k_list()), align8())
+    __th_1 = xa_asm(None, align8(), label("rt_static_roots_start"), label("rt_val_t"), quad_data(7), label("rt_val_empty_str"), quad_data(7), label("rt_user_cli_list"), quad_data(7), label("rt_cli_call_args"), quad_data(7), label("rt_static_roots_end"), label("rt_str_empty"), quad_data(6160), quad_data(0), quad_data(0), label("m4b_bench_ts0"), zero_bytes(16), label("m4b_bench_ts1"), zero_bytes(16), label("rt_sym_buckets"), zero_bytes(8), label("rt_actor_buckets"), zero_bytes(8192), label("rt_pool_l0_inline_job"), zero_bytes(2112), label("rt_pool_l1_inline_job"), zero_bytes(320), label("rt_peer_buckets"), zero_bytes(2048), label("rt_conn_pend"), zero_bytes(2048), label("rt_hs_slots"), zero_bytes(256), label("rt_unix_fd_tab"), zero_bytes(32768), label("rt_proc_tab"), zero_bytes(2048), align8(), label("m4b_shani_shuf"), xa_rt_act_emit_u32s_onto([66051, 67438087, 134810123, 202182159]), label("m4b_shani_k32"), xa_rt_act_emit_u32s_onto(xa_rt_act_sha_k_list()), align8())
     __th_2 = xa_air_m4b_rt_data_scalars(__th_1)
     __th_3 = xa_air_m4b_rt_data_cstrs(__th_2)
     __th_4 = xa_air_m4b_data_bclos(bclo_refs, xa_air_rt_bclo_table(), __th_3)
@@ -9584,7 +9963,7 @@ def xa_air_m4b_rt_data(bclo_refs):
 
 # Emit the M4b `_start` entry: pre-scan GC/worker flags, mmap TC+nursery, detect CPU features, run init, dispatch `xa-cli-main` or `--call`.
 def xa_air_m4b_tramp_start_ir(acc):
-    return xa_asm(acc, label("_start"), mov_rm(7, 4, 0), lea_rm(6, 4, 8), mov_ripr("rt_cli_argc", 7), mov_ripr("rt_cli_argv", 6), mov_rr(2, 7), add_ri(2, 1), shl_ri(2, 3), add_rr(2, 6), mov_ripr("rt_cli_envp", 2), and_ri(4, -16), mov_ri(15, 1), label(".Lm4b_pre_lp"), mov_rrip(8, "rt_cli_argc"), cmp_rr(15, 8), jcc("ge", ".Lm4b_pre_dn"), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 15), cmp_ri(7, 0), jcc("e", ".Lm4b_pre_dn"), lea_rip(6, "m4b_fl_dashdash"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("ne", ".Lm4b_pre_dn"), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 15), lea_rip(6, "m4b_fl_sbworker"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_pre_gc"), mov_ri(0, 1), mov_ripr("rt_opt_sbworker", 0), jmp(".Lm4b_pre_nx"), label(".Lm4b_pre_gc"), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 15), lea_rip(6, "m4b_fl_gcsize"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("ne", ".Lm4b_pre_gcsz"), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 15), lea_rip(6, "m4b_fl_gcthresh"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("ne", ".Lm4b_pre_gcsz"), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 15), lea_rip(6, "m4b_fl_gcs"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_pre_nx"), label(".Lm4b_pre_gcsz"), add_ri(15, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(15, 8), jcc("ge", ".Lm4b_pre_dn"), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 15), cmp_ri(7, 0), jcc("e", ".Lm4b_pre_dn"), mov_ri(0, 0), mov_ri(1, 0), label(".Lm4b_num_lp"), movzx_rx8(2, 7, 1), cmp_ri(2, 0), jcc("e", ".Lm4b_num_dn"), sub_ri(2, 48), cmp_ri(2, 0), jcc("l", ".Lm4b_pre_nx"), cmp_ri(2, 9), jcc("g", ".Lm4b_pre_nx"), imul_rri(0, 0, 10), add_rr(0, 2), cmp_ri(0, 1073741824), jcc("le", ".Lm4b_num_nx"), mov_ri(0, 1073741824), label(".Lm4b_num_nx"), add_ri(1, 1), jmp(".Lm4b_num_lp"), label(".Lm4b_num_dn"), cmp_ri(1, 0), jcc("e", ".Lm4b_pre_nx"), cmp_ri(0, 65536), jcc("ae", ".Lm4b_num_ok"), mov_ri(0, 65536), label(".Lm4b_num_ok"), add_ri(0, 4095), and_ri(0, -4096), mov_ripr("rt_semi_size", 0), label(".Lm4b_pre_nx"), add_ri(15, 1), jmp(".Lm4b_pre_lp"), label(".Lm4b_pre_dn"), mov_ri(7, 0), mov_ri(6, 131072), mov_ri(2, 3), mov_ri(10, 34), mov_ri(8, -1), mov_ri(9, 0), mov_ri(0, 9), syscall(), cmp_ri(0, 0), jcc("le", ".Lm4b_oom"), mov_rr(14, 0), mov_ri(7, 4097), mov_rr(6, 14), mov_ri(0, 158), syscall(), cmp_ri(0, 0), jcc("l", ".Lm4b_oom"), mov_gsr(0, 14), mov_ri(11, 7), mov_gsr(65480, 11), mov_rrip(3, "rt_semi_size"), mov_ri(7, 0), mov_rr(6, 3), mov_ri(2, 3), mov_ri(10, 34), mov_ri(8, -1), mov_ri(9, 0), mov_ri(0, 9), syscall(), cmp_ri(0, 0), jcc("le", ".Lm4b_oom"), mov_rr(2, 0), add_rr(2, 3), mov_gsr(16, 0), mov_gsr(24, 2), mov_gsr(32, 3), mov_rr(12, 0), mov_rr(13, 2), mov_rr(0, 4), sub_ri(0, 6291456), mov_gsr(504, 0), lea_rip(0, "rt_str_empty"), add_ri(0, 2), mov_ripr("rt_val_empty_str", 0), mov_ri(5, 0), mov_ri(3, 7), mov_ri(14, 7), mov_ri(15, 7), call("rt_sigaction_ign_pipe"), call("rt_init_main_stk"), call("m4b_detect_cpu_features"), lea_rip(7, "m4b_str_t_raw"), mov_ri(6, 1), call("rt_intern_buf"), mov_ripr("rt_val_t", 0), call("m4b_parse_cli_dashdash"), call("xa_init_program"), call("rt_freeze_const_globals"), mov_rrip(0, "rt_opt_sbworker"), cmp_ri(0, 0), jcc("e", ".Lm4b_chk_climain"), jmp("rt_sandbox_worker_main"), label(".Lm4b_chk_climain"), lea_rip(7, "xa_exports_table"), lea_rip(6, "m4b_cstr_xa_cli_main"), call("rt_find_export"), cmp_ri(0, 0), jcc("e", ".Lm4b_nocli"), mov_rr(7, 0), mov_ri(6, 0), mov_rr(2, 4), call("rt_call_clo"), mov_rr(14, 0), mov_rrip(0, "m4b_opt_gcstats"), cmp_ri(0, 0), jcc("e", ".Lm4b_climain_exit"), call("m4b_print_gc_stats"), label(".Lm4b_climain_exit"), mov_ri(7, 0), test_ri(14, 7), jcc("ne", ".Lm4b_do_exit"), mov_rr(7, 14), sar_ri(7, 3), jmp(".Lm4b_do_exit"), label(".Lm4b_nocli"), call("m4b_run_cli_call"), mov_rrip(0, "m4b_opt_gcstats"), cmp_ri(0, 0), jcc("e", ".Lm4b_exit0"), call("m4b_print_gc_stats"), label(".Lm4b_exit0"), mov_ri(7, 0), label(".Lm4b_do_exit"), mov_ri(0, 231), syscall(), label(".Lm4b_oom"), mov_ri(7, 1), mov_ri(0, 231), syscall())
+    return xa_asm(acc, label("_start"), mov_rm(7, 4, 0), lea_rm(6, 4, 8), mov_ripr("rt_cli_argc", 7), mov_ripr("rt_cli_argv", 6), mov_rr(2, 7), add_ri(2, 1), shl_ri(2, 3), add_rr(2, 6), mov_ripr("rt_cli_envp", 2), and_ri(4, -16), mov_ri(15, 1), label(".Lm4b_pre_lp"), mov_rrip(8, "rt_cli_argc"), cmp_rr(15, 8), jcc("ge", ".Lm4b_pre_dn"), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 15), cmp_ri(7, 0), jcc("e", ".Lm4b_pre_dn"), lea_rip(6, "m4b_fl_dashdash"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("ne", ".Lm4b_pre_dn"), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 15), lea_rip(6, "m4b_fl_sbworker"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_pre_gc"), mov_ri(0, 1), mov_ripr("rt_opt_sbworker", 0), jmp(".Lm4b_pre_nx"), label(".Lm4b_pre_gc"), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 15), lea_rip(6, "m4b_fl_gcsize"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("ne", ".Lm4b_pre_gcsz"), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 15), lea_rip(6, "m4b_fl_gcthresh"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("ne", ".Lm4b_pre_gcsz"), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 15), lea_rip(6, "m4b_fl_gcs"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_pre_nx"), label(".Lm4b_pre_gcsz"), add_ri(15, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(15, 8), jcc("ge", ".Lm4b_pre_dn"), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 15), cmp_ri(7, 0), jcc("e", ".Lm4b_pre_dn"), mov_ri(0, 0), mov_ri(1, 0), label(".Lm4b_num_lp"), movzx_rx8(2, 7, 1), cmp_ri(2, 0), jcc("e", ".Lm4b_num_dn"), sub_ri(2, 48), cmp_ri(2, 0), jcc("l", ".Lm4b_pre_nx"), cmp_ri(2, 9), jcc("g", ".Lm4b_pre_nx"), imul_rri(0, 0, 10), add_rr(0, 2), cmp_ri(0, 1073741824), jcc("le", ".Lm4b_num_nx"), mov_ri(0, 1073741824), label(".Lm4b_num_nx"), add_ri(1, 1), jmp(".Lm4b_num_lp"), label(".Lm4b_num_dn"), cmp_ri(1, 0), jcc("e", ".Lm4b_pre_nx"), cmp_ri(0, 65536), jcc("ae", ".Lm4b_num_ok"), mov_ri(0, 65536), label(".Lm4b_num_ok"), add_ri(0, 4095), and_ri(0, -4096), mov_ripr("rt_semi_size", 0), label(".Lm4b_pre_nx"), add_ri(15, 1), jmp(".Lm4b_pre_lp"), label(".Lm4b_pre_dn"), mov_ri(7, 0), mov_ri(6, 131072), mov_ri(2, 3), mov_ri(10, 34), mov_ri(8, -1), mov_ri(9, 0), mov_ri(0, 9), syscall(), cmp_ri(0, 0), jcc("le", ".Lm4b_oom"), mov_rr(14, 0), mov_ri(7, 4097), mov_rr(6, 14), mov_ri(0, 158), syscall(), cmp_ri(0, 0), jcc("l", ".Lm4b_oom"), mov_gsr(0, 14), mov_ri(11, 7), mov_gsr(65480, 11), mov_rrip(3, "rt_semi_size"), mov_rr(7, 3), call("rt_w1s_init_heap"), cmp_ri(0, 0), jcc("le", ".Lm4b_oom"), mov_rr(2, 0), add_rr(2, 3), mov_gsr(16, 0), mov_gsr(24, 2), mov_gsr(32, 3), mov_rr(12, 0), mov_rr(13, 2), mov_rr(0, 4), sub_ri(0, 6291456), mov_gsr(504, 0), lea_rip(0, "rt_str_empty"), add_ri(0, 2), mov_ripr("rt_val_empty_str", 0), mov_ri(5, 0), mov_ri(3, 7), mov_ri(14, 7), mov_ri(15, 7), call("rt_sigaction_ign_pipe"), call("rt_init_main_stk"), call("m4b_detect_cpu_features"), lea_rip(7, "m4b_str_t_raw"), mov_ri(6, 1), call("rt_intern_buf"), mov_ripr("rt_val_t", 0), call("m4b_parse_cli_dashdash"), call("xa_init_program"), call("rt_freeze_const_globals"), mov_rrip(0, "rt_opt_sbworker"), cmp_ri(0, 0), jcc("e", ".Lm4b_chk_climain"), jmp("rt_sandbox_worker_main"), label(".Lm4b_chk_climain"), lea_rip(7, "xa_exports_table"), lea_rip(6, "m4b_cstr_xa_cli_main"), call("rt_find_export"), cmp_ri(0, 0), jcc("e", ".Lm4b_nocli"), mov_rr(7, 0), mov_ri(6, 0), mov_rr(2, 4), call("rt_call_clo"), mov_rr(14, 0), mov_rrip(0, "m4b_opt_gcstats"), cmp_ri(0, 0), jcc("e", ".Lm4b_climain_exit"), call("m4b_print_gc_stats"), label(".Lm4b_climain_exit"), mov_ri(7, 0), test_ri(14, 7), jcc("ne", ".Lm4b_do_exit"), mov_rr(7, 14), sar_ri(7, 3), jmp(".Lm4b_do_exit"), label(".Lm4b_nocli"), call("m4b_run_cli_call"), mov_rrip(0, "m4b_opt_gcstats"), cmp_ri(0, 0), jcc("e", ".Lm4b_exit0"), call("m4b_print_gc_stats"), label(".Lm4b_exit0"), mov_ri(7, 0), label(".Lm4b_do_exit"), mov_ri(0, 231), syscall(), label(".Lm4b_oom"), mov_ri(7, 1), mov_ri(0, 231), syscall())
 
 # Emit M4b low-level startup/CLI helpers (`m4b_detect_cpu_features`, `m4b_cstr_eq/len`, `m4b_write_u64`, `m4b_print_gc_stats`, `--` parser).
 def xa_air_m4b_tramp_cli_helpers_ir(acc):
@@ -9592,7 +9971,7 @@ def xa_air_m4b_tramp_cli_helpers_ir(acc):
 
 # Emit `m4b_run_cli_call` parsing `--call`, `--arg`, `--int-arg`, `--args`, `--file-arg`, `--jit-aln`, `--bench`, `--out*`, and invoking exports.
 def xa_air_m4b_tramp_cli_call_ir(acc):
-    return xa_asm(acc, label("m4b_run_cli_call"), push(5), mov_rr(5, 4), push_i(3), push_i(7), push_i(7), push_i(7), sub_ri(4, 48), mov_ri(0, 1), mov_mr(5, -40, 0), label(".Lm4b_cf_lp"), mov_rm(1, 5, -40), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_dn"), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_dashdash"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("ne", ".Lm4b_cf_dn"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_call"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_arg"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(0, 9, 1), mov_ripr("m4b_opt_call_cstr", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_arg"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_arg"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_intarg"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), call("rt_w1s_str_from_cstr"), mov_rr(7, 0), mov_rm(6, 5, -16), call("rt_b_cons"), mov_mr(5, -16, 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_intarg"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_intarg"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_args"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), mov_mr(5, -48, 7), call("m4b_cstr_len"), mov_rm(7, 5, -48), mov_rr(6, 0), call("rt_cstr_to_num"), mov_rr(7, 0), mov_rm(6, 5, -16), call("rt_b_cons"), mov_mr(5, -16, 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_args"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_args"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_bench"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), call("rt_w1s_str_from_cstr"), mov_rr(7, 0), call("rt_b_parse_lisp"), mov_rr(7, 0), call("rt_b_car"), mov_mr(5, -24, 0), label(".Lm4b_cfa_lp"), mov_rm(0, 5, -24), mov_rr(1, 0), and_ri(1, 7), cmp_ri(1, 1), jcc("ne", ".Lm4b_cf_nx"), mov_rm(7, 0, 7), mov_rm(2, 0, 15), mov_mr(5, -24, 2), mov_rm(6, 5, -16), call("rt_b_cons"), mov_mr(5, -16, 0), jmp(".Lm4b_cfa_lp"), label(".Lm4b_cf_bench"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_bench"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_gcs"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), mov_ri(0, 0), mov_ri(1, 0), label(".Lm4b_bn_lp"), movzx_rx8(2, 7, 1), cmp_ri(2, 0), jcc("e", ".Lm4b_bn_dn"), sub_ri(2, 48), cmp_ri(2, 0), jcc("l", ".Lm4b_cf_bad"), cmp_ri(2, 9), jcc("g", ".Lm4b_cf_bad"), imul_rri(0, 0, 10), add_rr(0, 2), add_ri(1, 1), cmp_ri(1, 12), jcc("g", ".Lm4b_cf_bad"), jmp(".Lm4b_bn_lp"), label(".Lm4b_bn_dn"), cmp_ri(1, 0), jcc("e", ".Lm4b_cf_bad"), mov_ripr("m4b_opt_bench", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_gcs"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_gcstats"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_raw"), mov_ri(0, 1), mov_ripr("m4b_opt_gcstats", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_raw"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_raw"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_skipgc"), mov_ri(0, 1), mov_ripr("m4b_opt_raw", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_skipgc"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_filearg"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_alnfilearg"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), call("rt_cli_file_arg"), mov_rr(7, 0), mov_rm(6, 5, -16), call("rt_b_cons"), mov_mr(5, -16, 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_alnfilearg"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_alnfilearg"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_out"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), call("rt_cli_aln_file_arg"), mov_rr(7, 0), mov_rm(6, 5, -16), call("rt_b_cons"), mov_mr(5, -16, 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_out"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_out"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_outelf"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(0, 9, 1), mov_ripr("m4b_opt_out_cstr", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_outelf"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_outelf"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_outelfhex"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(0, 9, 1), mov_ripr("m4b_opt_outelf_cstr", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_outelfhex"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_outelfhex"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_jitaln"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(0, 9, 1), mov_ripr("m4b_opt_outelfhex_cstr", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_jitaln"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_jitaln"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_skgc2"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(0, 9, 1), mov_ripr("m4b_opt_jit_cstr", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_skgc2"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_gcsize"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("ne", ".Lm4b_cf_sk1"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_gcthresh"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("ne", ".Lm4b_cf_sk1"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_gcs"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_nx"), label(".Lm4b_cf_sk1"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), label(".Lm4b_cf_nx"), mov_rm(1, 5, -40), add_ri(1, 1), mov_mr(5, -40, 1), jmp(".Lm4b_cf_lp"), label(".Lm4b_cf_dn"), mov_rm(7, 5, -16), call("rt_b_reverse"), mov_ripr("rt_cli_call_args", 0), mov_rrip(7, "m4b_opt_jit_cstr"), cmp_ri(7, 0), jcc("e", ".Lm4b_rc_nojit"), call("rt_cli_aln_file_arg"), mov_rr(7, 0), mov_rrip(6, "m4b_opt_call_cstr"), mov_rrip(2, "rt_cli_call_args"), call("rt_w2s_jit_cli_exec"), mov_mr(5, -32, 0), mov_rrip(6, "m4b_opt_call_cstr"), cmp_ri(6, 0), jcc("e", ".Lm4b_rc_ret"), jmp(".Lm4b_rc_out"), label(".Lm4b_rc_nojit"), mov_rrip(6, "m4b_opt_call_cstr"), cmp_ri(6, 0), jcc("e", ".Lm4b_rc_ret"), lea_rip(7, "xa_exports_table"), call("rt_find_export"), cmp_ri(0, 0), jcc("ne", ".Lm4b_rc_found"), lea_rip(7, "m4b_msg_bad_call"), add_ri(7, 2), jmp("rt_fatal_str"), label(".Lm4b_rc_found"), mov_mr(5, -64, 0), mov_rrip(1, "m4b_opt_bench"), cmp_ri(1, 0), jcc("g", ".Lm4b_rc_hi"), mov_ri(1, 1), label(".Lm4b_rc_hi"), mov_mr(5, -48, 1), mov_mr(5, -56, 1), mov_rrip(0, "m4b_opt_bench"), cmp_ri(0, 0), jcc("le", ".Lm4b_rc_blp"), mov_ri(0, 228), mov_ri(7, 1), lea_rip(6, "m4b_bench_ts0"), syscall(), label(".Lm4b_rc_blp"), mov_rm(7, 5, -64), mov_rrip(6, "rt_cli_call_args"), call("rt_apply_list"), mov_mr(5, -32, 0), mov_rm(1, 5, -56), sub_ri(1, 1), mov_mr(5, -56, 1), cmp_ri(1, 0), jcc("g", ".Lm4b_rc_blp"), mov_rrip(0, "m4b_opt_bench"), cmp_ri(0, 0), jcc("le", ".Lm4b_rc_out"), mov_ri(0, 228), mov_ri(7, 1), lea_rip(6, "m4b_bench_ts1"), syscall(), mov_rrip(0, "m4b_bench_ts1"), mov_rrip(1, "m4b_bench_ts0"), sub_rr(0, 1), mov_ri(2, 1000000000), imul_rr(0, 2), lea_rip(8, "m4b_bench_ts1"), mov_rm(1, 8, 8), add_rr(0, 1), lea_rip(8, "m4b_bench_ts0"), mov_rm(1, 8, 8), sub_rr(0, 1), mov_rm(1, 5, -48), mov_ri(2, 1000), imul_rr(1, 2), mov_ri(2, 0), div_r(1), mov_ri(1, 1000), mov_ri(2, 0), div_r(1), mov_mr(5, -72, 0), mov_mr(5, -80, 2), mov_ri(7, 2), lea_rip(6, "m4b_msg_bench_pfx"), add_ri(6, 2), call("rt_write_cstr"), mov_rm(6, 5, -72), mov_ri(7, 2), call("m4b_write_u64"), mov_ri(7, 2), lea_rip(6, "m4b_msg_dot"), add_ri(6, 2), call("rt_write_cstr"), mov_rm(6, 5, -80), mov_ri(7, 2), call("m4b_write_u64"), mov_ri(7, 2), lea_rip(6, "m4b_msg_nl"), add_ri(6, 2), call("rt_write_cstr"), label(".Lm4b_rc_out"), mov_rm(7, 5, -32), mov_rrip(6, "m4b_opt_raw"), mov_rrip(2, "m4b_opt_out_cstr"), mov_rrip(1, "m4b_opt_outelf_cstr"), mov_rrip(8, "m4b_opt_outelfhex_cstr"), call("rt_cli_emit_result"), call("rt_w2s_jit_cli_cleanup"), label(".Lm4b_rc_ret"), mov_rr(4, 5), pop(5), ret(), label(".Lm4b_cf_bad"), mov_ri(7, 2), lea_rip(6, "m4b_msg_bad_cli"), add_ri(6, 2), call("rt_write_cstr"), mov_ri(7, 2), mov_ri(0, 231), syscall())
+    return xa_asm(acc, label("m4b_run_cli_call"), push(5), mov_rr(5, 4), push_i(3), push_i(7), push_i(7), push_i(7), sub_ri(4, 48), mov_ri(0, 1), mov_mr(5, -40, 0), label(".Lm4b_cf_lp"), mov_rm(1, 5, -40), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_dn"), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_dashdash"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("ne", ".Lm4b_cf_dn"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_call"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_arg"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(0, 9, 1), mov_ripr("m4b_opt_call_cstr", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_arg"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_arg"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_intarg"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), call("rt_w1s_str_from_cstr"), mov_rr(7, 0), mov_rm(6, 5, -16), call("rt_b_cons"), mov_mr(5, -16, 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_intarg"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_intarg"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_args"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), mov_mr(5, -48, 7), call("m4b_cstr_len"), mov_rm(7, 5, -48), mov_rr(6, 0), call("rt_cstr_to_num"), mov_rr(7, 0), mov_rm(6, 5, -16), call("rt_b_cons"), mov_mr(5, -16, 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_args"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_args"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_bench"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), call("rt_w1s_str_from_cstr"), mov_rr(7, 0), call("rt_b_parse_lisp"), mov_rr(7, 0), call("rt_cli_args_list"), mov_mr(5, -24, 0), label(".Lm4b_cfa_lp"), mov_rm(0, 5, -24), mov_rr(1, 0), and_ri(1, 7), cmp_ri(1, 1), jcc("ne", ".Lm4b_cf_nx"), mov_rm(7, 0, 7), mov_rm(2, 0, 15), mov_mr(5, -24, 2), mov_rm(6, 5, -16), call("rt_b_cons"), mov_mr(5, -16, 0), jmp(".Lm4b_cfa_lp"), label(".Lm4b_cf_bench"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_bench"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_gcs"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), mov_ri(0, 0), mov_ri(1, 0), label(".Lm4b_bn_lp"), movzx_rx8(2, 7, 1), cmp_ri(2, 0), jcc("e", ".Lm4b_bn_dn"), sub_ri(2, 48), cmp_ri(2, 0), jcc("l", ".Lm4b_cf_bad"), cmp_ri(2, 9), jcc("g", ".Lm4b_cf_bad"), imul_rri(0, 0, 10), add_rr(0, 2), add_ri(1, 1), cmp_ri(1, 12), jcc("g", ".Lm4b_cf_bad"), jmp(".Lm4b_bn_lp"), label(".Lm4b_bn_dn"), cmp_ri(1, 0), jcc("e", ".Lm4b_cf_bad"), mov_ripr("m4b_opt_bench", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_gcs"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_gcstats"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_raw"), mov_ri(0, 1), mov_ripr("m4b_opt_gcstats", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_raw"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_raw"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_skipgc"), mov_ri(0, 1), mov_ripr("m4b_opt_raw", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_skipgc"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_filearg"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_alnfilearg"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), call("rt_cli_file_arg"), mov_rr(7, 0), mov_rm(6, 5, -16), call("rt_b_cons"), mov_mr(5, -16, 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_alnfilearg"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_alnfilearg"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_out"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), call("rt_cli_aln_file_arg"), mov_rr(7, 0), mov_rm(6, 5, -16), call("rt_b_cons"), mov_mr(5, -16, 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_out"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_out"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_outelf"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(0, 9, 1), mov_ripr("m4b_opt_out_cstr", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_outelf"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_outelf"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_outelfhex"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(0, 9, 1), mov_ripr("m4b_opt_outelf_cstr", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_outelfhex"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_outelfhex"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_jitaln"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(0, 9, 1), mov_ripr("m4b_opt_outelfhex_cstr", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_jitaln"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_jitaln"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_skgc2"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(0, 9, 1), mov_ripr("m4b_opt_jit_cstr", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_skgc2"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_gcsize"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("ne", ".Lm4b_cf_sk1"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_gcthresh"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("ne", ".Lm4b_cf_sk1"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_gcs"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_nx"), label(".Lm4b_cf_sk1"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), label(".Lm4b_cf_nx"), mov_rm(1, 5, -40), add_ri(1, 1), mov_mr(5, -40, 1), jmp(".Lm4b_cf_lp"), label(".Lm4b_cf_dn"), mov_rm(7, 5, -16), call("rt_b_reverse"), mov_ripr("rt_cli_call_args", 0), mov_rrip(7, "m4b_opt_jit_cstr"), cmp_ri(7, 0), jcc("e", ".Lm4b_rc_nojit"), call("rt_cli_aln_file_arg"), mov_rr(7, 0), mov_rrip(6, "m4b_opt_call_cstr"), mov_rrip(2, "rt_cli_call_args"), call("rt_w2s_jit_cli_exec"), mov_mr(5, -32, 0), mov_rrip(6, "m4b_opt_call_cstr"), cmp_ri(6, 0), jcc("e", ".Lm4b_rc_ret"), jmp(".Lm4b_rc_out"), label(".Lm4b_rc_nojit"), mov_rrip(6, "m4b_opt_call_cstr"), cmp_ri(6, 0), jcc("e", ".Lm4b_rc_ret"), lea_rip(7, "xa_exports_table"), call("rt_find_export"), cmp_ri(0, 0), jcc("ne", ".Lm4b_rc_found"), lea_rip(7, "m4b_msg_bad_call"), add_ri(7, 2), jmp("rt_fatal_str"), label(".Lm4b_rc_found"), mov_mr(5, -64, 0), mov_rrip(1, "m4b_opt_bench"), cmp_ri(1, 0), jcc("g", ".Lm4b_rc_hi"), mov_ri(1, 1), label(".Lm4b_rc_hi"), mov_mr(5, -48, 1), mov_mr(5, -56, 1), mov_rrip(0, "m4b_opt_bench"), cmp_ri(0, 0), jcc("le", ".Lm4b_rc_blp"), mov_ri(0, 228), mov_ri(7, 1), lea_rip(6, "m4b_bench_ts0"), syscall(), label(".Lm4b_rc_blp"), mov_rm(7, 5, -64), mov_rrip(6, "rt_cli_call_args"), call("rt_apply_list"), mov_mr(5, -32, 0), mov_rm(1, 5, -56), sub_ri(1, 1), mov_mr(5, -56, 1), cmp_ri(1, 0), jcc("g", ".Lm4b_rc_blp"), mov_rrip(0, "m4b_opt_bench"), cmp_ri(0, 0), jcc("le", ".Lm4b_rc_out"), mov_ri(0, 228), mov_ri(7, 1), lea_rip(6, "m4b_bench_ts1"), syscall(), mov_rrip(0, "m4b_bench_ts1"), mov_rrip(1, "m4b_bench_ts0"), sub_rr(0, 1), mov_ri(2, 1000000000), imul_rr(0, 2), lea_rip(8, "m4b_bench_ts1"), mov_rm(1, 8, 8), add_rr(0, 1), lea_rip(8, "m4b_bench_ts0"), mov_rm(1, 8, 8), sub_rr(0, 1), mov_rm(1, 5, -48), mov_ri(2, 1000), imul_rr(1, 2), mov_ri(2, 0), div_r(1), mov_ri(1, 1000), mov_ri(2, 0), div_r(1), mov_mr(5, -72, 0), mov_mr(5, -80, 2), mov_ri(7, 2), lea_rip(6, "m4b_msg_bench_pfx"), add_ri(6, 2), call("rt_write_cstr"), mov_rm(6, 5, -72), mov_ri(7, 2), call("m4b_write_u64"), mov_ri(7, 2), lea_rip(6, "m4b_msg_dot"), add_ri(6, 2), call("rt_write_cstr"), mov_rm(6, 5, -80), mov_ri(7, 2), call("m4b_write_u64"), mov_ri(7, 2), lea_rip(6, "m4b_msg_nl"), add_ri(6, 2), call("rt_write_cstr"), label(".Lm4b_rc_out"), mov_rm(7, 5, -32), mov_rrip(6, "m4b_opt_raw"), mov_rrip(2, "m4b_opt_out_cstr"), mov_rrip(1, "m4b_opt_outelf_cstr"), mov_rrip(8, "m4b_opt_outelfhex_cstr"), call("rt_cli_emit_result"), call("rt_w2s_jit_cli_cleanup"), label(".Lm4b_rc_ret"), mov_rr(4, 5), pop(5), ret(), label(".Lm4b_cf_bad"), mov_ri(7, 2), lea_rip(6, "m4b_msg_bad_cli"), add_ri(6, 2), call("rt_write_cstr"), mov_ri(7, 2), mov_ri(0, 231), syscall())
 
 # Emit M4b assembly trampolines `rt_gc_entry`, `rt_call_clo` (with 6+ arg unpacker), and `rt_call_clo_vec`.
 def xa_air_m4b_tramp_clo_ir(acc):
@@ -9620,28 +9999,51 @@ def xa_air_m4b_compile_init_program(cmod, top_fn, sst):
     initregs = [3, 14, 15]
     ctx0 = make_xa_fnctx("", "", None, None, 0, 0, None, None, None, None, None, initregs, 0, None)
     qmod0 = xa_cmod_upd(cmod, _code, None, _cold, None)
-    rq = xa_init_quotes_loop(reverse(xa_cmod_xcmquos(qmod0)), ctx0, qmod0)
-    ctx2 = head(rq)
-    qmod1 = tail(rq)
-    quocode = reverse(xa_cmod_xcmcode(qmod1))
-    smod0 = xa_cmod_upd(qmod1, _code, None)
-    smod1 = xa_init_syms_loop(reverse(xa_cmod_xcmsymord(smod0)), smod0)
-    smod2 = xa_init_bigs_loop(reverse(xa_cmod_xcmbigord(smod1)), smod1)
-    symbigcode = reverse(xa_cmod_xcmcode(smod2))
-    nslots0 = (3 + xa_fnctx_xfcmaxslot(ctx2))
-    nslots = (al_wrap((nslots0 + 1)) if al_num_eq((nslots0 & 1), 0) else nslots0)
-    buf = xa_asm(None, label("xa_init_program"))
-    buf_2 = xa_rt_pro_with(nslots, 0, buf)
-    buf_3 = xa_rev_prepend(symbigcode, buf_2)
-    buf_4 = xa_rev_prepend(quocode, buf_3)
-    topcode = (None if (xa_cmod_xcmtops(smod2) is None) else xa_asm(None, call(("xfn_" + top_fn))))
-    tpr = xa_emit_init_topcode(topcode, True, smod2, buf_4)
-    smod2b = tail(tpr)
-    buf_5 = xa_rt_epi_onto(head(tpr))
-    opt = xa_peephole_for_mod(reverse(buf_5), smod2b)
-    sst2 = xa_stream_add_ir(opt, 4194304, sst)
-    smod3 = xa_cmod_upd(smod2b, _code, None)
-    return cons(smod3, sst2)
+    rquos = reverse(xa_cmod_xcmquos(qmod0))
+    if (xa_list_len(rquos) >= 16):
+        pi = xa_init_preintern_quotes(rquos, 0, 0, 0, None, qmod0)
+        maxs = nth(0, pi)
+        totw = nth(1, pi)
+        wquos = nth(2, pi)
+        smod2 = nth(3, pi)
+        nslots0 = (3 + maxs)
+        nslots = (al_wrap((nslots0 + 1)) if al_num_eq((nslots0 & 1), 0) else nslots0)
+        objpfx = xa_cmod_xcmobjpfx(smod2)
+        pbuf0 = xa_asm(None, label("xa_init_program"))
+        pbuf1 = xa_rt_pro_with(nslots, 0, pbuf0)
+        pbuf2 = xa_init_syms_buf(reverse(xa_cmod_xcmsymord(smod2)), objpfx, pbuf1)
+        pbuf3 = xa_init_bigs_buf(reverse(xa_cmod_xcmbigord(smod2)), objpfx, pbuf2)
+        sst1 = xa_stream_add_ir(xa_peephole_for_mod(reverse(pbuf3), smod2), 4194304, sst)
+        sst2 = xa_init_stream_par_quotes(wquos, totw, 0, xa_cmod_o2_p(smod2), smod2, 4194304, sst1)
+        topcode = (None if (xa_cmod_xcmtops(smod2) is None) else xa_asm(None, call(("xfn_" + top_fn))))
+        tpr = xa_emit_init_topcode(topcode, True, smod2, None)
+        smod2b = tail(tpr)
+        tbuf = xa_rt_epi_onto(head(tpr))
+        sst3 = xa_stream_add_ir(xa_peephole_for_mod(reverse(tbuf), smod2b), 4194304, sst2)
+        smod3 = xa_cmod_upd(smod2b, _code, None)
+        return cons(smod3, sst3)
+    else:
+        rq = xa_init_quotes_loop(rquos, ctx0, qmod0)
+        ctx2 = head(rq)
+        qmod1 = tail(rq)
+        quocode = reverse(xa_cmod_xcmcode(qmod1))
+        smod2 = xa_cmod_upd(qmod1, _code, None)
+        objpfx = xa_cmod_xcmobjpfx(smod2)
+        nslots0 = (3 + xa_fnctx_xfcmaxslot(ctx2))
+        nslots = (al_wrap((nslots0 + 1)) if al_num_eq((nslots0 & 1), 0) else nslots0)
+        buf = xa_asm(None, label("xa_init_program"))
+        buf_2 = xa_rt_pro_with(nslots, 0, buf)
+        buf_3 = xa_init_syms_buf(reverse(xa_cmod_xcmsymord(smod2)), objpfx, buf_2)
+        buf_4 = xa_init_bigs_buf(reverse(xa_cmod_xcmbigord(smod2)), objpfx, buf_3)
+        buf_5 = xa_rev_prepend(quocode, buf_4)
+        topcode = (None if (xa_cmod_xcmtops(smod2) is None) else xa_asm(None, call(("xfn_" + top_fn))))
+        tpr = xa_emit_init_topcode(topcode, True, smod2, buf_5)
+        smod2b = tail(tpr)
+        buf_6 = xa_rt_epi_onto(head(tpr))
+        opt = xa_peephole_for_mod(reverse(buf_6), smod2b)
+        sst2 = xa_stream_add_ir(opt, 4194304, sst)
+        smod3 = xa_cmod_upd(smod2b, _code, None)
+        return cons(smod3, sst2)
 
 # Resolve referenced builtin closure labels (`rt_clo_*`) to their underlying runtime function names as tree-shaking roots.
 def xa_air_m4b_bclo_target_fns(refs, tbl, acc):
@@ -9671,7 +10073,7 @@ def xa_air_m4b_merge_bclos(a, b):
 
 # Build the set of runtime functions directly called by M4b trampolines, quote/bignum init, and builtin closures for RT tree-shaking.
 def xa_air_m4b_extra_roots_opts(cmod, bclo_refs, bclo_tbl, uses_jit_p):
-    r0a = ["rt_gc_run", "rt_intern_buf", "rt_err_notfn", "rt_err_arity", "rt_err_arity_clo", "rt_err_type", "rt_err_catch_depth", "rt_fatal_str", "rt_b_vec", "rt_arena_unwind_to", "rt_arena_unwind_to_depth", "rt_sigaction_ign_pipe", "rt_init_main_stk", "rt_freeze_const_globals", "rt_find_export", "rt_b_format_sexp", "rt_write_cstr", "rt_write_all", "rt_b_string_to_number", "rt_b_number_to_string", "rt_w1s_str_from_cstr", "rt_b_cons", "rt_b_reverse", "rt_b_parse_lisp", "rt_b_car", "rt_apply_list", "rt_cstr_to_num", "rt_w2s_cstr_len", "rt_prim_oob", "rt_sb_stack_err", "rt_alloc", "rt_alloc_slow", "rt_rem_slot", "rt_cli_file_arg", "rt_cli_aln_file_arg", "rt_cli_emit_result"]
+    r0a = ["rt_gc_run", "rt_intern_buf", "rt_err_notfn", "rt_err_arity", "rt_err_arity_clo", "rt_err_type", "rt_err_catch_depth", "rt_fatal_str", "rt_b_vec", "rt_arena_unwind_to", "rt_arena_unwind_to_depth", "rt_sigaction_ign_pipe", "rt_init_main_stk", "rt_w1s_init_heap", "rt_freeze_const_globals", "rt_find_export", "rt_b_format_sexp", "rt_write_cstr", "rt_write_all", "rt_b_string_to_number", "rt_b_number_to_string", "rt_w1s_str_from_cstr", "rt_b_cons", "rt_b_reverse", "rt_b_parse_lisp", "rt_cli_args_list", "rt_b_car", "rt_apply_list", "rt_cstr_to_num", "rt_w2s_cstr_len", "rt_prim_oob", "rt_sb_stack_err", "rt_alloc", "rt_alloc_slow", "rt_rem_slot", "rt_cli_file_arg", "rt_cli_aln_file_arg", "rt_cli_emit_result"]
     r0 = (cons("rt_sandbox_worker_main", cons("rt_w2s_jit_cli_exec", cons("rt_w2s_jit_cli_cleanup", r0a))) if al_truthy(uses_jit_p) else r0a)
     r1 = (r0 if (xa_cmod_xcmbigord(cmod) is None) else cons("rt_cstr_to_num", r0))
     r2 = (r1 if (xa_cmod_xcmquos(cmod) is None) else cons("rt_b_cons", cons("rt_b_map_from_pairs", cons("rt_b_f64", cons("rt_cstr_to_num", r1)))))

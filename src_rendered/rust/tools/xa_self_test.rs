@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 634 fns, 0 structs | 303 effectful]
+// [Alien pure view (rust) | 636 fns, 0 structs | 304 effectful]
 // effects: sys-exec=112, spawn=14, io=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -6826,7 +6826,18 @@ pub fn xat_run_p15e_uniq(comp: Val, td: Val) -> Val {
     xat_first_err(vec![xat_p15u_checks(comp, lp, None), xat_p15u_checks(comp, lp, true)])
 }
 
-/// Phase 15: run untrusted JIT Tier-1, AOT E3/D1/A-H2, Phase 15E unique-entry checks, Tier-2 seccomp-bpf isolation, and CLI `--safe-jit`.
+/// Return the Phase 15 Tier-2 64 MiB `--max-bytes 67108864` guest fixture verifying isolated workers skip the 4x nursery reservation (opus-o2audit F2).
+pub fn xat_p15_iso_64m_src() -> Val {
+    string_join(vec!["(def p15-iso-mk-defs (i acc)", "  (if (fx< i 0)", "    acc", "    (let ((nm (sym (cat \"f\" (str i)))))", "      (p15-iso-mk-defs (fx- i 1)", "        (cons (list 'def nm '(a b c d)", "                (list 'let '((x (fx+ a b)) (y (fx- c d)))", "                  (list 'if '(fx> x y) (list 'fx+ '(fx* x 3) i) (list 'fx- '(fx* y 5) i))))", "              acc)))))", "(def p15-iso-64m-run () !jit", "  (let* ((forms (p15-iso-mk-defs 199", "                  (list '(def guest ()", "                           (let* ((a (i64-vec-make 2600000 1))", "                                  (b (i64-vec-make 5780000 2)))", "                             (fx+ (i64-vec-ref a 0) (fx+ (i64-vec-ref b 0) (f0 1 2 3 4))))))))", "         (r-sb (xa-jit-sandbox forms \"guest\" nil \"none\" 67108864 50000000))", "         (r-iso (xa-jit-sandbox-isolated forms \"guest\" nil \"none\" 67108864 50000000 20000)))", "    (list r-sb r-iso)))"], "\n")
+}
+
+/// Verify `xa-peep-op-modifies-reg-p` and `xa-peephole-o2` preserve live moves around `movsx-rr` (op 145, opus-o2audit F3).
+// !caps: !exec
+pub fn xat_check_p15_peep_f3(comp: Val) -> Val {
+    xat_first_err(vec![xat_expect_ok_exact(vec![comp, "--call", "xa-peephole-o2", "--args", "(((1 0 3) (145 32 0 2) (1 3 0) (21)))"], "((1 0 3) (145 32 0 2) (1 3 0) (21))", "Phase15-F3 peephole movsx-rr roundtrip keep"), xat_expect_ok_exact(vec![comp, "--call", "xa-peep-op-modifies-reg-p", "--args", "((145 32 0 2) 0)"], "t", "Phase15-F3 movsx-rr-32 dst=rax"), xat_expect_ok_exact(vec![comp, "--call", "xa-peep-op-modifies-reg-p", "--args", "((145 32 0 2) 2)"], "nil", "Phase15-F3 movsx-rr-32 src=rdx"), xat_expect_ok_exact(vec![comp, "--call", "xa-peep-op-modifies-reg-p", "--args", "((145 8 0 2) 8)"], "nil", "Phase15-F3 movsx-rr-8 width!=r8"), xat_expect_ok_exact(vec![comp, "--call", "xa-peep-op-modifies-reg-p", "--args", "((145 16 1 2) 1)"], "t", "Phase15-F3 movsx-rr-16 dst=rcx"), xat_expect_ok_exact(vec![comp, "--call", "xa-peep-op-modifies-reg-p", "--args", "((76 \"e\" 0 2) 0)"], "t", "Phase15-F3 cmovcc dst=rax"), xat_expect_ok_exact(vec![comp, "--call", "xa-peep-op-modifies-reg-p", "--args", "((140 \"e\" 0) 0)"], "t", "Phase15-F3 setcc dst=rax"), xat_expect_ok_exact(vec![comp, "--call", "xa-peep-op-modifies-reg-p", "--args", "((56 0 2) 0)"], "t", "Phase15-F3 mov32 dst=rax"), xat_expect_ok_exact(vec![comp, "--call", "xa-peep-op-modifies-reg-p", "--args", "((3 5 -8 0) 0)"], "nil", "Phase15-F3 store no-gpr-write")])
+}
+
+/// Phase 15: run untrusted JIT Tier-1, AOT E3/D1/A-H2, Phase 15E unique-entry checks, Tier-2 seccomp-bpf isolation, F2/F3 regressions, and CLI `--safe-jit`.
 // !caps: (!io !fs !exec)
 pub fn xat_run_phase15(cfg: Val, td: Val) -> Val {
     let t0 = sys_time_ns();
@@ -6834,9 +6845,11 @@ pub fn xat_run_phase15(cfg: Val, td: Val) -> Val {
     let cli_bin = cfg.get("cli");
     let lp1 = xat_path_join(td, "p15_tier1.aln");
     let lp2 = xat_path_join(td, "p15_tier2.aln");
+    let lp3 = xat_path_join(td, "p15_iso_64m.aln");
     write_file(lp1, xat_p15_tier1_src());
     write_file(lp2, xat_p15_tier2_src());
-    let err = xat_first_err(vec![xat_cmd_call_ok(comp, "--jit-aln", lp1, "p15-tier1-run", "\"OK\"", "Phase15A Tier1 untrusted JIT"), xat_expect_ok_exact(vec![comp, "--gc-size", "65536", "--jit-aln", lp1, "--call", "p15-tier1-run"], "\"OK\"", "Phase15A Tier1 untrusted JIT GC64K"), xat_run_p15b_aot(comp, td), xat_run_p15e_uniq(comp, td), xat_cmd_call_ok(comp, "--jit-aln", lp2, "p15-tier2-run", "\"OK\"", "Phase15C Tier2 seccomp-bpf isolated JIT"), xat_expect_ok_exact(vec![comp, "--gc-size", "65536", "--jit-aln", lp2, "--call", "p15-tier2-run"], "\"OK\"", "Phase15C Tier2 seccomp-bpf isolated JIT GC64K"), xat_run_p15d_cli(cli_bin, comp, td)]);
+    write_file(lp3, xat_p15_iso_64m_src());
+    let err = xat_first_err(vec![xat_cmd_call_ok(comp, "--jit-aln", lp1, "p15-tier1-run", "\"OK\"", "Phase15A Tier1 untrusted JIT"), xat_expect_ok_exact(vec![comp, "--gc-size", "65536", "--jit-aln", lp1, "--call", "p15-tier1-run"], "\"OK\"", "Phase15A Tier1 untrusted JIT GC64K"), xat_run_p15b_aot(comp, td), xat_run_p15e_uniq(comp, td), xat_cmd_call_ok(comp, "--jit-aln", lp2, "p15-tier2-run", "\"OK\"", "Phase15C Tier2 seccomp-bpf isolated JIT"), xat_expect_ok_exact(vec![comp, "--gc-size", "65536", "--jit-aln", lp2, "--call", "p15-tier2-run"], "\"OK\"", "Phase15C Tier2 seccomp-bpf isolated JIT GC64K"), xat_cmd_call_ok(comp, "--jit-aln", lp3, "p15-iso-64m-run", "(#(ok 12) #(ok 12))", "Phase15C Tier2 isolated 64MiB guest budget (F2)"), xat_check_p15_peep_f3(comp), xat_run_p15d_cli(cli_bin, comp, td)]);
     if (!err.is_none()) {
         err
     } else {

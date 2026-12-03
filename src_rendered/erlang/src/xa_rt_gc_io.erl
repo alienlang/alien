@@ -78,95 +78,96 @@ xa_rt_emit_data_msgs_onto(Acc) ->
     _Th28 = xa_rt_data_cstr("rt_msg_dot", ".", _Th27),
     _Th29 = xa_rt_data_cstr("rt_fl_call", "--call", _Th28),
     _Th30 = xa_rt_data_cstr("rt_fl_args", "--args", _Th29),
-    _Th31 = xa_rt_data_cstr("rt_fl_arg", "--arg", _Th30),
-    _Th32 = xa_rt_data_cstr("rt_fl_intarg", "--int-arg", _Th31),
-    _Th33 = xa_rt_data_cstr("rt_fl_filearg", "--file-arg", _Th32),
-    _Th34 = xa_rt_data_cstr("rt_fl_filearg2", "--file-arg2", _Th33),
-    _Th35 = xa_rt_data_cstr("rt_fl_lisparg", "--aln-file-arg", _Th34),
-    _Th36 = xa_rt_data_cstr("rt_fl_out", "--out", _Th35),
-    _Th37 = xa_rt_data_cstr("rt_fl_outelf", "--out-elf-hex", _Th36),
-    _Th38 = xa_rt_data_cstr("rt_fl_outelfraw", "--out-elf", _Th37),
-    _Th39 = xa_rt_data_cstr("rt_fl_raw", "--raw", _Th38),
-    _Th40 = xa_rt_data_cstr("rt_fl_fmtprog", "--format-program", _Th39),
-    _Th41 = xa_rt_data_cstr("rt_fl_bench", "--bench", _Th40),
-    _Th42 = xa_rt_data_cstr("rt_fl_gcstats", "--gc-stats", _Th41),
-    _Th43 = xa_rt_data_cstr("rt_fl_gcsize", "--gc-size", _Th42),
-    _Th44 = xa_rt_data_cstr("rt_fl_gcthresh", "--gc-thresh", _Th43),
-    _Th45 = xa_rt_data_cstr("rt_fl_jitlisp", "--jit-aln", _Th44),
-    _Th46 = xa_rt_data_cstr("rt_fl_lispman", "--aln-manifest", _Th45),
-    _Th47 = xa_rt_data_cstr("rt_fl_rinit", "--repl-init", _Th46),
-    _Th48 = xa_rt_data_cstr("rt_fl_rstep", "--repl-step", _Th47),
-    _Th49 = xa_rt_data_cstr("rt_fl_rreply", "--repl-reply", _Th48),
-    _Th50 = xa_rt_data_cstr("rt_fl_tsep", "--turn-sep", _Th49),
-    _Th51 = xa_rt_data_cstr("rt_fl_sfile", "--script-file", _Th50),
-    _Th52 = xa_rt_data_cstr("rt_msg_bt_hdr", "Backtrace:\n", _Th51),
-    _Th53 = xa_rt_data_cstr("rt_msg_bt_at", "  at ", _Th52),
-    _Th54 = xa_rt_data_cstr("rt_msg_bt_top", "<top-level>", _Th53),
-    _Th55 = xa_rt_data_cstr("rt_msg_turn_h1", "===TURN ", _Th54),
-    _Th56 = xa_rt_data_cstr("rt_msg_turn_h2", "===\n", _Th55),
-    _Th57 = xa_rt_data_cstr("rt_msg_turn_e1", "\n===END_TURN ", _Th56),
-    _Th58 = xa_rt_data_cstr("rt_name_jit_comp", "xa-jit-compile", _Th57),
-    _Th59 = xa_rt_data_cstr("rt_name_pfx_build", "xa-rt-stream-prefix", _Th58),
-    _Th60 = xa_rt_data_cstr("rt_name_comp_pfx", "xa-stream-compile-pfx", _Th59),
-    _Th61 = xa_rt_data_cstr("rt_msg_jit_oom", "JIT mmap/mprotect failed or overflow\n", _Th60),
-    _Th62 = xa_rt_data_cstr("rt_fl_profile", "--profile", _Th61),
-    _Th63 = xa_rt_data_cstr("rt_fl_profjson", "--profile-json", _Th62),
-    _Th64 = xa_rt_data_cstr("rt_fl_compd", "--compile-daemon", _Th63),
-    _Th65 = xa_rt_data_cstr("rt_fl_sbworker", "--sandbox-worker", _Th64),
-    _Th66 = xa_rt_data_cstr("rt_fl_notypecheck", "--no-typecheck", _Th65),
-    _Th67 = xa_rt_data_cstr("rt_msg_prof_hdr", "PROFILE_TOP:\n", _Th66),
-    _Th68 = xa_rt_data_cstr("rt_msg_prof_calls", " calls=", _Th67),
-    _Th69 = xa_rt_data_cstr("rt_msg_prof_cyc", " cycles=", _Th68),
-    _Th70 = xa_rt_data_cstr("rt_msg_profj_hdr", "{\"profile\":[", _Th69),
-    _Th71 = xa_rt_data_cstr("rt_msg_profj_fn", "{\"fn\":\"", _Th70),
-    _Th72 = xa_rt_data_cstr("rt_msg_profj_calls", "\",\"calls\":", _Th71),
-    _Th73 = xa_rt_data_cstr("rt_msg_profj_cyc", ",\"cycles\":", _Th72),
-    _Th74 = xa_rt_data_cstr("rt_msg_profj_rbrace", "}", _Th73),
-    _Th75 = xa_rt_data_cstr("rt_msg_profj_comma", ",", _Th74),
-    _Th76 = xa_rt_data_cstr("rt_msg_profj_end", "]}\n", _Th75),
-    _Th77 = xa_rt_data_cstr("rt_msg_profj_esc_q", "\\\"", _Th76),
-    _Th78 = xa_rt_data_cstr("rt_msg_profj_esc_bs", "\\\\", _Th77),
-    _Th79 = xa_rt_data_cstr("rt_msg_profj_qmark", "?", _Th78),
-    _Th80 = xa_rt_data_q("rt_msg_vec_open", 10275, _Th79),
-    _Th81 = xa_rt_data_q("rt_msg_vec_close", 41, _Th80),
-    _Th82 = xa_rt_data_cstr("rt_msg_map_pfx", "#<map:", _Th81),
-    _Th83 = xa_rt_data_cstr("rt_msg_pid_pfx", "#<pid:", _Th82),
-    _Th84 = xa_rt_data_cstr("rt_msg_i64v_pfx", "#<i64-vec:", _Th83),
-    _Th85 = xa_rt_data_cstr("rt_msg_f32v_pfx", "#<f32-vec:", _Th84),
-    _Th86 = xa_rt_data_cstr("rt_msg_i32v_pfx", "#<i32-vec:", _Th85),
-    _Th87 = xa_rt_data_cstr("rt_msg_f64v_pfx", "#<f64-vec:", _Th86),
-    _Th88 = xa_rt_data_cstr("rt_msg_u8v_pfx", "#<u8-vec:", _Th87),
-    _Th89 = xa_rt_data_cstr("rt_msg_gt", ">", _Th88),
-    _Th90 = xa_rt_data_cstr("rt_msg_not_map", "Expected map\n", _Th89),
-    _Th91 = xa_rt_data_cstr("rt_msg_not_pid", "Expected pid\n", _Th90),
-    _Th92 = xa_rt_data_cstr("rt_msg_clone_err", "Actor clone failed\n", _Th91),
-    _Th93 = xa_rt_data_cstr("rt_msg_net_err", "Network syscall error\n", _Th92),
-    _Th94 = xa_rt_data_cstr("rt_msg_msg_err", "Unserializable message value\n", _Th93),
-    _Th95 = xa_rt_data_cstr("rt_sym_down_cstr", "down", _Th94),
-    _Th96 = xa_rt_data_cstr("rt_sym_normal_cstr", "normal", _Th95),
-    _Th97 = xa_rt_data_cstr("rt_sym_timeout_cstr", "timeout", _Th96),
-    _Th98 = xa_rt_data_cstr("rt_sym_ok_cstr", "ok", _Th97),
-    _Th99 = xa_rt_data_cstr("rt_sym_error_cstr", "error", _Th98),
-    _Th100 = xa_rt_data_cstr("rt_sym_noproc_cstr", "noproc", _Th99),
-    _Th101 = xa_rt_pl_errdata(_Th100),
-    _Th102 = xa_rt_data_cstr("rt_msg_parse_vdot", "Dotted pair syntax not allowed inside vector literal\n", _Th101),
-    _Th103 = xa_rt_data_cstr("rt_msg_parse_err", "Lisp parse error\n", _Th102),
-    _Th104 = xa_rt_data_cstr("rt_msg_ok_pfx", "OK ", _Th103),
-    _Th105 = xa_rt_data_cstr("rt_sym_quote_cstr", "quote", _Th104),
-    _Th106 = xa_rt_data_cstr("rt_sym_qq_cstr", "quasiquote", _Th105),
-    _Th107 = xa_rt_data_cstr("rt_sym_unq_cstr", "unquote", _Th106),
-    _Th108 = xa_rt_data_cstr("rt_sym_unqs_cstr", "unquote-splicing", _Th107),
-    _Th109 = xa_rt_data_cstr("rt_sym_dot_cstr", ".", _Th108),
-    _Th110 = xa_rt_data_cstr("rt_sym_veclit_cstr", "__xa_vec_lit", _Th109),
-    _Th111 = xa_rt_data_cstr("rt_fl_dashdash", "--", _Th110),
-    _Th112 = xa_rt_data_cstr("rt_cstr_xa_cli_main", "xa-cli-main", _Th111),
-    _Th113 = xa_rt_data_cstr("rt_cstr_pfx_usrbin", "/usr/bin/", _Th112),
-    _Th114 = xa_rt_data_cstr("rt_cstr_pfx_bin", "/bin/", _Th113),
-    _Th115 = xa_rt_data_cstr("rt_cstr_pfx_usrlocbin", "/usr/local/bin/", _Th114),
-    _Th116 = xa_rt_data_cstr("rt_env_profjson", "ALIEN_PROFILE_JSON=", _Th115),
-    _Th117 = xa_rt_data_cstr("rt_env_gcstats", "ALIEN_GC_STATS=", _Th116),
-    _Th118 = xa_rt_data_cstr("rt_env_no_shani", "ALIEN_NO_SHA_NI=", _Th117),
-    xa_rt_emit_sandbox_data_onto(_Th118).
+    _Th31 = xa_rt_data_cstr("rt_msg_cli_args", "invalid --args: expected exactly one proper list\n", _Th30),
+    _Th32 = xa_rt_data_cstr("rt_fl_arg", "--arg", _Th31),
+    _Th33 = xa_rt_data_cstr("rt_fl_intarg", "--int-arg", _Th32),
+    _Th34 = xa_rt_data_cstr("rt_fl_filearg", "--file-arg", _Th33),
+    _Th35 = xa_rt_data_cstr("rt_fl_filearg2", "--file-arg2", _Th34),
+    _Th36 = xa_rt_data_cstr("rt_fl_lisparg", "--aln-file-arg", _Th35),
+    _Th37 = xa_rt_data_cstr("rt_fl_out", "--out", _Th36),
+    _Th38 = xa_rt_data_cstr("rt_fl_outelf", "--out-elf-hex", _Th37),
+    _Th39 = xa_rt_data_cstr("rt_fl_outelfraw", "--out-elf", _Th38),
+    _Th40 = xa_rt_data_cstr("rt_fl_raw", "--raw", _Th39),
+    _Th41 = xa_rt_data_cstr("rt_fl_fmtprog", "--format-program", _Th40),
+    _Th42 = xa_rt_data_cstr("rt_fl_bench", "--bench", _Th41),
+    _Th43 = xa_rt_data_cstr("rt_fl_gcstats", "--gc-stats", _Th42),
+    _Th44 = xa_rt_data_cstr("rt_fl_gcsize", "--gc-size", _Th43),
+    _Th45 = xa_rt_data_cstr("rt_fl_gcthresh", "--gc-thresh", _Th44),
+    _Th46 = xa_rt_data_cstr("rt_fl_jitlisp", "--jit-aln", _Th45),
+    _Th47 = xa_rt_data_cstr("rt_fl_lispman", "--aln-manifest", _Th46),
+    _Th48 = xa_rt_data_cstr("rt_fl_rinit", "--repl-init", _Th47),
+    _Th49 = xa_rt_data_cstr("rt_fl_rstep", "--repl-step", _Th48),
+    _Th50 = xa_rt_data_cstr("rt_fl_rreply", "--repl-reply", _Th49),
+    _Th51 = xa_rt_data_cstr("rt_fl_tsep", "--turn-sep", _Th50),
+    _Th52 = xa_rt_data_cstr("rt_fl_sfile", "--script-file", _Th51),
+    _Th53 = xa_rt_data_cstr("rt_msg_bt_hdr", "Backtrace:\n", _Th52),
+    _Th54 = xa_rt_data_cstr("rt_msg_bt_at", "  at ", _Th53),
+    _Th55 = xa_rt_data_cstr("rt_msg_bt_top", "<top-level>", _Th54),
+    _Th56 = xa_rt_data_cstr("rt_msg_turn_h1", "===TURN ", _Th55),
+    _Th57 = xa_rt_data_cstr("rt_msg_turn_h2", "===\n", _Th56),
+    _Th58 = xa_rt_data_cstr("rt_msg_turn_e1", "\n===END_TURN ", _Th57),
+    _Th59 = xa_rt_data_cstr("rt_name_jit_comp", "xa-jit-compile", _Th58),
+    _Th60 = xa_rt_data_cstr("rt_name_pfx_build", "xa-rt-stream-prefix", _Th59),
+    _Th61 = xa_rt_data_cstr("rt_name_comp_pfx", "xa-stream-compile-pfx", _Th60),
+    _Th62 = xa_rt_data_cstr("rt_msg_jit_oom", "JIT mmap/mprotect failed or overflow\n", _Th61),
+    _Th63 = xa_rt_data_cstr("rt_fl_profile", "--profile", _Th62),
+    _Th64 = xa_rt_data_cstr("rt_fl_profjson", "--profile-json", _Th63),
+    _Th65 = xa_rt_data_cstr("rt_fl_compd", "--compile-daemon", _Th64),
+    _Th66 = xa_rt_data_cstr("rt_fl_sbworker", "--sandbox-worker", _Th65),
+    _Th67 = xa_rt_data_cstr("rt_fl_notypecheck", "--no-typecheck", _Th66),
+    _Th68 = xa_rt_data_cstr("rt_msg_prof_hdr", "PROFILE_TOP:\n", _Th67),
+    _Th69 = xa_rt_data_cstr("rt_msg_prof_calls", " calls=", _Th68),
+    _Th70 = xa_rt_data_cstr("rt_msg_prof_cyc", " cycles=", _Th69),
+    _Th71 = xa_rt_data_cstr("rt_msg_profj_hdr", "{\"profile\":[", _Th70),
+    _Th72 = xa_rt_data_cstr("rt_msg_profj_fn", "{\"fn\":\"", _Th71),
+    _Th73 = xa_rt_data_cstr("rt_msg_profj_calls", "\",\"calls\":", _Th72),
+    _Th74 = xa_rt_data_cstr("rt_msg_profj_cyc", ",\"cycles\":", _Th73),
+    _Th75 = xa_rt_data_cstr("rt_msg_profj_rbrace", "}", _Th74),
+    _Th76 = xa_rt_data_cstr("rt_msg_profj_comma", ",", _Th75),
+    _Th77 = xa_rt_data_cstr("rt_msg_profj_end", "]}\n", _Th76),
+    _Th78 = xa_rt_data_cstr("rt_msg_profj_esc_q", "\\\"", _Th77),
+    _Th79 = xa_rt_data_cstr("rt_msg_profj_esc_bs", "\\\\", _Th78),
+    _Th80 = xa_rt_data_cstr("rt_msg_profj_qmark", "?", _Th79),
+    _Th81 = xa_rt_data_q("rt_msg_vec_open", 10275, _Th80),
+    _Th82 = xa_rt_data_q("rt_msg_vec_close", 41, _Th81),
+    _Th83 = xa_rt_data_cstr("rt_msg_map_pfx", "#<map:", _Th82),
+    _Th84 = xa_rt_data_cstr("rt_msg_pid_pfx", "#<pid:", _Th83),
+    _Th85 = xa_rt_data_cstr("rt_msg_i64v_pfx", "#<i64-vec:", _Th84),
+    _Th86 = xa_rt_data_cstr("rt_msg_f32v_pfx", "#<f32-vec:", _Th85),
+    _Th87 = xa_rt_data_cstr("rt_msg_i32v_pfx", "#<i32-vec:", _Th86),
+    _Th88 = xa_rt_data_cstr("rt_msg_f64v_pfx", "#<f64-vec:", _Th87),
+    _Th89 = xa_rt_data_cstr("rt_msg_u8v_pfx", "#<u8-vec:", _Th88),
+    _Th90 = xa_rt_data_cstr("rt_msg_gt", ">", _Th89),
+    _Th91 = xa_rt_data_cstr("rt_msg_not_map", "Expected map\n", _Th90),
+    _Th92 = xa_rt_data_cstr("rt_msg_not_pid", "Expected pid\n", _Th91),
+    _Th93 = xa_rt_data_cstr("rt_msg_clone_err", "Actor clone failed\n", _Th92),
+    _Th94 = xa_rt_data_cstr("rt_msg_net_err", "Network syscall error\n", _Th93),
+    _Th95 = xa_rt_data_cstr("rt_msg_msg_err", "Unserializable message value\n", _Th94),
+    _Th96 = xa_rt_data_cstr("rt_sym_down_cstr", "down", _Th95),
+    _Th97 = xa_rt_data_cstr("rt_sym_normal_cstr", "normal", _Th96),
+    _Th98 = xa_rt_data_cstr("rt_sym_timeout_cstr", "timeout", _Th97),
+    _Th99 = xa_rt_data_cstr("rt_sym_ok_cstr", "ok", _Th98),
+    _Th100 = xa_rt_data_cstr("rt_sym_error_cstr", "error", _Th99),
+    _Th101 = xa_rt_data_cstr("rt_sym_noproc_cstr", "noproc", _Th100),
+    _Th102 = xa_rt_pl_errdata(_Th101),
+    _Th103 = xa_rt_data_cstr("rt_msg_parse_vdot", "Dotted pair syntax not allowed inside vector literal\n", _Th102),
+    _Th104 = xa_rt_data_cstr("rt_msg_parse_err", "Lisp parse error\n", _Th103),
+    _Th105 = xa_rt_data_cstr("rt_msg_ok_pfx", "OK ", _Th104),
+    _Th106 = xa_rt_data_cstr("rt_sym_quote_cstr", "quote", _Th105),
+    _Th107 = xa_rt_data_cstr("rt_sym_qq_cstr", "quasiquote", _Th106),
+    _Th108 = xa_rt_data_cstr("rt_sym_unq_cstr", "unquote", _Th107),
+    _Th109 = xa_rt_data_cstr("rt_sym_unqs_cstr", "unquote-splicing", _Th108),
+    _Th110 = xa_rt_data_cstr("rt_sym_dot_cstr", ".", _Th109),
+    _Th111 = xa_rt_data_cstr("rt_sym_veclit_cstr", "__xa_vec_lit", _Th110),
+    _Th112 = xa_rt_data_cstr("rt_fl_dashdash", "--", _Th111),
+    _Th113 = xa_rt_data_cstr("rt_cstr_xa_cli_main", "xa-cli-main", _Th112),
+    _Th114 = xa_rt_data_cstr("rt_cstr_pfx_usrbin", "/usr/bin/", _Th113),
+    _Th115 = xa_rt_data_cstr("rt_cstr_pfx_bin", "/bin/", _Th114),
+    _Th116 = xa_rt_data_cstr("rt_cstr_pfx_usrlocbin", "/usr/local/bin/", _Th115),
+    _Th117 = xa_rt_data_cstr("rt_env_profjson", "ALIEN_PROFILE_JSON=", _Th116),
+    _Th118 = xa_rt_data_cstr("rt_env_gcstats", "ALIEN_GC_STATS=", _Th117),
+    _Th119 = xa_rt_data_cstr("rt_env_no_shani", "ALIEN_NO_SHA_NI=", _Th118),
+    xa_rt_emit_sandbox_data_onto(_Th119).
 
 %% Emit sandbox, capability, stack-overflow, file-I/O, and sys-exec error message C strings in .data.
 xa_rt_emit_sandbox_data_onto(Acc) ->
@@ -307,10 +308,11 @@ xa_rt_emit_itt_rlim_inf_onto(Res, Acc) ->
 %% Map the thread nursery of soft size [rbp-40]; rax = base. The main thread (kind [rbp-16] = 0) first tries to reserve
 %% 4x that size as demand-paged MAP_NORESERVE memory and records it in rt_nur_rsv_base/end, so a with-arena scope that
 %% outgrows the nursery keeps bump-allocating there (xa-rt-emit-arena-grow-onto) instead of copying its live
-%% temporaries in a minor GC. With a finite RLIMIT_AS/RLIMIT_DATA, or if that mapping fails (e.g. strict overcommit),
-%% it maps just the nursery, with no growth.
+%% temporaries in a minor GC. Isolated sandbox workers (rt_opt_sbworker != 0, whose RLIMIT_AS is installed later and
+%% whose region growth is disabled), finite RLIMIT_AS/RLIMIT_DATA, or mapping failure fall back to mapping just the
+%% nursery with no growth.
 xa_rt_emit_itt_nursery_map_onto(Acc) ->
-    xa_asm(Acc, mov_rm(2, 5, -16), cmp_ri(2, 0), jcc("ne", "rt_itt_nmap1"), xa_rt_emit_itt_rlim_inf_onto(9), xa_rt_emit_itt_rlim_inf_onto(2), mov_rm(6, 5, -40), shl_ri(6, 2), mov_ri(0, 9), mov_ri(7, 0), mov_ri(2, 3), mov_ri(10, 16418), mov_ri(8, -1), mov_ri(9, 0), syscall(), cmp_ri(0, -4096), jcc("a", "rt_itt_nmap1"), mov_ripr("rt_nur_rsv_base", 0), mov_rm(6, 5, -40), shl_ri(6, 2), add_rr(6, 0), mov_ripr("rt_nur_rsv_end", 6), jmp("rt_itt_nrsv"), label("rt_itt_nmap1"), mov_rm(6, 5, -40), mov_ri(0, 9), mov_ri(7, 0), mov_ri(2, 3), mov_ri(10, 34), mov_ri(8, -1), mov_ri(9, 0), syscall(), fun xa_rt_itt_chk/1, label("rt_itt_nrsv")).
+    xa_asm(Acc, mov_rm(2, 5, -16), cmp_ri(2, 0), jcc("ne", "rt_itt_nmap1"), mov_rrip(2, "rt_opt_sbworker"), cmp_ri(2, 0), jcc("ne", "rt_itt_nmap1"), xa_rt_emit_itt_rlim_inf_onto(9), xa_rt_emit_itt_rlim_inf_onto(2), mov_rm(6, 5, -40), shl_ri(6, 2), mov_ri(0, 9), mov_ri(7, 0), mov_ri(2, 3), mov_ri(10, 16418), mov_ri(8, -1), mov_ri(9, 0), syscall(), cmp_ri(0, -4096), jcc("a", "rt_itt_nmap1"), mov_ripr("rt_nur_rsv_base", 0), mov_rm(6, 5, -40), shl_ri(6, 2), add_rr(6, 0), mov_ripr("rt_nur_rsv_end", 6), jmp("rt_itt_nrsv"), label("rt_itt_nmap1"), mov_rm(6, 5, -40), mov_ri(0, 9), mov_ri(7, 0), mov_ri(2, 3), mov_ri(10, 34), mov_ri(8, -1), mov_ri(9, 0), syscall(), fun xa_rt_itt_chk/1, label("rt_itt_nrsv")).
 
 %% Emit rt_init_thread_tls (map TLS, nursery, old space, remset; set GS) and rt_init (bootstrap static values, t symbol, and 256 1-byte cached strings).
 xa_rt_emit_init_onto(Acc) ->
@@ -461,7 +463,7 @@ xa_rt_emit_string_downcase_append_onto(Acc) ->
 
 %% Charge sandbox fuel (1 unit per 64 bytes) for string-eq-at comparisons.
 xa_rt_emit_seqa_fuel_onto(Acc) ->
-    xa_asm(Acc, mov_rgs(0, 320), cmp_ri(0, 2), jcc("ne", "rt_seqa_sbok"), mov_rr(10, 9), shr_ri(10, 6), add_ri(10, 1), mov_rgs(0, 328), sub_rr(0, 10), mov_gsr(328, 0), jcc("le", "rt_sandbox_fuel_err"), label("rt_seqa_sbok")).
+    xa_asm(Acc, mov_rgs(0, 320), cmp_ri(0, 2), jcc("ne", "rt_seqa_sbok"), mov_rr(10, 9), shr_ri(10, 6), add_ri(10, 1), mov_rgs(0, 328), sub_rr(0, 10), mov_gsr(328, 0), jcc("l", "rt_sandbox_fuel_err"), label("rt_seqa_sbok")).
 
 %% Validate and untag fixnum index in rsi for rt_b_char_code_at.
 xa_rt_emit_cca_idx_chk_onto(Acc) ->
@@ -478,7 +480,7 @@ xa_rt_chk_fix_onto(Reg, Buf) ->
 
 %% Emit char-code-at (negative-index aware), qword-accelerated string-eq-at, sandbox-ticked string-find, and 64 MiB-capped string-join.
 xa_rt_emit_string_ext_onto(Acc) ->
-    xa_asm(Acc, label("rt_b_char_code_at"), mov_rr(0, 7), and_ri(0, 7), cmp_ri(0, 2), jcc("ne", "rt_cca_notstr"), fun xa_rt_emit_cca_idx_chk_onto/1, mov_rm(1, 7, 6), cmp_ri(6, 0), jcc("ge", "rt_cca_chk"), add_rr(6, 1), label("rt_cca_chk"), cmp_ri(6, 0), jcc("l", "rt_cca_oob"), cmp_rr(6, 1), jcc("ge", "rt_cca_oob"), lea_rm(2, 7, 14), movzx_rx8(0, 2, 6), shl_ri(0, 3), ret(), label("rt_cca_notstr"), lea_rip(7, "rt_msg_not_str"), jmp("rt_fatal"), label("rt_cca_oob"), lea_rip(7, "rt_msg_oob"), jmp("rt_fatal"), label("rt_b_string_eq_at"), xa_rt_emit_chk_str_reg_onto(7), xa_rt_emit_chk_str_reg_onto(2), xa_rt_emit_chk_fix_reg_onto(6), sar_ri(6, 3), cmp_ri(6, 0), jcc("l", "rt_ret_nil"), mov_rm(8, 7, 6), mov_rm(9, 2, 6), mov_rr(10, 6), add_rr(10, 9), cmp_rr(10, 8), jcc("a", "rt_ret_nil"), fun xa_rt_emit_seqa_fuel_onto/1, lea_rm(7, 7, 14), add_rr(7, 6), lea_rm(6, 2, 14), label("rt_seqa_q"), cmp_ri(9, 8), jcc("b", "rt_seqa_b"), mov_rm(0, 7, 0), mov_rm(11, 6, 0), cmp_rr(0, 11), jcc("ne", "rt_ret_nil"), add_ri(7, 8), add_ri(6, 8), sub_ri(9, 8), jmp("rt_seqa_q"), label("rt_seqa_b"), mov_ri(10, 0), label("rt_seqa_bl"), cmp_rr(10, 9), jcc("ae", "rt_ret_t"), movzx_rx8(0, 7, 10), movzx_rx8(11, 6, 10), cmp_rr(0, 11), jcc("ne", "rt_ret_nil"), add_ri(10, 1), jmp("rt_seqa_bl"), label("rt_b_string_find"), xa_rt_emit_chk_str_reg_onto(7), xa_rt_emit_chk_str_reg_onto(6), xa_rt_emit_chk_fix_reg_onto(2), sar_ri(2, 3), cmp_ri(2, 0), jcc("ge", "rt_sfind_s0"), mov_ri(2, 0), label("rt_sfind_s0"), mov_rm(8, 7, 6), mov_rm(9, 6, 6), cmp_ri(9, 0), jcc("ne", "rt_sfind_ne"), cmp_rr(2, 8), jcc("a", "rt_sfind_miss"), call("rt_sandbox_tick"), mov_rr(0, 2), shl_ri(0, 3), ret(), label("rt_sfind_ne"), mov_rr(10, 8), sub_rr(10, 9), cmp_rr(2, 10), jcc("g", "rt_sfind_miss"), lea_rm(7, 7, 14), lea_rm(6, 6, 14), mov_rr(8, 7), add_rr(8, 2), add_rr(10, 7), mov_rr(2, 7), movzx_rm8(11, 6, 0), label("rt_sfind_out"), cmp_rr(8, 10), jcc("a", "rt_sfind_miss"), call("rt_sandbox_tick"), movzx_rm8(0, 8, 0), cmp_rr(0, 11), jcc("ne", "rt_sfind_nxt"), mov_ri(1, 1), label("rt_sfind_in"), cmp_rr(1, 9), jcc("ae", "rt_sfind_hit"), test_ri(1, 63), jcc("ne", "rt_sfind_itok"), call("rt_sandbox_tick"), label("rt_sfind_itok"), movzx_rx8(0, 8, 1), movzx_rx8(7, 6, 1), cmp_rr(0, 7), jcc("ne", "rt_sfind_nxt"), add_ri(1, 1), jmp("rt_sfind_in"), label("rt_sfind_nxt"), add_ri(8, 1), jmp("rt_sfind_out"), label("rt_sfind_hit"), mov_rr(0, 8), sub_rr(0, 2), shl_ri(0, 3), ret(), label("rt_sfind_miss"), mov_ri(0, -8), ret(), label("rt_b_string_join"), fun xa_rt_emit_sj_entry_onto/1, mov_mr(5, -40, 7), mov_mr(5, -48, 6), call("rt_sandbox_tick"), mov_ri(8, 0), mov_ri(9, 0), mov_rr(10, 7), label("rt_sj_sum"), mov_rr(1, 10), and_ri(1, 7), cmp_ri(1, 1), jcc("ne", "rt_sj_chk"), fun xa_rt_emit_sj_elem_chk_onto/1, mov_rm(2, 11, 6), fun xa_rt_emit_sj_add_chk_onto/1, add_ri(9, 1), mov_rgs(0, 320), cmp_ri(0, 2), jcc("ne", "rt_sj_el_sbok"), mov_rgs(0, 328), sub_ri(0, 1), mov_gsr(328, 0), jcc("l", "rt_sandbox_fuel_err"), label("rt_sj_el_sbok"), mov_rm(10, 10, 15), jmp("rt_sj_sum"), label("rt_sj_chk"), cmp_ri(10, 7), jcc("ne", "rt_err_pair"), cmp_ri(9, 0), jcc("ne", "rt_sj_chk1"), mov_rrip(0, "rt_val_empty_str"), 'xa-rt-epi-onto', label("rt_sj_chk1"), cmp_ri(9, 1), jcc("ne", "rt_sj_calc"), mov_rm(10, 5, -40), mov_rm(0, 10, 7), 'xa-rt-epi-onto', label("rt_sj_calc"), sub_ri(9, 1), mov_rm(6, 5, -48), mov_rm(2, 6, 6), fun xa_rt_emit_sj_mul_chk_onto/1, fun xa_rt_emit_sj_tot_chk_onto/1, cmp_ri(8, 0), jcc("ne", "rt_sj_alloc"), mov_rrip(0, "rt_val_empty_str"), 'xa-rt-epi-onto', label("rt_sj_alloc"), xa_rt_emit_str_fuel_bytes_onto(8, 9, "rt_sj_tot_sbok"), mov_mr(5, -56, 8), mov_rr(7, 8), add_ri(7, 24), and_ri(7, -8), mov_mr(5, -72, 7), call("rt_alloc"), mov_rm(2, 5, -72), shl_ri(2, 8), or_ri(2, 16), mov_mr(0, 0, 2), mov_rm(2, 5, -56), mov_mr(0, 8, 2), lea_rm(7, 0, 16), mov_rm(8, 5, -40), mov_ri(9, 0), label("rt_sj_cp"), mov_rr(1, 8), and_ri(1, 7), cmp_ri(1, 1), jcc("ne", "rt_sj_done"), cmp_ri(9, 0), jcc("e", "rt_sj_cpitem"), mov_rm(11, 5, -48), mov_rm(1, 11, 6), lea_rm(6, 11, 14), call("rt_memcpy_fast"), label("rt_sj_cpitem"), mov_ri(9, 1), mov_rm(11, 8, 7), mov_rm(1, 11, 6), lea_rm(6, 11, 14), call("rt_memcpy_fast"), mov_rm(8, 8, 15), jmp("rt_sj_cp"), label("rt_sj_done"), mov_ri(2, 0), mov_mr8(7, 0, 2), add_ri(0, 2), 'xa-rt-epi-onto').
+    xa_asm(Acc, label("rt_b_char_code_at"), mov_rr(0, 7), and_ri(0, 7), cmp_ri(0, 2), jcc("ne", "rt_cca_notstr"), fun xa_rt_emit_cca_idx_chk_onto/1, mov_rm(1, 7, 6), cmp_ri(6, 0), jcc("ge", "rt_cca_chk"), add_rr(6, 1), label("rt_cca_chk"), cmp_ri(6, 0), jcc("l", "rt_cca_oob"), cmp_rr(6, 1), jcc("ge", "rt_cca_oob"), lea_rm(2, 7, 14), movzx_rx8(0, 2, 6), shl_ri(0, 3), ret(), label("rt_cca_notstr"), lea_rip(7, "rt_msg_not_str"), jmp("rt_fatal"), label("rt_cca_oob"), lea_rip(7, "rt_msg_oob"), jmp("rt_fatal"), label("rt_b_string_eq_at"), xa_rt_emit_chk_str_reg_onto(7), xa_rt_emit_chk_str_reg_onto(2), xa_rt_emit_chk_fix_reg_onto(6), sar_ri(6, 3), cmp_ri(6, 0), jcc("l", "rt_ret_nil"), mov_rm(8, 7, 6), mov_rm(9, 2, 6), mov_rr(10, 6), add_rr(10, 9), cmp_rr(10, 8), jcc("a", "rt_ret_nil"), fun xa_rt_emit_seqa_fuel_onto/1, lea_rm(7, 7, 14), add_rr(7, 6), lea_rm(6, 2, 14), mov_rr(8, 9), cmp_rr(7, 6), jcc("e", "rt_ret_t"), jmp("rt_sleq_cmp_bytes"), label("rt_b_string_find"), xa_rt_emit_chk_str_reg_onto(7), xa_rt_emit_chk_str_reg_onto(6), xa_rt_emit_chk_fix_reg_onto(2), sar_ri(2, 3), cmp_ri(2, 0), jcc("ge", "rt_sfind_s0"), mov_ri(2, 0), label("rt_sfind_s0"), mov_rm(8, 7, 6), mov_rm(9, 6, 6), cmp_ri(9, 0), jcc("ne", "rt_sfind_ne"), cmp_rr(2, 8), jcc("a", "rt_sfind_miss_sb"), mov_rgs(0, 320), cmp_ri(0, 2), jcc("ne", "rt_sfind_ret_s"), call("rt_sandbox_tick"), label("rt_sfind_ret_s"), mov_rr(0, 2), shl_ri(0, 3), ret(), label("rt_sfind_ne"), mov_rr(10, 8), sub_rr(10, 9), cmp_rr(2, 10), jcc("g", "rt_sfind_miss_sb"), mov_rgs(0, 320), cmp_ri(0, 2), jcc("e", "rt_sfind_sb"), lea_rm(7, 7, 14), lea_rm(6, 6, 14), cmp_ri(9, 1), jcc("ne", "rt_sfind_n2"), movzx_rm8(0, 6, 0), mov_rr(6, 2), mov_rr(2, 0), cmp_ri(8, 16), jcc("l", "rt_bfb_tail"), sub_ri(4, 40), movupd_mx(4, 0, 0), movupd_mx(4, 16, 1), call("rt_bfb_unsb_go"), movupd_xm(0, 4, 0), movupd_xm(1, 4, 16), add_ri(4, 40), ret(), label("rt_sfind_n2"), mov_rr(8, 7), add_rr(8, 10), mov_rr(10, 7), add_rr(10, 2), lea_rm(11, 9, -1), add_rr(11, 10), mov_rr(0, 8), sub_rr(0, 10), cmp_ri(0, 15), jcc("l", "rt_sfind_tail"), sub_ri(4, 96), movupd_mx(4, 0, 0), movupd_mx(4, 16, 1), movupd_mx(4, 32, 2), movupd_mx(4, 48, 3), mov_ri(2, 72340172838076673), movzx_rm8(0, 6, 0), imul_rr(0, 2), movq_xr(1, 0), punpcklqdq_xx(1, 1), lea_rm(1, 9, -1), movzx_rx8(0, 6, 1), imul_rr(0, 2), movq_xr(2, 0), punpcklqdq_xx(2, 2), sub_ri(8, 15), label("rt_sfind_sse"), cmp_rr(10, 8), jcc("a", "rt_sfind_sse_end"), movdqu_xm(0, 10, 0), pcmpeqb_xx(0, 1), pmovmskb_rx(0, 0), movdqu_xm(3, 11, 0), pcmpeqb_xx(3, 2), pmovmskb_rx(1, 3), and_rr(0, 1), jcc("ne", "rt_sfind_sse_hit"), add_ri(10, 16), add_ri(11, 16), jmp("rt_sfind_sse"), label("rt_sfind_sse_hit"), cmp_ri(9, 2), jcc("ne", "rt_sfind_vinit"), bsf_rr(1, 0), add_rr(10, 1), sub_rr(10, 7), mov_rr(0, 10), shl_ri(0, 3), jmp("rt_sfind_sse_ret"), label("rt_sfind_vinit"), mov_mr(4, 72, 8), mov_mr(4, 88, 11), label("rt_sfind_blp"), bsf_rr(1, 0), mov_mr(4, 80, 1), lea_rm(2, 0, -1), and_rr(0, 2), mov_mr(4, 64, 0), lea_rm(2, 10, 1), add_rr(2, 1), lea_rm(1, 6, 1), lea_rm(8, 9, -2), label("rt_sfind_v16"), cmp_ri(8, 16), jcc("b", "rt_sfind_v8"), movdqu_xm(0, 2, 0), movdqu_xm(3, 1, 0), pcmpeqb_xx(0, 3), pmovmskb_rx(0, 0), cmp_ri(0, 65535), jcc("ne", "rt_sfind_bnxt"), add_ri(2, 16), add_ri(1, 16), sub_ri(8, 16), jmp("rt_sfind_v16"), label("rt_sfind_v8"), cmp_ri(8, 8), jcc("b", "rt_sfind_v4"), mov_rm(0, 2, 0), mov_rm(11, 1, 0), cmp_rr(0, 11), jcc("ne", "rt_sfind_bnxt"), add_ri(2, 8), add_ri(1, 8), sub_ri(8, 8), label("rt_sfind_v4"), cmp_ri(8, 4), jcc("b", "rt_sfind_v1"), mov_rm32(0, 2, 0), mov_rm32(11, 1, 0), cmp_rr(0, 11), jcc("ne", "rt_sfind_bnxt"), add_ri(2, 4), add_ri(1, 4), sub_ri(8, 4), label("rt_sfind_v1"), cmp_ri(8, 0), jcc("e", "rt_sfind_vhit"), movzx_rm8(0, 2, 0), movzx_rm8(11, 1, 0), cmp_rr(0, 11), jcc("ne", "rt_sfind_bnxt"), add_ri(2, 1), add_ri(1, 1), sub_ri(8, 1), jmp("rt_sfind_v1"), label("rt_sfind_vhit"), mov_rm(1, 4, 80), add_rr(10, 1), sub_rr(10, 7), mov_rr(0, 10), shl_ri(0, 3), label("rt_sfind_sse_ret"), movupd_xm(0, 4, 0), movupd_xm(1, 4, 16), movupd_xm(2, 4, 32), movupd_xm(3, 4, 48), add_ri(4, 96), ret(), label("rt_sfind_bnxt"), mov_rm(0, 4, 64), cmp_ri(0, 0), jcc("ne", "rt_sfind_blp"), mov_rm(8, 4, 72), mov_rm(11, 4, 88), add_ri(10, 16), add_ri(11, 16), jmp("rt_sfind_sse"), label("rt_sfind_sse_end"), movupd_xm(0, 4, 0), movupd_xm(1, 4, 16), movupd_xm(2, 4, 32), movupd_xm(3, 4, 48), add_ri(4, 96), add_ri(8, 15), label("rt_sfind_tail"), label("rt_sfind_tlp"), cmp_rr(10, 8), jcc("a", "rt_sfind_miss"), movzx_rm8(0, 10, 0), movzx_rm8(2, 6, 0), cmp_rr(0, 2), jcc("ne", "rt_sfind_tnxt"), lea_rm(1, 9, -1), movzx_rm8(0, 11, 0), movzx_rx8(2, 6, 1), cmp_rr(0, 2), jcc("ne", "rt_sfind_tnxt"), cmp_ri(9, 2), jcc("e", "rt_sfind_thit"), mov_ri(1, 1), label("rt_sfind_tv1"), mov_rr(0, 9), sub_ri(0, 1), cmp_rr(1, 0), jcc("ae", "rt_sfind_thit"), movzx_rx8(0, 10, 1), movzx_rx8(2, 6, 1), cmp_rr(0, 2), jcc("ne", "rt_sfind_tnxt"), add_ri(1, 1), jmp("rt_sfind_tv1"), label("rt_sfind_tnxt"), add_ri(10, 1), add_ri(11, 1), jmp("rt_sfind_tlp"), label("rt_sfind_thit"), mov_rr(0, 10), sub_rr(0, 7), shl_ri(0, 3), ret(), label("rt_sfind_sb"), lea_rm(7, 7, 14), lea_rm(6, 6, 14), mov_rr(8, 7), add_rr(8, 2), add_rr(10, 7), mov_rr(2, 7), movzx_rm8(11, 6, 0), call("rt_sandbox_tick"), label("rt_sfind_out"), cmp_rr(8, 10), jcc("a", "rt_sfind_miss"), movzx_rm8(0, 8, 0), cmp_rr(0, 11), jcc("ne", "rt_sfind_nxt"), mov_ri(1, 1), label("rt_sfind_in"), cmp_rr(1, 9), jcc("ae", "rt_sfind_hit"), test_ri(1, 63), jcc("ne", "rt_sfind_itok"), call("rt_sandbox_tick"), label("rt_sfind_itok"), movzx_rx8(0, 8, 1), movzx_rx8(7, 6, 1), cmp_rr(0, 7), jcc("ne", "rt_sfind_in_fail"), add_ri(1, 1), jmp("rt_sfind_in"), label("rt_sfind_in_fail"), call("rt_sandbox_tick"), add_ri(8, 1), jmp("rt_sfind_out"), label("rt_sfind_nxt"), add_ri(8, 1), mov_rr(0, 8), sub_rr(0, 2), test_ri(0, 63), jcc("ne", "rt_sfind_out"), call("rt_sandbox_tick"), jmp("rt_sfind_out"), label("rt_sfind_hit"), mov_rr(0, 8), sub_rr(0, 2), shl_ri(0, 3), ret(), label("rt_sfind_miss_sb"), mov_rgs(0, 320), cmp_ri(0, 2), jcc("ne", "rt_sfind_miss"), call("rt_sandbox_tick"), label("rt_sfind_miss"), mov_ri(0, -8), ret(), label("rt_b_string_join"), fun xa_rt_emit_sj_entry_onto/1, mov_mr(5, -40, 7), mov_mr(5, -48, 6), call("rt_sandbox_tick"), mov_ri(8, 0), mov_ri(9, 0), mov_rr(10, 7), label("rt_sj_sum"), mov_rr(1, 10), and_ri(1, 7), cmp_ri(1, 1), jcc("ne", "rt_sj_chk"), fun xa_rt_emit_sj_elem_chk_onto/1, mov_rm(2, 11, 6), fun xa_rt_emit_sj_add_chk_onto/1, add_ri(9, 1), mov_rgs(0, 320), cmp_ri(0, 2), jcc("ne", "rt_sj_el_sbok"), mov_rgs(0, 328), sub_ri(0, 1), mov_gsr(328, 0), jcc("l", "rt_sandbox_fuel_err"), label("rt_sj_el_sbok"), mov_rm(10, 10, 15), jmp("rt_sj_sum"), label("rt_sj_chk"), cmp_ri(10, 7), jcc("ne", "rt_err_pair"), cmp_ri(9, 0), jcc("ne", "rt_sj_chk1"), mov_rrip(0, "rt_val_empty_str"), 'xa-rt-epi-onto', label("rt_sj_chk1"), cmp_ri(9, 1), jcc("ne", "rt_sj_calc"), mov_rm(10, 5, -40), mov_rm(0, 10, 7), 'xa-rt-epi-onto', label("rt_sj_calc"), sub_ri(9, 1), mov_rm(6, 5, -48), mov_rm(2, 6, 6), fun xa_rt_emit_sj_mul_chk_onto/1, fun xa_rt_emit_sj_tot_chk_onto/1, cmp_ri(8, 0), jcc("ne", "rt_sj_alloc"), mov_rrip(0, "rt_val_empty_str"), 'xa-rt-epi-onto', label("rt_sj_alloc"), xa_rt_emit_str_fuel_bytes_onto(8, 9, "rt_sj_tot_sbok"), mov_mr(5, -56, 8), mov_rr(7, 8), add_ri(7, 24), and_ri(7, -8), mov_mr(5, -72, 7), call("rt_alloc"), mov_rm(2, 5, -72), shl_ri(2, 8), or_ri(2, 16), mov_mr(0, 0, 2), mov_rm(2, 5, -56), mov_mr(0, 8, 2), lea_rm(7, 0, 16), mov_rm(8, 5, -40), mov_ri(9, 0), label("rt_sj_cp"), mov_rr(1, 8), and_ri(1, 7), cmp_ri(1, 1), jcc("ne", "rt_sj_done"), cmp_ri(9, 0), jcc("e", "rt_sj_cpitem"), mov_rm(11, 5, -48), mov_rm(1, 11, 6), lea_rm(6, 11, 14), call("rt_memcpy_fast"), label("rt_sj_cpitem"), mov_ri(9, 1), mov_rm(11, 8, 7), mov_rm(1, 11, 6), lea_rm(6, 11, 14), call("rt_memcpy_fast"), mov_rm(8, 8, 15), jmp("rt_sj_cp"), label("rt_sj_done"), mov_ri(2, 0), mov_mr8(7, 0, 2), add_ri(0, 2), 'xa-rt-epi-onto').
 
 %% Validate string-join separator is tag-2 string and open its GC-scannable frame.
 xa_rt_emit_sj_entry_onto(Acc) ->
@@ -747,7 +749,7 @@ xa_rt_emit_vcf_fin_onto(Acc) ->
 
 %% Emit Linux ELF _start entry: capture argc/argv/envp, init GC/stack/CPU/CLI, run xa_init_program, freeze consts, dispatch CLI/REPL/daemon, emit stats, exit.
 xa_rt_emit_start_cli_onto(Acc) ->
-    xa_asm(Acc, label("_start"), mov_rm(7, 4, 0), lea_rm(6, 4, 8), mov_ripr("rt_cli_argc", 7), mov_ripr("rt_cli_argv", 6), mov_rr(2, 7), add_ri(2, 1), shl_ri(2, 3), add_rr(2, 6), mov_ripr("rt_cli_envp", 2), and_ri(4, -16), mov_ri(5, 0), mov_ri(3, 7), mov_ri(14, 7), mov_ri(15, 7), call("rt_prescan_gc_flag"), call("rt_init"), call("rt_init_main_stk"), call("rt_init_env_telemetry"), call("rt_detect_cpu_features"), call("rt_parse_cli_dashdash"), fun xa_rt_emit_sbworker_pre_onto/1, call("xa_init_program"), call("rt_freeze_const_globals"), fun xa_rt_emit_sbworker_chk_onto/1, lea_rip(7, "xa_exports_table"), lea_rip(6, "rt_cstr_xa_cli_main"), call("rt_find_export"), cmp_ri(0, 0), jcc("e", "rt_start_nocli"), mov_rr(7, 0), mov_ri(6, 0), mov_rr(2, 4), call("rt_call_clo"), mov_rr(14, 0), jmp("rt_start_stats"), label("rt_start_nocli"), call("rt_validate_cli_flags"), call("rt_parse_cli_flags"), fun xa_rt_emit_sbworker_disp_onto/1, mov_rrip(0, "rt_opt_comp_daemon"), cmp_ri(0, 0), jcc("e", "rt_start_chkrepl"), call("rt_run_comp_daemon"), jmp("rt_start_stats"), label("rt_start_chkrepl"), mov_rrip(0, "rt_opt_repl_init"), cmp_ri(0, 0), jcc("e", "rt_start_call"), call("rt_run_repl"), jmp("rt_start_stats"), label("rt_start_call"), call("rt_run_cli_call"), label("rt_start_stats"), mov_rrip(0, "rt_opt_profile"), mov_rrip(1, "rt_opt_profjson"), or_rr(0, 1), cmp_ri(0, 0), jcc("e", "rt_start_gcst"), call("rt_print_profile"), label("rt_start_gcst"), mov_rrip(0, "rt_opt_gcstats"), cmp_ri(0, 0), jcc("e", "rt_start_exit"), call("rt_print_gc_stats"), label("rt_start_exit"), mov_ri(7, 0), test_ri(14, 7), jcc("ne", "rt_start_do_exit"), mov_rr(7, 14), sar_ri(7, 3), label("rt_start_do_exit"), mov_ri(0, 231), syscall(), fun xa_rt_emit_env_telemetry_onto/1, fun xa_rt_emit_main_stk_onto/1, fun xa_rt_emit_cli_helpers_part1_onto/1).
+    xa_asm(Acc, label("_start"), mov_rm(7, 4, 0), lea_rm(6, 4, 8), mov_ripr("rt_cli_argc", 7), mov_ripr("rt_cli_argv", 6), mov_rr(2, 7), add_ri(2, 1), shl_ri(2, 3), add_rr(2, 6), mov_ripr("rt_cli_envp", 2), and_ri(4, -16), mov_ri(5, 0), mov_ri(3, 7), mov_ri(14, 7), mov_ri(15, 7), call("rt_prescan_gc_flag"), fun xa_rt_emit_sbworker_pre_onto/1, call("rt_init"), call("rt_init_main_stk"), call("rt_init_env_telemetry"), call("rt_detect_cpu_features"), call("rt_parse_cli_dashdash"), call("xa_init_program"), call("rt_freeze_const_globals"), fun xa_rt_emit_sbworker_chk_onto/1, lea_rip(7, "xa_exports_table"), lea_rip(6, "rt_cstr_xa_cli_main"), call("rt_find_export"), cmp_ri(0, 0), jcc("e", "rt_start_nocli"), mov_rr(7, 0), mov_ri(6, 0), mov_rr(2, 4), call("rt_call_clo"), mov_rr(14, 0), jmp("rt_start_stats"), label("rt_start_nocli"), call("rt_validate_cli_flags"), call("rt_parse_cli_flags"), fun xa_rt_emit_sbworker_disp_onto/1, mov_rrip(0, "rt_opt_comp_daemon"), cmp_ri(0, 0), jcc("e", "rt_start_chkrepl"), call("rt_run_comp_daemon"), jmp("rt_start_stats"), label("rt_start_chkrepl"), mov_rrip(0, "rt_opt_repl_init"), cmp_ri(0, 0), jcc("e", "rt_start_call"), call("rt_run_repl"), jmp("rt_start_stats"), label("rt_start_call"), call("rt_run_cli_call"), label("rt_start_stats"), mov_rrip(0, "rt_opt_profile"), mov_rrip(1, "rt_opt_profjson"), or_rr(0, 1), cmp_ri(0, 0), jcc("e", "rt_start_gcst"), call("rt_print_profile"), label("rt_start_gcst"), mov_rrip(0, "rt_opt_gcstats"), cmp_ri(0, 0), jcc("e", "rt_start_exit"), call("rt_print_gc_stats"), label("rt_start_exit"), mov_ri(7, 0), test_ri(14, 7), jcc("ne", "rt_start_do_exit"), mov_rr(7, 14), sar_ri(7, 3), label("rt_start_do_exit"), mov_ri(0, 231), syscall(), fun xa_rt_emit_env_telemetry_onto/1, fun xa_rt_emit_main_stk_onto/1, fun xa_rt_emit_cli_helpers_part1_onto/1).
 
 %% Detect '--sandbox-worker' in argv[1] early before running user program CLI dispatch.
 xa_rt_emit_sbworker_pre_onto(Acc) ->
@@ -783,7 +785,7 @@ xa_rt_emit_cli_flags_onto(Acc) ->
 
 %% Continue rt_parse_cli_flags handling --args, --file-arg/--file-arg2, --aln-file-arg, and --aln-manifest.
 xa_rt_emit_cli_flags_part2_onto(Acc) ->
-    xa_asm(Acc, label("rt_cf_args"), mov_rm(1, 5, -56), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "rt_fl_args"), call("rt_cstr_eq"), cmp_ri(0, 0), jcc("e", "rt_cf_filearg"), mov_rm(1, 5, -56), add_ri(1, 1), mov_mr(5, -56, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), call("rt_str_from_cstr"), mov_rr(7, 0), call("rt_parse_lisp_val"), mov_rr(7, 0), call("rt_b_car"), mov_mr(5, -48, 0), label("rt_cfa_loop"), mov_rm(0, 5, -48), mov_rr(1, 0), and_ri(1, 7), cmp_ri(1, 1), jcc("ne", "rt_cf_next"), mov_rm(7, 0, 7), mov_rm(2, 0, 15), mov_mr(5, -48, 2), mov_rm(6, 5, -40), call("rt_b_cons"), mov_mr(5, -40, 0), jmp("rt_cfa_loop"), label("rt_cf_filearg"), mov_rm(1, 5, -56), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "rt_fl_filearg"), call("rt_cstr_eq"), cmp_ri(0, 0), jcc("ne", "rt_cf_fado"), mov_rm(1, 5, -56), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "rt_fl_filearg2"), call("rt_cstr_eq"), cmp_ri(0, 0), jcc("e", "rt_cf_lisparg"), label("rt_cf_fado"), mov_rm(1, 5, -56), add_ri(1, 1), mov_mr(5, -56, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), call("rt_read_cstr_file"), mov_rr(7, 0), mov_rm(6, 5, -40), call("rt_b_cons"), mov_mr(5, -40, 0), jmp("rt_cf_next"), label("rt_cf_lisparg"), mov_rm(1, 5, -56), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "rt_fl_lisparg"), call("rt_cstr_eq"), cmp_ri(0, 0), jcc("e", "rt_cf_lispman"), mov_rm(1, 5, -56), add_ri(1, 1), mov_mr(5, -56, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), call("rt_read_cstr_file"), mov_rr(7, 0), call("rt_parse_lisp"), mov_rr(7, 0), mov_rm(6, 5, -40), call("rt_b_cons"), mov_mr(5, -40, 0), jmp("rt_cf_next"), label("rt_cf_lispman"), mov_rm(1, 5, -56), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "rt_fl_lispman"), call("rt_cstr_eq"), cmp_ri(0, 0), jcc("e", "rt_cf_out"), mov_rm(1, 5, -56), add_ri(1, 1), mov_mr(5, -56, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), call("rt_load_lisp_manifest"), mov_rr(7, 0), mov_rm(6, 5, -40), call("rt_b_cons"), mov_mr(5, -40, 0), jmp("rt_cf_next"), fun xa_rt_emit_cli_flags_part3_onto/1).
+    xa_asm(Acc, label("rt_cf_args"), mov_rm(1, 5, -56), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "rt_fl_args"), call("rt_cstr_eq"), cmp_ri(0, 0), jcc("e", "rt_cf_filearg"), mov_rm(1, 5, -56), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", "rt_cfa_bad"), mov_mr(5, -56, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), call("rt_str_from_cstr"), mov_rr(7, 0), call("rt_parse_lisp_val"), cmp_ri(0, 7), jcc("e", "rt_cf_next"), mov_rm(1, 0, 15), cmp_ri(1, 7), jcc("ne", "rt_cfa_bad"), mov_rm(0, 0, 7), mov_mr(5, -48, 0), label("rt_cfa_loop"), mov_rm(0, 5, -48), cmp_ri(0, 7), jcc("e", "rt_cf_next"), mov_rr(1, 0), and_ri(1, 7), cmp_ri(1, 1), jcc("ne", "rt_cfa_bad"), mov_rm(7, 0, 7), mov_rm(2, 0, 15), mov_mr(5, -48, 2), mov_rm(6, 5, -40), call("rt_b_cons"), mov_mr(5, -40, 0), jmp("rt_cfa_loop"), label("rt_cfa_bad"), lea_rip(7, "rt_msg_cli_args"), jmp("rt_fatal"), label("rt_cf_filearg"), mov_rm(1, 5, -56), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "rt_fl_filearg"), call("rt_cstr_eq"), cmp_ri(0, 0), jcc("ne", "rt_cf_fado"), mov_rm(1, 5, -56), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "rt_fl_filearg2"), call("rt_cstr_eq"), cmp_ri(0, 0), jcc("e", "rt_cf_lisparg"), label("rt_cf_fado"), mov_rm(1, 5, -56), add_ri(1, 1), mov_mr(5, -56, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), call("rt_read_cstr_file"), mov_rr(7, 0), mov_rm(6, 5, -40), call("rt_b_cons"), mov_mr(5, -40, 0), jmp("rt_cf_next"), label("rt_cf_lisparg"), mov_rm(1, 5, -56), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "rt_fl_lisparg"), call("rt_cstr_eq"), cmp_ri(0, 0), jcc("e", "rt_cf_lispman"), mov_rm(1, 5, -56), add_ri(1, 1), mov_mr(5, -56, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), call("rt_read_cstr_file"), mov_rr(7, 0), call("rt_parse_lisp"), mov_rr(7, 0), mov_rm(6, 5, -40), call("rt_b_cons"), mov_mr(5, -40, 0), jmp("rt_cf_next"), label("rt_cf_lispman"), mov_rm(1, 5, -56), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "rt_fl_lispman"), call("rt_cstr_eq"), cmp_ri(0, 0), jcc("e", "rt_cf_out"), mov_rm(1, 5, -56), add_ri(1, 1), mov_mr(5, -56, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), call("rt_load_lisp_manifest"), mov_rr(7, 0), mov_rm(6, 5, -40), call("rt_b_cons"), mov_mr(5, -40, 0), jmp("rt_cf_next"), fun xa_rt_emit_cli_flags_part3_onto/1).
 
 %% Complete rt_parse_cli_flags handling --out*, --jit-aln, --repl-*, --script-file, --raw, --format-program, --bench, --gc-stats, --profile, and --compile-daemon.
 xa_rt_emit_cli_flags_part3_onto(Acc) ->

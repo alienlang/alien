@@ -100,95 +100,96 @@ function xaRtEmitDataMsgsOnto(acc) {
   const __th_28 = xaRtDataCstr("rt_msg_dot", ".", __th_27);
   const __th_29 = xaRtDataCstr("rt_fl_call", "--call", __th_28);
   const __th_30 = xaRtDataCstr("rt_fl_args", "--args", __th_29);
-  const __th_31 = xaRtDataCstr("rt_fl_arg", "--arg", __th_30);
-  const __th_32 = xaRtDataCstr("rt_fl_intarg", "--int-arg", __th_31);
-  const __th_33 = xaRtDataCstr("rt_fl_filearg", "--file-arg", __th_32);
-  const __th_34 = xaRtDataCstr("rt_fl_filearg2", "--file-arg2", __th_33);
-  const __th_35 = xaRtDataCstr("rt_fl_lisparg", "--aln-file-arg", __th_34);
-  const __th_36 = xaRtDataCstr("rt_fl_out", "--out", __th_35);
-  const __th_37 = xaRtDataCstr("rt_fl_outelf", "--out-elf-hex", __th_36);
-  const __th_38 = xaRtDataCstr("rt_fl_outelfraw", "--out-elf", __th_37);
-  const __th_39 = xaRtDataCstr("rt_fl_raw", "--raw", __th_38);
-  const __th_40 = xaRtDataCstr("rt_fl_fmtprog", "--format-program", __th_39);
-  const __th_41 = xaRtDataCstr("rt_fl_bench", "--bench", __th_40);
-  const __th_42 = xaRtDataCstr("rt_fl_gcstats", "--gc-stats", __th_41);
-  const __th_43 = xaRtDataCstr("rt_fl_gcsize", "--gc-size", __th_42);
-  const __th_44 = xaRtDataCstr("rt_fl_gcthresh", "--gc-thresh", __th_43);
-  const __th_45 = xaRtDataCstr("rt_fl_jitlisp", "--jit-aln", __th_44);
-  const __th_46 = xaRtDataCstr("rt_fl_lispman", "--aln-manifest", __th_45);
-  const __th_47 = xaRtDataCstr("rt_fl_rinit", "--repl-init", __th_46);
-  const __th_48 = xaRtDataCstr("rt_fl_rstep", "--repl-step", __th_47);
-  const __th_49 = xaRtDataCstr("rt_fl_rreply", "--repl-reply", __th_48);
-  const __th_50 = xaRtDataCstr("rt_fl_tsep", "--turn-sep", __th_49);
-  const __th_51 = xaRtDataCstr("rt_fl_sfile", "--script-file", __th_50);
-  const __th_52 = xaRtDataCstr("rt_msg_bt_hdr", "Backtrace:\n", __th_51);
-  const __th_53 = xaRtDataCstr("rt_msg_bt_at", "  at ", __th_52);
-  const __th_54 = xaRtDataCstr("rt_msg_bt_top", "<top-level>", __th_53);
-  const __th_55 = xaRtDataCstr("rt_msg_turn_h1", "===TURN ", __th_54);
-  const __th_56 = xaRtDataCstr("rt_msg_turn_h2", "===\n", __th_55);
-  const __th_57 = xaRtDataCstr("rt_msg_turn_e1", "\n===END_TURN ", __th_56);
-  const __th_58 = xaRtDataCstr("rt_name_jit_comp", "xa-jit-compile", __th_57);
-  const __th_59 = xaRtDataCstr("rt_name_pfx_build", "xa-rt-stream-prefix", __th_58);
-  const __th_60 = xaRtDataCstr("rt_name_comp_pfx", "xa-stream-compile-pfx", __th_59);
-  const __th_61 = xaRtDataCstr("rt_msg_jit_oom", "JIT mmap/mprotect failed or overflow\n", __th_60);
-  const __th_62 = xaRtDataCstr("rt_fl_profile", "--profile", __th_61);
-  const __th_63 = xaRtDataCstr("rt_fl_profjson", "--profile-json", __th_62);
-  const __th_64 = xaRtDataCstr("rt_fl_compd", "--compile-daemon", __th_63);
-  const __th_65 = xaRtDataCstr("rt_fl_sbworker", "--sandbox-worker", __th_64);
-  const __th_66 = xaRtDataCstr("rt_fl_notypecheck", "--no-typecheck", __th_65);
-  const __th_67 = xaRtDataCstr("rt_msg_prof_hdr", "PROFILE_TOP:\n", __th_66);
-  const __th_68 = xaRtDataCstr("rt_msg_prof_calls", " calls=", __th_67);
-  const __th_69 = xaRtDataCstr("rt_msg_prof_cyc", " cycles=", __th_68);
-  const __th_70 = xaRtDataCstr("rt_msg_profj_hdr", "{\"profile\":[", __th_69);
-  const __th_71 = xaRtDataCstr("rt_msg_profj_fn", "{\"fn\":\"", __th_70);
-  const __th_72 = xaRtDataCstr("rt_msg_profj_calls", "\",\"calls\":", __th_71);
-  const __th_73 = xaRtDataCstr("rt_msg_profj_cyc", ",\"cycles\":", __th_72);
-  const __th_74 = xaRtDataCstr("rt_msg_profj_rbrace", "}", __th_73);
-  const __th_75 = xaRtDataCstr("rt_msg_profj_comma", ",", __th_74);
-  const __th_76 = xaRtDataCstr("rt_msg_profj_end", "]}\n", __th_75);
-  const __th_77 = xaRtDataCstr("rt_msg_profj_esc_q", "\\\"", __th_76);
-  const __th_78 = xaRtDataCstr("rt_msg_profj_esc_bs", "\\\\", __th_77);
-  const __th_79 = xaRtDataCstr("rt_msg_profj_qmark", "?", __th_78);
-  const __th_80 = xaRtDataQ("rt_msg_vec_open", 10275n, __th_79);
-  const __th_81 = xaRtDataQ("rt_msg_vec_close", 41n, __th_80);
-  const __th_82 = xaRtDataCstr("rt_msg_map_pfx", "#<map:", __th_81);
-  const __th_83 = xaRtDataCstr("rt_msg_pid_pfx", "#<pid:", __th_82);
-  const __th_84 = xaRtDataCstr("rt_msg_i64v_pfx", "#<i64-vec:", __th_83);
-  const __th_85 = xaRtDataCstr("rt_msg_f32v_pfx", "#<f32-vec:", __th_84);
-  const __th_86 = xaRtDataCstr("rt_msg_i32v_pfx", "#<i32-vec:", __th_85);
-  const __th_87 = xaRtDataCstr("rt_msg_f64v_pfx", "#<f64-vec:", __th_86);
-  const __th_88 = xaRtDataCstr("rt_msg_u8v_pfx", "#<u8-vec:", __th_87);
-  const __th_89 = xaRtDataCstr("rt_msg_gt", ">", __th_88);
-  const __th_90 = xaRtDataCstr("rt_msg_not_map", "Expected map\n", __th_89);
-  const __th_91 = xaRtDataCstr("rt_msg_not_pid", "Expected pid\n", __th_90);
-  const __th_92 = xaRtDataCstr("rt_msg_clone_err", "Actor clone failed\n", __th_91);
-  const __th_93 = xaRtDataCstr("rt_msg_net_err", "Network syscall error\n", __th_92);
-  const __th_94 = xaRtDataCstr("rt_msg_msg_err", "Unserializable message value\n", __th_93);
-  const __th_95 = xaRtDataCstr("rt_sym_down_cstr", "down", __th_94);
-  const __th_96 = xaRtDataCstr("rt_sym_normal_cstr", "normal", __th_95);
-  const __th_97 = xaRtDataCstr("rt_sym_timeout_cstr", "timeout", __th_96);
-  const __th_98 = xaRtDataCstr("rt_sym_ok_cstr", "ok", __th_97);
-  const __th_99 = xaRtDataCstr("rt_sym_error_cstr", "error", __th_98);
-  const __th_100 = xaRtDataCstr("rt_sym_noproc_cstr", "noproc", __th_99);
-  const __th_101 = xaRtPlErrdata(__th_100);
-  const __th_102 = xaRtDataCstr("rt_msg_parse_vdot", "Dotted pair syntax not allowed inside vector literal\n", __th_101);
-  const __th_103 = xaRtDataCstr("rt_msg_parse_err", "Lisp parse error\n", __th_102);
-  const __th_104 = xaRtDataCstr("rt_msg_ok_pfx", "OK ", __th_103);
-  const __th_105 = xaRtDataCstr("rt_sym_quote_cstr", "quote", __th_104);
-  const __th_106 = xaRtDataCstr("rt_sym_qq_cstr", "quasiquote", __th_105);
-  const __th_107 = xaRtDataCstr("rt_sym_unq_cstr", "unquote", __th_106);
-  const __th_108 = xaRtDataCstr("rt_sym_unqs_cstr", "unquote-splicing", __th_107);
-  const __th_109 = xaRtDataCstr("rt_sym_dot_cstr", ".", __th_108);
-  const __th_110 = xaRtDataCstr("rt_sym_veclit_cstr", "__xa_vec_lit", __th_109);
-  const __th_111 = xaRtDataCstr("rt_fl_dashdash", "--", __th_110);
-  const __th_112 = xaRtDataCstr("rt_cstr_xa_cli_main", "xa-cli-main", __th_111);
-  const __th_113 = xaRtDataCstr("rt_cstr_pfx_usrbin", "/usr/bin/", __th_112);
-  const __th_114 = xaRtDataCstr("rt_cstr_pfx_bin", "/bin/", __th_113);
-  const __th_115 = xaRtDataCstr("rt_cstr_pfx_usrlocbin", "/usr/local/bin/", __th_114);
-  const __th_116 = xaRtDataCstr("rt_env_profjson", "ALIEN_PROFILE_JSON=", __th_115);
-  const __th_117 = xaRtDataCstr("rt_env_gcstats", "ALIEN_GC_STATS=", __th_116);
-  const __th_118 = xaRtDataCstr("rt_env_no_shani", "ALIEN_NO_SHA_NI=", __th_117);
-  return xaRtEmitSandboxDataOnto(__th_118);
+  const __th_31 = xaRtDataCstr("rt_msg_cli_args", "invalid --args: expected exactly one proper list\n", __th_30);
+  const __th_32 = xaRtDataCstr("rt_fl_arg", "--arg", __th_31);
+  const __th_33 = xaRtDataCstr("rt_fl_intarg", "--int-arg", __th_32);
+  const __th_34 = xaRtDataCstr("rt_fl_filearg", "--file-arg", __th_33);
+  const __th_35 = xaRtDataCstr("rt_fl_filearg2", "--file-arg2", __th_34);
+  const __th_36 = xaRtDataCstr("rt_fl_lisparg", "--aln-file-arg", __th_35);
+  const __th_37 = xaRtDataCstr("rt_fl_out", "--out", __th_36);
+  const __th_38 = xaRtDataCstr("rt_fl_outelf", "--out-elf-hex", __th_37);
+  const __th_39 = xaRtDataCstr("rt_fl_outelfraw", "--out-elf", __th_38);
+  const __th_40 = xaRtDataCstr("rt_fl_raw", "--raw", __th_39);
+  const __th_41 = xaRtDataCstr("rt_fl_fmtprog", "--format-program", __th_40);
+  const __th_42 = xaRtDataCstr("rt_fl_bench", "--bench", __th_41);
+  const __th_43 = xaRtDataCstr("rt_fl_gcstats", "--gc-stats", __th_42);
+  const __th_44 = xaRtDataCstr("rt_fl_gcsize", "--gc-size", __th_43);
+  const __th_45 = xaRtDataCstr("rt_fl_gcthresh", "--gc-thresh", __th_44);
+  const __th_46 = xaRtDataCstr("rt_fl_jitlisp", "--jit-aln", __th_45);
+  const __th_47 = xaRtDataCstr("rt_fl_lispman", "--aln-manifest", __th_46);
+  const __th_48 = xaRtDataCstr("rt_fl_rinit", "--repl-init", __th_47);
+  const __th_49 = xaRtDataCstr("rt_fl_rstep", "--repl-step", __th_48);
+  const __th_50 = xaRtDataCstr("rt_fl_rreply", "--repl-reply", __th_49);
+  const __th_51 = xaRtDataCstr("rt_fl_tsep", "--turn-sep", __th_50);
+  const __th_52 = xaRtDataCstr("rt_fl_sfile", "--script-file", __th_51);
+  const __th_53 = xaRtDataCstr("rt_msg_bt_hdr", "Backtrace:\n", __th_52);
+  const __th_54 = xaRtDataCstr("rt_msg_bt_at", "  at ", __th_53);
+  const __th_55 = xaRtDataCstr("rt_msg_bt_top", "<top-level>", __th_54);
+  const __th_56 = xaRtDataCstr("rt_msg_turn_h1", "===TURN ", __th_55);
+  const __th_57 = xaRtDataCstr("rt_msg_turn_h2", "===\n", __th_56);
+  const __th_58 = xaRtDataCstr("rt_msg_turn_e1", "\n===END_TURN ", __th_57);
+  const __th_59 = xaRtDataCstr("rt_name_jit_comp", "xa-jit-compile", __th_58);
+  const __th_60 = xaRtDataCstr("rt_name_pfx_build", "xa-rt-stream-prefix", __th_59);
+  const __th_61 = xaRtDataCstr("rt_name_comp_pfx", "xa-stream-compile-pfx", __th_60);
+  const __th_62 = xaRtDataCstr("rt_msg_jit_oom", "JIT mmap/mprotect failed or overflow\n", __th_61);
+  const __th_63 = xaRtDataCstr("rt_fl_profile", "--profile", __th_62);
+  const __th_64 = xaRtDataCstr("rt_fl_profjson", "--profile-json", __th_63);
+  const __th_65 = xaRtDataCstr("rt_fl_compd", "--compile-daemon", __th_64);
+  const __th_66 = xaRtDataCstr("rt_fl_sbworker", "--sandbox-worker", __th_65);
+  const __th_67 = xaRtDataCstr("rt_fl_notypecheck", "--no-typecheck", __th_66);
+  const __th_68 = xaRtDataCstr("rt_msg_prof_hdr", "PROFILE_TOP:\n", __th_67);
+  const __th_69 = xaRtDataCstr("rt_msg_prof_calls", " calls=", __th_68);
+  const __th_70 = xaRtDataCstr("rt_msg_prof_cyc", " cycles=", __th_69);
+  const __th_71 = xaRtDataCstr("rt_msg_profj_hdr", "{\"profile\":[", __th_70);
+  const __th_72 = xaRtDataCstr("rt_msg_profj_fn", "{\"fn\":\"", __th_71);
+  const __th_73 = xaRtDataCstr("rt_msg_profj_calls", "\",\"calls\":", __th_72);
+  const __th_74 = xaRtDataCstr("rt_msg_profj_cyc", ",\"cycles\":", __th_73);
+  const __th_75 = xaRtDataCstr("rt_msg_profj_rbrace", "}", __th_74);
+  const __th_76 = xaRtDataCstr("rt_msg_profj_comma", ",", __th_75);
+  const __th_77 = xaRtDataCstr("rt_msg_profj_end", "]}\n", __th_76);
+  const __th_78 = xaRtDataCstr("rt_msg_profj_esc_q", "\\\"", __th_77);
+  const __th_79 = xaRtDataCstr("rt_msg_profj_esc_bs", "\\\\", __th_78);
+  const __th_80 = xaRtDataCstr("rt_msg_profj_qmark", "?", __th_79);
+  const __th_81 = xaRtDataQ("rt_msg_vec_open", 10275n, __th_80);
+  const __th_82 = xaRtDataQ("rt_msg_vec_close", 41n, __th_81);
+  const __th_83 = xaRtDataCstr("rt_msg_map_pfx", "#<map:", __th_82);
+  const __th_84 = xaRtDataCstr("rt_msg_pid_pfx", "#<pid:", __th_83);
+  const __th_85 = xaRtDataCstr("rt_msg_i64v_pfx", "#<i64-vec:", __th_84);
+  const __th_86 = xaRtDataCstr("rt_msg_f32v_pfx", "#<f32-vec:", __th_85);
+  const __th_87 = xaRtDataCstr("rt_msg_i32v_pfx", "#<i32-vec:", __th_86);
+  const __th_88 = xaRtDataCstr("rt_msg_f64v_pfx", "#<f64-vec:", __th_87);
+  const __th_89 = xaRtDataCstr("rt_msg_u8v_pfx", "#<u8-vec:", __th_88);
+  const __th_90 = xaRtDataCstr("rt_msg_gt", ">", __th_89);
+  const __th_91 = xaRtDataCstr("rt_msg_not_map", "Expected map\n", __th_90);
+  const __th_92 = xaRtDataCstr("rt_msg_not_pid", "Expected pid\n", __th_91);
+  const __th_93 = xaRtDataCstr("rt_msg_clone_err", "Actor clone failed\n", __th_92);
+  const __th_94 = xaRtDataCstr("rt_msg_net_err", "Network syscall error\n", __th_93);
+  const __th_95 = xaRtDataCstr("rt_msg_msg_err", "Unserializable message value\n", __th_94);
+  const __th_96 = xaRtDataCstr("rt_sym_down_cstr", "down", __th_95);
+  const __th_97 = xaRtDataCstr("rt_sym_normal_cstr", "normal", __th_96);
+  const __th_98 = xaRtDataCstr("rt_sym_timeout_cstr", "timeout", __th_97);
+  const __th_99 = xaRtDataCstr("rt_sym_ok_cstr", "ok", __th_98);
+  const __th_100 = xaRtDataCstr("rt_sym_error_cstr", "error", __th_99);
+  const __th_101 = xaRtDataCstr("rt_sym_noproc_cstr", "noproc", __th_100);
+  const __th_102 = xaRtPlErrdata(__th_101);
+  const __th_103 = xaRtDataCstr("rt_msg_parse_vdot", "Dotted pair syntax not allowed inside vector literal\n", __th_102);
+  const __th_104 = xaRtDataCstr("rt_msg_parse_err", "Lisp parse error\n", __th_103);
+  const __th_105 = xaRtDataCstr("rt_msg_ok_pfx", "OK ", __th_104);
+  const __th_106 = xaRtDataCstr("rt_sym_quote_cstr", "quote", __th_105);
+  const __th_107 = xaRtDataCstr("rt_sym_qq_cstr", "quasiquote", __th_106);
+  const __th_108 = xaRtDataCstr("rt_sym_unq_cstr", "unquote", __th_107);
+  const __th_109 = xaRtDataCstr("rt_sym_unqs_cstr", "unquote-splicing", __th_108);
+  const __th_110 = xaRtDataCstr("rt_sym_dot_cstr", ".", __th_109);
+  const __th_111 = xaRtDataCstr("rt_sym_veclit_cstr", "__xa_vec_lit", __th_110);
+  const __th_112 = xaRtDataCstr("rt_fl_dashdash", "--", __th_111);
+  const __th_113 = xaRtDataCstr("rt_cstr_xa_cli_main", "xa-cli-main", __th_112);
+  const __th_114 = xaRtDataCstr("rt_cstr_pfx_usrbin", "/usr/bin/", __th_113);
+  const __th_115 = xaRtDataCstr("rt_cstr_pfx_bin", "/bin/", __th_114);
+  const __th_116 = xaRtDataCstr("rt_cstr_pfx_usrlocbin", "/usr/local/bin/", __th_115);
+  const __th_117 = xaRtDataCstr("rt_env_profjson", "ALIEN_PROFILE_JSON=", __th_116);
+  const __th_118 = xaRtDataCstr("rt_env_gcstats", "ALIEN_GC_STATS=", __th_117);
+  const __th_119 = xaRtDataCstr("rt_env_no_shani", "ALIEN_NO_SHA_NI=", __th_118);
+  return xaRtEmitSandboxDataOnto(__th_119);
 }
 
 /** Emit sandbox, capability, stack-overflow, file-I/O, and sys-exec error message C strings in .data. */
@@ -359,11 +360,12 @@ function xaRtEmitIttRlimInfOnto(res, acc) {
  * Map the thread nursery of soft size [rbp-40]; rax = base. The main thread (kind [rbp-16] = 0) first tries to reserve
  * 4x that size as demand-paged MAP_NORESERVE memory and records it in rt_nur_rsv_base/end, so a with-arena scope that
  * outgrows the nursery keeps bump-allocating there (xa-rt-emit-arena-grow-onto) instead of copying its live
- * temporaries in a minor GC. With a finite RLIMIT_AS/RLIMIT_DATA, or if that mapping fails (e.g. strict overcommit),
- * it maps just the nursery, with no growth.
+ * temporaries in a minor GC. Isolated sandbox workers (rt_opt_sbworker != 0, whose RLIMIT_AS is installed later and
+ * whose region growth is disabled), finite RLIMIT_AS/RLIMIT_DATA, or mapping failure fall back to mapping just the
+ * nursery with no growth.
  */
 function xaRtEmitIttNurseryMapOnto(acc) {
-  return xaAsm(acc, movRm(2n, 5n, -16n), cmpRi(2n, 0n), jcc("ne", "rt_itt_nmap1"), xaRtEmitIttRlimInfOnto(9n), xaRtEmitIttRlimInfOnto(2n), movRm(6n, 5n, -40n), shlRi(6n, 2n), movRi(0n, 9n), movRi(7n, 0n), movRi(2n, 3n), movRi(10n, 16418n), movRi(8n, -1n), movRi(9n, 0n), syscall(), cmpRi(0n, -4096n), jcc("a", "rt_itt_nmap1"), movRipr("rt_nur_rsv_base", 0n), movRm(6n, 5n, -40n), shlRi(6n, 2n), addRr(6n, 0n), movRipr("rt_nur_rsv_end", 6n), jmp("rt_itt_nrsv"), label("rt_itt_nmap1"), movRm(6n, 5n, -40n), movRi(0n, 9n), movRi(7n, 0n), movRi(2n, 3n), movRi(10n, 34n), movRi(8n, -1n), movRi(9n, 0n), syscall(), xaRtIttChk, label("rt_itt_nrsv"));
+  return xaAsm(acc, movRm(2n, 5n, -16n), cmpRi(2n, 0n), jcc("ne", "rt_itt_nmap1"), movRrip(2n, "rt_opt_sbworker"), cmpRi(2n, 0n), jcc("ne", "rt_itt_nmap1"), xaRtEmitIttRlimInfOnto(9n), xaRtEmitIttRlimInfOnto(2n), movRm(6n, 5n, -40n), shlRi(6n, 2n), movRi(0n, 9n), movRi(7n, 0n), movRi(2n, 3n), movRi(10n, 16418n), movRi(8n, -1n), movRi(9n, 0n), syscall(), cmpRi(0n, -4096n), jcc("a", "rt_itt_nmap1"), movRipr("rt_nur_rsv_base", 0n), movRm(6n, 5n, -40n), shlRi(6n, 2n), addRr(6n, 0n), movRipr("rt_nur_rsv_end", 6n), jmp("rt_itt_nrsv"), label("rt_itt_nmap1"), movRm(6n, 5n, -40n), movRi(0n, 9n), movRi(7n, 0n), movRi(2n, 3n), movRi(10n, 34n), movRi(8n, -1n), movRi(9n, 0n), syscall(), xaRtIttChk, label("rt_itt_nrsv"));
 }
 
 /** Emit rt_init_thread_tls (map TLS, nursery, old space, remset; set GS) and rt_init (bootstrap static values, t symbol, and 256 1-byte cached strings). */
@@ -550,7 +552,7 @@ function xaRtEmitStringDowncaseAppendOnto(acc) {
 
 /** Charge sandbox fuel (1 unit per 64 bytes) for string-eq-at comparisons. */
 function xaRtEmitSeqaFuelOnto(acc) {
-  return xaAsm(acc, movRgs(0n, 320n), cmpRi(0n, 2n), jcc("ne", "rt_seqa_sbok"), movRr(10n, 9n), shrRi(10n, 6n), addRi(10n, 1n), movRgs(0n, 328n), subRr(0n, 10n), movGsr(328n, 0n), jcc("le", "rt_sandbox_fuel_err"), label("rt_seqa_sbok"));
+  return xaAsm(acc, movRgs(0n, 320n), cmpRi(0n, 2n), jcc("ne", "rt_seqa_sbok"), movRr(10n, 9n), shrRi(10n, 6n), addRi(10n, 1n), movRgs(0n, 328n), subRr(0n, 10n), movGsr(328n, 0n), jcc("l", "rt_sandbox_fuel_err"), label("rt_seqa_sbok"));
 }
 
 /** Validate and untag fixnum index in rsi for rt_b_char_code_at. */
@@ -571,7 +573,7 @@ function xaRtChkFixOnto(reg, buf) {
 
 /** Emit char-code-at (negative-index aware), qword-accelerated string-eq-at, sandbox-ticked string-find, and 64 MiB-capped string-join. */
 function xaRtEmitStringExtOnto(acc) {
-  return xaAsm(acc, label("rt_b_char_code_at"), movRr(0n, 7n), andRi(0n, 7n), cmpRi(0n, 2n), jcc("ne", "rt_cca_notstr"), xaRtEmitCcaIdxChkOnto, movRm(1n, 7n, 6n), cmpRi(6n, 0n), jcc("ge", "rt_cca_chk"), addRr(6n, 1n), label("rt_cca_chk"), cmpRi(6n, 0n), jcc("l", "rt_cca_oob"), cmpRr(6n, 1n), jcc("ge", "rt_cca_oob"), leaRm(2n, 7n, 14n), movzxRx8(0n, 2n, 6n), shlRi(0n, 3n), ret(), label("rt_cca_notstr"), leaRip(7n, "rt_msg_not_str"), jmp("rt_fatal"), label("rt_cca_oob"), leaRip(7n, "rt_msg_oob"), jmp("rt_fatal"), label("rt_b_string_eq_at"), xaRtEmitChkStrRegOnto(7n), xaRtEmitChkStrRegOnto(2n), xaRtEmitChkFixRegOnto(6n), sarRi(6n, 3n), cmpRi(6n, 0n), jcc("l", "rt_ret_nil"), movRm(8n, 7n, 6n), movRm(9n, 2n, 6n), movRr(10n, 6n), addRr(10n, 9n), cmpRr(10n, 8n), jcc("a", "rt_ret_nil"), xaRtEmitSeqaFuelOnto, leaRm(7n, 7n, 14n), addRr(7n, 6n), leaRm(6n, 2n, 14n), label("rt_seqa_q"), cmpRi(9n, 8n), jcc("b", "rt_seqa_b"), movRm(0n, 7n, 0n), movRm(11n, 6n, 0n), cmpRr(0n, 11n), jcc("ne", "rt_ret_nil"), addRi(7n, 8n), addRi(6n, 8n), subRi(9n, 8n), jmp("rt_seqa_q"), label("rt_seqa_b"), movRi(10n, 0n), label("rt_seqa_bl"), cmpRr(10n, 9n), jcc("ae", "rt_ret_t"), movzxRx8(0n, 7n, 10n), movzxRx8(11n, 6n, 10n), cmpRr(0n, 11n), jcc("ne", "rt_ret_nil"), addRi(10n, 1n), jmp("rt_seqa_bl"), label("rt_b_string_find"), xaRtEmitChkStrRegOnto(7n), xaRtEmitChkStrRegOnto(6n), xaRtEmitChkFixRegOnto(2n), sarRi(2n, 3n), cmpRi(2n, 0n), jcc("ge", "rt_sfind_s0"), movRi(2n, 0n), label("rt_sfind_s0"), movRm(8n, 7n, 6n), movRm(9n, 6n, 6n), cmpRi(9n, 0n), jcc("ne", "rt_sfind_ne"), cmpRr(2n, 8n), jcc("a", "rt_sfind_miss"), call("rt_sandbox_tick"), movRr(0n, 2n), shlRi(0n, 3n), ret(), label("rt_sfind_ne"), movRr(10n, 8n), subRr(10n, 9n), cmpRr(2n, 10n), jcc("g", "rt_sfind_miss"), leaRm(7n, 7n, 14n), leaRm(6n, 6n, 14n), movRr(8n, 7n), addRr(8n, 2n), addRr(10n, 7n), movRr(2n, 7n), movzxRm8(11n, 6n, 0n), label("rt_sfind_out"), cmpRr(8n, 10n), jcc("a", "rt_sfind_miss"), call("rt_sandbox_tick"), movzxRm8(0n, 8n, 0n), cmpRr(0n, 11n), jcc("ne", "rt_sfind_nxt"), movRi(1n, 1n), label("rt_sfind_in"), cmpRr(1n, 9n), jcc("ae", "rt_sfind_hit"), testRi(1n, 63n), jcc("ne", "rt_sfind_itok"), call("rt_sandbox_tick"), label("rt_sfind_itok"), movzxRx8(0n, 8n, 1n), movzxRx8(7n, 6n, 1n), cmpRr(0n, 7n), jcc("ne", "rt_sfind_nxt"), addRi(1n, 1n), jmp("rt_sfind_in"), label("rt_sfind_nxt"), addRi(8n, 1n), jmp("rt_sfind_out"), label("rt_sfind_hit"), movRr(0n, 8n), subRr(0n, 2n), shlRi(0n, 3n), ret(), label("rt_sfind_miss"), movRi(0n, -8n), ret(), label("rt_b_string_join"), xaRtEmitSjEntryOnto, movMr(5n, -40n, 7n), movMr(5n, -48n, 6n), call("rt_sandbox_tick"), movRi(8n, 0n), movRi(9n, 0n), movRr(10n, 7n), label("rt_sj_sum"), movRr(1n, 10n), andRi(1n, 7n), cmpRi(1n, 1n), jcc("ne", "rt_sj_chk"), xaRtEmitSjElemChkOnto, movRm(2n, 11n, 6n), xaRtEmitSjAddChkOnto, addRi(9n, 1n), movRgs(0n, 320n), cmpRi(0n, 2n), jcc("ne", "rt_sj_el_sbok"), movRgs(0n, 328n), subRi(0n, 1n), movGsr(328n, 0n), jcc("l", "rt_sandbox_fuel_err"), label("rt_sj_el_sbok"), movRm(10n, 10n, 15n), jmp("rt_sj_sum"), label("rt_sj_chk"), cmpRi(10n, 7n), jcc("ne", "rt_err_pair"), cmpRi(9n, 0n), jcc("ne", "rt_sj_chk1"), movRrip(0n, "rt_val_empty_str"), xaRtEpiOnto, label("rt_sj_chk1"), cmpRi(9n, 1n), jcc("ne", "rt_sj_calc"), movRm(10n, 5n, -40n), movRm(0n, 10n, 7n), xaRtEpiOnto, label("rt_sj_calc"), subRi(9n, 1n), movRm(6n, 5n, -48n), movRm(2n, 6n, 6n), xaRtEmitSjMulChkOnto, xaRtEmitSjTotChkOnto, cmpRi(8n, 0n), jcc("ne", "rt_sj_alloc"), movRrip(0n, "rt_val_empty_str"), xaRtEpiOnto, label("rt_sj_alloc"), xaRtEmitStrFuelBytesOnto(8n, 9n, "rt_sj_tot_sbok"), movMr(5n, -56n, 8n), movRr(7n, 8n), addRi(7n, 24n), andRi(7n, -8n), movMr(5n, -72n, 7n), call("rt_alloc"), movRm(2n, 5n, -72n), shlRi(2n, 8n), orRi(2n, 16n), movMr(0n, 0n, 2n), movRm(2n, 5n, -56n), movMr(0n, 8n, 2n), leaRm(7n, 0n, 16n), movRm(8n, 5n, -40n), movRi(9n, 0n), label("rt_sj_cp"), movRr(1n, 8n), andRi(1n, 7n), cmpRi(1n, 1n), jcc("ne", "rt_sj_done"), cmpRi(9n, 0n), jcc("e", "rt_sj_cpitem"), movRm(11n, 5n, -48n), movRm(1n, 11n, 6n), leaRm(6n, 11n, 14n), call("rt_memcpy_fast"), label("rt_sj_cpitem"), movRi(9n, 1n), movRm(11n, 8n, 7n), movRm(1n, 11n, 6n), leaRm(6n, 11n, 14n), call("rt_memcpy_fast"), movRm(8n, 8n, 15n), jmp("rt_sj_cp"), label("rt_sj_done"), movRi(2n, 0n), movMr8(7n, 0n, 2n), addRi(0n, 2n), xaRtEpiOnto);
+  return xaAsm(acc, label("rt_b_char_code_at"), movRr(0n, 7n), andRi(0n, 7n), cmpRi(0n, 2n), jcc("ne", "rt_cca_notstr"), xaRtEmitCcaIdxChkOnto, movRm(1n, 7n, 6n), cmpRi(6n, 0n), jcc("ge", "rt_cca_chk"), addRr(6n, 1n), label("rt_cca_chk"), cmpRi(6n, 0n), jcc("l", "rt_cca_oob"), cmpRr(6n, 1n), jcc("ge", "rt_cca_oob"), leaRm(2n, 7n, 14n), movzxRx8(0n, 2n, 6n), shlRi(0n, 3n), ret(), label("rt_cca_notstr"), leaRip(7n, "rt_msg_not_str"), jmp("rt_fatal"), label("rt_cca_oob"), leaRip(7n, "rt_msg_oob"), jmp("rt_fatal"), label("rt_b_string_eq_at"), xaRtEmitChkStrRegOnto(7n), xaRtEmitChkStrRegOnto(2n), xaRtEmitChkFixRegOnto(6n), sarRi(6n, 3n), cmpRi(6n, 0n), jcc("l", "rt_ret_nil"), movRm(8n, 7n, 6n), movRm(9n, 2n, 6n), movRr(10n, 6n), addRr(10n, 9n), cmpRr(10n, 8n), jcc("a", "rt_ret_nil"), xaRtEmitSeqaFuelOnto, leaRm(7n, 7n, 14n), addRr(7n, 6n), leaRm(6n, 2n, 14n), movRr(8n, 9n), cmpRr(7n, 6n), jcc("e", "rt_ret_t"), jmp("rt_sleq_cmp_bytes"), label("rt_b_string_find"), xaRtEmitChkStrRegOnto(7n), xaRtEmitChkStrRegOnto(6n), xaRtEmitChkFixRegOnto(2n), sarRi(2n, 3n), cmpRi(2n, 0n), jcc("ge", "rt_sfind_s0"), movRi(2n, 0n), label("rt_sfind_s0"), movRm(8n, 7n, 6n), movRm(9n, 6n, 6n), cmpRi(9n, 0n), jcc("ne", "rt_sfind_ne"), cmpRr(2n, 8n), jcc("a", "rt_sfind_miss_sb"), movRgs(0n, 320n), cmpRi(0n, 2n), jcc("ne", "rt_sfind_ret_s"), call("rt_sandbox_tick"), label("rt_sfind_ret_s"), movRr(0n, 2n), shlRi(0n, 3n), ret(), label("rt_sfind_ne"), movRr(10n, 8n), subRr(10n, 9n), cmpRr(2n, 10n), jcc("g", "rt_sfind_miss_sb"), movRgs(0n, 320n), cmpRi(0n, 2n), jcc("e", "rt_sfind_sb"), leaRm(7n, 7n, 14n), leaRm(6n, 6n, 14n), cmpRi(9n, 1n), jcc("ne", "rt_sfind_n2"), movzxRm8(0n, 6n, 0n), movRr(6n, 2n), movRr(2n, 0n), cmpRi(8n, 16n), jcc("l", "rt_bfb_tail"), subRi(4n, 40n), movupdMx(4n, 0n, 0n), movupdMx(4n, 16n, 1n), call("rt_bfb_unsb_go"), movupdXm(0n, 4n, 0n), movupdXm(1n, 4n, 16n), addRi(4n, 40n), ret(), label("rt_sfind_n2"), movRr(8n, 7n), addRr(8n, 10n), movRr(10n, 7n), addRr(10n, 2n), leaRm(11n, 9n, -1n), addRr(11n, 10n), movRr(0n, 8n), subRr(0n, 10n), cmpRi(0n, 15n), jcc("l", "rt_sfind_tail"), subRi(4n, 96n), movupdMx(4n, 0n, 0n), movupdMx(4n, 16n, 1n), movupdMx(4n, 32n, 2n), movupdMx(4n, 48n, 3n), movRi(2n, 72340172838076673n), movzxRm8(0n, 6n, 0n), imulRr(0n, 2n), movqXr(1n, 0n), punpcklqdqXx(1n, 1n), leaRm(1n, 9n, -1n), movzxRx8(0n, 6n, 1n), imulRr(0n, 2n), movqXr(2n, 0n), punpcklqdqXx(2n, 2n), subRi(8n, 15n), label("rt_sfind_sse"), cmpRr(10n, 8n), jcc("a", "rt_sfind_sse_end"), movdquXm(0n, 10n, 0n), pcmpeqbXx(0n, 1n), pmovmskbRx(0n, 0n), movdquXm(3n, 11n, 0n), pcmpeqbXx(3n, 2n), pmovmskbRx(1n, 3n), andRr(0n, 1n), jcc("ne", "rt_sfind_sse_hit"), addRi(10n, 16n), addRi(11n, 16n), jmp("rt_sfind_sse"), label("rt_sfind_sse_hit"), cmpRi(9n, 2n), jcc("ne", "rt_sfind_vinit"), bsfRr(1n, 0n), addRr(10n, 1n), subRr(10n, 7n), movRr(0n, 10n), shlRi(0n, 3n), jmp("rt_sfind_sse_ret"), label("rt_sfind_vinit"), movMr(4n, 72n, 8n), movMr(4n, 88n, 11n), label("rt_sfind_blp"), bsfRr(1n, 0n), movMr(4n, 80n, 1n), leaRm(2n, 0n, -1n), andRr(0n, 2n), movMr(4n, 64n, 0n), leaRm(2n, 10n, 1n), addRr(2n, 1n), leaRm(1n, 6n, 1n), leaRm(8n, 9n, -2n), label("rt_sfind_v16"), cmpRi(8n, 16n), jcc("b", "rt_sfind_v8"), movdquXm(0n, 2n, 0n), movdquXm(3n, 1n, 0n), pcmpeqbXx(0n, 3n), pmovmskbRx(0n, 0n), cmpRi(0n, 65535n), jcc("ne", "rt_sfind_bnxt"), addRi(2n, 16n), addRi(1n, 16n), subRi(8n, 16n), jmp("rt_sfind_v16"), label("rt_sfind_v8"), cmpRi(8n, 8n), jcc("b", "rt_sfind_v4"), movRm(0n, 2n, 0n), movRm(11n, 1n, 0n), cmpRr(0n, 11n), jcc("ne", "rt_sfind_bnxt"), addRi(2n, 8n), addRi(1n, 8n), subRi(8n, 8n), label("rt_sfind_v4"), cmpRi(8n, 4n), jcc("b", "rt_sfind_v1"), movRm32(0n, 2n, 0n), movRm32(11n, 1n, 0n), cmpRr(0n, 11n), jcc("ne", "rt_sfind_bnxt"), addRi(2n, 4n), addRi(1n, 4n), subRi(8n, 4n), label("rt_sfind_v1"), cmpRi(8n, 0n), jcc("e", "rt_sfind_vhit"), movzxRm8(0n, 2n, 0n), movzxRm8(11n, 1n, 0n), cmpRr(0n, 11n), jcc("ne", "rt_sfind_bnxt"), addRi(2n, 1n), addRi(1n, 1n), subRi(8n, 1n), jmp("rt_sfind_v1"), label("rt_sfind_vhit"), movRm(1n, 4n, 80n), addRr(10n, 1n), subRr(10n, 7n), movRr(0n, 10n), shlRi(0n, 3n), label("rt_sfind_sse_ret"), movupdXm(0n, 4n, 0n), movupdXm(1n, 4n, 16n), movupdXm(2n, 4n, 32n), movupdXm(3n, 4n, 48n), addRi(4n, 96n), ret(), label("rt_sfind_bnxt"), movRm(0n, 4n, 64n), cmpRi(0n, 0n), jcc("ne", "rt_sfind_blp"), movRm(8n, 4n, 72n), movRm(11n, 4n, 88n), addRi(10n, 16n), addRi(11n, 16n), jmp("rt_sfind_sse"), label("rt_sfind_sse_end"), movupdXm(0n, 4n, 0n), movupdXm(1n, 4n, 16n), movupdXm(2n, 4n, 32n), movupdXm(3n, 4n, 48n), addRi(4n, 96n), addRi(8n, 15n), label("rt_sfind_tail"), label("rt_sfind_tlp"), cmpRr(10n, 8n), jcc("a", "rt_sfind_miss"), movzxRm8(0n, 10n, 0n), movzxRm8(2n, 6n, 0n), cmpRr(0n, 2n), jcc("ne", "rt_sfind_tnxt"), leaRm(1n, 9n, -1n), movzxRm8(0n, 11n, 0n), movzxRx8(2n, 6n, 1n), cmpRr(0n, 2n), jcc("ne", "rt_sfind_tnxt"), cmpRi(9n, 2n), jcc("e", "rt_sfind_thit"), movRi(1n, 1n), label("rt_sfind_tv1"), movRr(0n, 9n), subRi(0n, 1n), cmpRr(1n, 0n), jcc("ae", "rt_sfind_thit"), movzxRx8(0n, 10n, 1n), movzxRx8(2n, 6n, 1n), cmpRr(0n, 2n), jcc("ne", "rt_sfind_tnxt"), addRi(1n, 1n), jmp("rt_sfind_tv1"), label("rt_sfind_tnxt"), addRi(10n, 1n), addRi(11n, 1n), jmp("rt_sfind_tlp"), label("rt_sfind_thit"), movRr(0n, 10n), subRr(0n, 7n), shlRi(0n, 3n), ret(), label("rt_sfind_sb"), leaRm(7n, 7n, 14n), leaRm(6n, 6n, 14n), movRr(8n, 7n), addRr(8n, 2n), addRr(10n, 7n), movRr(2n, 7n), movzxRm8(11n, 6n, 0n), call("rt_sandbox_tick"), label("rt_sfind_out"), cmpRr(8n, 10n), jcc("a", "rt_sfind_miss"), movzxRm8(0n, 8n, 0n), cmpRr(0n, 11n), jcc("ne", "rt_sfind_nxt"), movRi(1n, 1n), label("rt_sfind_in"), cmpRr(1n, 9n), jcc("ae", "rt_sfind_hit"), testRi(1n, 63n), jcc("ne", "rt_sfind_itok"), call("rt_sandbox_tick"), label("rt_sfind_itok"), movzxRx8(0n, 8n, 1n), movzxRx8(7n, 6n, 1n), cmpRr(0n, 7n), jcc("ne", "rt_sfind_in_fail"), addRi(1n, 1n), jmp("rt_sfind_in"), label("rt_sfind_in_fail"), call("rt_sandbox_tick"), addRi(8n, 1n), jmp("rt_sfind_out"), label("rt_sfind_nxt"), addRi(8n, 1n), movRr(0n, 8n), subRr(0n, 2n), testRi(0n, 63n), jcc("ne", "rt_sfind_out"), call("rt_sandbox_tick"), jmp("rt_sfind_out"), label("rt_sfind_hit"), movRr(0n, 8n), subRr(0n, 2n), shlRi(0n, 3n), ret(), label("rt_sfind_miss_sb"), movRgs(0n, 320n), cmpRi(0n, 2n), jcc("ne", "rt_sfind_miss"), call("rt_sandbox_tick"), label("rt_sfind_miss"), movRi(0n, -8n), ret(), label("rt_b_string_join"), xaRtEmitSjEntryOnto, movMr(5n, -40n, 7n), movMr(5n, -48n, 6n), call("rt_sandbox_tick"), movRi(8n, 0n), movRi(9n, 0n), movRr(10n, 7n), label("rt_sj_sum"), movRr(1n, 10n), andRi(1n, 7n), cmpRi(1n, 1n), jcc("ne", "rt_sj_chk"), xaRtEmitSjElemChkOnto, movRm(2n, 11n, 6n), xaRtEmitSjAddChkOnto, addRi(9n, 1n), movRgs(0n, 320n), cmpRi(0n, 2n), jcc("ne", "rt_sj_el_sbok"), movRgs(0n, 328n), subRi(0n, 1n), movGsr(328n, 0n), jcc("l", "rt_sandbox_fuel_err"), label("rt_sj_el_sbok"), movRm(10n, 10n, 15n), jmp("rt_sj_sum"), label("rt_sj_chk"), cmpRi(10n, 7n), jcc("ne", "rt_err_pair"), cmpRi(9n, 0n), jcc("ne", "rt_sj_chk1"), movRrip(0n, "rt_val_empty_str"), xaRtEpiOnto, label("rt_sj_chk1"), cmpRi(9n, 1n), jcc("ne", "rt_sj_calc"), movRm(10n, 5n, -40n), movRm(0n, 10n, 7n), xaRtEpiOnto, label("rt_sj_calc"), subRi(9n, 1n), movRm(6n, 5n, -48n), movRm(2n, 6n, 6n), xaRtEmitSjMulChkOnto, xaRtEmitSjTotChkOnto, cmpRi(8n, 0n), jcc("ne", "rt_sj_alloc"), movRrip(0n, "rt_val_empty_str"), xaRtEpiOnto, label("rt_sj_alloc"), xaRtEmitStrFuelBytesOnto(8n, 9n, "rt_sj_tot_sbok"), movMr(5n, -56n, 8n), movRr(7n, 8n), addRi(7n, 24n), andRi(7n, -8n), movMr(5n, -72n, 7n), call("rt_alloc"), movRm(2n, 5n, -72n), shlRi(2n, 8n), orRi(2n, 16n), movMr(0n, 0n, 2n), movRm(2n, 5n, -56n), movMr(0n, 8n, 2n), leaRm(7n, 0n, 16n), movRm(8n, 5n, -40n), movRi(9n, 0n), label("rt_sj_cp"), movRr(1n, 8n), andRi(1n, 7n), cmpRi(1n, 1n), jcc("ne", "rt_sj_done"), cmpRi(9n, 0n), jcc("e", "rt_sj_cpitem"), movRm(11n, 5n, -48n), movRm(1n, 11n, 6n), leaRm(6n, 11n, 14n), call("rt_memcpy_fast"), label("rt_sj_cpitem"), movRi(9n, 1n), movRm(11n, 8n, 7n), movRm(1n, 11n, 6n), leaRm(6n, 11n, 14n), call("rt_memcpy_fast"), movRm(8n, 8n, 15n), jmp("rt_sj_cp"), label("rt_sj_done"), movRi(2n, 0n), movMr8(7n, 0n, 2n), addRi(0n, 2n), xaRtEpiOnto);
 }
 
 /** Validate string-join separator is tag-2 string and open its GC-scannable frame. */
@@ -906,7 +908,7 @@ function xaRtEmitVcfFinOnto(acc) {
 
 /** Emit Linux ELF _start entry: capture argc/argv/envp, init GC/stack/CPU/CLI, run xa_init_program, freeze consts, dispatch CLI/REPL/daemon, emit stats, exit. */
 function xaRtEmitStartCliOnto(acc) {
-  return xaAsm(acc, label("_start"), movRm(7n, 4n, 0n), leaRm(6n, 4n, 8n), movRipr("rt_cli_argc", 7n), movRipr("rt_cli_argv", 6n), movRr(2n, 7n), addRi(2n, 1n), shlRi(2n, 3n), addRr(2n, 6n), movRipr("rt_cli_envp", 2n), andRi(4n, -16n), movRi(5n, 0n), movRi(3n, 7n), movRi(14n, 7n), movRi(15n, 7n), call("rt_prescan_gc_flag"), call("rt_init"), call("rt_init_main_stk"), call("rt_init_env_telemetry"), call("rt_detect_cpu_features"), call("rt_parse_cli_dashdash"), xaRtEmitSbworkerPreOnto, call("xa_init_program"), call("rt_freeze_const_globals"), xaRtEmitSbworkerChkOnto, leaRip(7n, "xa_exports_table"), leaRip(6n, "rt_cstr_xa_cli_main"), call("rt_find_export"), cmpRi(0n, 0n), jcc("e", "rt_start_nocli"), movRr(7n, 0n), movRi(6n, 0n), movRr(2n, 4n), call("rt_call_clo"), movRr(14n, 0n), jmp("rt_start_stats"), label("rt_start_nocli"), call("rt_validate_cli_flags"), call("rt_parse_cli_flags"), xaRtEmitSbworkerDispOnto, movRrip(0n, "rt_opt_comp_daemon"), cmpRi(0n, 0n), jcc("e", "rt_start_chkrepl"), call("rt_run_comp_daemon"), jmp("rt_start_stats"), label("rt_start_chkrepl"), movRrip(0n, "rt_opt_repl_init"), cmpRi(0n, 0n), jcc("e", "rt_start_call"), call("rt_run_repl"), jmp("rt_start_stats"), label("rt_start_call"), call("rt_run_cli_call"), label("rt_start_stats"), movRrip(0n, "rt_opt_profile"), movRrip(1n, "rt_opt_profjson"), orRr(0n, 1n), cmpRi(0n, 0n), jcc("e", "rt_start_gcst"), call("rt_print_profile"), label("rt_start_gcst"), movRrip(0n, "rt_opt_gcstats"), cmpRi(0n, 0n), jcc("e", "rt_start_exit"), call("rt_print_gc_stats"), label("rt_start_exit"), movRi(7n, 0n), testRi(14n, 7n), jcc("ne", "rt_start_do_exit"), movRr(7n, 14n), sarRi(7n, 3n), label("rt_start_do_exit"), movRi(0n, 231n), syscall(), xaRtEmitEnvTelemetryOnto, xaRtEmitMainStkOnto, xaRtEmitCliHelpersPart1Onto);
+  return xaAsm(acc, label("_start"), movRm(7n, 4n, 0n), leaRm(6n, 4n, 8n), movRipr("rt_cli_argc", 7n), movRipr("rt_cli_argv", 6n), movRr(2n, 7n), addRi(2n, 1n), shlRi(2n, 3n), addRr(2n, 6n), movRipr("rt_cli_envp", 2n), andRi(4n, -16n), movRi(5n, 0n), movRi(3n, 7n), movRi(14n, 7n), movRi(15n, 7n), call("rt_prescan_gc_flag"), xaRtEmitSbworkerPreOnto, call("rt_init"), call("rt_init_main_stk"), call("rt_init_env_telemetry"), call("rt_detect_cpu_features"), call("rt_parse_cli_dashdash"), call("xa_init_program"), call("rt_freeze_const_globals"), xaRtEmitSbworkerChkOnto, leaRip(7n, "xa_exports_table"), leaRip(6n, "rt_cstr_xa_cli_main"), call("rt_find_export"), cmpRi(0n, 0n), jcc("e", "rt_start_nocli"), movRr(7n, 0n), movRi(6n, 0n), movRr(2n, 4n), call("rt_call_clo"), movRr(14n, 0n), jmp("rt_start_stats"), label("rt_start_nocli"), call("rt_validate_cli_flags"), call("rt_parse_cli_flags"), xaRtEmitSbworkerDispOnto, movRrip(0n, "rt_opt_comp_daemon"), cmpRi(0n, 0n), jcc("e", "rt_start_chkrepl"), call("rt_run_comp_daemon"), jmp("rt_start_stats"), label("rt_start_chkrepl"), movRrip(0n, "rt_opt_repl_init"), cmpRi(0n, 0n), jcc("e", "rt_start_call"), call("rt_run_repl"), jmp("rt_start_stats"), label("rt_start_call"), call("rt_run_cli_call"), label("rt_start_stats"), movRrip(0n, "rt_opt_profile"), movRrip(1n, "rt_opt_profjson"), orRr(0n, 1n), cmpRi(0n, 0n), jcc("e", "rt_start_gcst"), call("rt_print_profile"), label("rt_start_gcst"), movRrip(0n, "rt_opt_gcstats"), cmpRi(0n, 0n), jcc("e", "rt_start_exit"), call("rt_print_gc_stats"), label("rt_start_exit"), movRi(7n, 0n), testRi(14n, 7n), jcc("ne", "rt_start_do_exit"), movRr(7n, 14n), sarRi(7n, 3n), label("rt_start_do_exit"), movRi(0n, 231n), syscall(), xaRtEmitEnvTelemetryOnto, xaRtEmitMainStkOnto, xaRtEmitCliHelpersPart1Onto);
 }
 
 /** Detect '--sandbox-worker' in argv[1] early before running user program CLI dispatch. */
@@ -951,7 +953,7 @@ function xaRtEmitCliFlagsOnto(acc) {
 
 /** Continue rt_parse_cli_flags handling --args, --file-arg/--file-arg2, --aln-file-arg, and --aln-manifest. */
 function xaRtEmitCliFlagsPart2Onto(acc) {
-  return xaAsm(acc, label("rt_cf_args"), movRm(1n, 5n, -56n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "rt_fl_args"), call("rt_cstr_eq"), cmpRi(0n, 0n), jcc("e", "rt_cf_filearg"), movRm(1n, 5n, -56n), addRi(1n, 1n), movMr(5n, -56n, 1n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), call("rt_str_from_cstr"), movRr(7n, 0n), call("rt_parse_lisp_val"), movRr(7n, 0n), call("rt_b_car"), movMr(5n, -48n, 0n), label("rt_cfa_loop"), movRm(0n, 5n, -48n), movRr(1n, 0n), andRi(1n, 7n), cmpRi(1n, 1n), jcc("ne", "rt_cf_next"), movRm(7n, 0n, 7n), movRm(2n, 0n, 15n), movMr(5n, -48n, 2n), movRm(6n, 5n, -40n), call("rt_b_cons"), movMr(5n, -40n, 0n), jmp("rt_cfa_loop"), label("rt_cf_filearg"), movRm(1n, 5n, -56n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "rt_fl_filearg"), call("rt_cstr_eq"), cmpRi(0n, 0n), jcc("ne", "rt_cf_fado"), movRm(1n, 5n, -56n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "rt_fl_filearg2"), call("rt_cstr_eq"), cmpRi(0n, 0n), jcc("e", "rt_cf_lisparg"), label("rt_cf_fado"), movRm(1n, 5n, -56n), addRi(1n, 1n), movMr(5n, -56n, 1n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), call("rt_read_cstr_file"), movRr(7n, 0n), movRm(6n, 5n, -40n), call("rt_b_cons"), movMr(5n, -40n, 0n), jmp("rt_cf_next"), label("rt_cf_lisparg"), movRm(1n, 5n, -56n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "rt_fl_lisparg"), call("rt_cstr_eq"), cmpRi(0n, 0n), jcc("e", "rt_cf_lispman"), movRm(1n, 5n, -56n), addRi(1n, 1n), movMr(5n, -56n, 1n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), call("rt_read_cstr_file"), movRr(7n, 0n), call("rt_parse_lisp"), movRr(7n, 0n), movRm(6n, 5n, -40n), call("rt_b_cons"), movMr(5n, -40n, 0n), jmp("rt_cf_next"), label("rt_cf_lispman"), movRm(1n, 5n, -56n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "rt_fl_lispman"), call("rt_cstr_eq"), cmpRi(0n, 0n), jcc("e", "rt_cf_out"), movRm(1n, 5n, -56n), addRi(1n, 1n), movMr(5n, -56n, 1n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), call("rt_load_lisp_manifest"), movRr(7n, 0n), movRm(6n, 5n, -40n), call("rt_b_cons"), movMr(5n, -40n, 0n), jmp("rt_cf_next"), xaRtEmitCliFlagsPart3Onto);
+  return xaAsm(acc, label("rt_cf_args"), movRm(1n, 5n, -56n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "rt_fl_args"), call("rt_cstr_eq"), cmpRi(0n, 0n), jcc("e", "rt_cf_filearg"), movRm(1n, 5n, -56n), addRi(1n, 1n), movRrip(8n, "rt_cli_argc"), cmpRr(1n, 8n), jcc("ge", "rt_cfa_bad"), movMr(5n, -56n, 1n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), call("rt_str_from_cstr"), movRr(7n, 0n), call("rt_parse_lisp_val"), cmpRi(0n, 7n), jcc("e", "rt_cf_next"), movRm(1n, 0n, 15n), cmpRi(1n, 7n), jcc("ne", "rt_cfa_bad"), movRm(0n, 0n, 7n), movMr(5n, -48n, 0n), label("rt_cfa_loop"), movRm(0n, 5n, -48n), cmpRi(0n, 7n), jcc("e", "rt_cf_next"), movRr(1n, 0n), andRi(1n, 7n), cmpRi(1n, 1n), jcc("ne", "rt_cfa_bad"), movRm(7n, 0n, 7n), movRm(2n, 0n, 15n), movMr(5n, -48n, 2n), movRm(6n, 5n, -40n), call("rt_b_cons"), movMr(5n, -40n, 0n), jmp("rt_cfa_loop"), label("rt_cfa_bad"), leaRip(7n, "rt_msg_cli_args"), jmp("rt_fatal"), label("rt_cf_filearg"), movRm(1n, 5n, -56n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "rt_fl_filearg"), call("rt_cstr_eq"), cmpRi(0n, 0n), jcc("ne", "rt_cf_fado"), movRm(1n, 5n, -56n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "rt_fl_filearg2"), call("rt_cstr_eq"), cmpRi(0n, 0n), jcc("e", "rt_cf_lisparg"), label("rt_cf_fado"), movRm(1n, 5n, -56n), addRi(1n, 1n), movMr(5n, -56n, 1n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), call("rt_read_cstr_file"), movRr(7n, 0n), movRm(6n, 5n, -40n), call("rt_b_cons"), movMr(5n, -40n, 0n), jmp("rt_cf_next"), label("rt_cf_lisparg"), movRm(1n, 5n, -56n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "rt_fl_lisparg"), call("rt_cstr_eq"), cmpRi(0n, 0n), jcc("e", "rt_cf_lispman"), movRm(1n, 5n, -56n), addRi(1n, 1n), movMr(5n, -56n, 1n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), call("rt_read_cstr_file"), movRr(7n, 0n), call("rt_parse_lisp"), movRr(7n, 0n), movRm(6n, 5n, -40n), call("rt_b_cons"), movMr(5n, -40n, 0n), jmp("rt_cf_next"), label("rt_cf_lispman"), movRm(1n, 5n, -56n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "rt_fl_lispman"), call("rt_cstr_eq"), cmpRi(0n, 0n), jcc("e", "rt_cf_out"), movRm(1n, 5n, -56n), addRi(1n, 1n), movMr(5n, -56n, 1n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), call("rt_load_lisp_manifest"), movRr(7n, 0n), movRm(6n, 5n, -40n), call("rt_b_cons"), movMr(5n, -40n, 0n), jmp("rt_cf_next"), xaRtEmitCliFlagsPart3Onto);
 }
 
 /** Complete rt_parse_cli_flags handling --out*, --jit-aln, --repl-*, --script-file, --raw, --format-program, --bench, --gc-stats, --profile, and --compile-daemon. */

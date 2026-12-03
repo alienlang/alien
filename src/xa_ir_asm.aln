@@ -2513,9 +2513,9 @@
         121 122 123 124 125 126 127 128 129 130 131 133 134)
        nil)
       ((1 2 4 11 12 14 15 16 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44
-        56 57 58 61 62 67 69 70 77 78 80 84 93 120 132 135 137 138 139 141 143 145 148)
+        56 57 58 61 62 67 69 70 77 78 80 84 93 120 132 135 137 138 139 141 143 148)
        (fx= (nth 1 ins) reg))
-      ((76 140)
+      ((76 140 145)
        (fx= (nth 2 ins) reg))
       (t t))))
 
@@ -4798,6 +4798,50 @@
          (pk (xa-pk-u32 rel)))
     (xa-stream-resolve-loop rem tbl (cons pk out))))
 
+;; Worker resolving one `(el . tbl)` chunk-relocation task in parallel.
+(def xa-stream-resolve-chunk-task (task)
+  (xa-stream-resolve-chunk (car task) (cdr task)))
+
+;; Collect all deferred XAO/parallel chunk vectors from `revacc` into a reverse task list for parallel resolution.
+(def xa-stream-collect-vec-tasks (revacc tbl cnt acc)
+  (if (null revacc)
+    (cons cnt acc)
+    (let ((el (car revacc)))
+      (if (vecp el)
+        (xa-stream-collect-vec-tasks (cdr revacc) tbl (fx+ cnt 1) (cons (cons el tbl) acc))
+        (xa-stream-collect-vec-tasks (cdr revacc) tbl cnt acc)))))
+
+;; Convert a list of tasks into a vector for `pmap-vec`.
+(def xa-stream-tasks-to-vec (xs)
+  (if (null xs) (vec) (apply vec xs)))
+
+;; Reverse the streaming chunk accumulator while substituting pre-resolved chunk vectors and patching scalar rel32 refs.
+(def xa-stream-resolve-par-loop (revacc tbl res-vec vidx out)
+  (if (null revacc)
+    out
+    (let ((el (car revacc)))
+      (cond
+        ((pairp el)
+         (let* ((lbl (car el))
+                (dst (xa-lookup-label lbl tbl))
+                (nxt (cdr el))
+                (rel (xa-chk-i32-lbl (fx- dst nxt) lbl))
+                (pk (xa-pk-u32 rel)))
+           (xa-stream-resolve-par-loop (cdr revacc) tbl res-vec vidx (cons pk out))))
+        ((vecp el)
+         (xa-stream-resolve-par-loop (cdr revacc) tbl res-vec (fx+ vidx 1) (cons (at res-vec vidx) out)))
+        (t (xa-stream-resolve-par-loop (cdr revacc) tbl res-vec vidx (cons el out)))))))
+
+;; Resolve all streaming chunks and deferred relocations, parallelizing chunk-vector patching when >=4 chunk vectors exist.
+(def xa-stream-resolve-all (revacc tbl)
+  (let* ((vc (xa-stream-collect-vec-tasks revacc tbl 0 nil))
+         (cnt (car vc)))
+    (if (fx>= cnt 4)
+      (let* ((tasks (xa-stream-tasks-to-vec (reverse (cdr vc))))
+             (res-vec (pmap-vec xa-stream-resolve-chunk-task tasks)))
+        (xa-stream-resolve-par-loop revacc tbl res-vec 0 nil))
+      (xa-stream-resolve-loop revacc tbl nil))))
+
 ;; Reverse the streaming chunk accumulator while patching every deferred relocation and XAO chunk vector.
 (def xa-stream-resolve-loop (revacc tbl out)
   (if (null revacc)
@@ -4832,7 +4876,7 @@
          (r4 (xa-push-zeros-raw padlen codeacc))
          (r5a (xa-pass2-raw-loop rtnorm 0 datavaddr tbl3 r4))
          (r5 (xa-pass2-raw-loop unorm rtdsz datavaddr tbl3 r5a))
-         (bodychunks (xa-stream-resolve-loop r5 tbl3 nil))
+         (bodychunks (xa-stream-resolve-all r5 tbl3))
          (h0 (xa-push-elf-ehdr-raw entry nil))
          (h1 (xa-push-elf-phdr-raw 5 0 vbase codeend codeend h0))
          (h2 (xa-push-elf-phdr-raw 6 dataoff datavaddr datasz dmemsz h1))

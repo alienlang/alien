@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 372 fns, 0 structs | 144 effectful]
-// effects: sys-exec=63, io=2
+// [Alien pure view (go) | 384 fns, 0 structs | 153 effectful]
+// effects: sys-exec=55, io=2
 package alien
 
 // Alien semantics helpers used below
@@ -918,25 +918,165 @@ func xacWhich(name string) any {
 	}
 }
 
-// Canonical absolute path of PATH (symlinks resolved) or nil.
-// !caps: !exec
-func xacRealpath(path string) any {
-	ex := sysExec([]any{"/bin/sh", "-c", "/bin/readlink -f -- \"$1\" 2>/dev/null", "_", path}, "")
-	out := xacTrim(nth(1, ex))
-	if ((nth(0, ex) == 0) && alTruthy(xacAbsPathP(out))) {
-		return out
+// Strip trailing '/' characters from a non-root path so lstat inspects the link itself.
+func xacStripTrailingSlashesLoop(p string, hi int64) string {
+	if ((hi > 1) && (alAt(p, alWrap((hi - 1))) == 47)) {
+		return xacStripTrailingSlashesLoop(p, alWrap((hi - 1)))
 	} else {
-		return nil
+		return alSub(p, 0, hi)
 	}
 }
 
-// Directory of the running binary, from the kernel (/proc/<our pid>/exe; the
-// helper shell's PPID is this process), never from argv[0]/CWD.  "" when unknown.
-// !caps: !exec
+// Return path with any redundant trailing slashes removed while preserving root "/".
+func xacStripTrailingSlashes(p string) string {
+	n := alLen(p)
+	if (n <= 1) {
+		return p
+	} else {
+		return xacStripTrailingSlashesLoop(p, n)
+	}
+}
+
+// Check via sys-lstat whether a path entry itself is a symbolic link (S_IFLNK = 0120000).
+// !caps: !fs-ro
+func xacLstatSymlinkP(p string) bool {
+	st := sysLstat(p)
+	return ((!(st == nil)) && ((nth(2, st) & 61440) == 40960))
+}
+
+// Check via sys-lstat whether a path entry itself is a non-symlink regular file (S_IFREG = 0100000).
+// !caps: !fs-ro
+func xacLstatRegularP(p string) bool {
+	st := sysLstat(p)
+	return ((!(st == nil)) && ((nth(2, st) & 61440) == 32768))
+}
+
+// Tail-recursively split a path string on '/' into non-empty path segments.
+func xacSplitPathSegsLoop(s string, i int64, n int64, start int64, acc XacStrList) XacStrList {
+	if (i >= n) {
+		return reverse(func() any { if (i > start) { return alCons(alSub(s, start, i), acc) }; return acc }())
+	} else if (alAt(s, i) == 47) {
+		acc2 := func() any { if (i > start) { return alCons(alSub(s, start, i), acc) }; return acc }()
+		return xacSplitPathSegsLoop(s, alWrap((i + 1)), n, alWrap((i + 1)), acc2)
+	} else {
+		return xacSplitPathSegsLoop(s, alWrap((i + 1)), n, start, acc)
+	}
+}
+
+// Split a POSIX path into its non-empty '/' delimited segments.
+func xacSplitPathSegs(s string) XacStrList {
+	return xacSplitPathSegsLoop(s, 0, alLen(s), 0, nil)
+}
+
+// Pop the last component of a canonical absolute path, clamping at root "/".
+func xacPathParent(cur string) string {
+	n := alLen(cur)
+	if (n <= 1) {
+		return "/"
+	} else {
+		idx := xacLastSlash(cur, alWrap((n - 1)))
+		if (idx <= 0) {
+			return "/"
+		} else {
+			return alSub(cur, 0, idx)
+		}
+	}
+}
+
+// Walk canonical path segments via sys-lstat and sys-readlink (capped at 40 hops), matching readlink -f or -m.
+// !caps: !fs-ro
+func xacRealpathLoop(cur string, segs XacStrList, hops int64, allowMissing bool, trail bool) any {
+	if (hops > 40) {
+		return nil
+	} else if (segs == nil) {
+		if ((!alTruthy(allowMissing)) && alTruthy(trail) && (!(alEqual(cur, "/")))) {
+			st := sysLstat(cur)
+			if ((!(st == nil)) && (nth(3, st) == nil)) {
+				return nil
+			} else {
+				return cur
+			}
+		} else {
+			return cur
+		}
+	} else {
+		seg := alHead(segs)
+		rem := alTail(segs)
+		if (alEqual(seg, "") || alEqual(seg, ".")) {
+			return xacRealpathLoop(cur, rem, hops, allowMissing, trail)
+		} else if alEqual(seg, "..") {
+			return xacRealpathLoop(xacPathParent(cur), rem, hops, allowMissing, trail)
+		} else {
+			nextP := func() any { if alEqual(cur, "/") { return alCat("/", seg) }; return alCat(cur, "/", seg) }()
+			st := sysLstat(nextP)
+			if ((!(st == nil)) && ((nth(2, st) & 61440) == 40960)) {
+				target := sysReadlink(nextP)
+				if ((target == nil) || (alLen(target) == 0) || alTruthy(xacHasBadCtrlP(target))) {
+					return nil
+				} else {
+					ttrail := ((alLen(target) > 1) && (alAt(target, -1) == 47))
+					tsegs := xacSplitPathSegs(target)
+					ntrail := func() any { if (rem == nil) { return alOr(trail, func() any { return ttrail }) }; return trail }()
+					base := func() any { if alTruthy(xacAbsPathP(target)) { return "/" }; return cur }()
+					return xacRealpathLoop(base, append(tsegs, rem), alWrap((hops + 1)), allowMissing, ntrail)
+				}
+			} else if alTruthy(allowMissing) {
+				return xacRealpathLoop(nextP, rem, hops, true, trail)
+			} else if (rem == nil) {
+				return xacRealpathLoop(nextP, nil, hops, nil, trail)
+			} else if ((!(st == nil)) && (!(nth(3, st) == nil))) {
+				return xacRealpathLoop(nextP, rem, hops, nil, trail)
+			} else {
+				return nil
+			}
+		}
+	}
+}
+
+// Canonicalize path using native syscalls without forking; allow-missing selects readlink -m vs -f rules.
+// !caps: !fs-ro
+func xacRealpathCore(path any, allowMissing bool) any {
+	if ((path == nil) || (alLen(path) == 0) || alTruthy(xacHasBadCtrlP(path))) {
+		return nil
+	} else {
+		trail := ((alLen(path) > 1) && (alAt(path, -1) == 47))
+		absP := func() any {
+	if alTruthy(xacAbsPathP(path)) {
+		return path
+	} else {
+		cwd := xacCurrentDir()
+		if (cwd == nil) {
+			return nil
+		} else {
+			return xacPathJoin(cwd, path)
+		}
+	}
+}()
+		if (absP == nil) {
+			return nil
+		} else {
+			return xacRealpathLoop("/", xacSplitPathSegs(absP), 0, allowMissing, trail)
+		}
+	}
+}
+
+// Canonical absolute path of PATH (symlinks resolved, matching readlink -f) or nil.
+// !caps: !fs-ro
+func xacRealpath(path any) any {
+	return xacRealpathCore(path, nil)
+}
+
+// Canonical absolute path of PATH allowing missing components (matching readlink -m) or nil.
+// !caps: !fs-ro
+func xacRealpathMissing(path any) any {
+	return xacRealpathCore(path, true)
+}
+
+// Directory of the running binary, read directly from /proc/self/exe without forking, never from argv[0]/CWD.
+// !caps: !fs-ro
 func xacRealSelfDir(argv0 string) string {
-	ex := sysExec([]any{"/bin/sh", "-c", "/bin/readlink -f \"/proc/$PPID/exe\" 2>/dev/null"}, "")
-	out := xacTrim(nth(1, ex))
-	if ((nth(0, ex) == 0) && (alLen(out) > 1) && alTruthy(xacAbsPathP(out))) {
+	out := sysReadlink("/proc/self/exe")
+	if ((!(out == nil)) && (alLen(out) > 1) && alTruthy(xacAbsPathP(out))) {
 		return xacDirname(out)
 	} else if alTruthy(xacAbsPathP(argv0)) {
 		return xacDirname(argv0)
@@ -1032,10 +1172,15 @@ func xacExplicitPath(p any) any {
 	}
 }
 
-// Verify via shell test -x that the current user actually has execute permission on path.
-// !caps: !exec
+// Verify that the current user has execute permission on path, fast-pathing mode 0111 (u+x, g+x, o+x) via sys-stat.
+// !caps: (!fs-ro !exec)
 func xacExecOkP(path string) bool {
-	return (nth(0, sysExec([]any{"/bin/sh", "-c", "[ -x \"$1\" ]", "_", path}, "")) == 0)
+	st := sysStat(path)
+	if ((!(st == nil)) && (!(alTruthy(nth(3, st)))) && ((nth(2, st) & 73) == 73)) {
+		return true
+	} else {
+		return (nth(0, sysExec([]any{"/bin/sh", "-c", "[ -x \"$1\" ]", "_", path}, "")) == 0)
+	}
 }
 
 // Resolve a helper tool binary from an explicit CLI override, sibling executable dir, or trusted PATH.
@@ -1257,6 +1402,25 @@ func xacTakeStr(flag string, rest XacStrList, opts XacOpts, key string) XacResul
 		return alCons(nil, alCat("missing value for ", flag))
 	} else {
 		return xacParseArgsLoop(alTail(rest), alPut(opts, key, alHead(rest)))
+	}
+}
+
+// Validates one proper argument list, preserving its spelling and treating whitespace or comments as no arguments.
+func xacValidateArgs(raw any) XacResult[any] {
+	if (raw == nil) {
+		return alCons(true, nil)
+	} else {
+		parsed := xacParseLisp(raw)
+		forms := alTail(parsed)
+		if (alHead(parsed) == nil) {
+			return alCons(nil, alCat("invalid --args: ", forms))
+		} else if (forms == nil) {
+			return alCons(true, nil)
+		} else if (pairp(forms) && (alTail(forms) == nil) && (xacProperListLenLoop(alHead(forms), 0) >= 0)) {
+			return alCons(true, raw)
+		} else {
+			return alCons(nil, "invalid --args: expected exactly one proper list")
+		}
 	}
 }
 
@@ -1698,7 +1862,7 @@ func xacDoAssemble(dir string, opts XacOpts, emitOk bool, t0 int64) int64 {
 }
 
 // Resolve and ownership/mode-verify (0700, non-symlink) the background compile daemon directory.
-// !caps: !exec
+// !caps: (!fs-ro !exec)
 func xacResolveDaemonDir(opts XacOpts, createP bool) XacResult[string] {
 	d := alGet(opts, "daemon-dir")
 	if ((!(d == nil)) && ((alLen(d) == 0) || alTruthy(xacHasBadCtrlP(d)))) {
@@ -2055,12 +2219,11 @@ func xacDoDaemonStatus(opts XacOpts, t0 int64) int64 {
 }())
 }
 
-// True when .gitattributes exists but is a symlink (write-file would follow it and
-// modify the target) or is not a regular file.
-// !caps: !exec
+// True when .gitattributes exists via lstat but is a symlink or not a regular file.
+// !caps: !fs-ro
 func xacGitattributesUnsafeP() bool {
-	ex := sysExec([]any{"/bin/sh", "-c", "if [ -L .gitattributes ]; then exit 1; fi; if [ -e .gitattributes ] && [ ! -f .gitattributes ]; then exit 1; fi; exit 0"}, "")
-	return (!(nth(0, ex) == 0))
+	st := sysLstat(".gitattributes")
+	return ((!(st == nil)) && (!((nth(2, st) & 61440) == 32768)))
 }
 
 // The new content is built in a fresh O_EXCL temp file (mktemp) in the same directory and
@@ -2168,78 +2331,6 @@ func xacUnsupportedXaoFlagsErr(opts XacOpts, mode string) any {
 	}
 }
 
-// State-machine validator ensuring --args for sandboxed JIT is a single balanced, single-line parenthesized form.
-func xacScanSjitArgs(s string, i int64, n int64, depth int64, inStr bool, esc bool, closed bool) bool {
-	if (i >= n) {
-		return alAnd((!alTruthy(inStr)), func() any { return alAnd((!alTruthy(esc)), func() any { return alAnd((depth == 0), func() any { return closed }) }) })
-	} else {
-		cc := alAt(s, i)
-		if alTruthy(inStr) {
-			if alTruthy(esc) {
-				return xacScanSjitArgs(s, alWrap((i + 1)), n, depth, true, nil, closed)
-			} else if (cc == 92) {
-				return xacScanSjitArgs(s, alWrap((i + 1)), n, depth, true, true, closed)
-			} else if (cc == 34) {
-				return xacScanSjitArgs(s, alWrap((i + 1)), n, depth, nil, nil, closed)
-			} else {
-				return xacScanSjitArgs(s, alWrap((i + 1)), n, depth, true, nil, closed)
-			}
-		} else if ((cc == 10) || (cc == 13)) {
-			return nil
-		} else if (cc == 59) {
-			return alAnd((depth == 0), func() any { return closed })
-		} else if (cc == 34) {
-			if alTruthy(closed) {
-				return nil
-			} else {
-				return xacScanSjitArgs(s, alWrap((i + 1)), n, depth, true, nil, nil)
-			}
-		} else if (cc == 40) {
-			if alTruthy(closed) {
-				return nil
-			} else {
-				return xacScanSjitArgs(s, alWrap((i + 1)), n, alWrap((depth + 1)), nil, nil, nil)
-			}
-		} else if (cc == 41) {
-			if (depth <= 0) {
-				return nil
-			} else {
-				nd := alWrap((depth - 1))
-				return xacScanSjitArgs(s, alWrap((i + 1)), n, nd, nil, nil, (nd == 0))
-			}
-		} else if ((cc == 32) || (cc == 9)) {
-			return xacScanSjitArgs(s, alWrap((i + 1)), n, depth, nil, nil, closed)
-		} else {
-			if alTruthy(closed) {
-				return nil
-			} else {
-				return xacScanSjitArgs(s, alWrap((i + 1)), n, depth, nil, nil, nil)
-			}
-		}
-	}
-}
-
-// Validate and trim --args input before embedding it in a sandboxed JIT driver invocation.
-func xacValidateSjitArgs(argsRaw any) XacResult[any] {
-	if (argsRaw == nil) {
-		return alCons(true, nil)
-	} else {
-		tr := xacTrim(argsRaw)
-		n := alLen(tr)
-		if (n == 0) {
-			return alCons(true, nil)
-		} else if (alTruthy(xacStrContainsP(tr, "\n")) || alTruthy(xacStrContainsP(tr, "\r"))) {
-			return alCons(nil, "invalid --args: newlines are not allowed")
-		} else if (!(alAt(tr, 0) == 40)) {
-			return alCons(nil, "invalid --args: expected parenthesized list starting with '('")
-		} else if alTruthy(xacScanSjitArgs(tr, 0, n, 0, nil, nil, nil)) {
-			return alCons(true, tr)
-		} else {
-			return alCons(nil, "invalid --args: unbalanced parentheses, strings, comments, or trailing forms")
-		}
-	}
-}
-
 // Build the Alien expression that unpacks validated --args and appends optional --file-arg/--aln-file-arg values.
 func xacSjitArgsExpr(fargSnap any, hasLfarg bool) string {
 	e0 := "(if (and (pairp raw-args) (null (cdr raw-args)) (xac-proper-list-p (car raw-args))) (car raw-args) (error \"invalid --args: expected single proper list\"))"
@@ -2265,11 +2356,22 @@ func xacSjitRunDriver(opts XacOpts, compiler string, jitPath string, ioPack []an
 	inputPath := xacPathJoin(tmpDir, "input.aln")
 	driverPath := xacPathJoin(tmpDir, "driver.aln")
 	src := nth(0, ioPack)
-	argsTrim := nth(1, ioPack)
+	argsSrc := nth(1, ioPack)
+	argsBody := func() any {
+	if alTruthy(argsSrc) {
+		sb := xacSkipShebang(argsSrc, alLen(argsSrc))
+		if (sb > 0) {
+			return alSub(argsSrc, sb, alLen(argsSrc))
+		} else {
+			return argsSrc
+		}
+	} else {
+		return nil
+	}
+}()
 	fargData := nth(2, ioPack)
 	lfargData := nth(3, ioPack)
-	hasArgs := ((!(argsTrim == nil)) && (alLen(argsTrim) > 0))
-	wrappedArgs := func() any { if alTruthy(hasArgs) { return alCat("((", argsTrim, "\n))") }; return "((nil))" }()
+	wrappedArgs := func() any { if alTruthy(argsBody) { return alCat("((", argsBody, "\n))") }; return "((nil))" }()
 	hasFarg := (!(fargData == nil))
 	hasLfarg := (!(lfargData == nil))
 	fargSnap := func() any { if alTruthy(hasFarg) { return xacPathJoin(tmpDir, "file_arg.dat") }; return nil }()
@@ -2320,7 +2422,6 @@ func xacDoJitSandboxed(opts XacOpts, selfDir string, safeJit bool, t0 int64) int
 	fnName := alMapGetOr(opts, "run", "main")
 	jitPath := alGet(opts, "jit-aln")
 	argsRaw := alGet(opts, "args")
-	argsRes := xacValidateSjitArgs(argsRaw)
 	farg := alGet(opts, "file-arg")
 	lfarg := alGet(opts, "aln-file-arg")
 	if alTruthy(alGet(opts, "check-contracts")) {
@@ -2333,8 +2434,6 @@ func xacDoJitSandboxed(opts XacOpts, selfDir string, safeJit bool, t0 int64) int
 		return xacErrOpts(opts, "jit", "unsafe control character or empty function name in safe-jit input", 1, t0)
 	} else if ((!(argsRaw == nil)) && (alLen(argsRaw) > 1048576)) {
 		return xacErrOpts(opts, "jit", "--args exceeds 1048576 byte limit", 1, t0)
-	} else if (alHead(argsRes) == nil) {
-		return xacErrOpts(opts, "jit", alTail(argsRes), 1, t0)
 	} else if (!alTruthy(xacRegularFileP(jitPath))) {
 		return xacErrOpts(opts, "jit", alCat("JIT input file not found: ", jitPath), 1, t0)
 	} else if (xacFileSize(jitPath) > 1048576) {
@@ -2344,7 +2443,7 @@ func xacDoJitSandboxed(opts XacOpts, selfDir string, safeJit bool, t0 int64) int
 	} else if ((!(lfarg == nil)) && ((!alTruthy(xacRegularFileP(lfarg))) || (xacFileSize(lfarg) > 1048576))) {
 		return xacErrOpts(opts, "jit", alCat("--aln-file-arg missing or exceeds 1048576 byte limit: ", lfarg), 1, t0)
 	} else {
-		return xacLetOkWith(e(xacErrOpts(opts, "jit", e, 1, t0)), (compiler(xacResolveCompiler(opts, selfDir)))(), func() any {
+		return xacLetOkWith(e(xacErrOpts(opts, "jit", e, 1, t0)), argsSrc(xacValidateArgs(argsRaw))(compiler(xacResolveCompiler(opts, selfDir))), func() any {
 	src := readFile(jitPath)
 	fargData := func() any { if (farg == nil) { return nil }; return readFile(farg) }()
 	lfargData := func() any { if (lfarg == nil) { return nil }; return readFile(lfarg) }()
@@ -2355,7 +2454,7 @@ func xacDoJitSandboxed(opts XacOpts, selfDir string, safeJit bool, t0 int64) int
 	} else if ((!(lfargData == nil)) && (alLen(lfargData) > 1048576)) {
 		return xacErrOpts(opts, "jit", alCat("--aln-file-arg exceeds 1048576 byte limit: ", lfarg), 1, t0)
 	} else {
-		return xacSjitRunDriver(opts, compiler, jitPath, []any{src, alTail(argsRes), fargData, lfargData}, fnName, capsStr, maxBytes, maxSteps, timeoutMs, safeJit, t0)
+		return xacSjitRunDriver(opts, compiler, jitPath, []any{src, argsSrc, fargData, lfargData}, fnName, capsStr, maxBytes, maxSteps, timeoutMs, safeJit, t0)
 	}
 }())
 	}
@@ -2706,13 +2805,12 @@ func xacFastEligibleP(opts XacOpts) bool {
 	return ((!(alGet(opts, "fast") == nil)) && (!alTruthy(xacA64TargetP(opts))) && alEqual(alGet(opts, "backend"), "elf") && (alGet(opts, "emit-air") == nil) && (alGet(opts, "emit-air-l") == nil) && (alGet(opts, "xao-cache") == nil) && (alGet(opts, "gc-size") == nil) && (alGet(opts, "profile") == nil))
 }
 
-// Resolve the caller's physical working directory via /bin/pwd -P so daemon paths resolve reliably.
-// !caps: !exec
+// Resolve the caller's physical working directory directly via getcwd(2) without forking.
+// !caps: !fs-ro
 func xacCurrentDir() any {
-	ex := sysExec([]any{"/bin/pwd", "-P"}, "")
-	out := alHead(alTail(ex))
-	if ((alHead(ex) == 0) && (alLen(out) > 1)) {
-		return alSub(out, 0, alWrap((alLen(out) - 1)))
+	d := sysGetcwd()
+	if alTruthy(xacAbsPathP(d)) {
+		return d
 	} else {
 		return nil
 	}
@@ -3126,11 +3224,10 @@ func xacDoRender(opts XacOpts, selfDir string, t0 int64) int64 {
 	}
 }
 
-// Return true if a path is a symlink or not a regular file (used to guard --fmt-in-place against symlink overwrites).
-// !caps: !exec
-func xacPathNotRegularP(path string) bool {
-	ex := sysExec([]any{"/bin/sh", "-c", "if [ -L \"$1\" ] || [ ! -f \"$1\" ]; then exit 0; else exit 1; fi", "_", path}, "")
-	return (nth(0, ex) == 0)
+// Return true if a path is a symlink or not a regular file via sys-lstat (guards --fmt-in-place without forking).
+// !caps: !fs-ro
+func xacPathNotRegularP(path any) bool {
+	return alOr((path == nil), func() any { return alOr((alLen(path) == 0), func() any { return alOr(xacHasBadCtrlP(path), func() any { return (!alTruthy(xacLstatRegularP(path))) }) }) })
 }
 
 // Tail-recursively replace every occurrence of needle in text with repl.
@@ -3204,7 +3301,7 @@ func xacDoFmt(opts XacOpts, selfDir string, t0 int64) int64 {
 }
 
 // Validate ownership/permissions along --xao-cache ancestors and atomically cache a SHA-256-keyed multi-file bundle.
-// !caps: !exec
+// !caps: (!fs-ro !exec)
 func xacEnsureBundleCached(xaoDir any, bundleSrc string) XacResult[string] {
 	if ((xaoDir == nil) || (alLen(xaoDir) == 0) || alTruthy(xacHasBadCtrlP(xaoDir))) {
 		return alCons(nil, "invalid --xao-cache path")
@@ -3269,25 +3366,52 @@ func xacDoCompileFile(opts XacOpts, fileP string, compiler string, selfDir strin
 	}
 }
 
-// Check via shell test -ef whether two paths refer to the same inode/device to prevent clobbering compiler inputs.
-// !caps: !exec
+// Check whether output (with precomputed sys-stat tuple out-st) aliases input, falling back to shell test -ef only for distinct canonical paths sharing size/mtime/mode (hard links).
+// !caps: (!fs-ro !exec)
+func xacOutputAliasStP(output any, outSt any, input any) bool {
+	if ((output == nil) || (outSt == nil) || (input == nil)) {
+		return nil
+	} else {
+		inSt := sysStat(input)
+		if (inSt == nil) {
+			return nil
+		} else if ((!(alEqual(nth(0, outSt), nth(0, inSt)))) || (!(alEqual(nth(1, outSt), nth(1, inSt)))) || (!(nth(2, outSt) == nth(2, inSt)))) {
+			return nil
+		} else {
+			ro := xacRealpath(output)
+			ri := xacRealpath(input)
+			if (alTruthy(ro) && alTruthy(ri) && alEqual(ro, ri)) {
+				return true
+			} else {
+				return (alHead(sysExec([]any{"/bin/sh", "-c", "[ \"$1\" -ef \"$2\" ]", "_", output, input}, "")) == 0)
+			}
+		}
+	}
+}
+
+// Check whether two existing paths refer to the same file without forking in the common non-hardlink case.
+// !caps: (!fs-ro !exec)
 func xacOutputAliasP(output any, input any) bool {
-	return alAnd(output, func() any { return alAnd(input, func() any { return (alHead(sysExec([]any{"/bin/sh", "-c", "[ \"$1\" -ef \"$2\" ]", "_", output, input}, "")) == 0) }) })
+	if ((output == nil) || (input == nil)) {
+		return nil
+	} else {
+		return xacOutputAliasStP(output, sysStat(output), input)
+	}
 }
 
 // Scan every non-comment manifest entry to ensure a build output path does not alias any manifest input file.
 // !caps: (!exec !fs-ro)
-func xacManifestOutputAliasLoop(text string, pos int64, output string, manDir any) bool {
+func xacManifestOutputAliasLoop(text string, pos int64, output string, outSt any, manDir any) bool {
 	if (pos >= alLen(text)) {
 		return nil
 	} else {
 		nl := stringFind(text, "\n", pos)
 		end := func() any { if (nl < 0) { return alLen(text) }; return nl }()
 		entry := xacTrim(alSub(text, pos, end))
-		if ((alLen(entry) > 0) && (!(alAt(entry, 0) == 35)) && alTruthy(xacOutputAliasP(output, func() any { if (alTruthy(manDir) && (!alTruthy(xacAbsPathP(entry))) && (!alTruthy(xacRegularFileP(entry)))) { return xacPathJoin(manDir, entry) }; return entry }()))) {
+		if ((alLen(entry) > 0) && (!(alAt(entry, 0) == 35)) && alTruthy(xacOutputAliasStP(output, outSt, func() any { if (alTruthy(manDir) && (!alTruthy(xacAbsPathP(entry))) && (!alTruthy(xacRegularFileP(entry)))) { return xacPathJoin(manDir, entry) }; return entry }()))) {
 			return true
 		} else {
-			return xacManifestOutputAliasLoop(text, alWrap((end + 1)), output, manDir)
+			return xacManifestOutputAliasLoop(text, alWrap((end + 1)), output, outSt, manDir)
 		}
 	}
 }
@@ -3300,14 +3424,32 @@ func xacGasAssemblyDestination(opts XacOpts) any {
 // Check whether a proposed build output aliases the compiler binary, source file, manifest, or any manifest member.
 // !caps: (!exec !fs-ro)
 func xacBuildOutputAliasP(opts XacOpts, output any, compiler string) bool {
-	manifest := alGet(opts, "manifest")
-	return alAnd(output, func() any { return alOr(xacOutputAliasP(output, compiler), func() any { return alOr(xacOutputAliasP(output, alGet(opts, "file")), func() any { return alOr(xacOutputAliasP(output, manifest), func() any { return alAnd(manifest, func() any { return xacManifestOutputAliasLoop(readFile(manifest), 0, output, func() any { if alTruthy(alGet(opts, "xao-cache")) { return xacDirname(manifest) }; return nil }()) }) }) }) }) })
+	if (output == nil) {
+		return nil
+	} else {
+		outSt := sysStat(output)
+		if (outSt == nil) {
+			return nil
+		} else {
+			manifest := alGet(opts, "manifest")
+			return alOr(xacOutputAliasStP(output, outSt, compiler), func() any { return alOr(xacOutputAliasStP(output, outSt, alGet(opts, "file")), func() any { return alOr(xacOutputAliasStP(output, outSt, manifest), func() any { return alAnd(manifest, func() any { return xacManifestOutputAliasLoop(readFile(manifest), 0, output, outSt, func() any { if alTruthy(alGet(opts, "xao-cache")) { return xacDirname(manifest) }; return nil }()) }) }) }) })
+		}
+	}
 }
 
-// Check whether two output paths (e.g., --bin and --out-s) resolve to the same file or canonical path.
-// !caps: !exec
+// Check whether two output paths (e.g., --bin and --out-s) resolve to the same file or canonical path without forking,
+// falling back to /bin/readlink -m only when native canonicalization hits a symlink loop (nil).
+// !caps: (!fs-ro !exec)
 func xacSameOutputPathP(a any, b any) bool {
-	return alAnd(a, func() any { return alAnd(b, func() any { return alOr(xacOutputAliasP(a, b), func() any { return (alHead(sysExec([]any{"/bin/sh", "-c", "set -e; a=$(/bin/readlink -m -- \"$1\" && printf .); b=$(/bin/readlink -m -- \"$2\" && printf .); [ \"$a\" = \"$b\" ]", "_", a, b}, "")) == 0) }) }) })
+	return alAnd(a, func() any { return alAnd(b, func() any { return alOr(xacOutputAliasP(a, b), func() any { return func() any {
+	ra := xacRealpathMissing(a)
+	rb := xacRealpathMissing(b)
+	if (alTruthy(ra) && alTruthy(rb)) {
+		return alEqual(ra, rb)
+	} else {
+		return (alHead(sysExec([]any{"/bin/sh", "-c", "set -e; a=$(/bin/readlink -m -- \"$1\" && printf .); b=$(/bin/readlink -m -- \"$2\" && printf .); [ \"$a\" = \"$b\" ]", "_", a, b}, "")) == 0)
+	}
+}() }) }) })
 }
 
 // Cross-file duplicate top-level definitions (`def`/`defun`/`def-`/`defun-local` directly at file level; forms inside
@@ -3395,14 +3537,16 @@ func xacDoCompile(opts XacOpts, selfDir string, t0 int64) int64 {
 		return xacErrOpts(opts, "cli", alCat("input file not found: ", fileP), 1, t0)
 	} else if ((!(manP == nil)) && (!alTruthy(xacRegularFileP(manP)))) {
 		return xacErrOpts(opts, "cli", alCat("manifest file not found: ", manP), 1, t0)
-	} else if ((!(manP == nil)) && stringp(xacManifestDupErr(manP, (alGet(opts, "xao-cache") == nil)))) {
-		return xacErrOpts(opts, "compile", xacManifestDupErr(manP, (alGet(opts, "xao-cache") == nil)), 1, t0)
 	} else {
-		libErr := xacValidateLibDir(opts)
-		if (!(libErr == nil)) {
-			return xacErrOpts(opts, "cli", libErr, 1, t0)
+		dupErr := func() any { if (manP == nil) { return nil }; return xacManifestDupErr(manP, (alGet(opts, "xao-cache") == nil)) }()
+		if stringp(dupErr) {
+			return xacErrOpts(opts, "compile", dupErr, 1, t0)
 		} else {
-			return xacLetOkWith(e(xacErrOpts(opts, "compile", e, 1, t0)), (compiler(xacResolveCompiler(opts, selfDir)))(), func() any {
+			libErr := xacValidateLibDir(opts)
+			if (!(libErr == nil)) {
+				return xacErrOpts(opts, "cli", libErr, 1, t0)
+			} else {
+				return xacLetOkWith(e(xacErrOpts(opts, "compile", e, 1, t0)), (compiler(xacResolveCompiler(opts, selfDir)))(), func() any {
 	binary := alGet(opts, "bin")
 	assembly := xacGasAssemblyDestination(opts)
 	if (alTruthy(xacBuildOutputAliasP(opts, binary, compiler)) || alTruthy(xacBuildOutputAliasP(opts, assembly, compiler))) {
@@ -3415,6 +3559,7 @@ func xacDoCompile(opts XacOpts, selfDir string, t0 int64) int64 {
 		return xacDoCompileWith(opts, compiler, selfDir, t0)
 	}
 }())
+			}
 		}
 	}
 }
@@ -4284,38 +4429,56 @@ func xacSplitModSegs(name string) XacStrList {
 	return xacSplitModSegsLoop(name, 0, alLen(name), 0, nil)
 }
 
-// Test whether a path (with trailing slashes stripped) is itself a symbolic link.
-// !caps: !exec
+// Test via sys-lstat whether a path (with trailing slashes stripped) is itself a symbolic link.
+// !caps: !fs-ro
 func xacSymlinkP(path any) bool {
 	if ((path == nil) || (alLen(path) == 0) || alTruthy(xacHasBadCtrlP(path))) {
 		return nil
 	} else {
-		shCmd := "p=\"$1\"; while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; [ -L \"$p\" ]"
-		ex := sysExec([]any{"/bin/sh", "-c", shCmd, "_", path}, "")
-		return (nth(0, ex) == 0)
+		return xacLstatSymlinkP(xacStripTrailingSlashes(path))
 	}
 }
 
-// Walk every prefix component of a path and return the first symbolic link encountered (failing closed with path on control chars), or nil if clean.
-// !caps: !exec
+// Tail-recursively walk path segments with sys-lstat and return the first symbolic link prefix, or nil if clean.
+// !caps: !fs-ro
+func xacPathSymlinkHitLoop(cur string, segs XacStrList) any {
+	if (segs == nil) {
+		return nil
+	} else {
+		seg := alHead(segs)
+		nextP := func() any {
+	if (alLen(cur) == 0) {
+		return seg
+	} else if alEqual(cur, "/") {
+		return alCat("/", seg)
+	} else {
+		return alCat(cur, "/", seg)
+	}
+}()
+		if alTruthy(xacLstatSymlinkP(nextP)) {
+			return nextP
+		} else {
+			return xacPathSymlinkHitLoop(nextP, alTail(segs))
+		}
+	}
+}
+
+// Walk every prefix component of a path via sys-lstat and return the first symbolic link encountered (failing closed with path on control chars), or nil if clean.
+// !caps: !fs-ro
 func xacPathSymlinkHit(path any) any {
 	if ((path == nil) || (alLen(path) == 0)) {
 		return nil
 	} else if alTruthy(xacHasBadCtrlP(path)) {
 		return path
 	} else {
-		shCmd := alCat("PATH=/usr/bin:/bin; p=\"$1\"; ", "while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; ", "[ -n \"$p\" ] || exit 0; ", "case \"$p\" in /*) cur=\"/\"; p=\"${p#/}\";; *) cur=\"\";; esac; ", "while [ -n \"$p\" ]; do ", "seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; ", "[ -n \"$seg\" ] || continue; ", "if [ -z \"$cur\" ]; then cur=\"$seg\"; elif [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; ", "if [ -L \"$cur\" ]; then printf '%s' \"$cur\"; exit 2; fi; ", "done; exit 0")
-		ex := sysExec([]any{"/bin/sh", "-c", shCmd, "_", path}, "")
-		if (nth(0, ex) == 2) {
-			return nth(1, ex)
-		} else {
-			return nil
-		}
+		p := xacStripTrailingSlashes(path)
+		init := func() any { if alTruthy(xacAbsPathP(p)) { return "/" }; return "" }()
+		return xacPathSymlinkHitLoop(init, xacSplitPathSegs(p))
 	}
 }
 
 // Validate that --lib-dir has no control chars, contains no symlinks along its path, and is an existing directory.
-// !caps: (!fs-ro !exec)
+// !caps: !fs-ro
 func xacValidateLibDir(opts XacOpts) any {
 	ld := alGet(opts, "lib-dir")
 	if (ld == nil) {
@@ -4337,43 +4500,61 @@ func xacValidateLibDir(opts XacOpts) any {
 	}
 }
 
-// Convert module path segments into shell arguments, appending '.aln' to the final filename segment.
-func xacModProbeArgsLoop(segs XacStrList, acc XacStrList) XacStrList {
+// Walk module segments under a verified root via sys-lstat, refusing symlinks and non-regular leaf files.
+// !caps: !fs-ro
+func xacProbeModSegsLoop(cur string, segs XacStrList) XacTagged[any] {
 	if (segs == nil) {
-		return reverse(acc)
-	} else if (alTail(segs) == nil) {
-		return reverse(alCons(alCat(alHead(segs), ".aln"), acc))
+		return alCons(alSym("missing"), nil)
 	} else {
-		return xacModProbeArgsLoop(alTail(segs), alCons(alHead(segs), acc))
+		lastP := (alTail(segs) == nil)
+		seg := func() any { if alTruthy(lastP) { return alCat(alHead(segs), ".aln") }; return alHead(segs) }()
+		nextP := func() any { if (alAt(cur, -1) == 47) { return alCat(cur, seg) }; return alCat(cur, "/", seg) }()
+		st := sysLstat(nextP)
+		if (st == nil) {
+			return alCons(alSym("missing"), nil)
+		} else if ((nth(2, st) & 61440) == 40960) {
+			return alCons(alSym("sec"), alCat("Security error: refusing symlinked module path: ", nextP))
+		} else if alTruthy(lastP) {
+			if ((nth(2, st) & 61440) == 32768) {
+				return alCons(alSym("ok"), nextP)
+			} else {
+				return alCons(alSym("sec"), alCat("Security error: module path is not a regular file: ", nextP))
+			}
+		} else if (nth(3, st) == nil) {
+			return alCons(alSym("missing"), nil)
+		} else {
+			return xacProbeModSegsLoop(nextP, alTail(segs))
+		}
 	}
 }
 
-// Safely resolve a module under a trusted root, refusing symlinks at any ancestor or leaf and requiring a regular file.
-// !caps: !exec
+// Safely resolve a module under a trusted root via native sys-lstat, refusing symlinks at any ancestor or leaf and requiring a regular file.
+// !caps: !fs-ro
 func xacProbeModInRoot(root string, segs XacStrList) XacTagged[any] {
 	if alTruthy(xacHasBadCtrlP(root)) {
 		return alCons(alSym("sec"), alCat("Security error: invalid search root: ", root))
 	} else {
-		shCmd := alCat("PATH=/usr/bin:/bin; r=\"$1\"; shift; ", "while [ \"${#r}\" -gt 1 ]; do case \"$r\" in */) r=\"${r%/}\";; *) break;; esac; done; ", "[ -n \"$r\" ] || exit 1; ", "p=\"$r\"; case \"$p\" in /*) cur=\"/\"; p=\"${p#/}\";; *) cur=\"\";; esac; ", "while [ -n \"$p\" ]; do ", "seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; ", "[ -n \"$seg\" ] || continue; ", "if [ -z \"$cur\" ]; then cur=\"$seg\"; elif [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; ", "if [ -L \"$cur\" ]; then printf '%s' \"$cur\"; exit 2; fi; ", "done; ", "cur=\"$r\"; if [ ! -e \"$cur\" ] || [ ! -d \"$cur\" ]; then exit 1; fi; ", "while [ \"$#\" -gt 1 ]; do ", "case \"$cur\" in */) cur=\"${cur}$1\";; *) cur=\"${cur}/$1\";; esac; ", "if [ -L \"$cur\" ]; then printf '%s' \"$cur\"; exit 2; fi; ", "if [ ! -e \"$cur\" ] || [ ! -d \"$cur\" ]; then exit 1; fi; ", "shift; done; ", "case \"$cur\" in */) cur=\"${cur}$1\";; *) cur=\"${cur}/$1\";; esac; ", "if [ -L \"$cur\" ]; then printf '%s' \"$cur\"; exit 2; fi; ", "if [ ! -e \"$cur\" ]; then exit 1; fi; ", "if [ ! -f \"$cur\" ]; then printf '%s' \"$cur\"; exit 3; fi; ", "printf '%s' \"$cur\"; exit 0")
-		args := xacModProbeArgsLoop(segs, nil)
-		cmd := append([]any{"/bin/sh", "-c", shCmd, "_", root}, args)
-		ex := sysExec(cmd, "")
-		rc := nth(0, ex)
-		out := nth(1, ex)
-		if (rc == 0) {
-			return alCons(alSym("ok"), out)
-		} else if (rc == 2) {
-			return alCons(alSym("sec"), alCat("Security error: refusing symlinked module path: ", out))
-		} else if (rc == 3) {
-			return alCons(alSym("sec"), alCat("Security error: module path is not a regular file: ", out))
-		} else {
+		r := xacStripTrailingSlashes(root)
+		if (alLen(r) == 0) {
 			return alCons(alSym("missing"), nil)
+		} else {
+			shit := xacPathSymlinkHit(r)
+			if (!(shit == nil)) {
+				return alCons(alSym("sec"), alCat("Security error: refusing symlinked module path: ", shit))
+			} else {
+				rst := sysLstat(r)
+				if ((rst == nil) || (nth(3, rst) == nil)) {
+					return alCons(alSym("missing"), nil)
+				} else {
+					return xacProbeModSegsLoop(r, segs)
+				}
+			}
 		}
 	}
 }
 
 // Locate an imported module file by probing the entry directory first and optional --lib-dir second.
-// !caps: !exec
+// !caps: !fs-ro
 func xacFindModFile(modName string, entryDir string, libDir any) XacTagged[string] {
 	if (!alTruthy(xacValidModNameP(modName))) {
 		return alCons(alSym("err"), alCat("Security error: invalid module name: ", modName))
@@ -4563,13 +4744,28 @@ func xacResolveDfsLoop(stack []any, visiting XacStrSet, active XacStrList, visit
 	}
 }
 
+// Tail-recursively check whether output (with precomputed sys-stat tuple out-st) aliases any resolved module path.
+// !caps: (!fs-ro !exec)
+func xacModuleOutputAliasLoop(output any, outSt any, modules any) any {
+	if (modules == nil) {
+		return nil
+	} else {
+		return alOr(xacOutputAliasStP(output, outSt, alHead(alHead(modules))), func() any { return xacModuleOutputAliasLoop(output, outSt, alTail(modules)) })
+	}
+}
+
 // Check whether a build output path aliases any resolved imported module file.
-// !caps: !exec
+// !caps: (!fs-ro !exec)
 func xacModuleOutputAliasP(output any, modules []XacStrPair) bool {
 	if ((output == nil) || (modules == nil)) {
 		return nil
 	} else {
-		return alOr(xacOutputAliasP(output, alHead(alHead(modules))), func() any { return xacModuleOutputAliasP(output, alTail(modules)) })
+		outSt := sysStat(output)
+		if (outSt == nil) {
+			return nil
+		} else {
+			return xacModuleOutputAliasLoop(output, outSt, modules)
+		}
 	}
 }
 
@@ -6459,6 +6655,7 @@ func xacRcCorpusPath() any {
 func xacReaderSelfTest() int64 {
 	e1 := xacRcCheckAll(xacRcSnippets(), 0)
 	impOk := alAnd(xacMayHaveImportP("(def a () '|\"|) (import m)"), func() any { return alAnd(xacMayHaveImportP("(def a () '|;|) (IMPORT m)"), func() any { return (!(alTruthy(xacMayHaveImportP("(def a () 1)")))) }) })
+	argsOk := alAnd(alHead(xacValidateArgs("")), func() any { return alAnd(alHead(xacValidateArgs("  ")), func() any { return alAnd(alHead(xacValidateArgs("; comment")), func() any { return alAnd(alHead(xacValidateArgs("()")), func() any { return alAnd(alHead(xacValidateArgs("(|a b| 2.5) ; comment")), func() any { return ((alHead(xacValidateArgs("(42) (43)")) == nil) && (alHead(xacValidateArgs("(42) tail")) == nil) && (alHead(xacValidateArgs("(42 . 43)")) == nil)) }) }) }) }) })
 	cp := xacRcCorpusPath()
 	e2 := func() any { if (cp == nil) { return nil }; return xacRcCheck(readFile(cp)) }()
 	e3 := func() any { if (alTruthy(xacRcMustParseP()) && alTruthy(xacRcFormCountOkP())) { return nil }; return "agreed reader syntax or whitespace bytes not accepted" }()
@@ -6482,7 +6679,8 @@ func xacReaderSelfTest() int64 {
 	print(alCat(func() any { if (e3 == nil) { return "[PASS] " }; return "[FAIL] " }(), "reader-agreed-syntax", func() any { if (e3 == nil) { return "" }; return alCat(": ", e3) }()))
 	print(alCat(func() any { if alTruthy(impOk) { return "[PASS] " }; return "[FAIL] " }(), "import-prescan sees import after |...| tokens"))
 	print(alCat(func() any { if alTruthy(bOk) { return "[PASS] " }; return "[FAIL] " }(), "bundle-concat strips per-file byte-0 shebangs safely"))
-	if ((e1 == nil) && (e2 == nil) && (e3 == nil) && alTruthy(impOk) && alTruthy(bOk)) {
+	print(alCat(func() any { if alTruthy(argsOk) { return "[PASS] " }; return "[FAIL] " }(), "--args accepts one proper list"))
+	if ((e1 == nil) && (e2 == nil) && (e3 == nil) && alTruthy(impOk) && alTruthy(bOk) && alTruthy(argsOk)) {
 		return 0
 	} else {
 		return 1
@@ -6534,7 +6732,7 @@ func xaCliMain() int64 {
 	} else if (args == nil) {
 		return xacErr("no arguments given (use --help for usage)")
 	} else {
-		return xacLetOkWith(e(func() any { if alTruthy(xacListContainsP(args, "--json")) { return xacEmitJsonErr("cli", e, 1, t0) }; return xacErr(e) }()), (opts0(xacParseArgsLoop(args, xacDefaultOpts())))(), func() any {
+		return xacLetOkWith(e(func() any { if alTruthy(xacListContainsP(args, "--json")) { return xacEmitJsonErr("cli", e, 1, t0) }; return xacErr(e) }()), (opts0(xacParseArgsLoop(args, xacDefaultOpts())))(_args(xacValidateArgs(alGet(opts0, "args")))), func() any {
 	preErr := func() any {
 	if alTruthy(alGet(opts0, "help")) {
 		return nil
