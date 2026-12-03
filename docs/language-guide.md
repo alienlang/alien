@@ -52,7 +52,8 @@ This guide covers the complete syntax, type system, uniqueness and arena model, 
     - [Erlang-Style OS-Thread Actors (`!actors`)](#erlang-style-os-thread-actors-actors)
     - [Futures & Closures in Actor Messages](#futures--closures-in-actor-messages)
     - [Future BEAM-Style Runtime Extension](#future-beam-style-runtime-extension)
-11. [Detailed Runtime & Parity Semantics](#detailed-runtime--parity-semantics)
+11. [Coding Best Practices](#coding-best-practices)
+12. [Detailed Runtime & Parity Semantics](#detailed-runtime--parity-semantics)
     - [Embedded Stdlib Everywhere](#embedded-stdlib-everywhere)
     - [Numeric & Vector Semantics](#numeric--vector-semantics)
     - [Equality (`eq` vs `equal`)](#equality-eq-vs-equal)
@@ -65,8 +66,8 @@ This guide covers the complete syntax, type system, uniqueness and arena model, 
 
 Alien compiles pure S-expression ASTs directly into standalone, static, zero-libc Linux x86-64 and AArch64 ELF64 executables, strict W^X in-process JIT code, and kernel-checked Lean 4 proofs.
 
-- **Pure S-expression ASTs & 1-token defaults**: Surface forms use short 1-token names (`def`, `def-`, `struct`, `data`, `module`, `import`, `with-arena`, `par-let`, `future`, `recv-match`, `bind`, `map`, `match`, `case`) paired with 12 type-directed polymorphic defaults (`len`, `at`, `put`, `str`, `sym`, `int`, `cat`, `sub`, `byte`, `get`, `has`, `del`).
-- **Strictly immutable**: Alien has no mutable variables, no mutable globals, and no heap write barriers. Persistent collections (32-way HAMT maps, 32-way `pvec` vectors, flat `#(...)` vectors, packed SIMD vectors, zero-copy slices, and immutable `bytes-*`) replace mutation, while explicit affine uniqueness (`!T`) and compiler-proven FBIP recover in-place speed safely.
+- **Pure S-expression ASTs & 1-token defaults**: Surface forms use short 1-token names (`def`, `def-`, `struct`, `data`, `module`, `import`, `with-arena`, `par-let`, `future`, `recv-match`, `bind`, `map`, `match`, `case`) paired with [12 type-directed polymorphic defaults](api-reference.md#1-1-token-type-directed-polymorphic-operations) (`len`, `at`, `put`, `str`, `sym`, `int`, `cat`, `sub`, `byte`, `get`, `has`, `del`).
+- **Strictly immutable**: Alien has no mutable variables, no mutable globals, and no heap write barriers. Persistent collections (32-way HAMT maps, 32-way [`pvec`](api-reference.md#persistent-32-way-vectors-pvec-embedded-stdlib) vectors, flat `#(...)` vectors, packed SIMD vectors, zero-copy slices, and immutable [`bytes-*`](api-reference.md#5-sse2-byte-scanners--immutable-binary-operations-12)) replace mutation, while explicit affine uniqueness (`!T`) and compiler-proven FBIP recover in-place speed safely.
 - **Pure by default**: Every `def` and `def-` with no capability annotations is statically pure. Side effects must be declared explicitly and transitively (`!io`, `!fs-ro`, `!fs`, `!net`, `!exec`, `!actors`, `!jit`, `!try`, `!dyn`).
 - **Boolean truthiness**: Only `nil` is false; every other value (`t`, `0`, `""`, empty vectors, maps, etc.) is truthy.
 
@@ -95,7 +96,7 @@ Parenthesized lists `(a b c)` form proper lists terminated by `nil`. A **bare, u
 `#(...)` constructs a flat immutable vector literal.
 
 - `#(...)`, `'#(...)`, and `(quote #(...))` are equivalent and evaluate to a flat vector in every pipeline (AOT, `--jit-aln`, `xa-jit-sandbox`, `--eval-fast`, and daemon compiles).
-- Code passed as data (for example, the output of `parse-lisp`) carries vector literals as real vectors and is normalized to the same `(__xa_vec_lit ...)` form that the file reader produces.
+- Code passed as data (for example, the output of [`parse-lisp`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15)) carries vector literals as real vectors and is normalized to the same `(__xa_vec_lit ...)` form that the file reader produces.
 - Large vector literals (thousands of elements) are supported.
 
 ```lisp
@@ -126,27 +127,27 @@ An atom token is parsed as an IEEE-754 binary64 (`f64`) literal **if and only if
 Key rules for `f64` literals:
 
 - **Typing & data**: In code, a float literal is built once at startup and statically typed `f64` (so `(f64+ 1.5 x)` and `(+ 1.5 x)` with `x : f64` take the unboxed SSE2 path just like a typed variable). Inside quoted data `'...` and vector literals `#(...)`, it is an `f64` element. `match` patterns compare float literals with `equal`. The older `(f64 "1.5")` form continues to work.
-- **Printing float-like symbols**: `format-sexp` prints any symbol whose name matches the float literal grammar as `|name|`.
+- **Printing float-like symbols**: [`format-sexp`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) prints any symbol whose name matches the float literal grammar as `|name|`.
 - **No `case` float keys**: Using a float literal as a `case` key (alone or inside a key list) is a **compile error** (`Float literal not allowed as a case key ...`; `alien-eval` raises the same message when it reaches the `case`). Because `eq`/`equal` on floats has edge cases (`0.0 = -0.0`, `NaN != NaN`), compare floats with `f64=` in an `if` or `cond`.
 - **Tooling behavior**:
   - `alien-opt` never rewrites `f64` expressions (all arithmetic laws require a proven integer/fixnum operand and constant folding only folds integers), preserves `0.0` vs `-0.0` as distinct, and prints float literals back as literals.
-  - `alien-lean` fails closed: a float literal anywhere in a program is a parse error (`not modelled`), and the Lean `aPrint` model bars float-like symbols identically to the runtime.
+  - `alien-lean` fails closed: a float literal anywhere in a program is a parse error (`not modelled`), and the Lean [`aPrint`](../tools/xa_lean.aln#L3527) model bars float-like symbols identically to the runtime.
   - `alien-render` emits plain host float literals in Python/JS/TS/Rust/Go/Erlang and keeps them verbatim in `compact`.
 
 ### Exact `f64` Text Round-Tripping (Ryu & Eisel-Lemire)
 
-`f64->str`, `str`, `print`, and `format-sexp` print the **shortest decimal** that parses back to the exact same IEEE-754 double (for example `0.1234567891`, `0.30000000000000004`, `5.0e-324`, `1.7976931348623157e+308`), so `(f64= x (f64 (f64->str x)))` holds for every finite `x`.
+[`f64->str`](api-reference.md#native-scalar-f64--256-bit-avx2fma3-f64-vec-23), `str`, `print`, and `format-sexp` print the **shortest decimal** that parses back to the exact same IEEE-754 double (for example `0.1234567891`, `0.30000000000000004`, `5.0e-324`, `1.7976931348623157e+308`), so `(f64= x (f64 (f64->str x)))` holds for every finite `x`.
 
 - **Formatting style**:
   - Positional with at least one fractional digit (`123.5`, `100.0`, `0.0001`) when `1e-4 <= |x| < 1e15`.
   - Scientific `d.ddde+X` / `d.ddde-X` (`1.0e+22`, `1.234e-5`) outside that range.
   - Special values: `-0.0` prints `-0.0`, NaN prints `nan`, infinities print `inf` and `-inf`.
   - `(parse-lisp (format-sexp x))` returns a bit-identical `f64` for every finite `x`. There are no reader literals for `inf`, `-inf`, or `nan` (they print as those names and read back as symbols); construct them with `(f64 "inf")`, `(f64 "-inf")`, and `(f64 "nan")`.
-- **Printer implementation (`rt_ryu`)**: Native, allocation-free implementation of Ulf Adams' Ryu using 64×64→128-bit multiplications against 125-bit `5^k` tables rebuilt per use from 26-spaced base entries plus 2-bit corrections. Bounded work, zero bignums (`(f64->str 1.5)` needs ~1 KB of sandbox memory), and identical across `-O1`, `-O2`, GC64K, JIT, sandbox, and `alien-eval`.
+- **Printer implementation ([`rt_ryu`](../src/xa_rt_prims.aln#L3142))**: Native, allocation-free implementation of Ulf Adams' Ryu using 64×64→128-bit multiplications against 125-bit `5^k` tables rebuilt per use from 26-spaced base entries plus 2-bit corrections. Bounded work, zero bignums (`(f64->str 1.5)` needs ~1 KB of sandbox memory), and identical across `-O1`, `-O2`, GC64K, JIT, sandbox, and `alien-eval`.
 - **Parser implementation (`(f64 "...")`)**: Correctly rounded (nearest, ties to even) across three tiers:
   1. Inline fast path for `<= 15` significant digits and `|exponent| <= 22` (one exact rounding).
-  2. Native Eisel-Lemire parser (`rt_el_scan`, 19 significant digits plus sticky tail, sharing the `5^k` tables) for longer mantissas, larger exponents, and subnormals.
-  3. Exact big-integer fallback `xa-std-f64-parse` (runtime hook `xfn___xa_f64_parse`) only for rare undecided cases (within 16 units of a 128-bit rounding boundary, exact halfway ties, values below ~`2^-1021` with an unclear rounding bit, or inputs with no digits).
+  2. Native Eisel-Lemire parser ([`rt_el_scan`](../src/xa_rt_prims.aln#L2789), 19 significant digits plus sticky tail, sharing the `5^k` tables) for longer mantissas, larger exponents, and subnormals.
+  3. Exact big-integer fallback [`xa-std-f64-parse`](../src/xa_stdlib.aln#L759) (runtime hook [`xfn___xa_f64_parse`](../src/xa_comp_mod.aln#L5094)) only for rare undecided cases (within 16 units of a 128-bit rounding boundary, exact halfway ties, values below ~`2^-1021` with an unclear rounding bit, or inputs with no digits).
 - **Malformed signs & negative zero**: A sign with no digits (`"-"`, `"-x"`, `"-.e5"`) is malformed input and parses as `0.0`. `"-0"`, `"-0.0"`, and `"-1e-400"` parse as `-0.0`.
 
 ### Escaped Symbols
@@ -162,14 +163,14 @@ Symbols are interned with **ASCII-only case folding** (e.g., `Foo` and `foo` are
   - names starting with `#`,
   - integer-like names (`|12|`, `|-3|`) and float-like names (`|1.5|`), whereas `-`, `+5`, and `a.b` stay plain,
   - names containing whitespace or any of `( ) ; ' " ` , | \`.
-- **`str` vs `format-sexp`**: `(str 'sym)` on a bare symbol returns its raw, unescaped name. Escaping applies to `format-sexp`, `print`, and symbols nested inside compound values (Lean model: `aPrint` / `aSymRepr`).
+- **`str` vs `format-sexp`**: `(str 'sym)` on a bare symbol returns its raw, unescaped name. Escaping applies to `format-sexp`, `print`, and symbols nested inside compound values (Lean model: [`aPrint`](../tools/xa_lean.aln#L3527) / [`aSymRepr`](../tools/xa_lean.aln#L3514)).
 
 ### One-Reader Parity Across the Toolchain
 
 Every reader in the Alien ecosystem implements the exact same lexical and grammar rules (`|...|` symbols, bare-`.` dotted pairs, `#(...)` vectors, `f64` literals, and `->>` expansion):
 
-- Native `rt_parse_lisp` (compiler source files and `--aln-file-arg`)
-- Embedded stdlib `parse-lisp` (runtime `parse-lisp` builtin)
+- Native [`rt_parse_lisp`](../src/xa_rt_gc_io.aln#L7552) (compiler source files and `--aln-file-arg`)
+- Embedded stdlib [`parse-lisp`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) (runtime `parse-lisp` builtin)
 - `alien-eval` (reference interpreter)
 - `alien-opt` (E-graph optimizer)
 - `alien-render` (code-review & compact renderer)
@@ -243,7 +244,7 @@ Type annotations are optional on `def`/`def-` parameters and return types (`-> T
 |---|---|
 | Scalars & atoms | `i64` (alias `int`), `f64`, `bool`, `str`, `sym`, `pid`, `any` |
 | Persistent / boxed collections (bare & parameterized) | `vec` / `(vec T)`, `list` / `(list T)`, `pvec` / `(pvec T)`, `map` / `(map K V)`, `pair` / `(pair A B)`, `slice` |
-| Packed SIMD vectors | `i64-vec`, `f64-vec`, `f32-vec`, `i32-vec`, `u8-vec` |
+| Packed SIMD vectors | [`i64-vec`](api-reference.md#packed-i64-vec-7), [`f64-vec`](api-reference.md#native-scalar-f64--256-bit-avx2fma3-f64-vec-23), [`f32-vec`](api-reference.md#packed-8-wide-avx2-f32-vec-10), [`i32-vec`](api-reference.md#packed-8-wide-avx2-i32-vec-9), [`u8-vec`](api-reference.md#packed-32-wide-avx2-u8-vec-8) |
 | Affine unique handles | `!vec`, `(!vec T)`, `!map`, `(!map K V)`, `!i64-vec`, `!f64-vec`, `!f32-vec`, `!i32-vec`, `!u8-vec` |
 | Function types | `fn` (gradual), `(fn () R)`, `(fn (A B ...) R)` |
 | User-defined, generic & alias types | Any `struct`/`data` name (including parametric `(Option a)`, `(Result ok err)`, `(Box a)`), nominal `(newtype ...)`, and `(type ...)` aliases |
@@ -284,7 +285,7 @@ Built-in containers support static type parameters:
 
 - **Zero-cost erased runtime representation**: Container element, key, and value types are checked and unified purely statically at compile time with **zero O(N) runtime element scans**. Packed SIMD types (`i64-vec`, `f64-vec`, `f32-vec`, `i32-vec`, `u8-vec`) remain the unboxed representation for numeric arrays.
 - **Gradual interop & heterogeneous literals**: Every parameterized container interoperates gradually with its bare counterpart (`vec`, `list`, `pvec`, `map`, `pair`, `!vec`, `!map`, whose type arguments default to `any`) and with `any`. Statically known heterogeneous literals such as `#(1 "a")` or `'(1 "a")` are accepted at `vec`, `list`, or `any` positions and statically rejected against concrete homogeneous types such as `(vec i64)` or `(list i64)`.
-- **First-class `pvec` type**: `pvec` and `(pvec T)` are distinct from `vec` and `(vec T)`. Runtime parameter/return guards check for the 5-element `'__pvec` tag, and flat-vector operations (`vec-ref`, `at`, `vec-set`, `put`) are statically rejected on `(pvec T)`; use `pvec-ref`, `pvec-set`, `pvec-push`, `pvec-len`, and `pvec-get-or` instead.
+- **First-class `pvec` type**: `pvec` and `(pvec T)` are distinct from `vec` and `(vec T)`. Runtime parameter/return guards check for the 5-element `'__pvec` tag, and flat-vector operations (`vec-ref`, `at`, `vec-set`, `put`) are statically rejected on `(pvec T)`; use [`pvec-ref`](api-reference.md#persistent-32-way-vectors-pvec-embedded-stdlib), `pvec-set`, `pvec-push`, `pvec-len`, and [`pvec-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6) instead.
 - **Top-level-only uniqueness `!`**: Uniqueness annotations are permitted only on the outermost container type (`(!vec T)`, `(!map K V)`). Nested `!` types such as `(!vec (!map str i64))` or `(vec !vec)` are a compile error (`Type error: uniqueness annotation ! is only allowed at top level`).
 
 ```lisp
@@ -500,7 +501,7 @@ Field types are checked statically across constructors (`make-maybeid`, `Nums`),
 
 [`lib/macros.aln`](../lib/macros.aln) provides two typing and monadic-composition helpers (import via `(import macros)` with `--lib-dir lib`):
 
-- **Nominal `newtype`**: Defines a distinct single-field `struct` wrapper at top level with default field `val` or an optional custom field name:
+- **Nominal [`newtype`](api-reference.md#11-standard-pure-macro-library-libmacrosaln-16-macros)**: Defines a distinct single-field `struct` wrapper at top level with default field `val` or an optional custom field name:
   ```lisp
   (newtype UserId i64)              ; unboxed RAW_I64_STRUCT; make-userid / userid-val
   (newtype Price f64 amount)        ; unboxed RAW_F64_STRUCT; make-price / price-amount
@@ -515,7 +516,7 @@ Field types are checked statically across constructors (`make-maybeid`, `Nums`),
   struct Scores(Vec<i64>);
   ```
   `newtype` provides full nominal type safety (a `UserId` cannot be passed where a plain `i64` is expected), preserves unboxed `RAW_I64_STRUCT`/`RAW_F64_STRUCT` layout for `i64`/`f64`, and rejects field name `p` (which would collide with the generated `<name>-p` predicate) as well as `_`. Because `(module ...)` declarations expand before user macros, write `(struct Name ((field BaseType)))` directly inside modules.
-- **Generic `do-with` notation**: Haskell-style `do`-notation parameterized by any binary bind function (`option-and-then`, `result-and-then`, or custom monads):
+- **Generic [`do-with`](api-reference.md#11-standard-pure-macro-library-libmacrosaln-16-macros) notation**: Haskell-style `do`-notation parameterized by any binary bind function (`option-and-then`, `result-and-then`, or custom monads):
   ```lisp
   (def add-opts ((a (Option i64)) (b (Option i64))) -> (Option i64)
     (do-with option-and-then
@@ -538,7 +539,7 @@ Prefixing a supported collection type with `!` marks a value as **affinely uniqu
 !vec   (!vec T)   !map   (!map K V)   !i64-vec   !f64-vec   !f32-vec   !i32-vec   !u8-vec
 ```
 
-When the compiler proves a value is unique, functional updates such as `(put v i x)` or `(del m k)` lower directly to **zero-branch `rt_fbip_*` in-place mutation** while preserving pure value semantics:
+When the compiler proves a value is unique, functional updates such as `(put v i x)` or `(del m k)` lower directly to **zero-branch [`rt_fbip_*`](../src/xa_rt_prims.aln#L11523) in-place mutation** while preserving pure value semantics:
 
 ```lisp
 (def- bump-i32 ((iv !i32-vec) (i i64) (n i64)) -> !i32-vec
@@ -556,7 +557,7 @@ Enforcement rules:
 
 ### Scoped Pure Bump Arenas (`with-arena`)
 
-`(with-arena body...)` executes `body...` on a scoped, pure, thread-local bump-allocation arena and automatically evacuates the returned value out of the arena on exit:
+`(with-arena body...)` executes `body...` on a scoped, pure, thread-local bump-allocation arena and automatically evacuates the returned value out of the arena on exit (see [Compiler Internals: Scoped `(with-arena ...)`](internals.md#scoped-with-arena--shared-binaries--persistent-collections) for allocator layout):
 
 ```lisp
 (with-arena
@@ -654,26 +655,26 @@ Six embedded public stdlib helpers are available everywhere (AOT, `--jit-aln`, a
 
 | Function | Signature | Semantics |
 |---|---|---|
-| `map-get-or` / `get-or` | `(map-get-or m k default)` | Returns the bound value when `(map-has m k)` is true (preserving present `nil` values), else `default`. Borrows `!map` arg 0 (arg 2 `default` is consumed). |
-| `vec-get-or` | `(vec-get-or v i default)` | Safe flat-vector lookup accepting negative and arbitrary-precision BigInt indices; returns `default` when out of bounds. Borrows `!vec` arg 0 (arg 2 `default` is consumed). |
-| `pvec-get-or` | `(pvec-get-or pv i default)` | Safe `pvec` lookup accepting negative and arbitrary-precision BigInt indices; returns `default` when out of bounds. |
-| `list-head-or` | `(list-head-or xs default)` | Returns `(car xs)` on pairs (preserving `nil` cars), `default` on `nil`, and errors on non-lists. |
-| `try-parse-lisp` | `(try-parse-lisp src)` | Pure non-trapping S-expression parser returning `#(ok forms)` or `#(err msg)` with **byte-identical error text** to `parse-lisp` (raises `Expected string` on non-string input). |
+| [`map-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6) / `get-or` | `(map-get-or m k default)` | Returns the bound value when `(map-has m k)` is true (preserving present `nil` values), else `default`. Borrows `!map` arg 0 (arg 2 `default` is consumed). |
+| [`vec-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6) | `(vec-get-or v i default)` | Safe flat-vector lookup accepting negative and arbitrary-precision BigInt indices; returns `default` when out of bounds. Borrows `!vec` arg 0 (arg 2 `default` is consumed). |
+| [`pvec-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6) | `(pvec-get-or pv i default)` | Safe `pvec` lookup accepting negative and arbitrary-precision BigInt indices; returns `default` when out of bounds. |
+| [`list-head-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6) | `(list-head-or xs default)` | Returns `(car xs)` on pairs (preserving `nil` cars), `default` on `nil`, and errors on non-lists. |
+| [`try-parse-lisp`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6) | `(try-parse-lisp src)` | Pure non-trapping S-expression parser returning `#(ok forms)` or `#(err msg)` with **byte-identical error text** to `parse-lisp` (raises `Expected string` on non-string input). |
 
 ### Layer 2: First-Class `Option` / `Result` & Hygienic Propagation
 
 For typed, composable error handling, import the standard modules with `--lib-dir lib`:
 
-- **Pure `lib/result.aln`** (`--caps none` and sandbox safe):
+- **Pure [`lib/result.aln`](../lib/result.aln)** (`--caps none` and sandbox safe; see [API Reference: `result`](api-reference.md#result-libresultaln-pure---caps-none)):
   - ADTs: `(data (Option a) (None) (Some (val a)))` and `(data (Result ok err) (Ok (val ok)) (Err (err err)))`.
   - Combinators: `option-unwrap-or`, `option-map`, `option-and-then`, `option-or`, `result-unwrap-or`, `result-map`, `result-map-err`, `result-and-then`, `result-to-option`, `option-to-result`.
   - Safe container lookups & wrappers: `map-get-opt`, `vec-get-opt`, `pvec-get-opt`, `list-head-opt`, `from-try` (adapts `#(ok v)` / `#(err msg)` into `Result`), and `parse-lisp-result`.
-- **Effectful `lib/result_io.aln`** (separated so pure callers of `lib/result.aln` stay `--caps none`):
+- **Effectful [`lib/result_io.aln`](../lib/result_io.aln)** (separated so pure callers of [`lib/result.aln`](../lib/result.aln) stay `--caps none`; see [API Reference: `result_io`](api-reference.md#result_io-libresult_ioaln-effectful-try--fs--exec-macros)):
   - All five wrappers are **macros** (`try-result`, `try-read-file` needing `!fs-ro !try`, `try-mmap-file` needing `!fs-ro !try`, `try-write-file` needing `!fs-rw !try`, and `try-sys-exec` needing `!exec !try`) expanding directly over `xa-try` with typed bindings. Because the module compiles to zero functions, `(import result_io)` works under any `--caps` mask and each expansion's capabilities are checked against the caller (as macros, they are not first-class function values).
-- **Hygienic propagation macros (`lib/macros.aln`)**:
-  - `let-result` and `let-some` short-circuit on `Err` / `None` using `result/Ok`/`result/Err` and `result/Some`/`result/None` by default, or accept an explicit leading constructor pair `(let-result (MyOk MyErr) ...)` / `(let-some (MySome MyNone) ...)` for custom or module-local ADTs.
-  - `let-ok` propagates tuple/vector pairs `(cons 'ok v)` / `(cons t v)` / `#(ok v)` vs. `(cons 'err e)` / `(cons nil e)` / `#(err e)`.
-  - `do-with` provides generic Haskell-style `do`-notation over any binary bind function (`option-and-then`, `result-and-then`, or custom monads).
+- **Hygienic propagation macros ([`lib/macros.aln`](../lib/macros.aln))**:
+  - [`let-result`](api-reference.md#11-standard-pure-macro-library-libmacrosaln-16-macros) and [`let-some`](api-reference.md#11-standard-pure-macro-library-libmacrosaln-16-macros) short-circuit on `Err` / `None` using `result/Ok`/`result/Err` and `result/Some`/`result/None` by default, or accept an explicit leading constructor pair `(let-result (MyOk MyErr) ...)` / `(let-some (MySome MyNone) ...)` for custom or module-local ADTs.
+  - [`let-ok`](api-reference.md#11-standard-pure-macro-library-libmacrosaln-16-macros) propagates tuple/vector pairs `(cons 'ok v)` / `(cons t v)` / `#(ok v)` vs. `(cons 'err e)` / `(cons nil e)` / `#(err e)`.
+  - [`do-with`](api-reference.md#11-standard-pure-macro-library-libmacrosaln-16-macros) provides generic Haskell-style `do`-notation over any binary bind function (`option-and-then`, `result-and-then`, or custom monads).
 
 ```lisp
 (import result)
@@ -696,12 +697,12 @@ See [API Reference: Standard Option & Result Libraries](api-reference.md#12-stan
 
 For coarse-grained fault isolation (unexpected traps, I/O failures, or untrusted sub-tasks):
 
-- **Nestable `xa-try`**: `(xa-try thunk)` (`!try`) invokes a 0-arg thunk and returns `#(ok val)` or `#(err msg)`. `xa-try` is **nestable** across all compiled backends (legacy x86-64, AIR x86-64 `air-m4b`, AIR AArch64) and `alien-eval`:
+- **Nestable [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15)** (runtime entry [`rt_b_xa_try`](../src/xa_rt_gc_io.aln#L11654); see [Compiler Internals](internals.md#nestable-xa-try-runtime-internals)): `(xa-try thunk)` (`!try`) invokes a 0-arg thunk and returns `#(ok val)` or `#(err msg)`. `xa-try` is **nestable** across all compiled backends (legacy x86-64, AIR x86-64 `air-m4b`, AIR AArch64) and `alien-eval`:
   - Isolates `catch-return` barriers at every level (so `return-val` inside a `xa-try` thunk cannot escape to an outer `catch-return`).
   - Unwinds inner `with-arena` frames and `xa-jit-call` arenas cleanly while keeping enclosing arenas intact.
   - Preserves actor selective-receive stashes (`recv-match`) across unwinds without losing or duplicating stashed messages.
 - **Capability & sandbox gating**: `xa-try` requires `!try` (independent of `!jit`) and is unconditionally disallowed inside `xa-jit-sandbox*` (`"xa-try is not available inside a sandbox"`).
-- **Actor supervision**: Pair `xa-try` with Erlang-style `spawn` + `monitor` (`!actors`): an unhandled error or actor heap exhaustion terminates only that actor and delivers `(down pid error)` (or `(down pid normal)` on clean exit) to its monitor's mailbox while the rest of the process continues unaffected.
+- **Actor supervision**: Pair `xa-try` with Erlang-style [`spawn`](api-reference.md#os-thread-actors--distributed-tcp-nodes) + [`monitor`](api-reference.md#os-thread-actors--distributed-tcp-nodes) (`!actors`): an unhandled error or actor heap exhaustion terminates only that actor and delivers `(down pid error)` (or `(down pid normal)` on clean exit) to its monitor's mailbox while the rest of the process continues unaffected.
 
 ---
 
@@ -783,20 +784,20 @@ Alien separates **zero-capability deterministic data parallelism** from **explic
 
 These constructs require **no capability tags**; the compiler statically verifies that their worker expressions/functions are pure:
 
-- **`(par-let ((x e1) (y e2) ...) body...)`**: Pure structured fork-join supporting 2-level nested divide-and-conquer, affine `!T` unique bindings, and direct Lean 4 extraction (modeled as pure sequential `let` bindings).
-- **`(pmap-vec f v)`**: Chunked pure parallel map over a vector `v`, returning a new vector.
-- **`(pfold f c e xs)`**: Deterministic parallel map-reduce with a fixed reduction tree that depends **only** on `n = (len xs)`, never on CPU count or thread scheduling:
+- **[`(par-let ((x e1) (y e2) ...) body...)`](api-reference.md#zero-capability-pure-concurrency)**: Pure structured fork-join supporting 2-level nested divide-and-conquer, affine `!T` unique bindings, and direct Lean 4 extraction (modeled as pure sequential `let` bindings).
+- **[`(pmap-vec f v)`](api-reference.md#zero-capability-pure-concurrency)**: Chunked pure parallel map over a vector `v`, returning a new vector.
+- **[`(pfold f c e xs)`](api-reference.md#zero-capability-pure-concurrency)**: Deterministic parallel map-reduce with a fixed reduction tree that depends **only** on `n = (len xs)`, never on CPU count or thread scheduling:
   - If `n = 0`, returns `e`.
   - Otherwise, splits `xs` into `K = clamp(floor(n / 32), 1, 4096)` chunks `[floor(j*n/K), floor((j+1)*n/K))` for `j = 0 .. K-1`.
   - Each chunk is folded left starting from `e` via `(c acc (f x))`.
   - The `K` chunk results are then folded left with `c`.
   - **Determinism guarantee**: The result is bit-for-bit identical across 1 core, 4+ cores, and `alien-eval` for *any* combiner `c`, and equals the plain left fold `c(...c(c(e, f(x0)), f(x1))..., f(xn-1))` whenever `n < 64` or whenever `c` is associative with identity `e`.
-- **`(future expr)` / `(force fut)` / `(futurep v)`**: Lazy/async worker-pool computation (with inline fallback inside sandboxes).
+- **[`(future expr)`](api-reference.md#zero-capability-pure-concurrency) / `(force fut)` / `(futurep v)`**: Lazy/async worker-pool computation (with inline fallback inside sandboxes).
   > **Known caveat**: On the default legacy backend, a `future` dropped without ever being forced (or an errored future, or one shared with another thread) retains its 4 KiB block and result message for the life of the process; forced, unshared futures are freed. The portable runtime reclaims all futures. See [Compiler Internals](internals.md).
 
 ### Zero-Copy Borrowed `pmap`
 
-`(pmap f xs)` (`!actors`, with a statically verified pure worker `f`) provides zero-copy borrowed fork-join parallelism over a list:
+[`(pmap f xs)`](api-reference.md#os-thread-actors--distributed-tcp-nodes) (`!actors`, with a statically verified pure worker `f`) provides zero-copy borrowed fork-join parallelism over a list:
 
 - Shares read-only inputs directly across pool workers with **zero `mmap`/`munmap` for `<= 126` items**.
 - Uses caller scratch-heap swap and `with-arena` frame isolation.
@@ -811,11 +812,11 @@ Every concurrent task body (`pmap`, `pmap-vec`, `pfold`, `par-let`, and `future`
 
 ### Erlang-Style OS-Thread Actors (`!actors`)
 
-Functions tagged `!actors` can spawn and communicate with isolated OS-thread (`clone`) actors (`examples/multicore_actors.aln`):
+Functions tagged `!actors` can spawn and communicate with isolated OS-thread (`clone`) actors ([`examples/multicore_actors.aln`](../examples/multicore_actors.aln)):
 
 - **Per-actor heaps & stacks**: Each actor runs on its own OS thread with a lean `256 KB` private `gs:` TLS nursery (zero global stop-the-world GC pauses) and a `2 MiB` stack guarded by a `PROT_NONE` red-zone page (`gs:[504]`, raising `LispError: Stack overflow` with backtrace and exit code 1 rather than SIGSEGV; the main thread's stack limit comes from `RLIMIT_STACK`, capped at `1 GiB`).
-- **Lock-free MPSC mailboxes**: `send` enqueues into the target's lock-free MPSC mailbox (`lock cmpxchg`/`xchg`); `recv` and `(recv-timeout ms)` block via `futex`.
-- **Selective `recv-match`**: Matches messages out of order while preserving unmatched messages in a GC-rooted FIFO stash, supporting ADT/structural patterns, `:when` guards, and monotonic `(:after ms ...)` timeouts:
+- **Lock-free MPSC mailboxes**: [`send`](api-reference.md#os-thread-actors--distributed-tcp-nodes) enqueues into the target's lock-free MPSC mailbox (`lock cmpxchg`/`xchg`); [`recv`](api-reference.md#os-thread-actors--distributed-tcp-nodes) and `(recv-timeout ms)` block via `futex`.
+- **Selective [`recv-match`](api-reference.md#os-thread-actors--distributed-tcp-nodes)**: Matches messages out of order while preserving unmatched messages in a GC-rooted FIFO stash, supporting ADT/structural patterns, `:when` guards, and monotonic `(:after ms ...)` timeouts:
 
   **Alien:**
 
@@ -849,9 +850,9 @@ Functions tagged `!actors` can spawn and communicate with isolated OS-thread (`c
   ```
 
   See full rendered Erlang views of the runnable actor demos in [`src_rendered/erlang/examples/multicore_actors.erl`](../src_rendered/erlang/examples/multicore_actors.erl) and [`src_rendered/erlang/examples/tcp_actors.erl`](../src_rendered/erlang/examples/tcp_actors.erl).
-- **Monitoring**: `(monitor pid)` notifies the calling actor when `pid` exits.
+- **Monitoring**: [`(monitor pid)`](api-reference.md#os-thread-actors--distributed-tcp-nodes) notifies the calling actor when `pid` exits.
 - **Zero-copy large binaries**: Immutable strings/binaries `>= 4 KB` sent between actors are promoted once to off-heap atomic ref-counted `SHARED_BIN` buffers and shared across OS threads with zero copies (`eq` preserves pointer identity across fan-out).
-- **Distributed TCP nodes (`!net`)**: `node-listen` and `node-connect` route messages to remote PIDs (`make-pid`) over loopback-by-default (`127.0.0.1`) TCP with mandatory `ALIEN_NODE_COOKIE` mutual HMAC-SHA256 authentication and bounded back-pressure. See [Verification & Security](verification-and-security.md#7-authenticated-loopback-tcp-actor-transport-node-listen--node-connect) for the full transport security protocol.
+- **Distributed TCP nodes (`!net`)**: [`node-listen`](api-reference.md#os-thread-actors--distributed-tcp-nodes) and [`node-connect`](api-reference.md#os-thread-actors--distributed-tcp-nodes) route messages to remote PIDs (`make-pid`) over loopback-by-default (`127.0.0.1`) TCP with mandatory `ALIEN_NODE_COOKIE` mutual HMAC-SHA256 authentication and bounded back-pressure. See [Verification & Security](verification-and-security.md#7-authenticated-loopback-tcp-actor-transport-node-listen--node-connect) for the full transport security protocol.
 
 ### Futures & Closures in Actor Messages
 
@@ -860,7 +861,71 @@ Functions tagged `!actors` can spawn and communicate with isolated OS-thread (`c
 
 ### Future BEAM-Style Runtime Extension
 
-Alien ships with lean native OS-thread (`clone`) actors by default so CLI tools, scripts, and compute-heavy workloads avoid scheduler and preemption overhead. An opt-in BEAM-style preemptive green-actor runtime for massively concurrent server workloads is a planned/possible future extension. Because Alien programs already communicate strictly through immutable message-passing primitives (`spawn`, `send`, `recv`, `recv-timeout`, `recv-match`, `monitor`, `self`), existing actor code is designed to run on such a runtime with **no porting required** (see [Compiler Internals: Future Massive-Concurrency Server Runtime](internals.md#future-massive-concurrency-server-runtime)).
+Alien ships with lean native OS-thread (`clone`) actors by default so CLI tools, scripts, and compute-heavy workloads avoid scheduler and preemption overhead. An opt-in BEAM-style preemptive green-actor runtime (**ACR**, Alien Concurrent Runtime) now exists as a prototype under [`experiments/acr/`](../experiments/acr/README.md) with zero stock cost on default builds (documented in [`docs/ACR.md`](ACR.md)). Because Alien programs already communicate strictly through immutable message-passing primitives (`spawn`, `send`, `recv`, `recv-timeout`, `recv-match`, `monitor`, `self`), existing actor code is designed to run on such a runtime with **no porting required** (see [Compiler Internals: Future Massive-Concurrency Server Runtime](internals.md#future-massive-concurrency-server-runtime)).
+
+---
+
+## Coding Best Practices
+
+These guidelines reflect the conventions enforced across Alien's standard library, native tools, and scripts.
+
+- **Functional Core, Imperative Shell (Minimize Impure Code)**: Keep parsing, domain logic, transformations, formatting, and validation pure (no capability tags). Pure functions are `--caps none` testable, eligible for `-O2` CSE/DCE/LICM, parallelizable via [`par-let`](api-reference.md#zero-capability-pure-concurrency)/[`pmap-vec`](api-reference.md#zero-capability-pure-concurrency)/[`pfold`](api-reference.md#zero-capability-pure-concurrency), and directly extractable to Lean 4. Push `!io`, `!fs-ro`, `!fs`, `!net`, `!exec`, `!actors`, and `!try` to thin outer entrypoints and adapters, and prefer `!fs-ro` over `!fs` for read-only filesystem helpers.
+- **Use Gradual Static Typing & Parameterized Containers**: Annotate function parameters, return types (`-> T`), `struct` and `data` fields, and typed collections (`(vec T)`, `(list T)`, `(pvec T)`, `(map K V)`, `(fn (A ...) R)`), along with `(type ...)` aliases and [`newtype`](api-reference.md#11-standard-pure-macro-library-libmacrosaln-16-macros), to catch mismatches at compile time and unlock unboxed native storage (`RAW_I64_STRUCT`, `RAW_F64_STRUCT`, unboxed `f64`). Note that `src/xa_*.aln` compiler modules must remain Stage-0 compliant, whereas `tools/`, `lib/`, `scripts/`, `examples/`, and user code should adopt full gradual typing. Reserve [`--no-typecheck`](cli-and-tooling.md#--no-typecheck-reference--compatibility) only for rapid scratch iteration.
+- **Mark Internal Helpers `def-` & Use Canonical 1-Token Defaults**: Mark module-private helpers `def-` rather than `def`: this unlocks `-O2` unboxed `$f64` calling conventions, inter-procedural bounds-check elimination (BCE), macro-only dead-code pruning, and clean module exports. Prefer canonical 1-token forms (`def`, `def-`, `struct`, `bind`) and [polymorphic defaults](api-reference.md#1-1-token-type-directed-polymorphic-operations) (`len`, `at`, `put`, `str`, `sym`, `int`, `cat`, `sub`, `byte`, `get`, `has`, `del`) over verbose legacy aliases.
+- **Follow the 3-Layer Error Handling Split & Safe Equality**: Prefer Layer 1 safe lookups ([`map-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6)/`get-or`, [`vec-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), [`pvec-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), [`list-head-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), [`try-parse-lisp`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6)) and Layer 2 pure `Option`/`Result` ([`lib/result.aln`](../lib/result.aln), [`let-result`](api-reference.md#11-standard-pure-macro-library-libmacrosaln-16-macros), [`let-some`](api-reference.md#11-standard-pure-macro-library-libmacrosaln-16-macros) from [`lib/macros.aln`](../lib/macros.aln)) for expected domain errors. Reserve Layer 3 ([`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) and actor [`spawn`](api-reference.md#os-thread-actors--distributed-tcp-nodes)+[`monitor`](api-reference.md#os-thread-actors--distributed-tcp-nodes)) for coarse fault boundaries. Always compare strings, BigInts, floats, and compound structures with [`equal`](api-reference.md#predicates--equality-9) (or `=`/`f64=`), never `eq`.
+- **Performance & Memory Idioms (Zero-GC Hot Paths)**: Write loops with tail recursion (keeping in mind the [tail-call return-guard caveat](#tail-calls) for indirect `funcall`/`apply` calls returning composite types). Use affine `!T` unique containers (`!map`, `!vec`, `!i64-vec`, `!f64-vec`) for zero-branch FBIP updates, wrap short-lived intermediate allocations in [`(with-arena ...)`](#scoped-pure-bump-arenas-with-arena), use [`slice`](api-reference.md#zero-copy-slices-slice), [`bytes-*`](api-reference.md#5-sse2-byte-scanners--immutable-binary-operations-12), [`string-eq-at`](api-reference.md#zero-allocation-string-helpers), and [`string-find`](api-reference.md#zero-allocation-string-helpers) for zero-allocation scanning, and use pure `par-let`/`pmap-vec`/`pfold` for deterministic multicore work.
+- **Inline Contracts & Verification**: Attach `requires`/`ensures`/`decreases` clauses or inline refinements `(x i64 (> x 0)) -> (i64 (>= result 0))` to core pure invariants and prove them with [`--verify-native`](verification-and-security.md#3-zero-dependency-native-certifying-verifier---verify-native--alien-verify) or [`--verify`](verification-and-security.md#2-mechanized-lean-4-extraction--alien---verify) (zero runtime overhead by default unless `--check-contracts` is enabled).
+- **Documentation, Formatting & Alien-First Scripting**: Place a concise 1–2 line `;;` docblock directly above every top-level definition explaining **why** it exists and **what** it guarantees (never repeating basic parameter/return signatures, avoiding prose em dashes, and leaving no blank line before `def`/`def-` so [`alien-render`](cli-and-tooling.md#7-human-code-review-rendering--git-diffs-alien-render) preserves it). Format code with [`alien-fmt --check`](cli-and-tooling.md#8-formatting--automatic-macro-discovery-alien-fmt), and author repo scripts and tooling as executable `.aln` programs (`#!/usr/bin/env alien-run`, reusing `lib/exp/*`; see [`lib/exp/SCRIPTING.md`](../lib/exp/SCRIPTING.md)) instead of shell or Python unless there is a strong reason to stay outside Alien.
+
+### Idiomatic Example: Functional Core, Imperative Shell
+
+Keep contract-bearing pure core logic in its own zero-capability file (`billing_core.aln`) so `--verify-native --caps none` (or `--verify`) can prove invariants statically without pulling in `!io` entrypoints:
+
+```lisp
+;; billing_core.aln -- pure, contract-verified domain rule (`--caps none`)
+;; Clamp a positive debit against a non-negative balance.
+(def clamp-debit ((bal i64 (>= bal 0)) (amt i64 (> amt 0))) -> (i64 (>= result 0))
+  (if (<= amt bal) (- bal amt) 0))
+```
+
+```bash
+build/alien --file billing_core.aln --verify-native --caps none --json
+# => {"ok":true,"stage":"verify-native",...,"contracts":1,"specs":1,"vcs":6,"kernel_certs":4,...}
+```
+
+Then wire parsing (`lib/result.aln` + `lib/macros.aln`) and `!io` printing in a thin outer shell (`billing_cli.aln`):
+
+```lisp
+(import result)
+(import macros)
+
+;; Parse two integer fields from a config map and enforce a non-negative total.
+(def- total-budget ((cfg (map str str)) (k1 str) (k2 str)) -> (Result i64 str)
+  (let-result ((a (parse-lisp-result (map-get-or cfg k1 "0")))
+               (b (parse-lisp-result (map-get-or cfg k2 "0"))))
+    (let ((sum (+ (list-head-or a 0) (list-head-or b 0))))
+      (if (< sum 0)
+        (Err "budget must be non-negative")
+        (Ok sum)))))
+
+;; Clamp a positive debit against a non-negative balance.
+(def- clamp-debit ((bal i64 (>= bal 0)) (amt i64 (> amt 0))) -> (i64 (>= result 0))
+  (if (<= amt bal) (- bal amt) 0))
+
+;; Thin imperative shell: isolate I/O and error reporting at the entrypoint.
+(def main () !io
+  (let ((cfg (map "ops" "40" "ml" "25")))
+    (match (total-budget cfg "ops" "ml")
+      ((Ok total) (print (clamp-debit total 15)))
+      ((Err msg) (print-err msg)))
+    nil))
+```
+
+```bash
+build/alien --lib-dir lib --file billing_cli.aln --run main
+# => 50
+#    nil
+```
 
 ---
 
@@ -870,7 +935,7 @@ Alien maintains strict value and error parity across AOT (`-O1`, `-O2`, GC64K), 
 
 ### Embedded Stdlib Everywhere
 
-The embedded standard library (including the 12 public stdlib functions: 6 persistent 32-way vector ops `pvec-empty`, `pvecp`, `pvec-len`, `pvec-ref`, `pvec-set`, `pvec-push`, plus 6 safe lookup/parse helpers `map-get-or`, `get-or`, `vec-get-or`, `pvec-get-or`, `list-head-or`, `try-parse-lisp`, alongside `parse-lisp`, `format-sexp`, `format-program`, `xa-std-sort-keys`, and `xa-std-f64-parse`) is present in **AOT, `--jit-aln`, and `xa-jit-sandbox`**.
+The embedded standard library ([`src/xa_stdlib_embed.aln`](../src/xa_stdlib_embed.aln) and [`src/xa_stdlib.aln`](../src/xa_stdlib.aln), including the 12 public stdlib functions: 6 persistent 32-way vector ops [`pvec-empty`](api-reference.md#persistent-32-way-vectors-pvec-embedded-stdlib), `pvecp`, `pvec-len`, `pvec-ref`, `pvec-set`, `pvec-push`, plus 6 safe lookup/parse helpers [`map-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), `get-or`, `vec-get-or`, `pvec-get-or`, `list-head-or`, `try-parse-lisp`, alongside [`parse-lisp`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15), [`format-sexp`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15), [`format-program`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15), [`xa-std-sort-keys`](../src/xa_stdlib.aln#L1329), and [`xa-std-f64-parse`](../src/xa_stdlib.aln#L759)) is present in **AOT, `--jit-aln`, and `xa-jit-sandbox`**.
 
 - **Immunity to user shadowing**: If a user program defines a function with the same name as a builtin (`reverse`, `get`, `cons`, `len`, `str`, `cat`, `<`, `vec`, `apply`, etc.), the compiler respells the embedded stdlib's internal call sites and value references to the real builtins so `map-keys`, `format-sexp`, `parse-lisp`, `format-program`, and `pvec-*` keep working reliably.
 - The self-test verifies every builtin in the compiler's builtin tables plus all public stdlib functions across AOT, `--jit-aln`, and sandbox (excluding `xa-jit-*` inside sandboxes, which can never hold `jit`).
@@ -882,27 +947,27 @@ The embedded standard library (including the 12 public stdlib functions: 6 persi
   - Mixing an integer with an `f64` is an error (`Expected integer`) in both typed and untyped code; convert explicitly with `(f64 n)` or `(f64->int x)`.
   - `<=`, `>=`, and unary `-` are **not** defined on `f64` and raise `Expected integer` in both modes. Negate a float with `(* a -1.0)` or `(* a (f64 "-1.0"))`.
 - **`f32-vec` reductions accumulate in `f64`**:
-  - `f32-vec-dot` and `f32-vec-sum` widen every element to `f64` (the product of two `f32` values is exact in `f64`) and accumulate in `f64` across every path (AVX2 main loop, scalar tail, and SSE2 fallback). Thus `f32-vec-dot` on 40 elements of `1e30` produces `~4.0e+61` (`4.0000001203797307e+61`), matching 3 elements giving `~3.0e+60` (`3.000000090284798e+60`) rather than overflowing to `inf`. Only the 4-wide lane summation order differs between the vector loop and scalar tail.
+  - [`f32-vec-dot`](api-reference.md#packed-8-wide-avx2-f32-vec-10) and `f32-vec-sum` widen every element to `f64` (the product of two `f32` values is exact in `f64`) and accumulate in `f64` across every path (AVX2 main loop, scalar tail, and SSE2 fallback). Thus `f32-vec-dot` on 40 elements of `1e30` produces `~4.0e+61` (`4.0000001203797307e+61`), matching 3 elements giving `~3.0e+60` (`3.000000090284798e+60`) rather than overflowing to `inf`. Only the 4-wide lane summation order differs between the vector loop and scalar tail.
   - `f32-vec-add` and `f32-vec-scale` are element-wise IEEE `f32` operations on every path (producing `inf` on `f32` overflow).
 - **`i32-vec` arithmetic**:
-  - `i32-vec-add` wraps 32-bit lanes modulo `2^32`; `i32-vec-dot` and `i32-vec-sum` return exact arbitrary-precision integers.
+  - [`i32-vec-add`](api-reference.md#packed-8-wide-avx2-i32-vec-9) wraps 32-bit lanes modulo `2^32`; `i32-vec-dot` and `i32-vec-sum` return exact arbitrary-precision integers.
 - **`f64-vec` representation, coercion & numerics**:
-  - `f64-vec` is a distinct typed vector with its own header subtag (`f64-vecp`), printing as `#<f64-vec:N>` (never as a string). Every `f64-vec-*` operation rejects other types, and string operations reject `f64-vec`s.
+  - `f64-vec` is a distinct typed vector with its own header subtag (`f64-vecp`), printing as `#<f64-vec:N>` (never as a string). Every [`f64-vec-*`](api-reference.md#native-scalar-f64--256-bit-avx2fma3-f64-vec-23) operation rejects other types, and string operations reject `f64-vec`s.
   - `equal` and HAMT map keys compare elements IEEE-style (`0.0 == -0.0`, `NaN != NaN`).
   - **Coercion rule**: Element writes (`f64-vec-from-list`, `f64-vec-set`, `put`) accept integers and convert them to `f64`; scalar operands (`f64-vec-scale`, `f64-vec-axpy`) **must** be `f64`.
   - **Cross-CPU rounding**: AVX2+FMA3 kernels and the SSE2 fallback reduce `f64-vec-dot` / `f64-vec-sum` in different orders and FMA fuses multiply-add, so results can differ in the last bits across CPUs with vs. without AVX2+FMA3. On CPUs with FMA, the legacy runtime, portable `air-m4b`, and AArch64 match bit-for-bit, and automatic 4-chunk pool parallelization for `>= 128 KB` vectors (16 kernels) is deterministic and bit-for-bit identical across 1 core, 4 cores, and sandbox.
   - **Lean 4 model**: The Lean 4 model has no `f64-vec` constructor, so `f64-vecp` and all `f64-vec-*` ops fail closed (`unmodeled op`) under `--lean`/`--verify`.
-- **Strict byte/string/slice checks**: `bytes-concat`, `string-join`, and `slice-eq` strictly validate their arguments and raise `Expected pair` / `Expected string` on non-list, improper-list, or non-string/slice inputs across all backends and `alien-eval`.
+- **Strict byte/string/slice checks**: [`bytes-concat`](api-reference.md#5-sse2-byte-scanners--immutable-binary-operations-12), `string-join`, and `slice-eq` strictly validate their arguments and raise `Expected pair` / `Expected string` on non-list, improper-list, or non-string/slice inputs across all backends and `alien-eval`.
 
 ### Equality (`eq` vs `equal`)
 
-- **`eq`** compares fixnums, symbols, `nil`, and `t` by value, but is **only a pointer/identity test on heap values** (bignums, strings, `f64`, pairs, vectors, maps, structs, etc.). For two heap objects with identical contents, the result of `eq` is **implementation-defined** (constant folding may share one literal, and backends differ).
-- **`equal`** performs structural value equality across all types (IEEE-style on floats and `f64-vec`: `0.0 == -0.0`, `NaN != NaN`).
+- **[`eq`](api-reference.md#predicates--equality-9)** compares fixnums, symbols, `nil`, and `t` by value, but is **only a pointer/identity test on heap values** (bignums, strings, `f64`, pairs, vectors, maps, structs, etc.). For two heap objects with identical contents, the result of `eq` is **implementation-defined** (constant folding may share one literal, and backends differ).
+- **[`equal`](api-reference.md#predicates--equality-9)** performs structural value equality across all types (IEEE-style on floats and `f64-vec`: `0.0 == -0.0`, `NaN != NaN`).
 - Always use `equal` (or `=` / `f64=`) to compare bignums, strings, floats, or compound structures. `alien --verify` rejects programs whose result depends on `eq` of two bignums or heap values.
 
 ### Tail Calls
 
-Tail calls execute in constant stack space across all backends (legacy x86-64, AIR x86-64 `air-m4b`, and AIR AArch64), including `funcall`, `apply`, and functions with declared return types (`-> any`, `-> bool`, `-> i64`, `-> f64`, `-> str`, `-> sym`, `-> pair`, `-> list`, `-> vec`, `-> map`, `-> fn`, `-> slice`, `-> pid`, and packed SIMD vectors) via the O(1)-stack `rt_tail_guard` return-guard and multi-value truncation trampoline. Direct tail calls (including mutual recursion) to a known callee with the same declared return type, including `struct`, `data`/ADT, and `pvec` return types, also execute as direct O(1)-stack tail jumps on both legacy and AIR backends.
+Tail calls execute in constant stack space across all backends (legacy x86-64, AIR x86-64 `air-m4b`, and AIR AArch64), including `funcall`, `apply`, and functions with declared return types (`-> any`, `-> bool`, `-> i64`, `-> f64`, `-> str`, `-> sym`, `-> pair`, `-> list`, `-> vec`, `-> map`, `-> fn`, `-> slice`, `-> pid`, and packed SIMD vectors) via the O(1)-stack [`rt_tail_guard`](../src/xa_air_rt.aln#L6617) return-guard and multi-value truncation trampoline. Direct tail calls (including mutual recursion) to a known callee with the same declared return type, including `struct`, `data`/ADT, and `pvec` return types, also execute as direct O(1)-stack tail jumps on both legacy and AIR backends.
 
 > **Caveat (Composite Return Guards on Indirect/Cross-Type Tail Calls)**:
 > Inside a function declaring a `struct`, `data`/ADT, `pvec`, or multi-value `(values ...)` return type, an **indirect** tail call (`funcall`/`apply`) or a call to a callee that does not already enforce the same return guard runs the return check in the caller's frame rather than through `rt_tail_guard`, so unbounded indirect recursion returning a `struct`, ADT, or `pvec` can hit `LispError: Stack overflow`. Direct/mutual tail calls between functions with matching `struct`/`data`/`pvec` return types, and all tail calls in unannotated, `-> any`, `-> bool`, or built-in scalar/collection return functions, run in constant stack space.
@@ -914,7 +979,7 @@ Additional `apply` and profiling rules:
 
 ### Canonical `map-keys` Order
 
-`(map-keys m)` returns keys in a single **canonical, deterministic total order** independent of insertion order, the per-process `getrandom` hash seed (which stays randomized as a HashDoS defense), optimization tier (`-O1`/`-O2`), GC size, JIT, sandbox, or `alien-eval`.
+[`(map-keys m)`](api-reference.md#persistent-32-way-hamt-maps-map) returns keys in a single **canonical, deterministic total order** independent of insertion order, the per-process `getrandom` hash seed (which stays randomized as a HashDoS defense), optimization tier (`-O1`/`-O2`), GC size, JIT, sandbox, or `alien-eval`.
 
 Keys are compared first by **kind rank**, then ordered within the kind:
 
@@ -932,12 +997,12 @@ Keys are compared first by **kind rank**, then ordered within the kind:
 | `9` | `i64-vec` | By length, then element-wise numerically |
 | `10` | Other handles (PIDs, closures, futures, etc.) | Bytewise by printed form (`#<pid:0.1>`, `#<fn>`, `#<future>`) |
 | `11` | `f64-vec` | By length, then element-wise in IEEE order (`NaN` last; `0.0` and `-0.0` tie on equality) |
-| `12–14` | Packed `f32-vec` (`12`), `i32-vec` (`13`), `u8-vec` (`14`) | Classified after `f64-vec` in `xa-std-kr` and compared by length, then element-wise (`f32-vec` in float order; `i32-vec`/`u8-vec` numerically) |
+| `12–14` | Packed `f32-vec` (`12`), `i32-vec` (`13`), `u8-vec` (`14`) | Classified after `f64-vec` in [`xa-std-kr`](../src/xa_stdlib.aln#L872) and compared by length, then element-wise (`f32-vec` in float order; `i32-vec`/`u8-vec` numerically) |
 
 > **Determinism tie exception**: Handles with identical printed forms, specifically two or more **closures** (`#<fn>`) or **futures** (`#<future>`), have no run-stable tie-breaker without running them, so multiple such keys in one map may appear in an unspecified relative order across runs. Likewise, because keys containing `NaN` are never `equal`, multiple distinct `NaN` keys may appear in any relative order (they print identically and are interchangeable). Every other key kind (including PIDs, `f64-vec`, `f32-vec`, `i32-vec`, and `u8-vec`) has a strict total order.
 
 Implementation & complexity guarantees:
 - **Iterative structural comparison**: Compound keys are compared iteratively on an explicit work stack with no recursion limit beyond key depth. (Only keys that collide in the depth-limited hash and invoke `equal` on insertion can hit the recursion-depth error, well before `map-keys`.)
-- **O(n log n) GC-safe merge sort**: Implemented in the embedded stdlib as `xa-std-sort-keys` (reached via runtime hook `xfn___xa_sort_keys`) using bottom-up merge sort with decorate-sort-undecorate (each key is classified once; slices and `f64` values are compared bytewise/numerically without printing).
+- **O(n log n) GC-safe merge sort**: Implemented in the embedded stdlib as [`xa-std-sort-keys`](../src/xa_stdlib.aln#L1329) (reached via runtime hook [`xfn___xa_sort_keys`](../src/xa_comp_mod.aln#L5093)) using bottom-up merge sort with decorate-sort-undecorate (each key is classified once; slices and `f64` values are compared bytewise/numerically without printing).
 - **Sandbox metering**: Inside `xa-jit-sandbox`, `map-keys` executes the sandbox's own fuel-metered, stack-guarded `xa-std-sort-keys` copy under the sandbox memory limit, and charges **4 fuel units per key upfront** for HAMT traversal.
 - **Order-independence of all other map operations**: `get`, `has`, `len`, `equal`, `map-merge` (right operand wins), `map-from-pairs` (last duplicate wins), and `str`/`format-sexp` (`#<map:N>`, size only) do not depend on internal bucket order.

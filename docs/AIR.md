@@ -18,7 +18,7 @@ third target (e.g. `riscv64-linux`) a "backend kit" job.
 
 ## 0. Why, in one page
 
-Historically, the legacy "IR" in `src/xa_ir_asm.aln` is x86-64 itself:
+Historically, the legacy "IR" in [`src/xa_ir_asm.aln`](../src/xa_ir_asm.aln) is x86-64 itself:
 139 original opcodes (since expanded to `0..176` with R5, SHA-NI, scalar FMA,
 and AIR SIMD extensions) that map 1:1 to x86 encodings, physical
 registers, 2-address form, flags + `jcc`, `gs:` TLS. The legacy
@@ -45,14 +45,14 @@ end, optimizer, runtime logic, GC and proofs are shared.
    no `setq`/`defvar`/`while`: `let` is an SSA value, an
    `if` join is a block parameter, a self tail call is a
    jump to the loop header. The one compiler-internal
-   mutable macro (`recv-match`, which expands to
+   mutable macro ([`recv-match`](api-reference.md#os-thread-actors--distributed-tcp-nodes), which expands to
    `__xa_setq`/`__xa_while`) is rewritten to a tail-
    recursive loop before AIR (§3.3), so no mem2reg is
    needed; captured/boxed locals stay cells, and
-   non-local exits (`catch-return`/`return-val`, `xa-try`)
+   non-local exits ([`catch-return`](language-guide.md#conditionals-branching--non-local-return-catch-return)/[`return-val`](language-guide.md#conditionals-branching--non-local-return-catch-return), [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15))
    are modelled explicitly (§3.3, §5.6).
 2. **One IR, two levels.** `H` ops speak ALIEN semantics
-   (`cons`, generic `+`, checked `car`); `L` ops speak
+   ([`cons`](api-reference.md#pairs--lists-15), generic `+`, checked [`car`](api-reference.md#pairs--lists-15)); `L` ops speak
    portable machine words (`load`, `add.ovf`, `alloc`).
    Same data structure, verifier, printer, interpreter.
 3. **The data model is part of the IR.** Tags, header
@@ -74,7 +74,7 @@ end, optimizer, runtime logic, GC and proofs are shared.
    side tables, worklists instead of recursion,
    deterministic order (Stage-2 == Stage-3 must hold).
 8. **One Reader.** The text form is plain S-expressions
-   read by the builtin `parse-lisp`.
+   read by the builtin [`parse-lisp`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15).
 
 ---
 
@@ -100,10 +100,10 @@ end, optimizer, runtime logic, GC and proofs are shared.
 ```
 
 - Source-level layers stay where they are: the Lean model
-  and `xa_verify` are about **source** semantics; the
+  and [`xa_verify`](../tools/xa_verify.aln) are about **source** semantics; the
   caps/uniqueness checkers already work on the AST.
 - Phase 1 keeps the AST `-O2` rewriter
-  (`xa-o2-transform-mod`) in front of AIR.
+  ([`xa-o2-transform-mod`](../src/xa_comp_analysis.aln#L26090)) in front of AIR.
 - `--trace <fn|*>` and `--profile`/`--profile-json` run
   as an H-level instrumentation pass before lowering
   (`--trace` disables leaf frames, exact-MV and inlining;
@@ -113,7 +113,7 @@ end, optimizer, runtime logic, GC and proofs are shared.
   parallel split** (effects, safepoints, `call.u`
   legality, rep signatures, IPA BCE). Per-function
   lowering, opt, isel and allocation then run in today's
-  deterministic 4-chunk `pmap-vec` codegen with per-
+  deterministic 4-chunk [`pmap-vec`](api-reference.md#zero-capability-pure-concurrency) codegen with per-
   function value/label ids.
 - **Separate compilation (`.xao2`/`XAO7`).** External
   module calls default conservatively to `may-safepoint`,
@@ -125,7 +125,7 @@ end, optimizer, runtime logic, GC and proofs are shared.
 - Typed Alien-S for portable runtime leaf routines expands to `routine`
   forms before AIR-L lowering; see [Typed Alien-S](ALIEN-S.md). On x86-64
   `air-m4b`, all 835/835 portable runtime routines (including Typed Alien-S
-  leaves) are preassembled into `src/xa_air_rt_x64_tmpl.aln` via
+  leaves) are preassembled into [`src/xa_air_rt_x64_tmpl.aln`](../src/xa_air_rt_x64_tmpl.aln) via
   `make air-m4b-templates`; per-target AArch64 pre-lowered tables remain
   a future optimization, and the legacy x86 `make lowered` path is unchanged.
 
@@ -172,7 +172,7 @@ type inference proved `xs` is a list.)
 
 ### 3.2 In-memory representation (Stage-0)
 
-- `vec-set` copies in `stage0_vm.c` and is only in-place
+- [`vec-set`](api-reference.md#flat-vectors--vec) copies in [`stage0_vm.c`](../bootstrap/stage0_vm.c) and is only in-place
   natively under FBIP, so AIR **never updates vectors per
   instruction**. Each pass builds new instruction vectors
   once (from lists) and keeps mutable-looking state in
@@ -184,27 +184,27 @@ type inference proved `xs` is a list.)
 - All iteration is in id/block order, never hash order.
 - M1 gate: a measured prototype of lowering + liveness +
   linear scan on the compiler's own largest functions,
-  under both the native compiler and `stage0_vm.c`.
+  under both the native compiler and [`stage0_vm.c`](../bootstrap/stage0_vm.c).
 
 ### 3.3 SSA construction
 
 - `let`, `if`, `cond`, `case`, `and`/`or`, self tail
   calls: direct (values, block params, loop jumps).
 - **Internal mutable locals eliminated before AIR:**
-  `recv-match` is rewritten to expand into a plain
+  [`recv-match`](api-reference.md#os-thread-actors--distributed-tcp-nodes) is rewritten to expand into a plain
   tail-recursive loop rather than `__xa_setq`/`__xa_while`,
   so AIR needs **no mem2reg pass**. Captured/boxed locals
   stay heap cells.
-- **Non-local exits:** `catch-return`/`return-val` is
+- **Non-local exits:** [`catch-return`](language-guide.md#conditionals-branching--non-local-return-catch-return)/[`return-val`](language-guide.md#conditionals-branching--non-local-return-catch-return) is
   **dynamically scoped across functions** (and forwards
   multiple values, §5.6). Inside a lexically enclosing
   `h.catch` region, every call and every `h.catch-ret`
   has an abnormal edge to that region's handler block,
   and calls in the region are **not** tail calls (as
-  `xa-catch-sub-tail` already enforces). An unenclosed
+  [`xa-catch-sub-tail`](../src/xa_comp_expr.aln#L4133) already enforces). An unenclosed
   `h.catch-ret` (in a helper function) is a `noreturn`
   terminator that unwinds dynamically via TC `catch-top`.
-  `xa-try` is a `call.rt` that takes a thunk (§5.6).
+  [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) is a `call.rt` that takes a thunk (§5.6).
 
 ---
 
@@ -247,7 +247,7 @@ Kept from x86 unchanged; every target uses it.
   are told apart by address, so headers have no GC bits.
 - A word is **GC-safe** if its tag is 0 or 7, or it is a
   valid tagged pointer, or it points outside every heap.
-  (Verified: `rt_gc_copy` and `rt_rem_slot` both skip
+  (Verified: [`rt_gc_copy`](../src/xa_air_rt.aln#L3508) and [`rt_rem_slot`](../src/xa_air_rt_w1_sys.aln#L508) both skip
   tags 0 and 7.)
 
 ### 4.1 AIR representation types
@@ -314,7 +314,7 @@ Rules:
 - **`unique`** (from `!T` and the AST `lintbl` analyses)
   permits *attempting* reuse only: the reuse op still
   performs today's dynamic floor check (object above
-  max(nursery start, arena floor), clamped by `xa-try`),
+  max(nursery start, arena floor), clamped by [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15)),
   falling back to a copy. Never granted to constants,
   static or perm objects.
 - **`immutable`** makes field loads (`l.load.imm`)
@@ -384,12 +384,12 @@ Calls and control (H and L share these):
 | `call.rt R args` | runtime ABI call |
 | `tailcall*` | guaranteed, terminator |
 | `h.mv.call` | dynamic-arity values |
-| `h.catch` / `h.catch-ret` | `catch-return` region |
+| `h.catch` / `h.catch-ret` | [`catch-return`](language-guide.md#conditionals-branching--non-local-return-catch-return) region |
 | `h.case` | dense/symbol switch |
 | `h.fuel` | sandbox fuel tick |
 
-Everything else (actors, `par-let`, `pmap`, arenas,
-`xa-try`, I/O, `sha256`) is `call.rt` to a runtime
+Everything else (actors, [`par-let`](api-reference.md#zero-capability-pure-concurrency), [`pmap`](api-reference.md#os-thread-actors--distributed-tcp-nodes), arenas,
+[`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15), I/O, [`sha256`](api-reference.md#6-cryptography-2)) is `call.rt` to a runtime
 routine with an ABI descriptor (§7.4) and an effect mask.
 
 ### 5.2 AIR-L (portable machine)
@@ -466,7 +466,7 @@ Terminators: `jump B args`, `br c B1 B2`,
   borrow is the backend's job).
 - Division: distinguish the three layers cleanly:
   - `h.div` (generic): promotes `-2^60 / -1` (`2^60`,
-    exceeds 61-bit fixnum) to BigInt (`rt_div2`);
+    exceeds 61-bit fixnum) to BigInt ([`rt_div2`](../src/xa_air_rt_w1_num.aln#L831));
   - `h.fx.div`: floored 61-bit fixnum division, wraps at
     61 bits (`-2^60 / -1` wraps to `-2^60`);
   - `l.sdiv` (raw `i64`): `MIN / -1 -> MIN` (`srem 0`).
@@ -475,7 +475,7 @@ Terminators: `jump B args`, `br c B1 B2`,
     facts remove the guards.
 - f64→i64 `MIN` matches x86 `cvttsd2si`, which returns
   `INT64_MIN` for `NaN`, `±Inf`, `>= 2^63` and `< -2^63`.
-  `rt_b_int` (`src/xa_rt_num.aln`) relies on `INT64_MIN`
+  [`rt_b_int`](../src/xa_air_rt_w1_num.aln#L1325) ([`src/xa_rt_num.aln`](../src/xa_rt_num.aln)) relies on `INT64_MIN`
   as the overflow sentinel to promote large floats to
   BigInt, so A64 (`fcvtzs` gives `0` on `NaN` and
   `INT64_MAX` on `>= 2^63`) MUST remap both `NaN` and
@@ -493,7 +493,7 @@ Terminators: `jump B args`, `br c B1 B2`,
 - Loads/stores to `val` bases must stay within the
   object (the verifier checks constant offsets against
   known kinds).
-- The Lean model's `aFxDiv` returns 0 for `b = 0`, while
+- The Lean model's [`aFxDiv`](../tools/xa_lean.aln#L2931) returns 0 for `b = 0`, while
   AIR traps. This is consistent with Lean's partial-
   correctness policy (a trap produces no result), and is
   documented as intentional.
@@ -512,7 +512,7 @@ Terminators: `jump B args`, `br c B1 B2`,
   Two different traps may not be reordered, and side
   effects may not move across a trap.
 - Every non-tail call (including frameless `$f64`
-  functions, which emit `xa-emit-prologue-stack-guard`)
+  functions, which emit [`xa-emit-prologue-stack-guard`](../src/xa_comp_mod.aln#L571))
   may trap `stack` (prologue check against `stack-limit`).
 
 ### 5.5 Effects and memory ordering
@@ -559,7 +559,7 @@ Terminators: `jump B args`, `br c B1 B2`,
 
 - Caps: `io fs-ro fs-rw net exec actors jit try dyn`,
   using today's lattice (`fs` = `fs-ro|fs-rw`, and
-  `fs-rw` grants `fs-ro`; `xa-cap-allowed-p`), not a
+  `fs-rw` grants `fs-ro`; [`xa-cap-allowed-p`](../src/xa_comp_analysis.aln#L11836)), not a
   plain bit subset. `dyn` attaches to effectful indirect
   calls.
 - Caps stay attached to `call.rt`/`l.sys` even after a
@@ -567,22 +567,22 @@ Terminators: `jump B args`, `br c B1 B2`,
   explicitly privileged module.
 - The AIR verifier re-checks caps containment after
   optimization **in addition to** the source checkers
-  (`xa-check-fn-caps-mod`, `xa-check-caps-mod`) and the
+  ([`xa-check-fn-caps-mod`](../src/xa_comp_analysis.aln#L28467), [`xa-check-caps-mod`](../src/xa_comp_analysis.aln#L12039)) and the
   runtime mask at TC `caps-mask`. A violation reports
   the `(src ID)` location as a normal compile error.
-- `catch-return`/`return-val`: dynamically scoped across
+- [`catch-return`](language-guide.md#conditionals-branching--non-local-return-catch-return)/[`return-val`](language-guide.md#conditionals-branching--non-local-return-catch-return): dynamically scoped across
   functions. `h.catch` opens a region whose handler is
   entered from abnormal edges (§3.3): every call in the
   region and any enclosed `h.catch-ret`. An unenclosed
   `h.catch-ret` is a `noreturn` terminator that jumps to
-  `rt_unwind_return` via TC `catch-top`. The handler edge
+  [`rt_unwind_return`](../src/xa_rt_prims.aln#L5532) via TC `catch-top`. The handler edge
   is a safepoint with `move` + `hp` effects, because
-  unwinding also unwinds arenas (`rt_arena_unwind_to`).
+  unwinding also unwinds arenas ([`rt_arena_unwind_to`](../src/xa_air_rt_w1_sys.aln#L564)).
   Both `h.catch` and `h.catch-ret` forward **multiple
   values** (`h.catch-ret` rewrites `mv-marker` to the
   target record's `sp`, and a tail-position `h.catch`
   adjusts `mv-marker` to the caller's post-return `sp`,
-  matching `xa-cg-catch-finish`).
+  matching [`xa-cg-catch-finish`](../src/xa_comp_expr.aln#L4136)).
 - At region entry the `h.catch` frame saves **every
   callee-saved register** (root registers into GC slots,
   `rawsave`/`fpsave` into the raw area) and restores them
@@ -597,10 +597,10 @@ Terminators: `jump B args`, `br c B1 B2`,
   (`and; cmp`; `fs-rw` does not include `fs-ro`). That is
   stricter than the static lattice, not a hole, so the
   two checks are not interchangeable.
-- `xa-try` is `call.rt rt_b_xa_try` with a thunk. It
+- [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) is `call.rt` [`rt_b_xa_try`](../src/xa_rt_gc_io.aln#L11654) with a thunk. It
   saves and restores its TC slots, the JIT state and the
   FBIP floor clamp, and catches runtime traps. On A64,
-  `rt_b_xa_try` and `rt_sb_unwind_common` must save and
+  `rt_b_xa_try` and [`rt_sb_unwind_common`](../src/xa_rt_gc_io.aln#L10850) must save and
   restore `rawsave` (`x23–x25`) and `fpsave` (`d8–d15`)
   in the frame's raw area alongside the 4 root registers
   in GC slots. Effects: `hp`, `move`, `try` cap.
@@ -608,7 +608,7 @@ Terminators: `jump B args`, `br c B1 B2`,
   H lowering inserts `h.fuel` at every function entry and
   loop back edge; loop passes (unroll, TCO→loop, inlining)
   must keep the per-iteration charge identically at `-O1`
-  and `-O2`. Because `xa-jit-compile-sandbox` runs
+  and `-O2`. Because [`xa-jit-compile-sandbox`](../src/xa_comp_mod.aln#L3604) runs
   **before fuel applies**, sandbox mode caps AIR basic
   blocks, SSA values and liveness iterations (or uses a
   guaranteed `O(N)` single-pass local allocator and skips
@@ -623,14 +623,14 @@ Terminators: `jump B args`, `br c B1 B2`,
 
 - **A safepoint is any op that may move or free objects
   or write hp/hl**: `l.alloc` slow paths, calls to
-  routines that may GC, arena exit (`rt_arena_exit`
-  evacuates and resets `r12` without calling `rt_gc`),
-  `xa-try` and sandbox entry/exit.
+  routines that may GC, arena exit ([`rt_arena_exit`](../src/xa_air_rt_w1_sys.aln#L1143)
+  evacuates and resets `r12` without calling [`rt_gc`](../src/xa_rt_gc_io.aln#L914)),
+  [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) and sandbox entry/exit.
 - **Arena exit** takes **all** result values
   `(v0..vk -> v0'..vk')`: it evacuates every result (or
   skips arena reset when `k > 1`, without relying on the
   dynamic `mv-marker`, so static exact-MV works inside
-  `with-arena`). It kills every other `val` defined
+  [`with-arena`](language-guide.md#scoped-pure-bump-arenas-with-arena)). It kills every other `val` defined
   inside the arena region, and no load (including
   token-free `l.load.imm`) may move across an arena exit
   or unwind edge.
@@ -638,10 +638,10 @@ Terminators: `jump B args`, `br c B1 B2`,
   SSA value stops user reads but does NOT stop a later GC
   from scanning stale pointers left in dead GC slots or
   root registers after `hp` is rewound. Right before
-  `rt_arena_exit`, frame/RA lowering MUST write `nil`
+  [`rt_arena_exit`](../src/xa_air_rt_w1_sys.aln#L1143), frame/RA lowering MUST write `nil`
   (`7`) to every GC slot and root register that may hold
   a dead arena value (matching today's
-  `xa-cg-arena-clear-slots` + `xa-cg-arena-clear-regs`).
+  [`xa-cg-arena-clear-slots`](../src/xa_comp_expr.aln#L923) + [`xa-cg-arena-clear-regs`](../src/xa_comp_expr.aln#L929)).
 - No asynchronous safepoints: actors are kernel threads
   with private heaps, and nothing preempts mid-function.
 - **Two call-graph summaries** (fixpoint before parallel
@@ -664,7 +664,7 @@ maps** and the GC walker is tiny:
   word `N` at `[fp-8]`, then `N` GC slots
   (`[fp-8(k+1)]`), then an unscanned raw area. Slots
   start as `nil`.
-- The GC walks the frame-pointer chain from `rt_gc`'s
+- The GC walks the frame-pointer chain from [`rt_gc`](../src/xa_rt_gc_io.aln#L914)'s
   caller to `fp = 0` and scans each frame's `N` slots.
 - **R1:** at a safepoint, every live `val` is in a GC
   slot or a **root register**, never in scratch.
@@ -678,7 +678,7 @@ maps** and the GC walker is tiny:
   epilogue, so a GC updates it. x86 does this today
   (slots 1–3 = `rbx/r14/r15`). A64 needs 4 slots and must
   **not** use AAPCS `stp` into the raw area. Routines
-  that call `rt_gc` save every root register this way.
+  that call [`rt_gc`](../src/xa_rt_gc_io.aln#L914) save every root register this way.
   Frameless functions never write root registers.
 - Raw values live across a safepoint go to the raw area
   or to `rawsave`/`fpsave` registers, never GC slots.
@@ -696,7 +696,7 @@ the front end never thinks about them.
 
 - `(= p (l.alloc N HDR))` bumps `hp` by `N`, compares
   against the pinned `hl` (never a TC slot: the sandbox
-  lowers `hl`), takes a cold slow path (`rt_alloc`, a
+  lowers `hl`), takes a cold slow path ([`rt_alloc`](../src/xa_air_rt.aln#L3475), a
   safepoint) on overflow, writes the header, and returns
   a `ptr`.
 - The object is initialised by plain stores and tagged
@@ -722,9 +722,9 @@ the front end never thinks about them.
   bump fast path clobbers only `rax`/`rcx` (`r11` stays
   reserved), keeping other caller-saved registers live
   across allocations on the hot path. The out-of-line
-  `rt_alloc` slow path saves every caller-saved register
+  [`rt_alloc`](../src/xa_air_rt.aln#L3475) slow path saves every caller-saved register
   live across the safepoint into RA-planned save slots
-  (`xa-air-ra-res-save-plan`: counted GC slots for `val`,
+  ([`xa-air-ra-res-save-plan`](../src/xa_air_ra.aln#L2751): counted GC slots for `val`,
   raw slots otherwise), calls `rt_alloc`, reloads those
   registers, and resets GC save slots to `nil` (`7`).
 - **Coalescing** (L pass) merges consecutive constant
@@ -736,7 +736,7 @@ the front end never thinks about them.
 - The language is immutable, so barriers are needed only
   for in-place stores (inline FBIP self-stores, runtime
   routines) and non-young initialisation (§6.3).
-- `l.store.wb obj OFF v` = today's `rt_rem_slot`: store,
+- `l.store.wb obj OFF v` = today's [`rt_rem_slot`](../src/xa_air_rt_w1_sys.aln#L508): store,
   set the arena dirty bit if needed (this check runs
   **before** the slot-in-nursery test), then record the
   slot address if `obj` is outside the nursery and `v`
@@ -790,18 +790,18 @@ the front end never thinks about them.
   uses this TC area** (no stack arguments), which is what
   makes guaranteed tail calls with extra args simple.
   Raw extra args are always boxed (the area is scanned).
-- **Closures, variadics (`&rest`) and `apply`:** the
+- **Closures, variadics (`&rest`) and [`apply`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15):** the
   closure is a hidden first argument (x86 `r10`, code
   `r11`; A64 `x9`/`x10`). For variadic calls (`arity ==
   -1`), indirect slow-path `rt_call_clo`, and `apply` /
-  `rt_apply_tp`, the caller stages evaluated args in a
+  [`rt_apply_tp`](../src/xa_air_rt_w1_sys.aln#L292), the caller stages evaluated args in a
   contiguous counted-GC-slot array (or TC `extra-args`)
   and passes `(argc, argv_ptr)` in arg0/arg1; the
   dispatch stub is `nogc` until it jumps to the target.
 - `tailcall`, `tailcall.clo`, `tailcall.rt` are
   **guaranteed**: the verifier requires tail position
   outside `catch` **and arena** regions (today's
-  `xa-catch-sub-tail` covers both), and every backend
+  [`xa-catch-sub-tail`](../src/xa_comp_expr.aln#L4133) covers both), and every backend
   implements them without stack growth, including with
   extra args.
 
@@ -867,11 +867,11 @@ intervals from a backward liveness worklist.
   treating every vreg whose linear span `[s, e]` covers a
   call, safepoint, or clobber as crossing it (including
   dead holes such as an opposite branch arm), the full
-  linear-scan allocator (`src/xa_air_ra.aln`) computes
-  hole-aware crossed positions (`xa-air-ra-xp-context`:
+  linear-scan allocator ([`src/xa_air_ra.aln`](../src/xa_air_ra.aln)) computes
+  hole-aware crossed positions ([`xa-air-ra-xp-context`](../src/xa_air_ra.aln#L2139):
   positions where the vreg has a later use in that block
   or is live-out). The post-RA soundness checker
-  (`xa-air-ra-check-result`) validates every allocation
+  ([`xa-air-ra-check-result`](../src/xa_air_ra.aln#L5441)) validates every allocation
   against hole-aware crossings and cold-safepoint save
   plans.
 - Before `arena.exit`, RA/frame lowering scrubs every
@@ -879,7 +879,7 @@ intervals from a backward liveness worklist.
   pointer to `nil` (§6.1).
 - Block-parameter edges are deconstructed into parallel
   copies on MIR edges, resolved with topological peel +
-  cycle break (`xa-self-pick-peel` + reserved temp).
+  cycle break ([`xa-self-pick-peel`](../src/xa_comp_expr.aln#L4857) + reserved temp).
   Edge-copy partner maps (`ein`/`eout`) supply
   copy-coalescing hints to linear scan, preferring
   adjacent copy sources ending at the block-parameter
@@ -888,7 +888,7 @@ intervals from a backward liveness worklist.
 - Hints carried over from today's allocator: frequency-
   ordered params, loop-carried values first, call-free
   loops may use `scratch`, float loop state pinned.
-- Huge functions and `xa-jit-compile-sandbox` (§5.6)
+- Huge functions and [`xa-jit-compile-sandbox`](../src/xa_comp_mod.aln#L3604) (§5.6)
   may use a guaranteed `O(N)` single-pass local
   allocator to stay within compile-time and DoS budgets.
 
@@ -899,17 +899,17 @@ hand-written x86 runtime whose routines have bespoke
 conventions. Each `call.rt` target therefore has a
 **per-routine descriptor**, not just a class:
 
-- input and output registers (e.g. `rt_fbip_*` take
-  `rdi/rsi/rdx`; `rt_call_clo` takes `rdx = rsp`);
+- input and output registers (e.g. [`rt_fbip_*`](../src/xa_rt_prims.aln#L11523) take
+  `rdi/rsi/rdx`; [`rt_call_clo`](../src/xa_rt_prims.aln#L5297) takes `rdx = rsp`);
 - clobber set (small for fast-path helpers like
-  `rt_cons_slow`, `rt_f64_box`; xmm preserved);
+  [`rt_cons_slow`](../src/xa_air_rt.aln#L3970), [`rt_f64_box`](../src/xa_air_rt.aln#L5399); xmm preserved);
 - GC class: `gc`, `nogc`, `fatal`, plus `move`/`hp`;
 - entry kind: `call` or `jmp` (tail). Traps lower to
   `(cold)` blocks ending in `(trap KIND args)` → `mov`
   args + `jmp rt_err_*`; an optional x64 peephole
   collapses `jcc cold; ...; cold: jmp stub` directly to
   `jcc stub` when args are already in place;
-- frame expectations (e.g. `rt_apply_tp` tears down
+- frame expectations (e.g. [`rt_apply_tp`](../src/xa_air_rt_w1_sys.aln#L292) tears down
   the caller's frame; catch records save `rbp/rsp`);
 - call-outs into AIR code (closure calls, pool workers,
   JIT entry): root registers must hold GC-safe words at
@@ -1007,28 +1007,28 @@ relaxed, but with no tearing of aligned words).
   2. mailbox push CAS → release; drain xchg → acquire
   3. pool job generation/descriptor reads → `load.acq`
   4. double-checked init (pool init,
-     `rt_multicore_active`, `rt_const_frozen`) → acq/rel
+     [`rt_multicore_active`](../src/xa_be_a64.aln#L11529), [`rt_const_frozen`](../src/xa_be_a64.aln#L11521)) → acq/rel
   5. future/result publish before counter bump or futex
      wake → release; joiner → acquire
   6. refcount decrement → acq_rel before free
   7. `lock` ops used as full fences near futex
      wait/wake → RMW + `fence.sc`
-  8. symbol interning: `rt_int_new` inserts under
-     `rt_sym_lock` while `rt_int_fast_walk` reads
+  8. symbol interning: [`rt_int_new`](../src/xa_rt_gc_io.aln#L2059) inserts under
+     [`rt_sym_lock`](../src/xa_be_a64.aln#L11525) while [`rt_int_fast_walk`](../src/xa_rt_gc_io.aln#L2348) reads
      lock-free → `store.rel` publish and `load.acq`
      (`ldar`) reads (never `load.vol`, which does not
      guarantee optimizer dependency preservation)
-  9. perm-heap objects (`rt_perm_alloc`,
-     `rt_freeze_val` for `spawn`) published to other
+  9. perm-heap objects ([`rt_perm_alloc`](../src/xa_air_rt_w2_par.aln#L256),
+     [`rt_freeze_val`](../src/xa_rt_gc_io.aln#L1760) for [`spawn`](api-reference.md#os-thread-actors--distributed-tcp-nodes)) published to other
      threads → release/acquire
   10. JIT code handed to another thread: the consumer
       runs `isb` (or `membarrier` SYNC_CORE) before
       executing it
   11. error/sandbox lock release
-      (`xa-rt-emit-sb-unlock-locks-onto`) unlocks
-      `rt_perm_lock`, `rt_sym_lock` and both pool locks
+      ([`xa-rt-emit-sb-unlock-locks-onto`](../src/xa_rt_gc_io.aln#L10466)) unlocks
+      [`rt_perm_lock`](../src/xa_be_a64.aln#L11522), [`rt_sym_lock`](../src/xa_be_a64.aln#L11525) and both pool locks
       (`+40`, `+2176`) with plain stores → `store.rel`;
-      also audit `rt_pool_enter_steal` scratch-heap
+      also audit [`rt_pool_enter_steal`](../src/xa_rt_actors.aln#L6331) scratch-heap
       publication (`[pool+56]`) during M4
 - JIT on A64: after writing code, `dc cvau` / `dsb ish` /
   `ic ivau` / `dsb ish` / `isb` over the range (line
@@ -1054,26 +1054,26 @@ AIR-L:
 - `(syscall)` becomes `(sys NAME args...)` (§9.1).
 - `raw` x86 ops are allowed only inside
   `(impl x86-64 ...)`.
-- The collector itself (`rt_gc`, copy/scan loops) runs
+- The collector itself ([`rt_gc`](../src/xa_rt_gc_io.aln#L914), copy/scan loops) runs
   with no `val` locals (raw `ptr`/`i64` only) in an
   N=0 frame, as today.
 - **Pre-lowered artifacts (`make lowered` & `make air-m4b-templates`).**
   The legacy x86-64 runtime ships pre-lowered tables (`make lowered`,
-  verified against live lowering by `tests/run_alien_s_selftest.aln`).
-  On the portable x86-64 `air-m4b` backend, `src/xa_air_rt_x64_tmpl.aln`
+  verified against live lowering by [`tests/run_alien_s_selftest.aln`](../tests/run_alien_s_selftest.aln)).
+  On the portable x86-64 `air-m4b` backend, [`src/xa_air_rt_x64_tmpl.aln`](../src/xa_air_rt_x64_tmpl.aln)
   (`make air-m4b-templates`, checked by `make air-m4b-templates-check`)
   ships 100% (`835/835`) preassembled x86-64 templates covering every
   portable runtime routine (including [Typed Alien-S](ALIEN-S.md) leaves
   and `-O2` GC-slot variants), so normal `air-m4b` compiles and cold C-VM
   bootstraps do not re-lower the runtime. Per-target AArch64 pre-lowered
   tables remain a future optimization.
-- **Oracle rule change.** AGENTS.md currently requires
+- **Oracle rule change.** [AGENTS.md](../AGENTS.md) currently requires
   byte-identical Alien-S ports. After register
   allocation that is impossible, so before M4 the rule
   becomes: the old hand-written list stays as the
   oracle, the port must match it behaviourally on the
   runtime self-tests and differential suite, and a
-  mutant must be caught. The AGENTS.md edit is part of
+  mutant must be caught. The [AGENTS.md](../AGENTS.md) edit is part of
   M4.
 
 ### 9.1 System interface (a porting task)
@@ -1115,10 +1115,10 @@ exists on x86-64:
 | BCE (IPA, seeded) | H: range facts |
 | `$u` entries, param guards | H: `call.u` |
 | f64 unboxing, `$f64` ABI | H: rep selection |
-| FBIP `rt_fbip_*` | H: reuse ops (§4.2) |
+| FBIP [`rt_fbip_*`](../src/xa_air_rt_w1_data.aln#L2815) | H: reuse ops (§4.2) |
 | exact MV, MV leaf finish | H: static arity |
-| dense case jump tables | H→L: `switch` / balanced BST (`xa-air-l-emit-case-plan`) |
-| symbol PHF / by-length | H→L: portable PHF `switch` + `h.eq` slot check (`xa-air-l-symcase-emit`) |
+| dense case jump tables | H→L: `switch` / balanced BST ([`xa-air-l-emit-case-plan`](../src/xa_air_lower.aln#L4314)) |
+| symbol PHF / by-length | H→L: portable PHF `switch` + `h.eq` slot check ([`xa-air-l-symcase-emit`](../src/xa_air_lower.aln#L4086)) |
 | inline HAMT root probe | H→L: `h.map.get` |
 | magic div/mod + floor fixup | L: strength red. |
 | self-TCO, param peel | H: loop + par-copy |
@@ -1136,8 +1136,8 @@ exists on x86-64:
 | 4-chunk parallel codegen | kept (§2) |
 | `--trace` / `--profile` | H: instrumentation |
 
-- **Portable O(1) `case` dispatch** (`src/xa_air_lower.aln`,
-  `xa-air-l-emit-case-plan`): lowers `case` portably for
+- **Portable O(1) `case` dispatch** ([`src/xa_air_lower.aln`](../src/xa_air_lower.aln),
+  [`xa-air-l-emit-case-plan`](../src/xa_air_lower.aln#L4314)): lowers `case` portably for
   both x86-64 and AArch64 by tag-partitioning the
   scrutinee into (1) O(1) multiplicative perfect-hash
   symbol dispatch (name length + 0–3 sampled ASCII bytes,
@@ -1146,7 +1146,7 @@ exists on x86-64:
   slot verification, with non-PHF symbols falling through
   to a short chain), (2) unboxed fixnum dispatch via
   dense `switch` jump tables or O(log n) balanced binary
-  search trees (`xa-air-l-case-fx-emit-bst`), and (3) a
+  search trees ([`xa-air-l-case-fx-emit-bst`](../src/xa_air_lower.aln#L4193)), and (3) a
   linear fallback chain for remaining keys. On x86-64,
   `switch` indices proven masked into `[0, span)` by a
   preceding `l.and` that clears the result type's sign
@@ -1185,14 +1185,14 @@ exists on x86-64:
 - **x86-64** reuses most of its tail. The 139-op
   instruction list becomes x64 MIR (with vregs until
   allocation), and the branch relaxation, ELF, streaming,
-  GAS and JIT emitters and the `xa_ir_verify` encoder
+  GAS and JIT emitters and the [`xa_ir_verify`](../tools/xa_ir_verify.aln) encoder
   cross-check carry over.
 - **aarch64** reuses the `arm64` branch's assembler
   (`xa-a64-layout`, `xa-a64-encode`), far-branch widening
   (`adrp`+`add`, inverted `b.cond`+`b`), ELF header
-  (`EM_AARCH64`), the `stage0_vm.c --emit-elf` bridge, and
+  (`EM_AARCH64`), the [`stage0_vm.c`](../bootstrap/stage0_vm.c) `--emit-elf` bridge, and
   its 109 tests as a conformance suite.
-- **XAO linker (`tools/xa_xao_linker.aln`):** object
+- **XAO linker ([`tools/xa_xao_linker.aln`](../tools/xa_xao_linker.aln)):** object
   magic/header upgraded to arch-tagged `XAO7` (with `BTBL` backtrace
   tables, plus `XSG8`/`XIF1`/`XPL2` caches), typed relocation records
   for A64 split-instruction `ADRP`+`ADD_LO12` and `CALL26`/`JUMP26`/`ABS64`,
@@ -1233,12 +1233,12 @@ Isel rules are data (producing MIR + constraints), e.g.:
   scrubbing (§6.1), flag-liveness preservation and
   reserved-temp discipline (§7.3), pinned registers never
   written, valid `N` for every linked frame. The x86 part
-  is today's `xa_ir_verify` dataflow, rebased onto MIR.
-- **AIR interpreter** (`tools/xa_air_eval.aln`) runs
+  is today's [`xa_ir_verify`](../tools/xa_ir_verify.aln) dataflow, rebased onto MIR.
+- **AIR interpreter** ([`tools/xa_air_eval.aln`](../tools/xa_air_eval.aln)) runs
   **both AIR-H and AIR-L**. Differential runs:
   interpreter on AIR-H (independent of H→L lowering) vs
   x86 vs aarch64 (`qemu-aarch64`), plus old backend vs
-  new during migration. `xa_fuzz` feeds all of them. A
+  new during migration. [`xa_fuzz`](../tools/xa_fuzz.aln) feeds all of them. A
   checking mode asserts the dynamically checkable facts
   (§4.2 table); `unique`/`young`/`noescape`/`immutable`
   are verified statically only.
@@ -1260,23 +1260,23 @@ check`, the Stage-2 == Stage-3 fixed point, and Lean.
 | M0 | spec, data structs, printer, verifier | Done |
 | M1 | interpreter, AST→AIR-H, RA + Stage-0 bench | Done |
 | M2 | x64 backend from AIR (`--backend air`) | Done (`make air-m2-selftest`) |
-| M3 | full language on AIR, perf parity | Done (`make air-m3-selftest`, `bench/air_perf_gate.aln`) |
+| M3 | full language on AIR, perf parity | Done (`make air-m3-selftest`, [`bench/air_perf_gate.aln`](../bench/air_perf_gate.aln)) |
 | M4a | minimal portable runtime (core + GC) | Done (`make air-m4a-selftest`) |
 | M5a | aarch64 backend kit + 109 `arm64` tests + 128-bit NEON SIMD | Done (`make air-m5a-selftest`) |
 | M4b | full runtime in Alien-S v2 (actors/I/O/num/SIMD/100% x64 templates) | Done (`make air-m4b-selftest`, `make air-m4b-templates-check`) |
 | M5b | full suite + `XAO7` + JIT on aarch64 | Done (`make air-m5b-selftest`, `make air-m4b-jit-selftest`) |
-| M6 | legacy-free self-host, flip default, retire old backend | In progress: legacy-free `air-m4b` Stage-2 == Stage-3 (`make air-m6-selfhost`), cold `stage0_vm.c --bootstrap-entry`, x86-64 AIR JIT, portable features (`make air-m6-selftest`), x64 AIR `XAO7`, and zero legacy call-graph edges (`make legacy-callgraph-check`) landed; Phase C tool retargeting, default flip, and legacy deletion remain |
+| M6 | legacy-free self-host, flip default, retire old backend | In progress: legacy-free `air-m4b` Stage-2 == Stage-3 (`make air-m6-selfhost`), cold [`stage0_vm.c`](../bootstrap/stage0_vm.c) `--bootstrap-entry`, x86-64 AIR JIT, portable features (`make air-m6-selftest`), x64 AIR `XAO7`, and zero legacy call-graph edges (`make legacy-callgraph-check`) landed; Phase C tool retargeting, default flip, and legacy deletion remain |
 
 - **M0–M1** change no shipped output. M1 includes the
   measured compile-time prototype (§3.2) **including cold
-  bootstrap time and memory under `stage0_vm.c`**
-  (`S0_MAX_DEPTH` / copying `vec-set`).
+  bootstrap time and memory under [`stage0_vm.c`](../bootstrap/stage0_vm.c)**
+  (`S0_MAX_DEPTH` / copying [`vec-set`](api-reference.md#flat-vectors--vec)).
 - **M2–M3:** the old backend is the oracle, and AIR code
   talks to the hand-written runtime through §7.4
   descriptors. Gates: suite matches on both backends;
-  `bench/` ≤5% slower per benchmark (or justified);
+  [`bench/`](../bench/) ≤5% slower per benchmark (or justified);
   self-compile ≤1.5× today, measured with parallel
-  codegen and also on `xa-jit-compile-sandbox` (with
+  codegen and also on [`xa-jit-compile-sandbox`](../src/xa_comp_mod.aln#L3604) (with
   hostile worst-case DoS inputs); the fixed point holds
   with AIR compiling itself.
 
@@ -1290,27 +1290,27 @@ uses the full portable x86-64 runtime instead.
   strings, vecs, symbols, GC), then harvest the `arm64`
   branch's assembler/ELF/tests and run all 109 `arm64`
   tests on AIR-A64 under `qemu-aarch64` (installed by
-  `scripts/setup-deps.sh`, optional and `[SKIP]`ped when
+  [`scripts/setup-deps.sh`](../scripts/setup-deps.sh), optional and `[SKIP]`ped when
   absent). This proves the AIR→A64 pipeline end-to-end
   early.
 - **M4b → M5b:** port the remaining runtime (actors,
   TCP, seccomp, bignums, floats/SIMD, I/O) with the TSO
   list (§8) and syscall table (§9.1); keep hot routines
   as `(impl x86-64 ...)` / `(impl aarch64 ...)` bodies
-  (preassembled for x86-64 `air-m4b` in `src/xa_air_rt_x64_tmpl.aln`, §2); extend
-  `xa_xao_linker.aln` (`XAO7`/`XSG8`) and run the full test suite on A64.
-- **M6:** retarget remaining Phase C tool entrypoints (`tests/legacy_callgraph_check.aln`), flip default to `air-m4b`, and delete the direct x86 emission paths.
+  (preassembled for x86-64 `air-m4b` in [`src/xa_air_rt_x64_tmpl.aln`](../src/xa_air_rt_x64_tmpl.aln), §2); extend
+  [`xa_xao_linker.aln`](../tools/xa_xao_linker.aln) (`XAO7`/`XSG8`) and run the full test suite on A64.
+- **M6:** retarget remaining Phase C tool entrypoints ([`tests/legacy_callgraph_check.aln`](../tests/legacy_callgraph_check.aln)), flip default to `air-m4b`, and delete the direct x86 emission paths.
 
 Shipped AIR/runtime/backend compiler modules (23 total modules in
-`Makefile` `COMPILER_MODULES`, all Stage-0, every function `xa-`
-prefixed, cold-bootstrappable via `stage0_vm.c`):
-`xa_air.aln` (data, printer, verifier),
-`xa_air_lower.aln` (AST→H, H→L),
-`xa_air_rt.aln` + `xa_air_rt_w1_{num,data,sys}.aln` +
-`xa_air_rt_w2_{sb,par}.aln` + `xa_air_rt_x64_tmpl.aln` (portable runtime & 100% x64 templates),
-`xa_air_opt.aln`,
-`xa_air_ra.aln` (liveness, linear scan, frames),
-`xa_be_x64.aln`, `xa_be_a64.aln`.
+[`Makefile`](../Makefile) `COMPILER_MODULES`, all Stage-0, every function `xa-`
+prefixed, cold-bootstrappable via [`stage0_vm.c`](../bootstrap/stage0_vm.c)):
+[`xa_air.aln`](../src/xa_air.aln) (data, printer, verifier),
+[`xa_air_lower.aln`](../src/xa_air_lower.aln) (AST→H, H→L),
+[`xa_air_rt.aln`](../src/xa_air_rt.aln) + [`xa_air_rt_w1_num.aln`](../src/xa_air_rt_w1_num.aln), [`xa_air_rt_w1_data.aln`](../src/xa_air_rt_w1_data.aln), [`xa_air_rt_w1_sys.aln`](../src/xa_air_rt_w1_sys.aln) +
+[`xa_air_rt_w2_sb.aln`](../src/xa_air_rt_w2_sb.aln), [`xa_air_rt_w2_par.aln`](../src/xa_air_rt_w2_par.aln) + [`xa_air_rt_x64_tmpl.aln`](../src/xa_air_rt_x64_tmpl.aln) (portable runtime & 100% x64 templates),
+[`xa_air_opt.aln`](../src/xa_air_opt.aln),
+[`xa_air_ra.aln`](../src/xa_air_ra.aln) (liveness, linear scan, frames),
+[`xa_be_x64.aln`](../src/xa_be_x64.aln), [`xa_be_a64.aln`](../src/xa_be_a64.aln).
 
 ---
 
@@ -1334,7 +1334,7 @@ prefixed, cold-bootstrappable via `stage0_vm.c`):
   whether cross-module `noalloc`/`total`/`$u`/`$f64`
   summaries should be exported in `XIF`/`XAO` or left
   conservative. (Decided in v0.4: A64 TC uses pinned
-  `x28` + `TPIDR_EL0` mirror; `recv-match` is rewritten
+  `x28` + `TPIDR_EL0` mirror; [`recv-match`](api-reference.md#os-thread-actors--distributed-tcp-nodes) is rewritten
   as a tail-recursive loop before AIR.)
 
 ---
@@ -1367,7 +1367,7 @@ prefixed, cold-bootstrappable via `stage0_vm.c`):
 ## Appendix B: Thread context slots
 
 x86 offsets stay as they are (layout comment in
-`src/xa_rt_gc_io.aln` near the TLS init). Selected:
+[`src/xa_rt_gc_io.aln`](../src/xa_rt_gc_io.aln) near the TLS init). Selected:
 
 | Slot | x86 off |
 |---|---|
@@ -1430,10 +1430,10 @@ CRITICAL/HIGH/MEDIUM finding is resolved above:
 - A64 TC offsets, thread stub, d8–d15, `bl` reach →
   §6.5, §7.3, §7.5
 
-Rejected: "tag 0 is not GC-safe in `rt_gc_copy`". The
+Rejected: "tag 0 is not GC-safe in [`rt_gc_copy`](../src/xa_rt_gc_io.aln#L855)". The
 routine starts with `test rdi,7; je rt_gcc_ret`, so
-fixnums are skipped (`src/xa_rt_gc_io.aln`,
-`xa-rt-emit-gc-copy-onto`).
+fixnums are skipped ([`src/xa_rt_gc_io.aln`](../src/xa_rt_gc_io.aln),
+[`xa-rt-emit-gc-copy-onto`](../src/xa_rt_gc_io.aln#L853)).
 
 Round 3 (re-review of v0.2), all resolved in v0.3:
 
@@ -1441,7 +1441,7 @@ Round 3 (re-review of v0.2), all resolved in v0.3:
 - no tail calls inside arena regions → §7.1, §12
 - arena exit kills region values; no load crosses it
   → §6.1
-- `return-val` is an abnormal-edge source; handler edge
+- [`return-val`](language-guide.md#conditionals-branching--non-local-return-catch-return) is an abnormal-edge source; handler edge
   is a `move`+`hp` safepoint → §3.3, §5.6
 - `young` bound is static `YOUNG_MAX`; coalescing
   respects it → §4.2
@@ -1470,24 +1470,24 @@ Round 4 (independent review of v0.3), resolved in v0.4:
 - A64 tagged field offsets use `ldur`/`stur` (`-256..255`)
   + untag fallback + `add; ldr` for indexed loads → §4,
   §11
-- dynamic cross-function `catch-return` + MV forwarding +
-  A64 `xa-try` unwind saving `rawsave`/`fpsave` → §3.3,
+- dynamic cross-function [`catch-return`](language-guide.md#conditionals-branching--non-local-return-catch-return) + MV forwarding +
+  A64 [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) unwind saving `rawsave`/`fpsave` → §3.3,
   §5.6
-- pre-fuel DoS bounds in `xa-jit-compile-sandbox` → §5.6,
+- pre-fuel DoS bounds in [`xa-jit-compile-sandbox`](../src/xa_comp_mod.aln#L3604) → §5.6,
   §7.3, §13
 - `l.alloc.fill` rooting of `v`, coalescing barrier at
   `trap`, `nursery-size >= 65536` assertion → §4.2, §5.5,
   §6.3
-- `rt_sb_unlock_locks` `store.rel` in TSO list; `load.acq`
+- [`rt_sb_unlock_locks`](../src/xa_air_rt_w2_sb.aln#L172) `store.rel` in TSO list; `load.acq`
   (not `load.vol`) for symbol walks → §8
 - `l.load.imm` barrier on all consuming ops (no alias
   analysis needed); split frame-live safepoint vs total
   callee effects; frameless `$f64` stack trap → §4.2,
   §5.4, §6.1
 - M4a→M5a early ARM64 validation milestone; variadic
-  closures/`apply` + `MV_REG_COUNT`; `--trace`/`--profile`
+  closures/[`apply`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) + `MV_REG_COUNT`; `--trace`/`--profile`
   H-level pass; drop `jcc` entry kind; `h.div`/`h.fx.div`/
-  `l.sdiv` and `rt_b_int` `INT64_MIN` sentinel → §2,
+  `l.sdiv` and [`rt_b_int`](../src/xa_air_rt_w1_num.aln#L1325) `INT64_MIN` sentinel → §2,
   §5.3, §7.1, §7.4, §10, §13
-- resolved §14 open questions (`x28` pinned, `recv-match`
+- resolved §14 open questions (`x28` pinned, [`recv-match`](api-reference.md#os-thread-actors--distributed-tcp-nodes)
   tail-recursive loop) → §1, §3.3, §6.5, §14
