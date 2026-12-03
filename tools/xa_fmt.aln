@@ -281,12 +281,14 @@
     (t (xaf-bar-name-loop raw (fx+ i 1) n (cons (sub raw i (fx+ i 1)) acc)))))
 
 ;; Matching key of a symbol token. A plain atom is its lower-cased text; |name| is the SAME symbol as the plain atom `name`
-;; (so it keys like it), except that names the reader would not read back as a symbol (nil, t, numbers, `.`, the empty
-;; name) get a "|" prefix so no plain atom can ever alias them.
+;; (so it keys like it, including |t| / |T| -> "t"), except that names the reader would not read back as a symbol (nil,
+;; numbers, `.`, the empty name) or names already starting with "|" get a "|" prefix so the map is bijective and no plain
+;; atom or distinct bar symbol can ever alias another.
 (def xaf-bar-low (raw)
   (let* ((name (xaf-bar-name-loop raw 1 (len raw) nil))
          (low (string-downcase name)))
-    (if (or (equal low "nil") (equal low "t") (equal name ".") (fx= (len name) 0) (xaf-atom-is-num-p name))
+    (if (or (equal low "nil") (equal name ".") (fx= (len name) 0)
+            (fx= (at low 0) 124) (xaf-atom-is-num-p name))
       (cat "|" low)
       low)))
 
@@ -802,36 +804,31 @@
 (def xaf-mentions-any (nd tmap)
   (if (fx= (len tmap) 0) nil (xaf-mentions-any-loop (list (cons nd 0)) tmap)))
 
-;; t if nd contains (outside quotes) a call whose head is a user/opaque macro.
+;; t if nd contains (at quasiquote depth 0, outside quotes) a call whose head is a user/opaque macro.
 ;; Such calls may expand to arbitrary symbols, so textual capture checks are unsound.
 (def xaf-has-user-mac-call-loop (stk bound)
   (if (null stk)
     nil
-    (let* ((nd (car stk))
+    (let* ((ent (car stk))
+           (nd (car ent))
+           (qq (cdr ent))
            (rem (cdr stk))
            (k (at nd 0)))
       (cond
-        ((eq k 'quote)
-         (if (equal (at nd 1) "'")
-           (xaf-has-user-mac-call-loop rem bound)
-           (xaf-has-user-mac-call-loop (cons (xaf-item-node (at nd 2)) rem) bound)))
-        ((eq k 'vec)
-         (xaf-has-user-mac-call-loop (xaf-push-item-nodes (at nd 1) rem) bound))
-        ((eq k 'dot)
-         (xaf-has-user-mac-call-loop
-           (cons (xaf-item-node (at nd 2)) (xaf-push-item-nodes (at nd 1) rem)) bound))
-        ((eq k 'list)
+        ((and (eq k 'list) (fx= qq 0))
          (let* ((items (at nd 1))
                 (hn (if (pairp items) (xaf-sym-low (xaf-item-node (car items))) nil)))
            (cond
              ((equal hn "quote") (xaf-has-user-mac-call-loop rem bound))
              ((xaf-is-user-mac-p hn bound) t)
-             (t (xaf-has-user-mac-call-loop (xaf-push-item-nodes items rem) bound)))))
+             (t (xaf-has-user-mac-call-loop (xaf-mentions-push-children nd qq rem) bound)))))
+        ((or (eq k 'quote) (eq k 'vec) (eq k 'dot) (eq k 'list))
+         (xaf-has-user-mac-call-loop (xaf-mentions-push-children nd qq rem) bound))
         (t (xaf-has-user-mac-call-loop rem bound))))))
 
 ;; Check whether an expression contains an unquoted user/opaque macro call whose expansion could capture variables.
 (def xaf-has-user-mac-call-p (nd bound)
-  (xaf-has-user-mac-call-loop (list nd) bound))
+  (xaf-has-user-mac-call-loop (list (cons nd 0)) bound))
 
 ;; t if nd contains (anywhere, including inside quotes) a compiler-internal __xa*/__xam* symbol.
 (def xaf-has-internal-sym-loop (stk)
@@ -965,21 +962,22 @@
     (t nil)))
 
 ;; Walk parallel `let` bindings checking that no RHS mentions an earlier binder in the same header.
-(def xaf-par-let-seq-safe-loop (bitems seen)
+(def xaf-par-let-seq-safe-loop (bitems seen bound)
   (if (null bitems)
     t
     (let* ((bnd (xaf-item-node (car bitems)))
            (nm (xaf-bnd-lhs-sym bnd))
            (rhs (xaf-item-node (xaf-bnd-rhs-item bnd))))
-      (if (xaf-mentions-any rhs seen)
+      (if (or (xaf-mentions-any rhs seen)
+              (and (fx> (map-len seen) 0) (xaf-has-user-mac-call-p rhs bound)))
         nil
-        (xaf-par-let-seq-safe-loop (cdr bitems) (if (null nm) seen (put seen nm t)))))))
+        (xaf-par-let-seq-safe-loop (cdr bitems) (if (null nm) seen (put seen nm t)) bound)))))
 
 ;; Decide whether a parallel `let` can be safely converted to sequential `let*` without changing scoping.
-(def xaf-par-let-seq-safe-p (bitems)
+(def xaf-par-let-seq-safe-p (bitems bound)
   (if (or (null bitems) (null (cdr bitems)))
     t
-    (xaf-par-let-seq-safe-loop bitems (map))))
+    (xaf-par-let-seq-safe-loop bitems (map) bound)))
 
 ;; Distinguish effect capability markers (`!io`, `!fs`, etc.) from linear/unique `!Type` annotations.
 (def xaf-cap-sym-p (s)
@@ -1368,7 +1366,7 @@
 
 ;; Transform A: Flatten nested (let ...) / (let* ...) into a single (let* ...)
 ;; Preserves every comment in exact source order!
-(def xaf-flatten-let-loop (cur-nd acc-bnds acc-trail any-merged)
+(def xaf-flatten-let-loop (cur-nd acc-bnds acc-trail any-merged bound)
   (let* ((items (at cur-nd 1))
          (hd-it (car items))
          (hn (xaf-sym-low (xaf-item-node hd-it)))
@@ -1382,7 +1380,7 @@
       (values nil cur-nd)
       (let* ((bitems (at bnds-nd 1))
              (is-let (equal hn "let"))
-             (seq-ok (if is-let (xaf-par-let-seq-safe-p bitems) t)))
+             (seq-ok (if is-let (xaf-par-let-seq-safe-p bitems bound) t)))
         (if (and (null any-merged) (not seq-ok))
           (values nil cur-nd)
           (let* ((pre-bnds (xaf-append (xaf-item-extra-cmts hd-it)
@@ -1408,7 +1406,7 @@
                          (let ((ib (xaf-item-node (cadr (at b0-nd 1)))))
                            (and (eq (at ib 0) 'list)
                                 (xaf-all-bnds-valid-p (at ib 1))
-                                (or (equal b0-hn "let*") (xaf-par-let-seq-safe-p (at ib 1))))))
+                                (or (equal b0-hn "let*") (xaf-par-let-seq-safe-p (at ib 1) bound)))))
                     ;; Merge inner let/let* into nacc, keeping all comments in exact source order!
                     (let* ((b0-lead (xaf-append after-bnds (xaf-strip-blank-triv (xaf-item-triv b0-it) nil)))
                            (b0-eol (if (fx> (len (xaf-item-eol b0-it)) 0)
@@ -1417,7 +1415,7 @@
                            (iitems (at b0-nd 1))
                            (ihd-it (xaf-prepend-triv-to-item b0-lead (car iitems)))
                            (next-nd (xaf-mk-list-node (cons ihd-it (cdr iitems)) (at b0-nd 2))))
-                      (xaf-flatten-let-loop next-nd nacc (xaf-append b0-eol ntrail) t)))
+                      (xaf-flatten-let-loop next-nd nacc (xaf-append b0-eol ntrail) t bound)))
                    (any-merged
                     (let ((body2 (if (null after-bnds)
                                    body
@@ -1590,6 +1588,8 @@
       (cond
         ((fx= n 0) nil)
         ((equal low "nil") nil)
+        ((equal low "|nil") nil)
+        ((equal low "|") nil)
         ((equal low "t") nil)
         ((fx= (at low 0) 58) nil)
         ((fx= (at low 0) 33) nil)
@@ -3400,7 +3400,7 @@
           ;; BEFORE recursing into bindings/body (avoids deep recursion!).
           (bind (flat-chg fnd)
             (if (and (at flags 0) (not (has bound "let*")) (or (equal hn "let") (equal hn "let*")))
-              (xaf-flatten-let-loop nd nil nil nil)
+              (xaf-flatten-let-loop nd nil nil nil bound)
               (values nil nd))
             (let* ((fitems (at fnd 1))
                    (fhn (xaf-sym-low (xaf-item-node (car fitems))))
@@ -3423,7 +3423,7 @@
                     ;; Re-check if body turned into a let/let* after inner transform
                     (bind (flat2 fnd2)
                       (if (and (at flags 0) (not (has bound "let*")) (or (equal fhn "let") (equal fhn "let*")))
-                        (xaf-flatten-let-loop cur nil nil nil)
+                        (xaf-flatten-let-loop cur nil nil nil bound)
                         (values nil cur))
                       (let* ((any2 (or any1 flat2))
                              (c2items (at fnd2 1))
@@ -6388,7 +6388,41 @@
           (bind (ok2 _o2 t2) (xaf-discover-sources (list (cons "bar.aln" s-bar)) dcfg-low)
             (if (and ok1 ok2 (null t1) (null t2))
               (progn (print "  [PASS] audit-r4-h1-upper-bar-internal-sym-discover-blocked") t)
-              (progn (print "[FAIL] audit-r4-h1-upper-bar-internal-sym-discover-blocked") nil))))))))
+              (progn (print "[FAIL] audit-r4-h1-upper-bar-internal-sym-discover-blocked") nil)))))
+      ;; R4-4: |t| / |T| is symbol t; must block cond-flattening & macro-folding, and |nil| / || must not fold as binders
+      (let ((all-def (vec t t t t nil nil)))
+        (xaf-all-pass
+          (xaf-st-unchanged "audit-r4-4-cond-bar-t-let-blocked"
+            "(def f (a b)\n  (let ((|t| nil))\n    (if a 1 (if b 2 3))))\n"
+            all-def)
+          (xaf-st-unchanged "audit-r4-4-cond-bar-T-param-blocked"
+            "(def f (|T| a b)\n  (if a 1 (if b 2 3)))\n"
+            all-def)
+          (xaf-st-unchanged "audit-r4-4-cond-bar-t-test-blocked"
+            "(def f (a b)\n  (if |t| 1 (if b 2 3)))\n"
+            all-def)
+          (xaf-st-unchanged "audit-r4-4-fold-iflet-bar-t-blocked"
+            "(import macros)\n(def f (x)\n  (let ((|t| x))\n    (if |t| (+ |t| 1) 99)))\n"
+            all-fold)
+          (xaf-st-unchanged "audit-r4-4-fold-iflet-bar-nil-empty-blocked"
+            "(import macros)\n(def f (x)\n  (list\n    (let ((|nil| x)) (if |nil| (+ |nil| 1) 99))\n    (let ((|| x)) (if || (+ || 1) 99))))\n"
+            all-fold)
+          ;; Rev-H4: bar-escaped symbols starting with '|' must NOT collide with |12|/|nil|/|.|/||
+          (xaf-st-case "audit-rev-h4-bar-pipe-bijective-let"
+            "(def f (x)\n  (let ((|\\|12| x) (|12| 99))\n    (let ((z (+ |\\|12| |12|)))\n      z)))\n"
+            "(def f (x)\n  (let* ((|\\|12| x)\n         (|12| 99)\n         (z (+ |\\|12| |12|)))\n    z))\n"
+            all-def)
+          (xaf-st-case "audit-rev-h4-fold-bar-pipe-nil-valid-binder"
+            "(import macros)\n(def f (x)\n  (let ((|\\|nil| x))\n    (if |\\|nil| (+ |\\|nil| 1) 99)))\n"
+            "(import macros)\n(def f (x)\n  (if-let (|\\|nil| x)\n    (+ |\\|nil| 1)\n    99))\n"
+            all-fold)
+          ;; Sol-4: parallel let whose later initializer calls an opaque macro must NOT flatten to let*
+          (xaf-st-unchanged "audit-sol-4-par-let-inner-macro-not-letstar"
+            "(defmacro get-x () `x)\n(def main ()\n  (let ((x 10))\n    (let ((x 20) (y (get-x)))\n      (list x y))))\n"
+            all-def)
+          (xaf-st-unchanged "audit-sol-4-par-let-outer-macro-not-letstar"
+            "(defmacro get-x () `x)\n(def main (x)\n  (let ((x 20) (y (get-x)))\n    (let ((z 30))\n      (list x y z))))\n"
+            all-def))))))
 
 ;; Regression: the in-place writer must refuse hard-linked and read-only files and leave them untouched.
 (def xaf-st-atomic-guards () (!io !fs !exec)
@@ -6562,8 +6596,10 @@
                              (not (xaf-atom-is-num-p "1abc")) (not (xaf-atom-is-num-p "-")) (not (xaf-atom-is-num-p "1e"))
                              (not (xaf-atom-is-num-p "1.2.3")) (not (xaf-atom-is-num-p "0x1f")) (not (xaf-atom-is-num-p "1e+")))))
                 (progn (print (cat (if ok "  [PASS] " "[FAIL] ") "number-grammar-matches-reader")) ok))
-             (let ((ok (and (equal (xaf-bar-low "|X|") "x") (equal (xaf-bar-low "|nil|") "|nil") (equal (xaf-bar-low "|T|") "|t")
+             (let ((ok (and (equal (xaf-bar-low "|X|") "x") (equal (xaf-bar-low "|nil|") "|nil") (equal (xaf-bar-low "|T|") "t")
                              (equal (xaf-bar-low "|12|") "|12") (equal (xaf-bar-low "||") "|") (equal (xaf-bar-low "|.|") "|.")
+                             (equal (xaf-bar-low "|\\|12|") "||12") (equal (xaf-bar-low "|\\|nil|") "||nil")
+                             (equal (xaf-bar-low "|\\|.|") "||.") (equal (xaf-bar-low "|\\||") "||")
                              (equal (xaf-bar-low "|a\\|b|") "a|b") (equal (xaf-bar-low "|a\\nb|") "a\nb"))))
                 (progn (print (cat (if ok "  [PASS] " "[FAIL] ") "bar-symbol-keys")) ok))
              (xaf-st-case "no-thread-kw-macro-and-compiler-macros"
@@ -6603,7 +6639,7 @@
              (xaf-run-discover-self-tests)
              (xaf-run-audit-regression-tests))))
     (if ok
-      (progn (print "[PASS] alien-fmt self-test: 113/113 cases passed") 0)
+      (progn (print "[PASS] alien-fmt self-test: 122/122 cases passed") 0)
       (progn (print "[FAIL] alien-fmt self-test failed") (error "alien-fmt self-test failed")))))
 
 ;;; ============================================================================

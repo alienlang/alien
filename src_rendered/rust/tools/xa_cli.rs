@@ -973,7 +973,10 @@ pub fn xac_safe_unlink(path: Val) -> Val {
 /// Print complete CLI usage, mode flags, backend options, and execution flags.
 // !caps: !io
 pub fn xac_print_help() -> Val {
-    print("Alien Pure-by-Default Native Lisp -> x86-64 / ELF64 Compiler CLI (Zero-Python)");
+    print(" .-- --.   Alien -- Agent Language: Immutable, Effect-safe, Native");
+    print("(  \\ /  )  Pure-by-Default Native x86-64 / AArch64 / ELF64 Compiler CLI");
+    print(" \\     /");
+    print("  `- -'");
     print("");
     print("Usage: xa_cli [options]");
     print("");
