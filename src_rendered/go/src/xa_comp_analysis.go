@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1696 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 1702 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -17743,6 +17743,17 @@ func xaGtypEvalVecElems(arg_vals any, dyn any) any {
 	}
 }
 
+// Replaces any unbound unification variables `("uv" ...)` left after constructor argument unification with
+// `nil` (`any`) while preserving phantom bottom `"__err__"` slots (e.g. `None`) and concrete types.
+func xaGtypEraseUnboundUvs(uvs any, subst any, acc any) any {
+	if (uvs == nil) {
+		return reverse(acc)
+	} else {
+		d := xaGtypDeref(alHead(uvs), subst)
+		return xaGtypEraseUnboundUvs(alTail(uvs), subst, alCons(func() any { if (pairp(d) && alEqual(alHead(d), "uv")) { return nil }; return d }(), acc))
+	}
+}
+
 // Infers and checks generic struct or ADT constructor `(vec tag ...)` calls by allocating fresh type
 // variables and unifying fields, or infers untagged vector element types.
 func xaGtypEvalVec(hn any, args_orig any, arg_vals any, state any, dyn any) any {
@@ -17770,7 +17781,8 @@ func xaGtypEvalVec(hn any, args_orig any, arg_vals any, state any, dyn any) any 
 					uvs := xaGtypUvsFromTmap(tps, xaGtypVariantTmap(tps, nth(2, tm), tmap1), nil)
 					exps := xaGtypRawList(nth(2, tm), tmap1, st0, nil)
 					dyn2 := xaGtypChkArgPairs(hn, alTail(arg_vals), exps, state, dyn1)
-					return alCons(xaGtypResolveEval([]any{"g", sname, uvs}, alHead(dyn2), nil), dyn2)
+					euvs := xaGtypEraseUnboundUvs(uvs, alHead(dyn2), nil)
+					return alCons(xaGtypResolveEval([]any{"g", sname, euvs}, alHead(dyn2), nil), dyn2)
 				}
 			}
 		} else {
@@ -17807,7 +17819,8 @@ func xaGtypEvalVec(hn any, args_orig any, arg_vals any, state any, dyn any) any 
 					uvs := xaGtypUvsFromTmap(tps, xaGtypVariantTmap(tps, fields, tmap1), nil)
 					exps := xaGtypRawList(fields, tmap1, st0, nil)
 					dyn2 := xaGtypChkArgPairs(hn, alTail(arg_vals), exps, state, dyn1)
-					return alCons(xaGtypResolveEval([]any{"g", tname, uvs}, alHead(dyn2), nil), dyn2)
+					euvs := xaGtypEraseUnboundUvs(uvs, alHead(dyn2), nil)
+					return alCons(xaGtypResolveEval([]any{"g", tname, euvs}, alHead(dyn2), nil), dyn2)
 				}
 			}
 		}
@@ -18156,34 +18169,64 @@ func xaGtypEvalAppend(arg_vals any, dyn any) any {
 	}
 }
 
+// Tail-recursive explicit-stack helper testing whether every branch of a union/type term is known non-pair/non-list.
+func xaGtypNonPairLoop(stk any) any {
+	if (stk == nil) {
+		return true
+	} else {
+		t0 := alHead(stk)
+		rem := alTail(stk)
+		if ((t0 == nil) || alEqual(t0, "__err__") || alEqual(t0, "pair") || alEqual(t0, "list")) {
+			return nil
+		} else if (pairp(t0) && alEqual(alHead(t0), "uv")) {
+			return nil
+		} else if (pairp(t0) && alEqual(alHead(t0), "h")) {
+			if (alEqual(nth(1, t0), "list") || alEqual(nth(1, t0), "pair")) {
+				return nil
+			} else {
+				return xaGtypNonPairLoop(rem)
+			}
+		} else if (pairp(t0) && alEqual(alHead(t0), "g")) {
+			if (alEqual(nth(1, t0), "list") || alEqual(nth(1, t0), "pair")) {
+				return nil
+			} else {
+				return xaGtypNonPairLoop(rem)
+			}
+		} else if (pairp(t0) && alEqual(alHead(t0), "u")) {
+			return xaGtypNonPairLoop(alCons(nth(1, t0), alCons(nth(2, t0), rem)))
+		} else {
+			return xaGtypNonPairLoop(rem)
+		}
+	}
+}
+
 // Tests whether a dereferenced generic type term is statically known not to be a pair or list.
 func xaGtypNonPairP(t0 any) any {
-	if ((t0 == nil) || alEqual(t0, "__err__") || alEqual(t0, "pair") || alEqual(t0, "list")) {
+	return xaGtypNonPairLoop([]any{t0})
+}
+
+// Tail-recursive explicit-stack helper testing whether any branch of a union/type term is statically non-numeric.
+func xaGtypNonNumLoop(stk any) any {
+	if (stk == nil) {
 		return nil
-	} else if (pairp(t0) && alEqual(alHead(t0), "uv")) {
-		return nil
-	} else if (pairp(t0) && alEqual(alHead(t0), "h")) {
-		return (!(alEqual(nth(1, t0), "list") || alEqual(nth(1, t0), "pair")))
-	} else if (pairp(t0) && alEqual(alHead(t0), "g")) {
-		return (!(alEqual(nth(1, t0), "list") || alEqual(nth(1, t0), "pair")))
-	} else if (pairp(t0) && alEqual(alHead(t0), "u")) {
-		return alAnd(xaGtypNonPairP(nth(1, t0)), func() any { return xaGtypNonPairP(nth(2, t0)) })
 	} else {
-		return true
+		t0 := alHead(stk)
+		rem := alTail(stk)
+		if ((t0 == nil) || alEqual(t0, "__err__") || alEqual(t0, "i64") || alEqual(t0, "f64")) {
+			return xaGtypNonNumLoop(rem)
+		} else if (pairp(t0) && alEqual(alHead(t0), "uv")) {
+			return xaGtypNonNumLoop(rem)
+		} else if (pairp(t0) && alEqual(alHead(t0), "u")) {
+			return xaGtypNonNumLoop(alCons(nth(1, t0), alCons(nth(2, t0), rem)))
+		} else {
+			return true
+		}
 	}
 }
 
 // Tests whether a dereferenced generic type term is statically known to be non-numeric.
 func xaGtypNonNumP(t0 any) any {
-	if ((t0 == nil) || alEqual(t0, "__err__") || alEqual(t0, "i64") || alEqual(t0, "f64")) {
-		return nil
-	} else if (pairp(t0) && alEqual(alHead(t0), "uv")) {
-		return nil
-	} else if (pairp(t0) && alEqual(alHead(t0), "u")) {
-		return alOr(xaGtypNonNumP(nth(1, t0)), func() any { return xaGtypNonNumP(nth(2, t0)) })
-	} else {
-		return true
-	}
+	return xaGtypNonNumLoop([]any{t0})
 }
 
 // Rejects any known non-numeric argument (including rigid `"tp"` vars) to `+`/`-`/`*`/`/`/`<`/`<=`/`>`/`>=`.
@@ -18371,7 +18414,7 @@ func xaGtypEvalBiPoly(hn any, argc any, args_orig any, arg_vals any, state any, 
 			return alCons(nth(0, nth(2, t0)), dyn)
 		} else if (pairp(t0) && alEqual(alHead(t0), "g") && alEqual(nth(1, t0), "list") && alEqual(xaListLen(nth(2, t0)), 1)) {
 			return alCons(nth(0, nth(2, t0)), dyn)
-		} else if (alTruthy(xaGtypNonPairP(t0)) && (!(numberp(alHead(args_orig)) && (xaSbHasP(" ?has_gen", nth(3, state)) == nil) && (xaSbGetVal(nth(0, state), nth(2, state)) == nil) && (xaSbGetVal(alCat(" ?gfn:", nth(0, state)), nth(3, state)) == nil)))) {
+		} else if (alTruthy(xaGtypNonPairP(t0)) && ((!(xaSbHasP(" ?has_gen", nth(3, state)) == nil)) || (!(xaSbGetVal(nth(0, state), nth(2, state)) == nil)) || (!(xaSbGetVal(alCat(" ?gfn:", nth(0, state)), nth(3, state)) == nil)))) {
 			panic(alCat("Type error in ", alCat(nth(0, state), alCat(": argument to car expected pair/list, got ", xaGtypFmtEval(t0, alHead(dyn), nil)))))
 		} else {
 			return alCons(nil, dyn)
@@ -18382,7 +18425,7 @@ func xaGtypEvalBiPoly(hn any, argc any, args_orig any, arg_vals any, state any, 
 			return alCons(nth(1, nth(2, t0)), dyn)
 		} else if (pairp(t0) && alEqual(alHead(t0), "g") && alEqual(nth(1, t0), "list") && alEqual(xaListLen(nth(2, t0)), 1)) {
 			return alCons(t0, dyn)
-		} else if (alTruthy(xaGtypNonPairP(t0)) && (!(numberp(alHead(args_orig)) && (xaSbHasP(" ?has_gen", nth(3, state)) == nil) && (xaSbGetVal(nth(0, state), nth(2, state)) == nil) && (xaSbGetVal(alCat(" ?gfn:", nth(0, state)), nth(3, state)) == nil)))) {
+		} else if (alTruthy(xaGtypNonPairP(t0)) && ((!(xaSbHasP(" ?has_gen", nth(3, state)) == nil)) || (!(xaSbGetVal(nth(0, state), nth(2, state)) == nil)) || (!(xaSbGetVal(alCat(" ?gfn:", nth(0, state)), nth(3, state)) == nil)))) {
 			panic(alCat("Type error in ", alCat(nth(0, state), alCat(": argument to cdr expected pair/list, got ", xaGtypFmtEval(t0, alHead(dyn), nil)))))
 		} else {
 			return alCons(nil, dyn)
@@ -19110,6 +19153,85 @@ func xaGtypApplyCall(hn any, args_orig any, arg_vals any, env any, kstk any, sta
 	return xaGtypCont(alHead(res), env, kstk, state, alTail(res))
 }
 
+// Collects unification variable ids present in a call's instantiated parameter types `iptypes` into an AVL set.
+func xaGtypCollectUvsLoop(stk any, acc any) any {
+	if (stk == nil) {
+		return acc
+	} else {
+		x := alHead(stk)
+		rem := alTail(stk)
+		if (!pairp(x)) {
+			return xaGtypCollectUvsLoop(rem, acc)
+		} else if alEqual(alHead(x), "uv") {
+			return xaGtypCollectUvsLoop(rem, xaAvlPut(alStr(nth(1, x)), true, acc))
+		} else {
+			return xaGtypCollectUvsLoop(alCons(alHead(x), alCons(alTail(x), rem)), acc)
+		}
+	}
+}
+
+// Replaces any unbound UV in `uvset` (introduced by an untyped `nil` call argument) with `nil` (`any`) in a resolved return type.
+func xaGtypEraseUvsetEval(t0 any, uvset any, kstk any) any {
+	if (!pairp(t0)) {
+		return xaGtypEraseUvsetCont(t0, uvset, kstk)
+	} else if alEqual(alHead(t0), "uv") {
+		return xaGtypEraseUvsetCont(func() any { if alTruthy(xaSbHasP(alStr(nth(1, t0)), uvset)) { return nil }; return t0 }(), uvset, kstk)
+	} else if (alEqual(alHead(t0), "g") || alEqual(alHead(t0), "m")) {
+		as := nth(2, t0)
+		if (as == nil) {
+			return xaGtypEraseUvsetCont(t0, uvset, kstk)
+		} else {
+			return xaGtypEraseUvsetEval(alHead(as), uvset, alCons([]any{0, alHead(t0), nth(1, t0), nil, alTail(as)}, kstk))
+		}
+	} else if alEqual(alHead(t0), "fn") {
+		ps := nth(1, t0)
+		rt := nth(2, t0)
+		if (ps == nil) {
+			return xaGtypEraseUvsetEval(rt, uvset, alCons([]any{2, nil}, kstk))
+		} else {
+			return xaGtypEraseUvsetEval(alHead(ps), uvset, alCons([]any{1, nil, alTail(ps), rt}, kstk))
+		}
+	} else if alEqual(alHead(t0), "u") {
+		return xaGtypEraseUvsetEval(nth(1, t0), uvset, alCons([]any{3, nth(2, t0)}, kstk))
+	} else {
+		return xaGtypEraseUvsetCont(t0, uvset, kstk)
+	}
+}
+
+// Continuation dispatcher for `xa-gtyp-erase-uvset-eval`.
+func xaGtypEraseUvsetCont(val any, uvset any, kstk any) any {
+	if (kstk == nil) {
+		return val
+	} else {
+		fr := alHead(kstk)
+		rem := alTail(kstk)
+		kind := alHead(fr)
+		if alEqual(kind, 0) {
+			ndone := alCons(val, nth(3, fr))
+			rest := nth(4, fr)
+			if (rest == nil) {
+				return xaGtypEraseUvsetCont([]any{nth(1, fr), nth(2, fr), reverse(ndone)}, uvset, rem)
+			} else {
+				return xaGtypEraseUvsetEval(alHead(rest), uvset, alCons([]any{0, nth(1, fr), nth(2, fr), ndone, alTail(rest)}, rem))
+			}
+		} else if alEqual(kind, 1) {
+			ndone := alCons(val, nth(1, fr))
+			rest := nth(2, fr)
+			if (rest == nil) {
+				return xaGtypEraseUvsetEval(nth(3, fr), uvset, alCons([]any{2, reverse(ndone)}, rem))
+			} else {
+				return xaGtypEraseUvsetEval(alHead(rest), uvset, alCons([]any{1, ndone, alTail(rest), nth(3, fr)}, rem))
+			}
+		} else if alEqual(kind, 2) {
+			return xaGtypEraseUvsetCont([]any{"fn", nth(1, fr), val}, uvset, rem)
+		} else if alEqual(kind, 3) {
+			return xaGtypEraseUvsetEval(nth(1, fr), uvset, alCons([]any{4, val}, rem))
+		} else {
+			return xaGtypEraseUvsetCont([]any{"u", nth(1, fr), val}, uvset, rem)
+		}
+	}
+}
+
 // Recognizes a generated constructor's tagged vector body before marking absent return parameters.
 func xaGtypCallRetTmap(hn any, rawret any, tmap any, rawps any, funs any, st0 any) any {
 	if (pairp(rawret) && symbolp(alHead(rawret))) {
@@ -19210,7 +19332,9 @@ func xaGtypApplyCallVal(hn any, args_orig any, arg_vals any, env any, state any,
 					if (!(rawret == nil)) {
 						rtmap := xaGtypCallRetTmap(hn, rawret, tmap1, rawps, funs, st0)
 						iret := xaGtypRawEval(rawret, rtmap, st0, nil)
-						return alCons(xaGtypResolveEval(iret, alHead(dyn2), nil), dyn2)
+						r0 := xaGtypResolveEval(iret, alHead(dyn2), nil)
+						uvset := xaGtypCollectUvsLoop(iptypes, nil)
+						return alCons(func() any { if (uvset == nil) { return r0 }; return xaGtypEraseUvsetEval(r0, uvset, nil) }(), dyn2)
 					} else if (!(grhit == nil)) {
 						ufr := xaGtypFreshUvsEval(grhit, tmap1, nil, nil, alTail(dyn2))
 						dyn3 := alCons(alHead(dyn2), nth(2, ufr))

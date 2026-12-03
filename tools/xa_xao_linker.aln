@@ -5102,7 +5102,7 @@
 (def xal-xif-unesc-line ((s str) (a i64) (b i64))
   (if (fx>= a b) nil (xal-xif-unesc-line-loop s a b a nil)))
 
-;; Validate that an unescaped XIF1 'M' payload parses as exactly one __xa_struct_meta or __xa_data_meta form.
+;; Validate that an unescaped XIF1 'M' payload parses as one __xa_struct_meta, __xa_data_meta, or 5-elem __xa_type_meta form.
 (def xal-xif-valid-meta-p ((m str)) -> bool
   (let ((r (try-parse-lisp m)))
     (if (not (eq (at r 0) 'ok))
@@ -5112,9 +5112,17 @@
              (let ((f (car fs)))
                (and (pairp f) (symbolp (car f))
                     (let ((h (string-downcase (str (car f)))))
-                      (or (equal h "__xa_struct_meta") (equal h "__xa_data_meta"))))))))))
+                      (cond
+                        ((or (equal h "__xa_struct_meta") (equal h "__xa_data_meta")) t)
+                        ((equal h "__xa_type_meta")
+                         (and (pairp (cdr f)) (pairp (cdr (cdr f)))
+                              (pairp (cdr (cdr (cdr f)))) (pairp (cdr (cdr (cdr (cdr f)))))
+                              (null (cdr (cdr (cdr (cdr (cdr f))))))
+                              (stringp (nth 1 f)) (fx> (len (nth 1 f)) 0)
+                              (numberp (nth 2 f)) (fx>= (nth 2 f) 0)))
+                        (t nil))))))))))
 
-;; Validate that an unescaped XIF1 'S' stub parses as exactly one def/defun matching the declared signature name.
+;; Validate that an unescaped XIF1 'S' stub parses as one plain or generic def/defun matching the declared signature name.
 (def xal-xif-valid-stub-p ((name str) (stub str)) -> bool
   (let ((r (try-parse-lisp stub)))
     (if (not (eq (at r 0) 'ok))
@@ -5125,8 +5133,14 @@
                (and (pairp f) (symbolp (car f))
                     (let ((h (string-downcase (str (car f)))))
                       (or (equal h "def") (equal h "defun")))
-                    (pairp (cdr f)) (symbolp (nth 1 f)) (pairp (cdr (cdr f)))
-                    (equal (string-downcase (str (nth 1 f))) (string-downcase name)))))))))
+                    (pairp (cdr f)) (pairp (cdr (cdr f)))
+                    (let ((hdr (nth 1 f)))
+                      (cond
+                        ((symbolp hdr)
+                         (equal (string-downcase (str hdr)) (string-downcase name)))
+                        ((and (pairp hdr) (symbolp (car hdr)) (pairp (cdr hdr)))
+                         (equal (string-downcase (str (car hdr))) (string-downcase name)))
+                        (t nil))))))))))
 
 ;;; S line body "name arity stub": returns (vec name arity stub-text) or nil
 (def xal-xif-parse-sig ((body str))

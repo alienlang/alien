@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 736 fns, 0 structs | 123 effectful]
+// [Alien pure view (ts) | 738 fns, 0 structs | 123 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -4189,6 +4189,27 @@ export function xaeOptPts(pts: readonly unknown[]): readonly unknown[] {
   }
 }
 
+/** Extracts lowercase symbol strings from a generic struct/data tparam list without raising on malformed items. */
+export function xaeCollectSymStrs(xs: unknown, acc: XaeStrList): XaeStrList {
+  if ((!pairp(xs))) {
+    return acc;
+  } else if ((symbolp(head(xs)) && (!(head(xs) === null)))) {
+    return xaeCollectSymStrs(tail(xs), cons(stringDowncase(String(head(xs))), acc));
+  } else {
+    return xaeCollectSymStrs(tail(xs), acc);
+  }
+}
+
+/** Records generic struct/data type-parameter strings in smap under '__all_tparams (matching compiler legacy implicit scope). */
+export function xaeSmapAddAllTparams(smap: XaeSymMap, tps: XaeStrList): XaeSymMap {
+  if ((tps === null)) {
+    return smap;
+  } else {
+    const cur = al_map_get_or(smap, sym("__all_tparams"), new Map());
+    return mapPut(smap, sym("__all_tparams"), xaeTparamSet(tps, cur));
+  }
+}
+
 /** Builds a lookup set map from a list of keys to erase generic type parameters during normalization. */
 export function xaeTparamSet<K>(tps: readonly K[], acc: ReadonlyMap<K, boolean>): ReadonlyMap<K, boolean> {
   if ((tps === null)) {
@@ -4225,7 +4246,7 @@ export function xaeEvalDefstruct(args: unknown, genv: unknown): unknown {
     const tpset = xaeTparamSet(tparams, new Map());
     const sname = stringToSymbol(nstr);
     const smap = xaeGenvStructs(genv);
-    const smap0 = mapPut(smap, stringToSymbol(("__typ_decl:" + nstr)), ntparams);
+    const smap0 = xaeSmapAddAllTparams(mapPut(smap, stringToSymbol(("__typ_decl:" + nstr)), ntparams), tparams);
     const r2 = tail(args);
     const rawFields = xaeDefstructRawFields(r2, tpset, smap0);
     const fields = xaeStripParamTypes(rawFields, "defstruct", smap0, tpset);
@@ -4344,7 +4365,7 @@ export function xaeEvalData(args: unknown, genv: unknown): unknown {
         return xaeRaise(("Data error: tag hash collision for " + tlow));
       }
     } else {
-      const smap0 = mapPut(smap, stringToSymbol(("__typ_decl:" + tlow)), ntparams);
+      const smap0 = xaeSmapAddAllTparams(mapPut(smap, stringToSymbol(("__typ_decl:" + tlow)), ntparams), al_at(hinfo, 2n));
       const vspecs = xaeDataValidateLoop(tlow, tail(args), 0n, smap0, new Map(), null, xaeTparamSet(al_at(hinfo, 2n), new Map()));
       const g1 = xaeGenvWithStructs(genv, mapPut(mapPut(smap0, bkey, tlow), stringToSymbol(("__dtype:" + tlow)), cons(baseTag, xaeProperListLenLoop(vspecs, 0n))));
       const [arities, g2] = xaeDataCommitLoop(vspecs, baseTag, 0n, g1, null, xaeStructPt(tlow));
@@ -4683,8 +4704,8 @@ export function xaeEvalSpecial(hd: unknown, args: unknown, lenv: unknown, genv: 
     } else {
       const hinfo = xaeParseFnHdr(head(args));
       const fname = al_at(hinfo, 0n);
-      const tpset = al_at(hinfo, 2n);
       const smap = xaeGenvStructs(genv);
+      const tpset = ((al_at(hinfo, 1n) === null) ? al_map_get_or(smap, sym("__all_tparams"), new Map()) : al_at(hinfo, 2n));
       const pinfo = xaeParseParamsWithReqs(head(tail(args)), "defun", smap, tpset);
       const params = head(pinfo);
       const preqs = tail(pinfo);
@@ -8180,10 +8201,11 @@ export function xaePrescanCollectLoop(forms: unknown, smap: unknown, sdSeen: unk
         } else if ((pairp(hdr) && symbolp(head(hdr)) && (!(head(hdr) === null)) && (xaeProperListLenLoop(tail(hdr), 0n) > 0n))) {
           const nm = stringDowncase(String(head(hdr)));
           const ar = xaeProperListLenLoop(tail(hdr), 0n);
+          const tps = xaeCollectSymStrs(tail(hdr), null);
           if (alSeen.has(nm)) {
             return xaeRaise(("Type error: duplicate type definition " + nm));
           } else {
-            return xaePrescanCollectLoop(tail(forms), mapPut(smap, stringToSymbol(("__typ_decl:" + nm)), ar), mapPut(sdSeen, nm, true), alSeen, alNames);
+            return xaePrescanCollectLoop(tail(forms), xaeSmapAddAllTparams(mapPut(smap, stringToSymbol(("__typ_decl:" + nm)), ar), tps), mapPut(sdSeen, nm, true), alSeen, alNames);
           }
         } else {
           return xaePrescanCollectLoop(tail(forms), smap, sdSeen, alSeen, alNames);

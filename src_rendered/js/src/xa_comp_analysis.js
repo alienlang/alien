@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 1696 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 1702 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -18088,6 +18088,19 @@ function xaGtypEvalVecElems(arg_vals, dyn) {
 }
 
 /**
+ * Replaces any unbound unification variables `("uv" ...)` left after constructor argument unification with
+ * `nil` (`any`) while preserving phantom bottom `"__err__"` slots (e.g. `None`) and concrete types.
+ */
+function xaGtypEraseUnboundUvs(uvs, subst, acc) {
+  if ((uvs === null)) {
+    return reverse(acc);
+  } else {
+    const d = xaGtypDeref(head(uvs), subst);
+    return xaGtypEraseUnboundUvs(tail(uvs), subst, cons(((pairp(d) && al_equal(head(d), "uv")) ? null : d), acc));
+  }
+}
+
+/**
  * Infers and checks generic struct or ADT constructor `(vec tag ...)` calls by allocating fresh type
  * variables and unifying fields, or infers untagged vector element types.
  */
@@ -18116,7 +18129,8 @@ function xaGtypEvalVec(hn, args_orig, arg_vals, state, dyn) {
           const uvs = xaGtypUvsFromTmap(tps, xaGtypVariantTmap(tps, nth(2n, tm), tmap1), null);
           const exps = xaGtypRawList(nth(2n, tm), tmap1, st0, null);
           const dyn2 = xaGtypChkArgPairs(hn, tail(arg_vals), exps, state, dyn1);
-          return cons(xaGtypResolveEval(["g", sname, uvs], head(dyn2), null), dyn2);
+          const euvs = xaGtypEraseUnboundUvs(uvs, head(dyn2), null);
+          return cons(xaGtypResolveEval(["g", sname, euvs], head(dyn2), null), dyn2);
         }
       }
     } else {
@@ -18153,7 +18167,8 @@ function xaGtypEvalVec(hn, args_orig, arg_vals, state, dyn) {
           const uvs = xaGtypUvsFromTmap(tps, xaGtypVariantTmap(tps, fields, tmap1), null);
           const exps = xaGtypRawList(fields, tmap1, st0, null);
           const dyn2 = xaGtypChkArgPairs(hn, tail(arg_vals), exps, state, dyn1);
-          return cons(xaGtypResolveEval(["g", tname, uvs], head(dyn2), null), dyn2);
+          const euvs = xaGtypEraseUnboundUvs(uvs, head(dyn2), null);
+          return cons(xaGtypResolveEval(["g", tname, euvs], head(dyn2), null), dyn2);
         }
       }
     }
@@ -18508,34 +18523,64 @@ function xaGtypEvalAppend(arg_vals, dyn) {
   }
 }
 
+/** Tail-recursive explicit-stack helper testing whether every branch of a union/type term is known non-pair/non-list. */
+function xaGtypNonPairLoop(stk) {
+  if ((stk === null)) {
+    return true;
+  } else {
+    const t0 = head(stk);
+    const rem = tail(stk);
+    if (((t0 === null) || al_equal(t0, "__err__") || al_equal(t0, "pair") || al_equal(t0, "list"))) {
+      return null;
+    } else if ((pairp(t0) && al_equal(head(t0), "uv"))) {
+      return null;
+    } else if ((pairp(t0) && al_equal(head(t0), "h"))) {
+      if ((al_equal(nth(1n, t0), "list") || al_equal(nth(1n, t0), "pair"))) {
+        return null;
+      } else {
+        return xaGtypNonPairLoop(rem);
+      }
+    } else if ((pairp(t0) && al_equal(head(t0), "g"))) {
+      if ((al_equal(nth(1n, t0), "list") || al_equal(nth(1n, t0), "pair"))) {
+        return null;
+      } else {
+        return xaGtypNonPairLoop(rem);
+      }
+    } else if ((pairp(t0) && al_equal(head(t0), "u"))) {
+      return xaGtypNonPairLoop(cons(nth(1n, t0), cons(nth(2n, t0), rem)));
+    } else {
+      return xaGtypNonPairLoop(rem);
+    }
+  }
+}
+
 /** Tests whether a dereferenced generic type term is statically known not to be a pair or list. */
 function xaGtypNonPairP(t0) {
-  if (((t0 === null) || al_equal(t0, "__err__") || al_equal(t0, "pair") || al_equal(t0, "list"))) {
+  return xaGtypNonPairLoop([t0]);
+}
+
+/** Tail-recursive explicit-stack helper testing whether any branch of a union/type term is statically non-numeric. */
+function xaGtypNonNumLoop(stk) {
+  if ((stk === null)) {
     return null;
-  } else if ((pairp(t0) && al_equal(head(t0), "uv"))) {
-    return null;
-  } else if ((pairp(t0) && al_equal(head(t0), "h"))) {
-    return al_bool((!(al_equal(nth(1n, t0), "list") || al_equal(nth(1n, t0), "pair"))));
-  } else if ((pairp(t0) && al_equal(head(t0), "g"))) {
-    return al_bool((!(al_equal(nth(1n, t0), "list") || al_equal(nth(1n, t0), "pair"))));
-  } else if ((pairp(t0) && al_equal(head(t0), "u"))) {
-    return (al_truthy(xaGtypNonPairP(nth(1n, t0))) ? xaGtypNonPairP(nth(2n, t0)) : null);
   } else {
-    return true;
+    const t0 = head(stk);
+    const rem = tail(stk);
+    if (((t0 === null) || al_equal(t0, "__err__") || al_equal(t0, "i64") || al_equal(t0, "f64"))) {
+      return xaGtypNonNumLoop(rem);
+    } else if ((pairp(t0) && al_equal(head(t0), "uv"))) {
+      return xaGtypNonNumLoop(rem);
+    } else if ((pairp(t0) && al_equal(head(t0), "u"))) {
+      return xaGtypNonNumLoop(cons(nth(1n, t0), cons(nth(2n, t0), rem)));
+    } else {
+      return true;
+    }
   }
 }
 
 /** Tests whether a dereferenced generic type term is statically known to be non-numeric. */
 function xaGtypNonNumP(t0) {
-  if (((t0 === null) || al_equal(t0, "__err__") || al_equal(t0, "i64") || al_equal(t0, "f64"))) {
-    return null;
-  } else if ((pairp(t0) && al_equal(head(t0), "uv"))) {
-    return null;
-  } else if ((pairp(t0) && al_equal(head(t0), "u"))) {
-    return al_or(xaGtypNonNumP(nth(1n, t0)), () => xaGtypNonNumP(nth(2n, t0)));
-  } else {
-    return true;
-  }
+  return xaGtypNonNumLoop([t0]);
 }
 
 /** Rejects any known non-numeric argument (including rigid `"tp"` vars) to `+`/`-`/`*`/`/`/`<`/`<=`/`>`/`>=`. */
@@ -18727,7 +18772,7 @@ function xaGtypEvalBiPoly(hn, argc, args_orig, arg_vals, state, dyn) {
       return cons(nth(0n, nth(2n, t0)), dyn);
     } else if ((pairp(t0) && al_equal(head(t0), "g") && al_equal(nth(1n, t0), "list") && al_equal(xaListLen(nth(2n, t0)), 1n))) {
       return cons(nth(0n, nth(2n, t0)), dyn);
-    } else if ((al_truthy(xaGtypNonPairP(t0)) && (!(numberp(head(args_orig)) && (xaSbHasP(" ?has_gen", nth(3n, state)) === null) && (xaSbGetVal(nth(0n, state), nth(2n, state)) === null) && (xaSbGetVal((" ?gfn:" + nth(0n, state)), nth(3n, state)) === null))))) {
+    } else if ((al_truthy(xaGtypNonPairP(t0)) && ((!(xaSbHasP(" ?has_gen", nth(3n, state)) === null)) || (!(xaSbGetVal(nth(0n, state), nth(2n, state)) === null)) || (!(xaSbGetVal((" ?gfn:" + nth(0n, state)), nth(3n, state)) === null))))) {
       throw new Error(("Type error in " + (nth(0n, state) + (": argument to car expected pair/list, got " + xaGtypFmtEval(t0, head(dyn), null)))));
     } else {
       return cons(null, dyn);
@@ -18738,7 +18783,7 @@ function xaGtypEvalBiPoly(hn, argc, args_orig, arg_vals, state, dyn) {
       return cons(nth(1n, nth(2n, t0)), dyn);
     } else if ((pairp(t0) && al_equal(head(t0), "g") && al_equal(nth(1n, t0), "list") && al_equal(xaListLen(nth(2n, t0)), 1n))) {
       return cons(t0, dyn);
-    } else if ((al_truthy(xaGtypNonPairP(t0)) && (!(numberp(head(args_orig)) && (xaSbHasP(" ?has_gen", nth(3n, state)) === null) && (xaSbGetVal(nth(0n, state), nth(2n, state)) === null) && (xaSbGetVal((" ?gfn:" + nth(0n, state)), nth(3n, state)) === null))))) {
+    } else if ((al_truthy(xaGtypNonPairP(t0)) && ((!(xaSbHasP(" ?has_gen", nth(3n, state)) === null)) || (!(xaSbGetVal(nth(0n, state), nth(2n, state)) === null)) || (!(xaSbGetVal((" ?gfn:" + nth(0n, state)), nth(3n, state)) === null))))) {
       throw new Error(("Type error in " + (nth(0n, state) + (": argument to cdr expected pair/list, got " + xaGtypFmtEval(t0, head(dyn), null)))));
     } else {
       return cons(null, dyn);
@@ -19445,6 +19490,85 @@ function xaGtypApplyCall(hn, args_orig, arg_vals, env, kstk, state, dyn) {
   return xaGtypCont(head(res), env, kstk, state, tail(res));
 }
 
+/** Collects unification variable ids present in a call's instantiated parameter types `iptypes` into an AVL set. */
+function xaGtypCollectUvsLoop(stk, acc) {
+  if ((stk === null)) {
+    return acc;
+  } else {
+    const x = head(stk);
+    const rem = tail(stk);
+    if ((!pairp(x))) {
+      return xaGtypCollectUvsLoop(rem, acc);
+    } else if (al_equal(head(x), "uv")) {
+      return xaGtypCollectUvsLoop(rem, xaAvlPut(String(nth(1n, x)), true, acc));
+    } else {
+      return xaGtypCollectUvsLoop(cons(head(x), cons(tail(x), rem)), acc);
+    }
+  }
+}
+
+/** Replaces any unbound UV in `uvset` (introduced by an untyped `nil` call argument) with `nil` (`any`) in a resolved return type. */
+function xaGtypEraseUvsetEval(t0, uvset, kstk) {
+  if ((!pairp(t0))) {
+    return xaGtypEraseUvsetCont(t0, uvset, kstk);
+  } else if (al_equal(head(t0), "uv")) {
+    return xaGtypEraseUvsetCont((al_truthy(xaSbHasP(String(nth(1n, t0)), uvset)) ? null : t0), uvset, kstk);
+  } else if ((al_equal(head(t0), "g") || al_equal(head(t0), "m"))) {
+    const as = nth(2n, t0);
+    if ((as === null)) {
+      return xaGtypEraseUvsetCont(t0, uvset, kstk);
+    } else {
+      return xaGtypEraseUvsetEval(head(as), uvset, cons([0n, head(t0), nth(1n, t0), null, tail(as)], kstk));
+    }
+  } else if (al_equal(head(t0), "fn")) {
+    const ps = nth(1n, t0);
+    const rt = nth(2n, t0);
+    if ((ps === null)) {
+      return xaGtypEraseUvsetEval(rt, uvset, cons([2n, null], kstk));
+    } else {
+      return xaGtypEraseUvsetEval(head(ps), uvset, cons([1n, null, tail(ps), rt], kstk));
+    }
+  } else if (al_equal(head(t0), "u")) {
+    return xaGtypEraseUvsetEval(nth(1n, t0), uvset, cons([3n, nth(2n, t0)], kstk));
+  } else {
+    return xaGtypEraseUvsetCont(t0, uvset, kstk);
+  }
+}
+
+/** Continuation dispatcher for `xa-gtyp-erase-uvset-eval`. */
+function xaGtypEraseUvsetCont(val, uvset, kstk) {
+  if ((kstk === null)) {
+    return val;
+  } else {
+    const fr = head(kstk);
+    const rem = tail(kstk);
+    const kind = head(fr);
+    if (al_equal(kind, 0n)) {
+      const ndone = cons(val, nth(3n, fr));
+      const rest = nth(4n, fr);
+      if ((rest === null)) {
+        return xaGtypEraseUvsetCont([nth(1n, fr), nth(2n, fr), reverse(ndone)], uvset, rem);
+      } else {
+        return xaGtypEraseUvsetEval(head(rest), uvset, cons([0n, nth(1n, fr), nth(2n, fr), ndone, tail(rest)], rem));
+      }
+    } else if (al_equal(kind, 1n)) {
+      const ndone = cons(val, nth(1n, fr));
+      const rest = nth(2n, fr);
+      if ((rest === null)) {
+        return xaGtypEraseUvsetEval(nth(3n, fr), uvset, cons([2n, reverse(ndone)], rem));
+      } else {
+        return xaGtypEraseUvsetEval(head(rest), uvset, cons([1n, ndone, tail(rest), nth(3n, fr)], rem));
+      }
+    } else if (al_equal(kind, 2n)) {
+      return xaGtypEraseUvsetCont(["fn", nth(1n, fr), val], uvset, rem);
+    } else if (al_equal(kind, 3n)) {
+      return xaGtypEraseUvsetEval(nth(1n, fr), uvset, cons([4n, val], rem));
+    } else {
+      return xaGtypEraseUvsetCont(["u", nth(1n, fr), val], uvset, rem);
+    }
+  }
+}
+
 /** Recognizes a generated constructor's tagged vector body before marking absent return parameters. */
 function xaGtypCallRetTmap(hn, rawret, tmap, rawps, funs, st0) {
   if ((pairp(rawret) && symbolp(head(rawret)))) {
@@ -19547,7 +19671,9 @@ function xaGtypApplyCallVal(hn, args_orig, arg_vals, env, state, dyn) {
           if ((!(rawret === null))) {
             const rtmap = xaGtypCallRetTmap(hn, rawret, tmap1, rawps, funs, st0);
             const iret = xaGtypRawEval(rawret, rtmap, st0, null);
-            return cons(xaGtypResolveEval(iret, head(dyn2), null), dyn2);
+            const r0 = xaGtypResolveEval(iret, head(dyn2), null);
+            const uvset = xaGtypCollectUvsLoop(iptypes, null);
+            return cons(((uvset === null) ? r0 : xaGtypEraseUvsetEval(r0, uvset, null)), dyn2);
           } else if ((!(grhit === null))) {
             const ufr = xaGtypFreshUvsEval(grhit, tmap1, null, null, tail(dyn2));
             const dyn3 = cons(head(dyn2), nth(2n, ufr));

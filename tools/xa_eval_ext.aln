@@ -2988,6 +2988,21 @@
 (def xae-opt-pts ((pts (list any))) -> (list any)
   (if (xae-all-trivial-p pts) nil pts))
 
+;; Extracts lowercase symbol strings from a generic struct/data tparam list without raising on malformed items.
+(def xae-collect-sym-strs (xs (acc xae-str-list)) -> xae-str-list
+  (cond
+    ((not (pairp xs)) acc)
+    ((and (symbolp (car xs)) (not (null (car xs))))
+     (xae-collect-sym-strs (cdr xs) (cons (string-downcase (str (car xs))) acc)))
+    (t (xae-collect-sym-strs (cdr xs) acc))))
+
+;; Records generic struct/data type-parameter strings in smap under '__all_tparams (matching compiler legacy implicit scope).
+(def xae-smap-add-all-tparams ((smap xae-sym-map) (tps xae-str-list)) -> xae-sym-map
+  (if (null tps)
+    smap
+    (let ((cur (get-or smap '__all_tparams (map))))
+      (put smap '__all_tparams (xae-tparam-set tps cur)))))
+
 ;; Builds a lookup set map from a list of keys to erase generic type parameters during normalization.
 (def (xae-tparam-set k) ((tps (list k)) (acc (map k bool))) -> (map k bool)
   (if (null tps) acc (xae-tparam-set (cdr tps) (put acc (car tps) t))))
@@ -3021,7 +3036,7 @@
            (tpset (xae-tparam-set tparams (map)))
            (sname (sym nstr))
            (smap (xae-genv-structs genv))
-           (smap0 (put smap (sym (cat "__typ_decl:" nstr)) ntparams))
+           (smap0 (xae-smap-add-all-tparams (put smap (sym (cat "__typ_decl:" nstr)) ntparams) tparams))
            (r2 (cdr args))
            (raw-fields (xae-defstruct-raw-fields r2 tpset smap0))
            (fields (xae-strip-param-types raw-fields "defstruct" smap0 tpset))
@@ -3146,7 +3161,7 @@
         (if (equal bhit tlow)
           (xae-raise (cat "Data error: duplicate data type " tlow))
           (xae-raise (cat "Data error: tag hash collision for " tlow)))
-        (let* ((smap0 (put smap (sym (cat "__typ_decl:" tlow)) ntparams))
+        (let* ((smap0 (xae-smap-add-all-tparams (put smap (sym (cat "__typ_decl:" tlow)) ntparams) (at hinfo 2)))
                (vspecs (xae-data-validate-loop tlow (cdr args) 0 smap0 (map) nil
                          (xae-tparam-set (at hinfo 2) (map))))
                (g1 (xae-genv-with-structs genv
@@ -3419,8 +3434,8 @@
        (xae-raise "defun requires name, params, and body")
        (let* ((hinfo (xae-parse-fn-hdr (car args)))
               (fname (at hinfo 0))
-              (tpset (at hinfo 2))
               (smap (xae-genv-structs genv))
+              (tpset (if (null (at hinfo 1)) (get-or smap '__all_tparams (map)) (at hinfo 2)))
               (pinfo (xae-parse-params-with-reqs (cadr args) "defun" smap tpset))
               (params (car pinfo))
               (preqs (cdr pinfo))
@@ -6201,11 +6216,12 @@
                  ((and (pairp hdr) (symbolp (car hdr)) (not (null (car hdr)))
                        (fx> (xae-proper-list-len-loop (cdr hdr) 0) 0))
                   (let* ((nm (string-downcase (str (car hdr))))
-                         (ar (xae-proper-list-len-loop (cdr hdr) 0)))
+                         (ar (xae-proper-list-len-loop (cdr hdr) 0))
+                         (tps (xae-collect-sym-strs (cdr hdr) nil)))
                     (if (has al-seen nm)
                       (xae-raise (cat "Type error: duplicate type definition " nm))
                       (xae-prescan-collect-loop (cdr forms)
-                        (put smap (sym (cat "__typ_decl:" nm)) ar)
+                        (xae-smap-add-all-tparams (put smap (sym (cat "__typ_decl:" nm)) ar) tps)
                         (put sd-seen nm t) al-seen al-names))))
                  (t (xae-prescan-collect-loop (cdr forms) smap sd-seen al-seen al-names)))))
             ((equal hn "type")
