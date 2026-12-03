@@ -379,18 +379,19 @@ build/alien --file actors.aln --run main
 # => 369
 ```
 
-> **Shorter with hygienic macros (token efficiency):** Because Alien compiles pure S-expressions with staged hygienic `defmacro` (`var#` auto-gensyms prevent variable capture), recurring concurrency patterns collapse into reusable one-liners with zero runtime overhead. Defining `await-pair` once lets every call site shrink from 7 lines of `spawn` / `recv-match` boilerplate down to a single expression (cutting LLM tokens across a codebase):
+> **Shorter with hygienic macros (token efficiency):** Because Alien compiles pure S-expressions with staged hygienic `defmacro` (`var#` auto-gensyms prevent variable capture), recurring concurrency patterns collapse into reusable one-liners with zero runtime overhead. A single recursive `await-sum` macro works for **any** number of workers without repeating `spawn` or `recv-match`, shrinking every call site to one expression (cutting LLM tokens across a codebase):
 >
 > ```lisp
-> (defmacro await-pair (fn a1 a2 ms)
->   `(let* ((me# (self))
->           (_1# (spawn ,fn (cons me# (list ,@a1))))
->           (_2# (spawn ,fn (cons me# (list ,@a2)))))
->      (+ (recv-match ((Result _ v#) v#) ((:after ,ms) 0))
->         (recv-match ((Result _ v#) v#) ((:after ,ms) 0)))))
+> (defmacro await-sum (fn ms &rest jobs)
+>   (if (null jobs)
+>     0
+>     `(progn
+>        (spawn ,fn (list (self) ,@(car jobs)))
+>        (+ (await-sum ,fn ,ms ,@(cdr jobs))
+>           (recv-match ((Result _ v#) v#) ((:after ,ms) 0))))))
 >
 > (def main () !actors
->   (await-pair worker (1 12) (2 15) 2000))  ; => 369
+>   (await-sum worker 2000 (1 12) (2 15)))  ; => 369 (scales to N workers)
 > ```
 
 See [`examples/`](examples/) for full runnable demos covering modules/arenas/SIMD ([`hello_pure.aln`](examples/hello_pure.aln)), hygienic macros ([`macros_demo.aln`](examples/macros_demo.aln)), zero-copy multicore actors ([`multicore_actors.aln`](examples/multicore_actors.aln) / [rendered Erlang](src_rendered/erlang/examples/multicore_actors.erl)), authenticated TCP actors ([`tcp_actors.aln`](examples/tcp_actors.aln) / [rendered Erlang](src_rendered/erlang/examples/tcp_actors.erl)), and sandboxed remote JIT ([`remote_jit_tcp.aln`](examples/remote_jit_tcp.aln)).
