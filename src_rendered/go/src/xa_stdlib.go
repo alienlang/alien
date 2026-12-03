@@ -835,7 +835,17 @@ func xaStdBuildListRev(ritems any, acc any) any {
 
 // Checks whether a reversed frame has >= 3 items with a bare dot sentinel in penultimate position.
 func xaStdDotPenultP(ritems any) any {
-	return alAnd(pairp(ritems), func() any { return alAnd(pairp(alTail(ritems)), func() any { return alAnd(pairp(alTail(alTail(ritems))), func() any { return xaStdDotP(nth(1, ritems)) }) }) })
+	return alAnd(
+		pairp(ritems),
+		func() any {
+			return alAnd(
+				pairp(alTail(ritems)),
+				func() any {
+					return alAnd(pairp(alTail(alTail(ritems))), func() any { return xaStdDotP(nth(1, ritems)) })
+				},
+			)
+		},
+	)
 }
 
 // Closes a (...) frame into a dotted pair list when penultimate is a bare dot, else a proper list.
@@ -981,7 +991,37 @@ func xaStdSymScan(s any, i any, n any) any {
 func xaStdSymNeedsBar(s any) any {
 	n := alLen(s)
 	cc := func() any { if (n == 0) { return 0 }; return alAt(s, 0) }()
-	return alOr((n == 0), func() any { return alOr((cc == 35), func() any { return alOr(((cc == 46) && (n == 1)), func() any { return alOr(alEqual(s, "nil"), func() any { return alOr(alAnd(((cc == 45) || (cc == 43) || ((cc >= 48) && (cc <= 57))), func() any { return alOr(xaStdIsIntStr(s), func() any { return xaStdFlLitP(s) }) }), func() any { return xaStdSymScan(s, 0, n) }) }) }) }) })
+	return alOr(
+		(n == 0),
+		func() any {
+			return alOr(
+				(cc == 35),
+				func() any {
+					return alOr(
+						((cc == 46) && (n == 1)),
+						func() any {
+							return alOr(
+								alEqual(s, "nil"),
+								func() any {
+									return alOr(
+										alAnd(
+											((cc == 45) || (cc == 43) || ((cc >= 48) && (cc <= 57))),
+											func() any {
+												return alOr(xaStdIsIntStr(s), func() any { return xaStdFlLitP(s) })
+											},
+										),
+										func() any {
+											return xaStdSymScan(s, 0, n)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
 }
 
 // Scans ahead inside a bar-quoted symbol name to the next '|' or '\' requiring a backslash escape.
@@ -1099,16 +1139,16 @@ func xaStdF64Round(num any, den any, k any, neg any) any {
 	q := alDiv(nn, dd)
 	r2 := (alMod(nn, dd) * 2)
 	return xaStdF64Build(func() any {
-	if (r2 > dd) {
-		return (q + 1)
-	} else if (r2 < dd) {
-		return q
-	} else if alEqual(alMod(q, 2), 1) {
-		return (q + 1)
-	} else {
-		return q
-	}
-}(), k, neg)
+		if (r2 > dd) {
+			return (q + 1)
+		} else if (r2 < dd) {
+			return q
+		} else if alEqual(alMod(q, 2), 1) {
+			return (q + 1)
+		} else {
+			return q
+		}
+	}(), k, neg)
 }
 
 // Picks the binary shift placing num/den into the 53-bit normal significand band (clamping at subnormal 1074).
@@ -1285,25 +1325,50 @@ func xaStdJxIn(s any, i any, n any, lo any, hi any) any {
 
 // Validates a 4-byte UTF-8 sequence (0xF0..0xF4), rejecting overlong encodings and > U+10FFFF.
 func xaStdJxSeq4(s any, i any, n any, c any) any {
-	return alAnd(func() any {
-	if (c == 240) {
-		return xaStdJxIn(s, alWrap((i + 1)), n, 144, 191)
-	} else if (c == 244) {
-		return xaStdJxIn(s, alWrap((i + 1)), n, 128, 143)
-	} else {
-		return xaStdJxCont(s, alWrap((i + 1)), n)
-	}
-}(), func() any { return alAnd(xaStdJxCont(s, alWrap((i + 2)), n), func() any { return xaStdJxCont(s, alWrap((i + 3)), n) }) })
+	return alAnd(
+		func() any {
+			if (c == 240) {
+				return xaStdJxIn(s, alWrap((i + 1)), n, 144, 191)
+			} else if (c == 244) {
+				return xaStdJxIn(s, alWrap((i + 1)), n, 128, 143)
+			} else {
+				return xaStdJxCont(s, alWrap((i + 1)), n)
+			}
+		}(),
+		func() any {
+			return alAnd(
+				xaStdJxCont(s, alWrap((i + 2)), n),
+				func() any {
+					return xaStdJxCont(s, alWrap((i + 3)), n)
+				},
+			)
+		},
+	)
 }
 
 // Validates a 3-byte UTF-8 sequence (0xE0..0xEF), rejecting overlong encodings and UTF-16 surrogates.
 func xaStdJxSeq3(s any, i any, n any, c any) any {
 	if (c == 224) {
-		return alAnd(xaStdJxIn(s, alWrap((i + 1)), n, 160, 191), func() any { return xaStdJxCont(s, alWrap((i + 2)), n) })
+		return alAnd(
+			xaStdJxIn(s, alWrap((i + 1)), n, 160, 191),
+			func() any {
+				return xaStdJxCont(s, alWrap((i + 2)), n)
+			},
+		)
 	} else if (c == 237) {
-		return alAnd(xaStdJxIn(s, alWrap((i + 1)), n, 128, 159), func() any { return xaStdJxCont(s, alWrap((i + 2)), n) })
+		return alAnd(
+			xaStdJxIn(s, alWrap((i + 1)), n, 128, 159),
+			func() any {
+				return xaStdJxCont(s, alWrap((i + 2)), n)
+			},
+		)
 	} else {
-		return alAnd(xaStdJxCont(s, alWrap((i + 1)), n), func() any { return xaStdJxCont(s, alWrap((i + 2)), n) })
+		return alAnd(
+			xaStdJxCont(s, alWrap((i + 1)), n),
+			func() any {
+				return xaStdJxCont(s, alWrap((i + 2)), n)
+			},
+		)
 	}
 }
 
@@ -1657,14 +1722,14 @@ func xaStdFvCmp(r any, a any, b any) any {
 // Compares packed numeric vectors, slices, and opaque handles, continuing the stack on ties.
 func xaStdKcmpRaw(r any, a any, b any, rest any) any {
 	c := func() any {
-	if ((r == 9) || (r == 13) || (r == 14)) {
-		return xaStdPkCmp(r, a, b)
-	} else if ((r == 11) || (r == 12)) {
-		return xaStdFvCmp(r, a, b)
-	} else {
-		return xaStdCmpStr(alStr(a), alStr(b))
-	}
-}()
+		if ((r == 9) || (r == 13) || (r == 14)) {
+			return xaStdPkCmp(r, a, b)
+		} else if ((r == 11) || (r == 12)) {
+			return xaStdFvCmp(r, a, b)
+		} else {
+			return xaStdCmpStr(alStr(a), alStr(b))
+		}
+	}()
 	if (c == 0) {
 		return xaStdKcmpLoop(rest)
 	} else {
@@ -1726,16 +1791,16 @@ func xaStdKcmpLoop(stk any) any {
 func xaStdDeco(k any) any {
 	r := xaStdKr(k)
 	return alCons(r, alCons(func() any {
-	if (r == 3) {
-		return alStr(k)
-	} else if (r == 8) {
-		return alStr(k)
-	} else if (r == 10) {
-		return alStr(k)
-	} else {
-		return k
-	}
-}(), k))
+		if (r == 3) {
+			return alStr(k)
+		} else if (r == 8) {
+			return alStr(k)
+		} else if (r == 10) {
+			return alStr(k)
+		} else {
+			return k
+		}
+	}(), k))
 }
 
 // Compares same-rank decorated keys using cached aux values for fast atoms/handles, else xa-std-kcmp-loop.
@@ -1792,13 +1857,13 @@ func xaStdMsMerge(a any, b any, acc any, dir any) any {
 	} else if (b == nil) {
 		return xaStdMsRevOnto(a, acc)
 	} else if alTruthy(func() any {
-	c := xaStdDcmp(alHead(a), alHead(b))
-	if (dir == 1) {
-		return (c <= 0)
-	} else {
-		return (c >= 0)
-	}
-}()) {
+		c := xaStdDcmp(alHead(a), alHead(b))
+		if (dir == 1) {
+			return (c <= 0)
+		} else {
+			return (c >= 0)
+		}
+	}()) {
 		return xaStdMsMerge(alTail(a), b, alCons(alHead(a), acc), dir)
 	} else {
 		return xaStdMsMerge(a, alTail(b), alCons(alHead(b), acc), dir)

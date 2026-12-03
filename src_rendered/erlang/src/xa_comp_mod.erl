@@ -67,7 +67,14 @@ xa_emit_tg_tag(Reg, Scr, Tag, Acc) ->
 
 %% Emit a tag-5 heap object + header subtag type check on `reg`, jumping to `rt_err_type` on mismatch.
 xa_emit_tg_box_sub(Reg, Scr, Sub, Acc) ->
-    xa_asm(Acc, xa_emit_tg_tag(Reg, Scr, 5), mov_rm(Scr, Reg, -5), and_ri(Scr, 248), cmp_ri(Scr, Sub), jcc("ne", "rt_err_type")).
+    xa_asm(
+        Acc,
+        xa_emit_tg_tag(Reg, Scr, 5),
+        mov_rm(Scr, Reg, -5),
+        and_ri(Scr, 248),
+        cmp_ri(Scr, Sub),
+        jcc("ne", "rt_err_type")
+    ).
 
 %% Map a `struct:<name>` type string to its runtime tag symbol name (`__struct_<name>`).
 xa_struct_tag_sym_name(Pt) ->
@@ -85,7 +92,13 @@ xa_emit_tg_struct_tag(Reg, Scr, Scr2, Off, Pt, Mod, Acc) ->
         true -> Acc;
         false ->
             Slbl = xa_obj_sym("xsym_", al_cdr(Hit), Mod),
-            xa_asm(Acc, mov_rm(Scr, Reg, Off), mov_rrip(Scr2, Slbl), cmp_rr(Scr, Scr2), jcc("ne", "rt_err_type"))
+            xa_asm(
+                Acc,
+                mov_rm(Scr, Reg, Off),
+                mov_rrip(Scr2, Slbl),
+                cmp_rr(Scr, Scr2),
+                jcc("ne", "rt_err_type")
+            )
     end.
 
 %% Emit a runtime type guard for persistent vectors (`vec` subtag 104, length 5, slot 0 == `'__pvec`) that also
@@ -95,18 +108,53 @@ xa_emit_tg_pvec(Reg, Scr, Scr2, Lok, Mod, Acc) ->
         true -> nil;
         false -> xa_sb_get("__pvec", xa_cmod_xcmsyms(Mod))
     end,
-    B1 = xa_asm(Acc, xa_emit_tg_box_sub(Reg, Scr, 104), mov_rm(Scr, Reg, 3), cmp_ri(Scr, 5), jcc("ne", "rt_err_type")),
+    B1 = xa_asm(
+        Acc,
+        xa_emit_tg_box_sub(Reg, Scr, 104),
+        mov_rm(Scr, Reg, 3),
+        cmp_ri(Scr, 5),
+        jcc("ne", "rt_err_type")
+    ),
     B2 = case (not (Hit =:= nil orelse Hit =:= [])) of
         true ->
             Slbl = xa_obj_sym("xsym_", al_cdr(Hit), Mod),
             xa_asm(B1, mov_rm(Scr, Reg, 11), mov_rrip(Scr2, Slbl), cmp_rr(Scr, Scr2), jcc("ne", "rt_err_type"));
-        false -> xa_asm(B1, mov_rm(Scr, Reg, 11), lea_rm(Scr2, Scr, -3), test_ri(Scr2, 7), jcc("ne", "rt_err_type"), mov_rm(Scr, Scr, 5), mov_rm(Scr2, Scr, 6), cmp_ri(Scr2, 6), jcc("ne", "rt_err_type"), mov_rm(Scr2, Scr, 14), shl_ri(Scr2, 16), shr_ri(Scr2, 16), mov_ri(Scr, 109287429922655), cmp_rr(Scr2, Scr), jcc("ne", "rt_err_type"))
+        false ->
+            xa_asm(
+                B1,
+                mov_rm(Scr, Reg, 11),
+                lea_rm(Scr2, Scr, -3),
+                test_ri(Scr2, 7),
+                jcc("ne", "rt_err_type"),
+                mov_rm(Scr, Scr, 5),
+                mov_rm(Scr2, Scr, 6),
+                cmp_ri(Scr2, 6),
+                jcc("ne", "rt_err_type"),
+                mov_rm(Scr2, Scr, 14),
+                shl_ri(Scr2, 16),
+                shr_ri(Scr2, 16),
+                mov_ri(Scr, 109287429922655),
+                cmp_rr(Scr2, Scr),
+                jcc("ne", "rt_err_type")
+            )
     end,
     xa_emit_tg_pvec_fields(Reg, Scr, Scr2, Lok, B2).
 
 %% Emit a heap vector check (tag 5, vec subtag 104/120/152, like the `vec` guard) on `reg` using scratch `scr`.
 xa_emit_tg_anyvec(Reg, Scr, Lok, Acc) ->
-    xa_asm(Acc, xa_emit_tg_tag(Reg, Scr, 5), mov_rm(Scr, Reg, -5), and_ri(Scr, 248), cmp_ri(Scr, 104), jcc("e", Lok), cmp_ri(Scr, 120), jcc("e", Lok), cmp_ri(Scr, 152), jcc("ne", "rt_err_type"), label(Lok)).
+    xa_asm(
+        Acc,
+        xa_emit_tg_tag(Reg, Scr, 5),
+        mov_rm(Scr, Reg, -5),
+        and_ri(Scr, 248),
+        cmp_ri(Scr, 104),
+        jcc("e", Lok),
+        cmp_ri(Scr, 120),
+        jcc("e", Lok),
+        cmp_ri(Scr, 152),
+        jcc("ne", "rt_err_type"),
+        label(Lok)
+    ).
 
 %% Emit the pvec field checks: `cnt` a non-negative fixnum, `shift` one of 5,10,...,60 (tagged 40..480), `tail` a
 %% 32-slot vector and `root` nil or a 32-slot vector; any violation jumps to `rt_err_type`. Local labels derive from
@@ -117,9 +165,34 @@ xa_emit_tg_pvec_fields(Reg, Scr, Scr2, Lok, Acc) ->
     Lt = (Base ++ "t"),
     Lr = (Base ++ "r"),
     Lr1 = (Base ++ "q"),
-    B1 = xa_asm(Acc, mov_rm(Scr, Reg, 19), test_ri(Scr, 7), jcc("ne", "rt_err_type"), test_rr(Scr, Scr), jcc("s", "rt_err_type"), mov_rm(Scr, Reg, 27)),
+    B1 = xa_asm(
+        Acc,
+        mov_rm(Scr, Reg, 19),
+        test_ri(Scr, 7),
+        jcc("ne", "rt_err_type"),
+        test_rr(Scr, Scr),
+        jcc("s", "rt_err_type"),
+        mov_rm(Scr, Reg, 27)
+    ),
     B2 = xa_emit_tg_pvec_shift_loop(Scr, 40, Ls, B1),
-    xa_asm(B2, jmp("rt_err_type"), label(Ls), mov_rm(Scr, Reg, 43), xa_emit_tg_anyvec(Scr, Scr2, Lt), mov_rm(Scr2, Scr, 3), cmp_ri(Scr2, 32), jcc("ne", "rt_err_type"), mov_rm(Scr, Reg, 35), cmp_ri(Scr, 7), jcc("e", Lr), xa_emit_tg_anyvec(Scr, Scr2, Lr1), mov_rm(Scr2, Scr, 3), cmp_ri(Scr2, 32), jcc("ne", "rt_err_type"), label(Lr)).
+    xa_asm(
+        B2,
+        jmp("rt_err_type"),
+        label(Ls),
+        mov_rm(Scr, Reg, 43),
+        xa_emit_tg_anyvec(Scr, Scr2, Lt),
+        mov_rm(Scr2, Scr, 3),
+        cmp_ri(Scr2, 32),
+        jcc("ne", "rt_err_type"),
+        mov_rm(Scr, Reg, 35),
+        cmp_ri(Scr, 7),
+        jcc("e", Lr),
+        xa_emit_tg_anyvec(Scr, Scr2, Lr1),
+        mov_rm(Scr2, Scr, 3),
+        cmp_ri(Scr2, 32),
+        jcc("ne", "rt_err_type"),
+        label(Lr)
+    ).
 
 %% Emit `cmp scr, v; je ls` for every tagged shift value v = 40, 80, ..., 480 (shift 5..60 in steps of 5).
 xa_emit_tg_pvec_shift_loop(Scr, V, Ls, Acc) ->
@@ -133,10 +206,33 @@ xa_emit_tg_struct(Reg, Scr, Scr2, Pt, Mod, Acc) ->
     Nf = xa_typ_struct_nf(Pt, Mod),
     case is_number(Nf) of
         true -> case al_truthy(xa_raw_f64_struct_p(Pt, Mod)) of
-            true -> xa_asm(Acc, xa_emit_tg_box_sub(Reg, Scr, 120), mov_rm(Scr, Reg, -5), shr_ri(Scr, 8), cmp_ri(Scr, (16 + (Nf * 8))), jcc("ne", "rt_err_type"), xa_emit_tg_struct_tag(Reg, Scr, Scr2, 3, Pt, Mod));
+            true -> xa_asm(
+                Acc,
+                xa_emit_tg_box_sub(Reg, Scr, 120),
+                mov_rm(Scr, Reg, -5),
+                shr_ri(Scr, 8),
+                cmp_ri(Scr, (16 + (Nf * 8))),
+                jcc("ne", "rt_err_type"),
+                xa_emit_tg_struct_tag(Reg, Scr, Scr2, 3, Pt, Mod)
+            );
             false -> case al_truthy(xa_raw_i64_struct_p(Pt, Mod)) of
-                true -> xa_asm(Acc, xa_emit_tg_box_sub(Reg, Scr, 152), mov_rm(Scr, Reg, -5), shr_ri(Scr, 8), cmp_ri(Scr, (16 + (Nf * 8))), jcc("ne", "rt_err_type"), xa_emit_tg_struct_tag(Reg, Scr, Scr2, 3, Pt, Mod));
-                false -> xa_asm(Acc, xa_emit_tg_box_sub(Reg, Scr, 104), mov_rm(Scr, Reg, 3), cmp_ri(Scr, (Nf + 1)), jcc("ne", "rt_err_type"), xa_emit_tg_struct_tag(Reg, Scr, Scr2, 11, Pt, Mod))
+                true -> xa_asm(
+                    Acc,
+                    xa_emit_tg_box_sub(Reg, Scr, 152),
+                    mov_rm(Scr, Reg, -5),
+                    shr_ri(Scr, 8),
+                    cmp_ri(Scr, (16 + (Nf * 8))),
+                    jcc("ne", "rt_err_type"),
+                    xa_emit_tg_struct_tag(Reg, Scr, Scr2, 3, Pt, Mod)
+                );
+                false -> xa_asm(
+                    Acc,
+                    xa_emit_tg_box_sub(Reg, Scr, 104),
+                    mov_rm(Scr, Reg, 3),
+                    cmp_ri(Scr, (Nf + 1)),
+                    jcc("ne", "rt_err_type"),
+                    xa_emit_tg_struct_tag(Reg, Scr, Scr2, 11, Pt, Mod)
+                )
             end
         end;
         false -> case al_truthy(xa_adt_type_p(Pt, Mod)) of
@@ -147,7 +243,16 @@ xa_emit_tg_struct(Reg, Scr, Scr2, Pt, Mod, Acc) ->
             Drec = xa_typ_data_rec(Pt, Mod),
             Base = al_car(Drec),
             Nvars = xa_list_len(al_nth(1, Drec)),
-            xa_asm(B4, mov_rm(Scr, Reg, 11), test_ri(Scr, 7), jcc("ne", "rt_err_type"), cmp_ri(Scr, (Base * 8)), jcc("l", "rt_err_type"), cmp_ri(Scr, ((Base + Nvars) * 8)), jcc("ge", "rt_err_type"));
+            xa_asm(
+                B4,
+                mov_rm(Scr, Reg, 11),
+                test_ri(Scr, 7),
+                jcc("ne", "rt_err_type"),
+                cmp_ri(Scr, (Base * 8)),
+                jcc("l", "rt_err_type"),
+                cmp_ri(Scr, ((Base + Nvars) * 8)),
+                jcc("ge", "rt_err_type")
+            );
             false -> Acc
         end
     end.
@@ -158,7 +263,30 @@ xa_emit_tg_struct(Reg, Scr, Scr2, Pt, Mod, Acc) ->
 xa_emit_raw_i64_guard(Reg, Scr, Scr2, Lok, Acc) ->
     Errn = ("rt_err_i64_r" ++ al_str(Reg)),
     Lneg = (Lok ++ "n"),
-    xa_asm(Acc, test_ri(Reg, 7), jcc("e", Lok), lea_rm(Scr, Reg, -6), test_ri(Scr, 7), jcc("ne", Errn), mov_rm(Scr, Reg, 10), cmp_ri(Scr, 2), jcc("a", "rt_err_i64raw_ovf"), jcc("b", Lok), mov_rm(Scr, Reg, 18), mov_rm(Scr2, Reg, 2), cmp_ri(Scr2, 0), jcc("l", Lneg), test_rr(Scr, Scr), jcc("s", "rt_err_i64raw_ovf"), jmp(Lok), label(Lneg), mov_ri(Scr2, -9223372036854775808), cmp_rr(Scr, Scr2), jcc("a", "rt_err_i64raw_ovf"), label(Lok)).
+    xa_asm(
+        Acc,
+        test_ri(Reg, 7),
+        jcc("e", Lok),
+        lea_rm(Scr, Reg, -6),
+        test_ri(Scr, 7),
+        jcc("ne", Errn),
+        mov_rm(Scr, Reg, 10),
+        cmp_ri(Scr, 2),
+        jcc("a", "rt_err_i64raw_ovf"),
+        jcc("b", Lok),
+        mov_rm(Scr, Reg, 18),
+        mov_rm(Scr2, Reg, 2),
+        cmp_ri(Scr2, 0),
+        jcc("l", Lneg),
+        test_rr(Scr, Scr),
+        jcc("s", "rt_err_i64raw_ovf"),
+        jmp(Lok),
+        label(Lneg),
+        mov_ri(Scr2, -9223372036854775808),
+        cmp_rr(Scr, Scr2),
+        jcc("a", "rt_err_i64raw_ovf"),
+        label(Lok)
+    ).
 
 %% Core emitter for declared parameter/return runtime type guards across fixnums, raw i64s, primitives, vectors, structs, and ADTs.
 xa_emit_type_guard_core(Pt, Reg, Scr, Scr2, Lok, Allowbig, Mod, Acc) ->
@@ -200,7 +328,19 @@ xa_emit_type_guard_core(Pt, Reg, Scr, Scr2, Lok, Allowbig, Mod, Acc) ->
                                                                 false -> case (Pt =:= "pid") of
                                                                     true -> xa_emit_tg_box_sub(Reg, Scr, 72, Acc);
                                                                     false -> case (Pt =:= "vec") of
-                                                                        true -> xa_asm(Acc, xa_emit_tg_tag(Reg, Scr, 5), mov_rm(Scr, Reg, -5), and_ri(Scr, 248), cmp_ri(Scr, 104), jcc("e", Lok), cmp_ri(Scr, 120), jcc("e", Lok), cmp_ri(Scr, 152), jcc("ne", "rt_err_type"), label(Lok));
+                                                                        true -> xa_asm(
+                                                                            Acc,
+                                                                            xa_emit_tg_tag(Reg, Scr, 5),
+                                                                            mov_rm(Scr, Reg, -5),
+                                                                            and_ri(Scr, 248),
+                                                                            cmp_ri(Scr, 104),
+                                                                            jcc("e", Lok),
+                                                                            cmp_ri(Scr, 120),
+                                                                            jcc("e", Lok),
+                                                                            cmp_ri(Scr, 152),
+                                                                            jcc("ne", "rt_err_type"),
+                                                                            label(Lok)
+                                                                        );
                                                                         false -> case (Pt =:= "pvec") of
                                                                             true -> xa_emit_tg_pvec(Reg, Scr, Scr2, Lok, Mod, Acc);
                                                                             false -> case is_list(Pt) of
@@ -253,7 +393,11 @@ xa_parlocs_has_ext_nonleaf_p(Parlocs, Hasext, Has10) ->
                 true ->
                     R = al_nth(1, Loc),
                     Nh10 = case Has10 of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> (R =:= 10) end,
-                    Nhext = case Hasext of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> ((R =:= 8) orelse (R =:= 9) orelse (R =:= 11)) end,
+                    Nhext = case Hasext of
+                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        _ ->
+                            ((R =:= 8) orelse (R =:= 9) orelse (R =:= 11))
+                    end,
                     xa_parlocs_has_ext_nonleaf_p(al_cdr(Parlocs), Nhext, Nh10);
                 false -> xa_parlocs_has_ext_nonleaf_p(al_cdr(Parlocs), Hasext, Has10)
             end
@@ -298,7 +442,9 @@ xa_emit_param_stores_cf(Parlocs, Idx, Acc) ->
 
 %% Emit function-entry parameter type guards and stores from System V regs (0..5) and thread-local extra-arg slots (`gs:[512+]`).
 xa_emit_param_entry_typed(Parlocs, Ptypes, Idx, Flbl, Allowbig, Mod, Acc) ->
-    case ((Idx =:= 0) andalso (xa_list_len(Parlocs) =< 6) andalso al_truthy(xa_parlocs_has_ext_nonleaf_p(Parlocs, nil, nil))) of
+    case ((Idx =:= 0) andalso
+        (xa_list_len(Parlocs) =< 6) andalso
+        al_truthy(xa_parlocs_has_ext_nonleaf_p(Parlocs, nil, nil))) of
         true -> Arity = xa_list_len(Parlocs),
         B1 = xa_emit_param_guards_pass(Ptypes, 0, Flbl, Allowbig, Mod, Acc, Arity),
         B2 = case (Arity >= 5) of
@@ -335,7 +481,14 @@ xa_emit_param_entry_typed(Parlocs, Ptypes, Idx, Flbl, Allowbig, Mod, Acc) ->
                         false ->
                             X8 = (Xidx * 8),
                             Xoff = (512 + X8),
-                            xa_asm(Acc, mov_rgs(11, 0), mov_rm(0, 11, Xoff), xa_emit_param_type_guard(Pt, 0, Idx, Flbl, Allowbig, Mod), xa_emit_store_loc_acc(Loc, 0), xa_emit_param_entry_typed(al_cdr(Parlocs), Rpt, (Idx + 1), Flbl, Allowbig, Mod))
+                            xa_asm(
+                                Acc,
+                                mov_rgs(11, 0),
+                                mov_rm(0, 11, Xoff),
+                                xa_emit_param_type_guard(Pt, 0, Idx, Flbl, Allowbig, Mod),
+                                xa_emit_store_loc_acc(Loc, 0),
+                                xa_emit_param_entry_typed(al_cdr(Parlocs), Rpt, (Idx + 1), Flbl, Allowbig, Mod)
+                            )
                     end
             end
         end
@@ -386,7 +539,9 @@ xa_body_is_raw_i64_ref_p(Body) ->
     case ((is_list(Body) andalso Body =/= []) andalso al_null(al_cdr(Body))) of
         true ->
             E = al_car(Body),
-            ((is_list(E) andalso E =/= []) andalso is_atom(al_car(E)) andalso (al_str(al_car(E)) =:= "__xa_raw_i64_ref"));
+            ((is_list(E) andalso E =/= []) andalso
+                is_atom(al_car(E)) andalso
+                (al_str(al_car(E)) =:= "__xa_raw_i64_ref"));
         false -> nil
     end.
 
@@ -410,7 +565,10 @@ xa_body_is_raw_i64_ctor_p(Fname, Body, Mod) ->
                     case (Hn =:= "__xa_raw_i64_struct") of
                         true -> true;
                         false -> case (Hn =:= "vec-set") of
-                            true -> ((xa_list_len(al_cdr(E)) =:= 3) andalso is_atom(al_nth(1, E)) andalso is_number(al_nth(2, E)) andalso is_atom(al_nth(3, E)));
+                            true -> ((xa_list_len(al_cdr(E)) =:= 3) andalso
+                                is_atom(al_nth(1, E)) andalso
+                                is_number(al_nth(2, E)) andalso
+                                is_atom(al_nth(3, E)));
                             false -> nil
                         end
                     end;
@@ -561,7 +719,16 @@ xa_emit_prof_entry(Fname, Mod, Acc) ->
                 false ->
                     Fid = al_car(al_cdr(Hit)),
                     Clbl = xa_cat3("xpc_", al_str(Fid), "_c"),
-                    xa_asm(Acc, mov_rrip(10, Clbl), add_ri(10, 1), mov_ripr(Clbl, 10), rdtsc(), shl_ri(2, 32), or_rr(0, 2), mov_mr(4, 0, 0))
+                    xa_asm(
+                        Acc,
+                        mov_rrip(10, Clbl),
+                        add_ri(10, 1),
+                        mov_ripr(Clbl, 10),
+                        rdtsc(),
+                        shl_ri(2, 32),
+                        or_rr(0, 2),
+                        mov_mr(4, 0, 0)
+                    )
             end
         end
     end.
@@ -570,7 +737,17 @@ xa_emit_prof_entry(Fname, Mod, Acc) ->
 xa_emit_sandbox_fuel(Mod, Acc) ->
     case al_null(xa_cmod_sandbox_p(Mod)) of
         true -> Acc;
-        false -> xa_asm(Acc, mov_rgs(0, 328), sub_ri(0, 1), mov_gsr(328, 0), jcc("l", "rt_sandbox_fuel_err"), mov_rgs(0, 504), cmp_rr(4, 0), jcc("be", "rt_sb_stack_err"))
+        false ->
+            xa_asm(
+                Acc,
+                mov_rgs(0, 328),
+                sub_ri(0, 1),
+                mov_gsr(328, 0),
+                jcc("l", "rt_sandbox_fuel_err"),
+                mov_rgs(0, 504),
+                cmp_rr(4, 0),
+                jcc("be", "rt_sb_stack_err")
+            )
     end.
 
 %% Emit a non-sandbox stack-overflow check comparing `rsp` against `gs:[504]` at function entry.
@@ -588,7 +765,13 @@ xa_emit_sandbox_stackchk(Mod, Nslots, Acc) ->
         true -> Acc;
         false -> case (Nslots > 4096) of
             true -> error("Sandbox frame size limit exceeded");
-            false -> xa_asm(Acc, mov_rgs(11, 65472), add_ri(11, (8 * (Nslots + 4))), cmp_rr(4, 11), jcc("be", "rt_sb_stack_err"))
+            false -> xa_asm(
+                Acc,
+                mov_rgs(11, 65472),
+                add_ri(11, (8 * (Nslots + 4))),
+                cmp_rr(4, 11),
+                jcc("be", "rt_sb_stack_err")
+            )
         end
     end.
 
@@ -621,8 +804,26 @@ xa_f64abi_split_params(Params, Ptypes, Idx, Gidx, Fidx, Gprs, F64s) ->
                 false -> al_cdr(Ptypes)
             end,
             case (Pt =:= "f64") of
-                true -> xa_f64abi_split_params(al_cdr(Params), Rpt, (Idx + 1), Gidx, (Fidx + 1), Gprs, [[Pn, Idx, Fidx] | F64s]);
-                false -> xa_f64abi_split_params(al_cdr(Params), Rpt, (Idx + 1), (Gidx + 1), Fidx, [[Pn, Pt, Idx, Gidx] | Gprs], F64s)
+                true ->
+                    xa_f64abi_split_params(
+                        al_cdr(Params),
+                        Rpt,
+                        (Idx + 1),
+                        Gidx,
+                        (Fidx + 1),
+                        Gprs,
+                        [[Pn, Idx, Fidx] | F64s]
+                    );
+                false ->
+                    xa_f64abi_split_params(
+                        al_cdr(Params),
+                        Rpt,
+                        (Idx + 1),
+                        (Gidx + 1),
+                        Fidx,
+                        [[Pn, Pt, Idx, Gidx] | Gprs],
+                        F64s
+                    )
             end
     end.
 
@@ -709,10 +910,14 @@ xa_f64abi_emit_thunks(Thunks, Framesz, Acc) ->
         false ->
             It = al_car(Thunks),
             B1 = xa_asm(Acc, label(al_car(It))),
-            xa_asm(case (Framesz > 0) of
-    true -> xa_asm(B1, add_ri(4, Framesz));
-    false -> B1
-end, jmp(al_cdr(It)), xa_f64abi_emit_thunks(al_cdr(Thunks), Framesz))
+            xa_asm(
+                case (Framesz > 0) of
+                    true -> xa_asm(B1, add_ri(4, Framesz));
+                    false -> B1
+                end,
+                jmp(al_cdr(It)),
+                xa_f64abi_emit_thunks(al_cdr(Thunks), Framesz)
+            )
     end.
 
 %% Compile an `-O2` dual-entry `$f64` function: guarded boxed wrapper (`flbl`/`flbl$u`) plus unboxed XMM body (`flbl$f64`).
@@ -732,7 +937,22 @@ xa_compile_f64abi_fn(Flbl, Fname, Params, Body, Mod) ->
     Parlocs = xa_f64abi_order_parlocs(Params, Env1, nil),
     Bodylbl = (Flbl ++ "$f64_body"),
     Retlbl = (Flbl ++ "$f64_ret"),
-    Ctx0 = make_xa_fnctx(Fname, Bodylbl, Env1, Parlocs, Nslot0, Nslot0, nil, nil, Pnames, nil, nil, nil, 0, Pfix),
+    Ctx0 = make_xa_fnctx(
+        Fname,
+        Bodylbl,
+        Env1,
+        Parlocs,
+        Nslot0,
+        Nslot0,
+        nil,
+        nil,
+        Pnames,
+        nil,
+        nil,
+        nil,
+        0,
+        Pfix
+    ),
     Savedcode = xa_cmod_xcmcode(Mod),
     Savedcold = xa_cmod_xcmcold(Mod),
     Bmod0 = xa_cmod_upd(Mod, ':code', nil, ':cold', nil),
@@ -743,7 +963,11 @@ xa_compile_f64abi_fn(Flbl, Fname, Params, Body, Mod) ->
     Bodycode = lists:reverse(xa_cmod_xcmcode(Bmod1)),
     Coldcode = lists:reverse(xa_cmod_xcmcold(Bmod1)),
     Mx = xa_fnctx_xfcmaxslot(Ctxf),
-    Hascalls = case xa_f64abi_ir_has_calls_p(Bodycode) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> xa_f64abi_ir_has_calls_p(Coldcode) end,
+    Hascalls = case xa_f64abi_ir_has_calls_p(Bodycode) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            xa_f64abi_ir_has_calls_p(Coldcode)
+    end,
     Slots = case (al_truthy(Hascalls) andalso (al_mod(Mx, 2) =:= 0)) of
         true -> (Mx + 1);
         false -> Mx
@@ -794,18 +1018,35 @@ xa_compile_fn_common(Flbl, Fname, Params, Body, Fspecs, Islam, Mod) ->
                 false -> case al_truthy(xa_cmod_sandbox_p(Mod)) of
                     true -> xa_compile_fn_nonleaf(Flbl, Fname, Params, Body, Fspecs, Islam, Boxed, Cset, Mset, Mod);
                     false -> Profon = case al_truthy(xa_cmod_xcmprof(Mod)) of true -> (al_len(Fname) > 0); false -> nil end,
-                    case ((Profon =:= nil orelse Profon =:= []) andalso al_truthy(xa_cmod_o2_p(Mod)) andalso (Islam =:= nil orelse Islam =:= []) andalso (Boxed =:= nil orelse Boxed =:= []) andalso (Cset =:= nil orelse Cset =:= []) andalso (al_len(xa_cmod_xcmobjpfx(Mod)) =:= 0) andalso al_null(xa_cmod_retguard(Mod)) andalso al_null(xa_cmod_contracts_p(Mod)) andalso al_truthy(xa_o2_fn_f64abi_p(Fname, Mod))) of
+                    case ((Profon =:= nil orelse Profon =:= []) andalso
+                        al_truthy(xa_cmod_o2_p(Mod)) andalso
+                        (Islam =:= nil orelse Islam =:= []) andalso
+                        (Boxed =:= nil orelse Boxed =:= []) andalso
+                        (Cset =:= nil orelse Cset =:= []) andalso
+                        (al_len(xa_cmod_xcmobjpfx(Mod)) =:= 0) andalso
+                        al_null(xa_cmod_retguard(Mod)) andalso
+                        al_null(xa_cmod_contracts_p(Mod)) andalso
+                        al_truthy(xa_o2_fn_f64abi_p(Fname, Mod))) of
                         true -> xa_compile_f64abi_fn(Flbl, Fname, Params, Body, Mod);
                         false ->
                             Isxmm = xa_xmm_tco_eligible_p(Fname, Params, Body, Mset, Boxed, Mod),
                             case ((Profon =:= nil orelse Profon =:= []) andalso al_truthy(xa_cmod_o2_p(Mod))) of
                                 true ->
-                                    case ((Isxmm =:= nil orelse Isxmm =:= []) andalso al_truthy(xa_is_leaf_fn_o2_p(Fname, Params, Body, Mset, Cset, Islam, xa_cmod_xcmfuns(Mod)))) of
+                                    case ((Isxmm =:= nil orelse Isxmm =:= []) andalso
+                                        al_truthy(xa_is_leaf_fn_o2_p(Fname, Params, Body, Mset, Cset, Islam, xa_cmod_xcmfuns(Mod)))) of
                                         true -> xa_compile_leaf_fn_o2(Flbl, Fname, Params, Body, Mod);
                                         false -> xa_compile_fn_nonleaf(Flbl, Fname, Params, Body, Fspecs, Islam, Boxed, Cset, Mset, Mod)
                                     end;
                                 false ->
-                                    Isleaf = case (Profon =:= nil orelse Profon =:= []) of true -> case (Isxmm =:= nil orelse Isxmm =:= []) of true -> xa_is_leaf_fn_p(Params, Body, Mset, Cset, Islam, xa_cmod_xcmfuns(Mod)); false -> nil end; false -> nil end,
+                                    Isleaf = case (Profon =:= nil orelse Profon =:= []) of
+                                        true ->
+                                            case (Isxmm =:= nil orelse Isxmm =:= []) of
+                                                true ->
+                                                    xa_is_leaf_fn_p(Params, Body, Mset, Cset, Islam, xa_cmod_xcmfuns(Mod));
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end,
                                     case al_truthy(Isleaf) of
                                         true -> xa_compile_leaf_fn(Flbl, Fname, Params, Body, Mod);
                                         false -> xa_compile_fn_nonleaf(Flbl, Fname, Params, Body, Fspecs, Islam, Boxed, Cset, Mset, Mod)
@@ -852,7 +1093,27 @@ xa_compile_leaf_fn(Flbl, Fname, Params, Body, Mod) ->
 
 %% Decide whether to emit a dual unchecked `$u` entry point bypassing parameter type guards at `-O2`.
 xa_fn_emit_u_entry_p(Ptypes, Arity, Islam, Mod) ->
-    case al_truthy(xa_cmod_o2_p(Mod)) of true -> case (Islam =:= nil orelse Islam =:= []) of true -> case (Arity =< 6) of true -> case al_null(xa_cmod_xcmprof(Mod)) of true -> case al_null(xa_cmod_sandbox_p(Mod)) of true -> case al_null(xa_trace_active_p(Mod)) of true -> xa_ptypes_has_guard_p(Ptypes); false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end.
+    case al_truthy(xa_cmod_o2_p(Mod)) of
+        true ->
+            case (Islam =:= nil orelse Islam =:= []) of
+                true ->
+                    case (Arity =< 6) of
+                        true ->
+                            case al_null(xa_cmod_xcmprof(Mod)) of
+                                true ->
+                                    case al_null(xa_cmod_sandbox_p(Mod)) of
+                                        true ->
+                                            case al_null(xa_trace_active_p(Mod)) of true -> xa_ptypes_has_guard_p(Ptypes); false -> nil end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
 
 %% Seed interprocedural `-O2` non-negativity (`>= 0`) BCE facts onto function parameters at function entry.
 xa_seed_bce_ge0_loop(Ge0s, Fix, Ctx) ->
@@ -927,7 +1188,11 @@ xa_compile_leaf_fn_o2(Flbl, Fname, Params, Body, Mod) ->
     Hasu = xa_fn_emit_u_entry_p(Ptypes, Arity, nil, Bmod1),
     Buf = xa_asm(Savedcode, label(Flbl)),
     Buf_1 = case al_truthy(Hasu) of
-        true -> xa_asm(xa_emit_param_guards_pass(Ptypes, 0, Flbl, Allowbig, Bmod1, Buf, Arity), label((Flbl ++ "$u")));
+        true ->
+            xa_asm(
+                xa_emit_param_guards_pass(Ptypes, 0, Flbl, Allowbig, Bmod1, Buf, Arity),
+                label((Flbl ++ "$u"))
+            );
         false -> Buf
     end,
     Buf_2 = case al_truthy(Hasu) of
@@ -982,7 +1247,15 @@ xa_assign_params_o2(Params, Rmap, Boxed, Slot, Env, Locs, Remregs) ->
                         false -> 0
                     end,
                     Loc_1 = [1, Slot, Bflag],
-                    xa_assign_params_o2(al_cdr(Params), Rmap, Boxed, (Slot + 1), [[Pname | Loc_1] | Env], [Loc_1 | Locs], Remregs)
+                    xa_assign_params_o2(
+                        al_cdr(Params),
+                        Rmap,
+                        Boxed,
+                        (Slot + 1),
+                        [[Pname | Loc_1] | Env],
+                        [Loc_1 | Locs],
+                        Remregs
+                    )
             end
     end.
 
@@ -1040,7 +1313,17 @@ xa_assign_params_xmm_loop(Params, Ptypes, Rmap, Boxed, Slot, Env, Locs, Xmmreg, 
             case (Pt =:= "f64") of
                 true ->
                     Loc = [3, Xmmreg, 0],
-                    xa_assign_params_xmm_loop(al_cdr(Params), Rpt, Rmap, Boxed, Slot, [[Pname | Loc] | Env], [Loc | Locs], (Xmmreg + 1), Remregs);
+                    xa_assign_params_xmm_loop(
+                        al_cdr(Params),
+                        Rpt,
+                        Rmap,
+                        Boxed,
+                        Slot,
+                        [[Pname | Loc] | Env],
+                        [Loc | Locs],
+                        (Xmmreg + 1),
+                        Remregs
+                    );
                 false ->
                     Isbox = al_null(al_null(xa_avl_get(Pname, Boxed))),
                     Hit = case al_truthy(Isbox) of
@@ -1050,14 +1333,34 @@ xa_assign_params_xmm_loop(Params, Ptypes, Rmap, Boxed, Slot, Env, Locs, Xmmreg, 
                     case al_null((Hit =:= nil orelse Hit =:= [])) of
                         true ->
                             Loc_1 = [0, al_cdr(Hit), 0],
-                            xa_assign_params_xmm_loop(al_cdr(Params), Rpt, Rmap, Boxed, Slot, [[Pname | Loc_1] | Env], [Loc_1 | Locs], Xmmreg, Remregs);
+                            xa_assign_params_xmm_loop(
+                                al_cdr(Params),
+                                Rpt,
+                                Rmap,
+                                Boxed,
+                                Slot,
+                                [[Pname | Loc_1] | Env],
+                                [Loc_1 | Locs],
+                                Xmmreg,
+                                Remregs
+                            );
                         false ->
                             Bflag = case al_truthy(Isbox) of
                                 true -> 1;
                                 false -> 0
                             end,
                             Loc_2 = [1, Slot, Bflag],
-                            xa_assign_params_xmm_loop(al_cdr(Params), Rpt, Rmap, Boxed, (Slot + 1), [[Pname | Loc_2] | Env], [Loc_2 | Locs], Xmmreg, Remregs)
+                            xa_assign_params_xmm_loop(
+                                al_cdr(Params),
+                                Rpt,
+                                Rmap,
+                                Boxed,
+                                (Slot + 1),
+                                [[Pname | Loc_2] | Env],
+                                [Loc_2 | Locs],
+                                Xmmreg,
+                                Remregs
+                            )
                     end
             end
     end.
@@ -1085,7 +1388,9 @@ xa_o2_cf_loop_regs(Fname, Params, Body, Mset, Mod) ->
 xa_maybe_licm_fn(Body, Bodylbl, Pnames, Mset, Boxed, Ctx0, Bmod0) ->
     case (al_null(xa_cmod_o2_p(Bmod0)) orelse (al_len(Bodylbl) =:= 0)) of
         true -> [Body, Ctx0, nil, nil, Bmod0];
-        false -> case (al_truthy(xa_str_is_licm_p(xa_fnctx_xfcfn(Ctx0))) orelse al_truthy(xa_str_list_mentions_licm_p(Pnames)) orelse al_truthy(xa_expr_mentions_licm_p(Body))) of
+        false -> case (al_truthy(xa_str_is_licm_p(xa_fnctx_xfcfn(Ctx0))) orelse
+            al_truthy(xa_str_list_mentions_licm_p(Pnames)) orelse
+            al_truthy(xa_expr_mentions_licm_p(Body))) of
             true -> [Body, Ctx0, nil, nil, Bmod0];
             false -> Invset = xa_licm_inv_params(xa_fnctx_xfcfn(Ctx0), Pnames, Mset, Boxed, Body),
             case (Invset =:= nil orelse Invset =:= []) of
@@ -1116,7 +1421,19 @@ xa_compile_fn_setup(Flbl, Fname, Params, Body, Fspecs, Islam, Boxed, Cset, Mset,
     Env0 = xa_add_fvar_env(Fspecs, 0, nil),
     Isxmm = xa_xmm_tco_eligible_p(Fname, Params, Body, Mset, Boxed, Mod),
     Arity = xa_list_len(Params),
-    Cfregs = case (al_truthy(xa_cmod_o2_p(Mod)) andalso (Islam =:= nil orelse Islam =:= []) andalso (Cset =:= nil orelse Cset =:= []) andalso (Mset =:= nil orelse Mset =:= []) andalso (Boxed =:= nil orelse Boxed =:= []) andalso al_null(xa_cmod_xcmprof(Mod)) andalso al_null(xa_cmod_sandbox_p(Mod)) andalso (xa_cmod_trace_fn(Mod) =:= nil) andalso (al_len(Fname) > 0) andalso (Isxmm =:= nil orelse Isxmm =:= []) andalso (Arity >= 4) andalso (Arity =< 6) andalso al_truthy(xa_fn_has_self_tco(Fname, Arity, Body))) of
+    Cfregs = case (al_truthy(xa_cmod_o2_p(Mod)) andalso
+        (Islam =:= nil orelse Islam =:= []) andalso
+        (Cset =:= nil orelse Cset =:= []) andalso
+        (Mset =:= nil orelse Mset =:= []) andalso
+        (Boxed =:= nil orelse Boxed =:= []) andalso
+        al_null(xa_cmod_xcmprof(Mod)) andalso
+        al_null(xa_cmod_sandbox_p(Mod)) andalso
+        (xa_cmod_trace_fn(Mod) =:= nil) andalso
+        (al_len(Fname) > 0) andalso
+        (Isxmm =:= nil orelse Isxmm =:= []) andalso
+        (Arity >= 4) andalso
+        (Arity =< 6) andalso
+        al_truthy(xa_fn_has_self_tco(Fname, Arity, Body))) of
         true -> xa_o2_cf_loop_regs(Fname, Params, Body, Mset, Mod);
         false -> nil
     end,
@@ -1125,7 +1442,17 @@ xa_compile_fn_setup(Flbl, Fname, Params, Body, Fspecs, Islam, Boxed, Cset, Mset,
         false -> Cfregs
     end,
     Pas = case al_truthy(Isxmm) of
-        true -> xa_assign_params_xmm(Fname, Params, Body, xa_typ_fn_params(Fname, Mod), Regs, Boxed, Startslot, Env0, Mod);
+        true -> xa_assign_params_xmm(
+            Fname,
+            Params,
+            Body,
+            xa_typ_fn_params(Fname, Mod),
+            Regs,
+            Boxed,
+            Startslot,
+            Env0,
+            Mod
+        );
         false -> case (al_truthy(xa_cmod_o2_p(Mod)) andalso (Arity > 3)) of
             true -> xa_assign_params_o2_entry(Fname, Params, Body, Regs, Boxed, Startslot, Env0);
             false -> xa_assign_params(Params, Regs, Boxed, Startslot, Env0, nil)
@@ -1137,8 +1464,40 @@ xa_compile_fn_setup(Flbl, Fname, Params, Body, Fspecs, Islam, Boxed, Cset, Mset,
     Freeregs = al_nth(3, Pas),
     Canself = ((Islam =:= nil orelse Islam =:= []) andalso (Cset =:= nil orelse Cset =:= [])),
     case al_truthy(Canself) of
-        true -> xa_compile_fn_body(Flbl, Fname, xa_fn_body_label(Flbl, Mod), Params, Body, Islam, Boxed, Cset, Mset, Env1, Parlocs, Nextslot, Freeregs, Mod);
-        false -> xa_compile_fn_body(Flbl, Fname, "", Params, Body, Islam, Boxed, Cset, Mset, Env1, Parlocs, Nextslot, Freeregs, Mod)
+        true ->
+            xa_compile_fn_body(
+                Flbl,
+                Fname,
+                xa_fn_body_label(Flbl, Mod),
+                Params,
+                Body,
+                Islam,
+                Boxed,
+                Cset,
+                Mset,
+                Env1,
+                Parlocs,
+                Nextslot,
+                Freeregs,
+                Mod
+            );
+        false ->
+            xa_compile_fn_body(
+                Flbl,
+                Fname,
+                "",
+                Params,
+                Body,
+                Islam,
+                Boxed,
+                Cset,
+                Mset,
+                Env1,
+                Parlocs,
+                Nextslot,
+                Freeregs,
+                Mod
+            )
     end.
 
 %% Emit a streamlined `-O2` function prologue for proven non-allocating functions without zero-initializing GC spill slots.
@@ -1158,7 +1517,11 @@ xa_rt_pro_noalloc(Nslots, Acc) ->
 %% Check that a form or builtin name is not shadowed by function parameters, module functions, or globals for shrink-wrapping.
 xa_sw_unshad_p(Hn, Pnames, Mod) ->
     Low = string:lowercase(Hn),
-    (al_null(xa_pnames_find_idx(Hn, Pnames, 0)) andalso al_null(xa_pnames_find_idx(Low, Pnames, 0)) andalso al_null(xa_sb_get(Hn, xa_cmod_xcmfuns(Mod))) andalso al_null(xa_sb_get(Low, xa_cmod_xcmfuns(Mod))) andalso al_null(xa_sb_get(Low, xa_cmod_xcmglobs(Mod)))).
+    (al_null(xa_pnames_find_idx(Hn, Pnames, 0)) andalso
+        al_null(xa_pnames_find_idx(Low, Pnames, 0)) andalso
+        al_null(xa_sb_get(Hn, xa_cmod_xcmfuns(Mod))) andalso
+        al_null(xa_sb_get(Low, xa_cmod_xcmfuns(Mod))) andalso
+        al_null(xa_sb_get(Low, xa_cmod_xcmglobs(Mod)))).
 
 %% Classify a quoted datum (`nil`, fixnum, or symbol) as a shrink-wrap fast-return atom descriptor.
 xa_sw_qval_atom(Qv) ->
@@ -1196,7 +1559,11 @@ xa_sw_leaf_val(Expr, Pnames, Mod) ->
                         end
                     end
                 end;
-                false -> case ((is_list(Expr) andalso Expr =/= []) andalso is_atom(al_car(Expr)) andalso (al_str(al_car(Expr)) =:= "quote") andalso al_pairp(al_cdr(Expr)) andalso al_null(al_cdr(al_cdr(Expr)))) of
+                false -> case ((is_list(Expr) andalso Expr =/= []) andalso
+                    is_atom(al_car(Expr)) andalso
+                    (al_str(al_car(Expr)) =:= "quote") andalso
+                    al_pairp(al_cdr(Expr)) andalso
+                    al_null(al_cdr(al_cdr(Expr)))) of
                     true -> xa_sw_qval_atom(al_nth(1, Expr));
                     false -> nil
                 end
@@ -1211,11 +1578,19 @@ xa_sw_fx_operand(E, Pnames, Ctx, Allowbig) ->
         false -> case is_atom(E) of
             true -> Nm = al_str(E),
             Pidx = xa_pnames_find_idx(Nm, Pnames, 0),
-            case (al_null((Pidx =:= nil orelse Pidx =:= [])) andalso (Allowbig =:= nil orelse Allowbig =:= []) andalso (xa_lex_lookup(Nm, xa_fnctx_xfcfix(Ctx)) =:= 1)) of
+            case (al_null((Pidx =:= nil orelse Pidx =:= [])) andalso
+                (Allowbig =:= nil orelse Allowbig =:= []) andalso
+                (xa_lex_lookup(Nm, xa_fnctx_xfcfix(Ctx)) =:= 1)) of
                 true -> [reg, xa_arg_reg(Pidx)];
                 false -> nil
             end;
-            false -> case ((is_list(E) andalso E =/= []) andalso is_atom(al_car(E)) andalso (al_str(al_car(E)) =:= "quote") andalso al_pairp(al_cdr(E)) andalso al_null(al_cdr(al_cdr(E))) andalso is_number(al_nth(1, E)) andalso al_truthy(xa_fixnum_fits(al_nth(1, E)))) of
+            false -> case ((is_list(E) andalso E =/= []) andalso
+                is_atom(al_car(E)) andalso
+                (al_str(al_car(E)) =:= "quote") andalso
+                al_pairp(al_cdr(E)) andalso
+                al_null(al_cdr(al_cdr(E))) andalso
+                is_number(al_nth(1, E)) andalso
+                al_truthy(xa_fixnum_fits(al_nth(1, E)))) of
                 true -> [imm, (al_nth(1, E) * 8)];
                 false -> nil
             end
@@ -1301,11 +1676,14 @@ xa_sw_test_loop(Wl, Pnames, Ctx, Allowbig, Mod) ->
             Depth = al_cdr(It),
             case (Depth > 4) of
                 true -> nil;
-                false -> case ((Expr =:= nil orelse Expr =:= []) orelse (is_number(Expr) andalso al_truthy(xa_fixnum_fits(Expr)))) of
+                false -> case ((Expr =:= nil orelse Expr =:= []) orelse
+                    (is_number(Expr) andalso al_truthy(xa_fixnum_fits(Expr)))) of
                     true -> xa_sw_test_loop(Rem, Pnames, Ctx, Allowbig, Mod);
                     false -> case is_atom(Expr) of
                         true -> Nm = al_str(Expr),
-                        case (al_null(al_null(xa_pnames_find_idx(Nm, Pnames, 0))) orelse (((Nm =:= "t") orelse (Nm =:= "nil")) andalso al_null(xa_sb_get(string:lowercase(Nm), xa_cmod_xcmglobs(Mod))))) of
+                        case (al_null(al_null(xa_pnames_find_idx(Nm, Pnames, 0))) orelse
+                            (((Nm =:= "t") orelse (Nm =:= "nil")) andalso
+                                al_null(xa_sb_get(string:lowercase(Nm), xa_cmod_xcmglobs(Mod))))) of
                             true -> xa_sw_test_loop(Rem, Pnames, Ctx, Allowbig, Mod);
                             false -> nil
                         end;
@@ -1321,12 +1699,14 @@ xa_sw_test_loop(Wl, Pnames, Ctx, Allowbig, Mod) ->
                                     false -> case ((Argc =:= 1) andalso ((Hn =:= "null") orelse (Hn =:= "not"))) of
                                         true -> xa_sw_test_loop([[al_car(Args) | (Depth + 1)] | Rem], Pnames, Ctx, Allowbig, Mod);
                                         false -> case ((Argc =:= 1) andalso (not al_null(xa_sw_tag_of_pred(Hn)))) of
-                                            true -> case (is_atom(al_car(Args)) andalso (not al_null(xa_pnames_find_idx(al_str(al_car(Args)), Pnames, 0)))) of
+                                            true -> case (is_atom(al_car(Args)) andalso
+                                                (not al_null(xa_pnames_find_idx(al_str(al_car(Args)), Pnames, 0)))) of
                                                 true -> xa_sw_test_loop(Rem, Pnames, Ctx, Allowbig, Mod);
                                                 false -> nil
                                             end;
                                             false -> case ((Argc =:= 1) andalso (Hn =:= "numberp")) of
-                                                true -> case (is_atom(al_car(Args)) andalso (not al_null(xa_pnames_find_idx(al_str(al_car(Args)), Pnames, 0)))) of
+                                                true -> case (is_atom(al_car(Args)) andalso
+                                                    (not al_null(xa_pnames_find_idx(al_str(al_car(Args)), Pnames, 0)))) of
                                                     true -> xa_sw_test_loop(Rem, Pnames, Ctx, Allowbig, Mod);
                                                     false -> nil
                                                 end;
@@ -1335,7 +1715,9 @@ xa_sw_test_loop(Wl, Pnames, Ctx, Allowbig, Mod) ->
                                                         true -> xa_sw_test_loop(Rem, Pnames, Ctx, Allowbig, Mod);
                                                         false -> nil
                                                     end;
-                                                    false -> case ((Argc =:= 2) andalso (not al_null(xa_sw_fxcmp_cc(Hn))) andalso al_null(al_null(xa_sw_match_fx_args(al_car(Args), al_nth(1, Args), Pnames, Ctx, Allowbig)))) of
+                                                    false -> case ((Argc =:= 2) andalso
+                                                        (not al_null(xa_sw_fxcmp_cc(Hn))) andalso
+                                                        al_null(al_null(xa_sw_match_fx_args(al_car(Args), al_nth(1, Args), Pnames, Ctx, Allowbig)))) of
                                                         true -> xa_sw_test_loop(Rem, Pnames, Ctx, Allowbig, Mod);
                                                         false -> nil
                                                     end
@@ -1353,7 +1735,23 @@ xa_sw_test_loop(Wl, Pnames, Ctx, Allowbig, Mod) ->
 
 %% Recognize an unshadowed 3-argument `(if test then else)` form for shrink-wrap analysis.
 xa_sw_is_if3_p(Expr, Pnames, Mod) ->
-    case (is_list(Expr) andalso Expr =/= []) of true -> case is_atom(al_car(Expr)) of true -> case (al_str(al_car(Expr)) =:= "if") of true -> case (xa_list_len(al_cdr(Expr)) =:= 3) of true -> xa_sw_unshad_p("if", Pnames, Mod); false -> nil end; false -> nil end; false -> nil end; false -> nil end.
+    case (is_list(Expr) andalso Expr =/= []) of
+        true ->
+            case is_atom(al_car(Expr)) of
+                true ->
+                    case (al_str(al_car(Expr)) =:= "if") of
+                        true ->
+                            case (xa_list_len(al_cdr(Expr)) =:= 3) of
+                                true ->
+                                    xa_sw_unshad_p("if", Pnames, Mod);
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
 
 %% Recognize a frameless leaf return or 1-level nested `(if ...)` with at least one frameless leaf arm for shrink-wrapping.
 xa_sw_branch1(E, Pnames, Ctx, Allowbig, Mod) ->
@@ -1491,7 +1889,14 @@ xa_sw_emit_nump(Reg, Wanttrue, Lbl, Mod) ->
         false ->
             Lp = xa_cmod_label(".Lsn", Mod),
             Lok = al_car(Lp),
-            xa_emit(xa_emit(al_cdr(Lp), test_ri(Reg, 7)), jcc("e", Lok), lea_rm(10, Reg, -6), test_ri(10, 7), jcc("ne", Lbl), label(Lok))
+            xa_emit(
+                xa_emit(al_cdr(Lp), test_ri(Reg, 7)),
+                jcc("e", Lok),
+                lea_rm(10, Reg, -6),
+                test_ri(10, 7),
+                jcc("ne", Lbl),
+                label(Lok)
+            )
     end.
 
 %% Push a sequence of short-circuit branch items onto the shrink-wrap branch emission stack.
@@ -1499,13 +1904,18 @@ xa_sw_push_chain_brs(Revargs, Lastwt, Lastlbl, Midwt, Midlbl, Rem) ->
     case (Revargs =:= nil orelse Revargs =:= []) of
         true -> Rem;
         false ->
-            It = [br, al_car(Revargs), case (Rem =:= nil orelse Rem =:= []) of
-    true -> Lastwt;
-    false -> Midwt
-end, case (Rem =:= nil orelse Rem =:= []) of
-    true -> Lastlbl;
-    false -> Midlbl
-end],
+            It = [
+                br,
+                al_car(Revargs),
+                case (Rem =:= nil orelse Rem =:= []) of
+                    true -> Lastwt;
+                    false -> Midwt
+                end,
+                case (Rem =:= nil orelse Rem =:= []) of
+                    true -> Lastlbl;
+                    false -> Midlbl
+                end
+            ],
             xa_sw_push_chain_brs(al_cdr(Revargs), Lastwt, Lastlbl, Midwt, Midlbl, [It | Rem])
     end.
 
@@ -1523,9 +1933,9 @@ end | Rem];
         false -> case al_null(al_cdr(Args)) of
             true -> [Mod | [[br, al_car(Args), Wanttrue, Lbl] | Rem]];
             false -> case al_truthy(case al_truthy(Isand) of
-    true -> (Wanttrue =:= nil orelse Wanttrue =:= []);
-    false -> Wanttrue
-end) of
+                true -> (Wanttrue =:= nil orelse Wanttrue =:= []);
+                false -> Wanttrue
+            end) of
                 true -> [Mod | xa_sw_push_chain_brs(lists:reverse(Args), Wanttrue, Lbl, Wanttrue, Lbl, Rem)];
                 false -> Lp = xa_cmod_label(".Lsws", Mod),
                 Lskip = al_car(Lp),
@@ -1551,14 +1961,29 @@ xa_sw_emit_br_head(Expr, Wanttrue, Lbl, Rem, Pnames, Ctx, Allowbig, Mod) ->
             true -> Ar_1 = xa_sw_push_andor(nil, Args, Wanttrue, Lbl, Rem, Mod),
             xa_sw_br_loop(al_cdr(Ar_1), Pnames, Ctx, Allowbig, al_car(Ar_1));
             false -> case ((Hn =:= "null") orelse (Hn =:= "not")) of
-                true -> xa_sw_br_loop([[br, al_car(Args), (Wanttrue =:= nil orelse Wanttrue =:= []), Lbl] | Rem], Pnames, Ctx, Allowbig, Mod);
+                true -> xa_sw_br_loop(
+                    [[br, al_car(Args), (Wanttrue =:= nil orelse Wanttrue =:= []), Lbl] | Rem],
+                    Pnames,
+                    Ctx,
+                    Allowbig,
+                    Mod
+                );
                 false -> Tag = xa_sw_tag_of_pred(Hn),
                 case al_null((Tag =:= nil orelse Tag =:= [])) of
                     true -> Reg = xa_arg_reg(xa_pnames_find_idx(al_str(al_car(Args)), Pnames, 0)),
-                    xa_emit(Mod, lea_rm(10, Reg, (0 - Tag)), test_ri(10, 7), jcc(case al_truthy(Wanttrue) of
-    true -> "e";
-    false -> "ne"
-end, Lbl), xa_sw_br_loop(Rem, Pnames, Ctx, Allowbig));
+                    xa_emit(
+                        Mod,
+                        lea_rm(10, Reg, (0 - Tag)),
+                        test_ri(10, 7),
+                        jcc(
+                            case al_truthy(Wanttrue) of
+                                true -> "e";
+                                false -> "ne"
+                            end,
+                            Lbl
+                        ),
+                        xa_sw_br_loop(Rem, Pnames, Ctx, Allowbig)
+                    );
                     false -> case (Hn =:= "numberp") of
                         true -> Reg_1 = xa_arg_reg(xa_pnames_find_idx(al_str(al_car(Args)), Pnames, 0)),
                         xa_sw_br_loop(Rem, Pnames, Ctx, Allowbig, xa_sw_emit_nump(Reg_1, Wanttrue, Lbl, Mod));
@@ -1567,7 +1992,13 @@ end, Lbl), xa_sw_br_loop(Rem, Pnames, Ctx, Allowbig));
                             xa_sw_br_loop(Rem, Pnames, Ctx, Allowbig, xa_sw_emit_eq(al_car(Ep), al_cdr(Ep), Wanttrue, Lbl, Mod));
                             false -> Cc = xa_sw_fxcmp_cc(Hn),
                             Fp = xa_sw_match_fx_args(al_car(Args), al_nth(1, Args), Pnames, Ctx, Allowbig),
-                            xa_sw_br_loop(Rem, Pnames, Ctx, Allowbig, xa_sw_emit_fxcmp(al_car(Fp), al_cdr(Fp), Cc, Wanttrue, Lbl, Mod))
+                            xa_sw_br_loop(
+                                Rem,
+                                Pnames,
+                                Ctx,
+                                Allowbig,
+                                xa_sw_emit_fxcmp(al_car(Fp), al_cdr(Fp), Cc, Wanttrue, Lbl, Mod)
+                            )
                         end
                     end
                 end
@@ -1605,10 +2036,18 @@ xa_sw_br_loop(Stk, Pnames, Ctx, Allowbig, Mod) ->
                                 Pidx = xa_pnames_find_idx(Nm, Pnames, 0),
                                 case al_null((Pidx =:= nil orelse Pidx =:= [])) of
                                     true ->
-                                        xa_emit(Mod, cmp_ri(xa_arg_reg(Pidx), 7), jcc(case al_truthy(Wanttrue) of
-    true -> "ne";
-    false -> "e"
-end, Lbl), xa_sw_br_loop(Rem, Pnames, Ctx, Allowbig));
+                                        xa_emit(
+                                            Mod,
+                                            cmp_ri(xa_arg_reg(Pidx), 7),
+                                            jcc(
+                                                case al_truthy(Wanttrue) of
+                                                    true -> "ne";
+                                                    false -> "e"
+                                                end,
+                                                Lbl
+                                            ),
+                                            xa_sw_br_loop(Rem, Pnames, Ctx, Allowbig)
+                                        );
                                     false ->
                                         Truthy = (Nm =:= "t"),
                                         M1_2 = case (Truthy =:= Wanttrue) of
@@ -1681,7 +2120,22 @@ xa_compile_fn_body(Flbl, Fname, Bodylbl, Params, Body, Islam, Boxed, Cset, Mset,
     Allowbig = xa_body_is_raw_i64_ctor_p(Fname, Origbody, Mod),
     Pfix = xa_seed_param_fix(Fname, Pnames, Mset, Allowbig, Mod),
     Rg = xa_fn_ret_guard_type(Fname, Params, Body, Origbody, Mset, Allowbig, Mod),
-    Ctx00 = make_xa_fnctx(Fname, Bodylbl, Env1, Parlocs, Nextslot, Nextslot, Boxed, Cset, Pnames, Mset, nil, Freeregs, 0, Pfix),
+    Ctx00 = make_xa_fnctx(
+        Fname,
+        Bodylbl,
+        Env1,
+        Parlocs,
+        Nextslot,
+        Nextslot,
+        Boxed,
+        Cset,
+        Pnames,
+        Mset,
+        nil,
+        Freeregs,
+        0,
+        Pfix
+    ),
     Ctx0 = xa_seed_o2_bce_facts(Fname, Ctx00, Mod),
     Savedcode = xa_cmod_xcmcode(Mod),
     Savedcold = xa_cmod_xcmcold(Mod),
@@ -1703,7 +2157,19 @@ xa_compile_fn_body(Flbl, Fname, Bodylbl, Params, Body, Islam, Boxed, Cset, Mset,
     Profraw = xa_prof_raw_bytes(Fname, Bmod1),
     Ptypes = xa_typ_fn_params(Fname, Bmod1),
     Hasu = xa_fn_emit_u_entry_p(Ptypes, Arity, Islam, Bmod1),
-    Cansw = case al_truthy(xa_cmod_o2_p(Bmod1)) of true -> (al_null(xa_cmod_xcmprof(Bmod1)) andalso al_null(xa_cmod_sandbox_p(Bmod1)) andalso al_null(xa_trace_active_p(Bmod1)) andalso (Islam =:= nil orelse Islam =:= []) andalso (Boxed =:= nil orelse Boxed =:= []) andalso (Cset =:= nil orelse Cset =:= []) andalso al_null(xa_parlocs_has_kind3_p(Parlocs)) andalso (Rg =:= nil orelse Rg =:= []) andalso (Arity =< 6)); false -> nil end,
+    Cansw = case al_truthy(xa_cmod_o2_p(Bmod1)) of
+        true ->
+            (al_null(xa_cmod_xcmprof(Bmod1)) andalso
+                al_null(xa_cmod_sandbox_p(Bmod1)) andalso
+                al_null(xa_trace_active_p(Bmod1)) andalso
+                (Islam =:= nil orelse Islam =:= []) andalso
+                (Boxed =:= nil orelse Boxed =:= []) andalso
+                (Cset =:= nil orelse Cset =:= []) andalso
+                al_null(xa_parlocs_has_kind3_p(Parlocs)) andalso
+                (Rg =:= nil orelse Rg =:= []) andalso
+                (Arity =< 6));
+        false -> nil
+    end,
     Swres = case al_truthy(Cansw) of
         true -> xa_maybe_emit_shrinkwrap(Compbody, Pnames, Ctx0, Allowbig, Bmod1);
         false -> nil
@@ -1714,14 +2180,50 @@ xa_compile_fn_body(Flbl, Fname, Bodylbl, Params, Body, Islam, Boxed, Cset, Mset,
     end,
     Buf = xa_asm(Savedcode, label(Flbl)),
     Buf_1 = case al_truthy(Hasu) of
-        true -> xa_asm(xa_emit_param_guards_pass(Ptypes, 0, Flbl, Allowbig, Bmod2, Buf, Arity), label((Flbl ++ "$u")));
+        true ->
+            xa_asm(
+                xa_emit_param_guards_pass(Ptypes, 0, Flbl, Allowbig, Bmod2, Buf, Arity),
+                label((Flbl ++ "$u"))
+            );
         false -> Buf
     end,
     Buf_2 = case (Swres =:= nil orelse Swres =:= []) of
         true -> Buf_1;
         false -> xa_asm(xa_rev_prepend(lists:reverse(xa_cmod_xcmcode(Bmod2)), Buf_1), label(al_car(Swres)))
     end,
-    Isnoalloc = case al_truthy(xa_cmod_o2_p(Bmod2)) of true -> case al_null(xa_cmod_xcmprof(Bmod2)) of true -> case al_null(xa_cmod_sandbox_p(Bmod2)) of true -> case (Islam =:= nil orelse Islam =:= []) of true -> case (Boxed =:= nil orelse Boxed =:= []) of true -> case (Cset =:= nil orelse Cset =:= []) of true -> case al_null(xa_parlocs_has_kind3_p(Parlocs)) of true -> case (not al_truthy(xa_trace_matches_p(xa_cmod_trace_fn(Bmod2), Fname))) of true -> xa_o2_fn_noalloc_p(Fname, Bmod2); false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end,
+    Isnoalloc = case al_truthy(xa_cmod_o2_p(Bmod2)) of
+        true ->
+            case al_null(xa_cmod_xcmprof(Bmod2)) of
+                true ->
+                    case al_null(xa_cmod_sandbox_p(Bmod2)) of
+                        true ->
+                            case (Islam =:= nil orelse Islam =:= []) of
+                                true ->
+                                    case (Boxed =:= nil orelse Boxed =:= []) of
+                                        true ->
+                                            case (Cset =:= nil orelse Cset =:= []) of
+                                                true ->
+                                                    case al_null(xa_parlocs_has_kind3_p(Parlocs)) of
+                                                        true ->
+                                                            case (not al_truthy(xa_trace_matches_p(xa_cmod_trace_fn(Bmod2), Fname))) of
+                                                                true ->
+                                                                    xa_o2_fn_noalloc_p(Fname, Bmod2);
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end,
     Pfx = xa_emit_prologue_stack_guard(Bmod2, nil),
     Pfx_1 = xa_emit_lam_clo_save(Islam, Pfx),
     Pfx_2 = case al_truthy(Hasu) of
@@ -1736,13 +2238,28 @@ xa_compile_fn_body(Flbl, Fname, Bodylbl, Params, Body, Islam, Boxed, Cset, Mset,
     Chunks = [lists:reverse(Pfx_7), Bodycode, Coldcode, Licmcold],
     Dyn = case (al_truthy(Isnoalloc) orelse (not al_truthy(xa_cmod_o2_p(Bmod2)))) of
         true -> nil;
-        false -> xa_gcd_run(Chunks, Nslots, 3, xa_cmod_xcmdata(Bmod2), xa_cmod_xcmdata(Mod), #{}, al_wrap((al_len(al_car(Chunks)) + al_len(Bodycode))))
+        false ->
+            xa_gcd_run(
+                Chunks,
+                Nslots,
+                3,
+                xa_cmod_xcmdata(Bmod2),
+                xa_cmod_xcmdata(Mod),
+                #{},
+                al_wrap((al_len(al_car(Chunks)) + al_len(Bodycode)))
+            )
     end,
     Buf_3 = case al_truthy(Isnoalloc) of
         true -> xa_rt_pro_noalloc(Nslots, Buf_2);
         false -> case (Dyn =:= nil orelse Dyn =:= []) of
             true -> xa_rt_pro_with(Nslots, Profraw, xa_emit_sandbox_stackchk(Bmod2, Nslots, Buf_2));
-            false -> xa_rt_pro_dyn(Nslots, Profraw, al_nth(2, Dyn), al_car(Dyn), xa_emit_sandbox_stackchk(Bmod2, Nslots, Buf_2))
+            false -> xa_rt_pro_dyn(
+                Nslots,
+                Profraw,
+                al_nth(2, Dyn),
+                al_car(Dyn),
+                xa_emit_sandbox_stackchk(Bmod2, Nslots, Buf_2)
+            )
         end
     end,
     Buf_4 = case (Dyn =:= nil orelse Dyn =:= []) of
@@ -1864,7 +2381,18 @@ xa_trace_retcnt_defs(Names, Funs, Declarations, Acc) ->
                 true -> -1;
                 false -> 1
             end,
-            Item = [Name, nil, Arity, 0, Body, nil, nil, nil, case ExternP of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> ScalarP end, Params],
+            Item = [
+                Name,
+                nil,
+                Arity,
+                0,
+                Body,
+                nil,
+                nil,
+                nil,
+                case ExternP of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> ScalarP end,
+                Params
+            ],
             xa_trace_retcnt_defs(al_cdr(Names), Funs, Declarations, [Item | Acc])
     end.
 
@@ -1872,16 +2400,44 @@ xa_trace_retcnt_defs(Names, Funs, Declarations, Acc) ->
 xa_trace_retcounts(Mod) ->
     Funs = xa_cmod_xcmfuns(Mod),
     Declarations = xa_nth_safe(5, xa_cmod_cflags(Mod)),
-    Defs = xa_trace_retcnt_defs(case (Funs =:= nil orelse Funs =:= []) of
-    true -> nil;
-    false -> maps:keys(Funs)
-end, Funs, Declarations, nil),
+    Defs = xa_trace_retcnt_defs(
+        case (Funs =:= nil orelse Funs =:= []) of
+            true -> nil;
+            false -> maps:keys(Funs)
+        end,
+        Funs,
+        Declarations,
+        nil
+    ),
     Seed = xa_air_l_fnsigs_to_retmap_defs(Defs, #{}),
     xa_air_l_retcnt_fp_loop(Defs, Seed, al_wrap((xa_list_len(Defs) + 2))).
 
 %% Test whether a compiler runtime flag consumes the following argv element as its value.
 xa_cli_val_flag_p(A) ->
-    xa_str_in(A, "--call", "--args", "--arg", "--int-arg", "--file-arg", "--file-arg2", "--aln-file-arg", "--aln-manifest", "--out", "--out-elf", "--out-elf-hex", "--jit-aln", "--gc-size", "--gc-thresh", "-s", "--bench", "--repl-init", "--repl-step", "--repl-reply", "--turn-sep", "--script-file").
+    xa_str_in(
+        A,
+        "--call",
+        "--args",
+        "--arg",
+        "--int-arg",
+        "--file-arg",
+        "--file-arg2",
+        "--aln-file-arg",
+        "--aln-manifest",
+        "--out",
+        "--out-elf",
+        "--out-elf-hex",
+        "--jit-aln",
+        "--gc-size",
+        "--gc-thresh",
+        "-s",
+        "--bench",
+        "--repl-init",
+        "--repl-step",
+        "--repl-reply",
+        "--turn-sep",
+        "--script-file"
+    ).
 
 %% Scan an argv tail (excluding `argv[0]`) before `--` for `--no-typecheck`, skipping values of value-taking flags.
 xa_cli_no_typecheck_loop(Argv) ->
@@ -1927,7 +2483,16 @@ xa_cli_no_typecheck_p() ->
 xa_cflags_with_no_tc(Cflags, NoTc) ->
     case (NoTc =:= nil orelse NoTc =:= []) of
         true -> Cflags;
-        false -> [xa_nth_safe(0, Cflags), xa_nth_safe(1, Cflags), xa_nth_safe(2, Cflags), xa_nth_safe(3, Cflags), xa_nth_safe(4, Cflags), xa_nth_safe(5, Cflags), true]
+        false ->
+            [
+                xa_nth_safe(0, Cflags),
+                xa_nth_safe(1, Cflags),
+                xa_nth_safe(2, Cflags),
+                xa_nth_safe(3, Cflags),
+                xa_nth_safe(4, Cflags),
+                xa_nth_safe(5, Cflags),
+                true
+            ]
     end.
 
 %% Report whether static type checking is disabled on `mod` (`cflags` slot 6 = `no-tc`).
@@ -1940,7 +2505,20 @@ xa_trace_cache_retcounts(Mod) ->
         true -> Mod;
         false ->
             Cf = xa_cmod_cflags(Mod),
-            xa_cmod_set_cflags(Mod, xa_cflags_with_no_tc([al_nth(0, Cf), al_nth(1, Cf), al_nth(2, Cf), al_nth(3, Cf), xa_trace_retcounts(Mod), xa_nth_safe(5, Cf)], xa_nth_safe(6, Cf)))
+            xa_cmod_set_cflags(
+                Mod,
+                xa_cflags_with_no_tc(
+                    [
+                        al_nth(0, Cf),
+                        al_nth(1, Cf),
+                        al_nth(2, Cf),
+                        al_nth(3, Cf),
+                        xa_trace_retcounts(Mod),
+                        xa_nth_safe(5, Cf)
+                    ],
+                    xa_nth_safe(6, Cf)
+                )
+            )
     end.
 
 %% Query the number of return value lanes a traced function can produce (1 for scalar, or inferred MV capacity).
@@ -1982,12 +2560,37 @@ xa_wrap_trace_body(Fname, Params, Tparams, Body, Retcnt) ->
     Efn = xa_json_esc_str(Fname),
     Results = xa_trace_result_names(Retcnt, 0, nil),
     Primary = al_car(Results),
-    Emit = ['print-err', [cat, ("TRACE {\"fn\":\"" ++ (Efn ++ "\",\"args\":")), [cat, '__xa_tr_args', [cat, ",\"ret\":", [cat, ['xa-std-json-str', ['format-sexp', Primary]], [cat, ",\"ns\":", [cat, [str, ['-', ['sys-time-ns'], '__xa_tr_t0']], "}"]]]]]]],
+    Emit = [
+        'print-err',
+        [
+            cat,
+            ("TRACE {\"fn\":\"" ++ (Efn ++ "\",\"args\":")),
+            [
+                cat,
+                '__xa_tr_args',
+                [
+                    cat,
+                    ",\"ret\":",
+                    [
+                        cat,
+                        ['xa-std-json-str', ['format-sexp', Primary]],
+                        [cat, ",\"ns\":", [cat, [str, ['-', ['sys-time-ns'], '__xa_tr_t0']], "}"]]
+                    ]
+                ]
+            ]
+        ]
+    ],
     ResultExpr = case (Retcnt =:= 1) of
         true -> ['let', [[Primary, BodyExpr]], Emit, Primary];
         false -> ['mv-let', Results, BodyExpr, Emit, [values | Results]]
     end,
-    [['let', [['__xa_tr_args', ['xa-std-json-str', ['format-sexp', [list | Tparams]]]]], ['let', [['__xa_tr_t0', ['sys-time-ns']]], ResultExpr]]].
+    [
+        [
+            'let',
+            [['__xa_tr_args', ['xa-std-json-str', ['format-sexp', [list | Tparams]]]]],
+            ['let', [['__xa_tr_t0', ['sys-time-ns']]], ResultExpr]
+        ]
+    ].
 
 %% Wrap a function's parameters and body with `--trace` logging if its name matches the active trace filter.
 xa_maybe_trace_fn(Fname, Params, Body, Mod) ->
@@ -2277,27 +2880,43 @@ xa_init_preintern_qval(Qv, Slot, Maxs, W, Mod) ->
     case (Qv =:= nil orelse Qv =:= []) of
         true -> [Maxs, al_wrap((W + 1)), Mod];
         false -> case is_number(Qv) of
-            true -> [Maxs, al_wrap((W + 1)), case al_truthy(xa_fixnum_fits(Qv)) of
-    true -> Mod;
-    false -> al_cdr(xa_cmod_intern_big(al_str(Qv), Mod))
-end];
+            true -> [
+                Maxs,
+                al_wrap((W + 1)),
+                case al_truthy(xa_fixnum_fits(Qv)) of
+                    true -> Mod;
+                    false -> al_cdr(xa_cmod_intern_big(al_str(Qv), Mod))
+                end
+            ];
             false -> case is_list(Qv) of
-                true -> [Maxs, al_wrap((W + 1)), case (al_len(Qv) =:= 0) of
-    true -> Mod;
-    false -> al_cdr(xa_cmod_intern_str(Qv, Mod))
-end];
+                true -> [
+                    Maxs,
+                    al_wrap((W + 1)),
+                    case (al_len(Qv) =:= 0) of
+                        true -> Mod;
+                        false -> al_cdr(xa_cmod_intern_str(Qv, Mod))
+                    end
+                ];
                 false -> case is_atom(Qv) of
                     true -> Low = string:lowercase(al_str(Qv)),
-                    [Maxs, al_wrap((W + 1)), case (Low =:= "t") of
-    true -> Mod;
-    false -> al_cdr(xa_cmod_intern_sym(Low, Mod))
-end];
+                    [
+                        Maxs,
+                        al_wrap((W + 1)),
+                        case (Low =:= "t") of
+                            true -> Mod;
+                            false -> al_cdr(xa_cmod_intern_sym(Low, Mod))
+                        end
+                    ];
                     false -> case is_float(Qv) of
                         true -> Fs = f64_to_str(Qv),
-                        [Maxs, al_wrap((W + 2)), case (al_len(Fs) =:= 0) of
-    true -> Mod;
-    false -> al_cdr(xa_cmod_intern_str(Fs, Mod))
-end];
+                        [
+                            Maxs,
+                            al_wrap((W + 2)),
+                            case (al_len(Fs) =:= 0) of
+                                true -> Mod;
+                                false -> al_cdr(xa_cmod_intern_str(Fs, Mod))
+                            end
+                        ];
                         false -> case al_null((is_list(Qv) andalso Qv =/= [])) of
                             true -> error(("Unsupported quoted literal value: " ++ format_sexp(Qv)));
                             false -> case (is_atom(al_car(Qv)) andalso (al_str(al_car(Qv)) =:= "__xa_vec_lit")) of
@@ -2338,7 +2957,10 @@ xa_init_emit_str_buf(S, Reg, Qenv, Acc) ->
 
 %% Test whether a quoted datum can load directly into any GPR without runtime calls, GC, or clobbering rax/rsi.
 xa_init_qval_atom_p(Qv) ->
-    ((Qv =:= nil orelse Qv =:= []) orelse (is_number(Qv) andalso (not is_float(Qv))) orelse is_list(Qv) orelse is_atom(Qv)).
+    ((Qv =:= nil orelse Qv =:= []) orelse
+        (is_number(Qv) andalso (not is_float(Qv))) orelse
+        is_list(Qv) orelse
+        is_atom(Qv)).
 
 %% Emit a quoted map literal into rax as pre-normalized numeric IR onto a reverse accumulator.
 xa_init_emit_qmap_buf(Pairs, Slot, Qenv, Acc) ->
@@ -2513,7 +3135,15 @@ end);
             Ent = al_cdr(It),
             Nw = al_wrap((Curw + W)),
             case ((not (Cur =:= nil orelse Cur =:= [])) andalso (Nw >= Target)) of
-                true -> xa_init_split_wquos(al_cdr(Wquos), al_wrap((Remk - 1)), Target, [Ent], W, [lists:reverse(Cur) | Acc]);
+                true ->
+                    xa_init_split_wquos(
+                        al_cdr(Wquos),
+                        al_wrap((Remk - 1)),
+                        Target,
+                        [Ent],
+                        W,
+                        [lists:reverse(Cur) | Acc]
+                    );
                 false -> xa_init_split_wquos(al_cdr(Wquos), Remk, Target, [Ent | Cur], Nw, Acc)
             end
         end
@@ -2573,7 +3203,14 @@ xa_init_syms_loop(Symord, Mod) ->
             Nm = al_cdr(Ent),
             Slbl = xa_obj_sym("xsym_", Sid, Mod),
             Nlbl = xa_obj_sym("xsymn_", Sid, Mod),
-            xa_emit(Mod, lea_rip(7, Nlbl), mov_ri(6, al_len(Nm)), call("rt_intern_buf"), mov_ripr(Slbl, 0), xa_init_syms_loop(al_cdr(Symord)))
+            xa_emit(
+                Mod,
+                lea_rip(7, Nlbl),
+                mov_ri(6, al_len(Nm)),
+                call("rt_intern_buf"),
+                mov_ripr(Slbl, 0),
+                xa_init_syms_loop(al_cdr(Symord))
+            )
     end.
 
 %% Emit startup code parsing every module bignum literal via `rt_cstr_to_num` into its `xbig_*` global slot.
@@ -2586,7 +3223,14 @@ xa_init_bigs_loop(Bigord, Mod) ->
             Dec = al_cdr(Ent),
             Blbl = xa_obj_sym("xbig_", Bid, Mod),
             Nlbl = xa_obj_sym("xbign_", Bid, Mod),
-            xa_emit(Mod, lea_rip(7, Nlbl), mov_ri(6, al_len(Dec)), call("rt_cstr_to_num"), mov_ripr(Blbl, 0), xa_init_bigs_loop(al_cdr(Bigord)))
+            xa_emit(
+                Mod,
+                lea_rip(7, Nlbl),
+                mov_ri(6, al_len(Dec)),
+                call("rt_cstr_to_num"),
+                mov_ripr(Blbl, 0),
+                xa_init_bigs_loop(al_cdr(Bigord))
+            )
     end.
 
 %% Emit startup initialization code materializing an arbitrary quoted datum (atoms, f64, vectors, maps, and lists) into rax.
@@ -2666,7 +3310,8 @@ xa_init_build_qvec0_in(Ctx, Mod) ->
 xa_qpair_split(Xs, Acc) ->
     case al_null((is_list(Xs) andalso Xs =/= [])) of
         true -> [Acc | Xs];
-        false -> case (is_atom(al_car(Xs)) andalso ((al_str(al_car(Xs)) =:= "__xa_vec_lit") orelse (al_str(al_car(Xs)) =:= "__xa_map_lit"))) of
+        false -> case (is_atom(al_car(Xs)) andalso
+            ((al_str(al_car(Xs)) =:= "__xa_vec_lit") orelse (al_str(al_car(Xs)) =:= "__xa_map_lit"))) of
             true -> [Acc | Xs];
             false -> xa_qpair_split(al_cdr(Xs), [al_car(Xs) | Acc])
         end
@@ -2901,7 +3546,15 @@ xa_emit_data_strs(Strord, Mod, Acc) ->
             Hdr = (Hshift + 16),
             Zpad = (1 + Pad8),
             Lbl = xa_obj_sym("xstr_", Sid, Mod),
-            xa_asm(Acc, label(Lbl), quad_data(Hdr), quad_data(Slen), ascii(Sval), zero_bytes(Zpad), xa_emit_data_strs(al_cdr(Strord), Mod))
+            xa_asm(
+                Acc,
+                label(Lbl),
+                quad_data(Hdr),
+                quad_data(Slen),
+                ascii(Sval),
+                zero_bytes(Zpad),
+                xa_emit_data_strs(al_cdr(Strord), Mod)
+            )
     end.
 
 %% Emit static top-level function name C-strings (`xen_*`) and static closure objects (`xclo_*`) for all module functions.
@@ -2955,7 +3608,9 @@ xa_jit_export_uniq_loop(Names, Utbl) ->
         true -> true;
         false ->
             Uhit = xa_uq_utbl_get(al_car(Names), Utbl),
-            case ((not (Uhit =:= nil orelse Uhit =:= [])) andalso (not al_null(al_cdr(Uhit))) andalso al_truthy(xa_uq_any_nonnull_p(al_car(al_cdr(Uhit))))) of
+            case ((not (Uhit =:= nil orelse Uhit =:= [])) andalso
+                (not al_null(al_cdr(Uhit))) andalso
+                al_truthy(xa_uq_any_nonnull_p(al_car(al_cdr(Uhit))))) of
                 true -> error(("Uniqueness error: function callable by name from the host cannot declare unique (!) parameters: " ++ (al_car(Names) ++ " (host-provided arguments are shared; use def- for helpers that take unique parameters)")));
                 false -> xa_jit_export_uniq_loop(al_cdr(Names), Utbl)
             end
@@ -2980,7 +3635,13 @@ xa_emit_data_exports_body(Names, Mod, Acc) ->
             Arity = al_nth(1, Frec),
             Clbl = xa_clo_lbl_of(Fid, Fname, Mod),
             Elbl = xa_obj_sym("xen_", Fid, Mod),
-            xa_asm(Acc, quad_label(Elbl), quad_label(Clbl), quad_data(Arity), xa_emit_data_exports_body(al_cdr(Names), Mod))
+            xa_asm(
+                Acc,
+                quad_label(Elbl),
+                quad_label(Clbl),
+                quad_data(Arity),
+                xa_emit_data_exports_body(al_cdr(Names), Mod)
+            )
     end.
 
 xa_emit_data_exports(Names, Mod, Acc) ->
@@ -3006,7 +3667,14 @@ xa_parse_uint_until(S, I, N, EndCh, Acc, GotP) ->
                     false -> nil
                 end;
                 false -> case ((C >= 48) andalso (C =< 57)) of
-                    true -> xa_parse_uint_until(S, al_wrap((I + 1)), N, EndCh, al_wrap((al_wrap((Acc * 10)) + al_wrap((C - 48)))), true);
+                    true -> xa_parse_uint_until(
+                        S,
+                        al_wrap((I + 1)),
+                        N,
+                        EndCh,
+                        al_wrap((al_wrap((Acc * 10)) + al_wrap((C - 48)))),
+                        true
+                    );
                     false -> nil
                 end
             end
@@ -3016,7 +3684,9 @@ xa_parse_uint_until(S, I, N, EndCh, Acc, GotP) ->
 xa_parse_lam_btbl_fid(Lbl, Objpfx) ->
     Pl = al_len(Objpfx),
     N = al_len(Lbl),
-    case ((N >= al_wrap((Pl + 12))) andalso ((Pl =:= 0) orelse al_truthy(string_eq_at(Lbl, 0, Objpfx))) andalso al_truthy(string_eq_at(Lbl, Pl, "xclo_lam_f"))) of
+    case ((N >= al_wrap((Pl + 12))) andalso
+        ((Pl =:= 0) orelse al_truthy(string_eq_at(Lbl, 0, Objpfx))) andalso
+        al_truthy(string_eq_at(Lbl, Pl, "xclo_lam_f"))) of
         true -> xa_parse_uint_until(Lbl, al_wrap((Pl + 10)), N, 95, 0, nil);
         false -> nil
     end.
@@ -3027,7 +3697,10 @@ xa_emit_data_lam_btbl_loop(Items, Mod, Acc) ->
         true -> Acc;
         false ->
             It = al_car(Items),
-            case ((is_list(It) andalso It =/= []) andalso (al_car(It) =:= 0) andalso al_pairp(al_cdr(It)) andalso is_list(al_nth(1, It))) of
+            case ((is_list(It) andalso It =/= []) andalso
+                (al_car(It) =:= 0) andalso
+                al_pairp(al_cdr(It)) andalso
+                is_list(al_nth(1, It))) of
                 true ->
                     Clbl = al_nth(1, It),
                     Fid = xa_parse_lam_btbl_fid(Clbl, xa_cmod_xcmobjpfx(Mod)),
@@ -3035,7 +3708,13 @@ xa_emit_data_lam_btbl_loop(Items, Mod, Acc) ->
                         true -> xa_emit_data_lam_btbl_loop(al_cdr(Items), Mod, Acc);
                         false ->
                             Elbl = xa_obj_sym("xen_", Fid, Mod),
-                            xa_asm(Acc, quad_label(Elbl), quad_label(Clbl), quad_data(0), xa_emit_data_lam_btbl_loop(al_cdr(Items), Mod))
+                            xa_asm(
+                                Acc,
+                                quad_label(Elbl),
+                                quad_label(Clbl),
+                                quad_data(0),
+                                xa_emit_data_lam_btbl_loop(al_cdr(Items), Mod)
+                            )
                     end;
                 false -> xa_emit_data_lam_btbl_loop(al_cdr(Items), Mod, Acc)
             end
@@ -3052,7 +3731,15 @@ xa_emit_data_prof_loop(Names, Mod, Acc) ->
             Elbl = xa_obj_sym("xen_", Fid, Mod),
             Clbl = xa_cat3("xpc_", al_str(Fid), "_c"),
             Tlbl = xa_cat3("xpc_", al_str(Fid), "_t"),
-            xa_asm(Acc, quad_label(Elbl), label(Clbl), quad_data(0), label(Tlbl), quad_data(0), xa_emit_data_prof_loop(al_cdr(Names), Mod))
+            xa_asm(
+                Acc,
+                quad_label(Elbl),
+                label(Clbl),
+                quad_data(0),
+                label(Tlbl),
+                quad_data(0),
+                xa_emit_data_prof_loop(al_cdr(Names), Mod)
+            )
     end.
 
 %% Emit the aligned `xa_prof_table` symbol (empty single-zero word when `--profile` is disabled).
@@ -3417,7 +4104,27 @@ xa_par_compile_chunk(Task) ->
     BaseId = al_car(Task),
     ChunkNames = al_nth(1, Task),
     Mod1b = al_nth(2, Task),
-    M0 = xa_cmod_upd(Mod1b, ':code', nil, ':cold', nil, ':id', BaseId, ':lams', nil, ':symord', nil, ':strord', nil, ':bigord', nil, ':quos', nil, ':data', nil),
+    M0 = xa_cmod_upd(
+        Mod1b,
+        ':code',
+        nil,
+        ':cold',
+        nil,
+        ':id',
+        BaseId,
+        ':lams',
+        nil,
+        ':symord',
+        nil,
+        ':strord',
+        nil,
+        ':bigord',
+        nil,
+        ':quos',
+        nil,
+        ':data',
+        nil
+    ),
     Res = xa_par_compile_defuns_loop(ChunkNames, M0, xa_stream_new(0, nil), nil),
     Mf = al_car(Res),
     Csst = al_nth(1, Res),
@@ -3427,7 +4134,19 @@ xa_par_compile_chunk(Task) ->
     Cpos = al_wrap((Cpos0 + Cpad)),
     Cacc = xa_push_nops(Cpad, al_nth(2, Csst)),
     Packed = xa_par_pack_cacc(Cacc, 0, nil, nil),
-    [Cpos, al_nth(0, Packed), al_nth(1, Packed), al_nth(2, Packed), Sdefs, xa_cmod_xcmcold(Mf), xa_cmod_xcmsymord(Mf), xa_cmod_xcmstrord(Mf), xa_cmod_xcmbigord(Mf), xa_cmod_xcmquos(Mf), xa_cmod_xcmdata(Mf)].
+    [
+        Cpos,
+        al_nth(0, Packed),
+        al_nth(1, Packed),
+        al_nth(2, Packed),
+        Sdefs,
+        xa_cmod_xcmcold(Mf),
+        xa_cmod_xcmsymord(Mf),
+        xa_cmod_xcmstrord(Mf),
+        xa_cmod_xcmbigord(Mf),
+        xa_cmod_xcmquos(Mf),
+        xa_cmod_xcmdata(Mf)
+    ].
 
 %% Relocate a worker chunk's label definitions by adding `chunk-vbase` into the global assembler label table.
 xa_par_shift_defs(Sdefs, ChunkVbase, Gtbl) ->
@@ -3435,14 +4154,19 @@ xa_par_shift_defs(Sdefs, ChunkVbase, Gtbl) ->
         true -> Gtbl;
         false ->
             D = al_car(Sdefs),
-            xa_par_shift_defs(al_cdr(Sdefs), ChunkVbase, xa_lbl_put(al_car(D), al_wrap((ChunkVbase + al_cdr(D))), Gtbl))
+            xa_par_shift_defs(
+                al_cdr(Sdefs),
+                ChunkVbase,
+                xa_lbl_put(al_car(D), al_wrap((ChunkVbase + al_cdr(D))), Gtbl)
+            )
     end.
 
 %% Unpack a worker's packed `i64-vec` and shift its relocations by `chunk-vbase` back into the master code accumulator.
 xa_par_unpack_pvec(Pvec, Idx, Plen, Last, Rels, ChunkVbase, Acc) ->
     case (Idx >= Plen) of
         true -> Acc;
-        false -> case ((not (Rels =:= nil orelse Rels =:= [])) andalso (Idx =:= al_wrap((Last - al_car(al_car(Rels)))))) of
+        false -> case ((not (Rels =:= nil orelse Rels =:= [])) andalso
+            (Idx =:= al_wrap((Last - al_car(al_car(Rels)))))) of
             true -> El = al_cdr(al_car(Rels)),
             Ref = [al_car(El) | al_wrap((ChunkVbase + al_cdr(El)))],
             xa_par_unpack_pvec(Pvec, al_wrap((Idx + 1)), Plen, Last, al_cdr(Rels), ChunkVbase, [Ref | Acc]);
@@ -3544,24 +4268,27 @@ xa_par_preintern_node(Cur, Rem, Mod) ->
                 Tl = al_cdr(Cur),
                 Name = xa_par_preintern_head(Hd),
                 case (Name =:= "quote") of
-                    true -> xa_par_preintern_loop(Rem, case (is_list(Tl) andalso Tl =/= []) of
-    true ->
-        Qv = al_car(Tl),
-        case is_list(Qv) of
-            true -> al_cdr(xa_cmod_intern_str(Qv, Mod));
-            false -> case is_number(Qv) of
-                true -> case al_truthy(xa_fixnum_fits(Qv)) of
-                    true -> Mod;
-                    false -> al_cdr(xa_cmod_intern_big(al_str(Qv), Mod))
-                end;
-                false -> case (is_atom(Qv) andalso (not (Qv =:= nil orelse Qv =:= [])) andalso (not (Qv =:= true))) of
-                    true -> al_cdr(xa_cmod_intern_sym(al_str(Qv), Mod));
-                    false -> Mod
-                end
-            end
-        end;
-    false -> Mod
-end);
+                    true -> xa_par_preintern_loop(
+                        Rem,
+                        case (is_list(Tl) andalso Tl =/= []) of
+                            true ->
+                                Qv = al_car(Tl),
+                                case is_list(Qv) of
+                                    true -> al_cdr(xa_cmod_intern_str(Qv, Mod));
+                                    false -> case is_number(Qv) of
+                                        true -> case al_truthy(xa_fixnum_fits(Qv)) of
+                                            true -> Mod;
+                                            false -> al_cdr(xa_cmod_intern_big(al_str(Qv), Mod))
+                                        end;
+                                        false -> case (is_atom(Qv) andalso (not (Qv =:= nil orelse Qv =:= [])) andalso (not (Qv =:= true))) of
+                                            true -> al_cdr(xa_cmod_intern_sym(al_str(Qv), Mod));
+                                            false -> Mod
+                                        end
+                                    end
+                                end;
+                            false -> Mod
+                        end
+                    );
                     false -> case ((Name =:= "case") andalso (is_list(Tl) andalso Tl =/= [])) of
                         true -> Pr = xa_par_preintern_case_cls(al_cdr(Tl), Mod, [al_car(Tl) | Rem]),
                         xa_par_preintern_loop(al_cdr(Pr), al_car(Pr));
@@ -3598,7 +4325,33 @@ xa_par_preintern_defuns(Names, Mod) ->
 xa_par_merge_chunks_opts(ResVec, Idx, Mod1b, Vbase, Pos, Gtbl, Acc, Cold, Syms, Symord, Strs, Strord, Bigs, Bigord, Quos, Data, KeepVecP) ->
     case (Idx >= al_len(ResVec)) of
         true ->
-            Mod2 = xa_cmod_upd(Mod1b, ':code', nil, ':cold', Cold, ':id', (xa_cmod_xcmid(Mod1b) + ((al_len(ResVec) + 1) * 10000000)), ':lams', nil, ':syms', Syms, ':symord', Symord, ':strs', Strs, ':strord', Strord, ':bigs', Bigs, ':bigord', Bigord, ':quos', Quos, ':data', Data),
+            Mod2 = xa_cmod_upd(
+                Mod1b,
+                ':code',
+                nil,
+                ':cold',
+                Cold,
+                ':id',
+                (xa_cmod_xcmid(Mod1b) + ((al_len(ResVec) + 1) * 10000000)),
+                ':lams',
+                nil,
+                ':syms',
+                Syms,
+                ':symord',
+                Symord,
+                ':strs',
+                Strs,
+                ':strord',
+                Strord,
+                ':bigs',
+                Bigs,
+                ':bigord',
+                Bigord,
+                ':quos',
+                Quos,
+                ':data',
+                Data
+            ),
             [Mod2 | [Pos, Gtbl, Acc]];
         false ->
             Cres = al_at(ResVec, Idx),
@@ -3629,12 +4382,48 @@ xa_par_merge_chunks_opts(ResVec, Idx, Mod1b, Vbase, Pos, Gtbl, Acc, Cold, Syms, 
             Bigord1 = xa_append_fast(Cbigs, Bigord),
             Quos1 = xa_append_fast(al_nth(9, Cres), Quos),
             Data1 = xa_append_fast(al_nth(10, Cres), Data),
-            xa_par_merge_chunks_opts(ResVec, (Idx + 1), Mod1b, Vbase, al_wrap((Pos + Cpos)), Gtbl1, Acc1, Cold1, Syms1, Symord1, Strs1, Strord1, Bigs1, Bigord1, Quos1, Data1, KeepVecP)
+            xa_par_merge_chunks_opts(
+                ResVec,
+                (Idx + 1),
+                Mod1b,
+                Vbase,
+                al_wrap((Pos + Cpos)),
+                Gtbl1,
+                Acc1,
+                Cold1,
+                Syms1,
+                Symord1,
+                Strs1,
+                Strord1,
+                Bigs1,
+                Bigord1,
+                Quos1,
+                Data1,
+                KeepVecP
+            )
     end.
 
 %% Merge parallel worker chunks unpacking each chunk's `i64-vec` directly into the streaming code accumulator.
 xa_par_merge_chunks(ResVec, Idx, Mod1b, Vbase, Pos, Gtbl, Acc, Cold, Syms, Symord, Strs, Strord, Bigs, Bigord, Quos, Data) ->
-    xa_par_merge_chunks_opts(ResVec, Idx, Mod1b, Vbase, Pos, Gtbl, Acc, Cold, Syms, Symord, Strs, Strord, Bigs, Bigord, Quos, Data, nil).
+    xa_par_merge_chunks_opts(
+        ResVec,
+        Idx,
+        Mod1b,
+        Vbase,
+        Pos,
+        Gtbl,
+        Acc,
+        Cold,
+        Syms,
+        Symord,
+        Strs,
+        Strord,
+        Bigs,
+        Bigord,
+        Quos,
+        Data,
+        nil
+    ).
 
 %% Partition top-level function names into `nw` contiguous parallel codegen tasks with disjoint label ID ranges.
 xa_par_mk_defun_tasks(Names, Idx, Nw, Q, R, Id0, Mod1p, Acc) ->
@@ -3647,7 +4436,16 @@ xa_par_mk_defun_tasks(Names, Idx, Nw, Q, R, Id0, Mod1p, Acc) ->
 end)),
             Sp = xa_take_drop(Names, Sz, nil),
             BaseId = (Id0 + ((Idx + 1) * 10000000)),
-            xa_par_mk_defun_tasks(al_cdr(Sp), al_wrap((Idx + 1)), Nw, Q, R, Id0, Mod1p, [[BaseId, al_car(Sp), Mod1p] | Acc])
+            xa_par_mk_defun_tasks(
+                al_cdr(Sp),
+                al_wrap((Idx + 1)),
+                Nw,
+                Q,
+                R,
+                Id0,
+                Mod1p,
+                [[BaseId, al_car(Sp), Mod1p] | Acc]
+            )
     end.
 
 %% Compile top-level functions via parallel `pmap-vec` workers (16-way work-stealing for >=640 defs, 8-way for >=320, 4-way for >=160) when non-sandbox, else stream sequentially.
@@ -3671,13 +4469,34 @@ xa_par_compile_defuns(Names, Mod1b, Vbase, Sst0) ->
             Pad0 = xa_align16_pad(Pos0),
             Pos0a = al_wrap((Pos0 + Pad0)),
             Acc0a = xa_push_nops(Pad0, al_nth(2, Sst0)),
-            xa_par_merge_chunks_opts(ResVec, 0, Mod1p, Vbase, Pos0a, al_nth(1, Sst0), Acc0a, xa_cmod_xcmcold(Mod1p), xa_cmod_xcmsyms(Mod1p), xa_cmod_xcmsymord(Mod1p), xa_cmod_xcmstrs(Mod1p), xa_cmod_xcmstrord(Mod1p), xa_cmod_xcmbigs(Mod1p), xa_cmod_xcmbigord(Mod1p), xa_cmod_xcmquos(Mod1p), xa_cmod_xcmdata(Mod1p), true);
+            xa_par_merge_chunks_opts(
+                ResVec,
+                0,
+                Mod1p,
+                Vbase,
+                Pos0a,
+                al_nth(1, Sst0),
+                Acc0a,
+                xa_cmod_xcmcold(Mod1p),
+                xa_cmod_xcmsyms(Mod1p),
+                xa_cmod_xcmsymord(Mod1p),
+                xa_cmod_xcmstrs(Mod1p),
+                xa_cmod_xcmstrord(Mod1p),
+                xa_cmod_xcmbigs(Mod1p),
+                xa_cmod_xcmbigord(Mod1p),
+                xa_cmod_xcmquos(Mod1p),
+                xa_cmod_xcmdata(Mod1p),
+                true
+            );
         false -> xa_stream_compile_defuns(Names, Mod1b, Vbase, Sst0)
     end.
 
 %% Emit startup code setting `rt_flag_pure_binary = 1` in standalone `--pure` ELF binaries.
 xa_emit_pure_flag(Initlbl, Vbase, Mod, Acc) ->
-    case (al_truthy(xa_cmod_xcmpure(Mod)) andalso al_null(xa_cmod_sandbox_p(Mod)) andalso (Initlbl =:= "xa_init_program") andalso (Vbase =:= 4194304)) of
+    case (al_truthy(xa_cmod_xcmpure(Mod)) andalso
+        al_null(xa_cmod_sandbox_p(Mod)) andalso
+        (Initlbl =:= "xa_init_program") andalso
+        (Vbase =:= 4194304)) of
         true -> xa_asm(Acc, mov_ri(0, 1), mov_ripr("rt_flag_pure_binary", 0));
         false -> Acc
     end.
@@ -3719,8 +4538,12 @@ xa_stream_compile_init_as(Initlbl, Mod, Vbase, Sst) ->
             Sst1 = al_cdr(Lpr),
             Qmod0 = xa_cmod_upd(Tmod3, ':code', nil),
             Rquos = lists:reverse(xa_cmod_xcmquos(Qmod0)),
-            Allowskip = (al_null(xa_cmod_sandbox_p(Qmod0)) andalso (Initlbl =:= "xa_init_program") andalso (Vbase =:= 4194304)),
-            case (al_null(xa_cmod_sandbox_p(Qmod0)) andalso (Vbase =:= 4194304) andalso (xa_list_len(Rquos) >= 16)) of
+            Allowskip = (al_null(xa_cmod_sandbox_p(Qmod0)) andalso
+                (Initlbl =:= "xa_init_program") andalso
+                (Vbase =:= 4194304)),
+            case (al_null(xa_cmod_sandbox_p(Qmod0)) andalso
+                (Vbase =:= 4194304) andalso
+                (xa_list_len(Rquos) >= 16)) of
                 true ->
                     Pi = xa_init_preintern_quotes(Rquos, xa_fnctx_xfcslot(Ctx1), xa_fnctx_xfcmaxslot(Ctx1), 0, nil, Qmod0),
                     Maxs = al_nth(0, Pi),
@@ -3739,7 +4562,15 @@ xa_stream_compile_init_as(Initlbl, Mod, Vbase, Sst) ->
                     Pbuf3 = xa_init_syms_buf(lists:reverse(xa_cmod_xcmsymord(Smod2)), Objpfx, Pbuf2),
                     Pbuf4 = xa_init_bigs_buf(lists:reverse(xa_cmod_xcmbigord(Smod2)), Objpfx, Pbuf3),
                     Sst2 = xa_stream_add_ir(xa_peephole_for_mod(lists:reverse(Pbuf4), Smod2), Vbase, Sst1),
-                    Sst3 = xa_init_stream_par_quotes(Wquos, Totw, xa_fnctx_xfcslot(Ctx1), xa_cmod_o2_p(Smod2), Smod2, Vbase, Sst2),
+                    Sst3 = xa_init_stream_par_quotes(
+                        Wquos,
+                        Totw,
+                        xa_fnctx_xfcslot(Ctx1),
+                        xa_cmod_o2_p(Smod2),
+                        Smod2,
+                        Vbase,
+                        Sst2
+                    ),
                     Fbuf = case al_truthy(Allowskip) of
                         true -> xa_asm(nil, call("rt_freeze_const_globals"));
                         false -> nil
@@ -3787,7 +4618,14 @@ xa_stream_compile_init_as(Initlbl, Mod, Vbase, Sst) ->
 %% Expand user macros and compile forms into a streaming ELF/JIT image with full option flags (`pfx`, `shk`, `prof`, `pure`, `o2`, `cflags`).
 % !caps: (!jit !io !try)
 xa_compile_stream_opts3(Forms, Pfx, Shk, Prof, Pure, O2, Cflags) ->
-    Cf = xa_cflags_with_no_tc(Cflags, case xa_nth_safe(6, Cflags) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> xa_cli_no_typecheck_p() end),
+    Cf = xa_cflags_with_no_tc(
+        Cflags,
+        case xa_nth_safe(6, Cflags) of
+            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+            _ ->
+                xa_cli_no_typecheck_p()
+        end
+    ),
     xa_compile_stream_opts3_core(xa_expand_user_macros(Forms), Pfx, Shk, Prof, Pure, O2, Cf).
 
 %% Compile pre-macro-expanded forms into a streaming ELF/JIT image with full option flags.
@@ -3797,7 +4635,8 @@ xa_compile_stream_opts3_pre(Forms, Pfx, Shk, Prof, Pure, O2, Cflags) ->
 %% Type-check declared annotations on the un-rewritten module before `-O2` transforms can simplify expressions away,
 %% reusing precomputed `mres-tbl` entries during fixparam inference.
 xa_o2_precheck_types_with(Mod, MresTbl) ->
-    case (al_truthy(xa_cmod_no_typecheck_p(Mod)) orelse al_truthy(xa_typ_table_empty_p(xa_cmod_typtbl(Mod)))) of
+    case (al_truthy(xa_cmod_no_typecheck_p(Mod)) orelse
+        al_truthy(xa_typ_table_empty_p(xa_cmod_typtbl(Mod)))) of
         true -> nil;
         false -> xa_infer_types_mod_opts(xa_infer_fixparams_with(Mod, MresTbl), true, nil)
     end.
@@ -3826,10 +4665,12 @@ xa_compile_stream_opts3_core_opts(Forms, Pfx, Shk, Prof, Pure, O2, Cflags, Allow
     Mod1 = xa_scan_top_loop_pre(Pforms, Mod0),
     Mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(Mod1, (Shk =:= nil orelse Shk =:= []))),
     Mod1s = xa_shake_mod(Mod1u, Shk),
-    Mod1c = xa_check_caps_mod(case ((Shk =:= nil orelse Shk =:= []) orelse al_null(xa_cmod_caps(Mod1s))) of
-    true -> Mod1s;
-    false -> xa_check_fn_caps_mod(Mod1s, true)
-end),
+    Mod1c = xa_check_caps_mod(
+        case ((Shk =:= nil orelse Shk =:= []) orelse al_null(xa_cmod_caps(Mod1s))) of
+            true -> Mod1s;
+            false -> xa_check_fn_caps_mod(Mod1s, true)
+        end
+    ),
     Mres0 = case al_truthy(O2) of
         true -> xa_o2_mres_build(xa_cmod_xcmfunord(Mod1c), xa_cmod_xcmfuns(Mod1c), nil);
         false -> nil
@@ -3849,9 +4690,16 @@ end),
     Mod1t = al_nth(0, Tr),
     Rwchg = al_nth(1, Tr),
     Mres1 = al_nth(2, Tr),
-    Mod1ty = case (al_truthy(O2) andalso (not (Prety =:= nil orelse Prety =:= [])) andalso (Rwchg =:= nil orelse Rwchg =:= [])) of
+    Mod1ty = case (al_truthy(O2) andalso
+        (not (Prety =:= nil orelse Prety =:= [])) andalso
+        (Rwchg =:= nil orelse Rwchg =:= [])) of
         true -> xa_o2_reuse_prety(Mod1t, Prety);
-        false -> xa_infer_types_mod_opts(xa_infer_fixparams_with(Mod1t, Mres1), (Prety =:= nil orelse Prety =:= []), true)
+        false ->
+            xa_infer_types_mod_opts(
+                xa_infer_fixparams_with(Mod1t, Mres1),
+                (Prety =:= nil orelse Prety =:= []),
+                true
+            )
     end,
     Inltbl = xa_build_inline_tbl_mod(Mod1ty, O2),
     Mod1b = xa_cmod_upd(Mod1ty, ':inline', Inltbl),
@@ -3920,7 +4768,16 @@ xa_compile_to_elf_packed(Forms) ->
 xa_compile_to_elf_eval(Forms) ->
     Pfx = xa_rt_stream_prefix(),
     Cf = xa_cflags_with_no_tc(nil, xa_cli_no_typecheck_p()),
-    xa_compile_stream_opts3_core_opts(xa_expand_user_macros_opts(Forms, true), Pfx, nil, nil, nil, nil, Cf, true).
+    xa_compile_stream_opts3_core_opts(
+        xa_expand_user_macros_opts(Forms, true),
+        Pfx,
+        nil,
+        nil,
+        nil,
+        nil,
+        Cf,
+        true
+    ).
 
 %% Compile forms at `-O1` with tree-shaking enabled into a packed ELF64 image.
 % !caps: (!jit !io !try)
@@ -3972,7 +4829,9 @@ xa_compile_to_elf_full_prof(Forms, CapsStr, Shk, Prof, Pure, O2, Contracts, Trac
         true -> TraceFn;
         false -> nil
     end,
-    Cflags = case (al_truthy(Contracts) orelse (not (Cspec =:= nil orelse Cspec =:= [])) orelse (not (Tfn =:= nil orelse Tfn =:= []))) of
+    Cflags = case (al_truthy(Contracts) orelse
+        (not (Cspec =:= nil orelse Cspec =:= [])) orelse
+        (not (Tfn =:= nil orelse Tfn =:= []))) of
         true -> [Contracts, Cspec, nil, Tfn];
         false -> nil
     end,
@@ -4167,15 +5026,28 @@ xa_sbx_depth_loop(Stk, Maxd, Tot, Wtot, Lw) ->
     true -> 1;
     false -> 0
 end),
-            Inq = case al_nth(3, Top) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> xa_sbx_head_is(Form, "quote") end,
+            Inq = case al_nth(3, Top) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xa_sbx_head_is(Form, "quote")
+            end,
             case (D > Maxd) of
                 true -> xa_sbx_msg_shape();
                 false -> case (Ld > 24) of
                     true -> xa_sbx_msg_cost();
-                    false -> R = xa_sbx_push_kids(Form, (D + 1), Ld, Inq, case al_truthy(Inq) of
-    true -> 4096;
-    false -> 2048
-end, 0, 0, al_cdr(Stk)),
+                    false -> R = xa_sbx_push_kids(
+                        Form,
+                        (D + 1),
+                        Ld,
+                        Inq,
+                        case al_truthy(Inq) of
+                            true -> 4096;
+                            false -> 2048
+                        end,
+                        0,
+                        0,
+                        al_cdr(Stk)
+                    ),
                     case is_list(R) of
                         true -> xa_sbx_msg_shape();
                         false -> xa_sbx_step(R, Form, Ld, Tot, Wtot, Lw, Maxd)
@@ -4480,7 +5352,10 @@ xa_xao_fmt_btbl_lams(Items, Mod, Acc) ->
         true -> Acc;
         false ->
             It = al_car(Items),
-            case ((is_list(It) andalso It =/= []) andalso (al_car(It) =:= 0) andalso al_pairp(al_cdr(It)) andalso is_list(al_nth(1, It))) of
+            case ((is_list(It) andalso It =/= []) andalso
+                (al_car(It) =:= 0) andalso
+                al_pairp(al_cdr(It)) andalso
+                is_list(al_nth(1, It))) of
                 true ->
                     Clbl = al_nth(1, It),
                     Fid = xa_parse_lam_btbl_fid(Clbl, xa_cmod_xcmobjpfx(Mod)),
@@ -4936,7 +5811,10 @@ xa_xao6_merge_str_pass(Runs, Acc) ->
         true -> lists:reverse(Acc);
         false -> case al_null(al_cdr(Runs)) of
             true -> lists:reverse([al_car(Runs) | Acc]);
-            false -> xa_xao6_merge_str_pass(al_cdr(al_cdr(Runs)), [xa_xao6_merge_str(al_car(Runs), al_car(al_cdr(Runs)), nil) | Acc])
+            false -> xa_xao6_merge_str_pass(
+                al_cdr(al_cdr(Runs)),
+                [xa_xao6_merge_str(al_car(Runs), al_car(al_cdr(Runs)), nil) | Acc]
+            )
         end
     end.
 
@@ -4951,7 +5829,8 @@ xa_xao6_runs_str(Xs, CurRev, Runs) ->
 end);
         false ->
             X = al_car(Xs),
-            case ((CurRev =:= nil orelse CurRev =:= []) orelse (not al_truthy(xa_xao6_str_lt_(X, al_car(CurRev))))) of
+            case ((CurRev =:= nil orelse CurRev =:= []) orelse
+                (not al_truthy(xa_xao6_str_lt_(X, al_car(CurRev))))) of
                 true -> xa_xao6_runs_str(al_cdr(Xs), [X | CurRev], Runs);
                 false -> xa_xao6_runs_str(al_cdr(Xs), [X], [lists:reverse(CurRev) | Runs])
             end
@@ -4997,7 +5876,10 @@ xa_xao6_merge_fx_pass(Runs, Acc) ->
         true -> lists:reverse(Acc);
         false -> case al_null(al_cdr(Runs)) of
             true -> lists:reverse([al_car(Runs) | Acc]);
-            false -> xa_xao6_merge_fx_pass(al_cdr(al_cdr(Runs)), [xa_xao6_merge_fx(al_car(Runs), al_car(al_cdr(Runs)), nil) | Acc])
+            false -> xa_xao6_merge_fx_pass(
+                al_cdr(al_cdr(Runs)),
+                [xa_xao6_merge_fx(al_car(Runs), al_car(al_cdr(Runs)), nil) | Acc]
+            )
         end
     end.
 
@@ -5050,11 +5932,18 @@ xa_xao6_has_start_def(Defs) ->
 %% Check whether an object ID has the `o*_` prefix used to distinguish module-private symbols in `XAO7`.
 xa_xao6_obj_has_local_pfx(ObjId) ->
     N = al_len(ObjId),
-    ((N >= 3) andalso (not (ObjId =:= "_runtime")) andalso (al_at(ObjId, 0) =:= 111) andalso (al_at(ObjId, al_wrap((N - 1))) =:= 95)).
+    ((N >= 3) andalso
+        (not (ObjId =:= "_runtime")) andalso
+        (al_at(ObjId, 0) =:= 111) andalso
+        (al_at(ObjId, al_wrap((N - 1))) =:= 95)).
 
 %% Check whether a symbol is internal to the current object (prefixed by `obj-id` or a text `xbody:` label).
 xa_xao6_is_private_sym(Sym, ObjId, HasPfx, IsText) ->
-    case case al_truthy(HasPfx) of true -> string_eq_at(Sym, 0, ObjId); false -> nil end of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> case al_truthy(IsText) of true -> string_eq_at(Sym, 0, "xbody:"); false -> nil end end.
+    case case al_truthy(HasPfx) of true -> string_eq_at(Sym, 0, ObjId); false -> nil end of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case al_truthy(IsText) of true -> string_eq_at(Sym, 0, "xbody:"); false -> nil end
+    end.
 
 %% Split section definitions into binary public entries and an internal local-offset map (`bit31 | sec<<29 | off`) for `XAO7`.
 xa_xao6_split_defs_loop(Defs, ObjId, HasPfx, Sec, SecLen, LocMap, Gacc) ->
@@ -5068,12 +5957,23 @@ end | LocMap];
             D = al_car(Defs),
             Sym = al_car(D),
             Off = al_cdr(D),
-            case ((Off < 0) orelse (Off > SecLen) orelse (Off >= 536870912) orelse (((Sec =:= 1) orelse (Sec =:= 2)) andalso (SecLen =:= 0))) of
+            case ((Off < 0) orelse
+                (Off > SecLen) orelse
+                (Off >= 536870912) orelse
+                (((Sec =:= 1) orelse (Sec =:= 2)) andalso (SecLen =:= 0))) of
                 true -> error(("Object " ++ (ObjId ++ (": def " ++ (Sym ++ (" offset " ++ (al_str(Off) ++ " out of range")))))));
                 false -> case al_truthy(xa_xao6_is_private_sym(Sym, ObjId, HasPfx, (Sec =:= 0))) of
                     true -> Code = (2147483648 bor (al_wrap((Sec bsl 29)) bor Off)),
                     xa_xao6_split_defs_loop(al_cdr(Defs), ObjId, HasPfx, Sec, SecLen, al_put(LocMap, Sym, Code), Gacc);
-                    false -> xa_xao6_split_defs_loop(al_cdr(Defs), ObjId, HasPfx, Sec, SecLen, LocMap, [Sym | [bytes_u32(al_len(Sym)) | [bytes_u32(Off) | Gacc]]])
+                    false -> xa_xao6_split_defs_loop(
+                        al_cdr(Defs),
+                        ObjId,
+                        HasPfx,
+                        Sec,
+                        SecLen,
+                        LocMap,
+                        [Sym | [bytes_u32(al_len(Sym)) | [bytes_u32(Off) | Gacc]]]
+                    )
                 end
             end
     end.
@@ -5082,13 +5982,18 @@ end | LocMap];
 xa_xao6_split_cdata_defs_loop(Defs, ObjId, HasPfx, Clen, LocMap, XcloMap, Gacc, Xacc) ->
     case (Defs =:= nil orelse Defs =:= []) of
         true ->
-            [case (Gacc =:= nil orelse Gacc =:= []) of
-    true -> "";
-    false -> bytes_concat(lists:reverse(Gacc))
-end, case (Xacc =:= nil orelse Xacc =:= []) of
-    true -> "";
-    false -> bytes_concat(lists:reverse(Xacc))
-end, LocMap, XcloMap];
+            [
+                case (Gacc =:= nil orelse Gacc =:= []) of
+                    true -> "";
+                    false -> bytes_concat(lists:reverse(Gacc))
+                end,
+                case (Xacc =:= nil orelse Xacc =:= []) of
+                    true -> "";
+                    false -> bytes_concat(lists:reverse(Xacc))
+                end,
+                LocMap,
+                XcloMap
+            ];
         false ->
             D = al_car(Defs),
             Sym = al_car(D),
@@ -5097,10 +6002,37 @@ end, LocMap, XcloMap];
                 true -> error(("Object " ++ (ObjId ++ (": CDATA_DEF " ++ (Sym ++ (" offset " ++ (al_str(Off) ++ " out of range")))))));
                 false -> case al_truthy(xa_xao6_is_private_sym(Sym, ObjId, HasPfx, nil)) of
                     true -> Code = (2147483648 bor (1610612736 bor Off)),
-                    xa_xao6_split_cdata_defs_loop(al_cdr(Defs), ObjId, HasPfx, Clen, al_put(LocMap, Sym, Code), XcloMap, Gacc, Xacc);
+                    xa_xao6_split_cdata_defs_loop(
+                        al_cdr(Defs),
+                        ObjId,
+                        HasPfx,
+                        Clen,
+                        al_put(LocMap, Sym, Code),
+                        XcloMap,
+                        Gacc,
+                        Xacc
+                    );
                     false -> case ((al_len(Sym) >= 5) andalso al_truthy(string_eq_at(Sym, 0, "xclo:"))) of
-                        true -> xa_xao6_split_cdata_defs_loop(al_cdr(Defs), ObjId, HasPfx, Clen, LocMap, al_put(XcloMap, Sym, Off), Gacc, [Sym | [bytes_u32(al_len(Sym)) | [bytes_u32(Off) | Xacc]]]);
-                        false -> xa_xao6_split_cdata_defs_loop(al_cdr(Defs), ObjId, HasPfx, Clen, LocMap, XcloMap, [Sym | [bytes_u32(al_len(Sym)) | [bytes_u32(Off) | Gacc]]], Xacc)
+                        true -> xa_xao6_split_cdata_defs_loop(
+                            al_cdr(Defs),
+                            ObjId,
+                            HasPfx,
+                            Clen,
+                            LocMap,
+                            al_put(XcloMap, Sym, Off),
+                            Gacc,
+                            [Sym | [bytes_u32(al_len(Sym)) | [bytes_u32(Off) | Xacc]]]
+                        );
+                        false -> xa_xao6_split_cdata_defs_loop(
+                            al_cdr(Defs),
+                            ObjId,
+                            HasPfx,
+                            Clen,
+                            LocMap,
+                            XcloMap,
+                            [Sym | [bytes_u32(al_len(Sym)) | [bytes_u32(Off) | Gacc]]],
+                            Xacc
+                        )
                     end
                 end
             end
@@ -5152,7 +6084,15 @@ xa_xao6_intern_rels_loop(Rels, LocMap, Smap, Srev, Cnt, Out) ->
                     Sv = maps:get(Sym, Smap, nil),
                     case al_truthy(Sv) of
                         true -> xa_xao6_intern_rels_loop(al_cdr(Rels), LocMap, Smap, Srev, Cnt, [[Off | Sv] | Out]);
-                        false -> xa_xao6_intern_rels_loop(al_cdr(Rels), LocMap, al_put(Smap, Sym, Cnt), [Sym | Srev], al_wrap((Cnt + 1)), [[Off | Cnt] | Out])
+                        false ->
+                            xa_xao6_intern_rels_loop(
+                                al_cdr(Rels),
+                                LocMap,
+                                al_put(Smap, Sym, Cnt),
+                                [Sym | Srev],
+                                al_wrap((Cnt + 1)),
+                                [[Off | Cnt] | Out]
+                            )
                     end
             end
     end.
@@ -5193,7 +6133,11 @@ xa_xao6_untag_rel_pairs(Tagged, Acc) ->
 xa_xao6_pack_rel_pairs_a64(Rps) ->
     case (Rps =:= nil orelse Rps =:= []) of
         true -> "";
-        false -> xa_xao6_pack_rel_pairs_loop(xa_xao6_untag_rel_pairs(xa_xao6_sort_by_car_fx(xa_xao6_tag_off29(Rps, nil)), nil), nil)
+        false ->
+            xa_xao6_pack_rel_pairs_loop(
+                xa_xao6_untag_rel_pairs(xa_xao6_sort_by_car_fx(xa_xao6_tag_off29(Rps, nil)), nil),
+                nil
+            )
     end.
 
 %% Serialize the deduplicated external relocation symbol table as length-prefixed binary strings.
@@ -5230,8 +6174,21 @@ xa_xao6_pack_exports_loop(Names, Mod, LocMap, XcloMap, Acc) ->
             case (al_truthy(Lv) andalso (((Lv bsr 29) band 3) =:= 3)) of
                 true ->
                     Coff = (Lv band 536870911),
-                    xa_xao6_pack_exports_loop(al_cdr(Names), Mod, LocMap, XcloMap, [bytes_u32(Ar) | [bytes_u32(Coff) | A1]]);
-                false -> xa_xao6_pack_exports_loop(al_cdr(Names), Mod, LocMap, XcloMap, [bytes_u32(Ar) | [Cstr | [bytes_u32(al_len(Cstr)) | [bytes_u32(4294967295) | A1]]]])
+                    xa_xao6_pack_exports_loop(
+                        al_cdr(Names),
+                        Mod,
+                        LocMap,
+                        XcloMap,
+                        [bytes_u32(Ar) | [bytes_u32(Coff) | A1]]
+                    );
+                false ->
+                    xa_xao6_pack_exports_loop(
+                        al_cdr(Names),
+                        Mod,
+                        LocMap,
+                        XcloMap,
+                        [bytes_u32(Ar) | [Cstr | [bytes_u32(al_len(Cstr)) | [bytes_u32(4294967295) | A1]]]]
+                    )
             end
     end.
 
@@ -5246,7 +6203,11 @@ xa_xao6_pack_u64_map_loop(Keys, Mp, Acc) ->
             end;
         false ->
             K = al_car(Keys),
-            xa_xao6_pack_u64_map_loop(al_cdr(Keys), Mp, [bytes_u64(maps:get(K, Mp, nil)) | [K | [bytes_u32(al_len(K)) | Acc]]])
+            xa_xao6_pack_u64_map_loop(
+                al_cdr(Keys),
+                Mp,
+                [bytes_u64(maps:get(K, Mp, nil)) | [K | [bytes_u32(al_len(K)) | Acc]]]
+            )
     end.
 
 %% Sort and serialize a string-to-u64 metadata map for `XAO7` uniqueness/capability sections.
@@ -5277,10 +6238,14 @@ xa_xao6_collect_uexp(Names, Utbl, Acc) ->
                 true -> xa_xao6_collect_uexp(al_cdr(Names), Utbl, Acc);
                 false ->
                     Umask = xa_xao_pu_mask(al_car(al_cdr(Uhit)), 0, 0),
-                    xa_xao6_collect_uexp(al_cdr(Names), Utbl, case (Umask > 0) of
-    true -> al_put(Acc, string:lowercase(Fname), Umask);
-    false -> Acc
-end)
+                    xa_xao6_collect_uexp(
+                        al_cdr(Names),
+                        Utbl,
+                        case (Umask > 0) of
+                            true -> al_put(Acc, string:lowercase(Fname), Umask);
+                            false -> Acc
+                        end
+                    )
             end
     end.
 
@@ -5324,10 +6289,14 @@ xa_xao6_collect_cexp(Names, Mod, Acc) ->
                 false -> al_car(al_cdr(Fchit))
             end,
             Cmask = (Xmask bor xa_caps_to_mask(Dcaps)),
-            xa_xao6_collect_cexp(al_cdr(Names), Mod, case (Cmask > 0) of
-    true -> al_put(Acc, Low, Cmask);
-    false -> Acc
-end)
+            xa_xao6_collect_cexp(
+                al_cdr(Names),
+                Mod,
+                case (Cmask > 0) of
+                    true -> al_put(Acc, Low, Cmask);
+                    false -> Acc
+                end
+            )
     end.
 
 %% Collect caller-checked extern capability bitmasks into a map for `XAO7`.
@@ -5390,7 +6359,10 @@ xa_xao7_pack_btbl_lams(Items, Mod, Cmap, Clen, Acc) ->
         true -> Acc;
         false ->
             It = al_car(Items),
-            case ((is_list(It) andalso It =/= []) andalso (al_car(It) =:= 0) andalso al_pairp(al_cdr(It)) andalso is_list(al_nth(1, It))) of
+            case ((is_list(It) andalso It =/= []) andalso
+                (al_car(It) =:= 0) andalso
+                al_pairp(al_cdr(It)) andalso
+                is_list(al_nth(1, It))) of
                 true ->
                     Clbl = al_nth(1, It),
                     Fid = xa_parse_lam_btbl_fid(Clbl, xa_cmod_xcmobjpfx(Mod)),
@@ -5419,7 +6391,23 @@ xa_xao7_format(Objid, Initsym, IsRt, Tres, Gres, Mres, Cres, Expnames, Mod, IsA6
     Cb = al_nth(1, Cres),
     Cdefs = al_nth(2, Cres),
     Crels = al_nth(3, Cres),
-    Rt = case IsRt of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> case (Objid =:= "_runtime") of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> case (Objid =:= "rt") of AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3; _ -> case (Objid =:= "runtime") of AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4; _ -> xa_xao6_has_start_def(Tdefs) end end end end,
+    Rt = case IsRt of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case (Objid =:= "_runtime") of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case (Objid =:= "rt") of
+                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                        _ ->
+                            case (Objid =:= "runtime") of
+                                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                _ ->
+                                    xa_xao6_has_start_def(Tdefs)
+                            end
+                    end
+            end
+    end,
     HasPfx = case (not al_truthy(Rt)) of true -> xa_xao6_obj_has_local_pfx(Objid); false -> nil end,
     TdPr = xa_xao6_split_defs_loop(Tdefs, Objid, HasPfx, 0, al_len(Tb), #{}, nil),
     GdPr = xa_xao6_split_defs_loop(Gdefs, Objid, HasPfx, 1, al_len(Gb), al_cdr(TdPr), nil),
@@ -5490,7 +6478,53 @@ end bor case al_truthy(IsA64) of
     true -> 16;
     false -> 0
 end)))),
-    bytes_concat(["XAO7", bytes_u32(Flags), bytes_u32(al_len(Objid)), bytes_u32(al_len(InitS)), bytes_u32(al_len(Tb)), bytes_u32(al_len(Gb)), bytes_u32(al_len(Mb)), bytes_u32(al_len(Cb)), bytes_u32(al_len(TdBin)), bytes_u32(al_len(GdBin)), bytes_u32(al_len(MdBin)), bytes_u32(al_len(CdBin)), bytes_u32(al_len(TrBin)), bytes_u32(al_len(CrBin)), bytes_u32(al_len(RsBin)), bytes_u32(al_len(ExBin)), bytes_u32(al_len(XcBin)), bytes_u32(al_len(UeBin)), bytes_u32(al_len(UcBin)), bytes_u32(al_len(CeBin)), bytes_u32(al_len(CcBin)), bytes_u32(al_len(BtBin)), bytes_u32(UteU32), Objid, InitS, Tb, Gb, Mb, Cb, TdBin, GdBin, MdBin, CdBin, TrBin, CrBin, RsBin, ExBin, XcBin, UeBin, UcBin, CeBin, CcBin, BtBin]).
+    bytes_concat(
+        [
+            "XAO7",
+            bytes_u32(Flags),
+            bytes_u32(al_len(Objid)),
+            bytes_u32(al_len(InitS)),
+            bytes_u32(al_len(Tb)),
+            bytes_u32(al_len(Gb)),
+            bytes_u32(al_len(Mb)),
+            bytes_u32(al_len(Cb)),
+            bytes_u32(al_len(TdBin)),
+            bytes_u32(al_len(GdBin)),
+            bytes_u32(al_len(MdBin)),
+            bytes_u32(al_len(CdBin)),
+            bytes_u32(al_len(TrBin)),
+            bytes_u32(al_len(CrBin)),
+            bytes_u32(al_len(RsBin)),
+            bytes_u32(al_len(ExBin)),
+            bytes_u32(al_len(XcBin)),
+            bytes_u32(al_len(UeBin)),
+            bytes_u32(al_len(UcBin)),
+            bytes_u32(al_len(CeBin)),
+            bytes_u32(al_len(CcBin)),
+            bytes_u32(al_len(BtBin)),
+            bytes_u32(UteU32),
+            Objid,
+            InitS,
+            Tb,
+            Gb,
+            Mb,
+            Cb,
+            TdBin,
+            GdBin,
+            MdBin,
+            CdBin,
+            TrBin,
+            CrBin,
+            RsBin,
+            ExBin,
+            XcBin,
+            UeBin,
+            UcBin,
+            CeBin,
+            CcBin,
+            BtBin
+        ]
+    ).
 
 %% Compile one x86-64 incremental module with externs and cross-module interface items into either `XAO1` text or `XAO7` binary.
 % !caps: (!jit !io !try)
@@ -5511,7 +6545,11 @@ xa_compile_xao_core_fmt(Forms0, Objid, Extalist, Forcehooks, Ifitems, Xao7P) ->
     Mod0e = xa_xao_seed_externs(Extalist, Mod0),
     Ifm = xa_xif_pick_item_metas(Ifitems, nil),
     Mod0m = xa_xif_pre_mark_gen(Ifitems, Ifm, xa_scan_pre_metas(Ifm, Mod0e)),
-    Mod1a = xa_xif_apply_sigs_with(Ifitems, xa_ta_own_metas(Mforms, Ifm), xa_scan_top_loop_if(Mforms, Mod0m, Ifm)),
+    Mod1a = xa_xif_apply_sigs_with(
+        Ifitems,
+        xa_ta_own_metas(Mforms, Ifm),
+        xa_scan_top_loop_if(Mforms, Mod0m, Ifm)
+    ),
     Mod1 = case (not al_null(xa_sb_get("xa-std-proper-list-p", xa_cmod_xcmfuns(Mod1a)))) of
         true -> Mod1a;
         false -> xa_xao_seed_externs([["xa-std-proper-list-p" | 1]], Mod1a)
@@ -5588,7 +6626,10 @@ xa_xao_has_xa_def_p(Forms) ->
         true -> nil;
         false ->
             F = al_car(Forms),
-            Nm = case ((is_list(F) andalso F =/= []) andalso is_atom(al_car(F)) andalso al_pairp(al_cdr(F)) andalso al_truthy(xa_prep_def_head_p(string:lowercase(al_str(al_car(F)))))) of
+            Nm = case ((is_list(F) andalso F =/= []) andalso
+                is_atom(al_car(F)) andalso
+                al_pairp(al_cdr(F)) andalso
+                al_truthy(xa_prep_def_head_p(string:lowercase(al_str(al_car(F)))))) of
                 true -> xa_def_hdr_name(al_nth(1, F));
                 false -> nil
             end,
@@ -5659,7 +6700,8 @@ xa_xao_chk_extalist(Xs) ->
                         true -> true;
                         false -> case ((is_list(V) andalso V =/= []) andalso is_number(al_car(V))) of
                             true -> R = al_cdr(V),
-                            (is_number(R) orelse ((is_list(R) andalso R =/= []) andalso is_number(al_car(R)) andalso is_number(al_cdr(R))));
+                            (is_number(R) orelse
+                                ((is_list(R) andalso R =/= []) andalso is_number(al_car(R)) andalso is_number(al_cdr(R))));
                             false -> nil
                         end
                     end,
@@ -5679,32 +6721,79 @@ xa_xao_chk_ifitems(Xs) ->
             true -> error("Malformed XAO interface items");
             false -> It = al_car(Xs),
             case al_truthy(xa_xif_item_kind_p(It, "xif-meta")) of
-                true -> case (al_pairp(al_cdr(It)) andalso al_null(al_cdr(al_cdr(It))) andalso al_truthy(begin
-    M = al_nth(1, It),
-    case (is_list(M) andalso M =/= []) of true -> case is_atom(al_car(M)) of true -> begin
-        Mh = string:lowercase(al_str(al_car(M))),
-        case (Mh =:= "__xa_struct_meta") of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> case (Mh =:= "__xa_data_meta") of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> case (Mh =:= "__xa_type_meta") of true -> xa_ta_valid_meta_p(M); false -> nil end end end
-    end; false -> nil end; false -> nil end
-end)) of
+                true -> case (al_pairp(al_cdr(It)) andalso
+                    al_null(al_cdr(al_cdr(It))) andalso
+                    al_truthy(begin
+                        M = al_nth(1, It),
+                        case (is_list(M) andalso M =/= []) of
+                            true ->
+                                case is_atom(al_car(M)) of
+                                    true ->
+                                        begin
+                                            Mh = string:lowercase(al_str(al_car(M))),
+                                            case (Mh =:= "__xa_struct_meta") of
+                                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                                _ ->
+                                                    case (Mh =:= "__xa_data_meta") of
+                                                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                                        _ ->
+                                                            case (Mh =:= "__xa_type_meta") of true -> xa_ta_valid_meta_p(M); false -> nil end
+                                                    end
+                                            end
+                                        end;
+                                    false -> nil
+                                end;
+                            false -> nil
+                        end
+                    end)) of
                     true -> xa_xao_chk_ifitems(al_cdr(Xs));
                     false -> error("Malformed XAO interface meta item")
                 end;
                 false -> case al_truthy(xa_xif_item_kind_p(It, "xif-sig")) of
-                    true -> case (al_pairp(al_cdr(It)) andalso al_pairp(al_cdr(al_cdr(It))) andalso al_pairp(al_cdr(al_cdr(al_cdr(It)))) andalso al_null(al_cdr(al_cdr(al_cdr(al_cdr(It))))) andalso is_list(al_nth(1, It)) andalso is_number(al_nth(2, It)) andalso al_truthy(begin
-    St = al_nth(3, It),
-    case (is_list(St) andalso St =/= []) of true -> case is_atom(al_car(St)) of true -> case al_truthy(begin
-    Sh = string:lowercase(al_str(al_car(St))),
-    ((Sh =:= "def") orelse (Sh =:= "defun"))
-end) of true -> case al_pairp(al_cdr(St)) of true -> case al_pairp(al_cdr(al_cdr(St))) of true -> begin
-        Hdn = xa_def_hdr_name(al_nth(1, St)),
-        (is_atom(Hdn) andalso (string:lowercase(al_str(Hdn)) =:= string:lowercase(al_nth(1, It))))
-    end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end
-end)) of
+                    true -> case (al_pairp(al_cdr(It)) andalso
+                        al_pairp(al_cdr(al_cdr(It))) andalso
+                        al_pairp(al_cdr(al_cdr(al_cdr(It)))) andalso
+                        al_null(al_cdr(al_cdr(al_cdr(al_cdr(It))))) andalso
+                        is_list(al_nth(1, It)) andalso
+                        is_number(al_nth(2, It)) andalso
+                        al_truthy(begin
+                            St = al_nth(3, It),
+                            case (is_list(St) andalso St =/= []) of
+                                true ->
+                                    case is_atom(al_car(St)) of
+                                        true ->
+                                            case al_truthy(begin
+                                                Sh = string:lowercase(al_str(al_car(St))),
+                                                ((Sh =:= "def") orelse (Sh =:= "defun"))
+                                            end) of
+                                                true ->
+                                                    case al_pairp(al_cdr(St)) of
+                                                        true ->
+                                                            case al_pairp(al_cdr(al_cdr(St))) of
+                                                                true ->
+                                                                    begin
+                                                                        Hdn = xa_def_hdr_name(al_nth(1, St)),
+                                                                        (is_atom(Hdn) andalso (string:lowercase(al_str(Hdn)) =:= string:lowercase(al_nth(1, It))))
+                                                                    end;
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end
+                        end)) of
                         true -> xa_xao_chk_ifitems(al_cdr(Xs));
                         false -> error("Malformed XAO interface sig item")
                     end;
                     false -> case al_truthy(xa_xif_item_kind_p(It, "xif-ustd")) of
-                        true -> case (al_pairp(al_cdr(It)) andalso al_null(al_cdr(al_cdr(It))) andalso is_list(al_nth(1, It)) andalso (al_len(al_nth(1, It)) > 0)) of
+                        true -> case (al_pairp(al_cdr(It)) andalso
+                            al_null(al_cdr(al_cdr(It))) andalso
+                            is_list(al_nth(1, It)) andalso
+                            (al_len(al_nth(1, It)) > 0)) of
                             true -> xa_xao_chk_ifitems(al_cdr(Xs));
                             false -> error("Malformed XAO interface ustd item")
                         end;
@@ -5878,7 +6967,12 @@ xa_xao_a64_ext_lbls_loop(Extlist, LocalSet, Acc) ->
             Nm = xa_xao_ext_name(Sym),
             case (not al_null(xa_sb_get(Nm, LocalSet))) of
                 true -> xa_xao_a64_ext_lbls_loop(al_cdr(Extlist), LocalSet, Acc);
-                false -> xa_xao_a64_ext_lbls_loop(al_cdr(Extlist), LocalSet, xa_sb_put(Nm, [("xfn:" ++ Nm), ("xclo:" ++ Nm), Ar], Acc))
+                false ->
+                    xa_xao_a64_ext_lbls_loop(
+                        al_cdr(Extlist),
+                        LocalSet,
+                        xa_sb_put(Nm, [("xfn:" ++ Nm), ("xclo:" ++ Nm), Ar], Acc)
+                    )
             end
     end.
 
@@ -5890,17 +6984,33 @@ xa_xao_a64_overlay_map(Keys, Src, Dst) ->
         false ->
             K = al_car(Keys),
             H = xa_sb_get(K, Src),
-            xa_xao_a64_overlay_map(al_cdr(Keys), Src, case (H =:= nil orelse H =:= []) of
-    true -> Dst;
-    false -> xa_sb_put(K, al_cdr(H), Dst)
-end)
+            xa_xao_a64_overlay_map(
+                al_cdr(Keys),
+                Src,
+                case (H =:= nil orelse H =:= []) of
+                    true -> Dst;
+                    false -> xa_sb_put(K, al_cdr(H), Dst)
+                end
+            )
     end.
 
 %% Emit AArch64 branch trampolines for the five runtime-to-stdlib hooks when building the stdlib object.
 xa_xao_opt_hooks_a64(LocalSet, Force) ->
     case (not (al_truthy(Force) orelse (not al_null(xa_sb_get("xa-std-parse-lisp", LocalSet))))) of
         true -> nil;
-        false -> [[lbl, "xfn___xa_parse_lisp"], [b, "xfn:xa-std-parse-lisp"], [lbl, "xfn___xa_format_sexp"], [b, "xfn:xa-std-format-sexp"], [lbl, "xfn___xa_format_program"], [b, "xfn:xa-std-format-program"], [lbl, "xfn___xa_sort_keys"], [b, "xfn:xa-std-sort-keys"], [lbl, "xfn___xa_f64_parse"], [b, "xfn:xa-std-f64-parse"]]
+        false ->
+            [
+                [lbl, "xfn___xa_parse_lisp"],
+                [b, "xfn:xa-std-parse-lisp"],
+                [lbl, "xfn___xa_format_sexp"],
+                [b, "xfn:xa-std-format-sexp"],
+                [lbl, "xfn___xa_format_program"],
+                [b, "xfn:xa-std-format-program"],
+                [lbl, "xfn___xa_sort_keys"],
+                [b, "xfn:xa-std-sort-keys"],
+                [lbl, "xfn___xa_f64_parse"],
+                [b, "xfn:xa-std-f64-parse"]
+            ]
     end.
 
 %% Compile one AArch64 incremental module through AIR lowering and AArch64 codegen into `XAO1` or `XAO7`.
@@ -5922,7 +7032,11 @@ xa_compile_xao_a64_core_fmt(Forms0, Objid, Extalist, Forcehooks, Ifitems, Xao7P)
     Mod0e = xa_xao_seed_externs(Extalist, Mod0),
     Ifm = xa_xif_pick_item_metas(Ifitems, nil),
     Mod0m = xa_xif_pre_mark_gen(Ifitems, Ifm, xa_scan_pre_metas(Ifm, Mod0e)),
-    Mod1a = xa_xif_apply_sigs_with(Ifitems, xa_ta_own_metas(Mforms, Ifm), xa_scan_top_loop_if(Mforms, Mod0m, Ifm)),
+    Mod1a = xa_xif_apply_sigs_with(
+        Ifitems,
+        xa_ta_own_metas(Mforms, Ifm),
+        xa_scan_top_loop_if(Mforms, Mod0m, Ifm)
+    ),
     Mod1 = case (not al_null(xa_sb_get("xa-std-proper-list-p", xa_cmod_xcmfuns(Mod1a)))) of
         true -> Mod1a;
         false -> xa_xao_seed_externs([["xa-std-proper-list-p" | 1]], Mod1a)
@@ -5954,7 +7068,13 @@ xa_compile_xao_a64_core_fmt(Forms0, Objid, Extalist, Forcehooks, Ifitems, Xao7P)
     FnLblMapLoc = xa_air_build_fn_lbl_map(Mod1ty, TopFn),
     FnLblMap0 = xa_xao_a64_overlay_map(maps:keys(FnLblMapLoc), FnLblMapLoc, FnLblMapExt),
     FnLblMap = xa_air_reg_lifted_lams_pfx_loop(Hfuncs0, FnLblMap0, Objid, 0),
-    LamDacc = xa_air_emit_lam_clos_loop(Hfuncs0, FnLblMap, TopFn, xa_cmod_xcmfuns(Mod1ty), xa_cmod_xcmdata(Mod1ty)),
+    LamDacc = xa_air_emit_lam_clos_loop(
+        Hfuncs0,
+        FnLblMap,
+        TopFn,
+        xa_cmod_xcmfuns(Mod1ty),
+        xa_cmod_xcmdata(Mod1ty)
+    ),
     Cmod0b = xa_be_a64_cmod_set_data(Mod1ty, LamDacc),
     DataMap = xa_be_a64_build_data_map_loop(ModData, #{}),
     Lmod = xa_air_opt_compile_hmod(nil, Hmod),
@@ -5983,7 +7103,13 @@ xa_compile_xao_a64_core_fmt(Forms0, Objid, Extalist, Forcehooks, Ifitems, Xao7P)
     Mod5 = al_car(Ipr),
     InitIr = al_cdr(Ipr),
     BtEndLbl = (Objid ++ "xbt_end"),
-    CodeForms = lists:reverse(xa_rev_prepend(InitIr, xa_rev_prepend(HookIr, xa_be_a64_flatten_irs(TIrs, [[lbl, BtEndLbl] | xa_be_a64_flatten_irs(UIrs, nil)])))),
+    CodeForms = lists:reverse(xa_rev_prepend(
+    InitIr,
+    xa_rev_prepend(
+        HookIr,
+        xa_be_a64_flatten_irs(TIrs, [[lbl, BtEndLbl] | xa_be_a64_flatten_irs(UIrs, nil)])
+    )
+)),
     Tres0 = case al_truthy(Xao7P) of
         true -> xa_be_a64_enc_text_xao_bin(CodeForms);
         false -> xa_be_a64_enc_text_xao(CodeForms)
@@ -6046,7 +7172,13 @@ xa_compile_rt_xao_a64_fmt(Xao7P) ->
     Cmod1 = xa_be_a64_cmod_reset_code(al_nth(1, RtPl)),
     RtCode = lists:reverse(xa_be_a64_flatten_irs(RtIrs, xa_rev_prepend(xa_be_a64_trampoline_ir(), nil))),
     BcloRefs = maps:keys(xa_air_rt_bclo_table()),
-    ExtraC = xa_be_a64_x86data_to_a64_loop(lists:reverse(xa_rev_prepend(lists:reverse(xa_cmod_xcmdata(Cmod1)), xa_emit_data_strs(lists:reverse(xa_cmod_xcmstrord(Cmod1)), Cmod1, nil))), nil),
+    ExtraC = xa_be_a64_x86data_to_a64_loop(
+        lists:reverse(xa_rev_prepend(
+            lists:reverse(xa_cmod_xcmdata(Cmod1)),
+            xa_emit_data_strs(lists:reverse(xa_cmod_xcmstrord(Cmod1)), Cmod1, nil)
+        )),
+        nil
+    ),
     RtData0 = xa_append_fast(xa_be_a64_rt_data_for_opts(BcloRefs, nil), ExtraC),
     DefLbls = begin
         _Th1 = xa_sb_put("xa_bss_base", true, #{}),
@@ -6105,7 +7237,20 @@ xa_compile_xao7_a64(Forms, Objid, Extforms) ->
 xa_xao_opt_hooks_air_x64(LocalSet, Force) ->
     case (not (al_truthy(Force) orelse (not al_null(xa_sb_get("xa-std-parse-lisp", LocalSet))))) of
         true -> nil;
-        false -> lists:reverse(xa_asm(nil, label("xfn___xa_parse_lisp"), jmp("xfn:xa-std-parse-lisp"), label("xfn___xa_format_sexp"), jmp("xfn:xa-std-format-sexp"), label("xfn___xa_format_program"), jmp("xfn:xa-std-format-program"), label("xfn___xa_sort_keys"), jmp("xfn:xa-std-sort-keys"), label("xfn___xa_f64_parse"), jmp("xfn:xa-std-f64-parse")))
+        false ->
+            lists:reverse(xa_asm(
+    nil,
+    label("xfn___xa_parse_lisp"),
+    jmp("xfn:xa-std-parse-lisp"),
+    label("xfn___xa_format_sexp"),
+    jmp("xfn:xa-std-format-sexp"),
+    label("xfn___xa_format_program"),
+    jmp("xfn:xa-std-format-program"),
+    label("xfn___xa_sort_keys"),
+    jmp("xfn:xa-std-sort-keys"),
+    label("xfn___xa_f64_parse"),
+    jmp("xfn:xa-std-f64-parse")
+))
     end.
 
 %% Peephole each per-function x86-64 IR list and prepend it (reversed) onto one flat XAO text accumulator.
@@ -6150,7 +7295,11 @@ xa_air_xao_x64_init_ir_as(Initlbl, Allowskip, Cmod, TopFn, FnLblMap) ->
     Buf_2 = xa_init_syms_buf(lists:reverse(xa_cmod_xcmsymord(Smod2)), Objpfx, Buf_1),
     Buf_3 = xa_init_bigs_buf(lists:reverse(xa_cmod_xcmbigord(Smod2)), Objpfx, Buf_2),
     Buf_4 = xa_air_xao_x64_quotes_buf(al_nth(2, Pi), Qenv, Buf_3),
-    HasTop = case (not al_null(xa_cmod_xcmtops(Smod2))) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> xa_sb_has_p(TopFn, FnLblMap) end,
+    HasTop = case (not al_null(xa_cmod_xcmtops(Smod2))) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            xa_sb_has_p(TopFn, FnLblMap)
+    end,
     Topcode = case al_truthy(HasTop) of
         true -> xa_asm(nil, call(xa_be_x64_fn_lbl(TopFn, FnLblMap)));
         false -> nil
@@ -6160,7 +7309,12 @@ xa_air_xao_x64_init_ir_as(Initlbl, Allowskip, Cmod, TopFn, FnLblMap) ->
         true -> xa_emit_init_topcode(Topcode, Allowskip, Smod2, Buf_4);
         false -> case (Topcode =:= nil orelse Topcode =:= []) of
             true -> [Buf_4 | Smod2];
-            false -> xa_emit_init_topcode(Topcode, true, Smod2, xa_rt_pro_with(Nslots, 0, xa_asm(xa_rt_epi_onto(Buf_4), label(("xa_top_" ++ Objpfx)))))
+            false -> xa_emit_init_topcode(
+                Topcode,
+                true,
+                Smod2,
+                xa_rt_pro_with(Nslots, 0, xa_asm(xa_rt_epi_onto(Buf_4), label(("xa_top_" ++ Objpfx))))
+            )
         end
     end,
     Smod2b = al_cdr(Tpr),
@@ -6177,14 +7331,64 @@ xa_air_xao_x64_par_chunk(Task) ->
     Cmod = al_nth(2, Task),
     FnLblMap = al_nth(3, Task),
     DataMap = al_nth(4, Task),
-    M0 = xa_cmod_upd(Cmod, ':code', nil, ':cold', nil, ':id', BaseId, ':lams', nil, ':symord', nil, ':strord', nil, ':bigord', nil, ':quos', nil, ':data', nil),
+    M0 = xa_cmod_upd(
+        Cmod,
+        ':code',
+        nil,
+        ':cold',
+        nil,
+        ':id',
+        BaseId,
+        ':lams',
+        nil,
+        ':symord',
+        nil,
+        ':strord',
+        nil,
+        ':bigord',
+        nil,
+        ':quos',
+        nil,
+        ':data',
+        nil
+    ),
     xa_be_x64_compile_mod_loop_opts(ChunkFuncs, FnLblMap, DataMap, M0, nil, nil, nil).
 
 %% Merge parallel XAO worker results in chunk order: concatenate IR lists and fold each worker's new
 %% symbol/string/bignum/quote/data interns back into the master module; propagates the first worker error.
 xa_air_xao_x64_par_merge(ResVec, Idx, Nchunks, Cmod, NewId, IrsRev, Syms, Symord, Strs, Strord, Bigs, Bigord, Quos, Data) ->
     case (Idx >= Nchunks) of
-        true -> xa_air_ok([lists:reverse(IrsRev), xa_cmod_upd(Cmod, ':code', nil, ':cold', nil, ':id', NewId, ':syms', Syms, ':symord', Symord, ':strs', Strs, ':strord', Strord, ':bigs', Bigs, ':bigord', Bigord, ':quos', Quos, ':data', Data)]);
+        true ->
+            xa_air_ok(
+                [
+                    lists:reverse(IrsRev),
+                    xa_cmod_upd(
+                        Cmod,
+                        ':code',
+                        nil,
+                        ':cold',
+                        nil,
+                        ':id',
+                        NewId,
+                        ':syms',
+                        Syms,
+                        ':symord',
+                        Symord,
+                        ':strs',
+                        Strs,
+                        ':strord',
+                        Strord,
+                        ':bigs',
+                        Bigs,
+                        ':bigord',
+                        Bigord,
+                        ':quos',
+                        Quos,
+                        ':data',
+                        Data
+                    )
+                ]
+            );
         false ->
             Cr = al_at(ResVec, Idx),
             case al_truthy(xa_air_err_p(Cr)) of
@@ -6196,7 +7400,22 @@ xa_air_xao_x64_par_merge(ResVec, Idx, Nchunks, Cmod, NewId, IrsRev, Syms, Symord
                     Csymord = xa_cmod_xcmsymord(Cm),
                     Cstrord = xa_cmod_xcmstrord(Cm),
                     Cbigord = xa_cmod_xcmbigord(Cm),
-                    xa_air_xao_x64_par_merge(ResVec, al_wrap((Idx + 1)), Nchunks, Cmod, NewId, xa_rev_prepend(Cirs, IrsRev), xa_par_merge_intern_map(Csymord, Syms), xa_append_fast(Csymord, Symord), xa_par_merge_intern_map(Cstrord, Strs), xa_append_fast(Cstrord, Strord), xa_par_merge_intern_map(Cbigord, Bigs), xa_append_fast(Cbigord, Bigord), xa_append_fast(xa_cmod_xcmquos(Cm), Quos), xa_append_fast(xa_cmod_xcmdata(Cm), Data))
+                    xa_air_xao_x64_par_merge(
+                        ResVec,
+                        al_wrap((Idx + 1)),
+                        Nchunks,
+                        Cmod,
+                        NewId,
+                        xa_rev_prepend(Cirs, IrsRev),
+                        xa_par_merge_intern_map(Csymord, Syms),
+                        xa_append_fast(Csymord, Symord),
+                        xa_par_merge_intern_map(Cstrord, Strs),
+                        xa_append_fast(Cstrord, Strord),
+                        xa_par_merge_intern_map(Cbigord, Bigs),
+                        xa_append_fast(Cbigord, Bigord),
+                        xa_append_fast(xa_cmod_xcmquos(Cm), Quos),
+                        xa_append_fast(xa_cmod_xcmdata(Cm), Data)
+                    )
             end
     end.
 
@@ -6215,10 +7434,39 @@ xa_air_xao_x64_compile_par(Funcs, ModData, FnLblMap, DataMap, Cmod) ->
             Q = al_div(Nfuncs, Nworkers),
             R = al_mod(Nfuncs, Nworkers),
             Id0 = xa_cmod_xcmid(Cmodp),
-            Tasks = xa_air_split_chunks_loop(Funcs, 0, Nworkers, Q, R, Id0, 10000000, Cmodp, FnLblMap, DataMap, nil, nil, nil),
+            Tasks = xa_air_split_chunks_loop(
+                Funcs,
+                0,
+                Nworkers,
+                Q,
+                R,
+                Id0,
+                10000000,
+                Cmodp,
+                FnLblMap,
+                DataMap,
+                nil,
+                nil,
+                nil
+            ),
             ResVec = pmap_vec(fun xa_air_xao_x64_par_chunk/1, Tasks),
             NewId = (Id0 + ((Nworkers + 1) * 10000000)),
-            xa_air_xao_x64_par_merge(ResVec, 0, Nworkers, Cmodp, NewId, nil, xa_cmod_xcmsyms(Cmodp), xa_cmod_xcmsymord(Cmodp), xa_cmod_xcmstrs(Cmodp), xa_cmod_xcmstrord(Cmodp), xa_cmod_xcmbigs(Cmodp), xa_cmod_xcmbigord(Cmodp), xa_cmod_xcmquos(Cmodp), xa_cmod_xcmdata(Cmodp))
+            xa_air_xao_x64_par_merge(
+                ResVec,
+                0,
+                Nworkers,
+                Cmodp,
+                NewId,
+                nil,
+                xa_cmod_xcmsyms(Cmodp),
+                xa_cmod_xcmsymord(Cmodp),
+                xa_cmod_xcmstrs(Cmodp),
+                xa_cmod_xcmstrord(Cmodp),
+                xa_cmod_xcmbigs(Cmodp),
+                xa_cmod_xcmbigord(Cmodp),
+                xa_cmod_xcmquos(Cmodp),
+                xa_cmod_xcmdata(Cmodp)
+            )
     end.
 
 %% Compile one x86-64 incremental module through the AIR pipeline (shared XAO frontend, AIR lowering/opt, AIR
@@ -6236,7 +7484,11 @@ xa_compile_xao_air_x64_core_fmt(Forms0, Objid, Extalist, Forcehooks, Ifitems, Xa
     Mod0e = xa_xao_seed_externs(Extalist, Mod0),
     Ifm = xa_xif_pick_item_metas(Ifitems, nil),
     Mod0m = xa_xif_pre_mark_gen(Ifitems, Ifm, xa_scan_pre_metas(Ifm, Mod0e)),
-    Mod1a = xa_xif_apply_sigs_with(Ifitems, xa_ta_own_metas(Mforms, Ifm), xa_scan_top_loop_if(Mforms, Mod0m, Ifm)),
+    Mod1a = xa_xif_apply_sigs_with(
+        Ifitems,
+        xa_ta_own_metas(Mforms, Ifm),
+        xa_scan_top_loop_if(Mforms, Mod0m, Ifm)
+    ),
     Mod1 = case (not al_null(xa_sb_get("xa-std-proper-list-p", xa_cmod_xcmfuns(Mod1a)))) of
         true -> Mod1a;
         false -> xa_xao_seed_externs([["xa-std-proper-list-p" | 1]], Mod1a)
@@ -6296,7 +7548,17 @@ xa_compile_xao_air_x64_core_fmt(Forms0, Objid, Extalist, Forcehooks, Ifitems, Xa
     Mod5 = al_car(Ipr),
     InitIr = al_cdr(Ipr),
     BtEndLbl = (Objid ++ "xbt_end"),
-    CodeForms = lists:reverse(xa_rev_prepend(InitIr, xa_rev_prepend(HookIr, xa_air_xao_x64_flatten_irs(TIrs, Mod5, xa_asm(xa_air_xao_x64_flatten_irs(UIrs, Mod5, nil), label(BtEndLbl)))))),
+    CodeForms = lists:reverse(xa_rev_prepend(
+    InitIr,
+    xa_rev_prepend(
+        HookIr,
+        xa_air_xao_x64_flatten_irs(
+            TIrs,
+            Mod5,
+            xa_asm(xa_air_xao_x64_flatten_irs(UIrs, Mod5, nil), label(BtEndLbl))
+        )
+    )
+)),
     Tres0 = case al_truthy(Xao7P) of
         true -> xa_xao_enc_text_bin(CodeForms);
         false -> xa_xao_enc_text(CodeForms)
@@ -6356,7 +7618,9 @@ xa_compile_rt_xao_air_x64_fmt(Xao7P) ->
     end,
     RtIrs = al_nth(0, RtPl),
     Cmod1 = xa_cmod_upd(al_nth(1, RtPl), ':code', nil),
-    NeedInit = ((not al_null(xa_cmod_xcmquos(Cmod1))) orelse (not al_null(xa_cmod_xcmsymord(Cmod1))) orelse (not al_null(xa_cmod_xcmbigord(Cmod1)))),
+    NeedInit = ((not al_null(xa_cmod_xcmquos(Cmod1))) orelse
+        (not al_null(xa_cmod_xcmsymord(Cmod1))) orelse
+        (not al_null(xa_cmod_xcmbigord(Cmod1)))),
     Ipr = case al_truthy(NeedInit) of
         true -> xa_air_xao_x64_init_ir_as("xa_init__rt_", nil, Cmod1, "", #{});
         false -> [Cmod1]
@@ -6378,7 +7642,10 @@ end),
     Ec3 = xa_emit_data_strs(lists:reverse(xa_cmod_xcmstrord(Cmod2)), Cmod2, Ec2),
     ExtraC = lists:reverse(xa_rev_prepend(lists:reverse(xa_cmod_xcmdata(Cmod2)), Ec3)),
     RtData0 = xa_append_fast(xa_air_m4b_rt_data_opts(BcloRefs, nil), ExtraC),
-    DefLbls = xa_air_m4b_collect_data_lbls(RtCode, xa_air_m4b_collect_data_lbls(RtData0, xa_lbl_put("xa_bss_base", true, nil))),
+    DefLbls = xa_air_m4b_collect_data_lbls(
+        RtCode,
+        xa_air_m4b_collect_data_lbls(RtData0, xa_lbl_put("xa_bss_base", true, nil))
+    ),
     JitSyms = xa_air_rt_filter_defined_syms(xa_air_rt_jit_syms_from(RtFnLblMap), DefLbls, nil),
     RtData = xa_append_fast(xa_air_m4b_rt_data_opts(BcloRefs, JitSyms), ExtraC),
     Tres = case al_truthy(Xao7P) of
@@ -6399,15 +7666,37 @@ end),
     end,
     case al_truthy(Xao7P) of
         true ->
-            xa_xao7_format("_runtime", case al_truthy(NeedInit) of
-    true -> "xa_init__rt_";
-    false -> nil
-end, true, Tres, Gres, Mres, Cres, nil, xa_cmod_new(), nil, 0);
+            xa_xao7_format(
+                "_runtime",
+                case al_truthy(NeedInit) of
+                    true -> "xa_init__rt_";
+                    false -> nil
+                end,
+                true,
+                Tres,
+                Gres,
+                Mres,
+                Cres,
+                nil,
+                xa_cmod_new(),
+                nil,
+                0
+            );
         false ->
-            xa_xao_format("_runtime", case al_truthy(NeedInit) of
-    true -> "xa_init__rt_";
-    false -> "NONE"
-end, Tres, Gres, Mres, Cres, nil, xa_cmod_new(), 0)
+            xa_xao_format(
+                "_runtime",
+                case al_truthy(NeedInit) of
+                    true -> "xa_init__rt_";
+                    false -> "NONE"
+                end,
+                Tres,
+                Gres,
+                Mres,
+                Cres,
+                nil,
+                xa_cmod_new(),
+                0
+            )
     end.
 
 %% Compile the x86-64 portable runtime into a `_runtime` `XAO1` text object.
@@ -6464,10 +7753,14 @@ xa_xif_pick(Forms, Names, Acc) ->
     case (Forms =:= nil orelse Forms =:= []) of
         true -> lists:reverse(Acc);
         false ->
-            xa_xif_pick(al_cdr(Forms), Names, case al_truthy(xa_xif_head_in_p(al_car(Forms), Names)) of
-    true -> [al_car(Forms) | Acc];
-    false -> Acc
-end)
+            xa_xif_pick(
+                al_cdr(Forms),
+                Names,
+                case al_truthy(xa_xif_head_in_p(al_car(Forms), Names)) of
+                    true -> [al_car(Forms) | Acc];
+                    false -> Acc
+                end
+            )
     end.
 
 %% Strip refinement predicates from typed parameter specs, keeping only `(param type)` or bare param names for XIF stubs.
@@ -6476,10 +7769,13 @@ xa_xif_strip_params(Ps, Acc) ->
         true -> lists:reverse(Acc);
         false ->
             P = al_car(Ps),
-            xa_xif_strip_params(al_cdr(Ps), [case ((is_list(P) andalso P =/= []) andalso al_pairp(al_cdr(P))) of
-    true -> [al_car(P), al_nth(1, P)];
-    false -> P
-end | Acc])
+            xa_xif_strip_params(
+                al_cdr(Ps),
+                [case ((is_list(P) andalso P =/= []) andalso al_pairp(al_cdr(P))) of
+                    true -> [al_car(P), al_nth(1, P)];
+                    false -> P
+                end | Acc]
+            )
     end.
 
 %% Test syntactically whether any parameter in `ps` carries a type annotation `(param type ...)`.
@@ -6494,13 +7790,25 @@ xa_xif_params_typed_p(Ps) ->
 
 %% Syntactically strip a `(Type (pred ...))` return refinement without validating unknown sibling type names.
 xa_xif_strip_ret_ref(Rawret, Fntpset) ->
-    case ((is_list(Rawret) andalso Rawret =/= []) andalso al_truthy(xa_proper_list_p(Rawret)) andalso al_pairp(al_cdr(Rawret)) andalso al_null(al_cdr(al_cdr(Rawret))) andalso al_pairp(al_nth(1, Rawret))) of
+    case ((is_list(Rawret) andalso Rawret =/= []) andalso
+        al_truthy(xa_proper_list_p(Rawret)) andalso
+        al_pairp(al_cdr(Rawret)) andalso
+        al_null(al_cdr(al_cdr(Rawret))) andalso
+        al_pairp(al_nth(1, Rawret))) of
         true ->
             T0 = al_car(Rawret),
             P0 = al_nth(1, Rawret),
-            ResIsTp = ((not (Fntpset =:= nil orelse Fntpset =:= [])) andalso (not al_null(xa_sb_has_p("result", Fntpset)))),
-            MentRes = case (ResIsTp =:= nil orelse ResIsTp =:= []) of true -> xa_ret_mentions_result_p(P0); false -> nil end,
-            case (is_atom(T0) andalso ((string:lowercase(al_str(T0)) =:= "values") orelse (string:lowercase(al_str(T0)) =:= "fn") orelse (string:lowercase(al_str(T0)) =:= "struct"))) of
+            ResIsTp = ((not (Fntpset =:= nil orelse Fntpset =:= [])) andalso
+                (not al_null(xa_sb_has_p("result", Fntpset)))),
+            MentRes = case (ResIsTp =:= nil orelse ResIsTp =:= []) of
+                true ->
+                    xa_ret_mentions_result_p(P0);
+                false -> nil
+            end,
+            case (is_atom(T0) andalso
+                ((string:lowercase(al_str(T0)) =:= "values") orelse
+                    (string:lowercase(al_str(T0)) =:= "fn") orelse
+                    (string:lowercase(al_str(T0)) =:= "struct"))) of
                 true -> Rawret;
                 false -> case (al_truthy(MentRes) orelse al_truthy(xa_ret_pred_head_p(P0))) of
                     true -> T0;
@@ -6563,14 +7871,23 @@ xa_xif_sig_line(F, Stypes, Isgen) ->
         true -> xa_xif_strip_ret_ref(al_nth(1, Sig), Fntpset);
         false -> nil
     end,
-    case (al_truthy(Isgen) orelse al_truthy(Isgenfn) orelse al_truthy(Hasret) orelse al_truthy(xa_xif_params_typed_p(Params))) of
+    case (al_truthy(Isgen) orelse
+        al_truthy(Isgenfn) orelse
+        al_truthy(Hasret) orelse
+        al_truthy(xa_xif_params_typed_p(Params))) of
         true ->
             Sp = xa_xif_strip_params(Params, nil),
             Stub = case al_truthy(Hasret) of
                 true -> [def, Hdr, Sp, '->', Rawret, nil];
                 false -> [def, Hdr, Sp, nil]
             end,
-            xa_cat5("S ", xa_xao_esc(Fname), " ", al_str(xa_list_len(Params)), (" " ++ xa_xif_esc_line(xa_std_format_sexp(Stub)) ++ "\n"));
+            xa_cat5(
+                "S ",
+                xa_xao_esc(Fname),
+                " ",
+                al_str(xa_list_len(Params)),
+                (" " ++ xa_xif_esc_line(xa_std_format_sexp(Stub)) ++ "\n")
+            );
         false -> nil
     end.
 
@@ -6606,7 +7923,11 @@ xa_xif_meta_triggers(Metas, Acc) ->
         false ->
             M = al_car(Metas),
             case (al_car(M) =:= '__xa_data_meta') of
-                true -> xa_xif_meta_triggers(al_cdr(Metas), xa_xif_variant_names(al_nth(3, M), [string:lowercase(al_str(al_nth(1, M))) | Acc]));
+                true ->
+                    xa_xif_meta_triggers(
+                        al_cdr(Metas),
+                        xa_xif_variant_names(al_nth(3, M), [string:lowercase(al_str(al_nth(1, M))) | Acc])
+                    );
                 false -> xa_xif_meta_triggers(al_cdr(Metas), [string:lowercase(al_str(al_nth(1, M))) | Acc])
             end
     end.
@@ -6615,7 +7936,11 @@ xa_xif_meta_triggers(Metas, Acc) ->
 xa_xif_def_triggers(Defs, Acc) ->
     case (Defs =:= nil orelse Defs =:= []) of
         true -> Acc;
-        false -> xa_xif_def_triggers(al_cdr(Defs), [string:lowercase(al_str(xa_def_hdr_name(al_nth(1, al_car(Defs))))) | Acc])
+        false ->
+            xa_xif_def_triggers(
+                al_cdr(Defs),
+                [string:lowercase(al_str(xa_def_hdr_name(al_nth(1, al_car(Defs))))) | Acc]
+            )
     end.
 
 %% Collect `mod:<name>` triggers for top-level `(module <name> ...)` blocks so importers pull their metas.
@@ -6624,7 +7949,10 @@ xa_xif_mod_triggers(Forms, Seen, Acc) ->
         true -> [Seen | Acc];
         false ->
             F = al_car(Forms),
-            case ((is_list(F) andalso F =/= []) andalso is_atom(al_car(F)) andalso (string:lowercase(al_str(al_car(F))) =:= "module") andalso al_pairp(al_cdr(F))) of
+            case ((is_list(F) andalso F =/= []) andalso
+                is_atom(al_car(F)) andalso
+                (string:lowercase(al_str(al_car(F))) =:= "module") andalso
+                al_pairp(al_cdr(F))) of
                 true ->
                     Mp = string:lowercase(al_str(al_nth(1, F))),
                     case al_null(xa_avl_get(Mp, Seen)) of
@@ -6654,7 +7982,11 @@ xa_xif_slash_mod_triggers(Names, Seen, Acc) ->
 xa_xif_meta_lines(Metas, Acc) ->
     case (Metas =:= nil orelse Metas =:= []) of
         true -> Acc;
-        false -> xa_xif_meta_lines(al_cdr(Metas), [("M " ++ xa_xif_esc_line(xa_std_format_sexp(al_car(Metas))) ++ "\n") | Acc])
+        false ->
+            xa_xif_meta_lines(
+                al_cdr(Metas),
+                [("M " ++ xa_xif_esc_line(xa_std_format_sexp(al_car(Metas))) ++ "\n") | Acc]
+            )
     end.
 
 %% Prepend space-separated escaped trigger names onto an accumulator for building the XIF1 `T` line.
@@ -6678,7 +8010,9 @@ xa_xif_strip_def(F) ->
         true ->
             Hn = string:lowercase(al_str(al_car(F))),
             case ((Hn =:= "def") orelse (Hn =:= "defun")) of
-                true -> case (al_pairp(al_cdr(F)) andalso al_pairp(al_cdr(al_cdr(F))) andalso al_pairp(al_cdr(al_cdr(al_cdr(F))))) of
+                true -> case (al_pairp(al_cdr(F)) andalso
+                    al_pairp(al_cdr(al_cdr(F))) andalso
+                    al_pairp(al_cdr(al_cdr(al_cdr(F))))) of
                     true ->
                         Tail = al_cdr(al_cdr(al_cdr(F))),
                         Sig = xa_split_defun_sig(Tail),
@@ -6705,7 +8039,8 @@ xa_xao_iface(Forms0) ->
 %% unit's own compile will see, so its struct/data metas use cross-unit aliases and type names exactly as compiled.
 % !caps: !jit
 xa_xao_iface_with(Forms0, Extforms) ->
-    _Shape = case ((Extforms =:= nil orelse Extforms =:= []) orelse ((is_list(Extforms) andalso Extforms =/= []) andalso al_null(al_cdr(Extforms)))) of
+    _Shape = case ((Extforms =:= nil orelse Extforms =:= []) orelse
+        ((is_list(Extforms) andalso Extforms =/= []) andalso al_null(al_cdr(Extforms)))) of
         true -> true;
         false -> error("Malformed XAO extforms")
     end,
@@ -6747,10 +8082,17 @@ xa_xao_iface_core(Forms0, Ifm) ->
         true -> xa_mac_collect_structs(Sd, nil);
         false ->
             Ah = xa_avl_get("__all_tparams", Seed),
-            xa_mac_collect_bodies(Sd, xa_mac_collect_hdrs(Sd, Seed, case (Ah =:= nil orelse Ah =:= []) of
-    true -> nil;
-    false -> al_cdr(Ah)
-end))
+            xa_mac_collect_bodies(
+                Sd,
+                xa_mac_collect_hdrs(
+                    Sd,
+                    Seed,
+                    case (Ah =:= nil orelse Ah =:= []) of
+                        true -> nil;
+                        false -> al_cdr(Ah)
+                    end
+                )
+            )
     end,
     Exp = xa_mac_expand_top_loop(Sd, Stbl, [1], nil),
     Sdmetas = xa_xif_pick(Exp, ["__xa_struct_meta", "__xa_data_meta"], nil),
@@ -6775,7 +8117,9 @@ end))
 %% Interface items handed to xa-compile-xao: (xif-meta <meta>) / (xif-sig "<name>" <arity> <stub>)
 %% Check whether a parsed XIF interface item tuple has head tag `kind` (`xif-meta` or `xif-sig`).
 xa_xif_item_kind_p(It, Kind) ->
-    ((is_list(It) andalso It =/= []) andalso is_atom(al_car(It)) andalso (string:lowercase(al_str(al_car(It))) =:= Kind)).
+    ((is_list(It) andalso It =/= []) andalso
+        is_atom(al_car(It)) andalso
+        (string:lowercase(al_str(al_car(It))) =:= Kind)).
 
 %% Extract the list of raw `__xa_struct_meta`/`__xa_data_meta` forms from XIF interface items.
 xa_xif_pick_item_metas(Items, Acc) ->
@@ -6783,10 +8127,13 @@ xa_xif_pick_item_metas(Items, Acc) ->
         true -> lists:reverse(Acc);
         false ->
             It = al_car(Items),
-            xa_xif_pick_item_metas(al_cdr(Items), case al_truthy(xa_xif_item_kind_p(It, "xif-meta")) of
-    true -> [al_nth(1, It) | Acc];
-    false -> Acc
-end)
+            xa_xif_pick_item_metas(
+                al_cdr(Items),
+                case al_truthy(xa_xif_item_kind_p(It, "xif-meta")) of
+                    true -> [al_nth(1, It) | Acc];
+                    false -> Acc
+                end
+            )
     end.
 
 %% Record an external function's unique-parameter bitmask under `?xu <name>` in the module's globals map.
@@ -6809,7 +8156,15 @@ xa_xif_raw_has_param_p(Stk, Stypes) ->
             Rem = al_cdr(Stk),
             case ((is_list(X) andalso X =/= []) andalso is_atom(al_car(X)) andalso al_pairp(al_cdr(X))) of
                 true -> Hs = string:lowercase(al_str(al_car(X))),
-                case ((Hs =:= "vec") orelse (Hs =:= "!vec") orelse (Hs =:= "list") orelse (Hs =:= "pvec") orelse (Hs =:= "map") orelse (Hs =:= "!map") orelse (Hs =:= "pair") orelse (Hs =:= "slice") orelse (Hs =:= "fn")) of
+                case ((Hs =:= "vec") orelse
+                    (Hs =:= "!vec") orelse
+                    (Hs =:= "list") orelse
+                    (Hs =:= "pvec") orelse
+                    (Hs =:= "map") orelse
+                    (Hs =:= "!map") orelse
+                    (Hs =:= "pair") orelse
+                    (Hs =:= "slice") orelse
+                    (Hs =:= "fn")) of
                     true -> true;
                     false -> case (Hs =:= "values") of
                         true -> xa_xif_raw_has_param_p(xa_rev_prepend(al_cdr(X), Rem), Stypes);
@@ -6844,17 +8199,22 @@ xa_xif_record_gfn(Fname, Rawptypes, Rawret, Hasret, Fntps, NeedGen, Mod) ->
         true -> nil;
         false -> al_car(al_cdr(Tt))
     end,
-    St1 = case ((al_truthy(NeedGen) orelse (not (Fntps =:= nil orelse Fntps =:= []))) andalso ((St0 =:= nil orelse St0 =:= []) orelse al_null(xa_sb_get(" ?has_gen", St0)))) of
+    St1 = case ((al_truthy(NeedGen) orelse (not (Fntps =:= nil orelse Fntps =:= []))) andalso
+        ((St0 =:= nil orelse St0 =:= []) orelse al_null(xa_sb_get(" ?has_gen", St0)))) of
         true -> xa_sb_put(" ?has_gen", true, St0);
         false -> St0
     end,
     case ((St1 =:= nil orelse St1 =:= []) orelse al_null(xa_sb_get(" ?has_gen", St1))) of
         true -> Mod;
         false ->
-            St2 = xa_sb_put((" ?gfn:" ++ Fname), [Rawptypes | case al_truthy(Hasret) of
-    true -> Rawret;
-    false -> nil
-end], St1),
+            St2 = xa_sb_put(
+                (" ?gfn:" ++ Fname),
+                [Rawptypes | case al_truthy(Hasret) of
+                    true -> Rawret;
+                    false -> nil
+                end],
+                St1
+            ),
             St3 = case (Fntps =:= nil orelse Fntps =:= []) of
                 true -> St2;
                 false -> xa_sb_put((" ?gfntp:" ++ Fname), Fntps, St2)
@@ -6935,7 +8295,15 @@ xa_xif_apply_sig_if(Name, Stub0, Ifm, Mod) ->
         true -> al_car(xa_split_ret_refinement_tp(al_nth(1, Sig), Stypes, true, Fntpset));
         false -> nil
     end,
-    RetOk = case al_truthy(al_car(Sig)) of true -> case (not is_list(Rawret0)) of true -> xa_xif_chk_known_type(Rawret0, Stypes, Fntpset, Name); false -> nil end; false -> nil end,
+    RetOk = case al_truthy(al_car(Sig)) of
+        true ->
+            case (not is_list(Rawret0)) of
+                true ->
+                    xa_xif_chk_known_type(Rawret0, Stypes, Fntpset, Name);
+                false -> nil
+            end;
+        false -> nil
+    end,
     Rawret = case al_truthy(RetOk) of
         true -> Rawret0;
         false -> nil
@@ -6956,11 +8324,22 @@ xa_xif_apply_sig_if(Name, Stub0, Ifm, Mod) ->
         end
     end,
     Rawptypes = al_nth(4, Pr),
-    NeedGen = case Isgenfn of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> xa_xif_raw_has_param_p(case al_truthy(RetOk) of
-    true -> [Rawret | Rawptypes];
-    false -> Rawptypes
-end, Stypes) end,
-    Mod1 = xa_xif_record_xu(Name, al_car(Pu), xa_scan_record_fnmeta(Sname, [al_cdr(Pu) | al_car(Pu)], Runiq, nil, Mod)),
+    NeedGen = case Isgenfn of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            xa_xif_raw_has_param_p(
+                case al_truthy(RetOk) of
+                    true -> [Rawret | Rawptypes];
+                    false -> Rawptypes
+                end,
+                Stypes
+            )
+    end,
+    Mod1 = xa_xif_record_xu(
+        Name,
+        al_car(Pu),
+        xa_scan_record_fnmeta(Sname, [al_cdr(Pu) | al_car(Pu)], Runiq, nil, Mod)
+    ),
     Mod2 = xa_xif_put_extft(Name, al_nth(1, Pr), Rtype, al_nth(2, Pr), Mod1),
     Mod3 = case (Sname =:= Name) of
         true -> Mod2;
@@ -7008,7 +8387,11 @@ xa_xif_apply_sigs_loop(Items, Ifm, Mod) ->
         false ->
             It = al_car(Items),
             case al_truthy(xa_xif_item_kind_p(It, "xif-sig")) of
-                true -> xa_xif_apply_sigs_loop(al_cdr(Items), Ifm, xa_xif_apply_sig_if(al_nth(1, It), al_nth(3, It), Ifm, Mod));
+                true -> xa_xif_apply_sigs_loop(
+                    al_cdr(Items),
+                    Ifm,
+                    xa_xif_apply_sig_if(al_nth(1, It), al_nth(3, It), Ifm, Mod)
+                );
                 false -> case al_truthy(xa_xif_item_kind_p(It, "xif-ustd")) of
                     true -> xa_xif_apply_sigs_loop(al_cdr(Items), Ifm, xa_scan_pre_mark_user_std(al_nth(1, It), Mod));
                     false -> xa_xif_apply_sigs_loop(al_cdr(Items), Ifm, Mod)
@@ -7022,10 +8405,12 @@ xa_xif_stub_raw_types(Stub) ->
         true -> al_nth(2, Stub);
         false -> nil
     end,
-    Sig = xa_split_defun_sig(case al_pairp(al_cdr(al_cdr(Stub))) of
-    true -> al_cdr(al_cdr(al_cdr(Stub)));
-    false -> nil
-end),
+    Sig = xa_split_defun_sig(
+        case al_pairp(al_cdr(al_cdr(Stub))) of
+            true -> al_cdr(al_cdr(al_cdr(Stub)));
+            false -> nil
+        end
+    ),
     Pts = xa_xif_param_raw_types(Ps, nil),
     case (al_truthy(al_car(Sig)) andalso (not is_list(al_nth(1, Sig)))) of
         true -> [al_nth(1, Sig) | Pts];
@@ -7036,7 +8421,9 @@ end),
 xa_xif_param_raw_types(Ps, Acc) ->
     case al_null((is_list(Ps) andalso Ps =/= [])) of
         true -> Acc;
-        false -> case (al_pairp(al_car(Ps)) andalso al_pairp(al_cdr(al_car(Ps))) andalso (not is_list(al_nth(1, al_car(Ps))))) of
+        false -> case (al_pairp(al_car(Ps)) andalso
+            al_pairp(al_cdr(al_car(Ps))) andalso
+            (not is_list(al_nth(1, al_car(Ps))))) of
             true -> xa_xif_param_raw_types(al_cdr(Ps), [al_nth(1, al_car(Ps)) | Acc]);
             false -> xa_xif_param_raw_types(al_cdr(Ps), Acc)
         end
@@ -7065,7 +8452,8 @@ xa_xif_sigs_need_gen_p(Items, Ifm, Stypes) ->
                         true -> al_nth(1, Stub);
                         false -> nil
                     end,
-                    case ((is_list(Hdr) andalso Hdr =/= []) orelse al_truthy(xa_xif_raw_has_param_p(xa_xif_stub_raw_types(Stub), Stypes))) of
+                    case ((is_list(Hdr) andalso Hdr =/= []) orelse
+                        al_truthy(xa_xif_raw_has_param_p(xa_xif_stub_raw_types(Stub), Stypes))) of
                         true -> true;
                         false -> xa_xif_sigs_need_gen_p(al_cdr(Items), Ifm, Stypes)
                     end;
@@ -7265,7 +8653,8 @@ xa_uxd_req_backend(Req) ->
 xa_uxd_read_compile_req(Req, Fingerprint, LegacyP) ->
     Rlen = xa_list_len(Req),
     Backend = xa_uxd_req_backend(Req),
-    case (((not (Rlen =:= 13)) andalso (not (Rlen =:= 14)) andalso (not (Rlen =:= 15))) orelse (not (al_nth(11, Req) =:= Fingerprint))) of
+    case (((not (Rlen =:= 13)) andalso (not (Rlen =:= 14)) andalso (not (Rlen =:= 15))) orelse
+        (not (al_nth(11, Req) =:= Fingerprint))) of
         true -> [nil | "bad compile request or compiler identity mismatch"];
         false -> case (Backend =:= nil orelse Backend =:= []) of
             true -> [nil | "unsupported compile backend"];
@@ -7274,7 +8663,9 @@ xa_uxd_read_compile_req(Req, Fingerprint, LegacyP) ->
                 false -> SrcPath = al_nth(1, Req),
                 OutPath = al_nth(2, Req),
                 IsMan = al_nth(9, Req),
-                case (al_null(xa_uxd_absolute_path_p(SrcPath)) orelse al_null(xa_uxd_absolute_path_p(OutPath)) orelse al_null(xa_uxd_absolute_path_p(al_nth(12, Req)))) of
+                case (al_null(xa_uxd_absolute_path_p(SrcPath)) orelse
+                    al_null(xa_uxd_absolute_path_p(OutPath)) orelse
+                    al_null(xa_uxd_absolute_path_p(al_nth(12, Req)))) of
                     true -> [nil | "bad compile paths"];
                     false -> case al_truthy(IsMan) of
                         true -> xa_uxd_read_manifest(SrcPath, al_nth(12, Req));
@@ -7308,7 +8699,9 @@ xa_uxd_handle_compile_pre(Forms, Req, Pfx) ->
         true -> TraceFn;
         false -> nil
     end,
-    Cflags0 = case (al_truthy(Contracts) orelse (not (Cspec =:= nil orelse Cspec =:= [])) orelse (not (Tfn =:= nil orelse Tfn =:= []))) of
+    Cflags0 = case (al_truthy(Contracts) orelse
+        (not (Cspec =:= nil orelse Cspec =:= [])) orelse
+        (not (Tfn =:= nil orelse Tfn =:= []))) of
         true -> [Contracts, Cspec, nil, Tfn];
         false -> nil
     end,
@@ -7327,10 +8720,22 @@ xa_uxd_handle_compile_air(Forms, Req) ->
         true -> TraceFn;
         false -> nil
     end,
-    Cmod = xa_air_prep_cmod_tc(Forms, case (Caps =:= nil orelse Caps =:= []) of
-    true -> "all";
-    false -> Caps
-end, al_nth(4, Req), al_nth(10, Req), al_nth(5, Req), al_nth(6, Req), al_nth(7, Req), Tfn, true, (not al_null(xa_nth_safe(13, Req))), true),
+    Cmod = xa_air_prep_cmod_tc(
+        Forms,
+        case (Caps =:= nil orelse Caps =:= []) of
+            true -> "all";
+            false -> Caps
+        end,
+        al_nth(4, Req),
+        al_nth(10, Req),
+        al_nth(5, Req),
+        al_nth(6, Req),
+        al_nth(7, Req),
+        Tfn,
+        true,
+        (not al_null(xa_nth_safe(13, Req))),
+        true
+    ),
     Packed = xa_compile_air_m4b_cmod_elf(Cmod, al_nth(10, Req)),
     _ = xa_write_elf_raw(al_nth(2, Req), Packed),
     ("OK " ++ (al_str(al_car(Packed)) ++ "\n")).
@@ -7370,10 +8775,13 @@ xa_uxd_compile_elf_reply(Cfd, Req, Forms, Pfx) ->
         false ->
             P = al_at(Pres, 1),
             Res = al_try(fun() -> xa_uxd_handle_compile_pre(Forms, Req, P) end),
-            _ = xa_uxd_reply_close(Cfd, case (al_at(Res, 0) =:= ok) of
-    true -> al_at(Res, 1);
-    false -> xa_uxd_err_line(al_at(Res, 1))
-end),
+            _ = xa_uxd_reply_close(
+                Cfd,
+                case (al_at(Res, 0) =:= ok) of
+                    true -> al_at(Res, 1);
+                    false -> xa_uxd_err_line(al_at(Res, 1))
+                end
+            ),
             [P]
     end.
 
@@ -7427,10 +8835,18 @@ xa_uxd_eval_parse(Req) ->
                             end;
                         false -> ArgsRaw
                     end,
-                    [true | [Forms, FnName, Args, case (Caps =:= nil orelse Caps =:= []) of
-    true -> "none";
-    false -> Caps
-end, MaxBytes, MaxSteps, NoTc]]
+                    [true | [
+    Forms,
+    FnName,
+    Args,
+    case (Caps =:= nil orelse Caps =:= []) of
+        true -> "none";
+        false -> Caps
+    end,
+    MaxBytes,
+    MaxSteps,
+    NoTc
+]]
                 end
             end
     end.
@@ -7439,7 +8855,9 @@ end, MaxBytes, MaxSteps, NoTc]]
 % !caps: !jit
 xa_uxd_run_eval(Line) ->
     Parsed = xa_std_parse_lisp(Line),
-    case (al_null(al_pairp(al_car(Parsed))) orelse al_truthy(al_cdr(Parsed)) orelse (not (al_car(al_car(Parsed)) =:= eval))) of
+    case (al_null(al_pairp(al_car(Parsed))) orelse
+        al_truthy(al_cdr(Parsed)) orelse
+        (not (al_car(al_car(Parsed)) =:= eval))) of
         true -> "ERR bad eval request";
         false ->
             P = xa_uxd_eval_parse(al_car(Parsed)),
@@ -7447,15 +8865,24 @@ xa_uxd_run_eval(Line) ->
                 true -> ("ERR " ++ al_cdr(P));
                 false ->
                     Spec = al_cdr(P),
-                    Res = xa_jit_sandbox(al_nth(0, Spec), al_nth(1, Spec), al_nth(2, Spec), al_nth(3, Spec), al_nth(4, Spec), al_nth(5, Spec)),
+                    Res = xa_jit_sandbox(
+                        al_nth(0, Spec),
+                        al_nth(1, Spec),
+                        al_nth(2, Spec),
+                        al_nth(3, Spec),
+                        al_nth(4, Spec),
+                        al_nth(5, Spec)
+                    ),
                     case (al_at(Res, 0) =:= ok) of
                         true -> ("OK " ++ xa_uxd_one_line(format_sexp(al_at(Res, 1))));
                         false ->
                             Value = al_at(Res, 1),
-                            ("ERR " ++ xa_uxd_one_line(case is_list(Value) of
-    true -> Value;
-    false -> format_sexp(Value)
-end))
+                            ("ERR " ++ xa_uxd_one_line(
+    case is_list(Value) of
+        true -> Value;
+        false -> format_sexp(Value)
+    end
+))
                     end
             end
     end.
@@ -7473,7 +8900,9 @@ xa_uxd_eval_no_tc_p(Line) ->
         true -> nil;
         false ->
             Parsed = al_at(Pres, 1),
-            case (al_pairp(al_car(Parsed)) andalso al_null(al_cdr(Parsed)) andalso (al_car(al_car(Parsed)) =:= eval)) of
+            case (al_pairp(al_car(Parsed)) andalso
+                al_null(al_cdr(Parsed)) andalso
+                (al_car(al_car(Parsed)) =:= eval)) of
                 true -> (not al_null(xa_nth_safe(7, al_car(Parsed))));
                 false -> nil
             end
@@ -7504,7 +8933,9 @@ xa_uxd_prep_compile(Line, Fingerprint, LegacyP) ->
         true -> [nil | "parse error"];
         false ->
             Parsed = al_at(Pres, 1),
-            case (not (al_pairp(al_car(Parsed)) andalso al_null(al_cdr(Parsed)) andalso (al_car(al_car(Parsed)) =:= 'compile-v2'))) of
+            case (not (al_pairp(al_car(Parsed)) andalso
+                al_null(al_cdr(Parsed)) andalso
+                (al_car(al_car(Parsed)) =:= 'compile-v2'))) of
                 true -> [nil | "bad compile request"];
                 false ->
                     Req = al_car(Parsed),
@@ -7567,10 +8998,13 @@ xa_uxd_dispatch_air(Cfd, Line, Fingerprint) ->
         true -> Ctl;
         false ->
             Pr = xa_uxd_prep_compile(Line, Fingerprint, nil),
-            _ = xa_uxd_reply_close(Cfd, case al_truthy(al_car(Pr)) of
-    true -> xa_uxd_compile_air_reply(al_car(al_cdr(Pr)), al_cdr(al_cdr(Pr)));
-    false -> xa_uxd_err_line(al_cdr(Pr))
-end),
+            _ = xa_uxd_reply_close(
+                Cfd,
+                case al_truthy(al_car(Pr)) of
+                    true -> xa_uxd_compile_air_reply(al_car(al_cdr(Pr)), al_cdr(al_cdr(Pr)));
+                    false -> xa_uxd_err_line(al_cdr(Pr))
+                end
+            ),
             true
     end.
 
@@ -8209,7 +9643,14 @@ xa_check_enc_sizes_loop(Insts, Pos, Codeend, Tbl, Idx) ->
             Chs = xa_enc_inst_raw(Ins, Va, Tbl, nil),
             Actual = xa_enc_chunks_len(Chs, 0),
             case (not (Actual =:= Sz)) of
-                true -> error(xa_cat5(xa_cat4("enc-size mismatch at idx=", al_str(Idx), " op=", al_str(al_car(Ins))), " expected=", al_str(Sz), " actual=", al_str(Actual)));
+                true ->
+                    error(xa_cat5(
+    xa_cat4("enc-size mismatch at idx=", al_str(Idx), " op=", al_str(al_car(Ins))),
+    " expected=",
+    al_str(Sz),
+    " actual=",
+    al_str(Actual)
+));
                 false -> xa_check_enc_sizes_loop(al_cdr(Insts), (Pos + Sz), Codeend, Tbl, (Idx + 1))
             end
     end.
@@ -8225,7 +9666,9 @@ xa_check_enc_sizes(Codeinsts) ->
 
 %% Check whether an S-expression form is a `(defmacro ...)` definition.
 xa_umac_form_is_defmacro_p(F) ->
-    ((is_list(F) andalso F =/= []) andalso is_atom(al_car(F)) andalso (string:lowercase(al_str(al_car(F))) =:= "defmacro")).
+    ((is_list(F) andalso F =/= []) andalso
+        is_atom(al_car(F)) andalso
+        (string:lowercase(al_str(al_car(F))) =:= "defmacro")).
 
 %% Iteratively scan top-level forms and nested `(module ...)` blocks to detect any `defmacro` definition.
 xa_umac_has_defmacro_loop(Stk) ->
@@ -8236,7 +9679,11 @@ xa_umac_has_defmacro_loop(Stk) ->
             Rem = al_cdr(Stk),
             case al_truthy(xa_umac_form_is_defmacro_p(F)) of
                 true -> true;
-                false -> case ((is_list(F) andalso F =/= []) andalso is_atom(al_car(F)) andalso (string:lowercase(al_str(al_car(F))) =:= "module") andalso al_pairp(al_cdr(F)) andalso al_pairp(al_cdr(al_cdr(F)))) of
+                false -> case ((is_list(F) andalso F =/= []) andalso
+                    is_atom(al_car(F)) andalso
+                    (string:lowercase(al_str(al_car(F))) =:= "module") andalso
+                    al_pairp(al_cdr(F)) andalso
+                    al_pairp(al_cdr(al_cdr(F)))) of
                     true -> xa_umac_has_defmacro_loop(xa_mod_push_any(al_cdr(al_cdr(F)), Rem));
                     false -> xa_umac_has_defmacro_loop(Rem)
                 end
@@ -8278,11 +9725,23 @@ xa_umac_xam_pre_digits_p(Low, I, N) ->
 xa_umac_xam_pre_p(S) ->
     Low = string:lowercase(S),
     N = al_len(Low),
-    case (N >= 10) of true -> case (al_sub(Low, 0, 7) =:= "__xam_p") of true -> xa_umac_xam_pre_digits_p(Low, 7, N); false -> nil end; false -> nil end.
+    case (N >= 10) of
+        true ->
+            case (al_sub(Low, 0, 7) =:= "__xam_p") of
+                true ->
+                    xa_umac_xam_pre_digits_p(Low, 7, N);
+                false -> nil
+            end;
+        false -> nil
+    end.
 
 %% Check whether a symbol violates the reserved `__xam_` namespace (optionally allowing `__xam_p*` placeholders).
 xa_umac_xam_bad_p(S, AllowPre) ->
-    case al_truthy(xa_umac_xam_pfx_p(S)) of true -> ((AllowPre =:= nil orelse AllowPre =:= []) orelse al_null(xa_umac_xam_pre_p(S))); false -> nil end.
+    case al_truthy(xa_umac_xam_pfx_p(S)) of
+        true ->
+            ((AllowPre =:= nil orelse AllowPre =:= []) orelse al_null(xa_umac_xam_pre_p(S)));
+        false -> nil
+    end.
 
 %% Walk user code (lists and vectors) rejecting any forbidden `__xam_*` symbol.
 xa_umac_chk_no_xam_in(Stk, AllowPre) ->
@@ -8338,11 +9797,64 @@ xa_umac_cap_atom_p(X) ->
 
 %% Recognize a single `!cap` symbol or parenthesized `(!cap ...)` capability list on a function header.
 xa_umac_cap_spec_p(X) ->
-    case xa_umac_cap_atom_p(X) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> case (is_list(X) andalso X =/= []) of true -> xa_umac_cap_atom_p(al_car(X)); false -> nil end end.
+    case xa_umac_cap_atom_p(X) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case (is_list(X) andalso X =/= []) of true -> xa_umac_cap_atom_p(al_car(X)); false -> nil end
+    end.
 
 %% Predicate identifying core special forms, keywords, and internal prefixes that a user `defmacro` is forbidden to redefine.
 xa_umac_reserved_p(Hn) ->
-    ((Hn =:= "nil") orelse (Hn =:= "t") orelse (Hn =:= "quote") orelse (Hn =:= "quasiquote") orelse (Hn =:= "unquote") orelse (Hn =:= "unquote-splicing") orelse (Hn =:= "if") orelse (Hn =:= "cond") orelse (Hn =:= "case") orelse (Hn =:= "match") orelse (Hn =:= "recv-match") orelse (Hn =:= "let") orelse (Hn =:= "let*") orelse (Hn =:= "par-let") orelse (Hn =:= "mv-let") orelse (Hn =:= "bind") orelse (Hn =:= "lambda") orelse (Hn =:= "progn") orelse (Hn =:= "and") orelse (Hn =:= "or") orelse (Hn =:= "def") orelse (Hn =:= "defun") orelse (Hn =:= "def-") orelse (Hn =:= "defun-local") orelse (Hn =:= "defmacro") orelse (Hn =:= "struct") orelse (Hn =:= "defstruct") orelse (Hn =:= "data") orelse (Hn =:= "module") orelse (Hn =:= "import") orelse (Hn =:= "export") orelse (Hn =:= "law") orelse (Hn =:= "bidi-law") orelse (Hn =:= "verify-theorem") orelse (Hn =:= "requires") orelse (Hn =:= "ensures") orelse (Hn =:= "decreases") orelse (Hn =:= "setq") orelse (Hn =:= "defvar") orelse (Hn =:= "while") orelse (Hn =:= "with-arena") orelse (Hn =:= "catch-return") orelse (Hn =:= "return-val") orelse (Hn =:= "values") orelse (Hn =:= "future") orelse (Hn =:= "map") orelse (Hn =:= "->>") orelse ((al_len(Hn) >= 5) andalso (al_sub(Hn, 0, 5) =:= "__xa_")) orelse ((al_len(Hn) >= 6) andalso (al_sub(Hn, 0, 6) =:= "__xam_")) orelse ((al_len(Hn) >= 7) andalso (al_sub(Hn, 0, 7) =:= "xa-std-"))).
+    ((Hn =:= "nil") orelse
+        (Hn =:= "t") orelse
+        (Hn =:= "quote") orelse
+        (Hn =:= "quasiquote") orelse
+        (Hn =:= "unquote") orelse
+        (Hn =:= "unquote-splicing") orelse
+        (Hn =:= "if") orelse
+        (Hn =:= "cond") orelse
+        (Hn =:= "case") orelse
+        (Hn =:= "match") orelse
+        (Hn =:= "recv-match") orelse
+        (Hn =:= "let") orelse
+        (Hn =:= "let*") orelse
+        (Hn =:= "par-let") orelse
+        (Hn =:= "mv-let") orelse
+        (Hn =:= "bind") orelse
+        (Hn =:= "lambda") orelse
+        (Hn =:= "progn") orelse
+        (Hn =:= "and") orelse
+        (Hn =:= "or") orelse
+        (Hn =:= "def") orelse
+        (Hn =:= "defun") orelse
+        (Hn =:= "def-") orelse
+        (Hn =:= "defun-local") orelse
+        (Hn =:= "defmacro") orelse
+        (Hn =:= "struct") orelse
+        (Hn =:= "defstruct") orelse
+        (Hn =:= "data") orelse
+        (Hn =:= "module") orelse
+        (Hn =:= "import") orelse
+        (Hn =:= "export") orelse
+        (Hn =:= "law") orelse
+        (Hn =:= "bidi-law") orelse
+        (Hn =:= "verify-theorem") orelse
+        (Hn =:= "requires") orelse
+        (Hn =:= "ensures") orelse
+        (Hn =:= "decreases") orelse
+        (Hn =:= "setq") orelse
+        (Hn =:= "defvar") orelse
+        (Hn =:= "while") orelse
+        (Hn =:= "with-arena") orelse
+        (Hn =:= "catch-return") orelse
+        (Hn =:= "return-val") orelse
+        (Hn =:= "values") orelse
+        (Hn =:= "future") orelse
+        (Hn =:= "map") orelse
+        (Hn =:= "->>") orelse
+        ((al_len(Hn) >= 5) andalso (al_sub(Hn, 0, 5) =:= "__xa_")) orelse
+        ((al_len(Hn) >= 6) andalso (al_sub(Hn, 0, 6) =:= "__xam_")) orelse
+        ((al_len(Hn) >= 7) andalso (al_sub(Hn, 0, 7) =:= "xa-std-"))).
 
 %% Parse and validate a `defmacro` parameter list (fixed params plus optional dotted or `&rest` tail), rejecting duplicates/reserved names.
 xa_umac_parse_params_loop(Ps, Seen, Fixed, Mname) ->
@@ -8350,7 +9862,11 @@ xa_umac_parse_params_loop(Ps, Seen, Fixed, Mname) ->
         true -> [lists:reverse(Fixed)];
         false -> case is_atom(Ps) of
             true -> Pn = string:lowercase(al_str(Ps)),
-            case ((Pn =:= "nil") orelse (Pn =:= "t") orelse (Pn =:= "&rest") orelse al_truthy(xa_umac_xam_pfx_p(Pn)) orelse al_truthy(xa_chk_bad_bind_p(Pn, nil))) of
+            case ((Pn =:= "nil") orelse
+                (Pn =:= "t") orelse
+                (Pn =:= "&rest") orelse
+                al_truthy(xa_umac_xam_pfx_p(Pn)) orelse
+                al_truthy(xa_chk_bad_bind_p(Pn, nil))) of
                 true -> error(("Invalid defmacro rest parameter in " ++ Mname));
                 false -> case (not al_null(xa_avl_get(Pn, Seen))) of
                     true -> error(("Duplicate defmacro parameter " ++ (Pn ++ (" in " ++ Mname))));
@@ -8365,11 +9881,17 @@ xa_umac_parse_params_loop(Ps, Seen, Fixed, Mname) ->
                     false ->
                         Pn_1 = string:lowercase(al_str(P)),
                         case (Pn_1 =:= "&rest") of
-                            true -> case (al_null((is_list(Tl) andalso Tl =/= [])) orelse (not al_null(al_cdr(Tl))) orelse al_null(is_atom(al_car(Tl))) orelse al_null(al_car(Tl)) orelse (al_car(Tl) =:= true)) of
+                            true -> case (al_null((is_list(Tl) andalso Tl =/= [])) orelse
+                                (not al_null(al_cdr(Tl))) orelse
+                                al_null(is_atom(al_car(Tl))) orelse
+                                al_null(al_car(Tl)) orelse
+                                (al_car(Tl) =:= true)) of
                                 true -> error(("Malformed &rest parameter in defmacro " ++ Mname));
                                 false ->
                                     Rn = string:lowercase(al_str(al_car(Tl))),
-                                    case ((Rn =:= "&rest") orelse al_truthy(xa_umac_xam_pfx_p(Rn)) orelse al_truthy(xa_chk_bad_bind_p(Rn, nil))) of
+                                    case ((Rn =:= "&rest") orelse
+                                        al_truthy(xa_umac_xam_pfx_p(Rn)) orelse
+                                        al_truthy(xa_chk_bad_bind_p(Rn, nil))) of
                                         true -> error(("Invalid &rest parameter name in defmacro " ++ Mname));
                                         false -> case (not al_null(xa_avl_get(Rn, Seen))) of
                                             true -> error(("Duplicate defmacro parameter " ++ (Rn ++ (" in " ++ Mname))));
@@ -8419,25 +9941,45 @@ xa_umac_rw_gs_eval(Expr, Qqmode, Depth, Kstk) ->
         false -> case al_truthy(Qqmode) of
             true -> Hd = al_car(Expr),
             Tl = al_cdr(Expr),
-            case (is_atom(Hd) andalso ((string:lowercase(al_str(Hd)) =:= "unquote") orelse (string:lowercase(al_str(Hd)) =:= "unquote-splicing")) andalso (is_list(Tl) andalso Tl =/= []) andalso al_null(al_cdr(Tl))) of
+            case (is_atom(Hd) andalso
+                ((string:lowercase(al_str(Hd)) =:= "unquote") orelse
+                    (string:lowercase(al_str(Hd)) =:= "unquote-splicing")) andalso
+                (is_list(Tl) andalso Tl =/= []) andalso
+                al_null(al_cdr(Tl))) of
                 true -> case (Depth =:= 0) of
                     true ->
-                        xa_umac_rw_gs_eval(al_car(Tl), nil, 0, [[case (string:lowercase(al_str(Hd)) =:= "unquote-splicing") of
-    true -> 3;
-    false -> 2
-end, Hd] | Kstk]);
+                        xa_umac_rw_gs_eval(
+                            al_car(Tl),
+                            nil,
+                            0,
+                            [[
+                                case (string:lowercase(al_str(Hd)) =:= "unquote-splicing") of
+                                    true -> 3;
+                                    false -> 2
+                                end,
+                                Hd
+                            ] | Kstk]
+                        );
                     false -> xa_umac_rw_gs_eval(al_car(Tl), true, (Depth - 1), [[2, Hd] | Kstk])
                 end;
-                false -> case (is_atom(Hd) andalso (string:lowercase(al_str(Hd)) =:= "quasiquote") andalso (is_list(Tl) andalso Tl =/= []) andalso al_null(al_cdr(Tl))) of
+                false -> case (is_atom(Hd) andalso
+                    (string:lowercase(al_str(Hd)) =:= "quasiquote") andalso
+                    (is_list(Tl) andalso Tl =/= []) andalso
+                    al_null(al_cdr(Tl))) of
                     true -> xa_umac_rw_gs_eval(al_car(Tl), true, (Depth + 1), [[2, Hd] | Kstk]);
                     false -> xa_umac_rw_gs_eval(Hd, true, Depth, [[0, Tl, true, Depth] | Kstk])
                 end
             end;
             false -> Hd_1 = al_car(Expr),
             Tl_1 = al_cdr(Expr),
-            case (is_atom(Hd_1) andalso ((string:lowercase(al_str(Hd_1)) =:= "quote") orelse (string:lowercase(al_str(Hd_1)) =:= "__xa_vec_lit"))) of
+            case (is_atom(Hd_1) andalso
+                ((string:lowercase(al_str(Hd_1)) =:= "quote") orelse
+                    (string:lowercase(al_str(Hd_1)) =:= "__xa_vec_lit"))) of
                 true -> xa_umac_rw_gs_cont(Expr, Kstk);
-                false -> case (is_atom(Hd_1) andalso (string:lowercase(al_str(Hd_1)) =:= "quasiquote") andalso (is_list(Tl_1) andalso Tl_1 =/= []) andalso al_null(al_cdr(Tl_1))) of
+                false -> case (is_atom(Hd_1) andalso
+                    (string:lowercase(al_str(Hd_1)) =:= "quasiquote") andalso
+                    (is_list(Tl_1) andalso Tl_1 =/= []) andalso
+                    al_null(al_cdr(Tl_1))) of
                     true -> xa_umac_rw_gs_eval(al_car(Tl_1), true, 0, [[2, Hd_1] | Kstk]);
                     false -> xa_umac_rw_gs_eval(Hd_1, nil, 0, [[0, Tl_1, nil, 0] | Kstk])
                 end
@@ -8499,10 +10041,13 @@ xa_umac_max_mg_loop(Stk, Best) ->
                         case (al_sub(S, 0, 5) =:= "__mg_") of
                             true ->
                                 V = xa_umac_parse_mg_id_loop(S, 5, N, 0),
-                                xa_umac_max_mg_loop(Rem, case (V > Best) of
-    true -> V;
-    false -> Best
-end);
+                                xa_umac_max_mg_loop(
+                                    Rem,
+                                    case (V > Best) of
+                                        true -> V;
+                                        false -> Best
+                                    end
+                                );
                             false -> xa_umac_max_mg_loop(Rem, Best)
                         end;
                     false -> xa_umac_max_mg_loop(Rem, Best)
@@ -8574,10 +10119,13 @@ xa_umac_mg_ids_loop(Stk, Acc) ->
                             true -> xa_umac_parse_mg_id_loop(S, 5, N, 0);
                             false -> -1
                         end,
-                        xa_umac_mg_ids_loop(Rem, case (V >= 0) of
-    true -> [S | Acc];
-    false -> Acc
-end);
+                        xa_umac_mg_ids_loop(
+                            Rem,
+                            case (V >= 0) of
+                                true -> [S | Acc];
+                                false -> Acc
+                            end
+                        );
                     false -> xa_umac_mg_ids_loop(Rem, Acc)
                 end;
                 false -> case (is_list(X) andalso X =/= []) of
@@ -8626,24 +10174,32 @@ xa_umac_index_helpers_in(Forms, Vmap, Tmap, AllowPre) ->
         true -> [Vmap | Tmap];
         false ->
             F = al_car(Forms),
-            case ((is_list(F) andalso F =/= []) andalso al_truthy(xa_proper_list_p(F)) andalso is_atom(al_car(F)) andalso al_pairp(al_cdr(F))) of
+            case ((is_list(F) andalso F =/= []) andalso
+                al_truthy(xa_proper_list_p(F)) andalso
+                is_atom(al_car(F)) andalso
+                al_pairp(al_cdr(F))) of
                 true ->
                     Hn = string:lowercase(al_str(al_car(F))),
-                    case (((Hn =:= "def") orelse (Hn =:= "defun") orelse (Hn =:= "def-") orelse (Hn =:= "defun-local")) andalso (xa_list_len(F) >= 4) andalso (not al_null(xa_def_hdr_name(al_nth(1, F))))) of
+                    case (((Hn =:= "def") orelse (Hn =:= "defun") orelse (Hn =:= "def-") orelse (Hn =:= "defun-local")) andalso
+                        (xa_list_len(F) >= 4) andalso
+                        (not al_null(xa_def_hdr_name(al_nth(1, F))))) of
                         true -> Sig = xa_split_defun_sig(al_cdr(al_cdr(al_cdr(F)))),
                         Nm = string:lowercase(al_str(xa_def_hdr_name(al_nth(1, F)))),
                         case (al_truthy(al_nth(2, Sig)) orelse al_truthy(xa_umac_xam_bad_p(Nm, AllowPre))) of
                             true -> xa_umac_index_helpers_in(al_cdr(Forms), Vmap, Tmap, AllowPre);
                             false -> xa_umac_index_helpers_in(al_cdr(Forms), xa_avl_put(Nm, F, Vmap), Tmap, AllowPre)
                         end;
-                        false -> case ((Hn =:= "type") andalso (xa_list_len(F) =:= 3) andalso (is_atom(al_nth(1, F)) orelse (al_pairp(al_nth(1, F)) andalso is_atom(al_car(al_nth(1, F)))))) of
+                        false -> case ((Hn =:= "type") andalso
+                            (xa_list_len(F) =:= 3) andalso
+                            (is_atom(al_nth(1, F)) orelse (al_pairp(al_nth(1, F)) andalso is_atom(al_car(al_nth(1, F)))))) of
                             true -> Hinfo = xa_parse_type_hdr(al_nth(1, F), "Type error"),
                             Tn = al_nth(0, Hinfo),
                             case al_truthy(xa_umac_xam_bad_p(Tn, AllowPre)) of
                                 true -> xa_umac_index_helpers_in(al_cdr(Forms), Vmap, Tmap, AllowPre);
                                 false -> xa_umac_index_helpers_in(al_cdr(Forms), Vmap, xa_avl_put(Tn, F, Tmap), AllowPre)
                             end;
-                            false -> case (((Hn =:= "struct") orelse (Hn =:= "defstruct")) andalso (is_atom(al_nth(1, F)) orelse (al_pairp(al_nth(1, F)) andalso is_atom(al_car(al_nth(1, F)))))) of
+                            false -> case (((Hn =:= "struct") orelse (Hn =:= "defstruct")) andalso
+                                (is_atom(al_nth(1, F)) orelse (al_pairp(al_nth(1, F)) andalso is_atom(al_car(al_nth(1, F)))))) of
                                 true -> Hinfo_1 = xa_parse_type_hdr(al_nth(1, F), "Struct error"),
                                 Sn = al_nth(0, Hinfo_1),
                                 case al_truthy(xa_umac_xam_bad_p(Sn, AllowPre)) of
@@ -8656,7 +10212,9 @@ xa_umac_index_helpers_in(Forms, Vmap, Tmap, AllowPre) ->
                                         T1 = xa_avl_put(Sn, F, Tmap),
                                         xa_umac_index_helpers_in(al_cdr(Forms), V2, T1, AllowPre)
                                 end;
-                                false -> case ((Hn =:= "data") andalso (xa_list_len(F) >= 3) andalso (is_atom(al_nth(1, F)) orelse (al_pairp(al_nth(1, F)) andalso is_atom(al_car(al_nth(1, F)))))) of
+                                false -> case ((Hn =:= "data") andalso
+                                    (xa_list_len(F) >= 3) andalso
+                                    (is_atom(al_nth(1, F)) orelse (al_pairp(al_nth(1, F)) andalso is_atom(al_car(al_nth(1, F)))))) of
                                     true -> Hinfo_2 = xa_parse_type_hdr(al_nth(1, F), "Data error"),
                                     Tn_1 = al_nth(0, Hinfo_2),
                                     case al_truthy(xa_umac_xam_bad_p(Tn_1, AllowPre)) of
@@ -8722,7 +10280,9 @@ xa_umac_pat_lex_avl(Stk, Lex) ->
                         false -> xa_umac_pat_lex_avl(Rem, xa_avl_put(Sn, true, Lex))
                     end;
                     false -> case (is_list(P) andalso P =/= []) of
-                        true -> case (is_atom(al_car(P)) andalso ((string:lowercase(al_str(al_car(P))) =:= "quote") orelse (string:lowercase(al_str(al_car(P))) =:= "__xa_vec_lit"))) of
+                        true -> case (is_atom(al_car(P)) andalso
+                            ((string:lowercase(al_str(al_car(P))) =:= "quote") orelse
+                                (string:lowercase(al_str(al_car(P))) =:= "__xa_vec_lit"))) of
                             true -> xa_umac_pat_lex_avl(Rem, Lex);
                             false -> xa_umac_pat_lex_avl(xa_mod_push_any(al_cdr(P), Rem), Lex)
                         end;
@@ -8756,12 +10316,19 @@ xa_umac_push_qq_unq(Stk, Lex, Out) ->
                 false ->
                     Hd = al_car(E),
                     Tl = al_cdr(E),
-                    case (is_atom(Hd) andalso ((string:lowercase(al_str(Hd)) =:= "unquote") orelse (string:lowercase(al_str(Hd)) =:= "unquote-splicing")) andalso (is_list(Tl) andalso Tl =/= []) andalso al_null(al_cdr(Tl))) of
+                    case (is_atom(Hd) andalso
+                        ((string:lowercase(al_str(Hd)) =:= "unquote") orelse
+                            (string:lowercase(al_str(Hd)) =:= "unquote-splicing")) andalso
+                        (is_list(Tl) andalso Tl =/= []) andalso
+                        al_null(al_cdr(Tl))) of
                         true -> case (D =:= 0) of
                             true -> xa_umac_push_qq_unq(Rem, Lex, [[al_car(Tl) | Lex] | Out]);
                             false -> xa_umac_push_qq_unq([[al_car(Tl) | (D - 1)] | Rem], Lex, Out)
                         end;
-                        false -> case (is_atom(Hd) andalso (string:lowercase(al_str(Hd)) =:= "quasiquote") andalso (is_list(Tl) andalso Tl =/= []) andalso al_null(al_cdr(Tl))) of
+                        false -> case (is_atom(Hd) andalso
+                            (string:lowercase(al_str(Hd)) =:= "quasiquote") andalso
+                            (is_list(Tl) andalso Tl =/= []) andalso
+                            al_null(al_cdr(Tl))) of
                             true -> xa_umac_push_qq_unq([[al_car(Tl) | (D + 1)] | Rem], Lex, Out);
                             false -> xa_umac_push_qq_unq([[Hd | D] | [[Tl | D] | Rem]], Lex, Out)
                         end
@@ -8821,7 +10388,12 @@ xa_umac_push_pat_ctors(Pstk, Lex, Stk) ->
                             Hn = string:lowercase(al_str(Hd)),
                             case ((Hn =:= "quote") orelse (Hn =:= "__xa_vec_lit")) of
                                 true -> xa_umac_push_pat_ctors(Rem, Lex, Stk);
-                                false -> case ((Hn =:= "or") orelse (Hn =:= "cons") orelse (Hn =:= "list") orelse (Hn =:= "vec") orelse (Hn =:= "and") orelse (Hn =:= "as")) of
+                                false -> case ((Hn =:= "or") orelse
+                                    (Hn =:= "cons") orelse
+                                    (Hn =:= "list") orelse
+                                    (Hn =:= "vec") orelse
+                                    (Hn =:= "and") orelse
+                                    (Hn =:= "as")) of
                                     true -> xa_umac_push_pat_ctors(xa_mod_push_any(al_cdr(P), Rem), Lex, Stk);
                                     false -> xa_umac_push_pat_ctors(xa_mod_push_any(al_cdr(P), Rem), Lex, [[Hd | Lex] | Stk])
                                 end
@@ -8841,8 +10413,18 @@ xa_umac_scan_match_cls(Cls, Isrecv, Lex, Stk) ->
                 false ->
                     Pat = al_car(Cl),
                     Crem = al_cdr(Cl),
-                    case (al_truthy(Isrecv) andalso (is_list(Pat) andalso Pat =/= []) andalso is_atom(al_car(Pat)) andalso (string:lowercase(al_str(al_car(Pat))) =:= ":after") andalso al_pairp(al_cdr(Pat))) of
-                        true -> xa_umac_scan_match_cls(al_cdr(Cls), Isrecv, Lex, [[al_nth(1, Pat) | Lex] | xa_umac_push_lex_list(Crem, Lex, Stk)]);
+                    case (al_truthy(Isrecv) andalso
+                        (is_list(Pat) andalso Pat =/= []) andalso
+                        is_atom(al_car(Pat)) andalso
+                        (string:lowercase(al_str(al_car(Pat))) =:= ":after") andalso
+                        al_pairp(al_cdr(Pat))) of
+                        true ->
+                            xa_umac_scan_match_cls(
+                                al_cdr(Cls),
+                                Isrecv,
+                                Lex,
+                                [[al_nth(1, Pat) | Lex] | xa_umac_push_lex_list(Crem, Lex, Stk)]
+                            );
                         false ->
                             Nlex = xa_umac_pat_lex_avl([Pat], Lex),
                             Stk1 = xa_umac_push_pat_ctors([Pat], Lex, xa_umac_push_lex_list(Crem, Nlex, Stk)),
@@ -8875,21 +10457,32 @@ xa_umac_scan_eval_syms(Stk, Out) ->
                         Hn = string:lowercase(al_str(al_car(E))),
                         case ((Hn =:= "quote") orelse (Hn =:= "__xa_vec_lit")) of
                             true -> xa_umac_scan_eval_syms(Rem, Out);
-                            false -> case ((Hn =:= "quasiquote") andalso (is_list(Args) andalso Args =/= []) andalso al_null(al_cdr(Args))) of
+                            false -> case ((Hn =:= "quasiquote") andalso
+                                (is_list(Args) andalso Args =/= []) andalso
+                                al_null(al_cdr(Args))) of
                                 true -> xa_umac_scan_eval_syms(xa_umac_push_qq_unq([[al_car(Args) | 0]], Lex, Rem), Out);
-                                false -> case (((Hn =:= "let") orelse (Hn =:= "let*") orelse (Hn =:= "par-let")) andalso (is_list(Args) andalso Args =/= [])) of
+                                false -> case (((Hn =:= "let") orelse (Hn =:= "let*") orelse (Hn =:= "par-let")) andalso
+                                    (is_list(Args) andalso Args =/= [])) of
                                     true -> Pr = xa_umac_scan_let_bnds(al_car(Args), Lex, Lex, (Hn =:= "let*"), Rem),
                                     xa_umac_scan_eval_syms(xa_umac_push_lex_list(al_cdr(Args), al_cdr(Pr), al_car(Pr)), Out);
-                                    false -> case (((Hn =:= "mv-let") orelse (Hn =:= "bind")) andalso (is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
+                                    false -> case (((Hn =:= "mv-let") orelse (Hn =:= "bind")) andalso
+                                        (is_list(Args) andalso Args =/= []) andalso
+                                        al_pairp(al_cdr(Args))) of
                                         true -> Nlex = xa_umac_bind_ps_avl(al_car(Args), Lex),
-                                        xa_umac_scan_eval_syms([[al_nth(1, Args) | Lex] | xa_umac_push_lex_list(al_cdr(al_cdr(Args)), Nlex, Rem)], Out);
+                                        xa_umac_scan_eval_syms(
+                                            [[al_nth(1, Args) | Lex] | xa_umac_push_lex_list(al_cdr(al_cdr(Args)), Nlex, Rem)],
+                                            Out
+                                        );
                                         false -> case ((Hn =:= "lambda") andalso (is_list(Args) andalso Args =/= [])) of
                                             true -> Nlex_1 = xa_umac_bind_ps_avl(al_car(Args), Lex),
                                             xa_umac_scan_eval_syms(xa_umac_push_lex_list(al_cdr(Args), Nlex_1, Rem), Out);
                                             false -> case ((Hn =:= "case") andalso (is_list(Args) andalso Args =/= [])) of
                                                 true -> xa_umac_scan_eval_syms([[al_car(Args) | Lex] | xa_umac_scan_case_cls(al_cdr(Args), Lex, Rem)], Out);
                                                 false -> case ((Hn =:= "match") andalso (is_list(Args) andalso Args =/= [])) of
-                                                    true -> xa_umac_scan_eval_syms([[al_car(Args) | Lex] | xa_umac_scan_match_cls(al_cdr(Args), nil, Lex, Rem)], Out);
+                                                    true -> xa_umac_scan_eval_syms(
+                                                        [[al_car(Args) | Lex] | xa_umac_scan_match_cls(al_cdr(Args), nil, Lex, Rem)],
+                                                        Out
+                                                    );
                                                     false -> case (Hn =:= "recv-match") of
                                                         true -> xa_umac_scan_eval_syms(xa_umac_scan_match_cls(Args, true, Lex, Rem), Out);
                                                         false -> xa_umac_scan_eval_syms([[Hd | Lex] | xa_umac_push_lex_list(Args, Lex, Rem)], Out)
@@ -8956,7 +10549,11 @@ xa_umac_struct_field_type_syms(Fields, Acc) ->
         false ->
             Fl = al_car(Fields),
             case ((is_list(Fl) andalso Fl =/= []) andalso al_pairp(al_cdr(Fl))) of
-                true -> xa_umac_struct_field_type_syms(al_cdr(Fields), xa_umac_tag_type_syms(xa_umac_all_syms_loop([al_nth(1, Fl)], nil), Acc));
+                true ->
+                    xa_umac_struct_field_type_syms(
+                        al_cdr(Fields),
+                        xa_umac_tag_type_syms(xa_umac_all_syms_loop([al_nth(1, Fl)], nil), Acc)
+                    );
                 false -> xa_umac_struct_field_type_syms(al_cdr(Fields), Acc)
             end
     end.
@@ -8980,7 +10577,11 @@ xa_umac_param_type_syms(Ps, Acc) ->
         false ->
             P = al_car(Ps),
             case ((is_list(P) andalso P =/= []) andalso al_pairp(al_cdr(P))) of
-                true -> xa_umac_param_type_syms(al_cdr(Ps), xa_umac_tag_type_syms(xa_umac_all_syms_loop([al_nth(1, P)], nil), Acc));
+                true ->
+                    xa_umac_param_type_syms(
+                        al_cdr(Ps),
+                        xa_umac_tag_type_syms(xa_umac_all_syms_loop([al_nth(1, P)], nil), Acc)
+                    );
                 false -> xa_umac_param_type_syms(al_cdr(Ps), Acc)
             end
     end.
@@ -9019,7 +10620,10 @@ xa_umac_filter_data_syms(Syms, Vmap, Acc) ->
         false ->
             Nm = al_car(Syms),
             Hit = xa_avl_get(Nm, Vmap),
-            case ((not (Hit =:= nil orelse Hit =:= [])) andalso al_pairp(al_cdr(Hit)) andalso is_atom(al_car(al_cdr(Hit))) andalso (string:lowercase(al_str(al_car(al_cdr(Hit)))) =:= "data")) of
+            case ((not (Hit =:= nil orelse Hit =:= [])) andalso
+                al_pairp(al_cdr(Hit)) andalso
+                is_atom(al_car(al_cdr(Hit))) andalso
+                (string:lowercase(al_str(al_car(al_cdr(Hit)))) =:= "data")) of
                 true -> xa_umac_filter_data_syms(al_cdr(Syms), Vmap, [[nil | Nm] | Acc]);
                 false -> xa_umac_filter_data_syms(al_cdr(Syms), Vmap, Acc)
             end
@@ -9034,7 +10638,10 @@ xa_umac_helper_extra_syms(Hf, Vmap) ->
             true -> xa_umac_data_var_type_syms(al_cdr(al_cdr(Hf)), nil);
             false -> case (Hhd =:= "type") of
                 true -> xa_umac_tag_type_syms(xa_umac_all_syms_loop([al_nth(2, Hf)], nil), nil);
-                false -> case ((Hhd =:= "def") orelse (Hhd =:= "defun") orelse (Hhd =:= "def-") orelse (Hhd =:= "defun-local")) of
+                false -> case ((Hhd =:= "def") orelse
+                    (Hhd =:= "defun") orelse
+                    (Hhd =:= "def-") orelse
+                    (Hhd =:= "defun-local")) of
                     true -> Sig = xa_split_defun_sig(al_cdr(al_cdr(al_cdr(Hf)))),
                     Hlex = xa_umac_bind_ps_avl(al_nth(2, Hf), nil),
                     Ts1 = xa_umac_param_type_syms(al_nth(2, Hf), nil),
@@ -9101,7 +10708,10 @@ end)),
                             false ->
                                 Hf_1 = al_cdr(Hit_1),
                                 Hhd = string:lowercase(al_str(al_car(Hf_1))),
-                                IsType = ((Hhd =:= "struct") orelse (Hhd =:= "defstruct") orelse (Hhd =:= "data") orelse (Hhd =:= "type")),
+                                IsType = ((Hhd =:= "struct") orelse
+                                    (Hhd =:= "defstruct") orelse
+                                    (Hhd =:= "data") orelse
+                                    (Hhd =:= "type")),
                                 Hnm0_1 = string:lowercase(al_str(case al_pairp(al_nth(1, Hf_1)) of
     true -> al_car(al_nth(1, Hf_1));
     false -> al_nth(1, Hf_1)
@@ -9122,7 +10732,10 @@ end)),
                                     true -> FormsAcc;
                                     false -> [Hf_1 | FormsAcc]
                                 end,
-                                IsDef = ((Hhd =:= "def") orelse (Hhd =:= "defun") orelse (Hhd =:= "def-") orelse (Hhd =:= "defun-local")),
+                                IsDef = ((Hhd =:= "def") orelse
+                                    (Hhd =:= "defun") orelse
+                                    (Hhd =:= "def-") orelse
+                                    (Hhd =:= "defun-local")),
                                 Hbody = case (al_truthy(IsDef) andalso (Already_1 =:= nil orelse Already_1 =:= [])) of
                                     true -> al_nth(4, xa_split_defun_sig(al_cdr(al_cdr(al_cdr(Hf_1)))));
                                     false -> nil
@@ -9157,7 +10770,10 @@ xa_umac_merge_helpers(Hfs, Hseen, Acc) ->
         false ->
             Hf = al_car(Hfs),
             Hhd = string:lowercase(al_str(al_car(Hf))),
-            IsType = ((Hhd =:= "struct") orelse (Hhd =:= "defstruct") orelse (Hhd =:= "data") orelse (Hhd =:= "type")),
+            IsType = ((Hhd =:= "struct") orelse
+                (Hhd =:= "defstruct") orelse
+                (Hhd =:= "data") orelse
+                (Hhd =:= "type")),
             Hnm0 = string:lowercase(al_str(case al_pairp(al_nth(1, Hf)) of
     true -> al_car(al_nth(1, Hf));
     false -> al_nth(1, Hf)
@@ -9246,7 +10862,13 @@ xa_umac_build_bnds(Fixed, RestSym, Idx, Acc) ->
     true -> Acc;
     false -> [[RestSym, ['__xam_drop', Idx, '__xam_args']] | Acc]
 end);
-        false -> xa_umac_build_bnds(al_cdr(Fixed), RestSym, (Idx + 1), [[al_car(Fixed), [nth, Idx, '__xam_args']] | Acc])
+        false ->
+            xa_umac_build_bnds(
+                al_cdr(Fixed),
+                RestSym,
+                (Idx + 1),
+                [[al_car(Fixed), [nth, Idx, '__xam_args']] | Acc]
+            )
     end.
 
 %% Lower one `defmacro` form into a sandbox-runnable `(def __xam_m<idx> (__xam_args __xam_mid) ...)` with arity check and gensym rewrite.
@@ -9268,8 +10890,20 @@ xa_umac_compile_one(Idx, Mf) ->
         false -> ['let', Bnds, Body1]
     end,
     Chk = case (RestSym =:= nil orelse RestSym =:= []) of
-        true -> ['if', ['not', ['fx=', ['__xam_len', '__xam_args', 0], Nfix]], [error, ("Macro " ++ (Mname ++ (" expects " ++ (al_str(Nfix) ++ " arg(s)"))))], Inner];
-        false -> ['if', ['fx<', ['__xam_len', '__xam_args', 0], Nfix], [error, ("Macro " ++ (Mname ++ (" expects at least " ++ (al_str(Nfix) ++ " arg(s)"))))], Inner]
+        true ->
+            [
+                'if',
+                ['not', ['fx=', ['__xam_len', '__xam_args', 0], Nfix]],
+                [error, ("Macro " ++ (Mname ++ (" expects " ++ (al_str(Nfix) ++ " arg(s)"))))],
+                Inner
+            ];
+        false ->
+            [
+                'if',
+                ['fx<', ['__xam_len', '__xam_args', 0], Nfix],
+                [error, ("Macro " ++ (Mname ++ (" expects at least " ++ (al_str(Nfix) ++ " arg(s)"))))],
+                Inner
+            ]
     end,
     FnSym = al_sym(("__xam_m" ++ al_str(Idx))),
     [def, FnSym, ['__xam_args', '__xam_mid'], Chk].
@@ -9279,7 +10913,12 @@ xa_umac_compile_ready(Ready, Idx, FnsAcc, DispAcc, IsAcc, IdsAcc) ->
     case (Ready =:= nil orelse Ready =:= []) of
         true ->
             IsFn = [def, '__xam_is', [h], ['or' | lists:reverse(IsAcc)]],
-            DispFn = [def, '__xam_call', [h, a, m], ['cond' | lists:reverse([[true, [error, [cat, "Unknown macro: ", h]]] | DispAcc])]],
+            DispFn = [
+                def,
+                '__xam_call',
+                [h, a, m],
+                ['cond' | lists:reverse([[true, [error, [cat, "Unknown macro: ", h]]] | DispAcc])]
+            ],
             IdsFn = [def, '__xam_defids', [h], ['cond' | lists:reverse([[true, nil] | IdsAcc])]],
             xa_append_fast(lists:reverse(FnsAcc), [IsFn, DispFn, IdsFn]);
         false ->
@@ -9291,53 +10930,62 @@ xa_umac_compile_ready(Ready, Idx, FnsAcc, DispAcc, IsAcc, IdsAcc) ->
             Icl = [equal, h, Mname],
             Mids = xa_umac_mg_ids_loop([al_cdr(al_cdr(al_cdr(Mf)))], nil),
             Idcl = [[equal, h, Mname], [quote, Mids]],
-            xa_umac_compile_ready(al_cdr(Ready), (Idx + 1), [Fdef | FnsAcc], [Dcl | DispAcc], [Icl | IsAcc], [Idcl | IdsAcc])
+            xa_umac_compile_ready(
+                al_cdr(Ready),
+                (Idx + 1),
+                [Fdef | FnsAcc],
+                [Dcl | DispAcc],
+                [Icl | IsAcc],
+                [Idcl | IdsAcc]
+            )
     end.
 
 %% Return the embedded Stage-0 source string of the sandboxed CPS macro-expansion walker (`__xam_ev`, `__xam_co`, hygiene checks).
 xa_umac_walker_src() ->
-    xa_join_rev(begin
-    _Th1 = nil,
-    _Th2 = ["(def __xam_mg (mid pfx) (sym (cat \"__mg_\" (str mid) \"_\" pfx)))\n" | _Th1],
-    _Th3 = ["(def __xam_len (xs acc) (if (null xs) acc (if (pairp xs) (__xam_len (cdr xs) (fx+ acc 1)) -1)))\n" | _Th2],
-    _Th4 = ["(def __xam_spl (x) (if (fx< (__xam_len x 0) 0) (error (cat \"unquote-splicing: expected proper list, got \" (format-sexp x))) x))\n" | _Th3],
-    _Th5 = ["(def __xam_drop (n xs) (if (or (fx<= n 0) (null xs)) xs (__xam_drop (fx- n 1) (cdr xs))))\n" | _Th4],
-    _Th6 = ["(def __xam_push_vec (v i n stk) (if (fx>= i n) stk (__xam_push_vec v (fx+ i 1) n (cons (at v i) stk))))\n" | _Th5],
-    _Th7 = ["(def __xam_mgid_l (s i n acc) (if (fx>= i n) -1 (let ((c (at s i))) (cond ((fx= c 95) (if (fx> i 5) acc -1)) ((and (fx>= c 48) (fx<= c 57)) (__xam_mgid_l s (fx+ i 1) n (+ (* acc 10) (fx- c 48)))) (t -1)))))\n" | _Th6],
-    _Th8 = ["(def __xam_mg_collect (stk am) (if (null stk) am (let ((x (car stk)) (rem (cdr stk))) (cond ((symbolp x) (let ((s (string-downcase (str x)))) (if (and (fx>= (len s) 7) (equal (sub s 0 5) \"__mg_\") (>= (__xam_mgid_l s 5 (len s) 0) 0)) (__xam_mg_collect rem (map-put am s t)) (__xam_mg_collect rem am)))) ((pairp x) (__xam_mg_collect (cons (car x) (cons (cdr x) rem)) am)) ((vecp x) (__xam_mg_collect (__xam_push_vec x 0 (len x) rem) am)) (t (__xam_mg_collect rem am))))))\n" | _Th7],
-    _Th9 = ["(def __xam_ids_put (ids am) (if (null ids) am (__xam_ids_put (cdr ids) (map-put am (car ids) t))))\n" | _Th8],
-    _Th10 = ["(def __xam_derived (s am i n) (cond ((fx>= i n) nil) ((let ((c (at s i))) (not (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90))))) (if (map-has am (sub s 0 i)) t (__xam_derived s am (fx+ i 1) n))) (t (__xam_derived s am (fx+ i 1) n))))\n" | _Th9],
-    _Th11 = ["(def __xam_chk_out_l (stk args mid am hn gm) (if (null stk) gm (let ((x (car stk)) (rem (cdr stk))) (cond ((symbolp x) (let ((s (string-downcase (str x)))) (cond ((or (and (fx>= (len s) 5) (equal (sub s 0 5) \"__xa_\")) (and (fx>= (len s) 6) (equal (sub s 0 6) \"__xam_\"))) (error (cat \"Macro output cannot emit internal symbol \" (str x)))) ((and (fx>= (len s) 7) (equal (sub s 0 5) \"__mg_\")) (let ((id (__xam_mgid_l s 5 (len s) 0))) (cond ((< id 0) (__xam_chk_out_l rem args mid am hn gm)) ((= id mid) (__xam_chk_out_l rem args mid am hn (map-put gm s mid))) (t (let ((am2 (if (numberp am) (__xam_ids_put (__xam_defids hn) (__xam_mg_collect (list args) (make-map))) am))) (cond ((map-has am2 s) (__xam_chk_out_l rem args mid am2 hn gm)) ((and (__xam_derived s am2 7 (len s)) (let ((ow (map-get gm s))) (or (null ow) (equal ow mid)))) (__xam_chk_out_l rem args mid am2 hn (map-put gm s mid))) (t (error (cat \"Macro output cannot emit reserved gensym symbol \" (str x)))))))))) (t (__xam_chk_out_l rem args mid am hn gm))))) ((pairp x) (if (and (symbolp (car x)) (let ((sh (string-downcase (str (car x))))) (or (equal sh \"__xa_vec_lit\") (equal sh \"__xa_b_xa-try\") (equal sh \"__xa_b_error\")))) (__xam_chk_out_l (cons (cdr x) rem) args mid am hn gm) (__xam_chk_out_l (cons (car x) (cons (cdr x) rem)) args mid am hn gm))) ((vecp x) (__xam_chk_out_l (__xam_push_vec x 0 (len x) rem) args mid am hn gm)) (t (__xam_chk_out_l rem args mid am hn gm))))))\n" | _Th10],
-    _Th12 = ["(def __xam_chk_out (ex args mid hn gm) (cons ex (__xam_chk_out_l (list ex) args mid 0 hn gm)))\n" | _Th11],
-    _Th13 = ["(def __xam_has_loop (stk) (if (null stk) nil (let ((x (car stk)) (rem (cdr stk))) (cond ((symbolp x) (if (__xam_is (string-downcase (str x))) t (__xam_has_loop rem))) ((pairp x) (__xam_has_loop (cons (car x) (cons (cdr x) rem)))) (t (__xam_has_loop rem))))))\n" | _Th12],
-    _Th14 = ["(def __xam_has_mac (x) (__xam_has_loop (list x)))\n" | _Th13],
-    _Th15 = ["(def __xam_bind_one (p lex) (let ((s (if (pairp p) (car p) p))) (if (and (symbolp s) (not (null s))) (let ((sn (string-downcase (str s)))) (if (equal sn \"&rest\") lex (map-put lex sn t))) lex)))\n" | _Th14],
-    _Th16 = ["(def __xam_bind_ps (ps lex) (if (null ps) lex (if (pairp ps) (__xam_bind_ps (cdr ps) (__xam_bind_one (car ps) lex)) (__xam_bind_one ps lex))))\n" | _Th15],
-    _Th17 = ["(def __xam_pat_lex_l (stk lex) (if (null stk) lex (let ((p (car stk)) (rem (cdr stk))) (cond ((or (null p) (eq p t) (numberp p) (stringp p)) (__xam_pat_lex_l rem lex)) ((symbolp p) (let ((s (string-downcase (str p)))) (if (or (equal s \"_\") (equal s \"else\")) (__xam_pat_lex_l rem lex) (__xam_pat_lex_l rem (map-put lex s t))))) ((pairp p) (let ((hd (car p))) (if (and (symbolp hd) (or (equal (string-downcase (str hd)) \"quote\") (equal (string-downcase (str hd)) \"__xa_vec_lit\"))) (__xam_pat_lex_l rem lex) (__xam_pat_lex_l (cons (cdr p) rem) lex)))) (t (__xam_pat_lex_l rem lex))))))\n" | _Th16],
-    _Th18 = ["(def __xam_pat_lex (pat lex) (__xam_pat_lex_l (list pat) lex))\n" | _Th17],
-    _Th19 = ["(def __xam_cap_p (x) (or (and (symbolp x) (fx> (len (str x)) 1) (fx= (at (str x) 0) 33)) (and (pairp x) (symbolp (car x)) (fx> (len (str (car x))) 1) (fx= (at (str (car x)) 0) 33))))\n" | _Th18],
-    _Th20 = ["(def __xam_qq_ev (form depth lex mid tot kstk) (if (null (pairp form)) (__xam_co form mid tot kstk) (let ((hd (car form)) (tl (cdr form))) (cond ((and (symbolp hd) (or (equal (string-downcase (str hd)) \"unquote\") (equal (string-downcase (str hd)) \"unquote-splicing\")) (pairp tl) (null (cdr tl))) (if (fx= depth 0) (__xam_ev (car tl) lex 0 mid tot (cons (list 15 hd) kstk)) (__xam_qq_ev (car tl) (fx- depth 1) lex mid tot (cons (list 15 hd) kstk)))) ((and (symbolp hd) (equal (string-downcase (str hd)) \"quasiquote\") (pairp tl) (null (cdr tl))) (__xam_qq_ev (car tl) (fx+ depth 1) lex mid tot (cons (list 15 hd) kstk))) (t (__xam_qq_ev hd depth lex mid tot (cons (list 13 tl depth lex) kstk)))))))\n" | _Th19],
-    _Th21 = ["(def __xam_ev_list (xs lex mid tot kstk) (if (null xs) (__xam_co nil mid tot kstk) (__xam_ev (car xs) lex 0 mid tot (cons (list 0 nil (cdr xs) lex) kstk))))\n" | _Th20],
-    _Th22 = ["(def __xam_ev_let_step (hd nd td body blex is-st olex mid tot kstk) (if (null td) (__xam_ev_list body blex mid tot (cons (list 1 (list hd (reverse nd))) kstk)) (let ((b0 (car td)) (nlex (if is-st blex olex))) (cond ((and (pairp b0) (fx= (__xam_len b0 0) 2)) (__xam_ev (nth 1 b0) nlex 0 mid tot (cons (list 2 hd nd (cdr td) body (car b0) (__xam_bind_one (car b0) blex) is-st olex) kstk))) ((and (pairp b0) (fx= (__xam_len b0 0) 1)) (__xam_ev_let_step hd (cons b0 nd) (cdr td) body (__xam_bind_one (car b0) blex) is-st olex mid tot kstk)) ((symbolp b0) (__xam_ev_let_step hd (cons b0 nd) (cdr td) body (__xam_bind_one b0 blex) is-st olex mid tot kstk)) (t (__xam_ev_list body blex mid tot (cons (list 1 (list hd (append (reverse nd) td))) kstk)))))))\n" | _Th21],
-    _Th23 = ["(def __xam_ev_let (hd bnds body lex is-star mid tot kstk) (if (or (null bnds) (null (pairp bnds))) (__xam_ev_list body lex mid tot (cons (list 1 (list hd bnds)) kstk)) (__xam_ev_let_step hd nil bnds body lex is-star lex mid tot kstk)))\n" | _Th22],
-    _Th24 = ["(def __xam_ev_cond (cls lex mid tot kstk) (if (null cls) (__xam_co nil mid tot kstk) (let ((cl (car cls))) (if (and (pairp cl) (fx>= (__xam_len cl 0) 1)) (__xam_ev_list cl lex mid tot (cons (list 5 nil (cdr cls) lex) kstk)) (__xam_co cls mid tot kstk)))))\n" | _Th23],
-    _Th25 = ["(def __xam_ev_case (cls lex mid tot kstk) (if (null cls) (__xam_co nil mid tot kstk) (let ((cl (car cls))) (if (and (pairp cl) (fx>= (__xam_len cl 0) 1)) (__xam_ev_list (cdr cl) lex mid tot (cons (list 6 nil (cdr cls) (car cl) lex) kstk)) (__xam_co cls mid tot kstk)))))\n" | _Th24],
-    _Th26 = ["(def __xam_ev_match_cl (cl done rest isrecv lex mid tot kstk) (if (or (null (pairp cl)) (fx< (__xam_len cl 0) 2)) (__xam_co cl mid tot (cons (list 16 done rest isrecv lex) kstk)) (let ((pat (car cl)) (crem (cdr cl))) (cond ((and isrecv (pairp pat) (symbolp (car pat)) (equal (string-downcase (str (car pat))) \":after\") (pairp (cdr pat))) (__xam_ev (nth 1 pat) lex 0 mid tot (cons (list 10 done rest (car pat) crem isrecv lex) kstk))) (t (let ((nlex (__xam_pat_lex pat lex))) (if (and (symbolp (car crem)) (equal (string-downcase (str (car crem))) \":when\") (pairp (cdr crem)) (pairp (cdr (cdr crem)))) (__xam_ev (nth 1 crem) nlex 0 mid tot (cons (list 8 done rest pat (car crem) (cdr (cdr crem)) isrecv lex nlex) kstk)) (__xam_ev_list crem nlex mid tot (cons (list 9 done rest pat nil isrecv lex) kstk)))))))))\n" | _Th25],
-    _Th27 = ["(def __xam_ev_match (cls isrecv lex mid tot kstk) (if (null cls) (__xam_co nil mid tot kstk) (__xam_ev_match_cl (car cls) nil (cdr cls) isrecv lex mid tot kstk)))\n" | _Th26],
-    _Th28 = ["(def __xam_ev_tstep (st done rest lex mid tot kstk) (if (and (pairp st) (fx>= (__xam_len st 0) 1)) (if (symbolp (car st)) (__xam_ev_list (cdr st) lex mid tot (cons (list 12 done rest (car st) t lex) kstk)) (__xam_ev_list st lex mid tot (cons (list 12 done rest nil nil lex) kstk))) (__xam_co st mid tot (cons (list 12 done rest nil nil lex) kstk))))\n" | _Th27],
-    _Th29 = ["(def __xam_ev (expr lex step mid tot kstk) (cond ((null (pairp expr)) (__xam_co expr mid tot kstk)) ((and (fx= step 0) (null (__xam_has_mac expr))) (__xam_co expr mid tot kstk)) ((fx< (__xam_len expr 0) 0) (if (and (symbolp (car expr)) (__xam_is (string-downcase (str (car expr)))) (null (map-has lex (string-downcase (str (car expr)))))) (error (cat \"Malformed macro call: improper argument list in \" (str (car expr)))) (__xam_co expr mid tot kstk))) (t (let ((hd (car expr)) (args (cdr expr))) (if (null (symbolp hd)) (__xam_ev_list expr lex mid tot kstk) (let ((hn (string-downcase (str hd)))) (cond ((or (equal hn \"quote\") (equal hn \"__xa_vec_lit\")) (__xam_co expr mid tot kstk)) ((and (equal hn \"quasiquote\") (pairp args) (null (cdr args))) (__xam_qq_ev (car args) 0 lex mid tot (cons (list 15 hd) kstk))) ((and (__xam_is hn) (null (map-has lex hn))) (cond ((fx>= step 256) (error (cat \"Macro expansion depth limit exceeded in \" hn))) ((fx>= (car tot) 200000) (error \"Macro expansion count limit exceeded\")) (t (let ((cr (__xam_chk_out (__xam_call hn args mid) args mid hn (cdr tot)))) (__xam_ev (car cr) lex (fx+ step 1) (+ mid 1) (cons (fx+ (car tot) 1) (cdr cr)) kstk))))) ((or (equal hn \"let\") (equal hn \"par-let\")) (if (pairp args) (__xam_ev_let hd (car args) (cdr args) lex nil mid tot kstk) (__xam_co expr mid tot kstk))) ((equal hn \"let*\") (if (pairp args) (__xam_ev_let hd (car args) (cdr args) lex t mid tot kstk) (__xam_co expr mid tot kstk))) ((or (equal hn \"bind\") (equal hn \"mv-let\")) (if (and (pairp args) (pairp (cdr args))) (__xam_ev (nth 1 args) lex 0 mid tot (cons (list 3 hd (car args) (cdr (cdr args)) (__xam_bind_ps (car args) lex)) kstk)) (__xam_co expr mid tot kstk))) ((equal hn \"lambda\") (if (pairp args) (__xam_ev_list (cdr args) (__xam_bind_ps (car args) lex) mid tot (cons (list 1 (list hd (car args))) kstk)) (__xam_co expr mid tot kstk))) ((equal hn \"cond\") (__xam_ev_cond args lex mid tot (cons (list 1 (list hd)) kstk))) ((equal hn \"case\") (if (pairp args) (__xam_ev (car args) lex 0 mid tot (cons (list 4 hd (cdr args) lex) kstk)) (__xam_co expr mid tot kstk))) ((equal hn \"match\") (if (pairp args) (__xam_ev (car args) lex 0 mid tot (cons (list 7 hd (cdr args) lex) kstk)) (__xam_co expr mid tot kstk))) ((equal hn \"recv-match\") (__xam_ev_match args t lex mid tot (cons (list 1 (list hd)) kstk))) ((equal hn \"->>\") (if (pairp args) (__xam_ev (car args) lex 0 mid tot (cons (list 11 hd (cdr args) lex) kstk)) (__xam_co expr mid tot kstk))) (t (__xam_ev_list args lex mid tot (cons (list 1 (list hd)) kstk))))))))))\n" | _Th28],
-    _Th30 = ["(def __xam_co (val mid tot kstk) (if (null kstk) (list val mid tot) (let* ((fr (car kstk)) (rem (cdr kstk)) (k (car fr))) (cond ((fx= k 0) (let ((nd (cons val (nth 1 fr))) (td (nth 2 fr))) (if (null td) (__xam_co (reverse nd) mid tot rem) (__xam_ev (car td) (nth 3 fr) 0 mid tot (cons (list 0 nd (cdr td) (nth 3 fr)) rem))))) ((fx= k 1) (__xam_co (append (nth 1 fr) val) mid tot rem)) ((fx= k 2) (__xam_ev_let_step (nth 1 fr) (cons (list (nth 5 fr) val) (nth 2 fr)) (nth 3 fr) (nth 4 fr) (nth 6 fr) (nth 7 fr) (nth 8 fr) mid tot rem)) ((fx= k 3) (__xam_ev_list (nth 3 fr) (nth 4 fr) mid tot (cons (list 1 (list (nth 1 fr) (nth 2 fr) val)) rem))) ((fx= k 4) (__xam_ev_case (nth 2 fr) (nth 3 fr) mid tot (cons (list 1 (list (nth 1 fr) val)) rem))) ((fx= k 5) (let ((nd (cons val (nth 1 fr))) (td (nth 2 fr))) (if (null td) (__xam_co (reverse nd) mid tot rem) (let ((cl (car td))) (if (and (pairp cl) (fx>= (__xam_len cl 0) 1)) (__xam_ev_list cl (nth 3 fr) mid tot (cons (list 5 nd (cdr td) (nth 3 fr)) rem)) (__xam_co (append (reverse nd) td) mid tot rem)))))) ((fx= k 6) (let ((nd (cons (cons (nth 3 fr) val) (nth 1 fr))) (td (nth 2 fr))) (if (null td) (__xam_co (reverse nd) mid tot rem) (let ((cl (car td))) (if (and (pairp cl) (fx>= (__xam_len cl 0) 1)) (__xam_ev_list (cdr cl) (nth 4 fr) mid tot (cons (list 6 nd (cdr td) (car cl) (nth 4 fr)) rem)) (__xam_co (append (reverse nd) td) mid tot rem)))))) ((fx= k 7) (__xam_ev_match (nth 2 fr) nil (nth 3 fr) mid tot (cons (list 1 (list (nth 1 fr) val)) rem))) ((fx= k 8) (__xam_ev_list (nth 5 fr) (nth 8 fr) mid tot (cons (list 9 (nth 1 fr) (nth 2 fr) (nth 3 fr) (list (nth 4 fr) val) (nth 6 fr) (nth 7 fr)) rem))) ((fx= k 9) (let* ((cl (cons (nth 3 fr) (append (nth 4 fr) val))) (nd (cons cl (nth 1 fr))) (td (nth 2 fr))) (if (null td) (__xam_co (reverse nd) mid tot rem) (__xam_ev_match_cl (car td) nd (cdr td) (nth 5 fr) (nth 6 fr) mid tot rem)))) ((fx= k 10) (__xam_ev_list (nth 4 fr) (nth 6 fr) mid tot (cons (list 9 (nth 1 fr) (nth 2 fr) (list (nth 3 fr) val) nil (nth 5 fr) (nth 6 fr)) rem))) ((fx= k 11) (let ((td (nth 2 fr))) (if (null td) (__xam_co (list (nth 1 fr) val) mid tot rem) (__xam_ev_tstep (car td) nil (cdr td) (nth 3 fr) mid tot (cons (list 1 (list (nth 1 fr) val)) rem))))) ((fx= k 12) (let* ((st (if (nth 4 fr) (cons (nth 3 fr) val) val)) (nd (cons st (nth 1 fr))) (td (nth 2 fr))) (if (null td) (__xam_co (reverse nd) mid tot rem) (__xam_ev_tstep (car td) nd (cdr td) (nth 5 fr) mid tot rem)))) ((fx= k 13) (__xam_qq_ev (nth 1 fr) (nth 2 fr) (nth 3 fr) mid tot (cons (list 14 val) rem))) ((fx= k 14) (__xam_co (cons (nth 1 fr) val) mid tot rem)) ((fx= k 15) (__xam_co (list (nth 1 fr) val) mid tot rem)) (t (let ((nd (cons val (nth 1 fr))) (td (nth 2 fr))) (if (null td) (__xam_co (reverse nd) mid tot rem) (__xam_ev_match_cl (car td) nd (cdr td) (nth 3 fr) (nth 4 fr) mid tot rem))))))))\n" | _Th29],
-    _Th31 = ["(def __xam_exp_top_mac (f step mid tot) (if (and (pairp f) (symbolp (car f)) (__xam_is (string-downcase (str (car f))))) (cond ((fx< (__xam_len f 0) 0) (error (cat \"Malformed macro call: improper argument list in \" (str (car f))))) ((fx>= step 256) (error (cat \"Macro expansion depth limit exceeded in \" (str (car f))))) ((fx>= (car tot) 200000) (error \"Macro expansion count limit exceeded\")) (t (let ((cr (__xam_chk_out (__xam_call (string-downcase (str (car f))) (cdr f) mid) (cdr f) mid (string-downcase (str (car f))) (cdr tot)))) (__xam_exp_top_mac (car cr) (fx+ step 1) (+ mid 1) (cons (fx+ (car tot) 1) (cdr cr)))))) (list f mid tot)))\n" | _Th30],
-    _Th32 = ["(def __xam_wrap_mtop_onto (own xs acc) (if (null xs) acc (__xam_wrap_mtop_onto own (cdr xs) (cons (list '__xa_mod_top own (car xs)) acc))))\n" | _Th31],
-    _Th33 = ["(def __xam_exp_ps (ps lex mid tot acc) (if (null ps) (list (reverse acc) mid tot) (let ((p (car ps))) (if (and (pairp p) (fx= (__xam_len p 0) 3)) (let ((r (__xam_ev (nth 2 p) lex 0 mid tot nil))) (__xam_exp_ps (cdr ps) lex (nth 1 r) (nth 2 r) (cons (list (car p) (nth 1 p) (car r)) acc))) (__xam_exp_ps (cdr ps) lex mid tot (cons p acc))))))\n" | _Th32],
-    _Th34 = ["(def __xam_has_res_l (stk) (if (null stk) nil (let ((x (car stk)) (rem (cdr stk))) (cond ((symbolp x) (if (equal (string-downcase (str x)) \"result\") t (__xam_has_res_l rem))) ((pairp x) (let ((hd (car x))) (if (and (symbolp hd) (or (equal (string-downcase (str hd)) \"quote\") (equal (string-downcase (str hd)) \"__xa_vec_lit\"))) (__xam_has_res_l rem) (__xam_has_res_l (cons (car x) (cons (cdr x) rem)))))) (t (__xam_has_res_l rem))))))\n" | _Th33],
-    _Th35 = ["(def __xam_tctor_p (x) (and (pairp x) (symbolp (car x)) (let ((hn (string-downcase (str (car x))))) (or (equal hn \"vec\") (equal hn \"list\") (equal hn \"values\") (equal hn \"fn\") (equal hn \"struct\")))))\n" | _Th34],
-    _Th36 = ["(def __xam_ret_ref_p (rt) (if (and (pairp rt) (fx= (__xam_len rt 0) 2) (pairp (nth 1 rt))) (let ((t0 (car rt)) (p0 (nth 1 rt))) (if (symbolp t0) (let ((ts (string-downcase (str t0)))) (cond ((or (equal ts \"values\") (equal ts \"fn\") (equal ts \"struct\")) nil) ((or (equal ts \"list\") (equal ts \"vec\")) (or (__xam_has_res_l (list p0)) (not (__xam_tctor_p p0)))) (t t))) t)) nil))\n" | _Th35],
-    _Th37 = ["(def __xam_exp_rest (rest lex mid tot) (cond ((and (pairp rest) (symbolp (car rest)) (equal (str (car rest)) \"->\") (pairp (cdr rest)) (pairp (cdr (cdr rest)))) (let* ((rt (nth 1 rest)) (aft (cdr (cdr rest))) (rt2 (if (__xam_ret_ref_p rt) (let ((r0 (__xam_ev (nth 1 rt) (map-put lex \"result\" t) 0 mid tot nil))) (list (list (car rt) (car r0)) (nth 1 r0) (nth 2 r0))) (list rt mid tot))) (rtv (car rt2)) (m1 (nth 1 rt2)) (t1 (nth 2 rt2))) (if (and (pairp aft) (__xam_cap_p (car aft)) (pairp (cdr aft))) (let ((r1 (__xam_ev_list (cdr aft) lex m1 t1 nil))) (list (cons (car rest) (cons rtv (cons (car aft) (car r1)))) (nth 1 r1) (nth 2 r1))) (let ((r1 (__xam_ev_list aft lex m1 t1 nil))) (list (cons (car rest) (cons rtv (car r1))) (nth 1 r1) (nth 2 r1)))))) ((and (pairp rest) (__xam_cap_p (car rest)) (pairp (cdr rest))) (let ((r1 (__xam_ev_list (cdr rest) lex mid tot nil))) (list (cons (car rest) (car r1)) (nth 1 r1) (nth 2 r1)))) (t (__xam_ev_list rest lex mid tot nil))))\n" | _Th36],
-    _Th38 = ["(def __xam_top_loop (todo mid tot acc) (if (null todo) (list (reverse acc) mid tot) (let ((f (car todo)) (rem (cdr todo))) (if (and (pairp f) (symbolp (car f))) (let ((hn (string-downcase (str (car f))))) (cond ((equal hn \"module\") (error \"Macro expansion cannot emit (module ...) declarations\")) ((equal hn \"defmacro\") (if (and (pairp (cdr f)) (symbolp (nth 1 f)) (__xam_is (string-downcase (str (nth 1 f))))) (__xam_top_loop rem mid tot acc) (if (and (__xam_has_mac f) (fx>= (__xam_len f 0) 4)) (let* ((lex (__xam_bind_ps (nth 2 f) (make-map))) (r (__xam_ev_list (cdr (cdr (cdr f))) lex mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (cons (cons (car f) (cons (nth 1 f) (cons (nth 2 f) (car r)))) acc))) (__xam_top_loop rem mid tot (cons f acc))))) ((__xam_is hn) (let* ((r (__xam_exp_top_mac f 0 mid tot)) (ef (car r)) (m1 (nth 1 r)) (t1 (nth 2 r))) (if (and (pairp ef) (symbolp (car ef)) (equal (string-downcase (str (car ef))) \"progn\") (fx>= (__xam_len ef 0) 1)) (__xam_top_loop (append (cdr ef) rem) m1 t1 acc) (__xam_top_loop (cons ef rem) m1 t1 acc)))) ((and (equal hn \"progn\") (fx>= (__xam_len f 0) 1)) (__xam_top_loop (append (cdr f) rem) mid tot acc)) ((or (equal hn \"struct\") (equal hn \"defstruct\") (equal hn \"data\") (equal hn \"export\") (equal hn \"__xa_struct_meta\") (equal hn \"__xa_data_meta\") (equal hn \"__xa_mod_priv_meta\")) (__xam_top_loop rem mid tot (cons f acc))) ((null (__xam_has_mac f)) (__xam_top_loop rem mid tot (cons f acc))) ((and (or (equal hn \"def\") (equal hn \"defun\") (equal hn \"def-\") (equal hn \"defun-local\")) (fx>= (__xam_len f 0) 4)) (let* ((ps (nth 2 f)) (lex (__xam_bind_ps ps (make-map))) (pr (__xam_exp_ps ps lex mid tot nil)) (rr (__xam_exp_rest (cdr (cdr (cdr f))) lex (nth 1 pr) (nth 2 pr)))) (__xam_top_loop rem (nth 1 rr) (nth 2 rr) (cons (cons (car f) (cons (nth 1 f) (cons (car pr) (car rr)))) acc)))) ((and (or (equal hn \"law\") (equal hn \"bidi-law\") (equal hn \"verify-theorem\")) (fx= (__xam_len f 0) 5)) (let* ((lex (__xam_bind_ps (nth 2 f) (make-map))) (r1 (__xam_ev (nth 3 f) lex 0 mid tot nil)) (r2 (__xam_ev (nth 4 f) lex 0 (nth 1 r1) (nth 2 r1) nil))) (__xam_top_loop rem (nth 1 r2) (nth 2 r2) (cons (list (car f) (nth 1 f) (nth 2 f) (car r1) (car r2)) acc)))) ((and (equal hn \"__xa_mod_top\") (fx= (__xam_len f 0) 3)) (let* ((own (nth 1 f)) (inn (nth 2 f)) (r (__xam_top_loop (list inn) mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (__xam_wrap_mtop_onto own (car r) acc)))) (t (let ((r (__xam_ev f (make-map) 0 mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (cons (car r) acc)))))) (if (null (__xam_has_mac f)) (__xam_top_loop rem mid tot (cons f acc)) (let ((r (__xam_ev f (make-map) 0 mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (cons (car r) acc))))))))\n" | _Th37],
-    _Th39 = ["(def __xam_expand_batch_l (pairs mid tot acc) (if (null pairs) (list (reverse acc) mid (car tot)) (let* ((p (car pairs)) (r (__xam_top_loop (list (cdr p)) mid tot nil))) (__xam_expand_batch_l (cdr pairs) (nth 1 r) (nth 2 r) (cons (cons (car p) (car r)) acc)))))\n" | _Th38],
-    ["(def __xam_expand_batch (pairs start-id start-tot seed-mgs) (__xam_expand_batch_l pairs start-id (cons start-tot (__xam_ids_put seed-mgs (__xam_mg_collect (list pairs) (make-map)))) nil))\n" | _Th39]
-end).
+    xa_join_rev(
+        begin
+            _Th1 = nil,
+            _Th2 = ["(def __xam_mg (mid pfx) (sym (cat \"__mg_\" (str mid) \"_\" pfx)))\n" | _Th1],
+            _Th3 = ["(def __xam_len (xs acc) (if (null xs) acc (if (pairp xs) (__xam_len (cdr xs) (fx+ acc 1)) -1)))\n" | _Th2],
+            _Th4 = ["(def __xam_spl (x) (if (fx< (__xam_len x 0) 0) (error (cat \"unquote-splicing: expected proper list, got \" (format-sexp x))) x))\n" | _Th3],
+            _Th5 = ["(def __xam_drop (n xs) (if (or (fx<= n 0) (null xs)) xs (__xam_drop (fx- n 1) (cdr xs))))\n" | _Th4],
+            _Th6 = ["(def __xam_push_vec (v i n stk) (if (fx>= i n) stk (__xam_push_vec v (fx+ i 1) n (cons (at v i) stk))))\n" | _Th5],
+            _Th7 = ["(def __xam_mgid_l (s i n acc) (if (fx>= i n) -1 (let ((c (at s i))) (cond ((fx= c 95) (if (fx> i 5) acc -1)) ((and (fx>= c 48) (fx<= c 57)) (__xam_mgid_l s (fx+ i 1) n (+ (* acc 10) (fx- c 48)))) (t -1)))))\n" | _Th6],
+            _Th8 = ["(def __xam_mg_collect (stk am) (if (null stk) am (let ((x (car stk)) (rem (cdr stk))) (cond ((symbolp x) (let ((s (string-downcase (str x)))) (if (and (fx>= (len s) 7) (equal (sub s 0 5) \"__mg_\") (>= (__xam_mgid_l s 5 (len s) 0) 0)) (__xam_mg_collect rem (map-put am s t)) (__xam_mg_collect rem am)))) ((pairp x) (__xam_mg_collect (cons (car x) (cons (cdr x) rem)) am)) ((vecp x) (__xam_mg_collect (__xam_push_vec x 0 (len x) rem) am)) (t (__xam_mg_collect rem am))))))\n" | _Th7],
+            _Th9 = ["(def __xam_ids_put (ids am) (if (null ids) am (__xam_ids_put (cdr ids) (map-put am (car ids) t))))\n" | _Th8],
+            _Th10 = ["(def __xam_derived (s am i n) (cond ((fx>= i n) nil) ((let ((c (at s i))) (not (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90))))) (if (map-has am (sub s 0 i)) t (__xam_derived s am (fx+ i 1) n))) (t (__xam_derived s am (fx+ i 1) n))))\n" | _Th9],
+            _Th11 = ["(def __xam_chk_out_l (stk args mid am hn gm) (if (null stk) gm (let ((x (car stk)) (rem (cdr stk))) (cond ((symbolp x) (let ((s (string-downcase (str x)))) (cond ((or (and (fx>= (len s) 5) (equal (sub s 0 5) \"__xa_\")) (and (fx>= (len s) 6) (equal (sub s 0 6) \"__xam_\"))) (error (cat \"Macro output cannot emit internal symbol \" (str x)))) ((and (fx>= (len s) 7) (equal (sub s 0 5) \"__mg_\")) (let ((id (__xam_mgid_l s 5 (len s) 0))) (cond ((< id 0) (__xam_chk_out_l rem args mid am hn gm)) ((= id mid) (__xam_chk_out_l rem args mid am hn (map-put gm s mid))) (t (let ((am2 (if (numberp am) (__xam_ids_put (__xam_defids hn) (__xam_mg_collect (list args) (make-map))) am))) (cond ((map-has am2 s) (__xam_chk_out_l rem args mid am2 hn gm)) ((and (__xam_derived s am2 7 (len s)) (let ((ow (map-get gm s))) (or (null ow) (equal ow mid)))) (__xam_chk_out_l rem args mid am2 hn (map-put gm s mid))) (t (error (cat \"Macro output cannot emit reserved gensym symbol \" (str x)))))))))) (t (__xam_chk_out_l rem args mid am hn gm))))) ((pairp x) (if (and (symbolp (car x)) (let ((sh (string-downcase (str (car x))))) (or (equal sh \"__xa_vec_lit\") (equal sh \"__xa_b_xa-try\") (equal sh \"__xa_b_error\")))) (__xam_chk_out_l (cons (cdr x) rem) args mid am hn gm) (__xam_chk_out_l (cons (car x) (cons (cdr x) rem)) args mid am hn gm))) ((vecp x) (__xam_chk_out_l (__xam_push_vec x 0 (len x) rem) args mid am hn gm)) (t (__xam_chk_out_l rem args mid am hn gm))))))\n" | _Th10],
+            _Th12 = ["(def __xam_chk_out (ex args mid hn gm) (cons ex (__xam_chk_out_l (list ex) args mid 0 hn gm)))\n" | _Th11],
+            _Th13 = ["(def __xam_has_loop (stk) (if (null stk) nil (let ((x (car stk)) (rem (cdr stk))) (cond ((symbolp x) (if (__xam_is (string-downcase (str x))) t (__xam_has_loop rem))) ((pairp x) (__xam_has_loop (cons (car x) (cons (cdr x) rem)))) (t (__xam_has_loop rem))))))\n" | _Th12],
+            _Th14 = ["(def __xam_has_mac (x) (__xam_has_loop (list x)))\n" | _Th13],
+            _Th15 = ["(def __xam_bind_one (p lex) (let ((s (if (pairp p) (car p) p))) (if (and (symbolp s) (not (null s))) (let ((sn (string-downcase (str s)))) (if (equal sn \"&rest\") lex (map-put lex sn t))) lex)))\n" | _Th14],
+            _Th16 = ["(def __xam_bind_ps (ps lex) (if (null ps) lex (if (pairp ps) (__xam_bind_ps (cdr ps) (__xam_bind_one (car ps) lex)) (__xam_bind_one ps lex))))\n" | _Th15],
+            _Th17 = ["(def __xam_pat_lex_l (stk lex) (if (null stk) lex (let ((p (car stk)) (rem (cdr stk))) (cond ((or (null p) (eq p t) (numberp p) (stringp p)) (__xam_pat_lex_l rem lex)) ((symbolp p) (let ((s (string-downcase (str p)))) (if (or (equal s \"_\") (equal s \"else\")) (__xam_pat_lex_l rem lex) (__xam_pat_lex_l rem (map-put lex s t))))) ((pairp p) (let ((hd (car p))) (if (and (symbolp hd) (or (equal (string-downcase (str hd)) \"quote\") (equal (string-downcase (str hd)) \"__xa_vec_lit\"))) (__xam_pat_lex_l rem lex) (__xam_pat_lex_l (cons (cdr p) rem) lex)))) (t (__xam_pat_lex_l rem lex))))))\n" | _Th16],
+            _Th18 = ["(def __xam_pat_lex (pat lex) (__xam_pat_lex_l (list pat) lex))\n" | _Th17],
+            _Th19 = ["(def __xam_cap_p (x) (or (and (symbolp x) (fx> (len (str x)) 1) (fx= (at (str x) 0) 33)) (and (pairp x) (symbolp (car x)) (fx> (len (str (car x))) 1) (fx= (at (str (car x)) 0) 33))))\n" | _Th18],
+            _Th20 = ["(def __xam_qq_ev (form depth lex mid tot kstk) (if (null (pairp form)) (__xam_co form mid tot kstk) (let ((hd (car form)) (tl (cdr form))) (cond ((and (symbolp hd) (or (equal (string-downcase (str hd)) \"unquote\") (equal (string-downcase (str hd)) \"unquote-splicing\")) (pairp tl) (null (cdr tl))) (if (fx= depth 0) (__xam_ev (car tl) lex 0 mid tot (cons (list 15 hd) kstk)) (__xam_qq_ev (car tl) (fx- depth 1) lex mid tot (cons (list 15 hd) kstk)))) ((and (symbolp hd) (equal (string-downcase (str hd)) \"quasiquote\") (pairp tl) (null (cdr tl))) (__xam_qq_ev (car tl) (fx+ depth 1) lex mid tot (cons (list 15 hd) kstk))) (t (__xam_qq_ev hd depth lex mid tot (cons (list 13 tl depth lex) kstk)))))))\n" | _Th19],
+            _Th21 = ["(def __xam_ev_list (xs lex mid tot kstk) (if (null xs) (__xam_co nil mid tot kstk) (__xam_ev (car xs) lex 0 mid tot (cons (list 0 nil (cdr xs) lex) kstk))))\n" | _Th20],
+            _Th22 = ["(def __xam_ev_let_step (hd nd td body blex is-st olex mid tot kstk) (if (null td) (__xam_ev_list body blex mid tot (cons (list 1 (list hd (reverse nd))) kstk)) (let ((b0 (car td)) (nlex (if is-st blex olex))) (cond ((and (pairp b0) (fx= (__xam_len b0 0) 2)) (__xam_ev (nth 1 b0) nlex 0 mid tot (cons (list 2 hd nd (cdr td) body (car b0) (__xam_bind_one (car b0) blex) is-st olex) kstk))) ((and (pairp b0) (fx= (__xam_len b0 0) 1)) (__xam_ev_let_step hd (cons b0 nd) (cdr td) body (__xam_bind_one (car b0) blex) is-st olex mid tot kstk)) ((symbolp b0) (__xam_ev_let_step hd (cons b0 nd) (cdr td) body (__xam_bind_one b0 blex) is-st olex mid tot kstk)) (t (__xam_ev_list body blex mid tot (cons (list 1 (list hd (append (reverse nd) td))) kstk)))))))\n" | _Th21],
+            _Th23 = ["(def __xam_ev_let (hd bnds body lex is-star mid tot kstk) (if (or (null bnds) (null (pairp bnds))) (__xam_ev_list body lex mid tot (cons (list 1 (list hd bnds)) kstk)) (__xam_ev_let_step hd nil bnds body lex is-star lex mid tot kstk)))\n" | _Th22],
+            _Th24 = ["(def __xam_ev_cond (cls lex mid tot kstk) (if (null cls) (__xam_co nil mid tot kstk) (let ((cl (car cls))) (if (and (pairp cl) (fx>= (__xam_len cl 0) 1)) (__xam_ev_list cl lex mid tot (cons (list 5 nil (cdr cls) lex) kstk)) (__xam_co cls mid tot kstk)))))\n" | _Th23],
+            _Th25 = ["(def __xam_ev_case (cls lex mid tot kstk) (if (null cls) (__xam_co nil mid tot kstk) (let ((cl (car cls))) (if (and (pairp cl) (fx>= (__xam_len cl 0) 1)) (__xam_ev_list (cdr cl) lex mid tot (cons (list 6 nil (cdr cls) (car cl) lex) kstk)) (__xam_co cls mid tot kstk)))))\n" | _Th24],
+            _Th26 = ["(def __xam_ev_match_cl (cl done rest isrecv lex mid tot kstk) (if (or (null (pairp cl)) (fx< (__xam_len cl 0) 2)) (__xam_co cl mid tot (cons (list 16 done rest isrecv lex) kstk)) (let ((pat (car cl)) (crem (cdr cl))) (cond ((and isrecv (pairp pat) (symbolp (car pat)) (equal (string-downcase (str (car pat))) \":after\") (pairp (cdr pat))) (__xam_ev (nth 1 pat) lex 0 mid tot (cons (list 10 done rest (car pat) crem isrecv lex) kstk))) (t (let ((nlex (__xam_pat_lex pat lex))) (if (and (symbolp (car crem)) (equal (string-downcase (str (car crem))) \":when\") (pairp (cdr crem)) (pairp (cdr (cdr crem)))) (__xam_ev (nth 1 crem) nlex 0 mid tot (cons (list 8 done rest pat (car crem) (cdr (cdr crem)) isrecv lex nlex) kstk)) (__xam_ev_list crem nlex mid tot (cons (list 9 done rest pat nil isrecv lex) kstk)))))))))\n" | _Th25],
+            _Th27 = ["(def __xam_ev_match (cls isrecv lex mid tot kstk) (if (null cls) (__xam_co nil mid tot kstk) (__xam_ev_match_cl (car cls) nil (cdr cls) isrecv lex mid tot kstk)))\n" | _Th26],
+            _Th28 = ["(def __xam_ev_tstep (st done rest lex mid tot kstk) (if (and (pairp st) (fx>= (__xam_len st 0) 1)) (if (symbolp (car st)) (__xam_ev_list (cdr st) lex mid tot (cons (list 12 done rest (car st) t lex) kstk)) (__xam_ev_list st lex mid tot (cons (list 12 done rest nil nil lex) kstk))) (__xam_co st mid tot (cons (list 12 done rest nil nil lex) kstk))))\n" | _Th27],
+            _Th29 = ["(def __xam_ev (expr lex step mid tot kstk) (cond ((null (pairp expr)) (__xam_co expr mid tot kstk)) ((and (fx= step 0) (null (__xam_has_mac expr))) (__xam_co expr mid tot kstk)) ((fx< (__xam_len expr 0) 0) (if (and (symbolp (car expr)) (__xam_is (string-downcase (str (car expr)))) (null (map-has lex (string-downcase (str (car expr)))))) (error (cat \"Malformed macro call: improper argument list in \" (str (car expr)))) (__xam_co expr mid tot kstk))) (t (let ((hd (car expr)) (args (cdr expr))) (if (null (symbolp hd)) (__xam_ev_list expr lex mid tot kstk) (let ((hn (string-downcase (str hd)))) (cond ((or (equal hn \"quote\") (equal hn \"__xa_vec_lit\")) (__xam_co expr mid tot kstk)) ((and (equal hn \"quasiquote\") (pairp args) (null (cdr args))) (__xam_qq_ev (car args) 0 lex mid tot (cons (list 15 hd) kstk))) ((and (__xam_is hn) (null (map-has lex hn))) (cond ((fx>= step 256) (error (cat \"Macro expansion depth limit exceeded in \" hn))) ((fx>= (car tot) 200000) (error \"Macro expansion count limit exceeded\")) (t (let ((cr (__xam_chk_out (__xam_call hn args mid) args mid hn (cdr tot)))) (__xam_ev (car cr) lex (fx+ step 1) (+ mid 1) (cons (fx+ (car tot) 1) (cdr cr)) kstk))))) ((or (equal hn \"let\") (equal hn \"par-let\")) (if (pairp args) (__xam_ev_let hd (car args) (cdr args) lex nil mid tot kstk) (__xam_co expr mid tot kstk))) ((equal hn \"let*\") (if (pairp args) (__xam_ev_let hd (car args) (cdr args) lex t mid tot kstk) (__xam_co expr mid tot kstk))) ((or (equal hn \"bind\") (equal hn \"mv-let\")) (if (and (pairp args) (pairp (cdr args))) (__xam_ev (nth 1 args) lex 0 mid tot (cons (list 3 hd (car args) (cdr (cdr args)) (__xam_bind_ps (car args) lex)) kstk)) (__xam_co expr mid tot kstk))) ((equal hn \"lambda\") (if (pairp args) (__xam_ev_list (cdr args) (__xam_bind_ps (car args) lex) mid tot (cons (list 1 (list hd (car args))) kstk)) (__xam_co expr mid tot kstk))) ((equal hn \"cond\") (__xam_ev_cond args lex mid tot (cons (list 1 (list hd)) kstk))) ((equal hn \"case\") (if (pairp args) (__xam_ev (car args) lex 0 mid tot (cons (list 4 hd (cdr args) lex) kstk)) (__xam_co expr mid tot kstk))) ((equal hn \"match\") (if (pairp args) (__xam_ev (car args) lex 0 mid tot (cons (list 7 hd (cdr args) lex) kstk)) (__xam_co expr mid tot kstk))) ((equal hn \"recv-match\") (__xam_ev_match args t lex mid tot (cons (list 1 (list hd)) kstk))) ((equal hn \"->>\") (if (pairp args) (__xam_ev (car args) lex 0 mid tot (cons (list 11 hd (cdr args) lex) kstk)) (__xam_co expr mid tot kstk))) (t (__xam_ev_list args lex mid tot (cons (list 1 (list hd)) kstk))))))))))\n" | _Th28],
+            _Th30 = ["(def __xam_co (val mid tot kstk) (if (null kstk) (list val mid tot) (let* ((fr (car kstk)) (rem (cdr kstk)) (k (car fr))) (cond ((fx= k 0) (let ((nd (cons val (nth 1 fr))) (td (nth 2 fr))) (if (null td) (__xam_co (reverse nd) mid tot rem) (__xam_ev (car td) (nth 3 fr) 0 mid tot (cons (list 0 nd (cdr td) (nth 3 fr)) rem))))) ((fx= k 1) (__xam_co (append (nth 1 fr) val) mid tot rem)) ((fx= k 2) (__xam_ev_let_step (nth 1 fr) (cons (list (nth 5 fr) val) (nth 2 fr)) (nth 3 fr) (nth 4 fr) (nth 6 fr) (nth 7 fr) (nth 8 fr) mid tot rem)) ((fx= k 3) (__xam_ev_list (nth 3 fr) (nth 4 fr) mid tot (cons (list 1 (list (nth 1 fr) (nth 2 fr) val)) rem))) ((fx= k 4) (__xam_ev_case (nth 2 fr) (nth 3 fr) mid tot (cons (list 1 (list (nth 1 fr) val)) rem))) ((fx= k 5) (let ((nd (cons val (nth 1 fr))) (td (nth 2 fr))) (if (null td) (__xam_co (reverse nd) mid tot rem) (let ((cl (car td))) (if (and (pairp cl) (fx>= (__xam_len cl 0) 1)) (__xam_ev_list cl (nth 3 fr) mid tot (cons (list 5 nd (cdr td) (nth 3 fr)) rem)) (__xam_co (append (reverse nd) td) mid tot rem)))))) ((fx= k 6) (let ((nd (cons (cons (nth 3 fr) val) (nth 1 fr))) (td (nth 2 fr))) (if (null td) (__xam_co (reverse nd) mid tot rem) (let ((cl (car td))) (if (and (pairp cl) (fx>= (__xam_len cl 0) 1)) (__xam_ev_list (cdr cl) (nth 4 fr) mid tot (cons (list 6 nd (cdr td) (car cl) (nth 4 fr)) rem)) (__xam_co (append (reverse nd) td) mid tot rem)))))) ((fx= k 7) (__xam_ev_match (nth 2 fr) nil (nth 3 fr) mid tot (cons (list 1 (list (nth 1 fr) val)) rem))) ((fx= k 8) (__xam_ev_list (nth 5 fr) (nth 8 fr) mid tot (cons (list 9 (nth 1 fr) (nth 2 fr) (nth 3 fr) (list (nth 4 fr) val) (nth 6 fr) (nth 7 fr)) rem))) ((fx= k 9) (let* ((cl (cons (nth 3 fr) (append (nth 4 fr) val))) (nd (cons cl (nth 1 fr))) (td (nth 2 fr))) (if (null td) (__xam_co (reverse nd) mid tot rem) (__xam_ev_match_cl (car td) nd (cdr td) (nth 5 fr) (nth 6 fr) mid tot rem)))) ((fx= k 10) (__xam_ev_list (nth 4 fr) (nth 6 fr) mid tot (cons (list 9 (nth 1 fr) (nth 2 fr) (list (nth 3 fr) val) nil (nth 5 fr) (nth 6 fr)) rem))) ((fx= k 11) (let ((td (nth 2 fr))) (if (null td) (__xam_co (list (nth 1 fr) val) mid tot rem) (__xam_ev_tstep (car td) nil (cdr td) (nth 3 fr) mid tot (cons (list 1 (list (nth 1 fr) val)) rem))))) ((fx= k 12) (let* ((st (if (nth 4 fr) (cons (nth 3 fr) val) val)) (nd (cons st (nth 1 fr))) (td (nth 2 fr))) (if (null td) (__xam_co (reverse nd) mid tot rem) (__xam_ev_tstep (car td) nd (cdr td) (nth 5 fr) mid tot rem)))) ((fx= k 13) (__xam_qq_ev (nth 1 fr) (nth 2 fr) (nth 3 fr) mid tot (cons (list 14 val) rem))) ((fx= k 14) (__xam_co (cons (nth 1 fr) val) mid tot rem)) ((fx= k 15) (__xam_co (list (nth 1 fr) val) mid tot rem)) (t (let ((nd (cons val (nth 1 fr))) (td (nth 2 fr))) (if (null td) (__xam_co (reverse nd) mid tot rem) (__xam_ev_match_cl (car td) nd (cdr td) (nth 3 fr) (nth 4 fr) mid tot rem))))))))\n" | _Th29],
+            _Th31 = ["(def __xam_exp_top_mac (f step mid tot) (if (and (pairp f) (symbolp (car f)) (__xam_is (string-downcase (str (car f))))) (cond ((fx< (__xam_len f 0) 0) (error (cat \"Malformed macro call: improper argument list in \" (str (car f))))) ((fx>= step 256) (error (cat \"Macro expansion depth limit exceeded in \" (str (car f))))) ((fx>= (car tot) 200000) (error \"Macro expansion count limit exceeded\")) (t (let ((cr (__xam_chk_out (__xam_call (string-downcase (str (car f))) (cdr f) mid) (cdr f) mid (string-downcase (str (car f))) (cdr tot)))) (__xam_exp_top_mac (car cr) (fx+ step 1) (+ mid 1) (cons (fx+ (car tot) 1) (cdr cr)))))) (list f mid tot)))\n" | _Th30],
+            _Th32 = ["(def __xam_wrap_mtop_onto (own xs acc) (if (null xs) acc (__xam_wrap_mtop_onto own (cdr xs) (cons (list '__xa_mod_top own (car xs)) acc))))\n" | _Th31],
+            _Th33 = ["(def __xam_exp_ps (ps lex mid tot acc) (if (null ps) (list (reverse acc) mid tot) (let ((p (car ps))) (if (and (pairp p) (fx= (__xam_len p 0) 3)) (let ((r (__xam_ev (nth 2 p) lex 0 mid tot nil))) (__xam_exp_ps (cdr ps) lex (nth 1 r) (nth 2 r) (cons (list (car p) (nth 1 p) (car r)) acc))) (__xam_exp_ps (cdr ps) lex mid tot (cons p acc))))))\n" | _Th32],
+            _Th34 = ["(def __xam_has_res_l (stk) (if (null stk) nil (let ((x (car stk)) (rem (cdr stk))) (cond ((symbolp x) (if (equal (string-downcase (str x)) \"result\") t (__xam_has_res_l rem))) ((pairp x) (let ((hd (car x))) (if (and (symbolp hd) (or (equal (string-downcase (str hd)) \"quote\") (equal (string-downcase (str hd)) \"__xa_vec_lit\"))) (__xam_has_res_l rem) (__xam_has_res_l (cons (car x) (cons (cdr x) rem)))))) (t (__xam_has_res_l rem))))))\n" | _Th33],
+            _Th35 = ["(def __xam_tctor_p (x) (and (pairp x) (symbolp (car x)) (let ((hn (string-downcase (str (car x))))) (or (equal hn \"vec\") (equal hn \"list\") (equal hn \"values\") (equal hn \"fn\") (equal hn \"struct\")))))\n" | _Th34],
+            _Th36 = ["(def __xam_ret_ref_p (rt) (if (and (pairp rt) (fx= (__xam_len rt 0) 2) (pairp (nth 1 rt))) (let ((t0 (car rt)) (p0 (nth 1 rt))) (if (symbolp t0) (let ((ts (string-downcase (str t0)))) (cond ((or (equal ts \"values\") (equal ts \"fn\") (equal ts \"struct\")) nil) ((or (equal ts \"list\") (equal ts \"vec\")) (or (__xam_has_res_l (list p0)) (not (__xam_tctor_p p0)))) (t t))) t)) nil))\n" | _Th35],
+            _Th37 = ["(def __xam_exp_rest (rest lex mid tot) (cond ((and (pairp rest) (symbolp (car rest)) (equal (str (car rest)) \"->\") (pairp (cdr rest)) (pairp (cdr (cdr rest)))) (let* ((rt (nth 1 rest)) (aft (cdr (cdr rest))) (rt2 (if (__xam_ret_ref_p rt) (let ((r0 (__xam_ev (nth 1 rt) (map-put lex \"result\" t) 0 mid tot nil))) (list (list (car rt) (car r0)) (nth 1 r0) (nth 2 r0))) (list rt mid tot))) (rtv (car rt2)) (m1 (nth 1 rt2)) (t1 (nth 2 rt2))) (if (and (pairp aft) (__xam_cap_p (car aft)) (pairp (cdr aft))) (let ((r1 (__xam_ev_list (cdr aft) lex m1 t1 nil))) (list (cons (car rest) (cons rtv (cons (car aft) (car r1)))) (nth 1 r1) (nth 2 r1))) (let ((r1 (__xam_ev_list aft lex m1 t1 nil))) (list (cons (car rest) (cons rtv (car r1))) (nth 1 r1) (nth 2 r1)))))) ((and (pairp rest) (__xam_cap_p (car rest)) (pairp (cdr rest))) (let ((r1 (__xam_ev_list (cdr rest) lex mid tot nil))) (list (cons (car rest) (car r1)) (nth 1 r1) (nth 2 r1)))) (t (__xam_ev_list rest lex mid tot nil))))\n" | _Th36],
+            _Th38 = ["(def __xam_top_loop (todo mid tot acc) (if (null todo) (list (reverse acc) mid tot) (let ((f (car todo)) (rem (cdr todo))) (if (and (pairp f) (symbolp (car f))) (let ((hn (string-downcase (str (car f))))) (cond ((equal hn \"module\") (error \"Macro expansion cannot emit (module ...) declarations\")) ((equal hn \"defmacro\") (if (and (pairp (cdr f)) (symbolp (nth 1 f)) (__xam_is (string-downcase (str (nth 1 f))))) (__xam_top_loop rem mid tot acc) (if (and (__xam_has_mac f) (fx>= (__xam_len f 0) 4)) (let* ((lex (__xam_bind_ps (nth 2 f) (make-map))) (r (__xam_ev_list (cdr (cdr (cdr f))) lex mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (cons (cons (car f) (cons (nth 1 f) (cons (nth 2 f) (car r)))) acc))) (__xam_top_loop rem mid tot (cons f acc))))) ((__xam_is hn) (let* ((r (__xam_exp_top_mac f 0 mid tot)) (ef (car r)) (m1 (nth 1 r)) (t1 (nth 2 r))) (if (and (pairp ef) (symbolp (car ef)) (equal (string-downcase (str (car ef))) \"progn\") (fx>= (__xam_len ef 0) 1)) (__xam_top_loop (append (cdr ef) rem) m1 t1 acc) (__xam_top_loop (cons ef rem) m1 t1 acc)))) ((and (equal hn \"progn\") (fx>= (__xam_len f 0) 1)) (__xam_top_loop (append (cdr f) rem) mid tot acc)) ((or (equal hn \"struct\") (equal hn \"defstruct\") (equal hn \"data\") (equal hn \"export\") (equal hn \"__xa_struct_meta\") (equal hn \"__xa_data_meta\") (equal hn \"__xa_mod_priv_meta\")) (__xam_top_loop rem mid tot (cons f acc))) ((null (__xam_has_mac f)) (__xam_top_loop rem mid tot (cons f acc))) ((and (or (equal hn \"def\") (equal hn \"defun\") (equal hn \"def-\") (equal hn \"defun-local\")) (fx>= (__xam_len f 0) 4)) (let* ((ps (nth 2 f)) (lex (__xam_bind_ps ps (make-map))) (pr (__xam_exp_ps ps lex mid tot nil)) (rr (__xam_exp_rest (cdr (cdr (cdr f))) lex (nth 1 pr) (nth 2 pr)))) (__xam_top_loop rem (nth 1 rr) (nth 2 rr) (cons (cons (car f) (cons (nth 1 f) (cons (car pr) (car rr)))) acc)))) ((and (or (equal hn \"law\") (equal hn \"bidi-law\") (equal hn \"verify-theorem\")) (fx= (__xam_len f 0) 5)) (let* ((lex (__xam_bind_ps (nth 2 f) (make-map))) (r1 (__xam_ev (nth 3 f) lex 0 mid tot nil)) (r2 (__xam_ev (nth 4 f) lex 0 (nth 1 r1) (nth 2 r1) nil))) (__xam_top_loop rem (nth 1 r2) (nth 2 r2) (cons (list (car f) (nth 1 f) (nth 2 f) (car r1) (car r2)) acc)))) ((and (equal hn \"__xa_mod_top\") (fx= (__xam_len f 0) 3)) (let* ((own (nth 1 f)) (inn (nth 2 f)) (r (__xam_top_loop (list inn) mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (__xam_wrap_mtop_onto own (car r) acc)))) (t (let ((r (__xam_ev f (make-map) 0 mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (cons (car r) acc)))))) (if (null (__xam_has_mac f)) (__xam_top_loop rem mid tot (cons f acc)) (let ((r (__xam_ev f (make-map) 0 mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (cons (car r) acc))))))))\n" | _Th37],
+            _Th39 = ["(def __xam_expand_batch_l (pairs mid tot acc) (if (null pairs) (list (reverse acc) mid (car tot)) (let* ((p (car pairs)) (r (__xam_top_loop (list (cdr p)) mid tot nil))) (__xam_expand_batch_l (cdr pairs) (nth 1 r) (nth 2 r) (cons (cons (car p) (car r)) acc)))))\n" | _Th38],
+            ["(def __xam_expand_batch (pairs start-id start-tot seed-mgs) (__xam_expand_batch_l pairs start-id (cons start-tot (__xam_ids_put seed-mgs (__xam_mg_collect (list pairs) (make-map)))) nil))\n" | _Th39]
+        end
+    ).
 
 %% Build an AVL set of lowercase macro names ready to expand in the current wave.
 xa_umac_ready_set(Ready, Acc) ->
@@ -9378,7 +11026,12 @@ xa_umac_partition(Forms, Rset, Idx, Skel, Work) ->
         true -> [lists:reverse(Skel) | lists:reverse(Work)];
         false ->
             F = al_car(Forms),
-            case ((is_list(F) andalso F =/= []) andalso is_atom(al_car(F)) andalso (string:lowercase(al_str(al_car(F))) =:= "defmacro") andalso al_pairp(al_cdr(F)) andalso is_atom(al_nth(1, F)) andalso (not al_null(xa_avl_get(string:lowercase(al_str(al_nth(1, F))), Rset)))) of
+            case ((is_list(F) andalso F =/= []) andalso
+                is_atom(al_car(F)) andalso
+                (string:lowercase(al_str(al_car(F))) =:= "defmacro") andalso
+                al_pairp(al_cdr(F)) andalso
+                is_atom(al_nth(1, F)) andalso
+                (not al_null(xa_avl_get(string:lowercase(al_str(al_nth(1, F))), Rset)))) of
                 true -> xa_umac_partition(al_cdr(Forms), Rset, Idx, Skel, Work);
                 false -> case al_truthy(xa_umac_mentions_any([F], Rset)) of
                     true -> xa_umac_partition(al_cdr(Forms), Rset, (Idx + 1), [[slot | Idx] | Skel], [[Idx | F] | Work]);
@@ -9413,10 +11066,17 @@ xa_umac_splice_skel(Skel, Amap, Acc) ->
                 true -> xa_umac_splice_skel(al_cdr(Skel), Amap, [al_cdr(It) | Acc]);
                 false ->
                     Hit = xa_avl_get(al_str(al_cdr(It)), Amap),
-                    xa_umac_splice_skel(al_cdr(Skel), Amap, xa_rev_prepend(case (Hit =:= nil orelse Hit =:= []) of
-    true -> nil;
-    false -> al_cdr(Hit)
-end, Acc))
+                    xa_umac_splice_skel(
+                        al_cdr(Skel),
+                        Amap,
+                        xa_rev_prepend(
+                            case (Hit =:= nil orelse Hit =:= []) of
+                                true -> nil;
+                                false -> al_cdr(Hit)
+                            end,
+                            Acc
+                        )
+                    )
             end
     end.
 
@@ -9472,14 +11132,29 @@ xa_umac_count_sites(Stk, Rset, N, P) ->
                 true -> xa_umac_count_sites(Rem, Rset, N, P);
                 false ->
                     Hd = al_car(X),
-                    case (is_atom(Hd) andalso ((string:lowercase(al_str(Hd)) =:= "quote") orelse (string:lowercase(al_str(Hd)) =:= "__xa_vec_lit"))) of
+                    case (is_atom(Hd) andalso
+                        ((string:lowercase(al_str(Hd)) =:= "quote") orelse
+                            (string:lowercase(al_str(Hd)) =:= "__xa_vec_lit"))) of
                         true -> xa_umac_count_sites(Rem, Rset, N, (P + 1));
-                        false -> case (is_atom(Hd) andalso (string:lowercase(al_str(Hd)) =:= "quasiquote") andalso al_pairp(al_cdr(X)) andalso al_null(al_cdr(al_cdr(X)))) of
-                            true -> xa_umac_count_sites(xa_umac_unq_forms(xa_umac_push_qq_unq([[al_nth(1, X) | 0]], nil, nil), Rem), Rset, N, (P + 1));
-                            false -> xa_umac_count_sites(xa_mod_push_any(X, Rem), Rset, case (is_atom(Hd) andalso (not al_null(xa_avl_get(string:lowercase(al_str(Hd)), Rset)))) of
-    true -> (N + 1);
-    false -> N
-end, (P + 1))
+                        false -> case (is_atom(Hd) andalso
+                            (string:lowercase(al_str(Hd)) =:= "quasiquote") andalso
+                            al_pairp(al_cdr(X)) andalso
+                            al_null(al_cdr(al_cdr(X)))) of
+                            true -> xa_umac_count_sites(
+                                xa_umac_unq_forms(xa_umac_push_qq_unq([[al_nth(1, X) | 0]], nil, nil), Rem),
+                                Rset,
+                                N,
+                                (P + 1)
+                            );
+                            false -> xa_umac_count_sites(
+                                xa_mod_push_any(X, Rem),
+                                Rset,
+                                case (is_atom(Hd) andalso (not al_null(xa_avl_get(string:lowercase(al_str(Hd)), Rset)))) of
+                                    true -> (N + 1);
+                                    false -> N
+                                end,
+                                (P + 1)
+                            )
                         end
                     end
             end
@@ -9519,9 +11194,19 @@ xa_umac_exec_batches(Bundle, Work, CurId, CurTot, Amap, FirstP, Bsize, Left, Rse
             end,
             Res = case (Cap =< 0) of
                 true -> al_vec([err, "Macro expansion step budget exceeded", 0, 0]);
-                false -> xa_jit_sandbox_stats(Bundle, "__xam_expand_batch", [Chunk, CurId, CurTot, SeedMgs], "none", 67108864, Cap)
+                false ->
+                    xa_jit_sandbox_stats(
+                        Bundle,
+                        "__xam_expand_batch",
+                        [Chunk, CurId, CurTot, SeedMgs],
+                        "none",
+                        67108864,
+                        Cap
+                    )
             end,
-            Used = case ((is_tuple(Res) andalso element(1, Res) =:= al_vec) andalso (al_len(Res) > 2) andalso is_number(al_at(Res, 2))) of
+            Used = case ((is_tuple(Res) andalso element(1, Res) =:= al_vec) andalso
+                (al_len(Res) > 2) andalso
+                is_number(al_at(Res, 2))) of
                 true -> al_at(Res, 2);
                 false -> 0
             end,
@@ -9538,7 +11223,19 @@ xa_umac_exec_batches(Bundle, Work, CurId, CurTot, Amap, FirstP, Bsize, Left, Rse
                     end,
                     Clen = xa_list_len(Chunk),
                     case ((Clen > 1) andalso al_truthy(xa_umac_is_oom_err_p(Emsg))) of
-                        true -> xa_umac_exec_batches(Bundle, Work, CurId, CurTot, Amap, FirstP, al_div(Clen, 2), Left2, Rset, SeedMgs);
+                        true ->
+                            xa_umac_exec_batches(
+                                Bundle,
+                                Work,
+                                CurId,
+                                CurTot,
+                                Amap,
+                                FirstP,
+                                al_div(Clen, 2),
+                                Left2,
+                                Rset,
+                                SeedMgs
+                            );
                         false -> [nil | Emsg]
                     end;
                 false ->
@@ -9562,10 +11259,15 @@ xa_umac_chk_no_xam_defs(Forms) ->
         true -> true;
         false ->
             F = al_car(Forms),
-            case ((is_list(F) andalso F =/= []) andalso is_atom(al_car(F)) andalso al_pairp(al_cdr(F)) andalso is_atom(al_nth(1, F)) andalso al_truthy(begin
-    Hn = string:lowercase(al_str(al_car(F))),
-    ((Hn =:= "def") orelse (Hn =:= "defun") orelse (Hn =:= "def-") orelse (Hn =:= "defun-local"))
-end) andalso al_truthy(xa_umac_xam_pfx_p(al_str(al_nth(1, F))))) of
+            case ((is_list(F) andalso F =/= []) andalso
+                is_atom(al_car(F)) andalso
+                al_pairp(al_cdr(F)) andalso
+                is_atom(al_nth(1, F)) andalso
+                al_truthy(begin
+                    Hn = string:lowercase(al_str(al_car(F))),
+                    ((Hn =:= "def") orelse (Hn =:= "defun") orelse (Hn =:= "def-") orelse (Hn =:= "defun-local"))
+                end) andalso
+                al_truthy(xa_umac_xam_pfx_p(al_str(al_nth(1, F))))) of
                 true -> error(("Forbidden internal macro symbol in user code: " ++ al_str(al_nth(1, F))));
                 false -> xa_umac_chk_no_xam_defs(al_cdr(Forms))
             end
@@ -9601,8 +11303,14 @@ xa_umac_top_macro_names(Forms, Acc) ->
         true -> Acc;
         false ->
             F = al_car(Forms),
-            case (al_truthy(xa_umac_form_is_defmacro_p(F)) andalso al_pairp(al_cdr(F)) andalso is_atom(al_nth(1, F))) of
-                true -> xa_umac_top_macro_names(al_cdr(Forms), xa_avl_put(string:lowercase(al_str(al_nth(1, F))), true, Acc));
+            case (al_truthy(xa_umac_form_is_defmacro_p(F)) andalso
+                al_pairp(al_cdr(F)) andalso
+                is_atom(al_nth(1, F))) of
+                true ->
+                    xa_umac_top_macro_names(
+                        al_cdr(Forms),
+                        xa_avl_put(string:lowercase(al_str(al_nth(1, F))), true, Acc)
+                    );
                 false -> xa_umac_top_macro_names(al_cdr(Forms), Acc)
             end
     end.
@@ -9613,11 +11321,15 @@ xa_umac_chk_fn_macro_clash(Forms, Mset) ->
         true -> true;
         false ->
             F = al_car(Forms),
-            case ((is_list(F) andalso F =/= []) andalso is_atom(al_car(F)) andalso al_pairp(al_cdr(F)) andalso is_atom(al_nth(1, F))) of
+            case ((is_list(F) andalso F =/= []) andalso
+                is_atom(al_car(F)) andalso
+                al_pairp(al_cdr(F)) andalso
+                is_atom(al_nth(1, F))) of
                 true ->
                     Hn = string:lowercase(al_str(al_car(F))),
                     Nm = string:lowercase(al_str(al_nth(1, F))),
-                    case (((Hn =:= "def") orelse (Hn =:= "defun") orelse (Hn =:= "def-") orelse (Hn =:= "defun-local")) andalso (not al_null(xa_avl_get(Nm, Mset)))) of
+                    case (((Hn =:= "def") orelse (Hn =:= "defun") orelse (Hn =:= "def-") orelse (Hn =:= "defun-local")) andalso
+                        (not al_null(xa_avl_get(Nm, Mset)))) of
                         true -> error(("Name defined as both a function and a macro: " ++ Nm));
                         false -> xa_umac_chk_fn_macro_clash(al_cdr(Forms), Mset)
                     end;
@@ -9628,7 +11340,12 @@ xa_umac_chk_fn_macro_clash(Forms, Mset) ->
 %% Prune compile-time-only private macro helpers (`def-` / `defun-local`) that were
 %% pulled into a macro expansion wave and are unreferenced by surviving runtime code.
 xa_umac_priv_def_name(F) ->
-    case ((is_list(F) andalso F =/= []) andalso is_atom(al_car(F)) andalso al_pairp(al_cdr(F)) andalso is_atom(al_nth(1, F)) andalso al_pairp(al_cdr(al_cdr(F))) andalso al_pairp(al_cdr(al_cdr(al_cdr(F))))) of
+    case ((is_list(F) andalso F =/= []) andalso
+        is_atom(al_car(F)) andalso
+        al_pairp(al_cdr(F)) andalso
+        is_atom(al_nth(1, F)) andalso
+        al_pairp(al_cdr(al_cdr(F))) andalso
+        al_pairp(al_cdr(al_cdr(al_cdr(F))))) of
         true ->
             Hd = string:lowercase(al_str(al_car(F))),
             case ((Hd =:= "def-") orelse (Hd =:= "defun-local")) of
@@ -9640,7 +11357,10 @@ xa_umac_priv_def_name(F) ->
 
 %% Extract the lowercase defined name from any top-level `def`/`defun`/`def-`/`defun-local` form.
 xa_umac_any_def_name(F) ->
-    case ((is_list(F) andalso F =/= []) andalso is_atom(al_car(F)) andalso al_pairp(al_cdr(F)) andalso is_atom(al_nth(1, F))) of
+    case ((is_list(F) andalso F =/= []) andalso
+        is_atom(al_car(F)) andalso
+        al_pairp(al_cdr(F)) andalso
+        is_atom(al_nth(1, F))) of
         true ->
             Hd = string:lowercase(al_str(al_car(F))),
             case ((Hd =:= "def") orelse (Hd =:= "defun") orelse (Hd =:= "def-") orelse (Hd =:= "defun-local")) of
@@ -9669,10 +11389,17 @@ xa_umac_record_priv_helpers(Helpers, Hset) ->
                 true -> xa_umac_record_priv_helpers(al_cdr(Helpers), Hset);
                 false ->
                     Orig = xa_umac_mh_orig_name(Nm),
-                    xa_umac_record_priv_helpers(al_cdr(Helpers), xa_avl_put(Nm, true, case (Orig =:= nil orelse Orig =:= []) of
-    true -> Hset;
-    false -> xa_avl_put(Orig, true, Hset)
-end))
+                    xa_umac_record_priv_helpers(
+                        al_cdr(Helpers),
+                        xa_avl_put(
+                            Nm,
+                            true,
+                            case (Orig =:= nil orelse Orig =:= []) of
+                                true -> Hset;
+                                false -> xa_avl_put(Orig, true, Hset)
+                            end
+                        )
+                    )
             end
     end.
 
@@ -9690,12 +11417,25 @@ xa_umac_params_have_ref_p(Ps) ->
 
 %% Check whether a function carries refinement types or `requires`/`ensures`/`decreases` contracts (disqualifying silent pruning).
 xa_umac_def_has_spec_p(F) ->
-    case (al_null((is_list(F) andalso F =/= [])) orelse al_null(al_pairp(al_cdr(F))) orelse al_null(al_pairp(al_cdr(al_cdr(F)))) orelse al_null(al_pairp(al_cdr(al_cdr(al_cdr(F)))))) of
+    case (al_null((is_list(F) andalso F =/= [])) orelse
+        al_null(al_pairp(al_cdr(F))) orelse
+        al_null(al_pairp(al_cdr(al_cdr(F)))) orelse
+        al_null(al_pairp(al_cdr(al_cdr(al_cdr(F)))))) of
         true -> nil;
         false ->
             Sig = xa_split_defun_sig(al_cdr(al_cdr(al_cdr(F)))),
             Cs = xa_split_defun_contracts(al_nth(4, Sig), nil, nil, nil),
-            case xa_umac_params_have_ref_p(al_nth(2, F)) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> case case al_truthy(al_car(Sig)) of true -> xa_umac_ret_ref_p(al_nth(1, Sig)); false -> nil end of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> ((not al_null(al_nth(0, Cs))) orelse (not al_null(al_nth(1, Cs))) orelse (not al_null(al_nth(2, Cs)))) end end
+            case xa_umac_params_have_ref_p(al_nth(2, F)) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case case al_truthy(al_car(Sig)) of true -> xa_umac_ret_ref_p(al_nth(1, Sig)); false -> nil end of
+                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        _ ->
+                            ((not al_null(al_nth(0, Cs))) orelse
+                                (not al_null(al_nth(1, Cs))) orelse
+                                (not al_null(al_nth(2, Cs))))
+                    end
+            end
     end.
 
 %% Index uniquely defined, spec-free private macro helpers as pruning candidates while marking duplicates unprunable.
@@ -9709,7 +11449,10 @@ xa_umac_index_prune_cands(Forms, Hset, Cmap, Dups) ->
                 true -> xa_umac_index_prune_cands(al_cdr(Forms), Hset, Cmap, Dups);
                 false ->
                     Pnm = xa_umac_priv_def_name(F),
-                    case ((Pnm =:= nil orelse Pnm =:= []) orelse al_truthy(xa_umac_def_has_spec_p(F)) orelse (not al_null(xa_avl_get(Anm, Cmap))) orelse (not al_null(xa_avl_get(Anm, Dups)))) of
+                    case ((Pnm =:= nil orelse Pnm =:= []) orelse
+                        al_truthy(xa_umac_def_has_spec_p(F)) orelse
+                        (not al_null(xa_avl_get(Anm, Cmap))) orelse
+                        (not al_null(xa_avl_get(Anm, Dups)))) of
                         true -> xa_umac_index_prune_cands(al_cdr(Forms), Hset, Cmap, xa_avl_put(Anm, true, Dups));
                         false -> xa_umac_index_prune_cands(al_cdr(Forms), Hset, xa_avl_put(Pnm, F, Cmap), Dups)
                     end
@@ -9719,7 +11462,9 @@ xa_umac_index_prune_cands(Forms, Hset, Cmap, Dups) ->
 %% Check whether a top-level form is a non-duplicate prunable private macro helper.
 xa_umac_is_prunable_cand_p(F, Cmap, Dups) ->
     Nm = xa_umac_priv_def_name(F),
-    ((not (Nm =:= nil orelse Nm =:= [])) andalso (not al_null(xa_avl_get(Nm, Cmap))) andalso al_null(xa_avl_get(Nm, Dups))).
+    ((not (Nm =:= nil orelse Nm =:= [])) andalso
+        (not al_null(xa_avl_get(Nm, Cmap))) andalso
+        al_null(xa_avl_get(Nm, Dups))).
 
 %% Collect only symbols present in `cmap` from an AST worklist without allocating a full-program symbol list.
 xa_umac_all_syms_in_loop(Stk, Cmap, Out) ->
@@ -9764,10 +11509,17 @@ xa_umac_live_priv_loop(Todo, Cmap, Dups, Live) ->
             Nm = al_car(Todo),
             Rem = al_cdr(Todo),
             Hit = xa_avl_get(Nm, Cmap),
-            case ((not (Hit =:= nil orelse Hit =:= [])) andalso al_null(xa_avl_get(Nm, Dups)) andalso al_null(xa_avl_get(Nm, Live))) of
+            case ((not (Hit =:= nil orelse Hit =:= [])) andalso
+                al_null(xa_avl_get(Nm, Dups)) andalso
+                al_null(xa_avl_get(Nm, Live))) of
                 true ->
                     F = al_cdr(Hit),
-                    xa_umac_live_priv_loop(xa_umac_all_syms_loop([al_cdr(al_cdr(F))], Rem), Cmap, Dups, xa_avl_put(Nm, true, Live));
+                    xa_umac_live_priv_loop(
+                        xa_umac_all_syms_loop([al_cdr(al_cdr(F))], Rem),
+                        Cmap,
+                        Dups,
+                        xa_avl_put(Nm, true, Live)
+                    );
                 false -> xa_umac_live_priv_loop(Rem, Cmap, Dups, Live)
             end
     end.
@@ -9778,7 +11530,8 @@ xa_umac_filter_live_privs(Forms, Cmap, Dups, Live, Acc) ->
         true -> lists:reverse(Acc);
         false ->
             F = al_car(Forms),
-            case (al_truthy(xa_umac_is_prunable_cand_p(F, Cmap, Dups)) andalso al_null(xa_avl_get(xa_umac_priv_def_name(F), Live))) of
+            case (al_truthy(xa_umac_is_prunable_cand_p(F, Cmap, Dups)) andalso
+                al_null(xa_avl_get(xa_umac_priv_def_name(F), Live))) of
                 true -> xa_umac_filter_live_privs(al_cdr(Forms), Cmap, Dups, Live, Acc);
                 false -> xa_umac_filter_live_privs(al_cdr(Forms), Cmap, Dups, Live, [F | Acc])
             end
@@ -9941,10 +11694,30 @@ xa_umac_run_pass_try(Forms, StartId, PassNum, Left) ->
 %% macro-time helper copies (`<mod>/__xa_mh_<name>`, see xa-mod-rw-def-copy) only serve the macro program: drop them
 %% from the expanded program so the run-time code is exactly the module's own definitions
 xa_mh_copy_form_p(F) ->
-    case (is_list(F) andalso F =/= []) of true -> case is_atom(al_car(F)) of true -> case al_pairp(al_cdr(F)) of true -> case is_atom(al_nth(1, F)) of true -> case al_truthy(begin
-    Hn = string:lowercase(al_str(al_car(F))),
-    ((Hn =:= "def") orelse (Hn =:= "defun") orelse (Hn =:= "def-") orelse (Hn =:= "defun-local"))
-end) of true -> (string_find(string:lowercase(al_str(al_nth(1, F))), "/__xa_mh_", 0) >= 0); false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end.
+    case (is_list(F) andalso F =/= []) of
+        true ->
+            case is_atom(al_car(F)) of
+                true ->
+                    case al_pairp(al_cdr(F)) of
+                        true ->
+                            case is_atom(al_nth(1, F)) of
+                                true ->
+                                    case al_truthy(begin
+                                        Hn = string:lowercase(al_str(al_car(F))),
+                                        ((Hn =:= "def") orelse (Hn =:= "defun") orelse (Hn =:= "def-") orelse (Hn =:= "defun-local"))
+                                    end) of
+                                        true ->
+                                            (string_find(string:lowercase(al_str(al_nth(1, F))), "/__xa_mh_", 0) >= 0);
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
 
 %% Filter out `<mod>/__xa_mh_*` macro-time helper copies from an expanded form list.
 xa_mh_strip_loop(Forms, Acc) ->
@@ -10110,7 +11883,15 @@ xa_fmt_src_is_veclit_p(V) ->
         true -> nil;
         false ->
             Hd = al_car(V),
-            case is_atom(Hd) of true -> case (al_str(Hd) =:= "__xa_vec_lit") of true -> xa_std_proper_list_p(al_cdr(V)); false -> nil end; false -> nil end
+            case is_atom(Hd) of
+                true ->
+                    case (al_str(Hd) =:= "__xa_vec_lit") of
+                        true ->
+                            xa_std_proper_list_p(al_cdr(V));
+                        false -> nil
+                    end;
+                false -> nil
+            end
     end.
 
 %% Push reversed list elements separated by spaces onto the iterative S-expression source-printer worklist.
@@ -10274,7 +12055,12 @@ xa_xao_add_mod_exps(Mname, Syms, Acc) ->
         false ->
             S = al_car(Syms),
             case is_atom(S) of
-                true -> xa_xao_add_mod_exps(Mname, al_cdr(Syms), xa_avl_put((Mname ++ ("/" ++ string:lowercase(al_str(S)))), true, Acc));
+                true ->
+                    xa_xao_add_mod_exps(
+                        Mname,
+                        al_cdr(Syms),
+                        xa_avl_put((Mname ++ ("/" ++ string:lowercase(al_str(S)))), true, Acc)
+                    );
                 false -> xa_xao_add_mod_exps(Mname, al_cdr(Syms), Acc)
             end
     end.
@@ -10285,7 +12071,9 @@ xa_xao_scan_mod_exps(Mname, Body, Acc) ->
         true -> Acc;
         false ->
             F = al_car(Body),
-            case ((is_list(F) andalso F =/= []) andalso is_atom(al_car(F)) andalso (string:lowercase(al_str(al_car(F))) =:= "export")) of
+            case ((is_list(F) andalso F =/= []) andalso
+                is_atom(al_car(F)) andalso
+                (string:lowercase(al_str(al_car(F))) =:= "export")) of
                 true -> xa_xao_scan_mod_exps(Mname, al_cdr(Body), xa_xao_add_mod_exps(Mname, al_cdr(F), Acc));
                 false -> xa_xao_scan_mod_exps(Mname, al_cdr(Body), Acc)
             end
@@ -10297,8 +12085,16 @@ xa_xao_unit_mod_exports(Forms, Acc) ->
         true -> Acc;
         false ->
             F = al_car(Forms),
-            case ((is_list(F) andalso F =/= []) andalso is_atom(al_car(F)) andalso (string:lowercase(al_str(al_car(F))) =:= "module") andalso al_pairp(al_cdr(F)) andalso is_atom(al_nth(1, F))) of
-                true -> xa_xao_unit_mod_exports(al_cdr(Forms), xa_xao_scan_mod_exps(string:lowercase(al_str(al_nth(1, F))), al_cdr(al_cdr(F)), Acc));
+            case ((is_list(F) andalso F =/= []) andalso
+                is_atom(al_car(F)) andalso
+                (string:lowercase(al_str(al_car(F))) =:= "module") andalso
+                al_pairp(al_cdr(F)) andalso
+                is_atom(al_nth(1, F))) of
+                true ->
+                    xa_xao_unit_mod_exports(
+                        al_cdr(Forms),
+                        xa_xao_scan_mod_exps(string:lowercase(al_str(al_nth(1, F))), al_cdr(al_cdr(F)), Acc)
+                    );
                 false -> xa_xao_unit_mod_exports(al_cdr(Forms), Acc)
             end
     end.
@@ -10309,7 +12105,11 @@ xa_xao_collect_priv_rmap(Forms, Uid, Rmap) ->
         true -> Rmap;
         false ->
             F = al_car(Forms),
-            case ((is_list(F) andalso F =/= []) andalso al_truthy(xa_proper_list_p(F)) andalso is_atom(al_car(F)) andalso (xa_list_len(F) >= 4) andalso is_atom(al_nth(1, F))) of
+            case ((is_list(F) andalso F =/= []) andalso
+                al_truthy(xa_proper_list_p(F)) andalso
+                is_atom(al_car(F)) andalso
+                (xa_list_len(F) >= 4) andalso
+                is_atom(al_nth(1, F))) of
                 true ->
                     Hn = string:lowercase(al_str(al_car(F))),
                     case ((Hn =:= "def-") orelse (Hn =:= "defun-local")) of
@@ -10345,12 +12145,19 @@ xa_xao_arw_qq(Form, Depth, Rmap, Lex, Kstk) ->
         false ->
             Hd = al_car(Form),
             Tl = al_cdr(Form),
-            case (is_atom(Hd) andalso ((string:lowercase(al_str(Hd)) =:= "unquote") orelse (string:lowercase(al_str(Hd)) =:= "unquote-splicing")) andalso (is_list(Tl) andalso Tl =/= []) andalso al_null(al_cdr(Tl))) of
+            case (is_atom(Hd) andalso
+                ((string:lowercase(al_str(Hd)) =:= "unquote") orelse
+                    (string:lowercase(al_str(Hd)) =:= "unquote-splicing")) andalso
+                (is_list(Tl) andalso Tl =/= []) andalso
+                al_null(al_cdr(Tl))) of
                 true -> case (Depth =:= 0) of
                     true -> xa_xao_arw_ev(al_car(Tl), Rmap, Lex, [[5, Hd] | Kstk]);
                     false -> xa_xao_arw_qq(al_car(Tl), (Depth - 1), Rmap, Lex, [[5, Hd] | Kstk])
                 end;
-                false -> case (is_atom(Hd) andalso (string:lowercase(al_str(Hd)) =:= "quasiquote") andalso (is_list(Tl) andalso Tl =/= []) andalso al_null(al_cdr(Tl))) of
+                false -> case (is_atom(Hd) andalso
+                    (string:lowercase(al_str(Hd)) =:= "quasiquote") andalso
+                    (is_list(Tl) andalso Tl =/= []) andalso
+                    al_null(al_cdr(Tl))) of
                     true -> xa_xao_arw_qq(al_car(Tl), (Depth + 1), Rmap, Lex, [[5, Hd] | Kstk]);
                     false -> xa_xao_arw_qq(Hd, Depth, Rmap, Lex, [[3, Tl, Depth, Rmap, Lex] | Kstk])
                 end
@@ -10367,12 +12174,39 @@ xa_xao_arw_let_step(Hd, Nd, Td, Body, Blex, IsSt, Olex, Rmap, Kstk) ->
                 true -> Blex;
                 false -> Olex
             end,
-            case ((is_list(B0) andalso B0 =/= []) andalso al_pairp(al_cdr(B0)) andalso al_null(al_cdr(al_cdr(B0)))) of
-                true -> xa_xao_arw_ev(al_nth(1, B0), Rmap, Nlex, [[2, Hd, Nd, al_cdr(Td), Body, al_car(B0), xa_umac_bind_one_avl(al_car(B0), Blex), IsSt, Olex, Rmap] | Kstk]);
+            case ((is_list(B0) andalso B0 =/= []) andalso
+                al_pairp(al_cdr(B0)) andalso
+                al_null(al_cdr(al_cdr(B0)))) of
+                true -> xa_xao_arw_ev(
+                    al_nth(1, B0),
+                    Rmap,
+                    Nlex,
+                    [[2, Hd, Nd, al_cdr(Td), Body, al_car(B0), xa_umac_bind_one_avl(al_car(B0), Blex), IsSt, Olex, Rmap] | Kstk]
+                );
                 false -> case ((is_list(B0) andalso B0 =/= []) andalso al_null(al_cdr(B0))) of
-                    true -> xa_xao_arw_let_step(Hd, [B0 | Nd], al_cdr(Td), Body, xa_umac_bind_one_avl(al_car(B0), Blex), IsSt, Olex, Rmap, Kstk);
+                    true -> xa_xao_arw_let_step(
+                        Hd,
+                        [B0 | Nd],
+                        al_cdr(Td),
+                        Body,
+                        xa_umac_bind_one_avl(al_car(B0), Blex),
+                        IsSt,
+                        Olex,
+                        Rmap,
+                        Kstk
+                    );
                     false -> case is_atom(B0) of
-                        true -> xa_xao_arw_let_step(Hd, [B0 | Nd], al_cdr(Td), Body, xa_umac_bind_one_avl(B0, Blex), IsSt, Olex, Rmap, Kstk);
+                        true -> xa_xao_arw_let_step(
+                            Hd,
+                            [B0 | Nd],
+                            al_cdr(Td),
+                            Body,
+                            xa_umac_bind_one_avl(B0, Blex),
+                            IsSt,
+                            Olex,
+                            Rmap,
+                            Kstk
+                        );
                         false -> xa_xao_arw_list(Body, Rmap, Blex, [[1, [Hd, xa_append_fast(lists:reverse(Nd), Td)]] | Kstk])
                     end
                 end
@@ -10398,8 +12232,18 @@ xa_xao_arw_match_cl(Cl, Done, Rest, Isrecv, Rmap, Lex, Kstk) ->
         false ->
             Pat = al_car(Cl),
             Crem = al_cdr(Cl),
-            case (al_truthy(Isrecv) andalso (is_list(Pat) andalso Pat =/= []) andalso is_atom(al_car(Pat)) andalso (string:lowercase(al_str(al_car(Pat))) =:= ":after") andalso al_pairp(al_cdr(Pat))) of
-                true -> xa_xao_arw_ev(al_nth(1, Pat), Rmap, Lex, [[9, Done, Rest, al_car(Pat), Crem, Isrecv, Rmap, Lex] | Kstk]);
+            case (al_truthy(Isrecv) andalso
+                (is_list(Pat) andalso Pat =/= []) andalso
+                is_atom(al_car(Pat)) andalso
+                (string:lowercase(al_str(al_car(Pat))) =:= ":after") andalso
+                al_pairp(al_cdr(Pat))) of
+                true ->
+                    xa_xao_arw_ev(
+                        al_nth(1, Pat),
+                        Rmap,
+                        Lex,
+                        [[9, Done, Rest, al_car(Pat), Crem, Isrecv, Rmap, Lex] | Kstk]
+                    );
                 false ->
                     Nlex = xa_umac_pat_lex_avl([Pat], Lex),
                     xa_xao_arw_list(Crem, Rmap, Nlex, [[7, Done, Rest, Pat, Isrecv, Rmap, Lex] | Kstk])
@@ -10413,10 +12257,13 @@ xa_xao_arw_ev(Expr, Rmap, Lex, Kstk) ->
         case al_null(xa_avl_get(Sn, Lex)) of
             true ->
                 Hit = xa_avl_get(Sn, Rmap),
-                xa_xao_arw_co(case (Hit =:= nil orelse Hit =:= []) of
-    true -> Expr;
-    false -> al_cdr(Hit)
-end, Kstk);
+                xa_xao_arw_co(
+                    case (Hit =:= nil orelse Hit =:= []) of
+                        true -> Expr;
+                        false -> al_cdr(Hit)
+                    end,
+                    Kstk
+                );
             false -> xa_xao_arw_co(Expr, Kstk)
         end;
         false -> case al_null((is_list(Expr) andalso Expr =/= [])) of
@@ -10428,16 +12275,26 @@ end, Kstk);
                 Hn = string:lowercase(al_str(al_car(Expr))),
                 case ((Hn =:= "quote") orelse (Hn =:= "__xa_vec_lit")) of
                     true -> xa_xao_arw_co(Expr, Kstk);
-                    false -> case ((Hn =:= "quasiquote") andalso (is_list(Args) andalso Args =/= []) andalso al_null(al_cdr(Args))) of
+                    false -> case ((Hn =:= "quasiquote") andalso
+                        (is_list(Args) andalso Args =/= []) andalso
+                        al_null(al_cdr(Args))) of
                         true -> xa_xao_arw_qq(al_car(Args), 0, Rmap, Lex, [[5, Hd] | Kstk]);
-                        false -> case (((Hn =:= "let") orelse (Hn =:= "par-let") orelse (Hn =:= "let*")) andalso (is_list(Args) andalso Args =/= [])) of
+                        false -> case (((Hn =:= "let") orelse (Hn =:= "par-let") orelse (Hn =:= "let*")) andalso
+                            (is_list(Args) andalso Args =/= [])) of
                             true -> case al_pairp(al_car(Args)) of
                                 true -> xa_xao_arw_let_step(Hd, nil, al_car(Args), al_cdr(Args), Lex, (Hn =:= "let*"), Lex, Rmap, Kstk);
                                 false -> xa_xao_arw_list(al_cdr(Args), Rmap, Lex, [[1, [Hd, al_car(Args)]] | Kstk])
                             end;
-                            false -> case (((Hn =:= "bind") orelse (Hn =:= "mv-let")) andalso (is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
+                            false -> case (((Hn =:= "bind") orelse (Hn =:= "mv-let")) andalso
+                                (is_list(Args) andalso Args =/= []) andalso
+                                al_pairp(al_cdr(Args))) of
                                 true -> Nlex = xa_umac_bind_ps_avl(al_car(Args), Lex),
-                                xa_xao_arw_ev(al_nth(1, Args), Rmap, Lex, [[10, Hd, al_car(Args), al_cdr(al_cdr(Args)), Rmap, Nlex] | Kstk]);
+                                xa_xao_arw_ev(
+                                    al_nth(1, Args),
+                                    Rmap,
+                                    Lex,
+                                    [[10, Hd, al_car(Args), al_cdr(al_cdr(Args)), Rmap, Nlex] | Kstk]
+                                );
                                 false -> case ((Hn =:= "lambda") andalso (is_list(Args) andalso Args =/= [])) of
                                     true -> Nlex_1 = xa_umac_bind_ps_avl(al_car(Args), Lex),
                                     xa_xao_arw_list(al_cdr(Args), Rmap, Nlex_1, [[1, [Hd, al_car(Args)]] | Kstk]);
@@ -10485,14 +12342,29 @@ xa_xao_arw_co(Val, Kstk) ->
                 case (Td =:= nil orelse Td =:= []) of
                     true -> xa_xao_arw_co(lists:reverse(Nd), Rem);
                     false -> case (is_list(Td) andalso Td =/= []) of
-                        true -> xa_xao_arw_ev(al_car(Td), al_nth(3, Fr), al_nth(4, Fr), [[0, Nd, al_cdr(Td), al_nth(3, Fr), al_nth(4, Fr)] | Rem]);
+                        true -> xa_xao_arw_ev(
+                            al_car(Td),
+                            al_nth(3, Fr),
+                            al_nth(4, Fr),
+                            [[0, Nd, al_cdr(Td), al_nth(3, Fr), al_nth(4, Fr)] | Rem]
+                        );
                         false -> xa_xao_arw_ev(Td, al_nth(3, Fr), al_nth(4, Fr), [[13, lists:reverse(Nd)] | Rem])
                     end
                 end;
                 false -> case (K =:= 1) of
                     true -> xa_xao_arw_co(xa_append_fast(al_nth(1, Fr), Val), Rem);
                     false -> case (K =:= 2) of
-                        true -> xa_xao_arw_let_step(al_nth(1, Fr), [[al_nth(5, Fr), Val] | al_nth(2, Fr)], al_nth(3, Fr), al_nth(4, Fr), al_nth(6, Fr), al_nth(7, Fr), al_nth(8, Fr), al_nth(9, Fr), Rem);
+                        true -> xa_xao_arw_let_step(
+                            al_nth(1, Fr),
+                            [[al_nth(5, Fr), Val] | al_nth(2, Fr)],
+                            al_nth(3, Fr),
+                            al_nth(4, Fr),
+                            al_nth(6, Fr),
+                            al_nth(7, Fr),
+                            al_nth(8, Fr),
+                            al_nth(9, Fr),
+                            Rem
+                        );
                         false -> case (K =:= 3) of
                             true -> xa_xao_arw_qq(al_nth(1, Fr), al_nth(2, Fr), al_nth(3, Fr), al_nth(4, Fr), [[4, Val] | Rem]);
                             false -> case (K =:= 4) of
@@ -10507,7 +12379,13 @@ xa_xao_arw_co(Val, Kstk) ->
                                             false ->
                                                 Cl = al_car(Td_1),
                                                 case (is_list(Cl) andalso Cl =/= []) of
-                                                    true -> xa_xao_arw_list(al_cdr(Cl), al_nth(4, Fr), al_nth(5, Fr), [[6, Nd_1, al_cdr(Td_1), al_car(Cl), al_nth(4, Fr), al_nth(5, Fr)] | Rem]);
+                                                    true ->
+                                                        xa_xao_arw_list(
+                                                            al_cdr(Cl),
+                                                            al_nth(4, Fr),
+                                                            al_nth(5, Fr),
+                                                            [[6, Nd_1, al_cdr(Td_1), al_car(Cl), al_nth(4, Fr), al_nth(5, Fr)] | Rem]
+                                                        );
                                                     false -> xa_xao_arw_co(xa_append_fast(lists:reverse(Nd_1), Td_1), Rem)
                                                 end
                                         end;
@@ -10516,25 +12394,62 @@ xa_xao_arw_co(Val, Kstk) ->
                                             Td_2 = al_nth(2, Fr),
                                             case al_null((is_list(Td_2) andalso Td_2 =/= [])) of
                                                 true -> xa_xao_arw_co(lists:reverse(Nd_2), Rem);
-                                                false -> xa_xao_arw_match_cl(al_car(Td_2), Nd_2, al_cdr(Td_2), al_nth(4, Fr), al_nth(5, Fr), al_nth(6, Fr), Rem)
+                                                false ->
+                                                    xa_xao_arw_match_cl(
+                                                        al_car(Td_2),
+                                                        Nd_2,
+                                                        al_cdr(Td_2),
+                                                        al_nth(4, Fr),
+                                                        al_nth(5, Fr),
+                                                        al_nth(6, Fr),
+                                                        Rem
+                                                    )
                                             end;
                                             false -> case (K =:= 8) of
                                                 true -> Nd_3 = [Val | al_nth(1, Fr)],
                                                 Td_3 = al_nth(2, Fr),
                                                 case al_null((is_list(Td_3) andalso Td_3 =/= [])) of
                                                     true -> xa_xao_arw_co(lists:reverse(Nd_3), Rem);
-                                                    false -> xa_xao_arw_match_cl(al_car(Td_3), Nd_3, al_cdr(Td_3), al_nth(3, Fr), al_nth(4, Fr), al_nth(5, Fr), Rem)
+                                                    false ->
+                                                        xa_xao_arw_match_cl(
+                                                            al_car(Td_3),
+                                                            Nd_3,
+                                                            al_cdr(Td_3),
+                                                            al_nth(3, Fr),
+                                                            al_nth(4, Fr),
+                                                            al_nth(5, Fr),
+                                                            Rem
+                                                        )
                                                 end;
                                                 false -> case (K =:= 9) of
-                                                    true -> xa_xao_arw_list(al_nth(4, Fr), al_nth(6, Fr), al_nth(7, Fr), [[7, al_nth(1, Fr), al_nth(2, Fr), [al_nth(3, Fr), Val], al_nth(5, Fr), al_nth(6, Fr), al_nth(7, Fr)] | Rem]);
+                                                    true -> xa_xao_arw_list(
+                                                        al_nth(4, Fr),
+                                                        al_nth(6, Fr),
+                                                        al_nth(7, Fr),
+                                                        [[7, al_nth(1, Fr), al_nth(2, Fr), [al_nth(3, Fr), Val], al_nth(5, Fr), al_nth(6, Fr), al_nth(7, Fr)] | Rem]
+                                                    );
                                                     false -> case (K =:= 10) of
-                                                        true -> xa_xao_arw_list(al_nth(3, Fr), al_nth(4, Fr), al_nth(5, Fr), [[1, [al_nth(1, Fr), al_nth(2, Fr), Val]] | Rem]);
+                                                        true -> xa_xao_arw_list(
+                                                            al_nth(3, Fr),
+                                                            al_nth(4, Fr),
+                                                            al_nth(5, Fr),
+                                                            [[1, [al_nth(1, Fr), al_nth(2, Fr), Val]] | Rem]
+                                                        );
                                                         false -> case (K =:= 11) of
                                                             true -> xa_xao_arw_case(al_nth(2, Fr), al_nth(3, Fr), al_nth(4, Fr), [[1, [al_nth(1, Fr), Val]] | Rem]);
                                                             false -> case (K =:= 12) of
                                                                 true -> Cls = al_nth(2, Fr),
                                                                 case (is_list(Cls) andalso Cls =/= []) of
-                                                                    true -> xa_xao_arw_match_cl(al_car(Cls), nil, al_cdr(Cls), nil, al_nth(3, Fr), al_nth(4, Fr), [[1, [al_nth(1, Fr), Val]] | Rem]);
+                                                                    true ->
+                                                                        xa_xao_arw_match_cl(
+                                                                            al_car(Cls),
+                                                                            nil,
+                                                                            al_cdr(Cls),
+                                                                            nil,
+                                                                            al_nth(3, Fr),
+                                                                            al_nth(4, Fr),
+                                                                            [[1, [al_nth(1, Fr), Val]] | Rem]
+                                                                        );
                                                                     false -> xa_xao_arw_co([al_nth(1, Fr), Val], Rem)
                                                                 end;
                                                                 false -> xa_xao_arw_co(xa_xao_append_dotted(al_nth(1, Fr), Val), Rem)
@@ -10657,7 +12572,11 @@ xa_xao_collect_pub_rmap(Forms, Uid, Rmap) ->
         true -> Rmap;
         false ->
             F = al_car(Forms),
-            case ((is_list(F) andalso F =/= []) andalso al_truthy(xa_proper_list_p(F)) andalso is_atom(al_car(F)) andalso (xa_list_len(F) >= 4) andalso is_atom(al_nth(1, F))) of
+            case ((is_list(F) andalso F =/= []) andalso
+                al_truthy(xa_proper_list_p(F)) andalso
+                is_atom(al_car(F)) andalso
+                (xa_list_len(F) >= 4) andalso
+                is_atom(al_nth(1, F))) of
                 true ->
                     Hn = string:lowercase(al_str(al_car(F))),
                     case ((Hn =:= "def") orelse (Hn =:= "defun")) of
@@ -10683,10 +12602,14 @@ xa_xao_merge_avl_keys(Ks, Src, Dst) ->
         false ->
             K = al_car(Ks),
             Hit = xa_avl_get(K, Src),
-            xa_xao_merge_avl_keys(al_cdr(Ks), Src, case (Hit =:= nil orelse Hit =:= []) of
-    true -> Dst;
-    false -> xa_avl_put(K, al_cdr(Hit), Dst)
-end)
+            xa_xao_merge_avl_keys(
+                al_cdr(Ks),
+                Src,
+                case (Hit =:= nil orelse Hit =:= []) of
+                    true -> Dst;
+                    false -> xa_avl_put(K, al_cdr(Hit), Dst)
+                end
+            )
     end.
 
 %% Overlay a unit's private mangling map on top of the shared public mangling map.
@@ -10702,7 +12625,10 @@ xa_xao_split_unit_macs(Forms, ModExps, PrivMacs, ExpMacs, OtherForms) ->
         true -> [lists:reverse(PrivMacs), lists:reverse(ExpMacs), lists:reverse(OtherForms)];
         false ->
             F = al_car(Forms),
-            case (al_truthy(xa_umac_form_is_defmacro_p(F)) andalso al_truthy(xa_proper_list_p(F)) andalso (xa_list_len(F) >= 4) andalso is_atom(al_nth(1, F))) of
+            case (al_truthy(xa_umac_form_is_defmacro_p(F)) andalso
+                al_truthy(xa_proper_list_p(F)) andalso
+                (xa_list_len(F) >= 4) andalso
+                is_atom(al_nth(1, F))) of
                 true ->
                     case al_truthy(xa_xao_mac_exported_p(F, ModExps)) of
                         true -> xa_xao_split_unit_macs(al_cdr(Forms), ModExps, PrivMacs, [F | ExpMacs], OtherForms);
@@ -10718,7 +12644,10 @@ xa_xao_pick_mset_macs(Forms, Mset, Acc) ->
         true -> lists:reverse(Acc);
         false ->
             F = al_car(Forms),
-            case (al_truthy(xa_umac_form_is_defmacro_p(F)) andalso al_pairp(al_cdr(F)) andalso is_atom(al_nth(1, F)) andalso (not al_null(xa_avl_get(string:lowercase(al_str(al_nth(1, F))), Mset)))) of
+            case (al_truthy(xa_umac_form_is_defmacro_p(F)) andalso
+                al_pairp(al_cdr(F)) andalso
+                is_atom(al_nth(1, F)) andalso
+                (not al_null(xa_avl_get(string:lowercase(al_str(al_nth(1, F))), Mset)))) of
                 true -> xa_xao_pick_mset_macs(al_cdr(Forms), Mset, [F | Acc]);
                 false -> xa_xao_pick_mset_macs(al_cdr(Forms), Mset, Acc)
             end
@@ -10774,7 +12703,11 @@ xa_xao_expand_priv_mod_macs(Um, ModExps) ->
         true -> Um;
         false ->
             Pmset = al_car(xa_umac_collect_macros(Pmacs, nil, nil)),
-            case al_null(case xa_umac_mentions_any(Emacs, Pmset) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> xa_umac_mentions_any(Others, Pmset) end) of
+            case al_null(case xa_umac_mentions_any(Emacs, Pmset) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xa_umac_mentions_any(Others, Pmset)
+            end) of
                 true -> Um;
                 false ->
                     StartId = (xa_umac_max_mg_loop([Um], 0) + 1),
@@ -10795,10 +12728,15 @@ xa_xao_index_unit_helpers(Forms, Uid, Rmap, Hmap, Tmap, PrivRaw, PubRaw) ->
         true -> [Hmap, Tmap, [PrivRaw | PubRaw]];
         false ->
             F = al_car(Forms),
-            case ((is_list(F) andalso F =/= []) andalso al_truthy(xa_proper_list_p(F)) andalso is_atom(al_car(F)) andalso al_pairp(al_cdr(F))) of
+            case ((is_list(F) andalso F =/= []) andalso
+                al_truthy(xa_proper_list_p(F)) andalso
+                is_atom(al_car(F)) andalso
+                al_pairp(al_cdr(F))) of
                 true ->
                     Hn = string:lowercase(al_str(al_car(F))),
-                    case (((Hn =:= "def") orelse (Hn =:= "defun") orelse (Hn =:= "def-") orelse (Hn =:= "defun-local")) andalso (xa_list_len(F) >= 4) andalso is_atom(al_nth(1, F))) of
+                    case (((Hn =:= "def") orelse (Hn =:= "defun") orelse (Hn =:= "def-") orelse (Hn =:= "defun-local")) andalso
+                        (xa_list_len(F) >= 4) andalso
+                        is_atom(al_nth(1, F))) of
                         true -> Sig = xa_split_defun_sig(al_cdr(al_cdr(al_cdr(F)))),
                         case al_truthy(al_nth(2, Sig)) of
                             true -> xa_xao_index_unit_helpers(al_cdr(Forms), Uid, Rmap, Hmap, Tmap, PrivRaw, PubRaw);
@@ -10817,9 +12755,18 @@ xa_xao_index_unit_helpers(Forms, Uid, Rmap, Hmap, Tmap, PrivRaw, PubRaw) ->
                                     true -> xa_avl_put(OrigNm, Entry, PubRaw);
                                     false -> PubRaw
                                 end,
-                                xa_xao_index_unit_helpers(al_cdr(Forms), Uid, Rmap, xa_avl_put(Nm, [Uid | Nf], Hmap), Tmap, Pr1, Pu1)
+                                xa_xao_index_unit_helpers(
+                                    al_cdr(Forms),
+                                    Uid,
+                                    Rmap,
+                                    xa_avl_put(Nm, [Uid | Nf], Hmap),
+                                    Tmap,
+                                    Pr1,
+                                    Pu1
+                                )
                         end;
-                        false -> case (((Hn =:= "struct") orelse (Hn =:= "defstruct")) andalso (is_atom(al_nth(1, F)) orelse (al_pairp(al_nth(1, F)) andalso is_atom(al_car(al_nth(1, F)))))) of
+                        false -> case (((Hn =:= "struct") orelse (Hn =:= "defstruct")) andalso
+                            (is_atom(al_nth(1, F)) orelse (al_pairp(al_nth(1, F)) andalso is_atom(al_car(al_nth(1, F)))))) of
                             true -> Hinfo = xa_parse_type_hdr(al_nth(1, F), "Struct error"),
                             Sn = al_nth(0, Hinfo),
                             Tpset = xa_str_list_to_avl(al_nth(2, Hinfo), nil),
@@ -10829,7 +12776,9 @@ xa_xao_index_unit_helpers(Forms, Uid, Rmap, Hmap, Tmap, PrivRaw, PubRaw) ->
                             H2 = xa_umac_add_struct_ops(Sn, Fields, Tagf, H1),
                             T1 = xa_avl_put(Sn, Tagf, Tmap),
                             xa_xao_index_unit_helpers(al_cdr(Forms), Uid, Rmap, H2, T1, PrivRaw, PubRaw);
-                            false -> case ((Hn =:= "data") andalso (xa_list_len(F) >= 3) andalso (is_atom(al_nth(1, F)) orelse (al_pairp(al_nth(1, F)) andalso is_atom(al_car(al_nth(1, F)))))) of
+                            false -> case ((Hn =:= "data") andalso
+                                (xa_list_len(F) >= 3) andalso
+                                (is_atom(al_nth(1, F)) orelse (al_pairp(al_nth(1, F)) andalso is_atom(al_car(al_nth(1, F)))))) of
                                 true -> Hinfo_1 = xa_parse_type_hdr(al_nth(1, F), "Data error"),
                                 Tn = al_nth(0, Hinfo_1),
                                 Tagf_1 = [Uid | F],
@@ -10837,7 +12786,9 @@ xa_xao_index_unit_helpers(Forms, Uid, Rmap, Hmap, Tmap, PrivRaw, PubRaw) ->
                                 H2_1 = xa_umac_add_data_ops(al_cdr(al_cdr(F)), Tagf_1, H1_1),
                                 T1_1 = xa_avl_put(Tn, Tagf_1, Tmap),
                                 xa_xao_index_unit_helpers(al_cdr(Forms), Uid, Rmap, H2_1, T1_1, PrivRaw, PubRaw);
-                                false -> case ((Hn =:= "type") andalso (xa_list_len(F) =:= 3) andalso (is_atom(al_nth(1, F)) orelse (al_pairp(al_nth(1, F)) andalso is_atom(al_car(al_nth(1, F)))))) of
+                                false -> case ((Hn =:= "type") andalso
+                                    (xa_list_len(F) =:= 3) andalso
+                                    (is_atom(al_nth(1, F)) orelse (al_pairp(al_nth(1, F)) andalso is_atom(al_car(al_nth(1, F)))))) of
                                     true -> Hinfo_2 = xa_parse_type_hdr(al_nth(1, F), "Type error"),
                                     Tn_1 = al_nth(0, Hinfo_2),
                                     Tagf_2 = [Uid | F],
@@ -10875,7 +12826,14 @@ xa_xao_collect_unit_macs(Forms, Uid, ModExps, Rmap, Mset, MacsAcc) ->
                                         case al_truthy(xa_xao_mac_exported_p(F, ModExps)) of
                                             true ->
                                                 Nf = xa_xao_arw_mac_form(F, Rmap),
-                                                xa_xao_collect_unit_macs(al_cdr(Forms), Uid, ModExps, Rmap, xa_avl_put(Mnm, true, Mset), [[Uid | Nf] | MacsAcc]);
+                                                xa_xao_collect_unit_macs(
+                                                    al_cdr(Forms),
+                                                    Uid,
+                                                    ModExps,
+                                                    Rmap,
+                                                    xa_avl_put(Mnm, true, Mset),
+                                                    [[Uid | Nf] | MacsAcc]
+                                                );
                                             false -> xa_xao_collect_unit_macs(al_cdr(Forms), Uid, ModExps, Rmap, Mset, MacsAcc)
                                         end
                                     end
@@ -10927,7 +12885,16 @@ xa_xao_pass2_units(Uinfos, PubRmap, Mset, MacsAcc, Hmap, Tmap, RawPair, RmapsAcc
             Rmap = xa_xao_merge_avl(PrivRmap, PubRmap),
             Hr = xa_xao_index_unit_helpers(Um, Uid, Rmap, Hmap, Tmap, al_car(RawPair), al_cdr(RawPair)),
             Mr = xa_xao_collect_unit_macs(Um, Uid, ModExps, Rmap, Mset, MacsAcc),
-            xa_xao_pass2_units(al_cdr(Uinfos), PubRmap, al_car(Mr), al_cdr(Mr), al_nth(0, Hr), al_nth(1, Hr), al_nth(2, Hr), xa_avl_put(al_str(Uid), Rmap, RmapsAcc))
+            xa_xao_pass2_units(
+                al_cdr(Uinfos),
+                PubRmap,
+                al_car(Mr),
+                al_cdr(Mr),
+                al_nth(0, Hr),
+                al_nth(1, Hr),
+                al_nth(2, Hr),
+                xa_avl_put(al_str(Uid), Rmap, RmapsAcc)
+            )
     end.
 
 %% Index tagged `(uid . defmacro)` entries by lowercase macro name into an AVL map.
@@ -10958,7 +12925,11 @@ xa_xao_filter_tagged_data_syms(Syms, Hmap, Acc) ->
         false ->
             Nm = al_car(Syms),
             Hit = xa_avl_get(Nm, Hmap),
-            case ((not (Hit =:= nil orelse Hit =:= [])) andalso al_pairp(al_cdr(Hit)) andalso al_pairp(al_cdr(al_cdr(Hit))) andalso is_atom(al_car(al_cdr(al_cdr(Hit)))) andalso (string:lowercase(al_str(al_car(al_cdr(al_cdr(Hit))))) =:= "data")) of
+            case ((not (Hit =:= nil orelse Hit =:= [])) andalso
+                al_pairp(al_cdr(Hit)) andalso
+                al_pairp(al_cdr(al_cdr(Hit))) andalso
+                is_atom(al_car(al_cdr(al_cdr(Hit)))) andalso
+                (string:lowercase(al_str(al_car(al_cdr(al_cdr(Hit))))) =:= "data")) of
                 true -> xa_xao_filter_tagged_data_syms(al_cdr(Syms), Hmap, [[nil | Nm] | Acc]);
                 false -> xa_xao_filter_tagged_data_syms(al_cdr(Syms), Hmap, Acc)
             end
@@ -10993,7 +12964,10 @@ xa_xao_tagged_extra_syms(Hf, Hmap) ->
             true -> xa_umac_data_var_type_syms(al_cdr(al_cdr(Hf)), nil);
             false -> case (Hhd =:= "type") of
                 true -> xa_umac_tag_type_syms(xa_umac_all_syms_loop([al_nth(2, Hf)], nil), nil);
-                false -> case ((Hhd =:= "def") orelse (Hhd =:= "defun") orelse (Hhd =:= "def-") orelse (Hhd =:= "defun-local")) of
+                false -> case ((Hhd =:= "def") orelse
+                    (Hhd =:= "defun") orelse
+                    (Hhd =:= "def-") orelse
+                    (Hhd =:= "defun-local")) of
                     true -> Sig = xa_split_defun_sig(al_cdr(al_cdr(al_cdr(Hf)))),
                     Hlex = xa_umac_bind_ps_avl(al_nth(2, Hf), nil),
                     Ts1 = xa_umac_param_type_syms(al_nth(2, Hf), nil),
@@ -11067,7 +13041,16 @@ end)),
                                 true ->
                                     Mf = al_cdr(Mhit),
                                     Msyms = xa_umac_tag_val_syms(xa_umac_all_syms_loop([al_cdr(al_cdr(al_cdr(Mf)))], nil), nil),
-                                    xa_xao_reach_all(xa_rev_prepend(Msyms, Rem), Hmap, Tmap, Mmap, [xa_avl_put(Nm, true, Vvis) | Vemit], Tseen, xa_avl_put(Nm, true, Mseen), Facc);
+                                    xa_xao_reach_all(
+                                        xa_rev_prepend(Msyms, Rem),
+                                        Hmap,
+                                        Tmap,
+                                        Mmap,
+                                        [xa_avl_put(Nm, true, Vvis) | Vemit],
+                                        Tseen,
+                                        xa_avl_put(Nm, true, Mseen),
+                                        Facc
+                                    );
                                 false ->
                                     Hit_1 = xa_avl_get(Nm, Hmap),
                                     case (Hit_1 =:= nil orelse Hit_1 =:= []) of
@@ -11077,7 +13060,10 @@ end)),
                                             Uid_1 = al_car(Tagf_1),
                                             Hf_1 = al_cdr(Tagf_1),
                                             Hhd = string:lowercase(al_str(al_car(Hf_1))),
-                                            IsType = ((Hhd =:= "struct") orelse (Hhd =:= "defstruct") orelse (Hhd =:= "data") orelse (Hhd =:= "type")),
+                                            IsType = ((Hhd =:= "struct") orelse
+                                                (Hhd =:= "defstruct") orelse
+                                                (Hhd =:= "data") orelse
+                                                (Hhd =:= "type")),
                                             Hnm0_1 = string:lowercase(al_str(case al_pairp(al_nth(1, Hf_1)) of
     true -> al_car(al_nth(1, Hf_1));
     false -> al_nth(1, Hf_1)
@@ -11106,7 +13092,10 @@ end)),
                                                         true -> Facc;
                                                         false -> [Tagf_1 | Facc]
                                                     end,
-                                                    IsDef = ((Hhd =:= "def") orelse (Hhd =:= "defun") orelse (Hhd =:= "def-") orelse (Hhd =:= "defun-local")),
+                                                    IsDef = ((Hhd =:= "def") orelse
+                                                        (Hhd =:= "defun") orelse
+                                                        (Hhd =:= "def-") orelse
+                                                        (Hhd =:= "defun-local")),
                                                     Hbody = case (al_truthy(IsDef) andalso (Already_2 =:= nil orelse Already_2 =:= [])) of
                                                         true -> al_nth(4, xa_split_defun_sig(al_cdr(al_cdr(al_cdr(Hf_1)))));
                                                         false -> nil
@@ -11151,7 +13140,9 @@ xa_xao_pick_top_calls(Forms, Mgset, Acc) ->
         true -> lists:reverse(Acc);
         false ->
             F = al_car(Forms),
-            case ((is_list(F) andalso F =/= []) andalso is_atom(al_car(F)) andalso (not al_null(xa_avl_get(string:lowercase(al_str(al_car(F))), Mgset)))) of
+            case ((is_list(F) andalso F =/= []) andalso
+                is_atom(al_car(F)) andalso
+                (not al_null(xa_avl_get(string:lowercase(al_str(al_car(F))), Mgset)))) of
                 true -> xa_xao_pick_top_calls(al_cdr(Forms), Mgset, [F | Acc]);
                 false -> xa_xao_pick_top_calls(al_cdr(Forms), Mgset, Acc)
             end
@@ -11187,7 +13178,14 @@ xa_xao_pick_gen_macs(Forms, Uid, ModExps, Rmap, Mset, Acc) ->
                                         case al_truthy(xa_xao_mac_exported_p(F, ModExps)) of
                                             true ->
                                                 Nf = xa_xao_arw_mac_form(F, Rmap),
-                                                xa_xao_pick_gen_macs(al_cdr(Forms), Uid, ModExps, Rmap, xa_avl_put(Mnm, true, Mset), [[Uid | Nf] | Acc]);
+                                                xa_xao_pick_gen_macs(
+                                                    al_cdr(Forms),
+                                                    Uid,
+                                                    ModExps,
+                                                    Rmap,
+                                                    xa_avl_put(Mnm, true, Mset),
+                                                    [[Uid | Nf] | Acc]
+                                                );
                                             false -> xa_xao_pick_gen_macs(al_cdr(Forms), Uid, ModExps, Rmap, Mset, Acc)
                                         end
                                     end
@@ -11225,7 +13223,15 @@ xa_xao_harvest_macgen_units(Uinfos, Mgset, BaseForms, BaseMset, Rmaps, Mset, Acc
                                 false -> al_cdr(Rhit)
                             end,
                             Pk = xa_xao_pick_gen_macs(Out, Uid, ModExps, Urmap, Mset, Acc),
-                            xa_xao_harvest_macgen_units(al_cdr(Uinfos), Mgset, BaseForms, BaseMset, Rmaps, al_car(Pk), al_cdr(Pk))
+                            xa_xao_harvest_macgen_units(
+                                al_cdr(Uinfos),
+                                Mgset,
+                                BaseForms,
+                                BaseMset,
+                                Rmaps,
+                                al_car(Pk),
+                                al_cdr(Pk)
+                            )
                     end
             end
     end.
@@ -11236,10 +13242,13 @@ xa_xao_param_names_only(Ps, Acc) ->
         true -> lists:reverse(Acc);
         false ->
             P = al_car(Ps),
-            xa_xao_param_names_only(al_cdr(Ps), [case (is_list(P) andalso P =/= []) of
-    true -> al_car(P);
-    false -> P
-end | Acc])
+            xa_xao_param_names_only(
+                al_cdr(Ps),
+                [case (is_list(P) andalso P =/= []) of
+                    true -> al_car(P);
+                    false -> P
+                end | Acc]
+            )
     end.
 
 %% Generate `xao-pre-alias` forwarding stubs for public helpers referenced by macro-generating macros.
@@ -11262,7 +13271,13 @@ xa_xao_collect_mg_pub_syms(Syms, PubRaw, Seen, ExtraTodo, Aliases) ->
                             Msym = al_nth(3, Info),
                             Fdef = [def, al_sym(Onm), Ps, [Msym | Ps]],
                             Aitem = ['xao-pre-alias', Huid, Onm, Fdef],
-                            xa_xao_collect_mg_pub_syms(al_cdr(Syms), PubRaw, xa_avl_put(Nm, true, Seen), [[nil | string:lowercase(al_str(Msym))] | ExtraTodo], [Aitem | Aliases])
+                            xa_xao_collect_mg_pub_syms(
+                                al_cdr(Syms),
+                                PubRaw,
+                                xa_avl_put(Nm, true, Seen),
+                                [[nil | string:lowercase(al_str(Msym))] | ExtraTodo],
+                                [Aitem | Aliases]
+                            )
                     end
             end
     end.
@@ -11292,7 +13307,17 @@ xa_xao_collect_mg_priv_syms(Syms, Muid, PrivRaw, PubRaw, Seen, PrivOwners, Extra
             Nm = al_car(Syms),
             Phit = xa_avl_get((al_str(Muid) ++ (":" ++ Nm)), PrivRaw),
             case ((Phit =:= nil orelse Phit =:= []) orelse (not al_null(xa_avl_get(Nm, PubRaw)))) of
-                true -> xa_xao_collect_mg_priv_syms(al_cdr(Syms), Muid, PrivRaw, PubRaw, Seen, PrivOwners, ExtraTodo, Aliases);
+                true ->
+                    xa_xao_collect_mg_priv_syms(
+                        al_cdr(Syms),
+                        Muid,
+                        PrivRaw,
+                        PubRaw,
+                        Seen,
+                        PrivOwners,
+                        ExtraTodo,
+                        Aliases
+                    );
                 false ->
                     Info = al_cdr(Phit),
                     Huid = al_nth(0, Info),
@@ -11300,13 +13325,31 @@ xa_xao_collect_mg_priv_syms(Syms, Muid, PrivRaw, PubRaw, Seen, PrivOwners, Extra
                     case ((not (Ohit =:= nil orelse Ohit =:= [])) andalso (not (al_cdr(Ohit) =:= Huid))) of
                         true -> error(("Ambiguous cross-unit private macro-generator helper: " ++ Nm));
                         false -> case (not al_null(xa_avl_get(Nm, Seen))) of
-                            true -> xa_xao_collect_mg_priv_syms(al_cdr(Syms), Muid, PrivRaw, PubRaw, Seen, PrivOwners, ExtraTodo, Aliases);
+                            true -> xa_xao_collect_mg_priv_syms(
+                                al_cdr(Syms),
+                                Muid,
+                                PrivRaw,
+                                PubRaw,
+                                Seen,
+                                PrivOwners,
+                                ExtraTodo,
+                                Aliases
+                            );
                             false -> Onm = al_nth(1, Info),
                             Ps = xa_xao_param_names_only(al_nth(2, Info), nil),
                             Msym = al_nth(3, Info),
                             Fdef = [def, al_sym(Onm), Ps, [Msym | Ps]],
                             Aitem = ['xao-pre-alias', Huid, Onm, Fdef],
-                            xa_xao_collect_mg_priv_syms(al_cdr(Syms), Muid, PrivRaw, PubRaw, xa_avl_put(Nm, true, Seen), xa_avl_put(Nm, Huid, PrivOwners), [[nil | string:lowercase(al_str(Msym))] | ExtraTodo], [Aitem | Aliases])
+                            xa_xao_collect_mg_priv_syms(
+                                al_cdr(Syms),
+                                Muid,
+                                PrivRaw,
+                                PubRaw,
+                                xa_avl_put(Nm, true, Seen),
+                                xa_avl_put(Nm, Huid, PrivOwners),
+                                [[nil | string:lowercase(al_str(Msym))] | ExtraTodo],
+                                [Aitem | Aliases]
+                            )
                         end
                     end
             end
@@ -11326,14 +13369,32 @@ xa_xao_collect_mg_priv(Tmacs, Mgset, PrivRaw, PubRaw, Seen, PrivOwners, ExtraTod
                 false ->
                     AllS = xa_umac_all_syms_loop([al_cdr(al_cdr(al_cdr(Mf)))], nil),
                     R = xa_xao_collect_mg_priv_syms(AllS, Muid, PrivRaw, PubRaw, Seen, PrivOwners, ExtraTodo, Aliases),
-                    xa_xao_collect_mg_priv(al_cdr(Tmacs), Mgset, PrivRaw, PubRaw, al_nth(0, R), al_nth(1, R), al_nth(2, R), al_nth(3, R))
+                    xa_xao_collect_mg_priv(
+                        al_cdr(Tmacs),
+                        Mgset,
+                        PrivRaw,
+                        PubRaw,
+                        al_nth(0, R),
+                        al_nth(1, R),
+                        al_nth(2, R),
+                        al_nth(3, R)
+                    )
             end
     end.
 
 %% Collect both public and private forwarding aliases needed by macro-generating macros.
 xa_xao_collect_mg_aliases(Tmacs, Mgset, PrivRaw, PubRaw) ->
     Pr = xa_xao_collect_mg_pub(Tmacs, Mgset, PubRaw, nil, nil, nil),
-    xa_xao_collect_mg_priv(Tmacs, Mgset, PrivRaw, PubRaw, al_nth(0, Pr), nil, al_nth(1, Pr), al_nth(2, Pr)).
+    xa_xao_collect_mg_priv(
+        Tmacs,
+        Mgset,
+        PrivRaw,
+        PubRaw,
+        al_nth(0, Pr),
+        nil,
+        al_nth(1, Pr),
+        al_nth(2, Pr)
+    ).
 
 %% Wrap unit-tagged prelude forms as `(xao-pre-item uid form)` records for per-unit filtering.
 xa_xao_wrap_pre_items(Tforms, Acc) ->
@@ -11525,7 +13586,9 @@ xa_xao_after_sep(Forms) ->
         true -> error("Internal error: XAO macro unit separator missing");
         false ->
             F = al_car(Forms),
-            case ((is_list(F) andalso F =/= []) andalso is_atom(al_car(F)) andalso (string:lowercase(al_str(al_car(F))) =:= "__xa_xao_unit_sep__")) of
+            case ((is_list(F) andalso F =/= []) andalso
+                is_atom(al_car(F)) andalso
+                (string:lowercase(al_str(al_car(F))) =:= "__xa_xao_unit_sep__")) of
                 true -> al_cdr(Forms);
                 false -> xa_xao_after_sep(al_cdr(Forms))
             end
@@ -11537,12 +13600,17 @@ xa_xao_unit_fn_names(Forms, Acc) ->
         true -> Acc;
         false ->
             F = al_car(Forms),
-            case ((is_list(F) andalso F =/= []) andalso al_truthy(xa_proper_list_p(F)) andalso is_atom(al_car(F)) andalso al_pairp(al_cdr(F))) of
+            case ((is_list(F) andalso F =/= []) andalso
+                al_truthy(xa_proper_list_p(F)) andalso
+                is_atom(al_car(F)) andalso
+                al_pairp(al_cdr(F))) of
                 true ->
                     Hn = string:lowercase(al_str(al_car(F))),
-                    case (((Hn =:= "def") orelse (Hn =:= "defun") orelse (Hn =:= "def-") orelse (Hn =:= "defun-local")) andalso is_atom(al_nth(1, F))) of
+                    case (((Hn =:= "def") orelse (Hn =:= "defun") orelse (Hn =:= "def-") orelse (Hn =:= "defun-local")) andalso
+                        is_atom(al_nth(1, F))) of
                         true -> xa_xao_unit_fn_names(al_cdr(Forms), xa_avl_put(string:lowercase(al_str(al_nth(1, F))), true, Acc));
-                        false -> case (((Hn =:= "struct") orelse (Hn =:= "defstruct")) andalso (is_atom(al_nth(1, F)) orelse (al_pairp(al_nth(1, F)) andalso is_atom(al_car(al_nth(1, F)))))) of
+                        false -> case (((Hn =:= "struct") orelse (Hn =:= "defstruct")) andalso
+                            (is_atom(al_nth(1, F)) orelse (al_pairp(al_nth(1, F)) andalso is_atom(al_car(al_nth(1, F)))))) of
                             true -> Hinfo = xa_parse_type_hdr(al_nth(1, F), "Struct error"),
                             Sn = al_nth(0, Hinfo),
                             Tpset = xa_str_list_to_avl(al_nth(2, Hinfo), nil),
@@ -11550,7 +13618,9 @@ xa_xao_unit_fn_names(Forms, Acc) ->
                             _Th1 = xa_avl_put(("make-" ++ Sn), true, xa_avl_put((Sn ++ "-p"), true, Acc)),
                             _Th2 = xa_umac_add_struct_ops(Sn, Fields, true, _Th1),
                             xa_xao_unit_fn_names(al_cdr(Forms), _Th2);
-                            false -> case ((Hn =:= "data") andalso (xa_list_len(F) >= 3) andalso (is_atom(al_nth(1, F)) orelse (al_pairp(al_nth(1, F)) andalso is_atom(al_car(al_nth(1, F)))))) of
+                            false -> case ((Hn =:= "data") andalso
+                                (xa_list_len(F) >= 3) andalso
+                                (is_atom(al_nth(1, F)) orelse (al_pairp(al_nth(1, F)) andalso is_atom(al_car(al_nth(1, F)))))) of
                                 true -> Hinfo_1 = xa_parse_type_hdr(al_nth(1, F), "Data error"),
                                 Tn = al_nth(0, Hinfo_1),
                                 _Th1_1 = Acc,
@@ -11567,7 +13637,27 @@ xa_xao_unit_fn_names(Forms, Acc) ->
 
 %% Check whether a form is a mangled `(def __xam_p<uid>_<name> ...)` prelude helper definition.
 xa_xao_is_mangled_helper_p(F) ->
-    case (is_list(F) andalso F =/= []) of true -> case is_atom(al_car(F)) of true -> case al_pairp(al_cdr(F)) of true -> case is_atom(al_nth(1, F)) of true -> case (string:lowercase(al_str(al_car(F))) =:= "def") of true -> xa_umac_xam_pre_p(al_str(al_nth(1, F))); false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end.
+    case (is_list(F) andalso F =/= []) of
+        true ->
+            case is_atom(al_car(F)) of
+                true ->
+                    case al_pairp(al_cdr(F)) of
+                        true ->
+                            case is_atom(al_nth(1, F)) of
+                                true ->
+                                    case (string:lowercase(al_str(al_car(F))) =:= "def") of
+                                        true ->
+                                            xa_umac_xam_pre_p(al_str(al_nth(1, F)));
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
 
 %% Filter cross-unit prelude items for a specific unit, dropping its own non-mangled items and any shadowed aliases.
 xa_xao_extract_other_prelude(Pitems, UidStr, UfnNames, Acc) ->
@@ -11575,7 +13665,9 @@ xa_xao_extract_other_prelude(Pitems, UidStr, UfnNames, Acc) ->
         true -> lists:reverse(Acc);
         false ->
             It = al_car(Pitems),
-            case ((is_list(It) andalso It =/= []) andalso al_truthy(xa_proper_list_p(It)) andalso is_atom(al_car(It))) of
+            case ((is_list(It) andalso It =/= []) andalso
+                al_truthy(xa_proper_list_p(It)) andalso
+                is_atom(al_car(It))) of
                 true ->
                     Tag = string:lowercase(al_str(al_car(It))),
                     case ((Tag =:= "xao-pre-item") andalso (xa_list_len(It) =:= 3)) of
@@ -11585,7 +13677,8 @@ xa_xao_extract_other_prelude(Pitems, UidStr, UfnNames, Acc) ->
                             false -> xa_xao_extract_other_prelude(al_cdr(Pitems), UidStr, UfnNames, [Form | Acc])
                         end;
                         false -> case ((Tag =:= "xao-pre-alias") andalso (xa_list_len(It) =:= 4)) of
-                            true -> case ((al_str(al_nth(1, It)) =:= UidStr) orelse (not al_null(xa_avl_get(string:lowercase(al_str(al_nth(2, It))), UfnNames)))) of
+                            true -> case ((al_str(al_nth(1, It)) =:= UidStr) orelse
+                                (not al_null(xa_avl_get(string:lowercase(al_str(al_nth(2, It))), UfnNames)))) of
                                 true -> xa_xao_extract_other_prelude(al_cdr(Pitems), UidStr, UfnNames, Acc);
                                 false -> xa_xao_extract_other_prelude(al_cdr(Pitems), UidStr, UfnNames, [al_nth(3, It) | Acc])
                             end;
@@ -11620,7 +13713,9 @@ xa_xao_expand_unit(UnitForms, PreludeItems, UnitIdxStr) ->
     OtherP = xa_xao_extract_other_prelude(Pitems, UnitIdxStr, UfnNames, nil),
     Pcol = xa_umac_collect_macros(OtherP, nil, nil),
     Pmset = al_car(Pcol),
-    case (al_null(xa_umac_has_defmacro_p(Uforms)) andalso (Hasm =:= nil orelse Hasm =:= []) andalso al_null(xa_umac_mentions_any(Uforms, Pmset))) of
+    case (al_null(xa_umac_has_defmacro_p(Uforms)) andalso
+        (Hasm =:= nil orelse Hasm =:= []) andalso
+        al_null(xa_umac_mentions_any(Uforms, Pmset))) of
         true -> Uforms;
         false ->
             Umforms_1 = case al_truthy(Hasm) of
@@ -11682,7 +13777,8 @@ xa_air_type_code_to_sym(Tc) ->
         false -> case (Tc =:= 1) of
             true -> i64;
             false -> case is_list(Tc) of
-                true -> case (((al_len(Tc) >= 7) andalso (al_sub(Tc, 0, 7) =:= "struct:")) orelse ((al_len(Tc) >= 4) andalso (al_sub(Tc, 0, 4) =:= "adt:"))) of
+                true -> case (((al_len(Tc) >= 7) andalso (al_sub(Tc, 0, 7) =:= "struct:")) orelse
+                    ((al_len(Tc) >= 4) andalso (al_sub(Tc, 0, 4) =:= "adt:"))) of
                     true -> nil;
                     false -> al_sym(Tc)
                 end;
@@ -11739,7 +13835,8 @@ xa_air_pick_top_fn_pfx(Funs, ExtMap, Pfx, Idx) ->
         true -> Pfx;
         false -> (Pfx ++ ("_" ++ al_str(Idx)))
     end,
-    case (al_null(xa_sb_get(Cand, Funs)) andalso ((ExtMap =:= nil orelse ExtMap =:= []) orelse al_null(xa_sb_get(Cand, ExtMap)))) of
+    case (al_null(xa_sb_get(Cand, Funs)) andalso
+        ((ExtMap =:= nil orelse ExtMap =:= []) orelse al_null(xa_sb_get(Cand, ExtMap)))) of
         true -> Cand;
         false -> xa_air_pick_top_fn_pfx(Funs, ExtMap, Pfx, al_wrap((Idx + 1)))
     end.
@@ -11822,7 +13919,11 @@ xa_air_reconstruct_def(Fname, Frec, Cmod) ->
                 true -> 0;
                 false -> al_cdr(al_cdr(Fthit))
             end,
-            GuardP = case xa_air_l_cmod_has_struct_param_p(Ptypes, Cmod) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> (not al_null(xa_air_struct_guard_expr('__air_ret', Rtype, Cmod))) end,
+            GuardP = case xa_air_l_cmod_has_struct_param_p(Ptypes, Cmod) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    (not al_null(xa_air_struct_guard_expr('__air_ret', Rtype, Cmod)))
+            end,
             RenameP = case al_truthy(GuardP) of true -> xa_air_l_cmod_any_reserved_param_p(Oparams0); false -> nil end,
             Params0 = case al_truthy(RenameP) of
                 true -> xa_air_l_cmod_guard_fresh_params(Oparams0, 0, nil);
@@ -11869,7 +13970,15 @@ xa_air_reconstruct_def(Fname, Frec, Cmod) ->
                 true -> nil;
                 false -> al_car(Cspec)
             end,
-            NeedIo = case (not (Tfn =:= nil orelse Tfn =:= [])) of true -> case TracedP of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> ((al_len(Fname) < 7) orelse (not (al_sub(Fname, 0, 7) =:= "xa-std-"))) end; false -> nil end,
+            NeedIo = case (not (Tfn =:= nil orelse Tfn =:= [])) of
+                true ->
+                    case TracedP of
+                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        _ ->
+                            ((al_len(Fname) < 7) orelse (not (al_sub(Fname, 0, 7) =:= "xa-std-")))
+                    end;
+                false -> nil
+            end,
             Dcaps = case (al_truthy(NeedIo) andalso al_null(xa_air_in_str_list_p("io", Dcaps0))) of
                 true -> ["io" | Dcaps0];
                 false -> Dcaps0
@@ -11895,13 +14004,21 @@ xa_air_reconstruct_defs_loop(Names, Cmod, Acc) ->
             Fhit = xa_sb_get(Fname, xa_cmod_xcmfuns(Cmod)),
             case (Fhit =:= nil orelse Fhit =:= []) of
                 true -> xa_air_reconstruct_defs_loop(al_cdr(Names), Cmod, Acc);
-                false -> xa_air_reconstruct_defs_loop(al_cdr(Names), Cmod, [xa_air_reconstruct_def(Fname, al_cdr(Fhit), Cmod) | Acc])
+                false ->
+                    xa_air_reconstruct_defs_loop(
+                        al_cdr(Names),
+                        Cmod,
+                        [xa_air_reconstruct_def(Fname, al_cdr(Fhit), Cmod) | Acc]
+                    )
             end
     end.
 
 %% Reconstruct the full list of top-level defs and init expressions from a `cmod` for AIR lowering.
 xa_air_reconstruct_forms(Cmod) ->
-    xa_append_fast(xa_air_reconstruct_defs_loop(xa_cmod_xcmfunord(Cmod), Cmod, nil), xa_cmod_xcmtops(Cmod)).
+    xa_append_fast(
+        xa_air_reconstruct_defs_loop(xa_cmod_xcmfunord(Cmod), Cmod, nil),
+        xa_cmod_xcmtops(Cmod)
+    ).
 
 %% Build a map from function name to `(fn-label clo-label arity)` for AIR code generation.
 xa_air_build_fn_lbl_map_loop(Names, Cmod, Acc) ->
@@ -11944,13 +14061,38 @@ xa_air_build_data_map_loop(Items, Acc) ->
 
 %% Identify the six additional public stdlib result/lookup helpers retained when referenced in AIR builds.
 xa_air_extra_pub_std_p(Nm) ->
-    ((Nm =:= "map-get-or") orelse (Nm =:= "get-or") orelse (Nm =:= "vec-get-or") orelse (Nm =:= "pvec-get-or") orelse (Nm =:= "list-head-or") orelse (Nm =:= "try-parse-lisp")).
+    ((Nm =:= "map-get-or") orelse
+        (Nm =:= "get-or") orelse
+        (Nm =:= "vec-get-or") orelse
+        (Nm =:= "pvec-get-or") orelse
+        (Nm =:= "list-head-or") orelse
+        (Nm =:= "try-parse-lisp")).
 
 %% Identify embedded stdlib (`xa-std-*`, private `xa-pvec-*` locals or library entry points, or public stdlib)
 %% functions vs user-defined roots.
 xa_air_embedded_std_fn_p(Nm, Locals) ->
     N = al_len(Nm),
-    case ((N >= 7) andalso (al_sub(Nm, 0, 7) =:= "xa-std-")) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> case case (N >= 8) of true -> case (al_sub(Nm, 0, 8) =:= "xa-pvec-") of true -> xa_sb_get_val(Nm, Locals); false -> nil end; false -> nil end of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> case xa_std_twin_name_p(Nm) of AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3; _ -> case xa_pub_std_name_p(Nm) of AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4; _ -> xa_air_extra_pub_std_p(Nm) end end end end.
+    case ((N >= 7) andalso (al_sub(Nm, 0, 7) =:= "xa-std-")) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case case (N >= 8) of
+                true ->
+                    case (al_sub(Nm, 0, 8) =:= "xa-pvec-") of true -> xa_sb_get_val(Nm, Locals); false -> nil end;
+                false -> nil
+            end of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case xa_std_twin_name_p(Nm) of
+                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                        _ ->
+                            case xa_pub_std_name_p(Nm) of
+                                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                _ ->
+                                    xa_air_extra_pub_std_p(Nm)
+                            end
+                    end
+            end
+    end.
 
 %% Collect non-stdlib user function names as reachability roots for AIR dead-function shaking.
 xa_air_collect_user_roots(Names, Locals, Acc) ->
@@ -11958,10 +14100,14 @@ xa_air_collect_user_roots(Names, Locals, Acc) ->
         true -> lists:reverse(Acc);
         false ->
             Nm = al_car(Names),
-            xa_air_collect_user_roots(al_cdr(Names), Locals, case al_truthy(xa_air_embedded_std_fn_p(Nm, Locals)) of
-    true -> Acc;
-    false -> [Nm | Acc]
-end)
+            xa_air_collect_user_roots(
+                al_cdr(Names),
+                Locals,
+                case al_truthy(xa_air_embedded_std_fn_p(Nm, Locals)) of
+                    true -> Acc;
+                    false -> [Nm | Acc]
+                end
+            )
     end.
 
 %% Set bit flags indicating which runtime-to-stdlib hooks (`parse-lisp`, `format-program`, `map-keys`, `eval`/`xa-jit-*`, `pvec`) a symbol needs.
@@ -11978,7 +14124,9 @@ xa_air_hook_mask_sym(Sn, Mask) ->
                         true -> (Mask bor 33);
                         false -> case al_truthy(xa_std_twin_name_p(Sn)) of
                             true -> (Mask bor 32);
-                            false -> case (al_truthy(xa_pub_std_name_p(Sn)) orelse al_truthy(xa_air_extra_pub_std_p(Sn)) orelse (Sn =:= "unquote-splicing")) of
+                            false -> case (al_truthy(xa_pub_std_name_p(Sn)) orelse
+                                al_truthy(xa_air_extra_pub_std_p(Sn)) orelse
+                                (Sn =:= "unquote-splicing")) of
                                 true -> (Mask bor 32);
                                 false -> Mask
                             end
@@ -12011,10 +14159,15 @@ xa_air_needed_hook_mask(Forms, NoStdHooksP, HasUserStd) ->
     case al_truthy(HasUserStd) of
         true -> 0;
         false ->
-            xa_air_hook_mask_walk(Forms, nil, 0, case al_truthy(NoStdHooksP) of
-    true -> 32;
-    false -> 53
-end)
+            xa_air_hook_mask_walk(
+                Forms,
+                nil,
+                0,
+                case al_truthy(NoStdHooksP) of
+                    true -> 32;
+                    false -> 53
+                end
+            )
     end.
 
 %% Derive the minimal list of embedded stdlib root functions to keep alive during AIR tree-shaking.
@@ -12023,7 +14176,8 @@ xa_air_std_roots(NoStdHooksP, Mask, Tfn) ->
         true -> ["xa-std-json-str"];
         false -> nil
     end,
-    R1 = case ((NoStdHooksP =:= nil orelse NoStdHooksP =:= []) andalso ((not ((Mask band 4) =:= 0)) orelse (not ((Mask band 16) =:= 0)))) of
+    R1 = case ((NoStdHooksP =:= nil orelse NoStdHooksP =:= []) andalso
+        ((not ((Mask band 4) =:= 0)) orelse (not ((Mask band 16) =:= 0)))) of
         true -> ["xa-std-sort-keys" | R0];
         false -> R0
     end,
@@ -12031,7 +14185,8 @@ xa_air_std_roots(NoStdHooksP, Mask, Tfn) ->
         true -> ["xa-std-format-program" | R1];
         false -> R1
     end,
-    R3 = case ((NoStdHooksP =:= nil orelse NoStdHooksP =:= []) andalso ((not ((Mask band 1) =:= 0)) orelse (not ((Mask band 16) =:= 0)))) of
+    R3 = case ((NoStdHooksP =:= nil orelse NoStdHooksP =:= []) andalso
+        ((not ((Mask band 1) =:= 0)) orelse (not ((Mask band 16) =:= 0)))) of
         true -> ["xa-std-parse-lisp" | R2];
         false -> R2
     end,
@@ -12061,7 +14216,13 @@ xa_air_shake_all_std(Mod) ->
     Names = xa_cmod_xcmfunord(Mod),
     Funs = xa_cmod_xcmfuns(Mod),
     Pubs = xa_shake_collect_pub(Names, xa_cmod_xcmlocals(Mod), nil),
-    Stds = ["xa-std-parse-lisp", "xa-std-format-sexp", "xa-std-format-program", "xa-std-sort-keys", "xa-std-f64-parse"],
+    Stds = [
+        "xa-std-parse-lisp",
+        "xa-std-format-sexp",
+        "xa-std-format-program",
+        "xa-std-sort-keys",
+        "xa-std-f64-parse"
+    ],
     Tfn = xa_cmod_trace_fn(Mod),
     Roots = case ((not (Tfn =:= nil orelse Tfn =:= [])) andalso (al_len(Tfn) > 0)) of
         true -> ["xa-std-json-str" | Stds];
@@ -12083,7 +14244,9 @@ xa_air_shake_all_std(Mod) ->
 xa_air_shake_mod(Mod, Force, StdRoots, KeepAllStdP) ->
     case al_truthy(KeepAllStdP) of
         true ->
-            case (al_truthy(Force) andalso al_null(xa_cmod_xcmexports(Mod)) andalso (not al_null(xa_cmod_xcmfuns(Mod)))) of
+            case (al_truthy(Force) andalso
+                al_null(xa_cmod_xcmexports(Mod)) andalso
+                (not al_null(xa_cmod_xcmfuns(Mod)))) of
                 true -> xa_air_shake_all_std(Mod);
                 false -> xa_shake_mod_opts(Mod, Force, true)
             end;
@@ -12092,7 +14255,11 @@ xa_air_shake_mod(Mod, Force, StdRoots, KeepAllStdP) ->
             Funs = xa_cmod_xcmfuns(Mod),
             R0 = xa_shake_seed_names(StdRoots, Funs, nil, nil),
             case ((Exps =:= nil orelse Exps =:= []) andalso (Force =:= nil orelse Force =:= [])) of
-                true -> xa_shake_mod_finish(Mod, xa_air_collect_user_roots(xa_cmod_xcmfunord(Mod), xa_cmod_xcmlocals(Mod), nil), R0);
+                true -> xa_shake_mod_finish(
+                    Mod,
+                    xa_air_collect_user_roots(xa_cmod_xcmfunord(Mod), xa_cmod_xcmlocals(Mod), nil),
+                    R0
+                );
                 false -> case (Exps =:= nil orelse Exps =:= []) of
                     true -> xa_shake_mod_pub(Mod, R0);
                     false -> xa_shake_mod_finish(Mod, Exps, R0)
@@ -12103,7 +14270,19 @@ xa_air_shake_mod(Mod, Force, StdRoots, KeepAllStdP) ->
 %% Run the shared frontend (macro expand, conditional stdlib embed, scan, uniqueness/caps, shake, `-O2` precheck/transforms, types) for AIR.
 % !caps: (!jit !io !try)
 xa_air_prep_cmod_opts(Forms, CapsStr, Shk, Prof, Pure, O2, Contracts, TraceFn, NoStdHooksP) ->
-    xa_air_prep_cmod_tc(Forms, CapsStr, Shk, Prof, Pure, O2, Contracts, TraceFn, NoStdHooksP, xa_cli_no_typecheck_p(), nil).
+    xa_air_prep_cmod_tc(
+        Forms,
+        CapsStr,
+        Shk,
+        Prof,
+        Pure,
+        O2,
+        Contracts,
+        TraceFn,
+        NoStdHooksP,
+        xa_cli_no_typecheck_p(),
+        nil
+    ).
 
 %% `xa-air-prep-cmod-opts` with an explicit `no-tc` instead of the process argv `--no-typecheck` (so it needs no `!io`)
 %% and `pre-p` for forms whose user macros are already expanded: the warm daemon passes both per request.
@@ -12114,7 +14293,9 @@ xa_air_prep_cmod_tc(Forms, CapsStr, Shk, Prof, Pure, O2, Contracts, TraceFn, NoS
         true -> TraceFn;
         false -> nil
     end,
-    Cflags0 = case (al_truthy(Contracts) orelse (not (Cspec =:= nil orelse Cspec =:= [])) orelse (not (Tfn =:= nil orelse Tfn =:= []))) of
+    Cflags0 = case (al_truthy(Contracts) orelse
+        (not (Cspec =:= nil orelse Cspec =:= [])) orelse
+        (not (Tfn =:= nil orelse Tfn =:= []))) of
         true -> [Contracts, Cspec, nil, Tfn];
         false -> nil
     end,
@@ -12125,7 +14306,15 @@ xa_air_prep_cmod_tc(Forms, CapsStr, Shk, Prof, Pure, O2, Contracts, TraceFn, NoS
     end,
     HasUserStd = (not al_null(xa_prep_user_std_defs(Uforms, nil))),
     Hmask = xa_air_needed_hook_mask(Uforms, NoStdHooksP, HasUserStd),
-    NeedEmbed = case (NoStdHooksP =:= nil orelse NoStdHooksP =:= []) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> case HasUserStd of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> ((not (Tfn =:= nil orelse Tfn =:= [])) orelse (not ((Hmask band 32) =:= 0))) end end,
+    NeedEmbed = case (NoStdHooksP =:= nil orelse NoStdHooksP =:= []) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case HasUserStd of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    ((not (Tfn =:= nil orelse Tfn =:= [])) orelse (not ((Hmask band 32) =:= 0)))
+            end
+    end,
     Pforms = xa_prep_forms_with(Uforms, NeedEmbed),
     StdRoots = xa_air_std_roots(NoStdHooksP, Hmask, Tfn),
     Mod0a = xa_cmod_new(),
@@ -12133,17 +14322,27 @@ xa_air_prep_cmod_tc(Forms, CapsStr, Shk, Prof, Pure, O2, Contracts, TraceFn, NoS
         true -> [O2, nil, nil, Cflags];
         false -> nil
     end,
-    Mod0 = xa_cmod_upd(Mod0a, ':prof', Prof, ':pure', case al_truthy(Pure) of
-    true -> true;
-    false -> true
-end, ':o2', Xcmo2),
+    Mod0 = xa_cmod_upd(
+        Mod0a,
+        ':prof',
+        Prof,
+        ':pure',
+        case al_truthy(Pure) of
+            true -> true;
+            false -> true
+        end,
+        ':o2',
+        Xcmo2
+    ),
     Mod1 = xa_scan_top_loop_pre(Pforms, Mod0),
     Mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(Mod1, (Shk =:= nil orelse Shk =:= []))),
     Mod1s = xa_air_shake_mod(Mod1u, Shk, StdRoots, HasUserStd),
-    Mod1c = xa_check_caps_mod(case ((Shk =:= nil orelse Shk =:= []) orelse al_null(xa_cmod_caps(Mod1s))) of
-    true -> Mod1s;
-    false -> xa_check_fn_caps_mod(Mod1s, true)
-end),
+    Mod1c = xa_check_caps_mod(
+        case ((Shk =:= nil orelse Shk =:= []) orelse al_null(xa_cmod_caps(Mod1s))) of
+            true -> Mod1s;
+            false -> xa_check_fn_caps_mod(Mod1s, true)
+        end
+    ),
     Mres0 = case al_truthy(O2) of
         true -> xa_o2_mres_build(xa_cmod_xcmfunord(Mod1c), xa_cmod_xcmfuns(Mod1c), nil);
         false -> nil
@@ -12172,7 +14371,12 @@ xa_air_prep_cmod(Forms, CapsStr, Shk, Prof, Pure, O2, Contracts, TraceFn) ->
 xa_air_opt_hl_fns_loop(Fns, DataKinds, Acc) ->
     case (Fns =:= nil orelse Fns =:= []) of
         true -> lists:reverse(Acc);
-        false -> xa_air_opt_hl_fns_loop(al_cdr(Fns), DataKinds, [xa_air_opt_l_fn(xa_air_h2l_fn_with_data(xa_air_opt_h_fn(al_car(Fns)), DataKinds)) | Acc])
+        false ->
+            xa_air_opt_hl_fns_loop(
+                al_cdr(Fns),
+                DataKinds,
+                [xa_air_opt_l_fn(xa_air_h2l_fn_with_data(xa_air_opt_h_fn(al_car(Fns)), DataKinds)) | Acc]
+            )
     end.
 
 %% Run AIR-H optimization, H-to-L lowering, and AIR-L optimization (skipping opt passes when `fast-p` is set).
@@ -12298,7 +14502,12 @@ xa_air_reg_lifted_lams_pfx_loop(Funcs, FnLblMap, Objpfx, Idx) ->
                         false -> xa_cat4(Objpfx, "xclo_lam_f", al_str(Ofid), ("_" ++ al_str(Idx)))
                     end,
                     Arity = xa_list_len(xa_air_fn_params(Afn)),
-                    xa_air_reg_lifted_lams_pfx_loop(al_cdr(Funcs), xa_sb_put(Fname, [Flbl, Clbl, Arity], FnLblMap), Objpfx, (Idx + 1));
+                    xa_air_reg_lifted_lams_pfx_loop(
+                        al_cdr(Funcs),
+                        xa_sb_put(Fname, [Flbl, Clbl, Arity], FnLblMap),
+                        Objpfx,
+                        (Idx + 1)
+                    );
                 false -> xa_air_reg_lifted_lams_pfx_loop(al_cdr(Funcs), FnLblMap, Objpfx, Idx)
             end
     end.
@@ -12324,7 +14533,13 @@ xa_air_emit_lam_clos_loop(Funcs, FnLblMap, TopFn, Funs, Dacc) ->
                             Flbl = al_nth(0, Spec),
                             Clbl = al_nth(1, Spec),
                             Arity = al_nth(2, Spec),
-                            xa_air_emit_lam_clos_loop(al_cdr(Funcs), FnLblMap, TopFn, Funs, xa_rt_data_bclo(Clbl, Flbl, Arity, Dacc))
+                            xa_air_emit_lam_clos_loop(
+                                al_cdr(Funcs),
+                                FnLblMap,
+                                TopFn,
+                                Funs,
+                                xa_rt_data_bclo(Clbl, Flbl, Arity, Dacc)
+                            )
                     end;
                 false -> xa_air_emit_lam_clos_loop(al_cdr(Funcs), FnLblMap, TopFn, Funs, Dacc)
             end
@@ -12344,14 +14559,32 @@ xa_air_attach_prof_fid_one(Afn, Funs, TopFn) ->
     end,
     case (Fhit =:= nil orelse Fhit =:= []) of
         true -> Afn;
-        false -> xa_air_mk_fn(xa_air_fn_name(Afn), xa_air_fn_params(Afn), xa_air_fn_rets(Afn), xa_air_fn_effects(Afn), xa_air_fn_caps(Afn), xa_air_fn_blocks(Afn), xa_air_fn_valtbl(Afn), xa_air_fn_valord(Afn), xa_air_fn_blkidx(Afn), [["prof-fid", al_car(al_cdr(Fhit))] | xa_air_fn_attrs(Afn)])
+        false ->
+            xa_air_mk_fn(
+                xa_air_fn_name(Afn),
+                xa_air_fn_params(Afn),
+                xa_air_fn_rets(Afn),
+                xa_air_fn_effects(Afn),
+                xa_air_fn_caps(Afn),
+                xa_air_fn_blocks(Afn),
+                xa_air_fn_valtbl(Afn),
+                xa_air_fn_valord(Afn),
+                xa_air_fn_blkidx(Afn),
+                [["prof-fid", al_car(al_cdr(Fhit))] | xa_air_fn_attrs(Afn)]
+            )
     end.
 
 %% Attach profiling function IDs across a list of AIR functions.
 xa_air_attach_prof_fids_loop(Funcs, Funs, TopFn, Acc) ->
     case (Funcs =:= nil orelse Funcs =:= []) of
         true -> lists:reverse(Acc);
-        false -> xa_air_attach_prof_fids_loop(al_cdr(Funcs), Funs, TopFn, [xa_air_attach_prof_fid_one(al_car(Funcs), Funs, TopFn) | Acc])
+        false ->
+            xa_air_attach_prof_fids_loop(
+                al_cdr(Funcs),
+                Funs,
+                TopFn,
+                [xa_air_attach_prof_fid_one(al_car(Funcs), Funs, TopFn) | Acc]
+            )
     end.
 
 %% Pre-intern AIR module strings, symbols, and bignums into `cmod` before parallel x86-64 codegen workers fork.
@@ -12478,10 +14711,16 @@ xa_dump_air_mir_fns_loop(Funcs, FnLblMap, DataMap, Cmod, Acc) ->
                     Opt = xa_peephole_for_mod(IrList, NewCmod),
                     Ninsts = xa_norm_insts(Opt),
                     Flbl = xa_be_x64_fn_lbl(xa_air_fn_name(Afn), FnLblMap),
-                    Entry = xa_cat5(xa_cat5("(", xa_ir_sexp_esc(Flbl), " ", al_str(NGcSlots), " "), al_str(TotBytes), case al_truthy(NoguardP) of
-    true -> " t\n";
-    false -> " nil\n"
-end, xa_ir_sexp_list(Ninsts), ")\n"),
+                    Entry = xa_cat5(
+                        xa_cat5("(", xa_ir_sexp_esc(Flbl), " ", al_str(NGcSlots), " "),
+                        al_str(TotBytes),
+                        case al_truthy(NoguardP) of
+                            true -> " t\n";
+                            false -> " nil\n"
+                        end,
+                        xa_ir_sexp_list(Ninsts),
+                        ")\n"
+                    ),
                     xa_dump_air_mir_fns_loop(al_cdr(Funcs), FnLblMap, DataMap, NewCmod, [Entry | Acc])
             end
     end.
@@ -12549,7 +14788,15 @@ xa_air_compile_fns_tgt_loop(Funcs, FnLblMap, DataMap, Cmod, FastRaP, Sst, Target
         true -> [Cmod | Sst];
         false ->
             Afn = al_car(Funcs),
-            Res = xa_be_x64_compile_fn_with_tgt(Afn, FnLblMap, DataMap, Cmod, FastRaP, (not al_null(xa_cmod_sandbox_p(Cmod))), Target),
+            Res = xa_be_x64_compile_fn_with_tgt(
+                Afn,
+                FnLblMap,
+                DataMap,
+                Cmod,
+                FastRaP,
+                (not al_null(xa_cmod_sandbox_p(Cmod))),
+                Target
+            ),
             case al_truthy(xa_air_err_p(Res)) of
                 true -> error(al_cdr(Res));
                 false ->
@@ -12572,7 +14819,15 @@ xa_air_par_compile_chunk_loop(Funcs, FnLblMap, DataMap, Mod, FastRaP, Sst, Sdefs
         true -> [Mod, Sst, Sdefs];
         false ->
             Afn = al_car(Funcs),
-            Res = xa_be_x64_compile_fn_with_tgt(Afn, FnLblMap, DataMap, Mod, FastRaP, (not al_null(xa_cmod_sandbox_p(Mod))), Target),
+            Res = xa_be_x64_compile_fn_with_tgt(
+                Afn,
+                FnLblMap,
+                DataMap,
+                Mod,
+                FastRaP,
+                (not al_null(xa_cmod_sandbox_p(Mod))),
+                Target
+            ),
             case al_truthy(xa_air_err_p(Res)) of
                 true -> error(al_cdr(Res));
                 false ->
@@ -12586,7 +14841,16 @@ xa_air_par_compile_chunk_loop(Funcs, FnLblMap, DataMap, Mod, FastRaP, Sst, Sdefs
                     Streamed = xa_par_stream_fn(Opt, Sst, Sdefs),
                     Nsst = al_car(Streamed),
                     Nsdefs = al_cdr(Streamed),
-                    xa_air_par_compile_chunk_loop(al_cdr(Funcs), FnLblMap, DataMap, xa_par_reset_code(NewMod), FastRaP, Nsst, Nsdefs, Target)
+                    xa_air_par_compile_chunk_loop(
+                        al_cdr(Funcs),
+                        FnLblMap,
+                        DataMap,
+                        xa_par_reset_code(NewMod),
+                        FastRaP,
+                        Nsst,
+                        Nsdefs,
+                        Target
+                    )
             end
     end.
 
@@ -12598,9 +14862,38 @@ xa_air_par_compile_chunk(Task) ->
     FnLblMap = al_nth(3, Task),
     DataMap = al_nth(4, Task),
     FastRaP = al_nth(5, Task),
-    M0 = xa_cmod_upd(Mod1b, ':code', nil, ':cold', nil, ':id', BaseId, ':lams', nil, ':symord', nil, ':strord', nil, ':bigord', nil, ':quos', nil, ':data', nil),
+    M0 = xa_cmod_upd(
+        Mod1b,
+        ':code',
+        nil,
+        ':cold',
+        nil,
+        ':id',
+        BaseId,
+        ':lams',
+        nil,
+        ':symord',
+        nil,
+        ':strord',
+        nil,
+        ':bigord',
+        nil,
+        ':quos',
+        nil,
+        ':data',
+        nil
+    ),
     Target = xa_air_ra_target_x64(),
-    Res = xa_air_par_compile_chunk_loop(ChunkFuncs, FnLblMap, DataMap, M0, FastRaP, xa_stream_new(0, nil), nil, Target),
+    Res = xa_air_par_compile_chunk_loop(
+        ChunkFuncs,
+        FnLblMap,
+        DataMap,
+        M0,
+        FastRaP,
+        xa_stream_new(0, nil),
+        nil,
+        Target
+    ),
     Mf = al_car(Res),
     Csst = al_nth(1, Res),
     Sdefs = al_nth(2, Res),
@@ -12609,7 +14902,19 @@ xa_air_par_compile_chunk(Task) ->
     Cpos = al_wrap((Cpos0 + Cpad)),
     Cacc = xa_push_nops(Cpad, al_nth(2, Csst)),
     Packed = xa_par_pack_cacc(Cacc, 0, nil, nil),
-    [Cpos, al_nth(0, Packed), al_nth(1, Packed), al_nth(2, Packed), Sdefs, xa_cmod_xcmcold(Mf), xa_cmod_xcmsymord(Mf), xa_cmod_xcmstrord(Mf), xa_cmod_xcmbigord(Mf), xa_cmod_xcmquos(Mf), xa_cmod_xcmdata(Mf)].
+    [
+        Cpos,
+        al_nth(0, Packed),
+        al_nth(1, Packed),
+        al_nth(2, Packed),
+        Sdefs,
+        xa_cmod_xcmcold(Mf),
+        xa_cmod_xcmsymord(Mf),
+        xa_cmod_xcmstrord(Mf),
+        xa_cmod_xcmbigord(Mf),
+        xa_cmod_xcmquos(Mf),
+        xa_cmod_xcmdata(Mf)
+    ].
 
 %% Deterministic round-robin bucket distributor for balanced parallel compilation chunks
 xa_air_rr_deal_loop(Items, K, Nworkers, Bmap) ->
@@ -12631,7 +14936,19 @@ xa_air_rr_build_chunks_loop(Bmap, K, Nworkers, Id0, IdStep, A1, A2, A3, A4, A5, 
         true -> xa_air_list_to_vec(lists:reverse(Acc));
         false ->
             Task = [(Id0 + ((K + 1) * IdStep)), lists:reverse(xa_sb_get_val(K, Bmap)), A1, A2, A3, A4, A5],
-            xa_air_rr_build_chunks_loop(Bmap, al_wrap((K + 1)), Nworkers, Id0, IdStep, A1, A2, A3, A4, A5, [Task | Acc])
+            xa_air_rr_build_chunks_loop(
+                Bmap,
+                al_wrap((K + 1)),
+                Nworkers,
+                Id0,
+                IdStep,
+                A1,
+                A2,
+                A3,
+                A4,
+                A5,
+                [Task | Acc]
+            )
     end.
 
 xa_air_split_chunks_rr(Items, Nworkers, Id0, IdStep, A1, A2, A3, A4, A5) ->
@@ -12665,14 +14982,40 @@ xa_air_par_compile_fns(Funcs, ModData, FnLblMap, DataMap, Cmod, FastRaP, Sst0) -
             Pad0 = xa_align16_pad(Pos0),
             Pos0a = al_wrap((Pos0 + Pad0)),
             Acc0a = xa_push_nops(Pad0, al_nth(2, Sst0)),
-            xa_par_merge_chunks_opts(ResVec, 0, Cmodp, 4194304, Pos0a, al_nth(1, Sst0), Acc0a, xa_cmod_xcmcold(Cmodp), xa_cmod_xcmsyms(Cmodp), xa_cmod_xcmsymord(Cmodp), xa_cmod_xcmstrs(Cmodp), xa_cmod_xcmstrord(Cmodp), xa_cmod_xcmbigs(Cmodp), xa_cmod_xcmbigord(Cmodp), xa_cmod_xcmquos(Cmodp), xa_cmod_xcmdata(Cmodp), true);
+            xa_par_merge_chunks_opts(
+                ResVec,
+                0,
+                Cmodp,
+                4194304,
+                Pos0a,
+                al_nth(1, Sst0),
+                Acc0a,
+                xa_cmod_xcmcold(Cmodp),
+                xa_cmod_xcmsyms(Cmodp),
+                xa_cmod_xcmsymord(Cmodp),
+                xa_cmod_xcmstrs(Cmodp),
+                xa_cmod_xcmstrord(Cmodp),
+                xa_cmod_xcmbigs(Cmodp),
+                xa_cmod_xcmbigord(Cmodp),
+                xa_cmod_xcmquos(Cmodp),
+                xa_cmod_xcmdata(Cmodp),
+                true
+            );
         false -> xa_air_compile_fns_loop(Funcs, FnLblMap, DataMap, Cmod, FastRaP, Sst0)
     end.
 
 %% Compile one native runtime routine on the live path, retaining any module data it emits.
 xa_air_par_rt_compile_one(Form, TargetS, Sigs, FnLblMap, DataMap, Mod, Target) ->
     Afn = xa_air_rt_lower_routine_sigs(Form, TargetS, Sigs),
-    Res = xa_be_x64_compile_fn_with_tgt(Afn, FnLblMap, DataMap, Mod, nil, (not al_null(xa_cmod_sandbox_p(Mod))), Target),
+    Res = xa_be_x64_compile_fn_with_tgt(
+        Afn,
+        FnLblMap,
+        DataMap,
+        Mod,
+        nil,
+        (not al_null(xa_cmod_sandbox_p(Mod))),
+        Target
+    ),
     case al_truthy(xa_air_err_p(Res)) of
         true -> error(al_cdr(Res));
         false ->
@@ -12709,13 +15052,39 @@ xa_air_par_rt_lower_compile_loop(Rforms, TargetS, Sigs, BcloTbl, FnLblMap, DataM
                         true -> Bacc;
                         false -> [xa_air_rt_fn_bclo_list(al_nth(2, Res), BcloTbl) | Bacc]
                     end,
-                    xa_air_par_rt_lower_compile_loop(al_cdr(Rforms), TargetS, Sigs, BcloTbl, FnLblMap, DataMap, al_nth(1, Res), Nsst, Nsdefs, Target, Nbacc, Tmpl);
+                    xa_air_par_rt_lower_compile_loop(
+                        al_cdr(Rforms),
+                        TargetS,
+                        Sigs,
+                        BcloTbl,
+                        FnLblMap,
+                        DataMap,
+                        al_nth(1, Res),
+                        Nsst,
+                        Nsdefs,
+                        Target,
+                        Nbacc,
+                        Tmpl
+                    );
                 false ->
                     Res_1 = xa_air_m4b_tmpl_link(Tmpl, Start, Mod, Sst, Sdefs),
-                    xa_air_par_rt_lower_compile_loop(al_cdr(Rforms), TargetS, Sigs, BcloTbl, FnLblMap, DataMap, al_car(Res_1), al_nth(1, Res_1), al_nth(2, Res_1), Target, case (BcloTbl =:= nil orelse BcloTbl =:= []) of
-    true -> Bacc;
-    false -> [al_nth(3, Res_1) | Bacc]
-end, Tmpl)
+                    xa_air_par_rt_lower_compile_loop(
+                        al_cdr(Rforms),
+                        TargetS,
+                        Sigs,
+                        BcloTbl,
+                        FnLblMap,
+                        DataMap,
+                        al_car(Res_1),
+                        al_nth(1, Res_1),
+                        al_nth(2, Res_1),
+                        Target,
+                        case (BcloTbl =:= nil orelse BcloTbl =:= []) of
+                            true -> Bacc;
+                            false -> [al_nth(3, Res_1) | Bacc]
+                        end,
+                        Tmpl
+                    )
             end
     end.
 
@@ -12729,9 +15098,42 @@ xa_air_par_rt_lower_compile_chunk(Task) ->
     DataMap = al_nth(4, Task),
     Sigs = al_nth(5, Task),
     Opts = al_nth(6, Task),
-    M0 = xa_cmod_upd(Mod1b, ':code', nil, ':cold', nil, ':id', BaseId, ':lams', nil, ':symord', nil, ':strord', nil, ':bigord', nil, ':quos', nil, ':data', nil),
+    M0 = xa_cmod_upd(
+        Mod1b,
+        ':code',
+        nil,
+        ':cold',
+        nil,
+        ':id',
+        BaseId,
+        ':lams',
+        nil,
+        ':symord',
+        nil,
+        ':strord',
+        nil,
+        ':bigord',
+        nil,
+        ':quos',
+        nil,
+        ':data',
+        nil
+    ),
     Target = xa_air_ra_target_x64(),
-    Res = xa_air_par_rt_lower_compile_loop(ChunkRforms, al_nth(0, Opts), Sigs, al_nth(1, Opts), FnLblMap, DataMap, M0, xa_stream_new(0, nil), nil, Target, nil, al_nth(2, Opts)),
+    Res = xa_air_par_rt_lower_compile_loop(
+        ChunkRforms,
+        al_nth(0, Opts),
+        Sigs,
+        al_nth(1, Opts),
+        FnLblMap,
+        DataMap,
+        M0,
+        xa_stream_new(0, nil),
+        nil,
+        Target,
+        nil,
+        al_nth(2, Opts)
+    ),
     Mf = al_nth(0, Res),
     Csst = al_nth(1, Res),
     Cpos0 = al_car(Csst),
@@ -12739,20 +15141,45 @@ xa_air_par_rt_lower_compile_chunk(Task) ->
     Cpos = al_wrap((Cpos0 + Cpad)),
     Cacc = xa_push_nops(Cpad, al_nth(2, Csst)),
     Packed = xa_par_pack_cacc(Cacc, 0, nil, nil),
-    [Cpos, al_nth(0, Packed), al_nth(1, Packed), al_nth(2, Packed), al_nth(2, Res), xa_cmod_xcmcold(Mf), xa_cmod_xcmsymord(Mf), xa_cmod_xcmstrord(Mf), xa_cmod_xcmbigord(Mf), xa_cmod_xcmquos(Mf), xa_cmod_xcmdata(Mf), al_nth(3, Res)].
+    [
+        Cpos,
+        al_nth(0, Packed),
+        al_nth(1, Packed),
+        al_nth(2, Packed),
+        al_nth(2, Res),
+        xa_cmod_xcmcold(Mf),
+        xa_cmod_xcmsymord(Mf),
+        xa_cmod_xcmstrord(Mf),
+        xa_cmod_xcmbigord(Mf),
+        xa_cmod_xcmquos(Mf),
+        xa_cmod_xcmdata(Mf),
+        al_nth(3, Res)
+    ].
 
 %% Re-interleaves the per-chunk lists (element 11 of each round-robin worker result) back into module order.
 xa_air_rr_unchunk_loop(Cvecs, J, N, Nworkers, Acc) ->
     case (J >= N) of
         true -> lists:reverse(Acc);
-        false -> xa_air_rr_unchunk_loop(Cvecs, al_wrap((J + 1)), N, Nworkers, [al_at(al_at(Cvecs, al_mod(J, Nworkers)), al_div(J, Nworkers)) | Acc])
+        false ->
+            xa_air_rr_unchunk_loop(
+                Cvecs,
+                al_wrap((J + 1)),
+                N,
+                Nworkers,
+                [al_at(al_at(Cvecs, al_mod(J, Nworkers)), al_div(J, Nworkers)) | Acc]
+            )
     end.
 
 %% Collects element 11 of every worker result as a vector per chunk (index = round-robin position).
 xa_air_rr_chunk_vecs_loop(ResVec, Idx, Acc) ->
     case (Idx >= al_len(ResVec)) of
         true -> xa_air_list_to_vec(lists:reverse(Acc));
-        false -> xa_air_rr_chunk_vecs_loop(ResVec, al_wrap((Idx + 1)), [xa_air_list_to_vec(al_nth(11, al_at(ResVec, Idx))) | Acc])
+        false ->
+            xa_air_rr_chunk_vecs_loop(
+                ResVec,
+                al_wrap((Idx + 1)),
+                [xa_air_list_to_vec(al_nth(11, al_at(ResVec, Idx))) | Acc]
+            )
     end.
 
 %% Lower raw runtime routines and compile them like `xa-air-par-compile-fns` (identical code, IDs and chunking),
@@ -12767,24 +15194,60 @@ xa_air_par_lower_compile_rt(Rforms, TargetS, Sigs, BcloTbl, ModData, FnLblMap, D
             Nworkers = 8,
             Id0 = xa_cmod_xcmid(Cmodp),
             Tmpl = xa_air_m4b_tmpl_index(xa_air_m4b_tmpl_text()),
-            Tasks = xa_air_split_chunks_rr(Rforms, Nworkers, Id0, 10000000, Cmodw, FnLblMap, DataMap, Sigs, [TargetS, BcloTbl, Tmpl]),
+            Tasks = xa_air_split_chunks_rr(
+                Rforms,
+                Nworkers,
+                Id0,
+                10000000,
+                Cmodw,
+                FnLblMap,
+                DataMap,
+                Sigs,
+                [TargetS, BcloTbl, Tmpl]
+            ),
             ResVec = pmap_vec(fun xa_air_par_rt_lower_compile_chunk/1, Tasks),
             Pos0 = al_car(Sst0),
             Pad0 = xa_align16_pad(Pos0),
             Pos0a = al_wrap((Pos0 + Pad0)),
             Acc0a = xa_push_nops(Pad0, al_nth(2, Sst0)),
-            Mpr = xa_par_merge_chunks_opts(ResVec, 0, Cmodp, 4194304, Pos0a, al_nth(1, Sst0), Acc0a, xa_cmod_xcmcold(Cmodp), xa_cmod_xcmsyms(Cmodp), xa_cmod_xcmsymord(Cmodp), xa_cmod_xcmstrs(Cmodp), xa_cmod_xcmstrord(Cmodp), xa_cmod_xcmbigs(Cmodp), xa_cmod_xcmbigord(Cmodp), xa_cmod_xcmquos(Cmodp), xa_cmod_xcmdata(Cmodp), true),
-            [al_car(Mpr), al_cdr(Mpr), case (BcloTbl =:= nil orelse BcloTbl =:= []) of
-    true -> nil;
-    false -> xa_air_rr_unchunk_loop(xa_air_rr_chunk_vecs_loop(ResVec, 0, nil), 0, N, Nworkers, nil)
-end];
+            Mpr = xa_par_merge_chunks_opts(
+                ResVec,
+                0,
+                Cmodp,
+                4194304,
+                Pos0a,
+                al_nth(1, Sst0),
+                Acc0a,
+                xa_cmod_xcmcold(Cmodp),
+                xa_cmod_xcmsyms(Cmodp),
+                xa_cmod_xcmsymord(Cmodp),
+                xa_cmod_xcmstrs(Cmodp),
+                xa_cmod_xcmstrord(Cmodp),
+                xa_cmod_xcmbigs(Cmodp),
+                xa_cmod_xcmbigord(Cmodp),
+                xa_cmod_xcmquos(Cmodp),
+                xa_cmod_xcmdata(Cmodp),
+                true
+            ),
+            [
+                al_car(Mpr),
+                al_cdr(Mpr),
+                case (BcloTbl =:= nil orelse BcloTbl =:= []) of
+                    true -> nil;
+                    false -> xa_air_rr_unchunk_loop(xa_air_rr_chunk_vecs_loop(ResVec, 0, nil), 0, N, Nworkers, nil)
+                end
+            ];
         false ->
             Fns = xa_air_rt_lower_routines(Rforms, TargetS, Sigs),
             Cpr = xa_air_compile_fns_loop(Fns, FnLblMap, DataMap, Cmod, nil, Sst0),
-            [al_car(Cpr), al_cdr(Cpr), case (BcloTbl =:= nil orelse BcloTbl =:= []) of
-    true -> nil;
-    false -> xa_air_rt_fns_bclo_lists(Fns, BcloTbl, nil)
-end]
+            [
+                al_car(Cpr),
+                al_cdr(Cpr),
+                case (BcloTbl =:= nil orelse BcloTbl =:= []) of
+                    true -> nil;
+                    false -> xa_air_rt_fns_bclo_lists(Fns, BcloTbl, nil)
+                end
+            ]
     end.
 
 %% Compile the AIR ELF `xa_init_program` routine initializing symbols, bignums, quotes, pure/sandbox hooks, and calling `top-fn`.
@@ -12835,7 +15298,18 @@ xa_air_build_fn_hdr_map_loop(Fns, Fm, Errs) ->
         false ->
             F = al_car(Fns),
             Nm = xa_air_fn_name(F),
-            Stub = xa_air_mk_fn(Nm, xa_air_fn_params(F), xa_air_fn_rets(F), xa_air_fn_effects(F), xa_air_fn_caps(F), al_vec([]), #{}, #{}, #{}, xa_air_fn_attrs(F)),
+            Stub = xa_air_mk_fn(
+                Nm,
+                xa_air_fn_params(F),
+                xa_air_fn_rets(F),
+                xa_air_fn_effects(F),
+                xa_air_fn_caps(F),
+                al_vec([]),
+                #{},
+                #{},
+                #{},
+                xa_air_fn_attrs(F)
+            ),
             case (not al_null(xa_sb_get(Nm, Fm))) of
                 true -> xa_air_build_fn_hdr_map_loop(al_cdr(Fns), Fm, [("Duplicate AIR function: " ++ Nm) | Errs]);
                 false -> xa_air_build_fn_hdr_map_loop(al_cdr(Fns), xa_sb_put(Nm, Stub, Fm), Errs)
@@ -12905,7 +15379,17 @@ xa_air_par_opt_compile_chunk_loop(Funcs, FnLblMap, DataMap, Vctx, Mod, FastRaP, 
                     Streamed = xa_par_stream_fn(Opt, Sst, Sdefs),
                     Nsst = al_car(Streamed),
                     Nsdefs = al_cdr(Streamed),
-                    xa_air_par_opt_compile_chunk_loop(al_cdr(Funcs), FnLblMap, DataMap, Vctx, xa_par_reset_code(NewMod), FastRaP, Nsst, Nsdefs, Target)
+                    xa_air_par_opt_compile_chunk_loop(
+                        al_cdr(Funcs),
+                        FnLblMap,
+                        DataMap,
+                        Vctx,
+                        xa_par_reset_code(NewMod),
+                        FastRaP,
+                        Nsst,
+                        Nsdefs,
+                        Target
+                    )
             end
     end.
 
@@ -12918,9 +15402,39 @@ xa_air_par_opt_compile_chunk(Task) ->
     DataMap = al_nth(4, Task),
     Vctx = al_nth(5, Task),
     FastRaP = al_nth(6, Task),
-    M0 = xa_cmod_upd(Mod1b, ':code', nil, ':cold', nil, ':id', BaseId, ':lams', nil, ':symord', nil, ':strord', nil, ':bigord', nil, ':quos', nil, ':data', nil),
+    M0 = xa_cmod_upd(
+        Mod1b,
+        ':code',
+        nil,
+        ':cold',
+        nil,
+        ':id',
+        BaseId,
+        ':lams',
+        nil,
+        ':symord',
+        nil,
+        ':strord',
+        nil,
+        ':bigord',
+        nil,
+        ':quos',
+        nil,
+        ':data',
+        nil
+    ),
     Target = xa_air_ra_target_x64(),
-    Res = xa_air_par_opt_compile_chunk_loop(ChunkFuncs, FnLblMap, DataMap, Vctx, M0, FastRaP, xa_stream_new(0, nil), nil, Target),
+    Res = xa_air_par_opt_compile_chunk_loop(
+        ChunkFuncs,
+        FnLblMap,
+        DataMap,
+        Vctx,
+        M0,
+        FastRaP,
+        xa_stream_new(0, nil),
+        nil,
+        Target
+    ),
     Mf = al_car(Res),
     Csst = al_nth(1, Res),
     Sdefs = al_nth(2, Res),
@@ -12929,7 +15443,19 @@ xa_air_par_opt_compile_chunk(Task) ->
     Cpos = al_wrap((Cpos0 + Cpad)),
     Cacc = xa_push_nops(Cpad, al_nth(2, Csst)),
     Packed = xa_par_pack_cacc(Cacc, 0, nil, nil),
-    [Cpos, al_nth(0, Packed), al_nth(1, Packed), al_nth(2, Packed), Sdefs, xa_cmod_xcmcold(Mf), xa_cmod_xcmsymord(Mf), xa_cmod_xcmstrord(Mf), xa_cmod_xcmbigord(Mf), xa_cmod_xcmquos(Mf), xa_cmod_xcmdata(Mf)].
+    [
+        Cpos,
+        al_nth(0, Packed),
+        al_nth(1, Packed),
+        al_nth(2, Packed),
+        Sdefs,
+        xa_cmod_xcmcold(Mf),
+        xa_cmod_xcmsymord(Mf),
+        xa_cmod_xcmstrord(Mf),
+        xa_cmod_xcmbigord(Mf),
+        xa_cmod_xcmquos(Mf),
+        xa_cmod_xcmdata(Mf)
+    ].
 
 %% Partition `items` evenly across `nworkers` tasks with disjoint base IDs for `pmap-vec` execution.
 xa_air_split_chunks_loop(Items, K, Nworkers, Q, R, Id0, IdStep, A1, A2, A3, A4, A5, Acc) ->
@@ -12942,7 +15468,21 @@ xa_air_split_chunks_loop(Items, K, Nworkers, Q, R, Id0, IdStep, A1, A2, A3, A4, 
 end),
             Pr = xa_take_drop(Items, Ck, nil),
             Task = [(Id0 + ((K + 1) * IdStep)), al_car(Pr), A1, A2, A3, A4, A5],
-            xa_air_split_chunks_loop(al_cdr(Pr), (K + 1), Nworkers, Q, R, Id0, IdStep, A1, A2, A3, A4, A5, [Task | Acc])
+            xa_air_split_chunks_loop(
+                al_cdr(Pr),
+                (K + 1),
+                Nworkers,
+                Q,
+                R,
+                Id0,
+                IdStep,
+                A1,
+                A2,
+                A3,
+                A4,
+                A5,
+                [Task | Acc]
+            )
     end.
 
 %% Parallel worker lowering one slice of scanned top-level definitions into AIR-H functions and module data.
@@ -12966,7 +15506,12 @@ xa_air_merge_lower_chunks(ResVec, Idx, FaccRev, DaccRev) ->
                 true -> error(al_cdr(Cr));
                 false ->
                     Payload = al_cdr(Cr),
-                    xa_air_merge_lower_chunks(ResVec, al_wrap((Idx + 1)), xa_rev_prepend(al_car(Payload), FaccRev), xa_rev_prepend(al_cdr(Payload), DaccRev))
+                    xa_air_merge_lower_chunks(
+                        ResVec,
+                        al_wrap((Idx + 1)),
+                        xa_rev_prepend(al_car(Payload), FaccRev),
+                        xa_rev_prepend(al_cdr(Payload), DaccRev)
+                    )
             end
     end.
 
@@ -13004,7 +15549,21 @@ xa_air_par_lower_cmod_opts(Cmod0, TopFn, FixEffP) ->
             Nworkers = 8,
             Qd = al_div(NDefs, Nworkers),
             Rd = al_mod(NDefs, Nworkers),
-            Tasks = xa_air_split_chunks_loop(Defs, 0, Nworkers, Qd, Rd, 0, 1000000, FnSigs, TopFn, PureCloP, nil, nil, nil),
+            Tasks = xa_air_split_chunks_loop(
+                Defs,
+                0,
+                Nworkers,
+                Qd,
+                Rd,
+                0,
+                1000000,
+                FnSigs,
+                TopFn,
+                PureCloP,
+                nil,
+                nil,
+                nil
+            ),
             ResVec = pmap_vec(fun xa_air_par_lower_chunk/1, Tasks),
             Mpr = xa_air_merge_lower_chunks(ResVec, 0, nil, nil),
             [case al_truthy(FixEffP) of
@@ -13022,8 +15581,29 @@ xa_air_rr_build_fused_loop(Bmap, K, Nworkers, Id0, Cmodp, FnSigs, FnLblMap0, Top
     case (K >= Nworkers) of
         true -> xa_air_list_to_vec(lists:reverse(Acc));
         false ->
-            Task = [K, (Id0 + ((K + 1) * 10000000)), ((K + 1) * 1000000), lists:reverse(xa_sb_get_val(K, Bmap)), Cmodp, FnSigs, FnLblMap0, TopFn, Prof],
-            xa_air_rr_build_fused_loop(Bmap, al_wrap((K + 1)), Nworkers, Id0, Cmodp, FnSigs, FnLblMap0, TopFn, Prof, [Task | Acc])
+            Task = [
+                K,
+                (Id0 + ((K + 1) * 10000000)),
+                ((K + 1) * 1000000),
+                lists:reverse(xa_sb_get_val(K, Bmap)),
+                Cmodp,
+                FnSigs,
+                FnLblMap0,
+                TopFn,
+                Prof
+            ],
+            xa_air_rr_build_fused_loop(
+                Bmap,
+                al_wrap((K + 1)),
+                Nworkers,
+                Id0,
+                Cmodp,
+                FnSigs,
+                FnLblMap0,
+                TopFn,
+                Prof,
+                [Task | Acc]
+            )
     end.
 
 %% Partition definitions round-robin into fused parallel worker tasks with disjoint ID ranges.
@@ -13057,7 +15637,19 @@ xa_air_par_fused_chunk_loop(Hfuncs, DataKinds, Funs, TopFn, Prof, FnLblMap, Data
                     Streamed = xa_par_stream_fn(Opt, Sst, Sdefs),
                     Nsst = al_car(Streamed),
                     Nsdefs = al_cdr(Streamed),
-                    xa_air_par_fused_chunk_loop(al_cdr(Hfuncs), DataKinds, Funs, TopFn, Prof, FnLblMap, DataMap, xa_par_reset_code(NewMod), Nsst, Nsdefs, Target)
+                    xa_air_par_fused_chunk_loop(
+                        al_cdr(Hfuncs),
+                        DataKinds,
+                        Funs,
+                        TopFn,
+                        Prof,
+                        FnLblMap,
+                        DataMap,
+                        xa_par_reset_code(NewMod),
+                        Nsst,
+                        Nsdefs,
+                        Target
+                    )
             end
     end.
 
@@ -13084,10 +15676,46 @@ xa_air_par_fused_chunk(Task) ->
             DataKinds = xa_air_h2l_build_data_kinds(ChunkData, #{}),
             Objpfx = xa_cat3("_c", al_str(K), "_"),
             FnLblMap = xa_air_reg_lifted_lams_pfx_loop(Hfuncs, FnLblMap0, Objpfx, 0),
-            M0a = xa_cmod_upd(Cmodp, ':code', nil, ':cold', nil, ':id', BaseId, ':lams', nil, ':symord', nil, ':strord', nil, ':bigord', nil, ':quos', nil, ':data', nil),
-            M0 = xa_cmod_upd(M0a, ':data', xa_air_emit_lam_clos_loop(Hfuncs, FnLblMap, TopFn, FnLblMap0, xa_cmod_xcmdata(M0a))),
+            M0a = xa_cmod_upd(
+                Cmodp,
+                ':code',
+                nil,
+                ':cold',
+                nil,
+                ':id',
+                BaseId,
+                ':lams',
+                nil,
+                ':symord',
+                nil,
+                ':strord',
+                nil,
+                ':bigord',
+                nil,
+                ':quos',
+                nil,
+                ':data',
+                nil
+            ),
+            M0 = xa_cmod_upd(
+                M0a,
+                ':data',
+                xa_air_emit_lam_clos_loop(Hfuncs, FnLblMap, TopFn, FnLblMap0, xa_cmod_xcmdata(M0a))
+            ),
             Target = xa_air_ra_target_x64(),
-            Res = xa_air_par_fused_chunk_loop(Hfuncs, DataKinds, xa_cmod_xcmfuns(M0), TopFn, Prof, FnLblMap, DataMap, M0, xa_stream_new(0, nil), nil, Target),
+            Res = xa_air_par_fused_chunk_loop(
+                Hfuncs,
+                DataKinds,
+                xa_cmod_xcmfuns(M0),
+                TopFn,
+                Prof,
+                FnLblMap,
+                DataMap,
+                M0,
+                xa_stream_new(0, nil),
+                nil,
+                Target
+            ),
             Mf = al_car(Res),
             Csst = al_nth(1, Res),
             Sdefs = al_nth(2, Res),
@@ -13096,16 +15724,36 @@ xa_air_par_fused_chunk(Task) ->
             Cpos = al_wrap((Cpos0 + Cpad)),
             Cacc = xa_push_nops(Cpad, al_nth(2, Csst)),
             Packed = xa_par_pack_cacc(Cacc, 0, nil, nil),
-            [Cpos, al_nth(0, Packed), al_nth(1, Packed), al_nth(2, Packed), Sdefs, xa_cmod_xcmcold(Mf), xa_cmod_xcmsymord(Mf), xa_cmod_xcmstrord(Mf), xa_cmod_xcmbigord(Mf), xa_cmod_xcmquos(Mf), xa_cmod_xcmdata(Mf)]
+            [
+                Cpos,
+                al_nth(0, Packed),
+                al_nth(1, Packed),
+                al_nth(2, Packed),
+                Sdefs,
+                xa_cmod_xcmcold(Mf),
+                xa_cmod_xcmsymord(Mf),
+                xa_cmod_xcmstrord(Mf),
+                xa_cmod_xcmbigord(Mf),
+                xa_cmod_xcmquos(Mf),
+                xa_cmod_xcmdata(Mf)
+            ]
     end.
 
 %% Predicate recognizing the synthetic `top-fn` or its non-user-defined lifted lambdas so they emit after `xa_init_program`.
 xa_air_top_fn_p(Fname, TopFn, Funs) ->
-    case (Fname =:= TopFn) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> case al_null(xa_sb_get(Fname, Funs)) of true -> begin
-        Pfx = ("__air_lam_" ++ (TopFn ++ "_")),
-        Pl = al_len(Pfx),
-        ((al_len(Fname) >= Pl) andalso (al_sub(Fname, 0, Pl) =:= Pfx))
-    end; false -> nil end end.
+    case (Fname =:= TopFn) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case al_null(xa_sb_get(Fname, Funs)) of
+                true ->
+                    begin
+                        Pfx = ("__air_lam_" ++ (TopFn ++ "_")),
+                        Pl = al_len(Pfx),
+                        ((al_len(Fname) >= Pl) andalso (al_sub(Fname, 0, Pl) =:= Pfx))
+                    end;
+                false -> nil
+            end
+    end.
 
 %% Partition lowered AIR functions into `(non-top . top)` lists so top-level init code sits past `xa_init_program`.
 xa_air_split_top_fn(Funcs, TopFn, Funs, NonAcc, TopAcc) ->
@@ -13136,14 +15784,28 @@ xa_air_compile_top_irs(Funcs, FnLblMap, DataMap, Cmod, FastRaP, Acc) ->
     case (Funcs =:= nil orelse Funcs =:= []) of
         true -> [Cmod | lists:reverse(Acc)];
         false ->
-            Res = xa_be_x64_compile_fn_opts(al_car(Funcs), FnLblMap, DataMap, Cmod, FastRaP, (not al_null(xa_cmod_sandbox_p(Cmod)))),
+            Res = xa_be_x64_compile_fn_opts(
+                al_car(Funcs),
+                FnLblMap,
+                DataMap,
+                Cmod,
+                FastRaP,
+                (not al_null(xa_cmod_sandbox_p(Cmod)))
+            ),
             case al_truthy(xa_air_err_p(Res)) of
                 true -> error(al_cdr(Res));
                 false ->
                     Payload = al_cdr(Res),
                     IrList = al_nth(0, Payload),
                     NewCmod = al_nth(1, Payload),
-                    xa_air_compile_top_irs(al_cdr(Funcs), FnLblMap, DataMap, xa_cmod_upd(NewCmod, ':code', nil), FastRaP, [xa_peephole_for_mod(IrList, NewCmod) | Acc])
+                    xa_air_compile_top_irs(
+                        al_cdr(Funcs),
+                        FnLblMap,
+                        DataMap,
+                        xa_cmod_upd(NewCmod, ':code', nil),
+                        FastRaP,
+                        [xa_peephole_for_mod(IrList, NewCmod) | Acc]
+                    )
             end
     end.
 
@@ -13159,7 +15821,31 @@ xa_air_merge_chunk_cmod(Cres, Mod) ->
     Csyms = al_nth(6, Cres),
     Cstrs = al_nth(7, Cres),
     Cbigs = al_nth(8, Cres),
-    xa_cmod_upd(Mod, ':code', nil, ':cold', xa_append_fast(al_nth(5, Cres), xa_cmod_xcmcold(Mod)), ':id', (xa_cmod_xcmid(Mod) + 10000000), ':syms', xa_par_merge_intern_map(Csyms, xa_cmod_xcmsyms(Mod)), ':symord', xa_append_fast(Csyms, xa_cmod_xcmsymord(Mod)), ':strs', xa_par_merge_intern_map(Cstrs, xa_cmod_xcmstrs(Mod)), ':strord', xa_append_fast(Cstrs, xa_cmod_xcmstrord(Mod)), ':bigs', xa_par_merge_intern_map(Cbigs, xa_cmod_xcmbigs(Mod)), ':bigord', xa_append_fast(Cbigs, xa_cmod_xcmbigord(Mod)), ':quos', xa_append_fast(al_nth(9, Cres), xa_cmod_xcmquos(Mod)), ':data', xa_append_fast(al_nth(10, Cres), xa_cmod_xcmdata(Mod))).
+    xa_cmod_upd(
+        Mod,
+        ':code',
+        nil,
+        ':cold',
+        xa_append_fast(al_nth(5, Cres), xa_cmod_xcmcold(Mod)),
+        ':id',
+        (xa_cmod_xcmid(Mod) + 10000000),
+        ':syms',
+        xa_par_merge_intern_map(Csyms, xa_cmod_xcmsyms(Mod)),
+        ':symord',
+        xa_append_fast(Csyms, xa_cmod_xcmsymord(Mod)),
+        ':strs',
+        xa_par_merge_intern_map(Cstrs, xa_cmod_xcmstrs(Mod)),
+        ':strord',
+        xa_append_fast(Cstrs, xa_cmod_xcmstrord(Mod)),
+        ':bigs',
+        xa_par_merge_intern_map(Cbigs, xa_cmod_xcmbigs(Mod)),
+        ':bigord',
+        xa_append_fast(Cbigs, xa_cmod_xcmbigord(Mod)),
+        ':quos',
+        xa_append_fast(al_nth(9, Cres), xa_cmod_xcmquos(Mod)),
+        ':data',
+        xa_append_fast(al_nth(10, Cres), xa_cmod_xcmdata(Mod))
+    ).
 
 %% Append a compiled worker chunk's aligned machine bytes and shifted symbol definitions onto `sst`.
 xa_air_append_chunk_code(Cres, Vbase, Sst) ->
@@ -13188,7 +15874,11 @@ xa_compile_air_to_elf_full_prof(Forms, CapsStr, Shk, Prof, Pure, O2, Contracts, 
     NF0 = al_wrap((xa_list_len(xa_cmod_xcmfunord(Cmod0)) + xa_list_len(xa_cmod_xcmtops(Cmod0)))),
     FnLblMap0 = xa_air_build_fn_lbl_map(Cmod0, TopFn),
     Sb = xa_cmod_sandbox_p(Cmod0),
-    VerifyP = case Sb of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> (not al_null(xa_cmod_caps(Cmod0))) end,
+    VerifyP = case Sb of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            (not al_null(xa_cmod_caps(Cmod0)))
+    end,
     ParLowerP = ((Sb =:= nil orelse Sb =:= []) andalso (NF0 >= 160)),
     Pfx = xa_rt_stream_prefix(),
     Sst0 = al_car(Pfx),
@@ -13208,28 +15898,80 @@ xa_compile_air_to_elf_full_prof(Forms, CapsStr, Shk, Prof, Pure, O2, Contracts, 
                     Nworkers = 8,
                     Qd = al_div(NDefs, Nworkers),
                     Rd = al_mod(NDefs, Nworkers),
-                    Cmodp = xa_par_preintern_loop(xa_cmod_xcmtops(Cmod0), xa_par_preintern_defuns(xa_cmod_xcmfunord(Cmod0), Cmod0)),
+                    Cmodp = xa_par_preintern_loop(
+                        xa_cmod_xcmtops(Cmod0),
+                        xa_par_preintern_defuns(xa_cmod_xcmfunord(Cmod0), Cmod0)
+                    ),
                     Cmodw = xa_air_strip_cmod_worker(Cmodp, Prof),
                     Id0 = xa_cmod_xcmid(Cmodp),
-                    Tasks = xa_air_split_fused_chunks_loop(Defs, 0, Nworkers, Qd, Rd, Id0, Cmodw, FnSigs, FnLblMap0, TopFn, Prof, nil),
+                    Tasks = xa_air_split_fused_chunks_loop(
+                        Defs,
+                        0,
+                        Nworkers,
+                        Qd,
+                        Rd,
+                        Id0,
+                        Cmodw,
+                        FnSigs,
+                        FnLblMap0,
+                        TopFn,
+                        Prof,
+                        nil
+                    ),
                     ResVec = pmap_vec(fun xa_air_par_fused_chunk/1, Tasks),
                     TopCres = case (TopDefs =:= nil orelse TopDefs =:= []) of
                         true -> nil;
-                        false -> xa_air_par_fused_chunk([Nworkers, (Id0 + ((Nworkers + 1) * 10000000)), ((Nworkers + 1) * 1000000), TopDefs, Cmodw, FnSigs, FnLblMap0, TopFn, Prof])
+                        false ->
+                            xa_air_par_fused_chunk(
+                                [
+                                    Nworkers,
+                                    (Id0 + ((Nworkers + 1) * 10000000)),
+                                    ((Nworkers + 1) * 1000000),
+                                    TopDefs,
+                                    Cmodw,
+                                    FnSigs,
+                                    FnLblMap0,
+                                    TopFn,
+                                    Prof
+                                ]
+                            )
                     end,
                     Pos0 = al_car(Sst0),
                     Pad0 = xa_align16_pad(Pos0),
                     Pos0a = al_wrap((Pos0 + Pad0)),
                     Acc0a = xa_push_nops(Pad0, al_nth(2, Sst0)),
-                    Mpr = xa_par_merge_chunks_opts(ResVec, 0, Cmodp, 4194304, Pos0a, al_nth(1, Sst0), Acc0a, xa_cmod_xcmcold(Cmodp), xa_cmod_xcmsyms(Cmodp), xa_cmod_xcmsymord(Cmodp), xa_cmod_xcmstrs(Cmodp), xa_cmod_xcmstrord(Cmodp), xa_cmod_xcmbigs(Cmodp), xa_cmod_xcmbigord(Cmodp), xa_cmod_xcmquos(Cmodp), xa_cmod_xcmdata(Cmodp), true),
+                    Mpr = xa_par_merge_chunks_opts(
+                        ResVec,
+                        0,
+                        Cmodp,
+                        4194304,
+                        Pos0a,
+                        al_nth(1, Sst0),
+                        Acc0a,
+                        xa_cmod_xcmcold(Cmodp),
+                        xa_cmod_xcmsyms(Cmodp),
+                        xa_cmod_xcmsymord(Cmodp),
+                        xa_cmod_xcmstrs(Cmodp),
+                        xa_cmod_xcmstrord(Cmodp),
+                        xa_cmod_xcmbigs(Cmodp),
+                        xa_cmod_xcmbigord(Cmodp),
+                        xa_cmod_xcmquos(Cmodp),
+                        xa_cmod_xcmdata(Cmodp),
+                        true
+                    ),
                     Cm1 = case (TopCres =:= nil orelse TopCres =:= []) of
                         true -> al_car(Mpr);
                         false -> xa_air_merge_chunk_cmod(TopCres, al_car(Mpr))
                     end,
-                    [Cm1, al_cdr(Mpr), case (TopCres =:= nil orelse TopCres =:= []) of
-    true -> nil;
-    false -> chunk
-end, TopCres]
+                    [
+                        Cm1,
+                        al_cdr(Mpr),
+                        case (TopCres =:= nil orelse TopCres =:= []) of
+                            true -> nil;
+                            false -> chunk
+                        end,
+                        TopCres
+                    ]
             end;
         false ->
             Lres = case al_truthy(ParLowerP) of
@@ -13308,7 +16050,21 @@ end, TopCres]
                     NMain = xa_list_len(al_car(FSp)),
                     Qm = al_div(NMain, Nworkers_1),
                     Rm = al_mod(NMain, Nworkers_1),
-                    Tasks_1 = xa_air_split_chunks_loop(al_car(FSp), 0, Nworkers_1, Qm, Rm, Id0_1, 10000000, Cmodw_1, FnLblMap, DataMap, Vctx, FastRaP, nil),
+                    Tasks_1 = xa_air_split_chunks_loop(
+                        al_car(FSp),
+                        0,
+                        Nworkers_1,
+                        Qm,
+                        Rm,
+                        Id0_1,
+                        10000000,
+                        Cmodw_1,
+                        FnLblMap,
+                        DataMap,
+                        Vctx,
+                        FastRaP,
+                        nil
+                    ),
                     ResVec_1 = pmap_vec(fun xa_air_par_opt_compile_chunk/1, Tasks_1),
                     TopCres_1 = case al_null(al_cdr(FSp)) of
                         true -> nil;
@@ -13318,15 +16074,38 @@ end, TopCres]
                     Pad0_1 = xa_align16_pad(Pos0_1),
                     Pos0a_1 = al_wrap((Pos0_1 + Pad0_1)),
                     Acc0a_1 = xa_push_nops(Pad0_1, al_nth(2, Sst0)),
-                    Mpr_1 = xa_par_merge_chunks_opts(ResVec_1, 0, Cmodp_1, 4194304, Pos0a_1, al_nth(1, Sst0), Acc0a_1, xa_cmod_xcmcold(Cmodp_1), xa_cmod_xcmsyms(Cmodp_1), xa_cmod_xcmsymord(Cmodp_1), xa_cmod_xcmstrs(Cmodp_1), xa_cmod_xcmstrord(Cmodp_1), xa_cmod_xcmbigs(Cmodp_1), xa_cmod_xcmbigord(Cmodp_1), xa_cmod_xcmquos(Cmodp_1), xa_cmod_xcmdata(Cmodp_1), true),
+                    Mpr_1 = xa_par_merge_chunks_opts(
+                        ResVec_1,
+                        0,
+                        Cmodp_1,
+                        4194304,
+                        Pos0a_1,
+                        al_nth(1, Sst0),
+                        Acc0a_1,
+                        xa_cmod_xcmcold(Cmodp_1),
+                        xa_cmod_xcmsyms(Cmodp_1),
+                        xa_cmod_xcmsymord(Cmodp_1),
+                        xa_cmod_xcmstrs(Cmodp_1),
+                        xa_cmod_xcmstrord(Cmodp_1),
+                        xa_cmod_xcmbigs(Cmodp_1),
+                        xa_cmod_xcmbigord(Cmodp_1),
+                        xa_cmod_xcmquos(Cmodp_1),
+                        xa_cmod_xcmdata(Cmodp_1),
+                        true
+                    ),
                     Cm1_1 = case (TopCres_1 =:= nil orelse TopCres_1 =:= []) of
                         true -> al_car(Mpr_1);
                         false -> xa_air_merge_chunk_cmod(TopCres_1, al_car(Mpr_1))
                     end,
-                    [Cm1_1, al_cdr(Mpr_1), case (TopCres_1 =:= nil orelse TopCres_1 =:= []) of
-    true -> nil;
-    false -> chunk
-end, TopCres_1];
+                    [
+                        Cm1_1,
+                        al_cdr(Mpr_1),
+                        case (TopCres_1 =:= nil orelse TopCres_1 =:= []) of
+                            true -> nil;
+                            false -> chunk
+                        end,
+                        TopCres_1
+                    ];
                 false ->
                     NoInl = (not (Prof =:= nil orelse Prof =:= [])),
                     Lmod = case al_truthy(VerifyP) of
@@ -13341,10 +16120,15 @@ end, TopCres_1];
                     FSp_1 = xa_air_split_top_fn(Lfuncs_1, TopFn, xa_cmod_xcmfuns(Cmod0b), nil, nil),
                     Mpr_2 = xa_air_compile_fns_loop(al_car(FSp_1), FnLblMap, DataMap, Cmod0b, FastRaP, Sst0),
                     Tpr = xa_air_compile_top_irs(al_cdr(FSp_1), FnLblMap, DataMap, al_car(Mpr_2), FastRaP, nil),
-                    [al_car(Tpr), al_cdr(Mpr_2), case al_null(al_cdr(Tpr)) of
-    true -> nil;
-    false -> irs
-end, al_cdr(Tpr)]
+                    [
+                        al_car(Tpr),
+                        al_cdr(Mpr_2),
+                        case al_null(al_cdr(Tpr)) of
+                            true -> nil;
+                            false -> irs
+                        end,
+                        al_cdr(Tpr)
+                    ]
             end
     end,
     Cmod1 = xa_cmod_upd(al_nth(0, Fpr), ':code', nil),
@@ -13398,11 +16182,291 @@ end).
 
 %% Append the M4a static GC-root region (`rt_str_empty`, `rt_val_empty_str`, `m4a_static_roots_start`, `rt_val_t`).
 xa_asm_m4a_tail(Acc) ->
-    xa_asm(Acc, align8(), label("rt_str_empty"), quad_data(6160), quad_data(0), quad_data(0), label("rt_val_empty_str"), quad_data(7), label("m4a_static_roots_start"), label("rt_val_t"), quad_data(7)).
+    xa_asm(
+        Acc,
+        align8(),
+        label("rt_str_empty"),
+        quad_data(6160),
+        quad_data(0),
+        quad_data(0),
+        label("rt_val_empty_str"),
+        quad_data(7),
+        label("m4a_static_roots_start"),
+        label("rt_val_t"),
+        quad_data(7)
+    ).
 
 %% Emit the minimal M4a `_start` bootstrap (parsing `-s`/`--gc-size`, mmap TC+nursery, init, exit) and `rt_gc_entry`.
 xa_air_m4a_trampoline_ir() ->
-    lists:reverse(xa_asm(nil, label("_start"), mov_rm(14, 4, 0), lea_rm(15, 4, 8), mov_rr(2, 14), add_ri(2, 1), shl_ri(2, 3), add_rr(2, 15), mov_ripr("rt_cli_envp", 2), and_ri(4, -16), mov_ri(3, 4194304), mov_ri(8, 1), label(".Lm4a_arg_lp"), cmp_rr(8, 14), jcc("ge", ".Lm4a_arg_dn"), mov_rx64(9, 15, 8), cmp_ri(9, 0), jcc("e", ".Lm4a_arg_dn"), mov_rr(7, 9), lea_rip(6, "m4a_fl_dashdash"), call("m4a_cstr_eq"), cmp_ri(0, 0), jcc("ne", ".Lm4a_arg_dn"), mov_rr(7, 9), lea_rip(6, "m4a_fl_profile"), call("m4a_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4a_arg_pj"), mov_ri(0, 1), mov_ripr("m4a_opt_profile", 0), jmp(".Lm4a_arg_nx"), label(".Lm4a_arg_pj"), mov_rr(7, 9), lea_rip(6, "m4a_fl_profjson"), call("m4a_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4a_arg_cl"), mov_ri(0, 1), mov_ripr("m4a_opt_profile", 0), mov_ripr("m4a_opt_profjson", 0), jmp(".Lm4a_arg_nx"), label(".Lm4a_arg_cl"), mov_rr(7, 9), lea_rip(6, "m4a_fl_call"), call("m4a_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4a_arg_gc"), add_ri(8, 1), cmp_rr(8, 14), jcc("ge", ".Lm4a_bad_cli"), mov_rx64(0, 15, 8), mov_ripr("m4a_opt_call_cstr", 0), jmp(".Lm4a_arg_nx"), label(".Lm4a_arg_gc"), mov_rr(7, 9), lea_rip(6, "m4a_fl_gcsize"), call("m4a_cstr_eq"), cmp_ri(0, 0), jcc("ne", ".Lm4a_arg_sz"), mov_rr(7, 9), lea_rip(6, "m4a_fl_gcs"), call("m4a_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4a_arg_nx"), label(".Lm4a_arg_sz"), add_ri(8, 1), cmp_rr(8, 14), jcc("ge", ".Lm4a_bad_cli"), mov_rx64(9, 15, 8), cmp_ri(9, 0), jcc("e", ".Lm4a_arg_dn"), mov_ri(0, 0), mov_ri(1, 0), label(".Lm4a_num_lp"), movzx_rx8(2, 9, 1), sub_ri(2, 48), cmp_ri(2, 0), jcc("l", ".Lm4a_num_dn"), cmp_ri(2, 9), jcc("g", ".Lm4a_num_dn"), imul_rri(0, 0, 10), add_rr(0, 2), cmp_ri(0, 1073741824), jcc("le", ".Lm4a_num_nx"), mov_ri(0, 1073741824), label(".Lm4a_num_nx"), add_ri(1, 1), jmp(".Lm4a_num_lp"), label(".Lm4a_num_dn"), cmp_ri(1, 0), jcc("e", ".Lm4a_arg_nx"), cmp_ri(0, 65536), jcc("ae", ".Lm4a_num_ok"), mov_ri(0, 65536), label(".Lm4a_num_ok"), add_ri(0, 4095), and_ri(0, -4096), mov_rr(3, 0), label(".Lm4a_arg_nx"), add_ri(8, 1), jmp(".Lm4a_arg_lp"), label(".Lm4a_arg_dn"), mov_ri(7, 0), mov_ri(6, 131072), mov_ri(2, 3), mov_ri(10, 34), mov_ri(8, -1), mov_ri(9, 0), mov_ri(0, 9), syscall(), cmp_ri(0, 0), jcc("le", ".Lm4a_oom"), mov_rr(14, 0), mov_ri(7, 4097), mov_rr(6, 14), mov_ri(0, 158), syscall(), cmp_ri(0, 0), jcc("l", ".Lm4a_oom"), mov_gsr(0, 14), mov_ri(7, 0), mov_rr(6, 3), mov_ri(2, 3), mov_ri(10, 34), mov_ri(8, -1), mov_ri(9, 0), mov_ri(0, 9), syscall(), cmp_ri(0, 0), jcc("le", ".Lm4a_oom"), mov_rr(2, 0), add_rr(2, 3), mov_gsr(16, 0), mov_gsr(24, 2), mov_gsr(32, 3), mov_rr(12, 0), mov_rr(13, 2), mov_rr(0, 4), sub_ri(0, 6291456), mov_gsr(504, 0), lea_rip(0, "m4a_static_roots_start"), mov_gsr(280, 0), lea_rip(0, "xa_const_globals_end"), mov_gsr(288, 0), lea_rip(0, "rt_str_empty"), add_ri(0, 2), mov_ripr("rt_val_empty_str", 0), mov_ri(5, 0), mov_ri(3, 7), mov_ri(14, 7), mov_ri(15, 7), call("rt_cli_env_telemetry"), test_ri(0, 2), jcc("e", ".Lm4a_env_noprof"), mov_ri(1, 1), mov_ripr("m4a_opt_profile", 1), mov_ripr("m4a_opt_profjson", 1), label(".Lm4a_env_noprof"), lea_rip(7, "m4a_str_t_raw"), mov_ri(6, 1), call("rt_intern_buf"), mov_ripr("rt_val_t", 0), call("xa_init_program"), mov_rrip(0, "m4a_opt_call_cstr"), cmp_ri(0, 0), jcc("e", ".Lm4a_after_call"), call("m4a_run_call"), label(".Lm4a_after_call"), mov_rrip(0, "m4a_opt_profile"), mov_rrip(1, "m4a_opt_profjson"), or_rr(0, 1), cmp_ri(0, 0), jcc("e", ".Lm4a_exit0"), mov_rr(7, 1), call("rt_print_profile"), label(".Lm4a_exit0"), mov_ri(7, 0), mov_ri(0, 231), syscall(), label(".Lm4a_bad_cli"), mov_ri(7, 2), lea_rip(6, "m4a_msg_bad_cli"), add_ri(6, 16), mov_ri(2, 19), mov_ri(0, 1), syscall(), mov_ri(7, 2), mov_ri(0, 231), syscall(), label(".Lm4a_oom"), mov_ri(7, 1), mov_ri(0, 231), syscall(), label("m4a_cstr_eq"), mov_ri(2, 0), label(".Lm4a_ce_lp"), movzx_rx8(0, 7, 2), movzx_rx8(1, 6, 2), cmp_rr(0, 1), jcc("ne", ".Lm4a_ce_no"), cmp_ri(0, 0), jcc("e", ".Lm4a_ce_yes"), add_ri(2, 1), jmp(".Lm4a_ce_lp"), label(".Lm4a_ce_yes"), mov_ri(0, 1), ret(), label(".Lm4a_ce_no"), mov_ri(0, 0), ret(), label("m4a_run_call"), push(5), mov_rr(5, 4), push_i(0), sub_ri(4, 8), lea_rip(8, "xa_exports_table"), label(".Lm4a_fe_lp"), mov_rm(7, 8, 0), cmp_ri(7, 0), jcc("e", ".Lm4a_fe_miss"), mov_rrip(6, "m4a_opt_call_cstr"), call("m4a_cstr_eq"), cmp_ri(0, 0), jcc("ne", ".Lm4a_fe_hit"), add_ri(8, 24), jmp(".Lm4a_fe_lp"), label(".Lm4a_fe_miss"), lea_rip(7, "m4a_msg_bad_call"), add_ri(7, 2), call("rt_fatal_str"), label(".Lm4a_fe_hit"), mov_rm(0, 8, 16), cmp_ri(0, 0), jcc("e", ".Lm4a_fe_ar_ok"), call("rt_err_arity"), label(".Lm4a_fe_ar_ok"), mov_rm(10, 8, 8), mov_rm(11, 10, 8), add_ri(10, 4), call_r(11), mov_rr(7, 0), call("rt_b_format_sexp"), mov_ri(7, 1), mov_rr(6, 0), call("rt_write_cstr"), mov_ri(7, 1), lea_rip(6, "m4a_msg_nl"), add_ri(6, 2), call("rt_write_cstr"), mov_rr(4, 5), pop(5), ret(), label("rt_gc_entry"), push(5), mov_rr(5, 4), push_i(3), push(3), push(14), push(15), call("rt_gc_run"), pop(15), pop(14), pop(3), add_ri(4, 8), pop(5), ret(), 'xa-air-rt-emit-tail-guard-x64-onto')).
+    lists:reverse(xa_asm(
+    nil,
+    label("_start"),
+    mov_rm(14, 4, 0),
+    lea_rm(15, 4, 8),
+    mov_rr(2, 14),
+    add_ri(2, 1),
+    shl_ri(2, 3),
+    add_rr(2, 15),
+    mov_ripr("rt_cli_envp", 2),
+    and_ri(4, -16),
+    mov_ri(3, 4194304),
+    mov_ri(8, 1),
+    label(".Lm4a_arg_lp"),
+    cmp_rr(8, 14),
+    jcc("ge", ".Lm4a_arg_dn"),
+    mov_rx64(9, 15, 8),
+    cmp_ri(9, 0),
+    jcc("e", ".Lm4a_arg_dn"),
+    mov_rr(7, 9),
+    lea_rip(6, "m4a_fl_dashdash"),
+    call("m4a_cstr_eq"),
+    cmp_ri(0, 0),
+    jcc("ne", ".Lm4a_arg_dn"),
+    mov_rr(7, 9),
+    lea_rip(6, "m4a_fl_profile"),
+    call("m4a_cstr_eq"),
+    cmp_ri(0, 0),
+    jcc("e", ".Lm4a_arg_pj"),
+    mov_ri(0, 1),
+    mov_ripr("m4a_opt_profile", 0),
+    jmp(".Lm4a_arg_nx"),
+    label(".Lm4a_arg_pj"),
+    mov_rr(7, 9),
+    lea_rip(6, "m4a_fl_profjson"),
+    call("m4a_cstr_eq"),
+    cmp_ri(0, 0),
+    jcc("e", ".Lm4a_arg_cl"),
+    mov_ri(0, 1),
+    mov_ripr("m4a_opt_profile", 0),
+    mov_ripr("m4a_opt_profjson", 0),
+    jmp(".Lm4a_arg_nx"),
+    label(".Lm4a_arg_cl"),
+    mov_rr(7, 9),
+    lea_rip(6, "m4a_fl_call"),
+    call("m4a_cstr_eq"),
+    cmp_ri(0, 0),
+    jcc("e", ".Lm4a_arg_gc"),
+    add_ri(8, 1),
+    cmp_rr(8, 14),
+    jcc("ge", ".Lm4a_bad_cli"),
+    mov_rx64(0, 15, 8),
+    mov_ripr("m4a_opt_call_cstr", 0),
+    jmp(".Lm4a_arg_nx"),
+    label(".Lm4a_arg_gc"),
+    mov_rr(7, 9),
+    lea_rip(6, "m4a_fl_gcsize"),
+    call("m4a_cstr_eq"),
+    cmp_ri(0, 0),
+    jcc("ne", ".Lm4a_arg_sz"),
+    mov_rr(7, 9),
+    lea_rip(6, "m4a_fl_gcs"),
+    call("m4a_cstr_eq"),
+    cmp_ri(0, 0),
+    jcc("e", ".Lm4a_arg_nx"),
+    label(".Lm4a_arg_sz"),
+    add_ri(8, 1),
+    cmp_rr(8, 14),
+    jcc("ge", ".Lm4a_bad_cli"),
+    mov_rx64(9, 15, 8),
+    cmp_ri(9, 0),
+    jcc("e", ".Lm4a_arg_dn"),
+    mov_ri(0, 0),
+    mov_ri(1, 0),
+    label(".Lm4a_num_lp"),
+    movzx_rx8(2, 9, 1),
+    sub_ri(2, 48),
+    cmp_ri(2, 0),
+    jcc("l", ".Lm4a_num_dn"),
+    cmp_ri(2, 9),
+    jcc("g", ".Lm4a_num_dn"),
+    imul_rri(0, 0, 10),
+    add_rr(0, 2),
+    cmp_ri(0, 1073741824),
+    jcc("le", ".Lm4a_num_nx"),
+    mov_ri(0, 1073741824),
+    label(".Lm4a_num_nx"),
+    add_ri(1, 1),
+    jmp(".Lm4a_num_lp"),
+    label(".Lm4a_num_dn"),
+    cmp_ri(1, 0),
+    jcc("e", ".Lm4a_arg_nx"),
+    cmp_ri(0, 65536),
+    jcc("ae", ".Lm4a_num_ok"),
+    mov_ri(0, 65536),
+    label(".Lm4a_num_ok"),
+    add_ri(0, 4095),
+    and_ri(0, -4096),
+    mov_rr(3, 0),
+    label(".Lm4a_arg_nx"),
+    add_ri(8, 1),
+    jmp(".Lm4a_arg_lp"),
+    label(".Lm4a_arg_dn"),
+    mov_ri(7, 0),
+    mov_ri(6, 131072),
+    mov_ri(2, 3),
+    mov_ri(10, 34),
+    mov_ri(8, -1),
+    mov_ri(9, 0),
+    mov_ri(0, 9),
+    syscall(),
+    cmp_ri(0, 0),
+    jcc("le", ".Lm4a_oom"),
+    mov_rr(14, 0),
+    mov_ri(7, 4097),
+    mov_rr(6, 14),
+    mov_ri(0, 158),
+    syscall(),
+    cmp_ri(0, 0),
+    jcc("l", ".Lm4a_oom"),
+    mov_gsr(0, 14),
+    mov_ri(7, 0),
+    mov_rr(6, 3),
+    mov_ri(2, 3),
+    mov_ri(10, 34),
+    mov_ri(8, -1),
+    mov_ri(9, 0),
+    mov_ri(0, 9),
+    syscall(),
+    cmp_ri(0, 0),
+    jcc("le", ".Lm4a_oom"),
+    mov_rr(2, 0),
+    add_rr(2, 3),
+    mov_gsr(16, 0),
+    mov_gsr(24, 2),
+    mov_gsr(32, 3),
+    mov_rr(12, 0),
+    mov_rr(13, 2),
+    mov_rr(0, 4),
+    sub_ri(0, 6291456),
+    mov_gsr(504, 0),
+    lea_rip(0, "m4a_static_roots_start"),
+    mov_gsr(280, 0),
+    lea_rip(0, "xa_const_globals_end"),
+    mov_gsr(288, 0),
+    lea_rip(0, "rt_str_empty"),
+    add_ri(0, 2),
+    mov_ripr("rt_val_empty_str", 0),
+    mov_ri(5, 0),
+    mov_ri(3, 7),
+    mov_ri(14, 7),
+    mov_ri(15, 7),
+    call("rt_cli_env_telemetry"),
+    test_ri(0, 2),
+    jcc("e", ".Lm4a_env_noprof"),
+    mov_ri(1, 1),
+    mov_ripr("m4a_opt_profile", 1),
+    mov_ripr("m4a_opt_profjson", 1),
+    label(".Lm4a_env_noprof"),
+    lea_rip(7, "m4a_str_t_raw"),
+    mov_ri(6, 1),
+    call("rt_intern_buf"),
+    mov_ripr("rt_val_t", 0),
+    call("xa_init_program"),
+    mov_rrip(0, "m4a_opt_call_cstr"),
+    cmp_ri(0, 0),
+    jcc("e", ".Lm4a_after_call"),
+    call("m4a_run_call"),
+    label(".Lm4a_after_call"),
+    mov_rrip(0, "m4a_opt_profile"),
+    mov_rrip(1, "m4a_opt_profjson"),
+    or_rr(0, 1),
+    cmp_ri(0, 0),
+    jcc("e", ".Lm4a_exit0"),
+    mov_rr(7, 1),
+    call("rt_print_profile"),
+    label(".Lm4a_exit0"),
+    mov_ri(7, 0),
+    mov_ri(0, 231),
+    syscall(),
+    label(".Lm4a_bad_cli"),
+    mov_ri(7, 2),
+    lea_rip(6, "m4a_msg_bad_cli"),
+    add_ri(6, 16),
+    mov_ri(2, 19),
+    mov_ri(0, 1),
+    syscall(),
+    mov_ri(7, 2),
+    mov_ri(0, 231),
+    syscall(),
+    label(".Lm4a_oom"),
+    mov_ri(7, 1),
+    mov_ri(0, 231),
+    syscall(),
+    label("m4a_cstr_eq"),
+    mov_ri(2, 0),
+    label(".Lm4a_ce_lp"),
+    movzx_rx8(0, 7, 2),
+    movzx_rx8(1, 6, 2),
+    cmp_rr(0, 1),
+    jcc("ne", ".Lm4a_ce_no"),
+    cmp_ri(0, 0),
+    jcc("e", ".Lm4a_ce_yes"),
+    add_ri(2, 1),
+    jmp(".Lm4a_ce_lp"),
+    label(".Lm4a_ce_yes"),
+    mov_ri(0, 1),
+    ret(),
+    label(".Lm4a_ce_no"),
+    mov_ri(0, 0),
+    ret(),
+    label("m4a_run_call"),
+    push(5),
+    mov_rr(5, 4),
+    push_i(0),
+    sub_ri(4, 8),
+    lea_rip(8, "xa_exports_table"),
+    label(".Lm4a_fe_lp"),
+    mov_rm(7, 8, 0),
+    cmp_ri(7, 0),
+    jcc("e", ".Lm4a_fe_miss"),
+    mov_rrip(6, "m4a_opt_call_cstr"),
+    call("m4a_cstr_eq"),
+    cmp_ri(0, 0),
+    jcc("ne", ".Lm4a_fe_hit"),
+    add_ri(8, 24),
+    jmp(".Lm4a_fe_lp"),
+    label(".Lm4a_fe_miss"),
+    lea_rip(7, "m4a_msg_bad_call"),
+    add_ri(7, 2),
+    call("rt_fatal_str"),
+    label(".Lm4a_fe_hit"),
+    mov_rm(0, 8, 16),
+    cmp_ri(0, 0),
+    jcc("e", ".Lm4a_fe_ar_ok"),
+    call("rt_err_arity"),
+    label(".Lm4a_fe_ar_ok"),
+    mov_rm(10, 8, 8),
+    mov_rm(11, 10, 8),
+    add_ri(10, 4),
+    call_r(11),
+    mov_rr(7, 0),
+    call("rt_b_format_sexp"),
+    mov_ri(7, 1),
+    mov_rr(6, 0),
+    call("rt_write_cstr"),
+    mov_ri(7, 1),
+    lea_rip(6, "m4a_msg_nl"),
+    add_ri(6, 2),
+    call("rt_write_cstr"),
+    mov_rr(4, 5),
+    pop(5),
+    ret(),
+    label("rt_gc_entry"),
+    push(5),
+    mov_rr(5, 4),
+    push_i(3),
+    push(3),
+    push(14),
+    push(15),
+    call("rt_gc_run"),
+    pop(15),
+    pop(14),
+    pop(3),
+    add_ri(4, 8),
+    pop(5),
+    ret(),
+    'xa-air-rt-emit-tail-guard-x64-onto'
+)).
 
 %% Peephole-optimize and stream compiled M4a AIR core-runtime IR lists into the streaming assembler.
 xa_air_m4a_stream_rt_irs(Irs, Cmod, Sst) ->
@@ -13450,7 +16514,10 @@ xa_air_m4a_compile_init_program(Cmod, TopFn, Sst) ->
 
 %% True if a relocation names a runtime symbol that the minimal M4a image does not define.
 xa_air_m4a_missing_rt_label_p(Lbl, Tbl) ->
-    (is_list(Lbl) andalso (al_len(Lbl) >= 3) andalso (al_sub(Lbl, 0, 3) =:= "rt_") andalso al_null(xa_lbl_get_val(Lbl, Tbl))).
+    (is_list(Lbl) andalso
+        (al_len(Lbl) >= 3) andalso
+        (al_sub(Lbl, 0, 3) =:= "rt_") andalso
+        al_null(xa_lbl_get_val(Lbl, Tbl))).
 
 %% Scan the serial M4a code stream's deferred rel32/RIP-relative references.
 xa_air_m4a_missing_code_rt_p(RevCode, Tbl) ->
@@ -13458,7 +16525,8 @@ xa_air_m4a_missing_code_rt_p(RevCode, Tbl) ->
         true -> nil;
         false ->
             Chunk = al_car(RevCode),
-            case ((is_list(Chunk) andalso Chunk =/= []) andalso al_truthy(xa_air_m4a_missing_rt_label_p(al_car(Chunk), Tbl))) of
+            case ((is_list(Chunk) andalso Chunk =/= []) andalso
+                al_truthy(xa_air_m4a_missing_rt_label_p(al_car(Chunk), Tbl))) of
                 true -> true;
                 false -> xa_air_m4a_missing_code_rt_p(al_cdr(RevCode), Tbl)
             end
@@ -13483,7 +16551,9 @@ xa_air_m4a_finish_elf(Sst, Rtdata, Udata, Cmod, Prof) ->
     Rt = xa_norm_insts(Rtdata),
     User = xa_norm_insts(Udata),
     Tbl = xa_air_m4b_collect_data_lbls(User, xa_air_m4b_collect_data_lbls(Rt, al_nth(1, Sst))),
-    case (al_truthy(xa_air_m4a_missing_code_rt_p(al_nth(2, Sst), Tbl)) orelse al_truthy(xa_air_m4a_missing_data_rt_p(Rt, Tbl)) orelse al_truthy(xa_air_m4a_missing_data_rt_p(User, Tbl))) of
+    case (al_truthy(xa_air_m4a_missing_code_rt_p(al_nth(2, Sst), Tbl)) orelse
+        al_truthy(xa_air_m4a_missing_data_rt_p(Rt, Tbl)) orelse
+        al_truthy(xa_air_m4a_missing_data_rt_p(User, Tbl))) of
         true -> xa_compile_air_m4b_cmod_elf(Cmod, Prof);
         false -> xa_stream_finish_elf(Sst, Rt, User, 0)
     end.
@@ -13743,7 +16813,12 @@ xa_air_m4b_rt_data_cstrs(Acc) ->
 xa_air_m4b_rt_jsym_strs(Syms, Idx, Acc) ->
     case (Syms =:= nil orelse Syms =:= []) of
         true -> Acc;
-        false -> xa_air_m4b_rt_jsym_strs(al_cdr(Syms), (Idx + 1), xa_rt_data_cstr(("rt_js_" ++ al_str(Idx)), al_car(Syms), Acc))
+        false ->
+            xa_air_m4b_rt_jsym_strs(
+                al_cdr(Syms),
+                (Idx + 1),
+                xa_rt_data_cstr(("rt_js_" ++ al_str(Idx)), al_car(Syms), Acc)
+            )
     end.
 
 %% Emit `(name-ptr, symbol-addr)` entries terminated by `(0, 0)` for `rt_jit_symtab`.
@@ -13752,7 +16827,12 @@ xa_air_m4b_rt_jsym_ents(Syms, Idx, Acc) ->
         true -> xa_asm(Acc, quad_data(0), quad_data(0));
         false ->
             Lbl = ("rt_js_" ++ al_str(Idx)),
-            xa_asm(Acc, quad_label(Lbl), quad_label(al_car(Syms)), xa_air_m4b_rt_jsym_ents(al_cdr(Syms), (Idx + 1)))
+            xa_asm(
+                Acc,
+                quad_label(Lbl),
+                quad_label(al_car(Syms)),
+                xa_air_m4b_rt_jsym_ents(al_cdr(Syms), (Idx + 1))
+            )
     end.
 
 %% Emit the `rt_jit_symtab` lookup table: an `__xa_arch_x64_air` sentinel entry (routing `xa-jit-compile` to the
@@ -13788,7 +16868,52 @@ xa_air_m4b_collect_data_lbls(Xs, Tbl) ->
 
 %% Assemble the complete M4b runtime `.data` section: GC root ranges, hash buckets, scalars, strings, builtin closures, and JIT symtab.
 xa_air_m4b_rt_data_opts(BcloRefs, JitSyms) ->
-    _Th1 = xa_asm(nil, align8(), label("rt_static_roots_start"), label("rt_val_t"), quad_data(7), label("rt_val_empty_str"), quad_data(7), label("rt_user_cli_list"), quad_data(7), label("rt_cli_call_args"), quad_data(7), label("rt_static_roots_end"), label("rt_str_empty"), quad_data(6160), quad_data(0), quad_data(0), label("m4b_bench_ts0"), zero_bytes(16), label("m4b_bench_ts1"), zero_bytes(16), label("rt_sym_buckets"), zero_bytes(8), label("rt_actor_buckets"), zero_bytes(8192), label("rt_pool_l0_inline_job"), zero_bytes(2112), label("rt_pool_l1_inline_job"), zero_bytes(320), label("rt_peer_buckets"), zero_bytes(2048), label("rt_conn_pend"), zero_bytes(2048), label("rt_hs_slots"), zero_bytes(256), label("rt_unix_fd_tab"), zero_bytes(32768), label("rt_proc_tab"), zero_bytes(2048), align8(), label("m4b_shani_shuf"), xa_rt_act_emit_u32s_onto([66051, 67438087, 134810123, 202182159]), label("m4b_shani_k32"), xa_rt_act_emit_u32s_onto(xa_rt_act_sha_k_list()), align8()),
+    _Th1 = xa_asm(
+        nil,
+        align8(),
+        label("rt_static_roots_start"),
+        label("rt_val_t"),
+        quad_data(7),
+        label("rt_val_empty_str"),
+        quad_data(7),
+        label("rt_user_cli_list"),
+        quad_data(7),
+        label("rt_cli_call_args"),
+        quad_data(7),
+        label("rt_static_roots_end"),
+        label("rt_str_empty"),
+        quad_data(6160),
+        quad_data(0),
+        quad_data(0),
+        label("m4b_bench_ts0"),
+        zero_bytes(16),
+        label("m4b_bench_ts1"),
+        zero_bytes(16),
+        label("rt_sym_buckets"),
+        zero_bytes(8),
+        label("rt_actor_buckets"),
+        zero_bytes(8192),
+        label("rt_pool_l0_inline_job"),
+        zero_bytes(2112),
+        label("rt_pool_l1_inline_job"),
+        zero_bytes(320),
+        label("rt_peer_buckets"),
+        zero_bytes(2048),
+        label("rt_conn_pend"),
+        zero_bytes(2048),
+        label("rt_hs_slots"),
+        zero_bytes(256),
+        label("rt_unix_fd_tab"),
+        zero_bytes(32768),
+        label("rt_proc_tab"),
+        zero_bytes(2048),
+        align8(),
+        label("m4b_shani_shuf"),
+        xa_rt_act_emit_u32s_onto([66051, 67438087, 134810123, 202182159]),
+        label("m4b_shani_k32"),
+        xa_rt_act_emit_u32s_onto(xa_rt_act_sha_k_list()),
+        align8()
+    ),
     _Th2 = xa_air_m4b_rt_data_scalars(_Th1),
     _Th3 = xa_air_m4b_rt_data_cstrs(_Th2),
     _Th4 = xa_air_m4b_data_bclos(BcloRefs, xa_air_rt_bclo_table(), _Th3),
@@ -13801,32 +16926,1906 @@ xa_air_m4b_rt_data(BcloRefs) ->
 
 %% Emit the M4b `_start` entry: pre-scan GC/worker flags, mmap TC+nursery, detect CPU features, run init, dispatch `xa-cli-main` or `--call`.
 xa_air_m4b_tramp_start_ir(Acc) ->
-    xa_asm(Acc, label("_start"), mov_rm(7, 4, 0), lea_rm(6, 4, 8), mov_ripr("rt_cli_argc", 7), mov_ripr("rt_cli_argv", 6), mov_rr(2, 7), add_ri(2, 1), shl_ri(2, 3), add_rr(2, 6), mov_ripr("rt_cli_envp", 2), and_ri(4, -16), mov_ri(15, 1), label(".Lm4b_pre_lp"), mov_rrip(8, "rt_cli_argc"), cmp_rr(15, 8), jcc("ge", ".Lm4b_pre_dn"), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 15), cmp_ri(7, 0), jcc("e", ".Lm4b_pre_dn"), lea_rip(6, "m4b_fl_dashdash"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("ne", ".Lm4b_pre_dn"), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 15), lea_rip(6, "m4b_fl_sbworker"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_pre_gc"), mov_ri(0, 1), mov_ripr("rt_opt_sbworker", 0), jmp(".Lm4b_pre_nx"), label(".Lm4b_pre_gc"), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 15), lea_rip(6, "m4b_fl_gcsize"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("ne", ".Lm4b_pre_gcsz"), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 15), lea_rip(6, "m4b_fl_gcthresh"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("ne", ".Lm4b_pre_gcsz"), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 15), lea_rip(6, "m4b_fl_gcs"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_pre_nx"), label(".Lm4b_pre_gcsz"), add_ri(15, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(15, 8), jcc("ge", ".Lm4b_pre_dn"), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 15), cmp_ri(7, 0), jcc("e", ".Lm4b_pre_dn"), mov_ri(0, 0), mov_ri(1, 0), label(".Lm4b_num_lp"), movzx_rx8(2, 7, 1), cmp_ri(2, 0), jcc("e", ".Lm4b_num_dn"), sub_ri(2, 48), cmp_ri(2, 0), jcc("l", ".Lm4b_pre_nx"), cmp_ri(2, 9), jcc("g", ".Lm4b_pre_nx"), imul_rri(0, 0, 10), add_rr(0, 2), cmp_ri(0, 1073741824), jcc("le", ".Lm4b_num_nx"), mov_ri(0, 1073741824), label(".Lm4b_num_nx"), add_ri(1, 1), jmp(".Lm4b_num_lp"), label(".Lm4b_num_dn"), cmp_ri(1, 0), jcc("e", ".Lm4b_pre_nx"), cmp_ri(0, 65536), jcc("ae", ".Lm4b_num_ok"), mov_ri(0, 65536), label(".Lm4b_num_ok"), add_ri(0, 4095), and_ri(0, -4096), mov_ripr("rt_semi_size", 0), label(".Lm4b_pre_nx"), add_ri(15, 1), jmp(".Lm4b_pre_lp"), label(".Lm4b_pre_dn"), mov_ri(7, 0), mov_ri(6, 131072), mov_ri(2, 3), mov_ri(10, 34), mov_ri(8, -1), mov_ri(9, 0), mov_ri(0, 9), syscall(), cmp_ri(0, 0), jcc("le", ".Lm4b_oom"), mov_rr(14, 0), mov_ri(7, 4097), mov_rr(6, 14), mov_ri(0, 158), syscall(), cmp_ri(0, 0), jcc("l", ".Lm4b_oom"), mov_gsr(0, 14), mov_ri(11, 7), mov_gsr(65480, 11), mov_rrip(3, "rt_semi_size"), mov_rr(7, 3), call("rt_w1s_init_heap"), cmp_ri(0, 0), jcc("le", ".Lm4b_oom"), mov_rr(2, 0), add_rr(2, 3), mov_gsr(16, 0), mov_gsr(24, 2), mov_gsr(32, 3), mov_rr(12, 0), mov_rr(13, 2), mov_rr(0, 4), sub_ri(0, 6291456), mov_gsr(504, 0), lea_rip(0, "rt_str_empty"), add_ri(0, 2), mov_ripr("rt_val_empty_str", 0), mov_ri(5, 0), mov_ri(3, 7), mov_ri(14, 7), mov_ri(15, 7), call("rt_sigaction_ign_pipe"), call("rt_init_main_stk"), call("m4b_detect_cpu_features"), call("rt_cli_env_telemetry"), test_ri(0, 1), jcc("e", ".Lm4b_env_nogc"), mov_ri(1, 1), mov_ripr("m4b_opt_gcstats", 1), label(".Lm4b_env_nogc"), test_ri(0, 2), jcc("e", ".Lm4b_env_noprof"), mov_ri(1, 1), mov_ripr("m4b_opt_profile", 1), mov_ripr("m4b_opt_profjson", 1), label(".Lm4b_env_noprof"), lea_rip(7, "m4b_str_t_raw"), mov_ri(6, 1), call("rt_intern_buf"), mov_ripr("rt_val_t", 0), call("m4b_parse_cli_dashdash"), call("xa_init_program"), call("rt_freeze_const_globals"), mov_rrip(0, "rt_opt_sbworker"), cmp_ri(0, 0), jcc("e", ".Lm4b_chk_climain"), jmp("rt_sandbox_worker_main"), label(".Lm4b_chk_climain"), lea_rip(7, "xa_exports_table"), lea_rip(6, "m4b_cstr_xa_cli_main"), call("rt_find_export"), cmp_ri(0, 0), jcc("e", ".Lm4b_nocli"), mov_rr(7, 0), mov_ri(6, 0), mov_rr(2, 4), call("rt_call_clo"), mov_rr(14, 0), mov_rrip(0, "m4b_opt_profile"), mov_rrip(1, "m4b_opt_profjson"), or_rr(0, 1), cmp_ri(0, 0), jcc("e", ".Lm4b_climain_gc"), mov_rr(7, 1), call("rt_print_profile"), label(".Lm4b_climain_gc"), mov_rrip(0, "m4b_opt_gcstats"), cmp_ri(0, 0), jcc("e", ".Lm4b_climain_exit"), call("m4b_print_gc_stats"), label(".Lm4b_climain_exit"), mov_ri(7, 0), test_ri(14, 7), jcc("ne", ".Lm4b_do_exit"), mov_rr(7, 14), sar_ri(7, 3), jmp(".Lm4b_do_exit"), label(".Lm4b_nocli"), call("rt_cli_validate_flags"), call("m4b_run_cli_call"), mov_rrip(0, "m4b_opt_profile"), mov_rrip(1, "m4b_opt_profjson"), or_rr(0, 1), cmp_ri(0, 0), jcc("e", ".Lm4b_nocli_gc"), mov_rr(7, 1), call("rt_print_profile"), label(".Lm4b_nocli_gc"), mov_rrip(0, "m4b_opt_gcstats"), cmp_ri(0, 0), jcc("e", ".Lm4b_exit0"), call("m4b_print_gc_stats"), label(".Lm4b_exit0"), mov_ri(7, 0), label(".Lm4b_do_exit"), mov_ri(0, 231), syscall(), label(".Lm4b_oom"), mov_ri(7, 1), mov_ri(0, 231), syscall()).
+    xa_asm(
+        Acc,
+        label("_start"),
+        mov_rm(7, 4, 0),
+        lea_rm(6, 4, 8),
+        mov_ripr("rt_cli_argc", 7),
+        mov_ripr("rt_cli_argv", 6),
+        mov_rr(2, 7),
+        add_ri(2, 1),
+        shl_ri(2, 3),
+        add_rr(2, 6),
+        mov_ripr("rt_cli_envp", 2),
+        and_ri(4, -16),
+        mov_ri(15, 1),
+        label(".Lm4b_pre_lp"),
+        mov_rrip(8, "rt_cli_argc"),
+        cmp_rr(15, 8),
+        jcc("ge", ".Lm4b_pre_dn"),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 15),
+        cmp_ri(7, 0),
+        jcc("e", ".Lm4b_pre_dn"),
+        lea_rip(6, "m4b_fl_dashdash"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("ne", ".Lm4b_pre_dn"),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 15),
+        lea_rip(6, "m4b_fl_sbworker"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_pre_gc"),
+        mov_ri(0, 1),
+        mov_ripr("rt_opt_sbworker", 0),
+        jmp(".Lm4b_pre_nx"),
+        label(".Lm4b_pre_gc"),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 15),
+        lea_rip(6, "m4b_fl_gcsize"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("ne", ".Lm4b_pre_gcsz"),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 15),
+        lea_rip(6, "m4b_fl_gcthresh"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("ne", ".Lm4b_pre_gcsz"),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 15),
+        lea_rip(6, "m4b_fl_gcs"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_pre_nx"),
+        label(".Lm4b_pre_gcsz"),
+        add_ri(15, 1),
+        mov_rrip(8, "rt_cli_argc"),
+        cmp_rr(15, 8),
+        jcc("ge", ".Lm4b_pre_dn"),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 15),
+        cmp_ri(7, 0),
+        jcc("e", ".Lm4b_pre_dn"),
+        mov_ri(0, 0),
+        mov_ri(1, 0),
+        label(".Lm4b_num_lp"),
+        movzx_rx8(2, 7, 1),
+        cmp_ri(2, 0),
+        jcc("e", ".Lm4b_num_dn"),
+        sub_ri(2, 48),
+        cmp_ri(2, 0),
+        jcc("l", ".Lm4b_pre_nx"),
+        cmp_ri(2, 9),
+        jcc("g", ".Lm4b_pre_nx"),
+        imul_rri(0, 0, 10),
+        add_rr(0, 2),
+        cmp_ri(0, 1073741824),
+        jcc("le", ".Lm4b_num_nx"),
+        mov_ri(0, 1073741824),
+        label(".Lm4b_num_nx"),
+        add_ri(1, 1),
+        jmp(".Lm4b_num_lp"),
+        label(".Lm4b_num_dn"),
+        cmp_ri(1, 0),
+        jcc("e", ".Lm4b_pre_nx"),
+        cmp_ri(0, 65536),
+        jcc("ae", ".Lm4b_num_ok"),
+        mov_ri(0, 65536),
+        label(".Lm4b_num_ok"),
+        add_ri(0, 4095),
+        and_ri(0, -4096),
+        mov_ripr("rt_semi_size", 0),
+        label(".Lm4b_pre_nx"),
+        add_ri(15, 1),
+        jmp(".Lm4b_pre_lp"),
+        label(".Lm4b_pre_dn"),
+        mov_ri(7, 0),
+        mov_ri(6, 131072),
+        mov_ri(2, 3),
+        mov_ri(10, 34),
+        mov_ri(8, -1),
+        mov_ri(9, 0),
+        mov_ri(0, 9),
+        syscall(),
+        cmp_ri(0, 0),
+        jcc("le", ".Lm4b_oom"),
+        mov_rr(14, 0),
+        mov_ri(7, 4097),
+        mov_rr(6, 14),
+        mov_ri(0, 158),
+        syscall(),
+        cmp_ri(0, 0),
+        jcc("l", ".Lm4b_oom"),
+        mov_gsr(0, 14),
+        mov_ri(11, 7),
+        mov_gsr(65480, 11),
+        mov_rrip(3, "rt_semi_size"),
+        mov_rr(7, 3),
+        call("rt_w1s_init_heap"),
+        cmp_ri(0, 0),
+        jcc("le", ".Lm4b_oom"),
+        mov_rr(2, 0),
+        add_rr(2, 3),
+        mov_gsr(16, 0),
+        mov_gsr(24, 2),
+        mov_gsr(32, 3),
+        mov_rr(12, 0),
+        mov_rr(13, 2),
+        mov_rr(0, 4),
+        sub_ri(0, 6291456),
+        mov_gsr(504, 0),
+        lea_rip(0, "rt_str_empty"),
+        add_ri(0, 2),
+        mov_ripr("rt_val_empty_str", 0),
+        mov_ri(5, 0),
+        mov_ri(3, 7),
+        mov_ri(14, 7),
+        mov_ri(15, 7),
+        call("rt_sigaction_ign_pipe"),
+        call("rt_init_main_stk"),
+        call("m4b_detect_cpu_features"),
+        call("rt_cli_env_telemetry"),
+        test_ri(0, 1),
+        jcc("e", ".Lm4b_env_nogc"),
+        mov_ri(1, 1),
+        mov_ripr("m4b_opt_gcstats", 1),
+        label(".Lm4b_env_nogc"),
+        test_ri(0, 2),
+        jcc("e", ".Lm4b_env_noprof"),
+        mov_ri(1, 1),
+        mov_ripr("m4b_opt_profile", 1),
+        mov_ripr("m4b_opt_profjson", 1),
+        label(".Lm4b_env_noprof"),
+        lea_rip(7, "m4b_str_t_raw"),
+        mov_ri(6, 1),
+        call("rt_intern_buf"),
+        mov_ripr("rt_val_t", 0),
+        call("m4b_parse_cli_dashdash"),
+        call("xa_init_program"),
+        call("rt_freeze_const_globals"),
+        mov_rrip(0, "rt_opt_sbworker"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_chk_climain"),
+        jmp("rt_sandbox_worker_main"),
+        label(".Lm4b_chk_climain"),
+        lea_rip(7, "xa_exports_table"),
+        lea_rip(6, "m4b_cstr_xa_cli_main"),
+        call("rt_find_export"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_nocli"),
+        mov_rr(7, 0),
+        mov_ri(6, 0),
+        mov_rr(2, 4),
+        call("rt_call_clo"),
+        mov_rr(14, 0),
+        mov_rrip(0, "m4b_opt_profile"),
+        mov_rrip(1, "m4b_opt_profjson"),
+        or_rr(0, 1),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_climain_gc"),
+        mov_rr(7, 1),
+        call("rt_print_profile"),
+        label(".Lm4b_climain_gc"),
+        mov_rrip(0, "m4b_opt_gcstats"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_climain_exit"),
+        call("m4b_print_gc_stats"),
+        label(".Lm4b_climain_exit"),
+        mov_ri(7, 0),
+        test_ri(14, 7),
+        jcc("ne", ".Lm4b_do_exit"),
+        mov_rr(7, 14),
+        sar_ri(7, 3),
+        jmp(".Lm4b_do_exit"),
+        label(".Lm4b_nocli"),
+        call("rt_cli_validate_flags"),
+        call("m4b_run_cli_call"),
+        mov_rrip(0, "m4b_opt_profile"),
+        mov_rrip(1, "m4b_opt_profjson"),
+        or_rr(0, 1),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_nocli_gc"),
+        mov_rr(7, 1),
+        call("rt_print_profile"),
+        label(".Lm4b_nocli_gc"),
+        mov_rrip(0, "m4b_opt_gcstats"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_exit0"),
+        call("m4b_print_gc_stats"),
+        label(".Lm4b_exit0"),
+        mov_ri(7, 0),
+        label(".Lm4b_do_exit"),
+        mov_ri(0, 231),
+        syscall(),
+        label(".Lm4b_oom"),
+        mov_ri(7, 1),
+        mov_ri(0, 231),
+        syscall()
+    ).
 
 %% Emit M4b low-level startup/CLI helpers (`m4b_detect_cpu_features`, `m4b_cstr_eq/len`, `m4b_write_u64`, `m4b_print_gc_stats`, `--` parser).
 xa_air_m4b_tramp_cli_helpers_ir(Acc) ->
-    xa_asm(Acc, label("m4b_detect_cpu_features"), push(3), mov_ri(0, 0), mov_ripr("rt_has_avx2_fma", 0), mov_ripr("rt_has_sha_ni", 0), cpuid(), mov_rr(8, 0), cmp_ri(8, 7), jcc("b", ".Lm4b_cpu_done"), mov_ri(0, 1), cpuid(), mov_rr(9, 1), mov_rr(10, 9), and_ri(10, 402657280), cmp_ri(10, 402657280), jcc("ne", ".Lm4b_cpu_chk_shani"), xor_rr(1, 1), xgetbv(), and_ri(0, 6), cmp_ri(0, 6), jcc("ne", ".Lm4b_cpu_chk_shani"), mov_ri(0, 7), xor_rr(1, 1), cpuid(), test_ri(3, 32), jcc("e", ".Lm4b_cpu_chk_shani"), mov_ri(0, 1), mov_ripr("rt_has_avx2_fma", 0), label(".Lm4b_cpu_chk_shani"), mov_rr(10, 9), and_ri(10, 524800), cmp_ri(10, 524800), jcc("ne", ".Lm4b_cpu_done"), mov_ri(0, 7), xor_rr(1, 1), cpuid(), test_ri(3, 536870912), jcc("e", ".Lm4b_cpu_done"), mov_rrip(8, "rt_cli_envp"), cmp_ri(8, 0), jcc("e", ".Lm4b_cpu_set_shani"), label(".Lm4b_shani_env_lp"), mov_rm(9, 8, 0), cmp_ri(9, 0), jcc("e", ".Lm4b_cpu_set_shani"), add_ri(8, 8), lea_rip(10, "m4b_env_no_shani"), mov_ri(11, 16), label(".Lm4b_shani_env_cmp"), cmp_ri(11, 0), jcc("e", ".Lm4b_shani_env_hit"), movzx_rm8(0, 9, 0), movzx_rm8(2, 10, 0), cmp_rr(0, 2), jcc("ne", ".Lm4b_shani_env_lp"), add_ri(9, 1), add_ri(10, 1), sub_ri(11, 1), jmp(".Lm4b_shani_env_cmp"), label(".Lm4b_shani_env_hit"), movzx_rm8(0, 9, 0), cmp_ri(0, 49), jcc("ne", ".Lm4b_cpu_set_shani"), movzx_rm8(0, 9, 1), cmp_ri(0, 0), jcc("e", ".Lm4b_cpu_done"), label(".Lm4b_cpu_set_shani"), mov_ri(0, 1), mov_ripr("rt_has_sha_ni", 0), label(".Lm4b_cpu_done"), pop(3), ret(), label("m4b_cstr_eq"), mov_ri(2, 0), label(".Lm4b_ce_lp"), movzx_rx8(0, 7, 2), movzx_rx8(1, 6, 2), cmp_rr(0, 1), jcc("ne", ".Lm4b_ce_no"), cmp_ri(0, 0), jcc("e", ".Lm4b_ce_yes"), add_ri(2, 1), jmp(".Lm4b_ce_lp"), label(".Lm4b_ce_yes"), mov_ri(0, 1), ret(), label(".Lm4b_ce_no"), mov_ri(0, 0), ret(), label("m4b_cstr_len"), mov_ri(0, 0), label(".Lm4b_cl_lp"), movzx_rx8(1, 7, 0), cmp_ri(1, 0), jcc("e", ".Lm4b_cl_dn"), add_ri(0, 1), jmp(".Lm4b_cl_lp"), label(".Lm4b_cl_dn"), ret(), label("m4b_write_u64"), push(5), mov_rr(5, 4), sub_ri(4, 32), mov_mr(5, -32, 7), mov_rr(0, 6), mov_rr(8, 5), cmp_ri(0, 0), jcc("ne", ".Lm4b_wu_lp"), sub_ri(8, 1), mov_ri(2, 48), mov_mr8(8, 0, 2), jmp(".Lm4b_wu_wr"), label(".Lm4b_wu_lp"), cmp_ri(0, 0), jcc("e", ".Lm4b_wu_wr"), mov_ri(2, 0), mov_ri(1, 10), div_r(1), add_ri(2, 48), sub_ri(8, 1), mov_mr8(8, 0, 2), jmp(".Lm4b_wu_lp"), label(".Lm4b_wu_wr"), mov_rm(7, 5, -32), mov_rr(6, 8), mov_rr(2, 5), sub_rr(2, 8), call("rt_write_all"), mov_rr(4, 5), pop(5), ret(), label("m4b_print_gc_stats"), push(5), mov_rr(5, 4), mov_ri(7, 2), lea_rip(6, "m4b_msg_gc_pfx"), add_ri(6, 2), call("rt_write_cstr"), mov_ri(7, 2), mov_rgs(6, 144), mov_rgs(0, 152), add_rr(6, 0), call("m4b_write_u64"), mov_ri(7, 2), lea_rip(6, "m4b_msg_gc_peak"), add_ri(6, 2), call("rt_write_cstr"), mov_ri(7, 2), mov_rgs(6, 168), call("m4b_write_u64"), mov_ri(7, 2), lea_rip(6, "m4b_msg_gc_alloc"), add_ri(6, 2), call("rt_write_cstr"), mov_ri(7, 2), mov_rgs(6, 160), mov_rr(0, 12), mov_rgs(1, 16), sub_rr(0, 1), add_rr(6, 0), call("m4b_write_u64"), mov_ri(7, 2), lea_rip(6, "m4b_msg_gc_minor"), add_ri(6, 2), call("rt_write_cstr"), mov_ri(7, 2), mov_rgs(6, 144), call("m4b_write_u64"), mov_ri(7, 2), lea_rip(6, "m4b_msg_gc_major"), add_ri(6, 2), call("rt_write_cstr"), mov_ri(7, 2), mov_rgs(6, 152), call("m4b_write_u64"), mov_ri(7, 2), lea_rip(6, "m4b_msg_gc_wswept"), add_ri(6, 2), call("rt_write_cstr"), mov_ri(7, 2), mov_rrip(6, "rt_weak_swept"), call("m4b_write_u64"), mov_ri(7, 2), lea_rip(6, "m4b_msg_nl"), add_ri(6, 2), call("rt_write_cstr"), pop(5), ret(), label("m4b_parse_cli_dashdash"), push(5), mov_rr(5, 4), push_i(1), push_i(7), sub_ri(4, 16), mov_rrip(8, "rt_cli_argc"), mov_rrip(9, "rt_cli_argv"), mov_ri(10, 1), label(".Lm4b_dd_find"), cmp_rr(10, 8), jcc("ge", ".Lm4b_dd_dn"), mov_mr(5, -24, 10), mov_rx64(7, 9, 10), lea_rip(6, "m4b_fl_dashdash"), call("m4b_cstr_eq"), mov_rm(10, 5, -24), mov_rrip(8, "rt_cli_argc"), mov_rrip(9, "rt_cli_argv"), cmp_ri(0, 0), jcc("ne", ".Lm4b_dd_build"), add_ri(10, 1), jmp(".Lm4b_dd_find"), label(".Lm4b_dd_build"), add_ri(10, 1), mov_mr(5, -24, 10), sub_ri(8, 1), mov_mr(5, -32, 8), mov_ri(0, 7), mov_mr(5, -16, 0), label(".Lm4b_dd_lp"), mov_rm(1, 5, -32), mov_rm(2, 5, -24), cmp_rr(1, 2), jcc("l", ".Lm4b_dd_st"), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), call("rt_w1s_str_from_cstr"), mov_rr(7, 0), mov_rm(6, 5, -16), call("rt_b_cons"), mov_mr(5, -16, 0), mov_rm(1, 5, -32), sub_ri(1, 1), mov_mr(5, -32, 1), jmp(".Lm4b_dd_lp"), label(".Lm4b_dd_st"), mov_rm(0, 5, -16), mov_ripr("rt_user_cli_list", 0), label(".Lm4b_dd_dn"), mov_rr(4, 5), pop(5), ret()).
+    xa_asm(
+        Acc,
+        label("m4b_detect_cpu_features"),
+        push(3),
+        mov_ri(0, 0),
+        mov_ripr("rt_has_avx2_fma", 0),
+        mov_ripr("rt_has_sha_ni", 0),
+        cpuid(),
+        mov_rr(8, 0),
+        cmp_ri(8, 7),
+        jcc("b", ".Lm4b_cpu_done"),
+        mov_ri(0, 1),
+        cpuid(),
+        mov_rr(9, 1),
+        mov_rr(10, 9),
+        and_ri(10, 402657280),
+        cmp_ri(10, 402657280),
+        jcc("ne", ".Lm4b_cpu_chk_shani"),
+        xor_rr(1, 1),
+        xgetbv(),
+        and_ri(0, 6),
+        cmp_ri(0, 6),
+        jcc("ne", ".Lm4b_cpu_chk_shani"),
+        mov_ri(0, 7),
+        xor_rr(1, 1),
+        cpuid(),
+        test_ri(3, 32),
+        jcc("e", ".Lm4b_cpu_chk_shani"),
+        mov_ri(0, 1),
+        mov_ripr("rt_has_avx2_fma", 0),
+        label(".Lm4b_cpu_chk_shani"),
+        mov_rr(10, 9),
+        and_ri(10, 524800),
+        cmp_ri(10, 524800),
+        jcc("ne", ".Lm4b_cpu_done"),
+        mov_ri(0, 7),
+        xor_rr(1, 1),
+        cpuid(),
+        test_ri(3, 536870912),
+        jcc("e", ".Lm4b_cpu_done"),
+        mov_rrip(8, "rt_cli_envp"),
+        cmp_ri(8, 0),
+        jcc("e", ".Lm4b_cpu_set_shani"),
+        label(".Lm4b_shani_env_lp"),
+        mov_rm(9, 8, 0),
+        cmp_ri(9, 0),
+        jcc("e", ".Lm4b_cpu_set_shani"),
+        add_ri(8, 8),
+        lea_rip(10, "m4b_env_no_shani"),
+        mov_ri(11, 16),
+        label(".Lm4b_shani_env_cmp"),
+        cmp_ri(11, 0),
+        jcc("e", ".Lm4b_shani_env_hit"),
+        movzx_rm8(0, 9, 0),
+        movzx_rm8(2, 10, 0),
+        cmp_rr(0, 2),
+        jcc("ne", ".Lm4b_shani_env_lp"),
+        add_ri(9, 1),
+        add_ri(10, 1),
+        sub_ri(11, 1),
+        jmp(".Lm4b_shani_env_cmp"),
+        label(".Lm4b_shani_env_hit"),
+        movzx_rm8(0, 9, 0),
+        cmp_ri(0, 49),
+        jcc("ne", ".Lm4b_cpu_set_shani"),
+        movzx_rm8(0, 9, 1),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_cpu_done"),
+        label(".Lm4b_cpu_set_shani"),
+        mov_ri(0, 1),
+        mov_ripr("rt_has_sha_ni", 0),
+        label(".Lm4b_cpu_done"),
+        pop(3),
+        ret(),
+        label("m4b_cstr_eq"),
+        mov_ri(2, 0),
+        label(".Lm4b_ce_lp"),
+        movzx_rx8(0, 7, 2),
+        movzx_rx8(1, 6, 2),
+        cmp_rr(0, 1),
+        jcc("ne", ".Lm4b_ce_no"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_ce_yes"),
+        add_ri(2, 1),
+        jmp(".Lm4b_ce_lp"),
+        label(".Lm4b_ce_yes"),
+        mov_ri(0, 1),
+        ret(),
+        label(".Lm4b_ce_no"),
+        mov_ri(0, 0),
+        ret(),
+        label("m4b_cstr_len"),
+        mov_ri(0, 0),
+        label(".Lm4b_cl_lp"),
+        movzx_rx8(1, 7, 0),
+        cmp_ri(1, 0),
+        jcc("e", ".Lm4b_cl_dn"),
+        add_ri(0, 1),
+        jmp(".Lm4b_cl_lp"),
+        label(".Lm4b_cl_dn"),
+        ret(),
+        label("m4b_write_u64"),
+        push(5),
+        mov_rr(5, 4),
+        sub_ri(4, 32),
+        mov_mr(5, -32, 7),
+        mov_rr(0, 6),
+        mov_rr(8, 5),
+        cmp_ri(0, 0),
+        jcc("ne", ".Lm4b_wu_lp"),
+        sub_ri(8, 1),
+        mov_ri(2, 48),
+        mov_mr8(8, 0, 2),
+        jmp(".Lm4b_wu_wr"),
+        label(".Lm4b_wu_lp"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_wu_wr"),
+        mov_ri(2, 0),
+        mov_ri(1, 10),
+        div_r(1),
+        add_ri(2, 48),
+        sub_ri(8, 1),
+        mov_mr8(8, 0, 2),
+        jmp(".Lm4b_wu_lp"),
+        label(".Lm4b_wu_wr"),
+        mov_rm(7, 5, -32),
+        mov_rr(6, 8),
+        mov_rr(2, 5),
+        sub_rr(2, 8),
+        call("rt_write_all"),
+        mov_rr(4, 5),
+        pop(5),
+        ret(),
+        label("m4b_print_gc_stats"),
+        push(5),
+        mov_rr(5, 4),
+        mov_ri(7, 2),
+        lea_rip(6, "m4b_msg_gc_pfx"),
+        add_ri(6, 2),
+        call("rt_write_cstr"),
+        mov_ri(7, 2),
+        mov_rgs(6, 144),
+        mov_rgs(0, 152),
+        add_rr(6, 0),
+        call("m4b_write_u64"),
+        mov_ri(7, 2),
+        lea_rip(6, "m4b_msg_gc_peak"),
+        add_ri(6, 2),
+        call("rt_write_cstr"),
+        mov_ri(7, 2),
+        mov_rgs(6, 168),
+        call("m4b_write_u64"),
+        mov_ri(7, 2),
+        lea_rip(6, "m4b_msg_gc_alloc"),
+        add_ri(6, 2),
+        call("rt_write_cstr"),
+        mov_ri(7, 2),
+        mov_rgs(6, 160),
+        mov_rr(0, 12),
+        mov_rgs(1, 16),
+        sub_rr(0, 1),
+        add_rr(6, 0),
+        call("m4b_write_u64"),
+        mov_ri(7, 2),
+        lea_rip(6, "m4b_msg_gc_minor"),
+        add_ri(6, 2),
+        call("rt_write_cstr"),
+        mov_ri(7, 2),
+        mov_rgs(6, 144),
+        call("m4b_write_u64"),
+        mov_ri(7, 2),
+        lea_rip(6, "m4b_msg_gc_major"),
+        add_ri(6, 2),
+        call("rt_write_cstr"),
+        mov_ri(7, 2),
+        mov_rgs(6, 152),
+        call("m4b_write_u64"),
+        mov_ri(7, 2),
+        lea_rip(6, "m4b_msg_gc_wswept"),
+        add_ri(6, 2),
+        call("rt_write_cstr"),
+        mov_ri(7, 2),
+        mov_rrip(6, "rt_weak_swept"),
+        call("m4b_write_u64"),
+        mov_ri(7, 2),
+        lea_rip(6, "m4b_msg_nl"),
+        add_ri(6, 2),
+        call("rt_write_cstr"),
+        pop(5),
+        ret(),
+        label("m4b_parse_cli_dashdash"),
+        push(5),
+        mov_rr(5, 4),
+        push_i(1),
+        push_i(7),
+        sub_ri(4, 16),
+        mov_rrip(8, "rt_cli_argc"),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_ri(10, 1),
+        label(".Lm4b_dd_find"),
+        cmp_rr(10, 8),
+        jcc("ge", ".Lm4b_dd_dn"),
+        mov_mr(5, -24, 10),
+        mov_rx64(7, 9, 10),
+        lea_rip(6, "m4b_fl_dashdash"),
+        call("m4b_cstr_eq"),
+        mov_rm(10, 5, -24),
+        mov_rrip(8, "rt_cli_argc"),
+        mov_rrip(9, "rt_cli_argv"),
+        cmp_ri(0, 0),
+        jcc("ne", ".Lm4b_dd_build"),
+        add_ri(10, 1),
+        jmp(".Lm4b_dd_find"),
+        label(".Lm4b_dd_build"),
+        add_ri(10, 1),
+        mov_mr(5, -24, 10),
+        sub_ri(8, 1),
+        mov_mr(5, -32, 8),
+        mov_ri(0, 7),
+        mov_mr(5, -16, 0),
+        label(".Lm4b_dd_lp"),
+        mov_rm(1, 5, -32),
+        mov_rm(2, 5, -24),
+        cmp_rr(1, 2),
+        jcc("l", ".Lm4b_dd_st"),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        call("rt_w1s_str_from_cstr"),
+        mov_rr(7, 0),
+        mov_rm(6, 5, -16),
+        call("rt_b_cons"),
+        mov_mr(5, -16, 0),
+        mov_rm(1, 5, -32),
+        sub_ri(1, 1),
+        mov_mr(5, -32, 1),
+        jmp(".Lm4b_dd_lp"),
+        label(".Lm4b_dd_st"),
+        mov_rm(0, 5, -16),
+        mov_ripr("rt_user_cli_list", 0),
+        label(".Lm4b_dd_dn"),
+        mov_rr(4, 5),
+        pop(5),
+        ret()
+    ).
 
 %% Emit `m4b_run_cli_call` parsing `--call`, `--arg`, `--int-arg`, `--args`, `--file-arg`, `--jit-aln`, `--bench`, `--out*`, and invoking exports.
 xa_air_m4b_tramp_cli_call_ir(Acc) ->
-    xa_asm(Acc, label("m4b_run_cli_call"), push(5), mov_rr(5, 4), push_i(3), push_i(7), push_i(7), push_i(7), sub_ri(4, 48), mov_ri(0, 1), mov_mr(5, -40, 0), label(".Lm4b_cf_lp"), mov_rm(1, 5, -40), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_dn"), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_dashdash"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("ne", ".Lm4b_cf_dn"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_call"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_arg"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(0, 9, 1), mov_ripr("m4b_opt_call_cstr", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_arg"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_arg"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_intarg"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), call("rt_w1s_str_from_cstr"), mov_rr(7, 0), mov_rm(6, 5, -16), call("rt_b_cons"), mov_mr(5, -16, 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_intarg"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_intarg"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_args"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), mov_mr(5, -48, 7), call("m4b_cstr_len"), mov_rm(7, 5, -48), mov_rr(6, 0), call("rt_cstr_to_num"), mov_rr(7, 0), mov_rm(6, 5, -16), call("rt_b_cons"), mov_mr(5, -16, 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_args"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_args"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_bench"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), call("rt_w1s_str_from_cstr"), mov_rr(7, 0), call("rt_b_parse_lisp"), mov_rr(7, 0), call("rt_cli_args_list"), mov_mr(5, -24, 0), label(".Lm4b_cfa_lp"), mov_rm(0, 5, -24), mov_rr(1, 0), and_ri(1, 7), cmp_ri(1, 1), jcc("ne", ".Lm4b_cf_nx"), mov_rm(7, 0, 7), mov_rm(2, 0, 15), mov_mr(5, -24, 2), mov_rm(6, 5, -16), call("rt_b_cons"), mov_mr(5, -16, 0), jmp(".Lm4b_cfa_lp"), label(".Lm4b_cf_bench"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_bench"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_gcs"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), mov_ri(0, 0), mov_ri(1, 0), label(".Lm4b_bn_lp"), movzx_rx8(2, 7, 1), cmp_ri(2, 0), jcc("e", ".Lm4b_bn_dn"), sub_ri(2, 48), cmp_ri(2, 0), jcc("l", ".Lm4b_cf_bad"), cmp_ri(2, 9), jcc("g", ".Lm4b_cf_bad"), imul_rri(0, 0, 10), add_rr(0, 2), add_ri(1, 1), cmp_ri(1, 18), jcc("g", ".Lm4b_cf_bad"), jmp(".Lm4b_bn_lp"), label(".Lm4b_bn_dn"), cmp_ri(1, 0), jcc("e", ".Lm4b_cf_bad"), mov_ripr("m4b_opt_bench", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_gcs"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_gcstats"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_raw"), mov_ri(0, 1), mov_ripr("m4b_opt_gcstats", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_raw"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_raw"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_skipgc"), mov_ri(0, 1), mov_ripr("m4b_opt_raw", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_skipgc"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_filearg"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("ne", ".Lm4b_cf_do_filearg"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_filearg2"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_alnfilearg"), label(".Lm4b_cf_do_filearg"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), call("rt_cli_file_arg"), mov_rr(7, 0), mov_rm(6, 5, -16), call("rt_b_cons"), mov_mr(5, -16, 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_alnfilearg"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_alnfilearg"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_alnmanifest"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), call("rt_cli_aln_file_arg"), mov_rr(7, 0), mov_rm(6, 5, -16), call("rt_b_cons"), mov_mr(5, -16, 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_alnmanifest"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_alnmanifest"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_out"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), call("rt_cli_aln_manifest"), mov_rr(7, 0), mov_rm(6, 5, -16), call("rt_b_cons"), mov_mr(5, -16, 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_out"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_out"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_outelf"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(0, 9, 1), mov_ripr("m4b_opt_out_cstr", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_outelf"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_outelf"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_outelfhex"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(0, 9, 1), mov_ripr("m4b_opt_outelf_cstr", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_outelfhex"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_outelfhex"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_jitaln"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(0, 9, 1), mov_ripr("m4b_opt_outelfhex_cstr", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_jitaln"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_jitaln"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_prof"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(0, 9, 1), mov_ripr("m4b_opt_jit_cstr", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_prof"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_profile"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_profj"), mov_ri(0, 1), mov_ripr("m4b_opt_profile", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_profj"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_profjson"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_fmtp"), mov_ri(0, 1), mov_ripr("m4b_opt_profile", 0), mov_ripr("m4b_opt_profjson", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_fmtp"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_fmtprog"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_compd"), mov_ri(0, 1), mov_ripr("m4b_opt_fmtprog", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_compd"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_compd"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_rinit"), mov_ri(0, 1), mov_ripr("m4b_opt_compd", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_rinit"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_rinit"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_rstep"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(0, 9, 1), mov_ripr("m4b_opt_rinit", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_rstep"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_rstep"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_rreply"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(0, 9, 1), mov_ripr("m4b_opt_rstep", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_rreply"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_rreply"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_tsep"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(0, 9, 1), mov_ripr("m4b_opt_rreply", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_tsep"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_tsep"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_sfile"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(0, 9, 1), mov_ripr("m4b_opt_tsep", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_sfile"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_sfile"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_skgc2"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(0, 9, 1), mov_ripr("m4b_opt_sfile", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_skgc2"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_gcsize"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("ne", ".Lm4b_cf_sk1"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_gcthresh"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("ne", ".Lm4b_cf_sk1"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_gcs"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_nx"), label(".Lm4b_cf_sk1"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), label(".Lm4b_cf_nx"), mov_rm(1, 5, -40), add_ri(1, 1), mov_mr(5, -40, 1), jmp(".Lm4b_cf_lp"), label(".Lm4b_cf_dn"), mov_rm(7, 5, -16), call("rt_b_reverse"), mov_ripr("rt_cli_call_args", 0), mov_rrip(0, "m4b_opt_compd"), cmp_ri(0, 0), jcc("e", ".Lm4b_rc_chkrepl"), call("rt_cli_run_comp_daemon"), jmp(".Lm4b_rc_ret"), label(".Lm4b_rc_chkrepl"), mov_rrip(7, "m4b_opt_rinit"), cmp_ri(7, 0), jcc("e", ".Lm4b_rc_chkjit"), mov_rrip(6, "m4b_opt_rstep"), mov_rrip(2, "m4b_opt_rreply"), mov_rrip(1, "m4b_opt_tsep"), mov_rrip(8, "m4b_opt_sfile"), mov_rrip(9, "m4b_opt_raw"), call("rt_cli_run_repl"), jmp(".Lm4b_rc_ret"), label(".Lm4b_rc_chkjit"), mov_rrip(7, "m4b_opt_jit_cstr"), cmp_ri(7, 0), jcc("e", ".Lm4b_rc_nojit"), call("rt_cli_aln_file_arg"), mov_rr(7, 0), mov_rrip(6, "m4b_opt_call_cstr"), mov_rrip(2, "rt_cli_call_args"), call("rt_w2s_jit_cli_exec"), mov_mr(5, -32, 0), mov_rrip(6, "m4b_opt_call_cstr"), cmp_ri(6, 0), jcc("e", ".Lm4b_rc_ret"), jmp(".Lm4b_rc_out"), label(".Lm4b_rc_nojit"), mov_rrip(6, "m4b_opt_call_cstr"), cmp_ri(6, 0), jcc("e", ".Lm4b_rc_ret"), lea_rip(7, "xa_exports_table"), call("rt_find_export"), cmp_ri(0, 0), jcc("ne", ".Lm4b_rc_found"), lea_rip(7, "m4b_msg_bad_call"), add_ri(7, 2), call("rt_fatal_str"), label(".Lm4b_rc_found"), mov_mr(5, -64, 0), mov_rrip(1, "m4b_opt_bench"), cmp_ri(1, 0), jcc("g", ".Lm4b_rc_hi"), mov_ri(1, 1), label(".Lm4b_rc_hi"), mov_mr(5, -48, 1), mov_mr(5, -56, 1), mov_rrip(0, "m4b_opt_bench"), cmp_ri(0, 0), jcc("le", ".Lm4b_rc_blp"), mov_ri(0, 228), mov_ri(7, 1), lea_rip(6, "m4b_bench_ts0"), syscall(), label(".Lm4b_rc_blp"), mov_rm(7, 5, -64), mov_rrip(6, "rt_cli_call_args"), call("rt_apply_list"), mov_mr(5, -32, 0), mov_rm(1, 5, -56), sub_ri(1, 1), mov_mr(5, -56, 1), cmp_ri(1, 0), jcc("g", ".Lm4b_rc_blp"), mov_rrip(0, "m4b_opt_bench"), cmp_ri(0, 0), jcc("le", ".Lm4b_rc_out"), mov_ri(0, 228), mov_ri(7, 1), lea_rip(6, "m4b_bench_ts1"), syscall(), mov_rrip(0, "m4b_bench_ts1"), mov_rrip(1, "m4b_bench_ts0"), sub_rr(0, 1), mov_ri(2, 1000000000), imul_rr(0, 2), lea_rip(8, "m4b_bench_ts1"), mov_rm(1, 8, 8), add_rr(0, 1), lea_rip(8, "m4b_bench_ts0"), mov_rm(1, 8, 8), sub_rr(0, 1), mov_rm(1, 5, -48), mov_ri(2, 1000), imul_rr(1, 2), mov_ri(2, 0), div_r(1), mov_ri(1, 1000), mov_ri(2, 0), div_r(1), mov_mr(5, -72, 0), mov_mr(5, -80, 2), mov_ri(7, 2), lea_rip(6, "m4b_msg_bench_pfx"), add_ri(6, 2), call("rt_write_cstr"), mov_rm(6, 5, -72), mov_ri(7, 2), call("m4b_write_u64"), mov_ri(7, 2), lea_rip(6, "m4b_msg_dot"), add_ri(6, 2), call("rt_write_cstr"), mov_rm(6, 5, -80), mov_ri(7, 2), call("m4b_write_u64"), mov_ri(7, 2), lea_rip(6, "m4b_msg_nl"), add_ri(6, 2), call("rt_write_cstr"), label(".Lm4b_rc_out"), mov_rm(7, 5, -32), mov_rrip(6, "m4b_opt_fmtprog"), cmp_ri(6, 0), jcc("e", ".Lm4b_rc_raw"), mov_ri(6, 2), jmp(".Lm4b_rc_emit"), label(".Lm4b_rc_raw"), mov_rrip(6, "m4b_opt_raw"), label(".Lm4b_rc_emit"), mov_rrip(2, "m4b_opt_out_cstr"), mov_rrip(1, "m4b_opt_outelf_cstr"), mov_rrip(8, "m4b_opt_outelfhex_cstr"), call("rt_cli_emit_result"), call("rt_w2s_jit_cli_cleanup"), label(".Lm4b_rc_ret"), mov_rr(4, 5), pop(5), ret(), label(".Lm4b_cf_bad"), mov_ri(7, 2), lea_rip(6, "m4b_msg_bad_cli"), add_ri(6, 2), call("rt_write_cstr"), mov_ri(7, 2), mov_ri(0, 231), syscall()).
+    xa_asm(
+        Acc,
+        label("m4b_run_cli_call"),
+        push(5),
+        mov_rr(5, 4),
+        push_i(3),
+        push_i(7),
+        push_i(7),
+        push_i(7),
+        sub_ri(4, 48),
+        mov_ri(0, 1),
+        mov_mr(5, -40, 0),
+        label(".Lm4b_cf_lp"),
+        mov_rm(1, 5, -40),
+        mov_rrip(8, "rt_cli_argc"),
+        cmp_rr(1, 8),
+        jcc("ge", ".Lm4b_cf_dn"),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_dashdash"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("ne", ".Lm4b_cf_dn"),
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_call"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_cf_arg"),
+        mov_rm(1, 5, -40),
+        add_ri(1, 1),
+        mov_rrip(8, "rt_cli_argc"),
+        cmp_rr(1, 8),
+        jcc("ge", ".Lm4b_cf_bad"),
+        mov_mr(5, -40, 1),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(0, 9, 1),
+        mov_ripr("m4b_opt_call_cstr", 0),
+        jmp(".Lm4b_cf_nx"),
+        label(".Lm4b_cf_arg"),
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_arg"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_cf_intarg"),
+        mov_rm(1, 5, -40),
+        add_ri(1, 1),
+        mov_rrip(8, "rt_cli_argc"),
+        cmp_rr(1, 8),
+        jcc("ge", ".Lm4b_cf_bad"),
+        mov_mr(5, -40, 1),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        call("rt_w1s_str_from_cstr"),
+        mov_rr(7, 0),
+        mov_rm(6, 5, -16),
+        call("rt_b_cons"),
+        mov_mr(5, -16, 0),
+        jmp(".Lm4b_cf_nx"),
+        label(".Lm4b_cf_intarg"),
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_intarg"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_cf_args"),
+        mov_rm(1, 5, -40),
+        add_ri(1, 1),
+        mov_rrip(8, "rt_cli_argc"),
+        cmp_rr(1, 8),
+        jcc("ge", ".Lm4b_cf_bad"),
+        mov_mr(5, -40, 1),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        mov_mr(5, -48, 7),
+        call("m4b_cstr_len"),
+        mov_rm(7, 5, -48),
+        mov_rr(6, 0),
+        call("rt_cstr_to_num"),
+        mov_rr(7, 0),
+        mov_rm(6, 5, -16),
+        call("rt_b_cons"),
+        mov_mr(5, -16, 0),
+        jmp(".Lm4b_cf_nx"),
+        label(".Lm4b_cf_args"),
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_args"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_cf_bench"),
+        mov_rm(1, 5, -40),
+        add_ri(1, 1),
+        mov_rrip(8, "rt_cli_argc"),
+        cmp_rr(1, 8),
+        jcc("ge", ".Lm4b_cf_bad"),
+        mov_mr(5, -40, 1),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        call("rt_w1s_str_from_cstr"),
+        mov_rr(7, 0),
+        call("rt_b_parse_lisp"),
+        mov_rr(7, 0),
+        call("rt_cli_args_list"),
+        mov_mr(5, -24, 0),
+        label(".Lm4b_cfa_lp"),
+        mov_rm(0, 5, -24),
+        mov_rr(1, 0),
+        and_ri(1, 7),
+        cmp_ri(1, 1),
+        jcc("ne", ".Lm4b_cf_nx"),
+        mov_rm(7, 0, 7),
+        mov_rm(2, 0, 15),
+        mov_mr(5, -24, 2),
+        mov_rm(6, 5, -16),
+        call("rt_b_cons"),
+        mov_mr(5, -16, 0),
+        jmp(".Lm4b_cfa_lp"),
+        label(".Lm4b_cf_bench"),
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_bench"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_cf_gcs"),
+        mov_rm(1, 5, -40),
+        add_ri(1, 1),
+        mov_rrip(8, "rt_cli_argc"),
+        cmp_rr(1, 8),
+        jcc("ge", ".Lm4b_cf_bad"),
+        mov_mr(5, -40, 1),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        mov_ri(0, 0),
+        mov_ri(1, 0),
+        label(".Lm4b_bn_lp"),
+        movzx_rx8(2, 7, 1),
+        cmp_ri(2, 0),
+        jcc("e", ".Lm4b_bn_dn"),
+        sub_ri(2, 48),
+        cmp_ri(2, 0),
+        jcc("l", ".Lm4b_cf_bad"),
+        cmp_ri(2, 9),
+        jcc("g", ".Lm4b_cf_bad"),
+        imul_rri(0, 0, 10),
+        add_rr(0, 2),
+        add_ri(1, 1),
+        cmp_ri(1, 18),
+        jcc("g", ".Lm4b_cf_bad"),
+        jmp(".Lm4b_bn_lp"),
+        label(".Lm4b_bn_dn"),
+        cmp_ri(1, 0),
+        jcc("e", ".Lm4b_cf_bad"),
+        mov_ripr("m4b_opt_bench", 0),
+        jmp(".Lm4b_cf_nx"),
+        label(".Lm4b_cf_gcs"),
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_gcstats"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_cf_raw"),
+        mov_ri(0, 1),
+        mov_ripr("m4b_opt_gcstats", 0),
+        jmp(".Lm4b_cf_nx"),
+        label(".Lm4b_cf_raw"),
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_raw"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_cf_skipgc"),
+        mov_ri(0, 1),
+        mov_ripr("m4b_opt_raw", 0),
+        jmp(".Lm4b_cf_nx"),
+        label(".Lm4b_cf_skipgc"),
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_filearg"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("ne", ".Lm4b_cf_do_filearg"),
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_filearg2"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_cf_alnfilearg"),
+        label(".Lm4b_cf_do_filearg"),
+        mov_rm(1, 5, -40),
+        add_ri(1, 1),
+        mov_rrip(8, "rt_cli_argc"),
+        cmp_rr(1, 8),
+        jcc("ge", ".Lm4b_cf_bad"),
+        mov_mr(5, -40, 1),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        call("rt_cli_file_arg"),
+        mov_rr(7, 0),
+        mov_rm(6, 5, -16),
+        call("rt_b_cons"),
+        mov_mr(5, -16, 0),
+        jmp(".Lm4b_cf_nx"),
+        label(".Lm4b_cf_alnfilearg"),
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_alnfilearg"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_cf_alnmanifest"),
+        mov_rm(1, 5, -40),
+        add_ri(1, 1),
+        mov_rrip(8, "rt_cli_argc"),
+        cmp_rr(1, 8),
+        jcc("ge", ".Lm4b_cf_bad"),
+        mov_mr(5, -40, 1),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        call("rt_cli_aln_file_arg"),
+        mov_rr(7, 0),
+        mov_rm(6, 5, -16),
+        call("rt_b_cons"),
+        mov_mr(5, -16, 0),
+        jmp(".Lm4b_cf_nx"),
+        label(".Lm4b_cf_alnmanifest"),
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_alnmanifest"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_cf_out"),
+        mov_rm(1, 5, -40),
+        add_ri(1, 1),
+        mov_rrip(8, "rt_cli_argc"),
+        cmp_rr(1, 8),
+        jcc("ge", ".Lm4b_cf_bad"),
+        mov_mr(5, -40, 1),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        call("rt_cli_aln_manifest"),
+        mov_rr(7, 0),
+        mov_rm(6, 5, -16),
+        call("rt_b_cons"),
+        mov_mr(5, -16, 0),
+        jmp(".Lm4b_cf_nx"),
+        label(".Lm4b_cf_out"),
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_out"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_cf_outelf"),
+        mov_rm(1, 5, -40),
+        add_ri(1, 1),
+        mov_rrip(8, "rt_cli_argc"),
+        cmp_rr(1, 8),
+        jcc("ge", ".Lm4b_cf_bad"),
+        mov_mr(5, -40, 1),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(0, 9, 1),
+        mov_ripr("m4b_opt_out_cstr", 0),
+        jmp(".Lm4b_cf_nx"),
+        label(".Lm4b_cf_outelf"),
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_outelf"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_cf_outelfhex"),
+        mov_rm(1, 5, -40),
+        add_ri(1, 1),
+        mov_rrip(8, "rt_cli_argc"),
+        cmp_rr(1, 8),
+        jcc("ge", ".Lm4b_cf_bad"),
+        mov_mr(5, -40, 1),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(0, 9, 1),
+        mov_ripr("m4b_opt_outelf_cstr", 0),
+        jmp(".Lm4b_cf_nx"),
+        label(".Lm4b_cf_outelfhex"),
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_outelfhex"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_cf_jitaln"),
+        mov_rm(1, 5, -40),
+        add_ri(1, 1),
+        mov_rrip(8, "rt_cli_argc"),
+        cmp_rr(1, 8),
+        jcc("ge", ".Lm4b_cf_bad"),
+        mov_mr(5, -40, 1),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(0, 9, 1),
+        mov_ripr("m4b_opt_outelfhex_cstr", 0),
+        jmp(".Lm4b_cf_nx"),
+        label(".Lm4b_cf_jitaln"),
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_jitaln"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_cf_prof"),
+        mov_rm(1, 5, -40),
+        add_ri(1, 1),
+        mov_rrip(8, "rt_cli_argc"),
+        cmp_rr(1, 8),
+        jcc("ge", ".Lm4b_cf_bad"),
+        mov_mr(5, -40, 1),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(0, 9, 1),
+        mov_ripr("m4b_opt_jit_cstr", 0),
+        jmp(".Lm4b_cf_nx"),
+        label(".Lm4b_cf_prof"),
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_profile"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_cf_profj"),
+        mov_ri(0, 1),
+        mov_ripr("m4b_opt_profile", 0),
+        jmp(".Lm4b_cf_nx"),
+        label(".Lm4b_cf_profj"),
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_profjson"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_cf_fmtp"),
+        mov_ri(0, 1),
+        mov_ripr("m4b_opt_profile", 0),
+        mov_ripr("m4b_opt_profjson", 0),
+        jmp(".Lm4b_cf_nx"),
+        label(".Lm4b_cf_fmtp"),
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_fmtprog"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_cf_compd"),
+        mov_ri(0, 1),
+        mov_ripr("m4b_opt_fmtprog", 0),
+        jmp(".Lm4b_cf_nx"),
+        label(".Lm4b_cf_compd"),
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_compd"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_cf_rinit"),
+        mov_ri(0, 1),
+        mov_ripr("m4b_opt_compd", 0),
+        jmp(".Lm4b_cf_nx"),
+        label(".Lm4b_cf_rinit"),
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_rinit"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_cf_rstep"),
+        mov_rm(1, 5, -40),
+        add_ri(1, 1),
+        mov_rrip(8, "rt_cli_argc"),
+        cmp_rr(1, 8),
+        jcc("ge", ".Lm4b_cf_bad"),
+        mov_mr(5, -40, 1),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(0, 9, 1),
+        mov_ripr("m4b_opt_rinit", 0),
+        jmp(".Lm4b_cf_nx"),
+        label(".Lm4b_cf_rstep"),
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_rstep"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_cf_rreply"),
+        mov_rm(1, 5, -40),
+        add_ri(1, 1),
+        mov_rrip(8, "rt_cli_argc"),
+        cmp_rr(1, 8),
+        jcc("ge", ".Lm4b_cf_bad"),
+        mov_mr(5, -40, 1),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(0, 9, 1),
+        mov_ripr("m4b_opt_rstep", 0),
+        jmp(".Lm4b_cf_nx"),
+        label(".Lm4b_cf_rreply"),
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_rreply"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_cf_tsep"),
+        mov_rm(1, 5, -40),
+        add_ri(1, 1),
+        mov_rrip(8, "rt_cli_argc"),
+        cmp_rr(1, 8),
+        jcc("ge", ".Lm4b_cf_bad"),
+        mov_mr(5, -40, 1),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(0, 9, 1),
+        mov_ripr("m4b_opt_rreply", 0),
+        jmp(".Lm4b_cf_nx"),
+        label(".Lm4b_cf_tsep"),
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_tsep"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_cf_sfile"),
+        mov_rm(1, 5, -40),
+        add_ri(1, 1),
+        mov_rrip(8, "rt_cli_argc"),
+        cmp_rr(1, 8),
+        jcc("ge", ".Lm4b_cf_bad"),
+        mov_mr(5, -40, 1),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(0, 9, 1),
+        mov_ripr("m4b_opt_tsep", 0),
+        jmp(".Lm4b_cf_nx"),
+        label(".Lm4b_cf_sfile"),
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_sfile"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_cf_skgc2"),
+        mov_rm(1, 5, -40),
+        add_ri(1, 1),
+        mov_rrip(8, "rt_cli_argc"),
+        cmp_rr(1, 8),
+        jcc("ge", ".Lm4b_cf_bad"),
+        mov_mr(5, -40, 1),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(0, 9, 1),
+        mov_ripr("m4b_opt_sfile", 0),
+        jmp(".Lm4b_cf_nx"),
+        label(".Lm4b_cf_skgc2"),
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_gcsize"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("ne", ".Lm4b_cf_sk1"),
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_gcthresh"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("ne", ".Lm4b_cf_sk1"),
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_gcs"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_cf_nx"),
+        label(".Lm4b_cf_sk1"),
+        mov_rm(1, 5, -40),
+        add_ri(1, 1),
+        mov_rrip(8, "rt_cli_argc"),
+        cmp_rr(1, 8),
+        jcc("ge", ".Lm4b_cf_bad"),
+        mov_mr(5, -40, 1),
+        label(".Lm4b_cf_nx"),
+        mov_rm(1, 5, -40),
+        add_ri(1, 1),
+        mov_mr(5, -40, 1),
+        jmp(".Lm4b_cf_lp"),
+        label(".Lm4b_cf_dn"),
+        mov_rm(7, 5, -16),
+        call("rt_b_reverse"),
+        mov_ripr("rt_cli_call_args", 0),
+        mov_rrip(0, "m4b_opt_compd"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_rc_chkrepl"),
+        call("rt_cli_run_comp_daemon"),
+        jmp(".Lm4b_rc_ret"),
+        label(".Lm4b_rc_chkrepl"),
+        mov_rrip(7, "m4b_opt_rinit"),
+        cmp_ri(7, 0),
+        jcc("e", ".Lm4b_rc_chkjit"),
+        mov_rrip(6, "m4b_opt_rstep"),
+        mov_rrip(2, "m4b_opt_rreply"),
+        mov_rrip(1, "m4b_opt_tsep"),
+        mov_rrip(8, "m4b_opt_sfile"),
+        mov_rrip(9, "m4b_opt_raw"),
+        call("rt_cli_run_repl"),
+        jmp(".Lm4b_rc_ret"),
+        label(".Lm4b_rc_chkjit"),
+        mov_rrip(7, "m4b_opt_jit_cstr"),
+        cmp_ri(7, 0),
+        jcc("e", ".Lm4b_rc_nojit"),
+        call("rt_cli_aln_file_arg"),
+        mov_rr(7, 0),
+        mov_rrip(6, "m4b_opt_call_cstr"),
+        mov_rrip(2, "rt_cli_call_args"),
+        call("rt_w2s_jit_cli_exec"),
+        mov_mr(5, -32, 0),
+        mov_rrip(6, "m4b_opt_call_cstr"),
+        cmp_ri(6, 0),
+        jcc("e", ".Lm4b_rc_ret"),
+        jmp(".Lm4b_rc_out"),
+        label(".Lm4b_rc_nojit"),
+        mov_rrip(6, "m4b_opt_call_cstr"),
+        cmp_ri(6, 0),
+        jcc("e", ".Lm4b_rc_ret"),
+        lea_rip(7, "xa_exports_table"),
+        call("rt_find_export"),
+        cmp_ri(0, 0),
+        jcc("ne", ".Lm4b_rc_found"),
+        lea_rip(7, "m4b_msg_bad_call"),
+        add_ri(7, 2),
+        call("rt_fatal_str"),
+        label(".Lm4b_rc_found"),
+        mov_mr(5, -64, 0),
+        mov_rrip(1, "m4b_opt_bench"),
+        cmp_ri(1, 0),
+        jcc("g", ".Lm4b_rc_hi"),
+        mov_ri(1, 1),
+        label(".Lm4b_rc_hi"),
+        mov_mr(5, -48, 1),
+        mov_mr(5, -56, 1),
+        mov_rrip(0, "m4b_opt_bench"),
+        cmp_ri(0, 0),
+        jcc("le", ".Lm4b_rc_blp"),
+        mov_ri(0, 228),
+        mov_ri(7, 1),
+        lea_rip(6, "m4b_bench_ts0"),
+        syscall(),
+        label(".Lm4b_rc_blp"),
+        mov_rm(7, 5, -64),
+        mov_rrip(6, "rt_cli_call_args"),
+        call("rt_apply_list"),
+        mov_mr(5, -32, 0),
+        mov_rm(1, 5, -56),
+        sub_ri(1, 1),
+        mov_mr(5, -56, 1),
+        cmp_ri(1, 0),
+        jcc("g", ".Lm4b_rc_blp"),
+        mov_rrip(0, "m4b_opt_bench"),
+        cmp_ri(0, 0),
+        jcc("le", ".Lm4b_rc_out"),
+        mov_ri(0, 228),
+        mov_ri(7, 1),
+        lea_rip(6, "m4b_bench_ts1"),
+        syscall(),
+        mov_rrip(0, "m4b_bench_ts1"),
+        mov_rrip(1, "m4b_bench_ts0"),
+        sub_rr(0, 1),
+        mov_ri(2, 1000000000),
+        imul_rr(0, 2),
+        lea_rip(8, "m4b_bench_ts1"),
+        mov_rm(1, 8, 8),
+        add_rr(0, 1),
+        lea_rip(8, "m4b_bench_ts0"),
+        mov_rm(1, 8, 8),
+        sub_rr(0, 1),
+        mov_rm(1, 5, -48),
+        mov_ri(2, 1000),
+        imul_rr(1, 2),
+        mov_ri(2, 0),
+        div_r(1),
+        mov_ri(1, 1000),
+        mov_ri(2, 0),
+        div_r(1),
+        mov_mr(5, -72, 0),
+        mov_mr(5, -80, 2),
+        mov_ri(7, 2),
+        lea_rip(6, "m4b_msg_bench_pfx"),
+        add_ri(6, 2),
+        call("rt_write_cstr"),
+        mov_rm(6, 5, -72),
+        mov_ri(7, 2),
+        call("m4b_write_u64"),
+        mov_ri(7, 2),
+        lea_rip(6, "m4b_msg_dot"),
+        add_ri(6, 2),
+        call("rt_write_cstr"),
+        mov_rm(6, 5, -80),
+        mov_ri(7, 2),
+        call("m4b_write_u64"),
+        mov_ri(7, 2),
+        lea_rip(6, "m4b_msg_nl"),
+        add_ri(6, 2),
+        call("rt_write_cstr"),
+        label(".Lm4b_rc_out"),
+        mov_rm(7, 5, -32),
+        mov_rrip(6, "m4b_opt_fmtprog"),
+        cmp_ri(6, 0),
+        jcc("e", ".Lm4b_rc_raw"),
+        mov_ri(6, 2),
+        jmp(".Lm4b_rc_emit"),
+        label(".Lm4b_rc_raw"),
+        mov_rrip(6, "m4b_opt_raw"),
+        label(".Lm4b_rc_emit"),
+        mov_rrip(2, "m4b_opt_out_cstr"),
+        mov_rrip(1, "m4b_opt_outelf_cstr"),
+        mov_rrip(8, "m4b_opt_outelfhex_cstr"),
+        call("rt_cli_emit_result"),
+        call("rt_w2s_jit_cli_cleanup"),
+        label(".Lm4b_rc_ret"),
+        mov_rr(4, 5),
+        pop(5),
+        ret(),
+        label(".Lm4b_cf_bad"),
+        mov_ri(7, 2),
+        lea_rip(6, "m4b_msg_bad_cli"),
+        add_ri(6, 2),
+        call("rt_write_cstr"),
+        mov_ri(7, 2),
+        mov_ri(0, 231),
+        syscall()
+    ).
 
 %% Emit M4b assembly trampolines `rt_gc_entry`, `rt_call_clo` (with 6+ arg unpacker), and `rt_call_clo_vec`.
 xa_air_m4b_tramp_clo_ir(Acc) ->
-    xa_asm(Acc, label("rt_gc_entry"), push(5), mov_rr(5, 4), push_i(3), push(3), push(14), push(15), call("rt_gc_run"), pop(15), pop(14), pop(3), mov_rr(4, 5), pop(5), ret(), label("rt_call_clo"), mov_rr(0, 7), and_ri(0, 7), cmp_ri(0, 4), jcc("ne", "rt_err_notfn"), mov_rr(10, 7), mov_rm(11, 10, 4), mov_rm(0, 10, 12), cmp_ri(0, -1), jcc("ne", ".Lm4b_cclo_chk"), mov_rr(7, 6), mov_rr(6, 2), jmp_r(11), label(".Lm4b_cclo_chk"), cmp_rr(0, 6), jcc("ne", "rt_err_arity_clo"), label(".Lm4b_cclo_unpack"), cmp_ri(6, 6), jcc("le", ".Lm4b_cclo_regs"), mov_rgs(8, 0), add_ri(8, 512), mov_rr(1, 6), sub_ri(1, 6), cmp_ri(1, 1024), jcc("a", "rt_err_arity"), mov_gsr(200, 1), mov_ri(9, 0), label(".Lm4b_cclo_xlp"), cmp_rr(9, 1), jcc("ae", ".Lm4b_cclo_regs"), mov_rr(0, 9), add_ri(0, 6), mov_rx64(7, 2, 0), mov_xr64(8, 9, 7), add_ri(9, 1), jmp(".Lm4b_cclo_xlp"), label(".Lm4b_cclo_regs"), mov_rr(0, 2), cmp_ri(6, 1), jcc("l", ".Lm4b_cclo_go"), mov_rm(7, 0, 0), cmp_ri(6, 2), jcc("l", ".Lm4b_cclo_go"), mov_rr(1, 6), mov_rm(6, 0, 8), cmp_ri(1, 3), jcc("l", ".Lm4b_cclo_go"), mov_rm(2, 0, 16), cmp_ri(1, 4), jcc("l", ".Lm4b_cclo_go"), cmp_ri(1, 5), jcc("l", ".Lm4b_cclo_4"), mov_rm(8, 0, 32), cmp_ri(1, 6), jcc("l", ".Lm4b_cclo_4"), mov_rm(9, 0, 40), label(".Lm4b_cclo_4"), mov_rm(1, 0, 24), label(".Lm4b_cclo_go"), jmp_r(11), 'xa-air-rt-emit-tail-guard-x64-onto', label("rt_call_clo_vec"), mov_rr(0, 7), and_ri(0, 7), cmp_ri(0, 4), jcc("ne", "rt_err_notfn"), mov_rr(0, 6), and_ri(0, 7), cmp_ri(0, 5), jcc("ne", "rt_err_type"), mov_rm(0, 6, -5), and_ri(0, 248), cmp_ri(0, 104), jcc("ne", "rt_err_type"), mov_rr(10, 7), mov_rm(11, 10, 4), mov_rm(0, 10, 12), mov_rm(2, 6, 3), lea_rm(6, 6, 11), cmp_ri(0, -1), jcc("e", ".Lm4b_ccv_var"), cmp_rr(0, 2), jcc("ne", ".Lm4b_ccv_arerr"), mov_rr(0, 6), mov_rr(6, 2), mov_rr(2, 0), jmp(".Lm4b_cclo_unpack"), label(".Lm4b_ccv_arerr"), mov_rr(6, 2), jmp("rt_err_arity_clo"), label(".Lm4b_ccv_var"), cmp_ri(2, 1030), jcc("a", "rt_prim_oob"), mov_rr(0, 2), shl_ri(0, 3), add_ri(0, 32), mov_rgs(8, 504), cmp_ri(8, 0), jcc("e", ".Lm4b_ccv_stk"), add_rr(8, 0), cmp_rr(4, 8), jcc("be", "rt_sb_stack_err"), label(".Lm4b_ccv_stk"), push(5), mov_rr(5, 4), mov_rr(1, 2), or_ri(1, 1), push(1), mov_rr(0, 1), shl_ri(0, 3), sub_rr(4, 0), mov_ri(0, 7), mov_mr(5, -16, 0), mov_ri(8, 0), label(".Lm4b_ccv_cp"), cmp_rr(8, 2), jcc("ae", ".Lm4b_ccv_call"), mov_rx64(0, 6, 8), mov_xr64(4, 8, 0), add_ri(8, 1), jmp(".Lm4b_ccv_cp"), label(".Lm4b_ccv_call"), mov_rr(7, 2), mov_rr(6, 4), call_r(11), mov_rgs(11, 224), cmp_rr(11, 4), jcc("ne", ".Lm4b_ccv_nomv"), lea_rm(11, 5, 16), mov_gsr(224, 11), label(".Lm4b_ccv_nomv"), mov_rr(4, 5), pop(5), ret()).
+    xa_asm(
+        Acc,
+        label("rt_gc_entry"),
+        push(5),
+        mov_rr(5, 4),
+        push_i(3),
+        push(3),
+        push(14),
+        push(15),
+        call("rt_gc_run"),
+        pop(15),
+        pop(14),
+        pop(3),
+        mov_rr(4, 5),
+        pop(5),
+        ret(),
+        label("rt_call_clo"),
+        mov_rr(0, 7),
+        and_ri(0, 7),
+        cmp_ri(0, 4),
+        jcc("ne", "rt_err_notfn"),
+        mov_rr(10, 7),
+        mov_rm(11, 10, 4),
+        mov_rm(0, 10, 12),
+        cmp_ri(0, -1),
+        jcc("ne", ".Lm4b_cclo_chk"),
+        mov_rr(7, 6),
+        mov_rr(6, 2),
+        jmp_r(11),
+        label(".Lm4b_cclo_chk"),
+        cmp_rr(0, 6),
+        jcc("ne", "rt_err_arity_clo"),
+        label(".Lm4b_cclo_unpack"),
+        cmp_ri(6, 6),
+        jcc("le", ".Lm4b_cclo_regs"),
+        mov_rgs(8, 0),
+        add_ri(8, 512),
+        mov_rr(1, 6),
+        sub_ri(1, 6),
+        cmp_ri(1, 1024),
+        jcc("a", "rt_err_arity"),
+        mov_gsr(200, 1),
+        mov_ri(9, 0),
+        label(".Lm4b_cclo_xlp"),
+        cmp_rr(9, 1),
+        jcc("ae", ".Lm4b_cclo_regs"),
+        mov_rr(0, 9),
+        add_ri(0, 6),
+        mov_rx64(7, 2, 0),
+        mov_xr64(8, 9, 7),
+        add_ri(9, 1),
+        jmp(".Lm4b_cclo_xlp"),
+        label(".Lm4b_cclo_regs"),
+        mov_rr(0, 2),
+        cmp_ri(6, 1),
+        jcc("l", ".Lm4b_cclo_go"),
+        mov_rm(7, 0, 0),
+        cmp_ri(6, 2),
+        jcc("l", ".Lm4b_cclo_go"),
+        mov_rr(1, 6),
+        mov_rm(6, 0, 8),
+        cmp_ri(1, 3),
+        jcc("l", ".Lm4b_cclo_go"),
+        mov_rm(2, 0, 16),
+        cmp_ri(1, 4),
+        jcc("l", ".Lm4b_cclo_go"),
+        cmp_ri(1, 5),
+        jcc("l", ".Lm4b_cclo_4"),
+        mov_rm(8, 0, 32),
+        cmp_ri(1, 6),
+        jcc("l", ".Lm4b_cclo_4"),
+        mov_rm(9, 0, 40),
+        label(".Lm4b_cclo_4"),
+        mov_rm(1, 0, 24),
+        label(".Lm4b_cclo_go"),
+        jmp_r(11),
+        'xa-air-rt-emit-tail-guard-x64-onto',
+        label("rt_call_clo_vec"),
+        mov_rr(0, 7),
+        and_ri(0, 7),
+        cmp_ri(0, 4),
+        jcc("ne", "rt_err_notfn"),
+        mov_rr(0, 6),
+        and_ri(0, 7),
+        cmp_ri(0, 5),
+        jcc("ne", "rt_err_type"),
+        mov_rm(0, 6, -5),
+        and_ri(0, 248),
+        cmp_ri(0, 104),
+        jcc("ne", "rt_err_type"),
+        mov_rr(10, 7),
+        mov_rm(11, 10, 4),
+        mov_rm(0, 10, 12),
+        mov_rm(2, 6, 3),
+        lea_rm(6, 6, 11),
+        cmp_ri(0, -1),
+        jcc("e", ".Lm4b_ccv_var"),
+        cmp_rr(0, 2),
+        jcc("ne", ".Lm4b_ccv_arerr"),
+        mov_rr(0, 6),
+        mov_rr(6, 2),
+        mov_rr(2, 0),
+        jmp(".Lm4b_cclo_unpack"),
+        label(".Lm4b_ccv_arerr"),
+        mov_rr(6, 2),
+        jmp("rt_err_arity_clo"),
+        label(".Lm4b_ccv_var"),
+        cmp_ri(2, 1030),
+        jcc("a", "rt_prim_oob"),
+        mov_rr(0, 2),
+        shl_ri(0, 3),
+        add_ri(0, 32),
+        mov_rgs(8, 504),
+        cmp_ri(8, 0),
+        jcc("e", ".Lm4b_ccv_stk"),
+        add_rr(8, 0),
+        cmp_rr(4, 8),
+        jcc("be", "rt_sb_stack_err"),
+        label(".Lm4b_ccv_stk"),
+        push(5),
+        mov_rr(5, 4),
+        mov_rr(1, 2),
+        or_ri(1, 1),
+        push(1),
+        mov_rr(0, 1),
+        shl_ri(0, 3),
+        sub_rr(4, 0),
+        mov_ri(0, 7),
+        mov_mr(5, -16, 0),
+        mov_ri(8, 0),
+        label(".Lm4b_ccv_cp"),
+        cmp_rr(8, 2),
+        jcc("ae", ".Lm4b_ccv_call"),
+        mov_rx64(0, 6, 8),
+        mov_xr64(4, 8, 0),
+        add_ri(8, 1),
+        jmp(".Lm4b_ccv_cp"),
+        label(".Lm4b_ccv_call"),
+        mov_rr(7, 2),
+        mov_rr(6, 4),
+        call_r(11),
+        mov_rgs(11, 224),
+        cmp_rr(11, 4),
+        jcc("ne", ".Lm4b_ccv_nomv"),
+        lea_rm(11, 5, 16),
+        mov_gsr(224, 11),
+        label(".Lm4b_ccv_nomv"),
+        mov_rr(4, 5),
+        pop(5),
+        ret()
+    ).
 
 %% Emit M4b structured unwind and error-trapping trampolines: `rt_catch_barrier`, `rt_unwind_return`, and `rt_b_xa_try`.
 xa_air_m4b_tramp_try_unwind_ir(Acc) ->
-    xa_asm(Acc, label("rt_catch_barrier"), push(0), push(1), push(2), mov_rgs(1, 208), cmp_ri(1, 0), jcc("e", ".Lm4b_cb_zero"), lea_rm(2, 1, 32), mov_rgs(0, 0), add_ri(0, 63392), cmp_rr(2, 0), jcc("ne", ".Lm4b_cb_nj"), mov_rgs(2, 0), add_ri(2, 66624), jmp(".Lm4b_cb_push"), label(".Lm4b_cb_nj"), cmp_rr(2, 0), jcc("b", ".Lm4b_cb_push"), mov_rgs(0, 0), add_ri(0, 69632), cmp_rr(2, 0), jcc("ae", "rt_err_catch_depth"), jmp(".Lm4b_cb_push"), label(".Lm4b_cb_zero"), mov_rgs(2, 0), add_ri(2, 8704), label(".Lm4b_cb_push"), mov_mr(2, 0, 1), mov_mr(2, 8, 5), lea_rm(0, 4, 32), mov_mr(2, 16, 0), lea_rip(0, "rt_bad_ret"), mov_mr(2, 24, 0), mov_gsr(208, 2), pop(2), pop(1), pop(0), ret(), label("rt_bad_ret"), lea_rip(7, "m4b_msg_bad_ret"), add_ri(7, 2), jmp("rt_fatal_str"), label("rt_unwind_return"), mov_rgs(9, 208), cmp_ri(9, 0), jcc("e", "rt_bad_ret"), mov_rgs(0, 65496), cmp_ri(0, 0), jcc("e", ".Lm4b_ur_noar"), push(7), push(9), mov_rr(10, 4), and_ri(4, -16), push(10), sub_ri(4, 8), mov_rm(7, 9, 8), mov_rr(6, 9), call("rt_arena_unwind_to"), add_ri(4, 8), pop(10), mov_rr(4, 10), pop(9), pop(7), label(".Lm4b_ur_noar"), mov_rm(10, 9, 0), mov_gsr(208, 10), mov_rm(5, 9, 8), mov_rm(4, 9, 16), mov_ri(11, 0), mov_gsr(224, 11), mov_rm(11, 9, 24), mov_rr(0, 7), jmp_r(11), label("rt_b_xa_try"), mov_rgs(0, 320), cmp_ri(0, 0), jcc("e", ".Lm4b_try_mok"), cmp_ri(0, 3), jcc("ne", ".Lm4b_try_nested"), label(".Lm4b_try_mok"), mov_rr(0, 7), and_ri(0, 7), cmp_ri(0, 4), jcc("ne", ".Lm4b_try_notfn"), mov_rgs(0, 504), cmp_rr(4, 0), jcc("be", "rt_sb_stack_err"), push(5), mov_rr(5, 4), push_i(5), push(3), push(14), push(15), push(7), push_i(7), sub_ri(4, 176), mov_rgs(8, 320), mov_mr(5, -56, 8), mov_rgs(8, 344), mov_mr(5, -64, 8), mov_rgs(8, 352), mov_mr(5, -72, 8), mov_rgs(8, 360), mov_mr(5, -80, 8), mov_rgs(8, 376), mov_mr(5, -88, 8), mov_rgs(8, 384), mov_mr(5, -96, 8), mov_rgs(8, 392), mov_mr(5, -104, 8), mov_rgs(8, 208), mov_mr(5, -112, 8), mov_rgs(8, 224), mov_mr(5, -120, 8), mov_rgs(8, 504), mov_mr(5, -128, 8), mov_rgs(8, 65496), mov_mr(5, -136, 8), mov_rgs(8, 496), mov_mr(5, -144, 8), mov_rgs(8, 63400), mov_mr(5, -152, 8), mov_rgs(8, 65528), mov_mr(5, -160, 8), mov_rgs(8, 69696), mov_mr(5, -168, 8), mov_rgs(8, 63408), mov_mr(5, -176, 8), mov_rgs(8, 69656), mov_mr(5, -184, 8), mov_rgs(8, 69664), mov_mr(5, -192, 8), mov_rgs(8, 69672), mov_mr(5, -200, 8), mov_rgs(8, 69680), mov_mr(5, -208, 8), mov_rgs(8, 69688), mov_mr(5, -216, 8), call("rt_catch_barrier"), mov_gsr(344, 5), mov_gsr(352, 4), lea_rip(0, "rt_try_catch"), mov_gsr(360, 0), mov_gsr(376, 3), mov_gsr(384, 14), mov_gsr(392, 15), mov_ri(0, 0), mov_gsr(69656, 0), mov_gsr(69664, 0), mov_gsr(69672, 0), mov_gsr(69680, 0), mov_gsr(69688, 0), mov_gsr(69696, 0), mov_rgs(0, 400), mov_gsr(63408, 0), mov_rr(0, 4), sub_ri(0, 1048576), cmp_rr(0, 4), jcc("b", ".Lm4b_try_nw"), mov_ri(0, 0), label(".Lm4b_try_nw"), mov_rgs(1, 504), cmp_ri(1, 0), jcc("e", ".Lm4b_try_fok"), cmp_rr(0, 1), jcc("ae", ".Lm4b_try_fok"), mov_rr(0, 1), label(".Lm4b_try_fok"), mov_gsr(504, 0), mov_ri(0, 3), mov_gsr(320, 0), mov_rm(7, 5, -40), mov_ri(6, 0), mov_rr(2, 4), call("rt_call_clo"), mov_mr(5, -40, 0), mov_rm(8, 5, -56), mov_gsr(320, 8), mov_rm(8, 5, -64), mov_gsr(344, 8), mov_rm(8, 5, -72), mov_gsr(352, 8), mov_rm(8, 5, -80), mov_gsr(360, 8), mov_rm(8, 5, -88), mov_gsr(376, 8), mov_rm(8, 5, -96), mov_gsr(384, 8), mov_rm(8, 5, -104), mov_gsr(392, 8), mov_rm(8, 5, -112), mov_gsr(208, 8), mov_rm(8, 5, -120), mov_gsr(224, 8), mov_rm(8, 5, -128), mov_gsr(504, 8), mov_rm(8, 5, -144), mov_gsr(496, 8), mov_rm(8, 5, -152), mov_gsr(63400, 8), mov_rm(8, 5, -160), mov_gsr(65528, 8), mov_rm(8, 5, -168), mov_gsr(69696, 8), mov_rm(8, 5, -176), mov_gsr(63408, 8), mov_rm(8, 5, -184), mov_gsr(69656, 8), mov_rm(8, 5, -192), mov_gsr(69664, 8), mov_rm(8, 5, -200), mov_gsr(69672, 8), mov_rm(8, 5, -208), mov_gsr(69680, 8), mov_rm(8, 5, -216), mov_gsr(69688, 8), mov_ri(8, 0), mov_gsr(200, 8), lea_rip(7, "m4b_str_ok_raw"), mov_ri(6, 2), call("rt_intern_buf"), mov_mr(5, -48, 0), jmp(".Lm4b_try_mkvec"), label("rt_try_catch"), mov_rm(3, 5, -16), mov_rm(14, 5, -24), mov_rm(15, 5, -32), mov_mr(5, -40, 0), mov_rm(8, 5, -56), mov_gsr(320, 8), mov_rm(8, 5, -64), mov_gsr(344, 8), mov_rm(8, 5, -72), mov_gsr(352, 8), mov_rm(8, 5, -80), mov_gsr(360, 8), mov_rm(8, 5, -88), mov_gsr(376, 8), mov_rm(8, 5, -96), mov_gsr(384, 8), mov_rm(8, 5, -104), mov_gsr(392, 8), mov_rm(8, 5, -112), mov_gsr(208, 8), mov_rm(8, 5, -120), mov_gsr(224, 8), mov_rm(8, 5, -128), mov_gsr(504, 8), mov_rm(8, 5, -144), mov_gsr(496, 8), mov_rm(8, 5, -152), mov_gsr(63400, 8), mov_rm(8, 5, -160), mov_gsr(65528, 8), mov_rm(8, 5, -168), mov_gsr(69696, 8), mov_rm(8, 5, -176), mov_gsr(63408, 8), mov_rm(8, 5, -184), mov_gsr(69656, 8), mov_rm(8, 5, -192), mov_gsr(69664, 8), mov_rm(8, 5, -200), mov_gsr(69672, 8), mov_rm(8, 5, -208), mov_gsr(69680, 8), mov_rm(8, 5, -216), mov_gsr(69688, 8), mov_ri(8, 0), mov_gsr(200, 8), mov_rgs(0, 65496), mov_rm(1, 5, -136), cmp_rr(0, 1), jcc("be", ".Lm4b_try_noar"), mov_rr(7, 5), mov_ri(6, 0), call("rt_arena_unwind_to"), label(".Lm4b_try_noar"), lea_rip(7, "m4b_str_err_raw"), mov_ri(6, 3), call("rt_intern_buf"), mov_mr(5, -48, 0), label(".Lm4b_try_mkvec"), mov_ri(7, 2), lea_rm(6, 5, -48), call("rt_b_vec"), mov_rm(3, 5, -16), mov_rm(14, 5, -24), mov_rm(15, 5, -32), mov_rr(4, 5), pop(5), ret(), label(".Lm4b_try_notfn"), lea_rip(7, "m4b_msg_bad_try"), add_ri(7, 2), jmp("rt_fatal_str"), label(".Lm4b_try_nested"), lea_rip(7, "m4b_msg_sb_try"), add_ri(7, 2), jmp("rt_fatal_str")).
+    xa_asm(
+        Acc,
+        label("rt_catch_barrier"),
+        push(0),
+        push(1),
+        push(2),
+        mov_rgs(1, 208),
+        cmp_ri(1, 0),
+        jcc("e", ".Lm4b_cb_zero"),
+        lea_rm(2, 1, 32),
+        mov_rgs(0, 0),
+        add_ri(0, 63392),
+        cmp_rr(2, 0),
+        jcc("ne", ".Lm4b_cb_nj"),
+        mov_rgs(2, 0),
+        add_ri(2, 66624),
+        jmp(".Lm4b_cb_push"),
+        label(".Lm4b_cb_nj"),
+        cmp_rr(2, 0),
+        jcc("b", ".Lm4b_cb_push"),
+        mov_rgs(0, 0),
+        add_ri(0, 69632),
+        cmp_rr(2, 0),
+        jcc("ae", "rt_err_catch_depth"),
+        jmp(".Lm4b_cb_push"),
+        label(".Lm4b_cb_zero"),
+        mov_rgs(2, 0),
+        add_ri(2, 8704),
+        label(".Lm4b_cb_push"),
+        mov_mr(2, 0, 1),
+        mov_mr(2, 8, 5),
+        lea_rm(0, 4, 32),
+        mov_mr(2, 16, 0),
+        lea_rip(0, "rt_bad_ret"),
+        mov_mr(2, 24, 0),
+        mov_gsr(208, 2),
+        pop(2),
+        pop(1),
+        pop(0),
+        ret(),
+        label("rt_bad_ret"),
+        lea_rip(7, "m4b_msg_bad_ret"),
+        add_ri(7, 2),
+        jmp("rt_fatal_str"),
+        label("rt_unwind_return"),
+        mov_rgs(9, 208),
+        cmp_ri(9, 0),
+        jcc("e", "rt_bad_ret"),
+        mov_rgs(0, 65496),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_ur_noar"),
+        push(7),
+        push(9),
+        mov_rr(10, 4),
+        and_ri(4, -16),
+        push(10),
+        sub_ri(4, 8),
+        mov_rm(7, 9, 8),
+        mov_rr(6, 9),
+        call("rt_arena_unwind_to"),
+        add_ri(4, 8),
+        pop(10),
+        mov_rr(4, 10),
+        pop(9),
+        pop(7),
+        label(".Lm4b_ur_noar"),
+        mov_rm(10, 9, 0),
+        mov_gsr(208, 10),
+        mov_rm(5, 9, 8),
+        mov_rm(4, 9, 16),
+        mov_ri(11, 0),
+        mov_gsr(224, 11),
+        mov_rm(11, 9, 24),
+        mov_rr(0, 7),
+        jmp_r(11),
+        label("rt_b_xa_try"),
+        mov_rgs(0, 320),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_try_mok"),
+        cmp_ri(0, 3),
+        jcc("ne", ".Lm4b_try_nested"),
+        label(".Lm4b_try_mok"),
+        mov_rr(0, 7),
+        and_ri(0, 7),
+        cmp_ri(0, 4),
+        jcc("ne", ".Lm4b_try_notfn"),
+        mov_rgs(0, 504),
+        cmp_rr(4, 0),
+        jcc("be", "rt_sb_stack_err"),
+        push(5),
+        mov_rr(5, 4),
+        push_i(5),
+        push(3),
+        push(14),
+        push(15),
+        push(7),
+        push_i(7),
+        sub_ri(4, 176),
+        mov_rgs(8, 320),
+        mov_mr(5, -56, 8),
+        mov_rgs(8, 344),
+        mov_mr(5, -64, 8),
+        mov_rgs(8, 352),
+        mov_mr(5, -72, 8),
+        mov_rgs(8, 360),
+        mov_mr(5, -80, 8),
+        mov_rgs(8, 376),
+        mov_mr(5, -88, 8),
+        mov_rgs(8, 384),
+        mov_mr(5, -96, 8),
+        mov_rgs(8, 392),
+        mov_mr(5, -104, 8),
+        mov_rgs(8, 208),
+        mov_mr(5, -112, 8),
+        mov_rgs(8, 224),
+        mov_mr(5, -120, 8),
+        mov_rgs(8, 504),
+        mov_mr(5, -128, 8),
+        mov_rgs(8, 65496),
+        mov_mr(5, -136, 8),
+        mov_rgs(8, 496),
+        mov_mr(5, -144, 8),
+        mov_rgs(8, 63400),
+        mov_mr(5, -152, 8),
+        mov_rgs(8, 65528),
+        mov_mr(5, -160, 8),
+        mov_rgs(8, 69696),
+        mov_mr(5, -168, 8),
+        mov_rgs(8, 63408),
+        mov_mr(5, -176, 8),
+        mov_rgs(8, 69656),
+        mov_mr(5, -184, 8),
+        mov_rgs(8, 69664),
+        mov_mr(5, -192, 8),
+        mov_rgs(8, 69672),
+        mov_mr(5, -200, 8),
+        mov_rgs(8, 69680),
+        mov_mr(5, -208, 8),
+        mov_rgs(8, 69688),
+        mov_mr(5, -216, 8),
+        call("rt_catch_barrier"),
+        mov_gsr(344, 5),
+        mov_gsr(352, 4),
+        lea_rip(0, "rt_try_catch"),
+        mov_gsr(360, 0),
+        mov_gsr(376, 3),
+        mov_gsr(384, 14),
+        mov_gsr(392, 15),
+        mov_ri(0, 0),
+        mov_gsr(69656, 0),
+        mov_gsr(69664, 0),
+        mov_gsr(69672, 0),
+        mov_gsr(69680, 0),
+        mov_gsr(69688, 0),
+        mov_gsr(69696, 0),
+        mov_rgs(0, 400),
+        mov_gsr(63408, 0),
+        mov_rr(0, 4),
+        sub_ri(0, 1048576),
+        cmp_rr(0, 4),
+        jcc("b", ".Lm4b_try_nw"),
+        mov_ri(0, 0),
+        label(".Lm4b_try_nw"),
+        mov_rgs(1, 504),
+        cmp_ri(1, 0),
+        jcc("e", ".Lm4b_try_fok"),
+        cmp_rr(0, 1),
+        jcc("ae", ".Lm4b_try_fok"),
+        mov_rr(0, 1),
+        label(".Lm4b_try_fok"),
+        mov_gsr(504, 0),
+        mov_ri(0, 3),
+        mov_gsr(320, 0),
+        mov_rm(7, 5, -40),
+        mov_ri(6, 0),
+        mov_rr(2, 4),
+        call("rt_call_clo"),
+        mov_mr(5, -40, 0),
+        mov_rm(8, 5, -56),
+        mov_gsr(320, 8),
+        mov_rm(8, 5, -64),
+        mov_gsr(344, 8),
+        mov_rm(8, 5, -72),
+        mov_gsr(352, 8),
+        mov_rm(8, 5, -80),
+        mov_gsr(360, 8),
+        mov_rm(8, 5, -88),
+        mov_gsr(376, 8),
+        mov_rm(8, 5, -96),
+        mov_gsr(384, 8),
+        mov_rm(8, 5, -104),
+        mov_gsr(392, 8),
+        mov_rm(8, 5, -112),
+        mov_gsr(208, 8),
+        mov_rm(8, 5, -120),
+        mov_gsr(224, 8),
+        mov_rm(8, 5, -128),
+        mov_gsr(504, 8),
+        mov_rm(8, 5, -144),
+        mov_gsr(496, 8),
+        mov_rm(8, 5, -152),
+        mov_gsr(63400, 8),
+        mov_rm(8, 5, -160),
+        mov_gsr(65528, 8),
+        mov_rm(8, 5, -168),
+        mov_gsr(69696, 8),
+        mov_rm(8, 5, -176),
+        mov_gsr(63408, 8),
+        mov_rm(8, 5, -184),
+        mov_gsr(69656, 8),
+        mov_rm(8, 5, -192),
+        mov_gsr(69664, 8),
+        mov_rm(8, 5, -200),
+        mov_gsr(69672, 8),
+        mov_rm(8, 5, -208),
+        mov_gsr(69680, 8),
+        mov_rm(8, 5, -216),
+        mov_gsr(69688, 8),
+        mov_ri(8, 0),
+        mov_gsr(200, 8),
+        lea_rip(7, "m4b_str_ok_raw"),
+        mov_ri(6, 2),
+        call("rt_intern_buf"),
+        mov_mr(5, -48, 0),
+        jmp(".Lm4b_try_mkvec"),
+        label("rt_try_catch"),
+        mov_rm(3, 5, -16),
+        mov_rm(14, 5, -24),
+        mov_rm(15, 5, -32),
+        mov_mr(5, -40, 0),
+        mov_rm(8, 5, -56),
+        mov_gsr(320, 8),
+        mov_rm(8, 5, -64),
+        mov_gsr(344, 8),
+        mov_rm(8, 5, -72),
+        mov_gsr(352, 8),
+        mov_rm(8, 5, -80),
+        mov_gsr(360, 8),
+        mov_rm(8, 5, -88),
+        mov_gsr(376, 8),
+        mov_rm(8, 5, -96),
+        mov_gsr(384, 8),
+        mov_rm(8, 5, -104),
+        mov_gsr(392, 8),
+        mov_rm(8, 5, -112),
+        mov_gsr(208, 8),
+        mov_rm(8, 5, -120),
+        mov_gsr(224, 8),
+        mov_rm(8, 5, -128),
+        mov_gsr(504, 8),
+        mov_rm(8, 5, -144),
+        mov_gsr(496, 8),
+        mov_rm(8, 5, -152),
+        mov_gsr(63400, 8),
+        mov_rm(8, 5, -160),
+        mov_gsr(65528, 8),
+        mov_rm(8, 5, -168),
+        mov_gsr(69696, 8),
+        mov_rm(8, 5, -176),
+        mov_gsr(63408, 8),
+        mov_rm(8, 5, -184),
+        mov_gsr(69656, 8),
+        mov_rm(8, 5, -192),
+        mov_gsr(69664, 8),
+        mov_rm(8, 5, -200),
+        mov_gsr(69672, 8),
+        mov_rm(8, 5, -208),
+        mov_gsr(69680, 8),
+        mov_rm(8, 5, -216),
+        mov_gsr(69688, 8),
+        mov_ri(8, 0),
+        mov_gsr(200, 8),
+        mov_rgs(0, 65496),
+        mov_rm(1, 5, -136),
+        cmp_rr(0, 1),
+        jcc("be", ".Lm4b_try_noar"),
+        mov_rr(7, 5),
+        mov_ri(6, 0),
+        call("rt_arena_unwind_to"),
+        label(".Lm4b_try_noar"),
+        lea_rip(7, "m4b_str_err_raw"),
+        mov_ri(6, 3),
+        call("rt_intern_buf"),
+        mov_mr(5, -48, 0),
+        label(".Lm4b_try_mkvec"),
+        mov_ri(7, 2),
+        lea_rm(6, 5, -48),
+        call("rt_b_vec"),
+        mov_rm(3, 5, -16),
+        mov_rm(14, 5, -24),
+        mov_rm(15, 5, -32),
+        mov_rr(4, 5),
+        pop(5),
+        ret(),
+        label(".Lm4b_try_notfn"),
+        lea_rip(7, "m4b_msg_bad_try"),
+        add_ri(7, 2),
+        jmp("rt_fatal_str"),
+        label(".Lm4b_try_nested"),
+        lea_rip(7, "m4b_msg_sb_try"),
+        add_ri(7, 2),
+        jmp("rt_fatal_str")
+    ).
 
 %% Emit M4b concurrency and sandbox trampolines: `rt_clone_thread` (Linux `clone`), `rt_sb_longjmp`, and `rt_jit_invoke_tramp`.
 xa_air_m4b_tramp_par_sb_ir(Acc) ->
-    xa_asm(Acc, label("rt_clone_thread"), and_ri(2, -16), sub_ri(2, 32), mov_mr(2, 0, 7), mov_mr(2, 8, 6), mov_mr(2, 16, 1), mov_ri(0, 0), mov_mr(2, 24, 0), mov_ri(7, 331520), mov_rr(6, 2), mov_ri(2, 0), mov_ri(10, 0), mov_ri(8, 0), mov_ri(0, 56), syscall(), cmp_ri(0, 0), jcc("ne", ".Lm4b_ct_parent"), mov_rm(14, 4, 0), mov_rm(15, 4, 8), mov_rm(3, 4, 16), add_ri(4, 32), mov_ri(7, 4097), mov_rr(6, 3), mov_ri(0, 158), syscall(), cmp_ri(0, 0), jcc("l", ".Lm4b_ct_fail"), mov_gsr(0, 3), mov_ri(5, 0), mov_rgs(12, 16), mov_rgs(13, 24), mov_rgs(0, 504), cmp_ri(0, 0), jcc("ne", ".Lm4b_ct_slok"), mov_rr(0, 4), sub_ri(0, 262144), mov_gsr(504, 0), label(".Lm4b_ct_slok"), mov_rr(0, 14), mov_rr(7, 15), mov_ri(3, 7), mov_ri(14, 7), mov_ri(15, 7), call_r(0), xor_rr(7, 7), mov_ri(0, 60), syscall(), label(".Lm4b_ct_fail"), mov_ri(7, 1), mov_ri(0, 60), syscall(), label(".Lm4b_ct_parent"), ret(), label("rt_sb_longjmp"), mov_rr(0, 7), mov_rgs(5, 344), mov_rgs(4, 352), mov_rgs(3, 376), mov_rgs(14, 384), mov_rgs(15, 392), mov_rgs(11, 360), jmp_r(11), label("rt_jit_invoke_tramp"), mov_rgs(10, 512), mov_ri(0, 0), mov_gsr(200, 0), cmp_ri(1, 0), jcc("ne", ".Lm4b_jit_sb"), mov_rr(11, 7), jmp(".Lm4b_cclo_unpack"), label(".Lm4b_jit_sb"), mov_rgs(0, 504), cmp_rr(4, 0), jcc("be", "rt_sb_stack_err"), push(5), mov_rr(5, 4), push_i(5), push(3), push(14), push(15), push_i(7), push_i(7), sub_ri(4, 192), mov_mr(5, -56, 7), mov_mr(5, -64, 6), mov_mr(5, -72, 2), mov_mr(5, -80, 1), mov_mr(5, -88, 8), mov_mr(5, -96, 9), mov_mr(5, -104, 10), mov_rgs(11, 320), mov_mr(5, -112, 11), mov_rgs(11, 344), mov_mr(5, -120, 11), mov_rgs(11, 352), mov_mr(5, -128, 11), mov_rgs(11, 360), mov_mr(5, -136, 11), mov_rgs(11, 376), mov_mr(5, -144, 11), mov_rgs(11, 384), mov_mr(5, -152, 11), mov_rgs(11, 392), mov_mr(5, -160, 11), mov_rgs(11, 208), mov_mr(5, -168, 11), mov_rgs(11, 224), mov_mr(5, -176, 11), mov_rgs(11, 496), mov_mr(5, -184, 11), mov_rgs(11, 504), mov_mr(5, -192, 11), mov_rgs(11, 65496), mov_mr(5, -200, 11), mov_rgs(11, 408), mov_mr(5, -208, 11), mov_rgs(11, 416), mov_mr(5, -216, 11), mov_rgs(11, 424), mov_mr(5, -224, 11), mov_rgs(11, 368), mov_mr(5, -232, 11), call("rt_catch_barrier"), mov_gsr(344, 5), mov_gsr(352, 4), lea_rip(0, "rt_sb_catch"), mov_gsr(360, 0), mov_gsr(376, 3), mov_gsr(384, 14), mov_gsr(392, 15), mov_rm(0, 5, -88), mov_gsr(328, 0), mov_rm(0, 5, -96), mov_gsr(336, 0), mov_rm(0, 5, -104), mov_gsr(496, 0), mov_rm(0, 5, -80), mov_gsr(320, 0), cmp_ri(0, 2), jcc("ne", ".Lm4b_jit_stk"), mov_gsr(408, 12), mov_gsr(368, 13), mov_ri(0, 0), mov_gsr(416, 0), mov_gsr(424, 0), mov_rr(0, 12), mov_rm(1, 5, -96), add_rr(0, 1), jcc("b", ".Lm4b_jit_stk"), cmp_rr(0, 13), jcc("ae", ".Lm4b_jit_stk"), mov_rr(13, 0), label(".Lm4b_jit_stk"), mov_rgs(0, 65472), cmp_ri(0, 0), jcc("e", ".Lm4b_jit_hstk"), mov_gsr(504, 0), add_ri(0, 16646128), mov_rr(4, 0), jmp(".Lm4b_jit_invoke"), label(".Lm4b_jit_hstk"), mov_rr(0, 4), mov_ri(1, 1048576), cmp_rr(0, 1), jcc("ae", ".Lm4b_jit_sub"), mov_ri(0, 0), jmp(".Lm4b_jit_max"), label(".Lm4b_jit_sub"), sub_rr(0, 1), label(".Lm4b_jit_max"), mov_rgs(1, 504), cmp_rr(1, 0), jcc("ae", ".Lm4b_jit_invoke"), mov_gsr(504, 0), label(".Lm4b_jit_invoke"), mov_rm(11, 5, -56), mov_rm(6, 5, -64), mov_rm(2, 5, -72), call(".Lm4b_cclo_unpack"), mov_rgs(4, 352), mov_mr(5, -40, 0), mov_rm(0, 5, -80), cmp_ri(0, 2), jcc("ne", ".Lm4b_jit_rst"), mov_rgs(0, 368), cmp_ri(0, 0), jcc("e", ".Lm4b_jit_rst"), mov_rr(13, 0), label(".Lm4b_jit_rst"), mov_rm(8, 5, -112), mov_gsr(320, 8), mov_rm(8, 5, -120), mov_gsr(344, 8), mov_rm(8, 5, -128), mov_gsr(352, 8), mov_rm(8, 5, -136), mov_gsr(360, 8), mov_rm(8, 5, -144), mov_gsr(376, 8), mov_rm(8, 5, -152), mov_gsr(384, 8), mov_rm(8, 5, -160), mov_gsr(392, 8), mov_rm(8, 5, -168), mov_gsr(208, 8), mov_rm(8, 5, -176), mov_gsr(224, 8), mov_rm(8, 5, -184), mov_gsr(496, 8), mov_rm(8, 5, -192), mov_gsr(504, 8), mov_rm(8, 5, -232), mov_gsr(368, 8), mov_ri(8, 0), mov_gsr(200, 8), mov_rgs(0, 65496), mov_rm(1, 5, -200), cmp_rr(0, 1), jcc("be", ".Lm4b_jit_noar"), mov_rm(7, 5, -200), mov_ri(6, 0), call("rt_arena_unwind_to_depth"), label(".Lm4b_jit_noar"), lea_rip(7, "m4b_str_ok_raw"), mov_ri(6, 2), call("rt_intern_buf"), mov_mr(5, -48, 0), jmp(".Lm4b_jit_mkvec"), label("rt_sb_catch"), mov_mr(5, -40, 0), mov_rm(0, 5, -80), cmp_ri(0, 2), jcc("ne", ".Lm4b_jcat_rst"), mov_rgs(0, 368), cmp_ri(0, 0), jcc("e", ".Lm4b_jcat_rst"), mov_rr(13, 0), label(".Lm4b_jcat_rst"), mov_rm(8, 5, -112), mov_gsr(320, 8), mov_rm(8, 5, -120), mov_gsr(344, 8), mov_rm(8, 5, -128), mov_gsr(352, 8), mov_rm(8, 5, -136), mov_gsr(360, 8), mov_rm(8, 5, -144), mov_gsr(376, 8), mov_rm(8, 5, -152), mov_gsr(384, 8), mov_rm(8, 5, -160), mov_gsr(392, 8), mov_rm(8, 5, -168), mov_gsr(208, 8), mov_rm(8, 5, -176), mov_gsr(224, 8), mov_rm(8, 5, -184), mov_gsr(496, 8), mov_rm(8, 5, -192), mov_gsr(504, 8), mov_rm(8, 5, -232), mov_gsr(368, 8), mov_ri(8, 0), mov_gsr(200, 8), mov_rgs(0, 65496), mov_rm(1, 5, -200), cmp_rr(0, 1), jcc("be", ".Lm4b_jcat_noar"), mov_rm(7, 5, -200), mov_ri(6, 0), call("rt_arena_unwind_to_depth"), label(".Lm4b_jcat_noar"), lea_rip(7, "m4b_str_err_raw"), mov_ri(6, 3), call("rt_intern_buf"), mov_mr(5, -48, 0), label(".Lm4b_jit_mkvec"), mov_ri(7, 2), lea_rm(6, 5, -48), call("rt_b_vec"), mov_rm(3, 5, -16), mov_rm(14, 5, -24), mov_rm(15, 5, -32), mov_rr(4, 5), pop(5), ret()).
+    xa_asm(
+        Acc,
+        label("rt_clone_thread"),
+        and_ri(2, -16),
+        sub_ri(2, 32),
+        mov_mr(2, 0, 7),
+        mov_mr(2, 8, 6),
+        mov_mr(2, 16, 1),
+        mov_ri(0, 0),
+        mov_mr(2, 24, 0),
+        mov_ri(7, 331520),
+        mov_rr(6, 2),
+        mov_ri(2, 0),
+        mov_ri(10, 0),
+        mov_ri(8, 0),
+        mov_ri(0, 56),
+        syscall(),
+        cmp_ri(0, 0),
+        jcc("ne", ".Lm4b_ct_parent"),
+        mov_rm(14, 4, 0),
+        mov_rm(15, 4, 8),
+        mov_rm(3, 4, 16),
+        add_ri(4, 32),
+        mov_ri(7, 4097),
+        mov_rr(6, 3),
+        mov_ri(0, 158),
+        syscall(),
+        cmp_ri(0, 0),
+        jcc("l", ".Lm4b_ct_fail"),
+        mov_gsr(0, 3),
+        mov_ri(5, 0),
+        mov_rgs(12, 16),
+        mov_rgs(13, 24),
+        mov_rgs(0, 504),
+        cmp_ri(0, 0),
+        jcc("ne", ".Lm4b_ct_slok"),
+        mov_rr(0, 4),
+        sub_ri(0, 262144),
+        mov_gsr(504, 0),
+        label(".Lm4b_ct_slok"),
+        mov_rr(0, 14),
+        mov_rr(7, 15),
+        mov_ri(3, 7),
+        mov_ri(14, 7),
+        mov_ri(15, 7),
+        call_r(0),
+        xor_rr(7, 7),
+        mov_ri(0, 60),
+        syscall(),
+        label(".Lm4b_ct_fail"),
+        mov_ri(7, 1),
+        mov_ri(0, 60),
+        syscall(),
+        label(".Lm4b_ct_parent"),
+        ret(),
+        label("rt_sb_longjmp"),
+        mov_rr(0, 7),
+        mov_rgs(5, 344),
+        mov_rgs(4, 352),
+        mov_rgs(3, 376),
+        mov_rgs(14, 384),
+        mov_rgs(15, 392),
+        mov_rgs(11, 360),
+        jmp_r(11),
+        label("rt_jit_invoke_tramp"),
+        mov_rgs(10, 512),
+        mov_ri(0, 0),
+        mov_gsr(200, 0),
+        cmp_ri(1, 0),
+        jcc("ne", ".Lm4b_jit_sb"),
+        mov_rr(11, 7),
+        jmp(".Lm4b_cclo_unpack"),
+        label(".Lm4b_jit_sb"),
+        mov_rgs(0, 504),
+        cmp_rr(4, 0),
+        jcc("be", "rt_sb_stack_err"),
+        push(5),
+        mov_rr(5, 4),
+        push_i(5),
+        push(3),
+        push(14),
+        push(15),
+        push_i(7),
+        push_i(7),
+        sub_ri(4, 192),
+        mov_mr(5, -56, 7),
+        mov_mr(5, -64, 6),
+        mov_mr(5, -72, 2),
+        mov_mr(5, -80, 1),
+        mov_mr(5, -88, 8),
+        mov_mr(5, -96, 9),
+        mov_mr(5, -104, 10),
+        mov_rgs(11, 320),
+        mov_mr(5, -112, 11),
+        mov_rgs(11, 344),
+        mov_mr(5, -120, 11),
+        mov_rgs(11, 352),
+        mov_mr(5, -128, 11),
+        mov_rgs(11, 360),
+        mov_mr(5, -136, 11),
+        mov_rgs(11, 376),
+        mov_mr(5, -144, 11),
+        mov_rgs(11, 384),
+        mov_mr(5, -152, 11),
+        mov_rgs(11, 392),
+        mov_mr(5, -160, 11),
+        mov_rgs(11, 208),
+        mov_mr(5, -168, 11),
+        mov_rgs(11, 224),
+        mov_mr(5, -176, 11),
+        mov_rgs(11, 496),
+        mov_mr(5, -184, 11),
+        mov_rgs(11, 504),
+        mov_mr(5, -192, 11),
+        mov_rgs(11, 65496),
+        mov_mr(5, -200, 11),
+        mov_rgs(11, 408),
+        mov_mr(5, -208, 11),
+        mov_rgs(11, 416),
+        mov_mr(5, -216, 11),
+        mov_rgs(11, 424),
+        mov_mr(5, -224, 11),
+        mov_rgs(11, 368),
+        mov_mr(5, -232, 11),
+        call("rt_catch_barrier"),
+        mov_gsr(344, 5),
+        mov_gsr(352, 4),
+        lea_rip(0, "rt_sb_catch"),
+        mov_gsr(360, 0),
+        mov_gsr(376, 3),
+        mov_gsr(384, 14),
+        mov_gsr(392, 15),
+        mov_rm(0, 5, -88),
+        mov_gsr(328, 0),
+        mov_rm(0, 5, -96),
+        mov_gsr(336, 0),
+        mov_rm(0, 5, -104),
+        mov_gsr(496, 0),
+        mov_rm(0, 5, -80),
+        mov_gsr(320, 0),
+        cmp_ri(0, 2),
+        jcc("ne", ".Lm4b_jit_stk"),
+        mov_gsr(408, 12),
+        mov_gsr(368, 13),
+        mov_ri(0, 0),
+        mov_gsr(416, 0),
+        mov_gsr(424, 0),
+        mov_rr(0, 12),
+        mov_rm(1, 5, -96),
+        add_rr(0, 1),
+        jcc("b", ".Lm4b_jit_stk"),
+        cmp_rr(0, 13),
+        jcc("ae", ".Lm4b_jit_stk"),
+        mov_rr(13, 0),
+        label(".Lm4b_jit_stk"),
+        mov_rgs(0, 65472),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_jit_hstk"),
+        mov_gsr(504, 0),
+        add_ri(0, 16646128),
+        mov_rr(4, 0),
+        jmp(".Lm4b_jit_invoke"),
+        label(".Lm4b_jit_hstk"),
+        mov_rr(0, 4),
+        mov_ri(1, 1048576),
+        cmp_rr(0, 1),
+        jcc("ae", ".Lm4b_jit_sub"),
+        mov_ri(0, 0),
+        jmp(".Lm4b_jit_max"),
+        label(".Lm4b_jit_sub"),
+        sub_rr(0, 1),
+        label(".Lm4b_jit_max"),
+        mov_rgs(1, 504),
+        cmp_rr(1, 0),
+        jcc("ae", ".Lm4b_jit_invoke"),
+        mov_gsr(504, 0),
+        label(".Lm4b_jit_invoke"),
+        mov_rm(11, 5, -56),
+        mov_rm(6, 5, -64),
+        mov_rm(2, 5, -72),
+        call(".Lm4b_cclo_unpack"),
+        mov_rgs(4, 352),
+        mov_mr(5, -40, 0),
+        mov_rm(0, 5, -80),
+        cmp_ri(0, 2),
+        jcc("ne", ".Lm4b_jit_rst"),
+        mov_rgs(0, 368),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_jit_rst"),
+        mov_rr(13, 0),
+        label(".Lm4b_jit_rst"),
+        mov_rm(8, 5, -112),
+        mov_gsr(320, 8),
+        mov_rm(8, 5, -120),
+        mov_gsr(344, 8),
+        mov_rm(8, 5, -128),
+        mov_gsr(352, 8),
+        mov_rm(8, 5, -136),
+        mov_gsr(360, 8),
+        mov_rm(8, 5, -144),
+        mov_gsr(376, 8),
+        mov_rm(8, 5, -152),
+        mov_gsr(384, 8),
+        mov_rm(8, 5, -160),
+        mov_gsr(392, 8),
+        mov_rm(8, 5, -168),
+        mov_gsr(208, 8),
+        mov_rm(8, 5, -176),
+        mov_gsr(224, 8),
+        mov_rm(8, 5, -184),
+        mov_gsr(496, 8),
+        mov_rm(8, 5, -192),
+        mov_gsr(504, 8),
+        mov_rm(8, 5, -232),
+        mov_gsr(368, 8),
+        mov_ri(8, 0),
+        mov_gsr(200, 8),
+        mov_rgs(0, 65496),
+        mov_rm(1, 5, -200),
+        cmp_rr(0, 1),
+        jcc("be", ".Lm4b_jit_noar"),
+        mov_rm(7, 5, -200),
+        mov_ri(6, 0),
+        call("rt_arena_unwind_to_depth"),
+        label(".Lm4b_jit_noar"),
+        lea_rip(7, "m4b_str_ok_raw"),
+        mov_ri(6, 2),
+        call("rt_intern_buf"),
+        mov_mr(5, -48, 0),
+        jmp(".Lm4b_jit_mkvec"),
+        label("rt_sb_catch"),
+        mov_mr(5, -40, 0),
+        mov_rm(0, 5, -80),
+        cmp_ri(0, 2),
+        jcc("ne", ".Lm4b_jcat_rst"),
+        mov_rgs(0, 368),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_jcat_rst"),
+        mov_rr(13, 0),
+        label(".Lm4b_jcat_rst"),
+        mov_rm(8, 5, -112),
+        mov_gsr(320, 8),
+        mov_rm(8, 5, -120),
+        mov_gsr(344, 8),
+        mov_rm(8, 5, -128),
+        mov_gsr(352, 8),
+        mov_rm(8, 5, -136),
+        mov_gsr(360, 8),
+        mov_rm(8, 5, -144),
+        mov_gsr(376, 8),
+        mov_rm(8, 5, -152),
+        mov_gsr(384, 8),
+        mov_rm(8, 5, -160),
+        mov_gsr(392, 8),
+        mov_rm(8, 5, -168),
+        mov_gsr(208, 8),
+        mov_rm(8, 5, -176),
+        mov_gsr(224, 8),
+        mov_rm(8, 5, -184),
+        mov_gsr(496, 8),
+        mov_rm(8, 5, -192),
+        mov_gsr(504, 8),
+        mov_rm(8, 5, -232),
+        mov_gsr(368, 8),
+        mov_ri(8, 0),
+        mov_gsr(200, 8),
+        mov_rgs(0, 65496),
+        mov_rm(1, 5, -200),
+        cmp_rr(0, 1),
+        jcc("be", ".Lm4b_jcat_noar"),
+        mov_rm(7, 5, -200),
+        mov_ri(6, 0),
+        call("rt_arena_unwind_to_depth"),
+        label(".Lm4b_jcat_noar"),
+        lea_rip(7, "m4b_str_err_raw"),
+        mov_ri(6, 3),
+        call("rt_intern_buf"),
+        mov_mr(5, -48, 0),
+        label(".Lm4b_jit_mkvec"),
+        mov_ri(7, 2),
+        lea_rm(6, 5, -48),
+        call("rt_b_vec"),
+        mov_rm(3, 5, -16),
+        mov_rm(14, 5, -24),
+        mov_rm(15, 5, -32),
+        mov_rr(4, 5),
+        pop(5),
+        ret()
+    ).
 
 %% Emit M4b x86-64 SHA-NI multi-block SHA-256 compressor trampoline `rt_sha256_blocks_shani(rdi=st_u32x8, rsi=blk, rdx=nblocks)`.
 %% Frameless leaf: preserves all callee-saved registers and clobbers only rsi, rdx, r8, xmm0..xmm10.
 xa_air_m4b_tramp_shani_ir(Acc) ->
-    xa_asm(Acc, label("rt_sha256_blocks_shani"), cmp_ri(2, 0), jcc("le", ".Lm4b_shani_ret"), movdqu_xm(4, 7, 0), movdqu_xm(5, 7, 16), pshufd_xxi(4, 4, 27), pshufd_xxi(5, 5, 27), movdqa_xx(1, 5), punpckhqdq_xx(1, 4), movdqa_xx(2, 5), punpcklqdq_xx(2, 4), lea_rip(8, "m4b_shani_shuf"), movdqu_xm(8, 8, 0), lea_rip(8, "m4b_shani_k32"), label(".Lm4b_shani_blk_lp"), 'xa-rt-act-emit-shani-64rounds-onto', add_ri(6, 64), sub_ri(2, 1), jcc("ne", ".Lm4b_shani_blk_lp"), movdqa_xx(4, 2), punpckhqdq_xx(4, 1), movdqa_xx(5, 2), punpcklqdq_xx(5, 1), pshufd_xxi(4, 4, 27), pshufd_xxi(5, 5, 27), movdqu_mx(7, 0, 4), movdqu_mx(7, 16, 5), label(".Lm4b_shani_ret"), ret()).
+    xa_asm(
+        Acc,
+        label("rt_sha256_blocks_shani"),
+        cmp_ri(2, 0),
+        jcc("le", ".Lm4b_shani_ret"),
+        movdqu_xm(4, 7, 0),
+        movdqu_xm(5, 7, 16),
+        pshufd_xxi(4, 4, 27),
+        pshufd_xxi(5, 5, 27),
+        movdqa_xx(1, 5),
+        punpckhqdq_xx(1, 4),
+        movdqa_xx(2, 5),
+        punpcklqdq_xx(2, 4),
+        lea_rip(8, "m4b_shani_shuf"),
+        movdqu_xm(8, 8, 0),
+        lea_rip(8, "m4b_shani_k32"),
+        label(".Lm4b_shani_blk_lp"),
+        'xa-rt-act-emit-shani-64rounds-onto',
+        add_ri(6, 64),
+        sub_ri(2, 1),
+        jcc("ne", ".Lm4b_shani_blk_lp"),
+        movdqa_xx(4, 2),
+        punpckhqdq_xx(4, 1),
+        movdqa_xx(5, 2),
+        punpcklqdq_xx(5, 1),
+        pshufd_xxi(4, 4, 27),
+        pshufd_xxi(5, 5, 27),
+        movdqu_mx(7, 0, 4),
+        movdqu_mx(7, 16, 5),
+        label(".Lm4b_shani_ret"),
+        ret()
+    ).
 
 %% Concatenate all seven M4b x86-64 assembly trampoline blocks into a single forward IR list.
 xa_air_m4b_trampoline_ir() ->
@@ -13938,7 +18937,53 @@ xa_air_m4b_merge_bclos(A, B) ->
 
 %% Build the set of runtime functions directly called by M4b trampolines, quote/bignum init, and builtin closures for RT tree-shaking.
 xa_air_m4b_extra_roots_opts(Cmod, BcloRefs, BcloTbl, UsesJitP) ->
-    R0a = ["rt_gc_run", "rt_intern_buf", "rt_err_notfn", "rt_err_arity", "rt_err_arity_clo", "rt_err_type", "rt_err_i64_val", "rt_err_catch_depth", "rt_fatal_str", "rt_b_vec", "rt_arena_unwind_to", "rt_arena_unwind_to_depth", "rt_sigaction_ign_pipe", "rt_init_main_stk", "rt_w1s_init_heap", "rt_freeze_const_globals", "rt_find_export", "rt_b_format_sexp", "rt_write_cstr", "rt_write_all", "rt_b_string_to_number", "rt_b_number_to_string", "rt_w1s_str_from_cstr", "rt_b_cons", "rt_b_reverse", "rt_b_parse_lisp", "rt_cli_args_list", "rt_b_car", "rt_apply_list", "rt_cstr_to_num", "rt_w2s_cstr_len", "rt_prim_oob", "rt_sb_stack_err", "rt_alloc", "rt_alloc_slow", "rt_rem_slot", "rt_cli_file_arg", "rt_cli_aln_file_arg", "rt_cli_aln_manifest", "rt_cli_env_telemetry", "rt_cli_validate_flags", "rt_cli_run_repl", "rt_cli_run_comp_daemon", "rt_cli_emit_result", "rt_print_profile"],
+    R0a = [
+        "rt_gc_run",
+        "rt_intern_buf",
+        "rt_err_notfn",
+        "rt_err_arity",
+        "rt_err_arity_clo",
+        "rt_err_type",
+        "rt_err_i64_val",
+        "rt_err_catch_depth",
+        "rt_fatal_str",
+        "rt_b_vec",
+        "rt_arena_unwind_to",
+        "rt_arena_unwind_to_depth",
+        "rt_sigaction_ign_pipe",
+        "rt_init_main_stk",
+        "rt_w1s_init_heap",
+        "rt_freeze_const_globals",
+        "rt_find_export",
+        "rt_b_format_sexp",
+        "rt_write_cstr",
+        "rt_write_all",
+        "rt_b_string_to_number",
+        "rt_b_number_to_string",
+        "rt_w1s_str_from_cstr",
+        "rt_b_cons",
+        "rt_b_reverse",
+        "rt_b_parse_lisp",
+        "rt_cli_args_list",
+        "rt_b_car",
+        "rt_apply_list",
+        "rt_cstr_to_num",
+        "rt_w2s_cstr_len",
+        "rt_prim_oob",
+        "rt_sb_stack_err",
+        "rt_alloc",
+        "rt_alloc_slow",
+        "rt_rem_slot",
+        "rt_cli_file_arg",
+        "rt_cli_aln_file_arg",
+        "rt_cli_aln_manifest",
+        "rt_cli_env_telemetry",
+        "rt_cli_validate_flags",
+        "rt_cli_run_repl",
+        "rt_cli_run_comp_daemon",
+        "rt_cli_emit_result",
+        "rt_print_profile"
+    ],
     R0 = case al_truthy(UsesJitP) of
         true -> ["rt_sandbox_worker_main" | ["rt_w2s_jit_cli_exec" | ["rt_w2s_jit_cli_cleanup" | R0a]]];
         false -> R0a
@@ -13979,12 +19024,40 @@ xa_air_m4b_nonjit_stubs_ir(RtNames) ->
 xa_air_m4b_jit_err_i64_stubs(I, Acc) ->
     case (I > 15) of
         true -> Acc;
-        false -> xa_air_m4b_jit_err_i64_stubs((I + 1), xa_asm(Acc, label(("rt_err_i64_r" ++ al_str(I))), jmp("rt_err_not_num")))
+        false ->
+            xa_air_m4b_jit_err_i64_stubs(
+                (I + 1),
+                xa_asm(Acc, label(("rt_err_i64_r" ++ al_str(I))), jmp("rt_err_not_num"))
+            )
     end.
 
 %% Emit legacy-JIT runtime compatibility bridges (`rt_bytes_notstr`, `rt_cons_slow`, `rt_f64_xmm0_to_int`, `rt_err_i64_r*`) for M4b.
 xa_air_m4b_jit_compat_ir() ->
-    lists:reverse(xa_air_m4b_jit_err_i64_stubs(0, xa_asm(nil, label("rt_bytes_notstr"), jmp("rt_err_not_str"), label("rt_f64_xmm0_to_int"), movq_rx(1, 0), shr_ri(1, 52), and_ri(1, 2047), cmp_ri(1, 2047), jcc("e", "rt_err_type"), cvttsd2si_rx(7, 0), mov_ri(1, 1), shl_ri(1, 63), cmp_rr(7, 1), jcc("ne", "rt_i64_to_val"), movq_rx(1, 0), mov_ri(2, 50144), shl_ri(2, 48), cmp_rr(1, 2), jcc("ne", "rt_err_type"), jmp("rt_i64_to_val")))).
+    lists:reverse(xa_air_m4b_jit_err_i64_stubs(
+    0,
+    xa_asm(
+        nil,
+        label("rt_bytes_notstr"),
+        jmp("rt_err_not_str"),
+        label("rt_f64_xmm0_to_int"),
+        movq_rx(1, 0),
+        shr_ri(1, 52),
+        and_ri(1, 2047),
+        cmp_ri(1, 2047),
+        jcc("e", "rt_err_type"),
+        cvttsd2si_rx(7, 0),
+        mov_ri(1, 1),
+        shl_ri(1, 63),
+        cmp_rr(7, 1),
+        jcc("ne", "rt_i64_to_val"),
+        movq_rx(1, 0),
+        mov_ri(2, 50144),
+        shl_ri(2, 48),
+        cmp_rr(1, 2),
+        jcc("ne", "rt_err_type"),
+        jmp("rt_i64_to_val")
+    )
+)).
 
 xa_air_m4b_dedup_refs_loop(Xs, Seen, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
@@ -14022,7 +19095,19 @@ xa_air_m4b_par_fused_chunk_loop(Hfuncs, DataKinds, FnLblMap, DataMap, BcloTbl, M
             end,
             NbSeen = al_car(Br),
             NbAcc = al_cdr(Br),
-            Jit1 = case JitP of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> case xa_air_rt_jit_fn_name_p(xa_air_fn_name(Afn3)) of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> case xa_air_rt_any_jit_ref_p(FnRefs) of AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3; _ -> xa_air_rt_any_jit_ref_p(NbAcc) end end end,
+            Jit1 = case JitP of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case xa_air_rt_jit_fn_name_p(xa_air_fn_name(Afn3)) of
+                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        _ ->
+                            case xa_air_rt_any_jit_ref_p(FnRefs) of
+                                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                _ ->
+                                    xa_air_rt_any_jit_ref_p(NbAcc)
+                            end
+                    end
+            end,
             Rr = case al_truthy(Jit1) of
                 true -> [RtSeen | RtAcc];
                 false -> xa_air_m4b_dedup_refs_loop(FnRefs, RtSeen, RtAcc)
@@ -14038,20 +19123,70 @@ xa_air_m4b_par_fused_chunk_loop(Hfuncs, DataKinds, FnLblMap, DataMap, BcloTbl, M
                     Streamed = xa_par_stream_fn(Opt, Sst, Sdefs),
                     Nsst = al_car(Streamed),
                     Nsdefs = al_cdr(Streamed),
-                    xa_air_m4b_par_fused_chunk_loop(al_cdr(Hfuncs), DataKinds, FnLblMap, DataMap, BcloTbl, xa_par_reset_code(NewMod), Nsst, Nsdefs, Target, Jit1, NbSeen, NbAcc, al_car(Rr), al_cdr(Rr), Pctx)
+                    xa_air_m4b_par_fused_chunk_loop(
+                        al_cdr(Hfuncs),
+                        DataKinds,
+                        FnLblMap,
+                        DataMap,
+                        BcloTbl,
+                        xa_par_reset_code(NewMod),
+                        Nsst,
+                        Nsdefs,
+                        Target,
+                        Jit1,
+                        NbSeen,
+                        NbAcc,
+                        al_car(Rr),
+                        al_cdr(Rr),
+                        Pctx
+                    )
             end
     end.
 
 %% Whether source-level instrumentation requires preserving M4b calls as written.
 xa_air_m4b_no_inline_p(Cmod, Prof) ->
-    case Prof of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> case xa_cmod_trace_fn(Cmod) of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> xa_cmod_contracts_p(Cmod) end end.
+    case Prof of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case xa_cmod_trace_fn(Cmod) of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    xa_cmod_contracts_p(Cmod)
+            end
+    end.
 
 %% Keep just the codegen flags and literal IDs that M4b fused workers consume; the parent retains analysis state.
 xa_air_m4b_worker_cmod(Mod, Prof) ->
-    make_xa_cmod(nil, nil, xa_cmod_xcmid(Mod), case al_truthy(Prof) of
-    true -> xa_cmod_xcmfuns(Mod);
-    false -> nil
-end, nil, nil, nil, nil, nil, xa_cmod_xcmsyms(Mod), nil, xa_cmod_xcmstrs(Mod), nil, xa_cmod_xcmbigs(Mod), nil, nil, nil, nil, nil, nil, nil, xa_cmod_xcmprof(Mod), xa_cmod_xcmobjpfx(Mod), xa_cmod_xcmpure(Mod), xa_cmod_o2_p(Mod)).
+    make_xa_cmod(
+        nil,
+        nil,
+        xa_cmod_xcmid(Mod),
+        case al_truthy(Prof) of
+            true -> xa_cmod_xcmfuns(Mod);
+            false -> nil
+        end,
+        nil,
+        nil,
+        nil,
+        nil,
+        nil,
+        xa_cmod_xcmsyms(Mod),
+        nil,
+        xa_cmod_xcmstrs(Mod),
+        nil,
+        xa_cmod_xcmbigs(Mod),
+        nil,
+        nil,
+        nil,
+        nil,
+        nil,
+        nil,
+        nil,
+        xa_cmod_xcmprof(Mod),
+        xa_cmod_xcmobjpfx(Mod),
+        xa_cmod_xcmpure(Mod),
+        xa_cmod_o2_p(Mod)
+    ).
 
 %% Fused M4b parallel worker: lowers a slice of defs to AIR, specializes known local closures when inline-p is set,
 %% registers lifted lambdas, and compiles each function into a packed x86-64 chunk.
@@ -14084,8 +19219,32 @@ xa_air_m4b_par_fused_chunk(Task) ->
             end,
             Objpfx = xa_cat3("_c", al_str(K), "_"),
             FnLblMap = xa_air_reg_lifted_lams_pfx_loop(Hfuncs1, FnLblMap0, Objpfx, 0),
-            M0a = xa_cmod_upd(Cmodp, ':code', nil, ':cold', nil, ':id', BaseId, ':lams', nil, ':symord', nil, ':strord', nil, ':bigord', nil, ':quos', nil, ':data', nil),
-            M0 = xa_cmod_upd(M0a, ':data', xa_air_emit_lam_clos_loop(Hfuncs1, FnLblMap, TopFn, FnLblMap0, xa_cmod_xcmdata(M0a))),
+            M0a = xa_cmod_upd(
+                Cmodp,
+                ':code',
+                nil,
+                ':cold',
+                nil,
+                ':id',
+                BaseId,
+                ':lams',
+                nil,
+                ':symord',
+                nil,
+                ':strord',
+                nil,
+                ':bigord',
+                nil,
+                ':quos',
+                nil,
+                ':data',
+                nil
+            ),
+            M0 = xa_cmod_upd(
+                M0a,
+                ':data',
+                xa_air_emit_lam_clos_loop(Hfuncs1, FnLblMap, TopFn, FnLblMap0, xa_cmod_xcmdata(M0a))
+            ),
             BcloTbl = case al_truthy(InitJitP) of
                 true -> #{};
                 false -> xa_air_rt_bclo_table()
@@ -14095,7 +19254,23 @@ xa_air_m4b_par_fused_chunk(Task) ->
                 true -> nil;
                 false -> [xa_cmod_xcmfuns(M0) | TopFn]
             end,
-            Res = xa_air_m4b_par_fused_chunk_loop(Hfuncs1, DataKinds, FnLblMap, DataMap, BcloTbl, M0, xa_stream_new(0, nil), nil, Target, InitJitP, #{}, nil, #{}, nil, Pctx),
+            Res = xa_air_m4b_par_fused_chunk_loop(
+                Hfuncs1,
+                DataKinds,
+                FnLblMap,
+                DataMap,
+                BcloTbl,
+                M0,
+                xa_stream_new(0, nil),
+                nil,
+                Target,
+                InitJitP,
+                #{},
+                nil,
+                #{},
+                nil,
+                Pctx
+            ),
             Mf = al_nth(0, Res),
             Csst = al_nth(1, Res),
             Sdefs = al_nth(2, Res),
@@ -14119,17 +19294,38 @@ xa_air_m4b_par_fused_chunk(Task) ->
                 true -> nil;
                 false -> lists:reverse(al_cdr(B3))
             end,
-            JitF = case Jit0 of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> xa_air_rt_any_jit_ref_p(Bclos) end,
+            JitF = case Jit0 of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xa_air_rt_any_jit_ref_p(Bclos)
+            end,
             Cpos0 = al_car(Csst),
             Cpad = xa_align16_pad(Cpos0),
             Cpos = al_wrap((Cpos0 + Cpad)),
             Cacc = xa_push_nops(Cpad, al_nth(2, Csst)),
             Packed = xa_par_pack_cacc(Cacc, 0, nil, nil),
-            Pchunk = [Cpos, al_nth(0, Packed), al_nth(1, Packed), al_nth(2, Packed), Sdefs, xa_cmod_xcmcold(Mf), xa_cmod_xcmsymord(Mf), xa_cmod_xcmstrord(Mf), xa_cmod_xcmbigord(Mf), xa_cmod_xcmquos(Mf), xa_cmod_xcmdata(Mf)],
-            [Pchunk, JitF, Bclos, case al_truthy(JitF) of
-    true -> nil;
-    false -> RtRefs
-end]
+            Pchunk = [
+                Cpos,
+                al_nth(0, Packed),
+                al_nth(1, Packed),
+                al_nth(2, Packed),
+                Sdefs,
+                xa_cmod_xcmcold(Mf),
+                xa_cmod_xcmsymord(Mf),
+                xa_cmod_xcmstrord(Mf),
+                xa_cmod_xcmbigord(Mf),
+                xa_cmod_xcmquos(Mf),
+                xa_cmod_xcmdata(Mf)
+            ],
+            [
+                Pchunk,
+                JitF,
+                Bclos,
+                case al_truthy(JitF) of
+                    true -> nil;
+                    false -> RtRefs
+                end
+            ]
     end.
 
 xa_air_m4b_unpack_fused_loop(RawVec, Idx, N, ChunksRev, JitP, Bseen, Bacc, Rseen, Racc, HasQuosP) ->
@@ -14142,7 +19338,11 @@ xa_air_m4b_unpack_fused_loop(RawVec, Idx, N, ChunksRev, JitP, Bseen, Bacc, Rseen
             Cbclos = al_nth(2, It),
             Crefs = al_nth(3, It),
             Njit = case JitP of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> Cjit end,
-            Nhq = case HasQuosP of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> (not al_null(al_nth(9, Pch))) end,
+            Nhq = case HasQuosP of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    (not al_null(al_nth(9, Pch)))
+            end,
             Br = case al_truthy(Njit) of
                 true -> [Bseen | Bacc];
                 false -> xa_air_m4b_dedup_refs_loop(Cbclos, Bseen, Bacc)
@@ -14151,7 +19351,18 @@ xa_air_m4b_unpack_fused_loop(RawVec, Idx, N, ChunksRev, JitP, Bseen, Bacc, Rseen
                 true -> [Rseen | Racc];
                 false -> xa_air_m4b_dedup_refs_loop(Crefs, Rseen, Racc)
             end,
-            xa_air_m4b_unpack_fused_loop(RawVec, al_wrap((Idx + 1)), N, [Pch | ChunksRev], Njit, al_car(Br), al_cdr(Br), al_car(Rr), al_cdr(Rr), Nhq)
+            xa_air_m4b_unpack_fused_loop(
+                RawVec,
+                al_wrap((Idx + 1)),
+                N,
+                [Pch | ChunksRev],
+                Njit,
+                al_car(Br),
+                al_cdr(Br),
+                al_car(Rr),
+                al_cdr(Rr),
+                Nhq
+            )
     end.
 
 %% Select the raw (unlowered) portable runtime for an air-m4b x86-64 compile: (data rforms sigs lbl-map), the full
@@ -14167,7 +19378,8 @@ xa_air_m4b_select_rt_raw(URefs, Cmod0b, UsesJitP, BcloRefs0, HasQuosP, BcloTbl) 
             end,
             R1 = xa_air_rt_shaken_raw_from_refs("x86-64", URefs, ExtraRoots),
             Nm1 = xa_air_rt_rform_names_map(al_nth(1, R1), #{}),
-            case (al_truthy(xa_sb_has_p("rt_b_xa_jit_sandbox_isolated", Nm1)) andalso (not al_truthy(xa_sb_has_p("rt_sandbox_worker_main", Nm1)))) of
+            case (al_truthy(xa_sb_has_p("rt_b_xa_jit_sandbox_isolated", Nm1)) andalso
+                (not al_truthy(xa_sb_has_p("rt_sandbox_worker_main", Nm1)))) of
                 true ->
                     R2 = xa_air_rt_shaken_raw_from_refs("x86-64", URefs, ["rt_sandbox_worker_main" | ExtraRoots]),
                     xa_append_fast(R2, [xa_air_rt_rform_names_map(al_nth(1, R2), #{})]);
@@ -14184,10 +19396,13 @@ xa_air_m4b_stage2_rt_from_refs(URefs, Cmod0b, UsesJitP, BcloRefs0, HasQuosP, Jit
     RtData = al_nth(0, Raw),
     RtRforms = al_nth(1, Raw),
     RtFnLblMap = al_nth(3, Raw),
-    Sst0 = xa_stream_new(case al_truthy(JitNoteP) of
-    true -> xa_elf_air_jit_code_off();
-    false -> 176
-end, nil),
+    Sst0 = xa_stream_new(
+        case al_truthy(JitNoteP) of
+            true -> xa_elf_air_jit_code_off();
+            false -> 176
+        end,
+        nil
+    ),
     Sst1a = xa_stream_add_ir(xa_air_m4b_trampoline_ir(), 4194304, Sst0),
     Sst1 = case al_truthy(UsesJitP) of
         true -> xa_stream_add_ir(xa_air_m4b_jit_compat_ir(), 4194304, Sst1a);
@@ -14199,15 +19414,29 @@ end, nil),
             end
     end,
     RtDm = xa_be_x64_build_data_map_loop(RtData, #{}),
-    Rpr = xa_air_par_lower_compile_rt(RtRforms, "x86-64", al_nth(2, Raw), case al_truthy(UsesJitP) of
-    true -> nil;
-    false -> BcloTbl
-end, RtData, RtFnLblMap, RtDm, Cmod0b, Sst1),
+    Rpr = xa_air_par_lower_compile_rt(
+        RtRforms,
+        "x86-64",
+        al_nth(2, Raw),
+        case al_truthy(UsesJitP) of
+            true -> nil;
+            false -> BcloTbl
+        end,
+        RtData,
+        RtFnLblMap,
+        RtDm,
+        Cmod0b,
+        Sst1
+    ),
     Cmod0d = al_nth(0, Rpr),
     Sst2 = al_nth(1, Rpr),
     BcloRefs = case al_truthy(UsesJitP) of
         true -> maps:keys(BcloTbl);
-        false -> xa_air_m4b_merge_bclos(BcloRefs0, xa_air_rt_bclo_refs_from_fn_lists(al_nth(2, Rpr), RtData, Cmod0b, BcloTbl))
+        false ->
+            xa_air_m4b_merge_bclos(
+                BcloRefs0,
+                xa_air_rt_bclo_refs_from_fn_lists(al_nth(2, Rpr), RtData, Cmod0b, BcloTbl)
+            )
     end,
     JitSyms = case al_truthy(UsesJitP) of
         true ->
@@ -14245,8 +19474,14 @@ xa_air_m4b_stage1_user(Forms, CapsStr, Shk, Pure, O2) ->
     NF0 = al_wrap((xa_list_len(xa_cmod_xcmfunord(Cmod0)) + xa_list_len(xa_cmod_xcmtops(Cmod0)))),
     FnLblMap0 = xa_air_build_fn_lbl_map(Cmod0, TopFn),
     Sb = xa_cmod_sandbox_p(Cmod0),
-    VerifyP = case Sb of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> (not al_null(xa_cmod_caps(Cmod0))) end,
-    ParP = ((Sb =:= nil orelse Sb =:= []) andalso (VerifyP =:= nil orelse VerifyP =:= []) andalso (NF0 >= 160)),
+    VerifyP = case Sb of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            (not al_null(xa_cmod_caps(Cmod0)))
+    end,
+    ParP = ((Sb =:= nil orelse Sb =:= []) andalso
+        (VerifyP =:= nil orelse VerifyP =:= []) andalso
+        (NF0 >= 160)),
     ResPr = case al_truthy(ParP) of
         true ->
             Sr = xa_air_l_scan_cmod(Cmod0, TopFn, nil),
@@ -14309,13 +19544,25 @@ xa_air_m4b_stage2_rt(Lmod, Cmod0b, UsesJitP, BcloRefs0) ->
 %% so it carries the `M4B_X64_JIT_V01` ELF note that `alien --backend air-m4b --jit-aln` requires.
 %% Get the named export's membership without rebuilding the full ordered exports list.
 xa_air_m4b_jit_note_p(UsesJitP, Cmod) ->
-    case al_truthy(UsesJitP) of true -> case al_truthy(xa_sb_has_p("xa-jit-compile", xa_cmod_xcmfuns(Cmod))) of true -> case al_truthy(xa_str_in_list_p("xa-jit-compile", xa_cmod_xcmfunord(Cmod))) of true -> begin
-        Exports = xa_cmod_xcmexports(Cmod),
-        case (Exports =:= nil orelse Exports =:= []) of
-            true -> al_null(xa_sb_get_val("xa-jit-compile", xa_cmod_xcmlocals(Cmod)));
-            false -> xa_str_in_list_p("xa-jit-compile", Exports)
-        end
-    end; false -> nil end; false -> nil end; false -> nil end.
+    case al_truthy(UsesJitP) of
+        true ->
+            case al_truthy(xa_sb_has_p("xa-jit-compile", xa_cmod_xcmfuns(Cmod))) of
+                true ->
+                    case al_truthy(xa_str_in_list_p("xa-jit-compile", xa_cmod_xcmfunord(Cmod))) of
+                        true ->
+                            begin
+                                Exports = xa_cmod_xcmexports(Cmod),
+                                case (Exports =:= nil orelse Exports =:= []) of
+                                    true -> al_null(xa_sb_get_val("xa-jit-compile", xa_cmod_xcmlocals(Cmod)));
+                                    false -> xa_str_in_list_p("xa-jit-compile", Exports)
+                                end
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
 
 %% M4b Stage 3: compile user AIR-L functions in parallel and append `xa_init_program`.
 xa_air_m4b_stage3_compile(Lfuncs, FnLblMap, DataMap, Cmod0d, TopFn, Sst2) ->
@@ -14333,7 +19580,10 @@ xa_air_m4b_stage3_compile(Lfuncs, FnLblMap, DataMap, Cmod0d, TopFn, Sst2) ->
 %% `--profile` (per-function fids; the sequential path also disables inlining), `--check-contracts`, and `--trace`.
 % !caps: (!jit !io !try)
 xa_compile_air_m4b_elf_full_prof(Forms, CapsStr, Shk, Prof, Pure, O2, Contracts, TraceFn) ->
-    xa_compile_air_m4b_cmod_elf(xa_air_prep_cmod_opts(Forms, CapsStr, Shk, Prof, Pure, O2, Contracts, TraceFn, true), Prof).
+    xa_compile_air_m4b_cmod_elf(
+        xa_air_prep_cmod_opts(Forms, CapsStr, Shk, Prof, Pure, O2, Contracts, TraceFn, true),
+        Prof
+    ).
 
 %% Back end of `xa-compile-air-m4b-elf-full-prof` on an already prepared module `cmod0` (the warm compile daemon prepares
 %% it with a per-request `--no-typecheck`), returning the packed ELF64; `prof` enables per-function profiler fids.
@@ -14342,9 +19592,15 @@ xa_compile_air_m4b_cmod_elf(Cmod0, Prof) ->
     TopFn = xa_air_pick_top_fn(xa_cmod_xcmfuns(Cmod0), 0),
     NF0 = al_wrap((xa_list_len(xa_cmod_xcmfunord(Cmod0)) + xa_list_len(xa_cmod_xcmtops(Cmod0)))),
     Sb = xa_cmod_sandbox_p(Cmod0),
-    VerifyP = case Sb of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> (not al_null(xa_cmod_caps(Cmod0))) end,
+    VerifyP = case Sb of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            (not al_null(xa_cmod_caps(Cmod0)))
+    end,
     NoInl = xa_air_m4b_no_inline_p(Cmod0, Prof),
-    ParFusedP = ((Sb =:= nil orelse Sb =:= []) andalso (VerifyP =:= nil orelse VerifyP =:= []) andalso (NF0 >= 64)),
+    ParFusedP = ((Sb =:= nil orelse Sb =:= []) andalso
+        (VerifyP =:= nil orelse VerifyP =:= []) andalso
+        (NF0 >= 64)),
     case al_truthy(ParFusedP) of
         true ->
             FnLblMap0 = xa_air_build_fn_lbl_map(Cmod0, TopFn),
@@ -14357,26 +19613,77 @@ xa_compile_air_m4b_cmod_elf(Cmod0, Prof) ->
                     Defs = al_car(DSp),
                     TopDefs = al_cdr(DSp),
                     Funs0 = xa_cmod_xcmfuns(Cmod0),
-                    PreJitP = ((not al_null(xa_sb_get("xa-jit-compile", Funs0))) orelse (not al_null(xa_sb_get("xa-jit-compile-sandbox", Funs0))) orelse (not al_null(xa_sb_get("xa_jit_compile", Funs0))) orelse (not al_null(xa_sb_get("xa_jit_compile_sandbox", Funs0)))),
+                    PreJitP = ((not al_null(xa_sb_get("xa-jit-compile", Funs0))) orelse
+                        (not al_null(xa_sb_get("xa-jit-compile-sandbox", Funs0))) orelse
+                        (not al_null(xa_sb_get("xa_jit_compile", Funs0))) orelse
+                        (not al_null(xa_sb_get("xa_jit_compile_sandbox", Funs0)))),
                     Nworkers = case (NF0 >= 160) of
                         true -> 8;
                         false -> 4
                     end,
-                    Cmodp = xa_par_preintern_loop(xa_cmod_xcmtops(Cmod0), xa_par_preintern_defuns(xa_cmod_xcmfunord(Cmod0), Cmod0)),
+                    Cmodp = xa_par_preintern_loop(
+                        xa_cmod_xcmtops(Cmod0),
+                        xa_par_preintern_defuns(xa_cmod_xcmfunord(Cmod0), Cmod0)
+                    ),
                     Cmodw = xa_air_m4b_worker_cmod(Cmodp, Prof),
-                    Wopts = [PreJitP, Prof, case al_truthy(xa_cmod_o2_p(Cmod0)) of true -> (NoInl =:= nil orelse NoInl =:= []); false -> nil end],
+                    Wopts = [
+                        PreJitP,
+                        Prof,
+                        case al_truthy(xa_cmod_o2_p(Cmod0)) of
+                            true ->
+                                (NoInl =:= nil orelse NoInl =:= []);
+                            false -> nil
+                        end
+                    ],
                     Id0 = xa_cmod_xcmid(Cmodp),
-                    Tasks = xa_air_split_fused_chunks_loop(Defs, 0, Nworkers, 0, 0, Id0, Cmodw, FnSigs, FnLblMap0, TopFn, Wopts, nil),
+                    Tasks = xa_air_split_fused_chunks_loop(
+                        Defs,
+                        0,
+                        Nworkers,
+                        0,
+                        0,
+                        Id0,
+                        Cmodw,
+                        FnSigs,
+                        FnLblMap0,
+                        TopFn,
+                        Wopts,
+                        nil
+                    ),
                     RawVec = pmap_vec(fun xa_air_m4b_par_fused_chunk/1, Tasks),
                     TopRaw = case (TopDefs =:= nil orelse TopDefs =:= []) of
                         true -> nil;
-                        false -> xa_air_m4b_par_fused_chunk([Nworkers, (Id0 + ((Nworkers + 1) * 10000000)), ((Nworkers + 1) * 1000000), TopDefs, Cmodw, FnSigs, FnLblMap0, TopFn, Wopts])
+                        false ->
+                            xa_air_m4b_par_fused_chunk(
+                                [
+                                    Nworkers,
+                                    (Id0 + ((Nworkers + 1) * 10000000)),
+                                    ((Nworkers + 1) * 1000000),
+                                    TopDefs,
+                                    Cmodw,
+                                    FnSigs,
+                                    FnLblMap0,
+                                    TopFn,
+                                    Wopts
+                                ]
+                            )
                     end,
                     Unp0 = xa_air_m4b_unpack_fused_loop(RawVec, 0, al_len(RawVec), nil, PreJitP, #{}, nil, #{}, nil, nil),
                     Unp = case (TopRaw =:= nil orelse TopRaw =:= []) of
                         true -> Unp0;
                         false ->
-                            TUnp = xa_air_m4b_unpack_fused_loop(al_vec([TopRaw]), 0, 1, nil, al_nth(1, Unp0), #{}, nil, #{}, nil, al_nth(4, Unp0)),
+                            TUnp = xa_air_m4b_unpack_fused_loop(
+                                al_vec([TopRaw]),
+                                0,
+                                1,
+                                nil,
+                                al_nth(1, Unp0),
+                                #{},
+                                nil,
+                                #{},
+                                nil,
+                                al_nth(4, Unp0)
+                            ),
                             Tj = al_nth(1, TUnp),
                             Tb = case al_truthy(Tj) of
                                 true -> nil;
@@ -14405,7 +19712,11 @@ xa_compile_air_m4b_cmod_elf(Cmod0, Prof) ->
                         true -> nil;
                         false -> xa_air_m4b_merge_bclos(ChunkBclos, CmodBclos)
                     end,
-                    UsesJitP = case JitChunks of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> xa_air_rt_any_jit_ref_p(BcloRefs0) end,
+                    UsesJitP = case JitChunks of
+                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        _ ->
+                            xa_air_rt_any_jit_ref_p(BcloRefs0)
+                    end,
                     JitNoteP = xa_air_m4b_jit_note_p(UsesJitP, Cmodp),
                     CmodRt0 = xa_cmod_upd(Cmodp, ':id', (Id0 + 100000000)),
                     S2 = xa_air_m4b_stage2_rt_from_refs(URefs, CmodRt0, UsesJitP, BcloRefs0, HasQuosP, JitNoteP),
@@ -14417,7 +19728,25 @@ xa_compile_air_m4b_cmod_elf(Cmod0, Prof) ->
                     Pad0 = xa_align16_pad(Pos0),
                     Pos0a = al_wrap((Pos0 + Pad0)),
                     Acc0a = xa_push_nops(Pad0, al_nth(2, Sst2)),
-                    Fpr = xa_par_merge_chunks_opts(UserResVec, 0, Cmod0d, 4194304, Pos0a, al_nth(1, Sst2), Acc0a, xa_cmod_xcmcold(Cmod0d), xa_cmod_xcmsyms(Cmod0d), xa_cmod_xcmsymord(Cmod0d), xa_cmod_xcmstrs(Cmod0d), xa_cmod_xcmstrord(Cmod0d), xa_cmod_xcmbigs(Cmod0d), xa_cmod_xcmbigord(Cmod0d), xa_cmod_xcmquos(Cmod0d), xa_cmod_xcmdata(Cmod0d), true),
+                    Fpr = xa_par_merge_chunks_opts(
+                        UserResVec,
+                        0,
+                        Cmod0d,
+                        4194304,
+                        Pos0a,
+                        al_nth(1, Sst2),
+                        Acc0a,
+                        xa_cmod_xcmcold(Cmod0d),
+                        xa_cmod_xcmsyms(Cmod0d),
+                        xa_cmod_xcmsymord(Cmod0d),
+                        xa_cmod_xcmstrs(Cmod0d),
+                        xa_cmod_xcmstrord(Cmod0d),
+                        xa_cmod_xcmbigs(Cmod0d),
+                        xa_cmod_xcmbigord(Cmod0d),
+                        xa_cmod_xcmquos(Cmod0d),
+                        xa_cmod_xcmdata(Cmod0d),
+                        true
+                    ),
                     Cmod1a = xa_cmod_upd(al_car(Fpr), ':code', nil),
                     Cmod1 = case (TopCres =:= nil orelse TopCres =:= []) of
                         true -> Cmod1a;
@@ -14437,10 +19766,16 @@ xa_compile_air_m4b_cmod_elf(Cmod0, Prof) ->
                     end,
                     Rtdata = xa_air_m4b_rt_data_opts(BcloRefsF, JitSyms),
                     Udata = xa_build_user_data(Modf),
-                    xa_stream_finish_elf_opts(Sstf, Rtdata, Udata, 0, case al_truthy(JitNoteP) of
-    true -> ("M4B_X64_" ++ "JIT_V01");
-    false -> nil
-end)
+                    xa_stream_finish_elf_opts(
+                        Sstf,
+                        Rtdata,
+                        Udata,
+                        0,
+                        case al_truthy(JitNoteP) of
+                            true -> ("M4B_X64_" ++ "JIT_V01");
+                            false -> nil
+                        end
+                    )
             end;
         false ->
             FnLblMap0_1 = xa_air_build_fn_lbl_map(Cmod0, TopFn),
@@ -14454,7 +19789,11 @@ end)
             FnLblMap = xa_air_reg_lifted_lams_loop(Hfuncs0, FnLblMap0_1, 0),
             Cmod0b = xa_air_emit_lam_clos(Hfuncs0, FnLblMap, TopFn, Cmod0),
             DataMap = xa_air_build_data_map_loop(ModData, #{}),
-            InlineP = case al_truthy(xa_cmod_o2_p(Cmod0)) of true -> ((NoInl =:= nil orelse NoInl =:= []) andalso (VerifyP =:= nil orelse VerifyP =:= [])); false -> nil end,
+            InlineP = case al_truthy(xa_cmod_o2_p(Cmod0)) of
+                true ->
+                    ((NoInl =:= nil orelse NoInl =:= []) andalso (VerifyP =:= nil orelse VerifyP =:= []));
+                false -> nil
+            end,
             Hfuncs1 = case al_truthy(InlineP) of
                 true -> xa_air_opt_h_inline_m4b_fns(Hfuncs0, xa_air_opt_h_inline_build_data_kinds(ModData, #{}));
                 false -> Hfuncs0
@@ -14463,10 +19802,20 @@ end)
                 true -> xa_air_mk_mod(xa_air_mod_name(Hmod), ModData, Hfuncs1, xa_air_mod_attrs(Hmod));
                 false -> Hmod
             end,
-            Lmod0 = xa_air_opt_compile_hmod_opts(nil, Hmod1, case InlineP of AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3; _ -> NoInl end),
+            Lmod0 = xa_air_opt_compile_hmod_opts(
+                nil,
+                Hmod1,
+                case InlineP of AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3; _ -> NoInl end
+            ),
             Lmod = case (Prof =:= nil orelse Prof =:= []) of
                 true -> Lmod0;
-                false -> xa_air_mk_mod(xa_air_mod_name(Lmod0), xa_air_mod_data(Lmod0), xa_air_attach_prof_fids_loop(xa_air_mod_funcs(Lmod0), xa_cmod_xcmfuns(Cmod0b), TopFn, nil), xa_air_mod_attrs(Lmod0))
+                false ->
+                    xa_air_mk_mod(
+                        xa_air_mod_name(Lmod0),
+                        xa_air_mod_data(Lmod0),
+                        xa_air_attach_prof_fids_loop(xa_air_mod_funcs(Lmod0), xa_cmod_xcmfuns(Cmod0b), TopFn, nil),
+                        xa_air_mod_attrs(Lmod0)
+                    )
             end,
             UsesJitP_1 = xa_air_rt_mod_uses_jit_p(Lmod),
             JitNoteP_1 = xa_air_m4b_jit_note_p(UsesJitP_1, Cmod0b),
@@ -14485,10 +19834,16 @@ end)
             end,
             Rtdata_1 = xa_air_m4b_rt_data_opts(BcloRefsF_1, JitSyms_1),
             Udata_1 = xa_build_user_data(Modf_1),
-            xa_stream_finish_elf_opts(Sstf_1, Rtdata_1, Udata_1, 0, case al_truthy(JitNoteP_1) of
-    true -> ("M4B_X64_" ++ "JIT_V01");
-    false -> nil
-end)
+            xa_stream_finish_elf_opts(
+                Sstf_1,
+                Rtdata_1,
+                Udata_1,
+                0,
+                case al_truthy(JitNoteP_1) of
+                    true -> ("M4B_X64_" ++ "JIT_V01");
+                    false -> nil
+                end
+            )
     end.
 
 %% Default-option M4b build (no profiling, contracts, or tracing).

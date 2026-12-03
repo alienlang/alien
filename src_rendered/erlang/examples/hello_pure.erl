@@ -147,7 +147,40 @@ demo() ->
     end,
     Hdr = bytes_concat(["ALIN", bytes_u32(1), bytes_u64(42)]),
     Simd = simd_summary(),
-    ['pure-ok', ['orig-len', al_nth(0, ArenaRes), 'after-del', al_nth(1, ArenaRes), id, al_nth(2, ArenaRes), sq, al_nth(3, ArenaRes)], ['adt-score', al_nth(4, ArenaRes), 'adt-none', al_nth(5, ArenaRes)], ['simd-f32-dot', al_nth(0, Simd), 'i32-sum', al_nth(1, Simd), 'u8-find', al_nth(2, Simd), 'u8-sum', al_nth(3, Simd)], ['bytes-len', al_len(Hdr), magic, al_sub(Hdr, 0, 4), ver, bytes_u32_at(Hdr, 4), val, bytes_u64_at(Hdr, 8)]].
+    [
+        'pure-ok',
+        [
+            'orig-len',
+            al_nth(0, ArenaRes),
+            'after-del',
+            al_nth(1, ArenaRes),
+            id,
+            al_nth(2, ArenaRes),
+            sq,
+            al_nth(3, ArenaRes)
+        ],
+        ['adt-score', al_nth(4, ArenaRes), 'adt-none', al_nth(5, ArenaRes)],
+        [
+            'simd-f32-dot',
+            al_nth(0, Simd),
+            'i32-sum',
+            al_nth(1, Simd),
+            'u8-find',
+            al_nth(2, Simd),
+            'u8-sum',
+            al_nth(3, Simd)
+        ],
+        [
+            'bytes-len',
+            al_len(Hdr),
+            magic,
+            al_sub(Hdr, 0, 4),
+            ver,
+            bytes_u32_at(Hdr, 4),
+            val,
+            bytes_u64_at(Hdr, 8)
+        ]
+    ].
 
 %% Alien semantics helpers
 

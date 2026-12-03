@@ -78,13 +78,21 @@ pub fn xa_emit_tg_tag(reg: Val, scr: Val, tag: Val, acc: Val) -> Val {
 
 /// Emit a tag-5 heap object + header subtag type check on `reg`, jumping to `rt_err_type` on mismatch.
 pub fn xa_emit_tg_box_sub(reg: Val, scr: Val, sub: Val, acc: Val) -> Val {
-    xa_asm(acc, xa_emit_tg_tag(reg, scr, 5), mov_rm(scr, reg, -5), and_ri(scr, 248), cmp_ri(scr, sub), jcc("ne", "rt_err_type"))
+    xa_asm(
+        acc,
+        xa_emit_tg_tag(reg, scr, 5),
+        mov_rm(scr, reg, -5),
+        and_ri(scr, 248),
+        cmp_ri(scr, sub),
+        jcc("ne", "rt_err_type")
+    )
 }
 
 /// Map a `struct:<name>` type string to its runtime tag symbol name (`__struct_<name>`).
 pub fn xa_struct_tag_sym_name(pt: Val) -> Val {
     let low = string_downcase(pt);
-    if ((low.len() >= 7) && ((&low[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "struct:")) {
+    if ((low.len() >= 7) &&
+        ((&low[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "struct:")) {
         concat("__struct_", (&low[7..low.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
     } else {
         concat("__struct_", low)
@@ -99,7 +107,13 @@ pub fn xa_emit_tg_struct_tag(reg: Val, scr: Val, scr2: Val, off: Val, pt: Val, m
         acc
     } else {
         let slbl = xa_obj_sym("xsym_", tail(hit), mod_);
-        xa_asm(acc, mov_rm(scr, reg, off), mov_rrip(scr2, slbl), cmp_rr(scr, scr2), jcc("ne", "rt_err_type"))
+        xa_asm(
+            acc,
+            mov_rm(scr, reg, off),
+            mov_rrip(scr2, slbl),
+            cmp_rr(scr, scr2),
+            jcc("ne", "rt_err_type")
+        )
     }
 }
 
@@ -107,17 +121,55 @@ pub fn xa_emit_tg_struct_tag(reg: Val, scr: Val, scr2: Val, off: Val, pt: Val, m
 /// enforces the `xa-pvec-ok-p` invariants (N-10): a forged pvec never passes a `(pvec T)` parameter/return guard.
 pub fn xa_emit_tg_pvec(reg: Val, scr: Val, scr2: Val, lok: Val, mod_: Val, acc: Val) -> Val {
     let hit = (if mod_.is_none() { None } else { xa_sb_get("__pvec", xa_cmod_xcmsyms(mod_)) });
-    let b1 = xa_asm(acc, xa_emit_tg_box_sub(reg, scr, 104), mov_rm(scr, reg, 3), cmp_ri(scr, 5), jcc("ne", "rt_err_type"));
-    let b2 = (if (!hit.is_none()) { {
-    let slbl = xa_obj_sym("xsym_", tail(hit), mod_);
-    xa_asm(b1, mov_rm(scr, reg, 11), mov_rrip(scr2, slbl), cmp_rr(scr, scr2), jcc("ne", "rt_err_type"))
-} } else { xa_asm(b1, mov_rm(scr, reg, 11), lea_rm(scr2, scr, -3), test_ri(scr2, 7), jcc("ne", "rt_err_type"), mov_rm(scr, scr, 5), mov_rm(scr2, scr, 6), cmp_ri(scr2, 6), jcc("ne", "rt_err_type"), mov_rm(scr2, scr, 14), shl_ri(scr2, 16), shr_ri(scr2, 16), mov_ri(scr, 109287429922655), cmp_rr(scr2, scr), jcc("ne", "rt_err_type")) });
+    let b1 = xa_asm(
+        acc,
+        xa_emit_tg_box_sub(reg, scr, 104),
+        mov_rm(scr, reg, 3),
+        cmp_ri(scr, 5),
+        jcc("ne", "rt_err_type")
+    );
+    let b2 = if (!hit.is_none()) {
+        {
+            let slbl = xa_obj_sym("xsym_", tail(hit), mod_);
+            xa_asm(b1, mov_rm(scr, reg, 11), mov_rrip(scr2, slbl), cmp_rr(scr, scr2), jcc("ne", "rt_err_type"))
+        }
+    } else {
+        xa_asm(
+            b1,
+            mov_rm(scr, reg, 11),
+            lea_rm(scr2, scr, -3),
+            test_ri(scr2, 7),
+            jcc("ne", "rt_err_type"),
+            mov_rm(scr, scr, 5),
+            mov_rm(scr2, scr, 6),
+            cmp_ri(scr2, 6),
+            jcc("ne", "rt_err_type"),
+            mov_rm(scr2, scr, 14),
+            shl_ri(scr2, 16),
+            shr_ri(scr2, 16),
+            mov_ri(scr, 109287429922655),
+            cmp_rr(scr2, scr),
+            jcc("ne", "rt_err_type")
+        )
+    };
     xa_emit_tg_pvec_fields(reg, scr, scr2, lok, b2)
 }
 
 /// Emit a heap vector check (tag 5, vec subtag 104/120/152, like the `vec` guard) on `reg` using scratch `scr`.
 pub fn xa_emit_tg_anyvec(reg: Val, scr: Val, lok: Val, acc: Val) -> Val {
-    xa_asm(acc, xa_emit_tg_tag(reg, scr, 5), mov_rm(scr, reg, -5), and_ri(scr, 248), cmp_ri(scr, 104), jcc("e", lok), cmp_ri(scr, 120), jcc("e", lok), cmp_ri(scr, 152), jcc("ne", "rt_err_type"), label(lok))
+    xa_asm(
+        acc,
+        xa_emit_tg_tag(reg, scr, 5),
+        mov_rm(scr, reg, -5),
+        and_ri(scr, 248),
+        cmp_ri(scr, 104),
+        jcc("e", lok),
+        cmp_ri(scr, 120),
+        jcc("e", lok),
+        cmp_ri(scr, 152),
+        jcc("ne", "rt_err_type"),
+        label(lok)
+    )
 }
 
 /// Emit the pvec field checks: `cnt` a non-negative fixnum, `shift` one of 5,10,...,60 (tagged 40..480), `tail` a
@@ -129,9 +181,34 @@ pub fn xa_emit_tg_pvec_fields(reg: Val, scr: Val, scr2: Val, lok: Val, acc: Val)
     let lt = concat(base, "t");
     let lr = concat(base, "r");
     let lr1 = concat(base, "q");
-    let b1 = xa_asm(acc, mov_rm(scr, reg, 19), test_ri(scr, 7), jcc("ne", "rt_err_type"), test_rr(scr, scr), jcc("s", "rt_err_type"), mov_rm(scr, reg, 27));
+    let b1 = xa_asm(
+        acc,
+        mov_rm(scr, reg, 19),
+        test_ri(scr, 7),
+        jcc("ne", "rt_err_type"),
+        test_rr(scr, scr),
+        jcc("s", "rt_err_type"),
+        mov_rm(scr, reg, 27)
+    );
     let b2 = xa_emit_tg_pvec_shift_loop(scr, 40, ls, b1);
-    xa_asm(b2, jmp("rt_err_type"), label(ls), mov_rm(scr, reg, 43), xa_emit_tg_anyvec(scr, scr2, lt), mov_rm(scr2, scr, 3), cmp_ri(scr2, 32), jcc("ne", "rt_err_type"), mov_rm(scr, reg, 35), cmp_ri(scr, 7), jcc("e", lr), xa_emit_tg_anyvec(scr, scr2, lr1), mov_rm(scr2, scr, 3), cmp_ri(scr2, 32), jcc("ne", "rt_err_type"), label(lr))
+    xa_asm(
+        b2,
+        jmp("rt_err_type"),
+        label(ls),
+        mov_rm(scr, reg, 43),
+        xa_emit_tg_anyvec(scr, scr2, lt),
+        mov_rm(scr2, scr, 3),
+        cmp_ri(scr2, 32),
+        jcc("ne", "rt_err_type"),
+        mov_rm(scr, reg, 35),
+        cmp_ri(scr, 7),
+        jcc("e", lr),
+        xa_emit_tg_anyvec(scr, scr2, lr1),
+        mov_rm(scr2, scr, 3),
+        cmp_ri(scr2, 32),
+        jcc("ne", "rt_err_type"),
+        label(lr)
+    )
 }
 
 /// Emit `cmp scr, v; je ls` for every tagged shift value v = 40, 80, ..., 480 (shift 5..60 in steps of 5).
@@ -148,11 +225,34 @@ pub fn xa_emit_tg_struct(reg: Val, scr: Val, scr2: Val, pt: Val, mod_: Val, acc:
     let nf = xa_typ_struct_nf(pt, mod_);
     if numberp(nf) {
         if al_truthy(xa_raw_f64_struct_p(pt, mod_)) {
-            xa_asm(acc, xa_emit_tg_box_sub(reg, scr, 120), mov_rm(scr, reg, -5), shr_ri(scr, 8), cmp_ri(scr, (16 + (nf * 8))), jcc("ne", "rt_err_type"), xa_emit_tg_struct_tag(reg, scr, scr2, 3, pt, mod_))
+            xa_asm(
+                acc,
+                xa_emit_tg_box_sub(reg, scr, 120),
+                mov_rm(scr, reg, -5),
+                shr_ri(scr, 8),
+                cmp_ri(scr, (16 + (nf * 8))),
+                jcc("ne", "rt_err_type"),
+                xa_emit_tg_struct_tag(reg, scr, scr2, 3, pt, mod_)
+            )
         } else if al_truthy(xa_raw_i64_struct_p(pt, mod_)) {
-            xa_asm(acc, xa_emit_tg_box_sub(reg, scr, 152), mov_rm(scr, reg, -5), shr_ri(scr, 8), cmp_ri(scr, (16 + (nf * 8))), jcc("ne", "rt_err_type"), xa_emit_tg_struct_tag(reg, scr, scr2, 3, pt, mod_))
+            xa_asm(
+                acc,
+                xa_emit_tg_box_sub(reg, scr, 152),
+                mov_rm(scr, reg, -5),
+                shr_ri(scr, 8),
+                cmp_ri(scr, (16 + (nf * 8))),
+                jcc("ne", "rt_err_type"),
+                xa_emit_tg_struct_tag(reg, scr, scr2, 3, pt, mod_)
+            )
         } else {
-            xa_asm(acc, xa_emit_tg_box_sub(reg, scr, 104), mov_rm(scr, reg, 3), cmp_ri(scr, (nf + 1)), jcc("ne", "rt_err_type"), xa_emit_tg_struct_tag(reg, scr, scr2, 11, pt, mod_))
+            xa_asm(
+                acc,
+                xa_emit_tg_box_sub(reg, scr, 104),
+                mov_rm(scr, reg, 3),
+                cmp_ri(scr, (nf + 1)),
+                jcc("ne", "rt_err_type"),
+                xa_emit_tg_struct_tag(reg, scr, scr2, 11, pt, mod_)
+            )
         }
     } else if al_truthy(xa_adt_type_p(pt, mod_)) {
         let b1 = xa_emit_tg_box_sub(reg, scr, 104, acc);
@@ -162,7 +262,16 @@ pub fn xa_emit_tg_struct(reg: Val, scr: Val, scr2: Val, pt: Val, mod_: Val, acc:
         let drec = xa_typ_data_rec(pt, mod_);
         let base = head(drec);
         let nvars = xa_list_len(nth(1, drec));
-        xa_asm(b4, mov_rm(scr, reg, 11), test_ri(scr, 7), jcc("ne", "rt_err_type"), cmp_ri(scr, (base * 8)), jcc("l", "rt_err_type"), cmp_ri(scr, ((base + nvars) * 8)), jcc("ge", "rt_err_type"))
+        xa_asm(
+            b4,
+            mov_rm(scr, reg, 11),
+            test_ri(scr, 7),
+            jcc("ne", "rt_err_type"),
+            cmp_ri(scr, (base * 8)),
+            jcc("l", "rt_err_type"),
+            cmp_ri(scr, ((base + nvars) * 8)),
+            jcc("ge", "rt_err_type")
+        )
     } else {
         acc
     }
@@ -174,7 +283,30 @@ pub fn xa_emit_tg_struct(reg: Val, scr: Val, scr2: Val, pt: Val, mod_: Val, acc:
 pub fn xa_emit_raw_i64_guard(reg: Val, scr: Val, scr2: Val, lok: Val, acc: Val) -> Val {
     let errn = concat("rt_err_i64_r", reg.to_string());
     let lneg = concat(lok, "n");
-    xa_asm(acc, test_ri(reg, 7), jcc("e", lok), lea_rm(scr, reg, -6), test_ri(scr, 7), jcc("ne", errn), mov_rm(scr, reg, 10), cmp_ri(scr, 2), jcc("a", "rt_err_i64raw_ovf"), jcc("b", lok), mov_rm(scr, reg, 18), mov_rm(scr2, reg, 2), cmp_ri(scr2, 0), jcc("l", lneg), test_rr(scr, scr), jcc("s", "rt_err_i64raw_ovf"), jmp(lok), label(lneg), mov_ri(scr2, -9223372036854775808), cmp_rr(scr, scr2), jcc("a", "rt_err_i64raw_ovf"), label(lok))
+    xa_asm(
+        acc,
+        test_ri(reg, 7),
+        jcc("e", lok),
+        lea_rm(scr, reg, -6),
+        test_ri(scr, 7),
+        jcc("ne", errn),
+        mov_rm(scr, reg, 10),
+        cmp_ri(scr, 2),
+        jcc("a", "rt_err_i64raw_ovf"),
+        jcc("b", lok),
+        mov_rm(scr, reg, 18),
+        mov_rm(scr2, reg, 2),
+        cmp_ri(scr2, 0),
+        jcc("l", lneg),
+        test_rr(scr, scr),
+        jcc("s", "rt_err_i64raw_ovf"),
+        jmp(lok),
+        label(lneg),
+        mov_ri(scr2, -9223372036854775808),
+        cmp_rr(scr, scr2),
+        jcc("a", "rt_err_i64raw_ovf"),
+        label(lok)
+    )
 }
 
 /// Core emitter for declared parameter/return runtime type guards across fixnums, raw i64s, primitives, vectors, structs, and ADTs.
@@ -217,7 +349,19 @@ pub fn xa_emit_type_guard_core(pt: Val, reg: Val, scr: Val, scr2: Val, lok: Val,
     } else if (pt == "pid") {
         xa_emit_tg_box_sub(reg, scr, 72, acc)
     } else if (pt == "vec") {
-        xa_asm(acc, xa_emit_tg_tag(reg, scr, 5), mov_rm(scr, reg, -5), and_ri(scr, 248), cmp_ri(scr, 104), jcc("e", lok), cmp_ri(scr, 120), jcc("e", lok), cmp_ri(scr, 152), jcc("ne", "rt_err_type"), label(lok))
+        xa_asm(
+            acc,
+            xa_emit_tg_tag(reg, scr, 5),
+            mov_rm(scr, reg, -5),
+            and_ri(scr, 248),
+            cmp_ri(scr, 104),
+            jcc("e", lok),
+            cmp_ri(scr, 120),
+            jcc("e", lok),
+            cmp_ri(scr, 152),
+            jcc("ne", "rt_err_type"),
+            label(lok)
+        )
     } else if (pt == "pvec") {
         xa_emit_tg_pvec(reg, scr, scr2, lok, mod_, acc)
     } else if stringp(pt) {
@@ -292,7 +436,9 @@ pub fn xa_emit_param_stores_cf(parlocs: Val, idx: Val, acc: Val) -> Val {
 
 /// Emit function-entry parameter type guards and stores from System V regs (0..5) and thread-local extra-arg slots (`gs:[512+]`).
 pub fn xa_emit_param_entry_typed(parlocs: Val, ptypes: Val, idx: Val, flbl: Val, allowbig: Val, mod_: Val, acc: Val) -> Val {
-    if ((idx == 0) && (xa_list_len(parlocs) <= 6) && al_truthy(xa_parlocs_has_ext_nonleaf_p(parlocs, None, None))) {
+    if ((idx == 0) &&
+        (xa_list_len(parlocs) <= 6) &&
+        al_truthy(xa_parlocs_has_ext_nonleaf_p(parlocs, None, None))) {
         let arity = xa_list_len(parlocs);
         let b1 = xa_emit_param_guards_pass(ptypes, 0, flbl, allowbig, mod_, acc, arity);
         let b2 = (if (arity >= 5) { xa_asm(b1, mov_rr(10, 8)) } else { b1 });
@@ -317,7 +463,14 @@ pub fn xa_emit_param_entry_typed(parlocs: Val, ptypes: Val, idx: Val, flbl: Val,
             } else {
                 let x8 = (xidx * 8);
                 let xoff = (512 + x8);
-                xa_asm(acc, mov_rgs(11, 0), mov_rm(0, 11, xoff), xa_emit_param_type_guard(pt, 0, idx, flbl, allowbig, mod_), xa_emit_store_loc_acc(loc, 0), xa_emit_param_entry_typed(tail(parlocs), rpt, (idx + 1), flbl, allowbig, mod_))
+                xa_asm(
+                    acc,
+                    mov_rgs(11, 0),
+                    mov_rm(0, 11, xoff),
+                    xa_emit_param_type_guard(pt, 0, idx, flbl, allowbig, mod_),
+                    xa_emit_store_loc_acc(loc, 0),
+                    xa_emit_param_entry_typed(tail(parlocs), rpt, (idx + 1), flbl, allowbig, mod_)
+                )
             }
         }
     }
@@ -398,7 +551,10 @@ pub fn xa_body_is_raw_i64_ctor_p(fname: Val, body: Val, mod_: Val) -> Val {
             if (hn == "__xa_raw_i64_struct") {
                 true
             } else if (hn == "vec-set") {
-                ((xa_list_len(tail(e)) == 3) && (symbolp(nth(1, e)) && (numberp(nth(2, e)) && symbolp(nth(3, e)))))
+                (
+                    (xa_list_len(tail(e)) == 3) &&
+                    (symbolp(nth(1, e)) && (numberp(nth(2, e)) && symbolp(nth(3, e))))
+                )
             } else {
                 None
             }
@@ -434,7 +590,11 @@ pub fn xa_seed_uniq_param_fix_loop(pnames: Val, puniqs: Val, mset: Val, acc: Val
     } else {
         let pn = head(pnames);
         let ub = head(puniqs);
-        let nacc = (if ((!ub.is_none()) && (xa_avl_get(pn, mset)).is_none()) { cons(cons(concat("__u:", pn), cons(ub, 0)), acc) } else { acc });
+        let nacc = if ((!ub.is_none()) && (xa_avl_get(pn, mset)).is_none()) {
+            cons(cons(concat("__u:", pn), cons(ub, 0)), acc)
+        } else {
+            acc
+        };
         xa_seed_uniq_param_fix_loop(tail(pnames), tail(puniqs), mset, nacc)
     }
 }
@@ -457,7 +617,11 @@ pub fn xa_seed_param_fix(fname: Val, pnames: Val, mset: Val, allowbig: Val, mod_
         let hit = xa_sb_get(fname, xa_cmod_xcmfixparams(mod_));
         let flags = (if hit.is_none() { None } else { tail(hit) });
         let typs = xa_typ_fn_params(fname, mod_);
-        let base = (if (flags.is_none() && typs.is_none()) { None } else { xa_seed_param_fix_loop(pnames, flags, typs, mset, allowbig, None) });
+        let base = if (flags.is_none() && typs.is_none()) {
+            None
+        } else {
+            xa_seed_param_fix_loop(pnames, flags, typs, mset, allowbig, None)
+        };
         xa_seed_uniq_param_fix(fname, pnames, mset, mod_, base)
     }
 }
@@ -529,7 +693,16 @@ pub fn xa_emit_prof_entry(fname: Val, mod_: Val, acc: Val) -> Val {
         } else {
             let fid = head(tail(hit));
             let clbl = xa_cat3("xpc_", fid.to_string(), "_c");
-            xa_asm(acc, mov_rrip(10, clbl), add_ri(10, 1), mov_ripr(clbl, 10), rdtsc(), shl_ri(2, 32), or_rr(0, 2), mov_mr(4, 0, 0))
+            xa_asm(
+                acc,
+                mov_rrip(10, clbl),
+                add_ri(10, 1),
+                mov_ripr(clbl, 10),
+                rdtsc(),
+                shl_ri(2, 32),
+                or_rr(0, 2),
+                mov_mr(4, 0, 0)
+            )
         }
     }
 }
@@ -539,7 +712,16 @@ pub fn xa_emit_sandbox_fuel(mod_: Val, acc: Val) -> Val {
     if xa_cmod_sandbox_p(mod_).is_none() {
         acc
     } else {
-        xa_asm(acc, mov_rgs(0, 328), sub_ri(0, 1), mov_gsr(328, 0), jcc("l", "rt_sandbox_fuel_err"), mov_rgs(0, 504), cmp_rr(4, 0), jcc("be", "rt_sb_stack_err"))
+        xa_asm(
+            acc,
+            mov_rgs(0, 328),
+            sub_ri(0, 1),
+            mov_gsr(328, 0),
+            jcc("l", "rt_sandbox_fuel_err"),
+            mov_rgs(0, 504),
+            cmp_rr(4, 0),
+            jcc("be", "rt_sb_stack_err")
+        )
     }
 }
 
@@ -561,7 +743,13 @@ pub fn xa_emit_sandbox_stackchk(mod_: Val, nslots: Val, acc: Val) -> Val {
     } else if (nslots > 4096) {
         panic!("{}", "Sandbox frame size limit exceeded");
     } else {
-        xa_asm(acc, mov_rgs(11, 65472), add_ri(11, (8 * (nslots + 4))), cmp_rr(4, 11), jcc("be", "rt_sb_stack_err"))
+        xa_asm(
+            acc,
+            mov_rgs(11, 65472),
+            add_ri(11, (8 * (nslots + 4))),
+            cmp_rr(4, 11),
+            jcc("be", "rt_sb_stack_err")
+        )
     }
 }
 
@@ -682,7 +870,11 @@ pub fn xa_f64abi_emit_thunks(thunks: Val, framesz: Val, acc: Val) -> Val {
     } else {
         let it = head(thunks);
         let b1 = xa_asm(acc, label(head(it)));
-        xa_asm((if (framesz > 0) { xa_asm(b1, add_ri(4, framesz)) } else { b1 }), jmp(tail(it)), xa_f64abi_emit_thunks(tail(thunks), framesz))
+        xa_asm(
+            (if (framesz > 0) { xa_asm(b1, add_ri(4, framesz)) } else { b1 }),
+            jmp(tail(it)),
+            xa_f64abi_emit_thunks(tail(thunks), framesz)
+        )
     }
 }
 
@@ -703,7 +895,22 @@ pub fn xa_compile_f64abi_fn(flbl: Val, fname: Val, params: Val, body: Val, mod_:
     let parlocs = xa_f64abi_order_parlocs(params, env1, None);
     let bodylbl = concat(flbl, "$f64_body");
     let retlbl = concat(flbl, "$f64_ret");
-    let ctx0 = make_xa_fnctx(fname, bodylbl, env1, parlocs, nslot0, nslot0, None, None, pnames, None, None, None, 0, pfix);
+    let ctx0 = make_xa_fnctx(
+        fname,
+        bodylbl,
+        env1,
+        parlocs,
+        nslot0,
+        nslot0,
+        None,
+        None,
+        pnames,
+        None,
+        None,
+        None,
+        0,
+        pfix
+    );
     let savedcode = xa_cmod_xcmcode(mod_);
     let savedcold = xa_cmod_xcmcold(mod_);
     let bmod0 = xa_cmod_upd(mod_, _code, None, _cold, None);
@@ -759,18 +966,35 @@ pub fn xa_compile_fn_common(flbl: Val, fname: Val, params: Val, body: Val, fspec
             xa_compile_fn_nonleaf(flbl, fname, params, body, fspecs, islam, boxed, cset, mset, mod_)
         } else {
             let profon = (if al_truthy(xa_cmod_xcmprof(mod_)) { (fname.len() > 0) } else { None });
-            if (profon.is_none() && al_truthy(xa_cmod_o2_p(mod_)) && islam.is_none() && boxed.is_none() && cset.is_none() && (xa_cmod_xcmobjpfx(mod_).len() == 0) && xa_cmod_retguard(mod_).is_none() && xa_cmod_contracts_p(mod_).is_none() && al_truthy(xa_o2_fn_f64abi_p(fname, mod_))) {
+            if (profon.is_none() &&
+                al_truthy(xa_cmod_o2_p(mod_)) &&
+                islam.is_none() &&
+                boxed.is_none() &&
+                cset.is_none() &&
+                (xa_cmod_xcmobjpfx(mod_).len() == 0) &&
+                xa_cmod_retguard(mod_).is_none() &&
+                xa_cmod_contracts_p(mod_).is_none() &&
+                al_truthy(xa_o2_fn_f64abi_p(fname, mod_))) {
                 xa_compile_f64abi_fn(flbl, fname, params, body, mod_)
             } else {
                 let isxmm = xa_xmm_tco_eligible_p(fname, params, body, mset, boxed, mod_);
                 if (profon.is_none() && al_truthy(xa_cmod_o2_p(mod_))) {
-                    if (isxmm.is_none() && al_truthy(xa_is_leaf_fn_o2_p(fname, params, body, mset, cset, islam, xa_cmod_xcmfuns(mod_)))) {
+                    if (isxmm.is_none() &&
+                        al_truthy(xa_is_leaf_fn_o2_p(fname, params, body, mset, cset, islam, xa_cmod_xcmfuns(mod_)))) {
                         xa_compile_leaf_fn_o2(flbl, fname, params, body, mod_)
                     } else {
                         xa_compile_fn_nonleaf(flbl, fname, params, body, fspecs, islam, boxed, cset, mset, mod_)
                     }
                 } else {
-                    let isleaf = (if profon.is_none() { (if isxmm.is_none() { xa_is_leaf_fn_p(params, body, mset, cset, islam, xa_cmod_xcmfuns(mod_)) } else { None }) } else { None });
+                    let isleaf = if profon.is_none() {
+                        if isxmm.is_none() {
+                            xa_is_leaf_fn_p(params, body, mset, cset, islam, xa_cmod_xcmfuns(mod_))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
                     if al_truthy(isleaf) {
                         xa_compile_leaf_fn(flbl, fname, params, body, mod_)
                     } else {
@@ -820,7 +1044,27 @@ pub fn xa_compile_leaf_fn(flbl: Val, fname: Val, params: Val, body: Val, mod_: V
 
 /// Decide whether to emit a dual unchecked `$u` entry point bypassing parameter type guards at `-O2`.
 pub fn xa_fn_emit_u_entry_p(ptypes: Val, arity: Val, islam: Val, mod_: Val) -> Val {
-    (if al_truthy(xa_cmod_o2_p(mod_)) { (if islam.is_none() { (if (arity <= 6) { (if xa_cmod_xcmprof(mod_).is_none() { (if xa_cmod_sandbox_p(mod_).is_none() { (if xa_trace_active_p(mod_).is_none() { xa_ptypes_has_guard_p(ptypes) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None })
+    if al_truthy(xa_cmod_o2_p(mod_)) {
+        if islam.is_none() {
+            if (arity <= 6) {
+                if xa_cmod_xcmprof(mod_).is_none() {
+                    if xa_cmod_sandbox_p(mod_).is_none() {
+                        (if xa_trace_active_p(mod_).is_none() { xa_ptypes_has_guard_p(ptypes) } else { None })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
 }
 
 /// Seed interprocedural `-O2` non-negativity (`>= 0`) BCE facts onto function parameters at function entry.
@@ -884,7 +1128,22 @@ pub fn xa_compile_leaf_fn_o2(flbl: Val, fname: Val, params: Val, body: Val, mod_
     let pfix = xa_seed_param_fix(fname, pnames, None, allowbig, mod_);
     let rg = xa_fn_ret_guard_type(fname, params, body, origbody, None, allowbig, mod_);
     let bodylbl = (if (fname.len() > 0) { xa_fn_body_label(flbl, mod_) } else { "" });
-    let ctx00 = make_xa_fnctx(fname, bodylbl, env1, parlocs, 0, 0, None, None, pnames, None, true, freeregs, 0, pfix);
+    let ctx00 = make_xa_fnctx(
+        fname,
+        bodylbl,
+        env1,
+        parlocs,
+        0,
+        0,
+        None,
+        None,
+        pnames,
+        None,
+        true,
+        freeregs,
+        0,
+        pfix
+    );
     let ctx0 = xa_seed_o2_bce_facts(fname, ctx00, mod_);
     let savedcode = xa_cmod_xcmcode(mod_);
     let savedcold = xa_cmod_xcmcold(mod_);
@@ -898,8 +1157,19 @@ pub fn xa_compile_leaf_fn_o2(flbl: Val, fname: Val, params: Val, body: Val, mod_
     let arity = xa_list_len(params);
     let hasu = xa_fn_emit_u_entry_p(ptypes, arity, None, bmod1);
     let buf = xa_asm(savedcode, label(flbl));
-    let buf_2 = (if al_truthy(hasu) { xa_asm(xa_emit_param_guards_pass(ptypes, 0, flbl, allowbig, bmod1, buf, arity), label(concat(flbl, "$u"))) } else { buf });
-    let buf_3 = (if al_truthy(hasu) { xa_emit_param_entry(parlocs, 0, buf_2) } else { xa_emit_param_entry_typed(parlocs, ptypes, 0, flbl, allowbig, bmod1, buf_2) });
+    let buf_2 = if al_truthy(hasu) {
+        xa_asm(
+            xa_emit_param_guards_pass(ptypes, 0, flbl, allowbig, bmod1, buf, arity),
+            label(concat(flbl, "$u"))
+        )
+    } else {
+        buf
+    };
+    let buf_3 = if al_truthy(hasu) {
+        xa_emit_param_entry(parlocs, 0, buf_2)
+    } else {
+        xa_emit_param_entry_typed(parlocs, ptypes, 0, flbl, allowbig, bmod1, buf_2)
+    };
     let buf_4 = xa_emit_opt_label(bodylbl, buf_3);
     let buf_5 = xa_rev_prepend(bodycode, buf_4);
     let buf_6 = xa_rev_prepend(coldcode, buf_5);
@@ -1015,7 +1285,11 @@ pub fn xa_assign_params_xmm_loop(params: Val, ptypes: Val, rmap: Val, boxed: Val
 /// Entry point assigning mixed XMM (`f64`) and GPR/slot parameter locations for XMM-TCO functions.
 pub fn xa_assign_params_xmm(fname: Val, params: Val, body: Val, ptypes: Val, regs: Val, boxed: Val, startslot: Val, env0: Val, mod_: Val) -> Val {
     let nonf64 = xa_filter_nonf64_params(params, ptypes, None);
-    let mp = (if (al_truthy(xa_cmod_o2_p(mod_)) && (xa_list_len(nonf64) > 3)) { xa_o2_build_regmap(xa_o2_order_params(fname, nonf64, body, boxed), regs, None) } else { xa_o2_build_regmap(xa_filter_unboxed_names(nonf64, boxed, None), regs, None) });
+    let mp = if (al_truthy(xa_cmod_o2_p(mod_)) && (xa_list_len(nonf64) > 3)) {
+        xa_o2_build_regmap(xa_o2_order_params(fname, nonf64, body, boxed), regs, None)
+    } else {
+        xa_o2_build_regmap(xa_filter_unboxed_names(nonf64, boxed, None), regs, None)
+    };
     xa_assign_params_xmm_loop(params, ptypes, head(mp), boxed, startslot, env0, None, 8, tail(mp))
 }
 
@@ -1034,7 +1308,9 @@ pub fn xa_o2_cf_loop_regs(fname: Val, params: Val, body: Val, mset: Val, mod_: V
 pub fn xa_maybe_licm_fn(body: Val, bodylbl: Val, pnames: Val, mset: Val, boxed: Val, ctx0: Val, bmod0: Val) -> Val {
     if (xa_cmod_o2_p(bmod0).is_none() || (bodylbl.len() == 0)) {
         vec![body, ctx0, None, None, bmod0]
-    } else if (al_truthy(xa_str_is_licm_p(xa_fnctx_xfcfn(ctx0))) || al_truthy(xa_str_list_mentions_licm_p(pnames)) || al_truthy(xa_expr_mentions_licm_p(body))) {
+    } else if (al_truthy(xa_str_is_licm_p(xa_fnctx_xfcfn(ctx0))) ||
+        al_truthy(xa_str_list_mentions_licm_p(pnames)) ||
+        al_truthy(xa_expr_mentions_licm_p(body))) {
         vec![body, ctx0, None, None, bmod0]
     } else {
         let invset = xa_licm_inv_params(xa_fnctx_xfcfn(ctx0), pnames, mset, boxed, body);
@@ -1066,7 +1342,23 @@ pub fn xa_compile_fn_setup(flbl: Val, fname: Val, params: Val, body: Val, fspecs
     let env0 = xa_add_fvar_env(fspecs, 0, None);
     let isxmm = xa_xmm_tco_eligible_p(fname, params, body, mset, boxed, mod_);
     let arity = xa_list_len(params);
-    let cfregs = (if (al_truthy(xa_cmod_o2_p(mod_)) && islam.is_none() && cset.is_none() && mset.is_none() && boxed.is_none() && xa_cmod_xcmprof(mod_).is_none() && xa_cmod_sandbox_p(mod_).is_none() && (xa_cmod_trace_fn(mod_) == None) && (fname.len() > 0) && isxmm.is_none() && (arity >= 4) && (arity <= 6) && al_truthy(xa_fn_has_self_tco(fname, arity, body))) { xa_o2_cf_loop_regs(fname, params, body, mset, mod_) } else { None });
+    let cfregs = if (al_truthy(xa_cmod_o2_p(mod_)) &&
+            islam.is_none() &&
+            cset.is_none() &&
+            mset.is_none() &&
+            boxed.is_none() &&
+            xa_cmod_xcmprof(mod_).is_none() &&
+            xa_cmod_sandbox_p(mod_).is_none() &&
+            (xa_cmod_trace_fn(mod_) == None) &&
+            (fname.len() > 0) &&
+            isxmm.is_none() &&
+            (arity >= 4) &&
+            (arity <= 6) &&
+            al_truthy(xa_fn_has_self_tco(fname, arity, body))) {
+        xa_o2_cf_loop_regs(fname, params, body, mset, mod_)
+    } else {
+        None
+    };
     let regs = (if cfregs.is_none() { vec![3, 14, 15] } else { cfregs });
     let pas = (if al_truthy(isxmm) { xa_assign_params_xmm(fname, params, body, xa_typ_fn_params(fname, mod_), regs, boxed, startslot, env0, mod_) } else { (if (al_truthy(xa_cmod_o2_p(mod_)) && (arity > 3)) { xa_assign_params_o2_entry(fname, params, body, regs, boxed, startslot, env0) } else { xa_assign_params(params, regs, boxed, startslot, env0, None) }) });
     let env1 = head(pas);
@@ -1100,7 +1392,19 @@ pub fn xa_rt_pro_noalloc(nslots: Val, acc: Val) -> Val {
 /// Check that a form or builtin name is not shadowed by function parameters, module functions, or globals for shrink-wrapping.
 pub fn xa_sw_unshad_p(hn: Val, pnames: Val, mod_: Val) -> Val {
     let low = string_downcase(hn);
-    ((xa_pnames_find_idx(hn, pnames, 0)).is_none() && ((xa_pnames_find_idx(low, pnames, 0)).is_none() && ((xa_sb_get(hn, xa_cmod_xcmfuns(mod_))).is_none() && ((xa_sb_get(low, xa_cmod_xcmfuns(mod_))).is_none() && (xa_sb_get(low, xa_cmod_xcmglobs(mod_))).is_none()))))
+    (
+        (xa_pnames_find_idx(hn, pnames, 0)).is_none() &&
+        (
+            (xa_pnames_find_idx(low, pnames, 0)).is_none() &&
+            (
+                (xa_sb_get(hn, xa_cmod_xcmfuns(mod_))).is_none() &&
+                (
+                    (xa_sb_get(low, xa_cmod_xcmfuns(mod_))).is_none() &&
+                    (xa_sb_get(low, xa_cmod_xcmglobs(mod_))).is_none()
+                )
+            )
+        )
+    )
 }
 
 /// Classify a quoted datum (`nil`, fixnum, or symbol) as a shrink-wrap fast-return atom descriptor.
@@ -1139,7 +1443,11 @@ pub fn xa_sw_leaf_val(expr: Val, pnames: Val, mod_: Val) -> Val {
         } else {
             None
         }
-    } else if (pairp(expr) && symbolp(head(expr)) && (head(expr).to_string() == "quote") && pairp(tail(expr)) && tail(tail(expr)).is_none()) {
+    } else if (pairp(expr) &&
+        symbolp(head(expr)) &&
+        (head(expr).to_string() == "quote") &&
+        pairp(tail(expr)) &&
+        tail(tail(expr)).is_none()) {
         xa_sw_qval_atom(nth(1, expr))
     } else {
         None
@@ -1153,12 +1461,20 @@ pub fn xa_sw_fx_operand(e: Val, pnames: Val, ctx: Val, allowbig: Val) -> Val {
     } else if symbolp(e) {
         let nm = e.to_string();
         let pidx = xa_pnames_find_idx(nm, pnames, 0);
-        if (pidx.is_none().is_none() && allowbig.is_none() && (xa_lex_lookup(nm, xa_fnctx_xfcfix(ctx)) == 1)) {
+        if (pidx.is_none().is_none() &&
+            allowbig.is_none() &&
+            (xa_lex_lookup(nm, xa_fnctx_xfcfix(ctx)) == 1)) {
             vec![sym("reg"), xa_arg_reg(pidx)]
         } else {
             None
         }
-    } else if (pairp(e) && symbolp(head(e)) && (head(e).to_string() == "quote") && pairp(tail(e)) && tail(tail(e)).is_none() && numberp(nth(1, e)) && al_truthy(xa_fixnum_fits(nth(1, e)))) {
+    } else if (pairp(e) &&
+        symbolp(head(e)) &&
+        (head(e).to_string() == "quote") &&
+        pairp(tail(e)) &&
+        tail(tail(e)).is_none() &&
+        numberp(nth(1, e)) &&
+        al_truthy(xa_fixnum_fits(nth(1, e)))) {
         vec![sym("imm"), (nth(1, e) * 8)]
     } else {
         None
@@ -1251,7 +1567,9 @@ pub fn xa_sw_test_loop(wl: Val, pnames: Val, ctx: Val, allowbig: Val, mod_: Val)
             xa_sw_test_loop(rem, pnames, ctx, allowbig, mod_)
         } else if symbolp(expr) {
             let nm = expr.to_string();
-            if ((xa_pnames_find_idx(nm, pnames, 0)).is_none().is_none() || (((nm == "t") || (nm == "nil")) && (xa_sb_get(string_downcase(nm), xa_cmod_xcmglobs(mod_))).is_none())) {
+            if ((xa_pnames_find_idx(nm, pnames, 0)).is_none().is_none() ||
+                (((nm == "t") || (nm == "nil")) &&
+                    (xa_sb_get(string_downcase(nm), xa_cmod_xcmglobs(mod_))).is_none())) {
                 xa_sw_test_loop(rem, pnames, ctx, allowbig, mod_)
             } else {
                 None
@@ -1286,7 +1604,9 @@ pub fn xa_sw_test_loop(wl: Val, pnames: Val, ctx: Val, allowbig: Val, mod_: Val)
                 } else {
                     None
                 }
-            } else if ((argc == 2) && (!xa_sw_fxcmp_cc(hn).is_none()) && (xa_sw_match_fx_args(head(args), nth(1, args), pnames, ctx, allowbig)).is_none().is_none()) {
+            } else if ((argc == 2) &&
+                (!xa_sw_fxcmp_cc(hn).is_none()) &&
+                (xa_sw_match_fx_args(head(args), nth(1, args), pnames, ctx, allowbig)).is_none().is_none()) {
                 xa_sw_test_loop(rem, pnames, ctx, allowbig, mod_)
             } else {
                 None
@@ -1297,7 +1617,19 @@ pub fn xa_sw_test_loop(wl: Val, pnames: Val, ctx: Val, allowbig: Val, mod_: Val)
 
 /// Recognize an unshadowed 3-argument `(if test then else)` form for shrink-wrap analysis.
 pub fn xa_sw_is_if3_p(expr: Val, pnames: Val, mod_: Val) -> Val {
-    (if pairp(expr) { (if symbolp(head(expr)) { (if (head(expr).to_string() == "if") { (if (xa_list_len(tail(expr)) == 3) { xa_sw_unshad_p("if", pnames, mod_) } else { None }) } else { None }) } else { None }) } else { None })
+    if pairp(expr) {
+        if symbolp(head(expr)) {
+            if (head(expr).to_string() == "if") {
+                (if (xa_list_len(tail(expr)) == 3) { xa_sw_unshad_p("if", pnames, mod_) } else { None })
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
 }
 
 /// Recognize a frameless leaf return or 1-level nested `(if ...)` with at least one frameless leaf arm for shrink-wrapping.
@@ -1430,7 +1762,14 @@ pub fn xa_sw_emit_nump(reg: Val, wanttrue: Val, lbl: Val, mod_: Val) -> Val {
     } else {
         let lp = xa_cmod_label(".Lsn", mod_);
         let lok = head(lp);
-        xa_emit(xa_emit(tail(lp), test_ri(reg, 7)), jcc("e", lok), lea_rm(10, reg, -6), test_ri(10, 7), jcc("ne", lbl), label(lok))
+        xa_emit(
+            xa_emit(tail(lp), test_ri(reg, 7)),
+            jcc("e", lok),
+            lea_rm(10, reg, -6),
+            test_ri(10, 7),
+            jcc("ne", lbl),
+            label(lok)
+        )
     }
 }
 
@@ -1439,7 +1778,12 @@ pub fn xa_sw_push_chain_brs(revargs: Val, lastwt: Val, lastlbl: Val, midwt: Val,
     if revargs.is_none() {
         rem
     } else {
-        let it = vec![sym("br"), head(revargs), (if rem.is_none() { lastwt } else { midwt }), (if rem.is_none() { lastlbl } else { midlbl })];
+        let it = vec![
+            sym("br"),
+            head(revargs),
+            (if rem.is_none() { lastwt } else { midwt }),
+            (if rem.is_none() { lastlbl } else { midlbl })
+        ];
         xa_sw_push_chain_brs(tail(revargs), lastwt, lastlbl, midwt, midlbl, cons(it, rem))
     }
 }
@@ -1479,7 +1823,13 @@ pub fn xa_sw_emit_br_head(expr: Val, wanttrue: Val, lbl: Val, rem: Val, pnames: 
         let tag = xa_sw_tag_of_pred(hn);
         if tag.is_none().is_none() {
             let reg = xa_arg_reg(xa_pnames_find_idx(head(args).to_string(), pnames, 0));
-            xa_emit(mod_, lea_rm(10, reg, (0 - tag)), test_ri(10, 7), jcc((if al_truthy(wanttrue) { "e" } else { "ne" }), lbl), xa_sw_br_loop(rem, pnames, ctx, allowbig))
+            xa_emit(
+                mod_,
+                lea_rm(10, reg, (0 - tag)),
+                test_ri(10, 7),
+                jcc((if al_truthy(wanttrue) { "e" } else { "ne" }), lbl),
+                xa_sw_br_loop(rem, pnames, ctx, allowbig)
+            )
         } else if (hn == "numberp") {
             let reg = xa_arg_reg(xa_pnames_find_idx(head(args).to_string(), pnames, 0));
             xa_sw_br_loop(rem, pnames, ctx, allowbig, xa_sw_emit_nump(reg, wanttrue, lbl, mod_))
@@ -1517,7 +1867,12 @@ pub fn xa_sw_br_loop(stk: Val, pnames: Val, ctx: Val, allowbig: Val, mod_: Val) 
                 let nm = expr.to_string();
                 let pidx = xa_pnames_find_idx(nm, pnames, 0);
                 if pidx.is_none().is_none() {
-                    xa_emit(mod_, cmp_ri(xa_arg_reg(pidx), 7), jcc((if al_truthy(wanttrue) { "ne" } else { "e" }), lbl), xa_sw_br_loop(rem, pnames, ctx, allowbig))
+                    xa_emit(
+                        mod_,
+                        cmp_ri(xa_arg_reg(pidx), 7),
+                        jcc((if al_truthy(wanttrue) { "ne" } else { "e" }), lbl),
+                        xa_sw_br_loop(rem, pnames, ctx, allowbig)
+                    )
                 } else {
                     let truthy = (nm == "t");
                     let m1 = (if (truthy == wanttrue) { xa_emit(mod_, jmp(lbl)) } else { mod_ });
@@ -1589,7 +1944,22 @@ pub fn xa_compile_fn_body(flbl: Val, fname: Val, bodylbl: Val, params: Val, body
     let allowbig = xa_body_is_raw_i64_ctor_p(fname, origbody, mod_);
     let pfix = xa_seed_param_fix(fname, pnames, mset, allowbig, mod_);
     let rg = xa_fn_ret_guard_type(fname, params, body, origbody, mset, allowbig, mod_);
-    let ctx00 = make_xa_fnctx(fname, bodylbl, env1, parlocs, nextslot, nextslot, boxed, cset, pnames, mset, None, freeregs, 0, pfix);
+    let ctx00 = make_xa_fnctx(
+        fname,
+        bodylbl,
+        env1,
+        parlocs,
+        nextslot,
+        nextslot,
+        boxed,
+        cset,
+        pnames,
+        mset,
+        None,
+        freeregs,
+        0,
+        pfix
+    );
     let ctx0 = xa_seed_o2_bce_facts(fname, ctx00, mod_);
     let savedcode = xa_cmod_xcmcode(mod_);
     let savedcold = xa_cmod_xcmcold(mod_);
@@ -1611,25 +1981,114 @@ pub fn xa_compile_fn_body(flbl: Val, fname: Val, bodylbl: Val, params: Val, body
     let profraw = xa_prof_raw_bytes(fname, bmod1);
     let ptypes = xa_typ_fn_params(fname, bmod1);
     let hasu = xa_fn_emit_u_entry_p(ptypes, arity, islam, bmod1);
-    let cansw = (if al_truthy(xa_cmod_o2_p(bmod1)) { (xa_cmod_xcmprof(bmod1).is_none() && (xa_cmod_sandbox_p(bmod1).is_none() && (xa_trace_active_p(bmod1).is_none() && (islam.is_none() && (boxed.is_none() && (cset.is_none() && (xa_parlocs_has_kind3_p(parlocs).is_none() && (rg.is_none() && (arity <= 6))))))))) } else { None });
-    let swres = (if al_truthy(cansw) { xa_maybe_emit_shrinkwrap(compbody, pnames, ctx0, allowbig, bmod1) } else { None });
+    let cansw = if al_truthy(xa_cmod_o2_p(bmod1)) {
+        (
+            xa_cmod_xcmprof(bmod1).is_none() &&
+            (
+                xa_cmod_sandbox_p(bmod1).is_none() &&
+                (
+                    xa_trace_active_p(bmod1).is_none() &&
+                    (
+                        islam.is_none() &&
+                        (
+                            boxed.is_none() &&
+                            (
+                                cset.is_none() &&
+                                (xa_parlocs_has_kind3_p(parlocs).is_none() && (rg.is_none() && (arity <= 6)))
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    } else {
+        None
+    };
+    let swres = if al_truthy(cansw) {
+        xa_maybe_emit_shrinkwrap(compbody, pnames, ctx0, allowbig, bmod1)
+    } else {
+        None
+    };
     let bmod2 = (if swres.is_none() { bmod1 } else { tail(swres) });
     let buf = xa_asm(savedcode, label(flbl));
-    let buf_2 = (if al_truthy(hasu) { xa_asm(xa_emit_param_guards_pass(ptypes, 0, flbl, allowbig, bmod2, buf, arity), label(concat(flbl, "$u"))) } else { buf });
-    let buf_3 = (if swres.is_none() { buf_2 } else { xa_asm(xa_rev_prepend(reverse(xa_cmod_xcmcode(bmod2)), buf_2), label(head(swres))) });
-    let isnoalloc = (if al_truthy(xa_cmod_o2_p(bmod2)) { (if xa_cmod_xcmprof(bmod2).is_none() { (if xa_cmod_sandbox_p(bmod2).is_none() { (if islam.is_none() { (if boxed.is_none() { (if cset.is_none() { (if xa_parlocs_has_kind3_p(parlocs).is_none() { (if (!(al_truthy(xa_trace_matches_p(xa_cmod_trace_fn(bmod2), fname)))) { xa_o2_fn_noalloc_p(fname, bmod2) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None });
+    let buf_2 = if al_truthy(hasu) {
+        xa_asm(
+            xa_emit_param_guards_pass(ptypes, 0, flbl, allowbig, bmod2, buf, arity),
+            label(concat(flbl, "$u"))
+        )
+    } else {
+        buf
+    };
+    let buf_3 = if swres.is_none() {
+        buf_2
+    } else {
+        xa_asm(xa_rev_prepend(reverse(xa_cmod_xcmcode(bmod2)), buf_2), label(head(swres)))
+    };
+    let isnoalloc = if al_truthy(xa_cmod_o2_p(bmod2)) {
+        if xa_cmod_xcmprof(bmod2).is_none() {
+            if xa_cmod_sandbox_p(bmod2).is_none() {
+                if islam.is_none() {
+                    if boxed.is_none() {
+                        if cset.is_none() {
+                            if xa_parlocs_has_kind3_p(parlocs).is_none() {
+                                if (!(al_truthy(xa_trace_matches_p(xa_cmod_trace_fn(bmod2), fname)))) {
+                                    xa_o2_fn_noalloc_p(fname, bmod2)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let pfx = xa_emit_prologue_stack_guard(bmod2, None);
     let pfx_2 = xa_emit_lam_clo_save(islam, pfx);
-    let pfx_3 = (if al_truthy(hasu) { xa_emit_param_entry(parlocs, 0, pfx_2) } else { xa_emit_param_entry_typed(parlocs, ptypes, 0, flbl, allowbig, bmod2, pfx_2) });
+    let pfx_3 = if al_truthy(hasu) {
+        xa_emit_param_entry(parlocs, 0, pfx_2)
+    } else {
+        xa_emit_param_entry_typed(parlocs, ptypes, 0, flbl, allowbig, bmod2, pfx_2)
+    };
     let pfx_4 = xa_emit_reset_extra(arity, pfx_3);
     let pfx_5 = xa_emit_prof_entry(fname, bmod2, pfx_4);
     let pfx_6 = xa_rev_prepend(licmcode, pfx_5);
     let pfx_7 = xa_emit_opt_label(bodylbl, pfx_6);
     let pfx_8 = xa_emit_sandbox_fuel(bmod2, pfx_7);
     let chunks = vec![reverse(pfx_8), bodycode, coldcode, licmcold];
-    let dyn_ = (if (al_truthy(isnoalloc) || (!al_truthy(xa_cmod_o2_p(bmod2)))) { None } else { xa_gcd_run(chunks, nslots, 3, xa_cmod_xcmdata(bmod2), xa_cmod_xcmdata(mod_), HashMap::new(), al_wrap((head(chunks).len() + bodycode.len()))) });
+    let dyn_ = if (al_truthy(isnoalloc) || (!al_truthy(xa_cmod_o2_p(bmod2)))) {
+        None
+    } else {
+        xa_gcd_run(
+            chunks,
+            nslots,
+            3,
+            xa_cmod_xcmdata(bmod2),
+            xa_cmod_xcmdata(mod_),
+            HashMap::new(),
+            al_wrap((head(chunks).len() + bodycode.len()))
+        )
+    };
     let buf_4 = (if al_truthy(isnoalloc) { xa_rt_pro_noalloc(nslots, buf_3) } else { (if dyn_.is_none() { xa_rt_pro_with(nslots, profraw, xa_emit_sandbox_stackchk(bmod2, nslots, buf_3)) } else { xa_rt_pro_dyn(nslots, profraw, nth(2, dyn_), head(dyn_), xa_emit_sandbox_stackchk(bmod2, nslots, buf_3)) }) });
-    let buf_5 = (if dyn_.is_none() { xa_gcd_push_chunks(chunks, buf_4) } else { xa_gcd_rewrite(head(chunks), tail(chunks), 0, nth(1, dyn_), buf_4) });
+    let buf_5 = if dyn_.is_none() {
+        xa_gcd_push_chunks(chunks, buf_4)
+    } else {
+        xa_gcd_rewrite(head(chunks), tail(chunks), 0, nth(1, dyn_), buf_4)
+    };
     xa_cmod_upd(bmod2, _code, buf_5, _cold, savedcold, _o2, xa_cmod_xcmo2(mod_))
 }
 
@@ -1736,7 +2195,18 @@ pub fn xa_trace_retcnt_defs(names: Val, funs: Val, declarations: Val, acc: Val) 
         let params = xa_param_names_list(nth(2, fn_), None);
         let scalar_p = (xa_sb_get_val(name, declarations) == 1);
         let arity = (if (al_truthy(extern_p) && (!al_truthy(scalar_p))) { -1 } else { 1 });
-        let item = vec![name, None, arity, 0, body, None, None, None, (if al_truthy(extern_p) { extern_p } else { scalar_p }), params];
+        let item = vec![
+            name,
+            None,
+            arity,
+            0,
+            body,
+            None,
+            None,
+            None,
+            (if al_truthy(extern_p) { extern_p } else { scalar_p }),
+            params
+        ];
         xa_trace_retcnt_defs(tail(names), funs, declarations, cons(item, acc))
     }
 }
@@ -1752,7 +2222,30 @@ pub fn xa_trace_retcounts(mod_: Val) -> Val {
 
 /// Test whether a compiler runtime flag consumes the following argv element as its value.
 pub fn xa_cli_val_flag_p(a: Val) -> Val {
-    xa_str_in(a, "--call", "--args", "--arg", "--int-arg", "--file-arg", "--file-arg2", "--aln-file-arg", "--aln-manifest", "--out", "--out-elf", "--out-elf-hex", "--jit-aln", "--gc-size", "--gc-thresh", "-s", "--bench", "--repl-init", "--repl-step", "--repl-reply", "--turn-sep", "--script-file")
+    xa_str_in(
+        a,
+        "--call",
+        "--args",
+        "--arg",
+        "--int-arg",
+        "--file-arg",
+        "--file-arg2",
+        "--aln-file-arg",
+        "--aln-manifest",
+        "--out",
+        "--out-elf",
+        "--out-elf-hex",
+        "--jit-aln",
+        "--gc-size",
+        "--gc-thresh",
+        "-s",
+        "--bench",
+        "--repl-init",
+        "--repl-step",
+        "--repl-reply",
+        "--turn-sep",
+        "--script-file"
+    )
 }
 
 /// Scan an argv tail (excluding `argv[0]`) before `--` for `--no-typecheck`, skipping values of value-taking flags.
@@ -1792,9 +2285,11 @@ pub fn xa_cli_no_typecheck_direct_p() -> Val {
 /// Check the compiler process argv (skipping `argv[0]`) for `--no-typecheck`, falling back to `nil` under Stage-0 VM where `sys-argv` is absent.
 // !caps: (!io !try)
 pub fn xa_cli_no_typecheck_p() -> Val {
-    let r = xa_try((|| {
-    sys_argv()
-}));
+    let r = xa_try(
+        (|| {
+            sys_argv()
+        })
+    );
     if (al_eq(r[0], sym("ok")) && pairp(r[1])) {
         xa_cli_no_typecheck_loop(tail(r[1]))
     } else {
@@ -1807,7 +2302,15 @@ pub fn xa_cflags_with_no_tc(cflags: Val, no_tc: Val) -> Val {
     if no_tc.is_none() {
         cflags
     } else {
-        vec![xa_nth_safe(0, cflags), xa_nth_safe(1, cflags), xa_nth_safe(2, cflags), xa_nth_safe(3, cflags), xa_nth_safe(4, cflags), xa_nth_safe(5, cflags), true]
+        vec![
+            xa_nth_safe(0, cflags),
+            xa_nth_safe(1, cflags),
+            xa_nth_safe(2, cflags),
+            xa_nth_safe(3, cflags),
+            xa_nth_safe(4, cflags),
+            xa_nth_safe(5, cflags),
+            true
+        ]
     }
 }
 
@@ -1822,7 +2325,10 @@ pub fn xa_trace_cache_retcounts(mod_: Val) -> Val {
         mod_
     } else {
         let cf = xa_cmod_cflags(mod_);
-        xa_cmod_set_cflags(mod_, xa_cflags_with_no_tc(vec![nth(0, cf), nth(1, cf), nth(2, cf), nth(3, cf), xa_trace_retcounts(mod_), xa_nth_safe(5, cf)], xa_nth_safe(6, cf)))
+        xa_cmod_set_cflags(
+            mod_,
+            xa_cflags_with_no_tc(vec![nth(0, cf), nth(1, cf), nth(2, cf), nth(3, cf), xa_trace_retcounts(mod_), xa_nth_safe(5, cf)], xa_nth_safe(6, cf))
+        )
     }
 }
 
@@ -1853,9 +2359,47 @@ pub fn xa_wrap_trace_body(fname: Val, params: Val, tparams: Val, body: Val, retc
     let efn = xa_json_esc_str(fname);
     let results = xa_trace_result_names(retcnt, 0, None);
     let primary = head(results);
-    let emit = vec![sym("print-err"), vec![sym("cat"), concat("TRACE {\"fn\":\"", concat(efn, "\",\"args\":")), vec![sym("cat"), sym("__xa_tr_args"), vec![sym("cat"), ",\"ret\":", vec![sym("cat"), vec![sym("xa-std-json-str"), vec![sym("format-sexp"), primary]], vec![sym("cat"), ",\"ns\":", vec![sym("cat"), vec![sym("str"), vec![sym("-"), vec![sym("sys-time-ns")], sym("__xa_tr_t0")]], "}"]]]]]]];
-    let result_expr = (if (retcnt == 1) { vec![sym("let"), vec![vec![primary, body_expr]], emit, primary] } else { vec![sym("mv-let"), results, body_expr, emit, cons(sym("values"), results)] });
-    vec![vec![sym("let"), vec![vec![sym("__xa_tr_args"), vec![sym("xa-std-json-str"), vec![sym("format-sexp"), cons(sym("list"), tparams)]]]], vec![sym("let"), vec![vec![sym("__xa_tr_t0"), vec![sym("sys-time-ns")]]], result_expr]]]
+    let emit = vec![
+        sym("print-err"),
+        vec![
+            sym("cat"),
+            concat("TRACE {\"fn\":\"", concat(efn, "\",\"args\":")),
+            vec![
+                sym("cat"),
+                sym("__xa_tr_args"),
+                vec![
+                    sym("cat"),
+                    ",\"ret\":",
+                    vec![
+                        sym("cat"),
+                        vec![sym("xa-std-json-str"), vec![sym("format-sexp"), primary]],
+                        vec![
+                            sym("cat"),
+                            ",\"ns\":",
+                            vec![sym("cat"), vec![sym("str"), vec![sym("-"), vec![sym("sys-time-ns")], sym("__xa_tr_t0")]], "}"]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+    ];
+    let result_expr = if (retcnt == 1) {
+        vec![sym("let"), vec![vec![primary, body_expr]], emit, primary]
+    } else {
+        vec![sym("mv-let"), results, body_expr, emit, cons(sym("values"), results)]
+    };
+    vec![
+        vec![
+            sym("let"),
+            vec![
+                vec![
+                    sym("__xa_tr_args"),
+                    vec![sym("xa-std-json-str"), vec![sym("format-sexp"), cons(sym("list"), tparams)]]
+                ]
+            ],
+            vec![sym("let"), vec![vec![sym("__xa_tr_t0"), vec![sym("sys-time-ns")]]], result_expr]
+        ]
+    ]
 }
 
 /// Wrap a function's parameters and body with `--trace` logging if its name matches the active trace filter.
@@ -2157,15 +2701,35 @@ pub fn xa_init_preintern_qval(qv: Val, slot: Val, maxs: Val, w: Val, mod_: Val) 
     if qv.is_none() {
         vec![maxs, al_wrap((w + 1)), mod_]
     } else if numberp(qv) {
-        vec![maxs, al_wrap((w + 1)), (if al_truthy(xa_fixnum_fits(qv)) { mod_ } else { tail(xa_cmod_intern_big(qv.to_string(), mod_)) })]
+        vec![
+            maxs,
+            al_wrap((w + 1)),
+            if al_truthy(xa_fixnum_fits(qv)) {
+                mod_
+            } else {
+                tail(xa_cmod_intern_big(qv.to_string(), mod_))
+            }
+        ]
     } else if stringp(qv) {
-        vec![maxs, al_wrap((w + 1)), (if (qv.len() == 0) { mod_ } else { tail(xa_cmod_intern_str(qv, mod_)) })]
+        vec![
+            maxs,
+            al_wrap((w + 1)),
+            (if (qv.len() == 0) { mod_ } else { tail(xa_cmod_intern_str(qv, mod_)) })
+        ]
     } else if symbolp(qv) {
         let low = string_downcase(qv.to_string());
-        vec![maxs, al_wrap((w + 1)), (if (low == "t") { mod_ } else { tail(xa_cmod_intern_sym(low, mod_)) })]
+        vec![
+            maxs,
+            al_wrap((w + 1)),
+            (if (low == "t") { mod_ } else { tail(xa_cmod_intern_sym(low, mod_)) })
+        ]
     } else if f64p(qv) {
         let fs = f64_to_str(qv);
-        vec![maxs, al_wrap((w + 2)), (if (fs.len() == 0) { mod_ } else { tail(xa_cmod_intern_str(fs, mod_)) })]
+        vec![
+            maxs,
+            al_wrap((w + 2)),
+            (if (fs.len() == 0) { mod_ } else { tail(xa_cmod_intern_str(fs, mod_)) })
+        ]
     } else if pairp(qv).is_none() {
         panic!("{}", concat("Unsupported quoted literal value: ", format_sexp(qv)));
     } else if (symbolp(head(qv)) && (head(qv).to_string() == "__xa_vec_lit")) {
@@ -2418,13 +2982,13 @@ pub fn xa_init_merge_qchunks(res_vec: Val, idx: Val, n: Val, vbase: Val, pos: Va
 pub fn xa_init_stream_par_quotes(wquos: Val, totw: Val, slot: Val, o2p: Val, mod_: Val, vbase: Val, sst: Val) -> Val {
     let nw = (if (totw >= 4000) { 8 } else { 4 });
     let target = {
-    let t0 = al_wrap(al_div(al_wrap((totw + al_wrap((nw - 1)))), nw));
-    if (t0 < 1) {
-        1
-    } else {
-        t0
-    }
-};
+        let t0 = al_wrap(al_div(al_wrap((totw + al_wrap((nw - 1)))), nw));
+        if (t0 < 1) {
+            1
+        } else {
+            t0
+        }
+    };
     let chunks = xa_init_split_wquos(wquos, nw, target, None, 0, None);
     let qenv = vec![xa_cmod_xcmsyms(mod_), xa_cmod_xcmstrs(mod_), xa_cmod_xcmbigs(mod_), xa_cmod_xcmobjpfx(mod_)];
     let tasks = xa_init_mk_qtasks(chunks, slot, o2p, qenv, None);
@@ -2442,7 +3006,14 @@ pub fn xa_init_syms_loop(symord: Val, mod_: Val) -> Val {
         let nm = tail(ent);
         let slbl = xa_obj_sym("xsym_", sid, mod_);
         let nlbl = xa_obj_sym("xsymn_", sid, mod_);
-        xa_emit(mod_, lea_rip(7, nlbl), mov_ri(6, nm.len()), call("rt_intern_buf"), mov_ripr(slbl, 0), xa_init_syms_loop(tail(symord)))
+        xa_emit(
+            mod_,
+            lea_rip(7, nlbl),
+            mov_ri(6, nm.len()),
+            call("rt_intern_buf"),
+            mov_ripr(slbl, 0),
+            xa_init_syms_loop(tail(symord))
+        )
     }
 }
 
@@ -2456,7 +3027,14 @@ pub fn xa_init_bigs_loop(bigord: Val, mod_: Val) -> Val {
         let dec = tail(ent);
         let blbl = xa_obj_sym("xbig_", bid, mod_);
         let nlbl = xa_obj_sym("xbign_", bid, mod_);
-        xa_emit(mod_, lea_rip(7, nlbl), mov_ri(6, dec.len()), call("rt_cstr_to_num"), mov_ripr(blbl, 0), xa_init_bigs_loop(tail(bigord)))
+        xa_emit(
+            mod_,
+            lea_rip(7, nlbl),
+            mov_ri(6, dec.len()),
+            call("rt_cstr_to_num"),
+            mov_ripr(blbl, 0),
+            xa_init_bigs_loop(tail(bigord))
+        )
     }
 }
 
@@ -2522,7 +3100,10 @@ pub fn xa_init_build_qvec(elems: Val, ctx: Val, mod_: Val) -> Val {
             let topsl = ((base + n) - 1);
             let ev = xa_init_build_qvec_loop(elems, topsl, ctx1, mod_);
             let ctx2 = xa_ctx_restore_slot(saved, head(ev));
-            cons(ctx2, xa_emit(xa_emit(tail(ev), mov_ri(7, n)), lea_rm(6, 5, xa_slot_off(topsl)), call("rt_b_vec")))
+            cons(
+                ctx2,
+                xa_emit(xa_emit(tail(ev), mov_ri(7, n)), lea_rm(6, 5, xa_slot_off(topsl)), call("rt_b_vec"))
+            )
         }
     }
 }
@@ -2536,7 +3117,8 @@ pub fn xa_init_build_qvec0_in(ctx: Val, mod_: Val) -> Val {
 pub fn xa_qpair_split(xs: Val, acc: Val) -> Val {
     if pairp(xs).is_none() {
         cons(acc, xs)
-    } else if (symbolp(head(xs)) && ((head(xs).to_string() == "__xa_vec_lit") || (head(xs).to_string() == "__xa_map_lit"))) {
+    } else if (symbolp(head(xs)) &&
+        ((head(xs).to_string() == "__xa_vec_lit") || (head(xs).to_string() == "__xa_map_lit"))) {
         cons(acc, xs)
     } else {
         xa_qpair_split(tail(xs), cons(head(xs), acc))
@@ -2678,7 +3260,11 @@ pub fn xa_compile_init_program_as(initlbl: Val, mod_: Val) -> Val {
                 xa_cmod_upd(smod2b, _code, buf3)
             }
         } else {
-            let buf1 = (if (xa_cmod_sandbox_p(smod2).is_none() && (initlbl == "xa_init_program")) { xa_asm(buf_5, call("rt_freeze_const_globals")) } else { buf_5 });
+            let buf1 = if (xa_cmod_sandbox_p(smod2).is_none() && (initlbl == "xa_init_program")) {
+                xa_asm(buf_5, call("rt_freeze_const_globals"))
+            } else {
+                buf_5
+            };
             let tpr = xa_emit_init_topcode(topcode, xa_cmod_sandbox_p(smod2).is_none(), smod2, buf1);
             let smod2b = tail(tpr);
             let buf2 = xa_rev_prepend(topcold, xa_rt_epi_onto(head(tpr)));
@@ -2779,7 +3365,15 @@ pub fn xa_emit_data_strs(strord: Val, mod_: Val, acc: Val) -> Val {
         let hdr = (hshift + 16);
         let zpad = (1 + pad8);
         let lbl = xa_obj_sym("xstr_", sid, mod_);
-        xa_asm(acc, label(lbl), quad_data(hdr), quad_data(slen), ascii(sval), zero_bytes(zpad), xa_emit_data_strs(tail(strord), mod_))
+        xa_asm(
+            acc,
+            label(lbl),
+            quad_data(hdr),
+            quad_data(slen),
+            ascii(sval),
+            zero_bytes(zpad),
+            xa_emit_data_strs(tail(strord), mod_)
+        )
     }
 }
 
@@ -2841,7 +3435,9 @@ pub fn xa_jit_export_uniq_loop(names: Val, utbl: Val) -> Val {
         true
     } else {
         let uhit = xa_uq_utbl_get(head(names), utbl);
-        if ((!uhit.is_none()) && (!tail(uhit).is_none()) && al_truthy(xa_uq_any_nonnull_p(head(tail(uhit))))) {
+        if ((!uhit.is_none()) &&
+            (!tail(uhit).is_none()) &&
+            al_truthy(xa_uq_any_nonnull_p(head(tail(uhit))))) {
             panic!("{}", concat("Uniqueness error: function callable by name from the host cannot declare unique (!) parameters: ", concat(head(names), " (host-provided arguments are shared; use def- for helpers that take unique parameters)")));
         } else {
             xa_jit_export_uniq_loop(tail(names), utbl)
@@ -2869,7 +3465,13 @@ pub fn xa_emit_data_exports_body(names: Val, mod_: Val, acc: Val) -> Val {
         let arity = nth(1, frec);
         let clbl = xa_clo_lbl_of(fid, fname, mod_);
         let elbl = xa_obj_sym("xen_", fid, mod_);
-        xa_asm(acc, quad_label(elbl), quad_label(clbl), quad_data(arity), xa_emit_data_exports_body(tail(names), mod_))
+        xa_asm(
+            acc,
+            quad_label(elbl),
+            quad_label(clbl),
+            quad_data(arity),
+            xa_emit_data_exports_body(tail(names), mod_)
+        )
     }
 }
 
@@ -2911,7 +3513,9 @@ pub fn xa_parse_uint_until(s: Val, i: Val, n: Val, end_ch: Val, acc: Val, got_p:
 pub fn xa_parse_lam_btbl_fid(lbl: Val, objpfx: Val) -> Val {
     let pl = objpfx.len();
     let n = lbl.len();
-    if ((n >= al_wrap((pl + 12))) && ((pl == 0) || al_truthy(string_eq_at(lbl, 0, objpfx))) && al_truthy(string_eq_at(lbl, pl, "xclo_lam_f"))) {
+    if ((n >= al_wrap((pl + 12))) &&
+        ((pl == 0) || al_truthy(string_eq_at(lbl, 0, objpfx))) &&
+        al_truthy(string_eq_at(lbl, pl, "xclo_lam_f"))) {
         xa_parse_uint_until(lbl, al_wrap((pl + 10)), n, 95, 0, None)
     } else {
         None
@@ -2931,7 +3535,13 @@ pub fn xa_emit_data_lam_btbl_loop(items: Val, mod_: Val, acc: Val) -> Val {
                 xa_emit_data_lam_btbl_loop(tail(items), mod_, acc)
             } else {
                 let elbl = xa_obj_sym("xen_", fid, mod_);
-                xa_asm(acc, quad_label(elbl), quad_label(clbl), quad_data(0), xa_emit_data_lam_btbl_loop(tail(items), mod_))
+                xa_asm(
+                    acc,
+                    quad_label(elbl),
+                    quad_label(clbl),
+                    quad_data(0),
+                    xa_emit_data_lam_btbl_loop(tail(items), mod_)
+                )
             }
         } else {
             xa_emit_data_lam_btbl_loop(tail(items), mod_, acc)
@@ -2950,7 +3560,15 @@ pub fn xa_emit_data_prof_loop(names: Val, mod_: Val, acc: Val) -> Val {
         let elbl = xa_obj_sym("xen_", fid, mod_);
         let clbl = xa_cat3("xpc_", fid.to_string(), "_c");
         let tlbl = xa_cat3("xpc_", fid.to_string(), "_t");
-        xa_asm(acc, quad_label(elbl), label(clbl), quad_data(0), label(tlbl), quad_data(0), xa_emit_data_prof_loop(tail(names), mod_))
+        xa_asm(
+            acc,
+            quad_label(elbl),
+            label(clbl),
+            quad_data(0),
+            label(tlbl),
+            quad_data(0),
+            xa_emit_data_prof_loop(tail(names), mod_)
+        )
     }
 }
 
@@ -3031,7 +3649,11 @@ pub fn xa_filter_untraced_names(names: Val, tfn: Val, acc: Val) -> Val {
 /// Build the module's function-inlining table (`-O1` or `-O2`), excluding traced functions.
 pub fn xa_build_inline_tbl_mod(mod_: Val, o2: Val) -> Val {
     let tfn = xa_cmod_trace_fn(mod_);
-    let names = (if (tfn.is_none() || (tfn.len() == 0)) { xa_cmod_xcmfunord(mod_) } else { xa_filter_untraced_names(xa_cmod_xcmfunord(mod_), tfn, None) });
+    let names = if (tfn.is_none() || (tfn.len() == 0)) {
+        xa_cmod_xcmfunord(mod_)
+    } else {
+        xa_filter_untraced_names(xa_cmod_xcmfunord(mod_), tfn, None)
+    };
     if al_truthy(o2) {
         xa_build_inline_tbl_o2(names, xa_cmod_xcmfuns(mod_), None)
     } else {
@@ -3052,7 +3674,11 @@ pub fn xa_build_user_ir_shk(forms: Val, shk: Val) -> Val {
     let pforms = xa_prep_forms(uforms);
     let no_tc = xa_cli_no_typecheck_p();
     let mod0a = xa_cmod_new();
-    let mod0 = (if al_truthy(no_tc) { xa_cmod_upd(mod0a, _o2, vec![None, None, None, xa_cflags_with_no_tc(None, true)]) } else { mod0a });
+    let mod0 = if al_truthy(no_tc) {
+        xa_cmod_upd(mod0a, _o2, vec![None, None, None, xa_cflags_with_no_tc(None, true)])
+    } else {
+        mod0a
+    };
     let mod1 = xa_scan_top_loop_pre(pforms, mod0);
     let mod1s = xa_shake_mod(xa_check_unique_mod(xa_check_fn_caps_mod(mod1, None)), shk);
     let mod1f = xa_infer_fixparams(mod1s);
@@ -3212,14 +3838,22 @@ pub fn xa_par_stream_fn(insts: Val, sst: Val, sdefs: Val) -> Val {
             let evts = reverse(nth(2, p1));
             let usemap = (nlbls > 8);
             let ltbl = (if al_truthy(usemap) { HashMap::new() } else { None });
-            let lay = (if al_truthy(nth(4, p1)) { {
-    let tbla = (if al_truthy(usemap) { xa_build_tbla_map(evts, HashMap::new()) } else { xa_build_tbla_alist(evts, None) });
-    let rel = xa_relax_fn_events(evts, pos, 0, tbla, usemap, gtbl, ltbl, None);
-    cons(al_wrap((head(rel) + nth(1, p1))), tail(rel))
-} } else { {
-    let tp = xa_apply_evts_nobr(evts, 0, usemap, gtbl, ltbl);
-    vec![head(p1), head(tp), tail(tp), None]
-} });
+            let lay = if al_truthy(nth(4, p1)) {
+                {
+                    let tbla = if al_truthy(usemap) {
+                        xa_build_tbla_map(evts, HashMap::new())
+                    } else {
+                        xa_build_tbla_alist(evts, None)
+                    };
+                    let rel = xa_relax_fn_events(evts, pos, 0, tbla, usemap, gtbl, ltbl, None);
+                    cons(al_wrap((head(rel) + nth(1, p1))), tail(rel))
+                }
+            } else {
+                {
+                    let tp = xa_apply_evts_nobr(evts, 0, usemap, gtbl, ltbl);
+                    vec![head(p1), head(tp), tail(tp), None]
+                }
+            };
             let g1 = nth(1, lay);
             let a1 = xa_stream_fn_pass2_loop(insts, pos, g1, nth(2, lay), nth(3, lay), acc);
             cons(vec![head(lay), g1, a1], xa_par_add_event_defs(evts, g1, sdefs))
@@ -3337,7 +3971,27 @@ pub fn xa_par_compile_chunk(task: Val) -> Val {
     let base_id = head(task);
     let chunk_names = nth(1, task);
     let mod1b = nth(2, task);
-    let m0 = xa_cmod_upd(mod1b, _code, None, _cold, None, _id, base_id, _lams, None, _symord, None, _strord, None, _bigord, None, _quos, None, _data, None);
+    let m0 = xa_cmod_upd(
+        mod1b,
+        _code,
+        None,
+        _cold,
+        None,
+        _id,
+        base_id,
+        _lams,
+        None,
+        _symord,
+        None,
+        _strord,
+        None,
+        _bigord,
+        None,
+        _quos,
+        None,
+        _data,
+        None
+    );
     let res = xa_par_compile_defuns_loop(chunk_names, m0, xa_stream_new(0, None), None);
     let mf = head(res);
     let csst = nth(1, res);
@@ -3347,7 +4001,19 @@ pub fn xa_par_compile_chunk(task: Val) -> Val {
     let cpos = al_wrap((cpos0 + cpad));
     let cacc = xa_push_nops(cpad, nth(2, csst));
     let packed = xa_par_pack_cacc(cacc, 0, None, None);
-    vec![cpos, nth(0, packed), nth(1, packed), nth(2, packed), sdefs, xa_cmod_xcmcold(mf), xa_cmod_xcmsymord(mf), xa_cmod_xcmstrord(mf), xa_cmod_xcmbigord(mf), xa_cmod_xcmquos(mf), xa_cmod_xcmdata(mf)]
+    vec![
+        cpos,
+        nth(0, packed),
+        nth(1, packed),
+        nth(2, packed),
+        sdefs,
+        xa_cmod_xcmcold(mf),
+        xa_cmod_xcmsymord(mf),
+        xa_cmod_xcmstrord(mf),
+        xa_cmod_xcmbigord(mf),
+        xa_cmod_xcmquos(mf),
+        xa_cmod_xcmdata(mf)
+    ]
 }
 
 /// Relocate a worker chunk's label definitions by adding `chunk-vbase` into the global assembler label table.
@@ -3437,7 +4103,11 @@ pub fn xa_par_preintern_case_cls(cls: Val, mod_: Val, stk: Val) -> Val {
         let cl = head(cls);
         if pairp(cl) {
             let kh = head(cl);
-            let m1 = (if pairp(kh) { xa_par_preintern_case_keys(kh, mod_) } else { xa_par_preintern_case_key(kh, mod_) });
+            let m1 = if pairp(kh) {
+                xa_par_preintern_case_keys(kh, mod_)
+            } else {
+                xa_par_preintern_case_key(kh, mod_)
+            };
             xa_par_preintern_case_cls(tail(cls), m1, cons(tail(cl), stk))
         } else {
             xa_par_preintern_case_cls(tail(cls), mod_, stk)
@@ -3475,22 +4145,26 @@ pub fn xa_par_preintern_node(cur: Val, rem: Val, mod_: Val) -> Val {
         let tl = tail(cur);
         let name = xa_par_preintern_head(hd);
         if (name == "quote") {
-            xa_par_preintern_loop(rem, (if pairp(tl) { {
-    let qv = head(tl);
-    if stringp(qv) {
-        tail(xa_cmod_intern_str(qv, mod_))
-    } else if numberp(qv) {
-        if al_truthy(xa_fixnum_fits(qv)) {
-            mod_
-        } else {
-            tail(xa_cmod_intern_big(qv.to_string(), mod_))
-        }
-    } else if (symbolp(qv) && (!qv.is_none()) && (!(al_eq(qv, true)))) {
-        tail(xa_cmod_intern_sym(qv.to_string(), mod_))
-    } else {
-        mod_
-    }
-} } else { mod_ }))
+            xa_par_preintern_loop(rem, if pairp(tl) {
+                {
+                    let qv = head(tl);
+                    if stringp(qv) {
+                        tail(xa_cmod_intern_str(qv, mod_))
+                    } else if numberp(qv) {
+                        if al_truthy(xa_fixnum_fits(qv)) {
+                            mod_
+                        } else {
+                            tail(xa_cmod_intern_big(qv.to_string(), mod_))
+                        }
+                    } else if (symbolp(qv) && (!qv.is_none()) && (!(al_eq(qv, true)))) {
+                        tail(xa_cmod_intern_sym(qv.to_string(), mod_))
+                    } else {
+                        mod_
+                    }
+                }
+            } else {
+                mod_
+            })
         } else if ((name == "case") && pairp(tl)) {
             let pr = xa_par_preintern_case_cls(tail(tl), mod_, cons(head(tl), rem));
             xa_par_preintern_loop(tail(pr), head(pr))
@@ -3528,7 +4202,33 @@ pub fn xa_par_preintern_defuns(names: Val, mod_: Val) -> Val {
 /// Merge 4 parallel worker chunk outputs (relocated code/vecs, labels, cold IR, interned literals, data) into the master module.
 pub fn xa_par_merge_chunks_opts(res_vec: Val, idx: Val, mod1b: Val, vbase: Val, pos: Val, gtbl: Val, acc: Val, cold: Val, syms: Val, symord: Val, strs: Val, strord: Val, bigs: Val, bigord: Val, quos: Val, data: Val, keep_vec_p: Val) -> Val {
     if (idx >= res_vec.len()) {
-        let mod2 = xa_cmod_upd(mod1b, _code, None, _cold, cold, _id, (xa_cmod_xcmid(mod1b) + ((res_vec.len() + 1) * 10000000)), _lams, None, _syms, syms, _symord, symord, _strs, strs, _strord, strord, _bigs, bigs, _bigord, bigord, _quos, quos, _data, data);
+        let mod2 = xa_cmod_upd(
+            mod1b,
+            _code,
+            None,
+            _cold,
+            cold,
+            _id,
+            (xa_cmod_xcmid(mod1b) + ((res_vec.len() + 1) * 10000000)),
+            _lams,
+            None,
+            _syms,
+            syms,
+            _symord,
+            symord,
+            _strs,
+            strs,
+            _strord,
+            strord,
+            _bigs,
+            bigs,
+            _bigord,
+            bigord,
+            _quos,
+            quos,
+            _data,
+            data
+        );
         cons(mod2, vec![pos, gtbl, acc])
     } else {
         let cres = al_at(res_vec, idx);
@@ -3539,7 +4239,11 @@ pub fn xa_par_merge_chunks_opts(res_vec: Val, idx: Val, mod1b: Val, vbase: Val, 
         let sdefs = nth(4, cres);
         let cvbase = al_wrap((vbase + pos));
         let gtbl1 = xa_par_shift_defs(sdefs, cvbase, gtbl);
-        let acc1 = (if al_truthy(keep_vec_p) { (if (plen == 0) { acc } else { cons(vec![pvec, plen, rels, cvbase], acc) }) } else { xa_par_unpack_pvec(pvec, 0, plen, al_wrap((plen - 1)), rels, cvbase, acc) });
+        let acc1 = if al_truthy(keep_vec_p) {
+            (if (plen == 0) { acc } else { cons(vec![pvec, plen, rels, cvbase], acc) })
+        } else {
+            xa_par_unpack_pvec(pvec, 0, plen, al_wrap((plen - 1)), rels, cvbase, acc)
+        };
         let cold1 = xa_append_fast(nth(5, cres), cold);
         let csyms = nth(6, cres);
         let cstrs = nth(7, cres);
@@ -3595,7 +4299,10 @@ pub fn xa_par_compile_defuns(names: Val, mod1b: Val, vbase: Val, sst0: Val) -> V
 
 /// Emit startup code setting `rt_flag_pure_binary = 1` in standalone `--pure` ELF binaries.
 pub fn xa_emit_pure_flag(initlbl: Val, vbase: Val, mod_: Val, acc: Val) -> Val {
-    if (al_truthy(xa_cmod_xcmpure(mod_)) && xa_cmod_sandbox_p(mod_).is_none() && (initlbl == "xa_init_program") && (vbase == 4194304)) {
+    if (al_truthy(xa_cmod_xcmpure(mod_)) &&
+        xa_cmod_sandbox_p(mod_).is_none() &&
+        (initlbl == "xa_init_program") &&
+        (vbase == 4194304)) {
         xa_asm(acc, mov_ri(0, 1), mov_ripr("rt_flag_pure_binary", 0))
     } else {
         acc
@@ -3708,7 +4415,8 @@ pub fn xa_compile_stream_opts3_pre(forms: Val, pfx: Val, shk: Val, prof: Val, pu
 /// Type-check declared annotations on the un-rewritten module before `-O2` transforms can simplify expressions away,
 /// reusing precomputed `mres-tbl` entries during fixparam inference.
 pub fn xa_o2_precheck_types_with(mod_: Val, mres_tbl: Val) -> Val {
-    if (al_truthy(xa_cmod_no_typecheck_p(mod_)) || al_truthy(xa_typ_table_empty_p(xa_cmod_typtbl(mod_)))) {
+    if (al_truthy(xa_cmod_no_typecheck_p(mod_)) ||
+        al_truthy(xa_typ_table_empty_p(xa_cmod_typtbl(mod_)))) {
         None
     } else {
         xa_infer_types_mod_opts(xa_infer_fixparams_with(mod_, mres_tbl), true, None)
@@ -3738,15 +4446,33 @@ pub fn xa_compile_stream_opts3_core_opts(forms: Val, pfx: Val, shk: Val, prof: V
     let mod1 = xa_scan_top_loop_pre(pforms, mod0);
     let mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(mod1, shk.is_none()));
     let mod1s = xa_shake_mod(mod1u, shk);
-    let mod1c = xa_check_caps_mod((if (shk.is_none() || xa_cmod_caps(mod1s).is_none()) { mod1s } else { xa_check_fn_caps_mod(mod1s, true) }));
-    let mres0 = (if al_truthy(o2) { xa_o2_mres_build(xa_cmod_xcmfunord(mod1c), xa_cmod_xcmfuns(mod1c), None) } else { None });
+    let mod1c = xa_check_caps_mod(
+        if (shk.is_none() || xa_cmod_caps(mod1s).is_none()) {
+            mod1s
+        } else {
+            xa_check_fn_caps_mod(mod1s, true)
+        }
+    );
+    let mres0 = if al_truthy(o2) {
+        xa_o2_mres_build(xa_cmod_xcmfunord(mod1c), xa_cmod_xcmfuns(mod1c), None)
+    } else {
+        None
+    };
     let prety = (if al_truthy(o2) { xa_o2_precheck_types_with(mod1c, mres0) } else { None });
     let mod1pre = (if al_truthy(o2) { xa_o2_precheck_mod_with(mod1c, mres0) } else { mod1c });
-    let tr = (if al_truthy(o2) { xa_o2_transform_mod_mres_opts(mod1pre, mres0, (!prety.is_none())) } else { vec![mod1pre, true, None] });
+    let tr = if al_truthy(o2) {
+        xa_o2_transform_mod_mres_opts(mod1pre, mres0, (!prety.is_none()))
+    } else {
+        vec![mod1pre, true, None]
+    };
     let mod1t = nth(0, tr);
     let rwchg = nth(1, tr);
     let mres1 = nth(2, tr);
-    let mod1ty = (if (al_truthy(o2) && (!prety.is_none()) && rwchg.is_none()) { xa_o2_reuse_prety(mod1t, prety) } else { xa_infer_types_mod_opts(xa_infer_fixparams_with(mod1t, mres1), prety.is_none(), true) });
+    let mod1ty = if (al_truthy(o2) && (!prety.is_none()) && rwchg.is_none()) {
+        xa_o2_reuse_prety(mod1t, prety)
+    } else {
+        xa_infer_types_mod_opts(xa_infer_fixparams_with(mod1t, mres1), prety.is_none(), true)
+    };
     let inltbl = xa_build_inline_tbl_mod(mod1ty, o2);
     let mod1b = xa_cmod_upd(mod1ty, _inline, inltbl);
     let sst0 = head(pfx);
@@ -3880,7 +4606,11 @@ pub fn xa_compile_to_elf_contracts_o2(forms: Val) -> Val {
 pub fn xa_compile_to_elf_full_prof(forms: Val, caps_str: Val, shk: Val, prof: Val, pure: Val, o2: Val, contracts: Val, trace_fn: Val) -> Val {
     let cspec = xa_parse_caps_spec(caps_str);
     let tfn = (if (stringp(trace_fn) && (trace_fn.len() > 0)) { trace_fn } else { None });
-    let cflags = (if (al_truthy(contracts) || (!cspec.is_none()) || (!tfn.is_none())) { vec![contracts, cspec, None, tfn] } else { None });
+    let cflags = if (al_truthy(contracts) || (!cspec.is_none()) || (!tfn.is_none())) {
+        vec![contracts, cspec, None, tfn]
+    } else {
+        None
+    };
     let pfx = xa_rt_stream_prefix();
     xa_compile_stream_opts3(forms, pfx, shk, prof, pure, o2, cflags)
 }
@@ -3971,7 +4701,11 @@ pub fn xa_jit_compile(forms: Val, symalist: Val, jitvbase: Val) -> Val {
         let mforms = xa_prep_forms_with(uforms, xa_forms_use_std_p(vec![uforms]));
         let no_tc = xa_cli_no_typecheck_p();
         let mod0a = xa_cmod_new();
-        let mod0 = (if al_truthy(no_tc) { xa_cmod_upd(mod0a, _o2, vec![None, None, None, xa_cflags_with_no_tc(None, true)]) } else { mod0a });
+        let mod0 = if al_truthy(no_tc) {
+            xa_cmod_upd(mod0a, _o2, vec![None, None, None, xa_cflags_with_no_tc(None, true)])
+        } else {
+            mod0a
+        };
         let mod1 = xa_scan_top_loop_pre(mforms, mod0);
         let mod1s = xa_shake_mod(xa_check_unique_mod(xa_check_fn_caps_mod(xa_check_jit_export_uniq(mod1), None)), None);
         let mod1f = xa_infer_fixparams(mod1s);
@@ -4122,7 +4856,11 @@ pub fn xa_jit_compile_sandbox(forms0: Val, symalist: Val, jitvbase: Val, caps: V
         let _sbok = xa_sb_validate_ast(forms);
         let _nchk = xa_mod_chk_nested_modimp(forms);
         let mforms = (if al_truthy(xa_mod_has_forms_p(forms)) { xa_expand_modules(forms) } else { forms });
-        let _nomac = (if al_truthy(xa_umac_has_defmacro_p(mforms)) { panic!("{}", "defmacro is not supported inside xa-jit-sandbox; pre-expand macros first") } else { true });
+        let _nomac = if al_truthy(xa_umac_has_defmacro_p(mforms)) {
+            panic!("{}", "defmacro is not supported inside xa-jit-sandbox; pre-expand macros first")
+        } else {
+            true
+        };
         let expanded = xa_expand_macros_lim(mforms, 20000);
         let _dchk2 = xa_sbx_check_depth(expanded);
         let _nstd = xa_sb_check_no_std_redef(expanded);
@@ -4454,14 +5192,18 @@ pub fn xa_xao_fmt_uniq_exports(names: Val, utbl: Val, acc: Val) -> Val {
         acc
     } else {
         let fname = head(names);
-        let uhit = (if utbl.is_none() { None } else { {
-    let h1 = xa_sb_get(fname, utbl);
-    if h1.is_none() {
-        xa_sb_get(string_downcase(fname), utbl)
-    } else {
-        h1
-    }
-} });
+        let uhit = if utbl.is_none() {
+            None
+        } else {
+            {
+                let h1 = xa_sb_get(fname, utbl);
+                if h1.is_none() {
+                    xa_sb_get(string_downcase(fname), utbl)
+                } else {
+                    h1
+                }
+            }
+        };
         if (uhit.is_none() || tail(uhit).is_none()) {
             xa_xao_fmt_uniq_exports(tail(names), utbl, acc)
         } else {
@@ -4500,11 +5242,15 @@ pub fn xa_xao_collect_checked_uniq(ks: Val, globs: Val, acc: Val) -> Val {
         acc
     } else {
         let k = head(ks);
-        if ((k.len() >= 6) && ((&k[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == " ?xu ")) {
+        if ((k.len() >= 6) &&
+            ((&k[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == " ?xu ")) {
             let vhit = xa_sb_get(k, globs);
             let umask = (if vhit.is_none() { 0 } else { tail(vhit) });
             if (numberp(umask) && (umask > 0)) {
-                xa_xao_collect_checked_uniq(tail(ks), globs, cons(cons((&k[5..k.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), umask), acc))
+                xa_xao_collect_checked_uniq(tail(ks), globs, cons(
+                    cons((&k[5..k.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), umask),
+                    acc
+                ))
             } else {
                 xa_xao_collect_checked_uniq(tail(ks), globs, acc)
             }
@@ -4568,11 +5314,15 @@ pub fn xa_xao_collect_checked_caps(ks: Val, globs: Val, acc: Val) -> Val {
         acc
     } else {
         let k = head(ks);
-        if ((k.len() >= 6) && ((&k[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == " ?xc ")) {
+        if ((k.len() >= 6) &&
+            ((&k[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == " ?xc ")) {
             let vhit = xa_sb_get(k, globs);
             let cmask = (if vhit.is_none() { 0 } else { tail(vhit) });
             if (numberp(cmask) && (cmask > 0)) {
-                xa_xao_collect_checked_caps(tail(ks), globs, cons(cons((&k[5..k.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), cmask), acc))
+                xa_xao_collect_checked_caps(tail(ks), globs, cons(
+                    cons((&k[5..k.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), cmask),
+                    acc
+                ))
             } else {
                 xa_xao_collect_checked_caps(tail(ks), globs, acc)
             }
@@ -4672,7 +5422,11 @@ pub fn xa_xao_seed_externs(extlist: Val, mod_: Val) -> Val {
         } else {
             let rec = vec![0, ar, None, None];
             let nfuns = xa_sb_put(nm, rec, xa_cmod_xcmfuns(mod_));
-            let nglobs0 = (if ((ar > 0) && numberp(umask) && (umask > 0)) { xa_sb_put(concat(" ?xu ", nm), umask, xa_cmod_xcmglobs(mod_)) } else { xa_cmod_xcmglobs(mod_) });
+            let nglobs0 = if ((ar > 0) && numberp(umask) && (umask > 0)) {
+                xa_sb_put(concat(" ?xu ", nm), umask, xa_cmod_xcmglobs(mod_))
+            } else {
+                xa_cmod_xcmglobs(mod_)
+            };
             let nglobs = xa_sb_put(concat(" ?xc ", nm), cmask, nglobs0);
             let mod2 = xa_cmod_upd(mod_, _funs, nfuns, _globs, nglobs);
             xa_xao_seed_externs(tail(extlist), mod2)
@@ -4971,12 +5725,21 @@ pub fn xa_xao6_has_start_def(defs: Val) -> Val {
 /// Check whether an object ID has the `o*_` prefix used to distinguish module-private symbols in `XAO7`.
 pub fn xa_xao6_obj_has_local_pfx(obj_id: Val) -> Val {
     let n = obj_id.len();
-    ((n >= 3) && ((!(obj_id == "_runtime")) && ((al_at(obj_id, 0) == 111) && (al_at(obj_id, al_wrap((n - 1))) == 95))))
+    (
+        (n >= 3) &&
+        (
+            (!(obj_id == "_runtime")) &&
+            ((al_at(obj_id, 0) == 111) && (al_at(obj_id, al_wrap((n - 1))) == 95))
+        )
+    )
 }
 
 /// Check whether a symbol is internal to the current object (prefixed by `obj-id` or a text `xbody:` label).
 pub fn xa_xao6_is_private_sym(sym_2: Val, obj_id: Val, has_pfx: Val, is_text: Val) -> Val {
-    al_or((if al_truthy(has_pfx) { string_eq_at(sym_2, 0, obj_id) } else { None }), || (if al_truthy(is_text) { string_eq_at(sym_2, 0, "xbody:") } else { None }))
+    al_or(
+        (if al_truthy(has_pfx) { string_eq_at(sym_2, 0, obj_id) } else { None }),
+        || (if al_truthy(is_text) { string_eq_at(sym_2, 0, "xbody:") } else { None })
+    )
 }
 
 /// Split section definitions into binary public entries and an internal local-offset map (`bit31 | sec<<29 | off`) for `XAO7`.
@@ -4987,7 +5750,10 @@ pub fn xa_xao6_split_defs_loop(defs: Val, obj_id: Val, has_pfx: Val, sec: Val, s
         let d = head(defs);
         let sym_2 = head(d);
         let off = tail(d);
-        if ((off < 0) || (off > sec_len) || (off >= 536870912) || (((sec == 1) || (sec == 2)) && (sec_len == 0))) {
+        if ((off < 0) ||
+            (off > sec_len) ||
+            (off >= 536870912) ||
+            (((sec == 1) || (sec == 2)) && (sec_len == 0))) {
             panic!("{}", concat("Object ", concat(obj_id, concat(": def ", concat(sym_2, concat(" offset ", concat(off.to_string(), " out of range")))))));
         } else if al_truthy(xa_xao6_is_private_sym(sym_2, obj_id, has_pfx, (sec == 0))) {
             let code = (2147483648 | (al_wrap((sec << 29)) | off));
@@ -5001,7 +5767,12 @@ pub fn xa_xao6_split_defs_loop(defs: Val, obj_id: Val, has_pfx: Val, sec: Val, s
 /// Split `.cdata` definitions into private locals, separate `xclo:` closure exports, and ordinary global data defs.
 pub fn xa_xao6_split_cdata_defs_loop(defs: Val, obj_id: Val, has_pfx: Val, clen: Val, loc_map: Val, xclo_map: Val, gacc: Val, xacc: Val) -> Val {
     if defs.is_none() {
-        vec![(if gacc.is_none() { "" } else { bytes_concat(reverse(gacc)) }), (if xacc.is_none() { "" } else { bytes_concat(reverse(xacc)) }), loc_map, xclo_map]
+        vec![
+            (if gacc.is_none() { "" } else { bytes_concat(reverse(gacc)) }),
+            (if xacc.is_none() { "" } else { bytes_concat(reverse(xacc)) }),
+            loc_map,
+            xclo_map
+        ]
     } else {
         let d = head(defs);
         let sym_2 = head(d);
@@ -5147,7 +5918,11 @@ pub fn xa_xao6_pack_exports_loop(names: Val, mod_: Val, loc_map: Val, xclo_map: 
         let cstr = xa_obj_sym("xen_", fid, mod_);
         let a0 = cons(fn_, cons(bytes_u32(fn_.len()), acc));
         let xoff = xclo_map.get(clo);
-        let a1 = (if al_truthy(xoff) { cons(bytes_u32(xoff), a0) } else { cons(clo, cons(bytes_u32(clo.len()), cons(bytes_u32(4294967295), a0))) });
+        let a1 = if al_truthy(xoff) {
+            cons(bytes_u32(xoff), a0)
+        } else {
+            cons(clo, cons(bytes_u32(clo.len()), cons(bytes_u32(4294967295), a0)))
+        };
         let lv = loc_map.get(cstr);
         if (al_truthy(lv) && (((lv >> 29) & 3) == 3)) {
             let coff = (lv & 536870911);
@@ -5188,14 +5963,18 @@ pub fn xa_xao6_collect_uexp(names: Val, utbl: Val, acc: Val) -> Val {
         acc
     } else {
         let fname = head(names);
-        let uhit = (if utbl.is_none() { None } else { {
-    let h1 = xa_sb_get(fname, utbl);
-    if h1.is_none() {
-        xa_sb_get(string_downcase(fname), utbl)
-    } else {
-        h1
-    }
-} });
+        let uhit = if utbl.is_none() {
+            None
+        } else {
+            {
+                let h1 = xa_sb_get(fname, utbl);
+                if h1.is_none() {
+                    xa_sb_get(string_downcase(fname), utbl)
+                } else {
+                    h1
+                }
+            }
+        };
         if (uhit.is_none() || tail(uhit).is_none()) {
             xa_xao6_collect_uexp(tail(names), utbl, acc)
         } else {
@@ -5336,7 +6115,19 @@ pub fn xa_xao7_format(objid: Val, initsym: Val, is_rt: Val, tres: Val, gres: Val
     let cb = nth(1, cres);
     let cdefs = nth(2, cres);
     let crels = nth(3, cres);
-    let rt = (if al_truthy(is_rt) { is_rt } else { (if (objid == "_runtime") { true } else { (if (objid == "rt") { true } else { (if (objid == "runtime") { true } else { xa_xao6_has_start_def(tdefs) }) }) }) });
+    let rt = if al_truthy(is_rt) {
+        is_rt
+    } else {
+        if (objid == "_runtime") {
+            true
+        } else {
+            if (objid == "rt") {
+                true
+            } else {
+                (if (objid == "runtime") { true } else { xa_xao6_has_start_def(tdefs) })
+            }
+        }
+    };
     let has_pfx = (if (!al_truthy(rt)) { xa_xao6_obj_has_local_pfx(objid) } else { None });
     let td_pr = xa_xao6_split_defs_loop(tdefs, objid, has_pfx, 0, tb.len(), HashMap::new(), None);
     let gd_pr = xa_xao6_split_defs_loop(gdefs, objid, has_pfx, 1, gb.len(), tail(td_pr), None);
@@ -5347,11 +6138,19 @@ pub fn xa_xao7_format(objid: Val, initsym: Val, is_rt: Val, tres: Val, gres: Val
     let trels = (if al_truthy(is_a64) { xa_xao6_pack_a64_trels(trels0, None) } else { trels0 });
     let ir1 = xa_xao6_intern_rels_loop(trels, lm4, HashMap::new(), None, 0, None);
     let ir2 = xa_xao6_intern_rels_loop(crels, lm4, nth(1, ir1), nth(2, ir1), nth(3, ir1), None);
-    let tr_bin = (if al_truthy(is_a64) { xa_xao6_pack_rel_pairs_a64(nth(0, ir1)) } else { xa_xao6_pack_rel_pairs(nth(0, ir1)) });
+    let tr_bin = if al_truthy(is_a64) {
+        xa_xao6_pack_rel_pairs_a64(nth(0, ir1))
+    } else {
+        xa_xao6_pack_rel_pairs(nth(0, ir1))
+    };
     let cr_bin = xa_xao6_pack_rel_pairs(nth(0, ir2));
     let srev2 = nth(2, ir2);
     let rs_bin = (if srev2.is_none() { "" } else { xa_xao6_pack_syms_loop(reverse(srev2), None) });
-    let ex_bin = (if expnames.is_none() { "" } else { xa_xao6_pack_exports_loop(expnames, mod_, lm4, xclo_map, None) });
+    let ex_bin = if expnames.is_none() {
+        ""
+    } else {
+        xa_xao6_pack_exports_loop(expnames, mod_, lm4, xclo_map, None)
+    };
     let cmap = xa_xao7_build_cdata_map(cdefs, HashMap::new());
     let bt_acc0 = xa_xao7_pack_btbl_funs(xa_cmod_xcmfunord(mod_), mod_, cmap, cb.len(), None);
     let bt_acc1 = xa_xao7_pack_btbl_lams(xa_cmod_xcmdata(mod_), mod_, cmap, cb.len(), bt_acc0);
@@ -5371,7 +6170,53 @@ pub fn xa_xao7_format(objid: Val, initsym: Val, is_rt: Val, tres: Val, gres: Val
     let pure_ind = xa_xao6_glob_flag_p(mod_, " ?xi ");
     let init_s = (if al_truthy(initsym) { initsym } else { "" });
     let flags = ((if al_truthy(rt) { 1 } else { 0 }) | ((if al_truthy(initsym) { 2 } else { 0 }) | ((if al_truthy(eff_esc) { 4 } else { 0 }) | ((if al_truthy(pure_ind) { 8 } else { 0 }) | (if al_truthy(is_a64) { 16 } else { 0 })))));
-    bytes_concat(vec!["XAO7", bytes_u32(flags), bytes_u32(objid.len()), bytes_u32(init_s.len()), bytes_u32(tb.len()), bytes_u32(gb.len()), bytes_u32(mb.len()), bytes_u32(cb.len()), bytes_u32(td_bin.len()), bytes_u32(gd_bin.len()), bytes_u32(md_bin.len()), bytes_u32(cd_bin.len()), bytes_u32(tr_bin.len()), bytes_u32(cr_bin.len()), bytes_u32(rs_bin.len()), bytes_u32(ex_bin.len()), bytes_u32(xc_bin.len()), bytes_u32(ue_bin.len()), bytes_u32(uc_bin.len()), bytes_u32(ce_bin.len()), bytes_u32(cc_bin.len()), bytes_u32(bt_bin.len()), bytes_u32(ute_u32), objid, init_s, tb, gb, mb, cb, td_bin, gd_bin, md_bin, cd_bin, tr_bin, cr_bin, rs_bin, ex_bin, xc_bin, ue_bin, uc_bin, ce_bin, cc_bin, bt_bin])
+    bytes_concat(
+        vec![
+            "XAO7",
+            bytes_u32(flags),
+            bytes_u32(objid.len()),
+            bytes_u32(init_s.len()),
+            bytes_u32(tb.len()),
+            bytes_u32(gb.len()),
+            bytes_u32(mb.len()),
+            bytes_u32(cb.len()),
+            bytes_u32(td_bin.len()),
+            bytes_u32(gd_bin.len()),
+            bytes_u32(md_bin.len()),
+            bytes_u32(cd_bin.len()),
+            bytes_u32(tr_bin.len()),
+            bytes_u32(cr_bin.len()),
+            bytes_u32(rs_bin.len()),
+            bytes_u32(ex_bin.len()),
+            bytes_u32(xc_bin.len()),
+            bytes_u32(ue_bin.len()),
+            bytes_u32(uc_bin.len()),
+            bytes_u32(ce_bin.len()),
+            bytes_u32(cc_bin.len()),
+            bytes_u32(bt_bin.len()),
+            bytes_u32(ute_u32),
+            objid,
+            init_s,
+            tb,
+            gb,
+            mb,
+            cb,
+            td_bin,
+            gd_bin,
+            md_bin,
+            cd_bin,
+            tr_bin,
+            cr_bin,
+            rs_bin,
+            ex_bin,
+            xc_bin,
+            ue_bin,
+            uc_bin,
+            ce_bin,
+            cc_bin,
+            bt_bin
+        ]
+    )
 }
 
 /// Compile one x86-64 incremental module with externs and cross-module interface items into either `XAO1` text or `XAO7` binary.
@@ -5382,16 +6227,28 @@ pub fn xa_compile_xao_core_fmt(forms0: Val, objid: Val, extalist: Val, forcehook
     let _pchk = xa_check_pure_syntax(mforms);
     let no_tc = xa_cli_no_typecheck_p();
     let mod0a = xa_cmod_new();
-    let mod0b = (if al_truthy(no_tc) { xa_cmod_upd(mod0a, _o2, vec![None, None, None, xa_cflags_with_no_tc(None, true)]) } else { mod0a });
+    let mod0b = if al_truthy(no_tc) {
+        xa_cmod_upd(mod0a, _o2, vec![None, None, None, xa_cflags_with_no_tc(None, true)])
+    } else {
+        mod0a
+    };
     let mod0 = xa_cmod_upd(mod0b, _objpfx, objid);
     let mod0e = xa_xao_seed_externs(extalist, mod0);
     let ifm = xa_xif_pick_item_metas(ifitems, None);
     let mod0m = xa_xif_pre_mark_gen(ifitems, ifm, xa_scan_pre_metas(ifm, mod0e));
     let mod1a = xa_xif_apply_sigs_with(ifitems, xa_ta_own_metas(mforms, ifm), xa_scan_top_loop_if(mforms, mod0m, ifm));
-    let mod1 = (if (!(xa_sb_get("xa-std-proper-list-p", xa_cmod_xcmfuns(mod1a))).is_none()) { mod1a } else { xa_xao_seed_externs(vec![cons("xa-std-proper-list-p", 1)], mod1a) });
+    let mod1 = if (!(xa_sb_get("xa-std-proper-list-p", xa_cmod_xcmfuns(mod1a))).is_none()) {
+        mod1a
+    } else {
+        xa_xao_seed_externs(vec![cons("xa-std-proper-list-p", 1)], mod1a)
+    };
     let mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(mod1, None));
     let mod1s0 = xa_shake_mod(mod1u, None);
-    let mod1s = (if al_eq(xa_cmod_xcmfunord(mod1s0), xa_cmod_xcmfunord(mod1u)) { mod1s0 } else { xa_check_fn_caps_mod(mod1s0, None) });
+    let mod1s = if al_eq(xa_cmod_xcmfunord(mod1s0), xa_cmod_xcmfunord(mod1u)) {
+        mod1s0
+    } else {
+        xa_check_fn_caps_mod(mod1s0, None)
+    };
     let mod1f = xa_infer_fixparams(mod1s);
     let mod1ty = xa_infer_types_mod(mod1f);
     let inltbl = xa_build_inline_tbl_mod(mod1ty, None);
@@ -5411,15 +6268,27 @@ pub fn xa_compile_xao_core_fmt(forms0: Val, objid: Val, extalist: Val, forcehook
     let g2 = xa_emit_data_bigslots(reverse(xa_cmod_xcmbigord(mod5)), mod5, None);
     let g3 = xa_emit_data_quoslots(reverse(xa_cmod_xcmquos(mod5)), mod5, g2);
     let g4 = xa_emit_data_symslots(reverse(xa_cmod_xcmsymord(mod5)), mod5, g3);
-    let gres = (if al_truthy(xao7_p) { xa_xao_enc_data_bin(reverse(g4)) } else { xa_xao_enc_data(reverse(g4)) });
+    let gres = if al_truthy(xao7_p) {
+        xa_xao_enc_data_bin(reverse(g4))
+    } else {
+        xa_xao_enc_data(reverse(g4))
+    };
     let m1 = xa_emit_data_globs(reverse(xa_cmod_xcmglobord(mod5)), mod5, None);
-    let mres = (if al_truthy(xao7_p) { xa_xao_enc_data_bin(reverse(m1)) } else { xa_xao_enc_data(reverse(m1)) });
+    let mres = if al_truthy(xao7_p) {
+        xa_xao_enc_data_bin(reverse(m1))
+    } else {
+        xa_xao_enc_data(reverse(m1))
+    };
     let c1 = xa_emit_data_symstrs(reverse(xa_cmod_xcmsymord(mod5)), mod5, None);
     let c2 = xa_emit_data_bigstrs(reverse(xa_cmod_xcmbigord(mod5)), mod5, c1);
     let c3 = xa_emit_data_strs(reverse(xa_cmod_xcmstrord(mod5)), mod5, c2);
     let c4 = xa_rev_prepend(reverse(xa_cmod_xcmdata(mod5)), c3);
     let c5 = xa_emit_data_fnclos(xa_cmod_xcmfunord(mod5), mod5, c4);
-    let cres = (if al_truthy(xao7_p) { xa_xao_enc_data_bin(reverse(c5)) } else { xa_xao_enc_data(reverse(c5)) });
+    let cres = if al_truthy(xao7_p) {
+        xa_xao_enc_data_bin(reverse(c5))
+    } else {
+        xa_xao_enc_data(reverse(c5))
+    };
     let expnames = xa_export_names_for(mod5);
     if al_truthy(xao7_p) {
         xa_xao7_format(objid, initlbl, None, tres, gres, mres, cres, expnames, mod5, None, user_text_end)
@@ -5450,9 +6319,17 @@ pub fn xa_xao_has_xa_def_p(forms: Val) -> Val {
         None
     } else {
         let f = head(forms);
-        let nm = (if (pairp(f) && symbolp(head(f)) && pairp(tail(f)) && al_truthy(xa_prep_def_head_p(string_downcase(head(f).to_string())))) { xa_def_hdr_name(nth(1, f)) } else { None });
+        let nm = if (pairp(f) &&
+                symbolp(head(f)) &&
+                pairp(tail(f)) &&
+                al_truthy(xa_prep_def_head_p(string_downcase(head(f).to_string())))) {
+            xa_def_hdr_name(nth(1, f))
+        } else {
+            None
+        };
         let ns = (if nm.is_none() { "" } else { string_downcase(nm.to_string()) });
-        if ((ns.len() >= 3) && ((&ns[0..3] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-")) {
+        if ((ns.len() >= 3) &&
+            ((&ns[0..3] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-")) {
             true
         } else {
             xa_xao_has_xa_def_p(tail(forms))
@@ -5521,9 +6398,9 @@ pub fn xa_xao_chk_extalist(xs: Val) -> Val {
             let v = tail(e);
             let kok = ((symbolp(k) && (!k.is_none())) || stringp(k));
             let vok = (if numberp(v) { true } else { (if (pairp(v) && numberp(head(v))) { {
-    let r = tail(v);
-    (numberp(r) || (pairp(r) && (numberp(head(r)) && numberp(tail(r)))))
-} } else { None }) });
+                let r = tail(v);
+                (numberp(r) || (pairp(r) && (numberp(head(r)) && numberp(tail(r)))))
+            } } else { None }) });
             if (al_truthy(kok) && al_truthy(vok)) {
                 xa_xao_chk_extalist(tail(xs))
             } else {
@@ -5542,28 +6419,72 @@ pub fn xa_xao_chk_ifitems(xs: Val) -> Val {
     } else {
         let it = head(xs);
         if al_truthy(xa_xif_item_kind_p(it, "xif-meta")) {
-            if (pairp(tail(it)) && tail(tail(it)).is_none() && al_truthy({
-    let m = nth(1, it);
-    (if pairp(m) { (if symbolp(head(m)) { {
-    let mh = string_downcase(head(m).to_string());
-    (if (mh == "__xa_struct_meta") { true } else { (if (mh == "__xa_data_meta") { true } else { (if (mh == "__xa_type_meta") { xa_ta_valid_meta_p(m) } else { None }) }) })
-} } else { None }) } else { None })
-})) {
+            if (pairp(tail(it)) &&
+                tail(tail(it)).is_none() &&
+                al_truthy({
+                    let m = nth(1, it);
+                    if pairp(m) {
+                        if symbolp(head(m)) {
+                            {
+                                let mh = string_downcase(head(m).to_string());
+                                if (mh == "__xa_struct_meta") {
+                                    true
+                                } else {
+                                    if (mh == "__xa_data_meta") {
+                                        true
+                                    } else {
+                                        (if (mh == "__xa_type_meta") { xa_ta_valid_meta_p(m) } else { None })
+                                    }
+                                }
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                })) {
                 xa_xao_chk_ifitems(tail(xs))
             } else {
                 panic!("{}", "Malformed XAO interface meta item");
             }
         } else if al_truthy(xa_xif_item_kind_p(it, "xif-sig")) {
-            if (pairp(tail(it)) && pairp(tail(tail(it))) && pairp(tail(tail(tail(it)))) && tail(tail(tail(tail(it)))).is_none() && stringp(nth(1, it)) && numberp(nth(2, it)) && al_truthy({
-    let st = nth(3, it);
-    (if pairp(st) { (if symbolp(head(st)) { (if al_truthy({
-    let sh = string_downcase(head(st).to_string());
-    ((sh == "def") || (sh == "defun"))
-}) { (if pairp(tail(st)) { (if pairp(tail(tail(st))) { {
-    let hdn = xa_def_hdr_name(nth(1, st));
-    (symbolp(hdn) && (string_downcase(hdn.to_string()) == string_downcase(nth(1, it))))
-} } else { None }) } else { None }) } else { None }) } else { None }) } else { None })
-})) {
+            if (pairp(tail(it)) &&
+                pairp(tail(tail(it))) &&
+                pairp(tail(tail(tail(it)))) &&
+                tail(tail(tail(tail(it)))).is_none() &&
+                stringp(nth(1, it)) &&
+                numberp(nth(2, it)) &&
+                al_truthy({
+                    let st = nth(3, it);
+                    if pairp(st) {
+                        if symbolp(head(st)) {
+                            if al_truthy({
+                                    let sh = string_downcase(head(st).to_string());
+                                    ((sh == "def") || (sh == "defun"))
+                                }) {
+                                if pairp(tail(st)) {
+                                    if pairp(tail(tail(st))) {
+                                        {
+                                            let hdn = xa_def_hdr_name(nth(1, st));
+                                            (symbolp(hdn) && (string_downcase(hdn.to_string()) == string_downcase(nth(1, it))))
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                })) {
                 xa_xao_chk_ifitems(tail(xs))
             } else {
                 panic!("{}", "Malformed XAO interface sig item");
@@ -5670,7 +6591,11 @@ pub fn xa_xao_a64_mv_ret_map(items: Val, acc: Val) -> Val {
             let sig = xa_split_defun_sig(tail(tail(tail(stub))));
             let rawret = (if al_truthy(head(sig)) { nth(1, sig) } else { None });
             let rc = (if al_truthy(head(sig)) { xa_air_l_ret_count_from_type(rawret) } else { 1 });
-            let sname = (if (pairp(tail(stub)) && symbolp(nth(1, stub))) { string_downcase((nth(1, stub)).to_string()) } else { nm });
+            let sname = if (pairp(tail(stub)) && symbolp(nth(1, stub))) {
+                string_downcase((nth(1, stub)).to_string())
+            } else {
+                nm
+            };
             let acc1 = (if (!(rc == 1)) { xa_sb_put(nm, rc, acc) } else { acc });
             let acc2 = (if ((!(rc == 1)) && (!(sname == nm))) { xa_sb_put(sname, rc, acc1) } else { acc1 });
             xa_xao_a64_mv_ret_map(tail(items), acc2)
@@ -5737,7 +6662,18 @@ pub fn xa_xao_opt_hooks_a64(local_set: Val, force_2: Val) -> Val {
     if (!(al_truthy(force_2) || (!(xa_sb_get("xa-std-parse-lisp", local_set)).is_none()))) {
         None
     } else {
-        vec![vec![sym("lbl"), "xfn___xa_parse_lisp"], vec![sym("b"), "xfn:xa-std-parse-lisp"], vec![sym("lbl"), "xfn___xa_format_sexp"], vec![sym("b"), "xfn:xa-std-format-sexp"], vec![sym("lbl"), "xfn___xa_format_program"], vec![sym("b"), "xfn:xa-std-format-program"], vec![sym("lbl"), "xfn___xa_sort_keys"], vec![sym("b"), "xfn:xa-std-sort-keys"], vec![sym("lbl"), "xfn___xa_f64_parse"], vec![sym("b"), "xfn:xa-std-f64-parse"]]
+        vec![
+            vec![sym("lbl"), "xfn___xa_parse_lisp"],
+            vec![sym("b"), "xfn:xa-std-parse-lisp"],
+            vec![sym("lbl"), "xfn___xa_format_sexp"],
+            vec![sym("b"), "xfn:xa-std-format-sexp"],
+            vec![sym("lbl"), "xfn___xa_format_program"],
+            vec![sym("b"), "xfn:xa-std-format-program"],
+            vec![sym("lbl"), "xfn___xa_sort_keys"],
+            vec![sym("b"), "xfn:xa-std-sort-keys"],
+            vec![sym("lbl"), "xfn___xa_f64_parse"],
+            vec![sym("b"), "xfn:xa-std-f64-parse"]
+        ]
     }
 }
 
@@ -5749,20 +6685,36 @@ pub fn xa_compile_xao_a64_core_fmt(forms0: Val, objid: Val, extalist: Val, force
     let _pchk = xa_check_pure_syntax(mforms);
     let no_tc = xa_cli_no_typecheck_p();
     let mod0a = xa_cmod_new();
-    let mod0b = (if al_truthy(no_tc) { xa_cmod_upd(mod0a, _o2, vec![None, None, None, xa_cflags_with_no_tc(None, true)]) } else { mod0a });
+    let mod0b = if al_truthy(no_tc) {
+        xa_cmod_upd(mod0a, _o2, vec![None, None, None, xa_cflags_with_no_tc(None, true)])
+    } else {
+        mod0a
+    };
     let mod0 = xa_cmod_upd(mod0b, _objpfx, objid);
     let mod0e = xa_xao_seed_externs(extalist, mod0);
     let ifm = xa_xif_pick_item_metas(ifitems, None);
     let mod0m = xa_xif_pre_mark_gen(ifitems, ifm, xa_scan_pre_metas(ifm, mod0e));
     let mod1a = xa_xif_apply_sigs_with(ifitems, xa_ta_own_metas(mforms, ifm), xa_scan_top_loop_if(mforms, mod0m, ifm));
-    let mod1 = (if (!(xa_sb_get("xa-std-proper-list-p", xa_cmod_xcmfuns(mod1a))).is_none()) { mod1a } else { xa_xao_seed_externs(vec![cons("xa-std-proper-list-p", 1)], mod1a) });
+    let mod1 = if (!(xa_sb_get("xa-std-proper-list-p", xa_cmod_xcmfuns(mod1a))).is_none()) {
+        mod1a
+    } else {
+        xa_xao_seed_externs(vec![cons("xa-std-proper-list-p", 1)], mod1a)
+    };
     let mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(mod1, None));
     let mod1s0 = xa_shake_mod(mod1u, None);
-    let mod1s = (if al_eq(xa_cmod_xcmfunord(mod1s0), xa_cmod_xcmfunord(mod1u)) { mod1s0 } else { xa_check_fn_caps_mod(mod1s0, None) });
+    let mod1s = if al_eq(xa_cmod_xcmfunord(mod1s0), xa_cmod_xcmfunord(mod1u)) {
+        mod1s0
+    } else {
+        xa_check_fn_caps_mod(mod1s0, None)
+    };
     let mod1f = xa_infer_fixparams(mod1s);
     let mod1ty = xa_infer_types_mod(mod1f);
     let local_set = xa_build_name_set(xa_cmod_xcmfunord(mod1ty), None);
-    let extalist1 = (if (!(xa_sb_get("xa-std-proper-list-p", local_set)).is_none()) { extalist } else { cons(cons("xa-std-proper-list-p", 1), extalist) });
+    let extalist1 = if (!(xa_sb_get("xa-std-proper-list-p", local_set)).is_none()) {
+        extalist
+    } else {
+        cons(cons("xa-std-proper-list-p", 1), extalist)
+    };
     let mv_ret_map = xa_xao_a64_mv_ret_map(ifitems, HashMap::new());
     let ext_sigs = xa_xao_a64_ext_sigs_loop(extalist1, local_set, mv_ret_map, HashMap::new());
     let fn_lbl_map_ext = xa_xao_a64_ext_lbls_loop(extalist1, local_set, HashMap::new());
@@ -5784,7 +6736,11 @@ pub fn xa_compile_xao_a64_core_fmt(forms0: Val, objid: Val, extalist: Val, force
     let u_pl = (if al_truthy(xa_air_err_p(u_res)) { panic!("{}", tail(u_res)) } else { tail(u_res) });
     let u_irs = nth(0, u_pl);
     let cmod0c1 = xa_be_a64_cmod_reset_code(nth(1, u_pl));
-    let t_res = (if tail(f_sp).is_none() { xa_air_ok(vec![None, cmod0c1]) } else { xa_be_a64_compile_mod_loop_opts(tail(f_sp), fn_lbl_map, data_map, cmod0c1, None, None, None) });
+    let t_res = if tail(f_sp).is_none() {
+        xa_air_ok(vec![None, cmod0c1])
+    } else {
+        xa_be_a64_compile_mod_loop_opts(tail(f_sp), fn_lbl_map, data_map, cmod0c1, None, None, None)
+    };
     let t_pl = (if al_truthy(xa_air_err_p(t_res)) { panic!("{}", tail(t_res)) } else { tail(t_res) });
     let t_irs = nth(0, t_pl);
     let cmod0c = xa_be_a64_cmod_reset_code(nth(1, t_pl));
@@ -5794,8 +6750,20 @@ pub fn xa_compile_xao_a64_core_fmt(forms0: Val, objid: Val, extalist: Val, force
     let mod5 = head(ipr);
     let init_ir = tail(ipr);
     let bt_end_lbl = concat(objid, "xbt_end");
-    let code_forms = reverse(xa_rev_prepend(init_ir, xa_rev_prepend(hook_ir, xa_be_a64_flatten_irs(t_irs, cons(vec![sym("lbl"), bt_end_lbl], xa_be_a64_flatten_irs(u_irs, None))))));
-    let tres0 = (if al_truthy(xao7_p) { xa_be_a64_enc_text_xao_bin(code_forms) } else { xa_be_a64_enc_text_xao(code_forms) });
+    let code_forms = reverse(
+        xa_rev_prepend(
+            init_ir,
+            xa_rev_prepend(
+                hook_ir,
+                xa_be_a64_flatten_irs(t_irs, cons(vec![sym("lbl"), bt_end_lbl], xa_be_a64_flatten_irs(u_irs, None)))
+            )
+        )
+    );
+    let tres0 = if al_truthy(xao7_p) {
+        xa_be_a64_enc_text_xao_bin(code_forms)
+    } else {
+        xa_be_a64_enc_text_xao(code_forms)
+    };
     let ute_pr = xa_xao_extract_user_text_end(nth(2, tres0), bt_end_lbl, None);
     let user_text_end = head(ute_pr);
     let tres = vec![nth(0, tres0), nth(1, tres0), tail(ute_pr), nth(3, tres0)];
@@ -5846,19 +6814,35 @@ pub fn xa_compile_rt_xao_a64_fmt(xao7_p: Val) -> Val {
     let cmod1 = xa_be_a64_cmod_reset_code(nth(1, rt_pl));
     let rt_code = reverse(xa_be_a64_flatten_irs(rt_irs, xa_rev_prepend(xa_be_a64_trampoline_ir(), None)));
     let bclo_refs = map_keys(xa_air_rt_bclo_table());
-    let extra_c = xa_be_a64_x86data_to_a64_loop(reverse(xa_rev_prepend(reverse(xa_cmod_xcmdata(cmod1)), xa_emit_data_strs(reverse(xa_cmod_xcmstrord(cmod1)), cmod1, None))), None);
+    let extra_c = xa_be_a64_x86data_to_a64_loop(
+        reverse(
+            xa_rev_prepend(
+                reverse(xa_cmod_xcmdata(cmod1)),
+                xa_emit_data_strs(reverse(xa_cmod_xcmstrord(cmod1)), cmod1, None)
+            )
+        ),
+        None
+    );
     let rt_data0 = xa_append_fast(xa_be_a64_rt_data_for_opts(bclo_refs, None), extra_c);
     let def_lbls = {
-    let __th_1 = xa_sb_put("xa_bss_base", true, HashMap::new());
-    let __th_2 = xa_be_a64_collect_lbls_into(rt_code, __th_1);
-    xa_be_a64_collect_lbls_into(rt_data0, __th_2)
-};
+        let __th_1 = xa_sb_put("xa_bss_base", true, HashMap::new());
+        let __th_2 = xa_be_a64_collect_lbls_into(rt_code, __th_1);
+        xa_be_a64_collect_lbls_into(rt_data0, __th_2)
+    };
     let jit_syms = xa_air_rt_filter_defined_syms(xa_air_rt_jit_syms_from(rt_fn_lbl_map), def_lbls, None);
     let rt_data = xa_append_fast(xa_be_a64_rt_data_for_opts(bclo_refs, jit_syms), extra_c);
-    let tres = (if al_truthy(xao7_p) { xa_be_a64_enc_text_xao_bin(rt_code) } else { xa_be_a64_enc_text_xao(rt_code) });
+    let tres = if al_truthy(xao7_p) {
+        xa_be_a64_enc_text_xao_bin(rt_code)
+    } else {
+        xa_be_a64_enc_text_xao(rt_code)
+    };
     let gres = vec![0, "", None, None];
     let mres = vec![0, "", None, None];
-    let cres = (if al_truthy(xao7_p) { xa_be_a64_enc_data_xao_bin(rt_data) } else { xa_be_a64_enc_data_xao(rt_data) });
+    let cres = if al_truthy(xao7_p) {
+        xa_be_a64_enc_data_xao_bin(rt_data)
+    } else {
+        xa_be_a64_enc_data_xao(rt_data)
+    };
     if al_truthy(xao7_p) {
         xa_xao7_format("_runtime", None, true, tres, gres, mres, cres, None, xa_cmod_new(), true, 0)
     } else {
@@ -5908,7 +6892,21 @@ pub fn xa_xao_opt_hooks_air_x64(local_set: Val, force_2: Val) -> Val {
     if (!(al_truthy(force_2) || (!(xa_sb_get("xa-std-parse-lisp", local_set)).is_none()))) {
         None
     } else {
-        reverse(xa_asm(None, label("xfn___xa_parse_lisp"), jmp("xfn:xa-std-parse-lisp"), label("xfn___xa_format_sexp"), jmp("xfn:xa-std-format-sexp"), label("xfn___xa_format_program"), jmp("xfn:xa-std-format-program"), label("xfn___xa_sort_keys"), jmp("xfn:xa-std-sort-keys"), label("xfn___xa_f64_parse"), jmp("xfn:xa-std-f64-parse")))
+        reverse(
+            xa_asm(
+                None,
+                label("xfn___xa_parse_lisp"),
+                jmp("xfn:xa-std-parse-lisp"),
+                label("xfn___xa_format_sexp"),
+                jmp("xfn:xa-std-format-sexp"),
+                label("xfn___xa_format_program"),
+                jmp("xfn:xa-std-format-program"),
+                label("xfn___xa_sort_keys"),
+                jmp("xfn:xa-std-sort-keys"),
+                label("xfn___xa_f64_parse"),
+                jmp("xfn:xa-std-f64-parse")
+            )
+        )
     }
 }
 
@@ -5954,7 +6952,11 @@ pub fn xa_air_xao_x64_init_ir_as(initlbl: Val, allowskip: Val, cmod: Val, top_fn
     let buf_4 = xa_init_bigs_buf(reverse(xa_cmod_xcmbigord(smod2)), objpfx, buf_3);
     let buf_5 = xa_air_xao_x64_quotes_buf(nth(2, pi), qenv, buf_4);
     let has_top = (if (!xa_cmod_xcmtops(smod2).is_none()) { true } else { xa_sb_has_p(top_fn, fn_lbl_map) });
-    let topcode = (if al_truthy(has_top) { xa_asm(None, call(xa_be_x64_fn_lbl(top_fn, fn_lbl_map))) } else { None });
+    let topcode = if al_truthy(has_top) {
+        xa_asm(None, call(xa_be_x64_fn_lbl(top_fn, fn_lbl_map)))
+    } else {
+        None
+    };
     let split_p = (if al_truthy(allowskip) { xa_cmod_sandbox_p(smod2).is_none() } else { None });
     let tpr = (if (!al_truthy(split_p)) { xa_emit_init_topcode(topcode, allowskip, smod2, buf_5) } else { (if topcode.is_none() { cons(buf_5, smod2) } else { xa_emit_init_topcode(topcode, true, smod2, xa_rt_pro_with(nslots, 0, xa_asm(xa_rt_epi_onto(buf_5), label(concat("xa_top_", objpfx))))) }) });
     let smod2b = tail(tpr);
@@ -5972,7 +6974,27 @@ pub fn xa_air_xao_x64_par_chunk(task: Val) -> Val {
     let cmod = nth(2, task);
     let fn_lbl_map = nth(3, task);
     let data_map = nth(4, task);
-    let m0 = xa_cmod_upd(cmod, _code, None, _cold, None, _id, base_id, _lams, None, _symord, None, _strord, None, _bigord, None, _quos, None, _data, None);
+    let m0 = xa_cmod_upd(
+        cmod,
+        _code,
+        None,
+        _cold,
+        None,
+        _id,
+        base_id,
+        _lams,
+        None,
+        _symord,
+        None,
+        _strord,
+        None,
+        _bigord,
+        None,
+        _quos,
+        None,
+        _data,
+        None
+    );
     xa_be_x64_compile_mod_loop_opts(chunk_funcs, fn_lbl_map, data_map, m0, None, None, None)
 }
 
@@ -5980,7 +7002,36 @@ pub fn xa_air_xao_x64_par_chunk(task: Val) -> Val {
 /// symbol/string/bignum/quote/data interns back into the master module; propagates the first worker error.
 pub fn xa_air_xao_x64_par_merge(res_vec: Val, idx: Val, nchunks: Val, cmod: Val, new_id: Val, irs_rev: Val, syms: Val, symord: Val, strs: Val, strord: Val, bigs: Val, bigord: Val, quos: Val, data: Val) -> Val {
     if (idx >= nchunks) {
-        xa_air_ok(vec![reverse(irs_rev), xa_cmod_upd(cmod, _code, None, _cold, None, _id, new_id, _syms, syms, _symord, symord, _strs, strs, _strord, strord, _bigs, bigs, _bigord, bigord, _quos, quos, _data, data)])
+        xa_air_ok(
+            vec![
+                reverse(irs_rev),
+                xa_cmod_upd(
+                    cmod,
+                    _code,
+                    None,
+                    _cold,
+                    None,
+                    _id,
+                    new_id,
+                    _syms,
+                    syms,
+                    _symord,
+                    symord,
+                    _strs,
+                    strs,
+                    _strord,
+                    strord,
+                    _bigs,
+                    bigs,
+                    _bigord,
+                    bigord,
+                    _quos,
+                    quos,
+                    _data,
+                    data
+                )
+            ]
+        )
     } else {
         let cr = al_at(res_vec, idx);
         if al_truthy(xa_air_err_p(cr)) {
@@ -6029,14 +7080,26 @@ pub fn xa_compile_xao_air_x64_core_fmt(forms0: Val, objid: Val, extalist: Val, f
     let ifm = xa_xif_pick_item_metas(ifitems, None);
     let mod0m = xa_xif_pre_mark_gen(ifitems, ifm, xa_scan_pre_metas(ifm, mod0e));
     let mod1a = xa_xif_apply_sigs_with(ifitems, xa_ta_own_metas(mforms, ifm), xa_scan_top_loop_if(mforms, mod0m, ifm));
-    let mod1 = (if (!(xa_sb_get("xa-std-proper-list-p", xa_cmod_xcmfuns(mod1a))).is_none()) { mod1a } else { xa_xao_seed_externs(vec![cons("xa-std-proper-list-p", 1)], mod1a) });
+    let mod1 = if (!(xa_sb_get("xa-std-proper-list-p", xa_cmod_xcmfuns(mod1a))).is_none()) {
+        mod1a
+    } else {
+        xa_xao_seed_externs(vec![cons("xa-std-proper-list-p", 1)], mod1a)
+    };
     let mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(mod1, None));
     let mod1s0 = xa_shake_mod(mod1u, None);
-    let mod1s = (if al_eq(xa_cmod_xcmfunord(mod1s0), xa_cmod_xcmfunord(mod1u)) { mod1s0 } else { xa_check_fn_caps_mod(mod1s0, None) });
+    let mod1s = if al_eq(xa_cmod_xcmfunord(mod1s0), xa_cmod_xcmfunord(mod1u)) {
+        mod1s0
+    } else {
+        xa_check_fn_caps_mod(mod1s0, None)
+    };
     let mod1f = xa_infer_fixparams(mod1s);
     let mod1ty = xa_infer_types_mod(mod1f);
     let local_set = xa_build_name_set(xa_cmod_xcmfunord(mod1ty), None);
-    let extalist1 = (if (!(xa_sb_get("xa-std-proper-list-p", local_set)).is_none()) { extalist } else { cons(cons("xa-std-proper-list-p", 1), extalist) });
+    let extalist1 = if (!(xa_sb_get("xa-std-proper-list-p", local_set)).is_none()) {
+        extalist
+    } else {
+        cons(cons("xa-std-proper-list-p", 1), extalist)
+    };
     let mv_ret_map = xa_xao_a64_mv_ret_map(ifitems, HashMap::new());
     let ext_sigs = xa_xao_a64_ext_sigs_loop(extalist1, local_set, mv_ret_map, HashMap::new());
     let fn_lbl_map_ext = xa_xao_a64_ext_lbls_loop(extalist1, local_set, HashMap::new());
@@ -6057,7 +7120,11 @@ pub fn xa_compile_xao_air_x64_core_fmt(forms0: Val, objid: Val, extalist: Val, f
     let u_pl = (if al_truthy(xa_air_err_p(u_res)) { panic!("{}", tail(u_res)) } else { tail(u_res) });
     let u_irs = nth(0, u_pl);
     let cmod0c1 = xa_cmod_upd(nth(1, u_pl), _code, None);
-    let t_res = (if tail(f_sp).is_none() { xa_air_ok(vec![None, cmod0c1]) } else { xa_air_xao_x64_compile_par(tail(f_sp), mod_data, fn_lbl_map, data_map, cmod0c1) });
+    let t_res = if tail(f_sp).is_none() {
+        xa_air_ok(vec![None, cmod0c1])
+    } else {
+        xa_air_xao_x64_compile_par(tail(f_sp), mod_data, fn_lbl_map, data_map, cmod0c1)
+    };
     let t_pl = (if al_truthy(xa_air_err_p(t_res)) { panic!("{}", tail(t_res)) } else { tail(t_res) });
     let t_irs = nth(0, t_pl);
     let cmod0c = xa_cmod_upd(nth(1, t_pl), _code, None);
@@ -6067,7 +7134,15 @@ pub fn xa_compile_xao_air_x64_core_fmt(forms0: Val, objid: Val, extalist: Val, f
     let mod5 = head(ipr);
     let init_ir = tail(ipr);
     let bt_end_lbl = concat(objid, "xbt_end");
-    let code_forms = reverse(xa_rev_prepend(init_ir, xa_rev_prepend(hook_ir, xa_air_xao_x64_flatten_irs(t_irs, mod5, xa_asm(xa_air_xao_x64_flatten_irs(u_irs, mod5, None), label(bt_end_lbl))))));
+    let code_forms = reverse(
+        xa_rev_prepend(
+            init_ir,
+            xa_rev_prepend(
+                hook_ir,
+                xa_air_xao_x64_flatten_irs(t_irs, mod5, xa_asm(xa_air_xao_x64_flatten_irs(u_irs, mod5, None), label(bt_end_lbl)))
+            )
+        )
+    );
     let tres0 = (if al_truthy(xao7_p) { xa_xao_enc_text_bin(code_forms) } else { xa_xao_enc_text(code_forms) });
     let ute_pr = xa_xao_extract_user_text_end(nth(2, tres0), bt_end_lbl, None);
     let user_text_end = head(ute_pr);
@@ -6075,15 +7150,27 @@ pub fn xa_compile_xao_air_x64_core_fmt(forms0: Val, objid: Val, extalist: Val, f
     let g2 = xa_emit_data_bigslots(reverse(xa_cmod_xcmbigord(mod5)), mod5, None);
     let g3 = xa_emit_data_quoslots(reverse(xa_cmod_xcmquos(mod5)), mod5, g2);
     let g4 = xa_emit_data_symslots(reverse(xa_cmod_xcmsymord(mod5)), mod5, g3);
-    let gres = (if al_truthy(xao7_p) { xa_xao_enc_data_bin(reverse(g4)) } else { xa_xao_enc_data(reverse(g4)) });
+    let gres = if al_truthy(xao7_p) {
+        xa_xao_enc_data_bin(reverse(g4))
+    } else {
+        xa_xao_enc_data(reverse(g4))
+    };
     let m1 = xa_emit_data_globs(reverse(xa_cmod_xcmglobord(mod5)), mod5, None);
-    let mres = (if al_truthy(xao7_p) { xa_xao_enc_data_bin(reverse(m1)) } else { xa_xao_enc_data(reverse(m1)) });
+    let mres = if al_truthy(xao7_p) {
+        xa_xao_enc_data_bin(reverse(m1))
+    } else {
+        xa_xao_enc_data(reverse(m1))
+    };
     let c1 = xa_emit_data_symstrs(reverse(xa_cmod_xcmsymord(mod5)), mod5, None);
     let c2 = xa_emit_data_bigstrs(reverse(xa_cmod_xcmbigord(mod5)), mod5, c1);
     let c3 = xa_emit_data_strs(reverse(xa_cmod_xcmstrord(mod5)), mod5, c2);
     let c4 = xa_rev_prepend(reverse(xa_cmod_xcmdata(mod5)), c3);
     let c5 = xa_emit_data_fnclos(xa_cmod_xcmfunord(mod5), mod5, c4);
-    let cres = (if al_truthy(xao7_p) { xa_xao_enc_data_bin(reverse(c5)) } else { xa_xao_enc_data(reverse(c5)) });
+    let cres = if al_truthy(xao7_p) {
+        xa_xao_enc_data_bin(reverse(c5))
+    } else {
+        xa_xao_enc_data(reverse(c5))
+    };
     let expnames = xa_export_names_for(mod5);
     if al_truthy(xao7_p) {
         xa_xao7_format(objid, initlbl, None, tres, gres, mres, cres, expnames, mod5, None, user_text_end)
@@ -6116,8 +7203,15 @@ pub fn xa_compile_rt_xao_air_x64_fmt(xao7_p: Val) -> Val {
     let rt_pl = (if al_truthy(xa_air_err_p(rt_res)) { panic!("{}", tail(rt_res)) } else { tail(rt_res) });
     let rt_irs = nth(0, rt_pl);
     let cmod1 = xa_cmod_upd(nth(1, rt_pl), _code, None);
-    let need_init = ((!xa_cmod_xcmquos(cmod1).is_none()) || ((!xa_cmod_xcmsymord(cmod1).is_none()) || (!xa_cmod_xcmbigord(cmod1).is_none())));
-    let ipr = (if al_truthy(need_init) { xa_air_xao_x64_init_ir_as("xa_init__rt_", None, cmod1, "", HashMap::new()) } else { cons(cmod1, None) });
+    let need_init = (
+        (!xa_cmod_xcmquos(cmod1).is_none()) ||
+        ((!xa_cmod_xcmsymord(cmod1).is_none()) || (!xa_cmod_xcmbigord(cmod1).is_none()))
+    );
+    let ipr = if al_truthy(need_init) {
+        xa_air_xao_x64_init_ir_as("xa_init__rt_", None, cmod1, "", HashMap::new())
+    } else {
+        cons(cmod1, None)
+    };
     let cmod2 = head(ipr);
     let init_ir = tail(ipr);
     let tramp_code = xa_append_fast(xa_air_m4b_trampoline_ir(), xa_air_m4b_jit_compat_ir());
@@ -6235,12 +7329,19 @@ pub fn xa_xif_params_typed_p(ps: Val) -> Val {
 
 /// Syntactically strip a `(Type (pred ...))` return refinement without validating unknown sibling type names.
 pub fn xa_xif_strip_ret_ref(rawret: Val, fntpset: Val) -> Val {
-    if (pairp(rawret) && al_truthy(xa_proper_list_p(rawret)) && pairp(tail(rawret)) && tail(tail(rawret)).is_none() && pairp(nth(1, rawret))) {
+    if (pairp(rawret) &&
+        al_truthy(xa_proper_list_p(rawret)) &&
+        pairp(tail(rawret)) &&
+        tail(tail(rawret)).is_none() &&
+        pairp(nth(1, rawret))) {
         let t0 = head(rawret);
         let p0 = nth(1, rawret);
         let res_is_tp = ((!fntpset.is_none()) && (!(xa_sb_has_p("result", fntpset)).is_none()));
         let ment_res = (if res_is_tp.is_none() { xa_ret_mentions_result_p(p0) } else { None });
-        if (symbolp(t0) && ((string_downcase(t0.to_string()) == "values") || (string_downcase(t0.to_string()) == "fn") || (string_downcase(t0.to_string()) == "struct"))) {
+        if (symbolp(t0) &&
+            ((string_downcase(t0.to_string()) == "values") ||
+                (string_downcase(t0.to_string()) == "fn") ||
+                (string_downcase(t0.to_string()) == "struct"))) {
             rawret
         } else if (al_truthy(ment_res) || al_truthy(xa_ret_pred_head_p(p0))) {
             t0
@@ -6296,10 +7397,23 @@ pub fn xa_xif_sig_line(f: Val, stypes: Val, isgen: Val) -> Val {
     let sig = xa_split_defun_sig(tail(tail(tail(f))));
     let hasret = head(sig);
     let rawret = (if al_truthy(hasret) { xa_xif_strip_ret_ref(nth(1, sig), fntpset) } else { None });
-    if (al_truthy(isgen) || al_truthy(isgenfn) || al_truthy(hasret) || al_truthy(xa_xif_params_typed_p(params))) {
+    if (al_truthy(isgen) ||
+        al_truthy(isgenfn) ||
+        al_truthy(hasret) ||
+        al_truthy(xa_xif_params_typed_p(params))) {
         let sp = xa_xif_strip_params(params, None);
-        let stub = (if al_truthy(hasret) { vec![sym("def"), hdr, sp, sym("->"), rawret, None] } else { vec![sym("def"), hdr, sp, None] });
-        xa_cat5("S ", xa_xao_esc(fname), " ", xa_list_len(params).to_string(), concat(" ", xa_xif_esc_line(xa_std_format_sexp(stub)), "\n"))
+        let stub = if al_truthy(hasret) {
+            vec![sym("def"), hdr, sp, sym("->"), rawret, None]
+        } else {
+            vec![sym("def"), hdr, sp, None]
+        };
+        xa_cat5(
+            "S ",
+            xa_xao_esc(fname),
+            " ",
+            xa_list_len(params).to_string(),
+            concat(" ", xa_xif_esc_line(xa_std_format_sexp(stub)), "\n")
+        )
     } else {
         None
     }
@@ -6363,7 +7477,10 @@ pub fn xa_xif_mod_triggers(forms: Val, seen: Val, acc: Val) -> Val {
         cons(seen, acc)
     } else {
         let f = head(forms);
-        if (pairp(f) && symbolp(head(f)) && (string_downcase(head(f).to_string()) == "module") && pairp(tail(f))) {
+        if (pairp(f) &&
+            symbolp(head(f)) &&
+            (string_downcase(head(f).to_string()) == "module") &&
+            pairp(tail(f))) {
             let mp = string_downcase((nth(1, f)).to_string());
             if (xa_avl_get(mp, seen)).is_none() {
                 xa_xif_mod_triggers(tail(forms), xa_avl_put(mp, true, seen), cons(concat("mod:", mp), acc))
@@ -6383,7 +7500,8 @@ pub fn xa_xif_slash_mod_triggers(names: Val, seen: Val, acc: Val) -> Val {
     } else {
         let nm = head(names);
         let sl = string_find(nm, "/", 0);
-        if ((sl > 0) && (xa_avl_get((&nm[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */), seen)).is_none()) {
+        if ((sl > 0) &&
+            (xa_avl_get((&nm[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */), seen)).is_none()) {
             let mp = (&nm[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
             xa_xif_slash_mod_triggers(tail(names), xa_avl_put(mp, true, seen), cons(concat("mod:", mp), acc))
         } else {
@@ -6455,7 +7573,11 @@ pub fn xa_xao_iface(forms0: Val) -> Val {
 /// unit's own compile will see, so its struct/data metas use cross-unit aliases and type names exactly as compiled.
 // !caps: !jit
 pub fn xa_xao_iface_with(forms0: Val, extforms: Val) -> Val {
-    let _shape = (if (extforms.is_none() || (pairp(extforms) && tail(extforms).is_none())) { true } else { panic!("{}", "Malformed XAO extforms") });
+    let _shape = if (extforms.is_none() || (pairp(extforms) && tail(extforms).is_none())) {
+        true
+    } else {
+        panic!("{}", "Malformed XAO extforms")
+    };
     let items = (if pairp(extforms) { head(extforms) } else { None });
     let _ok = xa_xao_chk_ifitems(items);
     xa_xao_iface_core(forms0, xa_xif_pick_item_metas(items, None))
@@ -6473,10 +7595,17 @@ pub fn xa_xao_iface_core(forms0: Val, ifm: Val) -> Val {
     let sd0 = xa_xif_pick(mforms, vec!["struct", "defstruct", "data"], None);
     let sd = (if al_truthy(has_mac) { sd0 } else { xa_norm_vec_lits(sd0) });
     let seed = (if ifm.is_none() { None } else { xa_mac_seed_metas(ifm, None, None) });
-    let stbl = (if ifm.is_none() { xa_mac_collect_structs(sd, None) } else { {
-    let ah = xa_avl_get("__all_tparams", seed);
-    xa_mac_collect_bodies(sd, xa_mac_collect_hdrs(sd, seed, (if ah.is_none() { None } else { tail(ah) })))
-} });
+    let stbl = if ifm.is_none() {
+        xa_mac_collect_structs(sd, None)
+    } else {
+        {
+            let ah = xa_avl_get("__all_tparams", seed);
+            xa_mac_collect_bodies(
+                sd,
+                xa_mac_collect_hdrs(sd, seed, (if ah.is_none() { None } else { tail(ah) }))
+            )
+        }
+    };
     let exp = xa_mac_expand_top_loop(sd, stbl, cons(1, None), None);
     let sdmetas = xa_xif_pick(exp, vec!["__xa_struct_meta", "__xa_data_meta"], None);
     let metas = xa_append_fast(tmetas, sdmetas);
@@ -6532,7 +7661,15 @@ pub fn xa_xif_raw_has_param_p(stk: Val, stypes: Val) -> Val {
         let rem = tail(stk);
         if (pairp(x) && symbolp(head(x)) && pairp(tail(x))) {
             let hs = string_downcase(head(x).to_string());
-            if ((hs == "vec") || (hs == "!vec") || (hs == "list") || (hs == "pvec") || (hs == "map") || (hs == "!map") || (hs == "pair") || (hs == "slice") || (hs == "fn")) {
+            if ((hs == "vec") ||
+                (hs == "!vec") ||
+                (hs == "list") ||
+                (hs == "pvec") ||
+                (hs == "map") ||
+                (hs == "!map") ||
+                (hs == "pair") ||
+                (hs == "slice") ||
+                (hs == "fn")) {
                 true
             } else if (hs == "values") {
                 xa_xif_raw_has_param_p(xa_rev_prepend(tail(x), rem), stypes)
@@ -6559,11 +7696,20 @@ pub fn xa_xif_record_gfn(fname: Val, rawptypes: Val, rawret: Val, hasret: Val, f
     let tt = xa_cmod_typtbl(mod_);
     let ft = (if tt.is_none() { None } else { head(tt) });
     let st0 = (if tt.is_none() { None } else { head(tail(tt)) });
-    let st1 = (if ((al_truthy(need_gen) || (!fntps.is_none())) && (st0.is_none() || (xa_sb_get(" ?has_gen", st0)).is_none())) { xa_sb_put(" ?has_gen", true, st0) } else { st0 });
+    let st1 = if ((al_truthy(need_gen) || (!fntps.is_none())) &&
+            (st0.is_none() || (xa_sb_get(" ?has_gen", st0)).is_none())) {
+        xa_sb_put(" ?has_gen", true, st0)
+    } else {
+        st0
+    };
     if (st1.is_none() || (xa_sb_get(" ?has_gen", st1)).is_none()) {
         mod_
     } else {
-        let st2 = xa_sb_put(concat(" ?gfn:", fname), cons(rawptypes, (if al_truthy(hasret) { rawret } else { None })), st1);
+        let st2 = xa_sb_put(
+            concat(" ?gfn:", fname),
+            cons(rawptypes, (if al_truthy(hasret) { rawret } else { None })),
+            st1
+        );
         let st3 = (if fntps.is_none() { st2 } else { xa_sb_put(concat(" ?gfntp:", fname), fntps, st2) });
         xa_cmod_set_typtbl(mod_, vec![ft, st3])
     }
@@ -6606,14 +7752,18 @@ pub fn xa_xif_sanitize_params(ps: Val, stypes: Val, fntpset: Val, name: Val, acc
 
 /// Register a sibling module's `xif-sig` stub (expanding any seeded `__xa_type_meta` aliases first) into the current module.
 pub fn xa_xif_apply_sig_if(name: Val, stub0: Val, ifm: Val, mod_: Val) -> Val {
-    let stub = (if ifm.is_none() { stub0 } else { {
-    let ex = xa_expand_type_aliases_if(vec![stub0], ifm);
-    if pairp(ex) {
-        head(ex)
-    } else {
+    let stub = if ifm.is_none() {
         stub0
-    }
-} });
+    } else {
+        {
+            let ex = xa_expand_type_aliases_if(vec![stub0], ifm);
+            if pairp(ex) {
+                head(ex)
+            } else {
+                stub0
+            }
+        }
+    };
     let tt0 = xa_cmod_typtbl(mod_);
     let stypes = (if tt0.is_none() { None } else { head(tail(tt0)) });
     let hdr = (if pairp(tail(stub)) { nth(1, stub) } else { None });
@@ -6626,17 +7776,37 @@ pub fn xa_xif_apply_sig_if(name: Val, stub0: Val, ifm: Val, mod_: Val) -> Val {
     let params = xa_xif_sanitize_params(rawparams, stypes, fntpset, name, None);
     let pr = xa_parse_typed_params_tp(params, stypes, fntpset, None, None, None, None, None);
     let sig = xa_split_defun_sig(tail(tail(tail(stub))));
-    let rawret0 = (if al_truthy(head(sig)) { head(xa_split_ret_refinement_tp(nth(1, sig), stypes, true, fntpset)) } else { None });
-    let ret_ok = (if al_truthy(head(sig)) { (if (!stringp(rawret0)) { xa_xif_chk_known_type(rawret0, stypes, fntpset, name) } else { None }) } else { None });
+    let rawret0 = if al_truthy(head(sig)) {
+        head(xa_split_ret_refinement_tp(nth(1, sig), stypes, true, fntpset))
+    } else {
+        None
+    };
+    let ret_ok = if al_truthy(head(sig)) {
+        (if (!stringp(rawret0)) { xa_xif_chk_known_type(rawret0, stypes, fntpset, name) } else { None })
+    } else {
+        None
+    };
     let rawret = (if al_truthy(ret_ok) { rawret0 } else { None });
     let rtype = (if al_truthy(ret_ok) { xa_norm_type_val_in(rawret, stypes, true, fntpset, true) } else { 0 });
-    let runiq = (if (al_truthy(head(sig)) && al_truthy(xa_type_is_unique_p(rawret0))) { xa_type_unique_base(rawret0) } else { None });
+    let runiq = if (al_truthy(head(sig)) && al_truthy(xa_type_is_unique_p(rawret0))) {
+        xa_type_unique_base(rawret0)
+    } else {
+        None
+    };
     let sname = (if al_truthy(isgenfn) { head(hdr).to_string() } else { (if symbolp(hdr) { hdr.to_string() } else { name }) });
     let rawptypes = nth(4, pr);
-    let need_gen = (if al_truthy(isgenfn) { isgenfn } else { xa_xif_raw_has_param_p((if al_truthy(ret_ok) { cons(rawret, rawptypes) } else { rawptypes }), stypes) });
+    let need_gen = if al_truthy(isgenfn) {
+        isgenfn
+    } else {
+        xa_xif_raw_has_param_p((if al_truthy(ret_ok) { cons(rawret, rawptypes) } else { rawptypes }), stypes)
+    };
     let mod1 = xa_xif_record_xu(name, head(pu), xa_scan_record_fnmeta(sname, cons(tail(pu), head(pu)), runiq, None, mod_));
     let mod2 = xa_xif_put_extft(name, nth(1, pr), rtype, nth(2, pr), mod1);
-    let mod3 = (if (sname == name) { mod2 } else { xa_xif_put_extft(sname, nth(1, pr), rtype, nth(2, pr), mod2) });
+    let mod3 = if (sname == name) {
+        mod2
+    } else {
+        xa_xif_put_extft(sname, nth(1, pr), rtype, nth(2, pr), mod2)
+    };
     let mod4 = xa_xif_record_gfn(name, rawptypes, rawret, ret_ok, fntps, need_gen, mod3);
     if (sname == name) {
         mod4
@@ -6657,14 +7827,17 @@ pub fn xa_xif_put_extft(name: Val, ptypes: Val, rtype: Val, hastyp: Val, mod_: V
         let ft = (if tt.is_none() { None } else { head(tt) });
         let st = (if tt.is_none() { None } else { head(tail(tt)) });
         let old = {
-    let h = xa_sb_get(" ?extft", st);
-    if h.is_none() {
-        None
-    } else {
-        tail(h)
-    }
-};
-        xa_cmod_set_typtbl(mod_, vec![ft, xa_sb_put(" ?extft", cons(cons(name, cons(ptypes, rtype)), old), st)])
+            let h = xa_sb_get(" ?extft", st);
+            if h.is_none() {
+                None
+            } else {
+                tail(h)
+            }
+        };
+        xa_cmod_set_typtbl(
+            mod_,
+            vec![ft, xa_sb_put(" ?extft", cons(cons(name, cons(ptypes, rtype)), old), st)]
+        )
     } else {
         mod_
     }
@@ -6719,14 +7892,18 @@ pub fn xa_xif_sigs_need_gen_p(items: Val, ifm: Val, stypes: Val) -> Val {
         let it = head(items);
         if al_truthy(xa_xif_item_kind_p(it, "xif-sig")) {
             let stub0 = nth(3, it);
-            let stub = (if ifm.is_none() { stub0 } else { {
-    let ex = xa_expand_type_aliases_if(vec![stub0], ifm);
-    if pairp(ex) {
-        head(ex)
-    } else {
-        stub0
-    }
-} });
+            let stub = if ifm.is_none() {
+                stub0
+            } else {
+                {
+                    let ex = xa_expand_type_aliases_if(vec![stub0], ifm);
+                    if pairp(ex) {
+                        head(ex)
+                    } else {
+                        stub0
+                    }
+                }
+            };
             let hdr = (if pairp(tail(stub)) { nth(1, stub) } else { None });
             if (pairp(hdr) || al_truthy(xa_xif_raw_has_param_p(xa_xif_stub_raw_types(stub), stypes))) {
                 true
@@ -6856,7 +8033,11 @@ pub fn xa_uxd_one_line_loop(s: String, i: i64, n: i64, acc: XaCompStrList) -> St
         xa_join_rev(acc)
     } else {
         let c = al_at(s, i);
-        let p = (if ((c == 10) || (c == 13)) { " " } else { (&s[i..(i + 1)] /* approximate: byte-string sub, panics off a UTF-8 boundary */) });
+        let p = if ((c == 10) || (c == 13)) {
+            " "
+        } else {
+            (&s[i..(i + 1)] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        };
         xa_uxd_one_line_loop(s, (i + 1), n, cons(p, acc))
     }
 }
@@ -6938,7 +8119,9 @@ pub fn xa_uxd_read_compile_req(req: Val, fingerprint: Val, legacy_p: Val) -> Val
         let src_path = nth(1, req);
         let out_path = nth(2, req);
         let is_man = nth(9, req);
-        if (xa_uxd_absolute_path_p(src_path).is_none() || xa_uxd_absolute_path_p(out_path).is_none() || (xa_uxd_absolute_path_p(nth(12, req))).is_none()) {
+        if (xa_uxd_absolute_path_p(src_path).is_none() ||
+            xa_uxd_absolute_path_p(out_path).is_none() ||
+            (xa_uxd_absolute_path_p(nth(12, req))).is_none()) {
             cons(None, "bad compile paths")
         } else if al_truthy(is_man) {
             xa_uxd_read_manifest(src_path, nth(12, req))
@@ -6964,7 +8147,11 @@ pub fn xa_uxd_handle_compile_pre(forms: Val, req: Val, pfx: Val) -> Val {
     let no_tc = (!(xa_nth_safe(13, req)).is_none());
     let cspec = (if caps.is_none() { None } else { xa_parse_caps_spec(caps) });
     let tfn = (if (stringp(trace_fn) && (trace_fn.len() > 0)) { trace_fn } else { None });
-    let cflags0 = (if (al_truthy(contracts) || (!cspec.is_none()) || (!tfn.is_none())) { vec![contracts, cspec, None, tfn] } else { None });
+    let cflags0 = if (al_truthy(contracts) || (!cspec.is_none()) || (!tfn.is_none())) {
+        vec![contracts, cspec, None, tfn]
+    } else {
+        None
+    };
     let cflags = xa_cflags_with_no_tc(cflags0, no_tc);
     let packed = xa_compile_stream_opts3_pre(forms, pfx, shk, prof, pure, o2, cflags);
     let _ = xa_write_elf_raw(out_path, packed);
@@ -7001,9 +8188,11 @@ pub fn xa_uxd_err_line(v: Val) -> Val {
 /// Compile a prepared `air-m4b` request inside `xa-try` and return its `OK <bytes>` / `ERR <msg>` reply line.
 // !caps: (!jit !try !fs)
 pub fn xa_uxd_compile_air_reply(req: Val, forms: Val) -> Val {
-    let res = xa_try((|| {
-    xa_uxd_handle_compile_air(forms, req)
-}));
+    let res = xa_try(
+        (|| {
+            xa_uxd_handle_compile_air(forms, req)
+        })
+    );
     if (al_at(res, 0) == sym("ok")) {
         al_at(res, 1)
     } else {
@@ -7015,17 +8204,25 @@ pub fn xa_uxd_compile_air_reply(req: Val, forms: Val) -> Val {
 /// request), reply, and return the prefix boxed in a list so the daemon keeps it warm for later `elf` requests.
 // !caps: (!try !fs !net)
 pub fn xa_uxd_compile_elf_reply(cfd: Val, req: Val, forms: Val, pfx: Val) -> Val {
-    let pres = (if pfx.is_none() { xa_try((|| {
-    xa_rt_stream_prefix()
-})) } else { vec![sym("ok"), pfx] });
+    let pres = if pfx.is_none() {
+        xa_try(
+            (|| {
+                xa_rt_stream_prefix()
+            })
+        )
+    } else {
+        vec![sym("ok"), pfx]
+    };
     if (!(al_at(pres, 0) == sym("ok"))) {
         let _ = xa_uxd_reply_close(cfd, xa_uxd_err_line(al_at(pres, 1)));
         vec![None]
     } else {
         let p = al_at(pres, 1);
-        let res = xa_try((|| {
-    xa_uxd_handle_compile_pre(forms, req, p)
-}));
+        let res = xa_try(
+            (|| {
+                xa_uxd_handle_compile_pre(forms, req, p)
+            })
+        );
         let _ = xa_uxd_reply_close(cfd, (if (al_at(res, 0) == sym("ok")) { al_at(res, 1) } else { xa_uxd_err_line(al_at(res, 1)) }));
         vec![p]
     }
@@ -7049,18 +8246,45 @@ pub fn xa_uxd_eval_parse(req: Val) -> Val {
         } else if xa_uxd_eval_caps_ok_p(caps).is_none() {
             cons(None, "eval daemon forbids requested capability")
         } else {
-            let max_bytes = (if (numberp(mb_raw) && (mb_raw > 0)) { (if (mb_raw > 67108864) { 67108864 } else { mb_raw }) } else { 1048576 });
-            let max_steps = (if (numberp(ms_raw) && (ms_raw > 0)) { (if (ms_raw > 10000000) { 10000000 } else { ms_raw }) } else { 1000000 });
+            let max_bytes = if (numberp(mb_raw) && (mb_raw > 0)) {
+                (if (mb_raw > 67108864) { 67108864 } else { mb_raw })
+            } else {
+                1048576
+            };
+            let max_steps = if (numberp(ms_raw) && (ms_raw > 0)) {
+                (if (ms_raw > 10000000) { 10000000 } else { ms_raw })
+            } else {
+                1000000
+            };
             let forms = (if stringp(forms_raw) { xa_std_parse_lisp(forms_raw) } else { forms_raw });
-            let args = (if stringp(args_raw) { (if ((args_raw == "") || (args_raw == "()")) { None } else { {
-    let ap = xa_std_parse_lisp(args_raw);
-    if ap.is_none() {
-        None
-    } else {
-        head(ap)
-    }
-} }) } else { args_raw });
-            cons(true, vec![forms, fn_name, args, (if caps.is_none() { "none" } else { caps }), max_bytes, max_steps, no_tc])
+            let args = if stringp(args_raw) {
+                if ((args_raw == "") || (args_raw == "()")) {
+                    None
+                } else {
+                    {
+                        let ap = xa_std_parse_lisp(args_raw);
+                        if ap.is_none() {
+                            None
+                        } else {
+                            head(ap)
+                        }
+                    }
+                }
+            } else {
+                args_raw
+            };
+            cons(
+                true,
+                vec![
+                    forms,
+                    fn_name,
+                    args,
+                    (if caps.is_none() { "none" } else { caps }),
+                    max_bytes,
+                    max_steps,
+                    no_tc
+                ]
+            )
         }
     }
 }
@@ -7069,7 +8293,9 @@ pub fn xa_uxd_eval_parse(req: Val) -> Val {
 // !caps: !jit
 pub fn xa_uxd_run_eval(line: Val) -> Val {
     let parsed = xa_std_parse_lisp(line);
-    if (pairp(head(parsed)).is_none() || al_truthy(tail(parsed)) || (!(al_eq(head(head(parsed)), sym("eval"))))) {
+    if (pairp(head(parsed)).is_none() ||
+        al_truthy(tail(parsed)) ||
+        (!(al_eq(head(head(parsed)), sym("eval"))))) {
         "ERR bad eval request"
     } else {
         let p = xa_uxd_eval_parse(head(parsed));
@@ -7112,7 +8338,11 @@ pub fn xa_uxd_eval_no_tc_p(line: String) -> bool {
 /// Spawn a CPU/AS/time-bounded child compiler subprocess to execute a daemon `(eval ...)` request safely.
 // !caps: (!exec !net)
 pub fn xa_uxd_handle_eval(cfd: Val, line: String) -> Val {
-    let cmd = (if al_truthy(xa_uxd_eval_no_tc_p(line)) { "exec /usr/bin/timeout --kill-after=1s 5s /usr/bin/prlimit --cpu=3:3 --as=536870912:536870912 --core=0:0 -- \"/proc/$PPID/exe\" --raw --no-typecheck --call xa-uxd-eval-worker" } else { "exec /usr/bin/timeout --kill-after=1s 5s /usr/bin/prlimit --cpu=3:3 --as=536870912:536870912 --core=0:0 -- \"/proc/$PPID/exe\" --raw --call xa-uxd-eval-worker" });
+    let cmd = if al_truthy(xa_uxd_eval_no_tc_p(line)) {
+        "exec /usr/bin/timeout --kill-after=1s 5s /usr/bin/prlimit --cpu=3:3 --as=536870912:536870912 --core=0:0 -- \"/proc/$PPID/exe\" --raw --no-typecheck --call xa-uxd-eval-worker"
+    } else {
+        "exec /usr/bin/timeout --kill-after=1s 5s /usr/bin/prlimit --cpu=3:3 --as=536870912:536870912 --core=0:0 -- \"/proc/$PPID/exe\" --raw --call xa-uxd-eval-worker"
+    };
     let res = sys_exec(vec!["/bin/sh", "-c", cmd], concat(line, "\n"));
     let out = head(tail(res));
     if ((head(res) == 0) && (out.len() > 0) && (out.len() <= 262144)) {
@@ -7135,9 +8365,11 @@ pub fn xa_uxd_prep_compile(line: String, fingerprint: Val, legacy_p: Val) -> Val
             cons(None, "bad compile request")
         } else {
             let req = head(parsed);
-            let rres = xa_try((|| {
-    xa_uxd_read_compile_req(req, fingerprint, legacy_p)
-}));
+            let rres = xa_try(
+                (|| {
+                    xa_uxd_read_compile_req(req, fingerprint, legacy_p)
+                })
+            );
             if (!(al_at(rres, 0) == sym("ok"))) {
                 cons(None, xa_uxd_err_text(al_at(rres, 1)))
             } else if (head(al_at(rres, 1))).is_none() {
@@ -7194,7 +8426,11 @@ pub fn xa_uxd_dispatch_air(cfd: Val, line: Val, fingerprint: Val) -> Val {
         ctl
     } else {
         let pr = xa_uxd_prep_compile(line, fingerprint, None);
-        let _ = xa_uxd_reply_close(cfd, (if al_truthy(head(pr)) { xa_uxd_compile_air_reply(head(tail(pr)), tail(tail(pr))) } else { xa_uxd_err_line(tail(pr)) }));
+        let _ = xa_uxd_reply_close(cfd, if al_truthy(head(pr)) {
+            xa_uxd_compile_air_reply(head(tail(pr)), tail(tail(pr)))
+        } else {
+            xa_uxd_err_line(tail(pr))
+        });
         true
     }
 }
@@ -7274,7 +8510,10 @@ pub fn xa_uxd_loop(lfd: Val, sock_path: Val, pfx: Val, fingerprint: Val) -> Val 
 /// Fingerprint this daemon's own executable (`stat` of `/proc/$PPID/exe` from a child shell) as `dev:ino:size:mtime:ctime`.
 // !caps: !exec
 pub fn xa_uxd_self_fingerprint() -> Val {
-    let identity = sys_exec(vec!["/bin/sh", "-c", "exec /usr/bin/stat -Lc '%d:%i:%s:%Y:%Z' -- \"/proc/$PPID/exe\""], "");
+    let identity = sys_exec(
+        vec!["/bin/sh", "-c", "exec /usr/bin/stat -Lc '%d:%i:%s:%Y:%Z' -- \"/proc/$PPID/exe\""],
+        ""
+    );
     if (!(head(identity) == 0)) {
         panic!("{}", "could not fingerprint running compiler");
     } else {
@@ -7325,7 +8564,10 @@ pub fn xa_comp_filter_list<A>(pred: XaCompPred<A>, xs: Vec<A>, acc: Vec<A>) -> V
 
 /// Predicate recognizing embedded `xa-std-*` stdlib function names.
 pub fn xa_comp_std_funname_p(nm: String) -> bool {
-    ((nm.len() >= 7) && ((&nm[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-std-"))
+    (
+        (nm.len() >= 7) &&
+        ((&nm[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-std-")
+    )
 }
 
 /// Predicate recognizing non-stdlib (user/compiler) function names.
@@ -7392,7 +8634,10 @@ pub fn xa_lean_push_br8(op: Val, lbl: Val, nextva: Val, tbl: Val, acc: Val) -> V
 
 /// Emit a `.regReg` Lean 4 `RawEncCheck` recording opcode and register operand indices.
 pub fn xa_lean_push_regreg(op: Val, dst: Val, src: Val, acc: Val) -> Val {
-    cons(xa_cat5(".regReg ", xa_lean_nat(op), " ", xa_lean_nat(dst), concat(" ", xa_lean_nat(src))), acc)
+    cons(
+        xa_cat5(".regReg ", xa_lean_nat(op), " ", xa_lean_nat(dst), concat(" ", xa_lean_nat(src))),
+        acc
+    )
 }
 
 /// Emit a `.regMem` Lean 4 `RawEncCheck` recording opcode, register, base register, and displacement.
@@ -7627,7 +8872,11 @@ pub fn xa_build_user_ir_for_lean(forms: Val, o2: Val) -> Val {
     let mod1 = xa_scan_top_loop_pre(pforms, mod0);
     let mod1s = xa_shake_mod(xa_check_unique_mod(xa_check_fn_caps_mod(mod1, None)), None);
     let _prety = (if al_truthy(o2) { xa_o2_precheck_types(mod1s) } else { None });
-    let mod1t = (if al_truthy(o2) { nth(0, xa_o2_transform_mod_mres_opts(mod1s, None, (!_prety.is_none()))) } else { mod1s });
+    let mod1t = if al_truthy(o2) {
+        nth(0, xa_o2_transform_mod_mres_opts(mod1s, None, (!_prety.is_none())))
+    } else {
+        mod1s
+    };
     let mod1f = xa_infer_fixparams(mod1t);
     let mod1ty = xa_infer_types_mod(mod1f);
     let inltbl = xa_build_inline_tbl_mod(mod1ty, o2);
@@ -7725,38 +8974,46 @@ pub fn xa_ir_sexp_esc_loop(s: Val, i: Val, start: Val, n: Val, acc: Val) -> Val 
         if acc.is_none() {
             xa_cat3("\"", s, "\"")
         } else {
-            let tail_2 = (if (start < n) { cons((&s[start..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc) } else { acc });
+            let tail_2 = if (start < n) {
+                cons((&s[start..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)
+            } else {
+                acc
+            };
             xa_join_rev(cons("\"", tail_2))
         }
     } else {
         let c = al_at(s, i);
         let esc = {
-    match c {
-        92 => {
-            "\\\\"
-        }
-        34 => {
-            "\\\""
-        }
-        10 => {
-            "\\n"
-        }
-        13 => {
-            "\\r"
-        }
-        9 => {
-            "\\t"
-        }
-        _ => {
-            None
-        }
-    }
-};
+            match c {
+                92 => {
+                    "\\\\"
+                }
+                34 => {
+                    "\\\""
+                }
+                10 => {
+                    "\\n"
+                }
+                13 => {
+                    "\\r"
+                }
+                9 => {
+                    "\\t"
+                }
+                _ => {
+                    None
+                }
+            }
+        };
         if esc.is_none() {
             xa_ir_sexp_esc_loop(s, al_wrap((i + 1)), start, n, acc)
         } else {
             let a1 = (if acc.is_none() { cons("\"", acc) } else { acc });
-            let a2 = (if (start < i) { cons((&s[start..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */), a1) } else { a1 });
+            let a2 = if (start < i) {
+                cons((&s[start..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */), a1)
+            } else {
+                a1
+            };
             xa_ir_sexp_esc_loop(s, al_wrap((i + 1)), al_wrap((i + 1)), n, cons(esc, a2))
         }
     }
@@ -7922,7 +9179,13 @@ pub fn xa_check_enc_sizes_loop(insts: Val, pos: Val, codeend: Val, tbl: Val, idx
         let chs = xa_enc_inst_raw(ins, va, tbl, None);
         let actual = xa_enc_chunks_len(chs, 0);
         if (!(actual == sz)) {
-            panic!("{}", xa_cat5(xa_cat4("enc-size mismatch at idx=", idx.to_string(), " op=", head(ins).to_string()), " expected=", sz.to_string(), " actual=", actual.to_string()));
+            panic!("{}", xa_cat5(
+    xa_cat4("enc-size mismatch at idx=", idx.to_string(), " op=", head(ins).to_string()),
+    " expected=",
+    sz.to_string(),
+    " actual=",
+    actual.to_string()
+));
         } else {
             xa_check_enc_sizes_loop(tail(insts), (pos + sz), codeend, tbl, (idx + 1))
         }
@@ -7953,7 +9216,11 @@ pub fn xa_umac_has_defmacro_loop(stk: Val) -> Val {
         let rem = tail(stk);
         if al_truthy(xa_umac_form_is_defmacro_p(f)) {
             true
-        } else if (pairp(f) && symbolp(head(f)) && (string_downcase(head(f).to_string()) == "module") && pairp(tail(f)) && pairp(tail(tail(f)))) {
+        } else if (pairp(f) &&
+            symbolp(head(f)) &&
+            (string_downcase(head(f).to_string()) == "module") &&
+            pairp(tail(f)) &&
+            pairp(tail(tail(f)))) {
             xa_umac_has_defmacro_loop(xa_mod_push_any(tail(tail(f)), rem))
         } else {
             xa_umac_has_defmacro_loop(rem)
@@ -7978,7 +9245,10 @@ pub fn xa_umac_push_vec(v: Val, i: Val, n: Val, stk: Val) -> Val {
 /// Check whether a symbol name begins with the expander's reserved `__xam_` prefix.
 pub fn xa_umac_xam_pfx_p(s: Val) -> Val {
     let low = string_downcase(s);
-    ((low.len() >= 6) && ((&low[0..6] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xam_"))
+    (
+        (low.len() >= 6) &&
+        ((&low[0..6] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xam_")
+    )
 }
 
 /// Verify the digit-and-underscore suffix of a compiler-generated `__xam_p<digits>_<name>` hygienic macro parameter.
@@ -8001,12 +9271,24 @@ pub fn xa_umac_xam_pre_digits_p(low: Val, i: Val, n: Val) -> Val {
 pub fn xa_umac_xam_pre_p(s: Val) -> Val {
     let low = string_downcase(s);
     let n = low.len();
-    (if (n >= 10) { (if ((&low[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xam_p") { xa_umac_xam_pre_digits_p(low, 7, n) } else { None }) } else { None })
+    if (n >= 10) {
+        if ((&low[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xam_p") {
+            xa_umac_xam_pre_digits_p(low, 7, n)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
 }
 
 /// Check whether a symbol violates the reserved `__xam_` namespace (optionally allowing `__xam_p*` placeholders).
 pub fn xa_umac_xam_bad_p(s: Val, allow_pre: Val) -> Val {
-    (if al_truthy(xa_umac_xam_pfx_p(s)) { (allow_pre.is_none() || xa_umac_xam_pre_p(s).is_none()) } else { None })
+    if al_truthy(xa_umac_xam_pfx_p(s)) {
+        (allow_pre.is_none() || xa_umac_xam_pre_p(s).is_none())
+    } else {
+        None
+    }
 }
 
 /// Walk user code (lists and vectors) rejecting any forbidden `__xam_*` symbol.
@@ -8072,7 +9354,163 @@ pub fn xa_umac_cap_spec_p(x: Val) -> Val {
 
 /// Predicate identifying core special forms, keywords, and internal prefixes that a user `defmacro` is forbidden to redefine.
 pub fn xa_umac_reserved_p(hn: Val) -> Val {
-    ((hn == "nil") || ((hn == "t") || ((hn == "quote") || ((hn == "quasiquote") || ((hn == "unquote") || ((hn == "unquote-splicing") || ((hn == "if") || ((hn == "cond") || ((hn == "case") || ((hn == "match") || ((hn == "recv-match") || ((hn == "let") || ((hn == "let*") || ((hn == "par-let") || ((hn == "mv-let") || ((hn == "bind") || ((hn == "lambda") || ((hn == "progn") || ((hn == "and") || ((hn == "or") || ((hn == "def") || ((hn == "defun") || ((hn == "def-") || ((hn == "defun-local") || ((hn == "defmacro") || ((hn == "struct") || ((hn == "defstruct") || ((hn == "data") || ((hn == "module") || ((hn == "import") || ((hn == "export") || ((hn == "law") || ((hn == "bidi-law") || ((hn == "verify-theorem") || ((hn == "requires") || ((hn == "ensures") || ((hn == "decreases") || ((hn == "setq") || ((hn == "defvar") || ((hn == "while") || ((hn == "with-arena") || ((hn == "catch-return") || ((hn == "return-val") || ((hn == "values") || ((hn == "future") || ((hn == "map") || ((hn == "->>") || (((hn.len() >= 5) && ((&hn[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xa_")) || (((hn.len() >= 6) && ((&hn[0..6] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xam_")) || ((hn.len() >= 7) && ((&hn[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-std-")))))))))))))))))))))))))))))))))))))))))))))))))))
+    (
+        (hn == "nil") ||
+        (
+            (hn == "t") ||
+            (
+                (hn == "quote") ||
+                (
+                    (hn == "quasiquote") ||
+                    (
+                        (hn == "unquote") ||
+                        (
+                            (hn == "unquote-splicing") ||
+                            (
+                                (hn == "if") ||
+                                (
+                                    (hn == "cond") ||
+                                    (
+                                        (hn == "case") ||
+                                        (
+                                            (hn == "match") ||
+                                            (
+                                                (hn == "recv-match") ||
+                                                (
+                                                    (hn == "let") ||
+                                                    (
+                                                        (hn == "let*") ||
+                                                        (
+                                                            (hn == "par-let") ||
+                                                            (
+                                                                (hn == "mv-let") ||
+                                                                (
+                                                                    (hn == "bind") ||
+                                                                    (
+                                                                        (hn == "lambda") ||
+                                                                        (
+                                                                            (hn == "progn") ||
+                                                                            (
+                                                                                (hn == "and") ||
+                                                                                (
+                                                                                    (hn == "or") ||
+                                                                                    (
+                                                                                        (hn == "def") ||
+                                                                                        (
+                                                                                            (hn == "defun") ||
+                                                                                            (
+                                                                                                (hn == "def-") ||
+                                                                                                (
+                                                                                                    (hn == "defun-local") ||
+                                                                                                    (
+                                                                                                        (hn == "defmacro") ||
+                                                                                                        (
+                                                                                                            (hn == "struct") ||
+                                                                                                            (
+                                                                                                                (hn == "defstruct") ||
+                                                                                                                (
+                                                                                                                    (hn == "data") ||
+                                                                                                                    (
+                                                                                                                        (hn == "module") ||
+                                                                                                                        (
+                                                                                                                            (hn == "import") ||
+                                                                                                                            (
+                                                                                                                                (hn == "export") ||
+                                                                                                                                (
+                                                                                                                                    (hn == "law") ||
+                                                                                                                                    (
+                                                                                                                                        (hn == "bidi-law") ||
+                                                                                                                                        (
+                                                                                                                                            (hn == "verify-theorem") ||
+                                                                                                                                            (
+                                                                                                                                                (hn == "requires") ||
+                                                                                                                                                (
+                                                                                                                                                    (hn == "ensures") ||
+                                                                                                                                                    (
+                                                                                                                                                        (hn == "decreases") ||
+                                                                                                                                                        (
+                                                                                                                                                            (hn == "setq") ||
+                                                                                                                                                            (
+                                                                                                                                                                (hn == "defvar") ||
+                                                                                                                                                                (
+                                                                                                                                                                    (hn == "while") ||
+                                                                                                                                                                    (
+                                                                                                                                                                        (hn == "with-arena") ||
+                                                                                                                                                                        (
+                                                                                                                                                                            (hn == "catch-return") ||
+                                                                                                                                                                            (
+                                                                                                                                                                                (hn == "return-val") ||
+                                                                                                                                                                                (
+                                                                                                                                                                                    (hn == "values") ||
+                                                                                                                                                                                    (
+                                                                                                                                                                                        (hn == "future") ||
+                                                                                                                                                                                        (
+                                                                                                                                                                                            (hn == "map") ||
+                                                                                                                                                                                            (
+                                                                                                                                                                                                (hn == "->>") ||
+                                                                                                                                                                                                (
+                                                                                                                                                                                                    (
+                                                                                                                                                                                                        (hn.len() >= 5) &&
+                                                                                                                                                                                                        ((&hn[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xa_")
+                                                                                                                                                                                                    ) ||
+                                                                                                                                                                                                    (
+                                                                                                                                                                                                        (
+                                                                                                                                                                                                            (hn.len() >= 6) &&
+                                                                                                                                                                                                            ((&hn[0..6] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xam_")
+                                                                                                                                                                                                        ) ||
+                                                                                                                                                                                                        (
+                                                                                                                                                                                                            (hn.len() >= 7) &&
+                                                                                                                                                                                                            ((&hn[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-std-")
+                                                                                                                                                                                                        )
+                                                                                                                                                                                                    )
+                                                                                                                                                                                                )
+                                                                                                                                                                                            )
+                                                                                                                                                                                        )
+                                                                                                                                                                                    )
+                                                                                                                                                                                )
+                                                                                                                                                                            )
+                                                                                                                                                                        )
+                                                                                                                                                                    )
+                                                                                                                                                                )
+                                                                                                                                                            )
+                                                                                                                                                        )
+                                                                                                                                                    )
+                                                                                                                                                )
+                                                                                                                                            )
+                                                                                                                                        )
+                                                                                                                                    )
+                                                                                                                                )
+                                                                                                                            )
+                                                                                                                        )
+                                                                                                                    )
+                                                                                                                )
+                                                                                                            )
+                                                                                                        )
+                                                                                                    )
+                                                                                                )
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
 }
 
 /// Parse and validate a `defmacro` parameter list (fixed params plus optional dotted or `&rest` tail), rejecting duplicates/reserved names.
@@ -8081,7 +9519,11 @@ pub fn xa_umac_parse_params_loop(ps: Val, seen: Val, fixed: Val, mname: Val) -> 
         cons(reverse(fixed), None)
     } else if symbolp(ps) {
         let pn = string_downcase(ps.to_string());
-        if ((pn == "nil") || (pn == "t") || (pn == "&rest") || al_truthy(xa_umac_xam_pfx_p(pn)) || al_truthy(xa_chk_bad_bind_p(pn, None))) {
+        if ((pn == "nil") ||
+            (pn == "t") ||
+            (pn == "&rest") ||
+            al_truthy(xa_umac_xam_pfx_p(pn)) ||
+            al_truthy(xa_chk_bad_bind_p(pn, None))) {
             panic!("{}", concat("Invalid defmacro rest parameter in ", mname));
         } else if (!(xa_avl_get(pn, seen)).is_none()) {
             panic!("{}", concat("Duplicate defmacro parameter ", concat(pn, concat(" in ", mname))));
@@ -8096,7 +9538,11 @@ pub fn xa_umac_parse_params_loop(ps: Val, seen: Val, fixed: Val, mname: Val) -> 
         } else {
             let pn = string_downcase(p.to_string());
             if (pn == "&rest") {
-                if (pairp(tl).is_none() || (!tail(tl).is_none()) || symbolp(head(tl)).is_none() || head(tl).is_none() || al_eq(head(tl), true)) {
+                if (pairp(tl).is_none() ||
+                    (!tail(tl).is_none()) ||
+                    symbolp(head(tl)).is_none() ||
+                    head(tl).is_none() ||
+                    al_eq(head(tl), true)) {
                     panic!("{}", concat("Malformed &rest parameter in defmacro ", mname));
                 } else {
                     let rn = string_downcase(head(tl).to_string());
@@ -8152,13 +9598,20 @@ pub fn xa_umac_rw_gs_eval(expr: Val, qqmode: Val, depth: Val, kstk: Val) -> Val 
     } else if al_truthy(qqmode) {
         let hd = head(expr);
         let tl = tail(expr);
-        if (symbolp(hd) && ((string_downcase(hd.to_string()) == "unquote") || (string_downcase(hd.to_string()) == "unquote-splicing")) && pairp(tl) && tail(tl).is_none()) {
+        if (symbolp(hd) &&
+            ((string_downcase(hd.to_string()) == "unquote") ||
+                (string_downcase(hd.to_string()) == "unquote-splicing")) &&
+            pairp(tl) &&
+            tail(tl).is_none()) {
             if (depth == 0) {
                 xa_umac_rw_gs_eval(head(tl), None, 0, cons(vec![(if (string_downcase(hd.to_string()) == "unquote-splicing") { 3 } else { 2 }), hd], kstk))
             } else {
                 xa_umac_rw_gs_eval(head(tl), true, (depth - 1), cons(vec![2, hd], kstk))
             }
-        } else if (symbolp(hd) && (string_downcase(hd.to_string()) == "quasiquote") && pairp(tl) && tail(tl).is_none()) {
+        } else if (symbolp(hd) &&
+            (string_downcase(hd.to_string()) == "quasiquote") &&
+            pairp(tl) &&
+            tail(tl).is_none()) {
             xa_umac_rw_gs_eval(head(tl), true, (depth + 1), cons(vec![2, hd], kstk))
         } else {
             xa_umac_rw_gs_eval(hd, true, depth, cons(vec![0, tl, true, depth], kstk))
@@ -8166,9 +9619,14 @@ pub fn xa_umac_rw_gs_eval(expr: Val, qqmode: Val, depth: Val, kstk: Val) -> Val 
     } else {
         let hd = head(expr);
         let tl = tail(expr);
-        if (symbolp(hd) && ((string_downcase(hd.to_string()) == "quote") || (string_downcase(hd.to_string()) == "__xa_vec_lit"))) {
+        if (symbolp(hd) &&
+            ((string_downcase(hd.to_string()) == "quote") ||
+                (string_downcase(hd.to_string()) == "__xa_vec_lit"))) {
             xa_umac_rw_gs_cont(expr, kstk)
-        } else if (symbolp(hd) && (string_downcase(hd.to_string()) == "quasiquote") && pairp(tl) && tail(tl).is_none()) {
+        } else if (symbolp(hd) &&
+            (string_downcase(hd.to_string()) == "quasiquote") &&
+            pairp(tl) &&
+            tail(tl).is_none()) {
             xa_umac_rw_gs_eval(head(tl), true, 0, cons(vec![2, hd], kstk))
         } else {
             xa_umac_rw_gs_eval(hd, None, 0, cons(vec![0, tl, None, 0], kstk))
@@ -8259,7 +9717,11 @@ pub fn xa_umac_mg_uniq_loop(stk: Val, seen: Val, acc: Val) -> Val {
             let n = raw.len();
             if ((n > 6) && (al_at(raw, 0) == 95) && (al_at(raw, 1) == 95)) {
                 let s = string_downcase(raw);
-                let v = (if ((&s[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__mg_") { xa_umac_parse_mg_id_loop(s, 5, n, 0) } else { -1 });
+                let v = if ((&s[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__mg_") {
+                    xa_umac_parse_mg_id_loop(s, 5, n, 0)
+                } else {
+                    -1
+                };
                 if ((v >= 0) && (xa_sb_has_p(s, seen)).is_none()) {
                     xa_umac_mg_uniq_loop(rem, xa_avl_put(s, true, seen), cons(s, acc))
                 } else {
@@ -8299,7 +9761,11 @@ pub fn xa_umac_mg_ids_loop(stk: Val, acc: Val) -> Val {
             let n = raw.len();
             if ((n > 6) && (al_at(raw, 0) == 95) && (al_at(raw, 1) == 95)) {
                 let s = string_downcase(raw);
-                let v = (if ((&s[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__mg_") { xa_umac_parse_mg_id_loop(s, 5, n, 0) } else { -1 });
+                let v = if ((&s[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__mg_") {
+                    xa_umac_parse_mg_id_loop(s, 5, n, 0)
+                } else {
+                    -1
+                };
                 xa_umac_mg_ids_loop(rem, (if (v >= 0) { cons(s, acc) } else { acc }))
             } else {
                 xa_umac_mg_ids_loop(rem, acc)
@@ -8348,7 +9814,9 @@ pub fn xa_umac_index_helpers_in(forms: Val, vmap: Val, tmap: Val, allow_pre: Val
         let f = head(forms);
         if (pairp(f) && al_truthy(xa_proper_list_p(f)) && symbolp(head(f)) && pairp(tail(f))) {
             let hn = string_downcase(head(f).to_string());
-            if (((hn == "def") || (hn == "defun") || (hn == "def-") || (hn == "defun-local")) && (xa_list_len(f) >= 4) && (!(xa_def_hdr_name(nth(1, f))).is_none())) {
+            if (((hn == "def") || (hn == "defun") || (hn == "def-") || (hn == "defun-local")) &&
+                (xa_list_len(f) >= 4) &&
+                (!(xa_def_hdr_name(nth(1, f))).is_none())) {
                 let sig = xa_split_defun_sig(tail(tail(tail(f))));
                 let nm = string_downcase((xa_def_hdr_name(nth(1, f))).to_string());
                 if (al_truthy(nth(2, sig)) || al_truthy(xa_umac_xam_bad_p(nm, allow_pre))) {
@@ -8356,7 +9824,9 @@ pub fn xa_umac_index_helpers_in(forms: Val, vmap: Val, tmap: Val, allow_pre: Val
                 } else {
                     xa_umac_index_helpers_in(tail(forms), xa_avl_put(nm, f, vmap), tmap, allow_pre)
                 }
-            } else if ((hn == "type") && (xa_list_len(f) == 3) && (symbolp(nth(1, f)) || (pairp(nth(1, f)) && symbolp(head(nth(1, f)))))) {
+            } else if ((hn == "type") &&
+                (xa_list_len(f) == 3) &&
+                (symbolp(nth(1, f)) || (pairp(nth(1, f)) && symbolp(head(nth(1, f)))))) {
                 let hinfo = xa_parse_type_hdr(nth(1, f), "Type error");
                 let tn = nth(0, hinfo);
                 if al_truthy(xa_umac_xam_bad_p(tn, allow_pre)) {
@@ -8364,7 +9834,8 @@ pub fn xa_umac_index_helpers_in(forms: Val, vmap: Val, tmap: Val, allow_pre: Val
                 } else {
                     xa_umac_index_helpers_in(tail(forms), vmap, xa_avl_put(tn, f, tmap), allow_pre)
                 }
-            } else if (((hn == "struct") || (hn == "defstruct")) && (symbolp(nth(1, f)) || (pairp(nth(1, f)) && symbolp(head(nth(1, f)))))) {
+            } else if (((hn == "struct") || (hn == "defstruct")) &&
+                (symbolp(nth(1, f)) || (pairp(nth(1, f)) && symbolp(head(nth(1, f)))))) {
                 let hinfo = xa_parse_type_hdr(nth(1, f), "Struct error");
                 let sn = nth(0, hinfo);
                 if al_truthy(xa_umac_xam_bad_p(sn, allow_pre)) {
@@ -8377,7 +9848,9 @@ pub fn xa_umac_index_helpers_in(forms: Val, vmap: Val, tmap: Val, allow_pre: Val
                     let t1 = xa_avl_put(sn, f, tmap);
                     xa_umac_index_helpers_in(tail(forms), v2, t1, allow_pre)
                 }
-            } else if ((hn == "data") && (xa_list_len(f) >= 3) && (symbolp(nth(1, f)) || (pairp(nth(1, f)) && symbolp(head(nth(1, f)))))) {
+            } else if ((hn == "data") &&
+                (xa_list_len(f) >= 3) &&
+                (symbolp(nth(1, f)) || (pairp(nth(1, f)) && symbolp(head(nth(1, f)))))) {
                 let hinfo = xa_parse_type_hdr(nth(1, f), "Data error");
                 let tn = nth(0, hinfo);
                 if al_truthy(xa_umac_xam_bad_p(tn, allow_pre)) {
@@ -8445,7 +9918,9 @@ pub fn xa_umac_pat_lex_avl(stk: Val, lex: Val) -> Val {
                 xa_umac_pat_lex_avl(rem, xa_avl_put(sn, true, lex))
             }
         } else if pairp(p) {
-            if (symbolp(head(p)) && ((string_downcase(head(p).to_string()) == "quote") || (string_downcase(head(p).to_string()) == "__xa_vec_lit"))) {
+            if (symbolp(head(p)) &&
+                ((string_downcase(head(p).to_string()) == "quote") ||
+                    (string_downcase(head(p).to_string()) == "__xa_vec_lit"))) {
                 xa_umac_pat_lex_avl(rem, lex)
             } else {
                 xa_umac_pat_lex_avl(xa_mod_push_any(tail(p), rem), lex)
@@ -8481,13 +9956,20 @@ pub fn xa_umac_push_qq_unq(stk: Val, lex: Val, out: Val) -> Val {
         } else {
             let hd = head(e);
             let tl = tail(e);
-            if (symbolp(hd) && ((string_downcase(hd.to_string()) == "unquote") || (string_downcase(hd.to_string()) == "unquote-splicing")) && pairp(tl) && tail(tl).is_none()) {
+            if (symbolp(hd) &&
+                ((string_downcase(hd.to_string()) == "unquote") ||
+                    (string_downcase(hd.to_string()) == "unquote-splicing")) &&
+                pairp(tl) &&
+                tail(tl).is_none()) {
                 if (d == 0) {
                     xa_umac_push_qq_unq(rem, lex, cons(cons(head(tl), lex), out))
                 } else {
                     xa_umac_push_qq_unq(cons(cons(head(tl), (d - 1)), rem), lex, out)
                 }
-            } else if (symbolp(hd) && (string_downcase(hd.to_string()) == "quasiquote") && pairp(tl) && tail(tl).is_none()) {
+            } else if (symbolp(hd) &&
+                (string_downcase(hd.to_string()) == "quasiquote") &&
+                pairp(tl) &&
+                tail(tl).is_none()) {
                 xa_umac_push_qq_unq(cons(cons(head(tl), (d + 1)), rem), lex, out)
             } else {
                 xa_umac_push_qq_unq(cons(cons(hd, d), cons(cons(tl, d), rem)), lex, out)
@@ -8544,7 +10026,12 @@ pub fn xa_umac_push_pat_ctors(pstk: Val, lex: Val, stk: Val) -> Val {
                 let hn = string_downcase(hd.to_string());
                 if ((hn == "quote") || (hn == "__xa_vec_lit")) {
                     xa_umac_push_pat_ctors(rem, lex, stk)
-                } else if ((hn == "or") || (hn == "cons") || (hn == "list") || (hn == "vec") || (hn == "and") || (hn == "as")) {
+                } else if ((hn == "or") ||
+                    (hn == "cons") ||
+                    (hn == "list") ||
+                    (hn == "vec") ||
+                    (hn == "and") ||
+                    (hn == "as")) {
                     xa_umac_push_pat_ctors(xa_mod_push_any(tail(p), rem), lex, stk)
                 } else {
                     xa_umac_push_pat_ctors(xa_mod_push_any(tail(p), rem), lex, cons(cons(hd, lex), stk))
@@ -8565,7 +10052,11 @@ pub fn xa_umac_scan_match_cls(cls: Val, isrecv: Val, lex: Val, stk: Val) -> Val 
         } else {
             let pat = head(cl);
             let crem = tail(cl);
-            if (al_truthy(isrecv) && pairp(pat) && symbolp(head(pat)) && (string_downcase(head(pat).to_string()) == ":after") && pairp(tail(pat))) {
+            if (al_truthy(isrecv) &&
+                pairp(pat) &&
+                symbolp(head(pat)) &&
+                (string_downcase(head(pat).to_string()) == ":after") &&
+                pairp(tail(pat))) {
                 xa_umac_scan_match_cls(tail(cls), isrecv, lex, cons(cons(nth(1, pat), lex), xa_umac_push_lex_list(crem, lex, stk)))
             } else {
                 let nlex = xa_umac_pat_lex_avl(vec![pat], lex);
@@ -8756,7 +10247,10 @@ pub fn xa_umac_filter_data_syms(syms: Val, vmap: Val, acc: Val) -> Val {
     } else {
         let nm = head(syms);
         let hit = xa_avl_get(nm, vmap);
-        if ((!hit.is_none()) && pairp(tail(hit)) && symbolp(head(tail(hit))) && (string_downcase(head(tail(hit)).to_string()) == "data")) {
+        if ((!hit.is_none()) &&
+            pairp(tail(hit)) &&
+            symbolp(head(tail(hit))) &&
+            (string_downcase(head(tail(hit)).to_string()) == "data")) {
             xa_umac_filter_data_syms(tail(syms), vmap, cons(cons(None, nm), acc))
         } else {
             xa_umac_filter_data_syms(tail(syms), vmap, acc)
@@ -8827,16 +10321,44 @@ pub fn xa_umac_reach_loop(todo: Val, vmap: Val, tmap: Val, all_mset: Val, vseen:
                 let hhd = string_downcase(head(hf).to_string());
                 let is_type = ((hhd == "struct") || ((hhd == "defstruct") || ((hhd == "data") || (hhd == "type"))));
                 let hnm0 = string_downcase((if pairp(nth(1, hf)) { head(nth(1, hf)) } else { nth(1, hf) }).to_string());
-                let vseen1 = (if al_truthy(is_type) { xa_avl_put(nm, true, vseen) } else { xa_avl_put(nm, true, xa_avl_put(hnm0, true, vseen)) });
+                let vseen1 = if al_truthy(is_type) {
+                    xa_avl_put(nm, true, vseen)
+                } else {
+                    xa_avl_put(nm, true, xa_avl_put(hnm0, true, vseen))
+                };
                 let tseen1 = (if al_truthy(is_type) { xa_avl_put(hnm0, true, tseen) } else { tseen });
-                let already = (if al_truthy(is_type) { (!(xa_avl_get(hnm0, tseen)).is_none()) } else { (!(xa_avl_get(hnm0, vseen)).is_none()) });
+                let already = if al_truthy(is_type) {
+                    (!(xa_avl_get(hnm0, tseen)).is_none())
+                } else {
+                    (!(xa_avl_get(hnm0, vseen)).is_none())
+                };
                 let facc1 = (if al_truthy(already) { forms_acc } else { cons(hf, forms_acc) });
                 let is_def = ((hhd == "def") || ((hhd == "defun") || ((hhd == "def-") || (hhd == "defun-local"))));
-                let hbody = (if (al_truthy(is_def) && already.is_none()) { nth(4, xa_split_defun_sig(tail(tail(tail(hf))))) } else { None });
-                let hlex = (if (al_truthy(is_def) && already.is_none()) { xa_umac_bind_ps_avl(nth(2, hf), None) } else { None });
-                let hsyms0 = (if al_truthy(already) { None } else { xa_umac_tag_val_syms(xa_umac_scan_eval_syms(xa_umac_push_lex_list(hbody, hlex, None), None), None) });
-                let hsyms1 = (if (al_truthy(is_def) && already.is_none()) { xa_umac_filter_type_syms(xa_umac_all_syms_loop(vec![hbody], None), tmap, hsyms0) } else { hsyms0 });
-                let hsyms = (if al_truthy(already) { None } else { xa_rev_prepend(xa_umac_helper_extra_syms(hf, vmap), hsyms1) });
+                let hbody = if (al_truthy(is_def) && already.is_none()) {
+                    nth(4, xa_split_defun_sig(tail(tail(tail(hf)))))
+                } else {
+                    None
+                };
+                let hlex = if (al_truthy(is_def) && already.is_none()) {
+                    xa_umac_bind_ps_avl(nth(2, hf), None)
+                } else {
+                    None
+                };
+                let hsyms0 = if al_truthy(already) {
+                    None
+                } else {
+                    xa_umac_tag_val_syms(xa_umac_scan_eval_syms(xa_umac_push_lex_list(hbody, hlex, None), None), None)
+                };
+                let hsyms1 = if (al_truthy(is_def) && already.is_none()) {
+                    xa_umac_filter_type_syms(xa_umac_all_syms_loop(vec![hbody], None), tmap, hsyms0)
+                } else {
+                    hsyms0
+                };
+                let hsyms = if al_truthy(already) {
+                    None
+                } else {
+                    xa_rev_prepend(xa_umac_helper_extra_syms(hf, vmap), hsyms1)
+                };
                 xa_umac_reach_loop(xa_rev_prepend(hsyms, rem), vmap, tmap, all_mset, vseen1, tseen1, facc1)
             }
         }
@@ -8936,7 +10458,13 @@ pub fn xa_umac_split_ready(macs: Val, all_mset: Val, vmap: Val, tmap: Val, ready
 /// Generate `let` bindings extracting fixed and `&rest` macro arguments from `__xam_args` inside a compiled macro function.
 pub fn xa_umac_build_bnds(fixed: Val, rest_sym: Val, idx: Val, acc: Val) -> Val {
     if fixed.is_none() {
-        reverse((if rest_sym.is_none() { acc } else { cons(vec![rest_sym, vec![sym("__xam_drop"), idx, sym("__xam_args")]], acc) }))
+        reverse(
+            if rest_sym.is_none() {
+                acc
+            } else {
+                cons(vec![rest_sym, vec![sym("__xam_drop"), idx, sym("__xam_args")]], acc)
+            }
+        )
     } else {
         xa_umac_build_bnds(tail(fixed), rest_sym, (idx + 1), cons(vec![head(fixed), vec![sym("nth"), idx, sym("__xam_args")]], acc))
     }
@@ -8954,7 +10482,27 @@ pub fn xa_umac_compile_one(idx: Val, mf: Val) -> Val {
     let body1 = xa_umac_rw_gs_eval(body0, None, 0, None);
     let bnds = xa_umac_build_bnds(fixed, rest_sym, 0, None);
     let inner = (if bnds.is_none() { body1 } else { vec![sym("let"), bnds, body1] });
-    let chk = (if rest_sym.is_none() { vec![sym("if"), vec![sym("not"), vec![sym("fx="), vec![sym("__xam_len"), sym("__xam_args"), 0], nfix]], vec![sym("error"), concat("Macro ", concat(mname, concat(" expects ", concat(nfix.to_string(), " arg(s)"))))], inner] } else { vec![sym("if"), vec![sym("fx<"), vec![sym("__xam_len"), sym("__xam_args"), 0], nfix], vec![sym("error"), concat("Macro ", concat(mname, concat(" expects at least ", concat(nfix.to_string(), " arg(s)"))))], inner] });
+    let chk = if rest_sym.is_none() {
+        vec![
+            sym("if"),
+            vec![sym("not"), vec![sym("fx="), vec![sym("__xam_len"), sym("__xam_args"), 0], nfix]],
+            vec![
+                sym("error"),
+                concat("Macro ", concat(mname, concat(" expects ", concat(nfix.to_string(), " arg(s)"))))
+            ],
+            inner
+        ]
+    } else {
+        vec![
+            sym("if"),
+            vec![sym("fx<"), vec![sym("__xam_len"), sym("__xam_args"), 0], nfix],
+            vec![
+                sym("error"),
+                concat("Macro ", concat(mname, concat(" expects at least ", concat(nfix.to_string(), " arg(s)"))))
+            ],
+            inner
+        ]
+    };
     let fn_sym = string_to_symbol(concat("__xam_m", idx.to_string()));
     vec![sym("def"), fn_sym, vec![sym("__xam_args"), sym("__xam_mid")], chk]
 }
@@ -8963,8 +10511,21 @@ pub fn xa_umac_compile_one(idx: Val, mf: Val) -> Val {
 pub fn xa_umac_compile_ready(ready: Val, idx: Val, fns_acc: Val, disp_acc: Val, is_acc: Val, ids_acc: Val) -> Val {
     if ready.is_none() {
         let is_fn = vec![sym("def"), sym("__xam_is"), vec![sym("h")], cons(sym("or"), reverse(is_acc))];
-        let disp_fn = vec![sym("def"), sym("__xam_call"), vec![sym("h"), sym("a"), sym("m")], cons(sym("cond"), reverse(cons(vec![true, vec![sym("error"), vec![sym("cat"), "Unknown macro: ", sym("h")]]], disp_acc)))];
-        let ids_fn = vec![sym("def"), sym("__xam_defids"), vec![sym("h")], cons(sym("cond"), reverse(cons(vec![true, None], ids_acc)))];
+        let disp_fn = vec![
+            sym("def"),
+            sym("__xam_call"),
+            vec![sym("h"), sym("a"), sym("m")],
+            cons(
+                sym("cond"),
+                reverse(cons(vec![true, vec![sym("error"), vec![sym("cat"), "Unknown macro: ", sym("h")]]], disp_acc))
+            )
+        ];
+        let ids_fn = vec![
+            sym("def"),
+            sym("__xam_defids"),
+            vec![sym("h")],
+            cons(sym("cond"), reverse(cons(vec![true, None], ids_acc)))
+        ];
         xa_append_fast(reverse(fns_acc), vec![is_fn, disp_fn, ids_fn])
     } else {
         let mf = head(ready);
@@ -8981,48 +10542,158 @@ pub fn xa_umac_compile_ready(ready: Val, idx: Val, fns_acc: Val, disp_acc: Val, 
 
 /// Return the embedded Stage-0 source string of the sandboxed CPS macro-expansion walker (`__xam_ev`, `__xam_co`, hygiene checks).
 pub fn xa_umac_walker_src() -> Val {
-    xa_join_rev({
-    let __th_1 = None;
-    let __th_2 = cons("(def __xam_mg (mid pfx) (sym (cat \"__mg_\" (str mid) \"_\" pfx)))\n", __th_1);
-    let __th_3 = cons("(def __xam_len (xs acc) (if (null xs) acc (if (pairp xs) (__xam_len (cdr xs) (fx+ acc 1)) -1)))\n", __th_2);
-    let __th_4 = cons("(def __xam_spl (x) (if (fx< (__xam_len x 0) 0) (error (cat \"unquote-splicing: expected proper list, got \" (format-sexp x))) x))\n", __th_3);
-    let __th_5 = cons("(def __xam_drop (n xs) (if (or (fx<= n 0) (null xs)) xs (__xam_drop (fx- n 1) (cdr xs))))\n", __th_4);
-    let __th_6 = cons("(def __xam_push_vec (v i n stk) (if (fx>= i n) stk (__xam_push_vec v (fx+ i 1) n (cons (at v i) stk))))\n", __th_5);
-    let __th_7 = cons("(def __xam_mgid_l (s i n acc) (if (fx>= i n) -1 (let ((c (at s i))) (cond ((fx= c 95) (if (fx> i 5) acc -1)) ((and (fx>= c 48) (fx<= c 57)) (__xam_mgid_l s (fx+ i 1) n (+ (* acc 10) (fx- c 48)))) (t -1)))))\n", __th_6);
-    let __th_8 = cons("(def __xam_mg_collect (stk am) (if (null stk) am (let ((x (car stk)) (rem (cdr stk))) (cond ((symbolp x) (let ((s (string-downcase (str x)))) (if (and (fx>= (len s) 7) (equal (sub s 0 5) \"__mg_\") (>= (__xam_mgid_l s 5 (len s) 0) 0)) (__xam_mg_collect rem (map-put am s t)) (__xam_mg_collect rem am)))) ((pairp x) (__xam_mg_collect (cons (car x) (cons (cdr x) rem)) am)) ((vecp x) (__xam_mg_collect (__xam_push_vec x 0 (len x) rem) am)) (t (__xam_mg_collect rem am))))))\n", __th_7);
-    let __th_9 = cons("(def __xam_ids_put (ids am) (if (null ids) am (__xam_ids_put (cdr ids) (map-put am (car ids) t))))\n", __th_8);
-    let __th_10 = cons("(def __xam_derived (s am i n) (cond ((fx>= i n) nil) ((let ((c (at s i))) (not (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90))))) (if (map-has am (sub s 0 i)) t (__xam_derived s am (fx+ i 1) n))) (t (__xam_derived s am (fx+ i 1) n))))\n", __th_9);
-    let __th_11 = cons("(def __xam_chk_out_l (stk args mid am hn gm) (if (null stk) gm (let ((x (car stk)) (rem (cdr stk))) (cond ((symbolp x) (let ((s (string-downcase (str x)))) (cond ((or (and (fx>= (len s) 5) (equal (sub s 0 5) \"__xa_\")) (and (fx>= (len s) 6) (equal (sub s 0 6) \"__xam_\"))) (error (cat \"Macro output cannot emit internal symbol \" (str x)))) ((and (fx>= (len s) 7) (equal (sub s 0 5) \"__mg_\")) (let ((id (__xam_mgid_l s 5 (len s) 0))) (cond ((< id 0) (__xam_chk_out_l rem args mid am hn gm)) ((= id mid) (__xam_chk_out_l rem args mid am hn (map-put gm s mid))) (t (let ((am2 (if (numberp am) (__xam_ids_put (__xam_defids hn) (__xam_mg_collect (list args) (make-map))) am))) (cond ((map-has am2 s) (__xam_chk_out_l rem args mid am2 hn gm)) ((and (__xam_derived s am2 7 (len s)) (let ((ow (map-get gm s))) (or (null ow) (equal ow mid)))) (__xam_chk_out_l rem args mid am2 hn (map-put gm s mid))) (t (error (cat \"Macro output cannot emit reserved gensym symbol \" (str x)))))))))) (t (__xam_chk_out_l rem args mid am hn gm))))) ((pairp x) (if (and (symbolp (car x)) (let ((sh (string-downcase (str (car x))))) (or (equal sh \"__xa_vec_lit\") (equal sh \"__xa_b_xa-try\") (equal sh \"__xa_b_error\")))) (__xam_chk_out_l (cons (cdr x) rem) args mid am hn gm) (__xam_chk_out_l (cons (car x) (cons (cdr x) rem)) args mid am hn gm))) ((vecp x) (__xam_chk_out_l (__xam_push_vec x 0 (len x) rem) args mid am hn gm)) (t (__xam_chk_out_l rem args mid am hn gm))))))\n", __th_10);
-    let __th_12 = cons("(def __xam_chk_out (ex args mid hn gm) (cons ex (__xam_chk_out_l (list ex) args mid 0 hn gm)))\n", __th_11);
-    let __th_13 = cons("(def __xam_has_loop (stk) (if (null stk) nil (let ((x (car stk)) (rem (cdr stk))) (cond ((symbolp x) (if (__xam_is (string-downcase (str x))) t (__xam_has_loop rem))) ((pairp x) (__xam_has_loop (cons (car x) (cons (cdr x) rem)))) (t (__xam_has_loop rem))))))\n", __th_12);
-    let __th_14 = cons("(def __xam_has_mac (x) (__xam_has_loop (list x)))\n", __th_13);
-    let __th_15 = cons("(def __xam_bind_one (p lex) (let ((s (if (pairp p) (car p) p))) (if (and (symbolp s) (not (null s))) (let ((sn (string-downcase (str s)))) (if (equal sn \"&rest\") lex (map-put lex sn t))) lex)))\n", __th_14);
-    let __th_16 = cons("(def __xam_bind_ps (ps lex) (if (null ps) lex (if (pairp ps) (__xam_bind_ps (cdr ps) (__xam_bind_one (car ps) lex)) (__xam_bind_one ps lex))))\n", __th_15);
-    let __th_17 = cons("(def __xam_pat_lex_l (stk lex) (if (null stk) lex (let ((p (car stk)) (rem (cdr stk))) (cond ((or (null p) (eq p t) (numberp p) (stringp p)) (__xam_pat_lex_l rem lex)) ((symbolp p) (let ((s (string-downcase (str p)))) (if (or (equal s \"_\") (equal s \"else\")) (__xam_pat_lex_l rem lex) (__xam_pat_lex_l rem (map-put lex s t))))) ((pairp p) (let ((hd (car p))) (if (and (symbolp hd) (or (equal (string-downcase (str hd)) \"quote\") (equal (string-downcase (str hd)) \"__xa_vec_lit\"))) (__xam_pat_lex_l rem lex) (__xam_pat_lex_l (cons (cdr p) rem) lex)))) (t (__xam_pat_lex_l rem lex))))))\n", __th_16);
-    let __th_18 = cons("(def __xam_pat_lex (pat lex) (__xam_pat_lex_l (list pat) lex))\n", __th_17);
-    let __th_19 = cons("(def __xam_cap_p (x) (or (and (symbolp x) (fx> (len (str x)) 1) (fx= (at (str x) 0) 33)) (and (pairp x) (symbolp (car x)) (fx> (len (str (car x))) 1) (fx= (at (str (car x)) 0) 33))))\n", __th_18);
-    let __th_20 = cons("(def __xam_qq_ev (form depth lex mid tot kstk) (if (null (pairp form)) (__xam_co form mid tot kstk) (let ((hd (car form)) (tl (cdr form))) (cond ((and (symbolp hd) (or (equal (string-downcase (str hd)) \"unquote\") (equal (string-downcase (str hd)) \"unquote-splicing\")) (pairp tl) (null (cdr tl))) (if (fx= depth 0) (__xam_ev (car tl) lex 0 mid tot (cons (list 15 hd) kstk)) (__xam_qq_ev (car tl) (fx- depth 1) lex mid tot (cons (list 15 hd) kstk)))) ((and (symbolp hd) (equal (string-downcase (str hd)) \"quasiquote\") (pairp tl) (null (cdr tl))) (__xam_qq_ev (car tl) (fx+ depth 1) lex mid tot (cons (list 15 hd) kstk))) (t (__xam_qq_ev hd depth lex mid tot (cons (list 13 tl depth lex) kstk)))))))\n", __th_19);
-    let __th_21 = cons("(def __xam_ev_list (xs lex mid tot kstk) (if (null xs) (__xam_co nil mid tot kstk) (__xam_ev (car xs) lex 0 mid tot (cons (list 0 nil (cdr xs) lex) kstk))))\n", __th_20);
-    let __th_22 = cons("(def __xam_ev_let_step (hd nd td body blex is-st olex mid tot kstk) (if (null td) (__xam_ev_list body blex mid tot (cons (list 1 (list hd (reverse nd))) kstk)) (let ((b0 (car td)) (nlex (if is-st blex olex))) (cond ((and (pairp b0) (fx= (__xam_len b0 0) 2)) (__xam_ev (nth 1 b0) nlex 0 mid tot (cons (list 2 hd nd (cdr td) body (car b0) (__xam_bind_one (car b0) blex) is-st olex) kstk))) ((and (pairp b0) (fx= (__xam_len b0 0) 1)) (__xam_ev_let_step hd (cons b0 nd) (cdr td) body (__xam_bind_one (car b0) blex) is-st olex mid tot kstk)) ((symbolp b0) (__xam_ev_let_step hd (cons b0 nd) (cdr td) body (__xam_bind_one b0 blex) is-st olex mid tot kstk)) (t (__xam_ev_list body blex mid tot (cons (list 1 (list hd (append (reverse nd) td))) kstk)))))))\n", __th_21);
-    let __th_23 = cons("(def __xam_ev_let (hd bnds body lex is-star mid tot kstk) (if (or (null bnds) (null (pairp bnds))) (__xam_ev_list body lex mid tot (cons (list 1 (list hd bnds)) kstk)) (__xam_ev_let_step hd nil bnds body lex is-star lex mid tot kstk)))\n", __th_22);
-    let __th_24 = cons("(def __xam_ev_cond (cls lex mid tot kstk) (if (null cls) (__xam_co nil mid tot kstk) (let ((cl (car cls))) (if (and (pairp cl) (fx>= (__xam_len cl 0) 1)) (__xam_ev_list cl lex mid tot (cons (list 5 nil (cdr cls) lex) kstk)) (__xam_co cls mid tot kstk)))))\n", __th_23);
-    let __th_25 = cons("(def __xam_ev_case (cls lex mid tot kstk) (if (null cls) (__xam_co nil mid tot kstk) (let ((cl (car cls))) (if (and (pairp cl) (fx>= (__xam_len cl 0) 1)) (__xam_ev_list (cdr cl) lex mid tot (cons (list 6 nil (cdr cls) (car cl) lex) kstk)) (__xam_co cls mid tot kstk)))))\n", __th_24);
-    let __th_26 = cons("(def __xam_ev_match_cl (cl done rest isrecv lex mid tot kstk) (if (or (null (pairp cl)) (fx< (__xam_len cl 0) 2)) (__xam_co cl mid tot (cons (list 16 done rest isrecv lex) kstk)) (let ((pat (car cl)) (crem (cdr cl))) (cond ((and isrecv (pairp pat) (symbolp (car pat)) (equal (string-downcase (str (car pat))) \":after\") (pairp (cdr pat))) (__xam_ev (nth 1 pat) lex 0 mid tot (cons (list 10 done rest (car pat) crem isrecv lex) kstk))) (t (let ((nlex (__xam_pat_lex pat lex))) (if (and (symbolp (car crem)) (equal (string-downcase (str (car crem))) \":when\") (pairp (cdr crem)) (pairp (cdr (cdr crem)))) (__xam_ev (nth 1 crem) nlex 0 mid tot (cons (list 8 done rest pat (car crem) (cdr (cdr crem)) isrecv lex nlex) kstk)) (__xam_ev_list crem nlex mid tot (cons (list 9 done rest pat nil isrecv lex) kstk)))))))))\n", __th_25);
-    let __th_27 = cons("(def __xam_ev_match (cls isrecv lex mid tot kstk) (if (null cls) (__xam_co nil mid tot kstk) (__xam_ev_match_cl (car cls) nil (cdr cls) isrecv lex mid tot kstk)))\n", __th_26);
-    let __th_28 = cons("(def __xam_ev_tstep (st done rest lex mid tot kstk) (if (and (pairp st) (fx>= (__xam_len st 0) 1)) (if (symbolp (car st)) (__xam_ev_list (cdr st) lex mid tot (cons (list 12 done rest (car st) t lex) kstk)) (__xam_ev_list st lex mid tot (cons (list 12 done rest nil nil lex) kstk))) (__xam_co st mid tot (cons (list 12 done rest nil nil lex) kstk))))\n", __th_27);
-    let __th_29 = cons("(def __xam_ev (expr lex step mid tot kstk) (cond ((null (pairp expr)) (__xam_co expr mid tot kstk)) ((and (fx= step 0) (null (__xam_has_mac expr))) (__xam_co expr mid tot kstk)) ((fx< (__xam_len expr 0) 0) (if (and (symbolp (car expr)) (__xam_is (string-downcase (str (car expr)))) (null (map-has lex (string-downcase (str (car expr)))))) (error (cat \"Malformed macro call: improper argument list in \" (str (car expr)))) (__xam_co expr mid tot kstk))) (t (let ((hd (car expr)) (args (cdr expr))) (if (null (symbolp hd)) (__xam_ev_list expr lex mid tot kstk) (let ((hn (string-downcase (str hd)))) (cond ((or (equal hn \"quote\") (equal hn \"__xa_vec_lit\")) (__xam_co expr mid tot kstk)) ((and (equal hn \"quasiquote\") (pairp args) (null (cdr args))) (__xam_qq_ev (car args) 0 lex mid tot (cons (list 15 hd) kstk))) ((and (__xam_is hn) (null (map-has lex hn))) (cond ((fx>= step 256) (error (cat \"Macro expansion depth limit exceeded in \" hn))) ((fx>= (car tot) 200000) (error \"Macro expansion count limit exceeded\")) (t (let ((cr (__xam_chk_out (__xam_call hn args mid) args mid hn (cdr tot)))) (__xam_ev (car cr) lex (fx+ step 1) (+ mid 1) (cons (fx+ (car tot) 1) (cdr cr)) kstk))))) ((or (equal hn \"let\") (equal hn \"par-let\")) (if (pairp args) (__xam_ev_let hd (car args) (cdr args) lex nil mid tot kstk) (__xam_co expr mid tot kstk))) ((equal hn \"let*\") (if (pairp args) (__xam_ev_let hd (car args) (cdr args) lex t mid tot kstk) (__xam_co expr mid tot kstk))) ((or (equal hn \"bind\") (equal hn \"mv-let\")) (if (and (pairp args) (pairp (cdr args))) (__xam_ev (nth 1 args) lex 0 mid tot (cons (list 3 hd (car args) (cdr (cdr args)) (__xam_bind_ps (car args) lex)) kstk)) (__xam_co expr mid tot kstk))) ((equal hn \"lambda\") (if (pairp args) (__xam_ev_list (cdr args) (__xam_bind_ps (car args) lex) mid tot (cons (list 1 (list hd (car args))) kstk)) (__xam_co expr mid tot kstk))) ((equal hn \"cond\") (__xam_ev_cond args lex mid tot (cons (list 1 (list hd)) kstk))) ((equal hn \"case\") (if (pairp args) (__xam_ev (car args) lex 0 mid tot (cons (list 4 hd (cdr args) lex) kstk)) (__xam_co expr mid tot kstk))) ((equal hn \"match\") (if (pairp args) (__xam_ev (car args) lex 0 mid tot (cons (list 7 hd (cdr args) lex) kstk)) (__xam_co expr mid tot kstk))) ((equal hn \"recv-match\") (__xam_ev_match args t lex mid tot (cons (list 1 (list hd)) kstk))) ((equal hn \"->>\") (if (pairp args) (__xam_ev (car args) lex 0 mid tot (cons (list 11 hd (cdr args) lex) kstk)) (__xam_co expr mid tot kstk))) (t (__xam_ev_list args lex mid tot (cons (list 1 (list hd)) kstk))))))))))\n", __th_28);
-    let __th_30 = cons("(def __xam_co (val mid tot kstk) (if (null kstk) (list val mid tot) (let* ((fr (car kstk)) (rem (cdr kstk)) (k (car fr))) (cond ((fx= k 0) (let ((nd (cons val (nth 1 fr))) (td (nth 2 fr))) (if (null td) (__xam_co (reverse nd) mid tot rem) (__xam_ev (car td) (nth 3 fr) 0 mid tot (cons (list 0 nd (cdr td) (nth 3 fr)) rem))))) ((fx= k 1) (__xam_co (append (nth 1 fr) val) mid tot rem)) ((fx= k 2) (__xam_ev_let_step (nth 1 fr) (cons (list (nth 5 fr) val) (nth 2 fr)) (nth 3 fr) (nth 4 fr) (nth 6 fr) (nth 7 fr) (nth 8 fr) mid tot rem)) ((fx= k 3) (__xam_ev_list (nth 3 fr) (nth 4 fr) mid tot (cons (list 1 (list (nth 1 fr) (nth 2 fr) val)) rem))) ((fx= k 4) (__xam_ev_case (nth 2 fr) (nth 3 fr) mid tot (cons (list 1 (list (nth 1 fr) val)) rem))) ((fx= k 5) (let ((nd (cons val (nth 1 fr))) (td (nth 2 fr))) (if (null td) (__xam_co (reverse nd) mid tot rem) (let ((cl (car td))) (if (and (pairp cl) (fx>= (__xam_len cl 0) 1)) (__xam_ev_list cl (nth 3 fr) mid tot (cons (list 5 nd (cdr td) (nth 3 fr)) rem)) (__xam_co (append (reverse nd) td) mid tot rem)))))) ((fx= k 6) (let ((nd (cons (cons (nth 3 fr) val) (nth 1 fr))) (td (nth 2 fr))) (if (null td) (__xam_co (reverse nd) mid tot rem) (let ((cl (car td))) (if (and (pairp cl) (fx>= (__xam_len cl 0) 1)) (__xam_ev_list (cdr cl) (nth 4 fr) mid tot (cons (list 6 nd (cdr td) (car cl) (nth 4 fr)) rem)) (__xam_co (append (reverse nd) td) mid tot rem)))))) ((fx= k 7) (__xam_ev_match (nth 2 fr) nil (nth 3 fr) mid tot (cons (list 1 (list (nth 1 fr) val)) rem))) ((fx= k 8) (__xam_ev_list (nth 5 fr) (nth 8 fr) mid tot (cons (list 9 (nth 1 fr) (nth 2 fr) (nth 3 fr) (list (nth 4 fr) val) (nth 6 fr) (nth 7 fr)) rem))) ((fx= k 9) (let* ((cl (cons (nth 3 fr) (append (nth 4 fr) val))) (nd (cons cl (nth 1 fr))) (td (nth 2 fr))) (if (null td) (__xam_co (reverse nd) mid tot rem) (__xam_ev_match_cl (car td) nd (cdr td) (nth 5 fr) (nth 6 fr) mid tot rem)))) ((fx= k 10) (__xam_ev_list (nth 4 fr) (nth 6 fr) mid tot (cons (list 9 (nth 1 fr) (nth 2 fr) (list (nth 3 fr) val) nil (nth 5 fr) (nth 6 fr)) rem))) ((fx= k 11) (let ((td (nth 2 fr))) (if (null td) (__xam_co (list (nth 1 fr) val) mid tot rem) (__xam_ev_tstep (car td) nil (cdr td) (nth 3 fr) mid tot (cons (list 1 (list (nth 1 fr) val)) rem))))) ((fx= k 12) (let* ((st (if (nth 4 fr) (cons (nth 3 fr) val) val)) (nd (cons st (nth 1 fr))) (td (nth 2 fr))) (if (null td) (__xam_co (reverse nd) mid tot rem) (__xam_ev_tstep (car td) nd (cdr td) (nth 5 fr) mid tot rem)))) ((fx= k 13) (__xam_qq_ev (nth 1 fr) (nth 2 fr) (nth 3 fr) mid tot (cons (list 14 val) rem))) ((fx= k 14) (__xam_co (cons (nth 1 fr) val) mid tot rem)) ((fx= k 15) (__xam_co (list (nth 1 fr) val) mid tot rem)) (t (let ((nd (cons val (nth 1 fr))) (td (nth 2 fr))) (if (null td) (__xam_co (reverse nd) mid tot rem) (__xam_ev_match_cl (car td) nd (cdr td) (nth 3 fr) (nth 4 fr) mid tot rem))))))))\n", __th_29);
-    let __th_31 = cons("(def __xam_exp_top_mac (f step mid tot) (if (and (pairp f) (symbolp (car f)) (__xam_is (string-downcase (str (car f))))) (cond ((fx< (__xam_len f 0) 0) (error (cat \"Malformed macro call: improper argument list in \" (str (car f))))) ((fx>= step 256) (error (cat \"Macro expansion depth limit exceeded in \" (str (car f))))) ((fx>= (car tot) 200000) (error \"Macro expansion count limit exceeded\")) (t (let ((cr (__xam_chk_out (__xam_call (string-downcase (str (car f))) (cdr f) mid) (cdr f) mid (string-downcase (str (car f))) (cdr tot)))) (__xam_exp_top_mac (car cr) (fx+ step 1) (+ mid 1) (cons (fx+ (car tot) 1) (cdr cr)))))) (list f mid tot)))\n", __th_30);
-    let __th_32 = cons("(def __xam_wrap_mtop_onto (own xs acc) (if (null xs) acc (__xam_wrap_mtop_onto own (cdr xs) (cons (list '__xa_mod_top own (car xs)) acc))))\n", __th_31);
-    let __th_33 = cons("(def __xam_exp_ps (ps lex mid tot acc) (if (null ps) (list (reverse acc) mid tot) (let ((p (car ps))) (if (and (pairp p) (fx= (__xam_len p 0) 3)) (let ((r (__xam_ev (nth 2 p) lex 0 mid tot nil))) (__xam_exp_ps (cdr ps) lex (nth 1 r) (nth 2 r) (cons (list (car p) (nth 1 p) (car r)) acc))) (__xam_exp_ps (cdr ps) lex mid tot (cons p acc))))))\n", __th_32);
-    let __th_34 = cons("(def __xam_has_res_l (stk) (if (null stk) nil (let ((x (car stk)) (rem (cdr stk))) (cond ((symbolp x) (if (equal (string-downcase (str x)) \"result\") t (__xam_has_res_l rem))) ((pairp x) (let ((hd (car x))) (if (and (symbolp hd) (or (equal (string-downcase (str hd)) \"quote\") (equal (string-downcase (str hd)) \"__xa_vec_lit\"))) (__xam_has_res_l rem) (__xam_has_res_l (cons (car x) (cons (cdr x) rem)))))) (t (__xam_has_res_l rem))))))\n", __th_33);
-    let __th_35 = cons("(def __xam_tctor_p (x) (and (pairp x) (symbolp (car x)) (let ((hn (string-downcase (str (car x))))) (or (equal hn \"vec\") (equal hn \"list\") (equal hn \"values\") (equal hn \"fn\") (equal hn \"struct\")))))\n", __th_34);
-    let __th_36 = cons("(def __xam_ret_ref_p (rt) (if (and (pairp rt) (fx= (__xam_len rt 0) 2) (pairp (nth 1 rt))) (let ((t0 (car rt)) (p0 (nth 1 rt))) (if (symbolp t0) (let ((ts (string-downcase (str t0)))) (cond ((or (equal ts \"values\") (equal ts \"fn\") (equal ts \"struct\")) nil) ((or (equal ts \"list\") (equal ts \"vec\")) (or (__xam_has_res_l (list p0)) (not (__xam_tctor_p p0)))) (t t))) t)) nil))\n", __th_35);
-    let __th_37 = cons("(def __xam_exp_rest (rest lex mid tot) (cond ((and (pairp rest) (symbolp (car rest)) (equal (str (car rest)) \"->\") (pairp (cdr rest)) (pairp (cdr (cdr rest)))) (let* ((rt (nth 1 rest)) (aft (cdr (cdr rest))) (rt2 (if (__xam_ret_ref_p rt) (let ((r0 (__xam_ev (nth 1 rt) (map-put lex \"result\" t) 0 mid tot nil))) (list (list (car rt) (car r0)) (nth 1 r0) (nth 2 r0))) (list rt mid tot))) (rtv (car rt2)) (m1 (nth 1 rt2)) (t1 (nth 2 rt2))) (if (and (pairp aft) (__xam_cap_p (car aft)) (pairp (cdr aft))) (let ((r1 (__xam_ev_list (cdr aft) lex m1 t1 nil))) (list (cons (car rest) (cons rtv (cons (car aft) (car r1)))) (nth 1 r1) (nth 2 r1))) (let ((r1 (__xam_ev_list aft lex m1 t1 nil))) (list (cons (car rest) (cons rtv (car r1))) (nth 1 r1) (nth 2 r1)))))) ((and (pairp rest) (__xam_cap_p (car rest)) (pairp (cdr rest))) (let ((r1 (__xam_ev_list (cdr rest) lex mid tot nil))) (list (cons (car rest) (car r1)) (nth 1 r1) (nth 2 r1)))) (t (__xam_ev_list rest lex mid tot nil))))\n", __th_36);
-    let __th_38 = cons("(def __xam_top_loop (todo mid tot acc) (if (null todo) (list (reverse acc) mid tot) (let ((f (car todo)) (rem (cdr todo))) (if (and (pairp f) (symbolp (car f))) (let ((hn (string-downcase (str (car f))))) (cond ((equal hn \"module\") (error \"Macro expansion cannot emit (module ...) declarations\")) ((equal hn \"defmacro\") (if (and (pairp (cdr f)) (symbolp (nth 1 f)) (__xam_is (string-downcase (str (nth 1 f))))) (__xam_top_loop rem mid tot acc) (if (and (__xam_has_mac f) (fx>= (__xam_len f 0) 4)) (let* ((lex (__xam_bind_ps (nth 2 f) (make-map))) (r (__xam_ev_list (cdr (cdr (cdr f))) lex mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (cons (cons (car f) (cons (nth 1 f) (cons (nth 2 f) (car r)))) acc))) (__xam_top_loop rem mid tot (cons f acc))))) ((__xam_is hn) (let* ((r (__xam_exp_top_mac f 0 mid tot)) (ef (car r)) (m1 (nth 1 r)) (t1 (nth 2 r))) (if (and (pairp ef) (symbolp (car ef)) (equal (string-downcase (str (car ef))) \"progn\") (fx>= (__xam_len ef 0) 1)) (__xam_top_loop (append (cdr ef) rem) m1 t1 acc) (__xam_top_loop (cons ef rem) m1 t1 acc)))) ((and (equal hn \"progn\") (fx>= (__xam_len f 0) 1)) (__xam_top_loop (append (cdr f) rem) mid tot acc)) ((or (equal hn \"struct\") (equal hn \"defstruct\") (equal hn \"data\") (equal hn \"export\") (equal hn \"__xa_struct_meta\") (equal hn \"__xa_data_meta\") (equal hn \"__xa_mod_priv_meta\")) (__xam_top_loop rem mid tot (cons f acc))) ((null (__xam_has_mac f)) (__xam_top_loop rem mid tot (cons f acc))) ((and (or (equal hn \"def\") (equal hn \"defun\") (equal hn \"def-\") (equal hn \"defun-local\")) (fx>= (__xam_len f 0) 4)) (let* ((ps (nth 2 f)) (lex (__xam_bind_ps ps (make-map))) (pr (__xam_exp_ps ps lex mid tot nil)) (rr (__xam_exp_rest (cdr (cdr (cdr f))) lex (nth 1 pr) (nth 2 pr)))) (__xam_top_loop rem (nth 1 rr) (nth 2 rr) (cons (cons (car f) (cons (nth 1 f) (cons (car pr) (car rr)))) acc)))) ((and (or (equal hn \"law\") (equal hn \"bidi-law\") (equal hn \"verify-theorem\")) (fx= (__xam_len f 0) 5)) (let* ((lex (__xam_bind_ps (nth 2 f) (make-map))) (r1 (__xam_ev (nth 3 f) lex 0 mid tot nil)) (r2 (__xam_ev (nth 4 f) lex 0 (nth 1 r1) (nth 2 r1) nil))) (__xam_top_loop rem (nth 1 r2) (nth 2 r2) (cons (list (car f) (nth 1 f) (nth 2 f) (car r1) (car r2)) acc)))) ((and (equal hn \"__xa_mod_top\") (fx= (__xam_len f 0) 3)) (let* ((own (nth 1 f)) (inn (nth 2 f)) (r (__xam_top_loop (list inn) mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (__xam_wrap_mtop_onto own (car r) acc)))) (t (let ((r (__xam_ev f (make-map) 0 mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (cons (car r) acc)))))) (if (null (__xam_has_mac f)) (__xam_top_loop rem mid tot (cons f acc)) (let ((r (__xam_ev f (make-map) 0 mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (cons (car r) acc))))))))\n", __th_37);
-    let __th_39 = cons("(def __xam_expand_batch_l (pairs mid tot acc) (if (null pairs) (list (reverse acc) mid (car tot)) (let* ((p (car pairs)) (r (__xam_top_loop (list (cdr p)) mid tot nil))) (__xam_expand_batch_l (cdr pairs) (nth 1 r) (nth 2 r) (cons (cons (car p) (car r)) acc)))))\n", __th_38);
-    cons("(def __xam_expand_batch (pairs start-id start-tot seed-mgs) (__xam_expand_batch_l pairs start-id (cons start-tot (__xam_ids_put seed-mgs (__xam_mg_collect (list pairs) (make-map)))) nil))\n", __th_39)
-})
+    xa_join_rev(
+        {
+            let __th_1 = None;
+            let __th_2 = cons("(def __xam_mg (mid pfx) (sym (cat \"__mg_\" (str mid) \"_\" pfx)))\n", __th_1);
+            let __th_3 = cons(
+                "(def __xam_len (xs acc) (if (null xs) acc (if (pairp xs) (__xam_len (cdr xs) (fx+ acc 1)) -1)))\n",
+                __th_2
+            );
+            let __th_4 = cons(
+                "(def __xam_spl (x) (if (fx< (__xam_len x 0) 0) (error (cat \"unquote-splicing: expected proper list, got \" (format-sexp x))) x))\n",
+                __th_3
+            );
+            let __th_5 = cons(
+                "(def __xam_drop (n xs) (if (or (fx<= n 0) (null xs)) xs (__xam_drop (fx- n 1) (cdr xs))))\n",
+                __th_4
+            );
+            let __th_6 = cons(
+                "(def __xam_push_vec (v i n stk) (if (fx>= i n) stk (__xam_push_vec v (fx+ i 1) n (cons (at v i) stk))))\n",
+                __th_5
+            );
+            let __th_7 = cons(
+                "(def __xam_mgid_l (s i n acc) (if (fx>= i n) -1 (let ((c (at s i))) (cond ((fx= c 95) (if (fx> i 5) acc -1)) ((and (fx>= c 48) (fx<= c 57)) (__xam_mgid_l s (fx+ i 1) n (+ (* acc 10) (fx- c 48)))) (t -1)))))\n",
+                __th_6
+            );
+            let __th_8 = cons(
+                "(def __xam_mg_collect (stk am) (if (null stk) am (let ((x (car stk)) (rem (cdr stk))) (cond ((symbolp x) (let ((s (string-downcase (str x)))) (if (and (fx>= (len s) 7) (equal (sub s 0 5) \"__mg_\") (>= (__xam_mgid_l s 5 (len s) 0) 0)) (__xam_mg_collect rem (map-put am s t)) (__xam_mg_collect rem am)))) ((pairp x) (__xam_mg_collect (cons (car x) (cons (cdr x) rem)) am)) ((vecp x) (__xam_mg_collect (__xam_push_vec x 0 (len x) rem) am)) (t (__xam_mg_collect rem am))))))\n",
+                __th_7
+            );
+            let __th_9 = cons(
+                "(def __xam_ids_put (ids am) (if (null ids) am (__xam_ids_put (cdr ids) (map-put am (car ids) t))))\n",
+                __th_8
+            );
+            let __th_10 = cons(
+                "(def __xam_derived (s am i n) (cond ((fx>= i n) nil) ((let ((c (at s i))) (not (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90))))) (if (map-has am (sub s 0 i)) t (__xam_derived s am (fx+ i 1) n))) (t (__xam_derived s am (fx+ i 1) n))))\n",
+                __th_9
+            );
+            let __th_11 = cons(
+                "(def __xam_chk_out_l (stk args mid am hn gm) (if (null stk) gm (let ((x (car stk)) (rem (cdr stk))) (cond ((symbolp x) (let ((s (string-downcase (str x)))) (cond ((or (and (fx>= (len s) 5) (equal (sub s 0 5) \"__xa_\")) (and (fx>= (len s) 6) (equal (sub s 0 6) \"__xam_\"))) (error (cat \"Macro output cannot emit internal symbol \" (str x)))) ((and (fx>= (len s) 7) (equal (sub s 0 5) \"__mg_\")) (let ((id (__xam_mgid_l s 5 (len s) 0))) (cond ((< id 0) (__xam_chk_out_l rem args mid am hn gm)) ((= id mid) (__xam_chk_out_l rem args mid am hn (map-put gm s mid))) (t (let ((am2 (if (numberp am) (__xam_ids_put (__xam_defids hn) (__xam_mg_collect (list args) (make-map))) am))) (cond ((map-has am2 s) (__xam_chk_out_l rem args mid am2 hn gm)) ((and (__xam_derived s am2 7 (len s)) (let ((ow (map-get gm s))) (or (null ow) (equal ow mid)))) (__xam_chk_out_l rem args mid am2 hn (map-put gm s mid))) (t (error (cat \"Macro output cannot emit reserved gensym symbol \" (str x)))))))))) (t (__xam_chk_out_l rem args mid am hn gm))))) ((pairp x) (if (and (symbolp (car x)) (let ((sh (string-downcase (str (car x))))) (or (equal sh \"__xa_vec_lit\") (equal sh \"__xa_b_xa-try\") (equal sh \"__xa_b_error\")))) (__xam_chk_out_l (cons (cdr x) rem) args mid am hn gm) (__xam_chk_out_l (cons (car x) (cons (cdr x) rem)) args mid am hn gm))) ((vecp x) (__xam_chk_out_l (__xam_push_vec x 0 (len x) rem) args mid am hn gm)) (t (__xam_chk_out_l rem args mid am hn gm))))))\n",
+                __th_10
+            );
+            let __th_12 = cons(
+                "(def __xam_chk_out (ex args mid hn gm) (cons ex (__xam_chk_out_l (list ex) args mid 0 hn gm)))\n",
+                __th_11
+            );
+            let __th_13 = cons(
+                "(def __xam_has_loop (stk) (if (null stk) nil (let ((x (car stk)) (rem (cdr stk))) (cond ((symbolp x) (if (__xam_is (string-downcase (str x))) t (__xam_has_loop rem))) ((pairp x) (__xam_has_loop (cons (car x) (cons (cdr x) rem)))) (t (__xam_has_loop rem))))))\n",
+                __th_12
+            );
+            let __th_14 = cons("(def __xam_has_mac (x) (__xam_has_loop (list x)))\n", __th_13);
+            let __th_15 = cons(
+                "(def __xam_bind_one (p lex) (let ((s (if (pairp p) (car p) p))) (if (and (symbolp s) (not (null s))) (let ((sn (string-downcase (str s)))) (if (equal sn \"&rest\") lex (map-put lex sn t))) lex)))\n",
+                __th_14
+            );
+            let __th_16 = cons(
+                "(def __xam_bind_ps (ps lex) (if (null ps) lex (if (pairp ps) (__xam_bind_ps (cdr ps) (__xam_bind_one (car ps) lex)) (__xam_bind_one ps lex))))\n",
+                __th_15
+            );
+            let __th_17 = cons(
+                "(def __xam_pat_lex_l (stk lex) (if (null stk) lex (let ((p (car stk)) (rem (cdr stk))) (cond ((or (null p) (eq p t) (numberp p) (stringp p)) (__xam_pat_lex_l rem lex)) ((symbolp p) (let ((s (string-downcase (str p)))) (if (or (equal s \"_\") (equal s \"else\")) (__xam_pat_lex_l rem lex) (__xam_pat_lex_l rem (map-put lex s t))))) ((pairp p) (let ((hd (car p))) (if (and (symbolp hd) (or (equal (string-downcase (str hd)) \"quote\") (equal (string-downcase (str hd)) \"__xa_vec_lit\"))) (__xam_pat_lex_l rem lex) (__xam_pat_lex_l (cons (cdr p) rem) lex)))) (t (__xam_pat_lex_l rem lex))))))\n",
+                __th_16
+            );
+            let __th_18 = cons("(def __xam_pat_lex (pat lex) (__xam_pat_lex_l (list pat) lex))\n", __th_17);
+            let __th_19 = cons(
+                "(def __xam_cap_p (x) (or (and (symbolp x) (fx> (len (str x)) 1) (fx= (at (str x) 0) 33)) (and (pairp x) (symbolp (car x)) (fx> (len (str (car x))) 1) (fx= (at (str (car x)) 0) 33))))\n",
+                __th_18
+            );
+            let __th_20 = cons(
+                "(def __xam_qq_ev (form depth lex mid tot kstk) (if (null (pairp form)) (__xam_co form mid tot kstk) (let ((hd (car form)) (tl (cdr form))) (cond ((and (symbolp hd) (or (equal (string-downcase (str hd)) \"unquote\") (equal (string-downcase (str hd)) \"unquote-splicing\")) (pairp tl) (null (cdr tl))) (if (fx= depth 0) (__xam_ev (car tl) lex 0 mid tot (cons (list 15 hd) kstk)) (__xam_qq_ev (car tl) (fx- depth 1) lex mid tot (cons (list 15 hd) kstk)))) ((and (symbolp hd) (equal (string-downcase (str hd)) \"quasiquote\") (pairp tl) (null (cdr tl))) (__xam_qq_ev (car tl) (fx+ depth 1) lex mid tot (cons (list 15 hd) kstk))) (t (__xam_qq_ev hd depth lex mid tot (cons (list 13 tl depth lex) kstk)))))))\n",
+                __th_19
+            );
+            let __th_21 = cons(
+                "(def __xam_ev_list (xs lex mid tot kstk) (if (null xs) (__xam_co nil mid tot kstk) (__xam_ev (car xs) lex 0 mid tot (cons (list 0 nil (cdr xs) lex) kstk))))\n",
+                __th_20
+            );
+            let __th_22 = cons(
+                "(def __xam_ev_let_step (hd nd td body blex is-st olex mid tot kstk) (if (null td) (__xam_ev_list body blex mid tot (cons (list 1 (list hd (reverse nd))) kstk)) (let ((b0 (car td)) (nlex (if is-st blex olex))) (cond ((and (pairp b0) (fx= (__xam_len b0 0) 2)) (__xam_ev (nth 1 b0) nlex 0 mid tot (cons (list 2 hd nd (cdr td) body (car b0) (__xam_bind_one (car b0) blex) is-st olex) kstk))) ((and (pairp b0) (fx= (__xam_len b0 0) 1)) (__xam_ev_let_step hd (cons b0 nd) (cdr td) body (__xam_bind_one (car b0) blex) is-st olex mid tot kstk)) ((symbolp b0) (__xam_ev_let_step hd (cons b0 nd) (cdr td) body (__xam_bind_one b0 blex) is-st olex mid tot kstk)) (t (__xam_ev_list body blex mid tot (cons (list 1 (list hd (append (reverse nd) td))) kstk)))))))\n",
+                __th_21
+            );
+            let __th_23 = cons(
+                "(def __xam_ev_let (hd bnds body lex is-star mid tot kstk) (if (or (null bnds) (null (pairp bnds))) (__xam_ev_list body lex mid tot (cons (list 1 (list hd bnds)) kstk)) (__xam_ev_let_step hd nil bnds body lex is-star lex mid tot kstk)))\n",
+                __th_22
+            );
+            let __th_24 = cons(
+                "(def __xam_ev_cond (cls lex mid tot kstk) (if (null cls) (__xam_co nil mid tot kstk) (let ((cl (car cls))) (if (and (pairp cl) (fx>= (__xam_len cl 0) 1)) (__xam_ev_list cl lex mid tot (cons (list 5 nil (cdr cls) lex) kstk)) (__xam_co cls mid tot kstk)))))\n",
+                __th_23
+            );
+            let __th_25 = cons(
+                "(def __xam_ev_case (cls lex mid tot kstk) (if (null cls) (__xam_co nil mid tot kstk) (let ((cl (car cls))) (if (and (pairp cl) (fx>= (__xam_len cl 0) 1)) (__xam_ev_list (cdr cl) lex mid tot (cons (list 6 nil (cdr cls) (car cl) lex) kstk)) (__xam_co cls mid tot kstk)))))\n",
+                __th_24
+            );
+            let __th_26 = cons(
+                "(def __xam_ev_match_cl (cl done rest isrecv lex mid tot kstk) (if (or (null (pairp cl)) (fx< (__xam_len cl 0) 2)) (__xam_co cl mid tot (cons (list 16 done rest isrecv lex) kstk)) (let ((pat (car cl)) (crem (cdr cl))) (cond ((and isrecv (pairp pat) (symbolp (car pat)) (equal (string-downcase (str (car pat))) \":after\") (pairp (cdr pat))) (__xam_ev (nth 1 pat) lex 0 mid tot (cons (list 10 done rest (car pat) crem isrecv lex) kstk))) (t (let ((nlex (__xam_pat_lex pat lex))) (if (and (symbolp (car crem)) (equal (string-downcase (str (car crem))) \":when\") (pairp (cdr crem)) (pairp (cdr (cdr crem)))) (__xam_ev (nth 1 crem) nlex 0 mid tot (cons (list 8 done rest pat (car crem) (cdr (cdr crem)) isrecv lex nlex) kstk)) (__xam_ev_list crem nlex mid tot (cons (list 9 done rest pat nil isrecv lex) kstk)))))))))\n",
+                __th_25
+            );
+            let __th_27 = cons(
+                "(def __xam_ev_match (cls isrecv lex mid tot kstk) (if (null cls) (__xam_co nil mid tot kstk) (__xam_ev_match_cl (car cls) nil (cdr cls) isrecv lex mid tot kstk)))\n",
+                __th_26
+            );
+            let __th_28 = cons(
+                "(def __xam_ev_tstep (st done rest lex mid tot kstk) (if (and (pairp st) (fx>= (__xam_len st 0) 1)) (if (symbolp (car st)) (__xam_ev_list (cdr st) lex mid tot (cons (list 12 done rest (car st) t lex) kstk)) (__xam_ev_list st lex mid tot (cons (list 12 done rest nil nil lex) kstk))) (__xam_co st mid tot (cons (list 12 done rest nil nil lex) kstk))))\n",
+                __th_27
+            );
+            let __th_29 = cons(
+                "(def __xam_ev (expr lex step mid tot kstk) (cond ((null (pairp expr)) (__xam_co expr mid tot kstk)) ((and (fx= step 0) (null (__xam_has_mac expr))) (__xam_co expr mid tot kstk)) ((fx< (__xam_len expr 0) 0) (if (and (symbolp (car expr)) (__xam_is (string-downcase (str (car expr)))) (null (map-has lex (string-downcase (str (car expr)))))) (error (cat \"Malformed macro call: improper argument list in \" (str (car expr)))) (__xam_co expr mid tot kstk))) (t (let ((hd (car expr)) (args (cdr expr))) (if (null (symbolp hd)) (__xam_ev_list expr lex mid tot kstk) (let ((hn (string-downcase (str hd)))) (cond ((or (equal hn \"quote\") (equal hn \"__xa_vec_lit\")) (__xam_co expr mid tot kstk)) ((and (equal hn \"quasiquote\") (pairp args) (null (cdr args))) (__xam_qq_ev (car args) 0 lex mid tot (cons (list 15 hd) kstk))) ((and (__xam_is hn) (null (map-has lex hn))) (cond ((fx>= step 256) (error (cat \"Macro expansion depth limit exceeded in \" hn))) ((fx>= (car tot) 200000) (error \"Macro expansion count limit exceeded\")) (t (let ((cr (__xam_chk_out (__xam_call hn args mid) args mid hn (cdr tot)))) (__xam_ev (car cr) lex (fx+ step 1) (+ mid 1) (cons (fx+ (car tot) 1) (cdr cr)) kstk))))) ((or (equal hn \"let\") (equal hn \"par-let\")) (if (pairp args) (__xam_ev_let hd (car args) (cdr args) lex nil mid tot kstk) (__xam_co expr mid tot kstk))) ((equal hn \"let*\") (if (pairp args) (__xam_ev_let hd (car args) (cdr args) lex t mid tot kstk) (__xam_co expr mid tot kstk))) ((or (equal hn \"bind\") (equal hn \"mv-let\")) (if (and (pairp args) (pairp (cdr args))) (__xam_ev (nth 1 args) lex 0 mid tot (cons (list 3 hd (car args) (cdr (cdr args)) (__xam_bind_ps (car args) lex)) kstk)) (__xam_co expr mid tot kstk))) ((equal hn \"lambda\") (if (pairp args) (__xam_ev_list (cdr args) (__xam_bind_ps (car args) lex) mid tot (cons (list 1 (list hd (car args))) kstk)) (__xam_co expr mid tot kstk))) ((equal hn \"cond\") (__xam_ev_cond args lex mid tot (cons (list 1 (list hd)) kstk))) ((equal hn \"case\") (if (pairp args) (__xam_ev (car args) lex 0 mid tot (cons (list 4 hd (cdr args) lex) kstk)) (__xam_co expr mid tot kstk))) ((equal hn \"match\") (if (pairp args) (__xam_ev (car args) lex 0 mid tot (cons (list 7 hd (cdr args) lex) kstk)) (__xam_co expr mid tot kstk))) ((equal hn \"recv-match\") (__xam_ev_match args t lex mid tot (cons (list 1 (list hd)) kstk))) ((equal hn \"->>\") (if (pairp args) (__xam_ev (car args) lex 0 mid tot (cons (list 11 hd (cdr args) lex) kstk)) (__xam_co expr mid tot kstk))) (t (__xam_ev_list args lex mid tot (cons (list 1 (list hd)) kstk))))))))))\n",
+                __th_28
+            );
+            let __th_30 = cons(
+                "(def __xam_co (val mid tot kstk) (if (null kstk) (list val mid tot) (let* ((fr (car kstk)) (rem (cdr kstk)) (k (car fr))) (cond ((fx= k 0) (let ((nd (cons val (nth 1 fr))) (td (nth 2 fr))) (if (null td) (__xam_co (reverse nd) mid tot rem) (__xam_ev (car td) (nth 3 fr) 0 mid tot (cons (list 0 nd (cdr td) (nth 3 fr)) rem))))) ((fx= k 1) (__xam_co (append (nth 1 fr) val) mid tot rem)) ((fx= k 2) (__xam_ev_let_step (nth 1 fr) (cons (list (nth 5 fr) val) (nth 2 fr)) (nth 3 fr) (nth 4 fr) (nth 6 fr) (nth 7 fr) (nth 8 fr) mid tot rem)) ((fx= k 3) (__xam_ev_list (nth 3 fr) (nth 4 fr) mid tot (cons (list 1 (list (nth 1 fr) (nth 2 fr) val)) rem))) ((fx= k 4) (__xam_ev_case (nth 2 fr) (nth 3 fr) mid tot (cons (list 1 (list (nth 1 fr) val)) rem))) ((fx= k 5) (let ((nd (cons val (nth 1 fr))) (td (nth 2 fr))) (if (null td) (__xam_co (reverse nd) mid tot rem) (let ((cl (car td))) (if (and (pairp cl) (fx>= (__xam_len cl 0) 1)) (__xam_ev_list cl (nth 3 fr) mid tot (cons (list 5 nd (cdr td) (nth 3 fr)) rem)) (__xam_co (append (reverse nd) td) mid tot rem)))))) ((fx= k 6) (let ((nd (cons (cons (nth 3 fr) val) (nth 1 fr))) (td (nth 2 fr))) (if (null td) (__xam_co (reverse nd) mid tot rem) (let ((cl (car td))) (if (and (pairp cl) (fx>= (__xam_len cl 0) 1)) (__xam_ev_list (cdr cl) (nth 4 fr) mid tot (cons (list 6 nd (cdr td) (car cl) (nth 4 fr)) rem)) (__xam_co (append (reverse nd) td) mid tot rem)))))) ((fx= k 7) (__xam_ev_match (nth 2 fr) nil (nth 3 fr) mid tot (cons (list 1 (list (nth 1 fr) val)) rem))) ((fx= k 8) (__xam_ev_list (nth 5 fr) (nth 8 fr) mid tot (cons (list 9 (nth 1 fr) (nth 2 fr) (nth 3 fr) (list (nth 4 fr) val) (nth 6 fr) (nth 7 fr)) rem))) ((fx= k 9) (let* ((cl (cons (nth 3 fr) (append (nth 4 fr) val))) (nd (cons cl (nth 1 fr))) (td (nth 2 fr))) (if (null td) (__xam_co (reverse nd) mid tot rem) (__xam_ev_match_cl (car td) nd (cdr td) (nth 5 fr) (nth 6 fr) mid tot rem)))) ((fx= k 10) (__xam_ev_list (nth 4 fr) (nth 6 fr) mid tot (cons (list 9 (nth 1 fr) (nth 2 fr) (list (nth 3 fr) val) nil (nth 5 fr) (nth 6 fr)) rem))) ((fx= k 11) (let ((td (nth 2 fr))) (if (null td) (__xam_co (list (nth 1 fr) val) mid tot rem) (__xam_ev_tstep (car td) nil (cdr td) (nth 3 fr) mid tot (cons (list 1 (list (nth 1 fr) val)) rem))))) ((fx= k 12) (let* ((st (if (nth 4 fr) (cons (nth 3 fr) val) val)) (nd (cons st (nth 1 fr))) (td (nth 2 fr))) (if (null td) (__xam_co (reverse nd) mid tot rem) (__xam_ev_tstep (car td) nd (cdr td) (nth 5 fr) mid tot rem)))) ((fx= k 13) (__xam_qq_ev (nth 1 fr) (nth 2 fr) (nth 3 fr) mid tot (cons (list 14 val) rem))) ((fx= k 14) (__xam_co (cons (nth 1 fr) val) mid tot rem)) ((fx= k 15) (__xam_co (list (nth 1 fr) val) mid tot rem)) (t (let ((nd (cons val (nth 1 fr))) (td (nth 2 fr))) (if (null td) (__xam_co (reverse nd) mid tot rem) (__xam_ev_match_cl (car td) nd (cdr td) (nth 3 fr) (nth 4 fr) mid tot rem))))))))\n",
+                __th_29
+            );
+            let __th_31 = cons(
+                "(def __xam_exp_top_mac (f step mid tot) (if (and (pairp f) (symbolp (car f)) (__xam_is (string-downcase (str (car f))))) (cond ((fx< (__xam_len f 0) 0) (error (cat \"Malformed macro call: improper argument list in \" (str (car f))))) ((fx>= step 256) (error (cat \"Macro expansion depth limit exceeded in \" (str (car f))))) ((fx>= (car tot) 200000) (error \"Macro expansion count limit exceeded\")) (t (let ((cr (__xam_chk_out (__xam_call (string-downcase (str (car f))) (cdr f) mid) (cdr f) mid (string-downcase (str (car f))) (cdr tot)))) (__xam_exp_top_mac (car cr) (fx+ step 1) (+ mid 1) (cons (fx+ (car tot) 1) (cdr cr)))))) (list f mid tot)))\n",
+                __th_30
+            );
+            let __th_32 = cons(
+                "(def __xam_wrap_mtop_onto (own xs acc) (if (null xs) acc (__xam_wrap_mtop_onto own (cdr xs) (cons (list '__xa_mod_top own (car xs)) acc))))\n",
+                __th_31
+            );
+            let __th_33 = cons(
+                "(def __xam_exp_ps (ps lex mid tot acc) (if (null ps) (list (reverse acc) mid tot) (let ((p (car ps))) (if (and (pairp p) (fx= (__xam_len p 0) 3)) (let ((r (__xam_ev (nth 2 p) lex 0 mid tot nil))) (__xam_exp_ps (cdr ps) lex (nth 1 r) (nth 2 r) (cons (list (car p) (nth 1 p) (car r)) acc))) (__xam_exp_ps (cdr ps) lex mid tot (cons p acc))))))\n",
+                __th_32
+            );
+            let __th_34 = cons(
+                "(def __xam_has_res_l (stk) (if (null stk) nil (let ((x (car stk)) (rem (cdr stk))) (cond ((symbolp x) (if (equal (string-downcase (str x)) \"result\") t (__xam_has_res_l rem))) ((pairp x) (let ((hd (car x))) (if (and (symbolp hd) (or (equal (string-downcase (str hd)) \"quote\") (equal (string-downcase (str hd)) \"__xa_vec_lit\"))) (__xam_has_res_l rem) (__xam_has_res_l (cons (car x) (cons (cdr x) rem)))))) (t (__xam_has_res_l rem))))))\n",
+                __th_33
+            );
+            let __th_35 = cons(
+                "(def __xam_tctor_p (x) (and (pairp x) (symbolp (car x)) (let ((hn (string-downcase (str (car x))))) (or (equal hn \"vec\") (equal hn \"list\") (equal hn \"values\") (equal hn \"fn\") (equal hn \"struct\")))))\n",
+                __th_34
+            );
+            let __th_36 = cons(
+                "(def __xam_ret_ref_p (rt) (if (and (pairp rt) (fx= (__xam_len rt 0) 2) (pairp (nth 1 rt))) (let ((t0 (car rt)) (p0 (nth 1 rt))) (if (symbolp t0) (let ((ts (string-downcase (str t0)))) (cond ((or (equal ts \"values\") (equal ts \"fn\") (equal ts \"struct\")) nil) ((or (equal ts \"list\") (equal ts \"vec\")) (or (__xam_has_res_l (list p0)) (not (__xam_tctor_p p0)))) (t t))) t)) nil))\n",
+                __th_35
+            );
+            let __th_37 = cons(
+                "(def __xam_exp_rest (rest lex mid tot) (cond ((and (pairp rest) (symbolp (car rest)) (equal (str (car rest)) \"->\") (pairp (cdr rest)) (pairp (cdr (cdr rest)))) (let* ((rt (nth 1 rest)) (aft (cdr (cdr rest))) (rt2 (if (__xam_ret_ref_p rt) (let ((r0 (__xam_ev (nth 1 rt) (map-put lex \"result\" t) 0 mid tot nil))) (list (list (car rt) (car r0)) (nth 1 r0) (nth 2 r0))) (list rt mid tot))) (rtv (car rt2)) (m1 (nth 1 rt2)) (t1 (nth 2 rt2))) (if (and (pairp aft) (__xam_cap_p (car aft)) (pairp (cdr aft))) (let ((r1 (__xam_ev_list (cdr aft) lex m1 t1 nil))) (list (cons (car rest) (cons rtv (cons (car aft) (car r1)))) (nth 1 r1) (nth 2 r1))) (let ((r1 (__xam_ev_list aft lex m1 t1 nil))) (list (cons (car rest) (cons rtv (car r1))) (nth 1 r1) (nth 2 r1)))))) ((and (pairp rest) (__xam_cap_p (car rest)) (pairp (cdr rest))) (let ((r1 (__xam_ev_list (cdr rest) lex mid tot nil))) (list (cons (car rest) (car r1)) (nth 1 r1) (nth 2 r1)))) (t (__xam_ev_list rest lex mid tot nil))))\n",
+                __th_36
+            );
+            let __th_38 = cons(
+                "(def __xam_top_loop (todo mid tot acc) (if (null todo) (list (reverse acc) mid tot) (let ((f (car todo)) (rem (cdr todo))) (if (and (pairp f) (symbolp (car f))) (let ((hn (string-downcase (str (car f))))) (cond ((equal hn \"module\") (error \"Macro expansion cannot emit (module ...) declarations\")) ((equal hn \"defmacro\") (if (and (pairp (cdr f)) (symbolp (nth 1 f)) (__xam_is (string-downcase (str (nth 1 f))))) (__xam_top_loop rem mid tot acc) (if (and (__xam_has_mac f) (fx>= (__xam_len f 0) 4)) (let* ((lex (__xam_bind_ps (nth 2 f) (make-map))) (r (__xam_ev_list (cdr (cdr (cdr f))) lex mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (cons (cons (car f) (cons (nth 1 f) (cons (nth 2 f) (car r)))) acc))) (__xam_top_loop rem mid tot (cons f acc))))) ((__xam_is hn) (let* ((r (__xam_exp_top_mac f 0 mid tot)) (ef (car r)) (m1 (nth 1 r)) (t1 (nth 2 r))) (if (and (pairp ef) (symbolp (car ef)) (equal (string-downcase (str (car ef))) \"progn\") (fx>= (__xam_len ef 0) 1)) (__xam_top_loop (append (cdr ef) rem) m1 t1 acc) (__xam_top_loop (cons ef rem) m1 t1 acc)))) ((and (equal hn \"progn\") (fx>= (__xam_len f 0) 1)) (__xam_top_loop (append (cdr f) rem) mid tot acc)) ((or (equal hn \"struct\") (equal hn \"defstruct\") (equal hn \"data\") (equal hn \"export\") (equal hn \"__xa_struct_meta\") (equal hn \"__xa_data_meta\") (equal hn \"__xa_mod_priv_meta\")) (__xam_top_loop rem mid tot (cons f acc))) ((null (__xam_has_mac f)) (__xam_top_loop rem mid tot (cons f acc))) ((and (or (equal hn \"def\") (equal hn \"defun\") (equal hn \"def-\") (equal hn \"defun-local\")) (fx>= (__xam_len f 0) 4)) (let* ((ps (nth 2 f)) (lex (__xam_bind_ps ps (make-map))) (pr (__xam_exp_ps ps lex mid tot nil)) (rr (__xam_exp_rest (cdr (cdr (cdr f))) lex (nth 1 pr) (nth 2 pr)))) (__xam_top_loop rem (nth 1 rr) (nth 2 rr) (cons (cons (car f) (cons (nth 1 f) (cons (car pr) (car rr)))) acc)))) ((and (or (equal hn \"law\") (equal hn \"bidi-law\") (equal hn \"verify-theorem\")) (fx= (__xam_len f 0) 5)) (let* ((lex (__xam_bind_ps (nth 2 f) (make-map))) (r1 (__xam_ev (nth 3 f) lex 0 mid tot nil)) (r2 (__xam_ev (nth 4 f) lex 0 (nth 1 r1) (nth 2 r1) nil))) (__xam_top_loop rem (nth 1 r2) (nth 2 r2) (cons (list (car f) (nth 1 f) (nth 2 f) (car r1) (car r2)) acc)))) ((and (equal hn \"__xa_mod_top\") (fx= (__xam_len f 0) 3)) (let* ((own (nth 1 f)) (inn (nth 2 f)) (r (__xam_top_loop (list inn) mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (__xam_wrap_mtop_onto own (car r) acc)))) (t (let ((r (__xam_ev f (make-map) 0 mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (cons (car r) acc)))))) (if (null (__xam_has_mac f)) (__xam_top_loop rem mid tot (cons f acc)) (let ((r (__xam_ev f (make-map) 0 mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (cons (car r) acc))))))))\n",
+                __th_37
+            );
+            let __th_39 = cons(
+                "(def __xam_expand_batch_l (pairs mid tot acc) (if (null pairs) (list (reverse acc) mid (car tot)) (let* ((p (car pairs)) (r (__xam_top_loop (list (cdr p)) mid tot nil))) (__xam_expand_batch_l (cdr pairs) (nth 1 r) (nth 2 r) (cons (cons (car p) (car r)) acc)))))\n",
+                __th_38
+            );
+            cons(
+                "(def __xam_expand_batch (pairs start-id start-tot seed-mgs) (__xam_expand_batch_l pairs start-id (cons start-tot (__xam_ids_put seed-mgs (__xam_mg_collect (list pairs) (make-map)))) nil))\n",
+                __th_39
+            )
+        }
+    )
 }
 
 /// Build an AVL set of lowercase macro names ready to expand in the current wave.
@@ -9068,7 +10739,12 @@ pub fn xa_umac_partition(forms: Val, rset: Val, idx: Val, skel: Val, work: Val) 
         cons(reverse(skel), reverse(work))
     } else {
         let f = head(forms);
-        if (pairp(f) && symbolp(head(f)) && (string_downcase(head(f).to_string()) == "defmacro") && pairp(tail(f)) && symbolp(nth(1, f)) && (!(xa_avl_get(string_downcase((nth(1, f)).to_string()), rset)).is_none())) {
+        if (pairp(f) &&
+            symbolp(head(f)) &&
+            (string_downcase(head(f).to_string()) == "defmacro") &&
+            pairp(tail(f)) &&
+            symbolp(nth(1, f)) &&
+            (!(xa_avl_get(string_downcase((nth(1, f)).to_string()), rset)).is_none())) {
             xa_umac_partition(tail(forms), rset, idx, skel, work)
         } else if al_truthy(xa_umac_mentions_any(vec![f], rset)) {
             xa_umac_partition(tail(forms), rset, (idx + 1), cons(cons(sym("slot"), idx), skel), cons(cons(idx, f), work))
@@ -9173,12 +10849,21 @@ pub fn xa_umac_count_sites(stk: Val, rset: Val, n: Val, p: Val) -> Val {
             xa_umac_count_sites(rem, rset, n, p)
         } else {
             let hd = head(x);
-            if (symbolp(hd) && ((string_downcase(hd.to_string()) == "quote") || (string_downcase(hd.to_string()) == "__xa_vec_lit"))) {
+            if (symbolp(hd) &&
+                ((string_downcase(hd.to_string()) == "quote") ||
+                    (string_downcase(hd.to_string()) == "__xa_vec_lit"))) {
                 xa_umac_count_sites(rem, rset, n, (p + 1))
-            } else if (symbolp(hd) && (string_downcase(hd.to_string()) == "quasiquote") && pairp(tail(x)) && tail(tail(x)).is_none()) {
+            } else if (symbolp(hd) &&
+                (string_downcase(hd.to_string()) == "quasiquote") &&
+                pairp(tail(x)) &&
+                tail(tail(x)).is_none()) {
                 xa_umac_count_sites(xa_umac_unq_forms(xa_umac_push_qq_unq(vec![cons(nth(1, x), 0)], None, None), rem), rset, n, (p + 1))
             } else {
-                xa_umac_count_sites(xa_mod_push_any(x, rem), rset, (if (symbolp(hd) && (!(xa_avl_get(string_downcase(hd.to_string()), rset)).is_none())) { (n + 1) } else { n }), (p + 1))
+                xa_umac_count_sites(xa_mod_push_any(x, rem), rset, if (symbolp(hd) && (!(xa_avl_get(string_downcase(hd.to_string()), rset)).is_none())) {
+                    (n + 1)
+                } else {
+                    n
+                }, (p + 1))
             }
         }
     }
@@ -9207,21 +10892,29 @@ pub fn xa_umac_exec_batches(bundle: Val, work: Val, cur_id: Val, cur_tot: Val, a
         let rem = tail(tk);
         let allow = xa_umac_allow(vec![chunk], rset);
         let avail = {
-    let a = (left + allow);
-    if (a < xa_umac_fuel_cap()) {
-        a
-    } else {
-        xa_umac_fuel_cap()
-    }
-};
+            let a = (left + allow);
+            if (a < xa_umac_fuel_cap()) {
+                a
+            } else {
+                xa_umac_fuel_cap()
+            }
+        };
         let blim = (xa_umac_batch_fuel() + allow);
         let cap = (if (avail < blim) { avail } else { blim });
-        let res = (if (cap <= 0) { vec![sym("err"), "Macro expansion step budget exceeded", 0, 0] } else { xa_jit_sandbox_stats(bundle, "__xam_expand_batch", vec![chunk, cur_id, cur_tot, seed_mgs], "none", 67108864, cap) });
+        let res = if (cap <= 0) {
+            vec![sym("err"), "Macro expansion step budget exceeded", 0, 0]
+        } else {
+            xa_jit_sandbox_stats(bundle, "__xam_expand_batch", vec![chunk, cur_id, cur_tot, seed_mgs], "none", 67108864, cap)
+        };
         let used = (if (vecp(res) && (res.len() > 2) && numberp(al_at(res, 2))) { al_at(res, 2) } else { 0 });
         let left2 = (avail - used);
         if (!(al_at(res, 0) == sym("ok"))) {
             let emsg0 = (if stringp(al_at(res, 1)) { al_at(res, 1) } else { format_sexp(al_at(res, 1)) });
-            let emsg = (if (al_truthy(xa_umac_fuel_err_p(emsg0)) && (avail < blim)) { "Macro expansion step budget exceeded" } else { emsg0 });
+            let emsg = if (al_truthy(xa_umac_fuel_err_p(emsg0)) && (avail < blim)) {
+                "Macro expansion step budget exceeded"
+            } else {
+                emsg0
+            };
             let clen = xa_list_len(chunk);
             if ((clen > 1) && al_truthy(xa_umac_is_oom_err_p(emsg))) {
                 xa_umac_exec_batches(bundle, work, cur_id, cur_tot, amap, first_p, al_div(clen, 2), left2, rset, seed_mgs)
@@ -9234,7 +10927,11 @@ pub fn xa_umac_exec_batches(bundle: Val, work: Val, cur_id: Val, cur_tot: Val, a
             let nid = nth(1, out);
             let ntot = nth(2, out);
             let amap2 = xa_umac_put_batch(pairs, amap);
-            let seed2 = (if rem.is_none() { seed_mgs } else { xa_umac_mg_uniq_loop(vec![pairs], xa_umac_list_to_avl(seed_mgs, None), seed_mgs) });
+            let seed2 = if rem.is_none() {
+                seed_mgs
+            } else {
+                xa_umac_mg_uniq_loop(vec![pairs], xa_umac_list_to_avl(seed_mgs, None), seed_mgs)
+            };
             xa_umac_exec_batches(bundle, rem, nid, ntot, amap2, None, bsize, left2, rset, seed2)
         }
     }
@@ -9247,10 +10944,15 @@ pub fn xa_umac_chk_no_xam_defs(forms: Val) -> Val {
         true
     } else {
         let f = head(forms);
-        if (pairp(f) && symbolp(head(f)) && pairp(tail(f)) && symbolp(nth(1, f)) && al_truthy({
-    let hn = string_downcase(head(f).to_string());
-    ((hn == "def") || ((hn == "defun") || ((hn == "def-") || (hn == "defun-local"))))
-}) && al_truthy(xa_umac_xam_pfx_p((nth(1, f)).to_string()))) {
+        if (pairp(f) &&
+            symbolp(head(f)) &&
+            pairp(tail(f)) &&
+            symbolp(nth(1, f)) &&
+            al_truthy({
+                let hn = string_downcase(head(f).to_string());
+                ((hn == "def") || ((hn == "defun") || ((hn == "def-") || (hn == "defun-local"))))
+            }) &&
+            al_truthy(xa_umac_xam_pfx_p((nth(1, f)).to_string()))) {
             panic!("{}", concat("Forbidden internal macro symbol in user code: ", (nth(1, f)).to_string()));
         } else {
             xa_umac_chk_no_xam_defs(tail(forms))
@@ -9301,7 +11003,8 @@ pub fn xa_umac_chk_fn_macro_clash(forms: Val, mset: Val) -> Val {
         if (pairp(f) && symbolp(head(f)) && pairp(tail(f)) && symbolp(nth(1, f))) {
             let hn = string_downcase(head(f).to_string());
             let nm = string_downcase((nth(1, f)).to_string());
-            if (((hn == "def") || (hn == "defun") || (hn == "def-") || (hn == "defun-local")) && (!(xa_avl_get(nm, mset)).is_none())) {
+            if (((hn == "def") || (hn == "defun") || (hn == "def-") || (hn == "defun-local")) &&
+                (!(xa_avl_get(nm, mset)).is_none())) {
                 panic!("{}", concat("Name defined as both a function and a macro: ", nm));
             } else {
                 xa_umac_chk_fn_macro_clash(tail(forms), mset)
@@ -9315,7 +11018,12 @@ pub fn xa_umac_chk_fn_macro_clash(forms: Val, mset: Val) -> Val {
 /// Prune compile-time-only private macro helpers (`def-` / `defun-local`) that were
 /// pulled into a macro expansion wave and are unreferenced by surviving runtime code.
 pub fn xa_umac_priv_def_name(f: Val) -> Val {
-    if (pairp(f) && symbolp(head(f)) && pairp(tail(f)) && symbolp(nth(1, f)) && pairp(tail(tail(f))) && pairp(tail(tail(tail(f))))) {
+    if (pairp(f) &&
+        symbolp(head(f)) &&
+        pairp(tail(f)) &&
+        symbolp(nth(1, f)) &&
+        pairp(tail(tail(f))) &&
+        pairp(tail(tail(tail(f))))) {
         let hd = string_downcase(head(f).to_string());
         if ((hd == "def-") || (hd == "defun-local")) {
             string_downcase((nth(1, f)).to_string())
@@ -9383,12 +11091,21 @@ pub fn xa_umac_params_have_ref_p(ps: Val) -> Val {
 
 /// Check whether a function carries refinement types or `requires`/`ensures`/`decreases` contracts (disqualifying silent pruning).
 pub fn xa_umac_def_has_spec_p(f: Val) -> Val {
-    if (pairp(f).is_none() || pairp(tail(f)).is_none() || pairp(tail(tail(f))).is_none() || pairp(tail(tail(tail(f)))).is_none()) {
+    if (pairp(f).is_none() ||
+        pairp(tail(f)).is_none() ||
+        pairp(tail(tail(f))).is_none() ||
+        pairp(tail(tail(tail(f)))).is_none()) {
         None
     } else {
         let sig = xa_split_defun_sig(tail(tail(tail(f))));
         let cs = xa_split_defun_contracts(nth(4, sig), None, None, None);
-        al_or(xa_umac_params_have_ref_p(nth(2, f)), || al_or((if al_truthy(head(sig)) { xa_umac_ret_ref_p(nth(1, sig)) } else { None }), || ((!(nth(0, cs)).is_none()) || ((!(nth(1, cs)).is_none()) || (!(nth(2, cs)).is_none())))))
+        al_or(
+            xa_umac_params_have_ref_p(nth(2, f)),
+            || al_or(
+                (if al_truthy(head(sig)) { xa_umac_ret_ref_p(nth(1, sig)) } else { None }),
+                || ((!(nth(0, cs)).is_none()) || ((!(nth(1, cs)).is_none()) || (!(nth(2, cs)).is_none())))
+            )
+        )
     }
 }
 
@@ -9403,7 +11120,10 @@ pub fn xa_umac_index_prune_cands(forms: Val, hset: Val, cmap: Val, dups: Val) ->
             xa_umac_index_prune_cands(tail(forms), hset, cmap, dups)
         } else {
             let pnm = xa_umac_priv_def_name(f);
-            if (pnm.is_none() || al_truthy(xa_umac_def_has_spec_p(f)) || (!(xa_avl_get(anm, cmap)).is_none()) || (!(xa_avl_get(anm, dups)).is_none())) {
+            if (pnm.is_none() ||
+                al_truthy(xa_umac_def_has_spec_p(f)) ||
+                (!(xa_avl_get(anm, cmap)).is_none()) ||
+                (!(xa_avl_get(anm, dups)).is_none())) {
                 xa_umac_index_prune_cands(tail(forms), hset, cmap, xa_avl_put(anm, true, dups))
             } else {
                 xa_umac_index_prune_cands(tail(forms), hset, xa_avl_put(pnm, f, cmap), dups)
@@ -9479,7 +11199,8 @@ pub fn xa_umac_filter_live_privs(forms: Val, cmap: Val, dups: Val, live: Val, ac
         reverse(acc)
     } else {
         let f = head(forms);
-        if (al_truthy(xa_umac_is_prunable_cand_p(f, cmap, dups)) && (xa_avl_get(xa_umac_priv_def_name(f), live)).is_none()) {
+        if (al_truthy(xa_umac_is_prunable_cand_p(f, cmap, dups)) &&
+            (xa_avl_get(xa_umac_priv_def_name(f), live)).is_none()) {
             xa_umac_filter_live_privs(tail(forms), cmap, dups, live, acc)
         } else {
             xa_umac_filter_live_privs(tail(forms), cmap, dups, live, cons(f, acc))
@@ -9515,7 +11236,10 @@ pub fn xa_umac_plan_pass_in(forms: Val, allow_pre: Val) -> Val {
     let ready = nth(0, sp);
     let helpers = nth(2, sp);
     if ready.is_none() {
-        cons(None, "Macro dependency cycle: no defmacro can compile without expanding another active defmacro")
+        cons(
+            None,
+            "Macro dependency cycle: no defmacro can compile without expanding another active defmacro"
+        )
     } else {
         let _xchk1 = xa_umac_chk_no_xam_in(ready, allow_pre);
         let _xchk2 = xa_umac_chk_no_xam_in(helpers, allow_pre);
@@ -9588,9 +11312,11 @@ pub fn xa_umac_run_pass(forms: Val, start_id: Val, pass_num: Val) -> Val {
 /// Exception-safe (`xa-try`) variant of `xa-umac-run-pass-h` used by the compiler daemon so bad macros never crash the server.
 // !caps: (!try !jit)
 pub fn xa_umac_run_pass_try_h(forms: Val, start_id: Val, pass_num: Val, hset: Val, left: Val) -> Val {
-    let htry = xa_try((|| {
-    xa_umac_has_defmacro_p(forms)
-}));
+    let htry = xa_try(
+        (|| {
+            xa_umac_has_defmacro_p(forms)
+        })
+    );
     if (!(al_at(htry, 0) == sym("ok"))) {
         cons(None, (if stringp(al_at(htry, 1)) { al_at(htry, 1) } else { format_sexp(al_at(htry, 1)) }))
     } else if (al_at(htry, 1)).is_none() {
@@ -9598,9 +11324,11 @@ pub fn xa_umac_run_pass_try_h(forms: Val, start_id: Val, pass_num: Val, hset: Va
     } else if (pass_num >= 16) {
         cons(None, "Macro expansion meta-pass limit exceeded (max 16)")
     } else {
-        let ptry = xa_try((|| {
-    xa_umac_plan_pass(forms)
-}));
+        let ptry = xa_try(
+            (|| {
+                xa_umac_plan_pass(forms)
+            })
+        );
         if (!(al_at(ptry, 0) == sym("ok"))) {
             cons(None, (if stringp(al_at(ptry, 1)) { al_at(ptry, 1) } else { format_sexp(al_at(ptry, 1)) }))
         } else {
@@ -9619,9 +11347,11 @@ pub fn xa_umac_run_pass_try_h(forms: Val, start_id: Val, pass_num: Val, hset: Va
                     bres
                 } else {
                     let bo = tail(bres);
-                    let stry = xa_try((|| {
-    xa_umac_splice_skel(skel, nth(0, bo), None)
-}));
+                    let stry = xa_try(
+                        (|| {
+                            xa_umac_splice_skel(skel, nth(0, bo), None)
+                        })
+                    );
                     if (!(al_at(stry, 0) == sym("ok"))) {
                         cons(None, (if stringp(al_at(stry, 1)) { al_at(stry, 1) } else { format_sexp(al_at(stry, 1)) }))
                     } else {
@@ -9649,10 +11379,30 @@ pub fn xa_umac_run_pass_try(forms: Val, start_id: Val, pass_num: Val, left: Val)
 /// macro-time helper copies (`<mod>/__xa_mh_<name>`, see xa-mod-rw-def-copy) only serve the macro program: drop them
 /// from the expanded program so the run-time code is exactly the module's own definitions
 pub fn xa_mh_copy_form_p(f: Val) -> Val {
-    (if pairp(f) { (if symbolp(head(f)) { (if pairp(tail(f)) { (if symbolp(nth(1, f)) { (if al_truthy({
-    let hn = string_downcase(head(f).to_string());
-    ((hn == "def") || ((hn == "defun") || ((hn == "def-") || (hn == "defun-local"))))
-}) { (string_find(string_downcase((nth(1, f)).to_string()), "/__xa_mh_", 0) >= 0) } else { None }) } else { None }) } else { None }) } else { None }) } else { None })
+    if pairp(f) {
+        if symbolp(head(f)) {
+            if pairp(tail(f)) {
+                if symbolp(nth(1, f)) {
+                    if al_truthy({
+                            let hn = string_downcase(head(f).to_string());
+                            ((hn == "def") || ((hn == "defun") || ((hn == "def-") || (hn == "defun-local"))))
+                        }) {
+                        (string_find(string_downcase((nth(1, f)).to_string()), "/__xa_mh_", 0) >= 0)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
 }
 
 /// Filter out `<mod>/__xa_mh_*` macro-time helper copies from an expanded form list.
@@ -9705,17 +11455,21 @@ pub fn xa_expand_user_macros_safe(forms0: Val) -> Val {
 /// Daemon-safe (`xa-try`) entrypoint expanding user macros and returning `(t . forms)` or `(nil . err-msg)`.
 // !caps: (!try !jit)
 pub fn xa_expand_user_macros_try(forms0: Val) -> Val {
-    let htry = xa_try((|| {
-    xa_umac_has_defmacro_p(forms0)
-}));
+    let htry = xa_try(
+        (|| {
+            xa_umac_has_defmacro_p(forms0)
+        })
+    );
     if (!(al_at(htry, 0) == sym("ok"))) {
         cons(None, (if stringp(al_at(htry, 1)) { al_at(htry, 1) } else { format_sexp(al_at(htry, 1)) }))
     } else if (al_at(htry, 1)).is_none() {
         cons(true, forms0)
     } else {
-        let ptry = xa_try((|| {
-    xa_umac_prep(forms0)
-}));
+        let ptry = xa_try(
+            (|| {
+                xa_umac_prep(forms0)
+            })
+        );
         if (!(al_at(ptry, 0) == sym("ok"))) {
             cons(None, (if stringp(al_at(ptry, 1)) { al_at(ptry, 1) } else { format_sexp(al_at(ptry, 1)) }))
         } else {
@@ -9727,13 +11481,15 @@ pub fn xa_expand_user_macros_try(forms0: Val) -> Val {
             if head(res).is_none() {
                 res
             } else {
-                let etry = xa_try((|| {
-    let out0 = head(tail(res));
-    let hset = tail(tail(res));
-    let out1 = (if al_truthy(hasm) { xa_mod_enforce_privs(xa_mh_strip(out0)) } else { out0 });
-    let _chk = xa_check_no_internal_ops(out1);
-    xa_umac_prune_dead_helpers(out1, hset)
-}));
+                let etry = xa_try(
+                    (|| {
+                        let out0 = head(tail(res));
+                        let hset = tail(tail(res));
+                        let out1 = (if al_truthy(hasm) { xa_mod_enforce_privs(xa_mh_strip(out0)) } else { out0 });
+                        let _chk = xa_check_no_internal_ops(out1);
+                        xa_umac_prune_dead_helpers(out1, hset)
+                    })
+                );
                 if (al_at(etry, 0) == sym("ok")) {
                     cons(true, al_at(etry, 1))
                 } else {
@@ -9821,7 +11577,11 @@ pub fn xa_fmt_src_is_veclit_p(v: Val) -> Val {
         None
     } else {
         let hd = head(v);
-        (if symbolp(hd) { (if (hd.to_string() == "__xa_vec_lit") { xa_std_proper_list_p(tail(v)) } else { None }) } else { None })
+        if symbolp(hd) {
+            (if (hd.to_string() == "__xa_vec_lit") { xa_std_proper_list_p(tail(v)) } else { None })
+        } else {
+            None
+        }
     }
 }
 
@@ -10016,7 +11776,11 @@ pub fn xa_xao_unit_mod_exports(forms: Val, acc: Val) -> Val {
         acc
     } else {
         let f = head(forms);
-        if (pairp(f) && symbolp(head(f)) && (string_downcase(head(f).to_string()) == "module") && pairp(tail(f)) && symbolp(nth(1, f))) {
+        if (pairp(f) &&
+            symbolp(head(f)) &&
+            (string_downcase(head(f).to_string()) == "module") &&
+            pairp(tail(f)) &&
+            symbolp(nth(1, f))) {
             xa_xao_unit_mod_exports(tail(forms), xa_xao_scan_mod_exps(string_downcase((nth(1, f)).to_string()), tail(tail(f)), acc))
         } else {
             xa_xao_unit_mod_exports(tail(forms), acc)
@@ -10030,7 +11794,11 @@ pub fn xa_xao_collect_priv_rmap(forms: Val, uid: Val, rmap: Val) -> Val {
         rmap
     } else {
         let f = head(forms);
-        if (pairp(f) && al_truthy(xa_proper_list_p(f)) && symbolp(head(f)) && (xa_list_len(f) >= 4) && symbolp(nth(1, f))) {
+        if (pairp(f) &&
+            al_truthy(xa_proper_list_p(f)) &&
+            symbolp(head(f)) &&
+            (xa_list_len(f) >= 4) &&
+            symbolp(nth(1, f))) {
             let hn = string_downcase(head(f).to_string());
             if ((hn == "def-") || (hn == "defun-local")) {
                 let sig = xa_split_defun_sig(tail(tail(tail(f))));
@@ -10068,13 +11836,20 @@ pub fn xa_xao_arw_qq(form: Val, depth: Val, rmap: Val, lex: Val, kstk: Val) -> V
     } else {
         let hd = head(form);
         let tl = tail(form);
-        if (symbolp(hd) && ((string_downcase(hd.to_string()) == "unquote") || (string_downcase(hd.to_string()) == "unquote-splicing")) && pairp(tl) && tail(tl).is_none()) {
+        if (symbolp(hd) &&
+            ((string_downcase(hd.to_string()) == "unquote") ||
+                (string_downcase(hd.to_string()) == "unquote-splicing")) &&
+            pairp(tl) &&
+            tail(tl).is_none()) {
             if (depth == 0) {
                 xa_xao_arw_ev(head(tl), rmap, lex, cons(vec![5, hd], kstk))
             } else {
                 xa_xao_arw_qq(head(tl), (depth - 1), rmap, lex, cons(vec![5, hd], kstk))
             }
-        } else if (symbolp(hd) && (string_downcase(hd.to_string()) == "quasiquote") && pairp(tl) && tail(tl).is_none()) {
+        } else if (symbolp(hd) &&
+            (string_downcase(hd.to_string()) == "quasiquote") &&
+            pairp(tl) &&
+            tail(tl).is_none()) {
             xa_xao_arw_qq(head(tl), (depth + 1), rmap, lex, cons(vec![5, hd], kstk))
         } else {
             xa_xao_arw_qq(hd, depth, rmap, lex, cons(vec![3, tl, depth, rmap, lex], kstk))
@@ -10090,7 +11865,10 @@ pub fn xa_xao_arw_let_step(hd: Val, nd: Val, td: Val, body: Val, blex: Val, is_s
         let b0 = head(td);
         let nlex = (if al_truthy(is_st) { blex } else { olex });
         if (pairp(b0) && pairp(tail(b0)) && tail(tail(b0)).is_none()) {
-            xa_xao_arw_ev(nth(1, b0), rmap, nlex, cons(vec![2, hd, nd, tail(td), body, head(b0), xa_umac_bind_one_avl(head(b0), blex), is_st, olex, rmap], kstk))
+            xa_xao_arw_ev(nth(1, b0), rmap, nlex, cons(
+                vec![2, hd, nd, tail(td), body, head(b0), xa_umac_bind_one_avl(head(b0), blex), is_st, olex, rmap],
+                kstk
+            ))
         } else if (pairp(b0) && tail(b0).is_none()) {
             xa_xao_arw_let_step(hd, cons(b0, nd), tail(td), body, xa_umac_bind_one_avl(head(b0), blex), is_st, olex, rmap, kstk)
         } else if symbolp(b0) {
@@ -10122,7 +11900,11 @@ pub fn xa_xao_arw_match_cl(cl: Val, done: Val, rest: Val, isrecv: Val, rmap: Val
     } else {
         let pat = head(cl);
         let crem = tail(cl);
-        if (al_truthy(isrecv) && pairp(pat) && symbolp(head(pat)) && (string_downcase(head(pat).to_string()) == ":after") && pairp(tail(pat))) {
+        if (al_truthy(isrecv) &&
+            pairp(pat) &&
+            symbolp(head(pat)) &&
+            (string_downcase(head(pat).to_string()) == ":after") &&
+            pairp(tail(pat))) {
             xa_xao_arw_ev(nth(1, pat), rmap, lex, cons(vec![9, done, rest, head(pat), crem, isrecv, rmap, lex], kstk))
         } else {
             let nlex = xa_umac_pat_lex_avl(vec![pat], lex);
@@ -10241,7 +12023,10 @@ pub fn xa_xao_arw_co(val: Val, kstk: Val) -> Val {
                 xa_xao_arw_match_cl(head(td), nd, tail(td), nth(3, fr), nth(4, fr), nth(5, fr), rem)
             }
         } else if (k == 9) {
-            xa_xao_arw_list(nth(4, fr), nth(6, fr), nth(7, fr), cons(vec![7, nth(1, fr), nth(2, fr), vec![nth(3, fr), val], nth(5, fr), nth(6, fr), nth(7, fr)], rem))
+            xa_xao_arw_list(nth(4, fr), nth(6, fr), nth(7, fr), cons(
+                vec![7, nth(1, fr), nth(2, fr), vec![nth(3, fr), val], nth(5, fr), nth(6, fr), nth(7, fr)],
+                rem
+            ))
         } else if (k == 10) {
             xa_xao_arw_list(nth(3, fr), nth(4, fr), nth(5, fr), cons(vec![1, vec![nth(1, fr), nth(2, fr), val]], rem))
         } else if (k == 11) {
@@ -10360,7 +12145,11 @@ pub fn xa_xao_collect_pub_rmap(forms: Val, uid: Val, rmap: Val) -> Val {
         rmap
     } else {
         let f = head(forms);
-        if (pairp(f) && al_truthy(xa_proper_list_p(f)) && symbolp(head(f)) && (xa_list_len(f) >= 4) && symbolp(nth(1, f))) {
+        if (pairp(f) &&
+            al_truthy(xa_proper_list_p(f)) &&
+            symbolp(head(f)) &&
+            (xa_list_len(f) >= 4) &&
+            symbolp(nth(1, f))) {
             let hn = string_downcase(head(f).to_string());
             if ((hn == "def") || (hn == "defun")) {
                 let sig = xa_split_defun_sig(tail(tail(tail(f))));
@@ -10406,7 +12195,10 @@ pub fn xa_xao_split_unit_macs(forms: Val, mod_exps: Val, priv_macs: Val, exp_mac
         vec![reverse(priv_macs), reverse(exp_macs), reverse(other_forms)]
     } else {
         let f = head(forms);
-        if (al_truthy(xa_umac_form_is_defmacro_p(f)) && al_truthy(xa_proper_list_p(f)) && (xa_list_len(f) >= 4) && symbolp(nth(1, f))) {
+        if (al_truthy(xa_umac_form_is_defmacro_p(f)) &&
+            al_truthy(xa_proper_list_p(f)) &&
+            (xa_list_len(f) >= 4) &&
+            symbolp(nth(1, f))) {
             if al_truthy(xa_xao_mac_exported_p(f, mod_exps)) {
                 xa_xao_split_unit_macs(tail(forms), mod_exps, priv_macs, cons(f, exp_macs), other_forms)
             } else {
@@ -10424,7 +12216,10 @@ pub fn xa_xao_pick_mset_macs(forms: Val, mset: Val, acc: Val) -> Val {
         reverse(acc)
     } else {
         let f = head(forms);
-        if (al_truthy(xa_umac_form_is_defmacro_p(f)) && pairp(tail(f)) && symbolp(nth(1, f)) && (!(xa_avl_get(string_downcase((nth(1, f)).to_string()), mset)).is_none())) {
+        if (al_truthy(xa_umac_form_is_defmacro_p(f)) &&
+            pairp(tail(f)) &&
+            symbolp(nth(1, f)) &&
+            (!(xa_avl_get(string_downcase((nth(1, f)).to_string()), mset)).is_none())) {
             xa_xao_pick_mset_macs(tail(forms), mset, cons(f, acc))
         } else {
             xa_xao_pick_mset_macs(tail(forms), mset, acc)
@@ -10449,7 +12244,10 @@ pub fn xa_xao_run_base_waves(forms: Val, base_mset: Val, start_id: Val, pass_num
         let ready = nth(0, sp);
         let helpers = nth(2, sp);
         if ready.is_none() {
-            cons(None, "Macro dependency cycle: no defmacro can compile without expanding another active defmacro")
+            cons(
+                None,
+                "Macro dependency cycle: no defmacro can compile without expanding another active defmacro"
+            )
         } else {
             let _xchk1 = xa_umac_chk_no_xam_in(ready, allow_pre);
             let _xchk2 = xa_umac_chk_no_xam_in(helpers, allow_pre);
@@ -10507,7 +12305,9 @@ pub fn xa_xao_index_unit_helpers(forms: Val, uid: Val, rmap: Val, hmap: Val, tma
         let f = head(forms);
         if (pairp(f) && al_truthy(xa_proper_list_p(f)) && symbolp(head(f)) && pairp(tail(f))) {
             let hn = string_downcase(head(f).to_string());
-            if (((hn == "def") || (hn == "defun") || (hn == "def-") || (hn == "defun-local")) && (xa_list_len(f) >= 4) && symbolp(nth(1, f))) {
+            if (((hn == "def") || (hn == "defun") || (hn == "def-") || (hn == "defun-local")) &&
+                (xa_list_len(f) >= 4) &&
+                symbolp(nth(1, f))) {
                 let sig = xa_split_defun_sig(tail(tail(tail(f))));
                 if al_truthy(nth(2, sig)) {
                     xa_xao_index_unit_helpers(tail(forms), uid, rmap, hmap, tmap, priv_raw, pub_raw)
@@ -10518,11 +12318,16 @@ pub fn xa_xao_index_unit_helpers(forms: Val, uid: Val, rmap: Val, hmap: Val, tma
                     let nf = xa_xao_arw_def_form(f, rmap);
                     let nm = string_downcase((nth(1, nf)).to_string());
                     let entry = vec![uid, orig_nm, nth(2, f), nth(1, nf)];
-                    let pr1 = (if (al_truthy(is_pub) || al_truthy(is_mod_priv)) { priv_raw } else { xa_avl_put(concat(uid.to_string(), concat(":", orig_nm)), entry, priv_raw) });
+                    let pr1 = if (al_truthy(is_pub) || al_truthy(is_mod_priv)) {
+                        priv_raw
+                    } else {
+                        xa_avl_put(concat(uid.to_string(), concat(":", orig_nm)), entry, priv_raw)
+                    };
                     let pu1 = (if al_truthy(is_pub) { xa_avl_put(orig_nm, entry, pub_raw) } else { pub_raw });
                     xa_xao_index_unit_helpers(tail(forms), uid, rmap, xa_avl_put(nm, cons(uid, nf), hmap), tmap, pr1, pu1)
                 }
-            } else if (((hn == "struct") || (hn == "defstruct")) && (symbolp(nth(1, f)) || (pairp(nth(1, f)) && symbolp(head(nth(1, f)))))) {
+            } else if (((hn == "struct") || (hn == "defstruct")) &&
+                (symbolp(nth(1, f)) || (pairp(nth(1, f)) && symbolp(head(nth(1, f)))))) {
                 let hinfo = xa_parse_type_hdr(nth(1, f), "Struct error");
                 let sn = nth(0, hinfo);
                 let tpset = xa_str_list_to_avl(nth(2, hinfo), None);
@@ -10532,7 +12337,9 @@ pub fn xa_xao_index_unit_helpers(forms: Val, uid: Val, rmap: Val, hmap: Val, tma
                 let h2 = xa_umac_add_struct_ops(sn, fields, tagf, h1);
                 let t1 = xa_avl_put(sn, tagf, tmap);
                 xa_xao_index_unit_helpers(tail(forms), uid, rmap, h2, t1, priv_raw, pub_raw)
-            } else if ((hn == "data") && (xa_list_len(f) >= 3) && (symbolp(nth(1, f)) || (pairp(nth(1, f)) && symbolp(head(nth(1, f)))))) {
+            } else if ((hn == "data") &&
+                (xa_list_len(f) >= 3) &&
+                (symbolp(nth(1, f)) || (pairp(nth(1, f)) && symbolp(head(nth(1, f)))))) {
                 let hinfo = xa_parse_type_hdr(nth(1, f), "Data error");
                 let tn = nth(0, hinfo);
                 let tagf = cons(uid, f);
@@ -10540,7 +12347,9 @@ pub fn xa_xao_index_unit_helpers(forms: Val, uid: Val, rmap: Val, hmap: Val, tma
                 let h2 = xa_umac_add_data_ops(tail(tail(f)), tagf, h1);
                 let t1 = xa_avl_put(tn, tagf, tmap);
                 xa_xao_index_unit_helpers(tail(forms), uid, rmap, h2, t1, priv_raw, pub_raw)
-            } else if ((hn == "type") && (xa_list_len(f) == 3) && (symbolp(nth(1, f)) || (pairp(nth(1, f)) && symbolp(head(nth(1, f)))))) {
+            } else if ((hn == "type") &&
+                (xa_list_len(f) == 3) &&
+                (symbolp(nth(1, f)) || (pairp(nth(1, f)) && symbolp(head(nth(1, f)))))) {
                 let hinfo = xa_parse_type_hdr(nth(1, f), "Type error");
                 let tn = nth(0, hinfo);
                 let tagf = cons(uid, f);
@@ -10655,7 +12464,11 @@ pub fn xa_xao_filter_tagged_data_syms(syms: Val, hmap: Val, acc: Val) -> Val {
     } else {
         let nm = head(syms);
         let hit = xa_avl_get(nm, hmap);
-        if ((!hit.is_none()) && pairp(tail(hit)) && pairp(tail(tail(hit))) && symbolp(head(tail(tail(hit)))) && (string_downcase(head(tail(tail(hit))).to_string()) == "data")) {
+        if ((!hit.is_none()) &&
+            pairp(tail(hit)) &&
+            pairp(tail(tail(hit))) &&
+            symbolp(head(tail(tail(hit)))) &&
+            (string_downcase(head(tail(tail(hit))).to_string()) == "data")) {
             xa_xao_filter_tagged_data_syms(tail(syms), hmap, cons(cons(None, nm), acc))
         } else {
             xa_xao_filter_tagged_data_syms(tail(syms), hmap, acc)
@@ -10676,7 +12489,11 @@ pub fn xa_xao_seed_mac_syms(tmacs: Val, hmap: Val, tmap: Val, acc: Val) -> Val {
         let acc0 = xa_umac_tag_val_syms(bsyms, acc);
         let acc1 = xa_xao_filter_tagged_data_syms(all_s, hmap, acc0);
         let acc1b = xa_umac_filter_type_syms(all_s, tmap, acc1);
-        let acc2 = (if al_truthy(xa_xao_sym_in_list_p("defmacro", all_s)) { xa_umac_tag_val_syms(all_s, acc1b) } else { acc1b });
+        let acc2 = if al_truthy(xa_xao_sym_in_list_p("defmacro", all_s)) {
+            xa_umac_tag_val_syms(all_s, acc1b)
+        } else {
+            acc1b
+        };
         xa_xao_seed_mac_syms(tail(tmacs), hmap, tmap, acc2)
     }
 }
@@ -10773,10 +12590,26 @@ pub fn xa_xao_reach_all(todo: Val, hmap: Val, tmap: Val, mmap: Val, vseen: Val, 
                             let vseen1 = cons(xa_avl_put(nm, true, vvis), xa_avl_put(fkey, true, vemit));
                             let facc1 = (if al_truthy(already) { facc } else { cons(tagf, facc) });
                             let is_def = ((hhd == "def") || ((hhd == "defun") || ((hhd == "def-") || (hhd == "defun-local"))));
-                            let hbody = (if (al_truthy(is_def) && already.is_none()) { nth(4, xa_split_defun_sig(tail(tail(tail(hf))))) } else { None });
-                            let hlex = (if (al_truthy(is_def) && already.is_none()) { xa_umac_bind_ps_avl(nth(2, hf), None) } else { None });
-                            let hsyms0 = (if al_truthy(already) { None } else { xa_umac_tag_val_syms(xa_umac_scan_eval_syms(xa_umac_push_lex_list(hbody, hlex, None), None), None) });
-                            let hsyms = (if al_truthy(already) { None } else { xa_rev_prepend(xa_xao_tagged_extra_syms(hf, hmap), hsyms0) });
+                            let hbody = if (al_truthy(is_def) && already.is_none()) {
+                                nth(4, xa_split_defun_sig(tail(tail(tail(hf)))))
+                            } else {
+                                None
+                            };
+                            let hlex = if (al_truthy(is_def) && already.is_none()) {
+                                xa_umac_bind_ps_avl(nth(2, hf), None)
+                            } else {
+                                None
+                            };
+                            let hsyms0 = if al_truthy(already) {
+                                None
+                            } else {
+                                xa_umac_tag_val_syms(xa_umac_scan_eval_syms(xa_umac_push_lex_list(hbody, hlex, None), None), None)
+                            };
+                            let hsyms = if al_truthy(already) {
+                                None
+                            } else {
+                                xa_rev_prepend(xa_xao_tagged_extra_syms(hf, hmap), hsyms0)
+                            };
                             xa_xao_reach_all(xa_rev_prepend(hsyms, rem), hmap, tmap, mmap, vseen1, tseen, mseen, facc1)
                         }
                     }
@@ -10808,7 +12641,9 @@ pub fn xa_xao_pick_top_calls(forms: Val, mgset: Val, acc: Val) -> Val {
         reverse(acc)
     } else {
         let f = head(forms);
-        if (pairp(f) && symbolp(head(f)) && (!(xa_avl_get(string_downcase(head(f).to_string()), mgset)).is_none())) {
+        if (pairp(f) &&
+            symbolp(head(f)) &&
+            (!(xa_avl_get(string_downcase(head(f).to_string()), mgset)).is_none())) {
             xa_xao_pick_top_calls(tail(forms), mgset, cons(f, acc))
         } else {
             xa_xao_pick_top_calls(tail(forms), mgset, acc)
@@ -11195,7 +13030,9 @@ pub fn xa_xao_after_sep(forms: Val) -> Val {
         panic!("{}", "Internal error: XAO macro unit separator missing");
     } else {
         let f = head(forms);
-        if (pairp(f) && symbolp(head(f)) && (string_downcase(head(f).to_string()) == "__xa_xao_unit_sep__")) {
+        if (pairp(f) &&
+            symbolp(head(f)) &&
+            (string_downcase(head(f).to_string()) == "__xa_xao_unit_sep__")) {
             tail(forms)
         } else {
             xa_xao_after_sep(tail(forms))
@@ -11211,9 +13048,11 @@ pub fn xa_xao_unit_fn_names(forms: Val, acc: Val) -> Val {
         let f = head(forms);
         if (pairp(f) && al_truthy(xa_proper_list_p(f)) && symbolp(head(f)) && pairp(tail(f))) {
             let hn = string_downcase(head(f).to_string());
-            if (((hn == "def") || (hn == "defun") || (hn == "def-") || (hn == "defun-local")) && symbolp(nth(1, f))) {
+            if (((hn == "def") || (hn == "defun") || (hn == "def-") || (hn == "defun-local")) &&
+                symbolp(nth(1, f))) {
                 xa_xao_unit_fn_names(tail(forms), xa_avl_put(string_downcase((nth(1, f)).to_string()), true, acc))
-            } else if (((hn == "struct") || (hn == "defstruct")) && (symbolp(nth(1, f)) || (pairp(nth(1, f)) && symbolp(head(nth(1, f)))))) {
+            } else if (((hn == "struct") || (hn == "defstruct")) &&
+                (symbolp(nth(1, f)) || (pairp(nth(1, f)) && symbolp(head(nth(1, f)))))) {
                 let hinfo = xa_parse_type_hdr(nth(1, f), "Struct error");
                 let sn = nth(0, hinfo);
                 let tpset = xa_str_list_to_avl(nth(2, hinfo), None);
@@ -11221,7 +13060,9 @@ pub fn xa_xao_unit_fn_names(forms: Val, acc: Val) -> Val {
                 let __th_1 = xa_avl_put(concat("make-", sn), true, xa_avl_put(concat(sn, "-p"), true, acc));
                 let __th_2 = xa_umac_add_struct_ops(sn, fields, true, __th_1);
                 xa_xao_unit_fn_names(tail(forms), __th_2)
-            } else if ((hn == "data") && (xa_list_len(f) >= 3) && (symbolp(nth(1, f)) || (pairp(nth(1, f)) && symbolp(head(nth(1, f)))))) {
+            } else if ((hn == "data") &&
+                (xa_list_len(f) >= 3) &&
+                (symbolp(nth(1, f)) || (pairp(nth(1, f)) && symbolp(head(nth(1, f)))))) {
                 let hinfo = xa_parse_type_hdr(nth(1, f), "Data error");
                 let tn = nth(0, hinfo);
                 let __th_1 = acc;
@@ -11239,7 +13080,27 @@ pub fn xa_xao_unit_fn_names(forms: Val, acc: Val) -> Val {
 
 /// Check whether a form is a mangled `(def __xam_p<uid>_<name> ...)` prelude helper definition.
 pub fn xa_xao_is_mangled_helper_p(f: Val) -> Val {
-    (if pairp(f) { (if symbolp(head(f)) { (if pairp(tail(f)) { (if symbolp(nth(1, f)) { (if (string_downcase(head(f).to_string()) == "def") { xa_umac_xam_pre_p((nth(1, f)).to_string()) } else { None }) } else { None }) } else { None }) } else { None }) } else { None })
+    if pairp(f) {
+        if symbolp(head(f)) {
+            if pairp(tail(f)) {
+                if symbolp(nth(1, f)) {
+                    if (string_downcase(head(f).to_string()) == "def") {
+                        xa_umac_xam_pre_p((nth(1, f)).to_string())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
 }
 
 /// Filter cross-unit prelude items for a specific unit, dropping its own non-mangled items and any shadowed aliases.
@@ -11258,7 +13119,8 @@ pub fn xa_xao_extract_other_prelude(pitems: Val, uid_str: Val, ufn_names: Val, a
                     xa_xao_extract_other_prelude(tail(pitems), uid_str, ufn_names, cons(form, acc))
                 }
             } else if ((tag == "xao-pre-alias") && (xa_list_len(it) == 4)) {
-                if (((nth(1, it)).to_string() == uid_str) || (!(xa_avl_get(string_downcase((nth(2, it)).to_string()), ufn_names)).is_none())) {
+                if (((nth(1, it)).to_string() == uid_str) ||
+                    (!(xa_avl_get(string_downcase((nth(2, it)).to_string()), ufn_names)).is_none())) {
                     xa_xao_extract_other_prelude(tail(pitems), uid_str, ufn_names, acc)
                 } else {
                     xa_xao_extract_other_prelude(tail(pitems), uid_str, ufn_names, cons(nth(3, it), acc))
@@ -11290,7 +13152,9 @@ pub fn xa_xao_expand_unit(unit_forms: Val, prelude_items: Val, unit_idx_str: Val
     let other_p = xa_xao_extract_other_prelude(pitems, unit_idx_str, ufn_names, None);
     let pcol = xa_umac_collect_macros(other_p, None, None);
     let pmset = head(pcol);
-    if (xa_umac_has_defmacro_p(uforms).is_none() && hasm.is_none() && (xa_umac_mentions_any(uforms, pmset)).is_none()) {
+    if (xa_umac_has_defmacro_p(uforms).is_none() &&
+        hasm.is_none() &&
+        (xa_umac_mentions_any(uforms, pmset)).is_none()) {
         uforms
     } else {
         let umforms_2 = (if al_truthy(hasm) { xa_expand_modules(uforms) } else { uforms });
@@ -11337,7 +13201,10 @@ pub fn xa_air_type_code_to_sym(tc: Val) -> Val {
     } else if (tc == 1) {
         sym("i64")
     } else if stringp(tc) {
-        if (((tc.len() >= 7) && ((&tc[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "struct:")) || ((tc.len() >= 4) && ((&tc[0..4] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "adt:"))) {
+        if (((tc.len() >= 7) &&
+                ((&tc[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "struct:")) ||
+            ((tc.len() >= 4) &&
+                ((&tc[0..4] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "adt:"))) {
             None
         } else {
             string_to_symbol(tc)
@@ -11397,7 +13264,8 @@ pub fn xa_air_pick_top_fn(funs: Val, idx: Val) -> Val {
 /// and the external-label map, so a user def or import named like the synthetic `xa_top_<obj>` never aliases it.
 pub fn xa_air_pick_top_fn_pfx(funs: Val, ext_map: Val, pfx: Val, idx: Val) -> Val {
     let cand = (if (idx == 0) { pfx } else { concat(pfx, concat("_", idx.to_string())) });
-    if ((xa_sb_get(cand, funs)).is_none() && (ext_map.is_none() || (xa_sb_get(cand, ext_map)).is_none())) {
+    if ((xa_sb_get(cand, funs)).is_none() &&
+        (ext_map.is_none() || (xa_sb_get(cand, ext_map)).is_none())) {
         cand
     } else {
         xa_air_pick_top_fn_pfx(funs, ext_map, pfx, al_wrap((idx + 1)))
@@ -11461,20 +13329,39 @@ pub fn xa_air_reconstruct_def(fname: Val, frec: Val, cmod: Val) -> Val {
         let fthit = (if ftypes.is_none() { None } else { xa_sb_get(fname, ftypes) });
         let ptypes = (if fthit.is_none() { None } else { head(tail(fthit)) });
         let rtype = (if fthit.is_none() { 0 } else { tail(tail(fthit)) });
-        let guard_p = al_or(xa_air_l_cmod_has_struct_param_p(ptypes, cmod), || (!(xa_air_struct_guard_expr(sym("__air_ret"), rtype, cmod)).is_none()));
+        let guard_p = al_or(
+            xa_air_l_cmod_has_struct_param_p(ptypes, cmod),
+            || (!(xa_air_struct_guard_expr(sym("__air_ret"), rtype, cmod)).is_none())
+        );
         let rename_p = (if al_truthy(guard_p) { xa_air_l_cmod_any_reserved_param_p(oparams0) } else { None });
-        let params0 = (if al_truthy(rename_p) { xa_air_l_cmod_guard_fresh_params(oparams0, 0, None) } else { oparams0 });
-        let body1 = (if al_truthy(rename_p) { vec![cons(sym("let"), cons(xa_trace_param_bnds(oparams0, params0, None), obody1))] } else { obody1 });
+        let params0 = if al_truthy(rename_p) {
+            xa_air_l_cmod_guard_fresh_params(oparams0, 0, None)
+        } else {
+            oparams0
+        };
+        let body1 = if al_truthy(rename_p) {
+            vec![cons(sym("let"), cons(xa_trace_param_bnds(oparams0, params0, None), obody1))]
+        } else {
+            obody1
+        };
         let body2 = xa_air_wrap_ret_guard(body1, rtype, cmod);
         let tfn = xa_cmod_trace_fn(cmod);
         let traced_p = xa_trace_matches_p(tfn, fname);
-        let tr = (if al_truthy(traced_p) { xa_maybe_trace_fn(fname, params0, body2, cmod) } else { cons(params0, body2) });
+        let tr = if al_truthy(traced_p) {
+            xa_maybe_trace_fn(fname, params0, body2, cmod)
+        } else {
+            cons(params0, body2)
+        };
         let use_params = head(tr);
         let body3 = tail(tr);
-        let body = (if (xa_air_l_cmod_has_struct_param_p(ptypes, cmod)).is_none() { body3 } else { {
-    let rp = xa_air_rev_param_types(use_params, ptypes, None, None);
-    xa_air_wrap_param_guards_rev(head(rp), tail(rp), body3, cmod)
-} });
+        let body = if (xa_air_l_cmod_has_struct_param_p(ptypes, cmod)).is_none() {
+            body3
+        } else {
+            {
+                let rp = xa_air_rev_param_types(use_params, ptypes, None, None);
+                xa_air_wrap_param_guards_rev(head(rp), tail(rp), body3, cmod)
+            }
+        };
         let allowbig = xa_body_is_raw_i64_ctor_p(fname, obody1, cmod);
         let tparams = xa_air_rebuild_params(use_params, ptypes, allowbig, None);
         let rsym = (if ((rtype == 1) && al_truthy(xa_body_is_raw_i64_ref_p(obody1))) { None } else { (if ((rtype == 0) && (xa_cmod_declared_retcnt(fname, cmod) == 1)) { sym("any") } else { xa_air_type_code_to_sym(rtype) }) });
@@ -11482,8 +13369,23 @@ pub fn xa_air_reconstruct_def(fname: Val, frec: Val, cmod: Val) -> Val {
         let chit = (if fncaps.is_none() { None } else { xa_sb_get(fname, fncaps) });
         let cspec = (if (chit.is_none() || tail(chit).is_none()) { None } else { tail(chit) });
         let dcaps0 = (if cspec.is_none() { None } else { head(cspec) });
-        let need_io = (if (!tfn.is_none()) { (if al_truthy(traced_p) { traced_p } else { ((fname.len() < 7) || (!((&fname[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-std-"))) }) } else { None });
-        let dcaps = (if (al_truthy(need_io) && (xa_air_in_str_list_p("io", dcaps0)).is_none()) { cons("io", dcaps0) } else { dcaps0 });
+        let need_io = if (!tfn.is_none()) {
+            if al_truthy(traced_p) {
+                traced_p
+            } else {
+                (
+                    (fname.len() < 7) ||
+                    (!((&fname[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-std-"))
+                )
+            }
+        } else {
+            None
+        };
+        let dcaps = if (al_truthy(need_io) && (xa_air_in_str_list_p("io", dcaps0)).is_none()) {
+            cons("io", dcaps0)
+        } else {
+            dcaps0
+        };
         let tail1 = (if dcaps.is_none() { body } else { cons(xa_air_caps_to_form(dcaps, None), body) });
         let tail2 = (if rsym.is_none() { tail1 } else { cons(sym("->"), cons(rsym, tail1)) });
         cons(sym("def"), cons(string_to_symbol(fname), cons(tparams, tail2)))
@@ -11507,7 +13409,10 @@ pub fn xa_air_reconstruct_defs_loop(names: Val, cmod: Val, acc: Val) -> Val {
 
 /// Reconstruct the full list of top-level defs and init expressions from a `cmod` for AIR lowering.
 pub fn xa_air_reconstruct_forms(cmod: Val) -> Val {
-    xa_append_fast(xa_air_reconstruct_defs_loop(xa_cmod_xcmfunord(cmod), cmod, None), xa_cmod_xcmtops(cmod))
+    xa_append_fast(
+        xa_air_reconstruct_defs_loop(xa_cmod_xcmfunord(cmod), cmod, None),
+        xa_cmod_xcmtops(cmod)
+    )
 }
 
 /// Build a map from function name to `(fn-label clo-label arity)` for AIR code generation.
@@ -11555,14 +13460,39 @@ pub fn xa_air_build_data_map_loop(items: Val, acc: Val) -> Val {
 
 /// Identify the six additional public stdlib result/lookup helpers retained when referenced in AIR builds.
 pub fn xa_air_extra_pub_std_p(nm: Val) -> Val {
-    ((nm == "map-get-or") || ((nm == "get-or") || ((nm == "vec-get-or") || ((nm == "pvec-get-or") || ((nm == "list-head-or") || (nm == "try-parse-lisp"))))))
+    (
+        (nm == "map-get-or") ||
+        (
+            (nm == "get-or") ||
+            (
+                (nm == "vec-get-or") ||
+                ((nm == "pvec-get-or") || ((nm == "list-head-or") || (nm == "try-parse-lisp")))
+            )
+        )
+    )
 }
 
 /// Identify embedded stdlib (`xa-std-*`, private `xa-pvec-*` locals or library entry points, or public stdlib)
 /// functions vs user-defined roots.
 pub fn xa_air_embedded_std_fn_p(nm: Val, locals: Val) -> Val {
     let n = nm.len();
-    (if ((n >= 7) && ((&nm[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-std-")) { true } else { al_or((if (n >= 8) { (if ((&nm[0..8] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-pvec-") { xa_sb_get_val(nm, locals) } else { None }) } else { None }), || al_or(xa_std_twin_name_p(nm), || al_or(xa_pub_std_name_p(nm), || xa_air_extra_pub_std_p(nm)))) })
+    if ((n >= 7) &&
+            ((&nm[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-std-")) {
+        true
+    } else {
+        al_or(
+            if (n >= 8) {
+                if ((&nm[0..8] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-pvec-") {
+                    xa_sb_get_val(nm, locals)
+                } else {
+                    None
+                }
+            } else {
+                None
+            },
+            || al_or(xa_std_twin_name_p(nm), || al_or(xa_pub_std_name_p(nm), || xa_air_extra_pub_std_p(nm)))
+        )
+    }
 }
 
 /// Collect non-stdlib user function names as reachability roots for AIR dead-function shaking.
@@ -11583,13 +13513,17 @@ pub fn xa_air_hook_mask_sym(sn: Val, mask: Val) -> Val {
         (mask | 2)
     } else if (sn == "map-keys") {
         (mask | 4)
-    } else if ((sn == "eval") || ((sn.len() >= 7) && ((&sn[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-jit-"))) {
+    } else if ((sn == "eval") ||
+        ((sn.len() >= 7) &&
+            ((&sn[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-jit-"))) {
         (mask | 16)
     } else if ((sn == "try-parse-lisp") || (sn == "xa-std-parse-lisp-try")) {
         (mask | 33)
     } else if al_truthy(xa_std_twin_name_p(sn)) {
         (mask | 32)
-    } else if (al_truthy(xa_pub_std_name_p(sn)) || al_truthy(xa_air_extra_pub_std_p(sn)) || (sn == "unquote-splicing")) {
+    } else if (al_truthy(xa_pub_std_name_p(sn)) ||
+        al_truthy(xa_air_extra_pub_std_p(sn)) ||
+        (sn == "unquote-splicing")) {
         (mask | 32)
     } else {
         mask
@@ -11624,12 +13558,48 @@ pub fn xa_air_needed_hook_mask(forms: Val, no_std_hooks_p: Val, has_user_std: Va
 /// Derive the minimal list of embedded stdlib root functions to keep alive during AIR tree-shaking.
 pub fn xa_air_std_roots(no_std_hooks_p: Val, mask: Val, tfn: Val) -> Val {
     let r0 = (if ((!tfn.is_none()) && (tfn.len() > 0)) { vec!["xa-std-json-str"] } else { None });
-    let r1 = (if (no_std_hooks_p.is_none() && ((!((mask & 4) == 0)) || (!((mask & 16) == 0)))) { cons("xa-std-sort-keys", r0) } else { r0 });
+    let r1 = if (no_std_hooks_p.is_none() && ((!((mask & 4) == 0)) || (!((mask & 16) == 0)))) {
+        cons("xa-std-sort-keys", r0)
+    } else {
+        r0
+    };
     let r2 = (if no_std_hooks_p.is_none() { cons("xa-std-format-program", r1) } else { r1 });
-    let r3 = (if (no_std_hooks_p.is_none() && ((!((mask & 1) == 0)) || (!((mask & 16) == 0)))) { cons("xa-std-parse-lisp", r2) } else { r2 });
-    let r4 = (if no_std_hooks_p.is_none() { cons("xa-std-f64-parse", cons("xa-std-format-sexp", r3)) } else { r3 });
+    let r3 = if (no_std_hooks_p.is_none() && ((!((mask & 1) == 0)) || (!((mask & 16) == 0)))) {
+        cons("xa-std-parse-lisp", r2)
+    } else {
+        r2
+    };
+    let r4 = if no_std_hooks_p.is_none() {
+        cons("xa-std-f64-parse", cons("xa-std-format-sexp", r3))
+    } else {
+        r3
+    };
     if (!((mask & 32) == 0)) {
-        cons("pvec-empty", cons("pvecp", cons("pvec-len", cons("pvec-ref", cons("pvec-set", cons("pvec-push", cons("map-get-or", cons("get-or", cons("vec-get-or", cons("pvec-get-or", cons("list-head-or", cons("try-parse-lisp", r4))))))))))))
+        cons(
+            "pvec-empty",
+            cons(
+                "pvecp",
+                cons(
+                    "pvec-len",
+                    cons(
+                        "pvec-ref",
+                        cons(
+                            "pvec-set",
+                            cons(
+                                "pvec-push",
+                                cons(
+                                    "map-get-or",
+                                    cons(
+                                        "get-or",
+                                        cons("vec-get-or", cons("pvec-get-or", cons("list-head-or", cons("try-parse-lisp", r4))))
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
     } else {
         r4
     }
@@ -11653,7 +13623,13 @@ pub fn xa_air_shake_all_std(mod_: Val) -> Val {
     let names = xa_cmod_xcmfunord(mod_);
     let funs = xa_cmod_xcmfuns(mod_);
     let pubs = xa_shake_collect_pub(names, xa_cmod_xcmlocals(mod_), None);
-    let stds = vec!["xa-std-parse-lisp", "xa-std-format-sexp", "xa-std-format-program", "xa-std-sort-keys", "xa-std-f64-parse"];
+    let stds = vec![
+        "xa-std-parse-lisp",
+        "xa-std-format-sexp",
+        "xa-std-format-program",
+        "xa-std-sort-keys",
+        "xa-std-f64-parse"
+    ];
     let tfn = xa_cmod_trace_fn(mod_);
     let roots = (if ((!tfn.is_none()) && (tfn.len() > 0)) { cons("xa-std-json-str", stds) } else { stds });
     let seeds = xa_shake_seed_names(roots, funs, HashMap::new(), None);
@@ -11682,7 +13658,11 @@ pub fn xa_air_shake_mod(mod_: Val, force_2: Val, std_roots: Val, keep_all_std_p:
         let funs = xa_cmod_xcmfuns(mod_);
         let r0 = xa_shake_seed_names(std_roots, funs, None, None);
         if (exps.is_none() && force_2.is_none()) {
-            xa_shake_mod_finish(mod_, xa_air_collect_user_roots(xa_cmod_xcmfunord(mod_), xa_cmod_xcmlocals(mod_), None), r0)
+            xa_shake_mod_finish(
+                mod_,
+                xa_air_collect_user_roots(xa_cmod_xcmfunord(mod_), xa_cmod_xcmlocals(mod_), None),
+                r0
+            )
         } else if exps.is_none() {
             xa_shake_mod_pub(mod_, r0)
         } else {
@@ -11703,12 +13683,24 @@ pub fn xa_air_prep_cmod_opts(forms: Val, caps_str: Val, shk: Val, prof: Val, pur
 pub fn xa_air_prep_cmod_tc(forms: Val, caps_str: Val, shk: Val, prof: Val, pure: Val, o2: Val, contracts: Val, trace_fn: Val, no_std_hooks_p: Val, no_tc: Val, pre_p: Val) -> Val {
     let cspec = xa_parse_caps_spec(caps_str);
     let tfn = (if (stringp(trace_fn) && (trace_fn.len() > 0)) { trace_fn } else { None });
-    let cflags0 = (if (al_truthy(contracts) || (!cspec.is_none()) || (!tfn.is_none())) { vec![contracts, cspec, None, tfn] } else { None });
+    let cflags0 = if (al_truthy(contracts) || (!cspec.is_none()) || (!tfn.is_none())) {
+        vec![contracts, cspec, None, tfn]
+    } else {
+        None
+    };
     let cflags = xa_cflags_with_no_tc(cflags0, no_tc);
     let uforms = (if al_truthy(pre_p) { forms } else { xa_expand_user_macros(forms) });
     let has_user_std = (!(xa_prep_user_std_defs(uforms, None)).is_none());
     let hmask = xa_air_needed_hook_mask(uforms, no_std_hooks_p, has_user_std);
-    let need_embed = (if no_std_hooks_p.is_none() { true } else { (if al_truthy(has_user_std) { has_user_std } else { ((!tfn.is_none()) || (!((hmask & 32) == 0))) }) });
+    let need_embed = if no_std_hooks_p.is_none() {
+        true
+    } else {
+        if al_truthy(has_user_std) {
+            has_user_std
+        } else {
+            ((!tfn.is_none()) || (!((hmask & 32) == 0)))
+        }
+    };
     let pforms = xa_prep_forms_with(uforms, need_embed);
     let std_roots = xa_air_std_roots(no_std_hooks_p, hmask, tfn);
     let mod0a = xa_cmod_new();
@@ -11717,11 +13709,25 @@ pub fn xa_air_prep_cmod_tc(forms: Val, caps_str: Val, shk: Val, prof: Val, pure:
     let mod1 = xa_scan_top_loop_pre(pforms, mod0);
     let mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(mod1, shk.is_none()));
     let mod1s = xa_air_shake_mod(mod1u, shk, std_roots, has_user_std);
-    let mod1c = xa_check_caps_mod((if (shk.is_none() || xa_cmod_caps(mod1s).is_none()) { mod1s } else { xa_check_fn_caps_mod(mod1s, true) }));
-    let mres0 = (if al_truthy(o2) { xa_o2_mres_build(xa_cmod_xcmfunord(mod1c), xa_cmod_xcmfuns(mod1c), None) } else { None });
+    let mod1c = xa_check_caps_mod(
+        if (shk.is_none() || xa_cmod_caps(mod1s).is_none()) {
+            mod1s
+        } else {
+            xa_check_fn_caps_mod(mod1s, true)
+        }
+    );
+    let mres0 = if al_truthy(o2) {
+        xa_o2_mres_build(xa_cmod_xcmfunord(mod1c), xa_cmod_xcmfuns(mod1c), None)
+    } else {
+        None
+    };
     let prety = (if al_truthy(o2) { xa_o2_precheck_types_with(mod1c, mres0) } else { None });
     let mod1pre = (if al_truthy(o2) { xa_o2_precheck_mod_with(mod1c, mres0) } else { mod1c });
-    let mod1t = (if al_truthy(o2) { nth(0, xa_o2_transform_mod_mres_opts(mod1pre, mres0, (!prety.is_none()))) } else { mod1pre });
+    let mod1t = if al_truthy(o2) {
+        nth(0, xa_o2_transform_mod_mres_opts(mod1pre, mres0, (!prety.is_none())))
+    } else {
+        mod1pre
+    };
     xa_trace_cache_retcounts(xa_infer_types_mod_opts(mod1t, prety.is_none(), true))
 }
 
@@ -11830,7 +13836,8 @@ pub fn xa_str_last_byte(s: Val, ch: Val, i: Val) -> Val {
 /// Extract the enclosing owner function name from a lifted-lambda symbol `__air_lam_<owner>_<id>`, or `nil`.
 pub fn xa_air_lam_owner(fname: Val) -> Val {
     let n = fname.len();
-    if ((n > 10) && ((&fname[0..10] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__air_lam_")) {
+    if ((n > 10) &&
+        ((&fname[0..10] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__air_lam_")) {
         let us = xa_str_last_byte(fname, 95, al_wrap((n - 1)));
         if (us > 10) {
             (&fname[10..us] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
@@ -11852,9 +13859,17 @@ pub fn xa_air_reg_lifted_lams_pfx_loop(funcs: Val, fn_lbl_map: Val, objpfx: Val,
         if (xa_sb_get(fname, fn_lbl_map)).is_none() {
             let owner = xa_air_lam_owner(fname);
             let ohit = (if owner.is_none() { None } else { xa_sb_get(owner, fn_lbl_map) });
-            let ofid = (if ((!ohit.is_none()) && pairp(tail(tail(tail(tail(ohit)))))) { nth(3, tail(ohit)) } else { None });
+            let ofid = if ((!ohit.is_none()) && pairp(tail(tail(tail(tail(ohit)))))) {
+                nth(3, tail(ohit))
+            } else {
+                None
+            };
             let flbl = xa_cat3(objpfx, "xfn_lam_", idx.to_string());
-            let clbl = (if ofid.is_none() { xa_cat3(objpfx, "xclo_lam_t_", idx.to_string()) } else { xa_cat4(objpfx, "xclo_lam_f", ofid.to_string(), concat("_", idx.to_string())) });
+            let clbl = if ofid.is_none() {
+                xa_cat3(objpfx, "xclo_lam_t_", idx.to_string())
+            } else {
+                xa_cat4(objpfx, "xclo_lam_f", ofid.to_string(), concat("_", idx.to_string()))
+            };
             let arity = xa_list_len(xa_air_fn_params(afn));
             xa_air_reg_lifted_lams_pfx_loop(tail(funcs), xa_sb_put(fname, vec![flbl, clbl, arity], fn_lbl_map), objpfx, (idx + 1))
         } else {
@@ -11905,7 +13920,18 @@ pub fn xa_air_attach_prof_fid_one(afn: Val, funs: Val, top_fn: Val) -> Val {
     if fhit.is_none() {
         afn
     } else {
-        xa_air_mk_fn(xa_air_fn_name(afn), xa_air_fn_params(afn), xa_air_fn_rets(afn), xa_air_fn_effects(afn), xa_air_fn_caps(afn), xa_air_fn_blocks(afn), xa_air_fn_valtbl(afn), xa_air_fn_valord(afn), xa_air_fn_blkidx(afn), cons(vec!["prof-fid", head(tail(fhit))], xa_air_fn_attrs(afn)))
+        xa_air_mk_fn(
+            xa_air_fn_name(afn),
+            xa_air_fn_params(afn),
+            xa_air_fn_rets(afn),
+            xa_air_fn_effects(afn),
+            xa_air_fn_caps(afn),
+            xa_air_fn_blocks(afn),
+            xa_air_fn_valtbl(afn),
+            xa_air_fn_valord(afn),
+            xa_air_fn_blkidx(afn),
+            cons(vec!["prof-fid", head(tail(fhit))], xa_air_fn_attrs(afn))
+        )
     }
 }
 
@@ -12050,7 +14076,13 @@ pub fn xa_dump_air_mir_fns_loop(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod
             let opt = xa_peephole_for_mod(ir_list, new_cmod);
             let ninsts = xa_norm_insts(opt);
             let flbl = xa_be_x64_fn_lbl(xa_air_fn_name(afn), fn_lbl_map);
-            let entry = xa_cat5(xa_cat5("(", xa_ir_sexp_esc(flbl), " ", n_gc_slots.to_string(), " "), tot_bytes.to_string(), (if al_truthy(noguard_p) { " t\n" } else { " nil\n" }), xa_ir_sexp_list(ninsts), ")\n");
+            let entry = xa_cat5(
+                xa_cat5("(", xa_ir_sexp_esc(flbl), " ", n_gc_slots.to_string(), " "),
+                tot_bytes.to_string(),
+                (if al_truthy(noguard_p) { " t\n" } else { " nil\n" }),
+                xa_ir_sexp_list(ninsts),
+                ")\n"
+            );
             xa_dump_air_mir_fns_loop(tail(funcs), fn_lbl_map, data_map, new_cmod, cons(entry, acc))
         }
     }
@@ -12060,7 +14092,11 @@ pub fn xa_dump_air_mir_fns_loop(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod
 /// stages into one `(xa-air-mir-dump ...)` S-expression for the IR verifier.
 // !caps: (!jit !io !try)
 pub fn xa_dump_air_mir_sexp_core(forms: Val, m4b_p: Val, o2: Val) -> Val {
-    let cmod0 = (if al_truthy(m4b_p) { xa_air_prep_cmod_opts(forms, "all", true, None, true, o2, None, None, true) } else { xa_air_prep_cmod(forms, "all", None, None, true, o2, None, None) });
+    let cmod0 = if al_truthy(m4b_p) {
+        xa_air_prep_cmod_opts(forms, "all", true, None, true, o2, None, None, true)
+    } else {
+        xa_air_prep_cmod(forms, "all", None, None, true, o2, None, None)
+    };
     let top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0);
     let fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn);
     let lr = xa_air_l_lower_mod_cmod_opts(cmod0, top_fn, vec!["module", true, None]);
@@ -12108,7 +14144,15 @@ pub fn xa_air_compile_fns_tgt_loop(funcs: Val, fn_lbl_map: Val, data_map: Val, c
         cons(cmod, sst)
     } else {
         let afn = head(funcs);
-        let res = xa_be_x64_compile_fn_with_tgt(afn, fn_lbl_map, data_map, cmod, fast_ra_p, (!xa_cmod_sandbox_p(cmod).is_none()), target);
+        let res = xa_be_x64_compile_fn_with_tgt(
+            afn,
+            fn_lbl_map,
+            data_map,
+            cmod,
+            fast_ra_p,
+            (!xa_cmod_sandbox_p(cmod).is_none()),
+            target
+        );
         if al_truthy(xa_air_err_p(res)) {
             panic!("{}", tail(res));
         } else {
@@ -12133,14 +14177,26 @@ pub fn xa_air_par_compile_chunk_loop(funcs: Val, fn_lbl_map: Val, data_map: Val,
         vec![mod_, sst, sdefs]
     } else {
         let afn = head(funcs);
-        let res = xa_be_x64_compile_fn_with_tgt(afn, fn_lbl_map, data_map, mod_, fast_ra_p, (!xa_cmod_sandbox_p(mod_).is_none()), target);
+        let res = xa_be_x64_compile_fn_with_tgt(
+            afn,
+            fn_lbl_map,
+            data_map,
+            mod_,
+            fast_ra_p,
+            (!xa_cmod_sandbox_p(mod_).is_none()),
+            target
+        );
         if al_truthy(xa_air_err_p(res)) {
             panic!("{}", tail(res));
         } else {
             let payload = tail(res);
             let ir_list = nth(0, payload);
             let new_mod = nth(1, payload);
-            let opt = (if al_truthy(xa_cmod_sandbox_p(new_mod)) { xa_peephole_for_mod(ir_list, new_mod) } else { xa_peephole_o2(ir_list) });
+            let opt = if al_truthy(xa_cmod_sandbox_p(new_mod)) {
+                xa_peephole_for_mod(ir_list, new_mod)
+            } else {
+                xa_peephole_o2(ir_list)
+            };
             let streamed = xa_par_stream_fn(opt, sst, sdefs);
             let nsst = head(streamed);
             let nsdefs = tail(streamed);
@@ -12157,7 +14213,27 @@ pub fn xa_air_par_compile_chunk(task: Val) -> Val {
     let fn_lbl_map = nth(3, task);
     let data_map = nth(4, task);
     let fast_ra_p = nth(5, task);
-    let m0 = xa_cmod_upd(mod1b, _code, None, _cold, None, _id, base_id, _lams, None, _symord, None, _strord, None, _bigord, None, _quos, None, _data, None);
+    let m0 = xa_cmod_upd(
+        mod1b,
+        _code,
+        None,
+        _cold,
+        None,
+        _id,
+        base_id,
+        _lams,
+        None,
+        _symord,
+        None,
+        _strord,
+        None,
+        _bigord,
+        None,
+        _quos,
+        None,
+        _data,
+        None
+    );
     let target = xa_air_ra_target_x64();
     let res = xa_air_par_compile_chunk_loop(chunk_funcs, fn_lbl_map, data_map, m0, fast_ra_p, xa_stream_new(0, None), None, target);
     let mf = head(res);
@@ -12168,7 +14244,19 @@ pub fn xa_air_par_compile_chunk(task: Val) -> Val {
     let cpos = al_wrap((cpos0 + cpad));
     let cacc = xa_push_nops(cpad, nth(2, csst));
     let packed = xa_par_pack_cacc(cacc, 0, None, None);
-    vec![cpos, nth(0, packed), nth(1, packed), nth(2, packed), sdefs, xa_cmod_xcmcold(mf), xa_cmod_xcmsymord(mf), xa_cmod_xcmstrord(mf), xa_cmod_xcmbigord(mf), xa_cmod_xcmquos(mf), xa_cmod_xcmdata(mf)]
+    vec![
+        cpos,
+        nth(0, packed),
+        nth(1, packed),
+        nth(2, packed),
+        sdefs,
+        xa_cmod_xcmcold(mf),
+        xa_cmod_xcmsymord(mf),
+        xa_cmod_xcmstrord(mf),
+        xa_cmod_xcmbigord(mf),
+        xa_cmod_xcmquos(mf),
+        xa_cmod_xcmdata(mf)
+    ]
 }
 
 /// Deterministic round-robin bucket distributor for balanced parallel compilation chunks
@@ -12235,14 +14323,26 @@ pub fn xa_air_par_compile_fns(funcs: Val, mod_data: Val, fn_lbl_map: Val, data_m
 /// Compile one native runtime routine on the live path, retaining any module data it emits.
 pub fn xa_air_par_rt_compile_one(form: Val, target_s: Val, sigs: Val, fn_lbl_map: Val, data_map: Val, mod_: Val, target: Val) -> Val {
     let afn = xa_air_rt_lower_routine_sigs(form, target_s, sigs);
-    let res = xa_be_x64_compile_fn_with_tgt(afn, fn_lbl_map, data_map, mod_, None, (!xa_cmod_sandbox_p(mod_).is_none()), target);
+    let res = xa_be_x64_compile_fn_with_tgt(
+        afn,
+        fn_lbl_map,
+        data_map,
+        mod_,
+        None,
+        (!xa_cmod_sandbox_p(mod_).is_none()),
+        target
+    );
     if al_truthy(xa_air_err_p(res)) {
         panic!("{}", tail(res));
     } else {
         let payload = tail(res);
         let new_mod = nth(1, payload);
         let ir = head(payload);
-        let opt = (if al_truthy(xa_cmod_sandbox_p(new_mod)) { xa_peephole_for_mod(ir, new_mod) } else { xa_peephole_o2(ir) });
+        let opt = if al_truthy(xa_cmod_sandbox_p(new_mod)) {
+            xa_peephole_for_mod(ir, new_mod)
+        } else {
+            xa_peephole_o2(ir)
+        };
         vec![opt, xa_par_reset_code(new_mod), afn]
     }
 }
@@ -12262,7 +14362,11 @@ pub fn xa_air_par_rt_lower_compile_loop(rforms: Val, target_s: Val, sigs: Val, b
             let sst1 = (if al_truthy(xa_air_m4b_tmpl_align_p(opt)) { xa_air_m4b_tmpl_align(sst) } else { sst });
             let nsst = xa_stream_add_fn_ir(opt, 0, sst1);
             let nsdefs = xa_par_collect_str_defs(opt, nth(1, nsst), sdefs);
-            let nbacc = (if bclo_tbl.is_none() { bacc } else { cons(xa_air_rt_fn_bclo_list(nth(2, res), bclo_tbl), bacc) });
+            let nbacc = if bclo_tbl.is_none() {
+                bacc
+            } else {
+                cons(xa_air_rt_fn_bclo_list(nth(2, res), bclo_tbl), bacc)
+            };
             xa_air_par_rt_lower_compile_loop(tail(rforms), target_s, sigs, bclo_tbl, fn_lbl_map, data_map, nth(1, res), nsst, nsdefs, target, nbacc, tmpl)
         } else {
             let res = xa_air_m4b_tmpl_link(tmpl, start, mod_, sst, sdefs);
@@ -12281,7 +14385,27 @@ pub fn xa_air_par_rt_lower_compile_chunk(task: Val) -> Val {
     let data_map = nth(4, task);
     let sigs = nth(5, task);
     let opts = nth(6, task);
-    let m0 = xa_cmod_upd(mod1b, _code, None, _cold, None, _id, base_id, _lams, None, _symord, None, _strord, None, _bigord, None, _quos, None, _data, None);
+    let m0 = xa_cmod_upd(
+        mod1b,
+        _code,
+        None,
+        _cold,
+        None,
+        _id,
+        base_id,
+        _lams,
+        None,
+        _symord,
+        None,
+        _strord,
+        None,
+        _bigord,
+        None,
+        _quos,
+        None,
+        _data,
+        None
+    );
     let target = xa_air_ra_target_x64();
     let res = xa_air_par_rt_lower_compile_loop(chunk_rforms, nth(0, opts), sigs, nth(1, opts), fn_lbl_map, data_map, m0, xa_stream_new(0, None), None, target, None, nth(2, opts));
     let mf = nth(0, res);
@@ -12291,7 +14415,20 @@ pub fn xa_air_par_rt_lower_compile_chunk(task: Val) -> Val {
     let cpos = al_wrap((cpos0 + cpad));
     let cacc = xa_push_nops(cpad, nth(2, csst));
     let packed = xa_par_pack_cacc(cacc, 0, None, None);
-    vec![cpos, nth(0, packed), nth(1, packed), nth(2, packed), nth(2, res), xa_cmod_xcmcold(mf), xa_cmod_xcmsymord(mf), xa_cmod_xcmstrord(mf), xa_cmod_xcmbigord(mf), xa_cmod_xcmquos(mf), xa_cmod_xcmdata(mf), nth(3, res)]
+    vec![
+        cpos,
+        nth(0, packed),
+        nth(1, packed),
+        nth(2, packed),
+        nth(2, res),
+        xa_cmod_xcmcold(mf),
+        xa_cmod_xcmsymord(mf),
+        xa_cmod_xcmstrord(mf),
+        xa_cmod_xcmbigord(mf),
+        xa_cmod_xcmquos(mf),
+        xa_cmod_xcmdata(mf),
+        nth(3, res)
+    ]
 }
 
 /// Re-interleaves the per-chunk lists (element 11 of each round-robin worker result) back into module order.
@@ -12330,11 +14467,23 @@ pub fn xa_air_par_lower_compile_rt(rforms: Val, target_s: Val, sigs: Val, bclo_t
         let pos0a = al_wrap((pos0 + pad0));
         let acc0a = xa_push_nops(pad0, nth(2, sst0));
         let mpr = xa_par_merge_chunks_opts(res_vec, 0, cmodp, 4194304, pos0a, nth(1, sst0), acc0a, xa_cmod_xcmcold(cmodp), xa_cmod_xcmsyms(cmodp), xa_cmod_xcmsymord(cmodp), xa_cmod_xcmstrs(cmodp), xa_cmod_xcmstrord(cmodp), xa_cmod_xcmbigs(cmodp), xa_cmod_xcmbigord(cmodp), xa_cmod_xcmquos(cmodp), xa_cmod_xcmdata(cmodp), true);
-        vec![head(mpr), tail(mpr), (if bclo_tbl.is_none() { None } else { xa_air_rr_unchunk_loop(xa_air_rr_chunk_vecs_loop(res_vec, 0, None), 0, n, nworkers, None) })]
+        vec![
+            head(mpr),
+            tail(mpr),
+            if bclo_tbl.is_none() {
+                None
+            } else {
+                xa_air_rr_unchunk_loop(xa_air_rr_chunk_vecs_loop(res_vec, 0, None), 0, n, nworkers, None)
+            }
+        ]
     } else {
         let fns = xa_air_rt_lower_routines(rforms, target_s, sigs);
         let cpr = xa_air_compile_fns_loop(fns, fn_lbl_map, data_map, cmod, None, sst0);
-        vec![head(cpr), tail(cpr), (if bclo_tbl.is_none() { None } else { xa_air_rt_fns_bclo_lists(fns, bclo_tbl, None) })]
+        vec![
+            head(cpr),
+            tail(cpr),
+            (if bclo_tbl.is_none() { None } else { xa_air_rt_fns_bclo_lists(fns, bclo_tbl, None) })
+        ]
     }
 }
 
@@ -12361,7 +14510,11 @@ pub fn xa_air_compile_init_program(cmod: Val, top_fn: Val, sst: Val) -> Val {
     let buf_6 = xa_rev_prepend(quocode, buf_5);
     let allowskip = xa_cmod_sandbox_p(smod2).is_none();
     let buf_7 = (if al_truthy(allowskip) { xa_asm(buf_6, call("rt_freeze_const_globals")) } else { buf_6 });
-    let topcode = (if xa_cmod_xcmtops(smod2).is_none() { None } else { xa_asm(None, call(concat("xfn_", top_fn))) });
+    let topcode = if xa_cmod_xcmtops(smod2).is_none() {
+        None
+    } else {
+        xa_asm(None, call(concat("xfn_", top_fn)))
+    };
     let tpr = xa_emit_init_topcode(topcode, allowskip, smod2, buf_7);
     let smod2b = tail(tpr);
     let buf_8 = xa_rt_epi_onto(head(tpr));
@@ -12378,7 +14531,18 @@ pub fn xa_air_build_fn_hdr_map_loop(fns: Val, fm: Val, errs: Val) -> Val {
     } else {
         let f = head(fns);
         let nm = xa_air_fn_name(f);
-        let stub = xa_air_mk_fn(nm, xa_air_fn_params(f), xa_air_fn_rets(f), xa_air_fn_effects(f), xa_air_fn_caps(f), vec![], HashMap::new(), HashMap::new(), HashMap::new(), xa_air_fn_attrs(f));
+        let stub = xa_air_mk_fn(
+            nm,
+            xa_air_fn_params(f),
+            xa_air_fn_rets(f),
+            xa_air_fn_effects(f),
+            xa_air_fn_caps(f),
+            vec![],
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            xa_air_fn_attrs(f)
+        );
         if (!(xa_sb_get(nm, fm)).is_none()) {
             xa_air_build_fn_hdr_map_loop(tail(fns), fm, cons(concat("Duplicate AIR function: ", nm), errs))
         } else {
@@ -12402,14 +14566,18 @@ pub fn xa_air_par_vhl_list(fns: Val, data_kinds: Val, vctx: Val, acc: Val) -> Va
         reverse(acc)
     } else {
         let afn1 = xa_air_opt_h_fn(head(fns));
-        let _vr1 = (if vctx.is_none() { None } else { {
-    let vr = xa_air_v_verify_fn_opts(afn1, nth(0, vctx), nth(1, vctx), nth(2, vctx), None);
-    if head(vr).is_none() {
-        panic!("{}", xa_air_drv_join_errs(nth(1, vr), ""));
-    } else {
-        None
-    }
-} });
+        let _vr1 = if vctx.is_none() {
+            None
+        } else {
+            {
+                let vr = xa_air_v_verify_fn_opts(afn1, nth(0, vctx), nth(1, vctx), nth(2, vctx), None);
+                if head(vr).is_none() {
+                    panic!("{}", xa_air_drv_join_errs(nth(1, vr), ""));
+                } else {
+                    None
+                }
+            }
+        };
         let afn2 = xa_air_h2l_fn_with_data(afn1, data_kinds);
         let afn3 = xa_air_opt_l_fn(afn2);
         xa_air_par_vhl_list(tail(fns), data_kinds, vctx, cons(afn3, acc))
@@ -12430,14 +14598,18 @@ pub fn xa_air_par_opt_compile_chunk_loop(funcs: Val, fn_lbl_map: Val, data_map: 
         vec![mod_, sst, sdefs]
     } else {
         let afn = head(funcs);
-        let _vr = (if vctx.is_none() { None } else { {
-    let vr = xa_air_v_verify_fn_opts(afn, nth(0, vctx), nth(1, vctx), nth(2, vctx), None);
-    if head(vr).is_none() {
-        panic!("{}", xa_air_drv_join_errs(nth(1, vr), ""));
-    } else {
-        None
-    }
-} });
+        let _vr = if vctx.is_none() {
+            None
+        } else {
+            {
+                let vr = xa_air_v_verify_fn_opts(afn, nth(0, vctx), nth(1, vctx), nth(2, vctx), None);
+                if head(vr).is_none() {
+                    panic!("{}", xa_air_drv_join_errs(nth(1, vr), ""));
+                } else {
+                    None
+                }
+            }
+        };
         let res = xa_be_x64_compile_fn_with_tgt(afn, fn_lbl_map, data_map, mod_, fast_ra_p, None, target);
         if al_truthy(xa_air_err_p(res)) {
             panic!("{}", tail(res));
@@ -12445,7 +14617,11 @@ pub fn xa_air_par_opt_compile_chunk_loop(funcs: Val, fn_lbl_map: Val, data_map: 
             let payload = tail(res);
             let ir_list = nth(0, payload);
             let new_mod = nth(1, payload);
-            let opt = (if al_truthy(xa_cmod_sandbox_p(new_mod)) { xa_peephole_for_mod(ir_list, new_mod) } else { xa_peephole_o2(ir_list) });
+            let opt = if al_truthy(xa_cmod_sandbox_p(new_mod)) {
+                xa_peephole_for_mod(ir_list, new_mod)
+            } else {
+                xa_peephole_o2(ir_list)
+            };
             let streamed = xa_par_stream_fn(opt, sst, sdefs);
             let nsst = head(streamed);
             let nsdefs = tail(streamed);
@@ -12463,7 +14639,27 @@ pub fn xa_air_par_opt_compile_chunk(task: Val) -> Val {
     let data_map = nth(4, task);
     let vctx = nth(5, task);
     let fast_ra_p = nth(6, task);
-    let m0 = xa_cmod_upd(mod1b, _code, None, _cold, None, _id, base_id, _lams, None, _symord, None, _strord, None, _bigord, None, _quos, None, _data, None);
+    let m0 = xa_cmod_upd(
+        mod1b,
+        _code,
+        None,
+        _cold,
+        None,
+        _id,
+        base_id,
+        _lams,
+        None,
+        _symord,
+        None,
+        _strord,
+        None,
+        _bigord,
+        None,
+        _quos,
+        None,
+        _data,
+        None
+    );
     let target = xa_air_ra_target_x64();
     let res = xa_air_par_opt_compile_chunk_loop(chunk_funcs, fn_lbl_map, data_map, vctx, m0, fast_ra_p, xa_stream_new(0, None), None, target);
     let mf = head(res);
@@ -12474,7 +14670,19 @@ pub fn xa_air_par_opt_compile_chunk(task: Val) -> Val {
     let cpos = al_wrap((cpos0 + cpad));
     let cacc = xa_push_nops(cpad, nth(2, csst));
     let packed = xa_par_pack_cacc(cacc, 0, None, None);
-    vec![cpos, nth(0, packed), nth(1, packed), nth(2, packed), sdefs, xa_cmod_xcmcold(mf), xa_cmod_xcmsymord(mf), xa_cmod_xcmstrord(mf), xa_cmod_xcmbigord(mf), xa_cmod_xcmquos(mf), xa_cmod_xcmdata(mf)]
+    vec![
+        cpos,
+        nth(0, packed),
+        nth(1, packed),
+        nth(2, packed),
+        sdefs,
+        xa_cmod_xcmcold(mf),
+        xa_cmod_xcmsymord(mf),
+        xa_cmod_xcmstrord(mf),
+        xa_cmod_xcmbigord(mf),
+        xa_cmod_xcmquos(mf),
+        xa_cmod_xcmdata(mf)
+    ]
 }
 
 /// Partition `items` evenly across `nworkers` tasks with disjoint base IDs for `pmap-vec` execution.
@@ -12565,7 +14773,17 @@ pub fn xa_air_rr_build_fused_loop(bmap: Val, k: Val, nworkers: Val, id0: Val, cm
     if (k >= nworkers) {
         xa_air_list_to_vec(reverse(acc))
     } else {
-        let task = vec![k, (id0 + ((k + 1) * 10000000)), ((k + 1) * 1000000), reverse(xa_sb_get_val(k, bmap)), cmodp, fn_sigs, fn_lbl_map0, top_fn, prof];
+        let task = vec![
+            k,
+            (id0 + ((k + 1) * 10000000)),
+            ((k + 1) * 1000000),
+            reverse(xa_sb_get_val(k, bmap)),
+            cmodp,
+            fn_sigs,
+            fn_lbl_map0,
+            top_fn,
+            prof
+        ];
         xa_air_rr_build_fused_loop(bmap, al_wrap((k + 1)), nworkers, id0, cmodp, fn_sigs, fn_lbl_map0, top_fn, prof, cons(task, acc))
     }
 }
@@ -12592,7 +14810,11 @@ pub fn xa_air_par_fused_chunk_loop(hfuncs: Val, data_kinds: Val, funs: Val, top_
             let payload = tail(res);
             let ir_list = nth(0, payload);
             let new_mod = nth(1, payload);
-            let opt = (if al_truthy(xa_cmod_sandbox_p(new_mod)) { xa_peephole_for_mod(ir_list, new_mod) } else { xa_peephole_o2(ir_list) });
+            let opt = if al_truthy(xa_cmod_sandbox_p(new_mod)) {
+                xa_peephole_for_mod(ir_list, new_mod)
+            } else {
+                xa_peephole_o2(ir_list)
+            };
             let streamed = xa_par_stream_fn(opt, sst, sdefs);
             let nsst = head(streamed);
             let nsdefs = tail(streamed);
@@ -12624,8 +14846,32 @@ pub fn xa_air_par_fused_chunk(task: Val) -> Val {
         let data_kinds = xa_air_h2l_build_data_kinds(chunk_data, HashMap::new());
         let objpfx = xa_cat3("_c", k.to_string(), "_");
         let fn_lbl_map = xa_air_reg_lifted_lams_pfx_loop(hfuncs, fn_lbl_map0, objpfx, 0);
-        let m0a = xa_cmod_upd(cmodp, _code, None, _cold, None, _id, base_id, _lams, None, _symord, None, _strord, None, _bigord, None, _quos, None, _data, None);
-        let m0 = xa_cmod_upd(m0a, _data, xa_air_emit_lam_clos_loop(hfuncs, fn_lbl_map, top_fn, fn_lbl_map0, xa_cmod_xcmdata(m0a)));
+        let m0a = xa_cmod_upd(
+            cmodp,
+            _code,
+            None,
+            _cold,
+            None,
+            _id,
+            base_id,
+            _lams,
+            None,
+            _symord,
+            None,
+            _strord,
+            None,
+            _bigord,
+            None,
+            _quos,
+            None,
+            _data,
+            None
+        );
+        let m0 = xa_cmod_upd(
+            m0a,
+            _data,
+            xa_air_emit_lam_clos_loop(hfuncs, fn_lbl_map, top_fn, fn_lbl_map0, xa_cmod_xcmdata(m0a))
+        );
         let target = xa_air_ra_target_x64();
         let res = xa_air_par_fused_chunk_loop(hfuncs, data_kinds, xa_cmod_xcmfuns(m0), top_fn, prof, fn_lbl_map, data_map, m0, xa_stream_new(0, None), None, target);
         let mf = head(res);
@@ -12636,17 +14882,40 @@ pub fn xa_air_par_fused_chunk(task: Val) -> Val {
         let cpos = al_wrap((cpos0 + cpad));
         let cacc = xa_push_nops(cpad, nth(2, csst));
         let packed = xa_par_pack_cacc(cacc, 0, None, None);
-        vec![cpos, nth(0, packed), nth(1, packed), nth(2, packed), sdefs, xa_cmod_xcmcold(mf), xa_cmod_xcmsymord(mf), xa_cmod_xcmstrord(mf), xa_cmod_xcmbigord(mf), xa_cmod_xcmquos(mf), xa_cmod_xcmdata(mf)]
+        vec![
+            cpos,
+            nth(0, packed),
+            nth(1, packed),
+            nth(2, packed),
+            sdefs,
+            xa_cmod_xcmcold(mf),
+            xa_cmod_xcmsymord(mf),
+            xa_cmod_xcmstrord(mf),
+            xa_cmod_xcmbigord(mf),
+            xa_cmod_xcmquos(mf),
+            xa_cmod_xcmdata(mf)
+        ]
     }
 }
 
 /// Predicate recognizing the synthetic `top-fn` or its non-user-defined lifted lambdas so they emit after `xa_init_program`.
 pub fn xa_air_top_fn_p(fname: Val, top_fn: Val, funs: Val) -> Val {
-    (if (fname == top_fn) { true } else { (if (xa_sb_get(fname, funs)).is_none() { {
-    let pfx = concat("__air_lam_", concat(top_fn, "_"));
-    let pl = pfx.len();
-    ((fname.len() >= pl) && ((&fname[0..pl] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == pfx))
-} } else { None }) })
+    if (fname == top_fn) {
+        true
+    } else {
+        if (xa_sb_get(fname, funs)).is_none() {
+            {
+                let pfx = concat("__air_lam_", concat(top_fn, "_"));
+                let pl = pfx.len();
+                (
+                    (fname.len() >= pl) &&
+                    ((&fname[0..pl] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == pfx)
+                )
+            }
+        } else {
+            None
+        }
+    }
 }
 
 /// Partition lowered AIR functions into `(non-top . top)` lists so top-level init code sits past `xa_init_program`.
@@ -12682,7 +14951,14 @@ pub fn xa_air_compile_top_irs(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: 
     if funcs.is_none() {
         cons(cmod, reverse(acc))
     } else {
-        let res = xa_be_x64_compile_fn_opts(head(funcs), fn_lbl_map, data_map, cmod, fast_ra_p, (!xa_cmod_sandbox_p(cmod).is_none()));
+        let res = xa_be_x64_compile_fn_opts(
+            head(funcs),
+            fn_lbl_map,
+            data_map,
+            cmod,
+            fast_ra_p,
+            (!xa_cmod_sandbox_p(cmod).is_none())
+        );
         if al_truthy(xa_air_err_p(res)) {
             panic!("{}", tail(res));
         } else {
@@ -12708,7 +14984,31 @@ pub fn xa_air_merge_chunk_cmod(cres: Val, mod_: Val) -> Val {
     let csyms = nth(6, cres);
     let cstrs = nth(7, cres);
     let cbigs = nth(8, cres);
-    xa_cmod_upd(mod_, _code, None, _cold, xa_append_fast(nth(5, cres), xa_cmod_xcmcold(mod_)), _id, (xa_cmod_xcmid(mod_) + 10000000), _syms, xa_par_merge_intern_map(csyms, xa_cmod_xcmsyms(mod_)), _symord, xa_append_fast(csyms, xa_cmod_xcmsymord(mod_)), _strs, xa_par_merge_intern_map(cstrs, xa_cmod_xcmstrs(mod_)), _strord, xa_append_fast(cstrs, xa_cmod_xcmstrord(mod_)), _bigs, xa_par_merge_intern_map(cbigs, xa_cmod_xcmbigs(mod_)), _bigord, xa_append_fast(cbigs, xa_cmod_xcmbigord(mod_)), _quos, xa_append_fast(nth(9, cres), xa_cmod_xcmquos(mod_)), _data, xa_append_fast(nth(10, cres), xa_cmod_xcmdata(mod_)))
+    xa_cmod_upd(
+        mod_,
+        _code,
+        None,
+        _cold,
+        xa_append_fast(nth(5, cres), xa_cmod_xcmcold(mod_)),
+        _id,
+        (xa_cmod_xcmid(mod_) + 10000000),
+        _syms,
+        xa_par_merge_intern_map(csyms, xa_cmod_xcmsyms(mod_)),
+        _symord,
+        xa_append_fast(csyms, xa_cmod_xcmsymord(mod_)),
+        _strs,
+        xa_par_merge_intern_map(cstrs, xa_cmod_xcmstrs(mod_)),
+        _strord,
+        xa_append_fast(cstrs, xa_cmod_xcmstrord(mod_)),
+        _bigs,
+        xa_par_merge_intern_map(cbigs, xa_cmod_xcmbigs(mod_)),
+        _bigord,
+        xa_append_fast(cbigs, xa_cmod_xcmbigord(mod_)),
+        _quos,
+        xa_append_fast(nth(9, cres), xa_cmod_xcmquos(mod_)),
+        _data,
+        xa_append_fast(nth(10, cres), xa_cmod_xcmdata(mod_))
+    )
 }
 
 /// Append a compiled worker chunk's aligned machine bytes and shifted symbol definitions onto `sst`.
@@ -12742,121 +15042,171 @@ pub fn xa_compile_air_to_elf_full_prof(forms: Val, caps_str: Val, shk: Val, prof
     let sst0 = head(pfx);
     let rtdata = tail(pfx);
     let fast_ra_p = sb;
-    let fpr = (if (al_truthy(par_lower_p) && verify_p.is_none()) { {
-    let sr = xa_air_l_scan_cmod(cmod0, top_fn, None);
-    if al_truthy(xa_air_err_p(sr)) {
-        panic!("{}", tail(sr));
+    let fpr = if (al_truthy(par_lower_p) && verify_p.is_none()) {
+        {
+            let sr = xa_air_l_scan_cmod(cmod0, top_fn, None);
+            if al_truthy(xa_air_err_p(sr)) {
+                panic!("{}", tail(sr));
+            } else {
+                let fn_sigs = nth(0, tail(sr));
+                let d_sp = xa_air_split_top_defs(nth(1, tail(sr)), top_fn, None, None);
+                let defs = head(d_sp);
+                let top_defs = tail(d_sp);
+                let n_defs = xa_list_len(defs);
+                let nworkers = 8;
+                let qd = al_div(n_defs, nworkers);
+                let rd = al_mod(n_defs, nworkers);
+                let cmodp = xa_par_preintern_loop(xa_cmod_xcmtops(cmod0), xa_par_preintern_defuns(xa_cmod_xcmfunord(cmod0), cmod0));
+                let cmodw = xa_air_strip_cmod_worker(cmodp, prof);
+                let id0 = xa_cmod_xcmid(cmodp);
+                let tasks = xa_air_split_fused_chunks_loop(defs, 0, nworkers, qd, rd, id0, cmodw, fn_sigs, fn_lbl_map0, top_fn, prof, None);
+                let res_vec = pmap_vec(xa_air_par_fused_chunk, tasks);
+                let top_cres = if top_defs.is_none() {
+                    None
+                } else {
+                    xa_air_par_fused_chunk(vec![
+                        nworkers,
+                        (id0 + ((nworkers + 1) * 10000000)),
+                        ((nworkers + 1) * 1000000),
+                        top_defs,
+                        cmodw,
+                        fn_sigs,
+                        fn_lbl_map0,
+                        top_fn,
+                        prof
+                    ])
+                };
+                let pos0 = head(sst0);
+                let pad0 = xa_align16_pad(pos0);
+                let pos0a = al_wrap((pos0 + pad0));
+                let acc0a = xa_push_nops(pad0, nth(2, sst0));
+                let mpr = xa_par_merge_chunks_opts(res_vec, 0, cmodp, 4194304, pos0a, nth(1, sst0), acc0a, xa_cmod_xcmcold(cmodp), xa_cmod_xcmsyms(cmodp), xa_cmod_xcmsymord(cmodp), xa_cmod_xcmstrs(cmodp), xa_cmod_xcmstrord(cmodp), xa_cmod_xcmbigs(cmodp), xa_cmod_xcmbigord(cmodp), xa_cmod_xcmquos(cmodp), xa_cmod_xcmdata(cmodp), true);
+                let cm1 = (if top_cres.is_none() { head(mpr) } else { xa_air_merge_chunk_cmod(top_cres, head(mpr)) });
+                vec![cm1, tail(mpr), (if top_cres.is_none() { None } else { sym("chunk") }), top_cres]
+            }
+        }
     } else {
-        let fn_sigs = nth(0, tail(sr));
-        let d_sp = xa_air_split_top_defs(nth(1, tail(sr)), top_fn, None, None);
-        let defs = head(d_sp);
-        let top_defs = tail(d_sp);
-        let n_defs = xa_list_len(defs);
-        let nworkers = 8;
-        let qd = al_div(n_defs, nworkers);
-        let rd = al_mod(n_defs, nworkers);
-        let cmodp = xa_par_preintern_loop(xa_cmod_xcmtops(cmod0), xa_par_preintern_defuns(xa_cmod_xcmfunord(cmod0), cmod0));
-        let cmodw = xa_air_strip_cmod_worker(cmodp, prof);
-        let id0 = xa_cmod_xcmid(cmodp);
-        let tasks = xa_air_split_fused_chunks_loop(defs, 0, nworkers, qd, rd, id0, cmodw, fn_sigs, fn_lbl_map0, top_fn, prof, None);
-        let res_vec = pmap_vec(xa_air_par_fused_chunk, tasks);
-        let top_cres = (if top_defs.is_none() { None } else { xa_air_par_fused_chunk(vec![nworkers, (id0 + ((nworkers + 1) * 10000000)), ((nworkers + 1) * 1000000), top_defs, cmodw, fn_sigs, fn_lbl_map0, top_fn, prof]) });
-        let pos0 = head(sst0);
-        let pad0 = xa_align16_pad(pos0);
-        let pos0a = al_wrap((pos0 + pad0));
-        let acc0a = xa_push_nops(pad0, nth(2, sst0));
-        let mpr = xa_par_merge_chunks_opts(res_vec, 0, cmodp, 4194304, pos0a, nth(1, sst0), acc0a, xa_cmod_xcmcold(cmodp), xa_cmod_xcmsyms(cmodp), xa_cmod_xcmsymord(cmodp), xa_cmod_xcmstrs(cmodp), xa_cmod_xcmstrord(cmodp), xa_cmod_xcmbigs(cmodp), xa_cmod_xcmbigord(cmodp), xa_cmod_xcmquos(cmodp), xa_cmod_xcmdata(cmodp), true);
-        let cm1 = (if top_cres.is_none() { head(mpr) } else { xa_air_merge_chunk_cmod(top_cres, head(mpr)) });
-        vec![cm1, tail(mpr), (if top_cres.is_none() { None } else { sym("chunk") }), top_cres]
-    }
-} } else { {
-    let lres = (if al_truthy(par_lower_p) { {
-    let pr = xa_air_par_lower_cmod_opts(cmod0, top_fn, verify_p);
-    vec![None, head(pr), tail(pr)]
-} } else { {
-    let lr = xa_air_l_lower_mod_cmod_opts(cmod0, top_fn, vec!["module", true, None]);
-    if al_truthy(xa_air_err_p(lr)) {
-        panic!("{}", tail(lr));
-    } else {
-        let hm = tail(lr);
-        vec![hm, xa_air_mod_funcs(hm), xa_air_mod_data(hm)]
-    }
-} });
-    let hmod = nth(0, lres);
-    let hfuncs0 = nth(1, lres);
-    let mod_data = nth(2, lres);
-    let n_air_fns = xa_list_len(hfuncs0);
-    let fn_lbl_map = xa_air_reg_lifted_lams_loop(hfuncs0, fn_lbl_map0, 0);
-    let cmod0b = xa_air_emit_lam_clos(hfuncs0, fn_lbl_map, top_fn, cmod0);
-    let data_map = xa_air_build_data_map_loop(mod_data, HashMap::new());
-    if (sb.is_none() && (al_truthy(par_lower_p) || (n_air_fns >= 160))) {
-        let mod_attrs = (if al_truthy(verify_p) { vec!["target-independent"] } else { None });
-        let v_data_map = (if al_truthy(verify_p) { {
-    let dm_res = xa_air_v_build_data_map(mod_data, HashMap::new(), None);
-    if tail(dm_res).is_none() {
-        head(dm_res)
-    } else {
-        panic!("{}", xa_air_drv_join_errs(reverse(tail(dm_res)), ""));
-    }
-} } else { None });
-        let data_kinds = xa_air_h2l_build_data_kinds(mod_data, HashMap::new());
-        let vctx_h = (if al_truthy(verify_p) { {
-    let fm_res = xa_air_build_fn_hdr_map_loop(hfuncs0, HashMap::new(), None);
-    if tail(fm_res).is_none() {
-        vec![mod_attrs, head(fm_res), v_data_map]
-    } else {
-        panic!("{}", xa_air_drv_join_errs(reverse(tail(fm_res)), ""));
-    }
-} } else { None });
-        let nworkers = 8;
-        let q = al_div(n_air_fns, nworkers);
-        let r = al_mod(n_air_fns, nworkers);
-        let t_vhl = xa_air_split_chunks_loop(hfuncs0, 0, nworkers, q, r, 0, 1, data_kinds, vctx_h, None, None, None, None);
-        let lfuncs0 = {
-    let lf0 = xa_air_par_flatten_vec(pmap_vec(xa_air_par_vhl_chunk, t_vhl), 0, None);
-    if al_truthy(verify_p) {
-        xa_air_l_fix_effects(lf0)
-    } else {
-        lf0
-    }
-};
-        let lfuncs = (if prof.is_none() { lfuncs0 } else { xa_air_attach_prof_fids_loop(lfuncs0, xa_cmod_xcmfuns(cmod0b), top_fn, None) });
-        let f_sp = xa_air_split_top_fn(lfuncs, top_fn, xa_cmod_xcmfuns(cmod0b), None, None);
-        let vctx = (if al_truthy(verify_p) { {
-    let lfm_res = xa_air_build_fn_hdr_map_loop(lfuncs, HashMap::new(), None);
-    if tail(lfm_res).is_none() {
-        vec![mod_attrs, head(lfm_res), v_data_map]
-    } else {
-        panic!("{}", xa_air_drv_join_errs(reverse(tail(lfm_res)), ""));
-    }
-} } else { None });
-        let cmodp = xa_air_preintern_data_loop(mod_data, cmod0b);
-        let cmodw = xa_air_strip_cmod_worker(cmodp, prof);
-        let id0 = xa_cmod_xcmid(cmodp);
-        let n_main = xa_list_len(head(f_sp));
-        let qm = al_div(n_main, nworkers);
-        let rm = al_mod(n_main, nworkers);
-        let tasks = xa_air_split_chunks_loop(head(f_sp), 0, nworkers, qm, rm, id0, 10000000, cmodw, fn_lbl_map, data_map, vctx, fast_ra_p, None);
-        let res_vec = pmap_vec(xa_air_par_opt_compile_chunk, tasks);
-        let top_cres = (if tail(f_sp).is_none() { None } else { xa_air_par_opt_compile_chunk(vec![(id0 + ((nworkers + 1) * 10000000)), tail(f_sp), cmodw, fn_lbl_map, data_map, vctx, fast_ra_p]) });
-        let pos0 = head(sst0);
-        let pad0 = xa_align16_pad(pos0);
-        let pos0a = al_wrap((pos0 + pad0));
-        let acc0a = xa_push_nops(pad0, nth(2, sst0));
-        let mpr = xa_par_merge_chunks_opts(res_vec, 0, cmodp, 4194304, pos0a, nth(1, sst0), acc0a, xa_cmod_xcmcold(cmodp), xa_cmod_xcmsyms(cmodp), xa_cmod_xcmsymord(cmodp), xa_cmod_xcmstrs(cmodp), xa_cmod_xcmstrord(cmodp), xa_cmod_xcmbigs(cmodp), xa_cmod_xcmbigord(cmodp), xa_cmod_xcmquos(cmodp), xa_cmod_xcmdata(cmodp), true);
-        let cm1 = (if top_cres.is_none() { head(mpr) } else { xa_air_merge_chunk_cmod(top_cres, head(mpr)) });
-        vec![cm1, tail(mpr), (if top_cres.is_none() { None } else { sym("chunk") }), top_cres]
-    } else {
-        let no_inl = (!prof.is_none());
-        let lmod = (if al_truthy(verify_p) { xa_air_opt_verify_hmod_opts(sb, hmod, no_inl) } else { xa_air_opt_compile_hmod_opts(None, hmod, no_inl) });
-        let lfuncs0 = xa_air_mod_funcs(lmod);
-        let lfuncs = (if prof.is_none() { lfuncs0 } else { xa_air_attach_prof_fids_loop(lfuncs0, xa_cmod_xcmfuns(cmod0b), top_fn, None) });
-        let f_sp = xa_air_split_top_fn(lfuncs, top_fn, xa_cmod_xcmfuns(cmod0b), None, None);
-        let mpr = xa_air_compile_fns_loop(head(f_sp), fn_lbl_map, data_map, cmod0b, fast_ra_p, sst0);
-        let tpr = xa_air_compile_top_irs(tail(f_sp), fn_lbl_map, data_map, head(mpr), fast_ra_p, None);
-        vec![head(tpr), tail(mpr), (if tail(tpr).is_none() { None } else { sym("irs") }), tail(tpr)]
-    }
-} });
+        {
+            let lres = if al_truthy(par_lower_p) {
+                {
+                    let pr = xa_air_par_lower_cmod_opts(cmod0, top_fn, verify_p);
+                    vec![None, head(pr), tail(pr)]
+                }
+            } else {
+                {
+                    let lr = xa_air_l_lower_mod_cmod_opts(cmod0, top_fn, vec!["module", true, None]);
+                    if al_truthy(xa_air_err_p(lr)) {
+                        panic!("{}", tail(lr));
+                    } else {
+                        let hm = tail(lr);
+                        vec![hm, xa_air_mod_funcs(hm), xa_air_mod_data(hm)]
+                    }
+                }
+            };
+            let hmod = nth(0, lres);
+            let hfuncs0 = nth(1, lres);
+            let mod_data = nth(2, lres);
+            let n_air_fns = xa_list_len(hfuncs0);
+            let fn_lbl_map = xa_air_reg_lifted_lams_loop(hfuncs0, fn_lbl_map0, 0);
+            let cmod0b = xa_air_emit_lam_clos(hfuncs0, fn_lbl_map, top_fn, cmod0);
+            let data_map = xa_air_build_data_map_loop(mod_data, HashMap::new());
+            if (sb.is_none() && (al_truthy(par_lower_p) || (n_air_fns >= 160))) {
+                let mod_attrs = (if al_truthy(verify_p) { vec!["target-independent"] } else { None });
+                let v_data_map = if al_truthy(verify_p) {
+                    {
+                        let dm_res = xa_air_v_build_data_map(mod_data, HashMap::new(), None);
+                        if tail(dm_res).is_none() {
+                            head(dm_res)
+                        } else {
+                            panic!("{}", xa_air_drv_join_errs(reverse(tail(dm_res)), ""));
+                        }
+                    }
+                } else {
+                    None
+                };
+                let data_kinds = xa_air_h2l_build_data_kinds(mod_data, HashMap::new());
+                let vctx_h = if al_truthy(verify_p) {
+                    {
+                        let fm_res = xa_air_build_fn_hdr_map_loop(hfuncs0, HashMap::new(), None);
+                        if tail(fm_res).is_none() {
+                            vec![mod_attrs, head(fm_res), v_data_map]
+                        } else {
+                            panic!("{}", xa_air_drv_join_errs(reverse(tail(fm_res)), ""));
+                        }
+                    }
+                } else {
+                    None
+                };
+                let nworkers = 8;
+                let q = al_div(n_air_fns, nworkers);
+                let r = al_mod(n_air_fns, nworkers);
+                let t_vhl = xa_air_split_chunks_loop(hfuncs0, 0, nworkers, q, r, 0, 1, data_kinds, vctx_h, None, None, None, None);
+                let lfuncs0 = {
+                    let lf0 = xa_air_par_flatten_vec(pmap_vec(xa_air_par_vhl_chunk, t_vhl), 0, None);
+                    if al_truthy(verify_p) {
+                        xa_air_l_fix_effects(lf0)
+                    } else {
+                        lf0
+                    }
+                };
+                let lfuncs = if prof.is_none() {
+                    lfuncs0
+                } else {
+                    xa_air_attach_prof_fids_loop(lfuncs0, xa_cmod_xcmfuns(cmod0b), top_fn, None)
+                };
+                let f_sp = xa_air_split_top_fn(lfuncs, top_fn, xa_cmod_xcmfuns(cmod0b), None, None);
+                let vctx = if al_truthy(verify_p) {
+                    {
+                        let lfm_res = xa_air_build_fn_hdr_map_loop(lfuncs, HashMap::new(), None);
+                        if tail(lfm_res).is_none() {
+                            vec![mod_attrs, head(lfm_res), v_data_map]
+                        } else {
+                            panic!("{}", xa_air_drv_join_errs(reverse(tail(lfm_res)), ""));
+                        }
+                    }
+                } else {
+                    None
+                };
+                let cmodp = xa_air_preintern_data_loop(mod_data, cmod0b);
+                let cmodw = xa_air_strip_cmod_worker(cmodp, prof);
+                let id0 = xa_cmod_xcmid(cmodp);
+                let n_main = xa_list_len(head(f_sp));
+                let qm = al_div(n_main, nworkers);
+                let rm = al_mod(n_main, nworkers);
+                let tasks = xa_air_split_chunks_loop(head(f_sp), 0, nworkers, qm, rm, id0, 10000000, cmodw, fn_lbl_map, data_map, vctx, fast_ra_p, None);
+                let res_vec = pmap_vec(xa_air_par_opt_compile_chunk, tasks);
+                let top_cres = if tail(f_sp).is_none() {
+                    None
+                } else {
+                    xa_air_par_opt_compile_chunk(vec![(id0 + ((nworkers + 1) * 10000000)), tail(f_sp), cmodw, fn_lbl_map, data_map, vctx, fast_ra_p])
+                };
+                let pos0 = head(sst0);
+                let pad0 = xa_align16_pad(pos0);
+                let pos0a = al_wrap((pos0 + pad0));
+                let acc0a = xa_push_nops(pad0, nth(2, sst0));
+                let mpr = xa_par_merge_chunks_opts(res_vec, 0, cmodp, 4194304, pos0a, nth(1, sst0), acc0a, xa_cmod_xcmcold(cmodp), xa_cmod_xcmsyms(cmodp), xa_cmod_xcmsymord(cmodp), xa_cmod_xcmstrs(cmodp), xa_cmod_xcmstrord(cmodp), xa_cmod_xcmbigs(cmodp), xa_cmod_xcmbigord(cmodp), xa_cmod_xcmquos(cmodp), xa_cmod_xcmdata(cmodp), true);
+                let cm1 = (if top_cres.is_none() { head(mpr) } else { xa_air_merge_chunk_cmod(top_cres, head(mpr)) });
+                vec![cm1, tail(mpr), (if top_cres.is_none() { None } else { sym("chunk") }), top_cres]
+            } else {
+                let no_inl = (!prof.is_none());
+                let lmod = if al_truthy(verify_p) {
+                    xa_air_opt_verify_hmod_opts(sb, hmod, no_inl)
+                } else {
+                    xa_air_opt_compile_hmod_opts(None, hmod, no_inl)
+                };
+                let lfuncs0 = xa_air_mod_funcs(lmod);
+                let lfuncs = if prof.is_none() {
+                    lfuncs0
+                } else {
+                    xa_air_attach_prof_fids_loop(lfuncs0, xa_cmod_xcmfuns(cmod0b), top_fn, None)
+                };
+                let f_sp = xa_air_split_top_fn(lfuncs, top_fn, xa_cmod_xcmfuns(cmod0b), None, None);
+                let mpr = xa_air_compile_fns_loop(head(f_sp), fn_lbl_map, data_map, cmod0b, fast_ra_p, sst0);
+                let tpr = xa_air_compile_top_irs(tail(f_sp), fn_lbl_map, data_map, head(mpr), fast_ra_p, None);
+                vec![head(tpr), tail(mpr), (if tail(tpr).is_none() { None } else { sym("irs") }), tail(tpr)]
+            }
+        }
+    };
     let cmod1 = xa_cmod_upd(nth(0, fpr), _code, None);
     let sst1 = nth(1, fpr);
     let top_kind = nth(2, fpr);
@@ -12885,33 +15235,317 @@ pub fn xa_compile_air_to_elf_packed(forms: Val) -> Val {
 
 /// Emit minimal static runtime `.data` symbols (`rt_str_empty`, `rt_val_empty_str`, `rt_val_t`) for M4a ELF binaries.
 pub fn xa_air_m4a_rt_data() -> Val {
-    reverse({
-    let __th_1 = xa_asm(None, align8(), label("m4a_str_t_raw"), ascii("t"), zero_bytes(7));
-    let __th_2 = xa_rt_data_cstr("m4a_fl_dashdash", "--", __th_1);
-    let __th_3 = xa_rt_data_cstr("m4a_fl_gcsize", "--gc-size", __th_2);
-    let __th_4 = xa_rt_data_cstr("m4a_fl_gcs", "-s", __th_3);
-    let __th_5 = xa_rt_data_cstr("m4a_fl_call", "--call", __th_4);
-    let __th_6 = xa_rt_data_cstr("m4a_fl_profile", "--profile", __th_5);
-    let __th_7 = xa_rt_data_cstr("m4a_fl_profjson", "--profile-json", __th_6);
-    let __th_8 = xa_air_m4b_data_tstr("m4a_msg_nl", "\n", __th_7);
-    let __th_9 = xa_air_m4b_data_tstr("m4a_msg_bad_call", "Unknown exported function", __th_8);
-    let __th_10 = xa_air_m4b_data_tstr("m4a_msg_bad_cli", "Invalid CLI option\n", __th_9);
-    let __th_11 = xa_rt_data_q("rt_cli_envp", 0, __th_10);
-    let __th_12 = xa_rt_data_q("m4a_opt_call_cstr", 0, __th_11);
-    let __th_13 = xa_rt_data_q("m4a_opt_profile", 0, __th_12);
-    let __th_14 = xa_rt_data_q("m4a_opt_profjson", 0, __th_13);
-    xa_asm_m4a_tail(__th_14)
-})
+    reverse(
+        {
+            let __th_1 = xa_asm(None, align8(), label("m4a_str_t_raw"), ascii("t"), zero_bytes(7));
+            let __th_2 = xa_rt_data_cstr("m4a_fl_dashdash", "--", __th_1);
+            let __th_3 = xa_rt_data_cstr("m4a_fl_gcsize", "--gc-size", __th_2);
+            let __th_4 = xa_rt_data_cstr("m4a_fl_gcs", "-s", __th_3);
+            let __th_5 = xa_rt_data_cstr("m4a_fl_call", "--call", __th_4);
+            let __th_6 = xa_rt_data_cstr("m4a_fl_profile", "--profile", __th_5);
+            let __th_7 = xa_rt_data_cstr("m4a_fl_profjson", "--profile-json", __th_6);
+            let __th_8 = xa_air_m4b_data_tstr("m4a_msg_nl", "\n", __th_7);
+            let __th_9 = xa_air_m4b_data_tstr("m4a_msg_bad_call", "Unknown exported function", __th_8);
+            let __th_10 = xa_air_m4b_data_tstr("m4a_msg_bad_cli", "Invalid CLI option\n", __th_9);
+            let __th_11 = xa_rt_data_q("rt_cli_envp", 0, __th_10);
+            let __th_12 = xa_rt_data_q("m4a_opt_call_cstr", 0, __th_11);
+            let __th_13 = xa_rt_data_q("m4a_opt_profile", 0, __th_12);
+            let __th_14 = xa_rt_data_q("m4a_opt_profjson", 0, __th_13);
+            xa_asm_m4a_tail(__th_14)
+        }
+    )
 }
 
 /// Append the M4a static GC-root region (`rt_str_empty`, `rt_val_empty_str`, `m4a_static_roots_start`, `rt_val_t`).
 pub fn xa_asm_m4a_tail(acc: Val) -> Val {
-    xa_asm(acc, align8(), label("rt_str_empty"), quad_data(6160), quad_data(0), quad_data(0), label("rt_val_empty_str"), quad_data(7), label("m4a_static_roots_start"), label("rt_val_t"), quad_data(7))
+    xa_asm(
+        acc,
+        align8(),
+        label("rt_str_empty"),
+        quad_data(6160),
+        quad_data(0),
+        quad_data(0),
+        label("rt_val_empty_str"),
+        quad_data(7),
+        label("m4a_static_roots_start"),
+        label("rt_val_t"),
+        quad_data(7)
+    )
 }
 
 /// Emit the minimal M4a `_start` bootstrap (parsing `-s`/`--gc-size`, mmap TC+nursery, init, exit) and `rt_gc_entry`.
 pub fn xa_air_m4a_trampoline_ir() -> Val {
-    reverse(xa_asm(None, label("_start"), mov_rm(14, 4, 0), lea_rm(15, 4, 8), mov_rr(2, 14), add_ri(2, 1), shl_ri(2, 3), add_rr(2, 15), mov_ripr("rt_cli_envp", 2), and_ri(4, -16), mov_ri(3, 4194304), mov_ri(8, 1), label(".Lm4a_arg_lp"), cmp_rr(8, 14), jcc("ge", ".Lm4a_arg_dn"), mov_rx64(9, 15, 8), cmp_ri(9, 0), jcc("e", ".Lm4a_arg_dn"), mov_rr(7, 9), lea_rip(6, "m4a_fl_dashdash"), call("m4a_cstr_eq"), cmp_ri(0, 0), jcc("ne", ".Lm4a_arg_dn"), mov_rr(7, 9), lea_rip(6, "m4a_fl_profile"), call("m4a_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4a_arg_pj"), mov_ri(0, 1), mov_ripr("m4a_opt_profile", 0), jmp(".Lm4a_arg_nx"), label(".Lm4a_arg_pj"), mov_rr(7, 9), lea_rip(6, "m4a_fl_profjson"), call("m4a_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4a_arg_cl"), mov_ri(0, 1), mov_ripr("m4a_opt_profile", 0), mov_ripr("m4a_opt_profjson", 0), jmp(".Lm4a_arg_nx"), label(".Lm4a_arg_cl"), mov_rr(7, 9), lea_rip(6, "m4a_fl_call"), call("m4a_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4a_arg_gc"), add_ri(8, 1), cmp_rr(8, 14), jcc("ge", ".Lm4a_bad_cli"), mov_rx64(0, 15, 8), mov_ripr("m4a_opt_call_cstr", 0), jmp(".Lm4a_arg_nx"), label(".Lm4a_arg_gc"), mov_rr(7, 9), lea_rip(6, "m4a_fl_gcsize"), call("m4a_cstr_eq"), cmp_ri(0, 0), jcc("ne", ".Lm4a_arg_sz"), mov_rr(7, 9), lea_rip(6, "m4a_fl_gcs"), call("m4a_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4a_arg_nx"), label(".Lm4a_arg_sz"), add_ri(8, 1), cmp_rr(8, 14), jcc("ge", ".Lm4a_bad_cli"), mov_rx64(9, 15, 8), cmp_ri(9, 0), jcc("e", ".Lm4a_arg_dn"), mov_ri(0, 0), mov_ri(1, 0), label(".Lm4a_num_lp"), movzx_rx8(2, 9, 1), sub_ri(2, 48), cmp_ri(2, 0), jcc("l", ".Lm4a_num_dn"), cmp_ri(2, 9), jcc("g", ".Lm4a_num_dn"), imul_rri(0, 0, 10), add_rr(0, 2), cmp_ri(0, 1073741824), jcc("le", ".Lm4a_num_nx"), mov_ri(0, 1073741824), label(".Lm4a_num_nx"), add_ri(1, 1), jmp(".Lm4a_num_lp"), label(".Lm4a_num_dn"), cmp_ri(1, 0), jcc("e", ".Lm4a_arg_nx"), cmp_ri(0, 65536), jcc("ae", ".Lm4a_num_ok"), mov_ri(0, 65536), label(".Lm4a_num_ok"), add_ri(0, 4095), and_ri(0, -4096), mov_rr(3, 0), label(".Lm4a_arg_nx"), add_ri(8, 1), jmp(".Lm4a_arg_lp"), label(".Lm4a_arg_dn"), mov_ri(7, 0), mov_ri(6, 131072), mov_ri(2, 3), mov_ri(10, 34), mov_ri(8, -1), mov_ri(9, 0), mov_ri(0, 9), syscall(), cmp_ri(0, 0), jcc("le", ".Lm4a_oom"), mov_rr(14, 0), mov_ri(7, 4097), mov_rr(6, 14), mov_ri(0, 158), syscall(), cmp_ri(0, 0), jcc("l", ".Lm4a_oom"), mov_gsr(0, 14), mov_ri(7, 0), mov_rr(6, 3), mov_ri(2, 3), mov_ri(10, 34), mov_ri(8, -1), mov_ri(9, 0), mov_ri(0, 9), syscall(), cmp_ri(0, 0), jcc("le", ".Lm4a_oom"), mov_rr(2, 0), add_rr(2, 3), mov_gsr(16, 0), mov_gsr(24, 2), mov_gsr(32, 3), mov_rr(12, 0), mov_rr(13, 2), mov_rr(0, 4), sub_ri(0, 6291456), mov_gsr(504, 0), lea_rip(0, "m4a_static_roots_start"), mov_gsr(280, 0), lea_rip(0, "xa_const_globals_end"), mov_gsr(288, 0), lea_rip(0, "rt_str_empty"), add_ri(0, 2), mov_ripr("rt_val_empty_str", 0), mov_ri(5, 0), mov_ri(3, 7), mov_ri(14, 7), mov_ri(15, 7), call("rt_cli_env_telemetry"), test_ri(0, 2), jcc("e", ".Lm4a_env_noprof"), mov_ri(1, 1), mov_ripr("m4a_opt_profile", 1), mov_ripr("m4a_opt_profjson", 1), label(".Lm4a_env_noprof"), lea_rip(7, "m4a_str_t_raw"), mov_ri(6, 1), call("rt_intern_buf"), mov_ripr("rt_val_t", 0), call("xa_init_program"), mov_rrip(0, "m4a_opt_call_cstr"), cmp_ri(0, 0), jcc("e", ".Lm4a_after_call"), call("m4a_run_call"), label(".Lm4a_after_call"), mov_rrip(0, "m4a_opt_profile"), mov_rrip(1, "m4a_opt_profjson"), or_rr(0, 1), cmp_ri(0, 0), jcc("e", ".Lm4a_exit0"), mov_rr(7, 1), call("rt_print_profile"), label(".Lm4a_exit0"), mov_ri(7, 0), mov_ri(0, 231), syscall(), label(".Lm4a_bad_cli"), mov_ri(7, 2), lea_rip(6, "m4a_msg_bad_cli"), add_ri(6, 16), mov_ri(2, 19), mov_ri(0, 1), syscall(), mov_ri(7, 2), mov_ri(0, 231), syscall(), label(".Lm4a_oom"), mov_ri(7, 1), mov_ri(0, 231), syscall(), label("m4a_cstr_eq"), mov_ri(2, 0), label(".Lm4a_ce_lp"), movzx_rx8(0, 7, 2), movzx_rx8(1, 6, 2), cmp_rr(0, 1), jcc("ne", ".Lm4a_ce_no"), cmp_ri(0, 0), jcc("e", ".Lm4a_ce_yes"), add_ri(2, 1), jmp(".Lm4a_ce_lp"), label(".Lm4a_ce_yes"), mov_ri(0, 1), ret(), label(".Lm4a_ce_no"), mov_ri(0, 0), ret(), label("m4a_run_call"), push(5), mov_rr(5, 4), push_i(0), sub_ri(4, 8), lea_rip(8, "xa_exports_table"), label(".Lm4a_fe_lp"), mov_rm(7, 8, 0), cmp_ri(7, 0), jcc("e", ".Lm4a_fe_miss"), mov_rrip(6, "m4a_opt_call_cstr"), call("m4a_cstr_eq"), cmp_ri(0, 0), jcc("ne", ".Lm4a_fe_hit"), add_ri(8, 24), jmp(".Lm4a_fe_lp"), label(".Lm4a_fe_miss"), lea_rip(7, "m4a_msg_bad_call"), add_ri(7, 2), call("rt_fatal_str"), label(".Lm4a_fe_hit"), mov_rm(0, 8, 16), cmp_ri(0, 0), jcc("e", ".Lm4a_fe_ar_ok"), call("rt_err_arity"), label(".Lm4a_fe_ar_ok"), mov_rm(10, 8, 8), mov_rm(11, 10, 8), add_ri(10, 4), call_r(11), mov_rr(7, 0), call("rt_b_format_sexp"), mov_ri(7, 1), mov_rr(6, 0), call("rt_write_cstr"), mov_ri(7, 1), lea_rip(6, "m4a_msg_nl"), add_ri(6, 2), call("rt_write_cstr"), mov_rr(4, 5), pop(5), ret(), label("rt_gc_entry"), push(5), mov_rr(5, 4), push_i(3), push(3), push(14), push(15), call("rt_gc_run"), pop(15), pop(14), pop(3), add_ri(4, 8), pop(5), ret(), xa_air_rt_emit_tail_guard_x64_onto))
+    reverse(
+        xa_asm(
+            None,
+            label("_start"),
+            mov_rm(14, 4, 0),
+            lea_rm(15, 4, 8),
+            mov_rr(2, 14),
+            add_ri(2, 1),
+            shl_ri(2, 3),
+            add_rr(2, 15),
+            mov_ripr("rt_cli_envp", 2),
+            and_ri(4, -16),
+            mov_ri(3, 4194304),
+            mov_ri(8, 1),
+            label(".Lm4a_arg_lp"),
+            cmp_rr(8, 14),
+            jcc("ge", ".Lm4a_arg_dn"),
+            mov_rx64(9, 15, 8),
+            cmp_ri(9, 0),
+            jcc("e", ".Lm4a_arg_dn"),
+            mov_rr(7, 9),
+            lea_rip(6, "m4a_fl_dashdash"),
+            call("m4a_cstr_eq"),
+            cmp_ri(0, 0),
+            jcc("ne", ".Lm4a_arg_dn"),
+            mov_rr(7, 9),
+            lea_rip(6, "m4a_fl_profile"),
+            call("m4a_cstr_eq"),
+            cmp_ri(0, 0),
+            jcc("e", ".Lm4a_arg_pj"),
+            mov_ri(0, 1),
+            mov_ripr("m4a_opt_profile", 0),
+            jmp(".Lm4a_arg_nx"),
+            label(".Lm4a_arg_pj"),
+            mov_rr(7, 9),
+            lea_rip(6, "m4a_fl_profjson"),
+            call("m4a_cstr_eq"),
+            cmp_ri(0, 0),
+            jcc("e", ".Lm4a_arg_cl"),
+            mov_ri(0, 1),
+            mov_ripr("m4a_opt_profile", 0),
+            mov_ripr("m4a_opt_profjson", 0),
+            jmp(".Lm4a_arg_nx"),
+            label(".Lm4a_arg_cl"),
+            mov_rr(7, 9),
+            lea_rip(6, "m4a_fl_call"),
+            call("m4a_cstr_eq"),
+            cmp_ri(0, 0),
+            jcc("e", ".Lm4a_arg_gc"),
+            add_ri(8, 1),
+            cmp_rr(8, 14),
+            jcc("ge", ".Lm4a_bad_cli"),
+            mov_rx64(0, 15, 8),
+            mov_ripr("m4a_opt_call_cstr", 0),
+            jmp(".Lm4a_arg_nx"),
+            label(".Lm4a_arg_gc"),
+            mov_rr(7, 9),
+            lea_rip(6, "m4a_fl_gcsize"),
+            call("m4a_cstr_eq"),
+            cmp_ri(0, 0),
+            jcc("ne", ".Lm4a_arg_sz"),
+            mov_rr(7, 9),
+            lea_rip(6, "m4a_fl_gcs"),
+            call("m4a_cstr_eq"),
+            cmp_ri(0, 0),
+            jcc("e", ".Lm4a_arg_nx"),
+            label(".Lm4a_arg_sz"),
+            add_ri(8, 1),
+            cmp_rr(8, 14),
+            jcc("ge", ".Lm4a_bad_cli"),
+            mov_rx64(9, 15, 8),
+            cmp_ri(9, 0),
+            jcc("e", ".Lm4a_arg_dn"),
+            mov_ri(0, 0),
+            mov_ri(1, 0),
+            label(".Lm4a_num_lp"),
+            movzx_rx8(2, 9, 1),
+            sub_ri(2, 48),
+            cmp_ri(2, 0),
+            jcc("l", ".Lm4a_num_dn"),
+            cmp_ri(2, 9),
+            jcc("g", ".Lm4a_num_dn"),
+            imul_rri(0, 0, 10),
+            add_rr(0, 2),
+            cmp_ri(0, 1073741824),
+            jcc("le", ".Lm4a_num_nx"),
+            mov_ri(0, 1073741824),
+            label(".Lm4a_num_nx"),
+            add_ri(1, 1),
+            jmp(".Lm4a_num_lp"),
+            label(".Lm4a_num_dn"),
+            cmp_ri(1, 0),
+            jcc("e", ".Lm4a_arg_nx"),
+            cmp_ri(0, 65536),
+            jcc("ae", ".Lm4a_num_ok"),
+            mov_ri(0, 65536),
+            label(".Lm4a_num_ok"),
+            add_ri(0, 4095),
+            and_ri(0, -4096),
+            mov_rr(3, 0),
+            label(".Lm4a_arg_nx"),
+            add_ri(8, 1),
+            jmp(".Lm4a_arg_lp"),
+            label(".Lm4a_arg_dn"),
+            mov_ri(7, 0),
+            mov_ri(6, 131072),
+            mov_ri(2, 3),
+            mov_ri(10, 34),
+            mov_ri(8, -1),
+            mov_ri(9, 0),
+            mov_ri(0, 9),
+            syscall(),
+            cmp_ri(0, 0),
+            jcc("le", ".Lm4a_oom"),
+            mov_rr(14, 0),
+            mov_ri(7, 4097),
+            mov_rr(6, 14),
+            mov_ri(0, 158),
+            syscall(),
+            cmp_ri(0, 0),
+            jcc("l", ".Lm4a_oom"),
+            mov_gsr(0, 14),
+            mov_ri(7, 0),
+            mov_rr(6, 3),
+            mov_ri(2, 3),
+            mov_ri(10, 34),
+            mov_ri(8, -1),
+            mov_ri(9, 0),
+            mov_ri(0, 9),
+            syscall(),
+            cmp_ri(0, 0),
+            jcc("le", ".Lm4a_oom"),
+            mov_rr(2, 0),
+            add_rr(2, 3),
+            mov_gsr(16, 0),
+            mov_gsr(24, 2),
+            mov_gsr(32, 3),
+            mov_rr(12, 0),
+            mov_rr(13, 2),
+            mov_rr(0, 4),
+            sub_ri(0, 6291456),
+            mov_gsr(504, 0),
+            lea_rip(0, "m4a_static_roots_start"),
+            mov_gsr(280, 0),
+            lea_rip(0, "xa_const_globals_end"),
+            mov_gsr(288, 0),
+            lea_rip(0, "rt_str_empty"),
+            add_ri(0, 2),
+            mov_ripr("rt_val_empty_str", 0),
+            mov_ri(5, 0),
+            mov_ri(3, 7),
+            mov_ri(14, 7),
+            mov_ri(15, 7),
+            call("rt_cli_env_telemetry"),
+            test_ri(0, 2),
+            jcc("e", ".Lm4a_env_noprof"),
+            mov_ri(1, 1),
+            mov_ripr("m4a_opt_profile", 1),
+            mov_ripr("m4a_opt_profjson", 1),
+            label(".Lm4a_env_noprof"),
+            lea_rip(7, "m4a_str_t_raw"),
+            mov_ri(6, 1),
+            call("rt_intern_buf"),
+            mov_ripr("rt_val_t", 0),
+            call("xa_init_program"),
+            mov_rrip(0, "m4a_opt_call_cstr"),
+            cmp_ri(0, 0),
+            jcc("e", ".Lm4a_after_call"),
+            call("m4a_run_call"),
+            label(".Lm4a_after_call"),
+            mov_rrip(0, "m4a_opt_profile"),
+            mov_rrip(1, "m4a_opt_profjson"),
+            or_rr(0, 1),
+            cmp_ri(0, 0),
+            jcc("e", ".Lm4a_exit0"),
+            mov_rr(7, 1),
+            call("rt_print_profile"),
+            label(".Lm4a_exit0"),
+            mov_ri(7, 0),
+            mov_ri(0, 231),
+            syscall(),
+            label(".Lm4a_bad_cli"),
+            mov_ri(7, 2),
+            lea_rip(6, "m4a_msg_bad_cli"),
+            add_ri(6, 16),
+            mov_ri(2, 19),
+            mov_ri(0, 1),
+            syscall(),
+            mov_ri(7, 2),
+            mov_ri(0, 231),
+            syscall(),
+            label(".Lm4a_oom"),
+            mov_ri(7, 1),
+            mov_ri(0, 231),
+            syscall(),
+            label("m4a_cstr_eq"),
+            mov_ri(2, 0),
+            label(".Lm4a_ce_lp"),
+            movzx_rx8(0, 7, 2),
+            movzx_rx8(1, 6, 2),
+            cmp_rr(0, 1),
+            jcc("ne", ".Lm4a_ce_no"),
+            cmp_ri(0, 0),
+            jcc("e", ".Lm4a_ce_yes"),
+            add_ri(2, 1),
+            jmp(".Lm4a_ce_lp"),
+            label(".Lm4a_ce_yes"),
+            mov_ri(0, 1),
+            ret(),
+            label(".Lm4a_ce_no"),
+            mov_ri(0, 0),
+            ret(),
+            label("m4a_run_call"),
+            push(5),
+            mov_rr(5, 4),
+            push_i(0),
+            sub_ri(4, 8),
+            lea_rip(8, "xa_exports_table"),
+            label(".Lm4a_fe_lp"),
+            mov_rm(7, 8, 0),
+            cmp_ri(7, 0),
+            jcc("e", ".Lm4a_fe_miss"),
+            mov_rrip(6, "m4a_opt_call_cstr"),
+            call("m4a_cstr_eq"),
+            cmp_ri(0, 0),
+            jcc("ne", ".Lm4a_fe_hit"),
+            add_ri(8, 24),
+            jmp(".Lm4a_fe_lp"),
+            label(".Lm4a_fe_miss"),
+            lea_rip(7, "m4a_msg_bad_call"),
+            add_ri(7, 2),
+            call("rt_fatal_str"),
+            label(".Lm4a_fe_hit"),
+            mov_rm(0, 8, 16),
+            cmp_ri(0, 0),
+            jcc("e", ".Lm4a_fe_ar_ok"),
+            call("rt_err_arity"),
+            label(".Lm4a_fe_ar_ok"),
+            mov_rm(10, 8, 8),
+            mov_rm(11, 10, 8),
+            add_ri(10, 4),
+            call_r(11),
+            mov_rr(7, 0),
+            call("rt_b_format_sexp"),
+            mov_ri(7, 1),
+            mov_rr(6, 0),
+            call("rt_write_cstr"),
+            mov_ri(7, 1),
+            lea_rip(6, "m4a_msg_nl"),
+            add_ri(6, 2),
+            call("rt_write_cstr"),
+            mov_rr(4, 5),
+            pop(5),
+            ret(),
+            label("rt_gc_entry"),
+            push(5),
+            mov_rr(5, 4),
+            push_i(3),
+            push(3),
+            push(14),
+            push(15),
+            call("rt_gc_run"),
+            pop(15),
+            pop(14),
+            pop(3),
+            add_ri(4, 8),
+            pop(5),
+            ret(),
+            xa_air_rt_emit_tail_guard_x64_onto
+        )
+    )
 }
 
 /// Peephole-optimize and stream compiled M4a AIR core-runtime IR lists into the streaming assembler.
@@ -12944,7 +15578,11 @@ pub fn xa_air_m4a_compile_init_program(cmod: Val, top_fn: Val, sst: Val) -> Val 
     let buf_2 = xa_rt_pro_with(nslots, 0, buf);
     let buf_3 = xa_rev_prepend(symbigcode, buf_2);
     let buf_4 = xa_rev_prepend(quocode, buf_3);
-    let topcode = (if xa_cmod_xcmtops(smod2).is_none() { None } else { xa_asm(None, call(concat("xfn_", top_fn))) });
+    let topcode = if xa_cmod_xcmtops(smod2).is_none() {
+        None
+    } else {
+        xa_asm(None, call(concat("xfn_", top_fn)))
+    };
     let tpr = xa_emit_init_topcode(topcode, None, smod2, buf_4);
     let smod2b = tail(tpr);
     let buf_5 = xa_rt_epi_onto(head(tpr));
@@ -12956,7 +15594,16 @@ pub fn xa_air_m4a_compile_init_program(cmod: Val, top_fn: Val, sst: Val) -> Val 
 
 /// True if a relocation names a runtime symbol that the minimal M4a image does not define.
 pub fn xa_air_m4a_missing_rt_label_p(lbl: Val, tbl: Val) -> Val {
-    (stringp(lbl) && ((lbl.len() >= 3) && (((&lbl[0..3] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "rt_") && (xa_lbl_get_val(lbl, tbl)).is_none())))
+    (
+        stringp(lbl) &&
+        (
+            (lbl.len() >= 3) &&
+            (
+                ((&lbl[0..3] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "rt_") &&
+                (xa_lbl_get_val(lbl, tbl)).is_none()
+            )
+        )
+    )
 }
 
 /// Scan the serial M4a code stream's deferred rel32/RIP-relative references.
@@ -12994,7 +15641,9 @@ pub fn xa_air_m4a_finish_elf(sst: Val, rtdata: Val, udata: Val, cmod: Val, prof:
     let rt = xa_norm_insts(rtdata);
     let user = xa_norm_insts(udata);
     let tbl = xa_air_m4b_collect_data_lbls(user, xa_air_m4b_collect_data_lbls(rt, nth(1, sst)));
-    if (al_truthy(xa_air_m4a_missing_code_rt_p(nth(2, sst), tbl)) || al_truthy(xa_air_m4a_missing_data_rt_p(rt, tbl)) || al_truthy(xa_air_m4a_missing_data_rt_p(user, tbl))) {
+    if (al_truthy(xa_air_m4a_missing_code_rt_p(nth(2, sst), tbl)) ||
+        al_truthy(xa_air_m4a_missing_data_rt_p(rt, tbl)) ||
+        al_truthy(xa_air_m4a_missing_data_rt_p(user, tbl))) {
         xa_compile_air_m4b_cmod_elf(cmod, prof)
     } else {
         xa_stream_finish_elf(sst, rt, user, 0)
@@ -13030,7 +15679,11 @@ pub fn xa_compile_air_m4a_elf_full_prof(forms: Val, caps_str: Val, shk: Val, pro
     let no_inl = ((!prof.is_none()) || (!xa_cmod_trace_fn(cmod0).is_none()));
     let lmod = xa_air_opt_compile_hmod_opts(None, hmod, no_inl);
     let lfuncs0 = xa_air_mod_funcs(lmod);
-    let lfuncs = (if prof.is_none() { lfuncs0 } else { xa_air_attach_prof_fids_loop(lfuncs0, xa_cmod_xcmfuns(cmod0d), top_fn, None) });
+    let lfuncs = if prof.is_none() {
+        lfuncs0
+    } else {
+        xa_air_attach_prof_fids_loop(lfuncs0, xa_cmod_xcmfuns(cmod0d), top_fn, None)
+    };
     let f_sp = xa_air_split_top_fn(lfuncs, top_fn, xa_cmod_xcmfuns(cmod0d), None, None);
     let fpr = xa_air_compile_fns_loop(head(f_sp), fn_lbl_map, data_map, cmod0d, None, sst2);
     let cmod1 = xa_cmod_upd(head(fpr), _code, None);
@@ -13312,7 +15965,52 @@ pub fn xa_air_m4b_collect_data_lbls(xs: Val, tbl: Val) -> Val {
 
 /// Assemble the complete M4b runtime `.data` section: GC root ranges, hash buckets, scalars, strings, builtin closures, and JIT symtab.
 pub fn xa_air_m4b_rt_data_opts(bclo_refs: Val, jit_syms: Val) -> Val {
-    let __th_1 = xa_asm(None, align8(), label("rt_static_roots_start"), label("rt_val_t"), quad_data(7), label("rt_val_empty_str"), quad_data(7), label("rt_user_cli_list"), quad_data(7), label("rt_cli_call_args"), quad_data(7), label("rt_static_roots_end"), label("rt_str_empty"), quad_data(6160), quad_data(0), quad_data(0), label("m4b_bench_ts0"), zero_bytes(16), label("m4b_bench_ts1"), zero_bytes(16), label("rt_sym_buckets"), zero_bytes(8), label("rt_actor_buckets"), zero_bytes(8192), label("rt_pool_l0_inline_job"), zero_bytes(2112), label("rt_pool_l1_inline_job"), zero_bytes(320), label("rt_peer_buckets"), zero_bytes(2048), label("rt_conn_pend"), zero_bytes(2048), label("rt_hs_slots"), zero_bytes(256), label("rt_unix_fd_tab"), zero_bytes(32768), label("rt_proc_tab"), zero_bytes(2048), align8(), label("m4b_shani_shuf"), xa_rt_act_emit_u32s_onto(vec![66051, 67438087, 134810123, 202182159]), label("m4b_shani_k32"), xa_rt_act_emit_u32s_onto(xa_rt_act_sha_k_list()), align8());
+    let __th_1 = xa_asm(
+        None,
+        align8(),
+        label("rt_static_roots_start"),
+        label("rt_val_t"),
+        quad_data(7),
+        label("rt_val_empty_str"),
+        quad_data(7),
+        label("rt_user_cli_list"),
+        quad_data(7),
+        label("rt_cli_call_args"),
+        quad_data(7),
+        label("rt_static_roots_end"),
+        label("rt_str_empty"),
+        quad_data(6160),
+        quad_data(0),
+        quad_data(0),
+        label("m4b_bench_ts0"),
+        zero_bytes(16),
+        label("m4b_bench_ts1"),
+        zero_bytes(16),
+        label("rt_sym_buckets"),
+        zero_bytes(8),
+        label("rt_actor_buckets"),
+        zero_bytes(8192),
+        label("rt_pool_l0_inline_job"),
+        zero_bytes(2112),
+        label("rt_pool_l1_inline_job"),
+        zero_bytes(320),
+        label("rt_peer_buckets"),
+        zero_bytes(2048),
+        label("rt_conn_pend"),
+        zero_bytes(2048),
+        label("rt_hs_slots"),
+        zero_bytes(256),
+        label("rt_unix_fd_tab"),
+        zero_bytes(32768),
+        label("rt_proc_tab"),
+        zero_bytes(2048),
+        align8(),
+        label("m4b_shani_shuf"),
+        xa_rt_act_emit_u32s_onto(vec![66051, 67438087, 134810123, 202182159]),
+        label("m4b_shani_k32"),
+        xa_rt_act_emit_u32s_onto(xa_rt_act_sha_k_list()),
+        align8()
+    );
     let __th_2 = xa_air_m4b_rt_data_scalars(__th_1);
     let __th_3 = xa_air_m4b_rt_data_cstrs(__th_2);
     let __th_4 = xa_air_m4b_data_bclos(bclo_refs, xa_air_rt_bclo_table(), __th_3);
@@ -13327,52 +16025,1928 @@ pub fn xa_air_m4b_rt_data(bclo_refs: Val) -> Val {
 
 /// Emit the M4b `_start` entry: pre-scan GC/worker flags, mmap TC+nursery, detect CPU features, run init, dispatch `xa-cli-main` or `--call`.
 pub fn xa_air_m4b_tramp_start_ir(acc: Val) -> Val {
-    xa_asm(acc, label("_start"), mov_rm(7, 4, 0), lea_rm(6, 4, 8), mov_ripr("rt_cli_argc", 7), mov_ripr("rt_cli_argv", 6), mov_rr(2, 7), add_ri(2, 1), shl_ri(2, 3), add_rr(2, 6), mov_ripr("rt_cli_envp", 2), and_ri(4, -16), mov_ri(15, 1), label(".Lm4b_pre_lp"), mov_rrip(8, "rt_cli_argc"), cmp_rr(15, 8), jcc("ge", ".Lm4b_pre_dn"), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 15), cmp_ri(7, 0), jcc("e", ".Lm4b_pre_dn"), lea_rip(6, "m4b_fl_dashdash"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("ne", ".Lm4b_pre_dn"), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 15), lea_rip(6, "m4b_fl_sbworker"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_pre_gc"), mov_ri(0, 1), mov_ripr("rt_opt_sbworker", 0), jmp(".Lm4b_pre_nx"), label(".Lm4b_pre_gc"), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 15), lea_rip(6, "m4b_fl_gcsize"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("ne", ".Lm4b_pre_gcsz"), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 15), lea_rip(6, "m4b_fl_gcthresh"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("ne", ".Lm4b_pre_gcsz"), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 15), lea_rip(6, "m4b_fl_gcs"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_pre_nx"), label(".Lm4b_pre_gcsz"), add_ri(15, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(15, 8), jcc("ge", ".Lm4b_pre_dn"), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 15), cmp_ri(7, 0), jcc("e", ".Lm4b_pre_dn"), mov_ri(0, 0), mov_ri(1, 0), label(".Lm4b_num_lp"), movzx_rx8(2, 7, 1), cmp_ri(2, 0), jcc("e", ".Lm4b_num_dn"), sub_ri(2, 48), cmp_ri(2, 0), jcc("l", ".Lm4b_pre_nx"), cmp_ri(2, 9), jcc("g", ".Lm4b_pre_nx"), imul_rri(0, 0, 10), add_rr(0, 2), cmp_ri(0, 1073741824), jcc("le", ".Lm4b_num_nx"), mov_ri(0, 1073741824), label(".Lm4b_num_nx"), add_ri(1, 1), jmp(".Lm4b_num_lp"), label(".Lm4b_num_dn"), cmp_ri(1, 0), jcc("e", ".Lm4b_pre_nx"), cmp_ri(0, 65536), jcc("ae", ".Lm4b_num_ok"), mov_ri(0, 65536), label(".Lm4b_num_ok"), add_ri(0, 4095), and_ri(0, -4096), mov_ripr("rt_semi_size", 0), label(".Lm4b_pre_nx"), add_ri(15, 1), jmp(".Lm4b_pre_lp"), label(".Lm4b_pre_dn"), mov_ri(7, 0), mov_ri(6, 131072), mov_ri(2, 3), mov_ri(10, 34), mov_ri(8, -1), mov_ri(9, 0), mov_ri(0, 9), syscall(), cmp_ri(0, 0), jcc("le", ".Lm4b_oom"), mov_rr(14, 0), mov_ri(7, 4097), mov_rr(6, 14), mov_ri(0, 158), syscall(), cmp_ri(0, 0), jcc("l", ".Lm4b_oom"), mov_gsr(0, 14), mov_ri(11, 7), mov_gsr(65480, 11), mov_rrip(3, "rt_semi_size"), mov_rr(7, 3), call("rt_w1s_init_heap"), cmp_ri(0, 0), jcc("le", ".Lm4b_oom"), mov_rr(2, 0), add_rr(2, 3), mov_gsr(16, 0), mov_gsr(24, 2), mov_gsr(32, 3), mov_rr(12, 0), mov_rr(13, 2), mov_rr(0, 4), sub_ri(0, 6291456), mov_gsr(504, 0), lea_rip(0, "rt_str_empty"), add_ri(0, 2), mov_ripr("rt_val_empty_str", 0), mov_ri(5, 0), mov_ri(3, 7), mov_ri(14, 7), mov_ri(15, 7), call("rt_sigaction_ign_pipe"), call("rt_init_main_stk"), call("m4b_detect_cpu_features"), call("rt_cli_env_telemetry"), test_ri(0, 1), jcc("e", ".Lm4b_env_nogc"), mov_ri(1, 1), mov_ripr("m4b_opt_gcstats", 1), label(".Lm4b_env_nogc"), test_ri(0, 2), jcc("e", ".Lm4b_env_noprof"), mov_ri(1, 1), mov_ripr("m4b_opt_profile", 1), mov_ripr("m4b_opt_profjson", 1), label(".Lm4b_env_noprof"), lea_rip(7, "m4b_str_t_raw"), mov_ri(6, 1), call("rt_intern_buf"), mov_ripr("rt_val_t", 0), call("m4b_parse_cli_dashdash"), call("xa_init_program"), call("rt_freeze_const_globals"), mov_rrip(0, "rt_opt_sbworker"), cmp_ri(0, 0), jcc("e", ".Lm4b_chk_climain"), jmp("rt_sandbox_worker_main"), label(".Lm4b_chk_climain"), lea_rip(7, "xa_exports_table"), lea_rip(6, "m4b_cstr_xa_cli_main"), call("rt_find_export"), cmp_ri(0, 0), jcc("e", ".Lm4b_nocli"), mov_rr(7, 0), mov_ri(6, 0), mov_rr(2, 4), call("rt_call_clo"), mov_rr(14, 0), mov_rrip(0, "m4b_opt_profile"), mov_rrip(1, "m4b_opt_profjson"), or_rr(0, 1), cmp_ri(0, 0), jcc("e", ".Lm4b_climain_gc"), mov_rr(7, 1), call("rt_print_profile"), label(".Lm4b_climain_gc"), mov_rrip(0, "m4b_opt_gcstats"), cmp_ri(0, 0), jcc("e", ".Lm4b_climain_exit"), call("m4b_print_gc_stats"), label(".Lm4b_climain_exit"), mov_ri(7, 0), test_ri(14, 7), jcc("ne", ".Lm4b_do_exit"), mov_rr(7, 14), sar_ri(7, 3), jmp(".Lm4b_do_exit"), label(".Lm4b_nocli"), call("rt_cli_validate_flags"), call("m4b_run_cli_call"), mov_rrip(0, "m4b_opt_profile"), mov_rrip(1, "m4b_opt_profjson"), or_rr(0, 1), cmp_ri(0, 0), jcc("e", ".Lm4b_nocli_gc"), mov_rr(7, 1), call("rt_print_profile"), label(".Lm4b_nocli_gc"), mov_rrip(0, "m4b_opt_gcstats"), cmp_ri(0, 0), jcc("e", ".Lm4b_exit0"), call("m4b_print_gc_stats"), label(".Lm4b_exit0"), mov_ri(7, 0), label(".Lm4b_do_exit"), mov_ri(0, 231), syscall(), label(".Lm4b_oom"), mov_ri(7, 1), mov_ri(0, 231), syscall())
+    xa_asm(
+        acc,
+        label("_start"),
+        mov_rm(7, 4, 0),
+        lea_rm(6, 4, 8),
+        mov_ripr("rt_cli_argc", 7),
+        mov_ripr("rt_cli_argv", 6),
+        mov_rr(2, 7),
+        add_ri(2, 1),
+        shl_ri(2, 3),
+        add_rr(2, 6),
+        mov_ripr("rt_cli_envp", 2),
+        and_ri(4, -16),
+        mov_ri(15, 1),
+        label(".Lm4b_pre_lp"),
+        mov_rrip(8, "rt_cli_argc"),
+        cmp_rr(15, 8),
+        jcc("ge", ".Lm4b_pre_dn"),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 15),
+        cmp_ri(7, 0),
+        jcc("e", ".Lm4b_pre_dn"),
+        lea_rip(6, "m4b_fl_dashdash"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("ne", ".Lm4b_pre_dn"),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 15),
+        lea_rip(6, "m4b_fl_sbworker"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_pre_gc"),
+        mov_ri(0, 1),
+        mov_ripr("rt_opt_sbworker", 0),
+        jmp(".Lm4b_pre_nx"),
+        label(".Lm4b_pre_gc"),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 15),
+        lea_rip(6, "m4b_fl_gcsize"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("ne", ".Lm4b_pre_gcsz"),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 15),
+        lea_rip(6, "m4b_fl_gcthresh"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("ne", ".Lm4b_pre_gcsz"),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 15),
+        lea_rip(6, "m4b_fl_gcs"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_pre_nx"),
+        label(".Lm4b_pre_gcsz"),
+        add_ri(15, 1),
+        mov_rrip(8, "rt_cli_argc"),
+        cmp_rr(15, 8),
+        jcc("ge", ".Lm4b_pre_dn"),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 15),
+        cmp_ri(7, 0),
+        jcc("e", ".Lm4b_pre_dn"),
+        mov_ri(0, 0),
+        mov_ri(1, 0),
+        label(".Lm4b_num_lp"),
+        movzx_rx8(2, 7, 1),
+        cmp_ri(2, 0),
+        jcc("e", ".Lm4b_num_dn"),
+        sub_ri(2, 48),
+        cmp_ri(2, 0),
+        jcc("l", ".Lm4b_pre_nx"),
+        cmp_ri(2, 9),
+        jcc("g", ".Lm4b_pre_nx"),
+        imul_rri(0, 0, 10),
+        add_rr(0, 2),
+        cmp_ri(0, 1073741824),
+        jcc("le", ".Lm4b_num_nx"),
+        mov_ri(0, 1073741824),
+        label(".Lm4b_num_nx"),
+        add_ri(1, 1),
+        jmp(".Lm4b_num_lp"),
+        label(".Lm4b_num_dn"),
+        cmp_ri(1, 0),
+        jcc("e", ".Lm4b_pre_nx"),
+        cmp_ri(0, 65536),
+        jcc("ae", ".Lm4b_num_ok"),
+        mov_ri(0, 65536),
+        label(".Lm4b_num_ok"),
+        add_ri(0, 4095),
+        and_ri(0, -4096),
+        mov_ripr("rt_semi_size", 0),
+        label(".Lm4b_pre_nx"),
+        add_ri(15, 1),
+        jmp(".Lm4b_pre_lp"),
+        label(".Lm4b_pre_dn"),
+        mov_ri(7, 0),
+        mov_ri(6, 131072),
+        mov_ri(2, 3),
+        mov_ri(10, 34),
+        mov_ri(8, -1),
+        mov_ri(9, 0),
+        mov_ri(0, 9),
+        syscall(),
+        cmp_ri(0, 0),
+        jcc("le", ".Lm4b_oom"),
+        mov_rr(14, 0),
+        mov_ri(7, 4097),
+        mov_rr(6, 14),
+        mov_ri(0, 158),
+        syscall(),
+        cmp_ri(0, 0),
+        jcc("l", ".Lm4b_oom"),
+        mov_gsr(0, 14),
+        mov_ri(11, 7),
+        mov_gsr(65480, 11),
+        mov_rrip(3, "rt_semi_size"),
+        mov_rr(7, 3),
+        call("rt_w1s_init_heap"),
+        cmp_ri(0, 0),
+        jcc("le", ".Lm4b_oom"),
+        mov_rr(2, 0),
+        add_rr(2, 3),
+        mov_gsr(16, 0),
+        mov_gsr(24, 2),
+        mov_gsr(32, 3),
+        mov_rr(12, 0),
+        mov_rr(13, 2),
+        mov_rr(0, 4),
+        sub_ri(0, 6291456),
+        mov_gsr(504, 0),
+        lea_rip(0, "rt_str_empty"),
+        add_ri(0, 2),
+        mov_ripr("rt_val_empty_str", 0),
+        mov_ri(5, 0),
+        mov_ri(3, 7),
+        mov_ri(14, 7),
+        mov_ri(15, 7),
+        call("rt_sigaction_ign_pipe"),
+        call("rt_init_main_stk"),
+        call("m4b_detect_cpu_features"),
+        call("rt_cli_env_telemetry"),
+        test_ri(0, 1),
+        jcc("e", ".Lm4b_env_nogc"),
+        mov_ri(1, 1),
+        mov_ripr("m4b_opt_gcstats", 1),
+        label(".Lm4b_env_nogc"),
+        test_ri(0, 2),
+        jcc("e", ".Lm4b_env_noprof"),
+        mov_ri(1, 1),
+        mov_ripr("m4b_opt_profile", 1),
+        mov_ripr("m4b_opt_profjson", 1),
+        label(".Lm4b_env_noprof"),
+        lea_rip(7, "m4b_str_t_raw"),
+        mov_ri(6, 1),
+        call("rt_intern_buf"),
+        mov_ripr("rt_val_t", 0),
+        call("m4b_parse_cli_dashdash"),
+        call("xa_init_program"),
+        call("rt_freeze_const_globals"),
+        mov_rrip(0, "rt_opt_sbworker"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_chk_climain"),
+        jmp("rt_sandbox_worker_main"),
+        label(".Lm4b_chk_climain"),
+        lea_rip(7, "xa_exports_table"),
+        lea_rip(6, "m4b_cstr_xa_cli_main"),
+        call("rt_find_export"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_nocli"),
+        mov_rr(7, 0),
+        mov_ri(6, 0),
+        mov_rr(2, 4),
+        call("rt_call_clo"),
+        mov_rr(14, 0),
+        mov_rrip(0, "m4b_opt_profile"),
+        mov_rrip(1, "m4b_opt_profjson"),
+        or_rr(0, 1),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_climain_gc"),
+        mov_rr(7, 1),
+        call("rt_print_profile"),
+        label(".Lm4b_climain_gc"),
+        mov_rrip(0, "m4b_opt_gcstats"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_climain_exit"),
+        call("m4b_print_gc_stats"),
+        label(".Lm4b_climain_exit"),
+        mov_ri(7, 0),
+        test_ri(14, 7),
+        jcc("ne", ".Lm4b_do_exit"),
+        mov_rr(7, 14),
+        sar_ri(7, 3),
+        jmp(".Lm4b_do_exit"),
+        label(".Lm4b_nocli"),
+        call("rt_cli_validate_flags"),
+        call("m4b_run_cli_call"),
+        mov_rrip(0, "m4b_opt_profile"),
+        mov_rrip(1, "m4b_opt_profjson"),
+        or_rr(0, 1),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_nocli_gc"),
+        mov_rr(7, 1),
+        call("rt_print_profile"),
+        label(".Lm4b_nocli_gc"),
+        mov_rrip(0, "m4b_opt_gcstats"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_exit0"),
+        call("m4b_print_gc_stats"),
+        label(".Lm4b_exit0"),
+        mov_ri(7, 0),
+        label(".Lm4b_do_exit"),
+        mov_ri(0, 231),
+        syscall(),
+        label(".Lm4b_oom"),
+        mov_ri(7, 1),
+        mov_ri(0, 231),
+        syscall()
+    )
 }
 
 /// Emit M4b low-level startup/CLI helpers (`m4b_detect_cpu_features`, `m4b_cstr_eq/len`, `m4b_write_u64`, `m4b_print_gc_stats`, `--` parser).
 pub fn xa_air_m4b_tramp_cli_helpers_ir(acc: Val) -> Val {
-    xa_asm(acc, label("m4b_detect_cpu_features"), push(3), mov_ri(0, 0), mov_ripr("rt_has_avx2_fma", 0), mov_ripr("rt_has_sha_ni", 0), cpuid(), mov_rr(8, 0), cmp_ri(8, 7), jcc("b", ".Lm4b_cpu_done"), mov_ri(0, 1), cpuid(), mov_rr(9, 1), mov_rr(10, 9), and_ri(10, 402657280), cmp_ri(10, 402657280), jcc("ne", ".Lm4b_cpu_chk_shani"), xor_rr(1, 1), xgetbv(), and_ri(0, 6), cmp_ri(0, 6), jcc("ne", ".Lm4b_cpu_chk_shani"), mov_ri(0, 7), xor_rr(1, 1), cpuid(), test_ri(3, 32), jcc("e", ".Lm4b_cpu_chk_shani"), mov_ri(0, 1), mov_ripr("rt_has_avx2_fma", 0), label(".Lm4b_cpu_chk_shani"), mov_rr(10, 9), and_ri(10, 524800), cmp_ri(10, 524800), jcc("ne", ".Lm4b_cpu_done"), mov_ri(0, 7), xor_rr(1, 1), cpuid(), test_ri(3, 536870912), jcc("e", ".Lm4b_cpu_done"), mov_rrip(8, "rt_cli_envp"), cmp_ri(8, 0), jcc("e", ".Lm4b_cpu_set_shani"), label(".Lm4b_shani_env_lp"), mov_rm(9, 8, 0), cmp_ri(9, 0), jcc("e", ".Lm4b_cpu_set_shani"), add_ri(8, 8), lea_rip(10, "m4b_env_no_shani"), mov_ri(11, 16), label(".Lm4b_shani_env_cmp"), cmp_ri(11, 0), jcc("e", ".Lm4b_shani_env_hit"), movzx_rm8(0, 9, 0), movzx_rm8(2, 10, 0), cmp_rr(0, 2), jcc("ne", ".Lm4b_shani_env_lp"), add_ri(9, 1), add_ri(10, 1), sub_ri(11, 1), jmp(".Lm4b_shani_env_cmp"), label(".Lm4b_shani_env_hit"), movzx_rm8(0, 9, 0), cmp_ri(0, 49), jcc("ne", ".Lm4b_cpu_set_shani"), movzx_rm8(0, 9, 1), cmp_ri(0, 0), jcc("e", ".Lm4b_cpu_done"), label(".Lm4b_cpu_set_shani"), mov_ri(0, 1), mov_ripr("rt_has_sha_ni", 0), label(".Lm4b_cpu_done"), pop(3), ret(), label("m4b_cstr_eq"), mov_ri(2, 0), label(".Lm4b_ce_lp"), movzx_rx8(0, 7, 2), movzx_rx8(1, 6, 2), cmp_rr(0, 1), jcc("ne", ".Lm4b_ce_no"), cmp_ri(0, 0), jcc("e", ".Lm4b_ce_yes"), add_ri(2, 1), jmp(".Lm4b_ce_lp"), label(".Lm4b_ce_yes"), mov_ri(0, 1), ret(), label(".Lm4b_ce_no"), mov_ri(0, 0), ret(), label("m4b_cstr_len"), mov_ri(0, 0), label(".Lm4b_cl_lp"), movzx_rx8(1, 7, 0), cmp_ri(1, 0), jcc("e", ".Lm4b_cl_dn"), add_ri(0, 1), jmp(".Lm4b_cl_lp"), label(".Lm4b_cl_dn"), ret(), label("m4b_write_u64"), push(5), mov_rr(5, 4), sub_ri(4, 32), mov_mr(5, -32, 7), mov_rr(0, 6), mov_rr(8, 5), cmp_ri(0, 0), jcc("ne", ".Lm4b_wu_lp"), sub_ri(8, 1), mov_ri(2, 48), mov_mr8(8, 0, 2), jmp(".Lm4b_wu_wr"), label(".Lm4b_wu_lp"), cmp_ri(0, 0), jcc("e", ".Lm4b_wu_wr"), mov_ri(2, 0), mov_ri(1, 10), div_r(1), add_ri(2, 48), sub_ri(8, 1), mov_mr8(8, 0, 2), jmp(".Lm4b_wu_lp"), label(".Lm4b_wu_wr"), mov_rm(7, 5, -32), mov_rr(6, 8), mov_rr(2, 5), sub_rr(2, 8), call("rt_write_all"), mov_rr(4, 5), pop(5), ret(), label("m4b_print_gc_stats"), push(5), mov_rr(5, 4), mov_ri(7, 2), lea_rip(6, "m4b_msg_gc_pfx"), add_ri(6, 2), call("rt_write_cstr"), mov_ri(7, 2), mov_rgs(6, 144), mov_rgs(0, 152), add_rr(6, 0), call("m4b_write_u64"), mov_ri(7, 2), lea_rip(6, "m4b_msg_gc_peak"), add_ri(6, 2), call("rt_write_cstr"), mov_ri(7, 2), mov_rgs(6, 168), call("m4b_write_u64"), mov_ri(7, 2), lea_rip(6, "m4b_msg_gc_alloc"), add_ri(6, 2), call("rt_write_cstr"), mov_ri(7, 2), mov_rgs(6, 160), mov_rr(0, 12), mov_rgs(1, 16), sub_rr(0, 1), add_rr(6, 0), call("m4b_write_u64"), mov_ri(7, 2), lea_rip(6, "m4b_msg_gc_minor"), add_ri(6, 2), call("rt_write_cstr"), mov_ri(7, 2), mov_rgs(6, 144), call("m4b_write_u64"), mov_ri(7, 2), lea_rip(6, "m4b_msg_gc_major"), add_ri(6, 2), call("rt_write_cstr"), mov_ri(7, 2), mov_rgs(6, 152), call("m4b_write_u64"), mov_ri(7, 2), lea_rip(6, "m4b_msg_gc_wswept"), add_ri(6, 2), call("rt_write_cstr"), mov_ri(7, 2), mov_rrip(6, "rt_weak_swept"), call("m4b_write_u64"), mov_ri(7, 2), lea_rip(6, "m4b_msg_nl"), add_ri(6, 2), call("rt_write_cstr"), pop(5), ret(), label("m4b_parse_cli_dashdash"), push(5), mov_rr(5, 4), push_i(1), push_i(7), sub_ri(4, 16), mov_rrip(8, "rt_cli_argc"), mov_rrip(9, "rt_cli_argv"), mov_ri(10, 1), label(".Lm4b_dd_find"), cmp_rr(10, 8), jcc("ge", ".Lm4b_dd_dn"), mov_mr(5, -24, 10), mov_rx64(7, 9, 10), lea_rip(6, "m4b_fl_dashdash"), call("m4b_cstr_eq"), mov_rm(10, 5, -24), mov_rrip(8, "rt_cli_argc"), mov_rrip(9, "rt_cli_argv"), cmp_ri(0, 0), jcc("ne", ".Lm4b_dd_build"), add_ri(10, 1), jmp(".Lm4b_dd_find"), label(".Lm4b_dd_build"), add_ri(10, 1), mov_mr(5, -24, 10), sub_ri(8, 1), mov_mr(5, -32, 8), mov_ri(0, 7), mov_mr(5, -16, 0), label(".Lm4b_dd_lp"), mov_rm(1, 5, -32), mov_rm(2, 5, -24), cmp_rr(1, 2), jcc("l", ".Lm4b_dd_st"), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), call("rt_w1s_str_from_cstr"), mov_rr(7, 0), mov_rm(6, 5, -16), call("rt_b_cons"), mov_mr(5, -16, 0), mov_rm(1, 5, -32), sub_ri(1, 1), mov_mr(5, -32, 1), jmp(".Lm4b_dd_lp"), label(".Lm4b_dd_st"), mov_rm(0, 5, -16), mov_ripr("rt_user_cli_list", 0), label(".Lm4b_dd_dn"), mov_rr(4, 5), pop(5), ret())
+    xa_asm(
+        acc,
+        label("m4b_detect_cpu_features"),
+        push(3),
+        mov_ri(0, 0),
+        mov_ripr("rt_has_avx2_fma", 0),
+        mov_ripr("rt_has_sha_ni", 0),
+        cpuid(),
+        mov_rr(8, 0),
+        cmp_ri(8, 7),
+        jcc("b", ".Lm4b_cpu_done"),
+        mov_ri(0, 1),
+        cpuid(),
+        mov_rr(9, 1),
+        mov_rr(10, 9),
+        and_ri(10, 402657280),
+        cmp_ri(10, 402657280),
+        jcc("ne", ".Lm4b_cpu_chk_shani"),
+        xor_rr(1, 1),
+        xgetbv(),
+        and_ri(0, 6),
+        cmp_ri(0, 6),
+        jcc("ne", ".Lm4b_cpu_chk_shani"),
+        mov_ri(0, 7),
+        xor_rr(1, 1),
+        cpuid(),
+        test_ri(3, 32),
+        jcc("e", ".Lm4b_cpu_chk_shani"),
+        mov_ri(0, 1),
+        mov_ripr("rt_has_avx2_fma", 0),
+        label(".Lm4b_cpu_chk_shani"),
+        mov_rr(10, 9),
+        and_ri(10, 524800),
+        cmp_ri(10, 524800),
+        jcc("ne", ".Lm4b_cpu_done"),
+        mov_ri(0, 7),
+        xor_rr(1, 1),
+        cpuid(),
+        test_ri(3, 536870912),
+        jcc("e", ".Lm4b_cpu_done"),
+        mov_rrip(8, "rt_cli_envp"),
+        cmp_ri(8, 0),
+        jcc("e", ".Lm4b_cpu_set_shani"),
+        label(".Lm4b_shani_env_lp"),
+        mov_rm(9, 8, 0),
+        cmp_ri(9, 0),
+        jcc("e", ".Lm4b_cpu_set_shani"),
+        add_ri(8, 8),
+        lea_rip(10, "m4b_env_no_shani"),
+        mov_ri(11, 16),
+        label(".Lm4b_shani_env_cmp"),
+        cmp_ri(11, 0),
+        jcc("e", ".Lm4b_shani_env_hit"),
+        movzx_rm8(0, 9, 0),
+        movzx_rm8(2, 10, 0),
+        cmp_rr(0, 2),
+        jcc("ne", ".Lm4b_shani_env_lp"),
+        add_ri(9, 1),
+        add_ri(10, 1),
+        sub_ri(11, 1),
+        jmp(".Lm4b_shani_env_cmp"),
+        label(".Lm4b_shani_env_hit"),
+        movzx_rm8(0, 9, 0),
+        cmp_ri(0, 49),
+        jcc("ne", ".Lm4b_cpu_set_shani"),
+        movzx_rm8(0, 9, 1),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_cpu_done"),
+        label(".Lm4b_cpu_set_shani"),
+        mov_ri(0, 1),
+        mov_ripr("rt_has_sha_ni", 0),
+        label(".Lm4b_cpu_done"),
+        pop(3),
+        ret(),
+        label("m4b_cstr_eq"),
+        mov_ri(2, 0),
+        label(".Lm4b_ce_lp"),
+        movzx_rx8(0, 7, 2),
+        movzx_rx8(1, 6, 2),
+        cmp_rr(0, 1),
+        jcc("ne", ".Lm4b_ce_no"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_ce_yes"),
+        add_ri(2, 1),
+        jmp(".Lm4b_ce_lp"),
+        label(".Lm4b_ce_yes"),
+        mov_ri(0, 1),
+        ret(),
+        label(".Lm4b_ce_no"),
+        mov_ri(0, 0),
+        ret(),
+        label("m4b_cstr_len"),
+        mov_ri(0, 0),
+        label(".Lm4b_cl_lp"),
+        movzx_rx8(1, 7, 0),
+        cmp_ri(1, 0),
+        jcc("e", ".Lm4b_cl_dn"),
+        add_ri(0, 1),
+        jmp(".Lm4b_cl_lp"),
+        label(".Lm4b_cl_dn"),
+        ret(),
+        label("m4b_write_u64"),
+        push(5),
+        mov_rr(5, 4),
+        sub_ri(4, 32),
+        mov_mr(5, -32, 7),
+        mov_rr(0, 6),
+        mov_rr(8, 5),
+        cmp_ri(0, 0),
+        jcc("ne", ".Lm4b_wu_lp"),
+        sub_ri(8, 1),
+        mov_ri(2, 48),
+        mov_mr8(8, 0, 2),
+        jmp(".Lm4b_wu_wr"),
+        label(".Lm4b_wu_lp"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_wu_wr"),
+        mov_ri(2, 0),
+        mov_ri(1, 10),
+        div_r(1),
+        add_ri(2, 48),
+        sub_ri(8, 1),
+        mov_mr8(8, 0, 2),
+        jmp(".Lm4b_wu_lp"),
+        label(".Lm4b_wu_wr"),
+        mov_rm(7, 5, -32),
+        mov_rr(6, 8),
+        mov_rr(2, 5),
+        sub_rr(2, 8),
+        call("rt_write_all"),
+        mov_rr(4, 5),
+        pop(5),
+        ret(),
+        label("m4b_print_gc_stats"),
+        push(5),
+        mov_rr(5, 4),
+        mov_ri(7, 2),
+        lea_rip(6, "m4b_msg_gc_pfx"),
+        add_ri(6, 2),
+        call("rt_write_cstr"),
+        mov_ri(7, 2),
+        mov_rgs(6, 144),
+        mov_rgs(0, 152),
+        add_rr(6, 0),
+        call("m4b_write_u64"),
+        mov_ri(7, 2),
+        lea_rip(6, "m4b_msg_gc_peak"),
+        add_ri(6, 2),
+        call("rt_write_cstr"),
+        mov_ri(7, 2),
+        mov_rgs(6, 168),
+        call("m4b_write_u64"),
+        mov_ri(7, 2),
+        lea_rip(6, "m4b_msg_gc_alloc"),
+        add_ri(6, 2),
+        call("rt_write_cstr"),
+        mov_ri(7, 2),
+        mov_rgs(6, 160),
+        mov_rr(0, 12),
+        mov_rgs(1, 16),
+        sub_rr(0, 1),
+        add_rr(6, 0),
+        call("m4b_write_u64"),
+        mov_ri(7, 2),
+        lea_rip(6, "m4b_msg_gc_minor"),
+        add_ri(6, 2),
+        call("rt_write_cstr"),
+        mov_ri(7, 2),
+        mov_rgs(6, 144),
+        call("m4b_write_u64"),
+        mov_ri(7, 2),
+        lea_rip(6, "m4b_msg_gc_major"),
+        add_ri(6, 2),
+        call("rt_write_cstr"),
+        mov_ri(7, 2),
+        mov_rgs(6, 152),
+        call("m4b_write_u64"),
+        mov_ri(7, 2),
+        lea_rip(6, "m4b_msg_gc_wswept"),
+        add_ri(6, 2),
+        call("rt_write_cstr"),
+        mov_ri(7, 2),
+        mov_rrip(6, "rt_weak_swept"),
+        call("m4b_write_u64"),
+        mov_ri(7, 2),
+        lea_rip(6, "m4b_msg_nl"),
+        add_ri(6, 2),
+        call("rt_write_cstr"),
+        pop(5),
+        ret(),
+        label("m4b_parse_cli_dashdash"),
+        push(5),
+        mov_rr(5, 4),
+        push_i(1),
+        push_i(7),
+        sub_ri(4, 16),
+        mov_rrip(8, "rt_cli_argc"),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_ri(10, 1),
+        label(".Lm4b_dd_find"),
+        cmp_rr(10, 8),
+        jcc("ge", ".Lm4b_dd_dn"),
+        mov_mr(5, -24, 10),
+        mov_rx64(7, 9, 10),
+        lea_rip(6, "m4b_fl_dashdash"),
+        call("m4b_cstr_eq"),
+        mov_rm(10, 5, -24),
+        mov_rrip(8, "rt_cli_argc"),
+        mov_rrip(9, "rt_cli_argv"),
+        cmp_ri(0, 0),
+        jcc("ne", ".Lm4b_dd_build"),
+        add_ri(10, 1),
+        jmp(".Lm4b_dd_find"),
+        label(".Lm4b_dd_build"),
+        add_ri(10, 1),
+        mov_mr(5, -24, 10),
+        sub_ri(8, 1),
+        mov_mr(5, -32, 8),
+        mov_ri(0, 7),
+        mov_mr(5, -16, 0),
+        label(".Lm4b_dd_lp"),
+        mov_rm(1, 5, -32),
+        mov_rm(2, 5, -24),
+        cmp_rr(1, 2),
+        jcc("l", ".Lm4b_dd_st"),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        call("rt_w1s_str_from_cstr"),
+        mov_rr(7, 0),
+        mov_rm(6, 5, -16),
+        call("rt_b_cons"),
+        mov_mr(5, -16, 0),
+        mov_rm(1, 5, -32),
+        sub_ri(1, 1),
+        mov_mr(5, -32, 1),
+        jmp(".Lm4b_dd_lp"),
+        label(".Lm4b_dd_st"),
+        mov_rm(0, 5, -16),
+        mov_ripr("rt_user_cli_list", 0),
+        label(".Lm4b_dd_dn"),
+        mov_rr(4, 5),
+        pop(5),
+        ret()
+    )
 }
 
 /// Emit `m4b_run_cli_call` parsing `--call`, `--arg`, `--int-arg`, `--args`, `--file-arg`, `--jit-aln`, `--bench`, `--out*`, and invoking exports.
 pub fn xa_air_m4b_tramp_cli_call_ir(acc: Val) -> Val {
-    xa_asm(acc, label("m4b_run_cli_call"), push(5), mov_rr(5, 4), push_i(3), push_i(7), push_i(7), push_i(7), sub_ri(4, 48), mov_ri(0, 1), mov_mr(5, -40, 0), label(".Lm4b_cf_lp"), mov_rm(1, 5, -40), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_dn"), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_dashdash"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("ne", ".Lm4b_cf_dn"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_call"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_arg"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(0, 9, 1), mov_ripr("m4b_opt_call_cstr", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_arg"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_arg"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_intarg"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), call("rt_w1s_str_from_cstr"), mov_rr(7, 0), mov_rm(6, 5, -16), call("rt_b_cons"), mov_mr(5, -16, 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_intarg"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_intarg"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_args"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), mov_mr(5, -48, 7), call("m4b_cstr_len"), mov_rm(7, 5, -48), mov_rr(6, 0), call("rt_cstr_to_num"), mov_rr(7, 0), mov_rm(6, 5, -16), call("rt_b_cons"), mov_mr(5, -16, 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_args"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_args"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_bench"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), call("rt_w1s_str_from_cstr"), mov_rr(7, 0), call("rt_b_parse_lisp"), mov_rr(7, 0), call("rt_cli_args_list"), mov_mr(5, -24, 0), label(".Lm4b_cfa_lp"), mov_rm(0, 5, -24), mov_rr(1, 0), and_ri(1, 7), cmp_ri(1, 1), jcc("ne", ".Lm4b_cf_nx"), mov_rm(7, 0, 7), mov_rm(2, 0, 15), mov_mr(5, -24, 2), mov_rm(6, 5, -16), call("rt_b_cons"), mov_mr(5, -16, 0), jmp(".Lm4b_cfa_lp"), label(".Lm4b_cf_bench"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_bench"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_gcs"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), mov_ri(0, 0), mov_ri(1, 0), label(".Lm4b_bn_lp"), movzx_rx8(2, 7, 1), cmp_ri(2, 0), jcc("e", ".Lm4b_bn_dn"), sub_ri(2, 48), cmp_ri(2, 0), jcc("l", ".Lm4b_cf_bad"), cmp_ri(2, 9), jcc("g", ".Lm4b_cf_bad"), imul_rri(0, 0, 10), add_rr(0, 2), add_ri(1, 1), cmp_ri(1, 18), jcc("g", ".Lm4b_cf_bad"), jmp(".Lm4b_bn_lp"), label(".Lm4b_bn_dn"), cmp_ri(1, 0), jcc("e", ".Lm4b_cf_bad"), mov_ripr("m4b_opt_bench", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_gcs"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_gcstats"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_raw"), mov_ri(0, 1), mov_ripr("m4b_opt_gcstats", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_raw"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_raw"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_skipgc"), mov_ri(0, 1), mov_ripr("m4b_opt_raw", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_skipgc"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_filearg"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("ne", ".Lm4b_cf_do_filearg"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_filearg2"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_alnfilearg"), label(".Lm4b_cf_do_filearg"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), call("rt_cli_file_arg"), mov_rr(7, 0), mov_rm(6, 5, -16), call("rt_b_cons"), mov_mr(5, -16, 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_alnfilearg"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_alnfilearg"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_alnmanifest"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), call("rt_cli_aln_file_arg"), mov_rr(7, 0), mov_rm(6, 5, -16), call("rt_b_cons"), mov_mr(5, -16, 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_alnmanifest"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_alnmanifest"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_out"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), call("rt_cli_aln_manifest"), mov_rr(7, 0), mov_rm(6, 5, -16), call("rt_b_cons"), mov_mr(5, -16, 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_out"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_out"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_outelf"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(0, 9, 1), mov_ripr("m4b_opt_out_cstr", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_outelf"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_outelf"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_outelfhex"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(0, 9, 1), mov_ripr("m4b_opt_outelf_cstr", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_outelfhex"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_outelfhex"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_jitaln"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(0, 9, 1), mov_ripr("m4b_opt_outelfhex_cstr", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_jitaln"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_jitaln"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_prof"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(0, 9, 1), mov_ripr("m4b_opt_jit_cstr", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_prof"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_profile"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_profj"), mov_ri(0, 1), mov_ripr("m4b_opt_profile", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_profj"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_profjson"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_fmtp"), mov_ri(0, 1), mov_ripr("m4b_opt_profile", 0), mov_ripr("m4b_opt_profjson", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_fmtp"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_fmtprog"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_compd"), mov_ri(0, 1), mov_ripr("m4b_opt_fmtprog", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_compd"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_compd"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_rinit"), mov_ri(0, 1), mov_ripr("m4b_opt_compd", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_rinit"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_rinit"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_rstep"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(0, 9, 1), mov_ripr("m4b_opt_rinit", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_rstep"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_rstep"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_rreply"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(0, 9, 1), mov_ripr("m4b_opt_rstep", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_rreply"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_rreply"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_tsep"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(0, 9, 1), mov_ripr("m4b_opt_rreply", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_tsep"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_tsep"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_sfile"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(0, 9, 1), mov_ripr("m4b_opt_tsep", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_sfile"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_sfile"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_skgc2"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), mov_rrip(9, "rt_cli_argv"), mov_rx64(0, 9, 1), mov_ripr("m4b_opt_sfile", 0), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_skgc2"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_gcsize"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("ne", ".Lm4b_cf_sk1"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_gcthresh"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("ne", ".Lm4b_cf_sk1"), mov_rm(1, 5, -40), mov_rrip(9, "rt_cli_argv"), mov_rx64(7, 9, 1), lea_rip(6, "m4b_fl_gcs"), call("m4b_cstr_eq"), cmp_ri(0, 0), jcc("e", ".Lm4b_cf_nx"), label(".Lm4b_cf_sk1"), mov_rm(1, 5, -40), add_ri(1, 1), mov_rrip(8, "rt_cli_argc"), cmp_rr(1, 8), jcc("ge", ".Lm4b_cf_bad"), mov_mr(5, -40, 1), label(".Lm4b_cf_nx"), mov_rm(1, 5, -40), add_ri(1, 1), mov_mr(5, -40, 1), jmp(".Lm4b_cf_lp"), label(".Lm4b_cf_dn"), mov_rm(7, 5, -16), call("rt_b_reverse"), mov_ripr("rt_cli_call_args", 0), mov_rrip(0, "m4b_opt_compd"), cmp_ri(0, 0), jcc("e", ".Lm4b_rc_chkrepl"), call("rt_cli_run_comp_daemon"), jmp(".Lm4b_rc_ret"), label(".Lm4b_rc_chkrepl"), mov_rrip(7, "m4b_opt_rinit"), cmp_ri(7, 0), jcc("e", ".Lm4b_rc_chkjit"), mov_rrip(6, "m4b_opt_rstep"), mov_rrip(2, "m4b_opt_rreply"), mov_rrip(1, "m4b_opt_tsep"), mov_rrip(8, "m4b_opt_sfile"), mov_rrip(9, "m4b_opt_raw"), call("rt_cli_run_repl"), jmp(".Lm4b_rc_ret"), label(".Lm4b_rc_chkjit"), mov_rrip(7, "m4b_opt_jit_cstr"), cmp_ri(7, 0), jcc("e", ".Lm4b_rc_nojit"), call("rt_cli_aln_file_arg"), mov_rr(7, 0), mov_rrip(6, "m4b_opt_call_cstr"), mov_rrip(2, "rt_cli_call_args"), call("rt_w2s_jit_cli_exec"), mov_mr(5, -32, 0), mov_rrip(6, "m4b_opt_call_cstr"), cmp_ri(6, 0), jcc("e", ".Lm4b_rc_ret"), jmp(".Lm4b_rc_out"), label(".Lm4b_rc_nojit"), mov_rrip(6, "m4b_opt_call_cstr"), cmp_ri(6, 0), jcc("e", ".Lm4b_rc_ret"), lea_rip(7, "xa_exports_table"), call("rt_find_export"), cmp_ri(0, 0), jcc("ne", ".Lm4b_rc_found"), lea_rip(7, "m4b_msg_bad_call"), add_ri(7, 2), call("rt_fatal_str"), label(".Lm4b_rc_found"), mov_mr(5, -64, 0), mov_rrip(1, "m4b_opt_bench"), cmp_ri(1, 0), jcc("g", ".Lm4b_rc_hi"), mov_ri(1, 1), label(".Lm4b_rc_hi"), mov_mr(5, -48, 1), mov_mr(5, -56, 1), mov_rrip(0, "m4b_opt_bench"), cmp_ri(0, 0), jcc("le", ".Lm4b_rc_blp"), mov_ri(0, 228), mov_ri(7, 1), lea_rip(6, "m4b_bench_ts0"), syscall(), label(".Lm4b_rc_blp"), mov_rm(7, 5, -64), mov_rrip(6, "rt_cli_call_args"), call("rt_apply_list"), mov_mr(5, -32, 0), mov_rm(1, 5, -56), sub_ri(1, 1), mov_mr(5, -56, 1), cmp_ri(1, 0), jcc("g", ".Lm4b_rc_blp"), mov_rrip(0, "m4b_opt_bench"), cmp_ri(0, 0), jcc("le", ".Lm4b_rc_out"), mov_ri(0, 228), mov_ri(7, 1), lea_rip(6, "m4b_bench_ts1"), syscall(), mov_rrip(0, "m4b_bench_ts1"), mov_rrip(1, "m4b_bench_ts0"), sub_rr(0, 1), mov_ri(2, 1000000000), imul_rr(0, 2), lea_rip(8, "m4b_bench_ts1"), mov_rm(1, 8, 8), add_rr(0, 1), lea_rip(8, "m4b_bench_ts0"), mov_rm(1, 8, 8), sub_rr(0, 1), mov_rm(1, 5, -48), mov_ri(2, 1000), imul_rr(1, 2), mov_ri(2, 0), div_r(1), mov_ri(1, 1000), mov_ri(2, 0), div_r(1), mov_mr(5, -72, 0), mov_mr(5, -80, 2), mov_ri(7, 2), lea_rip(6, "m4b_msg_bench_pfx"), add_ri(6, 2), call("rt_write_cstr"), mov_rm(6, 5, -72), mov_ri(7, 2), call("m4b_write_u64"), mov_ri(7, 2), lea_rip(6, "m4b_msg_dot"), add_ri(6, 2), call("rt_write_cstr"), mov_rm(6, 5, -80), mov_ri(7, 2), call("m4b_write_u64"), mov_ri(7, 2), lea_rip(6, "m4b_msg_nl"), add_ri(6, 2), call("rt_write_cstr"), label(".Lm4b_rc_out"), mov_rm(7, 5, -32), mov_rrip(6, "m4b_opt_fmtprog"), cmp_ri(6, 0), jcc("e", ".Lm4b_rc_raw"), mov_ri(6, 2), jmp(".Lm4b_rc_emit"), label(".Lm4b_rc_raw"), mov_rrip(6, "m4b_opt_raw"), label(".Lm4b_rc_emit"), mov_rrip(2, "m4b_opt_out_cstr"), mov_rrip(1, "m4b_opt_outelf_cstr"), mov_rrip(8, "m4b_opt_outelfhex_cstr"), call("rt_cli_emit_result"), call("rt_w2s_jit_cli_cleanup"), label(".Lm4b_rc_ret"), mov_rr(4, 5), pop(5), ret(), label(".Lm4b_cf_bad"), mov_ri(7, 2), lea_rip(6, "m4b_msg_bad_cli"), add_ri(6, 2), call("rt_write_cstr"), mov_ri(7, 2), mov_ri(0, 231), syscall())
+    xa_asm(
+        acc,
+        label("m4b_run_cli_call"),
+        push(5),
+        mov_rr(5, 4),
+        push_i(3),
+        push_i(7),
+        push_i(7),
+        push_i(7),
+        sub_ri(4, 48),
+        mov_ri(0, 1),
+        mov_mr(5, -40, 0),
+        label(".Lm4b_cf_lp"),
+        mov_rm(1, 5, -40),
+        mov_rrip(8, "rt_cli_argc"),
+        cmp_rr(1, 8),
+        jcc("ge", ".Lm4b_cf_dn"),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_dashdash"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("ne", ".Lm4b_cf_dn"),
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_call"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_cf_arg"),
+        mov_rm(1, 5, -40),
+        add_ri(1, 1),
+        mov_rrip(8, "rt_cli_argc"),
+        cmp_rr(1, 8),
+        jcc("ge", ".Lm4b_cf_bad"),
+        mov_mr(5, -40, 1),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(0, 9, 1),
+        mov_ripr("m4b_opt_call_cstr", 0),
+        jmp(".Lm4b_cf_nx"),
+        label(".Lm4b_cf_arg"),
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_arg"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_cf_intarg"),
+        mov_rm(1, 5, -40),
+        add_ri(1, 1),
+        mov_rrip(8, "rt_cli_argc"),
+        cmp_rr(1, 8),
+        jcc("ge", ".Lm4b_cf_bad"),
+        mov_mr(5, -40, 1),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        call("rt_w1s_str_from_cstr"),
+        mov_rr(7, 0),
+        mov_rm(6, 5, -16),
+        call("rt_b_cons"),
+        mov_mr(5, -16, 0),
+        jmp(".Lm4b_cf_nx"),
+        label(".Lm4b_cf_intarg"),
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_intarg"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_cf_args"),
+        mov_rm(1, 5, -40),
+        add_ri(1, 1),
+        mov_rrip(8, "rt_cli_argc"),
+        cmp_rr(1, 8),
+        jcc("ge", ".Lm4b_cf_bad"),
+        mov_mr(5, -40, 1),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        mov_mr(5, -48, 7),
+        call("m4b_cstr_len"),
+        mov_rm(7, 5, -48),
+        mov_rr(6, 0),
+        call("rt_cstr_to_num"),
+        mov_rr(7, 0),
+        mov_rm(6, 5, -16),
+        call("rt_b_cons"),
+        mov_mr(5, -16, 0),
+        jmp(".Lm4b_cf_nx"),
+        label(".Lm4b_cf_args"),
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_args"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_cf_bench"),
+        mov_rm(1, 5, -40),
+        add_ri(1, 1),
+        mov_rrip(8, "rt_cli_argc"),
+        cmp_rr(1, 8),
+        jcc("ge", ".Lm4b_cf_bad"),
+        mov_mr(5, -40, 1),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        call("rt_w1s_str_from_cstr"),
+        mov_rr(7, 0),
+        call("rt_b_parse_lisp"),
+        mov_rr(7, 0),
+        call("rt_cli_args_list"),
+        mov_mr(5, -24, 0),
+        label(".Lm4b_cfa_lp"),
+        mov_rm(0, 5, -24),
+        mov_rr(1, 0),
+        and_ri(1, 7),
+        cmp_ri(1, 1),
+        jcc("ne", ".Lm4b_cf_nx"),
+        mov_rm(7, 0, 7),
+        mov_rm(2, 0, 15),
+        mov_mr(5, -24, 2),
+        mov_rm(6, 5, -16),
+        call("rt_b_cons"),
+        mov_mr(5, -16, 0),
+        jmp(".Lm4b_cfa_lp"),
+        label(".Lm4b_cf_bench"),
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_bench"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_cf_gcs"),
+        mov_rm(1, 5, -40),
+        add_ri(1, 1),
+        mov_rrip(8, "rt_cli_argc"),
+        cmp_rr(1, 8),
+        jcc("ge", ".Lm4b_cf_bad"),
+        mov_mr(5, -40, 1),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        mov_ri(0, 0),
+        mov_ri(1, 0),
+        label(".Lm4b_bn_lp"),
+        movzx_rx8(2, 7, 1),
+        cmp_ri(2, 0),
+        jcc("e", ".Lm4b_bn_dn"),
+        sub_ri(2, 48),
+        cmp_ri(2, 0),
+        jcc("l", ".Lm4b_cf_bad"),
+        cmp_ri(2, 9),
+        jcc("g", ".Lm4b_cf_bad"),
+        imul_rri(0, 0, 10),
+        add_rr(0, 2),
+        add_ri(1, 1),
+        cmp_ri(1, 18),
+        jcc("g", ".Lm4b_cf_bad"),
+        jmp(".Lm4b_bn_lp"),
+        label(".Lm4b_bn_dn"),
+        cmp_ri(1, 0),
+        jcc("e", ".Lm4b_cf_bad"),
+        mov_ripr("m4b_opt_bench", 0),
+        jmp(".Lm4b_cf_nx"),
+        label(".Lm4b_cf_gcs"),
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_gcstats"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_cf_raw"),
+        mov_ri(0, 1),
+        mov_ripr("m4b_opt_gcstats", 0),
+        jmp(".Lm4b_cf_nx"),
+        label(".Lm4b_cf_raw"),
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_raw"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_cf_skipgc"),
+        mov_ri(0, 1),
+        mov_ripr("m4b_opt_raw", 0),
+        jmp(".Lm4b_cf_nx"),
+        label(".Lm4b_cf_skipgc"),
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_filearg"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("ne", ".Lm4b_cf_do_filearg"),
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_filearg2"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_cf_alnfilearg"),
+        label(".Lm4b_cf_do_filearg"),
+        mov_rm(1, 5, -40),
+        add_ri(1, 1),
+        mov_rrip(8, "rt_cli_argc"),
+        cmp_rr(1, 8),
+        jcc("ge", ".Lm4b_cf_bad"),
+        mov_mr(5, -40, 1),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        call("rt_cli_file_arg"),
+        mov_rr(7, 0),
+        mov_rm(6, 5, -16),
+        call("rt_b_cons"),
+        mov_mr(5, -16, 0),
+        jmp(".Lm4b_cf_nx"),
+        label(".Lm4b_cf_alnfilearg"),
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_alnfilearg"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_cf_alnmanifest"),
+        mov_rm(1, 5, -40),
+        add_ri(1, 1),
+        mov_rrip(8, "rt_cli_argc"),
+        cmp_rr(1, 8),
+        jcc("ge", ".Lm4b_cf_bad"),
+        mov_mr(5, -40, 1),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        call("rt_cli_aln_file_arg"),
+        mov_rr(7, 0),
+        mov_rm(6, 5, -16),
+        call("rt_b_cons"),
+        mov_mr(5, -16, 0),
+        jmp(".Lm4b_cf_nx"),
+        label(".Lm4b_cf_alnmanifest"),
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_alnmanifest"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_cf_out"),
+        mov_rm(1, 5, -40),
+        add_ri(1, 1),
+        mov_rrip(8, "rt_cli_argc"),
+        cmp_rr(1, 8),
+        jcc("ge", ".Lm4b_cf_bad"),
+        mov_mr(5, -40, 1),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        call("rt_cli_aln_manifest"),
+        mov_rr(7, 0),
+        mov_rm(6, 5, -16),
+        call("rt_b_cons"),
+        mov_mr(5, -16, 0),
+        jmp(".Lm4b_cf_nx"),
+        label(".Lm4b_cf_out"),
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_out"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_cf_outelf"),
+        mov_rm(1, 5, -40),
+        add_ri(1, 1),
+        mov_rrip(8, "rt_cli_argc"),
+        cmp_rr(1, 8),
+        jcc("ge", ".Lm4b_cf_bad"),
+        mov_mr(5, -40, 1),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(0, 9, 1),
+        mov_ripr("m4b_opt_out_cstr", 0),
+        jmp(".Lm4b_cf_nx"),
+        label(".Lm4b_cf_outelf"),
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_outelf"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_cf_outelfhex"),
+        mov_rm(1, 5, -40),
+        add_ri(1, 1),
+        mov_rrip(8, "rt_cli_argc"),
+        cmp_rr(1, 8),
+        jcc("ge", ".Lm4b_cf_bad"),
+        mov_mr(5, -40, 1),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(0, 9, 1),
+        mov_ripr("m4b_opt_outelf_cstr", 0),
+        jmp(".Lm4b_cf_nx"),
+        label(".Lm4b_cf_outelfhex"),
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_outelfhex"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_cf_jitaln"),
+        mov_rm(1, 5, -40),
+        add_ri(1, 1),
+        mov_rrip(8, "rt_cli_argc"),
+        cmp_rr(1, 8),
+        jcc("ge", ".Lm4b_cf_bad"),
+        mov_mr(5, -40, 1),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(0, 9, 1),
+        mov_ripr("m4b_opt_outelfhex_cstr", 0),
+        jmp(".Lm4b_cf_nx"),
+        label(".Lm4b_cf_jitaln"),
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_jitaln"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_cf_prof"),
+        mov_rm(1, 5, -40),
+        add_ri(1, 1),
+        mov_rrip(8, "rt_cli_argc"),
+        cmp_rr(1, 8),
+        jcc("ge", ".Lm4b_cf_bad"),
+        mov_mr(5, -40, 1),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(0, 9, 1),
+        mov_ripr("m4b_opt_jit_cstr", 0),
+        jmp(".Lm4b_cf_nx"),
+        label(".Lm4b_cf_prof"),
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_profile"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_cf_profj"),
+        mov_ri(0, 1),
+        mov_ripr("m4b_opt_profile", 0),
+        jmp(".Lm4b_cf_nx"),
+        label(".Lm4b_cf_profj"),
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_profjson"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_cf_fmtp"),
+        mov_ri(0, 1),
+        mov_ripr("m4b_opt_profile", 0),
+        mov_ripr("m4b_opt_profjson", 0),
+        jmp(".Lm4b_cf_nx"),
+        label(".Lm4b_cf_fmtp"),
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_fmtprog"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_cf_compd"),
+        mov_ri(0, 1),
+        mov_ripr("m4b_opt_fmtprog", 0),
+        jmp(".Lm4b_cf_nx"),
+        label(".Lm4b_cf_compd"),
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_compd"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_cf_rinit"),
+        mov_ri(0, 1),
+        mov_ripr("m4b_opt_compd", 0),
+        jmp(".Lm4b_cf_nx"),
+        label(".Lm4b_cf_rinit"),
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_rinit"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_cf_rstep"),
+        mov_rm(1, 5, -40),
+        add_ri(1, 1),
+        mov_rrip(8, "rt_cli_argc"),
+        cmp_rr(1, 8),
+        jcc("ge", ".Lm4b_cf_bad"),
+        mov_mr(5, -40, 1),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(0, 9, 1),
+        mov_ripr("m4b_opt_rinit", 0),
+        jmp(".Lm4b_cf_nx"),
+        label(".Lm4b_cf_rstep"),
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_rstep"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_cf_rreply"),
+        mov_rm(1, 5, -40),
+        add_ri(1, 1),
+        mov_rrip(8, "rt_cli_argc"),
+        cmp_rr(1, 8),
+        jcc("ge", ".Lm4b_cf_bad"),
+        mov_mr(5, -40, 1),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(0, 9, 1),
+        mov_ripr("m4b_opt_rstep", 0),
+        jmp(".Lm4b_cf_nx"),
+        label(".Lm4b_cf_rreply"),
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_rreply"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_cf_tsep"),
+        mov_rm(1, 5, -40),
+        add_ri(1, 1),
+        mov_rrip(8, "rt_cli_argc"),
+        cmp_rr(1, 8),
+        jcc("ge", ".Lm4b_cf_bad"),
+        mov_mr(5, -40, 1),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(0, 9, 1),
+        mov_ripr("m4b_opt_rreply", 0),
+        jmp(".Lm4b_cf_nx"),
+        label(".Lm4b_cf_tsep"),
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_tsep"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_cf_sfile"),
+        mov_rm(1, 5, -40),
+        add_ri(1, 1),
+        mov_rrip(8, "rt_cli_argc"),
+        cmp_rr(1, 8),
+        jcc("ge", ".Lm4b_cf_bad"),
+        mov_mr(5, -40, 1),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(0, 9, 1),
+        mov_ripr("m4b_opt_tsep", 0),
+        jmp(".Lm4b_cf_nx"),
+        label(".Lm4b_cf_sfile"),
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_sfile"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_cf_skgc2"),
+        mov_rm(1, 5, -40),
+        add_ri(1, 1),
+        mov_rrip(8, "rt_cli_argc"),
+        cmp_rr(1, 8),
+        jcc("ge", ".Lm4b_cf_bad"),
+        mov_mr(5, -40, 1),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(0, 9, 1),
+        mov_ripr("m4b_opt_sfile", 0),
+        jmp(".Lm4b_cf_nx"),
+        label(".Lm4b_cf_skgc2"),
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_gcsize"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("ne", ".Lm4b_cf_sk1"),
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_gcthresh"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("ne", ".Lm4b_cf_sk1"),
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, "m4b_fl_gcs"),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_cf_nx"),
+        label(".Lm4b_cf_sk1"),
+        mov_rm(1, 5, -40),
+        add_ri(1, 1),
+        mov_rrip(8, "rt_cli_argc"),
+        cmp_rr(1, 8),
+        jcc("ge", ".Lm4b_cf_bad"),
+        mov_mr(5, -40, 1),
+        label(".Lm4b_cf_nx"),
+        mov_rm(1, 5, -40),
+        add_ri(1, 1),
+        mov_mr(5, -40, 1),
+        jmp(".Lm4b_cf_lp"),
+        label(".Lm4b_cf_dn"),
+        mov_rm(7, 5, -16),
+        call("rt_b_reverse"),
+        mov_ripr("rt_cli_call_args", 0),
+        mov_rrip(0, "m4b_opt_compd"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_rc_chkrepl"),
+        call("rt_cli_run_comp_daemon"),
+        jmp(".Lm4b_rc_ret"),
+        label(".Lm4b_rc_chkrepl"),
+        mov_rrip(7, "m4b_opt_rinit"),
+        cmp_ri(7, 0),
+        jcc("e", ".Lm4b_rc_chkjit"),
+        mov_rrip(6, "m4b_opt_rstep"),
+        mov_rrip(2, "m4b_opt_rreply"),
+        mov_rrip(1, "m4b_opt_tsep"),
+        mov_rrip(8, "m4b_opt_sfile"),
+        mov_rrip(9, "m4b_opt_raw"),
+        call("rt_cli_run_repl"),
+        jmp(".Lm4b_rc_ret"),
+        label(".Lm4b_rc_chkjit"),
+        mov_rrip(7, "m4b_opt_jit_cstr"),
+        cmp_ri(7, 0),
+        jcc("e", ".Lm4b_rc_nojit"),
+        call("rt_cli_aln_file_arg"),
+        mov_rr(7, 0),
+        mov_rrip(6, "m4b_opt_call_cstr"),
+        mov_rrip(2, "rt_cli_call_args"),
+        call("rt_w2s_jit_cli_exec"),
+        mov_mr(5, -32, 0),
+        mov_rrip(6, "m4b_opt_call_cstr"),
+        cmp_ri(6, 0),
+        jcc("e", ".Lm4b_rc_ret"),
+        jmp(".Lm4b_rc_out"),
+        label(".Lm4b_rc_nojit"),
+        mov_rrip(6, "m4b_opt_call_cstr"),
+        cmp_ri(6, 0),
+        jcc("e", ".Lm4b_rc_ret"),
+        lea_rip(7, "xa_exports_table"),
+        call("rt_find_export"),
+        cmp_ri(0, 0),
+        jcc("ne", ".Lm4b_rc_found"),
+        lea_rip(7, "m4b_msg_bad_call"),
+        add_ri(7, 2),
+        call("rt_fatal_str"),
+        label(".Lm4b_rc_found"),
+        mov_mr(5, -64, 0),
+        mov_rrip(1, "m4b_opt_bench"),
+        cmp_ri(1, 0),
+        jcc("g", ".Lm4b_rc_hi"),
+        mov_ri(1, 1),
+        label(".Lm4b_rc_hi"),
+        mov_mr(5, -48, 1),
+        mov_mr(5, -56, 1),
+        mov_rrip(0, "m4b_opt_bench"),
+        cmp_ri(0, 0),
+        jcc("le", ".Lm4b_rc_blp"),
+        mov_ri(0, 228),
+        mov_ri(7, 1),
+        lea_rip(6, "m4b_bench_ts0"),
+        syscall(),
+        label(".Lm4b_rc_blp"),
+        mov_rm(7, 5, -64),
+        mov_rrip(6, "rt_cli_call_args"),
+        call("rt_apply_list"),
+        mov_mr(5, -32, 0),
+        mov_rm(1, 5, -56),
+        sub_ri(1, 1),
+        mov_mr(5, -56, 1),
+        cmp_ri(1, 0),
+        jcc("g", ".Lm4b_rc_blp"),
+        mov_rrip(0, "m4b_opt_bench"),
+        cmp_ri(0, 0),
+        jcc("le", ".Lm4b_rc_out"),
+        mov_ri(0, 228),
+        mov_ri(7, 1),
+        lea_rip(6, "m4b_bench_ts1"),
+        syscall(),
+        mov_rrip(0, "m4b_bench_ts1"),
+        mov_rrip(1, "m4b_bench_ts0"),
+        sub_rr(0, 1),
+        mov_ri(2, 1000000000),
+        imul_rr(0, 2),
+        lea_rip(8, "m4b_bench_ts1"),
+        mov_rm(1, 8, 8),
+        add_rr(0, 1),
+        lea_rip(8, "m4b_bench_ts0"),
+        mov_rm(1, 8, 8),
+        sub_rr(0, 1),
+        mov_rm(1, 5, -48),
+        mov_ri(2, 1000),
+        imul_rr(1, 2),
+        mov_ri(2, 0),
+        div_r(1),
+        mov_ri(1, 1000),
+        mov_ri(2, 0),
+        div_r(1),
+        mov_mr(5, -72, 0),
+        mov_mr(5, -80, 2),
+        mov_ri(7, 2),
+        lea_rip(6, "m4b_msg_bench_pfx"),
+        add_ri(6, 2),
+        call("rt_write_cstr"),
+        mov_rm(6, 5, -72),
+        mov_ri(7, 2),
+        call("m4b_write_u64"),
+        mov_ri(7, 2),
+        lea_rip(6, "m4b_msg_dot"),
+        add_ri(6, 2),
+        call("rt_write_cstr"),
+        mov_rm(6, 5, -80),
+        mov_ri(7, 2),
+        call("m4b_write_u64"),
+        mov_ri(7, 2),
+        lea_rip(6, "m4b_msg_nl"),
+        add_ri(6, 2),
+        call("rt_write_cstr"),
+        label(".Lm4b_rc_out"),
+        mov_rm(7, 5, -32),
+        mov_rrip(6, "m4b_opt_fmtprog"),
+        cmp_ri(6, 0),
+        jcc("e", ".Lm4b_rc_raw"),
+        mov_ri(6, 2),
+        jmp(".Lm4b_rc_emit"),
+        label(".Lm4b_rc_raw"),
+        mov_rrip(6, "m4b_opt_raw"),
+        label(".Lm4b_rc_emit"),
+        mov_rrip(2, "m4b_opt_out_cstr"),
+        mov_rrip(1, "m4b_opt_outelf_cstr"),
+        mov_rrip(8, "m4b_opt_outelfhex_cstr"),
+        call("rt_cli_emit_result"),
+        call("rt_w2s_jit_cli_cleanup"),
+        label(".Lm4b_rc_ret"),
+        mov_rr(4, 5),
+        pop(5),
+        ret(),
+        label(".Lm4b_cf_bad"),
+        mov_ri(7, 2),
+        lea_rip(6, "m4b_msg_bad_cli"),
+        add_ri(6, 2),
+        call("rt_write_cstr"),
+        mov_ri(7, 2),
+        mov_ri(0, 231),
+        syscall()
+    )
 }
 
 /// Emit M4b assembly trampolines `rt_gc_entry`, `rt_call_clo` (with 6+ arg unpacker), and `rt_call_clo_vec`.
 pub fn xa_air_m4b_tramp_clo_ir(acc: Val) -> Val {
-    xa_asm(acc, label("rt_gc_entry"), push(5), mov_rr(5, 4), push_i(3), push(3), push(14), push(15), call("rt_gc_run"), pop(15), pop(14), pop(3), mov_rr(4, 5), pop(5), ret(), label("rt_call_clo"), mov_rr(0, 7), and_ri(0, 7), cmp_ri(0, 4), jcc("ne", "rt_err_notfn"), mov_rr(10, 7), mov_rm(11, 10, 4), mov_rm(0, 10, 12), cmp_ri(0, -1), jcc("ne", ".Lm4b_cclo_chk"), mov_rr(7, 6), mov_rr(6, 2), jmp_r(11), label(".Lm4b_cclo_chk"), cmp_rr(0, 6), jcc("ne", "rt_err_arity_clo"), label(".Lm4b_cclo_unpack"), cmp_ri(6, 6), jcc("le", ".Lm4b_cclo_regs"), mov_rgs(8, 0), add_ri(8, 512), mov_rr(1, 6), sub_ri(1, 6), cmp_ri(1, 1024), jcc("a", "rt_err_arity"), mov_gsr(200, 1), mov_ri(9, 0), label(".Lm4b_cclo_xlp"), cmp_rr(9, 1), jcc("ae", ".Lm4b_cclo_regs"), mov_rr(0, 9), add_ri(0, 6), mov_rx64(7, 2, 0), mov_xr64(8, 9, 7), add_ri(9, 1), jmp(".Lm4b_cclo_xlp"), label(".Lm4b_cclo_regs"), mov_rr(0, 2), cmp_ri(6, 1), jcc("l", ".Lm4b_cclo_go"), mov_rm(7, 0, 0), cmp_ri(6, 2), jcc("l", ".Lm4b_cclo_go"), mov_rr(1, 6), mov_rm(6, 0, 8), cmp_ri(1, 3), jcc("l", ".Lm4b_cclo_go"), mov_rm(2, 0, 16), cmp_ri(1, 4), jcc("l", ".Lm4b_cclo_go"), cmp_ri(1, 5), jcc("l", ".Lm4b_cclo_4"), mov_rm(8, 0, 32), cmp_ri(1, 6), jcc("l", ".Lm4b_cclo_4"), mov_rm(9, 0, 40), label(".Lm4b_cclo_4"), mov_rm(1, 0, 24), label(".Lm4b_cclo_go"), jmp_r(11), xa_air_rt_emit_tail_guard_x64_onto, label("rt_call_clo_vec"), mov_rr(0, 7), and_ri(0, 7), cmp_ri(0, 4), jcc("ne", "rt_err_notfn"), mov_rr(0, 6), and_ri(0, 7), cmp_ri(0, 5), jcc("ne", "rt_err_type"), mov_rm(0, 6, -5), and_ri(0, 248), cmp_ri(0, 104), jcc("ne", "rt_err_type"), mov_rr(10, 7), mov_rm(11, 10, 4), mov_rm(0, 10, 12), mov_rm(2, 6, 3), lea_rm(6, 6, 11), cmp_ri(0, -1), jcc("e", ".Lm4b_ccv_var"), cmp_rr(0, 2), jcc("ne", ".Lm4b_ccv_arerr"), mov_rr(0, 6), mov_rr(6, 2), mov_rr(2, 0), jmp(".Lm4b_cclo_unpack"), label(".Lm4b_ccv_arerr"), mov_rr(6, 2), jmp("rt_err_arity_clo"), label(".Lm4b_ccv_var"), cmp_ri(2, 1030), jcc("a", "rt_prim_oob"), mov_rr(0, 2), shl_ri(0, 3), add_ri(0, 32), mov_rgs(8, 504), cmp_ri(8, 0), jcc("e", ".Lm4b_ccv_stk"), add_rr(8, 0), cmp_rr(4, 8), jcc("be", "rt_sb_stack_err"), label(".Lm4b_ccv_stk"), push(5), mov_rr(5, 4), mov_rr(1, 2), or_ri(1, 1), push(1), mov_rr(0, 1), shl_ri(0, 3), sub_rr(4, 0), mov_ri(0, 7), mov_mr(5, -16, 0), mov_ri(8, 0), label(".Lm4b_ccv_cp"), cmp_rr(8, 2), jcc("ae", ".Lm4b_ccv_call"), mov_rx64(0, 6, 8), mov_xr64(4, 8, 0), add_ri(8, 1), jmp(".Lm4b_ccv_cp"), label(".Lm4b_ccv_call"), mov_rr(7, 2), mov_rr(6, 4), call_r(11), mov_rgs(11, 224), cmp_rr(11, 4), jcc("ne", ".Lm4b_ccv_nomv"), lea_rm(11, 5, 16), mov_gsr(224, 11), label(".Lm4b_ccv_nomv"), mov_rr(4, 5), pop(5), ret())
+    xa_asm(
+        acc,
+        label("rt_gc_entry"),
+        push(5),
+        mov_rr(5, 4),
+        push_i(3),
+        push(3),
+        push(14),
+        push(15),
+        call("rt_gc_run"),
+        pop(15),
+        pop(14),
+        pop(3),
+        mov_rr(4, 5),
+        pop(5),
+        ret(),
+        label("rt_call_clo"),
+        mov_rr(0, 7),
+        and_ri(0, 7),
+        cmp_ri(0, 4),
+        jcc("ne", "rt_err_notfn"),
+        mov_rr(10, 7),
+        mov_rm(11, 10, 4),
+        mov_rm(0, 10, 12),
+        cmp_ri(0, -1),
+        jcc("ne", ".Lm4b_cclo_chk"),
+        mov_rr(7, 6),
+        mov_rr(6, 2),
+        jmp_r(11),
+        label(".Lm4b_cclo_chk"),
+        cmp_rr(0, 6),
+        jcc("ne", "rt_err_arity_clo"),
+        label(".Lm4b_cclo_unpack"),
+        cmp_ri(6, 6),
+        jcc("le", ".Lm4b_cclo_regs"),
+        mov_rgs(8, 0),
+        add_ri(8, 512),
+        mov_rr(1, 6),
+        sub_ri(1, 6),
+        cmp_ri(1, 1024),
+        jcc("a", "rt_err_arity"),
+        mov_gsr(200, 1),
+        mov_ri(9, 0),
+        label(".Lm4b_cclo_xlp"),
+        cmp_rr(9, 1),
+        jcc("ae", ".Lm4b_cclo_regs"),
+        mov_rr(0, 9),
+        add_ri(0, 6),
+        mov_rx64(7, 2, 0),
+        mov_xr64(8, 9, 7),
+        add_ri(9, 1),
+        jmp(".Lm4b_cclo_xlp"),
+        label(".Lm4b_cclo_regs"),
+        mov_rr(0, 2),
+        cmp_ri(6, 1),
+        jcc("l", ".Lm4b_cclo_go"),
+        mov_rm(7, 0, 0),
+        cmp_ri(6, 2),
+        jcc("l", ".Lm4b_cclo_go"),
+        mov_rr(1, 6),
+        mov_rm(6, 0, 8),
+        cmp_ri(1, 3),
+        jcc("l", ".Lm4b_cclo_go"),
+        mov_rm(2, 0, 16),
+        cmp_ri(1, 4),
+        jcc("l", ".Lm4b_cclo_go"),
+        cmp_ri(1, 5),
+        jcc("l", ".Lm4b_cclo_4"),
+        mov_rm(8, 0, 32),
+        cmp_ri(1, 6),
+        jcc("l", ".Lm4b_cclo_4"),
+        mov_rm(9, 0, 40),
+        label(".Lm4b_cclo_4"),
+        mov_rm(1, 0, 24),
+        label(".Lm4b_cclo_go"),
+        jmp_r(11),
+        xa_air_rt_emit_tail_guard_x64_onto,
+        label("rt_call_clo_vec"),
+        mov_rr(0, 7),
+        and_ri(0, 7),
+        cmp_ri(0, 4),
+        jcc("ne", "rt_err_notfn"),
+        mov_rr(0, 6),
+        and_ri(0, 7),
+        cmp_ri(0, 5),
+        jcc("ne", "rt_err_type"),
+        mov_rm(0, 6, -5),
+        and_ri(0, 248),
+        cmp_ri(0, 104),
+        jcc("ne", "rt_err_type"),
+        mov_rr(10, 7),
+        mov_rm(11, 10, 4),
+        mov_rm(0, 10, 12),
+        mov_rm(2, 6, 3),
+        lea_rm(6, 6, 11),
+        cmp_ri(0, -1),
+        jcc("e", ".Lm4b_ccv_var"),
+        cmp_rr(0, 2),
+        jcc("ne", ".Lm4b_ccv_arerr"),
+        mov_rr(0, 6),
+        mov_rr(6, 2),
+        mov_rr(2, 0),
+        jmp(".Lm4b_cclo_unpack"),
+        label(".Lm4b_ccv_arerr"),
+        mov_rr(6, 2),
+        jmp("rt_err_arity_clo"),
+        label(".Lm4b_ccv_var"),
+        cmp_ri(2, 1030),
+        jcc("a", "rt_prim_oob"),
+        mov_rr(0, 2),
+        shl_ri(0, 3),
+        add_ri(0, 32),
+        mov_rgs(8, 504),
+        cmp_ri(8, 0),
+        jcc("e", ".Lm4b_ccv_stk"),
+        add_rr(8, 0),
+        cmp_rr(4, 8),
+        jcc("be", "rt_sb_stack_err"),
+        label(".Lm4b_ccv_stk"),
+        push(5),
+        mov_rr(5, 4),
+        mov_rr(1, 2),
+        or_ri(1, 1),
+        push(1),
+        mov_rr(0, 1),
+        shl_ri(0, 3),
+        sub_rr(4, 0),
+        mov_ri(0, 7),
+        mov_mr(5, -16, 0),
+        mov_ri(8, 0),
+        label(".Lm4b_ccv_cp"),
+        cmp_rr(8, 2),
+        jcc("ae", ".Lm4b_ccv_call"),
+        mov_rx64(0, 6, 8),
+        mov_xr64(4, 8, 0),
+        add_ri(8, 1),
+        jmp(".Lm4b_ccv_cp"),
+        label(".Lm4b_ccv_call"),
+        mov_rr(7, 2),
+        mov_rr(6, 4),
+        call_r(11),
+        mov_rgs(11, 224),
+        cmp_rr(11, 4),
+        jcc("ne", ".Lm4b_ccv_nomv"),
+        lea_rm(11, 5, 16),
+        mov_gsr(224, 11),
+        label(".Lm4b_ccv_nomv"),
+        mov_rr(4, 5),
+        pop(5),
+        ret()
+    )
 }
 
 /// Emit M4b structured unwind and error-trapping trampolines: `rt_catch_barrier`, `rt_unwind_return`, and `rt_b_xa_try`.
 pub fn xa_air_m4b_tramp_try_unwind_ir(acc: Val) -> Val {
-    xa_asm(acc, label("rt_catch_barrier"), push(0), push(1), push(2), mov_rgs(1, 208), cmp_ri(1, 0), jcc("e", ".Lm4b_cb_zero"), lea_rm(2, 1, 32), mov_rgs(0, 0), add_ri(0, 63392), cmp_rr(2, 0), jcc("ne", ".Lm4b_cb_nj"), mov_rgs(2, 0), add_ri(2, 66624), jmp(".Lm4b_cb_push"), label(".Lm4b_cb_nj"), cmp_rr(2, 0), jcc("b", ".Lm4b_cb_push"), mov_rgs(0, 0), add_ri(0, 69632), cmp_rr(2, 0), jcc("ae", "rt_err_catch_depth"), jmp(".Lm4b_cb_push"), label(".Lm4b_cb_zero"), mov_rgs(2, 0), add_ri(2, 8704), label(".Lm4b_cb_push"), mov_mr(2, 0, 1), mov_mr(2, 8, 5), lea_rm(0, 4, 32), mov_mr(2, 16, 0), lea_rip(0, "rt_bad_ret"), mov_mr(2, 24, 0), mov_gsr(208, 2), pop(2), pop(1), pop(0), ret(), label("rt_bad_ret"), lea_rip(7, "m4b_msg_bad_ret"), add_ri(7, 2), jmp("rt_fatal_str"), label("rt_unwind_return"), mov_rgs(9, 208), cmp_ri(9, 0), jcc("e", "rt_bad_ret"), mov_rgs(0, 65496), cmp_ri(0, 0), jcc("e", ".Lm4b_ur_noar"), push(7), push(9), mov_rr(10, 4), and_ri(4, -16), push(10), sub_ri(4, 8), mov_rm(7, 9, 8), mov_rr(6, 9), call("rt_arena_unwind_to"), add_ri(4, 8), pop(10), mov_rr(4, 10), pop(9), pop(7), label(".Lm4b_ur_noar"), mov_rm(10, 9, 0), mov_gsr(208, 10), mov_rm(5, 9, 8), mov_rm(4, 9, 16), mov_ri(11, 0), mov_gsr(224, 11), mov_rm(11, 9, 24), mov_rr(0, 7), jmp_r(11), label("rt_b_xa_try"), mov_rgs(0, 320), cmp_ri(0, 0), jcc("e", ".Lm4b_try_mok"), cmp_ri(0, 3), jcc("ne", ".Lm4b_try_nested"), label(".Lm4b_try_mok"), mov_rr(0, 7), and_ri(0, 7), cmp_ri(0, 4), jcc("ne", ".Lm4b_try_notfn"), mov_rgs(0, 504), cmp_rr(4, 0), jcc("be", "rt_sb_stack_err"), push(5), mov_rr(5, 4), push_i(5), push(3), push(14), push(15), push(7), push_i(7), sub_ri(4, 176), mov_rgs(8, 320), mov_mr(5, -56, 8), mov_rgs(8, 344), mov_mr(5, -64, 8), mov_rgs(8, 352), mov_mr(5, -72, 8), mov_rgs(8, 360), mov_mr(5, -80, 8), mov_rgs(8, 376), mov_mr(5, -88, 8), mov_rgs(8, 384), mov_mr(5, -96, 8), mov_rgs(8, 392), mov_mr(5, -104, 8), mov_rgs(8, 208), mov_mr(5, -112, 8), mov_rgs(8, 224), mov_mr(5, -120, 8), mov_rgs(8, 504), mov_mr(5, -128, 8), mov_rgs(8, 65496), mov_mr(5, -136, 8), mov_rgs(8, 496), mov_mr(5, -144, 8), mov_rgs(8, 63400), mov_mr(5, -152, 8), mov_rgs(8, 65528), mov_mr(5, -160, 8), mov_rgs(8, 69696), mov_mr(5, -168, 8), mov_rgs(8, 63408), mov_mr(5, -176, 8), mov_rgs(8, 69656), mov_mr(5, -184, 8), mov_rgs(8, 69664), mov_mr(5, -192, 8), mov_rgs(8, 69672), mov_mr(5, -200, 8), mov_rgs(8, 69680), mov_mr(5, -208, 8), mov_rgs(8, 69688), mov_mr(5, -216, 8), call("rt_catch_barrier"), mov_gsr(344, 5), mov_gsr(352, 4), lea_rip(0, "rt_try_catch"), mov_gsr(360, 0), mov_gsr(376, 3), mov_gsr(384, 14), mov_gsr(392, 15), mov_ri(0, 0), mov_gsr(69656, 0), mov_gsr(69664, 0), mov_gsr(69672, 0), mov_gsr(69680, 0), mov_gsr(69688, 0), mov_gsr(69696, 0), mov_rgs(0, 400), mov_gsr(63408, 0), mov_rr(0, 4), sub_ri(0, 1048576), cmp_rr(0, 4), jcc("b", ".Lm4b_try_nw"), mov_ri(0, 0), label(".Lm4b_try_nw"), mov_rgs(1, 504), cmp_ri(1, 0), jcc("e", ".Lm4b_try_fok"), cmp_rr(0, 1), jcc("ae", ".Lm4b_try_fok"), mov_rr(0, 1), label(".Lm4b_try_fok"), mov_gsr(504, 0), mov_ri(0, 3), mov_gsr(320, 0), mov_rm(7, 5, -40), mov_ri(6, 0), mov_rr(2, 4), call("rt_call_clo"), mov_mr(5, -40, 0), mov_rm(8, 5, -56), mov_gsr(320, 8), mov_rm(8, 5, -64), mov_gsr(344, 8), mov_rm(8, 5, -72), mov_gsr(352, 8), mov_rm(8, 5, -80), mov_gsr(360, 8), mov_rm(8, 5, -88), mov_gsr(376, 8), mov_rm(8, 5, -96), mov_gsr(384, 8), mov_rm(8, 5, -104), mov_gsr(392, 8), mov_rm(8, 5, -112), mov_gsr(208, 8), mov_rm(8, 5, -120), mov_gsr(224, 8), mov_rm(8, 5, -128), mov_gsr(504, 8), mov_rm(8, 5, -144), mov_gsr(496, 8), mov_rm(8, 5, -152), mov_gsr(63400, 8), mov_rm(8, 5, -160), mov_gsr(65528, 8), mov_rm(8, 5, -168), mov_gsr(69696, 8), mov_rm(8, 5, -176), mov_gsr(63408, 8), mov_rm(8, 5, -184), mov_gsr(69656, 8), mov_rm(8, 5, -192), mov_gsr(69664, 8), mov_rm(8, 5, -200), mov_gsr(69672, 8), mov_rm(8, 5, -208), mov_gsr(69680, 8), mov_rm(8, 5, -216), mov_gsr(69688, 8), mov_ri(8, 0), mov_gsr(200, 8), lea_rip(7, "m4b_str_ok_raw"), mov_ri(6, 2), call("rt_intern_buf"), mov_mr(5, -48, 0), jmp(".Lm4b_try_mkvec"), label("rt_try_catch"), mov_rm(3, 5, -16), mov_rm(14, 5, -24), mov_rm(15, 5, -32), mov_mr(5, -40, 0), mov_rm(8, 5, -56), mov_gsr(320, 8), mov_rm(8, 5, -64), mov_gsr(344, 8), mov_rm(8, 5, -72), mov_gsr(352, 8), mov_rm(8, 5, -80), mov_gsr(360, 8), mov_rm(8, 5, -88), mov_gsr(376, 8), mov_rm(8, 5, -96), mov_gsr(384, 8), mov_rm(8, 5, -104), mov_gsr(392, 8), mov_rm(8, 5, -112), mov_gsr(208, 8), mov_rm(8, 5, -120), mov_gsr(224, 8), mov_rm(8, 5, -128), mov_gsr(504, 8), mov_rm(8, 5, -144), mov_gsr(496, 8), mov_rm(8, 5, -152), mov_gsr(63400, 8), mov_rm(8, 5, -160), mov_gsr(65528, 8), mov_rm(8, 5, -168), mov_gsr(69696, 8), mov_rm(8, 5, -176), mov_gsr(63408, 8), mov_rm(8, 5, -184), mov_gsr(69656, 8), mov_rm(8, 5, -192), mov_gsr(69664, 8), mov_rm(8, 5, -200), mov_gsr(69672, 8), mov_rm(8, 5, -208), mov_gsr(69680, 8), mov_rm(8, 5, -216), mov_gsr(69688, 8), mov_ri(8, 0), mov_gsr(200, 8), mov_rgs(0, 65496), mov_rm(1, 5, -136), cmp_rr(0, 1), jcc("be", ".Lm4b_try_noar"), mov_rr(7, 5), mov_ri(6, 0), call("rt_arena_unwind_to"), label(".Lm4b_try_noar"), lea_rip(7, "m4b_str_err_raw"), mov_ri(6, 3), call("rt_intern_buf"), mov_mr(5, -48, 0), label(".Lm4b_try_mkvec"), mov_ri(7, 2), lea_rm(6, 5, -48), call("rt_b_vec"), mov_rm(3, 5, -16), mov_rm(14, 5, -24), mov_rm(15, 5, -32), mov_rr(4, 5), pop(5), ret(), label(".Lm4b_try_notfn"), lea_rip(7, "m4b_msg_bad_try"), add_ri(7, 2), jmp("rt_fatal_str"), label(".Lm4b_try_nested"), lea_rip(7, "m4b_msg_sb_try"), add_ri(7, 2), jmp("rt_fatal_str"))
+    xa_asm(
+        acc,
+        label("rt_catch_barrier"),
+        push(0),
+        push(1),
+        push(2),
+        mov_rgs(1, 208),
+        cmp_ri(1, 0),
+        jcc("e", ".Lm4b_cb_zero"),
+        lea_rm(2, 1, 32),
+        mov_rgs(0, 0),
+        add_ri(0, 63392),
+        cmp_rr(2, 0),
+        jcc("ne", ".Lm4b_cb_nj"),
+        mov_rgs(2, 0),
+        add_ri(2, 66624),
+        jmp(".Lm4b_cb_push"),
+        label(".Lm4b_cb_nj"),
+        cmp_rr(2, 0),
+        jcc("b", ".Lm4b_cb_push"),
+        mov_rgs(0, 0),
+        add_ri(0, 69632),
+        cmp_rr(2, 0),
+        jcc("ae", "rt_err_catch_depth"),
+        jmp(".Lm4b_cb_push"),
+        label(".Lm4b_cb_zero"),
+        mov_rgs(2, 0),
+        add_ri(2, 8704),
+        label(".Lm4b_cb_push"),
+        mov_mr(2, 0, 1),
+        mov_mr(2, 8, 5),
+        lea_rm(0, 4, 32),
+        mov_mr(2, 16, 0),
+        lea_rip(0, "rt_bad_ret"),
+        mov_mr(2, 24, 0),
+        mov_gsr(208, 2),
+        pop(2),
+        pop(1),
+        pop(0),
+        ret(),
+        label("rt_bad_ret"),
+        lea_rip(7, "m4b_msg_bad_ret"),
+        add_ri(7, 2),
+        jmp("rt_fatal_str"),
+        label("rt_unwind_return"),
+        mov_rgs(9, 208),
+        cmp_ri(9, 0),
+        jcc("e", "rt_bad_ret"),
+        mov_rgs(0, 65496),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_ur_noar"),
+        push(7),
+        push(9),
+        mov_rr(10, 4),
+        and_ri(4, -16),
+        push(10),
+        sub_ri(4, 8),
+        mov_rm(7, 9, 8),
+        mov_rr(6, 9),
+        call("rt_arena_unwind_to"),
+        add_ri(4, 8),
+        pop(10),
+        mov_rr(4, 10),
+        pop(9),
+        pop(7),
+        label(".Lm4b_ur_noar"),
+        mov_rm(10, 9, 0),
+        mov_gsr(208, 10),
+        mov_rm(5, 9, 8),
+        mov_rm(4, 9, 16),
+        mov_ri(11, 0),
+        mov_gsr(224, 11),
+        mov_rm(11, 9, 24),
+        mov_rr(0, 7),
+        jmp_r(11),
+        label("rt_b_xa_try"),
+        mov_rgs(0, 320),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_try_mok"),
+        cmp_ri(0, 3),
+        jcc("ne", ".Lm4b_try_nested"),
+        label(".Lm4b_try_mok"),
+        mov_rr(0, 7),
+        and_ri(0, 7),
+        cmp_ri(0, 4),
+        jcc("ne", ".Lm4b_try_notfn"),
+        mov_rgs(0, 504),
+        cmp_rr(4, 0),
+        jcc("be", "rt_sb_stack_err"),
+        push(5),
+        mov_rr(5, 4),
+        push_i(5),
+        push(3),
+        push(14),
+        push(15),
+        push(7),
+        push_i(7),
+        sub_ri(4, 176),
+        mov_rgs(8, 320),
+        mov_mr(5, -56, 8),
+        mov_rgs(8, 344),
+        mov_mr(5, -64, 8),
+        mov_rgs(8, 352),
+        mov_mr(5, -72, 8),
+        mov_rgs(8, 360),
+        mov_mr(5, -80, 8),
+        mov_rgs(8, 376),
+        mov_mr(5, -88, 8),
+        mov_rgs(8, 384),
+        mov_mr(5, -96, 8),
+        mov_rgs(8, 392),
+        mov_mr(5, -104, 8),
+        mov_rgs(8, 208),
+        mov_mr(5, -112, 8),
+        mov_rgs(8, 224),
+        mov_mr(5, -120, 8),
+        mov_rgs(8, 504),
+        mov_mr(5, -128, 8),
+        mov_rgs(8, 65496),
+        mov_mr(5, -136, 8),
+        mov_rgs(8, 496),
+        mov_mr(5, -144, 8),
+        mov_rgs(8, 63400),
+        mov_mr(5, -152, 8),
+        mov_rgs(8, 65528),
+        mov_mr(5, -160, 8),
+        mov_rgs(8, 69696),
+        mov_mr(5, -168, 8),
+        mov_rgs(8, 63408),
+        mov_mr(5, -176, 8),
+        mov_rgs(8, 69656),
+        mov_mr(5, -184, 8),
+        mov_rgs(8, 69664),
+        mov_mr(5, -192, 8),
+        mov_rgs(8, 69672),
+        mov_mr(5, -200, 8),
+        mov_rgs(8, 69680),
+        mov_mr(5, -208, 8),
+        mov_rgs(8, 69688),
+        mov_mr(5, -216, 8),
+        call("rt_catch_barrier"),
+        mov_gsr(344, 5),
+        mov_gsr(352, 4),
+        lea_rip(0, "rt_try_catch"),
+        mov_gsr(360, 0),
+        mov_gsr(376, 3),
+        mov_gsr(384, 14),
+        mov_gsr(392, 15),
+        mov_ri(0, 0),
+        mov_gsr(69656, 0),
+        mov_gsr(69664, 0),
+        mov_gsr(69672, 0),
+        mov_gsr(69680, 0),
+        mov_gsr(69688, 0),
+        mov_gsr(69696, 0),
+        mov_rgs(0, 400),
+        mov_gsr(63408, 0),
+        mov_rr(0, 4),
+        sub_ri(0, 1048576),
+        cmp_rr(0, 4),
+        jcc("b", ".Lm4b_try_nw"),
+        mov_ri(0, 0),
+        label(".Lm4b_try_nw"),
+        mov_rgs(1, 504),
+        cmp_ri(1, 0),
+        jcc("e", ".Lm4b_try_fok"),
+        cmp_rr(0, 1),
+        jcc("ae", ".Lm4b_try_fok"),
+        mov_rr(0, 1),
+        label(".Lm4b_try_fok"),
+        mov_gsr(504, 0),
+        mov_ri(0, 3),
+        mov_gsr(320, 0),
+        mov_rm(7, 5, -40),
+        mov_ri(6, 0),
+        mov_rr(2, 4),
+        call("rt_call_clo"),
+        mov_mr(5, -40, 0),
+        mov_rm(8, 5, -56),
+        mov_gsr(320, 8),
+        mov_rm(8, 5, -64),
+        mov_gsr(344, 8),
+        mov_rm(8, 5, -72),
+        mov_gsr(352, 8),
+        mov_rm(8, 5, -80),
+        mov_gsr(360, 8),
+        mov_rm(8, 5, -88),
+        mov_gsr(376, 8),
+        mov_rm(8, 5, -96),
+        mov_gsr(384, 8),
+        mov_rm(8, 5, -104),
+        mov_gsr(392, 8),
+        mov_rm(8, 5, -112),
+        mov_gsr(208, 8),
+        mov_rm(8, 5, -120),
+        mov_gsr(224, 8),
+        mov_rm(8, 5, -128),
+        mov_gsr(504, 8),
+        mov_rm(8, 5, -144),
+        mov_gsr(496, 8),
+        mov_rm(8, 5, -152),
+        mov_gsr(63400, 8),
+        mov_rm(8, 5, -160),
+        mov_gsr(65528, 8),
+        mov_rm(8, 5, -168),
+        mov_gsr(69696, 8),
+        mov_rm(8, 5, -176),
+        mov_gsr(63408, 8),
+        mov_rm(8, 5, -184),
+        mov_gsr(69656, 8),
+        mov_rm(8, 5, -192),
+        mov_gsr(69664, 8),
+        mov_rm(8, 5, -200),
+        mov_gsr(69672, 8),
+        mov_rm(8, 5, -208),
+        mov_gsr(69680, 8),
+        mov_rm(8, 5, -216),
+        mov_gsr(69688, 8),
+        mov_ri(8, 0),
+        mov_gsr(200, 8),
+        lea_rip(7, "m4b_str_ok_raw"),
+        mov_ri(6, 2),
+        call("rt_intern_buf"),
+        mov_mr(5, -48, 0),
+        jmp(".Lm4b_try_mkvec"),
+        label("rt_try_catch"),
+        mov_rm(3, 5, -16),
+        mov_rm(14, 5, -24),
+        mov_rm(15, 5, -32),
+        mov_mr(5, -40, 0),
+        mov_rm(8, 5, -56),
+        mov_gsr(320, 8),
+        mov_rm(8, 5, -64),
+        mov_gsr(344, 8),
+        mov_rm(8, 5, -72),
+        mov_gsr(352, 8),
+        mov_rm(8, 5, -80),
+        mov_gsr(360, 8),
+        mov_rm(8, 5, -88),
+        mov_gsr(376, 8),
+        mov_rm(8, 5, -96),
+        mov_gsr(384, 8),
+        mov_rm(8, 5, -104),
+        mov_gsr(392, 8),
+        mov_rm(8, 5, -112),
+        mov_gsr(208, 8),
+        mov_rm(8, 5, -120),
+        mov_gsr(224, 8),
+        mov_rm(8, 5, -128),
+        mov_gsr(504, 8),
+        mov_rm(8, 5, -144),
+        mov_gsr(496, 8),
+        mov_rm(8, 5, -152),
+        mov_gsr(63400, 8),
+        mov_rm(8, 5, -160),
+        mov_gsr(65528, 8),
+        mov_rm(8, 5, -168),
+        mov_gsr(69696, 8),
+        mov_rm(8, 5, -176),
+        mov_gsr(63408, 8),
+        mov_rm(8, 5, -184),
+        mov_gsr(69656, 8),
+        mov_rm(8, 5, -192),
+        mov_gsr(69664, 8),
+        mov_rm(8, 5, -200),
+        mov_gsr(69672, 8),
+        mov_rm(8, 5, -208),
+        mov_gsr(69680, 8),
+        mov_rm(8, 5, -216),
+        mov_gsr(69688, 8),
+        mov_ri(8, 0),
+        mov_gsr(200, 8),
+        mov_rgs(0, 65496),
+        mov_rm(1, 5, -136),
+        cmp_rr(0, 1),
+        jcc("be", ".Lm4b_try_noar"),
+        mov_rr(7, 5),
+        mov_ri(6, 0),
+        call("rt_arena_unwind_to"),
+        label(".Lm4b_try_noar"),
+        lea_rip(7, "m4b_str_err_raw"),
+        mov_ri(6, 3),
+        call("rt_intern_buf"),
+        mov_mr(5, -48, 0),
+        label(".Lm4b_try_mkvec"),
+        mov_ri(7, 2),
+        lea_rm(6, 5, -48),
+        call("rt_b_vec"),
+        mov_rm(3, 5, -16),
+        mov_rm(14, 5, -24),
+        mov_rm(15, 5, -32),
+        mov_rr(4, 5),
+        pop(5),
+        ret(),
+        label(".Lm4b_try_notfn"),
+        lea_rip(7, "m4b_msg_bad_try"),
+        add_ri(7, 2),
+        jmp("rt_fatal_str"),
+        label(".Lm4b_try_nested"),
+        lea_rip(7, "m4b_msg_sb_try"),
+        add_ri(7, 2),
+        jmp("rt_fatal_str")
+    )
 }
 
 /// Emit M4b concurrency and sandbox trampolines: `rt_clone_thread` (Linux `clone`), `rt_sb_longjmp`, and `rt_jit_invoke_tramp`.
 pub fn xa_air_m4b_tramp_par_sb_ir(acc: Val) -> Val {
-    xa_asm(acc, label("rt_clone_thread"), and_ri(2, -16), sub_ri(2, 32), mov_mr(2, 0, 7), mov_mr(2, 8, 6), mov_mr(2, 16, 1), mov_ri(0, 0), mov_mr(2, 24, 0), mov_ri(7, 331520), mov_rr(6, 2), mov_ri(2, 0), mov_ri(10, 0), mov_ri(8, 0), mov_ri(0, 56), syscall(), cmp_ri(0, 0), jcc("ne", ".Lm4b_ct_parent"), mov_rm(14, 4, 0), mov_rm(15, 4, 8), mov_rm(3, 4, 16), add_ri(4, 32), mov_ri(7, 4097), mov_rr(6, 3), mov_ri(0, 158), syscall(), cmp_ri(0, 0), jcc("l", ".Lm4b_ct_fail"), mov_gsr(0, 3), mov_ri(5, 0), mov_rgs(12, 16), mov_rgs(13, 24), mov_rgs(0, 504), cmp_ri(0, 0), jcc("ne", ".Lm4b_ct_slok"), mov_rr(0, 4), sub_ri(0, 262144), mov_gsr(504, 0), label(".Lm4b_ct_slok"), mov_rr(0, 14), mov_rr(7, 15), mov_ri(3, 7), mov_ri(14, 7), mov_ri(15, 7), call_r(0), xor_rr(7, 7), mov_ri(0, 60), syscall(), label(".Lm4b_ct_fail"), mov_ri(7, 1), mov_ri(0, 60), syscall(), label(".Lm4b_ct_parent"), ret(), label("rt_sb_longjmp"), mov_rr(0, 7), mov_rgs(5, 344), mov_rgs(4, 352), mov_rgs(3, 376), mov_rgs(14, 384), mov_rgs(15, 392), mov_rgs(11, 360), jmp_r(11), label("rt_jit_invoke_tramp"), mov_rgs(10, 512), mov_ri(0, 0), mov_gsr(200, 0), cmp_ri(1, 0), jcc("ne", ".Lm4b_jit_sb"), mov_rr(11, 7), jmp(".Lm4b_cclo_unpack"), label(".Lm4b_jit_sb"), mov_rgs(0, 504), cmp_rr(4, 0), jcc("be", "rt_sb_stack_err"), push(5), mov_rr(5, 4), push_i(5), push(3), push(14), push(15), push_i(7), push_i(7), sub_ri(4, 192), mov_mr(5, -56, 7), mov_mr(5, -64, 6), mov_mr(5, -72, 2), mov_mr(5, -80, 1), mov_mr(5, -88, 8), mov_mr(5, -96, 9), mov_mr(5, -104, 10), mov_rgs(11, 320), mov_mr(5, -112, 11), mov_rgs(11, 344), mov_mr(5, -120, 11), mov_rgs(11, 352), mov_mr(5, -128, 11), mov_rgs(11, 360), mov_mr(5, -136, 11), mov_rgs(11, 376), mov_mr(5, -144, 11), mov_rgs(11, 384), mov_mr(5, -152, 11), mov_rgs(11, 392), mov_mr(5, -160, 11), mov_rgs(11, 208), mov_mr(5, -168, 11), mov_rgs(11, 224), mov_mr(5, -176, 11), mov_rgs(11, 496), mov_mr(5, -184, 11), mov_rgs(11, 504), mov_mr(5, -192, 11), mov_rgs(11, 65496), mov_mr(5, -200, 11), mov_rgs(11, 408), mov_mr(5, -208, 11), mov_rgs(11, 416), mov_mr(5, -216, 11), mov_rgs(11, 424), mov_mr(5, -224, 11), mov_rgs(11, 368), mov_mr(5, -232, 11), call("rt_catch_barrier"), mov_gsr(344, 5), mov_gsr(352, 4), lea_rip(0, "rt_sb_catch"), mov_gsr(360, 0), mov_gsr(376, 3), mov_gsr(384, 14), mov_gsr(392, 15), mov_rm(0, 5, -88), mov_gsr(328, 0), mov_rm(0, 5, -96), mov_gsr(336, 0), mov_rm(0, 5, -104), mov_gsr(496, 0), mov_rm(0, 5, -80), mov_gsr(320, 0), cmp_ri(0, 2), jcc("ne", ".Lm4b_jit_stk"), mov_gsr(408, 12), mov_gsr(368, 13), mov_ri(0, 0), mov_gsr(416, 0), mov_gsr(424, 0), mov_rr(0, 12), mov_rm(1, 5, -96), add_rr(0, 1), jcc("b", ".Lm4b_jit_stk"), cmp_rr(0, 13), jcc("ae", ".Lm4b_jit_stk"), mov_rr(13, 0), label(".Lm4b_jit_stk"), mov_rgs(0, 65472), cmp_ri(0, 0), jcc("e", ".Lm4b_jit_hstk"), mov_gsr(504, 0), add_ri(0, 16646128), mov_rr(4, 0), jmp(".Lm4b_jit_invoke"), label(".Lm4b_jit_hstk"), mov_rr(0, 4), mov_ri(1, 1048576), cmp_rr(0, 1), jcc("ae", ".Lm4b_jit_sub"), mov_ri(0, 0), jmp(".Lm4b_jit_max"), label(".Lm4b_jit_sub"), sub_rr(0, 1), label(".Lm4b_jit_max"), mov_rgs(1, 504), cmp_rr(1, 0), jcc("ae", ".Lm4b_jit_invoke"), mov_gsr(504, 0), label(".Lm4b_jit_invoke"), mov_rm(11, 5, -56), mov_rm(6, 5, -64), mov_rm(2, 5, -72), call(".Lm4b_cclo_unpack"), mov_rgs(4, 352), mov_mr(5, -40, 0), mov_rm(0, 5, -80), cmp_ri(0, 2), jcc("ne", ".Lm4b_jit_rst"), mov_rgs(0, 368), cmp_ri(0, 0), jcc("e", ".Lm4b_jit_rst"), mov_rr(13, 0), label(".Lm4b_jit_rst"), mov_rm(8, 5, -112), mov_gsr(320, 8), mov_rm(8, 5, -120), mov_gsr(344, 8), mov_rm(8, 5, -128), mov_gsr(352, 8), mov_rm(8, 5, -136), mov_gsr(360, 8), mov_rm(8, 5, -144), mov_gsr(376, 8), mov_rm(8, 5, -152), mov_gsr(384, 8), mov_rm(8, 5, -160), mov_gsr(392, 8), mov_rm(8, 5, -168), mov_gsr(208, 8), mov_rm(8, 5, -176), mov_gsr(224, 8), mov_rm(8, 5, -184), mov_gsr(496, 8), mov_rm(8, 5, -192), mov_gsr(504, 8), mov_rm(8, 5, -232), mov_gsr(368, 8), mov_ri(8, 0), mov_gsr(200, 8), mov_rgs(0, 65496), mov_rm(1, 5, -200), cmp_rr(0, 1), jcc("be", ".Lm4b_jit_noar"), mov_rm(7, 5, -200), mov_ri(6, 0), call("rt_arena_unwind_to_depth"), label(".Lm4b_jit_noar"), lea_rip(7, "m4b_str_ok_raw"), mov_ri(6, 2), call("rt_intern_buf"), mov_mr(5, -48, 0), jmp(".Lm4b_jit_mkvec"), label("rt_sb_catch"), mov_mr(5, -40, 0), mov_rm(0, 5, -80), cmp_ri(0, 2), jcc("ne", ".Lm4b_jcat_rst"), mov_rgs(0, 368), cmp_ri(0, 0), jcc("e", ".Lm4b_jcat_rst"), mov_rr(13, 0), label(".Lm4b_jcat_rst"), mov_rm(8, 5, -112), mov_gsr(320, 8), mov_rm(8, 5, -120), mov_gsr(344, 8), mov_rm(8, 5, -128), mov_gsr(352, 8), mov_rm(8, 5, -136), mov_gsr(360, 8), mov_rm(8, 5, -144), mov_gsr(376, 8), mov_rm(8, 5, -152), mov_gsr(384, 8), mov_rm(8, 5, -160), mov_gsr(392, 8), mov_rm(8, 5, -168), mov_gsr(208, 8), mov_rm(8, 5, -176), mov_gsr(224, 8), mov_rm(8, 5, -184), mov_gsr(496, 8), mov_rm(8, 5, -192), mov_gsr(504, 8), mov_rm(8, 5, -232), mov_gsr(368, 8), mov_ri(8, 0), mov_gsr(200, 8), mov_rgs(0, 65496), mov_rm(1, 5, -200), cmp_rr(0, 1), jcc("be", ".Lm4b_jcat_noar"), mov_rm(7, 5, -200), mov_ri(6, 0), call("rt_arena_unwind_to_depth"), label(".Lm4b_jcat_noar"), lea_rip(7, "m4b_str_err_raw"), mov_ri(6, 3), call("rt_intern_buf"), mov_mr(5, -48, 0), label(".Lm4b_jit_mkvec"), mov_ri(7, 2), lea_rm(6, 5, -48), call("rt_b_vec"), mov_rm(3, 5, -16), mov_rm(14, 5, -24), mov_rm(15, 5, -32), mov_rr(4, 5), pop(5), ret())
+    xa_asm(
+        acc,
+        label("rt_clone_thread"),
+        and_ri(2, -16),
+        sub_ri(2, 32),
+        mov_mr(2, 0, 7),
+        mov_mr(2, 8, 6),
+        mov_mr(2, 16, 1),
+        mov_ri(0, 0),
+        mov_mr(2, 24, 0),
+        mov_ri(7, 331520),
+        mov_rr(6, 2),
+        mov_ri(2, 0),
+        mov_ri(10, 0),
+        mov_ri(8, 0),
+        mov_ri(0, 56),
+        syscall(),
+        cmp_ri(0, 0),
+        jcc("ne", ".Lm4b_ct_parent"),
+        mov_rm(14, 4, 0),
+        mov_rm(15, 4, 8),
+        mov_rm(3, 4, 16),
+        add_ri(4, 32),
+        mov_ri(7, 4097),
+        mov_rr(6, 3),
+        mov_ri(0, 158),
+        syscall(),
+        cmp_ri(0, 0),
+        jcc("l", ".Lm4b_ct_fail"),
+        mov_gsr(0, 3),
+        mov_ri(5, 0),
+        mov_rgs(12, 16),
+        mov_rgs(13, 24),
+        mov_rgs(0, 504),
+        cmp_ri(0, 0),
+        jcc("ne", ".Lm4b_ct_slok"),
+        mov_rr(0, 4),
+        sub_ri(0, 262144),
+        mov_gsr(504, 0),
+        label(".Lm4b_ct_slok"),
+        mov_rr(0, 14),
+        mov_rr(7, 15),
+        mov_ri(3, 7),
+        mov_ri(14, 7),
+        mov_ri(15, 7),
+        call_r(0),
+        xor_rr(7, 7),
+        mov_ri(0, 60),
+        syscall(),
+        label(".Lm4b_ct_fail"),
+        mov_ri(7, 1),
+        mov_ri(0, 60),
+        syscall(),
+        label(".Lm4b_ct_parent"),
+        ret(),
+        label("rt_sb_longjmp"),
+        mov_rr(0, 7),
+        mov_rgs(5, 344),
+        mov_rgs(4, 352),
+        mov_rgs(3, 376),
+        mov_rgs(14, 384),
+        mov_rgs(15, 392),
+        mov_rgs(11, 360),
+        jmp_r(11),
+        label("rt_jit_invoke_tramp"),
+        mov_rgs(10, 512),
+        mov_ri(0, 0),
+        mov_gsr(200, 0),
+        cmp_ri(1, 0),
+        jcc("ne", ".Lm4b_jit_sb"),
+        mov_rr(11, 7),
+        jmp(".Lm4b_cclo_unpack"),
+        label(".Lm4b_jit_sb"),
+        mov_rgs(0, 504),
+        cmp_rr(4, 0),
+        jcc("be", "rt_sb_stack_err"),
+        push(5),
+        mov_rr(5, 4),
+        push_i(5),
+        push(3),
+        push(14),
+        push(15),
+        push_i(7),
+        push_i(7),
+        sub_ri(4, 192),
+        mov_mr(5, -56, 7),
+        mov_mr(5, -64, 6),
+        mov_mr(5, -72, 2),
+        mov_mr(5, -80, 1),
+        mov_mr(5, -88, 8),
+        mov_mr(5, -96, 9),
+        mov_mr(5, -104, 10),
+        mov_rgs(11, 320),
+        mov_mr(5, -112, 11),
+        mov_rgs(11, 344),
+        mov_mr(5, -120, 11),
+        mov_rgs(11, 352),
+        mov_mr(5, -128, 11),
+        mov_rgs(11, 360),
+        mov_mr(5, -136, 11),
+        mov_rgs(11, 376),
+        mov_mr(5, -144, 11),
+        mov_rgs(11, 384),
+        mov_mr(5, -152, 11),
+        mov_rgs(11, 392),
+        mov_mr(5, -160, 11),
+        mov_rgs(11, 208),
+        mov_mr(5, -168, 11),
+        mov_rgs(11, 224),
+        mov_mr(5, -176, 11),
+        mov_rgs(11, 496),
+        mov_mr(5, -184, 11),
+        mov_rgs(11, 504),
+        mov_mr(5, -192, 11),
+        mov_rgs(11, 65496),
+        mov_mr(5, -200, 11),
+        mov_rgs(11, 408),
+        mov_mr(5, -208, 11),
+        mov_rgs(11, 416),
+        mov_mr(5, -216, 11),
+        mov_rgs(11, 424),
+        mov_mr(5, -224, 11),
+        mov_rgs(11, 368),
+        mov_mr(5, -232, 11),
+        call("rt_catch_barrier"),
+        mov_gsr(344, 5),
+        mov_gsr(352, 4),
+        lea_rip(0, "rt_sb_catch"),
+        mov_gsr(360, 0),
+        mov_gsr(376, 3),
+        mov_gsr(384, 14),
+        mov_gsr(392, 15),
+        mov_rm(0, 5, -88),
+        mov_gsr(328, 0),
+        mov_rm(0, 5, -96),
+        mov_gsr(336, 0),
+        mov_rm(0, 5, -104),
+        mov_gsr(496, 0),
+        mov_rm(0, 5, -80),
+        mov_gsr(320, 0),
+        cmp_ri(0, 2),
+        jcc("ne", ".Lm4b_jit_stk"),
+        mov_gsr(408, 12),
+        mov_gsr(368, 13),
+        mov_ri(0, 0),
+        mov_gsr(416, 0),
+        mov_gsr(424, 0),
+        mov_rr(0, 12),
+        mov_rm(1, 5, -96),
+        add_rr(0, 1),
+        jcc("b", ".Lm4b_jit_stk"),
+        cmp_rr(0, 13),
+        jcc("ae", ".Lm4b_jit_stk"),
+        mov_rr(13, 0),
+        label(".Lm4b_jit_stk"),
+        mov_rgs(0, 65472),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_jit_hstk"),
+        mov_gsr(504, 0),
+        add_ri(0, 16646128),
+        mov_rr(4, 0),
+        jmp(".Lm4b_jit_invoke"),
+        label(".Lm4b_jit_hstk"),
+        mov_rr(0, 4),
+        mov_ri(1, 1048576),
+        cmp_rr(0, 1),
+        jcc("ae", ".Lm4b_jit_sub"),
+        mov_ri(0, 0),
+        jmp(".Lm4b_jit_max"),
+        label(".Lm4b_jit_sub"),
+        sub_rr(0, 1),
+        label(".Lm4b_jit_max"),
+        mov_rgs(1, 504),
+        cmp_rr(1, 0),
+        jcc("ae", ".Lm4b_jit_invoke"),
+        mov_gsr(504, 0),
+        label(".Lm4b_jit_invoke"),
+        mov_rm(11, 5, -56),
+        mov_rm(6, 5, -64),
+        mov_rm(2, 5, -72),
+        call(".Lm4b_cclo_unpack"),
+        mov_rgs(4, 352),
+        mov_mr(5, -40, 0),
+        mov_rm(0, 5, -80),
+        cmp_ri(0, 2),
+        jcc("ne", ".Lm4b_jit_rst"),
+        mov_rgs(0, 368),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_jit_rst"),
+        mov_rr(13, 0),
+        label(".Lm4b_jit_rst"),
+        mov_rm(8, 5, -112),
+        mov_gsr(320, 8),
+        mov_rm(8, 5, -120),
+        mov_gsr(344, 8),
+        mov_rm(8, 5, -128),
+        mov_gsr(352, 8),
+        mov_rm(8, 5, -136),
+        mov_gsr(360, 8),
+        mov_rm(8, 5, -144),
+        mov_gsr(376, 8),
+        mov_rm(8, 5, -152),
+        mov_gsr(384, 8),
+        mov_rm(8, 5, -160),
+        mov_gsr(392, 8),
+        mov_rm(8, 5, -168),
+        mov_gsr(208, 8),
+        mov_rm(8, 5, -176),
+        mov_gsr(224, 8),
+        mov_rm(8, 5, -184),
+        mov_gsr(496, 8),
+        mov_rm(8, 5, -192),
+        mov_gsr(504, 8),
+        mov_rm(8, 5, -232),
+        mov_gsr(368, 8),
+        mov_ri(8, 0),
+        mov_gsr(200, 8),
+        mov_rgs(0, 65496),
+        mov_rm(1, 5, -200),
+        cmp_rr(0, 1),
+        jcc("be", ".Lm4b_jit_noar"),
+        mov_rm(7, 5, -200),
+        mov_ri(6, 0),
+        call("rt_arena_unwind_to_depth"),
+        label(".Lm4b_jit_noar"),
+        lea_rip(7, "m4b_str_ok_raw"),
+        mov_ri(6, 2),
+        call("rt_intern_buf"),
+        mov_mr(5, -48, 0),
+        jmp(".Lm4b_jit_mkvec"),
+        label("rt_sb_catch"),
+        mov_mr(5, -40, 0),
+        mov_rm(0, 5, -80),
+        cmp_ri(0, 2),
+        jcc("ne", ".Lm4b_jcat_rst"),
+        mov_rgs(0, 368),
+        cmp_ri(0, 0),
+        jcc("e", ".Lm4b_jcat_rst"),
+        mov_rr(13, 0),
+        label(".Lm4b_jcat_rst"),
+        mov_rm(8, 5, -112),
+        mov_gsr(320, 8),
+        mov_rm(8, 5, -120),
+        mov_gsr(344, 8),
+        mov_rm(8, 5, -128),
+        mov_gsr(352, 8),
+        mov_rm(8, 5, -136),
+        mov_gsr(360, 8),
+        mov_rm(8, 5, -144),
+        mov_gsr(376, 8),
+        mov_rm(8, 5, -152),
+        mov_gsr(384, 8),
+        mov_rm(8, 5, -160),
+        mov_gsr(392, 8),
+        mov_rm(8, 5, -168),
+        mov_gsr(208, 8),
+        mov_rm(8, 5, -176),
+        mov_gsr(224, 8),
+        mov_rm(8, 5, -184),
+        mov_gsr(496, 8),
+        mov_rm(8, 5, -192),
+        mov_gsr(504, 8),
+        mov_rm(8, 5, -232),
+        mov_gsr(368, 8),
+        mov_ri(8, 0),
+        mov_gsr(200, 8),
+        mov_rgs(0, 65496),
+        mov_rm(1, 5, -200),
+        cmp_rr(0, 1),
+        jcc("be", ".Lm4b_jcat_noar"),
+        mov_rm(7, 5, -200),
+        mov_ri(6, 0),
+        call("rt_arena_unwind_to_depth"),
+        label(".Lm4b_jcat_noar"),
+        lea_rip(7, "m4b_str_err_raw"),
+        mov_ri(6, 3),
+        call("rt_intern_buf"),
+        mov_mr(5, -48, 0),
+        label(".Lm4b_jit_mkvec"),
+        mov_ri(7, 2),
+        lea_rm(6, 5, -48),
+        call("rt_b_vec"),
+        mov_rm(3, 5, -16),
+        mov_rm(14, 5, -24),
+        mov_rm(15, 5, -32),
+        mov_rr(4, 5),
+        pop(5),
+        ret()
+    )
 }
 
 /// Emit M4b x86-64 SHA-NI multi-block SHA-256 compressor trampoline `rt_sha256_blocks_shani(rdi=st_u32x8, rsi=blk, rdx=nblocks)`.
 /// Frameless leaf: preserves all callee-saved registers and clobbers only rsi, rdx, r8, xmm0..xmm10.
 pub fn xa_air_m4b_tramp_shani_ir(acc: Val) -> Val {
-    xa_asm(acc, label("rt_sha256_blocks_shani"), cmp_ri(2, 0), jcc("le", ".Lm4b_shani_ret"), movdqu_xm(4, 7, 0), movdqu_xm(5, 7, 16), pshufd_xxi(4, 4, 27), pshufd_xxi(5, 5, 27), movdqa_xx(1, 5), punpckhqdq_xx(1, 4), movdqa_xx(2, 5), punpcklqdq_xx(2, 4), lea_rip(8, "m4b_shani_shuf"), movdqu_xm(8, 8, 0), lea_rip(8, "m4b_shani_k32"), label(".Lm4b_shani_blk_lp"), xa_rt_act_emit_shani_64rounds_onto, add_ri(6, 64), sub_ri(2, 1), jcc("ne", ".Lm4b_shani_blk_lp"), movdqa_xx(4, 2), punpckhqdq_xx(4, 1), movdqa_xx(5, 2), punpcklqdq_xx(5, 1), pshufd_xxi(4, 4, 27), pshufd_xxi(5, 5, 27), movdqu_mx(7, 0, 4), movdqu_mx(7, 16, 5), label(".Lm4b_shani_ret"), ret())
+    xa_asm(
+        acc,
+        label("rt_sha256_blocks_shani"),
+        cmp_ri(2, 0),
+        jcc("le", ".Lm4b_shani_ret"),
+        movdqu_xm(4, 7, 0),
+        movdqu_xm(5, 7, 16),
+        pshufd_xxi(4, 4, 27),
+        pshufd_xxi(5, 5, 27),
+        movdqa_xx(1, 5),
+        punpckhqdq_xx(1, 4),
+        movdqa_xx(2, 5),
+        punpcklqdq_xx(2, 4),
+        lea_rip(8, "m4b_shani_shuf"),
+        movdqu_xm(8, 8, 0),
+        lea_rip(8, "m4b_shani_k32"),
+        label(".Lm4b_shani_blk_lp"),
+        xa_rt_act_emit_shani_64rounds_onto,
+        add_ri(6, 64),
+        sub_ri(2, 1),
+        jcc("ne", ".Lm4b_shani_blk_lp"),
+        movdqa_xx(4, 2),
+        punpckhqdq_xx(4, 1),
+        movdqa_xx(5, 2),
+        punpcklqdq_xx(5, 1),
+        pshufd_xxi(4, 4, 27),
+        pshufd_xxi(5, 5, 27),
+        movdqu_mx(7, 0, 4),
+        movdqu_mx(7, 16, 5),
+        label(".Lm4b_shani_ret"),
+        ret()
+    )
 }
 
 /// Concatenate all seven M4b x86-64 assembly trampoline blocks into a single forward IR list.
 pub fn xa_air_m4b_trampoline_ir() -> Val {
-    reverse({
-    let __th_1 = None;
-    let __th_2 = xa_air_m4b_tramp_start_ir(__th_1);
-    let __th_3 = xa_air_m4b_tramp_cli_helpers_ir(__th_2);
-    let __th_4 = xa_air_m4b_tramp_cli_call_ir(__th_3);
-    let __th_5 = xa_air_m4b_tramp_clo_ir(__th_4);
-    let __th_6 = xa_air_m4b_tramp_try_unwind_ir(__th_5);
-    let __th_7 = xa_air_m4b_tramp_par_sb_ir(__th_6);
-    xa_air_m4b_tramp_shani_ir(__th_7)
-})
+    reverse(
+        {
+            let __th_1 = None;
+            let __th_2 = xa_air_m4b_tramp_start_ir(__th_1);
+            let __th_3 = xa_air_m4b_tramp_cli_helpers_ir(__th_2);
+            let __th_4 = xa_air_m4b_tramp_cli_call_ir(__th_3);
+            let __th_5 = xa_air_m4b_tramp_clo_ir(__th_4);
+            let __th_6 = xa_air_m4b_tramp_try_unwind_ir(__th_5);
+            let __th_7 = xa_air_m4b_tramp_par_sb_ir(__th_6);
+            xa_air_m4b_tramp_shani_ir(__th_7)
+        }
+    )
 }
 
 /// Compile `xa_init_program` for M4b ELF binaries, honoring `rt_opt_sbworker` skip and 16-byte stack alignment.
@@ -13397,7 +17971,11 @@ pub fn xa_air_m4b_compile_init_program(cmod: Val, top_fn: Val, sst: Val) -> Val 
         let sst1 = xa_stream_add_ir(xa_peephole_for_mod(reverse(pbuf3), smod2), 4194304, sst);
         let sst2 = xa_init_stream_par_quotes(wquos, totw, 0, xa_cmod_o2_p(smod2), smod2, 4194304, sst1);
         let fbuf = xa_asm(None, call("rt_freeze_const_globals"));
-        let topcode = (if xa_cmod_xcmtops(smod2).is_none() { None } else { xa_asm(None, call(concat("xfn_", top_fn))) });
+        let topcode = if xa_cmod_xcmtops(smod2).is_none() {
+            None
+        } else {
+            xa_asm(None, call(concat("xfn_", top_fn)))
+        };
         let tpr = xa_emit_init_topcode(topcode, true, smod2, fbuf);
         let smod2b = tail(tpr);
         let tbuf = xa_rt_epi_onto(head(tpr));
@@ -13419,7 +17997,11 @@ pub fn xa_air_m4b_compile_init_program(cmod: Val, top_fn: Val, sst: Val) -> Val 
         let buf_4 = xa_init_bigs_buf(reverse(xa_cmod_xcmbigord(smod2)), objpfx, buf_3);
         let buf_5 = xa_rev_prepend(quocode, buf_4);
         let buf_6 = xa_asm(buf_5, call("rt_freeze_const_globals"));
-        let topcode = (if xa_cmod_xcmtops(smod2).is_none() { None } else { xa_asm(None, call(concat("xfn_", top_fn))) });
+        let topcode = if xa_cmod_xcmtops(smod2).is_none() {
+            None
+        } else {
+            xa_asm(None, call(concat("xfn_", top_fn)))
+        };
         let tpr = xa_emit_init_topcode(topcode, true, smod2, buf_6);
         let smod2b = tail(tpr);
         let buf_7 = xa_rt_epi_onto(head(tpr));
@@ -13465,10 +18047,64 @@ pub fn xa_air_m4b_merge_bclos(a: Val, b: Val) -> Val {
 
 /// Build the set of runtime functions directly called by M4b trampolines, quote/bignum init, and builtin closures for RT tree-shaking.
 pub fn xa_air_m4b_extra_roots_opts(cmod: Val, bclo_refs: Val, bclo_tbl: Val, uses_jit_p: Val) -> Val {
-    let r0a = vec!["rt_gc_run", "rt_intern_buf", "rt_err_notfn", "rt_err_arity", "rt_err_arity_clo", "rt_err_type", "rt_err_i64_val", "rt_err_catch_depth", "rt_fatal_str", "rt_b_vec", "rt_arena_unwind_to", "rt_arena_unwind_to_depth", "rt_sigaction_ign_pipe", "rt_init_main_stk", "rt_w1s_init_heap", "rt_freeze_const_globals", "rt_find_export", "rt_b_format_sexp", "rt_write_cstr", "rt_write_all", "rt_b_string_to_number", "rt_b_number_to_string", "rt_w1s_str_from_cstr", "rt_b_cons", "rt_b_reverse", "rt_b_parse_lisp", "rt_cli_args_list", "rt_b_car", "rt_apply_list", "rt_cstr_to_num", "rt_w2s_cstr_len", "rt_prim_oob", "rt_sb_stack_err", "rt_alloc", "rt_alloc_slow", "rt_rem_slot", "rt_cli_file_arg", "rt_cli_aln_file_arg", "rt_cli_aln_manifest", "rt_cli_env_telemetry", "rt_cli_validate_flags", "rt_cli_run_repl", "rt_cli_run_comp_daemon", "rt_cli_emit_result", "rt_print_profile"];
-    let r0 = (if al_truthy(uses_jit_p) { cons("rt_sandbox_worker_main", cons("rt_w2s_jit_cli_exec", cons("rt_w2s_jit_cli_cleanup", r0a))) } else { r0a });
+    let r0a = vec![
+        "rt_gc_run",
+        "rt_intern_buf",
+        "rt_err_notfn",
+        "rt_err_arity",
+        "rt_err_arity_clo",
+        "rt_err_type",
+        "rt_err_i64_val",
+        "rt_err_catch_depth",
+        "rt_fatal_str",
+        "rt_b_vec",
+        "rt_arena_unwind_to",
+        "rt_arena_unwind_to_depth",
+        "rt_sigaction_ign_pipe",
+        "rt_init_main_stk",
+        "rt_w1s_init_heap",
+        "rt_freeze_const_globals",
+        "rt_find_export",
+        "rt_b_format_sexp",
+        "rt_write_cstr",
+        "rt_write_all",
+        "rt_b_string_to_number",
+        "rt_b_number_to_string",
+        "rt_w1s_str_from_cstr",
+        "rt_b_cons",
+        "rt_b_reverse",
+        "rt_b_parse_lisp",
+        "rt_cli_args_list",
+        "rt_b_car",
+        "rt_apply_list",
+        "rt_cstr_to_num",
+        "rt_w2s_cstr_len",
+        "rt_prim_oob",
+        "rt_sb_stack_err",
+        "rt_alloc",
+        "rt_alloc_slow",
+        "rt_rem_slot",
+        "rt_cli_file_arg",
+        "rt_cli_aln_file_arg",
+        "rt_cli_aln_manifest",
+        "rt_cli_env_telemetry",
+        "rt_cli_validate_flags",
+        "rt_cli_run_repl",
+        "rt_cli_run_comp_daemon",
+        "rt_cli_emit_result",
+        "rt_print_profile"
+    ];
+    let r0 = if al_truthy(uses_jit_p) {
+        cons("rt_sandbox_worker_main", cons("rt_w2s_jit_cli_exec", cons("rt_w2s_jit_cli_cleanup", r0a)))
+    } else {
+        r0a
+    };
     let r1 = (if xa_cmod_xcmbigord(cmod).is_none() { r0 } else { cons("rt_cstr_to_num", r0) });
-    let r2 = (if xa_cmod_xcmquos(cmod).is_none() { r1 } else { cons("rt_b_cons", cons("rt_b_map_from_pairs", cons("rt_b_f64", cons("rt_cstr_to_num", r1)))) });
+    let r2 = if xa_cmod_xcmquos(cmod).is_none() {
+        r1
+    } else {
+        cons("rt_b_cons", cons("rt_b_map_from_pairs", cons("rt_b_f64", cons("rt_cstr_to_num", r1))))
+    };
     xa_air_m4b_bclo_target_fns(bclo_refs, bclo_tbl, r2)
 }
 
@@ -13481,9 +18117,21 @@ pub fn xa_air_m4b_extra_roots(cmod: Val, bclo_refs: Val, bclo_tbl: Val) -> Val {
 /// `rt-names` is the name -> t membership map of the kept runtime routines.
 pub fn xa_air_m4b_nonjit_stubs_ir(rt_names: Val) -> Val {
     let a0 = None;
-    let a1 = (if (xa_sb_has_p("rt_sandbox_worker_main", rt_names)).is_none() { xa_asm(a0, label("rt_sandbox_worker_main"), mov_ri(7, 1), mov_ri(0, 231), syscall()) } else { a0 });
-    let a2 = (if (xa_sb_has_p("rt_w2s_jit_cli_exec", rt_names)).is_none() { xa_asm(a1, label("rt_w2s_jit_cli_exec"), mov_ri(7, 1), mov_ri(0, 231), syscall()) } else { a1 });
-    let a3 = (if (xa_sb_has_p("rt_w2s_jit_cli_cleanup", rt_names)).is_none() { xa_asm(a2, label("rt_w2s_jit_cli_cleanup"), ret()) } else { a2 });
+    let a1 = if (xa_sb_has_p("rt_sandbox_worker_main", rt_names)).is_none() {
+        xa_asm(a0, label("rt_sandbox_worker_main"), mov_ri(7, 1), mov_ri(0, 231), syscall())
+    } else {
+        a0
+    };
+    let a2 = if (xa_sb_has_p("rt_w2s_jit_cli_exec", rt_names)).is_none() {
+        xa_asm(a1, label("rt_w2s_jit_cli_exec"), mov_ri(7, 1), mov_ri(0, 231), syscall())
+    } else {
+        a1
+    };
+    let a3 = if (xa_sb_has_p("rt_w2s_jit_cli_cleanup", rt_names)).is_none() {
+        xa_asm(a2, label("rt_w2s_jit_cli_cleanup"), ret())
+    } else {
+        a2
+    };
     reverse(a3)
 }
 
@@ -13498,7 +18146,30 @@ pub fn xa_air_m4b_jit_err_i64_stubs(i: Val, acc: Val) -> Val {
 
 /// Emit legacy-JIT runtime compatibility bridges (`rt_bytes_notstr`, `rt_cons_slow`, `rt_f64_xmm0_to_int`, `rt_err_i64_r*`) for M4b.
 pub fn xa_air_m4b_jit_compat_ir() -> Val {
-    reverse(xa_air_m4b_jit_err_i64_stubs(0, xa_asm(None, label("rt_bytes_notstr"), jmp("rt_err_not_str"), label("rt_f64_xmm0_to_int"), movq_rx(1, 0), shr_ri(1, 52), and_ri(1, 2047), cmp_ri(1, 2047), jcc("e", "rt_err_type"), cvttsd2si_rx(7, 0), mov_ri(1, 1), shl_ri(1, 63), cmp_rr(7, 1), jcc("ne", "rt_i64_to_val"), movq_rx(1, 0), mov_ri(2, 50144), shl_ri(2, 48), cmp_rr(1, 2), jcc("ne", "rt_err_type"), jmp("rt_i64_to_val"))))
+    reverse(
+        xa_air_m4b_jit_err_i64_stubs(0, xa_asm(
+            None,
+            label("rt_bytes_notstr"),
+            jmp("rt_err_not_str"),
+            label("rt_f64_xmm0_to_int"),
+            movq_rx(1, 0),
+            shr_ri(1, 52),
+            and_ri(1, 2047),
+            cmp_ri(1, 2047),
+            jcc("e", "rt_err_type"),
+            cvttsd2si_rx(7, 0),
+            mov_ri(1, 1),
+            shl_ri(1, 63),
+            cmp_rr(7, 1),
+            jcc("ne", "rt_i64_to_val"),
+            movq_rx(1, 0),
+            mov_ri(2, 50144),
+            shl_ri(2, 48),
+            cmp_rr(1, 2),
+            jcc("ne", "rt_err_type"),
+            jmp("rt_i64_to_val")
+        ))
+    )
 }
 
 pub fn xa_air_m4b_dedup_refs_loop(xs: Val, seen: Val, acc: Val) -> Val {
@@ -13527,11 +18198,26 @@ pub fn xa_air_m4b_par_fused_chunk_loop(hfuncs: Val, data_kinds: Val, fn_lbl_map:
         let blks = xa_air_fn_blocks(afn3);
         let nb = xa_air_v_nblks(blks);
         let fn_refs = (if al_truthy(jit_p) { None } else { xa_air_rt_shake_scan_blks(blks, 0, nb, None) });
-        let br = (if al_truthy(jit_p) { cons(bclo_seen, bclo_acc) } else { xa_air_rt_collect_blks_bclos(blks, 0, nb, bclo_tbl, bclo_seen, bclo_acc) });
+        let br = if al_truthy(jit_p) {
+            cons(bclo_seen, bclo_acc)
+        } else {
+            xa_air_rt_collect_blks_bclos(blks, 0, nb, bclo_tbl, bclo_seen, bclo_acc)
+        };
         let nb_seen = head(br);
         let nb_acc = tail(br);
-        let jit1 = (if al_truthy(jit_p) { jit_p } else { al_or(xa_air_rt_jit_fn_name_p(xa_air_fn_name(afn3)), || al_or(xa_air_rt_any_jit_ref_p(fn_refs), || xa_air_rt_any_jit_ref_p(nb_acc))) });
-        let rr = (if al_truthy(jit1) { cons(rt_seen, rt_acc) } else { xa_air_m4b_dedup_refs_loop(fn_refs, rt_seen, rt_acc) });
+        let jit1 = if al_truthy(jit_p) {
+            jit_p
+        } else {
+            al_or(
+                xa_air_rt_jit_fn_name_p(xa_air_fn_name(afn3)),
+                || al_or(xa_air_rt_any_jit_ref_p(fn_refs), || xa_air_rt_any_jit_ref_p(nb_acc))
+            )
+        };
+        let rr = if al_truthy(jit1) {
+            cons(rt_seen, rt_acc)
+        } else {
+            xa_air_m4b_dedup_refs_loop(fn_refs, rt_seen, rt_acc)
+        };
         let res = xa_be_x64_compile_fn_with_tgt(afn4, fn_lbl_map, data_map, mod_, None, None, target);
         if al_truthy(xa_air_err_p(res)) {
             panic!("{}", tail(res));
@@ -13550,12 +18236,42 @@ pub fn xa_air_m4b_par_fused_chunk_loop(hfuncs: Val, data_kinds: Val, fn_lbl_map:
 
 /// Whether source-level instrumentation requires preserving M4b calls as written.
 pub fn xa_air_m4b_no_inline_p(cmod: Val, prof: Val) -> Val {
-    (if al_truthy(prof) { prof } else { al_or(xa_cmod_trace_fn(cmod), || xa_cmod_contracts_p(cmod)) })
+    if al_truthy(prof) {
+        prof
+    } else {
+        al_or(xa_cmod_trace_fn(cmod), || xa_cmod_contracts_p(cmod))
+    }
 }
 
 /// Keep just the codegen flags and literal IDs that M4b fused workers consume; the parent retains analysis state.
 pub fn xa_air_m4b_worker_cmod(mod_: Val, prof: Val) -> Val {
-    make_xa_cmod(None, None, xa_cmod_xcmid(mod_), (if al_truthy(prof) { xa_cmod_xcmfuns(mod_) } else { None }), None, None, None, None, None, xa_cmod_xcmsyms(mod_), None, xa_cmod_xcmstrs(mod_), None, xa_cmod_xcmbigs(mod_), None, None, None, None, None, None, None, xa_cmod_xcmprof(mod_), xa_cmod_xcmobjpfx(mod_), xa_cmod_xcmpure(mod_), xa_cmod_o2_p(mod_))
+    make_xa_cmod(
+        None,
+        None,
+        xa_cmod_xcmid(mod_),
+        (if al_truthy(prof) { xa_cmod_xcmfuns(mod_) } else { None }),
+        None,
+        None,
+        None,
+        None,
+        None,
+        xa_cmod_xcmsyms(mod_),
+        None,
+        xa_cmod_xcmstrs(mod_),
+        None,
+        xa_cmod_xcmbigs(mod_),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        xa_cmod_xcmprof(mod_),
+        xa_cmod_xcmobjpfx(mod_),
+        xa_cmod_xcmpure(mod_),
+        xa_cmod_o2_p(mod_)
+    )
 }
 
 /// Fused M4b parallel worker: lowers a slice of defs to AIR, specializes known local closures when inline-p is set,
@@ -13586,8 +18302,32 @@ pub fn xa_air_m4b_par_fused_chunk(task: Val) -> Val {
         let hfuncs1 = (if al_truthy(inline_p) { xa_air_opt_h_known_clo_local(hfuncs) } else { hfuncs });
         let objpfx = xa_cat3("_c", k.to_string(), "_");
         let fn_lbl_map = xa_air_reg_lifted_lams_pfx_loop(hfuncs1, fn_lbl_map0, objpfx, 0);
-        let m0a = xa_cmod_upd(cmodp, _code, None, _cold, None, _id, base_id, _lams, None, _symord, None, _strord, None, _bigord, None, _quos, None, _data, None);
-        let m0 = xa_cmod_upd(m0a, _data, xa_air_emit_lam_clos_loop(hfuncs1, fn_lbl_map, top_fn, fn_lbl_map0, xa_cmod_xcmdata(m0a)));
+        let m0a = xa_cmod_upd(
+            cmodp,
+            _code,
+            None,
+            _cold,
+            None,
+            _id,
+            base_id,
+            _lams,
+            None,
+            _symord,
+            None,
+            _strord,
+            None,
+            _bigord,
+            None,
+            _quos,
+            None,
+            _data,
+            None
+        );
+        let m0 = xa_cmod_upd(
+            m0a,
+            _data,
+            xa_air_emit_lam_clos_loop(hfuncs1, fn_lbl_map, top_fn, fn_lbl_map0, xa_cmod_xcmdata(m0a))
+        );
         let bclo_tbl = (if al_truthy(init_jit_p) { HashMap::new() } else { xa_air_rt_bclo_table() });
         let target = xa_air_ra_target_x64();
         let pctx = (if prof.is_none() { None } else { cons(xa_cmod_xcmfuns(m0), top_fn) });
@@ -13599,9 +18339,21 @@ pub fn xa_air_m4b_par_fused_chunk(task: Val) -> Val {
         let bseen0 = nth(4, res);
         let bacc0 = nth(5, res);
         let rt_refs = nth(6, res);
-        let b1 = (if al_truthy(jit0) { cons(bseen0, bacc0) } else { xa_air_rt_scan_sexp_bclos(chunk_data, bclo_tbl, bseen0, bacc0) });
-        let b2 = (if al_truthy(jit0) { b1 } else { xa_air_rt_scan_sexp_bclos(xa_cmod_xcmdata(mf), bclo_tbl, head(b1), tail(b1)) });
-        let b3 = (if al_truthy(jit0) { b2 } else { xa_air_rt_scan_sexp_bclos(xa_cmod_xcmquos(mf), bclo_tbl, head(b2), tail(b2)) });
+        let b1 = if al_truthy(jit0) {
+            cons(bseen0, bacc0)
+        } else {
+            xa_air_rt_scan_sexp_bclos(chunk_data, bclo_tbl, bseen0, bacc0)
+        };
+        let b2 = if al_truthy(jit0) {
+            b1
+        } else {
+            xa_air_rt_scan_sexp_bclos(xa_cmod_xcmdata(mf), bclo_tbl, head(b1), tail(b1))
+        };
+        let b3 = if al_truthy(jit0) {
+            b2
+        } else {
+            xa_air_rt_scan_sexp_bclos(xa_cmod_xcmquos(mf), bclo_tbl, head(b2), tail(b2))
+        };
         let bclos = (if al_truthy(jit0) { None } else { reverse(tail(b3)) });
         let jit_f = (if al_truthy(jit0) { jit0 } else { xa_air_rt_any_jit_ref_p(bclos) });
         let cpos0 = head(csst);
@@ -13609,7 +18361,19 @@ pub fn xa_air_m4b_par_fused_chunk(task: Val) -> Val {
         let cpos = al_wrap((cpos0 + cpad));
         let cacc = xa_push_nops(cpad, nth(2, csst));
         let packed = xa_par_pack_cacc(cacc, 0, None, None);
-        let pchunk = vec![cpos, nth(0, packed), nth(1, packed), nth(2, packed), sdefs, xa_cmod_xcmcold(mf), xa_cmod_xcmsymord(mf), xa_cmod_xcmstrord(mf), xa_cmod_xcmbigord(mf), xa_cmod_xcmquos(mf), xa_cmod_xcmdata(mf)];
+        let pchunk = vec![
+            cpos,
+            nth(0, packed),
+            nth(1, packed),
+            nth(2, packed),
+            sdefs,
+            xa_cmod_xcmcold(mf),
+            xa_cmod_xcmsymord(mf),
+            xa_cmod_xcmstrord(mf),
+            xa_cmod_xcmbigord(mf),
+            xa_cmod_xcmquos(mf),
+            xa_cmod_xcmdata(mf)
+        ];
         vec![pchunk, jit_f, bclos, (if al_truthy(jit_f) { None } else { rt_refs })]
     }
 }
@@ -13625,8 +18389,16 @@ pub fn xa_air_m4b_unpack_fused_loop(raw_vec: Val, idx: Val, n: Val, chunks_rev: 
         let crefs = nth(3, it);
         let njit = (if al_truthy(jit_p) { jit_p } else { cjit });
         let nhq = (if al_truthy(has_quos_p) { has_quos_p } else { (!(nth(9, pch)).is_none()) });
-        let br = (if al_truthy(njit) { cons(bseen, bacc) } else { xa_air_m4b_dedup_refs_loop(cbclos, bseen, bacc) });
-        let rr = (if al_truthy(njit) { cons(rseen, racc) } else { xa_air_m4b_dedup_refs_loop(crefs, rseen, racc) });
+        let br = if al_truthy(njit) {
+            cons(bseen, bacc)
+        } else {
+            xa_air_m4b_dedup_refs_loop(cbclos, bseen, bacc)
+        };
+        let rr = if al_truthy(njit) {
+            cons(rseen, racc)
+        } else {
+            xa_air_m4b_dedup_refs_loop(crefs, rseen, racc)
+        };
         xa_air_m4b_unpack_fused_loop(raw_vec, al_wrap((idx + 1)), n, cons(pch, chunks_rev), njit, head(br), tail(br), head(rr), tail(rr), nhq)
     }
 }
@@ -13638,10 +18410,15 @@ pub fn xa_air_m4b_select_rt_raw(u_refs: Val, cmod0b: Val, uses_jit_p: Val, bclo_
         xa_air_rt_full_raw_and_lbl_map()
     } else {
         let er0 = xa_air_m4b_extra_roots_opts(cmod0b, bclo_refs0, bclo_tbl, None);
-        let extra_roots = (if al_truthy(has_quos_p) { cons("rt_b_cons", cons("rt_b_map_from_pairs", cons("rt_b_f64", cons("rt_cstr_to_num", er0)))) } else { er0 });
+        let extra_roots = if al_truthy(has_quos_p) {
+            cons("rt_b_cons", cons("rt_b_map_from_pairs", cons("rt_b_f64", cons("rt_cstr_to_num", er0))))
+        } else {
+            er0
+        };
         let r1 = xa_air_rt_shaken_raw_from_refs("x86-64", u_refs, extra_roots);
         let nm1 = xa_air_rt_rform_names_map(nth(1, r1), HashMap::new());
-        if (al_truthy(xa_sb_has_p("rt_b_xa_jit_sandbox_isolated", nm1)) && (!(al_truthy(xa_sb_has_p("rt_sandbox_worker_main", nm1))))) {
+        if (al_truthy(xa_sb_has_p("rt_b_xa_jit_sandbox_isolated", nm1)) &&
+            (!(al_truthy(xa_sb_has_p("rt_sandbox_worker_main", nm1))))) {
             let r2 = xa_air_rt_shaken_raw_from_refs("x86-64", u_refs, cons("rt_sandbox_worker_main", extra_roots));
             xa_append_fast(r2, vec![xa_air_rt_rform_names_map(nth(1, r2), HashMap::new())])
         } else {
@@ -13661,24 +18438,36 @@ pub fn xa_air_m4b_stage2_rt_from_refs(u_refs: Val, cmod0b: Val, uses_jit_p: Val,
     let rt_fn_lbl_map = nth(3, raw);
     let sst0 = xa_stream_new((if al_truthy(jit_note_p) { xa_elf_air_jit_code_off() } else { 176 }), None);
     let sst1a = xa_stream_add_ir(xa_air_m4b_trampoline_ir(), 4194304, sst0);
-    let sst1 = (if al_truthy(uses_jit_p) { xa_stream_add_ir(xa_air_m4b_jit_compat_ir(), 4194304, sst1a) } else { {
-    let stubs = xa_air_m4b_nonjit_stubs_ir(nth(4, raw));
-    if stubs.is_none() {
-        sst1a
+    let sst1 = if al_truthy(uses_jit_p) {
+        xa_stream_add_ir(xa_air_m4b_jit_compat_ir(), 4194304, sst1a)
     } else {
-        xa_stream_add_ir(stubs, 4194304, sst1a)
-    }
-} });
+        {
+            let stubs = xa_air_m4b_nonjit_stubs_ir(nth(4, raw));
+            if stubs.is_none() {
+                sst1a
+            } else {
+                xa_stream_add_ir(stubs, 4194304, sst1a)
+            }
+        }
+    };
     let rt_dm = xa_be_x64_build_data_map_loop(rt_data, HashMap::new());
     let rpr = xa_air_par_lower_compile_rt(rt_rforms, "x86-64", nth(2, raw), (if al_truthy(uses_jit_p) { None } else { bclo_tbl }), rt_data, rt_fn_lbl_map, rt_dm, cmod0b, sst1);
     let cmod0d = nth(0, rpr);
     let sst2 = nth(1, rpr);
-    let bclo_refs = (if al_truthy(uses_jit_p) { map_keys(bclo_tbl) } else { xa_air_m4b_merge_bclos(bclo_refs0, xa_air_rt_bclo_refs_from_fn_lists(nth(2, rpr), rt_data, cmod0b, bclo_tbl)) });
-    let jit_syms = (if al_truthy(uses_jit_p) { {
-    let rt_data0 = xa_air_m4b_rt_data_opts(bclo_refs, None);
-    let def_lbls = xa_air_m4b_collect_data_lbls(rt_data0, xa_lbl_put("xa_bss_base", true, nth(1, sst2)));
-    xa_air_rt_filter_defined_syms(xa_air_rt_jit_syms_from(rt_fn_lbl_map), def_lbls, None)
-} } else { None });
+    let bclo_refs = if al_truthy(uses_jit_p) {
+        map_keys(bclo_tbl)
+    } else {
+        xa_air_m4b_merge_bclos(bclo_refs0, xa_air_rt_bclo_refs_from_fn_lists(nth(2, rpr), rt_data, cmod0b, bclo_tbl))
+    };
+    let jit_syms = if al_truthy(uses_jit_p) {
+        {
+            let rt_data0 = xa_air_m4b_rt_data_opts(bclo_refs, None);
+            let def_lbls = xa_air_m4b_collect_data_lbls(rt_data0, xa_lbl_put("xa_bss_base", true, nth(1, sst2)));
+            xa_air_rt_filter_defined_syms(xa_air_rt_jit_syms_from(rt_fn_lbl_map), def_lbls, None)
+        }
+    } else {
+        None
+    };
     vec![cmod0d, sst2, bclo_refs, jit_syms]
 }
 
@@ -13712,39 +18501,43 @@ pub fn xa_air_m4b_stage1_user(forms: Val, caps_str: Val, shk: Val, pure: Val, o2
     let sb = xa_cmod_sandbox_p(cmod0);
     let verify_p = (if al_truthy(sb) { sb } else { (!xa_cmod_caps(cmod0).is_none()) });
     let par_p = (sb.is_none() && (verify_p.is_none() && (n_f0 >= 160)));
-    let res_pr = (if al_truthy(par_p) { {
-    let sr = xa_air_l_scan_cmod(cmod0, top_fn, None);
-    if al_truthy(xa_air_err_p(sr)) {
-        panic!("{}", tail(sr));
+    let res_pr = if al_truthy(par_p) {
+        {
+            let sr = xa_air_l_scan_cmod(cmod0, top_fn, None);
+            if al_truthy(xa_air_err_p(sr)) {
+                panic!("{}", tail(sr));
+            } else {
+                let fn_sigs = nth(0, tail(sr));
+                let defs = nth(1, tail(sr));
+                let n_defs = xa_list_len(defs);
+                let nworkers = 8;
+                let qd = al_div(n_defs, nworkers);
+                let rd = al_mod(n_defs, nworkers);
+                let tasks = xa_air_split_chunks_loop(defs, 0, nworkers, qd, rd, 0, 1000000, fn_sigs, top_fn, None, None, None, None);
+                let res_vec = pmap_vec(xa_air_m4b_par_vhl_chunk, tasks);
+                let mpr = xa_air_merge_lower_chunks(res_vec, 0, None, None);
+                let lfuncs = head(mpr);
+                let mod_data = tail(mpr);
+                let fn_lbl_map = xa_air_reg_lifted_lams_loop(lfuncs, fn_lbl_map0, 0);
+                let cmod0b = xa_air_emit_lam_clos(lfuncs, fn_lbl_map, top_fn, cmod0);
+                let data_map = xa_air_build_data_map_loop(mod_data, HashMap::new());
+                let lmod = xa_air_mk_mod("module", mod_data, lfuncs, vec!["target-independent"]);
+                vec![fn_lbl_map, cmod0b, data_map, lmod]
+            }
+        }
     } else {
-        let fn_sigs = nth(0, tail(sr));
-        let defs = nth(1, tail(sr));
-        let n_defs = xa_list_len(defs);
-        let nworkers = 8;
-        let qd = al_div(n_defs, nworkers);
-        let rd = al_mod(n_defs, nworkers);
-        let tasks = xa_air_split_chunks_loop(defs, 0, nworkers, qd, rd, 0, 1000000, fn_sigs, top_fn, None, None, None, None);
-        let res_vec = pmap_vec(xa_air_m4b_par_vhl_chunk, tasks);
-        let mpr = xa_air_merge_lower_chunks(res_vec, 0, None, None);
-        let lfuncs = head(mpr);
-        let mod_data = tail(mpr);
-        let fn_lbl_map = xa_air_reg_lifted_lams_loop(lfuncs, fn_lbl_map0, 0);
-        let cmod0b = xa_air_emit_lam_clos(lfuncs, fn_lbl_map, top_fn, cmod0);
-        let data_map = xa_air_build_data_map_loop(mod_data, HashMap::new());
-        let lmod = xa_air_mk_mod("module", mod_data, lfuncs, vec!["target-independent"]);
-        vec![fn_lbl_map, cmod0b, data_map, lmod]
-    }
-} } else { {
-    let lr = xa_air_l_lower_mod_cmod_opts(cmod0, top_fn, vec!["module", true, None]);
-    let hmod = (if al_truthy(xa_air_err_p(lr)) { panic!("{}", tail(lr)) } else { tail(lr) });
-    let hfuncs0 = xa_air_mod_funcs(hmod);
-    let mod_data = xa_air_mod_data(hmod);
-    let fn_lbl_map = xa_air_reg_lifted_lams_loop(hfuncs0, fn_lbl_map0, 0);
-    let cmod0b = xa_air_emit_lam_clos(hfuncs0, fn_lbl_map, top_fn, cmod0);
-    let data_map = xa_air_build_data_map_loop(mod_data, HashMap::new());
-    let lmod = xa_air_opt_compile_hmod(None, hmod);
-    vec![fn_lbl_map, cmod0b, data_map, lmod]
-} });
+        {
+            let lr = xa_air_l_lower_mod_cmod_opts(cmod0, top_fn, vec!["module", true, None]);
+            let hmod = (if al_truthy(xa_air_err_p(lr)) { panic!("{}", tail(lr)) } else { tail(lr) });
+            let hfuncs0 = xa_air_mod_funcs(hmod);
+            let mod_data = xa_air_mod_data(hmod);
+            let fn_lbl_map = xa_air_reg_lifted_lams_loop(hfuncs0, fn_lbl_map0, 0);
+            let cmod0b = xa_air_emit_lam_clos(hfuncs0, fn_lbl_map, top_fn, cmod0);
+            let data_map = xa_air_build_data_map_loop(mod_data, HashMap::new());
+            let lmod = xa_air_opt_compile_hmod(None, hmod);
+            vec![fn_lbl_map, cmod0b, data_map, lmod]
+        }
+    };
     let fn_lbl_map = nth(0, res_pr);
     let cmod0b = nth(1, res_pr);
     let data_map = nth(2, res_pr);
@@ -13757,7 +18550,11 @@ pub fn xa_air_m4b_stage1_user(forms: Val, caps_str: Val, shk: Val, pure: Val, o2
 /// M4b Stage 2 (`jit-note-p` reserves the AIR JIT ELF note): select full or shaken AIR runtime, emit trampolines +
 /// compat/stubs, compile RT functions, and collect `rt_jit_symtab`.
 pub fn xa_air_m4b_stage2_rt_opts(lmod: Val, cmod0b: Val, uses_jit_p: Val, bclo_refs0: Val, jit_note_p: Val) -> Val {
-    let u_refs = (if (al_truthy(uses_jit_p) || lmod.is_none()) { None } else { xa_air_rt_shake_scan_mod_fns(xa_air_mod_funcs(lmod), None) });
+    let u_refs = if (al_truthy(uses_jit_p) || lmod.is_none()) {
+        None
+    } else {
+        xa_air_rt_shake_scan_mod_fns(xa_air_mod_funcs(lmod), None)
+    };
     xa_air_m4b_stage2_rt_from_refs(u_refs, cmod0b, uses_jit_p, bclo_refs0, None, jit_note_p)
 }
 
@@ -13770,14 +18567,26 @@ pub fn xa_air_m4b_stage2_rt(lmod: Val, cmod0b: Val, uses_jit_p: Val, bclo_refs0:
 /// so it carries the `M4B_X64_JIT_V01` ELF note that `alien --backend air-m4b --jit-aln` requires.
 /// Get the named export's membership without rebuilding the full ordered exports list.
 pub fn xa_air_m4b_jit_note_p(uses_jit_p: Val, cmod: Val) -> Val {
-    (if al_truthy(uses_jit_p) { (if al_truthy(xa_sb_has_p("xa-jit-compile", xa_cmod_xcmfuns(cmod))) { (if al_truthy(xa_str_in_list_p("xa-jit-compile", xa_cmod_xcmfunord(cmod))) { {
-    let exports = xa_cmod_xcmexports(cmod);
-    if exports.is_none() {
-        (xa_sb_get_val("xa-jit-compile", xa_cmod_xcmlocals(cmod))).is_none()
+    if al_truthy(uses_jit_p) {
+        if al_truthy(xa_sb_has_p("xa-jit-compile", xa_cmod_xcmfuns(cmod))) {
+            if al_truthy(xa_str_in_list_p("xa-jit-compile", xa_cmod_xcmfunord(cmod))) {
+                {
+                    let exports = xa_cmod_xcmexports(cmod);
+                    if exports.is_none() {
+                        (xa_sb_get_val("xa-jit-compile", xa_cmod_xcmlocals(cmod))).is_none()
+                    } else {
+                        xa_str_in_list_p("xa-jit-compile", exports)
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
     } else {
-        xa_str_in_list_p("xa-jit-compile", exports)
+        None
     }
-} } else { None }) } else { None }) } else { None })
 }
 
 /// M4b Stage 3: compile user AIR-L functions in parallel and append `xa_init_program`.
@@ -13821,7 +18630,16 @@ pub fn xa_compile_air_m4b_cmod_elf(cmod0: Val, prof: Val) -> Val {
             let defs = head(d_sp);
             let top_defs = tail(d_sp);
             let funs0 = xa_cmod_xcmfuns(cmod0);
-            let pre_jit_p = ((!(xa_sb_get("xa-jit-compile", funs0)).is_none()) || ((!(xa_sb_get("xa-jit-compile-sandbox", funs0)).is_none()) || ((!(xa_sb_get("xa_jit_compile", funs0)).is_none()) || (!(xa_sb_get("xa_jit_compile_sandbox", funs0)).is_none()))));
+            let pre_jit_p = (
+                (!(xa_sb_get("xa-jit-compile", funs0)).is_none()) ||
+                (
+                    (!(xa_sb_get("xa-jit-compile-sandbox", funs0)).is_none()) ||
+                    (
+                        (!(xa_sb_get("xa_jit_compile", funs0)).is_none()) ||
+                        (!(xa_sb_get("xa_jit_compile_sandbox", funs0)).is_none())
+                    )
+                )
+            );
             let nworkers = (if (n_f0 >= 160) { 8 } else { 4 });
             let cmodp = xa_par_preintern_loop(xa_cmod_xcmtops(cmod0), xa_par_preintern_defuns(xa_cmod_xcmfunord(cmod0), cmod0));
             let cmodw = xa_air_m4b_worker_cmod(cmodp, prof);
@@ -13829,15 +18647,33 @@ pub fn xa_compile_air_m4b_cmod_elf(cmod0: Val, prof: Val) -> Val {
             let id0 = xa_cmod_xcmid(cmodp);
             let tasks = xa_air_split_fused_chunks_loop(defs, 0, nworkers, 0, 0, id0, cmodw, fn_sigs, fn_lbl_map0, top_fn, wopts, None);
             let raw_vec = pmap_vec(xa_air_m4b_par_fused_chunk, tasks);
-            let top_raw = (if top_defs.is_none() { None } else { xa_air_m4b_par_fused_chunk(vec![nworkers, (id0 + ((nworkers + 1) * 10000000)), ((nworkers + 1) * 1000000), top_defs, cmodw, fn_sigs, fn_lbl_map0, top_fn, wopts]) });
+            let top_raw = if top_defs.is_none() {
+                None
+            } else {
+                xa_air_m4b_par_fused_chunk(vec![
+                    nworkers,
+                    (id0 + ((nworkers + 1) * 10000000)),
+                    ((nworkers + 1) * 1000000),
+                    top_defs,
+                    cmodw,
+                    fn_sigs,
+                    fn_lbl_map0,
+                    top_fn,
+                    wopts
+                ])
+            };
             let unp0 = xa_air_m4b_unpack_fused_loop(raw_vec, 0, raw_vec.len(), None, pre_jit_p, HashMap::new(), None, HashMap::new(), None, None);
-            let unp = (if top_raw.is_none() { unp0 } else { {
-    let t_unp = xa_air_m4b_unpack_fused_loop(vec![top_raw], 0, 1, None, nth(1, unp0), HashMap::new(), None, HashMap::new(), None, nth(4, unp0));
-    let tj = nth(1, t_unp);
-    let tb = (if al_truthy(tj) { None } else { xa_air_m4b_merge_bclos(nth(2, t_unp), nth(2, unp0)) });
-    let tr = (if al_truthy(tj) { None } else { xa_append_fast(nth(3, t_unp), nth(3, unp0)) });
-    vec![nth(0, unp0), tj, tb, tr, nth(4, t_unp)]
-} });
+            let unp = if top_raw.is_none() {
+                unp0
+            } else {
+                {
+                    let t_unp = xa_air_m4b_unpack_fused_loop(vec![top_raw], 0, 1, None, nth(1, unp0), HashMap::new(), None, HashMap::new(), None, nth(4, unp0));
+                    let tj = nth(1, t_unp);
+                    let tb = (if al_truthy(tj) { None } else { xa_air_m4b_merge_bclos(nth(2, t_unp), nth(2, unp0)) });
+                    let tr = (if al_truthy(tj) { None } else { xa_append_fast(nth(3, t_unp), nth(3, unp0)) });
+                    vec![nth(0, unp0), tj, tb, tr, nth(4, t_unp)]
+                }
+            };
             let user_res_vec = nth(0, unp);
             let top_cres = (if top_raw.is_none() { None } else { nth(0, top_raw) });
             let jit_chunks = nth(1, unp);
@@ -13866,10 +18702,20 @@ pub fn xa_compile_air_m4b_cmod_elf(cmod0: Val, prof: Val) -> Val {
             let modf = head(ipr);
             let sstf0 = tail(ipr);
             let sstf = (if top_cres.is_none() { sstf0 } else { xa_air_append_chunk_code(top_cres, 4194304, sstf0) });
-            let bclo_refs_f = (if al_truthy(uses_jit_p) { bclo_refs } else { xa_air_m4b_merge_bclos(bclo_refs, xa_air_rt_collect_bclo_refs(None, modf)) });
+            let bclo_refs_f = if al_truthy(uses_jit_p) {
+                bclo_refs
+            } else {
+                xa_air_m4b_merge_bclos(bclo_refs, xa_air_rt_collect_bclo_refs(None, modf))
+            };
             let rtdata = xa_air_m4b_rt_data_opts(bclo_refs_f, jit_syms);
             let udata = xa_build_user_data(modf);
-            xa_stream_finish_elf_opts(sstf, rtdata, udata, 0, (if al_truthy(jit_note_p) { concat("M4B_X64_", "JIT_V01") } else { None }))
+            xa_stream_finish_elf_opts(
+                sstf,
+                rtdata,
+                udata,
+                0,
+                (if al_truthy(jit_note_p) { concat("M4B_X64_", "JIT_V01") } else { None })
+            )
         }
     } else {
         let fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn);
@@ -13881,10 +18727,27 @@ pub fn xa_compile_air_m4b_cmod_elf(cmod0: Val, prof: Val) -> Val {
         let cmod0b = xa_air_emit_lam_clos(hfuncs0, fn_lbl_map, top_fn, cmod0);
         let data_map = xa_air_build_data_map_loop(mod_data, HashMap::new());
         let inline_p = (if al_truthy(xa_cmod_o2_p(cmod0)) { (no_inl.is_none() && verify_p.is_none()) } else { None });
-        let hfuncs1 = (if al_truthy(inline_p) { xa_air_opt_h_inline_m4b_fns(hfuncs0, xa_air_opt_h_inline_build_data_kinds(mod_data, HashMap::new())) } else { hfuncs0 });
-        let hmod1 = (if al_truthy(inline_p) { xa_air_mk_mod(xa_air_mod_name(hmod), mod_data, hfuncs1, xa_air_mod_attrs(hmod)) } else { hmod });
+        let hfuncs1 = if al_truthy(inline_p) {
+            xa_air_opt_h_inline_m4b_fns(hfuncs0, xa_air_opt_h_inline_build_data_kinds(mod_data, HashMap::new()))
+        } else {
+            hfuncs0
+        };
+        let hmod1 = if al_truthy(inline_p) {
+            xa_air_mk_mod(xa_air_mod_name(hmod), mod_data, hfuncs1, xa_air_mod_attrs(hmod))
+        } else {
+            hmod
+        };
         let lmod0 = xa_air_opt_compile_hmod_opts(None, hmod1, (if al_truthy(inline_p) { inline_p } else { no_inl }));
-        let lmod = (if prof.is_none() { lmod0 } else { xa_air_mk_mod(xa_air_mod_name(lmod0), xa_air_mod_data(lmod0), xa_air_attach_prof_fids_loop(xa_air_mod_funcs(lmod0), xa_cmod_xcmfuns(cmod0b), top_fn, None), xa_air_mod_attrs(lmod0)) });
+        let lmod = if prof.is_none() {
+            lmod0
+        } else {
+            xa_air_mk_mod(
+                xa_air_mod_name(lmod0),
+                xa_air_mod_data(lmod0),
+                xa_air_attach_prof_fids_loop(xa_air_mod_funcs(lmod0), xa_cmod_xcmfuns(cmod0b), top_fn, None),
+                xa_air_mod_attrs(lmod0)
+            )
+        };
         let uses_jit_p = xa_air_rt_mod_uses_jit_p(lmod);
         let jit_note_p = xa_air_m4b_jit_note_p(uses_jit_p, cmod0b);
         let bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod, cmod0b);
@@ -13896,10 +18759,20 @@ pub fn xa_compile_air_m4b_cmod_elf(cmod0: Val, prof: Val) -> Val {
         let ipr = xa_air_m4b_stage3_compile(xa_air_mod_funcs(lmod), fn_lbl_map, data_map, cmod0d, top_fn, sst2);
         let modf = head(ipr);
         let sstf = tail(ipr);
-        let bclo_refs_f = (if al_truthy(uses_jit_p) { bclo_refs } else { xa_air_m4b_merge_bclos(bclo_refs, xa_air_rt_collect_bclo_refs(None, modf)) });
+        let bclo_refs_f = if al_truthy(uses_jit_p) {
+            bclo_refs
+        } else {
+            xa_air_m4b_merge_bclos(bclo_refs, xa_air_rt_collect_bclo_refs(None, modf))
+        };
         let rtdata = xa_air_m4b_rt_data_opts(bclo_refs_f, jit_syms);
         let udata = xa_build_user_data(modf);
-        xa_stream_finish_elf_opts(sstf, rtdata, udata, 0, (if al_truthy(jit_note_p) { concat("M4B_X64_", "JIT_V01") } else { None }))
+        xa_stream_finish_elf_opts(
+            sstf,
+            rtdata,
+            udata,
+            0,
+            (if al_truthy(jit_note_p) { concat("M4B_X64_", "JIT_V01") } else { None })
+        )
     }
 }
 

@@ -88,135 +88,135 @@ func (Err[Ok, Err]) isResult() {}
 // Extracts the payload from Some or yields the fallback on None without raising.
 func optionUnwrapOr[A any](o Option[A], default_ A) A {
 	__xar_m := o
-	if func() bool { _, ok := __xar_m.(None); return ok }() {
+	if _, ok := __xar_m.(None); ok {
 		return default_
-	} else if func() bool { _, ok := __xar_m.(Some); return ok }() {
-		v := __xar_m.(Some).Val
-		return v
-	} else {
-		return nil
 	}
+	if __xar_v, ok := __xar_m.(Some); ok {
+		v := __xar_v.Val
+		return v
+	}
+	return nil
 }
 
 // Transforms a Some payload with a pure unary function while preserving None.
 func optionMap[A any, B any](o Option[A], f func(A) B) Option[B] {
 	__xar_m := o
-	if func() bool { _, ok := __xar_m.(None); return ok }() {
+	if _, ok := __xar_m.(None); ok {
 		return None{}
-	} else if func() bool { _, ok := __xar_m.(Some); return ok }() {
-		v := __xar_m.(Some).Val
-		return Some{Val: f(v)}
-	} else {
-		return nil
 	}
+	if __xar_v, ok := __xar_m.(Some); ok {
+		v := __xar_v.Val
+		return Some{Val: f(v)}
+	}
+	return nil
 }
 
 // Chains a fallible Option-returning step over Some, short-circuiting on None.
 func optionAndThen[A any, B any](o Option[A], f func(A) Option[B]) Option[B] {
 	__xar_m := o
-	if func() bool { _, ok := __xar_m.(None); return ok }() {
+	if _, ok := __xar_m.(None); ok {
 		return None{}
-	} else if func() bool { _, ok := __xar_m.(Some); return ok }() {
-		v := __xar_m.(Some).Val
-		return f(v)
-	} else {
-		return nil
 	}
+	if __xar_v, ok := __xar_m.(Some); ok {
+		v := __xar_v.Val
+		return f(v)
+	}
+	return nil
 }
 
 // Returns the primary Option when present, falling back to an alternative Option on None.
 func optionOr[A any](o Option[A], alt Option[A]) Option[A] {
 	__xar_m := o
-	if func() bool { _, ok := __xar_m.(None); return ok }() {
+	if _, ok := __xar_m.(None); ok {
 		return alt
-	} else if func() bool { _, ok := __xar_m.(Some); return ok }() {
-		return o
-	} else {
-		return nil
 	}
+	if _, ok := __xar_m.(Some); ok {
+		return o
+	}
+	return nil
 }
 
 // Extracts the payload from Ok or yields the fallback on Err without raising.
 func resultUnwrapOr[Ok any, Err any](r Result[Ok, Err], default_ Ok) Ok {
 	__xar_m := r
-	if func() bool { _, ok := __xar_m.(Ok); return ok }() {
-		v := __xar_m.(Ok).Val
+	if __xar_v, ok := __xar_m.(Ok); ok {
+		v := __xar_v.Val
 		return v
-	} else if func() bool { _, ok := __xar_m.(Err); return ok }() {
-		_e := __xar_m.(Err).Err
-		return default_
-	} else {
-		return nil
 	}
+	if __xar_v, ok := __xar_m.(Err); ok {
+		_e := __xar_v.Err
+		return default_
+	}
+	return nil
 }
 
 // Transforms an Ok payload with a pure unary function while re-wrapping Err unchanged.
 func resultMap[Ok any, Ok2 any, Err any](r Result[Ok, Err], f func(Ok) Ok2) Result[Ok2, Err] {
 	__xar_m := r
-	if func() bool { _, ok := __xar_m.(Ok); return ok }() {
-		v := __xar_m.(Ok).Val
+	if __xar_v, ok := __xar_m.(Ok); ok {
+		v := __xar_v.Val
 		return Ok{Val: f(v)}
-	} else if func() bool { _, ok := __xar_m.(Err); return ok }() {
-		e := __xar_m.(Err).Err
-		return Err{Err: e}
-	} else {
-		return nil
 	}
+	if __xar_v, ok := __xar_m.(Err); ok {
+		e := __xar_v.Err
+		return Err{Err: e}
+	}
+	return nil
 }
 
 // Transforms an Err payload with a pure unary function while re-wrapping Ok unchanged.
 func resultMapErr[Ok any, Err any, Err2 any](r Result[Ok, Err], f func(Err) Err2) Result[Ok, Err2] {
 	__xar_m := r
-	if func() bool { _, ok := __xar_m.(Ok); return ok }() {
-		v := __xar_m.(Ok).Val
+	if __xar_v, ok := __xar_m.(Ok); ok {
+		v := __xar_v.Val
 		return Ok{Val: v}
-	} else if func() bool { _, ok := __xar_m.(Err); return ok }() {
-		e := __xar_m.(Err).Err
-		return Err{Err: f(e)}
-	} else {
-		return nil
 	}
+	if __xar_v, ok := __xar_m.(Err); ok {
+		e := __xar_v.Err
+		return Err{Err: f(e)}
+	}
+	return nil
 }
 
 // Chains a fallible Result-returning step over Ok, short-circuiting and re-wrapping Err.
 func resultAndThen[Ok any, Ok2 any, Err any](r Result[Ok, Err], f func(Ok) Result[Ok2, Err]) Result[Ok2, Err] {
 	__xar_m := r
-	if func() bool { _, ok := __xar_m.(Ok); return ok }() {
-		v := __xar_m.(Ok).Val
+	if __xar_v, ok := __xar_m.(Ok); ok {
+		v := __xar_v.Val
 		return f(v)
-	} else if func() bool { _, ok := __xar_m.(Err); return ok }() {
-		e := __xar_m.(Err).Err
-		return Err{Err: e}
-	} else {
-		return nil
 	}
+	if __xar_v, ok := __xar_m.(Err); ok {
+		e := __xar_v.Err
+		return Err{Err: e}
+	}
+	return nil
 }
 
 // Converts Ok to Some and discards any Err payload as None.
 func resultToOption[Ok any, Err any](r Result[Ok, Err]) Option[Ok] {
 	__xar_m := r
-	if func() bool { _, ok := __xar_m.(Ok); return ok }() {
-		v := __xar_m.(Ok).Val
+	if __xar_v, ok := __xar_m.(Ok); ok {
+		v := __xar_v.Val
 		return Some{Val: v}
-	} else if func() bool { _, ok := __xar_m.(Err); return ok }() {
-		_e := __xar_m.(Err).Err
-		return None{}
-	} else {
-		return nil
 	}
+	if __xar_v, ok := __xar_m.(Err); ok {
+		_e := __xar_v.Err
+		return None{}
+	}
+	return nil
 }
 
 // Promotes an Option into a Result, supplying the given error value when absent.
 func optionToResult[A any, Err any](o Option[A], e Err) Result[A, Err] {
 	__xar_m := o
-	if func() bool { _, ok := __xar_m.(None); return ok }() {
+	if _, ok := __xar_m.(None); ok {
 		return Err{Err: e}
-	} else if func() bool { _, ok := __xar_m.(Some); return ok }() {
-		v := __xar_m.(Some).Val
-		return Ok{Val: v}
-	} else {
-		return nil
 	}
+	if __xar_v, ok := __xar_m.(Some); ok {
+		v := __xar_v.Val
+		return Ok{Val: v}
+	}
+	return nil
 }
 
 // Safe map lookup returning Some even when the stored value is nil, or None if absent.
