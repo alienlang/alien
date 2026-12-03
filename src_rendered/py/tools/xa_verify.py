@@ -7585,6 +7585,7 @@ def xan_vc_eval_vec_lit(st, n):
     s2 = xan_st_add_eq_int(tail(lr), xan_lin_add(xan_lin_var(head(lr)), xan_lin_const((0 - n))))
     return cons(True, [[vid, sym("vec"), s2]])
 
+# Partition symbolic `or` operand branches into truthy short-circuit results and falsy continuation states.
 def xan_vc_eval_or_split_brs(brs, tbr_acc, fst_acc):
     if (brs is None):
         return cons(True, cons(reverse(tbr_acc), reverse(fst_acc)))
@@ -7598,12 +7599,14 @@ def xan_vc_eval_or_split_brs(brs, tbr_acc, fst_acc):
         else:
             return xan_let_ok((t_pr(xan_vc_prune_states([xan_st_add_tne(s1, vid, xan_st_false_id())], None)))(f_pr(xan_vc_prune_states([xan_st_add_teq(s1, vid, xan_st_false_id())], None))), (lambda tbrs: xan_vc_eval_or_split_brs(tail(brs), xan_rev_append(tbrs, tbr_acc), xan_rev_append(f_pr, fst_acc)))(xan_vc_sts_to_brs(t_pr, vid, k, None)))
 
+# Evaluate remaining value-position `or` operands across every falsy path state.
 def xan_vc_eval_or_on_sts(args, env, sts, genv, exp_k, acc):
     if (sts is None):
         return cons(True, reverse(acc))
     else:
         return xan_let_ok((r(xan_vc_eval_or(args, env, head(sts), genv, exp_k)))(), xan_vc_eval_or_on_sts(args, env, tail(sts), genv, exp_k, xan_rev_append(r, acc)))
 
+# Symbolically evaluate short-circuiting value-position `(or ...)` without duplicating operand effects or capturing temps.
 def xan_vc_eval_or(args, env, st, genv, exp_k):
     if (args is None):
         return cons(True, [[xan_st_false_id(), sym("bool"), st]])
@@ -7612,12 +7615,14 @@ def xan_vc_eval_or(args, env, st, genv, exp_k):
     else:
         return xan_let_ok((er(xan_vc_eval(head(args), env, st, genv, None)))(sp(xan_vc_eval_or_split_brs(er, None, None)), fbrs(xan_vc_eval_or_on_sts(tail(args), env, tail(sp), genv, exp_k, None))), cons(True, xan_append_fast(head(sp), fbrs)))
 
+# Evaluate remaining value-position `and` operands across every truthy path state.
 def xan_vc_eval_and_on_sts(args, env, sts, genv, exp_k, acc):
     if (sts is None):
         return cons(True, reverse(acc))
     else:
         return xan_let_ok((r(xan_vc_eval_and(args, env, head(sts), genv, exp_k)))(), xan_vc_eval_and_on_sts(args, env, tail(sts), genv, exp_k, xan_rev_append(r, acc)))
 
+# Symbolically evaluate short-circuiting value-position `(and ...)` returning the final operand or false on short-circuit.
 def xan_vc_eval_and(args, env, st, genv, exp_k):
     if (args is None):
         return cons(True, [[xan_st_true_id(), sym("bool"), st]])

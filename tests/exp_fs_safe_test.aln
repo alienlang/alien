@@ -371,6 +371,10 @@
     (sh-ok (list "/bin/chmod" "444" priv))
     (assert-fail-msg "H2 listed-but-unstatable component fails closed"
                      (fs/resolve-canonical pw "priv/out_link/secret.txt") "cannot stat path component")
+    (assert-fail-msg "dot cannot traverse a non-searchable directory"
+                     (fs/realpath-m (cat priv "/.")) "cannot search directory")
+    (assert-fail-msg "dotdot cannot traverse a non-searchable directory"
+                     (fs/resolve-canonical pw "priv//../priv") "cannot search directory")
     (assert-equal "H2 genuinely missing entry under r-- dir is still missing"
                   (cons t (cat priv "/missing.txt")) (fs/resolve-canonical pw "priv/missing.txt"))
     (assert-fail-msg "M15 walk r-- dir fails (unsearchable)" (fs/walk-files-safe pw pw) "cannot search directory")

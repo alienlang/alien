@@ -908,10 +908,10 @@
     (print " \\     /")
     (print "  `- -'")
     (print "")
-    (print "Usage: xa_cli [options]")
+    (print "Usage: alien [options]")
     (print "")
     (print "Modes:")
-    (print "  --assemble [dir]          Assemble 15 compiler .aln modules -> <dir>/xa_compiler_all.aln")
+    (print "  --assemble [dir]          Assemble 23 compiler .aln modules -> <dir>/xa_compiler_all.aln")
     (print "  --file <path>             Input .aln source file to compile or extract")
     (print "  --aln-manifest <path>     Manifest file listing .aln sources to compile")
     (print "  --jit-aln <path>          Run in-process W^X JIT directly via native compiler")
@@ -943,7 +943,8 @@
     (print "                            Configure git diff.alien.textconv + .gitattributes for Alien files")
     (print "")
     (print "Backend & Output:")
-    (print "  --backend <elf|gas|air|air-m4b>  Backend: elf (default), gas, air, or air-m4b")
+    (print "  --backend <elf|gas|air|air-m4a|air-m4b>")
+    (print "                            Backend: elf (default), gas, air, air-m4a, or air-m4b")
     (print "  --target <x86-64-linux|aarch64-linux>")
     (print "                            Target OS/arch (default: x86-64-linux; aarch64-linux routes via AIR AArch64)")
     (print "  --bin, --out-elf <path>   Output ELF64 path (default: temp file cleaned up after run)")
@@ -962,10 +963,11 @@
     (print "  --opt-laws <path>         Custom agent rewrite laws file for --opt")
     (print "  --opt-stats               Pass --stats to alien-opt and print OPT summary before compile")
     (print "  --opt-bin <path>          Path to native alien-opt binary")
-    (print "  --out, --lean-out <path>  Output .lean path for --lean (default: stdout)")
+    (print "  --out, --lean-out, --render-out <path>")
+    (print "                            Output path for --lean, --render, --expand-macros, --emit-air* (default: stdout)")
     (print "  --module, --lean-module <Name>")
     (print "                            Lean 4 namespace name for --lean (default: AlienExtracted)")
-    (print "  --stats                   Print LEAN stats summary in --lean mode")
+    (print "  --stats                   Print stats summary in --lean or --render mode")
     (print "  --lean-bin <path>         Path to native alien-lean binary")
     (print "  --verify-bin <path>       Path to native alien-verify binary")
     (print "  --annotate                Include original Alien signature comments in --render output")
@@ -985,10 +987,10 @@
     (print "  --max-bytes <N>           Sandbox heap limit in bytes (--eval-fast: 1048576, --sandbox/--safe-jit: 4194304)")
     (print "  --max-steps <N>           Sandbox step limit (default: 1000000)")
     (print "  --timeout-ms <N>          Wall-clock timeout in ms for --safe-jit (default: 5000)")
-    (print "  --xao-cache <dir>         Incremental .xao object cache via native xa_xao_linker")
+    (print "  --xao-cache <dir>         Incremental .xao object cache via native alien-link (xa_xao_linker)")
     (print "  --auto-xao                Auto incremental .xao cache in <entry_dir>/.alien_xao_cache")
     (print "  --lib-dir <dir>           Additional trusted search root for (import ...) modules")
-    (print "  --xao-linker <path>       Path to native xa_xao_linker binary")
+    (print "  --xao-linker <path>       Path to native alien-link (xa_xao_linker) binary")
     (print "  --workers <N>             Parallel compile workers for --xao-cache")
     (print "  --compiler, --native-compiler <path>")
     (print "                            Native stage-2 compiler binary (auto-probes alien-compiler, xa_stage2)")
@@ -1314,8 +1316,6 @@
          (xac-parse-args-loop rest (put opts "profile" t)))
         ((equal a "--profile-json")
          (xac-parse-args-loop rest (put (put opts "profile" t) "profile-json" t)))
-        ((equal a "--recompile")
-         (xac-parse-args-loop rest (put opts "recompile" t)))
         ((equal a "--")
          (if (null rest)
            (cons t opts)
@@ -1971,7 +1971,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
   (or (equal b "air") (equal b "air-m4a") (equal b "air-m4b")))
 
 ;; Reject compiler flags (--caps, --check-contracts, --no-typecheck, --backend air, --backend air-m4a, aarch64 + air-m4b,
-;; -O2, --shake, --profile, --trace) unsupported by XAO linker mode (`--backend air-m4b` links x86-64 AIR XAO6 objects).
+;; -O2, --shake, --profile, --trace) unsupported by XAO linker mode (`--backend air-m4b` links x86-64 AIR XAO7 objects).
 (def xac-unsupported-xao-flags-err ((opts xac-Opts) (mode str)) -> any
   (let ((sec-err (xac-unsupported-sec-flags-err opts mode))
         (b (get opts "backend")))
@@ -1979,7 +1979,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
       ((not (null sec-err)) sec-err)
       ((get opts "no-typecheck") (cat mode " does not support --no-typecheck"))
       ((equal b "air")
-       (cat mode " does not support --backend air (use --backend air-m4b for portable AIR XAO6 or --backend elf for legacy XAO)"))
+       (cat mode " does not support --backend air (use --backend air-m4b for portable AIR XAO7 or --backend elf for legacy XAO)"))
       ((equal b "air-m4a") (cat mode " does not support --backend " b))
       ((and (xac-a64-target-p opts) (equal b "air-m4b"))
        (cat mode " does not support --target aarch64-linux with --backend " b))
@@ -3384,12 +3384,19 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
 ;; `strict` (whole-program build, one flat scope) also rejects private `def-` collisions; XAO builds give every file its
 ;; own scope for private helpers (a private helper may shadow a public name of another file inside its own unit), so only
 ;; two PUBLIC definitions of one name in different files are an error there.
-;; Extract (name . is-public) from a top-level def/defun/def-/defun-local form, or nil for other forms.
+;; Extract (name . is-public) from a top-level def/defun/def-/defun-local form (plain or generic), or nil for other forms.
 (def xac-dup-def-name ((f any)) -> any
-  (if (and (pairp f) (pairp (cdr f)) (symbolp (car f)) (symbolp (nth 1 f))
+  (if (and (pairp f) (pairp (cdr f)) (symbolp (car f))
            (or (equal (str (car f)) "def") (equal (str (car f)) "defun")
                (equal (str (car f)) "def-") (equal (str (car f)) "defun-local")))
-    (cons (str (nth 1 f)) (or (equal (str (car f)) "def") (equal (str (car f)) "defun")))
+    (let* ((hdr (nth 1 f))
+           (nm (cond
+                 ((symbolp hdr) hdr)
+                 ((and (pairp hdr) (symbolp (car hdr))) (car hdr))
+                 (t nil))))
+      (if nm
+        (cons (str nm) (or (equal (str (car f)) "def") (equal (str (car f)) "defun")))
+        nil))
     nil))
 
 ;; Scan one file's top-level forms for cross-file duplicate definitions under strict or public-only rules.
@@ -6522,7 +6529,12 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                             nil))
                       (p2 (xa-try (lambda () (parse-lisp b2)))))
                  (and (eq (at p1 0) 'ok) (fx= (len (at p1 1)) 3)
-                      (eq (at p2 0) 'ok) (fx= (len (at p2 1)) 2)))))
+                      (eq (at p2 0) 'ok) (fx= (len (at p2 1)) 2))))
+         (dup-ok (let* ((f1 (cdr (xac-parse-lisp "(def (gid a) ((x a)) -> a x)")))
+                        (f2 (cdr (xac-parse-lisp "(def (gid a) ((x a)) -> a x)")))
+                        (s1 (xac-dup-scan-forms f1 "a.aln" (map) nil))
+                        (r2 (if (mapp s1) (xac-dup-scan-forms f2 "b.aln" s1 nil) "")))
+                   (and (stringp r2) (fx>= (string-find r2 "Duplicate definition of gid" 0) 0)))))
     (progn
       (if (null cp)
         (print "[SKIP] reader-corpus: tests/reader_corpus.aln not found (run from the repo root)")
@@ -6532,7 +6544,8 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
       (print (cat (if imp-ok "[PASS] " "[FAIL] ") "import-prescan sees import after |...| tokens"))
       (print (cat (if b-ok "[PASS] " "[FAIL] ") "bundle-concat strips per-file byte-0 shebangs safely"))
       (print (cat (if args-ok "[PASS] " "[FAIL] ") "--args accepts one proper list"))
-      (if (and (null e1) (null e2) (null e3) imp-ok b-ok args-ok) 0 1))))
+      (print (cat (if dup-ok "[PASS] " "[FAIL] ") "dup-scan detects cross-file generic (def (f a) ...) duplicates"))
+      (if (and (null e1) (null e2) (null e3) imp-ok b-ok args-ok dup-ok) 0 1))))
 
 ;; Reject --no-typecheck in verification, extraction, rendering, daemon-control, and non-compiling modes.
 (def xac-no-typecheck-conflict-err ((opts xac-Opts)) -> any

@@ -9405,6 +9405,7 @@ xan_vc_eval_vec_lit(St, N) ->
     S2 = xan_st_add_eq_int(al_cdr(Lr), xan_lin_add(xan_lin_var(al_car(Lr)), xan_lin_const((0 - N)))),
     [true | [al_vec([Vid, vec, S2])]].
 
+%% Partition symbolic `or` operand branches into truthy short-circuit results and falsy continuation states.
 xan_vc_eval_or_split_brs(Brs, TbrAcc, FstAcc) ->
     case (Brs =:= nil orelse Brs =:= []) of
         true -> [true | [lists:reverse(TbrAcc) | lists:reverse(FstAcc)]];
@@ -9423,12 +9424,14 @@ end)
             end
     end.
 
+%% Evaluate remaining value-position `or` operands across every falsy path state.
 xan_vc_eval_or_on_sts(Args, Env, Sts, Genv, ExpK, Acc) ->
     case (Sts =:= nil orelse Sts =:= []) of
         true -> [true | lists:reverse(Acc)];
         false -> xan_let_ok((r(xan_vc_eval_or(Args, Env, al_car(Sts), Genv, ExpK)))(), xan_vc_eval_or_on_sts(Args, Env, al_cdr(Sts), Genv, ExpK, xan_rev_append(r, Acc)))
     end.
 
+%% Symbolically evaluate short-circuiting value-position `(or ...)` without duplicating operand effects or capturing temps.
 xan_vc_eval_or(Args, Env, St, Genv, ExpK) ->
     case (Args =:= nil orelse Args =:= []) of
         true -> [true | [al_vec([xan_st_false_id(), bool, St])]];
@@ -9438,12 +9441,14 @@ xan_vc_eval_or(Args, Env, St, Genv, ExpK) ->
         end
     end.
 
+%% Evaluate remaining value-position `and` operands across every truthy path state.
 xan_vc_eval_and_on_sts(Args, Env, Sts, Genv, ExpK, Acc) ->
     case (Sts =:= nil orelse Sts =:= []) of
         true -> [true | lists:reverse(Acc)];
         false -> xan_let_ok((r(xan_vc_eval_and(Args, Env, al_car(Sts), Genv, ExpK)))(), xan_vc_eval_and_on_sts(Args, Env, al_cdr(Sts), Genv, ExpK, xan_rev_append(r, Acc)))
     end.
 
+%% Symbolically evaluate short-circuiting value-position `(and ...)` returning the final operand or false on short-circuit.
 xan_vc_eval_and(Args, Env, St, Genv, ExpK) ->
     case (Args =:= nil orelse Args =:= []) of
         true -> [true | [al_vec([xan_st_true_id(), bool, St])]];

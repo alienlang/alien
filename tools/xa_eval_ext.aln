@@ -8034,15 +8034,19 @@
                 (bind (nb m1 t1) (xae-mac-exp-list crem mmap nlex mid tot menv nil)
                   (xae-mac-exp-match (cdr cls) isrecv mmap lex m1 t1 menv (cons (cons pat nb) acc)))))))))))
 
-;; Macro-expands argument sub-expressions of ->> pipeline steps without altering step head positions.
+;; Macro-expands ->> pipeline steps: expands arguments for symbol-headed steps and head+arguments for compound-headed steps.
 (def xae-mac-exp-tsteps (sts mmap lex mid tot menv acc) (!io !fs !net !exec !actors !jit !try)
   (if (not (pairp sts))
     (values (reverse acc) mid tot)
     (let ((st (car sts)))
-      (if (and (pairp st) (symbolp (car st)))
-        (bind (na m1 t1) (xae-mac-exp-list (cdr st) mmap lex mid tot menv nil)
-          (xae-mac-exp-tsteps (cdr sts) mmap lex m1 t1 menv (cons (cons (car st) na) acc)))
-        (xae-mac-exp-tsteps (cdr sts) mmap lex mid tot menv (cons st acc))))))
+      (cond
+        ((and (pairp st) (symbolp (car st)))
+         (bind (na m1 t1) (xae-mac-exp-list (cdr st) mmap lex mid tot menv nil)
+           (xae-mac-exp-tsteps (cdr sts) mmap lex m1 t1 menv (cons (cons (car st) na) acc))))
+        ((and (pairp st) (pairp (car st)) (xae-proper-list-p st))
+         (bind (ns m1 t1) (xae-mac-exp-list st mmap lex mid tot menv nil)
+           (xae-mac-exp-tsteps (cdr sts) mmap lex m1 t1 menv (cons ns acc))))
+        (t (xae-mac-exp-tsteps (cdr sts) mmap lex mid tot menv (cons st acc)))))))
 
 ;; Core recursive macro expander enforcing lexical shadowing, depth limit (256), and total count limit (200,000).
 (def xae-mac-exp-expr (expr mmap lex step mid tot menv) (!io !fs !net !exec !actors !jit !try)
@@ -11785,6 +11789,15 @@
        (def f ((x (D5 i64))) x)
        1"
       "Type error: type alias expansion limit exceeded"
+      (xae-make-env))
+    ;; ->> parity: macro expansion inside compound-headed steps (head + arguments)
+    (xae-assert-run "thread-compound-head-macro-parity"
+      "(defmacro add10 (x) `(+ ,x 10))
+       (defmacro get-adder (k) `(lambda (x) (+ ,k x)))
+       (list
+         (->> 1 ((lambda (a b) (add10 (+ a b))) (add10 2)))
+         (->> 10 ((get-adder 5))))"
+      (list 23 15)
       (xae-make-env))))
 
 ;; Runs the list of self-test suite names, tallying passes and failures and printing the aggregate summary.
@@ -11895,6 +11908,10 @@
       (progn (xae-print-result (cdr r) raw-flag) 0)
       (progn (print "LispError:" (cdr r)) 1))))
 
+;; Returns the canonical CLI usage line for alien-eval.
+(def xae-usage-line () -> str
+  "Usage: alien-eval --self-test | --eval-file <path> [--call <fn>] [--args <sexp>] [--raw] [--check-contracts] | --eval <expr> [--raw] [--check-contracts] | --help")
+
 ;; Standalone CLI entry point for alien-eval dispatching self-test, file/expr evaluation, distributed test worker, and help.
 (def xa-cli-main () (!io !fs !net !exec !actors !jit !try)
   (let* ((cfg (xae-cli-parse (cdr (sys-argv)) nil nil nil nil nil nil nil nil))
@@ -11913,8 +11930,8 @@
        (print "Error:" (at cfg 1))
        1)
       ((eq mode 'help)
-       (print "Usage: alien-eval --self-test | --eval-file <path> [--call <fn>] [--args <sexp>] [--raw] | --eval <expr> | --help")
+       (print (xae-usage-line))
        0)
       (t
-       (print "Usage: xa_eval_ext --self-test | --eval-file <path> [--call <fn>] [--args <sexp>] [--raw] | --eval <expr>")
+       (print (xae-usage-line))
        1))))

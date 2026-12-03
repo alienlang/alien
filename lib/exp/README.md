@@ -6,7 +6,7 @@ Per Yariv's guidance (*"be wary of adding too many apis to stdlib. maybe add new
 
 1. **Zero Runtime Bloat**: Code in `lib/exp/` adds ZERO bytes to embedded standard library images, runtime binaries, compiler builtins, or runtime primitives.
 2. **Opt-in via `--lib-dir lib`**: Modules are only loaded when explicitly imported using `(import exp.<name>)` or `(import exp.<name> :as <alias>)` with compiler flag `--lib-dir lib`. Unimported modules are never parsed or compiled.
-3. **Pure & Static Capabilities**: Packages are pure by default and strictly capability-checked (`--caps none` compatible where stated). Only `exp.path` is extractable to Lean 4 via `alien --lean` (checked by `tests/exp_pkg_test.sh`); `exp.str` contains f64 literals, so it and its importers (`exp.cli`, `exp.bench`) fail closed in `--lean`/`--verify`. `--sandbox`/`--safe-jit` cannot resolve `lib/` modules: amalgamate the module source into the program first.
+3. **Pure & Static Capabilities**: Packages are pure by default and strictly capability-checked (`--caps none` compatible where stated). Only `exp.path` is extractable to Lean 4 via `alien --lean` (checked by `./tests/run_exp_pkg_test.aln` / `make test-exp`); `exp.str` contains f64 literals, so it and its importers (`exp.cli`, `exp.bench`) fail closed in `--lean`/`--verify`. `--sandbox`/`--safe-jit` cannot resolve `lib/` modules: amalgamate the module source into the program first.
 4. **Evolving Surface**: APIs in `lib/exp/` may evolve as patterns harden across practical Alien applications before any eventual graduation.
 
 ## Available Modules
@@ -23,12 +23,14 @@ Hardened, pure RFC 8259 JSON parser and serializer:
   - Rejects invalid UTF-8 in string literals (overlong forms, CESU-8-encoded surrogates, code points above U+10FFFF).
   - Accepts at most 128 nested arrays/objects (empty or not); 129 levels are rejected.
   - Rejects integer literals longer than 4300 digits (BigInt conversion is quadratic; the cap keeps parsing linear).
-- **Safe Field Accessors** (accept any parsed value: a document that is not an object returns `fallback` instead of raising):
-  - `get-str`: `(get-str m key fallback) -> str`
-  - `get-int`: `(get-int m key fallback) -> i64` (strictly guards 61-bit fixnum range `[-1152921504606846976, 1152921504606846975]` so arbitrary-precision bignums never trigger `-> i64` runtime overflow).
-  - `get-bool`: `(get-bool m key fallback) -> bool`
+- **Safe Field Accessors** (accept any parsed value: a document that is not an object returns `fallback` instead of raising; `json-*` aliases are also exported for every parser/serializer/accessor):
+  - `parse` / `json-parse`: `(parse s) -> (cons t value) | (cons nil err-msg)`
+  - `quote-str` / `json-quote-str`: `(quote-str s) -> str`
+  - `get-str` / `json-get-str`: `(get-str m key fallback) -> str`
+  - `get-int` / `json-get-int`: `(get-int m key fallback) -> i64` (strictly guards 61-bit fixnum range `[-1152921504606846976, 1152921504606846975]` so arbitrary-precision bignums never trigger `-> i64` runtime overflow).
+  - `get-bool` / `json-get-bool`: `(get-bool m key fallback) -> bool`
 - **Safe Serializer**:
-  - `stringify`: serializes maps, vectors, strings, numbers, booleans, and nulls. Safely converts non-finite floats to `null` per standard JSON practice. Bytes that are not valid UTF-8 are written as `\u00XX` escapes (lossy) so the output is always valid JSON text. Non-string map keys are coerced with `str`; a coerced key that collides with a string key (or an earlier coerced key) is dropped, so no member name is ever emitted twice. Nesting deeper than 128 levels raises `exp.json/stringify: nesting depth exceeds 128`.
+  - `stringify` / `json-stringify`: serializes maps, vectors, strings, numbers, booleans, and nulls. Safely converts non-finite floats to `null` per standard JSON practice. Bytes that are not valid UTF-8 are written as `\u00XX` escapes (lossy) so the output is always valid JSON text. Non-string map keys are coerced with `str`; a coerced key that collides with a string key (or an earlier coerced key) is dropped, so no member name is ever emitted twice. Nesting deeper than 128 levels raises `exp.json/stringify: nesting depth exceeds 128`.
 - **Value Helpers**:
   - `json-null`, `json-true`, `json-false`
   - `json-null-p`, `json-true-p`, `json-false-p`, `json-bool-p`
@@ -42,6 +44,7 @@ Pure lexical path manipulation and workspace confinement:
   - `normalize-lexical`: canonicalizes `.`, `..`, and repeated slashes without filesystem access.
   - `segs-safe-p`: verifies relative segments never escape starting depth.
   - `segs-safe-root-p`: checks segments against root depth 0.
+  - `starts-with-p`, `has-nul-p`: prefix check and embedded-NUL guard.
   - `resolve-lexical`: joins the path to the workspace, normalizes it, and only then checks containment, so re-entrant paths such as `/a/b/x/../../b/y` are accepted (as `/a/b/y`) exactly as `exp.fs_safe/resolve-canonical` accepts them; rejects empty workspace, empty path, embedded NUL bytes, and any path that normalizes outside the workspace. `..` above `/` stays at `/`. Normalization joins segments in O(L log N).
 
 ### `exp.jsonl` (`lib/exp/jsonl.aln`)
@@ -49,14 +52,14 @@ Pure JSON Lines (JSONL) parser and formatter:
 - **Capabilities**: Pure, `--caps none` compatible.
 - **Features**:
   - `parse-lines`: parses multi-line JSONL string into a list of parsed JSON values with 1-based line numbers in error messages.
-  - `parse-lines-recover`: lenient parser for streaming / append-only logs (e.g. agent turn logs). If an unexpected process termination causes a truncated tail on the final non-empty line, preceding valid records are recovered and the truncated tail string is returned via `(values (cons t records) tail-str)`. Corruption on interior lines returns standard 1-based line errors.
+  - `parse-lines-recover`: lenient parser for streaming or append-only logs. When the last physical line has no final `\n` and fails to parse, it returns preceding valid records and the raw tail as `(values (cons t records) tail-str)`. The parser cannot distinguish truncation from other corruption on that line. Invalid LF-terminated records return 1-based line errors.
   - `encode-line`: serializes value to JSON and appends `\n`.
   - `encode-lines`: serializes list of values into multi-line JSONL string.
 
 ### `exp.fs_safe` (`lib/exp/fs_safe.aln`)
 Syscall-backed confinement and traversal companion:
 - **Status**: Live & verified (integrated with `sys-lstat`, `sys-readlink`, `sys-readdir`, and `sys-getcwd`).
-- **Capabilities**: `!fs-ro`.
+- **Capabilities**: `!fs-ro !try`.
 - **Advisory only (time-of-check/time-of-use)**: every answer is computed from path strings at one instant. A process that can rename or replace components inside the tree concurrently can make a later `read-file` of an approved path reach a different object. Use these helpers to reject static escapes (symlinks, `..`, unreadable components); they are not a sandbox against concurrent writers. Alien has no descriptor-relative (`openat`/`O_NOFOLLOW`/`RESOLVE_BENEATH`) primitive yet.
 - **Fail-closed resolution**: `sys-lstat` cannot report errno, so a failed `lstat` counts as "missing" only when the parent directory can be listed and lacks the name. An unlistable or unsearchable parent, an entry that is listed but cannot be stat'ed, and a regular file used as an intermediate component (`f.txt/..`) are errors, never "not a symlink". Canonicalization is linear in the number of components (`..` pops a prefix stack; per-call memoization keeps symlink farms cheap), and at most 40 symlinks are followed.
 - **Functions**:
@@ -69,24 +72,26 @@ Syscall-backed confinement and traversal companion:
 Pure WHATWG Server-Sent Events (SSE) parser and OpenAI Chat Completions streaming accumulator:
 - **Capabilities**: Pure, `--caps none` compatible (depends on `exp.json`).
 - **WHATWG SSE Helpers**:
-  - `parse-chunk-line`: `(parse-chunk-line line) -> (cons kind val)` — incremental single-line classifier (`'blank`, `'comment`, `'data`, `'event`, `'id`, `'other`) stripping trailing `\r`/`\n` and one optional leading space after `:`.
-  - `sse-state-init`, `sse-feed-line`, `sse-flush`: pure incremental SSE line-by-line state machine.
-  - `parse-events`: `(parse-events raw-text) -> list` — splits on `\r\n`, `\n`, or `\r`, strips optional UTF-8 BOM, ignores `: comment` lines and NUL `id:` values, joins multi-line `data:` with `\n`, persists `id:`, and flushes on blank lines or EOF.
+  - `parse-chunk-line`: `(parse-chunk-line line) -> (cons kind val)`, incremental single-line classifier (`'blank`, `'comment`, `'data`, `'event`, `'id`, `'other`) stripping trailing `\r`/`\n` and one optional leading space after `:`.
+  - `sse-state-init`, `sse-state-retry`, `sse-feed-line`, `sse-feed-lf-line`, `sse-flush`: pure incremental SSE line-by-line state machine.
+  - `sse-chunk-state-init`, `sse-feed-chunk`, `sse-chunk-events`: incremental arbitrary-chunk streaming SSE state machine.
+  - `parse-events`: `(parse-events raw-text) -> list`, splits on `\r\n`, `\n`, or `\r`, strips optional UTF-8 BOM, ignores `: comment` lines and NUL `id:` values, joins multi-line `data:` with `\n`, persists `id:`, and dispatches on blank lines (incomplete events are discarded at EOF).
 - **OpenAI Streaming Accumulator**:
-  - `openai-state-init`, `openai-state-content`, `openai-state-tool-calls`, `openai-done-p`, `openai-finish-reason`: state constructor and accessors.
-  - `accumulate-openai-event`: `(accumulate-openai-event state data-str) -> (cons t (list next-state delta-str)) | (cons nil err-msg)` — handles `[DONE]`, detects in-stream `{"error": ...}` payloads, rejects malformed JSON, yields immediate `choices[0].delta.content` deltas, and merges `choices[0].delta.tool_calls` across sparse numeric indices, split `function.name` chunks, empty continuation `id`/`name`, and streamed `function.arguments` fragments.
-  - `parse-openai-stream`: `(parse-openai-stream raw-sse) -> (cons t (list content tool-calls)) | (cons nil err-msg)` — full-stream helper rejecting premature streams missing `[DONE]`.
+  - `openai-state-init`, `openai-state-content`, `openai-state-tool-calls`, `openai-state-choice`, `openai-state-choices`, `openai-done-p`, `openai-finish-reason`: state constructor and accessors.
+  - `accumulate-openai-event`: `(accumulate-openai-event state data-str) -> (cons t (list next-state delta-str)) | (cons nil err-msg)`, handles `[DONE]`, detects in-stream `{"error": ...}` payloads, rejects malformed JSON, yields immediate `choices[0].delta.content` deltas, and merges `choices[0].delta.tool_calls` across sparse numeric indices, split `function.name` chunks, empty continuation `id`/`name`, and streamed `function.arguments` fragments.
+  - `parse-openai-stream`: `(parse-openai-stream raw-sse) -> (cons t (list content tool-calls)) | (cons nil err-msg)`, full-stream helper rejecting premature streams missing `[DONE]`.
 
 ### `exp.jsonrpc` (`lib/exp/jsonrpc.aln`)
-Pure, strict JSON-RPC 2.0 frame parser, validator, and single-line encoder (reusable for MSP, MCP, and LSP):
+Pure, strict JSON-RPC 2.0 message parser, validator, and single-line encoder. Transport framing (such as LSP `Content-Length` headers) belongs to the caller: pass only the JSON payload.
 - **Capabilities**: Pure, `--caps none` compatible (depends on `exp.json`).
 - **Standard Error Codes**:
   - `err-parse` (`-32700`), `err-invalid-request` (`-32600`), `err-method-not-found` (`-32601`), `err-invalid-params` (`-32602`), `err-internal` (`-32603`).
-- **Validation & Parsing**:
-  - `valid-id-p`: `(valid-id-p v) -> bool` — accepts only fixnum integers, strings, `nil`, or `'json-null` (rejects floats, booleans, lists, arrays, maps, and out-of-range BigInts).
-  - `parse-frame`: `(parse-frame line) -> (cons t frame-map) | (cons nil err-map)` — validates `"jsonrpc": "2.0"` envelope, classifies `'request`, `'notification`, or `'response` (result/error), or returns structured protocol error (`-32700` / `-32600`) with extracted safe `id` (or `'json-null`).
+- **Validation, Parsing & Dispatch**:
+  - `valid-id-p`: `(valid-id-p v) -> bool`, accepts only fixnum integers, strings, `nil`, or `'json-null` (rejects floats, booleans, lists, arrays, maps, and out-of-range BigInts). Also exports `valid-error-code-p` and `valid-params-p`.
+  - `parse-frame` / `parse-single-frame`: `(parse-frame line) -> (cons t frame-map) | (cons nil err-map)`, validates `"jsonrpc": "2.0"` envelope (including batch frames in `parse-frame`), classifies `'request`, `'notification`, or `'response` (result/error), or returns structured protocol error (`-32700` / `-32600`) with extracted safe `id` (or `'json-null`).
+  - `dispatch-frame`: `(dispatch-frame line handler)` parses and dispatches JSON-RPC frames to a handler callback.
 - **Single-Line Encoders**:
-  - `encode-request`, `encode-notification`, `encode-result`, `encode-error`, `encode-error-data` — emit clean single-line JSON-RPC 2.0 frames with zero unescaped newlines.
+  - `encode-request`, `encode-notification`, `encode-result`, `encode-error`, `encode-error-data`, `encode-batch` (plus non-raising `try-encode-*` counterparts): emit clean single-line JSON-RPC 2.0 frames with zero unescaped newlines.
 
 ## Scripting Extensions (`SCRIPTING.md`)
 

@@ -10186,6 +10186,7 @@ function xanVcEvalVecLit(st, n) {
   return cons(true, [[vid, sym("vec"), s2]]);
 }
 
+/** Partition symbolic `or` operand branches into truthy short-circuit results and falsy continuation states. */
 function xanVcEvalOrSplitBrs(brs, tbrAcc, fstAcc) {
   if ((brs === null)) {
     return cons(true, cons(reverse(tbrAcc), reverse(fstAcc)));
@@ -10205,6 +10206,7 @@ function xanVcEvalOrSplitBrs(brs, tbrAcc, fstAcc) {
   }
 }
 
+/** Evaluate remaining value-position `or` operands across every falsy path state. */
 function xanVcEvalOrOnSts(args, env, sts, genv, expK, acc) {
   if ((sts === null)) {
     return cons(true, reverse(acc));
@@ -10213,6 +10215,7 @@ function xanVcEvalOrOnSts(args, env, sts, genv, expK, acc) {
   }
 }
 
+/** Symbolically evaluate short-circuiting value-position `(or ...)` without duplicating operand effects or capturing temps. */
 function xanVcEvalOr(args, env, st, genv, expK) {
   if ((args === null)) {
     return cons(true, [[xanStFalseId(), sym("bool"), st]]);
@@ -10223,6 +10226,7 @@ function xanVcEvalOr(args, env, st, genv, expK) {
   }
 }
 
+/** Evaluate remaining value-position `and` operands across every truthy path state. */
 function xanVcEvalAndOnSts(args, env, sts, genv, expK, acc) {
   if ((sts === null)) {
     return cons(true, reverse(acc));
@@ -10231,6 +10235,7 @@ function xanVcEvalAndOnSts(args, env, sts, genv, expK, acc) {
   }
 }
 
+/** Symbolically evaluate short-circuiting value-position `(and ...)` returning the final operand or false on short-circuit. */
 function xanVcEvalAnd(args, env, st, genv, expK) {
   if ((args === null)) {
     return cons(true, [[xanStTrueId(), sym("bool"), st]]);

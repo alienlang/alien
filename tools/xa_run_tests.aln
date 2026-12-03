@@ -545,10 +545,11 @@
     ((xrt-def-dash-byte-p (at kw i)) (xrt-all-def-dash-p kw (fx+ i 1) n))
     (t nil)))
 
-;; Test whether a column-0 form head matches def|defun|defmacro|defvar|defconst|defstruct|defn|def-[a-z0-9-]*.
+;; Test whether a column-0 form head matches def|defun|defun-local|defmacro|defvar|defconst|defstruct|defn|def-[a-z0-9-]*.
 (def xrt-def-keyword-p (kw)
   (or (equal kw "def")
       (equal kw "defun")
+      (equal kw "defun-local")
       (equal kw "defmacro")
       (equal kw "defvar")
       (equal kw "defconst")
@@ -583,7 +584,7 @@
     (xrt-scan-name-end ln (fx+ i 1) n)
     i))
 
-;; Extract the top-level defined symbol name from a column-0 source line, or return nil if not a definition.
+;; Extract the top-level defined symbol name from a column-0 source line (plain or generic header), or return nil if not a definition.
 (def xrt-extract-def-name (ln)
   (let ((n (len ln)))
     (if (or (fx< n 5) (not (fx= (at ln 0) 40)))
@@ -594,7 +595,10 @@
                 (fx>= kw-end n)
                 (not (xrt-hws-byte-p (at ln kw-end))))
           nil
-          (let* ((nm-start (xrt-skip-hws ln kw-end n))
+          (let* ((nm0 (xrt-skip-hws ln kw-end n))
+                 (nm-start (if (and (fx< nm0 n) (fx= (at ln nm0) 40))
+                             (xrt-skip-hws ln (fx+ nm0 1) n)
+                             nm0))
                  (nm-end (xrt-scan-name-end ln nm-start n)))
             (if (fx> nm-end nm-start)
               (sub ln nm-start nm-end)
@@ -1411,6 +1415,7 @@
                         "tests/exp_script_pure_test.aln" "tests/exp_script_os_test.aln"
                         "tests/exp_script_raises_test.aln" "tests/exp_pkg_test.aln"
                         "tests/exp_fs_safe_test.aln" "tests/exp_sse_jsonrpc_test.aln"
+                        "tests/exp_sse_regress_test.aln" "tests/exp_jsonrpc_regress_test.aln"
                         "tests/legacy_callgraph_check.aln")))
     (append src-fs
       (append tool-fs
@@ -1869,10 +1874,16 @@
              (_w5 (write-file (sh/path-join dd-tools "t.aln") "(def a (x) 1)\n(defun b () 1)\n(defmacro a (y) 2)\n"))
              (dd2 (xrt-dup-defs-check dd-root))
              (f13 (xrt-st-check (not (fx= (at dd2 0) 0)) "case3b dup_defs_check missed a def/defmacro repeat in tools/" f12))
-             (_w6 (write-file (sh/path-join dd-tools "t.aln") "(def a (x) 1)\n"))
+             (_w6 (write-file (sh/path-join dd-tools "t.aln") "(def (g a) ((x a)) -> a x)\n(defun-local g (x) x)\n"))
+             (dd2b (xrt-dup-defs-check dd-root))
+             (f13b (xrt-st-check (not (fx= (at dd2b 0) 0)) "case3b dup_defs_check missed generic def / defun-local repeat in tools/" f13))
+             (_w6b (write-file (sh/path-join dd-tools "t.aln") "(def (g a) ((x a)) -> a x)\n"))
              (_w7 (write-file (sh/path-join dd-src "xa_b.aln") "(def r () 2)\n(defun q () 2)\n"))
              (dd3 (xrt-dup-defs-check dd-root))
-             (f14 (xrt-st-check (not (fx= (at dd3 0) 0)) "case3b dup_defs_check missed a cross-module repeat in src/" f13))
+             (f14a (xrt-st-check (not (fx= (at dd3 0) 0)) "case3b dup_defs_check missed a cross-module repeat in src/" f13b))
+             (_w7b (write-file (sh/path-join dd-src "xa_b.aln") "(def (q a) ((x a)) -> a x)\n"))
+             (dd3b (xrt-dup-defs-check dd-root))
+             (f14 (xrt-st-check (not (fx= (at dd3b 0) 0)) "case3b dup_defs_check missed a generic cross-module repeat in src/" f14a))
              ;; Case 4: parallel wave (max 2 concurrent, 4 jobs -> throttling + sleep skew + order + LOG_SAVE_PATH)
              (p4-log (sh/path-join tdir "p4.log"))
              (s4a (xrt-run-wave (xrt-new-state t) 2

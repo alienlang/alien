@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 387 fns, 0 structs | 18 effectful]
+# [Alien pure view (python) | 394 fns, 0 structs | 23 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3948,7 +3948,195 @@ def xaire_rt_f64_to_int(fv: float, astk: XaaeArenaStack):
         iv = f64_to_int(fv)
         return (True, [(iv if al_truthy(xaire_fixnum_p(iv)) else xaire_wrap_arena(iv, astk))])
 
+# Resolve dedicated packed-vector and slice entries to the trusted host builtins and their arities.
+def xaire_packed_rt_spec(rname: str):
+    match rname:
+        case "rt_b_i64_vec_from_list":
+            return cons(1, i64_vec_from_list)
+        case "rt_b_i64_vec_make":
+            return cons(2, i64_vec_make)
+        case "rt_b_i64_vecp":
+            return cons(1, i64_vecp)
+        case "rt_b_i64_vec_len":
+            return cons(1, i64_vec_len)
+        case "rt_b_i64_vec_ref":
+            return cons(2, i64_vec_ref)
+        case "rt_b_i64_vec_set" | "rt_fbip_i64_vec_set":
+            return cons(3, i64_vec_set)
+        case "rt_b_i64_vec_sum":
+            return cons(1, i64_vec_sum)
+        case "rt_b_f64_vec_from_list":
+            return cons(1, f64_vec_from_list)
+        case "rt_b_f64_vecp":
+            return cons(1, f64_vecp)
+        case "rt_b_f64_vec_len":
+            return cons(1, f64_vec_len)
+        case "rt_b_f64_vec_ref":
+            return cons(2, f64_vec_ref)
+        case "rt_b_f64_vec_set" | "rt_fbip_f64_vec_set":
+            return cons(3, f64_vec_set)
+        case "rt_b_f64_vec_sum":
+            return cons(1, f64_vec_sum)
+        case "rt_b_f64_vec_dot":
+            return cons(2, f64_vec_dot)
+        case "rt_b_f64_vec_add":
+            return cons(2, f64_vec_add)
+        case "rt_b_f64_vec_mul":
+            return cons(2, f64_vec_mul)
+        case "rt_b_f64_vec_scale":
+            return cons(2, f64_vec_scale)
+        case "rt_b_f64_vec_axpy" | "rt_fbip_f64_vec_axpy":
+            return cons(3, f64_vec_axpy)
+        case "rt_b_f32_vec_from_list":
+            return cons(1, f32_vec_from_list)
+        case "rt_b_f32_vec_make":
+            return cons(2, f32_vec_make)
+        case "rt_b_f32_vecp":
+            return cons(1, f32_vecp)
+        case "rt_b_f32_vec_len":
+            return cons(1, f32_vec_len)
+        case "rt_b_f32_vec_ref":
+            return cons(2, f32_vec_ref)
+        case "rt_b_f32_vec_set" | "rt_fbip_f32_vec_set":
+            return cons(3, f32_vec_set)
+        case "rt_b_f32_vec_sum":
+            return cons(1, f32_vec_sum)
+        case "rt_b_f32_vec_dot":
+            return cons(2, f32_vec_dot)
+        case "rt_b_f32_vec_add":
+            return cons(2, f32_vec_add)
+        case "rt_b_f32_vec_scale":
+            return cons(2, f32_vec_scale)
+        case "rt_b_i32_vec_from_list":
+            return cons(1, i32_vec_from_list)
+        case "rt_b_i32_vec_make":
+            return cons(2, i32_vec_make)
+        case "rt_b_i32_vecp":
+            return cons(1, i32_vecp)
+        case "rt_b_i32_vec_len":
+            return cons(1, i32_vec_len)
+        case "rt_b_i32_vec_ref":
+            return cons(2, i32_vec_ref)
+        case "rt_b_i32_vec_set" | "rt_fbip_i32_vec_set":
+            return cons(3, i32_vec_set)
+        case "rt_b_i32_vec_sum":
+            return cons(1, i32_vec_sum)
+        case "rt_b_i32_vec_dot":
+            return cons(2, i32_vec_dot)
+        case "rt_b_i32_vec_add":
+            return cons(2, i32_vec_add)
+        case "rt_b_u8_vec_from_list":
+            return cons(1, u8_vec_from_list)
+        case "rt_b_u8_vec_make":
+            return cons(2, u8_vec_make)
+        case "rt_b_u8_vecp":
+            return cons(1, u8_vecp)
+        case "rt_b_u8_vec_len":
+            return cons(1, u8_vec_len)
+        case "rt_b_u8_vec_ref":
+            return cons(2, u8_vec_ref)
+        case "rt_b_u8_vec_set" | "rt_fbip_u8_vec_set":
+            return cons(3, u8_vec_set)
+        case "rt_b_u8_vec_sum":
+            return cons(1, u8_vec_sum)
+        case "rt_b_u8_vec_find":
+            return cons(3, u8_vec_find)
+        case "rt_b_slice":
+            return cons(3, slice)
+        case "rt_b_slicep":
+            return cons(1, slicep)
+        case "rt_b_slice_len":
+            return cons(1, slice_len)
+        case "rt_b_slice_ref":
+            return cons(2, slice_ref)
+        case "rt_b_slice_to_string":
+            return cons(1, slice_to_string)
+        case "rt_b_slice_to_symbol":
+            return cons(1, slice_to_symbol)
+        case "rt_b_slice_eq":
+            return cons(2, slice_eq)
+        case _:
+            return None
+
+# Check arena liveness before reifying a tag-1 heap cell or boxed lane from AIR-L memory.
+def xaire_packed_deref(x: Any, dgen: XaaeGenSet, agen: XaaeIntMap, mem: XaaeMemMap):
+    ok, dv = xaire_deref(x, dgen)
+    if (ok is None):
+        return (None, dv)
+    else:
+        gen = (agen.get(nth(1, dv)) if al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) else None)
+        if (numberp(gen) and (gen in dgen)):
+            return (None, [sym("trap"), "arena-use-after-free", "packed runtime operand is in a dead arena"])
+        else:
+            return xaire_deref_mem(dv, dgen, mem)
+
+# Dismantle the VM list spine first (including AIR-L heap pairs); never send VM wrappers to the host builtin.
+def xaire_packed_list(xs: Any, dgen: XaaeGenSet, agen: XaaeIntMap, mem: XaaeMemMap, acc: XaaeAnyList):
+    ok, dv = xaire_packed_deref(xs, dgen, agen, mem)
+    if (ok is None):
+        return (None, dv)
+    elif (dv is None):
+        return (True, reverse(acc))
+    elif (pairp(dv) and (not al_truthy(xaire_raw_p(dv))) and (not al_truthy(xaire_special_val_p(dv)))):
+        return xaire_packed_list(tail(dv), dgen, agen, mem, cons(head(dv), acc))
+    else:
+        return (None, [sym("trap"), "pair", "Expected pair"])
+
+# Dereference argument values, reifying boxed f64 and preserving any VM arena-lifetime trap.
+def xaire_packed_args(xs: XaaeAnyList, dgen: XaaeGenSet, agen: XaaeIntMap, mem: XaaeMemMap, acc: XaaeAnyList):
+    if (xs is None):
+        return (True, reverse(acc))
+    else:
+        ok, dv = xaire_packed_deref(head(xs), dgen, agen, mem)
+        if (ok is None):
+            return (None, dv)
+        else:
+            return xaire_packed_args(tail(xs), dgen, agen, mem, cons(dv, acc))
+
+# Run a checked host builtin and translate its native error into a catchable interpreter trap.
+# !caps: !try
+def xaire_packed_apply(f, args: XaaeAnyList, astk: XaaeArenaStack):
+    r = xa_try((lambda : f(*args)))
+    if al_eq(r[0], sym("ok")):
+        v = r[1]
+        return (True, [(v if ((v is None) or symbolp(v) or al_truthy(xaire_fixnum_p(v))) else xaire_wrap_arena(v, astk))])
+    else:
+        raw = r[1]
+        n = (al_len(raw) if stringp(raw) else 0)
+        msg = (al_sub(raw, 0, al_wrap((n - 1))) if ((n > 0) and al_num_eq(al_at(raw, al_wrap((n - 1))), 10)) else raw)
+        kind = ("bounds" if (al_equal(msg, "Index out of bounds") or (stringp(msg) and (al_len(msg) >= 24) and al_equal(al_sub(msg, 0, 24), "Vector size out of range"))) else ("pair" if al_equal(msg, "Expected pair") else "type"))
+        return (None, [sym("trap"), kind, msg])
+
+# Dispatch constructor and accessor calls through the same fallback for AIR-H, AIR-L and builtin closures.
+# !caps: !try
+def xaire_call_packed_rt(rname: str, spec, vals: XaaeAnyList, st: XaaeAnyList):
+    argc = head(spec)
+    f = tail(spec)
+    dgen = xaire_st_dgen(st)
+    agen = xaire_st_agen(st)
+    mem = xaire_st_mem(st)
+    astk = xaire_st_astk(st)
+    if (not al_num_eq(xaire_list_len(vals), argc)):
+        return (None, [sym("trap"), "arity", (rname + " expects " + str(argc) + " args")])
+    elif ((al_len(rname) >= 10) and al_equal(al_sub(rname, al_wrap((al_len(rname) - 10)), al_len(rname)), "_from_list")):
+        ok, xs = xaire_packed_list(head(vals), dgen, agen, mem, None)
+        if (ok is None):
+            return (None, xs)
+        else:
+            ok2, elems = xaire_packed_args(xs, dgen, agen, mem, None)
+            if (ok2 is None):
+                return (None, elems)
+            else:
+                return xaire_packed_apply(f, [elems], astk)
+    else:
+        ok, args = xaire_packed_args(vals, dgen, agen, mem, None)
+        if (ok is None):
+            return (None, args)
+        else:
+            return xaire_packed_apply(f, args, astk)
+
 # Runtime routine fallback for call.rt / tailcall.rt
+# !caps: !try
 def xaire_call_rt(rname: str, vals: XaaeAnyList, st: XaaeAnyList):
     astk = xaire_st_astk(st)
     dgen = xaire_st_dgen(st)
@@ -4502,6 +4690,40 @@ def xaire_call_rt(rname: str, vals: XaaeAnyList, st: XaaeAnyList):
                     return (True, [None])
         else:
             return (None, [sym("trap"), "arity", "rt_str_range_eq expects 4 args"])
+    elif al_equal(rname, "rt_b_len"):
+        if al_num_eq(xaire_list_len(vals), 1):
+            okd, dv = xaire_deref(head(vals), dgen)
+            if (okd is None):
+                return (None, dv)
+            elif (vecp(dv) or stringp(dv) or mapp(dv) or al_truthy(slicep(dv)) or isinstance(dv, list) or isinstance(dv, list) or isinstance(dv, list) or isinstance(dv, list) or isinstance(dv, list)):
+                return (True, [al_len(dv)])
+            elif al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))):
+                return (True, [xaire_list_len(nth(2, dv))])
+            elif (al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) and al_num_eq(nth(2, dv), 5)):
+                return xaire_call_rt("rt_b_vec_len", vals, st)
+            elif ((dv is None) or (pairp(dv) and (not al_truthy(xaire_raw_p(dv))) and (not al_truthy(xaire_special_val_p(dv)))) or (al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) and al_num_eq(nth(2, dv), 1))):
+                return xaire_rt_list_length(head(vals), dgen, mem, 0)
+            else:
+                return (None, [sym("trap"), "type", "rt_b_len expects a collection"])
+        else:
+            return (None, [sym("trap"), "arity", "rt_b_len expects 1 arg"])
+    elif al_equal(rname, "rt_b_at"):
+        if al_num_eq(xaire_list_len(vals), 2):
+            okd, dv = xaire_deref(head(vals), dgen)
+            if (okd is None):
+                return (None, dv)
+            elif ((dv is None) or (pairp(dv) and (not al_truthy(xaire_raw_p(dv))) and (not al_truthy(xaire_special_val_p(dv)))) or (al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) and al_num_eq(nth(2, dv), 1))):
+                return xaire_call_rt("rt_b_nth", [nth(1, vals), head(vals)], st)
+            elif stringp(dv):
+                return xaire_call_rt("rt_b_char_code_at", vals, st)
+            elif (vecp(dv) or al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) or al_truthy(xaire_tag_head_p(dv, sym("xaire-href")))):
+                return xaire_call_rt("rt_b_vec_ref", vals, st)
+            elif (al_truthy(slicep(dv)) or isinstance(dv, list) or isinstance(dv, list) or isinstance(dv, list) or isinstance(dv, list) or isinstance(dv, list)):
+                return xaire_call_packed_rt(rname, cons(2, at), vals, st)
+            else:
+                return (None, [sym("trap"), "type", "rt_b_at expects an indexed collection"])
+        else:
+            return (None, [sym("trap"), "arity", "rt_b_at expects 2 args"])
     elif al_equal(rname, "rt_b_put"):
         if al_num_eq(xaire_list_len(vals), 3):
             okd, coll = xaire_deref(nth(0, vals), dgen)
@@ -4523,12 +4745,18 @@ def xaire_call_rt(rname: str, vals: XaaeAnyList, st: XaaeAnyList):
                     return (None, idx)
                 else:
                     return (True, [xaire_wrap_arena(vec_set(coll, idx, nth(2, vals)), astk)])
+            elif (isinstance(coll, list) or isinstance(coll, list) or isinstance(coll, list) or isinstance(coll, list) or isinstance(coll, list)):
+                return xaire_call_packed_rt(rname, cons(3, put), vals, st)
             else:
                 return (None, [sym("trap"), "type", "rt_b_put expects map or vec"])
         else:
             return (None, [sym("trap"), "arity", "rt_b_put expects 3 args"])
     else:
-        return (None, [sym("trap"), "user", ("unknown runtime routine: " + rname)])
+        spec = xaire_packed_rt_spec(rname)
+        if (spec is None):
+            return (None, [sym("trap"), "user", ("unknown runtime routine: " + rname)])
+        else:
+            return xaire_call_packed_rt(rname, spec, vals, st)
 
 # Checks that every element in a list is a host number.
 def xaire_all_nums_p(xs: XaaeAnyList) -> bool:
@@ -6107,6 +6335,7 @@ def xaire_exec_call(callee_fn: XaaeAnyList, arg_vals: XaaeAnyList, dsts: XaaeAny
     return xaire_exec_call_clo(callee_fn, arg_vals, None, dsts, is_tail, st)
 
 # Left-folds variadic builtin arithmetic (`+`, `-`, `*`) through two-argument runtime routines.
+# !caps: !try
 def xaire_fold_rt_binop(rname: str, acc: Any, rest: XaaeAnyList, st: XaaeAnyList):
     if (rest is None):
         return (True, [acc])
@@ -6117,7 +6346,16 @@ def xaire_fold_rt_binop(rname: str, acc: Any, rest: XaaeAnyList, st: XaaeAnyList
         else:
             return xaire_fold_rt_binop(rname, head(r), tail(rest), st)
 
-# Dispatches `__xa_b_*` first-class builtin closures (arithmetic, predicates, pairs, vecs, strings, maps) inside `call.clo`.
+# Translate the spelling of a first-class builtin to a packed runtime label, if it is supported.
+def xaire_packed_builtin_label(name: str, i: int, acc: XaaeStrList) -> str:
+    if (i >= al_len(name)):
+        return ("rt_b_" + bytes_concat(reverse(acc)))
+    else:
+        ch = al_at(name, i)
+        return xaire_packed_builtin_label(name, al_wrap((i + 1)), cons(bytes_byte((95 if al_num_eq(ch, 45) else ch)), acc))
+
+# Dispatches `__xa_b_*` first-class builtin closures inside `call.clo`.
+# !caps: !try
 def xaire_call_builtin_vals(bname: str, vals: XaaeAnyList, st: XaaeAnyList):
     dgen = xaire_st_dgen(st)
     astk = xaire_st_astk(st)
@@ -6258,12 +6496,21 @@ def xaire_call_builtin_vals(bname: str, vals: XaaeAnyList, st: XaaeAnyList):
         return xaire_call_rt("rt_b_map_has", vals, st)
     elif al_equal(bname, "map-put"):
         return xaire_call_rt("rt_b_map_put", vals, st)
+    elif al_equal(bname, "len"):
+        return xaire_call_rt("rt_b_len", vals, st)
+    elif al_equal(bname, "at"):
+        return xaire_call_rt("rt_b_at", vals, st)
     elif al_equal(bname, "put"):
         return xaire_call_rt("rt_b_put", vals, st)
     elif al_equal(bname, "reverse"):
         return xaire_call_rt("rt_fbip_reverse", vals, st)
     else:
-        return (sym("unknown"), None)
+        rname = xaire_packed_builtin_label(bname, 0, None)
+        spec = xaire_packed_rt_spec(rname)
+        if (spec is None):
+            return (sym("unknown"), None)
+        else:
+            return xaire_call_packed_rt(rname, spec, vals, st)
 
 # AIR SSA identifiers are strings. Symbol keys keep the result-count
 # tables separate from every identifier the parser can introduce.
@@ -6429,7 +6676,7 @@ def xaire_exec_write_stdout(vals: XaaeAnyList, dsts: XaaeAnyList, is_tail: bool,
                 return (None, [sym("xaire-halt"), res, xaire_st_tc(st1)])
 
 # Executes `rt_b_xa_try` / `__xa_b_xa-try`: validates closure before installing a `'try-frame` catch barrier and invokes the 0-arg thunk.
-# !caps: !io
+# !caps: (!io !try)
 def xaire_exec_xa_try(vals: XaaeAnyList, dsts: XaaeAnyList, is_tail: bool, st: XaaeAnyList):
     if (not al_num_eq(xaire_list_len(vals), 1)):
         return (None, [sym("trap"), "arity", "rt_b_xa_try expects 1 arg"])
@@ -6454,7 +6701,7 @@ def xaire_exec_xa_try(vals: XaaeAnyList, dsts: XaaeAnyList, is_tail: bool, st: X
 
 # Dispatches closure calls to AIR module functions (matching explicit, captured, or self-passing
 # arity) or to `__xa_b_*` builtin routines.
-# !caps: !io
+# !caps: (!io !try)
 def xaire_exec_clo_call(clo_v: Any, call_args: XaaeAnyList, dsts: XaaeAnyList, is_tail: bool, st: XaaeAnyList):
     ok, dc = xaire_deref(clo_v, xaire_st_dgen(st))
     if (ok is None):
@@ -6519,7 +6766,7 @@ def xaire_flatten_apply_args(args: XaaeAnyList, dgen: XaaeGenSet, mem: XaaeMemMa
         return xaire_flatten_apply_args(tail(args), dgen, mem, cons(head(args), acc))
 
 # Main instruction dispatcher executing one AIR-H or AIR-L non-terminator instruction and returning updated state or a trap.
-# !caps: !io
+# !caps: (!io !try)
 def xaire_exec_inst(inst: XaaeAnyList, st: XaaeAnyList):
     dsts = nth(1, inst)
     op = nth(2, inst)
@@ -7821,7 +8068,7 @@ def xaire_ret_result_count(attrs: XaaeAnyList, env: XaaeEnvMap):
 
 # Main terminator dispatcher for `jump`, `br`, `switch`, `ret`, `tailcall*`, `trap`, `h.case`,
 # `unreachable`, and cross-function `h.catch-ret` with call-stack/arena unwinding and evacuation.
-# !caps: !io
+# !caps: (!io !try)
 def xaire_exec_term(term: XaaeAnyList, st: XaaeAnyList):
     op = nth(1, term)
     args = nth(2, term)
@@ -8093,7 +8340,7 @@ def xaire_fmt_trap_vals(vals: XaaeAnyList, dgen: XaaeGenSet, mem: XaaeMemMap, ac
             return xaire_fmt_trap_vals(tail(vals), dgen, mem, cons(s, acc))
 
 # Main trampoline step loop (100% tail-recursive), returning (values outcome final-tc) with `xa-try` trap unwinding.
-# !caps: !io
+# !caps: (!io !try)
 def xaire_step_loop(st: XaaeAnyList):
     if (xaire_st_fuel(st) <= 0):
         return ([sym("trap"), "fuel", "fuel limit exhausted"], xaire_st_tc(st))
@@ -8190,7 +8437,7 @@ def xaire_tc_captured_stdout(tc: XaaeMemMap) -> str:
 
 # Materializes raw data, selects the entry function, binds coerced CLI args, and runs the step loop
 # with optional stdout capture into TC slot -3 (returning `(values outcome captured-stdout)`).
-# !caps: !io
+# !caps: (!io !try)
 def xaire_eval_module_opts(mod: XaaeAnyList, fn_name_opt: Any, cli_args: XaaeAnyList, fuel: Any, check_facts: bool, capture_io: bool):
     mdata0 = nth(2, mod)
     fmap = nth(3, mod)
@@ -8223,13 +8470,13 @@ def xaire_eval_module_opts(mod: XaaeAnyList, fn_name_opt: Any, cli_args: XaaeAny
 
 # Materializes raw data, selects the entry function (`--call`, `xa_main`, `main`, or first func),
 # binds coerced CLI args, and starts the trampoline step loop.
-# !caps: !io
+# !caps: (!io !try)
 def xaire_eval_module(mod: XaaeAnyList, fn_name_opt: Any, cli_args: XaaeAnyList, fuel: Any, check_facts: bool) -> XaaeAnyList:
     res, _out = xaire_eval_module_opts(mod, fn_name_opt, cli_args, fuel, check_facts, None)
     return res
 
 # Parses an AIR module source string and executes it, turning parse failures into `(trap "parse" ...)` results.
-# !caps: !io
+# !caps: (!io !try)
 def xaire_run_src(src: Any, fn_name: Any, args: XaaeAnyList, fuel: Any, check_facts: bool) -> XaaeAnyList:
     mr = xaire_parse_module(src)
     if al_truthy(xaire_err_p(mr)):
@@ -8238,7 +8485,7 @@ def xaire_run_src(src: Any, fn_name: Any, args: XaaeAnyList, fuel: Any, check_fa
         return xaire_eval_module(tail(mr), fn_name, args, fuel, check_facts)
 
 # Parses and runs an AIR module with stdout capture enabled, returning `(values outcome captured-stdout)`.
-# !caps: !io
+# !caps: (!io !try)
 def xaire_run_src_io(src: Any, fn_name: Any, args: XaaeAnyList, fuel: Any, check_facts: bool):
     mr = xaire_parse_module(src)
     if al_truthy(xaire_err_p(mr)):
@@ -8262,7 +8509,7 @@ def xaire_res_ok_str(res: XaaeAnyList) -> str:
         return ("(fact-fail " + (format_sexp(nth(1, res)) + ")"))
 
 # Executes one self-test AIR module against an expected result tag/value and records its pass/fail entry.
-# !caps: !io
+# !caps: (!io !try)
 def xaire_st_check(name: str, src: str, fn: Any, args: XaaeAnyList, fuel: Any, chk: bool, exp_tag: str, exp_val: str, acc: XaaeAnyList) -> XaaeAnyList:
     res, _out = xaire_run_src_io(src, fn, args, fuel, chk)
     tag = head(res)
@@ -8270,7 +8517,7 @@ def xaire_st_check(name: str, src: str, fn: Any, args: XaaeAnyList, fuel: Any, c
     return cons([name, pass_, xaire_res_ok_str(res), exp_val], acc)
 
 # Executes one self-test AIR module with stdout capture and verifies both outcome and exact stdout bytes.
-# !caps: !io
+# !caps: (!io !try)
 def xaire_st_check_io(name: str, src: str, fn: Any, args: XaaeAnyList, fuel: Any, chk: bool, exp_tag: str, exp_val: str, exp_out: str, acc: XaaeAnyList) -> XaaeAnyList:
     res, out = xaire_run_src_io(src, fn, args, fuel, chk)
     tag = head(res)
@@ -8280,7 +8527,7 @@ def xaire_st_check_io(name: str, src: str, fn: Any, args: XaaeAnyList, fuel: Any
 
 # Runs the built-in AIR-H, AIR-L, TCO, arena, catch-ret, IEEE-754/FMA, SIMD, atomic,
 # fact-check, and privileged-op regression suite.
-# !caps: !io
+# !caps: (!io !try)
 def xaire_run_all_self_tests() -> XaaeAnyList:
     acc = None
     m1 = "(air-module m1\n                (func sum-list ((xs val) (acc val)) -> (val)\n                  (block entry ((xs val) (acc val))\n                    (= (c b1) (h.null? xs))\n                    (br c done step))\n                  (block done () (ret acc))\n                  (block step ()\n                    (= p (h.refine xs (kind pair)))\n                    (= tl (h.cdr p))\n                    (= hd (h.car p))\n                    (= s (h.add acc hd))\n                    (jump entry tl s)))\n                (func xa_main () -> (val)\n                  (block entry ()\n                    (= n0 (h.const nil))\n                    (= c4 (h.const 40)) (= l4 (h.cons c4 n0))\n                    (= c3 (h.const 30)) (= l3 (h.cons c3 l4))\n                    (= c2 (h.const 20)) (= l2 (h.cons c2 l3))\n                    (= c1 (h.const 10)) (= l1 (h.cons c1 l2))\n                    (= z (h.const 0))\n                    (= r (call sum-list l1 z))\n                    (ret r))))"
@@ -8486,10 +8733,10 @@ def xaire_report_self_tests(results: XaaeAnyList, pass_cnt: int, fail_cnt: int) 
             print_err(("FAIL " + (nm + (": got=" + (got + (" expected=" + exp))))))
             return xaire_report_self_tests(tail(results), pass_cnt, al_wrap((fail_cnt + 1)))
 
-# Prints `xa_air_eval` CLI usage and supported flags to stdout and returns exit code 0.
+# Prints `alien-air-eval` CLI usage and supported flags to stdout and returns exit code 0.
 # !caps: !io
 def xaire_print_help() -> int:
-    print("Usage: xa_air_eval [OPTIONS]")
+    print("Usage: alien-air-eval [OPTIONS]")
     print("  --self-test           Run built-in AIR-H + AIR-L + fact-check self-test suite")
     print("  --file <path>         Load AIR module from file")
     print("  --eval '<air-mod>'    Load AIR module from string")
@@ -8586,7 +8833,7 @@ def xaire_parse_cli_args_str(s: Any) -> XaaeParseRes:
 # Prints a CLI usage error to stderr and returns exit code 2.
 # !caps: !io
 def xaire_usage_err(msg: str) -> int:
-    print_err(("xa_air_eval: error: " + msg))
+    print_err(("alien-air-eval: error: " + msg))
     return 2
 
 # Read an AIR module from a regular file, mapping stat/read failures to a CLI diagnostic.
@@ -8617,7 +8864,7 @@ def xa_cli_main() -> int:
         else:
             src_res = (xaire_ok(cfg.get("eval")) if (not (cfg.get("eval") is None)) else xaire_read_cli_file(cfg.get("file")))
             if al_truthy(xaire_err_p(src_res)):
-                print_err(("xa_air_eval: error: " + tail(src_res)))
+                print_err(("alien-air-eval: error: " + tail(src_res)))
                 return 1
             else:
                 ar = xaire_parse_cli_args_str(cfg.get("args"))

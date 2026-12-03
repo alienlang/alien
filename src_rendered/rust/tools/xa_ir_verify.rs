@@ -2532,7 +2532,7 @@ pub fn xav_static_data_tag_p(lbl: Val, tag: i64, code_lbls: XaiStrSet) -> bool {
     }
 }
 
-/// Known non-fixnum mov-rrip data labels (symbols, empty string, bigints, quoted constants — not xg_* globals)
+/// Known non-fixnum mov-rrip data labels (symbols, empty string, bigints, quoted constants; not xg_* globals)
 pub fn xav_rrip_nonfx_lbl_p(lbl: Val) -> Val {
     (if stringp(lbl) { (if (lbl == "rt_val_t") { true } else { (if (lbl == "rt_val_empty_str") { true } else { al_or(xav_str_starts_with_p(lbl, "xsym_"), || al_or(xav_str_starts_with_p(lbl, "xbig_"), || al_or(xav_str_starts_with_p(lbl, "xq_"), || al_or(xav_str_contains_p(lbl, "_xsym_"), || al_or(xav_str_contains_p(lbl, "_xbig_"), || xav_str_contains_p(lbl, "_xq_")))))) }) }) } else { None })
 }
@@ -3648,7 +3648,7 @@ pub fn xav_fmt_ir_loop(insts: Vec<Val>, acc: XaiStrList) -> String {
     }
 }
 
-/// Exhaustive generator helpers (all 139 opcodes, tricky REX/ModRM/SIB/VEX edge cases!)
+/// Exhaustive generator helpers (all 174 active opcodes in 0..176, tricky REX/ModRM/SIB/VEX edge cases!)
 /// Emit mov-rm, mov-mr, and lea-rm test cases across displacements for one base register.
 pub fn xav_gen_mov_rm_mr_disps(base: i64, disps: XaiIntList, acc: Vec<Val>) -> Vec<Val> {
     if disps.is_none() {
@@ -3929,8 +3929,8 @@ pub fn xav_gen_r5_ops(ccs: XaiStrList, a0: Vec<Val>) -> Vec<Val> {
     xav_gen_cross(176, vec![vec![0, 8, 15], vec![0, 7, 12], vec![0, 8, 15]], __th_28)
 }
 
-/// Build exhaustive executable IR covering ALL 109 executable opcodes (0..45, 51..113)
-/// plus the R5 opcodes 140..150 and indexed-with-displacement forms (40..45, 120, 148)
+/// Build exhaustive executable IR covering all 169 executable opcodes in 0..176 (excluding data pseudos 46..50 and
+/// reserved 146, 147, 149) plus indexed-with-displacement forms (40..45, 120, 148).
 pub fn xav_build_enc_code_ir() -> Vec<Val> {
     let ccs = vec!["e", "ne", "l", "le", "g", "ge", "b", "be", "a", "ae", "o", "no", "s", "ns"];
     let tricky_bases = vec![0, 3, 4, 5, 8, 12, 13, 15];
@@ -4022,7 +4022,7 @@ pub fn xav_build_enc_code_ir() -> Vec<Val> {
     reverse(a_77)
 }
 
-/// Build IR for xa-check-enc-sizes covering ALL 139 opcodes 0..138 (adds data pseudos 46..50!)
+/// Build IR for xa-check-enc-sizes covering all 174 active opcodes in 0..176 (adds data pseudos 46..50).
 pub fn xav_build_enc_all114_ir() -> Vec<Val> {
     let tail_2: Vec<Val> = vec![vec![50], vec![46, 123456789], vec![47, "_start"], vec![48, "hello_alien"], vec![49, 13], vec![50], vec![51]];
     xav_append_fast(xav_build_enc_code_ir(), tail_2)
@@ -7860,7 +7860,7 @@ pub fn xav_run_self_test(comp: String, td: String, verbose: Val, jobs: i64) -> V
 /// Print CLI usage and option descriptions for alien-ir-verify.
 // !caps: !io
 pub fn xav_print_help() -> Val {
-    print("Alien Pure Native Live IR + AIR/MIR CFG Verifier & 139+R5-Opcode Encoder Cross-Checker");
+    print("Alien Pure Native Live IR + AIR/MIR CFG Verifier & 0..176 (174-Opcode) Encoder Cross-Checker");
     print("");
     print("Usage: alien-ir-verify [options]");
     print("  --file <aln>        Dump & verify live IR (-O1 & -O2; or AIR/MIR with --air) of a .aln file");
@@ -7870,7 +7870,7 @@ pub fn xav_print_help() -> Val {
     print("  --air-file <dump>   Directly verify a dumped AIR module or xa-air-mir-dump S-expression file");
     print("  --ir-file <ir>      Directly verify a dumped legacy IR S-expression file");
     print("  --check-encoder     Run exhaustive opcode size + ELF64 vs GAS cross-check");
-    print("  --self-test         Run legacy (4x2 + 75 neg), AIR/MIR (4x2+3xO2 + 63 neg) & encoder cross-check");
+    print("  --self-test         Run legacy (4x2 + 80 neg + 9 gcd), AIR/MIR (4x2+3xO2 + 71 neg) & encoder cross-check");
     print("  --jobs <N>          Parallel worker threads for --self-test / --air (1..16, default: 8)");
     print("  --compiler <path>   Compiler binary (default: next to this executable)");
     print("  --verbose, -v       Print per-target verification details");

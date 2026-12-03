@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 899 fns, 0 structs | 135 effectful]
+# [Alien pure view (python) | 903 fns, 0 structs | 136 effectful]
 # effects: sys-exec=2, xa-jit-call=2, io=8
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -3658,7 +3658,7 @@ def xa_xao_enc_text(codeinsts):
     r = xa_xao_enc_text_chs(codeinsts)
     return [nth(0, r), xa_chunks_to_hex_loop(nth(1, r), None), nth(2, r), nth(3, r)]
 
-# Encode XAO `.text` IR into `(length raw-bytes defs rels)` for binary-format `XAO6` objects.
+# Encode XAO `.text` IR into `(length raw-bytes defs rels)` for binary-format `XAO7` objects.
 def xa_xao_enc_text_bin(codeinsts):
     r = xa_xao_enc_text_chs(codeinsts)
     return [nth(0, r), xa_chunks_to_bytes(nth(1, r)), nth(2, r), nth(3, r)]
@@ -3697,7 +3697,7 @@ def xa_xao_enc_data(datainsts):
     r = xa_xao_enc_data_chs(datainsts)
     return [nth(0, r), xa_chunks_to_hex_loop(nth(1, r), None), nth(2, r), nth(3, r)]
 
-# Encode XAO data IR into `(length raw-bytes defs rels)` for binary-format `XAO6` objects.
+# Encode XAO data IR into `(length raw-bytes defs rels)` for binary-format `XAO7` objects.
 def xa_xao_enc_data_bin(datainsts):
     r = xa_xao_enc_data_chs(datainsts)
     return [nth(0, r), xa_chunks_to_bytes(nth(1, r)), nth(2, r), nth(3, r)]
@@ -4036,7 +4036,7 @@ def xa_xao_opt_hooks(mod, force_2):
         else:
             return mod
 
-# Emit `n` zero bytes using 8-byte, 4-byte, and 1-byte chunks for binary `XAO6` payloads.
+# Emit `n` zero bytes using 8-byte, 4-byte, and 1-byte chunks for binary `XAO7` payloads.
 def xa_zero_bytes_loop(n, acc):
     if (n <= 0):
         return acc
@@ -4089,7 +4089,7 @@ def xa_xao6_hex_nib(c):
     elif ((c >= 65) and (c <= 70)):
         return al_wrap((c - 55))
     else:
-        raise RuntimeError("Invalid hex digit in XAO6")
+        raise RuntimeError("Invalid hex digit in XAO7")
 
 # Decode the trailing `< 4` bytes of a hex string into raw bytes.
 def xa_xao6_hex_dec_tail(s, i, end, acc):
@@ -4137,7 +4137,7 @@ def xa_xao6_str_cmp_loop(a, b, i, lim):
         else:
             return 1
 
-# Strict lexicographical `<` predicate on strings for deterministic `XAO6` table sorting.
+# Strict lexicographical `<` predicate on strings for deterministic `XAO7` table sorting.
 def xa_xao6_str_lt_(a, b):
     la = al_len(a)
     lb = al_len(b)
@@ -4188,7 +4188,7 @@ def xa_xao6_msort_str_runs(runs: list[XaCompStrList]) -> XaCompStrList:
     else:
         return xa_xao6_msort_str_runs(xa_xao6_merge_str_pass(runs, None))
 
-# Deterministically sort a list of strings via natural merge sort for `XAO6` binary maps.
+# Deterministically sort a list of strings via natural merge sort for `XAO7` binary maps.
 def xa_xao6_sort_str_list(xs: XaCompStrList) -> XaCompStrList:
     if ((xs is None) or (tail(xs) is None)):
         return xs
@@ -4251,7 +4251,7 @@ def xa_xao6_has_start_def(defs):
     else:
         return xa_xao6_has_start_def(tail(defs))
 
-# Check whether an object ID has the `o*_` prefix used to distinguish module-private symbols in `XAO6`.
+# Check whether an object ID has the `o*_` prefix used to distinguish module-private symbols in `XAO7`.
 def xa_xao6_obj_has_local_pfx(obj_id):
     n = al_len(obj_id)
     return (al_bool((n >= 3)) and (al_bool((not al_equal(obj_id, "_runtime"))) and (al_bool(al_num_eq(al_at(obj_id, 0), 111)) and al_bool(al_num_eq(al_at(obj_id, al_wrap((n - 1))), 95)))))
@@ -4260,7 +4260,7 @@ def xa_xao6_obj_has_local_pfx(obj_id):
 def xa_xao6_is_private_sym(sym_2, obj_id, has_pfx, is_text):
     return al_or((string_eq_at(sym_2, 0, obj_id) if al_truthy(has_pfx) else None), lambda: (string_eq_at(sym_2, 0, "xbody:") if al_truthy(is_text) else None))
 
-# Split section definitions into binary public entries and an internal local-offset map (`bit31 | sec<<29 | off`) for `XAO6`.
+# Split section definitions into binary public entries and an internal local-offset map (`bit31 | sec<<29 | off`) for `XAO7`.
 def xa_xao6_split_defs_loop(defs, obj_id, has_pfx, sec, sec_len, loc_map, gacc):
     if (defs is None):
         return cons(("" if (gacc is None) else bytes_concat(reverse(gacc))), loc_map)
@@ -4294,7 +4294,7 @@ def xa_xao6_split_cdata_defs_loop(defs, obj_id, has_pfx, clen, loc_map, xclo_map
         else:
             return xa_xao6_split_cdata_defs_loop(tail(defs), obj_id, has_pfx, clen, loc_map, xclo_map, cons(sym_2, cons(bytes_u32(al_len(sym_2)), cons(bytes_u32(off), gacc))), xacc)
 
-# Map AArch64 relocation tag strings (`CALL26`/`JUMP26`/`ADR21`/`ABS64`) to their 2-bit `XAO6` kind codes (0..3).
+# Map AArch64 relocation tag strings (`CALL26`/`JUMP26`/`ADR21`/`ABS64`) to their 2-bit `XAO7` kind codes (0..3).
 def xa_xao6_a64_rel_kind(tag):
     if al_equal(tag, "TEXT_REL_A64_CALL26"):
         return 0
@@ -4307,7 +4307,7 @@ def xa_xao6_a64_rel_kind(tag):
     else:
         raise RuntimeError(("Unknown AArch64 reloc tag: " + tag))
 
-# Pack AArch64 relocation kind and 29-bit byte offset into a single 32-bit word `(kind<<29 | off)` for `XAO6`.
+# Pack AArch64 relocation kind and 29-bit byte offset into a single 32-bit word `(kind<<29 | off)` for `XAO7`.
 def xa_xao6_pack_a64_trels(rels, acc):
     if (rels is None):
         return reverse(acc)
@@ -4319,9 +4319,9 @@ def xa_xao6_pack_a64_trels(rels, acc):
         if ((off >= 0) and (off < 536870912) and (al_num_eq(kind, 3) or al_num_eq((off & 3), 0))):
             return xa_xao6_pack_a64_trels(tail(rels), cons(cons((al_wrap((kind << 29)) | off), sym_2), acc))
         else:
-            raise RuntimeError(("Malformed AArch64 XAO6 text reloc offset: " + str(off)))
+            raise RuntimeError(("Malformed AArch64 XAO7 text reloc offset: " + str(off)))
 
-# Resolve relocations against local definitions or intern external symbol names into a compact index table for `XAO6`.
+# Resolve relocations against local definitions or intern external symbol names into a compact index table for `XAO7`.
 def xa_xao6_intern_rels_loop(rels, loc_map, smap, srev, cnt, out):
     if (rels is None):
         return [reverse(out), smap, srev, cnt]
@@ -4347,7 +4347,7 @@ def xa_xao6_pack_rel_pairs_loop(rps, acc):
         p = head(rps)
         return xa_xao6_pack_rel_pairs_loop(tail(rps), cons(bytes_u32(tail(p)), cons(bytes_u32(head(p)), acc)))
 
-# Sort x86-64 relocations by offset and serialize them into `XAO6` binary format.
+# Sort x86-64 relocations by offset and serialize them into `XAO7` binary format.
 def xa_xao6_pack_rel_pairs(rps):
     if (rps is None):
         return ""
@@ -4369,7 +4369,7 @@ def xa_xao6_untag_rel_pairs(tagged, acc):
     else:
         return xa_xao6_untag_rel_pairs(tail(tagged), cons(tail(head(tagged)), acc))
 
-# Sort AArch64 relocations by their 29-bit byte offset and pack them into `XAO6` binary format.
+# Sort AArch64 relocations by their 29-bit byte offset and pack them into `XAO7` binary format.
 def xa_xao6_pack_rel_pairs_a64(rps):
     if (rps is None):
         return ""
@@ -4384,7 +4384,7 @@ def xa_xao6_pack_syms_loop(syms, acc):
         s = head(syms)
         return xa_xao6_pack_syms_loop(tail(syms), cons(s, cons(bytes_u32(al_len(s)), acc)))
 
-# Serialize exported function records into `XAO6` binary format, replacing local closure/name refs with direct offsets when possible.
+# Serialize exported function records into `XAO7` binary format, replacing local closure/name refs with direct offsets when possible.
 def xa_xao6_pack_exports_loop(names, mod, loc_map, xclo_map, acc):
     if (names is None):
         if (acc is None):
@@ -4419,7 +4419,7 @@ def xa_xao6_pack_u64_map_loop(keys: XaCompStrList, mp: XaCompU64Map, acc: XaComp
         k = head(keys)
         return xa_xao6_pack_u64_map_loop(tail(keys), mp, cons(bytes_u64(mp.get(k)), cons(k, cons(bytes_u32(al_len(k)), acc))))
 
-# Sort and serialize a string-to-u64 metadata map for `XAO6` uniqueness/capability sections.
+# Sort and serialize a string-to-u64 metadata map for `XAO7` uniqueness/capability sections.
 def xa_xao6_pack_u64_map(mp: XaCompU64Map) -> str:
     keys = map_keys(mp)
     if (keys is None):
@@ -4427,7 +4427,7 @@ def xa_xao6_pack_u64_map(mp: XaCompU64Map) -> str:
     else:
         return xa_xao6_pack_u64_map_loop(xa_xao6_sort_str_list(keys), mp, None)
 
-# Collect exported functions' unique-parameter bitmasks into a map for `XAO6`.
+# Collect exported functions' unique-parameter bitmasks into a map for `XAO7`.
 def xa_xao6_collect_uexp(names, utbl, acc):
     if (names is None):
         return acc
@@ -4440,7 +4440,7 @@ def xa_xao6_collect_uexp(names, utbl, acc):
             umask = xa_xao_pu_mask(head(tail(uhit)), 0, 0)
             return xa_xao6_collect_uexp(tail(names), utbl, (map_put(acc, string_downcase(fname), umask) if (umask > 0) else acc))
 
-# Convert `(name . mask)` pairs into a lowercased map for `XAO6` serialization.
+# Convert `(name . mask)` pairs into a lowercased map for `XAO7` serialization.
 def xa_xao6_pairs_to_map[V](pairs: XaCompStrAlist[V], mp: dict[str, V]) -> dict[str, V]:
     if (pairs is None):
         return mp
@@ -4448,7 +4448,7 @@ def xa_xao6_pairs_to_map[V](pairs: XaCompStrAlist[V], mp: dict[str, V]) -> dict[
         p = head(pairs)
         return xa_xao6_pairs_to_map(tail(pairs), map_put(mp, string_downcase(head(p)), tail(p)))
 
-# Collect caller-checked extern uniqueness bitmasks into a map for `XAO6`.
+# Collect caller-checked extern uniqueness bitmasks into a map for `XAO7`.
 def xa_xao6_collect_uchk(mod):
     globs = xa_cmod_xcmglobs(mod)
     if (globs is None):
@@ -4456,7 +4456,7 @@ def xa_xao6_collect_uchk(mod):
     else:
         return xa_xao6_pairs_to_map(xa_xao_collect_checked_uniq(map_keys(globs), globs, None), {})
 
-# Collect exported functions' required capability bitmasks into a map for `XAO6`.
+# Collect exported functions' required capability bitmasks into a map for `XAO7`.
 def xa_xao6_collect_cexp(names, mod, acc):
     if (names is None):
         return acc
@@ -4471,7 +4471,7 @@ def xa_xao6_collect_cexp(names, mod, acc):
         cmask = (xmask | xa_caps_to_mask(dcaps))
         return xa_xao6_collect_cexp(tail(names), mod, (map_put(acc, low, cmask) if (cmask > 0) else acc))
 
-# Collect caller-checked extern capability bitmasks into a map for `XAO6`.
+# Collect caller-checked extern capability bitmasks into a map for `XAO7`.
 def xa_xao6_collect_cchk(mod):
     globs = xa_cmod_xcmglobs(mod)
     if (globs is None):
@@ -5055,7 +5055,7 @@ def xa_air_xao_x64_flatten_irs(irs, mod, acc):
         return xa_air_xao_x64_flatten_irs(tail(irs), mod, xa_rev_prepend(opt, acc))
 
 # Emit pre-interned `(weight qid . datum)` quotes in order as straight-line `xq_*` slot stores onto a reverse IR
-# accumulator, using M4b's buffer-based quote emitter so AIR XAO6 init never reaches the legacy code generator.
+# accumulator, using M4b's buffer-based quote emitter so AIR XAO7 init never reaches the legacy code generator.
 def xa_air_xao_x64_quotes_buf(wquos, qenv, acc):
     if (wquos is None):
         return acc
@@ -10769,7 +10769,45 @@ def xa_air_m4a_compile_init_program(cmod, top_fn, sst):
     smod3 = xa_cmod_upd(smod2b, _code, None)
     return cons(smod3, sst2)
 
-# Compile forms into a self-contained M4a x86-64 ELF64 binary backed by the minimal AIR core runtime, honoring
+# True if a relocation names a runtime symbol that the minimal M4a image does not define.
+def xa_air_m4a_missing_rt_label_p(lbl, tbl):
+    return (stringp(lbl) and (al_bool((al_len(lbl) >= 3)) and (al_equal(al_sub(lbl, 0, 3), "rt_") and al_bool((xa_lbl_get_val(lbl, tbl) is None)))))
+
+# Scan the serial M4a code stream's deferred rel32/RIP-relative references.
+def xa_air_m4a_missing_code_rt_p(rev_code, tbl):
+    if (rev_code is None):
+        return None
+    else:
+        chunk = head(rev_code)
+        if (pairp(chunk) and al_truthy(xa_air_m4a_missing_rt_label_p(head(chunk), tbl))):
+            return True
+        else:
+            return xa_air_m4a_missing_code_rt_p(tail(rev_code), tbl)
+
+# Include absolute runtime relocations in static closure and export data.
+def xa_air_m4a_missing_data_rt_p(data, tbl):
+    if (data is None):
+        return None
+    else:
+        ins = head(data)
+        if (al_equal(head(ins), 47) and al_truthy(xa_air_m4a_missing_rt_label_p(nth(1, ins), tbl))):
+            return True
+        else:
+            return xa_air_m4a_missing_data_rt_p(tail(data), tbl)
+
+# Keep the historical small runtime for core-only binaries; link the shared full runtime on demand.
+# Inspect emitted relocations rather than maintaining a separate list of AIR-lowering dependencies.
+# !caps: (!jit !try)
+def xa_air_m4a_finish_elf(sst, rtdata, udata, cmod, prof):
+    rt = xa_norm_insts(rtdata)
+    user = xa_norm_insts(udata)
+    tbl = xa_air_m4b_collect_data_lbls(user, xa_air_m4b_collect_data_lbls(rt, nth(1, sst)))
+    if (al_truthy(xa_air_m4a_missing_code_rt_p(nth(2, sst), tbl)) or al_truthy(xa_air_m4a_missing_data_rt_p(rt, tbl)) or al_truthy(xa_air_m4a_missing_data_rt_p(user, tbl))):
+        return xa_compile_air_m4b_cmod_elf(cmod, prof)
+    else:
+        return xa_stream_finish_elf(sst, rt, user, 0)
+
+# Compile forms into a self-contained M4a x86-64 ELF64 binary, honoring
 # `--profile` (per-function fids, no inlining), `--check-contracts`, and `--trace`.
 # !caps: (!jit !io !try)
 def xa_compile_air_m4a_elf_full_prof(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn):
@@ -10808,7 +10846,7 @@ def xa_compile_air_m4a_elf_full_prof(forms, caps_str, shk, prof, pure, o2, contr
     modf = head(ipr)
     sstf = xa_air_stream_irs(tail(tpr), tail(ipr))
     udata = xa_build_user_data(modf)
-    return xa_stream_finish_elf(sstf, rtdata, udata, 0)
+    return xa_air_m4a_finish_elf(sstf, rtdata, udata, cmod0, prof)
 
 # Default-option M4a build (no profiling, contracts, or tracing).
 # !caps: (!jit !io !try)

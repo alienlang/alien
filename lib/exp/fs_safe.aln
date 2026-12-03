@@ -154,6 +154,10 @@
       (let ((seg (car segs))
             (rem (cdr segs)))
         (cond
+          ((and (or (equal seg ".") (equal seg "..")) (null pend)
+                (null (try-lstat (child-path (car stk) "."))))
+           ;; Neither dot component has a normal lstat below; verify traversal before collapsing it.
+           (vec nil (cat "cannot search directory: " (car stk)) (car stk)))
           ((or (equal seg "") (equal seg "."))
            (resolve-loop stk pend rem hops kind want-dir memo))
           ((equal seg "..")

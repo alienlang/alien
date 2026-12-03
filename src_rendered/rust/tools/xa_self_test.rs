@@ -909,7 +909,7 @@ pub fn xat_stage0_vm_names() -> Val {
     vec!["cons", "car", "cdr", "cadr", "cddr", "caar", "cdar", "list", "null", "not", "pairp", "symbolp", "stringp", "numberp", "functionp", "eq", "equal", "append", "reverse", "length", "nth", "elt", "assoc", "member", "+", "-", "*", "/", "mod", "<", ">", "<=", ">=", "=", "string-length", "string-ref", "substring", "string-append", "string-downcase", "char-code", "string-to-symbol", "symbol-to-string", "string-to-number", "number-to-string", "funcall", "apply", "read-file", "write-file", "read-line", "cli-args", "format-sexp", "format-program", "print", "print-err", "error", "vec", "vec-ref", "vec-set", "vec-len", "vecp", "make-map", "map-get", "map-put", "map-has", "map-del", "map-len", "map-keys", "mapp", "fx+", "fx-", "fx*", "fx/", "fxmod", "fx<", "fx>", "fx<=", "fx>=", "fx=", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "string-eq-at", "string-find", "string-join", "len", "at", "put", "str", "sym", "int", "cat", "sub", "byte", "get", "has", "del", "map", "i64-vec-make", "i64-vec-from-list", "i64-vec-len", "i64-vec-ref", "i64-vec-set", "i64-vec-sum", "i64-vecp", "f64-vec-len", "f64-vec-ref", "f64-vec-add", "f64-vec-mul", "f64-vec-scale", "f64-vec-sum", "f64-vec-axpy", "f64-vec-set", "f64", "f64->int", "f64->str", "f64p", "f64+", "f64-", "f64*", "f64/", "f64sqrt", "f64<", "f64>", "f64=", "mmap-file", "xa-try", "xa-jit-sandbox", "xa-jit-sandbox-stats", "pmap", "pmap-vec", "pfold", "force", "futurep"]
 }
 
-/// Natively provided, never evaluated by the Stage-0 VM (daemon / JIT / sockets / fs / binary XAO6); must NOT be in the VM list.
+/// Natively provided, never evaluated by the Stage-0 VM (daemon / JIT / sockets / fs / binary XAO7); must NOT be in the VM list.
 pub fn xat_stage0_native_only_names() -> Val {
     vec!["xa-jit-sandbox-isolated", "xa-write-elf-raw", "bytes-byte", "bytes-u32", "bytes-u64", "bytes-concat", "unix-listen", "unix-accept", "unix-connect", "unix-read-line", "unix-read-line-bounded", "unix-write", "unix-write-bounded", "unix-close", "sys-argv", "sys-stat", "sys-lstat", "sys-readlink", "sys-getcwd", "sys-unlink", "sys-exec", "proc-spawn", "proc-write", "proc-read-line", "proc-wait", "append-file", "write-stdout"]
 }
@@ -8345,7 +8345,7 @@ pub fn xat_p21_xao_body_labels(cfg: Val, td: Val) -> Val {
     }
 }
 
-/// Verify standard `lib/macros.aln` (12 macros), dead macro-helper pruning, `--verify-native`, and cross-file XAO macro caching/invalidation/tamper recovery.
+/// Verify standard `lib/macros.aln` (16 macros), dead macro-helper pruning, `--verify-native`, and cross-file XAO macro caching/invalidation/tamper recovery.
 // !caps: (!fs-rw !exec)
 pub fn xat_p21_xao_and_lib_macros_run(cfg: Val, td: Val) -> Val {
     let comp = cfg.get("compiler");
@@ -8354,11 +8354,16 @@ pub fn xat_p21_xao_and_lib_macros_run(cfg: Val, td: Val) -> Val {
     let dir = cfg.get("dir");
     let libd = (if (dir == "src") { "lib" } else { xat_path_join(dir, "../lib") });
     let lib_lp = xat_path_join(td, "p21_lib_macros.aln");
+    let lib_lp16 = xat_path_join(td, "p21_lib_macros16.aln");
     let lib_vn = xat_path_join(td, "p21_lib_vn.aln");
     let lib_prn_ok = xat_path_join(td, "p21_prune_live.aln");
     let lib_prn_dup = xat_path_join(td, "p21_prune_dup.aln");
     let lib_bad1 = xat_path_join(td, "p21_lib_bad_cap.aln");
     let lib_bad2 = xat_path_join(td, "p21_lib_bad_qual.aln");
+    let lib_bad3 = xat_path_join(td, "p21_lib_bad_nt_nom.aln");
+    let lib_bad4 = xat_path_join(td, "p21_lib_bad_nt_fldp.aln");
+    let lib_bad5 = xat_path_join(td, "p21_lib_bad_nt_fldu.aln");
+    let lib_bad6 = xat_path_join(td, "p21_lib_bad_nt_duptp.aln");
     let xdir = xat_path_join(td, "p21_xao_mac");
     let xcache = xat_path_join(td, "p21_xao_cache");
     let xm = xat_path_join(xdir, "m.manifest");
@@ -8377,6 +8382,11 @@ pub fn xat_p21_xao_and_lib_macros_run(cfg: Val, td: Val) -> Val {
     let _wpd = write_file(lib_prn_dup, concat("(def- dup-h (x) (+ x 1))\n", "(def- dup-h (x) (+ x 2))\n", "(defmacro m-dup (a) (dup-h a))\n", "(def test-dup () (m-dup 5))\n"));
     let _wlb1 = write_file(lib_bad1, "(import macros)\n(def f () (if-let (!x 1) !x 0))\n");
     let _wlb2 = write_file(lib_bad2, "(import macros)\n(def f () (if-let (macros/when 1) 1 0))\n");
+    let _wl16 = write_file(lib_lp16, concat("(import macros)\n", "(import result)\n", "(newtype UserId i64)\n", "(newtype Price f64 amount)\n", "(newtype (Tagged a) a)\n", "(newtype Scores (vec i64))\n", "(data MyRes (MOk (v i64)) (MErr (e str)))\n", "(data MyOpt (MSome (v i64)) MNone)\n", "(def add-uid ((u UserId) (d i64)) -> UserId (make-userid (+ (userid-val u) d)))\n", "(def test-lib16 ()\n", "  (let* ((u (add-uid (make-userid 40) 2))\n", "         (p (make-price 3.5))\n", "         (tg (make-tagged \"hi\"))\n", "         (sc (make-scores (vec 10 20)))\n", "         (r-ok (let-result ((a (Ok 10)) (b (Ok (+ a 5)))) (Ok (* a b))))\n", "         (r-err (let-result ((a (Ok 10)) (_ (Err \"stop\")) (b (error \"never\"))) (Ok b)))\n", "         (r-cust (let-result (MOk MErr) ((a (MOk 3)) (b (MOk (+ a 4)))) (MOk (+ a b))))\n", "         (o-ok (let-some ((a (Some 6)) (b (Some (+ a 1)))) (Some (* a b))))\n", "         (o-no (let-some ((a (Some 6)) (_ (None)) (b (error \"never\"))) (Some b)))\n", "         (o-cust (let-some (MSome MNone) ((a (MSome 9)) (b (MSome (+ a 1)))) (MSome (+ a b))))\n", "         (d1 (do-with option-and-then ((a (Some 3)) (_ (Some 99)) (b (Some (+ a 4)))) (Some (* a b))))\n", "         (d2 (let ((my-b option-and-then)) (do-with my-b ((my-b (Some 10)) (y (Some (+ my-b 5)))) (Some (+ my-b y)))))\n", "         (d3 (do-with (lambda (o k) (option-and-then o k)) ((x (Some 7))) (Some (+ x 1))))\n", "         (d4 (do-with (lambda (o k) (error \"not-called\")) () (Some 123))))\n", "    (list (userid-p u) (userid-val u) (price-amount p) (tagged-val tg) (at (scores-val sc) 1)\n", "          (result-unwrap-or r-ok 0) (match r-err ((Ok _) \"ok\") ((Err e) e))\n", "          (match r-cust ((MOk v) v) ((MErr _) 0))\n", "          (option-unwrap-or o-ok 0) (none-p o-no) (match o-cust ((MSome v) v) (MNone 0))\n", "          (option-unwrap-or d1 0) (option-unwrap-or d2 0) (option-unwrap-or d3 0) (option-unwrap-or d4 0))))\n"));
+    let _wlb3 = write_file(lib_bad3, "(import macros)\n(newtype U i64)\n(def f ((u U)) -> i64 (u-val u))\n(def main () (f 42))\n");
+    let _wlb4 = write_file(lib_bad4, "(import macros)\n(newtype U i64 p)\n(def main () 0)\n");
+    let _wlb5 = write_file(lib_bad5, "(import macros)\n(newtype U i64 _)\n(def main () 0)\n");
+    let _wlb6 = write_file(lib_bad6, "(import macros)\n(newtype (Bad a a) a)\n(def main () 0)\n");
     let _w1 = write_file(xf_mac, "(defmacro xmac-addk (x) `(+ ,x 10))\n(defmacro xmac-w2 (x) (list 'xmac-addk (list '* x 2)))\n");
     let _w2 = write_file(xf_hlp, "(def xmac-base () 16)\n");
     let _w3 = write_file(xf_main, "(def main () (xmac-w2 (xmac-base)))\n");
@@ -8419,7 +8429,7 @@ pub fn xat_p21_xao_and_lib_macros_run(cfg: Val, td: Val) -> Val {
     } else {
         None
     }
-}, xat_expect_fail_tokens(vec![cli, "--compiler", comp, "--lib-dir", libd, "--file", lib_bad1, "--run", "f"], vec!["valid variable symbol"], "Phase21 lib/macros.aln rejects !x binder"), xat_expect_fail_tokens(vec![cli, "--compiler", comp, "--lib-dir", libd, "--file", lib_bad2, "--run", "f"], vec!["valid variable symbol"], "Phase21 lib/macros.aln rejects m/x binder")]) }), (if (linker == "") { None } else { {
+}, xat_expect_fail_tokens(vec![cli, "--compiler", comp, "--lib-dir", libd, "--file", lib_bad1, "--run", "f"], vec!["valid variable symbol"], "Phase21 lib/macros.aln rejects !x binder"), xat_expect_fail_tokens(vec![cli, "--compiler", comp, "--lib-dir", libd, "--file", lib_bad2, "--run", "f"], vec!["valid variable symbol"], "Phase21 lib/macros.aln rejects m/x binder"), xat_expect_ok_tokens(vec![cli, "--compiler", comp, "--lib-dir", libd, "--file", lib_lp16, "--run", "test-lib16"], vec!["(t 42 3.5 \"hi\" 20 150 \"stop\" 10 42 t 19 21 25 8 123)"], "Phase21 lib/macros.aln newtype/let-result/let-some/do-with -O1"), xat_expect_ok_tokens(vec![cli, "--compiler", comp, "-O2", "--lib-dir", libd, "--file", lib_lp16, "--run", "test-lib16"], vec!["(t 42 3.5 \"hi\" 20 150 \"stop\" 10 42 t 19 21 25 8 123)"], "Phase21 lib/macros.aln newtype/let-result/let-some/do-with -O2"), xat_expect_ok_tokens(vec![cli, "--compiler", comp, "--backend", "air-m4b", "--lib-dir", libd, "--file", lib_lp16, "--run", "test-lib16"], vec!["(t 42 3.5 \"hi\" 20 150 \"stop\" 10 42 t 19 21 25 8 123)"], "Phase21 lib/macros.aln newtype/let-result/let-some/do-with air-m4b"), xat_expect_fail_tokens(vec![cli, "--compiler", comp, "--lib-dir", libd, "--file", lib_bad3, "--run", "main"], vec!["Type error"], "Phase21 newtype rejects raw i64 for nominal wrapper"), xat_expect_fail_tokens(vec![cli, "--compiler", comp, "--lib-dir", libd, "--file", lib_bad4, "--run", "main"], vec!["invalid field name p"], "Phase21 newtype rejects reserved field p"), xat_expect_fail_tokens(vec![cli, "--compiler", comp, "--lib-dir", libd, "--file", lib_bad5, "--run", "main"], vec!["invalid field name _"], "Phase21 newtype rejects reserved field _"), xat_expect_fail_tokens(vec![cli, "--compiler", comp, "--lib-dir", libd, "--file", lib_bad6, "--run", "main"], vec!["duplicate type parameter"], "Phase21 newtype rejects duplicate type parameter")]) }), (if (linker == "") { None } else { {
     let e1 = xat_expect_ok_tokens(vec![linker, "--manifest", xm, "--out-elf", xelf, "--compiler", comp, "--cache-dir", xcache, "--workers", "2"], vec!["Built "], "Phase21 XAO cross-file macro cold build");
     if al_truthy(e1) {
         e1

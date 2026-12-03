@@ -1245,10 +1245,10 @@ xac_print_help() ->
     print(" \\     /"),
     print("  `- -'"),
     print(""),
-    print("Usage: xa_cli [options]"),
+    print("Usage: alien [options]"),
     print(""),
     print("Modes:"),
-    print("  --assemble [dir]          Assemble 15 compiler .aln modules -> <dir>/xa_compiler_all.aln"),
+    print("  --assemble [dir]          Assemble 23 compiler .aln modules -> <dir>/xa_compiler_all.aln"),
     print("  --file <path>             Input .aln source file to compile or extract"),
     print("  --aln-manifest <path>     Manifest file listing .aln sources to compile"),
     print("  --jit-aln <path>          Run in-process W^X JIT directly via native compiler"),
@@ -1280,7 +1280,8 @@ xac_print_help() ->
     print("                            Configure git diff.alien.textconv + .gitattributes for Alien files"),
     print(""),
     print("Backend & Output:"),
-    print("  --backend <elf|gas|air|air-m4b>  Backend: elf (default), gas, air, or air-m4b"),
+    print("  --backend <elf|gas|air|air-m4a|air-m4b>"),
+    print("                            Backend: elf (default), gas, air, air-m4a, or air-m4b"),
     print("  --target <x86-64-linux|aarch64-linux>"),
     print("                            Target OS/arch (default: x86-64-linux; aarch64-linux routes via AIR AArch64)"),
     print("  --bin, --out-elf <path>   Output ELF64 path (default: temp file cleaned up after run)"),
@@ -1299,10 +1300,11 @@ xac_print_help() ->
     print("  --opt-laws <path>         Custom agent rewrite laws file for --opt"),
     print("  --opt-stats               Pass --stats to alien-opt and print OPT summary before compile"),
     print("  --opt-bin <path>          Path to native alien-opt binary"),
-    print("  --out, --lean-out <path>  Output .lean path for --lean (default: stdout)"),
+    print("  --out, --lean-out, --render-out <path>"),
+    print("                            Output path for --lean, --render, --expand-macros, --emit-air* (default: stdout)"),
     print("  --module, --lean-module <Name>"),
     print("                            Lean 4 namespace name for --lean (default: AlienExtracted)"),
-    print("  --stats                   Print LEAN stats summary in --lean mode"),
+    print("  --stats                   Print stats summary in --lean or --render mode"),
     print("  --lean-bin <path>         Path to native alien-lean binary"),
     print("  --verify-bin <path>       Path to native alien-verify binary"),
     print("  --annotate                Include original Alien signature comments in --render output"),
@@ -1322,10 +1324,10 @@ xac_print_help() ->
     print("  --max-bytes <N>           Sandbox heap limit in bytes (--eval-fast: 1048576, --sandbox/--safe-jit: 4194304)"),
     print("  --max-steps <N>           Sandbox step limit (default: 1000000)"),
     print("  --timeout-ms <N>          Wall-clock timeout in ms for --safe-jit (default: 5000)"),
-    print("  --xao-cache <dir>         Incremental .xao object cache via native xa_xao_linker"),
+    print("  --xao-cache <dir>         Incremental .xao object cache via native alien-link (xa_xao_linker)"),
     print("  --auto-xao                Auto incremental .xao cache in <entry_dir>/.alien_xao_cache"),
     print("  --lib-dir <dir>           Additional trusted search root for (import ...) modules"),
-    print("  --xao-linker <path>       Path to native xa_xao_linker binary"),
+    print("  --xao-linker <path>       Path to native alien-link (xa_xao_linker) binary"),
     print("  --workers <N>             Parallel compile workers for --xao-cache"),
     print("  --compiler, --native-compiler <path>"),
     print("                            Native stage-2 compiler binary (auto-probes alien-compiler, xa_stage2)"),
@@ -1689,15 +1691,12 @@ xac_parse_args_loop(Args, Opts) ->
                                                                                                                                                                                                                                                                                                                                     true -> xac_parse_args_loop(Rest, al_put(Opts, "profile", true));
                                                                                                                                                                                                                                                                                                                                     false -> case (A =:= "--profile-json") of
                                                                                                                                                                                                                                                                                                                                         true -> xac_parse_args_loop(Rest, al_put(al_put(Opts, "profile", true), "profile-json", true));
-                                                                                                                                                                                                                                                                                                                                        false -> case (A =:= "--recompile") of
-                                                                                                                                                                                                                                                                                                                                            true -> xac_parse_args_loop(Rest, al_put(Opts, "recompile", true));
-                                                                                                                                                                                                                                                                                                                                            false -> case (A =:= "--") of
-                                                                                                                                                                                                                                                                                                                                                true -> case (Rest =:= nil orelse Rest =:= []) of
-                                                                                                                                                                                                                                                                                                                                                    true -> [true | Opts];
-                                                                                                                                                                                                                                                                                                                                                    false -> [nil | ("arguments after -- are not supported (they would be silently ignored): " ++ al_car(Rest) ++ " (use --args for function arguments)")]
-                                                                                                                                                                                                                                                                                                                                                end;
-                                                                                                                                                                                                                                                                                                                                                false -> [nil | ("unknown argument: " ++ A)]
-                                                                                                                                                                                                                                                                                                                                            end
+                                                                                                                                                                                                                                                                                                                                        false -> case (A =:= "--") of
+                                                                                                                                                                                                                                                                                                                                            true -> case (Rest =:= nil orelse Rest =:= []) of
+                                                                                                                                                                                                                                                                                                                                                true -> [true | Opts];
+                                                                                                                                                                                                                                                                                                                                                false -> [nil | ("arguments after -- are not supported (they would be silently ignored): " ++ al_car(Rest) ++ " (use --args for function arguments)")]
+                                                                                                                                                                                                                                                                                                                                            end;
+                                                                                                                                                                                                                                                                                                                                            false -> [nil | ("unknown argument: " ++ A)]
                                                                                                                                                                                                                                                                                                                                         end
                                                                                                                                                                                                                                                                                                                                     end
                                                                                                                                                                                                                                                                                                                                 end
@@ -2454,7 +2453,7 @@ xac_air_backend_p(B) ->
     ((B =:= "air") orelse (B =:= "air-m4a") orelse (B =:= "air-m4b")).
 
 %% Reject compiler flags (--caps, --check-contracts, --no-typecheck, --backend air, --backend air-m4a, aarch64 + air-m4b,
-%% -O2, --shake, --profile, --trace) unsupported by XAO linker mode (`--backend air-m4b` links x86-64 AIR XAO6 objects).
+%% -O2, --shake, --profile, --trace) unsupported by XAO linker mode (`--backend air-m4b` links x86-64 AIR XAO7 objects).
 % -spec xac_unsupported_xao_flags_err(xac_opts(), string()) -> any().
 xac_unsupported_xao_flags_err(Opts, Mode) ->
     SecErr = xac_unsupported_sec_flags_err(Opts, Mode),
@@ -2464,7 +2463,7 @@ xac_unsupported_xao_flags_err(Opts, Mode) ->
         false -> case al_truthy(maps:get("no-typecheck", Opts, nil)) of
             true -> (Mode ++ " does not support --no-typecheck");
             false -> case (B =:= "air") of
-                true -> (Mode ++ " does not support --backend air (use --backend air-m4b for portable AIR XAO6 or --backend elf for legacy XAO)");
+                true -> (Mode ++ " does not support --backend air (use --backend air-m4b for portable AIR XAO7 or --backend elf for legacy XAO)");
                 false -> case (B =:= "air-m4a") of
                     true -> (Mode ++ " does not support --backend " ++ B);
                     false -> case (al_truthy(xac_a64_target_p(Opts)) andalso (B =:= "air-m4b")) of
@@ -4182,11 +4181,23 @@ xac_same_output_path_p(A, B) ->
 %% `strict` (whole-program build, one flat scope) also rejects private `def-` collisions; XAO builds give every file its
 %% own scope for private helpers (a private helper may shadow a public name of another file inside its own unit), so only
 %% two PUBLIC definitions of one name in different files are an error there.
-%% Extract (name . is-public) from a top-level def/defun/def-/defun-local form, or nil for other forms.
+%% Extract (name . is-public) from a top-level def/defun/def-/defun-local form (plain or generic), or nil for other forms.
 % -spec xac_dup_def_name(any()) -> any().
 xac_dup_def_name(F) ->
-    case ((is_list(F) andalso F =/= []) andalso al_pairp(al_cdr(F)) andalso is_atom(al_car(F)) andalso is_atom(al_nth(1, F)) andalso ((al_str(al_car(F)) =:= "def") orelse (al_str(al_car(F)) =:= "defun") orelse (al_str(al_car(F)) =:= "def-") orelse (al_str(al_car(F)) =:= "defun-local"))) of
-        true -> [al_str(al_nth(1, F)) | ((al_str(al_car(F)) =:= "def") orelse (al_str(al_car(F)) =:= "defun"))];
+    case ((is_list(F) andalso F =/= []) andalso al_pairp(al_cdr(F)) andalso is_atom(al_car(F)) andalso ((al_str(al_car(F)) =:= "def") orelse (al_str(al_car(F)) =:= "defun") orelse (al_str(al_car(F)) =:= "def-") orelse (al_str(al_car(F)) =:= "defun-local"))) of
+        true ->
+            Hdr = al_nth(1, F),
+            Nm = case is_atom(Hdr) of
+                true -> Hdr;
+                false -> case ((is_list(Hdr) andalso Hdr =/= []) andalso is_atom(al_car(Hdr))) of
+                    true -> al_car(Hdr);
+                    false -> nil
+                end
+            end,
+            case al_truthy(Nm) of
+                true -> [al_str(Nm) | ((al_str(al_car(F)) =:= "def") orelse (al_str(al_car(F)) =:= "defun"))];
+                false -> nil
+            end;
         false -> nil
     end.
 
@@ -8111,6 +8122,16 @@ xac_reader_self_test() ->
         P2 = al_try(fun() -> parse_lisp(B2) end),
         ((al_at(P1, 0) =:= ok) andalso (al_len(al_at(P1, 1)) =:= 3) andalso (al_at(P2, 0) =:= ok) andalso (al_len(al_at(P2, 1)) =:= 2))
     end,
+    DupOk = begin
+        F1 = al_cdr(xac_parse_lisp("(def (gid a) ((x a)) -> a x)")),
+        F2 = al_cdr(xac_parse_lisp("(def (gid a) ((x a)) -> a x)")),
+        S1 = xac_dup_scan_forms(F1, "a.aln", #{}, nil),
+        R2 = case is_map(S1) of
+            true -> xac_dup_scan_forms(F2, "b.aln", S1, nil);
+            false -> ""
+        end,
+        (is_list(R2) andalso (string_find(R2, "Duplicate definition of gid", 0) >= 0))
+    end,
     case (Cp =:= nil orelse Cp =:= []) of
         true -> print("[SKIP] reader-corpus: tests/reader_corpus.aln not found (run from the repo root)");
         false ->
@@ -8148,7 +8169,11 @@ end ++ "bundle-concat strips per-file byte-0 shebangs safely")),
     true -> "[PASS] ";
     false -> "[FAIL] "
 end ++ "--args accepts one proper list")),
-    case ((E1 =:= nil orelse E1 =:= []) andalso (E2 =:= nil orelse E2 =:= []) andalso (E3 =:= nil orelse E3 =:= []) andalso al_truthy(ImpOk) andalso al_truthy(BOk) andalso al_truthy(ArgsOk)) of
+    print((case al_truthy(DupOk) of
+    true -> "[PASS] ";
+    false -> "[FAIL] "
+end ++ "dup-scan detects cross-file generic (def (f a) ...) duplicates")),
+    case ((E1 =:= nil orelse E1 =:= []) andalso (E2 =:= nil orelse E2 =:= []) andalso (E3 =:= nil orelse E3 =:= []) andalso al_truthy(ImpOk) andalso al_truthy(BOk) andalso al_truthy(ArgsOk) andalso al_truthy(DupOk)) of
         true -> 0;
         false -> 1
     end.

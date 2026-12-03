@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 387 fns, 0 structs | 18 effectful]
+// [Alien pure view (go) | 394 fns, 0 structs | 23 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5069,7 +5069,223 @@ func xaireRtF64ToInt(fv float64, astk XaaeArenaStack) any {
 	}
 }
 
+// Resolve dedicated packed-vector and slice entries to the trusted host builtins and their arities.
+func xairePackedRtSpec(rname string) any {
+	__xar_case_k := rname
+	switch __xar_case_k {
+	case "rt_b_i64_vec_from_list":
+		return alCons(1, i64VecFromList)
+	case "rt_b_i64_vec_make":
+		return alCons(2, i64VecMake)
+	case "rt_b_i64_vecp":
+		return alCons(1, i64Vecp)
+	case "rt_b_i64_vec_len":
+		return alCons(1, i64VecLen)
+	case "rt_b_i64_vec_ref":
+		return alCons(2, i64VecRef)
+	case "rt_b_i64_vec_set", "rt_fbip_i64_vec_set":
+		return alCons(3, i64VecSet)
+	case "rt_b_i64_vec_sum":
+		return alCons(1, i64VecSum)
+	case "rt_b_f64_vec_from_list":
+		return alCons(1, f64VecFromList)
+	case "rt_b_f64_vecp":
+		return alCons(1, f64Vecp)
+	case "rt_b_f64_vec_len":
+		return alCons(1, f64VecLen)
+	case "rt_b_f64_vec_ref":
+		return alCons(2, f64VecRef)
+	case "rt_b_f64_vec_set", "rt_fbip_f64_vec_set":
+		return alCons(3, f64VecSet)
+	case "rt_b_f64_vec_sum":
+		return alCons(1, f64VecSum)
+	case "rt_b_f64_vec_dot":
+		return alCons(2, f64VecDot)
+	case "rt_b_f64_vec_add":
+		return alCons(2, f64VecAdd)
+	case "rt_b_f64_vec_mul":
+		return alCons(2, f64VecMul)
+	case "rt_b_f64_vec_scale":
+		return alCons(2, f64VecScale)
+	case "rt_b_f64_vec_axpy", "rt_fbip_f64_vec_axpy":
+		return alCons(3, f64VecAxpy)
+	case "rt_b_f32_vec_from_list":
+		return alCons(1, f32VecFromList)
+	case "rt_b_f32_vec_make":
+		return alCons(2, f32VecMake)
+	case "rt_b_f32_vecp":
+		return alCons(1, f32Vecp)
+	case "rt_b_f32_vec_len":
+		return alCons(1, f32VecLen)
+	case "rt_b_f32_vec_ref":
+		return alCons(2, f32VecRef)
+	case "rt_b_f32_vec_set", "rt_fbip_f32_vec_set":
+		return alCons(3, f32VecSet)
+	case "rt_b_f32_vec_sum":
+		return alCons(1, f32VecSum)
+	case "rt_b_f32_vec_dot":
+		return alCons(2, f32VecDot)
+	case "rt_b_f32_vec_add":
+		return alCons(2, f32VecAdd)
+	case "rt_b_f32_vec_scale":
+		return alCons(2, f32VecScale)
+	case "rt_b_i32_vec_from_list":
+		return alCons(1, i32VecFromList)
+	case "rt_b_i32_vec_make":
+		return alCons(2, i32VecMake)
+	case "rt_b_i32_vecp":
+		return alCons(1, i32Vecp)
+	case "rt_b_i32_vec_len":
+		return alCons(1, i32VecLen)
+	case "rt_b_i32_vec_ref":
+		return alCons(2, i32VecRef)
+	case "rt_b_i32_vec_set", "rt_fbip_i32_vec_set":
+		return alCons(3, i32VecSet)
+	case "rt_b_i32_vec_sum":
+		return alCons(1, i32VecSum)
+	case "rt_b_i32_vec_dot":
+		return alCons(2, i32VecDot)
+	case "rt_b_i32_vec_add":
+		return alCons(2, i32VecAdd)
+	case "rt_b_u8_vec_from_list":
+		return alCons(1, u8VecFromList)
+	case "rt_b_u8_vec_make":
+		return alCons(2, u8VecMake)
+	case "rt_b_u8_vecp":
+		return alCons(1, u8Vecp)
+	case "rt_b_u8_vec_len":
+		return alCons(1, u8VecLen)
+	case "rt_b_u8_vec_ref":
+		return alCons(2, u8VecRef)
+	case "rt_b_u8_vec_set", "rt_fbip_u8_vec_set":
+		return alCons(3, u8VecSet)
+	case "rt_b_u8_vec_sum":
+		return alCons(1, u8VecSum)
+	case "rt_b_u8_vec_find":
+		return alCons(3, u8VecFind)
+	case "rt_b_slice":
+		return alCons(3, slice)
+	case "rt_b_slicep":
+		return alCons(1, slicep)
+	case "rt_b_slice_len":
+		return alCons(1, sliceLen)
+	case "rt_b_slice_ref":
+		return alCons(2, sliceRef)
+	case "rt_b_slice_to_string":
+		return alCons(1, sliceToString)
+	case "rt_b_slice_to_symbol":
+		return alCons(1, sliceToSymbol)
+	case "rt_b_slice_eq":
+		return alCons(2, sliceEq)
+	default:
+		return nil
+	}
+}
+
+// Check arena liveness before reifying a tag-1 heap cell or boxed lane from AIR-L memory.
+func xairePackedDeref(x any, dgen XaaeGenSet, agen XaaeIntMap, mem XaaeMemMap) (any, any) {
+	ok, dv := xaireDeref(x, dgen)
+	if (ok == nil) {
+		return nil, dv
+	} else {
+		gen := func() any { if alTruthy(xaireTagHeadP(dv, alSym("xaire-href"))) { return alGet(agen, nth(1, dv)) }; return nil }()
+		if (numberp(gen) && alHas(dgen, gen)) {
+			return nil, []any{alSym("trap"), "arena-use-after-free", "packed runtime operand is in a dead arena"}
+		} else {
+			return xaireDerefMem(dv, dgen, mem)
+		}
+	}
+}
+
+// Dismantle the VM list spine first (including AIR-L heap pairs); never send VM wrappers to the host builtin.
+func xairePackedList(xs any, dgen XaaeGenSet, agen XaaeIntMap, mem XaaeMemMap, acc XaaeAnyList) any {
+	ok, dv := xairePackedDeref(xs, dgen, agen, mem)
+	if (ok == nil) {
+		return alValues(nil, dv)
+	} else if (dv == nil) {
+		return alValues(true, reverse(acc))
+	} else if (pairp(dv) && (!alTruthy(xaireRawP(dv))) && (!alTruthy(xaireSpecialValP(dv)))) {
+		return xairePackedList(alTail(dv), dgen, agen, mem, alCons(alHead(dv), acc))
+	} else {
+		return alValues(nil, []any{alSym("trap"), "pair", "Expected pair"})
+	}
+}
+
+// Dereference argument values, reifying boxed f64 and preserving any VM arena-lifetime trap.
+func xairePackedArgs(xs XaaeAnyList, dgen XaaeGenSet, agen XaaeIntMap, mem XaaeMemMap, acc XaaeAnyList) (any, any) {
+	if (xs == nil) {
+		return true, reverse(acc)
+	} else {
+		ok, dv := xairePackedDeref(alHead(xs), dgen, agen, mem)
+		if (ok == nil) {
+			return nil, dv
+		} else {
+			return xairePackedArgs(alTail(xs), dgen, agen, mem, alCons(dv, acc))
+		}
+	}
+}
+
+// Run a checked host builtin and translate its native error into a catchable interpreter trap.
+// !caps: !try
+func xairePackedApply(f any, args XaaeAnyList, astk XaaeArenaStack) (any, any) {
+	r := xaTry(func() any {
+	return alApply(f, args)
+})
+	if alEq(alVecRef(r, 0), alSym("ok")) {
+		v := alVecRef(r, 1)
+		return true, []any{func() any { if ((v == nil) || symbolp(v) || alTruthy(xaireFixnumP(v))) { return v }; return xaireWrapArena(v, astk) }()}
+	} else {
+		raw := alVecRef(r, 1)
+		n := func() any { if stringp(raw) { return alLen(raw) }; return 0 }()
+		msg := func() any { if ((n > 0) && (alAt(raw, alWrap((n - 1))) == 10)) { return alSub(raw, 0, alWrap((n - 1))) }; return raw }()
+		kind := func() any {
+	if (alEqual(msg, "Index out of bounds") || (stringp(msg) && (alLen(msg) >= 24) && alEqual(alSub(msg, 0, 24), "Vector size out of range"))) {
+		return "bounds"
+	} else if alEqual(msg, "Expected pair") {
+		return "pair"
+	} else {
+		return "type"
+	}
+}()
+		return nil, []any{alSym("trap"), kind, msg}
+	}
+}
+
+// Dispatch constructor and accessor calls through the same fallback for AIR-H, AIR-L and builtin closures.
+// !caps: !try
+func xaireCallPackedRt(rname string, spec any, vals XaaeAnyList, st XaaeAnyList) any {
+	argc := alHead(spec)
+	f := alTail(spec)
+	dgen := xaireStDgen(st)
+	agen := xaireStAgen(st)
+	mem := xaireStMem(st)
+	astk := xaireStAstk(st)
+	if (!(xaireListLen(vals) == argc)) {
+		return alValues(nil, []any{alSym("trap"), "arity", alCat(rname, " expects ", alStr(argc), " args")})
+	} else if ((alLen(rname) >= 10) && alEqual(alSub(rname, alWrap((alLen(rname) - 10)), alLen(rname)), "_from_list")) {
+		ok, xs := xairePackedList(alHead(vals), dgen, agen, mem, nil)
+		if (ok == nil) {
+			return alValues(nil, xs)
+		} else {
+			ok2, elems := xairePackedArgs(xs, dgen, agen, mem, nil)
+			if (ok2 == nil) {
+				return alValues(nil, elems)
+			} else {
+				return xairePackedApply(f, []any{elems}, astk)
+			}
+		}
+	} else {
+		ok, args := xairePackedArgs(vals, dgen, agen, mem, nil)
+		if (ok == nil) {
+			return alValues(nil, args)
+		} else {
+			return xairePackedApply(f, args, astk)
+		}
+	}
+}
+
 // Runtime routine fallback for call.rt / tailcall.rt
+// !caps: !try
 func xaireCallRt(rname string, vals XaaeAnyList, st XaaeAnyList) any {
 	astk := xaireStAstk(st)
 	dgen := xaireStDgen(st)
@@ -5739,6 +5955,44 @@ func xaireCallRt(rname string, vals XaaeAnyList, st XaaeAnyList) any {
 		} else {
 			return alValues(nil, []any{alSym("trap"), "arity", "rt_str_range_eq expects 4 args"})
 		}
+	} else if alEqual(rname, "rt_b_len") {
+		if (xaireListLen(vals) == 1) {
+			okd, dv := xaireDeref(alHead(vals), dgen)
+			if (okd == nil) {
+				return alValues(nil, dv)
+			} else if (vecp(dv) || stringp(dv) || mapp(dv) || alTruthy(slicep(dv)) || i64Vecp(dv) || f64Vecp(dv) || f32Vecp(dv) || i32Vecp(dv) || u8Vecp(dv)) {
+				return alValues(true, []any{alLen(dv)})
+			} else if alTruthy(xaireTagHeadP(dv, alSym("xaire-struct"))) {
+				return alValues(true, []any{xaireListLen(nth(2, dv))})
+			} else if (alTruthy(xaireTagHeadP(dv, alSym("xaire-href"))) && (nth(2, dv) == 5)) {
+				return xaireCallRt("rt_b_vec_len", vals, st)
+			} else if ((dv == nil) || (pairp(dv) && (!alTruthy(xaireRawP(dv))) && (!alTruthy(xaireSpecialValP(dv)))) || (alTruthy(xaireTagHeadP(dv, alSym("xaire-href"))) && (nth(2, dv) == 1))) {
+				return xaireRtListLength(alHead(vals), dgen, mem, 0)
+			} else {
+				return alValues(nil, []any{alSym("trap"), "type", "rt_b_len expects a collection"})
+			}
+		} else {
+			return alValues(nil, []any{alSym("trap"), "arity", "rt_b_len expects 1 arg"})
+		}
+	} else if alEqual(rname, "rt_b_at") {
+		if (xaireListLen(vals) == 2) {
+			okd, dv := xaireDeref(alHead(vals), dgen)
+			if (okd == nil) {
+				return alValues(nil, dv)
+			} else if ((dv == nil) || (pairp(dv) && (!alTruthy(xaireRawP(dv))) && (!alTruthy(xaireSpecialValP(dv)))) || (alTruthy(xaireTagHeadP(dv, alSym("xaire-href"))) && (nth(2, dv) == 1))) {
+				return xaireCallRt("rt_b_nth", []any{nth(1, vals), alHead(vals)}, st)
+			} else if stringp(dv) {
+				return xaireCallRt("rt_b_char_code_at", vals, st)
+			} else if (vecp(dv) || alTruthy(xaireTagHeadP(dv, alSym("xaire-struct"))) || alTruthy(xaireTagHeadP(dv, alSym("xaire-href")))) {
+				return xaireCallRt("rt_b_vec_ref", vals, st)
+			} else if (alTruthy(slicep(dv)) || i64Vecp(dv) || f64Vecp(dv) || f32Vecp(dv) || i32Vecp(dv) || u8Vecp(dv)) {
+				return xaireCallPackedRt(rname, alCons(2, at), vals, st)
+			} else {
+				return alValues(nil, []any{alSym("trap"), "type", "rt_b_at expects an indexed collection"})
+			}
+		} else {
+			return alValues(nil, []any{alSym("trap"), "arity", "rt_b_at expects 2 args"})
+		}
 	} else if alEqual(rname, "rt_b_put") {
 		if (xaireListLen(vals) == 3) {
 			okd, coll := xaireDeref(nth(0, vals), dgen)
@@ -5763,6 +6017,8 @@ func xaireCallRt(rname string, vals XaaeAnyList, st XaaeAnyList) any {
 				} else {
 					return alValues(true, []any{xaireWrapArena(vecSet(coll, idx, nth(2, vals)), astk)})
 				}
+			} else if (i64Vecp(coll) || f64Vecp(coll) || f32Vecp(coll) || i32Vecp(coll) || u8Vecp(coll)) {
+				return xaireCallPackedRt(rname, alCons(3, put), vals, st)
 			} else {
 				return alValues(nil, []any{alSym("trap"), "type", "rt_b_put expects map or vec"})
 			}
@@ -5770,7 +6026,12 @@ func xaireCallRt(rname string, vals XaaeAnyList, st XaaeAnyList) any {
 			return alValues(nil, []any{alSym("trap"), "arity", "rt_b_put expects 3 args"})
 		}
 	} else {
-		return alValues(nil, []any{alSym("trap"), "user", alCat("unknown runtime routine: ", rname)})
+		spec := xairePackedRtSpec(rname)
+		if (spec == nil) {
+			return alValues(nil, []any{alSym("trap"), "user", alCat("unknown runtime routine: ", rname)})
+		} else {
+			return xaireCallPackedRt(rname, spec, vals, st)
+		}
 	}
 }
 
@@ -7871,6 +8132,7 @@ func xaireExecCall(calleeFn XaaeAnyList, argVals XaaeAnyList, dsts XaaeAnyList, 
 }
 
 // Left-folds variadic builtin arithmetic (`+`, `-`, `*`) through two-argument runtime routines.
+// !caps: !try
 func xaireFoldRtBinop(rname string, acc any, rest XaaeAnyList, st XaaeAnyList) (any, any) {
 	if (rest == nil) {
 		return true, []any{acc}
@@ -7884,7 +8146,18 @@ func xaireFoldRtBinop(rname string, acc any, rest XaaeAnyList, st XaaeAnyList) (
 	}
 }
 
-// Dispatches `__xa_b_*` first-class builtin closures (arithmetic, predicates, pairs, vecs, strings, maps) inside `call.clo`.
+// Translate the spelling of a first-class builtin to a packed runtime label, if it is supported.
+func xairePackedBuiltinLabel(name string, i int64, acc XaaeStrList) string {
+	if (i >= alLen(name)) {
+		return alCat("rt_b_", bytesConcat(reverse(acc)))
+	} else {
+		ch := alAt(name, i)
+		return xairePackedBuiltinLabel(name, alWrap((i + 1)), alCons(bytesByte(func() any { if (ch == 45) { return 95 }; return ch }()), acc))
+	}
+}
+
+// Dispatches `__xa_b_*` first-class builtin closures inside `call.clo`.
+// !caps: !try
 func xaireCallBuiltinVals(bname string, vals XaaeAnyList, st XaaeAnyList) any {
 	dgen := xaireStDgen(st)
 	astk := xaireStAstk(st)
@@ -8067,12 +8340,22 @@ func xaireCallBuiltinVals(bname string, vals XaaeAnyList, st XaaeAnyList) any {
 		return xaireCallRt("rt_b_map_has", vals, st)
 	} else if alEqual(bname, "map-put") {
 		return xaireCallRt("rt_b_map_put", vals, st)
+	} else if alEqual(bname, "len") {
+		return xaireCallRt("rt_b_len", vals, st)
+	} else if alEqual(bname, "at") {
+		return xaireCallRt("rt_b_at", vals, st)
 	} else if alEqual(bname, "put") {
 		return xaireCallRt("rt_b_put", vals, st)
 	} else if alEqual(bname, "reverse") {
 		return xaireCallRt("rt_fbip_reverse", vals, st)
 	} else {
-		return alValues(alSym("unknown"), nil)
+		rname := xairePackedBuiltinLabel(bname, 0, nil)
+		spec := xairePackedRtSpec(rname)
+		if (spec == nil) {
+			return alValues(alSym("unknown"), nil)
+		} else {
+			return xaireCallPackedRt(rname, spec, vals, st)
+		}
 	}
 }
 
@@ -8277,7 +8560,7 @@ func xaireExecWriteStdout(vals XaaeAnyList, dsts XaaeAnyList, isTail bool, st Xa
 }
 
 // Executes `rt_b_xa_try` / `__xa_b_xa-try`: validates closure before installing a `'try-frame` catch barrier and invokes the 0-arg thunk.
-// !caps: !io
+// !caps: (!io !try)
 func xaireExecXaTry(vals XaaeAnyList, dsts XaaeAnyList, isTail bool, st XaaeAnyList) (any, any) {
 	if (!(xaireListLen(vals) == 1)) {
 		return nil, []any{alSym("trap"), "arity", "rt_b_xa_try expects 1 arg"}
@@ -8306,7 +8589,7 @@ func xaireExecXaTry(vals XaaeAnyList, dsts XaaeAnyList, isTail bool, st XaaeAnyL
 
 // Dispatches closure calls to AIR module functions (matching explicit, captured, or self-passing
 // arity) or to `__xa_b_*` builtin routines.
-// !caps: !io
+// !caps: (!io !try)
 func xaireExecCloCall(cloV any, callArgs XaaeAnyList, dsts XaaeAnyList, isTail bool, st XaaeAnyList) any {
 	ok, dc := xaireDeref(cloV, xaireStDgen(st))
 	if (ok == nil) {
@@ -8382,7 +8665,7 @@ func xaireFlattenApplyArgs(args XaaeAnyList, dgen XaaeGenSet, mem XaaeMemMap, ac
 }
 
 // Main instruction dispatcher executing one AIR-H or AIR-L non-terminator instruction and returning updated state or a trap.
-// !caps: !io
+// !caps: (!io !try)
 func xaireExecInst(inst XaaeAnyList, st XaaeAnyList) any {
 	dsts := nth(1, inst)
 	op := nth(2, inst)
@@ -10110,7 +10393,7 @@ func xaireRetResultCount(attrs XaaeAnyList, env XaaeEnvMap) any {
 
 // Main terminator dispatcher for `jump`, `br`, `switch`, `ret`, `tailcall*`, `trap`, `h.case`,
 // `unreachable`, and cross-function `h.catch-ret` with call-stack/arena unwinding and evacuation.
-// !caps: !io
+// !caps: (!io !try)
 func xaireExecTerm(term XaaeAnyList, st XaaeAnyList) any {
 	op := nth(1, term)
 	args := nth(2, term)
@@ -10436,7 +10719,7 @@ func xaireFmtTrapVals(vals XaaeAnyList, dgen XaaeGenSet, mem XaaeMemMap, acc Xaa
 }
 
 // Main trampoline step loop (100% tail-recursive), returning (values outcome final-tc) with `xa-try` trap unwinding.
-// !caps: !io
+// !caps: (!io !try)
 func xaireStepLoop(st XaaeAnyList) (any, any) {
 	if (xaireStFuel(st) <= 0) {
 		return []any{alSym("trap"), "fuel", "fuel limit exhausted"}, xaireStTc(st)
@@ -10567,7 +10850,7 @@ func xaireTcCapturedStdout(tc XaaeMemMap) string {
 
 // Materializes raw data, selects the entry function, binds coerced CLI args, and runs the step loop
 // with optional stdout capture into TC slot -3 (returning `(values outcome captured-stdout)`).
-// !caps: !io
+// !caps: (!io !try)
 func xaireEvalModuleOpts(mod XaaeAnyList, fnNameOpt any, cliArgs XaaeAnyList, fuel any, checkFacts bool, captureIo bool) (any, any) {
 	mdata0 := nth(2, mod)
 	fmap := nth(3, mod)
@@ -10614,14 +10897,14 @@ func xaireEvalModuleOpts(mod XaaeAnyList, fnNameOpt any, cliArgs XaaeAnyList, fu
 
 // Materializes raw data, selects the entry function (`--call`, `xa_main`, `main`, or first func),
 // binds coerced CLI args, and starts the trampoline step loop.
-// !caps: !io
+// !caps: (!io !try)
 func xaireEvalModule(mod XaaeAnyList, fnNameOpt any, cliArgs XaaeAnyList, fuel any, checkFacts bool) XaaeAnyList {
 	res, _out := xaireEvalModuleOpts(mod, fnNameOpt, cliArgs, fuel, checkFacts, nil)
 	return res
 }
 
 // Parses an AIR module source string and executes it, turning parse failures into `(trap "parse" ...)` results.
-// !caps: !io
+// !caps: (!io !try)
 func xaireRunSrc(src any, fnName any, args XaaeAnyList, fuel any, checkFacts bool) XaaeAnyList {
 	mr := xaireParseModule(src)
 	if alTruthy(xaireErrP(mr)) {
@@ -10632,7 +10915,7 @@ func xaireRunSrc(src any, fnName any, args XaaeAnyList, fuel any, checkFacts boo
 }
 
 // Parses and runs an AIR module with stdout capture enabled, returning `(values outcome captured-stdout)`.
-// !caps: !io
+// !caps: (!io !try)
 func xaireRunSrcIo(src any, fnName any, args XaaeAnyList, fuel any, checkFacts bool) (any, any) {
 	mr := xaireParseModule(src)
 	if alTruthy(xaireErrP(mr)) {
@@ -10661,7 +10944,7 @@ func xaireResOkStr(res XaaeAnyList) string {
 }
 
 // Executes one self-test AIR module against an expected result tag/value and records its pass/fail entry.
-// !caps: !io
+// !caps: (!io !try)
 func xaireStCheck(name string, src string, fn any, args XaaeAnyList, fuel any, chk bool, expTag AlSym, expVal string, acc XaaeAnyList) XaaeAnyList {
 	res, _out := xaireRunSrcIo(src, fn, args, fuel, chk)
 	tag := alHead(res)
@@ -10682,7 +10965,7 @@ func xaireStCheck(name string, src string, fn any, args XaaeAnyList, fuel any, c
 }
 
 // Executes one self-test AIR module with stdout capture and verifies both outcome and exact stdout bytes.
-// !caps: !io
+// !caps: (!io !try)
 func xaireStCheckIo(name string, src string, fn any, args XaaeAnyList, fuel any, chk bool, expTag AlSym, expVal string, expOut string, acc XaaeAnyList) XaaeAnyList {
 	res, out := xaireRunSrcIo(src, fn, args, fuel, chk)
 	tag := alHead(res)
@@ -10705,7 +10988,7 @@ func xaireStCheckIo(name string, src string, fn any, args XaaeAnyList, fuel any,
 
 // Runs the built-in AIR-H, AIR-L, TCO, arena, catch-ret, IEEE-754/FMA, SIMD, atomic,
 // fact-check, and privileged-op regression suite.
-// !caps: !io
+// !caps: (!io !try)
 func xaireRunAllSelfTests() XaaeAnyList {
 	acc := nil
 	m1 := "(air-module m1\n                (func sum-list ((xs val) (acc val)) -> (val)\n                  (block entry ((xs val) (acc val))\n                    (= (c b1) (h.null? xs))\n                    (br c done step))\n                  (block done () (ret acc))\n                  (block step ()\n                    (= p (h.refine xs (kind pair)))\n                    (= tl (h.cdr p))\n                    (= hd (h.car p))\n                    (= s (h.add acc hd))\n                    (jump entry tl s)))\n                (func xa_main () -> (val)\n                  (block entry ()\n                    (= n0 (h.const nil))\n                    (= c4 (h.const 40)) (= l4 (h.cons c4 n0))\n                    (= c3 (h.const 30)) (= l3 (h.cons c3 l4))\n                    (= c2 (h.const 20)) (= l2 (h.cons c2 l3))\n                    (= c1 (h.const 10)) (= l1 (h.cons c1 l2))\n                    (= z (h.const 0))\n                    (= r (call sum-list l1 z))\n                    (ret r))))"
@@ -10918,10 +11201,10 @@ func xaireReportSelfTests(results XaaeAnyList, passCnt int64, failCnt int64) int
 	}
 }
 
-// Prints `xa_air_eval` CLI usage and supported flags to stdout and returns exit code 0.
+// Prints `alien-air-eval` CLI usage and supported flags to stdout and returns exit code 0.
 // !caps: !io
 func xairePrintHelp() int64 {
-	print("Usage: xa_air_eval [OPTIONS]")
+	print("Usage: alien-air-eval [OPTIONS]")
 	print("  --self-test           Run built-in AIR-H + AIR-L + fact-check self-test suite")
 	print("  --file <path>         Load AIR module from file")
 	print("  --eval '<air-mod>'    Load AIR module from string")
@@ -11034,7 +11317,7 @@ func xaireParseCliArgsStr(s any) XaaeParseRes {
 // Prints a CLI usage error to stderr and returns exit code 2.
 // !caps: !io
 func xaireUsageErr(msg string) int64 {
-	printErr(alCat("xa_air_eval: error: ", msg))
+	printErr(alCat("alien-air-eval: error: ", msg))
 	return 2
 }
 
@@ -11077,7 +11360,7 @@ func xaCliMain() int64 {
 		} else {
 			srcRes := func() any { if (!(alGet(cfg, "eval") == nil)) { return xaireOk(alGet(cfg, "eval")) }; return xaireReadCliFile(alGet(cfg, "file")) }()
 			if alTruthy(xaireErrP(srcRes)) {
-				printErr(alCat("xa_air_eval: error: ", alTail(srcRes)))
+				printErr(alCat("alien-air-eval: error: ", alTail(srcRes)))
 				return 1
 			} else {
 				ar := xaireParseCliArgsStr(alGet(cfg, "args"))

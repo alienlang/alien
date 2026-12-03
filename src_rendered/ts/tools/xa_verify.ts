@@ -10146,6 +10146,7 @@ export function xanVcEvalVecLit(st: unknown, n: unknown): unknown {
   return cons(true, [[vid, sym("vec"), s2]]);
 }
 
+/** Partition symbolic `or` operand branches into truthy short-circuit results and falsy continuation states. */
 export function xanVcEvalOrSplitBrs(brs: unknown, tbrAcc: unknown, fstAcc: unknown): unknown {
   if ((brs === null)) {
     return cons(true, cons(reverse(tbrAcc), reverse(fstAcc)));
@@ -10165,6 +10166,7 @@ export function xanVcEvalOrSplitBrs(brs: unknown, tbrAcc: unknown, fstAcc: unkno
   }
 }
 
+/** Evaluate remaining value-position `or` operands across every falsy path state. */
 export function xanVcEvalOrOnSts(args: unknown, env: unknown, sts: unknown, genv: unknown, expK: unknown, acc: unknown): unknown {
   if ((sts === null)) {
     return cons(true, reverse(acc));
@@ -10173,6 +10175,7 @@ export function xanVcEvalOrOnSts(args: unknown, env: unknown, sts: unknown, genv
   }
 }
 
+/** Symbolically evaluate short-circuiting value-position `(or ...)` without duplicating operand effects or capturing temps. */
 export function xanVcEvalOr(args: unknown, env: unknown, st: unknown, genv: unknown, expK: unknown): unknown {
   if ((args === null)) {
     return cons(true, [[xanStFalseId(), sym("bool"), st]]);
@@ -10183,6 +10186,7 @@ export function xanVcEvalOr(args: unknown, env: unknown, st: unknown, genv: unkn
   }
 }
 
+/** Evaluate remaining value-position `and` operands across every truthy path state. */
 export function xanVcEvalAndOnSts(args: unknown, env: unknown, sts: unknown, genv: unknown, expK: unknown, acc: unknown): unknown {
   if ((sts === null)) {
     return cons(true, reverse(acc));
@@ -10191,6 +10195,7 @@ export function xanVcEvalAndOnSts(args: unknown, env: unknown, sts: unknown, gen
   }
 }
 
+/** Symbolically evaluate short-circuiting value-position `(and ...)` returning the final operand or false on short-circuit. */
 export function xanVcEvalAnd(args: unknown, env: unknown, st: unknown, genv: unknown, expK: unknown): unknown {
   if ((args === null)) {
     return cons(true, [[xanStTrueId(), sym("bool"), st]]);

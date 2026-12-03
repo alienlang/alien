@@ -1210,10 +1210,10 @@ pub fn xac_print_help() -> i64 {
     print(" \\     /");
     print("  `- -'");
     print("");
-    print("Usage: xa_cli [options]");
+    print("Usage: alien [options]");
     print("");
     print("Modes:");
-    print("  --assemble [dir]          Assemble 15 compiler .aln modules -> <dir>/xa_compiler_all.aln");
+    print("  --assemble [dir]          Assemble 23 compiler .aln modules -> <dir>/xa_compiler_all.aln");
     print("  --file <path>             Input .aln source file to compile or extract");
     print("  --aln-manifest <path>     Manifest file listing .aln sources to compile");
     print("  --jit-aln <path>          Run in-process W^X JIT directly via native compiler");
@@ -1245,7 +1245,8 @@ pub fn xac_print_help() -> i64 {
     print("                            Configure git diff.alien.textconv + .gitattributes for Alien files");
     print("");
     print("Backend & Output:");
-    print("  --backend <elf|gas|air|air-m4b>  Backend: elf (default), gas, air, or air-m4b");
+    print("  --backend <elf|gas|air|air-m4a|air-m4b>");
+    print("                            Backend: elf (default), gas, air, air-m4a, or air-m4b");
     print("  --target <x86-64-linux|aarch64-linux>");
     print("                            Target OS/arch (default: x86-64-linux; aarch64-linux routes via AIR AArch64)");
     print("  --bin, --out-elf <path>   Output ELF64 path (default: temp file cleaned up after run)");
@@ -1264,10 +1265,11 @@ pub fn xac_print_help() -> i64 {
     print("  --opt-laws <path>         Custom agent rewrite laws file for --opt");
     print("  --opt-stats               Pass --stats to alien-opt and print OPT summary before compile");
     print("  --opt-bin <path>          Path to native alien-opt binary");
-    print("  --out, --lean-out <path>  Output .lean path for --lean (default: stdout)");
+    print("  --out, --lean-out, --render-out <path>");
+    print("                            Output path for --lean, --render, --expand-macros, --emit-air* (default: stdout)");
     print("  --module, --lean-module <Name>");
     print("                            Lean 4 namespace name for --lean (default: AlienExtracted)");
-    print("  --stats                   Print LEAN stats summary in --lean mode");
+    print("  --stats                   Print stats summary in --lean or --render mode");
     print("  --lean-bin <path>         Path to native alien-lean binary");
     print("  --verify-bin <path>       Path to native alien-verify binary");
     print("  --annotate                Include original Alien signature comments in --render output");
@@ -1287,10 +1289,10 @@ pub fn xac_print_help() -> i64 {
     print("  --max-bytes <N>           Sandbox heap limit in bytes (--eval-fast: 1048576, --sandbox/--safe-jit: 4194304)");
     print("  --max-steps <N>           Sandbox step limit (default: 1000000)");
     print("  --timeout-ms <N>          Wall-clock timeout in ms for --safe-jit (default: 5000)");
-    print("  --xao-cache <dir>         Incremental .xao object cache via native xa_xao_linker");
+    print("  --xao-cache <dir>         Incremental .xao object cache via native alien-link (xa_xao_linker)");
     print("  --auto-xao                Auto incremental .xao cache in <entry_dir>/.alien_xao_cache");
     print("  --lib-dir <dir>           Additional trusted search root for (import ...) modules");
-    print("  --xao-linker <path>       Path to native xa_xao_linker binary");
+    print("  --xao-linker <path>       Path to native alien-link (xa_xao_linker) binary");
     print("  --workers <N>             Parallel compile workers for --xao-cache");
     print("  --compiler, --native-compiler <path>");
     print("                            Native stage-2 compiler binary (auto-probes alien-compiler, xa_stage2)");
@@ -1656,8 +1658,6 @@ pub fn xac_parse_args_loop(args: XacStrList, opts: XacOpts) -> XacResult<Val> {
             xac_parse_args_loop(rest, map_put(opts, "profile", true))
         } else if (a == "--profile-json") {
             xac_parse_args_loop(rest, map_put(map_put(opts, "profile", true), "profile-json", true))
-        } else if (a == "--recompile") {
-            xac_parse_args_loop(rest, map_put(opts, "recompile", true))
         } else if (a == "--") {
             if rest.is_none() {
                 cons(true, opts)
@@ -2287,7 +2287,7 @@ pub fn xac_air_backend_p(b: Val) -> bool {
 }
 
 /// Reject compiler flags (--caps, --check-contracts, --no-typecheck, --backend air, --backend air-m4a, aarch64 + air-m4b,
-/// -O2, --shake, --profile, --trace) unsupported by XAO linker mode (`--backend air-m4b` links x86-64 AIR XAO6 objects).
+/// -O2, --shake, --profile, --trace) unsupported by XAO linker mode (`--backend air-m4b` links x86-64 AIR XAO7 objects).
 pub fn xac_unsupported_xao_flags_err(opts: XacOpts, mode: String) -> Val {
     let sec_err = xac_unsupported_sec_flags_err(opts, mode);
     let b = opts.get("backend");
@@ -2296,7 +2296,7 @@ pub fn xac_unsupported_xao_flags_err(opts: XacOpts, mode: String) -> Val {
     } else if al_truthy(opts.get("no-typecheck")) {
         concat(mode, " does not support --no-typecheck")
     } else if (b == "air") {
-        concat(mode, " does not support --backend air (use --backend air-m4b for portable AIR XAO6 or --backend elf for legacy XAO)")
+        concat(mode, " does not support --backend air (use --backend air-m4b for portable AIR XAO7 or --backend elf for legacy XAO)")
     } else if (b == "air-m4a") {
         concat(mode, " does not support --backend ", b)
     } else if (al_truthy(xac_a64_target_p(opts)) && (b == "air-m4b")) {
@@ -3669,10 +3669,16 @@ pub fn xac_same_output_path_p(a: Val, b: Val) -> bool {
 /// `strict` (whole-program build, one flat scope) also rejects private `def-` collisions; XAO builds give every file its
 /// own scope for private helpers (a private helper may shadow a public name of another file inside its own unit), so only
 /// two PUBLIC definitions of one name in different files are an error there.
-/// Extract (name . is-public) from a top-level def/defun/def-/defun-local form, or nil for other forms.
+/// Extract (name . is-public) from a top-level def/defun/def-/defun-local form (plain or generic), or nil for other forms.
 pub fn xac_dup_def_name(f: Val) -> Val {
-    if (pairp(f) && pairp(tail(f)) && symbolp(head(f)) && symbolp(nth(1, f)) && ((head(f).to_string() == "def") || (head(f).to_string() == "defun") || (head(f).to_string() == "def-") || (head(f).to_string() == "defun-local"))) {
-        cons((nth(1, f)).to_string(), ((head(f).to_string() == "def") || (head(f).to_string() == "defun")))
+    if (pairp(f) && pairp(tail(f)) && symbolp(head(f)) && ((head(f).to_string() == "def") || (head(f).to_string() == "defun") || (head(f).to_string() == "def-") || (head(f).to_string() == "defun-local"))) {
+        let hdr = nth(1, f);
+        let nm = (if symbolp(hdr) { hdr } else { (if (pairp(hdr) && symbolp(head(hdr))) { head(hdr) } else { None }) });
+        if al_truthy(nm) {
+            cons(nm.to_string(), ((head(f).to_string() == "def") || (head(f).to_string() == "defun")))
+        } else {
+            None
+        }
     } else {
         None
     }
@@ -7262,6 +7268,13 @@ pub fn xac_reader_self_test() -> i64 {
 }));
     (al_eq(al_at(p1, 0), sym("ok")) && (((al_at(p1, 1)).len() == 3) && (al_eq(al_at(p2, 0), sym("ok")) && ((al_at(p2, 1)).len() == 2))))
 };
+    let dup_ok = {
+    let f1 = tail(xac_parse_lisp("(def (gid a) ((x a)) -> a x)"));
+    let f2 = tail(xac_parse_lisp("(def (gid a) ((x a)) -> a x)"));
+    let s1 = xac_dup_scan_forms(f1, "a.aln", HashMap::new(), None);
+    let r2 = (if mapp(s1) { xac_dup_scan_forms(f2, "b.aln", s1, None) } else { "" });
+    (stringp(r2) && (string_find(r2, "Duplicate definition of gid", 0) >= 0))
+};
     if cp.is_none() {
         print("[SKIP] reader-corpus: tests/reader_corpus.aln not found (run from the repo root)");
     } else {
@@ -7272,7 +7285,8 @@ pub fn xac_reader_self_test() -> i64 {
     print(concat((if al_truthy(imp_ok) { "[PASS] " } else { "[FAIL] " }), "import-prescan sees import after |...| tokens"));
     print(concat((if al_truthy(b_ok) { "[PASS] " } else { "[FAIL] " }), "bundle-concat strips per-file byte-0 shebangs safely"));
     print(concat((if al_truthy(args_ok) { "[PASS] " } else { "[FAIL] " }), "--args accepts one proper list"));
-    if (e1.is_none() && e2.is_none() && e3.is_none() && al_truthy(imp_ok) && al_truthy(b_ok) && al_truthy(args_ok)) {
+    print(concat((if al_truthy(dup_ok) { "[PASS] " } else { "[FAIL] " }), "dup-scan detects cross-file generic (def (f a) ...) duplicates"));
+    if (e1.is_none() && e2.is_none() && e3.is_none() && al_truthy(imp_ok) && al_truthy(b_ok) && al_truthy(args_ok) && al_truthy(dup_ok)) {
         0
     } else {
         1

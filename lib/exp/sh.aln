@@ -852,20 +852,15 @@
           (filter-inherited-sh-opts env-pairs (cdr opts) (cons kv acc))
           (filter-inherited-sh-opts env-pairs (cdr opts) acc)))))
 
-  ;; Wraps argv with /usr/bin/env to restore inherited SHELLOPTS/BASHOPTS after a stripped /bin/sh trampoline when
-  ;; argv[0] contains no '=' and sets is non-empty.
-  (def- restore-sh-opts-argv ((opts StrList) (argv StrList)) -> StrList
-    (if (or (null opts) (fx>= (bytes-find-byte (car argv) 0 61) 0))
+  ;; Applies environment changes without a shell. GNU env treats any argv[0] containing '=' as an assignment,
+  ;; even after '--'; coreutils nice -n 0 runs the explicit path without changing its niceness or environment.
+  (def- env-command-argv ((unsets StrList) (sets StrList) (argv StrList)) -> StrList
+    (if (and (null unsets) (null sets))
       argv
-      (cons "/usr/bin/env" (cons "--" (append opts argv)))))
-
-  ;; Determines the exact IFS state (#("s" val), #("u" ""), or #("k" "")) to restore across any /bin/sh wrapper.
-  (def- effective-ifs (env-pairs) -> ExecRes !exec
-    (let ((ov (find-env-override env-pairs "IFS" nil nil)))
-      (if (equal (at ov 0) "i")
-        (let ((pe (read-parent-sh-env)))
-          (vec (at pe 0) (at pe 1)))
-        ov)))
+      (let ((command (if (fx>= (bytes-find-byte (car argv) 0 61) 0)
+                       (append (list "/usr/bin/nice" "-n" "0" "--") argv)
+                       argv)))
+        (cons "/usr/bin/env" (append unsets (cons "--" (append sets command)))))))
 
   ;; Resolves a bare argv[0] (no '/') into an absolute executable path using system dirs then effective absolute PATH
   ;; entries, returning #(t resolved-argv "") or #(nil nil err-msg); explicit paths pass through unchanged.
@@ -916,27 +911,6 @@
                (t
                 (build-env-args (cdr pairs) unsets (cons (cat k "=" v) sets))))))))))
 
-  ;; Guards an argv[0] containing '=' against /usr/bin/env assignment parsing while stripping SHELLOPTS/BASHOPTS from
-  ;; the wrapper shell and preserving exact IFS.
-  (def- wrap-eq-argv (env-pairs (argv StrList)) -> StrList !exec
-    (if (fx>= (bytes-find-byte (car argv) 0 61) 0)
-      (let ((ifs (effective-ifs env-pairs)))
-        (list "/usr/bin/env" "-u" "SHELLOPTS" "-u" "BASHOPTS"
-              "/bin/sh" "-c"
-              "case \"$1\" in s) IFS=\"$2\"; export IFS;; u) unset IFS;; esac; shift 2; exec -- \"$@\""
-              "_" (at ifs 0) (at ifs 1)))
-      nil))
-
-  ;; Builds the /usr/bin/env command for already-validated env-pairs and resolved argv (or returns argv when empty).
-  (def- build-env-cmd (env-pairs (built ExecRes) (argv StrList)) -> StrList !exec
-    (if (null env-pairs)
-      argv
-      (let* ((eq-pfx (wrap-eq-argv env-pairs argv))
-             (safe-argv (if (null eq-pfx) argv (append eq-pfx argv))))
-        (cons "/usr/bin/env"
-              (append (at built 1)
-                      (cons "--" (append (at built 2) safe-argv)))))))
-
   ;; Execute argv with modified environment pairs ((k . val) to set, (k . nil) to unset) via /usr/bin/env; a bare
   ;; argv[0] is resolved first (system dirs, then effective absolute PATH entries; never CWD) so IFS is never clobbered.
   (def exec-env (env-pairs argv stdin) -> ExecRes !exec
@@ -950,7 +924,7 @@
            (let ((res (resolve-bare-argv env-pairs argv)))
              (if (not (at res 0))
                (vec 127 "" (at res 2))
-               (exec-cmd (build-env-cmd env-pairs built (at res 1)) stdin))))))))
+               (exec-cmd (env-command-argv (at built 1) (at built 2) (at res 1)) stdin))))))))
 
   ;; Builds the `/bin/sh -c` chdir trampoline around argv without assigning shell vars (preserving im/iv/d/CDPATH),
   ;; stripping SHELLOPTS/BASHOPTS from the wrapper shell and restoring exact IFS right before exec.
@@ -967,8 +941,7 @@
            (ifs-ov (find-env-override env-pairs "IFS" nil nil))
            (ifs (if (equal (at ifs-ov 0) "i") (vec (at pe 0) (at pe 1)) ifs-ov))
            (inh-opts (filter-inherited-sh-opts env-pairs (at pe 2) nil))
-           (ecmd (build-env-cmd env-pairs built rargv))
-           (inner (restore-sh-opts-argv inh-opts ecmd)))
+           (inner (env-command-argv (at built 1) (append inh-opts (at built 2)) rargv)))
       (in-dir-argv dir inner ifs)))
 
   ;; Execute argv inside working directory dir with optional env-pairs; bare argv[0] is resolved beforehand (system
@@ -1011,7 +984,7 @@
                  (let ((res (resolve-bare-argv env-pairs argv)))
                    (if (not (at res 0))
                      (vec 127 "" (at res 2))
-                     (let* ((ecmd (build-env-cmd env-pairs built (at res 1)))
+                     (let* ((ecmd (env-command-argv (at built 1) (at built 2) (at res 1)))
                             (targv (cons tbin (cons "-k" (cons "2" (cons "--" (cons sec-s ecmd)))))))
                        (exec-cmd targv stdin))))))))))))
 
@@ -1096,7 +1069,7 @@
            (if (not (at rres 0))
              (vec 127 "" (at rres 2))
              (let* ((pe (read-parent-sh-env))
-                    (inner (restore-sh-opts-argv (at pe 2) (at rres 1)))
+                    (inner (env-command-argv nil (at pe 2) (at rres 1)))
                     (sh-argv (append (list "/usr/bin/env" "-u" "SHELLOPTS" "-u" "BASHOPTS"
                                            "/bin/sh" "-c"
                                            "unset -f ulimit 2>/dev/null; ulimit -v \"$3\" && { case \"$1\" in s) IFS=\"$2\"; export IFS;; u) unset IFS;; esac; shift 3; exec -- \"$@\"; }"
@@ -1139,7 +1112,7 @@
                            (if (not (at rres 0))
                              (vec 127 "" (at rres 2))
                              (let* ((cmd1 (if (null dir)
-                                            (build-env-cmd env-pairs built (at rres 1))
+                                            (env-command-argv (at built 1) (at built 2) (at rres 1))
                                             (build-in-dir-cmd dir env-pairs built (at rres 1))))
                                     (cmd2 (if (null tsecs)
                                             cmd1

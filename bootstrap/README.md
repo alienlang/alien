@@ -10,7 +10,11 @@ This `bootstrap/` directory exists **only** for cold first-time bootstrap on a b
 make bootstrap
 ```
 
-`stage0_vm.c` (self-contained C11 bytecode VM + bootstrapper, libc-only) is compiled once into a temporary staging directory, runs `src/xa_compiler_all.aln` (100% vanilla Stage-0 Alien) once to emit the native `Stage-1` ELF64 binary, then uses `Stage-1` natively to emit `Stage-2` and verify `Stage-2 == Stage-3` byte-for-byte. After Stage-1 is built, neither C nor Python is ever invoked again.
+`stage0_vm.c` (self-contained C11 bytecode VM + bootstrapper, libc-only) is compiled once into a temporary staging directory, runs `src/xa_compiler_all.aln` (100% vanilla Stage-0 Alien, including Wave 1 + Wave 2 typing syntax and `bytes-{byte,u32,u64,concat}` builtins) once to emit the native `Stage-1` ELF64 binary, then uses `Stage-1` natively to emit `Stage-2` and verify `Stage-2 == Stage-3` byte-for-byte. After Stage-1 is built, neither C nor Python is ever invoked again.
+
+Additional `stage0_vm` CLI modes:
+- `stage0_vm [--gc-stress] [--bootstrap-entry <fn>] --bootstrap <src/xa_compiler_all.aln> <out_bin>` (also honors env `ALIEN_BOOTSTRAP_ENTRY=<fn>`, e.g. `xa-compile-air-m4b-elf-packed` for a legacy-free `air-m4b` Stage-1 == Stage-2 == Stage-3 fixed-point bootstrap).
+- `stage0_vm [--gc-stress] --self-test` (runs the built-in VM core, macro, reader, and negative self-test suite).
 
 ## Pre-lowered Alien-S artifact (generation also runs on this VM)
 

@@ -94,11 +94,11 @@ PATH="$PWD/build:$PATH" ./hello.aln alien shebang
 ```text
 Usage: alien-run [options] [--] <script.aln> [script-args...]
 Options:
-  --lib-dir <dir>       Module library root (default: auto-detected <repo>/lib if present)
-  --compiler <path>     Path to alien-compiler (default: sibling of alien-run or build/alien-compiler)
-  --cli <path>          Path to alien CLI (default: sibling of alien-run or build/alien)
+  --lib-dir <dir>       Module library root (default: auto-detected <repo>/lib from runner/CLI build/ parent)
+  --compiler <path>     Path to alien-compiler (default: sibling of alien-run or PATH)
+  --cli <path>          Path to alien CLI (default: sibling of alien-run or PATH)
   --cache-dir <dir>     Binary cache directory (default: $ALIEN_SCRIPT_CACHE, else <repo>/.build_cache/scripts, else ${TMPDIR:-/tmp}/alien-script-cache-<uid>)
-  --caps <list>         Enforce static capability isolation at compile time (none, all, *, or comma-separated io,fs-ro,fs-rw,fs,net,exec,actors,jit,try)
+  --caps <list>         Enforce static capability isolation at compile time (none, all, *, or comma list)
   --check-contracts     Enable runtime requires/ensures contract checks
   --fast                Use warm compile daemon when running (falls back to cold)
   --shake               Enable dead-code elimination for smaller cached binaries
@@ -107,7 +107,7 @@ Options:
   --no-typecheck        Skip offline static type checking for faster script launch
   -O2, --O2, --o2       Compile script with -O2 optimization
   --gc-size <N>, --gc-thresh <N>  Tune alien-run's own runtime GC heap (and --self-test children); pass after <script.aln> to tune the script's heap
-  --self-test           Run built-in 14-check self-test suite
+  --self-test           Run built-in 20-check self-test suite
   -h, --help            Print usage and exit 0
 ```
 
@@ -118,7 +118,7 @@ Options:
 - **Option-parsing stop rule**: `alien-run` stops parsing its own flags at the first non-option `<script.aln>` (or after `--`). Any subsequent tokens (including `-h`, `--help`, `-j`, `--check`, or `--`) are forwarded verbatim to the compiled script. *(Runtime note: Alien's ELF `_start` stub still pre-scans `argv[1..]` before `--` for `--gc-size`/`--gc-thresh` and intercepts a leading `argv[1] == "--sandbox-worker"`; pass `--` before user arguments if those flags may appear.)*
 - **Exit code & I/O propagation**: Captures child stdout/stderr via `sys-exec`, emits zero bytes for empty streams, preserves newline-terminated output without extra blank lines, and normalizes signal deaths to POSIX `128 + sig`. *(Runtime note: `print`/`print-err` append a trailing `\n` to non-empty output lacking one, and `sys-exec` supplies empty stdin `""`; for raw binary stdout/stderr or piped `stdin` streaming, run the compiled binary path printed by `--build-only` directly.)*
 - **Safe binary cache**: Refuses symlinked cache directories (including symlinked parent prefixes or relative paths inside a symlinked CWD) and directories not owned by the current user; enforces mode `0700` (clearing any inherited setgid bit); publishes verified `.sha256` sidecars before binaries via atomic same-filesystem `sys-rename`; and rebuilds automatically if an entry's sidecar is missing or corrupt. Setting `ALIEN_SCRIPT_NO_CACHE=1` bypasses the cache like `--no-cache` (unless `--build-only` is passed).
-- **Self-test & flag safety**: `build/alien-run --self-test` executes 14 built-in checks (including `--caps` isolation, `--check-contracts`, per-flag cache separation, warm cache latency `< 50 ms`, `ALIEN_SCRIPT_PATH`, and check 14 for `--no-typecheck` bypass + cache-key separation). Combining `--build-only` with `--no-cache` is rejected with exit status `2`.
+- **Self-test & flag safety**: `build/alien-run --self-test` executes 20 built-in checks (including `--caps` isolation, `--check-contracts`, per-flag cache separation, warm cache latency `< 50 ms`, `ALIEN_SCRIPT_PATH`, `--no-typecheck` bypass + cache-key separation, mountinfo `noexec`/non-POSIX-DAC over-mount guards, hardlink `nlink == 1` cache checks, symlink trailing-slash `realpath`, untrusted CWD `./build/`/`./lib/` isolation, compiler `dev:ino:ctime` fingerprint invalidation, and unsetting stale inherited `ALIEN_SCRIPT_PATH`). Combining `--build-only` with `--no-cache` is rejected with exit status `2`.
 
 ---
 
@@ -154,4 +154,4 @@ Import any module via `(import exp.<name>)` (unqualified) or `(import exp.<name>
 - **`exp.sh` tool discovery**: `sys-which`/`which`/`find-lean` reject hits that other users could replace: world-writable files or directories, group-writable entries unless the group is the user's private group, ancestors (of the hit and of its symlink target) that others can write without the sticky bit, and symlinks into such directories.
 - **`exp.bench/run-ab-bench`**: `cap-argv` wraps the compiles and the untimed parity warmups only; timed samples run the binaries directly (plus `taskset` when pinned) so wrapper startup never skews ratio gates. Cap the whole bench process if the timed runs need a memory bound too.
 - **`exp.testkit`**: `expect-contains` fails on an empty needle, and `skip-scan` raises on a non-string argument instead of reporting "no skips".
-- **Tests**: `sh tests/exp_pkg_test.sh [all|pkg|fs|pure|os|fmt]` (also run by `make test` and `make test-exp`) covers every module across `-O1`, `-O2`, GC64K and `air-m4b`.
+- **Tests**: `PATH="$PWD/build:$PATH" ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os]` (also run by `make test` and `make test-exp`) covers every module across `-O1`, `-O2`, GC64K, and `air-m4b`, plus Lean 4 extraction of `exp.path`.

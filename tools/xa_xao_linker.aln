@@ -122,7 +122,7 @@
       (error (cat "Truncated or malformed binary " what))
       nil)))
 
-;; Validate that a decoded XAO6 section length is non-negative and within the 256 MiB cap.
+;; Validate that a decoded XAO7 section length is non-negative and within the 256 MiB cap.
 (def xal-check-sec-len ((v i64) (what str)) -> i64
   (if (or (fx< v 0) (fx> v 268435456))
     (error (cat "Invalid or oversized section length: " what))
@@ -911,7 +911,7 @@
     (xal-parse-u60-digits s start end 0)))
 
 ;;; ============================================================================
-;;; 4. XaoObject Packed Binary Representation + XAO1 & XAO2 (v6) Codecs
+;;; 4. XaoObject Packed Binary Representation + XAO1 & XAO2 (v7) Codecs
 ;;; ============================================================================
 ;;; XaoObject vector layout (22 slots):
 ;;;  0: obj-id          (string)
@@ -1071,7 +1071,7 @@
         (cdr rps)
         (cons (bytes-u32 (cdr p)) (cons (bytes-u32 (car p)) acc))))))
 
-;; Sort x86-64 relocations by offset and pack them into the XAO6 binary relocation table.
+;; Sort x86-64 relocations by offset and pack them into the XAO7 binary relocation table.
 (def xal-pack-rel-pairs ((rps (list xal-IntPair))) -> str
   (if (null rps) "" (xal-pack-rel-pairs-loop (xal-sort-by-car-fx rps) nil)))
 
@@ -1088,7 +1088,7 @@
     (reverse acc)
     (xal-untag-rel-pairs (cdr tagged) (cons (cdr (car tagged)) acc))))
 
-;; Sort AArch64 relocations by low-29-bit offset and pack them into the XAO6 relocation table.
+;; Sort AArch64 relocations by low-29-bit offset and pack them into the XAO7 relocation table.
 (def xal-pack-rel-pairs-a64 ((rps (list xal-IntPair))) -> str
   (if (null rps)
     ""
@@ -1164,7 +1164,7 @@
         (cdr keys) mp
         (cons (bytes-u64 (map-get-or mp k 0)) (cons k (cons (bytes-u32 (len k)) acc)))))))
 
-;; Deterministically pack a uniqueness or capability bitmask map into canonical XAO6 binary form.
+;; Deterministically pack a uniqueness or capability bitmask map into canonical XAO7 binary form.
 (def xal-pack-u64-map ((mp xal-IntMap)) -> str
   (let ((keys (map-keys mp)))
     (if (null keys) "" (xal-pack-u64-map-loop (xal-sort-str-list keys) mp nil))))
@@ -1177,7 +1177,7 @@
       (let ((val (xal-read-u64-at bin p1)))
         (xal-unpack-u64-map-loop bin (fx+ p1 8) n (put mp nm val))))))
 
-;; Unpack a binary uniqueness or capability bitmask table from an XAO6 object.
+;; Unpack a binary uniqueness or capability bitmask table from an XAO7 object.
 (def xal-unpack-u64-map ((bin str)) -> xal-IntMap
   (if (fx= (len bin) 0) (map) (xal-unpack-u64-map-loop bin 0 (len bin) (map))))
 
@@ -1453,7 +1453,7 @@
     (bind (s npos) (xal-read-str-at bin pos)
       (xal-unpack-syms-v256-loop bin npos n (cons s acc)))))
 
-;; Build an O(1) 256-way symbol lookup vector from an XAO6 object's rel-syms binary.
+;; Build an O(1) 256-way symbol lookup vector from an XAO7 object's rel-syms binary.
 (def xal-unpack-syms-v256 ((bin str)) -> xal-StrV256
   (xal-unpack-syms-v256-loop bin 0 (len bin) nil))
 
@@ -2127,15 +2127,9 @@
 ;;; 5. Native Single-Pass Lisp Signature Scanner + Packed Binary Sig Cache (_sigs_v8.bin)
 ;;; ============================================================================
 
-;; Check whether a byte is Lisp whitespace recognized by the signature scanner.
+;; Check whether a byte is Lisp whitespace recognized by the signature scanner (matches parse-lisp).
 (def xal-is-lisp-ws ((c i64)) -> bool
-  (or (fx= c 32)
-    (fx= c 10)
-    (fx= c 9)
-    (fx= c 13)
-    (fx= c 12)
-    (fx= c 11)
-    (and (fx>= c 28) (fx<= c 31))))
+  (or (fx= c 32) (fx= c 10) (fx= c 9) (fx= c 13)))
 
 ;; Check whether a byte delimits a Lisp atom token in the signature scanner.
 (def xal-is-lisp-delim ((c i64)) -> bool
@@ -2321,8 +2315,6 @@
         (cond
           ((or (fx= c 32) (fx= c 10) (fx= c 9) (fx= c 13))
            (xal-scan-loop s (bytes-skip-ws s (fx+ i 1)) n depth tq hst hkind hname pc defuns ldefuns top-ord refs mst))
-          ((xal-is-lisp-ws c)
-           (xal-scan-loop s (fx+ i 1) n depth tq hst hkind hname pc defuns ldefuns top-ord refs mst))
           ((fx= c 59)
            (let* ((nl (bytes-find-byte s (fx+ i 1) 10))
                   (ni (if (fx< nl 0) n (fx+ nl 1))))
@@ -2387,12 +2379,33 @@
                            hst
                            0)))
                   (xal-scan-loop s ni n depth nil nhst hkind hname pc defuns ldefuns top-ord nrefs nmst))))))
+          ((and (fx= c 35) (fx< (fx+ i 1) n) (fx= (at s (fx+ i 1)) 40))
+           (cond
+             ((fx= depth bdepth)
+              (xal-scan-loop s (fx+ i 2) n (fx+ depth 1) nil 0 0 "" 0 defuns ldefuns top-ord refs mst))
+             ((xal-scan-in-hdr-p hst)
+              (bind (d2 ld2 to2 nmst) (xal-rec-form-def hkind hname pc (at mst 7) 0 mst defuns ldefuns top-ord)
+                (xal-scan-loop s (fx+ i 2) n (fx+ depth 1) nil 0 0 "" 0 d2 ld2 to2 refs nmst)))
+             (t
+              (let* ((nmst0 (if (or (fx= hst 7) (fx= hst 8))
+                              (xal-push-decl-tok mst "#(")
+                              mst))
+                     (nmst (if (and (fx= hst 4) (fx= depth (fx+ bdepth 3)))
+                             (put nmst0 8 (fx+ (at nmst0 8) 1))
+                             nmst0))
+                     (nhst
+                       (if (or (fx= hst 4) (fx= hst 7) (fx= hst 8) (fx= hst 11))
+                         hst
+                         0)))
+                (xal-scan-loop s (fx+ i 2) n (fx+ depth 1) nil nhst hkind hname pc defuns ldefuns top-ord refs nmst)))))
           ((fx= c 40)
            (cond
              ((fx= depth bdepth)
               (if tq
                 (xal-scan-loop s (fx+ i 1) n (fx+ depth 1) nil 0 0 "" 0 defuns ldefuns top-ord refs mst)
                 (xal-scan-loop s (fx+ i 1) n (fx+ depth 1) nil 1 0 "" 0 defuns ldefuns top-ord refs mst)))
+             ((and (fx= depth (fx+ bdepth 1)) (fx= hst 2))
+              (xal-scan-loop s (fx+ i 1) n (fx+ depth 1) nil 15 hkind "" 0 defuns ldefuns top-ord refs (put (put (put mst 7 0) 8 0) 10 0)))
              ((and (fx= depth (fx+ bdepth 1)) (fx= hst 3))
               (xal-scan-loop s (fx+ i 1) n (fx+ depth 1) nil 4 hkind hname 0 defuns ldefuns top-ord refs (put (put (put mst 7 0) 8 0) 10 0)))
              ((and (fx= depth (fx+ bdepth 2)) (fx= hst 4))
@@ -2435,6 +2448,8 @@
               (let ((cm (if (fx= hst 14) (at mst 10) 0)))
                 (bind (d2 ld2 to2 nmst) (xal-rec-form-def hkind hname pc (at mst 7) cm mst defuns ldefuns top-ord)
                   (xal-scan-loop s (fx+ i 1) n (fx- depth 1) nil 0 0 "" 0 d2 ld2 to2 refs nmst))))
+             ((and (fx= depth (fx+ bdepth 2)) (fx= hst 16))
+              (xal-scan-loop s (fx+ i 1) n (fx- depth 1) nil 3 hkind hname 0 defuns ldefuns top-ord refs (put (put (put mst 7 0) 8 0) 10 0)))
              (t
               (let* ((nd (fx- depth 1))
                      (in-decl (or (fx= hst 6) (fx= hst 7) (fx= hst 8)))
@@ -2485,6 +2500,7 @@
                     ((or (equal tok "struct")
                        (equal tok "defstruct")
                        (equal tok "data")
+                       (equal tok "type")
                        (equal tok "defmacro"))
                      (xal-scan-loop s e n depth nil 8 0 "" 0 defuns ldefuns top-ord nrefs (xal-decl-start mst-tr tok)))
                     (t
@@ -2494,7 +2510,7 @@
                     (xal-scan-loop s e n depth nil 0 0 "" 0 defuns ldefuns top-ord nrefs mst-tr)
                     (xal-scan-loop s e n depth nil 3 hkind tok 0 defuns ldefuns top-ord nrefs (put (put (put mst-tr 7 0) 8 0) 10 0))))
                  ((fx= hst 3)
-                  (if (equal tok "nil")
+                  (if (and (not (fx= c 124)) (equal tok "nil"))
                     (xal-scan-loop s e n depth nil 9 hkind hname 0 defuns ldefuns top-ord nrefs (put (put (put mst-tr 7 0) 8 0) 10 0))
                     (xal-scan-loop s e n depth nil 0 0 "" 0 defuns ldefuns top-ord nrefs mst-tr)))
                  ((fx= hst 4)
@@ -2514,7 +2530,9 @@
                                              (fxor um0 (fxshl 1 k))
                                              um0)))
                                  (put (put mst-tr 7 um1) 8 (fx+ ptok 1))))
-                              ((and (fx= depth (fx+ bdepth 4)) is-sym (equal tok "!unique") (fx= (at mst-tr 8) 2))
+                              ((and (fx= depth (fx+ bdepth 4)) is-sym
+                                    (or (equal tok "!unique") (equal tok "!vec") (equal tok "!map"))
+                                    (fx= (at mst-tr 8) 2))
                                (let* ((k (fx- pc 1))
                                       (um0 (at mst-tr 7))
                                       (um1 (if (and (fx>= k 0) (fx< k 60) (fx= (fxand um0 (fxshl 1 k)) 0))
@@ -2567,6 +2585,12 @@
                  ((fx= hst 14)
                   (let ((cm (if is-sym (fxor (at mst-tr 10) (xal-cap-tok-mask tok)) (at mst-tr 10))))
                     (xal-scan-loop s e n depth nil 14 hkind hname pc defuns ldefuns top-ord nrefs (put mst-tr 10 cm))))
+                 ((fx= hst 15)
+                  (if is-int
+                    (xal-scan-loop s e n depth nil 0 0 "" 0 defuns ldefuns top-ord nrefs mst-tr)
+                    (xal-scan-loop s e n depth nil 16 hkind tok 0 defuns ldefuns top-ord nrefs (put (put (put mst-tr 7 0) 8 0) 10 0))))
+                 ((fx= hst 16)
+                  (xal-scan-loop s e n depth nil 16 hkind hname 0 defuns ldefuns top-ord nrefs mst-tr))
                  (t
                   (xal-scan-loop s e n depth nil 0 0 "" 0 defuns ldefuns top-ord nrefs mst-tr)))))))))))
 
@@ -2801,12 +2825,19 @@
 ;; The linker gives each file its own scope for `def-`/`defun-local` helpers (a private helper may shadow a public name of
 ;; another file inside its own unit), so only two PUBLIC definitions of one name in different files are an error here
 ;; (the whole-program CLI path rejects private collisions too, since it has one flat scope).
-;; Extract (name . is-public) from a top-level def/defun/def-/defun-local form, or nil otherwise.
+;; Extract (name . is-public) from a top-level def/defun/def-/defun-local form (plain or generic), or nil otherwise.
 (def xal-dup-def-name (f)
-  (if (and (pairp f) (pairp (cdr f)) (symbolp (car f)) (symbolp (nth 1 f))
+  (if (and (pairp f) (pairp (cdr f)) (symbolp (car f))
            (or (equal (str (car f)) "def") (equal (str (car f)) "defun")
                (equal (str (car f)) "def-") (equal (str (car f)) "defun-local")))
-    (cons (str (nth 1 f)) (or (equal (str (car f)) "def") (equal (str (car f)) "defun")))
+    (let* ((hdr (nth 1 f))
+           (nm (cond
+                 ((symbolp hdr) hdr)
+                 ((and (pairp hdr) (symbolp (car hdr))) (car hdr))
+                 (t nil))))
+      (if nm
+        (cons (str nm) (or (equal (str (car f)) "def") (equal (str (car f)) "defun")))
+        nil))
     nil))
 
 ;; Scan one parsed file's top-level forms for cross-file duplicate definitions under strict or public-only rules.
@@ -2908,6 +2939,7 @@
         ((fx= c 40)
          (cond
            ((fx= depth 0) (xal-dup-fast-loop s (fx+ i 1) n 1 1 nil nil acc))
+           ((fx= st 2) (cons nil nil))
            (t (xal-dup-fast-loop s (fx+ i 1) n (fx+ depth 1) 0 nil nil acc))))
         ((fx= c 41)
          (if (or (fx<= depth 0) qp)
@@ -4832,7 +4864,7 @@
   (bind (fstats _sm err) (xal-hash-all-sources-with-srcs paths workers)
     (values fstats err)))
 
-;;; 8a2. Parallel Signature Scanning (workers read their own file path — zero main-heap src garbage!)
+;;; 8a2. Parallel Signature Scanning (workers read their own file path, zero main-heap src garbage!)
 ;; Re-read a source file under xa-try and verify its SHA-256 still matches the pre-hashed expected digest (TOCTOU guard).
 (def xal-read-matching-source ((path str) (expected str)) (!fs-ro !try)
   (let ((source (xal-read-input path)))
@@ -4919,7 +4951,7 @@
 (def xal-run-scan-misses (misses workers) (!fs-ro !actors !try)
   (xal-run-scan-misses-with misses workers nil))
 
-;;; 8b. Parallel XAO Compilation (sys-exec -> parse XAO1 -> encode XAO6 -> atomic write)
+;;; 8b. Parallel XAO Compilation (sys-exec -> parse XAO1 -> encode XAO7 -> atomic write)
 ;; Return the last maxn bytes of compiler stdout/stderr for concise error diagnostics.
 (def xal-tail-str ((s str) (maxn i64)) -> str
   (let ((n (len s)))
@@ -4939,7 +4971,7 @@
     ((equal fn "xa-compile-rt-xao-air-x64") "xa-compile-rt-xao7-air-x64")
     (t nil)))
 
-;; Rewrite a compiler argv list to try the direct binary XAO6 entrypoint when available.
+;; Rewrite a compiler argv list to try the direct binary XAO7 entrypoint when available.
 (def xal-xao6-cmd ((cmd xal-StrList)) -> xal-StrList
   (if (and (pairp cmd) (pairp (cdr cmd)) (pairp (cdr (cdr cmd))) (equal (cadr cmd) "--call"))
     (let ((x6 (xal-xao6-entry-name (nth 2 cmd))))
@@ -4948,14 +4980,14 @@
         nil))
     nil))
 
-;; Detect an 'Unknown exported/--call function' error indicating an older compiler lacking direct XAO6 entrypoints.
+;; Detect an 'Unknown exported/--call function' error indicating an older compiler lacking direct XAO7 entrypoints.
 (def xal-xao6-missing-err-p ((out-s str) (err-s str)) -> bool
   (or (fx>= (string-find err-s "Unknown exported function" 0) 0)
       (fx>= (string-find out-s "Unknown exported function" 0) 0)
       (fx>= (string-find err-s "Unknown --call function" 0) 0)
       (fx>= (string-find out-s "Unknown --call function" 0) 0)))
 
-;; Execute the compiler to emit an object file, preferring direct XAO6 with automatic fallback to XAO1.
+;; Execute the compiler to emit an object file, preferring direct XAO7 with automatic fallback to XAO1.
 (def xal-compile-one-xao-exec ((cmd xal-StrList) (tmp-xao1 str)) (!io !fs !exec)
   (let ((x6-cmd (xal-xao6-cmd cmd)))
     (if (null x6-cmd)
@@ -4970,7 +5002,7 @@
              (sys-exec (append cmd (list "--raw" "--out" tmp-xao1)) "")))
           (t r6))))))
 
-;; Invoke the compiler into a temp file, convert XAO1 to XAO6 if needed, and atomically write an HMAC-signed .xao2.
+;; Invoke the compiler into a temp file, convert XAO1 to XAO7 if needed, and atomically write an HMAC-signed .xao2.
 (def xal-compile-one-xao-nt ((cmd xal-StrList) (out-xao2 str) (label str) (cache-dir str) (tag str) (key str) (ts str)) (!io !fs !exec)
   (let* ((tmp-xao1 (xal-path-join cache-dir (cat ".tmp_x1_" tag "_" ts ".xao")))
          (res (xal-compile-one-xao-exec cmd tmp-xao1))
@@ -8464,7 +8496,7 @@
                       (bind (q2c d2c) (xal-decode-xao2 (xal-encode-xao2 o2c))
                         (bind (q2k d2k) (xal-decode-xao2 (xal-encode-xao2 o2k))
                           (if (or d1 d2m d2b d2c d2k)
-                            "Self-test failed: XAO6 round-trip error in !unique test"
+                            "Self-test failed: XAO7 round-trip error in !unique test"
                             (let ((s1 (xal-serialize-xao1 q1)))
                               (if (fx< (string-find s1 "UNIQ_EXPORT mut 1\n" 0) 0)
                                 "Self-test failed: UNIQ_EXPORT missing from XAO1 serialization"
@@ -8569,7 +8601,7 @@
                             (ck (cat "Self-test failed: valid *$u CAP_CHECKED rejected: " ck))
                             (t nil)))))))))))))))
 
-;; Self-test helper round-tripping an XAO1 snippet through XAO1 parse, XAO6 encode, and XAO6 decode.
+;; Self-test helper round-tripping an XAO1 snippet through XAO1 parse, XAO7 encode, and XAO7 decode.
 (def xal-st-cap-roundtrip ((raw str))
   (bind (o pe) (xal-parse-xao1 raw)
     (if pe
@@ -8635,7 +8667,7 @@
                                       edsb
                                       eu1
                                       eu2)
-                                  "Self-test failed: XAO1/XAO6 round-trip error in cap test"
+                                  "Self-test failed: XAO1/XAO7 round-trip error in cap test"
                                   (let ((s1 (xal-serialize-xao1 q1))
                                         (s2ck (xal-serialize-xao1 q2ck))
                                         (spic (xal-serialize-xao1 qpic)))
@@ -8710,8 +8742,15 @@
   (cond
     ((null forms) acc)
     ((and (pairp (car forms)) (symbolp (car (car forms))) (equal (str (car (car forms))) "def")
-          (pairp (cdr (car forms))) (symbolp (cadr (car forms))) (pairp (cddr (car forms))))
-     (xal-rc-expected-defs (cdr forms) (put acc (str (cadr (car forms))) (len (car (cddr (car forms)))))))
+          (pairp (cdr (car forms))) (pairp (cddr (car forms))))
+     (let* ((hdr (cadr (car forms)))
+            (nm (cond
+                  ((symbolp hdr) hdr)
+                  ((and (pairp hdr) (symbolp (car hdr))) (car hdr))
+                  (t nil))))
+       (if nm
+         (xal-rc-expected-defs (cdr forms) (put acc (str nm) (len (car (cddr (car forms))))))
+         (xal-rc-expected-defs (cdr forms) acc))))
     (t (xal-rc-expected-defs (cdr forms) acc))))
 
 ;; Check that two defun arity maps agree on every key in ks.
@@ -8741,7 +8780,7 @@
     (t nil)))
 
 ;; Self-test checking signature-scanner parity with the compiler's reader on |...| escapes, strings, comments, and reader_corpus.aln.
-(def xal-st-reader-parity () !fs-ro
+(def xal-st-reader-parity () (!fs-ro !try)
   (let* ((s1 (bytes-concat
                (list "(def f1 (x) (+ x 1) '|;| (+ x 1000))\n"
                      "(def |g h| (a b) '|\"| (zz a))\n"
@@ -8765,16 +8804,36 @@
          (sb-refs (at (xal-scan-sigs sb-src) 3))
          (e5 (if (or (has sb-refs "in-shebang") (has sb-refs "alien-run"))
                "shebang: shebang line text leaked into references"
-               nil)))
+               nil))
+         (vec-src "'#(def fake1 (x) x)\n#(def fake2 (x) x)\n(def real-v (x) (fake1 x))\n")
+         (e6 (xal-rc-check-text "vec-lit-top" vec-src))
+         (vt-sym (cat "a" (bytes-byte 11) "b"))
+         (vt-src (cat "(def " vt-sym " ((x i64)) -> i64 (+ x 1))\n"))
+         (e7 (xal-rc-check-text "vt-sym" vt-src))
+         (gen-src "(def (gfn a) ((x a) (v (!vec a))) -> (!vec a) !io (print x) v)\n(def- (gpriv a) ((x a)) -> a x)\n")
+         (e8 (xal-rc-check-text "generic-def" gen-src))
+         (gsig (xal-scan-sigs gen-src))
+         (e9 (cond
+               ((not (fx= (map-get-or (at gsig 8) "gfn" 0) 2))
+                "generic-def: (!vec a) uniqueness mask missing")
+               ((not (fx= (map-get-or (at gsig 9) "gfn" 0) 1))
+                "generic-def: !io capability mask missing")
+               ((not (equal (xal-dup-defs-for-src gen-src) (list (cons "gfn" t) (cons "gpriv" nil))))
+                "generic-def: xal-dup-defs-for-src missed generic headers")
+               (t nil))))
     (cond
       ((not (null e1)) e1)
       ((not (null e2)) e2)
       ((not (null e3)) e3)
       ((not (null e4)) e4)
       ((not (null e5)) e5)
+      ((not (null e6)) e6)
+      ((not (null e7)) e7)
+      ((not (null e8)) e8)
+      ((not (null e9)) e9)
       (t nil))))
 
-;; Execute the full XAO1/XAO6/ELF64 linker self-test, linking and running a synthetic x86-64 binary expecting exit code 42.
+;; Execute the full XAO1/XAO7/ELF64 linker self-test, linking and running a synthetic x86-64 binary expecting exit code 42.
 (def xal-run-self-test () (!fs !exec !actors !try)
   (let ((sig-err (xal-run-self-test-sigs)))
     (if sig-err
@@ -8856,6 +8915,8 @@
     (let ((flag (car args))
           (rem (cdr args)))
       (cond
+        ((or (equal flag "--help") (equal flag "-h"))
+         (values 'help nil))
         ((equal flag "--self-test")
          (xal-parse-cli rem (put opts 7 t)))
         ((equal flag "--json")
@@ -9050,7 +9111,7 @@
         (let ((defs (at o1 7)))
           (bind (q1 d1) (xal-decode-xao2 (xal-encode-xao2 o1))
             (if d1
-              (cat "name-escape XAO6 round trip: " d1)
+              (cat "name-escape XAO7 round trip: " d1)
               (let ((s1 (xal-serialize-xao1 q1)))
                 (cond
                   ((fx< (string-find s1 "TEXT_DEF xfn:a\\sb\\tc\\nd\\r\\\\e" 0) 0)
@@ -9384,7 +9445,7 @@
             (xal-rm-temp-dir td)
             e2))))))
 
-;; Self-test verifying AArch64 XAO1/XAO6 round-trips, arch flag bit 4, and rejection of malformed/duplicate ARCH and OOB defs.
+;; Self-test verifying AArch64 XAO1/XAO7 round-trips, arch flag bit 4, and rejection of malformed/duplicate ARCH and OOB defs.
 (def xal-st-a64-xao6-and-parse ()
   (let* ((rt-txt
            (bytes-concat
@@ -9406,7 +9467,7 @@
         (let ((enc (xal-encode-xao2 o1)))
           (bind (o2 e2) (xal-decode-xao2 enc)
             (cond
-              (e2 (cat "a64 XAO6 decode failed: " e2))
+              (e2 (cat "a64 XAO7 decode failed: " e2))
               ((fx= (fxand (xal-read-u32-at enc 4) 16) 0)
                "a64 XAO7 flags bit 4 (16) not set")
               ((not (and (fx= (len o2) 25) (at o2 22)))
@@ -9480,7 +9541,7 @@
           (bind (q1 d1) (xal-decode-xao2 (xal-encode-xao2 p1))
             (bind (q2 d2) (xal-decode-xao2 (xal-encode-xao2 p2))
               (if (or d1 d2)
-                (cat "a64 link XAO6 failed: " (or d1 d2))
+                (cat "a64 link XAO7 failed: " (or d1 d2))
                 (bind (td td-err) (xal-mktemp-dir "xa_a64_linktest")
                   (if td-err
                     td-err
@@ -9981,6 +10042,7 @@
       (bind (opts perr) (xal-parse-cli cli-args (vec "" "" "" "" 4 180224 nil nil "x86_64-linux" ""))
         (cond
           (perr (progn (print (cat "ERROR: " perr)) 1))
+          ((eq opts 'help) (progn (print (xal-usage-line)) 0))
           ((at opts 7)
            (bind (stats serr) (xal-run-self-test-all)
              (if serr
