@@ -3130,6 +3130,85 @@ send_wire_file \"done.bin\" 0
                                                  (cons nil (cat "FAIL: typed_s_u8find_fuel expected '" exp "', got: " got))
                                                  (cons t (fx+ pass5 1))))))))))))))))))))))))))))
 
+;; F5: list walkers `rt_b_length` / `rt_b_nth` charge sandbox fuel (1 unit per 64 nodes) on legacy x86-64, air-m4b
+;; and AArch64 alike: a crafted JIT unit tail-jumps into each routine under xa-jit-sandbox with high and low fuel.
+(def- sec-13b-list-walk-fuel (ctx pass) (!io !fs !exec)
+  (let* ((fsrc (write-src ctx "list_walk_fuel.aln"
+"(def- mk-x64-walk-pkg (fn-addr arity jitvbase)
+  (let* ((tbytes (bytes-concat
+                   (list
+                     (bytes-byte 195)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 72) (bytes-byte 184) (bytes-u64 fn-addr)
+                     (bytes-byte 255) (bytes-byte 224))))
+         (dataoff 65536)
+         (pad (- 0 (- dataoff (len tbytes))))
+         (dva (+ jitvbase dataoff))
+         (dbytes (bytes-concat
+                   (list
+                     \"walk_fn\" (bytes-byte 0)
+                     (bytes-u64 10272) (bytes-u64 (+ jitvbase 16)) (bytes-u64 arity) (bytes-u64 0) (bytes-u64 7)
+                     (bytes-u64 dva) (bytes-u64 (+ dva 8)) (bytes-u64 1)
+                     (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))))
+    (list (+ dataoff (len dbytes)) dataoff jitvbase (+ dva 48) (+ dva 96) (+ dva 96) (list tbytes pad dbytes))))
+
+(def- mk-a64-walk-pkg (fn-addr arity jitvbase)
+  (let* ((w0 (fxand fn-addr 65535))
+         (w1 (fxand (fxshr fn-addr 16) 65535))
+         (w2 (fxand (fxshr fn-addr 32) 65535))
+         (w3 (fxand (fxshr fn-addr 48) 65535))
+         (tbytes (bytes-concat
+                   (list
+                     (bytes-u32 3596551104)
+                     (bytes-u32 (+ 3531603984 (* w0 32)))
+                     (bytes-u32 (+ 4070572048 (* w1 32)))
+                     (bytes-u32 (+ 4072669200 (* w2 32)))
+                     (bytes-u32 (+ 4074766352 (* w3 32)))
+                     (bytes-u32 3592356352))))
+         (dataoff 65536)
+         (pad (- 0 (- dataoff (len tbytes))))
+         (dva (+ jitvbase dataoff))
+         (dbytes (bytes-concat
+                   (list
+                     \"walk_fn\" (bytes-byte 0)
+                     (bytes-u64 10272) (bytes-u64 (+ jitvbase 4)) (bytes-u64 arity) (bytes-u64 0) (bytes-u64 7)
+                     (bytes-u64 dva) (bytes-u64 (+ dva 8)) (bytes-u64 1)
+                     (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))))
+    (list (+ dataoff (len dbytes)) dataoff jitvbase (+ dva 48) (+ dva 96) (+ dva 96) (list tbytes pad dbytes))))
+
+(def xa-jit-compile-sandbox (forms symalist jitvbase caps)
+  (let ((fh (assoc (car forms) symalist)))
+    (if (null fh)
+      (error (cat \"missing \" (car forms) \" in rt_jit_symtab\"))
+      (if (not (null (assoc \"__xa_arch_a64\" symalist)))
+        (mk-a64-walk-pkg (cdr fh) (cadr forms) jitvbase)
+        (mk-x64-walk-pkg (cdr fh) (cadr forms) jitvbase)))))
+
+(def mk-list (n acc) (if (<= n 0) acc (mk-list (- n 1) (cons n acc))))
+
+(def main () !jit
+  (let* ((xs (mk-list 8000 nil))
+         (len-ok (xa-jit-sandbox (list \"rt_b_length\" 1) \"walk_fn\" (list xs) \"none\" 4194304 2000))
+         (len-low (xa-jit-sandbox (list \"rt_b_length\" 1) \"walk_fn\" (list xs) \"none\" 4194304 50))
+         (nth-ok (xa-jit-sandbox (list \"rt_b_nth\" 2) \"walk_fn\" (list 7999 xs) \"none\" 4194304 2000))
+         (nth-low (xa-jit-sandbox (list \"rt_b_nth\" 2) \"walk_fn\" (list 7999 xs) \"none\" 4194304 50)))
+    (list (length xs) (nth 7999 xs)
+          (at len-ok 0) (at len-ok 1) (at len-low 0) (at len-low 1)
+          (at nth-ok 0) (at nth-ok 1) (at nth-low 0) (at nth-low 1))))
+
+(print (main))
+"))
+         (df (diff-file-dual ctx "list_walk_fuel" fsrc nil)))
+    (if (not (car df))
+      (cons nil (cadr df))
+      (let ((got (s/rstrip-nl (nth 2 df)))
+            (exp "(8000 8000 ok 8000 err \"Sandbox fuel limit exceeded\" ok 8000 err \"Sandbox fuel limit exceeded\")"))
+        (if (not (equal got exp))
+          (cons nil (cat "FAIL: list_walk_fuel expected '" exp "', got: " got))
+          (cons t (fx+ pass (fx+ (nth 3 df) 1))))))))
+
 ;; Runs argv with an optional timeout wrapper (seconds string) and returns #(rc out err).
 (def- run-with-opt-timeout (ctx secs-str argv) !exec
   (let ((tbin (ctx-timeout ctx)))
@@ -3676,6 +3755,7 @@ send_wire_file \"done.bin\" 0
          (st (if (car st) (sec-11s-r5-future-receiver ctx (cdr st)) st))
          (st (if (car st) (sec-12-typed-s-cmp-bytes ctx (cdr st)) st))
          (st (if (car st) (sec-13-typed-s-data-and-fuel ctx (cdr st)) st))
+         (st (if (car st) (sec-13b-list-walk-fuel ctx (cdr st)) st))
          (st (if (car st) (sec-14-r2-gc-alias ctx (cdr st)) st))
          (st (if (car st) (sec-15-fbip-arena ctx (cdr st)) st))
          (st (if (car st) (sec-16-o2audit-o2 ctx (cdr st)) st))

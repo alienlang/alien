@@ -29,6 +29,7 @@
 ;;;      (`sub` splitting a multi-byte character) and the printed form of floats / typed-vector payloads -- are
 ;;;      the kernel-opaque constant `aUnmodelled tag v` (an `opaque` declaration: the kernel cannot unfold it, so
 ;;;      no theorem can prove or refute any specific value; compiled `#eval` yields the Inhabited default nil, so never read an #eval of such a value as the program result).
+;;;      The typed model's `aUtdInt op a b` (arithmetic on two unvalidated ints) is built on it the same way.
 ;;;   4. Fail closed.  Forms with no faithful pure model are rejected at extraction (multiple `values`
 ;;;      outside a direct bind/mv-let producer, unprovable vector bounds, contracts over string/symbol ops).
 ;;;   5. Data-constructor values.  The runtime tag of a `data` variant is a compilation-dependent NUMERIC id (a
@@ -2907,6 +2908,13 @@
       "-- can depend on its value. NOTE: compiled #eval yields the Inhabited default (nil) for it -- never treat\n"
       "-- an #eval of an expression that reaches aUnmodelled as the program's value.\n"
       "opaque aUnmodelled (tag : String) (v : AVal) : AVal\n\n"
+      "-- Typed-model result of + - * / mod over two UNVALIDATED ints (ADT payloads, container elements, generic\n"
+      "-- fields): float op float does not trap at runtime (1.5 - 1.5 = 0.0, which no literal 0 matches), so no integer\n"
+      "-- identity may hold. Built on the kernel-opaque aUnmodelled, the kernel cannot evaluate it.\n"
+      "def aUtdInt (op : String) (a b : Int) : Int :=\n"
+      "  match aUnmodelled op (AVal.pair (AVal.int a) (AVal.int b)) with\n"
+      "  | AVal.int n => n\n"
+      "  | _ => 0\n\n"
       "abbrev aTrue : AVal := AVal.sym \"t\"\n"
       "@[simp] def aBool (b : Bool) : AVal := if b then aTrue else AVal.nil\n"
       "@[simp] def aTruth : AVal -> Bool | AVal.nil => false | _ => true\n"
@@ -3607,11 +3615,11 @@
       "namespace " mod-name "\n\n"
       (xal-emit-prelude-body))))
 
-;; Returns the space-separated export list of all 238 AlienPrelude declarations re-exported into each self-test namespace.
+;; Returns the space-separated export list of all 239 AlienPrelude declarations re-exported into each self-test namespace.
 (def xal-emit-prelude-exports ()
   (bytes-concat
     (list
-      "AVal decAVal decAValList decAValPairs aUnmodelled aTrue aBool aTruth aIsErr aTruth_aBool "
+      "AVal decAVal decAValList decAValPairs aUnmodelled aUtdInt aTrue aBool aTruth aIsErr aTruth_aBool "
       "aAdd aSub aMul aDiv aMod aFxModVal aFxHalf aIsFix aFxWrap aFxAddInt "
       "aFxSubInt aFxMulInt aFxDivInt aFxModInt aFxAndInt aFxOrInt aFxXorInt aFxShlInt aFxShrInt aFxAdd "
       "aFxSub aFxMul aFxDiv aFxMod aFxAnd aFxOr aFxXor aFxShl aFxShr aFxShlLit "
@@ -3983,6 +3991,46 @@
     rest
     (xal-match-expand-or-clauses-rev (cdr ralts) rest-cl (cons (cons (car ralts) rest-cl) rest))))
 
+;; Expands the reversed alternatives of a GUARDED `(or ...)` clause into tagged items carrying the group marker `grp`
+;; (`(cons 'grp R)`, R = the clauses after the whole `or` clause), so a failed guard skips every sibling alternative.
+(def xal-match-expand-or-group-rev (ralts rest-cl grp rest)
+  (if (null ralts)
+    rest
+    (xal-match-expand-or-group-rev (cdr ralts) rest-cl grp (cons (vec (cons (car ralts) rest-cl) t grp) rest))))
+
+;; Group marker of a tagged match item (see xal-match-expand-or-group-rev), or nil for an ordinary clause.
+(def xal-match-item-grp (item)
+  (if (and (vecp item) (fx> (len item) 2)) (at item 2) nil))
+
+;; Flattens nested top-level `(or ...)` alternatives in order, as the runtime does: `(or (or a b) c)` = `(or a b c)`.
+(def xal-or-pat-flat-alts (pats acc)
+  (cond
+    ((null pats) (reverse acc))
+    ((and (pairp (car pats)) (xal-proper-list-p (car pats)) (xaln-tag-p (car pats) 'or))
+     (xal-or-pat-flat-alts (cdr pats) (xal-rev-append (xal-or-pat-flat-alts (cdar pats) nil) acc)))
+    (t (xal-or-pat-flat-alts (cdr pats) (cons (car pats) acc)))))
+
+;; Lowers the alternatives of a guarded `(or ...)` clause (F2): a failed pattern tries the next alternative, but the
+;; guard runs once, for the first matching alternative, and on failure calls `__xal_ofall` (the clauses after the
+;; whole `or` clause) exactly like the runtime, instead of retrying the guard on later alternatives.
+(def xal-emit-or-guard-alts (alts guard body nf int-vars tenv bvars)
+  (if (null alts)
+    "__xal_ofall ()"
+    (let* ((pat (car alts))
+           (vmap (xal-tenv-vmap tenv))
+           (smap (xal-tenv-smap tenv))
+           (is-wild (eq pat '_))
+           (conds (if is-wild nil (reverse (xal-aval-pat-conds pat "__xal_m" vmap smap nil))))
+           (bres (if is-wild (cons nil nil) (xal-aval-pat-binds pat "__xal_m" vmap smap nil nil)))
+           (new-bvs (xal-append-fast (cdr bres) bvars))
+           (arm (xal-aval-wrap-binds-rev (car bres)
+                  (cat "(if aTruth " (xal-emit-expr guard nf int-vars tenv new-bvs) " then "
+                       (xal-emit-progn body nf int-vars tenv new-bvs) " else __xal_ofall ())"))))
+      (if (null conds)
+        arm
+        (cat "(if (" (xal-join conds " && ") ") then " arm " else "
+             (xal-emit-or-guard-alts (cdr alts) guard body nf int-vars tenv bvars) ")")))))
+
 ;; Compiles `match` clauses (including `:when` guards and `or` patterns) into Lean conditionals with fallthrough thunks.
 (def xal-emit-match-clauses (clauses nf int-vars tenv bvars is-adt)
   (if (null clauses)
@@ -3999,11 +4047,18 @@
                (body0 (at sr 4))
                (body (if (null body0) (list nil) body0)))
           (if (and (pairp pat) (xal-proper-list-p pat) (xaln-tag-p pat 'or))
-            (if (null (cdr pat))
-              (xal-emit-match-clauses (cdr clauses) nf int-vars tenv bvars is-adt)
-              (xal-emit-match-clauses
-                (xal-match-expand-or-tagged-rev (reverse (cdr pat)) (cdr cl) (cdr clauses))
-                nf int-vars tenv bvars is-adt))
+            (cond
+              ((null (cdr pat))
+               (xal-emit-match-clauses (cdr clauses) nf int-vars tenv bvars is-adt))
+              (hasg
+               (cat "(let __xal_ofall := fun (_ : Unit) => "
+                    (xal-emit-match-clauses (cdr clauses) nf int-vars tenv bvars is-adt) "; "
+                    (xal-emit-or-guard-alts (xal-or-pat-flat-alts (cdr pat) nil) guard body nf int-vars tenv bvars)
+                    ")"))
+              (t
+               (xal-emit-match-clauses
+                 (xal-match-expand-or-tagged-rev (reverse (cdr pat)) (cdr cl) (cdr clauses))
+                 nf int-vars tenv bvars is-adt)))
             (let* ((vmap (xal-tenv-vmap tenv))
                    (smap (xal-tenv-smap tenv))
                    (is-wild (or (eq pat '_) (and (not from-or) (eq pat t) is-adt)))
@@ -6122,8 +6177,9 @@
 ;; pattern fields and generic struct fields are never checked (and boxed structs/ADTs are forgeable with vec-set),
 ;; so such a read gets kind (utd . K), rendered as K's Lean type. A (utd . int) may combine with a validated int
 ;; in arithmetic/comparisons (the runtime traps on any non-integer operand there) and is accepted at re-validating
-;; boundaries (typed call arguments, monomorphic constructor fields, the function result); every other use
-;; (equal/eq, if tests, fx ops, null/len, joins with unrelated kinds) fails closed.
+;; boundaries (typed call arguments, monomorphic constructor fields, the function result); arithmetic on two of them
+;; is the opaque aUtdInt (float op float does not trap); every other use (equal/eq, if tests, fx ops, null/len, joins
+;; with unrelated kinds, literal or struct patterns) fails closed.
 
 ;; True for an unvalidated (utd . K) kind.
 (def xal-utd-p (k)
@@ -6171,6 +6227,21 @@
 ;; (mixed int/float operands trap), else an unvalidated int (float + float does not trap).
 (def xal-int-arith-kind (ks)
   (if (null (member 'int ks)) (cons 'utd 'int) 'int))
+
+;; Left fold of the opaque aUtdInt over translated operands (runtime evaluation order).
+(def xal-utd-arith-fold (aop items acc)
+  (if (null items)
+    acc
+    (xal-utd-arith-fold aop (cdr items) (cat "(aUtdInt " (xal-lean-str aop) " " acc " " (car items) ")"))))
+
+;; Lean term of an int arithmetic op over translated operands `rs` of kinds `ks`: exact Int arithmetic when any
+;; operand is a validated int (a non-int operand traps there), else (F1) the opaque aUtdInt fold, since float op float
+;; does not trap and an exact identity such as v - v = 0 would let a literal pattern or a proof see a wrong value.
+(def xal-int-arith-term (aop ks rs)
+  (cond
+    ((xal-utd-p (xal-int-arith-kind ks)) (xal-utd-arith-fold aop (cdr rs) (car rs)))
+    ((or (equal aop "Int.fdiv") (equal aop "Int.fmod")) (cat "(" aop " " (nth 0 rs) " " (nth 1 rs) ")"))
+    (t (xal-fold-infix aop (cdr rs) (car rs)))))
 
 ;; Check that every operand kind is 'int or an unvalidated int.
 (def xal-int-kinds-loop (ks)
@@ -6529,6 +6600,11 @@
 (def xal-typed-match-pat (pat expected-k vt tenv top-p is-last)
   (xal-typed-match-pat-core pat (xal-strip-utd expected-k) expected-k vt tenv top-p is-last))
 
+;; Is `pat` a literal match pattern (number, string, t/nil or a quoted datum)?
+(def xal-literal-pat-p (pat)
+  (or (null pat) (eq pat t) (numberp pat) (stringp pat)
+      (and (pairp pat) (xaln-tag-p pat 'quote))))
+
 ;; Pattern compiler behind xal-typed-match-pat: `expected-k` drives the structural checks, `bind-k` is the kind a
 ;; variable pattern binds (the possibly-unvalidated scrutinee kind).
 (def xal-typed-match-pat-core (pat expected-k bind-k vt tenv top-p is-last)
@@ -6537,6 +6613,9 @@
        (or (eq pat '_)
          (and (eq pat t) (pairp expected-k) (xaln-tag-p expected-k 'data))))
      (cons t (vec "_" vt)))
+    ;; F1: the runtime compares a literal pattern type-sensitively (the float 0.0 does not match 0) and an unvalidated
+    ;; value may hold any value, so a literal pattern on it has no faithful Lean model: fail closed.
+    ((and (xal-utd-p bind-k) (xal-literal-pat-p pat)) (cons nil nil))
     ((null pat)
      (if (equal expected-k 'bool) (cons t (vec "false" vt)) (cons nil nil)))
     ((eq pat t)
@@ -6597,6 +6676,9 @@
                                  (cat "." vn)
                                  (cat "." vn " " (xal-join pstrs " ")))))
                     (cons t (vec pstr vt1))))))))
+         ;; F3: a struct pattern checks the struct tag at runtime (a non-ADT `match` then falls through to nil), but Lean
+         ;; deems it irrefutable; an unvalidated (forgeable) value may fail it, so fail closed.
+         ((and (xal-utd-p bind-k) (not (null smap)) (has smap hd)) (cons nil nil))
          ((and (not (null smap)) (has smap hd) (at (get smap hd) 3))
           (let* ((srec (get smap hd))
                  (fields (at srec 1))
@@ -6821,6 +6903,17 @@
                        (bstr (cat "(" app " : " (xal-kind-lean-type ret-k) ")")))
                   (cons pstr bstr))))))))))
 
+;; Lowers the clauses a failed guarded arm continues with into the arms of a nested exhaustive Lean `match`; for an
+;; ADT scrutinee without a fallback, earlier unguarded constructor arms they miss are re-added (unreachable at
+;; runtime, they keep the nested match exhaustive). -> (cons kind arms) | (cons nil nil)
+(def xal-typed-match-rem-arms (rem0 bk seen-ung scrut-str sk vt tsigs tenv rk)
+  (let ((rem-cls (if (and (pairp bk) (eq (car bk) 'data)
+                          (not (xal-clauses-have-fallback-p rem0 tenv)))
+                   (let ((rct (xal-clauses-collect-top-ctors rem0 tenv (map))))
+                     (xal-append-fast (xal-filter-missing-unguarded (reverse seen-ung) rct nil) rem0))
+                   rem0)))
+    (xal-typed-match-clauses-with rem-cls scrut-str sk vt tsigs tenv rk nil (map) nil nil (map) nil)))
+
 ;; Lowers typed `match` arms (including `:when` guards and `or` patterns) into exhaustive Lean `match` clauses.
 (def xal-typed-match-clauses-with (clauses scrut-str sk vt tsigs tenv ret-k acc seen-ctors seen-ung cov-wild syn-ctors syn-wild)
   (let ((bk (xal-strip-utd sk)))
@@ -6843,7 +6936,12 @@
             (if (null (cdr pat))
               (cons nil nil)
               (xal-typed-match-clauses-with
-                (xal-match-expand-or-tagged-rev (reverse (cdr pat)) (cdr cl) (cdr clauses))
+                (if hasg
+                  ;; A guarded `or` clause is one group: nested alternatives keep the outermost clause's marker.
+                  (xal-match-expand-or-group-rev (reverse (cdr pat)) (cdr cl)
+                    (let ((g0 (xal-match-item-grp item))) (if (null g0) (cons 'grp (cdr clauses)) g0))
+                    (cdr clauses))
+                  (xal-match-expand-or-tagged-rev (reverse (cdr pat)) (cdr cl) (cdr clauses)))
                 scrut-str sk vt tsigs tenv ret-k acc seen-ctors seen-ung cov-wild syn-ctors syn-wild))
             (let ((is-or-t-else (and from-or (xal-pat-or-lit-t-p pat))))
               (if (or (and is-or-t-else (pairp bk) (xaln-tag-p bk 'data))
@@ -6887,17 +6985,15 @@
                              (jk (cond ((null br) nil) ((null ret-k) (car br)) (t (xal-kind-join ret-k (car br))))))
                         (if (or (not (xal-boolish-p gr)) (null jk))
                           (cons nil nil)
-                          (let ((rk jk))
-                            (if (null (cdr clauses))
+                          (let* ((rk jk)
+                                 (grp (xal-match-item-grp item))
+                                 ;; A failed guard continues after the WHOLE clause: past every sibling alternative of a
+                                 ;; guarded `(or ...)` clause, since the runtime evaluates its guard once (F2).
+                                 (rem0 (if (null grp) (cdr clauses) (cdr grp))))
+                            (if (null rem0)
                               (cons nil nil)
                               (let* ((vt-rem (if irref (xal-vt-add-nz-from-pred (list 'not guard) vt) vt))
-                                     (rem0 (cdr clauses))
-                                     (rem-cls (if (and (pairp bk) (eq (car bk) 'data)
-                                                       (not (xal-clauses-have-fallback-p rem0 tenv)))
-                                                (let ((rct (xal-clauses-collect-top-ctors rem0 tenv (map))))
-                                                  (xal-append-fast (xal-filter-missing-unguarded (reverse seen-ung) rct nil) rem0))
-                                                rem0)))
-                                (let ((rcr0 (xal-typed-match-clauses-with rem-cls scrut-str sk vt-rem tsigs tenv rk nil (map) nil nil (map) nil)))
+                                     (rcr0 (xal-typed-match-rem-arms rem0 bk seen-ung scrut-str sk vt-rem tsigs tenv rk)))
                                   (if (null (car rcr0))
                                     (cons nil nil)
                                   (let* ((rcr (cdr rcr0))
@@ -6914,11 +7010,21 @@
                                          (syc2 (if (null cv) syn-ctors (put syn-ctors cv t)))
                                          (is-wild-syn (or irref (and (not from-or) (eq pat t) (pairp bk) (eq (car bk) 'data))))
                                          (all-syn (xal-match-cov-complete-p bk syc2 (or syn-wild is-wild-syn) tenv))
-                                         (acc2 (if all-syn
-                                                 (cons garm acc)
-                                                 (cons (cat "| _ => " rem-str) (cons garm acc)))))
-                                    ;; The remaining arms were joined starting from rk: their kind is the match's kind.
-                                    (cons (car rcr0) (reverse acc2))))))))))))))))))))))
+                                         ;; A failed PATTERN tries the next clause: the next sibling alternative in a group.
+                                         (pcr0 (if (or all-syn (null grp))
+                                                 rcr0
+                                                 (xal-typed-match-rem-arms (cdr clauses) bk seen-ung scrut-str sk vt tsigs tenv
+                                                   (car rcr0))))
+                                         (kres (if (null (car pcr0)) nil (xal-kind-join (car rcr0) (car pcr0)))))
+                                    (cond
+                                      ((null kres) (cons nil nil))
+                                      (all-syn (cons kres (reverse (cons garm acc))))
+                                      (t
+                                       (let ((pat-str (if (null grp)
+                                                        rem-str
+                                                        (cat "(match " scrut-str " with " (xal-join (cdr pcr0) " ") ")"))))
+                                         ;; The remaining arms were joined starting from rk: their kind is the match's kind.
+                                         (cons kres (reverse (cons (cat "| _ => " pat-str) (cons garm acc))))))))))))))))))))))))))
 
 ;; Translates a typed `match` expression into Lean `match`, binding non-symbol scrutinees once in `__xal_tm`.
 (def xal-typed-match (scrut clauses vt tsigs tenv expected-k)
@@ -7099,8 +7205,7 @@
                      (not (xal-div-divisor-safe-p (nth 1 args) vt nil)))
                nil
                (xal-let-ok-nil ((ir (xal-int-args-typed args vt tsigs tenv nil nil)))
-                 (let ((rs (cdr ir)))
-                   (cons (xal-int-arith-kind (car ir)) (cat "(" aop " " (nth 0 rs) " " (nth 1 rs) ")"))))))
+                 (cons (xal-int-arith-kind (car ir)) (xal-int-arith-term aop (car ir) (cdr ir))))))
             ((fx= len 0)
              (cond ((equal aop "+") (cons 'int "0"))
                    ((equal aop "*") (cons 'int "1"))
@@ -7113,8 +7218,7 @@
                  (t r))))
             (t
              (xal-let-ok-nil ((ir (xal-int-args-typed args vt tsigs tenv nil nil)))
-               (let ((rs (cdr ir)))
-                 (cons (xal-int-arith-kind (car ir)) (xal-fold-infix aop (cdr rs) (car rs))))))))
+               (cons (xal-int-arith-kind (car ir)) (xal-int-arith-term aop (car ir) (cdr ir)))))))
          ((not (null fxop))
           (cond
             ((not (xal-fix61-expr-list-p args vt)) nil)
@@ -7906,8 +8010,7 @@
                      (not (xal-div-divisor-safe-p (nth 1 args) vt nil)))
                nil
                (xal-let-ok-nil ((ir (xal-int-args-contract args vt tsigs tenv nil nil)))
-                 (let ((rs (cdr ir)))
-                   (cons (xal-int-arith-kind (car ir)) (cat "(" aop " " (nth 0 rs) " " (nth 1 rs) ")"))))))
+                 (cons (xal-int-arith-kind (car ir)) (xal-int-arith-term aop (car ir) (cdr ir))))))
             ((fx= len 0)
              (cond ((equal aop "+") (cons 'int "0"))
                    ((equal aop "*") (cons 'int "1"))
@@ -7920,8 +8023,7 @@
                  (t r))))
             (t
              (xal-let-ok-nil ((ir (xal-int-args-contract args vt tsigs tenv nil nil)))
-               (let ((rs (cdr ir)))
-                 (cons (xal-int-arith-kind (car ir)) (xal-fold-infix aop (cdr rs) (car rs))))))))
+               (cons (xal-int-arith-kind (car ir)) (xal-int-arith-term aop (car ir) (cdr ir)))))))
          ((not (null fxop))
           (cond
             ((not (xal-fix61-expr-list-p args vt)) nil)
@@ -9233,8 +9335,7 @@
                (hasg (if (at sr 0) (at sr 2) nil))
                (guard (at sr 3))
                (body (if (at sr 0) (at sr 4) (cdr cl))))
-          (xal-let-ok ((pr (xal-check-dup-pvars-pat pat (map) vmap smap))
-                       (_go (xal-check-guarded-or pat hasg vmap)))
+          (xal-let-ok ((pr (xal-check-dup-pvars-pat pat (map) vmap smap)))
             (let* ((stk0 (if hasg (cons guard stk) stk))
                    (stk1 (if (xal-proper-list-p body)
                            (xal-rev-append body stk0)
@@ -12809,9 +12910,7 @@
                "(data Col6 (Red6) (Blue6)) (def bad-or-else-asym ((c Col6)) -> i64 (let ((else 1)) (match c ((or Red6 else) else))))"
                "(data W7 (A7 (x i64)) (B7 (y i64))) (def bad-or-asym ((v W7)) -> i64 (let ((x 1)) (match v ((or (A7 x) (B7 y)) x))))"
                "(data W8 (A8 (x i64)) (B8 (y i64))) (data Wr8 (Wr8c (w W8))) (def bad-or-nested-asym ((v Wr8)) -> i64 (let ((x 1)) (match v ((Wr8c (or (A8 x) (B8 y))) x) (_ 1))))"
-               "(def bad-or-empty (p) (match p ((cons (or) y) y) (_ 0)))"
-               ;; A guarded or-arm tests its guard with the first matching alternative only: overlapping binders fail closed.
-               "(data Pr9 (Pr9c (a i64) (b i64))) (def bad-guarded-or ((a i64) (b i64)) -> i64 (match (Pr9c a b) ((or (Pr9c x _) (Pr9c _ x)) :when (>= x 1) x) (_ 0)))"))
+               "(def bad-or-empty (p) (match p ((cons (or) y) y) (_ 0)))"))
            (all-rej (xal-st-all-rejected-p reject-srcs))
            (rej-cnt (xal-proper-list-len reject-srcs))
            (good-src
@@ -14158,17 +14257,44 @@
     "(def bx-str-len ((b (Bx str))) -> (i64 (>= result 0)) (str-len-ok2 (Bx-val b)))\n"
     "(def b-truth ((b bool) (x i64 (and (>= x 0) (< x 1000)))) -> (i64 (>= result 0)) (if b x (+ x 1)))\n"
     "(def lst-len ((x Lst)) -> (i64 (>= result 0)) (match x ((Empty) 0) ((Link h tl) (+ 1 (lst-len tl)))))\n"
-    "(def tk-lit ((x Tk)) -> (i64 (>= result 0)) (match x ((TNum n) 0) ((TStr \"a\") 1) ((TStr _) 2)))\n"
+    "(def tk-ctor ((x Tk)) -> (i64 (>= result 0)) (match x ((TNum n) 0) ((TStr _) 2)))\n"
     "(def res-or ((r (Res i64 str))) -> (i64 (>= result 0)) (match r ((ROk v) (if (< v 0) 0 v)) ((RErr _) 0)))\n"
     "(def nr-dec ((x i64)) -> (i64 (= result x)) (requires (>= x 0)) (decreases x) x)\n"
     "(def down ((n i64)) -> (i64 (= result 0)) (requires (>= n 0)) (decreases n) (if (<= n 0) 0 (down (- n 1))))\n"
     "(def pt2-x0 ((p Pt2)) -> (i64 (>= result 0)) (requires (>= (pt2-x p) 0)) (pt2-x p))\n"
-    "(def wrap-id ((xs (Wrap i64))) -> (Wrap i64) xs)\n"))
+    "(def wrap-id ((xs (Wrap i64))) -> (Wrap i64) xs)\n"
+    ;; F2: a guarded `or` clause binds the first matching alternative, runs the guard once and on failure continues
+    ;; after the whole clause (typed model, refutable alternatives, and the untyped AVal model via a law)
+    "(data P2or (Pr2 (a i64) (b i64)))\n"
+    "(data Qor (QA (x i64) (y i64)) (QC))\n"
+    "(def or-guard-twin () -> (i64 (= result 2)) (match (Pr2 1 9) ((or (Pr2 x _) (Pr2 _ x)) :when (> x 5) 1) (_ 2)))\n"
+    "(def or-guard-multi () -> (i64 (= result 2))\n"
+    "  (match (QA 1 9) ((or (QA x _) (QA _ x)) :when (> x 5) 1) ((QA _ _) 2) ((QC) 3)))\n"
+    "(def or-guard-g (l) (match l ((or (cons x _) (cons _ (cons x _))) :when (> x 6) x) (_ 0)))\n"
+    "(law or-guard-g-59 () (or-guard-g (list 5 9)) 0)\n"
+    ;; F1: arithmetic on two unvalidated ints is the opaque aUtdInt, still usable where every use re-validates
+    "(def opt-diff ((o (Opt i64))) -> (i64 (>= result 0)) (match o ((ONone) 0) ((OSome a) (let ((d (- a a))) (if (< d 0) 0 d)))))\n"))
 
 ;; Types-audit negatives refused at extraction: equal/eq and two-unvalidated arithmetic on payloads/fields/bools,
-;; catch-all arms and `len` on unvalidated values, and compiler-split refinements mentioning `result` (V-03).
+;; catch-all arms and `len` on unvalidated values, compiler-split refinements mentioning `result` (V-03), literal
+;; patterns (F1) and struct patterns (F3) on unvalidated values.
 (def xal-st-ta-extract-negs ()
   (list
+    ;; F1: a float in an i64 slot gives 1.5 - 1.5 = 0.0, which no literal 0 matches (generic field, payload, or,
+    ;; constructor sub-pattern, vec element, non-exhaustive fallthrough to nil, string and direct payload literals)
+    "(struct (Cell a) (c a)) (def f ((x (Cell i64))) -> (i64 (= result 1)) (let ((v (cell-c x))) (match (- v v) (0 1) (_ 2))))"
+    "(data (Box a) (Bx (v a))) (def f ((b (Box i64))) -> (i64 (= result 1)) (match b ((Bx v) (match (- v v) (0 1) (_ 2)))))"
+    "(struct (Cell a) (c a)) (def f ((x (Cell i64))) -> (i64 (= result 1)) (let ((v (cell-c x))) (match (- v v) ((or 0 1) 1) (_ 2))))"
+    "(data (Box a) (Bx (v a))) (def f ((x (Box i64))) -> (i64 (= result 1)) (match x ((Bx v) (match (Bx (- v v)) ((Bx 0) 1) ((Bx _) 2)))))"
+    "(def f ((v (vec i64))) -> (i64 (= result 1)) (let ((a (vec-get-or v 0 0))) (match (- a a) (0 1) (_ 2))))"
+    "(data (Box a) (Bx (v a))) (def f ((b (Box i64))) -> (i64 (= result 1)) (match b ((Bx v) (if (match (- v v) (0 t)) 1 2))))"
+    "(data Tk (TNum (n i64)) (TStr (s str))) (def f ((x Tk)) -> (i64 (>= result 0)) (match x ((TNum n) 0) ((TStr \"a\") 1) ((TStr _) 2)))"
+    "(data (Box a) (Bx (v a))) (def f ((b (Box i64))) -> (i64 (= result 1)) (match b ((Bx v) (match v (0 1) (_ 1)))))"
+    ;; F3: the runtime checks a struct pattern's tag and a non-ADT match falls through to nil (generic field,
+    ;; payload, and a field of a validated struct)
+    "(struct Ps (a i64) (s str)) (struct (Cell a) (c a)) (def f ((x (Cell Ps))) -> (i64 (= result 1)) (if (match (cell-c x) ((Ps a s) t)) 1 2))"
+    "(struct Ps (a i64) (s str)) (data (Box a) (Bx (v a))) (def f ((b (Box Ps))) -> (i64 (= result 1)) (match b ((Bx p) (if (match p ((Ps x y) t)) 1 2))))"
+    "(struct Ps (a i64) (s str)) (struct Wrapper (inner Ps) (n i64)) (def f ((o Wrapper)) -> (i64 (= result 1)) (if (match o ((Wrapper (Ps a s) n) t)) 1 2))"
     "(def f ((xs (list i64))) -> (i64 (= result 1)) (if (equal xs xs) 1 0))"
     "(type Nums (list i64)) (def f ((xs Nums)) -> (i64 (= result 1)) (if (equal xs xs) 1 0))"
     "(struct Holder (xs (list i64))) (def f ((h Holder)) -> (i64 (= result 1)) (if (equal h h) 1 0))"
@@ -14191,9 +14317,14 @@
     "(data (Result o e) (Ok (v o)) (Err (e e))) (data (Opt a) (ONone) (OSome (val a))) (def f ((x i64)) -> (Opt (Result i64 str)) (ONone))"))
 
 ;; Negatives that extract but whose spec theorem the Lean kernel must refute: no fix61 range on payloads or generic
-;; fields (V-02/V-05), and decreases measures that are not provably non-negative on entry (V-06).
+;; fields (V-02/V-05), decreases measures that are not provably non-negative on entry (V-06), a guarded `or` clause
+;; retried per alternative (F2, typed and AVal/law models), and no integer identity on two unvalidated ints (F1).
 (def xal-st-ta-kernel-negs ()
   (list
+    "(data P (Pr (a i64) (b i64))) (def f () -> (i64 (= result 1)) (match (Pr 1 9) ((or (Pr x _) (Pr _ x)) :when (> x 5) 1) (_ 2)))"
+    "(data Q (QA (x i64) (y i64)) (QC)) (def f () -> (i64 (= result 1)) (match (QA 1 9) ((or (QA x _) (QA _ x)) :when (> x 5) 1) ((QA _ _) 2) ((QC) 3)))"
+    "(def g (l) (match l ((or (cons x _) (cons _ (cons x _))) :when (> x 6) x) (_ 0))) (law g-59 () (g (list 5 9)) 9)"
+    "(data (Box a) (Bx (v a))) (def f ((b (Box i64))) -> (i64 (= result 0)) (match b ((Bx v) (- v v))))"
     "(data (Opt a) (ONone) (OSome (val a))) (def f ((o (Opt i64))) -> (i64 (= result 0)) (match o ((ONone) 0) ((OSome n) (if (> n 1152921504606846975) 1 0))))"
     "(struct (Bx a) (val a)) (def f ((b (Bx i64))) -> (i64 (= result 0)) (if (> (Bx-val b) 1152921504606846975) 1 0))"
     "(data Tok (Num (n i64)) (NilTok)) (def f ((x Tok)) -> (i64 (= result 0)) (match x ((NilTok) 0) ((Num n) (if (> n 1152921504606846975) 1 0))))"
@@ -14250,7 +14381,11 @@
                                    (xal-str-contains-p lean-code "theorem nr_dec_spec")
                                    (xal-str-contains-p lean-code "theorem down_spec")
                                    (xal-str-contains-p lean-code "theorem res_or_spec")
-                                   (xal-str-contains-p lean-code "theorem pt2_x0_spec")))
+                                   (xal-str-contains-p lean-code "theorem pt2_x0_spec")
+                                   (xal-str-contains-p lean-code "theorem or_guard_twin_spec")
+                                   (xal-str-contains-p lean-code "theorem or_guard_multi_spec")
+                                   (xal-str-contains-p lean-code "theorem law_or_guard_g_59")
+                                   (xal-str-contains-p lean-code "theorem opt_diff_spec")))
                    (no-sorry-src (not (xal-str-contains-p lean-code "sorry")))
                    (nr (progn (write-file ppath lean-code)
                               (xal-st-ta-prep-negs (xal-st-ta-kernel-negs) tmp-dir 0 use-pre nil nil))))

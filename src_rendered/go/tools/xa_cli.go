@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 438 fns, 0 structs | 172 effectful]
+// [Alien pure view (go) | 439 fns, 0 structs | 172 effectful]
 // effects: sys-exec=60, io=3
 package alien
 
@@ -6552,6 +6552,14 @@ func xacCountLawThms(thmNames XacStrList, acc int64) int64 {
 }, acc)
 }
 
+// Count theorems that are contract specs or laws, each ONCE (F4): a law named `foo-spec` (theorem `law_foo_spec`)
+// must not satisfy both counts and so mask a contract whose spec theorem the extractor dropped.
+func xacCountSpecOrLawThms(thmNames XacStrList, acc int64) int64 {
+	return xacListCountP(thmNames, func(nm any) any {
+	return alOr(xacSpecThmP(nm), func() any { return xacStrStartsWithP(nm, "law_") })
+}, acc)
+}
+
 // Scan a Lean 4 source buffer inside a fresh arena and return theorem list, forbidden tokens, and namespace.
 func xacLeanScanTokens(s any) []any {
 	if (s == nil) {
@@ -6780,6 +6788,7 @@ func xacVerifyLeanKernel(opts XacOpts, fileP string, leanBin string, leanExe str
 		theorems := xacCountUserThms(thmNames, 0)
 		specTheorems := xacCountSpecThms(thmNames, 0)
 		lawTheorems := xacCountLawThms(thmNames, 0)
+		specLawTheorems := xacCountSpecOrLawThms(thmNames, 0)
 		forb := alAt(toks, 2)
 		modName := alAt(toks, 3)
 		leanLines := xacCountLines(leanTxt)
@@ -6792,6 +6801,9 @@ func xacVerifyLeanKernel(opts XacOpts, fileP string, leanBin string, leanExe str
 		} else if (lawTheorems < lawsCnt) {
 			xacRmTempDir(leanDir)
 			return xacErrOpts(opts, "verify", alCat("Lean law proof count (", alStr(lawTheorems), ") < declared laws (", alStr(lawsCnt), ")"), 1, t0)
+		} else if (specLawTheorems < (contractsCnt + lawsCnt)) {
+			xacRmTempDir(leanDir)
+			return xacErrOpts(opts, "verify", alCat("Lean spec+law proof count (", alStr(specLawTheorems), ") < declared contracts + laws (", alStr((contractsCnt + lawsCnt)), ")"), 1, t0)
 		} else {
 			if (!(thmNames == nil)) {
 				axCmds := xacBuildPrintAxiomsLoop(modName, thmNames, nil)

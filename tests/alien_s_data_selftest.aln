@@ -351,7 +351,8 @@
     target (map) nil))
 
 ;; Verify the wrapper routines reference their migrated typed Alien-S leaves (directly or via fast-path/full-path
-;; split wrappers) and keep sandbox fuel checks (`rt_w1d_sb_charge`) on all fuel-charged wrappers.
+;; split wrappers) and keep sandbox fuel checks (`rt_w1d_sb_charge`) on all fuel-charged wrappers. The fast path
+;; rt_w1d_eq_bytes_val is a call-free SIMD compare on x86-64 (SSE2) and AArch64 (NEON).
 (def xa-data-s-check-callers ()
   (let* ((rs (xa-air-rt-w1d-routines))
          (c1 (xa-data-s-scan-refs "rt_w1d_slice_eq_range" rs "x86-64"))
@@ -371,7 +372,7 @@
            (xa-data-s-in-list-p "rt_w1d_slice_eq_full" c2)
            (xa-data-s-in-list-p "rt_w1d_eq_bytes_raw" c2-full)
            (xa-data-s-in-list-p "rt_w1d_sb_charge" c2-full)
-           (xa-data-s-in-list-p "rt_w1d_eq_bytes_raw" c2-val-a64) t)
+           (null c2-val-a64) t)
       (and (xa-data-s-in-list-p "rt_w1d_eq_bytes_raw" c3)
            (xa-data-s-in-list-p "rt_w1d_sb_charge" c3) t)
       (and (xa-data-s-in-list-p "rt_w1d_string_eq_at_full" c4-x64)
