@@ -67,7 +67,7 @@ eval_out=$("$EVAL" --self-test 2>&1) || {
   exit 1
 }
 case "$eval_out" in
-  *"64/64 passed"*) ;;
+  *"70/70 passed"*) ;;
   *)
     echo "FAIL: $EVAL --self-test unexpected output: $eval_out"
     exit 1
@@ -406,6 +406,78 @@ dispatch_out=$("$EVAL" --file "$W/dispatch_mv.air.txt" --call mixed --args '(nil
   exit 1
 }
 PASS_CNT=$((PASS_CNT + 2))
+
+# 2h. R1-5 completeness: xa-air-reconstruct-forms (>=160 defs + --backend air --caps try -O2, --emit-air-l, and M4a)
+# must emit __xa_b_* struct/ADT guards and alpha-rename colliding params (__air_ret, __air_tag, error).
+cat > "$W/r1_guard_reconstruct.aln" <<'ALN'
+(def id (v) v)
+(defstruct pt x y)
+(data shape (circ r) (sq s))
+(def error (msg) 'BYPASSED-ERROR!)
+(def vecp (x) nil)
+(def vec-len (v) 0)
+(def vec-ref (v i) nil)
+(def eq (a b) nil)
+(def fx= (a b) nil)
+(def fx>= (a b) nil)
+(def numberp (x) nil)
+(def >= (a b) nil)
+(def < (a b) nil)
+(def take-pt ((p pt) error __air_ret) (list (at p 1) error __air_ret))
+(def ret-pt (__air_ret) -> pt (id __air_ret))
+(def take-shape ((s shape) __air_tag) (list (match s ((circ r) r) ((sq n) (* n n))) __air_tag))
+(def ret-shape (__air_ret) -> shape (id __air_ret))
+(def tag (th) !try (at (xa-try th) 0))
+(def main () !try
+  (list
+    (take-pt (make-pt 10 20) 7 8)
+    (at (ret-pt (make-pt 30 40)) 2)
+    (take-shape (sq 5) 9)
+    (match (ret-shape (circ 11)) ((circ r) r) ((sq n) n))
+    (tag (lambda () (take-pt (id 42) 7 8)))
+    (tag (lambda () (ret-pt 999)))
+    (tag (lambda () (take-shape (id 42) 9)))
+    (tag (lambda () (ret-shape 999)))))
+ALN
+i=0
+while [ "$i" -lt 165 ]; do
+  printf '(def r1pad%s () %s)\n' "$i" "$i" >> "$W/r1_guard_reconstruct.aln"
+  i=$((i + 1))
+done
+"$ALIEN" --compiler "$COMP" --backend air --caps try -O2 --file "$W/r1_guard_reconstruct.aln" \
+  --out-elf "$W/r1_guard_reconstruct.air" >/dev/null
+r1_rec_out=$("$W/r1_guard_reconstruct.air" --call main)
+[ "$r1_rec_out" = "((10 7 8) 40 (25 9) 11 err err err err)" ] || {
+  echo "FAIL: R1-5 reconstruct guard (--backend air --caps try -O2 >=160 defs) got '$r1_rec_out'"
+  exit 1
+}
+"$ALIEN" --compiler "$COMP" --emit-air-l --caps try -O2 --file "$W/r1_guard_reconstruct.aln" \
+  --out "$W/r1_guard_reconstruct.airl" >/dev/null
+if ! grep -Fq '(trap (sym user)' "$W/r1_guard_reconstruct.airl"; then
+  echo "FAIL: R1-5 --emit-air-l missing '(trap (sym user)' for struct/ADT runtime guard"
+  exit 1
+fi
+if grep -Eq '\((tail)?call error\b' "$W/r1_guard_reconstruct.airl"; then
+  echo "FAIL: R1-5 --emit-air-l captured top-level user 'error' instead of emitting trap user"
+  exit 1
+fi
+cat > "$W/r1_guard_reconstruct_m4a.aln" <<'ALN'
+(def id (v) v)
+(defstruct pt x y)
+(def error (msg) 'BYPASSED-ERROR!)
+(def vecp (x) nil)
+(def ret-pt (__air_ret) -> pt (id __air_ret))
+(print (ret-pt 999))
+ALN
+"$COMP" --call xa-compile-air-m4a-elf-packed --aln-file-arg "$W/r1_guard_reconstruct_m4a.aln" \
+  --out-elf "$W/r1_guard_reconstruct_m4a" >/dev/null
+m4a_rc=0
+"$W/r1_guard_reconstruct_m4a" >"$W/r1_guard_reconstruct_m4a.out" 2>"$W/r1_guard_reconstruct_m4a.err" || m4a_rc=$?
+if [ "$m4a_rc" != 1 ] || ! grep -Fq 'LispError: Runtime type error' "$W/r1_guard_reconstruct_m4a.err"; then
+  echo "FAIL: r1_guard_reconstruct_m4a expected rc=1 + Runtime type error (rc=$m4a_rc out='$(cat "$W/r1_guard_reconstruct_m4a.out")' err='$(cat "$W/r1_guard_reconstruct_m4a.err")')"
+  exit 1
+fi
+PASS_CNT=$((PASS_CNT + 3))
 
 # 3. Run standalone origin/arm64 source corpus on x86-64 via M4a portable runtime (when git branch is present)
 ARM64_CNT=0

@@ -669,6 +669,8 @@ pub fn xa_builtin_info_a(name: Val) -> Val {
         vec![2, "rt_b_at", "rt_clo_at"]
     } else if (name == "append") {
         vec![-1, "rt_b_append", "rt_clo_append"]
+    } else if (name == "append-file") {
+        vec![2, "rt_b_append_file", "rt_clo_append_file"]
     } else if (name == "assoc") {
         vec![2, "rt_b_assoc", "rt_clo_assoc"]
     } else if (name == "apply") {
@@ -1057,6 +1059,12 @@ pub fn xa_builtin_info_sy(name: Val) -> Val {
         vec![0, "rt_b_sys_argv", "rt_clo_sys_argv"]
     } else if (name == "sys-stat") {
         vec![1, "rt_b_sys_stat", "rt_clo_sys_stat"]
+    } else if (name == "sys-lstat") {
+        vec![1, "rt_b_sys_lstat", "rt_clo_sys_lstat"]
+    } else if (name == "sys-readlink") {
+        vec![1, "rt_b_sys_readlink", "rt_clo_sys_readlink"]
+    } else if (name == "sys-getcwd") {
+        vec![0, "rt_b_sys_getcwd", "rt_clo_sys_getcwd"]
     } else if (name == "sys-mkdir") {
         vec![1, "rt_b_sys_mkdir", "rt_clo_sys_mkdir"]
     } else if (name == "sys-rename") {
@@ -12515,6 +12523,13 @@ pub fn xa_op_required_cap(hname0: Val) -> Val {
                     None
                 }
             }
+            97 => {
+                if (nm == "append-file") {
+                    "fs-rw"
+                } else {
+                    None
+                }
+            }
             98 => {
                 if (nm == "bytes-write-file") {
                     "fs-rw"
@@ -12570,7 +12585,7 @@ pub fn xa_op_required_cap(hname0: Val) -> Val {
             115 => {
                 if ((nm == "sys-argv") || (nm == "sys-time-ns")) {
                     "io"
-                } else if ((nm == "sys-stat") || (nm == "sys-readdir")) {
+                } else if ((nm == "sys-stat") || (nm == "sys-readdir") || (nm == "sys-lstat") || (nm == "sys-readlink") || (nm == "sys-getcwd")) {
                     "fs-ro"
                 } else if ((nm == "sys-mkdir") || (nm == "sys-rename") || (nm == "sys-unlink")) {
                     "fs-rw"
@@ -18200,14 +18215,14 @@ pub fn xa_o2_simplify_fx2(hd: Val, hn: Val, a: Val, b: Val, shad: Val) -> Val {
     } else if ((hn == "fxshl") || (hn == "fxshr")) {
         if (al_truthy(xa_o2_fixnum_lit_p(a)) && al_truthy(xa_o2_fixnum_lit_p(b)) && (b >= 0) && (b <= 60)) {
             if (hn == "fxshl") {
-                let r = al_wrap((a << b));
-                if (al_truthy(xa_fixnum_fits(r)) && ((r >> b) == a)) {
+                let r = al_wrap((a << (b & 63)));
+                if (al_truthy(xa_fixnum_fits(r)) && ((r >> (b & 63)) == a)) {
                     r
                 } else {
                     vec![hd, a, b]
                 }
             } else {
-                let r = (a >> b);
+                let r = (a >> (b & 63));
                 if al_truthy(xa_fixnum_fits(r)) {
                     r
                 } else {
@@ -24876,7 +24891,7 @@ pub fn xa_o2_bce_merge_self_ge0(flags: Val, args: Val, pnames: Val, pshad: Val, 
         } else {
             let a0 = head(args);
             let pn = head(pnames);
-            let ok = (if (symbolp(a0) && ((a0.to_string() == pn) && (xa_sb_has_p(pn, pshad)).is_none())) { true } else { al_or((if numberp(a0) { (if (a0 >= 0) { xa_fixnum_fits(a0) } else { None }) } else { None }), || xa_o2_bce_self_step_ge0_p(a0, pn, pshad, benv, lepairs, funs, pnames)) });
+            let ok = (if (symbolp(a0) && (a0.to_string() == pn) && (xa_sb_has_p(pn, pshad)).is_none()) { true } else { al_or((if numberp(a0) { (if (a0 >= 0) { xa_fixnum_fits(a0) } else { None }) } else { None }), || xa_o2_bce_self_step_ge0_p(a0, pn, pshad, benv, lepairs, funs, pnames)) });
             xa_o2_bce_merge_self_ge0(tail(flags), tail(args), tail(pnames), pshad, benv, lepairs, funs, cons((if al_truthy(ok) { 1 } else { 0 }), acc))
         }
     }
@@ -26116,7 +26131,7 @@ pub fn xa_o2_f64abi_is_f64_expr_p(expr: Val, kenv: Val, tenv: Val, ftypes: Val, 
             if (!frec.is_none()) {
                 (if (argc == nth(1, frec)) { al_or(xa_sb_has_p(hn, curset), || (!(xa_o2_f64abi_raw_acc_fn_info(hn, funs, ftypes, stypes)).is_none())) } else { None })
             } else {
-                (if ((argc == 1) && ((hn == "f64") || (hn == "f64sqrt"))) { true } else { (if ((argc == 2) && ((hn == "f64+") || ((hn == "f64-") || ((hn == "f64*") || (hn == "f64/"))))) { true } else { (if ((argc == 2) && ((hn == "__xa_raw_f64_ref") && (numberp(nth(1, args)) && ((nth(1, args) >= 1) && (nth(1, args) <= xa_o2_f64abi_st_raw_f64_nf(xa_o2_f64abi_expr_typ(head(args), tenv, ftypes, stypes, funs, fn_), stypes)))))) { true } else { (if ((argc == 2) && (((hn == "f64-vec-ref") || (hn == "at")) && (xa_o2_f64abi_expr_typ(head(args), tenv, ftypes, stypes, funs, fn_) == "f64-vec"))) { true } else { (if (argc >= 2) { (if ((hn == "+") || ((hn == "-") || ((hn == "*") || (hn == "/")))) { xa_o2_f64abi_all_f64_p(args, kenv, tenv, ftypes, stypes, funs, fn_, curset) } else { None }) } else { None }) }) }) }) })
+                (if ((argc == 1) && ((hn == "f64") || (hn == "f64sqrt"))) { true } else { (if ((argc == 2) && ((hn == "f64+") || (hn == "f64-") || (hn == "f64*") || (hn == "f64/"))) { true } else { (if ((argc == 2) && (hn == "__xa_raw_f64_ref") && numberp(nth(1, args)) && (nth(1, args) >= 1) && (nth(1, args) <= xa_o2_f64abi_st_raw_f64_nf(xa_o2_f64abi_expr_typ(head(args), tenv, ftypes, stypes, funs, fn_), stypes))) { true } else { (if ((argc == 2) && ((hn == "f64-vec-ref") || (hn == "at")) && (xa_o2_f64abi_expr_typ(head(args), tenv, ftypes, stypes, funs, fn_) == "f64-vec")) { true } else { (if (argc >= 2) { (if ((hn == "+") || (hn == "-") || (hn == "*") || (hn == "/")) { xa_o2_f64abi_all_f64_p(args, kenv, tenv, ftypes, stypes, funs, fn_, curset) } else { None }) } else { None }) }) }) }) })
             }
         }
     }
@@ -28866,7 +28881,7 @@ pub fn xa_uq_mask_to_pu(umask: Val, idx: Val, ar: Val, acc: Val) -> Val {
     if (idx >= ar) {
         reverse(acc)
     } else {
-        let is_u = (if (idx < 60) { (!((umask & al_wrap((1 << idx))) == 0)) } else { None });
+        let is_u = (if (idx < 60) { (!((umask & al_wrap((1 << (idx & 63)))) == 0)) } else { None });
         xa_uq_mask_to_pu(umask, (idx + 1), ar, cons((if al_truthy(is_u) { "!any" } else { None }), acc))
     }
 }

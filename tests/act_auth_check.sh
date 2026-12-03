@@ -159,6 +159,31 @@ for i in range(5):
 expect('legitimate connector succeeds with 40 idle half-open peers',okc>0,True)
 for s in idle: s.close()
 time.sleep(6)
+# 4b R3-5: unauthenticated stalled sockets must not consume rt_tcp_conn_cnt (100 auth + 28 stalled unauth -> 5/5 legit auth)
+def open_auth():
+    s=socket.create_connection(('127.0.0.1',port),timeout=5)
+    g=recvn(s,40)
+    if len(g)!=40 or g[:8]!=b'ALNODE02': s.close(); return None
+    ns=g[8:]; nc=os.urandom(32)
+    s.sendall(good(ns,nc))
+    r=recvn(s,32)
+    if len(r)!=32 or r!=mac(COOKIE,b'ALNODE-S',nc,ns): s.close(); return None
+    return s
+auths=[]; stalled=[]
+for _ in range(100):
+    sk=open_auth()
+    if sk: auths.append(sk)
+for _ in range(28):
+    try: stalled.append(socket.create_connection(('127.0.0.1',port),timeout=5))
+    except OSError: pass
+time.sleep(0.2)
+legit_ok=0
+for _ in range(5):
+    sk=open_auth()
+    if sk: legit_ok+=1; auths.append(sk)
+expect('pre-auth stalled sockets do not exhaust conn budget (100 auth + 28 unauth -> 5/5 legit)',(len(auths)>=100 and legit_ok==5),True)
+for s in auths+stalled: s.close()
+time.sleep(0.3)
 # 5 final authenticated message ends the listener
 s=socket.create_connection(('127.0.0.1',port),timeout=8)
 g=recvn(s,40); ns=g[8:]; nc=os.urandom(32); s.sendall(good(ns,nc)); recvn(s,32); s.sendall(frame(222)); time.sleep(0.3); s.close()

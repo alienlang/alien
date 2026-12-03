@@ -7,7 +7,26 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
-def al_eq(a, b): return a is b or (isinstance(a, int) and isinstance(b, int) and a == b)  # eq: identity (numbers by value)
+def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
+def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
+    if a is b: return True
+    if (a is None or a is False) and (b is None or b is False): return True
+    return True if (type(a) is int and type(b) is int and a == b) else None
+def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
+    if a is b: return True
+    if (a is None or a is False) and (b is None or b is False): return True
+    if type(a) is not type(b): return None
+    if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
+    if isinstance(a, dict):
+        if len(a) != len(b): return None
+        bm = {(type(bk), bk): (bk, bv) for bk, bv in b.items()}
+        for k, v in a.items():
+            hit = bm.get((type(k), k))
+            if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
+        return True
+    if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
+    return True if a == b else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
@@ -40,31 +59,31 @@ def macros__valid_sym_p(s):
     else:
         low = string_downcase(str(s))
         n = al_len(low)
-        if (n == 0):
+        if al_num_eq(n, 0):
             return None
-        elif (low == "nil"):
+        elif al_equal(low, "nil"):
             return None
-        elif (low == "t"):
+        elif al_equal(low, "t"):
             return None
-        elif (al_at(low, 0) == 58):
+        elif al_num_eq(al_at(low, 0), 58):
             return None
-        elif (al_at(low, 0) == 33):
+        elif al_num_eq(al_at(low, 0), 33):
             return None
-        elif (low == "&rest"):
+        elif al_equal(low, "&rest"):
             return None
-        elif (low == "quote"):
+        elif al_equal(low, "quote"):
             return None
-        elif (low == "quasiquote"):
+        elif al_equal(low, "quasiquote"):
             return None
-        elif (low == "unquote"):
+        elif al_equal(low, "unquote"):
             return None
-        elif (low == "unquote-splicing"):
+        elif al_equal(low, "unquote-splicing"):
             return None
-        elif ((n >= 5) and (al_sub(low, 0, 5) == "__xa_")):
+        elif ((n >= 5) and al_equal(al_sub(low, 0, 5), "__xa_")):
             return None
-        elif ((n >= 6) and (al_sub(low, 0, 6) == "__xam_")):
+        elif ((n >= 6) and al_equal(al_sub(low, 0, 6), "__xam_")):
             return None
-        elif ((n >= 7) and (al_sub(low, 0, 7) == "xa-std-")):
+        elif ((n >= 7) and al_equal(al_sub(low, 0, 7), "xa-std-")):
             return None
         else:
             return True
@@ -72,7 +91,7 @@ def macros__valid_sym_p(s):
 # Restricts valid-sym-p to unqualified local variable names by forbidding module-qualified '/'.
 # local
 def macros__valid_binder_p(s):
-    return ((string_find(str(s), "/", 0) < 0) if al_truthy(macros__valid_sym_p(s)) else None)
+    return (al_bool((string_find(str(s), "/", 0) < 0)) if al_truthy(macros__valid_sym_p(s)) else None)
 
 # Lowers a macro body list into nil, a bare single form, or (progn ...) to keep expansions minimal.
 # local
@@ -165,7 +184,7 @@ def macros__expand_cond_let(clauses, tgs, idx):
         rem = tail(clauses)
         if ((pairp(cl) is None) or (macros__proper_list_p(cl) is None)):
             raise RuntimeError(("cond-let: invalid clause " + format_sexp(cl)))
-        elif (symbolp(head(cl)) and (string_downcase(str(head(cl))) == "else")):
+        elif (symbolp(head(cl)) and al_equal(string_downcase(str(head(cl))), "else")):
             if (not (rem is None)):
                 raise RuntimeError("cond-let: else clause must be last")
             else:

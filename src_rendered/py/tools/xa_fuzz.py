@@ -8,8 +8,35 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
+def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
+def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
 def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
-def al_eq(a, b): return a is b or (isinstance(a, int) and isinstance(b, int) and a == b)  # eq: identity (numbers by value)
+def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
+    if a is b: return True
+    if (a is None or a is False) and (b is None or b is False): return True
+    return True if (type(a) is int and type(b) is int and a == b) else None
+def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
+    if a is b: return True
+    if (a is None or a is False) and (b is None or b is False): return True
+    if type(a) is not type(b): return None
+    if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
+    if isinstance(a, dict):
+        if len(a) != len(b): return None
+        bm = {(type(bk), bk): (bk, bv) for bk, bv in b.items()}
+        for k, v in a.items():
+            hit = bm.get((type(k), k))
+            if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
+        return True
+    if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
+    return True if a == b else None
+def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error
+    if type(a) is int and type(b) is int: return a // b
+    if type(a) is float and type(b) is float:
+        if b == 0.0:
+            if a == 0.0 or a != a: return float("nan")
+            return float("-inf") if ((a < 0.0) != (str(b) == "-0.0")) else float("inf")
+        return a / b
+    raise TypeError("Cannot mix integer and float operands")
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
@@ -22,7 +49,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # Check whether a byte code is ASCII whitespace (space, tab, LF, CR).
 def xaf_is_ws(cc):
-    return ((cc == 32) or ((cc == 9) or ((cc == 10) or (cc == 13))))
+    return (al_bool(al_num_eq(cc, 32)) or (al_bool(al_num_eq(cc, 9)) or (al_bool(al_num_eq(cc, 10)) or al_bool(al_num_eq(cc, 13)))))
 
 # Advance past leading ASCII whitespace to find the first non-blank index.
 def xaf_trim_left(s, idx, n):
@@ -54,7 +81,7 @@ def xaf_trim(s):
 
 # Test whether a substring appears anywhere in a string (used for output/axiom checks).
 def xaf_contains(hay, needle):
-    return (string_find(hay, needle, 0) >= 0)
+    return al_bool((string_find(hay, needle, 0) >= 0))
 
 # Truncate diagnostic output to a bounded prefix for compact failure reports.
 def xaf_trunc(s, maxn):
@@ -66,9 +93,9 @@ def xaf_trunc(s, maxn):
 # Join a directory and relative filename with a single slash separator.
 def xaf_path_join(dir, name):
     n = al_len(dir)
-    if (n == 0):
+    if al_num_eq(n, 0):
         return name
-    elif (al_at(dir, al_wrap((n - 1))) == 47):
+    elif al_num_eq(al_at(dir, al_wrap((n - 1))), 47):
         return (dir + name)
     else:
         return (dir + "/" + name)
@@ -76,13 +103,13 @@ def xaf_path_join(dir, name):
 # Check whether a path exists on disk via sys-stat.
 # !caps: !fs-ro
 def xaf_file_exists_p(path):
-    return (not (sys_stat(path) is None))
+    return al_bool((not (sys_stat(path) is None)))
 
 # Check that a path is a non-directory entry with at least one execute mode bit set.
 # !caps: !fs-ro
 def xaf_executable_p(path):
     st = sys_stat(path)
-    return ((not (st is None)) and ((not al_truthy(nth(3, st))) and (not ((nth(2, st) & 73) == 0))))
+    return (al_bool((not (st is None))) and (al_bool((not al_truthy(nth(3, st)))) and al_bool((not al_num_eq((nth(2, st) & 73), 0)))))
 
 # Compute non-negative elapsed milliseconds since a monotonic nanosecond timestamp.
 # !caps: !io
@@ -91,7 +118,7 @@ def xaf_ms_since(t0):
     if (dt < 0):
         return 0
     else:
-        return (dt // 1000000)
+        return al_div(dt, 1000000)
 
 # Tail-recursively parse unsigned base-10 ASCII digits, returning nil on non-digits.
 def xaf_parse_uint_loop(s, i, n, acc):
@@ -107,7 +134,7 @@ def xaf_parse_uint_loop(s, i, n, acc):
 # Parse a non-empty unsigned decimal integer string for CLI flags and batch counts.
 def xaf_parse_uint(s):
     n = al_len(s)
-    if (n == 0):
+    if al_num_eq(n, 0):
         return None
     else:
         return xaf_parse_uint_loop(s, 0, n, 0)
@@ -147,7 +174,7 @@ def xaf_filter_fix_vars(vars, seen, acc):
 # Step the deterministic 32-bit Xorshift PRNG (seeding 0 to a nonzero default) and return state + 31-bit value.
 def xaf_rng_next(seed):
     s0 = (seed & 4294967295)
-    s1 = (2463534242 if (s0 == 0) else s0)
+    s1 = (2463534242 if al_num_eq(s0, 0) else s0)
     x1 = ((s1 ^ al_wrap((s1 << 13))) & 4294967295)
     x2 = (x1 ^ (x1 >> 17))
     x3 = ((x2 ^ al_wrap((x2 << 5))) & 4294967295)
@@ -192,7 +219,7 @@ def xaf_fx_bin_op(idx):
 def xaf_gen_int_leaf(seed, vars, fix_only):
     pool = (xaf_filter_fix_vars(vars, None, None) if al_truthy(fix_only) else vars)
     s2, k = xaf_rng_range(seed, 4)
-    if ((not (pool is None)) and (k == 0)):
+    if ((not (pool is None)) and al_num_eq(k, 0)):
         s3, ent = xaf_rng_pick(s2, pool)
         return (s3, head(ent))
     else:
@@ -207,16 +234,16 @@ def xaf_gen_int_expr(seed, depth, vars, vid, fix_only):
         return (s2, vid, leaf)
     else:
         s2, mode = xaf_rng_range(seed, (5 if al_truthy(fix_only) else 8))
-        if (mode == 0):
+        if al_num_eq(mode, 0):
             s3, leaf = xaf_gen_int_leaf(s2, vars, fix_only)
             return (s3, vid, leaf)
-        elif ((mode == 1) or (mode == 2)):
+        elif (al_num_eq(mode, 1) or al_num_eq(mode, 2)):
             s3, op_idx = xaf_rng_range(s2, 3)
             op = (xaf_fx_bin_op(op_idx) if al_truthy(fix_only) else xaf_int_bin_op(op_idx))
             s4, v2, e1 = xaf_gen_int_expr(s3, al_wrap((depth - 1)), vars, vid, fix_only)
             s5, v3, e2 = xaf_gen_int_expr(s4, al_wrap((depth - 1)), vars, v2, fix_only)
             return (s5, v3, ("(" + op + " " + e1 + " " + e2 + ")"))
-        elif (mode == 3):
+        elif al_num_eq(mode, 3):
             s3, op_idx = xaf_rng_range(s2, 5)
             cop = (xaf_fx_cmp_op(op_idx) if al_truthy(fix_only) else xaf_int_cmp_op(op_idx))
             s4, v2, c1 = xaf_gen_int_expr(s3, al_wrap((depth - 1)), vars, vid, fix_only)
@@ -224,20 +251,20 @@ def xaf_gen_int_expr(seed, depth, vars, vid, fix_only):
             s6, v4, t1 = xaf_gen_int_expr(s5, al_wrap((depth - 1)), vars, v3, fix_only)
             s7, v5, t2 = xaf_gen_int_expr(s6, al_wrap((depth - 1)), vars, v4, fix_only)
             return (s7, v5, ("(if (" + cop + " " + c1 + " " + c2 + ") " + t1 + " " + t2 + ")"))
-        elif (mode == 4):
+        elif al_num_eq(mode, 4):
             s3, op_idx = xaf_rng_range(s2, 3)
             op = xaf_fx_bin_op(op_idx)
             s4, v2, e1 = xaf_gen_int_expr(s3, al_wrap((depth - 1)), vars, vid, True)
             s5, v3, e2 = xaf_gen_int_expr(s4, al_wrap((depth - 1)), vars, v2, True)
             return (s5, v3, ("(" + op + " " + e1 + " " + e2 + ")"))
-        elif (mode == 5):
+        elif al_num_eq(mode, 5):
             n1 = ("v" + str(vid))
             n2 = ("v" + str(al_wrap((vid + 1))))
             vid2 = al_wrap((vid + 2))
             s3, f1r = xaf_rng_range(s2, 2)
             s4, f2r = xaf_rng_range(s3, 2)
-            f1 = (f1r == 0)
-            f2 = (f2r == 0)
+            f1 = al_bool(al_num_eq(f1r, 0))
+            f2 = al_bool(al_num_eq(f2r, 0))
             s5, v3, e1 = xaf_gen_int_expr(s4, al_wrap((depth - 1)), vars, vid2, f1)
             s6, v4, e2 = xaf_gen_int_expr(s5, al_wrap((depth - 1)), vars, v3, f2)
             vars2 = cons(cons(n1, f1), cons(cons(n2, f2), vars))
@@ -249,9 +276,9 @@ def xaf_gen_int_expr(seed, depth, vars, vid, fix_only):
             s3, sh_r = xaf_rng_range(s2, 3)
             s4, f1r = xaf_rng_range(s3, 2)
             s5, f2r = xaf_rng_range(s4, 2)
-            f1 = (f1r == 0)
-            f2 = (f2r == 0)
-            shad = ((sh_r == 0) and (not (vars is None)))
+            f1 = al_bool(al_num_eq(f1r, 0))
+            f2 = al_bool(al_num_eq(f2r, 0))
+            shad = (al_bool(al_num_eq(sh_r, 0)) and al_bool((not (vars is None))))
             n2 = (head(head(vars)) if al_truthy(shad) else ("v" + str(vid1)))
             vid2 = (vid1 if al_truthy(shad) else al_wrap((vid1 + 1)))
             s6, v3, e1 = xaf_gen_int_expr(s5, al_wrap((depth - 1)), vars, vid2, f1)
@@ -275,16 +302,16 @@ def xaf_gen_int_prog(seed):
 def xaf_gen_ftree(seed, depth):
     if (depth <= 0):
         s2, kind = xaf_rng_range(seed, 3)
-        if (kind == 0):
+        if al_num_eq(kind, 0):
             return (s2, "(FZero)")
         else:
             s3, c = xaf_rng_pick(s2, xaf_small_int_pool())
             return (s3, ("(FLeaf " + c + ")"))
     else:
         s2, kind = xaf_rng_range(seed, 4)
-        if (kind == 0):
+        if al_num_eq(kind, 0):
             return (s2, "(FZero)")
-        elif (kind == 1):
+        elif al_num_eq(kind, 1):
             s3, c = xaf_rng_pick(s2, xaf_small_int_pool())
             return (s3, ("(FLeaf " + c + ")"))
         else:
@@ -302,8 +329,8 @@ def xaf_gen_adt_prog(seed):
     s7, t2 = xaf_gen_ftree(s6, 2)
     s8, wild_kind = xaf_rng_range(s7, 2)
     s9, use_update = xaf_rng_range(s8, 2)
-    wild_tok = ("_" if (wild_kind == 0) else "t")
-    p_expr = (("(make-fpair " + w1 + " " + w2 + ")") if (use_update == 0) else ("(fpair-with-a (make-fpair " + w1 + " " + w2 + ") " + w3 + ")"))
+    wild_tok = ("_" if al_num_eq(wild_kind, 0) else "t")
+    p_expr = (("(make-fpair " + w1 + " " + w2 + ")") if al_num_eq(use_update, 0) else ("(fpair-with-a (make-fpair " + w1 + " " + w2 + ") " + w3 + ")"))
     src = string_join(["(data FTree (FZero) (FLeaf (v i64)) (FNode (l FTree) (r FTree)))", "(struct FPair (a i64) (b i64))", "(def eval-ft ((tr FTree)) -> i64", "  (match tr", ("    ((FZero) " + w1 + ")"), "    ((FLeaf v) v)", ("    ((FNode (FLeaf x) (FLeaf y)) (+ " + w2 + " (+ x y)))"), ("    ((FNode (FLeaf x) _) (+ " + w3 + " x))"), "    ((FNode l r) (+ (eval-ft l) (eval-ft r)))))", "(def mix-fp ((p FPair) (k i64)) -> i64", "  (+ (fpair-a p) (+ (fpair-b p) k)))", "(def nested-chk ((tr FTree)) -> i64", "  (match tr", ("    ((FNode (FNode (FLeaf a) _) _) (+ a " + w4 + "))"), "    ((FNode _ (FLeaf b)) b)", "    ((FLeaf v) v)", ("    (" + wild_tok + " " + w1 + ")))"), "(def fuzz-main () -> i64", ("  (let* ((tr1 " + t1 + ")"), ("         (tr2 " + t2 + ")"), ("         (fp " + p_expr + "))"), "    (+ (eval-ft tr1) (+ (nested-chk tr2) (mix-fp fp (eval-ft tr2))))))"], "\n")
     return (s9, src)
 
@@ -340,7 +367,7 @@ def xaf_adv_pick_one(seed, idx):
     s2, oob = xaf_rng_pick(seed, xaf_adv_oob_pool())
     s3, bad = xaf_rng_pick(s2, xaf_adv_bad_pool())
     s4, kind = xaf_rng_range(s3, 14)
-    expr = (lambda __xar_k: (("(adv-err-p (xa-try (lambda () (string-ref \"a\" " + oob + "))))") if __xar_k == 0 else (("(adv-err-p (xa-try (lambda () (char-code-at \"abc\" " + oob + "))))") if __xar_k == 1 else (("(adv-err-p (xa-try (lambda () (vec-ref (vec 1 2) " + oob + "))))") if __xar_k == 2 else (("(adv-err-p (xa-try (lambda () (i64-vec-ref (i64-vec-make 2 7) " + oob + "))))") if __xar_k == 3 else (("(adv-err-p (xa-try (lambda () (f64-vec-ref (f64-vec-from-list (list (f64 1) (f64 1))) " + oob + "))))") if __xar_k == 4 else (("(stringp (substring \"abc\" " + oob + " 2))") if __xar_k == 5 else (("(adv-err-p (xa-try (lambda () (string-ref (adv-dyn " + bad + ") 0))))") if __xar_k == 6 else (("(adv-err-p (xa-try (lambda () (substring (adv-dyn " + bad + ") 0 1))))") if __xar_k == 7 else (("(adv-err-p (xa-try (lambda () (string-length (adv-dyn " + bad + ")))))") if __xar_k == 8 else (("(adv-err-p (xa-try (lambda () (char-code (adv-dyn " + bad + ")))))") if __xar_k == 9 else (("(adv-err-p (xa-try (lambda () (string-downcase (adv-dyn " + bad + ")))))") if __xar_k == 10 else (("(adv-err-p (xa-try (lambda () (string-append (adv-dyn " + bad + ") \"x\"))))") if __xar_k == 11 else (("(adv-err-p (xa-try (lambda () (string-eq-at (adv-dyn " + bad + ") 0 \"a\"))))") if __xar_k == 12 else ("(adv-err-p (xa-try (lambda () (string-find (adv-dyn " + bad + ") \"a\" 0))))")))))))))))))))(kind)
+    expr = (lambda __xar_k: (("(adv-err-p (xa-try (lambda () (string-ref \"a\" " + oob + "))))") if al_equal(__xar_k, 0) else (("(adv-err-p (xa-try (lambda () (char-code-at \"abc\" " + oob + "))))") if al_equal(__xar_k, 1) else (("(adv-err-p (xa-try (lambda () (vec-ref (vec 1 2) " + oob + "))))") if al_equal(__xar_k, 2) else (("(adv-err-p (xa-try (lambda () (i64-vec-ref (i64-vec-make 2 7) " + oob + "))))") if al_equal(__xar_k, 3) else (("(adv-err-p (xa-try (lambda () (f64-vec-ref (f64-vec-from-list (list (f64 1) (f64 1))) " + oob + "))))") if al_equal(__xar_k, 4) else (("(stringp (substring \"abc\" " + oob + " 2))") if al_equal(__xar_k, 5) else (("(adv-err-p (xa-try (lambda () (string-ref (adv-dyn " + bad + ") 0))))") if al_equal(__xar_k, 6) else (("(adv-err-p (xa-try (lambda () (substring (adv-dyn " + bad + ") 0 1))))") if al_equal(__xar_k, 7) else (("(adv-err-p (xa-try (lambda () (string-length (adv-dyn " + bad + ")))))") if al_equal(__xar_k, 8) else (("(adv-err-p (xa-try (lambda () (char-code (adv-dyn " + bad + ")))))") if al_equal(__xar_k, 9) else (("(adv-err-p (xa-try (lambda () (string-downcase (adv-dyn " + bad + ")))))") if al_equal(__xar_k, 10) else (("(adv-err-p (xa-try (lambda () (string-append (adv-dyn " + bad + ") \"x\"))))") if al_equal(__xar_k, 11) else (("(adv-err-p (xa-try (lambda () (string-eq-at (adv-dyn " + bad + ") 0 \"a\"))))") if al_equal(__xar_k, 12) else ("(adv-err-p (xa-try (lambda () (string-find (adv-dyn " + bad + ") \"a\" 0))))")))))))))))))))(kind)
     return (s4, expr)
 
 # Generate a list of k adversarial safety check expressions for a single fuzz program.
@@ -406,8 +433,8 @@ def xaf_gen_jit_stress_prog(seed):
     s16, bi_sh_kind = xaf_rng_range(s15, 2)
     mv_n = al_wrap((4 + mv_raw))
     tco_iters = al_wrap((120 + it_raw))
-    top_sh_def = ("(def i64-vec-len (x) (cat \"sh:\" (str x)))" if (top_sh_kind == 0) else "(def i64-vec-len (x) (list \"sh\" x (+ x 1)))")
-    bi_clo = (("(lambda (v) (cat \"v:\" (str (+ (* v " + c1 + ") " + c2 + "))))") if (bi_sh_kind == 0) else ("(lambda (v) (+ (* v " + c1 + ") " + c2 + "))"))
+    top_sh_def = ("(def i64-vec-len (x) (cat \"sh:\" (str x)))" if al_num_eq(top_sh_kind, 0) else "(def i64-vec-len (x) (list \"sh\" x (+ x 1)))")
+    bi_clo = (("(lambda (v) (cat \"v:\" (str (+ (* v " + c1 + ") " + c2 + "))))") if al_num_eq(bi_sh_kind, 0) else ("(lambda (v) (+ (* v " + c1 + ") " + c2 + "))"))
     src = string_join([top_sh_def, ("(def error (x) (if (numberp x) (+ x " + k1 + ") 0))"), "(def- f-id (v) v)", "(def f-typed-id ((n int)) -> int n)", "(def f-shad-bi (vec-len x) (vec-len x))", "(def f-shad-fx (fx+ x y) (fx+ x y))", "(def f-shad-fx2 (fx+ x) (progn (fx+ x \"ok\") x))", "(def- f-mv2 ((a i64) (b i64))", "  (values (+ a b) (- a b)))", "(def- f-mv3 ((n i64) (s i64) (p i64))", "  (if (fx<= n 0)", "    (values s p (+ s p))", ("    (f-mv3 (fx- n 1) (+ s n) (+ p (fx* n " + c2 + ")))))"), "(def- f-mk-clo ((base i64) (mult i64))", "  (let ((tag (cons base mult)))", "    (lambda (u v) (+ (* (+ u (car tag)) (cdr tag)) v))))", "(def- f-gc-tco ((i i64) (n i64) (lacc list) (vacc vec) (macc map) (sacc i64))", "  (if (fx>= i n)", "    (list sacc (len lacc) (vec-ref vacc 0) (vec-ref vacc 3) (len macc))", "    (let* ((nv (vec i (fx+ i 1) (fx+ i 2) (fx+ i 3) (fx+ i 4) (fx+ i 5)))", "           (nl (cons (fx+ i (vec-ref nv 2)) lacc))", "           (nm (put macc (fxmod i 16) (vec-ref nv 1))))", "      (f-gc-tco (fx+ i 1) n nl nv nm (fx+ sacc (vec-ref nv 4))))))", "(def fuzz-main ()", ("  (bind (mv-a mv-b) (f-mv2 " + k1 + " " + k2 + ")"), ("    (bind (mv-s mv-p mv-t) (f-mv3 " + str(mv_n) + " mv-a mv-b)"), ("      (let* ((sh-top (f-id (i64-vec-len " + k2 + ")))"), ("             (sh-err (if nil \"dead\" (error " + k3 + ")))"), ("             (sh-bi (f-shad-bi " + bi_clo + " " + k1 + "))"), ("             (sh-fx (f-shad-fx (lambda (u v) (+ u (* v " + c3 + "))) " + k2 + " " + k3 + "))"), ("             (sh-fx2 (f-shad-fx2 (lambda (u s) s) (f-typed-id " + k2 + ")))"), ("             (clo (f-mk-clo " + k1 + " " + c2 + "))"), ("             (fc1 (funcall clo " + k2 + " " + k3 + "))"), ("             (fc2 (apply clo (list " + k3 + " " + k1 + ")))"), ("             (m0 (map " + sk1 + " " + k1 + " " + ik1 + " " + k2 + "))"), ("             (m1 (put (put m0 " + sk2 + " " + k3 + ") " + ik2 + " (+ " + k1 + " " + k2 + ")))"), ("             (m2 (del m1 " + sk1 + "))"), ("             (m3 (put (del m2 " + ik1 + ") " + sk3 + " (+ " + k2 + " " + k3 + ")))"), ("             (m-res (list (get m0 " + sk1 + ") (has m2 " + sk1 + ") (has m1 " + sk1 + ")"), ("                          (get m3 " + sk2 + ") (get m3 " + sk3 + ") (has m3 " + ik1 + ")"), ("                          (get m3 " + ik2 + ") (len m3)))"), ("             (fi-sm (f64->int (f64+ (f64 " + k1 + ") (f64* (f64 " + k2 + ") (f64 " + c3 + ")))))"), ("             (ii-sm (int (f64- (f64 " + k3 + ") (f64 " + k1 + "))))"), ("             (fb-big (f64* (f64 1000000000) (f64 " + big_mul + ")))"), "             (bi1 (f64->int fb-big))", "             (bi2 (int fb-big))", ("             (bi-res (list bi1 (+ bi1 " + k1 + ") bi2 (- bi2 " + k2 + ") (+ bi1 bi2)))"), ("             (tco-res (f-gc-tco 0 " + str(tco_iters) + " nil (vec 0 0 0 0) (map) 0)))"), "        (list sh-top sh-err sh-bi sh-fx sh-fx2", "              (list mv-a mv-b mv-s mv-p mv-t)", "              (list fc1 fc2) m-res", "              (list fi-sm ii-sm) bi-res tco-res)))))"], "\n")
     return (s16, src)
 
@@ -423,7 +450,7 @@ def xaf_resolve_lean(explicit):
     else:
         sh_cmd = "chk() { [ -O \"$1\" ] || return 1; m=$(ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; ?????w*) set -- \"$1\" $m; g=$(id -gn 2>/dev/null) || return 1; [ \"$5\" = \"$g\" ] || return 1;; esac; return 0; }; nl='\n'; case \"$HOME\" in /*) case \"$HOME\" in */..|*/../*|*\"$nl\"*) ;; *) for c in \"$HOME/.local/lean4/bin/lean\" \"$HOME/.local/bin/lean\" \"$HOME/.elan/bin/lean\"; do if [ -f \"$c\" ] && [ -x \"$c\" ] && chk \"${c%/*}\" && chk \"$c\"; then printf '%s' \"$c\"; exit 0; fi; done ;; esac ;; esac; p=$(command -v lean 2>/dev/null || true); case \"$p\" in /*) if [ -f \"$p\" ] && [ -x \"$p\" ]; then printf '%s' \"$p\"; fi ;; esac"
         ex = sys_exec(["/bin/sh", "-c", sh_cmd], "")
-        found = (xaf_trim(nth(1, ex)) if (nth(0, ex) == 0) else "")
+        found = (xaf_trim(nth(1, ex)) if al_num_eq(nth(0, ex), 0) else "")
         if ((al_len(found) > 0) and al_truthy(xaf_executable_p(found))):
             return found
         elif al_truthy(xaf_executable_p("/usr/local/bin/lean")):
@@ -442,14 +469,14 @@ def xaf_run_cmd(argv, label):
     err = nth(2, res)
     if ((rc < 0) or (rc >= 128)):
         return (None, (label + " SIGNAL CRASH rc=" + str(rc) + " out=" + xaf_trunc(out, 160) + " err=" + xaf_trunc(err, 160)))
-    elif (not (rc == 0)):
+    elif (not al_num_eq(rc, 0)):
         return (None, (label + " failed rc=" + str(rc) + " out=" + xaf_trunc(out, 160) + " err=" + xaf_trunc(err, 160)))
     else:
         return (True, out)
 
 # Parenthesize negative integer literals so they parse unambiguously in Lean 4 theorem statements.
 def xaf_format_lean_int(s):
-    if ((al_len(s) > 0) and (al_at(s, 0) == 45)):
+    if ((al_len(s) > 0) and al_num_eq(al_at(s, 0), 45)):
         return ("(" + s + ")")
     else:
         return s
@@ -458,14 +485,14 @@ def xaf_format_lean_int(s):
 def xaf_find_nl(s, i, n):
     if (i >= n):
         return n
-    elif (al_at(s, i) == 10):
+    elif al_num_eq(al_at(s, i), 10):
         return i
     else:
         return xaf_find_nl(s, al_wrap((i + 1)), n)
 
 # Whitelist standard Lean 4 kernel axioms (propext, Classical.choice, Quot.sound) for oracle proofs.
 def xaf_allowed_axiom_p(ax):
-    return ((ax == "propext") or ((ax == "Classical.choice") or (ax == "Quot.sound")))
+    return (al_equal(ax, "propext") or (al_equal(ax, "Classical.choice") or al_equal(ax, "Quot.sound")))
 
 # Validate every comma-separated axiom name reported by Lean's #print axioms against the whitelist.
 def xaf_check_axioms_csv(s, i, n):
@@ -476,7 +503,7 @@ def xaf_check_axioms_csv(s, i, n):
         end = (n if (comma < 0) else comma)
         item = xaf_trim(al_sub(s, i, end))
         nxt = (al_wrap((n + 1)) if (comma < 0) else al_wrap((comma + 1)))
-        if (al_len(item) == 0):
+        if al_num_eq(al_len(item), 0):
             return xaf_check_axioms_csv(s, nxt, n)
         elif al_truthy(xaf_allowed_axiom_p(item)):
             return xaf_check_axioms_csv(s, nxt, n)
@@ -546,7 +573,7 @@ def xaf_verify_lean_oracle(cfg, td, case_id, lp, native_out):
                 bt_sorry = ("uses " + bytes_byte(96) + "sorry" + bytes_byte(96))
                 if ((rc < 0) or (rc >= 128)):
                     return (case_id + " lean SIGNAL CRASH rc=" + str(rc))
-                elif (not (rc == 0)):
+                elif (not al_num_eq(rc, 0)):
                     return (case_id + " lean oracle mismatch rc=" + str(rc) + " expected=" + native_out + " err=" + xaf_trunc(err, 240) + " out=" + xaf_trunc(out, 240))
                 elif (al_truthy(xaf_contains(full_out, "sorryAx")) or al_truthy(xaf_contains(full_out, "uses 'sorry'")) or al_truthy(xaf_contains(full_out, bt_sorry))):
                     return (case_id + " lean oracle used sorryAx/sorry")
@@ -571,7 +598,7 @@ def xaf_verify_ir_case(cfg, case_id, lp):
         err = nth(2, res)
         if ((rc < 0) or (rc >= 128)):
             return (case_id + " alien-ir-verify SIGNAL CRASH rc=" + str(rc) + " out=" + xaf_trunc(out, 320) + " err=" + xaf_trunc(err, 320))
-        elif (not (rc == 0)):
+        elif (not al_num_eq(rc, 0)):
             return (case_id + " alien-ir-verify FAILED rc=" + str(rc) + " out=" + xaf_trunc(out, 320) + " err=" + xaf_trunc(err, 320))
         elif (not al_truthy(xaf_contains(out, "IR-VERIFY PASS"))):
             return (case_id + " alien-ir-verify missing IR-VERIFY PASS marker" + " out=" + xaf_trunc(out, 320) + " err=" + xaf_trunc(err, 320))
@@ -609,9 +636,9 @@ def xaf_verify_adv_case(cfg, td, case_id, lp):
                         sg = xaf_trim(outg)
                         if al_truthy(xaf_contains(s1, "nil")):
                             return (case_id + " adv check returned nil in -O1: " + s1)
-                        elif (not (s1 == s2)):
+                        elif (not al_equal(s1, s2)):
                             return (case_id + " adv -O1 vs -O2 mismatch: O1=" + s1 + " O2=" + s2)
-                        elif (not (s1 == sg)):
+                        elif (not al_equal(s1, sg)):
                             return (case_id + " adv -O2 vs GC64K mismatch: O2=" + s2 + " GC=" + sg)
                         else:
                             return xaf_verify_ir_case(cfg, case_id, lp)
@@ -649,23 +676,23 @@ def xaf_verify_pure_case(cfg, td, case_id, mode, lp):
                         s1 = xaf_trim(out1)
                         s2 = xaf_trim(out2)
                         sg = xaf_trim(outg)
-                        if (not (s1 == s2)):
+                        if (not al_equal(s1, s2)):
                             return (case_id + " -O1 vs -O2 mismatch: O1=" + s1 + " O2=" + s2)
-                        elif (not (s1 == sg)):
+                        elif (not al_equal(s1, sg)):
                             return (case_id + " -O2 vs GC64K mismatch: O2=" + s2 + " GC=" + sg)
                         else:
-                            e_opt = ((case_id + " alien-opt binary not found: " + opt_bin) if (not al_truthy(xaf_file_exists_p(opt_bin))) else (lambda oko, mo: (mo if (oko is None) else (lambda okco, mco: (mco if (okco is None) else (lambda okro, outo: (outo if (okro is None) else (None if (xaf_trim(outo) == s1) else (case_id + " OPT-O2 mismatch: O1=" + s1 + " OPT=" + xaf_trim(outo)))))(*(xaf_run_cmd([bp_opt, "--call", "fuzz-main"], (case_id + " run opt-O2"))))))(*(xaf_run_cmd([comp, "--call", "xa-compile-to-elf-o2", "--aln-file-arg", lp_opt, "--out-elf", bp_opt], (case_id + " compile opt-O2"))))))(*(xaf_run_cmd([opt_bin, "--file", lp, "--out", lp_opt], (case_id + " alien-opt")))))
+                            e_opt = ((case_id + " alien-opt binary not found: " + opt_bin) if (not al_truthy(xaf_file_exists_p(opt_bin))) else (lambda oko, mo: (mo if (oko is None) else (lambda okco, mco: (mco if (okco is None) else (lambda okro, outo: (outo if (okro is None) else (None if al_equal(xaf_trim(outo), s1) else (case_id + " OPT-O2 mismatch: O1=" + s1 + " OPT=" + xaf_trim(outo)))))(*(xaf_run_cmd([bp_opt, "--call", "fuzz-main"], (case_id + " run opt-O2"))))))(*(xaf_run_cmd([comp, "--call", "xa-compile-to-elf-o2", "--aln-file-arg", lp_opt, "--out-elf", bp_opt], (case_id + " compile opt-O2"))))))(*(xaf_run_cmd([opt_bin, "--file", lp, "--out", lp_opt], (case_id + " alien-opt")))))
                             if (not (e_opt is None)):
                                 return e_opt
                             else:
-                                e_ev = ((case_id + " alien-eval binary not found: " + eval_bin) if (not al_truthy(xaf_file_exists_p(eval_bin))) else (lambda okev, outev: (outev if (okev is None) else (None if (xaf_trim(outev) == s1) else (case_id + " eval mismatch: O1=" + s1 + " EVAL=" + xaf_trim(outev)))))(*(xaf_run_cmd([eval_bin, "--eval-file", lp, "--call", "fuzz-main"], (case_id + " alien-eval")))))
+                                e_ev = ((case_id + " alien-eval binary not found: " + eval_bin) if (not al_truthy(xaf_file_exists_p(eval_bin))) else (lambda okev, outev: (outev if (okev is None) else (None if al_equal(xaf_trim(outev), s1) else (case_id + " eval mismatch: O1=" + s1 + " EVAL=" + xaf_trim(outev)))))(*(xaf_run_cmd([eval_bin, "--eval-file", lp, "--call", "fuzz-main"], (case_id + " alien-eval")))))
                                 if (not (e_ev is None)):
                                     return e_ev
                                 else:
                                     e_ir = xaf_verify_ir_case(cfg, case_id, lp)
                                     if (not (e_ir is None)):
                                         return e_ir
-                                    elif (al_truthy(cfg.get("lean-oracle")) and ((mode == 0) or (mode == 1))):
+                                    elif (al_truthy(cfg.get("lean-oracle")) and (al_num_eq(mode, 0) or al_num_eq(mode, 1))):
                                         return xaf_verify_lean_oracle(cfg, td, case_id, lp, s1)
                                     else:
                                         return None
@@ -675,7 +702,7 @@ def xaf_verify_pure_case(cfg, td, case_id, mode, lp):
 def xaf_run_case(cfg, td, case_id, mode, src):
     lp = xaf_path_join(td, (case_id + ".aln"))
     write_file(lp, src)
-    if (mode == 3):
+    if al_num_eq(mode, 3):
         return xaf_verify_adv_case(cfg, td, case_id, lp)
     else:
         return xaf_verify_pure_case(cfg, td, case_id, mode, lp)
@@ -694,23 +721,23 @@ def xaf_run_curated_loop(cfg, td, cases, lean_cnt, ir_cnt):
         if (not (err is None)):
             return (err, lean_cnt, ir_cnt)
         else:
-            nlean = (al_wrap((lean_cnt + 1)) if (al_truthy(cfg.get("lean-oracle")) and ((mode == 0) or (mode == 1))) else lean_cnt)
+            nlean = (al_wrap((lean_cnt + 1)) if (al_truthy(cfg.get("lean-oracle")) and (al_num_eq(mode, 0) or al_num_eq(mode, 1))) else lean_cnt)
             nir = (al_wrap((ir_cnt + 1)) if al_truthy(cfg.get("ir-verify")) else ir_cnt)
             return xaf_run_curated_loop(cfg, td, tail(cases), nlean, nir)
 
 # Dispatch a PRNG seed and generator mode (0..4) to the corresponding fuzz program synthesizer.
 def xaf_gen_by_mode(seed, mode):
-    match mode:
-        case 0:
-            return xaf_gen_int_prog(seed)
-        case 1:
-            return xaf_gen_adt_prog(seed)
-        case 2:
-            return xaf_gen_o2_stress_prog(seed)
-        case 3:
-            return xaf_gen_adv_prog(seed)
-        case _:
-            return xaf_gen_jit_stress_prog(seed)
+    __xar_case_k = mode
+    if al_equal(__xar_case_k, 0):
+        return xaf_gen_int_prog(seed)
+    elif al_equal(__xar_case_k, 1):
+        return xaf_gen_adt_prog(seed)
+    elif al_equal(__xar_case_k, 2):
+        return xaf_gen_o2_stress_prog(seed)
+    elif al_equal(__xar_case_k, 3):
+        return xaf_gen_adv_prog(seed)
+    else:
+        return xaf_gen_jit_stress_prog(seed)
 
 # Sequentially synthesize and differentially verify random fuzz cases cycling across all 5 generator modes.
 # !caps: (!fs !exec)
@@ -725,21 +752,21 @@ def xaf_run_fuzz_loop(cfg, td, i, total, seed, lean_cnt, ir_cnt):
         if (not (err is None)):
             return (err, lean_cnt, ir_cnt, s2)
         else:
-            nlean = (al_wrap((lean_cnt + 1)) if (al_truthy(cfg.get("lean-oracle")) and ((mode == 0) or (mode == 1))) else lean_cnt)
+            nlean = (al_wrap((lean_cnt + 1)) if (al_truthy(cfg.get("lean-oracle")) and (al_num_eq(mode, 0) or al_num_eq(mode, 1))) else lean_cnt)
             nir = (al_wrap((ir_cnt + 1)) if al_truthy(cfg.get("ir-verify")) else ir_cnt)
             return xaf_run_fuzz_loop(cfg, td, al_wrap((i + 1)), total, s2, nlean, nir)
 
 # Dispatch a JIT-batch generator mode (0,1,2,4) to a pure synthesizer safe for in-process JIT sandboxing.
 def xaf_gen_jit_batch_by_mode(seed, mode):
-    match mode:
-        case 0:
-            return xaf_gen_int_prog(seed)
-        case 1:
-            return xaf_gen_adt_prog(seed)
-        case 2:
-            return xaf_gen_o2_stress_prog_ex(seed, True)
-        case _:
-            return xaf_gen_jit_stress_prog(seed)
+    __xar_case_k = mode
+    if al_equal(__xar_case_k, 0):
+        return xaf_gen_int_prog(seed)
+    elif al_equal(__xar_case_k, 1):
+        return xaf_gen_adt_prog(seed)
+    elif al_equal(__xar_case_k, 2):
+        return xaf_gen_o2_stress_prog_ex(seed, True)
+    else:
+        return xaf_gen_jit_stress_prog(seed)
 
 # Synthesize a batch of JIT fuzz cases into one S-expression table while sampling up to 16 cases for alien-eval cross-checking.
 def xaf_gen_jit_batch_loop(i, n, seed, acc_lines, eval_cases, eval_cnt):
@@ -749,7 +776,7 @@ def xaf_gen_jit_batch_loop(i, n, seed, acc_lines, eval_cases, eval_cnt):
         mode = xaf_nth_list([0, 1, 2, 4], (i % 4))
         s2, src = xaf_gen_jit_batch_by_mode(seed, mode)
         datum = ("(" + str(i) + " " + format_sexp(src) + " (" + src + "))")
-        take_ev = (((i % 5) == 0) and (eval_cnt < 16))
+        take_ev = (al_bool(al_num_eq((i % 5), 0)) and al_bool((eval_cnt < 16)))
         nevs = (cons(cons(i, src), eval_cases) if al_truthy(take_ev) else eval_cases)
         nevc = (al_wrap((eval_cnt + 1)) if al_truthy(take_ev) else eval_cnt)
         return xaf_gen_jit_batch_loop(al_wrap((i + 1)), n, s2, cons(datum, acc_lines), nevs, nevc)
@@ -761,7 +788,7 @@ def xaf_jit_batch_driver_src():
 # Parse CASE, BATCH_OK, and BATCH_ERR lines from the JIT batch driver and verify exact case and Tier-2 counts.
 def xaf_parse_batch_out_loop(text, i, n, exp_n, res_map, ok_p, t2_cnt):
     if (i >= n):
-        if (al_truthy(ok_p) and (al_len(res_map) == exp_n)):
+        if (al_truthy(ok_p) and al_num_eq(al_len(res_map), exp_n)):
             return (True, res_map, t2_cnt, None)
         else:
             return (None, res_map, t2_cnt, ("jit-batch incomplete output: parsed=" + str(al_len(res_map)) + " expected=" + str(exp_n)))
@@ -770,9 +797,9 @@ def xaf_parse_batch_out_loop(text, i, n, exp_n, res_map, ok_p, t2_cnt):
         line = xaf_trim(al_sub(text, i, nl))
         ln = al_len(line)
         nxt = (al_wrap((nl + 1)) if (nl < n) else n)
-        if ((ln >= 10) and (al_sub(line, 0, 10) == "BATCH_ERR ")):
+        if ((ln >= 10) and al_equal(al_sub(line, 0, 10), "BATCH_ERR ")):
             return (None, res_map, t2_cnt, al_sub(line, 10, ln))
-        elif ((ln >= 5) and (al_sub(line, 0, 5) == "CASE ")):
+        elif ((ln >= 5) and al_equal(al_sub(line, 0, 5), "CASE ")):
             sp = string_find(line, " ", 5)
             if (sp <= 5):
                 return (None, res_map, t2_cnt, ("malformed CASE line: " + xaf_trunc(line, 160)))
@@ -780,14 +807,14 @@ def xaf_parse_batch_out_loop(text, i, n, exp_n, res_map, ok_p, t2_cnt):
                 cid_s = al_sub(line, 5, sp)
                 val_s = xaf_trim(al_sub(line, al_wrap((sp + 1)), ln))
                 return xaf_parse_batch_out_loop(text, nxt, n, exp_n, map_put(res_map, cid_s, val_s), ok_p, t2_cnt)
-        elif ((ln >= 9) and (al_sub(line, 0, 9) == "BATCH_OK ")):
+        elif ((ln >= 9) and al_equal(al_sub(line, 0, 9), "BATCH_OK ")):
             sp = string_find(line, " ", 9)
             if (sp <= 9):
                 return (None, res_map, t2_cnt, ("malformed BATCH_OK line: " + xaf_trunc(line, 160)))
             else:
                 cnt_n = xaf_parse_uint(al_sub(line, 9, sp))
                 t2_n = xaf_parse_uint(xaf_trim(al_sub(line, al_wrap((sp + 1)), ln)))
-                if ((cnt_n is None) or (t2_n is None) or (not ((cnt_n == exp_n) and ((exp_n <= 0) or (t2_n > 0))))):
+                if ((cnt_n is None) or (t2_n is None) or (not (al_num_eq(cnt_n, exp_n) and ((exp_n <= 0) or (t2_n > 0))))):
                     return (None, res_map, t2_cnt, ("unexpected BATCH_OK counts: " + xaf_trunc(line, 160)))
                 else:
                     return xaf_parse_batch_out_loop(text, nxt, n, exp_n, res_map, True, t2_n)
@@ -805,7 +832,7 @@ def xaf_first_line_diff(s1, s2, i1, i2, n1, n2, lno):
         l2 = ("<EOF>" if (i2 >= n2) else al_sub(s2, i2, nl2))
         nx1 = (al_wrap((nl1 + 1)) if (nl1 < n1) else n1)
         nx2 = (al_wrap((nl2 + 1)) if (nl2 < n2) else n2)
-        if (not (l1 == l2)):
+        if (not al_equal(l1, l2)):
             return ("line " + str(lno) + " NORM=" + xaf_trunc(l1, 120) + " GC64K=" + xaf_trunc(l2, 120))
         else:
             return xaf_first_line_diff(s1, s2, nx1, nx2, n1, n2, al_wrap((lno + 1)))
@@ -831,7 +858,7 @@ def xaf_verify_jit_eval_loop(eval_bin, td, eval_cases, res_map, checked):
                 return (outev, checked)
             else:
                 ev_s = xaf_trim(outev)
-                if (not (ev_s == jval)):
+                if (not al_equal(ev_s, jval)):
                     return (("jit_batch_" + cid_s + " JIT vs alien-eval mismatch: JIT=" + jval + " EVAL=" + ev_s), checked)
                 else:
                     return xaf_verify_jit_eval_loop(eval_bin, td, tail(eval_cases), res_map, al_wrap((checked + 1)))
@@ -863,7 +890,7 @@ def xaf_run_jit_batch(cfg, td, jit_n, seed):
                 else:
                     t1 = xaf_trim(out1)
                     t2 = xaf_trim(out2)
-                    if (not (t1 == t2)):
+                    if (not al_equal(t1, t2)):
                         return (("jit-batch normal vs GC64K mismatch: " + xaf_first_line_diff(t1, t2, 0, 0, al_len(t1), al_len(t2), 1)), 0, 0)
                     else:
                         eev, je_cnt = xaf_verify_jit_eval_loop(eval_bin, td, eval_cases, res_map, 0)
@@ -1013,7 +1040,7 @@ def xaf_build_curated_jobs(cases, idx, want_lean, want_ir, lean_cnt, ir_cnt, acc
         cname = nth(1, c)
         src = nth(2, c)
         job = [sym("case"), idx, cname, mode, src]
-        nlean = (al_wrap((lean_cnt + 1)) if (al_truthy(want_lean) and ((mode == 0) or (mode == 1))) else lean_cnt)
+        nlean = (al_wrap((lean_cnt + 1)) if (al_truthy(want_lean) and (al_num_eq(mode, 0) or al_num_eq(mode, 1))) else lean_cnt)
         nir = (al_wrap((ir_cnt + 1)) if al_truthy(want_ir) else ir_cnt)
         return xaf_build_curated_jobs(tail(cases), al_wrap((idx + 1)), want_lean, want_ir, nlean, nir, cons(job, acc))
 
@@ -1026,7 +1053,7 @@ def xaf_build_fuzz_jobs(i, total, idx, seed, want_lean, want_ir, lean_cnt, ir_cn
         cid = ("fuzz_" + str(i))
         s2, src = xaf_gen_by_mode(seed, mode)
         job = [sym("case"), idx, cid, mode, src]
-        nlean = (al_wrap((lean_cnt + 1)) if (al_truthy(want_lean) and ((mode == 0) or (mode == 1))) else lean_cnt)
+        nlean = (al_wrap((lean_cnt + 1)) if (al_truthy(want_lean) and (al_num_eq(mode, 0) or al_num_eq(mode, 1))) else lean_cnt)
         nir = (al_wrap((ir_cnt + 1)) if al_truthy(want_ir) else ir_cnt)
         return xaf_build_fuzz_jobs(al_wrap((i + 1)), total, al_wrap((idx + 1)), s2, want_lean, want_ir, nlean, nir, cons(job, acc))
 
@@ -1122,7 +1149,7 @@ def xaf_print_help():
 def xaf_last_slash(s, i):
     if (i < 0):
         return -1
-    elif (al_at(s, i) == 47):
+    elif al_num_eq(al_at(s, i), 47):
         return i
     else:
         return xaf_last_slash(s, al_wrap((i - 1)))
@@ -1133,9 +1160,9 @@ def xaf_self_dir():
     ex = sys_exec(["/bin/sh", "-c", "/bin/readlink -f \"/proc/$PPID/exe\" 2>/dev/null"], "")
     raw = nth(1, ex)
     n0 = al_len(raw)
-    out = (al_sub(raw, 0, al_wrap((n0 - 1))) if ((n0 > 0) and (al_at(raw, al_wrap((n0 - 1))) == 10)) else raw)
+    out = (al_sub(raw, 0, al_wrap((n0 - 1))) if ((n0 > 0) and al_num_eq(al_at(raw, al_wrap((n0 - 1))), 10)) else raw)
     n = al_len(out)
-    if ((nth(0, ex) == 0) and (n > 1) and (al_at(out, 0) == 47)):
+    if (al_num_eq(nth(0, ex), 0) and (n > 1) and al_num_eq(al_at(out, 0), 47)):
         i = xaf_last_slash(out, al_wrap((n - 1)))
         if (i > 0):
             return al_sub(out, 0, i)
@@ -1148,7 +1175,7 @@ def xaf_self_dir():
 def xaf_default_path(dir, name):
     if (dir is None):
         return ""
-    elif (dir == "/"):
+    elif al_equal(dir, "/"):
         return ("/" + name)
     else:
         return (dir + "/" + name)
@@ -1197,9 +1224,9 @@ def xaf_parse_args_loop(args, cfg):
     else:
         a = head(args)
         rem = tail(args)
-        if ((a == "--help") or (a == "-h")):
+        if (al_equal(a, "--help") or al_equal(a, "-h")):
             return xaf_parse_args_loop(rem, map_put(cfg, "help", True))
-        elif (a == "--seed"):
+        elif al_equal(a, "--seed"):
             if (rem is None):
                 return cons(None, "missing value for --seed")
             else:
@@ -1208,7 +1235,7 @@ def xaf_parse_args_loop(args, cfg):
                     return cons(None, ("invalid integer for --seed (expected 0..4294967295): " + head(rem)))
                 else:
                     return xaf_parse_args_loop(tail(rem), map_put(cfg, "seed", v))
-        elif (a == "--count"):
+        elif al_equal(a, "--count"):
             if (rem is None):
                 return cons(None, "missing value for --count")
             else:
@@ -1217,7 +1244,7 @@ def xaf_parse_args_loop(args, cfg):
                     return cons(None, ("invalid integer for --count: " + head(rem)))
                 else:
                     return xaf_parse_args_loop(tail(rem), map_put(cfg, "count", v))
-        elif (a == "--jit-batch"):
+        elif al_equal(a, "--jit-batch"):
             if (rem is None):
                 return cons(None, "missing value for --jit-batch")
             else:
@@ -1226,7 +1253,7 @@ def xaf_parse_args_loop(args, cfg):
                     return cons(None, ("invalid integer for --jit-batch: " + head(rem)))
                 else:
                     return xaf_parse_args_loop(tail(rem), map_put(cfg, "jit-batch", v))
-        elif (a == "--jobs"):
+        elif al_equal(a, "--jobs"):
             if (rem is None):
                 return cons(None, "missing value for --jobs")
             else:
@@ -1235,43 +1262,43 @@ def xaf_parse_args_loop(args, cfg):
                     return cons(None, ("invalid value for --jobs (expected 1..16): " + head(rem)))
                 else:
                     return xaf_parse_args_loop(tail(rem), map_put(cfg, "jobs", v))
-        elif (a == "--compiler"):
+        elif al_equal(a, "--compiler"):
             if (rem is None):
                 return cons(None, "missing value for --compiler")
             else:
                 return xaf_parse_args_loop(tail(rem), map_put(cfg, "compiler", head(rem)))
-        elif (a == "--eval"):
+        elif al_equal(a, "--eval"):
             if (rem is None):
                 return cons(None, "missing value for --eval")
             else:
                 return xaf_parse_args_loop(tail(rem), map_put(cfg, "eval", head(rem)))
-        elif (a == "--opt"):
+        elif al_equal(a, "--opt"):
             if (rem is None):
                 return cons(None, "missing value for --opt")
             else:
                 return xaf_parse_args_loop(tail(rem), map_put(cfg, "opt", head(rem)))
-        elif (a == "--ir-verifier"):
+        elif al_equal(a, "--ir-verifier"):
             if (rem is None):
                 return cons(None, "missing value for --ir-verifier")
             else:
                 return xaf_parse_args_loop(tail(rem), map_put(cfg, "ir-verifier", head(rem)))
-        elif (a == "--ir-verify"):
+        elif al_equal(a, "--ir-verify"):
             return xaf_parse_args_loop(rem, map_put(cfg, "ir-verify-mode", sym("on")))
-        elif (a == "--no-ir-verify"):
+        elif al_equal(a, "--no-ir-verify"):
             return xaf_parse_args_loop(rem, map_put(cfg, "ir-verify-mode", sym("off")))
-        elif (a == "--lean"):
+        elif al_equal(a, "--lean"):
             if (rem is None):
                 return cons(None, "missing value for --lean")
             else:
                 return xaf_parse_args_loop(tail(rem), map_put(cfg, "lean", head(rem)))
-        elif (a == "--lean-bin"):
+        elif al_equal(a, "--lean-bin"):
             if (rem is None):
                 return cons(None, "missing value for --lean-bin")
             else:
                 return xaf_parse_args_loop(tail(rem), map_put(cfg, "lean-bin", head(rem)))
-        elif (a == "--lean-oracle"):
+        elif al_equal(a, "--lean-oracle"):
             return xaf_parse_args_loop(rem, map_put(cfg, "lean-oracle", True))
-        elif (a == "--self-test"):
+        elif al_equal(a, "--self-test"):
             return xaf_parse_args_loop(rem, map_put(cfg, "self-test", True))
         else:
             return cons(None, ("unknown argument: " + a))
@@ -1282,7 +1309,7 @@ def xaf_rstrip_nl_loop(s, end):
         return ""
     else:
         cc = al_at(s, al_wrap((end - 1)))
-        if ((cc == 10) or (cc == 13)):
+        if (al_num_eq(cc, 10) or al_num_eq(cc, 13)):
             return xaf_rstrip_nl_loop(s, al_wrap((end - 1)))
         else:
             return al_sub(s, 0, end)
@@ -1297,7 +1324,7 @@ def xaf_mktemp_dir():
     ex = sys_exec(["/bin/sh", "-c", "PATH=/usr/bin:/bin; umask 077; mktemp -d \"${TMPDIR:-/tmp}/xa_fuzz.XXXXXXXX\""], "")
     rc = nth(0, ex)
     td = xaf_rstrip_nl(nth(1, ex))
-    if ((rc == 0) and (al_len(td) > 0) and (al_at(td, 0) == 47)):
+    if (al_num_eq(rc, 0) and (al_len(td) > 0) and al_num_eq(al_at(td, 0), 47)):
         return cons(True, td)
     else:
         return cons(None, "failed to create private temporary directory")
@@ -1305,10 +1332,10 @@ def xaf_mktemp_dir():
 # Remove the temporary fuzz workspace, print the timed PASS/SKIP/FAIL summary, and return the exit status.
 # !caps: (!io !exec)
 def xaf_cleanup_and_exit(td, t0, ok_p, msg):
-    _rm = (sys_exec(["/bin/rm", "-rf", "--", td], "") if ((not (td is None)) and (al_len(td) > 0) and (al_at(td, 0) == 47)) else None)
+    _rm = (sys_exec(["/bin/rm", "-rf", "--", td], "") if ((not (td is None)) and (al_len(td) > 0) and al_num_eq(al_at(td, 0), 47)) else None)
     ms = xaf_ms_since(t0)
     if al_truthy(ok_p):
-        if (ok_p == "skip"):
+        if al_equal(ok_p, "skip"):
             print(("FUZZ PASSED WITH SKIPPED CHECKS (lean not found; Lean oracle NOT verified) (" + str(ms) + " ms): " + msg))
         else:
             print(("FUZZ PASS (" + str(ms) + " ms): " + msg))

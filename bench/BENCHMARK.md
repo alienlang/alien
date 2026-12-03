@@ -5,24 +5,7 @@ Head-to-head benchmark implementing the **exact same 4-workload Mini-Alien core*
 - **Host**: Linux x86-64, 4 vCPUs, `Python 3.12.3`, `gcc 13.3.0`, `rustc 1.100.0`, `Lean 4.36.0`, `Alien` (`build/alien-compiler`, zero `gcc`/`as`/`ld`/`libc`).
 - **Verification**: All 7 execution arms verified **100% bit-for-bit identical stdout** on all 4 execution workloads (`bench/run_bench.sh`, raw data in `bench/results.json`), and all Lean 4 theorems verified live with **0 `sorry`** and **0 `sorryAx`** (`bench/verify/run_verify.sh`, raw data in `bench/verify/verif_results.json`). Zero artificial handicaps: C uses chunked bump arenas, FNV-1a interning, persistent 32-way HAMT, `pthreads`, and `dlopen`; Rust uses `SymInterner`, rerootable persistent `HashMap`, `std::thread::scope`, and `cdylib` + `dlopen`; Python uses iterative regex parsing, `ProcessPoolExecutor`, and `exec`; Alien uses 1-token defaults + gradual type hints, flow-sensitive type narrowing, SSE2 scanners, zero-copy `slice`/`sym`, 32-way HAMT, `pmap` (lock-free `rt_intern_buf` + adaptive nursery), inline bump-allocated `vec`/`struct`, unboxed SSE2 `f64` trees, `xa-jit-call`, and optional `-O2` (zero-frame leaf loops, 1-level peel inlining, escape-eliminated slices, FBIP linear spine reuse, zero-TLS exact `bind`/`mv-let`, AST copy-prop/dead-pure-`let`/SRA/`if`-flip, weighted/reclaimed regalloc, batched 2-cons, and 2-pass IR peephole/jump-threading).
 
----
-
-## Headline: The AI-Agent Inner Loop (`Edit -> Compile -> Run`)
-
-AI agents constantly edit, compile, run, and verify. Total wall time for a single edit-compile-run cycle (`cold_compile_med + run_med`):
-
-| Workload (`Edit->Compile->Run`) | **Alien `-O1`** | **Alien `-O2`** | C `-O0` | Python | Rust `-O0` | C `-O2` | Rust `-O` | Alien vs Best Other |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `parse-audit` (`3.26 MB`, `1,398` fns) | **185.0 ms** | 217.1 ms | 532.2 ms | 718.5 ms | 1,063.5 ms | 2,076.8 ms | 3,223.8 ms | **2.88x** (17.4x vs Rust `-O`) |
-| `eval-symbolic` (`50k` TCO + HAMT) | **106.5 ms** | 136.2 ms | 520.8 ms | 1,077.1 ms | 962.3 ms | 2,074.3 ms | 3,199.6 ms | **4.89x** (30.0x vs Rust `-O`) |
-| `parallel-batch` (`56` files, 4c) | **158.3 ms** | 191.2 ms | 536.1 ms | 803.2 ms | 1,016.4 ms | 2,072.6 ms | 3,217.6 ms | **3.39x** (20.3x vs Rust `-O`) |
-| `live-codegen` (`20` unseen fns) | **47.5 ms** *(1-shot JIT)* | — | 1,760.2 ms | 504.7 ms | 3,781.3 ms | 3,366.5 ms | 5,616.0 ms | **10.6x** (118.1x vs Rust `-O`) |
-
-> **`live-codegen` methodology (read before quoting the speedup):** the Alien arm is an in-process W^X JIT: the 20 generated functions are compiled and executed inside one already-running Alien process, and the figure excludes Alien's own compiler start-up/compile time (`1-shot` = the single `--jit-aln` invocation). The C and Rust arms instead fork a C/Rust compiler (`cc`/`rustc`) for the generated functions and then run the result. The ratio therefore measures *dynamic code generation latency* (JIT vs. fork+exec of an AOT compiler), not compiler speed or generated-code quality, and should not be read as "Alien is Nx faster than C/Rust" in general. The Python arm has no compile step; its `0.0 ms` compile entry means "not applicable". The interpreter label is derived at run time (`results.json` -> `compile.python.ldd`).
->
 > Figures in this file come from earlier host runs and may differ from the current `bench/results.json` (the machine-readable record of the latest `make bench`); `Python 3.12` labels in older tables are historical.
-
-**Alien `--pure` wins #1 on 4/4 agent inner-loop workloads** (`2.9x–10.6x` faster than the best alternative on each task, `11.2x–70.8x` faster than `gcc -O2`, and `17.4x–118.1x` faster than `rustc -O`).
 
 ---
 
@@ -59,6 +42,8 @@ Exact verified outputs across all 7 arms:
 - `eval-symbolic`: `EVAL (420999161 1700250 (1500 31497000) 156500)`
 - `parallel-batch`: `PAR files=56 defuns=8516 forms=8516 nodes=1297260`
 - `live-codegen`: `CODEGEN n=20 checksum=13525010`
+
+> **`live-codegen` methodology (read before quoting the speedup):** the Alien arm is an in-process W^X JIT: the 20 generated functions are compiled and executed inside one already-running Alien process, and the figure excludes Alien's own compiler start-up/compile time (`1-shot` = the single `--jit-aln` invocation). The C and Rust arms instead fork a C/Rust compiler (`cc`/`rustc`) for the generated functions and then run the result. The ratio therefore measures *dynamic code generation latency* (JIT vs. fork+exec of an AOT compiler), not compiler speed or generated-code quality, and should not be read as "Alien is Nx faster than C/Rust" in general. The Python arm has no compile step; its `0.0 ms` compile entry means "not applicable". The interpreter label is derived at run time (`results.json` -> `compile.python.ldd`).
 
 ---
 
@@ -103,7 +88,7 @@ Proving the exact same **7 universally quantified (`∀`) theorems** (`opt_facto
   - **Steady-state `eval-symbolic` (`33.44 ms` vs `gcc -O2` `39.82 ms` [`1.19x` faster!] and `rustc -O` `64.45 ms` [`1.93x` faster!])** — driven by flow-sensitive `pairp`/`vecp` narrowing, 1-instruction typed `car`/`cdr` & `mov rax, [rbx+off]` peepholes, inline nursery bump-alloc `vec`, and zero-TLS TCO — while compiling **`19.8x–30.5x` faster**, producing **`20.4x` smaller static zero-libc binaries (`231 KB` vs `4.70 MB`)**, using **`~2.0x` fewer tokens**, and exporting directly to Lean 4 with `0` `unsafe`/`RefCell`/FFI hazards!
   - **Typed unboxed SSE2 `f64` math (`vec3` 3D dot-product loop)**: **`22.19 ms`** (`min 20.14 ms`) vs untyped Alien `194.41 ms` (**`8.8x–9.6x` speedup**) via 1-instruction struct field loads and unboxed `xmm0..xmm7` SSE2 trees.
 - **Where Alien (`--pure -O1` / `-O2`) dominates**:
-  - **Every single edit->compile->run agent inner loop (`2.9x–118.1x` faster)**
+  - **Cold compilation speed**: **`64.5–102.8 ms`** (`19.8x–48.6x` faster than `gcc -O2` / `rustc -O`) with zero external toolchain dependencies.
   - **Live runtime codegen (`xa-jit-call`)**: **`16.8 ms`** standalone (`47.5 ms` 1-shot from cold source) — **`30.1x` faster than Python `exec`**, **`79.4x` faster than C `gcc+dlopen`**, and **`147.9x` faster than Rust `rustc+dlopen`**!
   - **Formal Verifiability (Lean 4)**: **`1.68 ms` mechanical AST -> Lean 4 extraction** (now supporting typed `struct` -> Lean `structure` and typed scalar `def`), **`5.3x` less handwritten proof LOC**, **`53x` fewer proof hypotheses**, **`0` `unsafe`/FFI/UB/aliasing hazards**, and **7/7 live kernel-checked theorems (`0 sorry`)** — 100% preserved by gradual typing and opt-in `-O2`!
 - **Where Python wins**: Zero compile step on throwaway scripts whose runtime is `< 50 ms` and where third-party ecosystem libraries matter more than throughput or formal verifiability.

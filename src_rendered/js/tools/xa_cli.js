@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 367 fns, 0 structs | 146 effectful]
+// [Alien pure view (js) | 368 fns, 0 structs | 146 effectful]
 // effects: sys-exec=63, io=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -3713,12 +3713,27 @@ function xacMayHaveDefmacroLoop(s, i, n, prevDelim) {
   }
 }
 
+/** Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent). */
+function xacSkipShebang(s, n) {
+  if (((n >= 2n) && (al_at(s, 0n) === 35n) && (al_at(s, 1n) === 33n))) {
+    const nl = bytesFindByte(s, 2n, 10n);
+    if ((nl < 0n)) {
+      return n;
+    } else {
+      return al_wrap((nl + 1n));
+    }
+  } else {
+    return 0n;
+  }
+}
+
 /** Conservative fast check determining whether a source file may contain a defmacro form needing expansion. */
 function xacMayHaveDefmacroP(s) {
   if ((s === null)) {
     return null;
   } else {
-    return xacMayHaveDefmacroLoop(s, 0n, al_len(s), true);
+    const n = al_len(s);
+    return xacMayHaveDefmacroLoop(s, xacSkipShebang(s, n), n, true);
   }
 }
 
@@ -4373,15 +4388,21 @@ function xacResolveEntryDeps(opts, entryPath) {
   }
 }
 
-/** Concatenate ordered (path . source) module pairs with trailing newlines into a single bundle string. */
+/**
+ * Concatenate ordered (path . source) module pairs with trailing newlines into a single bundle string,
+ * stripping any byte-0 `#!` shebang from each file (replacing with LF so line 2 cannot become a shebang).
+ */
 function xacConcatPairContentsLoop(pairs, acc) {
   if ((pairs === null)) {
     return bytesConcat(reverse(acc));
   } else {
-    const txt = tail(head(pairs));
-    const n = al_len(txt);
+    const raw = tail(head(pairs));
+    const n = al_len(raw);
+    const sb = xacSkipShebang(raw, n);
+    const txt = ((sb > 0n) ? ("\n" + al_sub(raw, sb, n)) : raw);
+    const tn = al_len(txt);
     const acc1 = cons(txt, acc);
-    const acc2 = (((n > 0n) && (al_at(txt, -1n) === 10n)) ? acc1 : cons("\n", acc1));
+    const acc2 = (((tn > 0n) && (al_at(txt, -1n) === 10n)) ? acc1 : cons("\n", acc1));
     return xacConcatPairContentsLoop(tail(pairs), acc2);
   }
 }
@@ -6142,18 +6163,19 @@ function xacDispatchBuild(opts, selfDir, t0) {
   }
 }
 
-/** Return embedded reader edge-case snippets (|...| escapes, quasiquote, BOM/NBSP/CR comments, malformed forms) for --reader-self-test. */
+/** Return embedded reader edge-case snippets (|...| escapes, quasiquote, BOM/NBSP/CR comments, shebang, malformed forms) for --reader-self-test. */
 function xacRcSnippets() {
-  return ["(def f (x) (+ x 1) '|;| (+ x 1000))", "(def zz () '|nil)|) (def y () 1)", "(a |b c| d) |;| |\"| |)| |(| 1.5 -0.0 1e5 a.b 1. .5", "(a . b) (a |.| b) '|x| #(|y| 1.5) ''q", "\"str \\\" ; | (\" (x) ; comment | \" ( \n (y)", "; only a comment |\n", "`(a ,x ,@xs) `(a `(b ,(c ,d)))", "'(a,b a`b a,@b ,,c `,d ,@e x# y#z)", ("(a" + bytesByte(12n) + "b" + bytesByte(11n) + "c " + bytesByte(194n) + bytesByte(160n) + "d " + bytesByte(239n) + bytesByte(187n) + bytesByte(191n) + "e)"), (bytesByte(239n) + bytesByte(187n) + bytesByte(191n) + "(a) (b)"), ("(a) ; c" + bytesByte(13n) + "(b)" + bytesByte(10n) + "(d)"), ("(a) ; c" + bytesByte(12n) + "(b)" + bytesByte(11n) + "(c)" + bytesByte(10n) + "(d)"), "(a", "\"abc", "(a |b)", ")", "#(a . b)", "'", "(a '(", "|"];
+  return ["(def f (x) (+ x 1) '|;| (+ x 1000))", "(def zz () '|nil)|) (def y () 1)", "(a |b c| d) |;| |\"| |)| |(| 1.5 -0.0 1e5 a.b 1. .5", "(a . b) (a |.| b) '|x| #(|y| 1.5) ''q", "\"str \\\" ; | (\" (x) ; comment | \" ( \n (y)", "; only a comment |\n", "`(a ,x ,@xs) `(a `(b ,(c ,d)))", "'(a,b a`b a,@b ,,c `,d ,@e x# y#z)", "#!/usr/bin/env alien-run\n(+ 1 2)", "#!/bin/sh", "#!/bin/sh\n; comment\n(list 1 2)", "#!/bin/sh (unclosed \"quote\n(+ 3 4)", " #!/bin/sh\n(a)", "(a)\n#!/bin/sh", (bytesByte(239n) + bytesByte(187n) + bytesByte(191n) + "#!/bin/sh\n(a)"), " #!/bin/sh (\n1", "(a)\n#!/bin/sh (\n", ("(a" + bytesByte(12n) + "b" + bytesByte(11n) + "c " + bytesByte(194n) + bytesByte(160n) + "d " + bytesByte(239n) + bytesByte(187n) + bytesByte(191n) + "e)"), (bytesByte(239n) + bytesByte(187n) + bytesByte(191n) + "(a) (b)"), ("(a) ; c" + bytesByte(13n) + "(b)" + bytesByte(10n) + "(d)"), ("(a) ; c" + bytesByte(12n) + "(b)" + bytesByte(11n) + "(c)" + bytesByte(10n) + "(d)"), "(a", "\"abc", "(a |b)", ")", "#(a . b)", "'", "(a '(", "|"];
 }
 
 /**
  * Agreed behaviour (readers review): these must be ACCEPTED by the native reader (agreement alone would also
- * pass if every reader rejected them).  \f, \v, NBSP and the BOM are ordinary symbol bytes; `;` comments end only at \n.
+ * pass if every reader rejected them).  \f, \v, NBSP and the BOM are ordinary symbol bytes; `;` comments end only at \n;
+ * `#!` at byte offset 0 skips to `\n` or EOF.
  */
 /** @caps !try */
 function xacRcMustParseP() {
-  return xacRcMustParseLoop(["`(a ,x ,@xs) `(a `(b ,(c ,d)))", "'(a,b a`b a,@b ,,c `,d ,@e x# y#z)", ("(a" + bytesByte(12n) + "b" + bytesByte(11n) + "c)"), ("(" + bytesByte(194n) + bytesByte(160n) + "d)"), (bytesByte(239n) + bytesByte(187n) + bytesByte(191n) + "(a) (b)"), ("(a) ; c" + bytesByte(13n) + "(b)" + bytesByte(10n) + "(d)")]);
+  return xacRcMustParseLoop(["`(a ,x ,@xs) `(a `(b ,(c ,d)))", "'(a,b a`b a,@b ,,c `,d ,@e x# y#z)", "#!/usr/bin/env alien-run\n(+ 1 2)", "#!/bin/sh", "#!/bin/sh\n; comment\n(list 1 2)", "#!/bin/sh (unclosed \"quote\n(+ 3 4)", ("(a" + bytesByte(12n) + "b" + bytesByte(11n) + "c)"), ("(" + bytesByte(194n) + bytesByte(160n) + "d)"), (bytesByte(239n) + bytesByte(187n) + bytesByte(191n) + "(a) (b)"), ("(a) ; c" + bytesByte(13n) + "(b)" + bytesByte(10n) + "(d)")]);
 }
 
 /** Verify every snippet in the required-acceptance list parses cleanly under builtin parse-lisp. */
@@ -6170,7 +6192,7 @@ function xacRcMustParseLoop(items) {
   }
 }
 
-/** Assert exact parsed form counts for form-feed, CR-in-comment, and comma-in-quoted-list edge cases. */
+/** Assert exact parsed form counts for form-feed, CR-in-comment, comma-in-quoted-list, and line-0-only shebang edge cases. */
 /** @caps !try */
 function xacRcFormCountOkP() {
   const a = xaTry((() => {
@@ -6182,7 +6204,28 @@ function xacRcFormCountOkP() {
   const q = xaTry((() => {
   return parseLisp("'(a,b)");
 }));
-  return (al_eq(al_at(a, 0n), sym("ok")) && (al_eq(al_at(c, 0n), sym("ok")) && (al_eq(al_at(q, 0n), sym("ok")) && (al_bool((al_len(head(al_at(a, 1n))) === 1n)) && (al_bool((al_len(al_at(c, 1n)) === 2n)) && al_bool((al_len(head(tail(head(al_at(q, 1n))))) === 2n)))))));
+  const sb1 = xaTry((() => {
+  return parseLisp("#!/usr/bin/env alien-run\n(+ 1 2)");
+}));
+  const sb0 = xaTry((() => {
+  return parseLisp("#!/bin/sh");
+}));
+  const sbs = xaTry((() => {
+  return parseLisp(" #!/bin/sh\n(a)");
+}));
+  const sb2 = xaTry((() => {
+  return parseLisp("(a)\n#!/bin/sh");
+}));
+  const sbb = xaTry((() => {
+  return parseLisp((bytesByte(239n) + bytesByte(187n) + bytesByte(191n) + "#!/bin/sh\n(a)"));
+}));
+  const sbe1 = xaTry((() => {
+  return parseLisp(" #!/bin/sh (\n1");
+}));
+  const sbe2 = xaTry((() => {
+  return parseLisp("(a)\n#!/bin/sh (\n");
+}));
+  return (al_eq(al_at(a, 0n), sym("ok")) && (al_eq(al_at(c, 0n), sym("ok")) && (al_eq(al_at(q, 0n), sym("ok")) && (al_eq(al_at(sb1, 0n), sym("ok")) && (al_eq(al_at(sb0, 0n), sym("ok")) && (al_eq(al_at(sbs, 0n), sym("ok")) && (al_eq(al_at(sb2, 0n), sym("ok")) && (al_eq(al_at(sbb, 0n), sym("ok")) && (al_bool((!(al_eq(al_at(sbe1, 0n), sym("ok"))))) && (al_bool((!(al_eq(al_at(sbe2, 0n), sym("ok"))))) && (al_bool((al_len(head(al_at(a, 1n))) === 1n)) && (al_bool((al_len(al_at(c, 1n)) === 2n)) && (al_bool((al_len(head(tail(head(al_at(q, 1n))))) === 2n)) && (al_bool((al_len(al_at(sb1, 1n)) === 1n)) && (al_equal(head(al_at(sb1, 1n)), [sym("+"), 1n, 2n]) && (al_bool((al_at(sb0, 1n) === null)) && (al_bool((al_len(al_at(sbs, 1n)) === 2n)) && (al_bool((al_len(al_at(sb2, 1n)) === 2n)) && al_bool((al_len(al_at(sbb, 1n)) === 2n))))))))))))))))))));
 }
 
 /** Check that two parsed ASTs are structurally equal and format identically via format-program. */
@@ -6247,6 +6290,17 @@ function xacReaderSelfTest() {
   const cp = xacRcCorpusPath();
   const e2 = ((cp === null) ? null : xacRcCheck(readFile(cp)));
   const e3 = ((al_truthy(xacRcMustParseP()) && al_truthy(xacRcFormCountOkP())) ? null : "agreed reader syntax or whitespace bytes not accepted");
+  const bOk = (() => {
+  const b1 = xacConcatPairContentsLoop([cons("a.aln", "(module a (export f) (def f () 1))"), cons("b.aln", "#!/usr/bin/env alien\n(import a)\n(def main () (a/f))")], null);
+  const p1 = xaTry((() => {
+  return parseLisp(b1);
+}));
+  const b2 = xacConcatPairContentsLoop([cons("a.aln", "#!/bin/sh\n#!/not-a-shebang\n(a)")], null);
+  const p2 = xaTry((() => {
+  return parseLisp(b2);
+}));
+  return (al_eq(al_at(p1, 0n), sym("ok")) && (al_bool((al_len(al_at(p1, 1n)) === 3n)) && (al_eq(al_at(p2, 0n), sym("ok")) && al_bool((al_len(al_at(p2, 1n)) === 2n)))));
+})();
   if ((cp === null)) {
     print("[SKIP] reader-corpus: tests/reader_corpus.aln not found (run from the repo root)");
   } else {
@@ -6255,7 +6309,8 @@ function xacReaderSelfTest() {
   print((((e1 === null) ? "[PASS] " : "[FAIL] ") + "reader-snippets" + ((e1 === null) ? "" : (": " + e1))));
   print((((e3 === null) ? "[PASS] " : "[FAIL] ") + "reader-agreed-syntax" + ((e3 === null) ? "" : (": " + e3))));
   print(((al_truthy(impOk) ? "[PASS] " : "[FAIL] ") + "import-prescan sees import after |...| tokens"));
-  if (((e1 === null) && (e2 === null) && (e3 === null) && al_truthy(impOk))) {
+  print(((al_truthy(bOk) ? "[PASS] " : "[FAIL] ") + "bundle-concat strips per-file byte-0 shebangs safely"));
+  if (((e1 === null) && (e2 === null) && (e3 === null) && al_truthy(impOk) && al_truthy(bOk))) {
     return 0n;
   } else {
     return 1n;

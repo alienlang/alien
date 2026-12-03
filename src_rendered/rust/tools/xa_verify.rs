@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 546 fns, 0 structs | 24 effectful]
+// [Alien pure view (rust) | 552 fns, 0 structs | 25 effectful]
 // effects: pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -626,7 +626,7 @@ pub fn xan_impure_op_p(sym_2: Val) -> Val {
         None
     } else {
         let s = string_downcase(sym_2.to_string());
-        (if (s == "defvar") { true } else { (if (s == "setq") { true } else { (if (s == "while") { true } else { (if (s == "print") { true } else { (if (s == "print-err") { true } else { (if (s == "read-file") { true } else { (if (s == "write-file") { true } else { (if (s == "bytes-write-file") { true } else { (if (s == "bytes-patch-u32") { true } else { (if (s == "read-line") { true } else { (if (s == "mmap-file") { true } else { (if (s == "cli-args") { true } else { (if (s == "spawn") { true } else { (if (s == "pmap") { true } else { (if (s == "pmap-vec") { true } else { (if (s == "pfold") { true } else { (if (s == "future") { true } else { (if (s == "force") { true } else { (if (s == "futurep") { true } else { (if (s == "self") { true } else { (if (s == "send") { true } else { (if (s == "recv") { true } else { (if (s == "recv-timeout") { true } else { (if (s == "monitor") { true } else { (if (s == "make-pid") { true } else { (if (s == "xa-write-elf-raw") { true } else { (if (s == "xa-try") { true } else { (if (s == "error") { true } else { (if (s == "return-val") { true } else { (if (s == "catch-return") { true } else { (if (s == "apply") { true } else { (if (s == "funcall") { true } else { al_or(xan_str_starts_with_p(s, "sys-"), || al_or(xan_str_starts_with_p(s, "unix-"), || al_or(xan_str_starts_with_p(s, "node-"), || al_or(xan_str_starts_with_p(s, "xa-jit-"), || al_or(xan_str_starts_with_p(s, "f64-vec-"), || ((s == "f32-vec-dot") || (s == "f32-vec-sum"))))))) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) })
+        (if (s == "defvar") { true } else { (if (s == "setq") { true } else { (if (s == "while") { true } else { (if (s == "print") { true } else { (if (s == "print-err") { true } else { (if (s == "read-file") { true } else { (if (s == "write-file") { true } else { (if (s == "append-file") { true } else { (if (s == "bytes-write-file") { true } else { (if (s == "bytes-patch-u32") { true } else { (if (s == "read-line") { true } else { (if (s == "mmap-file") { true } else { (if (s == "cli-args") { true } else { (if (s == "spawn") { true } else { (if (s == "pmap") { true } else { (if (s == "pmap-vec") { true } else { (if (s == "pfold") { true } else { (if (s == "future") { true } else { (if (s == "force") { true } else { (if (s == "futurep") { true } else { (if (s == "self") { true } else { (if (s == "send") { true } else { (if (s == "recv") { true } else { (if (s == "recv-timeout") { true } else { (if (s == "monitor") { true } else { (if (s == "make-pid") { true } else { (if (s == "xa-write-elf-raw") { true } else { (if (s == "xa-try") { true } else { (if (s == "error") { true } else { (if (s == "return-val") { true } else { (if (s == "catch-return") { true } else { (if (s == "apply") { true } else { (if (s == "funcall") { true } else { al_or(xan_str_starts_with_p(s, "sys-"), || al_or(xan_str_starts_with_p(s, "unix-"), || al_or(xan_str_starts_with_p(s, "node-"), || al_or(xan_str_starts_with_p(s, "xa-jit-"), || al_or(xan_str_starts_with_p(s, "f64-vec-"), || ((s == "f32-vec-dot") || (s == "f32-vec-sum"))))))) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) })
     }
 }
 
@@ -1786,7 +1786,7 @@ pub fn xan_flatten_modules(forms: Val) -> Val {
 /// Built-in ->> (thread-last) macro expansion (hygienic, runs after module flattening)
 /// Reject special forms, keywords, and booleans as step heads inside ->> pipelines.
 pub fn xan_thread_bad_head_p(hn: Val) -> Val {
-    ((hn == "quote") || ((hn == "__xa_vec_lit") || ((hn == "__xan_float") || ((hn == "if") || ((hn == "cond") || ((hn == "case") || ((hn == "match") || ((hn == "recv-match") || ((hn == "let") || ((hn == "let*") || ((hn == "par-let") || ((hn == "mv-let") || ((hn == "bind") || ((hn == "lambda") || ((hn == "progn") || ((hn == "and") || ((hn == "or") || ((hn == "def") || ((hn == "defun") || ((hn == "def-") || ((hn == "defun-local") || ((hn == "struct") || ((hn == "defstruct") || ((hn == "data") || ((hn == "module") || ((hn == "import") || ((hn == "export") || ((hn == "setq") || ((hn == "defvar") || ((hn == "while") || ((hn == "with-arena") || ((hn == "catch-return") || ((hn == "return-val") || ((hn == "values") || ((hn == "future") || ((hn == "map") || ((hn == "->>") || ((hn == "requires") || ((hn == "ensures") || ((hn == "decreases") || ((hn == "law") || ((hn == "bidi-law") || ((hn == "verify-theorem") || ((hn == "nil") || (hn == "t")))))))))))))))))))))))))))))))))))))))))))))
+    ((hn == "quote") || ((hn == "__xa_vec_lit") || ((hn == "__xan_float") || ((hn == "if") || ((hn == "cond") || ((hn == "case") || ((hn == "match") || ((hn == "recv-match") || ((hn == "let") || ((hn == "let*") || ((hn == "par-let") || ((hn == "mv-let") || ((hn == "bind") || ((hn == "lambda") || ((hn == "progn") || ((hn == "and") || ((hn == "or") || ((hn == "def") || ((hn == "defun") || ((hn == "def-") || ((hn == "defun-local") || ((hn == "struct") || ((hn == "defstruct") || ((hn == "data") || ((hn == "module") || ((hn == "import") || ((hn == "export") || ((hn == "setq") || ((hn == "defvar") || ((hn == "while") || ((hn == "with-arena") || ((hn == "catch-return") || ((hn == "return-val") || ((hn == "values") || ((hn == "future") || ((hn == "map") || ((hn == "->>") || ((hn == "quasiquote") || ((hn == "unquote") || ((hn == "unquote-splicing") || ((hn == "defmacro") || ((hn == "requires") || ((hn == "ensures") || ((hn == "decreases") || ((hn == "law") || ((hn == "bidi-law") || ((hn == "verify-theorem") || ((hn == "nil") || (hn == "t")))))))))))))))))))))))))))))))))))))))))))))))))
 }
 
 /// Fast-path scan checking whether any form in the AST mentions the ->> thread-last macro.
@@ -8324,6 +8324,61 @@ pub fn xan_vc_eval_vec_lit(st: Val, n: Val) -> Val {
     cons(true, vec![vec![vid, sym("vec"), s2]])
 }
 
+pub fn xan_vc_eval_or_split_brs(brs: Val, tbr_acc: Val, fst_acc: Val) -> Val {
+    if brs.is_none() {
+        cons(true, cons(reverse(tbr_acc), reverse(fst_acc)))
+    } else {
+        let b = head(brs);
+        let vid = al_at(b, 0);
+        let k = al_at(b, 1);
+        let s1 = al_at(b, 2);
+        if (!(al_eq(k, sym("bool")))) {
+            xan_err_cat("Expected bool operand in value-position 'or', got ", k.to_string())
+        } else {
+            xan_let_ok((t_pr(xan_vc_prune_states(vec![xan_st_add_tne(s1, vid, xan_st_false_id())], None)))(f_pr(xan_vc_prune_states(vec![xan_st_add_teq(s1, vid, xan_st_false_id())], None))), {
+    let tbrs = xan_vc_sts_to_brs(t_pr, vid, sym("bool"), None);
+    xan_vc_eval_or_split_brs(tail(brs), xan_rev_append(tbrs, tbr_acc), xan_rev_append(f_pr, fst_acc))
+})
+        }
+    }
+}
+
+pub fn xan_vc_eval_or_on_sts(args: Val, env: Val, sts: Val, genv: Val, exp_k: Val, acc: Val) -> Val {
+    if sts.is_none() {
+        cons(true, reverse(acc))
+    } else {
+        xan_let_ok((r(xan_vc_eval_or(args, env, head(sts), genv, exp_k)))(), xan_vc_eval_or_on_sts(args, env, tail(sts), genv, exp_k, xan_rev_append(r, acc)))
+    }
+}
+
+pub fn xan_vc_eval_or(args: Val, env: Val, st: Val, genv: Val, exp_k: Val) -> Val {
+    if args.is_none() {
+        cons(true, vec![vec![xan_st_false_id(), sym("bool"), st]])
+    } else if tail(args).is_none() {
+        xan_vc_eval(head(args), env, st, genv, exp_k)
+    } else {
+        xan_let_ok((er(xan_vc_eval(head(args), env, st, genv, None)))(sp(xan_vc_eval_or_split_brs(er, None, None)), fbrs(xan_vc_eval_or_on_sts(tail(args), env, tail(sp), genv, exp_k, None))), cons(true, xan_append_fast(head(sp), fbrs)))
+    }
+}
+
+pub fn xan_vc_eval_and_on_sts(args: Val, env: Val, sts: Val, genv: Val, exp_k: Val, acc: Val) -> Val {
+    if sts.is_none() {
+        cons(true, reverse(acc))
+    } else {
+        xan_let_ok((r(xan_vc_eval_and(args, env, head(sts), genv, exp_k)))(), xan_vc_eval_and_on_sts(args, env, tail(sts), genv, exp_k, xan_rev_append(r, acc)))
+    }
+}
+
+pub fn xan_vc_eval_and(args: Val, env: Val, st: Val, genv: Val, exp_k: Val) -> Val {
+    if args.is_none() {
+        cons(true, vec![vec![xan_st_true_id(), sym("bool"), st]])
+    } else if tail(args).is_none() {
+        xan_vc_eval(head(args), env, st, genv, exp_k)
+    } else {
+        xan_let_ok((cr(xan_vc_eval_cond(head(args), env, st, genv)))(tbrs(xan_vc_eval_and_on_sts(tail(args), env, head(cr), genv, exp_k, None)), fbrs(xan_vc_eval_on_sts(None, env, tail(cr), genv, exp_k, None))), cons(true, xan_append_fast(tbrs, fbrs)))
+    }
+}
+
 /// Main Symbolic Expression Evaluator -> (cons t (list (vec val-id kind st))) | (cons nil err)
 pub fn xan_vc_eval(expr: Val, env: Val, st: Val, genv: Val, exp_k: Val) -> Val {
     if numberp(expr) {
@@ -8380,17 +8435,11 @@ pub fn xan_vc_eval(expr: Val, env: Val, st: Val, genv: Val, exp_k: Val) -> Val {
             }
         } else if al_eq(hd, sym("__xa_vec_lit")) {
             xan_vc_eval_vec_lit(st, alen)
-        } else if (al_eq(hd, sym("and")) && (alen == 0)) {
-            cons(true, vec![vec![xan_st_true_id(), sym("bool"), st]])
-        } else if (al_eq(hd, sym("or")) && (alen == 0)) {
-            cons(true, vec![vec![xan_st_false_id(), sym("bool"), st]])
-        } else if ((al_eq(hd, sym("and")) || al_eq(hd, sym("or"))) && (alen == 1)) {
-            xan_vc_eval(head(args), env, st, genv, exp_k)
         } else if al_eq(hd, sym("and")) {
-            xan_vc_eval(vec![sym("if"), head(args), cons(sym("and"), tail(args)), None], env, st, genv, exp_k)
+            xan_vc_eval_and(args, env, st, genv, exp_k)
         } else if al_eq(hd, sym("or")) {
-            xan_vc_eval(vec![sym("let"), vec![vec![sym("__xan_or"), head(args)]], vec![sym("if"), sym("__xan_or"), sym("__xan_or"), cons(sym("or"), tail(args))]], env, st, genv, exp_k)
-        } else if (al_eq(hd, sym("<")) || al_eq(hd, sym("<=")) || al_eq(hd, sym(">")) || al_eq(hd, sym(">=")) || al_eq(hd, sym("=")) || al_eq(hd, sym("fx<")) || al_eq(hd, sym("fx<=")) || al_eq(hd, sym("fx>")) || al_eq(hd, sym("fx>=")) || al_eq(hd, sym("fx=")) || al_eq(hd, sym("equal")) || al_eq(hd, sym("eq")) || al_eq(hd, sym("not")) || al_eq(hd, sym("and")) || al_eq(hd, sym("or")) || al_eq(hd, sym("null")) || al_eq(hd, sym("pairp"))) {
+            xan_vc_eval_or(args, env, st, genv, exp_k)
+        } else if (al_eq(hd, sym("<")) || al_eq(hd, sym("<=")) || al_eq(hd, sym(">")) || al_eq(hd, sym(">=")) || al_eq(hd, sym("=")) || al_eq(hd, sym("fx<")) || al_eq(hd, sym("fx<=")) || al_eq(hd, sym("fx>")) || al_eq(hd, sym("fx>=")) || al_eq(hd, sym("fx=")) || al_eq(hd, sym("equal")) || al_eq(hd, sym("eq")) || al_eq(hd, sym("not")) || al_eq(hd, sym("null")) || al_eq(hd, sym("pairp"))) {
             xan_let_ok((cr(xan_vc_eval_cond(expr, env, st, genv)))(), {
     let tbrs = xan_vc_sts_to_brs(head(cr), xan_st_true_id(), sym("bool"), None);
     let fbrs = xan_vc_sts_to_brs(tail(cr), xan_st_false_id(), sym("bool"), None);
@@ -10153,6 +10202,16 @@ pub fn xan_st_all_rejected_not(srcs: Val, idx: Val) -> Val {
     }
 }
 
+// !caps: (!io !try)
+pub fn xan_st_r5_or_hygiene() -> Val {
+    let ok_src = concat("(def hygiene-or-false ((__xan_or bool)) -> i64\n", "  (requires (not __xan_or))\n", "  (ensures (= result 0))\n", "  (let ((r (or nil __xan_or))) (if r 1 0)))\n", "(def hygiene-or-true ((__xan_or bool)) -> i64\n", "  (requires __xan_or)\n", "  (ensures (= result 1))\n", "  (let ((r (or nil __xan_or))) (if r 1 0)))\n", "(def hygiene-or-3 ((__xan_or bool) (b bool)) -> i64\n", "  (requires __xan_or)\n", "  (ensures (= result 1))\n", "  (let ((r (or nil b __xan_or))) (if r 1 0)))\n");
+    let ok_r = xan_verify_source(ok_src);
+    let bad_srcs = vec!["(def capture-or ((__xan_or bool)) -> i64 (ensures (= result 0)) (let ((r (or nil __xan_or))) (if r 1 0)))", "(def oob-via-or ((__xan_or bool)) -> i64 (let ((v (i64-vec-make 1 42)) (r (or nil __xan_or))) (if r (i64-vec-ref v 99) 0)))", "(def capture-or-nested ((__xan_or bool)) -> i64 (ensures (= result 0)) (let ((r (or nil (or nil __xan_or)))) (if r 1 0)))", "(def bad-thread-dm ((x i64)) -> i64 (->> x (defmacro a)))"];
+    let bad_r = xan_st_all_rejected(bad_srcs, 0);
+    let ok = (if al_truthy(head(ok_r)) { head(bad_r) } else { None });
+    xan_st_report("r5-or-hygiene-fail-closed", ok, (if al_truthy(ok) { "R5-4 hygienic value-position or: capture-or & oob-via-or fail closed, valid __xan_or specs pass" } else { (if head(ok_r).is_none() { concat("valid hygiene-or failed: ", tail(ok_r)) } else { tail(bad_r) }) }))
+}
+
 /// Execute all 9 built-in self-test suites (kernel forgeries, contracts, ADTs, modules, gaps, hardening, equiv, reader, CG).
 // !caps: (!io !try)
 pub fn xan_run_self_test() -> Val {
@@ -10166,7 +10225,8 @@ pub fn xan_run_self_test() -> Val {
     let p7 = xan_st_opt_equiv();
     let p8 = xan_st_reader();
     let p9 = xan_st_call_graph();
-    let ok = (if al_truthy(p1) { (if al_truthy(p2) { (if al_truthy(p3) { (if al_truthy(p4) { (if al_truthy(p5) { (if al_truthy(p6) { (if al_truthy(p7) { (if al_truthy(p8) { p9 } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None });
+    let p10 = xan_st_r5_or_hygiene();
+    let ok = (if al_truthy(p1) { (if al_truthy(p2) { (if al_truthy(p3) { (if al_truthy(p4) { (if al_truthy(p5) { (if al_truthy(p6) { (if al_truthy(p7) { (if al_truthy(p8) { (if al_truthy(p9) { p10 } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None });
     let ms = xan_format_ms((sys_time_ns() - t0));
     print(concat((if al_truthy(ok) { "SELF-TEST ALL PASSED in " } else { "SELF-TEST FAILED in " }), ms, " ms"));
     if al_truthy(ok) {

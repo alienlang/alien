@@ -1,20 +1,23 @@
-// [Alien pure view (js) | 466 fns, 0 structs | 116 effectful]
+// [Alien pure view (js) | 475 fns, 0 structs | 123 effectful]
 // effects: sys-exec=21, spawn=5, pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
-const al_eq = (a, b) => a === b; // eq: identity (numbers by value; string identity is not observable here)
-function al_equal(a, b) { // equal: structural
+const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
+function al_equal(a, b) { // equal: structural; returns true or null
   if (a === b) return true;
-  if (a instanceof Map && b instanceof Map) return a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)));
+  if (Array.isArray(a) !== Array.isArray(b)) return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
   if (a && b && typeof a === "object" && typeof b === "object") {
+    if (a.constructor !== b.constructor) return null;
     const ka = Object.keys(a), kb = Object.keys(b);
-    return ka.length === kb.length && ka.every((k) => al_equal(a[k], b[k]));
+    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
   }
-  return false;
+  return null;
 }
 function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out = [];
@@ -340,9 +343,9 @@ function xalStrLt(a, b) {
   const lim = ((la < lb) ? la : lb);
   const c = xalStrCmpLoop(a, b, 0n, lim);
   if ((c === 0n)) {
-    return (la < lb);
+    return al_bool((la < lb));
   } else {
-    return (c < 0n);
+    return al_bool((c < 0n));
   }
 }
 
@@ -644,7 +647,7 @@ function xalStripExt(name) {
 
 /** Check whether a byte is safe for sanitized cache filenames (alphanumeric, '_', '-', '.'). */
 function xalIsStemOk(c) {
-  return (((c >= 48n) && (c <= 57n)) || (((c >= 65n) && (c <= 90n)) || (((c >= 97n) && (c <= 122n)) || ((c === 95n) || ((c === 45n) || (c === 46n))))));
+  return ((al_bool((c >= 48n)) && al_bool((c <= 57n))) || ((al_bool((c >= 65n)) && al_bool((c <= 90n))) || ((al_bool((c >= 97n)) && al_bool((c <= 122n))) || (al_bool((c === 95n)) || (al_bool((c === 45n)) || al_bool((c === 46n)))))));
 }
 
 /** Collapse runs of unsafe path characters into single underscores to form a safe cache stem. */
@@ -788,7 +791,7 @@ function xalReadAuthenticNotry(key, path) {
 /** Return true if a cached file exists and passes HMAC-SHA256 authentication under key. */
 /** @caps (!fs-ro !try) */
 function xalAuthenticP(key, path) {
-  return (!(xalReadAuthentic(key, path) === null));
+  return al_bool((!(xalReadAuthentic(key, path) === null)));
 }
 
 /** Keep the authenticated object bytes for decoding after the entire plan has passed validation. */
@@ -1205,7 +1208,7 @@ function xalParseU60Slice(s, start, end) {
 /** Detect whether obj-id uses the per-unit local symbol prefix ('o..._') separating private symbols from globals. */
 function xalObjHasLocalPfx(objId) {
   const n = al_len(objId);
-  return ((n >= 3n) && ((!(al_equal(objId, "_runtime"))) && ((al_at(objId, 0n) === 111n) && (al_at(objId, al_wrap((n - 1n))) === 95n))));
+  return (al_bool((n >= 3n)) && (al_bool((!(al_equal(objId, "_runtime")))) && (al_bool((al_at(objId, 0n) === 111n)) && al_bool((al_at(objId, al_wrap((n - 1n))) === 95n)))));
 }
 
 /** Check whether a symbol name ends with '_body' (used to identify internal tail-entry labels). */
@@ -1234,7 +1237,7 @@ function xalIsPrivateSym(sym_2, objId, hasPfx) {
 
 /** Identify unit-private .text labels (xbody:* and unexported xfn:*_body tail entries). */
 function xalIsPrivateTextSym(sym_2, bodyClosures) {
-  return al_or(stringEqAt(sym_2, 0n, "xbody:"), () => (al_truthy(stringEqAt(sym_2, 0n, "xfn:")) ? (al_truthy(xalBodySuffixP(sym_2)) ? (!(bodyClosures.has(("xclo:" + xalSliceOpt(sym_2, 4n, al_len(sym_2)))))) : null) : null));
+  return al_or(stringEqAt(sym_2, 0n, "xbody:"), () => (al_truthy(stringEqAt(sym_2, 0n, "xfn:")) ? (al_truthy(xalBodySuffixP(sym_2)) ? al_bool((!(bodyClosures.has(("xclo:" + xalSliceOpt(sym_2, 4n, al_len(sym_2))))))) : null) : null));
 }
 
 /** Split defs into (global-defs-bin, updated-loc-map) where loc-map[sym] = 0x80000000 | (sec<<29) | off */
@@ -1548,7 +1551,7 @@ function xalDecodeXao2(raw) {
     } else if ((!(p19 === n))) {
       throw new Error("Corrupted XAO6 payload length mismatch");
     } else {
-      return [[xalSliceOpt(raw, p0, p1), (((flags & 2n) === 0n) ? null : xalSliceOpt(raw, p1, p2)), (!((flags & 1n) === 0n)), xalSliceOpt(raw, p2, p3), xalSliceOpt(raw, p3, p4), xalSliceOpt(raw, p4, p5), xalSliceOpt(raw, p5, p6), xalSliceOpt(raw, p6, p7), xalSliceOpt(raw, p7, p8), xalSliceOpt(raw, p8, p9), xalSliceOpt(raw, p9, p10), xalSliceOpt(raw, p10, p11), xalSliceOpt(raw, p11, p12), xalSliceOpt(raw, p12, p13), xalSliceOpt(raw, p13, p14), xalSliceOpt(raw, p14, p15), xalSliceOpt(raw, p15, p16), xalSliceOpt(raw, p16, p17), xalSliceOpt(raw, p17, p18), xalSliceOpt(raw, p18, p19), (!((flags & 4n) === 0n)), (!((flags & 8n) === 0n)), (!((flags & 16n) === 0n))], null];
+      return [[xalSliceOpt(raw, p0, p1), (((flags & 2n) === 0n) ? null : xalSliceOpt(raw, p1, p2)), al_bool((!((flags & 1n) === 0n))), xalSliceOpt(raw, p2, p3), xalSliceOpt(raw, p3, p4), xalSliceOpt(raw, p4, p5), xalSliceOpt(raw, p5, p6), xalSliceOpt(raw, p6, p7), xalSliceOpt(raw, p7, p8), xalSliceOpt(raw, p8, p9), xalSliceOpt(raw, p9, p10), xalSliceOpt(raw, p10, p11), xalSliceOpt(raw, p11, p12), xalSliceOpt(raw, p12, p13), xalSliceOpt(raw, p13, p14), xalSliceOpt(raw, p14, p15), xalSliceOpt(raw, p15, p16), xalSliceOpt(raw, p16, p17), xalSliceOpt(raw, p17, p18), xalSliceOpt(raw, p18, p19), al_bool((!((flags & 4n) === 0n))), al_bool((!((flags & 8n) === 0n))), al_bool((!((flags & 16n) === 0n)))], null];
     }
   }
 }
@@ -1821,7 +1824,7 @@ function xalSerializeXao1(obj) {
  * Check whether a byte is horizontal/CR line whitespace inside an XAO1 line (space, tab, CR).
  */
 function xalIsLineWs(c) {
-  return ((c === 32n) || ((c === 9n) || (c === 13n)));
+  return (al_bool((c === 32n)) || (al_bool((c === 9n)) || al_bool((c === 13n))));
 }
 
 /** Advance past leading horizontal whitespace within an XAO1 line slice. */
@@ -1989,7 +1992,7 @@ function xalParseFlagArg(s, p0, end) {
     } else {
       const [v, ok] = xalParseIntSlice(s, a0, a1);
       if ((al_truthy(ok) && ((v === 0n) || (v === 1n)))) {
-        return [(v === 1n), true];
+        return [al_bool((v === 1n)), true];
       } else {
         return [null, null];
       }
@@ -2089,7 +2092,7 @@ function xalXao1Finish(st, sawEnd) {
 
 /** Check that a parsed XAO1 *_LEN value succeeded and lies within [0, 256 MiB]. */
 function xalXao1SecLenOk(v, ok) {
-  return (al_truthy(ok) ? ((v >= 0n) && (v <= 268435456n)) : null);
+  return (al_truthy(ok) ? (al_bool((v >= 0n)) && al_bool((v <= 268435456n))) : null);
 }
 
 /** Parse and alignment-check an AArch64 relocation line, packing (kind<<29 | off) into parse state. */
@@ -2356,12 +2359,12 @@ function xalParseXao1(text) {
 
 /** Check whether a byte is Lisp whitespace recognized by the signature scanner. */
 function xalIsLispWs(c) {
-  return ((c === 32n) || ((c === 10n) || ((c === 9n) || ((c === 13n) || ((c === 12n) || ((c === 11n) || ((c >= 28n) && (c <= 31n))))))));
+  return (al_bool((c === 32n)) || (al_bool((c === 10n)) || (al_bool((c === 9n)) || (al_bool((c === 13n)) || (al_bool((c === 12n)) || (al_bool((c === 11n)) || (al_bool((c >= 28n)) && al_bool((c <= 31n)))))))));
 }
 
 /** Check whether a byte delimits a Lisp atom token in the signature scanner. */
 function xalIsLispDelim(c) {
-  return al_or(xalIsLispWs(c), () => ((c === 40n) || ((c === 41n) || ((c === 34n) || ((c === 39n) || ((c === 59n) || ((c === 44n) || (c === 96n))))))));
+  return al_or(xalIsLispWs(c), () => (al_bool((c === 40n)) || (al_bool((c === 41n)) || (al_bool((c === 34n)) || (al_bool((c === 39n)) || (al_bool((c === 59n)) || (al_bool((c === 44n)) || al_bool((c === 96n)))))))));
 }
 
 /** Skip a double-quoted Lisp string literal while respecting backslash escapes. */
@@ -2424,7 +2427,7 @@ function xalScanLispAtom(s, i, n, hasUp) {
     if (al_truthy(xalIsLispDelim(c))) {
       return [i, hasUp];
     } else {
-      return xalScanLispAtom(s, al_wrap((i + 1n)), n, (al_truthy(hasUp) ? hasUp : ((c >= 65n) && (c <= 90n))));
+      return xalScanLispAtom(s, al_wrap((i + 1n)), n, (al_truthy(hasUp) ? hasUp : (al_bool((c >= 65n)) && al_bool((c <= 90n)))));
     }
   }
 }
@@ -2503,7 +2506,7 @@ function xalFinalizeModDefsLoop(curMod, mexp, mdefs, defuns, ldefuns, topOrd, un
     const umask = al_at(ent, 3n);
     const cmask = al_at(ent, 4n);
     const mangled = (curMod + "/" + raw);
-    const isExp = (mexp.has(raw) || (mexp.has("*") || mexp.has(":all")));
+    const isExp = (al_bool(mexp.has(raw)) || (al_bool(mexp.has("*")) || al_bool(mexp.has(":all"))));
     if (((kind === 1n) && al_truthy(isExp))) {
       return xalFinalizeModDefsLoop(curMod, mexp, tail(mdefs), mapPut(defuns, mangled, ar), ldefuns, cons(cons(mangled, ar), topOrd), xalPutNonzeroMask(uniqs, mangled, umask), xalPutNonzeroMask(caps, mangled, cmask));
     } else {
@@ -2592,14 +2595,14 @@ function xalFinishScanDecls(u2, c2, mst) {
 
 /** Check whether the signature scanner state is currently inspecting a defun's return-type or capability header. */
 function xalScanInHdrP(hst) {
-  return ((hst === 9n) || ((hst === 10n) || ((hst === 12n) || ((hst === 13n) || (hst === 14n)))));
+  return (al_bool((hst === 9n)) || (al_bool((hst === 10n)) || (al_bool((hst === 12n)) || (al_bool((hst === 13n)) || al_bool((hst === 14n))))));
 }
 
 /** Single-pass tail-recursive Lisp scanner collecting defun arities, module exports, imports, refs, decl hashes, and !unique/cap masks. */
 /** @param {ReadonlyMap<unknown, unknown>} refs @caps !try @unique refs: !map */
 function xalScanLoop(s, i, n, depth, tq, hst, hkind, hname, pc, defuns, ldefuns, topOrd, refs, mst) {
   const curMod = al_at(mst, 0n);
-  const inMod = (!(al_len(curMod) === 0n));
+  const inMod = al_bool((!(al_len(curMod) === 0n)));
   const bdepth = (al_truthy(inMod) ? 1n : 0n);
   if ((i >= n)) {
     if (al_truthy(inMod)) {
@@ -2635,26 +2638,29 @@ function xalScanLoop(s, i, n, depth, tq, hst, hkind, hname, pc, defuns, ldefuns,
         const nmst = (((hst === 4n) && (depth === al_wrap((bdepth + 3n)))) ? (() => {
   const ptok = al_at(nmst0, 8n);
   const k = al_wrap((pc - 1n));
-  const isBang = ((ptok === 1n) && ((al_wrap((ni - i)) >= 4n) && ((al_at(s, al_wrap((i + 1n))) === 33n) && ((k >= 0n) && (k < 60n)))));
+  const isBang = (al_bool((ptok === 1n)) && (al_bool((al_wrap((ni - i)) >= 4n)) && (al_bool((al_at(s, al_wrap((i + 1n))) === 33n)) && (al_bool((k >= 0n)) && al_bool((k < 60n))))));
   const um0 = al_at(nmst0, 7n);
-  const um1 = ((al_truthy(isBang) && ((um0 & al_wrap((1n << k))) === 0n)) ? (um0 | al_wrap((1n << k))) : um0);
+  const um1 = ((al_truthy(isBang) && ((um0 & al_wrap((1n << (k & 63n)))) === 0n)) ? (um0 | al_wrap((1n << (k & 63n)))) : um0);
   return mapPut(mapPut(nmst0, 7n, um1), 8n, al_wrap((ptok + 1n)));
 })() : nmst0);
         const nhst = (((hst === 4n) || (hst === 7n) || (hst === 8n) || (hst === 11n)) ? hst : 0n);
         return xalScanLoop(s, ni, n, depth, null, nhst, hkind, hname, pc, defuns, ldefuns, topOrd, refs, nmst);
       }
     } else if (((c === 39n) || (c === 96n) || (c === 44n))) {
-      const ni = (((c === 44n) && (al_wrap((i + 1n)) < n) && (al_at(s, al_wrap((i + 1n))) === 64n)) ? al_wrap((i + 2n)) : al_wrap((i + 1n)));
+      const isSpl = (al_bool((c === 44n)) && (al_bool((al_wrap((i + 1n)) < n)) && al_bool((al_at(s, al_wrap((i + 1n))) === 64n))));
+      const ni = (al_truthy(isSpl) ? al_wrap((i + 2n)) : al_wrap((i + 1n)));
+      const nrefs = (al_truthy(isSpl) ? mapPut(refs, "xa-std-proper-list-p", true) : refs); // !unique
+      const mstS = (al_truthy(isSpl) ? (al_truthy(inMod) ? mapPut(mst, 13n, mapPut(al_at(mst, 13n), "xa-std-proper-list-p", true)) : mapPut(mst, 12n, mapPut(al_at(mst, 12n), "xa-std-proper-list-p", true))) : mst);
       if ((depth === bdepth)) {
-        return xalScanLoop(s, ni, n, depth, ((c === 39n) || (c === 96n)), 0n, 0n, "", 0n, defuns, ldefuns, topOrd, refs, mst);
+        return xalScanLoop(s, ni, n, depth, (al_bool((c === 39n)) || al_bool((c === 96n))), 0n, 0n, "", 0n, defuns, ldefuns, topOrd, nrefs, mstS);
       } else if (al_truthy(xalScanInHdrP(hst))) {
-        const [d2, ld2, to2, nmst] = xalRecFormDef(hkind, hname, pc, al_at(mst, 7n), ((hst === 14n) ? al_at(mst, 10n) : 0n), mst, defuns, ldefuns, topOrd);
-        return xalScanLoop(s, ni, n, depth, null, 0n, 0n, "", 0n, d2, ld2, to2, refs, nmst);
+        const [d2, ld2, to2, nmst] = xalRecFormDef(hkind, hname, pc, al_at(mstS, 7n), ((hst === 14n) ? al_at(mstS, 10n) : 0n), mstS, defuns, ldefuns, topOrd);
+        return xalScanLoop(s, ni, n, depth, null, 0n, 0n, "", 0n, d2, ld2, to2, nrefs, nmst);
       } else {
-        const nmst0 = (((hst === 8n) || (hst === 7n)) ? xalPushDeclTok(mst, al_sub(s, i, ni)) : mst);
+        const nmst0 = (((hst === 8n) || (hst === 7n)) ? xalPushDeclTok(mstS, al_sub(s, i, ni)) : mstS);
         const nmst = (((hst === 4n) && (depth === al_wrap((bdepth + 3n)))) ? mapPut(nmst0, 8n, al_wrap((al_at(nmst0, 8n) + 1n))) : nmst0);
         const nhst = (((hst === 4n) || (hst === 7n) || (hst === 8n) || (hst === 11n)) ? hst : 0n);
-        return xalScanLoop(s, ni, n, depth, null, nhst, hkind, hname, pc, defuns, ldefuns, topOrd, refs, nmst);
+        return xalScanLoop(s, ni, n, depth, null, nhst, hkind, hname, pc, defuns, ldefuns, topOrd, nrefs, nmst);
       }
     } else if ((c === 40n)) {
       if ((depth === bdepth)) {
@@ -2699,20 +2705,23 @@ function xalScanLoop(s, i, n, depth, tq, hst, hkind, hname, pc, defuns, ldefuns,
         return xalScanLoop(s, al_wrap((i + 1n)), n, al_wrap((depth - 1n)), null, 0n, 0n, "", 0n, d2, ld2, to2, refs, nmst);
       } else {
         const nd = al_wrap((depth - 1n));
-        const inDecl = ((hst === 6n) || ((hst === 7n) || (hst === 8n)));
+        const inDecl = (al_bool((hst === 6n)) || (al_bool((hst === 7n)) || al_bool((hst === 8n))));
         const nmst = (al_truthy(inDecl) ? xalPushDeclTok(mst, ")") : mst);
         const nhst = (((hst === 4n) && (nd >= al_wrap((bdepth + 2n)))) ? 4n : ((hst === 11n) ? ((nd >= al_wrap((bdepth + 2n))) ? 11n : 12n) : (((hst === 7n) && (nd >= al_wrap((bdepth + 1n)))) ? 7n : (((hst === 8n) && (nd >= al_wrap((bdepth + 1n)))) ? 8n : 0n))));
         return xalScanLoop(s, al_wrap((i + 1n)), n, nd, null, nhst, hkind, hname, pc, defuns, ldefuns, topOrd, refs, nmst);
       }
     } else {
-      const [e, hasUp] = ((c === 124n) ? [xalSkipBarSym(s, al_wrap((i + 1n)), n), null] : xalScanLispAtom(s, al_wrap((i + 1n)), n, ((c >= 65n) && (c <= 90n))));
-      const isDot = ((al_wrap((e - i)) === 1n) && (c === 46n));
+      const [e, hasUp] = ((c === 124n) ? [xalSkipBarSym(s, al_wrap((i + 1n)), n), null] : xalScanLispAtom(s, al_wrap((i + 1n)), n, (al_bool((c >= 65n)) && al_bool((c <= 90n)))));
+      const isDot = (al_bool((al_wrap((e - i)) === 1n)) && al_bool((c === 46n)));
       const isInt = ((!al_truthy(isDot)) ? (((c === 45n) || ((c >= 48n) && (c <= 57n))) ? xalIsIntSlice(s, i, e) : null) : null);
-      const isSym = ((!al_truthy(isDot)) && (!al_truthy(isInt)));
+      const isSym = (al_bool((!al_truthy(isDot))) && al_bool((!al_truthy(isInt))));
       const rawTok = ((al_truthy(isSym) || (!(hst === 0n))) ? ((c === 124n) ? xalBarName(al_sub(s, i, e)) : al_sub(s, i, e)) : "");
       const tok = (al_truthy(hasUp) ? stringDowncase(rawTok) : rawTok);
-      const nrefs = (al_truthy(isSym) ? mapPut(refs, tok, true) : refs); // !unique
-      const mstTr = (al_truthy(isSym) ? (al_truthy(inMod) ? mapPut(mst, 13n, mapPut(al_at(mst, 13n), tok, true)) : mapPut(mst, 12n, mapPut(al_at(mst, 12n), tok, true))) : mst);
+      const isUspl = (al_truthy(isSym) ? al_equal(tok, "unquote-splicing") : null);
+      const nrefs0 = (al_truthy(isSym) ? mapPut(refs, tok, true) : refs); // !unique
+      const nrefs = (al_truthy(isUspl) ? mapPut(nrefs0, "xa-std-proper-list-p", true) : nrefs0); // !unique
+      const mstTr0 = (al_truthy(isSym) ? (al_truthy(inMod) ? mapPut(mst, 13n, mapPut(al_at(mst, 13n), tok, true)) : mapPut(mst, 12n, mapPut(al_at(mst, 12n), tok, true))) : mst);
+      const mstTr = (al_truthy(isUspl) ? (al_truthy(inMod) ? mapPut(mstTr0, 13n, mapPut(al_at(mstTr0, 13n), "xa-std-proper-list-p", true)) : mapPut(mstTr0, 12n, mapPut(al_at(mstTr0, 12n), "xa-std-proper-list-p", true))) : mstTr0);
       if ((depth === bdepth)) {
         return xalScanLoop(s, e, n, depth, null, 0n, 0n, "", 0n, defuns, ldefuns, topOrd, nrefs, mstTr);
       } else if ((hst === 1n)) {
@@ -2751,14 +2760,14 @@ function xalScanLoop(s, i, n, depth, tq, hst, hkind, hname, pc, defuns, ldefuns,
           const nmst = ((depth === al_wrap((bdepth + 3n))) ? (() => {
   const ptok = al_at(mstTr, 8n);
   const k = al_wrap((pc - 1n));
-  const isBang = ((ptok === 1n) ? (al_truthy(isSym) ? ((al_len(tok) >= 2n) && ((al_at(tok, 0n) === 33n) && ((k >= 0n) && (k < 60n)))) : null) : null);
+  const isBang = ((ptok === 1n) ? (al_truthy(isSym) ? (al_bool((al_len(tok) >= 2n)) && (al_bool((al_at(tok, 0n) === 33n)) && (al_bool((k >= 0n)) && al_bool((k < 60n))))) : null) : null);
   const um0 = al_at(mstTr, 7n);
-  const um1 = ((al_truthy(isBang) && ((um0 & al_wrap((1n << k))) === 0n)) ? (um0 | al_wrap((1n << k))) : um0);
+  const um1 = ((al_truthy(isBang) && ((um0 & al_wrap((1n << (k & 63n)))) === 0n)) ? (um0 | al_wrap((1n << (k & 63n)))) : um0);
   return mapPut(mapPut(mstTr, 7n, um1), 8n, al_wrap((ptok + 1n)));
 })() : (((depth === al_wrap((bdepth + 4n))) && al_truthy(isSym) && al_equal(tok, "!unique") && (al_at(mstTr, 8n) === 2n)) ? (() => {
   const k = al_wrap((pc - 1n));
   const um0 = al_at(mstTr, 7n);
-  const um1 = (((k >= 0n) && (k < 60n) && ((um0 & al_wrap((1n << k))) === 0n)) ? (um0 | al_wrap((1n << k))) : um0);
+  const um1 = (((k >= 0n) && (k < 60n) && ((um0 & al_wrap((1n << (k & 63n)))) === 0n)) ? (um0 | al_wrap((1n << (k & 63n)))) : um0);
   return mapPut(mstTr, 7n, um1);
 })() : mstTr));
           return xalScanLoop(s, e, n, depth, null, 4n, hkind, hname, pc, defuns, ldefuns, topOrd, nrefs, nmst);
@@ -2814,10 +2823,25 @@ function xalScanLoop(s, i, n, depth, tq, hst, hkind, hname, pc, defuns, ldefuns,
   }
 }
 
+/** Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent). */
+function xalSkipShebang(s, n) {
+  if (((n >= 2n) && (al_at(s, 0n) === 35n) && (al_at(s, 1n) === 33n))) {
+    const nl = bytesFindByte(s, 2n, 10n);
+    if ((nl < 0n)) {
+      return n;
+    } else {
+      return al_wrap((nl + 1n));
+    }
+  } else {
+    return 0n;
+  }
+}
+
 /** Run the single-pass signature scanner over a source string to produce module/signature metadata. */
 /** @caps !try */
 function xalScanSigs(src) {
-  return xalScanLoop(src, 0n, al_len(src), 0n, null, 0n, 0n, "", 0n, new Map(), new Map(), null, new Map(), ["", new Map(), null, new Map(), new Map(), new Map(), null, 0n, 0n, new Map(), 0n, new Map(), new Map(), new Map()]);
+  const n = al_len(src);
+  return xalScanLoop(src, xalSkipShebang(src, n), n, 0n, null, 0n, 0n, "", 0n, new Map(), new Map(), null, new Map(), ["", new Map(), null, new Map(), new Map(), new Map(), null, 0n, 0n, new Map(), 0n, new Map(), new Map(), new Map()]);
 }
 
 /** Pack ordered (name . arity) public definitions into binary [u32 slen, name, u32 arity] records. */
@@ -2892,7 +2916,7 @@ function xalScanSummary(src, sz, mt, hash16) {
     const dbin = al_at(sig, 7n);
     const ubin = xalPackU64Map(al_at(sig, 8n));
     const cbinCaps = xalPackU64Map(al_at(sig, 9n));
-    const hasStd = (defuns.has("xa-std-parse-lisp") || ldefuns.has("xa-std-parse-lisp"));
+    const hasStd = (al_bool(defuns.has("xa-std-parse-lisp")) || al_bool(ldefuns.has("xa-std-parse-lisp")));
     const tbin = xalPackTopOrdLoop(topOrd, null);
     const cbin = xalPackExtCandsLoop(xalSortStrList(mapKeys(refs)), defuns, ldefuns, modRaw, al_at(sig, 10n), null);
     const ibin = xalPackImportsLoop(xalSortStrList(mapKeys(imports)), selfMods, null);
@@ -2963,7 +2987,7 @@ function xalDecSigEntries(buf, pos, n, rem, cmap) {
     const sz = xalReadU64At(buf, p1);
     const mt = xalReadU64At(buf, al_wrap((p1 + 8n)));
     const h16 = xalReadSliceAt(buf, al_wrap((p1 + 16n)), 64n, "XSG7 hash16");
-    const hstd = (!(xalReadU32At(buf, al_wrap((p1 + 80n))) === 0n));
+    const hstd = al_bool((!(xalReadU32At(buf, al_wrap((p1 + 80n))) === 0n)));
     const tl = xalReadU32At(buf, al_wrap((p1 + 84n)));
     const t0 = al_wrap((p1 + 88n));
     const tbin = xalReadSliceAt(buf, t0, tl, "XSG7 top-ord");
@@ -3014,14 +3038,14 @@ function xalLoadSigCache(key, cachePath) {
 
 /**
  * Format externs alist
- * Format extern signature alist entries (arity plus optional uniqueness and capability masks) as S-expression strings.
+ * Format extern signature alist entries (arity plus optional uniqueness and capability masks) as safely quoted S-expression strings.
  */
 function xalFmtExternItems(xs, acc) {
   if ((xs === null)) {
     return reverse(acc);
   } else {
     const e = head(xs);
-    const nm = head(e);
+    const nm = formatSexp(head(e));
     const v = tail(e);
     const item = (pairp(v) ? (() => {
   const ar = head(v);
@@ -3222,7 +3246,7 @@ function xalDetectArchLoop(objs, seenX64, seenA64) {
   } else {
     const obj = head(objs);
     const a64 = ((al_len(obj) > 22n) ? al_at(obj, 22n) : null);
-    const nx64 = (al_truthy(seenX64) ? seenX64 : (!al_truthy(a64)));
+    const nx64 = (al_truthy(seenX64) ? seenX64 : al_bool((!al_truthy(a64))));
     const na64 = (al_truthy(seenA64) ? seenA64 : a64);
     if ((al_truthy(nx64) && al_truthy(na64))) {
       return [null, "Cannot link mixed x86-64 and aarch64 objects"];
@@ -3923,7 +3947,7 @@ function xalPatchTextA64Loop(tbytes, tlim, textVa, relBin, pos, rend, baseVas, v
           const thresh = al_at(a64Cfg, 1n);
           const rawD = al_wrap((tva - pc));
           const absD = ((rawD < 0n) ? al_wrap((0n - rawD)) : rawD);
-          const useV = (absD >= thresh);
+          const useV = al_bool((absD >= thresh));
           const effTva = (al_truthy(useV) ? (al_truthy(veneerMap) ? veneerMap.get(tva) : null) : tva);
           if ((effTva === null)) {
             return [null, ("Object " + objId + ": missing AArch64 veneer for target")];
@@ -4253,7 +4277,7 @@ function xalEmitInitCallsA64(initSyms, curOff, symVa, veneerMap, veneerThresh, c
     const pc = al_wrap((4194304n + curOff));
     const rawD = al_wrap((tva - pc));
     const absD = ((rawD < 0n) ? al_wrap((0n - rawD)) : rawD);
-    const useV = (absD >= veneerThresh);
+    const useV = al_bool((absD >= veneerThresh));
     const effTva = (al_truthy(useV) ? (al_truthy(veneerMap) ? veneerMap.get(tva) : null) : tva);
     if ((effTva === null)) {
       return [0n, null, ("xa_init_program AArch64 veneer missing for " + isym)];
@@ -4366,27 +4390,49 @@ function xalCollectAllUexp(iobjs, mp) {
   }
 }
 
-/** Strip the trailing '$u' uniqueness specialization suffix from a mangled symbol name. */
-function xalStripUniqSuffix(s) {
+/** Return the base name without a trailing '$u' unchecked-entry suffix, or nil if absent. */
+function xalOptStripU(s) {
   const n = al_len(s);
   if (((n >= 3n) && al_truthy(stringEqAt(s, al_wrap((n - 2n)), "$u")))) {
     return al_sub(s, 0n, al_wrap((n - 2n)));
   } else {
-    return s;
+    return null;
   }
 }
 
-/** Classify a relocation symbol as ('fn . name) or ('clo . name) for cross-unit !unique and capability verification. */
+/** Classify a relocation symbol as #(kind raw stripped-or-nil); closures never strip '$u' so '*$u' names cannot evade checks. */
 function xalParseRelSym(sym_2) {
   const n = al_len(sym_2);
   if (((n >= 5n) && al_truthy(stringEqAt(sym_2, 0n, "xfn:")))) {
-    return cons(sym("fn"), stringDowncase(xalStripUniqSuffix(al_sub(sym_2, 4n, n))));
+    const raw = stringDowncase(al_sub(sym_2, 4n, n));
+    return [sym("fn"), raw, xalOptStripU(raw)];
   } else if (((n >= 7n) && al_truthy(stringEqAt(sym_2, 0n, "xa_fn_")))) {
-    return cons(sym("fn"), stringDowncase(xalStripUniqSuffix(al_sub(sym_2, 6n, n))));
+    const raw = stringDowncase(al_sub(sym_2, 6n, n));
+    return [sym("fn"), raw, xalOptStripU(raw)];
   } else if (((n >= 6n) && al_truthy(stringEqAt(sym_2, 0n, "xclo:")))) {
-    return cons(sym("clo"), stringDowncase(xalStripUniqSuffix(al_sub(sym_2, 5n, n))));
+    return [sym("clo"), stringDowncase(al_sub(sym_2, 5n, n)), null];
   } else if (((n >= 8n) && al_truthy(stringEqAt(sym_2, 0n, "xa_clo_")))) {
-    return cons(sym("clo"), stringDowncase(xalStripUniqSuffix(al_sub(sym_2, 7n, n))));
+    return [sym("clo"), stringDowncase(al_sub(sym_2, 7n, n)), null];
+  } else {
+    return null;
+  }
+}
+
+/** Verify one candidate function name against global UNIQ_EXPORT masks and the caller's UNIQ_CHECKED set. */
+function xalCheckOneUniq(kind, fn, oi, objUchk, allUexp) {
+  const exp = allUexp.get(fn);
+  if ((exp === null)) {
+    return null;
+  } else if (al_eq(kind, sym("clo"))) {
+    return ("Link error: !unique function " + fn + " cannot escape as closure across .xao2");
+  } else if ((!(head(exp) === oi))) {
+    const want = tail(exp);
+    const got = objUchk.get(fn);
+    if ((al_truthy(got) && (got === want))) {
+      return null;
+    } else {
+      return ("Link error: cross-unit !unique contract mismatch for " + fn);
+    }
   } else {
     return null;
   }
@@ -4402,23 +4448,19 @@ function xalCheckObjUniqRels(rbin, pos, n, oi, objUchk, allUexp) {
     if ((parsed === null)) {
       return xalCheckObjUniqRels(rbin, npos, n, oi, objUchk, allUexp);
     } else {
-      const kind = head(parsed);
-      const fn = tail(parsed);
-      const exp = allUexp.get(fn);
-      if ((exp === null)) {
-        return xalCheckObjUniqRels(rbin, npos, n, oi, objUchk, allUexp);
-      } else if (al_eq(kind, sym("clo"))) {
-        return ("Link error: !unique function " + fn + " cannot escape as closure across .xao2");
-      } else if ((!(head(exp) === oi))) {
-        const want = tail(exp);
-        const got = objUchk.get(fn);
-        if ((al_truthy(got) && (got === want))) {
-          return xalCheckObjUniqRels(rbin, npos, n, oi, objUchk, allUexp);
-        } else {
-          return ("Link error: cross-unit !unique contract mismatch for " + fn);
-        }
+      const kind = al_at(parsed, 0n);
+      const raw = al_at(parsed, 1n);
+      const alt = al_at(parsed, 2n);
+      const e1 = xalCheckOneUniq(kind, raw, oi, objUchk, allUexp);
+      if (al_truthy(e1)) {
+        return e1;
       } else {
-        return xalCheckObjUniqRels(rbin, npos, n, oi, objUchk, allUexp);
+        const e2 = (al_truthy(alt) ? xalCheckOneUniq(kind, alt, oi, objUchk, allUexp) : null);
+        if (al_truthy(e2)) {
+          return e2;
+        } else {
+          return xalCheckObjUniqRels(rbin, npos, n, oi, objUchk, allUexp);
+        }
       }
     }
   }
@@ -4479,6 +4521,47 @@ function xalCollectCapInfo(iobjs, allCexp, anyEe, anyPic) {
   }
 }
 
+/** Verify one candidate function name against global CAP_EXPORT masks and !dyn closure-escape rules. */
+function xalCheckOneCap(kind, fn, oi, objEe, objCchk, allCexp) {
+  const exp = allCexp.get(fn);
+  if ((exp === null)) {
+    return null;
+  } else {
+    const owner = head(exp);
+    const cmask = tail(exp);
+    if (al_eq(kind, sym("clo"))) {
+      if ((owner === oi)) {
+        if (((cmask > 0n) && (!al_truthy(objEe)))) {
+          return ("Link error: effectful function " + fn + " cannot escape as closure across .xao2 without !dyn");
+        } else {
+          return null;
+        }
+      } else {
+        const got = objCchk.get(fn);
+        if ((cmask > 0n)) {
+          if ((al_truthy(objEe) && al_equal(got, cmask))) {
+            return null;
+          } else {
+            return ("Link error: effectful function " + fn + " cannot escape as closure across .xao2 without !dyn");
+          }
+        } else if (al_equal(got, cmask)) {
+          return null;
+        } else {
+          return ("Link error: cross-unit capability mismatch for " + fn);
+        }
+      }
+    } else if ((!(owner === oi))) {
+      if (al_equal(objCchk.get(fn), cmask)) {
+        return null;
+      } else {
+        return ("Link error: cross-unit capability mismatch for " + fn);
+      }
+    } else {
+      return null;
+    }
+  }
+}
+
 /** Verify cross-unit capability masks and reject effectful closure escapes without !dyn. */
 function xalCheckObjCapRels(rbin, pos, n, oi, objEe, objCchk, allCexp) {
   if ((pos >= n)) {
@@ -4489,41 +4572,16 @@ function xalCheckObjCapRels(rbin, pos, n, oi, objEe, objCchk, allCexp) {
     if ((parsed === null)) {
       return xalCheckObjCapRels(rbin, npos, n, oi, objEe, objCchk, allCexp);
     } else {
-      const kind = head(parsed);
-      const fn = tail(parsed);
-      const exp = allCexp.get(fn);
-      if ((exp === null)) {
-        return xalCheckObjCapRels(rbin, npos, n, oi, objEe, objCchk, allCexp);
+      const kind = al_at(parsed, 0n);
+      const raw = al_at(parsed, 1n);
+      const alt = al_at(parsed, 2n);
+      const e1 = xalCheckOneCap(kind, raw, oi, objEe, objCchk, allCexp);
+      if (al_truthy(e1)) {
+        return e1;
       } else {
-        const owner = head(exp);
-        const cmask = tail(exp);
-        if (al_eq(kind, sym("clo"))) {
-          if ((owner === oi)) {
-            if (((cmask > 0n) && (!al_truthy(objEe)))) {
-              return ("Link error: effectful function " + fn + " cannot escape as closure across .xao2 without !dyn");
-            } else {
-              return xalCheckObjCapRels(rbin, npos, n, oi, objEe, objCchk, allCexp);
-            }
-          } else {
-            const got = objCchk.get(fn);
-            if ((cmask > 0n)) {
-              if ((al_truthy(objEe) && al_equal(got, cmask))) {
-                return xalCheckObjCapRels(rbin, npos, n, oi, objEe, objCchk, allCexp);
-              } else {
-                return ("Link error: effectful function " + fn + " cannot escape as closure across .xao2 without !dyn");
-              }
-            } else if (al_equal(got, cmask)) {
-              return xalCheckObjCapRels(rbin, npos, n, oi, objEe, objCchk, allCexp);
-            } else {
-              return ("Link error: cross-unit capability mismatch for " + fn);
-            }
-          }
-        } else if ((!(owner === oi))) {
-          if (al_equal(objCchk.get(fn), cmask)) {
-            return xalCheckObjCapRels(rbin, npos, n, oi, objEe, objCchk, allCexp);
-          } else {
-            return ("Link error: cross-unit capability mismatch for " + fn);
-          }
+        const e2 = (al_truthy(alt) ? xalCheckOneCap(kind, alt, oi, objEe, objCchk, allCexp) : null);
+        if (al_truthy(e2)) {
+          return e2;
         } else {
           return xalCheckObjCapRels(rbin, npos, n, oi, objEe, objCchk, allCexp);
         }
@@ -4648,7 +4706,7 @@ function xalLinkXaoObjectsWithThresh(objs, outElf, bssSize, workers, veneerThres
                   const sv5b = mapPut(symVa5, "xa_exports_table", al_wrap((datavaddr + d4a)));
                   const d5 = al_wrap((d4a + al_wrap((al_wrap((nExps * 24n)) + 24n))));
                   const d5a = al_wrap((d5 + xalAlignPad(d5, 8n)));
-                  const needProf = (!al_truthy(sv5b.get("xa_prof_table")));
+                  const needProf = al_bool((!al_truthy(sv5b.get("xa_prof_table"))));
                   const sv5c = (al_truthy(needProf) ? mapPut(sv5b, "xa_prof_table", al_wrap((datavaddr + d5a))) : sv5b);
                   const datasz = (al_truthy(needProf) ? al_wrap((d5a + 8n)) : d5a);
                   const bsspad = xalAlignPad(datasz, 8n);
@@ -5131,7 +5189,7 @@ function xalXao6Cmd(cmd) {
 
 /** Detect an 'Unknown exported/--call function' error indicating an older compiler lacking direct XAO6 entrypoints. */
 function xalXao6MissingErrP(outS, errS) {
-  return ((stringFind(errS, "Unknown exported function", 0n) >= 0n) || ((stringFind(outS, "Unknown exported function", 0n) >= 0n) || ((stringFind(errS, "Unknown --call function", 0n) >= 0n) || (stringFind(outS, "Unknown --call function", 0n) >= 0n))));
+  return (al_bool((stringFind(errS, "Unknown exported function", 0n) >= 0n)) || (al_bool((stringFind(outS, "Unknown exported function", 0n) >= 0n)) || (al_bool((stringFind(errS, "Unknown --call function", 0n) >= 0n)) || al_bool((stringFind(outS, "Unknown --call function", 0n) >= 0n)))));
 }
 
 /** Execute the compiler to emit an object file, preferring direct XAO6 with automatic fallback to XAO1. */
@@ -5553,9 +5611,9 @@ function xalPlanFileName() {
   return "_plan_v2.bin";
 }
 
-/** Return the default x86-64 binary signature cache filename (_sigs_v6.bin). */
+/** Return the default x86-64 binary signature cache filename (_sigs_v7.bin). */
 function xalSigFileName() {
-  return "_sigs_v6.bin";
+  return "_sigs_v7.bin";
 }
 
 /** Return the target-qualified binary plan cache filename so x86-64 and AArch64 caches stay isolated. */
@@ -5570,9 +5628,9 @@ function xalPlanFileNameFor(target) {
 /** Return the target-qualified binary signature cache filename for the active target architecture. */
 function xalSigFileNameFor(target) {
   if (((target === null) || al_equal(target, "x86_64-linux"))) {
-    return "_sigs_v6.bin";
+    return "_sigs_v7.bin";
   } else {
-    return ("_sigs_v6_" + target + ".bin");
+    return ("_sigs_v7_" + target + ".bin");
   }
 }
 
@@ -5632,7 +5690,7 @@ function xalHasNulP(s, i, n) {
 function xalBadRelSegsP(s, i, n, segStart) {
   if ((i >= n)) {
     const seg = al_sub(s, segStart, n);
-    return ((al_len(seg) === 0n) || (al_equal(seg, ".") || al_equal(seg, "..")));
+    return (al_bool((al_len(seg) === 0n)) || (al_equal(seg, ".") || al_equal(seg, "..")));
   } else if ((al_at(s, i) === 47n)) {
     const seg = al_sub(s, segStart, i);
     if (((al_len(seg) === 0n) || al_equal(seg, ".") || al_equal(seg, ".."))) {
@@ -5651,15 +5709,15 @@ function xalValidPlanPathP(p, cacheDir) {
   if (((pn === 0n) || al_truthy(xalHasNulP(p, 0n, pn)))) {
     return null;
   } else {
-    const isDot = ((al_len(cacheDir) === 0n) || al_equal(cacheDir, "."));
+    const isDot = (al_bool((al_len(cacheDir) === 0n)) || al_equal(cacheDir, "."));
     const pfx = (al_truthy(isDot) ? "" : ((al_at(cacheDir, al_wrap((al_len(cacheDir) - 1n))) === 47n) ? cacheDir : (cacheDir + "/")));
     const plen = al_len(pfx);
     if (al_truthy(isDot)) {
-      return ((!(al_at(p, 0n) === 47n)) && (!(al_truthy(xalBadRelSegsP(p, 0n, pn, 0n)))));
+      return (al_bool((!(al_at(p, 0n) === 47n))) && al_bool((!(al_truthy(xalBadRelSegsP(p, 0n, pn, 0n))))));
     } else {
       return ((pn > plen) ? (al_truthy(stringEqAt(p, 0n, pfx)) ? (() => {
   const rel = al_sub(p, plen, pn);
-  return ((stringFind(rel, "/", 0n) < 0n) && (!(al_truthy(xalBadRelSegsP(rel, 0n, al_len(rel), 0n)))));
+  return (al_bool((stringFind(rel, "/", 0n) < 0n)) && al_bool((!(al_truthy(xalBadRelSegsP(rel, 0n, al_len(rel), 0n))))));
 })() : null) : null);
     }
   }
@@ -5703,7 +5761,7 @@ function xalTryLoadPlan(key, planPath, mkey, cacheDir) {
     } else if ((!(al_truthy(stringEqAt(buf, 4n, mkey))))) {
       return [null, null, null, null];
     } else {
-      const incStd = (!(xalReadU32At(buf, 68n) === 0n));
+      const incStd = al_bool((!(xalReadU32At(buf, 68n) === 0n)));
       const cnt = xalReadU32At(buf, 72n);
       if (((cnt < 0n) || (cnt > 1000000n))) {
         throw new Error("Invalid _plan_v2.bin entry count");
@@ -6008,18 +6066,107 @@ function xalXifLineEnd(text, pos, n) {
   }
 }
 
-/** Split an XIF1 'T' trigger line on ASCII spaces into a list of trigger symbol names. */
+/** Split an XIF1 'T' trigger line on ASCII spaces and unescape each token, failing closed on malformed escapes. */
 function xalXifSplitSp(s, i, n, start, acc) {
   if ((i >= n)) {
-    return reverse(((start < n) ? cons(al_sub(s, start, n), acc) : acc));
+    if ((start < n)) {
+      const u = xalUnescSlice(s, start, n);
+      if ((u === null)) {
+        return [null, "Malformed interface trigger line"];
+      } else {
+        return [reverse(cons(u, acc)), null];
+      }
+    } else {
+      return [reverse(acc), null];
+    }
   } else if ((al_at(s, i) === 32n)) {
-    return xalXifSplitSp(s, al_wrap((i + 1n)), n, al_wrap((i + 1n)), ((start < i) ? cons(al_sub(s, start, i), acc) : acc));
+    if ((start < i)) {
+      const u = xalUnescSlice(s, start, i);
+      if ((u === null)) {
+        return [null, "Malformed interface trigger line"];
+      } else {
+        return xalXifSplitSp(s, al_wrap((i + 1n)), n, al_wrap((i + 1n)), cons(u, acc));
+      }
+    } else {
+      return xalXifSplitSp(s, al_wrap((i + 1n)), n, al_wrap((i + 1n)), acc);
+    }
   } else {
     return xalXifSplitSp(s, al_wrap((i + 1n)), n, start, acc);
   }
 }
 
+/** Reverse single-line XIF1 payload escapes (\\, \n, \r) on s[a,b), returning nil on malformed escapes or raw CR/LF. */
+function xalXifUnescLineLoop(s, i, b, start, acc) {
+  if ((i >= b)) {
+    return bytesConcat(reverse(cons(al_sub(s, start, b), acc)));
+  } else if (((al_at(s, i) === 10n) || (al_at(s, i) === 13n))) {
+    return null;
+  } else if ((!(al_at(s, i) === 92n))) {
+    return xalXifUnescLineLoop(s, al_wrap((i + 1n)), b, start, acc);
+  } else if ((al_wrap((i + 1n)) >= b)) {
+    return null;
+  } else {
+    const c = al_at(s, al_wrap((i + 1n)));
+    const rep = ((c === 92n) ? "\\" : ((c === 110n) ? "\n" : ((c === 114n) ? "\r" : null)));
+    if ((rep === null)) {
+      return null;
+    } else {
+      return xalXifUnescLineLoop(s, al_wrap((i + 2n)), b, al_wrap((i + 2n)), cons(rep, cons(al_sub(s, start, i), acc)));
+    }
+  }
+}
+
+/** Decode an escaped XIF1 'M' or 'S' payload slice, returning nil if framing escapes are malformed. */
+function xalXifUnescLine(s, a, b) {
+  if ((a >= b)) {
+    return null;
+  } else {
+    return xalXifUnescLineLoop(s, a, b, a, null);
+  }
+}
+
+/** Validate that an unescaped XIF1 'M' payload parses as exactly one __xa_struct_meta or __xa_data_meta form. */
+/** @caps !try */
+function xalXifValidMetaP(m) {
+  const r = xaTry((() => {
+  return parseLisp(m);
+}));
+  if ((!(al_eq(al_at(r, 0n), sym("ok"))))) {
+    return null;
+  } else {
+    const fs = al_at(r, 1n);
+    return (pairp(fs) ? ((tail(fs) === null) ? (() => {
+  const f = head(fs);
+  return (pairp(f) ? (symbolp(head(f)) ? (() => {
+  const h = stringDowncase(String(head(f)));
+  return (al_equal(h, "__xa_struct_meta") || al_equal(h, "__xa_data_meta"));
+})() : null) : null);
+})() : null) : null);
+  }
+}
+
+/** Validate that an unescaped XIF1 'S' stub parses as exactly one def/defun matching the declared signature name. */
+/** @caps !try */
+function xalXifValidStubP(name, stub) {
+  const r = xaTry((() => {
+  return parseLisp(stub);
+}));
+  if ((!(al_eq(al_at(r, 0n), sym("ok"))))) {
+    return null;
+  } else {
+    const fs = al_at(r, 1n);
+    return (pairp(fs) ? ((tail(fs) === null) ? (() => {
+  const f = head(fs);
+  return (pairp(f) ? (symbolp(head(f)) ? (al_truthy((() => {
+  const h = stringDowncase(String(head(f)));
+  return (al_equal(h, "def") || al_equal(h, "defun"));
+})()) ? (pairp(tail(f)) && (symbolp(nth(1n, f)) && (pairp(tail(tail(f))) && al_equal(stringDowncase(String(nth(1n, f))), stringDowncase(name))))) : null) : null) : null);
+})() : null) : null);
+  }
+}
+
 /** S line body "name arity stub": returns (vec name arity stub-text) or nil */
+/** @caps !try */
 function xalXifParseSig(body) {
   const n = al_len(body);
   const s1 = stringFind(body, " ", 0n);
@@ -6032,13 +6179,24 @@ function xalXifParseSig(body) {
     } else if ((!(al_truthy(xalIsIntSlice(body, al_wrap((s1 + 1n)), s2))))) {
       return null;
     } else {
-      const [ar, ok] = xalParseIntSlice(body, al_wrap((s1 + 1n)), s2);
-      return [al_sub(body, 0n, s1), ar, al_sub(body, al_wrap((s2 + 1n)), n)];
+      const nm = xalUnescSlice(body, 0n, s1);
+      const stub = xalXifUnescLine(body, al_wrap((s2 + 1n)), n);
+      if (((nm === null) || (stub === null))) {
+        return null;
+      } else {
+        const [ar, ok] = xalParseIntSlice(body, al_wrap((s1 + 1n)), s2);
+        if ((al_truthy(ok) && (ar >= 0n) && al_truthy(xalXifValidStubP(nm, stub)))) {
+          return [nm, ar, stub];
+        } else {
+          return null;
+        }
+      }
     }
   }
 }
 
 /** Parses interface text -> (values (vec trigs metas sigs) err). metas: sexp texts, sigs: (vec name ar stub) in order. */
+/** @caps !try */
 function xalXifParseLoop(text, pos, n, trigs, metas, sigs) {
   if ((pos >= n)) {
     return [[trigs, reverse(metas), reverse(sigs)], null];
@@ -6051,9 +6209,19 @@ function xalXifParseLoop(text, pos, n, trigs, metas, sigs) {
       const c = al_at(text, pos);
       if (((al_wrap((e - pos)) > 1n) && (al_at(text, al_wrap((pos + 1n))) === 32n))) {
         if ((c === 84n)) {
-          return xalXifParseLoop(text, nxt, n, xalXifSplitSp(text, al_wrap((pos + 2n)), e, al_wrap((pos + 2n)), null), metas, sigs);
+          const [ts, terr] = xalXifSplitSp(text, al_wrap((pos + 2n)), e, al_wrap((pos + 2n)), null);
+          if (al_truthy(terr)) {
+            return [null, terr];
+          } else {
+            return xalXifParseLoop(text, nxt, n, ts, metas, sigs);
+          }
         } else if ((c === 77n)) {
-          return xalXifParseLoop(text, nxt, n, trigs, cons(al_sub(text, al_wrap((pos + 2n)), e), metas), sigs);
+          const m = xalXifUnescLine(text, al_wrap((pos + 2n)), e);
+          if ((al_truthy(m) && al_truthy(xalXifValidMetaP(m)))) {
+            return xalXifParseLoop(text, nxt, n, trigs, cons(m, metas), sigs);
+          } else {
+            return [null, "Malformed interface metadata line"];
+          }
         } else if ((c === 83n)) {
           const sg = xalXifParseSig(al_sub(text, al_wrap((pos + 2n)), e));
           if (al_truthy(sg)) {
@@ -6074,6 +6242,7 @@ function xalXifParseLoop(text, pos, n, trigs, metas, sigs) {
 }
 
 /** Validate the 'XIF1\n' header and parse a cached module interface into triggers, metas, and typed signatures. */
+/** @caps !try */
 function xalXifParse(text) {
   if ((!(al_truthy(stringEqAt(text, 0n, "XIF1\n"))))) {
     return [null, "Invalid interface header"];
@@ -6084,7 +6253,7 @@ function xalXifParse(text) {
 
 /** Compute the content-addressed cache filename ('xif_<hash>.xif') for a unit's interface file. */
 function xalXifPath(cacheDir, compKey, h16) {
-  return xalPathJoin(cacheDir, ("xif_" + xalHash16Multi([compKey, "xif2", h16]) + ".xif"));
+  return xalPathJoin(cacheDir, ("xif_" + xalHash16Multi([compKey, "xif3", h16]) + ".xif"));
 }
 
 /** Probe HMAC-authenticated .xif interface files for all units and enqueue 'iface' compile jobs for misses. */
@@ -6148,13 +6317,31 @@ function xalEnsureIfaces(origPaths, paths, hashes, sizes, compKey, cacheDir, com
  * defining the same name with different layouts would silently share the type
  * tag and confuse every cross-module accessor. Modules that only USE a type
  * carry no meta for it, so they are unaffected.
- * Extract the double-quoted struct/data type name from an XIF1 'M' metadata S-expression.
+ * Unescape the first double-quoted string literal in an XIF1 'M' metadata S-expression.
  */
+function xalXifMetaNameLoop(m, i, n, start, acc) {
+  if ((i >= n)) {
+    return null;
+  } else if ((al_at(m, i) === 34n)) {
+    return bytesConcat(reverse(cons(al_sub(m, start, i), acc)));
+  } else if ((al_at(m, i) === 92n)) {
+    if ((al_wrap((i + 1n)) >= n)) {
+      return null;
+    } else {
+      const c = al_at(m, al_wrap((i + 1n)));
+      const rep = ((c === 110n) ? "\n" : ((c === 116n) ? "\t" : ((c === 114n) ? "\r" : ((c === 34n) ? "\"" : ((c === 92n) ? "\\" : al_sub(m, al_wrap((i + 1n)), al_wrap((i + 2n))))))));
+      return xalXifMetaNameLoop(m, al_wrap((i + 2n)), n, al_wrap((i + 2n)), cons(rep, cons(al_sub(m, start, i), acc)));
+    }
+  } else {
+    return xalXifMetaNameLoop(m, al_wrap((i + 1n)), n, start, acc);
+  }
+}
+
+/** Extract the double-quoted struct/data type name from an XIF1 'M' metadata S-expression. */
 function xalXifMetaName(m) {
   const q1 = stringFind(m, "\"", 0n);
-  const q2 = ((q1 >= 0n) ? stringFind(m, "\"", al_wrap((q1 + 1n))) : -1n);
-  if (((q1 >= 0n) && (q2 > q1))) {
-    return al_sub(m, al_wrap((q1 + 1n)), q2);
+  if ((q1 >= 0n)) {
+    return xalXifMetaNameLoop(m, al_wrap((q1 + 1n)), al_len(m), al_wrap((q1 + 1n)), null);
   } else {
     return null;
   }
@@ -6318,13 +6505,13 @@ function xalXifMetaItemsOne(metas, acc) {
   }
 }
 
-/** Format sorted referenced sibling signatures into '(xif-sig "<name>" <arity> <stub>)' entries. */
+/** Format sorted referenced sibling signatures into '(xif-sig "<name>" <arity> <stub>)' entries with escaped string literals. */
 function xalXifSigItems(names, smap, acc) {
   if ((names === null)) {
     return acc;
   } else {
     const r = smap.get(head(names));
-    return xalXifSigItems(tail(names), smap, cons(bytesConcat(["(xif-sig \"", head(names), "\" ", String(al_at(r, 1n)), " ", al_at(r, 2n), ")\n"]), acc));
+    return xalXifSigItems(tail(names), smap, cons(bytesConcat(["(xif-sig ", formatSexp(head(names)), " ", String(al_at(r, 1n)), " ", al_at(r, 2n), ")\n"]), acc));
   }
 }
 
@@ -6387,7 +6574,7 @@ function xalCollectGlobalDeclsH16(sums, hasAny, acc) {
     }
   } else {
     const dbin = al_at(head(sums), 7n);
-    return xalCollectGlobalDeclsH16(tail(sums), (al_truthy(hasAny) ? hasAny : (al_len(dbin) > 0n)), cons(dbin, acc));
+    return xalCollectGlobalDeclsH16(tail(sums), (al_truthy(hasAny) ? hasAny : al_bool((al_len(dbin) > 0n))), cons(dbin, acc));
   }
 }
 
@@ -6402,7 +6589,7 @@ function xalMacTolower(c) {
 
 /** Check whether a byte terminates a Lisp symbol token during defmacro prescanning. */
 function xalMacDelimP(c) {
-  return ((c <= 32n) || ((c === 40n) || ((c === 41n) || ((c === 59n) || ((c === 34n) || ((c === 39n) || ((c === 44n) || (c === 96n))))))));
+  return (al_bool((c <= 32n)) || (al_bool((c === 40n)) || (al_bool((c === 41n)) || (al_bool((c === 59n)) || (al_bool((c === 34n)) || (al_bool((c === 39n)) || (al_bool((c === 44n)) || al_bool((c === 96n)))))))));
 }
 
 /** Skip from ';' to the end of the line during defmacro prescanning. */
@@ -6482,17 +6669,17 @@ function xalMacScanBar(s, idx, n, pos, ok) {
   } else {
     const c = al_at(s, idx);
     if ((c === 124n)) {
-      return cons((al_truthy(ok) ? (pos === 8n) : null), al_wrap((idx + 1n)));
+      return cons((al_truthy(ok) ? al_bool((pos === 8n)) : null), al_wrap((idx + 1n)));
     } else if ((c === 92n)) {
       if ((al_wrap((idx + 1n)) >= n)) {
         return cons(null, n);
       } else {
         const uc = xalMacBarUnesc(al_at(s, al_wrap((idx + 1n))));
-        const nok = (al_truthy(ok) ? ((pos < 8n) && (xalMacTolower(uc) === xalMacDefmacroByte(pos))) : null);
+        const nok = (al_truthy(ok) ? (al_bool((pos < 8n)) && al_bool((xalMacTolower(uc) === xalMacDefmacroByte(pos)))) : null);
         return xalMacScanBar(s, al_wrap((idx + 2n)), n, al_wrap((pos + 1n)), nok);
       }
     } else {
-      const nok = (al_truthy(ok) ? ((pos < 8n) && (xalMacTolower(c) === xalMacDefmacroByte(pos))) : null);
+      const nok = (al_truthy(ok) ? (al_bool((pos < 8n)) && al_bool((xalMacTolower(c) === xalMacDefmacroByte(pos)))) : null);
       return xalMacScanBar(s, al_wrap((idx + 1n)), n, al_wrap((pos + 1n)), nok);
     }
   }
@@ -6530,7 +6717,8 @@ function xalMayHaveDefmacroP(s) {
   if ((s === null)) {
     return null;
   } else {
-    return xalMayHaveDefmacroLoop(s, 0n, al_len(s), true);
+    const n = al_len(s);
+    return xalMayHaveDefmacroLoop(s, xalSkipShebang(s, n), n, true);
   }
 }
 
@@ -6590,7 +6778,7 @@ function xalXmeCollectLoop(fstats, srcShas, prePath, preSha, compKey, cacheDir, 
     const h16 = al_at(fs, 4n);
     const srcSha = head(srcShas);
     const xp = xalXmePath(cacheDir, compKey, idx, srcSha, preSha);
-    const need = ((!queued.has(xp)) && (!(al_truthy(xalAuthenticP(secret, xp)))));
+    const need = (al_bool((!queued.has(xp))) && al_bool((!(al_truthy(xalAuthenticP(secret, xp))))));
     const queued2 = (al_truthy(need) ? mapPut(queued, xp, true) : queued);
     const jobs2 = (al_truthy(need) ? cons([sym("mexp"), compilerBin, p, prePath, [cacheDir, idx, h16, srcSha, preSha, compKey], xp, sz, secret], jobsRev) : jobsRev);
     return xalXmeCollectLoop(tail(fstats), tail(srcShas), prePath, preSha, compKey, cacheDir, compilerBin, secret, queued2, jobs2, cons(xp, pathsRev));
@@ -6718,7 +6906,7 @@ function xalPlanUserObjs(origPaths, paths, hashes, sizes, sums, idx, compilerBin
     const selfrec = (al_at(ictx, 0n)).get(idx);
     const exts = xalSortByCarStr(xalXifDropSelf(extsRaw, xalXifSelfNames(al_at(selfrec, 2n), new Map()), null));
     const extBytes = (xalFormatExterns(exts) + xalXifTextFor(idx, cbin, ibin, ictx));
-    const keyParts = ((al_len(globalDeclsH16) === 0n) ? [compilerKey, "xif2", objId, srcH16, extBytes] : [compilerKey, "xif2", objId, srcH16, extBytes, globalDeclsH16]);
+    const keyParts = ((al_len(globalDeclsH16) === 0n) ? [compilerKey, "xif3", objId, srcH16, extBytes] : [compilerKey, "xif3", objId, srcH16, extBytes, globalDeclsH16]);
     const key16 = xalHash16Multi(keyParts);
     const rawStem = xalStripExt(xalPathBasename(origPath));
     const stem = xalSafeStem(rawStem, ("eng" + String(idx)));
@@ -7001,7 +7189,7 @@ function xalIncrPipeline(userPaths, fstats, rtX2, rtHit, rtSeqJob, manifestPath,
     } else {
       const [sums, sigCache1, hasStdParse] = xalMergeAllSummaries(userPaths, hitMap, missMap, sigCache0);
       const _sv = ((!(misses === null)) ? xalSaveSigCache(secret, sigCachePath, sigCache1) : null);
-      const includeStdlib = (!al_truthy(hasStdParse));
+      const includeStdlib = al_bool((!al_truthy(hasStdParse)));
       const scanNs = al_wrap((sysTimeNs() - tScan0));
       const tComp0 = sysTimeNs();
       const stdX2 = xalPathJoin(cacheDir, ("_stdlib_" + compKey + ".xao2"));
@@ -7194,8 +7382,17 @@ function xalRunSelfTestSigs() {
     return "Self-test failed: comment or string leaked into referenced_syms";
   } else if (df.has("quoted-fn")) {
     return "Self-test failed: quoted-fn wrongly recorded as defun";
-  } else if ((!(al_equal(extStr, "((ext-fn . 1) (mut 1 . 1) (log1 1 0 . 1) (um 2 1 . 257))\n")))) {
+  } else if ((!(al_equal(extStr, "((\"ext-fn\" . 1) (\"mut\" 1 . 1) (\"log1\" 1 0 . 1) (\"um\" 2 1 . 257))\n")))) {
     return ("Self-test failed: bad format-externs: " + extStr);
+  } else if (al_truthy((() => {
+  const evilNm = "z . 0)) ((xif-sig \"id-vec\" 1 (def id-vec (v) -> !vec nil))) ;";
+  const evilExt = xalFormatExterns([cons(evilNm, 0n)]);
+  const parsedE = parseLisp(evilExt);
+  return al_bool((!(pairp(parsedE) && (tail(parsedE) === null) && pairp(head(parsedE)) && (tail(head(parsedE)) === null) && al_equal(head(head(head(parsedE))), evilNm) && (tail(head(head(parsedE))) === 0n))));
+})())) {
+    return "Self-test failed: xal-format-externs did not neutralize symbol injection";
+  } else if ((!(al_at(xalScanSigs("(def f (xs) `(1 ,@xs))\n"), 3n)).has("xa-std-proper-list-p"))) {
+    return "Self-test failed: ,@ splice scanner missed xa-std-proper-list-p ref";
   } else if ((!(al_truthy(xalIsIntSlice("99999999999999999999", 0n, 20n))))) {
     return "Self-test failed: BigInt token should scan as integer";
   } else {
@@ -7272,7 +7469,7 @@ function xalRunSelfTestSigs() {
                 return "Self-test failed: XSG7 decl signature mismatch";
               } else if (((!(al_equal(umapU.get("mut"), 1n))) || umapS.has("mut") || al_equal(al_at(sumU, 7n), al_at(sumS, 7n)) || (!(al_equal(umapM.get("mfn"), 10n))) || (!(al_equal(umapMod.get("um/mu"), 1n))) || umapMod.has("um/hu"))) {
                 return "Self-test failed: !unique umask extraction or hash invalidation";
-              } else if (((!(al_equal(extU, "((mut 1 . 1))\n"))) || (!(al_equal(extS, "((mut . 1))\n"))))) {
+              } else if (((!(al_equal(extU, "((\"mut\" 1 . 1))\n"))) || (!(al_equal(extS, "((\"mut\" . 1))\n"))))) {
                 return ("Self-test failed: !unique externs formatting: " + extU + " / " + extS);
               } else if ((cpmC0.has("cfn") || (!(al_equal(cpmC1.get("cfn"), 1n))) || al_equal(al_at(sumC0, 7n), al_at(sumC1, 7n)) || (!(al_equal(cpmC2.get("cret"), 258n))) || (!(al_equal(cpmC3.get("cnil"), 129n))) || (!(al_equal(cpmCm.get("cm/cpub"), 16n))) || cpmCm.has("cm/chid") || (!(al_equal(al_at(ccache1.get("c.aln"), 9n), al_at(sumC1, 9n)))))) {
                 return "Self-test failed: effect cap cmask scan, hash invalidation, or XSG7 cap round-trip";
@@ -7287,21 +7484,33 @@ function xalRunSelfTestSigs() {
   }
 }
 
-/** Interface (XIF1) protocol: trigger/meta/sig lines parse, bad input is rejected */
+/** Interface (XIF1) protocol: trigger/meta/sig lines parse, escaped weird names round-trip, bad input is rejected */
+/** @caps !try */
 function xalRunSelfTestXif() {
-  const txt = bytesConcat(["XIF1\n", "T pt make-pt mod:m\n", "M (__xa_struct_meta \"pt\" 1 (0) 0 (any) nil)\n", "S make-pt 1 (def make-pt ((x any)) -> pt nil)\n"]);
+  const txt = bytesConcat(["XIF1\n", "T pt make-pt mod:m a\\sb\n", "M (__xa_struct_meta \"pt\" 1 (0) 0 (any) nil)\n", "S make-pt 1 (def make-pt ((x any)) -> pt nil)\n", "S a\\s\"b 1 (def |a \"b| ((x i64)) -> i64 nil)\n"]);
   const [rec, err] = xalXifParse(txt);
   if (al_truthy(err)) {
     return ("Self-test failed: interface parse: " + err);
-  } else if ((!(al_equal(al_at(rec, 0n), ["pt", "make-pt", "mod:m"]) && (xalListLen(al_at(rec, 1n)) === 1n) && al_equal(head(al_at(rec, 1n)), "(__xa_struct_meta \"pt\" 1 (0) 0 (any) nil)") && (xalListLen(al_at(rec, 2n)) === 1n) && al_equal(al_at(head(al_at(rec, 2n)), 0n), "make-pt") && (al_at(head(al_at(rec, 2n)), 1n) === 1n) && al_equal(al_at(head(al_at(rec, 2n)), 2n), "(def make-pt ((x any)) -> pt nil)")))) {
+  } else if ((!(al_equal(al_at(rec, 0n), ["pt", "make-pt", "mod:m", "a b"]) && (xalListLen(al_at(rec, 1n)) === 1n) && al_equal(head(al_at(rec, 1n)), "(__xa_struct_meta \"pt\" 1 (0) 0 (any) nil)") && (xalListLen(al_at(rec, 2n)) === 2n) && al_equal(al_at(head(al_at(rec, 2n)), 0n), "make-pt") && (al_at(head(al_at(rec, 2n)), 1n) === 1n) && al_equal(al_at(head(al_at(rec, 2n)), 2n), "(def make-pt ((x any)) -> pt nil)") && al_equal(al_at(head(tail(al_at(rec, 2n))), 0n), "a \"b") && al_equal(xalXifMetaName("(__xa_struct_meta \"p\\\"t\" 1)"), "p\"t")))) {
     return "Self-test failed: bad interface record";
   } else {
-    const [_r2, e2] = xalXifParse("XIF0\n");
-    const [_r3, e3] = xalXifParse("XIF1\nS broken\n");
-    if ((al_truthy(e2) && al_truthy(e3))) {
-      return null;
+    const smap = mapPut(new Map(), "a \"b", [0n, 1n, "(def |a \"b| ((x i64)) -> i64 nil)"]);
+    const sits = xalXifSigItems(["a \"b"], smap, null);
+    const parsedS = parseLisp(head(sits));
+    if ((!(pairp(parsedS) && (tail(parsedS) === null) && al_equal(nth(1n, head(parsedS)), "a \"b")))) {
+      return "Self-test failed: xal-xif-sig-items did not escape quote in name";
     } else {
-      return "Self-test failed: malformed interface accepted";
+      const [_r2, e2] = xalXifParse("XIF0\n");
+      const [_r3, e3] = xalXifParse("XIF1\nS broken\n");
+      const [_r4, e4] = xalXifParse("XIF1\nS f 1 (def g (x) nil)\n");
+      const [_r5, e5] = xalXifParse("XIF1\nS f 1 (def f (x) nil) (def h () nil)\n");
+      const [_r6, e6] = xalXifParse("XIF1\nM (def bogus () 1)\n");
+      const [_r7, e7] = xalXifParse("XIF1\nT bad\\q\n");
+      if ((al_truthy(e2) && al_truthy(e3) && al_truthy(e4) && al_truthy(e5) && al_truthy(e6) && al_truthy(e7))) {
+        return null;
+      } else {
+        return "Self-test failed: malformed interface accepted";
+      }
     }
   }
 }
@@ -7372,10 +7581,56 @@ function xalStUniqLinkChecks() {
           } else if (al_truthy(xalMayHaveDefmacroP("(def |f| () 1e999)\n(def |a\\|defmacro| () 1)"))) {
             return "Self-test failed: defmacro detector false positive on |...|";
           } else {
-            return null;
+            return xalStDollarUChecks();
           }
         }
       }
+    }
+  }
+}
+
+/** Verify functions literally named '*$u' cannot bypass cross-unit !unique or capability verification. */
+/** @caps (!fs !exec !actors !try) */
+function xalStDollarUChecks() {
+  const [qu1, eu1] = xalStCapRoundtrip("XAO1 o_du1_\nINIT NONE\nTEXT_LEN 1\nTEXT_HEX c3\nTEXT_DEF xfn:mut$u 0\nTEXT_DEF xfn:mut$u$u 0\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nUNIQ_EXPORT mut$u 1\nEND\n");
+  const [qu2m, eu2m] = xalStCapRoundtrip("XAO1 o_du2m_\nINIT NONE\nTEXT_LEN 5\nTEXT_HEX e800000000\nTEXT_DEF _start 0\nTEXT_REL32 1 xfn:mut$u\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nEND\n");
+  const [qu2u, eu2u] = xalStCapRoundtrip("XAO1 o_du2u_\nINIT NONE\nTEXT_LEN 5\nTEXT_HEX e800000000\nTEXT_DEF _start 0\nTEXT_REL32 1 xfn:mut$u$u\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nEND\n");
+  const [qu2c, eu2c] = xalStCapRoundtrip("XAO1 o_du2c_\nINIT NONE\nTEXT_LEN 7\nTEXT_HEX 488d0500000000\nTEXT_DEF _start 0\nTEXT_REL32 3 xclo:mut$u\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nEND\n");
+  const [qu2k, eu2k] = xalStCapRoundtrip("XAO1 o_du2k_\nINIT NONE\nTEXT_LEN 5\nTEXT_HEX e800000000\nTEXT_DEF _start 0\nTEXT_REL32 1 xfn:mut$u\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nUNIQ_CHECKED mut$u 1\nEND\n");
+  const [qc1, ec1] = xalStCapRoundtrip("XAO1 o_dc1_\nINIT NONE\nTEXT_LEN 1\nTEXT_HEX c3\nTEXT_DEF xfn:evil$u 0\nTEXT_DEF xfn:evil$u$u 0\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nCAP_EXPORT evil$u 17\nEND\n");
+  const [qc2m, ec2m] = xalStCapRoundtrip("XAO1 o_dc2m_\nINIT NONE\nTEXT_LEN 5\nTEXT_HEX e800000000\nTEXT_DEF _start 0\nTEXT_REL32 1 xfn:evil$u\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nEND\n");
+  const [qc2u, ec2u] = xalStCapRoundtrip("XAO1 o_dc2u_\nINIT NONE\nTEXT_LEN 5\nTEXT_HEX e800000000\nTEXT_DEF _start 0\nTEXT_REL32 1 xfn:evil$u$u\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nEND\n");
+  const [qc2c, ec2c] = xalStCapRoundtrip("XAO1 o_dc2c_\nINIT NONE\nTEXT_LEN 7\nTEXT_HEX 488d0500000000\nTEXT_DEF _start 0\nTEXT_REL32 3 xclo:evil$u\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nCAP_CHECKED evil$u 17\nEND\n");
+  const [qc2k, ec2k] = xalStCapRoundtrip("XAO1 o_dc2k_\nINIT NONE\nTEXT_LEN 5\nTEXT_HEX e800000000\nTEXT_DEF _start 0\nTEXT_REL32 1 xfn:evil$u\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nCAP_CHECKED evil$u 17\nEND\n");
+  if ((al_truthy(eu1) || al_truthy(eu2m) || al_truthy(eu2u) || al_truthy(eu2c) || al_truthy(eu2k) || al_truthy(ec1) || al_truthy(ec2m) || al_truthy(ec2u) || al_truthy(ec2c) || al_truthy(ec2k))) {
+    return "Self-test failed: XAO round-trip error in $u-suffix security test";
+  } else {
+    const um = xalVerifyUniqLinks(xalIdxList([qu1, qu2m], 0n, null));
+    const uu = xalVerifyUniqLinks(xalIdxList([qu1, qu2u], 0n, null));
+    const uc = xalVerifyUniqLinks(xalIdxList([qu1, qu2c], 0n, null));
+    const uk = xalVerifyUniqLinks(xalIdxList([qu1, qu2k], 0n, null));
+    const cm = xalVerifyCapLinks(xalIdxList([qc1, qc2m], 0n, null));
+    const cu = xalVerifyCapLinks(xalIdxList([qc1, qc2u], 0n, null));
+    const cc = xalVerifyCapLinks(xalIdxList([qc1, qc2c], 0n, null));
+    const ck = xalVerifyCapLinks(xalIdxList([qc1, qc2k], 0n, null));
+    if ((!(al_equal(um, "Link error: cross-unit !unique contract mismatch for mut$u")))) {
+      return ("Self-test failed: *$u checked uniq bypass not caught: " + (al_truthy(um) ? um : "nil"));
+    } else if ((!(al_equal(uu, "Link error: cross-unit !unique contract mismatch for mut$u")))) {
+      return ("Self-test failed: *$u unchecked uniq bypass not caught: " + (al_truthy(uu) ? uu : "nil"));
+    } else if ((!(al_equal(uc, "Link error: !unique function mut$u cannot escape as closure across .xao2")))) {
+      return ("Self-test failed: *$u closure uniq bypass not caught: " + (al_truthy(uc) ? uc : "nil"));
+    } else if (al_truthy(uk)) {
+      return ("Self-test failed: valid *$u UNIQ_CHECKED rejected: " + uk);
+    } else if ((!(al_equal(cm, "Link error: cross-unit capability mismatch for evil$u")))) {
+      return ("Self-test failed: *$u checked cap bypass not caught: " + (al_truthy(cm) ? cm : "nil"));
+    } else if ((!(al_equal(cu, "Link error: cross-unit capability mismatch for evil$u")))) {
+      return ("Self-test failed: *$u unchecked cap bypass not caught: " + (al_truthy(cu) ? cu : "nil"));
+    } else if ((!(al_equal(cc, "Link error: effectful function evil$u cannot escape as closure across .xao2 without !dyn")))) {
+      return ("Self-test failed: *$u closure cap bypass not caught: " + (al_truthy(cc) ? cc : "nil"));
+    } else if (al_truthy(ck)) {
+      return ("Self-test failed: valid *$u CAP_CHECKED rejected: " + ck);
+    } else {
+      return null;
     }
   }
 }
@@ -7566,12 +7821,20 @@ function xalStReaderParity() {
   const e2 = ((!(refs1.has("zz") && refs1.has("def-not") && refs1.has("ref-after") && refs1.has("g h"))) ? "sample: code after |;| |\"| |)| tokens was not scanned as code" : ((refs1.has("in-str") || refs1.has("in-comment") || refs1.has("|g h|")) ? "sample: string/comment/bar-token text leaked into references" : null));
   const cp = xalRcCorpusPath();
   const e3 = ((cp === null) ? null : xalRcCheckText("corpus", readFile(cp)));
+  const sbSrc = "#!/usr/bin/env alien-run ; (def in-shebang () 0) \"\n(def sb-f (x) (+ x 1))\n";
+  const e4 = xalRcCheckText("shebang", sbSrc);
+  const sbRefs = al_at(xalScanSigs(sbSrc), 3n);
+  const e5 = ((sbRefs.has("in-shebang") || sbRefs.has("alien-run")) ? "shebang: shebang line text leaked into references" : null);
   if ((!(e1 === null))) {
     return e1;
   } else if ((!(e2 === null))) {
     return e2;
   } else if ((!(e3 === null))) {
     return e3;
+  } else if ((!(e4 === null))) {
+    return e4;
+  } else if ((!(e5 === null))) {
+    return e5;
   } else {
     return null;
   }
@@ -7632,7 +7895,7 @@ function xalRunSelfTest() {
                       return [null, ("Self-test link: " + lerr)];
                     } else {
                       const st = sysStat(elfPath);
-                      const isExec = (al_truthy(st) ? (!((nth(2n, st) & 64n) === 0n)) : null);
+                      const isExec = (al_truthy(st) ? al_bool((!((nth(2n, st) & 64n) === 0n))) : null);
                       const exres = sysExec([elfPath], "");
                       const rc = head(exres);
                       xalRmTempDir(td);
@@ -7761,7 +8024,7 @@ function xaljJsonEscChar(cc) {
 
 /** Check whether byte i is in bounds and within the UTF-8 continuation range [lo, hi]. */
 function xaljContAtP(s, i, n, lo, hi) {
-  return ((i < n) && ((al_at(s, i) >= lo) && (al_at(s, i) <= hi)));
+  return (al_bool((i < n)) && (al_bool((al_at(s, i) >= lo)) && al_bool((al_at(s, i) <= hi))));
 }
 
 /**
@@ -7917,7 +8180,7 @@ function xalStNameEscape() {
  * Check that a string is a 64-character lowercase hexadecimal SHA-256 digest.
  */
 function xalStHexOkP(h) {
-  return ((al_len(h) === 64n) && al_equal(h, stringDowncase(h)));
+  return (al_bool((al_len(h) === 64n)) && al_equal(h, stringDowncase(h)));
 }
 
 /** Self-test verifying SHA-256 content keys, manifest key sensitivity, length-prefixed multi-hashing, and bumped cache filenames. */

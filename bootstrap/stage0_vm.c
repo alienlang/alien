@@ -2683,6 +2683,12 @@ static Val parse_lisp(VM *vm, const char *src, size_t len) {
     } while (0)
 
     size_t i = 0;
+    /* Unix #! shebang line at byte offset 0 only: skip up to and including first '\n' (or EOF). */
+    if (len >= 2u && src[0] == '#' && src[1] == '!') {
+        i = 2u;
+        while (i < len && src[i] != '\n') i++;
+        if (i < len) i++;
+    }
     while (i < len) {
         char c = src[i];
         if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {

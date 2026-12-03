@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 466 fns, 0 structs | 116 effectful]
+% [Alien pure view (erlang) | 475 fns, 0 structs | 123 effectful]
 % effects: sys-exec=21, spawn=5, pmap=2
 -module(alien_mod).
--export([xal_min2/2, xal_max2/2, xal_list_len_acc/2, xal_list_len/1, xal_rev_append/2, xal_align_pad/2, xal_page_align_4096/1, xal_slice_opt/3, xal_repeat_chunk/3, xal_zeros/1, xal_nops/1, xal_a64_nops/1, xal_bytes_of_loop/2, xal_bytes_of/1, xal_u32_to_i32/1, xal_check_range/4, xal_check_sec_len/2, xal_read_u32_at/2, xal_read_u64_at/2, xal_read_slice_at/4, xal_read_str_at/2, xal_split_prefix/3, xal_v256_chunks/2, xal_list_to_v256/1, xal_v256_ref/2, xal_u64bin_to_v256_loop/4, xal_u64bin_to_v256/1, xal_str_cmp_loop/4, xal_str_lt_/2, xal_merge_str_car/3, xal_merge_str_pass/2, xal_runs_str_car/3, xal_msort_str_runs/1, xal_sort_by_car_str/1, xal_merge_str_list/3, xal_merge_str_list_pass/2, xal_runs_str_list/3, xal_msort_str_list_runs/1, xal_sort_str_list/1, xal_merge_fx_car/3, xal_merge_fx_pass/2, xal_runs_fx_car/3, xal_msort_fx_runs/1, xal_sort_by_car_fx/1, xal_merge_vdesc/4, xal_merge_vdesc_pass/3, xal_runs_vdesc/4, xal_msort_vdesc_runs/2, xal_sort_vdesc/2, xal_rfind_byte/3, xal_path_dirname/1, xal_path_basename/1, xal_path_join/2, xal_strip_ext/1, xal_is_stem_ok/1, xal_safe_stem_loop/5, xal_safe_stem/2, xal_mkdir_p_loop/3, xal_mkdir_p/1, xal_atomic_write_ts/5, xal_atomic_write/4, xal_mac_msg/2, xal_mac_path/1, xal_read_regular/1, xal_read_regular_notry/1, xal_read_authentic/2, xal_read_authentic_notry/2, xal_authentic_p/2, xal_read_plan_objects/3, xal_atomic_write_auth_ts/6, xal_atomic_write_auth/5, xal_check_ancestors_script/0, xal_cache_secret_script/0, xal_resolve_cache_secret_with_path/0, xal_resolve_cache_secret/0, xal_output_staging/1, xal_publish_elf/2, xal_hex_ch/1, xal_u32_hex8/1, xal_hex_bytes_loop/4, xal_hash16/1, xal_hash8/1, xal_hash16_multi_loop/2, xal_hash16_multi/1, xal_bytes_hex_loop/4, xal_sha256_hex/1, xal_frame_parts_loop/2, xal_sha256_multi_hex/1, xal_hex_nib/1, xal_hex_dec_tail/4, xal_hex_dec_u32/5, xal_hex_decode/3, xal_hex_enc_loop/4, xal_hex_encode/1, xal_parse_int_digits/4, xal_parse_int_slice/3, xal_all_digits_slice/3, xal_is_int_slice/3, xal_parse_u60_digits/4, xal_parse_u60_slice/3, xal_obj_has_local_pfx/1, xal_body_suffix_p/1, xal_body_name_closures/2, xal_is_private_sym/3, xal_is_private_text_sym/2, xal_split_defs_loop/8, xal_split_defs/7, xal_split_cdata_defs_loop/8, xal_split_cdata_defs/3, xal_intern_rels_loop/6, xal_intern_rels/5, xal_pack_rel_pairs_loop/2, xal_pack_rel_pairs/1, xal_tag_off29/2, xal_untag_rel_pairs/2, xal_pack_rel_pairs_a64/1, xal_pack_syms_loop/2, xal_pack_exports_loop/4, xal_has_start_def/1, xal_pack_u64_map_loop/3, xal_pack_u64_map/1, xal_unpack_u64_map_loop/4, xal_unpack_u64_map/1, xal_build_obj_arch/15, xal_build_obj/14, xal_encode_xao2/1, xal_decode_xao2/1, xal_load_xao2_file/2, xal_unpack_syms_v256_loop/4, xal_unpack_syms_v256/1, xal_esc_rep/1, xal_esc_loop/5, xal_esc/1, xal_unesc_loop/5, xal_unesc_slice/3, xal_ser_defs_loop/5, xal_ser_rels_loop/6, xal_read_exp_field_str/2, xal_ser_exports_loop/4, xal_ser_uniq_lines_loop/5, xal_a64_rel_tag/1, xal_ser_a64_rels_loop/5, xal_serialize_xao1/1, xal_is_line_ws/1, xal_skip_ws_l/3, xal_trim_ws_r/3, xal_scan_nonws/3, xal_next_tok/3, xal_parse_def_args/3, xal_parse_rel_args/3, xal_parse_exp_args/3, xal_parse_uniq_args/3, xal_parse_flag_arg/3, xal_check_defs_bounds/5, xal_xao1_finish/2, xal_xao1_sec_len_ok/2, xal_parse_a64_rel_line/7, xal_xao1_line/5, xal_parse_xao1_loop/5, xal_parse_xao1/1, xal_is_lisp_ws/1, xal_is_lisp_delim/1, xal_skip_lisp_str/3, xal_skip_bar_sym/3, xal_bar_name/1, xal_scan_lisp_atom/4, xal_cap_name_mask/1, xal_cap_tok_mask/1, xal_put_nonzero_mask/3, xal_rec_defun/7, xal_finalize_mod_defs_loop/8, xal_mdefs_raw_map/2, xal_flush_mod_refs_loop/3, xal_flush_mod_refs/1, xal_rec_form_def/9, xal_push_decl_tok/2, xal_push_mask_decls_loop/4, xal_decl_start/2, xal_finish_scan_decls/3, xal_scan_in_hdr_p/1, xal_scan_loop/14, xal_scan_sigs/1, xal_pack_top_ord_loop/2, xal_pack_ext_cands_loop/6, xal_pack_imports_loop/3, xal_scan_summary/4, xal_enc_sig_entries/3, xal_save_sig_cache/3, xal_dec_sig_entries/5, xal_load_sig_cache/2, xal_fmt_extern_items/2, xal_format_externs/1, xal_read_manifest_loop/5, xal_dup_def_name/1, xal_dup_scan_forms/4, xal_dup_scan_files/3, xal_dup_parse/1, xal_manifest_dup_err/1, xal_read_manifest/1, xal_pack_ehdr_arch/2, xal_pack_ehdr/1, xal_pack_phdr_align/6, xal_pack_phdr/5, xal_reg_defs_loop/8, xal_reg_defs/5, xal_idx_list/3, xal_detect_arch_loop/3, xal_detect_arch/1, xal_p1_text/9, xal_p1_text_start/3, xal_a64_add_veneer/6, xal_a64_scan_obj_rels/10, xal_build_sym_v256_map/2, xal_a64_scan_objs/8, xal_a64_scan_inits/7, xal_collect_a64_veneers/8, xal_map_fx_keys_eq/3, xal_map_fx_eq/2, xal_p1_layout_a64_loop/5, xal_p1_layout_text/3, xal_p1_cdata_loop/5, xal_p1_cdata/5, xal_p1_gmdata_loop/8, xal_p1_gmdata_start/5, xal_read_exp_va_or_sym/4, xal_collect_exps_obj/9, xal_collect_exps_all/7, xal_collect_exps_fast/2, xal_resolve_obj_syms_loop/8, xal_resolve_obj/4, xal_resolve_all_objs_loop/6, xal_resolve_all_objs/2, xal_has_xclo_sym/1, xal_scan_xclo_defs_loop/7, xal_resolve_lazy_xclo/4, xal_reresolve_missed_objs/5, xal_check_sym_list/4, xal_collect_ext_exp_obj/7, xal_collect_ext_exp_all/5, xal_build_exps_slow_obj/10, xal_build_exps_slow_all/8, xal_build_exps_slow/5, xal_take_n/3, xal_format_missing/1, xal_resolve_target/3, xal_patch_text_loop/11, xal_patch_text_a64_loop/12, xal_patch_cdata_loop/10, xal_exec_patch_job/1, xal_patch_worker_loop/1, xal_patch_pool_loop/4, xal_patch_seq_loop/2, xal_spawn_patch_workers/3, xal_run_patch_jobs/2, xal_build_patch_jobs/9, xal_emit_texts_patched/7, xal_emit_init_calls/4, xal_emit_init_calls_a64/6, xal_emit_a64_veneers/3, xal_emit_cdatas_patched/4, xal_emit_gmdatas/5, xal_count_rels_loop/3, xal_collect_all_uexp_bin/5, xal_collect_all_uexp/2, xal_strip_uniq_suffix/1, xal_parse_rel_sym/1, xal_check_obj_uniq_rels/6, xal_verify_uniq_links_loop/2, xal_verify_uniq_links/1, xal_collect_cap_info/4, xal_check_obj_cap_rels/7, xal_verify_cap_links_loop/2, xal_verify_cap_links/1, xal_link_xao_objects_with_thresh/5, xal_link_xao_objects/4, xal_link_emit_elf64/1, xal_dispatch_init/3, xal_read_input/1, xal_read_input_notry/1, xal_hash_batch_loop/2, xal_hash_worker_fn/2, xal_bucket_add/3, xal_split_batches_loop/4, xal_make_nil_vec_loop/2, xal_spawn_hash_batches/4, xal_insert_hash_batch/2, xal_recv_hash_batches/3, xal_collect_ordered_fstats/4, xal_hash_seq_fstats/3, xal_hash_all_sources/2, xal_read_matching_source/2, xal_read_matching_source_notry/2, xal_scan_matching_source/1, xal_scan_worker_loop/1, xal_scan_pool_loop/3, xal_run_scan_seq/2, xal_spawn_scan_workers/3, xal_run_scan_misses/2, xal_tail_str/2, xal_xao6_entry_name/1, xal_xao6_cmd/1, xal_xao6_missing_err_p/2, xal_compile_one_xao_exec/2, xal_compile_one_xao_nt/7, xal_compile_one_xao/6, xal_exec_iface_job_nt/2, xal_exec_mexp_job_nt/2, xal_exec_compile_job_xao_nt/2, xal_cleanup_atomic_tmps/3, xal_cleanup_job_tmps/2, xal_exec_compile_job_nt/2, xal_exec_compile_job/1, xal_comp_worker_loop/1, xal_comp_pool_loop/3, xal_run_compile_seq/1, xal_spawn_comp_workers/3, xal_run_compile_jobs/2, xal_load_xao2_seq/4, xal_plan_file_name/0, xal_sig_file_name/0, xal_plan_file_name_for/1, xal_sig_file_name_for/1, xal_compiler_cache_key/2, xal_manifest_key_loop/2, xal_manifest_key/2, xal_pack_str_list/2, xal_save_plan/5, xal_has_nul_p/3, xal_bad_rel_segs_p/4, xal_valid_plan_path_p/2, xal_dec_plan_paths/6, xal_try_load_plan/4, xal_prep_sources/7, xal_prep_all_sources/3, xal_merge_summaries/7, xal_merge_all_summaries/4, xal_first_missing_scan/2, xal_skip_exp_field/2, xal_seed_stdlib_sigs/4, xal_merge_top_ord_bin/6, xal_merge_all_sigs_loop/4, xal_merge_all_sigs/4, xal_ext_sig_val/4, xal_collect_externs_bin/7, xal_any_imports_p/1, xal_build_mod_sig_map_loop/5, xal_build_mod_sig_map/4, xal_collect_tbin_set/4, xal_collect_externs_map/7, xal_add_mod_sigs/3, xal_collect_import_externs/6, xal_map_to_alist/3, xal_xif_line_end/3, xal_xif_split_sp/5, xal_xif_parse_sig/1, xal_xif_parse_loop/6, xal_xif_parse/1, xal_xif_path/3, xal_xif_collect_loop/11, xal_xif_load_all/4, xal_ensure_ifaces/9, xal_xif_meta_name/1, xal_xif_dup_metas/4, xal_xif_dup_check/5, xal_xif_index_trigs/3, xal_xif_index_sigs/4, xal_xif_index_loop/6, xal_xif_context/2, xal_xif_seed_gmap/3, xal_xif_self_names/2, xal_xif_add_idxs/3, xal_xif_add_sig/4, xal_xif_add_sig_names/4, xal_xif_scan_cands/7, xal_xif_scan_imports/7, xal_xif_meta_items/3, xal_xif_meta_items_one/2, xal_xif_sig_items/3, xal_xif_pairs/2, xal_xif_cars/2, xal_xif_sort_fx/1, xal_xif_text_for/4, xal_xif_drop_self/3, xal_collect_global_decls_h16/3, xal_mac_tolower/1, xal_mac_delim_p/1, xal_mac_skip_cmt/3, xal_mac_skip_str/3, xal_mac_match_at_p/3, xal_mac_bar_unesc/1, xal_mac_defmacro_byte/1, xal_mac_scan_bar/5, xal_may_have_defmacro_loop/4, xal_may_have_defmacro_p/1, xal_any_has_defmacro_loop/1, xal_package_unit_srcs_loop/3, xal_xme_path/5, xal_xme_collect_loop/11, xal_xme_load_fstats/4, xal_prepare_macro_fstats/7, xal_plan_user_objs/22, xal_plan_all_objs/6, xal_ns_to_ms10/1, xal_fmt_ms10/1, xal_finish_build/6, xal_reap_stale_tmps_script/0, xal_reap_old_format_script/0, xal_prepare_cache_dir/1, xal_sh_resolve_out_script/0, xal_format_cache_alias/1, xal_output_cache_alias/5, xal_output_input_alias_loop/3, xal_output_input_alias/2, xal_norm_target/1, xal_build_manifest_target/6, xal_build_manifest/5, xal_rt_compile_worker/2, xal_join_rt_actor/1, xal_incr_pipeline/17, xal_build_manifest_private/5, xal_emit_rip/5, xal_emit_raw/3, xal_self_test_build_obj2/0, xal_run_self_test_sigs/0, xal_run_self_test_xif/0, xal_st_uniq_link_checks/0, xal_st_cap_roundtrip/1, xal_st_cap_link_checks/0, xal_mktemp_dir/1, xal_rm_temp_dir/1, xal_rc_expected_defs/2, xal_rc_map_same/3, xal_rc_check_text/2, xal_rc_corpus_path/0, xal_st_reader_parity/0, xal_run_self_test/0, xal_parse_cli/2, xalj_hex_nibble/1, xalj_json_esc_char/1, xalj_cont_at_p/5, xalj_utf8_len/3, xalj_json_esc_loop/5, xal_json_esc_loop/4, xal_json_str/1, xal_json_bool/1, xal_print_build_json/1, xal_print_build_text/1, xal_st_name_escape/0, xal_st_hex_ok_p/1, xal_st_cache_checks_1/0, xal_st_cache_dir_checks/1, xal_st_refused_dir_check/1, xal_st_alias_expect_hit/7, xal_st_alias_expect_ok/6, xal_st_cli_alias_reject/8, xal_st_cache_alias_checks/1, xal_st_cache_checks/0, xal_st_a64_xao6_and_parse/0, xal_st_a64_link_and_relocs/0, xal_st_a64_veneer_and_guards/0, xal_st_a64_fwd_veneer_and_guards/0, xal_st_a64_tests/0, xal_run_self_test_all/0, xal_usage_line/0, xal_help_arg_p/1, xa_cli_main/0]).
+-export([xal_min2/2, xal_max2/2, xal_list_len_acc/2, xal_list_len/1, xal_rev_append/2, xal_align_pad/2, xal_page_align_4096/1, xal_slice_opt/3, xal_repeat_chunk/3, xal_zeros/1, xal_nops/1, xal_a64_nops/1, xal_bytes_of_loop/2, xal_bytes_of/1, xal_u32_to_i32/1, xal_check_range/4, xal_check_sec_len/2, xal_read_u32_at/2, xal_read_u64_at/2, xal_read_slice_at/4, xal_read_str_at/2, xal_split_prefix/3, xal_v256_chunks/2, xal_list_to_v256/1, xal_v256_ref/2, xal_u64bin_to_v256_loop/4, xal_u64bin_to_v256/1, xal_str_cmp_loop/4, xal_str_lt_/2, xal_merge_str_car/3, xal_merge_str_pass/2, xal_runs_str_car/3, xal_msort_str_runs/1, xal_sort_by_car_str/1, xal_merge_str_list/3, xal_merge_str_list_pass/2, xal_runs_str_list/3, xal_msort_str_list_runs/1, xal_sort_str_list/1, xal_merge_fx_car/3, xal_merge_fx_pass/2, xal_runs_fx_car/3, xal_msort_fx_runs/1, xal_sort_by_car_fx/1, xal_merge_vdesc/4, xal_merge_vdesc_pass/3, xal_runs_vdesc/4, xal_msort_vdesc_runs/2, xal_sort_vdesc/2, xal_rfind_byte/3, xal_path_dirname/1, xal_path_basename/1, xal_path_join/2, xal_strip_ext/1, xal_is_stem_ok/1, xal_safe_stem_loop/5, xal_safe_stem/2, xal_mkdir_p_loop/3, xal_mkdir_p/1, xal_atomic_write_ts/5, xal_atomic_write/4, xal_mac_msg/2, xal_mac_path/1, xal_read_regular/1, xal_read_regular_notry/1, xal_read_authentic/2, xal_read_authentic_notry/2, xal_authentic_p/2, xal_read_plan_objects/3, xal_atomic_write_auth_ts/6, xal_atomic_write_auth/5, xal_check_ancestors_script/0, xal_cache_secret_script/0, xal_resolve_cache_secret_with_path/0, xal_resolve_cache_secret/0, xal_output_staging/1, xal_publish_elf/2, xal_hex_ch/1, xal_u32_hex8/1, xal_hex_bytes_loop/4, xal_hash16/1, xal_hash8/1, xal_hash16_multi_loop/2, xal_hash16_multi/1, xal_bytes_hex_loop/4, xal_sha256_hex/1, xal_frame_parts_loop/2, xal_sha256_multi_hex/1, xal_hex_nib/1, xal_hex_dec_tail/4, xal_hex_dec_u32/5, xal_hex_decode/3, xal_hex_enc_loop/4, xal_hex_encode/1, xal_parse_int_digits/4, xal_parse_int_slice/3, xal_all_digits_slice/3, xal_is_int_slice/3, xal_parse_u60_digits/4, xal_parse_u60_slice/3, xal_obj_has_local_pfx/1, xal_body_suffix_p/1, xal_body_name_closures/2, xal_is_private_sym/3, xal_is_private_text_sym/2, xal_split_defs_loop/8, xal_split_defs/7, xal_split_cdata_defs_loop/8, xal_split_cdata_defs/3, xal_intern_rels_loop/6, xal_intern_rels/5, xal_pack_rel_pairs_loop/2, xal_pack_rel_pairs/1, xal_tag_off29/2, xal_untag_rel_pairs/2, xal_pack_rel_pairs_a64/1, xal_pack_syms_loop/2, xal_pack_exports_loop/4, xal_has_start_def/1, xal_pack_u64_map_loop/3, xal_pack_u64_map/1, xal_unpack_u64_map_loop/4, xal_unpack_u64_map/1, xal_build_obj_arch/15, xal_build_obj/14, xal_encode_xao2/1, xal_decode_xao2/1, xal_load_xao2_file/2, xal_unpack_syms_v256_loop/4, xal_unpack_syms_v256/1, xal_esc_rep/1, xal_esc_loop/5, xal_esc/1, xal_unesc_loop/5, xal_unesc_slice/3, xal_ser_defs_loop/5, xal_ser_rels_loop/6, xal_read_exp_field_str/2, xal_ser_exports_loop/4, xal_ser_uniq_lines_loop/5, xal_a64_rel_tag/1, xal_ser_a64_rels_loop/5, xal_serialize_xao1/1, xal_is_line_ws/1, xal_skip_ws_l/3, xal_trim_ws_r/3, xal_scan_nonws/3, xal_next_tok/3, xal_parse_def_args/3, xal_parse_rel_args/3, xal_parse_exp_args/3, xal_parse_uniq_args/3, xal_parse_flag_arg/3, xal_check_defs_bounds/5, xal_xao1_finish/2, xal_xao1_sec_len_ok/2, xal_parse_a64_rel_line/7, xal_xao1_line/5, xal_parse_xao1_loop/5, xal_parse_xao1/1, xal_is_lisp_ws/1, xal_is_lisp_delim/1, xal_skip_lisp_str/3, xal_skip_bar_sym/3, xal_bar_name/1, xal_scan_lisp_atom/4, xal_cap_name_mask/1, xal_cap_tok_mask/1, xal_put_nonzero_mask/3, xal_rec_defun/7, xal_finalize_mod_defs_loop/8, xal_mdefs_raw_map/2, xal_flush_mod_refs_loop/3, xal_flush_mod_refs/1, xal_rec_form_def/9, xal_push_decl_tok/2, xal_push_mask_decls_loop/4, xal_decl_start/2, xal_finish_scan_decls/3, xal_scan_in_hdr_p/1, xal_scan_loop/14, xal_skip_shebang/2, xal_scan_sigs/1, xal_pack_top_ord_loop/2, xal_pack_ext_cands_loop/6, xal_pack_imports_loop/3, xal_scan_summary/4, xal_enc_sig_entries/3, xal_save_sig_cache/3, xal_dec_sig_entries/5, xal_load_sig_cache/2, xal_fmt_extern_items/2, xal_format_externs/1, xal_read_manifest_loop/5, xal_dup_def_name/1, xal_dup_scan_forms/4, xal_dup_scan_files/3, xal_dup_parse/1, xal_manifest_dup_err/1, xal_read_manifest/1, xal_pack_ehdr_arch/2, xal_pack_ehdr/1, xal_pack_phdr_align/6, xal_pack_phdr/5, xal_reg_defs_loop/8, xal_reg_defs/5, xal_idx_list/3, xal_detect_arch_loop/3, xal_detect_arch/1, xal_p1_text/9, xal_p1_text_start/3, xal_a64_add_veneer/6, xal_a64_scan_obj_rels/10, xal_build_sym_v256_map/2, xal_a64_scan_objs/8, xal_a64_scan_inits/7, xal_collect_a64_veneers/8, xal_map_fx_keys_eq/3, xal_map_fx_eq/2, xal_p1_layout_a64_loop/5, xal_p1_layout_text/3, xal_p1_cdata_loop/5, xal_p1_cdata/5, xal_p1_gmdata_loop/8, xal_p1_gmdata_start/5, xal_read_exp_va_or_sym/4, xal_collect_exps_obj/9, xal_collect_exps_all/7, xal_collect_exps_fast/2, xal_resolve_obj_syms_loop/8, xal_resolve_obj/4, xal_resolve_all_objs_loop/6, xal_resolve_all_objs/2, xal_has_xclo_sym/1, xal_scan_xclo_defs_loop/7, xal_resolve_lazy_xclo/4, xal_reresolve_missed_objs/5, xal_check_sym_list/4, xal_collect_ext_exp_obj/7, xal_collect_ext_exp_all/5, xal_build_exps_slow_obj/10, xal_build_exps_slow_all/8, xal_build_exps_slow/5, xal_take_n/3, xal_format_missing/1, xal_resolve_target/3, xal_patch_text_loop/11, xal_patch_text_a64_loop/12, xal_patch_cdata_loop/10, xal_exec_patch_job/1, xal_patch_worker_loop/1, xal_patch_pool_loop/4, xal_patch_seq_loop/2, xal_spawn_patch_workers/3, xal_run_patch_jobs/2, xal_build_patch_jobs/9, xal_emit_texts_patched/7, xal_emit_init_calls/4, xal_emit_init_calls_a64/6, xal_emit_a64_veneers/3, xal_emit_cdatas_patched/4, xal_emit_gmdatas/5, xal_count_rels_loop/3, xal_collect_all_uexp_bin/5, xal_collect_all_uexp/2, xal_opt_strip_u/1, xal_parse_rel_sym/1, xal_check_one_uniq/5, xal_check_obj_uniq_rels/6, xal_verify_uniq_links_loop/2, xal_verify_uniq_links/1, xal_collect_cap_info/4, xal_check_one_cap/6, xal_check_obj_cap_rels/7, xal_verify_cap_links_loop/2, xal_verify_cap_links/1, xal_link_xao_objects_with_thresh/5, xal_link_xao_objects/4, xal_link_emit_elf64/1, xal_dispatch_init/3, xal_read_input/1, xal_read_input_notry/1, xal_hash_batch_loop/2, xal_hash_worker_fn/2, xal_bucket_add/3, xal_split_batches_loop/4, xal_make_nil_vec_loop/2, xal_spawn_hash_batches/4, xal_insert_hash_batch/2, xal_recv_hash_batches/3, xal_collect_ordered_fstats/4, xal_hash_seq_fstats/3, xal_hash_all_sources/2, xal_read_matching_source/2, xal_read_matching_source_notry/2, xal_scan_matching_source/1, xal_scan_worker_loop/1, xal_scan_pool_loop/3, xal_run_scan_seq/2, xal_spawn_scan_workers/3, xal_run_scan_misses/2, xal_tail_str/2, xal_xao6_entry_name/1, xal_xao6_cmd/1, xal_xao6_missing_err_p/2, xal_compile_one_xao_exec/2, xal_compile_one_xao_nt/7, xal_compile_one_xao/6, xal_exec_iface_job_nt/2, xal_exec_mexp_job_nt/2, xal_exec_compile_job_xao_nt/2, xal_cleanup_atomic_tmps/3, xal_cleanup_job_tmps/2, xal_exec_compile_job_nt/2, xal_exec_compile_job/1, xal_comp_worker_loop/1, xal_comp_pool_loop/3, xal_run_compile_seq/1, xal_spawn_comp_workers/3, xal_run_compile_jobs/2, xal_load_xao2_seq/4, xal_plan_file_name/0, xal_sig_file_name/0, xal_plan_file_name_for/1, xal_sig_file_name_for/1, xal_compiler_cache_key/2, xal_manifest_key_loop/2, xal_manifest_key/2, xal_pack_str_list/2, xal_save_plan/5, xal_has_nul_p/3, xal_bad_rel_segs_p/4, xal_valid_plan_path_p/2, xal_dec_plan_paths/6, xal_try_load_plan/4, xal_prep_sources/7, xal_prep_all_sources/3, xal_merge_summaries/7, xal_merge_all_summaries/4, xal_first_missing_scan/2, xal_skip_exp_field/2, xal_seed_stdlib_sigs/4, xal_merge_top_ord_bin/6, xal_merge_all_sigs_loop/4, xal_merge_all_sigs/4, xal_ext_sig_val/4, xal_collect_externs_bin/7, xal_any_imports_p/1, xal_build_mod_sig_map_loop/5, xal_build_mod_sig_map/4, xal_collect_tbin_set/4, xal_collect_externs_map/7, xal_add_mod_sigs/3, xal_collect_import_externs/6, xal_map_to_alist/3, xal_xif_line_end/3, xal_xif_split_sp/5, xal_xif_unesc_line_loop/5, xal_xif_unesc_line/3, xal_xif_valid_meta_p/1, xal_xif_valid_stub_p/2, xal_xif_parse_sig/1, xal_xif_parse_loop/6, xal_xif_parse/1, xal_xif_path/3, xal_xif_collect_loop/11, xal_xif_load_all/4, xal_ensure_ifaces/9, xal_xif_meta_name_loop/5, xal_xif_meta_name/1, xal_xif_dup_metas/4, xal_xif_dup_check/5, xal_xif_index_trigs/3, xal_xif_index_sigs/4, xal_xif_index_loop/6, xal_xif_context/2, xal_xif_seed_gmap/3, xal_xif_self_names/2, xal_xif_add_idxs/3, xal_xif_add_sig/4, xal_xif_add_sig_names/4, xal_xif_scan_cands/7, xal_xif_scan_imports/7, xal_xif_meta_items/3, xal_xif_meta_items_one/2, xal_xif_sig_items/3, xal_xif_pairs/2, xal_xif_cars/2, xal_xif_sort_fx/1, xal_xif_text_for/4, xal_xif_drop_self/3, xal_collect_global_decls_h16/3, xal_mac_tolower/1, xal_mac_delim_p/1, xal_mac_skip_cmt/3, xal_mac_skip_str/3, xal_mac_match_at_p/3, xal_mac_bar_unesc/1, xal_mac_defmacro_byte/1, xal_mac_scan_bar/5, xal_may_have_defmacro_loop/4, xal_may_have_defmacro_p/1, xal_any_has_defmacro_loop/1, xal_package_unit_srcs_loop/3, xal_xme_path/5, xal_xme_collect_loop/11, xal_xme_load_fstats/4, xal_prepare_macro_fstats/7, xal_plan_user_objs/22, xal_plan_all_objs/6, xal_ns_to_ms10/1, xal_fmt_ms10/1, xal_finish_build/6, xal_reap_stale_tmps_script/0, xal_reap_old_format_script/0, xal_prepare_cache_dir/1, xal_sh_resolve_out_script/0, xal_format_cache_alias/1, xal_output_cache_alias/5, xal_output_input_alias_loop/3, xal_output_input_alias/2, xal_norm_target/1, xal_build_manifest_target/6, xal_build_manifest/5, xal_rt_compile_worker/2, xal_join_rt_actor/1, xal_incr_pipeline/17, xal_build_manifest_private/5, xal_emit_rip/5, xal_emit_raw/3, xal_self_test_build_obj2/0, xal_run_self_test_sigs/0, xal_run_self_test_xif/0, xal_st_uniq_link_checks/0, xal_st_dollar_u_checks/0, xal_st_cap_roundtrip/1, xal_st_cap_link_checks/0, xal_mktemp_dir/1, xal_rm_temp_dir/1, xal_rc_expected_defs/2, xal_rc_map_same/3, xal_rc_check_text/2, xal_rc_corpus_path/0, xal_st_reader_parity/0, xal_run_self_test/0, xal_parse_cli/2, xalj_hex_nibble/1, xalj_json_esc_char/1, xalj_cont_at_p/5, xalj_utf8_len/3, xalj_json_esc_loop/5, xal_json_esc_loop/4, xal_json_str/1, xal_json_bool/1, xal_print_build_json/1, xal_print_build_text/1, xal_st_name_escape/0, xal_st_hex_ok_p/1, xal_st_cache_checks_1/0, xal_st_cache_dir_checks/1, xal_st_refused_dir_check/1, xal_st_alias_expect_hit/7, xal_st_alias_expect_ok/6, xal_st_cli_alias_reject/8, xal_st_cache_alias_checks/1, xal_st_cache_checks/0, xal_st_a64_xao6_and_parse/0, xal_st_a64_link_and_relocs/0, xal_st_a64_veneer_and_guards/0, xal_st_a64_fwd_veneer_and_guards/0, xal_st_a64_tests/0, xal_run_self_test_all/0, xal_usage_line/0, xal_help_arg_p/1, xa_cli_main/0]).
 
 %% Return the smaller of two fixnum integers.
 xal_min2(A, B) ->
@@ -2443,21 +2443,34 @@ end, Mst, Defuns, Ldefuns, TopOrd),
                                 end
                             end;
                             false -> case ((C =:= 39) orelse (C =:= 96) orelse (C =:= 44)) of
-                                true -> Ni_2 = case ((C =:= 44) andalso (al_wrap((I + 1)) < N) andalso (al_at(S, al_wrap((I + 1))) =:= 64)) of
+                                true -> IsSpl = ((C =:= 44) andalso (al_wrap((I + 1)) < N) andalso (al_at(S, al_wrap((I + 1))) =:= 64)),
+                                Ni_2 = case al_truthy(IsSpl) of
                                     true -> al_wrap((I + 2));
                                     false -> al_wrap((I + 1))
                                 end,
+                                Nrefs = case al_truthy(IsSpl) of
+                                    true -> al_put(Refs, "xa-std-proper-list-p", true);
+                                    false -> Refs
+                                end,
+                                MstS = case al_truthy(IsSpl) of
+                                    true ->
+                                        case al_truthy(InMod) of
+                                            true -> al_put(Mst, 13, al_put(al_at(Mst, 13), "xa-std-proper-list-p", true));
+                                            false -> al_put(Mst, 12, al_put(al_at(Mst, 12), "xa-std-proper-list-p", true))
+                                        end;
+                                    false -> Mst
+                                end,
                                 case (Depth =:= Bdepth) of
-                                    true -> xal_scan_loop(S, Ni_2, N, Depth, ((C =:= 39) orelse (C =:= 96)), 0, 0, "", 0, Defuns, Ldefuns, TopOrd, Refs, Mst);
+                                    true -> xal_scan_loop(S, Ni_2, N, Depth, ((C =:= 39) orelse (C =:= 96)), 0, 0, "", 0, Defuns, Ldefuns, TopOrd, Nrefs, MstS);
                                     false -> case al_truthy(xal_scan_in_hdr_p(Hst)) of
-                                        true -> {values, D2_2, Ld2_2, To2_2, Nmst_2} = xal_rec_form_def(Hkind, Hname, Pc, al_at(Mst, 7), case (Hst =:= 14) of
-    true -> al_at(Mst, 10);
+                                        true -> {values, D2_2, Ld2_2, To2_2, Nmst_2} = xal_rec_form_def(Hkind, Hname, Pc, al_at(MstS, 7), case (Hst =:= 14) of
+    true -> al_at(MstS, 10);
     false -> 0
-end, Mst, Defuns, Ldefuns, TopOrd),
-                                        xal_scan_loop(S, Ni_2, N, Depth, nil, 0, 0, "", 0, D2_2, Ld2_2, To2_2, Refs, Nmst_2);
+end, MstS, Defuns, Ldefuns, TopOrd),
+                                        xal_scan_loop(S, Ni_2, N, Depth, nil, 0, 0, "", 0, D2_2, Ld2_2, To2_2, Nrefs, Nmst_2);
                                         false -> Nmst0_1 = case ((Hst =:= 8) orelse (Hst =:= 7)) of
-                                            true -> xal_push_decl_tok(Mst, al_sub(S, I, Ni_2));
-                                            false -> Mst
+                                            true -> xal_push_decl_tok(MstS, al_sub(S, I, Ni_2));
+                                            false -> MstS
                                         end,
                                         Nmst_3 = case ((Hst =:= 4) andalso (Depth =:= al_wrap((Bdepth + 3)))) of
                                             true -> al_put(Nmst0_1, 8, al_wrap((al_at(Nmst0_1, 8) + 1)));
@@ -2467,7 +2480,7 @@ end, Mst, Defuns, Ldefuns, TopOrd),
                                             true -> Hst;
                                             false -> 0
                                         end,
-                                        xal_scan_loop(S, Ni_2, N, Depth, nil, Nhst_1, Hkind, Hname, Pc, Defuns, Ldefuns, TopOrd, Refs, Nmst_3)
+                                        xal_scan_loop(S, Ni_2, N, Depth, nil, Nhst_1, Hkind, Hname, Pc, Defuns, Ldefuns, TopOrd, Nrefs, Nmst_3)
                                     end
                                 end;
                                 false -> case (C =:= 40) of
@@ -2573,11 +2586,16 @@ end, Mst, Defuns, Ldefuns, TopOrd),
                                             true -> string:lowercase(RawTok);
                                             false -> RawTok
                                         end,
-                                        Nrefs = case al_truthy(IsSym) of
+                                        IsUspl = case al_truthy(IsSym) of true -> (Tok =:= "unquote-splicing"); false -> nil end,
+                                        Nrefs0 = case al_truthy(IsSym) of
                                             true -> al_put(Refs, Tok, true);
                                             false -> Refs
                                         end,
-                                        MstTr = case al_truthy(IsSym) of
+                                        Nrefs_1 = case al_truthy(IsUspl) of
+                                            true -> al_put(Nrefs0, "xa-std-proper-list-p", true);
+                                            false -> Nrefs0
+                                        end,
+                                        MstTr0 = case al_truthy(IsSym) of
                                             true ->
                                                 case al_truthy(InMod) of
                                                     true -> al_put(Mst, 13, al_put(al_at(Mst, 13), Tok, true));
@@ -2585,22 +2603,30 @@ end, Mst, Defuns, Ldefuns, TopOrd),
                                                 end;
                                             false -> Mst
                                         end,
+                                        MstTr = case al_truthy(IsUspl) of
+                                            true ->
+                                                case al_truthy(InMod) of
+                                                    true -> al_put(MstTr0, 13, al_put(al_at(MstTr0, 13), "xa-std-proper-list-p", true));
+                                                    false -> al_put(MstTr0, 12, al_put(al_at(MstTr0, 12), "xa-std-proper-list-p", true))
+                                                end;
+                                            false -> MstTr0
+                                        end,
                                         case (Depth =:= Bdepth) of
-                                            true -> xal_scan_loop(S, E, N, Depth, nil, 0, 0, "", 0, Defuns, Ldefuns, TopOrd, Nrefs, MstTr);
+                                            true -> xal_scan_loop(S, E, N, Depth, nil, 0, 0, "", 0, Defuns, Ldefuns, TopOrd, Nrefs_1, MstTr);
                                             false -> case (Hst =:= 1) of
                                                 true -> case ((Tok =:= "defun") orelse (Tok =:= "def")) of
-                                                    true -> xal_scan_loop(S, E, N, Depth, nil, 2, 1, "", 0, Defuns, Ldefuns, TopOrd, Nrefs, MstTr);
+                                                    true -> xal_scan_loop(S, E, N, Depth, nil, 2, 1, "", 0, Defuns, Ldefuns, TopOrd, Nrefs_1, MstTr);
                                                     false -> case ((Tok =:= "defun-local") orelse (Tok =:= "def-")) of
-                                                        true -> xal_scan_loop(S, E, N, Depth, nil, 2, 2, "", 0, Defuns, Ldefuns, TopOrd, Nrefs, MstTr);
+                                                        true -> xal_scan_loop(S, E, N, Depth, nil, 2, 2, "", 0, Defuns, Ldefuns, TopOrd, Nrefs_1, MstTr);
                                                         false -> case ((not al_truthy(InMod)) andalso (Tok =:= "module")) of
-                                                            true -> xal_scan_loop(S, E, N, Depth, nil, 5, 0, "", 0, Defuns, Ldefuns, TopOrd, Nrefs, MstTr);
+                                                            true -> xal_scan_loop(S, E, N, Depth, nil, 5, 0, "", 0, Defuns, Ldefuns, TopOrd, Nrefs_1, MstTr);
                                                             false -> case (Tok =:= "import") of
-                                                                true -> xal_scan_loop(S, E, N, Depth, nil, 6, 0, "", 0, Defuns, Ldefuns, TopOrd, Nrefs, xal_decl_start(MstTr, "import"));
+                                                                true -> xal_scan_loop(S, E, N, Depth, nil, 6, 0, "", 0, Defuns, Ldefuns, TopOrd, Nrefs_1, xal_decl_start(MstTr, "import"));
                                                                 false -> case (al_truthy(InMod) andalso (Tok =:= "export")) of
-                                                                    true -> xal_scan_loop(S, E, N, Depth, nil, 7, 0, "", 0, Defuns, Ldefuns, TopOrd, Nrefs, xal_decl_start(MstTr, "export"));
+                                                                    true -> xal_scan_loop(S, E, N, Depth, nil, 7, 0, "", 0, Defuns, Ldefuns, TopOrd, Nrefs_1, xal_decl_start(MstTr, "export"));
                                                                     false -> case ((Tok =:= "struct") orelse (Tok =:= "defstruct") orelse (Tok =:= "data") orelse (Tok =:= "defmacro")) of
-                                                                        true -> xal_scan_loop(S, E, N, Depth, nil, 8, 0, "", 0, Defuns, Ldefuns, TopOrd, Nrefs, xal_decl_start(MstTr, Tok));
-                                                                        false -> xal_scan_loop(S, E, N, Depth, nil, 0, 0, "", 0, Defuns, Ldefuns, TopOrd, Nrefs, MstTr)
+                                                                        true -> xal_scan_loop(S, E, N, Depth, nil, 8, 0, "", 0, Defuns, Ldefuns, TopOrd, Nrefs_1, xal_decl_start(MstTr, Tok));
+                                                                        false -> xal_scan_loop(S, E, N, Depth, nil, 0, 0, "", 0, Defuns, Ldefuns, TopOrd, Nrefs_1, MstTr)
                                                                     end
                                                                 end
                                                             end
@@ -2609,13 +2635,13 @@ end, Mst, Defuns, Ldefuns, TopOrd),
                                                 end;
                                                 false -> case (Hst =:= 2) of
                                                     true -> case al_truthy(IsInt) of
-                                                        true -> xal_scan_loop(S, E, N, Depth, nil, 0, 0, "", 0, Defuns, Ldefuns, TopOrd, Nrefs, MstTr);
-                                                        false -> xal_scan_loop(S, E, N, Depth, nil, 3, Hkind, Tok, 0, Defuns, Ldefuns, TopOrd, Nrefs, al_put(al_put(al_put(MstTr, 7, 0), 8, 0), 10, 0))
+                                                        true -> xal_scan_loop(S, E, N, Depth, nil, 0, 0, "", 0, Defuns, Ldefuns, TopOrd, Nrefs_1, MstTr);
+                                                        false -> xal_scan_loop(S, E, N, Depth, nil, 3, Hkind, Tok, 0, Defuns, Ldefuns, TopOrd, Nrefs_1, al_put(al_put(al_put(MstTr, 7, 0), 8, 0), 10, 0))
                                                     end;
                                                     false -> case (Hst =:= 3) of
                                                         true -> case (Tok =:= "nil") of
-                                                            true -> xal_scan_loop(S, E, N, Depth, nil, 9, Hkind, Hname, 0, Defuns, Ldefuns, TopOrd, Nrefs, al_put(al_put(al_put(MstTr, 7, 0), 8, 0), 10, 0));
-                                                            false -> xal_scan_loop(S, E, N, Depth, nil, 0, 0, "", 0, Defuns, Ldefuns, TopOrd, Nrefs, MstTr)
+                                                            true -> xal_scan_loop(S, E, N, Depth, nil, 9, Hkind, Hname, 0, Defuns, Ldefuns, TopOrd, Nrefs_1, al_put(al_put(al_put(MstTr, 7, 0), 8, 0), 10, 0));
+                                                            false -> xal_scan_loop(S, E, N, Depth, nil, 0, 0, "", 0, Defuns, Ldefuns, TopOrd, Nrefs_1, MstTr)
                                                         end;
                                                         false -> case (Hst =:= 4) of
                                                             true -> case (Depth =:= al_wrap((Bdepth + 2))) of
@@ -2624,7 +2650,7 @@ end, Mst, Defuns, Ldefuns, TopOrd),
                                                                         true -> al_wrap((Pc + 1));
                                                                         false -> Pc
                                                                     end,
-                                                                    xal_scan_loop(S, E, N, Depth, nil, 4, Hkind, Hname, Npc, Defuns, Ldefuns, TopOrd, Nrefs, MstTr);
+                                                                    xal_scan_loop(S, E, N, Depth, nil, 4, Hkind, Hname, Npc, Defuns, Ldefuns, TopOrd, Nrefs_1, MstTr);
                                                                 false ->
                                                                     Nmst_10 = case (Depth =:= al_wrap((Bdepth + 3))) of
                                                                         true -> Ptok_1 = al_at(MstTr, 8),
@@ -2647,14 +2673,14 @@ end, Mst, Defuns, Ldefuns, TopOrd),
                                                                             false -> MstTr
                                                                         end
                                                                     end,
-                                                                    xal_scan_loop(S, E, N, Depth, nil, 4, Hkind, Hname, Pc, Defuns, Ldefuns, TopOrd, Nrefs, Nmst_10)
+                                                                    xal_scan_loop(S, E, N, Depth, nil, 4, Hkind, Hname, Pc, Defuns, Ldefuns, TopOrd, Nrefs_1, Nmst_10)
                                                             end;
                                                             false -> case (Hst =:= 5) of
                                                                 true -> case (al_truthy(IsSym) andalso (not (Tok =:= "nil")) andalso (not (Tok =:= "t"))) of
                                                                     true ->
                                                                         Nmst_11 = al_put(al_put(al_put(al_put(al_put(MstTr, 0, Tok), 1, #{}), 2, nil), 5, al_put(al_at(MstTr, 5), Tok, true)), 13, #{}),
-                                                                        xal_scan_loop(S, E, N, Depth, nil, 0, 0, "", 0, Defuns, Ldefuns, TopOrd, Nrefs, Nmst_11);
-                                                                    false -> xal_scan_loop(S, E, N, Depth, nil, 0, 0, "", 0, Defuns, Ldefuns, TopOrd, Nrefs, MstTr)
+                                                                        xal_scan_loop(S, E, N, Depth, nil, 0, 0, "", 0, Defuns, Ldefuns, TopOrd, Nrefs_1, Nmst_11);
+                                                                    false -> xal_scan_loop(S, E, N, Depth, nil, 0, 0, "", 0, Defuns, Ldefuns, TopOrd, Nrefs_1, MstTr)
                                                                 end;
                                                                 false -> case (Hst =:= 6) of
                                                                     true -> Nmst0_3 = xal_push_decl_tok(MstTr, Tok),
@@ -2662,56 +2688,56 @@ end, Mst, Defuns, Ldefuns, TopOrd),
                                                                         true -> al_put(Nmst0_3, 4, al_put(al_at(Nmst0_3, 4), Tok, true));
                                                                         false -> Nmst0_3
                                                                     end,
-                                                                    xal_scan_loop(S, E, N, Depth, nil, 8, 0, "", 0, Defuns, Ldefuns, TopOrd, Nrefs, Nmst_12);
+                                                                    xal_scan_loop(S, E, N, Depth, nil, 8, 0, "", 0, Defuns, Ldefuns, TopOrd, Nrefs_1, Nmst_12);
                                                                     false -> case (Hst =:= 7) of
                                                                         true -> Nmst0_4 = xal_push_decl_tok(MstTr, Tok),
                                                                         Nmst_13 = case (al_truthy(IsSym) andalso (Depth =:= al_wrap((Bdepth + 1))) andalso (not (Tok =:= "nil")) andalso (not (Tok =:= "t"))) of
                                                                             true -> al_put(Nmst0_4, 1, al_put(al_at(Nmst0_4, 1), Tok, true));
                                                                             false -> Nmst0_4
                                                                         end,
-                                                                        xal_scan_loop(S, E, N, Depth, nil, 7, 0, "", 0, Defuns, Ldefuns, TopOrd, Nrefs, Nmst_13);
+                                                                        xal_scan_loop(S, E, N, Depth, nil, 7, 0, "", 0, Defuns, Ldefuns, TopOrd, Nrefs_1, Nmst_13);
                                                                         false -> case (Hst =:= 8) of
-                                                                            true -> xal_scan_loop(S, E, N, Depth, nil, 8, 0, "", 0, Defuns, Ldefuns, TopOrd, Nrefs, xal_push_decl_tok(MstTr, Tok));
+                                                                            true -> xal_scan_loop(S, E, N, Depth, nil, 8, 0, "", 0, Defuns, Ldefuns, TopOrd, Nrefs_1, xal_push_decl_tok(MstTr, Tok));
                                                                             false -> case (Hst =:= 9) of
                                                                                 true -> case (al_truthy(IsSym) andalso (Tok =:= "->")) of
-                                                                                    true -> xal_scan_loop(S, E, N, Depth, nil, 10, Hkind, Hname, Pc, Defuns, Ldefuns, TopOrd, Nrefs, MstTr);
+                                                                                    true -> xal_scan_loop(S, E, N, Depth, nil, 10, Hkind, Hname, Pc, Defuns, Ldefuns, TopOrd, Nrefs_1, MstTr);
                                                                                     false ->
                                                                                         Cm_1 = case al_truthy(IsSym) of
                                                                                             true -> xal_cap_tok_mask(Tok);
                                                                                             false -> 0
                                                                                         end,
                                                                                         {values, D2_7, Ld2_7, To2_7, Nmst_14} = xal_rec_form_def(Hkind, Hname, Pc, al_at(MstTr, 7), Cm_1, MstTr, Defuns, Ldefuns, TopOrd),
-                                                                                        xal_scan_loop(S, E, N, Depth, nil, 0, 0, "", 0, D2_7, Ld2_7, To2_7, Nrefs, Nmst_14)
+                                                                                        xal_scan_loop(S, E, N, Depth, nil, 0, 0, "", 0, D2_7, Ld2_7, To2_7, Nrefs_1, Nmst_14)
                                                                                 end;
                                                                                 false -> case (Hst =:= 10) of
-                                                                                    true -> xal_scan_loop(S, E, N, Depth, nil, 12, Hkind, Hname, Pc, Defuns, Ldefuns, TopOrd, Nrefs, MstTr);
+                                                                                    true -> xal_scan_loop(S, E, N, Depth, nil, 12, Hkind, Hname, Pc, Defuns, Ldefuns, TopOrd, Nrefs_1, MstTr);
                                                                                     false -> case (Hst =:= 11) of
-                                                                                        true -> xal_scan_loop(S, E, N, Depth, nil, 11, Hkind, Hname, Pc, Defuns, Ldefuns, TopOrd, Nrefs, MstTr);
+                                                                                        true -> xal_scan_loop(S, E, N, Depth, nil, 11, Hkind, Hname, Pc, Defuns, Ldefuns, TopOrd, Nrefs_1, MstTr);
                                                                                         false -> case (Hst =:= 12) of
                                                                                             true -> Cm_2 = case al_truthy(IsSym) of
                                                                                                 true -> xal_cap_tok_mask(Tok);
                                                                                                 false -> 0
                                                                                             end,
                                                                                             {values, D2_8, Ld2_8, To2_8, Nmst_15} = xal_rec_form_def(Hkind, Hname, Pc, al_at(MstTr, 7), Cm_2, MstTr, Defuns, Ldefuns, TopOrd),
-                                                                                            xal_scan_loop(S, E, N, Depth, nil, 0, 0, "", 0, D2_8, Ld2_8, To2_8, Nrefs, Nmst_15);
+                                                                                            xal_scan_loop(S, E, N, Depth, nil, 0, 0, "", 0, D2_8, Ld2_8, To2_8, Nrefs_1, Nmst_15);
                                                                                             false -> case (Hst =:= 13) of
                                                                                                 true -> Cm_3 = case (al_truthy(IsSym) andalso (al_len(Tok) >= 2) andalso (al_at(Tok, 0) =:= 33)) of
                                                                                                     true -> xal_cap_tok_mask(Tok);
                                                                                                     false -> -1
                                                                                                 end,
                                                                                                 case (Cm_3 >= 0) of
-                                                                                                    true -> xal_scan_loop(S, E, N, Depth, nil, 14, Hkind, Hname, Pc, Defuns, Ldefuns, TopOrd, Nrefs, al_put(MstTr, 10, Cm_3));
+                                                                                                    true -> xal_scan_loop(S, E, N, Depth, nil, 14, Hkind, Hname, Pc, Defuns, Ldefuns, TopOrd, Nrefs_1, al_put(MstTr, 10, Cm_3));
                                                                                                     false ->
                                                                                                         {values, D2_9, Ld2_9, To2_9, Nmst_16} = xal_rec_form_def(Hkind, Hname, Pc, al_at(MstTr, 7), 0, MstTr, Defuns, Ldefuns, TopOrd),
-                                                                                                        xal_scan_loop(S, E, N, Depth, nil, 0, 0, "", 0, D2_9, Ld2_9, To2_9, Nrefs, Nmst_16)
+                                                                                                        xal_scan_loop(S, E, N, Depth, nil, 0, 0, "", 0, D2_9, Ld2_9, To2_9, Nrefs_1, Nmst_16)
                                                                                                 end;
                                                                                                 false -> case (Hst =:= 14) of
                                                                                                     true -> Cm_4 = case al_truthy(IsSym) of
                                                                                                         true -> (al_at(MstTr, 10) bor xal_cap_tok_mask(Tok));
                                                                                                         false -> al_at(MstTr, 10)
                                                                                                     end,
-                                                                                                    xal_scan_loop(S, E, N, Depth, nil, 14, Hkind, Hname, Pc, Defuns, Ldefuns, TopOrd, Nrefs, al_put(MstTr, 10, Cm_4));
-                                                                                                    false -> xal_scan_loop(S, E, N, Depth, nil, 0, 0, "", 0, Defuns, Ldefuns, TopOrd, Nrefs, MstTr)
+                                                                                                    xal_scan_loop(S, E, N, Depth, nil, 14, Hkind, Hname, Pc, Defuns, Ldefuns, TopOrd, Nrefs_1, al_put(MstTr, 10, Cm_4));
+                                                                                                    false -> xal_scan_loop(S, E, N, Depth, nil, 0, 0, "", 0, Defuns, Ldefuns, TopOrd, Nrefs_1, MstTr)
                                                                                                 end
                                                                                             end
                                                                                         end
@@ -2736,10 +2762,23 @@ end, Mst, Defuns, Ldefuns, TopOrd),
             end
     end.
 
+%% Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent).
+xal_skip_shebang(S, N) ->
+    case ((N >= 2) andalso (al_at(S, 0) =:= 35) andalso (al_at(S, 1) =:= 33)) of
+        true ->
+            Nl = bytes_find_byte(S, 2, 10),
+            case (Nl < 0) of
+                true -> N;
+                false -> al_wrap((Nl + 1))
+            end;
+        false -> 0
+    end.
+
 %% Run the single-pass signature scanner over a source string to produce module/signature metadata.
 % !caps: !try
 xal_scan_sigs(Src) ->
-    xal_scan_loop(Src, 0, al_len(Src), 0, nil, 0, 0, "", 0, #{}, #{}, nil, #{}, al_vec(["", #{}, nil, #{}, #{}, #{}, nil, 0, 0, #{}, 0, #{}, #{}, #{}])).
+    N = al_len(Src),
+    xal_scan_loop(Src, xal_skip_shebang(Src, N), N, 0, nil, 0, 0, "", 0, #{}, #{}, nil, #{}, al_vec(["", #{}, nil, #{}, #{}, #{}, nil, 0, 0, #{}, 0, #{}, #{}, #{}])).
 
 %% Pack ordered (name . arity) public definitions into binary [u32 slen, name, u32 arity] records.
 xal_pack_top_ord_loop(Xs, Acc) ->
@@ -2921,13 +2960,13 @@ xal_load_sig_cache(Key, CachePath) ->
     end.
 
 %% Format externs alist
-%% Format extern signature alist entries (arity plus optional uniqueness and capability masks) as S-expression strings.
+%% Format extern signature alist entries (arity plus optional uniqueness and capability masks) as safely quoted S-expression strings.
 xal_fmt_extern_items(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> lists:reverse(Acc);
         false ->
             E = al_car(Xs),
-            Nm = al_car(E),
+            Nm = format_sexp(al_car(E)),
             V = al_cdr(E),
             Item = case (is_list(V) andalso V =/= []) of
                 true ->
@@ -4392,27 +4431,48 @@ xal_collect_all_uexp(Iobjs, Mp) ->
 end)
     end.
 
-%% Strip the trailing '$u' uniqueness specialization suffix from a mangled symbol name.
-xal_strip_uniq_suffix(S) ->
+%% Return the base name without a trailing '$u' unchecked-entry suffix, or nil if absent.
+xal_opt_strip_u(S) ->
     N = al_len(S),
     case ((N >= 3) andalso al_truthy(string_eq_at(S, al_wrap((N - 2)), "$u"))) of
         true -> al_sub(S, 0, al_wrap((N - 2)));
-        false -> S
+        false -> nil
     end.
 
-%% Classify a relocation symbol as ('fn . name) or ('clo . name) for cross-unit !unique and capability verification.
+%% Classify a relocation symbol as #(kind raw stripped-or-nil); closures never strip '$u' so '*$u' names cannot evade checks.
 xal_parse_rel_sym(Sym) ->
     N = al_len(Sym),
     case ((N >= 5) andalso al_truthy(string_eq_at(Sym, 0, "xfn:"))) of
-        true -> [fn | string:lowercase(xal_strip_uniq_suffix(al_sub(Sym, 4, N)))];
+        true -> Raw = string:lowercase(al_sub(Sym, 4, N)),
+        al_vec([fn, Raw, xal_opt_strip_u(Raw)]);
         false -> case ((N >= 7) andalso al_truthy(string_eq_at(Sym, 0, "xa_fn_"))) of
-            true -> [fn | string:lowercase(xal_strip_uniq_suffix(al_sub(Sym, 6, N)))];
+            true -> Raw_1 = string:lowercase(al_sub(Sym, 6, N)),
+            al_vec([fn, Raw_1, xal_opt_strip_u(Raw_1)]);
             false -> case ((N >= 6) andalso al_truthy(string_eq_at(Sym, 0, "xclo:"))) of
-                true -> [clo | string:lowercase(xal_strip_uniq_suffix(al_sub(Sym, 5, N)))];
+                true -> al_vec([clo, string:lowercase(al_sub(Sym, 5, N)), nil]);
                 false -> case ((N >= 8) andalso al_truthy(string_eq_at(Sym, 0, "xa_clo_"))) of
-                    true -> [clo | string:lowercase(xal_strip_uniq_suffix(al_sub(Sym, 7, N)))];
+                    true -> al_vec([clo, string:lowercase(al_sub(Sym, 7, N)), nil]);
                     false -> nil
                 end
+            end
+        end
+    end.
+
+%% Verify one candidate function name against global UNIQ_EXPORT masks and the caller's UNIQ_CHECKED set.
+xal_check_one_uniq(Kind, Fn, Oi, ObjUchk, AllUexp) ->
+    Exp = maps:get(Fn, AllUexp, nil),
+    case (Exp =:= nil orelse Exp =:= []) of
+        true -> nil;
+        false -> case (Kind =:= clo) of
+            true -> ("Link error: !unique function " ++ Fn ++ " cannot escape as closure across .xao2");
+            false -> case (not (al_car(Exp) =:= Oi)) of
+                true -> Want = al_cdr(Exp),
+                Got = maps:get(Fn, ObjUchk, nil),
+                case (al_truthy(Got) andalso (Got =:= Want)) of
+                    true -> nil;
+                    false -> ("Link error: cross-unit !unique contract mismatch for " ++ Fn)
+                end;
+                false -> nil
             end
         end
     end.
@@ -4427,23 +4487,21 @@ xal_check_obj_uniq_rels(Rbin, Pos, N, Oi, ObjUchk, AllUexp) ->
             case (Parsed =:= nil orelse Parsed =:= []) of
                 true -> xal_check_obj_uniq_rels(Rbin, Npos, N, Oi, ObjUchk, AllUexp);
                 false ->
-                    Kind = al_car(Parsed),
-                    Fn = al_cdr(Parsed),
-                    Exp = maps:get(Fn, AllUexp, nil),
-                    case (Exp =:= nil orelse Exp =:= []) of
-                        true -> xal_check_obj_uniq_rels(Rbin, Npos, N, Oi, ObjUchk, AllUexp);
-                        false -> case (Kind =:= clo) of
-                            true -> ("Link error: !unique function " ++ Fn ++ " cannot escape as closure across .xao2");
-                            false -> case (not (al_car(Exp) =:= Oi)) of
-                                true -> Want = al_cdr(Exp),
-                                Got = maps:get(Fn, ObjUchk, nil),
-                                case (al_truthy(Got) andalso (Got =:= Want)) of
-                                    true -> xal_check_obj_uniq_rels(Rbin, Npos, N, Oi, ObjUchk, AllUexp);
-                                    false -> ("Link error: cross-unit !unique contract mismatch for " ++ Fn)
-                                end;
+                    Kind = al_at(Parsed, 0),
+                    Raw = al_at(Parsed, 1),
+                    Alt = al_at(Parsed, 2),
+                    E1 = xal_check_one_uniq(Kind, Raw, Oi, ObjUchk, AllUexp),
+                    case al_truthy(E1) of
+                        true -> E1;
+                        false ->
+                            E2 = case al_truthy(Alt) of
+                                true -> xal_check_one_uniq(Kind, Alt, Oi, ObjUchk, AllUexp);
+                                false -> nil
+                            end,
+                            case al_truthy(E2) of
+                                true -> E2;
                                 false -> xal_check_obj_uniq_rels(Rbin, Npos, N, Oi, ObjUchk, AllUexp)
                             end
-                        end
                     end
             end
     end.
@@ -4500,6 +4558,44 @@ xal_collect_cap_info(Iobjs, AllCexp, AnyEe, AnyPic) ->
             xal_collect_cap_info(al_cdr(Iobjs), Nce, Nee, Npic)
     end.
 
+%% Verify one candidate function name against global CAP_EXPORT masks and !dyn closure-escape rules.
+xal_check_one_cap(Kind, Fn, Oi, ObjEe, ObjCchk, AllCexp) ->
+    Exp = maps:get(Fn, AllCexp, nil),
+    case (Exp =:= nil orelse Exp =:= []) of
+        true -> nil;
+        false ->
+            Owner = al_car(Exp),
+            Cmask = al_cdr(Exp),
+            case (Kind =:= clo) of
+                true -> case (Owner =:= Oi) of
+                    true ->
+                        case ((Cmask > 0) andalso (not al_truthy(ObjEe))) of
+                            true -> ("Link error: effectful function " ++ Fn ++ " cannot escape as closure across .xao2 without !dyn");
+                            false -> nil
+                        end;
+                    false ->
+                        Got = maps:get(Fn, ObjCchk, nil),
+                        case (Cmask > 0) of
+                            true -> case (al_truthy(ObjEe) andalso (Got =:= Cmask)) of
+                                true -> nil;
+                                false -> ("Link error: effectful function " ++ Fn ++ " cannot escape as closure across .xao2 without !dyn")
+                            end;
+                            false -> case (Got =:= Cmask) of
+                                true -> nil;
+                                false -> ("Link error: cross-unit capability mismatch for " ++ Fn)
+                            end
+                        end
+                end;
+                false -> case (not (Owner =:= Oi)) of
+                    true -> case (maps:get(Fn, ObjCchk, nil) =:= Cmask) of
+                        true -> nil;
+                        false -> ("Link error: cross-unit capability mismatch for " ++ Fn)
+                    end;
+                    false -> nil
+                end
+            end
+    end.
+
 %% Verify cross-unit capability masks and reject effectful closure escapes without !dyn.
 xal_check_obj_cap_rels(Rbin, Pos, N, Oi, ObjEe, ObjCchk, AllCexp) ->
     case (Pos >= N) of
@@ -4510,41 +4606,20 @@ xal_check_obj_cap_rels(Rbin, Pos, N, Oi, ObjEe, ObjCchk, AllCexp) ->
             case (Parsed =:= nil orelse Parsed =:= []) of
                 true -> xal_check_obj_cap_rels(Rbin, Npos, N, Oi, ObjEe, ObjCchk, AllCexp);
                 false ->
-                    Kind = al_car(Parsed),
-                    Fn = al_cdr(Parsed),
-                    Exp = maps:get(Fn, AllCexp, nil),
-                    case (Exp =:= nil orelse Exp =:= []) of
-                        true -> xal_check_obj_cap_rels(Rbin, Npos, N, Oi, ObjEe, ObjCchk, AllCexp);
+                    Kind = al_at(Parsed, 0),
+                    Raw = al_at(Parsed, 1),
+                    Alt = al_at(Parsed, 2),
+                    E1 = xal_check_one_cap(Kind, Raw, Oi, ObjEe, ObjCchk, AllCexp),
+                    case al_truthy(E1) of
+                        true -> E1;
                         false ->
-                            Owner = al_car(Exp),
-                            Cmask = al_cdr(Exp),
-                            case (Kind =:= clo) of
-                                true -> case (Owner =:= Oi) of
-                                    true ->
-                                        case ((Cmask > 0) andalso (not al_truthy(ObjEe))) of
-                                            true -> ("Link error: effectful function " ++ Fn ++ " cannot escape as closure across .xao2 without !dyn");
-                                            false -> xal_check_obj_cap_rels(Rbin, Npos, N, Oi, ObjEe, ObjCchk, AllCexp)
-                                        end;
-                                    false ->
-                                        Got = maps:get(Fn, ObjCchk, nil),
-                                        case (Cmask > 0) of
-                                            true -> case (al_truthy(ObjEe) andalso (Got =:= Cmask)) of
-                                                true -> xal_check_obj_cap_rels(Rbin, Npos, N, Oi, ObjEe, ObjCchk, AllCexp);
-                                                false -> ("Link error: effectful function " ++ Fn ++ " cannot escape as closure across .xao2 without !dyn")
-                                            end;
-                                            false -> case (Got =:= Cmask) of
-                                                true -> xal_check_obj_cap_rels(Rbin, Npos, N, Oi, ObjEe, ObjCchk, AllCexp);
-                                                false -> ("Link error: cross-unit capability mismatch for " ++ Fn)
-                                            end
-                                        end
-                                end;
-                                false -> case (not (Owner =:= Oi)) of
-                                    true -> case (maps:get(Fn, ObjCchk, nil) =:= Cmask) of
-                                        true -> xal_check_obj_cap_rels(Rbin, Npos, N, Oi, ObjEe, ObjCchk, AllCexp);
-                                        false -> ("Link error: cross-unit capability mismatch for " ++ Fn)
-                                    end;
-                                    false -> xal_check_obj_cap_rels(Rbin, Npos, N, Oi, ObjEe, ObjCchk, AllCexp)
-                                end
+                            E2 = case al_truthy(Alt) of
+                                true -> xal_check_one_cap(Kind, Alt, Oi, ObjEe, ObjCchk, AllCexp);
+                                false -> nil
+                            end,
+                            case al_truthy(E2) of
+                                true -> E2;
+                                false -> xal_check_obj_cap_rels(Rbin, Npos, N, Oi, ObjEe, ObjCchk, AllCexp)
                             end
                     end
             end
@@ -5546,9 +5621,9 @@ xal_load_xao2_seq(Key, Paths, VerifiedRaws, Acc) ->
 xal_plan_file_name() ->
     "_plan_v2.bin".
 
-%% Return the default x86-64 binary signature cache filename (_sigs_v6.bin).
+%% Return the default x86-64 binary signature cache filename (_sigs_v7.bin).
 xal_sig_file_name() ->
-    "_sigs_v6.bin".
+    "_sigs_v7.bin".
 
 %% Return the target-qualified binary plan cache filename so x86-64 and AArch64 caches stay isolated.
 xal_plan_file_name_for(Target) ->
@@ -5560,8 +5635,8 @@ xal_plan_file_name_for(Target) ->
 %% Return the target-qualified binary signature cache filename for the active target architecture.
 xal_sig_file_name_for(Target) ->
     case ((Target =:= nil orelse Target =:= []) orelse (Target =:= "x86_64-linux")) of
-        true -> "_sigs_v6.bin";
-        false -> ("_sigs_v6_" ++ Target ++ ".bin")
+        true -> "_sigs_v7.bin";
+        false -> ("_sigs_v7_" ++ Target ++ ".bin")
     end.
 
 %% Derive the compiler coherence key by SHA-256 hashing the format tag, target, and exact compiler binary bytes.
@@ -5982,23 +6057,105 @@ xal_xif_line_end(Text, Pos, N) ->
         false -> Nl
     end.
 
-%% Split an XIF1 'T' trigger line on ASCII spaces into a list of trigger symbol names.
+%% Split an XIF1 'T' trigger line on ASCII spaces and unescape each token, failing closed on malformed escapes.
 xal_xif_split_sp(S, I, N, Start, Acc) ->
     case (I >= N) of
-        true -> lists:reverse(case (Start < N) of
-    true -> [al_sub(S, Start, N) | Acc];
-    false -> Acc
-end);
+        true -> case (Start < N) of
+            true ->
+                U = xal_unesc_slice(S, Start, N),
+                case (U =:= nil orelse U =:= []) of
+                    true -> {values, nil, "Malformed interface trigger line"};
+                    false -> {values, lists:reverse([U | Acc]), nil}
+                end;
+            false -> {values, lists:reverse(Acc), nil}
+        end;
         false -> case (al_at(S, I) =:= 32) of
-            true -> xal_xif_split_sp(S, al_wrap((I + 1)), N, al_wrap((I + 1)), case (Start < I) of
-    true -> [al_sub(S, Start, I) | Acc];
-    false -> Acc
-end);
+            true -> case (Start < I) of
+                true ->
+                    U_1 = xal_unesc_slice(S, Start, I),
+                    case (U_1 =:= nil orelse U_1 =:= []) of
+                        true -> {values, nil, "Malformed interface trigger line"};
+                        false -> xal_xif_split_sp(S, al_wrap((I + 1)), N, al_wrap((I + 1)), [U_1 | Acc])
+                    end;
+                false -> xal_xif_split_sp(S, al_wrap((I + 1)), N, al_wrap((I + 1)), Acc)
+            end;
             false -> xal_xif_split_sp(S, al_wrap((I + 1)), N, Start, Acc)
         end
     end.
 
+%% Reverse single-line XIF1 payload escapes (\\, \n, \r) on s[a,b), returning nil on malformed escapes or raw CR/LF.
+xal_xif_unesc_line_loop(S, I, B, Start, Acc) ->
+    case (I >= B) of
+        true -> bytes_concat(lists:reverse([al_sub(S, Start, B) | Acc]));
+        false -> case ((al_at(S, I) =:= 10) orelse (al_at(S, I) =:= 13)) of
+            true -> nil;
+            false -> case (not (al_at(S, I) =:= 92)) of
+                true -> xal_xif_unesc_line_loop(S, al_wrap((I + 1)), B, Start, Acc);
+                false -> case (al_wrap((I + 1)) >= B) of
+                    true -> nil;
+                    false -> C = al_at(S, al_wrap((I + 1))),
+                    Rep = case (C =:= 92) of
+                        true -> "\\";
+                        false -> case (C =:= 110) of
+                            true -> "\n";
+                            false -> case (C =:= 114) of
+                                true -> "\r";
+                                false -> nil
+                            end
+                        end
+                    end,
+                    case (Rep =:= nil orelse Rep =:= []) of
+                        true -> nil;
+                        false -> xal_xif_unesc_line_loop(S, al_wrap((I + 2)), B, al_wrap((I + 2)), [Rep | [al_sub(S, Start, I) | Acc]])
+                    end
+                end
+            end
+        end
+    end.
+
+%% Decode an escaped XIF1 'M' or 'S' payload slice, returning nil if framing escapes are malformed.
+xal_xif_unesc_line(S, A, B) ->
+    case (A >= B) of
+        true -> nil;
+        false -> xal_xif_unesc_line_loop(S, A, B, A, nil)
+    end.
+
+%% Validate that an unescaped XIF1 'M' payload parses as exactly one __xa_struct_meta or __xa_data_meta form.
+% !caps: !try
+xal_xif_valid_meta_p(M) ->
+    R = al_try(fun() -> parse_lisp(M) end),
+    case (not (al_at(R, 0) =:= ok)) of
+        true -> nil;
+        false ->
+            Fs = al_at(R, 1),
+            case (is_list(Fs) andalso Fs =/= []) of true -> case al_null(al_cdr(Fs)) of true -> begin
+                F = al_car(Fs),
+                case (is_list(F) andalso F =/= []) of true -> case is_atom(al_car(F)) of true -> begin
+                    H = string:lowercase(al_str(al_car(F))),
+                    ((H =:= "__xa_struct_meta") orelse (H =:= "__xa_data_meta"))
+                end; false -> nil end; false -> nil end
+            end; false -> nil end; false -> nil end
+    end.
+
+%% Validate that an unescaped XIF1 'S' stub parses as exactly one def/defun matching the declared signature name.
+% !caps: !try
+xal_xif_valid_stub_p(Name, Stub) ->
+    R = al_try(fun() -> parse_lisp(Stub) end),
+    case (not (al_at(R, 0) =:= ok)) of
+        true -> nil;
+        false ->
+            Fs = al_at(R, 1),
+            case (is_list(Fs) andalso Fs =/= []) of true -> case al_null(al_cdr(Fs)) of true -> begin
+                F = al_car(Fs),
+                case (is_list(F) andalso F =/= []) of true -> case is_atom(al_car(F)) of true -> case al_truthy(begin
+    H = string:lowercase(al_str(al_car(F))),
+    ((H =:= "def") orelse (H =:= "defun"))
+end) of true -> (al_pairp(al_cdr(F)) andalso is_atom(al_nth(1, F)) andalso al_pairp(al_cdr(al_cdr(F))) andalso (string:lowercase(al_str(al_nth(1, F))) =:= string:lowercase(Name))); false -> nil end; false -> nil end; false -> nil end
+            end; false -> nil end; false -> nil end
+    end.
+
 %% S line body "name arity stub": returns (vec name arity stub-text) or nil
+% !caps: !try
 xal_xif_parse_sig(Body) ->
     N = al_len(Body),
     S1 = string_find(Body, " ", 0),
@@ -6010,13 +6167,23 @@ xal_xif_parse_sig(Body) ->
                 true -> nil;
                 false -> case (not al_truthy(xal_is_int_slice(Body, al_wrap((S1 + 1)), S2))) of
                     true -> nil;
-                    false -> {values, Ar, Ok} = xal_parse_int_slice(Body, al_wrap((S1 + 1)), S2),
-                    al_vec([al_sub(Body, 0, S1), Ar, al_sub(Body, al_wrap((S2 + 1)), N)])
+                    false -> Nm = xal_unesc_slice(Body, 0, S1),
+                    Stub = xal_xif_unesc_line(Body, al_wrap((S2 + 1)), N),
+                    case ((Nm =:= nil orelse Nm =:= []) orelse (Stub =:= nil orelse Stub =:= [])) of
+                        true -> nil;
+                        false ->
+                            {values, Ar, Ok} = xal_parse_int_slice(Body, al_wrap((S1 + 1)), S2),
+                            case (al_truthy(Ok) andalso (Ar >= 0) andalso al_truthy(xal_xif_valid_stub_p(Nm, Stub))) of
+                                true -> al_vec([Nm, Ar, Stub]);
+                                false -> nil
+                            end
+                    end
                 end
             end
     end.
 
 %% Parses interface text -> (values (vec trigs metas sigs) err). metas: sexp texts, sigs: (vec name ar stub) in order.
+% !caps: !try
 xal_xif_parse_loop(Text, Pos, N, Trigs, Metas, Sigs) ->
     case (Pos >= N) of
         true -> {values, al_vec([Trigs, lists:reverse(Metas), lists:reverse(Sigs)]), nil};
@@ -6029,9 +6196,17 @@ xal_xif_parse_loop(Text, Pos, N, Trigs, Metas, Sigs) ->
                     C = al_at(Text, Pos),
                     case ((al_wrap((E - Pos)) > 1) andalso (al_at(Text, al_wrap((Pos + 1))) =:= 32)) of
                         true -> case (C =:= 84) of
-                            true -> xal_xif_parse_loop(Text, Nxt, N, xal_xif_split_sp(Text, al_wrap((Pos + 2)), E, al_wrap((Pos + 2)), nil), Metas, Sigs);
+                            true -> {values, Ts, Terr} = xal_xif_split_sp(Text, al_wrap((Pos + 2)), E, al_wrap((Pos + 2)), nil),
+                            case al_truthy(Terr) of
+                                true -> {values, nil, Terr};
+                                false -> xal_xif_parse_loop(Text, Nxt, N, Ts, Metas, Sigs)
+                            end;
                             false -> case (C =:= 77) of
-                                true -> xal_xif_parse_loop(Text, Nxt, N, Trigs, [al_sub(Text, al_wrap((Pos + 2)), E) | Metas], Sigs);
+                                true -> M = xal_xif_unesc_line(Text, al_wrap((Pos + 2)), E),
+                                case (al_truthy(M) andalso al_truthy(xal_xif_valid_meta_p(M))) of
+                                    true -> xal_xif_parse_loop(Text, Nxt, N, Trigs, [M | Metas], Sigs);
+                                    false -> {values, nil, "Malformed interface metadata line"}
+                                end;
                                 false -> case (C =:= 83) of
                                     true -> Sg = xal_xif_parse_sig(al_sub(Text, al_wrap((Pos + 2)), E)),
                                     case al_truthy(Sg) of
@@ -6051,6 +6226,7 @@ xal_xif_parse_loop(Text, Pos, N, Trigs, Metas, Sigs) ->
     end.
 
 %% Validate the 'XIF1\n' header and parse a cached module interface into triggers, metas, and typed signatures.
+% !caps: !try
 xal_xif_parse(Text) ->
     case (not al_truthy(string_eq_at(Text, 0, "XIF1\n"))) of
         true -> {values, nil, "Invalid interface header"};
@@ -6059,7 +6235,7 @@ xal_xif_parse(Text) ->
 
 %% Compute the content-addressed cache filename ('xif_<hash>.xif') for a unit's interface file.
 xal_xif_path(CacheDir, CompKey, H16) ->
-    xal_path_join(CacheDir, ("xif_" ++ xal_hash16_multi([CompKey, "xif2", H16]) ++ ".xif")).
+    xal_path_join(CacheDir, ("xif_" ++ xal_hash16_multi([CompKey, "xif3", H16]) ++ ".xif")).
 
 %% Probe HMAC-authenticated .xif interface files for all units and enqueue 'iface' compile jobs for misses.
 % !caps: (!fs-ro !try)
@@ -6119,15 +6295,45 @@ xal_ensure_ifaces(OrigPaths, Paths, Hashes, Sizes, CompKey, CacheDir, CompilerBi
 %% defining the same name with different layouts would silently share the type
 %% tag and confuse every cross-module accessor. Modules that only USE a type
 %% carry no meta for it, so they are unaffected.
+%% Unescape the first double-quoted string literal in an XIF1 'M' metadata S-expression.
+xal_xif_meta_name_loop(M, I, N, Start, Acc) ->
+    case (I >= N) of
+        true -> nil;
+        false -> case (al_at(M, I) =:= 34) of
+            true -> bytes_concat(lists:reverse([al_sub(M, Start, I) | Acc]));
+            false -> case (al_at(M, I) =:= 92) of
+                true -> case (al_wrap((I + 1)) >= N) of
+                    true -> nil;
+                    false ->
+                        C = al_at(M, al_wrap((I + 1))),
+                        Rep = case (C =:= 110) of
+                            true -> "\n";
+                            false -> case (C =:= 116) of
+                                true -> "\t";
+                                false -> case (C =:= 114) of
+                                    true -> "\r";
+                                    false -> case (C =:= 34) of
+                                        true -> "\"";
+                                        false -> case (C =:= 92) of
+                                            true -> "\\";
+                                            false -> al_sub(M, al_wrap((I + 1)), al_wrap((I + 2)))
+                                        end
+                                    end
+                                end
+                            end
+                        end,
+                        xal_xif_meta_name_loop(M, al_wrap((I + 2)), N, al_wrap((I + 2)), [Rep | [al_sub(M, Start, I) | Acc]])
+                end;
+                false -> xal_xif_meta_name_loop(M, al_wrap((I + 1)), N, Start, Acc)
+            end
+        end
+    end.
+
 %% Extract the double-quoted struct/data type name from an XIF1 'M' metadata S-expression.
 xal_xif_meta_name(M) ->
     Q1 = string_find(M, "\"", 0),
-    Q2 = case (Q1 >= 0) of
-        true -> string_find(M, "\"", al_wrap((Q1 + 1)));
-        false -> -1
-    end,
-    case ((Q1 >= 0) andalso (Q2 > Q1)) of
-        true -> al_sub(M, al_wrap((Q1 + 1)), Q2);
+    case (Q1 >= 0) of
+        true -> xal_xif_meta_name_loop(M, al_wrap((Q1 + 1)), al_len(M), al_wrap((Q1 + 1)), nil);
         false -> nil
     end.
 
@@ -6275,13 +6481,13 @@ xal_xif_meta_items_one(Metas, Acc) ->
         false -> xal_xif_meta_items_one(al_cdr(Metas), [("(xif-meta " ++ al_car(Metas) ++ ")\n") | Acc])
     end.
 
-%% Format sorted referenced sibling signatures into '(xif-sig "<name>" <arity> <stub>)' entries.
+%% Format sorted referenced sibling signatures into '(xif-sig "<name>" <arity> <stub>)' entries with escaped string literals.
 xal_xif_sig_items(Names, Smap, Acc) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> Acc;
         false ->
             R = maps:get(al_car(Names), Smap, nil),
-            xal_xif_sig_items(al_cdr(Names), Smap, [bytes_concat(["(xif-sig \"", al_car(Names), "\" ", al_str(al_at(R, 1)), " ", al_at(R, 2), ")\n"]) | Acc])
+            xal_xif_sig_items(al_cdr(Names), Smap, [bytes_concat(["(xif-sig ", format_sexp(al_car(Names)), " ", al_str(al_at(R, 1)), " ", al_at(R, 2), ")\n"]) | Acc])
     end.
 
 %% Pair each fixnum unit index with a dummy value so xal-sort-by-car-fx can sort indices.
@@ -6483,7 +6689,9 @@ xal_may_have_defmacro_loop(S, I, N, PrevDelim) ->
 xal_may_have_defmacro_p(S) ->
     case (S =:= nil orelse S =:= []) of
         true -> nil;
-        false -> xal_may_have_defmacro_loop(S, 0, al_len(S), true)
+        false ->
+            N = al_len(S),
+            xal_may_have_defmacro_loop(S, xal_skip_shebang(S, N), N, true)
     end.
 
 %% Check all TOCTOU-verified manifest sources to see if any unit contains a defmacro.
@@ -6676,8 +6884,8 @@ xal_plan_user_objs(OrigPaths, Paths, Hashes, Sizes, Sums, Idx, CompilerBin, Comp
             Exts = xal_sort_by_car_str(xal_xif_drop_self(ExtsRaw, xal_xif_self_names(al_at(Selfrec, 2), #{}), nil)),
             ExtBytes = (xal_format_externs(Exts) ++ xal_xif_text_for(Idx, Cbin, Ibin, Ictx)),
             KeyParts = case (al_len(GlobalDeclsH16) =:= 0) of
-                true -> [CompilerKey, "xif2", ObjId, SrcH16, ExtBytes];
-                false -> [CompilerKey, "xif2", ObjId, SrcH16, ExtBytes, GlobalDeclsH16]
+                true -> [CompilerKey, "xif3", ObjId, SrcH16, ExtBytes];
+                false -> [CompilerKey, "xif3", ObjId, SrcH16, ExtBytes, GlobalDeclsH16]
             end,
             Key16 = xal_hash16_multi(KeyParts),
             RawStem = xal_strip_ext(xal_path_basename(OrigPath)),
@@ -7217,95 +7425,106 @@ xal_run_self_test_sigs() ->
                     true -> "Self-test failed: comment or string leaked into referenced_syms";
                     false -> case maps:is_key("quoted-fn", Df) of
                         true -> "Self-test failed: quoted-fn wrongly recorded as defun";
-                        false -> case (not (ExtStr =:= "((ext-fn . 1) (mut 1 . 1) (log1 1 0 . 1) (um 2 1 . 257))\n")) of
+                        false -> case (not (ExtStr =:= "((\"ext-fn\" . 1) (\"mut\" 1 . 1) (\"log1\" 1 0 . 1) (\"um\" 2 1 . 257))\n")) of
                             true -> ("Self-test failed: bad format-externs: " ++ ExtStr);
-                            false -> case (not al_truthy(xal_is_int_slice("99999999999999999999", 0, 20))) of
-                                true -> "Self-test failed: BigInt token should scan as integer";
-                                false -> ModSample = bytes_concat(["(import base)\n", "(module util.math (export add typed)\n", "  (import helper :as h)\n", "  (def- priv (x) x)\n", "  (def unexp () 1)\n", "  (def add (a b) (+ a b))\n", "  (def typed ((x i64) (y (vec i64))) -> i64 (+ x 1)))\n"]),
-                                Msig = xal_scan_sigs(ModSample),
-                                Mdf = al_at(Msig, 0),
-                                Mldf = al_at(Msig, 1),
-                                Mimps = al_at(Msig, 4),
-                                case (not ((al_len(Mdf) =:= 2) andalso (maps:get("util.math/add", Mdf, nil) =:= 2) andalso (maps:get("util.math/typed", Mdf, nil) =:= 2))) of
-                                    true -> "Self-test failed: bad module exported defuns map";
-                                    false -> case (not ((al_len(Mldf) =:= 2) andalso (maps:get("util.math/priv", Mldf, nil) =:= 1) andalso (maps:get("util.math/unexp", Mldf, nil) =:= 0))) of
-                                        true -> "Self-test failed: bad module local-defuns map";
-                                        false -> case (not (maps:is_key("base", Mimps) andalso maps:is_key("helper", Mimps))) of
-                                            true -> "Self-test failed: missing module imports";
-                                            false -> {values, _Ov, OkOv} = xal_parse_int_slice("99999999999999999999", 0, 20),
-                                            case al_truthy(OkOv) of
-                                                true -> "Self-test failed: integer overflow was not rejected";
-                                                false ->
-                                                    {values, _O1, EW} = xal_parse_cli(["--workers", "65"], al_vec(["", "", "", "", 4, 180224, nil, nil, "x86_64-linux"])),
-                                                    case (EW =:= nil orelse EW =:= []) of
-                                                        true -> "Self-test failed: --workers 65 was not rejected";
+                            false -> case al_truthy(begin
+    EvilNm = "z . 0)) ((xif-sig \"id-vec\" 1 (def id-vec (v) -> !vec nil))) ;",
+    EvilExt = xal_format_externs([[EvilNm | 0]]),
+    ParsedE = parse_lisp(EvilExt),
+    (not ((is_list(ParsedE) andalso ParsedE =/= []) andalso al_null(al_cdr(ParsedE)) andalso al_pairp(al_car(ParsedE)) andalso al_null(al_cdr(al_car(ParsedE))) andalso (al_car(al_car(al_car(ParsedE))) =:= EvilNm) andalso (al_cdr(al_car(al_car(ParsedE))) =:= 0)))
+end) of
+                                true -> "Self-test failed: xal-format-externs did not neutralize symbol injection";
+                                false -> case (not maps:is_key("xa-std-proper-list-p", al_at(xal_scan_sigs("(def f (xs) `(1 ,@xs))\n"), 3))) of
+                                    true -> "Self-test failed: ,@ splice scanner missed xa-std-proper-list-p ref";
+                                    false -> case (not al_truthy(xal_is_int_slice("99999999999999999999", 0, 20))) of
+                                        true -> "Self-test failed: BigInt token should scan as integer";
+                                        false -> ModSample = bytes_concat(["(import base)\n", "(module util.math (export add typed)\n", "  (import helper :as h)\n", "  (def- priv (x) x)\n", "  (def unexp () 1)\n", "  (def add (a b) (+ a b))\n", "  (def typed ((x i64) (y (vec i64))) -> i64 (+ x 1)))\n"]),
+                                        Msig = xal_scan_sigs(ModSample),
+                                        Mdf = al_at(Msig, 0),
+                                        Mldf = al_at(Msig, 1),
+                                        Mimps = al_at(Msig, 4),
+                                        case (not ((al_len(Mdf) =:= 2) andalso (maps:get("util.math/add", Mdf, nil) =:= 2) andalso (maps:get("util.math/typed", Mdf, nil) =:= 2))) of
+                                            true -> "Self-test failed: bad module exported defuns map";
+                                            false -> case (not ((al_len(Mldf) =:= 2) andalso (maps:get("util.math/priv", Mldf, nil) =:= 1) andalso (maps:get("util.math/unexp", Mldf, nil) =:= 0))) of
+                                                true -> "Self-test failed: bad module local-defuns map";
+                                                false -> case (not (maps:is_key("base", Mimps) andalso maps:is_key("helper", Mimps))) of
+                                                    true -> "Self-test failed: missing module imports";
+                                                    false -> {values, _Ov, OkOv} = xal_parse_int_slice("99999999999999999999", 0, 20),
+                                                    case al_truthy(OkOv) of
+                                                        true -> "Self-test failed: integer overflow was not rejected";
                                                         false ->
-                                                            {values, _O2, EB} = xal_parse_cli(["--bss-size", "268435457"], al_vec(["", "", "", "", 4, 180224, nil, nil, "x86_64-linux"])),
-                                                            case (EB =:= nil orelse EB =:= []) of
-                                                                true -> "Self-test failed: --bss-size > 256MiB was not rejected";
+                                                            {values, _O1, EW} = xal_parse_cli(["--workers", "65"], al_vec(["", "", "", "", 4, 180224, nil, nil, "x86_64-linux"])),
+                                                            case (EW =:= nil orelse EW =:= []) of
+                                                                true -> "Self-test failed: --workers 65 was not rejected";
                                                                 false ->
-                                                                    XifErr = xal_run_self_test_xif(),
-                                                                    case al_truthy(XifErr) of
-                                                                        true -> XifErr;
+                                                                    {values, _O2, EB} = xal_parse_cli(["--bss-size", "268435457"], al_vec(["", "", "", "", 4, 180224, nil, nil, "x86_64-linux"])),
+                                                                    case (EB =:= nil orelse EB =:= []) of
+                                                                        true -> "Self-test failed: --bss-size > 256MiB was not rejected";
                                                                         false ->
-                                                                            SA1 = al_at(xal_scan_sigs("(struct pt (x i64))\n"), 7),
-                                                                            SA2 = al_at(xal_scan_sigs("(struct pt (x i64) (y i64))\n"), 7),
-                                                                            SB1 = al_at(xal_scan_sigs("(data box (Box (v i64)))\n"), 7),
-                                                                            SB2 = al_at(xal_scan_sigs("(data box (Box (v i64)) Empty)\n"), 7),
-                                                                            SC1 = al_at(xal_scan_sigs("(defmacro m (x) x)\n"), 7),
-                                                                            SC2 = al_at(xal_scan_sigs("(defmacro m (x) (+ x 1))\n"), 7),
-                                                                            SD1 = al_at(xal_scan_sigs("(module foo (export a) (import b :only (x) :as c) (def a () 1))\n"), 7),
-                                                                            SD2 = al_at(xal_scan_sigs("(module foo (export a) (import b :only (x y) :as c) (def a () 1))\n"), 7),
-                                                                            SD3 = al_at(xal_scan_sigs("(module foo (export a) (import b :only (x) :as d) (def a () 1))\n"), 7),
-                                                                            SD4 = al_at(xal_scan_sigs("(module foo (export a e) (import b :only (x) :as c) (def a () 1))\n"), 7),
-                                                                            Cmap0 = al_put(#{}, "u.aln", xal_scan_summary("(struct pt (x i64))\n(def f () 1)\n", 30, 7, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")),
-                                                                            Blob = xal_enc_sig_entries(["u.aln"], Cmap0, [bytes_u32(1), "XSG7"]),
-                                                                            Cmap1 = xal_dec_sig_entries(Blob, 8, al_len(Blob), 1, #{}),
-                                                                            SumU = xal_scan_summary("(def mut ((v !vec)) -> !vec v)\n", 31, 1, "1111111111111111111111111111111111111111111111111111111111111111"),
-                                                                            SumS = xal_scan_summary("(def mut ((v vec)) -> vec v)\n", 30, 1, "2222222222222222222222222222222222222222222222222222222222222222"),
-                                                                            UmapU = xal_unpack_u64_map(al_at(SumU, 8)),
-                                                                            UmapS = xal_unpack_u64_map(al_at(SumS, 8)),
-                                                                            ExtU = xal_format_externs([["mut" | xal_ext_sig_val("mut", 1, UmapU, #{})]]),
-                                                                            ExtS = xal_format_externs([["mut" | xal_ext_sig_val("mut", 1, UmapS, #{})]]),
-                                                                            SumM = xal_scan_summary("(def mfn ((a i64) (b !i64-vec) (c (vec i64)) (d !map (> (len d) 0))) -> i64 0)\n", 79, 1, "3333333333333333333333333333333333333333333333333333333333333333"),
-                                                                            UmapM = xal_unpack_u64_map(al_at(SumM, 8)),
-                                                                            SumMod = xal_scan_summary("(module um (export mu) (def mu ((v !vec)) -> !vec v) (def hu ((v !vec)) v))\n", 73, 1, "4444444444444444444444444444444444444444444444444444444444444444"),
-                                                                            UmapMod = xal_unpack_u64_map(al_at(SumMod, 8)),
-                                                                            SumC0 = xal_scan_summary("(def cfn (x) x)\n", 15, 1, "5555555555555555555555555555555555555555555555555555555555555555"),
-                                                                            SumC1 = xal_scan_summary("(def cfn (x) !io (print x))\n", 27, 1, "6666666666666666666666666666666666666666666666666666666666666666"),
-                                                                            SumC2 = xal_scan_summary("(def cret ((x i64)) -> (vec i64) (!fs-ro !dyn) x)\n", 50, 1, "7777777777777777777777777777777777777777777777777777777777777777"),
-                                                                            SumC3 = xal_scan_summary("(def cnil nil -> (i64 (> result 0)) (!io !try) 1)\n", 49, 1, "8888888888888888888888888888888888888888888888888888888888888888"),
-                                                                            SumCm = xal_scan_summary("(module cm (export cpub) (def cpub () !exec 1) (def chid () !net 2))\n", 73, 1, "9999999999999999999999999999999999999999999999999999999999999999"),
-                                                                            CpmC0 = xal_unpack_u64_map(al_at(SumC0, 9)),
-                                                                            CpmC1 = xal_unpack_u64_map(al_at(SumC1, 9)),
-                                                                            CpmC2 = xal_unpack_u64_map(al_at(SumC2, 9)),
-                                                                            CpmC3 = xal_unpack_u64_map(al_at(SumC3, 9)),
-                                                                            CpmCm = xal_unpack_u64_map(al_at(SumCm, 9)),
-                                                                            Ccache0 = al_put(#{}, "c.aln", SumC1),
-                                                                            Cblob = xal_enc_sig_entries(["c.aln"], Ccache0, [bytes_u32(1), "XSG7"]),
-                                                                            Ccache1 = xal_dec_sig_entries(Cblob, 8, al_len(Cblob), 1, #{}),
-                                                                            SumMm = xal_scan_summary("(module m (def helper () 99))\n(module n (export g) (def g () (helper)))\n", 72, 1, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
-                                                                            SumMmLoc = xal_scan_summary("(module m (def helper () 99) (def f () (helper)))\n", 50, 1, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
-                                                                            HlpTok = (bytes_u32(6) ++ "helper"),
-                                                                            case ((string_find(al_at(SumMm, 5), HlpTok, 0) < 0) orelse (string_find(al_at(SumMmLoc, 5), HlpTok, 0) >= 0)) of
-                                                                                true -> "Self-test failed: cross-module top-level extern hidden by sibling module def";
-                                                                                false -> case ((SA1 =:= SA2) orelse (SB1 =:= SB2) orelse (SC1 =:= SC2) orelse (SD1 =:= SD2) orelse (SD1 =:= SD3) orelse (SD1 =:= SD4) orelse (not (al_at(maps:get("u.aln", Cmap1, nil), 7) =:= SA1))) of
-                                                                                    true -> "Self-test failed: XSG7 decl signature mismatch";
-                                                                                    false -> case ((not (maps:get("mut", UmapU, nil) =:= 1)) orelse maps:is_key("mut", UmapS) orelse (al_at(SumU, 7) =:= al_at(SumS, 7)) orelse (not (maps:get("mfn", UmapM, nil) =:= 10)) orelse (not (maps:get("um/mu", UmapMod, nil) =:= 1)) orelse maps:is_key("um/hu", UmapMod)) of
-                                                                                        true -> "Self-test failed: !unique umask extraction or hash invalidation";
-                                                                                        false -> case ((not (ExtU =:= "((mut 1 . 1))\n")) orelse (not (ExtS =:= "((mut . 1))\n"))) of
-                                                                                            true -> ("Self-test failed: !unique externs formatting: " ++ ExtU ++ " / " ++ ExtS);
-                                                                                            false -> case (maps:is_key("cfn", CpmC0) orelse (not (maps:get("cfn", CpmC1, nil) =:= 1)) orelse (al_at(SumC0, 7) =:= al_at(SumC1, 7)) orelse (not (maps:get("cret", CpmC2, nil) =:= 258)) orelse (not (maps:get("cnil", CpmC3, nil) =:= 129)) orelse (not (maps:get("cm/cpub", CpmCm, nil) =:= 16)) orelse maps:is_key("cm/chid", CpmCm) orelse (not (al_at(maps:get("c.aln", Ccache1, nil), 9) =:= al_at(SumC1, 9)))) of
-                                                                                                true -> "Self-test failed: effect cap cmask scan, hash invalidation, or XSG7 cap round-trip";
-                                                                                                false -> nil
+                                                                            XifErr = xal_run_self_test_xif(),
+                                                                            case al_truthy(XifErr) of
+                                                                                true -> XifErr;
+                                                                                false ->
+                                                                                    SA1 = al_at(xal_scan_sigs("(struct pt (x i64))\n"), 7),
+                                                                                    SA2 = al_at(xal_scan_sigs("(struct pt (x i64) (y i64))\n"), 7),
+                                                                                    SB1 = al_at(xal_scan_sigs("(data box (Box (v i64)))\n"), 7),
+                                                                                    SB2 = al_at(xal_scan_sigs("(data box (Box (v i64)) Empty)\n"), 7),
+                                                                                    SC1 = al_at(xal_scan_sigs("(defmacro m (x) x)\n"), 7),
+                                                                                    SC2 = al_at(xal_scan_sigs("(defmacro m (x) (+ x 1))\n"), 7),
+                                                                                    SD1 = al_at(xal_scan_sigs("(module foo (export a) (import b :only (x) :as c) (def a () 1))\n"), 7),
+                                                                                    SD2 = al_at(xal_scan_sigs("(module foo (export a) (import b :only (x y) :as c) (def a () 1))\n"), 7),
+                                                                                    SD3 = al_at(xal_scan_sigs("(module foo (export a) (import b :only (x) :as d) (def a () 1))\n"), 7),
+                                                                                    SD4 = al_at(xal_scan_sigs("(module foo (export a e) (import b :only (x) :as c) (def a () 1))\n"), 7),
+                                                                                    Cmap0 = al_put(#{}, "u.aln", xal_scan_summary("(struct pt (x i64))\n(def f () 1)\n", 30, 7, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")),
+                                                                                    Blob = xal_enc_sig_entries(["u.aln"], Cmap0, [bytes_u32(1), "XSG7"]),
+                                                                                    Cmap1 = xal_dec_sig_entries(Blob, 8, al_len(Blob), 1, #{}),
+                                                                                    SumU = xal_scan_summary("(def mut ((v !vec)) -> !vec v)\n", 31, 1, "1111111111111111111111111111111111111111111111111111111111111111"),
+                                                                                    SumS = xal_scan_summary("(def mut ((v vec)) -> vec v)\n", 30, 1, "2222222222222222222222222222222222222222222222222222222222222222"),
+                                                                                    UmapU = xal_unpack_u64_map(al_at(SumU, 8)),
+                                                                                    UmapS = xal_unpack_u64_map(al_at(SumS, 8)),
+                                                                                    ExtU = xal_format_externs([["mut" | xal_ext_sig_val("mut", 1, UmapU, #{})]]),
+                                                                                    ExtS = xal_format_externs([["mut" | xal_ext_sig_val("mut", 1, UmapS, #{})]]),
+                                                                                    SumM = xal_scan_summary("(def mfn ((a i64) (b !i64-vec) (c (vec i64)) (d !map (> (len d) 0))) -> i64 0)\n", 79, 1, "3333333333333333333333333333333333333333333333333333333333333333"),
+                                                                                    UmapM = xal_unpack_u64_map(al_at(SumM, 8)),
+                                                                                    SumMod = xal_scan_summary("(module um (export mu) (def mu ((v !vec)) -> !vec v) (def hu ((v !vec)) v))\n", 73, 1, "4444444444444444444444444444444444444444444444444444444444444444"),
+                                                                                    UmapMod = xal_unpack_u64_map(al_at(SumMod, 8)),
+                                                                                    SumC0 = xal_scan_summary("(def cfn (x) x)\n", 15, 1, "5555555555555555555555555555555555555555555555555555555555555555"),
+                                                                                    SumC1 = xal_scan_summary("(def cfn (x) !io (print x))\n", 27, 1, "6666666666666666666666666666666666666666666666666666666666666666"),
+                                                                                    SumC2 = xal_scan_summary("(def cret ((x i64)) -> (vec i64) (!fs-ro !dyn) x)\n", 50, 1, "7777777777777777777777777777777777777777777777777777777777777777"),
+                                                                                    SumC3 = xal_scan_summary("(def cnil nil -> (i64 (> result 0)) (!io !try) 1)\n", 49, 1, "8888888888888888888888888888888888888888888888888888888888888888"),
+                                                                                    SumCm = xal_scan_summary("(module cm (export cpub) (def cpub () !exec 1) (def chid () !net 2))\n", 73, 1, "9999999999999999999999999999999999999999999999999999999999999999"),
+                                                                                    CpmC0 = xal_unpack_u64_map(al_at(SumC0, 9)),
+                                                                                    CpmC1 = xal_unpack_u64_map(al_at(SumC1, 9)),
+                                                                                    CpmC2 = xal_unpack_u64_map(al_at(SumC2, 9)),
+                                                                                    CpmC3 = xal_unpack_u64_map(al_at(SumC3, 9)),
+                                                                                    CpmCm = xal_unpack_u64_map(al_at(SumCm, 9)),
+                                                                                    Ccache0 = al_put(#{}, "c.aln", SumC1),
+                                                                                    Cblob = xal_enc_sig_entries(["c.aln"], Ccache0, [bytes_u32(1), "XSG7"]),
+                                                                                    Ccache1 = xal_dec_sig_entries(Cblob, 8, al_len(Cblob), 1, #{}),
+                                                                                    SumMm = xal_scan_summary("(module m (def helper () 99))\n(module n (export g) (def g () (helper)))\n", 72, 1, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                                                                                    SumMmLoc = xal_scan_summary("(module m (def helper () 99) (def f () (helper)))\n", 50, 1, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+                                                                                    HlpTok = (bytes_u32(6) ++ "helper"),
+                                                                                    case ((string_find(al_at(SumMm, 5), HlpTok, 0) < 0) orelse (string_find(al_at(SumMmLoc, 5), HlpTok, 0) >= 0)) of
+                                                                                        true -> "Self-test failed: cross-module top-level extern hidden by sibling module def";
+                                                                                        false -> case ((SA1 =:= SA2) orelse (SB1 =:= SB2) orelse (SC1 =:= SC2) orelse (SD1 =:= SD2) orelse (SD1 =:= SD3) orelse (SD1 =:= SD4) orelse (not (al_at(maps:get("u.aln", Cmap1, nil), 7) =:= SA1))) of
+                                                                                            true -> "Self-test failed: XSG7 decl signature mismatch";
+                                                                                            false -> case ((not (maps:get("mut", UmapU, nil) =:= 1)) orelse maps:is_key("mut", UmapS) orelse (al_at(SumU, 7) =:= al_at(SumS, 7)) orelse (not (maps:get("mfn", UmapM, nil) =:= 10)) orelse (not (maps:get("um/mu", UmapMod, nil) =:= 1)) orelse maps:is_key("um/hu", UmapMod)) of
+                                                                                                true -> "Self-test failed: !unique umask extraction or hash invalidation";
+                                                                                                false -> case ((not (ExtU =:= "((\"mut\" 1 . 1))\n")) orelse (not (ExtS =:= "((\"mut\" . 1))\n"))) of
+                                                                                                    true -> ("Self-test failed: !unique externs formatting: " ++ ExtU ++ " / " ++ ExtS);
+                                                                                                    false -> case (maps:is_key("cfn", CpmC0) orelse (not (maps:get("cfn", CpmC1, nil) =:= 1)) orelse (al_at(SumC0, 7) =:= al_at(SumC1, 7)) orelse (not (maps:get("cret", CpmC2, nil) =:= 258)) orelse (not (maps:get("cnil", CpmC3, nil) =:= 129)) orelse (not (maps:get("cm/cpub", CpmCm, nil) =:= 16)) orelse maps:is_key("cm/chid", CpmCm) orelse (not (al_at(maps:get("c.aln", Ccache1, nil), 9) =:= al_at(SumC1, 9)))) of
+                                                                                                        true -> "Self-test failed: effect cap cmask scan, hash invalidation, or XSG7 cap round-trip";
+                                                                                                        false -> nil
+                                                                                                    end
+                                                                                                end
                                                                                             end
                                                                                         end
                                                                                     end
-                                                                                end
                                                                             end
                                                                     end
                                                             end
                                                     end
+                                                end
                                             end
                                         end
                                     end
@@ -7318,19 +7537,31 @@ xal_run_self_test_sigs() ->
         end
     end.
 
-%% Interface (XIF1) protocol: trigger/meta/sig lines parse, bad input is rejected
+%% Interface (XIF1) protocol: trigger/meta/sig lines parse, escaped weird names round-trip, bad input is rejected
+% !caps: !try
 xal_run_self_test_xif() ->
-    Txt = bytes_concat(["XIF1\n", "T pt make-pt mod:m\n", "M (__xa_struct_meta \"pt\" 1 (0) 0 (any) nil)\n", "S make-pt 1 (def make-pt ((x any)) -> pt nil)\n"]),
+    Txt = bytes_concat(["XIF1\n", "T pt make-pt mod:m a\\sb\n", "M (__xa_struct_meta \"pt\" 1 (0) 0 (any) nil)\n", "S make-pt 1 (def make-pt ((x any)) -> pt nil)\n", "S a\\s\"b 1 (def |a \"b| ((x i64)) -> i64 nil)\n"]),
     {values, Rec, Err} = xal_xif_parse(Txt),
     case al_truthy(Err) of
         true -> ("Self-test failed: interface parse: " ++ Err);
-        false -> case (not ((al_at(Rec, 0) =:= ["pt", "make-pt", "mod:m"]) andalso (xal_list_len(al_at(Rec, 1)) =:= 1) andalso (al_car(al_at(Rec, 1)) =:= "(__xa_struct_meta \"pt\" 1 (0) 0 (any) nil)") andalso (xal_list_len(al_at(Rec, 2)) =:= 1) andalso (al_at(al_car(al_at(Rec, 2)), 0) =:= "make-pt") andalso (al_at(al_car(al_at(Rec, 2)), 1) =:= 1) andalso (al_at(al_car(al_at(Rec, 2)), 2) =:= "(def make-pt ((x any)) -> pt nil)"))) of
+        false -> case (not ((al_at(Rec, 0) =:= ["pt", "make-pt", "mod:m", "a b"]) andalso (xal_list_len(al_at(Rec, 1)) =:= 1) andalso (al_car(al_at(Rec, 1)) =:= "(__xa_struct_meta \"pt\" 1 (0) 0 (any) nil)") andalso (xal_list_len(al_at(Rec, 2)) =:= 2) andalso (al_at(al_car(al_at(Rec, 2)), 0) =:= "make-pt") andalso (al_at(al_car(al_at(Rec, 2)), 1) =:= 1) andalso (al_at(al_car(al_at(Rec, 2)), 2) =:= "(def make-pt ((x any)) -> pt nil)") andalso (al_at(al_car(al_cdr(al_at(Rec, 2))), 0) =:= "a \"b") andalso (xal_xif_meta_name("(__xa_struct_meta \"p\\\"t\" 1)") =:= "p\"t"))) of
             true -> "Self-test failed: bad interface record";
-            false -> {values, _R2, E2} = xal_xif_parse("XIF0\n"),
-            {values, _R3, E3} = xal_xif_parse("XIF1\nS broken\n"),
-            case (al_truthy(E2) andalso al_truthy(E3)) of
-                true -> nil;
-                false -> "Self-test failed: malformed interface accepted"
+            false -> Smap = al_put(#{}, "a \"b", al_vec([0, 1, "(def |a \"b| ((x i64)) -> i64 nil)"])),
+            Sits = xal_xif_sig_items(["a \"b"], Smap, nil),
+            ParsedS = parse_lisp(al_car(Sits)),
+            case (not ((is_list(ParsedS) andalso ParsedS =/= []) andalso al_null(al_cdr(ParsedS)) andalso (al_nth(1, al_car(ParsedS)) =:= "a \"b"))) of
+                true -> "Self-test failed: xal-xif-sig-items did not escape quote in name";
+                false ->
+                    {values, _R2, E2} = xal_xif_parse("XIF0\n"),
+                    {values, _R3, E3} = xal_xif_parse("XIF1\nS broken\n"),
+                    {values, _R4, E4} = xal_xif_parse("XIF1\nS f 1 (def g (x) nil)\n"),
+                    {values, _R5, E5} = xal_xif_parse("XIF1\nS f 1 (def f (x) nil) (def h () nil)\n"),
+                    {values, _R6, E6} = xal_xif_parse("XIF1\nM (def bogus () 1)\n"),
+                    {values, _R7, E7} = xal_xif_parse("XIF1\nT bad\\q\n"),
+                    case (al_truthy(E2) andalso al_truthy(E3) andalso al_truthy(E4) andalso al_truthy(E5) andalso al_truthy(E6) andalso al_truthy(E7)) of
+                        true -> nil;
+                        false -> "Self-test failed: malformed interface accepted"
+                    end
             end
         end
     end.
@@ -7408,7 +7639,7 @@ end);
                                                                                 true -> "Self-test failed: defmacro detector broke on semicolon inside |...|";
                                                                                 false -> case al_truthy(xal_may_have_defmacro_p("(def |f| () 1e999)\n(def |a\\|defmacro| () 1)")) of
                                                                                     true -> "Self-test failed: defmacro detector false positive on |...|";
-                                                                                    false -> nil
+                                                                                    false -> xal_st_dollar_u_checks()
                                                                                 end
                                                                             end
                                                                         end
@@ -7424,6 +7655,75 @@ end);
                                 end
                             end
                     end
+            end
+    end.
+
+%% Verify functions literally named '*$u' cannot bypass cross-unit !unique or capability verification.
+% !caps: (!fs !exec !actors !try)
+xal_st_dollar_u_checks() ->
+    {values, Qu1, Eu1} = xal_st_cap_roundtrip("XAO1 o_du1_\nINIT NONE\nTEXT_LEN 1\nTEXT_HEX c3\nTEXT_DEF xfn:mut$u 0\nTEXT_DEF xfn:mut$u$u 0\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nUNIQ_EXPORT mut$u 1\nEND\n"),
+    {values, Qu2m, Eu2m} = xal_st_cap_roundtrip("XAO1 o_du2m_\nINIT NONE\nTEXT_LEN 5\nTEXT_HEX e800000000\nTEXT_DEF _start 0\nTEXT_REL32 1 xfn:mut$u\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nEND\n"),
+    {values, Qu2u, Eu2u} = xal_st_cap_roundtrip("XAO1 o_du2u_\nINIT NONE\nTEXT_LEN 5\nTEXT_HEX e800000000\nTEXT_DEF _start 0\nTEXT_REL32 1 xfn:mut$u$u\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nEND\n"),
+    {values, Qu2c, Eu2c} = xal_st_cap_roundtrip("XAO1 o_du2c_\nINIT NONE\nTEXT_LEN 7\nTEXT_HEX 488d0500000000\nTEXT_DEF _start 0\nTEXT_REL32 3 xclo:mut$u\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nEND\n"),
+    {values, Qu2k, Eu2k} = xal_st_cap_roundtrip("XAO1 o_du2k_\nINIT NONE\nTEXT_LEN 5\nTEXT_HEX e800000000\nTEXT_DEF _start 0\nTEXT_REL32 1 xfn:mut$u\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nUNIQ_CHECKED mut$u 1\nEND\n"),
+    {values, Qc1, Ec1} = xal_st_cap_roundtrip("XAO1 o_dc1_\nINIT NONE\nTEXT_LEN 1\nTEXT_HEX c3\nTEXT_DEF xfn:evil$u 0\nTEXT_DEF xfn:evil$u$u 0\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nCAP_EXPORT evil$u 17\nEND\n"),
+    {values, Qc2m, Ec2m} = xal_st_cap_roundtrip("XAO1 o_dc2m_\nINIT NONE\nTEXT_LEN 5\nTEXT_HEX e800000000\nTEXT_DEF _start 0\nTEXT_REL32 1 xfn:evil$u\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nEND\n"),
+    {values, Qc2u, Ec2u} = xal_st_cap_roundtrip("XAO1 o_dc2u_\nINIT NONE\nTEXT_LEN 5\nTEXT_HEX e800000000\nTEXT_DEF _start 0\nTEXT_REL32 1 xfn:evil$u$u\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nEND\n"),
+    {values, Qc2c, Ec2c} = xal_st_cap_roundtrip("XAO1 o_dc2c_\nINIT NONE\nTEXT_LEN 7\nTEXT_HEX 488d0500000000\nTEXT_DEF _start 0\nTEXT_REL32 3 xclo:evil$u\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nCAP_CHECKED evil$u 17\nEND\n"),
+    {values, Qc2k, Ec2k} = xal_st_cap_roundtrip("XAO1 o_dc2k_\nINIT NONE\nTEXT_LEN 5\nTEXT_HEX e800000000\nTEXT_DEF _start 0\nTEXT_REL32 1 xfn:evil$u\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nCAP_CHECKED evil$u 17\nEND\n"),
+    case (al_truthy(Eu1) orelse al_truthy(Eu2m) orelse al_truthy(Eu2u) orelse al_truthy(Eu2c) orelse al_truthy(Eu2k) orelse al_truthy(Ec1) orelse al_truthy(Ec2m) orelse al_truthy(Ec2u) orelse al_truthy(Ec2c) orelse al_truthy(Ec2k)) of
+        true -> "Self-test failed: XAO round-trip error in $u-suffix security test";
+        false ->
+            Um = xal_verify_uniq_links(xal_idx_list([Qu1, Qu2m], 0, nil)),
+            Uu = xal_verify_uniq_links(xal_idx_list([Qu1, Qu2u], 0, nil)),
+            Uc = xal_verify_uniq_links(xal_idx_list([Qu1, Qu2c], 0, nil)),
+            Uk = xal_verify_uniq_links(xal_idx_list([Qu1, Qu2k], 0, nil)),
+            Cm = xal_verify_cap_links(xal_idx_list([Qc1, Qc2m], 0, nil)),
+            Cu = xal_verify_cap_links(xal_idx_list([Qc1, Qc2u], 0, nil)),
+            Cc = xal_verify_cap_links(xal_idx_list([Qc1, Qc2c], 0, nil)),
+            Ck = xal_verify_cap_links(xal_idx_list([Qc1, Qc2k], 0, nil)),
+            case (not (Um =:= "Link error: cross-unit !unique contract mismatch for mut$u")) of
+                true -> ("Self-test failed: *$u checked uniq bypass not caught: " ++ case al_truthy(Um) of
+    true -> Um;
+    false -> "nil"
+end);
+                false -> case (not (Uu =:= "Link error: cross-unit !unique contract mismatch for mut$u")) of
+                    true -> ("Self-test failed: *$u unchecked uniq bypass not caught: " ++ case al_truthy(Uu) of
+    true -> Uu;
+    false -> "nil"
+end);
+                    false -> case (not (Uc =:= "Link error: !unique function mut$u cannot escape as closure across .xao2")) of
+                        true -> ("Self-test failed: *$u closure uniq bypass not caught: " ++ case al_truthy(Uc) of
+    true -> Uc;
+    false -> "nil"
+end);
+                        false -> case al_truthy(Uk) of
+                            true -> ("Self-test failed: valid *$u UNIQ_CHECKED rejected: " ++ Uk);
+                            false -> case (not (Cm =:= "Link error: cross-unit capability mismatch for evil$u")) of
+                                true -> ("Self-test failed: *$u checked cap bypass not caught: " ++ case al_truthy(Cm) of
+    true -> Cm;
+    false -> "nil"
+end);
+                                false -> case (not (Cu =:= "Link error: cross-unit capability mismatch for evil$u")) of
+                                    true -> ("Self-test failed: *$u unchecked cap bypass not caught: " ++ case al_truthy(Cu) of
+    true -> Cu;
+    false -> "nil"
+end);
+                                    false -> case (not (Cc =:= "Link error: effectful function evil$u cannot escape as closure across .xao2 without !dyn")) of
+                                        true -> ("Self-test failed: *$u closure cap bypass not caught: " ++ case al_truthy(Cc) of
+    true -> Cc;
+    false -> "nil"
+end);
+                                        false -> case al_truthy(Ck) of
+                                            true -> ("Self-test failed: valid *$u CAP_CHECKED rejected: " ++ Ck);
+                                            false -> nil
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
             end
     end.
 
@@ -7642,13 +7942,26 @@ xal_st_reader_parity() ->
         true -> nil;
         false -> xal_rc_check_text("corpus", read_file(Cp))
     end,
+    SbSrc = "#!/usr/bin/env alien-run ; (def in-shebang () 0) \"\n(def sb-f (x) (+ x 1))\n",
+    E4 = xal_rc_check_text("shebang", SbSrc),
+    SbRefs = al_at(xal_scan_sigs(SbSrc), 3),
+    E5 = case (maps:is_key("in-shebang", SbRefs) orelse maps:is_key("alien-run", SbRefs)) of
+        true -> "shebang: shebang line text leaked into references";
+        false -> nil
+    end,
     case (not (E1 =:= nil orelse E1 =:= [])) of
         true -> E1;
         false -> case (not (E2 =:= nil orelse E2 =:= [])) of
             true -> E2;
             false -> case (not (E3 =:= nil orelse E3 =:= [])) of
                 true -> E3;
-                false -> nil
+                false -> case (not (E4 =:= nil orelse E4 =:= [])) of
+                    true -> E4;
+                    false -> case (not (E5 =:= nil orelse E5 =:= [])) of
+                        true -> E5;
+                        false -> nil
+                    end
+                end
             end
         end
     end.

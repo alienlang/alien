@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 479 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 490 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -7,8 +7,35 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
+def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
+def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
 def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
-def al_eq(a, b): return a is b or (isinstance(a, int) and isinstance(b, int) and a == b)  # eq: identity (numbers by value)
+def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
+    if a is b: return True
+    if (a is None or a is False) and (b is None or b is False): return True
+    return True if (type(a) is int and type(b) is int and a == b) else None
+def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
+    if a is b: return True
+    if (a is None or a is False) and (b is None or b is False): return True
+    if type(a) is not type(b): return None
+    if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
+    if isinstance(a, dict):
+        if len(a) != len(b): return None
+        bm = {(type(bk), bk): (bk, bv) for bk, bv in b.items()}
+        for k, v in a.items():
+            hit = bm.get((type(k), k))
+            if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
+        return True
+    if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
+    return True if a == b else None
+def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error
+    if type(a) is int and type(b) is int: return a // b
+    if type(a) is float and type(b) is float:
+        if b == 0.0:
+            if a == 0.0 or a != a: return float("nan")
+            return float("-inf") if ((a < 0.0) != (str(b) == "-0.0")) else float("inf")
+        return a / b
+    raise TypeError("Cannot mix integer and float operands")
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
@@ -27,7 +54,7 @@ def xa_air_err(msg):
 
 # Tests whether an AIR result pair represents an error (car is nil).
 def xa_air_err_p(res):
-    return (head(res) is None)
+    return al_bool((head(res) is None))
 
 # Converts a Lisp list into a fixed-length vector, handling the empty-list case.
 def xa_air_list_to_vec(xs):
@@ -64,7 +91,7 @@ def xa_air_ident_str(x):
 # Extracts a valid SSA value identifier, rejecting empty names and the reserved boolean t.
 def xa_air_val_ident_str(x):
     s = xa_air_ident_str(x)
-    if ((s is None) or (s == "t")):
+    if ((s is None) or al_equal(s, "t")):
         return None
     else:
         return s
@@ -75,14 +102,14 @@ def xa_air_sym_repr(s):
         return xa_std_format_sexp(s)
     else:
         low = string_downcase(s)
-        if ((low == "nil") or (low == "t")):
+        if (al_equal(low, "nil") or al_equal(low, "t")):
             return xa_std_sym_bar_esc(s, 0, al_len(s), ["|"])
         else:
             return xa_std_sym_repr(s)
 
 # Tests whether an ASCII byte code is a valid hexadecimal digit (0-9, a-f, A-F).
 def xa_air_hex_char_p(c):
-    return (((c >= 48) and (c <= 57)) or (((c >= 97) and (c <= 102)) or ((c >= 65) and (c <= 70))))
+    return ((al_bool((c >= 48)) and al_bool((c <= 57))) or ((al_bool((c >= 97)) and al_bool((c <= 102))) or (al_bool((c >= 65)) and al_bool((c <= 70)))))
 
 # Tail-recursively checks that all remaining characters from the given index are hex digits.
 def xa_air_hex_digits_loop(s, i, n):
@@ -101,7 +128,7 @@ def xa_air_hex_imm_p(s):
     else:
         c0 = al_at(s, 0)
         c1 = al_at(s, 1)
-        if ((c0 == 35) and ((c1 == 120) or (c1 == 88))):
+        if (al_num_eq(c0, 35) and (al_num_eq(c1, 120) or al_num_eq(c1, 88))):
             return xa_air_hex_digits_loop(s, 2, n)
         else:
             return None
@@ -270,48 +297,48 @@ def xa_air_young_max():
 
 # Maps each AIR scalar type name to its byte width (0 for b1, -1 if unknown).
 def xa_air_scalar_type_bytes(ty):
-    if (ty == "val"):
+    if al_equal(ty, "val"):
         return 8
-    elif (ty == "i64"):
+    elif al_equal(ty, "i64"):
         return 8
-    elif (ty == "f64"):
+    elif al_equal(ty, "f64"):
         return 8
-    elif (ty == "ptr"):
+    elif al_equal(ty, "ptr"):
         return 8
-    elif (ty == "i32"):
+    elif al_equal(ty, "i32"):
         return 4
-    elif (ty == "f32"):
+    elif al_equal(ty, "f32"):
         return 4
-    elif (ty == "i16"):
+    elif al_equal(ty, "i16"):
         return 2
-    elif (ty == "i8"):
+    elif al_equal(ty, "i8"):
         return 1
-    elif (ty == "b1"):
+    elif al_equal(ty, "b1"):
         return 0
     else:
         return -1
 
 # Tests whether a scalar type is a valid SIMD vector lane element (i8..i64, f32, f64).
 def xa_air_vec_elem_type_p(ty):
-    return ((ty == "i64") or ((ty == "i32") or ((ty == "i16") or ((ty == "i8") or ((ty == "f64") or (ty == "f32"))))))
+    return (al_equal(ty, "i64") or (al_equal(ty, "i32") or (al_equal(ty, "i16") or (al_equal(ty, "i8") or (al_equal(ty, "f64") or al_equal(ty, "f32"))))))
 
 # Validates that an AIR type is a known scalar or a (vec elem lanes) with 1..65536 lanes.
 def xa_air_type_valid_p(ty):
     if stringp(ty):
-        return (xa_air_scalar_type_bytes(ty) >= 0)
-    elif (pairp(ty) and (head(ty) == sym("vec")) and pairp(tail(ty)) and pairp(tail(tail(ty))) and (tail(tail(tail(ty))) is None)):
+        return al_bool((xa_air_scalar_type_bytes(ty) >= 0))
+    elif (pairp(ty) and al_equal(head(ty), sym("vec")) and pairp(tail(ty)) and pairp(tail(tail(ty))) and (tail(tail(tail(ty))) is None)):
         elem = nth(1, ty)
         lanes = nth(2, ty)
-        return (((numberp(lanes) and ((lanes >= 1) and (lanes <= 65536))) if al_truthy(xa_air_vec_elem_type_p(elem)) else None) if stringp(elem) else None)
+        return (((numberp(lanes) and (al_bool((lanes >= 1)) and al_bool((lanes <= 65536)))) if al_truthy(xa_air_vec_elem_type_p(elem)) else None) if stringp(elem) else None)
     else:
         return None
 
 # Checks structural equality between two normalized AIR scalar or vector types.
 def xa_air_type_eq_p(t1, t2):
     if (stringp(t1) and stringp(t2)):
-        return (t1 == t2)
-    elif (pairp(t1) and pairp(t2) and (head(t1) == sym("vec")) and (head(t2) == sym("vec"))):
-        return ((nth(1, t1) == nth(1, t2)) and (nth(2, t1) == nth(2, t2)))
+        return al_equal(t1, t2)
+    elif (pairp(t1) and pairp(t2) and al_equal(head(t1), sym("vec")) and al_equal(head(t2), sym("vec"))):
+        return (al_equal(nth(1, t1), nth(1, t2)) and al_equal(nth(2, t1), nth(2, t2)))
     else:
         return None
 
@@ -323,7 +350,7 @@ def xa_air_type_bytes(ty):
             return b
         else:
             return 0
-    elif (pairp(ty) and (head(ty) == sym("vec")) and pairp(tail(ty)) and pairp(tail(tail(ty))) and (tail(tail(tail(ty))) is None)):
+    elif (pairp(ty) and al_equal(head(ty), sym("vec")) and pairp(tail(ty)) and pairp(tail(tail(ty))) and (tail(tail(tail(ty))) is None)):
         eb = xa_air_scalar_type_bytes(nth(1, ty))
         lanes = nth(2, ty)
         if ((eb > 0) and numberp(lanes) and (lanes >= 1) and (lanes <= 65536)):
@@ -335,23 +362,23 @@ def xa_air_type_bytes(ty):
 
 # Maps a canonical AIR effect name (read..noreturn) to its single-bit mask value.
 def xa_air_eff_bit(name):
-    if (name == "read"):
+    if al_equal(name, "read"):
         return 1
-    elif (name == "write"):
+    elif al_equal(name, "write"):
         return 2
-    elif (name == "alloc"):
+    elif al_equal(name, "alloc"):
         return 4
-    elif (name == "move"):
+    elif al_equal(name, "move"):
         return 8
-    elif (name == "hp"):
+    elif al_equal(name, "hp"):
         return 16
-    elif (name == "trap"):
+    elif al_equal(name, "trap"):
         return 32
-    elif (name == "div"):
+    elif al_equal(name, "div"):
         return 64
-    elif (name == "sync"):
+    elif al_equal(name, "sync"):
         return 128
-    elif (name == "noreturn"):
+    elif al_equal(name, "noreturn"):
         return 256
     else:
         return 0
@@ -361,40 +388,40 @@ def xa_air_eff_names(mask):
     if ((not numberp(mask)) or (mask < 0) or (mask > 511)):
         return None
     else:
-        e8 = (["noreturn"] if (not ((mask & 256) == 0)) else None)
-        e7 = (cons("sync", e8) if (not ((mask & 128) == 0)) else e8)
-        e6 = (cons("div", e7) if (not ((mask & 64) == 0)) else e7)
-        e5 = (cons("trap", e6) if (not ((mask & 32) == 0)) else e6)
-        e4 = (cons("hp", e5) if (not ((mask & 16) == 0)) else e5)
-        e3 = (cons("move", e4) if (not ((mask & 8) == 0)) else e4)
-        e2 = (cons("alloc", e3) if (not ((mask & 4) == 0)) else e3)
-        e1 = (cons("write", e2) if (not ((mask & 2) == 0)) else e2)
-        if (not ((mask & 1) == 0)):
+        e8 = (["noreturn"] if (not al_equal((mask & 256), 0)) else None)
+        e7 = (cons("sync", e8) if (not al_equal((mask & 128), 0)) else e8)
+        e6 = (cons("div", e7) if (not al_equal((mask & 64), 0)) else e7)
+        e5 = (cons("trap", e6) if (not al_equal((mask & 32), 0)) else e6)
+        e4 = (cons("hp", e5) if (not al_equal((mask & 16), 0)) else e5)
+        e3 = (cons("move", e4) if (not al_equal((mask & 8), 0)) else e4)
+        e2 = (cons("alloc", e3) if (not al_equal((mask & 4), 0)) else e3)
+        e1 = (cons("write", e2) if (not al_equal((mask & 2), 0)) else e2)
+        if (not al_equal((mask & 1), 0)):
             return cons("read", e1)
         else:
             return e1
 
 # Maps a capability name (io, fs-ro, fs-rw, fs, net, etc.) to its bitmask value.
 def xa_air_cap_bit(name):
-    if (name == "io"):
+    if al_equal(name, "io"):
         return 1
-    elif (name == "fs-ro"):
+    elif al_equal(name, "fs-ro"):
         return 2
-    elif (name == "fs-rw"):
+    elif al_equal(name, "fs-rw"):
         return 4
-    elif (name == "fs"):
+    elif al_equal(name, "fs"):
         return 6
-    elif (name == "net"):
+    elif al_equal(name, "net"):
         return 8
-    elif (name == "exec"):
+    elif al_equal(name, "exec"):
         return 16
-    elif (name == "actors"):
+    elif al_equal(name, "actors"):
         return 32
-    elif (name == "jit"):
+    elif al_equal(name, "jit"):
         return 64
-    elif (name == "try"):
+    elif al_equal(name, "try"):
         return 128
-    elif (name == "dyn"):
+    elif al_equal(name, "dyn"):
         return 256
     else:
         return 0
@@ -404,15 +431,15 @@ def xa_air_cap_names(mask):
     if ((not numberp(mask)) or (mask < 0) or (mask > 511)):
         return None
     else:
-        c8 = (["dyn"] if (not ((mask & 256) == 0)) else None)
-        c7 = (cons("try", c8) if (not ((mask & 128) == 0)) else c8)
-        c6 = (cons("jit", c7) if (not ((mask & 64) == 0)) else c7)
-        c5 = (cons("actors", c6) if (not ((mask & 32) == 0)) else c6)
-        c4 = (cons("exec", c5) if (not ((mask & 16) == 0)) else c5)
-        c3 = (cons("net", c4) if (not ((mask & 8) == 0)) else c4)
-        c2 = (cons("fs-rw", c3) if (not ((mask & 4) == 0)) else c3)
-        c1 = (cons("fs-ro", c2) if (not ((mask & 2) == 0)) else c2)
-        if (not ((mask & 1) == 0)):
+        c8 = (["dyn"] if (not al_equal((mask & 256), 0)) else None)
+        c7 = (cons("try", c8) if (not al_equal((mask & 128), 0)) else c8)
+        c6 = (cons("jit", c7) if (not al_equal((mask & 64), 0)) else c7)
+        c5 = (cons("actors", c6) if (not al_equal((mask & 32), 0)) else c6)
+        c4 = (cons("exec", c5) if (not al_equal((mask & 16), 0)) else c5)
+        c3 = (cons("net", c4) if (not al_equal((mask & 8), 0)) else c4)
+        c2 = (cons("fs-rw", c3) if (not al_equal((mask & 4), 0)) else c3)
+        c1 = (cons("fs-ro", c2) if (not al_equal((mask & 2), 0)) else c2)
+        if (not al_equal((mask & 1), 0)):
             return cons("io", c1)
         else:
             return c1
@@ -422,70 +449,70 @@ def xa_air_cap_allowed_p(req, allowed):
     if ((not numberp(req)) or (not numberp(allowed)) or (req < 0) or (req > 511) or (allowed < 0) or (allowed > 511)):
         return None
     else:
-        eff = ((allowed | 2) if (not ((allowed & 4) == 0)) else allowed)
-        return ((req & eff) == req)
+        eff = ((allowed | 2) if (not al_equal((allowed & 4), 0)) else allowed)
+        return al_equal((req & eff), req)
 
 # Validates that a trap reason name belongs to the fixed set of AIR runtime traps.
 def xa_air_trap_valid_p(name):
-    return ((name == "type") or ((name == "pair") or ((name == "int") or ((name == "i64") or ((name == "bounds") or ((name == "div0") or ((name == "arity") or ((name == "overflow") or ((name == "cap") or ((name == "stack") or ((name == "fuel") or ((name == "oom") or (name == "user")))))))))))))
+    return (al_equal(name, "type") or (al_equal(name, "pair") or (al_equal(name, "int") or (al_equal(name, "i64") or (al_equal(name, "bounds") or (al_equal(name, "div0") or (al_equal(name, "arity") or (al_equal(name, "overflow") or (al_equal(name, "cap") or (al_equal(name, "stack") or (al_equal(name, "fuel") or (al_equal(name, "oom") or al_equal(name, "user")))))))))))))
 
 # Validates that an atomic memory ordering is one of rlx, acq, rel, acqrel, or sc.
 def xa_air_ord_valid_p(name):
-    return ((name == "rlx") or ((name == "acq") or ((name == "rel") or ((name == "acqrel") or (name == "sc")))))
+    return (al_equal(name, "rlx") or (al_equal(name, "acq") or (al_equal(name, "rel") or (al_equal(name, "acqrel") or al_equal(name, "sc")))))
 
 # Returns (list kind-num tag min-off max-off var-size-p) or nil
 def xa_air_kind_info_lo(name):
-    if (name == "bigint"):
+    if al_equal(name, "bigint"):
         return [48, 6, -6, -1, True]
-    elif (name == "cell"):
+    elif al_equal(name, "cell"):
         return [40, 5, -5, 3, None]
-    elif (name == "closure"):
+    elif al_equal(name, "closure"):
         return [32, 4, -4, -1, True]
-    elif (name == "f32-vec"):
+    elif al_equal(name, "f32-vec"):
         return [88, 5, -5, -1, True]
-    elif (name == "f64"):
+    elif al_equal(name, "f64"):
         return [216, 5, -5, 3, None]
-    elif (name == "f64-vec"):
+    elif al_equal(name, "f64-vec"):
         return [56, 5, -5, -1, True]
-    elif (name == "future"):
+    elif al_equal(name, "future"):
         return [176, 5, -5, 11, None]
-    elif (name == "hnode"):
+    elif al_equal(name, "hnode"):
         return [232, 5, -5, -1, True]
-    elif (name == "i32-vec"):
+    elif al_equal(name, "i32-vec"):
         return [184, 5, -5, -1, True]
-    elif (name == "i64-vec"):
+    elif al_equal(name, "i64-vec"):
         return [136, 5, -5, -1, True]
-    elif (name == "map"):
+    elif al_equal(name, "map"):
         return [168, 5, -5, 11, None]
     else:
         return None
 
 # Upper lookup partition (pair..vec) mapping heap header kinds to (kind-num tag min-off max-off var-size-p).
 def xa_air_kind_info_hi(name):
-    if (name == "pair"):
+    if al_equal(name, "pair"):
         return [8, 1, -1, 15, None]
-    elif (name == "pid"):
+    elif al_equal(name, "pid"):
         return [72, 5, -5, 3, None]
-    elif (name == "raw-f64-struct"):
+    elif al_equal(name, "raw-f64-struct"):
         return [120, 5, -5, -1, True]
-    elif (name == "raw-i64-struct"):
+    elif al_equal(name, "raw-i64-struct"):
         return [152, 5, -5, -1, True]
-    elif (name == "slice"):
+    elif al_equal(name, "slice"):
         return [200, 5, -5, 19, None]
-    elif (name == "string"):
+    elif al_equal(name, "string"):
         return [16, 2, -2, -1, True]
-    elif (name == "symbol"):
+    elif al_equal(name, "symbol"):
         return [24, 3, -3, 21, None]
-    elif (name == "u8-vec"):
+    elif al_equal(name, "u8-vec"):
         return [248, 5, -5, -1, True]
-    elif (name == "vec"):
+    elif al_equal(name, "vec"):
         return [104, 5, -5, -1, True]
     else:
         return None
 
 # Dispatches heap object header kind metadata lookup across the split alphabetical tables.
 def xa_air_kind_info(name):
-    if ((not stringp(name)) or (al_len(name) == 0)):
+    if ((not stringp(name)) or al_num_eq(al_len(name), 0)):
         return None
     elif (al_at(name, 0) < 112):
         return xa_air_kind_info_lo(name)
@@ -494,108 +521,108 @@ def xa_air_kind_info(name):
 
 # Returns (list off scanned-p) or nil
 def xa_air_tc_slot_info_lo(name):
-    if (name == "arena-base"):
+    if al_equal(name, "arena-base"):
         return [65488, None]
-    elif (name == "arena-depth"):
+    elif al_equal(name, "arena-depth"):
         return [65496, None]
-    elif (name == "arena-stack"):
+    elif al_equal(name, "arena-stack"):
         return [63424, None]
-    elif (name == "base"):
+    elif al_equal(name, "base"):
         return [0, None]
-    elif (name == "caps-mask"):
+    elif al_equal(name, "caps-mask"):
         return [496, None]
-    elif (name == "catch-records"):
+    elif al_equal(name, "catch-records"):
         return [8704, None]
-    elif (name == "catch-top"):
+    elif al_equal(name, "catch-top"):
         return [208, None]
-    elif (name == "efw"):
+    elif al_equal(name, "efw"):
         return [66560, None]
-    elif (name == "equal-depth"):
+    elif al_equal(name, "equal-depth"):
         return [440, None]
-    elif (name == "errbuf"):
+    elif al_equal(name, "errbuf"):
         return [65536, None]
-    elif (name == "extra-argc"):
+    elif al_equal(name, "extra-argc"):
         return [200, None]
-    elif (name == "extra-args"):
+    elif al_equal(name, "extra-args"):
         return [512, True]
-    elif (name == "fmt-depth"):
+    elif al_equal(name, "fmt-depth"):
         return [448, None]
-    elif (name == "gc-bytes-alloc"):
+    elif al_equal(name, "gc-bytes-alloc"):
         return [160, None]
-    elif (name == "gc-bytes-live"):
+    elif al_equal(name, "gc-bytes-live"):
         return [168, None]
-    elif (name == "gc-major-cnt"):
+    elif al_equal(name, "gc-major-cnt"):
         return [152, None]
-    elif (name == "gc-minor-cnt"):
+    elif al_equal(name, "gc-minor-cnt"):
         return [144, None]
     else:
         return None
 
 # Middle lookup partition (is-major..old-start) mapping TC slot names to (offset scanned-p).
 def xa_air_tc_slot_info_mid(name):
-    if (name == "is-major"):
+    if al_equal(name, "is-major"):
         return [96, None]
-    elif (name == "jit-chain"):
+    elif al_equal(name, "jit-chain"):
         return [400, True]
-    elif (name == "jit-roots"):
+    elif al_equal(name, "jit-roots"):
         return [280, True]
-    elif (name == "mv-count"):
+    elif al_equal(name, "mv-count"):
         return [216, None]
-    elif (name == "mv-marker"):
+    elif al_equal(name, "mv-marker"):
         return [224, None]
-    elif (name == "mv-roots"):
+    elif al_equal(name, "mv-roots"):
         return [232, True]
-    elif (name == "non-main"):
+    elif al_equal(name, "non-main"):
         return [272, None]
-    elif (name == "nursery-end"):
+    elif al_equal(name, "nursery-end"):
         return [24, None]
-    elif (name == "nursery-size"):
+    elif al_equal(name, "nursery-size"):
         return [32, None]
-    elif (name == "nursery-start"):
+    elif al_equal(name, "nursery-start"):
         return [16, None]
-    elif (name == "old-alt-end"):
+    elif al_equal(name, "old-alt-end"):
         return [72, None]
-    elif (name == "old-alt-start"):
+    elif al_equal(name, "old-alt-start"):
         return [64, None]
-    elif (name == "old-bump"):
+    elif al_equal(name, "old-bump"):
         return [56, None]
-    elif (name == "old-end"):
+    elif al_equal(name, "old-end"):
         return [48, None]
-    elif (name == "old-start"):
+    elif al_equal(name, "old-start"):
         return [40, None]
     else:
         return None
 
 # Upper lookup partition (remset-buf..weak-sym-head) mapping TC slot names to (offset scanned-p).
 def xa_air_tc_slot_info_hi(name):
-    if (name == "remset-buf"):
+    if al_equal(name, "remset-buf"):
         return [120, None]
-    elif (name == "remset-cap"):
+    elif al_equal(name, "remset-cap"):
         return [136, None]
-    elif (name == "remset-count"):
+    elif al_equal(name, "remset-count"):
         return [128, None]
-    elif (name == "root-stash"):
+    elif al_equal(name, "root-stash"):
         return [65480, True]
-    elif (name == "sandbox"):
+    elif al_equal(name, "sandbox"):
         return [320, None]
-    elif (name == "sb-stack-limit"):
+    elif al_equal(name, "sb-stack-limit"):
         return [65472, None]
-    elif (name == "semi-size"):
+    elif al_equal(name, "semi-size"):
         return [80, None]
-    elif (name == "stack-limit"):
+    elif al_equal(name, "stack-limit"):
         return [504, None]
-    elif (name == "thread-kind"):
+    elif al_equal(name, "thread-kind"):
         return [8, None]
-    elif (name == "weak-sym-dirty"):
+    elif al_equal(name, "weak-sym-dirty"):
         return [112, None]
-    elif (name == "weak-sym-head"):
+    elif al_equal(name, "weak-sym-head"):
         return [104, None]
     else:
         return None
 
 # Dispatches thread-context (TC) slot metadata lookup by first character across three partitions.
 def xa_air_tc_slot_info(name):
-    if ((not stringp(name)) or (al_len(name) == 0)):
+    if ((not stringp(name)) or al_num_eq(al_len(name), 0)):
         return None
     else:
         c0 = al_at(name, 0)
@@ -608,25 +635,25 @@ def xa_air_tc_slot_info(name):
 
 # Identifies the small set of TC slots accessible to non-privileged AIR code (extra-args and mv slots).
 def xa_air_tc_slot_public_p(slot):
-    return ((slot == "extra-args") or ((slot == "mv-roots") or ((slot == "extra-argc") or ((slot == "mv-count") or (slot == "mv-marker")))))
+    return (al_equal(slot, "extra-args") or (al_equal(slot, "mv-roots") or (al_equal(slot, "extra-argc") or (al_equal(slot, "mv-count") or al_equal(slot, "mv-marker")))))
 
 # Returns the 64-bit word count of a named TC slot for bounds-checking indexed TC accesses.
 def xa_air_tc_slot_qwords(slot):
-    if (slot == "mv-roots"):
+    if al_equal(slot, "mv-roots"):
         return 4
-    elif (slot == "extra-args"):
+    elif al_equal(slot, "extra-args"):
         return 1024
-    elif (slot == "jit-roots"):
+    elif al_equal(slot, "jit-roots"):
         return 2
-    elif (slot == "sandbox"):
+    elif al_equal(slot, "sandbox"):
         return 10
-    elif (slot == "catch-records"):
+    elif al_equal(slot, "catch-records"):
         return 6836
-    elif (slot == "arena-stack"):
+    elif al_equal(slot, "arena-stack"):
         return 256
-    elif (slot == "errbuf"):
+    elif al_equal(slot, "errbuf"):
         return 128
-    elif (slot == "efw"):
+    elif al_equal(slot, "efw"):
         return 8
     elif (not (xa_air_tc_slot_info(slot) is None)):
         return 1
@@ -636,21 +663,21 @@ def xa_air_tc_slot_qwords(slot):
 # Validates an atomic or structured AIR refinement fact (fix, kind, tag, range, len-of, etc.).
 def xa_air_fact_valid_p(f):
     if stringp(f):
-        return ((f == "fix") or ((f == "nonzero") or ((f == "immutable") or ((f == "unique") or ((f == "young") or (f == "noescape"))))))
+        return (al_equal(f, "fix") or (al_equal(f, "nonzero") or (al_equal(f, "immutable") or (al_equal(f, "unique") or (al_equal(f, "young") or al_equal(f, "noescape"))))))
     elif (pairp(f) and al_truthy(xa_air_proper_list_p(f))):
         hd = head(f)
         n = xa_list_len(f)
-        if ((hd == "kind") and (n == 2)):
-            return (stringp(nth(1, f)) and (not (xa_air_kind_info(nth(1, f)) is None)))
-        elif ((hd == "tag") and (n == 2)):
+        if (al_equal(hd, "kind") and al_equal(n, 2)):
+            return (stringp(nth(1, f)) and al_bool((not (xa_air_kind_info(nth(1, f)) is None))))
+        elif (al_equal(hd, "tag") and al_equal(n, 2)):
             tg = nth(1, f)
-            return (numberp(tg) and ((tg >= 0) and (tg <= 7)))
-        elif ((hd == "range") and (n == 3)):
+            return (numberp(tg) and (al_bool((tg >= 0)) and al_bool((tg <= 7))))
+        elif (al_equal(hd, "range") and al_equal(n, 3)):
             lo = nth(1, f)
             hi = nth(2, f)
-            return (numberp(lo) and (numberp(hi) and (lo <= hi)))
-        elif ((hd == "len-of") and (n == 2)):
-            return (stringp(nth(1, f)) and (al_len(nth(1, f)) > 0))
+            return (numberp(lo) and (numberp(hi) and al_bool((lo <= hi))))
+        elif (al_equal(hd, "len-of") and al_equal(n, 2)):
+            return (stringp(nth(1, f)) and al_bool((al_len(nth(1, f)) > 0)))
         else:
             return None
     else:
@@ -661,162 +688,162 @@ def xa_air_fact_dyn_p(f):
     if (not al_truthy(xa_air_fact_valid_p(f))):
         return None
     elif stringp(f):
-        return ((f == "fix") or (f == "nonzero"))
+        return (al_equal(f, "fix") or al_equal(f, "nonzero"))
     else:
         return True
 
 # Operation metadata table for AIR-H fixnum arithmetic, bitwise, and comparison ops (h.fx.*).
 def xa_air_op_info_h_fx(op):
-    if (op == "h.fx.add"):
+    if al_equal(op, "h.fx.add"):
         return ["h", "op", 2, 2, 32, 0]
-    elif (op == "h.fx.sub"):
+    elif al_equal(op, "h.fx.sub"):
         return ["h", "op", 2, 2, 32, 0]
-    elif (op == "h.fx.mul"):
+    elif al_equal(op, "h.fx.mul"):
         return ["h", "op", 2, 2, 32, 0]
-    elif (op == "h.fx.div"):
+    elif al_equal(op, "h.fx.div"):
         return ["h", "op", 2, 2, 32, 0]
-    elif (op == "h.fx.mod"):
+    elif al_equal(op, "h.fx.mod"):
         return ["h", "op", 2, 2, 32, 0]
-    elif (op == "h.fx.and"):
+    elif al_equal(op, "h.fx.and"):
         return ["h", "op", 2, 2, 32, 0]
-    elif (op == "h.fx.or"):
+    elif al_equal(op, "h.fx.or"):
         return ["h", "op", 2, 2, 32, 0]
-    elif (op == "h.fx.xor"):
+    elif al_equal(op, "h.fx.xor"):
         return ["h", "op", 2, 2, 32, 0]
-    elif (op == "h.fx.shl"):
+    elif al_equal(op, "h.fx.shl"):
         return ["h", "op", 2, 2, 32, 0]
-    elif (op == "h.fx.shr"):
+    elif al_equal(op, "h.fx.shr"):
         return ["h", "op", 2, 2, 32, 0]
-    elif (op == "h.fx.eq"):
+    elif al_equal(op, "h.fx.eq"):
         return ["h", "op", 2, 2, 32, 0]
-    elif (op == "h.fx.lt"):
+    elif al_equal(op, "h.fx.lt"):
         return ["h", "op", 2, 2, 32, 0]
-    elif (op == "h.fx.le"):
+    elif al_equal(op, "h.fx.le"):
         return ["h", "op", 2, 2, 32, 0]
-    elif (op == "h.fx.gt"):
+    elif al_equal(op, "h.fx.gt"):
         return ["h", "op", 2, 2, 32, 0]
-    elif (op == "h.fx.ge"):
+    elif al_equal(op, "h.fx.ge"):
         return ["h", "op", 2, 2, 32, 0]
     else:
         return None
 
 # Operation metadata table for AIR-H h.c* ops (constants, checks, pairs, closures, catches, cases).
 def xa_air_op_info_h_c(op):
-    if (op == "h.const"):
+    if al_equal(op, "h.const"):
         return ["h", "op", 1, 1, 0, 0]
-    elif (op == "h.check"):
+    elif al_equal(op, "h.check"):
         return ["h", "op", 2, 2, 32, 0]
-    elif (op == "h.cons"):
+    elif al_equal(op, "h.cons"):
         return ["h", "op", 2, 2, 28, 17]
-    elif (op == "h.car"):
+    elif al_equal(op, "h.car"):
         return ["h", "op", 1, 1, 33, 16]
-    elif (op == "h.cdr"):
+    elif al_equal(op, "h.cdr"):
         return ["h", "op", 1, 1, 33, 16]
-    elif (op == "h.clo.new"):
+    elif al_equal(op, "h.clo.new"):
         return ["h", "op", 1, -1, 28, 17]
-    elif (op == "h.catch.enter"):
+    elif al_equal(op, "h.catch.enter"):
         return ["h", "op", 1, 1, 56, 128]
-    elif (op == "h.catch.exit"):
+    elif al_equal(op, "h.catch.exit"):
         return ["h", "op", 0, -1, 24, 273]
-    elif (op == "h.catch-ret"):
+    elif al_equal(op, "h.catch-ret"):
         return ["h", "term", 0, -1, 280, 17]
-    elif (op == "h.case"):
+    elif al_equal(op, "h.case"):
         return ["h", "op", 2, -1, 32, 0]
     else:
         return None
 
 # Operation metadata table for AIR-H h.a*..h.m* ops (generic arithmetic, arenas, f64 box, maps, mv-call).
 def xa_air_op_info_h_am(op):
-    if (op == "h.add"):
+    if al_equal(op, "h.add"):
         return ["h", "op", 2, 2, 60, 17]
-    elif (op == "h.arena.enter"):
+    elif al_equal(op, "h.arena.enter"):
         return ["h", "op", 0, 0, 48, 32]
-    elif (op == "h.arena.exit"):
+    elif al_equal(op, "h.arena.exit"):
         return ["h", "op", 1, -1, 60, 65]
-    elif (op == "h.div"):
+    elif al_equal(op, "h.div"):
         return ["h", "op", 2, 2, 60, 17]
-    elif (op == "h.eq"):
+    elif al_equal(op, "h.eq"):
         return ["h", "op", 2, 2, 0, 0]
-    elif (op == "h.equal"):
+    elif al_equal(op, "h.equal"):
         return ["h", "op", 2, 2, 1, 16]
-    elif (op == "h.f64.box"):
+    elif al_equal(op, "h.f64.box"):
         return ["h", "op", 1, 1, 28, 17]
-    elif (op == "h.f64.unbox"):
+    elif al_equal(op, "h.f64.unbox"):
         return ["h", "op", 1, 1, 32, 0]
-    elif (op == "h.fuel"):
+    elif al_equal(op, "h.fuel"):
         return ["h", "op", 0, 1, 32, 16]
-    elif (op == "h.ge"):
+    elif al_equal(op, "h.ge"):
         return ["h", "op", 2, 2, 32, 0]
-    elif (op == "h.gt"):
+    elif al_equal(op, "h.gt"):
         return ["h", "op", 2, 2, 32, 0]
-    elif (op == "h.is"):
+    elif al_equal(op, "h.is"):
         return ["h", "op", 2, 2, 0, 0]
-    elif (op == "h.le"):
+    elif al_equal(op, "h.le"):
         return ["h", "op", 2, 2, 32, 0]
-    elif (op == "h.lt"):
+    elif al_equal(op, "h.lt"):
         return ["h", "op", 2, 2, 32, 0]
-    elif (op == "h.mul"):
+    elif al_equal(op, "h.mul"):
         return ["h", "op", 2, 2, 60, 17]
-    elif (op == "h.mod"):
+    elif al_equal(op, "h.mod"):
         return ["h", "op", 2, 2, 60, 17]
-    elif (op == "h.map.get"):
+    elif al_equal(op, "h.map.get"):
         return ["h", "op", 2, 2, 33, 16]
-    elif (op == "h.map.put"):
+    elif al_equal(op, "h.map.put"):
         return ["h", "op", 3, 3, 60, 17]
-    elif (op == "h.map.put.reuse"):
+    elif al_equal(op, "h.map.put.reuse"):
         return ["h", "op", 3, 3, 62, 19]
-    elif (op == "h.mv.call"):
+    elif al_equal(op, "h.mv.call"):
         return ["h", "op", 1, -1, 127, 17]
     else:
         return None
 
 # Operation metadata table for AIR-H h.n*..h.z* ops (predicates, refinement, strings, structs, vectors).
 def xa_air_op_info_h_nz(op):
-    if (op == "h.null?"):
+    if al_equal(op, "h.null?"):
         return ["h", "op", 1, 1, 0, 0]
-    elif (op == "h.num.eq"):
+    elif al_equal(op, "h.num.eq"):
         return ["h", "op", 2, 2, 32, 0]
-    elif (op == "h.ne"):
+    elif al_equal(op, "h.ne"):
         return ["h", "op", 2, 2, 0, 0]
-    elif (op == "h.refine"):
+    elif al_equal(op, "h.refine"):
         return ["h", "op", 2, 2, 0, 4]
-    elif (op == "h.rev.reuse"):
+    elif al_equal(op, "h.rev.reuse"):
         return ["h", "op", 1, 2, 62, 19]
-    elif (op == "h.sub"):
+    elif al_equal(op, "h.sub"):
         return ["h", "op", 2, 2, 60, 17]
-    elif (op == "h.str.len"):
+    elif al_equal(op, "h.str.len"):
         return ["h", "op", 1, 1, 32, 0]
-    elif (op == "h.str.byte"):
+    elif al_equal(op, "h.str.byte"):
         return ["h", "op", 2, 2, 32, 0]
-    elif (op == "h.str.cat"):
+    elif al_equal(op, "h.str.cat"):
         return ["h", "op", 2, -1, 60, 17]
-    elif (op == "h.struct.new"):
+    elif al_equal(op, "h.struct.new"):
         return ["h", "op", 1, -1, 60, 17]
-    elif (op == "h.struct.get"):
+    elif al_equal(op, "h.struct.get"):
         return ["h", "op", 2, 3, 32, 0]
-    elif (op == "h.vec.new"):
+    elif al_equal(op, "h.vec.new"):
         return ["h", "op", 0, -1, 60, 17]
-    elif (op == "h.vec.ref"):
+    elif al_equal(op, "h.vec.ref"):
         return ["h", "op", 2, 2, 33, 16]
-    elif (op == "h.vec.len"):
+    elif al_equal(op, "h.vec.len"):
         return ["h", "op", 1, 1, 32, 0]
-    elif (op == "h.vec.set"):
+    elif al_equal(op, "h.vec.set"):
         return ["h", "op", 3, 3, 60, 17]
-    elif (op == "h.vec.set.reuse"):
+    elif al_equal(op, "h.vec.set.reuse"):
         return ["h", "op", 3, 3, 62, 19]
     else:
         return None
 
 # Dispatches AIR-H operation descriptor lookup by prefix character to keep Stage-0 cond chains shallow.
 def xa_air_op_info_h(op):
-    if ((al_len(op) < 3) or (not (al_at(op, 1) == 46))):
+    if ((al_len(op) < 3) or (not al_num_eq(al_at(op, 1), 46))):
         return None
     else:
         c2 = al_at(op, 2)
-        if (c2 == 99):
+        if al_num_eq(c2, 99):
             return xa_air_op_info_h_c(op)
-        elif (c2 == 102):
-            if ((al_len(op) >= 4) and (al_at(op, 3) == 120)):
+        elif al_num_eq(c2, 102):
+            if ((al_len(op) >= 4) and al_num_eq(al_at(op, 3), 120)):
                 return xa_air_op_info_h_fx(op)
             else:
                 return xa_air_op_info_h_am(op)
@@ -827,222 +854,222 @@ def xa_air_op_info_h(op):
 
 # Operation metadata table for AIR-L l.a*..l.e* ops (integer arithmetic, alloc, bitcasts, CAS, casts).
 def xa_air_op_info_l_ae(op):
-    if (op == "l.add"):
+    if al_equal(op, "l.add"):
         return ["l", "op", 2, 2, 0, 0]
-    elif (op == "l.add.ovf"):
+    elif al_equal(op, "l.add.ovf"):
         return ["l", "op", 2, 2, 0, 0]
-    elif (op == "l.add.c"):
+    elif al_equal(op, "l.add.c"):
         return ["l", "op", 2, 2, 0, 0]
-    elif (op == "l.and"):
+    elif al_equal(op, "l.and"):
         return ["l", "op", 2, 2, 0, 0]
-    elif (op == "l.alloc"):
+    elif al_equal(op, "l.alloc"):
         return ["l", "op", 2, 2, 28, 17]
-    elif (op == "l.alloc.fill"):
+    elif al_equal(op, "l.alloc.fill"):
         return ["l", "op", 3, 3, 28, 17]
-    elif (op == "l.addr"):
+    elif al_equal(op, "l.addr"):
         return ["l", "op", 1, 1, 0, 0]
-    elif (op == "l.alloca"):
+    elif al_equal(op, "l.alloca"):
         return ["l", "op", 1, 1, 0, 1024]
-    elif (op == "l.bitcast"):
+    elif al_equal(op, "l.bitcast"):
         return ["l", "op", 1, 2, 0, 0]
-    elif (op == "l.bswap"):
+    elif al_equal(op, "l.bswap"):
         return ["l", "op", 1, 1, 0, 0]
-    elif (op == "l.cas"):
+    elif al_equal(op, "l.cas"):
         return ["l", "op", 5, 5, 131, 24]
-    elif (op == "l.clz"):
+    elif al_equal(op, "l.clz"):
         return ["l", "op", 1, 1, 0, 0]
-    elif (op == "l.ctz"):
+    elif al_equal(op, "l.ctz"):
         return ["l", "op", 1, 1, 0, 0]
-    elif (op == "l.cycles"):
+    elif al_equal(op, "l.cycles"):
         return ["l", "op", 0, 0, 129, 528]
-    elif (op == "l.clo.self"):
+    elif al_equal(op, "l.clo.self"):
         return ["l", "op", 0, 0, 0, 0]
-    elif (op == "l.cpu.has"):
+    elif al_equal(op, "l.cpu.has"):
         return ["l", "op", 1, 1, 0, 0]
-    elif (op == "l.cvt.i64.f64"):
+    elif al_equal(op, "l.cvt.i64.f64"):
         return ["l", "op", 1, 1, 0, 0]
-    elif (op == "l.cvt.f64.i64"):
+    elif al_equal(op, "l.cvt.f64.i64"):
         return ["l", "op", 1, 1, 0, 0]
-    elif (op == "l.cvt.f32.f64"):
+    elif al_equal(op, "l.cvt.f32.f64"):
         return ["l", "op", 1, 1, 0, 0]
-    elif (op == "l.cvt.f64.f32"):
+    elif al_equal(op, "l.cvt.f64.f32"):
         return ["l", "op", 1, 1, 0, 0]
-    elif (op == "l.eq"):
+    elif al_equal(op, "l.eq"):
         return ["l", "op", 2, 2, 0, 0]
     else:
         return None
 
 # Operation metadata table for AIR-L l.f*..l.l* ops (floats, fences, heap/frame pointers, loads).
 def xa_air_op_info_l_fl(op):
-    if (op == "l.fadd"):
+    if al_equal(op, "l.fadd"):
         return ["l", "op", 2, 2, 0, 0]
-    elif (op == "l.fsub"):
+    elif al_equal(op, "l.fsub"):
         return ["l", "op", 2, 2, 0, 0]
-    elif (op == "l.fmul"):
+    elif al_equal(op, "l.fmul"):
         return ["l", "op", 2, 2, 0, 0]
-    elif (op == "l.fdiv"):
+    elif al_equal(op, "l.fdiv"):
         return ["l", "op", 2, 2, 0, 0]
-    elif (op == "l.fsqrt"):
+    elif al_equal(op, "l.fsqrt"):
         return ["l", "op", 1, 1, 0, 0]
-    elif (op == "l.fma"):
+    elif al_equal(op, "l.fma"):
         return ["l", "op", 3, 3, 0, 0]
-    elif (op == "l.fcmp"):
+    elif al_equal(op, "l.fcmp"):
         return ["l", "op", 2, 3, 0, 0]
-    elif (op == "l.fence"):
+    elif al_equal(op, "l.fence"):
         return ["l", "op", 0, 1, 128, 24]
-    elif (op == "l.fp.get"):
+    elif al_equal(op, "l.fp.get"):
         return ["l", "op", 0, 0, 1, 1040]
-    elif (op == "l.fix.word"):
+    elif al_equal(op, "l.fix.word"):
         return ["l", "op", 1, 1, 0, 0]
-    elif (op == "l.ge"):
+    elif al_equal(op, "l.ge"):
         return ["l", "op", 2, 2, 0, 0]
-    elif (op == "l.gt"):
+    elif al_equal(op, "l.gt"):
         return ["l", "op", 2, 2, 0, 0]
-    elif (op == "l.hp.get"):
+    elif al_equal(op, "l.hp.get"):
         return ["l", "op", 0, 0, 1, 1040]
-    elif (op == "l.hp.set"):
+    elif al_equal(op, "l.hp.set"):
         return ["l", "op", 1, 1, 16, 1040]
-    elif (op == "l.hl.get"):
+    elif al_equal(op, "l.hl.get"):
         return ["l", "op", 0, 0, 1, 1040]
-    elif (op == "l.hl.set"):
+    elif al_equal(op, "l.hl.set"):
         return ["l", "op", 1, 1, 16, 1040]
-    elif (op == "l.i64.to.ptr"):
+    elif al_equal(op, "l.i64.to.ptr"):
         return ["l", "op", 1, 1, 0, 1024]
-    elif (op == "l.icache.flush"):
+    elif al_equal(op, "l.icache.flush"):
         return ["l", "op", 2, 2, 128, 1024]
-    elif (op == "l.le"):
+    elif al_equal(op, "l.le"):
         return ["l", "op", 2, 2, 0, 0]
-    elif (op == "l.lt"):
+    elif al_equal(op, "l.lt"):
         return ["l", "op", 2, 2, 0, 0]
-    elif (op == "l.load"):
+    elif al_equal(op, "l.load"):
         return ["l", "op", 3, 3, 1, 16]
-    elif (op == "l.load.imm"):
+    elif al_equal(op, "l.load.imm"):
         return ["l", "op", 3, 3, 0, 0]
-    elif (op == "l.load.vol"):
+    elif al_equal(op, "l.load.vol"):
         return ["l", "op", 3, 3, 129, 528]
-    elif (op == "l.loadx"):
+    elif al_equal(op, "l.loadx"):
         return ["l", "op", 4, 5, 1, 16]
-    elif (op == "l.load.acq"):
+    elif al_equal(op, "l.load.acq"):
         return ["l", "op", 3, 3, 129, 24]
-    elif (op == "l.load.sc"):
+    elif al_equal(op, "l.load.sc"):
         return ["l", "op", 3, 3, 129, 24]
     else:
         return None
 
 # Operation metadata table for AIR-L l.m*..l.p* ops (memcpy/memset, multiply, bitwise, raw pointer math).
 def xa_air_op_info_l_mp(op):
-    if (op == "l.memcpy"):
+    if al_equal(op, "l.memcpy"):
         return ["l", "op", 3, 3, 3, 16]
-    elif (op == "l.memset"):
+    elif al_equal(op, "l.memset"):
         return ["l", "op", 3, 3, 2, 16]
-    elif (op == "l.mul"):
+    elif al_equal(op, "l.mul"):
         return ["l", "op", 2, 2, 0, 0]
-    elif (op == "l.mul.ovf"):
+    elif al_equal(op, "l.mul.ovf"):
         return ["l", "op", 2, 2, 0, 0]
-    elif (op == "l.mulh"):
+    elif al_equal(op, "l.mulh"):
         return ["l", "op", 2, 2, 0, 0]
-    elif (op == "l.ne"):
+    elif al_equal(op, "l.ne"):
         return ["l", "op", 2, 2, 0, 0]
-    elif (op == "l.neg"):
+    elif al_equal(op, "l.neg"):
         return ["l", "op", 1, 1, 0, 0]
-    elif (op == "l.not"):
+    elif al_equal(op, "l.not"):
         return ["l", "op", 1, 1, 0, 0]
-    elif (op == "l.or"):
+    elif al_equal(op, "l.or"):
         return ["l", "op", 2, 2, 0, 0]
-    elif (op == "l.popcnt"):
+    elif al_equal(op, "l.popcnt"):
         return ["l", "op", 1, 1, 0, 0]
-    elif (op == "l.ptr.to.i64"):
+    elif al_equal(op, "l.ptr.to.i64"):
         return ["l", "op", 1, 1, 0, 1024]
-    elif (op == "l.ptr.add"):
+    elif al_equal(op, "l.ptr.add"):
         return ["l", "op", 2, 2, 0, 1024]
     else:
         return None
 
 # Operation metadata table for AIR-L l.r*..l.s* ops (shifts, signed div/rem, select, stores, syscalls).
 def xa_air_op_info_l_rs(op):
-    if (op == "l.rotr32"):
+    if al_equal(op, "l.rotr32"):
         return ["l", "op", 2, 2, 0, 0]
-    elif (op == "l.sar"):
+    elif al_equal(op, "l.sar"):
         return ["l", "op", 2, 2, 0, 0]
-    elif (op == "l.sdiv"):
+    elif al_equal(op, "l.sdiv"):
         return ["l", "op", 2, 2, 32, 0]
-    elif (op == "l.select"):
+    elif al_equal(op, "l.select"):
         return ["l", "op", 3, 3, 0, 0]
-    elif (op == "l.sext"):
+    elif al_equal(op, "l.sext"):
         return ["l", "op", 1, 2, 0, 0]
-    elif (op == "l.shl"):
+    elif al_equal(op, "l.shl"):
         return ["l", "op", 2, 2, 0, 0]
-    elif (op == "l.shr"):
+    elif al_equal(op, "l.shr"):
         return ["l", "op", 2, 2, 0, 0]
-    elif (op == "l.spin-hint"):
+    elif al_equal(op, "l.spin-hint"):
         return ["l", "op", 0, 0, 128, 24]
-    elif (op == "l.srem"):
+    elif al_equal(op, "l.srem"):
         return ["l", "op", 2, 2, 32, 0]
-    elif (op == "l.store"):
+    elif al_equal(op, "l.store"):
         return ["l", "op", 4, 4, 2, 16]
-    elif (op == "l.storex"):
+    elif al_equal(op, "l.storex"):
         return ["l", "op", 5, 6, 2, 16]
-    elif (op == "l.store.wb"):
+    elif al_equal(op, "l.store.wb"):
         return ["l", "op", 3, 4, 2, 16]
-    elif (op == "l.store.rel"):
+    elif al_equal(op, "l.store.rel"):
         return ["l", "op", 4, 4, 130, 24]
-    elif (op == "l.store.sc"):
+    elif al_equal(op, "l.store.sc"):
         return ["l", "op", 4, 4, 130, 24]
-    elif (op == "l.sub"):
+    elif al_equal(op, "l.sub"):
         return ["l", "op", 2, 2, 0, 0]
-    elif (op == "l.sub.ovf"):
+    elif al_equal(op, "l.sub.ovf"):
         return ["l", "op", 2, 2, 0, 0]
-    elif (op == "l.sub.c"):
+    elif al_equal(op, "l.sub.c"):
         return ["l", "op", 2, 2, 0, 0]
-    elif (op == "l.sym.addr"):
+    elif al_equal(op, "l.sym.addr"):
         return ["l", "op", 1, 1, 0, 1024]
-    elif (op == "l.sys"):
+    elif al_equal(op, "l.sys"):
         return ["l", "op", 1, 7, 227, 16]
     else:
         return None
 
 # Operation metadata table for AIR-L l.t*..l.z* ops (tagging, TC access, unsigned div/rem, atomics, casts).
 def xa_air_op_info_l_tz(op):
-    if (op == "l.tag"):
+    if al_equal(op, "l.tag"):
         return ["l", "op", 2, 2, 0, 0]
-    elif (op == "l.tc.load"):
+    elif al_equal(op, "l.tc.load"):
         return ["l", "op", 1, 3, 1, 16]
-    elif (op == "l.tc.store"):
+    elif al_equal(op, "l.tc.store"):
         return ["l", "op", 2, 4, 2, 16]
-    elif (op == "l.trunc"):
+    elif al_equal(op, "l.trunc"):
         return ["l", "op", 1, 2, 0, 0]
-    elif (op == "l.udiv"):
+    elif al_equal(op, "l.udiv"):
         return ["l", "op", 2, 2, 32, 0]
-    elif (op == "l.uge"):
+    elif al_equal(op, "l.uge"):
         return ["l", "op", 2, 2, 0, 0]
-    elif (op == "l.ugt"):
+    elif al_equal(op, "l.ugt"):
         return ["l", "op", 2, 2, 0, 0]
-    elif (op == "l.ule"):
+    elif al_equal(op, "l.ule"):
         return ["l", "op", 2, 2, 0, 0]
-    elif (op == "l.ult"):
+    elif al_equal(op, "l.ult"):
         return ["l", "op", 2, 2, 0, 0]
-    elif (op == "l.umulh"):
+    elif al_equal(op, "l.umulh"):
         return ["l", "op", 2, 2, 0, 0]
-    elif (op == "l.urem"):
+    elif al_equal(op, "l.urem"):
         return ["l", "op", 2, 2, 32, 0]
-    elif (op == "l.val.bits"):
+    elif al_equal(op, "l.val.bits"):
         return ["l", "op", 1, 1, 0, 0]
-    elif (op == "l.val.from.i64"):
+    elif al_equal(op, "l.val.from.i64"):
         return ["l", "op", 1, 1, 0, 1024]
-    elif (op == "l.xadd"):
+    elif al_equal(op, "l.xadd"):
         return ["l", "op", 4, 4, 131, 24]
-    elif (op == "l.xchg"):
+    elif al_equal(op, "l.xchg"):
         return ["l", "op", 4, 4, 131, 24]
-    elif (op == "l.xor"):
+    elif al_equal(op, "l.xor"):
         return ["l", "op", 2, 2, 0, 0]
-    elif (op == "l.zext"):
+    elif al_equal(op, "l.zext"):
         return ["l", "op", 1, 2, 0, 0]
     else:
         return None
 
 # Dispatches AIR-L operation descriptor lookup across the five alphabetical sub-tables.
 def xa_air_op_info_l(op):
-    if ((al_len(op) < 3) or (not (al_at(op, 1) == 46))):
+    if ((al_len(op) < 3) or (not al_num_eq(al_at(op, 1), 46))):
         return None
     else:
         c2 = al_at(op, 2)
@@ -1059,80 +1086,80 @@ def xa_air_op_info_l(op):
 
 # Operation metadata table for AIR-L SIMD vector ops (v.*).
 def xa_air_op_info_v(op):
-    if (op == "v.load"):
+    if al_equal(op, "v.load"):
         return ["l", "op", 3, 3, 1, 16]
-    elif (op == "v.store"):
+    elif al_equal(op, "v.store"):
         return ["l", "op", 4, 4, 2, 16]
-    elif (op == "v.add"):
+    elif al_equal(op, "v.add"):
         return ["l", "op", 2, 2, 0, 0]
-    elif (op == "v.mul"):
+    elif al_equal(op, "v.mul"):
         return ["l", "op", 2, 2, 0, 0]
-    elif (op == "v.fma"):
+    elif al_equal(op, "v.fma"):
         return ["l", "op", 3, 3, 0, 0]
-    elif (op == "v.broadcast"):
+    elif al_equal(op, "v.broadcast"):
         return ["l", "op", 1, 2, 0, 0]
-    elif (op == "v.cmpeq"):
+    elif al_equal(op, "v.cmpeq"):
         return ["l", "op", 2, 2, 0, 0]
-    elif (op == "v.movemask"):
+    elif al_equal(op, "v.movemask"):
         return ["l", "op", 1, 2, 0, 0]
-    elif (op == "v.reduce"):
-        return ["l", "op", 1, 2, 0, 0]
+    elif al_equal(op, "v.reduce"):
+        return ["l", "op", 1, 3, 0, 0]
     else:
         return None
 
 # Operation metadata table for direct, unboxed, closure, and runtime call instructions.
 def xa_air_op_info_call(op):
-    if (op == "call"):
+    if al_equal(op, "call"):
         return ["both", "op", 1, -1, 127, 17]
-    elif (op == "call.u"):
+    elif al_equal(op, "call.u"):
         return ["both", "op", 1, -1, 127, 17]
-    elif (op == "call.clo"):
+    elif al_equal(op, "call.clo"):
         return ["both", "op", 1, -1, 127, 17]
-    elif (op == "call.rt"):
+    elif al_equal(op, "call.rt"):
         return ["both", "op", 1, -1, 127, 17]
     else:
         return None
 
 # Operation metadata table for all AIR block terminators (jump, br, switch, ret, tailcalls, trap, etc.).
 def xa_air_op_info_term(op):
-    if (op == "jump"):
+    if al_equal(op, "jump"):
         return ["both", "term", 1, -1, 0, 0]
-    elif (op == "br"):
+    elif al_equal(op, "br"):
         return ["both", "term", 3, 3, 0, 0]
-    elif (op == "switch"):
+    elif al_equal(op, "switch"):
         return ["both", "term", 2, -1, 0, 0]
-    elif (op == "ret"):
+    elif al_equal(op, "ret"):
         return ["both", "term", 0, -1, 0, 0]
-    elif (op == "tailcall"):
+    elif al_equal(op, "tailcall"):
         return ["both", "term", 1, -1, 127, 16]
-    elif (op == "tailcall.u"):
+    elif al_equal(op, "tailcall.u"):
         return ["both", "term", 1, -1, 127, 16]
-    elif (op == "tailcall.clo"):
+    elif al_equal(op, "tailcall.clo"):
         return ["both", "term", 1, -1, 127, 16]
-    elif (op == "tailcall.rt"):
+    elif al_equal(op, "tailcall.rt"):
         return ["both", "term", 1, -1, 127, 16]
-    elif (op == "h.catch-ret"):
+    elif al_equal(op, "h.catch-ret"):
         return ["h", "term", 0, -1, 280, 17]
-    elif (op == "trap"):
+    elif al_equal(op, "trap"):
         return ["both", "term", 1, -1, 288, 16]
-    elif (op == "unreachable"):
+    elif al_equal(op, "unreachable"):
         return ["both", "term", 0, 0, 256, 0]
     else:
         return None
 
 # Top-level operation table lookup returning (level cat min-args max-args eff-mask flags) for any opcode.
 def xa_air_op_info(op):
-    if ((not stringp(op)) or (al_len(op) == 0)):
+    if ((not stringp(op)) or al_num_eq(al_len(op), 0)):
         return None
     else:
         c0 = al_at(op, 0)
-        if (c0 == 104):
+        if al_num_eq(c0, 104):
             return xa_air_op_info_h(op)
-        elif (c0 == 108):
+        elif al_num_eq(c0, 108):
             return xa_air_op_info_l(op)
-        elif (c0 == 118):
+        elif al_num_eq(c0, 118):
             return xa_air_op_info_v(op)
-        elif (c0 == 99):
+        elif al_num_eq(c0, 99):
             return xa_air_op_info_call(op)
         else:
             return xa_air_op_info_term(op)
@@ -1150,11 +1177,11 @@ def xa_air_parse_type(form):
             return xa_air_ok(form)
         else:
             return xa_air_err(("air-parse: invalid type " + form))
-    elif (pairp(form) and al_truthy(xa_air_proper_list_p(form)) and (xa_list_len(form) == 3)):
+    elif (pairp(form) and al_truthy(xa_air_proper_list_p(form)) and al_equal(xa_list_len(form), 3)):
         hd = xa_air_ident_str(head(form))
         el = xa_air_ident_str(nth(1, form))
         lanes = nth(2, form)
-        if (((hd == "v") or (hd == "vec")) and stringp(el)):
+        if ((al_equal(hd, "v") or al_equal(hd, "vec")) and stringp(el)):
             vty = [sym("vec"), el, lanes]
             if al_truthy(xa_air_type_valid_p(vty)):
                 return xa_air_ok(vty)
@@ -1181,26 +1208,26 @@ def xa_air_parse_fact(form):
     elif (pairp(form) and al_truthy(xa_air_proper_list_p(form))):
         hd = xa_air_ident_str(head(form))
         n = xa_list_len(form)
-        if ((hd == "kind") and (n == 2)):
+        if (al_equal(hd, "kind") and al_equal(n, 2)):
             k = xa_air_ident_str(nth(1, form))
             if (stringp(k) and (not (xa_air_kind_info(k) is None))):
                 return xa_air_ok(["kind", k])
             else:
                 return xa_air_err("air-parse: invalid kind in fact")
-        elif ((hd == "tag") and (n == 2)):
+        elif (al_equal(hd, "tag") and al_equal(n, 2)):
             tg = nth(1, form)
             if (numberp(tg) and (tg >= 0) and (tg <= 7)):
                 return xa_air_ok(["tag", tg])
             else:
                 return xa_air_err("air-parse: invalid tag in fact")
-        elif ((hd == "range") and (n == 3)):
+        elif (al_equal(hd, "range") and al_equal(n, 3)):
             lo = nth(1, form)
             hi = nth(2, form)
             if (numberp(lo) and numberp(hi) and (lo <= hi)):
                 return xa_air_ok(["range", lo, hi])
             else:
                 return xa_air_err("air-parse: invalid range in fact")
-        elif ((hd == "len-of") and (n == 2)):
+        elif (al_equal(hd, "len-of") and al_equal(n, 2)):
             vn = xa_air_val_ident_str(nth(1, form))
             if stringp(vn):
                 return xa_air_ok(["len-of", vn])
@@ -1317,7 +1344,7 @@ def xa_air_parse_effs_loop(xs, mask):
                 return xa_air_err("air-parse: invalid effect entry")
             else:
                 b = xa_air_eff_bit(s)
-                if (b == 0):
+                if al_equal(b, 0):
                     return xa_air_err(("air-parse: unknown effect " + s))
                 else:
                     return xa_air_parse_effs_loop(tail(xs), (mask | b))
@@ -1339,7 +1366,7 @@ def xa_air_parse_caps_loop(xs, mask):
                 return xa_air_err("air-parse: invalid cap entry")
             else:
                 b = xa_air_cap_bit(s)
-                if (b == 0):
+                if al_equal(b, 0):
                     return xa_air_err(("air-parse: unknown cap " + s))
                 else:
                     return xa_air_parse_caps_loop(tail(xs), (mask | b))
@@ -1347,11 +1374,11 @@ def xa_air_parse_caps_loop(xs, mask):
 # Canonicalizes textual special floating-point literals (inf, +inf, -inf, nan).
 def xa_air_special_float_str(s):
     low = string_downcase(s)
-    if ((low == "inf") or (low == "+inf")):
+    if (al_equal(low, "inf") or al_equal(low, "+inf")):
         return "inf"
-    elif (low == "-inf"):
+    elif al_equal(low, "-inf"):
         return "-inf"
-    elif (low == "nan"):
+    elif al_equal(low, "nan"):
         return "nan"
     else:
         return None
@@ -1390,7 +1417,7 @@ def xa_air_parse_operand_f(v):
 def xa_air_parse_simple_operand(form):
     if (form is None):
         return xa_air_ok([sym("imm-nil")])
-    elif (form == True):
+    elif al_equal(form, True):
         return xa_air_ok([sym("imm-t")])
     elif symbolp(form):
         s = symbol_to_string(form)
@@ -1407,45 +1434,45 @@ def xa_air_parse_simple_operand(form):
     elif (pairp(form) and al_truthy(xa_air_proper_list_p(form))):
         hd = xa_air_ident_str(head(form))
         n = xa_list_len(form)
-        if ((hd == "i") and (n == 2) and numberp(nth(1, form))):
+        if (al_equal(hd, "i") and al_equal(n, 2) and numberp(nth(1, form))):
             return xa_air_ok([sym("imm-i"), nth(1, form)])
-        elif ((hd == "f") and (n == 2)):
+        elif (al_equal(hd, "f") and al_equal(n, 2)):
             return xa_air_parse_operand_f(nth(1, form))
-        elif ((hd == "sym") and (n == 2)):
+        elif (al_equal(hd, "sym") and al_equal(n, 2)):
             s = xa_air_ident_str(nth(1, form))
             if (s is None):
                 return xa_air_err("air-parse: invalid (sym ...) operand")
             else:
                 return xa_air_ok([sym("imm-sym"), s])
-        elif ((hd == "str") and (n == 2) and stringp(nth(1, form))):
+        elif (al_equal(hd, "str") and al_equal(n, 2) and stringp(nth(1, form))):
             return xa_air_ok([sym("imm-str"), nth(1, form)])
-        elif ((hd == "data") and (n == 2)):
+        elif (al_equal(hd, "data") and al_equal(n, 2)):
             lbl = xa_air_ident_str(nth(1, form))
             if (lbl is None):
                 return xa_air_err("air-parse: invalid (data ...) operand")
             else:
                 return xa_air_ok([sym("imm-data"), lbl])
-        elif ((hd == "type") and (n == 2)):
+        elif (al_equal(hd, "type") and al_equal(n, 2)):
             tr = xa_air_parse_type(nth(1, form))
             if al_truthy(xa_air_err_p(tr)):
                 return tr
             else:
                 return xa_air_ok([sym("imm-type"), tail(tr)])
-        elif ((hd == "kind") and (n == 2)):
+        elif (al_equal(hd, "kind") and al_equal(n, 2)):
             k = xa_air_ident_str(nth(1, form))
             if al_truthy(xa_air_guard_kind_p(k)):
                 return xa_air_ok([sym("imm-kind"), k])
             else:
                 return xa_air_err("air-parse: unknown kind in (kind ...)")
-        elif ((hd == "fact") and (n == 2)):
+        elif (al_equal(hd, "fact") and al_equal(n, 2)):
             fr = xa_air_parse_fact(nth(1, form))
             if al_truthy(xa_air_err_p(fr)):
                 return fr
             else:
                 return xa_air_ok([sym("imm-fact"), tail(fr)])
-        elif (hd == "blk"):
+        elif al_equal(hd, "blk"):
             return xa_air_err("air-parse: nested (blk ...) not allowed inside block-ref args")
-        elif ((hd == "v") or (hd == "vec")):
+        elif (al_equal(hd, "v") or al_equal(hd, "vec")):
             tr = xa_air_parse_type(form)
             if al_truthy(xa_air_err_p(tr)):
                 return tr
@@ -1490,7 +1517,7 @@ def xa_air_parse_blk_ref(form):
 
 # Parses any instruction operand, routing (blk ...) forms to block-ref parsing and others to simple operands.
 def xa_air_parse_operand(form):
-    if (pairp(form) and al_truthy(xa_air_proper_list_p(form)) and (xa_list_len(form) >= 2) and (xa_air_ident_str(head(form)) == "blk")):
+    if (pairp(form) and al_truthy(xa_air_proper_list_p(form)) and (xa_list_len(form) >= 2) and al_equal(xa_air_ident_str(head(form)), "blk")):
         return xa_air_parse_blk_ref(tail(form))
     else:
         return xa_air_parse_simple_operand(form)
@@ -1499,19 +1526,19 @@ def xa_air_parse_operand(form):
 def xa_air_clause_head_p(x):
     if (pairp(x) and al_truthy(xa_air_proper_list_p(x))):
         hd = xa_air_ident_str(head(x))
-        return ((hd == "facts") or ((hd == "src") or ((hd == "ord") or ((hd == "reuse") or ((hd == "cap") or ((hd == "eff") or (hd == "attr")))))))
+        return (al_equal(hd, "facts") or (al_equal(hd, "src") or (al_equal(hd, "ord") or (al_equal(hd, "reuse") or (al_equal(hd, "cap") or (al_equal(hd, "eff") or al_equal(hd, "attr")))))))
     else:
         return None
 
 # Rejects (attr k v) keys that have dedicated first-class clause syntax.
 def xa_air_reserved_attr_key_p(k):
-    return ((k == "ord") or ((k == "reuse") or ((k == "cap") or ((k == "eff") or ((k == "facts") or (k == "src"))))))
+    return (al_equal(k, "ord") or (al_equal(k, "reuse") or (al_equal(k, "cap") or (al_equal(k, "eff") or (al_equal(k, "facts") or al_equal(k, "src"))))))
 
 # Checks whether an attribute alist already contains a key to detect duplicate clauses.
 def xa_air_attr_has_key_p(attrs, k):
     if (attrs is None):
         return None
-    elif (nth(0, head(attrs)) == k):
+    elif al_equal(nth(0, head(attrs)), k):
         return True
     else:
         return xa_air_attr_has_key_p(tail(attrs), k)
@@ -1534,19 +1561,19 @@ def xa_air_parse_clauses_loop(xs, facts, src, attrs):
         else:
             hd = xa_air_ident_str(head(cl))
             n = xa_list_len(cl)
-            if (hd == "facts"):
+            if al_equal(hd, "facts"):
                 fr = xa_air_parse_facts_loop(tail(cl), None)
                 if al_truthy(xa_air_err_p(fr)):
                     return fr
                 else:
                     return xa_air_parse_clauses_loop(tail(xs), xa_append_fast(facts, tail(fr)), src, attrs)
-            elif ((hd == "src") and (n == 2)):
+            elif (al_equal(hd, "src") and al_equal(n, 2)):
                 v = nth(1, cl)
                 if ((v is None) or (numberp(v) and (v >= 0) and (v <= 2305843009213693951))):
                     return xa_air_parse_clauses_loop(tail(xs), facts, v, attrs)
                 else:
                     return xa_air_err("air-parse: (src ...) expects non-negative fixnum or nil")
-            elif ((hd == "ord") and (n == 2)):
+            elif (al_equal(hd, "ord") and al_equal(n, 2)):
                 o = xa_air_ident_str(nth(1, cl))
                 if ((not stringp(o)) or (not al_truthy(xa_air_ord_valid_p(o)))):
                     return xa_air_err("air-parse: invalid (ord ...) clause")
@@ -1554,23 +1581,23 @@ def xa_air_parse_clauses_loop(xs, facts, src, attrs):
                     return xa_air_err("air-parse: duplicate (ord ...) clause")
                 else:
                     return xa_air_parse_clauses_loop(tail(xs), facts, src, cons(["ord", o], attrs))
-            elif ((hd == "reuse") and (n <= 2)):
-                rv = (nth(1, cl) if (n == 2) else True)
-                if ((not (rv is None)) and (not (rv == True))):
+            elif (al_equal(hd, "reuse") and (n <= 2)):
+                rv = (nth(1, cl) if al_num_eq(n, 2) else True)
+                if ((not (rv is None)) and (not al_equal(rv, True))):
                     return xa_air_err("air-parse: (reuse ...) expects boolean or no args")
                 elif al_truthy(xa_air_attr_has_key_p(attrs, "reuse")):
                     return xa_air_err("air-parse: duplicate (reuse ...) clause")
                 else:
                     return xa_air_parse_clauses_loop(tail(xs), facts, src, cons(["reuse", (None if (rv is None) else True)], attrs))
-            elif ((hd == "cap") and (n == 2)):
+            elif (al_equal(hd, "cap") and al_equal(n, 2)):
                 cp = xa_air_ident_str(nth(1, cl))
-                if ((not stringp(cp)) or (xa_air_cap_bit(cp) == 0)):
+                if ((not stringp(cp)) or al_equal(xa_air_cap_bit(cp), 0)):
                     return xa_air_err(("air-parse: invalid (cap ...) clause " + (cp if stringp(cp) else "")))
                 elif al_truthy(xa_air_attr_has_key_p(attrs, "cap")):
                     return xa_air_err("air-parse: duplicate (cap ...) clause")
                 else:
                     return xa_air_parse_clauses_loop(tail(xs), facts, src, cons(["cap", cp], attrs))
-            elif ((hd == "eff") and (n >= 2)):
+            elif (al_equal(hd, "eff") and (n >= 2)):
                 if al_truthy(xa_air_attr_has_key_p(attrs, "eff")):
                     return xa_air_err("air-parse: duplicate (eff ...) clause")
                 else:
@@ -1579,7 +1606,7 @@ def xa_air_parse_clauses_loop(xs, facts, src, attrs):
                         return er
                     else:
                         return xa_air_parse_clauses_loop(tail(xs), facts, src, cons(["eff", tail(er)], attrs))
-            elif ((hd == "attr") and (n == 3)):
+            elif (al_equal(hd, "attr") and al_equal(n, 3)):
                 ak = xa_air_ident_str(nth(1, cl))
                 if (not stringp(ak)):
                     return xa_air_err("air-parse: invalid (attr ...) key")
@@ -1603,23 +1630,23 @@ def xa_air_parse_op_list_loop(xs, acc):
 
 # Identifies memory and atomic ops whose first argument is a type token rather than a regular operand.
 def xa_air_op_takes_type0_p(op):
-    return ((op == "l.load") or ((op == "l.load.imm") or ((op == "l.load.vol") or ((op == "l.store") or ((op == "l.loadx") or ((op == "l.storex") or ((op == "l.load.acq") or ((op == "l.load.sc") or ((op == "l.store.rel") or ((op == "l.store.sc") or ((op == "l.cas") or ((op == "l.xchg") or ((op == "l.xadd") or ((op == "v.load") or (op == "v.store")))))))))))))))
+    return (al_equal(op, "l.load") or (al_equal(op, "l.load.imm") or (al_equal(op, "l.load.vol") or (al_equal(op, "l.store") or (al_equal(op, "l.loadx") or (al_equal(op, "l.storex") or (al_equal(op, "l.load.acq") or (al_equal(op, "l.load.sc") or (al_equal(op, "l.store.rel") or (al_equal(op, "l.store.sc") or (al_equal(op, "l.cas") or (al_equal(op, "l.xchg") or (al_equal(op, "l.xadd") or (al_equal(op, "v.load") or al_equal(op, "v.store")))))))))))))))
 
 # Identifies call, trap, syscall, and symbol ops whose first argument is a bare symbol name.
 def xa_air_op_takes_sym0_p(op):
-    return ((op == "call") or ((op == "call.u") or ((op == "call.rt") or ((op == "tailcall") or ((op == "tailcall.u") or ((op == "tailcall.rt") or ((op == "h.clo.new") or ((op == "l.cpu.has") or ((op == "l.sys") or ((op == "l.sym.addr") or (op == "trap")))))))))))
+    return (al_equal(op, "call") or (al_equal(op, "call.u") or (al_equal(op, "call.rt") or (al_equal(op, "tailcall") or (al_equal(op, "tailcall.u") or (al_equal(op, "tailcall.rt") or (al_equal(op, "h.clo.new") or (al_equal(op, "l.cpu.has") or (al_equal(op, "l.sys") or (al_equal(op, "l.sym.addr") or al_equal(op, "trap")))))))))))
 
 # Identifies guard ops (h.is, h.check) whose first argument is a runtime kind tag.
 def xa_air_op_takes_kind0_p(op):
-    return ((op == "h.is") or (op == "h.check"))
+    return (al_equal(op, "h.is") or al_equal(op, "h.check"))
 
 # Tests whether a raw argument parses as an explicit (type ...) form or a bare AIR type name.
 def xa_air_type_form_p(x):
-    return al_or((((xa_air_ident_str(head(x)) == "type") if al_truthy(xa_air_proper_list_p(x)) else None) if pairp(x) else None), lambda: (not al_truthy(xa_air_err_p(xa_air_parse_type(x)))))
+    return al_or(((al_equal(xa_air_ident_str(head(x)), "type") if al_truthy(xa_air_proper_list_p(x)) else None) if pairp(x) else None), lambda: al_bool((not al_truthy(xa_air_err_p(xa_air_parse_type(x))))))
 
 # Parses a leading type argument, accepting either bare type syntax or explicit (type ...).
 def xa_air_parse_type_arg0(a0):
-    if (pairp(a0) and al_truthy(xa_air_proper_list_p(a0)) and (xa_air_ident_str(head(a0)) == "type")):
+    if (pairp(a0) and al_truthy(xa_air_proper_list_p(a0)) and al_equal(xa_air_ident_str(head(a0)), "type")):
         return xa_air_parse_simple_operand(a0)
     else:
         tr = xa_air_parse_type(a0)
@@ -1630,7 +1657,7 @@ def xa_air_parse_type_arg0(a0):
 
 # Parses a leading symbol argument, promoting bare symbols or strings to (imm-sym ...) immediates.
 def xa_air_parse_sym_arg0(a0):
-    if (symbolp(a0) and (not (a0 == True))):
+    if (symbolp(a0) and (not al_equal(a0, True))):
         s = symbol_to_string(a0)
         if (al_len(s) > 0):
             return xa_air_ok([sym("imm-sym"), s])
@@ -1646,11 +1673,11 @@ def xa_air_parse_sym_arg0(a0):
 
 # Checks whether a string is a valid runtime guard kind (any header kind plus fix, number, or list).
 def xa_air_guard_kind_p(k):
-    return (stringp(k) and ((not (k == "t")) and ((k == "fix") or ((k == "number") or ((k == "list") or (not (xa_air_kind_info(k) is None)))))))
+    return (stringp(k) and (al_bool((not al_equal(k, "t"))) and (al_equal(k, "fix") or (al_equal(k, "number") or (al_equal(k, "list") or al_bool((not (xa_air_kind_info(k) is None))))))))
 
 # Parses a leading kind argument for h.is/h.check, accepting bare names or (kind ...).
 def xa_air_parse_kind_arg0(a0):
-    if (pairp(a0) and al_truthy(xa_air_proper_list_p(a0)) and (xa_air_ident_str(head(a0)) == "kind")):
+    if (pairp(a0) and al_truthy(xa_air_proper_list_p(a0)) and al_equal(xa_air_ident_str(head(a0)), "kind")):
         return xa_air_parse_simple_operand(a0)
     else:
         k = xa_air_ident_str(a0)
@@ -1661,7 +1688,7 @@ def xa_air_parse_kind_arg0(a0):
 
 # Parses the refinement fact argument of h.refine, accepting bare fact syntax or (fact ...).
 def xa_air_parse_fact_arg(a1):
-    if (pairp(a1) and al_truthy(xa_air_proper_list_p(a1)) and (xa_air_ident_str(head(a1)) == "fact")):
+    if (pairp(a1) and al_truthy(xa_air_proper_list_p(a1)) and al_equal(xa_air_ident_str(head(a1)), "fact")):
         return xa_air_parse_simple_operand(a1)
     else:
         fr = xa_air_parse_fact(a1)
@@ -1685,20 +1712,20 @@ def xa_air_parse_sw_key(k):
             return xa_air_ok(k)
         else:
             return xa_air_err("air-parse: empty switch key")
-    elif (pairp(k) and al_truthy(xa_air_proper_list_p(k)) and (xa_air_ident_str(head(k)) == "sym") and (xa_list_len(k) == 2)):
+    elif (pairp(k) and al_truthy(xa_air_proper_list_p(k)) and al_equal(xa_air_ident_str(head(k)), "sym") and al_equal(xa_list_len(k), 2)):
         s = xa_air_ident_str(nth(1, k))
         if stringp(s):
             return xa_air_ok(s)
         else:
             return xa_air_err("air-parse: invalid switch key")
-    elif (pairp(k) and al_truthy(xa_air_proper_list_p(k)) and (xa_air_ident_str(head(k)) == "i") and (xa_list_len(k) == 2) and numberp(nth(1, k))):
+    elif (pairp(k) and al_truthy(xa_air_proper_list_p(k)) and al_equal(xa_air_ident_str(head(k)), "i") and al_equal(xa_list_len(k), 2) and numberp(nth(1, k))):
         return xa_air_ok(nth(1, k))
     else:
         return xa_air_err("air-parse: invalid switch key")
 
 # Parses a single (key target) branch arm into a (sw-arm key blk-ref) record.
 def xa_air_parse_sw_arm(arm):
-    if (not (pairp(arm) and al_truthy(xa_air_proper_list_p(arm)) and (xa_list_len(arm) == 2))):
+    if (not (pairp(arm) and al_truthy(xa_air_proper_list_p(arm)) and al_equal(xa_list_len(arm), 2))):
         return xa_air_err("air-parse: malformed switch arm")
     else:
         kr = xa_air_parse_sw_key(head(arm))
@@ -1724,7 +1751,7 @@ def xa_air_parse_sw_arms_loop(xs, acc):
 
 # Checks whether an element has the 2-item proper-list shape of a grouped switch arm.
 def xa_air_grouped_sw_arm_elem_p(a):
-    return (((xa_list_len(a) == 2) if al_truthy(xa_air_proper_list_p(a)) else None) if pairp(a) else None)
+    return ((al_equal(xa_list_len(a), 2) if al_truthy(xa_air_proper_list_p(a)) else None) if pairp(a) else None)
 
 # Verifies that every entry in a candidate grouped switch-arm list has valid 2-item arm shape.
 def xa_air_all_sw_arms_p(xs):
@@ -1742,17 +1769,17 @@ def xa_air_grouped_sw_arms_p(r1):
     elif (pairp(r1) and al_truthy(xa_air_proper_list_p(r1)) and al_truthy(xa_air_all_sw_arms_p(r1))):
         a0 = head(r1)
         hd = xa_air_ident_str(head(a0))
-        return (((not (hd == "i")) and (not (hd == "sym"))) or pairp(nth(1, a0)))
+        return ((al_bool((not al_equal(hd, "i"))) and al_bool((not al_equal(hd, "sym")))) or pairp(nth(1, a0)))
     else:
         return None
 
 # Recognizes a (default target) clause in switch and h.case forms.
 def xa_air_default_clause_p(x):
-    return ((((xa_list_len(x) == 2) and (xa_air_ident_str(head(x)) == "default")) if al_truthy(xa_air_proper_list_p(x)) else None) if pairp(x) else None)
+    return (((al_equal(xa_list_len(x), 2) and al_equal(xa_air_ident_str(head(x)), "default")) if al_truthy(xa_air_proper_list_p(x)) else None) if pairp(x) else None)
 
 # Identifies S-expression heads that denote tagged AIR operands rather than h.case dispatch arms.
 def xa_air_operand_tag_hd_p(hd):
-    return ((hd == "i") or ((hd == "f") or ((hd == "sym") or ((hd == "str") or ((hd == "data") or ((hd == "type") or ((hd == "kind") or ((hd == "fact") or (hd == "blk")))))))))
+    return (al_equal(hd, "i") or (al_equal(hd, "f") or (al_equal(hd, "sym") or (al_equal(hd, "str") or (al_equal(hd, "data") or (al_equal(hd, "type") or (al_equal(hd, "kind") or (al_equal(hd, "fact") or al_equal(hd, "blk")))))))))
 
 # Parses flat h.case arguments, disambiguating (default ...), tagged operands, and (key target) arms.
 def xa_air_parse_hcase_flat_loop(xs, acc):
@@ -1760,10 +1787,10 @@ def xa_air_parse_hcase_flat_loop(xs, acc):
         return xa_air_ok(reverse(acc))
     else:
         x = head(xs)
-        if (pairp(x) and al_truthy(xa_air_proper_list_p(x)) and (xa_list_len(x) == 2)):
+        if (pairp(x) and al_truthy(xa_air_proper_list_p(x)) and al_equal(xa_list_len(x), 2)):
             hd = xa_air_ident_str(head(x))
             x1 = nth(1, x)
-            if (hd == "default"):
+            if al_equal(hd, "default"):
                 dr = xa_air_parse_blk_ref(x1)
                 if al_truthy(xa_air_err_p(dr)):
                     return dr
@@ -1839,7 +1866,7 @@ def xa_air_parse_sym0_and_rest(a0, rest):
 
 # Parses l.tc.load/l.tc.store arguments, handling the optional leading type before the TC slot name.
 def xa_air_parse_tc_args(op, a0, rest, n):
-    if (((op == "l.tc.load") and ((n == 2) or (n == 3))) or ((op == "l.tc.store") and ((n == 3) or (n == 4)))):
+    if ((al_equal(op, "l.tc.load") and (al_equal(n, 2) or al_equal(n, 3))) or (al_equal(op, "l.tc.store") and (al_equal(n, 3) or al_equal(n, 4)))):
         if al_truthy(xa_air_type_form_p(a0)):
             r0 = xa_air_parse_type_arg0(a0)
             r1 = xa_air_parse_sym_arg0(head(rest))
@@ -1859,7 +1886,7 @@ def xa_air_parse_tc_args(op, a0, rest, n):
 
 # Identifies conversion and broadcast ops that accept an optional leading target-type argument.
 def xa_air_parse_opt_width_op_p(op):
-    return ((op == "l.zext") or ((op == "l.sext") or ((op == "l.trunc") or ((op == "l.bitcast") or (op == "v.broadcast")))))
+    return (al_equal(op, "l.zext") or (al_equal(op, "l.sext") or (al_equal(op, "l.trunc") or (al_equal(op, "l.bitcast") or (al_equal(op, "v.broadcast") or al_equal(op, "v.movemask"))))))
 
 # Dispatches op-specific argument parsing so bare types, symbols, kinds, facts, and h.case arms normalize cleanly.
 def xa_air_parse_op_args(op, raw_args):
@@ -1871,11 +1898,11 @@ def xa_air_parse_op_args(op, raw_args):
         n = xa_list_len(raw_args)
         if al_truthy(xa_air_op_takes_type0_p(op)):
             return xa_air_parse_typed0_and_rest(a0, rest)
-        elif ((op == "l.tc.load") or (op == "l.tc.store")):
+        elif (al_equal(op, "l.tc.load") or al_equal(op, "l.tc.store")):
             return xa_air_parse_tc_args(op, a0, rest, n)
-        elif ((op == "l.store.wb") and (n == 4) and al_truthy(xa_air_type_form_p(a0))):
+        elif (al_equal(op, "l.store.wb") and al_equal(n, 4) and al_truthy(xa_air_type_form_p(a0))):
             return xa_air_parse_typed0_and_rest(a0, rest)
-        elif (al_truthy(xa_air_parse_opt_width_op_p(op)) and (n == 2) and al_truthy(xa_air_type_form_p(a0))):
+        elif (al_truthy(xa_air_parse_opt_width_op_p(op)) and al_equal(n, 2) and al_truthy(xa_air_type_form_p(a0))):
             return xa_air_parse_typed0_and_rest(a0, rest)
         elif al_truthy(xa_air_op_takes_sym0_p(op)):
             return xa_air_parse_sym0_and_rest(a0, rest)
@@ -1889,7 +1916,7 @@ def xa_air_parse_op_args(op, raw_args):
                     return rr
                 else:
                     return xa_air_ok(cons(tail(r0), tail(rr)))
-        elif ((op == "h.refine") and (n == 2)):
+        elif (al_equal(op, "h.refine") and al_equal(n, 2)):
             r0 = xa_air_parse_operand(a0)
             if al_truthy(xa_air_err_p(r0)):
                 return r0
@@ -1899,23 +1926,23 @@ def xa_air_parse_op_args(op, raw_args):
                     return r1
                 else:
                     return xa_air_ok([tail(r0), tail(r1)])
-        elif ((op == "h.catch.enter") and (n == 1)):
-            br1 = (xa_air_parse_blk_ref(tail(a0)) if (pairp(a0) and al_truthy(xa_air_proper_list_p(a0)) and (xa_air_ident_str(head(a0)) == "blk")) else xa_air_parse_blk_ref(a0))
+        elif (al_equal(op, "h.catch.enter") and al_equal(n, 1)):
+            br1 = (xa_air_parse_blk_ref(tail(a0)) if (pairp(a0) and al_truthy(xa_air_proper_list_p(a0)) and al_equal(xa_air_ident_str(head(a0)), "blk")) else xa_air_parse_blk_ref(a0))
             if al_truthy(xa_air_err_p(br1)):
                 return br1
             else:
                 return xa_air_ok([tail(br1)])
-        elif ((op == "l.fcmp") and (n == 3) and (symbolp(a0) or stringp(a0) or (pairp(a0) and al_truthy(xa_air_proper_list_p(a0)) and (xa_air_ident_str(head(a0)) == "sym")))):
+        elif (al_equal(op, "l.fcmp") and al_equal(n, 3) and (symbolp(a0) or stringp(a0) or (pairp(a0) and al_truthy(xa_air_proper_list_p(a0)) and al_equal(xa_air_ident_str(head(a0)), "sym")))):
             return xa_air_parse_sym0_and_rest(a0, rest)
-        elif ((op == "v.reduce") and (n == 2) and (symbolp(a0) or stringp(a0) or (pairp(a0) and al_truthy(xa_air_proper_list_p(a0)) and (xa_air_ident_str(head(a0)) == "sym")))):
+        elif (al_equal(op, "v.reduce") and (al_equal(n, 2) or al_equal(n, 3)) and (symbolp(a0) or stringp(a0) or (pairp(a0) and al_truthy(xa_air_proper_list_p(a0)) and al_equal(xa_air_ident_str(head(a0)), "sym")))):
             return xa_air_parse_sym0_and_rest(a0, rest)
-        elif ((op == "l.fence") and (n == 1) and symbolp(a0)):
+        elif (al_equal(op, "l.fence") and al_equal(n, 1) and symbolp(a0)):
             s = xa_air_ident_str(a0)
             if (s is None):
                 return xa_air_err("air-parse: empty fence ordering")
             else:
                 return xa_air_ok([[sym("imm-sym"), s]])
-        elif (op == "h.struct.new"):
+        elif al_equal(op, "h.struct.new"):
             k0 = xa_air_ident_str(a0)
             if (stringp(k0) and (not (xa_air_kind_info(k0) is None))):
                 rr = xa_air_parse_op_list_loop(rest, None)
@@ -1925,7 +1952,7 @@ def xa_air_parse_op_args(op, raw_args):
                     return xa_air_ok(cons([sym("imm-kind"), k0], tail(rr)))
             else:
                 return xa_air_parse_op_list_loop(raw_args, None)
-        elif ((op == "h.struct.get") and (n == 3)):
+        elif (al_equal(op, "h.struct.get") and al_equal(n, 3)):
             k0 = xa_air_ident_str(a0)
             if (stringp(k0) and (not (xa_air_kind_info(k0) is None))):
                 rr = xa_air_parse_op_list_loop(rest, None)
@@ -1935,7 +1962,7 @@ def xa_air_parse_op_args(op, raw_args):
                     return xa_air_ok(cons([sym("imm-kind"), k0], tail(rr)))
             else:
                 return xa_air_parse_op_list_loop(raw_args, None)
-        elif (op == "h.case"):
+        elif al_equal(op, "h.case"):
             r0 = xa_air_parse_operand(a0)
             if al_truthy(xa_air_err_p(r0)):
                 return r0
@@ -1962,7 +1989,7 @@ def xa_air_parse_dst_spec(spec):
             return xa_air_err("air-parse: invalid dst name")
         else:
             return xa_air_ok([nm, "val"])
-    elif (pairp(spec) and al_truthy(xa_air_proper_list_p(spec)) and (xa_list_len(spec) == 2)):
+    elif (pairp(spec) and al_truthy(xa_air_proper_list_p(spec)) and al_equal(xa_list_len(spec), 2)):
         nm = xa_air_val_ident_str(head(spec))
         if (nm is None):
             return xa_air_err("air-parse: dst name must be non-empty symbol or string (not t)")
@@ -1988,10 +2015,10 @@ def xa_air_parse_dsts_loop(xs, acc):
 
 # Disambiguates a single typed destination (v i64) from a 2-element list of untyped destinations.
 def xa_air_single_typed_dst_p(dst_form):
-    if (pairp(dst_form) and al_truthy(xa_air_proper_list_p(dst_form)) and (xa_list_len(dst_form) == 2)):
+    if (pairp(dst_form) and al_truthy(xa_air_proper_list_p(dst_form)) and al_equal(xa_list_len(dst_form), 2)):
         nm = head(dst_form)
         ty = nth(1, dst_form)
-        return ((not (xa_air_val_ident_str(nm) is None)) and (not al_truthy(xa_air_err_p(xa_air_parse_type(ty)))))
+        return (al_bool((not (xa_air_val_ident_str(nm) is None))) and al_bool((not al_truthy(xa_air_err_p(xa_air_parse_type(ty))))))
     else:
         return None
 
@@ -2019,7 +2046,7 @@ def xa_air_parse_inst(form):
         return xa_air_err("air-parse: malformed instruction")
     else:
         hd = xa_air_ident_str(head(form))
-        if (hd == "="):
+        if al_equal(hd, "="):
             if (xa_list_len(form) < 3):
                 return xa_air_err("air-parse: (= dst (op ...)) requires dst and op form")
             else:
@@ -2067,7 +2094,7 @@ def xa_air_parse_inst(form):
 def xa_air_parse_jump_term(raw_args):
     if (raw_args is None):
         return xa_air_err("air-parse: jump requires target block")
-    elif ((xa_list_len(raw_args) == 1) and pairp(head(raw_args))):
+    elif (al_equal(xa_list_len(raw_args), 1) and pairp(head(raw_args))):
         br1 = xa_air_parse_blk_ref(head(raw_args))
         if al_truthy(xa_air_err_p(br1)):
             return br1
@@ -2086,7 +2113,7 @@ def xa_air_parse_jump_term(raw_args):
 
 # Parses a conditional br terminator's condition operand and true/false block references.
 def xa_air_parse_br_term(raw_args):
-    if (not (xa_list_len(raw_args) == 3)):
+    if (not al_equal(xa_list_len(raw_args), 3)):
         return xa_air_err("air-parse: br requires cond and 2 branch targets")
     else:
         cnd = xa_air_parse_operand(nth(0, raw_args))
@@ -2166,9 +2193,9 @@ def xa_air_parse_term(form):
         op = xa_air_ident_str(head(form))
         if (op is None):
             return xa_air_err("air-parse: terminator op must be symbol or string")
-        elif (op == "="):
+        elif al_equal(op, "="):
             return xa_air_err("air-parse: block cannot end with = instruction")
-        elif (op == "br"):
+        elif al_equal(op, "br"):
             raw = tail(form)
             if (xa_list_len(raw) < 3):
                 return xa_air_err("air-parse: br requires cond and 2 targets")
@@ -2183,14 +2210,14 @@ def xa_air_parse_term(form):
                     return cr
                 else:
                     return xa_air_finish_term(op, tail(brr), tail(cr))
-        elif (op == "switch"):
+        elif al_equal(op, "switch"):
             swr = xa_air_parse_switch_term(tail(form))
             if al_truthy(xa_air_err_p(swr)):
                 return swr
             else:
                 swi = tail(swr)
                 return xa_air_finish_term(op, nth(0, swi), nth(1, swi))
-        elif (op == "jump"):
+        elif al_equal(op, "jump"):
             raw = tail(form)
             if (raw is None):
                 return xa_air_err("air-parse: jump requires target block")
@@ -2222,7 +2249,7 @@ def xa_air_parse_term(form):
 # Tests whether an opcode mnemonic names a block terminator rather than an ordinary instruction.
 def xa_air_term_op_p(op):
     info = xa_air_op_info_term(op)
-    return (not (info is None))
+    return al_bool((not (info is None)))
 
 # Tail-recursively parses a list of non-empty symbol or string attribute tags.
 def xa_air_parse_str_attrs_loop(xs, acc):
@@ -2245,7 +2272,7 @@ def xa_air_parse_blk_insts_loop(xs, acc):
             return xa_air_err("air-parse: malformed block terminator")
         else:
             hd = xa_air_ident_str(head(lastf))
-            if (hd == "="):
+            if al_equal(hd, "="):
                 return xa_air_err("air-parse: block cannot end with = instruction")
             elif (stringp(hd) and (not al_truthy(xa_air_term_op_p(hd))) and (not (xa_air_op_info(hd) is None))):
                 return xa_air_err(("air-parse: block missing terminator after " + hd))
@@ -2271,7 +2298,7 @@ def xa_air_parse_block(form, blk_id):
         bname = xa_air_ident_str(nth(1, form))
         pforms = nth(2, form)
         rest = tail(tail(tail(form)))
-        if (not (hd == "block")):
+        if (not al_equal(hd, "block")):
             return xa_air_err("air-parse: expected (block ...)")
         elif (bname is None):
             return xa_air_err("air-parse: block name must be non-empty symbol or string")
@@ -2282,7 +2309,7 @@ def xa_air_parse_block(form, blk_id):
             if al_truthy(xa_air_err_p(pr)):
                 return pr
             else:
-                has_attrs = ((((xa_air_ident_str(head(head(rest))) == "attrs") if al_truthy(xa_air_proper_list_p(head(rest))) else None) if pairp(head(rest)) else None) if pairp(rest) else None)
+                has_attrs = (((al_equal(xa_air_ident_str(head(head(rest))), "attrs") if al_truthy(xa_air_proper_list_p(head(rest))) else None) if pairp(head(rest)) else None) if pairp(rest) else None)
                 ar = (xa_air_parse_str_attrs_loop(tail(head(rest)), None) if al_truthy(has_attrs) else xa_air_ok(None))
                 body = (tail(rest) if al_truthy(has_attrs) else rest)
                 if al_truthy(xa_air_err_p(ar)):
@@ -2374,7 +2401,7 @@ def xa_air_entry_aliases_ok_p(xs):
         return True
     else:
         a = head(xs)
-        if ((stringp(a) and (al_len(a) > 0)) or (symbolp(a) and (not (a == True)) and (al_len(symbol_to_string(a)) > 0))):
+        if ((stringp(a) and (al_len(a) > 0)) or (symbolp(a) and (not al_equal(a, True)) and (al_len(symbol_to_string(a)) > 0))):
             return xa_air_entry_aliases_ok_p(tail(xs))
         else:
             return None
@@ -2385,19 +2412,19 @@ def xa_air_parse_fn_attrs_loop(xs, effs, caps, attrs):
         return xa_air_ok([effs, caps, reverse(attrs)])
     else:
         x = head(xs)
-        if (pairp(x) and al_truthy(xa_air_proper_list_p(x)) and (xa_air_ident_str(head(x)) == "effects")):
+        if (pairp(x) and al_truthy(xa_air_proper_list_p(x)) and al_equal(xa_air_ident_str(head(x)), "effects")):
             er = xa_air_parse_effs_loop(tail(x), effs)
             if al_truthy(xa_air_err_p(er)):
                 return er
             else:
                 return xa_air_parse_fn_attrs_loop(tail(xs), tail(er), caps, attrs)
-        elif (pairp(x) and al_truthy(xa_air_proper_list_p(x)) and (xa_air_ident_str(head(x)) == "caps")):
+        elif (pairp(x) and al_truthy(xa_air_proper_list_p(x)) and al_equal(xa_air_ident_str(head(x)), "caps")):
             cr = xa_air_parse_caps_loop(tail(x), caps)
             if al_truthy(xa_air_err_p(cr)):
                 return cr
             else:
                 return xa_air_parse_fn_attrs_loop(tail(xs), effs, tail(cr), attrs)
-        elif (pairp(x) and al_truthy(xa_air_proper_list_p(x)) and (xa_air_ident_str(head(x)) == "entry")):
+        elif (pairp(x) and al_truthy(xa_air_proper_list_p(x)) and al_equal(xa_air_ident_str(head(x)), "entry")):
             if al_truthy(xa_air_entry_attr_valid_p(tail(x))):
                 return xa_air_parse_fn_attrs_loop(tail(xs), effs, caps, cons(cons(sym("entry"), tail(x)), attrs))
             else:
@@ -2422,7 +2449,7 @@ def xa_air_parse_func(form):
         fname = xa_air_ident_str(nth(1, form))
         pforms = nth(2, form)
         after_p = tail(tail(tail(form)))
-        if (not (hd == "func")):
+        if (not al_equal(hd, "func")):
             return xa_air_err("air-parse: expected (func ...)")
         elif (fname is None):
             return xa_air_err("air-parse: func name must be non-empty symbol or string")
@@ -2437,13 +2464,13 @@ def xa_air_parse_func(form):
                 if al_truthy(xa_air_err_p(dpr)):
                     return dpr
                 else:
-                    has_arrow = (pairp(after_p) and (xa_air_ident_str(head(after_p)) == "->"))
+                    has_arrow = (pairp(after_p) and al_equal(xa_air_ident_str(head(after_p)), "->"))
                     rr = ((xa_air_parse_rets_loop(nth(1, after_p), None) if (pairp(tail(after_p)) and al_truthy(xa_air_proper_list_p(nth(1, after_p)))) else xa_air_err("air-parse: -> must be followed by proper return type list")) if al_truthy(has_arrow) else xa_air_ok(None))
                     body0 = (tail(tail(after_p)) if al_truthy(has_arrow) else after_p)
                     if al_truthy(xa_air_err_p(rr)):
                         return rr
                     else:
-                        has_attrs = ((((xa_air_ident_str(head(head(body0))) == "attrs") if al_truthy(xa_air_proper_list_p(head(body0))) else None) if pairp(head(body0)) else None) if pairp(body0) else None)
+                        has_attrs = (((al_equal(xa_air_ident_str(head(head(body0))), "attrs") if al_truthy(xa_air_proper_list_p(head(body0))) else None) if pairp(head(body0)) else None) if pairp(body0) else None)
                         ar = (xa_air_parse_fn_attrs_loop(tail(head(body0)), 0, 0, None) if al_truthy(has_attrs) else xa_air_ok([0, 0, None]))
                         bforms = (tail(body0) if al_truthy(has_attrs) else body0)
                         if al_truthy(xa_air_err_p(ar)):
@@ -2461,7 +2488,7 @@ def xa_air_parse_func(form):
 
 # Tests whether a value is a non-float integer in the unsigned byte range 0..255.
 def xa_air_v_byte_int_p(x):
-    return (numberp(x) and ((not f64p(x)) and ((x >= 0) and (x <= 255))))
+    return (numberp(x) and (al_bool((not f64p(x))) and (al_bool((x >= 0)) and al_bool((x <= 255)))))
 
 # Validates that a proper list contains only unsigned byte integers (0..255) for static data payloads.
 def xa_air_v_byte_list_ok_p(xs):
@@ -2490,20 +2517,20 @@ def xa_air_v_byte_vec_ok_p(v):
 
 # Validates static (data ...) payload shapes for bytes (string/byte-list/byte-vec) and raw (plus integers).
 def xa_air_v_data_payload_ok_p(kind, payload):
-    if (kind == "bytes"):
+    if al_equal(kind, "bytes"):
         return (True if stringp(payload) else al_or(xa_air_v_byte_list_ok_p(payload), lambda: xa_air_v_byte_vec_ok_p(payload)))
-    elif (kind == "raw"):
+    elif al_equal(kind, "raw"):
         return (True if (numberp(payload) and (not f64p(payload))) else (True if stringp(payload) else al_or(xa_air_v_byte_list_ok_p(payload), lambda: xa_air_v_byte_vec_ok_p(payload))))
     else:
         return True
 
 # Checks whether a static data kind is a known heap header kind, bytes, or raw.
 def xa_air_data_kind_valid_p(k):
-    return ((not (xa_air_kind_info(k) is None)) or ((k == "bytes") or (k == "raw")))
+    return (al_bool((not (xa_air_kind_info(k) is None))) or (al_equal(k, "bytes") or al_equal(k, "raw")))
 
 # Parses a module-level (data label kind payload) declaration after validating its kind and payload.
 def xa_air_parse_data(form):
-    if (not (pairp(form) and al_truthy(xa_air_proper_list_p(form)) and (xa_list_len(form) == 4))):
+    if (not (pairp(form) and al_truthy(xa_air_proper_list_p(form)) and al_equal(xa_list_len(form), 4))):
         return xa_air_err("air-parse: (data LABEL KIND PAYLOAD) expects 3 arguments")
     else:
         lbl = xa_air_ident_str(nth(1, form))
@@ -2528,19 +2555,19 @@ def xa_air_parse_mod_items(items, data_acc, fn_acc, attr_acc):
             return xa_air_err("air-parse: malformed module item")
         else:
             hd = xa_air_ident_str(head(it))
-            if (hd == "attrs"):
+            if al_equal(hd, "attrs"):
                 ar = xa_air_parse_str_attrs_loop(tail(it), None)
                 if al_truthy(xa_air_err_p(ar)):
                     return ar
                 else:
                     return xa_air_parse_mod_items(tail(items), data_acc, fn_acc, xa_rev_prepend(tail(ar), attr_acc))
-            elif (hd == "data"):
+            elif al_equal(hd, "data"):
                 dr = xa_air_parse_data(it)
                 if al_truthy(xa_air_err_p(dr)):
                     return dr
                 else:
                     return xa_air_parse_mod_items(tail(items), cons(tail(dr), data_acc), fn_acc, attr_acc)
-            elif (hd == "func"):
+            elif al_equal(hd, "func"):
                 fr = xa_air_parse_func(it)
                 if al_truthy(xa_air_err_p(fr)):
                     return fr
@@ -2556,7 +2583,7 @@ def xa_air_parse_mod(form):
     else:
         hd = xa_air_ident_str(head(form))
         mname = xa_air_ident_str(nth(1, form))
-        if (not (hd == "air-module")):
+        if (not al_equal(hd, "air-module")):
             return xa_air_err("air-parse: expected air-module")
         elif (mname is None):
             return xa_air_err("air-parse: module name must be non-empty symbol or string")
@@ -2587,7 +2614,7 @@ def xa_air_parse_str(src):
 def xa_air_fmt_type(ty):
     if stringp(ty):
         return xa_air_sym_repr(ty)
-    elif (pairp(ty) and (head(ty) == sym("vec"))):
+    elif (pairp(ty) and al_equal(head(ty), sym("vec"))):
         return xa_cat5("(v ", xa_air_sym_repr(nth(1, ty)), " ", number_to_string(nth(2, ty)), ")")
     else:
         return "val"
@@ -2598,13 +2625,13 @@ def xa_air_fmt_fact(f):
         return xa_air_sym_repr(f)
     elif pairp(f):
         hd = head(f)
-        if (hd == "kind"):
+        if al_equal(hd, "kind"):
             return ("(kind " + (xa_air_sym_repr(nth(1, f)) + ")"))
-        elif (hd == "tag"):
+        elif al_equal(hd, "tag"):
             return ("(tag " + (number_to_string(nth(1, f)) + ")"))
-        elif (hd == "range"):
+        elif al_equal(hd, "range"):
             return xa_cat5("(range ", number_to_string(nth(1, f)), " ", number_to_string(nth(2, f)), ")")
-        elif (hd == "len-of"):
+        elif al_equal(hd, "len-of"):
             return ("(len-of " + (xa_air_sym_repr(nth(1, f)) + ")"))
         else:
             return xa_std_format_sexp(f)
@@ -2655,29 +2682,29 @@ def xa_air_fmt_simple_operand(opnd):
         return xa_std_format_sexp(opnd)
     else:
         tag = head(opnd)
-        if (tag == sym("var")):
+        if al_equal(tag, sym("var")):
             return xa_air_sym_repr(nth(1, opnd))
-        elif (tag == sym("imm-i")):
+        elif al_equal(tag, sym("imm-i")):
             return xa_cat3("(i ", number_to_string(nth(1, opnd)), ")")
-        elif (tag == sym("imm-f")):
+        elif al_equal(tag, sym("imm-f")):
             return xa_air_fmt_imm_f(nth(1, opnd))
-        elif (tag == sym("imm-nil")):
+        elif al_equal(tag, sym("imm-nil")):
             return "nil"
-        elif (tag == sym("imm-t")):
+        elif al_equal(tag, sym("imm-t")):
             return "t"
-        elif (tag == sym("imm-sym")):
+        elif al_equal(tag, sym("imm-sym")):
             return xa_cat3("(sym ", xa_air_sym_repr(nth(1, opnd)), ")")
-        elif (tag == sym("imm-str")):
+        elif al_equal(tag, sym("imm-str")):
             return xa_cat3("(str ", xa_std_escape_str(nth(1, opnd)), ")")
-        elif (tag == sym("imm-data")):
+        elif al_equal(tag, sym("imm-data")):
             return xa_cat3("(data ", xa_air_sym_repr(nth(1, opnd)), ")")
-        elif (tag == sym("imm-type")):
+        elif al_equal(tag, sym("imm-type")):
             return xa_cat3("(type ", xa_air_fmt_type(nth(1, opnd)), ")")
-        elif (tag == sym("imm-kind")):
+        elif al_equal(tag, sym("imm-kind")):
             return xa_cat3("(kind ", xa_air_sym_repr(nth(1, opnd)), ")")
-        elif (tag == sym("imm-fact")):
+        elif al_equal(tag, sym("imm-fact")):
             return xa_cat3("(fact ", xa_air_fmt_fact(nth(1, opnd)), ")")
-        elif (tag == sym("blk-ref")):
+        elif al_equal(tag, sym("blk-ref")):
             raise RuntimeError("air-print: nested blk-ref not allowed in block-ref args")
         else:
             return xa_std_format_sexp(opnd)
@@ -2726,14 +2753,14 @@ def xa_air_fmt_operand(opnd):
         return xa_std_format_sexp(opnd)
     else:
         tag = head(opnd)
-        if (tag == sym("blk-ref")):
+        if al_equal(tag, sym("blk-ref")):
             bn = xa_air_sym_repr(nth(1, opnd))
             args = nth(2, opnd)
             if (args is None):
                 return xa_cat3("(blk ", bn, ")")
             else:
                 return xa_cat3("(blk ", bn, (" " + (xa_air_join_sp(xa_air_fmt_simple_op_list_loop(args, None)) + ")")))
-        elif (tag == sym("sw-arm")):
+        elif al_equal(tag, sym("sw-arm")):
             return xa_air_fmt_sw_arm(opnd)
         else:
             return xa_air_fmt_simple_operand(opnd)
@@ -2752,16 +2779,16 @@ def xa_air_fmt_attr(kv):
     else:
         k = nth(0, kv)
         v = nth(1, kv)
-        if (k == "ord"):
+        if al_equal(k, "ord"):
             return xa_cat3("(ord ", (xa_air_sym_repr(v) if stringp(v) else xa_std_format_sexp(v)), ")")
-        elif (k == "reuse"):
+        elif al_equal(k, "reuse"):
             if (v is None):
                 return "(reuse nil)"
             else:
                 return "(reuse t)"
-        elif (k == "cap"):
+        elif al_equal(k, "cap"):
             return xa_cat3("(cap ", (xa_air_sym_repr(v) if stringp(v) else xa_std_format_sexp(v)), ")")
-        elif (k == "eff"):
+        elif al_equal(k, "eff"):
             if numberp(v):
                 names = xa_air_eff_names(v)
                 if (names is None):
@@ -2811,9 +2838,9 @@ def xa_air_split_hcase_args(xs, arms_acc, def_blk, extra_acc):
         return [reverse(arms_acc), def_blk, reverse(extra_acc)]
     else:
         x = head(xs)
-        if (pairp(x) and (head(x) == sym("sw-arm")) and (def_blk is None) and (extra_acc is None)):
+        if (pairp(x) and al_equal(head(x), sym("sw-arm")) and (def_blk is None) and (extra_acc is None)):
             return xa_air_split_hcase_args(tail(xs), cons(xa_air_fmt_sw_arm(x), arms_acc), def_blk, extra_acc)
-        elif (pairp(x) and (head(x) == sym("blk-ref")) and (def_blk is None) and (extra_acc is None)):
+        elif (pairp(x) and al_equal(head(x), sym("blk-ref")) and (def_blk is None) and (extra_acc is None)):
             return xa_air_split_hcase_args(tail(xs), arms_acc, x, extra_acc)
         else:
             return xa_air_split_hcase_args(tail(xs), arms_acc, def_blk, cons(xa_air_fmt_operand(x), extra_acc))
@@ -2835,7 +2862,7 @@ def xa_air_fmt_hcase_parts(args):
 
 # Renders the (op args...) RHS expression of an assignment instruction, special-casing h.case.
 def xa_air_fmt_call_str(op, args):
-    if (op == "h.case"):
+    if al_equal(op, "h.case"):
         return xa_cat3("(", xa_air_join_sp(xa_air_fmt_hcase_parts(args)), ")")
     else:
         sop = xa_air_sym_repr(op)
@@ -2854,7 +2881,7 @@ def xa_air_fmt_inst(ins):
     attrs = xa_air_inst_attrs(ins)
     clauses = xa_air_fmt_tail_clauses(facts, src, attrs)
     if (dsts is None):
-        base_parts = (xa_air_fmt_hcase_parts(args) if (op == "h.case") else cons(xa_air_sym_repr(op), xa_air_fmt_op_list_loop(args, None)))
+        base_parts = (xa_air_fmt_hcase_parts(args) if al_equal(op, "h.case") else cons(xa_air_sym_repr(op), xa_air_fmt_op_list_loop(args, None)))
         parts = xa_append_fast(base_parts, clauses)
         return xa_cat3("      (", xa_air_join_sp(parts), ")")
     else:
@@ -2881,7 +2908,7 @@ def xa_air_fmt_term(tm):
     src = xa_air_term_src(tm)
     attrs = xa_air_term_attrs(tm)
     clauses = xa_air_fmt_tail_clauses(None, src, attrs)
-    core = ((lambda br1: (lambda bn: (lambda bargs: cons("jump", cons(bn, xa_air_fmt_simple_op_list_loop(bargs, None))))(nth(2, br1)))(xa_air_sym_repr(nth(1, br1))))(head(args)) if ((op == "jump") and pairp(args) and pairp(head(args)) and (head(head(args)) == sym("blk-ref"))) else (["br", xa_air_fmt_operand(nth(0, args)), xa_air_fmt_blk_ref_br(nth(1, args)), xa_air_fmt_blk_ref_br(nth(2, args))] if ((op == "br") and (xa_list_len(args) == 3)) else ((lambda vstr: (lambda sa: (lambda arms_str: (lambda def_str: ["switch", vstr, arms_str, def_str])(xa_cat3("(default ", xa_air_fmt_blk_ref_list(tail(sa)), ")")))(xa_cat3("(", xa_air_join_sp(head(sa)), ")")))(xa_air_fmt_switch_arms(tail(args), None)))(xa_air_fmt_operand(head(args))) if ((op == "switch") and (xa_list_len(args) >= 2)) else cons(xa_air_sym_repr(op), xa_air_fmt_op_list_loop(args, None)))))
+    core = ((lambda br1: (lambda bn: (lambda bargs: cons("jump", cons(bn, xa_air_fmt_simple_op_list_loop(bargs, None))))(nth(2, br1)))(xa_air_sym_repr(nth(1, br1))))(head(args)) if (al_equal(op, "jump") and pairp(args) and pairp(head(args)) and al_equal(head(head(args)), sym("blk-ref"))) else (["br", xa_air_fmt_operand(nth(0, args)), xa_air_fmt_blk_ref_br(nth(1, args)), xa_air_fmt_blk_ref_br(nth(2, args))] if (al_equal(op, "br") and al_equal(xa_list_len(args), 3)) else ((lambda vstr: (lambda sa: (lambda arms_str: (lambda def_str: ["switch", vstr, arms_str, def_str])(xa_cat3("(default ", xa_air_fmt_blk_ref_list(tail(sa)), ")")))(xa_cat3("(", xa_air_join_sp(head(sa)), ")")))(xa_air_fmt_switch_arms(tail(args), None)))(xa_air_fmt_operand(head(args))) if (al_equal(op, "switch") and (xa_list_len(args) >= 2)) else cons(xa_air_sym_repr(op), xa_air_fmt_op_list_loop(args, None)))))
     return xa_cat3("      (", xa_air_join_sp(xa_append_fast(core, clauses)), ")")
 
 # Tail-recursively formats a list of attribute symbol names using canonical escaping.
@@ -2931,8 +2958,8 @@ def xa_air_fmt_fn_attrs(fn):
     effs = xa_air_fn_effects(fn)
     caps = xa_air_fn_caps(fn)
     extra = xa_air_fn_attrs(fn)
-    p1 = (None if (effs == 0) else [xa_cat3("(effects ", xa_air_join_sp(xa_air_eff_names(effs)), ")")])
-    p2 = (p1 if (caps == 0) else xa_append_fast(p1, [xa_cat3("(caps ", xa_air_join_sp(xa_air_cap_names(caps)), ")")]))
+    p1 = (None if al_equal(effs, 0) else [xa_cat3("(effects ", xa_air_join_sp(xa_air_eff_names(effs)), ")")])
+    p2 = (p1 if al_equal(caps, 0) else xa_append_fast(p1, [xa_cat3("(caps ", xa_air_join_sp(xa_air_cap_names(caps)), ")")]))
     p3 = (p2 if (extra is None) else xa_append_fast(p2, xa_air_fmt_fn_extra_attrs(extra, None)))
     return p3
 
@@ -3081,7 +3108,7 @@ def xa_air_v_op_arg2(op):
 def xa_air_v_in_list_p(x, xs):
     if (xs is None):
         return None
-    elif (x == head(xs)):
+    elif al_equal(x, head(xs)):
         return True
     else:
         return xa_air_v_in_list_p(x, tail(xs))
@@ -3107,9 +3134,9 @@ def xa_air_v_has_tag_p(items, key):
         return None
     else:
         it = head(items)
-        if (str(it) == key):
+        if al_equal(str(it), key):
             return True
-        elif (pairp(it) and (str(head(it)) == key)):
+        elif (pairp(it) and al_equal(str(head(it)), key)):
             return True
         else:
             return xa_air_v_has_tag_p(tail(items), key)
@@ -3120,7 +3147,7 @@ def xa_air_v_get_tag_val(items, key):
         return None
     else:
         it = head(items)
-        if (pairp(it) and (str(head(it)) == key) and pairp(tail(it))):
+        if (pairp(it) and al_equal(str(head(it)), key) and pairp(tail(it))):
             return cons(True, nth(1, it))
         else:
             return xa_air_v_get_tag_val(tail(items), key)
@@ -3131,7 +3158,7 @@ def xa_air_v_count_tag(items, key, acc):
         return acc
     else:
         it = head(items)
-        if (pairp(it) and (str(head(it)) == key)):
+        if (pairp(it) and al_equal(str(head(it)), key)):
             return xa_air_v_count_tag(tail(items), key, al_wrap((acc + 1)))
         else:
             return xa_air_v_count_tag(tail(items), key, acc)
@@ -3202,12 +3229,12 @@ def xa_air_v_set_union_missing_loop(keys, m2, acc):
 
 # Computes the union of two map-backed verifier sets, scanning the smaller map for speed.
 def xa_air_v_set_union(m1, m2, ordered_keys):
-    if ((m1 is None) or (al_len(m1) == 0)):
+    if ((m1 is None) or al_num_eq(al_len(m1), 0)):
         if (m2 is None):
             return {}
         else:
             return m2
-    elif ((m2 is None) or (al_len(m2) == 0)):
+    elif ((m2 is None) or al_num_eq(al_len(m2), 0)):
         return m1
     elif (al_len(m1) <= al_len(m2)):
         return xa_air_v_set_union_loop(map_keys(m1), m1, m2)
@@ -3228,9 +3255,9 @@ def xa_air_v_set_inter_loop(keys, m1, m2, acc):
 
 # Computes the intersection of two map-backed verifier sets by scanning the smaller map.
 def xa_air_v_set_inter(m1, m2, ordered_keys):
-    if ((m1 is None) or (al_len(m1) == 0)):
+    if ((m1 is None) or al_num_eq(al_len(m1), 0)):
         return {}
-    elif ((m2 is None) or (al_len(m2) == 0)):
+    elif ((m2 is None) or al_num_eq(al_len(m2), 0)):
         return {}
     elif (al_len(m1) <= al_len(m2)):
         return xa_air_v_set_inter_loop(map_keys(m1), m1, m2, {})
@@ -3252,9 +3279,9 @@ def xa_air_v_set_subset_loop(keys, m1, m2):
 def xa_air_v_set_eq_p(m1, m2, ordered_keys):
     n1 = (0 if (m1 is None) else al_len(m1))
     n2 = (0 if (m2 is None) else al_len(m2))
-    if (not (n1 == n2)):
+    if (not al_num_eq(n1, n2)):
         return None
-    elif (n1 == 0):
+    elif al_num_eq(n1, 0):
         return True
     else:
         return xa_air_v_set_subset_loop(map_keys(m1), m1, m2)
@@ -3380,21 +3407,31 @@ def xa_air_v_op_type(op, valtbl):
 
 # Tests whether a non-nil AIR type equals a given scalar type name.
 def xa_air_v_type_is_p(ty, name):
-    return ((not (ty is None)) and (str(ty) == name))
+    return (al_bool((not (ty is None))) and al_equal(str(ty), name))
+
+def xa_air_v_data_kind_val_p(kind):
+    return (al_equal(kind, "string") or (al_equal(kind, "bytes") or (al_equal(kind, "symbol") or (al_equal(kind, "bigint") or (al_equal(kind, "u8-vec") or (al_equal(kind, "i32-vec") or (al_equal(kind, "i64-vec") or (al_equal(kind, "pair") or (al_equal(kind, "vec") or al_equal(kind, "map"))))))))))
+
+def xa_air_v_op_is_val_p(op, valtbl, data_map):
+    if al_eq(xa_air_v_op_tag(op), sym("imm-data")):
+        kind = xa_sb_get_val(xa_air_v_op_arg1(op), data_map)
+        return xa_air_v_data_kind_val_p(kind)
+    else:
+        return xa_air_v_type_is_p(xa_air_v_op_type(op, valtbl), "val")
 
 # Tests whether a type is one of the unboxed raw integer types (i8, i16, i32, i64).
 def xa_air_v_raw_int_type_p(ty):
     s = (ty if stringp(ty) else (str(ty) if symbolp(ty) else ""))
-    return ((s == "i64") or ((s == "i32") or ((s == "i16") or (s == "i8"))))
+    return (al_equal(s, "i64") or (al_equal(s, "i32") or (al_equal(s, "i16") or al_equal(s, "i8"))))
 
 # Tests whether a type is an unboxed scalar float type (f32 or f64).
 def xa_air_v_float_type_p(ty):
     s = (ty if stringp(ty) else (str(ty) if symbolp(ty) else ""))
-    return ((s == "f64") or (s == "f32"))
+    return (al_equal(s, "f64") or al_equal(s, "f32"))
 
 # Tests whether a type is a structured (vec elem lanes) SIMD vector type.
 def xa_air_v_vec_type_p(ty):
-    return (pairp(ty) and ((head(ty) == sym("vec")) and (pairp(tail(ty)) and pairp(tail(tail(ty))))))
+    return (pairp(ty) and (al_equal(head(ty), sym("vec")) and (pairp(tail(ty)) and pairp(tail(tail(ty))))))
 
 # Tests whether a type belongs to the FP/SIMD register class (scalar float or vector).
 def xa_air_v_fp_type_p(ty):
@@ -3556,15 +3593,15 @@ def xa_air_v_callee_name(args):
 
 # Tests whether an opcode is a direct function call or tailcall (call, call.u, tailcall, tailcall.u).
 def xa_air_v_call_op_p(opstr):
-    return ((opstr == "call") or ((opstr == "call.u") or ((opstr == "tailcall") or (opstr == "tailcall.u"))))
+    return (al_equal(opstr, "call") or (al_equal(opstr, "call.u") or (al_equal(opstr, "tailcall") or al_equal(opstr, "tailcall.u"))))
 
 # Tests whether an instruction opcode is any non-tail call (call, call.u, call.clo, call.rt, h.mv.call).
 def xa_air_v_any_call_op_p(opstr):
-    return ((opstr == "call") or ((opstr == "call.u") or ((opstr == "call.clo") or ((opstr == "call.rt") or (opstr == "h.mv.call")))))
+    return (al_equal(opstr, "call") or (al_equal(opstr, "call.u") or (al_equal(opstr, "call.clo") or (al_equal(opstr, "call.rt") or al_equal(opstr, "h.mv.call")))))
 
 # Tests whether a terminator opcode is any tailcall variant.
 def xa_air_v_tailcall_op_p(opstr):
-    return ((opstr == "tailcall") or ((opstr == "tailcall.u") or ((opstr == "tailcall.clo") or (opstr == "tailcall.rt"))))
+    return (al_equal(opstr, "tailcall") or (al_equal(opstr, "tailcall.u") or (al_equal(opstr, "tailcall.clo") or al_equal(opstr, "tailcall.rt"))))
 
 # Extracts and ORs numeric (eff ...)/(effects ...) override masks from an instruction's attributes.
 def xa_air_v_attr_eff_mask(attrs, acc, found_p):
@@ -3572,7 +3609,7 @@ def xa_air_v_attr_eff_mask(attrs, acc, found_p):
         return cons(found_p, acc)
     else:
         a = head(attrs)
-        if (pairp(a) and ((str(head(a)) == "eff") or (str(head(a)) == "effects")) and pairp(tail(a))):
+        if (pairp(a) and (al_equal(str(head(a)), "eff") or al_equal(str(head(a)), "effects")) and pairp(tail(a))):
             v = nth(1, a)
             if numberp(v):
                 return xa_air_v_attr_eff_mask(tail(attrs), (acc | v), True)
@@ -3588,7 +3625,7 @@ def xa_air_v_is_safepoint_p(inst, fn_map, priv_p):
     info = xa_air_op_info(op)
     flags = xa_air_v_op_flags(info)
     attrs = xa_air_inst_attrs(inst)
-    if ((opstr == "call") or (opstr == "call.u")):
+    if (al_equal(opstr, "call") or al_equal(opstr, "call.u")):
         cname = xa_air_v_callee_name(xa_air_inst_args(inst))
         if (cname is None):
             return True
@@ -3601,21 +3638,21 @@ def xa_air_v_is_safepoint_p(inst, fn_map, priv_p):
                 if (ceff is None):
                     return None
                 else:
-                    return (True if (not ((ceff & 28) == 0)) else xa_air_v_has_attr_p(attrs, "safepoint"))
-    elif ((opstr == "call.clo") or (opstr == "h.mv.call")):
+                    return (True if (not al_num_eq((ceff & 28), 0)) else xa_air_v_has_attr_p(attrs, "safepoint"))
+    elif (al_equal(opstr, "call.clo") or al_equal(opstr, "h.mv.call")):
         return True
-    elif (opstr == "call.rt"):
+    elif al_equal(opstr, "call.rt"):
         ng = xa_air_v_get_attr(attrs, "nogc")
         aeres = xa_air_v_attr_eff_mask(attrs, 0, None)
         aeff = tail(aeres)
-        if (al_truthy(priv_p) and (not (ng is None)) and (not (tail(ng) is None)) and ((aeff & 28) == 0) and (xa_air_v_has_attr_p(attrs, "safepoint") is None)):
+        if (al_truthy(priv_p) and (not (ng is None)) and (not (tail(ng) is None)) and al_num_eq((aeff & 28), 0) and (xa_air_v_has_attr_p(attrs, "safepoint") is None)):
             return None
         else:
             return True
-    elif ((opstr == "l.alloc") or (opstr == "l.alloc.fill")):
+    elif (al_equal(opstr, "l.alloc") or al_equal(opstr, "l.alloc.fill")):
         return True
     else:
-        return ((not ((flags & 1) == 0)) or ((not ((flags & 64) == 0)) or (opstr == "h.arena.exit")))
+        return (al_bool((not al_num_eq((flags & 1), 0))) or (al_bool((not al_num_eq((flags & 64), 0))) or al_equal(opstr, "h.arena.exit")))
 
 # Determines whether an instruction consumes a unique operand in place (reuse flag, op, or attr).
 def xa_air_v_is_consuming_p(inst):
@@ -3625,7 +3662,7 @@ def xa_air_v_is_consuming_p(inst):
     flags = xa_air_v_op_flags(info)
     attrs = xa_air_inst_attrs(inst)
     rattr = xa_air_v_get_attr(attrs, "reuse")
-    return (True if (not ((flags & 2) == 0)) else (True if (opstr == "h.vec.set.reuse") else (True if (opstr == "h.map.put.reuse") else (True if (opstr == "h.rev.reuse") else (True if ((not (rattr is None)) and (not (tail(rattr) is None))) else al_or(xa_air_v_in_list_p("reuse", attrs), lambda: xa_air_v_in_list_p(sym("reuse"), attrs)))))))
+    return (True if (not al_num_eq((flags & 2), 0)) else (True if al_equal(opstr, "h.vec.set.reuse") else (True if al_equal(opstr, "h.map.put.reuse") else (True if al_equal(opstr, "h.rev.reuse") else (True if ((not (rattr is None)) and (not (tail(rattr) is None))) else al_or(xa_air_v_in_list_p("reuse", attrs), lambda: xa_air_v_in_list_p(sym("reuse"), attrs)))))))
 
 # For an SSA value defined by h.refine, returns (parent-var . refined-fact) for refinement-chain walks.
 def xa_air_v_refine_info(vname, valtbl, blocks):
@@ -3636,7 +3673,7 @@ def xa_air_v_refine_info(vname, valtbl, blocks):
         def_op = str(nth(5, ve))
         def_blk = nth(3, ve)
         def_idx = nth(4, ve)
-        if ((def_op == "h.refine") and (def_blk >= 0) and (def_idx >= 0)):
+        if (al_equal(def_op, "h.refine") and (def_blk >= 0) and (def_idx >= 0)):
             blk = xa_air_v_blk_at(blocks, def_blk)
             inst = xa_air_v_inst_at(xa_air_blk_insts(blk), def_idx)
             args = xa_air_inst_args(inst)
@@ -3698,9 +3735,9 @@ def xa_air_v_val_const_origin_loop(vname, valtbl, blocks, visited, steps):
             return None
         else:
             def_op = str(nth(5, ve))
-            if ((def_op == "h.const") or (def_op == "imm-data")):
+            if (al_equal(def_op, "h.const") or al_equal(def_op, "imm-data")):
                 return True
-            elif (def_op == "h.refine"):
+            elif al_equal(def_op, "h.refine"):
                 ri = xa_air_v_refine_info(vname, valtbl, blocks)
                 if (ri is None):
                     return None
@@ -3797,7 +3834,7 @@ def xa_air_v_check_entry_params_loop(fparams, eparams, idx, fn_name, blk_name, e
         enm = xa_air_v_param_name(ep)
         ety = xa_air_v_param_type(ep)
         efacts = xa_air_v_param_facts(ep)
-        e1 = (errs if (fnm == enm) else xa_air_v_push_err(errs, fn_name, blk_name, None, xa_cat4("Entry block param #", str(idx), " name ", xa_cat3(str(enm), " does not match function param ", str(fnm)))))
+        e1 = (errs if al_equal(fnm, enm) else xa_air_v_push_err(errs, fn_name, blk_name, None, xa_cat4("Entry block param #", str(idx), " name ", xa_cat3(str(enm), " does not match function param ", str(fnm)))))
         e2 = (e1 if (al_truthy(xa_air_type_valid_p(fty)) and al_truthy(xa_air_type_valid_p(ety)) and al_truthy(xa_air_type_eq_p(fty, ety))) else xa_air_v_push_err(e1, fn_name, blk_name, None, xa_cat4("Entry block param ", str(enm), " type ", xa_cat3(format_sexp(ety), " does not match function param type ", format_sexp(fty)))))
         e3 = (e2 if al_truthy(xa_air_v_facts_eq_p(ffacts, efacts)) else xa_air_v_push_err(e2, fn_name, blk_name, None, ("Entry block param " + (str(enm) + " facts do not match function param facts"))))
         return xa_air_v_check_entry_params_loop(tail(fparams), tail(eparams), al_wrap((idx + 1)), fn_name, blk_name, e3)
@@ -3837,7 +3874,7 @@ def xa_air_v_check_edge_args(arg_ops, bparams, idx, bname, blocks, blkidx, valtb
 def xa_air_v_all_val_params_p(bparams):
     if (bparams is None):
         return True
-    elif (xa_air_v_param_type(head(bparams)) == "val"):
+    elif al_equal(xa_air_v_param_type(head(bparams)), "val"):
         return xa_air_v_all_val_params_p(tail(bparams))
     else:
         return None
@@ -3911,15 +3948,15 @@ def xa_air_v_check_op_list(ops, blocks, blkidx, valtbl, data_map, fn_name, blk_n
 
 # Lists AIR opcodes that allocate or tag fresh storage eligible to introduce a unique fact.
 def xa_air_v_unique_alloc_op_p(opstr):
-    return ((opstr == "h.cons") or ((opstr == "h.vec.new") or ((opstr == "h.vec.set") or ((opstr == "h.vec.set.reuse") or ((opstr == "h.map.put") or ((opstr == "h.map.put.reuse") or ((opstr == "h.rev.reuse") or ((opstr == "h.str.cat") or ((opstr == "h.struct.new") or ((opstr == "h.clo.new") or ((opstr == "h.f64.box") or ((opstr == "l.alloc") or ((opstr == "l.alloc.fill") or (opstr == "l.tag"))))))))))))))
+    return (al_equal(opstr, "h.cons") or (al_equal(opstr, "h.vec.new") or (al_equal(opstr, "h.vec.set") or (al_equal(opstr, "h.vec.set.reuse") or (al_equal(opstr, "h.map.put") or (al_equal(opstr, "h.map.put.reuse") or (al_equal(opstr, "h.rev.reuse") or (al_equal(opstr, "h.str.cat") or (al_equal(opstr, "h.struct.new") or (al_equal(opstr, "h.clo.new") or (al_equal(opstr, "h.f64.box") or (al_equal(opstr, "l.alloc") or (al_equal(opstr, "l.alloc.fill") or al_equal(opstr, "l.tag"))))))))))))))
 
 # Fresh-allocating runtime calls (results never alias an input)
 def xa_air_v_unique_alloc_rt_p(cname):
-    return ((cname == "rt_b_map_put") or ((cname == "rt_b_vec_set") or ((cname == "rt_b_vec") or ((cname == "rt_str_append2") or ((cname == "rt_b_string_append") or (cname == "rt_f64_box"))))))
+    return (al_equal(cname, "rt_b_map_put") or (al_equal(cname, "rt_b_vec_set") or (al_equal(cname, "rt_b_vec") or (al_equal(cname, "rt_str_append2") or (al_equal(cname, "rt_b_string_append") or al_equal(cname, "rt_f64_box"))))))
 
 # In-place FBIP runtime calls: may only produce unique when marked consuming (reuse)
 def xa_air_v_fbip_rt_p(cname):
-    return ((cname == "rt_fbip_map_put") or ((cname == "rt_fbip_vec_set") or (cname == "rt_fbip_reverse")))
+    return (al_equal(cname, "rt_fbip_map_put") or (al_equal(cname, "rt_fbip_vec_set") or al_equal(cname, "rt_fbip_reverse")))
 
 # Tests whether an instruction's attributes mark it as in-place consuming via (reuse t) or reuse.
 def xa_air_v_reuse_attr_p(attrs):
@@ -3928,14 +3965,14 @@ def xa_air_v_reuse_attr_p(attrs):
 
 # Checks whether an instruction (AIR op or fresh/FBIP call.rt) may legally produce a unique result.
 def xa_air_v_unique_alloc_inst_p(opstr, args, attrs):
-    return al_or(xa_air_v_unique_alloc_op_p(opstr), lambda: ((lambda cn: (al_or(xa_air_v_unique_alloc_rt_p(cn), lambda: (xa_air_v_reuse_attr_p(attrs) if al_truthy(xa_air_v_fbip_rt_p(cn)) else None)) if stringp(cn) else None))(xa_air_v_callee_name(args)) if (opstr == "call.rt") else None))
+    return al_or(xa_air_v_unique_alloc_op_p(opstr), lambda: ((lambda cn: (al_or(xa_air_v_unique_alloc_rt_p(cn), lambda: (xa_air_v_reuse_attr_p(attrs) if al_truthy(xa_air_v_fbip_rt_p(cn)) else None)) if stringp(cn) else None))(xa_air_v_callee_name(args)) if al_equal(opstr, "call.rt") else None))
 
 # Verifies that the defining site of a unique-annotated SSA value is a legal fresh or consuming allocation.
 def xa_air_v_unique_def_ok_p(e, blocks):
     def_op = str(nth(5, e))
     if al_truthy(xa_air_v_unique_alloc_op_p(def_op)):
         return True
-    elif ((def_op == "call.rt") and (not (blocks is None))):
+    elif (al_equal(def_op, "call.rt") and (not (blocks is None))):
         b = nth(3, e)
         i = nth(4, e)
         if ((b >= 0) and (b < xa_air_v_nblks(blocks))):
@@ -3963,9 +4000,9 @@ def xa_air_v_check_unique_const_valtbl_blks(vnames, valtbl, blocks, fn_name, err
             facts = nth(2, e)
             def_op = str(nth(5, e))
             if al_truthy(xa_air_v_has_fact_p(facts, "unique")):
-                if ((def_op == "h.const") or (def_op == "imm-data") or (def_op == "h.refine")):
+                if (al_equal(def_op, "h.const") or al_equal(def_op, "imm-data") or al_equal(def_op, "h.refine")):
                     return xa_air_v_check_unique_const_valtbl_blks(tail(vnames), valtbl, blocks, fn_name, xa_air_v_push_err(errs, fn_name, None, None, xa_cat3("Illegal unique fact on ", def_op, (" value " + str(vn)))))
-                elif (def_op == "param"):
+                elif al_equal(def_op, "param"):
                     if (nth(3, e) <= 0):
                         return xa_air_v_check_unique_const_valtbl_blks(tail(vnames), valtbl, blocks, fn_name, xa_air_v_push_err(errs, fn_name, None, None, ("Illegal unique fact on param value " + str(vn))))
                     else:
@@ -3983,7 +4020,7 @@ def xa_air_v_check_unique_const_valtbl(vnames, valtbl, fn_name, errs):
 
 # Identifies fixed-offset AIR-L memory and atomic instructions subject to constant-offset bounds checking.
 def xa_air_v_mem_op_p(opstr):
-    return ((opstr == "l.load") or ((opstr == "l.load.imm") or ((opstr == "l.load.vol") or ((opstr == "l.store") or ((opstr == "l.store.wb") or ((opstr == "v.load") or ((opstr == "v.store") or ((opstr == "l.load.acq") or ((opstr == "l.load.sc") or ((opstr == "l.store.rel") or ((opstr == "l.store.sc") or ((opstr == "l.cas") or ((opstr == "l.xchg") or (opstr == "l.xadd"))))))))))))))
+    return (al_equal(opstr, "l.load") or (al_equal(opstr, "l.load.imm") or (al_equal(opstr, "l.load.vol") or (al_equal(opstr, "l.store") or (al_equal(opstr, "l.store.wb") or (al_equal(opstr, "v.load") or (al_equal(opstr, "v.store") or (al_equal(opstr, "l.load.acq") or (al_equal(opstr, "l.load.sc") or (al_equal(opstr, "l.store.rel") or (al_equal(opstr, "l.store.sc") or (al_equal(opstr, "l.cas") or (al_equal(opstr, "l.xchg") or al_equal(opstr, "l.xadd"))))))))))))))
 
 # Normalizes memory instruction operands into (imm-type base offset val) with or without a leading type.
 def xa_air_v_mem_operands(args):
@@ -4045,7 +4082,7 @@ def xa_air_v_tc_slot_name(slot_op):
 def xa_air_v_check_tc_idx(idx_op, opstr, sname, qwords, priv_p, valtbl, fn_name, blk_name, src, errs):
     ity = xa_air_v_op_type(idx_op, valtbl)
     e0 = (errs if al_truthy(xa_air_v_type_is_p(ity, "i64")) else xa_air_v_push_err(errs, fn_name, blk_name, src, (opstr + " index must have type i64")))
-    if (qwords == 1):
+    if al_num_eq(qwords, 1):
         return xa_air_v_push_err(e0, fn_name, blk_name, src, (opstr + (" indexed form not allowed on scalar slot " + sname)))
     elif al_eq(xa_air_v_op_tag(idx_op), sym("imm-i")):
         k = xa_air_v_op_arg1(idx_op)
@@ -4060,7 +4097,7 @@ def xa_air_v_check_tc_idx(idx_op, opstr, sname, qwords, priv_p, valtbl, fn_name,
 
 # Verifies l.tc.load/l.tc.store slot existence, privilege level, GC-scanned val typing, and index bounds.
 def xa_air_v_check_tc_op(opstr, args, dsts, valtbl, priv_p, fn_name, blk_name, src, errs):
-    if (not ((opstr == "l.tc.load") or (opstr == "l.tc.store"))):
+    if (not (al_equal(opstr, "l.tc.load") or al_equal(opstr, "l.tc.store"))):
         return errs
     else:
         has_ty = (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")))
@@ -4076,18 +4113,18 @@ def xa_air_v_check_tc_op(opstr, args, dsts, valtbl, priv_p, fn_name, blk_name, s
             qwords = xa_air_tc_slot_qwords(sname)
             nrem = xa_list_len(rem)
             ep = (xa_air_v_push_err(errs, fn_name, blk_name, src, ("l.tc.load/store on privileged TC slot requires privileged module: " + sname)) if ((priv_p is None) and (xa_air_tc_slot_public_p(sname) is None)) else errs)
-            if (opstr == "l.tc.load"):
-                e1 = (ep if (xa_list_len(dsts) == 1) else xa_air_v_push_err(ep, fn_name, blk_name, src, "l.tc.load must have 1 dst"))
+            if al_equal(opstr, "l.tc.load"):
+                e1 = (ep if al_equal(xa_list_len(dsts), 1) else xa_air_v_push_err(ep, fn_name, blk_name, src, "l.tc.load must have 1 dst"))
                 e2 = ((lambda dty: (lambda ea: (xa_air_v_push_err(ea, fn_name, blk_name, src, ("GC-scanned TC slot " + (sname + " requires val dst"))) if (al_truthy(scanned_p) and (xa_air_v_type_is_p(dty, "val") is None)) else ea))((e1 if ((mty is None) or al_truthy(xa_air_type_eq_p(dty, mty))) else xa_air_v_push_err(e1, fn_name, blk_name, src, "l.tc.load dst type mismatches imm-type"))))(xa_air_v_dst_type(head(dsts))) if pairp(dsts) else e1)
-                if (nrem == 1):
+                if al_num_eq(nrem, 1):
                     return e2
-                elif (nrem == 2):
+                elif al_num_eq(nrem, 2):
                     return xa_air_v_check_tc_idx(nth(1, rem), opstr, sname, qwords, priv_p, valtbl, fn_name, blk_name, src, e2)
                 else:
                     return xa_air_v_push_err(e2, fn_name, blk_name, src, "Malformed l.tc.load operands")
             else:
                 e0 = (ep if (dsts is None) else xa_air_v_push_err(ep, fn_name, blk_name, src, "l.tc.store cannot have dsts"))
-                if (nrem == 2):
+                if al_num_eq(nrem, 2):
                     val_op = nth(1, rem)
                     vty = xa_air_v_op_type(val_op, valtbl)
                     e1 = (e0 if ((mty is None) or ((not (vty is None)) and al_truthy(xa_air_type_eq_p(vty, mty)))) else xa_air_v_push_err(e0, fn_name, blk_name, src, "l.tc.store value type mismatches imm-type"))
@@ -4095,7 +4132,7 @@ def xa_air_v_check_tc_op(opstr, args, dsts, valtbl, priv_p, fn_name, blk_name, s
                         return xa_air_v_push_err(e1, fn_name, blk_name, src, xa_cat4("Cannot store non-val type ", format_sexp(vty), " into GC-scanned TC slot ", sname))
                     else:
                         return e1
-                elif (nrem == 3):
+                elif al_num_eq(nrem, 3):
                     idx_op = nth(1, rem)
                     val_op = nth(2, rem)
                     vty = xa_air_v_op_type(val_op, valtbl)
@@ -4110,33 +4147,33 @@ def xa_air_v_check_tc_op(opstr, args, dsts, valtbl, priv_p, fn_name, blk_name, s
 
 # Rejects memory orderings that are semantically illegal for a specific atomic load, store, or fence op.
 def xa_air_v_atomic_ord_bad_p(opstr, ostr):
-    if (opstr == "l.load.acq"):
-        return ((ostr == "rel") or ((ostr == "release") or ((ostr == "acqrel") or ((ostr == "acq_rel") or ((ostr == "rlx") or (ostr == "relaxed"))))))
-    elif (opstr == "l.load.sc"):
-        return ((ostr == "rel") or ((ostr == "release") or ((ostr == "acqrel") or ((ostr == "acq_rel") or ((ostr == "acq") or ((ostr == "acquire") or ((ostr == "rlx") or (ostr == "relaxed"))))))))
-    elif (opstr == "l.store.rel"):
-        return ((ostr == "acq") or ((ostr == "acquire") or ((ostr == "acqrel") or ((ostr == "acq_rel") or ((ostr == "rlx") or (ostr == "relaxed"))))))
-    elif (opstr == "l.store.sc"):
-        return ((ostr == "acq") or ((ostr == "acquire") or ((ostr == "acqrel") or ((ostr == "acq_rel") or ((ostr == "rel") or ((ostr == "release") or ((ostr == "rlx") or (ostr == "relaxed"))))))))
-    elif (opstr == "l.fence"):
-        return ((ostr == "rlx") or (ostr == "relaxed"))
+    if al_equal(opstr, "l.load.acq"):
+        return (al_equal(ostr, "rel") or (al_equal(ostr, "release") or (al_equal(ostr, "acqrel") or (al_equal(ostr, "acq_rel") or (al_equal(ostr, "rlx") or al_equal(ostr, "relaxed"))))))
+    elif al_equal(opstr, "l.load.sc"):
+        return (al_equal(ostr, "rel") or (al_equal(ostr, "release") or (al_equal(ostr, "acqrel") or (al_equal(ostr, "acq_rel") or (al_equal(ostr, "acq") or (al_equal(ostr, "acquire") or (al_equal(ostr, "rlx") or al_equal(ostr, "relaxed"))))))))
+    elif al_equal(opstr, "l.store.rel"):
+        return (al_equal(ostr, "acq") or (al_equal(ostr, "acquire") or (al_equal(ostr, "acqrel") or (al_equal(ostr, "acq_rel") or (al_equal(ostr, "rlx") or al_equal(ostr, "relaxed"))))))
+    elif al_equal(opstr, "l.store.sc"):
+        return (al_equal(ostr, "acq") or (al_equal(ostr, "acquire") or (al_equal(ostr, "acqrel") or (al_equal(ostr, "acq_rel") or (al_equal(ostr, "rel") or (al_equal(ostr, "release") or (al_equal(ostr, "rlx") or al_equal(ostr, "relaxed"))))))))
+    elif al_equal(opstr, "l.fence"):
+        return (al_equal(ostr, "rlx") or al_equal(ostr, "relaxed"))
     else:
         return None
 
 # Extracts the byte-offset operand from an atomic memory instruction's remaining arguments.
 def xa_air_v_atomic_off_op(opstr, rem):
     n = xa_list_len(rem)
-    if ((opstr == "l.load.acq") or (opstr == "l.load.sc")):
+    if (al_equal(opstr, "l.load.acq") or al_equal(opstr, "l.load.sc")):
         if (n >= 2):
             return nth(1, rem)
         else:
             return None
-    elif ((opstr == "l.store.rel") or (opstr == "l.store.sc") or (opstr == "l.xchg") or (opstr == "l.xadd")):
+    elif (al_equal(opstr, "l.store.rel") or al_equal(opstr, "l.store.sc") or al_equal(opstr, "l.xchg") or al_equal(opstr, "l.xadd")):
         if (n >= 3):
             return nth(1, rem)
         else:
             return None
-    elif (opstr == "l.cas"):
+    elif al_equal(opstr, "l.cas"):
         if (n >= 4):
             return nth(1, rem)
         else:
@@ -4146,7 +4183,7 @@ def xa_air_v_atomic_off_op(opstr, rem):
 
 # Identifies atomic RMW and fence ops (l.cas, l.xchg, l.xadd, l.fence) requiring an explicit (ord ...) clause.
 def xa_air_v_atomic_needs_ord_p(opstr):
-    return ((opstr == "l.cas") or ((opstr == "l.xchg") or ((opstr == "l.xadd") or (opstr == "l.fence"))))
+    return (al_equal(opstr, "l.cas") or (al_equal(opstr, "l.xchg") or (al_equal(opstr, "l.xadd") or al_equal(opstr, "l.fence"))))
 
 # Resolves the 3-bit runtime pointer tag for a val base from its tag or kind refinement chain.
 def xa_air_v_val_tag_num(bname, valtbl, blocks):
@@ -4166,14 +4203,14 @@ def xa_air_v_val_tag_num(bname, valtbl, blocks):
 
 # Verifies atomic ordering clauses and natural alignment of constant offsets (accounting for tagged val pointers).
 def xa_air_v_check_atomic(opstr, flags, args, attrs, valtbl, blocks, fn_name, blk_name, src, errs):
-    if ((flags & 8) == 0):
+    if al_num_eq((flags & 8), 0):
         return errs
     else:
         ord_cnt = al_wrap((xa_air_v_count_tag(attrs, "ord", 0) + xa_air_v_count_tag(attrs, "ordering", 0)))
         e0 = (xa_air_v_push_err(errs, fn_name, blk_name, src, ("Duplicate ord attribute on atomic op " + opstr)) if (ord_cnt > 1) else errs)
         oa1 = xa_air_v_get_attr(attrs, "ord")
         oa2 = (xa_air_v_get_attr(attrs, "ordering") if (oa1 is None) else oa1)
-        oa = (cons(True, xa_air_v_op_arg1(head(args))) if ((oa2 is None) and (opstr == "l.fence") and pairp(args) and (al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) or al_eq(xa_air_v_op_tag(head(args)), sym("imm-str")))) else oa2)
+        oa = (cons(True, xa_air_v_op_arg1(head(args))) if ((oa2 is None) and al_equal(opstr, "l.fence") and pairp(args) and (al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) or al_eq(xa_air_v_op_tag(head(args)), sym("imm-str")))) else oa2)
         e1 = ((xa_air_v_push_err(e0, fn_name, blk_name, src, ("Atomic op " + (opstr + " requires explicit ordering (ord ...)"))) if al_truthy(xa_air_v_atomic_needs_ord_p(opstr)) else e0) if (oa is None) else (lambda ord: (xa_air_v_push_err(e0, fn_name, blk_name, src, ("Invalid atomic ordering " + format_sexp(ord))) if (xa_air_ord_valid_p(ord) is None) else (xa_air_v_push_err(e0, fn_name, blk_name, src, xa_cat4("Illegal ordering ", str(ord), " for atomic op ", opstr)) if al_truthy(xa_air_v_atomic_ord_bad_p(opstr, str(ord))) else e0)))(tail(oa)))
         has_ty = (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")))
         mty = (xa_air_v_op_arg1(head(args)) if al_truthy(has_ty) else None)
@@ -4187,7 +4224,7 @@ def xa_air_v_check_atomic(opstr, flags, args, attrs, valtbl, blocks, fn_name, bl
             bty = xa_air_v_val_type(bname, valtbl)
             off = xa_air_v_op_arg1(off_op)
             if al_truthy(xa_air_v_type_is_p(bty, "ptr")):
-                if (not ((off % align) == 0)):
+                if (not al_num_eq((off % align), 0)):
                     return xa_air_v_push_err(e1, fn_name, blk_name, src, xa_cat5("Misaligned atomic offset ", str(off), " (align ", str(align), (") on ptr in " + opstr)))
                 else:
                     return e1
@@ -4195,7 +4232,7 @@ def xa_air_v_check_atomic(opstr, flags, args, attrs, valtbl, blocks, fn_name, bl
                 tg = xa_air_v_val_tag_num(bname, valtbl, blocks)
                 if (tg is None):
                     return xa_air_v_push_err(e1, fn_name, blk_name, src, ("Atomic op on val base without known tag/kind in " + opstr))
-                elif (not (((off + tg) % align) == 0)):
+                elif (not al_num_eq(((off + tg) % align), 0)):
                     return xa_air_v_push_err(e1, fn_name, blk_name, src, xa_cat5("Misaligned atomic offset ", str(off), " (tag ", str(tg), (", align " + (str(align) + (") on val in " + opstr)))))
                 else:
                     return e1
@@ -4284,21 +4321,21 @@ def xa_air_v_check_all_args_i64_or_ptr(args, valtbl, fn_name, blk_name, src, ops
 
 # Whitelists the supported Linux x86-64 syscall names permitted in l.sys instructions.
 def xa_air_v_known_sys_p(sname):
-    return ((sname == "read") or ((sname == "write") or ((sname == "open") or ((sname == "close") or ((sname == "stat") or ((sname == "fstat") or ((sname == "lstat") or ((sname == "poll") or ((sname == "lseek") or ((sname == "mmap") or ((sname == "mprotect") or ((sname == "munmap") or ((sname == "brk") or ((sname == "rt_sigaction") or ((sname == "ioctl") or ((sname == "pread64") or ((sname == "pwrite64") or ((sname == "pipe") or ((sname == "sched_yield") or ((sname == "dup") or ((sname == "dup2") or ((sname == "nanosleep") or ((sname == "getpid") or ((sname == "socket") or ((sname == "connect") or ((sname == "accept") or ((sname == "sendto") or ((sname == "recvfrom") or ((sname == "shutdown") or ((sname == "bind") or ((sname == "listen") or ((sname == "setsockopt") or ((sname == "getsockopt") or ((sname == "clone") or ((sname == "fork") or ((sname == "execve") or ((sname == "exit") or ((sname == "wait4") or ((sname == "kill") or ((sname == "fcntl") or ((sname == "flock") or ((sname == "fsync") or ((sname == "fdatasync") or ((sname == "ftruncate") or ((sname == "getcwd") or ((sname == "chdir") or ((sname == "rename") or ((sname == "mkdir") or ((sname == "rmdir") or ((sname == "unlink") or ((sname == "readlink") or ((sname == "chmod") or ((sname == "umask") or ((sname == "getrlimit") or ((sname == "getuid") or ((sname == "getgid") or ((sname == "geteuid") or ((sname == "getegid") or ((sname == "getppid") or ((sname == "arch_prctl") or ((sname == "gettid") or ((sname == "futex") or ((sname == "getdents64") or ((sname == "clock_gettime") or ((sname == "exit_group") or ((sname == "openat") or ((sname == "mkdirat") or ((sname == "newfstatat") or ((sname == "unlinkat") or ((sname == "renameat") or ((sname == "fchmodat") or ((sname == "ppoll") or ((sname == "dup3") or ((sname == "pipe2") or ((sname == "renameat2") or ((sname == "getrandom") or ((sname == "statx") or ((sname == "prctl") or ((sname == "accept4") or ((sname == "prlimit64") or ((sname == "seccomp") or ((sname == "close_range") or (sname == "fchmod")))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+    return (al_equal(sname, "read") or (al_equal(sname, "write") or (al_equal(sname, "open") or (al_equal(sname, "close") or (al_equal(sname, "stat") or (al_equal(sname, "fstat") or (al_equal(sname, "lstat") or (al_equal(sname, "poll") or (al_equal(sname, "lseek") or (al_equal(sname, "mmap") or (al_equal(sname, "mprotect") or (al_equal(sname, "munmap") or (al_equal(sname, "brk") or (al_equal(sname, "rt_sigaction") or (al_equal(sname, "ioctl") or (al_equal(sname, "pread64") or (al_equal(sname, "pwrite64") or (al_equal(sname, "pipe") or (al_equal(sname, "sched_yield") or (al_equal(sname, "dup") or (al_equal(sname, "dup2") or (al_equal(sname, "nanosleep") or (al_equal(sname, "getpid") or (al_equal(sname, "socket") or (al_equal(sname, "connect") or (al_equal(sname, "accept") or (al_equal(sname, "sendto") or (al_equal(sname, "recvfrom") or (al_equal(sname, "shutdown") or (al_equal(sname, "bind") or (al_equal(sname, "listen") or (al_equal(sname, "setsockopt") or (al_equal(sname, "getsockopt") or (al_equal(sname, "clone") or (al_equal(sname, "fork") or (al_equal(sname, "execve") or (al_equal(sname, "exit") or (al_equal(sname, "wait4") or (al_equal(sname, "kill") or (al_equal(sname, "fcntl") or (al_equal(sname, "flock") or (al_equal(sname, "fsync") or (al_equal(sname, "fdatasync") or (al_equal(sname, "ftruncate") or (al_equal(sname, "getcwd") or (al_equal(sname, "chdir") or (al_equal(sname, "rename") or (al_equal(sname, "mkdir") or (al_equal(sname, "rmdir") or (al_equal(sname, "unlink") or (al_equal(sname, "readlink") or (al_equal(sname, "chmod") or (al_equal(sname, "umask") or (al_equal(sname, "getrlimit") or (al_equal(sname, "getuid") or (al_equal(sname, "getgid") or (al_equal(sname, "geteuid") or (al_equal(sname, "getegid") or (al_equal(sname, "getppid") or (al_equal(sname, "arch_prctl") or (al_equal(sname, "gettid") or (al_equal(sname, "futex") or (al_equal(sname, "getdents64") or (al_equal(sname, "clock_gettime") or (al_equal(sname, "exit_group") or (al_equal(sname, "openat") or (al_equal(sname, "mkdirat") or (al_equal(sname, "newfstatat") or (al_equal(sname, "unlinkat") or (al_equal(sname, "readlinkat") or (al_equal(sname, "renameat") or (al_equal(sname, "fchmodat") or (al_equal(sname, "ppoll") or (al_equal(sname, "dup3") or (al_equal(sname, "pipe2") or (al_equal(sname, "renameat2") or (al_equal(sname, "getrandom") or (al_equal(sname, "statx") or (al_equal(sname, "prctl") or (al_equal(sname, "accept4") or (al_equal(sname, "prlimit64") or (al_equal(sname, "seccomp") or (al_equal(sname, "close_range") or al_equal(sname, "fchmod"))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
 
 # Checks whether an operand refers to static imm-data or an immutable SSA value.
 def xa_air_v_op_immutable_p(op, valtbl, blocks):
     return (True if al_eq(xa_air_v_op_tag(op), sym("imm-data")) else (xa_air_v_val_immutable_p(xa_air_v_op_arg1(op), valtbl, blocks) if al_eq(xa_air_v_op_tag(op), sym("var")) else None))
 
 # Performs per-opcode operand, destination, immutability, and call-signature type checks across AIR instructions.
-def xa_air_v_check_inst_typing(inst, valtbl, blocks, fn_map, fn_name, blk_name, errs):
+def xa_air_v_check_inst_typing(inst, valtbl, blocks, data_map, fn_map, priv_p, fn_name, blk_name, errs):
     opstr = str(xa_air_inst_op(inst))
     args = xa_air_inst_args(inst)
     dsts = xa_air_inst_dsts(inst)
     src = xa_air_inst_src(inst)
     ndsts = xa_list_len(dsts)
     d0ty = (xa_air_v_dst_type(head(dsts)) if pairp(dsts) else None)
-    if ((opstr == "l.load") or (opstr == "l.load.imm") or (opstr == "l.load.vol") or (opstr == "l.load.acq") or (opstr == "l.load.sc")):
+    if (al_equal(opstr, "l.load") or al_equal(opstr, "l.load.imm") or al_equal(opstr, "l.load.vol") or al_equal(opstr, "l.load.acq") or al_equal(opstr, "l.load.sc")):
         has_ty = (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")))
         mty = (xa_air_v_op_arg1(head(args)) if al_truthy(has_ty) else None)
         rem = (tail(args) if al_truthy(has_ty) else args)
@@ -4306,11 +4343,11 @@ def xa_air_v_check_inst_typing(inst, valtbl, blocks, fn_map, fn_name, blk_name, 
         off_op = (nth(1, rem) if (pairp(rem) and pairp(tail(rem))) else None)
         bty = xa_air_v_op_type(base_op, valtbl)
         oty = xa_air_v_op_type(off_op, valtbl)
-        e1 = (errs if (ndsts == 1) else xa_air_v_push_err(errs, fn_name, blk_name, src, (opstr + " requires 1 dst")))
+        e1 = (errs if al_num_eq(ndsts, 1) else xa_air_v_push_err(errs, fn_name, blk_name, src, (opstr + " requires 1 dst")))
         e2 = (e1 if ((mty is None) or (d0ty is None) or al_truthy(xa_air_type_eq_p(d0ty, mty))) else xa_air_v_push_err(e1, fn_name, blk_name, src, (opstr + " dst type mismatches imm-type")))
         e3 = (e2 if ((not (bty is None)) and (al_truthy(xa_air_v_type_is_p(bty, "val")) or al_truthy(xa_air_v_type_is_p(bty, "ptr")))) else xa_air_v_push_err(e2, fn_name, blk_name, src, (opstr + " base must be val or ptr")))
         e4 = (e3 if ((not (oty is None)) and al_truthy(xa_air_v_type_is_p(oty, "i64"))) else xa_air_v_push_err(e3, fn_name, blk_name, src, (opstr + " offset must be i64")))
-        if (opstr == "l.load.imm"):
+        if al_equal(opstr, "l.load.imm"):
             if (al_eq(xa_air_v_op_tag(base_op), sym("var")) and al_truthy(xa_air_v_val_immutable_p(xa_air_v_op_arg1(base_op), valtbl, blocks))):
                 return e4
             elif al_eq(xa_air_v_op_tag(base_op), sym("imm-data")):
@@ -4319,34 +4356,36 @@ def xa_air_v_check_inst_typing(inst, valtbl, blocks, fn_map, fn_name, blk_name, 
                 return xa_air_v_push_err(e4, fn_name, blk_name, src, "l.load.imm requires immutable or constant base")
         else:
             return e4
-    elif (opstr == "l.loadx"):
+    elif al_equal(opstr, "l.loadx"):
         has_ty = (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")))
         mty = (xa_air_v_op_arg1(head(args)) if al_truthy(has_ty) else None)
         rem = (tail(args) if al_truthy(has_ty) else args)
         bty = (xa_air_v_op_type(head(rem), valtbl) if pairp(rem) else None)
         ity = (xa_air_v_op_type(nth(1, rem), valtbl) if (pairp(rem) and pairp(tail(rem))) else None)
-        e1 = (errs if (ndsts == 1) else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.loadx requires 1 dst"))
+        e1 = (errs if al_num_eq(ndsts, 1) else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.loadx requires 1 dst"))
         e2 = (e1 if ((mty is None) or (d0ty is None) or al_truthy(xa_air_type_eq_p(d0ty, mty))) else xa_air_v_push_err(e1, fn_name, blk_name, src, "l.loadx dst type mismatches imm-type"))
         e3 = (e2 if ((not (bty is None)) and (al_truthy(xa_air_v_type_is_p(bty, "val")) or al_truthy(xa_air_v_type_is_p(bty, "ptr")))) else xa_air_v_push_err(e2, fn_name, blk_name, src, "l.loadx base must be val or ptr"))
         if ((not (ity is None)) and al_truthy(xa_air_v_type_is_p(ity, "i64"))):
             return e3
         else:
             return xa_air_v_push_err(e3, fn_name, blk_name, src, "l.loadx index must be i64")
-    elif ((opstr == "l.store") or (opstr == "l.store.rel") or (opstr == "l.store.sc")):
+    elif (al_equal(opstr, "l.store") or al_equal(opstr, "l.store.rel") or al_equal(opstr, "l.store.sc")):
         has_ty = (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")))
         mty = (xa_air_v_op_arg1(head(args)) if al_truthy(has_ty) else None)
         rem = (tail(args) if al_truthy(has_ty) else args)
         bty = (xa_air_v_op_type(head(rem), valtbl) if pairp(rem) else None)
         oty = (xa_air_v_op_type(nth(1, rem), valtbl) if (pairp(rem) and pairp(tail(rem))) else None)
-        vty = (xa_air_v_op_type(nth(2, rem), valtbl) if (pairp(rem) and pairp(tail(tail(rem)))) else None)
-        e1 = (errs if (ndsts == 0) else xa_air_v_push_err(errs, fn_name, blk_name, src, (opstr + " cannot have dsts")))
+        vop = (nth(2, rem) if (pairp(rem) and pairp(tail(tail(rem)))) else None)
+        vty = xa_air_v_op_type(vop, valtbl)
+        e1 = (errs if al_num_eq(ndsts, 0) else xa_air_v_push_err(errs, fn_name, blk_name, src, (opstr + " cannot have dsts")))
         e2 = (e1 if ((not (bty is None)) and (al_truthy(xa_air_v_type_is_p(bty, "val")) or al_truthy(xa_air_v_type_is_p(bty, "ptr")))) else xa_air_v_push_err(e1, fn_name, blk_name, src, (opstr + " base must be val or ptr")))
         e3 = (e2 if ((not (oty is None)) and al_truthy(xa_air_v_type_is_p(oty, "i64"))) else xa_air_v_push_err(e2, fn_name, blk_name, src, (opstr + " offset must be i64")))
-        if ((not (vty is None)) and ((mty is None) or al_truthy(xa_air_type_eq_p(vty, mty)))):
-            return e3
+        e4 = (e3 if ((not (vty is None)) and ((mty is None) or al_truthy(xa_air_type_eq_p(vty, mty)))) else xa_air_v_push_err(e3, fn_name, blk_name, src, (opstr + " stored value mismatches imm-type")))
+        if (al_truthy(xa_air_v_type_is_p(mty, "val")) and (not al_truthy(xa_air_v_op_is_val_p(vop, valtbl, data_map)))):
+            return xa_air_v_push_err(e4, fn_name, blk_name, src, (opstr + " val store requires tagged val operand"))
         else:
-            return xa_air_v_push_err(e3, fn_name, blk_name, src, (opstr + " stored value mismatches imm-type"))
-    elif (opstr == "l.storex"):
+            return e4
+    elif al_equal(opstr, "l.storex"):
         has_ty = (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")))
         mty = (xa_air_v_op_arg1(head(args)) if al_truthy(has_ty) else None)
         rem = (tail(args) if al_truthy(has_ty) else args)
@@ -4354,14 +4393,15 @@ def xa_air_v_check_inst_typing(inst, valtbl, blocks, fn_map, fn_name, blk_name, 
         ity = (xa_air_v_op_type(nth(1, rem), valtbl) if (pairp(rem) and pairp(tail(rem))) else None)
         vop = (head(reverse(rem)) if pairp(rem) else None)
         vty = xa_air_v_op_type(vop, valtbl)
-        e1 = (errs if (ndsts == 0) else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.storex cannot have dsts"))
+        e1 = (errs if al_num_eq(ndsts, 0) else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.storex cannot have dsts"))
         e2 = (e1 if ((not (bty is None)) and (al_truthy(xa_air_v_type_is_p(bty, "val")) or al_truthy(xa_air_v_type_is_p(bty, "ptr")))) else xa_air_v_push_err(e1, fn_name, blk_name, src, "l.storex base must be val or ptr"))
         e3 = (e2 if ((not (ity is None)) and al_truthy(xa_air_v_type_is_p(ity, "i64"))) else xa_air_v_push_err(e2, fn_name, blk_name, src, "l.storex index must be i64"))
-        if ((not (vty is None)) and ((mty is None) or al_truthy(xa_air_type_eq_p(vty, mty)))):
-            return e3
+        e4 = (e3 if ((not (vty is None)) and ((mty is None) or al_truthy(xa_air_type_eq_p(vty, mty)))) else xa_air_v_push_err(e3, fn_name, blk_name, src, "l.storex stored value mismatches imm-type"))
+        if (al_truthy(xa_air_v_type_is_p(mty, "val")) and (not al_truthy(xa_air_v_op_is_val_p(vop, valtbl, data_map)))):
+            return xa_air_v_push_err(e4, fn_name, blk_name, src, "l.storex val store requires tagged val operand")
         else:
-            return xa_air_v_push_err(e3, fn_name, blk_name, src, "l.storex stored value mismatches imm-type")
-    elif (opstr == "l.store.wb"):
+            return e4
+    elif al_equal(opstr, "l.store.wb"):
         mops = xa_air_v_mem_operands(args)
         mty = nth(0, mops)
         base_op = nth(1, mops)
@@ -4369,61 +4409,60 @@ def xa_air_v_check_inst_typing(inst, valtbl, blocks, fn_map, fn_name, blk_name, 
         val_op = nth(3, mops)
         bty = xa_air_v_op_type(base_op, valtbl)
         oty = xa_air_v_op_type(off_op, valtbl)
-        vty = xa_air_v_op_type(val_op, valtbl)
-        e1 = (errs if (ndsts == 0) else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.store.wb cannot have dsts"))
+        e1 = (errs if al_num_eq(ndsts, 0) else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.store.wb cannot have dsts"))
         e2 = (e1 if ((mty is None) or al_truthy(xa_air_v_type_is_p(mty, "val"))) else xa_air_v_push_err(e1, fn_name, blk_name, src, "l.store.wb imm-type must be val"))
         e3 = (e2 if ((not (bty is None)) and (al_truthy(xa_air_v_type_is_p(bty, "val")) or al_truthy(xa_air_v_type_is_p(bty, "ptr")))) else xa_air_v_push_err(e2, fn_name, blk_name, src, "l.store.wb base must be val or ptr"))
         e4 = (e3 if ((not (oty is None)) and al_truthy(xa_air_v_type_is_p(oty, "i64"))) else xa_air_v_push_err(e3, fn_name, blk_name, src, "l.store.wb offset must be i64"))
-        e5 = (e4 if ((not (vty is None)) and al_truthy(xa_air_v_type_is_p(vty, "val"))) else xa_air_v_push_err(e4, fn_name, blk_name, src, "l.store.wb value must have type val"))
+        e5 = (e4 if al_truthy(xa_air_v_op_is_val_p(val_op, valtbl, data_map)) else xa_air_v_push_err(e4, fn_name, blk_name, src, "l.store.wb value must have tagged val type"))
         if (al_eq(xa_air_v_op_tag(base_op), sym("imm-data")) or (al_eq(xa_air_v_op_tag(base_op), sym("var")) and al_truthy(xa_air_v_val_immutable_p(xa_air_v_op_arg1(base_op), valtbl, blocks)))):
             return xa_air_v_push_err(e5, fn_name, blk_name, src, "l.store.wb illegal on immutable or constant base")
         else:
             return e5
-    elif (opstr == "l.bitcast"):
+    elif al_equal(opstr, "l.bitcast"):
         has_ty = (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")))
         mty = (xa_air_v_op_arg1(head(args)) if al_truthy(has_ty) else None)
         src_op = ((nth(1, args) if pairp(tail(args)) else None) if al_truthy(has_ty) else head(args))
         sty = xa_air_v_op_type(src_op, valtbl)
-        e1 = (errs if (ndsts == 1) else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.bitcast requires 1 dst"))
+        e1 = (errs if al_num_eq(ndsts, 1) else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.bitcast requires 1 dst"))
         e2 = (e1 if ((mty is None) or (d0ty is None) or al_truthy(xa_air_type_eq_p(d0ty, mty))) else xa_air_v_push_err(e1, fn_name, blk_name, src, "l.bitcast dst type mismatches imm-type"))
         bad_d = (True if (d0ty is None) else al_or(xa_air_v_type_is_p(d0ty, "val"), lambda: al_or(xa_air_v_type_is_p(d0ty, "ptr"), lambda: al_or(xa_air_v_type_is_p(d0ty, "b1"), lambda: xa_air_v_vec_type_p(d0ty)))))
         bad_s = (True if (sty is None) else al_or(xa_air_v_type_is_p(sty, "val"), lambda: al_or(xa_air_v_type_is_p(sty, "ptr"), lambda: al_or(xa_air_v_type_is_p(sty, "b1"), lambda: xa_air_v_vec_type_p(sty)))))
-        if (al_truthy(bad_d) or al_truthy(bad_s) or (not (xa_air_type_bytes(d0ty) == xa_air_type_bytes(sty)))):
+        if (al_truthy(bad_d) or al_truthy(bad_s) or (not al_num_eq(xa_air_type_bytes(d0ty), xa_air_type_bytes(sty)))):
             return xa_air_v_push_err(e2, fn_name, blk_name, src, xa_cat4("Illegal l.bitcast between ", format_sexp(sty), " and ", format_sexp(d0ty)))
         else:
             return e2
-    elif (opstr == "l.val.bits"):
+    elif al_equal(opstr, "l.val.bits"):
         vty = (xa_air_v_op_type(nth(0, args), valtbl) if pairp(args) else None)
-        e1 = (errs if ((ndsts == 1) and al_truthy(xa_air_v_type_is_p(d0ty, "i64"))) else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.val.bits must produce 1 i64 dst"))
+        e1 = (errs if (al_num_eq(ndsts, 1) and al_truthy(xa_air_v_type_is_p(d0ty, "i64"))) else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.val.bits must produce 1 i64 dst"))
         if ((not (vty is None)) and al_truthy(xa_air_v_type_is_p(vty, "val"))):
             return e1
         else:
             return xa_air_v_push_err(e1, fn_name, blk_name, src, "l.val.bits arg0 must have type val")
-    elif (opstr == "l.fix.word"):
+    elif al_equal(opstr, "l.fix.word"):
         wty = (xa_air_v_op_type(nth(0, args), valtbl) if pairp(args) else None)
-        e1 = (errs if ((ndsts == 1) and al_truthy(xa_air_v_type_is_p(d0ty, "val"))) else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.fix.word must produce 1 val dst"))
+        e1 = (errs if (al_num_eq(ndsts, 1) and al_truthy(xa_air_v_type_is_p(d0ty, "val"))) else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.fix.word must produce 1 val dst"))
         if ((not (wty is None)) and al_truthy(xa_air_v_type_is_p(wty, "i64"))):
             return e1
         else:
             return xa_air_v_push_err(e1, fn_name, blk_name, src, "l.fix.word arg0 must have type i64")
-    elif ((opstr == "l.alloc") or (opstr == "l.alloc.fill")):
+    elif (al_equal(opstr, "l.alloc") or al_equal(opstr, "l.alloc.fill")):
         nty = (xa_air_v_op_type(nth(0, args), valtbl) if pairp(args) else None)
         hty = (xa_air_v_op_type(nth(1, args), valtbl) if (pairp(args) and pairp(tail(args))) else None)
-        e1 = (errs if ((ndsts == 1) and al_truthy(xa_air_v_type_is_p(d0ty, "ptr"))) else xa_air_v_push_err(errs, fn_name, blk_name, src, (opstr + " must produce 1 ptr dst")))
+        e1 = (errs if (al_num_eq(ndsts, 1) and al_truthy(xa_air_v_type_is_p(d0ty, "ptr"))) else xa_air_v_push_err(errs, fn_name, blk_name, src, (opstr + " must produce 1 ptr dst")))
         e2 = (e1 if ((not (nty is None)) and al_truthy(xa_air_v_type_is_p(nty, "i64"))) else xa_air_v_push_err(e1, fn_name, blk_name, src, (opstr + " size must be i64")))
         e3 = (e2 if ((not (hty is None)) and al_truthy(xa_air_v_type_is_p(hty, "i64"))) else xa_air_v_push_err(e2, fn_name, blk_name, src, (opstr + " header must be i64")))
-        if (opstr == "l.alloc.fill"):
+        if al_equal(opstr, "l.alloc.fill"):
             fty = (xa_air_v_op_type(nth(2, args), valtbl) if (pairp(args) and pairp(tail(tail(args)))) else None)
-            if (fty is None):
-                return xa_air_v_push_err(e3, fn_name, blk_name, src, "l.alloc.fill fill operand must be a value")
+            if ((fty is None) or al_truthy(xa_air_v_vec_type_p(fty)) or al_truthy(xa_air_v_type_is_p(fty, "ptr"))):
+                return xa_air_v_push_err(e3, fn_name, blk_name, src, "l.alloc.fill fill operand must be a non-ptr scalar or val")
             else:
                 return e3
         else:
             return e3
-    elif (opstr == "l.tag"):
+    elif al_equal(opstr, "l.tag"):
         pty = (xa_air_v_op_type(nth(0, args), valtbl) if pairp(args) else None)
         t_op = (nth(1, args) if (pairp(args) and pairp(tail(args))) else None)
-        e1 = (errs if ((ndsts == 1) and al_truthy(xa_air_v_type_is_p(d0ty, "val"))) else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.tag must produce 1 val dst"))
+        e1 = (errs if (al_num_eq(ndsts, 1) and al_truthy(xa_air_v_type_is_p(d0ty, "val"))) else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.tag must produce 1 val dst"))
         e2 = (e1 if ((not (pty is None)) and al_truthy(xa_air_v_type_is_p(pty, "ptr"))) else xa_air_v_push_err(e1, fn_name, blk_name, src, "l.tag arg0 must have type ptr"))
         if al_eq(xa_air_v_op_tag(t_op), sym("imm-i")):
             tg = xa_air_v_op_arg1(t_op)
@@ -4433,68 +4472,68 @@ def xa_air_v_check_inst_typing(inst, valtbl, blocks, fn_map, fn_name, blk_name, 
                 return xa_air_v_push_err(e2, fn_name, blk_name, src, ("l.tag immediate tag must be in 1..6, got " + str(tg)))
         else:
             return xa_air_v_push_err(e2, fn_name, blk_name, src, "l.tag arg1 must be imm-i in 1..6")
-    elif (opstr == "l.addr"):
+    elif al_equal(opstr, "l.addr"):
         vty = (xa_air_v_op_type(nth(0, args), valtbl) if pairp(args) else None)
-        e1 = (errs if ((ndsts == 1) and al_truthy(xa_air_v_type_is_p(d0ty, "ptr"))) else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.addr must produce 1 ptr dst"))
+        e1 = (errs if (al_num_eq(ndsts, 1) and al_truthy(xa_air_v_type_is_p(d0ty, "ptr"))) else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.addr must produce 1 ptr dst"))
         if ((not (vty is None)) and al_truthy(xa_air_v_type_is_p(vty, "val"))):
             return e1
         else:
             return xa_air_v_push_err(e1, fn_name, blk_name, src, "l.addr arg0 must have type val")
-    elif ((opstr == "l.add") or (opstr == "l.sub") or (opstr == "l.mul") or (opstr == "l.and") or (opstr == "l.or") or (opstr == "l.xor") or (opstr == "l.shl") or (opstr == "l.shr") or (opstr == "l.sar") or (opstr == "l.sdiv") or (opstr == "l.udiv") or (opstr == "l.srem") or (opstr == "l.urem") or (opstr == "l.mulh") or (opstr == "l.umulh") or (opstr == "l.not") or (opstr == "l.neg") or (opstr == "l.popcnt") or (opstr == "l.clz") or (opstr == "l.ctz") or (opstr == "l.bswap") or (opstr == "l.rotr32")):
-        e1 = (errs if ((ndsts == 1) and al_truthy(xa_air_v_raw_int_type_p(d0ty))) else xa_air_v_push_err(errs, fn_name, blk_name, src, (opstr + " must produce 1 raw integer dst")))
+    elif (al_equal(opstr, "l.add") or al_equal(opstr, "l.sub") or al_equal(opstr, "l.mul") or al_equal(opstr, "l.and") or al_equal(opstr, "l.or") or al_equal(opstr, "l.xor") or al_equal(opstr, "l.shl") or al_equal(opstr, "l.shr") or al_equal(opstr, "l.sar") or al_equal(opstr, "l.sdiv") or al_equal(opstr, "l.udiv") or al_equal(opstr, "l.srem") or al_equal(opstr, "l.urem") or al_equal(opstr, "l.mulh") or al_equal(opstr, "l.umulh") or al_equal(opstr, "l.not") or al_equal(opstr, "l.neg") or al_equal(opstr, "l.popcnt") or al_equal(opstr, "l.clz") or al_equal(opstr, "l.ctz") or al_equal(opstr, "l.bswap") or al_equal(opstr, "l.rotr32")):
+        e1 = (errs if (al_num_eq(ndsts, 1) and al_truthy(xa_air_v_raw_int_type_p(d0ty))) else xa_air_v_push_err(errs, fn_name, blk_name, src, (opstr + " must produce 1 raw integer dst")))
         return xa_air_v_check_all_args_raw_int(args, valtbl, fn_name, blk_name, src, opstr, e1)
-    elif ((opstr == "l.zext") or (opstr == "l.sext") or (opstr == "l.trunc")):
+    elif (al_equal(opstr, "l.zext") or al_equal(opstr, "l.sext") or al_equal(opstr, "l.trunc")):
         has_ty = (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")))
         mty = (xa_air_v_op_arg1(head(args)) if al_truthy(has_ty) else None)
         src_op = ((nth(1, args) if pairp(tail(args)) else None) if al_truthy(has_ty) else head(args))
         sty = xa_air_v_op_type(src_op, valtbl)
-        e1 = (errs if ((ndsts == 1) and al_truthy(xa_air_v_raw_int_type_p(d0ty))) else xa_air_v_push_err(errs, fn_name, blk_name, src, (opstr + " must produce 1 raw integer dst")))
+        e1 = (errs if (al_num_eq(ndsts, 1) and al_truthy(xa_air_v_raw_int_type_p(d0ty))) else xa_air_v_push_err(errs, fn_name, blk_name, src, (opstr + " must produce 1 raw integer dst")))
         e2 = (e1 if ((mty is None) or (d0ty is None) or al_truthy(xa_air_type_eq_p(d0ty, mty))) else xa_air_v_push_err(e1, fn_name, blk_name, src, (opstr + " dst type mismatches imm-type")))
-        if ((not (sty is None)) and (al_truthy(xa_air_v_raw_int_type_p(sty)) or ((opstr == "l.zext") and al_truthy(xa_air_v_type_is_p(sty, "b1"))))):
+        if ((not (sty is None)) and (al_truthy(xa_air_v_raw_int_type_p(sty)) or (al_equal(opstr, "l.zext") and al_truthy(xa_air_v_type_is_p(sty, "b1"))))):
             return e2
         else:
             return xa_air_v_push_err(e2, fn_name, blk_name, src, (opstr + " invalid source type " + format_sexp(sty)))
-    elif ((opstr == "l.add.ovf") or (opstr == "l.sub.ovf") or (opstr == "l.mul.ovf") or (opstr == "l.add.c") or (opstr == "l.sub.c")):
-        e1 = (errs if ((ndsts == 2) and al_truthy(xa_air_v_type_is_p(xa_air_v_dst_type(nth(0, dsts)), "i64")) and al_truthy(xa_air_v_type_is_p(xa_air_v_dst_type(nth(1, dsts)), "b1"))) else xa_air_v_push_err(errs, fn_name, blk_name, src, (opstr + " must have dsts (i64 b1)")))
+    elif (al_equal(opstr, "l.add.ovf") or al_equal(opstr, "l.sub.ovf") or al_equal(opstr, "l.mul.ovf") or al_equal(opstr, "l.add.c") or al_equal(opstr, "l.sub.c")):
+        e1 = (errs if (al_num_eq(ndsts, 2) and al_truthy(xa_air_v_type_is_p(xa_air_v_dst_type(nth(0, dsts)), "i64")) and al_truthy(xa_air_v_type_is_p(xa_air_v_dst_type(nth(1, dsts)), "b1"))) else xa_air_v_push_err(errs, fn_name, blk_name, src, (opstr + " must have dsts (i64 b1)")))
         return xa_air_v_check_all_args_type(args, "i64", valtbl, fn_name, blk_name, src, opstr, e1)
-    elif ((opstr == "l.eq") or (opstr == "l.ne") or (opstr == "l.lt") or (opstr == "l.le") or (opstr == "l.gt") or (opstr == "l.ge") or (opstr == "l.ult") or (opstr == "l.ule") or (opstr == "l.ugt") or (opstr == "l.uge")):
-        e1 = (errs if ((ndsts == 1) and al_truthy(xa_air_v_type_is_p(d0ty, "b1"))) else xa_air_v_push_err(errs, fn_name, blk_name, src, (opstr + " must produce 1 b1 dst")))
+    elif (al_equal(opstr, "l.eq") or al_equal(opstr, "l.ne") or al_equal(opstr, "l.lt") or al_equal(opstr, "l.le") or al_equal(opstr, "l.gt") or al_equal(opstr, "l.ge") or al_equal(opstr, "l.ult") or al_equal(opstr, "l.ule") or al_equal(opstr, "l.ugt") or al_equal(opstr, "l.uge")):
+        e1 = (errs if (al_num_eq(ndsts, 1) and al_truthy(xa_air_v_type_is_p(d0ty, "b1"))) else xa_air_v_push_err(errs, fn_name, blk_name, src, (opstr + " must produce 1 b1 dst")))
         return xa_air_v_check_all_args_int_or_ptr(args, valtbl, fn_name, blk_name, src, opstr, e1)
-    elif (opstr == "l.fcmp"):
+    elif al_equal(opstr, "l.fcmp"):
         rem = (tail(args) if (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))) else args)
         a0ty = (xa_air_v_op_type(nth(0, rem), valtbl) if pairp(rem) else None)
         a1ty = (xa_air_v_op_type(nth(1, rem), valtbl) if (pairp(rem) and pairp(tail(rem))) else None)
-        e1 = (errs if ((ndsts == 1) and al_truthy(xa_air_v_type_is_p(d0ty, "b1"))) else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.fcmp must produce 1 b1 dst"))
+        e1 = (errs if (al_num_eq(ndsts, 1) and al_truthy(xa_air_v_type_is_p(d0ty, "b1"))) else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.fcmp must produce 1 b1 dst"))
         if (al_truthy(xa_air_v_float_type_p(a0ty)) and al_truthy(xa_air_v_float_type_p(a1ty)) and al_truthy(xa_air_type_eq_p(a0ty, a1ty))):
             return e1
         else:
             return xa_air_v_push_err(e1, fn_name, blk_name, src, "l.fcmp expects matching float operands")
-    elif (opstr == "l.select"):
+    elif al_equal(opstr, "l.select"):
         cty = (xa_air_v_op_type(nth(0, args), valtbl) if pairp(args) else None)
         t1 = (xa_air_v_op_type(nth(1, args), valtbl) if (pairp(args) and pairp(tail(args))) else None)
         t2 = (xa_air_v_op_type(nth(2, args), valtbl) if (pairp(args) and pairp(tail(tail(args)))) else None)
-        e1 = (errs if (ndsts == 1) else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.select requires 1 dst"))
+        e1 = (errs if al_num_eq(ndsts, 1) else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.select requires 1 dst"))
         e2 = (e1 if ((not (cty is None)) and al_truthy(xa_air_v_type_is_p(cty, "b1"))) else xa_air_v_push_err(e1, fn_name, blk_name, src, "l.select cond must be b1"))
         if ((not (d0ty is None)) and (not (t1 is None)) and (not (t2 is None)) and al_truthy(xa_air_type_eq_p(d0ty, t1)) and al_truthy(xa_air_type_eq_p(d0ty, t2))):
             return e2
         else:
             return xa_air_v_push_err(e2, fn_name, blk_name, src, "l.select arm types must match dst type")
-    elif ((opstr == "l.fadd") or (opstr == "l.fsub") or (opstr == "l.fmul") or (opstr == "l.fdiv") or (opstr == "l.fsqrt") or (opstr == "l.fma")):
-        e1 = (errs if ((ndsts == 1) and al_truthy(xa_air_v_float_type_p(d0ty))) else xa_air_v_push_err(errs, fn_name, blk_name, src, (opstr + " must produce 1 float dst")))
+    elif (al_equal(opstr, "l.fadd") or al_equal(opstr, "l.fsub") or al_equal(opstr, "l.fmul") or al_equal(opstr, "l.fdiv") or al_equal(opstr, "l.fsqrt") or al_equal(opstr, "l.fma")):
+        e1 = (errs if (al_num_eq(ndsts, 1) and al_truthy(xa_air_v_float_type_p(d0ty))) else xa_air_v_push_err(errs, fn_name, blk_name, src, (opstr + " must produce 1 float dst")))
         return xa_air_v_check_all_args_type(args, d0ty, valtbl, fn_name, blk_name, src, opstr, e1)
-    elif (opstr == "l.cvt.i64.f64"):
-        e1 = (errs if ((ndsts == 1) and al_truthy(xa_air_v_type_is_p(d0ty, "i64"))) else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.cvt.i64.f64 must produce i64"))
+    elif al_equal(opstr, "l.cvt.i64.f64"):
+        e1 = (errs if (al_num_eq(ndsts, 1) and al_truthy(xa_air_v_type_is_p(d0ty, "i64"))) else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.cvt.i64.f64 must produce i64"))
         return xa_air_v_check_all_args_type(args, "f64", valtbl, fn_name, blk_name, src, opstr, e1)
-    elif (opstr == "l.cvt.f64.i64"):
-        e1 = (errs if ((ndsts == 1) and al_truthy(xa_air_v_type_is_p(d0ty, "f64"))) else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.cvt.f64.i64 must produce f64"))
+    elif al_equal(opstr, "l.cvt.f64.i64"):
+        e1 = (errs if (al_num_eq(ndsts, 1) and al_truthy(xa_air_v_type_is_p(d0ty, "f64"))) else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.cvt.f64.i64 must produce f64"))
         return xa_air_v_check_all_args_type(args, "i64", valtbl, fn_name, blk_name, src, opstr, e1)
-    elif (opstr == "l.cvt.f32.f64"):
-        e1 = (errs if ((ndsts == 1) and al_truthy(xa_air_v_type_is_p(d0ty, "f32"))) else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.cvt.f32.f64 must produce f32"))
+    elif al_equal(opstr, "l.cvt.f32.f64"):
+        e1 = (errs if (al_num_eq(ndsts, 1) and al_truthy(xa_air_v_type_is_p(d0ty, "f32"))) else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.cvt.f32.f64 must produce f32"))
         return xa_air_v_check_all_args_type(args, "f64", valtbl, fn_name, blk_name, src, opstr, e1)
-    elif (opstr == "l.cvt.f64.f32"):
-        e1 = (errs if ((ndsts == 1) and al_truthy(xa_air_v_type_is_p(d0ty, "f64"))) else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.cvt.f64.f32 must produce f64"))
+    elif al_equal(opstr, "l.cvt.f64.f32"):
+        e1 = (errs if (al_num_eq(ndsts, 1) and al_truthy(xa_air_v_type_is_p(d0ty, "f64"))) else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.cvt.f64.f32 must produce f64"))
         return xa_air_v_check_all_args_type(args, "f32", valtbl, fn_name, blk_name, src, opstr, e1)
-    elif (opstr == "l.cas"):
+    elif al_equal(opstr, "l.cas"):
         has_ty = (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")))
         mty = (xa_air_v_op_arg1(head(args)) if al_truthy(has_ty) else None)
         rem = (tail(args) if al_truthy(has_ty) else args)
@@ -4502,62 +4541,68 @@ def xa_air_v_check_inst_typing(inst, valtbl, blocks, fn_map, fn_name, blk_name, 
         oty = (xa_air_v_op_type(nth(1, rem), valtbl) if (pairp(rem) and pairp(tail(rem))) else None)
         oldty = (xa_air_v_op_type(nth(2, rem), valtbl) if (pairp(rem) and pairp(tail(tail(rem)))) else None)
         newty = (xa_air_v_op_type(nth(3, rem), valtbl) if (pairp(rem) and pairp(tail(tail(tail(rem))))) else None)
-        e1 = (errs if ((ndsts == 1) or (ndsts == 2)) else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.cas must have 1 or 2 dsts"))
+        e1 = (errs if (al_num_eq(ndsts, 1) or al_num_eq(ndsts, 2)) else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.cas must have 1 or 2 dsts"))
         e2 = (e1 if ((not (bty is None)) and (al_truthy(xa_air_v_type_is_p(bty, "val")) or al_truthy(xa_air_v_type_is_p(bty, "ptr")))) else xa_air_v_push_err(e1, fn_name, blk_name, src, "l.cas base must be val or ptr"))
         e3 = (e2 if ((not (oty is None)) and al_truthy(xa_air_v_type_is_p(oty, "i64"))) else xa_air_v_push_err(e2, fn_name, blk_name, src, "l.cas offset must be i64"))
         if ((not (mty is None)) and (not (oldty is None)) and (not (newty is None)) and al_truthy(xa_air_type_eq_p(oldty, mty)) and al_truthy(xa_air_type_eq_p(newty, mty))):
             return e3
         else:
             return xa_air_v_push_err(e3, fn_name, blk_name, src, "l.cas old/new types must match imm-type")
-    elif ((opstr == "l.xchg") or (opstr == "l.xadd")):
+    elif (al_equal(opstr, "l.xchg") or al_equal(opstr, "l.xadd")):
         has_ty = (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")))
         mty = (xa_air_v_op_arg1(head(args)) if al_truthy(has_ty) else None)
         rem = (tail(args) if al_truthy(has_ty) else args)
         bty = (xa_air_v_op_type(nth(0, rem), valtbl) if pairp(rem) else None)
         oty = (xa_air_v_op_type(nth(1, rem), valtbl) if (pairp(rem) and pairp(tail(rem))) else None)
         vty = (xa_air_v_op_type(nth(2, rem), valtbl) if (pairp(rem) and pairp(tail(tail(rem)))) else None)
-        e1 = (errs if ((ndsts == 1) and ((mty is None) or al_truthy(xa_air_type_eq_p(d0ty, mty)))) else xa_air_v_push_err(errs, fn_name, blk_name, src, (opstr + " dst must match imm-type")))
+        e1 = (errs if (al_num_eq(ndsts, 1) and ((mty is None) or al_truthy(xa_air_type_eq_p(d0ty, mty)))) else xa_air_v_push_err(errs, fn_name, blk_name, src, (opstr + " dst must match imm-type")))
         e2 = (e1 if ((not (bty is None)) and (al_truthy(xa_air_v_type_is_p(bty, "val")) or al_truthy(xa_air_v_type_is_p(bty, "ptr")))) else xa_air_v_push_err(e1, fn_name, blk_name, src, (opstr + " base must be val or ptr")))
         e3 = (e2 if ((not (oty is None)) and al_truthy(xa_air_v_type_is_p(oty, "i64"))) else xa_air_v_push_err(e2, fn_name, blk_name, src, (opstr + " offset must be i64")))
         if ((not (vty is None)) and ((mty is None) or al_truthy(xa_air_type_eq_p(vty, mty)))):
             return e3
         else:
             return xa_air_v_push_err(e3, fn_name, blk_name, src, (opstr + " value must match imm-type"))
-    elif (opstr == "h.refine"):
+    elif al_equal(opstr, "h.refine"):
         a0 = (nth(0, args) if pairp(args) else None)
         a1 = (nth(1, args) if (pairp(args) and pairp(tail(args))) else None)
         a0ty = xa_air_v_op_type(a0, valtbl)
-        e1 = (errs if ((ndsts == 1) and (not (a0ty is None)) and al_truthy(xa_air_type_eq_p(d0ty, a0ty))) else xa_air_v_push_err(errs, fn_name, blk_name, src, "h.refine dst type must match input type"))
+        e1 = (errs if (al_num_eq(ndsts, 1) and (not (a0ty is None)) and al_truthy(xa_air_type_eq_p(d0ty, a0ty))) else xa_air_v_push_err(errs, fn_name, blk_name, src, "h.refine dst type must match input type"))
         if (al_eq(xa_air_v_op_tag(a1), sym("imm-fact")) and al_truthy(xa_air_fact_dyn_p(xa_air_v_op_arg1(a1)))):
             return e1
         else:
             return xa_air_v_push_err(e1, fn_name, blk_name, src, "h.refine fact must be dynamically checkable (unique/young/immutable/noescape forbidden)")
-    elif (opstr == "h.f64.unbox"):
-        e1 = (errs if ((ndsts == 1) and al_truthy(xa_air_v_type_is_p(d0ty, "f64"))) else xa_air_v_push_err(errs, fn_name, blk_name, src, "h.f64.unbox must produce f64"))
+    elif al_equal(opstr, "h.f64.unbox"):
+        e1 = (errs if (al_num_eq(ndsts, 1) and al_truthy(xa_air_v_type_is_p(d0ty, "f64"))) else xa_air_v_push_err(errs, fn_name, blk_name, src, "h.f64.unbox must produce f64"))
         return xa_air_v_check_all_args_type(args, "val", valtbl, fn_name, blk_name, src, opstr, e1)
-    elif (opstr == "h.f64.box"):
-        e1 = (errs if ((ndsts == 1) and al_truthy(xa_air_v_type_is_p(d0ty, "val"))) else xa_air_v_push_err(errs, fn_name, blk_name, src, "h.f64.box must produce val"))
+    elif al_equal(opstr, "h.f64.box"):
+        e1 = (errs if (al_num_eq(ndsts, 1) and al_truthy(xa_air_v_type_is_p(d0ty, "val"))) else xa_air_v_push_err(errs, fn_name, blk_name, src, "h.f64.box must produce val"))
         return xa_air_v_check_all_args_type(args, "f64", valtbl, fn_name, blk_name, src, opstr, e1)
-    elif ((opstr == "h.is") or (opstr == "h.null?") or (opstr == "h.fx.eq") or (opstr == "h.fx.lt") or (opstr == "h.fx.le") or (opstr == "h.fx.gt") or (opstr == "h.fx.ge") or (opstr == "h.num.eq") or (opstr == "h.lt") or (opstr == "h.le") or (opstr == "h.gt") or (opstr == "h.ge") or (opstr == "h.eq") or (opstr == "h.ne") or (opstr == "h.equal")):
-        e1 = (errs if ((ndsts == 1) and al_truthy(xa_air_v_type_is_p(d0ty, "b1"))) else xa_air_v_push_err(errs, fn_name, blk_name, src, (opstr + " must produce b1")))
-        vargs = (tail(args) if ((opstr == "h.is") and pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-kind"))) else args)
+    elif (al_equal(opstr, "h.is") or al_equal(opstr, "h.null?") or al_equal(opstr, "h.fx.eq") or al_equal(opstr, "h.fx.lt") or al_equal(opstr, "h.fx.le") or al_equal(opstr, "h.fx.gt") or al_equal(opstr, "h.fx.ge") or al_equal(opstr, "h.num.eq") or al_equal(opstr, "h.lt") or al_equal(opstr, "h.le") or al_equal(opstr, "h.gt") or al_equal(opstr, "h.ge") or al_equal(opstr, "h.eq") or al_equal(opstr, "h.ne") or al_equal(opstr, "h.equal")):
+        e1 = (errs if (al_num_eq(ndsts, 1) and al_truthy(xa_air_v_type_is_p(d0ty, "b1"))) else xa_air_v_push_err(errs, fn_name, blk_name, src, (opstr + " must produce b1")))
+        vargs = (tail(args) if (al_equal(opstr, "h.is") and pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-kind"))) else args)
         return xa_air_v_check_all_args_type(vargs, "val", valtbl, fn_name, blk_name, src, opstr, e1)
-    elif (opstr == "h.const"):
-        if ((ndsts == 1) and al_truthy(xa_air_v_type_is_p(d0ty, "val"))):
-            return errs
+    elif al_equal(opstr, "h.const"):
+        e1 = (errs if (al_num_eq(ndsts, 1) and al_truthy(xa_air_v_type_is_p(d0ty, "val"))) else xa_air_v_push_err(errs, fn_name, blk_name, src, "h.const must produce 1 val dst"))
+        a0 = (head(args) if pairp(args) else None)
+        if ((priv_p is None) and al_eq(xa_air_v_op_tag(a0), sym("imm-data"))):
+            dk = xa_sb_get_val(xa_air_v_op_arg1(a0), data_map)
+            if (al_truthy(xa_air_v_data_kind_val_p(dk)) or al_equal(dk, "f64")):
+                return e1
+            else:
+                return xa_air_v_push_err(e1, fn_name, blk_name, src, ("h.const cannot load non-val data kind " + str(dk)))
         else:
-            return xa_air_v_push_err(errs, fn_name, blk_name, src, "h.const must produce 1 val dst")
-    elif ((opstr == "h.check") or (opstr == "h.add") or (opstr == "h.sub") or (opstr == "h.mul") or (opstr == "h.div") or (opstr == "h.mod") or (opstr == "h.fx.add") or (opstr == "h.fx.sub") or (opstr == "h.fx.mul") or (opstr == "h.fx.div") or (opstr == "h.fx.mod") or (opstr == "h.fx.and") or (opstr == "h.fx.or") or (opstr == "h.fx.xor") or (opstr == "h.fx.shl") or (opstr == "h.fx.shr") or (opstr == "h.cons") or (opstr == "h.car") or (opstr == "h.cdr") or (opstr == "h.vec.new") or (opstr == "h.vec.len") or (opstr == "h.str.len") or (opstr == "h.str.cat") or (opstr == "h.map.get") or (opstr == "h.map.put") or (opstr == "h.map.put.reuse") or (opstr == "h.rev.reuse")):
-        e1 = (errs if ((ndsts == 1) and al_truthy(xa_air_v_type_is_p(d0ty, "val"))) else xa_air_v_push_err(errs, fn_name, blk_name, src, (opstr + " must produce 1 val dst")))
-        vargs = (tail(args) if ((opstr == "h.check") and pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-kind"))) else args)
+            return e1
+    elif (al_equal(opstr, "h.check") or al_equal(opstr, "h.add") or al_equal(opstr, "h.sub") or al_equal(opstr, "h.mul") or al_equal(opstr, "h.div") or al_equal(opstr, "h.mod") or al_equal(opstr, "h.fx.add") or al_equal(opstr, "h.fx.sub") or al_equal(opstr, "h.fx.mul") or al_equal(opstr, "h.fx.div") or al_equal(opstr, "h.fx.mod") or al_equal(opstr, "h.fx.and") or al_equal(opstr, "h.fx.or") or al_equal(opstr, "h.fx.xor") or al_equal(opstr, "h.fx.shl") or al_equal(opstr, "h.fx.shr") or al_equal(opstr, "h.cons") or al_equal(opstr, "h.car") or al_equal(opstr, "h.cdr") or al_equal(opstr, "h.vec.new") or al_equal(opstr, "h.vec.len") or al_equal(opstr, "h.str.len") or al_equal(opstr, "h.str.cat") or al_equal(opstr, "h.map.get") or al_equal(opstr, "h.map.put") or al_equal(opstr, "h.map.put.reuse") or al_equal(opstr, "h.rev.reuse")):
+        e1 = (errs if (al_num_eq(ndsts, 1) and al_truthy(xa_air_v_type_is_p(d0ty, "val"))) else xa_air_v_push_err(errs, fn_name, blk_name, src, (opstr + " must produce 1 val dst")))
+        vargs = (tail(args) if (al_equal(opstr, "h.check") and pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-kind"))) else args)
         return xa_air_v_check_all_args_type(vargs, "val", valtbl, fn_name, blk_name, src, opstr, e1)
-    elif ((opstr == "h.vec.ref") or (opstr == "h.vec.set") or (opstr == "h.vec.set.reuse") or (opstr == "h.str.byte")):
-        e1 = (errs if ((ndsts == 1) and al_truthy(xa_air_v_type_is_p(d0ty, "val"))) else xa_air_v_push_err(errs, fn_name, blk_name, src, (opstr + " must produce 1 val dst")))
+    elif (al_equal(opstr, "h.vec.ref") or al_equal(opstr, "h.vec.set") or al_equal(opstr, "h.vec.set.reuse") or al_equal(opstr, "h.str.byte")):
+        e1 = (errs if (al_num_eq(ndsts, 1) and al_truthy(xa_air_v_type_is_p(d0ty, "val"))) else xa_air_v_push_err(errs, fn_name, blk_name, src, (opstr + " must produce 1 val dst")))
         a0ty = (xa_air_v_op_type(nth(0, args), valtbl) if pairp(args) else None)
         a1ty = (xa_air_v_op_type(nth(1, args), valtbl) if (pairp(args) and pairp(tail(args))) else None)
         e2 = (e1 if ((not (a0ty is None)) and al_truthy(xa_air_v_type_is_p(a0ty, "val"))) else xa_air_v_push_err(e1, fn_name, blk_name, src, (opstr + " arg0 must be val")))
         e3 = (e2 if ((not (a1ty is None)) and (al_truthy(xa_air_v_type_is_p(a1ty, "val")) or al_truthy(xa_air_v_type_is_p(a1ty, "i64")))) else xa_air_v_push_err(e2, fn_name, blk_name, src, (opstr + " index must be val or i64")))
-        if ((opstr == "h.vec.set") or (opstr == "h.vec.set.reuse")):
+        if (al_equal(opstr, "h.vec.set") or al_equal(opstr, "h.vec.set.reuse")):
             a2ty = (xa_air_v_op_type(nth(2, args), valtbl) if (pairp(args) and pairp(tail(tail(args)))) else None)
             if ((not (a2ty is None)) and al_truthy(xa_air_v_type_is_p(a2ty, "val"))):
                 return e3
@@ -4565,121 +4610,136 @@ def xa_air_v_check_inst_typing(inst, valtbl, blocks, fn_map, fn_name, blk_name, 
                 return xa_air_v_push_err(e3, fn_name, blk_name, src, (opstr + " elem must be val"))
         else:
             return e3
-    elif (opstr == "h.arena.exit"):
-        e1 = (errs if (ndsts == xa_list_len(args)) else xa_air_v_push_err(errs, fn_name, blk_name, src, "h.arena.exit dst count must equal arg count"))
+    elif al_equal(opstr, "h.arena.exit"):
+        e1 = (errs if al_num_eq(ndsts, xa_list_len(args)) else xa_air_v_push_err(errs, fn_name, blk_name, src, "h.arena.exit dst count must equal arg count"))
         return xa_air_v_check_all_args_type(args, "val", valtbl, fn_name, blk_name, src, opstr, e1)
-    elif (opstr == "v.load"):
+    elif al_equal(opstr, "v.load"):
         has_ty = (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")))
         mty = (xa_air_v_op_arg1(head(args)) if al_truthy(has_ty) else None)
         rem = (tail(args) if al_truthy(has_ty) else args)
         bty = (xa_air_v_op_type(nth(0, rem), valtbl) if pairp(rem) else None)
         oty = (xa_air_v_op_type(nth(1, rem), valtbl) if (pairp(rem) and pairp(tail(rem))) else None)
-        e1 = (errs if ((ndsts == 1) and al_truthy(xa_air_v_vec_type_p(d0ty))) else xa_air_v_push_err(errs, fn_name, blk_name, src, "v.load must produce vec dst"))
+        e1 = (errs if (al_num_eq(ndsts, 1) and al_truthy(xa_air_v_vec_type_p(d0ty))) else xa_air_v_push_err(errs, fn_name, blk_name, src, "v.load must produce vec dst"))
         e2 = (e1 if ((mty is None) or (d0ty is None) or al_truthy(xa_air_type_eq_p(d0ty, mty))) else xa_air_v_push_err(e1, fn_name, blk_name, src, "v.load dst mismatches imm-type"))
         e3 = (e2 if ((not (bty is None)) and (al_truthy(xa_air_v_type_is_p(bty, "val")) or al_truthy(xa_air_v_type_is_p(bty, "ptr")))) else xa_air_v_push_err(e2, fn_name, blk_name, src, "v.load base must be val or ptr"))
         if ((not (oty is None)) and al_truthy(xa_air_v_type_is_p(oty, "i64"))):
             return e3
         else:
             return xa_air_v_push_err(e3, fn_name, blk_name, src, "v.load offset must be i64")
-    elif (opstr == "v.store"):
+    elif al_equal(opstr, "v.store"):
         has_ty = (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")))
         mty = (xa_air_v_op_arg1(head(args)) if al_truthy(has_ty) else None)
         rem = (tail(args) if al_truthy(has_ty) else args)
         bty = (xa_air_v_op_type(nth(0, rem), valtbl) if pairp(rem) else None)
         oty = (xa_air_v_op_type(nth(1, rem), valtbl) if (pairp(rem) and pairp(tail(rem))) else None)
         vty = (xa_air_v_op_type(nth(2, rem), valtbl) if (pairp(rem) and pairp(tail(tail(rem)))) else None)
-        e1 = (errs if (ndsts == 0) else xa_air_v_push_err(errs, fn_name, blk_name, src, "v.store cannot have dsts"))
+        e1 = (errs if al_num_eq(ndsts, 0) else xa_air_v_push_err(errs, fn_name, blk_name, src, "v.store cannot have dsts"))
         e2 = (e1 if ((not (bty is None)) and (al_truthy(xa_air_v_type_is_p(bty, "val")) or al_truthy(xa_air_v_type_is_p(bty, "ptr")))) else xa_air_v_push_err(e1, fn_name, blk_name, src, "v.store base must be val or ptr"))
         e3 = (e2 if ((not (oty is None)) and al_truthy(xa_air_v_type_is_p(oty, "i64"))) else xa_air_v_push_err(e2, fn_name, blk_name, src, "v.store offset must be i64"))
         if (al_truthy(xa_air_v_vec_type_p(vty)) and ((mty is None) or al_truthy(xa_air_type_eq_p(vty, mty)))):
             return e3
         else:
             return xa_air_v_push_err(e3, fn_name, blk_name, src, "v.store value must be vec matching imm-type")
-    elif ((opstr == "v.add") or (opstr == "v.mul") or (opstr == "v.fma") or (opstr == "v.cmpeq")):
-        e1 = (errs if ((ndsts == 1) and al_truthy(xa_air_v_vec_type_p(d0ty))) else xa_air_v_push_err(errs, fn_name, blk_name, src, (opstr + " must produce vec dst")))
+    elif (al_equal(opstr, "v.add") or al_equal(opstr, "v.mul") or al_equal(opstr, "v.fma") or al_equal(opstr, "v.cmpeq")):
+        e1 = (errs if (al_num_eq(ndsts, 1) and al_truthy(xa_air_v_vec_type_p(d0ty))) else xa_air_v_push_err(errs, fn_name, blk_name, src, (opstr + " must produce vec dst")))
         return xa_air_v_check_all_args_type(args, d0ty, valtbl, fn_name, blk_name, src, opstr, e1)
-    elif (opstr == "v.broadcast"):
+    elif al_equal(opstr, "v.broadcast"):
         has_ty = (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")))
         src_op = ((nth(1, args) if pairp(tail(args)) else None) if al_truthy(has_ty) else head(args))
         sty = xa_air_v_op_type(src_op, valtbl)
-        e1 = (errs if ((ndsts == 1) and al_truthy(xa_air_v_vec_type_p(d0ty))) else xa_air_v_push_err(errs, fn_name, blk_name, src, "v.broadcast must produce vec dst"))
+        e1 = (errs if (al_num_eq(ndsts, 1) and al_truthy(xa_air_v_vec_type_p(d0ty))) else xa_air_v_push_err(errs, fn_name, blk_name, src, "v.broadcast must produce vec dst"))
         if (al_truthy(xa_air_v_vec_type_p(d0ty)) and (not (sty is None)) and al_truthy(xa_air_type_eq_p(sty, nth(1, d0ty)))):
             return e1
         else:
             return xa_air_v_push_err(e1, fn_name, blk_name, src, "v.broadcast arg must match vec element type")
-    elif (opstr == "v.movemask"):
-        src_op = (head(args) if pairp(args) else None)
-        sty = xa_air_v_op_type(src_op, valtbl)
-        e1 = (errs if ((ndsts == 1) and al_truthy(xa_air_v_type_is_p(d0ty, "i64"))) else xa_air_v_push_err(errs, fn_name, blk_name, src, "v.movemask must produce i64 dst"))
-        if al_truthy(xa_air_v_vec_type_p(sty)):
-            return e1
-        else:
-            return xa_air_v_push_err(e1, fn_name, blk_name, src, "v.movemask arg must be vec")
-    elif (opstr == "v.reduce"):
+    elif al_equal(opstr, "v.movemask"):
         has_ty = (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")))
-        src_op = ((nth(1, args) if pairp(tail(args)) else None) if al_truthy(has_ty) else head(args))
+        mty = (xa_air_v_op_arg1(head(args)) if al_truthy(has_ty) else None)
+        rem = (tail(args) if al_truthy(has_ty) else args)
+        src_op = (head(rem) if pairp(rem) else None)
         sty = xa_air_v_op_type(src_op, valtbl)
-        if ((ndsts == 1) and al_truthy(xa_air_v_vec_type_p(sty)) and al_truthy(xa_air_type_eq_p(d0ty, nth(1, sty)))):
-            return errs
+        e0 = (errs if (pairp(rem) and (tail(rem) is None)) else xa_air_v_push_err(errs, fn_name, blk_name, src, "v.movemask expects exactly 1 vector operand"))
+        e1 = (e0 if (al_num_eq(ndsts, 1) and al_truthy(xa_air_v_type_is_p(d0ty, "i64"))) else xa_air_v_push_err(e0, fn_name, blk_name, src, "v.movemask must produce i64 dst"))
+        e2 = (e1 if ((mty is None) or (sty is None) or al_truthy(xa_air_type_eq_p(sty, mty))) else xa_air_v_push_err(e1, fn_name, blk_name, src, "v.movemask arg mismatches imm-type"))
+        if al_truthy(xa_air_v_vec_type_p(sty)):
+            return e2
         else:
-            return xa_air_v_push_err(errs, fn_name, blk_name, src, "v.reduce dst must match vec element type")
-    elif (opstr == "l.clo.self"):
-        if ((ndsts == 1) and al_truthy(xa_air_v_type_is_p(d0ty, "val"))):
+            return xa_air_v_push_err(e2, fn_name, blk_name, src, "v.movemask arg must be vec")
+    elif al_equal(opstr, "v.reduce"):
+        has_rop = (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")))
+        rop = (string_downcase(xa_air_v_op_arg1(head(args))) if al_truthy(has_rop) else "add")
+        rem0 = (tail(args) if al_truthy(has_rop) else args)
+        has_ty = (pairp(rem0) and al_eq(xa_air_v_op_tag(head(rem0)), sym("imm-type")))
+        mty = (xa_air_v_op_arg1(head(rem0)) if al_truthy(has_ty) else None)
+        rem = (tail(rem0) if al_truthy(has_ty) else rem0)
+        src_op = (head(rem) if pairp(rem) else None)
+        sty = xa_air_v_op_type(src_op, valtbl)
+        e0 = (errs if (pairp(rem) and (tail(rem) is None)) else xa_air_v_push_err(errs, fn_name, blk_name, src, "v.reduce expects exactly 1 vector operand"))
+        e1 = (e0 if ((mty is None) or (sty is None) or al_truthy(xa_air_type_eq_p(sty, mty))) else xa_air_v_push_err(e0, fn_name, blk_name, src, "v.reduce arg mismatches imm-type"))
+        ety = (nth(1, sty) if al_truthy(xa_air_v_vec_type_p(sty)) else None)
+        rop_ok = (True if (al_equal(rop, "add") or al_equal(rop, "mul") or al_equal(rop, "min") or al_equal(rop, "max")) else (al_bool((not al_truthy(xa_air_v_float_type_p(ety)))) if (al_equal(rop, "and") or al_equal(rop, "or") or al_equal(rop, "xor")) else None))
+        e2 = (e1 if ((ety is None) or al_truthy(rop_ok)) else xa_air_v_push_err(e1, fn_name, blk_name, src, xa_cat4("v.reduce invalid reduction op ", rop, " for element type ", str(ety))))
+        if (al_num_eq(ndsts, 1) and al_truthy(xa_air_v_vec_type_p(sty)) and al_truthy(xa_air_type_eq_p(d0ty, ety))):
+            return e2
+        else:
+            return xa_air_v_push_err(e2, fn_name, blk_name, src, "v.reduce dst must match vec element type")
+    elif al_equal(opstr, "l.clo.self"):
+        if (al_num_eq(ndsts, 1) and al_truthy(xa_air_v_type_is_p(d0ty, "val"))):
             return errs
         else:
             return xa_air_v_push_err(errs, fn_name, blk_name, src, "l.clo.self must produce 1 val dst")
-    elif (opstr == "l.ptr.to.i64"):
+    elif al_equal(opstr, "l.ptr.to.i64"):
         pty = (xa_air_v_op_type(nth(0, args), valtbl) if pairp(args) else None)
-        e1 = (errs if ((ndsts == 1) and al_truthy(xa_air_v_type_is_p(d0ty, "i64"))) else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.ptr.to.i64 must produce 1 i64 dst"))
+        e1 = (errs if (al_num_eq(ndsts, 1) and al_truthy(xa_air_v_type_is_p(d0ty, "i64"))) else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.ptr.to.i64 must produce 1 i64 dst"))
         if ((not (pty is None)) and al_truthy(xa_air_v_type_is_p(pty, "ptr"))):
             return e1
         else:
             return xa_air_v_push_err(e1, fn_name, blk_name, src, "l.ptr.to.i64 arg0 must have type ptr")
-    elif (opstr == "l.i64.to.ptr"):
+    elif al_equal(opstr, "l.i64.to.ptr"):
         ity = (xa_air_v_op_type(nth(0, args), valtbl) if pairp(args) else None)
-        e1 = (errs if ((ndsts == 1) and al_truthy(xa_air_v_type_is_p(d0ty, "ptr"))) else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.i64.to.ptr must produce 1 ptr dst"))
+        e1 = (errs if (al_num_eq(ndsts, 1) and al_truthy(xa_air_v_type_is_p(d0ty, "ptr"))) else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.i64.to.ptr must produce 1 ptr dst"))
         if ((not (ity is None)) and al_truthy(xa_air_v_type_is_p(ity, "i64"))):
             return e1
         else:
             return xa_air_v_push_err(e1, fn_name, blk_name, src, "l.i64.to.ptr arg0 must have type i64")
-    elif (opstr == "l.ptr.add"):
+    elif al_equal(opstr, "l.ptr.add"):
         pty = (xa_air_v_op_type(nth(0, args), valtbl) if pairp(args) else None)
         ity = (xa_air_v_op_type(nth(1, args), valtbl) if (pairp(args) and pairp(tail(args))) else None)
-        e1 = (errs if ((ndsts == 1) and al_truthy(xa_air_v_type_is_p(d0ty, "ptr"))) else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.ptr.add must produce 1 ptr dst"))
+        e1 = (errs if (al_num_eq(ndsts, 1) and al_truthy(xa_air_v_type_is_p(d0ty, "ptr"))) else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.ptr.add must produce 1 ptr dst"))
         e2 = (e1 if ((not (pty is None)) and al_truthy(xa_air_v_type_is_p(pty, "ptr"))) else xa_air_v_push_err(e1, fn_name, blk_name, src, "l.ptr.add arg0 must have type ptr"))
         if ((not (ity is None)) and al_truthy(xa_air_v_type_is_p(ity, "i64"))):
             return e2
         else:
             return xa_air_v_push_err(e2, fn_name, blk_name, src, "l.ptr.add arg1 must have type i64")
-    elif (opstr == "l.val.from.i64"):
+    elif al_equal(opstr, "l.val.from.i64"):
         wty = (xa_air_v_op_type(nth(0, args), valtbl) if pairp(args) else None)
-        e1 = (errs if ((ndsts == 1) and al_truthy(xa_air_v_type_is_p(d0ty, "val"))) else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.val.from.i64 must produce 1 val dst"))
+        e1 = (errs if (al_num_eq(ndsts, 1) and al_truthy(xa_air_v_type_is_p(d0ty, "val"))) else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.val.from.i64 must produce 1 val dst"))
         if ((not (wty is None)) and al_truthy(xa_air_v_type_is_p(wty, "i64"))):
             return e1
         else:
             return xa_air_v_push_err(e1, fn_name, blk_name, src, "l.val.from.i64 arg0 must have type i64")
-    elif ((opstr == "l.hp.get") or (opstr == "l.hl.get") or (opstr == "l.fp.get")):
-        if ((ndsts == 1) and al_truthy(xa_air_v_type_is_p(d0ty, "i64"))):
+    elif (al_equal(opstr, "l.hp.get") or al_equal(opstr, "l.hl.get") or al_equal(opstr, "l.fp.get")):
+        if (al_num_eq(ndsts, 1) and al_truthy(xa_air_v_type_is_p(d0ty, "i64"))):
             return errs
         else:
             return xa_air_v_push_err(errs, fn_name, blk_name, src, (opstr + " must produce 1 i64 dst"))
-    elif ((opstr == "l.hp.set") or (opstr == "l.hl.set")):
+    elif (al_equal(opstr, "l.hp.set") or al_equal(opstr, "l.hl.set")):
         ity = (xa_air_v_op_type(nth(0, args), valtbl) if pairp(args) else None)
-        e1 = (errs if (ndsts == 0) else xa_air_v_push_err(errs, fn_name, blk_name, src, (opstr + " cannot have dsts")))
+        e1 = (errs if al_num_eq(ndsts, 0) else xa_air_v_push_err(errs, fn_name, blk_name, src, (opstr + " cannot have dsts")))
         if ((not (ity is None)) and al_truthy(xa_air_v_type_is_p(ity, "i64"))):
             return e1
         else:
             return xa_air_v_push_err(e1, fn_name, blk_name, src, (opstr + " arg0 must have type i64"))
-    elif (opstr == "l.sym.addr"):
+    elif al_equal(opstr, "l.sym.addr"):
         a0 = (nth(0, args) if pairp(args) else None)
-        e1 = (errs if ((ndsts == 1) and al_truthy(xa_air_v_type_is_p(d0ty, "i64"))) else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.sym.addr must produce 1 i64 dst"))
+        e1 = (errs if (al_num_eq(ndsts, 1) and al_truthy(xa_air_v_type_is_p(d0ty, "i64"))) else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.sym.addr must produce 1 i64 dst"))
         if al_eq(xa_air_v_op_tag(a0), sym("imm-sym")):
             return e1
         else:
             return xa_air_v_push_err(e1, fn_name, blk_name, src, "l.sym.addr arg0 must be (sym LABEL)")
-    elif (opstr == "l.alloca"):
+    elif al_equal(opstr, "l.alloca"):
         a0 = (nth(0, args) if pairp(args) else None)
-        e1 = (errs if ((ndsts == 1) and al_truthy(xa_air_v_type_is_p(d0ty, "ptr"))) else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.alloca must produce 1 ptr dst"))
+        e1 = (errs if (al_num_eq(ndsts, 1) and al_truthy(xa_air_v_type_is_p(d0ty, "ptr"))) else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.alloca must produce 1 ptr dst"))
         if al_eq(xa_air_v_op_tag(a0), sym("imm-i")):
             n = xa_air_v_op_arg1(a0)
             if (numberp(n) and (not f64p(n)) and (n >= 1) and (n <= 65536)):
@@ -4688,30 +4748,30 @@ def xa_air_v_check_inst_typing(inst, valtbl, blocks, fn_map, fn_name, blk_name, 
                 return xa_air_v_push_err(e1, fn_name, blk_name, src, ("l.alloca size must be in 1..65536, got " + str(n)))
         else:
             return xa_air_v_push_err(e1, fn_name, blk_name, src, "l.alloca arg0 must be (i N) in 1..65536")
-    elif (opstr == "l.icache.flush"):
+    elif al_equal(opstr, "l.icache.flush"):
         t0 = (xa_air_v_op_type(nth(0, args), valtbl) if pairp(args) else None)
         t1 = (xa_air_v_op_type(nth(1, args), valtbl) if (pairp(args) and pairp(tail(args))) else None)
-        e1 = (errs if (ndsts == 0) else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.icache.flush cannot have dsts"))
+        e1 = (errs if al_num_eq(ndsts, 0) else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.icache.flush cannot have dsts"))
         e2 = (e1 if ((not (t0 is None)) and al_truthy(xa_air_v_type_is_p(t0, "i64"))) else xa_air_v_push_err(e1, fn_name, blk_name, src, "l.icache.flush arg0 must have type i64"))
         if ((not (t1 is None)) and al_truthy(xa_air_v_type_is_p(t1, "i64"))):
             return e2
         else:
             return xa_air_v_push_err(e2, fn_name, blk_name, src, "l.icache.flush arg1 must have type i64")
-    elif (opstr == "l.sys"):
+    elif al_equal(opstr, "l.sys"):
         a0 = (nth(0, args) if pairp(args) else None)
-        e1 = (errs if ((ndsts == 1) and al_truthy(xa_air_v_type_is_p(d0ty, "i64"))) else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.sys must produce 1 i64 dst"))
+        e1 = (errs if (al_num_eq(ndsts, 1) and al_truthy(xa_air_v_type_is_p(d0ty, "i64"))) else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.sys must produce 1 i64 dst"))
         e2 = (xa_air_v_push_err(e1, fn_name, blk_name, src, "l.sys arg0 must be syscall symbol") if (not al_eq(xa_air_v_op_tag(a0), sym("imm-sym"))) else (xa_air_v_push_err(e1, fn_name, blk_name, src, ("Unknown syscall name in l.sys: " + str(xa_air_v_op_arg1(a0)))) if (not al_truthy(xa_air_v_known_sys_p(str(xa_air_v_op_arg1(a0))))) else e1))
         if pairp(args):
             return xa_air_v_check_all_args_i64_or_ptr(tail(args), valtbl, fn_name, blk_name, src, opstr, e2)
         else:
             return e2
-    elif (opstr == "l.memcpy"):
+    elif al_equal(opstr, "l.memcpy"):
         dst_op = (nth(0, args) if pairp(args) else None)
         src_op = (nth(1, args) if (pairp(args) and pairp(tail(args))) else None)
         dty = xa_air_v_op_type(dst_op, valtbl)
         sty = xa_air_v_op_type(src_op, valtbl)
         nty = (xa_air_v_op_type(nth(2, args), valtbl) if (pairp(args) and pairp(tail(tail(args)))) else None)
-        e1 = (errs if (ndsts == 0) else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.memcpy cannot have dsts"))
+        e1 = (errs if al_num_eq(ndsts, 0) else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.memcpy cannot have dsts"))
         e2 = (e1 if ((not (dty is None)) and al_truthy(xa_air_v_type_is_p(dty, "ptr"))) else xa_air_v_push_err(e1, fn_name, blk_name, src, "l.memcpy dst must be ptr"))
         e2b = (xa_air_v_push_err(e2, fn_name, blk_name, src, "l.memcpy dst cannot be immutable or constant") if al_truthy(xa_air_v_op_immutable_p(dst_op, valtbl, blocks)) else e2)
         e3 = (e2b if ((not (sty is None)) and al_truthy(xa_air_v_type_is_p(sty, "ptr"))) else xa_air_v_push_err(e2b, fn_name, blk_name, src, "l.memcpy src must be ptr"))
@@ -4719,12 +4779,12 @@ def xa_air_v_check_inst_typing(inst, valtbl, blocks, fn_map, fn_name, blk_name, 
             return e3
         else:
             return xa_air_v_push_err(e3, fn_name, blk_name, src, "l.memcpy size must be i64")
-    elif (opstr == "l.memset"):
+    elif al_equal(opstr, "l.memset"):
         dst_op = (nth(0, args) if pairp(args) else None)
         dty = xa_air_v_op_type(dst_op, valtbl)
         bty = (xa_air_v_op_type(nth(1, args), valtbl) if (pairp(args) and pairp(tail(args))) else None)
         nty = (xa_air_v_op_type(nth(2, args), valtbl) if (pairp(args) and pairp(tail(tail(args)))) else None)
-        e1 = (errs if (ndsts == 0) else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.memset cannot have dsts"))
+        e1 = (errs if al_num_eq(ndsts, 0) else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.memset cannot have dsts"))
         e2 = (e1 if ((not (dty is None)) and al_truthy(xa_air_v_type_is_p(dty, "ptr"))) else xa_air_v_push_err(e1, fn_name, blk_name, src, "l.memset dst must be ptr"))
         e2b = (xa_air_v_push_err(e2, fn_name, blk_name, src, "l.memset dst cannot be immutable or constant") if al_truthy(xa_air_v_op_immutable_p(dst_op, valtbl, blocks)) else e2)
         e3 = (e2b if ((not (bty is None)) and (al_truthy(xa_air_v_type_is_p(bty, "i64")) or al_truthy(xa_air_v_type_is_p(bty, "i8")))) else xa_air_v_push_err(e2b, fn_name, blk_name, src, "l.memset byte must be i64 or i8"))
@@ -4735,10 +4795,10 @@ def xa_air_v_check_inst_typing(inst, valtbl, blocks, fn_map, fn_name, blk_name, 
     elif al_truthy(xa_air_v_any_call_op_p(opstr)):
         mvc = xa_air_v_count_mv_dsts(dsts, 0, 0)
         e0 = xa_air_v_check_mv_counts(head(mvc), tail(mvc), (opstr + " result"), fn_name, blk_name, src, errs)
-        xargs = ((tail(tail(args)) if ((xa_air_v_callee_name(args) == "rt_b_funcall") and pairp(args) and pairp(tail(args))) else None) if (opstr == "call.rt") else (tail(args) if pairp(args) else None))
+        xargs = ((tail(tail(args)) if (al_equal(xa_air_v_callee_name(args), "rt_b_funcall") and pairp(args) and pairp(tail(args))) else None) if al_equal(opstr, "call.rt") else (tail(args) if pairp(args) else None))
         exqw = (0 if (xargs is None) else xa_air_v_extra_qwords_ops(xargs, valtbl, 0, 0, 0))
         e1 = xa_air_v_check_extra_args(exqw, opstr, fn_name, blk_name, src, e0)
-        if ((opstr == "call") or (opstr == "call.u")):
+        if (al_equal(opstr, "call") or al_equal(opstr, "call.u")):
             cname = xa_air_v_callee_name(args)
             callee = (None if (cname is None) else xa_sb_get_val(cname, fn_map))
             if (callee is None):
@@ -4826,8 +4886,8 @@ def xa_air_v_reg_check_blk_params(params, b, valtbl, seen_defs, fmask, fn_name, 
         e1 = (e0 if al_truthy(xa_air_type_valid_p(ty)) else xa_air_v_push_err(e0, fn_name, blk_name, None, xa_cat4("Invalid block param type on ", str(nm), ": ", format_sexp(ty))))
         e2 = xa_air_v_check_facts_list(facts, fn_name, blk_name, None, ("block param " + str(nm)), e1)
         ve = xa_air_v_val_entry(nm, valtbl)
-        e2u = (xa_air_v_push_err(e2, fn_name, blk_name, None, ("Entry block param " + (str(nm) + " cannot carry imported unique fact"))) if ((b == 0) and (al_truthy(xa_air_v_has_fact_p(facts, "unique")) or ((not (ve is None)) and al_truthy(xa_air_v_has_fact_p(nth(2, ve), "unique"))))) else e2)
-        e3 = (xa_air_v_push_err(e2u, fn_name, blk_name, None, ("Block param missing from valtbl: " + str(nm))) if (ve is None) else (e2u if (((not al_truthy(xa_air_type_valid_p(ty))) or (not al_truthy(xa_air_type_valid_p(nth(1, ve)))) or al_truthy(xa_air_type_eq_p(ty, nth(1, ve)))) and (nth(3, ve) == b) and ((nth(4, ve) < 0) or (str(nth(5, ve)) == "param"))) else xa_air_v_push_err(e2u, fn_name, blk_name, None, ("valtbl metadata mismatch for block param " + str(nm)))))
+        e2u = (xa_air_v_push_err(e2, fn_name, blk_name, None, ("Entry block param " + (str(nm) + " cannot carry imported unique fact"))) if (al_num_eq(b, 0) and (al_truthy(xa_air_v_has_fact_p(facts, "unique")) or ((not (ve is None)) and al_truthy(xa_air_v_has_fact_p(nth(2, ve), "unique"))))) else e2)
+        e3 = (xa_air_v_push_err(e2u, fn_name, blk_name, None, ("Block param missing from valtbl: " + str(nm))) if (ve is None) else (e2u if (((not al_truthy(xa_air_type_valid_p(ty))) or (not al_truthy(xa_air_type_valid_p(nth(1, ve)))) or al_truthy(xa_air_type_eq_p(ty, nth(1, ve)))) and al_num_eq(nth(3, ve), b) and ((nth(4, ve) < 0) or al_equal(str(nth(5, ve)), "param"))) else xa_air_v_push_err(e2u, fn_name, blk_name, None, ("valtbl metadata mismatch for block param " + str(nm)))))
         b2 = (2 if (al_truthy(xa_air_v_type_is_p(ty, "ptr")) or ((not (ve is None)) and al_truthy(xa_air_v_type_is_p(nth(1, ve), "ptr")))) else 0)
         b4 = (4 if (al_truthy(xa_air_v_has_fact_p(facts, "young")) or ((not (ve is None)) and al_truthy(xa_air_v_has_fact_p(nth(2, ve), "young")))) else 0)
         b16 = (16 if (al_truthy(xa_air_v_has_fact_p(facts, "unique")) or ((not (ve is None)) and al_truthy(xa_air_v_has_fact_p(nth(2, ve), "unique")))) else 0)
@@ -4846,7 +4906,7 @@ def xa_air_v_reg_check_dsts(dsts, b, i, valtbl, seen_defs, fmask, fn_name, blk_n
         ns = (xa_sb_put(nm, [ty, b, i], seen_defs) if (not al_truthy(xa_sb_has_p(nm, seen_defs))) else seen_defs)
         e1 = (e0 if al_truthy(xa_air_type_valid_p(ty)) else xa_air_v_push_err(e0, fn_name, blk_name, src, xa_cat4("Invalid dst type on ", str(nm), ": ", format_sexp(ty))))
         ve = xa_air_v_val_entry(nm, valtbl)
-        e2 = (xa_air_v_push_err(e1, fn_name, blk_name, src, ("Dst variable missing from valtbl: " + str(nm))) if (ve is None) else (e1 if (((not al_truthy(xa_air_type_valid_p(ty))) or (not al_truthy(xa_air_type_valid_p(nth(1, ve)))) or al_truthy(xa_air_type_eq_p(ty, nth(1, ve)))) and (nth(3, ve) == b) and (nth(4, ve) == i)) else xa_air_v_push_err(e1, fn_name, blk_name, src, ("valtbl metadata mismatch for dst " + str(nm)))))
+        e2 = (xa_air_v_push_err(e1, fn_name, blk_name, src, ("Dst variable missing from valtbl: " + str(nm))) if (ve is None) else (e1 if (((not al_truthy(xa_air_type_valid_p(ty))) or (not al_truthy(xa_air_type_valid_p(nth(1, ve)))) or al_truthy(xa_air_type_eq_p(ty, nth(1, ve)))) and al_num_eq(nth(3, ve), b) and al_num_eq(nth(4, ve), i)) else xa_air_v_push_err(e1, fn_name, blk_name, src, ("valtbl metadata mismatch for dst " + str(nm)))))
         b2 = (2 if (al_truthy(xa_air_v_type_is_p(ty, "ptr")) or ((not (ve is None)) and al_truthy(xa_air_v_type_is_p(nth(1, ve), "ptr")))) else 0)
         b4 = (4 if ((not (ve is None)) and al_truthy(xa_air_v_has_fact_p(nth(2, ve), "young"))) else 0)
         b16 = (16 if ((not (ve is None)) and al_truthy(xa_air_v_has_fact_p(nth(2, ve), "unique"))) else 0)
@@ -4892,31 +4952,31 @@ def xa_air_v_check_insts_struct(insts, i, n, b, seen_non_refine, blocks, blkidx,
         src = xa_air_inst_src(inst)
         info = xa_air_op_info(op)
         nargs = xa_list_len(args)
-        e1 = (xa_air_v_push_err(errs, fn_name, blk_name, src, ("Unknown instruction op " + opstr)) if (info is None) else (lambda catstr: (lambda min_a: (lambda max_a: (lambda ea: (lambda eb: eb)((ea if ((nargs >= min_a) and ((max_a is None) or (max_a < 0) or (nargs <= max_a))) else xa_air_v_push_err(ea, fn_name, blk_name, src, xa_cat5("Arg count mismatch for ", opstr, ": got ", str(nargs), xa_cat5(", expected [", str(min_a), "..", str(max_a), "]"))))))((errs if (catstr == "op") else xa_air_v_push_err(errs, fn_name, blk_name, src, xa_cat4("Expected op category \"op\" for ", opstr, ", got ", catstr)))))(nth(3, info)))(nth(2, info)))(str(nth(1, info))))
+        e1 = (xa_air_v_push_err(errs, fn_name, blk_name, src, ("Unknown instruction op " + opstr)) if (info is None) else (lambda catstr: (lambda min_a: (lambda max_a: (lambda ea: (lambda eb: eb)((ea if ((nargs >= min_a) and ((max_a is None) or (max_a < 0) or (nargs <= max_a))) else xa_air_v_push_err(ea, fn_name, blk_name, src, xa_cat5("Arg count mismatch for ", opstr, ": got ", str(nargs), xa_cat5(", expected [", str(min_a), "..", str(max_a), "]"))))))((errs if al_equal(catstr, "op") else xa_air_v_push_err(errs, fn_name, blk_name, src, xa_cat4("Expected op category \"op\" for ", opstr, ", got ", catstr)))))(nth(3, info)))(nth(2, info)))(str(nth(1, info))))
         flags = xa_air_v_op_flags(info)
-        is_refine = ((opstr == "h.refine") or (not ((flags & 4) == 0)))
+        is_refine = (al_equal(opstr, "h.refine") or al_bool((not al_num_eq((flags & 4), 0))))
         e2 = (xa_air_v_push_err(e1, fn_name, blk_name, src, ("Pinned op " + opstr + " must appear only in the leading prefix of block")) if (al_truthy(is_refine) and al_truthy(seen_non_refine)) else e1)
         next_non_refine = (seen_non_refine if al_truthy(is_refine) else True)
         dres = xa_air_v_reg_check_dsts(dsts, b, i, valtbl, seen_defs, fmask, fn_name, blk_name, src, e2)
         ns = nth(0, dres)
         e3 = nth(1, dres)
         fmask1 = nth(2, dres)
-        b1 = (1 if ((not ((flags & 96) == 0)) or (opstr == "h.arena.enter") or (opstr == "h.arena.exit")) else 0)
-        is_ptr_op = ((opstr == "l.alloc") or ((opstr == "l.alloc.fill") or ((opstr == "l.addr") or (opstr == "l.tag"))))
+        b1 = (1 if ((not al_num_eq((flags & 96), 0)) or al_equal(opstr, "h.arena.enter") or al_equal(opstr, "h.arena.exit")) else 0)
+        is_ptr_op = (al_equal(opstr, "l.alloc") or (al_equal(opstr, "l.alloc.fill") or (al_equal(opstr, "l.addr") or al_equal(opstr, "l.tag"))))
         b2 = (2 if al_truthy(is_ptr_op) else 0)
-        b4 = (4 if (al_truthy(is_ptr_op) or al_truthy(xa_air_v_wb_op_p(opstr)) or al_truthy(xa_air_v_has_fact_p(facts, "young")) or ((opstr == "h.refine") and al_truthy(xa_air_v_args_have_young_fact_p(args)))) else 0)
+        b4 = (4 if (al_truthy(is_ptr_op) or al_truthy(xa_air_v_wb_op_p(opstr)) or al_truthy(xa_air_v_has_fact_p(facts, "young")) or (al_equal(opstr, "h.refine") and al_truthy(xa_air_v_args_have_young_fact_p(args)))) else 0)
         b8 = (8 if al_truthy(xa_air_v_is_consuming_p(inst)) else 0)
         b16 = (16 if al_truthy(xa_air_v_has_fact_p(facts, "unique")) else 0)
         nmask = (fmask1 | ((b1 | b2) | ((b4 | b8) | b16)))
         e4 = xa_air_v_check_facts_list(facts, fn_name, blk_name, src, ("inst " + opstr), e3)
-        is_catch_ent = ((not ((flags & 128) == 0)) or (opstr == "h.catch.enter"))
+        is_catch_ent = (al_bool((not al_num_eq((flags & 128), 0))) or al_equal(opstr, "h.catch.enter"))
         e5 = xa_air_v_check_op_list(args, blocks, blkidx, valtbl, data_map, fn_name, blk_name, src, is_catch_ent, e4)
-        e6 = ((lambda ea: (xa_air_v_push_err(ea, fn_name, blk_name, src, ("Illegal unique fact on " + opstr)) if al_truthy(xa_air_v_has_fact_p(facts, "unique")) else ea))(xa_air_v_check_unique_const_dsts(dsts, valtbl, fn_name, blk_name, src, e5)) if ((opstr == "h.const") or (opstr == "h.refine") or (al_truthy(xa_air_v_has_imm_data_arg_p(args)) and ((opstr == "l.addr") or (opstr == "l.tag") or (opstr == "l.copy")))) else ((lambda ea: (xa_air_v_push_err(ea, fn_name, blk_name, src, ("Illegal unique fact on non-allocating op " + opstr)) if al_truthy(xa_air_v_has_fact_p(facts, "unique")) else ea))(xa_air_v_check_unique_nonalloc_dsts(dsts, opstr, valtbl, fn_name, blk_name, src, e5)) if (not al_truthy(xa_air_v_unique_alloc_inst_p(opstr, args, attrs))) else e5))
-        __th_1 = ((e6 if ((nargs == 1) and al_eq(xa_air_v_op_tag(head(args)), sym("blk-ref"))) else xa_air_v_push_err(e6, fn_name, blk_name, src, "h.catch.enter requires exactly 1 (blk HANDLER) argument")) if ((not ((flags & 128) == 0)) or (opstr == "h.catch.enter")) else e6)
+        e6 = ((lambda ea: (xa_air_v_push_err(ea, fn_name, blk_name, src, ("Illegal unique fact on " + opstr)) if al_truthy(xa_air_v_has_fact_p(facts, "unique")) else ea))(xa_air_v_check_unique_const_dsts(dsts, valtbl, fn_name, blk_name, src, e5)) if (al_equal(opstr, "h.const") or al_equal(opstr, "h.refine") or (al_truthy(xa_air_v_has_imm_data_arg_p(args)) and (al_equal(opstr, "l.addr") or al_equal(opstr, "l.tag") or al_equal(opstr, "l.copy")))) else ((lambda ea: (xa_air_v_push_err(ea, fn_name, blk_name, src, ("Illegal unique fact on non-allocating op " + opstr)) if al_truthy(xa_air_v_has_fact_p(facts, "unique")) else ea))(xa_air_v_check_unique_nonalloc_dsts(dsts, opstr, valtbl, fn_name, blk_name, src, e5)) if (not al_truthy(xa_air_v_unique_alloc_inst_p(opstr, args, attrs))) else e5))
+        __th_1 = ((e6 if (al_num_eq(nargs, 1) and al_eq(xa_air_v_op_tag(head(args)), sym("blk-ref"))) else xa_air_v_push_err(e6, fn_name, blk_name, src, "h.catch.enter requires exactly 1 (blk HANDLER) argument")) if ((not al_num_eq((flags & 128), 0)) or al_equal(opstr, "h.catch.enter")) else e6)
         __th_2 = xa_air_v_check_tc_op(opstr, args, dsts, valtbl, priv_p, fn_name, blk_name, src, __th_1)
         __th_3 = xa_air_v_check_const_offset(opstr, args, valtbl, blocks, fn_name, blk_name, src, __th_2)
         __th_4 = xa_air_v_check_atomic(opstr, flags, args, attrs, valtbl, blocks, fn_name, blk_name, src, __th_3)
-        __th_5 = xa_air_v_check_inst_typing(inst, valtbl, blocks, fn_map, fn_name, blk_name, __th_4)
+        __th_5 = xa_air_v_check_inst_typing(inst, valtbl, blocks, data_map, fn_map, priv_p, fn_name, blk_name, __th_4)
         return xa_air_v_check_insts_struct(insts, al_wrap((i + 1)), n, b, next_non_refine, blocks, blkidx, valtbl, data_map, fn_map, ns, nmask, fn_name, blk_name, priv_p, __th_5)
 
 # Verifies a block's terminator opcode, arity, operands, ret/catch-ret ABI limits, br/switch/trap, and tailcall sigs.
@@ -4930,9 +4990,9 @@ def xa_air_v_check_term_struct(term, blocks, blkidx, valtbl, data_map, fn_map, f
         src = xa_air_term_src(term)
         info = xa_air_op_info(op)
         nargs = xa_list_len(args)
-        e1 = (xa_air_v_push_err(errs, fn_name, blk_name, src, ("Unknown terminator op " + opstr)) if (info is None) else (lambda catstr: (lambda min_a: (lambda max_a: (lambda ea: (lambda eb: eb)((ea if ((nargs >= min_a) and ((max_a is None) or (max_a < 0) or (nargs <= max_a))) else xa_air_v_push_err(ea, fn_name, blk_name, src, xa_cat5("Terminator arg count mismatch for ", opstr, ": got ", str(nargs), xa_cat5(", expected [", str(min_a), "..", str(max_a), "]"))))))((errs if (catstr == "term") else xa_air_v_push_err(errs, fn_name, blk_name, src, xa_cat4("Expected term category \"term\" for ", opstr, ", got ", catstr)))))(nth(3, info)))(nth(2, info)))(str(nth(1, info))))
+        e1 = (xa_air_v_push_err(errs, fn_name, blk_name, src, ("Unknown terminator op " + opstr)) if (info is None) else (lambda catstr: (lambda min_a: (lambda max_a: (lambda ea: (lambda eb: eb)((ea if ((nargs >= min_a) and ((max_a is None) or (max_a < 0) or (nargs <= max_a))) else xa_air_v_push_err(ea, fn_name, blk_name, src, xa_cat5("Terminator arg count mismatch for ", opstr, ": got ", str(nargs), xa_cat5(", expected [", str(min_a), "..", str(max_a), "]"))))))((errs if al_equal(catstr, "term") else xa_air_v_push_err(errs, fn_name, blk_name, src, xa_cat4("Expected term category \"term\" for ", opstr, ", got ", catstr)))))(nth(3, info)))(nth(2, info)))(str(nth(1, info))))
         e2 = xa_air_v_check_op_list(args, blocks, blkidx, valtbl, data_map, fn_name, blk_name, src, None, e1)
-        e3 = ((lambda mvc: (lambda ea: xa_air_v_check_ret_types(args, fn_rets, xa_air_v_has_attr_p(xa_air_fn_attrs(xa_sb_get_val(fn_name, fn_map)), "var-results"), 0, fn_name, blk_name, src, valtbl, ea))(xa_air_v_check_mv_counts(head(mvc), tail(mvc), "ret", fn_name, blk_name, src, e2)))(xa_air_v_count_mv_ops(args, valtbl, 0, 0)) if (opstr == "ret") else ((lambda mvc: (lambda ea: (xa_air_v_push_err(ea, fn_name, blk_name, src, "h.catch-ret does not support FP/SIMD operands") if (tail(mvc) > 0) else ea))(xa_air_v_check_mv_counts(head(mvc), 0, "h.catch-ret", fn_name, blk_name, src, e2)))(xa_air_v_count_mv_ops(args, valtbl, 0, 0)) if (opstr == "h.catch-ret") else ((e2 if ((nargs == 1) and al_eq(xa_air_v_op_tag(head(args)), sym("blk-ref"))) else xa_air_v_push_err(e2, fn_name, blk_name, src, "jump requires single blk-ref argument")) if (opstr == "jump") else ((lambda ea: (ea if ((nargs == 3) and al_eq(xa_air_v_op_tag(nth(1, args)), sym("blk-ref")) and al_eq(xa_air_v_op_tag(nth(2, args)), sym("blk-ref"))) else xa_air_v_push_err(ea, fn_name, blk_name, src, "br requires two blk-ref targets")))(((lambda cty: (e2 if ((not (cty is None)) and al_truthy(xa_air_v_type_is_p(cty, "b1"))) else xa_air_v_push_err(e2, fn_name, blk_name, src, ("br condition must have type b1, got " + format_sexp(cty)))))(xa_air_v_op_type(head(args), valtbl)) if (nargs == 3) else e2)) if (opstr == "br") else (((lambda sty: (lambda ea: xa_air_v_check_switch_arms(tail(args), {}, fn_name, blk_name, src, ea))((e2 if ((not (sty is None)) and (al_truthy(xa_air_v_type_is_p(sty, "val")) or al_truthy(xa_air_v_raw_int_type_p(sty)))) else xa_air_v_push_err(e2, fn_name, blk_name, src, ("switch scrutinee must be val or raw integer, got " + format_sexp(sty))))))(xa_air_v_op_type(head(args), valtbl)) if pairp(args) else e2) if (opstr == "switch") else (xa_air_v_check_trap_term(args, fn_name, blk_name, src, e2) if (opstr == "trap") else ((lambda xargs: (lambda exqw: (lambda ea: ((lambda cname: (lambda callee: (ea if (callee is None) else (lambda eb: xa_air_v_check_type_lists_match(xa_air_fn_rets(callee), fn_rets, 0, cname, fn_name, blk_name, src, opstr, eb))(xa_air_v_check_call_sig_args(tail(args), xa_air_fn_params(callee), 0, cname, valtbl, fn_name, blk_name, src, opstr, ea))))((None if (cname is None) else xa_sb_get_val(cname, fn_map))))(xa_air_v_callee_name(args)) if ((opstr == "tailcall") or (opstr == "tailcall.u")) else ea))(xa_air_v_check_extra_args(exqw, opstr, fn_name, blk_name, src, e2)))((0 if (xargs is None) else xa_air_v_extra_qwords_ops(xargs, valtbl, 0, 0, 0))))(((tail(tail(args)) if ((xa_air_v_callee_name(args) == "rt_b_funcall") and pairp(args) and pairp(tail(args))) else None) if (opstr == "tailcall.rt") else (tail(args) if pairp(args) else None))) if al_truthy(xa_air_v_tailcall_op_p(opstr)) else e2)))))))
+        e3 = ((lambda mvc: (lambda ea: xa_air_v_check_ret_types(args, fn_rets, xa_air_v_has_attr_p(xa_air_fn_attrs(xa_sb_get_val(fn_name, fn_map)), "var-results"), 0, fn_name, blk_name, src, valtbl, ea))(xa_air_v_check_mv_counts(head(mvc), tail(mvc), "ret", fn_name, blk_name, src, e2)))(xa_air_v_count_mv_ops(args, valtbl, 0, 0)) if al_equal(opstr, "ret") else ((lambda mvc: (lambda ea: (xa_air_v_push_err(ea, fn_name, blk_name, src, "h.catch-ret does not support FP/SIMD operands") if (tail(mvc) > 0) else ea))(xa_air_v_check_mv_counts(head(mvc), 0, "h.catch-ret", fn_name, blk_name, src, e2)))(xa_air_v_count_mv_ops(args, valtbl, 0, 0)) if al_equal(opstr, "h.catch-ret") else ((e2 if (al_num_eq(nargs, 1) and al_eq(xa_air_v_op_tag(head(args)), sym("blk-ref"))) else xa_air_v_push_err(e2, fn_name, blk_name, src, "jump requires single blk-ref argument")) if al_equal(opstr, "jump") else ((lambda ea: (ea if (al_num_eq(nargs, 3) and al_eq(xa_air_v_op_tag(nth(1, args)), sym("blk-ref")) and al_eq(xa_air_v_op_tag(nth(2, args)), sym("blk-ref"))) else xa_air_v_push_err(ea, fn_name, blk_name, src, "br requires two blk-ref targets")))(((lambda cty: (e2 if ((not (cty is None)) and al_truthy(xa_air_v_type_is_p(cty, "b1"))) else xa_air_v_push_err(e2, fn_name, blk_name, src, ("br condition must have type b1, got " + format_sexp(cty)))))(xa_air_v_op_type(head(args), valtbl)) if al_num_eq(nargs, 3) else e2)) if al_equal(opstr, "br") else (((lambda sty: (lambda ea: xa_air_v_check_switch_arms(tail(args), {}, fn_name, blk_name, src, ea))((e2 if ((not (sty is None)) and (al_truthy(xa_air_v_type_is_p(sty, "val")) or al_truthy(xa_air_v_raw_int_type_p(sty)))) else xa_air_v_push_err(e2, fn_name, blk_name, src, ("switch scrutinee must be val or raw integer, got " + format_sexp(sty))))))(xa_air_v_op_type(head(args), valtbl)) if pairp(args) else e2) if al_equal(opstr, "switch") else (xa_air_v_check_trap_term(args, fn_name, blk_name, src, e2) if al_equal(opstr, "trap") else ((lambda xargs: (lambda exqw: (lambda ea: ((lambda cname: (lambda callee: (ea if (callee is None) else (lambda eb: xa_air_v_check_type_lists_match(xa_air_fn_rets(callee), fn_rets, 0, cname, fn_name, blk_name, src, opstr, eb))(xa_air_v_check_call_sig_args(tail(args), xa_air_fn_params(callee), 0, cname, valtbl, fn_name, blk_name, src, opstr, ea))))((None if (cname is None) else xa_sb_get_val(cname, fn_map))))(xa_air_v_callee_name(args)) if (al_equal(opstr, "tailcall") or al_equal(opstr, "tailcall.u")) else ea))(xa_air_v_check_extra_args(exqw, opstr, fn_name, blk_name, src, e2)))((0 if (xargs is None) else xa_air_v_extra_qwords_ops(xargs, valtbl, 0, 0, 0))))(((tail(tail(args)) if (al_equal(xa_air_v_callee_name(args), "rt_b_funcall") and pairp(args) and pairp(tail(args))) else None) if al_equal(opstr, "tailcall.rt") else (tail(args) if pairp(args) else None))) if al_truthy(xa_air_v_tailcall_op_p(opstr)) else e2)))))))
         return e3
 
 # Iterates over all basic blocks to verify blkidx consistency, block params, instructions, and terminators.
@@ -4944,7 +5004,7 @@ def xa_air_v_check_blks_struct(blocks, b, nb, blkidx, valtbl, data_map, fn_map, 
         bname = xa_air_blk_name(blk)
         insts = xa_air_blk_insts(blk)
         bid0 = xa_sb_get_val(bname, blkidx)
-        e1 = (xa_air_v_push_err(errs, fn_name, bname, None, "Block index mismatch in blkidx") if ((bid0 is None) or (not (bid0 == b))) else errs)
+        e1 = (xa_air_v_push_err(errs, fn_name, bname, None, "Block index mismatch in blkidx") if ((bid0 is None) or (not al_num_eq(bid0, b))) else errs)
         pres = xa_air_v_reg_check_blk_params(xa_air_blk_params(blk), b, valtbl, seen_defs, fmask, fn_name, bname, e1)
         ns1 = nth(0, pres)
         e2 = nth(1, pres)
@@ -5007,7 +5067,7 @@ def xa_air_v_catch_edges_insts(insts, i, n, blkidx, acc, targets_m):
         op = xa_air_inst_op(inst)
         opstr = str(op)
         flags = xa_air_v_op_flags(xa_air_op_info(op))
-        if ((not ((flags & 128) == 0)) or (opstr == "h.catch.enter")):
+        if ((not al_num_eq((flags & 128), 0)) or al_equal(opstr, "h.catch.enter")):
             hes = xa_air_v_inst_handler_edges_args(xa_air_inst_args(inst), blkidx, None)
             ntm = (xa_sb_put(head(head(hes)), True, targets_m) if pairp(hes) else targets_m)
             return xa_air_v_catch_edges_insts(insts, al_wrap((i + 1)), n, blkidx, xa_rev_prepend(hes, acc), ntm)
@@ -5106,7 +5166,7 @@ def xa_air_v_chk_up(f, target, idom, rpo_num):
 
 # Computes the nearest common dominator of two blocks using the Cooper-Harvey-Kennedy two-finger algorithm.
 def xa_air_v_chk_intersect(b1, b2, idom, rpo_num):
-    if (b1 == b2):
+    if al_num_eq(b1, b2):
         return b1
     else:
         f1 = xa_air_v_chk_up(b1, b2, idom, rpo_num)
@@ -5139,7 +5199,7 @@ def xa_air_v_chk_pass(rpo, preds_m, idom, rpo_num, changed):
         return cons(idom, changed)
     else:
         b = head(rpo)
-        if (b == 0):
+        if al_num_eq(b, 0):
             return xa_air_v_chk_pass(tail(rpo), preds_m, idom, rpo_num, changed)
         else:
             ps = xa_sb_get_val(b, preds_m)
@@ -5149,7 +5209,7 @@ def xa_air_v_chk_pass(rpo, preds_m, idom, rpo_num, changed):
             else:
                 new_id = xa_air_v_chk_merge_preds(tail(fp), head(fp), idom, rpo_num)
                 old_id = xa_sb_get_val(b, idom)
-                if ((old_id is None) or (not (old_id == new_id))):
+                if ((old_id is None) or (not al_num_eq(old_id, new_id))):
                     return xa_air_v_chk_pass(tail(rpo), preds_m, xa_sb_put(b, new_id, idom), rpo_num, True)
                 else:
                     return xa_air_v_chk_pass(tail(rpo), preds_m, idom, rpo_num, changed)
@@ -5164,15 +5224,15 @@ def xa_air_v_compute_idom_loop(rpo, preds_m, idom, rpo_num):
 
 # Tests whether block a dominates block b by walking idom links toward the entry block.
 def xa_air_v_dom_p(a, b, idom):
-    if (a == b):
+    if al_num_eq(a, b):
         return True
-    elif (b == 0):
+    elif al_num_eq(b, 0):
         return None
     else:
         p = xa_sb_get_val(b, idom)
         if (p is None):
             return None
-        elif (p == b):
+        elif al_num_eq(p, b):
             return None
         else:
             return xa_air_v_dom_p(a, p, idom)
@@ -5190,7 +5250,7 @@ def xa_air_v_check_var_dom(vars, b, idx, reachable_p, valtbl, idom, fn_name, blk
             def_blk = nth(3, ve)
             def_idx = nth(4, ve)
             def_op = str(nth(5, ve))
-            ok = (((def_idx < 0) or ((def_idx < idx) or (def_op == "param"))) if (def_blk == b) else (True if (reachable_p is None) else xa_air_v_dom_p(def_blk, b, idom)))
+            ok = ((al_bool((def_idx < 0)) or (al_bool((def_idx < idx)) or al_equal(def_op, "param"))) if al_num_eq(def_blk, b) else (True if (reachable_p is None) else xa_air_v_dom_p(def_blk, b, idom)))
             if al_truthy(ok):
                 return xa_air_v_check_var_dom(tail(vars), b, idx, reachable_p, valtbl, idom, fn_name, blk_name, src, errs)
             else:
@@ -5235,7 +5295,7 @@ def xa_air_v_check_unique_edge_params(arg_ops, bparams, idx, valtbl, blocks, use
         is_u = al_or(xa_air_v_has_fact_p(bfacts, "unique"), lambda: xa_air_v_has_fact_p(xa_air_v_val_facts(bname, valtbl), "unique"))
         if (is_u is None):
             return xa_air_v_check_unique_edge_params(tail(arg_ops), tail(bparams), al_wrap((idx + 1)), valtbl, blocks, uses_m, fn_name, blk_name, errs)
-        elif (al_eq(xa_air_v_op_tag(aop), sym("var")) and al_truthy((lambda anm: ((xa_air_v_val_const_origin_loop(anm, valtbl, blocks, {}, 0) is None) if al_truthy(xa_air_v_has_fact_p(xa_air_v_val_facts(anm, valtbl), "unique")) else None))(xa_air_v_op_arg1(aop)))):
+        elif (al_eq(xa_air_v_op_tag(aop), sym("var")) and al_truthy((lambda anm: (al_bool((xa_air_v_val_const_origin_loop(anm, valtbl, blocks, {}, 0) is None)) if al_truthy(xa_air_v_has_fact_p(xa_air_v_val_facts(anm, valtbl), "unique")) else None))(xa_air_v_op_arg1(aop)))):
             anm = xa_air_v_op_arg1(aop)
             aroot = xa_air_v_refine_root(anm, valtbl, blocks, {}, 0)
             uc = (lambda u: (0 if (u is None) else u))(xa_sb_get_val(aroot, uses_m))
@@ -5261,7 +5321,7 @@ def xa_air_v_check_unique_blks_uses(blocks, b, nb, in_edges_m, valtbl, uses_m, f
         bname = xa_air_blk_name(blk)
         bparams = xa_air_blk_params(blk)
         ies = xa_sb_get_val(b, in_edges_m)
-        e1 = (errs if ((b == 0) or (ies is None)) else xa_air_v_check_unique_edges_loop(ies, bparams, valtbl, blocks, uses_m, fn_name, bname, errs))
+        e1 = (errs if (al_num_eq(b, 0) or (ies is None)) else xa_air_v_check_unique_edges_loop(ies, bparams, valtbl, blocks, uses_m, fn_name, bname, errs))
         return xa_air_v_check_unique_blks_uses(blocks, al_wrap((b + 1)), nb, in_edges_m, valtbl, uses_m, fn_name, e1)
 
 # Convenience wrapper invoking xa-air-v-check-unique-blks-uses with an empty use-count map.
@@ -5298,7 +5358,7 @@ def xa_air_v_check_late_catch_vars(vars, ce_blk, ce_idx, valtbl, fn_name, blk_na
         else:
             def_blk = nth(3, ve)
             def_idx = nth(4, ve)
-            if ((def_blk == ce_blk) and (def_idx >= ce_idx)):
+            if (al_num_eq(def_blk, ce_blk) and (def_idx >= ce_idx)):
                 return xa_air_v_check_late_catch_vars(tail(vars), ce_blk, ce_idx, valtbl, fn_name, blk_name, src, xa_air_v_push_err(errs, fn_name, blk_name, src, ("Catch handler uses value " + (str(vn) + " defined after h.catch.enter"))))
             else:
                 return xa_air_v_check_late_catch_vars(tail(vars), ce_blk, ce_idx, valtbl, fn_name, blk_name, src, errs)
@@ -5349,7 +5409,7 @@ def xa_air_v_check_late_handler_wl(wl, visited, ce_blk, ce_idx, blocks, succs_m,
 
 # Initiates handler reachability checking (excluding re-entry to the catch block) for late variable uses.
 def xa_air_v_check_late_handler_reach(hid, ce_blk, ce_idx, blocks, succs_m, valtbl, fn_name, errs):
-    if (hid == ce_blk):
+    if al_num_eq(hid, ce_blk):
         return errs
     else:
         vis = xa_sb_put(hid, True, xa_sb_put(ce_blk, True, {}))
@@ -5365,21 +5425,21 @@ def xa_air_v_step_region_insts(insts, i, n, b, rstk, blocks, blkidx, succs_m, va
         opstr = str(op)
         flags = xa_air_v_op_flags(xa_air_op_info(op))
         src = xa_air_inst_src(inst)
-        if ((not ((flags & 128) == 0)) or (opstr == "h.catch.enter")):
+        if ((not al_num_eq((flags & 128), 0)) or al_equal(opstr, "h.catch.enter")):
             hes = xa_air_v_inst_handler_edges_args(xa_air_inst_args(inst), blkidx, None)
             hid = (head(head(hes)) if pairp(hes) else None)
             e1 = (errs if (hid is None) else (xa_air_v_check_late_handler_blk(xa_air_v_blk_at(blocks, hid), b, i, valtbl, fn_name, errs) if (succs_m is None) else xa_air_v_check_late_handler_reach(hid, b, i, blocks, succs_m, valtbl, fn_name, errs)))
             nht = (handler_targets if (hid is None) else cons([hid, rstk], handler_targets))
             nr = cons([sym("catch"), hid, b, i], rstk)
             return xa_air_v_step_region_insts(insts, al_wrap((i + 1)), n, b, nr, blocks, blkidx, succs_m, valtbl, fn_name, blk_name, e1, nht)
-        elif ((not ((flags & 256) == 0)) or (opstr == "h.catch.exit")):
+        elif ((not al_num_eq((flags & 256), 0)) or al_equal(opstr, "h.catch.exit")):
             if ((rstk is None) or (not (pairp(head(rstk)) and al_eq(head(head(rstk)), sym("catch"))))):
                 return xa_air_v_step_region_insts(insts, al_wrap((i + 1)), n, b, rstk, blocks, blkidx, succs_m, valtbl, fn_name, blk_name, xa_air_v_push_err(errs, fn_name, blk_name, src, "h.catch.exit without matching active catch frame (non-LIFO)"), handler_targets)
             else:
                 return xa_air_v_step_region_insts(insts, al_wrap((i + 1)), n, b, tail(rstk), blocks, blkidx, succs_m, valtbl, fn_name, blk_name, errs, handler_targets)
-        elif ((not ((flags & 32) == 0)) or (opstr == "h.arena.enter")):
+        elif ((not al_num_eq((flags & 32), 0)) or al_equal(opstr, "h.arena.enter")):
             return xa_air_v_step_region_insts(insts, al_wrap((i + 1)), n, b, cons(sym("arena"), rstk), blocks, blkidx, succs_m, valtbl, fn_name, blk_name, errs, handler_targets)
-        elif ((not ((flags & 64) == 0)) or (opstr == "h.arena.exit")):
+        elif ((not al_num_eq((flags & 64), 0)) or al_equal(opstr, "h.arena.exit")):
             if ((rstk is None) or (not al_eq(head(rstk), sym("arena")))):
                 return xa_air_v_step_region_insts(insts, al_wrap((i + 1)), n, b, rstk, blocks, blkidx, succs_m, valtbl, fn_name, blk_name, xa_air_v_push_err(errs, fn_name, blk_name, src, "h.arena.exit without matching active arena frame (non-LIFO)"), handler_targets)
             else:
@@ -5397,7 +5457,7 @@ def xa_air_v_prop_rstack_targets(targets, rstk, blocks, rstack_m, wl, in_wl, fn_
         if (rh is None):
             wp = xa_air_v_wl_push(tb, wl, in_wl)
             return xa_air_v_prop_rstack_targets(tail(targets), rstk, blocks, xa_sb_put(tb, rstk, rstack_m), head(wp), tail(wp), fn_name, src, errs)
-        elif (tail(rh) == rstk):
+        elif al_equal(tail(rh), rstk):
             return xa_air_v_prop_rstack_targets(tail(targets), rstk, blocks, rstack_m, wl, in_wl, fn_name, src, errs)
         else:
             tbname = xa_air_blk_name(xa_air_v_blk_at(blocks, tb))
@@ -5430,7 +5490,7 @@ def xa_air_v_region_depth_loop(wl, in_wl, blocks, blkidx, succs_m, valtbl, rstac
         e1 = nth(1, sres)
         htargets = nth(2, sres)
         term = xa_air_blk_term(blk)
-        e2 = (e1 if (term is None) else (lambda top, tsrc: ((e1 if (orstk is None) else xa_air_v_push_err(e1, fn_name, bname, tsrc, "ret with non-empty catch/arena region stack")) if (top == "ret") else ((e1 if (orstk is None) else xa_air_v_push_err(e1, fn_name, bname, tsrc, (top + " illegal inside catch/arena region"))) if al_truthy(xa_air_v_tailcall_op_p(top)) else e1)))(str(xa_air_term_op(term)), xa_air_term_src(term)))
+        e2 = (e1 if (term is None) else (lambda top, tsrc: ((e1 if (orstk is None) else xa_air_v_push_err(e1, fn_name, bname, tsrc, "ret with non-empty catch/arena region stack")) if al_equal(top, "ret") else ((e1 if (orstk is None) else xa_air_v_push_err(e1, fn_name, bname, tsrc, (top + " illegal inside catch/arena region"))) if al_truthy(xa_air_v_tailcall_op_p(top)) else e1)))(str(xa_air_term_op(term)), xa_air_term_src(term)))
         tedges = (None if (term is None) else xa_air_v_term_edges_loop(xa_air_term_args(term), blkidx, None))
         tsuccs = xa_air_v_edges_to_succs(tedges, None)
         pres1 = xa_air_v_prop_rstack_targets(tsuccs, orstk, blocks, rstack_m, rem_wl, rem_iwl, fn_name, (None if (term is None) else xa_air_term_src(term)), e2)
@@ -5486,30 +5546,30 @@ def xa_air_v_step_arena_insts(insts, i, n, rstk, avals, killed, ordered_vars, bl
         ad = xa_air_v_stack_arena_depth(rstk, 0)
         e1 = xa_air_v_check_killed_vars(xa_air_v_inst_vars(inst), killed, emit_p, fn_name, blk_name, src, errs)
         cf = xa_air_v_stack_catch_frame(rstk)
-        nh1 = ((lambda hid: (lambda h_ad: (lambda akeys: (lambda kres: cons([[[hid, None, True]], head(kres), tail(kres)], handler_outs))(xa_air_v_kill_arena_above(akeys, avals, killed, h_ad)))((None if ((avals is None) or (al_len(avals) == 0)) else map_keys(avals))))(xa_air_v_stack_arena_depth(rstk, 0)))(nth(1, cf)) if ((not (cf is None)) and (not (nth(1, cf) is None)) and al_truthy(xa_air_v_any_call_op_p(opstr))) else handler_outs)
-        if ((not ((flags & 128) == 0)) or (opstr == "h.catch.enter")):
+        nh1 = ((lambda hid: (lambda h_ad: (lambda akeys: (lambda kres: cons([[[hid, None, True]], head(kres), tail(kres)], handler_outs))(xa_air_v_kill_arena_above(akeys, avals, killed, h_ad)))((None if ((avals is None) or al_num_eq(al_len(avals), 0)) else map_keys(avals))))(xa_air_v_stack_arena_depth(rstk, 0)))(nth(1, cf)) if ((not (cf is None)) and (not (nth(1, cf) is None)) and al_truthy(xa_air_v_any_call_op_p(opstr))) else handler_outs)
+        if ((not al_num_eq((flags & 128), 0)) or al_equal(opstr, "h.catch.enter")):
             hedges = xa_air_v_inst_handler_edges_args(xa_air_inst_args(inst), blkidx, None)
-            akeys = (None if ((avals is None) or (al_len(avals) == 0)) else map_keys(avals))
+            akeys = (None if ((avals is None) or al_num_eq(al_len(avals), 0)) else map_keys(avals))
             res = xa_air_v_kill_arena_above(akeys, avals, killed, ad)
             hout = [hedges, head(res), tail(res)]
             dk = xa_air_v_add_arena_dsts(dsts, ad, avals, killed)
             hid = (head(head(hedges)) if pairp(hedges) else None)
             nr = cons([sym("catch"), hid, 0, 0], rstk)
             return xa_air_v_step_arena_insts(insts, al_wrap((i + 1)), n, nr, head(dk), tail(dk), ordered_vars, blkidx, emit_p, fn_name, blk_name, e1, cons(hout, nh1))
-        elif ((not ((flags & 256) == 0)) or (opstr == "h.catch.exit")):
+        elif ((not al_num_eq((flags & 256), 0)) or al_equal(opstr, "h.catch.exit")):
             nr = (tail(rstk) if (pairp(rstk) and pairp(head(rstk)) and al_eq(head(head(rstk)), sym("catch"))) else rstk)
             nad = xa_air_v_stack_arena_depth(nr, 0)
             dk = xa_air_v_add_arena_dsts(dsts, nad, avals, killed)
             return xa_air_v_step_arena_insts(insts, al_wrap((i + 1)), n, nr, head(dk), tail(dk), ordered_vars, blkidx, emit_p, fn_name, blk_name, e1, nh1)
-        elif ((not ((flags & 32) == 0)) or (opstr == "h.arena.enter")):
+        elif ((not al_num_eq((flags & 32), 0)) or al_equal(opstr, "h.arena.enter")):
             nr = cons(sym("arena"), rstk)
             nad = al_wrap((ad + 1))
             dk = xa_air_v_add_arena_dsts(dsts, nad, avals, killed)
             return xa_air_v_step_arena_insts(insts, al_wrap((i + 1)), n, nr, head(dk), tail(dk), ordered_vars, blkidx, emit_p, fn_name, blk_name, e1, nh1)
-        elif ((not ((flags & 64) == 0)) or (opstr == "h.arena.exit")):
+        elif ((not al_num_eq((flags & 64), 0)) or al_equal(opstr, "h.arena.exit")):
             nr = (tail(rstk) if (pairp(rstk) and al_eq(head(rstk), sym("arena"))) else rstk)
             nad = xa_air_v_stack_arena_depth(nr, 0)
-            akeys = (None if ((avals is None) or (al_len(avals) == 0)) else map_keys(avals))
+            akeys = (None if ((avals is None) or al_num_eq(al_len(avals), 0)) else map_keys(avals))
             kres = xa_air_v_kill_arena_above(akeys, avals, killed, nad)
             dk = xa_air_v_add_arena_dsts(dsts, nad, head(kres), tail(kres))
             return xa_air_v_step_arena_insts(insts, al_wrap((i + 1)), n, nr, head(dk), tail(dk), ordered_vars, blkidx, emit_p, fn_name, blk_name, e1, nh1)
@@ -5547,7 +5607,7 @@ def xa_air_v_arena_vals_eq_loop(keys, m1, m2):
             return xa_air_v_arena_vals_eq_loop(tail(keys), m1, m2)
         elif ((v1 is None) or (v2 is None)):
             return None
-        elif (v1 == v2):
+        elif al_num_eq(v1, v2):
             return xa_air_v_arena_vals_eq_loop(tail(keys), m1, m2)
         else:
             return None
@@ -5556,9 +5616,9 @@ def xa_air_v_arena_vals_eq_loop(keys, m1, m2):
 def xa_air_v_arena_vals_eq_p(m1, m2, ordered_vars):
     n1 = (0 if (m1 is None) else al_len(m1))
     n2 = (0 if (m2 is None) else al_len(m2))
-    if (not (n1 == n2)):
+    if (not al_num_eq(n1, n2)):
         return None
-    elif (n1 == 0):
+    elif al_num_eq(n1, 0):
         return True
     else:
         return xa_air_v_arena_vals_eq_loop(map_keys(m1), m1, m2)
@@ -5600,10 +5660,10 @@ def xa_air_v_prop_arena_edges(edges, aout, kout, blocks, rstack_m, ain_m, kin_m,
         edge_k = tail(ep)
         old_ah = xa_sb_get(tb, ain_m)
         old_kh = xa_sb_get(tb, kin_m)
-        seen_p = (not (old_ah is None))
-        new_a = (edge_a if (seen_p is None) else (edge_a if ((tail(old_ah) is None) or (al_len(tail(old_ah)) == 0)) else (tail(old_ah) if ((edge_a is None) or (al_len(edge_a) == 0)) else xa_air_v_merge_arena_vals_loop(map_keys(edge_a), tail(old_ah), edge_a, tail(old_ah)))))
+        seen_p = al_bool((not (old_ah is None)))
+        new_a = (edge_a if (seen_p is None) else (edge_a if ((tail(old_ah) is None) or al_num_eq(al_len(tail(old_ah)), 0)) else (tail(old_ah) if ((edge_a is None) or al_num_eq(al_len(edge_a), 0)) else xa_air_v_merge_arena_vals_loop(map_keys(edge_a), tail(old_ah), edge_a, tail(old_ah)))))
         new_k = (edge_k if (seen_p is None) else xa_air_v_set_union(tail(old_kh), edge_k, ordered_vars))
-        changed = ((seen_p is None) or ((not al_truthy(xa_air_v_arena_vals_eq_p(tail(old_ah), new_a, ordered_vars))) or (not al_truthy(xa_air_v_set_eq_p(tail(old_kh), new_k, ordered_vars)))))
+        changed = (al_bool((seen_p is None)) or (al_bool((not al_truthy(xa_air_v_arena_vals_eq_p(tail(old_ah), new_a, ordered_vars)))) or al_bool((not al_truthy(xa_air_v_set_eq_p(tail(old_kh), new_k, ordered_vars))))))
         wp = (xa_air_v_wl_push(tb, wl, in_wl) if al_truthy(changed) else cons(wl, in_wl))
         return xa_air_v_prop_arena_edges(tail(edges), aout, kout, blocks, rstack_m, xa_sb_put(tb, new_a, ain_m), xa_sb_put(tb, new_k, kin_m), head(wp), tail(wp), ordered_vars)
 
@@ -5640,7 +5700,7 @@ def xa_air_v_arena_df_loop(wl, in_wl, blocks, blkidx, rstack_m, ain_m, kin_m, or
             houts0 = nth(4, sres)
             term = xa_air_blk_term(blk)
             cf = xa_air_v_stack_catch_frame(orstk)
-            houts = ((lambda hid: (lambda h_ad: (lambda akeys: (lambda kres: cons([[[hid, None, True]], head(kres), tail(kres)], houts0))(xa_air_v_kill_arena_above(akeys, aout, kout, h_ad)))((None if ((aout is None) or (al_len(aout) == 0)) else map_keys(aout))))(xa_air_v_stack_arena_depth(orstk, 0)))(nth(1, cf)) if ((not (term is None)) and (not (cf is None)) and (not (nth(1, cf) is None)) and (str(xa_air_term_op(term)) == "h.catch-ret")) else houts0)
+            houts = ((lambda hid: (lambda h_ad: (lambda akeys: (lambda kres: cons([[[hid, None, True]], head(kres), tail(kres)], houts0))(xa_air_v_kill_arena_above(akeys, aout, kout, h_ad)))((None if ((aout is None) or al_num_eq(al_len(aout), 0)) else map_keys(aout))))(xa_air_v_stack_arena_depth(orstk, 0)))(nth(1, cf)) if ((not (term is None)) and (not (cf is None)) and (not (nth(1, cf) is None)) and al_equal(str(xa_air_term_op(term)), "h.catch-ret")) else houts0)
             tedges = (None if (term is None) else xa_air_v_term_edges_loop(xa_air_term_args(term), blkidx, None))
             p1 = xa_air_v_prop_arena_edges(tedges, aout, kout, blocks, rstack_m, ain_m, kin_m, rem_wl, rem_iwl, ordered_vars)
             p2 = xa_air_v_prop_arena_handlers(houts, blocks, rstack_m, head(p1), nth(1, p1), nth(2, p1), nth(3, p1), ordered_vars)
@@ -5679,7 +5739,7 @@ def xa_air_v_check_unreach_regions(blocks, b, nb, rstack_m, blkidx, succs_m, val
         orstk = head(sres)
         e1 = nth(1, sres)
         term = xa_air_blk_term(blk)
-        e2 = (e1 if (term is None) else (lambda top, tsrc: (xa_air_v_push_err(e1, fn_name, bname, tsrc, "ret with non-empty catch/arena region stack") if ((top == "ret") and (not (orstk is None))) else (xa_air_v_push_err(e1, fn_name, bname, tsrc, (top + " illegal inside catch/arena region")) if (al_truthy(xa_air_v_tailcall_op_p(top)) and (not (orstk is None))) else e1)))(str(xa_air_term_op(term)), xa_air_term_src(term)))
+        e2 = (e1 if (term is None) else (lambda top, tsrc: (xa_air_v_push_err(e1, fn_name, bname, tsrc, "ret with non-empty catch/arena region stack") if (al_equal(top, "ret") and (not (orstk is None))) else (xa_air_v_push_err(e1, fn_name, bname, tsrc, (top + " illegal inside catch/arena region")) if (al_truthy(xa_air_v_tailcall_op_p(top)) and (not (orstk is None))) else e1)))(str(xa_air_term_op(term)), xa_air_term_src(term)))
         return xa_air_v_check_unreach_regions(blocks, al_wrap((b + 1)), nb, rstack_m, blkidx, succs_m, valtbl, fn_name, e2)
 
 # Orchestrates LIFO catch/arena stack verification and (when arena ops exist) arena lifetime kill checking.
@@ -5728,7 +5788,7 @@ def xa_air_v_inst_defines_heap_ptr_p(inst, hptrs):
     opstr = str(xa_air_inst_op(inst))
     if (dsts is None):
         return None
-    elif ((opstr == "l.addr") or (opstr == "l.alloc") or (opstr == "l.alloc.fill")):
+    elif (al_equal(opstr, "l.addr") or al_equal(opstr, "l.alloc") or al_equal(opstr, "l.alloc.fill")):
         return True
     elif al_truthy(xa_air_v_type_is_p(xa_air_v_dst_type(head(dsts)), "ptr")):
         return xa_air_v_args_any_in_map_p(xa_air_inst_args(inst), hptrs)
@@ -5795,23 +5855,23 @@ def xa_air_v_compute_heap_ptrs(blocks, edges_m):
 
 # Lists low-level store/atomic opcodes that bypass the GC write barrier and require a young base for val stores.
 def xa_air_v_wb_op_p(opstr):
-    return ((opstr == "l.store") or ((opstr == "l.storex") or ((opstr == "l.store.rel") or ((opstr == "l.store.sc") or ((opstr == "l.cas") or ((opstr == "l.xchg") or (opstr == "v.store")))))))
+    return (al_equal(opstr, "l.store") or (al_equal(opstr, "l.storex") or (al_equal(opstr, "l.store.rel") or (al_equal(opstr, "l.store.sc") or (al_equal(opstr, "l.cas") or (al_equal(opstr, "l.xchg") or al_equal(opstr, "v.store")))))))
 
 # Extracts the stored value operand(s) from a barrier-less store, l.xchg, or l.cas instruction.
 def xa_air_v_wb_val_ops(opstr, args):
     has_ty = (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")))
     rem = (tail(args) if al_truthy(has_ty) else args)
-    if ((opstr == "l.store") or (opstr == "l.store.rel") or (opstr == "l.store.sc") or (opstr == "l.xchg")):
+    if (al_equal(opstr, "l.store") or al_equal(opstr, "l.store.rel") or al_equal(opstr, "l.store.sc") or al_equal(opstr, "l.xchg")):
         if (pairp(rem) and pairp(tail(tail(rem)))):
             return [nth(2, rem)]
         else:
             return None
-    elif (opstr == "l.cas"):
+    elif al_equal(opstr, "l.cas"):
         if (pairp(rem) and pairp(tail(tail(tail(rem))))):
             return [nth(2, rem), nth(3, rem)]
         else:
             return None
-    elif ((opstr == "l.storex") or (opstr == "v.store")):
+    elif (al_equal(opstr, "l.storex") or al_equal(opstr, "v.store")):
         if pairp(rem):
             return [head(reverse(rem))]
         else:
@@ -5861,7 +5921,7 @@ def xa_air_v_args_have_young_fact_p(args):
         return None
     else:
         a = head(args)
-        if (al_eq(xa_air_v_op_tag(a), sym("imm-fact")) and (str(xa_air_v_op_arg1(a)) == "young")):
+        if (al_eq(xa_air_v_op_tag(a), sym("imm-fact")) and al_equal(str(xa_air_v_op_arg1(a)), "young")):
             return True
         else:
             return xa_air_v_args_have_young_fact_p(tail(args))
@@ -5873,7 +5933,7 @@ def xa_air_v_check_young_dsts(dsts, opstr, args, valtbl, inst_facts, yset, emit_
     else:
         dname = xa_air_v_dst_name(head(dsts))
         vfacts = xa_air_v_val_facts(dname, valtbl)
-        has_y = al_or(xa_air_v_has_fact_p(vfacts, "young"), lambda: al_or(xa_air_v_has_fact_p(inst_facts, "young"), lambda: (xa_air_v_args_have_young_fact_p(args) if (opstr == "h.refine") else None)))
+        has_y = al_or(xa_air_v_has_fact_p(vfacts, "young"), lambda: al_or(xa_air_v_has_fact_p(inst_facts, "young"), lambda: (xa_air_v_args_have_young_fact_p(args) if al_equal(opstr, "h.refine") else None)))
         if (al_truthy(has_y) and (not al_truthy(xa_sb_has_p(dname, yset)))):
             return xa_air_v_check_young_dsts(tail(dsts), opstr, args, valtbl, inst_facts, yset, emit_p, fn_name, blk_name, src, xa_air_v_push_err(errs, fn_name, blk_name, src, ("Value " + (str(dname) + " carries young fact but is not provably young"))))
         else:
@@ -5893,9 +5953,9 @@ def xa_air_v_step_young_insts(insts, i, n, yset, valtbl, hptrs, fn_map, priv_p, 
         src = xa_air_inst_src(inst)
         flags = xa_air_v_op_flags(xa_air_op_info(op))
         e1 = (errs if al_truthy(priv_p) else xa_air_v_check_wb_inst(inst, valtbl, hptrs, yset, emit_p, fn_name, blk_name, errs))
-        kills_y = al_or(xa_air_v_is_safepoint_p(inst, fn_map, priv_p), lambda: ((not ((flags & 32) == 0)) or ((not ((flags & 64) == 0)) or ((opstr == "h.arena.enter") or (opstr == "h.arena.exit")))))
+        kills_y = al_or(xa_air_v_is_safepoint_p(inst, fn_map, priv_p), lambda: (al_bool((not al_num_eq((flags & 32), 0))) or (al_bool((not al_num_eq((flags & 64), 0))) or (al_equal(opstr, "h.arena.enter") or al_equal(opstr, "h.arena.exit")))))
         y1 = ({} if al_truthy(kills_y) else yset)
-        y2 = (((lambda sz: (xa_sb_put(xa_air_v_dst_name(head(dsts)), True, y1) if ((sz > 0) and (sz <= xa_air_young_max()) and ((sz % 8) == 0)) else y1))(xa_air_v_op_arg1(head(args))) if (pairp(dsts) and pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-i"))) else y1) if ((opstr == "l.alloc") or (opstr == "l.alloc.fill")) else ((xa_sb_put(xa_air_v_dst_name(head(dsts)), True, y1) if (pairp(dsts) and pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("var")) and al_truthy(xa_sb_has_p(xa_air_v_op_arg1(head(args)), y1))) else y1) if (opstr == "l.tag") else xa_air_v_set_del_dsts(dsts, y1)))
+        y2 = (((lambda sz: (xa_sb_put(xa_air_v_dst_name(head(dsts)), True, y1) if ((sz > 0) and (sz <= xa_air_young_max()) and al_num_eq((sz % 8), 0)) else y1))(xa_air_v_op_arg1(head(args))) if (pairp(dsts) and pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-i"))) else y1) if (al_equal(opstr, "l.alloc") or al_equal(opstr, "l.alloc.fill")) else ((xa_sb_put(xa_air_v_dst_name(head(dsts)), True, y1) if (pairp(dsts) and pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("var")) and al_truthy(xa_sb_has_p(xa_air_v_op_arg1(head(args)), y1))) else y1) if al_equal(opstr, "l.tag") else xa_air_v_set_del_dsts(dsts, y1)))
         e2 = xa_air_v_check_young_dsts(dsts, opstr, args, valtbl, ifacts, y2, emit_p, fn_name, blk_name, src, e1)
         return xa_air_v_step_young_insts(insts, al_wrap((i + 1)), n, y2, valtbl, hptrs, fn_map, priv_p, emit_p, fn_name, blk_name, e2)
 
@@ -5958,10 +6018,10 @@ def xa_air_v_young_df_loop(wl, in_wl, blocks, succs_m, in_edges_m, yin_m, yout_m
         rem_iwl = xa_air_v_set_del(b, in_wl)
         blk = xa_air_v_blk_at(blocks, b)
         bparams = xa_air_blk_params(blk)
-        new_yin = ({} if (b == 0) else (lambda ies: xa_air_v_young_meet_in(ies, bparams, yout_m, ordered_vars, None, None))(xa_sb_get_val(b, in_edges_m)))
+        new_yin = ({} if al_num_eq(b, 0) else (lambda ies: xa_air_v_young_meet_in(ies, bparams, yout_m, ordered_vars, None, None))(xa_sb_get_val(b, in_edges_m)))
         old_yin_h = xa_sb_get(b, yin_m)
         old_yout_h = xa_sb_get(b, yout_m)
-        need_run = ((old_yout_h is None) or ((old_yin_h is None) or (not al_truthy(xa_air_v_set_eq_p(tail(old_yin_h), new_yin, ordered_vars)))))
+        need_run = (al_bool((old_yout_h is None)) or (al_bool((old_yin_h is None)) or al_bool((not al_truthy(xa_air_v_set_eq_p(tail(old_yin_h), new_yin, ordered_vars))))))
         if (need_run is None):
             return xa_air_v_young_df_loop(rem_wl, rem_iwl, blocks, succs_m, in_edges_m, yin_m, yout_m, valtbl, hptrs, fn_map, priv_p, ordered_vars)
         else:
@@ -6077,17 +6137,17 @@ def xa_air_v_step_p1_insts(insts, i, n, rstk, defd, poisoned, fn_map, priv_p, or
         e1 = xa_air_v_check_p1_vars(ivars, poisoned, emit_p, fn_name, blk_name, src, errs)
         sp_p = xa_air_v_is_safepoint_p(inst, fn_map, priv_p)
         is_call = xa_air_v_any_call_op_p(opstr)
-        callee_known = ((lambda cn: (xa_sb_has_p(cn, fn_map) if (not (cn is None)) else None))(xa_air_v_callee_name(args)) if ((opstr == "call") or (opstr == "call.u")) else None)
+        callee_known = ((lambda cn: (xa_sb_has_p(cn, fn_map) if (not (cn is None)) else None))(xa_air_v_callee_name(args)) if (al_equal(opstr, "call") or al_equal(opstr, "call.u")) else None)
         e2 = (xa_air_v_check_p1_call_ptrs(ivars, defd, emit_p, opstr, fn_name, blk_name, src, e1) if (al_truthy(sp_p) and al_truthy(is_call) and (callee_known is None)) else e1)
-        p1 = ((poisoned if ((defd is None) or (al_len(defd) == 0)) else xa_air_v_poison_all(map_keys(defd), defd, poisoned)) if al_truthy(sp_p) else poisoned)
+        p1 = ((poisoned if ((defd is None) or al_num_eq(al_len(defd), 0)) else xa_air_v_poison_all(map_keys(defd), defd, poisoned)) if al_truthy(sp_p) else poisoned)
         p2 = xa_air_v_set_del_dsts(dsts, p1)
         defd_base = ({} if al_truthy(sp_p) else defd)
         d1 = xa_air_v_add_ptr_dsts(dsts, defd_base)
         p3 = (xa_air_v_poison_ptr_dsts(dsts, p2) if al_truthy(xa_air_v_args_any_in_map_p(args, poisoned)) else p2)
         cf = xa_air_v_stack_catch_frame(rstk)
-        is_ce = ((not ((flags & 128) == 0)) or (opstr == "h.catch.enter"))
+        is_ce = (al_bool((not al_num_eq((flags & 128), 0))) or al_equal(opstr, "h.catch.enter"))
         need_hs = (is_ce if al_truthy(is_ce) else ((is_call if (not (nth(1, cf) is None)) else None) if (not (cf is None)) else None))
-        p3_catch = ((p3 if ((d1 is None) or (al_len(d1) == 0)) else xa_air_v_poison_all(map_keys(d1), d1, p3)) if al_truthy(need_hs) else p3)
+        p3_catch = ((p3 if ((d1 is None) or al_num_eq(al_len(d1), 0)) else xa_air_v_poison_all(map_keys(d1), d1, p3)) if al_truthy(need_hs) else p3)
         hs1 = ((lambda hid: cons([[[hid, None, True]], d1, p3_catch], handler_states))(nth(1, cf)) if ((not (cf is None)) and (not (nth(1, cf) is None)) and al_truthy(is_call)) else handler_states)
         if al_truthy(is_ce):
             hes = xa_air_v_inst_handler_edges_args(args, blkidx, None)
@@ -6095,12 +6155,12 @@ def xa_air_v_step_p1_insts(insts, i, n, rstk, defd, poisoned, fn_map, priv_p, or
             hs2 = cons([hes, d1, p3_catch], hs1)
             nr = cons([sym("catch"), hid, 0, 0], rstk)
             return xa_air_v_step_p1_insts(insts, al_wrap((i + 1)), n, nr, d1, p3, fn_map, priv_p, ordered_vars, blkidx, emit_p, fn_name, blk_name, e2, hs2)
-        elif ((not ((flags & 256) == 0)) or (opstr == "h.catch.exit")):
+        elif ((not al_num_eq((flags & 256), 0)) or al_equal(opstr, "h.catch.exit")):
             nr = (tail(rstk) if (pairp(rstk) and pairp(head(rstk)) and al_eq(head(head(rstk)), sym("catch"))) else rstk)
             return xa_air_v_step_p1_insts(insts, al_wrap((i + 1)), n, nr, d1, p3, fn_map, priv_p, ordered_vars, blkidx, emit_p, fn_name, blk_name, e2, hs1)
-        elif ((not ((flags & 32) == 0)) or (opstr == "h.arena.enter")):
+        elif ((not al_num_eq((flags & 32), 0)) or al_equal(opstr, "h.arena.enter")):
             return xa_air_v_step_p1_insts(insts, al_wrap((i + 1)), n, cons(sym("arena"), rstk), d1, p3, fn_map, priv_p, ordered_vars, blkidx, emit_p, fn_name, blk_name, e2, hs1)
-        elif ((not ((flags & 64) == 0)) or (opstr == "h.arena.exit")):
+        elif ((not al_num_eq((flags & 64), 0)) or al_equal(opstr, "h.arena.exit")):
             nr = (tail(rstk) if (pairp(rstk) and al_eq(head(rstk), sym("arena"))) else rstk)
             return xa_air_v_step_p1_insts(insts, al_wrap((i + 1)), n, nr, d1, p3, fn_map, priv_p, ordered_vars, blkidx, emit_p, fn_name, blk_name, e2, hs1)
         else:
@@ -6138,10 +6198,10 @@ def xa_air_v_p1_prop_edges(edges, dout, pout, blocks, din_m, pin_m, wl, in_wl, o
         edge_p = tail(ep)
         old_dh = xa_sb_get(tb, din_m)
         old_ph = xa_sb_get(tb, pin_m)
-        seen_p = (not (old_dh is None))
+        seen_p = al_bool((not (old_dh is None)))
         new_d = (edge_d if (seen_p is None) else xa_air_v_set_union(tail(old_dh), edge_d, ordered_vars))
         new_p = (edge_p if (seen_p is None) else xa_air_v_set_union(tail(old_ph), edge_p, ordered_vars))
-        changed = ((seen_p is None) or ((not al_truthy(xa_air_v_set_eq_p(tail(old_dh), new_d, ordered_vars))) or (not al_truthy(xa_air_v_set_eq_p(tail(old_ph), new_p, ordered_vars)))))
+        changed = (al_bool((seen_p is None)) or (al_bool((not al_truthy(xa_air_v_set_eq_p(tail(old_dh), new_d, ordered_vars)))) or al_bool((not al_truthy(xa_air_v_set_eq_p(tail(old_ph), new_p, ordered_vars))))))
         wp = (xa_air_v_wl_push(tb, wl, in_wl) if al_truthy(changed) else cons(wl, in_wl))
         return xa_air_v_p1_prop_edges(tail(edges), dout, pout, blocks, xa_sb_put(tb, new_d, din_m), xa_sb_put(tb, new_p, pin_m), head(wp), tail(wp), ordered_vars)
 
@@ -6177,7 +6237,7 @@ def xa_air_v_p1_df_loop(wl, in_wl, blocks, blkidx, rstack_m, din_m, pin_m, fn_ma
         hstates0 = nth(4, sres)
         term = xa_air_blk_term(blk)
         cf = xa_air_v_stack_catch_frame(orstk)
-        hstates = ((lambda dkeys: cons([[[nth(1, cf), None, True]], dout, xa_air_v_poison_all(dkeys, dout, pout)], hstates0))((None if ((dout is None) or (al_len(dout) == 0)) else map_keys(dout))) if ((not (term is None)) and (not (cf is None)) and (not (nth(1, cf) is None)) and (str(xa_air_term_op(term)) == "h.catch-ret")) else hstates0)
+        hstates = ((lambda dkeys: cons([[[nth(1, cf), None, True]], dout, xa_air_v_poison_all(dkeys, dout, pout)], hstates0))((None if ((dout is None) or al_num_eq(al_len(dout), 0)) else map_keys(dout))) if ((not (term is None)) and (not (cf is None)) and (not (nth(1, cf) is None)) and al_equal(str(xa_air_term_op(term)), "h.catch-ret")) else hstates0)
         tedges = (None if (term is None) else xa_air_v_term_edges_loop(xa_air_term_args(term), blkidx, None))
         r1 = xa_air_v_p1_prop_edges(tedges, dout, pout, blocks, din_m, pin_m, rem_wl, rem_iwl, ordered_vars)
         r2 = xa_air_v_p1_prop_handlers(hstates, blkidx, blocks, head(r1), nth(1, r1), nth(2, r1), nth(3, r1), ordered_vars)
@@ -6188,7 +6248,7 @@ def xa_air_v_tailcall_safepoint_p(term, fn_map, priv_p):
     opstr = str(xa_air_term_op(term))
     args = xa_air_term_args(term)
     attrs = xa_air_term_attrs(term)
-    if ((opstr == "tailcall") or (opstr == "tailcall.u")):
+    if (al_equal(opstr, "tailcall") or al_equal(opstr, "tailcall.u")):
         cname = xa_air_v_callee_name(args)
         if (cname is None):
             return True
@@ -6201,13 +6261,13 @@ def xa_air_v_tailcall_safepoint_p(term, fn_map, priv_p):
                 if (ceff is None):
                     return None
                 else:
-                    return (not ((ceff & 28) == 0))
-    elif (opstr == "tailcall.clo"):
+                    return al_bool((not al_num_eq((ceff & 28), 0)))
+    elif al_equal(opstr, "tailcall.clo"):
         return True
-    elif (opstr == "tailcall.rt"):
+    elif al_equal(opstr, "tailcall.rt"):
         ng = xa_air_v_get_attr(attrs, "nogc")
         aeres = xa_air_v_attr_eff_mask(attrs, 0, None)
-        if (al_truthy(priv_p) and (not (ng is None)) and (not (tail(ng) is None)) and ((tail(aeres) & 28) == 0)):
+        if (al_truthy(priv_p) and (not (ng is None)) and (not (tail(ng) is None)) and al_num_eq((tail(aeres) & 28), 0)):
             return None
         else:
             return True
@@ -6238,28 +6298,85 @@ def xa_air_v_p1_emit_blks(blocks, b, nb, rpo_num, rstack_m, din_m, pin_m, blkidx
             tvars = xa_air_v_term_vars(term)
             e2 = xa_air_v_check_p1_vars(tvars, pout, True, fn_name, bname, xa_air_term_src(term), e1)
             tc_op = str(xa_air_term_op(term))
-            tc_known = ((lambda cn: (xa_sb_has_p(cn, fn_map) if (not (cn is None)) else None))(xa_air_v_callee_name(xa_air_term_args(term))) if ((tc_op == "tailcall") or (tc_op == "tailcall.u")) else None)
+            tc_known = ((lambda cn: (xa_sb_has_p(cn, fn_map) if (not (cn is None)) else None))(xa_air_v_callee_name(xa_air_term_args(term))) if (al_equal(tc_op, "tailcall") or al_equal(tc_op, "tailcall.u")) else None)
             e3 = (xa_air_v_check_p1_call_ptrs(tvars, dout, True, tc_op, fn_name, bname, xa_air_term_src(term), e2) if ((tc_known is None) and al_truthy(xa_air_v_tailcall_safepoint_p(term, fn_map, priv_p))) else e2)
             return xa_air_v_p1_emit_blks(blocks, al_wrap((b + 1)), nb, rpo_num, rstack_m, din_m, pin_m, blkidx, fn_map, priv_p, ordered_vars, fn_name, e3)
 
 # Maps a numeric heap header kind byte (8, 16, 24, 32, 48, or default) to its 3-bit runtime pointer tag.
 def xa_air_v_hdr_kind_tag(kind):
-    if (kind == 8):
+    if al_num_eq(kind, 8):
         return 1
-    elif (kind == 16):
+    elif al_num_eq(kind, 16):
         return 2
-    elif (kind == 24):
+    elif al_num_eq(kind, 24):
         return 3
-    elif (kind == 32):
+    elif al_num_eq(kind, 32):
         return 4
-    elif (kind == 48):
+    elif al_num_eq(kind, 48):
         return 6
     else:
         return 5
 
 # Validates that an allocation header's low kind byte matches one of the 20 defined heap object kinds.
 def xa_air_v_hdr_kind_valid_p(kind):
-    return ((kind == 8) or ((kind == 16) or ((kind == 24) or ((kind == 32) or ((kind == 40) or ((kind == 48) or ((kind == 56) or ((kind == 72) or ((kind == 88) or ((kind == 104) or ((kind == 120) or ((kind == 136) or ((kind == 152) or ((kind == 168) or ((kind == 176) or ((kind == 184) or ((kind == 200) or ((kind == 216) or ((kind == 232) or (kind == 248))))))))))))))))))))
+    return (al_bool(al_num_eq(kind, 8)) or (al_bool(al_num_eq(kind, 16)) or (al_bool(al_num_eq(kind, 24)) or (al_bool(al_num_eq(kind, 32)) or (al_bool(al_num_eq(kind, 40)) or (al_bool(al_num_eq(kind, 48)) or (al_bool(al_num_eq(kind, 56)) or (al_bool(al_num_eq(kind, 72)) or (al_bool(al_num_eq(kind, 88)) or (al_bool(al_num_eq(kind, 104)) or (al_bool(al_num_eq(kind, 120)) or (al_bool(al_num_eq(kind, 136)) or (al_bool(al_num_eq(kind, 152)) or (al_bool(al_num_eq(kind, 168)) or (al_bool(al_num_eq(kind, 176)) or (al_bool(al_num_eq(kind, 184)) or (al_bool(al_num_eq(kind, 200)) or (al_bool(al_num_eq(kind, 216)) or (al_bool(al_num_eq(kind, 232)) or al_bool(al_num_eq(kind, 248)))))))))))))))))))))
+
+def xa_air_v_hdr_kind_has_val_p(kind):
+    return (al_bool(al_num_eq(kind, 8)) or (al_bool(al_num_eq(kind, 24)) or (al_bool(al_num_eq(kind, 32)) or (al_bool(al_num_eq(kind, 40)) or (al_bool(al_num_eq(kind, 104)) or (al_bool(al_num_eq(kind, 120)) or (al_bool(al_num_eq(kind, 152)) or (al_bool(al_num_eq(kind, 168)) or (al_bool(al_num_eq(kind, 176)) or (al_bool(al_num_eq(kind, 200)) or al_bool(al_num_eq(kind, 232))))))))))))
+
+def xa_air_v_hdr_kind_size_ok_p(kind, sz):
+    if al_num_eq(kind, 8):
+        return al_bool(al_num_eq(sz, 24))
+    elif (al_num_eq(kind, 40) or al_num_eq(kind, 72) or al_num_eq(kind, 216)):
+        return al_bool(al_num_eq(sz, 16))
+    elif (al_num_eq(kind, 168) or al_num_eq(kind, 176)):
+        return al_bool(al_num_eq(sz, 24))
+    elif (al_num_eq(kind, 24) or al_num_eq(kind, 200)):
+        return al_bool(al_num_eq(sz, 32))
+    elif al_num_eq(kind, 48):
+        return al_bool((sz >= 24))
+    elif al_num_eq(kind, 32):
+        return al_bool((sz >= 40))
+    elif (al_num_eq(kind, 16) or al_num_eq(kind, 56) or al_num_eq(kind, 88) or al_num_eq(kind, 104) or al_num_eq(kind, 120) or al_num_eq(kind, 136) or al_num_eq(kind, 152) or al_num_eq(kind, 184) or al_num_eq(kind, 232) or al_num_eq(kind, 248)):
+        return al_bool((sz >= 16))
+    else:
+        return None
+
+def xa_air_v_hdr_kind_priv_alloc_p(kind):
+    return (al_bool(al_num_eq(kind, 24)) or (al_bool(al_num_eq(kind, 32)) or (al_bool(al_num_eq(kind, 168)) or (al_bool(al_num_eq(kind, 176)) or (al_bool(al_num_eq(kind, 200)) or al_bool(al_num_eq(kind, 232)))))))
+
+def xa_air_v_hdr_kind_no_fill_p(kind):
+    return al_or(xa_air_v_hdr_kind_priv_alloc_p(kind), lambda: (al_bool(al_num_eq(kind, 120)) or al_bool(al_num_eq(kind, 152))))
+
+def xa_air_v_hdr_range_hits_val_p(kind, hsz, off, width):
+    end = (off + width)
+    if al_num_eq(kind, 8):
+        return (al_bool((off < 24)) and al_bool((end > 8)))
+    elif (al_num_eq(kind, 24) or al_num_eq(kind, 40) or al_num_eq(kind, 120) or al_num_eq(kind, 152) or al_num_eq(kind, 176) or al_num_eq(kind, 200)):
+        return (al_bool((off < 16)) and al_bool((end > 8)))
+    elif al_num_eq(kind, 168):
+        return (al_bool((off < 24)) and al_bool((end > 16)))
+    elif al_num_eq(kind, 32):
+        return (al_bool((off < hsz)) and al_bool((end > 32)))
+    elif (al_num_eq(kind, 104) or al_num_eq(kind, 232)):
+        return (al_bool((off < hsz)) and al_bool((end > 16)))
+    else:
+        return None
+
+def xa_air_v_write_base_op(opstr, args):
+    if (al_equal(opstr, "l.memset") or al_equal(opstr, "l.memcpy")):
+        if pairp(args):
+            return head(args)
+        else:
+            return None
+    elif (al_equal(opstr, "l.storex") or al_equal(opstr, "v.store") or al_equal(opstr, "l.cas") or al_equal(opstr, "l.xadd") or al_equal(opstr, "l.xchg")):
+        rem = (tail(args) if (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-type"))) else args)
+        if pairp(rem):
+            return head(rem)
+        else:
+            return None
+    else:
+        return None
 
 # Generates an 8-byte-stepped list of field byte offsets up to a size limit for init checking.
 def xa_air_v_seq_offs(off, lim, acc):
@@ -6270,31 +6387,35 @@ def xa_air_v_seq_offs(off, lim, acc):
 
 # Computes required val field offsets to initialize before l.tag (or fill-only for large variable objects).
 def xa_air_v_req_init_offsets(hdr):
-    if ((hdr is None) or (not numberp(hdr)) or (hdr < 0) or (not ((hdr % 8) == 0))):
+    if ((hdr is None) or (not numberp(hdr)) or (hdr < 0) or (not al_num_eq((hdr % 8), 0))):
         return None
     else:
         kind = (hdr % 256)
-        sz = ((hdr - (hdr % 256)) // 256)
-        if (kind == 8):
+        sz = al_div((hdr - (hdr % 256)), 256)
+        if al_num_eq(kind, 8):
             return [8, 16]
-        elif (kind == 24):
+        elif al_num_eq(kind, 24):
             return [8]
-        elif (kind == 40):
+        elif al_num_eq(kind, 40):
             return [8]
-        elif (kind == 168):
+        elif al_num_eq(kind, 120):
+            return [8]
+        elif al_num_eq(kind, 152):
+            return [8]
+        elif al_num_eq(kind, 168):
             return [16]
-        elif (kind == 176):
+        elif al_num_eq(kind, 176):
             return [8]
-        elif (kind == 200):
+        elif al_num_eq(kind, 200):
             return [8]
-        elif (kind == 32):
+        elif al_num_eq(kind, 32):
             if (sz > 4096):
                 return [sym("fill-only")]
             elif (sz >= 40):
                 return xa_air_v_seq_offs(32, sz, None)
             else:
                 return None
-        elif ((kind == 104) or (kind == 232)):
+        elif (al_num_eq(kind, 104) or al_num_eq(kind, 232)):
             if (sz > 4096):
                 return [sym("fill-only")]
             elif (sz >= 24):
@@ -6329,29 +6450,80 @@ def xa_air_v_emit_untagged_errs(keys, untagged, msg_sfx, fn_name, blk_name, src,
             return xa_air_v_emit_untagged_errs(tail(keys), untagged, msg_sfx, fn_name, blk_name, src, xa_air_v_push_err(errs, fn_name, blk_name, src, xa_cat3("l.alloc result ", str(k), msg_sfx)))
 
 # Validates constant l.alloc/l.alloc.fill size alignment, header kind validity, and header/size agreement.
-def xa_air_v_check_alloc_imm_args(opstr, args, fn_name, blk_name, src, errs):
+def xa_air_v_check_alloc_imm_args(opstr, args, valtbl, data_map, priv_p, fn_name, blk_name, src, errs):
     a0 = (nth(0, args) if pairp(args) else None)
     a1 = (nth(1, args) if (pairp(args) and pairp(tail(args))) else None)
+    a2 = (nth(2, args) if (pairp(args) and pairp(tail(args)) and pairp(tail(tail(args)))) else None)
+    is_fill = al_equal(opstr, "l.alloc.fill")
+    fill_val_p = (xa_air_v_op_is_val_p(a2, valtbl, data_map) if al_truthy(is_fill) else None)
     has_sz = al_eq(xa_air_v_op_tag(a0), sym("imm-i"))
     sz = (xa_air_v_op_arg1(a0) if al_truthy(has_sz) else None)
-    e1 = (xa_air_v_push_err(errs, fn_name, blk_name, src, (opstr + " constant size must be >= 8 and 8-byte aligned")) if (al_truthy(has_sz) and ((sz < 8) or (not ((sz % 8) == 0)))) else errs)
+    e1 = (xa_air_v_push_err(errs, fn_name, blk_name, src, (opstr + " constant size must be >= 8 and 8-byte aligned")) if (al_truthy(has_sz) and ((sz < 8) or (not al_num_eq((sz % 8), 0)))) else errs)
     has_hdr = al_eq(xa_air_v_op_tag(a1), sym("imm-i"))
     hdr = (xa_air_v_op_arg1(a1) if al_truthy(has_hdr) else None)
     if (has_hdr is None):
-        return e1
-    elif ((hdr < 0) or (not ((hdr % 8) == 0))):
+        if (priv_p is None):
+            return xa_air_v_push_err(e1, fn_name, blk_name, src, (opstr + " requires constant header in unprivileged mode"))
+        else:
+            return e1
+    elif ((hdr < 0) or (not al_num_eq((hdr % 8), 0))):
         return xa_air_v_push_err(e1, fn_name, blk_name, src, (opstr + " constant header must be >= 0 and multiple of 8"))
     else:
         kind = (hdr % 256)
-        hsz = ((hdr - kind) // 256)
+        hsz = al_div((hdr - kind), 256)
         ea = (e1 if al_truthy(xa_air_v_hdr_kind_valid_p(kind)) else xa_air_v_push_err(e1, fn_name, blk_name, src, (opstr + (" unknown header kind " + str(kind)))))
-        if (al_truthy(has_sz) and (not (hsz == sz))):
-            return xa_air_v_push_err(ea, fn_name, blk_name, src, xa_cat4(opstr, " header size ", str(hsz), (" does not match alloc size " + str(sz))))
+        ea2 = (xa_air_v_push_err(ea, fn_name, blk_name, src, xa_cat4(opstr, " header kind ", str(kind), (" invalid size " + str(hsz)))) if (al_truthy(xa_air_v_hdr_kind_valid_p(kind)) and (not al_truthy(xa_air_v_hdr_kind_size_ok_p(kind, hsz)))) else ea)
+        eb = (xa_air_v_push_err(ea2, fn_name, blk_name, src, xa_cat4(opstr, " header size ", str(hsz), (" does not match alloc size " + str(sz)))) if (al_truthy(has_sz) and (not al_num_eq(hsz, sz))) else (xa_air_v_push_err(ea2, fn_name, blk_name, src, (opstr + " with constant header requires matching constant size")) if ((has_sz is None) and (priv_p is None)) else ea2))
+        ec = (xa_air_v_push_err(eb, fn_name, blk_name, src, xa_cat4(opstr, " on header kind ", str(kind), " requires privileged module")) if ((priv_p is None) and al_truthy(xa_air_v_hdr_kind_priv_alloc_p(kind))) else (xa_air_v_push_err(eb, fn_name, blk_name, src, ("l.alloc.fill not allowed on mixed-layout header kind " + str(kind))) if ((priv_p is None) and al_truthy(is_fill) and al_truthy(xa_air_v_hdr_kind_no_fill_p(kind))) else eb))
+        if (al_truthy(is_fill) and (not al_truthy(fill_val_p)) and (al_truthy(xa_air_v_hdr_kind_has_val_p(kind)) or (not (xa_air_v_req_init_offsets(hdr) is None)))):
+            return xa_air_v_push_err(ec, fn_name, blk_name, src, ("l.alloc.fill on GC-scanned header kind " + (str(kind) + " requires tagged val fill operand")))
+        elif ((priv_p is None) and al_truthy(is_fill) and al_truthy(fill_val_p) and (not al_truthy(xa_air_v_hdr_kind_has_val_p(kind)))):
+            return xa_air_v_push_err(ec, fn_name, blk_name, src, ("l.alloc.fill with tagged val fill not allowed on raw header kind " + str(kind)))
         else:
-            return ea
+            return ec
 
-# Tracks the l.alloc -> init stores -> l.tag lifecycle through a block, checking tag match and pre-safepoint tagging.
-def xa_air_v_step_alloc_insts(insts, i, n, rstk, untagged, valtbl, fn_map, priv_p, ordered_vars, emit_p, fn_name, blk_name, errs):
+# Validates writes to an untagged unprivileged allocation before `l.tag`, blocking header/OOB/raw-into-val stores.
+def xa_air_v_check_untagged_store(opstr, args, st, valtbl, data_map, priv_p, fn_name, blk_name, src, emit_p, errs):
+    mops = xa_air_v_mem_operands(args)
+    mty = nth(0, mops)
+    off_op = nth(2, mops)
+    val_op = nth(3, mops)
+    vty = xa_air_v_op_type(val_op, valtbl)
+    val_store_ok = (xa_air_v_op_is_val_p(val_op, valtbl, data_map) if al_truthy((True if al_equal(opstr, "l.store.wb") else (True if (mty is None) else xa_air_v_type_is_p(mty, "val")))) else None)
+    hdr = head(st)
+    wmap = nth(1, st)
+    pref = nth(2, st)
+    has_hdr = (numberp(hdr) and (al_bool((hdr >= 0)) and al_bool(al_num_eq((hdr % 8), 0))))
+    kind = ((hdr % 256) if al_truthy(has_hdr) else -1)
+    hsz = (al_div((hdr - kind), 256) if al_truthy(has_hdr) else 0)
+    tb = (xa_air_type_bytes(mty) if (not (mty is None)) else (xa_air_type_bytes(vty) if (not (vty is None)) else 8))
+    sw = (tb if (tb > 0) else 8)
+    if (not al_eq(xa_air_v_op_tag(off_op), sym("imm-i"))):
+        e1 = (xa_air_v_push_err(errs, fn_name, blk_name, src, (opstr + " to untagged l.alloc ptr requires constant offset")) if (al_truthy(emit_p) and (priv_p is None)) else errs)
+        return cons(st, e1)
+    else:
+        off = xa_air_v_op_arg1(off_op)
+        if ((priv_p is None) and al_truthy(has_hdr) and ((off < 8) or ((off + sw) > hsz))):
+            e1 = (xa_air_v_push_err(errs, fn_name, blk_name, src, xa_cat4(opstr, " to untagged l.alloc ptr offset ", str(off), " out of payload bounds")) if al_truthy(emit_p) else errs)
+            return cons(st, e1)
+        elif (al_truthy(has_hdr) and al_truthy(xa_air_v_hdr_range_hits_val_p(kind, hsz, off, sw))):
+            if (al_truthy(val_store_ok) and al_num_eq(sw, 8) and al_num_eq((off % 8), 0)):
+                return cons([hdr, xa_sb_put(off, True, wmap), pref], errs)
+            else:
+                e1 = (xa_air_v_push_err(errs, fn_name, blk_name, src, xa_cat4(opstr, " non-val or unaligned write to GC-scanned offset ", str(off), " of untagged l.alloc ptr")) if (al_truthy(emit_p) and (priv_p is None)) else errs)
+                return cons([hdr, xa_air_v_set_del(off, wmap), pref], e1)
+        elif ((priv_p is None) and al_truthy(has_hdr) and al_num_eq(kind, 104) and (off < 16)):
+            if (al_num_eq(off, 8) and al_num_eq(sw, 8) and al_truthy(xa_air_v_type_is_p(vty, "i64")) and al_eq(xa_air_v_op_tag(val_op), sym("imm-i")) and (xa_air_v_op_arg1(val_op) >= 0) and (xa_air_v_op_arg1(val_op) <= al_div((hsz - 16), 8))):
+                return cons([hdr, xa_sb_put(sym("vec-len-ok"), True, wmap), pref], errs)
+            else:
+                e1 = (xa_air_v_push_err(errs, fn_name, blk_name, src, (opstr + " to untagged vec length at offset 8 must be constant i64 in 0..(sz-16)/8")) if al_truthy(emit_p) else errs)
+                return cons([hdr, xa_air_v_set_del(sym("vec-len-ok"), wmap), pref], e1)
+        elif al_truthy(val_store_ok):
+            return cons([hdr, xa_sb_put(off, True, wmap), pref], errs)
+        else:
+            return cons(st, errs)
+
+def xa_air_v_step_alloc_insts(insts, i, n, rstk, untagged, valtbl, data_map, fn_map, priv_p, ordered_vars, emit_p, fn_name, blk_name, errs):
     if (i >= n):
         return [rstk, untagged, errs]
     else:
@@ -6363,40 +6535,43 @@ def xa_air_v_step_alloc_insts(insts, i, n, rstk, untagged, valtbl, fn_map, priv_
         src = xa_air_inst_src(inst)
         flags = xa_air_v_op_flags(xa_air_op_info(op))
         sp_p = xa_air_v_is_safepoint_p(inst, fn_map, priv_p)
-        if ((opstr == "l.alloc") or (opstr == "l.alloc.fill")):
-            e0 = (xa_air_v_check_alloc_imm_args(opstr, args, fn_name, blk_name, src, errs) if al_truthy(emit_p) else errs)
+        if (al_equal(opstr, "l.alloc") or al_equal(opstr, "l.alloc.fill")):
+            e0 = (xa_air_v_check_alloc_imm_args(opstr, args, valtbl, data_map, priv_p, fn_name, blk_name, src, errs) if al_truthy(emit_p) else errs)
             e1 = (xa_air_v_emit_untagged_errs(ordered_vars, untagged, " not tagged with l.tag before safepoint", fn_name, blk_name, src, e0) if (al_truthy(emit_p) and (al_len(untagged) > 0)) else e0)
             u1 = ({} if al_truthy(sp_p) else untagged)
-            hdr = (xa_air_v_op_arg1(nth(1, args)) if (pairp(tail(args)) and al_eq(xa_air_v_op_tag(nth(1, args)), sym("imm-i"))) else None)
-            prefilled = (opstr == "l.alloc.fill")
+            hdr = (xa_air_v_op_arg1(nth(1, args)) if (pairp(args) and pairp(tail(args)) and al_eq(xa_air_v_op_tag(nth(1, args)), sym("imm-i"))) else None)
+            prefilled = ((((xa_air_v_op_is_val_p(nth(2, args), valtbl, data_map) if pairp(tail(tail(args))) else None) if pairp(tail(args)) else None) if pairp(args) else None) if al_equal(opstr, "l.alloc.fill") else None)
             u2 = (xa_sb_put(xa_air_v_dst_name(head(dsts)), [hdr, {}, prefilled], u1) if pairp(dsts) else u1)
-            return xa_air_v_step_alloc_insts(insts, al_wrap((i + 1)), n, rstk, u2, valtbl, fn_map, priv_p, ordered_vars, emit_p, fn_name, blk_name, e1)
-        elif ((opstr == "l.store") or (opstr == "l.store.wb")):
+            return xa_air_v_step_alloc_insts(insts, al_wrap((i + 1)), n, rstk, u2, valtbl, data_map, fn_map, priv_p, ordered_vars, emit_p, fn_name, blk_name, e1)
+        elif (al_equal(opstr, "l.store") or al_equal(opstr, "l.store.rel") or al_equal(opstr, "l.store.sc") or al_equal(opstr, "l.store.wb")):
             mops = xa_air_v_mem_operands(args)
-            mty = nth(0, mops)
             base_op = nth(1, mops)
-            off_op = nth(2, mops)
-            val_op = nth(3, mops)
-            vty = xa_air_v_op_type(val_op, valtbl)
-            val_store_ok = (xa_air_v_type_is_p(vty, "val") if al_truthy((True if (opstr == "l.store.wb") else xa_air_v_type_is_p(mty, "val"))) else None)
-            u1 = ((lambda bnm: (lambda st: (untagged if (st is None) else xa_sb_put(bnm, [head(st), xa_sb_put(xa_air_v_op_arg1(off_op), True, nth(1, st)), nth(2, st)], untagged)))(xa_sb_get_val(bnm, untagged)))(xa_air_v_op_arg1(base_op)) if (al_truthy(val_store_ok) and al_eq(xa_air_v_op_tag(base_op), sym("var")) and al_eq(xa_air_v_op_tag(off_op), sym("imm-i"))) else untagged)
-            return xa_air_v_step_alloc_insts(insts, al_wrap((i + 1)), n, rstk, u1, valtbl, fn_map, priv_p, ordered_vars, emit_p, fn_name, blk_name, errs)
-        elif (opstr == "l.tag"):
+            bnm = (xa_air_v_op_arg1(base_op) if al_eq(xa_air_v_op_tag(base_op), sym("var")) else None)
+            st = (None if (bnm is None) else xa_sb_get_val(bnm, untagged))
+            if (st is None):
+                return xa_air_v_step_alloc_insts(insts, al_wrap((i + 1)), n, rstk, untagged, valtbl, data_map, fn_map, priv_p, ordered_vars, emit_p, fn_name, blk_name, errs)
+            else:
+                sr = xa_air_v_check_untagged_store(opstr, args, st, valtbl, data_map, priv_p, fn_name, blk_name, src, emit_p, errs)
+                u1 = xa_sb_put(bnm, head(sr), untagged)
+                return xa_air_v_step_alloc_insts(insts, al_wrap((i + 1)), n, rstk, u1, valtbl, data_map, fn_map, priv_p, ordered_vars, emit_p, fn_name, blk_name, tail(sr))
+        elif al_equal(opstr, "l.tag"):
             p_op = (head(args) if pairp(args) else None)
             t_op = (nth(1, args) if (pairp(args) and pairp(tail(args))) else None)
             pname = (xa_air_v_op_arg1(p_op) if al_eq(xa_air_v_op_tag(p_op), sym("var")) else None)
             st = (None if (pname is None) else xa_sb_get_val(pname, untagged))
-            e1 = (errs if ((emit_p is None) or (st is None)) else (lambda hdr: (lambda e_tag: (lambda req: xa_air_v_check_req_offs(req, nth(1, st), nth(2, st), pname, fn_name, blk_name, src, e_tag))((None if al_truthy(nth(2, st)) else xa_air_v_req_init_offsets(hdr))))(((lambda kind: (lambda exp_tg: (lambda got_tg: (errs if (got_tg == exp_tg) else xa_air_v_push_err(errs, fn_name, blk_name, src, xa_cat5("l.tag tag ", str(got_tg), " does not match header kind ", str(kind), (" (expected " + (str(exp_tg) + ")"))))))(xa_air_v_op_arg1(t_op)))(xa_air_v_hdr_kind_tag(kind)))((hdr % 256)) if (numberp(hdr) and (hdr >= 0) and ((hdr % 8) == 0) and al_eq(xa_air_v_op_tag(t_op), sym("imm-i"))) else errs)))(head(st)))
+            e1 = (errs if ((emit_p is None) or (st is None)) else (lambda hdr: (lambda e_tag: (lambda e_vlen: (lambda req: xa_air_v_check_req_offs(req, nth(1, st), nth(2, st), pname, fn_name, blk_name, src, e_vlen))((None if al_truthy(nth(2, st)) else xa_air_v_req_init_offsets(hdr))))((xa_air_v_push_err(e_tag, fn_name, blk_name, src, ("vec allocation " + (str(pname) + " missing valid i64 length store at offset 8 before l.tag"))) if ((priv_p is None) and numberp(hdr) and (hdr >= 0) and al_num_eq((hdr % 8), 0) and al_num_eq((hdr % 256), 104) and (not al_truthy(xa_sb_has_p(sym("vec-len-ok"), nth(1, st))))) else e_tag)))(((lambda kind: (lambda exp_tg: (lambda got_tg: (errs if al_num_eq(got_tg, exp_tg) else xa_air_v_push_err(errs, fn_name, blk_name, src, xa_cat5("l.tag tag ", str(got_tg), " does not match header kind ", str(kind), (" (expected " + (str(exp_tg) + ")"))))))(xa_air_v_op_arg1(t_op)))(xa_air_v_hdr_kind_tag(kind)))((hdr % 256)) if (numberp(hdr) and (hdr >= 0) and al_num_eq((hdr % 8), 0) and al_eq(xa_air_v_op_tag(t_op), sym("imm-i"))) else errs)))(head(st)))
             u1 = (untagged if (pname is None) else xa_air_v_set_del(pname, untagged))
-            return xa_air_v_step_alloc_insts(insts, al_wrap((i + 1)), n, rstk, u1, valtbl, fn_map, priv_p, ordered_vars, emit_p, fn_name, blk_name, e1)
+            return xa_air_v_step_alloc_insts(insts, al_wrap((i + 1)), n, rstk, u1, valtbl, data_map, fn_map, priv_p, ordered_vars, emit_p, fn_name, blk_name, e1)
         else:
-            is_ce = ((not ((flags & 128) == 0)) or (opstr == "h.catch.enter"))
-            in_catch = (not (xa_air_v_stack_catch_frame(rstk) is None))
+            wbase = (xa_air_v_write_base_op(opstr, args) if (al_truthy(emit_p) and (priv_p is None)) else None)
+            e0 = (xa_air_v_push_err(errs, fn_name, blk_name, src, xa_cat3("Illegal ", opstr, " on untagged l.alloc ptr before l.tag")) if ((not (wbase is None)) and al_eq(xa_air_v_op_tag(wbase), sym("var")) and al_truthy(xa_sb_has_p(xa_air_v_op_arg1(wbase), untagged))) else errs)
+            is_ce = (al_bool((not al_num_eq((flags & 128), 0))) or al_equal(opstr, "h.catch.enter"))
+            in_catch = al_bool((not (xa_air_v_stack_catch_frame(rstk) is None)))
             is_catch_call = (xa_air_v_any_call_op_p(opstr) if al_truthy(in_catch) else None)
-            e1 = (xa_air_v_emit_untagged_errs(ordered_vars, untagged, (" not tagged with l.tag before catch handler edge" if (al_truthy(is_ce) or al_truthy(is_catch_call)) else " not tagged with l.tag before safepoint"), fn_name, blk_name, src, errs) if (al_truthy(emit_p) and (al_truthy(sp_p) or al_truthy(is_ce) or al_truthy(is_catch_call)) and (al_len(untagged) > 0)) else errs)
-            nr = (cons([sym("catch"), None, 0, 0], rstk) if al_truthy(is_ce) else ((tail(rstk) if (pairp(rstk) and pairp(head(rstk)) and al_eq(head(head(rstk)), sym("catch"))) else rstk) if ((not ((flags & 256) == 0)) or (opstr == "h.catch.exit")) else (cons(sym("arena"), rstk) if ((not ((flags & 32) == 0)) or (opstr == "h.arena.enter")) else ((tail(rstk) if (pairp(rstk) and al_eq(head(rstk), sym("arena"))) else rstk) if ((not ((flags & 64) == 0)) or (opstr == "h.arena.exit")) else rstk))))
+            e1 = (xa_air_v_emit_untagged_errs(ordered_vars, untagged, (" not tagged with l.tag before catch handler edge" if (al_truthy(is_ce) or al_truthy(is_catch_call)) else " not tagged with l.tag before safepoint"), fn_name, blk_name, src, e0) if (al_truthy(emit_p) and (al_truthy(sp_p) or al_truthy(is_ce) or al_truthy(is_catch_call)) and (al_len(untagged) > 0)) else e0)
+            nr = (cons([sym("catch"), None, 0, 0], rstk) if al_truthy(is_ce) else ((tail(rstk) if (pairp(rstk) and pairp(head(rstk)) and al_eq(head(head(rstk)), sym("catch"))) else rstk) if ((not al_num_eq((flags & 256), 0)) or al_equal(opstr, "h.catch.exit")) else (cons(sym("arena"), rstk) if ((not al_num_eq((flags & 32), 0)) or al_equal(opstr, "h.arena.enter")) else ((tail(rstk) if (pairp(rstk) and al_eq(head(rstk), sym("arena"))) else rstk) if ((not al_num_eq((flags & 64), 0)) or al_equal(opstr, "h.arena.exit")) else rstk))))
             u1 = ({} if al_truthy(sp_p) else xa_air_v_set_del_dsts(dsts, untagged))
-            return xa_air_v_step_alloc_insts(insts, al_wrap((i + 1)), n, nr, u1, valtbl, fn_map, priv_p, ordered_vars, emit_p, fn_name, blk_name, e1)
+            return xa_air_v_step_alloc_insts(insts, al_wrap((i + 1)), n, nr, u1, valtbl, data_map, fn_map, priv_p, ordered_vars, emit_p, fn_name, blk_name, e1)
 
 # Intersects two initialized-offset maps so only offsets written on all incoming paths stay proven.
 def xa_air_v_alloc_merge_wmap_loop(offs, w1, w2, acc):
@@ -6413,16 +6588,16 @@ def xa_air_v_alloc_merge_wmap_loop(offs, w1, w2, acc):
 def xa_air_v_alloc_wmap_eq_p(w1, w2):
     n1 = al_len(w1)
     n2 = al_len(w2)
-    if (not (n1 == n2)):
+    if (not al_num_eq(n1, n2)):
         return None
-    elif (n1 == 0):
+    elif al_num_eq(n1, 0):
         return True
     else:
-        return (al_len(xa_air_v_alloc_merge_wmap_loop(map_keys(w1), w1, w2, {})) == n1)
+        return al_bool(al_num_eq(al_len(xa_air_v_alloc_merge_wmap_loop(map_keys(w1), w1, w2, {})), n1))
 
 # Merges two (hdr wmap prefilled) tracking records for the same untagged allocation at a CFG join.
 def xa_air_v_alloc_merge_one(st1, st2):
-    hdr = (head(st1) if (head(st1) == head(st2)) else None)
+    hdr = (head(st1) if al_equal(head(st1), head(st2)) else None)
     w1 = nth(1, st1)
     w2 = nth(1, st2)
     w = xa_air_v_alloc_merge_wmap_loop(map_keys(w1), w1, w2, {})
@@ -6459,7 +6634,7 @@ def xa_air_v_alloc_eq_loop(keys, u1, u2):
         elif ((s1 is None) or (s2 is None)):
             return None
         else:
-            if ((head(s1) == head(s2)) and (nth(2, s1) == nth(2, s2)) and al_truthy(xa_air_v_alloc_wmap_eq_p(nth(1, s1), nth(1, s2)))):
+            if (al_equal(head(s1), head(s2)) and al_equal(nth(2, s1), nth(2, s2)) and al_truthy(xa_air_v_alloc_wmap_eq_p(nth(1, s1), nth(1, s2)))):
                 return xa_air_v_alloc_eq_loop(tail(keys), u1, u2)
             else:
                 return None
@@ -6468,9 +6643,9 @@ def xa_air_v_alloc_eq_loop(keys, u1, u2):
 def xa_air_v_alloc_eq_p(u1, u2, ordered_vars):
     n1 = (0 if (u1 is None) else al_len(u1))
     n2 = (0 if (u2 is None) else al_len(u2))
-    if (not (n1 == n2)):
+    if (not al_num_eq(n1, n2)):
         return None
-    elif (n1 == 0):
+    elif al_num_eq(n1, 0):
         return True
     else:
         return xa_air_v_alloc_eq_loop(map_keys(u1), u1, u2)
@@ -6503,13 +6678,13 @@ def xa_air_v_alloc_prop_edges(edges, uout, blocks, uin_m, wl, in_wl, ordered_var
         uclean = xa_air_v_set_del_params(tparams, uout)
         edge_u = xa_air_v_alloc_edge_params(arg_ops, tparams, uout, uclean)
         old_h = xa_sb_get(tb, uin_m)
-        new_u = (edge_u if (old_h is None) else (edge_u if ((tail(old_h) is None) or (al_len(tail(old_h)) == 0)) else (tail(old_h) if ((edge_u is None) or (al_len(edge_u) == 0)) else xa_air_v_alloc_merge_loop(map_keys(edge_u), tail(old_h), edge_u, tail(old_h)))))
-        changed = ((old_h is None) or (not al_truthy(xa_air_v_alloc_eq_p(tail(old_h), new_u, ordered_vars))))
+        new_u = (edge_u if (old_h is None) else (edge_u if ((tail(old_h) is None) or al_num_eq(al_len(tail(old_h)), 0)) else (tail(old_h) if ((edge_u is None) or al_num_eq(al_len(edge_u), 0)) else xa_air_v_alloc_merge_loop(map_keys(edge_u), tail(old_h), edge_u, tail(old_h)))))
+        changed = (al_bool((old_h is None)) or al_bool((not al_truthy(xa_air_v_alloc_eq_p(tail(old_h), new_u, ordered_vars)))))
         wp = (xa_air_v_wl_push(tb, wl, in_wl) if al_truthy(changed) else cons(wl, in_wl))
         return xa_air_v_alloc_prop_edges(tail(edges), uout, blocks, xa_sb_put(tb, new_u, uin_m), head(wp), tail(wp), ordered_vars)
 
 # Forward fixpoint dataflow tracking untagged l.alloc pointers and initialized offsets across blocks.
-def xa_air_v_alloc_df_loop(wl, in_wl, blocks, blkidx, rstack_m, uin_m, valtbl, fn_map, priv_p, ordered_vars):
+def xa_air_v_alloc_df_loop(wl, in_wl, blocks, blkidx, rstack_m, uin_m, valtbl, data_map, fn_map, priv_p, ordered_vars):
     if (wl is None):
         return uin_m
     else:
@@ -6521,19 +6696,19 @@ def xa_air_v_alloc_df_loop(wl, in_wl, blocks, blkidx, rstack_m, uin_m, valtbl, f
         blk = xa_air_v_blk_at(blocks, b)
         insts = xa_air_blk_insts(blk)
         ui = (lambda h: ({} if (h is None) else tail(h)))(xa_sb_get(b, uin_m))
-        sres = xa_air_v_step_alloc_insts(insts, 0, xa_air_v_ninsts(insts), rstk, ui, valtbl, fn_map, priv_p, ordered_vars, None, None, None, None)
+        sres = xa_air_v_step_alloc_insts(insts, 0, xa_air_v_ninsts(insts), rstk, ui, valtbl, data_map, fn_map, priv_p, ordered_vars, None, None, None, None)
         uout = nth(1, sres)
         term = xa_air_blk_term(blk)
         tedges = (None if (term is None) else xa_air_v_term_edges_loop(xa_air_term_args(term), blkidx, None))
         r1 = xa_air_v_alloc_prop_edges(tedges, uout, blocks, uin_m, rem_wl, rem_iwl, ordered_vars)
-        return xa_air_v_alloc_df_loop(nth(1, r1), nth(2, r1), blocks, blkidx, rstack_m, head(r1), valtbl, fn_map, priv_p, ordered_vars)
+        return xa_air_v_alloc_df_loop(nth(1, r1), nth(2, r1), blocks, blkidx, rstack_m, head(r1), valtbl, data_map, fn_map, priv_p, ordered_vars)
 
 # Identifies function-exiting terminators (ret, trap, h.catch-ret, tailcalls) where untagged allocs are forbidden.
 def xa_air_v_alloc_exit_term_p(top):
-    return (True if (top == "ret") else (True if (top == "trap") else (True if (top == "h.catch-ret") else xa_air_v_tailcall_op_p(top))))
+    return (True if al_equal(top, "ret") else (True if al_equal(top, "trap") else (True if al_equal(top, "h.catch-ret") else xa_air_v_tailcall_op_p(top))))
 
 # Emits final allocation-initialization and untagged-pointer diagnostics across all blocks.
-def xa_air_v_alloc_emit_blks(blocks, b, nb, rpo_num, rstack_m, uin_m, valtbl, fn_map, priv_p, ordered_vars, fn_name, errs):
+def xa_air_v_alloc_emit_blks(blocks, b, nb, rpo_num, rstack_m, uin_m, valtbl, data_map, fn_map, priv_p, ordered_vars, fn_name, errs):
     if (b >= nb):
         return errs
     else:
@@ -6543,14 +6718,14 @@ def xa_air_v_alloc_emit_blks(blocks, b, nb, rpo_num, rstack_m, uin_m, valtbl, fn
         rh = xa_sb_get(b, rstack_m)
         rstk = (None if (rh is None) else tail(rh))
         ui = ({} if (not al_truthy(xa_sb_has_p(b, rpo_num))) else (lambda h: ({} if (h is None) else tail(h)))(xa_sb_get(b, uin_m)))
-        sres = xa_air_v_step_alloc_insts(insts, 0, xa_air_v_ninsts(insts), rstk, ui, valtbl, fn_map, priv_p, ordered_vars, True, fn_name, bname, errs)
+        sres = xa_air_v_step_alloc_insts(insts, 0, xa_air_v_ninsts(insts), rstk, ui, valtbl, data_map, fn_map, priv_p, ordered_vars, True, fn_name, bname, errs)
         uout = nth(1, sres)
         e1 = nth(2, sres)
         term = xa_air_blk_term(blk)
         if ((not (term is None)) and al_truthy(xa_air_v_alloc_exit_term_p(str(xa_air_term_op(term)))) and (al_len(uout) > 0)):
-            return xa_air_v_alloc_emit_blks(blocks, al_wrap((b + 1)), nb, rpo_num, rstack_m, uin_m, valtbl, fn_map, priv_p, ordered_vars, fn_name, xa_air_v_emit_untagged_errs(ordered_vars, uout, (" not tagged with l.tag before " + str(xa_air_term_op(term))), fn_name, bname, xa_air_term_src(term), e1))
+            return xa_air_v_alloc_emit_blks(blocks, al_wrap((b + 1)), nb, rpo_num, rstack_m, uin_m, valtbl, data_map, fn_map, priv_p, ordered_vars, fn_name, xa_air_v_emit_untagged_errs(ordered_vars, uout, (" not tagged with l.tag before " + str(xa_air_term_op(term))), fn_name, bname, xa_air_term_src(term), e1))
         else:
-            return xa_air_v_alloc_emit_blks(blocks, al_wrap((b + 1)), nb, rpo_num, rstack_m, uin_m, valtbl, fn_map, priv_p, ordered_vars, fn_name, e1)
+            return xa_air_v_alloc_emit_blks(blocks, al_wrap((b + 1)), nb, rpo_num, rstack_m, uin_m, valtbl, data_map, fn_map, priv_p, ordered_vars, fn_name, e1)
 
 # Seeds the entry block's Rule P1 live-pointer set with any ptr-typed function or entry-block parameters.
 def xa_air_v_seed_ptr_params(params, valtbl, acc):
@@ -6565,7 +6740,7 @@ def xa_air_v_seed_ptr_params(params, valtbl, acc):
         return xa_air_v_seed_ptr_params(tail(params), valtbl, nacc)
 
 # Runs Rule P1 safepoint checking and/or l.alloc -> init -> l.tag verification as gated by flags.
-def xa_air_v_check_p1_and_alloc_ext(fn, rpo_num, rstack_m, fn_map, priv_p, ordered_vars, do_p1, do_alloc, errs):
+def xa_air_v_check_p1_and_alloc_ext(fn, rpo_num, rstack_m, data_map, fn_map, priv_p, ordered_vars, do_p1, do_alloc, errs):
     blocks = xa_air_fn_blocks(fn)
     nb = xa_air_v_nblks(blocks)
     blkidx = xa_air_fn_blkidx(fn)
@@ -6575,12 +6750,12 @@ def xa_air_v_check_p1_and_alloc_ext(fn, rpo_num, rstack_m, fn_map, priv_p, order
     if (do_alloc is None):
         return e1
     else:
-        uin_m = xa_air_v_alloc_df_loop([0], xa_sb_put(0, True, {}), blocks, blkidx, rstack_m, xa_sb_put(0, {}, {}), valtbl, fn_map, priv_p, ordered_vars)
-        return xa_air_v_alloc_emit_blks(blocks, 0, nb, rpo_num, rstack_m, uin_m, valtbl, fn_map, priv_p, ordered_vars, fn_name, e1)
+        uin_m = xa_air_v_alloc_df_loop([0], xa_sb_put(0, True, {}), blocks, blkidx, rstack_m, xa_sb_put(0, {}, {}), valtbl, data_map, fn_map, priv_p, ordered_vars)
+        return xa_air_v_alloc_emit_blks(blocks, 0, nb, rpo_num, rstack_m, uin_m, valtbl, data_map, fn_map, priv_p, ordered_vars, fn_name, e1)
 
 # Runs both Rule P1 and allocation-lifecycle verification unconditionally on a function.
 def xa_air_v_check_p1_and_alloc(fn, rpo_num, rstack_m, fn_map, priv_p, ordered_vars, errs):
-    return xa_air_v_check_p1_and_alloc_ext(fn, rpo_num, rstack_m, fn_map, priv_p, ordered_vars, True, True, errs)
+    return xa_air_v_check_p1_and_alloc_ext(fn, rpo_num, rstack_m, {}, fn_map, priv_p, ordered_vars, True, True, errs)
 
 # Tests whether an SSA variable or its h.refine root has been consumed by an in-place reuse op.
 def xa_air_v_var_consumed_p(vn, consumed, valtbl, blocks):
@@ -6615,7 +6790,7 @@ def xa_air_v_count_uses_insts(insts, i, n, valtbl, blocks, uses_m):
     else:
         inst = xa_air_v_inst_at(insts, i)
         opstr = str(xa_air_inst_op(inst))
-        nuses = (uses_m if (opstr == "h.refine") else xa_air_v_inc_use_vars(xa_air_v_inst_vars(inst), valtbl, blocks, uses_m))
+        nuses = (uses_m if al_equal(opstr, "h.refine") else xa_air_v_inc_use_vars(xa_air_v_inst_vars(inst), valtbl, blocks, uses_m))
         return xa_air_v_count_uses_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, nuses)
 
 # Computes total root SSA use counts across all blocks' instructions and terminators in a function.
@@ -6644,22 +6819,22 @@ def xa_air_v_step_consume_insts(insts, i, n, rstk, consumed, valtbl, blocks, blk
         src = xa_air_inst_src(inst)
         e1 = xa_air_v_check_consumed_vars(xa_air_v_inst_vars(inst), consumed, valtbl, blocks, emit_p, fn_name, blk_name, src, errs)
         is_cons = xa_air_v_is_consuming_p(inst)
-        cargs = (tail(args) if (((opstr == "call.rt") or (opstr == "tailcall.rt") or (opstr == "call") or (opstr == "call.u") or (opstr == "tailcall")) and pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))) else args)
+        cargs = (tail(args) if ((al_equal(opstr, "call.rt") or al_equal(opstr, "tailcall.rt") or al_equal(opstr, "call") or al_equal(opstr, "call.u") or al_equal(opstr, "tailcall")) and pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))) else args)
         e2 = (((lambda xnm: (lambda ea: (lambda rest_vars: (lambda eb: (lambda root: (lambda uc: (xa_air_v_push_err(eb, fn_name, blk_name, src, ("Consuming reuse op requires single-use unique operand on " + (str(xnm) + (" (uses=" + (str(uc) + ")"))))) if (uc > 1) else eb))((lambda u: (0 if (u is None) else u))(xa_sb_get_val(root, uses_m))))(xa_air_v_refine_root(xnm, valtbl, blocks, {}, 0)))((xa_air_v_push_err(ea, fn_name, blk_name, src, ("Consumed value " + (str(xnm) + " reused in same instruction args"))) if al_truthy(xa_air_v_in_list_p(xnm, rest_vars)) else ea)))(xa_air_v_collect_vars_wl(tail(cargs), None)))((e1 if (al_truthy(xa_air_v_chain_has_fact_loop(xnm, "unique", valtbl, blocks, {}, 0)) and (xa_air_v_val_const_origin_loop(xnm, valtbl, blocks, {}, 0) is None)) else xa_air_v_push_err(e1, fn_name, blk_name, src, ("Consuming reuse op requires unique non-constant operand on " + str(xnm))))))(xa_air_v_op_arg1(head(cargs))) if (pairp(cargs) and al_eq(xa_air_v_op_tag(head(cargs)), sym("var"))) else xa_air_v_push_err(e1, fn_name, blk_name, src, "Consuming reuse op requires var as first operand")) if (al_truthy(emit_p) and al_truthy(is_cons)) else e1)
         c1 = xa_air_v_set_del_dsts(dsts, consumed)
         c2 = ((lambda xnm: (lambda root: xa_sb_put(root, True, xa_sb_put(xnm, True, c1)))(xa_air_v_refine_root(xnm, valtbl, blocks, {}, 0)))(xa_air_v_op_arg1(head(cargs))) if (al_truthy(is_cons) and pairp(cargs) and al_eq(xa_air_v_op_tag(head(cargs)), sym("var"))) else c1)
         cf = xa_air_v_stack_catch_frame(rstk)
         nh1 = (cons([[[nth(1, cf), None, True]], c2], houts) if ((not (cf is None)) and (not (nth(1, cf) is None)) and al_truthy(xa_air_v_any_call_op_p(opstr))) else houts)
-        if ((not ((flags & 128) == 0)) or (opstr == "h.catch.enter")):
+        if ((not al_num_eq((flags & 128), 0)) or al_equal(opstr, "h.catch.enter")):
             hes = xa_air_v_inst_handler_edges_args(args, blkidx, None)
             hid = (head(head(hes)) if pairp(hes) else None)
             return xa_air_v_step_consume_insts(insts, al_wrap((i + 1)), n, cons([sym("catch"), hid, 0, 0], rstk), c2, valtbl, blocks, blkidx, uses_m, emit_p, fn_name, blk_name, e2, cons([hes, c2], nh1))
-        elif ((not ((flags & 256) == 0)) or (opstr == "h.catch.exit")):
+        elif ((not al_num_eq((flags & 256), 0)) or al_equal(opstr, "h.catch.exit")):
             nr = (tail(rstk) if (pairp(rstk) and pairp(head(rstk)) and al_eq(head(head(rstk)), sym("catch"))) else rstk)
             return xa_air_v_step_consume_insts(insts, al_wrap((i + 1)), n, nr, c2, valtbl, blocks, blkidx, uses_m, emit_p, fn_name, blk_name, e2, nh1)
-        elif ((not ((flags & 32) == 0)) or (opstr == "h.arena.enter")):
+        elif ((not al_num_eq((flags & 32), 0)) or al_equal(opstr, "h.arena.enter")):
             return xa_air_v_step_consume_insts(insts, al_wrap((i + 1)), n, cons(sym("arena"), rstk), c2, valtbl, blocks, blkidx, uses_m, emit_p, fn_name, blk_name, e2, nh1)
-        elif ((not ((flags & 64) == 0)) or (opstr == "h.arena.exit")):
+        elif ((not al_num_eq((flags & 64), 0)) or al_equal(opstr, "h.arena.exit")):
             nr = (tail(rstk) if (pairp(rstk) and al_eq(head(rstk), sym("arena"))) else rstk)
             return xa_air_v_step_consume_insts(insts, al_wrap((i + 1)), n, nr, c2, valtbl, blocks, blkidx, uses_m, emit_p, fn_name, blk_name, e2, nh1)
         else:
@@ -6690,7 +6865,7 @@ def xa_air_v_consume_prop(edges, cout, blocks, cin_m, wl, in_wl, valtbl, ordered
         edge_c = xa_air_v_consume_edge_params(arg_ops, tparams, cout, valtbl, blocks, cclean)
         old_h = xa_sb_get(tb, cin_m)
         new_c = (edge_c if (old_h is None) else xa_air_v_set_union(tail(old_h), edge_c, ordered_vars))
-        changed = ((old_h is None) or (not al_truthy(xa_air_v_set_eq_p(tail(old_h), new_c, ordered_vars))))
+        changed = (al_bool((old_h is None)) or al_bool((not al_truthy(xa_air_v_set_eq_p(tail(old_h), new_c, ordered_vars)))))
         wp = (xa_air_v_wl_push(tb, wl, in_wl) if al_truthy(changed) else cons(wl, in_wl))
         return xa_air_v_consume_prop(tail(edges), cout, blocks, xa_sb_put(tb, new_c, cin_m), head(wp), tail(wp), valtbl, ordered_vars)
 
@@ -6722,7 +6897,7 @@ def xa_air_v_consume_df_loop(wl, in_wl, blocks, blkidx, rstack_m, cin_m, valtbl,
         houts0 = nth(3, sres)
         term = xa_air_blk_term(blk)
         cf = xa_air_v_stack_catch_frame(orstk)
-        houts = (cons([[[nth(1, cf), None, True]], cout], houts0) if ((not (term is None)) and (not (cf is None)) and (not (nth(1, cf) is None)) and (str(xa_air_term_op(term)) == "h.catch-ret")) else houts0)
+        houts = (cons([[[nth(1, cf), None, True]], cout], houts0) if ((not (term is None)) and (not (cf is None)) and (not (nth(1, cf) is None)) and al_equal(str(xa_air_term_op(term)), "h.catch-ret")) else houts0)
         tedges = (None if (term is None) else xa_air_v_term_edges_loop(xa_air_term_args(term), blkidx, None))
         p1 = xa_air_v_consume_prop(tedges, cout, blocks, cin_m, rem_wl, rem_iwl, valtbl, ordered_vars)
         p2 = xa_air_v_consume_prop_handlers(houts, blocks, head(p1), nth(1, p1), nth(2, p1), valtbl, ordered_vars)
@@ -6774,7 +6949,7 @@ def xa_air_v_caps_to_mask(caps, acc, fn_name, blk_name, src, errs):
             return xa_air_v_caps_to_mask(tail(caps), (acc | c), fn_name, blk_name, src, errs)
         else:
             b = xa_air_cap_bit(str(c))
-            if (numberp(b) and (not (b == 0))):
+            if (numberp(b) and (not al_num_eq(b, 0))):
                 return xa_air_v_caps_to_mask(tail(caps), (acc | b), fn_name, blk_name, src, errs)
             else:
                 return xa_air_v_caps_to_mask(tail(caps), acc, fn_name, blk_name, src, xa_air_v_push_err(errs, fn_name, blk_name, src, ("Unknown capability " + str(c))))
@@ -6786,11 +6961,11 @@ def xa_air_v_check_req_cap_list(reqs, allowed, fn_name, blk_name, src, ctx, errs
     else:
         r = head(reqs)
         if numberp(r):
-            if ((r == 0) or al_truthy(xa_air_cap_allowed_p(r, allowed))):
+            if (al_num_eq(r, 0) or al_truthy(xa_air_cap_allowed_p(r, allowed))):
                 return xa_air_v_check_req_cap_list(tail(reqs), allowed, fn_name, blk_name, src, ctx, errs)
             else:
                 return xa_air_v_check_req_cap_list(tail(reqs), allowed, fn_name, blk_name, src, ctx, xa_air_v_push_err(errs, fn_name, blk_name, src, xa_cat4("Capability violation in ", ctx, ": requires ", str(r))))
-        elif (xa_air_cap_bit(str(r)) == 0):
+        elif al_num_eq(xa_air_cap_bit(str(r)), 0):
             return xa_air_v_check_req_cap_list(tail(reqs), allowed, fn_name, blk_name, src, ctx, xa_air_v_push_err(errs, fn_name, blk_name, src, xa_cat4("Unknown capability ", str(r), " in ", ctx)))
         elif al_truthy(xa_air_cap_allowed_p(str(r), allowed)):
             return xa_air_v_check_req_cap_list(tail(reqs), allowed, fn_name, blk_name, src, ctx, errs)
@@ -6799,11 +6974,11 @@ def xa_air_v_check_req_cap_list(reqs, allowed, fn_name, blk_name, src, ctx, errs
 
 # Checks whether a single capability, list, or bitmask is permitted by a function's declared capabilities.
 def xa_air_v_check_cap_allowed(req, allowed, fn_name, blk_name, src, ctx, errs):
-    if ((req is None) or (req == 0)):
+    if ((req is None) or al_equal(req, 0)):
         return errs
     elif numberp(allowed):
         if numberp(req):
-            if ((req == 0) or al_truthy(xa_air_cap_allowed_p(req, allowed))):
+            if (al_num_eq(req, 0) or al_truthy(xa_air_cap_allowed_p(req, allowed))):
                 return errs
             else:
                 return xa_air_v_push_err(errs, fn_name, blk_name, src, xa_cat4("Capability violation in ", ctx, ": requires ", format_sexp(req)))
@@ -6811,13 +6986,13 @@ def xa_air_v_check_cap_allowed(req, allowed, fn_name, blk_name, src, ctx, errs):
             mr = xa_air_v_caps_to_mask(req, 0, fn_name, blk_name, src, errs)
             rmask = head(mr)
             e1 = tail(mr)
-            if ((rmask == 0) or al_truthy(xa_air_cap_allowed_p(rmask, allowed))):
+            if (al_num_eq(rmask, 0) or al_truthy(xa_air_cap_allowed_p(rmask, allowed))):
                 return e1
             else:
                 return xa_air_v_push_err(e1, fn_name, blk_name, src, xa_cat4("Capability violation in ", ctx, ": requires ", format_sexp(req)))
         else:
             rmask = xa_air_cap_bit(str(req))
-            if ((rmask is None) or (rmask == 0)):
+            if ((rmask is None) or al_num_eq(rmask, 0)):
                 return xa_air_v_push_err(errs, fn_name, blk_name, src, xa_cat4("Unknown capability ", str(req), " in ", ctx))
             elif al_truthy(xa_air_cap_allowed_p(rmask, allowed)):
                 return errs
@@ -6826,7 +7001,7 @@ def xa_air_v_check_cap_allowed(req, allowed, fn_name, blk_name, src, ctx, errs):
     elif pairp(req):
         return xa_air_v_check_req_cap_list(req, allowed, fn_name, blk_name, src, ctx, errs)
     else:
-        if (xa_air_cap_bit(str(req)) == 0):
+        if al_num_eq(xa_air_cap_bit(str(req)), 0):
             return xa_air_v_push_err(errs, fn_name, blk_name, src, xa_cat4("Unknown capability ", str(req), " in ", ctx))
         elif al_truthy(xa_air_cap_allowed_p(str(req), allowed)):
             return errs
@@ -6839,12 +7014,12 @@ def xa_air_v_check_attr_caps(attrs, allowed, fn_name, blk_name, src, opstr, errs
         return cons(has_cap, errs)
     else:
         a = head(attrs)
-        if (pairp(a) and (str(head(a)) == "cap") and pairp(tail(a))):
+        if (pairp(a) and al_equal(str(head(a)), "cap") and pairp(tail(a))):
             e1 = xa_air_v_check_cap_allowed(nth(1, a), allowed, fn_name, blk_name, src, opstr, errs)
             return xa_air_v_check_attr_caps(tail(attrs), allowed, fn_name, blk_name, src, opstr, e1, True)
-        elif (pairp(a) and (str(head(a)) == "caps")):
+        elif (pairp(a) and al_equal(str(head(a)), "caps")):
             e1 = xa_air_v_check_cap_allowed(tail(a), allowed, fn_name, blk_name, src, opstr, errs)
-            return xa_air_v_check_attr_caps(tail(attrs), allowed, fn_name, blk_name, src, opstr, e1, (has_cap if al_truthy(has_cap) else (not (tail(a) is None))))
+            return xa_air_v_check_attr_caps(tail(attrs), allowed, fn_name, blk_name, src, opstr, e1, (has_cap if al_truthy(has_cap) else al_bool((not (tail(a) is None)))))
         else:
             return xa_air_v_check_attr_caps(tail(attrs), allowed, fn_name, blk_name, src, opstr, errs, has_cap)
 
@@ -6858,14 +7033,14 @@ def xa_air_v_check_op_caps_eff(op, args, attrs, src, priv_p, fn_caps, fn_map, fn
     has_attr_eff = head(aeres)
     attr_eff = tail(aeres)
     extra_cap = xa_air_v_op_extra_cap(info)
-    e0 = (xa_air_v_push_err(errs, fn_name, blk_name, src, ("Privileged op " + (opstr + " requires privileged module"))) if ((priv_p is None) and (not ((op_flags & 1024) == 0))) else errs)
-    e1 = (e0 if al_truthy(priv_p) else (lambda ea: (lambda cr: (lambda has_cap: (lambda eb: (lambda ec: ((lambda pa: (ec if ((not (pa is None)) and (not (tail(pa) is None))) else xa_air_v_check_cap_allowed("dyn", fn_caps, fn_name, blk_name, src, opstr, ec)))(xa_air_v_get_attr(attrs, "pure")) if ((opstr == "call.clo") or (opstr == "tailcall.clo") or (opstr == "h.mv.call")) else ((lambda cname: (lambda ch: (ec if (ch is None) else xa_air_v_check_cap_allowed(xa_air_fn_caps(xa_sb_get_val(cname, fn_map)), fn_caps, fn_name, blk_name, src, xa_cat3(opstr, " ", cname), ec)))((None if (cname is None) else xa_sb_has_p(cname, fn_map))))(xa_air_v_callee_name(args)) if (opstr == "h.clo.new") else ec)))((xa_air_v_push_err(eb, fn_name, blk_name, src, "l.sys requires explicit (cap ...) attribute in non-privileged module") if ((opstr == "l.sys") and (has_cap is None)) else eb)))(tail(cr)))(head(cr)))(xa_air_v_check_attr_caps(attrs, fn_caps, fn_name, blk_name, src, opstr, ea, None)))(xa_air_v_check_cap_allowed(extra_cap, fn_caps, fn_name, blk_name, src, opstr, e0)))
+    e0 = (xa_air_v_push_err(errs, fn_name, blk_name, src, ("Privileged op " + (opstr + " requires privileged module"))) if ((priv_p is None) and (not al_num_eq((op_flags & 1024), 0))) else errs)
+    e1 = (e0 if al_truthy(priv_p) else (lambda ea: (lambda cr: (lambda has_cap: (lambda eb: (lambda ec: ((lambda pa: (ec if ((not (pa is None)) and (not (tail(pa) is None))) else xa_air_v_check_cap_allowed("dyn", fn_caps, fn_name, blk_name, src, opstr, ec)))(xa_air_v_get_attr(attrs, "pure")) if (al_equal(opstr, "call.clo") or al_equal(opstr, "tailcall.clo") or al_equal(opstr, "h.mv.call")) else ((lambda cname: (lambda ch: (ec if (ch is None) else xa_air_v_check_cap_allowed(xa_air_fn_caps(xa_sb_get_val(cname, fn_map)), fn_caps, fn_name, blk_name, src, xa_cat3(opstr, " ", cname), ec)))((None if (cname is None) else xa_sb_has_p(cname, fn_map))))(xa_air_v_callee_name(args)) if al_equal(opstr, "h.clo.new") else ec)))((xa_air_v_push_err(eb, fn_name, blk_name, src, "l.sys requires explicit (cap ...) attribute in non-privileged module") if (al_equal(opstr, "l.sys") and (has_cap is None)) else eb)))(tail(cr)))(head(cr)))(xa_air_v_check_attr_caps(attrs, fn_caps, fn_name, blk_name, src, opstr, ea, None)))(xa_air_v_check_cap_allowed(extra_cap, fn_caps, fn_name, blk_name, src, opstr, e0)))
     if al_truthy(xa_air_v_call_op_p(opstr)):
         cname = xa_air_v_callee_name(args)
-        is_nontail = ((opstr == "call") or (opstr == "call.u"))
+        is_nontail = (al_equal(opstr, "call") or al_equal(opstr, "call.u"))
         call_trap = (32 if al_truthy(is_nontail) else 0)
         callee = (None if (cname is None) else xa_sb_get_val(cname, fn_map))
-        rec_div = (64 if (cname == fn_name) else 0)
+        rec_div = (64 if al_equal(cname, fn_name) else 0)
         if (callee is None):
             return cons((((used_eff | op_eff) | attr_eff) | call_trap), e1)
         else:
@@ -6873,11 +7048,11 @@ def xa_air_v_check_op_caps_eff(op, args, attrs, src, priv_p, fn_caps, fn_map, fn
             u2 = ((((used_eff | ceff) | attr_eff) | call_trap) | rec_div)
             e2 = (e1 if al_truthy(priv_p) else xa_air_v_check_cap_allowed(xa_air_fn_caps(callee), fn_caps, fn_name, blk_name, src, xa_cat3(opstr, " ", cname), e1))
             return cons(u2, e2)
-    elif ((opstr == "call.rt") or (opstr == "tailcall.rt")):
-        call_trap = (32 if (opstr == "call.rt") else 0)
+    elif (al_equal(opstr, "call.rt") or al_equal(opstr, "tailcall.rt")):
+        call_trap = (32 if al_equal(opstr, "call.rt") else 0)
         u1 = (((used_eff | attr_eff) | call_trap) if (al_truthy(priv_p) and al_truthy(has_attr_eff)) else (((used_eff | op_eff) | attr_eff) | call_trap))
         return cons(u1, e1)
-    elif ((opstr == "call.clo") or (opstr == "h.mv.call")):
+    elif (al_equal(opstr, "call.clo") or al_equal(opstr, "h.mv.call")):
         return cons((((used_eff | op_eff) | attr_eff) | 32), e1)
     else:
         return cons(((used_eff | op_eff) | attr_eff), e1)
@@ -6940,7 +7115,7 @@ def xa_air_v_check_caps_and_effects(fn, mod_attrs, allow_priv_p, fn_map, rpo, su
     loop_div = (64 if ((xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "total") is None) and al_truthy(xa_air_v_has_back_edge_p(rpo, succs_m, rpo_num))) else 0)
     used_eff = (head(res) | loop_div)
     e1 = tail(res)
-    if ((used_eff & decl_eff) == used_eff):
+    if al_num_eq((used_eff & decl_eff), used_eff):
         return e1
     else:
         missing = al_wrap(((used_eff | decl_eff) - decl_eff))
@@ -6964,11 +7139,11 @@ def xa_air_v_verify_fn_opts(fn, mod_attrs, fn_map, data_map, allow_priv_p):
     e0b = (xa_air_v_push_err(e0a, fn_name, None, None, "Function attr entry requires privileged module") if ((priv_p is None) and al_truthy(xa_air_v_has_attr_p(fattrs, "entry"))) else e0a)
     e1a = xa_air_v_check_fn_rets(frets, 0, fn_name, e0b)
     rmvc = xa_air_v_count_mv_types(frets, 0, 0)
-    e1b = (xa_air_v_push_err(e1a, fn_name, None, None, "Function attr var-results requires eight val result slots") if (al_truthy(xa_air_v_has_attr_p(fattrs, "var-results")) and (not (frets == ["val", "val", "val", "val", "val", "val", "val", "val"]))) else e1a)
+    e1b = (xa_air_v_push_err(e1a, fn_name, None, None, "Function attr var-results requires eight val result slots") if (al_truthy(xa_air_v_has_attr_p(fattrs, "var-results")) and (not al_equal(frets, ["val", "val", "val", "val", "val", "val", "val", "val"]))) else e1a)
     e1 = xa_air_v_check_mv_counts(head(rmvc), tail(rmvc), "Function return signature", fn_name, None, None, e1b)
     if (nb <= 0):
         errs = reverse(xa_air_v_push_err(e1, fn_name, None, None, "Function has no basic blocks"))
-        return [(errs is None), errs]
+        return [al_bool((errs is None)), errs]
     else:
         blk0 = xa_air_v_blk_at(blocks, 0)
         e2 = xa_air_v_check_entry_params_loop(fparams, xa_air_blk_params(blk0), 0, fn_name, xa_air_blk_name(blk0), e1)
@@ -6990,27 +7165,27 @@ def xa_air_v_verify_fn_opts(fn, mod_attrs, fn_map, data_map, allow_priv_p):
         rpo_num = xa_air_v_build_rpo_num(rpo, 0, {})
         idom = xa_air_v_compute_idom_loop(rpo, preds_m, xa_sb_put(0, 0, {}), rpo_num)
         e6 = xa_air_v_check_dom_blks(blocks, 0, nb, rpo_num, valtbl, idom, htargets_m, fn_name, e5)
-        uses_m = (xa_air_v_count_fn_uses(blocks, 0, nb, valtbl, {}) if (not ((feat_mask & 24) == 0)) else {})
+        uses_m = (xa_air_v_count_fn_uses(blocks, 0, nb, valtbl, {}) if (not al_num_eq((feat_mask & 24), 0)) else {})
         e7 = xa_air_v_check_unique_blks_uses(blocks, 0, nb, in_edges_m, valtbl, uses_m, fn_name, e6)
-        rres = xa_air_v_check_regions_cfg(fn, ordered_vars, (not ((feat_mask & 1) == 0)), succs_m, e7)
+        rres = xa_air_v_check_regions_cfg(fn, ordered_vars, al_bool((not al_num_eq((feat_mask & 1), 0))), succs_m, e7)
         rstack_m = head(rres)
         e8 = tail(rres)
-        do_young_wb = (allow_priv_p if al_truthy(allow_priv_p) else (not ((feat_mask & 4) == 0)))
-        do_p1 = (allow_priv_p if al_truthy(allow_priv_p) else (not ((feat_mask & 2) == 0)))
+        do_young_wb = (allow_priv_p if al_truthy(allow_priv_p) else al_bool((not al_num_eq((feat_mask & 4), 0))))
+        do_p1 = (allow_priv_p if al_truthy(allow_priv_p) else al_bool((not al_num_eq((feat_mask & 2), 0))))
         hptrs = (xa_air_v_compute_heap_ptrs(blocks, edges_m) if al_truthy(do_young_wb) else {})
         e9 = (xa_air_v_check_young_and_wb(fn, rpo, rpo_num, succs_m, in_edges_m, hptrs, fn_map, priv_p, ordered_vars, e8) if al_truthy(do_young_wb) else e8)
-        e10 = xa_air_v_check_p1_and_alloc_ext(fn, rpo_num, rstack_m, fn_map, priv_p, ordered_vars, do_p1, do_young_wb, e9)
-        e11 = (xa_air_v_check_consume_uses(fn, rpo_num, rstack_m, ordered_vars, uses_m, e10) if (not ((feat_mask & 8) == 0)) else e10)
+        e10 = xa_air_v_check_p1_and_alloc_ext(fn, rpo_num, rstack_m, data_map, fn_map, priv_p, ordered_vars, do_p1, do_young_wb, e9)
+        e11 = (xa_air_v_check_consume_uses(fn, rpo_num, rstack_m, ordered_vars, uses_m, e10) if (not al_num_eq((feat_mask & 8), 0)) else e10)
         e12 = xa_air_v_check_caps_and_effects(fn, mod_attrs, allow_priv_p, fn_map, rpo, succs_m, rpo_num, e11)
         errs = reverse(e12)
-        return [(errs is None), errs]
+        return [al_bool((errs is None)), errs]
 
 # Verifies a single AIR function with privileged mode enabled and an empty static data map.
 def xa_air_verify_fn(fn, mod_attrs, fn_map):
     return xa_air_v_verify_fn_opts(fn, mod_attrs, fn_map, {}, True)
 
 # Builds the module's static data label map while checking for duplicate labels, valid kinds, and valid payloads.
-def xa_air_v_build_data_map(data_list, data_map, errs):
+def xa_air_v_build_data_map_opts(data_list, data_map, priv_p, errs):
     if (data_list is None):
         return cons(data_map, errs)
     else:
@@ -7022,7 +7197,11 @@ def xa_air_v_build_data_map(data_list, data_map, errs):
         e1 = (errs if (not al_truthy(xa_sb_has_p(lbl, data_map))) else xa_air_v_push_err(errs, "<module>", None, None, ("Duplicate data label " + lbl)))
         e2 = (e1 if (al_truthy(xa_air_data_kind_valid_p(kind)) or al_truthy(xa_air_type_valid_p(kind))) else xa_air_v_push_err(e1, "<module>", None, None, xa_cat4("Invalid data kind ", kind, " on ", lbl)))
         e3 = (e2 if ((has_pl is None) or al_truthy(xa_air_v_data_payload_ok_p(kind, payload))) else xa_air_v_push_err(e2, "<module>", None, None, xa_cat4("Invalid ", kind, " data payload on ", lbl)))
-        return xa_air_v_build_data_map(tail(data_list), xa_sb_put(lbl, kind, data_map), e3)
+        e4 = (xa_air_v_push_err(e3, "<module>", None, None, ("Raw data section requires privileged module on " + lbl)) if ((priv_p is None) and al_equal(kind, "raw")) else e3)
+        return xa_air_v_build_data_map_opts(tail(data_list), xa_sb_put(lbl, kind, data_map), priv_p, e4)
+
+def xa_air_v_build_data_map(data_list, data_map, errs):
+    return xa_air_v_build_data_map_opts(data_list, data_map, True, errs)
 
 # Builds the module's function lookup table while rejecting duplicate function names.
 def xa_air_v_build_fn_map(funcs, fn_map, errs):
@@ -7038,7 +7217,7 @@ def xa_air_v_build_fn_map(funcs, fn_map, errs):
 
 # Identifies runtime-reserved linker labels (_start, rt_gc_entry, xa_init_program) forbidden as entry aliases.
 def xa_air_v_reserved_entry_lbl_p(lbl):
-    return ((lbl == "_start") or ((lbl == "rt_gc_entry") or (lbl == "xa_init_program")))
+    return (al_equal(lbl, "_start") or (al_equal(lbl, "rt_gc_entry") or al_equal(lbl, "xa_init_program")))
 
 # Validates exported (entry ...) alias names against duplicates, function names, and reserved labels.
 def xa_air_v_check_entry_names_loop(xs, fn_name, fn_map, seen_aliases, errs):
@@ -7064,7 +7243,7 @@ def xa_air_v_check_fn_entry_aliases(attrs, fn_name, fn_map, seen_aliases, errs):
         return cons(seen_aliases, errs)
     else:
         it = head(attrs)
-        if (pairp(it) and (string_downcase(str(head(it))) == "entry") and pairp(tail(it))):
+        if (pairp(it) and al_equal(string_downcase(str(head(it))), "entry") and pairp(tail(it))):
             res = xa_air_v_check_entry_names_loop(tail(it), fn_name, fn_map, seen_aliases, errs)
             return xa_air_v_check_fn_entry_aliases(tail(attrs), fn_name, fn_map, head(res), tail(res))
         else:
@@ -7094,7 +7273,8 @@ def xa_air_verify_mod_opts(mod, allow_priv_p):
     mod_attrs = xa_air_mod_attrs(mod)
     data_list = xa_air_mod_data(mod)
     ep = ([("[AIR verify] " + (str(xa_air_mod_name(mod)) + ": Module declares privileged attr without allow-privileged-p"))] if ((allow_priv_p is None) and al_truthy(xa_air_v_has_attr_p(mod_attrs, "privileged"))) else None)
-    dm_res = xa_air_v_build_data_map(data_list, {}, ep)
+    mod_priv_p = (xa_air_v_has_attr_p(mod_attrs, "privileged") if al_truthy(allow_priv_p) else None)
+    dm_res = xa_air_v_build_data_map_opts(data_list, {}, mod_priv_p, ep)
     data_map = head(dm_res)
     e0 = tail(dm_res)
     fm_res = xa_air_v_build_fn_map(funcs, {}, e0)
@@ -7103,7 +7283,7 @@ def xa_air_verify_mod_opts(mod, allow_priv_p):
     e1b = xa_air_v_check_all_entry_aliases(funcs, fn_map, {}, e1)
     e2 = xa_air_v_verify_funcs_loop(funcs, mod_attrs, fn_map, data_map, allow_priv_p, e1b)
     errs = reverse(e2)
-    return [(errs is None), errs]
+    return [al_bool((errs is None)), errs]
 
 # Public entry point verifying an unprivileged air-mod record.
 def xa_air_verify_mod(mod):
@@ -7134,7 +7314,7 @@ def xa_air_m4a_check_tc_slots(slots, errs):
         nm = head(s)
         off = nth(1, s)
         info = xa_air_tc_slot_info(nm)
-        e1 = (errs if (pairp(info) and (head(info) == off) and (nth(1, info) is None)) else cons(("tc-slot mismatch: " + nm), errs))
+        e1 = (errs if (pairp(info) and al_equal(head(info), off) and (nth(1, info) is None)) else cons(("tc-slot mismatch: " + nm), errs))
         return xa_air_m4a_check_tc_slots(tail(slots), e1)
 
 # Self-test helper asserting that every negative AIR test case parses cleanly but fails verification.
@@ -7148,6 +7328,17 @@ def xa_air_m4a_check_reject_all(cases, priv_opt, errs):
         pr = xa_air_parse_str(src)
         e1 = (cons((tag + ": parse failed"), errs) if (head(pr) is None) else (lambda vr: (errs if (head(vr) is None) else cons((tag + ": expected reject, got pass"), errs)))(xa_air_verify_mod_opts(tail(pr), priv_opt)))
         return xa_air_m4a_check_reject_all(tail(cases), priv_opt, e1)
+
+def xa_air_m4a_check_pass_all(cases, priv_opt, errs):
+    if (cases is None):
+        return errs
+    else:
+        c = head(cases)
+        tag = head(c)
+        src = nth(1, c)
+        pr = xa_air_parse_str(src)
+        e1 = (cons(xa_cat3(tag, ": parse failed: ", str(tail(pr))), errs) if (head(pr) is None) else (lambda vr: (errs if al_truthy(head(vr)) else cons(xa_cat3(tag, ": expected pass, got ", str(nth(1, vr))), errs)))(xa_air_verify_mod_opts(tail(pr), priv_opt)))
+        return xa_air_m4a_check_pass_all(tail(cases), priv_opt, e1)
 
 # Self-test helper asserting that every malformed AIR test case is rejected by the parser.
 def xa_air_m4a_check_parse_reject(cases, errs):
@@ -7166,7 +7357,7 @@ def xa_air_m4a_selftest():
     e0 = xa_air_m4a_check_tc_slots([["thread-kind", 8], ["old-alt-start", 64], ["old-alt-end", 72], ["semi-size", 80], ["is-major", 96], ["weak-sym-head", 104], ["weak-sym-dirty", 112], ["gc-minor-cnt", 144], ["gc-major-cnt", 152], ["gc-bytes-alloc", 160], ["gc-bytes-live", 168], ["non-main", 272], ["equal-depth", 440], ["fmt-depth", 448], ["errbuf", 65536], ["efw", 66560]], None)
     priv_src = "(air-module m4a_priv\n              (attrs privileged)\n              (data d_bytes bytes \"abc\")\n              (data d_bytes_list bytes (65 66 67))\n              (data d_raw raw (1 2 3 4))\n              (data d_str string \"ok\")\n              (func helper ((x val)) -> (val)\n                (attrs (effects alloc move hp) (caps))\n                (block entry ((x val))\n                  (= (c val) (h.cons x x))\n                  (ret c)))\n              (func rt_priv_fn ((x val) (n i64)) -> (val)\n                (attrs (effects read write alloc move hp trap div sync) noguard (entry \"rt_b_not\" \"rt_b_not2\"))\n                (block entry ((x val) (n i64))\n                  (= (hp0 i64) (l.hp.get))\n                  (= (hl0 i64) (l.hl.get))\n                  (= (fp0 i64) (l.fp.get))\n                  (= (sa i64) (l.sym.addr (sym rt_symtab)))\n                  (= (p0 ptr) (l.i64.to.ptr hp0))\n                  (= (p1 ptr) (l.ptr.add p0 (i 8)))\n                  (= (i1 i64) (l.ptr.to.i64 p1))\n                  (l.hp.set hp0)\n                  (l.hl.set hl0)\n                  (l.memcpy p1 p0 (i 8))\n                  (l.memset p1 (i 0) (i 8))\n                  (= (_wr i64) (l.sys write (i 1) p0 (i 8)))\n                  (= (ap ptr) (l.addr x))\n                  (= (ai i64) (l.ptr.to.i64 ap))\n                  (= (_c val) (call helper x))\n                  (= (ap2 ptr) (l.i64.to.ptr ai))\n                  (= (ap3 ptr) (l.ptr.add ap2 (i 8)))\n                  (l.store val ap3 (i 0) x)\n                  (= (abuf ptr) (l.alloca (i 24)))\n                  (l.store i64 abuf (i 0) (i 99))\n                  (= (abuf_i i64) (l.ptr.to.i64 abuf))\n                  (l.icache.flush abuf_i (i 32))\n                  (= (_stx i64) (l.sys statx (i -100) abuf (i 0) (i 0) abuf))\n                  (= (_prc i64) (l.sys prctl (i 15) abuf_i (i 0) (i 0) (i 0)))\n                  (= (_sec i64) (l.sys seccomp (i 0) (i 0) abuf))\n                  (= (_cr i64) (l.sys close_range (i 3) (i 10) (i 0)))\n                  (= (_fc i64) (l.sys fchmod (i 3) (i 420)))\n                  (= (_fca i64) (l.sys fchmodat (i -100) abuf (i 420) (i 0)))\n                  (= (_ac4 i64) (l.sys accept4 (i 3) abuf abuf (i 0)))\n                  (= (_prl i64) (l.sys prlimit64 (i 0) (i 7) abuf abuf))\n                  (= (v0 val) (l.val.from.i64 n))\n                  (= (tc0 i64) (l.tc.load i64 (sym gc-minor-cnt)))\n                  (l.tc.store i64 (sym gc-minor-cnt) tc0)\n                  (l.tc.store i64 (sym old-alt-start) n)\n                  (ret v0))))"
     p1 = xa_air_parse_str(priv_src)
-    e1 = (cons(("priv-parse: " + str(tail(p1))), e0) if (head(p1) is None) else (lambda s1: (lambda p2: (lambda vpriv: (lambda vunpriv: (lambda e_rt: (lambda e_vp: (e_vp if (head(vunpriv) is None) else cons("priv-mod unexpectedly passed unpriv verify", e_vp)))((e_rt if al_truthy(head(vpriv)) else cons(("priv-verify failed: " + str(nth(1, vpriv))), e_rt))))((e0 if (al_truthy(head(p2)) and (s1 == xa_air_print_mod(tail(p2)))) else cons("priv-roundtrip mismatch", e0))))(xa_air_verify_str(s1)))(xa_air_verify_str_priv(s1)))(xa_air_parse_str(s1)))(xa_air_print_mod(tail(p1))))
+    e1 = (cons(("priv-parse: " + str(tail(p1))), e0) if (head(p1) is None) else (lambda s1: (lambda p2: (lambda vpriv: (lambda vunpriv: (lambda e_rt: (lambda e_vp: (e_vp if (head(vunpriv) is None) else cons("priv-mod unexpectedly passed unpriv verify", e_vp)))((e_rt if al_truthy(head(vpriv)) else cons(("priv-verify failed: " + str(nth(1, vpriv))), e_rt))))((e0 if (al_truthy(head(p2)) and al_equal(s1, xa_air_print_mod(tail(p2)))) else cons("priv-roundtrip mismatch", e0))))(xa_air_verify_str(s1)))(xa_air_verify_str_priv(s1)))(xa_air_parse_str(s1)))(xa_air_print_mod(tail(p1))))
     pos_unpriv_tc = xa_air_verify_str("(air-module m_unpriv_tc\n                (func f () -> (val)\n                  (attrs (effects read) (caps))\n                  (block entry ()\n                    (= (v val) (l.tc.load extra-args (i 0)))\n                    (ret v))))")
     e1b = (e1 if al_truthy(head(pos_unpriv_tc)) else cons(("pos-unpriv-tc failed: " + str(nth(1, pos_unpriv_tc))), e1))
     neg_unpriv = [["unpriv-ptr-to-i64", "(air-module m (func f ((p ptr)) -> (i64) (attrs (effects) (caps)) (block entry ((p ptr)) (= (r i64) (l.ptr.to.i64 p)) (ret r))))"], ["unpriv-i64-to-ptr", "(air-module m (func f ((n i64)) -> (ptr) (attrs (effects) (caps)) (block entry ((n i64)) (= (p ptr) (l.i64.to.ptr n)) (ret p))))"], ["unpriv-ptr-add", "(air-module m (func f ((p ptr) (n i64)) -> (ptr) (attrs (effects) (caps)) (block entry ((p ptr) (n i64)) (= (r ptr) (l.ptr.add p n)) (ret r))))"], ["unpriv-val-from-i64", "(air-module m (func f ((n i64)) -> (val) (attrs (effects) (caps)) (block entry ((n i64)) (= (r val) (l.val.from.i64 n)) (ret r))))"], ["unpriv-hp-get", "(air-module m (func f () -> (i64) (attrs (effects read) (caps)) (block entry () (= (r i64) (l.hp.get)) (ret r))))"], ["unpriv-hp-set", "(air-module m (func f ((n i64)) -> (i64) (attrs (effects hp) (caps)) (block entry ((n i64)) (l.hp.set n) (ret n))))"], ["unpriv-hl-get", "(air-module m (func f () -> (i64) (attrs (effects read) (caps)) (block entry () (= (r i64) (l.hl.get)) (ret r))))"], ["unpriv-hl-set", "(air-module m (func f ((n i64)) -> (i64) (attrs (effects hp) (caps)) (block entry ((n i64)) (l.hl.set n) (ret n))))"], ["unpriv-fp-get", "(air-module m (func f () -> (i64) (attrs (effects read) (caps)) (block entry () (= (r i64) (l.fp.get)) (ret r))))"], ["unpriv-sym-addr", "(air-module m (func f () -> (i64) (attrs (effects) (caps)) (block entry () (= (r i64) (l.sym.addr (sym rt_symtab))) (ret r))))"], ["unpriv-noguard", "(air-module m (func f ((n i64)) -> (i64) (attrs (effects) noguard (caps)) (block entry ((n i64)) (ret n))))"], ["unpriv-entry", "(air-module m (func f ((n i64)) -> (i64) (attrs (effects) (entry \"bad\") (caps)) (block entry ((n i64)) (ret n))))"], ["unpriv-entry-upper", "(air-module m (func f ((n i64)) -> (i64) (attrs (effects) (\"ENTRY\" \"foo\") (caps)) (block entry ((n i64)) (ret n))))"], ["unpriv-tc-caps-mask", "(air-module m (func f ((n i64)) -> (i64) (attrs (effects write) (caps)) (block entry ((n i64)) (l.tc.store caps-mask n) (ret n))))"], ["unpriv-tc-neg-idx", "(air-module m (func f ((v val)) -> (val) (attrs (effects write) (caps)) (block entry ((v val)) (l.tc.store extra-args (i -2) v) (ret v))))"], ["unpriv-tc-oob-idx", "(air-module m (func f () -> (val) (attrs (effects read) (caps)) (block entry () (= (v val) (l.tc.load extra-args (i 1024))) (ret v))))"], ["unpriv-tc-dyn-idx", "(air-module m (func f ((dyn_i i64)) -> (val) (attrs (effects read) (caps)) (block entry ((dyn_i i64)) (= (v val) (l.tc.load extra-args dyn_i)) (ret v))))"], ["unpriv-alloca", "(air-module m (func f () -> (ptr) (attrs (effects) (caps)) (block entry () (= (p ptr) (l.alloca (i 16))) (ret p))))"], ["unpriv-icache-flush", "(air-module m (func f ((a i64) (n i64)) -> (i64) (attrs (effects sync) (caps)) (block entry ((a i64) (n i64)) (l.icache.flush a n) (ret a))))"]]
@@ -7179,8 +7370,12 @@ def xa_air_m4a_selftest():
     e3c = (e3b if (head(ast_bad_data) is None) else cons("ast-bad-data unexpectedly verified", e3b))
     bad_entry = xa_air_parse_str("(air-module m (func f () -> () (attrs (entry)) (block entry () (ret))))")
     e4 = (e3c if (head(bad_entry) is None) else cons("empty (entry) unexpectedly parsed", e3c))
-    if (e4 is None):
+    r1_neg_unpriv = [["r1-3a-fill-raw-pair", "(air-module t_af\n                  (func f () -> (val)\n                    (attrs (effects alloc move hp))\n                    (block entry ()\n                      (= (p ptr) (l.alloc.fill (i 24) (i 6152) (i 1)))\n                      (= (v val) (l.tag p (i 1)))\n                      (ret v))))"], ["r1-3a-fill-raw-vec", "(air-module t_af_vec\n                  (func f () -> (val)\n                    (attrs (effects alloc move hp))\n                    (block entry ()\n                      (= (p ptr) (l.alloc.fill (i 65536) (i 16777320) (i 1)))\n                      (= (v val) (l.tag p (i 5)))\n                      (ret v))))"], ["r1-3b-dyn-sz-const-hdr", "(air-module t_af2\n                  (func f ((n i64)) -> (val)\n                    (attrs (effects write alloc move hp))\n                    (block entry ((n i64))\n                      (= (p ptr) (l.alloc n (i 6152)))\n                      (l.store.wb (type val) p (i 8) nil)\n                      (l.store.wb (type val) p (i 16) nil)\n                      (= (v val) (l.tag p (i 1)))\n                      (ret v))))"], ["r1-3b-fill-dyn-sz-const-hdr", "(air-module t_af2b\n                  (func f ((n i64)) -> (val)\n                    (attrs (effects alloc move hp))\n                    (block entry ((n i64))\n                      (= (p ptr) (l.alloc.fill n (i 6152) nil))\n                      (= (v val) (l.tag p (i 1)))\n                      (ret v))))"], ["r1-3c-dyn-hdr-unpriv", "(air-module t_af3\n                  (func f ((h i64)) -> (val)\n                    (attrs (effects alloc move hp))\n                    (block entry ((h i64))\n                      (= (p ptr) (l.alloc (i 24) h))\n                      (= (v val) (l.tag p (i 1)))\n                      (ret v))))"], ["r1-7-vmovemask-bad-imm-type", "(air-module t_mm_bad\n                  (func f ((p ptr)) -> (i64)\n                    (attrs (effects read))\n                    (block entry ((p ptr))\n                      (= (v (vec i64 2)) (v.load (type (vec i64 2)) p (i 0)))\n                      (= (m i64) (v.movemask (type (vec i32 4)) v))\n                      (ret m))))"], ["r1-7-vreduce-bad-imm-type", "(air-module t_red_bad\n                  (func f ((p ptr)) -> (i64)\n                    (attrs (effects read))\n                    (block entry ((p ptr))\n                      (= (v (vec i64 2)) (v.load (type (vec i64 2)) p (i 0)))\n                      (= (r i64) (v.reduce (sym min) (type (vec i32 4)) v))\n                      (ret r))))"], ["rev-c1-fill-raw-data", "(air-module e1\n                  (data bad raw 956347510529)\n                  (func f () -> (val)\n                    (attrs (effects alloc move hp))\n                    (block entry ()\n                      (= (p ptr) (l.alloc.fill (i 24) (i 6152) (data bad)))\n                      (= (v val) (l.tag p (i 1)))\n                      (ret v))))"], ["rev-c1-fill-f64-data", "(air-module e1f\n                  (data badf f64 1.5000000000000002)\n                  (func f () -> (val)\n                    (attrs (effects alloc move hp))\n                    (block entry ()\n                      (= (p ptr) (l.alloc.fill (i 24) (i 6152) (data badf)))\n                      (= (v val) (l.tag p (i 1)))\n                      (ret v))))"], ["rev-c1-store-f64-data", "(air-module e1s\n                  (data badf f64 1.5000000000000002)\n                  (func f () -> (val)\n                    (attrs (effects write alloc move hp))\n                    (block entry ()\n                      (= (p ptr) (l.alloc (i 24) (i 6152)))\n                      (l.store (type val) p (i 8) (data badf))\n                      (l.store (type val) p (i 16) nil)\n                      (= (v val) (l.tag p (i 1)))\n                      (ret v))))"], ["rev-c2-small-pair", "(air-module e3\n                  (func f () -> (val)\n                    (attrs (effects alloc move hp))\n                    (block entry ()\n                      (= (p ptr) (l.alloc.fill (i 8) (i 2056) nil))\n                      (= (v val) (l.tag p (i 1)))\n                      (ret v))))"], ["rev-c2-small-cell", "(air-module e3c\n                  (func f () -> (val)\n                    (attrs (effects alloc move hp))\n                    (block entry ()\n                      (= (p ptr) (l.alloc.fill (i 8) (i 2088) nil))\n                      (= (v val) (l.tag p (i 5)))\n                      (ret v))))"], ["rev-c3-vec-fill-no-len", "(air-module e4\n                  (func f () -> (val)\n                    (attrs (effects alloc move hp))\n                    (block entry ()\n                      (= (big val) (h.const (i 10000)))\n                      (= (p ptr) (l.alloc.fill (i 32) (i 8296) big))\n                      (= (v val) (l.tag p (i 5)))\n                      (ret v))))"], ["rev-c3-vec-fill-oob-len", "(air-module e4b\n                  (func f () -> (val)\n                    (attrs (effects write alloc move hp))\n                    (block entry ()\n                      (= (p ptr) (l.alloc.fill (i 32) (i 8296) nil))\n                      (l.store (type i64) p (i 8) (i 3))\n                      (= (v val) (l.tag p (i 5)))\n                      (ret v))))"], ["rev-c3-empty-vec-no-len", "(air-module e4c\n                  (func f () -> (val)\n                    (attrs (effects alloc move hp))\n                    (block entry ()\n                      (= (p ptr) (l.alloc (i 16) (i 4200)))\n                      (= (v val) (l.tag p (i 5)))\n                      (ret v))))"], ["rev-c3-clo-fill", "(air-module e5b\n                  (func f () -> (val)\n                    (attrs (effects alloc move hp))\n                    (block entry ()\n                      (= (z val) (h.const (i 0)))\n                      (= (p ptr) (l.alloc.fill (i 40) (i 10272) z))\n                      (= (clo val) (l.tag p (i 4)))\n                      (ret clo))))"], ["rev-c3-rawstruct-fill", "(air-module e5r\n                  (func f () -> (val)\n                    (attrs (effects alloc move hp))\n                    (block entry ()\n                      (= (p ptr) (l.alloc.fill (i 24) (i 6264) nil))\n                      (= (v val) (l.tag p (i 5)))\n                      (ret v))))"], ["rev-c4-raw-store-untagged-pair", "(air-module e8\n                  (func f () -> (val)\n                    (attrs (effects write alloc move hp))\n                    (block entry ()\n                      (= (p ptr) (l.alloc.fill (i 24) (i 6152) nil))\n                      (l.store (type i64) p (i 8) (i 956347510529))\n                      (= (v val) (l.tag p (i 1)))\n                      (ret v))))"], ["rev-c4-hdr-store-untagged", "(air-module e8h\n                  (func f () -> (val)\n                    (attrs (effects write alloc move hp))\n                    (block entry ()\n                      (= (p ptr) (l.alloc.fill (i 24) (i 6152) nil))\n                      (l.store (type i64) p (i 0) (i 0))\n                      (= (v val) (l.tag p (i 1)))\n                      (ret v))))"], ["rev-h1-fill-ptr", "(air-module e6\n                  (func f () -> (val)\n                    (attrs (effects alloc move hp))\n                    (block entry ()\n                      (= (p ptr) (l.alloc.fill (i 24) (i 6152) nil))\n                      (= (vp val) (l.tag p (i 1)))\n                      (= (xp ptr) (l.addr vp))\n                      (= (q ptr) (l.alloc.fill (i 32) (i 8328) xp))\n                      (= (vq val) (l.tag q (i 5)))\n                      (ret vq))))"], ["rev-h2-vreduce-bogus-op", "(air-module h2a\n                  (func f ((p ptr)) -> (i64)\n                    (attrs (effects read))\n                    (block entry ((p ptr))\n                      (= (v (vec i64 2)) (v.load (type (vec i64 2)) p (i 0)))\n                      (= (r i64) (v.reduce (sym bogus) v))\n                      (ret r))))"], ["rev-h2-vreduce-two-vecs", "(air-module h2b\n                  (func f ((p ptr)) -> (i64)\n                    (attrs (effects read))\n                    (block entry ((p ptr))\n                      (= (v1 (vec i64 2)) (v.load (type (vec i64 2)) p (i 0)))\n                      (= (v2 (vec i64 2)) (v.load (type (vec i64 2)) p (i 0)))\n                      (= (r i64) (v.reduce v1 v2))\n                      (ret r))))"], ["rev-h2-vreduce-float-and", "(air-module h2c\n                  (func f ((p ptr)) -> (f64)\n                    (attrs (effects read))\n                    (block entry ((p ptr))\n                      (= (vf (vec f64 2)) (v.load (type (vec f64 2)) p (i 0)))\n                      (= (r f64) (v.reduce (sym and) vf))\n                      (ret r))))"], ["rev-h3-vmovemask-extra-arg", "(air-module h3a\n                  (func f ((p ptr)) -> (i64)\n                    (attrs (effects read))\n                    (block entry ((p ptr))\n                      (= (v (vec i64 2)) (v.load (type (vec i64 2)) p (i 0)))\n                      (= (m i64) (v.movemask v (i 999)))\n                      (ret m))))"], ["rev-h3-vreduce-extra-arg", "(air-module h3b\n                  (func f ((p ptr)) -> (i64)\n                    (attrs (effects read))\n                    (block entry ((p ptr))\n                      (= (v (vec i64 2)) (v.load (type (vec i64 2)) p (i 0)))\n                      (= (r i64) (v.reduce (sym min) v (i 999)))\n                      (ret r))))"], ["rev-h3-vreduce-type-extra-arg", "(air-module h3c\n                  (func f ((p ptr)) -> (i64)\n                    (attrs (effects read))\n                    (block entry ((p ptr))\n                      (= (v (vec i64 2)) (v.load (type (vec i64 2)) p (i 0)))\n                      (= (r i64) (v.reduce (type (vec i64 2)) v (i 999)))\n                      (ret r))))"]]
+    e5 = xa_air_m4a_check_reject_all(r1_neg_unpriv, None, e4)
+    r1_pos_unpriv = [["r1-3-pos-fill-val-pair", "(air-module t_af_ok1\n                  (func f () -> (val)\n                    (attrs (effects alloc move hp))\n                    (block entry ()\n                      (= (p ptr) (l.alloc.fill (i 24) (i 6152) nil))\n                      (= (v val) (l.tag p (i 1)))\n                      (ret v))))"], ["r1-3-pos-fill-raw-i64vec", "(air-module t_af_ok2\n                  (func f () -> (val)\n                    (attrs (effects alloc move hp))\n                    (block entry ()\n                      (= (p ptr) (l.alloc.fill (i 32) (i 8328) (i 0)))\n                      (= (v val) (l.tag p (i 5)))\n                      (ret v))))"], ["rev-c3-pos-vec-fill-with-len", "(air-module t_af_vec_ok\n                  (func f () -> (val)\n                    (attrs (effects write alloc move hp))\n                    (block entry ()\n                      (= (p ptr) (l.alloc.fill (i 32) (i 8296) nil))\n                      (l.store (type i64) p (i 8) (i 2))\n                      (= (v val) (l.tag p (i 5)))\n                      (ret v))))"], ["rev-h2-pos-vreduce-upper-min", "(air-module t_red_upper\n                  (func f ((p ptr)) -> (i64)\n                    (attrs (effects read))\n                    (block entry ((p ptr))\n                      (= (v (vec i64 2)) (v.load (type (vec i64 2)) p (i 0)))\n                      (= (r i64) (v.reduce \"MIN\" v))\n                      (ret r))))"], ["r1-7-pos-vreduce-sym", "(air-module t_red\n                  (func f ((p ptr)) -> (i64)\n                    (attrs (effects read))\n                    (block entry ((p ptr))\n                      (= (v (vec i64 2)) (v.load (type (vec i64 2)) p (i 0)))\n                      (= (r1 i64) (v.reduce (sym min) v))\n                      (= (r2 i64) (v.reduce (sym add) (type (vec i64 2)) v))\n                      (= (r3 i64) (v.reduce (type (vec i64 2)) v))\n                      (= (r4 i64) (v.reduce v))\n                      (= (s1 i64) (l.add r1 r2))\n                      (= (s2 i64) (l.add r3 r4))\n                      (= (s3 i64) (l.add s1 s2))\n                      (ret s3))))"], ["r1-7-pos-vmovemask-type", "(air-module t_mm\n                  (func f ((p ptr)) -> (i64)\n                    (attrs (effects read))\n                    (block entry ((p ptr))\n                      (= (v (vec i64 2)) (v.load (type (vec i64 2)) p (i 0)))\n                      (= (m1 i64) (v.movemask (type (vec i64 2)) v))\n                      (= (m2 i64) (v.movemask v))\n                      (= (s i64) (l.add m1 m2))\n                      (ret s))))"]]
+    e6 = xa_air_m4a_check_pass_all(r1_pos_unpriv, None, e5)
+    if (e6 is None):
         return [True, "xa-air-m4a-selftest"]
     else:
-        return [None, "xa-air-m4a-selftest", reverse(e4)]
+        return [None, "xa-air-m4a-selftest", reverse(e6)]
 

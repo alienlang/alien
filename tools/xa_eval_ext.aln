@@ -860,9 +860,18 @@
              (xae-intern-toks (cdr toks) m (cons (cons 4 (car hit)) acc)))))
         (t (xae-intern-toks (cdr toks) m (cons tok acc)))))))
 
+;; Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent).
+(def xae-skip-shebang (s n)
+  (if (and (fx>= n 2) (fx= (at s 0) 35) (fx= (at s 1) 33))
+    (let ((nl (xae-skip-comment s 2 n)))
+      (if (fx< nl n) (fx+ nl 1) n))
+    0))
+
 ;; Tokenizes, interns string/BigInt literals for eq parity, and parses Alien source into a form list.
 (def xae-parse-lisp (src)
-  (let ((toks (xae-intern-toks (xae-tok-loop src 0 (len src) nil) (map) nil)))
+  (let* ((n (len src))
+         (start (xae-skip-shebang src n))
+         (toks (xae-intern-toks (xae-tok-loop src start n nil) (map) nil)))
     (xae-parse-loop toks (list nil) (list 0) (list nil))))
 
 ;;; ============================================================================
@@ -4026,6 +4035,7 @@
       (read-file p))))
 
 (xae-def-b-cap xae-b-write-file "write-file" !fs write-file str str)
+(xae-def-b-cap xae-b-append-file "append-file" !fs append-file str str)
 (xae-def-b-cap xae-b-read-line "read-line" !io read-line)
 (xae-def-b-cap xae-b-cli-args "cli-args" !io cli-args)
 (xae-def-b xae-b-format-sexp "format-sexp" xae-format-sexp any)
@@ -6992,10 +7002,10 @@
      (if (has am (sub s 0 i)) t (xae-mac-derived-p s am (fx+ i 1) n)))
     (t (xae-mac-derived-p s am (fx+ i 1) n))))
 
-;; Audits macro expansion output, rejecting emitted __xa_/__xam_ internals and forged __mg_ gensyms.
-(def xae-mac-chk-out-loop (stk args mid am dids)
+;; Audits macro expansion output, rejecting emitted __xa_/__xam_ internals and forged/colliding __mg_ gensyms; returns updated global gensym map.
+(def xae-mac-chk-out-loop (stk args mid am dids gm)
   (if (null stk)
-    t
+    gm
     (let ((x (car stk))
           (rem (cdr stk)))
       (cond
@@ -7007,20 +7017,25 @@
               (xae-raise (cat "Macro output cannot emit internal symbol " (str x))))
              ((and (fx>= (len s) 7) (equal (sub s 0 5) "__mg_"))
               (let ((id (xae-mac-mgid-loop s 5 (len s) 0)))
-                (if (or (< id 0) (= id mid))
-                  (xae-mac-chk-out-loop rem args mid am dids)
-                  (let ((am2 (if (numberp am) (xae-mac-ids-put dids (xae-mac-mg-collect (list args) (map))) am)))
-                    (if (or (has am2 s) (xae-mac-derived-p s am2 7 (len s)))
-                      (xae-mac-chk-out-loop rem args mid am2 dids)
-                      (xae-raise (cat "Macro output cannot emit reserved gensym symbol " (str x))))))))
-             (t (xae-mac-chk-out-loop rem args mid am dids)))))
+                (cond
+                  ((< id 0) (xae-mac-chk-out-loop rem args mid am dids gm))
+                  ((= id mid) (xae-mac-chk-out-loop rem args mid am dids (put gm s mid)))
+                  (t
+                   (let ((am2 (if (numberp am) (xae-mac-ids-put dids (xae-mac-mg-collect (list args) (map))) am)))
+                     (cond
+                       ((has am2 s) (xae-mac-chk-out-loop rem args mid am2 dids gm))
+                       ((and (xae-mac-derived-p s am2 7 (len s))
+                             (let ((ow (get gm s))) (or (null ow) (equal ow mid))))
+                        (xae-mac-chk-out-loop rem args mid am2 dids (put gm s mid)))
+                       (t (xae-raise (cat "Macro output cannot emit reserved gensym symbol " (str x))))))))))
+             (t (xae-mac-chk-out-loop rem args mid am dids gm)))))
         ((pairp x)
          (if (and (symbolp (car x)) (equal (string-downcase (str (car x))) "__xa_vec_lit"))
-           (xae-mac-chk-out-loop (cons (cdr x) rem) args mid am dids)
-           (xae-mac-chk-out-loop (cons (car x) (cons (cdr x) rem)) args mid am dids)))
+           (xae-mac-chk-out-loop (cons (cdr x) rem) args mid am dids gm)
+           (xae-mac-chk-out-loop (cons (car x) (cons (cdr x) rem)) args mid am dids gm)))
         ((vecp x)
-         (xae-mac-chk-out-loop (xae-push-vec-work x (fx- (len x) 1) rem) args mid am dids))
-        (t (xae-mac-chk-out-loop rem args mid am dids))))))
+         (xae-mac-chk-out-loop (xae-push-vec-work x (fx- (len x) 1) rem) args mid am dids gm))
+        (t (xae-mac-chk-out-loop rem args mid am dids gm))))))
 
 ;; Verifies user source code contains no forbidden __xam_ internal macro symbols.
 (def xae-mac-chk-no-xam (stk)
@@ -7319,8 +7334,8 @@
      (xae-raise (cat "Macro " mname " expects more arguments")))
     (t (xae-mac-bind-args (cdr fixed) rest-sym (cdr args) (cons (cons (car fixed) (car args)) lenv) mname))))
 
-;; Executes one defmacro invocation in the sandboxed macro env with a fresh __xam_mid and audits its output.
-(def xae-mac-apply (mrec args mid menv) (!io !fs !net !exec !actors !jit !try)
+;; Executes one defmacro invocation in the sandboxed macro env with a fresh __xam_mid and audits its output against gm.
+(def xae-mac-apply (mrec args mid menv gm) (!io !fs !net !exec !actors !jit !try)
   (let* ((mname (at mrec 0))
          (fixed (at mrec 1))
          (rest-sym (at mrec 2))
@@ -7337,9 +7352,8 @@
                    (t t)))
          (lenv (xae-mac-bind-args fixed rest-sym args lenv0 mname)))
     (bind (res _ng) (xae-eval-nt body lenv menv)
-      (progn
-        (xae-mac-chk-out-loop (list res) args mid 0 (if (> (len mrec) 4) (at mrec 4) nil))
-        res))))
+      (let ((gm2 (xae-mac-chk-out-loop (list res) args mid 0 (if (> (len mrec) 4) (at mrec 4) nil) gm)))
+        (values res gm2)))))
 
 ;; Macro-expands a list of expressions left-to-right, threading the gensym counter and total expansion budget.
 (def xae-mac-exp-list (xs mmap lex mid tot menv acc) (!io !fs !net !exec !actors !jit !try)
@@ -7530,10 +7544,10 @@
              ((and (has mmap hn) (not (has lex hn)))
               (cond
                 ((fx>= step 256) (xae-raise (cat "Macro expansion depth limit exceeded in " hn)))
-                ((fx>= tot 200000) (xae-raise "Macro expansion count limit exceeded"))
+                ((fx>= (car tot) 200000) (xae-raise "Macro expansion count limit exceeded"))
                 (t
-                 (let ((ex (xae-mac-apply (get mmap hn) args mid menv)))
-                   (xae-mac-exp-expr ex mmap lex (fx+ step 1) (+ mid 1) (fx+ tot 1) menv)))))
+                 (bind (ex gm2) (xae-mac-apply (get mmap hn) args mid menv (cdr tot))
+                   (xae-mac-exp-expr ex mmap lex (fx+ step 1) (+ mid 1) (cons (fx+ (car tot) 1) gm2) menv)))))
              (t
               (bind (na m1 t1) (xae-mac-exp-list args mmap lex mid tot menv nil)
                 (values (cons hd na) m1 t1))))))))))
@@ -7545,8 +7559,10 @@
       (cond
         ((not (xae-proper-list-p f)) (xae-raise (cat "Malformed macro call in " hn)))
         ((fx>= step 256) (xae-raise (cat "Macro expansion depth limit exceeded in " hn)))
-        ((fx>= tot 200000) (xae-raise "Macro expansion count limit exceeded"))
-        (t (xae-mac-exp-top-mac (xae-mac-apply (get mmap hn) (cdr f) mid menv) mmap (fx+ step 1) (+ mid 1) (fx+ tot 1) menv))))
+        ((fx>= (car tot) 200000) (xae-raise "Macro expansion count limit exceeded"))
+        (t
+         (bind (ex gm2) (xae-mac-apply (get mmap hn) (cdr f) mid menv (cdr tot))
+           (xae-mac-exp-top-mac ex mmap (fx+ step 1) (+ mid 1) (cons (fx+ (car tot) 1) gm2) menv)))))
     (values f mid tot)))
 
 ;; Macro-expands inline refinement predicates on typed (name type pred) parameters.
@@ -7737,7 +7753,7 @@
        (bind (menv mmap) (xae-mac-prep-wave forms blocked menv1 (map))
          (if (fx= (len mmap) 0)
            (xae-raise "Macro dependency cycle: no defmacro can expand without another active defmacro")
-           (bind (nforms nid _tot) (xae-mac-exp-top-loop forms mmap start-id 0 menv nil)
+           (bind (nforms nid _tot) (xae-mac-exp-top-loop forms mmap start-id (cons 0 (xae-mac-mg-collect (list forms) (map))) menv nil)
              (xae-mac-run-waves nforms nid (fx+ pass-num 1)))))))))
 
 ;; Pre-macro privacy audit checking that no form (including defmacro bodies) references another module's private symbols.
@@ -7964,6 +7980,9 @@
 
 (xae-def-b-cap xae-b-sys-argv "sys-argv" !io sys-argv)
 (xae-def-b-cap xae-b-sys-stat "sys-stat" !fs-ro sys-stat str)
+(xae-def-b-cap xae-b-sys-lstat "sys-lstat" !fs-ro sys-lstat str)
+(xae-def-b-cap xae-b-sys-readlink "sys-readlink" !fs-ro sys-readlink str)
+(xae-def-b-cap xae-b-sys-getcwd "sys-getcwd" !fs-ro sys-getcwd)
 (xae-def-b-cap xae-b-sys-mkdir "sys-mkdir" !fs sys-mkdir str)
 (xae-def-b-cap xae-b-sys-rename "sys-rename" !fs sys-rename str str)
 (xae-def-b-cap xae-b-sys-unlink "sys-unlink" !fs sys-unlink str)
@@ -8888,6 +8907,7 @@
     (read-file (values (xae-b-read-file arg-vals genv) genv))
     (mmap-file (values (xae-b-read-file arg-vals genv) genv))
     (write-file (values (xae-b-write-file arg-vals genv) genv))
+    (append-file (values (xae-b-append-file arg-vals genv) genv))
     (read-line (values (xae-b-read-line arg-vals genv) genv))
     (cli-args (values (xae-b-cli-args arg-vals genv) genv))
     (print (values (xae-b-print arg-vals genv) genv))
@@ -8905,6 +8925,9 @@
     (xa-jit-call (values (xae-b-xa-jit-call arg-vals genv) genv))
     (sys-argv (values (xae-b-sys-argv arg-vals genv) genv))
     (sys-stat (values (xae-b-sys-stat arg-vals genv) genv))
+    (sys-lstat (values (xae-b-sys-lstat arg-vals genv) genv))
+    (sys-readlink (values (xae-b-sys-readlink arg-vals genv) genv))
+    (sys-getcwd (values (xae-b-sys-getcwd arg-vals genv) genv))
     (sys-mkdir (values (xae-b-sys-mkdir arg-vals genv) genv))
     (sys-rename (values (xae-b-sys-rename arg-vals genv) genv))
     (sys-unlink (values (xae-b-sys-unlink arg-vals genv) genv))
@@ -8936,7 +8959,7 @@
                  string-length string-ref substring string-append string-downcase
                  sha256 hmac-sha256 char-code string-to-symbol symbol-to-string
                  string-to-number number-to-string
-                 funcall apply read-file mmap-file write-file read-line cli-args
+                 funcall apply read-file mmap-file write-file append-file read-line cli-args
                  format-sexp format-program parse-lisp print print-err error)))
          (m2 (xae-reg-builtins m1
                '(vec vec-ref vec-set vec-len vecp
@@ -8948,7 +8971,7 @@
                  fxand fxor fxxor fxshl fxshr
                  spawn self pidp make-pid send recv recv-timeout monitor
                  node-listen node-connect xa-jit-call
-                 sys-argv sys-stat sys-mkdir sys-rename sys-unlink
+                 sys-argv sys-stat sys-lstat sys-readlink sys-getcwd sys-mkdir sys-rename sys-unlink
                  sys-time-ns sys-readdir sys-exec pmap pmap-vec pfold force futurep
                  bytes-skip-ws bytes-scan-atom bytes-find-byte bytes-i64-at
                  slice slicep slice-len slice-ref slice-to-string slice-to-symbol slice-eq
@@ -8979,11 +9002,11 @@
 (def xae-make-pure-env ()
   (let* ((env (xae-make-env-ex nil))
          (bm (xae-del-syms (xae-genv-bindings env)
-               '(read-file mmap-file write-file read-line cli-args
+               '(read-file mmap-file write-file append-file read-line cli-args
                  print print-err bytes-write-file
                  spawn self make-pid send recv recv-timeout monitor
                  node-listen node-connect xa-jit-call
-                 sys-argv sys-stat sys-mkdir sys-rename sys-unlink
+                 sys-argv sys-stat sys-lstat sys-readlink sys-getcwd sys-mkdir sys-rename sys-unlink
                  sys-time-ns sys-readdir sys-exec xa-try))))
     (xae-genv-with-bindings env bm)))
 

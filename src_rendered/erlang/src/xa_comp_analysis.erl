@@ -582,11 +582,14 @@ xa_builtin_info_a(Name) ->
         true -> [2, "rt_b_at", "rt_clo_at"];
         false -> case (Name =:= "append") of
             true -> [-1, "rt_b_append", "rt_clo_append"];
-            false -> case (Name =:= "assoc") of
-                true -> [2, "rt_b_assoc", "rt_clo_assoc"];
-                false -> case (Name =:= "apply") of
-                    true -> [-1, "rt_b_apply", "rt_clo_apply"];
-                    false -> nil
+            false -> case (Name =:= "append-file") of
+                true -> [2, "rt_b_append_file", "rt_clo_append_file"];
+                false -> case (Name =:= "assoc") of
+                    true -> [2, "rt_b_assoc", "rt_clo_assoc"];
+                    false -> case (Name =:= "apply") of
+                        true -> [-1, "rt_b_apply", "rt_clo_apply"];
+                        false -> nil
+                    end
                 end
             end
         end
@@ -1050,19 +1053,28 @@ xa_builtin_info_sy(Name) ->
                     true -> [0, "rt_b_sys_argv", "rt_clo_sys_argv"];
                     false -> case (Name =:= "sys-stat") of
                         true -> [1, "rt_b_sys_stat", "rt_clo_sys_stat"];
-                        false -> case (Name =:= "sys-mkdir") of
-                            true -> [1, "rt_b_sys_mkdir", "rt_clo_sys_mkdir"];
-                            false -> case (Name =:= "sys-rename") of
-                                true -> [2, "rt_b_sys_rename", "rt_clo_sys_rename"];
-                                false -> case (Name =:= "sys-unlink") of
-                                    true -> [1, "rt_b_sys_unlink", "rt_clo_sys_unlink"];
-                                    false -> case (Name =:= "sys-time-ns") of
-                                        true -> [0, "rt_b_sys_time_ns", "rt_clo_sys_time_ns"];
-                                        false -> case (Name =:= "sys-readdir") of
-                                            true -> [1, "rt_b_sys_readdir", "rt_clo_sys_readdir"];
-                                            false -> case (Name =:= "sys-exec") of
-                                                true -> [2, "rt_b_sys_exec", "rt_clo_sys_exec"];
-                                                false -> nil
+                        false -> case (Name =:= "sys-lstat") of
+                            true -> [1, "rt_b_sys_lstat", "rt_clo_sys_lstat"];
+                            false -> case (Name =:= "sys-readlink") of
+                                true -> [1, "rt_b_sys_readlink", "rt_clo_sys_readlink"];
+                                false -> case (Name =:= "sys-getcwd") of
+                                    true -> [0, "rt_b_sys_getcwd", "rt_clo_sys_getcwd"];
+                                    false -> case (Name =:= "sys-mkdir") of
+                                        true -> [1, "rt_b_sys_mkdir", "rt_clo_sys_mkdir"];
+                                        false -> case (Name =:= "sys-rename") of
+                                            true -> [2, "rt_b_sys_rename", "rt_clo_sys_rename"];
+                                            false -> case (Name =:= "sys-unlink") of
+                                                true -> [1, "rt_b_sys_unlink", "rt_clo_sys_unlink"];
+                                                false -> case (Name =:= "sys-time-ns") of
+                                                    true -> [0, "rt_b_sys_time_ns", "rt_clo_sys_time_ns"];
+                                                    false -> case (Name =:= "sys-readdir") of
+                                                        true -> [1, "rt_b_sys_readdir", "rt_clo_sys_readdir"];
+                                                        false -> case (Name =:= "sys-exec") of
+                                                            true -> [2, "rt_b_sys_exec", "rt_clo_sys_exec"];
+                                                            false -> nil
+                                                        end
+                                                    end
+                                                end
                                             end
                                         end
                                     end
@@ -12807,6 +12819,10 @@ xa_op_required_cap(Hname0) ->
                     true -> "actors";
                     false -> nil
                 end;
+                97 -> case (Nm =:= "append-file") of
+                    true -> "fs-rw";
+                    false -> nil
+                end;
                 98 -> case (Nm =:= "bytes-write-file") of
                     true -> "fs-rw";
                     false -> nil
@@ -12848,7 +12864,7 @@ xa_op_required_cap(Hname0) ->
                 end;
                 115 -> case ((Nm =:= "sys-argv") orelse (Nm =:= "sys-time-ns")) of
                     true -> "io";
-                    false -> case ((Nm =:= "sys-stat") orelse (Nm =:= "sys-readdir")) of
+                    false -> case ((Nm =:= "sys-stat") orelse (Nm =:= "sys-readdir") orelse (Nm =:= "sys-lstat") orelse (Nm =:= "sys-readlink") orelse (Nm =:= "sys-getcwd")) of
                         true -> "fs-ro";
                         false -> case ((Nm =:= "sys-mkdir") orelse (Nm =:= "sys-rename") orelse (Nm =:= "sys-unlink")) of
                             true -> "fs-rw";
@@ -21981,11 +21997,10 @@ xa_o2_rw_fixpt_chg(Body, Params, Fseed, Funs, Mset, Globs, Ctxinfo, Tenv0, Sfenv
     Nbody = xa_o2_rw_list(Body, Nshad, Tenv0, Sfenv0, nil, Mset, Globs, Ctxinfo),
     case (Nbody =:= Body) of
         true -> [Nbody | Chg];
-        false ->
-            case (Iter >= 4) of
-                true -> [Nbody | true];
-                false -> xa_o2_rw_fixpt_chg(Nbody, Params, Fseed, Funs, Mset, Globs, Ctxinfo, Tenv0, Sfenv0, (Iter + 1), true)
-            end
+        false -> case (Iter >= 4) of
+            true -> [Nbody | true];
+            false -> xa_o2_rw_fixpt_chg(Nbody, Params, Fseed, Funs, Mset, Globs, Ctxinfo, Tenv0, Sfenv0, (Iter + 1), true)
+        end
     end.
 
 %% Iterates `-O2` bottom-up AST simplification to a fixed point (capped at 4 passes) per function.
@@ -24772,16 +24787,14 @@ xa_o2_bce_avl_true(Nm, Set) ->
 xa_o2_bce_del_key(M, Nm) ->
     case (M =:= nil orelse M =:= []) of
         true -> nil;
-        false ->
-            case maps:is_key(Nm, M) of
-                true ->
-                    M2 = maps:remove(Nm, M),
-                    case (al_len(M2) =:= 0) of
-                        true -> nil;
-                        false -> M2
-                    end;
-                false -> M
-            end
+        false -> case maps:is_key(Nm, M) of
+            true -> M2 = maps:remove(Nm, M),
+            case (al_len(M2) =:= 0) of
+                true -> nil;
+                false -> M2
+            end;
+            false -> M
+        end
     end.
 
 %% Extracts the shadowed-names AVL set from slot 0 of a BCE refinement environment (`benv`).

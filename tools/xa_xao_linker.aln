@@ -2041,18 +2041,24 @@
                            0)))
                   (xal-scan-loop s ni n depth nil nhst hkind hname pc defuns ldefuns top-ord refs nmst))))))
           ((or (fx= c 39) (fx= c 96) (fx= c 44))
-           (let ((ni (if (and (fx= c 44) (fx< (fx+ i 1) n) (fx= (at s (fx+ i 1)) 64))
-                       (fx+ i 2) (fx+ i 1))))
+           (let* ((is-spl (and (fx= c 44) (fx< (fx+ i 1) n) (fx= (at s (fx+ i 1)) 64)))
+                  (ni (if is-spl (fx+ i 2) (fx+ i 1)))
+                  ((nrefs !map) (if is-spl (put refs "xa-std-proper-list-p" t) refs))
+                  (mst-s (if is-spl
+                           (if in-mod
+                             (put mst 13 (put (at mst 13) "xa-std-proper-list-p" t))
+                             (put mst 12 (put (at mst 12) "xa-std-proper-list-p" t)))
+                           mst)))
              (cond
                ((fx= depth bdepth)
-                (xal-scan-loop s ni n depth (or (fx= c 39) (fx= c 96)) 0 0 "" 0 defuns ldefuns top-ord refs mst))
+                (xal-scan-loop s ni n depth (or (fx= c 39) (fx= c 96)) 0 0 "" 0 defuns ldefuns top-ord nrefs mst-s))
                ((xal-scan-in-hdr-p hst)
-                (bind (d2 ld2 to2 nmst) (xal-rec-form-def hkind hname pc (at mst 7) (if (fx= hst 14) (at mst 10) 0) mst defuns ldefuns top-ord)
-                  (xal-scan-loop s ni n depth nil 0 0 "" 0 d2 ld2 to2 refs nmst)))
+                (bind (d2 ld2 to2 nmst) (xal-rec-form-def hkind hname pc (at mst-s 7) (if (fx= hst 14) (at mst-s 10) 0) mst-s defuns ldefuns top-ord)
+                  (xal-scan-loop s ni n depth nil 0 0 "" 0 d2 ld2 to2 nrefs nmst)))
                (t
                 (let* ((nmst0 (if (or (fx= hst 8) (fx= hst 7))
-                                (xal-push-decl-tok mst (sub s i ni))
-                                mst))
+                                (xal-push-decl-tok mst-s (sub s i ni))
+                                mst-s))
                        (nmst (if (and (fx= hst 4) (fx= depth (fx+ bdepth 3)))
                                (put nmst0 8 (fx+ (at nmst0 8) 1))
                                nmst0))
@@ -2060,7 +2066,7 @@
                          (if (or (fx= hst 4) (fx= hst 7) (fx= hst 8) (fx= hst 11))
                            hst
                            0)))
-                  (xal-scan-loop s ni n depth nil nhst hkind hname pc defuns ldefuns top-ord refs nmst))))))
+                  (xal-scan-loop s ni n depth nil nhst hkind hname pc defuns ldefuns top-ord nrefs nmst))))))
           ((fx= c 40)
            (cond
              ((fx= depth bdepth)
@@ -2128,12 +2134,19 @@
                     (is-sym (and (not is-dot) (not is-int)))
                     (raw-tok (if (or is-sym (not (fx= hst 0))) (if (fx= c 124) (xal-bar-name (sub s i e)) (sub s i e)) ""))
                     (tok (if has-up (string-downcase raw-tok) raw-tok))
-                    ((nrefs !map) (if is-sym (put refs tok t) refs))
-                    (mst-tr (if is-sym
+                    (is-uspl (and is-sym (equal tok "unquote-splicing")))
+                    ((nrefs0 !map) (if is-sym (put refs tok t) refs))
+                    ((nrefs !map) (if is-uspl (put nrefs0 "xa-std-proper-list-p" t) nrefs0))
+                    (mst-tr0 (if is-sym
+                               (if in-mod
+                                 (put mst 13 (put (at mst 13) tok t))
+                                 (put mst 12 (put (at mst 12) tok t)))
+                               mst))
+                    (mst-tr (if is-uspl
                               (if in-mod
-                                (put mst 13 (put (at mst 13) tok t))
-                                (put mst 12 (put (at mst 12) tok t)))
-                              mst)))
+                                (put mst-tr0 13 (put (at mst-tr0 13) "xa-std-proper-list-p" t))
+                                (put mst-tr0 12 (put (at mst-tr0 12) "xa-std-proper-list-p" t)))
+                              mst-tr0)))
                (cond
                  ((fx= depth bdepth)
                   (xal-scan-loop s e n depth nil 0 0 "" 0 defuns ldefuns top-ord nrefs mst-tr))
@@ -2237,11 +2250,19 @@
                  (t
                   (xal-scan-loop s e n depth nil 0 0 "" 0 defuns ldefuns top-ord nrefs mst-tr)))))))))))
 
+;; Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent).
+(def xal-skip-shebang (s n)
+  (if (and (fx>= n 2) (fx= (at s 0) 35) (fx= (at s 1) 33))
+    (let ((nl (bytes-find-byte s 2 10)))
+      (if (fx< nl 0) n (fx+ nl 1)))
+    0))
+
 ;; Run the single-pass signature scanner over a source string to produce module/signature metadata.
 (def xal-scan-sigs (src) !try
-  (xal-scan-loop
-    src 0 (len src) 0 nil 0 0 "" 0 (map) (map) nil (map)
-    (vec "" (map) nil (map) (map) (map) nil 0 0 (map) 0 (map) (map) (map))))
+  (let ((n (len src)))
+    (xal-scan-loop
+      src (xal-skip-shebang src n) n 0 nil 0 0 "" 0 (map) (map) nil (map)
+      (vec "" (map) nil (map) (map) (map) nil 0 0 (map) 0 (map) (map) (map)))))
 
 ;; Pack ordered (name . arity) public definitions into binary [u32 slen, name, u32 arity] records.
 (def xal-pack-top-ord-loop (xs acc)
@@ -2389,12 +2410,12 @@
            (xal-dec-sig-entries buf 8 (len buf) cnt (map))))))))
 
 ;;; Format externs alist
-;; Format extern signature alist entries (arity plus optional uniqueness and capability masks) as S-expression strings.
+;; Format extern signature alist entries (arity plus optional uniqueness and capability masks) as safely quoted S-expression strings.
 (def xal-fmt-extern-items (xs acc)
   (if (null xs)
     (reverse acc)
     (let* ((e (car xs))
-           (nm (car e))
+           (nm (format-sexp (car e)))
            (v (cdr e))
            (item (if (pairp v)
                    (let ((ar (car v))
@@ -3491,25 +3512,42 @@
         (cdr iobjs)
         (if (fx= ulen 0) mp (xal-collect-all-uexp-bin ue 0 ulen oi mp))))))
 
-;; Strip the trailing '$u' uniqueness specialization suffix from a mangled symbol name.
-(def xal-strip-uniq-suffix (s)
+;; Return the base name without a trailing '$u' unchecked-entry suffix, or nil if absent.
+(def xal-opt-strip-u (s)
   (let ((n (len s)))
     (if (and (fx>= n 3) (string-eq-at s (fx- n 2) "$u"))
       (sub s 0 (fx- n 2))
-      s)))
+      nil)))
 
-;; Classify a relocation symbol as ('fn . name) or ('clo . name) for cross-unit !unique and capability verification.
+;; Classify a relocation symbol as #(kind raw stripped-or-nil); closures never strip '$u' so '*$u' names cannot evade checks.
 (def xal-parse-rel-sym (sym)
   (let ((n (len sym)))
     (cond
       ((and (fx>= n 5) (string-eq-at sym 0 "xfn:"))
-       (cons 'fn (string-downcase (xal-strip-uniq-suffix (sub sym 4 n)))))
+       (let ((raw (string-downcase (sub sym 4 n))))
+         (vec 'fn raw (xal-opt-strip-u raw))))
       ((and (fx>= n 7) (string-eq-at sym 0 "xa_fn_"))
-       (cons 'fn (string-downcase (xal-strip-uniq-suffix (sub sym 6 n)))))
+       (let ((raw (string-downcase (sub sym 6 n))))
+         (vec 'fn raw (xal-opt-strip-u raw))))
       ((and (fx>= n 6) (string-eq-at sym 0 "xclo:"))
-       (cons 'clo (string-downcase (xal-strip-uniq-suffix (sub sym 5 n)))))
+       (vec 'clo (string-downcase (sub sym 5 n)) nil))
       ((and (fx>= n 8) (string-eq-at sym 0 "xa_clo_"))
-       (cons 'clo (string-downcase (xal-strip-uniq-suffix (sub sym 7 n)))))
+       (vec 'clo (string-downcase (sub sym 7 n)) nil))
+      (t nil))))
+
+;; Verify one candidate function name against global UNIQ_EXPORT masks and the caller's UNIQ_CHECKED set.
+(def xal-check-one-uniq (kind fn oi obj-uchk all-uexp)
+  (let ((exp (get all-uexp fn)))
+    (cond
+      ((null exp) nil)
+      ((eq kind 'clo)
+       (cat "Link error: !unique function " fn " cannot escape as closure across .xao2"))
+      ((not (fx= (car exp) oi))
+       (let ((want (cdr exp))
+             (got (get obj-uchk fn)))
+         (if (and got (fx= got want))
+           nil
+           (cat "Link error: cross-unit !unique contract mismatch for " fn))))
       (t nil))))
 
 ;; Enforce that no !unique function escapes as a cross-unit closure and that every cross-unit caller matches UNIQ_EXPORT.
@@ -3520,21 +3558,14 @@
       (let ((parsed (xal-parse-rel-sym sym)))
         (if (null parsed)
           (xal-check-obj-uniq-rels rbin npos n oi obj-uchk all-uexp)
-          (let* ((kind (car parsed))
-                 (fn (cdr parsed))
-                 (exp (get all-uexp fn)))
-            (cond
-              ((null exp)
-               (xal-check-obj-uniq-rels rbin npos n oi obj-uchk all-uexp))
-              ((eq kind 'clo)
-               (cat "Link error: !unique function " fn " cannot escape as closure across .xao2"))
-              ((not (fx= (car exp) oi))
-               (let ((want (cdr exp))
-                     (got (get obj-uchk fn)))
-                 (if (and got (fx= got want))
-                   (xal-check-obj-uniq-rels rbin npos n oi obj-uchk all-uexp)
-                   (cat "Link error: cross-unit !unique contract mismatch for " fn))))
-              (t (xal-check-obj-uniq-rels rbin npos n oi obj-uchk all-uexp)))))))))
+          (let* ((kind (at parsed 0))
+                 (raw (at parsed 1))
+                 (alt (at parsed 2))
+                 (e1 (xal-check-one-uniq kind raw oi obj-uchk all-uexp)))
+            (if e1
+              e1
+              (let ((e2 (if alt (xal-check-one-uniq kind alt oi obj-uchk all-uexp) nil)))
+                (if e2 e2 (xal-check-obj-uniq-rels rbin npos n oi obj-uchk all-uexp))))))))))
 
 ;; Verify !unique contract consistency for every object's external relocations.
 (def xal-verify-uniq-links-loop (iobjs all-uexp)
@@ -3573,6 +3604,34 @@
            (npic (or any-pic (at obj 21))))
       (xal-collect-cap-info (cdr iobjs) nce nee npic))))
 
+;; Verify one candidate function name against global CAP_EXPORT masks and !dyn closure-escape rules.
+(def xal-check-one-cap (kind fn oi obj-ee obj-cchk all-cexp)
+  (let ((exp (get all-cexp fn)))
+    (if (null exp)
+      nil
+      (let ((owner (car exp))
+            (cmask (cdr exp)))
+        (cond
+          ((eq kind 'clo)
+           (if (fx= owner oi)
+             (if (and (fx> cmask 0) (not obj-ee))
+               (cat "Link error: effectful function " fn " cannot escape as closure across .xao2 without !dyn")
+               nil)
+             (let ((got (get obj-cchk fn)))
+               (cond
+                 ((fx> cmask 0)
+                  (if (and obj-ee (equal got cmask))
+                    nil
+                    (cat "Link error: effectful function " fn " cannot escape as closure across .xao2 without !dyn")))
+                 ((equal got cmask) nil)
+                 (t
+                  (cat "Link error: cross-unit capability mismatch for " fn))))))
+          ((not (fx= owner oi))
+           (if (equal (get obj-cchk fn) cmask)
+             nil
+             (cat "Link error: cross-unit capability mismatch for " fn)))
+          (t nil))))))
+
 ;; Verify cross-unit capability masks and reject effectful closure escapes without !dyn.
 (def xal-check-obj-cap-rels (rbin pos n oi obj-ee obj-cchk all-cexp)
   (if (fx>= pos n)
@@ -3581,35 +3640,14 @@
       (let ((parsed (xal-parse-rel-sym sym)))
         (if (null parsed)
           (xal-check-obj-cap-rels rbin npos n oi obj-ee obj-cchk all-cexp)
-          (let* ((kind (car parsed))
-                 (fn (cdr parsed))
-                 (exp (get all-cexp fn)))
-            (if (null exp)
-              (xal-check-obj-cap-rels rbin npos n oi obj-ee obj-cchk all-cexp)
-              (let ((owner (car exp))
-                    (cmask (cdr exp)))
-                (cond
-                  ((eq kind 'clo)
-                   (if (fx= owner oi)
-                     (if (and (fx> cmask 0) (not obj-ee))
-                       (cat "Link error: effectful function " fn " cannot escape as closure across .xao2 without !dyn")
-                       (xal-check-obj-cap-rels rbin npos n oi obj-ee obj-cchk all-cexp))
-                     (let ((got (get obj-cchk fn)))
-                       (cond
-                         ((fx> cmask 0)
-                          (if (and obj-ee (equal got cmask))
-                            (xal-check-obj-cap-rels rbin npos n oi obj-ee obj-cchk all-cexp)
-                            (cat "Link error: effectful function " fn " cannot escape as closure across .xao2 without !dyn")))
-                         ((equal got cmask)
-                          (xal-check-obj-cap-rels rbin npos n oi obj-ee obj-cchk all-cexp))
-                         (t
-                          (cat "Link error: cross-unit capability mismatch for " fn))))))
-                  ((not (fx= owner oi))
-                   (if (equal (get obj-cchk fn) cmask)
-                     (xal-check-obj-cap-rels rbin npos n oi obj-ee obj-cchk all-cexp)
-                     (cat "Link error: cross-unit capability mismatch for " fn)))
-                  (t
-                   (xal-check-obj-cap-rels rbin npos n oi obj-ee obj-cchk all-cexp)))))))))))
+          (let* ((kind (at parsed 0))
+                 (raw (at parsed 1))
+                 (alt (at parsed 2))
+                 (e1 (xal-check-one-cap kind raw oi obj-ee obj-cchk all-cexp)))
+            (if e1
+              e1
+              (let ((e2 (if alt (xal-check-one-cap kind alt oi obj-ee obj-cchk all-cexp) nil)))
+                (if e2 e2 (xal-check-obj-cap-rels rbin npos n oi obj-ee obj-cchk all-cexp))))))))))
 
 ;; Verify capability contract consistency for every object's external relocations.
 (def xal-verify-cap-links-loop (iobjs all-cexp)
@@ -4405,8 +4443,8 @@
 ;;; Manifest-level content-verified plan key: hashes comp-key + every (path, src-hash16)
 ;; Return the default x86-64 binary plan cache filename (_plan_v2.bin).
 (def xal-plan-file-name () "_plan_v2.bin")
-;; Return the default x86-64 binary signature cache filename (_sigs_v6.bin).
-(def xal-sig-file-name () "_sigs_v6.bin")
+;; Return the default x86-64 binary signature cache filename (_sigs_v7.bin).
+(def xal-sig-file-name () "_sigs_v7.bin")
 
 ;; Return the target-qualified binary plan cache filename so x86-64 and AArch64 caches stay isolated.
 (def xal-plan-file-name-for (target)
@@ -4417,8 +4455,8 @@
 ;; Return the target-qualified binary signature cache filename for the active target architecture.
 (def xal-sig-file-name-for (target)
   (if (or (null target) (equal target "x86_64-linux"))
-    "_sigs_v6.bin"
-    (cat "_sigs_v6_" target ".bin")))
+    "_sigs_v7.bin"
+    (cat "_sigs_v7_" target ".bin")))
 
 ;; Derive the compiler coherence key by SHA-256 hashing the format tag, target, and exact compiler binary bytes.
 (def xal-compiler-cache-key (target comp-bytes)
@@ -4736,16 +4774,69 @@
   (let ((nl (string-find text "\n" pos)))
     (if (fx< nl 0) n nl)))
 
-;; Split an XIF1 'T' trigger line on ASCII spaces into a list of trigger symbol names.
+;; Split an XIF1 'T' trigger line on ASCII spaces and unescape each token, failing closed on malformed escapes.
 (def xal-xif-split-sp (s i n start acc)
   (cond
-    ((fx>= i n) (reverse (if (fx< start n) (cons (sub s start n) acc) acc)))
+    ((fx>= i n)
+     (if (fx< start n)
+       (let ((u (xal-unesc-slice s start n)))
+         (if (null u) (values nil "Malformed interface trigger line") (values (reverse (cons u acc)) nil)))
+       (values (reverse acc) nil)))
     ((fx= (at s i) 32)
-     (xal-xif-split-sp s (fx+ i 1) n (fx+ i 1) (if (fx< start i) (cons (sub s start i) acc) acc)))
+     (if (fx< start i)
+       (let ((u (xal-unesc-slice s start i)))
+         (if (null u)
+           (values nil "Malformed interface trigger line")
+           (xal-xif-split-sp s (fx+ i 1) n (fx+ i 1) (cons u acc))))
+       (xal-xif-split-sp s (fx+ i 1) n (fx+ i 1) acc)))
     (t (xal-xif-split-sp s (fx+ i 1) n start acc))))
 
+;; Reverse single-line XIF1 payload escapes (\\, \n, \r) on s[a,b), returning nil on malformed escapes or raw CR/LF.
+(def xal-xif-unesc-line-loop (s i b start acc)
+  (cond
+    ((fx>= i b) (bytes-concat (reverse (cons (sub s start b) acc))))
+    ((or (fx= (at s i) 10) (fx= (at s i) 13)) nil)
+    ((not (fx= (at s i) 92)) (xal-xif-unesc-line-loop s (fx+ i 1) b start acc))
+    ((fx>= (fx+ i 1) b) nil)
+    (t
+     (let* ((c (at s (fx+ i 1)))
+            (rep (cond ((fx= c 92) "\\") ((fx= c 110) "\n") ((fx= c 114) "\r") (t nil))))
+       (if (null rep)
+         nil
+         (xal-xif-unesc-line-loop s (fx+ i 2) b (fx+ i 2) (cons rep (cons (sub s start i) acc))))))))
+
+;; Decode an escaped XIF1 'M' or 'S' payload slice, returning nil if framing escapes are malformed.
+(def xal-xif-unesc-line (s a b)
+  (if (fx>= a b) nil (xal-xif-unesc-line-loop s a b a nil)))
+
+;; Validate that an unescaped XIF1 'M' payload parses as exactly one __xa_struct_meta or __xa_data_meta form.
+(def xal-xif-valid-meta-p (m) !try
+  (let ((r (xa-try (lambda () (parse-lisp m)))))
+    (if (not (eq (at r 0) 'ok))
+      nil
+      (let ((fs (at r 1)))
+        (and (pairp fs) (null (cdr fs))
+             (let ((f (car fs)))
+               (and (pairp f) (symbolp (car f))
+                    (let ((h (string-downcase (str (car f)))))
+                      (or (equal h "__xa_struct_meta") (equal h "__xa_data_meta"))))))))))
+
+;; Validate that an unescaped XIF1 'S' stub parses as exactly one def/defun matching the declared signature name.
+(def xal-xif-valid-stub-p (name stub) !try
+  (let ((r (xa-try (lambda () (parse-lisp stub)))))
+    (if (not (eq (at r 0) 'ok))
+      nil
+      (let ((fs (at r 1)))
+        (and (pairp fs) (null (cdr fs))
+             (let ((f (car fs)))
+               (and (pairp f) (symbolp (car f))
+                    (let ((h (string-downcase (str (car f)))))
+                      (or (equal h "def") (equal h "defun")))
+                    (pairp (cdr f)) (symbolp (nth 1 f)) (pairp (cdr (cdr f)))
+                    (equal (string-downcase (str (nth 1 f))) (string-downcase name)))))))))
+
 ;;; S line body "name arity stub": returns (vec name arity stub-text) or nil
-(def xal-xif-parse-sig (body)
+(def xal-xif-parse-sig (body) !try
   (let* ((n (len body))
          (s1 (string-find body " " 0)))
     (if (fx<= s1 0)
@@ -4755,11 +4846,17 @@
           ((fx<= s2 (fx+ s1 1)) nil)
           ((not (xal-is-int-slice body (fx+ s1 1) s2)) nil)
           (t
-           (bind (ar ok) (xal-parse-int-slice body (fx+ s1 1) s2)
-             (vec (sub body 0 s1) ar (sub body (fx+ s2 1) n)))))))))
+           (let ((nm (xal-unesc-slice body 0 s1))
+                 (stub (xal-xif-unesc-line body (fx+ s2 1) n)))
+             (if (or (null nm) (null stub))
+               nil
+               (bind (ar ok) (xal-parse-int-slice body (fx+ s1 1) s2)
+                 (if (and ok (fx>= ar 0) (xal-xif-valid-stub-p nm stub))
+                   (vec nm ar stub)
+                   nil))))))))))
 
 ;;; Parses interface text -> (values (vec trigs metas sigs) err). metas: sexp texts, sigs: (vec name ar stub) in order.
-(def xal-xif-parse-loop (text pos n trigs metas sigs)
+(def xal-xif-parse-loop (text pos n trigs metas sigs) !try
   (if (fx>= pos n)
     (values (vec trigs (reverse metas) (reverse sigs)) nil)
     (let* ((e (xal-xif-line-end text pos n))
@@ -4771,9 +4868,15 @@
             ((and (fx> (fx- e pos) 1) (fx= (at text (fx+ pos 1)) 32))
              (cond
                ((fx= c 84)
-                (xal-xif-parse-loop text nxt n (xal-xif-split-sp text (fx+ pos 2) e (fx+ pos 2) nil) metas sigs))
+                (bind (ts terr) (xal-xif-split-sp text (fx+ pos 2) e (fx+ pos 2) nil)
+                  (if terr
+                    (values nil terr)
+                    (xal-xif-parse-loop text nxt n ts metas sigs))))
                ((fx= c 77)
-                (xal-xif-parse-loop text nxt n trigs (cons (sub text (fx+ pos 2) e) metas) sigs))
+                (let ((m (xal-xif-unesc-line text (fx+ pos 2) e)))
+                  (if (and m (xal-xif-valid-meta-p m))
+                    (xal-xif-parse-loop text nxt n trigs (cons m metas) sigs)
+                    (values nil "Malformed interface metadata line"))))
                ((fx= c 83)
                 (let ((sg (xal-xif-parse-sig (sub text (fx+ pos 2) e))))
                   (if sg
@@ -4785,14 +4888,14 @@
             (t (values nil "Unknown interface line"))))))))
 
 ;; Validate the 'XIF1\n' header and parse a cached module interface into triggers, metas, and typed signatures.
-(def xal-xif-parse (text)
+(def xal-xif-parse (text) !try
   (if (not (string-eq-at text 0 "XIF1\n"))
     (values nil "Invalid interface header")
     (xal-xif-parse-loop text 5 (len text) nil nil nil)))
 
 ;; Compute the content-addressed cache filename ('xif_<hash>.xif') for a unit's interface file.
 (def xal-xif-path (cache-dir comp-key h16)
-  (xal-path-join cache-dir (cat "xif_" (xal-hash16-multi (list comp-key "xif2" h16)) ".xif")))
+  (xal-path-join cache-dir (cat "xif_" (xal-hash16-multi (list comp-key "xif3" h16)) ".xif")))
 
 ;; Probe HMAC-authenticated .xif interface files for all units and enqueue 'iface' compile jobs for misses.
 (def xal-xif-collect-loop (orig-paths paths hashes sizes idx comp-key cache-dir compiler-bin secret jobs-rev out-rev) (!fs-ro !try)
@@ -4834,11 +4937,29 @@
 ;;; defining the same name with different layouts would silently share the type
 ;;; tag and confuse every cross-module accessor. Modules that only USE a type
 ;;; carry no meta for it, so they are unaffected.
+;; Unescape the first double-quoted string literal in an XIF1 'M' metadata S-expression.
+(def xal-xif-meta-name-loop (m i n start acc)
+  (cond
+    ((fx>= i n) nil)
+    ((fx= (at m i) 34) (bytes-concat (reverse (cons (sub m start i) acc))))
+    ((fx= (at m i) 92)
+     (if (fx>= (fx+ i 1) n)
+       nil
+       (let* ((c (at m (fx+ i 1)))
+              (rep (cond
+                     ((fx= c 110) "\n")
+                     ((fx= c 116) "\t")
+                     ((fx= c 114) "\r")
+                     ((fx= c 34) "\"")
+                     ((fx= c 92) "\\")
+                     (t (sub m (fx+ i 1) (fx+ i 2))))))
+         (xal-xif-meta-name-loop m (fx+ i 2) n (fx+ i 2) (cons rep (cons (sub m start i) acc))))))
+    (t (xal-xif-meta-name-loop m (fx+ i 1) n start acc))))
+
 ;; Extract the double-quoted struct/data type name from an XIF1 'M' metadata S-expression.
 (def xal-xif-meta-name (m)
-  (let* ((q1 (string-find m "\"" 0))
-         (q2 (if (fx>= q1 0) (string-find m "\"" (fx+ q1 1)) -1)))
-    (if (and (fx>= q1 0) (fx> q2 q1)) (sub m (fx+ q1 1) q2) nil)))
+  (let ((q1 (string-find m "\"" 0)))
+    (if (fx>= q1 0) (xal-xif-meta-name-loop m (fx+ q1 1) (len m) (fx+ q1 1) nil) nil)))
 
 ;; Check one unit's struct/data metadata entries against previously seen type owners to reject cross-file type collisions.
 (def xal-xif-dup-metas (ms idx paths seen)
@@ -4955,14 +5076,14 @@
     acc
     (xal-xif-meta-items-one (cdr metas) (cons (cat "(xif-meta " (car metas) ")\n") acc))))
 
-;; Format sorted referenced sibling signatures into '(xif-sig "<name>" <arity> <stub>)' entries.
+;; Format sorted referenced sibling signatures into '(xif-sig "<name>" <arity> <stub>)' entries with escaped string literals.
 (def xal-xif-sig-items (names smap acc)
   (if (null names)
     acc
     (let ((r (get smap (car names))))
       (xal-xif-sig-items
         (cdr names) smap
-        (cons (bytes-concat (list "(xif-sig \"" (car names) "\" " (str (at r 1)) " " (at r 2) ")\n")) acc)))))
+        (cons (bytes-concat (list "(xif-sig " (format-sexp (car names)) " " (str (at r 1)) " " (at r 2) ")\n")) acc)))))
 
 ;; Pair each fixnum unit index with a dummy value so xal-sort-by-car-fx can sort indices.
 (def xal-xif-pairs (xs acc)
@@ -5101,7 +5222,10 @@
 
 ;; Fast prescan deciding whether a source unit may declare a defmacro requiring cross-file macro expansion.
 (def xal-may-have-defmacro-p (s)
-  (if (null s) nil (xal-may-have-defmacro-loop s 0 (len s) t)))
+  (if (null s)
+    nil
+    (let ((n (len s)))
+      (xal-may-have-defmacro-loop s (xal-skip-shebang s n) n t))))
 
 ;; Check all TOCTOU-verified manifest sources to see if any unit contains a defmacro.
 (def xal-any-has-defmacro-loop (fstats) (!fs-ro !try)
@@ -5252,8 +5376,8 @@
            (exts (xal-sort-by-car-str (xal-xif-drop-self exts-raw (xal-xif-self-names (at selfrec 2) (map)) nil)))
            (ext-bytes (cat (xal-format-externs exts) (xal-xif-text-for idx cbin ibin ictx)))
            (key-parts (if (fx= (len global-decls-h16) 0)
-                        (list compiler-key "xif2" obj-id src-h16 ext-bytes)
-                        (list compiler-key "xif2" obj-id src-h16 ext-bytes global-decls-h16)))
+                        (list compiler-key "xif3" obj-id src-h16 ext-bytes)
+                        (list compiler-key "xif3" obj-id src-h16 ext-bytes global-decls-h16)))
            (key16 (xal-hash16-multi key-parts))
            (raw-stem (xal-strip-ext (xal-path-basename orig-path)))
            (stem (xal-safe-stem raw-stem (cat "eng" (str idx))))
@@ -5786,8 +5910,18 @@
        "Self-test failed: comment or string leaked into referenced_syms")
       ((has df "quoted-fn")
        "Self-test failed: quoted-fn wrongly recorded as defun")
-      ((not (equal ext-str "((ext-fn . 1) (mut 1 . 1) (log1 1 0 . 1) (um 2 1 . 257))\n"))
+      ((not (equal ext-str "((\"ext-fn\" . 1) (\"mut\" 1 . 1) (\"log1\" 1 0 . 1) (\"um\" 2 1 . 257))\n"))
        (cat "Self-test failed: bad format-externs: " ext-str))
+      ((let* ((evil-nm "z . 0)) ((xif-sig \"id-vec\" 1 (def id-vec (v) -> !vec nil))) ;")
+              (evil-ext (xal-format-externs (list (cons evil-nm 0))))
+              (parsed-e (parse-lisp evil-ext)))
+         (not (and (pairp parsed-e) (null (cdr parsed-e))
+                   (pairp (car parsed-e)) (null (cdr (car parsed-e)))
+                   (equal (car (car (car parsed-e))) evil-nm)
+                   (fx= (cdr (car (car parsed-e))) 0))))
+       "Self-test failed: xal-format-externs did not neutralize symbol injection")
+      ((not (has (at (xal-scan-sigs "(def f (xs) `(1 ,@xs))\n") 3) "xa-std-proper-list-p"))
+       "Self-test failed: ,@ splice scanner missed xa-std-proper-list-p ref")
       ((not (xal-is-int-slice "99999999999999999999" 0 20))
        "Self-test failed: BigInt token should scan as integer")
       (t
@@ -5883,8 +6017,8 @@
                                      (not (equal (get umap-mod "um/mu") 1))
                                      (has umap-mod "um/hu"))
                                  "Self-test failed: !unique umask extraction or hash invalidation")
-                                ((or (not (equal ext-u "((mut 1 . 1))\n"))
-                                     (not (equal ext-s "((mut . 1))\n")))
+                                ((or (not (equal ext-u "((\"mut\" 1 . 1))\n"))
+                                     (not (equal ext-s "((\"mut\" . 1))\n")))
                                  (cat "Self-test failed: !unique externs formatting: " ext-u " / " ext-s))
                                 ((or (has cpm-c0 "cfn")
                                      (not (equal (get cpm-c1 "cfn") 1))
@@ -5897,27 +6031,40 @@
                                  "Self-test failed: effect cap cmask scan, hash invalidation, or XSG7 cap round-trip")
                                 (t nil))))))))))))))))))
 
-;;; Interface (XIF1) protocol: trigger/meta/sig lines parse, bad input is rejected
-(def xal-run-self-test-xif ()
+;;; Interface (XIF1) protocol: trigger/meta/sig lines parse, escaped weird names round-trip, bad input is rejected
+(def xal-run-self-test-xif () !try
   (let ((txt (bytes-concat
-               (list "XIF1\n" "T pt make-pt mod:m\n"
+               (list "XIF1\n" "T pt make-pt mod:m a\\sb\n"
                      "M (__xa_struct_meta \"pt\" 1 (0) 0 (any) nil)\n"
-                     "S make-pt 1 (def make-pt ((x any)) -> pt nil)\n"))))
+                     "S make-pt 1 (def make-pt ((x any)) -> pt nil)\n"
+                     "S a\\s\"b 1 (def |a \"b| ((x i64)) -> i64 nil)\n"))))
     (bind (rec err) (xal-xif-parse txt)
       (cond
         (err (cat "Self-test failed: interface parse: " err))
-        ((not (and (equal (at rec 0) (list "pt" "make-pt" "mod:m"))
+        ((not (and (equal (at rec 0) (list "pt" "make-pt" "mod:m" "a b"))
                    (fx= (xal-list-len (at rec 1)) 1)
                    (equal (car (at rec 1)) "(__xa_struct_meta \"pt\" 1 (0) 0 (any) nil)")
-                   (fx= (xal-list-len (at rec 2)) 1)
+                   (fx= (xal-list-len (at rec 2)) 2)
                    (equal (at (car (at rec 2)) 0) "make-pt")
                    (fx= (at (car (at rec 2)) 1) 1)
-                   (equal (at (car (at rec 2)) 2) "(def make-pt ((x any)) -> pt nil)")))
+                   (equal (at (car (at rec 2)) 2) "(def make-pt ((x any)) -> pt nil)")
+                   (equal (at (cadr (at rec 2)) 0) "a \"b")
+                   (equal (xal-xif-meta-name "(__xa_struct_meta \"p\\\"t\" 1)") "p\"t")))
          "Self-test failed: bad interface record")
         (t
-         (bind (_r2 e2) (xal-xif-parse "XIF0\n")
-           (bind (_r3 e3) (xal-xif-parse "XIF1\nS broken\n")
-             (if (and e2 e3) nil "Self-test failed: malformed interface accepted"))))))))
+         (let* ((smap (put (map) "a \"b" (vec 0 1 "(def |a \"b| ((x i64)) -> i64 nil)")))
+                (sits (xal-xif-sig-items (list "a \"b") smap nil))
+                (parsed-s (parse-lisp (car sits))))
+           (if (not (and (pairp parsed-s) (null (cdr parsed-s))
+                         (equal (nth 1 (car parsed-s)) "a \"b")))
+             "Self-test failed: xal-xif-sig-items did not escape quote in name"
+             (bind (_r2 e2) (xal-xif-parse "XIF0\n")
+               (bind (_r3 e3) (xal-xif-parse "XIF1\nS broken\n")
+                 (bind (_r4 e4) (xal-xif-parse "XIF1\nS f 1 (def g (x) nil)\n")
+                   (bind (_r5 e5) (xal-xif-parse "XIF1\nS f 1 (def f (x) nil) (def h () nil)\n")
+                     (bind (_r6 e6) (xal-xif-parse "XIF1\nM (def bogus () 1)\n")
+                       (bind (_r7 e7) (xal-xif-parse "XIF1\nT bad\\q\n")
+                         (if (and e2 e3 e4 e5 e6 e7) nil "Self-test failed: malformed interface accepted"))))))))))))))
 
 ;; Self-test suite verifying cross-unit !unique contract enforcement, closure-escape rejection, and defmacro prescan edge cases.
 (def xal-st-uniq-link-checks () (!fs !exec !actors !try)
@@ -6009,7 +6156,66 @@
                                                 "Self-test failed: defmacro detector broke on semicolon inside |...|")
                                                ((xal-may-have-defmacro-p "(def |f| () 1e999)\n(def |a\\|defmacro| () 1)")
                                                 "Self-test failed: defmacro detector false positive on |...|")
-                                               (t nil)))))))))))))))))))))))))
+                                               (t (xal-st-dollar-u-checks))))))))))))))))))))))))))
+
+;; Verify functions literally named '*$u' cannot bypass cross-unit !unique or capability verification.
+(def xal-st-dollar-u-checks () (!fs !exec !actors !try)
+  (bind (qu1 eu1)
+    (xal-st-cap-roundtrip
+      "XAO1 o_du1_\nINIT NONE\nTEXT_LEN 1\nTEXT_HEX c3\nTEXT_DEF xfn:mut$u 0\nTEXT_DEF xfn:mut$u$u 0\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nUNIQ_EXPORT mut$u 1\nEND\n")
+    (bind (qu2m eu2m)
+      (xal-st-cap-roundtrip
+        "XAO1 o_du2m_\nINIT NONE\nTEXT_LEN 5\nTEXT_HEX e800000000\nTEXT_DEF _start 0\nTEXT_REL32 1 xfn:mut$u\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nEND\n")
+      (bind (qu2u eu2u)
+        (xal-st-cap-roundtrip
+          "XAO1 o_du2u_\nINIT NONE\nTEXT_LEN 5\nTEXT_HEX e800000000\nTEXT_DEF _start 0\nTEXT_REL32 1 xfn:mut$u$u\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nEND\n")
+        (bind (qu2c eu2c)
+          (xal-st-cap-roundtrip
+            "XAO1 o_du2c_\nINIT NONE\nTEXT_LEN 7\nTEXT_HEX 488d0500000000\nTEXT_DEF _start 0\nTEXT_REL32 3 xclo:mut$u\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nEND\n")
+          (bind (qu2k eu2k)
+            (xal-st-cap-roundtrip
+              "XAO1 o_du2k_\nINIT NONE\nTEXT_LEN 5\nTEXT_HEX e800000000\nTEXT_DEF _start 0\nTEXT_REL32 1 xfn:mut$u\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nUNIQ_CHECKED mut$u 1\nEND\n")
+            (bind (qc1 ec1)
+              (xal-st-cap-roundtrip
+                "XAO1 o_dc1_\nINIT NONE\nTEXT_LEN 1\nTEXT_HEX c3\nTEXT_DEF xfn:evil$u 0\nTEXT_DEF xfn:evil$u$u 0\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nCAP_EXPORT evil$u 17\nEND\n")
+              (bind (qc2m ec2m)
+                (xal-st-cap-roundtrip
+                  "XAO1 o_dc2m_\nINIT NONE\nTEXT_LEN 5\nTEXT_HEX e800000000\nTEXT_DEF _start 0\nTEXT_REL32 1 xfn:evil$u\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nEND\n")
+                (bind (qc2u ec2u)
+                  (xal-st-cap-roundtrip
+                    "XAO1 o_dc2u_\nINIT NONE\nTEXT_LEN 5\nTEXT_HEX e800000000\nTEXT_DEF _start 0\nTEXT_REL32 1 xfn:evil$u$u\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nEND\n")
+                  (bind (qc2c ec2c)
+                    (xal-st-cap-roundtrip
+                      "XAO1 o_dc2c_\nINIT NONE\nTEXT_LEN 7\nTEXT_HEX 488d0500000000\nTEXT_DEF _start 0\nTEXT_REL32 3 xclo:evil$u\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nCAP_CHECKED evil$u 17\nEND\n")
+                    (bind (qc2k ec2k)
+                      (xal-st-cap-roundtrip
+                        "XAO1 o_dc2k_\nINIT NONE\nTEXT_LEN 5\nTEXT_HEX e800000000\nTEXT_DEF _start 0\nTEXT_REL32 1 xfn:evil$u\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nCAP_CHECKED evil$u 17\nEND\n")
+                      (if (or eu1 eu2m eu2u eu2c eu2k ec1 ec2m ec2u ec2c ec2k)
+                        "Self-test failed: XAO round-trip error in $u-suffix security test"
+                        (let ((um (xal-verify-uniq-links (xal-idx-list (list qu1 qu2m) 0 nil)))
+                              (uu (xal-verify-uniq-links (xal-idx-list (list qu1 qu2u) 0 nil)))
+                              (uc (xal-verify-uniq-links (xal-idx-list (list qu1 qu2c) 0 nil)))
+                              (uk (xal-verify-uniq-links (xal-idx-list (list qu1 qu2k) 0 nil)))
+                              (cm (xal-verify-cap-links (xal-idx-list (list qc1 qc2m) 0 nil)))
+                              (cu (xal-verify-cap-links (xal-idx-list (list qc1 qc2u) 0 nil)))
+                              (cc (xal-verify-cap-links (xal-idx-list (list qc1 qc2c) 0 nil)))
+                              (ck (xal-verify-cap-links (xal-idx-list (list qc1 qc2k) 0 nil))))
+                          (cond
+                            ((not (equal um "Link error: cross-unit !unique contract mismatch for mut$u"))
+                             (cat "Self-test failed: *$u checked uniq bypass not caught: " (if um um "nil")))
+                            ((not (equal uu "Link error: cross-unit !unique contract mismatch for mut$u"))
+                             (cat "Self-test failed: *$u unchecked uniq bypass not caught: " (if uu uu "nil")))
+                            ((not (equal uc "Link error: !unique function mut$u cannot escape as closure across .xao2"))
+                             (cat "Self-test failed: *$u closure uniq bypass not caught: " (if uc uc "nil")))
+                            (uk (cat "Self-test failed: valid *$u UNIQ_CHECKED rejected: " uk))
+                            ((not (equal cm "Link error: cross-unit capability mismatch for evil$u"))
+                             (cat "Self-test failed: *$u checked cap bypass not caught: " (if cm cm "nil")))
+                            ((not (equal cu "Link error: cross-unit capability mismatch for evil$u"))
+                             (cat "Self-test failed: *$u unchecked cap bypass not caught: " (if cu cu "nil")))
+                            ((not (equal cc "Link error: effectful function evil$u cannot escape as closure across .xao2 without !dyn"))
+                             (cat "Self-test failed: *$u closure cap bypass not caught: " (if cc cc "nil")))
+                            (ck (cat "Self-test failed: valid *$u CAP_CHECKED rejected: " ck))
+                            (t nil)))))))))))))))
 
 ;; Self-test helper round-tripping an XAO1 snippet through XAO1 parse, XAO6 encode, and XAO6 decode.
 (def xal-st-cap-roundtrip (raw)
@@ -6201,11 +6407,19 @@
                 "sample: string/comment/bar-token text leaked into references")
                (t nil)))
          (cp (xal-rc-corpus-path))
-         (e3 (if (null cp) nil (xal-rc-check-text "corpus" (read-file cp)))))
+         (e3 (if (null cp) nil (xal-rc-check-text "corpus" (read-file cp))))
+         (sb-src "#!/usr/bin/env alien-run ; (def in-shebang () 0) \"\n(def sb-f (x) (+ x 1))\n")
+         (e4 (xal-rc-check-text "shebang" sb-src))
+         (sb-refs (at (xal-scan-sigs sb-src) 3))
+         (e5 (if (or (has sb-refs "in-shebang") (has sb-refs "alien-run"))
+               "shebang: shebang line text leaked into references"
+               nil)))
     (cond
       ((not (null e1)) e1)
       ((not (null e2)) e2)
       ((not (null e3)) e3)
+      ((not (null e4)) e4)
+      ((not (null e5)) e5)
       (t nil))))
 
 ;; Execute the full XAO1/XAO6/ELF64 linker self-test, linking and running a synthetic x86-64 binary expecting exit code 42.

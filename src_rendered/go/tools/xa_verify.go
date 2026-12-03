@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 546 fns, 0 structs | 24 effectful]
+// [Alien pure view (go) | 552 fns, 0 structs | 25 effectful]
 // effects: pmap=2
 package alien
 
@@ -760,7 +760,7 @@ func xanImpureOpP(sym any) any {
 		return nil
 	} else {
 		s := stringDowncase(alStr(sym))
-		return alOr(alEqual(s, "defvar"), func() any { return alOr(alEqual(s, "setq"), func() any { return alOr(alEqual(s, "while"), func() any { return alOr(alEqual(s, "print"), func() any { return alOr(alEqual(s, "print-err"), func() any { return alOr(alEqual(s, "read-file"), func() any { return alOr(alEqual(s, "write-file"), func() any { return alOr(alEqual(s, "bytes-write-file"), func() any { return alOr(alEqual(s, "bytes-patch-u32"), func() any { return alOr(alEqual(s, "read-line"), func() any { return alOr(alEqual(s, "mmap-file"), func() any { return alOr(alEqual(s, "cli-args"), func() any { return alOr(alEqual(s, "spawn"), func() any { return alOr(alEqual(s, "pmap"), func() any { return alOr(alEqual(s, "pmap-vec"), func() any { return alOr(alEqual(s, "pfold"), func() any { return alOr(alEqual(s, "future"), func() any { return alOr(alEqual(s, "force"), func() any { return alOr(alEqual(s, "futurep"), func() any { return alOr(alEqual(s, "self"), func() any { return alOr(alEqual(s, "send"), func() any { return alOr(alEqual(s, "recv"), func() any { return alOr(alEqual(s, "recv-timeout"), func() any { return alOr(alEqual(s, "monitor"), func() any { return alOr(alEqual(s, "make-pid"), func() any { return alOr(alEqual(s, "xa-write-elf-raw"), func() any { return alOr(alEqual(s, "xa-try"), func() any { return alOr(alEqual(s, "error"), func() any { return alOr(alEqual(s, "return-val"), func() any { return alOr(alEqual(s, "catch-return"), func() any { return alOr(alEqual(s, "apply"), func() any { return alOr(alEqual(s, "funcall"), func() any { return alOr(xanStrStartsWithP(s, "sys-"), func() any { return alOr(xanStrStartsWithP(s, "unix-"), func() any { return alOr(xanStrStartsWithP(s, "node-"), func() any { return alOr(xanStrStartsWithP(s, "xa-jit-"), func() any { return alOr(xanStrStartsWithP(s, "f64-vec-"), func() any { return (alEqual(s, "f32-vec-dot") || alEqual(s, "f32-vec-sum")) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) })
+		return alOr(alEqual(s, "defvar"), func() any { return alOr(alEqual(s, "setq"), func() any { return alOr(alEqual(s, "while"), func() any { return alOr(alEqual(s, "print"), func() any { return alOr(alEqual(s, "print-err"), func() any { return alOr(alEqual(s, "read-file"), func() any { return alOr(alEqual(s, "write-file"), func() any { return alOr(alEqual(s, "append-file"), func() any { return alOr(alEqual(s, "bytes-write-file"), func() any { return alOr(alEqual(s, "bytes-patch-u32"), func() any { return alOr(alEqual(s, "read-line"), func() any { return alOr(alEqual(s, "mmap-file"), func() any { return alOr(alEqual(s, "cli-args"), func() any { return alOr(alEqual(s, "spawn"), func() any { return alOr(alEqual(s, "pmap"), func() any { return alOr(alEqual(s, "pmap-vec"), func() any { return alOr(alEqual(s, "pfold"), func() any { return alOr(alEqual(s, "future"), func() any { return alOr(alEqual(s, "force"), func() any { return alOr(alEqual(s, "futurep"), func() any { return alOr(alEqual(s, "self"), func() any { return alOr(alEqual(s, "send"), func() any { return alOr(alEqual(s, "recv"), func() any { return alOr(alEqual(s, "recv-timeout"), func() any { return alOr(alEqual(s, "monitor"), func() any { return alOr(alEqual(s, "make-pid"), func() any { return alOr(alEqual(s, "xa-write-elf-raw"), func() any { return alOr(alEqual(s, "xa-try"), func() any { return alOr(alEqual(s, "error"), func() any { return alOr(alEqual(s, "return-val"), func() any { return alOr(alEqual(s, "catch-return"), func() any { return alOr(alEqual(s, "apply"), func() any { return alOr(alEqual(s, "funcall"), func() any { return alOr(xanStrStartsWithP(s, "sys-"), func() any { return alOr(xanStrStartsWithP(s, "unix-"), func() any { return alOr(xanStrStartsWithP(s, "node-"), func() any { return alOr(xanStrStartsWithP(s, "xa-jit-"), func() any { return alOr(xanStrStartsWithP(s, "f64-vec-"), func() any { return (alEqual(s, "f32-vec-dot") || alEqual(s, "f32-vec-sum")) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) })
 	}
 }
 
@@ -1953,7 +1953,7 @@ func xanFlattenModules(forms any) any {
 // Built-in ->> (thread-last) macro expansion (hygienic, runs after module flattening)
 // Reject special forms, keywords, and booleans as step heads inside ->> pipelines.
 func xanThreadBadHeadP(hn any) any {
-	return (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit") || alEqual(hn, "__xan_float") || alEqual(hn, "if") || alEqual(hn, "cond") || alEqual(hn, "case") || alEqual(hn, "match") || alEqual(hn, "recv-match") || alEqual(hn, "let") || alEqual(hn, "let*") || alEqual(hn, "par-let") || alEqual(hn, "mv-let") || alEqual(hn, "bind") || alEqual(hn, "lambda") || alEqual(hn, "progn") || alEqual(hn, "and") || alEqual(hn, "or") || alEqual(hn, "def") || alEqual(hn, "defun") || alEqual(hn, "def-") || alEqual(hn, "defun-local") || alEqual(hn, "struct") || alEqual(hn, "defstruct") || alEqual(hn, "data") || alEqual(hn, "module") || alEqual(hn, "import") || alEqual(hn, "export") || alEqual(hn, "setq") || alEqual(hn, "defvar") || alEqual(hn, "while") || alEqual(hn, "with-arena") || alEqual(hn, "catch-return") || alEqual(hn, "return-val") || alEqual(hn, "values") || alEqual(hn, "future") || alEqual(hn, "map") || alEqual(hn, "->>") || alEqual(hn, "requires") || alEqual(hn, "ensures") || alEqual(hn, "decreases") || alEqual(hn, "law") || alEqual(hn, "bidi-law") || alEqual(hn, "verify-theorem") || alEqual(hn, "nil") || alEqual(hn, "t"))
+	return (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit") || alEqual(hn, "__xan_float") || alEqual(hn, "if") || alEqual(hn, "cond") || alEqual(hn, "case") || alEqual(hn, "match") || alEqual(hn, "recv-match") || alEqual(hn, "let") || alEqual(hn, "let*") || alEqual(hn, "par-let") || alEqual(hn, "mv-let") || alEqual(hn, "bind") || alEqual(hn, "lambda") || alEqual(hn, "progn") || alEqual(hn, "and") || alEqual(hn, "or") || alEqual(hn, "def") || alEqual(hn, "defun") || alEqual(hn, "def-") || alEqual(hn, "defun-local") || alEqual(hn, "struct") || alEqual(hn, "defstruct") || alEqual(hn, "data") || alEqual(hn, "module") || alEqual(hn, "import") || alEqual(hn, "export") || alEqual(hn, "setq") || alEqual(hn, "defvar") || alEqual(hn, "while") || alEqual(hn, "with-arena") || alEqual(hn, "catch-return") || alEqual(hn, "return-val") || alEqual(hn, "values") || alEqual(hn, "future") || alEqual(hn, "map") || alEqual(hn, "->>") || alEqual(hn, "quasiquote") || alEqual(hn, "unquote") || alEqual(hn, "unquote-splicing") || alEqual(hn, "defmacro") || alEqual(hn, "requires") || alEqual(hn, "ensures") || alEqual(hn, "decreases") || alEqual(hn, "law") || alEqual(hn, "bidi-law") || alEqual(hn, "verify-theorem") || alEqual(hn, "nil") || alEqual(hn, "t"))
 }
 
 // Fast-path scan checking whether any form in the AST mentions the ->> thread-last macro.
@@ -8609,6 +8609,61 @@ func xanVcEvalVecLit(st any, n any) any {
 	return alCons(true, []any{[]any{vid, alSym("vec"), s2}})
 }
 
+func xanVcEvalOrSplitBrs(brs any, tbrAcc any, fstAcc any) any {
+	if (brs == nil) {
+		return alCons(true, alCons(reverse(tbrAcc), reverse(fstAcc)))
+	} else {
+		b := alHead(brs)
+		vid := alAt(b, 0)
+		k := alAt(b, 1)
+		s1 := alAt(b, 2)
+		if (!(alEq(k, alSym("bool")))) {
+			return xanErrCat("Expected bool operand in value-position 'or', got ", alStr(k))
+		} else {
+			return xanLetOk((tPr(xanVcPruneStates([]any{xanStAddTne(s1, vid, xanStFalseId())}, nil)))(fPr(xanVcPruneStates([]any{xanStAddTeq(s1, vid, xanStFalseId())}, nil))), func() any {
+	tbrs := xanVcStsToBrs(tPr, vid, alSym("bool"), nil)
+	return xanVcEvalOrSplitBrs(alTail(brs), xanRevAppend(tbrs, tbrAcc), xanRevAppend(fPr, fstAcc))
+}())
+		}
+	}
+}
+
+func xanVcEvalOrOnSts(args any, env any, sts any, genv any, expK any, acc any) any {
+	if (sts == nil) {
+		return alCons(true, reverse(acc))
+	} else {
+		return xanLetOk((r(xanVcEvalOr(args, env, alHead(sts), genv, expK)))(), xanVcEvalOrOnSts(args, env, alTail(sts), genv, expK, xanRevAppend(r, acc)))
+	}
+}
+
+func xanVcEvalOr(args any, env any, st any, genv any, expK any) any {
+	if (args == nil) {
+		return alCons(true, []any{[]any{xanStFalseId(), alSym("bool"), st}})
+	} else if (alTail(args) == nil) {
+		return xanVcEval(alHead(args), env, st, genv, expK)
+	} else {
+		return xanLetOk((er(xanVcEval(alHead(args), env, st, genv, nil)))(sp(xanVcEvalOrSplitBrs(er, nil, nil)), fbrs(xanVcEvalOrOnSts(alTail(args), env, alTail(sp), genv, expK, nil))), alCons(true, xanAppendFast(alHead(sp), fbrs)))
+	}
+}
+
+func xanVcEvalAndOnSts(args any, env any, sts any, genv any, expK any, acc any) any {
+	if (sts == nil) {
+		return alCons(true, reverse(acc))
+	} else {
+		return xanLetOk((r(xanVcEvalAnd(args, env, alHead(sts), genv, expK)))(), xanVcEvalAndOnSts(args, env, alTail(sts), genv, expK, xanRevAppend(r, acc)))
+	}
+}
+
+func xanVcEvalAnd(args any, env any, st any, genv any, expK any) any {
+	if (args == nil) {
+		return alCons(true, []any{[]any{xanStTrueId(), alSym("bool"), st}})
+	} else if (alTail(args) == nil) {
+		return xanVcEval(alHead(args), env, st, genv, expK)
+	} else {
+		return xanLetOk((cr(xanVcEvalCond(alHead(args), env, st, genv)))(tbrs(xanVcEvalAndOnSts(alTail(args), env, alHead(cr), genv, expK, nil)), fbrs(xanVcEvalOnSts(nil, env, alTail(cr), genv, expK, nil))), alCons(true, xanAppendFast(tbrs, fbrs)))
+	}
+}
+
 // Main Symbolic Expression Evaluator -> (cons t (list (vec val-id kind st))) | (cons nil err)
 func xanVcEval(expr any, env any, st any, genv any, expK any) any {
 	if numberp(expr) {
@@ -8665,17 +8720,11 @@ func xanVcEval(expr any, env any, st any, genv any, expK any) any {
 			}
 		} else if alEq(hd, alSym("__xa_vec_lit")) {
 			return xanVcEvalVecLit(st, alen)
-		} else if (alEq(hd, alSym("and")) && (alen == 0)) {
-			return alCons(true, []any{[]any{xanStTrueId(), alSym("bool"), st}})
-		} else if (alEq(hd, alSym("or")) && (alen == 0)) {
-			return alCons(true, []any{[]any{xanStFalseId(), alSym("bool"), st}})
-		} else if ((alEq(hd, alSym("and")) || alEq(hd, alSym("or"))) && (alen == 1)) {
-			return xanVcEval(alHead(args), env, st, genv, expK)
 		} else if alEq(hd, alSym("and")) {
-			return xanVcEval([]any{alSym("if"), alHead(args), alCons(alSym("and"), alTail(args)), nil}, env, st, genv, expK)
+			return xanVcEvalAnd(args, env, st, genv, expK)
 		} else if alEq(hd, alSym("or")) {
-			return xanVcEval([]any{alSym("let"), []any{[]any{alSym("__xan_or"), alHead(args)}}, []any{alSym("if"), alSym("__xan_or"), alSym("__xan_or"), alCons(alSym("or"), alTail(args))}}, env, st, genv, expK)
-		} else if (alEq(hd, alSym("<")) || alEq(hd, alSym("<=")) || alEq(hd, alSym(">")) || alEq(hd, alSym(">=")) || alEq(hd, alSym("=")) || alEq(hd, alSym("fx<")) || alEq(hd, alSym("fx<=")) || alEq(hd, alSym("fx>")) || alEq(hd, alSym("fx>=")) || alEq(hd, alSym("fx=")) || alEq(hd, alSym("equal")) || alEq(hd, alSym("eq")) || alEq(hd, alSym("not")) || alEq(hd, alSym("and")) || alEq(hd, alSym("or")) || alEq(hd, alSym("null")) || alEq(hd, alSym("pairp"))) {
+			return xanVcEvalOr(args, env, st, genv, expK)
+		} else if (alEq(hd, alSym("<")) || alEq(hd, alSym("<=")) || alEq(hd, alSym(">")) || alEq(hd, alSym(">=")) || alEq(hd, alSym("=")) || alEq(hd, alSym("fx<")) || alEq(hd, alSym("fx<=")) || alEq(hd, alSym("fx>")) || alEq(hd, alSym("fx>=")) || alEq(hd, alSym("fx=")) || alEq(hd, alSym("equal")) || alEq(hd, alSym("eq")) || alEq(hd, alSym("not")) || alEq(hd, alSym("null")) || alEq(hd, alSym("pairp"))) {
 			return xanLetOk((cr(xanVcEvalCond(expr, env, st, genv)))(), func() any {
 	tbrs := xanVcStsToBrs(alHead(cr), xanStTrueId(), alSym("bool"), nil)
 	fbrs := xanVcStsToBrs(alTail(cr), xanStFalseId(), alSym("bool"), nil)
@@ -10517,6 +10566,24 @@ func xanStAllRejectedNot(srcs any, idx any) any {
 	}
 }
 
+// !caps: (!io !try)
+func xanStR5OrHygiene() any {
+	okSrc := alCat("(def hygiene-or-false ((__xan_or bool)) -> i64\n", "  (requires (not __xan_or))\n", "  (ensures (= result 0))\n", "  (let ((r (or nil __xan_or))) (if r 1 0)))\n", "(def hygiene-or-true ((__xan_or bool)) -> i64\n", "  (requires __xan_or)\n", "  (ensures (= result 1))\n", "  (let ((r (or nil __xan_or))) (if r 1 0)))\n", "(def hygiene-or-3 ((__xan_or bool) (b bool)) -> i64\n", "  (requires __xan_or)\n", "  (ensures (= result 1))\n", "  (let ((r (or nil b __xan_or))) (if r 1 0)))\n")
+	okR := xanVerifySource(okSrc)
+	badSrcs := []any{"(def capture-or ((__xan_or bool)) -> i64 (ensures (= result 0)) (let ((r (or nil __xan_or))) (if r 1 0)))", "(def oob-via-or ((__xan_or bool)) -> i64 (let ((v (i64-vec-make 1 42)) (r (or nil __xan_or))) (if r (i64-vec-ref v 99) 0)))", "(def capture-or-nested ((__xan_or bool)) -> i64 (ensures (= result 0)) (let ((r (or nil (or nil __xan_or)))) (if r 1 0)))", "(def bad-thread-dm ((x i64)) -> i64 (->> x (defmacro a)))"}
+	badR := xanStAllRejected(badSrcs, 0)
+	ok := alAnd(alHead(okR), func() any { return alHead(badR) })
+	return xanStReport("r5-or-hygiene-fail-closed", ok, func() any {
+	if alTruthy(ok) {
+		return "R5-4 hygienic value-position or: capture-or & oob-via-or fail closed, valid __xan_or specs pass"
+	} else if (alHead(okR) == nil) {
+		return alCat("valid hygiene-or failed: ", alTail(okR))
+	} else {
+		return alTail(badR)
+	}
+}())
+}
+
 // Execute all 9 built-in self-test suites (kernel forgeries, contracts, ADTs, modules, gaps, hardening, equiv, reader, CG).
 // !caps: (!io !try)
 func xanRunSelfTest() any {
@@ -10530,7 +10597,8 @@ func xanRunSelfTest() any {
 	p7 := xanStOptEquiv()
 	p8 := xanStReader()
 	p9 := xanStCallGraph()
-	ok := alAnd(p1, func() any { return alAnd(p2, func() any { return alAnd(p3, func() any { return alAnd(p4, func() any { return alAnd(p5, func() any { return alAnd(p6, func() any { return alAnd(p7, func() any { return alAnd(p8, func() any { return p9 }) }) }) }) }) }) }) })
+	p10 := xanStR5OrHygiene()
+	ok := alAnd(p1, func() any { return alAnd(p2, func() any { return alAnd(p3, func() any { return alAnd(p4, func() any { return alAnd(p5, func() any { return alAnd(p6, func() any { return alAnd(p7, func() any { return alAnd(p8, func() any { return alAnd(p9, func() any { return p10 }) }) }) }) }) }) }) }) })
 	ms := xanFormatMs((sysTimeNs() - t0))
 	print(alCat(func() any { if alTruthy(ok) { return "SELF-TEST ALL PASSED in " }; return "SELF-TEST FAILED in " }(), ms, " ms"))
 	if alTruthy(ok) {

@@ -319,6 +319,7 @@ Enforcement rules:
 Runtime guarantees:
 - **64-deep TLS bump stack**: Arenas may nest up to 64 levels deep per thread.
 - **Cheney evacuation**: On normal exit, only the live return value graph is evacuated to the enclosing arena/nursery; all temporary allocations inside `with-arena` are reclaimed in O(1) without a GC cycle.
+- **Region growth**: On the main thread, a scope that outgrows the 32 MiB nursery keeps bump-allocating into a demand-paged reservation of up to 4x the nursery (128 MiB) instead of copying its live temporaries in a minor GC, so the O(1) exit reset still applies. Past that budget, inside `xa-jit-sandbox`, on actors and pool workers, or under a finite `RLIMIT_AS`/`RLIMIT_DATA`, the normal GC runs; the outermost scope's exit (or the next GC) shrinks the nursery back.
 - **Permanent symbol interning**: Symbols interned inside an arena remain safely allocated in permanent symbol storage.
 - **Safety guards**: Protected by a dirty-write guard, unwind-safe on `catch-return` / errors, and fully accounted against the cumulative `max_bytes` limit (nursery + oldgen + `with-arena`) inside `xa-jit-sandbox`.
 

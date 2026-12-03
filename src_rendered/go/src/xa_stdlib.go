@@ -931,7 +931,20 @@ func xaStdParseRparen(rem any, stk any, kstk any, qstk any) any {
 
 // Tail-recursive Lisp reader entry point lexing and parsing source text into a list of S-expressions.
 func xaStdParseLisp(src any) any {
-	toks := xaStdTokLoop(src, 0, alLen(src), nil)
+	n := alLen(src)
+	start := func() any {
+	if ((n >= 2) && alEqual(charCode(stringRef(src, 0)), 35) && alEqual(charCode(stringRef(src, 1)), 33)) {
+		nl := xaStdSkipComment(src, 2, n)
+		if (nl < n) {
+			return (nl + 1)
+		} else {
+			return n
+		}
+	} else {
+		return 0
+	}
+}()
+	toks := xaStdTokLoop(src, start, n, nil)
 	return xaStdParseLoop(toks, []any{nil}, []any{0}, []any{nil})
 }
 

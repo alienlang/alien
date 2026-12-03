@@ -417,6 +417,13 @@
 ;;; Section 2: Fast SSE2 Pure Tail-Recursive S-Expression Parser
 ;;; ============================================================================
 
+;; Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent).
+(def xar-skip-shebang (s n)
+  (if (and (fx>= n 2) (fx= (at s 0) 35) (fx= (at s 1) 33))
+    (let ((nl (bytes-find-byte s 2 10)))
+      (if (fx< nl 0) n (fx+ nl 1)))
+    0))
+
 ;; Advance past ASCII whitespace and `;`-to-newline comments during raw-source scanning.
 (def xar-skip-ws (s idx n)
   (let ((p (bytes-skip-ws s idx)))
@@ -1938,7 +1945,8 @@
 (def xar-scan-decl-cases (src)
   (if (or (null src) (not (stringp src)))
     (map)
-    (xar-scan-decl-cases-loop src 0 (len src) 0 0 nil nil (map))))
+    (let ((n (len src)))
+      (xar-scan-decl-cases-loop src (xar-skip-shebang src n) n 0 0 nil nil (map)))))
 
 ;; ---- Source Docblock Scanner (depth 0 top-level + depth 1 inside top-level modules) ----
 
@@ -2108,7 +2116,8 @@
 (def xar-scan-docblocks (src)
   (if (or (null src) (not (stringp src)))
     (map)
-    (xar-scan-docblocks-loop src 0 (len src) 0 0 0 0 nil t nil (map))))
+    (let ((n (len src)))
+      (xar-scan-docblocks-loop src (xar-skip-shebang src n) n 0 0 0 0 nil t nil (map)))))
 
 ;; Compute the base PascalCase identifier for a type or variant, honoring original source casing when
 ;; scanned.
@@ -8111,7 +8120,8 @@
 ;; Entry point rewriting raw Alien source text in place with lexical-scope-aware compact alias
 ;; canonicalization.
 (def xar-compact-src-rewrite (src forms)
-  (xar-cs-loop src 0 (len src) (xar-cs-collect-topfns forms) nil nil 0 nil))
+  (let ((n (len src)))
+    (xar-cs-loop src (xar-skip-shebang src n) n (xar-cs-collect-topfns forms) nil nil 0 nil)))
 
 ;; Render compact Alien by preserving original layout/comments via `xar-compact-src-rewrite` inside a
 ;; temporary arena.
