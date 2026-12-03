@@ -437,14 +437,16 @@ fn run_parse_audit(path: &str) {
                     if h == SYM_DEFUN || h == SYM_DEFUN_LOCAL || h == SYM_DEF || h == SYM_DEF_LOCAL {
                         if let Expr::Sym(name) = xs[1] {
                             let mut params = Vec::new();
+                            let mut arity = 0usize;
                             if let Expr::List(ps) = &xs[2] {
+                                arity = ps.len();
                                 for p in ps {
                                     if let Expr::Sym(pid) = *p {
                                         params.push(pid);
                                     }
                                 }
                             }
-                            arities.insert(name, params.len());
+                            arities.insert(name, arity);
                             defun_list.push((params, &xs[3..]));
                             continue;
                         }
