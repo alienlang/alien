@@ -39,33 +39,55 @@
   `(let ((s# ,src))
      (xaf-st-case ,name s# s# ,flags)))
 
+;; Shared type aliases for common formatter containers and pure higher-order callbacks.
+(type xaf-StrList (list str))
+(type xaf-StrSet (map str bool))
+(type xaf-StrMap (map str str))
+(type xaf-ParseRes (pair bool any))
+(type (xaf-Pred a) (fn (a) bool))
+(type (xaf-Cmp a) (fn (a a) bool))
+
 ;; Classify ASCII whitespace bytes (space, tab, LF, CR) for tokenization.
-(def xaf-ws-p (cc)
+(def xaf-ws-p ((cc i64)) -> bool
   (or (fx= cc 32) (fx= cc 9) (fx= cc 10) (fx= cc 13)))
 
 ;; Identify delimiter bytes that terminate plain atoms in the Alien reader grammar.
-(def xaf-delim-p (cc)
+(def xaf-delim-p ((cc i64)) -> bool
   (or (xaf-ws-p cc) (fx= cc 40) (fx= cc 41) (fx= cc 59) (fx= cc 34) (fx= cc 39)
       (fx= cc 44) (fx= cc 96)))
 
 ;; Tail-recursive accumulator measuring list length without stack growth.
-(def xaf-list-len-loop (xs n)
+(def (xaf-list-len-loop a) ((xs (list a)) (n i64)) -> i64
   (if (null xs) n (xaf-list-len-loop (cdr xs) (fx+ n 1))))
 
 ;; Compute proper list length for AST/CST arity and bounds checks.
-(def xaf-list-len (xs)
+(def (xaf-list-len a) ((xs (list a))) -> i64
   (xaf-list-len-loop xs 0))
 
 ;; Prepend reversed elements onto a tail list in linear time.
-(def xaf-rev-append (rxs tail)
+(def (xaf-rev-append a) ((rxs (list a)) (tail (list a))) -> (list a)
   (if (null rxs) tail (xaf-rev-append (cdr rxs) (cons (car rxs) tail))))
 
 ;; Non-destructively concatenate two lists for trivia and AST item splicing.
-(def xaf-append (a b)
-  (xaf-rev-append (reverse a) b))
+(def (xaf-append a) ((xs (list a)) (ys (list a))) -> (list a)
+  (xaf-rev-append (reverse xs) ys))
+
+;; Check whether a pure predicate holds for at least one element of a list.
+(def (xaf-any-p a) ((xs (list a)) (pred (xaf-Pred a))) -> bool
+  (cond
+    ((null xs) nil)
+    ((pred (car xs)) t)
+    (t (xaf-any-p (cdr xs) pred))))
+
+;; Check whether a pure predicate holds for every element of a list.
+(def (xaf-all-p a) ((xs (list a)) (pred (xaf-Pred a))) -> bool
+  (cond
+    ((null xs) t)
+    ((pred (car xs)) (xaf-all-p (cdr xs) pred))
+    (t nil)))
 
 ;; Build an indentation string using 16-, 4-, and 1-space chunks to cut allocations.
-(def xaf-spaces-loop (n acc)
+(def xaf-spaces-loop ((n i64) (acc xaf-StrList)) -> str
   (cond
     ((fx<= n 0) (bytes-concat acc))
     ((fx>= n 16) (xaf-spaces-loop (fx- n 16) (cons "                " acc)))
@@ -73,26 +95,26 @@
     (t (xaf-spaces-loop (fx- n 1) (cons " " acc)))))
 
 ;; Produce an indentation prefix of ASCII spaces for emitted lines.
-(def xaf-spaces (n)
+(def xaf-spaces ((n i64)) -> str
   (if (fx<= n 0) "" (xaf-spaces-loop n nil)))
 
 ;; Scan backward from a byte offset to the preceding newline to find its column.
-(def xaf-line-col-loop (src pos i)
+(def xaf-line-col-loop ((src str) (pos i64) (i i64)) -> i64
   (cond
     ((fx< i 0) pos)
     ((fx= (at src i) 10) (fx- pos (fx+ i 1)))
     (t (xaf-line-col-loop src pos (fx- i 1)))))
 
 ;; Compute the 0-based source column of a token for span-preserving reindentation.
-(def xaf-line-col (src pos)
+(def xaf-line-col ((src str) (pos i64)) -> i64
   (xaf-line-col-loop src pos (fx- pos 1)))
 
 ;; Check whether a rendered fragment spans multiple lines to decide inline vs. block layout.
-(def xaf-has-nl (s)
+(def xaf-has-nl ((s str)) -> bool
   (fx>= (bytes-find-byte s 0 10) 0))
 
 ;; Strip trailing horizontal whitespace and CR bytes from the end of a comment slice.
-(def xaf-trim-right-loop (s i)
+(def xaf-trim-right-loop ((s str) (i i64)) -> str
   (if (fx<= i 0)
     ""
     (let ((c (at s (fx- i 1))))
@@ -101,11 +123,11 @@
         (sub s 0 i)))))
 
 ;; Normalize captured comment text by removing trailing spaces, tabs, and CR.
-(def xaf-trim-right (s)
+(def xaf-trim-right ((s str)) -> str
   (xaf-trim-right-loop s (len s)))
 
 ;; Locate the first newline byte in a string, or -1 if single-line.
-(def xaf-first-nl-pos (s)
+(def xaf-first-nl-pos ((s str)) -> i64
   (bytes-find-byte s 0 10))
 
 ;; Scanner state shared by every raw-text scanner below; it mirrors the builtin reader's tokenizer (parse-lisp) exactly.
@@ -297,9 +319,10 @@
   (if (xaf-is-sym-node nd) (at nd 2) nil))
 
 ;; Extract the lowercased head symbol name of a non-empty list node for form dispatch.
-(def xaf-list-head-low (nd)
-  (if (and (eq (at nd 0) 'list) (pairp (at nd 1)))
-    (xaf-sym-low (xaf-item-node (car (at nd 1))))
+(def xaf-list-head-low ((nd vec))
+  (if (eq (at nd 0) 'list)
+    (let ((hd (list-head-or (at nd 1) nil)))
+      (if (null hd) nil (xaf-sym-low (xaf-item-node hd))))
     nil))
 
 ;; Scan to the matching unescaped closing quote or bar of a string or |symbol| literal.
@@ -543,7 +566,7 @@
                  (xaf-parse-loop src nxt n ls1 nf nq))))))))))
 
 ;; Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent).
-(def xaf-shebang-end (src)
+(def xaf-shebang-end ((src str)) -> i64
   (let ((n (len src)))
     (if (and (fx>= n 2) (fx= (at src 0) 35) (fx= (at src 1) 33))
       (let ((nl (bytes-find-byte src 2 10)))
@@ -585,11 +608,8 @@
          (and (fx> (len s) 1) (fx= (at s 0) 58)))))
 
 ;; Detect keyword arguments in a call so keyword-macro invocations are never threaded.
-(def xaf-has-kw-arg-p (items)
-  (cond
-    ((null items) nil)
-    ((xaf-is-kw-sym-p (xaf-item-node (car items))) t)
-    (t (xaf-has-kw-arg-p (cdr items)))))
+(def xaf-has-kw-arg-p ((items (list vec))) -> bool
+  (xaf-any-p items (lambda (it) (xaf-is-kw-sym-p (xaf-item-node it)))))
 
 ;; Identify calls to user-defined, compiler-internal, or opaque imported macros to block unsafe rewrites.
 (def xaf-is-user-mac-p (hn bound)
@@ -704,9 +724,10 @@
                  ((not (has mmods modn))
                   (xaf-collect-imports-pass2 (cdr items) mmods (put bmap "__xaf_ext_imp__" t)))
                  (t
-                  (let* ((mmacs (get mmods modn))
+                  (let* ((mmacs (get-or mmods modn nil))
                          (rest (cddr xs))
-                         (kw (if (pairp rest) (xaf-sym-low (xaf-item-node (car rest))) nil))
+                         (r0 (list-head-or rest nil))
+                         (kw (if (null r0) nil (xaf-sym-low (xaf-item-node r0))))
                          (b2 (cond
                                ((and (equal kw ":as") (pairp (cdr rest)))
                                 (let ((al (xaf-sym-low (xaf-item-node (cadr rest)))))
@@ -885,12 +906,8 @@
       (t nil))))
 
 ;; Verify that all intermediate arguments in a nested call are pure atoms so unwrapping preserves evaluation order.
-(def xaf-all-pure-atoms-p (items)
-  (cond
-    ((null items) t)
-    ((xaf-pure-atom-p (xaf-item-node (car items)))
-     (xaf-all-pure-atoms-p (cdr items)))
-    (t nil)))
+(def xaf-all-pure-atoms-p ((items (list vec))) -> bool
+  (xaf-all-p items (lambda (it) (xaf-pure-atom-p (xaf-item-node it)))))
 
 ;; Recognize pure constant literals (nil, t, numbers, strings, quoted atoms) safe to deduplicate in guards.
 (def xaf-pure-literal-p (nd)
@@ -966,12 +983,8 @@
        (not (null (xaf-bnd-lhs-sym bnd-nd)))))
 
 ;; Ensure every binding in a let/let* header is well-formed before attempting flattening.
-(def xaf-all-bnds-valid-p (bitems)
-  (cond
-    ((null bitems) t)
-    ((xaf-bnd-valid-p (xaf-item-node (car bitems)))
-     (xaf-all-bnds-valid-p (cdr bitems)))
-    (t nil)))
+(def xaf-all-bnds-valid-p ((bitems (list vec))) -> bool
+  (xaf-all-p bitems (lambda (it) (xaf-bnd-valid-p (xaf-item-node it)))))
 
 ;; Walk parallel `let` bindings checking that no RHS mentions an earlier binder in the same header.
 (def xaf-par-let-seq-safe-loop (bitems seen bound)
@@ -1110,22 +1123,19 @@
 ;;; Flags vector: #(do-letstar do-thread do-cond do-and do-fold-macros)
 
 ;; Split a non-empty list into its leading prefix elements and its final element.
-(def xaf-split-last-loop (xs acc)
+(def (xaf-split-last-loop a) ((xs (list a)) (acc (list a)))
   (if (null (cdr xs))
     (values (reverse acc) (car xs))
     (xaf-split-last-loop (cdr xs) (cons (car xs) acc))))
 
 ;; Check whether a CST item carries any leading or end-of-line comments.
-(def xaf-item-has-cmts-p (it)
+(def xaf-item-has-cmts-p ((it vec)) -> bool
   (or (not (null (xaf-strip-blank-triv (xaf-item-triv it) nil)))
       (fx> (len (xaf-item-eol it)) 0)))
 
 ;; Check whether any item in a list carries comments that would be lost or reordered by a rewrite.
-(def xaf-items-have-cmts-p (items)
-  (cond
-    ((null items) nil)
-    ((xaf-item-has-cmts-p (car items)) t)
-    (t (xaf-items-have-cmts-p (cdr items)))))
+(def xaf-items-have-cmts-p ((items (list vec))) -> bool
+  (xaf-any-p items xaf-item-has-cmts-p))
 
 ;; Match call (fn a1 ... ak target) or nested pure-arg (fn1 a... (fn2 b... target))
 ;; where target does not occur in intermediate args and comments will not be dropped/reordered.
@@ -2062,9 +2072,8 @@
              (let ((mn (xaf-sym-low (xaf-item-node (cadr xs)))))
                (if (null mn)
                  (xaf-collect-scope-defs (cdr items) topdefs mcnts)
-                 (let ((prev (get mcnts mn)))
-                   (xaf-collect-scope-defs (cdr items) topdefs
-                     (put mcnts mn (if (null prev) 1 (fx+ prev 1))))))))
+                 (xaf-collect-scope-defs (cdr items) topdefs
+                   (put mcnts mn (fx+ (map-get-or mcnts mn 0) 1))))))
             ((and (xaf-defun-head-p hn) (pairp (cdr xs)))
              (let ((fn (xaf-type-hdr-name (xaf-item-node (cadr xs)))))
                (xaf-collect-scope-defs (cdr items)
@@ -2088,13 +2097,13 @@
         (xaf-collect-scope-defs (cdr items) topdefs mcnts)))))
 
 ;; Insert a list of string keys into a HAMT map with value `t`.
-(def xaf-put-str-list (ks m)
+(def xaf-put-str-list ((ks xaf-StrList) (m xaf-StrSet)) -> xaf-StrSet
   (if (null ks)
     m
     (xaf-put-str-list (cdr ks) (put m (car ks) t))))
 
 ;; Return the canonical list of macro names exported by standard `lib/macros.aln`.
-(def xaf-macros-exports-list ()
+(def xaf-macros-exports-list () -> xaf-StrList
   (list "when" "unless" "if-let" "when-let" "->" "doto" "let-ok" "cond-let"
         "some->" "as->" "cond->" "and-let*" "let-result" "let-some" "newtype" "do-with"))
 
@@ -2173,7 +2182,7 @@
         (xaf-collect-alias-conflicts (cdr items) mmods amap)))))
 
 ;; Activate a Tier 1 macro (`when`/`unless`/`when-let`/`if-let`) in the fold table unless shadowed or filtered.
-(def xaf-t1-put-if-allowed (t1-map cname pfx onlymap has-only imp-syms alias)
+(def xaf-t1-put-if-allowed ((t1-map xaf-StrMap) (cname str) (pfx str) onlymap has-only (imp-syms xaf-StrSet) alias) -> xaf-StrMap
   (if (or (has t1-map cname)
           (and (null alias) (has imp-syms cname))
           (and has-only (null (get onlymap cname))))
@@ -2237,7 +2246,7 @@
                      (vec t1-new t2-list topdefs mcnts mod-locals imp-syms aliases2 t file-topdefs))))))))))))
 
 ;; Check whether a head symbol matches any currently active Tier 1 macro name (bare or aliased).
-(def xaf-t1-uses-name-p (t1-map nm)
+(def xaf-t1-uses-name-p ((t1-map xaf-StrMap) (nm str)) -> bool
   (or (equal (get t1-map "when") nm)
       (equal (get t1-map "unless") nm)
       (equal (get t1-map "when-let") nm)
@@ -2260,11 +2269,8 @@
 
 ;; Tier 2 harvesting: validate pure quasiquote template macros
 ;; Check string membership in a list (used for gensym scope tracking).
-(def xaf-list-mem-str (xs s)
-  (cond
-    ((null xs) nil)
-    ((equal (car xs) s) t)
-    (t (xaf-list-mem-str (cdr xs) s))))
+(def xaf-list-mem-str ((xs xaf-StrList) (s str)) -> bool
+  (xaf-any-p xs (lambda (x) (equal x s))))
 
 ;; Reject special forms, contracts, and proof directives as Tier 2 foldable macro names.
 (def xaf-t2-reserved-name-p (nm)
@@ -2289,12 +2295,8 @@
             (xaf-t2-parse-params (cdr pitems) (put seen low t) (cons low acc))))))))
 
 ;; Check that all items inside a quoted list literal in a template contain no unquotes or `#` symbols.
-(def xaf-t2-quote-literal-ok-items (items)
-  (cond
-    ((null items) t)
-    ((xaf-t2-quote-literal-ok-p (xaf-item-node (car items)))
-     (xaf-t2-quote-literal-ok-items (cdr items)))
-    (t nil)))
+(def xaf-t2-quote-literal-ok-items ((items (list vec))) -> bool
+  (xaf-all-p items (lambda (it) (xaf-t2-quote-literal-ok-p (xaf-item-node it)))))
 
 ;; Verify a quoted datum inside a Tier 2 template is a pure constant without unquotes or gensym suffixes.
 (def xaf-t2-quote-literal-ok-p (nd)
@@ -4051,15 +4053,15 @@
            (bs (xaf-emit-item-body src it 0)))
       (xaf-emit-top-loop src (cdr items) (cons (cat tr bs "\n") acc)))))
 
-;; The compiler's own reader (builtin parse-lisp) is the oracle for what is valid source. A source it rejects is rejected with
-;; its message; a source it accepts but this CST reader does not is an internal reader disagreement (fail closed); and a
-;; rewritten file that parse-lisp no longer reads is never returned.
-(def xaf-ref-parse (src) !try
-  (let ((r (xa-try (lambda () (parse-lisp src)))))
+;; The compiler's own reader (pure builtin try-parse-lisp) is the oracle for what is valid source. A source it rejects is
+;; rejected with its message; a source it accepts but this CST reader does not is an internal reader disagreement (fail closed);
+;; and a rewritten file that try-parse-lisp no longer reads is never returned.
+(def xaf-ref-parse ((src str)) -> xaf-ParseRes
+  (let ((r (try-parse-lisp src)))
     (if (eq (at r 0) 'ok) (cons t (at r 1)) (cons nil (at r 1)))))
 
 ;; Bar-quote a bare atom (escaping '|' and '\') so a leading `#!` symbol cannot become a byte-0 shebang.
-(def xaf-bar-escape-atom (s i n acc)
+(def xaf-bar-escape-atom ((s str) (i i64) (n i64) (acc xaf-StrList)) -> str
   (if (fx>= i n)
     (bytes-concat (reverse (cons "|" acc)))
     (let ((c (at s i)))
@@ -4069,7 +4071,7 @@
         (t (xaf-bar-escape-atom s (fx+ i 1) n (cons (sub s i (fx+ i 1)) acc)))))))
 
 ;; Guard the first top-level item against starting at byte offset 0 with `#!` when the input had no shebang.
-(def xaf-guard-lead-shebang (sb-pfx items)
+(def xaf-guard-lead-shebang ((sb-pfx str) items)
   (if (or (fx> (len sb-pfx) 0) (null items))
     items
     (let* ((it (car items))
@@ -4085,7 +4087,7 @@
         items))))
 
 ;; Parse, collect scope/macro tables, transform, emit, and re-parse-check a source string.
-(def xaf-format-checked (src flags) !try
+(def xaf-format-checked ((src str) (flags vec))
   (bind (ok items trail) (xaf-parse-cst src)
     (if (null ok)
       (values nil (cat "internal reader disagreement (parse-lisp accepts this source): " items) nil)
@@ -4093,7 +4095,7 @@
              (has-uq (xaf-items-have-uq-or-imp-loop (xaf-push-item-nodes items nil)))
              (init-b (if has-uq (put (map) "__xaf_uq_file__" t) (map))))
         (bind (b0 mmods mexports) (xaf-collect-macros-with-mods items init-b)
-          (if (at flags 4)
+          (if (vec-get-or flags 4 nil)
             (let* ((fctx0 (xaf-build-fold-ctx-init items nil nil))
                    (aconf (xaf-collect-alias-conflicts items mmods (map)))
                    (b1 (put (put (put (put b0 "__xaf_mmods__" mmods)
@@ -4118,7 +4120,7 @@
                          (xaf-emit-triv trail 0 nil))))))))))))
 
 ;; Verify rewritten output still parses and preserves the exact byte-0 shebang prefix (fail closed).
-(def xaf-checked-out (sb-pfx out) !try
+(def xaf-checked-out ((sb-pfx str) (out str))
   (let ((chk (xaf-ref-parse out))
         (out-sb (sub out 0 (xaf-shebang-end out))))
     (cond
@@ -4128,8 +4130,8 @@
        (values nil "internal error: rewritten output altered byte-0 shebang prefix" nil))
       (t (values t t out)))))
 
-;; Public formatting pipeline: validate input via `parse-lisp`, transform, and fail closed on any parse error.
-(def xaf-format-source (src flags) !try
+;; Public formatting pipeline: validate input via pure `try-parse-lisp`, transform, and fail closed on any parse error.
+(def xaf-format-source ((src str) (flags vec))
   (let ((ref (xaf-ref-parse src)))
     (if (car ref)
       (xaf-format-checked src flags)
@@ -4143,7 +4145,7 @@
 ;;; ============================================================================
 
 ;; Lexicographically compare two strings byte-by-byte for deterministic candidate tie-breaking.
-(def xaf-disc-str-cmp-loop (a b i na nb)
+(def xaf-disc-str-cmp-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> i64
   (cond
     ((and (fx>= i na) (fx>= i nb)) 0)
     ((fx>= i na) -1)
@@ -4157,11 +4159,11 @@
          (t (xaf-disc-str-cmp-loop a b (fx+ i 1) na nb)))))))
 
 ;; Compare two canonical template strings to guarantee deterministic MDL ranking order.
-(def xaf-disc-str-cmp (a b)
+(def xaf-disc-str-cmp ((a str) (b str)) -> i64
   (xaf-disc-str-cmp-loop a b 0 (len a) (len b)))
 
 ;; Check that a CLI argument consists solely of ASCII decimal digits.
-(def xaf-disc-all-digits-p (s i n)
+(def xaf-disc-all-digits-p ((s str) (i i64) (n i64)) -> bool
   (if (fx>= i n)
     t
     (let ((c (at s i)))
@@ -4975,13 +4977,11 @@
                  (vec (at s 0) (at s 1) (at s 2) nd bound fctx (at s 6) (at s 7) sz)
                  s))
            (hak (xaf-disc-head-arity-key nd))
-           (prev-s (get site-idx hak))
-           (site-idx1 (put site-idx hak (cons s2 (if (null prev-s) nil prev-s))))
+           (site-idx1 (put site-idx hak (cons s2 (map-get-or site-idx hak nil))))
            (subk (xaf-disc-site-subkey hak nd))
            (site-idx2 (if (null subk)
                         site-idx1
-                        (let ((ps2 (get site-idx1 subk)))
-                          (put site-idx1 subk (cons s2 (if (null ps2) nil ps2)))))))
+                        (put site-idx1 subk (cons s2 (map-get-or site-idx1 subk nil))))))
       (if (or (fx< sz 5) (fx> sz 80))
         (xaf-disc-index-sites (cdr sites) scoped-p site-idx2 bmap bkeys)
         (let* ((anorm (xaf-disc-alpha-norm nd scoped-p))
@@ -5474,7 +5474,7 @@
       (xaf-disc-update-purity (fx+ i 1) hcnt hmap fctx (put pmap i keep)))))
 
 ;; Initialize all hole purity flags to `t` before intersecting across bucket instances.
-(def xaf-disc-init-pure-map (i hcnt pmap)
+(def xaf-disc-init-pure-map ((i i64) (hcnt i64) (pmap (!map i64 bool))) -> (!map i64 bool)
   (if (fx>= i hcnt)
     pmap
     (xaf-disc-init-pure-map (fx+ i 1) hcnt (put pmap i t))))
@@ -5946,7 +5946,7 @@
 ;; --- Deterministic Merge Sort: gain DESC, matches DESC, canon-str ASC ---
 
 ;; Total order comparator ranking candidates by MDL gain DESC, match count DESC, then canonical string ASC.
-(def xaf-disc-cand-better-p (a b)
+(def xaf-disc-cand-better-p ((a vec) (b vec)) -> bool
   (let ((ga (at a 0))
         (gb (at b 0)))
     (cond
@@ -5960,32 +5960,36 @@
            ((fx< ma mb) nil)
            (t (fx< (xaf-disc-str-cmp (at a 4) (at b 4)) 0))))))))
 
-;; Split a candidate list into two alternating halves for deterministic merge sort.
-(def xaf-disc-split-loop (xs left right toggle)
+;; Split a list into two alternating halves for deterministic merge sort.
+(def (xaf-disc-split-loop a) ((xs (list a)) (left (list a)) (right (list a)) (toggle bool))
   (cond
     ((null xs) (values left right))
     (toggle (xaf-disc-split-loop (cdr xs) (cons (car xs) left) right nil))
     (t (xaf-disc-split-loop (cdr xs) left (cons (car xs) right) t))))
 
-;; Merge two sorted candidate lists under `xaf-disc-cand-better-p`.
-(def xaf-disc-merge-loop (xs ys acc)
+;; Merge two sorted lists under a checked binary comparator.
+(def (xaf-disc-merge-loop a) ((xs (list a)) (ys (list a)) (cmp (xaf-Cmp a)) (acc (list a))) -> (list a)
   (cond
     ((null xs) (xaf-rev-append acc ys))
     ((null ys) (xaf-rev-append acc xs))
-    ((xaf-disc-cand-better-p (car xs) (car ys))
-     (xaf-disc-merge-loop (cdr xs) ys (cons (car xs) acc)))
+    ((cmp (car xs) (car ys))
+     (xaf-disc-merge-loop (cdr xs) ys cmp (cons (car xs) acc)))
     (t
-     (xaf-disc-merge-loop xs (cdr ys) (cons (car ys) acc)))))
+     (xaf-disc-merge-loop xs (cdr ys) cmp (cons (car ys) acc)))))
 
-;; Deterministically merge-sort discovered macro candidates.
-(def xaf-disc-sort-cands (xs)
+;; Generic deterministic merge sort parameterized by a checked binary comparator.
+(def (xaf-disc-merge-sort a) ((xs (list a)) (cmp (xaf-Cmp a))) -> (list a)
   (if (or (null xs) (null (cdr xs)))
     xs
     (bind (l r) (xaf-disc-split-loop xs nil nil t)
-      (xaf-disc-merge-loop (xaf-disc-sort-cands l) (xaf-disc-sort-cands r) nil))))
+      (xaf-disc-merge-loop (xaf-disc-merge-sort l cmp) (xaf-disc-merge-sort r cmp) cmp nil))))
 
-;; Take the top-N highest-ranked macro candidates.
-(def xaf-disc-take-loop (xs n acc)
+;; Deterministically merge-sort discovered macro candidates.
+(def xaf-disc-sort-cands ((xs (list vec))) -> (list vec)
+  (xaf-disc-merge-sort xs xaf-disc-cand-better-p))
+
+;; Take the top-N highest-ranked items from a list.
+(def (xaf-disc-take-loop a) ((xs (list a)) (n i64) (acc (list a))) -> (list a)
   (if (or (null xs) (fx<= n 0))
     (reverse acc)
     (xaf-disc-take-loop (cdr xs) (fx- n 1) (cons (car xs) acc))))
@@ -5993,14 +5997,14 @@
 ;; --- Clean Output Formatting ---
 
 ;; Format a macro parameter list as space-separated names.
-(def xaf-disc-join-params (params acc)
+(def xaf-disc-join-params ((params xaf-StrList) (acc xaf-StrList)) -> str
   (if (null params)
     (bytes-concat (reverse acc))
     (let ((acc2 (if (null acc) (list (car params)) (cons (car params) (cons " " acc)))))
       (xaf-disc-join-params (cdr params) acc2))))
 
 ;; Allocate the next `<prefix><idx>` macro name unused anywhere in the input files.
-(def xaf-disc-next-free-name (prefix idx used)
+(def xaf-disc-next-free-name ((prefix str) (idx i64) (used xaf-StrSet))
   (let* ((cand (cat prefix (str idx)))
          (low (string-downcase cand)))
     (if (has used low)
@@ -6030,20 +6034,21 @@
           (xaf-disc-format-cands (cdr cands) prefix (fx+ rank 1) next-idx used2 (cons block acc)))))))
 
 ;; End-to-end macro discovery pipeline over `(path . src)` pairs returning formatted `defmacro` suggestions.
-(def xaf-discover-sources (src-pairs dcfg)
-  (let ((prefix (at dcfg 1))
-        (min-gain (at dcfg 2))
-        (max-cnt (at dcfg 3)))
+(def xaf-discover-sources ((src-pairs (list (pair str str))) (dcfg vec))
+  (let ((prefix (vec-get-or dcfg 1 "auto-mac-"))
+        (min-gain (vec-get-or dcfg 2 25))
+        (max-cnt (vec-get-or dcfg 3 15))
+        (scoped-p (vec-get-or dcfg 4 nil)))
     (if (not (xaf-disc-valid-prefix-p prefix))
       (values nil (cat "alien-fmt: invalid --discover-prefix: " prefix) nil)
       (bind (ok sites used) (xaf-disc-parse-all-files src-pairs 0 nil (map))
         (if (null ok)
           (values nil sites nil)
-          (bind (site-idx bmap bkeys) (xaf-disc-index-sites sites (at dcfg 4) (map) (map) nil)
-            (let* ((raw-cands (xaf-disc-eval-buckets bkeys bmap site-idx min-gain (at dcfg 4) (map) nil))
+          (bind (site-idx bmap bkeys) (xaf-disc-index-sites sites scoped-p (map) (map) nil)
+            (let* ((raw-cands (xaf-disc-eval-buckets bkeys bmap site-idx min-gain scoped-p (map) nil))
                    (sorted (xaf-disc-sort-cands raw-cands))
                    (top (xaf-disc-take-loop sorted max-cnt nil))
-                   (mode (if (at dcfg 4) "--discover-higher-order" "--discover-macros"))
+                   (mode (if scoped-p "--discover-higher-order" "--discover-macros"))
                    (hdr (cat ";; alien-fmt " mode ": " (str (xaf-list-len top))
                              " candidate(s) (files=" (str (xaf-list-len src-pairs))
                              " min_gain=" (str min-gain)
@@ -6052,7 +6057,7 @@
               (values t out top))))))))
 
 ;; Read all input file paths into `(path . content)` pairs for multi-file macro discovery.
-(def xaf-disc-read-files (files acc) !fs
+(def xaf-disc-read-files ((files xaf-StrList) (acc (list (pair str str)))) -> (list (pair str str)) !fs
   (if (null files)
     (reverse acc)
     (let* ((path (car files))
@@ -6060,7 +6065,7 @@
       (xaf-disc-read-files (cdr files) (cons (cons path src) acc)))))
 
 ;; CLI runner for `--discover-macros` / `--discover-higher-order` that reads files and prints candidates.
-(def xaf-discover-files (files dcfg) (!io !fs)
+(def xaf-discover-files ((files xaf-StrList) (dcfg vec)) -> i64 (!io !fs)
   (let ((src-pairs (xaf-disc-read-files files nil)))
     (bind (ok out top) (xaf-discover-sources src-pairs dcfg)
       (if (null ok)
@@ -6074,7 +6079,7 @@
 ;;; ============================================================================
 
 ;; Extract every `;` comment outside strings and `|symbol|` literals in exact source order.
-(def xaf-collect-cmts-loop (s i n m esc acc)
+(def xaf-collect-cmts-loop ((s str) (i i64) (n i64) m esc (acc xaf-StrList)) -> xaf-StrList
   (if (fx>= i n)
     (reverse acc)
     (let ((c (at s i)))
@@ -6095,7 +6100,7 @@
         (t (xaf-collect-cmts-loop s (fx+ i 1) n (xaf-step-mode c) nil acc))))))
 
 ;; Verify that formatting neither dropped, altered, nor reordered any shebang line or comment.
-(def xaf-check-comments-preserved (before after)
+(def xaf-check-comments-preserved ((before str) (after str)) -> bool
   (let ((sb-b (xaf-shebang-end before))
         (sb-a (xaf-shebang-end after)))
     (and (equal (sub before 0 sb-b) (sub after 0 sb-a))
@@ -6103,7 +6108,7 @@
                 (xaf-collect-cmts-loop after sb-a (len after) nil nil nil)))))
 
 ;; Self-test assertion checking exact formatted output, lossless comment preservation, and idempotency.
-(def xaf-st-case (name src expected flags) (!io !try)
+(def xaf-st-case ((name str) (src str) (expected str) (flags vec)) -> bool !io
   (bind (ok chg out) (xaf-format-source src flags)
     (cond
       ((null ok)
@@ -6122,7 +6127,7 @@
            (progn (print (cat "  [PASS] " name)) t)))))))
 
 ;; Self-test assertion verifying parse success, comment preservation, and idempotency without pinning exact layout.
-(def xaf-st-cmt-ok (name src flags) (!io !try)
+(def xaf-st-cmt-ok ((name str) (src str) (flags vec)) -> bool !io
   (bind (ok chg out) (xaf-format-source src flags)
     (cond
       ((null ok)
@@ -6136,14 +6141,14 @@
            (progn (print (cat "  [PASS] " name)) t)))))))
 
 ;; Self-test assertion verifying that malformed source is cleanly rejected by the parser.
-(def xaf-st-parse-err (name src flags) (!io !try)
+(def xaf-st-parse-err ((name str) (src str) (flags vec)) -> bool !io
   (bind (ok chg out) (xaf-format-source src flags)
     (if (null ok)
       (progn (print (cat "  [PASS] " name)) t)
       (progn (print (cat "[FAIL] " name ": expected parse error, got ok")) nil))))
 
 ;; Self-test suite covering Tier 1 (`when`/`unless`/`when-let`/`if-let`) and Tier 2 template macro folding.
-(def xaf-run-fold-self-tests () (!io !fs !exec !try)
+(def xaf-run-fold-self-tests () (!io !fs !exec)
   (let ((all (vec t t t t nil nil))
         (all-fold (vec t t t t t nil)))
     (xaf-all-pass
@@ -6261,7 +6266,7 @@
       (xaf-st-count-substr hay needle (fx+ hit (len needle)) (fx+ acc 1)))))
 
 ;; Self-test helper verifying macro discovery, expected match/arity stats, round-trip folding, and idempotency.
-(def xaf-st-disc-roundtrip (name src dcfg exp-matches exp-arity req-substr) (!io !try)
+(def xaf-st-disc-roundtrip (name src dcfg exp-matches exp-arity req-substr) !io
   (bind (ok out top) (xaf-discover-sources (list (cons "test.aln" src)) dcfg)
     (cond
       ((null ok)
@@ -6302,7 +6307,7 @@
                      (progn (print (cat "  [PASS] " name)) t)))))))))))))
 
 ;; Self-test suite covering LGG discovery, purity-safe collapsing, scoped holes, tie-breaking, and guards.
-(def xaf-run-discover-self-tests () (!io !fs !exec !try)
+(def xaf-run-discover-self-tests () (!io !fs !exec)
   (let ((dcfg1 (vec t "auto-mac-" 10 1 nil))
         (dcfg-low (vec t "auto-mac-" 1 15 nil))
         (higher (vec t "auto-mac-" 1 1 t)))
@@ -6376,7 +6381,7 @@
             (progn (print (cat "[FAIL] discover-tiebreak-lexicographic:\n" out)) nil)))))))
 
 ;; Regression suite locking in adversarial-audit fixes for module scoping, capture, gensym bijection, and `->>` safety.
-(def xaf-run-audit-regression-tests () (!io !fs !exec !try)
+(def xaf-run-audit-regression-tests () (!io !fs !exec)
   (let ((all-fold (vec t t t t t nil))
         (dcfg-low (vec t "auto-mac-" 1 15 nil)))
     (xaf-all-pass
@@ -6532,7 +6537,7 @@
       (progn (print "[FAIL] in-place writer guards (hard link / read-only)") nil))))
 
 ;; Self-test suite verifying Wave 2 Haskell-style typing parity: type aliases, explicit fn type params, and checked `(fn ...)` types.
-(def xaf-run-wave2-typing-self-tests () (!io !fs !exec !try)
+(def xaf-run-wave2-typing-self-tests () (!io !fs !exec)
   (let ((all (vec t t t t nil nil))
         (all-fold (vec t t t t t nil))
         (dcfg-low (vec t "auto-mac-" 1 15 nil)))
@@ -6600,7 +6605,7 @@
         all))))
 
 ;; Master `--self-test` suite exercising flattening, comment preservation, reader parity, atomic writes, folding, and discovery.
-(def xaf-run-self-test () (!io !fs !exec !try)
+(def xaf-run-self-test () (!io !fs !exec)
   (let* ((all (vec t t t t nil nil))
          (ok
            (xaf-all-pass
@@ -6830,7 +6835,7 @@
 ;;; ============================================================================
 
 ;; Print formatted source to stdout without introducing an extra trailing blank line.
-(def xaf-write-stdout (s) !io
+(def xaf-write-stdout ((s str)) !io
   (let ((n (len s)))
     (cond
       ((fx= n 0) nil)
@@ -6838,16 +6843,16 @@
       (t (print s)))))
 
 ;; Check via shell test whether a path is a symlink or non-regular file so `-i` refuses to clobber it.
-(def xaf-not-regular-p (path) !exec
+(def xaf-not-regular-p ((path str)) -> bool !exec
   (let ((ex (sys-exec (list "/bin/sh" "-c" "if [ -L \"$1\" ] || [ ! -f \"$1\" ]; then exit 0; else exit 1; fi" "_" path) "")))
     (fx= (nth 0 ex) 0)))
 
 ;; Return the POSIX shell script that safely writes via temp-file + chmod + atomic rename with symlink/hardlink/RO guards.
-(def xaf-atomic-script ()
+(def xaf-atomic-script () -> str
   "PATH=/usr/bin:/bin; if [ -L \"$1\" ] || [ ! -f \"$1\" ]; then echo \"alien-fmt: refusing to overwrite symlink or non-regular file: $1\" >&2; exit 1; fi; if [ \"$(stat -c %h -- \"$1\")\" != 1 ]; then echo \"alien-fmt: refusing to rewrite a file with multiple hard links (rename would break the link): $1\" >&2; exit 1; fi; case \"$(stat -c %A -- \"$1\")\" in ??w*) ;; *) echo \"alien-fmt: refusing to overwrite a read-only file: $1\" >&2; exit 1;; esac; d=$(dirname -- \"$1\"); b=$(basename -- \"$1\"); t=$(mktemp -- \"$d/.${b}.fmt.XXXXXX\") || exit 1; cat > \"$t\" && chmod --reference=\"$1\" -- \"$t\" && mv -fT -- \"$t\" \"$1\" || { rm -f -- \"$t\"; exit 1; }")
 
 ;; Atomically replace a regular file in place with formatted output via `xaf-atomic-script`.
-(def xaf-write-atomic (path out) (!fs !exec)
+(def xaf-write-atomic ((path str) (out str)) -> bool (!fs !exec)
   (let* ((ex (sys-exec
                (list "/bin/sh" "-c" (xaf-atomic-script) "_" path)
                out))
@@ -6857,7 +6862,7 @@
       (error (cat "alien-fmt write error for " path ": " (xaf-trim-right (nth 2 ex)))))))
 
 ;; Format, check, or atomically rewrite each CLI input file while enforcing comment preservation.
-(def xaf-process-files (files in-place check-only flags changed-cnt) (!io !fs !exec !try)
+(def xaf-process-files ((files xaf-StrList) in-place check-only (flags vec) (changed-cnt i64)) -> i64 (!io !fs !exec)
   (if (null files)
     (if (and check-only (fx> changed-cnt 0))
       (error (cat "alien-fmt --check: " (str changed-cnt) " file(s) need formatting"))
@@ -6890,7 +6895,7 @@
                  (xaf-process-files (cdr files) in-place check-only flags changed-cnt))))))))))
 
 ;; Collect all remaining arguments after `--` as literal file paths.
-(def xaf-parse-cli-files (args files)
+(def xaf-parse-cli-files ((args xaf-StrList) (files xaf-StrList)) -> xaf-StrList
   (if (null args)
     (reverse files)
     (xaf-parse-cli-files (cdr args) (cons (car args) files))))
@@ -6954,11 +6959,11 @@
          (xaf-parse-cli (cdr args) in-place check-only self-test flags dcfg (cons a files)))))))
 
 ;; Return the one-line CLI usage summary for `alien-fmt`.
-(def xaf-usage-line ()
+(def xaf-usage-line () -> str
   "Usage: alien-fmt [--self-test | -i | --check] [--no-letstar] [--no-thread] [--no-cond] [--no-and] [--fold-macros | --fold-discovered] [--discover-macros | --discover-higher-order] [--discover-prefix <pfx>] [--discover-min-gain <n>] [--discover-max <n>] [--] <file.aln ...>")
 
 ;; Print full CLI help text describing formatting, folding, and discovery options.
-(def xaf-print-help () !io
+(def xaf-print-help () -> i64 !io
   (progn
     (print (xaf-usage-line))
     (print "  -i, --in-place   Rewrite files in place (atomic rename; refuses symlinks, non-regular files,")
@@ -6973,7 +6978,7 @@
     0))
 
 ;; Top-level `alien-fmt` CLI entrypoint dispatching help, self-test, macro discovery, and file formatting.
-(def xa-cli-main () (!io !fs !exec !try)
+(def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((argv (sys-argv))
          (args (if (null argv) nil (cdr argv)))
          (cfg (xaf-parse-cli args nil nil nil (vec t t t t nil nil) (vec nil "auto-mac-" 25 15 nil) nil))
