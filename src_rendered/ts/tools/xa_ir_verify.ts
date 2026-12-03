@@ -6157,8 +6157,8 @@ export function xavAmirUpdateVkind(ins: unknown, prevIns: unknown, prevVk: unkno
     {
       const d = nth(1n, ins);
       const s = nth(2n, ins);
-      const isConstFx = ((!(prevIns === null)) ? ((head(prevIns) === 4n) ? al_or(((nth(1n, prevIns) === s) ? xavAmirFxHasP(aux, d) : null), () => ((nth(1n, prevIns) === d) ? xavAmirFxHasP(aux, s) : null)) : null) : null);
-      if (al_truthy(isConstFx)) {
+      const isFxProd = al_or(xavAmirFxHasP(aux, d), () => xavAmirFxHasP(aux, s));
+      if (al_truthy(isFxProd)) {
         return [xavVkSet(vk, d, 1n), rslots, xavNfxClr(nfx, d)];
       } else {
         return xavUpdateVkind(ins, prevIns, prevVk, prevNfx, rsp, framed, nslots, vk, rslots, null, nfx, codeLbls);

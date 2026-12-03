@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 782 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 785 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4732,7 +4732,8 @@ func xaFbipConsCdrMatch(arg any, pname any, loc any, ctx any, mod any) any {
 	}
 }
 
-// Emit in-place FBIP cons-car update on nursery pairs with a cold-path write-barrier (`rt_rem_slot`) and `nil`-allocation fallback.
+// Emit in-place FBIP cons-car update on young pairs ([TLS[16], TLS[24]) above the arena mark) with a cold-path
+// write-barrier (`rt_rem_slot`) and `nil`-allocation fallback.
 func xaCgSelfStoreFbip(newcar any, loc any, ctx any, mod any) any {
 	saved := xaFnctxXfcslot(ctx)
 	rr := xaCgExpr(newcar, nil, ctx, mod)
@@ -4743,7 +4744,7 @@ func xaCgSelfStoreFbip(newcar any, loc any, ctx any, mod any) any {
 	lnil := alHead(lp2)
 	lp3 := xaCmodLabel(".Lfbd", alTail(lp2))
 	ldone := alHead(lp3)
-	return alCons(ctx1, xaEmit(alTail(lp3), xaEmitLoadLoc(loc, 9), movRgs(10, 16), movRr(11, 9), subRr(11, 10), movRgs(10, 32), cmpRr(11, 10), jcc("ae", lold), movRgs(10, 65488), cmpRr(9, 10), jcc("b", lold), movMr(9, 7, 0), label(ldone), xaCmodEmitCold([]any{0, lold}), xaCmodEmitCold([]any{10, 9, 7}), xaCmodEmitCold([]any{5, "e", lnil}), xaCmodEmitCold([]any{14, 7, 9, 7}), xaCmodEmitCold([]any{1, 6, 0}), xaCmodEmitCold([]any{9, "rt_rem_slot"}), xaCmodEmitCold([]any{7, ldone}), xaCmodEmitCold([]any{0, lnil}), xaCmodEmitCold([]any{1, 7, 0}), xaCmodEmitCold([]any{4, 6, 7}), xaCmodEmitCold([]any{9, "rt_b_cons"}), xaEmitStoreLocCold(loc, 0), xaCmodEmitCold([]any{7, ldone})))
+	return alCons(ctx1, xaEmit(alTail(lp3), xaEmitLoadLoc(loc, 9), movRgs(10, 16), cmpRr(9, 10), jcc("b", lold), movRgs(10, 24), cmpRr(9, 10), jcc("ae", lold), movRgs(10, 65488), cmpRr(9, 10), jcc("b", lold), movMr(9, 7, 0), label(ldone), xaCmodEmitCold([]any{0, lold}), xaCmodEmitCold([]any{10, 9, 7}), xaCmodEmitCold([]any{5, "e", lnil}), xaCmodEmitCold([]any{14, 7, 9, 7}), xaCmodEmitCold([]any{1, 6, 0}), xaCmodEmitCold([]any{9, "rt_rem_slot"}), xaCmodEmitCold([]any{7, ldone}), xaCmodEmitCold([]any{0, lnil}), xaCmodEmitCold([]any{1, 7, 0}), xaCmodEmitCold([]any{4, 6, 7}), xaCmodEmitCold([]any{9, "rt_b_cons"}), xaEmitStoreLocCold(loc, 0), xaCmodEmitCold([]any{7, ldone})))
 }
 
 // Map a statically typed vector/struct parameter to its in-place FBIP vector-update runtime label for polymorphic `put`.
@@ -10154,12 +10155,17 @@ func xaCaseScanSym(cls any, arm any, state any, arms any, defbody any) any {
 	}
 }
 
-// Sample a discriminating byte from a symbol name at index `sel` (`>=0` fixed offset, `-1` last byte, `-2` middle byte).
+// Sample a discriminating byte from a symbol name at index `sel` (`>=0` fixed offset, `-1` last byte, `-2` middle byte,
+// `<= -100` clamped offset `k = -100 - sel`: byte `min(k, len-1)`, defined for every name length).
 func xaSymcaseByteAt(s any, sel any) any {
 	if (sel >= 0) {
 		return alAt(s, sel)
 	} else if alEqual(sel, -1) {
 		return alAt(s, alWrap((alLen(s) - 1)))
+	} else if (sel <= -100) {
+		k := alWrap((-100 - sel))
+		lst := alWrap((alLen(s) - 1))
+		return alAt(s, func() any { if (k < lst) { return k }; return lst }())
 	} else {
 		return alAt(s, (alLen(s) >> 1))
 	}
@@ -10179,6 +10185,47 @@ func xaSymcaseCandsLoop(cur any, lim any, acc any) any {
 		return reverse(alCons(-2, alCons(-1, acc)))
 	} else {
 		return xaSymcaseCandsLoop((cur + 1), lim, alCons(cur, acc))
+	}
+}
+
+// Append clamped selectors (`-100 - k`) for offsets `k` in `cur..lim-1`, which only some (longer) names reach, so
+// sets mixing short and long names (e.g. `+` with `map-get`/`map-put`) can still be told apart.
+func xaSymcaseClampCandsLoop(cur any, lim any, acc any) any {
+	if (cur >= lim) {
+		return reverse(acc)
+	} else {
+		return xaSymcaseClampCandsLoop((cur + 1), lim, alCons((-100 - cur), acc))
+	}
+}
+
+// Search selector triples `a < b < c` drawn in order from `cs` for a collision-free 3-byte pre-key; nil if none.
+func xaSymcaseFindSels3(syms any, c1 any, c2 any, c3 any) any {
+	if (c1 == nil) {
+		return nil
+	} else if ((c2 == nil) || (alTail(c2) == nil)) {
+		if (alTail(c1) == nil) {
+			return nil
+		} else {
+			return xaSymcaseFindSels3(syms, alTail(c1), alTail(alTail(c1)), func() any { if pairp(alTail(alTail(c1))) { return alTail(alTail(alTail(c1))) }; return nil }())
+		}
+	} else if (c3 == nil) {
+		return xaSymcaseFindSels3(syms, c1, alTail(c2), alTail(alTail(c2)))
+	} else {
+		r := xaSymcasePairKeys3(syms, alHead(c1), alHead(c2), alHead(c3), nil, nil)
+		if ((r == nil) == nil) {
+			return []any{alHead(c1), alHead(c2), alHead(c3), r}
+		} else {
+			return xaSymcaseFindSels3(syms, c1, c2, alTail(c3))
+		}
+	}
+}
+
+// Take at most `n` leading items of `xs` (bounds the selector-triple search).
+func xaSymcaseTake(xs any, n any, acc any) any {
+	if ((xs == nil) || (n <= 0)) {
+		return reverse(acc)
+	} else {
+		return xaSymcaseTake(alTail(xs), (n - 1), alCons(alHead(xs), acc))
 	}
 }
 
@@ -10258,14 +10305,16 @@ func xaSymcasePairKeys3(syms any, sel1 any, sel2 any, sel3 any, seen any, acc an
 	}
 }
 
-// Find the simplest collision-free byte-selector tuple (0, 1, 2, or 3 bytes) distinguishing all case symbols.
-func xaSymcaseFindSels(syms any, minlen any) any {
+// Find the simplest collision-free byte-selector tuple (0, 1, 2, or 3 bytes) distinguishing all case symbols: in-range
+// offsets first, then clamped offsets (`xa-symcase-byte-at`) up to `min(maxlen, 16)`, then a bounded triple search.
+func xaSymcaseFindSels(syms any, minlen any, maxlen any) any {
 	res0 := xaSymcasePairKeys(syms, nil, nil, nil, nil)
 	if ((res0 == nil) == nil) {
 		return []any{nil, nil, nil, res0}
 	} else {
 		lim := func() any { if (minlen < 16) { return minlen }; return 16 }()
-		cands := xaSymcaseCandsLoop(0, lim, nil)
+		clim := func() any { if (maxlen < 16) { return maxlen }; return 16 }()
+		cands := append(xaSymcaseCandsLoop(0, lim, nil), xaSymcaseClampCandsLoop(lim, clim, nil))
 		r12 := xaSymcaseFindSels1(syms, cands, cands)
 		if ((r12 == nil) == nil) {
 			return []any{alHead(r12), nth(1, r12), nil, nth(2, r12)}
@@ -10274,7 +10323,8 @@ func xaSymcaseFindSels(syms any, minlen any) any {
 			if ((r3 == nil) == nil) {
 				return []any{0, -2, -1, r3}
 			} else {
-				return nil
+				tc := xaSymcaseTake(cands, 12, nil)
+				return xaSymcaseFindSels3(syms, tc, alTail(tc), func() any { if pairp(alTail(tc)) { return alTail(alTail(tc)) }; return nil }())
 			}
 		}
 	}
@@ -10352,8 +10402,8 @@ func xaSymcaseTryMs(klist any, ms any, mults any, shifts any) any {
 }
 
 // Solve an O(1) multiplicative perfect hash `(sel1, sel2, sel3, size, mult, shift, slotmap)` for a symbol `case`.
-func xaSymcaseSolve(syms any, cnt any, minlen any) any {
-	sels := xaSymcaseFindSels(syms, minlen)
+func xaSymcaseSolve(syms any, cnt any, minlen any, maxlen any) any {
+	sels := xaSymcaseFindSels(syms, minlen, maxlen)
 	if (sels == nil) {
 		return nil
 	} else {
@@ -10396,10 +10446,15 @@ func xaSymcaseInternAll(syms any, map_ any, mod any) any {
 	}
 }
 
-// Emit machine code loading one discriminating byte from a symbol's name string into `rdx`.
+// Emit machine code loading one discriminating byte from a symbol's name string (rsi, length rcx) into `rdx`.
 func xaSymcaseEmitLoadByte(sel any, mod any) any {
 	if (sel >= 0) {
 		return xaEmit(mod, movzxRm8(2, 6, (14 + sel)))
+	} else if (sel <= -100) {
+		k := (-100 - sel)
+		lp := xaCmodLabel(".Lcsk", mod)
+		lok := alHead(lp)
+		return xaEmit(alTail(lp), leaRm(2, 1, -1), cmpRi(2, k), jcc("be", lok), movRi(2, k), label(lok), addRi(2, 14), movzxRx8(2, 6, 2))
 	} else if alEqual(sel, -1) {
 		m1 := xaEmit(mod, leaRm(2, 1, 13))
 		return xaEmit(m1, movzxRx8(2, 6, 2))
@@ -10524,7 +10579,7 @@ func xaCgCaseTrySym(keye any, cls any, intail any, ctx any, mod any) any {
 	cnt := nth(1, st)
 	if (alTruthy(ok) && (cnt >= 4) && (cnt <= 128)) {
 		syms := reverse(nth(5, st))
-		sol := xaSymcaseSolve(syms, cnt, nth(2, st))
+		sol := xaSymcaseSolve(syms, cnt, nth(2, st), nth(3, st))
 		if (sol == nil) {
 			return nil
 		} else {

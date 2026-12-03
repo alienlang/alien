@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 468 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 471 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([make_xa_elfres/5, xa_elfres_xaerhex/1, xa_elfres_xaerbytes/1, xa_elfres_xaercode/1, xa_elfres_xaerdata/1, xa_elfres_xaerlabels/1, xa_cat2/2, xa_cat3/3, xa_cat4/4, xa_cat5/5, xa_join_pass/2, xa_join_chunks/1, xa_join_rev/1, xa_rev_prepend/2, xa_append_fast/2, xa_list_len_loop/2, xa_list_len/1, xa_op_id_bad/1, xa_op_id_a/1, xa_op_id_c/1, xa_op_id_m/1, xa_op_id_m2/1, xa_op_id_p/1, xa_op_id_s/1, xa_op_id_v/1, xa_op_id_v2/1, xa_op_id/1, xa_norm_insts_loop/2, xa_has_str_op_p/1, xa_norm_insts/1, xa_op0/2, xa_op1/3, xa_op2/4, xa_op3/5, xa_asm_is_xa_sym_p/1, xa_asm_forbid_nested_p/1, xa_asm_proper_list_p/1, xa_asm_step/1, xa_asm_steps_loop/2, xa_emit_step/1, xa_emit_steps_loop/2, xa_sys_reg_num/1, xa_sys_sym_name/1, xa_sys_int_p/1, xa_sys_i32_p/1, xa_sys_shift_p/1, xa_sys_reg_p/1, xa_sys_i64_p/1, xa_sys_prefix_p/2, xa_sys_contains_loop/3, xa_sys_digits_p/2, xa_sys_gen_name_p/2, xa_sys_env_find/2, xa_sys_reg_of/2, xa_sys_memq/2, xa_sys_revapp/2, xa_sys_slot_falls/0, xa_sys_slot_ldepth/0, xa_sys_slot_rbpuse/0, xa_sys_state_size/0, xa_sys_st_set_loop/5, xa_sys_st_set/3, xa_sys_err/2, xa_sys_emit/2, xa_sys_op0/1, xa_sys_op1/2, xa_sys_op2/3, xa_sys_op3/4, xa_sys_proper_p/1, xa_sys_head/1, xa_sys_lbl_op/1, xa_sys_gen_label/2, xa_sys_abi_gc_names/0, xa_sys_abi_nogc_names/0, xa_sys_abi_fatal_roots/0, xa_sys_abi_fatal_helpers/0, xa_sys_gc_by_name_p/1, xa_sys_abi_static/1, xa_sys_abi_extern/2, xa_sys_abi_of/2, xa_sys_check_gc/3, xa_sys_local_p/2, xa_sys_target_st/2, xa_sys_target_op/1, xa_sys_cc/1, xa_sys_cc_inv/1, xa_sys_cc_raw_p/1, xa_sys_spec/1, xa_sys_spec2/1, xa_sys_arg_bad/2, xa_sys_args_bad_at/3, xa_sys_first_write_ops/0, xa_sys_writes/2, xa_sys_written_all/2, xa_sys_written/2, xa_sys_memrole/1, xa_sys_mem_err/4, xa_sys_note_rbp/3, xa_sys_dest_idx/1, xa_sys_compare_op_p/1, xa_sys_copy_scan/5, xa_sys_copy_err/4, xa_sys_depth_st/2, xa_sys_emit_op/4, xa_sys_need_depth0/2, xa_sys_r/2, xa_sys_h_set_mem/4, xa_sys_h_set_idx/4, xa_sys_h_set_lbl/4, xa_sys_h_set_pair/3, xa_sys_h_set_expr/3, xa_sys_h_set/2, xa_sys_h_store/3, xa_sys_h_store_idx/3, xa_sys_h_tls_store/2, xa_sys_h_arith/5, xa_sys_h_shift/3, xa_sys_h_ror32/2, xa_sys_h_mul/2, xa_sys_h_mul3/2, xa_sys_h_reg1/3, xa_sys_h_reg0/3, xa_sys_h_reg2/3, xa_sys_h_cmov/2, xa_sys_h_pushpop/3, xa_sys_flag_nogc_p/2, xa_sys_flag_fatal_p/1, xa_sys_h_indirect/3, xa_sys_leaves_frame_p/2, xa_sys_dead/1, xa_sys_h_call/3, xa_sys_h_tail_call/2, xa_sys_jcc/1, xa_sys_h_jump_if/2, xa_sys_h_ret/2, xa_sys_h_epilogue/2, xa_sys_h_epilogue_tail/2, xa_sys_label_live/1, xa_sys_ld_find/2, xa_sys_jump_depth/3, xa_sys_label_depth/2, xa_sys_h_label/2, xa_sys_h_entry/2, xa_sys_step_names_local_p/2, xa_sys_local_jump_before_p/2, xa_sys_h_prologue/2, xa_sys_h_frame_enter/2, xa_sys_h_frame_leave/2, xa_sys_h_alloca/2, xa_sys_h_falls_into/2, xa_sys_h_reg/2, xa_sys_h_extern/2, xa_sys_h_raw/2, xa_sys_jmp_to/2, xa_sys_lbl_at/2, xa_sys_jcc_inv/3, xa_sys_cond_ok_p/1, xa_sys_emit_cond/2, xa_sys_if_shape_ok_p/1, xa_sys_if_merge/6, xa_sys_arm/2, xa_sys_h_if/2, xa_sys_push_loop/4, xa_sys_loop_upd_loop/5, xa_sys_loop_upd/3, xa_sys_pop_loop/2, xa_sys_h_while/2, xa_sys_h_loop/2, xa_sys_note_exit/2, xa_sys_h_break/3, xa_sys_h_break_if/2, xa_sys_form_a/3, xa_sys_form_b/3, xa_sys_form_c/3, xa_sys_form_d/3, xa_sys_form/2, xa_sys_forms/2, xa_sys_params_reg_used/2, xa_sys_params/2, xa_sys_reg_list/2, xa_sys_callee_saved_p/1, xa_sys_caller_saved_any/1, xa_sys_attrs/2, xa_sys_clobber_bad/2, xa_sys_undef_target/2, xa_sys_finish/1, xa_sys_run/2, xa_sys_name_bad_p/1, xa_sys_st0/2, xa_sys_compile/3, xa_sys_apply_one/2, xa_sys_apply/2, xa_sys_acc_dup/2, xa_sys_step_labels/2, xa_sys_emit_routine/4, xa_rt_pro_loop/2, xa_rt_pro_push7_loop/2, xa_rt_pro_slots/2, xa_rt_pro_with/3, xa_rt_epi_onto/1, xa_str_cmp_rev/3, xa_str_cmp/2, xa_max2/2, xa_avl_put/3, xa_avl_get/2, xa_sb_get/2, xa_sb_put/3, xa_sb_get_val/2, xa_sb_has_p/2, xa_lbl_get/2, xa_lbl_put/3, xa_reg_name/1, xa_reg8_name/1, xa_reg32_name/1, xa_reg16_name/1, xa_xmm_name/1, xa_ymm_name/1, xa_cc_code/1, xa_hex_byte/1, xa_hex_u16/1, xa_hex_u32/1, xa_hex_u64/1, xa_hex_zeros_loop/2, xa_hex_str_loop/4, xa_hex_ascii/1, xa_pk1/1, xa_pk2/2, xa_pk3/3, xa_pk4/4, xa_pk5/5, xa_pk6/6, xa_pk_u32/1, xa_pk1_u32/2, xa_pk2_u32/3, xa_pk3_u32/4, xa_push_u64_raw/2, xa_push_nops_raw/2, xa_u32_fits/1, xa_i32_fits/1, xa_chk_i32/2, xa_chk_i32_lbl/2, xa_i8_fits/1, xa_reg_hi/1, xa_reg_lo/1, xa_rex/4, xa_rex_w1/2, xa_rex_rb/3, xa_rex_b/1, xa_modrm/3, xa_peep_emit/2, xa_peep_fold_movmov/3, xa_peep_fold_pp/3, xa_peep_fold_storeload/3, xa_peep_nop_p/1, xa_peep_loop/2, xa_peephole/1, xa_o2_pseudo_p/1, xa_o2_term_p/1, xa_o2_branch_to_p/2, xa_o2_overwrites_reg_p/2, xa_o2_skip_labels/1, xa_o2_build_fwd_loop/2, xa_o2_resolve_lbl/4, xa_o2_thread_inst/2, xa_peep_o2_fold_lea/5, xa_peep_op_modifies_reg_p/2, xa_peep_eflags_safe_next_p/1, xa_peep_next_real_ins/1, xa_peep_o2_emit_mov/4, xa_peep_o2_emit/3, xa_peep_o2_emit_lbl/3, xa_peep_o2_copy3_src_p/1, xa_peep_o2_copy3_rewrite/2, xa_peep_o2_emit_copy3/4, xa_peep_o2_fold_movmov/4, xa_peep_o2_fold_pp/4, xa_peep_o2_fold_storeload/4, xa_peep_o2_norm_lea/1, xa_peep_o2_loop/5, xa_peep_o2_pass_chg/1, xa_peep_o2_pass/1, xa_peephole_o2/1, xa_gas_mem/2, xa_gas_idxmem_disp/4, xa_gas_idxmem/3, xa_gas_bytes_loop/4, xa_gas_alu_op/1, xa_gas_ascii/1, xa_gas_lbl/1, xa_gas_inst/1, xa_gas_movsx_rr/3, xa_gas_rm/4, xa_gas_learm/3, xa_gas_mr/4, xa_gas_rx_disp/7, xa_gas_xr_disp/6, xa_gas_rx/6, xa_gas_xr/5, xa_gas_movzxrm/3, xa_gas_xm/5, xa_gas_movdquxm/3, xa_gas_movsdxm/3, xa_gas_xx/3, xa_gas_ym/5, xa_gas_yyy/4, xa_gas_alu_line/3, xa_emit_gas_loop/2, xa_emit_gas/3, xa_mem_tail_len/2, xa_idx_disp/1, xa_idx_disp_tail_len/2, xa_idx_tail_len/1, xa_align8_pad/1, xa_align16_pad/1, xa_inst_size/2, xa_sz_plus1/1, xa_sz_plus2/1, xa_sz_plus3/1, xa_sz_plus4/1, xa_pushi_size/1, xa_op_is_xr/1, xa_idx_size_pick/2, xa_movri_size/2, xa_testri_size/2, xa_testri8_size/1, xa_aluri_size/1, xa_inst_size_clean/2, xa_alu_rr_opcode/1, xa_alu_ri_ext/1, xa_unary_ext/1, xa_shift_ext/1, xa_alist_get_val/2, xa_lbl_get_val/2, xa_lookup_label/2, xa_push_zeros_raw/2, xa_push_ascii_raw/2, xa_enc_movrr_raw/3, xa_enc_inst_raw/4, xa_enc_jmps_raw_to/4, xa_enc_jccs_raw/5, xa_enc_rel5_dst/5, xa_enc_rel5_raw/5, xa_enc_jcc_dst/5, xa_enc_jcc_raw/5, xa_enc_movrr32_raw/3, xa_chk_reg16/2, xa_enc_ror32_raw/3, xa_enc_bswap32_raw/2, xa_enc_memop32_raw/5, xa_enc_memop32_nr/5, xa_chk_shift/1, xa_enc_shiftcl_raw/3, xa_enc_pushpop_raw/3, xa_enc_pushi_raw/2, xa_enc_regff_raw/3, xa_enc_cmovcc_raw/4, xa_enc_imulrri_raw/4, xa_enc_bsf_raw/3, xa_enc_bsr_raw/3, xa_enc_pfx_rexw_xr_raw/5, xa_enc_pfx_xmem_raw/6, xa_enc_movdquxm_raw/4, xa_enc_xx_raw/5, xa_enc_movsdmem_raw/5, xa_enc_pmovmskb_raw/3, xa_enc_cvttsd2si_raw/3, xa_vex_b1/3, xa_vex_b2_pp/3, xa_vex_b2/2, xa_enc_vex_yyy_pp_raw/8, xa_enc_vex_yyy_raw/7, xa_enc_vex_ymem_pp_raw/7, xa_enc_vex_ymem_raw/6, xa_enc_vex_yy_pp_raw/6, xa_enc_vextractf128_raw/4, xa_enc_alurr_raw/3, xa_enc_ripop_dst/6, xa_enc_ripop_raw/6, xa_enc_movri_raw/3, xa_enc_movri_zero/3, xa_enc_movri_u32/4, xa_enc_memop_raw/6, xa_enc_mem0_raw/5, xa_enc_mem8_raw/6, xa_enc_mem32_raw/6, xa_enc_popcnt_raw/3, xa_enc_gsop_raw/4, xa_enc_mem_tail0_raw/4, xa_enc_mem_tail8_raw/5, xa_enc_mem_tail32_raw/5, xa_enc_mem_tail_raw/4, xa_enc_lock0f_raw/5, xa_enc_lockxchg_raw/4, xa_enc_movzx_mem_raw/4, xa_enc_mz0_raw/4, xa_enc_mz8_raw/5, xa_enc_mz32_raw/5, xa_enc_movzx_idx_disp_raw/5, xa_enc_movzx_idx_raw/4, xa_enc_idxop_disp_raw/8, xa_enc_idxop_raw/7, xa_enc_setcc_raw/3, xa_enc_movzx_rb_raw/2, xa_enc_mov_mi64_raw/4, xa_enc_movsx_rm16_raw/4, xa_enc_mov_mr16_raw/4, xa_enc_movsx_rr_raw/4, xa_enc_mov_gsi64_raw/3, xa_enc_imulrr_raw/3, xa_enc_shiftr_raw/4, xa_enc_unary_raw/3, xa_enc_testri_raw/3, xa_enc_testri8_raw/3, xa_enc_aluri_raw/4, xa_pass1_loop/4, xa_pass2_raw_loop/5, xa_page_align/1, xa_push_elf_ehdr_raw/2, xa_push_elf_phdr_raw/6, xa_abs_val/1, xa_pass1_align_loop/5, xa_can_short_br_p/4, xa_relax_pass1_loop/8, xa_relax_p1_align16/9, xa_relax_p1_align8/9, xa_relax_code_chunk/4, xa_emit_elf_core/3, xa_emit_elf_pfx/4, xa_emit_elf_packed/3, xa_build_sym_tbl_loop/2, xa_emit_jit_packed/4, xa_stream_new/2, xa_stream_push_rel5/4, xa_stream_enc_rel5/5, xa_stream_push_jcc/4, xa_stream_enc_jcc/5, xa_stream_push_ripop/5, xa_stream_enc_ripop/6, xa_stream_enc_inst/4, xa_stream_pass2_loop/5, xa_pack_pos_acnt/2, xa_can_short_br_pos_p/4, xa_stream_pass1_align_fn/8, xa_build_tbla_map/2, xa_build_tbla_alist/2, xa_apply_evts_nobr/5, xa_stream_add_ir/3, xa_relax_fn_events/8, xa_stream_fn_enc_inst/5, xa_stream_fn_p2_memop/12, xa_stream_fn_p2_movri/9, xa_stream_fn_p2_aluri/10, xa_stream_fn_p2_testri/9, xa_stream_fn_pass2_loop/7, xa_stream_add_fn_ir_norm/5, xa_stream_add_fn_ir/3, xa_stream_resolve_rels_rev/5, xa_stream_resolve_rels/5, xa_stream_resolve_chunk/2, xa_stream_resolve_ref/4, xa_stream_resolve_loop/3, xa_stream_finish_elf/4, xa_stream_finish_jit/3, xa_pk_hex_loop/3, xa_pvec_chunk_hex_loop/7, xa_chunk_to_hex/1, xa_chunks_to_hex_loop/2, xa_emit_elf_hex/3]).
+-export([make_xa_elfres/5, xa_elfres_xaerhex/1, xa_elfres_xaerbytes/1, xa_elfres_xaercode/1, xa_elfres_xaerdata/1, xa_elfres_xaerlabels/1, xa_cat2/2, xa_cat3/3, xa_cat4/4, xa_cat5/5, xa_join_pass/2, xa_join_chunks/1, xa_join_rev/1, xa_rev_prepend/2, xa_append_fast/2, xa_list_len_loop/2, xa_list_len/1, xa_op_id_bad/1, xa_op_id_a/1, xa_op_id_c/1, xa_op_id_m/1, xa_op_id_m2/1, xa_op_id_p/1, xa_op_id_s/1, xa_op_id_v/1, xa_op_id_v2/1, xa_op_id/1, xa_norm_insts_loop/2, xa_has_str_op_p/1, xa_norm_insts/1, xa_op0/2, xa_op1/3, xa_op2/4, xa_op3/5, xa_asm_is_xa_sym_p/1, xa_asm_forbid_nested_p/1, xa_asm_proper_list_p/1, xa_asm_step/1, xa_asm_steps_loop/2, xa_emit_step/1, xa_emit_steps_loop/2, xa_sys_reg_num/1, xa_sys_sym_name/1, xa_sys_int_p/1, xa_sys_i32_p/1, xa_sys_shift_p/1, xa_sys_reg_p/1, xa_sys_i64_p/1, xa_sys_prefix_p/2, xa_sys_contains_loop/3, xa_sys_digits_p/2, xa_sys_gen_name_p/2, xa_sys_env_find/2, xa_sys_reg_of/2, xa_sys_memq/2, xa_sys_revapp/2, xa_sys_slot_falls/0, xa_sys_slot_ldepth/0, xa_sys_slot_rbpuse/0, xa_sys_state_size/0, xa_sys_st_set_loop/5, xa_sys_st_set/3, xa_sys_err/2, xa_sys_emit/2, xa_sys_op0/1, xa_sys_op1/2, xa_sys_op2/3, xa_sys_op3/4, xa_sys_proper_p/1, xa_sys_head/1, xa_sys_lbl_op/1, xa_sys_gen_label/2, xa_sys_abi_gc_names/0, xa_sys_abi_nogc_names/0, xa_sys_abi_fatal_roots/0, xa_sys_abi_fatal_helpers/0, xa_sys_gc_by_name_p/1, xa_sys_abi_static/1, xa_sys_abi_extern/2, xa_sys_abi_of/2, xa_sys_check_gc/3, xa_sys_local_p/2, xa_sys_target_st/2, xa_sys_target_op/1, xa_sys_cc/1, xa_sys_cc_inv/1, xa_sys_cc_raw_p/1, xa_sys_spec/1, xa_sys_spec2/1, xa_sys_arg_bad/2, xa_sys_args_bad_at/3, xa_sys_first_write_ops/0, xa_sys_writes/2, xa_sys_written_all/2, xa_sys_written/2, xa_sys_memrole/1, xa_sys_mem_err/4, xa_sys_note_rbp/3, xa_sys_dest_idx/1, xa_sys_compare_op_p/1, xa_sys_copy_scan/5, xa_sys_copy_err/4, xa_sys_depth_st/2, xa_sys_emit_op/4, xa_sys_need_depth0/2, xa_sys_r/2, xa_sys_h_set_mem/4, xa_sys_h_set_idx/4, xa_sys_h_set_lbl/4, xa_sys_h_set_pair/3, xa_sys_h_set_expr/3, xa_sys_h_set/2, xa_sys_h_store/3, xa_sys_h_store_idx/3, xa_sys_h_tls_store/2, xa_sys_h_arith/5, xa_sys_h_shift/3, xa_sys_h_ror32/2, xa_sys_h_mul/2, xa_sys_h_mul3/2, xa_sys_h_reg1/3, xa_sys_h_reg0/3, xa_sys_h_reg2/3, xa_sys_h_cmov/2, xa_sys_h_pushpop/3, xa_sys_flag_nogc_p/2, xa_sys_flag_fatal_p/1, xa_sys_h_indirect/3, xa_sys_leaves_frame_p/2, xa_sys_dead/1, xa_sys_h_call/3, xa_sys_h_tail_call/2, xa_sys_jcc/1, xa_sys_h_jump_if/2, xa_sys_h_ret/2, xa_sys_h_epilogue/2, xa_sys_h_epilogue_tail/2, xa_sys_label_live/1, xa_sys_ld_find/2, xa_sys_jump_depth/3, xa_sys_label_depth/2, xa_sys_h_label/2, xa_sys_h_entry/2, xa_sys_step_names_local_p/2, xa_sys_local_jump_before_p/2, xa_sys_h_prologue/2, xa_sys_h_frame_enter/2, xa_sys_h_frame_leave/2, xa_sys_h_alloca/2, xa_sys_h_falls_into/2, xa_sys_h_reg/2, xa_sys_h_extern/2, xa_sys_h_raw/2, xa_sys_jmp_to/2, xa_sys_lbl_at/2, xa_sys_jcc_inv/3, xa_sys_cond_ok_p/1, xa_sys_emit_cond/2, xa_sys_if_shape_ok_p/1, xa_sys_if_merge/6, xa_sys_arm/2, xa_sys_h_if/2, xa_sys_push_loop/4, xa_sys_loop_upd_loop/5, xa_sys_loop_upd/3, xa_sys_pop_loop/2, xa_sys_h_while/2, xa_sys_h_loop/2, xa_sys_note_exit/2, xa_sys_h_break/3, xa_sys_h_break_if/2, xa_sys_form_a/3, xa_sys_form_b/3, xa_sys_form_c/3, xa_sys_form_d/3, xa_sys_form/2, xa_sys_forms/2, xa_sys_params_reg_used/2, xa_sys_params/2, xa_sys_reg_list/2, xa_sys_callee_saved_p/1, xa_sys_caller_saved_any/1, xa_sys_attrs/2, xa_sys_clobber_bad/2, xa_sys_undef_target/2, xa_sys_finish/1, xa_sys_run/2, xa_sys_name_bad_p/1, xa_sys_st0/2, xa_sys_compile/3, xa_sys_apply_one/2, xa_sys_apply/2, xa_sys_acc_dup/2, xa_sys_step_labels/2, xa_sys_emit_routine/4, xa_rt_pro_loop/2, xa_rt_pro_push7_loop/2, xa_rt_pro_slots/2, xa_rt_pro_with/3, xa_rt_epi_onto/1, xa_str_cmp_rev/3, xa_str_cmp/2, xa_max2/2, xa_avl_put/3, xa_avl_get/2, xa_sb_get/2, xa_sb_put/3, xa_sb_get_val/2, xa_sb_has_p/2, xa_lbl_get/2, xa_lbl_put/3, xa_reg_name/1, xa_reg8_name/1, xa_reg32_name/1, xa_reg16_name/1, xa_xmm_name/1, xa_ymm_name/1, xa_cc_code/1, xa_hex_byte/1, xa_hex_u16/1, xa_hex_u32/1, xa_hex_u64/1, xa_hex_zeros_loop/2, xa_hex_str_loop/4, xa_hex_ascii/1, xa_pk1/1, xa_pk2/2, xa_pk3/3, xa_pk4/4, xa_pk5/5, xa_pk6/6, xa_pk_u32/1, xa_pk1_u32/2, xa_pk2_u32/3, xa_pk3_u32/4, xa_push_u64_raw/2, xa_push_nops_raw/2, xa_u32_fits/1, xa_i32_fits/1, xa_chk_i32/2, xa_chk_i32_lbl/2, xa_i8_fits/1, xa_reg_hi/1, xa_reg_lo/1, xa_rex/4, xa_rex_w1/2, xa_rex_rb/3, xa_rex_b/1, xa_modrm/3, xa_peep_emit/2, xa_peep_fold_movmov/3, xa_peep_fold_pp/3, xa_peep_fold_storeload/3, xa_peep_nop_p/1, xa_peep_loop/2, xa_peephole/1, xa_o2_pseudo_p/1, xa_o2_term_p/1, xa_o2_branch_to_p/2, xa_o2_overwrites_reg_p/2, xa_o2_skip_labels/1, xa_o2_build_fwd_loop/2, xa_o2_resolve_lbl/4, xa_o2_thread_inst/2, xa_peep_fwd_dst/1, xa_peep_fwd_find/4, xa_peep_fwd_storeload2/2, xa_peep_o2_fold_lea/5, xa_peep_op_modifies_reg_p/2, xa_peep_eflags_safe_next_p/1, xa_peep_next_real_ins/1, xa_peep_o2_emit_mov/4, xa_peep_o2_emit/3, xa_peep_o2_emit_lbl/3, xa_peep_o2_copy3_src_p/1, xa_peep_o2_copy3_rewrite/2, xa_peep_o2_emit_copy3/4, xa_peep_o2_fold_movmov/4, xa_peep_o2_fold_pp/4, xa_peep_o2_fold_storeload/4, xa_peep_o2_norm_lea/1, xa_peep_o2_loop/5, xa_peep_o2_pass_chg/1, xa_peep_o2_pass/1, xa_peephole_o2/1, xa_gas_mem/2, xa_gas_idxmem_disp/4, xa_gas_idxmem/3, xa_gas_bytes_loop/4, xa_gas_alu_op/1, xa_gas_ascii/1, xa_gas_lbl/1, xa_gas_inst/1, xa_gas_movsx_rr/3, xa_gas_rm/4, xa_gas_learm/3, xa_gas_mr/4, xa_gas_rx_disp/7, xa_gas_xr_disp/6, xa_gas_rx/6, xa_gas_xr/5, xa_gas_movzxrm/3, xa_gas_xm/5, xa_gas_movdquxm/3, xa_gas_movsdxm/3, xa_gas_xx/3, xa_gas_ym/5, xa_gas_yyy/4, xa_gas_alu_line/3, xa_emit_gas_loop/2, xa_emit_gas/3, xa_mem_tail_len/2, xa_idx_disp/1, xa_idx_disp_tail_len/2, xa_idx_tail_len/1, xa_align8_pad/1, xa_align16_pad/1, xa_inst_size/2, xa_sz_plus1/1, xa_sz_plus2/1, xa_sz_plus3/1, xa_sz_plus4/1, xa_pushi_size/1, xa_op_is_xr/1, xa_idx_size_pick/2, xa_movri_size/2, xa_testri_size/2, xa_testri8_size/1, xa_aluri_size/1, xa_inst_size_clean/2, xa_alu_rr_opcode/1, xa_alu_ri_ext/1, xa_unary_ext/1, xa_shift_ext/1, xa_alist_get_val/2, xa_lbl_get_val/2, xa_lookup_label/2, xa_push_zeros_raw/2, xa_push_ascii_raw/2, xa_enc_movrr_raw/3, xa_enc_inst_raw/4, xa_enc_jmps_raw_to/4, xa_enc_jccs_raw/5, xa_enc_rel5_dst/5, xa_enc_rel5_raw/5, xa_enc_jcc_dst/5, xa_enc_jcc_raw/5, xa_enc_movrr32_raw/3, xa_chk_reg16/2, xa_enc_ror32_raw/3, xa_enc_bswap32_raw/2, xa_enc_memop32_raw/5, xa_enc_memop32_nr/5, xa_chk_shift/1, xa_enc_shiftcl_raw/3, xa_enc_pushpop_raw/3, xa_enc_pushi_raw/2, xa_enc_regff_raw/3, xa_enc_cmovcc_raw/4, xa_enc_imulrri_raw/4, xa_enc_bsf_raw/3, xa_enc_bsr_raw/3, xa_enc_pfx_rexw_xr_raw/5, xa_enc_pfx_xmem_raw/6, xa_enc_movdquxm_raw/4, xa_enc_xx_raw/5, xa_enc_movsdmem_raw/5, xa_enc_pmovmskb_raw/3, xa_enc_cvttsd2si_raw/3, xa_vex_b1/3, xa_vex_b2_pp/3, xa_vex_b2/2, xa_enc_vex_yyy_pp_raw/8, xa_enc_vex_yyy_raw/7, xa_enc_vex_ymem_pp_raw/7, xa_enc_vex_ymem_raw/6, xa_enc_vex_yy_pp_raw/6, xa_enc_vextractf128_raw/4, xa_enc_alurr_raw/3, xa_enc_ripop_dst/6, xa_enc_ripop_raw/6, xa_enc_movri_raw/3, xa_enc_movri_zero/3, xa_enc_movri_u32/4, xa_enc_memop_raw/6, xa_enc_mem0_raw/5, xa_enc_mem8_raw/6, xa_enc_mem32_raw/6, xa_enc_popcnt_raw/3, xa_enc_gsop_raw/4, xa_enc_mem_tail0_raw/4, xa_enc_mem_tail8_raw/5, xa_enc_mem_tail32_raw/5, xa_enc_mem_tail_raw/4, xa_enc_lock0f_raw/5, xa_enc_lockxchg_raw/4, xa_enc_movzx_mem_raw/4, xa_enc_mz0_raw/4, xa_enc_mz8_raw/5, xa_enc_mz32_raw/5, xa_enc_movzx_idx_disp_raw/5, xa_enc_movzx_idx_raw/4, xa_enc_idxop_disp_raw/8, xa_enc_idxop_raw/7, xa_enc_setcc_raw/3, xa_enc_movzx_rb_raw/2, xa_enc_mov_mi64_raw/4, xa_enc_movsx_rm16_raw/4, xa_enc_mov_mr16_raw/4, xa_enc_movsx_rr_raw/4, xa_enc_mov_gsi64_raw/3, xa_enc_imulrr_raw/3, xa_enc_shiftr_raw/4, xa_enc_unary_raw/3, xa_enc_testri_raw/3, xa_enc_testri8_raw/3, xa_enc_aluri_raw/4, xa_pass1_loop/4, xa_pass2_raw_loop/5, xa_page_align/1, xa_push_elf_ehdr_raw/2, xa_push_elf_phdr_raw/6, xa_abs_val/1, xa_pass1_align_loop/5, xa_can_short_br_p/4, xa_relax_pass1_loop/8, xa_relax_p1_align16/9, xa_relax_p1_align8/9, xa_relax_code_chunk/4, xa_emit_elf_core/3, xa_emit_elf_pfx/4, xa_emit_elf_packed/3, xa_build_sym_tbl_loop/2, xa_emit_jit_packed/4, xa_stream_new/2, xa_stream_push_rel5/4, xa_stream_enc_rel5/5, xa_stream_push_jcc/4, xa_stream_enc_jcc/5, xa_stream_push_ripop/5, xa_stream_enc_ripop/6, xa_stream_enc_inst/4, xa_stream_pass2_loop/5, xa_pack_pos_acnt/2, xa_can_short_br_pos_p/4, xa_stream_pass1_align_fn/8, xa_build_tbla_map/2, xa_build_tbla_alist/2, xa_apply_evts_nobr/5, xa_stream_add_ir/3, xa_relax_fn_events/8, xa_stream_fn_enc_inst/5, xa_stream_fn_p2_memop/12, xa_stream_fn_p2_movri/9, xa_stream_fn_p2_aluri/10, xa_stream_fn_p2_testri/9, xa_stream_fn_pass2_loop/7, xa_stream_add_fn_ir_norm/5, xa_stream_add_fn_ir/3, xa_stream_resolve_rels_rev/5, xa_stream_resolve_rels/5, xa_stream_resolve_chunk/2, xa_stream_resolve_ref/4, xa_stream_resolve_loop/3, xa_stream_finish_elf/4, xa_stream_finish_jit/3, xa_pk_hex_loop/3, xa_pvec_chunk_hex_loop/7, xa_chunk_to_hex/1, xa_chunks_to_hex_loop/2, xa_emit_elf_hex/3]).
 
 %% Construct an ELF emission result bundling hex text, byte size, code/data sizes, and resolved label map.
 make_xa_elfres(Xaerhex, Xaerbytes, Xaercode, Xaerdata, Xaerlabels) ->
@@ -3305,17 +3305,18 @@ xa_push_u64_raw(N, Acc) ->
             [xa_pk_u32(Hi_1) | A1]
     end.
 
-%% Emit cnt bytes of 0x90 NOP alignment padding using pre-packed 1..7-byte fixnum chunks.
+%% Emit cnt bytes of NOP alignment padding as few instructions using pre-packed 1..7-byte fixnum chunks: the
+%% recommended multi-byte forms 0F 1F /0 (3..7 bytes) and 90 / 90 90 for 1..2, so fall-through paths decode fast.
 xa_push_nops_raw(Cnt, Acc) ->
     case (Cnt =< 0) of
         true -> Acc;
         false -> case (Cnt >= 7) of
-            true -> xa_push_nops_raw(al_wrap((Cnt - 7)), [545094505486913680 | Acc]);
+            true -> xa_push_nops_raw(al_wrap((Cnt - 7)), [504403158273892111 | Acc]);
             false -> case Cnt of
-                6 -> [432504514802651280 | Acc];
-                5 -> [360288591090323600 | Acc];
-                4 -> [288230378577105040 | Acc];
-                3 -> [216172782123258000 | Acc];
+                6 -> [432345565370453862 | Acc];
+                5 -> [360287970194104079 | Acc];
+                4 -> [288230376155913999 | Acc];
+                3 -> [216172782113791759 | Acc];
                 2 -> [144115188075892880 | Acc];
                 _ -> [72057594037928080 | Acc]
             end
@@ -3417,7 +3418,11 @@ xa_peep_emit(Ins, Acc) ->
                     true -> xa_peep_fold_storeload(al_nth(3, Prev), al_nth(1, Ins), Acc);
                     false -> case ((Op1 =:= 2) andalso (al_nth(1, Prev) =:= al_nth(1, Ins)) andalso (al_nth(2, Prev) =:= al_nth(2, Ins)) andalso (al_nth(3, Prev) =:= al_nth(3, Ins)) andalso (not (al_nth(1, Prev) =:= al_nth(2, Prev)))) of
                         true -> Acc;
-                        false -> [Ins | Acc]
+                        false -> Fw = xa_peep_fwd_storeload2(Ins, Acc),
+                        case (Fw =:= nil orelse Fw =:= []) of
+                            true -> [Ins | Acc];
+                            false -> Fw
+                        end
                     end
                 end;
                 4 -> case (((Op1 =:= 4) orelse (Op1 =:= 1)) andalso (al_nth(1, Prev) =:= al_nth(1, Ins))) of
@@ -3636,6 +3641,74 @@ xa_o2_thread_inst(Ins, Ftbl) ->
             end
     end.
 
+%% Register-only instruction (no store, call, branch, label or implicit register) that a stack-slot reload may be
+%% forwarded across: returns its destination register, -1 if it writes only flags, or nil if it is not such an op.
+xa_peep_fwd_dst(X) ->
+    case al_car(X) of
+        AlCase_1 when AlCase_1 =:= 1; AlCase_1 =:= 2; AlCase_1 =:= 4; AlCase_1 =:= 14; AlCase_1 =:= 15; AlCase_1 =:= 16; AlCase_1 =:= 11; AlCase_1 =:= 12; AlCase_1 =:= 23; AlCase_1 =:= 24; AlCase_1 =:= 25; AlCase_1 =:= 26; AlCase_1 =:= 27; AlCase_1 =:= 31; AlCase_1 =:= 32; AlCase_1 =:= 33; AlCase_1 =:= 34; AlCase_1 =:= 35; AlCase_1 =:= 36; AlCase_1 =:= 37; AlCase_1 =:= 77; AlCase_1 =:= 61; AlCase_1 =:= 62; AlCase_1 =:= 38; AlCase_1 =:= 40; AlCase_1 =:= 42; AlCase_1 =:= 44 -> al_nth(1, X);
+        AlCase_2 when AlCase_2 =:= 10; AlCase_2 =:= 13; AlCase_2 =:= 22; AlCase_2 =:= 28 -> -1;
+        _ -> nil
+    end.
+
+%% Walk back over at most `k` already-emitted instructions looking for the store `mov [rbp+off], S` that a reload of
+%% [rbp+off] can be forwarded from; `wmask` accumulates registers written on the way. Only register-only ops,
+%% conditional branches (the reload sits on their fall-through path) and 8-byte stores to OTHER, non-overlapping rbp
+%% slots may intervene; anything that writes rbp is a blocker. Returns S, or nil.
+xa_peep_fwd_find(Xs, Off, K, Wmask) ->
+    case ((Xs =:= nil orelse Xs =:= []) orelse (K =< 0)) of
+        true -> nil;
+        false ->
+            X = al_car(Xs),
+            Op = al_car(X),
+            case (Op =:= 3) of
+                true -> case (not (al_nth(1, X) =:= 5)) of
+                    true -> nil;
+                    false -> case (al_nth(2, X) =:= Off) of
+                        true -> Sr = al_nth(3, X),
+                        case ((Sr =:= 5) orelse (Sr =:= 4) orelse (not ((Wmask band al_wrap((1 bsl Sr))) =:= 0))) of
+                            true -> nil;
+                            false -> Sr
+                        end;
+                        false -> case ((al_wrap((al_nth(2, X) - Off)) >= 8) orelse (al_wrap((Off - al_nth(2, X))) >= 8)) of
+                            true -> xa_peep_fwd_find(al_cdr(Xs), Off, al_wrap((K - 1)), Wmask);
+                            false -> nil
+                        end
+                    end
+                end;
+                false -> case (Op =:= 5) of
+                    true -> xa_peep_fwd_find(al_cdr(Xs), Off, al_wrap((K - 1)), Wmask);
+                    false -> Xd = xa_peep_fwd_dst(X),
+                    case (Xd =:= nil orelse Xd =:= []) of
+                        true -> nil;
+                        false -> case (Xd =:= -1) of
+                            true -> xa_peep_fwd_find(al_cdr(Xs), Off, al_wrap((K - 1)), Wmask);
+                            false -> case (Xd =:= 5) of
+                                true -> nil;
+                                false -> xa_peep_fwd_find(al_cdr(Xs), Off, al_wrap((K - 1)), (Wmask bor al_wrap((1 bsl Xd))))
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Store-to-load forwarding: `mov [rbp+off], S; ...; mov D, [rbp+off]` becomes `...; mov D, S` (or drops the reload
+%% when D = S) when the instructions in between (see xa-peep-fwd-find) leave S and the slot intact. None of them can
+%% reach GC, so the slot still holds exactly S. Returns the new accumulator, or nil when the pattern does not apply.
+xa_peep_fwd_storeload2(Ins, Acc) ->
+    case ((Acc =:= nil orelse Acc =:= []) orelse (not (al_nth(2, Ins) =:= 5))) of
+        true -> nil;
+        false ->
+            Sr = xa_peep_fwd_find(Acc, al_nth(3, Ins), 6, 0),
+            case (Sr =:= nil orelse Sr =:= []) of
+                true -> nil;
+                false -> case (Sr =:= al_nth(1, Ins)) of
+                    true -> Acc;
+                    false -> [[1, al_nth(1, Ins), Sr] | Acc]
+                end
+            end
+    end.
+
 %% O2 peephole rule folding dead lea overwrites and combining lea + mov-rm/lea displacements within i32.
 xa_peep_o2_fold_lea(Prev, Ins, Op2, Acc, NextIns) ->
     case (al_nth(1, Prev) =:= al_nth(1, Ins)) of
@@ -3747,7 +3820,11 @@ xa_peep_o2_emit(Ins, Acc, NextIns) ->
                             true -> xa_peep_o2_fold_storeload(al_nth(3, Prev), al_nth(1, Ins), Acc, NextIns);
                             false -> case ((Op1 =:= 2) andalso (al_nth(1, Prev) =:= al_nth(1, Ins)) andalso (al_nth(2, Prev) =:= al_nth(2, Ins)) andalso (al_nth(3, Prev) =:= al_nth(3, Ins)) andalso (not (al_nth(1, Prev) =:= al_nth(2, Prev)))) of
                                 true -> Acc;
-                                false -> [Ins | Acc]
+                                false -> Fw = xa_peep_fwd_storeload2(Ins, Acc),
+                                case (Fw =:= nil orelse Fw =:= []) of
+                                    true -> [Ins | Acc];
+                                    false -> Fw
+                                end
                             end
                         end
                     end

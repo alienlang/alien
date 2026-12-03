@@ -944,12 +944,13 @@
            (ret-p (equal tm-op "ret"))
            (br-p (equal tm-op "br"))
            (cret-p (equal tm-op "h.catch-ret"))
+           (user-trap-p (and (equal tm-op "trap") (pairp tm-args) (equal (xa-air-v-op-arg1 (car tm-args)) "user")))
            (x64-p (equal (xa-air-ra-tgt-name target) "x86-64"))
            (tm-uses (xa-air-ra-bridge-build-uses-raw
                       tm-args 0 vmap vrep-m tm-op target
                       (or ret-p tcall-p) clo-tcall-p x64-p 0 0 nil))
            (tm-flags (fxor (if br-p 8 0)
-                           (if cret-p 1 0)))
+                           (if (or cret-p user-trap-p) 1 0)))
            (tm-minst (xa-air-ra-mk-minst tm-op tm-uses nil nil tm-flags))
            (minsts (xa-append-fast minsts-body (list tm-minst)))
            (hcase-refs (xa-air-ra-bridge-hcase-refs-insts insts 0 (xa-air-v-ninsts insts) bmap bpvids vmap nil nil))
@@ -2499,6 +2500,132 @@
               (ar1 (xa-sb-put preg (cons e iv) active-regs)))
          (list lm1 ar1 gc-act gc-free gc-next raw-act1 raw-free (fx+ raw-next 1) rs1))))))
 
+;; Builds a map from block ID to RPO position index for back-edge detection.
+(def xa-air-ra-ord-pos-loop (ord idx m)
+  (if (null ord)
+    m
+    (xa-air-ra-ord-pos-loop (cdr ord) (fx+ idx 1) (xa-sb-put (car ord) idx m))))
+
+;; Appends backward CFG edges `(hdr-pos . latch-pos)` and marks loop-header block IDs for one block's successors.
+(def xa-air-ra-be-succs-loop (succs src-pos ord-pos be-acc hdr-m)
+  (if (null succs)
+    (cons be-acc hdr-m)
+    (let* ((sbid (car succs))
+           (spos (xa-sb-get-val sbid ord-pos)))
+      (if (and (not (null spos)) (fx<= spos src-pos))
+        (xa-air-ra-be-succs-loop (cdr succs) src-pos ord-pos
+          (cons (cons spos src-pos) be-acc)
+          (xa-sb-put sbid t hdr-m))
+        (xa-air-ra-be-succs-loop (cdr succs) src-pos ord-pos be-acc hdr-m)))))
+
+;; Collects all backward RPO index ranges `(lo . hi)` and loop-header block IDs across `order`.
+(def xa-air-ra-collect-backedges (ord blks ord-pos be-acc hdr-m)
+  (if (null ord)
+    (cons be-acc hdr-m)
+    (let* ((bid (car ord))
+           (blk (vec-ref blks bid))
+           (src-pos (xa-sb-get-val bid ord-pos))
+           (sr (xa-air-ra-be-succs-loop (xa-air-ra-mblk-succs blk) src-pos ord-pos be-acc hdr-m)))
+      (xa-air-ra-collect-backedges (cdr ord) blks ord-pos (car sr) (cdr sr)))))
+
+;; Counts enclosing back-edge spans containing RPO index `pos` (clamped at depth 2).
+(def xa-air-ra-loop-depth (pos backedges depth)
+  (if (or (null backedges) (fx>= depth 2))
+    depth
+    (let ((be (car backedges)))
+      (if (and (fx<= (car be) pos) (fx<= pos (cdr be)))
+        (xa-air-ra-loop-depth pos (cdr backedges) (fx+ depth 1))
+        (xa-air-ra-loop-depth pos (cdr backedges) depth)))))
+
+;; Adds `delta` to `vid`'s accumulated spill weight in `wm`.
+(def xa-air-ra-w-add (vid delta wm)
+  (let ((cur (xa-sb-get-val vid wm)))
+    (xa-sb-put vid (if (null cur) delta (fx+ cur delta)) wm)))
+
+;; Adds `delta` spill weight for every operand vreg in `opnds`.
+(def xa-air-ra-w-opnds (opnds delta wm)
+  (if (null opnds)
+    wm
+    (xa-air-ra-w-opnds (cdr opnds) delta
+      (xa-air-ra-w-add (xa-air-ra-opnd-vid (car opnds)) delta wm))))
+
+;; Adds `delta` spill weight for every vreg ID in `vids`.
+(def xa-air-ra-w-vids (vids delta wm)
+  (if (null vids)
+    wm
+    (xa-air-ra-w-vids (cdr vids) delta (xa-air-ra-w-add (car vids) delta wm))))
+
+;; Adds `delta` spill weight for source and destination vregs of edge-copy pairs.
+(def xa-air-ra-w-ec-pairs (pairs delta wm)
+  (if (null pairs)
+    wm
+    (let ((p (car pairs)))
+      (xa-air-ra-w-ec-pairs (cdr pairs) delta
+        (xa-air-ra-w-add (car p) delta (xa-air-ra-w-add (cdr p) delta wm))))))
+
+;; Adds `delta` spill weight across all outgoing edge copies of a block.
+(def xa-air-ra-w-ecs (ecs delta wm)
+  (if (null ecs)
+    wm
+    (xa-air-ra-w-ecs (cdr ecs) delta (xa-air-ra-w-ec-pairs (nth 1 (car ecs)) delta wm))))
+
+;; Accumulates per-vreg spill weights across one block's MIR instructions.
+(def xa-air-ra-w-insts (minsts i n bw wm)
+  (if (fx>= i n)
+    wm
+    (let* ((mi (vec-ref minsts i))
+           (wm1 (xa-air-ra-w-opnds (xa-air-ra-minst-uses mi) bw wm))
+           (wm2 (xa-air-ra-w-opnds (xa-air-ra-minst-defs mi) bw wm1)))
+      (xa-air-ra-w-insts minsts (fx+ i 1) n bw wm2))))
+
+;; Accumulates loop-depth-weighted spill costs for all vregs across `order`.
+(def xa-air-ra-w-blks (ord blks ord-pos backedges hdr-m wm)
+  (if (null ord)
+    wm
+    (let* ((bid (car ord))
+           (blk (vec-ref blks bid))
+           (pos (xa-sb-get-val bid ord-pos))
+           (bw (cond
+                 ((xa-air-ra-mblk-cold-p blk) 1)
+                 ((null backedges) 8)
+                 (t
+                  (let ((d (xa-air-ra-loop-depth pos backedges 0)))
+                    (cond ((fx= d 0) 8) ((fx= d 1) 128) (t 2048))))))
+           (params (xa-air-ra-mblk-params blk))
+           (wm0 (if (and (pairp params) (xa-sb-has-p bid hdr-m))
+                  (xa-air-ra-w-vids params (fx* 2 bw) wm)
+                  (xa-air-ra-w-vids params bw wm)))
+           (minsts (xa-air-ra-mblk-minsts blk))
+           (wm1 (xa-air-ra-w-insts minsts 0 (vec-len minsts) bw wm0))
+           (wm2 (xa-air-ra-w-ecs (xa-air-ra-mblk-edge-copies blk) bw wm1)))
+      (xa-air-ra-w-blks (cdr ord) blks ord-pos backedges hdr-m wm2))))
+
+;; Computes per-vreg loop-depth-weighted spill costs for multi-block linear-scan eviction.
+(def xa-air-ra-compute-weights (order blks)
+  (let* ((ord-pos (xa-air-ra-ord-pos-loop order 0 (map)))
+         (ber (xa-air-ra-collect-backedges order blks ord-pos nil (map))))
+    (xa-air-ra-w-blks order blks ord-pos (car ber) (cdr ber) (map))))
+
+;; Reads the accumulated spill weight for `vid`, defaulting to 0 when no weight table is active.
+(def xa-air-ra-iv-weight (vid weight-m)
+  (if (null weight-m)
+    0
+    (let ((w (xa-sb-get-val vid weight-m)))
+      (if (null w) 0 w))))
+
+;; Computes the smoothed spill-density `weight * 1024 / (16 + max(0, e - s))` (with block weights
+;; 1/8/128/2048 for cold/depth0/depth1/depth2+) for linear-scan eviction decisions.
+(def xa-air-ra-iv-density (iv weight-m)
+  (if (null weight-m)
+    0
+    (let ((w (xa-air-ra-iv-weight (xa-air-ra-iv-vid iv) weight-m)))
+      (if (fx<= w 0)
+        0
+        (let* ((s (xa-air-ra-iv-start iv))
+               (e (xa-air-ra-iv-end iv))
+               (span (if (fx> e s) (fx+ 16 (fx- e s)) 16)))
+          (fx/ (fx* w 1024) span))))))
+
 ;; Binds `iv` to physical register `preg` in `loc-map` and updates its active endpoint in `active-regs`.
 (def xa-air-ra-ls-assign-reg (iv preg st)
   (let* ((vid (xa-air-ra-iv-vid iv))
@@ -2507,26 +2634,32 @@
          (ar1 (xa-sb-put preg (cons e iv) (nth 1 st))))
     (list lm1 ar1 (nth 2 st) (nth 3 st) (nth 4 st) (nth 5 st) (nth 6 st) (nth 7 st) (nth 8 st))))
 
-;; Farthest-endpoint eviction heuristic picking the non-fixed, unclobbered active register ending farthest past `e`.
-(def xa-air-ra-ls-find-evict-cand (cands s e active-regs clob-map best-preg best-end)
+;; Spill-density eviction heuristic picking the lowest-density (farthest-end tie-break) non-fixed, unclobbered
+;; active register eligible when `(oend > e && ow <= iv-w)` or `2 * ow < iv-w`.
+(def xa-air-ra-ls-find-evict-cand (cands s e iv-w active-regs clob-map weight-m best-preg best-w best-end)
   (if (null cands)
     best-preg
     (let* ((r (car cands))
            (info (xa-sb-get-val r active-regs)))
       (if (and (not (null info)) (not (xa-air-ra-reg-clobbered-p r s e clob-map)))
-        (let ((oend (car info))
-              (oiv (cdr info)))
+        (let* ((oend (car info))
+               (oiv (cdr info))
+               (ow (xa-air-ra-iv-density oiv weight-m)))
           (if (and (null (xa-air-ra-iv-fixed oiv))
-                   (fx> oend e)
-                   (fx> oend best-end))
-            (xa-air-ra-ls-find-evict-cand (cdr cands) s e active-regs clob-map r oend)
-            (xa-air-ra-ls-find-evict-cand (cdr cands) s e active-regs clob-map best-preg best-end)))
-        (xa-air-ra-ls-find-evict-cand (cdr cands) s e active-regs clob-map best-preg best-end)))))
+                   (or (and (fx> oend e) (fx<= ow iv-w))
+                       (fx< (fx* ow 2) iv-w))
+                   (or (null best-preg)
+                       (fx< ow best-w)
+                       (and (fx= ow best-w) (fx> oend best-end))))
+            (xa-air-ra-ls-find-evict-cand (cdr cands) s e iv-w active-regs clob-map weight-m r ow oend)
+            (xa-air-ra-ls-find-evict-cand (cdr cands) s e iv-w active-regs clob-map weight-m best-preg best-w best-end)))
+        (xa-air-ra-ls-find-evict-cand (cdr cands) s e iv-w active-regs clob-map weight-m best-preg best-w best-end)))))
 
-;; Linear-scan allocation step honoring must-spill, fixed hints, tied coalescing, free regs, and farthest-end eviction.
-(def xa-air-ra-ls-step (iv target clob-map allow-gc-p allow-raw-root-p st)
+;; Linear-scan allocation step honoring must-spill, fixed hints, tied coalescing, free regs, and density eviction.
+(def xa-air-ra-ls-step (iv target clob-map allow-gc-p allow-raw-root-p weight-m st)
   (let* ((s (xa-air-ra-iv-start iv))
          (e (xa-air-ra-iv-end iv))
+         (iv-w (xa-air-ra-iv-density iv weight-m))
          (cands (xa-air-ra-cand-regs-opt iv target allow-raw-root-p))
          (fixed (xa-air-ra-iv-fixed iv))
          (tied (xa-air-ra-iv-tied iv))
@@ -2548,9 +2681,23 @@
          (let ((alt (xa-air-ra-pick-free-reg cands s e active-regs clob-map)))
            (if (not (null alt))
              (xa-air-ra-ls-assign-reg iv alt st)
-             (let ((ev (xa-air-ra-ls-evict-and-take iv fixed allow-gc-p st)))
-               (if (not (null ev))
-                 ev
+             (let* ((finfo (xa-sb-get-val fixed active-regs))
+                    (can-ev-fixed
+                      (and (not (null finfo))
+                           (let* ((foend (car finfo))
+                                  (foiv (cdr finfo))
+                                  (fow (xa-air-ra-iv-density foiv weight-m)))
+                             (and (null (xa-air-ra-iv-fixed foiv))
+                                  (or (and (fx> foend e) (fx<= fow iv-w))
+                                      (fx< (fx* fow 2) iv-w))))))
+                    (ev-reg (if can-ev-fixed
+                              fixed
+                              (xa-air-ra-ls-find-evict-cand cands s e iv-w active-regs clob-map weight-m nil 0 -1))))
+               (if (not (null ev-reg))
+                 (let ((ev (xa-air-ra-ls-evict-and-take iv ev-reg allow-gc-p st)))
+                   (if (not (null ev))
+                     ev
+                     (xa-air-ra-ls-spill-iv iv allow-gc-p st)))
                  (xa-air-ra-ls-spill-iv iv allow-gc-p st)))))))
       ;; 2. Tied-to preference hint if legal and free
       ((and (not (null tied))
@@ -2565,7 +2712,7 @@
        (let ((reg (xa-air-ra-pick-free-reg cands s e active-regs clob-map)))
          (if (not (null reg))
            (xa-air-ra-ls-assign-reg iv reg st)
-           (let ((ev-reg (xa-air-ra-ls-find-evict-cand cands s e active-regs clob-map nil -1)))
+           (let ((ev-reg (xa-air-ra-ls-find-evict-cand cands s e iv-w active-regs clob-map weight-m nil 0 -1)))
              (if (not (null ev-reg))
                (let ((ev (xa-air-ra-ls-evict-and-take iv ev-reg allow-gc-p st)))
                  (if (not (null ev))
@@ -2574,7 +2721,7 @@
                (xa-air-ra-ls-spill-iv iv allow-gc-p st)))))))))
 
 ;; Drives the linear-scan allocator across all intervals sorted by start position.
-(def xa-air-ra-ls-loop (sorted-ivs target clob-map allow-gc-p allow-raw-root-p st)
+(def xa-air-ra-ls-loop (sorted-ivs target clob-map allow-gc-p allow-raw-root-p weight-m st)
   (if (null sorted-ivs)
     st
     (xa-air-ra-ls-loop
@@ -2583,7 +2730,8 @@
       clob-map
       allow-gc-p
       allow-raw-root-p
-      (xa-air-ra-ls-step (car sorted-ivs) target clob-map allow-gc-p allow-raw-root-p st))))
+      weight-m
+      (xa-air-ra-ls-step (car sorted-ivs) target clob-map allow-gc-p allow-raw-root-p weight-m st))))
 
 ;; Collects the set of all physical registers actually assigned to at least one vreg.
 (def xa-air-ra-collect-used-regs-map (vregs i n loc-map used-m)
@@ -3003,10 +3151,13 @@
   (if (fx>= i n)
     nil
     (let* ((mi (vec-ref minsts i))
-           (op (xa-air-ra-minst-op mi)))
+           (op (xa-air-ra-minst-op mi))
+           (fl (xa-air-ra-minst-flags mi)))
       (if (or (equal op "tailcall.clo")
-              (equal op "tailcall.rt")
-              (equal op "trap")
+              (and (equal op "tailcall.rt")
+                   (or (not (fx= (fxand fl 1) 0))
+                       (xa-air-ra-uses-has-unfixed-p (xa-air-ra-minst-uses mi))))
+              (and (equal op "trap") (not (fx= (fxand fl 1) 0)))
               (equal op "call.clo")
               (and (equal op "call.rt") (xa-air-ra-uses-has-unfixed-p (xa-air-ra-minst-uses mi)))
               (equal op "h.mv.call")
@@ -3048,7 +3199,7 @@
                            (not (null (xa-air-ra-ivinfo-safepoints ivinfo)))))
            (allow-raw-root-p (and (not allow-gc-p) (not (xa-air-ra-mfn-may-stage-p mfn))))
            (init-st (list (map) (map) nil nil 0 nil nil 0 (map)))
-           (st (xa-air-ra-ls-loop sorted-ivs target clob-map allow-gc-p allow-raw-root-p init-st)))
+           (st (xa-air-ra-ls-loop sorted-ivs target clob-map allow-gc-p allow-raw-root-p nil init-st)))
       (xa-air-ra-finalize-frame-and-res-opts
         'full mfn target order ivinfo ivs
         (nth 0 st) (nth 4 st) (nth 7 st) (nth 8 st) t need-moves-p))
@@ -3071,8 +3222,9 @@
                                (not (null (xa-air-ra-mfn-has-catch mfn)))
                                (not (null (xa-air-ra-ivinfo-safepoints ivinfo)))))
                (allow-raw-root-p (and (not allow-gc-p) (not (xa-air-ra-mfn-may-stage-p mfn))))
+               (weight-m (xa-air-ra-compute-weights order (xa-air-ra-mfn-blks mfn)))
                (init-st (list (map) (map) nil nil 0 nil nil 0 (map)))
-               (st (xa-air-ra-ls-loop sorted-ivs target clob-map allow-gc-p allow-raw-root-p init-st)))
+               (st (xa-air-ra-ls-loop sorted-ivs target clob-map allow-gc-p allow-raw-root-p weight-m init-st)))
           (xa-air-ra-finalize-frame-and-res-opts
             'full mfn target order ivinfo ivs
             (nth 0 st) (nth 4 st) (nth 7 st) (nth 8 st) nil need-moves-p))))))

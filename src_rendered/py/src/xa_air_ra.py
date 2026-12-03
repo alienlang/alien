@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 353 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 367 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1018,9 +1018,10 @@ def xa_air_ra_bridge_blocks_loop(blocks, i, n, bmap, bpvids, vmap, vrep_m, abn_e
         ret_p = al_equal(tm_op, "ret")
         br_p = al_equal(tm_op, "br")
         cret_p = al_equal(tm_op, "h.catch-ret")
+        user_trap_p = (al_equal(tm_op, "trap") and (pairp(tm_args) and al_equal(xa_air_v_op_arg1(head(tm_args)), "user")))
         x64_p = al_equal(xa_air_ra_tgt_name(target), "x86-64")
         tm_uses = xa_air_ra_bridge_build_uses_raw(tm_args, 0, vmap, vrep_m, tm_op, target, (ret_p if al_truthy(ret_p) else tcall_p), clo_tcall_p, x64_p, 0, 0, None)
-        tm_flags = ((8 if al_truthy(br_p) else 0) | (1 if al_truthy(cret_p) else 0))
+        tm_flags = ((8 if al_truthy(br_p) else 0) | (1 if (al_truthy(cret_p) or al_truthy(user_trap_p)) else 0))
         tm_minst = xa_air_ra_mk_minst(tm_op, tm_uses, None, None, tm_flags)
         minsts = xa_append_fast(minsts_body, [tm_minst])
         hcase_refs = xa_air_ra_bridge_hcase_refs_insts(insts, 0, xa_air_v_ninsts(insts), bmap, bpvids, vmap, None, None)
@@ -2544,6 +2545,139 @@ def xa_air_ra_ls_evict_and_take(iv, preg, allow_gc_p, st):
         ar1 = xa_sb_put(preg, cons(e, iv), active_regs)
         return [lm1, ar1, gc_act, gc_free, gc_next, raw_act1, raw_free, al_wrap((raw_next + 1)), rs1]
 
+# Builds a map from block ID to RPO position index for back-edge detection.
+def xa_air_ra_ord_pos_loop(ord, idx, m):
+    if (ord is None):
+        return m
+    else:
+        return xa_air_ra_ord_pos_loop(tail(ord), al_wrap((idx + 1)), xa_sb_put(head(ord), idx, m))
+
+# Appends backward CFG edges `(hdr-pos . latch-pos)` and marks loop-header block IDs for one block's successors.
+def xa_air_ra_be_succs_loop(succs, src_pos, ord_pos, be_acc, hdr_m):
+    if (succs is None):
+        return cons(be_acc, hdr_m)
+    else:
+        sbid = head(succs)
+        spos = xa_sb_get_val(sbid, ord_pos)
+        if ((not (spos is None)) and (spos <= src_pos)):
+            return xa_air_ra_be_succs_loop(tail(succs), src_pos, ord_pos, cons(cons(spos, src_pos), be_acc), xa_sb_put(sbid, True, hdr_m))
+        else:
+            return xa_air_ra_be_succs_loop(tail(succs), src_pos, ord_pos, be_acc, hdr_m)
+
+# Collects all backward RPO index ranges `(lo . hi)` and loop-header block IDs across `order`.
+def xa_air_ra_collect_backedges(ord, blks, ord_pos, be_acc, hdr_m):
+    if (ord is None):
+        return cons(be_acc, hdr_m)
+    else:
+        bid = head(ord)
+        blk = al_vec_ref(blks, bid)
+        src_pos = xa_sb_get_val(bid, ord_pos)
+        sr = xa_air_ra_be_succs_loop(xa_air_ra_mblk_succs(blk), src_pos, ord_pos, be_acc, hdr_m)
+        return xa_air_ra_collect_backedges(tail(ord), blks, ord_pos, head(sr), tail(sr))
+
+# Counts enclosing back-edge spans containing RPO index `pos` (clamped at depth 2).
+def xa_air_ra_loop_depth(pos, backedges, depth):
+    if ((backedges is None) or (depth >= 2)):
+        return depth
+    else:
+        be = head(backedges)
+        if ((head(be) <= pos) and (pos <= tail(be))):
+            return xa_air_ra_loop_depth(pos, tail(backedges), al_wrap((depth + 1)))
+        else:
+            return xa_air_ra_loop_depth(pos, tail(backedges), depth)
+
+# Adds `delta` to `vid`'s accumulated spill weight in `wm`.
+def xa_air_ra_w_add(vid, delta, wm):
+    cur = xa_sb_get_val(vid, wm)
+    return xa_sb_put(vid, (delta if (cur is None) else al_wrap((cur + delta))), wm)
+
+# Adds `delta` spill weight for every operand vreg in `opnds`.
+def xa_air_ra_w_opnds(opnds, delta, wm):
+    if (opnds is None):
+        return wm
+    else:
+        return xa_air_ra_w_opnds(tail(opnds), delta, xa_air_ra_w_add(xa_air_ra_opnd_vid(head(opnds)), delta, wm))
+
+# Adds `delta` spill weight for every vreg ID in `vids`.
+def xa_air_ra_w_vids(vids, delta, wm):
+    if (vids is None):
+        return wm
+    else:
+        return xa_air_ra_w_vids(tail(vids), delta, xa_air_ra_w_add(head(vids), delta, wm))
+
+# Adds `delta` spill weight for source and destination vregs of edge-copy pairs.
+def xa_air_ra_w_ec_pairs(pairs, delta, wm):
+    if (pairs is None):
+        return wm
+    else:
+        p = head(pairs)
+        return xa_air_ra_w_ec_pairs(tail(pairs), delta, xa_air_ra_w_add(head(p), delta, xa_air_ra_w_add(tail(p), delta, wm)))
+
+# Adds `delta` spill weight across all outgoing edge copies of a block.
+def xa_air_ra_w_ecs(ecs, delta, wm):
+    if (ecs is None):
+        return wm
+    else:
+        return xa_air_ra_w_ecs(tail(ecs), delta, xa_air_ra_w_ec_pairs(nth(1, head(ecs)), delta, wm))
+
+# Accumulates per-vreg spill weights across one block's MIR instructions.
+def xa_air_ra_w_insts(minsts, i, n, bw, wm):
+    if (i >= n):
+        return wm
+    else:
+        mi = al_vec_ref(minsts, i)
+        wm1 = xa_air_ra_w_opnds(xa_air_ra_minst_uses(mi), bw, wm)
+        wm2 = xa_air_ra_w_opnds(xa_air_ra_minst_defs(mi), bw, wm1)
+        return xa_air_ra_w_insts(minsts, al_wrap((i + 1)), n, bw, wm2)
+
+# Accumulates loop-depth-weighted spill costs for all vregs across `order`.
+def xa_air_ra_w_blks(ord, blks, ord_pos, backedges, hdr_m, wm):
+    if (ord is None):
+        return wm
+    else:
+        bid = head(ord)
+        blk = al_vec_ref(blks, bid)
+        pos = xa_sb_get_val(bid, ord_pos)
+        bw = (1 if al_truthy(xa_air_ra_mblk_cold_p(blk)) else (8 if (backedges is None) else (lambda d: (8 if al_num_eq(d, 0) else (128 if al_num_eq(d, 1) else 2048)))(xa_air_ra_loop_depth(pos, backedges, 0))))
+        params = xa_air_ra_mblk_params(blk)
+        wm0 = (xa_air_ra_w_vids(params, al_wrap((2 * bw)), wm) if (pairp(params) and al_truthy(xa_sb_has_p(bid, hdr_m))) else xa_air_ra_w_vids(params, bw, wm))
+        minsts = xa_air_ra_mblk_minsts(blk)
+        wm1 = xa_air_ra_w_insts(minsts, 0, al_len(minsts), bw, wm0)
+        wm2 = xa_air_ra_w_ecs(xa_air_ra_mblk_edge_copies(blk), bw, wm1)
+        return xa_air_ra_w_blks(tail(ord), blks, ord_pos, backedges, hdr_m, wm2)
+
+# Computes per-vreg loop-depth-weighted spill costs for multi-block linear-scan eviction.
+def xa_air_ra_compute_weights(order, blks):
+    ord_pos = xa_air_ra_ord_pos_loop(order, 0, {})
+    ber = xa_air_ra_collect_backedges(order, blks, ord_pos, None, {})
+    return xa_air_ra_w_blks(order, blks, ord_pos, head(ber), tail(ber), {})
+
+# Reads the accumulated spill weight for `vid`, defaulting to 0 when no weight table is active.
+def xa_air_ra_iv_weight(vid, weight_m):
+    if (weight_m is None):
+        return 0
+    else:
+        w = xa_sb_get_val(vid, weight_m)
+        if (w is None):
+            return 0
+        else:
+            return w
+
+# Computes the smoothed spill-density `weight * 1024 / (16 + max(0, e - s))` (with block weights
+# 1/8/128/2048 for cold/depth0/depth1/depth2+) for linear-scan eviction decisions.
+def xa_air_ra_iv_density(iv, weight_m):
+    if (weight_m is None):
+        return 0
+    else:
+        w = xa_air_ra_iv_weight(xa_air_ra_iv_vid(iv), weight_m)
+        if (w <= 0):
+            return 0
+        else:
+            s = xa_air_ra_iv_start(iv)
+            e = xa_air_ra_iv_end(iv)
+            span = (al_wrap((16 + al_wrap((e - s)))) if (e > s) else 16)
+            return al_wrap((al_wrap((w * 1024)) // span))
+
 # Binds `iv` to physical register `preg` in `loc-map` and updates its active endpoint in `active-regs`.
 def xa_air_ra_ls_assign_reg(iv, preg, st):
     vid = xa_air_ra_iv_vid(iv)
@@ -2552,8 +2686,9 @@ def xa_air_ra_ls_assign_reg(iv, preg, st):
     ar1 = xa_sb_put(preg, cons(e, iv), nth(1, st))
     return [lm1, ar1, nth(2, st), nth(3, st), nth(4, st), nth(5, st), nth(6, st), nth(7, st), nth(8, st)]
 
-# Farthest-endpoint eviction heuristic picking the non-fixed, unclobbered active register ending farthest past `e`.
-def xa_air_ra_ls_find_evict_cand(cands, s, e, active_regs, clob_map, best_preg, best_end):
+# Spill-density eviction heuristic picking the lowest-density (farthest-end tie-break) non-fixed, unclobbered
+# active register eligible when `(oend > e && ow <= iv-w)` or `2 * ow < iv-w`.
+def xa_air_ra_ls_find_evict_cand(cands, s, e, iv_w, active_regs, clob_map, weight_m, best_preg, best_w, best_end):
     if (cands is None):
         return best_preg
     else:
@@ -2562,17 +2697,19 @@ def xa_air_ra_ls_find_evict_cand(cands, s, e, active_regs, clob_map, best_preg, 
         if ((not (info is None)) and (not al_truthy(xa_air_ra_reg_clobbered_p(r, s, e, clob_map)))):
             oend = head(info)
             oiv = tail(info)
-            if ((xa_air_ra_iv_fixed(oiv) is None) and (oend > e) and (oend > best_end)):
-                return xa_air_ra_ls_find_evict_cand(tail(cands), s, e, active_regs, clob_map, r, oend)
+            ow = xa_air_ra_iv_density(oiv, weight_m)
+            if ((xa_air_ra_iv_fixed(oiv) is None) and (((oend > e) and (ow <= iv_w)) or (al_wrap((ow * 2)) < iv_w)) and ((best_preg is None) or (ow < best_w) or (al_num_eq(ow, best_w) and (oend > best_end)))):
+                return xa_air_ra_ls_find_evict_cand(tail(cands), s, e, iv_w, active_regs, clob_map, weight_m, r, ow, oend)
             else:
-                return xa_air_ra_ls_find_evict_cand(tail(cands), s, e, active_regs, clob_map, best_preg, best_end)
+                return xa_air_ra_ls_find_evict_cand(tail(cands), s, e, iv_w, active_regs, clob_map, weight_m, best_preg, best_w, best_end)
         else:
-            return xa_air_ra_ls_find_evict_cand(tail(cands), s, e, active_regs, clob_map, best_preg, best_end)
+            return xa_air_ra_ls_find_evict_cand(tail(cands), s, e, iv_w, active_regs, clob_map, weight_m, best_preg, best_w, best_end)
 
-# Linear-scan allocation step honoring must-spill, fixed hints, tied coalescing, free regs, and farthest-end eviction.
-def xa_air_ra_ls_step(iv, target, clob_map, allow_gc_p, allow_raw_root_p, st):
+# Linear-scan allocation step honoring must-spill, fixed hints, tied coalescing, free regs, and density eviction.
+def xa_air_ra_ls_step(iv, target, clob_map, allow_gc_p, allow_raw_root_p, weight_m, st):
     s = xa_air_ra_iv_start(iv)
     e = xa_air_ra_iv_end(iv)
+    iv_w = xa_air_ra_iv_density(iv, weight_m)
     cands = xa_air_ra_cand_regs_opt(iv, target, allow_raw_root_p)
     fixed = xa_air_ra_iv_fixed(iv)
     tied = xa_air_ra_iv_tied(iv)
@@ -2591,9 +2728,15 @@ def xa_air_ra_ls_step(iv, target, clob_map, allow_gc_p, allow_raw_root_p, st):
             if (not (alt is None)):
                 return xa_air_ra_ls_assign_reg(iv, alt, st)
             else:
-                ev = xa_air_ra_ls_evict_and_take(iv, fixed, allow_gc_p, st)
-                if (not (ev is None)):
-                    return ev
+                finfo = xa_sb_get_val(fixed, active_regs)
+                can_ev_fixed = ((lambda foend: (lambda foiv: (lambda fow: (al_bool((xa_air_ra_iv_fixed(foiv) is None)) and ((al_bool((foend > e)) and al_bool((fow <= iv_w))) or al_bool((al_wrap((fow * 2)) < iv_w)))))(xa_air_ra_iv_density(foiv, weight_m)))(tail(finfo)))(head(finfo)) if (not (finfo is None)) else None)
+                ev_reg = (fixed if al_truthy(can_ev_fixed) else xa_air_ra_ls_find_evict_cand(cands, s, e, iv_w, active_regs, clob_map, weight_m, None, 0, -1))
+                if (not (ev_reg is None)):
+                    ev = xa_air_ra_ls_evict_and_take(iv, ev_reg, allow_gc_p, st)
+                    if (not (ev is None)):
+                        return ev
+                    else:
+                        return xa_air_ra_ls_spill_iv(iv, allow_gc_p, st)
                 else:
                     return xa_air_ra_ls_spill_iv(iv, allow_gc_p, st)
     elif ((not (tied is None)) and al_truthy((lambda tloc: (((al_bool((not al_truthy(xa_air_ra_reg_clobbered_p(tloc, s, e, clob_map)))) if al_truthy(xa_air_ra_reg_free_at_p(tloc, s, active_regs)) else None) if al_truthy(xa_air_ra_in_list_p(tloc, cands)) else None) if stringp(tloc) else None))(xa_sb_get_val(tied, loc_map)))):
@@ -2603,7 +2746,7 @@ def xa_air_ra_ls_step(iv, target, clob_map, allow_gc_p, allow_raw_root_p, st):
         if (not (reg is None)):
             return xa_air_ra_ls_assign_reg(iv, reg, st)
         else:
-            ev_reg = xa_air_ra_ls_find_evict_cand(cands, s, e, active_regs, clob_map, None, -1)
+            ev_reg = xa_air_ra_ls_find_evict_cand(cands, s, e, iv_w, active_regs, clob_map, weight_m, None, 0, -1)
             if (not (ev_reg is None)):
                 ev = xa_air_ra_ls_evict_and_take(iv, ev_reg, allow_gc_p, st)
                 if (not (ev is None)):
@@ -2614,11 +2757,11 @@ def xa_air_ra_ls_step(iv, target, clob_map, allow_gc_p, allow_raw_root_p, st):
                 return xa_air_ra_ls_spill_iv(iv, allow_gc_p, st)
 
 # Drives the linear-scan allocator across all intervals sorted by start position.
-def xa_air_ra_ls_loop(sorted_ivs, target, clob_map, allow_gc_p, allow_raw_root_p, st):
+def xa_air_ra_ls_loop(sorted_ivs, target, clob_map, allow_gc_p, allow_raw_root_p, weight_m, st):
     if (sorted_ivs is None):
         return st
     else:
-        return xa_air_ra_ls_loop(tail(sorted_ivs), target, clob_map, allow_gc_p, allow_raw_root_p, xa_air_ra_ls_step(head(sorted_ivs), target, clob_map, allow_gc_p, allow_raw_root_p, st))
+        return xa_air_ra_ls_loop(tail(sorted_ivs), target, clob_map, allow_gc_p, allow_raw_root_p, weight_m, xa_air_ra_ls_step(head(sorted_ivs), target, clob_map, allow_gc_p, allow_raw_root_p, weight_m, st))
 
 # Collects the set of all physical registers actually assigned to at least one vreg.
 def xa_air_ra_collect_used_regs_map(vregs, i, n, loc_map, used_m):
@@ -2990,7 +3133,8 @@ def xa_air_ra_insts_may_stage_p(minsts, i, n):
     else:
         mi = al_vec_ref(minsts, i)
         op = xa_air_ra_minst_op(mi)
-        if (al_equal(op, "tailcall.clo") or al_equal(op, "tailcall.rt") or al_equal(op, "trap") or al_equal(op, "call.clo") or (al_equal(op, "call.rt") and al_truthy(xa_air_ra_uses_has_unfixed_p(xa_air_ra_minst_uses(mi)))) or al_equal(op, "h.mv.call") or al_equal(op, "h.arena.exit") or al_equal(op, "h.clo.new") or al_equal(op, "l.alloc") or al_equal(op, "l.alloc.fill")):
+        fl = xa_air_ra_minst_flags(mi)
+        if (al_equal(op, "tailcall.clo") or (al_equal(op, "tailcall.rt") and ((not al_num_eq((fl & 1), 0)) or al_truthy(xa_air_ra_uses_has_unfixed_p(xa_air_ra_minst_uses(mi))))) or (al_equal(op, "trap") and (not al_num_eq((fl & 1), 0))) or al_equal(op, "call.clo") or (al_equal(op, "call.rt") and al_truthy(xa_air_ra_uses_has_unfixed_p(xa_air_ra_minst_uses(mi)))) or al_equal(op, "h.mv.call") or al_equal(op, "h.arena.exit") or al_equal(op, "h.clo.new") or al_equal(op, "l.alloc") or al_equal(op, "l.alloc.fill")):
             return True
         else:
             return xa_air_ra_insts_may_stage_p(minsts, al_wrap((i + 1)), n)
@@ -3023,7 +3167,7 @@ def xa_air_ra_allocate_opts(mfn, target, need_moves_p):
         allow_gc_p = (al_bool((not (xa_air_ra_mfn_has_safepoint(mfn) is None))) or al_bool((not (xa_air_ra_ivinfo_safepoints(ivinfo) is None))))
         allow_raw_root_p = (al_bool((not al_truthy(allow_gc_p))) and al_bool((not al_truthy(xa_air_ra_mfn_may_stage_p(mfn)))))
         init_st = [{}, {}, None, None, 0, None, None, 0, {}]
-        st = xa_air_ra_ls_loop(sorted_ivs, target, clob_map, allow_gc_p, allow_raw_root_p, init_st)
+        st = xa_air_ra_ls_loop(sorted_ivs, target, clob_map, allow_gc_p, allow_raw_root_p, None, init_st)
         return xa_air_ra_finalize_frame_and_res_opts(sym("full"), mfn, target, order, ivinfo, ivs, nth(0, st), nth(4, st), nth(7, st), nth(8, st), True, need_moves_p)
     else:
         order = xa_air_ra_rpo_order(mfn)
@@ -3039,8 +3183,9 @@ def xa_air_ra_allocate_opts(mfn, target, need_moves_p):
             clob_map = xa_air_ra_build_clob_map(target, xa_air_ra_ivinfo_safepoints(ivinfo), xa_air_ra_ivinfo_calls(ivinfo), xa_air_ra_ivinfo_clobbers(ivinfo))
             allow_gc_p = (al_bool((not (xa_air_ra_mfn_has_safepoint(mfn) is None))) or (al_bool((not (xa_air_ra_mfn_has_catch(mfn) is None))) or al_bool((not (xa_air_ra_ivinfo_safepoints(ivinfo) is None)))))
             allow_raw_root_p = (al_bool((not al_truthy(allow_gc_p))) and al_bool((not al_truthy(xa_air_ra_mfn_may_stage_p(mfn)))))
+            weight_m = xa_air_ra_compute_weights(order, xa_air_ra_mfn_blks(mfn))
             init_st = [{}, {}, None, None, 0, None, None, 0, {}]
-            st = xa_air_ra_ls_loop(sorted_ivs, target, clob_map, allow_gc_p, allow_raw_root_p, init_st)
+            st = xa_air_ra_ls_loop(sorted_ivs, target, clob_map, allow_gc_p, allow_raw_root_p, weight_m, init_st)
             return xa_air_ra_finalize_frame_and_res_opts(sym("full"), mfn, target, order, ivinfo, ivs, nth(0, st), nth(4, st), nth(7, st), nth(8, st), None, need_moves_p)
 
 def xa_air_ra_allocate(mfn, target):
