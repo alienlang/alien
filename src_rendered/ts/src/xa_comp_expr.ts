@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 784 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 783 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2356,10 +2356,10 @@ export function xaExprTypeVecref(vexpr: unknown, idx: unknown, ctx: unknown, mod
   }
 }
 
-/** Infer the element type returned by polymorphic `(at container idx)` (fixnum for str/slice/int-vecs, f64 for float-vecs/raw-f64 structs). */
+/** Infer the element type returned by polymorphic `(at container idx)`, leaving packed i64 reads potentially boxed. */
 export function xaExprTypeAt(args: unknown, ctx: unknown, mod: unknown): unknown {
   const ct = xaExprType(head(args), ctx, mod);
-  if ((al_equal(ct, "str") || al_equal(ct, "slice") || al_equal(ct, "i64-vec") || al_equal(ct, "i32-vec") || al_equal(ct, "u8-vec"))) {
+  if ((al_equal(ct, "str") || al_equal(ct, "slice") || al_equal(ct, "i32-vec") || al_equal(ct, "u8-vec"))) {
     return 1n;
   } else if ((al_equal(ct, "f64-vec") || al_equal(ct, "f32-vec"))) {
     return "f64";
@@ -2691,7 +2691,7 @@ export function xaExprFixnumBuiltinP(hname: unknown, args: unknown, argc: unknow
     return true;
   } else if ((al_equal(argc, 1n) && (al_equal(hname, "map-len") || al_equal(hname, "i64-vec-len") || al_equal(hname, "f32-vec-len") || al_equal(hname, "i32-vec-len") || al_equal(hname, "u8-vec-len") || al_equal(hname, "u8-vec-sum")))) {
     return true;
-  } else if ((al_equal(argc, 2n) && (al_equal(hname, "char-code-at") || al_equal(hname, "byte") || al_equal(hname, "i64-vec-ref") || al_equal(hname, "i32-vec-ref") || al_equal(hname, "u8-vec-ref")))) {
+  } else if ((al_equal(argc, 2n) && (al_equal(hname, "char-code-at") || al_equal(hname, "byte") || al_equal(hname, "i32-vec-ref") || al_equal(hname, "u8-vec-ref")))) {
     return true;
   } else if ((al_equal(argc, 2n) && al_equal(hname, "at"))) {
     return al_equal(xaExprTypeAt(args, ctx, mod), 1n);
@@ -6659,15 +6659,7 @@ export function xaCgBranchEqual(e1: unknown, e2: unknown, wanttrue: unknown, lbl
     return xaCgBranchEqCstr(e2, e1, wanttrue, lbl, ctx, mod);
   } else {
     const pr = xaCgPairArgs(e1, e2, ctx, mod);
-    const ctx1 = head(pr);
-    const m0 = tail(pr);
-    if (al_truthy(wanttrue)) {
-      return xaCgBranchEqualTrueTo(lbl, ctx1, m0);
-    } else {
-      const lp = xaCmodLabel(".Lk", m0);
-      const lok = head(lp);
-      return cons(ctx1, xaEmit(xaEmit(tail(lp), cmpRr(7n, 6n)), jcc("e", lok), call("rt_equal_bool"), cmpRi(0n, 0n), jcc("e", lbl), label(lok)));
-    }
+    return cons(head(pr), xaEmit(tail(pr), call("rt_equal_bool"), cmpRi(0n, 0n), jcc(xaPickCc("ne", wanttrue), lbl)));
   }
 }
 
@@ -6713,11 +6705,6 @@ export function xaCgBranchEqCstrTrueWith(slen: unknown, c0: unknown, lbl: unknow
   const lp = xaCmodLabel(".Lf", mod);
   const lfail = head(lp);
   return cons(ctx, xaEmit(xaEmit(tail(lp), cmpRr(0n, 6n)), jcc("e", lbl), leaRm(1n, 0n, -2n), testRi(1n, 7n), jcc("ne", lfail), movRm(1n, 0n, 6n), cmpRi(1n, slen), jcc("ne", lfail), movzxRm8(1n, 0n, 14n), cmpRi(1n, c0), jcc("ne", lfail), movRr(7n, 0n), call("rt_equal_bool"), cmpRi(0n, 0n), jcc("ne", lbl), label(lfail)));
-}
-
-/** Emit the jump-on-true general `(equal a b)` branch with pointer-equality fast path before `rt_equal_bool`. */
-export function xaCgBranchEqualTrueTo(lbl: unknown, ctx: unknown, mod: unknown): unknown {
-  return cons(ctx, xaEmit(mod, cmpRr(7n, 6n), jcc("e", lbl), call("rt_equal_bool"), cmpRi(0n, 0n), jcc("ne", lbl)));
 }
 
 /** Emit a completely inline equality branch against a 1-byte string literal (checking string tag, len == 1, and byte 0). */
@@ -7378,7 +7365,7 @@ export function xaCgInlinePvecrefOver(ty: unknown, sub: unknown, isi32: unknown,
   }
 }
 
-/** Emit inline `i64-vec-ref` indexed load with optional BCE bounds-check elision and cold-path fallback. */
+/** Emits a checked packed i64 load, boxing it on fixnum overflow and eliding bounds checks when proven. */
 export function xaCgInlineI64vecrefOver(args: unknown, intail: unknown, ctx: unknown, mod: unknown): unknown {
   const vexpr = head(args);
   const iexpr = nth(1n, args);
@@ -7388,16 +7375,16 @@ export function xaCgInlineI64vecrefOver(args: unknown, intail: unknown, ctx: unk
   const inb = xaBceInboundsP(vexpr, iexpr, ctx, mod);
   const pr = xaCgPairArgs(vexpr, iexpr, ctx, mod);
   const ctx1 = head(pr);
+  const lp = xaCmodLabel(".Ld", tail(pr));
+  const ldone = head(lp);
   if ((al_truthy(isi64v) && al_truthy(ifix) && al_truthy(inb))) {
-    return cons(ctx1, xaEmit(xaEmit(tail(pr), leaRm(2n, 7n, 11n)), addRr(2n, 6n), movRm(0n, 2n, 0n), shlRi(0n, 3n), xaFinishTail(intail, ctx1)));
+    return cons(ctx1, xaEmit(xaEmit(tail(lp), leaRm(2n, 7n, 11n)), addRr(2n, 6n), movRm(0n, 2n, 0n), xaCgRawI64BoxRax(ldone), xaFinishTail(intail, ctx1)));
   } else {
-    const lp1 = xaCmodLabel(".Ls", tail(pr));
+    const lp1 = xaCmodLabel(".Ls", tail(lp));
     const lslow = head(lp1);
-    const lp2 = xaCmodLabel(".Ld", tail(lp1));
-    const ldone = head(lp2);
-    const m7 = xaCgI64vecTag5Chk(isi64v, 7n, lslow, tail(lp2));
+    const m7 = xaCgI64vecTag5Chk(isi64v, 7n, lslow, tail(lp1));
     const m8 = xaCgVecrefIdxTag(ifix, lslow, m7);
-    return cons(ctx1, xaEmit((al_truthy(inb) ? m8 : xaEmit(m8, movRm(1n, 7n, 3n), shlRi(1n, 3n), cmpRr(6n, 1n), jcc("ae", lslow))), leaRm(2n, 7n, 11n), addRr(2n, 6n), movRm(0n, 2n, 0n), shlRi(0n, 3n), label(ldone), xaCmodEmitCold([0n, lslow]), xaCmodEmitCold([9n, "rt_b_i64_vec_ref"]), xaCmodEmitCold([7n, ldone]), xaFinishTail(intail, ctx1)));
+    return cons(ctx1, xaEmit((al_truthy(inb) ? m8 : xaEmit(m8, movRm(1n, 7n, 3n), shlRi(1n, 3n), cmpRr(6n, 1n), jcc("ae", lslow))), leaRm(2n, 7n, 11n), addRr(2n, 6n), movRm(0n, 2n, 0n), xaCgRawI64BoxRax(ldone), xaCmodEmitCold([0n, lslow]), xaCmodEmitCold([9n, "rt_b_i64_vec_ref"]), xaCmodEmitCold([7n, ldone]), xaFinishTail(intail, ctx1)));
   }
 }
 
@@ -8926,7 +8913,7 @@ export function xaCgInlineEqImm(expr: unknown, imm: unknown, intail: unknown, ct
   return cons(ctx1, __th_3);
 }
 
-/** Compile `(equal a b)` inline: reduce to `eq` for immediate/symbol literals, else pointer-eq fast path before `rt_equal_bool`. */
+/** Reduce `equal` against immediate or symbol literals to `eq`, using structural equality otherwise. */
 export function xaCgInlineEqualOver(args: unknown, intail: unknown, ctx: unknown, mod: unknown): unknown {
   const e1 = head(args);
   const e2 = nth(1n, args);
@@ -8934,16 +8921,9 @@ export function xaCgInlineEqualOver(args: unknown, intail: unknown, ctx: unknown
     return xaCgInlineEqOver(args, intail, ctx, mod);
   } else {
     const pr = xaCgPairArgs(e1, e2, ctx, mod);
-    const lp = xaCmodLabel(".Ld", tail(pr));
-    const ldone = head(lp);
-    const m3 = xaEmit(tail(lp), movRrip(0n, "rt_val_t"));
-    const m4 = xaEmit(m3, cmpRr(7n, 6n));
-    const m5 = xaEmit(m4, jcc("e", ldone));
-    const m6 = xaEmit(m5, call("rt_equal_bool"));
-    const m7 = xaEmit(m6, cmpRi(0n, 0n));
-    const m8 = xaEmitBoolCmov("ne", m7);
-    const m9 = xaEmit(m8, label(ldone));
-    return cons(head(pr), xaFinishTail(intail, head(pr), m9));
+    const ctx1 = head(pr);
+    const m1 = xaEmit(tail(pr), call("rt_equal_bool"), cmpRi(0n, 0n));
+    return cons(ctx1, xaFinishTail(intail, ctx1, xaEmitBoolCmov("ne", m1)));
   }
 }
 

@@ -1850,13 +1850,12 @@
           0))
       0)))
 
-;; Infer the element type returned by polymorphic `(at container idx)` (fixnum for str/slice/int-vecs, f64 for float-vecs/raw-f64 structs).
+;; Infer the element type returned by polymorphic `(at container idx)`, leaving packed i64 reads potentially boxed.
 (def xa-expr-type-at (args ctx mod)
   (let ((ct (xa-expr-type (car args) ctx mod)))
     (cond
       ((or (equal ct "str")
          (equal ct "slice")
-         (equal ct "i64-vec")
          (equal ct "i32-vec")
          (equal ct "u8-vec"))
        1)
@@ -2094,7 +2093,6 @@
     ((and (equal argc 2)
        (or (equal hname "char-code-at")
          (equal hname "byte")
-         (equal hname "i64-vec-ref")
          (equal hname "i32-vec-ref")
          (equal hname "u8-vec-ref")))
      t)
@@ -5514,20 +5512,12 @@
     ((stringp e2) (xa-cg-branch-eq-cstr e1 e2 wanttrue lbl ctx mod))
     ((stringp e1) (xa-cg-branch-eq-cstr e2 e1 wanttrue lbl ctx mod))
     (t
-     (let* ((pr (xa-cg-pair-args e1 e2 ctx mod))
-            (ctx1 (car pr))
-            (m0 (cdr pr)))
-       (if wanttrue
-         (xa-cg-branch-equal-true-to lbl ctx1 m0)
-         (let* ((lp (xa-cmod-label ".Lk" m0))
-                (lok (car lp)))
-           (cons ctx1
-             (xa-emit (xa-emit (cdr lp) (cmp-rr 7 6))
-               (jcc "e" lok)
-               (call "rt_equal_bool")
-               (cmp-ri 0 0)
-               (jcc "e" lbl)
-               (label lok)))))))))
+     (let ((pr (xa-cg-pair-args e1 e2 ctx mod)))
+       (cons (car pr)
+         (xa-emit (cdr pr)
+           (call "rt_equal_bool")
+           (cmp-ri 0 0)
+           (jcc (xa-pick-cc "ne" wanttrue) lbl)))))))
 
 ;; Emit an inline empty-string equality branch checking string low tag (2) and zero byte length without calling `rt_equal_bool`.
 (def xa-cg-branch-eq-str0 (expr wanttrue lbl ctx mod)
@@ -5610,16 +5600,6 @@
         (cmp-ri 0 0)
         (jcc "ne" lbl)
         (label lfail)))))
-
-;; Emit the jump-on-true general `(equal a b)` branch with pointer-equality fast path before `rt_equal_bool`.
-(def xa-cg-branch-equal-true-to (lbl ctx mod)
-  (cons ctx
-    (xa-emit mod
-      (cmp-rr 7 6)
-      (jcc "e" lbl)
-      (call "rt_equal_bool")
-      (cmp-ri 0 0)
-      (jcc "ne" lbl))))
 
 ;; Emit a completely inline equality branch against a 1-byte string literal (checking string tag, len == 1, and byte 0).
 (def xa-cg-branch-eq-ch1 (expr chcode wanttrue lbl ctx mod)
@@ -6399,7 +6379,7 @@
             (xa-cmod-emit-cold (list 7 ldone))
             (xa-finish-tail intail ctx1)))))))
 
-;; Emit inline `i64-vec-ref` indexed load with optional BCE bounds-check elision and cold-path fallback.
+;; Emits a checked packed i64 load, boxing it on fixnum overflow and eliding bounds checks when proven.
 (def xa-cg-inline-i64vecref-over (args intail ctx mod)
   (let* ((vexpr (car args))
          (iexpr (nth 1 args))
@@ -6408,19 +6388,19 @@
          (ifix (xa-expr-fixnum-p iexpr ctx mod))
          (inb (xa-bce-inbounds-p vexpr iexpr ctx mod))
          (pr (xa-cg-pair-args vexpr iexpr ctx mod))
-         (ctx1 (car pr)))
+         (ctx1 (car pr))
+         (lp (xa-cmod-label ".Ld" (cdr pr)))
+         (ldone (car lp)))
     (if (and isi64v ifix inb)
       (cons ctx1
-        (xa-emit (xa-emit (cdr pr) (lea-rm 2 7 11))
+        (xa-emit (xa-emit (cdr lp) (lea-rm 2 7 11))
           (add-rr 2 6)
           (mov-rm 0 2 0)
-          (shl-ri 0 3)
+          (xa-cg-raw-i64-box-rax ldone)
           (xa-finish-tail intail ctx1)))
-      (let* ((lp1 (xa-cmod-label ".Ls" (cdr pr)))
+      (let* ((lp1 (xa-cmod-label ".Ls" (cdr lp)))
              (lslow (car lp1))
-             (lp2 (xa-cmod-label ".Ld" (cdr lp1)))
-             (ldone (car lp2))
-             (m7 (xa-cg-i64vec-tag5-chk isi64v 7 lslow (cdr lp2)))
+             (m7 (xa-cg-i64vec-tag5-chk isi64v 7 lslow (cdr lp1)))
              (m8 (xa-cg-vecref-idx-tag ifix lslow m7)))
         (cons ctx1
           (xa-emit (if inb
@@ -6433,8 +6413,7 @@
             (lea-rm 2 7 11)
             (add-rr 2 6)
             (mov-rm 0 2 0)
-            (shl-ri 0 3)
-            (label ldone)
+            (xa-cg-raw-i64-box-rax ldone)
             (xa-cmod-emit-cold (list 0 lslow))
             (xa-cmod-emit-cold (list 9 "rt_b_i64_vec_ref"))
             (xa-cmod-emit-cold (list 7 ldone))
@@ -8090,23 +8069,16 @@
       (xa-finish-tail intail ctx1)
       (cons ctx1))))
 
-;; Compile `(equal a b)` inline: reduce to `eq` for immediate/symbol literals, else pointer-eq fast path before `rt_equal_bool`.
+;; Reduce `equal` against immediate or symbol literals to `eq`, using structural equality otherwise.
 (def xa-cg-inline-equal-over (args intail ctx mod)
-  (let* ((e1 (car args))
-         (e2 (nth 1 args)))
+  (let ((e1 (car args))
+        (e2 (nth 1 args)))
     (if (or (xa-eq-only-lit-p e2 ctx) (xa-eq-only-lit-p e1 ctx))
       (xa-cg-inline-eq-over args intail ctx mod)
       (let* ((pr (xa-cg-pair-args e1 e2 ctx mod))
-             (lp (xa-cmod-label ".Ld" (cdr pr)))
-             (ldone (car lp))
-             (m3 (xa-emit (cdr lp) (mov-rrip 0 "rt_val_t")))
-             (m4 (xa-emit m3 (cmp-rr 7 6)))
-             (m5 (xa-emit m4 (jcc "e" ldone)))
-             (m6 (xa-emit m5 (call "rt_equal_bool")))
-             (m7 (xa-emit m6 (cmp-ri 0 0)))
-             (m8 (xa-emit-bool-cmov "ne" m7))
-             (m9 (xa-emit m8 (label ldone))))
-        (cons (car pr) (xa-finish-tail intail (car pr) m9))))))
+             (ctx1 (car pr))
+             (m1 (xa-emit (cdr pr) (call "rt_equal_bool") (cmp-ri 0 0))))
+        (cons ctx1 (xa-finish-tail intail ctx1 (xa-emit-bool-cmov "ne" m1)))))))
 
 ;; Compile generic numeric comparison (`<`, `>`, `<=`, `>=`, `=`) with inline fixnum fast path and cold `rt_cmp`/`rt_cmp_i` fallback.
 (def xa-cg-inline-cmp (cc args intail ctx mod)

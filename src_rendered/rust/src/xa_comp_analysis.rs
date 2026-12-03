@@ -2199,7 +2199,7 @@ pub fn xa_typ_builtin_ret_fix(hname: Val, argc: Val) -> Val {
             0
         }
     } else if (argc == 2) {
-        if al_truthy(xa_str_in(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i64-vec-ref", "i32-vec-ref", "u8-vec-ref")) {
+        if al_truthy(xa_str_in(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref")) {
             1
         } else {
             0
@@ -13436,7 +13436,7 @@ pub fn xa_static_fix_expr_p(expr: Val, pfix: Val, funs: Val) -> Val {
             if ((!(xa_sb_has_p(hn, pfix)).is_none()) || al_truthy(xa_sb_has_p(hn, funs))) {
                 None
             } else {
-                xa_str_in(hn, "fx+", "fx-", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "string-length", "char-code", "char-code-at", "byte", "length", "len", "vec-len", "map-len", "string-find", "bytes-skip-ws", "bytes-scan-atom", "bytes-find-byte", "slice-len", "slice-ref", "f64-vec-len", "i64-vec-len", "i64-vec-ref", "f32-vec-len", "i32-vec-len", "i32-vec-ref", "u8-vec-len", "u8-vec-ref", "u8-vec-sum")
+                xa_str_in(hn, "fx+", "fx-", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "string-length", "char-code", "char-code-at", "byte", "length", "len", "vec-len", "map-len", "string-find", "bytes-skip-ws", "bytes-scan-atom", "bytes-find-byte", "slice-len", "slice-ref", "f64-vec-len", "i64-vec-len", "f32-vec-len", "i32-vec-len", "i32-vec-ref", "u8-vec-len", "u8-vec-ref", "u8-vec-sum")
             }
         }
     }
@@ -14513,7 +14513,7 @@ pub fn xa_typ_cont(val: Val, kstk: Val, state: Val) -> Val {
                 xa_typ_cont("vec", rem, state)
             }
         } else if (kind == 6) {
-            if ((val == "str") || (val == "slice") || (val == "i64-vec") || (val == "i32-vec") || (val == "u8-vec")) {
+            if ((val == "str") || (val == "slice") || (val == "i32-vec") || (val == "u8-vec")) {
                 xa_typ_cont(1, rem, state)
             } else if ((val == "f64-vec") || (val == "f32-vec")) {
                 xa_typ_cont("f64", rem, state)
@@ -14679,7 +14679,7 @@ pub fn xa_typ_builtin_vec3_arg(hn: Val, argc: Val, idx: Val) -> Val {
         if (idx == 0) {
             "f32-vec"
         } else {
-            "f64"
+            0
         }
     } else if (((argc == 2) && (hn == "f32-vec-ref")) || ((argc == 3) && (hn == "f32-vec-set"))) {
         if (idx == 0) {
@@ -17303,7 +17303,7 @@ pub fn xa_xmm_count_f64_params(params: Val, ptypes: Val, mutset: Val, boxset: Va
 
 /// Whitelist of builtins safe to call inside an unboxed `xmm8..xmm11` self-TCO loop without clobbering `xmm8..xmm11`.
 pub fn xa_xmm_allowed_builtin_p(hn: Val) -> Val {
-    xa_str_in(hn, "+", "-", "*", "<", "<=", ">", ">=", "=", "fx+", "fx-", "fx*", "fx<", "fx<=", "fx>", "fx>=", "fx=", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "f64", "f64+", "f64-", "f64*", "f64/", "f64sqrt", "f64<", "f64>", "f64=", "f64->int", "f64-vec-ref", "f64-vec-len", "vec-ref", "vec-len", "at", "len", "byte", "char-code-at", "string-length", "i64-vec-ref", "i64-vec-len", "__xa_raw_f64_ref", "car", "cdr", "null", "not", "eq", "pairp", "vecp", "f64p", "f32-vecp", "i32-vecp", "u8-vecp", "f64-vecp", "f32-vec-len", "i32-vec-len", "u8-vec-len", "i32-vec-ref", "u8-vec-ref", "u8-vec-sum")
+    xa_str_in(hn, "+", "-", "*", "<", "<=", ">", ">=", "=", "fx+", "fx-", "fx*", "fx<", "fx<=", "fx>", "fx>=", "fx=", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "f64", "f64+", "f64-", "f64*", "f64/", "f64sqrt", "f64<", "f64>", "f64=", "f64->int", "f64-vec-ref", "f64-vec-len", "vec-ref", "vec-len", "at", "len", "byte", "char-code-at", "string-length", "i64-vec-len", "__xa_raw_f64_ref", "car", "cdr", "null", "not", "eq", "pairp", "vecp", "f64p", "f32-vecp", "i32-vecp", "u8-vecp", "f64-vecp", "f32-vec-len", "i32-vec-len", "u8-vec-len", "i32-vec-ref", "u8-vec-ref", "u8-vec-sum")
 }
 
 /// Recognizes 1-arg struct field accessor functions (`__xa_raw_f64_ref`/`vec-ref`) that inline safely inside
@@ -24134,7 +24134,7 @@ pub fn xa_o2_noalloc_builtin2_p(hn: Val, args: Val, hasraw: Val) -> Val {
     if (hn == "vec-ref") {
         (nth(1, args) == 0)
     } else {
-        xa_str_in(hn, "eq", "fx+", "fx-", "fx*", "fx/", "fxmod", "fx<", "fx>", "fx<=", "fx>=", "fx=", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "i64-vec-ref", "i32-vec-ref", "u8-vec-ref")
+        xa_str_in(hn, "eq", "fx+", "fx-", "fx*", "fx/", "fxmod", "fx<", "fx>", "fx<=", "fx>=", "fx=", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "i32-vec-ref", "u8-vec-ref")
     }
 }
 

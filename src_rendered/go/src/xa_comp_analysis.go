@@ -2294,7 +2294,7 @@ func xaTypBuiltinRetFix(hname any, argc any) any {
 			return 0
 		}
 	} else if alEqual(argc, 2) {
-		if alTruthy(xaStrIn(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i64-vec-ref", "i32-vec-ref", "u8-vec-ref")) {
+		if alTruthy(xaStrIn(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref")) {
 			return 1
 		} else {
 			return 0
@@ -13681,7 +13681,7 @@ func xaStaticFixExprP(expr any, pfix any, funs any) any {
 			if ((!(xaSbHasP(hn, pfix) == nil)) || alTruthy(xaSbHasP(hn, funs))) {
 				return nil
 			} else {
-				return xaStrIn(hn, "fx+", "fx-", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "string-length", "char-code", "char-code-at", "byte", "length", "len", "vec-len", "map-len", "string-find", "bytes-skip-ws", "bytes-scan-atom", "bytes-find-byte", "slice-len", "slice-ref", "f64-vec-len", "i64-vec-len", "i64-vec-ref", "f32-vec-len", "i32-vec-len", "i32-vec-ref", "u8-vec-len", "u8-vec-ref", "u8-vec-sum")
+				return xaStrIn(hn, "fx+", "fx-", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "string-length", "char-code", "char-code-at", "byte", "length", "len", "vec-len", "map-len", "string-find", "bytes-skip-ws", "bytes-scan-atom", "bytes-find-byte", "slice-len", "slice-ref", "f64-vec-len", "i64-vec-len", "f32-vec-len", "i32-vec-len", "i32-vec-ref", "u8-vec-len", "u8-vec-ref", "u8-vec-sum")
 			}
 		}
 	}
@@ -14767,7 +14767,7 @@ func xaTypCont(val any, kstk any, state any) any {
 				return xaTypCont("vec", rem, state)
 			}
 		} else if alEqual(kind, 6) {
-			if (alEqual(val, "str") || alEqual(val, "slice") || alEqual(val, "i64-vec") || alEqual(val, "i32-vec") || alEqual(val, "u8-vec")) {
+			if (alEqual(val, "str") || alEqual(val, "slice") || alEqual(val, "i32-vec") || alEqual(val, "u8-vec")) {
 				return xaTypCont(1, rem, state)
 			} else if (alEqual(val, "f64-vec") || alEqual(val, "f32-vec")) {
 				return xaTypCont("f64", rem, state)
@@ -14933,7 +14933,7 @@ func xaTypBuiltinVec3Arg(hn any, argc any, idx any) any {
 		if alEqual(idx, 0) {
 			return "f32-vec"
 		} else {
-			return "f64"
+			return 0
 		}
 	} else if ((alEqual(argc, 2) && alEqual(hn, "f32-vec-ref")) || (alEqual(argc, 3) && alEqual(hn, "f32-vec-set"))) {
 		if alEqual(idx, 0) {
@@ -17588,7 +17588,7 @@ func xaXmmCountF64Params(params any, ptypes any, mutset any, boxset any, cnt any
 
 // Whitelist of builtins safe to call inside an unboxed `xmm8..xmm11` self-TCO loop without clobbering `xmm8..xmm11`.
 func xaXmmAllowedBuiltinP(hn any) any {
-	return xaStrIn(hn, "+", "-", "*", "<", "<=", ">", ">=", "=", "fx+", "fx-", "fx*", "fx<", "fx<=", "fx>", "fx>=", "fx=", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "f64", "f64+", "f64-", "f64*", "f64/", "f64sqrt", "f64<", "f64>", "f64=", "f64->int", "f64-vec-ref", "f64-vec-len", "vec-ref", "vec-len", "at", "len", "byte", "char-code-at", "string-length", "i64-vec-ref", "i64-vec-len", "__xa_raw_f64_ref", "car", "cdr", "null", "not", "eq", "pairp", "vecp", "f64p", "f32-vecp", "i32-vecp", "u8-vecp", "f64-vecp", "f32-vec-len", "i32-vec-len", "u8-vec-len", "i32-vec-ref", "u8-vec-ref", "u8-vec-sum")
+	return xaStrIn(hn, "+", "-", "*", "<", "<=", ">", ">=", "=", "fx+", "fx-", "fx*", "fx<", "fx<=", "fx>", "fx>=", "fx=", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "f64", "f64+", "f64-", "f64*", "f64/", "f64sqrt", "f64<", "f64>", "f64=", "f64->int", "f64-vec-ref", "f64-vec-len", "vec-ref", "vec-len", "at", "len", "byte", "char-code-at", "string-length", "i64-vec-len", "__xa_raw_f64_ref", "car", "cdr", "null", "not", "eq", "pairp", "vecp", "f64p", "f32-vecp", "i32-vecp", "u8-vecp", "f64-vecp", "f32-vec-len", "i32-vec-len", "u8-vec-len", "i32-vec-ref", "u8-vec-ref", "u8-vec-sum")
 }
 
 // Recognizes 1-arg struct field accessor functions (`__xa_raw_f64_ref`/`vec-ref`) that inline safely inside
@@ -24542,7 +24542,7 @@ func xaO2NoallocBuiltin2P(hn any, args any, hasraw any) any {
 	if alEqual(hn, "vec-ref") {
 		return alEqual(nth(1, args), 0)
 	} else {
-		return xaStrIn(hn, "eq", "fx+", "fx-", "fx*", "fx/", "fxmod", "fx<", "fx>", "fx<=", "fx>=", "fx=", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "i64-vec-ref", "i32-vec-ref", "u8-vec-ref")
+		return xaStrIn(hn, "eq", "fx+", "fx-", "fx*", "fx/", "fxmod", "fx<", "fx>", "fx<=", "fx>=", "fx=", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "i32-vec-ref", "u8-vec-ref")
 	}
 }
 

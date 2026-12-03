@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 675 fns, 0 structs | 120 effectful]
+// [Alien pure view (js) | 676 fns, 0 structs | 120 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -9745,17 +9745,22 @@ function xaeExpectI64vec(v, name) {
   }
 }
 
-/** Validates a proper list of 61-bit fixnum integers for i64-vec-from-list. */
-function xaeCheckI64List(xs, who) {
+/** Checks a packed i64 lane before calling the native builtin, preserving its integer error. */
+function xaeExpectI64Elem(v) {
+  if (al_truthy(xaeFix64p(v))) {
+    return v;
+  } else {
+    return xaeRaise("Expected integer");
+  }
+}
+
+/** Validates a proper list of signed 64-bit integers for i64-vec-from-list. */
+function xaeCheckI64List(xs) {
   if ((xs === null)) {
     return true;
   } else if (pairp(xs)) {
-    const x = xaeExpectInt(head(xs), who);
-    if (al_truthy(xaeFix61p(x))) {
-      return xaeCheckI64List(tail(xs), who);
-    } else {
-      return xaeRaise("Expected integer");
-    }
+    xaeExpectI64Elem(head(xs));
+    return xaeCheckI64List(tail(xs));
   } else {
     return xaeRaise("Expected pair");
   }
@@ -9765,28 +9770,28 @@ xaeDefB(xaeBI64Vecp, "i64-vecp", i64Vecp, any);
 
 xaeDefB(xaeBI64VecLen, "i64-vec-len", i64VecLen, i64vec);
 
-/** Builtin handler for i64-vec-make enforcing size 0..33554432 and 61-bit fixnum fill value. */
+/** Builtin handler for i64-vec-make enforcing size 0..33554432 and a signed 64-bit fill value. */
 function xaeBI64VecMake(args, genv) {
   xaeArity2(args, "i64-vec-make");
   const n = xaeExpectIdx(head(args), "i64-vec-make");
   if (((n < 0n) || (n > 33554432n))) {
     return xaeRaise("Vector size out of range (valid sizes are 0 to 33554432 elements)");
   } else {
-    const fill = xaeExpectIdx(head(tail(args)), "i64-vec-make");
+    const fill = xaeExpectI64Elem(head(tail(args)));
     return new Array(al_idx(n)).fill(fill);
   }
 }
 
-/** Builtin handler for i64-vec-from-list checking fixnum list elements before constructing a packed i64-vec. */
+/** Builtin handler for i64-vec-from-list checking signed 64-bit elements before constructing a packed i64-vec. */
 function xaeBI64VecFromList(args, genv) {
   const xs = xaeArity1(args, "i64-vec-from-list");
-  xaeCheckI64List(xs, "i64-vec-from-list");
+  xaeCheckI64List(xs);
   return [...xs];
 }
 
 xaeDefBRef(xaeBI64VecRef, "i64-vec-ref", i64vec, int, i64VecLen, i64VecRef);
 
-/** Builtin handler for i64-vec-set supporting negative indexing and enforcing 61-bit fixnum index and element values. */
+/** Builtin handler for i64-vec-set supporting negative fixnum indices and signed 64-bit elements. */
 function xaeBI64VecSet(args, genv) {
   xaeArity3(args, "i64-vec-set");
   const v = xaeExpectI64vec(head(args), "i64-vec-set");
@@ -9796,7 +9801,7 @@ function xaeBI64VecSet(args, genv) {
   if (((ridx < 0n) || (ridx >= n))) {
     return xaeRaise("Index out of bounds");
   } else {
-    const val = xaeExpectIdx(nth(2n, args), "i64-vec-set");
+    const val = xaeExpectI64Elem(nth(2n, args));
     return i64VecSet(v, ridx, val);
   }
 }

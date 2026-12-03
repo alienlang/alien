@@ -223,9 +223,9 @@
 (def xan-fx-min () (- 0 1152921504606846976))
 ;; Return Alien's maximum signed 61-bit tagged fixnum (2^60 - 1).
 (def xan-fx-max () 1152921504606846975)
-;; Return the minimum signed 64-bit integer (-2^63) for raw all-i64 struct fields.
+;; Return the minimum signed 64-bit integer (-2^63) for raw struct fields and packed i64 lanes.
 (def xan-i64-raw-min () (- 0 9223372036854775808))
-;; Return the maximum signed 64-bit integer (2^63 - 1) for raw all-i64 struct fields.
+;; Return the maximum signed 64-bit integer (2^63 - 1) for raw struct fields and packed i64 lanes.
 (def xan-i64-raw-max () 9223372036854775807)
 ;; Return the maximum sound runtime container length bound (2^47).
 (def xan-vlen-max () 140737488355328)
@@ -5862,13 +5862,13 @@
     (f64vec (xan-i64vec-cap))
     (else 0)))
 
-;; Prove a vector element value fits within the element domain of i64-vec (fix61), i32-vec, u8-vec, or f32-vec.
+;; Prove a vector element value fits within the domain of i64-vec, i32-vec, u8-vec, or f32-vec.
 (def xan-vc-prove-vec-elem-range (st vt val-id val-k)
   (cond
     ((eq vt 'i64vec)
      (if (not (eq val-k 'int))
        (cons nil "i64-vec element must be int")
-       (xan-vc-prove-range st val-id (xan-fx-min) (xan-fx-max) "i64-vec element fix61")))
+       (xan-vc-prove-range st val-id (xan-i64-raw-min) (xan-i64-raw-max) "i64-vec element i64")))
     ((eq vt 'i32vec)
      (if (not (eq val-k 'int))
        (cons nil "i32-vec element must be int")
@@ -5966,8 +5966,7 @@
                                  (xan-st-add-le (xan-st-add-le s2 (xan-lin-add (xan-lin-var-c rid -1) (xan-lin-const (xan-i32-min))))
                                                 (xan-lin-add (xan-lin-var rid) (xan-lin-const (- 0 (xan-i32-max))))))
                                 ((eq vt 'i64vec)
-                                 (xan-st-add-le (xan-st-add-le s2 (xan-lin-add (xan-lin-var-c rid -1) (xan-lin-const (xan-fx-min))))
-                                                (xan-lin-add (xan-lin-var rid) (xan-lin-const (- 0 (xan-fx-max))))))
+                                 (xan-st-assume-range s2 rid (xan-i64-raw-min) (xan-i64-raw-max)))
                                 (t s2))))
                      (xan-vc-eval-vec-op op (cdr brs) (cons (vec rid ek s3) acc)))))))))
         ;; *-vec-set
@@ -6061,8 +6060,8 @@
                            (xan-st-add-le (xan-st-add-le s0 (xan-lin-add (xan-lin-var-c lid (xan-i32-min)) (xan-lin-var-c rid -1)))
                                           (xan-lin-sub (xan-lin-var rid) (xan-lin-var-c lid (xan-i32-max)))))
                           (t
-                           (xan-st-add-le (xan-st-add-le s0 (xan-lin-add (xan-lin-var-c lid (xan-fx-min)) (xan-lin-var-c rid -1)))
-                                          (xan-lin-sub (xan-lin-var rid) (xan-lin-var-c lid (xan-fx-max))))))))
+                           (xan-st-add-le (xan-st-add-le s0 (xan-lin-add (xan-lin-var-c lid (xan-i64-raw-min)) (xan-lin-var-c rid -1)))
+                                          (xan-lin-sub (xan-lin-var rid) (xan-lin-var-c lid (xan-i64-raw-max))))))))
                (xan-vc-eval-vec-op op (cdr brs) (cons (vec rid 'int s1) acc))))))
         (t (xan-err-cat "Unsupported vector op: " (str op)))))))
 
@@ -7211,7 +7210,7 @@
   (cond
     ((eq vt 'u8vec) (and (numberp e) (>= e 0) (<= e 255)))
     ((eq vt 'i32vec) (and (numberp e) (>= e (xan-i32-min)) (<= e (xan-i32-max))))
-    ((eq vt 'i64vec) (and (numberp e) (>= e (xan-fx-min)) (<= e (xan-fx-max))))
+    ((eq vt 'i64vec) (and (numberp e) (>= e (xan-i64-raw-min)) (<= e (xan-i64-raw-max))))
     ((or (eq vt 'f32vec) (eq vt 'f64vec))
      (or (numberp e) (xan-untyped-f64-lit-p e)))
     (t nil)))
@@ -8107,9 +8106,9 @@
              "  (requires (< x 1152921504606846975))\n"
              "  (ensures (= result (let ((x 1) (y x)) (+ x y))))\n"
              "  (let ((x 1) (y x)) (+ x y)))\n"
-             "(def sum-pos ((v i64-vec)) -> i64\n"
-             "  (requires (<= (i64-vec-len v) 1))\n"
-             "  (ensures (>= (i64-vec-len v) 0))\n"
+             "(def sum-empty ((v i64-vec)) -> i64\n"
+             "  (requires (= (i64-vec-len v) 0))\n"
+             "  (ensures (= result 0))\n"
              "  (i64-vec-sum v))\n"
              "(def u8-sum-ok ((v u8-vec)) -> i64\n"
              "  (ensures (>= result 0))\n"
@@ -8122,6 +8121,9 @@
              "  (requires (and (>= n 0) (<= n 33554432)))\n"
              "  (ensures (= result n))\n"
              "  (i64-vec-len (i64-vec-make n 7)))\n"
+             "(def wide-vec-len () -> i64\n"
+             "  (ensures (= result 1))\n"
+             "  (i64-vec-len (i64-vec-set (i64-vec-make 1 9223372036854775807) 0 -9223372036854775808)))\n"
              "(def set-len ((v i64-vec) (i i64) (x i64)) -> i64\n"
              "  (requires (and (>= i 0) (< i (i64-vec-len v)) (>= x -1000) (<= x 1000)))\n"
              "  (ensures (= result (i64-vec-len v)))\n"
@@ -8467,7 +8469,9 @@
              "(def bad-iv-ref () -> i64 (ensures (= result 0)) (i64-vec-ref (i64-vec-make 2 7) 99))"
              "(def bad-iv-ref-u () (i64-vec-ref (i64-vec-make 2 7) 99))"
              "(def bad-iv-neg () -> i64 (ensures (= result 0)) (i64-vec-len (i64-vec-make -5 1)))"
-             "(def bad-iv-big () -> i64 (ensures (= result 1)) (i64-vec-len (i64-vec-make 1 (+ 1152921504606846975 1))))"
+             "(def bad-iv-big () -> i64 (ensures (= result 1)) (i64-vec-len (i64-vec-make 1 9223372036854775808)))"
+             "(def bad-iv-ret ((v i64-vec)) -> i64 (requires (> (i64-vec-len v) 0)) (i64-vec-ref v 0))"
+             "(def bad-iv-sum ((v i64-vec)) -> i64 (requires (= (i64-vec-len v) 1)) (i64-vec-sum v))"
              "(def bad-iv-cap ((n i64)) -> i64 (requires (>= n 0)) (ensures (= result n)) (i64-vec-len (i64-vec-make n 7)))"
              "(def bad-iv-shadow ((v i64-vec) (i i64)) -> i64 (requires (and (>= i 0) (< i (i64-vec-len v)))) (let ((i 999)) (i64-vec-ref v i)))"
              "(def bad-i32-ref ((v i32-vec)) -> i64 (ensures (= result 0)) (i32-vec-ref v 999))"

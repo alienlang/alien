@@ -1848,7 +1848,7 @@ def xa_typ_builtin_ret_fix(hname, argc):
         else:
             return 0
     elif al_equal(argc, 2):
-        if al_truthy(xa_str_in(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i64-vec-ref", "i32-vec-ref", "u8-vec-ref")):
+        if al_truthy(xa_str_in(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref")):
             return 1
         else:
             return 0
@@ -11189,7 +11189,7 @@ def xa_static_fix_expr_p(expr, pfix, funs):
             if ((not (xa_sb_has_p(hn, pfix) is None)) or al_truthy(xa_sb_has_p(hn, funs))):
                 return None
             else:
-                return xa_str_in(hn, "fx+", "fx-", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "string-length", "char-code", "char-code-at", "byte", "length", "len", "vec-len", "map-len", "string-find", "bytes-skip-ws", "bytes-scan-atom", "bytes-find-byte", "slice-len", "slice-ref", "f64-vec-len", "i64-vec-len", "i64-vec-ref", "f32-vec-len", "i32-vec-len", "i32-vec-ref", "u8-vec-len", "u8-vec-ref", "u8-vec-sum")
+                return xa_str_in(hn, "fx+", "fx-", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "string-length", "char-code", "char-code-at", "byte", "length", "len", "vec-len", "map-len", "string-find", "bytes-skip-ws", "bytes-scan-atom", "bytes-find-byte", "slice-len", "slice-ref", "f64-vec-len", "i64-vec-len", "f32-vec-len", "i32-vec-len", "i32-vec-ref", "u8-vec-len", "u8-vec-ref", "u8-vec-sum")
 
 # Builds an initial all-`1` parameter-flag list for fixnum-parameter inference.
 def xa_fp_mk_ones(n, acc):
@@ -12097,7 +12097,7 @@ def xa_typ_cont(val, kstk, state):
             else:
                 return xa_typ_cont("vec", rem, state)
         elif al_equal(kind, 6):
-            if (al_equal(val, "str") or al_equal(val, "slice") or al_equal(val, "i64-vec") or al_equal(val, "i32-vec") or al_equal(val, "u8-vec")):
+            if (al_equal(val, "str") or al_equal(val, "slice") or al_equal(val, "i32-vec") or al_equal(val, "u8-vec")):
                 return xa_typ_cont(1, rem, state)
             elif (al_equal(val, "f64-vec") or al_equal(val, "f32-vec")):
                 return xa_typ_cont("f64", rem, state)
@@ -12237,7 +12237,7 @@ def xa_typ_builtin_vec3_arg(hn, argc, idx):
         if al_equal(idx, 0):
             return "f32-vec"
         else:
-            return "f64"
+            return 0
     elif ((al_equal(argc, 2) and al_equal(hn, "f32-vec-ref")) or (al_equal(argc, 3) and al_equal(hn, "f32-vec-set"))):
         if al_equal(idx, 0):
             return "f32-vec"
@@ -14441,7 +14441,7 @@ def xa_xmm_count_f64_params(params, ptypes, mutset, boxset, cnt):
 
 # Whitelist of builtins safe to call inside an unboxed `xmm8..xmm11` self-TCO loop without clobbering `xmm8..xmm11`.
 def xa_xmm_allowed_builtin_p(hn):
-    return xa_str_in(hn, "+", "-", "*", "<", "<=", ">", ">=", "=", "fx+", "fx-", "fx*", "fx<", "fx<=", "fx>", "fx>=", "fx=", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "f64", "f64+", "f64-", "f64*", "f64/", "f64sqrt", "f64<", "f64>", "f64=", "f64->int", "f64-vec-ref", "f64-vec-len", "vec-ref", "vec-len", "at", "len", "byte", "char-code-at", "string-length", "i64-vec-ref", "i64-vec-len", "__xa_raw_f64_ref", "car", "cdr", "null", "not", "eq", "pairp", "vecp", "f64p", "f32-vecp", "i32-vecp", "u8-vecp", "f64-vecp", "f32-vec-len", "i32-vec-len", "u8-vec-len", "i32-vec-ref", "u8-vec-ref", "u8-vec-sum")
+    return xa_str_in(hn, "+", "-", "*", "<", "<=", ">", ">=", "=", "fx+", "fx-", "fx*", "fx<", "fx<=", "fx>", "fx>=", "fx=", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "f64", "f64+", "f64-", "f64*", "f64/", "f64sqrt", "f64<", "f64>", "f64=", "f64->int", "f64-vec-ref", "f64-vec-len", "vec-ref", "vec-len", "at", "len", "byte", "char-code-at", "string-length", "i64-vec-len", "__xa_raw_f64_ref", "car", "cdr", "null", "not", "eq", "pairp", "vecp", "f64p", "f32-vecp", "i32-vecp", "u8-vecp", "f64-vecp", "f32-vec-len", "i32-vec-len", "u8-vec-len", "i32-vec-ref", "u8-vec-ref", "u8-vec-sum")
 
 # Recognizes 1-arg struct field accessor functions (`__xa_raw_f64_ref`/`vec-ref`) that inline safely inside
 # `xmm8..xmm11` loops.
@@ -20165,7 +20165,7 @@ def xa_o2_noalloc_builtin2_p(hn, args, hasraw):
     if al_equal(hn, "vec-ref"):
         return al_equal(nth(1, args), 0)
     else:
-        return xa_str_in(hn, "eq", "fx+", "fx-", "fx*", "fx/", "fxmod", "fx<", "fx>", "fx<=", "fx>=", "fx=", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "i64-vec-ref", "i32-vec-ref", "u8-vec-ref")
+        return xa_str_in(hn, "eq", "fx+", "fx-", "fx*", "fx/", "fxmod", "fx<", "fx>", "fx<=", "fx>=", "fx=", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "i32-vec-ref", "u8-vec-ref")
 
 # Dispatches non-allocating builtin checks by arity (1-arg, 2-arg, and 3-arg byte/u8-vec find).
 def xa_o2_noalloc_builtin_p(hn, args, hasraw):

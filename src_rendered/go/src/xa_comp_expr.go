@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 784 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 783 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2404,10 +2404,10 @@ func xaExprTypeVecref(vexpr any, idx any, ctx any, mod any) any {
 	}
 }
 
-// Infer the element type returned by polymorphic `(at container idx)` (fixnum for str/slice/int-vecs, f64 for float-vecs/raw-f64 structs).
+// Infer the element type returned by polymorphic `(at container idx)`, leaving packed i64 reads potentially boxed.
 func xaExprTypeAt(args any, ctx any, mod any) any {
 	ct := xaExprType(alHead(args), ctx, mod)
-	if (alEqual(ct, "str") || alEqual(ct, "slice") || alEqual(ct, "i64-vec") || alEqual(ct, "i32-vec") || alEqual(ct, "u8-vec")) {
+	if (alEqual(ct, "str") || alEqual(ct, "slice") || alEqual(ct, "i32-vec") || alEqual(ct, "u8-vec")) {
 		return 1
 	} else if (alEqual(ct, "f64-vec") || alEqual(ct, "f32-vec")) {
 		return "f64"
@@ -2747,7 +2747,7 @@ func xaExprFixnumBuiltinP(hname any, args any, argc any, ctx any, mod any) any {
 		return true
 	} else if (alEqual(argc, 1) && (alEqual(hname, "map-len") || alEqual(hname, "i64-vec-len") || alEqual(hname, "f32-vec-len") || alEqual(hname, "i32-vec-len") || alEqual(hname, "u8-vec-len") || alEqual(hname, "u8-vec-sum"))) {
 		return true
-	} else if (alEqual(argc, 2) && (alEqual(hname, "char-code-at") || alEqual(hname, "byte") || alEqual(hname, "i64-vec-ref") || alEqual(hname, "i32-vec-ref") || alEqual(hname, "u8-vec-ref"))) {
+	} else if (alEqual(argc, 2) && (alEqual(hname, "char-code-at") || alEqual(hname, "byte") || alEqual(hname, "i32-vec-ref") || alEqual(hname, "u8-vec-ref"))) {
 		return true
 	} else if (alEqual(argc, 2) && alEqual(hname, "at")) {
 		return alEqual(xaExprTypeAt(args, ctx, mod), 1)
@@ -6731,15 +6731,7 @@ func xaCgBranchEqual(e1 any, e2 any, wanttrue any, lbl any, ctx any, mod any) an
 		return xaCgBranchEqCstr(e2, e1, wanttrue, lbl, ctx, mod)
 	} else {
 		pr := xaCgPairArgs(e1, e2, ctx, mod)
-		ctx1 := alHead(pr)
-		m0 := alTail(pr)
-		if alTruthy(wanttrue) {
-			return xaCgBranchEqualTrueTo(lbl, ctx1, m0)
-		} else {
-			lp := xaCmodLabel(".Lk", m0)
-			lok := alHead(lp)
-			return alCons(ctx1, xaEmit(xaEmit(alTail(lp), cmpRr(7, 6)), jcc("e", lok), call("rt_equal_bool"), cmpRi(0, 0), jcc("e", lbl), label(lok)))
-		}
+		return alCons(alHead(pr), xaEmit(alTail(pr), call("rt_equal_bool"), cmpRi(0, 0), jcc(xaPickCc("ne", wanttrue), lbl)))
 	}
 }
 
@@ -6785,11 +6777,6 @@ func xaCgBranchEqCstrTrueWith(slen any, c0 any, lbl any, ctx any, mod any) any {
 	lp := xaCmodLabel(".Lf", mod)
 	lfail := alHead(lp)
 	return alCons(ctx, xaEmit(xaEmit(alTail(lp), cmpRr(0, 6)), jcc("e", lbl), leaRm(1, 0, -2), testRi(1, 7), jcc("ne", lfail), movRm(1, 0, 6), cmpRi(1, slen), jcc("ne", lfail), movzxRm8(1, 0, 14), cmpRi(1, c0), jcc("ne", lfail), movRr(7, 0), call("rt_equal_bool"), cmpRi(0, 0), jcc("ne", lbl), label(lfail)))
-}
-
-// Emit the jump-on-true general `(equal a b)` branch with pointer-equality fast path before `rt_equal_bool`.
-func xaCgBranchEqualTrueTo(lbl any, ctx any, mod any) any {
-	return alCons(ctx, xaEmit(mod, cmpRr(7, 6), jcc("e", lbl), call("rt_equal_bool"), cmpRi(0, 0), jcc("ne", lbl)))
 }
 
 // Emit a completely inline equality branch against a 1-byte string literal (checking string tag, len == 1, and byte 0).
@@ -7454,7 +7441,7 @@ func xaCgInlinePvecrefOver(ty any, sub any, isi32 any, slowlbl any, args any, in
 	}
 }
 
-// Emit inline `i64-vec-ref` indexed load with optional BCE bounds-check elision and cold-path fallback.
+// Emits a checked packed i64 load, boxing it on fixnum overflow and eliding bounds checks when proven.
 func xaCgInlineI64vecrefOver(args any, intail any, ctx any, mod any) any {
 	vexpr := alHead(args)
 	iexpr := nth(1, args)
@@ -7464,16 +7451,16 @@ func xaCgInlineI64vecrefOver(args any, intail any, ctx any, mod any) any {
 	inb := xaBceInboundsP(vexpr, iexpr, ctx, mod)
 	pr := xaCgPairArgs(vexpr, iexpr, ctx, mod)
 	ctx1 := alHead(pr)
+	lp := xaCmodLabel(".Ld", alTail(pr))
+	ldone := alHead(lp)
 	if (alTruthy(isi64v) && alTruthy(ifix) && alTruthy(inb)) {
-		return alCons(ctx1, xaEmit(xaEmit(alTail(pr), leaRm(2, 7, 11)), addRr(2, 6), movRm(0, 2, 0), shlRi(0, 3), xaFinishTail(intail, ctx1)))
+		return alCons(ctx1, xaEmit(xaEmit(alTail(lp), leaRm(2, 7, 11)), addRr(2, 6), movRm(0, 2, 0), xaCgRawI64BoxRax(ldone), xaFinishTail(intail, ctx1)))
 	} else {
-		lp1 := xaCmodLabel(".Ls", alTail(pr))
+		lp1 := xaCmodLabel(".Ls", alTail(lp))
 		lslow := alHead(lp1)
-		lp2 := xaCmodLabel(".Ld", alTail(lp1))
-		ldone := alHead(lp2)
-		m7 := xaCgI64vecTag5Chk(isi64v, 7, lslow, alTail(lp2))
+		m7 := xaCgI64vecTag5Chk(isi64v, 7, lslow, alTail(lp1))
 		m8 := xaCgVecrefIdxTag(ifix, lslow, m7)
-		return alCons(ctx1, xaEmit(func() any { if alTruthy(inb) { return m8 }; return xaEmit(m8, movRm(1, 7, 3), shlRi(1, 3), cmpRr(6, 1), jcc("ae", lslow)) }(), leaRm(2, 7, 11), addRr(2, 6), movRm(0, 2, 0), shlRi(0, 3), label(ldone), xaCmodEmitCold([]any{0, lslow}), xaCmodEmitCold([]any{9, "rt_b_i64_vec_ref"}), xaCmodEmitCold([]any{7, ldone}), xaFinishTail(intail, ctx1)))
+		return alCons(ctx1, xaEmit(func() any { if alTruthy(inb) { return m8 }; return xaEmit(m8, movRm(1, 7, 3), shlRi(1, 3), cmpRr(6, 1), jcc("ae", lslow)) }(), leaRm(2, 7, 11), addRr(2, 6), movRm(0, 2, 0), xaCgRawI64BoxRax(ldone), xaCmodEmitCold([]any{0, lslow}), xaCmodEmitCold([]any{9, "rt_b_i64_vec_ref"}), xaCmodEmitCold([]any{7, ldone}), xaFinishTail(intail, ctx1)))
 	}
 }
 
@@ -9026,7 +9013,7 @@ func xaCgInlineEqImm(expr any, imm any, intail any, ctx any, mod any) any {
 	return alCons(ctx1, __th_3)
 }
 
-// Compile `(equal a b)` inline: reduce to `eq` for immediate/symbol literals, else pointer-eq fast path before `rt_equal_bool`.
+// Reduce `equal` against immediate or symbol literals to `eq`, using structural equality otherwise.
 func xaCgInlineEqualOver(args any, intail any, ctx any, mod any) any {
 	e1 := alHead(args)
 	e2 := nth(1, args)
@@ -9034,16 +9021,9 @@ func xaCgInlineEqualOver(args any, intail any, ctx any, mod any) any {
 		return xaCgInlineEqOver(args, intail, ctx, mod)
 	} else {
 		pr := xaCgPairArgs(e1, e2, ctx, mod)
-		lp := xaCmodLabel(".Ld", alTail(pr))
-		ldone := alHead(lp)
-		m3 := xaEmit(alTail(lp), movRrip(0, "rt_val_t"))
-		m4 := xaEmit(m3, cmpRr(7, 6))
-		m5 := xaEmit(m4, jcc("e", ldone))
-		m6 := xaEmit(m5, call("rt_equal_bool"))
-		m7 := xaEmit(m6, cmpRi(0, 0))
-		m8 := xaEmitBoolCmov("ne", m7)
-		m9 := xaEmit(m8, label(ldone))
-		return alCons(alHead(pr), xaFinishTail(intail, alHead(pr), m9))
+		ctx1 := alHead(pr)
+		m1 := xaEmit(alTail(pr), call("rt_equal_bool"), cmpRi(0, 0))
+		return alCons(ctx1, xaFinishTail(intail, ctx1, xaEmitBoolCmov("ne", m1)))
 	}
 }
 
