@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 888 fns, 0 structs | 135 effectful]
+// [Alien pure view (rust) | 889 fns, 0 structs | 135 effectful]
 // effects: sys-exec=2, xa-jit-call=2, io=8
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -13353,8 +13353,12 @@ pub fn xa_air_m4b_par_fused_chunk_loop(hfuncs: Val, data_kinds: Val, fn_lbl_map:
     }
 }
 
-/// Fused M4b parallel worker: lowers a slice of defs to AIR, registers lifted lambdas, and compiles each function
-/// into a packed x86-64 chunk; task slot 8 carries `(pre-jit-p . prof)`.
+/// Whether source-level instrumentation requires preserving M4b calls as written.
+pub fn xa_air_m4b_no_inline_p(cmod: Val, prof: Val) -> Val {
+    (if al_truthy(prof) { prof } else { al_or(xa_cmod_trace_fn(cmod), || xa_cmod_contracts_p(cmod)) })
+}
+
+/// Inline and specialize the user code in one parallel M4b worker's data namespace.
 pub fn xa_air_m4b_par_fused_chunk(task: Val) -> Val {
     let k = nth(0, task);
     let base_id = nth(1, task);
@@ -13365,8 +13369,9 @@ pub fn xa_air_m4b_par_fused_chunk(task: Val) -> Val {
     let fn_lbl_map0 = nth(6, task);
     let top_fn = nth(7, task);
     let wopts = nth(8, task);
-    let init_jit_p = head(wopts);
-    let prof = tail(wopts);
+    let init_jit_p = nth(0, wopts);
+    let prof = nth(1, wopts);
+    let inline_p = nth(2, wopts);
     let st0 = xa_air_l_mk_st(fn_sigs, HashMap::new(), None, base_did);
     let st0a = xa_air_l_st_set_opts(st0, true, None, None, top_fn);
     let lr = xa_air_l_lower_defs_loop(chunk_defs, st0a, None);
@@ -13377,14 +13382,15 @@ pub fn xa_air_m4b_par_fused_chunk(task: Val) -> Val {
         let chunk_data = tail(tail(lr));
         let data_map = xa_air_build_data_map_loop(chunk_data, HashMap::new());
         let data_kinds = xa_air_h2l_build_data_kinds(chunk_data, HashMap::new());
+        let hfuncs1 = (if al_truthy(inline_p) { xa_air_opt_h_known_clo_local(hfuncs) } else { hfuncs });
         let objpfx = xa_cat3("_c", k.to_string(), "_");
-        let fn_lbl_map = xa_air_reg_lifted_lams_pfx_loop(hfuncs, fn_lbl_map0, objpfx, 0);
+        let fn_lbl_map = xa_air_reg_lifted_lams_pfx_loop(hfuncs1, fn_lbl_map0, objpfx, 0);
         let m0a = xa_cmod_upd(cmodp, _code, None, _cold, None, _id, base_id, _lams, None, _symord, None, _strord, None, _bigord, None, _quos, None, _data, None);
-        let m0 = xa_cmod_upd(m0a, _data, xa_air_emit_lam_clos_loop(hfuncs, fn_lbl_map, top_fn, fn_lbl_map0, xa_cmod_xcmdata(m0a)));
+        let m0 = xa_cmod_upd(m0a, _data, xa_air_emit_lam_clos_loop(hfuncs1, fn_lbl_map, top_fn, fn_lbl_map0, xa_cmod_xcmdata(m0a)));
         let bclo_tbl = (if al_truthy(init_jit_p) { HashMap::new() } else { xa_air_rt_bclo_table() });
         let target = xa_air_ra_target_x64();
         let pctx = (if prof.is_none() { None } else { cons(xa_cmod_xcmfuns(m0), top_fn) });
-        let res = xa_air_m4b_par_fused_chunk_loop(hfuncs, data_kinds, fn_lbl_map, data_map, bclo_tbl, m0, xa_stream_new(0, None), None, target, init_jit_p, HashMap::new(), None, HashMap::new(), None, pctx);
+        let res = xa_air_m4b_par_fused_chunk_loop(hfuncs1, data_kinds, fn_lbl_map, data_map, bclo_tbl, m0, xa_stream_new(0, None), None, target, init_jit_p, HashMap::new(), None, HashMap::new(), None, pctx);
         let mf = nth(0, res);
         let csst = nth(1, res);
         let sdefs = nth(2, res);
@@ -13593,6 +13599,7 @@ pub fn xa_compile_air_m4b_cmod_elf(cmod0: Val, prof: Val) -> Val {
     let n_f0 = al_wrap((xa_list_len(xa_cmod_xcmfunord(cmod0)) + xa_list_len(xa_cmod_xcmtops(cmod0))));
     let sb = xa_cmod_sandbox_p(cmod0);
     let verify_p = (if al_truthy(sb) { sb } else { (!xa_cmod_caps(cmod0).is_none()) });
+    let no_inl = xa_air_m4b_no_inline_p(cmod0, prof);
     let par_fused_p = (sb.is_none() && (verify_p.is_none() && (n_f0 >= 64)));
     if al_truthy(par_fused_p) {
         let fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn);
@@ -13609,7 +13616,7 @@ pub fn xa_compile_air_m4b_cmod_elf(cmod0: Val, prof: Val) -> Val {
             let nworkers = (if (n_f0 >= 160) { 8 } else { 4 });
             let cmodp = xa_par_preintern_loop(xa_cmod_xcmtops(cmod0), xa_par_preintern_defuns(xa_cmod_xcmfunord(cmod0), cmod0));
             let cmodw = xa_air_strip_cmod_worker(cmodp, prof);
-            let wopts = cons(pre_jit_p, prof);
+            let wopts = vec![pre_jit_p, prof, (if al_truthy(xa_cmod_o2_p(cmod0)) { no_inl.is_none() } else { None })];
             let id0 = xa_cmod_xcmid(cmodp);
             let tasks = xa_air_split_fused_chunks_loop(defs, 0, nworkers, 0, 0, id0, cmodw, fn_sigs, fn_lbl_map0, top_fn, wopts, None);
             let raw_vec = pmap_vec(xa_air_m4b_par_fused_chunk, tasks);
@@ -13664,8 +13671,10 @@ pub fn xa_compile_air_m4b_cmod_elf(cmod0: Val, prof: Val) -> Val {
         let fn_lbl_map = xa_air_reg_lifted_lams_loop(hfuncs0, fn_lbl_map0, 0);
         let cmod0b = xa_air_emit_lam_clos(hfuncs0, fn_lbl_map, top_fn, cmod0);
         let data_map = xa_air_build_data_map_loop(mod_data, HashMap::new());
-        let no_inl = ((!prof.is_none()) || (!xa_cmod_trace_fn(cmod0).is_none()));
-        let lmod0 = xa_air_opt_compile_hmod_opts(None, hmod, no_inl);
+        let inline_p = (if al_truthy(xa_cmod_o2_p(cmod0)) { (no_inl.is_none() && verify_p.is_none()) } else { None });
+        let hfuncs1 = (if al_truthy(inline_p) { xa_air_opt_h_inline_m4b_fns(hfuncs0, xa_air_opt_h_inline_build_data_kinds(mod_data, HashMap::new())) } else { hfuncs0 });
+        let hmod1 = (if al_truthy(inline_p) { xa_air_mk_mod(xa_air_mod_name(hmod), mod_data, hfuncs1, xa_air_mod_attrs(hmod)) } else { hmod });
+        let lmod0 = xa_air_opt_compile_hmod_opts(None, hmod1, (if al_truthy(inline_p) { inline_p } else { no_inl }));
         let lmod = (if prof.is_none() { lmod0 } else { xa_air_mk_mod(xa_air_mod_name(lmod0), xa_air_mod_data(lmod0), xa_air_attach_prof_fids_loop(xa_air_mod_funcs(lmod0), xa_cmod_xcmfuns(cmod0b), top_fn, None), xa_air_mod_attrs(lmod0)) });
         let uses_jit_p = xa_air_rt_mod_uses_jit_p(lmod);
         let jit_note_p = xa_air_m4b_jit_note_p(uses_jit_p, cmod0b);
