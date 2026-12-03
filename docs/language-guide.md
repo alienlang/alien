@@ -232,7 +232,7 @@ Type annotations are optional on `def`/`def-` parameters and return types (`-> T
 | Affine unique handles | `!vec`, `!map`, `!i64-vec`, `!f64-vec`, `!f32-vec`, `!i32-vec`, `!u8-vec` |
 | User-defined & generic types | Any `struct`/`data` name, including parametric types like `(Option a)`, `(Result ok err)`, `(Box a)` |
 
-Parameters and return types may also carry **inline refinements** `(x i64 (> x 0)) -> (i64 (>= result 0))` alongside block contract clauses (`requires`, `ensures`, `decreases`). Contracts have zero runtime overhead unless `--check-contracts` is enabled and are discharged in Lean 4 via `alien --verify`. See [Verification & Security](verification-and-security.md#1-contracts--inline-refinements) for details.
+Parameters and return types may also carry **inline refinements** `(x i64 (> x 0)) -> (i64 (>= result 0))` alongside block contract clauses (`requires`, `ensures`, `decreases`). Unlike unit tests that check individual example inputs, verified contracts mathematically guarantee an invariant holds for **all valid inputs** (verified in Lean 4 via `alien --verify` or natively via `alien --verify-native`) with zero runtime overhead unless `--check-contracts` is enabled. See [Verification & Security](verification-and-security.md#why-formal-verification-and-why-lean-4) for why this matters and how it works.
 
 ### Immutable Records (`struct`)
 
