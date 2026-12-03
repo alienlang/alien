@@ -20,26 +20,37 @@ This guide covers the complete syntax, type system, uniqueness and arena model, 
    - [Static Binding & Well-Formedness Checks](#static-binding--well-formedness-checks)
 4. [Data Types, Generics, `struct`, `data`, and `match`](#data-types-generics-struct-data-and-match)
    - [Optional Gradual & Generic Type Hints](#optional-gradual--generic-type-hints)
+   - [Parameterized Built-In Containers](#parameterized-built-in-containers)
+   - [Explicit Function-Level Type Parameters](#explicit-function-level-type-parameters)
+   - [Statically Checked Function Types](#statically-checked-function-types)
+   - [Type Aliases (`type`)](#type-aliases-type)
    - [Immutable Records (`struct` / `defstruct`)](#immutable-records-struct--defstruct)
    - [Algebraic Data Types (`data`) & Exhaustive `match`](#algebraic-data-types-data--exhaustive-match)
+   - [Non-Generic `struct`/`data` with Generic, Parameterized, or `fn` Fields](#non-generic-structdata-with-generic-parameterized-or-fn-fields)
+   - [Nominal `newtype` & Generic `do-with` Macros](#nominal-newtype--generic-do-with-macros)
 5. [Affine Uniqueness (`!T`) & Scoped Arenas (`with-arena`)](#affine-uniqueness-t--scoped-arenas-with-arena)
    - [Explicit Affine Unique Types (`!T`)](#explicit-affine-unique-types-t)
    - [Scoped Pure Bump Arenas (`with-arena`)](#scoped-pure-bump-arenas-with-arena)
 6. [Modules & Imports](#modules--imports)
 7. [Effects & Capabilities](#effects--capabilities)
-8. [Staged Hygienic Macros (`defmacro`)](#staged-hygienic-macros-defmacro)
+8. [Error Handling Model (Rust/Erlang 3-Layer Split)](#error-handling-model-rusterlang-3-layer-split)
+   - [Why Alien Omits Pervasive Unchecked Exceptions](#why-alien-omits-pervasive-unchecked-exceptions)
+   - [Layer 1: Pure Safe Container Lookups & `try-parse-lisp`](#layer-1-pure-safe-container-lookups--try-parse-lisp)
+   - [Layer 2: First-Class `Option` / `Result` & Hygienic Propagation](#layer-2-first-class-option--result--hygienic-propagation)
+   - [Layer 3: Nestable `!try` Fault Boundaries (`xa-try`) & Actor Supervision](#layer-3-nestable-try-fault-boundaries-xa-try--actor-supervision)
+9. [Staged Hygienic Macros (`defmacro`)](#staged-hygienic-macros-defmacro)
    - [Macro Syntax & Native Sandbox Execution](#macro-syntax--native-sandbox-execution)
    - [Hygiene & `var#` Auto-Gensym Rules](#hygiene--var-auto-gensym-rules)
    - [Free Names & Module Template-Time Qualification](#free-names--module-template-time-qualification)
    - [Runtime Splicing, Name Clashes & Expansion Budgets](#runtime-splicing-name-clashes--expansion-budgets)
    - [Post-Expansion Pruning & Cross-Unit `.xao` Macros](#post-expansion-pruning--cross-unit-xao-macros)
-9. [Pure Concurrency & Erlang-Style Actors](#pure-concurrency--erlang-style-actors)
-   - [Zero-Capability Pure Fork-Join (`par-let`, `pmap-vec`, `pfold`, `future`)](#zero-capability-pure-fork-join-par-let-pmap-vec-pfold-future)
-   - [Zero-Copy Borrowed `pmap`](#zero-copy-borrowed-pmap)
-   - [`catch-return` Barrier in Concurrent Tasks](#catch-return-barrier-in-concurrent-tasks)
-   - [Erlang-Style OS-Thread Actors (`!actors`)](#erlang-style-os-thread-actors-actors)
-   - [Futures & Closures in Actor Messages](#futures--closures-in-actor-messages)
-10. [Detailed Runtime & Parity Semantics](#detailed-runtime--parity-semantics)
+10. [Pure Concurrency & Erlang-Style Actors](#pure-concurrency--erlang-style-actors)
+    - [Zero-Capability Pure Fork-Join (`par-let`, `pmap-vec`, `pfold`, `future`)](#zero-capability-pure-fork-join-par-let-pmap-vec-pfold-future)
+    - [Zero-Copy Borrowed `pmap`](#zero-copy-borrowed-pmap)
+    - [`catch-return` Barrier in Concurrent Tasks](#catch-return-barrier-in-concurrent-tasks)
+    - [Erlang-Style OS-Thread Actors (`!actors`)](#erlang-style-os-thread-actors-actors)
+    - [Futures & Closures in Actor Messages](#futures--closures-in-actor-messages)
+11. [Detailed Runtime & Parity Semantics](#detailed-runtime--parity-semantics)
     - [Embedded Stdlib Everywhere](#embedded-stdlib-everywhere)
     - [Numeric & Vector Semantics](#numeric--vector-semantics)
     - [Equality (`eq` vs `equal`)](#equality-eq-vs-equal)
@@ -226,12 +237,86 @@ Type annotations are optional on `def`/`def-` parameters and return types (`-> T
 | Category | Type Names |
 |---|---|
 | Scalars & atoms | `i64` (alias `int`), `f64`, `bool`, `str`, `sym`, `pid`, `any` |
-| Persistent / boxed collections | `vec`, `map`, `slice`, `pair`, `list` |
+| Persistent / boxed collections (bare & parameterized) | `vec` / `(vec T)`, `list` / `(list T)`, `pvec` / `(pvec T)`, `map` / `(map K V)`, `pair` / `(pair A B)`, `slice` |
 | Packed SIMD vectors | `i64-vec`, `f64-vec`, `f32-vec`, `i32-vec`, `u8-vec` |
-| Affine unique handles | `!vec`, `!map`, `!i64-vec`, `!f64-vec`, `!f32-vec`, `!i32-vec`, `!u8-vec` |
-| User-defined & generic types | Any `struct`/`data` name, including parametric types like `(Option a)`, `(Result ok err)`, `(Box a)` |
+| Affine unique handles | `!vec`, `(!vec T)`, `!map`, `(!map K V)`, `!i64-vec`, `!f64-vec`, `!f32-vec`, `!i32-vec`, `!u8-vec` |
+| Function types | `fn` (gradual), `(fn () R)`, `(fn (A B ...) R)` |
+| User-defined, generic & alias types | Any `struct`/`data` name (including parametric `(Option a)`, `(Result ok err)`, `(Box a)`), nominal `(newtype ...)`, and `(type ...)` aliases |
 
 Parameters and return types may also carry **inline refinements** `(x i64 (> x 0)) -> (i64 (>= result 0))` alongside block contract clauses (`requires`, `ensures`, `decreases`). Contracts have zero runtime overhead unless `--check-contracts` is enabled and are discharged in Lean 4 via `alien --verify`. See [Verification & Security](verification-and-security.md#1-contracts--inline-refinements) for details.
+
+**Execution & checking tradeoff continuum**: Static type checking runs on every compilation by default, while `--no-typecheck` lets fast-iteration scripts opt out when needed (keeping runtime type guards intact); see [CLI & Tooling](cli-and-tooling.md#3-the-alien-cli-buildalien) for execution modes (`--eval`, `--jit-aln`, `--fast`, `-O1`/`-O2`, `--no-typecheck`, `--check-contracts`, and `--verify`).
+
+### Parameterized Built-In Containers
+
+Built-in containers support static type parameters:
+
+```text
+(vec T)    (list T)    (pvec T)    (map K V)    (pair A B)    (!vec T)    (!map K V)
+```
+
+- **Zero-cost erased runtime representation**: Container element, key, and value types are checked and unified purely statically at compile time with **zero O(N) runtime element scans**. Packed SIMD types (`i64-vec`, `f64-vec`, `f32-vec`, `i32-vec`, `u8-vec`) remain the unboxed representation for numeric arrays.
+- **Gradual interop & heterogeneous literals**: Every parameterized container interoperates gradually with its bare counterpart (`vec`, `list`, `pvec`, `map`, `pair`, `!vec`, `!map`, whose type arguments default to `any`) and with `any`. Statically known heterogeneous literals such as `#(1 "a")` or `'(1 "a")` are accepted at `vec`, `list`, or `any` positions and statically rejected against concrete homogeneous types such as `(vec i64)` or `(list i64)`.
+- **First-class `pvec` type**: `pvec` and `(pvec T)` are distinct from `vec` and `(vec T)`. Runtime parameter/return guards check for the 5-element `'__pvec` tag, and flat-vector operations (`vec-ref`, `at`, `vec-set`, `put`) are statically rejected on `(pvec T)` — use `pvec-ref`, `pvec-set`, `pvec-push`, `pvec-len`, and `pvec-get-or` instead.
+- **Top-level-only uniqueness `!`**: Uniqueness annotations are permitted only on the outermost container type (`(!vec T)`, `(!map K V)`). Nested `!` types such as `(!vec (!map str i64))` or `(vec !vec)` are a compile error (`Type error: uniqueness annotation ! is only allowed at top level`).
+
+```lisp
+(def sum-vec ((v (vec i64))) -> i64
+  (+ (vec-ref v 0) (at v 1)))
+
+(def bump-first ((v (!vec i64))) -> (!vec i64)
+  (let ((x (vec-get-or v 0 0)))
+    (vec-set v 0 (+ x 1))))
+```
+
+### Explicit Function-Level Type Parameters
+
+`def`, `def-`, `defun`, and `defun-local` accept explicit function-level type parameters by writing the header name as `(name tp1 tp2 ...)`:
+
+```lisp
+(def (id a) ((x a)) -> a x)
+
+(def (swap a b) ((p (pair a b))) -> (pair b a)
+  (cons (cdr p) (car p)))
+
+(def- (const-fn a b) ((x a) (y b)) -> a x)
+```
+
+- **Strict function scoping**: Inside the function body, each declared type parameter behaves as a **rigid skolem** (for example, `(def (bad a b) ((x a)) -> b x)` is a compile error: `return expected b, got a`), and declared type parameters never leak into sibling definitions.
+- **Call-site instantiation**: Every call site instantiates each type parameter with fresh unification variables, so `(id 41)` and `(id "ok")` unify independently to `i64` and `str`.
+- **Full toolchain parity**: Supported across modules, exports, `XIF1` cross-unit interfaces, the Stage-0 VM, and every standalone tool (`alien-eval`, `alien-opt`, `alien-verify`, `alien-lean`, `alien-render`, `alien-fmt`).
+
+### Statically Checked Function Types
+
+Function values can be annotated with explicit parameter and return types using `(fn (A B ...) R)` or `(fn () R)` for zero-argument thunks:
+
+```lisp
+(def (apply-twice a) ((f (fn (a) a)) (x a)) -> a
+  (f (f x)))
+
+(def (compose a b c) ((g (fn (b) c)) (f (fn (a) b)) (x a)) -> c
+  (g (f x)))
+```
+
+- **Checked call & value sites**: Checked across top-level function references (e.g., `add1`), fixed-arity builtins (e.g., `string-length`), lambdas (with bidirectional parameter type checking from the expected `(fn ...)` type), `funcall`, Lisp-1 local function calls `(f x)`, `pmap-vec`, `pmap`, and `pfold`.
+- **Gradual compatibility**: Bare `fn` remains gradually compatible with any `(fn (...) R)` type in both directions.
+
+### Type Aliases (`type`)
+
+`(type Alias Target)` and parameterized `(type (Alias tp1 ...) Target)` define zero-cost type synonyms:
+
+```lisp
+(type Score i64)
+(type Env (map str i64))
+(type (Table v) (map str v))
+(type (Predicate a) (fn (a) bool))
+
+(struct Player (s Score))   ; still unboxed RAW_I64_STRUCT!
+```
+
+- **Zero runtime cost & raw-struct preservation**: Aliases expand before `struct` and `data` lowering, so numeric aliases like `(type Score i64)` or `(type Coord f64)` preserve unboxed `RAW_I64_STRUCT` and `RAW_F64_STRUCT` storage.
+- **Static validation**: Expansion is capture-avoiding and statically rejects cyclic aliases, arity mismatches, and collisions with existing types or builtins.
+- **Modules & interfaces**: Type aliases can be defined in `(module ...)` blocks, listed in `(export ...)`, imported qualified or unqualified (e.g., `(mt/MTable mt/MScore)`), and serialized through `XIF1` interfaces.
 
 ### Immutable Records (`struct` / `defstruct`)
 
@@ -279,6 +364,42 @@ Defining `(struct Point (x f64) (y f64))` generates:
 - **Non-duplicating `or`-patterns** such as `(or (cons 'err _) (cons nil _) (vec 'err _))` (capped at `64` `or`-branches in sandboxed compilations).
 - **Static exhaustiveness checking** across nested ADT patterns and **O(1) grouped ADT jump tables** in codegen.
 
+### Non-Generic `struct`/`data` with Generic, Parameterized, or `fn` Fields
+
+Concrete (non-generic) `struct` and `data` declarations may hold instantiated generic ADTs, parameterized containers, and statically checked function types directly:
+
+```lisp
+(struct MaybeId (val (Option i64)))
+(struct Scores (xs (vec i64)))
+(struct NamedFn (f (fn (i64) i64)))
+(data MyData (Nums (xs (list i64))) EmptyData)
+```
+
+Field types are checked statically across constructors (`make-maybeid`, `Nums`), accessors (`scores-xs`, `namedfn-f`), functional `-with-` updaters (`maybeid-with-val`, `scores-with-xs`), and `match` destructuring.
+
+### Nominal `newtype` & Generic `do-with` Macros
+
+[`lib/macros.aln`](../lib/macros.aln) provides two typing and monadic-composition helpers (import via `(import macros)` with `--lib-dir lib`):
+
+- **Nominal `newtype`**: Defines a distinct single-field `struct` wrapper at top level with default field `val` or an optional custom field name:
+  ```lisp
+  (newtype UserId i64)              ; unboxed RAW_I64_STRUCT; make-userid / userid-val
+  (newtype Price f64 amount)        ; unboxed RAW_F64_STRUCT; make-price / price-amount
+  (newtype (Tagged a) a)            ; generic single-field struct
+  (newtype Scores (vec i64))        ; nominal wrapper over parameterized container
+  ```
+  `newtype` provides full nominal type safety (a `UserId` cannot be passed where a plain `i64` is expected), preserves unboxed `RAW_I64_STRUCT`/`RAW_F64_STRUCT` layout for `i64`/`f64`, and rejects field name `p` (which would collide with the generated `<name>-p` predicate) as well as `_`. Because `(module ...)` declarations expand before user macros, write `(struct Name ((field BaseType)))` directly inside modules.
+- **Generic `do-with` notation**: Haskell-style `do`-notation parameterized by any binary bind function (`option-and-then`, `result-and-then`, or custom monads):
+  ```lisp
+  (def add-opts ((a (Option i64)) (b (Option i64))) -> (Option i64)
+    (do-with option-and-then
+      ((x a)
+       (_ (Some 'ignored))
+       (y b))
+      (Some (+ x y))))
+  ```
+  `do-with` binds `_` discards to hygienic fresh gensyms, calls unshadowed symbol `bind-fn` directly, and hoists non-symbol or shadowed `bind-fn` expressions into a single-evaluation temp (including when the binding list is empty).
+
 ---
 
 ## Affine Uniqueness (`!T`) & Scoped Arenas (`with-arena`)
@@ -288,7 +409,7 @@ Defining `(struct Point (x f64) (y f64))` generates:
 Prefixing a supported collection type with `!` marks a value as **affinely unique** (used at most once along any control-flow path):
 
 ```text
-!vec   !map   !i64-vec   !f64-vec   !f32-vec   !i32-vec   !u8-vec
+!vec   (!vec T)   !map   (!map K V)   !i64-vec   !f64-vec   !f32-vec   !i32-vec   !u8-vec
 ```
 
 When the compiler proves a value is unique, functional updates such as `(put v i x)` or `(del m k)` lower directly to **zero-branch `rt_fbip_*` in-place mutation** while preserving pure value semantics:
@@ -302,6 +423,8 @@ When the compiler proves a value is unique, functional updates such as `(put v i
 
 Enforcement rules:
 - Checked statically at compile time within a module (`XIF1` interface metadata) and across `.xao2` object boundaries at link time (`UNIQ_EXPORT` / `UNIQ_CHECKED`).
+- **Top-level only**: `!` is allowed only on the outermost container (`(!vec T)`, `(!map K V)`). Nested uniqueness such as `(!vec (!map str i64))` or `(vec !vec)` is rejected statically.
+- **Read-only borrows**: Read-only queries (`len`, `at`, `vec-ref`, `map-get`, `map-has`, `vec-get-or`, `map-get-or`, `get-or`, predicates, sums, dots) borrow a `!T` argument without consuming ownership (for `*-get-or`, only arg 0 is borrowed; arg 2 `default` is consumed since it may be returned).
 - Works inside `let`/`let*`, recursive loops, and `par-let` branches.
 - **JIT / Sandbox entry restriction**: Host-callable JIT and sandbox entry functions (`xa-jit-call`, `xa-jit-sandbox*`) **reject** unique (`!`) parameters, because the host caller cannot statically prove uniqueness of runtime-supplied arguments.
 
@@ -348,7 +471,7 @@ Alien organizes multi-file programs using `(module ...)` / `(export ...)` / `(im
 Module compilation and linking guarantees:
 - **Search & caching**: `--lib-dir <dir>` locates imported modules on disk; `--auto-xao` compiles and links changed modules incrementally via HMAC-SHA256-authenticated `XSG7`/`XAO6`/`XIF1` caches. See [CLI & Tooling](cli-and-tooling.md) for cache directory permissions and `alien-link` flags.
 - **Path & export safety**: Strict symlink, path-traversal, and export-visibility checks prevent importing unexported or out-of-tree definitions.
-- **Compiler-derived cross-module interfaces**: Each module's interface (`struct`/`data` definitions, `!` uniqueness, and explicitly typed signatures) is emitted by the compiler itself, so cross-module `struct`/ADT/`match` use, uniqueness (`UNIQ_EXPORT`/`UNIQ_CHECKED`), and static type/arity checks behave identically to whole-program builds. Inferred-only (unannotated) types are not exported.
+- **Compiler-derived cross-module interfaces**: Each module's interface (`struct`/`data` definitions, `type` aliases, `!` uniqueness, and explicitly typed or polymorphic signatures) is emitted by the compiler itself, so cross-module `struct`/ADT/`match` use, uniqueness (`UNIQ_EXPORT`/`UNIQ_CHECKED`), and static type/arity checks behave identically to whole-program builds. Inferred-only (unannotated) types are not exported.
 - **Cross-module capability soundness**: Capabilities are enforced across `.xao2` boundaries (`CAP_EXPORT`/`CAP_CHECKED`); for example, a pure function in module A calling an `!io` function in module B is rejected at link time with `Capability error ... requires !io`.
 
 ---
@@ -367,7 +490,7 @@ Every function without capability tags is **pure**. Functions performing side ef
 | `!exec` | `exec` | Subprocess execution (`sys-exec`) |
 | `!actors` | `actors` | OS-thread actors & mailboxes (`spawn`, `pmap`, `self`, `send`, `recv`, `recv-timeout`, `recv-match`, `monitor`) |
 | `!jit` | `jit` | Live W^X JIT and sandboxes (`xa-jit-call`, `xa-jit-sandbox`, `xa-jit-sandbox-stats`, `xa-jit-sandbox-isolated`) |
-| `!try` | `try` | Error trapping (`xa-try`; independent of `jit`) |
+| `!try` | `try` | Nestable error trapping (`xa-try`; independent of `!jit`; disallowed inside `xa-jit-sandbox*`) |
 | `!dyn` | *(fn-level)* | First-class effectful closures and indirect calls (`funcall`/`apply`) whose target may perform effects |
 
 ```lisp
@@ -381,6 +504,76 @@ Every function without capability tags is **pure**. Functions performing side ef
 ```
 
 Capabilities are checked both statically (within modules and across `.xao2` via `CAP_EXPORT`/`CAP_CHECKED`/`EFF_ESCAPE`/`PURE_IND_CALL`, plus pure-worker gates on `pmap`/`pmap-vec`/`pfold`/`par-let`/`future`) and at runtime via the capability bitmask in `gs:[496]`, integrated with module-level `--caps none|all|<comma-list>`. For full security semantics, W^X/seccomp sandboxing, and Lean 4 proofs of capability isolation, see [Verification & Security](verification-and-security.md).
+
+---
+
+## Error Handling Model (Rust/Erlang 3-Layer Split)
+
+Alien separates **recoverable domain errors** (returned as pure values) from **exceptional fault boundaries** (isolated with `!try` or Erlang-style actors) across three layers.
+
+### Why Alien Omits Pervasive Unchecked Exceptions
+
+Pure Alien functions intentionally do not have implicit `throw`/`try` exception edges:
+
+- **`-O2` purity optimizations**: CSE, DCE, and LICM can freely reorder, hoist, and eliminate pure expressions without hidden unwind control-flow edges.
+- **Affine `!T` & FBIP linearity**: In-place reuse of `!vec`/`!map`/packed vectors relies on deterministic ownership transfer without mid-expression unwinding leaving partially updated structures behind.
+- **Deterministic `with-arena` scoping**: Arena allocation and Cheney evacuation stay simple and predictable in pure code.
+- **Zero-monad Lean 4 extraction**: Pure functions extract directly to total/plain Lean 4 definitions rather than wrapping every expression in an exception monad.
+
+### Layer 1: Pure Safe Container Lookups & `try-parse-lisp`
+
+Six embedded public stdlib helpers are available everywhere (AOT, `--jit-aln`, and `xa-jit-sandbox`) with **zero imports** and `--caps none`:
+
+| Function | Signature | Semantics |
+|---|---|---|
+| `map-get-or` / `get-or` | `(map-get-or m k default)` | Returns the bound value when `(map-has m k)` is true — **preserving present `nil` values** — else `default`. Borrows `!map` arg 0 (arg 2 `default` is consumed). |
+| `vec-get-or` | `(vec-get-or v i default)` | Safe flat-vector lookup accepting negative and arbitrary-precision BigInt indices; returns `default` when out of bounds. Borrows `!vec` arg 0 (arg 2 `default` is consumed). |
+| `pvec-get-or` | `(pvec-get-or pv i default)` | Safe `pvec` lookup accepting negative and arbitrary-precision BigInt indices; returns `default` when out of bounds. |
+| `list-head-or` | `(list-head-or xs default)` | Returns `(car xs)` on pairs (preserving `nil` cars), `default` on `nil`, and errors on non-lists. |
+| `try-parse-lisp` | `(try-parse-lisp src)` | Pure non-trapping S-expression parser returning `#(ok forms)` or `#(err msg)` with **byte-identical error text** to `parse-lisp` (raises `Expected string` on non-string input). |
+
+### Layer 2: First-Class `Option` / `Result` & Hygienic Propagation
+
+For typed, composable error handling, import the standard modules with `--lib-dir lib`:
+
+- **Pure `lib/result.aln`** (`--caps none` and sandbox safe):
+  - ADTs: `(data (Option a) (None) (Some (val a)))` and `(data (Result ok err) (Ok (val ok)) (Err (err err)))`.
+  - Combinators: `option-unwrap-or`, `option-map`, `option-and-then`, `option-or`, `result-unwrap-or`, `result-map`, `result-map-err`, `result-and-then`, `result-to-option`, `option-to-result`.
+  - Safe container lookups & wrappers: `map-get-opt`, `vec-get-opt`, `pvec-get-opt`, `list-head-opt`, `from-try` (adapts `#(ok v)` / `#(err msg)` into `Result`), and `parse-lisp-result`.
+- **Effectful `lib/result_io.aln`** (separated so pure callers of `lib/result.aln` stay `--caps none`):
+  - `try-result` macro (expands directly over `xa-try` so inline effectful lambdas check against caller capabilities), plus `try-read-file` (`!fs-ro !try`), `try-mmap-file` (`!fs-ro !try`), `try-write-file` (`!fs-rw !try`), and `try-sys-exec` (`!exec !try`).
+- **Hygienic propagation macros (`lib/macros.aln`)**:
+  - `let-result` and `let-some` short-circuit on `Err` / `None` using `result/Ok`/`result/Err` and `result/Some`/`result/None` by default, or accept an explicit leading constructor pair `(let-result (MyOk MyErr) ...)` / `(let-some (MySome MyNone) ...)` for custom or module-local ADTs.
+  - `let-ok` propagates tuple/vector pairs `(cons 'ok v)` / `(cons t v)` / `#(ok v)` vs. `(cons 'err e)` / `(cons nil e)` / `#(err e)`.
+  - `do-with` provides generic Haskell-style `do`-notation over any binary bind function (`option-and-then`, `result-and-then`, or custom monads).
+
+```lisp
+(import result)
+(import macros)
+
+(def parse-and-add ((m (map str str)) (k1 str) (k2 str)) -> (Result i64 str)
+  (let-result ((f1 (parse-lisp-result (map-get-or m k1 "0")))
+               (f2 (parse-lisp-result (map-get-or m k2 "0"))))
+    (Ok (+ (list-head-or f1 0) (list-head-or f2 0)))))
+
+(def lookup-pair ((m (map str i64)) (k1 str) (k2 str)) -> (Option i64)
+  (let-some ((a (map-get-opt m k1))
+             (b (map-get-opt m k2)))
+    (Some (+ a b))))
+```
+
+See [API Reference — Standard Option & Result Libraries](api-reference.md#12-standard-option--result-libraries-libresultaln-libresult_ioaln) for every function signature.
+
+### Layer 3: Nestable `!try` Fault Boundaries (`xa-try`) & Actor Supervision
+
+For coarse-grained fault isolation (unexpected traps, I/O failures, or untrusted sub-tasks):
+
+- **Nestable `xa-try`**: `(xa-try thunk)` (`!try`) invokes a 0-arg thunk and returns `#(ok val)` or `#(err msg)`. `xa-try` is **nestable** across all compiled backends (legacy x86-64, AIR x86-64 `air-m4b`, AIR AArch64) and `alien-eval`:
+  - Isolates `catch-return` barriers at every level (so `return-val` inside a `xa-try` thunk cannot escape to an outer `catch-return`).
+  - Unwinds inner `with-arena` frames and `xa-jit-call` arenas cleanly while keeping enclosing arenas intact.
+  - Preserves actor selective-receive stashes (`recv-match`) across unwinds without losing or duplicating stashed messages.
+- **Capability & sandbox gating**: `xa-try` requires `!try` (independent of `!jit`) and is unconditionally disallowed inside `xa-jit-sandbox*` (`"xa-try is not available inside a sandbox"`).
+- **Actor supervision**: Pair `xa-try` with Erlang-style `spawn` + `monitor` (`!actors`): an unhandled error or actor heap exhaustion terminates only that actor and delivers `(down pid error)` (or `(down pid normal)` on clean exit) to its monitor's mailbox while the rest of the process continues unaffected.
 
 ---
 
@@ -400,7 +593,7 @@ Capabilities are checked both statically (within modules and across `.xao2` via 
 
 - **100% native execution**: Macro bodies compile and run natively inside `xa-jit-sandbox` with `--caps none` — no VM or interpreter is involved during native compilation.
 - **Inspection**: View expanded code with `alien --expand-macros --file <path>` (or its alias `--macroexpand`).
-- **Standard library**: Import the 12 pure hygienic macros in [`lib/macros.aln`](../lib/macros.aln) via `(import macros)` with `--lib-dir lib` (demonstrated in [`examples/macros_demo.aln`](../examples/macros_demo.aln) and documented in [API Reference — Standard Pure Macro Library](api-reference.md#11-standard-pure-macro-library-libmacrosaln--12-macros)).
+- **Standard library**: Import the 16 pure hygienic macros in [`lib/macros.aln`](../lib/macros.aln) via `(import macros)` with `--lib-dir lib` (demonstrated in [`examples/macros_demo.aln`](../examples/macros_demo.aln) and documented in [API Reference — Standard Pure Macro Library](api-reference.md#11-standard-pure-macro-library-libmacrosaln--16-macros)).
 
 ### Hygiene & `var#` Auto-Gensym Rules
 
@@ -522,7 +715,7 @@ Alien maintains strict value and error parity across AOT (`-O1`, `-O2`, GC64K), 
 
 ### Embedded Stdlib Everywhere
 
-The embedded standard library — including persistent 32-way vectors (`pvec-empty`, `pvecp`, `pvec-len`, `pvec-ref`, `pvec-set`, `pvec-push`), `parse-lisp`, `format-sexp`, `format-program`, `xa-std-sort-keys`, and `xa-std-f64-parse` — is present in **AOT, `--jit-aln`, and `xa-jit-sandbox`**.
+The embedded standard library — including the 12 public stdlib functions (6 persistent 32-way vector ops `pvec-empty`, `pvecp`, `pvec-len`, `pvec-ref`, `pvec-set`, `pvec-push`, plus 6 safe lookup/parse helpers `map-get-or`, `get-or`, `vec-get-or`, `pvec-get-or`, `list-head-or`, `try-parse-lisp`) alongside `parse-lisp`, `format-sexp`, `format-program`, `xa-std-sort-keys`, and `xa-std-f64-parse` — is present in **AOT, `--jit-aln`, and `xa-jit-sandbox`**.
 
 - **Immunity to user shadowing**: If a user program defines a function with the same name as a builtin (`reverse`, `get`, `cons`, `len`, `str`, `cat`, `<`, `vec`, `apply`, etc.), the compiler respells the embedded stdlib's internal call sites and value references to the real builtins so `map-keys`, `format-sexp`, `parse-lisp`, `format-program`, and `pvec-*` keep working reliably.
 - The self-test verifies every builtin in the compiler's builtin tables plus all public stdlib functions across AOT, `--jit-aln`, and sandbox (excluding `xa-jit-*` inside sandboxes, which can never hold `jit`).
