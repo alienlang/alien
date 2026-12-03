@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 525 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 528 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2593,6 +2593,22 @@ def xa_rt_pro_with(nslots, rawb, acc):
 # Emit the standard Alien runtime frame epilogue restoring r15/r14/rbx/rsp/rbp and returning.
 def xa_rt_epi_onto(acc):
     return xa_asm(acc, mov_rm(15, 5, -32), mov_rm(14, 5, -24), mov_rm(3, 5, -16), mov_rr(4, 5), pop(5), ret())
+
+# Emit a NUL-terminated 8-byte-aligned C string literal into .data under label lbl (shared by the legacy,
+# portable-runtime, and AIR XAO data emitters).
+def xa_rt_data_cstr(lbl, text, acc):
+    return xa_asm(acc, label(lbl), ascii(text), zero_bytes(1), align8())
+
+# Emit a labeled 64-bit integer scalar word into .data.
+def xa_rt_data_q(lbl, val, acc):
+    buf = xa_asm(acc, label(lbl))
+    return xa_asm(buf, quad_data(val))
+
+# Convert a 0-based local frame slot index to its negative rbp byte offset below the saved prologue registers
+# (shared by the legacy code generator and the buffer-based init/quote emitters).
+def xa_slot_off(slot: int) -> int:
+    s8 = (slot * 8)
+    return (-40 - s8)
 
 # Compare two equal-length strings right-to-left so label suffixes (e.g. .L123) diverge immediately.
 def xa_str_cmp_rev(s1: str, s2: str, idx: int) -> int:

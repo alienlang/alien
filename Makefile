@@ -58,7 +58,7 @@ else \
 fi
 endef
 
-.PHONY: all check deps compiler compiler-fast tools render-src test test-exp fuzz verify examples bench update-bench-docs bootstrap assemble air-m2-selftest air-m3-selftest air-m4a-selftest air-m4b-selftest air-m5a-selftest air-m5b-selftest check-deps setup-deps clean clean-cache
+.PHONY: all check deps compiler compiler-fast tools render-src test test-exp fuzz verify examples bench update-bench-docs bootstrap assemble air-m2-selftest air-m3-selftest air-m4a-selftest air-m4b-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps setup-deps clean clean-cache
 
 all: build/alien-compiler tools
 	@if [ "$(NO_RENDER)" = "0" ]; then $(run-render-src); fi
@@ -326,6 +326,14 @@ air-m5a-selftest: build/alien-compiler build/alien build/alien-run
 
 air-m5b-selftest: build/alien-compiler build/alien build/alien-link build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/run_air_m5b_selftest.aln
+
+# Portable-runtime (legacy-free) feature parity: contracts/trace/profile/driver flags/AIR XAO6/stage0 entry
+air-m6-selftest: build/alien-compiler build/alien build/alien-link build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/air_m6_features_test.aln
+
+# Legacy-free air-m4b self-host: exact Stage-2 == Stage-3 plus Stage-2 manifest/daemon/profile/trace/contracts
+air-m6-selfhost: build/alien-compiler build/alien build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/air_m6_selfhost.aln
 
 # Run the consolidated full verification gate (test + examples + verify, zero duplicate runs)
 check: all

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 525 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 528 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3040,6 +3040,25 @@ func xaRtProWith(nslots any, rawb any, acc any) any {
 // Emit the standard Alien runtime frame epilogue restoring r15/r14/rbx/rsp/rbp and returning.
 func xaRtEpiOnto(acc any) any {
 	return xaAsm(acc, movRm(15, 5, -32), movRm(14, 5, -24), movRm(3, 5, -16), movRr(4, 5), pop(5), ret())
+}
+
+// Emit a NUL-terminated 8-byte-aligned C string literal into .data under label lbl (shared by the legacy,
+// portable-runtime, and AIR XAO data emitters).
+func xaRtDataCstr(lbl any, text any, acc any) any {
+	return xaAsm(acc, label(lbl), ascii(text), zeroBytes(1), align8())
+}
+
+// Emit a labeled 64-bit integer scalar word into .data.
+func xaRtDataQ(lbl any, val any, acc any) any {
+	buf := xaAsm(acc, label(lbl))
+	return xaAsm(buf, quadData(val))
+}
+
+// Convert a 0-based local frame slot index to its negative rbp byte offset below the saved prologue registers
+// (shared by the legacy code generator and the buffer-based init/quote emitters).
+func xaSlotOff(slot int64) int64 {
+	s8 := (slot * 8)
+	return (-40 - s8)
 }
 
 // Compare two equal-length strings right-to-left so label suffixes (e.g. .L123) diverge immediately.

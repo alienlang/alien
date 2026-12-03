@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 809 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 808 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -52,11 +52,6 @@ type XaCompExprRegList = list[int]
 type XaCompExprStrList = list[str]
 
 type XaCompExprPairList[A, B] = list[tuple[A, B]]
-
-# Convert a 0-based local frame slot index to its negative rbp byte offset below the saved prologue registers.
-def xa_slot_off(slot: int) -> int:
-    s8 = (slot * 8)
-    return (-40 - s8)
 
 # Reserve one stack spill slot in the function context and advance the high-water max-slot watermark.
 def xa_ctx_alloc_slot(ctx):

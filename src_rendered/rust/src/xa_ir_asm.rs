@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 525 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 528 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2951,6 +2951,25 @@ pub fn xa_rt_pro_with(nslots: Val, rawb: Val, acc: Val) -> Val {
 /// Emit the standard Alien runtime frame epilogue restoring r15/r14/rbx/rsp/rbp and returning.
 pub fn xa_rt_epi_onto(acc: Val) -> Val {
     xa_asm(acc, mov_rm(15, 5, -32), mov_rm(14, 5, -24), mov_rm(3, 5, -16), mov_rr(4, 5), pop(5), ret())
+}
+
+/// Emit a NUL-terminated 8-byte-aligned C string literal into .data under label lbl (shared by the legacy,
+/// portable-runtime, and AIR XAO data emitters).
+pub fn xa_rt_data_cstr(lbl: Val, text: Val, acc: Val) -> Val {
+    xa_asm(acc, label(lbl), ascii(text), zero_bytes(1), align8())
+}
+
+/// Emit a labeled 64-bit integer scalar word into .data.
+pub fn xa_rt_data_q(lbl: Val, val: Val, acc: Val) -> Val {
+    let buf = xa_asm(acc, label(lbl));
+    xa_asm(buf, quad_data(val))
+}
+
+/// Convert a 0-based local frame slot index to its negative rbp byte offset below the saved prologue registers
+/// (shared by the legacy code generator and the buffer-based init/quote emitters).
+pub fn xa_slot_off(slot: i64) -> i64 {
+    let s8 = (slot * 8);
+    (-40 - s8)
 }
 
 /// Compare two equal-length strings right-to-left so label suffixes (e.g. .L123) diverge immediately.
