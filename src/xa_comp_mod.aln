@@ -1,6 +1,15 @@
 ;;; xa_comp_mod.aln -- Function/module/XAO/streaming/pure ELF64 & W^X JIT compiler entrypoints
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
 
+;; Shared compiler-driver type aliases (Wave 1+2 parameterized containers and checked predicates).
+(type xa-comp-str-list (list str))
+(type xa-comp-str-pair (pair str str))
+(type xa-comp-u64-map (map str i64))
+(type (xa-comp-alist k v) (list (pair k v)))
+(type (xa-comp-str-alist v) (list (pair str v)))
+(type (xa-comp-fx-alist v) (list (pair i64 v)))
+(type (xa-comp-pred a) (fn (a) bool))
+
 ;; Assign function parameters to available GPRs or frame spill slots (always spilling boxed parameters).
 (def xa-assign-params (params regs boxed slot env locs)
   (if (null params)
@@ -829,7 +838,7 @@
     (t (xa-o2-alist-get k (cdr al)))))
 
 ;; Pair priority-ordered parameter names with available registers, returning the assignment alist and leftover registers.
-(def xa-o2-build-regmap (names regs rmap)
+(def (xa-o2-build-regmap a b) ((names (list a)) (regs (list b)) (rmap (xa-comp-alist a b))) -> (pair (xa-comp-alist a b) (list b))
   (if (or (null names) (null regs))
     (cons rmap regs)
     (xa-o2-build-regmap (cdr names) (cdr regs) (cons (cons (car names) (car regs)) rmap))))
@@ -3199,13 +3208,13 @@
             (xa-xao-fmt-uniq-exports (cdr names) utbl acc)))))))
 
 ;; Insertion-sort helper placing a `(key . val)` pair in lexicographical key order.
-(def xa-xao-ins-pair-loop (p xs revpfx)
+(def (xa-xao-ins-pair-loop v) ((p (pair str v)) (xs (xa-comp-str-alist v)) (revpfx (xa-comp-str-alist v))) -> (xa-comp-str-alist v)
   (if (or (null xs) (<= (xa-str-cmp (car p) (car (car xs))) 0))
     (xa-rev-prepend revpfx (cons p xs))
     (xa-xao-ins-pair-loop p (cdr xs) (cons (car xs) revpfx))))
 
 ;; Sort `(key . val)` pairs deterministically by key name so XAO metadata output is reproducible.
-(def xa-xao-sort-pairs (xs acc)
+(def (xa-xao-sort-pairs v) ((xs (xa-comp-str-alist v)) (acc (xa-comp-str-alist v))) -> (xa-comp-str-alist v)
   (if (null xs)
     acc
     (xa-xao-sort-pairs (cdr xs) (xa-xao-ins-pair-loop (car xs) acc nil))))
@@ -3455,7 +3464,7 @@
     (if (fx= c 0) (fx< la lb) (fx< c 0))))
 
 ;; Merge two sorted lists of strings in ascending lexicographical order.
-(def xa-xao6-merge-str (a b acc)
+(def xa-xao6-merge-str ((a xa-comp-str-list) (b xa-comp-str-list) (acc xa-comp-str-list)) -> xa-comp-str-list
   (cond
     ((null a) (xa-rev-prepend acc b))
     ((null b) (xa-rev-prepend acc a))
@@ -3464,7 +3473,7 @@
     (t (xa-xao6-merge-str (cdr a) b (cons (car a) acc)))))
 
 ;; Perform one bottom-up natural merge-sort pass over sorted string runs.
-(def xa-xao6-merge-str-pass (runs acc)
+(def xa-xao6-merge-str-pass ((runs (list xa-comp-str-list)) (acc (list xa-comp-str-list))) -> (list xa-comp-str-list)
   (cond
     ((null runs) (reverse acc))
     ((null (cdr runs)) (reverse (cons (car runs) acc)))
@@ -3474,7 +3483,7 @@
        (cons (xa-xao6-merge-str (car runs) (car (cdr runs)) nil) acc)))))
 
 ;; Partition a string list into ascending runs for bottom-up natural merge sort.
-(def xa-xao6-runs-str (xs cur-rev runs)
+(def xa-xao6-runs-str ((xs xa-comp-str-list) (cur-rev xa-comp-str-list) (runs (list xa-comp-str-list))) -> (list xa-comp-str-list)
   (if (null xs)
     (reverse (if (null cur-rev) runs (cons (reverse cur-rev) runs)))
     (let ((x (car xs)))
@@ -3483,20 +3492,20 @@
         (xa-xao6-runs-str (cdr xs) (list x) (cons (reverse cur-rev) runs))))))
 
 ;; Repeatedly merge string runs until a single sorted list remains.
-(def xa-xao6-msort-str-runs (runs)
+(def xa-xao6-msort-str-runs ((runs (list xa-comp-str-list))) -> xa-comp-str-list
   (cond
     ((null runs) nil)
     ((null (cdr runs)) (car runs))
     (t (xa-xao6-msort-str-runs (xa-xao6-merge-str-pass runs nil)))))
 
 ;; Deterministically sort a list of strings via natural merge sort for `XAO6` binary maps.
-(def xa-xao6-sort-str-list (xs)
+(def xa-xao6-sort-str-list ((xs xa-comp-str-list)) -> xa-comp-str-list
   (if (or (null xs) (null (cdr xs)))
     xs
     (xa-xao6-msort-str-runs (xa-xao6-runs-str xs nil nil))))
 
 ;; Merge two lists of `(fixnum-key . val)` pairs sorted ascending by `car`.
-(def xa-xao6-merge-fx (a b acc)
+(def (xa-xao6-merge-fx v) ((a (xa-comp-fx-alist v)) (b (xa-comp-fx-alist v)) (acc (xa-comp-fx-alist v))) -> (xa-comp-fx-alist v)
   (cond
     ((null a) (xa-rev-prepend acc b))
     ((null b) (xa-rev-prepend acc a))
@@ -3505,7 +3514,7 @@
     (t (xa-xao6-merge-fx (cdr a) b (cons (car a) acc)))))
 
 ;; Perform one pairwise merge pass over sorted fixnum-keyed runs.
-(def xa-xao6-merge-fx-pass (runs acc)
+(def (xa-xao6-merge-fx-pass v) ((runs (list (xa-comp-fx-alist v))) (acc (list (xa-comp-fx-alist v)))) -> (list (xa-comp-fx-alist v))
   (cond
     ((null runs) (reverse acc))
     ((null (cdr runs)) (reverse (cons (car runs) acc)))
@@ -3515,7 +3524,7 @@
        (cons (xa-xao6-merge-fx (car runs) (car (cdr runs)) nil) acc)))))
 
 ;; Split a fixnum-keyed pair list into ascending runs for natural merge sort.
-(def xa-xao6-runs-fx (xs cur-rev runs)
+(def (xa-xao6-runs-fx v) ((xs (xa-comp-fx-alist v)) (cur-rev (xa-comp-fx-alist v)) (runs (list (xa-comp-fx-alist v)))) -> (list (xa-comp-fx-alist v))
   (if (null xs)
     (reverse (if (null cur-rev) runs (cons (reverse cur-rev) runs)))
     (let ((x (car xs)))
@@ -3524,14 +3533,14 @@
         (xa-xao6-runs-fx (cdr xs) (list x) (cons (reverse cur-rev) runs))))))
 
 ;; Iteratively merge fixnum-keyed runs until one sorted list remains.
-(def xa-xao6-msort-fx-runs (runs)
+(def (xa-xao6-msort-fx-runs v) ((runs (list (xa-comp-fx-alist v)))) -> (xa-comp-fx-alist v)
   (cond
     ((null runs) nil)
     ((null (cdr runs)) (car runs))
     (t (xa-xao6-msort-fx-runs (xa-xao6-merge-fx-pass runs nil)))))
 
 ;; Sort relocation pairs ascending by byte offset via natural merge sort.
-(def xa-xao6-sort-by-car-fx (xs)
+(def (xa-xao6-sort-by-car-fx v) ((xs (xa-comp-fx-alist v))) -> (xa-comp-fx-alist v)
   (if (or (null xs) (null (cdr xs)))
     xs
     (xa-xao6-msort-fx-runs (xa-xao6-runs-fx xs nil nil))))
@@ -3716,7 +3725,7 @@
               (cons (bytes-u32 4294967295) a1)))))))))
 
 ;; Serialize sorted `(string-key -> u64-mask)` map entries into length-prefixed binary records.
-(def xa-xao6-pack-u64-map-loop (keys mp acc)
+(def xa-xao6-pack-u64-map-loop ((keys xa-comp-str-list) (mp xa-comp-u64-map) (acc xa-comp-str-list)) -> str
   (if (null keys)
     (if (null acc) "" (bytes-concat (reverse acc)))
     (let ((k (car keys)))
@@ -3725,7 +3734,7 @@
         (cons (bytes-u64 (get mp k)) (cons k (cons (bytes-u32 (len k)) acc)))))))
 
 ;; Sort and serialize a string-to-u64 metadata map for `XAO6` uniqueness/capability sections.
-(def xa-xao6-pack-u64-map (mp)
+(def xa-xao6-pack-u64-map ((mp xa-comp-u64-map)) -> str
   (let ((keys (map-keys mp)))
     (if (null keys) "" (xa-xao6-pack-u64-map-loop (xa-xao6-sort-str-list keys) mp nil))))
 
@@ -3745,7 +3754,7 @@
             (if (> umask 0) (put acc (string-downcase fname) umask) acc)))))))
 
 ;; Convert `(name . mask)` pairs into a lowercased map for `XAO6` serialization.
-(def xa-xao6-pairs-to-map (pairs mp)
+(def (xa-xao6-pairs-to-map v) ((pairs (xa-comp-str-alist v)) (mp (map str v))) -> (map str v)
   (if (null pairs)
     mp
     (let ((p (car pairs)))
@@ -4118,7 +4127,7 @@
           (xa-sb-put nm (list (cat "xfn:" nm) (cat "xclo:" nm) ar) acc))))))
 
 ;; Overlay local module function labels on top of the extern label map so local definitions shadow externs.
-(def xa-xao-a64-overlay-map (keys src dst)
+(def (xa-xao-a64-overlay-map tk tv) ((keys (list tk)) (src (map tk tv)) (dst (map tk tv))) -> (map tk tv)
   (if (null keys)
     dst
     (let* ((k (car keys))
@@ -4453,7 +4462,7 @@
       (cons (cat "M " (xa-xif-esc-line (xa-std-format-sexp (car metas))) "\n") acc))))
 
 ;; Prepend space-separated escaped trigger names onto an accumulator for building the XIF1 `T` line.
-(def xa-xif-join-names (ns acc)
+(def xa-xif-join-names ((ns xa-comp-str-list) (acc xa-comp-str-list)) -> xa-comp-str-list
   (if (null ns)
     acc
     (xa-xif-join-names (cdr ns) (cons (cat " " (xa-xao-esc (car ns))) acc))))
@@ -4654,25 +4663,25 @@
   (xa-xif-apply-sigs-loop items (xa-xif-pick-item-metas items nil) mod))
 
 ;; Check whether an ASCII byte is horizontal whitespace (space, tab, or CR) for manifest parsing.
-(def xa-uxd-ws-p (ch)
+(def xa-uxd-ws-p ((ch i64)) -> bool
   (or (equal ch 32) (equal ch 9) (equal ch 13)))
 
 ;; Advance an index past leading horizontal whitespace in a daemon manifest line.
-(def xa-uxd-skip-ws-l (s i end)
+(def xa-uxd-skip-ws-l ((s str) (i i64) (end i64)) -> i64
   (cond
     ((>= i end) i)
     ((xa-uxd-ws-p (char-code-at s i)) (xa-uxd-skip-ws-l s (+ i 1) end))
     (t i)))
 
 ;; Trim trailing horizontal whitespace from a daemon manifest line.
-(def xa-uxd-trim-ws-r (s l0 i)
+(def xa-uxd-trim-ws-r ((s str) (l0 i64) (i i64)) -> i64
   (cond
     ((<= i l0) i)
     ((xa-uxd-ws-p (char-code-at s (- i 1))) (xa-uxd-trim-ws-r s l0 (- i 1)))
     (t i)))
 
 ;; Join a base directory and relative file path for daemon manifest resolution.
-(def xa-uxd-join-path (dir rel)
+(def xa-uxd-join-path ((dir str) (rel str)) -> str
   (cond
     ((equal dir ".") rel)
     ((equal dir "/") (cat "/" rel))
@@ -4711,7 +4720,7 @@
       (xa-uxd-man-loop text 0 (len text) cwd nil))))
 
 ;; Replace CR/LF bytes with spaces so daemon protocol replies remain single-line framed.
-(def xa-uxd-one-line-loop (s i n acc)
+(def xa-uxd-one-line-loop ((s str) (i i64) (n i64) (acc xa-comp-str-list)) -> str
   (if (>= i n)
     (xa-join-rev acc)
     (let* ((c (char-code-at s i))
@@ -4719,7 +4728,7 @@
       (xa-uxd-one-line-loop s (+ i 1) n (cons p acc)))))
 
 ;; Sanitize an arbitrary message string into a single-line daemon response.
-(def xa-uxd-one-line (s)
+(def xa-uxd-one-line ((s str)) -> str
   (xa-uxd-one-line-loop s 0 (len s) nil))
 
 ;; Write a bounded-timeout reply to a client Unix socket fd and close it.
@@ -4728,11 +4737,11 @@
     (unix-close cfd)))
 
 ;; Verify a single capability token requested for daemon eval is empty or `none`.
-(def xa-uxd-eval-cap-safe-p (c)
+(def xa-uxd-eval-cap-safe-p ((c str)) -> bool
   (or (equal c "") (equal c "none")))
 
 ;; Verify every comma-separated capability token in a daemon eval request is safe (`none`).
-(def xa-uxd-eval-caps-list-ok-p (xs)
+(def xa-uxd-eval-caps-list-ok-p ((xs xa-comp-str-list)) -> bool
   (cond
     ((null xs) t)
     ((xa-uxd-eval-cap-safe-p (car xs)) (xa-uxd-eval-caps-list-ok-p (cdr xs)))
@@ -4858,9 +4867,9 @@
 (def xa-uxd-eval-worker () (!io !jit)
   (xa-uxd-run-eval (read-line)))
 
-;; Inspect a raw daemon `(eval ...)` wire line inside `xa-try` to check whether its optional 8th element requests `--no-typecheck`.
-(def xa-uxd-eval-no-tc-p (line) !try
-  (let ((pres (xa-try (lambda () (xa-std-parse-lisp line)))))
+;; Inspect a raw daemon `(eval ...)` wire line via pure `xa-std-parse-lisp-try` to check whether its optional 8th element requests `--no-typecheck`.
+(def xa-uxd-eval-no-tc-p ((line str)) -> bool
+  (let ((pres (xa-std-parse-lisp-try line)))
     (if (not (eq (at pres 0) 'ok))
       nil
       (let ((parsed (at pres 1)))
@@ -4869,7 +4878,7 @@
           nil)))))
 
 ;; Spawn a CPU/AS/time-bounded child compiler subprocess to execute a daemon `(eval ...)` request safely.
-(def xa-uxd-handle-eval (cfd line) (!exec !net !try)
+(def xa-uxd-handle-eval (cfd (line str)) (!exec !net)
   (let* ((cmd (if (xa-uxd-eval-no-tc-p line)
                 "exec /usr/bin/timeout --kill-after=1s 5s /usr/bin/prlimit --cpu=3:3 --as=536870912:536870912 --core=0:0 -- \"/proc/$PPID/exe\" --raw --no-typecheck --call xa-uxd-eval-worker"
                 "exec /usr/bin/timeout --kill-after=1s 5s /usr/bin/prlimit --cpu=3:3 --as=536870912:536870912 --core=0:0 -- \"/proc/$PPID/exe\" --raw --call xa-uxd-eval-worker"))
@@ -4879,9 +4888,9 @@
       (xa-uxd-reply-close cfd (cat (xa-uxd-one-line out) "\n"))
       (xa-uxd-reply-close cfd "ERR eval worker failed or exceeded a resource limit\n"))))
 
-;; Parse a `(compile-v2 ...)` wire line safely inside `xa-try` and hand it off to `xa-uxd-handle-compile`.
-(def xa-uxd-dispatch-compile (cfd line pfx fingerprint) (!try !fs !net !jit)
-  (let ((pres (xa-try (lambda () (xa-std-parse-lisp line)))))
+;; Parse a `(compile-v2 ...)` wire line safely via pure `xa-std-parse-lisp-try` and hand it off to `xa-uxd-handle-compile`.
+(def xa-uxd-dispatch-compile (cfd (line str) pfx fingerprint) (!try !fs !net !jit)
+  (let ((pres (xa-std-parse-lisp-try line)))
     (if (not (eq (at pres 0) 'ok))
       (xa-uxd-reply-close cfd "ERR parse error\n")
       (let ((parsed (at pres 1)))
@@ -4944,23 +4953,30 @@
 
 ;;; --- Live Compiler IR Exporter for Lean 4 Certified Validator ---
 
-;; Filter module function names to exclude embedded `xa-std-*` stdlib functions for Lean 4 IR export.
-(def xa-filter-user-funnames (names acc)
-  (if (null names)
+;; Tail-recursive generic list filter retaining elements satisfying `pred` in original order.
+(def (xa-comp-filter-list a) ((pred (xa-comp-pred a)) (xs (list a)) (acc (list a))) -> (list a)
+  (if (null xs)
     (reverse acc)
-    (let ((nm (car names)))
-      (if (and (>= (len nm) 7) (equal (sub nm 0 7) "xa-std-"))
-        (xa-filter-user-funnames (cdr names) acc)
-        (xa-filter-user-funnames (cdr names) (cons nm acc))))))
+    (let ((x (car xs)))
+      (if (funcall pred x)
+        (xa-comp-filter-list pred (cdr xs) (cons x acc))
+        (xa-comp-filter-list pred (cdr xs) acc)))))
+
+;; Predicate recognizing embedded `xa-std-*` stdlib function names.
+(def xa-comp-std-funname-p ((nm str)) -> bool
+  (and (>= (len nm) 7) (equal (sub nm 0 7) "xa-std-")))
+
+;; Predicate recognizing non-stdlib (user/compiler) function names.
+(def xa-comp-user-funname-p ((nm str)) -> bool
+  (not (xa-comp-std-funname-p nm)))
+
+;; Filter module function names to exclude embedded `xa-std-*` stdlib functions for Lean 4 IR export.
+(def xa-filter-user-funnames ((names xa-comp-str-list) (acc xa-comp-str-list)) -> xa-comp-str-list
+  (xa-comp-filter-list xa-comp-user-funname-p names acc))
 
 ;; Filter module function names to keep only embedded `xa-std-*` stdlib functions for Lean 4 IR export.
-(def xa-filter-std-funnames (names acc)
-  (if (null names)
-    (reverse acc)
-    (let ((nm (car names)))
-      (if (and (>= (len nm) 7) (equal (sub nm 0 7) "xa-std-"))
-        (xa-filter-std-funnames (cdr names) (cons nm acc))
-        (xa-filter-std-funnames (cdr names) acc)))))
+(def xa-filter-std-funnames ((names xa-comp-str-list) (acc xa-comp-str-list)) -> xa-comp-str-list
+  (xa-comp-filter-list xa-comp-std-funname-p names acc))
 
 ;; Format a non-negative integer as a Lean 4 `Nat` literal (defaulting invalid values to `999` to fail closed).
 (def xa-lean-nat (n)
@@ -7424,7 +7440,7 @@
       (xa-xao-index-mac-map (cdr tmacs) (xa-avl-put mnm mf acc)))))
 
 ;; Linear membership test checking whether `target` occurs in a list of lowercase symbol strings.
-(def xa-xao-sym-in-list-p (target xs)
+(def xa-xao-sym-in-list-p ((target str) (xs xa-comp-str-list)) -> bool
   (cond
     ((null xs) nil)
     ((equal (car xs) target) t)
