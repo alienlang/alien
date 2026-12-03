@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 205 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 213 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -172,19 +172,19 @@ func xaAirRtDelSymLoop(xs any, nm any, acc any) any {
 	}
 }
 
-// Allocates a fresh 4-slot hot / 12-slot cold SSA lowering state for one Alien-S v2 routine.
+// Allocates a fresh 7-slot hot / 9-slot cold SSA lowering state for one Alien-S v2 routine.
 func xaAirRtMkSt(target any, fnSigs any, fnRets any) any {
-	return []any{0, nil, nil, []any{nil, 0, map[any]any{}, 0, map[any]any{}, map[any]any{}, map[any]any{}, nil, target, fnSigs, fnRets, nil}}
+	return []any{0, nil, nil, []any{0, map[any]any{}, map[any]any{}, map[any]any{}, nil, target, fnSigs, fnRets, nil}, 0, map[any]any{}, nil}
 }
 
 // Reports whether the lowerer currently has an open basic block accepting instructions.
 func xaAirRtStOpenP(st any) any {
-	return (!(alVecRef(alVecRef(st, 3), 0) == nil))
+	return (!(alVecRef(st, 6) == nil))
 }
 
 // Returns the label name of the currently open basic block, or nil when closed.
 func xaAirRtStBname(st any) any {
-	b := alVecRef(alVecRef(st, 3), 0)
+	b := alVecRef(st, 6)
 	if (b == nil) {
 		return nil
 	} else {
@@ -194,7 +194,7 @@ func xaAirRtStBname(st any) any {
 
 // Returns the SSA block-parameter list of the currently open basic block, or nil when closed.
 func xaAirRtStBparams(st any) any {
-	b := alVecRef(alVecRef(st, 3), 0)
+	b := alVecRef(st, 6)
 	if (b == nil) {
 		return nil
 	} else {
@@ -204,7 +204,7 @@ func xaAirRtStBparams(st any) any {
 
 // Returns the attribute list (e.g. loop-header) of the currently open basic block.
 func xaAirRtStBattrs(st any) any {
-	b := alVecRef(alVecRef(st, 3), 0)
+	b := alVecRef(st, 6)
 	if (b == nil) {
 		return nil
 	} else {
@@ -227,106 +227,101 @@ func xaAirRtStVid(st any) any {
 	return alVecRef(st, 0)
 }
 
-// Returns the next basic-block-ID counter from the cold state.
+// Returns the next basic-block-ID counter from the hot state.
 func xaAirRtStBid(st any) any {
-	return alVecRef(alVecRef(st, 3), 1)
+	return alVecRef(st, 4)
 }
 
 // Returns the map of already-allocated SSA value and block names to prevent collisions.
 func xaAirRtStUsed(st any) any {
-	return alVecRef(alVecRef(st, 3), 2)
+	return alVecRef(st, 5)
 }
 
 // Returns the next lexical variable slot-ID counter from the cold state.
 func xaAirRtStSid(st any) any {
-	return alVecRef(alVecRef(st, 3), 3)
+	return alVecRef(alVecRef(st, 3), 0)
 }
 
 // Returns the lexical variable-name to slot-ID map active at the current program point.
 func xaAirRtStEnv(st any) any {
-	return alVecRef(alVecRef(st, 3), 4)
+	return alVecRef(alVecRef(st, 3), 1)
 }
 
 // Returns the slot-ID to AIR type map for all lexical variables in the current routine.
 func xaAirRtStStys(st any) any {
-	return alVecRef(alVecRef(st, 3), 5)
+	return alVecRef(alVecRef(st, 3), 2)
 }
 
 // Returns the current SSA operand map (slot-ID -> AIR operand) tracking mutable variable versions.
 func xaAirRtStSvals(st any) any {
-	return alVecRef(alVecRef(st, 3), 6)
+	return alVecRef(alVecRef(st, 3), 3)
 }
 
 // Returns the stack of enclosing while-loop descriptors used to lower break and continue.
 func xaAirRtStLoops(st any) any {
-	return alVecRef(alVecRef(st, 3), 7)
+	return alVecRef(alVecRef(st, 3), 4)
 }
 
 // Returns the compilation target string ("x86-64", "aarch64", or "portable") for impl selection.
 func xaAirRtStTarget(st any) any {
-	return alVecRef(alVecRef(st, 3), 8)
+	return alVecRef(alVecRef(st, 3), 5)
 }
 
 // Returns the module-wide routine-name to return-type-list map for call lowering.
 func xaAirRtStSigs(st any) any {
-	return alVecRef(alVecRef(st, 3), 9)
+	return alVecRef(alVecRef(st, 3), 6)
 }
 
 // Returns the declared return-type list of the routine currently being lowered.
 func xaAirRtStRets(st any) any {
-	return alVecRef(alVecRef(st, 3), 10)
+	return alVecRef(alVecRef(st, 3), 7)
 }
 
 // Returns the ordered list of in-scope lexical slot IDs eligible for join-point block parameters.
 func xaAirRtStAsids(st any) any {
-	return alVecRef(alVecRef(st, 3), 11)
+	return alVecRef(alVecRef(st, 3), 8)
 }
 
-// Functionally replaces the 12-slot cold state vector while keeping hot counters and block lists.
+// Functionally replaces the 9-slot cold state vector while keeping all hot slots.
 func xaAirRtStWithCold(st any, ncold any) any {
-	return []any{alVecRef(st, 0), alVecRef(st, 1), alVecRef(st, 2), ncold}
+	return []any{alVecRef(st, 0), alVecRef(st, 1), alVecRef(st, 2), ncold, alVecRef(st, 4), alVecRef(st, 5), alVecRef(st, 6)}
 }
 
 // Updates the open basic block descriptor, current instruction list, and closed block list.
 func xaAirRtStSetBlk(st any, cbid any, bname any, bparams any, battrs any, instsRev any, fblksRev any) any {
-	c := alVecRef(st, 3)
-	cblk := func() any { if (cbid == nil) { return nil }; return []any{bname, bparams, battrs} }()
-	nc := []any{cblk, alVecRef(c, 1), alVecRef(c, 2), alVecRef(c, 3), alVecRef(c, 4), alVecRef(c, 5), alVecRef(c, 6), alVecRef(c, 7), alVecRef(c, 8), alVecRef(c, 9), alVecRef(c, 10), alVecRef(c, 11)}
-	return []any{alVecRef(st, 0), instsRev, fblksRev, nc}
+	return []any{alVecRef(st, 0), instsRev, fblksRev, alVecRef(st, 3), alVecRef(st, 4), alVecRef(st, 5), func() any { if (cbid == nil) { return nil }; return []any{bname, bparams, battrs} }()}
 }
 
 // Updates the SSA value/block ID counters and reserved-name set after allocating a fresh name.
 func xaAirRtStSetIds(st any, vid any, bid any, used any) any {
-	c := alVecRef(st, 3)
-	nc := []any{alVecRef(c, 0), bid, used, alVecRef(c, 3), alVecRef(c, 4), alVecRef(c, 5), alVecRef(c, 6), alVecRef(c, 7), alVecRef(c, 8), alVecRef(c, 9), alVecRef(c, 10), alVecRef(c, 11)}
-	return []any{vid, alVecRef(st, 1), alVecRef(st, 2), nc}
+	return []any{vid, alVecRef(st, 1), alVecRef(st, 2), alVecRef(st, 3), bid, used, alVecRef(st, 6)}
 }
 
 // Replaces lexical environment, slot-type/value maps, and active slot-ID list on scope changes.
 func xaAirRtStSetVars(st any, sidCnt any, env any, stys any, svals any, asids any) any {
 	c := alVecRef(st, 3)
-	return xaAirRtStWithCold(st, []any{alVecRef(c, 0), alVecRef(c, 1), alVecRef(c, 2), sidCnt, env, stys, svals, alVecRef(c, 7), alVecRef(c, 8), alVecRef(c, 9), alVecRef(c, 10), asids})
+	return xaAirRtStWithCold(st, []any{sidCnt, env, stys, svals, alVecRef(c, 4), alVecRef(c, 5), alVecRef(c, 6), alVecRef(c, 7), asids})
 }
 
 // Replaces only the current slot-ID to SSA-operand map (used on set! and CFG joins).
 func xaAirRtStSetSvals(st any, svals any) any {
 	c := alVecRef(st, 3)
-	return xaAirRtStWithCold(st, []any{alVecRef(c, 0), alVecRef(c, 1), alVecRef(c, 2), alVecRef(c, 3), alVecRef(c, 4), alVecRef(c, 5), svals, alVecRef(c, 7), alVecRef(c, 8), alVecRef(c, 9), alVecRef(c, 10), alVecRef(c, 11)})
+	return xaAirRtStWithCold(st, []any{alVecRef(c, 0), alVecRef(c, 1), alVecRef(c, 2), svals, alVecRef(c, 4), alVecRef(c, 5), alVecRef(c, 6), alVecRef(c, 7), alVecRef(c, 8)})
 }
 
 // Replaces the active while-loop stack when entering or leaving a loop body.
 func xaAirRtStSetLoops(st any, loops any) any {
 	c := alVecRef(st, 3)
-	return xaAirRtStWithCold(st, []any{alVecRef(c, 0), alVecRef(c, 1), alVecRef(c, 2), alVecRef(c, 3), alVecRef(c, 4), alVecRef(c, 5), alVecRef(c, 6), loops, alVecRef(c, 8), alVecRef(c, 9), alVecRef(c, 10), alVecRef(c, 11)})
+	return xaAirRtStWithCold(st, []any{alVecRef(c, 0), alVecRef(c, 1), alVecRef(c, 2), alVecRef(c, 3), loops, alVecRef(c, 5), alVecRef(c, 6), alVecRef(c, 7), alVecRef(c, 8)})
 }
 
 // Probes prefixed numeric candidates until finding an unused SSA value or block name.
 func xaAirRtFreshNameLoop(pfx any, id any, used any) any {
 	cand := alCat(pfx, numberToString(id))
-	if (xaSbGet(cand, used) == nil) {
-		return []any{cand, alWrap((id + 1)), xaSbPut(cand, true, used)}
-	} else {
+	if alTruthy(xaSbHasP(cand, used)) {
 		return xaAirRtFreshNameLoop(pfx, alWrap((id + 1)), used)
+	} else {
+		return []any{cand, alWrap((id + 1)), xaSbPut(cand, true, used)}
 	}
 }
 
@@ -352,7 +347,7 @@ func xaAirRtPushInst(ins any, st any) any {
 	if (!alTruthy(xaAirRtStOpenP(st))) {
 		return st
 	} else {
-		return []any{alVecRef(st, 0), alCons(ins, alVecRef(st, 1)), alVecRef(st, 2), alVecRef(st, 3)}
+		return []any{alVecRef(st, 0), alCons(ins, alVecRef(st, 1)), alVecRef(st, 2), alVecRef(st, 3), alVecRef(st, 4), alVecRef(st, 5), alVecRef(st, 6)}
 	}
 }
 
@@ -366,12 +361,14 @@ func xaAirRtCloseBlk(term any, st any) any {
 	}
 }
 
-// Emits a single-result AIR instruction with attributes, returning ((var . ty) . next-state).
+// Emits a single-result AIR instruction with attributes, returning ((var . ty) . next-state); the fresh
+// name and the instruction push share one hot-state rebuild (the push is dropped in unreachable code).
 func xaAirRtEmit1Attrs(pfx any, ty any, op any, args any, attrs any, st any) any {
-	vr := xaAirRtFreshVal(pfx, st)
-	vn := alHead(vr)
+	r := xaAirRtFreshNameLoop(pfx, alVecRef(st, 0), alVecRef(st, 5))
+	vn := alHead(r)
 	ins := xaAirMkInst([]any{[]any{vn, ty}}, op, args, nil, nil, attrs)
-	return alCons(alCons([]any{alSym("var"), vn}, ty), xaAirRtPushInst(ins, alTail(vr)))
+	insts := func() any { if (alVecRef(st, 6) == nil) { return alVecRef(st, 1) }; return alCons(ins, alVecRef(st, 1)) }()
+	return alCons(alCons([]any{alSym("var"), vn}, ty), []any{nth(1, r), insts, alVecRef(st, 2), alVecRef(st, 3), alVecRef(st, 4), nth(2, r), alVecRef(st, 6)})
 }
 
 // Emits a single-result AIR instruction without extra attributes, returning ((var . ty) . next-state).
@@ -2790,9 +2787,10 @@ func xaAirRtBcloTable() any {
 	return m1
 }
 
-// Records a referenced builtin closure label once if present in the builtin-closure table.
+// Records a referenced builtin closure label once if present in the builtin-closure table. Every table key
+// starts with "rt_clo_", so a non-allocating prefix test rejects all other strings before any hashing.
 func xaAirRtAddBclo(lbl any, tbl any, seen any, acc any) any {
-	if (stringp(lbl) && (!(xaSbGet(lbl, tbl) == nil)) && (xaSbGet(lbl, seen) == nil)) {
+	if (stringp(lbl) && alTruthy(stringEqAt(lbl, 0, "rt_clo_")) && alTruthy(xaSbHasP(lbl, tbl)) && (!(alTruthy(xaSbHasP(lbl, seen))))) {
 		return alCons(xaSbPut(lbl, true, seen), alCons(lbl, acc))
 	} else {
 		return alCons(seen, acc)
@@ -3265,8 +3263,9 @@ func xaAirRtRawFilterForms(forms any, visited any, acc any) any {
 	}
 }
 
-// Pre-shakes raw merged runtime routines before lowering to skip dead routines, returning (rt-mod . full-lbl-map).
-func xaAirRtShakenModFromRefsOpts(target any, uRefs any, extraRoots any, fixEffP any) any {
+// Pre-shakes raw merged runtime routines WITHOUT lowering them, returning (data kept-rforms sigs full-lbl-map)
+// so callers can lower the kept routines lazily (e.g. inside parallel codegen workers).
+func xaAirRtShakenRawFromRefs(target any, uRefs any, extraRoots any) any {
 	forms := xaAirRtFullMergedForms()
 	maps := xaAirRtRawBuildMapsAndLbls(forms, map[any]any{}, map[any]any{}, xaAirRtDefaultSigs(), nil, map[any]any{})
 	bodyM := nth(0, maps)
@@ -3279,9 +3278,83 @@ func xaAirRtShakenModFromRefsOpts(target any, uRefs any, extraRoots any, fixEffP
 	bcloTbl := xaAirRtBcloTable()
 	visited := xaAirRtRawWorklist(wl0, map[any]any{}, aliasM, bodyM, target, bcloTbl)
 	keptForms := xaAirRtRawFilterForms(forms, visited, nil)
-	df := xaAirRtLowerModItems(keptForms, target, sigs, nil, nil)
-	fns := func() any { if alTruthy(fixEffP) { return xaAirLFixEffectsOpts(alTail(df), true) }; return alTail(df) }()
-	return alCons(xaAirMkMod("xa_rt_full", alHead(df), fns, []any{"privileged"}), lblMap)
+	dr := xaAirRtSplitModItems(keptForms, nil, nil)
+	return []any{alHead(dr), alTail(dr), sigs, lblMap}
+}
+
+// Pre-shakes raw merged runtime routines before lowering to skip dead routines, returning (rt-mod . full-lbl-map).
+func xaAirRtShakenModFromRefsOpts(target any, uRefs any, extraRoots any, fixEffP any) any {
+	raw := xaAirRtShakenRawFromRefs(target, uRefs, extraRoots)
+	fns0 := xaAirRtLowerRoutines(nth(1, raw), target, nth(2, raw))
+	fns := func() any { if alTruthy(fixEffP) { return xaAirLFixEffectsOpts(fns0, true) }; return fns0 }()
+	return alCons(xaAirMkMod("xa_rt_full", nth(0, raw), fns, []any{"privileged"}), nth(3, raw))
+}
+
+// Splits the complete merged runtime WITHOUT lowering its routines, returning (data rforms sigs full-lbl-map);
+// lowering each rform with `xa-air-rt-lower-routine-sigs` reproduces `xa-air-rt-full-mod-and-lbl-map` exactly.
+func xaAirRtFullRawAndLblMap() any {
+	forms := xaAirRtFullMergedForms()
+	sigs := xaAirRtScanModSigs(forms, xaAirRtDefaultSigs())
+	dr := xaAirRtSplitModItems(forms, nil, nil)
+	return []any{alHead(dr), alTail(dr), sigs, xaAirRtAddTrampLbls(xaAirRtHdrLblLoop(forms, map[any]any{}))}
+}
+
+// Builds a name -> t membership map over raw (routine ...) forms (stands in for lowered-function lookups).
+func xaAirRtRformNamesMap(rforms any, m any) any {
+	if (rforms == nil) {
+		return m
+	} else {
+		nm := xaAirRtRoutineName(alHead(rforms))
+		return xaAirRtRformNamesMap(alTail(rforms), func() any { if stringp(nm) { return xaSbPut(nm, true, m) }; return m }())
+	}
+}
+
+// Returns one lowered function's distinct builtin-closure labels in first-occurrence order (per-function slice
+// of `xa-air-rt-collect-fns-bclos`, so parallel workers can scan their own functions).
+func xaAirRtFnBcloList(fn any, tbl any) any {
+	blks := xaAirFnBlocks(fn)
+	return reverse(alTail(xaAirRtCollectBlksBclos(blks, 0, xaAirVNblks(blks), tbl, map[any]any{}, nil)))
+}
+
+// Per-function builtin-closure label lists for a lowered function list (module order).
+func xaAirRtFnsBcloLists(fns any, tbl any, acc any) any {
+	if (fns == nil) {
+		return reverse(acc)
+	} else {
+		return xaAirRtFnsBcloLists(alTail(fns), tbl, alCons(xaAirRtFnBcloList(alHead(fns), tbl), acc))
+	}
+}
+
+// Appends the not-yet-seen labels of one ordered label list onto a (seen . acc-rev) accumulator pair.
+func xaAirRtMergeBcloList(xs any, seen any, acc any) any {
+	if (xs == nil) {
+		return alCons(seen, acc)
+	} else if alTruthy(xaSbHasP(alHead(xs), seen)) {
+		return xaAirRtMergeBcloList(alTail(xs), seen, acc)
+	} else {
+		return xaAirRtMergeBcloList(alTail(xs), xaSbPut(alHead(xs), true, seen), alCons(alHead(xs), acc))
+	}
+}
+
+// Folds per-function builtin-closure lists (in module function order) into a global (seen . acc-rev) pair,
+// matching a sequential `xa-air-rt-collect-fns-bclos` scan of the same functions.
+func xaAirRtMergeFnBcloLists(lists any, seen any, acc any) any {
+	if (lists == nil) {
+		return alCons(seen, acc)
+	} else {
+		m := xaAirRtMergeBcloList(alHead(lists), seen, acc)
+		return xaAirRtMergeFnBcloLists(alTail(lists), alHead(m), alTail(m))
+	}
+}
+
+// Same result as `xa-air-rt-collect-bclo-refs` for a runtime module whose functions were scanned per function
+// (`fn-lists`, module order) instead of materialized: then data, `cmod` data and `cmod` quotes are scanned.
+func xaAirRtBcloRefsFromFnLists(fnLists any, data any, cmod any, tbl any) any {
+	r0 := xaAirRtMergeFnBcloLists(fnLists, map[any]any{}, nil)
+	r1 := xaAirRtScanSexpBclos(data, tbl, alHead(r0), alTail(r0))
+	r2 := func() any { if (cmod == nil) { return r1 }; return xaAirRtScanSexpBclos(xaCmodXcmdata(cmod), tbl, alHead(r1), alTail(r1)) }()
+	r3 := func() any { if (cmod == nil) { return r2 }; return xaAirRtScanSexpBclos(xaCmodXcmquos(cmod), tbl, alHead(r2), alTail(r2)) }()
+	return reverse(alTail(r3))
 }
 
 func xaAirRtShakenModAndLblMapOpts(target any, userLmod any, extraRoots any, fixEffP any) any {

@@ -52,125 +52,115 @@
     (t (xa-air-rt-del-sym-loop (cdr xs) nm (cons (car xs) acc)))))
 
 ;;; ============================================================================
-;;; 1. State Vector (4-slot hot + 12-slot cold) & Low-Level SSA Block/Value Builders
+;;; 1. State Vector (7-slot hot + 9-slot cold) & Low-Level SSA Block/Value Builders
 ;;; ============================================================================
 
-;; Hot state vector (4 slots):
+;; Hot state vector (7 slots; rebuilt per emitted instruction, fresh name, and block open/close):
 ;;  0: next-vid      (int)
 ;;  1: cur-insts-rev (reversed list of air-inst)
 ;;  2: fblks-rev     (reversed list of raw blocks (bname bparams insts term battrs))
-;;  3: cold          (12-slot cold vector)
+;;  3: cold          (9-slot cold vector)
+;;  4: next-bid      (int)
+;;  5: used-names    (map string -> t)
+;;  6: cur-blk       (nil if closed, or (vec bname bparams battrs) if open)
 ;;
-;; Cold vector (12 slots):
-;;  0: cur-blk       (nil if closed, or (vec bname bparams battrs) if open)
-;;  1: next-bid      (int)
-;;  2: used-names    (map string -> t)
-;;  3: sid-cnt       (int)
-;;  4: env           (map varname -> sid)
-;;  5: slot-types    (map sid -> ty)
-;;  6: slot-vals     (map sid -> air-operand)
-;;  7: loops         (list of (hdr-bname after-bname mut-sids after-param-ops))
-;;  8: target        (string: "x86-64", "aarch64", "portable")
-;;  9: fn-sigs       (map fnname -> rets-list)
-;; 10: fn-rets       (list of ret types for current fn)
-;; 11: active-sids   (ordered list of active in-scope sids)
+;; Cold vector (9 slots; rebuilt only on scope, mutation, and loop changes):
+;;  0: sid-cnt       (int)
+;;  1: env           (map varname -> sid)
+;;  2: slot-types    (map sid -> ty)
+;;  3: slot-vals     (map sid -> air-operand)
+;;  4: loops         (list of (hdr-bname after-bname mut-sids after-param-ops))
+;;  5: target        (string: "x86-64", "aarch64", "portable")
+;;  6: fn-sigs       (map fnname -> rets-list)
+;;  7: fn-rets       (list of ret types for current fn)
+;;  8: active-sids   (ordered list of active in-scope sids)
 
-;; Allocates a fresh 4-slot hot / 12-slot cold SSA lowering state for one Alien-S v2 routine.
+;; Allocates a fresh 7-slot hot / 9-slot cold SSA lowering state for one Alien-S v2 routine.
 (def xa-air-rt-mk-st (target fn-sigs fn-rets)
   (vec 0 nil nil
-    (vec nil 0 (map) 0 (map) (map) (map) nil target fn-sigs fn-rets nil)))
+    (vec 0 (map) (map) (map) nil target fn-sigs fn-rets nil)
+    0 (map) nil))
 
 ;; Reports whether the lowerer currently has an open basic block accepting instructions.
-(def xa-air-rt-st-open-p (st) (not (null (vec-ref (vec-ref st 3) 0))))
+(def xa-air-rt-st-open-p (st) (not (null (vec-ref st 6))))
 ;; Returns the label name of the currently open basic block, or nil when closed.
 (def xa-air-rt-st-bname (st)
-  (let ((b (vec-ref (vec-ref st 3) 0))) (if (null b) nil (vec-ref b 0))))
+  (let ((b (vec-ref st 6))) (if (null b) nil (vec-ref b 0))))
 ;; Returns the SSA block-parameter list of the currently open basic block, or nil when closed.
 (def xa-air-rt-st-bparams (st)
-  (let ((b (vec-ref (vec-ref st 3) 0))) (if (null b) nil (vec-ref b 1))))
+  (let ((b (vec-ref st 6))) (if (null b) nil (vec-ref b 1))))
 ;; Returns the attribute list (e.g. loop-header) of the currently open basic block.
 (def xa-air-rt-st-battrs (st)
-  (let ((b (vec-ref (vec-ref st 3) 0))) (if (null b) nil (vec-ref b 2))))
+  (let ((b (vec-ref st 6))) (if (null b) nil (vec-ref b 2))))
 ;; Returns the reversed instruction accumulator for the currently open basic block.
 (def xa-air-rt-st-insts (st) (vec-ref st 1))
 ;; Returns the reversed list of already-closed raw basic blocks for the current routine.
 (def xa-air-rt-st-fblks (st) (vec-ref st 2))
 ;; Returns the next monotonically increasing SSA value-ID counter from the hot state.
 (def xa-air-rt-st-vid (st) (vec-ref st 0))
-;; Returns the next basic-block-ID counter from the cold state.
-(def xa-air-rt-st-bid (st) (vec-ref (vec-ref st 3) 1))
+;; Returns the next basic-block-ID counter from the hot state.
+(def xa-air-rt-st-bid (st) (vec-ref st 4))
 ;; Returns the map of already-allocated SSA value and block names to prevent collisions.
-(def xa-air-rt-st-used (st) (vec-ref (vec-ref st 3) 2))
+(def xa-air-rt-st-used (st) (vec-ref st 5))
 ;; Returns the next lexical variable slot-ID counter from the cold state.
-(def xa-air-rt-st-sid (st) (vec-ref (vec-ref st 3) 3))
+(def xa-air-rt-st-sid (st) (vec-ref (vec-ref st 3) 0))
 ;; Returns the lexical variable-name to slot-ID map active at the current program point.
-(def xa-air-rt-st-env (st) (vec-ref (vec-ref st 3) 4))
+(def xa-air-rt-st-env (st) (vec-ref (vec-ref st 3) 1))
 ;; Returns the slot-ID to AIR type map for all lexical variables in the current routine.
-(def xa-air-rt-st-stys (st) (vec-ref (vec-ref st 3) 5))
+(def xa-air-rt-st-stys (st) (vec-ref (vec-ref st 3) 2))
 ;; Returns the current SSA operand map (slot-ID -> AIR operand) tracking mutable variable versions.
-(def xa-air-rt-st-svals (st) (vec-ref (vec-ref st 3) 6))
+(def xa-air-rt-st-svals (st) (vec-ref (vec-ref st 3) 3))
 ;; Returns the stack of enclosing while-loop descriptors used to lower break and continue.
-(def xa-air-rt-st-loops (st) (vec-ref (vec-ref st 3) 7))
+(def xa-air-rt-st-loops (st) (vec-ref (vec-ref st 3) 4))
 ;; Returns the compilation target string ("x86-64", "aarch64", or "portable") for impl selection.
-(def xa-air-rt-st-target (st) (vec-ref (vec-ref st 3) 8))
+(def xa-air-rt-st-target (st) (vec-ref (vec-ref st 3) 5))
 ;; Returns the module-wide routine-name to return-type-list map for call lowering.
-(def xa-air-rt-st-sigs (st) (vec-ref (vec-ref st 3) 9))
+(def xa-air-rt-st-sigs (st) (vec-ref (vec-ref st 3) 6))
 ;; Returns the declared return-type list of the routine currently being lowered.
-(def xa-air-rt-st-rets (st) (vec-ref (vec-ref st 3) 10))
+(def xa-air-rt-st-rets (st) (vec-ref (vec-ref st 3) 7))
 ;; Returns the ordered list of in-scope lexical slot IDs eligible for join-point block parameters.
-(def xa-air-rt-st-asids (st) (vec-ref (vec-ref st 3) 11))
+(def xa-air-rt-st-asids (st) (vec-ref (vec-ref st 3) 8))
 
-;; Functionally replaces the 12-slot cold state vector while keeping hot counters and block lists.
+;; Functionally replaces the 9-slot cold state vector while keeping all hot slots.
 (def xa-air-rt-st-with-cold (st ncold)
-  (vec (vec-ref st 0) (vec-ref st 1) (vec-ref st 2) ncold))
+  (vec (vec-ref st 0) (vec-ref st 1) (vec-ref st 2) ncold (vec-ref st 4) (vec-ref st 5) (vec-ref st 6)))
 
 ;; Updates the open basic block descriptor, current instruction list, and closed block list.
 (def xa-air-rt-st-set-blk (st cbid bname bparams battrs insts-rev fblks-rev)
-  (let* ((c (vec-ref st 3))
-         (cblk (if (null cbid) nil (vec bname bparams battrs)))
-         (nc (vec cblk (vec-ref c 1) (vec-ref c 2) (vec-ref c 3)
-               (vec-ref c 4) (vec-ref c 5) (vec-ref c 6) (vec-ref c 7)
-               (vec-ref c 8) (vec-ref c 9) (vec-ref c 10) (vec-ref c 11))))
-    (vec (vec-ref st 0) insts-rev fblks-rev nc)))
+  (vec (vec-ref st 0) insts-rev fblks-rev (vec-ref st 3) (vec-ref st 4) (vec-ref st 5)
+    (if (null cbid) nil (vec bname bparams battrs))))
 
 ;; Updates the SSA value/block ID counters and reserved-name set after allocating a fresh name.
 (def xa-air-rt-st-set-ids (st vid bid used)
-  (let* ((c (vec-ref st 3))
-         (nc (vec (vec-ref c 0) bid used (vec-ref c 3)
-               (vec-ref c 4) (vec-ref c 5) (vec-ref c 6) (vec-ref c 7)
-               (vec-ref c 8) (vec-ref c 9) (vec-ref c 10) (vec-ref c 11))))
-    (vec vid (vec-ref st 1) (vec-ref st 2) nc)))
+  (vec vid (vec-ref st 1) (vec-ref st 2) (vec-ref st 3) bid used (vec-ref st 6)))
 
 ;; Replaces lexical environment, slot-type/value maps, and active slot-ID list on scope changes.
 (def xa-air-rt-st-set-vars (st sid-cnt env stys svals asids)
   (let ((c (vec-ref st 3)))
     (xa-air-rt-st-with-cold st
-      (vec (vec-ref c 0) (vec-ref c 1) (vec-ref c 2) sid-cnt
-        env stys svals (vec-ref c 7)
-        (vec-ref c 8) (vec-ref c 9) (vec-ref c 10) asids))))
+      (vec sid-cnt env stys svals (vec-ref c 4)
+        (vec-ref c 5) (vec-ref c 6) (vec-ref c 7) asids))))
 
 ;; Replaces only the current slot-ID to SSA-operand map (used on set! and CFG joins).
 (def xa-air-rt-st-set-svals (st svals)
   (let ((c (vec-ref st 3)))
     (xa-air-rt-st-with-cold st
-      (vec (vec-ref c 0) (vec-ref c 1) (vec-ref c 2) (vec-ref c 3)
-        (vec-ref c 4) (vec-ref c 5) svals (vec-ref c 7)
-        (vec-ref c 8) (vec-ref c 9) (vec-ref c 10) (vec-ref c 11)))))
+      (vec (vec-ref c 0) (vec-ref c 1) (vec-ref c 2) svals (vec-ref c 4)
+        (vec-ref c 5) (vec-ref c 6) (vec-ref c 7) (vec-ref c 8)))))
 
 ;; Replaces the active while-loop stack when entering or leaving a loop body.
 (def xa-air-rt-st-set-loops (st loops)
   (let ((c (vec-ref st 3)))
     (xa-air-rt-st-with-cold st
-      (vec (vec-ref c 0) (vec-ref c 1) (vec-ref c 2) (vec-ref c 3)
-        (vec-ref c 4) (vec-ref c 5) (vec-ref c 6) loops
-        (vec-ref c 8) (vec-ref c 9) (vec-ref c 10) (vec-ref c 11)))))
+      (vec (vec-ref c 0) (vec-ref c 1) (vec-ref c 2) (vec-ref c 3) loops
+        (vec-ref c 5) (vec-ref c 6) (vec-ref c 7) (vec-ref c 8)))))
 
 ;; Probes prefixed numeric candidates until finding an unused SSA value or block name.
 (def xa-air-rt-fresh-name-loop (pfx id used)
   (let ((cand (cat pfx (number-to-string id))))
-    (if (null (xa-sb-get cand used))
-      (list cand (fx+ id 1) (xa-sb-put cand t used))
-      (xa-air-rt-fresh-name-loop pfx (fx+ id 1) used))))
+    (if (xa-sb-has-p cand used)
+      (xa-air-rt-fresh-name-loop pfx (fx+ id 1) used)
+      (list cand (fx+ id 1) (xa-sb-put cand t used)))))
 
 ;; Allocates a collision-free SSA value name with the given prefix and advances the value counter.
 (def xa-air-rt-fresh-val (pfx st)
@@ -190,7 +180,8 @@
 (def xa-air-rt-push-inst (ins st)
   (if (not (xa-air-rt-st-open-p st))
     st
-    (vec (vec-ref st 0) (cons ins (vec-ref st 1)) (vec-ref st 2) (vec-ref st 3))))
+    (vec (vec-ref st 0) (cons ins (vec-ref st 1)) (vec-ref st 2) (vec-ref st 3)
+      (vec-ref st 4) (vec-ref st 5) (vec-ref st 6))))
 
 ;; Finalizes the open basic block with its terminator and pushes it onto the closed-blocks list.
 (def xa-air-rt-close-blk (term st)
@@ -203,12 +194,15 @@
                     (xa-air-rt-st-battrs st))))
       (xa-air-rt-st-set-blk st nil nil nil nil nil (cons fb (xa-air-rt-st-fblks st))))))
 
-;; Emits a single-result AIR instruction with attributes, returning ((var . ty) . next-state).
+;; Emits a single-result AIR instruction with attributes, returning ((var . ty) . next-state); the fresh
+;; name and the instruction push share one hot-state rebuild (the push is dropped in unreachable code).
 (def xa-air-rt-emit1-attrs (pfx ty op args attrs st)
-  (let* ((vr (xa-air-rt-fresh-val pfx st))
-         (vn (car vr))
-         (ins (xa-air-mk-inst (list (list vn ty)) op args nil nil attrs)))
-    (cons (cons (list 'var vn) ty) (xa-air-rt-push-inst ins (cdr vr)))))
+  (let* ((r (xa-air-rt-fresh-name-loop pfx (vec-ref st 0) (vec-ref st 5)))
+         (vn (car r))
+         (ins (xa-air-mk-inst (list (list vn ty)) op args nil nil attrs))
+         (insts (if (null (vec-ref st 6)) (vec-ref st 1) (cons ins (vec-ref st 1)))))
+    (cons (cons (list 'var vn) ty)
+          (vec (nth 1 r) insts (vec-ref st 2) (vec-ref st 3) (vec-ref st 4) (nth 2 r) (vec-ref st 6)))))
 
 ;; Emits a single-result AIR instruction without extra attributes, returning ((var . ty) . next-state).
 (def xa-air-rt-emit1 (pfx ty op args st)
@@ -4338,9 +4332,10 @@
                m0)))
     m1))
 
-;; Records a referenced builtin closure label once if present in the builtin-closure table.
+;; Records a referenced builtin closure label once if present in the builtin-closure table. Every table key
+;; starts with "rt_clo_", so a non-allocating prefix test rejects all other strings before any hashing.
 (def xa-air-rt-add-bclo (lbl tbl seen acc)
-  (if (and (stringp lbl) (not (null (xa-sb-get lbl tbl))) (null (xa-sb-get lbl seen)))
+  (if (and (stringp lbl) (string-eq-at lbl 0 "rt_clo_") (xa-sb-has-p lbl tbl) (not (xa-sb-has-p lbl seen)))
     (cons (xa-sb-put lbl t seen) (cons lbl acc))
     (cons seen acc)))
 
@@ -4739,8 +4734,9 @@
             (if (null (xa-sb-get nm visited)) acc (cons f acc))))
         (xa-air-rt-raw-filter-forms (cdr forms) visited (cons f acc))))))
 
-;; Pre-shakes raw merged runtime routines before lowering to skip dead routines, returning (rt-mod . full-lbl-map).
-(def xa-air-rt-shaken-mod-from-refs-opts (target u-refs extra-roots fix-eff-p)
+;; Pre-shakes raw merged runtime routines WITHOUT lowering them, returning (data kept-rforms sigs full-lbl-map)
+;; so callers can lower the kept routines lazily (e.g. inside parallel codegen workers).
+(def xa-air-rt-shaken-raw-from-refs (target u-refs extra-roots)
   (let* ((forms (xa-air-rt-full-merged-forms))
          (maps (xa-air-rt-raw-build-maps-and-lbls forms (map) (map) (xa-air-rt-default-sigs) nil (map)))
          (body-m (nth 0 maps))
@@ -4763,9 +4759,66 @@
          (bclo-tbl (xa-air-rt-bclo-table))
          (visited (xa-air-rt-raw-worklist wl0 (map) alias-m body-m target bclo-tbl))
          (kept-forms (xa-air-rt-raw-filter-forms forms visited nil))
-         (df (xa-air-rt-lower-mod-items kept-forms target sigs nil nil))
-         (fns (if fix-eff-p (xa-air-l-fix-effects-opts (cdr df) t) (cdr df))))
-    (cons (xa-air-mk-mod "xa_rt_full" (car df) fns (list "privileged")) lbl-map)))
+         (dr (xa-air-rt-split-mod-items kept-forms nil nil)))
+    (list (car dr) (cdr dr) sigs lbl-map)))
+
+;; Pre-shakes raw merged runtime routines before lowering to skip dead routines, returning (rt-mod . full-lbl-map).
+(def xa-air-rt-shaken-mod-from-refs-opts (target u-refs extra-roots fix-eff-p)
+  (let* ((raw (xa-air-rt-shaken-raw-from-refs target u-refs extra-roots))
+         (fns0 (xa-air-rt-lower-routines (nth 1 raw) target (nth 2 raw)))
+         (fns (if fix-eff-p (xa-air-l-fix-effects-opts fns0 t) fns0)))
+    (cons (xa-air-mk-mod "xa_rt_full" (nth 0 raw) fns (list "privileged")) (nth 3 raw))))
+
+;; Splits the complete merged runtime WITHOUT lowering its routines, returning (data rforms sigs full-lbl-map);
+;; lowering each rform with `xa-air-rt-lower-routine-sigs` reproduces `xa-air-rt-full-mod-and-lbl-map` exactly.
+(def xa-air-rt-full-raw-and-lbl-map ()
+  (let* ((forms (xa-air-rt-full-merged-forms))
+         (sigs (xa-air-rt-scan-mod-sigs forms (xa-air-rt-default-sigs)))
+         (dr (xa-air-rt-split-mod-items forms nil nil)))
+    (list (car dr) (cdr dr) sigs (xa-air-rt-add-tramp-lbls (xa-air-rt-hdr-lbl-loop forms (map))))))
+
+;; Builds a name -> t membership map over raw (routine ...) forms (stands in for lowered-function lookups).
+(def xa-air-rt-rform-names-map (rforms m)
+  (if (null rforms)
+    m
+    (let ((nm (xa-air-rt-routine-name (car rforms))))
+      (xa-air-rt-rform-names-map (cdr rforms) (if (stringp nm) (xa-sb-put nm t m) m)))))
+
+;; Returns one lowered function's distinct builtin-closure labels in first-occurrence order (per-function slice
+;; of `xa-air-rt-collect-fns-bclos`, so parallel workers can scan their own functions).
+(def xa-air-rt-fn-bclo-list (fn tbl)
+  (let ((blks (xa-air-fn-blocks fn)))
+    (reverse (cdr (xa-air-rt-collect-blks-bclos blks 0 (xa-air-v-nblks blks) tbl (map) nil)))))
+
+;; Per-function builtin-closure label lists for a lowered function list (module order).
+(def xa-air-rt-fns-bclo-lists (fns tbl acc)
+  (if (null fns)
+    (reverse acc)
+    (xa-air-rt-fns-bclo-lists (cdr fns) tbl (cons (xa-air-rt-fn-bclo-list (car fns) tbl) acc))))
+
+;; Appends the not-yet-seen labels of one ordered label list onto a (seen . acc-rev) accumulator pair.
+(def xa-air-rt-merge-bclo-list (xs seen acc)
+  (cond
+    ((null xs) (cons seen acc))
+    ((xa-sb-has-p (car xs) seen) (xa-air-rt-merge-bclo-list (cdr xs) seen acc))
+    (t (xa-air-rt-merge-bclo-list (cdr xs) (xa-sb-put (car xs) t seen) (cons (car xs) acc)))))
+
+;; Folds per-function builtin-closure lists (in module function order) into a global (seen . acc-rev) pair,
+;; matching a sequential `xa-air-rt-collect-fns-bclos` scan of the same functions.
+(def xa-air-rt-merge-fn-bclo-lists (lists seen acc)
+  (if (null lists)
+    (cons seen acc)
+    (let ((m (xa-air-rt-merge-bclo-list (car lists) seen acc)))
+      (xa-air-rt-merge-fn-bclo-lists (cdr lists) (car m) (cdr m)))))
+
+;; Same result as `xa-air-rt-collect-bclo-refs` for a runtime module whose functions were scanned per function
+;; (`fn-lists`, module order) instead of materialized: then data, `cmod` data and `cmod` quotes are scanned.
+(def xa-air-rt-bclo-refs-from-fn-lists (fn-lists data cmod tbl)
+  (let* ((r0 (xa-air-rt-merge-fn-bclo-lists fn-lists (map) nil))
+         (r1 (xa-air-rt-scan-sexp-bclos data tbl (car r0) (cdr r0)))
+         (r2 (if (null cmod) r1 (xa-air-rt-scan-sexp-bclos (xa-cmod-xcmdata cmod) tbl (car r1) (cdr r1))))
+         (r3 (if (null cmod) r2 (xa-air-rt-scan-sexp-bclos (xa-cmod-xcmquos cmod) tbl (car r2) (cdr r2)))))
+    (reverse (cdr r3))))
 
 (def xa-air-rt-shaken-mod-and-lbl-map-opts (target user-lmod extra-roots fix-eff-p)
   (let ((u-refs (if (null user-lmod)

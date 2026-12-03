@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 205 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 213 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -81,19 +81,19 @@ pub fn xa_air_rt_del_sym_loop(xs: Val, nm: Val, acc: Val) -> Val {
     }
 }
 
-/// Allocates a fresh 4-slot hot / 12-slot cold SSA lowering state for one Alien-S v2 routine.
+/// Allocates a fresh 7-slot hot / 9-slot cold SSA lowering state for one Alien-S v2 routine.
 pub fn xa_air_rt_mk_st(target: Val, fn_sigs: Val, fn_rets: Val) -> Val {
-    vec![0, None, None, vec![None, 0, HashMap::new(), 0, HashMap::new(), HashMap::new(), HashMap::new(), None, target, fn_sigs, fn_rets, None]]
+    vec![0, None, None, vec![0, HashMap::new(), HashMap::new(), HashMap::new(), None, target, fn_sigs, fn_rets, None], 0, HashMap::new(), None]
 }
 
 /// Reports whether the lowerer currently has an open basic block accepting instructions.
 pub fn xa_air_rt_st_open_p(st: Val) -> Val {
-    (!st[3][0].is_none())
+    (!st[6].is_none())
 }
 
 /// Returns the label name of the currently open basic block, or nil when closed.
 pub fn xa_air_rt_st_bname(st: Val) -> Val {
-    let b = st[3][0];
+    let b = st[6];
     if b.is_none() {
         None
     } else {
@@ -103,7 +103,7 @@ pub fn xa_air_rt_st_bname(st: Val) -> Val {
 
 /// Returns the SSA block-parameter list of the currently open basic block, or nil when closed.
 pub fn xa_air_rt_st_bparams(st: Val) -> Val {
-    let b = st[3][0];
+    let b = st[6];
     if b.is_none() {
         None
     } else {
@@ -113,7 +113,7 @@ pub fn xa_air_rt_st_bparams(st: Val) -> Val {
 
 /// Returns the attribute list (e.g. loop-header) of the currently open basic block.
 pub fn xa_air_rt_st_battrs(st: Val) -> Val {
-    let b = st[3][0];
+    let b = st[6];
     if b.is_none() {
         None
     } else {
@@ -136,106 +136,101 @@ pub fn xa_air_rt_st_vid(st: Val) -> Val {
     st[0]
 }
 
-/// Returns the next basic-block-ID counter from the cold state.
+/// Returns the next basic-block-ID counter from the hot state.
 pub fn xa_air_rt_st_bid(st: Val) -> Val {
-    st[3][1]
+    st[4]
 }
 
 /// Returns the map of already-allocated SSA value and block names to prevent collisions.
 pub fn xa_air_rt_st_used(st: Val) -> Val {
-    st[3][2]
+    st[5]
 }
 
 /// Returns the next lexical variable slot-ID counter from the cold state.
 pub fn xa_air_rt_st_sid(st: Val) -> Val {
-    st[3][3]
+    st[3][0]
 }
 
 /// Returns the lexical variable-name to slot-ID map active at the current program point.
 pub fn xa_air_rt_st_env(st: Val) -> Val {
-    st[3][4]
+    st[3][1]
 }
 
 /// Returns the slot-ID to AIR type map for all lexical variables in the current routine.
 pub fn xa_air_rt_st_stys(st: Val) -> Val {
-    st[3][5]
+    st[3][2]
 }
 
 /// Returns the current SSA operand map (slot-ID -> AIR operand) tracking mutable variable versions.
 pub fn xa_air_rt_st_svals(st: Val) -> Val {
-    st[3][6]
+    st[3][3]
 }
 
 /// Returns the stack of enclosing while-loop descriptors used to lower break and continue.
 pub fn xa_air_rt_st_loops(st: Val) -> Val {
-    st[3][7]
+    st[3][4]
 }
 
 /// Returns the compilation target string ("x86-64", "aarch64", or "portable") for impl selection.
 pub fn xa_air_rt_st_target(st: Val) -> Val {
-    st[3][8]
+    st[3][5]
 }
 
 /// Returns the module-wide routine-name to return-type-list map for call lowering.
 pub fn xa_air_rt_st_sigs(st: Val) -> Val {
-    st[3][9]
+    st[3][6]
 }
 
 /// Returns the declared return-type list of the routine currently being lowered.
 pub fn xa_air_rt_st_rets(st: Val) -> Val {
-    st[3][10]
+    st[3][7]
 }
 
 /// Returns the ordered list of in-scope lexical slot IDs eligible for join-point block parameters.
 pub fn xa_air_rt_st_asids(st: Val) -> Val {
-    st[3][11]
+    st[3][8]
 }
 
-/// Functionally replaces the 12-slot cold state vector while keeping hot counters and block lists.
+/// Functionally replaces the 9-slot cold state vector while keeping all hot slots.
 pub fn xa_air_rt_st_with_cold(st: Val, ncold: Val) -> Val {
-    vec![st[0], st[1], st[2], ncold]
+    vec![st[0], st[1], st[2], ncold, st[4], st[5], st[6]]
 }
 
 /// Updates the open basic block descriptor, current instruction list, and closed block list.
 pub fn xa_air_rt_st_set_blk(st: Val, cbid: Val, bname: Val, bparams: Val, battrs: Val, insts_rev: Val, fblks_rev: Val) -> Val {
-    let c = st[3];
-    let cblk = (if cbid.is_none() { None } else { vec![bname, bparams, battrs] });
-    let nc = vec![cblk, c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11]];
-    vec![st[0], insts_rev, fblks_rev, nc]
+    vec![st[0], insts_rev, fblks_rev, st[3], st[4], st[5], (if cbid.is_none() { None } else { vec![bname, bparams, battrs] })]
 }
 
 /// Updates the SSA value/block ID counters and reserved-name set after allocating a fresh name.
 pub fn xa_air_rt_st_set_ids(st: Val, vid: Val, bid: Val, used: Val) -> Val {
-    let c = st[3];
-    let nc = vec![c[0], bid, used, c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11]];
-    vec![vid, st[1], st[2], nc]
+    vec![vid, st[1], st[2], st[3], bid, used, st[6]]
 }
 
 /// Replaces lexical environment, slot-type/value maps, and active slot-ID list on scope changes.
 pub fn xa_air_rt_st_set_vars(st: Val, sid_cnt: Val, env: Val, stys: Val, svals: Val, asids: Val) -> Val {
     let c = st[3];
-    xa_air_rt_st_with_cold(st, vec![c[0], c[1], c[2], sid_cnt, env, stys, svals, c[7], c[8], c[9], c[10], asids])
+    xa_air_rt_st_with_cold(st, vec![sid_cnt, env, stys, svals, c[4], c[5], c[6], c[7], asids])
 }
 
 /// Replaces only the current slot-ID to SSA-operand map (used on set! and CFG joins).
 pub fn xa_air_rt_st_set_svals(st: Val, svals: Val) -> Val {
     let c = st[3];
-    xa_air_rt_st_with_cold(st, vec![c[0], c[1], c[2], c[3], c[4], c[5], svals, c[7], c[8], c[9], c[10], c[11]])
+    xa_air_rt_st_with_cold(st, vec![c[0], c[1], c[2], svals, c[4], c[5], c[6], c[7], c[8]])
 }
 
 /// Replaces the active while-loop stack when entering or leaving a loop body.
 pub fn xa_air_rt_st_set_loops(st: Val, loops: Val) -> Val {
     let c = st[3];
-    xa_air_rt_st_with_cold(st, vec![c[0], c[1], c[2], c[3], c[4], c[5], c[6], loops, c[8], c[9], c[10], c[11]])
+    xa_air_rt_st_with_cold(st, vec![c[0], c[1], c[2], c[3], loops, c[5], c[6], c[7], c[8]])
 }
 
 /// Probes prefixed numeric candidates until finding an unused SSA value or block name.
 pub fn xa_air_rt_fresh_name_loop(pfx: Val, id: Val, used: Val) -> Val {
     let cand = concat(pfx, number_to_string(id));
-    if (xa_sb_get(cand, used)).is_none() {
-        vec![cand, al_wrap((id + 1)), xa_sb_put(cand, true, used)]
-    } else {
+    if al_truthy(xa_sb_has_p(cand, used)) {
         xa_air_rt_fresh_name_loop(pfx, al_wrap((id + 1)), used)
+    } else {
+        vec![cand, al_wrap((id + 1)), xa_sb_put(cand, true, used)]
     }
 }
 
@@ -261,7 +256,7 @@ pub fn xa_air_rt_push_inst(ins: Val, st: Val) -> Val {
     if (!al_truthy(xa_air_rt_st_open_p(st))) {
         st
     } else {
-        vec![st[0], cons(ins, st[1]), st[2], st[3]]
+        vec![st[0], cons(ins, st[1]), st[2], st[3], st[4], st[5], st[6]]
     }
 }
 
@@ -275,12 +270,14 @@ pub fn xa_air_rt_close_blk(term: Val, st: Val) -> Val {
     }
 }
 
-/// Emits a single-result AIR instruction with attributes, returning ((var . ty) . next-state).
+/// Emits a single-result AIR instruction with attributes, returning ((var . ty) . next-state); the fresh
+/// name and the instruction push share one hot-state rebuild (the push is dropped in unreachable code).
 pub fn xa_air_rt_emit1_attrs(pfx: Val, ty: Val, op: Val, args: Val, attrs: Val, st: Val) -> Val {
-    let vr = xa_air_rt_fresh_val(pfx, st);
-    let vn = head(vr);
+    let r = xa_air_rt_fresh_name_loop(pfx, st[0], st[5]);
+    let vn = head(r);
     let ins = xa_air_mk_inst(vec![vec![vn, ty]], op, args, None, None, attrs);
-    cons(cons(vec![sym("var"), vn], ty), xa_air_rt_push_inst(ins, tail(vr)))
+    let insts = (if st[6].is_none() { st[1] } else { cons(ins, st[1]) });
+    cons(cons(vec![sym("var"), vn], ty), vec![nth(1, r), insts, st[2], st[3], st[4], nth(2, r), st[6]])
 }
 
 /// Emits a single-result AIR instruction without extra attributes, returning ((var . ty) . next-state).
@@ -2687,9 +2684,10 @@ pub fn xa_air_rt_bclo_table() -> Val {
     m1
 }
 
-/// Records a referenced builtin closure label once if present in the builtin-closure table.
+/// Records a referenced builtin closure label once if present in the builtin-closure table. Every table key
+/// starts with "rt_clo_", so a non-allocating prefix test rejects all other strings before any hashing.
 pub fn xa_air_rt_add_bclo(lbl: Val, tbl: Val, seen: Val, acc: Val) -> Val {
-    if (stringp(lbl) && (!(xa_sb_get(lbl, tbl)).is_none()) && (xa_sb_get(lbl, seen)).is_none()) {
+    if (stringp(lbl) && al_truthy(string_eq_at(lbl, 0, "rt_clo_")) && al_truthy(xa_sb_has_p(lbl, tbl)) && (!(al_truthy(xa_sb_has_p(lbl, seen))))) {
         cons(xa_sb_put(lbl, true, seen), cons(lbl, acc))
     } else {
         cons(seen, acc)
@@ -3162,8 +3160,9 @@ pub fn xa_air_rt_raw_filter_forms(forms: Val, visited: Val, acc: Val) -> Val {
     }
 }
 
-/// Pre-shakes raw merged runtime routines before lowering to skip dead routines, returning (rt-mod . full-lbl-map).
-pub fn xa_air_rt_shaken_mod_from_refs_opts(target: Val, u_refs: Val, extra_roots: Val, fix_eff_p: Val) -> Val {
+/// Pre-shakes raw merged runtime routines WITHOUT lowering them, returning (data kept-rforms sigs full-lbl-map)
+/// so callers can lower the kept routines lazily (e.g. inside parallel codegen workers).
+pub fn xa_air_rt_shaken_raw_from_refs(target: Val, u_refs: Val, extra_roots: Val) -> Val {
     let forms = xa_air_rt_full_merged_forms();
     let maps = xa_air_rt_raw_build_maps_and_lbls(forms, HashMap::new(), HashMap::new(), xa_air_rt_default_sigs(), None, HashMap::new());
     let body_m = nth(0, maps);
@@ -3176,9 +3175,83 @@ pub fn xa_air_rt_shaken_mod_from_refs_opts(target: Val, u_refs: Val, extra_roots
     let bclo_tbl = xa_air_rt_bclo_table();
     let visited = xa_air_rt_raw_worklist(wl0, HashMap::new(), alias_m, body_m, target, bclo_tbl);
     let kept_forms = xa_air_rt_raw_filter_forms(forms, visited, None);
-    let df = xa_air_rt_lower_mod_items(kept_forms, target, sigs, None, None);
-    let fns = (if al_truthy(fix_eff_p) { xa_air_l_fix_effects_opts(tail(df), true) } else { tail(df) });
-    cons(xa_air_mk_mod("xa_rt_full", head(df), fns, vec!["privileged"]), lbl_map)
+    let dr = xa_air_rt_split_mod_items(kept_forms, None, None);
+    vec![head(dr), tail(dr), sigs, lbl_map]
+}
+
+/// Pre-shakes raw merged runtime routines before lowering to skip dead routines, returning (rt-mod . full-lbl-map).
+pub fn xa_air_rt_shaken_mod_from_refs_opts(target: Val, u_refs: Val, extra_roots: Val, fix_eff_p: Val) -> Val {
+    let raw = xa_air_rt_shaken_raw_from_refs(target, u_refs, extra_roots);
+    let fns0 = xa_air_rt_lower_routines(nth(1, raw), target, nth(2, raw));
+    let fns = (if al_truthy(fix_eff_p) { xa_air_l_fix_effects_opts(fns0, true) } else { fns0 });
+    cons(xa_air_mk_mod("xa_rt_full", nth(0, raw), fns, vec!["privileged"]), nth(3, raw))
+}
+
+/// Splits the complete merged runtime WITHOUT lowering its routines, returning (data rforms sigs full-lbl-map);
+/// lowering each rform with `xa-air-rt-lower-routine-sigs` reproduces `xa-air-rt-full-mod-and-lbl-map` exactly.
+pub fn xa_air_rt_full_raw_and_lbl_map() -> Val {
+    let forms = xa_air_rt_full_merged_forms();
+    let sigs = xa_air_rt_scan_mod_sigs(forms, xa_air_rt_default_sigs());
+    let dr = xa_air_rt_split_mod_items(forms, None, None);
+    vec![head(dr), tail(dr), sigs, xa_air_rt_add_tramp_lbls(xa_air_rt_hdr_lbl_loop(forms, HashMap::new()))]
+}
+
+/// Builds a name -> t membership map over raw (routine ...) forms (stands in for lowered-function lookups).
+pub fn xa_air_rt_rform_names_map(rforms: Val, m: Val) -> Val {
+    if rforms.is_none() {
+        m
+    } else {
+        let nm = xa_air_rt_routine_name(head(rforms));
+        xa_air_rt_rform_names_map(tail(rforms), (if stringp(nm) { xa_sb_put(nm, true, m) } else { m }))
+    }
+}
+
+/// Returns one lowered function's distinct builtin-closure labels in first-occurrence order (per-function slice
+/// of `xa-air-rt-collect-fns-bclos`, so parallel workers can scan their own functions).
+pub fn xa_air_rt_fn_bclo_list(fn_: Val, tbl: Val) -> Val {
+    let blks = xa_air_fn_blocks(fn_);
+    reverse(tail(xa_air_rt_collect_blks_bclos(blks, 0, xa_air_v_nblks(blks), tbl, HashMap::new(), None)))
+}
+
+/// Per-function builtin-closure label lists for a lowered function list (module order).
+pub fn xa_air_rt_fns_bclo_lists(fns: Val, tbl: Val, acc: Val) -> Val {
+    if fns.is_none() {
+        reverse(acc)
+    } else {
+        xa_air_rt_fns_bclo_lists(tail(fns), tbl, cons(xa_air_rt_fn_bclo_list(head(fns), tbl), acc))
+    }
+}
+
+/// Appends the not-yet-seen labels of one ordered label list onto a (seen . acc-rev) accumulator pair.
+pub fn xa_air_rt_merge_bclo_list(xs: Val, seen: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        cons(seen, acc)
+    } else if al_truthy(xa_sb_has_p(head(xs), seen)) {
+        xa_air_rt_merge_bclo_list(tail(xs), seen, acc)
+    } else {
+        xa_air_rt_merge_bclo_list(tail(xs), xa_sb_put(head(xs), true, seen), cons(head(xs), acc))
+    }
+}
+
+/// Folds per-function builtin-closure lists (in module function order) into a global (seen . acc-rev) pair,
+/// matching a sequential `xa-air-rt-collect-fns-bclos` scan of the same functions.
+pub fn xa_air_rt_merge_fn_bclo_lists(lists: Val, seen: Val, acc: Val) -> Val {
+    if lists.is_none() {
+        cons(seen, acc)
+    } else {
+        let m = xa_air_rt_merge_bclo_list(head(lists), seen, acc);
+        xa_air_rt_merge_fn_bclo_lists(tail(lists), head(m), tail(m))
+    }
+}
+
+/// Same result as `xa-air-rt-collect-bclo-refs` for a runtime module whose functions were scanned per function
+/// (`fn-lists`, module order) instead of materialized: then data, `cmod` data and `cmod` quotes are scanned.
+pub fn xa_air_rt_bclo_refs_from_fn_lists(fn_lists: Val, data: Val, cmod: Val, tbl: Val) -> Val {
+    let r0 = xa_air_rt_merge_fn_bclo_lists(fn_lists, HashMap::new(), None);
+    let r1 = xa_air_rt_scan_sexp_bclos(data, tbl, head(r0), tail(r0));
+    let r2 = (if cmod.is_none() { r1 } else { xa_air_rt_scan_sexp_bclos(xa_cmod_xcmdata(cmod), tbl, head(r1), tail(r1)) });
+    let r3 = (if cmod.is_none() { r2 } else { xa_air_rt_scan_sexp_bclos(xa_cmod_xcmquos(cmod), tbl, head(r2), tail(r2)) });
+    reverse(tail(r3))
 }
 
 pub fn xa_air_rt_shaken_mod_and_lbl_map_opts(target: Val, user_lmod: Val, extra_roots: Val, fix_eff_p: Val) -> Val {

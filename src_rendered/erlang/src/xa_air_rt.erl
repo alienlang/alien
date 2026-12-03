@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 205 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 213 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_kw_str/1, xa_air_rt_lbl_str/1, xa_air_rt_parse_ty/1, xa_air_rt_rev_map_vars/2, xa_air_rt_in_list_p/2, xa_air_rt_del_sym_loop/3, xa_air_rt_mk_st/3, xa_air_rt_st_open_p/1, xa_air_rt_st_bname/1, xa_air_rt_st_bparams/1, xa_air_rt_st_battrs/1, xa_air_rt_st_insts/1, xa_air_rt_st_fblks/1, xa_air_rt_st_vid/1, xa_air_rt_st_bid/1, xa_air_rt_st_used/1, xa_air_rt_st_sid/1, xa_air_rt_st_env/1, xa_air_rt_st_stys/1, xa_air_rt_st_svals/1, xa_air_rt_st_loops/1, xa_air_rt_st_target/1, xa_air_rt_st_sigs/1, xa_air_rt_st_rets/1, xa_air_rt_st_asids/1, xa_air_rt_st_with_cold/2, xa_air_rt_st_set_blk/7, xa_air_rt_st_set_ids/4, xa_air_rt_st_set_vars/6, xa_air_rt_st_set_svals/2, xa_air_rt_st_set_loops/2, xa_air_rt_fresh_name_loop/3, xa_air_rt_fresh_val/2, xa_air_rt_fresh_blk/2, xa_air_rt_open_blk/4, xa_air_rt_push_inst/2, xa_air_rt_close_blk/2, xa_air_rt_emit1_attrs/6, xa_air_rt_emit1/5, xa_air_rt_emit0_attrs/4, xa_air_rt_emit0/3, xa_air_rt_bind_slot/4, xa_air_rt_extract_bindings_names/2, xa_air_rt_shadow_env/2, xa_air_rt_scan_mut_loop/3, xa_air_rt_push_forms_acc/4, xa_air_rt_push_forms/3, xa_air_rt_push_impl_bodies/3, xa_air_rt_parse_param_list/2, xa_air_rt_parse_ret_list/2, xa_air_rt_parse_entry_names/2, xa_air_rt_parse_attrs/2, xa_air_rt_parse_routine_hdr/1, xa_air_rt_nogc_ext_p/1, xa_air_rt_default_sigs/0, xa_air_rt_scan_mod_sigs/2, xa_air_rt_s_form_p/2, xa_air_rt_s_name/1, xa_air_rt_s_binding/2, xa_air_rt_s_slice/2, xa_air_rt_s_mut_slice/2, xa_air_rt_s_params/4, xa_air_rt_s_expr/3, xa_air_rt_s_expr_type/2, xa_air_rt_s_binop_p/1, xa_air_rt_s_binop_target/1, xa_air_rt_s_shift_p/1, xa_air_rt_s_shift_cnt/1, xa_air_rt_s_bindings/3, xa_air_rt_s_let_bindings/5, xa_air_rt_s_stmts/3, xa_air_rt_s_stmt/2, xa_air_rt_s_expand/1, xa_air_rt_bin_alu_op/1, xa_air_rt_cmp_op/1, xa_air_rt_fbin_op/1, xa_air_rt_fcmp_op/1, xa_air_rt_pick_impl/2, xa_air_rt_pick_impl_loop/3, xa_air_rt_sids_ops/3, xa_air_rt_diff_sids_loop/4, xa_air_rt_mk_blk_params/6, xa_air_rt_patch_last_jump/4, xa_air_rt_patch_fblks_loop/5, xa_air_rt_close_with_jump/3, xa_air_rt_int_lit_p/1, xa_air_rt_const_true_p/1, xa_air_rt_b1_expr_p/1, xa_air_rt_scan_break_loop/2, xa_air_rt_disp_ok_p/1, xa_air_rt_peel_i64_const/2, xa_air_rt_peel_base/1, xa_air_rt_match_scaled/2, xa_air_rt_native_sib_scale/1, xa_air_rt_fold_mem/3, xa_air_rt_step_cond/7, xa_air_rt_tc_slot_ty/1, xa_air_rt_eval_var/2, xa_air_rt_parse_mv_bindings/2, xa_air_rt_fresh_mv_dsts/5, xa_air_rt_apply_unop/3, xa_air_rt_s_byte_at/4, xa_air_rt_s_byte_put/5, xa_air_rt_finish_expr_call/4, xa_air_rt_collect_ops/2, xa_air_rt_finish_stmt_call/4, xa_air_rt_step/3, xa_air_rt_apply_k_unit/2, xa_air_rt_apply_k_val/3, xa_air_rt_bind_list_slots/2, xa_air_rt_eval_args/6, xa_air_rt_step_expr/3, xa_air_rt_step_stmt/3, xa_air_rt_seed_params/2, xa_air_rt_lower_routine_sigs/3, xa_air_rt_lower_routine/2, xa_air_rt_split_mod_items/3, xa_air_rt_lower_routines_seq/4, xa_air_rt_lower_routines/3, xa_air_rt_lower_mod_items/5, xa_air_rt_lower_mod_opts/4, xa_air_rt_lower_mod/3, xa_air_rt_routine_name/1, xa_air_rt_build_ov_map/2, xa_air_rt_merge_base_loop/4, xa_air_rt_merge_ov_loop/4, xa_air_rt_merge_routines/2, xa_air_rt_merge_routine_groups/2, xa_air_rt_flatten_data/2, xa_air_rt_lower_mod_groups/4, xa_air_rt_core_data/0, xa_air_rt_core_io_err_routines/0, xa_air_rt_core_gc_routines/0, xa_air_rt_core_num_routines/0, xa_air_rt_core_list_routines/0, xa_air_rt_core_str_routines/0, xa_air_rt_core_vec_io_routines/0, xa_air_rt_core_routines/0, xa_air_rt_core_mod/1, xa_air_rt_variadic_rt_p/1, xa_air_rt_reg_entry_aliases/3, xa_air_rt_reg_entry_names/3, xa_air_rt_build_fn_lbl_loop/2, xa_air_rt_core_fn_lbl_map/0, xa_air_rt_full_merged_forms/0, xa_air_rt_add_tramp_lbls/1, xa_air_rt_full_mod/1, xa_air_rt_full_mod_and_lbl_map/1, xa_air_rt_hdr_lbl_loop/2, xa_air_rt_full_fn_lbl_map/0, xa_air_rt_bclo_add_specs/2, xa_air_rt_bclo_table/0, xa_air_rt_add_bclo/4, xa_air_rt_resolve_clo_lbl/1, xa_air_rt_push_vec_elems/4, xa_air_rt_scan_sexp_bclos/4, xa_air_rt_collect_insts_bclos/6, xa_air_rt_collect_blks_bclos/6, xa_air_rt_collect_fns_bclos/4, xa_air_rt_collect_bclo_refs/2, xa_air_rt_trap_label/1, xa_air_rt_shake_add_clo_ref/2, xa_air_rt_shake_fn_refs_inst/2, xa_air_rt_shake_fn_refs_term/2, xa_air_rt_shake_scan_insts/4, xa_air_rt_shake_scan_blks/4, xa_air_rt_shake_scan_mod_fns/2, xa_air_rt_shake_collect_entry_names/3, xa_air_rt_shake_reg_attr_aliases/3, xa_air_rt_shake_build_rt_maps/4, xa_air_rt_shake_worklist/4, xa_air_rt_shake_filter_fns/3, xa_air_rt_shake_mod/3, xa_air_rt_raw_push_list/2, xa_air_rt_raw_push_let_inits/2, xa_air_rt_raw_scan_body/4, xa_air_rt_raw_build_maps_and_lbls/6, xa_air_rt_raw_build_maps/5, xa_air_rt_raw_worklist/6, xa_air_rt_raw_filter_forms/3, xa_air_rt_shaken_mod_from_refs_opts/4, xa_air_rt_shaken_mod_and_lbl_map_opts/4, xa_air_rt_shaken_mod_and_lbl_map/3, xa_air_rt_shaken_mod/3, xa_air_rt_jit_syms_dedup/3, xa_air_rt_jit_syms_from/1, xa_air_rt_jit_syms/0, xa_air_rt_jit_ref_p/1, xa_air_rt_any_jit_ref_p/1, xa_air_rt_jit_fn_name_p/1, xa_air_rt_any_jit_fn_p/1, xa_air_rt_mod_uses_jit_p/1, xa_air_rt_filter_defined_syms/3, xa_air_rt_fn_names_map/2, xa_air_rt_fn_subset_p/2, xa_air_rt_m4b_selftest/0, xa_air_rt_check_gc_nogc_slots/3, xa_air_rt_find_fn/2, xa_air_rt_valtbl_has_val_p/2, xa_air_rt_insts_call_p/4, xa_air_rt_blks_call_p/4, xa_air_rt_fn_calls_p/2, xa_air_rt_blks_ret_op/3, xa_air_rt_fn_ret_op/1, xa_air_rt_selftest/0]).
+-export([xa_air_rt_kw_str/1, xa_air_rt_lbl_str/1, xa_air_rt_parse_ty/1, xa_air_rt_rev_map_vars/2, xa_air_rt_in_list_p/2, xa_air_rt_del_sym_loop/3, xa_air_rt_mk_st/3, xa_air_rt_st_open_p/1, xa_air_rt_st_bname/1, xa_air_rt_st_bparams/1, xa_air_rt_st_battrs/1, xa_air_rt_st_insts/1, xa_air_rt_st_fblks/1, xa_air_rt_st_vid/1, xa_air_rt_st_bid/1, xa_air_rt_st_used/1, xa_air_rt_st_sid/1, xa_air_rt_st_env/1, xa_air_rt_st_stys/1, xa_air_rt_st_svals/1, xa_air_rt_st_loops/1, xa_air_rt_st_target/1, xa_air_rt_st_sigs/1, xa_air_rt_st_rets/1, xa_air_rt_st_asids/1, xa_air_rt_st_with_cold/2, xa_air_rt_st_set_blk/7, xa_air_rt_st_set_ids/4, xa_air_rt_st_set_vars/6, xa_air_rt_st_set_svals/2, xa_air_rt_st_set_loops/2, xa_air_rt_fresh_name_loop/3, xa_air_rt_fresh_val/2, xa_air_rt_fresh_blk/2, xa_air_rt_open_blk/4, xa_air_rt_push_inst/2, xa_air_rt_close_blk/2, xa_air_rt_emit1_attrs/6, xa_air_rt_emit1/5, xa_air_rt_emit0_attrs/4, xa_air_rt_emit0/3, xa_air_rt_bind_slot/4, xa_air_rt_extract_bindings_names/2, xa_air_rt_shadow_env/2, xa_air_rt_scan_mut_loop/3, xa_air_rt_push_forms_acc/4, xa_air_rt_push_forms/3, xa_air_rt_push_impl_bodies/3, xa_air_rt_parse_param_list/2, xa_air_rt_parse_ret_list/2, xa_air_rt_parse_entry_names/2, xa_air_rt_parse_attrs/2, xa_air_rt_parse_routine_hdr/1, xa_air_rt_nogc_ext_p/1, xa_air_rt_default_sigs/0, xa_air_rt_scan_mod_sigs/2, xa_air_rt_s_form_p/2, xa_air_rt_s_name/1, xa_air_rt_s_binding/2, xa_air_rt_s_slice/2, xa_air_rt_s_mut_slice/2, xa_air_rt_s_params/4, xa_air_rt_s_expr/3, xa_air_rt_s_expr_type/2, xa_air_rt_s_binop_p/1, xa_air_rt_s_binop_target/1, xa_air_rt_s_shift_p/1, xa_air_rt_s_shift_cnt/1, xa_air_rt_s_bindings/3, xa_air_rt_s_let_bindings/5, xa_air_rt_s_stmts/3, xa_air_rt_s_stmt/2, xa_air_rt_s_expand/1, xa_air_rt_bin_alu_op/1, xa_air_rt_cmp_op/1, xa_air_rt_fbin_op/1, xa_air_rt_fcmp_op/1, xa_air_rt_pick_impl/2, xa_air_rt_pick_impl_loop/3, xa_air_rt_sids_ops/3, xa_air_rt_diff_sids_loop/4, xa_air_rt_mk_blk_params/6, xa_air_rt_patch_last_jump/4, xa_air_rt_patch_fblks_loop/5, xa_air_rt_close_with_jump/3, xa_air_rt_int_lit_p/1, xa_air_rt_const_true_p/1, xa_air_rt_b1_expr_p/1, xa_air_rt_scan_break_loop/2, xa_air_rt_disp_ok_p/1, xa_air_rt_peel_i64_const/2, xa_air_rt_peel_base/1, xa_air_rt_match_scaled/2, xa_air_rt_native_sib_scale/1, xa_air_rt_fold_mem/3, xa_air_rt_step_cond/7, xa_air_rt_tc_slot_ty/1, xa_air_rt_eval_var/2, xa_air_rt_parse_mv_bindings/2, xa_air_rt_fresh_mv_dsts/5, xa_air_rt_apply_unop/3, xa_air_rt_s_byte_at/4, xa_air_rt_s_byte_put/5, xa_air_rt_finish_expr_call/4, xa_air_rt_collect_ops/2, xa_air_rt_finish_stmt_call/4, xa_air_rt_step/3, xa_air_rt_apply_k_unit/2, xa_air_rt_apply_k_val/3, xa_air_rt_bind_list_slots/2, xa_air_rt_eval_args/6, xa_air_rt_step_expr/3, xa_air_rt_step_stmt/3, xa_air_rt_seed_params/2, xa_air_rt_lower_routine_sigs/3, xa_air_rt_lower_routine/2, xa_air_rt_split_mod_items/3, xa_air_rt_lower_routines_seq/4, xa_air_rt_lower_routines/3, xa_air_rt_lower_mod_items/5, xa_air_rt_lower_mod_opts/4, xa_air_rt_lower_mod/3, xa_air_rt_routine_name/1, xa_air_rt_build_ov_map/2, xa_air_rt_merge_base_loop/4, xa_air_rt_merge_ov_loop/4, xa_air_rt_merge_routines/2, xa_air_rt_merge_routine_groups/2, xa_air_rt_flatten_data/2, xa_air_rt_lower_mod_groups/4, xa_air_rt_core_data/0, xa_air_rt_core_io_err_routines/0, xa_air_rt_core_gc_routines/0, xa_air_rt_core_num_routines/0, xa_air_rt_core_list_routines/0, xa_air_rt_core_str_routines/0, xa_air_rt_core_vec_io_routines/0, xa_air_rt_core_routines/0, xa_air_rt_core_mod/1, xa_air_rt_variadic_rt_p/1, xa_air_rt_reg_entry_aliases/3, xa_air_rt_reg_entry_names/3, xa_air_rt_build_fn_lbl_loop/2, xa_air_rt_core_fn_lbl_map/0, xa_air_rt_full_merged_forms/0, xa_air_rt_add_tramp_lbls/1, xa_air_rt_full_mod/1, xa_air_rt_full_mod_and_lbl_map/1, xa_air_rt_hdr_lbl_loop/2, xa_air_rt_full_fn_lbl_map/0, xa_air_rt_bclo_add_specs/2, xa_air_rt_bclo_table/0, xa_air_rt_add_bclo/4, xa_air_rt_resolve_clo_lbl/1, xa_air_rt_push_vec_elems/4, xa_air_rt_scan_sexp_bclos/4, xa_air_rt_collect_insts_bclos/6, xa_air_rt_collect_blks_bclos/6, xa_air_rt_collect_fns_bclos/4, xa_air_rt_collect_bclo_refs/2, xa_air_rt_trap_label/1, xa_air_rt_shake_add_clo_ref/2, xa_air_rt_shake_fn_refs_inst/2, xa_air_rt_shake_fn_refs_term/2, xa_air_rt_shake_scan_insts/4, xa_air_rt_shake_scan_blks/4, xa_air_rt_shake_scan_mod_fns/2, xa_air_rt_shake_collect_entry_names/3, xa_air_rt_shake_reg_attr_aliases/3, xa_air_rt_shake_build_rt_maps/4, xa_air_rt_shake_worklist/4, xa_air_rt_shake_filter_fns/3, xa_air_rt_shake_mod/3, xa_air_rt_raw_push_list/2, xa_air_rt_raw_push_let_inits/2, xa_air_rt_raw_scan_body/4, xa_air_rt_raw_build_maps_and_lbls/6, xa_air_rt_raw_build_maps/5, xa_air_rt_raw_worklist/6, xa_air_rt_raw_filter_forms/3, xa_air_rt_shaken_raw_from_refs/3, xa_air_rt_shaken_mod_from_refs_opts/4, xa_air_rt_full_raw_and_lbl_map/0, xa_air_rt_rform_names_map/2, xa_air_rt_fn_bclo_list/2, xa_air_rt_fns_bclo_lists/3, xa_air_rt_merge_bclo_list/3, xa_air_rt_merge_fn_bclo_lists/3, xa_air_rt_bclo_refs_from_fn_lists/4, xa_air_rt_shaken_mod_and_lbl_map_opts/4, xa_air_rt_shaken_mod_and_lbl_map/3, xa_air_rt_shaken_mod/3, xa_air_rt_jit_syms_dedup/3, xa_air_rt_jit_syms_from/1, xa_air_rt_jit_syms/0, xa_air_rt_jit_ref_p/1, xa_air_rt_any_jit_ref_p/1, xa_air_rt_jit_fn_name_p/1, xa_air_rt_any_jit_fn_p/1, xa_air_rt_mod_uses_jit_p/1, xa_air_rt_filter_defined_syms/3, xa_air_rt_fn_names_map/2, xa_air_rt_fn_subset_p/2, xa_air_rt_m4b_selftest/0, xa_air_rt_check_gc_nogc_slots/3, xa_air_rt_find_fn/2, xa_air_rt_valtbl_has_val_p/2, xa_air_rt_insts_call_p/4, xa_air_rt_blks_call_p/4, xa_air_rt_fn_calls_p/2, xa_air_rt_blks_ret_op/3, xa_air_rt_fn_ret_op/1, xa_air_rt_selftest/0]).
 
 %% Normalizes an Alien-S v2 keyword (symbol, string, or nil) to a lowercase string for dispatch.
 xa_air_rt_kw_str(X) ->
@@ -69,17 +69,17 @@ xa_air_rt_del_sym_loop(Xs, Nm, Acc) ->
         end
     end.
 
-%% Allocates a fresh 4-slot hot / 12-slot cold SSA lowering state for one Alien-S v2 routine.
+%% Allocates a fresh 7-slot hot / 9-slot cold SSA lowering state for one Alien-S v2 routine.
 xa_air_rt_mk_st(Target, FnSigs, FnRets) ->
-    al_vec([0, nil, nil, al_vec([nil, 0, #{}, 0, #{}, #{}, #{}, nil, Target, FnSigs, FnRets, nil])]).
+    al_vec([0, nil, nil, al_vec([0, #{}, #{}, #{}, nil, Target, FnSigs, FnRets, nil]), 0, #{}, nil]).
 
 %% Reports whether the lowerer currently has an open basic block accepting instructions.
 xa_air_rt_st_open_p(St) ->
-    (not al_null(al_at(al_at(St, 3), 0))).
+    (not al_null(al_at(St, 6))).
 
 %% Returns the label name of the currently open basic block, or nil when closed.
 xa_air_rt_st_bname(St) ->
-    B = al_at(al_at(St, 3), 0),
+    B = al_at(St, 6),
     case (B =:= nil orelse B =:= []) of
         true -> nil;
         false -> al_at(B, 0)
@@ -87,7 +87,7 @@ xa_air_rt_st_bname(St) ->
 
 %% Returns the SSA block-parameter list of the currently open basic block, or nil when closed.
 xa_air_rt_st_bparams(St) ->
-    B = al_at(al_at(St, 3), 0),
+    B = al_at(St, 6),
     case (B =:= nil orelse B =:= []) of
         true -> nil;
         false -> al_at(B, 1)
@@ -95,7 +95,7 @@ xa_air_rt_st_bparams(St) ->
 
 %% Returns the attribute list (e.g. loop-header) of the currently open basic block.
 xa_air_rt_st_battrs(St) ->
-    B = al_at(al_at(St, 3), 0),
+    B = al_at(St, 6),
     case (B =:= nil orelse B =:= []) of
         true -> nil;
         false -> al_at(B, 2)
@@ -113,91 +113,86 @@ xa_air_rt_st_fblks(St) ->
 xa_air_rt_st_vid(St) ->
     al_at(St, 0).
 
-%% Returns the next basic-block-ID counter from the cold state.
+%% Returns the next basic-block-ID counter from the hot state.
 xa_air_rt_st_bid(St) ->
-    al_at(al_at(St, 3), 1).
+    al_at(St, 4).
 
 %% Returns the map of already-allocated SSA value and block names to prevent collisions.
 xa_air_rt_st_used(St) ->
-    al_at(al_at(St, 3), 2).
+    al_at(St, 5).
 
 %% Returns the next lexical variable slot-ID counter from the cold state.
 xa_air_rt_st_sid(St) ->
-    al_at(al_at(St, 3), 3).
+    al_at(al_at(St, 3), 0).
 
 %% Returns the lexical variable-name to slot-ID map active at the current program point.
 xa_air_rt_st_env(St) ->
-    al_at(al_at(St, 3), 4).
+    al_at(al_at(St, 3), 1).
 
 %% Returns the slot-ID to AIR type map for all lexical variables in the current routine.
 xa_air_rt_st_stys(St) ->
-    al_at(al_at(St, 3), 5).
+    al_at(al_at(St, 3), 2).
 
 %% Returns the current SSA operand map (slot-ID -> AIR operand) tracking mutable variable versions.
 xa_air_rt_st_svals(St) ->
-    al_at(al_at(St, 3), 6).
+    al_at(al_at(St, 3), 3).
 
 %% Returns the stack of enclosing while-loop descriptors used to lower break and continue.
 xa_air_rt_st_loops(St) ->
-    al_at(al_at(St, 3), 7).
+    al_at(al_at(St, 3), 4).
 
 %% Returns the compilation target string ("x86-64", "aarch64", or "portable") for impl selection.
 xa_air_rt_st_target(St) ->
-    al_at(al_at(St, 3), 8).
+    al_at(al_at(St, 3), 5).
 
 %% Returns the module-wide routine-name to return-type-list map for call lowering.
 xa_air_rt_st_sigs(St) ->
-    al_at(al_at(St, 3), 9).
+    al_at(al_at(St, 3), 6).
 
 %% Returns the declared return-type list of the routine currently being lowered.
 xa_air_rt_st_rets(St) ->
-    al_at(al_at(St, 3), 10).
+    al_at(al_at(St, 3), 7).
 
 %% Returns the ordered list of in-scope lexical slot IDs eligible for join-point block parameters.
 xa_air_rt_st_asids(St) ->
-    al_at(al_at(St, 3), 11).
+    al_at(al_at(St, 3), 8).
 
-%% Functionally replaces the 12-slot cold state vector while keeping hot counters and block lists.
+%% Functionally replaces the 9-slot cold state vector while keeping all hot slots.
 xa_air_rt_st_with_cold(St, Ncold) ->
-    al_vec([al_at(St, 0), al_at(St, 1), al_at(St, 2), Ncold]).
+    al_vec([al_at(St, 0), al_at(St, 1), al_at(St, 2), Ncold, al_at(St, 4), al_at(St, 5), al_at(St, 6)]).
 
 %% Updates the open basic block descriptor, current instruction list, and closed block list.
 xa_air_rt_st_set_blk(St, Cbid, Bname, Bparams, Battrs, InstsRev, FblksRev) ->
-    C = al_at(St, 3),
-    Cblk = case (Cbid =:= nil orelse Cbid =:= []) of
-        true -> nil;
-        false -> al_vec([Bname, Bparams, Battrs])
-    end,
-    Nc = al_vec([Cblk, al_at(C, 1), al_at(C, 2), al_at(C, 3), al_at(C, 4), al_at(C, 5), al_at(C, 6), al_at(C, 7), al_at(C, 8), al_at(C, 9), al_at(C, 10), al_at(C, 11)]),
-    al_vec([al_at(St, 0), InstsRev, FblksRev, Nc]).
+    al_vec([al_at(St, 0), InstsRev, FblksRev, al_at(St, 3), al_at(St, 4), al_at(St, 5), case (Cbid =:= nil orelse Cbid =:= []) of
+    true -> nil;
+    false -> al_vec([Bname, Bparams, Battrs])
+end]).
 
 %% Updates the SSA value/block ID counters and reserved-name set after allocating a fresh name.
 xa_air_rt_st_set_ids(St, Vid, Bid, Used) ->
-    C = al_at(St, 3),
-    Nc = al_vec([al_at(C, 0), Bid, Used, al_at(C, 3), al_at(C, 4), al_at(C, 5), al_at(C, 6), al_at(C, 7), al_at(C, 8), al_at(C, 9), al_at(C, 10), al_at(C, 11)]),
-    al_vec([Vid, al_at(St, 1), al_at(St, 2), Nc]).
+    al_vec([Vid, al_at(St, 1), al_at(St, 2), al_at(St, 3), Bid, Used, al_at(St, 6)]).
 
 %% Replaces lexical environment, slot-type/value maps, and active slot-ID list on scope changes.
 xa_air_rt_st_set_vars(St, SidCnt, Env, Stys, Svals, Asids) ->
     C = al_at(St, 3),
-    xa_air_rt_st_with_cold(St, al_vec([al_at(C, 0), al_at(C, 1), al_at(C, 2), SidCnt, Env, Stys, Svals, al_at(C, 7), al_at(C, 8), al_at(C, 9), al_at(C, 10), Asids])).
+    xa_air_rt_st_with_cold(St, al_vec([SidCnt, Env, Stys, Svals, al_at(C, 4), al_at(C, 5), al_at(C, 6), al_at(C, 7), Asids])).
 
 %% Replaces only the current slot-ID to SSA-operand map (used on set! and CFG joins).
 xa_air_rt_st_set_svals(St, Svals) ->
     C = al_at(St, 3),
-    xa_air_rt_st_with_cold(St, al_vec([al_at(C, 0), al_at(C, 1), al_at(C, 2), al_at(C, 3), al_at(C, 4), al_at(C, 5), Svals, al_at(C, 7), al_at(C, 8), al_at(C, 9), al_at(C, 10), al_at(C, 11)])).
+    xa_air_rt_st_with_cold(St, al_vec([al_at(C, 0), al_at(C, 1), al_at(C, 2), Svals, al_at(C, 4), al_at(C, 5), al_at(C, 6), al_at(C, 7), al_at(C, 8)])).
 
 %% Replaces the active while-loop stack when entering or leaving a loop body.
 xa_air_rt_st_set_loops(St, Loops) ->
     C = al_at(St, 3),
-    xa_air_rt_st_with_cold(St, al_vec([al_at(C, 0), al_at(C, 1), al_at(C, 2), al_at(C, 3), al_at(C, 4), al_at(C, 5), al_at(C, 6), Loops, al_at(C, 8), al_at(C, 9), al_at(C, 10), al_at(C, 11)])).
+    xa_air_rt_st_with_cold(St, al_vec([al_at(C, 0), al_at(C, 1), al_at(C, 2), al_at(C, 3), Loops, al_at(C, 5), al_at(C, 6), al_at(C, 7), al_at(C, 8)])).
 
 %% Probes prefixed numeric candidates until finding an unused SSA value or block name.
 xa_air_rt_fresh_name_loop(Pfx, Id, Used) ->
     Cand = (Pfx ++ number_to_string(Id)),
-    case al_null(xa_sb_get(Cand, Used)) of
-        true -> [Cand, al_wrap((Id + 1)), xa_sb_put(Cand, true, Used)];
-        false -> xa_air_rt_fresh_name_loop(Pfx, al_wrap((Id + 1)), Used)
+    case al_truthy(xa_sb_has_p(Cand, Used)) of
+        true -> xa_air_rt_fresh_name_loop(Pfx, al_wrap((Id + 1)), Used);
+        false -> [Cand, al_wrap((Id + 1)), xa_sb_put(Cand, true, Used)]
     end.
 
 %% Allocates a collision-free SSA value name with the given prefix and advances the value counter.
@@ -218,7 +213,7 @@ xa_air_rt_open_blk(Bname, Bparams, Battrs, St) ->
 xa_air_rt_push_inst(Ins, St) ->
     case (not al_truthy(xa_air_rt_st_open_p(St))) of
         true -> St;
-        false -> al_vec([al_at(St, 0), [Ins | al_at(St, 1)], al_at(St, 2), al_at(St, 3)])
+        false -> al_vec([al_at(St, 0), [Ins | al_at(St, 1)], al_at(St, 2), al_at(St, 3), al_at(St, 4), al_at(St, 5), al_at(St, 6)])
     end.
 
 %% Finalizes the open basic block with its terminator and pushes it onto the closed-blocks list.
@@ -230,12 +225,17 @@ xa_air_rt_close_blk(Term, St) ->
             xa_air_rt_st_set_blk(St, nil, nil, nil, nil, nil, [Fb | xa_air_rt_st_fblks(St)])
     end.
 
-%% Emits a single-result AIR instruction with attributes, returning ((var . ty) . next-state).
+%% Emits a single-result AIR instruction with attributes, returning ((var . ty) . next-state); the fresh
+%% name and the instruction push share one hot-state rebuild (the push is dropped in unreachable code).
 xa_air_rt_emit1_attrs(Pfx, Ty, Op, Args, Attrs, St) ->
-    Vr = xa_air_rt_fresh_val(Pfx, St),
-    Vn = al_car(Vr),
+    R = xa_air_rt_fresh_name_loop(Pfx, al_at(St, 0), al_at(St, 5)),
+    Vn = al_car(R),
     Ins = xa_air_mk_inst([[Vn, Ty]], Op, Args, nil, nil, Attrs),
-    [[[var, Vn] | Ty] | xa_air_rt_push_inst(Ins, al_cdr(Vr))].
+    Insts = case al_null(al_at(St, 6)) of
+        true -> al_at(St, 1);
+        false -> [Ins | al_at(St, 1)]
+    end,
+    [[[var, Vn] | Ty] | al_vec([al_nth(1, R), Insts, al_at(St, 2), al_at(St, 3), al_at(St, 4), al_nth(2, R), al_at(St, 6)])].
 
 %% Emits a single-result AIR instruction without extra attributes, returning ((var . ty) . next-state).
 xa_air_rt_emit1(Pfx, Ty, Op, Args, St) ->
@@ -2895,9 +2895,10 @@ xa_air_rt_bclo_table() ->
     M1 = xa_air_rt_bclo_add_specs([["bytes_skip_ws", 2], ["bytes_scan_atom", 2], ["bytes_find_byte", 3], ["bytes_i64_at", 2], ["slice", 3], ["slicep", 1], ["slice_len", 1], ["slice_ref", 2], ["slice_to_string", 1], ["slice_to_symbol", 1], ["slice_eq", 2], ["map_from_pairs", 1], ["map_merge", 2], ["f64_vec_from_list", 1], ["f64_vec_len", 1], ["f64_vec_ref", 2], ["f64_vec_dot", 2], ["f64", 1], ["f64_to_int", 1], ["f64_to_str", 1], ["f64p", 1], ["f64_add", 2], ["f64_sub", 2], ["f64_mul", 2], ["f64_div", 2], ["f64_sqrt", 1], ["f64_lt", 2], ["f64_gt", 2], ["f64_eq", 2], ["pmap", 2], ["len", 1], ["at", 2], ["put", 3], ["str", 1], ["sym", 1], ["int", 1], ["i64_vecp", 1], ["i64_vec_len", 1], ["i64_vec_make", 2], ["i64_vec_from_list", 1], ["i64_vec_ref", 2], ["i64_vec_set", 3], ["i64_vec_sum", 1], ["f64_vec_add", 2], ["f64_vec_mul", 2], ["f64_vec_scale", 2], ["f64_vec_sum", 1], ["f64_vec_set", 3], ["f32_vec_make", 2], ["f32_vec_from_list", 1], ["f32_vecp", 1], ["f64_vecp", 1], ["f32_vec_len", 1], ["f32_vec_ref", 2], ["f32_vec_set", 3], ["f32_vec_dot", 2], ["f32_vec_add", 2], ["f32_vec_scale", 2], ["f32_vec_sum", 1], ["i32_vec_make", 2], ["i32_vec_from_list", 1], ["i32_vecp", 1], ["i32_vec_len", 1], ["i32_vec_ref", 2], ["i32_vec_set", 3], ["i32_vec_add", 2], ["i32_vec_dot", 2], ["i32_vec_sum", 1], ["u8_vec_make", 2], ["u8_vec_from_list", 1], ["u8_vecp", 1], ["u8_vec_len", 1], ["u8_vec_ref", 2], ["u8_vec_set", 3], ["u8_vec_find", 3], ["u8_vec_sum", 1], ["pmap_vec", 2], ["pfold", 4], ["par_run", 1], ["future", 1], ["force", 1], ["futurep", 1], ["sha256", 1], ["hmac_sha256", 2], ["xa_jit_sandbox_isolated", -1]], M0),
     M1.
 
-%% Records a referenced builtin closure label once if present in the builtin-closure table.
+%% Records a referenced builtin closure label once if present in the builtin-closure table. Every table key
+%% starts with "rt_clo_", so a non-allocating prefix test rejects all other strings before any hashing.
 xa_air_rt_add_bclo(Lbl, Tbl, Seen, Acc) ->
-    case (is_list(Lbl) andalso (not al_null(xa_sb_get(Lbl, Tbl))) andalso al_null(xa_sb_get(Lbl, Seen))) of
+    case (is_list(Lbl) andalso al_truthy(string_eq_at(Lbl, 0, "rt_clo_")) andalso al_truthy(xa_sb_has_p(Lbl, Tbl)) andalso (not al_truthy(xa_sb_has_p(Lbl, Seen)))) of
         true -> [xa_sb_put(Lbl, true, Seen) | [Lbl | Acc]];
         false -> [Seen | Acc]
     end.
@@ -3442,8 +3443,9 @@ end);
             end
     end.
 
-%% Pre-shakes raw merged runtime routines before lowering to skip dead routines, returning (rt-mod . full-lbl-map).
-xa_air_rt_shaken_mod_from_refs_opts(Target, URefs, ExtraRoots, FixEffP) ->
+%% Pre-shakes raw merged runtime routines WITHOUT lowering them, returning (data kept-rforms sigs full-lbl-map)
+%% so callers can lower the kept routines lazily (e.g. inside parallel codegen workers).
+xa_air_rt_shaken_raw_from_refs(Target, URefs, ExtraRoots) ->
     Forms = xa_air_rt_full_merged_forms(),
     Maps = xa_air_rt_raw_build_maps_and_lbls(Forms, #{}, #{}, xa_air_rt_default_sigs(), nil, #{}),
     BodyM = al_nth(0, Maps),
@@ -3456,12 +3458,86 @@ xa_air_rt_shaken_mod_from_refs_opts(Target, URefs, ExtraRoots, FixEffP) ->
     BcloTbl = xa_air_rt_bclo_table(),
     Visited = xa_air_rt_raw_worklist(Wl0, #{}, AliasM, BodyM, Target, BcloTbl),
     KeptForms = xa_air_rt_raw_filter_forms(Forms, Visited, nil),
-    Df = xa_air_rt_lower_mod_items(KeptForms, Target, Sigs, nil, nil),
+    Dr = xa_air_rt_split_mod_items(KeptForms, nil, nil),
+    [al_car(Dr), al_cdr(Dr), Sigs, LblMap].
+
+%% Pre-shakes raw merged runtime routines before lowering to skip dead routines, returning (rt-mod . full-lbl-map).
+xa_air_rt_shaken_mod_from_refs_opts(Target, URefs, ExtraRoots, FixEffP) ->
+    Raw = xa_air_rt_shaken_raw_from_refs(Target, URefs, ExtraRoots),
+    Fns0 = xa_air_rt_lower_routines(al_nth(1, Raw), Target, al_nth(2, Raw)),
     Fns = case al_truthy(FixEffP) of
-        true -> xa_air_l_fix_effects_opts(al_cdr(Df), true);
-        false -> al_cdr(Df)
+        true -> xa_air_l_fix_effects_opts(Fns0, true);
+        false -> Fns0
     end,
-    [xa_air_mk_mod("xa_rt_full", al_car(Df), Fns, ["privileged"]) | LblMap].
+    [xa_air_mk_mod("xa_rt_full", al_nth(0, Raw), Fns, ["privileged"]) | al_nth(3, Raw)].
+
+%% Splits the complete merged runtime WITHOUT lowering its routines, returning (data rforms sigs full-lbl-map);
+%% lowering each rform with `xa-air-rt-lower-routine-sigs` reproduces `xa-air-rt-full-mod-and-lbl-map` exactly.
+xa_air_rt_full_raw_and_lbl_map() ->
+    Forms = xa_air_rt_full_merged_forms(),
+    Sigs = xa_air_rt_scan_mod_sigs(Forms, xa_air_rt_default_sigs()),
+    Dr = xa_air_rt_split_mod_items(Forms, nil, nil),
+    [al_car(Dr), al_cdr(Dr), Sigs, xa_air_rt_add_tramp_lbls(xa_air_rt_hdr_lbl_loop(Forms, #{}))].
+
+%% Builds a name -> t membership map over raw (routine ...) forms (stands in for lowered-function lookups).
+xa_air_rt_rform_names_map(Rforms, M) ->
+    case (Rforms =:= nil orelse Rforms =:= []) of
+        true -> M;
+        false ->
+            Nm = xa_air_rt_routine_name(al_car(Rforms)),
+            xa_air_rt_rform_names_map(al_cdr(Rforms), case is_list(Nm) of
+    true -> xa_sb_put(Nm, true, M);
+    false -> M
+end)
+    end.
+
+%% Returns one lowered function's distinct builtin-closure labels in first-occurrence order (per-function slice
+%% of `xa-air-rt-collect-fns-bclos`, so parallel workers can scan their own functions).
+xa_air_rt_fn_bclo_list(Fn, Tbl) ->
+    Blks = xa_air_fn_blocks(Fn),
+    lists:reverse(al_cdr(xa_air_rt_collect_blks_bclos(Blks, 0, xa_air_v_nblks(Blks), Tbl, #{}, nil))).
+
+%% Per-function builtin-closure label lists for a lowered function list (module order).
+xa_air_rt_fns_bclo_lists(Fns, Tbl, Acc) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> lists:reverse(Acc);
+        false -> xa_air_rt_fns_bclo_lists(al_cdr(Fns), Tbl, [xa_air_rt_fn_bclo_list(al_car(Fns), Tbl) | Acc])
+    end.
+
+%% Appends the not-yet-seen labels of one ordered label list onto a (seen . acc-rev) accumulator pair.
+xa_air_rt_merge_bclo_list(Xs, Seen, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> [Seen | Acc];
+        false -> case al_truthy(xa_sb_has_p(al_car(Xs), Seen)) of
+            true -> xa_air_rt_merge_bclo_list(al_cdr(Xs), Seen, Acc);
+            false -> xa_air_rt_merge_bclo_list(al_cdr(Xs), xa_sb_put(al_car(Xs), true, Seen), [al_car(Xs) | Acc])
+        end
+    end.
+
+%% Folds per-function builtin-closure lists (in module function order) into a global (seen . acc-rev) pair,
+%% matching a sequential `xa-air-rt-collect-fns-bclos` scan of the same functions.
+xa_air_rt_merge_fn_bclo_lists(Lists, Seen, Acc) ->
+    case (Lists =:= nil orelse Lists =:= []) of
+        true -> [Seen | Acc];
+        false ->
+            M = xa_air_rt_merge_bclo_list(al_car(Lists), Seen, Acc),
+            xa_air_rt_merge_fn_bclo_lists(al_cdr(Lists), al_car(M), al_cdr(M))
+    end.
+
+%% Same result as `xa-air-rt-collect-bclo-refs` for a runtime module whose functions were scanned per function
+%% (`fn-lists`, module order) instead of materialized: then data, `cmod` data and `cmod` quotes are scanned.
+xa_air_rt_bclo_refs_from_fn_lists(FnLists, Data, Cmod, Tbl) ->
+    R0 = xa_air_rt_merge_fn_bclo_lists(FnLists, #{}, nil),
+    R1 = xa_air_rt_scan_sexp_bclos(Data, Tbl, al_car(R0), al_cdr(R0)),
+    R2 = case (Cmod =:= nil orelse Cmod =:= []) of
+        true -> R1;
+        false -> xa_air_rt_scan_sexp_bclos(xa_cmod_xcmdata(Cmod), Tbl, al_car(R1), al_cdr(R1))
+    end,
+    R3 = case (Cmod =:= nil orelse Cmod =:= []) of
+        true -> R2;
+        false -> xa_air_rt_scan_sexp_bclos(xa_cmod_xcmquos(Cmod), Tbl, al_car(R2), al_cdr(R2))
+    end,
+    lists:reverse(al_cdr(R3)).
 
 xa_air_rt_shaken_mod_and_lbl_map_opts(Target, UserLmod, ExtraRoots, FixEffP) ->
     URefs = case (UserLmod =:= nil orelse UserLmod =:= []) of

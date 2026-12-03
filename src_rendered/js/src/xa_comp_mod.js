@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 742 fns, 0 structs | 104 effectful]
+// [Alien pure view (js) | 748 fns, 0 structs | 104 effectful]
 // effects: sys-exec=2, xa-jit-call=2, io=6
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -9977,23 +9977,39 @@ function xaAirPrepCmod(forms, capsStr, shk, prof, pure, o2, contracts, traceFn) 
   return xaAirPrepCmodOpts(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, null);
 }
 
-/** Run AIR-H optimization, H-to-L lowering, and AIR-L optimization (skipping opt passes when `fast-p` is set). */
-function xaAirOptCompileHmodOpts(fastP, hmod, noInlineP) {
-  const hor = (al_truthy(fastP) ? xaAirOk(hmod) : xaAirOptHModOpts(hmod, noInlineP));
-  if (al_truthy(xaAirErrP(hor))) {
-    throw new Error(tail(hor));
+/**
+ * Fused per-function AIR-H opt -> H-to-L -> AIR-L opt over a module's functions (module order), so only one
+ * function's intermediate forms are live at a time (no materialized H-opt or H2L module).
+ */
+function xaAirOptHlFnsLoop(fns, dataKinds, acc) {
+  if ((fns === null)) {
+    return reverse(acc);
   } else {
-    const hlr = xaAirH2lMod(tail(hor));
+    return xaAirOptHlFnsLoop(tail(fns), dataKinds, cons(xaAirOptLFn(xaAirH2lFnWithData(xaAirOptHFn(head(fns)), dataKinds)), acc));
+  }
+}
+
+/**
+ * Run AIR-H optimization, H-to-L lowering, and AIR-L optimization (skipping opt passes when `fast-p` is set).
+ * The optimizing path fuses the per-function passes and runs the interprocedural effect fixpoint once on the
+ * final AIR-L functions: the intermediate H/H2L fixpoints only rewrite function effect masks, which no pass
+ * before the final fixpoint reads and which the fixpoint recomputes from instructions alone.
+ */
+function xaAirOptCompileHmodOpts(fastP, hmod, noInlineP) {
+  if (al_truthy(fastP)) {
+    const hlr = xaAirH2lMod(hmod);
     if (al_truthy(xaAirErrP(hlr))) {
       throw new Error(tail(hlr));
     } else {
-      const lor = (al_truthy(fastP) ? hlr : xaAirOptLMod(tail(hlr)));
-      if (al_truthy(xaAirErrP(lor))) {
-        throw new Error(tail(lor));
-      } else {
-        return tail(lor);
-      }
+      return tail(hlr);
     }
+  } else if ((!(pairp(hmod) && al_eq(head(hmod), sym("air-mod"))))) {
+    throw new Error("xa-air-opt-h-mod: expected air-mod record");
+  } else {
+    const hmod1 = (al_truthy(noInlineP) ? hmod : xaAirOptHInlineMod(hmod));
+    const dataKinds = xaAirH2lBuildDataKinds(xaAirModData(hmod1), new Map());
+    const lfns = xaAirLFixEffects(xaAirOptHlFnsLoop(xaAirModFuncs(hmod1), dataKinds, null));
+    return xaAirMkMod(xaAirModName(hmod1), xaAirModData(hmod1), lfns, xaAirModAttrs(hmod1));
   }
 }
 
@@ -10461,6 +10477,101 @@ function xaAirParCompileFns(funcs, modData, fnLblMap, dataMap, cmod, fastRaP, ss
     return xaParMergeChunksOpts(resVec, 0n, cmodp, 4194304n, pos0a, nth(1n, sst0), acc0a, xaCmodXcmcold(cmodp), xaCmodXcmsyms(cmodp), xaCmodXcmsymord(cmodp), xaCmodXcmstrs(cmodp), xaCmodXcmstrord(cmodp), xaCmodXcmbigs(cmodp), xaCmodXcmbigord(cmodp), xaCmodXcmquos(cmodp), xaCmodXcmdata(cmodp), true);
   } else {
     return xaAirCompileFnsLoop(funcs, fnLblMap, dataMap, cmod, fastRaP, sst0);
+  }
+}
+
+/**
+ * Worker inner loop lowering each raw runtime routine just before compiling it (so only one routine's AIR is live),
+ * recording its builtin-closure labels when `bclo-tbl` is set; codegen matches `xa-air-par-compile-chunk-loop`.
+ */
+function xaAirParRtLowerCompileLoop(rforms, targetS, sigs, bcloTbl, fnLblMap, dataMap, mod, sst, sdefs, target, bacc) {
+  if ((rforms === null)) {
+    return [mod, sst, sdefs, reverse(bacc)];
+  } else {
+    const afn = xaAirRtLowerRoutineSigs(head(rforms), targetS, sigs);
+    const nbacc = ((bcloTbl === null) ? bacc : cons(xaAirRtFnBcloList(afn, bcloTbl), bacc));
+    const res = xaBeX64CompileFnWithTgt(afn, fnLblMap, dataMap, mod, null, al_bool((!(xaCmodSandboxP(mod) === null))), target);
+    if (al_truthy(xaAirErrP(res))) {
+      throw new Error(tail(res));
+    } else {
+      const payload = tail(res);
+      const irList = nth(0n, payload);
+      const newMod = nth(1n, payload);
+      const opt = (al_truthy(xaCmodSandboxP(newMod)) ? xaPeepholeForMod(irList, newMod) : xaPeepholeO2(irList));
+      const nsst = xaStreamAddFnIr(opt, 0n, sst);
+      const nsdefs = xaParCollectStrDefs(opt, nth(1n, nsst), sdefs);
+      return xaAirParRtLowerCompileLoop(tail(rforms), targetS, sigs, bcloTbl, fnLblMap, dataMap, xaParResetCode(newMod), nsst, nsdefs, target, nbacc);
+    }
+  }
+}
+
+/**
+ * Parallel worker fusing runtime routine lowering with x86-64 codegen; returns the `xa-air-par-compile-chunk`
+ * record plus a 12th element: the chunk's per-routine builtin-closure label lists (nil when not collected).
+ */
+function xaAirParRtLowerCompileChunk(task) {
+  const baseId = nth(0n, task);
+  const chunkRforms = nth(1n, task);
+  const mod1b = nth(2n, task);
+  const fnLblMap = nth(3n, task);
+  const dataMap = nth(4n, task);
+  const sigs = nth(5n, task);
+  const opts = nth(6n, task);
+  const m0 = xaCmodUpd(mod1b, _code, null, _cold, null, _id, baseId, _lams, null, _symord, null, _strord, null, _bigord, null, _quos, null, _data, null);
+  const target = xaAirRaTargetX64();
+  const res = xaAirParRtLowerCompileLoop(chunkRforms, head(opts), sigs, tail(opts), fnLblMap, dataMap, m0, xaStreamNew(0n, null), null, target, null);
+  const mf = nth(0n, res);
+  const csst = nth(1n, res);
+  const cpos0 = head(csst);
+  const cpad = xaAlign16Pad(cpos0);
+  const cpos = al_wrap((cpos0 + cpad));
+  const cacc = xaPushNops(cpad, nth(2n, csst));
+  const packed = xaParPackCacc(cacc, 0n, null, null);
+  return [cpos, nth(0n, packed), nth(1n, packed), nth(2n, packed), nth(2n, res), xaCmodXcmcold(mf), xaCmodXcmsymord(mf), xaCmodXcmstrord(mf), xaCmodXcmbigord(mf), xaCmodXcmquos(mf), xaCmodXcmdata(mf), nth(3n, res)];
+}
+
+/** Re-interleaves the per-chunk lists (element 11 of each round-robin worker result) back into module order. */
+function xaAirRrUnchunkLoop(cvecs, j, n, nworkers, acc) {
+  if ((j >= n)) {
+    return reverse(acc);
+  } else {
+    return xaAirRrUnchunkLoop(cvecs, al_wrap((j + 1n)), n, nworkers, cons(al_at(al_at(cvecs, al_mod(j, nworkers)), al_div(j, nworkers)), acc));
+  }
+}
+
+/** Collects element 11 of every worker result as a vector per chunk (index = round-robin position). */
+function xaAirRrChunkVecsLoop(resVec, idx, acc) {
+  if ((idx >= al_len(resVec))) {
+    return xaAirListToVec(reverse(acc));
+  } else {
+    return xaAirRrChunkVecsLoop(resVec, al_wrap((idx + 1n)), cons(xaAirListToVec(nth(11n, al_at(resVec, idx))), acc));
+  }
+}
+
+/**
+ * Lower raw runtime routines and compile them like `xa-air-par-compile-fns` (identical code, IDs and chunking),
+ * but with lowering fused into the parallel workers instead of serialized on the main thread.
+ * Returns (cmod sst per-routine-bclo-lists-in-module-order); the lists are nil when `bclo-tbl` is nil.
+ */
+function xaAirParLowerCompileRt(rforms, targetS, sigs, bcloTbl, modData, fnLblMap, dataMap, cmod, sst0) {
+  const n = xaListLen(rforms);
+  if (((n >= 48n) && (xaCmodSandboxP(cmod) === null))) {
+    const cmodp = xaAirPreinternDataLoop(modData, cmod);
+    const cmodw = xaAirStripCmodWorker(cmodp, xaCmodXcmprof(cmodp));
+    const nworkers = 8n;
+    const id0 = xaCmodXcmid(cmodp);
+    const tasks = xaAirSplitChunksRr(rforms, nworkers, id0, 10000000n, cmodw, fnLblMap, dataMap, sigs, cons(targetS, bcloTbl));
+    const resVec = pmapVec(xaAirParRtLowerCompileChunk, tasks);
+    const pos0 = head(sst0);
+    const pad0 = xaAlign16Pad(pos0);
+    const pos0a = al_wrap((pos0 + pad0));
+    const acc0a = xaPushNops(pad0, nth(2n, sst0));
+    const mpr = xaParMergeChunksOpts(resVec, 0n, cmodp, 4194304n, pos0a, nth(1n, sst0), acc0a, xaCmodXcmcold(cmodp), xaCmodXcmsyms(cmodp), xaCmodXcmsymord(cmodp), xaCmodXcmstrs(cmodp), xaCmodXcmstrord(cmodp), xaCmodXcmbigs(cmodp), xaCmodXcmbigord(cmodp), xaCmodXcmquos(cmodp), xaCmodXcmdata(cmodp), true);
+    return [head(mpr), tail(mpr), ((bcloTbl === null) ? null : xaAirRrUnchunkLoop(xaAirRrChunkVecsLoop(resVec, 0n, null), 0n, n, nworkers, null))];
+  } else {
+    const fns = xaAirRtLowerRoutines(rforms, targetS, sigs);
+    const cpr = xaAirCompileFnsLoop(fns, fnLblMap, dataMap, cmod, null, sst0);
+    return [head(cpr), tail(cpr), ((bcloTbl === null) ? null : xaAirRtFnsBcloLists(fns, bcloTbl, null))];
   }
 }
 
@@ -11438,12 +11549,15 @@ function xaAirM4bExtraRoots(cmod, bcloRefs, bcloTbl) {
   return xaAirM4bExtraRootsOpts(cmod, bcloRefs, bcloTbl, null);
 }
 
-/** Emit minimal fallback stubs for shaken-out JIT/sandbox CLI entrypoints (`rt_sandbox_worker_main`, `rt_w2s_jit_cli_*`) in non-JIT M4b builds. */
-function xaAirM4bNonjitStubsIr(rtFns) {
+/**
+ * Emit minimal fallback stubs for shaken-out JIT/sandbox CLI entrypoints (`rt_sandbox_worker_main`, `rt_w2s_jit_cli_*`) in non-JIT M4b builds.
+ * `rt-names` is the name -> t membership map of the kept runtime routines.
+ */
+function xaAirM4bNonjitStubsIr(rtNames) {
   const a0 = null;
-  const a1 = ((xaAirRtFindFn(rtFns, "rt_sandbox_worker_main") === null) ? xaAsm(a0, label("rt_sandbox_worker_main"), movRi(7n, 1n), movRi(0n, 231n), syscall()) : a0);
-  const a2 = ((xaAirRtFindFn(rtFns, "rt_w2s_jit_cli_exec") === null) ? xaAsm(a1, label("rt_w2s_jit_cli_exec"), movRi(7n, 1n), movRi(0n, 231n), syscall()) : a1);
-  const a3 = ((xaAirRtFindFn(rtFns, "rt_w2s_jit_cli_cleanup") === null) ? xaAsm(a2, label("rt_w2s_jit_cli_cleanup"), ret()) : a2);
+  const a1 = ((xaSbHasP("rt_sandbox_worker_main", rtNames) === null) ? xaAsm(a0, label("rt_sandbox_worker_main"), movRi(7n, 1n), movRi(0n, 231n), syscall()) : a0);
+  const a2 = ((xaSbHasP("rt_w2s_jit_cli_exec", rtNames) === null) ? xaAsm(a1, label("rt_w2s_jit_cli_exec"), movRi(7n, 1n), movRi(0n, 231n), syscall()) : a1);
+  const a3 = ((xaSbHasP("rt_w2s_jit_cli_cleanup", rtNames) === null) ? xaAsm(a2, label("rt_w2s_jit_cli_cleanup"), ret()) : a2);
   return reverse(a3);
 }
 
@@ -11574,31 +11688,34 @@ function xaAirM4bStage2RtFromRefs(uRefs, cmod0b, usesJitP, bcloRefs0, hasQuosP) 
   const bcloTbl = xaAirRtBcloTable();
   const er0 = (al_truthy(usesJitP) ? null : xaAirM4bExtraRootsOpts(cmod0b, bcloRefs0, bcloTbl, null));
   const extraRoots = (((!al_truthy(usesJitP)) && al_truthy(hasQuosP)) ? cons("rt_b_cons", cons("rt_b_map_from_pairs", cons("rt_b_f64", cons("rt_cstr_to_num", er0)))) : er0);
-  const rtPr = (al_truthy(usesJitP) ? xaAirRtFullModAndLblMap("x86-64") : (() => {
-  const pr1 = xaAirRtShakenModFromRefsOpts("x86-64", uRefs, extraRoots, null);
-  if (((!(xaAirRtFindFn(xaAirModFuncs(head(pr1)), "rt_b_xa_jit_sandbox_isolated") === null)) && (xaAirRtFindFn(xaAirModFuncs(head(pr1)), "rt_sandbox_worker_main") === null))) {
-    return cons(head(xaAirRtShakenModFromRefsOpts("x86-64", uRefs, cons("rt_sandbox_worker_main", extraRoots), null)), tail(pr1));
+  const raw = (al_truthy(usesJitP) ? xaAirRtFullRawAndLblMap() : (() => {
+  const r1 = xaAirRtShakenRawFromRefs("x86-64", uRefs, extraRoots);
+  const nm1 = xaAirRtRformNamesMap(nth(1n, r1), new Map());
+  if ((al_truthy(xaSbHasP("rt_b_xa_jit_sandbox_isolated", nm1)) && (!(al_truthy(xaSbHasP("rt_sandbox_worker_main", nm1)))))) {
+    const r2 = xaAirRtShakenRawFromRefs("x86-64", uRefs, cons("rt_sandbox_worker_main", extraRoots));
+    return xaAppendFast(r2, [xaAirRtRformNamesMap(nth(1n, r2), new Map())]);
   } else {
-    return pr1;
+    return xaAppendFast(r1, [nm1]);
   }
 })());
-  const rtMod = head(rtPr);
-  const rtFnLblMap = tail(rtPr);
-  const bcloRefs = (al_truthy(usesJitP) ? mapKeys(bcloTbl) : xaAirM4bMergeBclos(bcloRefs0, xaAirRtCollectBcloRefs(rtMod, cmod0b)));
+  const rtData = nth(0n, raw);
+  const rtRforms = nth(1n, raw);
+  const rtFnLblMap = nth(3n, raw);
   const sst0 = xaStreamNew(176n, null);
   const sst1a = xaStreamAddIr(xaAirM4bTrampolineIr(), 4194304n, sst0);
   const sst1 = (al_truthy(usesJitP) ? xaStreamAddIr(xaAirM4bJitCompatIr(), 4194304n, sst1a) : (() => {
-  const stubs = xaAirM4bNonjitStubsIr(xaAirModFuncs(rtMod));
+  const stubs = xaAirM4bNonjitStubsIr(nth(4n, raw));
   if ((stubs === null)) {
     return sst1a;
   } else {
     return xaStreamAddIr(stubs, 4194304n, sst1a);
   }
 })());
-  const rtDm = xaBeX64BuildDataMapLoop(xaAirModData(rtMod), new Map());
-  const rpr = xaAirParCompileFns(xaAirModFuncs(rtMod), xaAirModData(rtMod), rtFnLblMap, rtDm, cmod0b, null, sst1);
-  const cmod0d = head(rpr);
-  const sst2 = tail(rpr);
+  const rtDm = xaBeX64BuildDataMapLoop(rtData, new Map());
+  const rpr = xaAirParLowerCompileRt(rtRforms, "x86-64", nth(2n, raw), (al_truthy(usesJitP) ? null : bcloTbl), rtData, rtFnLblMap, rtDm, cmod0b, sst1);
+  const cmod0d = nth(0n, rpr);
+  const sst2 = nth(1n, rpr);
+  const bcloRefs = (al_truthy(usesJitP) ? mapKeys(bcloTbl) : xaAirM4bMergeBclos(bcloRefs0, xaAirRtBcloRefsFromFnLists(nth(2n, rpr), rtData, cmod0b, bcloTbl)));
   const jitSyms = (al_truthy(usesJitP) ? (() => {
   const rtData0 = xaAirM4bRtDataOpts(bcloRefs, null);
   const defLbls = xaAirM4bCollectDataLbls(rtData0, xaLblPut("xa_bss_base", true, nth(1n, sst2)));

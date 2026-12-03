@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 205 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 213 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -99,17 +99,17 @@ def xa_air_rt_del_sym_loop(xs, nm, acc):
     else:
         return xa_air_rt_del_sym_loop(tail(xs), nm, cons(head(xs), acc))
 
-# Allocates a fresh 4-slot hot / 12-slot cold SSA lowering state for one Alien-S v2 routine.
+# Allocates a fresh 7-slot hot / 9-slot cold SSA lowering state for one Alien-S v2 routine.
 def xa_air_rt_mk_st(target, fn_sigs, fn_rets):
-    return [0, None, None, [None, 0, {}, 0, {}, {}, {}, None, target, fn_sigs, fn_rets, None]]
+    return [0, None, None, [0, {}, {}, {}, None, target, fn_sigs, fn_rets, None], 0, {}, None]
 
 # Reports whether the lowerer currently has an open basic block accepting instructions.
 def xa_air_rt_st_open_p(st):
-    return al_bool((not (st[3][0] is None)))
+    return al_bool((not (st[6] is None)))
 
 # Returns the label name of the currently open basic block, or nil when closed.
 def xa_air_rt_st_bname(st):
-    b = st[3][0]
+    b = st[6]
     if (b is None):
         return None
     else:
@@ -117,7 +117,7 @@ def xa_air_rt_st_bname(st):
 
 # Returns the SSA block-parameter list of the currently open basic block, or nil when closed.
 def xa_air_rt_st_bparams(st):
-    b = st[3][0]
+    b = st[6]
     if (b is None):
         return None
     else:
@@ -125,7 +125,7 @@ def xa_air_rt_st_bparams(st):
 
 # Returns the attribute list (e.g. loop-header) of the currently open basic block.
 def xa_air_rt_st_battrs(st):
-    b = st[3][0]
+    b = st[6]
     if (b is None):
         return None
     else:
@@ -143,89 +143,84 @@ def xa_air_rt_st_fblks(st):
 def xa_air_rt_st_vid(st):
     return st[0]
 
-# Returns the next basic-block-ID counter from the cold state.
+# Returns the next basic-block-ID counter from the hot state.
 def xa_air_rt_st_bid(st):
-    return st[3][1]
+    return st[4]
 
 # Returns the map of already-allocated SSA value and block names to prevent collisions.
 def xa_air_rt_st_used(st):
-    return st[3][2]
+    return st[5]
 
 # Returns the next lexical variable slot-ID counter from the cold state.
 def xa_air_rt_st_sid(st):
-    return st[3][3]
+    return st[3][0]
 
 # Returns the lexical variable-name to slot-ID map active at the current program point.
 def xa_air_rt_st_env(st):
-    return st[3][4]
+    return st[3][1]
 
 # Returns the slot-ID to AIR type map for all lexical variables in the current routine.
 def xa_air_rt_st_stys(st):
-    return st[3][5]
+    return st[3][2]
 
 # Returns the current SSA operand map (slot-ID -> AIR operand) tracking mutable variable versions.
 def xa_air_rt_st_svals(st):
-    return st[3][6]
+    return st[3][3]
 
 # Returns the stack of enclosing while-loop descriptors used to lower break and continue.
 def xa_air_rt_st_loops(st):
-    return st[3][7]
+    return st[3][4]
 
 # Returns the compilation target string ("x86-64", "aarch64", or "portable") for impl selection.
 def xa_air_rt_st_target(st):
-    return st[3][8]
+    return st[3][5]
 
 # Returns the module-wide routine-name to return-type-list map for call lowering.
 def xa_air_rt_st_sigs(st):
-    return st[3][9]
+    return st[3][6]
 
 # Returns the declared return-type list of the routine currently being lowered.
 def xa_air_rt_st_rets(st):
-    return st[3][10]
+    return st[3][7]
 
 # Returns the ordered list of in-scope lexical slot IDs eligible for join-point block parameters.
 def xa_air_rt_st_asids(st):
-    return st[3][11]
+    return st[3][8]
 
-# Functionally replaces the 12-slot cold state vector while keeping hot counters and block lists.
+# Functionally replaces the 9-slot cold state vector while keeping all hot slots.
 def xa_air_rt_st_with_cold(st, ncold):
-    return [st[0], st[1], st[2], ncold]
+    return [st[0], st[1], st[2], ncold, st[4], st[5], st[6]]
 
 # Updates the open basic block descriptor, current instruction list, and closed block list.
 def xa_air_rt_st_set_blk(st, cbid, bname, bparams, battrs, insts_rev, fblks_rev):
-    c = st[3]
-    cblk = (None if (cbid is None) else [bname, bparams, battrs])
-    nc = [cblk, c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11]]
-    return [st[0], insts_rev, fblks_rev, nc]
+    return [st[0], insts_rev, fblks_rev, st[3], st[4], st[5], (None if (cbid is None) else [bname, bparams, battrs])]
 
 # Updates the SSA value/block ID counters and reserved-name set after allocating a fresh name.
 def xa_air_rt_st_set_ids(st, vid, bid, used):
-    c = st[3]
-    nc = [c[0], bid, used, c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11]]
-    return [vid, st[1], st[2], nc]
+    return [vid, st[1], st[2], st[3], bid, used, st[6]]
 
 # Replaces lexical environment, slot-type/value maps, and active slot-ID list on scope changes.
 def xa_air_rt_st_set_vars(st, sid_cnt, env, stys, svals, asids):
     c = st[3]
-    return xa_air_rt_st_with_cold(st, [c[0], c[1], c[2], sid_cnt, env, stys, svals, c[7], c[8], c[9], c[10], asids])
+    return xa_air_rt_st_with_cold(st, [sid_cnt, env, stys, svals, c[4], c[5], c[6], c[7], asids])
 
 # Replaces only the current slot-ID to SSA-operand map (used on set! and CFG joins).
 def xa_air_rt_st_set_svals(st, svals):
     c = st[3]
-    return xa_air_rt_st_with_cold(st, [c[0], c[1], c[2], c[3], c[4], c[5], svals, c[7], c[8], c[9], c[10], c[11]])
+    return xa_air_rt_st_with_cold(st, [c[0], c[1], c[2], svals, c[4], c[5], c[6], c[7], c[8]])
 
 # Replaces the active while-loop stack when entering or leaving a loop body.
 def xa_air_rt_st_set_loops(st, loops):
     c = st[3]
-    return xa_air_rt_st_with_cold(st, [c[0], c[1], c[2], c[3], c[4], c[5], c[6], loops, c[8], c[9], c[10], c[11]])
+    return xa_air_rt_st_with_cold(st, [c[0], c[1], c[2], c[3], loops, c[5], c[6], c[7], c[8]])
 
 # Probes prefixed numeric candidates until finding an unused SSA value or block name.
 def xa_air_rt_fresh_name_loop(pfx, id, used):
     cand = (pfx + number_to_string(id))
-    if (xa_sb_get(cand, used) is None):
-        return [cand, al_wrap((id + 1)), xa_sb_put(cand, True, used)]
-    else:
+    if al_truthy(xa_sb_has_p(cand, used)):
         return xa_air_rt_fresh_name_loop(pfx, al_wrap((id + 1)), used)
+    else:
+        return [cand, al_wrap((id + 1)), xa_sb_put(cand, True, used)]
 
 # Allocates a collision-free SSA value name with the given prefix and advances the value counter.
 def xa_air_rt_fresh_val(pfx, st):
@@ -246,7 +241,7 @@ def xa_air_rt_push_inst(ins, st):
     if (not al_truthy(xa_air_rt_st_open_p(st))):
         return st
     else:
-        return [st[0], cons(ins, st[1]), st[2], st[3]]
+        return [st[0], cons(ins, st[1]), st[2], st[3], st[4], st[5], st[6]]
 
 # Finalizes the open basic block with its terminator and pushes it onto the closed-blocks list.
 def xa_air_rt_close_blk(term, st):
@@ -256,12 +251,14 @@ def xa_air_rt_close_blk(term, st):
         fb = [xa_air_rt_st_bname(st), xa_air_rt_st_bparams(st), reverse(xa_air_rt_st_insts(st)), term, xa_air_rt_st_battrs(st)]
         return xa_air_rt_st_set_blk(st, None, None, None, None, None, cons(fb, xa_air_rt_st_fblks(st)))
 
-# Emits a single-result AIR instruction with attributes, returning ((var . ty) . next-state).
+# Emits a single-result AIR instruction with attributes, returning ((var . ty) . next-state); the fresh
+# name and the instruction push share one hot-state rebuild (the push is dropped in unreachable code).
 def xa_air_rt_emit1_attrs(pfx, ty, op, args, attrs, st):
-    vr = xa_air_rt_fresh_val(pfx, st)
-    vn = head(vr)
+    r = xa_air_rt_fresh_name_loop(pfx, st[0], st[5])
+    vn = head(r)
     ins = xa_air_mk_inst([[vn, ty]], op, args, None, None, attrs)
-    return cons(cons([sym("var"), vn], ty), xa_air_rt_push_inst(ins, tail(vr)))
+    insts = (st[1] if (st[6] is None) else cons(ins, st[1]))
+    return cons(cons([sym("var"), vn], ty), [nth(1, r), insts, st[2], st[3], st[4], nth(2, r), st[6]])
 
 # Emits a single-result AIR instruction without extra attributes, returning ((var . ty) . next-state).
 def xa_air_rt_emit1(pfx, ty, op, args, st):
@@ -2393,9 +2390,10 @@ def xa_air_rt_bclo_table():
     m1 = xa_air_rt_bclo_add_specs([["bytes_skip_ws", 2], ["bytes_scan_atom", 2], ["bytes_find_byte", 3], ["bytes_i64_at", 2], ["slice", 3], ["slicep", 1], ["slice_len", 1], ["slice_ref", 2], ["slice_to_string", 1], ["slice_to_symbol", 1], ["slice_eq", 2], ["map_from_pairs", 1], ["map_merge", 2], ["f64_vec_from_list", 1], ["f64_vec_len", 1], ["f64_vec_ref", 2], ["f64_vec_dot", 2], ["f64", 1], ["f64_to_int", 1], ["f64_to_str", 1], ["f64p", 1], ["f64_add", 2], ["f64_sub", 2], ["f64_mul", 2], ["f64_div", 2], ["f64_sqrt", 1], ["f64_lt", 2], ["f64_gt", 2], ["f64_eq", 2], ["pmap", 2], ["len", 1], ["at", 2], ["put", 3], ["str", 1], ["sym", 1], ["int", 1], ["i64_vecp", 1], ["i64_vec_len", 1], ["i64_vec_make", 2], ["i64_vec_from_list", 1], ["i64_vec_ref", 2], ["i64_vec_set", 3], ["i64_vec_sum", 1], ["f64_vec_add", 2], ["f64_vec_mul", 2], ["f64_vec_scale", 2], ["f64_vec_sum", 1], ["f64_vec_set", 3], ["f32_vec_make", 2], ["f32_vec_from_list", 1], ["f32_vecp", 1], ["f64_vecp", 1], ["f32_vec_len", 1], ["f32_vec_ref", 2], ["f32_vec_set", 3], ["f32_vec_dot", 2], ["f32_vec_add", 2], ["f32_vec_scale", 2], ["f32_vec_sum", 1], ["i32_vec_make", 2], ["i32_vec_from_list", 1], ["i32_vecp", 1], ["i32_vec_len", 1], ["i32_vec_ref", 2], ["i32_vec_set", 3], ["i32_vec_add", 2], ["i32_vec_dot", 2], ["i32_vec_sum", 1], ["u8_vec_make", 2], ["u8_vec_from_list", 1], ["u8_vecp", 1], ["u8_vec_len", 1], ["u8_vec_ref", 2], ["u8_vec_set", 3], ["u8_vec_find", 3], ["u8_vec_sum", 1], ["pmap_vec", 2], ["pfold", 4], ["par_run", 1], ["future", 1], ["force", 1], ["futurep", 1], ["sha256", 1], ["hmac_sha256", 2], ["xa_jit_sandbox_isolated", -1]], m0)
     return m1
 
-# Records a referenced builtin closure label once if present in the builtin-closure table.
+# Records a referenced builtin closure label once if present in the builtin-closure table. Every table key
+# starts with "rt_clo_", so a non-allocating prefix test rejects all other strings before any hashing.
 def xa_air_rt_add_bclo(lbl, tbl, seen, acc):
-    if (stringp(lbl) and (not (xa_sb_get(lbl, tbl) is None)) and (xa_sb_get(lbl, seen) is None)):
+    if (stringp(lbl) and al_truthy(string_eq_at(lbl, 0, "rt_clo_")) and al_truthy(xa_sb_has_p(lbl, tbl)) and (not al_truthy(xa_sb_has_p(lbl, seen)))):
         return cons(xa_sb_put(lbl, True, seen), cons(lbl, acc))
     else:
         return cons(seen, acc)
@@ -2800,8 +2798,9 @@ def xa_air_rt_raw_filter_forms(forms, visited, acc):
         else:
             return xa_air_rt_raw_filter_forms(tail(forms), visited, cons(f, acc))
 
-# Pre-shakes raw merged runtime routines before lowering to skip dead routines, returning (rt-mod . full-lbl-map).
-def xa_air_rt_shaken_mod_from_refs_opts(target, u_refs, extra_roots, fix_eff_p):
+# Pre-shakes raw merged runtime routines WITHOUT lowering them, returning (data kept-rforms sigs full-lbl-map)
+# so callers can lower the kept routines lazily (e.g. inside parallel codegen workers).
+def xa_air_rt_shaken_raw_from_refs(target, u_refs, extra_roots):
     forms = xa_air_rt_full_merged_forms()
     maps = xa_air_rt_raw_build_maps_and_lbls(forms, {}, {}, xa_air_rt_default_sigs(), None, {})
     body_m = nth(0, maps)
@@ -2814,9 +2813,71 @@ def xa_air_rt_shaken_mod_from_refs_opts(target, u_refs, extra_roots, fix_eff_p):
     bclo_tbl = xa_air_rt_bclo_table()
     visited = xa_air_rt_raw_worklist(wl0, {}, alias_m, body_m, target, bclo_tbl)
     kept_forms = xa_air_rt_raw_filter_forms(forms, visited, None)
-    df = xa_air_rt_lower_mod_items(kept_forms, target, sigs, None, None)
-    fns = (xa_air_l_fix_effects_opts(tail(df), True) if al_truthy(fix_eff_p) else tail(df))
-    return cons(xa_air_mk_mod("xa_rt_full", head(df), fns, ["privileged"]), lbl_map)
+    dr = xa_air_rt_split_mod_items(kept_forms, None, None)
+    return [head(dr), tail(dr), sigs, lbl_map]
+
+# Pre-shakes raw merged runtime routines before lowering to skip dead routines, returning (rt-mod . full-lbl-map).
+def xa_air_rt_shaken_mod_from_refs_opts(target, u_refs, extra_roots, fix_eff_p):
+    raw = xa_air_rt_shaken_raw_from_refs(target, u_refs, extra_roots)
+    fns0 = xa_air_rt_lower_routines(nth(1, raw), target, nth(2, raw))
+    fns = (xa_air_l_fix_effects_opts(fns0, True) if al_truthy(fix_eff_p) else fns0)
+    return cons(xa_air_mk_mod("xa_rt_full", nth(0, raw), fns, ["privileged"]), nth(3, raw))
+
+# Splits the complete merged runtime WITHOUT lowering its routines, returning (data rforms sigs full-lbl-map);
+# lowering each rform with `xa-air-rt-lower-routine-sigs` reproduces `xa-air-rt-full-mod-and-lbl-map` exactly.
+def xa_air_rt_full_raw_and_lbl_map():
+    forms = xa_air_rt_full_merged_forms()
+    sigs = xa_air_rt_scan_mod_sigs(forms, xa_air_rt_default_sigs())
+    dr = xa_air_rt_split_mod_items(forms, None, None)
+    return [head(dr), tail(dr), sigs, xa_air_rt_add_tramp_lbls(xa_air_rt_hdr_lbl_loop(forms, {}))]
+
+# Builds a name -> t membership map over raw (routine ...) forms (stands in for lowered-function lookups).
+def xa_air_rt_rform_names_map(rforms, m):
+    if (rforms is None):
+        return m
+    else:
+        nm = xa_air_rt_routine_name(head(rforms))
+        return xa_air_rt_rform_names_map(tail(rforms), (xa_sb_put(nm, True, m) if stringp(nm) else m))
+
+# Returns one lowered function's distinct builtin-closure labels in first-occurrence order (per-function slice
+# of `xa-air-rt-collect-fns-bclos`, so parallel workers can scan their own functions).
+def xa_air_rt_fn_bclo_list(fn, tbl):
+    blks = xa_air_fn_blocks(fn)
+    return reverse(tail(xa_air_rt_collect_blks_bclos(blks, 0, xa_air_v_nblks(blks), tbl, {}, None)))
+
+# Per-function builtin-closure label lists for a lowered function list (module order).
+def xa_air_rt_fns_bclo_lists(fns, tbl, acc):
+    if (fns is None):
+        return reverse(acc)
+    else:
+        return xa_air_rt_fns_bclo_lists(tail(fns), tbl, cons(xa_air_rt_fn_bclo_list(head(fns), tbl), acc))
+
+# Appends the not-yet-seen labels of one ordered label list onto a (seen . acc-rev) accumulator pair.
+def xa_air_rt_merge_bclo_list(xs, seen, acc):
+    if (xs is None):
+        return cons(seen, acc)
+    elif al_truthy(xa_sb_has_p(head(xs), seen)):
+        return xa_air_rt_merge_bclo_list(tail(xs), seen, acc)
+    else:
+        return xa_air_rt_merge_bclo_list(tail(xs), xa_sb_put(head(xs), True, seen), cons(head(xs), acc))
+
+# Folds per-function builtin-closure lists (in module function order) into a global (seen . acc-rev) pair,
+# matching a sequential `xa-air-rt-collect-fns-bclos` scan of the same functions.
+def xa_air_rt_merge_fn_bclo_lists(lists, seen, acc):
+    if (lists is None):
+        return cons(seen, acc)
+    else:
+        m = xa_air_rt_merge_bclo_list(head(lists), seen, acc)
+        return xa_air_rt_merge_fn_bclo_lists(tail(lists), head(m), tail(m))
+
+# Same result as `xa-air-rt-collect-bclo-refs` for a runtime module whose functions were scanned per function
+# (`fn-lists`, module order) instead of materialized: then data, `cmod` data and `cmod` quotes are scanned.
+def xa_air_rt_bclo_refs_from_fn_lists(fn_lists, data, cmod, tbl):
+    r0 = xa_air_rt_merge_fn_bclo_lists(fn_lists, {}, None)
+    r1 = xa_air_rt_scan_sexp_bclos(data, tbl, head(r0), tail(r0))
+    r2 = (r1 if (cmod is None) else xa_air_rt_scan_sexp_bclos(xa_cmod_xcmdata(cmod), tbl, head(r1), tail(r1)))
+    r3 = (r2 if (cmod is None) else xa_air_rt_scan_sexp_bclos(xa_cmod_xcmquos(cmod), tbl, head(r2), tail(r2)))
+    return reverse(tail(r3))
 
 def xa_air_rt_shaken_mod_and_lbl_map_opts(target, user_lmod, extra_roots, fix_eff_p):
     u_refs = (None if (user_lmod is None) else xa_air_rt_shake_scan_mod_fns(xa_air_mod_funcs(user_lmod), None))
