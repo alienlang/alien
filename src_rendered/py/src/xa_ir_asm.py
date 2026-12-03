@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 482 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 485 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -387,6 +387,8 @@ def xa_op_id_v(op: str) -> int:
         return 109
     elif al_equal(op, "vfmadd231pd-yyy"):
         return 110
+    elif al_equal(op, "vfmadd231sd-xxx"):
+        return 161
     elif al_equal(op, "vbroadcastsd-ym"):
         return 111
     elif al_equal(op, "vextractf128-xyi"):
@@ -408,6 +410,8 @@ def xa_op_id_v2(op: str) -> int:
         return 124
     elif al_equal(op, "vfmadd231ps-yyy"):
         return 125
+    elif al_equal(op, "vfmadd231ss-xxx"):
+        return 162
     elif al_equal(op, "vbroadcastss-ym"):
         return 126
     elif al_equal(op, "vmovdqu-ym"):
@@ -429,7 +433,7 @@ def xa_op_id_v2(op: str) -> int:
     else:
         return xa_op_id_bad(op)
 
-# Dispatch an IR mnemonic string (or passthrough integer ID) by first byte to its numeric opcode 0..160.
+# Dispatch an IR mnemonic string (or passthrough integer ID) by first byte to its numeric opcode.
 def xa_op_id(op) -> int:
     if numberp(op):
         return op
@@ -559,6 +563,8 @@ def xa_op_id(op) -> int:
         elif al_equal(__xar_case_k, 120):
             if al_equal(op, "xor-rr"):
                 return 27
+            elif al_equal(op, "xor-rr32"):
+                return 163
             elif al_equal(op, "xor-ri"):
                 return 33
             elif al_equal(op, "xgetbv"):
@@ -3319,7 +3325,7 @@ def xa_o2_thread_inst(ins, ftbl):
 # forwarded across: returns its destination register, -1 if it writes only flags, or nil if it is not such an op.
 def xa_peep_fwd_dst(x):
     __xar_case_k = head(x)
-    if al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 77) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44):
+    if al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 77) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 163):
         return nth(1, x)
     elif al_equal(__xar_case_k, 10) or al_equal(__xar_case_k, 13) or al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 28):
         return -1
@@ -3399,9 +3405,9 @@ def xa_peep_o2_fold_lea(prev, ins, op2, acc, next_ins):
 def xa_peep_op_modifies_reg_p(ins, reg):
     op = head(ins)
     __xar_case_k = op
-    if al_equal(__xar_case_k, 3) or al_equal(__xar_case_k, 10) or al_equal(__xar_case_k, 13) or al_equal(__xar_case_k, 17) or al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 39) or al_equal(__xar_case_k, 41) or al_equal(__xar_case_k, 43) or al_equal(__xar_case_k, 45) or al_equal(__xar_case_k, 71) or al_equal(__xar_case_k, 75) or al_equal(__xar_case_k, 136) or al_equal(__xar_case_k, 142) or al_equal(__xar_case_k, 144) or al_equal(__xar_case_k, 150) or al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 81) or al_equal(__xar_case_k, 82) or al_equal(__xar_case_k, 83) or al_equal(__xar_case_k, 85) or al_equal(__xar_case_k, 86) or al_equal(__xar_case_k, 87) or al_equal(__xar_case_k, 88) or al_equal(__xar_case_k, 89) or al_equal(__xar_case_k, 90) or al_equal(__xar_case_k, 91) or al_equal(__xar_case_k, 92) or al_equal(__xar_case_k, 94) or al_equal(__xar_case_k, 95) or al_equal(__xar_case_k, 96) or al_equal(__xar_case_k, 97) or al_equal(__xar_case_k, 98) or al_equal(__xar_case_k, 99) or al_equal(__xar_case_k, 100) or al_equal(__xar_case_k, 101) or al_equal(__xar_case_k, 102) or al_equal(__xar_case_k, 105) or al_equal(__xar_case_k, 106) or al_equal(__xar_case_k, 107) or al_equal(__xar_case_k, 108) or al_equal(__xar_case_k, 109) or al_equal(__xar_case_k, 110) or al_equal(__xar_case_k, 111) or al_equal(__xar_case_k, 112) or al_equal(__xar_case_k, 113) or al_equal(__xar_case_k, 114) or al_equal(__xar_case_k, 115) or al_equal(__xar_case_k, 116) or al_equal(__xar_case_k, 117) or al_equal(__xar_case_k, 118) or al_equal(__xar_case_k, 119) or al_equal(__xar_case_k, 121) or al_equal(__xar_case_k, 122) or al_equal(__xar_case_k, 123) or al_equal(__xar_case_k, 124) or al_equal(__xar_case_k, 125) or al_equal(__xar_case_k, 126) or al_equal(__xar_case_k, 127) or al_equal(__xar_case_k, 128) or al_equal(__xar_case_k, 129) or al_equal(__xar_case_k, 130) or al_equal(__xar_case_k, 131) or al_equal(__xar_case_k, 133) or al_equal(__xar_case_k, 134):
+    if al_equal(__xar_case_k, 3) or al_equal(__xar_case_k, 10) or al_equal(__xar_case_k, 13) or al_equal(__xar_case_k, 17) or al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 39) or al_equal(__xar_case_k, 41) or al_equal(__xar_case_k, 43) or al_equal(__xar_case_k, 45) or al_equal(__xar_case_k, 71) or al_equal(__xar_case_k, 75) or al_equal(__xar_case_k, 136) or al_equal(__xar_case_k, 142) or al_equal(__xar_case_k, 144) or al_equal(__xar_case_k, 150) or al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 81) or al_equal(__xar_case_k, 82) or al_equal(__xar_case_k, 83) or al_equal(__xar_case_k, 85) or al_equal(__xar_case_k, 86) or al_equal(__xar_case_k, 87) or al_equal(__xar_case_k, 88) or al_equal(__xar_case_k, 89) or al_equal(__xar_case_k, 90) or al_equal(__xar_case_k, 91) or al_equal(__xar_case_k, 92) or al_equal(__xar_case_k, 94) or al_equal(__xar_case_k, 95) or al_equal(__xar_case_k, 96) or al_equal(__xar_case_k, 97) or al_equal(__xar_case_k, 98) or al_equal(__xar_case_k, 99) or al_equal(__xar_case_k, 100) or al_equal(__xar_case_k, 101) or al_equal(__xar_case_k, 102) or al_equal(__xar_case_k, 105) or al_equal(__xar_case_k, 106) or al_equal(__xar_case_k, 107) or al_equal(__xar_case_k, 108) or al_equal(__xar_case_k, 109) or al_equal(__xar_case_k, 110) or al_equal(__xar_case_k, 111) or al_equal(__xar_case_k, 112) or al_equal(__xar_case_k, 113) or al_equal(__xar_case_k, 114) or al_equal(__xar_case_k, 115) or al_equal(__xar_case_k, 116) or al_equal(__xar_case_k, 117) or al_equal(__xar_case_k, 118) or al_equal(__xar_case_k, 119) or al_equal(__xar_case_k, 121) or al_equal(__xar_case_k, 122) or al_equal(__xar_case_k, 123) or al_equal(__xar_case_k, 124) or al_equal(__xar_case_k, 125) or al_equal(__xar_case_k, 126) or al_equal(__xar_case_k, 127) or al_equal(__xar_case_k, 128) or al_equal(__xar_case_k, 129) or al_equal(__xar_case_k, 130) or al_equal(__xar_case_k, 131) or al_equal(__xar_case_k, 133) or al_equal(__xar_case_k, 134) or al_equal(__xar_case_k, 161) or al_equal(__xar_case_k, 162):
         return None
-    elif al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 57) or al_equal(__xar_case_k, 58) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 67) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 70) or al_equal(__xar_case_k, 77) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 84) or al_equal(__xar_case_k, 93) or al_equal(__xar_case_k, 120) or al_equal(__xar_case_k, 132) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 137) or al_equal(__xar_case_k, 138) or al_equal(__xar_case_k, 139) or al_equal(__xar_case_k, 141) or al_equal(__xar_case_k, 143) or al_equal(__xar_case_k, 148):
+    elif al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 57) or al_equal(__xar_case_k, 58) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 67) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 70) or al_equal(__xar_case_k, 77) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 84) or al_equal(__xar_case_k, 93) or al_equal(__xar_case_k, 120) or al_equal(__xar_case_k, 132) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 137) or al_equal(__xar_case_k, 138) or al_equal(__xar_case_k, 139) or al_equal(__xar_case_k, 141) or al_equal(__xar_case_k, 143) or al_equal(__xar_case_k, 148) or al_equal(__xar_case_k, 163):
         return al_bool(al_num_eq(nth(1, ins), reg))
     elif al_equal(__xar_case_k, 76) or al_equal(__xar_case_k, 140) or al_equal(__xar_case_k, 145):
         return al_bool(al_num_eq(nth(2, ins), reg))
@@ -3813,7 +3819,7 @@ def xa_gas_lbl(lbl):
     else:
         return lbl
 
-# Render one normalized x86-64 IR instruction (opcodes 0..160) as an Intel-syntax GAS assembly line.
+# Render one normalized x86-64 IR instruction as an Intel-syntax GAS assembly line.
 def xa_gas_inst(ins):
     op = head(ins)
     __xar_case_k = op
@@ -4091,6 +4097,12 @@ def xa_gas_inst(ins):
         return xa_gas_xx("  sha256msg1 ", nth(1, ins), nth(2, ins))
     elif al_equal(__xar_case_k, 160):
         return xa_gas_xx("  sha256msg2 ", nth(1, ins), nth(2, ins))
+    elif al_equal(__xar_case_k, 161):
+        return xa_gas_xxx("  vfmadd231sd ", nth(1, ins), nth(2, ins), nth(3, ins))
+    elif al_equal(__xar_case_k, 162):
+        return xa_gas_xxx("  vfmadd231ss ", nth(1, ins), nth(2, ins), nth(3, ins))
+    elif al_equal(__xar_case_k, 163):
+        return xa_cat5("  xor ", xa_reg32_name(nth(1, ins)), ", ", xa_reg32_name(nth(2, ins)), "\n")
     else:
         return xa_gas_alu_line(("  " + xa_gas_alu_op(op)), xa_reg_name(nth(1, ins)), xa_reg_name(nth(2, ins)))
 
@@ -4168,6 +4180,10 @@ def xa_gas_ym(pfx, ptr, ymm, base, disp):
 # Render a three-operand YMM AVX/AVX2/FMA instruction line in Intel-syntax GAS.
 def xa_gas_yyy(pfx, ydst, ysrc1, ysrc2):
     return xa_cat5(pfx, xa_ymm_name(ydst), ", ", xa_ymm_name(ysrc1), xa_cat3(", ", xa_ymm_name(ysrc2), "\n"))
+
+# Render a scalar three-operand VEX instruction with XMM operands in Intel syntax.
+def xa_gas_xxx(pfx, dst, src1, src2):
+    return xa_cat5(pfx, xa_xmm_name(dst), ", ", xa_xmm_name(src1), xa_cat3(", ", xa_xmm_name(src2), "\n"))
 
 # Format a generic two-operand Intel-syntax GAS ALU instruction line.
 def xa_gas_alu_line(pfx: str, lhs: str, rhs: str) -> str:
@@ -4349,7 +4365,7 @@ def xa_inst_size(ins, pos):
         return al_wrap((4 + xa_mem_tail_len(nth(2, ins), nth(3, ins))))
     elif al_equal(__xar_case_k, 107) or al_equal(__xar_case_k, 122) or al_equal(__xar_case_k, 128):
         return al_wrap((4 + xa_mem_tail_len(nth(1, ins), nth(2, ins))))
-    elif al_equal(__xar_case_k, 108) or al_equal(__xar_case_k, 109) or al_equal(__xar_case_k, 110) or al_equal(__xar_case_k, 113) or al_equal(__xar_case_k, 123) or al_equal(__xar_case_k, 124) or al_equal(__xar_case_k, 125) or al_equal(__xar_case_k, 129) or al_equal(__xar_case_k, 130) or al_equal(__xar_case_k, 131) or al_equal(__xar_case_k, 132) or al_equal(__xar_case_k, 133):
+    elif al_equal(__xar_case_k, 108) or al_equal(__xar_case_k, 109) or al_equal(__xar_case_k, 110) or al_equal(__xar_case_k, 113) or al_equal(__xar_case_k, 123) or al_equal(__xar_case_k, 124) or al_equal(__xar_case_k, 125) or al_equal(__xar_case_k, 129) or al_equal(__xar_case_k, 130) or al_equal(__xar_case_k, 131) or al_equal(__xar_case_k, 132) or al_equal(__xar_case_k, 133) or al_equal(__xar_case_k, 161) or al_equal(__xar_case_k, 162):
         return 5
     elif al_equal(__xar_case_k, 112):
         return 6
@@ -4401,6 +4417,11 @@ def xa_inst_size(ins, pos):
             return 7
         else:
             return 6
+    elif al_equal(__xar_case_k, 163):
+        if ((nth(1, ins) >= 8) or (nth(2, ins) >= 8)):
+            return 3
+        else:
+            return 2
     else:
         return 3
 
@@ -4588,7 +4609,7 @@ def xa_enc_movrr_raw(dst, src, acc):
     mrm = xa_modrm(3, xa_reg_lo(src), xa_reg_lo(dst))
     return cons(xa_pk3(rex, 137, mrm), acc)
 
-# Direct x86-64/SSE/AVX2/SHA-NI binary encoder emitting packed byte chunks for IR opcodes 0..160.
+# Direct x86-64/SSE/AVX2/SHA-NI binary encoder emitting packed byte chunks.
 def xa_enc_inst_raw(ins, vaddr, lbls, acc):
     op = head(ins)
     __xar_case_k = op
@@ -4866,6 +4887,12 @@ def xa_enc_inst_raw(ins, vaddr, lbls, acc):
         return xa_enc_0f38_xx_raw(204, nth(1, ins), nth(2, ins), acc)
     elif al_equal(__xar_case_k, 160):
         return xa_enc_0f38_xx_raw(205, nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 161):
+        return xa_enc_vex_rrr_pp_raw(2, 1, 1, 0, 185, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+    elif al_equal(__xar_case_k, 162):
+        return xa_enc_vex_rrr_pp_raw(2, 1, 0, 0, 185, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+    elif al_equal(__xar_case_k, 163):
+        return xa_enc_xorrr32_raw(nth(1, ins), nth(2, ins), acc)
     else:
         return xa_enc_unary_raw(op, nth(1, ins), acc)
 
@@ -4917,6 +4944,16 @@ def xa_enc_movrr32_raw(dst, src, acc):
     rex = xa_rex(0, xa_reg_hi(src), 0, xa_reg_hi(dst))
     mrm = xa_modrm(3, xa_reg_lo(src), xa_reg_lo(dst))
     return cons(xa_pk3(rex, 137, mrm), acc)
+
+# Emit a 32-bit XOR with only the REX bits needed to address extended registers.
+def xa_enc_xorrr32_raw(dst, src, acc):
+    r = xa_reg_hi(src)
+    b = xa_reg_hi(dst)
+    mrm = xa_modrm(3, xa_reg_lo(src), xa_reg_lo(dst))
+    if al_num_eq((r | b), 0):
+        return cons(xa_pk2(49, mrm), acc)
+    else:
+        return cons(xa_pk3(xa_rex(0, r, 0, b), 49, mrm), acc)
 
 # Assert that a register number lies in 0..15 before emitting REX/ModRM bits.
 def xa_chk_reg16(r, what):
@@ -5153,20 +5190,24 @@ def xa_enc_cvttsd2si_raw(gpr, xmm, acc):
 def xa_vex_b1(r, b, m5):
     return ((al_wrap((al_wrap((1 - r)) << 7)) | 64) | (al_wrap((al_wrap((1 - b)) << 5)) | m5))
 
-# Compose 3-byte VEX byte 2 (W<<7 | ~vvvv<<3 | L=1(256-bit)<<2 | pp) for AVX/AVX2/FMA.
-def xa_vex_b2_pp(w, vreg, pp):
-    return (al_wrap((w << 7)) | (al_wrap((al_wrap((15 - (vreg & 15))) << 3)) | (4 | pp)))
+# Compose 3-byte VEX byte 2 (W<<7 | ~vvvv<<3 | L<<2 | pp) for AVX/AVX2/FMA.
+def xa_vex_b2_pp(w, vreg, l, pp):
+    return (al_wrap((w << 7)) | (al_wrap((al_wrap((15 - (vreg & 15))) << 3)) | (al_wrap((l << 2)) | pp)))
 
 # Compose 3-byte VEX byte 2 with fixed pp=0x66 (1) for double-precision AVX/FMA ops.
 def xa_vex_b2(w, vreg):
-    return xa_vex_b2_pp(w, vreg, 1)
+    return xa_vex_b2_pp(w, vreg, 1, 1)
+
+# Encode a 3-operand VEX register instruction with the selected vector length.
+def xa_enc_vex_rrr_pp_raw(m5, pp, w, l, opc, dst, src1, src2, acc):
+    b1 = xa_vex_b1(xa_reg_hi(dst), xa_reg_hi(src2), m5)
+    b2 = xa_vex_b2_pp(w, src1, l, pp)
+    mrm = xa_modrm(3, xa_reg_lo(dst), xa_reg_lo(src2))
+    return cons(xa_pk5(196, b1, b2, opc, mrm), acc)
 
 # Encode a 3-operand 256-bit VEX register-register instruction (0xC4 b1 b2 opc ModRM).
 def xa_enc_vex_yyy_pp_raw(m5, pp, w, opc, ydst, ysrc1, ysrc2, acc):
-    b1 = xa_vex_b1(xa_reg_hi(ydst), xa_reg_hi(ysrc2), m5)
-    b2 = xa_vex_b2_pp(w, ysrc1, pp)
-    mrm = xa_modrm(3, xa_reg_lo(ydst), xa_reg_lo(ysrc2))
-    return cons(xa_pk5(196, b1, b2, opc, mrm), acc)
+    return xa_enc_vex_rrr_pp_raw(m5, pp, w, 1, opc, ydst, ysrc1, ysrc2, acc)
 
 # Encode a 3-operand 256-bit VEX instruction with mandatory 0x66 prefix (pp=1).
 def xa_enc_vex_yyy_raw(m5, w, opc, ydst, ysrc1, ysrc2, acc):
@@ -5175,7 +5216,7 @@ def xa_enc_vex_yyy_raw(m5, w, opc, ydst, ysrc1, ysrc2, acc):
 # Encode a 256-bit VEX YMM memory load/store/broadcast with base+disp tail.
 def xa_enc_vex_ymem_pp_raw(m5, pp, opc, yreg, base, disp, acc):
     b1 = xa_vex_b1(xa_reg_hi(yreg), xa_reg_hi(base), m5)
-    b2 = xa_vex_b2_pp(0, 0, pp)
+    b2 = xa_vex_b2_pp(0, 0, 1, pp)
     a1 = cons(xa_pk4(196, b1, b2, opc), acc)
     return xa_enc_mem_tail_raw(xa_reg_lo(yreg), xa_reg_lo(base), disp, a1)
 
@@ -5186,7 +5227,7 @@ def xa_enc_vex_ymem_raw(m5, opc, yreg, base, disp, acc):
 # Encode a 2-operand 256-bit VEX register-register op (vpmovmskb, vpbroadcastb) with vvvv=0.
 def xa_enc_vex_yy_pp_raw(m5, pp, opc, dst, src, acc):
     b1 = xa_vex_b1(xa_reg_hi(dst), xa_reg_hi(src), m5)
-    b2 = xa_vex_b2_pp(0, 0, pp)
+    b2 = xa_vex_b2_pp(0, 0, 1, pp)
     mrm = xa_modrm(3, xa_reg_lo(dst), xa_reg_lo(src))
     return cons(xa_pk5(196, b1, b2, opc, mrm), acc)
 
