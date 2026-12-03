@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 565 fns, 0 structs | 50 effectful]
+# [Alien pure view (python) | 566 fns, 0 structs | 50 effectful]
 # effects: sys-exec=12
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1481,12 +1481,20 @@ def xao_intvars_del_params(params: list[Any], iv: XaoSymAnyMap) -> XaoSymAnyMap:
         else:
             return xao_intvars_del_params(tail(params), map_del(iv, ps))
 
-# Collect variable symbols bound by a match/recv-match pattern, skipping wildcards and literals.
+# Collect variable symbols bound by a match/recv-match pattern, skipping wildcards and literals. A bare
+# top-level `else` clause head is the catch-all and binds nothing; an `else` nested in a pattern is a variable.
 def xao_collect_match_pat_vars(pat, acc):
+    if al_eq(pat, sym("else")):
+        return acc
+    else:
+        return xao_collect_match_subpat_vars(pat, acc)
+
+# Collect variable symbols bound by a (sub-)pattern, where every symbol except `_`, `nil` and `t` binds.
+def xao_collect_match_subpat_vars(pat, acc):
     if ((pat is None) or al_eq(pat, True) or numberp(pat) or stringp(pat)):
         return acc
     elif symbolp(pat):
-        if (al_eq(pat, sym("_")) or al_eq(pat, sym("else"))):
+        if al_eq(pat, sym("_")):
             return acc
         else:
             return cons(pat, acc)
@@ -1503,9 +1511,9 @@ def xao_collect_match_pat_vars_list(pats, acc):
     if (pats is None):
         return acc
     elif pairp(pats):
-        return xao_collect_match_pat_vars_list(tail(pats), xao_collect_match_pat_vars(head(pats), acc))
+        return xao_collect_match_pat_vars_list(tail(pats), xao_collect_match_subpat_vars(head(pats), acc))
     else:
-        return xao_collect_match_pat_vars(pats, acc)
+        return xao_collect_match_subpat_vars(pats, acc)
 
 # Iteratively scan expressions (skipping quote) for variables mutated by setq so type facts are invalidated.
 def xao_collect_setq_vars_loop(stk, acc):
@@ -6930,7 +6938,10 @@ def xao_st_test_sprint234(laws):
     sh_gen = xao_collect_top_shadow([[sym("struct"), [sym("box"), sym("a")], [sym("val"), sym("a")]], [sym("data"), [sym("opt"), sym("a")], [sym("n")], [sym("s"), [sym("v"), sym("a")]]], [sym("module"), sym("q"), [sym("def"), sym("h"), [sym("x")], sym("x")]]], {})
     sh_ok = (al_bool((sym("box") in sh_gen)) and (al_bool((sym("make-box") in sh_gen)) and (al_bool((sym("box-val") in sh_gen)) and (al_bool((sym("opt") in sh_gen)) and (al_bool((sym("opt-p") in sh_gen)) and (al_bool((sym("s-v") in sh_gen)) and al_bool((sym("q/h") in sh_gen))))))))
     t7 = xao_st_report("sp234-generic-and-mod-shadow", sh_ok, "generic Box/Opt and module shadows collected")
-    return (((((((t7 if al_truthy(t6b) else None) if al_truthy(t6) else None) if al_truthy(t5) else None) if al_truthy(t4) else None) if al_truthy(t3) else None) if al_truthy(t2) else None) if al_truthy(t1) else None)
+    else_src = ("(data Wrapper (WrapElse (item any)))\n" + "(def f ((else i64)) (match (WrapElse \"s\") ((WrapElse else) (* else 0)) (else (+ else 0))))\n")
+    else_exp = [[sym("data"), sym("wrapper"), [sym("wrapelse"), [sym("item"), sym("any")]]], [sym("def"), sym("f"), [[sym("else"), sym("i64")]], [sym("match"), [sym("wrapelse"), "s"], [[sym("wrapelse"), sym("else")], [sym("*"), sym("else"), 0]], [sym("else"), sym("else")]]]]
+    t8 = xao_st_check_prog("sp234-nested-else-pattern-shadow", else_src, else_exp, laws)
+    return ((((((((t8 if al_truthy(t7) else None) if al_truthy(t6b) else None) if al_truthy(t6) else None) if al_truthy(t5) else None) if al_truthy(t4) else None) if al_truthy(t3) else None) if al_truthy(t2) else None) if al_truthy(t1) else None)
 
 # Verify 4-core pmap-vec optimization produces bit-identical ASTs, stats, and Lean 4 certs to sequential execution.
 # !caps: !io

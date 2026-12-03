@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 539 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 540 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3681,6 +3681,7 @@ pub fn xa_modrm(m: i64, reg: i64, rm: i64) -> i64 {
 }
 
 /// O1 streaming peephole emitter: folds push/pop, jmp-to-next-label, redundant movs, and dead imm loads.
+/// It has no lookahead, so only flag-preserving shifts by 0 are dropped here (never `add/sub/or/xor r, 0`).
 pub fn xa_peep_emit(ins: Val, acc: Val) -> Val {
     let op2 = head(ins);
     if acc.is_none() {
@@ -3692,7 +3693,7 @@ pub fn xa_peep_emit(ins: Val, acc: Val) -> Val {
                     cons(ins, acc)
                 }
             }
-            11 | 12 | 32 | 33 | 34 | 35 | 36 => {
+            34 | 35 | 36 => {
                 if (nth(2, ins) == 0) {
                     acc
                 } else {
@@ -3746,7 +3747,7 @@ pub fn xa_peep_emit(ins: Val, acc: Val) -> Val {
                     cons(ins, acc)
                 }
             }
-            11 | 12 | 32 | 33 | 34 | 35 | 36 => {
+            34 | 35 | 36 => {
                 if (nth(2, ins) == 0) {
                     acc
                 } else {
@@ -3829,14 +3830,15 @@ pub fn xa_peep_fold_storeload(sreg: Val, dreg: Val, acc: Val) -> Val {
     }
 }
 
-/// Detect no-op IR instructions (self-moves and zero-immediate add/sub/or/xor/shifts) to drop.
+/// Detect flag-preserving no-op IR instructions (self-moves, shifts by 0) to drop anywhere. `add/sub/or/xor r, 0`
+/// are NOT listed: they rewrite ZF/SF/PF/CF/OF, so they may only be elided when the next real instruction kills EFLAGS.
 pub fn xa_peep_nop_p(ins: Val) -> Val {
     let op = head(ins);
     match op {
         1 | 94 => {
             (nth(1, ins) == nth(2, ins))
         }
-        11 | 12 | 32 | 33 | 34 | 35 | 36 => {
+        34 | 35 | 36 => {
             (nth(2, ins) == 0)
         }
         _ => {
@@ -3857,8 +3859,15 @@ pub fn xa_peep_loop(xs: Val, acc: Val) -> Val {
             0 | 1 | 2 | 4 | 19 | 79 | 80 | 94 => {
                 xa_peep_loop(r1, xa_peep_emit(i1, acc))
             }
-            11 | 12 | 32 | 33 | 34 | 35 | 36 => {
+            34 | 35 | 36 => {
                 if (nth(2, i1) == 0) {
+                    xa_peep_loop(r1, acc)
+                } else {
+                    xa_peep_loop(r1, cons(i1, acc))
+                }
+            }
+            11 | 12 | 32 | 33 => {
+                if al_truthy(xa_peep_dead_zero_alu_p(i1, xa_peep_next_real_ins(r1))) {
                     xa_peep_loop(r1, acc)
                 } else {
                     xa_peep_loop(r1, cons(i1, acc))
@@ -4147,6 +4156,13 @@ pub fn xa_peep_eflags_safe_next_p(ins: Val) -> Val {
     }
 }
 
+/// Detect `add/sub/or/xor r, 0`: its only effect is on EFLAGS, so it is droppable only when the next real
+/// instruction overwrites EFLAGS without reading them (else `je`/`jo`/`setcc` would observe stale flags).
+pub fn xa_peep_dead_zero_alu_p(ins: Val, next_ins: Val) -> Val {
+    let op = head(ins);
+    (if ((op == 11) || (op == 12) || (op == 32) || (op == 33)) { (if (nth(2, ins) == 0) { xa_peep_eflags_safe_next_p(next_ins) } else { None }) } else { None })
+}
+
 /// Scan lookahead instruction stream skipping nops and align directives to find the next real instruction.
 pub fn xa_peep_next_real_ins(xs: Val) -> Val {
     if xs.is_none() {
@@ -4180,9 +4196,14 @@ pub fn xa_peep_o2_emit_mov(prev: Val, ins: Val, acc: Val, next_ins: Val) -> Val 
 }
 
 /// Primary O2 streaming peephole emitter adding label branch-fallthrough elimination, base forwarding, and lea folding.
+/// EFLAGS-visible rewrites (zero-imm ALU elision, add/sub/shl/sar folds) require a flag-killing next instruction.
 pub fn xa_peep_o2_emit(ins: Val, acc: Val, next_ins: Val) -> Val {
     if acc.is_none() {
-        cons(ins, acc)
+        if al_truthy(xa_peep_dead_zero_alu_p(ins, next_ins)) {
+            acc
+        } else {
+            cons(ins, acc)
+        }
     } else {
         let prev = head(acc);
         let op1 = head(prev);
@@ -4258,7 +4279,7 @@ pub fn xa_peep_o2_emit(ins: Val, acc: Val, next_ins: Val) -> Val {
                 }
             }
             11 => {
-                if ((nth(2, ins) == 0) && al_truthy(xa_peep_eflags_safe_next_p(next_ins))) {
+                if al_truthy(xa_peep_dead_zero_alu_p(ins, next_ins)) {
                     acc
                 } else if ((op1 == 11) && (nth(1, prev) == nth(1, ins)) && al_truthy(xa_peep_eflags_safe_next_p(next_ins))) {
                     let sum_2 = (nth(2, prev) + nth(2, ins));
@@ -4274,7 +4295,7 @@ pub fn xa_peep_o2_emit(ins: Val, acc: Val, next_ins: Val) -> Val {
                 }
             }
             12 => {
-                if ((nth(2, ins) == 0) && al_truthy(xa_peep_eflags_safe_next_p(next_ins))) {
+                if al_truthy(xa_peep_dead_zero_alu_p(ins, next_ins)) {
                     acc
                 } else if ((op1 == 12) && (nth(1, prev) == nth(1, ins)) && al_truthy(xa_peep_eflags_safe_next_p(next_ins))) {
                     let sum_2 = (nth(2, prev) + nth(2, ins));
@@ -4327,7 +4348,7 @@ pub fn xa_peep_o2_emit(ins: Val, acc: Val, next_ins: Val) -> Val {
             34 => {
                 if (nth(2, ins) == 0) {
                     acc
-                } else if ((op1 == 34) && (nth(1, prev) == nth(1, ins))) {
+                } else if ((op1 == 34) && (nth(1, prev) == nth(1, ins)) && al_truthy(xa_peep_eflags_safe_next_p(next_ins))) {
                     let k1 = nth(2, prev);
                     let k2 = nth(2, ins);
                     let sum_2 = (k1 + k2);
@@ -4343,7 +4364,7 @@ pub fn xa_peep_o2_emit(ins: Val, acc: Val, next_ins: Val) -> Val {
             36 => {
                 if (nth(2, ins) == 0) {
                     acc
-                } else if ((op1 == 36) && (nth(1, prev) == nth(1, ins))) {
+                } else if ((op1 == 36) && (nth(1, prev) == nth(1, ins)) && al_truthy(xa_peep_eflags_safe_next_p(next_ins))) {
                     let k1 = nth(2, prev);
                     let k2 = nth(2, ins);
                     let sum_2 = (k1 + k2);
@@ -4356,8 +4377,15 @@ pub fn xa_peep_o2_emit(ins: Val, acc: Val, next_ins: Val) -> Val {
                     cons(ins, acc)
                 }
             }
-            32 | 33 | 35 => {
+            35 => {
                 if (nth(2, ins) == 0) {
+                    acc
+                } else {
+                    cons(ins, acc)
+                }
+            }
+            32 | 33 => {
+                if al_truthy(xa_peep_dead_zero_alu_p(ins, next_ins)) {
                     acc
                 } else {
                     cons(ins, acc)

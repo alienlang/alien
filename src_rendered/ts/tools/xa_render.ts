@@ -1,5 +1,5 @@
-// [Alien pure view (ts) | 972 fns, 0 structs | 80 effectful]
-// effects: sys-exec=39, spawn=1
+// [Alien pure view (ts) | 996 fns, 0 structs | 83 effectful]
+// effects: sys-exec=41, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -5328,7 +5328,7 @@ export function xarPatCollectBindsIn(pat: unknown, access: unknown, env: unknown
     return acc;
   } else if (symbolp(pat)) {
     const nm = String(pat);
-    if ((al_equal(nm, "_") || al_equal(nm, "else") || al_equal(nm, "nil") || al_equal(nm, "t") || al_truthy(xarAdtZeroFieldInP(pat, env, stbl)))) {
+    if ((al_equal(nm, "_") || al_equal(nm, "nil") || al_equal(nm, "t") || al_truthy(xarAdtZeroFieldInP(pat, env, stbl)))) {
       return acc;
     } else {
       return cons(cons(pat, access), acc);
@@ -5396,7 +5396,7 @@ export function xarPatBindVarsIn(pat: unknown, env: unknown, stbl: unknown, acc:
     return acc;
   } else if (symbolp(pat)) {
     const nm = String(pat);
-    if ((al_equal(nm, "_") || al_equal(nm, "else") || al_equal(nm, "nil") || al_equal(nm, "t") || al_truthy(xarAdtZeroFieldInP(pat, env, stbl)))) {
+    if ((al_equal(nm, "_") || al_equal(nm, "nil") || al_equal(nm, "t") || al_truthy(xarAdtZeroFieldInP(pat, env, stbl)))) {
       return acc;
     } else {
       return mapPut(acc, nm, true);
@@ -5661,7 +5661,7 @@ export function xarPyMatchExprOrAlts(mv: unknown, alts: unknown, guard: unknown,
     return xarPyMatchExprLoop(mv, rem, env, stbl, isAdt);
   } else {
     const pat = head(alts);
-    const isWild = (al_eq(pat, sym("_")) ? true : (al_eq(pat, sym("else")) ? true : (al_truthy(isAdt) ? al_eq(pat, true) : null)));
+    const isWild = (al_eq(pat, sym("_")) ? true : (al_truthy(isAdt) ? al_eq(pat, true) : null));
     const condS = (al_truthy(isWild) ? "True" : xarPatExprCondIn(pat, mv, env, stbl));
     const bnds = (al_truthy(isWild) ? null : reverse(xarPatCollectBindsIn(pat, mv, env, stbl, "py", null)));
     const bExpr = xarPyWrapPatBinds(bnds, body, env, stbl);
@@ -5695,7 +5695,7 @@ export function xarPyMatchExprLoop(mv: unknown, clauses: unknown, env: unknown, 
           return xarPyMatchExprLoop(mv, xarOrPlainClauses(alts, body, rem), env, stbl, isAdt);
         }
       } else {
-        const isWild = (al_eq(pat, sym("_")) ? true : (al_eq(pat, sym("else")) ? true : (al_truthy(isAdt) ? al_eq(pat, true) : null)));
+        const isWild = (al_eq(pat, sym("_")) ? true : (al_truthy(isAdt) ? al_eq(pat, true) : null));
         const condS = (al_truthy(isWild) ? "True" : xarPatExprCondIn(pat, mv, env, stbl));
         const bnds = (al_truthy(isWild) ? null : reverse(xarPatCollectBindsIn(pat, mv, env, stbl, "py", null)));
         const bExpr = xarPyWrapPatBinds(bnds, body, env, stbl);
@@ -5761,13 +5761,13 @@ export function xarPyPatBindsPrep(bnds: unknown, env: unknown, accPs: unknown, a
 
 /**
  * Python 3.10+ native `match` statement pattern compiler
- * Test whether a pattern symbol is a variable binder rather than `_`, `else`, `nil`, `t`, or a
- * 0-field ADT variant.
+ * Test whether a pattern symbol is a variable binder rather than `_`, `nil`, `t`, or a 0-field ADT variant (a
+ * top-level `else` head was already normalized to `_`).
  */
 export function xarPyPatIsVarInP(pat: unknown, env: unknown, stbl: unknown): unknown {
   return (symbolp(pat) ? (() => {
   const nm = String(pat);
-  return (al_bool((!(al_equal(nm, "_")))) && (al_bool((!(al_equal(nm, "else")))) && (al_bool((!(al_equal(nm, "nil")))) && (al_bool((!(al_equal(nm, "t")))) && al_bool((!(al_truthy(xarAdtZeroFieldInP(pat, env, stbl)))))))));
+  return (al_bool((!(al_equal(nm, "_")))) && (al_bool((!(al_equal(nm, "nil")))) && (al_bool((!(al_equal(nm, "t")))) && al_bool((!(al_truthy(xarAdtZeroFieldInP(pat, env, stbl))))))));
 })() : null);
 }
 
@@ -5813,7 +5813,7 @@ export function xarPyConsFlatten(pat: unknown, env: unknown, stbl: unknown, acc:
     return [reverse(acc), null, true];
   } else if ((pairp(pat) && symbolp(head(pat)) && al_equal(String(head(pat)), "list") && al_truthy(xarProperListP(tail(pat))))) {
     return [xarAppendFast(reverse(acc), tail(pat)), null, true];
-  } else if ((symbolp(pat) && al_truthy(xarStrEq2(String(pat), "_", "else")))) {
+  } else if ((symbolp(pat) && al_equal(String(pat), "_"))) {
     return [reverse(acc), sym("_"), true];
   } else if (al_truthy(xarPyPatIsVarInP(pat, env, stbl))) {
     return [reverse(acc), pat, true];
@@ -5835,7 +5835,7 @@ export function xarPyPatCanMatchInP(pat: unknown, env: unknown, stbl: unknown, i
     return null;
   } else if (symbolp(pat)) {
     const nm = String(pat);
-    return (al_equal(nm, "_") ? true : (al_equal(nm, "else") ? true : (al_equal(nm, "nil") ? true : (al_equal(nm, "t") ? true : al_or(xarAdtZeroFieldInP(pat, env, stbl), () => isLast)))));
+    return (al_equal(nm, "_") ? true : (al_equal(nm, "nil") ? true : (al_equal(nm, "t") ? true : al_or(xarAdtZeroFieldInP(pat, env, stbl), () => isLast))));
   } else if ((!pairp(pat))) {
     return null;
   } else if ((symbolp(head(pat)) && al_eq(head(pat), sym("quote")))) {
@@ -5977,7 +5977,7 @@ export function xarPyCompilePatIn(pat: unknown, env: unknown, stbl: unknown, gua
     return [xarEscapeStr(pat), guards, stars, env, gid];
   } else if (symbolp(pat)) {
     const nm = String(pat);
-    if (al_truthy(xarStrEq2(nm, "_", "else"))) {
+    if (al_equal(nm, "_")) {
       return ["_", guards, stars, env, gid];
     } else if (al_equal(nm, "nil")) {
       return ["None", guards, stars, env, gid];
@@ -6082,7 +6082,7 @@ export function xarRenderPyMatchClauses(clauses: unknown, mode: unknown, lvl: un
       return xarRenderPyMatchClauses(rem, mode, lvl, env, stbl, isAdt, acc);
     } else {
       const [pat, hasG, guard, rawBody] = xarSplitMatchClause(cl);
-      const isWild = (al_eq(pat, sym("_")) ? true : (al_eq(pat, sym("else")) ? true : (al_truthy(isAdt) ? al_eq(pat, true) : null)));
+      const isWild = (al_eq(pat, sym("_")) ? true : (al_truthy(isAdt) ? al_eq(pat, true) : null));
       const [pstr, guards0, stars0, env2, _gid] = (al_truthy(isWild) ? ["_", null, null, env, 0n] : xarPyCompilePat(pat, env, stbl, null, 0n));
       const svs = reverse(stars0);
       const g0 = (al_truthy(hasG) ? xarRenderCond(guard, env2, stbl, "py") : null);
@@ -6446,7 +6446,7 @@ export function xarRenderIfMatchOrGuarded(scrut: unknown, alts: unknown, guard: 
     return xarRenderIfMatchClauses(scrut, rem, mode, lvl, env, stbl, lang, first, isAdt, acc);
   } else {
     const pat = head(alts);
-    const isWild = (al_eq(pat, sym("_")) ? true : (al_eq(pat, sym("else")) ? true : (al_truthy(isAdt) ? al_eq(pat, true) : null)));
+    const isWild = (al_eq(pat, sym("_")) ? true : (al_truthy(isAdt) ? al_eq(pat, true) : null));
     const condBase = xarIfPatCond(pat, scrut, env, stbl, lang, isWild);
     const baseTrue = xarStrEq2(condBase, "True", "true");
     const pad = xarLangIndent(lang, lvl);
@@ -6491,7 +6491,7 @@ export function xarRenderIfMatchClauses(scrut: unknown, clauses: unknown, mode: 
           return xarRenderIfMatchClauses(scrut, xarOrPlainClauses(alts, body, rem), mode, lvl, env, stbl, lang, first, isAdt, acc);
         }
       } else {
-        const isWild = (al_eq(pat, sym("_")) ? true : (al_eq(pat, sym("else")) ? true : (al_truthy(isAdt) ? al_eq(pat, true) : null)));
+        const isWild = (al_eq(pat, sym("_")) ? true : (al_truthy(isAdt) ? al_eq(pat, true) : null));
         const condBase = xarIfPatCond(pat, scrut, env, stbl, lang, isWild);
         const baseTrue = xarStrEq2(condBase, "True", "true");
         const isElse = ((!al_truthy(hasG)) ? baseTrue : null);
@@ -6540,7 +6540,7 @@ export function xarRustPatOkInP(pat: unknown, env: unknown, stbl: unknown, isLas
     return true;
   } else if (symbolp(pat)) {
     const nm = String(pat);
-    return (al_equal(nm, "_") ? true : (al_equal(nm, "else") ? true : (al_equal(nm, "nil") ? true : (al_equal(nm, "t") ? true : al_or(xarAdtZeroFieldInP(pat, env, stbl), () => isLast)))));
+    return (al_equal(nm, "_") ? true : (al_equal(nm, "nil") ? true : (al_equal(nm, "t") ? true : al_or(xarAdtZeroFieldInP(pat, env, stbl), () => isLast))));
   } else if ((!pairp(pat))) {
     return null;
   } else if ((symbolp(head(pat)) && (al_eq(head(pat), sym("quote")) || al_eq(head(pat), sym("__xa_vec_lit"))))) {
@@ -6609,7 +6609,7 @@ export function xarRustCompilePatIn(pat: unknown, env: unknown, stbl: unknown, s
     return [xarEscapeStr(pat), env];
   } else if (symbolp(pat)) {
     const nm = String(pat);
-    if (al_truthy(xarStrEq2(nm, "_", "else"))) {
+    if (al_equal(nm, "_")) {
       return ["_", env];
     } else if (al_equal(nm, "nil")) {
       return ["None", env];
@@ -6691,7 +6691,7 @@ export function xarRenderRustMatchClauses(clauses: unknown, mode: unknown, lvl: 
       return xarRenderRustMatchClauses(rem, mode, lvl, env, stbl, isAdt, lastGuarded, acc);
     } else {
       const [pat, hasG, guard, rawBody] = xarSplitMatchClause(cl);
-      const isWild = (al_eq(pat, sym("_")) ? true : (al_eq(pat, sym("else")) ? true : (al_truthy(isAdt) ? al_eq(pat, true) : null)));
+      const isWild = (al_eq(pat, sym("_")) ? true : (al_truthy(isAdt) ? al_eq(pat, true) : null));
       const [pstr, env2] = (al_truthy(isWild) ? ["_", env] : xarRustCompilePat(pat, env, stbl));
       const pad = xarIndent(lvl);
       const gpart = (al_truthy(hasG) ? (" if " + xarRenderCond(guard, env2, stbl, "rust")) : "");
@@ -10197,11 +10197,307 @@ export function xarRenderCompactSrc(src: unknown, forms: unknown, _opts: unknown
   return [al_at(r, 0n), al_at(r, 1n), al_at(r, 2n), al_at(r, 3n), al_at(r, 4n)];
 }
 
+/** Collects every declared ADT variant name (lowercased), descending into module bodies. */
+export function xarMnormVariants(forms: unknown, acc: unknown): unknown {
+  if ((!pairp(forms))) {
+    return acc;
+  } else if ((pairp(head(forms)) && symbolp(head(head(forms))) && al_truthy(xarProperListP(head(forms))))) {
+    const f = head(forms);
+    const hn = stringDowncase(String(head(f)));
+    return xarMnormVariants(tail(forms), ((al_equal(hn, "data") && pairp(tail(f))) ? xarMnormVariantNames(tail(tail(f)), acc) : ((al_equal(hn, "module") && pairp(tail(f))) ? xarMnormVariants(tail(tail(f)), acc) : acc)));
+  } else {
+    return xarMnormVariants(tail(forms), acc);
+  }
+}
+
+/** Adds the names of a `data` form's variant specs (bare symbols or `(Name fields...)`). */
+export function xarMnormVariantNames(vs: unknown, acc: unknown): unknown {
+  if ((!pairp(vs))) {
+    return acc;
+  } else if ((symbolp(head(vs)) && (!(head(vs) === null)))) {
+    return xarMnormVariantNames(tail(vs), mapPut(acc, stringDowncase(String(head(vs))), true));
+  } else if ((pairp(head(vs)) && symbolp(head(head(vs))) && (!(head(head(vs)) === null)))) {
+    return xarMnormVariantNames(tail(vs), mapPut(acc, stringDowncase(String(head(head(vs)))), true));
+  } else {
+    return xarMnormVariantNames(tail(vs), acc);
+  }
+}
+
+/** Collects the variables one `or` alternative binds (a nested `or` contributes its first alternative). */
+export function xarMnormAltVars(pat: unknown, vars: unknown, acc: unknown): unknown {
+  if (((pat === null) || al_eq(pat, true) || numberp(pat) || f64p(pat) || stringp(pat))) {
+    return acc;
+  } else if (symbolp(pat)) {
+    const nm = stringDowncase(String(pat));
+    if ((al_equal(nm, "_") || al_equal(nm, "nil") || al_equal(nm, "t") || vars.has(nm) || (stringFind(nm, "/", 0n) >= 0n))) {
+      return acc;
+    } else {
+      return mapPut(acc, nm, true);
+    }
+  } else if ((pairp(pat) && al_truthy(xarProperListP(pat)) && symbolp(head(pat)))) {
+    if ((al_eq(head(pat), sym("quote")) || al_eq(head(pat), sym("__xa_vec_lit")))) {
+      return acc;
+    } else if (al_eq(head(pat), sym("or"))) {
+      if (pairp(tail(pat))) {
+        return xarMnormAltVars(head(tail(pat)), vars, acc);
+      } else {
+        return acc;
+      }
+    } else {
+      return xarMnormAltVarsList(tail(pat), vars, acc);
+    }
+  } else {
+    return acc;
+  }
+}
+
+/** Folds `xar-mnorm-alt-vars` over the sub-patterns of a compound pattern. */
+export function xarMnormAltVarsList(pats: unknown, vars: unknown, acc: unknown): unknown {
+  if (pairp(pats)) {
+    return xarMnormAltVarsList(tail(pats), vars, xarMnormAltVars(head(pats), vars, acc));
+  } else {
+    return acc;
+  }
+}
+
+/** Raises the compiler's error for an empty `or` or for `or` alternatives binding different variables, at any depth. */
+export function xarMnormCheckPat(pat: unknown, vars: unknown): unknown {
+  if ((!(pairp(pat) && al_truthy(xarProperListP(pat)) && symbolp(head(pat))))) {
+    return true;
+  } else if ((al_eq(head(pat), sym("quote")) || al_eq(head(pat), sym("__xa_vec_lit")))) {
+    return true;
+  } else if (al_eq(head(pat), sym("or"))) {
+    if ((tail(pat) === null)) {
+      throw new Error("Match error: invalid or-pattern");
+    } else {
+      const ref = xarMnormAltVars(head(tail(pat)), vars, new Map());
+      xarMnormCheckAlts(tail(tail(pat)), vars, ref);
+      return xarMnormCheckPats(tail(pat), vars);
+    }
+  } else {
+    return xarMnormCheckPats(tail(pat), vars);
+  }
+}
+
+/** Checks every sub-pattern of a compound pattern. */
+export function xarMnormCheckPats(pats: unknown, vars: unknown): unknown {
+  if (pairp(pats)) {
+    xarMnormCheckPat(head(pats), vars);
+    return xarMnormCheckPats(tail(pats), vars);
+  } else {
+    return true;
+  }
+}
+
+/** Compares each remaining `or` alternative's bound-variable set with the first alternative's. */
+export function xarMnormCheckAlts(alts: unknown, vars: unknown, ref: unknown): unknown {
+  if ((alts === null)) {
+    return true;
+  } else {
+    const vs = xarMnormAltVars(head(alts), vars, new Map());
+    if (((al_len(vs) === al_len(ref)) && al_truthy(xarMapSameKeysLoop(mapKeys(vs), ref)))) {
+      return xarMnormCheckAlts(tail(alts), vars, ref);
+    } else {
+      throw new Error("Match error: or-pattern alternatives must bind identical variables");
+    }
+  }
+}
+
+/** Returns the ADT constructor an alternative requires (a declared variant name), or nil. */
+export function xarMnormCtor(pat: unknown, vars: unknown): unknown {
+  if ((symbolp(pat) && (!(pat === null)) && vars.has(stringDowncase(String(pat))))) {
+    return stringDowncase(String(pat));
+  } else if ((pairp(pat) && symbolp(head(pat)) && (!(head(pat) === null)) && vars.has(stringDowncase(String(head(pat)))))) {
+    return stringDowncase(String(head(pat)));
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Proves two patterns can never match the same value (different constructors, literals or vector arities at some
+ * common position); nil means they may overlap.
+ */
+export function xarMnormDisjointP(p1: unknown, p2: unknown, vars: unknown): unknown {
+  const c1 = xarMnormCtor(p1, vars);
+  const c2 = xarMnormCtor(p2, vars);
+  if (((!(c1 === null)) && (!(c2 === null)))) {
+    if (al_equal(c1, c2)) {
+      return (pairp(p1) ? (pairp(p2) ? xarMnormDisjointListP(tail(p1), tail(p2), vars) : null) : null);
+    } else {
+      return true;
+    }
+  } else if ((numberp(p1) && numberp(p2))) {
+    return al_bool((!(al_equal(p1, p2))));
+  } else if ((stringp(p1) && stringp(p2))) {
+    return al_bool((!(al_equal(p1, p2))));
+  } else if ((((p1 === null) && al_eq(p2, true)) || (al_eq(p1, true) && (p2 === null)))) {
+    return true;
+  } else if ((pairp(p1) && pairp(p2) && al_eq(head(p1), sym("cons")) && al_eq(head(p2), sym("cons")) && (xarProperListLen(p1) === 3n) && (xarProperListLen(p2) === 3n))) {
+    return xarMnormDisjointListP(tail(p1), tail(p2), vars);
+  } else if ((pairp(p1) && pairp(p2) && al_eq(head(p1), sym("vec")) && al_eq(head(p2), sym("vec")) && al_truthy(xarProperListP(p1)) && al_truthy(xarProperListP(p2)))) {
+    if ((xarProperListLen(p1) === xarProperListLen(p2))) {
+      return xarMnormDisjointListP(tail(p1), tail(p2), vars);
+    } else {
+      return true;
+    }
+  } else if ((pairp(p1) && pairp(p2) && al_eq(head(p1), sym("list")) && al_eq(head(p2), sym("list")) && al_truthy(xarProperListP(p1)) && al_truthy(xarProperListP(p2)))) {
+    if ((xarProperListLen(p1) === xarProperListLen(p2))) {
+      return xarMnormDisjointListP(tail(p1), tail(p2), vars);
+    } else {
+      return true;
+    }
+  } else if (((al_truthy(xarMnormSeqKindP(p1, sym("list"))) && al_truthy(xarMnormSeqKindP(p2, sym("vec")))) || (al_truthy(xarMnormSeqKindP(p1, sym("vec"))) && al_truthy(xarMnormSeqKindP(p2, sym("list")))))) {
+    return true;
+  } else {
+    return null;
+  }
+}
+
+/** Classifies a pattern as matching only lists (`cons`/`list`) or only vectors (`vec`), so the two never overlap. */
+export function xarMnormSeqKindP(p: unknown, kind: unknown): unknown {
+  return (pairp(p) ? (symbolp(head(p)) ? (al_eq(kind, sym("vec")) ? al_eq(head(p), sym("vec")) : (al_eq(head(p), sym("cons")) || al_eq(head(p), sym("list")))) : null) : null);
+}
+
+/** Tests whether some pair of corresponding sub-patterns is disjoint. */
+export function xarMnormDisjointListP(ps1: unknown, ps2: unknown, vars: unknown): unknown {
+  if (((!pairp(ps1)) || (!pairp(ps2)))) {
+    return null;
+  } else if (al_truthy(xarMnormDisjointP(head(ps1), head(ps2), vars))) {
+    return true;
+  } else {
+    return xarMnormDisjointListP(tail(ps1), tail(ps2), vars);
+  }
+}
+
+/** Tests whether the alternatives of an `or` pattern are pairwise disjoint. */
+export function xarMnormAltsDisjointP(alts: unknown, vars: unknown): unknown {
+  if ((alts === null)) {
+    return true;
+  } else if (al_truthy(xarMnormDisjointAllP(head(alts), tail(alts), vars))) {
+    return xarMnormAltsDisjointP(tail(alts), vars);
+  } else {
+    return null;
+  }
+}
+
+/** Tests whether an alternative is disjoint from every alternative in a list. */
+export function xarMnormDisjointAllP(p: unknown, ps: unknown, vars: unknown): unknown {
+  if ((ps === null)) {
+    return true;
+  } else if (al_truthy(xarMnormDisjointP(p, head(ps), vars))) {
+    return xarMnormDisjointAllP(p, tail(ps), vars);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Finds a variable-binding `or` the target cannot render faithfully: any in Go (its if-chain drops `or` bindings), a
+ * guarded overlapping one in Rust/Erlang (they re-run the guard per alternative, Alien runs it on the first match).
+ */
+export function xarMnormBadOrP(pat: unknown, vars: unknown, lang: unknown, hasg: unknown): unknown {
+  if ((!(pairp(pat) && al_truthy(xarProperListP(pat)) && symbolp(head(pat))))) {
+    return null;
+  } else if ((al_eq(head(pat), sym("quote")) || al_eq(head(pat), sym("__xa_vec_lit")))) {
+    return null;
+  } else if ((al_eq(head(pat), sym("or")) && (al_len(xarMnormAltVars(pat, vars, new Map())) > 0n) && (al_equal(lang, "go") || (al_truthy(hasg) && (al_equal(lang, "rust") || al_equal(lang, "erl")) && (!(al_truthy(xarMnormAltsDisjointP(tail(pat), vars)))))))) {
+    return true;
+  } else {
+    return xarMnormBadOrListP(tail(pat), vars, lang, hasg);
+  }
+}
+
+/** Tests whether any sub-pattern contains an unsupported binding `or`. */
+export function xarMnormBadOrListP(pats: unknown, vars: unknown, lang: unknown, hasg: unknown): unknown {
+  if ((!pairp(pats))) {
+    return null;
+  } else if (al_truthy(xarMnormBadOrP(head(pats), vars, lang, hasg))) {
+    return true;
+  } else {
+    return xarMnormBadOrListP(tail(pats), vars, lang, hasg);
+  }
+}
+
+/** Normalizes and validates the clause patterns of a `match`/`recv-match` clause list (`:after` arms kept). */
+export function xarMnormClauses(cls: unknown, vars: unknown, lang: unknown, racc: unknown): unknown {
+  if ((cls === null)) {
+    return reverse(racc);
+  } else if ((!pairp(cls))) {
+    return xarRevAppend(racc, cls);
+  } else if ((!pairp(head(cls)))) {
+    return xarMnormClauses(tail(cls), vars, lang, cons(head(cls), racc));
+  } else {
+    const cl = head(cls);
+    const pat = head(cl);
+    const hasg = (pairp(tail(cl)) && (symbolp(head(tail(cl))) && (al_bool((!(head(tail(cl)) === null))) && al_equal(stringDowncase(String(head(tail(cl)))), ":when"))));
+    if ((pairp(pat) && symbolp(head(pat)) && al_equal(stringDowncase(String(head(pat))), ":after"))) {
+      return xarMnormClauses(tail(cls), vars, lang, cons(cl, racc));
+    } else if ((symbolp(pat) && (!(pat === null)) && al_equal(stringDowncase(String(pat)), "else"))) {
+      return xarMnormClauses(tail(cls), vars, lang, cons(cons(sym("_"), tail(cl)), racc));
+    } else {
+      xarMnormCheckPat(pat, vars);
+      if (al_truthy(xarMnormBadOrP(pat, vars, lang, hasg))) {
+        throw new Error((al_equal(lang, "go") ? "Match error: go rendering does not support variable-binding or-patterns" : ("Match error: " + lang + " rendering does not support a guarded variable-binding or-pattern" + " with overlapping alternatives")));
+      }
+      return xarMnormClauses(tail(cls), vars, lang, cons(cl, racc));
+    }
+  }
+}
+
+/** Normalizes the clause patterns of one `match`/`recv-match` form. */
+export function xarMnormMatchForm(e: unknown, vars: unknown, lang: unknown): unknown {
+  if (al_eq(head(e), sym("recv-match"))) {
+    return cons(head(e), xarMnormClauses(tail(e), vars, lang, null));
+  } else if (pairp(tail(e))) {
+    return cons(head(e), cons(head(tail(e)), xarMnormClauses(tail(tail(e)), vars, lang, null)));
+  } else {
+    return e;
+  }
+}
+
+/** Explicit-stack rewriter applying `xar-mnorm-match-form` to every `match`/`recv-match`; quoted data untouched. */
+export function xarMnormEval(e: unknown, vars: unknown, lang: unknown, kstk: unknown): unknown {
+  if (((!pairp(e)) || (!al_truthy(xarProperListP(e))) || al_eq(head(e), sym("quote")) || al_eq(head(e), sym("__xa_vec_lit")) || al_eq(head(e), sym("quasiquote")))) {
+    return xarMnormCont(e, vars, lang, kstk);
+  } else {
+    const e2 = ((al_eq(head(e), sym("match")) || al_eq(head(e), sym("recv-match"))) ? xarMnormMatchForm(e, vars, lang) : e);
+    return xarMnormEval(head(e2), vars, lang, cons([null, tail(e2)], kstk));
+  }
+}
+
+/** Continuation step of `xar-mnorm-eval` rebuilding normalized lists bottom-up. */
+export function xarMnormCont(val: unknown, vars: unknown, lang: unknown, kstk: unknown): unknown {
+  if ((kstk === null)) {
+    return val;
+  } else {
+    const fr = head(kstk);
+    const done = cons(val, al_at(fr, 0n));
+    const todo = al_at(fr, 1n);
+    if ((todo === null)) {
+      return xarMnormCont(reverse(done), vars, lang, tail(kstk));
+    } else {
+      return xarMnormEval(head(todo), vars, lang, cons([done, tail(todo)], tail(kstk)));
+    }
+  }
+}
+
+/** Normalizes every match clause pattern of a program before rendering it in `lang`. */
+export function xarMnormForms(forms: unknown, lang: unknown): unknown {
+  return xarMnormEval(forms, xarMnormVariants(forms, new Map()), lang, null);
+}
+
 /**
  * Full rendering pipeline: pre-scan, injective mangling, PascalCase collision fix, banner, body,
  * minimal `al_*` prelude, and UTF-8 byte escaping.
  */
-export function xarRenderProgramWithCases(forms: unknown, lang: unknown, annotate: unknown, cases: unknown, docmap: unknown): unknown {
+export function xarRenderProgramWithCases(forms0: unknown, lang: unknown, annotate: unknown, cases: unknown, docmap: unknown): unknown {
+  const forms = (al_equal(lang, "compact") ? forms0 : xarMnormForms(forms0, lang));
+  return xarRenderProgramDispatch(forms, lang, annotate, cases, docmap);
+}
+
+/** Dispatches a (normalized) program to the compact, Go, Erlang or shared py/js/ts/rust renderer. */
+export function xarRenderProgramDispatch(forms: unknown, lang: unknown, annotate: unknown, cases: unknown, docmap: unknown): unknown {
   if (al_equal(lang, "compact")) {
     return xarRenderCompact(forms, "", (al_truthy(annotate) ? mapPut(new Map(), "annotate", true) : new Map()));
   } else if (al_equal(lang, "go")) {
@@ -11846,7 +12142,7 @@ export function xarGoPatCollectBinds(pat: unknown, access: unknown, env: unknown
     return acc;
   } else if (symbolp(pat)) {
     const nm = String(pat);
-    if ((al_equal(nm, "_") || al_equal(nm, "else") || al_equal(nm, "nil") || al_equal(nm, "t") || al_truthy(xarAdtZeroFieldInP(pat, env, stbl)))) {
+    if ((al_equal(nm, "_") || al_equal(nm, "nil") || al_equal(nm, "t") || al_truthy(xarAdtZeroFieldInP(pat, env, stbl)))) {
       return acc;
     } else {
       return cons(cons(pat, access), acc);
@@ -11931,7 +12227,7 @@ export function xarGoRenderMatchClauses(scrut: unknown, clauses: unknown, mode: 
     } else {
       const [pat, hasG, guard, rawBody] = xarSplitMatchClause(cl);
       const body = ((rawBody === null) ? [null] : rawBody);
-      const isWild = (al_eq(pat, sym("_")) ? true : (al_eq(pat, sym("else")) ? true : (al_truthy(isAdt) ? al_eq(pat, true) : null)));
+      const isWild = (al_eq(pat, sym("_")) ? true : (al_truthy(isAdt) ? al_eq(pat, true) : null));
       const condBase = (al_truthy(isWild) ? "true" : xarGoPatCond(pat, scrut, env, stbl));
       const baseTrue = al_equal(condBase, "true");
       const isElse = ((!al_truthy(hasG)) ? baseTrue : null);
@@ -13913,7 +14209,7 @@ export function xarErlRenderPat(pat: unknown, env: unknown, stbl: unknown, isAdt
     return [xarErlEscapeStr(pat), env, pvars];
   } else if (symbolp(pat)) {
     const nm = String(pat);
-    if ((al_equal(nm, "_") || al_equal(nm, "else"))) {
+    if (al_equal(nm, "_")) {
       return ["_", env, pvars];
     } else if (al_equal(nm, "nil")) {
       return ["nil", env, pvars];
@@ -16950,6 +17246,77 @@ export function xarStR410Match(td: unknown): unknown {
   }
 }
 
+/** Tests whether rendering a parsed program in `lang` fails closed (raises) instead of producing output. */
+/** @caps !try */
+export function xarStRenderRaisesP(forms: unknown, lang: unknown): unknown {
+  const r = xaTry((() => {
+  const [out, _d, _s, _e, _l] = xarRenderProgram(forms, lang, null);
+  return out;
+}));
+  return al_bool((!(al_eq(al_at(r, 0n), sym("ok")))));
+}
+
+/** Tests whether rendering fails closed for every language in a list. */
+/** @caps !try */
+export function xarStRenderRaisesAllP(forms: unknown, langs: unknown): unknown {
+  if ((langs === null)) {
+    return true;
+  } else if (al_truthy(xarStRenderRaisesP(forms, head(langs)))) {
+    return xarStRenderRaisesAllP(forms, tail(langs));
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Neon-audit #5: nested `else` binds and a top-level `else` head stays the catch-all (live py/node values match the
+ * compiler); asymmetric or-patterns and binding ors a target cannot express faithfully fail closed.
+ */
+/** @caps (!io !fs !exec !try) */
+export function xarStElseOrPatterns(td: unknown): unknown {
+  const src = ("(data Wrapper (WrapElse (item any)))\n" + "(data Pair2 (P2 (a any) (b any)))\n" + "(def f ()\n" + "  (let ((else 1))\n" + "    (list (match (WrapElse 99) ((WrapElse else) else))\n" + "          (match (P2 3 4) ((P2 _ else) else))\n" + "          (match 7 (else else))\n" + "          (match (P2 5 6) ((or (P2 else 0) (P2 else 6)) else) (_ 0))\n" + "          (match (WrapElse 8) ((WrapElse else) :when (> else 5) else) (_ 0)))))\n" + "(def g (a b) (match (P2 a b) ((or (P2 x _) (P2 _ x)) :when (>= x 1) x) (_ 0)))\n");
+  const nogoSrc = ("(data Wrapper (WrapElse (item any)))\n" + "(def f () (let ((else 1)) (list (match (WrapElse 99) ((WrapElse else) else)) (match 7 (else else)))))\n");
+  const asymSrc = "(data Color Red Blue)\n(def f () (let ((else 1)) (match (Blue) ((or Red else) else))))\n";
+  const pres = xarParseLisp(src);
+  const gres = xarParseLisp(nogoSrc);
+  const ares = xarParseLisp(asymSrc);
+  if (((head(pres) === null) || (head(gres) === null) || (head(ares) === null))) {
+    return xarStReport("else-or-pattern-semantics", null, "self-test source parse error");
+  } else {
+    const forms = tail(pres);
+    const gforms = tail(gres);
+    const aforms = tail(ares);
+    const [py, _a, _b, _c, _d] = xarRenderProgram(forms, "py", null);
+    const [js, _a2, _b2, _c2, _d2] = xarRenderProgram(forms, "js", null);
+    const [rs, _a3, _b3, _c3, _d3] = xarRenderProgram(gforms, "rust", null);
+    const [er, _a4, _b4, _c4, _d4] = xarRenderProgram(gforms, "erl", null);
+    const [go, _a5, _b5, _c5, _d5] = xarRenderProgram(gforms, "go", null);
+    return xarWithPyJsCheck(td, "elsepat", py, js, pyOk, pyErr, jsOk, jsErr, (() => {
+  const pyb = xarWhichCached("python3", td);
+  const nodeb = xarWhichCached("node", td);
+  const pyWant = "[99, 4, 1, 5, 8] 0 3 0";
+  const pr = (al_equal(pyb, "") ? (() => {
+  xarSkip("python3", "else-pattern python execution", (td + "/x"));
+  return [0n, pyWant, ""];
+})() : sysExec([pyb, "-"], (py + "\nprint(f(), g(0, 5), g(3, 0), g(0, 0))\n")));
+  const jsWant = "99,4,1,5,8 0 3 0";
+  const jr = (al_equal(nodeb, "") ? (() => {
+  xarSkip("node", "else-pattern node execution", (td + "/x"));
+  return [0n, jsWant, ""];
+})() : sysExec([nodeb, "-"], (js + "\nconsole.log([f().map(String).join(\",\"), g(0n, 5n), g(3n, 0n), g(0n, 0n)].map(String).join(\" \"));\n")));
+  const pyRun = (al_bool((head(pr) === 0n)) && al_equal(xarTrim(head(tail(pr))), pyWant));
+  const jsRun = (al_bool((head(jr) === 0n)) && al_equal(xarTrim(head(tail(jr))), jsWant));
+  const rsOk = al_bool((!(al_truthy(xarStrContainsP(rs, "WrapElse(_)")))));
+  const erOk = al_bool((!(al_truthy(xarStrContainsP(er, "{wrapelse, _} -> Else")))));
+  const goOk = xarHasAll(go, "else__2 := __xar_m.", ".Item", "return else__2");
+  const rejAsym = xarStRenderRaisesAllP(aforms, ["py", "js", "ts", "rust", "go", "erl"]);
+  const rejGuard = xarStRenderRaisesAllP(forms, ["rust", "erl", "go"]);
+  const ok = (al_truthy(pyOk) ? (al_truthy(jsOk) ? (al_truthy(pyRun) ? (al_truthy(jsRun) ? (al_truthy(rsOk) ? (al_truthy(erOk) ? (al_truthy(goOk) ? (al_truthy(rejAsym) ? rejGuard : null) : null) : null) : null) : null) : null) : null) : null);
+  return xarStReport("else-or-pattern-semantics", ok, (al_truthy(ok) ? "nested else binds and top-level else stays the catch-all (py/js live, rust/erl/go text); asymmetric or and unfaithful guarded/go binding ors fail closed" : ("py_ok=" + xarOkstr(pyOk, pyErr) + " js_ok=" + xarOkstr(jsOk, jsErr) + " py_run=" + xarTrim(head(tail(pr))) + " " + xarTrim(nth(2n, pr)) + " js_run=" + xarTrim(head(tail(jr))) + " " + xarTrim(nth(2n, jr)) + " rs=" + (al_truthy(rsOk) ? "t" : "nil") + " erl=" + (al_truthy(erOk) ? "t" : "nil") + " go=" + (al_truthy(goOk) ? "t" : "nil") + " rej_asym=" + (al_truthy(rejAsym) ? "t" : "nil") + " rej_guard=" + (al_truthy(rejGuard) ? "t" : "nil"))));
+})());
+  }
+}
+
 /** R4-11: live py + node execution parity for nil/bool predicates, al_eq/al_equal/al_div/al_int, 0-ary (+)/(*), fxshl/fxshr & 63. */
 /** @caps (!io !fs !exec) */
 export function xarStR411Sem(td: unknown): unknown {
@@ -17226,7 +17593,7 @@ export function xarStNeonN23N24N25(td: unknown): unknown {
   }
 }
 
-/** Dispatch one numbered self-test case (1..31) in an isolated temp directory for `--st-case` worker subprocesses. */
+/** Dispatch one numbered self-test case (1..32) in an isolated temp directory for `--st-case` worker subprocesses. */
 /** @caps (!io !fs !exec !try) */
 export function xarStRunOne(idx: unknown, td: unknown): unknown {
   switch (idx) {
@@ -17353,6 +17720,10 @@ export function xarStRunOne(idx: unknown, td: unknown): unknown {
     case 31n:
     {
       return xarStNeonN23N24N25(td);
+    }
+    case 32n:
+    {
+      return xarStElseOrPatterns(td);
     }
     default:
     {
@@ -17495,11 +17866,11 @@ export function xarRunSelfTest(): unknown {
     const t0 = sysTimeNs();
     const argv0 = head(sysArgv());
     const selfExe = ((stringp(argv0) && (stringFind(argv0, "/", 0n) >= 0n)) ? argv0 : "/proc/self/exe");
-    const order = [15n, 6n, 10n, 12n, 16n, 21n, 22n, 28n, 29n, 30n, 31n, 3n, 2n, 20n, 14n, 8n, 9n, 4n, 19n, 1n, 7n, 13n, 17n, 18n, 23n, 24n, 25n, 26n, 27n, 5n, 11n];
+    const order = [15n, 6n, 10n, 12n, 16n, 21n, 22n, 28n, 29n, 30n, 31n, 32n, 3n, 2n, 20n, 14n, 8n, 9n, 4n, 19n, 1n, 7n, 13n, 17n, 18n, 23n, 24n, 25n, 26n, 27n, 5n, 11n];
     const pids = xarStSpawnWorkers(self(), selfExe, td, 6n, null);
     const [rem, pend, active] = xarStDispatchInit(pids, order, 0n, new Map());
     const rmap = xarStPoolLoop(rem, pend, 6n, new Map(), active);
-    const [allOk, nskip] = xarStCollect(1n, 31n, td, rmap, true, 0n);
+    const [allOk, nskip] = xarStCollect(1n, 32n, td, rmap, true, 0n);
     const ms = xarFormatMs((sysTimeNs() - t0));
     print(("SUMMARY: " + (al_truthy(allOk) ? "all checks PASS" : "FAIL present") + "; SKIP=" + String(nskip) + " optional-tool checks skipped (not counted as PASS)"));
     xarRmTempDir(td);
@@ -17698,8 +18069,8 @@ export function xaCliMain(): unknown {
       return xarErr(("invalid --st-case index: " + sidx));
     } else {
       const idx = al_int(sidx);
-      if (((idx < 1n) || (idx > 31n))) {
-        return xarErr(("invalid --st-case index (expected 1..31): " + sidx));
+      if (((idx < 1n) || (idx > 32n))) {
+        return xarErr(("invalid --st-case index (expected 1..32): " + sidx));
       } else if (al_truthy(xarStRunOne(idx, nth(2n, args)))) {
         return 0n;
       } else {

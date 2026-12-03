@@ -2585,15 +2585,15 @@
 ;; Lowers a `(list p1 ... pn)` match pattern into nested `cons` patterns.
 (def xa-mac-desugar-list (pats) (xa-mac-desugar-list-loop (reverse pats) nil))
 
-;; Tests whether a pattern atom is a binding variable (excluding wildcard `_` and literals `nil`, `t`, `else`).
+;; Tests whether a pattern atom is a binding variable (excluding wildcard `_` and literals `nil`, `t`); `else`
+;; binds like any name, only a bare top-level `else` clause head is a catch-all (`xa-mac-norm-top-else`).
 (def xa-mac-pat-is-var-p (pat)
   (if (null (symbolp pat))
     nil
     (let ((nm (string-downcase (str pat))))
       (and (not (equal nm "_"))
         (not (equal nm "nil"))
-        (not (equal nm "t"))
-        (not (equal nm "else"))))))
+        (not (equal nm "t"))))))
 
 ;; Explicit-stack walk testing whether a pattern contains any binding variables outside quoted literals.
 (def xa-mac-pat-has-vars-loop (stk)
@@ -2863,11 +2863,16 @@
            (gid1 (cdr res)))
       (if (null bnds) (cons body gid1) (cons (list 'let* bnds body) gid1)))))
 
+;; Rewrites a bare top-level `else` clause head to the non-binding wildcard `_` (in every `match` and
+;; `recv-match`); an `else` nested inside a pattern stays an ordinary binding variable.
+(def xa-mac-norm-top-else (pat)
+  (if (and (symbolp pat) (not (null pat)) (equal (string-downcase (str pat)) "else")) '_ pat))
+
 ;; Splits a `match` clause `(pat [:when guard] body...)` into `(pat has-guard guard body)` and validates its shape.
 (def xa-mac-split-match-clause (cl)
   (if (or (null (pairp cl)) (null (xa-mac-proper-list-p cl)))
     (error "Match error: invalid match clause")
-    (let* ((pat (car cl))
+    (let* ((pat (xa-mac-norm-top-else (car cl)))
            (crest (cdr cl)))
       (if (and (pairp crest)
             (symbolp (car crest))
@@ -3329,7 +3334,7 @@
       (if (symbolp p)
         (let ((nm (string-downcase (str p))))
           (cond
-            ((or (equal nm "nil") (equal nm "t") (equal nm "else")) nil)
+            ((or (equal nm "nil") (equal nm "t")) nil)
             ((not (null (xa-sb-has-p (cat "__data_var:" nm) stbl))) nil)
             (t (xa-mac-adt-simple-fields-p (cdr pats) stbl))))
         nil))))
@@ -3451,30 +3456,67 @@
     ((xa-mac-mat-col-has-nonwild-p rows c stbl) c)
     (t (xa-mac-mat-find-col rows (+ c 1) ncols stbl))))
 
-;; Identifies an ADT domain from the manifest annotation or, for erased type parameters, the pattern's constructor.
-(def xa-mac-mat-type-record (tp rows c stbl)
+;; Tests whether a name is an explicit type parameter of the enclosing function (`(def (name tp ...) ...)`), recorded
+;; under "__fn_tparams" in the definition-scoped macro table.
+(def xa-mac-fn-tparam-p (s stbl)
+  (let ((h (if (null stbl) nil (xa-avl-get "__fn_tparams" stbl))))
+    (if (null h) nil (not (null (xa-sb-has-p s (cdr h)))))))
+
+;; Resolves an instantiated raw (or normalized "struct:") column type to `(data-record . type-args)` for a declared
+;; ADT; type variables, builtins, structs and unknown instantiations (0) yield nil, an open domain.
+(def xa-mac-mat-resolve (rt stbl)
   (cond
-    ((xa-typ-is-struct-p tp)
-     (xa-sb-get-val (cat "__data_type:" (sub tp 7 (len tp))) stbl))
-    ((and (eq tp 'type-param) (pairp rows))
-     (let* ((p (nth c (car rows)))
-            (hd (if (pairp p) (car p) p))
-            (v (if (symbolp hd) (xa-sb-get-val (cat "__data_var:" (string-downcase (str hd))) stbl) nil)))
-       (if v
-         (xa-sb-get-val (cat "__data_type:" (car v)) stbl)
-         (xa-mac-mat-type-record tp (cdr rows) c stbl))))
+    ((null rt) nil)
+    ((symbolp rt)
+     (let ((s (string-downcase (str rt))))
+       (if (or (xa-all-tparams-has-p s stbl nil) (xa-mac-fn-tparam-p s stbl))
+         nil
+         (let ((d (xa-sb-get-val (cat "__data_type:" s) stbl)))
+           (if (null d) nil (cons d nil))))))
+    ((and (pairp rt) (symbolp (car rt)) (not (null (car rt))) (xa-proper-list-p rt))
+     (let ((d (xa-sb-get-val (cat "__data_type:" (string-downcase (str (car rt)))) stbl)))
+       (if (null d) nil (cons d (cdr rt)))))
+    ((xa-typ-is-struct-p rt)
+     (let ((d (xa-sb-get-val (cat "__data_type:" (sub rt 7 (len rt))) stbl)))
+       (if (null d) nil (cons d nil))))
     (t nil)))
 
-;; Distinguishes erased type parameters from open fields in the exhaustiveness matrix.
-(def xa-mac-mat-field-domains (types raw params acc)
+;; Returns the type argument bound to the ADT type parameter `s` (0 when the instantiation is unknown), or
+;; `rt` unchanged when `s` is not one of the ADT's parameters.
+(def xa-mac-mat-targ-for (s rt tps targs)
+  (cond
+    ((null tps) rt)
+    ((equal s (car tps)) (if (pairp targs) (car targs) 0))
+    (t (xa-mac-mat-targ-for s rt (cdr tps) (if (pairp targs) (cdr targs) nil)))))
+
+;; Explicit-stack substitution of an ADT's type parameters inside a raw field type, so nested generic fields
+;; carry the scrutinee's instantiation (an unknown parameter becomes 0, an open domain).
+(def xa-mac-mat-subst-eval (rt tps targs kstk)
+  (cond
+    ((and (symbolp rt) (not (null rt)))
+     (xa-mac-mat-subst-cont (xa-mac-mat-targ-for (string-downcase (str rt)) rt tps targs) tps targs kstk))
+    ((and (pairp rt) (pairp (cdr rt)) (xa-proper-list-p rt))
+     (xa-mac-mat-subst-eval (car (cdr rt)) tps targs (cons (list (car rt) nil (cdr (cdr rt))) kstk)))
+    (t (xa-mac-mat-subst-cont rt tps targs kstk))))
+
+;; Continuation step of `xa-mac-mat-subst-eval` rebuilding substituted `(Head arg...)` type applications.
+(def xa-mac-mat-subst-cont (val tps targs kstk)
+  (if (null kstk)
+    val
+    (let* ((fr (car kstk))
+           (ndone (cons val (nth 1 fr)))
+           (todo (nth 2 fr)))
+      (if (null todo)
+        (xa-mac-mat-subst-cont (cons (nth 0 fr) (reverse ndone)) tps targs (cdr kstk))
+        (xa-mac-mat-subst-eval (car todo) tps targs (cons (list (nth 0 fr) ndone (cdr todo)) (cdr kstk)))))))
+
+;; Instantiates a variant's field domains for the exhaustiveness matrix from its raw field types under the
+;; column's type arguments, falling back to the normalized field type when no raw type was recorded.
+(def xa-mac-mat-field-domains (types raw tps targs acc)
   (if (null types)
     (reverse acc)
-    (let ((r (car raw)))
-      (xa-mac-mat-field-domains (cdr types) (cdr raw) params
-        (cons (if (and (symbolp r) (member (string-downcase (str r)) params))
-                'type-param
-                (car types))
-          acc)))))
+    (xa-mac-mat-field-domains (cdr types) (if (pairp raw) (cdr raw) nil) tps targs
+      (cons (if (pairp raw) (xa-mac-mat-subst-eval (car raw) tps targs nil) (car types)) acc))))
 
 ;; Specializes a pattern matrix on column `c` for one ADT variant, keeping matching rows and expanding wildcards.
 (def xa-mac-mat-spec-rows (rows c vname varity stbl acc)
@@ -3500,15 +3542,15 @@
         (t (xa-mac-mat-spec-rows (cdr rows) c vname varity stbl acc))))))
 
 ;; Pushes each constructor's specialized rows with the corresponding field types.
-(def xa-mac-mat-push-vmeta (vmeta drec rows types c stbl work)
+(def xa-mac-mat-push-vmeta (vmeta drec targs rows types c stbl work)
   (if (null vmeta)
     work
     (let* ((vent (car vmeta))
            (raw (cdr (assoc (car vent) (nth 5 drec))))
-           (fields (xa-mac-mat-field-domains (nth 3 vent) raw (nth 4 drec) nil))
+           (fields (xa-mac-mat-field-domains (nth 3 vent) raw (nth 4 drec) targs nil))
            (srows (xa-mac-mat-spec-rows rows c (car vent) (xa-list-len fields) stbl nil))
            (stypes (xa-mac-mat-replace-col types c fields nil)))
-      (xa-mac-mat-push-vmeta (cdr vmeta) drec rows types c stbl (cons (cons srows stypes) work)))))
+      (xa-mac-mat-push-vmeta (cdr vmeta) drec targs rows types c stbl (cons (cons srows stypes) work)))))
 
 ;; Proves nested ADT coverage over declared field domains using a pattern-matrix worklist.
 (def xa-mac-mat-exhaust-loop (work stbl)
@@ -3524,9 +3566,10 @@
         (t
          (let* ((c (xa-mac-mat-find-col rows 0 (xa-list-len types) stbl))
                 (erows (xa-mac-mat-expand-col-rows rows c nil))
-                (drec (xa-mac-mat-type-record (nth c types) erows c stbl)))
-           (if drec
-             (xa-mac-mat-exhaust-loop (xa-mac-mat-push-vmeta (nth 2 drec) drec erows types c stbl rem) stbl)
+                (dr (xa-mac-mat-resolve (nth c types) stbl)))
+           (if dr
+             (xa-mac-mat-exhaust-loop
+               (xa-mac-mat-push-vmeta (nth 2 (car dr)) (car dr) (cdr dr) erows types c stbl rem) stbl)
              (let ((defaults (xa-mac-mat-spec-rows erows c nil 0 stbl nil))
                    (stypes (xa-mac-mat-replace-col types c nil nil)))
                (xa-mac-mat-exhaust-loop (cons (cons defaults stypes) rem) stbl)))))))))
@@ -3547,19 +3590,34 @@
     acc
     (xa-mac-adt-ung-subs-rows (cdr subs) (cons (nth 0 (car subs)) acc))))
 
+;; Finds the declared type arguments of a scrutinee naming a typed, never-rebound parameter of the enclosing
+;; definition (see `xa-mac-def-scope-stbl`) whose type is the matched ADT; nil leaves type parameters open.
+(def xa-mac-scrut-targs (scrut tname stbl)
+  (let ((pm (if (and (symbolp scrut) (not (null scrut))) (xa-sb-get-val " ?mtparams" stbl) nil)))
+    (if (null pm)
+      nil
+      (let ((rt (xa-sb-get-val (string-downcase (str scrut)) pm)))
+        (if (and (pairp rt)
+              (symbolp (car rt))
+              (not (null (car rt)))
+              (equal (string-downcase (str (car rt))) tname))
+          (cdr rt)
+          nil)))))
+
 ;; Enforces ADT match exhaustiveness across all declared variants via direct hits or Maranget matrix solving.
-(def xa-mac-adt-check-exhaust (vmeta seen tname scls stbl)
+;; `targs` are the scrutinee's declared type arguments (nil when unknown, leaving type-parameter fields open).
+(def xa-mac-adt-check-exhaust (vmeta seen tname scls targs stbl)
   (if (null vmeta)
     t
     (let ((vn (car (car vmeta))))
       (if (not (null (xa-sb-has-p vn seen)))
-        (xa-mac-adt-check-exhaust (cdr vmeta) seen tname scls stbl)
+        (xa-mac-adt-check-exhaust (cdr vmeta) seen tname scls targs stbl)
         (let* ((rows (xa-mac-adt-ung-vrows scls vn nil))
                (drec (xa-sb-get-val (cat "__data_type:" tname) stbl))
                (raw (cdr (assoc vn (nth 5 drec))))
-               (types (xa-mac-mat-field-domains (nth 3 (car vmeta)) raw (nth 4 drec) nil)))
+               (types (xa-mac-mat-field-domains (nth 3 (car vmeta)) raw (nth 4 drec) targs nil)))
           (if (and (not (null rows)) (xa-mac-mat-exhaust-loop (list (cons rows types)) stbl))
-            (xa-mac-adt-check-exhaust (cdr vmeta) seen tname scls stbl)
+            (xa-mac-adt-check-exhaust (cdr vmeta) seen tname scls targs stbl)
             (error (cat "Non-exhaustive match on " (cat tname (cat ": missing variant " vn))))))))))
 
 ;; Validates ADT `or`-pattern branches for variant membership, field arity, duplicates, and wildcard mixing.
@@ -4074,7 +4132,8 @@
                     (seen (nth 0 vres))
                     (haswild (nth 1 vres))
                     (canjtbl (nth 2 vres))
-                    (_ok (if (null haswild) (xa-mac-adt-check-exhaust vmeta seen tname scls stbl) t))
+                    (targs (xa-mac-scrut-targs scrut tname stbl))
+                    (_ok (if (null haswild) (xa-mac-adt-check-exhaust vmeta seen tname scls targs stbl) t))
                     (sp (if canjtbl (xa-mac-adt-split-wilds scls stbl nil) nil)))
                (if (or (null canjtbl) (xa-mac-adt-needs-sequential-or-p (car sp) stbl))
                  (let ((cr (xa-mac-match-scls-loop (reverse scls) vsym t stbl gid1 (if haswild nil (list '__xa_b_error "Match failure")))))
@@ -4182,9 +4241,9 @@
                       (equal (string-downcase (str (car crest))) ":when"))
                   (if (null (pairp (cdr crest)))
                     (error "recv-match: :when expects guard expression")
-                    (let ((item (list c0 t (nth 1 crest) (cdr (cdr crest)))))
+                    (let ((item (list (xa-mac-norm-top-else c0) t (nth 1 crest) (cdr (cdr crest)))))
                       (xa-mac-parse-recv-raw (cdr clauses) nil (cons item pcls) after-spec)))
-                  (let ((item (list c0 nil t crest)))
+                  (let ((item (list (xa-mac-norm-top-else c0) nil t crest)))
                     (xa-mac-parse-recv-raw (cdr clauses) nil (cons item pcls) after-spec))))))))))))
 
 ;; Encodes parsed `recv-match` clauses as pseudo-clauses so `xa-mac-rw-clauses` expands guards and bodies uniformly.
@@ -4806,6 +4865,98 @@
            (cons (list (car sp) (car rw)) (cdr rw))))
         (t (cons rawret gid))))))
 
+;; Adds the names bound by a parameter list (bare symbols and `(name T ...)` entries) to an AVL set.
+(def xa-mac-param-names-avl (ps acc)
+  (if (null (pairp ps))
+    (if (and (symbolp ps) (not (null ps))) (xa-avl-put (string-downcase (str ps)) t acc) acc)
+    (let ((p (car ps)))
+      (xa-mac-param-names-avl (cdr ps)
+        (cond
+          ((and (symbolp p) (not (null p))) (xa-avl-put (string-downcase (str p)) t acc))
+          ((and (pairp p) (symbolp (car p)) (not (null (car p)))) (xa-avl-put (string-downcase (str (car p))) t acc))
+          (t acc))))))
+
+;; Adds the binder names of a `let`/`let*`/`par-let` binding list (plain or typed binders) to an AVL set.
+(def xa-mac-bnd-names-avl (bnds acc)
+  (if (null (pairp bnds))
+    acc
+    (let* ((b (car bnds))
+           (v (cond
+                ((symbolp b) b)
+                ((pairp b) (xa-mac-bnd-var b))
+                (t nil))))
+      (xa-mac-bnd-names-avl (cdr bnds)
+        (if (and (symbolp v) (not (null v))) (xa-avl-put (string-downcase (str v)) t acc) acc)))))
+
+;; Adds every symbol of a pattern (any of them may be a pattern variable) to an AVL set.
+(def xa-mac-pat-syms-avl (stk acc)
+  (if (null stk)
+    acc
+    (let ((p (car stk)))
+      (cond
+        ((pairp p) (xa-mac-pat-syms-avl (cons (car p) (cons (cdr p) (cdr stk))) acc))
+        ((and (symbolp p) (not (null p)))
+         (xa-mac-pat-syms-avl (cdr stk) (xa-avl-put (string-downcase (str p)) t acc)))
+        (t (xa-mac-pat-syms-avl (cdr stk) acc))))))
+
+;; Adds the pattern symbols of every `match`/`recv-match` clause to an AVL set.
+(def xa-mac-cls-pat-syms-avl (cls acc)
+  (cond
+    ((null (pairp cls)) acc)
+    ((pairp (car cls)) (xa-mac-cls-pat-syms-avl (cdr cls) (xa-mac-pat-syms-avl (list (car (car cls))) acc)))
+    (t (xa-mac-cls-pat-syms-avl (cdr cls) acc))))
+
+;; Explicit-stack scan collecting every name a definition body may rebind or assign: let/lambda/bind binders,
+;; nested definition names and parameters, match/recv-match pattern symbols, and setq/defvar targets.
+(def xa-mac-body-binders (stk acc)
+  (if (null stk)
+    acc
+    (let ((e (car stk))
+          (rem (cdr stk)))
+      (if (null (pairp e))
+        (xa-mac-body-binders rem acc)
+        (let* ((hd (car e))
+               (args (cdr e))
+               (hn (if (and (symbolp hd) (not (null hd))) (string-downcase (str hd)) "")))
+          (if (or (equal hn "quote") (equal hn "__xa_vec_lit"))
+            (xa-mac-body-binders rem acc)
+            (let ((nacc
+                    (cond
+                      ((null (pairp args)) acc)
+                      ((or (equal hn "let") (equal hn "let*") (equal hn "par-let"))
+                       (xa-mac-bnd-names-avl (car args) acc))
+                      ((or (equal hn "lambda") (equal hn "mv-let") (equal hn "bind"))
+                       (xa-mac-param-names-avl (car args) acc))
+                      ((or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local")
+                         (equal hn "defmacro"))
+                       (xa-mac-param-names-avl (if (pairp (cdr args)) (nth 1 args) nil)
+                         (xa-mac-param-names-avl (list (car args)) acc)))
+                      ((or (equal hn "setq") (equal hn "defvar"))
+                       (xa-mac-param-names-avl (list (car args)) acc))
+                      ((equal hn "match") (xa-mac-cls-pat-syms-avl (cdr args) acc))
+                      ((equal hn "recv-match") (xa-mac-cls-pat-syms-avl args acc))
+                      (t acc))))
+              (xa-mac-body-binders (xa-mod-push-any e rem) nacc))))))))
+
+;; Collects `name -> raw type` for the typed parameters `(name T ...)` that the body never rebinds.
+(def xa-mac-typed-params (params rebound acc)
+  (if (null (pairp params))
+    acc
+    (let* ((p (car params))
+           (nacc (if (and (pairp p)
+                       (symbolp (car p))
+                       (not (null (car p)))
+                       (pairp (cdr p))
+                       (null (xa-sb-has-p (string-downcase (str (car p))) rebound)))
+                   (xa-avl-put (string-downcase (str (car p))) (nth 1 p) acc)
+                   acc)))
+      (xa-mac-typed-params (cdr params) rebound nacc))))
+
+;; Scopes a definition body's macro table with its typed, never-rebound parameters under " ?mtparams", so a
+;; `match` on such a parameter instantiates the ADT's type parameters from the declared (statically checked) type.
+(def xa-mac-def-scope-stbl (params body stbl)
+  (xa-avl-put " ?mtparams" (xa-mac-typed-params params (xa-mac-body-binders body nil) nil) stbl))
+
 ;; Top-level macro expansion pass lowering `defstruct`/`data`, normalizing `def`/`def-` to
 ;; `defun`/`defun-local`, and expanding bodies.
 (def xa-mac-expand-top-loop (forms stbl gid acc)
@@ -4855,7 +5006,7 @@
                     (let* ((rwp (xa-mac-rw-param-preds (nth 2 f) fnstbl gid nil))
                            (rwr (xa-mac-rw-ret-pred hasret rawret fnstbl (cdr rwp)))
                            (rw (if body-needs
-                                 (xa-mac-rw-list body nil fnstbl (cdr rwr))
+                                 (xa-mac-rw-list body nil (xa-mac-def-scope-stbl (nth 2 f) body fnstbl) (cdr rwr))
                                  (cons body (cdr rwr))))
                            (withcap (if hascap (cons rawcap (car rw)) (car rw)))
                            (nrest (if hasret (cons '-> (cons (car rwr) withcap)) withcap))
@@ -6766,7 +6917,7 @@
   (xa-mod-rw-type-eval texpr tpset env nil))
 
 ;; Explicit-stack pattern rewriter qualifying struct/ADT heads and nullary variants while collecting bound
-;; pattern variables.
+;; pattern variables (a bare top-level `else` head binds nothing; a nested `else` is a variable).
 (def xa-mod-pat-eval (pat headp env pvars kstk)
   (cond
     ((or (null pat) (eq pat t) (numberp pat) (stringp pat))
@@ -6774,7 +6925,7 @@
     ((symbolp pat)
      (let ((sn (string-downcase (str pat))))
        (cond
-         ((or (equal sn "_") (equal sn "nil") (equal sn "t") (equal sn "else"))
+         ((or (equal sn "_") (equal sn "nil") (equal sn "t") (and (equal sn "else") (null kstk)))
           (xa-mod-pat-cont pat pvars env kstk))
          (headp
           (xa-mod-pat-cont (xa-mod-rw-sym pat nil nil env) pvars env kstk))
@@ -7375,13 +7526,13 @@
     ((pairp (car stk)) (xa-mtp-pat-has-hole (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk)))))
     (t (xa-mtp-pat-has-hole (cdr stk)))))
 
-;; variables an opaque (hole-carrying) pattern may bind: every symbol except list heads, quoted data, _ and else
+;; variables an opaque (hole-carrying) pattern may bind: every symbol except list heads, quoted data, _ and t
 (def xa-mtp-pat-syms (stk sc)
   (cond
     ((null stk) sc)
     ((symbolp (car stk))
      (let ((s (string-downcase (str (car stk)))))
-       (if (or (null (car stk)) (equal s "_") (equal s "else") (equal s "t"))
+       (if (or (null (car stk)) (equal s "_") (equal s "t"))
          (xa-mtp-pat-syms (cdr stk) sc)
          (xa-mtp-pat-syms (cdr stk) (xa-avl-put s t sc)))))
     ((pairp (car stk))
@@ -15575,35 +15726,194 @@
          (xa-gtyp-erase-uvset-eval (nth 1 fr) uvset (cons (list 4 val) rem)))
         (t (xa-gtyp-erase-uvset-cont (list "u" (nth 1 fr) val) uvset rem))))))
 
-;; Recognizes a generated constructor's tagged vector body before marking absent return parameters.
-(def xa-gtyp-call-ret-tmap (hn rawret tmap rawps funs st0)
-  (if (and (pairp rawret) (symbolp (car rawret)))
-    (let* ((tname (string-downcase (str (car rawret))))
-           (tm (xa-sb-get-val (cat " ?typmeta:" tname) st0))
-           (dhit (xa-sb-get-val (cat "data:" tname) st0))
-           (frec (xa-sb-get-val hn funs))
-           (body (if (null frec) nil (nth 3 frec)))
-           (expr (if (pairp body) (car body) nil)))
-      (if (and tm (pairp body) (null (cdr body)) (pairp expr)
-               (eq (car expr) 'vec)
-               (equal (xa-list-len (cdr (cdr expr))) (xa-list-len rawps)))
-        (cond
-          ((and dhit (numberp (nth 1 expr)))
-           (let* ((idx (- (nth 1 expr) (car dhit)))
-                  (rawvars (nth 2 tm))
-                  (variant (if (and (>= idx 0) (< idx (xa-list-len rawvars))) (nth idx rawvars) nil)))
-             (if (and variant (equal (car variant) hn))
-               (xa-gtyp-variant-tmap (nth 1 tm) (cdr variant) tmap)
-               tmap)))
-          ((null dhit)
-           (let ((mp (xa-split-mod-prefix tname)))
-             (if (and (equal hn (cat (car mp) "make-" (cdr mp)))
-                      (equal (nth 1 expr) (list 'quote (sym (cat "__struct_" tname)))))
-               (xa-gtyp-variant-tmap (nth 1 tm) (nth 2 tm) tmap)
-               tmap)))
-          (t tmap))
-        tmap))
-    tmap))
+;; Explicit-stack walk pairing an instantiated type `pt` with an actual type, classifying the occurrences of the
+;; unification variable `uid` in `pt`: 0 none, 1 every occurrence meets bottom ("__err__"), 2 some may hold a value.
+;; Occurrences under constructors other than `"g"` (functions, maps, unions, ...) conservatively count as values.
+(def xa-gtyp-occ-bot-loop (stk uid subst st)
+  (if (or (null stk) (equal st 2))
+    st
+    (let* ((pt (car (car stk)))
+           (at (cdr (car stk)))
+           (rem (cdr stk)))
+      (cond
+        ((and (pairp pt) (equal (car pt) "uv"))
+         (if (equal (nth 1 pt) uid)
+           (xa-gtyp-occ-bot-loop rem uid subst
+             (if (equal (xa-gtyp-deref at subst) "__err__") (if (equal st 0) 1 st) 2))
+           (xa-gtyp-occ-bot-loop rem uid subst st)))
+        ((and (pairp pt) (equal (car pt) "g"))
+         (let ((d (xa-gtyp-deref at subst))
+               (pargs (nth 2 pt)))
+           (cond
+             ((equal d "__err__")
+              (xa-gtyp-occ-bot-loop (xa-gtyp-push-pairs pargs pargs rem) uid subst st))
+             ((and (pairp d) (equal (car d) "g") (equal (nth 1 d) (nth 1 pt))
+                   (equal (xa-list-len (nth 2 d)) (xa-list-len pargs)))
+              (xa-gtyp-occ-bot-loop (xa-gtyp-push-pairs pargs (nth 2 d) rem) uid subst st))
+             (t (xa-gtyp-occ-bot-loop (xa-gtyp-occ-unknown pargs rem) uid subst st)))))
+        ((and (pairp pt) (xa-gtyp-occurs-p uid (list pt) nil)) 2)
+        (t (xa-gtyp-occ-bot-loop rem uid subst st))))))
+
+;; Pairs every sub-type with `nil` (an unknown actual) for `xa-gtyp-occ-bot-loop`.
+(def xa-gtyp-occ-unknown (pts stk)
+  (if (null pts) stk (xa-gtyp-occ-unknown (cdr pts) (cons (cons (car pts) nil) stk))))
+
+;; Lists the names in `qs` whose marker variables ("p:<q>") in a return template meet bottom at every occurrence
+;; of an inferred body type.
+(def xa-gtyp-bot-qs (qs template inf acc)
+  (if (null qs)
+    (reverse acc)
+    (xa-gtyp-bot-qs (cdr qs) template inf
+      (if (equal (xa-gtyp-occ-bot-loop (list (cons template inf)) (cat "p:" (car qs)) nil 0) 1)
+        (cons (car qs) acc)
+        acc))))
+
+;; Maps every type parameter name of a return type to its marker variable ("uv" "p:<q>") for return templates.
+(def xa-gtyp-marker-tmap (qs tmap)
+  (if (null qs) tmap (xa-gtyp-marker-tmap (cdr qs) (xa-avl-put (car qs) (list "uv" (cat "p:" (car qs))) tmap))))
+
+;; Lists the type parameter names bound in a (possibly empty) type-parameter map.
+(def xa-gtyp-tmap-names (tmap)
+  (if (null tmap) nil (map-keys tmap)))
+
+;; The type-parameter names a polymorphic function's signature may use: module-wide data/struct parameters plus its
+;; own explicit `(def (name tp ...) ...)` parameters.
+(def xa-gtyp-fn-tparam-set (fn st0)
+  (let ((ap (xa-sb-get " ?all_tparams" st0)))
+    (xa-str-list-to-avl (xa-sb-get-val (cat " ?gfntp:" fn) st0) (if (null ap) nil (cdr ap)))))
+
+;; Infers a polymorphic function body's result type with its parameters at their declared types under the function's
+;; skolem map overridden by `tmap` (bottom for probed parameters), mirroring `xa-gtyp-infer-round`; returns
+;; `(type . w)`, charging the sandbox work clock `w` when `wlim` is set.
+(def xa-gtyp-probe-body (fn funs ft2 st0 grtbl tmap wlim w)
+  (let* ((frec (xa-sb-get-val fn funs))
+         (rawps (car (xa-sb-get-val (cat " ?gfn:" fn) st0)))
+         (body (nth 3 frec))
+         (sktmap (xa-gtyp-skolem-tmap (xa-sb-get-val (cat " ?gfntp:" fn) st0) nil))
+         (ptmap (xa-gtyp-tmap-merge (xa-gtyp-tmap-names tmap) tmap sktmap))
+         (ptypes (xa-gtyp-raw-list rawps ptmap st0 nil))
+         (env0 (xa-gtyp-env-bind-params (nth 2 frec) ptypes (cons nil nil)))
+         (state (list fn funs ft2 st0 (xa-typ-scan-mset-loop body nil) grtbl t sktmap wlim))
+         (er (xa-gtyp-eval (xa-typ-last-expr body) env0 nil state (cons nil (if (null wlim) 1 w)))))
+    (cons (xa-gtyp-resolve-eval (car er) (car (cdr er)) nil) (if (null wlim) w (cdr (cdr er))))))
+
+;; Copies the entries named in `ks` from `src` over `dst`.
+(def xa-gtyp-tmap-merge (ks src dst)
+  (if (null ks) dst (xa-gtyp-tmap-merge (cdr ks) src (xa-avl-put (car ks) (cdr (xa-avl-get (car ks) src)) dst))))
+
+;; Keeps the parameters `q` (beyond those already in `bot`) for which the body yields bottom at every result slot of
+;; `q` when every input slot of `q` is bottom; returns `(qs . w)` with the sandbox work clock.
+(def xa-gtyp-pres-qs (qs bot template fn funs ft2 st0 grtbl acc wlim w)
+  (cond
+    ((null qs) (cons (reverse acc) w))
+    ((member (car qs) bot) (xa-gtyp-pres-qs (cdr qs) bot template fn funs ft2 st0 grtbl (cons (car qs) acc) wlim w))
+    (t
+     (let* ((pr (xa-gtyp-probe-body fn funs ft2 st0 grtbl (xa-avl-put (car qs) "__err__" nil) wlim w))
+            (inf (car pr)))
+       (xa-gtyp-pres-qs (cdr qs) bot template fn funs ft2 st0 grtbl
+         (if (equal (xa-gtyp-occ-bot-loop (list (cons template inf)) (cat "p:" (car qs)) nil 0) 1)
+           (cons (car qs) acc)
+           acc)
+         wlim (cdr pr))))))
+
+;; One round of the optimistic bottom-flag fixpoint over candidates `(fn template qs)`: re-probes every function
+;; with remaining flags and returns `(grtbl changed w)` with the sandbox work clock.
+(def xa-gtyp-flags-round (cands funs ft2 st0 grtbl changed wlim w)
+  (if (null cands)
+    (list grtbl changed w)
+    (let* ((c (car cands))
+           (fn (nth 0 c))
+           (template (nth 1 c))
+           (bkey (cat " ?bot:" fn))
+           (pkey (cat " ?pres:" fn))
+           (bot0 (xa-sb-get-val bkey grtbl))
+           (pres0 (xa-sb-get-val pkey grtbl)))
+      (if (and (null bot0) (null pres0))
+        (xa-gtyp-flags-round (cdr cands) funs ft2 st0 grtbl changed wlim w)
+        (let* ((bp (if (null bot0) (cons nil w) (xa-gtyp-probe-body fn funs ft2 st0 grtbl nil wlim w)))
+               (bot1 (if (null bot0) nil (xa-gtyp-bot-qs bot0 template (car bp) nil)))
+               (pr (xa-gtyp-pres-qs pres0 bot1 template fn funs ft2 st0 grtbl nil wlim (cdr bp)))
+               (pres1 (car pr))
+               (chg (or changed (not (equal bot0 bot1)) (not (equal pres0 pres1)))))
+          (xa-gtyp-flags-round (cdr cands) funs ft2 st0 (xa-sb-put pkey pres1 (xa-sb-put bkey bot1 grtbl)) chg wlim
+            (cdr pr)))))))
+
+;; Iterates `xa-gtyp-flags-round` to the greatest fixpoint (flags only shrink); past the round cap every flag is
+;; dropped, which is always sound (no bottom). Returns `(grtbl . w)` with the sandbox work clock.
+(def xa-gtyp-flags-fix (cands funs ft2 st0 grtbl rounds wlim w)
+  (if (> rounds 64)
+    (cons (xa-gtyp-flags-clear cands grtbl) w)
+    (let ((r (xa-gtyp-flags-round cands funs ft2 st0 grtbl nil wlim w)))
+      (if (nth 1 r)
+        (xa-gtyp-flags-fix cands funs ft2 st0 (nth 0 r) (+ rounds 1) wlim (nth 2 r))
+        (cons (nth 0 r) (nth 2 r))))))
+
+;; Drops the bottom flags of every candidate.
+(def xa-gtyp-flags-clear (cands grtbl)
+  (if (null cands)
+    grtbl
+    (let ((fn (nth 0 (car cands))))
+      (xa-gtyp-flags-clear (cdr cands) (xa-sb-put (cat " ?pres:" fn) nil (xa-sb-put (cat " ?bot:" fn) nil grtbl))))))
+
+;; Seeds the optimistic fixpoint: every return-template parameter starts flagged both bottom and bottom-preserving.
+(def xa-gtyp-flags-seed (cands grtbl)
+  (if (null cands)
+    grtbl
+    (let ((c (car cands)))
+      (xa-gtyp-flags-seed (cdr cands)
+        (xa-sb-put (cat " ?pres:" (nth 0 c)) (nth 2 c) (xa-sb-put (cat " ?bot:" (nth 0 c)) (nth 2 c) grtbl))))))
+
+;; Collects `(fn template qs)` for polymorphic functions with a body and type parameters in their result: the
+;; template is the declared return type (`decl` mode) or, for unannotated ones, the inferred `grtbl` type.
+(def xa-gtyp-flag-cands (names funs st0 grtbl decl acc)
+  (if (null names)
+    (reverse acc)
+    (let* ((fn (car names))
+           (ghit (xa-sb-get-val (cat " ?gfn:" fn) st0))
+           (body (nth 3 (xa-sb-get-val fn funs)))
+           (rawret (if (null ghit) nil (cdr ghit)))
+           (alltp (xa-gtyp-fn-tparam-set fn st0))
+           (c (cond
+                ((or (null ghit) (null body)) nil)
+                ((and decl (not (null rawret)))
+                 (let ((qs (xa-gtyp-tmap-names (car (xa-gtyp-fresh-tmap-loop (list rawret) alltp nil 0)))))
+                   (if (null qs) nil (list fn (xa-gtyp-raw-eval rawret (xa-gtyp-marker-tmap qs nil) st0 nil) qs))))
+                ((and (null decl) (null rawret) (not (null (xa-sb-get-val fn grtbl))))
+                 (let* ((qs (xa-gtyp-tmap-names (car (xa-gtyp-fresh-tmap-loop (list (car ghit)) alltp nil 0))))
+                        (tpl (nth 0 (xa-gtyp-fresh-uvs-eval (xa-sb-get-val fn grtbl) (xa-gtyp-marker-tmap qs nil)
+                                                            nil nil 0))))
+                   (if (null qs) nil (list fn tpl qs))))
+                (t nil))))
+      (xa-gtyp-flag-cands (cdr names) funs st0 grtbl decl (if (null c) acc (cons c acc))))))
+
+;; Instantiates a polymorphic callee's result: a parameter whose result slots its body proves empty becomes bottom,
+;; and so does a bottom-preserving parameter whose every argument slot is bottom; the rest keep their variables.
+(def xa-gtyp-call-ret-tmap (hn tmap iptypes arg_vals subst grtbl)
+  (let ((bot (xa-sb-get-val (cat " ?bot:" hn) grtbl))
+        (pres (xa-sb-get-val (cat " ?pres:" hn) grtbl)))
+    (xa-gtyp-call-ret-pres pres iptypes arg_vals subst (xa-gtyp-call-ret-bot bot tmap))))
+
+;; Binds every body-proven bottom parameter to "__err__".
+(def xa-gtyp-call-ret-bot (qs tmap)
+  (if (null qs) tmap (xa-gtyp-call-ret-bot (cdr qs) (xa-avl-put (car qs) "__err__" tmap))))
+
+;; Binds a bottom-preserving parameter to "__err__" when its variable is still unbound and all of its argument slots
+;; are bottom.
+(def xa-gtyp-call-ret-pres (qs iptypes arg_vals subst tmap)
+  (if (null qs)
+    tmap
+    (let* ((hit (xa-avl-get (car qs) tmap))
+           (u (if (null hit) nil (cdr hit)))
+           (d (if (and (pairp u) (equal (car u) "uv")) (xa-gtyp-deref u subst) nil))
+           (allbot (and (pairp d) (equal (car d) "uv")
+                        (equal (xa-gtyp-occ-bot-loop (xa-gtyp-push-pairs iptypes arg_vals nil) (nth 1 u) subst 0) 1))))
+      (xa-gtyp-call-ret-pres (cdr qs) iptypes arg_vals subst (if allbot (xa-avl-put (car qs) "__err__" tmap) tmap)))))
+
+;; Erases the call's own unbound type variables in its result (`uvset` built from `terms`) to `any`, so a parameter
+;; the arguments do not determine and the body does not prove empty never acts as bottom in a later join.
+(def xa-gtyp-erase-call-uvs (r0 terms)
+  (let ((uvset (xa-gtyp-collect-uvs-loop terms nil)))
+    (if (null uvset) r0 (xa-gtyp-erase-uvset-eval r0 uvset nil))))
 
 ;; Core generic call-site type inference/checking handling polymorphic user functions, higher-order calls,
 ;; generic structs/ADTs, and builtins.
@@ -15667,15 +15977,16 @@
                          (dyn2 (xa-gtyp-refine-lambda-args hn args_orig arg_vals iptypes env state dyn2a)))
                     (cond
                       ((not (null rawret))
-                       (let* ((rtmap (xa-gtyp-call-ret-tmap hn rawret tmap1 rawps funs st0))
+                       (let* ((rtmap (xa-gtyp-call-ret-tmap hn tmap1 iptypes arg_vals (car dyn2) grtbl))
                               (iret (xa-gtyp-raw-eval rawret rtmap st0 nil))
-                              (r0 (xa-gtyp-resolve-eval iret (car dyn2) nil))
-                              (uvset (xa-gtyp-collect-uvs-loop iptypes nil)))
-                         (cons (if (null uvset) r0 (xa-gtyp-erase-uvset-eval r0 uvset nil)) dyn2)))
+                              (r0 (xa-gtyp-resolve-eval iret (car dyn2) nil)))
+                         (cons (xa-gtyp-erase-call-uvs r0 (cons iret iptypes)) dyn2)))
                       ((not (null grhit))
-                       (let* ((ufr (xa-gtyp-fresh-uvs-eval grhit tmap1 nil nil (cdr dyn2)))
-                              (dyn3 (cons (car dyn2) (nth 2 ufr))))
-                         (cons (xa-gtyp-resolve-eval (nth 0 ufr) (car dyn3) nil) dyn3)))
+                       (let* ((rtmap (xa-gtyp-call-ret-tmap hn tmap1 iptypes arg_vals (car dyn2) grtbl))
+                              (ufr (xa-gtyp-fresh-uvs-eval grhit rtmap nil nil (cdr dyn2)))
+                              (dyn3 (cons (car dyn2) (nth 2 ufr)))
+                              (r0 (xa-gtyp-resolve-eval (nth 0 ufr) (car dyn3) nil)))
+                         (cons (xa-gtyp-erase-call-uvs r0 (list (nth 0 ufr))) dyn3)))
                       ((and isinf (equal hn curfn)) (cons "__err__" dyn2))
                       (t
                        (let* ((rbase (if (null fhit) nil (xa-gtyp-norm-base (cdr fhit))))
@@ -16315,26 +16626,34 @@
                (dyn (xa-gtyp-chk-loop (xa-gtyp-chk-push-seq body env0 ret nil) state (cons nil (if (null wlim) 1 w)))))
           (xa-gtyp-chk-defuns (cdr names) funs ft2 st0 has-gen msets grtbl wlim (if (null wlim) w (cdr dyn))))))))
 
-;; Whole-module generic typechecking pass: caches mutable sets once, runs two return-inference rounds, then checks
-;; all functions and top-level forms.
+;; Whole-module generic typechecking pass without a work budget (see `xa-gtyp-check-mod-lim`).
 (def xa-gtyp-check-mod (names funs tops ft2 st0)
   (xa-gtyp-check-mod-lim names funs tops ft2 st0 nil))
 
-;; `xa-gtyp-check-mod` under an optional module-wide work budget `wlim` (Tier-1 sandbox compiles): every
-;; sub-expression type charges its size to one clock (`xa-gtyp-charge`), so reusing a near-limit inferred type
-;; thousands of times fails fast instead of costing seconds.
+;; Flags annotated polymorphic functions, runs two return-inference rounds (caching mutable sets once), flags
+;; unannotated polymorphic functions (plus one more round for their callers), then checks everything. Under a
+;; module-wide work budget `wlim` (Tier-1 sandbox compiles) every sub-expression type, bottom-flag probes included,
+;; charges its size to one clock (`xa-gtyp-charge`), so reusing a near-limit inferred type fails fast.
 (def xa-gtyp-check-mod-lim (names funs tops ft2 st0 wlim)
   (let* ((has-gen (xa-sb-has-p " ?has_gen" st0))
          (msets (xa-gtyp-build-msets names funs (map)))
-         (r1 (xa-gtyp-infer-round names funs ft2 st0 has-gen msets nil wlim 1))
+         (c1 (xa-gtyp-flag-cands names funs st0 nil t nil))
+         (f1 (if (null c1) (cons nil 1) (xa-gtyp-flags-fix c1 funs ft2 st0 (xa-gtyp-flags-seed c1 nil) 0 wlim 1)))
+         (r1 (xa-gtyp-infer-round names funs ft2 st0 has-gen msets (car f1) wlim (cdr f1)))
          (gr1 (car r1))
          (r2 (if (null gr1) r1 (xa-gtyp-infer-round names funs ft2 st0 has-gen msets gr1 wlim (cdr r1))))
          (gr2 (car r2))
-         (w3 (xa-gtyp-chk-defuns names funs ft2 st0 has-gen msets gr2 wlim (cdr r2))))
+         (c2 (xa-gtyp-flag-cands names funs st0 gr2 nil nil))
+         (r3 (if (null c2)
+               r2
+               (let ((f2 (xa-gtyp-flags-fix c2 funs ft2 st0 (xa-gtyp-flags-seed c2 gr2) 0 wlim (cdr r2))))
+                 (xa-gtyp-infer-round names funs ft2 st0 has-gen msets (car f2) wlim (cdr f2)))))
+         (gr3 (car r3))
+         (w3 (xa-gtyp-chk-defuns names funs ft2 st0 has-gen msets gr3 wlim (cdr r3))))
     (if (null tops)
       t
       (let* ((tmset (xa-typ-scan-mset-loop tops nil))
-             (_dyn (xa-gtyp-chk-loop (xa-gtyp-chk-push-seq tops (cons nil nil) nil nil) (list "<top>" funs ft2 st0 tmset gr2 nil nil wlim) (cons nil (if (null wlim) 1 w3)))))
+             (_dyn (xa-gtyp-chk-loop (xa-gtyp-chk-push-seq tops (cons nil nil) nil nil) (list "<top>" funs ft2 st0 tmset gr3 nil nil wlim) (cons nil (if (null wlim) 1 w3)))))
         t))))
 
 ;; Runs non-generic gradual bidirectional typechecking over all module functions against their declared signatures.

@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; A bare top-level `else` clause head is the non-binding catch-all in ADT and plain matches alike.
+(data Color Red Green Blue)
+
+;; Returns the outer `else` from catch-all arms, proving the top-level head binds nothing.
+(def main ()
+  (let ((else 'outer))
+    (list
+      (match (Blue) (Red 1) (else else))
+      (match 42 (1 'one) (else else))
+      (match (Green) (Red 1) (else :when nil 2) (_ 3))
+      (match "s" ((cons a b) a) (else 'fallback)))))

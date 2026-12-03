@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 802 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 803 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -5250,17 +5250,36 @@ function xaCgSelfStoreVlin(vmatch, loc, ctx, mod) {
   return cons(head(rr), xaEmitStoreLoc(loc, 0n, tail(rr)));
 }
 
-/** Emit one self-TCO parameter update, selecting cons FBIP, vector/map linear FBIP, or general expression evaluation. */
+/**
+ * Emit one self-TCO parameter update, selecting cons FBIP, vector/map linear FBIP, or general expression evaluation.
+ * The written register leaves `:freeregs` (see `xa-self-claim-param-reg`) before any later update is generated.
+ */
 function xaCgSelfStoreParam(arg, pname, loc, ctx, mod) {
-  if (al_truthy(xaFbipConsCdrMatch(arg, pname, loc, ctx, mod))) {
-    return xaCgSelfStoreFbip(nth(1n, arg), loc, ctx, mod);
+  return xaSelfClaimParamReg(loc, (al_truthy(xaFbipConsCdrMatch(arg, pname, loc, ctx, mod)) ? xaCgSelfStoreFbip(nth(1n, arg), loc, ctx, mod) : (() => {
+  const vm = xaO2LinMatchAny(arg, pname, loc, ctx, mod);
+  if ((vm === null)) {
+    return xaCgSelfStoreExpr(arg, loc, ctx, mod);
   } else {
-    const vm = xaO2LinMatchAny(arg, pname, loc, ctx, mod);
-    if ((vm === null)) {
-      return xaCgSelfStoreExpr(arg, loc, ctx, mod);
+    return xaCgSelfStoreVlin(vm, loc, ctx, mod);
+  }
+})()));
+}
+
+/**
+ * A tail `let*` may hand a dead parameter's home register back to `:freeregs`; once a self-TCO update has written
+ * the new value there, drop and reserve it so an inlined callee or scratch binding in a later update cannot clobber it.
+ */
+function xaSelfClaimParamReg(loc, r) {
+  if (al_equal(head(loc), 0n)) {
+    const reg = nth(1n, loc);
+    const c = head(r);
+    if (al_truthy(xaIntInListP(reg, xaFnctxXfcfreeregs(c)))) {
+      return cons(xaCtxReserveReg(xaCtxWithFreeregs(c, xaO2UnrollDropReg(xaFnctxXfcfreeregs(c), reg, null)), reg), tail(r));
     } else {
-      return xaCgSelfStoreVlin(vm, loc, ctx, mod);
+      return r;
     }
+  } else {
+    return r;
   }
 }
 

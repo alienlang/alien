@@ -11737,7 +11737,8 @@ export function xaAirOptCompileHmodOpts(fastP: unknown, hmod: unknown, noInlineP
   } else {
     const hmod1 = (al_truthy(noInlineP) ? hmod : xaAirOptHInlineMod(hmod));
     const dataKinds = xaAirH2lBuildDataKinds(xaAirModData(hmod1), new Map());
-    const lfns = xaAirLFixEffects(xaAirOptHlFnsLoop(xaAirModFuncs(hmod1), dataKinds, null));
+    const privP = xaAirVHasAttrP(xaAirModAttrs(hmod1), "privileged");
+    const lfns = xaAirLFixEffectsOpts(xaAirOptHlFnsLoop(xaAirModFuncs(hmod1), dataKinds, null), privP);
     return xaAirMkMod(xaAirModName(hmod1), xaAirModData(hmod1), lfns, xaAirModAttrs(hmod1));
   }
 }
@@ -13118,28 +13119,29 @@ export function xaAirM4bRtDataScalars(acc: unknown): unknown {
   const __th_53 = xaRtDataQ("rt_ux_fd_generation", 0n, __th_52);
   const __th_54 = xaRtDataQ("rt_proc_lock", 0n, __th_53);
   const __th_55 = xaRtDataQ("rt_proc_generation", 0n, __th_54);
-  const __th_56 = xaRtDataQ("rt_opt_sbworker", 0n, __th_55);
-  const __th_57 = xaRtDataQ("m4b_opt_call_cstr", 0n, __th_56);
-  const __th_58 = xaRtDataQ("m4b_opt_out_cstr", 0n, __th_57);
-  const __th_59 = xaRtDataQ("m4b_opt_outelf_cstr", 0n, __th_58);
-  const __th_60 = xaRtDataQ("m4b_opt_outelfhex_cstr", 0n, __th_59);
-  const __th_61 = xaRtDataQ("m4b_opt_jit_cstr", 0n, __th_60);
-  const __th_62 = xaRtDataQ("m4b_opt_bench", 0n, __th_61);
-  const __th_63 = xaRtDataQ("m4b_opt_gcstats", 0n, __th_62);
-  const __th_64 = xaRtDataQ("m4b_opt_raw", 0n, __th_63);
-  const __th_65 = xaRtDataQ("m4b_opt_fmtprog", 0n, __th_64);
-  const __th_66 = xaRtDataQ("m4b_opt_profile", 0n, __th_65);
-  const __th_67 = xaRtDataQ("m4b_opt_profjson", 0n, __th_66);
-  const __th_68 = xaRtDataQ("m4b_opt_compd", 0n, __th_67);
-  const __th_69 = xaRtDataQ("m4b_opt_rinit", 0n, __th_68);
-  const __th_70 = xaRtDataQ("m4b_opt_rstep", 0n, __th_69);
-  const __th_71 = xaRtDataQ("m4b_opt_rreply", 0n, __th_70);
-  const __th_72 = xaRtDataQ("m4b_opt_tsep", 0n, __th_71);
-  const __th_73 = xaRtDataQ("m4b_opt_sfile", 0n, __th_72);
-  const __th_74 = xaRtDataQ("rt_has_avx2_fma", 0n, __th_73);
-  const __th_75 = xaRtDataQ("rt_has_sha_ni", 0n, __th_74);
-  const __th_76 = xaRtDataQ("rt_nur_rsv_base", 0n, __th_75);
-  return xaRtDataQ("rt_nur_rsv_end", 0n, __th_76);
+  const __th_56 = xaRtDataQ("rt_rl_stdin_poison", 0n, __th_55);
+  const __th_57 = xaRtDataQ("rt_opt_sbworker", 0n, __th_56);
+  const __th_58 = xaRtDataQ("m4b_opt_call_cstr", 0n, __th_57);
+  const __th_59 = xaRtDataQ("m4b_opt_out_cstr", 0n, __th_58);
+  const __th_60 = xaRtDataQ("m4b_opt_outelf_cstr", 0n, __th_59);
+  const __th_61 = xaRtDataQ("m4b_opt_outelfhex_cstr", 0n, __th_60);
+  const __th_62 = xaRtDataQ("m4b_opt_jit_cstr", 0n, __th_61);
+  const __th_63 = xaRtDataQ("m4b_opt_bench", 0n, __th_62);
+  const __th_64 = xaRtDataQ("m4b_opt_gcstats", 0n, __th_63);
+  const __th_65 = xaRtDataQ("m4b_opt_raw", 0n, __th_64);
+  const __th_66 = xaRtDataQ("m4b_opt_fmtprog", 0n, __th_65);
+  const __th_67 = xaRtDataQ("m4b_opt_profile", 0n, __th_66);
+  const __th_68 = xaRtDataQ("m4b_opt_profjson", 0n, __th_67);
+  const __th_69 = xaRtDataQ("m4b_opt_compd", 0n, __th_68);
+  const __th_70 = xaRtDataQ("m4b_opt_rinit", 0n, __th_69);
+  const __th_71 = xaRtDataQ("m4b_opt_rstep", 0n, __th_70);
+  const __th_72 = xaRtDataQ("m4b_opt_rreply", 0n, __th_71);
+  const __th_73 = xaRtDataQ("m4b_opt_tsep", 0n, __th_72);
+  const __th_74 = xaRtDataQ("m4b_opt_sfile", 0n, __th_73);
+  const __th_75 = xaRtDataQ("rt_has_avx2_fma", 0n, __th_74);
+  const __th_76 = xaRtDataQ("rt_has_sha_ni", 0n, __th_75);
+  const __th_77 = xaRtDataQ("rt_nur_rsv_base", 0n, __th_76);
+  return xaRtDataQ("rt_nur_rsv_end", 0n, __th_77);
 }
 
 /** Emit CLI flag C-strings and tagged runtime error/bench/GC-stats messages for M4b. */
